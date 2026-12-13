@@ -67,14 +67,14 @@ impl Series {
     pub fn spread(&self) -> Option<(f64, f64)> {
         let v = self.sorted();
         let n = v.len();
-        if n == 0 {
-            return None;
-        }
-        if n < 10 {
-            return Some((v[0], v[n - 1]));
-        }
-        let rank = |p: f64| v[((p * n as f64).ceil() as usize).clamp(1, n) - 1];
-        Some((rank(0.1), rank(0.9)))
+        (n > 0).then(|| {
+            if n < 10 {
+                (v[0], v[n - 1])
+            } else {
+                let rank = |p: f64| v[((p * n as f64).ceil() as usize).clamp(1, n) - 1];
+                (rank(0.1), rank(0.9))
+            }
+        })
     }
 
     /// The API [`Rate`] summary.
@@ -141,7 +141,6 @@ pub struct TrainRecord {
     pub val: Series,
     #[serde(default)]
     pub startup: Series,
-    #[serde(default)]
     pub peak_vram_bytes: Option<u64>,
     #[serde(default)]
     pub probes: u64,

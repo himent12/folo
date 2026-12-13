@@ -1,5 +1,4 @@
-//! `/api/datasets`, `/api/models`, `/api/val`, and `/api/predict`: datasets, images, models, weights downloads,
-//! validation, and inference.
+//! `/api/datasets`, `/api/models`, `/api/val`, and `/api/predict`.
 
 use std::collections::BTreeMap;
 
@@ -62,8 +61,6 @@ pub(super) fn routes() -> Router<AppState> {
         .route("/predict", post(predict).layer(DefaultBodyLimit::max(MAX_UPLOAD_BYTES)))
         .route("/predict/stream", get(predict_stream))
 }
-
-// --- Datasets & shared image serving ---
 
 const HEADER_DATASET_ROLLBACK: HeaderName = HeaderName::from_static("x-folo-dataset-rollback");
 
@@ -139,7 +136,6 @@ fn image_etag(img: &ImageData) -> String {
     sha256_etag(false, &[img.content_type.as_bytes(), &[0], &img.bytes])
 }
 
-/// Loads an image on the blocking pool, hashes it for a strong ETag there, and builds the conditional response.
 pub(crate) async fn serve_image<F>(st: &AppState, headers: &HeaderMap, load: F) -> Result<Response>
 where
     F: FnOnce(&dyn Store) -> Result<ImageData> + Send + 'static,
@@ -153,8 +149,6 @@ where
     let cache = if img.immutable { "public, max-age=31536000, immutable" } else { "no-cache" };
     Ok(conditional_response(headers, &etag, cache, false, img.content_type, img.bytes))
 }
-
-// --- Models, weights, and validation ---
 
 fn cached_json(value: &impl Serialize, headers: &HeaderMap) -> Result<Response> {
     let bytes =
@@ -204,9 +198,7 @@ async fn model_eval(State(st): St, ApiPath(id): Path1, headers: HeaderMap) -> Re
 struct ExportModelBody {
     #[serde(flatten)]
     base: ExportSpec,
-    #[serde(default)]
     dynamic_batch: Option<bool>,
-    #[serde(default)]
     dynamic_hw: Option<bool>,
 }
 
@@ -303,12 +295,9 @@ async fn model_weights(
         return Err(bad_query("decode, dynamic and half only apply to format=onnx")
             .hint("format=f16 is already the half-precision .folo file; leave the switches out"));
     }
-    let w = blocking(&st, move |s| s.model_weights(&id, format)).await?;
-    serve_weights(&headers, w).await
+    serve_weights(&headers, blocking(&st, move |s| s.model_weights(&id, format)).await?).await
 }
 
-/// Streams a [`crate::store::Weights`] response with `ETag`, `Last-Modified`, `If-Match`/`If-None-Match`,
-/// `Accept-Ranges` / `206 Partial Content`, `Content-Disposition`, and `application/octet-stream`.
 pub(crate) async fn serve_weights(headers: &HeaderMap, w: crate::store::Weights) -> Result<Response> {
     let etag = HeaderValue::from_str(&w.etag).map_err(|e| Error::internal(format!("bad ETag: {e}")))?;
     let validators = [
@@ -374,13 +363,9 @@ struct ValBody {
     base: ValRequest,
     #[serde(default)]
     diagnostics: bool,
-    #[serde(default)]
     worst: Option<usize>,
-    #[serde(default)]
     diag_conf: Option<f32>,
-    #[serde(default)]
     diag_tp_iou: Option<f32>,
-    #[serde(default)]
     diag_bg_iou: Option<f32>,
 }
 
@@ -411,29 +396,19 @@ fn val(s: &dyn Store, body: ValBody) -> Result<ValResponse> {
     Ok(ValResponse { report: out.report, diagnostics: out.diagnostics, thresholds: out.thresholds })
 }
 
-// --- Inference (/api/predict) ---
-
 #[derive(Debug, Deserialize)]
 struct PredictJsonBody {
     #[serde(flatten)]
     base: PredictRequest,
-    #[serde(default)]
     tile: Option<serde_json::Value>,
-    #[serde(default)]
     tta: Option<TtaConfig>,
-    #[serde(default)]
     per_class_conf: Option<BTreeMap<u32, f32>>,
     #[serde(default)]
     conf_inclusive: bool,
-    #[serde(default)]
     fusion: Option<BoxFusion>,
-    #[serde(default)]
     fusion_iou: Option<f32>,
-    #[serde(default)]
     score: Option<ScoreRule>,
-    #[serde(default)]
     nms_kind: Option<serde_json::Value>,
-    #[serde(default)]
     iou_alpha: Option<f32>,
 }
 
@@ -442,17 +417,14 @@ fn parse_nms_kind_str(s: &str) -> Result<NmsKind> {
     if trimmed.starts_with('{') {
         return parse_json("nms_kind", trimmed);
     }
+    let sigma = folo_vision::nms::DEFAULT_SOFT_NMS_SIGMA;
     match trimmed.to_ascii_lowercase().as_str() {
         "standard" => Ok(NmsKind::Standard),
         "diou" => Ok(NmsKind::Diou),
         "soft_linear" | "soft-linear" => Ok(NmsKind::SoftLinear),
-        "soft_gaussian" | "soft-gaussian" => {
-            Ok(NmsKind::SoftGaussian { sigma: folo_vision::nms::DEFAULT_SOFT_NMS_SIGMA })
-        }
+        "soft_gaussian" | "soft-gaussian" => Ok(NmsKind::SoftGaussian { sigma }),
         "matrix_linear" | "matrix-linear" => Ok(NmsKind::MatrixLinear),
-        "matrix_gaussian" | "matrix-gaussian" => {
-            Ok(NmsKind::MatrixGaussian { sigma: folo_vision::nms::DEFAULT_SOFT_NMS_SIGMA })
-        }
+        "matrix_gaussian" | "matrix-gaussian" => Ok(NmsKind::MatrixGaussian { sigma }),
         other => Err(field_err(
             "nms_kind",
             format!(
@@ -471,14 +443,9 @@ fn parse_nms_kind_value(raw: Option<serde_json::Value>) -> Result<NmsKind> {
     }
 }
 
-fn parse_box_fusion_str(s: &str) -> Result<BoxFusion> {
+fn parse_enum_str<T: DeserializeOwned>(name: &str, s: &str) -> Result<T> {
     serde_json::from_value(serde_json::Value::String(s.trim().to_ascii_lowercase()))
-        .map_err(|e| field_err("fusion", e))
-}
-
-fn parse_score_rule_str(s: &str) -> Result<ScoreRule> {
-    serde_json::from_value(serde_json::Value::String(s.trim().to_ascii_lowercase()))
-        .map_err(|e| field_err("score", e))
+        .map_err(|e| field_err(name, e))
 }
 
 fn parse_tile_value(raw: Option<serde_json::Value>, default_max_det: u32) -> Result<Option<TileConfig>> {
@@ -529,9 +496,9 @@ async fn parse_multipart(mut mp: Multipart) -> Result<(PredictInput, PredictPost
                 per_class_conf = Some(parse_json("per_class_conf", text)?)
             }
             "conf_inclusive" if !text.is_empty() => conf_inclusive = parse_str("conf_inclusive", text)?,
-            "fusion" if !text.is_empty() => postproc.fusion = parse_box_fusion_str(text)?,
+            "fusion" if !text.is_empty() => postproc.fusion = parse_enum_str("fusion", text)?,
             "fusion_iou" if !text.is_empty() => postproc.fusion_iou = parse_str("fusion_iou", text)?,
-            "score" if !text.is_empty() => postproc.score = parse_score_rule_str(text)?,
+            "score" if !text.is_empty() => postproc.score = parse_enum_str("score", text)?,
             "nms_kind" if !text.is_empty() => postproc.nms_kind = parse_nms_kind_str(text)?,
             "iou_alpha" if !text.is_empty() => postproc.iou_alpha = parse_str("iou_alpha", text)?,
             _ => {}
@@ -750,7 +717,6 @@ mod tests {
             (" m_1 ", &Some(BTreeMap::from([(0, 0.35), (1, 0.6)])), true)
         );
         check_thresholds(&padded).unwrap();
-
         let mut bad = padded.clone();
         bad.per_class_conf = Some(BTreeMap::from([(0, 1.5)]));
         let err = check_thresholds(&bad).unwrap_err();
@@ -784,16 +750,9 @@ mod tests {
         .unwrap_err();
         assert_eq!((err.status, err.body.code.as_str()), (StatusCode::BAD_REQUEST, "invalid_config"));
 
-        // Post-processing overrides (`fusion`, `fusion_iou`, `score`, `nms_kind`, `iou_alpha`).
         let pp_req: PredictJsonBody = serde_json::from_value(serde_json::json!({
-            "model_id": "m_1",
-            "dataset_id": "ds_1",
-            "image_id": "0",
-            "fusion": "sebf",
-            "fusion_iou": 0.78,
-            "score": "dfl-cgr-diou",
-            "nms_kind": "diou",
-            "iou_alpha": 0.25
+            "model_id": "m_1", "dataset_id": "ds_1", "image_id": "0",
+            "fusion": "sebf", "fusion_iou": 0.78, "score": "dfl-cgr-diou", "nms_kind": "diou", "iou_alpha": 0.25
         }))
         .unwrap();
         let (_, pp) = parse_json_predict(pp_req).unwrap();
@@ -807,10 +766,10 @@ mod tests {
             parse_nms_kind_str(r#"{"kind":"soft_gaussian","sigma":0.4}"#).unwrap(),
             NmsKind::SoftGaussian { sigma: 0.4 }
         );
-        assert_eq!(parse_box_fusion_str("SEBF").unwrap(), BoxFusion::Sebf);
-        assert_eq!(parse_score_rule_str("DFL-CGR").unwrap(), ScoreRule::DflCgr);
-        assert!(parse_box_fusion_str("bogus").is_err());
-        assert!(parse_score_rule_str("bogus").is_err());
+        assert_eq!(parse_enum_str::<BoxFusion>("fusion", "SEBF").unwrap(), BoxFusion::Sebf);
+        assert_eq!(parse_enum_str::<ScoreRule>("score", "DFL-CGR").unwrap(), ScoreRule::DflCgr);
+        assert!(parse_enum_str::<BoxFusion>("fusion", "bogus").is_err());
+        assert!(parse_enum_str::<ScoreRule>("score", "bogus").is_err());
         assert!(parse_nms_kind_str("bogus").is_err());
 
         for bad in [

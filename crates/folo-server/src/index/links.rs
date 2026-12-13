@@ -1,7 +1,4 @@
 //! Dangling symlink and Windows directory junction detection for YOLO and COCO datasets.
-//!
-//! Shared by `folo-server`'s dataset index (`GET /api/datasets/{id}/issues`) and `folo dataset check` so both
-//! report identical broken-link diagnostics that `folo-data`'s directory walks otherwise skip (#382).
 
 use std::collections::{BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
@@ -23,13 +20,9 @@ fn maybe_link(meta: &std::fs::Metadata) -> bool {
         meta.file_type().is_symlink() || (meta.file_attributes() & 0x0400) != 0
     }
     #[cfg(not(windows))]
-    {
-        meta.file_type().is_symlink()
-    }
+    meta.file_type().is_symlink()
 }
 
-/// Returns `true` when `folo_data::guard` allows probing `p` (walking to the nearest resolvable ancestor for
-/// unresolvable paths such as dangling symlinks).
 pub(crate) fn guard_allows_probe(p: &Path) -> bool {
     if !folo_data::guard::installed() {
         return true;
@@ -40,8 +33,7 @@ pub(crate) fn guard_allows_probe(p: &Path) -> bool {
     if std::fs::canonicalize(p).is_ok() {
         return true;
     }
-    let abs = super::resolve_dotdot(&std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf()));
-    for anc in abs.ancestors().skip(1).take_while(|a| !a.as_os_str().is_empty()) {
+    for anc in super::resolve_abs(p).ancestors().skip(1).take_while(|a| !a.as_os_str().is_empty()) {
         if folo_data::guard::check(anc).is_err() {
             return false;
         }
@@ -52,8 +44,7 @@ pub(crate) fn guard_allows_probe(p: &Path) -> bool {
     false
 }
 
-/// Returns a clear diagnostic when `p` is a dangling/broken symlink or Windows directory junction; `None`
-/// otherwise (regular files/dirs, working symlinks, guard-refused, or absent paths).
+/// Returns a diagnostic when `p` is a dangling/broken symlink or Windows directory junction.
 pub fn dangling_link_message(p: &Path) -> Option<String> {
     if !guard_allows_probe(p) {
         return None;
@@ -68,13 +59,13 @@ pub fn dangling_link_message(p: &Path) -> Option<String> {
     }
     let err = std::fs::metadata(p).err()?;
     let arrow = target.as_deref().map(|t| format!(" -> {}", folo_api::json::path(t))).unwrap_or_default();
-    if err.kind() == std::io::ErrorKind::NotFound {
-        Some(format!("dangling symlink{arrow} (target does not exist)"))
+    Some(if err.kind() == std::io::ErrorKind::NotFound {
+        format!("dangling symlink{arrow} (target does not exist)")
     } else if is_symlink_loop(&err) {
-        Some(format!("broken symlink{arrow} (symlink loop)"))
+        format!("broken symlink{arrow} (symlink loop)")
     } else {
-        Some(format!("broken symlink{arrow} ({err})"))
-    }
+        format!("broken symlink{arrow} ({err})")
+    })
 }
 
 fn is_symlink_loop(err: &std::io::Error) -> bool {
@@ -114,34 +105,25 @@ fn classify_dir(p: PathBuf, dirs: &mut BTreeSet<PathBuf>, extra_links: &mut BTre
     }
 }
 
-/// Detects dangling / broken symlinks (and Windows directory junctions) inside the dataset that `folo-data`'s
-/// directory walks silently skip or misreport as missing files / empty background images (#382).
+/// Detects dangling/broken symlinks and Windows junctions inside a dataset and enriches `report`.
 pub fn enrich_dangling_symlinks(input_path: &Path, report: &mut CheckReport) {
-    let mut reported: HashSet<PathBuf> = HashSet::new();
+    let mut reported = HashSet::new();
     let is_yolo = report.format == Format::Yolo;
     for issue in &mut report.issues {
         if issue.message.contains(folo_data::guard::DENIED) {
             continue;
         }
         let Some(detail) = dangling_link_message(&issue.file) else { continue };
-        let (kind, fix) = if is_yolo
-            && has_ext(&issue.file, "txt")
-            && matches!(issue.kind, CheckKind::MissingImage | CheckKind::BrokenLabel)
-        {
-            (CheckKind::BrokenLabel, FIX_LABEL_LINK)
-        } else if matches!(issue.kind, CheckKind::MissingImage | CheckKind::CorruptImage) {
-            (CheckKind::MissingImage, FIX_LINK)
-        } else if issue.kind == CheckKind::BrokenLabel {
-            (CheckKind::BrokenLabel, FIX_LABEL_LINK)
-        } else {
-            continue;
+        let (kind, fix) = match (issue.kind, is_yolo && has_ext(&issue.file, "txt")) {
+            (CheckKind::MissingImage | CheckKind::BrokenLabel, true) | (CheckKind::BrokenLabel, false) => {
+                (CheckKind::BrokenLabel, FIX_LABEL_LINK)
+            }
+            (CheckKind::MissingImage | CheckKind::CorruptImage, _) => (CheckKind::MissingImage, FIX_LINK),
+            _ => continue,
         };
-        issue.kind = kind;
-        issue.message = detail;
-        issue.fix = Some(fix.into());
+        (issue.kind, issue.message, issue.fix) = (kind, detail, Some(fix.into()));
         reported.insert(folo_data::paths::normalize(&issue.file));
     }
-
     match report.format {
         Format::Yolo => enrich_yolo_dangling_symlinks(input_path, report, &mut reported),
         Format::Coco => {
@@ -160,7 +142,6 @@ fn enrich_yolo_dangling_symlinks(
     let root = &report.root;
     let (mut image_dirs, mut label_dirs, mut extra_links) =
         (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
-
     if let Some(yaml) = find_yolo_yaml(input_path, root) {
         for group in yaml_split_candidate_groups(&yaml, root) {
             for cand in group {
@@ -191,7 +172,6 @@ fn enrich_yolo_dangling_symlinks(
         image_dirs.insert(images_root);
     }
     classify_dir(root.join("labels"), &mut label_dirs, &mut extra_links);
-
     for dir in image_dirs.iter().cloned().collect::<Vec<_>>() {
         if let Some(lbl_dir) = folo_data::label_path_for(&dir.join("probe.jpg")).parent() {
             classify_dir(lbl_dir.to_path_buf(), &mut label_dirs, &mut extra_links);
@@ -222,24 +202,22 @@ fn enrich_yolo_dangling_symlinks(
         });
     }
 
-    for issue in &report.issues {
-        if issue.kind == CheckKind::EmptyImage && issue.message.starts_with("no label file") {
-            for cand in [folo_data::label_path_for(&issue.file), issue.file.with_extension("txt")] {
-                if let Some(msg) = dangling_link_message(&cand) {
-                    dangling_labels.push((cand, msg));
-                }
+    let is_missing_lbl =
+        |i: &CheckIssue| i.kind == CheckKind::EmptyImage && i.message.starts_with("no label file");
+    let lbl_cands = |f: &Path| [folo_data::label_path_for(f), f.with_extension("txt")];
+    for issue in report.issues.iter().filter(|i| is_missing_lbl(i)) {
+        for cand in lbl_cands(&issue.file) {
+            if let Some(msg) = dangling_link_message(&cand) {
+                dangling_labels.push((cand, msg));
             }
         }
     }
     if !dangling_labels.is_empty() {
         let label_set: HashSet<PathBuf> =
             dangling_labels.iter().map(|(p, _)| folo_data::paths::normalize(p)).collect();
-        report.issues.retain(|issue| {
-            !(issue.kind == CheckKind::EmptyImage
-                && issue.message.starts_with("no label file")
-                && [folo_data::label_path_for(&issue.file), issue.file.with_extension("txt")]
-                    .iter()
-                    .any(|p| label_set.contains(&folo_data::paths::normalize(p))))
+        report.issues.retain(|i| {
+            !(is_missing_lbl(i)
+                && lbl_cands(&i.file).iter().any(|p| label_set.contains(&folo_data::paths::normalize(p))))
         });
     }
 
@@ -276,8 +254,7 @@ fn file_name_str(p: &Path) -> &str {
     p.file_name().and_then(|n| n.to_str()).unwrap_or("")
 }
 
-/// Returns every dangling symlink / junction for COCO annotation files or split/annotations directories under
-/// `root`, following `folo-data`'s COCO discovery rules.
+/// Returns every dangling symlink/junction for COCO annotation files or directories under `root`.
 pub fn coco_dangling_annotation_links(root: &Path) -> Vec<(PathBuf, String)> {
     let mut found = Vec::new();
     scan_coco_json_dir(&root.join("annotations"), &mut found, |entries| {
@@ -340,8 +317,7 @@ fn find_yolo_yaml(input_path: &Path, root: &Path) -> Option<PathBuf> {
 }
 
 fn parse_yaml_split_paths(text: &str) -> Vec<String> {
-    let mut active_split = false;
-    let mut raw_paths = Vec::new();
+    let (mut active_split, mut raw_paths) = (false, Vec::new());
     for line in text.strip_prefix('\u{feff}').unwrap_or(text).lines() {
         let trimmed = line.trim();
         if trimmed.is_empty() || trimmed.starts_with('#') {
@@ -359,7 +335,6 @@ fn parse_yaml_split_paths(text: &str) -> Vec<String> {
             if let Some((key, rest)) = trimmed.split_once(':')
                 && matches!(key.trim(), "train" | "val" | "valid" | "test")
             {
-                active_split = true;
                 let val = strip_yaml_comment(rest).trim();
                 if let Some(inner) = val.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
                     raw_paths.extend(
@@ -368,13 +343,13 @@ fn parse_yaml_split_paths(text: &str) -> Vec<String> {
                             .map(|item| unquote_yaml_scalar(item.trim()))
                             .filter(|s| !s.is_empty()),
                     );
-                    active_split = false;
                 } else if !val.is_empty() && !matches!(val, "null" | "~") {
                     let s = unquote_yaml_scalar(val);
                     if !s.is_empty() {
                         raw_paths.push(s);
                     }
-                    active_split = false;
+                } else {
+                    active_split = true;
                 }
             }
         }
@@ -456,8 +431,6 @@ fn yaml_split_candidate_groups(yaml: &Path, root: &Path) -> Vec<Vec<PathBuf>> {
         .collect()
 }
 
-/// Guarded diagnostic split candidate paths that [`enrich_dangling_symlinks`] may inspect for a YOLO dataset,
-/// returned so [`Index::build`](super::Index::build) watches them before fingerprinting.
 pub(crate) fn diagnostic_watch_paths(input_path: &Path, root: &Path, format: Format) -> Vec<PathBuf> {
     if format != Format::Yolo {
         return Vec::new();

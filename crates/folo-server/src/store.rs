@@ -1,15 +1,10 @@
-//! The [`Store`] trait: everything the HTTP handlers need, independent of where the data comes from.
-//!
-//! Two implementations: [`crate::mock::MockStore`] (deterministic synthetic data, `folo serve --mock`) and
-//! [`crate::real::RealStore`] (datasets on disk, training runs, models and inference on the FOLO engine). Methods
-//! are synchronous; handlers run the ones that may touch the disk or burn CPU on tokio's blocking pool. A third
-//! lives in folo-mcp: `folo_mcp::proxy::HttpStore`, which forwards the request / response calls to a running
-//! `folo serve` (its `subscribe` answers `not_implemented`).
+//! The [`Store`] trait backing HTTP handlers and MCP tools (`MockStore`, `RealStore`, `HttpStore`).
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use axum::body::Bytes;
+use axum::http::StatusCode;
 use folo_api::{
     BenchmarkReport, BenchmarkRequest, Capabilities, CliCommand, CloudConnection, CloudInstance,
     CloudOfferList, CloudProvider, ConnectCloud, CreateUpload, Dataset, DatasetFormat, ExportResult,
@@ -19,7 +14,7 @@ use folo_api::{
 };
 use tokio::sync::broadcast;
 
-use crate::error::Result;
+use crate::error::{Error, Result};
 
 #[path = "store_diag.rs"]
 mod diag;
@@ -55,7 +50,7 @@ pub struct ImageQuery {
 /// Filter and page of `GET /api/datasets/{id}/issues`.
 #[derive(Clone, Debug, Default)]
 pub struct IssueQuery {
-    /// Only issues of this kind (one of [`folo_api::ISSUE_KINDS`]).
+    /// Only issues of this kind.
     pub kind: Option<String>,
     /// Only issues of this severity.
     pub severity: Option<folo_api::IssueSeverity>,
@@ -66,11 +61,9 @@ pub struct IssueQuery {
 }
 
 impl IssueQuery {
-    /// The page of `issues` this query selects, with the counts of all of them, computed in a single pass.
+    /// Returns the page of `issues` selected by this query along with total counts in a single pass.
     pub fn page<'a>(&self, issues: impl Iterator<Item = &'a folo_api::DatasetIssue>) -> folo_api::IssuePage {
-        let mut total = 0u64;
-        let mut page = Vec::new();
-        let mut counts = folo_api::IssueCounts::default();
+        let (mut total, mut page, mut counts) = (0u64, Vec::new(), folo_api::IssueCounts::default());
         for i in issues {
             match i.severity {
                 folo_api::IssueSeverity::Error => counts.error += 1,
@@ -95,10 +88,10 @@ impl IssueQuery {
     }
 }
 
-/// Selection of `GET /api/runs/{id}/metrics`: the cursors first (feature `run_cursors`), then the thinning.
+/// Selection of `GET /api/runs/{id}/metrics`: cursors first, then step thinning.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MetricsQuery {
-    /// Keep every `every`-th step (and always the latest one); 1 keeps them all.
+    /// Keep every `every`-th step (and always the latest); 1 keeps all.
     pub every: u64,
     /// Only steps with `step > after_step`.
     pub after_step: Option<u64>,
@@ -113,12 +106,12 @@ impl Default for MetricsQuery {
 }
 
 impl MetricsQuery {
-    /// The whole history, thinned to every `every`-th step.
+    /// Full history thinned to every `every`-th step.
     pub fn every(every: u64) -> MetricsQuery {
         MetricsQuery { every, ..MetricsQuery::default() }
     }
 
-    /// What this query selects of a run's full history `m`.
+    /// Filters and thins `m` according to this query.
     pub fn select(&self, mut m: RunMetrics) -> RunMetrics {
         if let Some(after) = self.after_step {
             m.steps.retain(|s| s.step > after);
@@ -139,9 +132,7 @@ impl MetricsQuery {
 pub struct LogsQuery {
     /// Most lines answered.
     pub limit: usize,
-    /// The lines after the first `after` of the log (the oldest `limit` of them) instead of the last `limit` lines
-    /// (feature `run_cursors`). `RunLogs::total` still reports the full log length; a paginated poller advances its
-    /// cursor to `after + lines.len()`.
+    /// If set, return the oldest `limit` lines after index `after` instead of the last `limit` lines.
     pub after: Option<u64>,
 }
 
@@ -151,7 +142,7 @@ impl LogsQuery {
         LogsQuery { limit, after: None }
     }
 
-    /// What this query selects of a run's whole log `lines` (oldest first), with the log's length.
+    /// Selects the requested slice of `lines` along with total length.
     pub fn select(&self, lines: Vec<LogLine>) -> RunLogs {
         let total = lines.len() as u64;
         let skip = match self.after {
@@ -169,33 +160,32 @@ pub struct ImageData {
     pub content_type: &'static str,
     /// File contents.
     pub bytes: Vec<u8>,
-    /// True when the bytes never change for this URL (mock images), so clients may cache them forever.
+    /// True when the bytes never change for this URL (immutable caching).
     pub immutable: bool,
 }
 
 /// Which weights file `GET /api/models/{id}/weights` serves.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum WeightsFormat {
-    /// The model's `.folo` file as stored (a run model is its full training checkpoint).
+    /// Stored `.folo` file.
     #[default]
     Stored,
-    /// The `folo-f16` export (fused EMA weights in F16), created on first request and cached.
+    /// Cached `folo-f16` export.
     F16,
-    /// The ONNX export with these switches (`POST /api/models/{id}/export` with `format: onnx`), created on first
-    /// request and cached.
+    /// Cached ONNX export with these switches.
     Onnx(folo_api::OnnxSwitches),
 }
 
 /// Where the bytes of a [`Weights`] come from.
 #[derive(Debug)]
 pub enum WeightsBody {
-    /// An open file, streamed from its start (at most [`Weights::len`] bytes are sent).
+    /// An open file, streamed from its start.
     File(std::fs::File),
-    /// Bytes in memory (the mock store's generated files).
-    Bytes(axum::body::Bytes),
+    /// Bytes in memory.
+    Bytes(Bytes),
 }
 
-/// A model's weights file with its HTTP validators (`GET /api/models/{id}/weights`).
+/// A model's weights file with its HTTP validators.
 #[derive(Debug)]
 pub struct Weights {
     /// The bytes.
@@ -204,30 +194,21 @@ pub struct Weights {
     pub len: u64,
     /// Last modification (`Last-Modified`).
     pub modified: std::time::SystemTime,
-    /// Strong ETag, quoted (`"..."`): it changes whenever the bytes do.
+    /// Strong ETag, quoted (`"..."`).
     pub etag: String,
-    /// Suggested file name (`Content-Disposition`), e.g. `shapes-n-best.folo`.
+    /// Suggested file name (`Content-Disposition`).
     pub file_name: String,
 }
 
 impl Weights {
-    /// Opens `path` for streaming ([`Weights::from_file`]). A missing file is `model_not_found` with `id`.
-    pub fn open(path: &std::path::Path, id: &str, file_name: String) -> Result<Weights> {
+    /// Opens `path` for streaming. A missing file is `model_not_found`.
+    pub fn open(path: &Path, id: &str, file_name: String) -> Result<Weights> {
         let file = std::fs::File::open(path).map_err(|e| weights_io(e, path, id))?;
         Weights::from_file(file, path, id, file_name)
     }
 
-    /// Weights streamed from `file` (opened from `path`). The length, modification time and ETag come from the
-    /// open handle, so they describe the bytes sent even when the file is replaced or removed meanwhile. The ETag
-    /// is the size and the modification time in nanoseconds: every writer of `.folo` files replaces them whole,
-    /// which gives the new file a new modification time (a replacement that keeps both the size and the exact
-    /// modification time, e.g. `touch -r`, is not noticed).
-    pub fn from_file(
-        file: std::fs::File,
-        path: &std::path::Path,
-        id: &str,
-        file_name: String,
-    ) -> Result<Weights> {
+    /// Builds [`Weights`] from an already-opened file handle.
+    pub fn from_file(file: std::fs::File, path: &Path, id: &str, file_name: String) -> Result<Weights> {
         let meta = file.metadata().map_err(|e| weights_io(e, path, id))?;
         let modified = meta.modified().map_err(|e| weights_io(e, path, id))?;
         let nanos = modified.duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
@@ -242,11 +223,11 @@ impl Weights {
     }
 }
 
-/// `400 invalid_body` for ONNX switches on a `folo-f16` export (every [`Store::export_model`] checks this).
+/// Rejects ONNX switches on a non-ONNX export.
 pub fn check_export(spec: &ExportSpec) -> Result<()> {
     if spec.format != folo_api::ExportFormat::Onnx && spec.onnx.any() {
-        return Err(crate::error::Error::new(
-            axum::http::StatusCode::BAD_REQUEST,
+        return Err(Error::new(
+            StatusCode::BAD_REQUEST,
             "invalid_body",
             "decode, dynamic and half only apply to format onnx",
         )
@@ -255,15 +236,14 @@ pub fn check_export(spec: &ExportSpec) -> Result<()> {
     Ok(())
 }
 
-/// The longest run name `POST /api/runs` takes, in characters (as long as a dataset's name may be).
+/// Maximum run name length in characters.
 pub const MAX_RUN_NAME_CHARS: usize = 64;
 
-/// `400 invalid_config` for a run name over [`MAX_RUN_NAME_CHARS`] (every store's `create_run` checks this): one long
-/// name would otherwise widen every list that shows runs and their models.
+/// Rejects run names exceeding [`MAX_RUN_NAME_CHARS`].
 pub fn check_run_name(name: &str) -> Result<()> {
     if name.chars().count() > MAX_RUN_NAME_CHARS {
-        return Err(crate::error::Error::new(
-            axum::http::StatusCode::BAD_REQUEST,
+        return Err(Error::new(
+            StatusCode::BAD_REQUEST,
             "invalid_config",
             format!("name: must be at most {MAX_RUN_NAME_CHARS} characters"),
         )
@@ -272,35 +252,27 @@ pub fn check_run_name(name: &str) -> Result<()> {
     Ok(())
 }
 
-/// The name of a run created without one: `<dataset name>-<size>` (`shapes-n`), the dataset's name shortened so the
-/// whole stays within [`MAX_RUN_NAME_CHARS`] (a run's config read back can be sent as a new run again).
+/// Default run name `<dataset>-<size>`, shortened to fit [`MAX_RUN_NAME_CHARS`].
 pub fn default_run_name(dataset: &str, arch: folo_api::Arch) -> String {
-    let size = arch.as_str().trim_start_matches("folo-");
-    let room = MAX_RUN_NAME_CHARS.saturating_sub(size.chars().count() + 1);
-    let base: String = dataset.chars().take(room).collect();
-    format!("{}-{size}", base.trim_end())
+    default_run_name_for_arch(dataset, arch.as_str())
 }
 
-/// An IO error on the weights file of model `id`: `model_not_found` when the file is gone, else `internal`.
-pub fn weights_io(e: std::io::Error, path: &std::path::Path, id: &str) -> crate::error::Error {
+/// Maps an IO error on model `id`'s weights file to `model_not_found` or `internal`.
+pub fn weights_io(e: std::io::Error, path: &Path, id: &str) -> Error {
     if e.kind() == std::io::ErrorKind::NotFound {
-        crate::error::Error::not_found("model", id)
+        Error::not_found("model", id)
     } else {
-        crate::error::Error::internal(format!("{}: {e}", path.display()))
+        Error::internal(format!("{}: {e}", path.display()))
     }
 }
 
-/// The file name a model's weights are offered under: its name reduced to `A-Z a-z 0-9 . _ -` (anything else
-/// becomes `_`, outer dots are dropped, at most 200 characters, so it is a file name on every OS), then `.folo`,
-/// `-f16.folo` for the f16 export, or, as `POST /api/models/{id}/export` names its files, `.onnx` with the
-/// switches' suffix (`-decoded`, `-f16`, `-decoded-f16`: [`folo_api::OnnxSwitches::file_suffix`]).
+/// Sanitizes `model_name` into a portable download file name for `format`.
 pub fn weights_file_name(model_name: &str, format: WeightsFormat) -> String {
     let stem: String = model_name
         .chars()
         .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') { c } else { '_' })
         .take(200)
         .collect();
-    // No leading dot (a hidden file) and no trailing one (Windows drops it).
     let stem = match stem.trim_matches('.') {
         "" => "model",
         s => s,
@@ -325,12 +297,11 @@ pub struct PredictInput {
     pub iou: f32,
     /// Maximum detections.
     pub max_det: u32,
-    /// Optional SAHI tiled inference or Test-Time Augmentation settings.
+    /// Optional SAHI tiled inference or TTA settings.
     pub options: PredictOptions,
-    /// Optional per-class confidence thresholds (`class_id -> conf` in `0.0..=1.0`). Classes absent from the map
-    /// fall back to `conf`.
+    /// Optional per-class confidence thresholds (`class_id -> conf` in `0.0..=1.0`).
     pub per_class_conf: Option<std::collections::BTreeMap<u32, f32>>,
-    /// When `true`, keep detections with `score >= threshold` (matching calibrated F1 operating points).
+    /// Keep detections with `score >= threshold` when true.
     pub conf_inclusive: bool,
 }
 
@@ -348,7 +319,7 @@ pub enum PredictSource {
     },
 }
 
-/// A validated `POST /api/runs/{id}/queue` body ([`QueueMove::parse`]).
+/// Validated `POST /api/runs/{id}/queue` move.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum QueueMove {
     /// To the front.
@@ -359,19 +330,18 @@ pub enum QueueMove {
     Down,
     /// To the back.
     Bottom,
-    /// To the front, starting it at once when nothing trains (never preempting).
+    /// To the front, starting immediately when idle.
     Start,
-    /// To this 1-based place (at least 1; past the end means the end).
+    /// To this 1-based place (at least 1).
     To(u32),
 }
 
 impl QueueMove {
-    /// The move a request asks for: exactly one of `action` and `position`, `position` at least 1; anything
-    /// else is `400 invalid_body`.
+    /// Validates a [`folo_api::QueueRequest`].
     pub fn parse(req: folo_api::QueueRequest) -> Result<QueueMove> {
         use folo_api::QueueAction as A;
         let bad = |m: &str| {
-            crate::error::Error::new(axum::http::StatusCode::BAD_REQUEST, "invalid_body", m)
+            Error::new(StatusCode::BAD_REQUEST, "invalid_body", m)
                 .hint(r#"send {"action": "top" | "up" | "down" | "bottom" | "start"} or {"position": 1}"#)
         };
         match (req.action, req.position) {
@@ -389,7 +359,7 @@ impl QueueMove {
         }
     }
 
-    /// The 0-based index a run at index `from` of a queue of `len` (> `from`) moves to.
+    /// 0-based destination index for moving from `from` in a queue of length `len`.
     pub fn target(self, from: usize, len: usize) -> usize {
         let last = len.saturating_sub(1);
         match self {
@@ -402,64 +372,69 @@ impl QueueMove {
     }
 }
 
-/// `501 not_implemented` of the upload methods of a store without uploads.
-fn not_uploads() -> crate::error::Error {
-    crate::error::Error::not_implemented("uploading")
-        .hint("uploads need a real server (`folo serve` without --mock)")
+fn not_uploads() -> Error {
+    Error::not_implemented("uploading").hint("uploads need a real server (`folo serve` without --mock)")
+}
+
+fn not_cloud() -> Error {
+    Error::not_implemented("cloud compute")
+        .hint("cloud compute needs a server with the `cloud` feature (GET /api/system lists its features)")
+}
+
+fn apply_arch_override(config: &mut TrainConfig, options: &mut RunOptions) -> Result<()> {
+    if let Some(parsed) = check_arch_override(options.arch.as_deref())? {
+        config.arch = parsed;
+        if !options.arch.as_deref().is_some_and(|a| a.starts_with("folo2-")) {
+            options.arch = None;
+        }
+    }
+    Ok(())
 }
 
 /// A live subscription to a run's events.
 pub struct Subscription {
-    /// The run's state right now (sent first).
+    /// Current status snapshot sent first.
     pub initial: StatusEvent,
-    /// Subsequent events. Subscribe before computing `initial`, so nothing between the two is lost.
+    /// Subsequent events.
     pub events: broadcast::Receiver<RunEvent>,
 }
 
-/// A pre-serialized SSE frame shared across concurrent subscribers so fan-out serializes each event once (`O(1)`
-/// across subscribers instead of `O(N)`).
+/// Pre-serialized SSE frame shared across concurrent subscribers.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SseFrame {
-    /// SSE `event:` name (e.g. `"status"`, `"step"`, `"job"`, `"bench"`).
+    /// SSE `event:` name.
     pub event: &'static str,
-    /// Pre-serialized JSON payload for `data:`.
+    /// Pre-serialized JSON `data:` payload.
     pub data: Arc<str>,
 }
 
 impl SseFrame {
-    /// Builds a shared frame from an event name and its JSON payload.
+    /// Builds a shared frame from an event name and JSON payload.
     pub fn new(event: &'static str, data: impl Into<Arc<str>>) -> Self {
         Self { event, data: data.into() }
     }
-
-    /// Encodes a [`RunEvent`] once for SSE broadcast.
+    /// Encodes a [`RunEvent`] for SSE broadcast.
     pub fn run(ev: &RunEvent) -> Self {
         Self::new(ev.name(), ev.data_json())
     }
-
-    /// Encodes a [`folo_api::LabelEvent`] once for SSE broadcast.
+    /// Encodes a [`folo_api::LabelEvent`] for SSE broadcast.
     pub fn label(ev: &folo_api::LabelEvent) -> Self {
         Self::new(ev.name(), ev.data_json())
     }
-
-    /// Encodes a [`folo_api::BenchEvent`] once for SSE broadcast.
+    /// Encodes a [`folo_api::BenchEvent`] for SSE broadcast.
     pub fn bench(ev: &folo_api::BenchEvent) -> Self {
         Self::new(ev.name(), ev.data_json())
     }
-
-    /// Encodes a [`folo_api::WorldEvent`] once for SSE broadcast.
+    /// Encodes a [`folo_api::WorldEvent`] for SSE broadcast.
     pub fn world(ev: &folo_api::WorldEvent) -> Self {
         Self::new(ev.name(), ev.data_json())
     }
-
-    /// Turns this shared frame into an axum SSE [`Event`](axum::response::sse::Event).
     pub(crate) fn to_sse(&self) -> axum::response::sse::Event {
         axum::response::sse::Event::default().event(self.event).data(self.data.as_ref())
     }
 }
 
-/// Live stream backing `GET /api/runs/{id}/events`: either shared pre-serialized frames or typed events for custom
-/// [`Store`] implementations that only implement [`Store::subscribe`].
+/// Live stream backing `GET /api/runs/{id}/events`.
 pub enum RunSseStream {
     /// Pre-serialized frames shared across concurrent HTTP subscribers.
     Frames(broadcast::Receiver<SseFrame>),
@@ -467,61 +442,52 @@ pub enum RunSseStream {
     Events(broadcast::Receiver<RunEvent>),
 }
 
-/// Callback atomically returning a run's current [`StatusEvent`] paired with a tail-positioned frame receiver
-/// for lag recovery (`None` once the run is deleted).
+/// Callback atomically returning a run's current [`StatusEvent`] and a tail-positioned frame receiver.
 pub type RunSseResync = Arc<dyn Fn() -> Option<(StatusEvent, broadcast::Receiver<SseFrame>)> + Send + Sync>;
 
-/// A live SSE subscription to a run's events, sharing pre-serialized payloads across concurrent clients and
-/// carrying a weak resync callback for lag recovery.
+/// Live SSE subscription to a run's events with optional lag-recovery resync callback.
 pub struct RunSseSubscription {
-    /// The run's initial `status` frame (sent first).
+    /// Initial `status` frame.
     pub initial: SseFrame,
     /// Subsequent live events.
     pub stream: RunSseStream,
-    /// Atomic status snapshot and tail-positioned receiver for lag recovery (`None` when the store does not
-    /// provide one).
+    /// Atomic status snapshot and tail-positioned receiver for lag recovery.
     pub resync: Option<RunSseResync>,
 }
 
-/// The data behind the API. See the module docs.
+/// Data store backing the HTTP and MCP APIs.
 pub trait Store: Send + Sync + 'static {
     /// True for the mock store.
     fn is_mock(&self) -> bool;
     /// GPUs to report in `/api/system`.
     fn gpus(&self) -> Vec<GpuInfo>;
-    /// Does the slow part of [`Store::gpus`] that doesn't depend on [`Store::capabilities`] having run (the real
-    /// store enumerates the adapters), so `/api/system` overlaps the two. May block; the default does nothing.
+    /// Pre-enumerates GPU adapters so `/api/system` can overlap work with [`Store::capabilities`].
     fn prepare_gpus(&self) {}
-    /// What runs with `device: auto` can use, for `/api/system`'s `capabilities` (`None`: not reported). May block
-    /// (the real store creates the GPU context on first use).
+    /// Device capabilities reported in `/api/system`.
     fn capabilities(&self) -> Option<Capabilities> {
         None
     }
-    /// FOLO's GPU buffer pool, for `/api/system`'s `gpu_pool` (`None`: no GPU in use, or the mock store).
+    /// GPU buffer pool stats for `/api/system`.
     fn gpu_pool(&self) -> Option<GpuPool> {
         None
     }
-    /// The data dir to report in `/api/system` (`None`: the mock store).
+    /// Data directory reported in `/api/system`.
     fn data_dir(&self) -> Option<&Path> {
         None
     }
-    /// The optional features of `/api/system`'s `features` that depend on the store (`folo_api::FEATURE_*`:
-    /// uploads, run cursors, checkpoints, the cloud); the ones every store has are listed by the server.
+    /// Store-dependent capability flags advertised in `/api/system`.
     fn features(&self) -> &'static [&'static str] {
         &[]
     }
-    /// The throughput table (`GET /api/system/throughput`): measured rows, then the reference rows of this server's
-    /// devices. May block (the real store resolves `device: auto`). Stores without one answer `501
-    /// not_implemented` (the default).
+    /// Throughput table (`GET /api/system/throughput`).
     fn throughput(&self) -> Result<ThroughputTable> {
-        Err(crate::error::Error::not_implemented("the throughput table"))
+        Err(Error::not_implemented("the throughput table"))
     }
-    /// How long a run of `config` would take (`POST /api/runs/estimate`), checked like `POST /api/runs`.
-    fn estimate_run(&self, config: TrainConfig) -> Result<RunEstimate> {
-        let _ = config;
-        Err(crate::error::Error::not_implemented("run estimates"))
+    /// Estimates run duration (`POST /api/runs/estimate`).
+    fn estimate_run(&self, _config: TrainConfig) -> Result<RunEstimate> {
+        Err(Error::not_implemented("run estimates"))
     }
-    /// Like [`Store::estimate_run`], with optional GPU VRAM-budget auto-batch sizing (`auto_batch`).
+    /// Like [`Store::estimate_run`], with optional GPU auto-batch sizing.
     fn estimate_run_with_auto_batch(
         &self,
         config: TrainConfig,
@@ -529,46 +495,37 @@ pub trait Store: Send + Sync + 'static {
     ) -> Result<RunEstimate> {
         check_auto_batch_options(&auto_batch)?;
         if auto_batch.enabled && config.compute.is_some() {
-            return Err(crate::error::Error::new(
-                axum::http::StatusCode::BAD_REQUEST,
+            return Err(Error::new(
+                StatusCode::BAD_REQUEST,
                 "invalid_config",
                 "auto_batch is not supported for cloud runs yet (pass an explicit integer `batch` for cloud compute)",
             ));
         }
         self.estimate_run(config)
     }
-    /// Like [`Store::estimate_run_with_auto_batch`], with optional `folo2-*` architecture override (`options.arch`).
+    /// Like [`Store::estimate_run_with_auto_batch`], with optional `folo2-*` arch override.
     fn estimate_run_with_options(
         &self,
         mut config: TrainConfig,
         mut options: RunOptions,
     ) -> Result<RunEstimate> {
         check_auto_batch_options(&options.auto_batch)?;
-        if let Some(parsed) = check_arch_override(options.arch.as_deref())? {
-            config.arch = parsed;
-            if !options.arch.as_deref().is_some_and(|a| a.starts_with("folo2-")) {
-                options.arch = None;
-            }
-        }
+        apply_arch_override(&mut config, &mut options)?;
         if options.arch.is_none() {
             return self.estimate_run_with_auto_batch(config, options.auto_batch);
         }
-        Err(crate::error::Error::not_implemented("folo2 architectures"))
+        Err(Error::not_implemented("folo2 architectures"))
     }
-    /// A few-second probe of training and inference speed (`POST /api/system/benchmark`); `409 run_active` while
-    /// a run is queued or training.
-    fn benchmark(&self, req: BenchmarkRequest) -> Result<BenchmarkReport> {
-        let _ = req;
-        Err(crate::error::Error::not_implemented("benchmark probes"))
+    /// Runs a short training/inference benchmark probe (`POST /api/system/benchmark`).
+    fn benchmark(&self, _req: BenchmarkRequest) -> Result<BenchmarkReport> {
+        Err(Error::not_implemented("benchmark probes"))
     }
 
     /// All datasets (without stats), oldest first.
     fn list_datasets(&self) -> Result<Vec<Dataset>>;
-    /// Registers a folder on disk.
+    /// Registers a dataset folder on disk.
     fn register_dataset(&self, req: RegisterDataset) -> Result<Dataset>;
-    /// Registers a folder on disk and returns `(dataset, rollback_token)` where `rollback_token` is `Some` iff this
-    /// call created a brand-new exclusive registration that may be rolled back via [`Store::delete_dataset_if_unused`].
-    /// Defaults to `(register_dataset, None)` when ownership is not tracked.
+    /// Registers a folder and returns an exclusive rollback token when a new registration was created.
     fn register_dataset_tracked(&self, req: RegisterDataset) -> Result<(Dataset, Option<String>)> {
         self.register_dataset(req).map(|ds| (ds, None))
     }
@@ -578,36 +535,24 @@ pub trait Store: Send + Sync + 'static {
     fn get_dataset(&self, id: &str) -> Result<Dataset>;
     /// A page of images.
     fn list_images(&self, id: &str, q: &ImageQuery) -> Result<folo_api::ImagePage>;
-    /// A page of the dataset's issues (the `folo dataset check` findings, computed with the stats).
+    /// A page of dataset issues.
     fn list_issues(&self, id: &str, q: &IssueQuery) -> Result<folo_api::IssuePage>;
-    /// An image (original bytes, or a JPEG thumbnail whose long side is `thumb`).
+    /// Original image bytes or a JPEG thumbnail.
     fn image(&self, id: &str, image_id: &str, thumb: Option<u32>) -> Result<ImageData>;
     /// Unregisters a dataset (never deletes files).
     fn delete_dataset(&self, id: &str) -> Result<()>;
-    /// Unregisters `id` only if its active registration matches `token`, has not been shared with another
-    /// registration, and is not referenced by any training run or benchmark (`409 dataset_in_use` otherwise).
-    /// Defaults to refusing so stores that cannot prove exclusivity never unregister a live dataset.
-    fn delete_dataset_if_unused(&self, id: &str, token: &str) -> Result<()> {
-        let _ = token;
-        Err(crate::error::Error::conflict(
-            "dataset_in_use",
-            format!("dataset '{id}' cannot be verified unused"),
-        ))
+    /// Unregisters `id` only if its registration still matches `token` and is unused.
+    fn delete_dataset_if_unused(&self, id: &str, _token: &str) -> Result<()> {
+        Err(Error::conflict("dataset_in_use", format!("dataset '{id}' cannot be verified unused")))
     }
-    /// Unregisters a dataset and deletes its folder, which must be one this server wrote under `<data dir>/datasets`
-    /// (a generated sample set, a labeling job's export, an upload); any other is `400 invalid_query`.
-    fn delete_dataset_files(&self, id: &str) -> Result<()> {
-        let _ = id;
-        Err(crate::error::Error::new(
-            axum::http::StatusCode::BAD_REQUEST,
-            "invalid_query",
-            "this server does not delete dataset files".to_string(),
-        ))
+    /// Unregisters a managed dataset and deletes its folder under `<data dir>/datasets`.
+    fn delete_dataset_files(&self, _id: &str) -> Result<()> {
+        Err(Error::new(StatusCode::BAD_REQUEST, "invalid_query", "this server does not delete dataset files"))
     }
 
     /// All models, newest first.
     fn list_models(&self) -> Result<Vec<Model>>;
-    /// All models together with their canonical architecture name (e.g. `"folo-n"` or `"folo2-n"`), newest first.
+    /// All models paired with their canonical architecture string, newest first.
     fn list_models_with_arch(&self) -> Result<Vec<(Model, String)>> {
         Ok(self
             .list_models()?
@@ -620,11 +565,11 @@ pub trait Store: Send + Sync + 'static {
     }
     /// One model.
     fn get_model(&self, id: &str) -> Result<Model>;
-    /// Exact architecture name of model `id` (e.g. `"folo-n"` or `"folo2-n"`).
+    /// Canonical architecture string of model `id`.
     fn model_arch(&self, id: &str) -> Result<String> {
         Ok(self.get_model(id)?.arch.as_str().to_string())
     }
-    /// One model together with its canonical architecture name (avoids double lookup in `GET /api/models/{id}`).
+    /// One model paired with its canonical architecture string.
     fn get_model_with_arch(&self, id: &str) -> Result<(Model, String)> {
         Ok((self.get_model(id)?, self.model_arch(id)?))
     }
@@ -632,62 +577,47 @@ pub trait Store: Send + Sync + 'static {
     fn model_eval(&self, id: &str) -> Result<ModelEval>;
     /// Exports a model.
     fn export_model(&self, id: &str, spec: ExportSpec) -> Result<ExportResult>;
-    /// A model's weights file (`GET /api/models/{id}/weights`). Stores without files answer
-    /// `501 not_implemented` (the default).
-    fn model_weights(&self, id: &str, format: WeightsFormat) -> Result<Weights> {
-        let _ = format;
+    /// Model weights stream (`GET /api/models/{id}/weights`).
+    fn model_weights(&self, id: &str, _format: WeightsFormat) -> Result<Weights> {
         self.get_model(id)?;
-        Err(crate::error::Error::not_implemented("downloading weights"))
+        Err(Error::not_implemented("downloading weights"))
     }
 
     /// All runs, newest first.
     fn list_runs(&self) -> Result<Vec<Run>>;
-    /// Starts a run.
+    /// Starts a training run.
     fn create_run(&self, config: TrainConfig) -> Result<Run>;
-    /// Starts a run with optional GPU VRAM-budget auto-batch sizing (`batch: "auto"` / `auto_batch: true`).
-    /// When `auto_batch` is disabled, delegates to [`Store::create_run`].
+    /// Starts a run with optional GPU auto-batch sizing.
     fn create_run_with_auto_batch(&self, config: TrainConfig, auto_batch: AutoBatchOptions) -> Result<Run> {
         check_auto_batch_options(&auto_batch)?;
         if !auto_batch.enabled {
             return self.create_run(config);
         }
-        Err(crate::error::Error::not_implemented("auto-batch training"))
+        Err(Error::not_implemented("auto-batch training"))
     }
-    /// Starts a run with optional auto-batch, `folo2-*` architecture override, and cloud spot preemption retries.
+    /// Starts a run with optional auto-batch, `folo2-*` arch override, and cloud preemption retries.
     fn create_run_with_options(&self, mut config: TrainConfig, mut options: RunOptions) -> Result<Run> {
         check_auto_batch_options(&options.auto_batch)?;
         check_max_preempt_retries(options.max_preempt_retries, config.compute.is_some())?;
-        if let Some(parsed) = check_arch_override(options.arch.as_deref())? {
-            config.arch = parsed;
-            if !options.arch.as_deref().is_some_and(|a| a.starts_with("folo2-")) {
-                options.arch = None;
-            }
-        }
+        apply_arch_override(&mut config, &mut options)?;
         if options.arch.is_none() && options.max_preempt_retries.is_none() {
             return self.create_run_with_auto_batch(config, options.auto_batch);
         }
         if options.arch.is_some() {
-            return Err(crate::error::Error::not_implemented("folo2 architectures"));
+            return Err(Error::not_implemented("folo2 architectures"));
         }
-        Err(crate::error::Error::not_implemented("per-run cloud preemption retries"))
+        Err(Error::not_implemented("per-run cloud preemption retries"))
     }
-    /// Resumes a `stopped` or `failed` run (same id) from its last checkpoint: `POST /api/runs` with
-    /// `resume_run_id`. `fields` are the body's other fields, which must match the run's config (`device` may
-    /// change). Stores without resumable runs answer `501 not_implemented`.
-    fn resume_run(&self, id: &str, fields: &serde_json::Map<String, serde_json::Value>) -> Result<Run> {
-        let _ = fields;
+    /// Resumes a stopped or failed run from its last checkpoint.
+    fn resume_run(&self, id: &str, _fields: &serde_json::Map<String, serde_json::Value>) -> Result<Run> {
         self.get_run(id)?;
-        Err(crate::error::Error::not_implemented("resuming runs"))
+        Err(Error::not_implemented("resuming runs"))
     }
-    /// Starts a new run that continues the training state stored in model `checkpoint`'s file (`POST /api/runs`
-    /// with `checkpoint`): `404 model_not_found`, `422 invalid_weights` when the file is not a full checkpoint.
-    /// `config` is checked as for [`Store::create_run`]. Stores without checkpoints answer `501 not_implemented`.
-    fn continue_run(&self, checkpoint: &str, config: TrainConfig) -> Result<Run> {
-        let _ = (checkpoint, config);
-        Err(crate::error::Error::not_implemented("continuing a checkpoint"))
+    /// Starts a new run continuing from a checkpoint model.
+    fn continue_run(&self, _checkpoint: &str, _config: TrainConfig) -> Result<Run> {
+        Err(Error::not_implemented("continuing a checkpoint"))
     }
-    /// Like [`Store::continue_run`], forwarding per-run [`RunOptions`] such as `max_preempt_retries` for cloud
-    /// checkpoint continuations.
+    /// Like [`Store::continue_run`], forwarding per-run [`RunOptions`].
     fn continue_run_with_options(
         &self,
         checkpoint: &str,
@@ -696,43 +626,38 @@ pub trait Store: Send + Sync + 'static {
     ) -> Result<Run> {
         check_max_preempt_retries(options.max_preempt_retries, config.compute.is_some())?;
         if options.max_preempt_retries.is_some() {
-            return Err(crate::error::Error::not_implemented("per-run cloud preemption retries"));
+            return Err(Error::not_implemented("per-run cloud preemption retries"));
         }
         self.continue_run(checkpoint, config)
     }
     /// One run.
     fn get_run(&self, id: &str) -> Result<Run>;
-    /// One run together with its cloud spot preemption auto-resume status, if it is a cloud run.
+    /// One run paired with its cloud spot preemption status if applicable.
     fn get_run_with_preemption(&self, id: &str) -> Result<(Run, Option<CloudPreemptionStatus>)> {
         Ok((self.get_run(id)?, None))
     }
-    /// `GET /api/runs/{id}/cli`: the `folo train` command of the run's config on this machine
-    /// ([`crate::cli::train_command`]). Stores without one answer `501 not_implemented` (the default).
-    fn run_cli(&self, id: &str) -> Result<CliCommand> {
-        let _ = id;
-        Err(crate::error::Error::not_implemented("the CLI command of a run"))
+    /// Equivalent `folo train` CLI command for a run.
+    fn run_cli(&self, _id: &str) -> Result<CliCommand> {
+        Err(Error::not_implemented("the CLI command of a run"))
     }
-    /// Requests a stop.
+    /// Requests a run stop.
     fn stop_run(&self, id: &str) -> Result<Run>;
-    /// Moves a run that waits in the training queue (`POST /api/runs/{id}/queue`): `409 run_not_queued` when it
-    /// does not wait there. Stores without a queue answer `501 not_implemented` (the default).
-    fn move_run(&self, id: &str, mv: QueueMove) -> Result<Run> {
-        let _ = mv;
+    /// Moves a queued run in the training queue.
+    fn move_run(&self, id: &str, _mv: QueueMove) -> Result<Run> {
         self.get_run(id)?;
-        Err(crate::error::Error::not_implemented("moving queued runs"))
+        Err(Error::not_implemented("moving queued runs"))
     }
-    /// Deletes a run that is not active.
+    /// Deletes an inactive run.
     fn delete_run(&self, id: &str) -> Result<()>;
-    /// The run's metric history, as `q` selects it.
+    /// Selected run metrics.
     fn run_metrics(&self, id: &str, q: &MetricsQuery) -> Result<RunMetrics>;
-    /// Validation samples of an epoch (latest finished epoch when `None`).
+    /// Validation samples for an epoch (latest when `None`).
     fn run_samples(&self, id: &str, epoch: Option<u32>) -> Result<RunSamples>;
-    /// The run's log lines `q` selects, oldest first, with the length of the whole log.
+    /// Selected run log lines.
     fn run_logs(&self, id: &str, q: &LogsQuery) -> Result<RunLogs>;
-    /// Subscribes to a run's live events. Must be called inside a tokio runtime.
+    /// Subscribes to a run's live events (must be called inside a tokio runtime).
     fn subscribe(&self, id: &str) -> Result<Subscription>;
-    /// Subscribes to a run's live events as pre-serialized [`SseFrame`]s for HTTP SSE fan-out, with an optional
-    /// weak resync callback for lag recovery. The default delegates to [`Store::subscribe`].
+    /// Subscribes to a run's live events as shared SSE frames.
     fn subscribe_sse(&self, id: &str) -> Result<RunSseSubscription> {
         let sub = self.subscribe(id)?;
         Ok(RunSseSubscription {
@@ -744,9 +669,7 @@ pub trait Store: Send + Sync + 'static {
 
     /// Runs inference on one image.
     fn predict(&self, input: PredictInput) -> Result<PredictResponse>;
-
-    /// Runs inference on one image with optional post-processing overrides (`fusion`, `score`, `fusion_iou`,
-    /// `nms_kind`, `iou_alpha`). Delegates to [`Store::predict`] when `postproc` is default.
+    /// Runs inference with optional post-processing overrides.
     fn predict_with_postproc(
         &self,
         input: PredictInput,
@@ -756,12 +679,9 @@ pub trait Store: Send + Sync + 'static {
         if postproc.is_default() {
             return self.predict(input);
         }
-        Err(crate::error::Error::not_implemented("prediction post-processing overrides"))
+        Err(Error::not_implemented("prediction post-processing overrides"))
     }
-
-    /// Exports a model (`POST /api/models/{id}/export`), optionally with independent ONNX dynamic axes
-    /// (`dynamic_batch`, `dynamic_hw`). Uniform axes (`NONE` or `ALL`) delegate to [`Store::export_model`]; split
-    /// axes return `501 not_implemented` unless overridden.
+    /// Exports a model with optional independent ONNX dynamic axes.
     fn export_model_with_axes(
         &self,
         id: &str,
@@ -773,63 +693,47 @@ pub trait Store: Send + Sync + 'static {
             spec.onnx.dynamic = axes.batch;
             return self.export_model(id, spec);
         }
-        Err(crate::error::Error::not_implemented("split ONNX dynamic axes"))
+        Err(Error::not_implemented("split ONNX dynamic axes"))
     }
 
-    /// Evaluates a model on a dataset split (`POST /api/val`, the MCP `val` tool). Stores without an evaluator
-    /// answer `501 not_implemented` (the default).
-    fn val(&self, req: ValRequest) -> Result<ValReport> {
-        let _ = req;
-        Err(crate::error::Error::not_implemented("validation"))
+    /// Evaluates a model on a dataset split (`POST /api/val`).
+    fn val(&self, _req: ValRequest) -> Result<ValReport> {
+        Err(Error::not_implemented("validation"))
     }
-
-    /// Evaluates a model on a dataset split, optionally computing per-image error diagnostics. When `diag` is
-    /// `None`, delegates to [`Store::val`].
+    /// Evaluates a model with optional per-image error diagnostics.
     fn val_with_diagnostics(
         &self,
         req: ValRequest,
         diag: Option<ValDiagConfig>,
     ) -> Result<(ValReport, Option<ValDiagnostics>)> {
-        let Some(cfg) = diag else {
-            return self.val(req).map(|r| (r, None));
-        };
+        let Some(cfg) = diag else { return self.val(req).map(|r| (r, None)) };
         check_val_diag_config(&cfg)?;
-        Err(crate::error::Error::not_implemented("validation diagnostics"))
+        Err(Error::not_implemented("validation diagnostics"))
     }
-
-    /// Evaluates a model on a dataset split, returning the report, optional per-image diagnostics, and calibrated
-    /// global/per-class F1 thresholds (`thresholds`). Defaults to [`Store::val_with_diagnostics`] with
-    /// `thresholds: None`.
+    /// Evaluates a model returning report, optional diagnostics, and calibrated F1 thresholds.
     fn val_extended(&self, req: ValRequest, diag: Option<ValDiagConfig>) -> Result<ValExtended> {
         let (report, diagnostics) = self.val_with_diagnostics(req, diag)?;
         Ok(ValExtended { report, diagnostics, thresholds: None })
     }
 
-    /// Starts an upload session (`POST /api/uploads`), or answers with what an earlier upload with the same
-    /// `fingerprint` became. Stores without uploads answer `501 not_implemented` (the default, also for the other
-    /// upload methods).
-    fn create_upload(&self, req: CreateUpload) -> Result<UploadCreated> {
-        let _ = req;
+    /// Starts an upload session.
+    fn create_upload(&self, _req: CreateUpload) -> Result<UploadCreated> {
         Err(not_uploads())
     }
-    /// An upload session (`GET /api/uploads/{id}`).
-    fn get_upload(&self, id: &str) -> Result<Upload> {
-        let _ = id;
+    /// Fetches an upload session.
+    fn get_upload(&self, _id: &str) -> Result<Upload> {
         Err(not_uploads())
     }
-    /// Part `part` of an upload's stream (`PUT /api/uploads/{id}/parts/{n}`).
-    fn upload_part(&self, id: &str, part: u32, bytes: Bytes) -> Result<Upload> {
-        let _ = (id, part, bytes);
+    /// Uploads one part of an upload session.
+    fn upload_part(&self, _id: &str, _part: u32, _bytes: Bytes) -> Result<Upload> {
         Err(not_uploads())
     }
-    /// Ends an upload and registers what it holds (`POST /api/uploads/{id}/complete`).
-    fn complete_upload(&self, id: &str) -> Result<Uploaded> {
-        let _ = id;
+    /// Completes an upload and registers its dataset/weights.
+    fn complete_upload(&self, _id: &str) -> Result<Uploaded> {
         Err(not_uploads())
     }
-    /// Drops an upload session and what it received (`DELETE /api/uploads/{id}`).
-    fn delete_upload(&self, id: &str) -> Result<()> {
-        let _ = id;
+    /// Deletes an upload session.
+    fn delete_upload(&self, _id: &str) -> Result<()> {
         Err(not_uploads())
     }
 
@@ -839,109 +743,83 @@ pub trait Store: Send + Sync + 'static {
         None
     }
 
-    /// The cloud providers this server knows (`GET /api/cloud/providers`). Stores without cloud compute answer `501
-    /// not_implemented` (the default, also for the other cloud methods).
+    /// Lists known cloud providers.
     fn cloud_providers(&self) -> Result<Vec<CloudProvider>> {
         Err(not_cloud())
     }
-    /// The cloud connections, oldest first (`GET /api/cloud/connections`).
+    /// Lists cloud connections, oldest first.
     fn cloud_connections(&self) -> Result<Vec<CloudConnection>> {
         Err(not_cloud())
     }
-    /// Makes a cloud connection, its values checked with the provider first (`POST /api/cloud/connections`).
-    fn connect_cloud(&self, req: ConnectCloud) -> Result<CloudConnection> {
-        let _ = req;
+    /// Creates a verified cloud connection.
+    fn connect_cloud(&self, _req: ConnectCloud) -> Result<CloudConnection> {
         Err(not_cloud())
     }
-    /// Checks a connection's credentials again (`POST /api/cloud/connections/{id}/check`).
-    fn check_cloud(&self, id: &str) -> Result<CloudConnection> {
-        let _ = id;
+    /// Re-verifies a cloud connection.
+    fn check_cloud(&self, _id: &str) -> Result<CloudConnection> {
         Err(not_cloud())
     }
-    /// Forgets a connection (`DELETE /api/cloud/connections/{id}`): `409 connection_in_use` while it has live
-    /// instances or active runs.
-    fn disconnect_cloud(&self, id: &str) -> Result<()> {
-        let _ = id;
+    /// Removes an unused cloud connection.
+    fn disconnect_cloud(&self, _id: &str) -> Result<()> {
         Err(not_cloud())
     }
-    /// What a connection can run on (`GET /api/cloud/connections/{id}/offers`), cached unless `refresh`.
-    fn cloud_offers(&self, id: &str, refresh: bool) -> Result<CloudOfferList> {
-        let _ = (id, refresh);
+    /// Lists GPU offers for a cloud connection.
+    fn cloud_offers(&self, _id: &str, _refresh: bool) -> Result<CloudOfferList> {
         Err(not_cloud())
     }
-    /// The instances this server launched (`GET /api/cloud/instances`).
+    /// Lists launched cloud instances.
     fn cloud_instances(&self) -> Result<Vec<CloudInstance>> {
         Err(not_cloud())
     }
-    /// Terminates an instance now (`DELETE /api/cloud/instances/{id}`).
-    fn terminate_instance(&self, id: &str) -> Result<CloudInstance> {
-        let _ = id;
+    /// Terminates a cloud instance.
+    fn terminate_instance(&self, _id: &str) -> Result<CloudInstance> {
         Err(not_cloud())
     }
 
-    /// The agent-labeling service behind `/api/label` (docs/API.md, Agent labeling). Stores without one answer
-    /// `501 not_implemented` (the default).
+    /// Agent-labeling service behind `/api/label`.
     fn labeler(&self) -> Result<&crate::label::Labeler> {
-        Err(crate::error::Error::not_implemented("agent labeling"))
+        Err(Error::not_implemented("agent labeling"))
     }
-    /// `POST /api/label/jobs/{id}/dataset`: writes the job's labeled images as a YOLO dataset under the data dir
-    /// and registers it. A folder that cannot be registered is removed again.
+    /// Exports a labeling job as a YOLO dataset and registers it.
     fn label_dataset(&self, id: &str, req: LabelDatasetRequest) -> Result<Dataset> {
         let labeler = self.labeler()?;
         let written = labeler.write_dataset(id, &req)?;
-        let registered = self.register_dataset(RegisterDataset {
-            name: Some(written.name.clone()),
-            path: written.path.to_string_lossy().into_owned(),
-            format: DatasetFormat::Yolo,
-        });
-        let dataset = registered.inspect_err(|_| {
-            let _ = std::fs::remove_dir_all(&written.path);
-        })?;
+        let dataset = self
+            .register_dataset(RegisterDataset {
+                name: Some(written.name.clone()),
+                path: written.path.to_string_lossy().into_owned(),
+                format: DatasetFormat::Yolo,
+            })
+            .inspect_err(|_| {
+                let _ = std::fs::remove_dir_all(&written.path);
+            })?;
         labeler.set_dataset(written, &dataset);
         Ok(dataset)
     }
 
-    /// The vision-benchmarks service behind `/api/bench` (docs/API.md, Vision benchmarks). Stores without one
-    /// answer `501 not_implemented` (the default).
+    /// Vision-benchmarks service behind `/api/bench`.
     fn benches(&self) -> Result<&crate::bench::Benches> {
-        Err(crate::error::Error::not_implemented("vision benchmarks")
+        Err(Error::not_implemented("vision benchmarks")
             .hint("vision benchmarks need a real server (`folo serve` without --mock)"))
     }
-
-    /// The world-models service behind `/api/world` (docs/API.md, World models). Stores without one answer
-    /// `501 not_implemented` (the default).
+    /// World-models service behind `/api/world`.
     fn worlds(&self) -> Result<&dyn crate::world::WorldStore> {
-        Err(crate::error::Error::not_implemented("this store does not implement world models"))
+        Err(Error::not_implemented("this store does not implement world models"))
     }
-    /// Checks a run's settings as `POST /api/runs` would, all but its dataset (a self-improvement loop checks its
-    /// students' runs before their datasets exist). The default takes them as they are.
-    fn check_run(&self, config: &TrainConfig) -> Result<()> {
-        let _ = config;
+    /// Validates a run config without checking its dataset.
+    fn check_run(&self, _config: &TrainConfig) -> Result<()> {
         Ok(())
     }
-    /// The file of image `image_id` of dataset `id` (what a benchmark copies, and a loop's pool reads). Stores
-    /// without files answer `501 not_implemented` (the default).
-    fn dataset_image_path(&self, id: &str, image_id: &str) -> Result<std::path::PathBuf> {
-        let _ = (id, image_id);
-        Err(crate::error::Error::not_implemented("reading dataset files"))
+    /// File path of image `image_id` in dataset `id`.
+    fn dataset_image_path(&self, _id: &str, _image_id: &str) -> Result<PathBuf> {
+        Err(Error::not_implemented("reading dataset files"))
     }
-    /// Effective root folder of dataset `id` (`Index.root`, which honors a YOLO `data.yaml`'s `path:` override)
-    /// when known in this process (`None` for mock procedural datasets or remote proxy stores).
-    fn dataset_root(&self, id: &str) -> Result<Option<std::path::PathBuf>> {
-        let _ = id;
+    /// Effective root folder of dataset `id` when local.
+    fn dataset_root(&self, _id: &str) -> Result<Option<PathBuf>> {
         Ok(None)
     }
-
-    /// Called once when the server shuts down: stop background work (the real store stops the active run at a
-    /// batch boundary, keeping its last checkpoint, drops upload sessions and leaves cloud runs to their workers).
-    /// Blocking; the default does nothing.
+    /// Graceful server shutdown hook.
     fn shutdown(&self) {}
-}
-
-/// `501 not_implemented` of the cloud methods of a store without cloud compute.
-fn not_cloud() -> crate::error::Error {
-    crate::error::Error::not_implemented("cloud compute")
-        .hint("cloud compute needs a server with the `cloud` feature (GET /api/system lists its features)")
 }
 
 #[cfg(test)]

@@ -50,8 +50,6 @@ fn client_with_ca_var(
     Ok(client.token(token))
 }
 
-/// Verifies required worker features, optional `folo2_arch` support (when `folo2`), GPU availability (when
-/// `gpu`), and AMP support (when `amp`).
 pub(crate) fn check(
     system: &SystemResponse,
     version: &str,
@@ -60,10 +58,8 @@ pub(crate) fn check(
     folo2: bool,
     schedule_overrides: bool,
 ) -> Result<(), String> {
-    let missing: Vec<&str> = folo_cloud::remote::REQUIRED_FEATURES
-        .into_iter()
-        .filter(|f| !system.features.iter().any(|g| g == f))
-        .collect();
+    let has = |feat: &str| system.features.iter().any(|f| f == feat);
+    let missing: Vec<&str> = folo_cloud::remote::REQUIRED_FEATURES.into_iter().filter(|f| !has(f)).collect();
     if !missing.is_empty() {
         return Err(format!(
             "the worker runs FOLO {version}, which cannot train cloud runs (it lacks {}); it needs FOLO {} or later",
@@ -71,7 +67,7 @@ pub(crate) fn check(
             env!("CARGO_PKG_VERSION")
         ));
     }
-    if folo2 && !system.features.iter().any(|f| f == crate::store::FEATURE_FOLO2_ARCH) {
+    if folo2 && !has(crate::store::FEATURE_FOLO2_ARCH) {
         return Err(format!(
             "the worker runs FOLO {version}, which does not support folo2 architectures (it lacks {}); \
              it needs FOLO {} or later, or select a folo-n..folo-x architecture",
@@ -79,9 +75,7 @@ pub(crate) fn check(
             env!("CARGO_PKG_VERSION")
         ));
     }
-    if schedule_overrides
-        && !system.features.iter().any(|f| f == crate::store::FEATURE_TRAIN_SCHEDULE_OVERRIDES)
-    {
+    if schedule_overrides && !has(crate::store::FEATURE_TRAIN_SCHEDULE_OVERRIDES) {
         return Err(format!(
             "the worker runs FOLO {version}, which does not support schedule overrides (`cos_lr`, `patience`, \
              `lrf`, `warmup_epochs`; it lacks {}); upgrade the worker to FOLO {} or later, or omit those fields",
@@ -89,8 +83,7 @@ pub(crate) fn check(
             env!("CARGO_PKG_VERSION")
         ));
     }
-    let device = system.capabilities.as_ref().map_or("cpu", |c| c.device.as_str());
-    if gpu && !device.starts_with("gpu") {
+    if gpu && !system.capabilities.as_ref().map_or("cpu", |c| c.device.as_str()).starts_with("gpu") {
         let adapters: Vec<String> = system
             .system
             .gpus

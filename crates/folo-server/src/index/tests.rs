@@ -1,3 +1,5 @@
+use std::fs::{create_dir_all, remove_dir, write};
+
 use super::*;
 use folo_test_support::TestDir;
 
@@ -14,10 +16,10 @@ fn build_auto(path: &Path) -> Index {
 }
 
 fn write_birds_dataset(ds: &Path) {
-    std::fs::create_dir_all(ds.join("train")).unwrap();
-    std::fs::write(ds.join("data.yaml"), "train: train\nnames: [bird]\n").unwrap();
+    create_dir_all(ds.join("train")).unwrap();
+    write(ds.join("data.yaml"), "train: train\nnames: [bird]\n").unwrap();
     image::RgbImage::new(8, 8).save(ds.join("train/a.png")).unwrap();
-    std::fs::write(ds.join("train/a.txt"), "0 0.5 0.5 0.5 0.5\n").unwrap();
+    write(ds.join("train/a.txt"), "0 0.5 0.5 0.5 0.5\n").unwrap();
 }
 
 #[test]
@@ -37,41 +39,37 @@ fn a_store_write_gives_up_on_a_file_another_program_holds() {
     let (done, result) = std::sync::mpsc::channel();
     let p = path.clone();
     let _ = std::thread::spawn(move || done.send(write_atomic(&p, b"new").is_err()));
-    assert!(
-        result.recv_timeout(std::time::Duration::from_secs(60)).expect("gave up within 60 s"),
-        "the write over a held file succeeded"
-    );
+    assert!(result.recv_timeout(std::time::Duration::from_secs(60)).expect("gave up within 60 s"));
     drop(held);
     assert_eq!(std::fs::read(&path).unwrap(), b"old");
-    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1, "no temporary file stays");
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
 }
 
 #[test]
 fn default_names_come_from_the_folder_and_are_numbered_when_taken() {
     let dir = tmp("names");
     let bccd = dir.join("bccd");
-    std::fs::create_dir_all(bccd.join("annotations")).unwrap();
+    create_dir_all(bccd.join("annotations")).unwrap();
     for f in ["annotations/instances_test.json", "data.yaml", "loose.json"] {
-        std::fs::write(bccd.join(f), "{}").unwrap();
+        write(bccd.join(f), "{}").unwrap();
     }
     let free = |_: &str| false;
     assert_eq!(default_name(&bccd, free), "bccd");
     assert_eq!(default_name(&bccd.join("annotations/instances_test.json"), free), "bccd");
     assert_eq!(default_name(&bccd.join("data.yaml"), free), "bccd");
     assert_eq!(default_name(&bccd.join("loose.json"), free), "loose");
-    let taken = |n: &str| ["bccd", "bccd-2"].contains(&n.to_lowercase().as_str());
-    assert_eq!(default_name(&bccd, taken), "bccd-3");
+    assert_eq!(default_name(&bccd, |n| ["bccd", "bccd-2"].contains(&n.to_lowercase().as_str())), "bccd-3");
 }
 
 #[test]
 fn diagnostics_of_a_non_dataset_read_a_bounded_number_of_entries() {
     let dir = tmp("diagnose");
     for i in 0..40 {
-        std::fs::create_dir_all(dir.join(format!("sub{i:02}"))).unwrap();
-        std::fs::write(dir.join(format!("{i:02}.jpg")), b"x").unwrap();
+        create_dir_all(dir.join(format!("sub{i:02}"))).unwrap();
+        write(dir.join(format!("{i:02}.jpg")), b"x").unwrap();
     }
-    std::fs::create_dir_all(dir.join("sub39/set/images")).unwrap();
-    std::fs::write(dir.join("sub39/set/data.yaml"), "names: [x]\n").unwrap();
+    create_dir_all(dir.join("sub39/set/images")).unwrap();
+    write(dir.join("sub39/set/data.yaml"), "names: [x]\n").unwrap();
     assert_eq!(images_under(&dir, 1000), 40);
     assert!(images_under(&dir, 10) < 10);
     assert!(dataset_below(&dir, 1000).is_some());
@@ -81,26 +79,25 @@ fn diagnostics_of_a_non_dataset_read_a_bounded_number_of_entries() {
 #[test]
 fn looking_inside_a_folder_below_counts_against_the_budget() {
     let dir = tmp("diagnose-inside");
-    std::fs::create_dir_all(dir.join("a-junk")).unwrap();
+    create_dir_all(dir.join("a-junk")).unwrap();
     for i in 0..3000 {
-        std::fs::write(dir.join(format!("a-junk/{i:04}.txt")), b"").unwrap();
+        write(dir.join(format!("a-junk/{i:04}.txt")), b"").unwrap();
     }
     let set = dir.join("b-set");
-    std::fs::create_dir_all(set.join("images")).unwrap();
-    std::fs::write(set.join("coco128.yaml"), "path: .\ntrain: images\nnames: [x]\n").unwrap();
+    create_dir_all(set.join("images")).unwrap();
+    write(set.join("coco128.yaml"), "path: .\ntrain: images\nnames: [x]\n").unwrap();
     assert_eq!(dataset_below(&dir, DIAGNOSE_ENTRIES), Some(set.clone()));
     assert_eq!(dataset_below(&dir, 1000), None);
     let mut budget = 1000;
-    assert!(!looks_like_dataset(&dir.join("a-junk"), &mut budget));
-    assert_eq!(budget, 0);
+    assert!(!looks_like_dataset(&dir.join("a-junk"), &mut budget) && budget == 0);
     std::fs::remove_file(set.join("coco128.yaml")).unwrap();
-    std::fs::create_dir_all(set.join("labels")).unwrap();
+    create_dir_all(set.join("labels")).unwrap();
     assert!(looks_like_dataset(&set, &mut 100));
     let coco = dir.join("c-coco/annotations");
-    std::fs::create_dir_all(&coco).unwrap();
-    std::fs::write(coco.join("captions_val.json"), "{}").unwrap();
+    create_dir_all(&coco).unwrap();
+    write(coco.join("captions_val.json"), "{}").unwrap();
     assert!(!looks_like_dataset(coco.parent().unwrap(), &mut 100));
-    std::fs::write(coco.join("instances_val.json"), "{}").unwrap();
+    write(coco.join("instances_val.json"), "{}").unwrap();
     assert!(looks_like_dataset(coco.parent().unwrap(), &mut 100));
 }
 
@@ -108,7 +105,7 @@ fn looking_inside_a_folder_below_counts_against_the_budget() {
 #[test]
 fn a_fifo_named_like_a_yaml_never_holds_the_diagnostics_up() {
     let dir = tmp("diagnose-fifo");
-    std::fs::create_dir_all(dir.join("child")).unwrap();
+    create_dir_all(dir.join("child")).unwrap();
     let fifo = dir.join("child/probe.yaml");
     assert!(std::process::Command::new("mkfifo").arg(&fifo).status().expect("mkfifo runs").success());
     let (tx, rx) = std::sync::mpsc::channel();
@@ -120,9 +117,8 @@ fn a_fifo_named_like_a_yaml_never_holds_the_diagnostics_up() {
             open_without_waiting(&pipe).is_ok(),
         ));
     });
-    let (below, train, opened) =
-        rx.recv_timeout(std::time::Duration::from_secs(30)).expect("the FIFO held the probe up");
-    assert_eq!((below, train, opened), (None, false, O_NONBLOCK.is_some()));
+    let res = rx.recv_timeout(std::time::Duration::from_secs(30)).expect("the FIFO held the probe up");
+    assert_eq!(res, (None, false, O_NONBLOCK.is_some()));
 }
 
 #[test]
@@ -143,15 +139,14 @@ fn requested_paths_lose_quotes_and_must_be_absolute() {
 fn build_list_and_fingerprint() {
     let dir = tmp("build");
     for s in ["train", "val"] {
-        std::fs::create_dir_all(dir.join("images").join(s)).unwrap();
-        std::fs::create_dir_all(dir.join("labels").join(s)).unwrap();
+        create_dir_all(dir.join("images").join(s)).unwrap();
+        create_dir_all(dir.join("labels").join(s)).unwrap();
     }
-    std::fs::write(dir.join("data.yaml"), "train: images/train\nval: images/val\nnames: [cat, dog]\n")
-        .unwrap();
+    write(dir.join("data.yaml"), "train: images/train\nval: images/val\nnames: [cat, dog]\n").unwrap();
     let img = image::RgbImage::from_pixel(40, 20, image::Rgb([200, 10, 10]));
     img.save(dir.join("images/train/a.png")).unwrap();
     img.save(dir.join("images/val/b.png")).unwrap();
-    std::fs::write(dir.join("labels/train/a.txt"), "1 0.5 0.5 0.5 0.5\n0 0.995 0.5 0.02 0.2\n").unwrap();
+    write(dir.join("labels/train/a.txt"), "1 0.5 0.5 0.5 0.5\n0 0.995 0.5 0.02 0.2\n").unwrap();
     let idx = build_auto(&dir);
     assert_eq!(idx.classes, vec!["cat", "dog"]);
     assert_eq!(idx.splits, Splits { train: 1, val: 1, test: 0 });
@@ -173,50 +168,37 @@ fn build_list_and_fingerprint() {
     assert_eq!(read_image(&path, Some(10), Some(&cache)).unwrap().bytes, th.bytes);
     assert!(!read_image(&path, Some(4096), None).unwrap().bytes.is_empty());
 
-    std::fs::write(dir.join("labels/train/a.txt"), "1 0.5 0.5 0.5 0.5\n").unwrap();
+    write(dir.join("labels/train/a.txt"), "1 0.5 0.5 0.5 0.5\n").unwrap();
     assert!(!idx.is_fresh());
 }
 
 #[test]
-fn removing_a_label_mirror_invalidates_the_index() {
-    let dir = tmp("mirror-removed");
+fn label_mirror_creation_removal_and_dotdot_invalidate_the_index() {
+    let dir = tmp("mirror");
     let ds = dir.join("images/birds");
     write_birds_dataset(&ds);
-    std::fs::create_dir_all(dir.join("labels/birds")).unwrap();
+    create_dir_all(dir.join("labels/birds")).unwrap();
     let idx = build_auto(&ds);
     assert_eq!(first_boxes(&idx), 0);
     assert!(idx.is_fresh());
-    std::fs::remove_dir(dir.join("labels/birds")).unwrap();
+    remove_dir(dir.join("labels/birds")).unwrap();
     assert!(!idx.is_fresh());
-    assert_eq!(first_boxes(&build_auto(&ds)), 1);
-}
 
-#[test]
-fn creating_a_label_mirror_invalidates_the_index() {
-    let dir = tmp("mirror-created");
-    let ds = dir.join("images/birds");
-    write_birds_dataset(&ds);
-    let idx = build_auto(&ds);
-    assert_eq!(first_boxes(&idx), 1);
-    assert!(idx.is_fresh());
-    std::fs::create_dir_all(dir.join("labels/birds")).unwrap();
-    assert!(!idx.is_fresh());
+    let idx2 = build_auto(&ds);
+    assert_eq!(first_boxes(&idx2), 1);
+    assert!(idx2.is_fresh());
+    create_dir_all(dir.join("labels/birds")).unwrap();
+    assert!(!idx2.is_fresh());
     assert_eq!(first_boxes(&build_auto(&ds)), 0);
-}
 
-#[test]
-fn dotdot_in_images_root_tracks_its_label_mirror() {
-    let dir = tmp("mirror-dotdot");
-    write_birds_dataset(&dir.join("images/birds"));
-    std::fs::create_dir_all(dir.join("images/images")).unwrap();
-
+    remove_dir(dir.join("labels/birds")).unwrap();
+    create_dir_all(dir.join("images/images")).unwrap();
     let spelled = dir.join("images").join("images").join("..").join("birds");
-    let idx = build_auto(&spelled);
-    assert_eq!(first_boxes(&idx), 1);
-    assert!(idx.image_path("0").unwrap().is_file() && idx.is_fresh());
-
-    std::fs::create_dir_all(dir.join("labels/birds")).unwrap();
-    assert!(!idx.is_fresh());
+    let idx3 = build_auto(&spelled);
+    assert_eq!(first_boxes(&idx3), 1);
+    assert!(idx3.image_path("0").unwrap().is_file() && idx3.is_fresh());
+    create_dir_all(dir.join("labels/birds")).unwrap();
+    assert!(!idx3.is_fresh());
     assert_eq!(first_boxes(&build_auto(&spelled)), 0);
 }
 
@@ -232,13 +214,12 @@ fn resolve_dotdot_preserves_root_and_leading_relative_parents() {
 fn symlinked_yaml_folder_tracks_label_mirror_and_resolves_images() {
     let dir = tmp("mirror-symlink-yaml");
     let release = dir.join("releases/v7");
-    std::fs::create_dir_all(release.join("images/birds/train")).unwrap();
-    std::fs::create_dir_all(release.join("meta")).unwrap();
-    std::fs::create_dir_all(dir.join("work")).unwrap();
+    create_dir_all(release.join("images/birds/train")).unwrap();
+    create_dir_all(release.join("meta")).unwrap();
+    create_dir_all(dir.join("work")).unwrap();
     image::RgbImage::new(8, 8).save(release.join("images/birds/train/a.png")).unwrap();
-    std::fs::write(release.join("images/birds/train/a.txt"), "0 0.5 0.5 0.5 0.5\n").unwrap();
-    std::fs::write(release.join("meta/data.yaml"), "path: ../images/birds\ntrain: train\nnames: [bird]\n")
-        .unwrap();
+    write(release.join("images/birds/train/a.txt"), "0 0.5 0.5 0.5 0.5\n").unwrap();
+    write(release.join("meta/data.yaml"), "path: ../images/birds\ntrain: train\nnames: [bird]\n").unwrap();
     std::os::unix::fs::symlink(release.join("meta"), dir.join("work/current")).unwrap();
 
     let yaml = dir.join("work/current/data.yaml");
@@ -246,11 +227,11 @@ fn symlinked_yaml_folder_tracks_label_mirror_and_resolves_images() {
     assert_eq!(first_boxes(&idx), 1);
     assert!(idx.image_path("0").unwrap().is_file() && idx.is_fresh());
 
-    std::fs::create_dir_all(release.join("labels/birds")).unwrap();
+    create_dir_all(release.join("labels/birds")).unwrap();
     assert!(!idx.is_fresh());
     let idx2 = build_auto(&yaml);
     assert_eq!(first_boxes(&idx2), 0);
-    std::fs::remove_dir(release.join("labels/birds")).unwrap();
+    remove_dir(release.join("labels/birds")).unwrap();
     assert!(!idx2.is_fresh());
 
     let via_parent = dir.join("work/current").join("..").join("meta").join("data.yaml");
@@ -265,7 +246,7 @@ fn errors_map_to_api_codes() {
     let code = |p: &Path| Index::build(p.to_str().unwrap(), DatasetFormat::Auto, &[]).unwrap_err().body.code;
     assert_eq!(code(&dir.join("nope")), "path_not_found");
     assert_eq!(code(&dir), "unknown_format");
-    std::fs::write(dir.join("data.yaml"), "train: images\nnc: 2\nnames: [a]\n").unwrap();
+    write(dir.join("data.yaml"), "train: images\nnc: 2\nnames: [a]\n").unwrap();
     assert_eq!(code(&dir), "invalid_dataset");
 }
 
@@ -302,6 +283,9 @@ fn list_images_slices_splits_and_filters_in_a_single_pass() {
     fn ids(p: &ImagePage) -> Vec<&str> {
         p.images.iter().map(|i| i.id.as_str()).collect()
     }
+    fn id_files(p: &ImagePage) -> Vec<(&str, &str)> {
+        p.images.iter().map(|i| (i.id.as_str(), i.file.as_str())).collect()
+    }
 
     let idx = make(
         vec![
@@ -314,16 +298,10 @@ fn list_images_slices_splits_and_filters_in_a_single_pass() {
         ],
         Splits { train: 3, val: 2, test: 1 },
     );
-
     let val = idx.list_images(&ImageQuery { split: Some(Split::Val), limit: 10, ..Default::default() });
-    assert_eq!(val.total, 2);
-    assert_eq!(
-        val.images.iter().map(|i| (i.id.as_str(), i.file.as_str())).collect::<Vec<_>>(),
-        [("3", "v0.jpg"), ("4", "v1.jpg")]
-    );
+    assert_eq!((val.total, id_files(&val)), (2, vec![("3", "v0.jpg"), ("4", "v1.jpg")]));
     let test = idx.list_images(&ImageQuery { split: Some(Split::Test), limit: 10, ..Default::default() });
     assert_eq!((test.total, test.images[0].id.as_str()), (1, "5"));
-
     let mid = idx.list_images(&ImageQuery { offset: 2, limit: 2, ..Default::default() });
     assert_eq!((mid.total, ids(&mid)), (6, vec!["2", "3"]));
     let past = idx.list_images(&ImageQuery {
@@ -333,7 +311,6 @@ fn list_images_slices_splits_and_filters_in_a_single_pass() {
         class: None,
     });
     assert_eq!((past.total, past.images.len()), (3, 0));
-
     let t0 = idx.list_images(&ImageQuery { split: Some(Split::Train), offset: 1, limit: 1, class: Some(0) });
     assert_eq!((t0.total, ids(&t0)), (2, vec!["2"]));
     let c1 = idx.list_images(&ImageQuery { limit: 2, class: Some(1), ..Default::default() });
@@ -349,9 +326,5 @@ fn list_images_slices_splits_and_filters_in_a_single_pass() {
     );
     let page =
         interleaved.list_images(&ImageQuery { split: Some(Split::Val), limit: 10, ..Default::default() });
-    assert_eq!(page.total, 2);
-    assert_eq!(
-        page.images.iter().map(|i| (i.id.as_str(), i.file.as_str())).collect::<Vec<_>>(),
-        [("0", "v0.jpg"), ("2", "v1.jpg")]
-    );
+    assert_eq!((page.total, id_files(&page)), (2, vec![("0", "v0.jpg"), ("2", "v1.jpg")]));
 }

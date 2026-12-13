@@ -85,8 +85,7 @@ pub(super) fn routes() -> Router<AppState> {
         .route(
             "/bench/benchmarks/{id}/images",
             get(handler!(sync |s, id, ?p: BenchImagesParams| {
-                let v = parse_variant(p.condition, p.severity)?;
-                s.benches()?.images(id, p.offset, clamp_limit(p.limit), v)
+                s.benches()?.images(id, p.offset, clamp_limit(p.limit), parse_variant(p.condition, p.severity)?)
             })),
         )
         .route("/bench/benchmarks/{id}/images/{image_id}", get(bench_image))
@@ -122,8 +121,6 @@ pub(super) fn routes() -> Router<AppState> {
         .route(&format!("{l}/stop"), post(handler!(json | s, id, lid | s.benches()?.stop_loop(id, lid))))
         .route("/bench/benchmarks/{id}/events", get(bench_events))
 }
-
-// --- Agent labeling ---
 
 async fn add_label_images(State(st): St, ApiPath(id): Path1, req: Request) -> Result<Json<LabelImagesAdded>> {
     st.store.labeler()?.get(&id)?;
@@ -218,8 +215,6 @@ async fn label_events(
     ))
 }
 
-// --- Vision benchmarks ---
-
 fn parse_variant(condition: Option<String>, severity: Option<String>) -> Result<Option<(Condition, u8)>> {
     match (condition.filter(|c| !c.trim().is_empty()), severity.filter(|s| !s.trim().is_empty())) {
         (None, None) => Ok(None),
@@ -249,11 +244,8 @@ struct CreateGeneratedBody {
     #[serde(default)]
     description: String,
     source: GeneratedSourceBody,
-    #[serde(default)]
     max_images: Option<u32>,
-    #[serde(default)]
     seed: Option<u64>,
-    #[serde(default)]
     plan: Option<folo_api::BenchPlan>,
 }
 
@@ -261,13 +253,9 @@ struct CreateGeneratedBody {
 #[serde(deny_unknown_fields)]
 struct GeneratedSourceBody {
     kind: String,
-    #[serde(default)]
     images: Option<u32>,
-    #[serde(default)]
     classes: Option<Vec<String>>,
-    #[serde(default)]
     imgsz: Option<u32>,
-    #[serde(default)]
     seed: Option<u64>,
     #[serde(default)]
     vary_aspect: bool,
@@ -292,25 +280,22 @@ fn agree<T: Eq + std::fmt::Display>(
 fn parse_generated_bench(body: serde_json::Value) -> Result<CreateGeneratedBench> {
     let raw: CreateGeneratedBody = serde_json::from_value(body).map_err(deserialize_err)?;
     debug_assert_eq!(raw.source.kind, "generated");
-    let images = agree(
-        raw.source.images,
-        raw.max_images,
-        ("source.images", "max_images", "count"),
-        folo_bench::DEFAULT_IMAGES,
-    )?;
-    let seed = agree(raw.source.seed, raw.seed, ("source.seed", "seed", "seed"), 0)?;
-    let classes = raw
-        .source
-        .classes
-        .unwrap_or_else(|| folo_bench::DEFAULT_CLASSES.iter().map(|s| (*s).into()).collect());
     Ok(CreateGeneratedBench {
         name: raw.name,
         description: raw.description,
         source: folo_bench::GeneratedSourceSpec {
-            images,
-            classes,
+            images: agree(
+                raw.source.images,
+                raw.max_images,
+                ("source.images", "max_images", "count"),
+                folo_bench::DEFAULT_IMAGES,
+            )?,
+            classes: raw
+                .source
+                .classes
+                .unwrap_or_else(|| folo_bench::DEFAULT_CLASSES.iter().map(|&s| s.into()).collect()),
             imgsz: raw.source.imgsz.unwrap_or(folo_bench::DEFAULT_IMGSZ),
-            seed,
+            seed: agree(raw.source.seed, raw.seed, ("source.seed", "seed", "seed"), 0)?,
             vary_aspect: raw.source.vary_aspect,
         },
         plan: raw.plan,
@@ -356,7 +341,6 @@ async fn bench_image(
 
 #[derive(Deserialize)]
 struct StartEntryParams {
-    #[serde(default)]
     entry_id: Option<String>,
 }
 
