@@ -64,6 +64,23 @@ impl Responses {
     }
 }
 
+// Mean-centering can label a slower rightward action as leftward. Check
+// raw motion under the same command when the neighbor is elsewhere.
+#[derive(Default, Clone, Copy)]
+struct Evidence {
+    n: usize,
+    sum: f64,
+    squares: f64,
+    other: f64,
+    other_squares: f64,
+}
+
+impl Evidence {
+    fn supported(&self) -> bool {
+        self.other > 3. * self.other_squares.sqrt()
+    }
+}
+
 impl Motion {
     pub(super) fn reversal(&self, k: usize) -> Option<Reversal> {
         if self.responses.sample.is_empty() {
@@ -77,6 +94,8 @@ impl Motion {
             .zip(ys)
             .map(|(&x, &y)| if x * x + y * y > 0.04 * max_sq { direction(x, y) } else { 0 })
             .collect();
+        let mut evidence = vec![Evidence::default(); dim];
+        let mut supported = vec![false; dim];
         let mut best = 0.;
         let mut found = None;
         let mut pair = 0;
@@ -85,25 +104,41 @@ impl Motion {
                 // Both directions, including cases where the controlled class is second.
                 for (anchor, sign) in [(i, 1), (j, -1)] {
                     let controls = &axes[anchor * dim..(anchor + 1) * dim];
-                    let (mut n, mut sum, mut squares) = (0.0f64, 0.0f64, 0.0f64);
+                    evidence.fill(Evidence::default());
                     for row in &self.responses.sample {
                         let axis = controls[row.action];
-                        if axis == 0 || axis != sign * row.bearings[pair] {
+                        let bearing = sign * row.bearings[pair];
+                        if axis == 0 || bearing == 0 {
                             continue;
                         }
                         let dx = row.change[anchor][axis.unsigned_abs() as usize - 1];
                         let toward = f64::from(dx) * f64::from(axis.signum());
-                        n += 1.;
-                        sum += toward;
-                        squares += toward * toward;
+                        let e = &mut evidence[row.action];
+                        if axis == bearing {
+                            e.n += 1;
+                            e.sum += toward;
+                            e.squares += toward * toward;
+                        } else {
+                            e.other += toward;
+                            e.other_squares += toward * toward;
+                        }
+                    }
+                    let (mut n, mut sum, mut squares) = (0, 0., 0.);
+                    for e in evidence.iter().filter(|e| e.supported()) {
+                        n += e.n;
+                        sum += e.sum;
+                        squares += e.squares;
                     }
                     // A single reversal is insufficient. Subtract three times
                     // the root sum of squares. This needs >9 observations even
                     // when every shift has the same magnitude and sign.
-                    let margin = (-sum - 3. * squares.sqrt()) / n.max(1.);
+                    let margin = (-sum - 3. * squares.sqrt()) / n.max(1) as f64;
                     if margin > best {
                         best = margin;
                         found = Some((pair, sign, anchor));
+                        for (active, e) in supported.iter_mut().zip(&evidence) {
+                            *active = e.supported() && e.sum < 0.;
+                        }
                     }
                 }
                 pair += 1;
@@ -115,6 +150,9 @@ impl Motion {
                 .map(|j| {
                     if axes[j] == 0 {
                         return [0., 0., 0., 0., 1.];
+                    }
+                    if !supported[j - offset] {
+                        return [0.; BASIS];
                     }
                     // Project the unit control onto the four signed axes. Diagonal
                     // movements share the penalty across the two positive projections.

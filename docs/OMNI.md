@@ -653,8 +653,12 @@ this pattern in discrete replay. It receives no action names, object names or ga
 Keep a uniform sample of up to 4,096 non-reset transitions. For each ordered pair, consider
 moves where the action's usual direction for the first object points toward the second.
 Use the dominant signed axis of each direction, skipping weak actions (at most 20% of
-the largest response magnitude) and pair radii at most 0.05. Let `d` be the observed
-displacement along that signed axis. Compute the margin
+the largest response magnitude) and pair radii at most 0.05. Let `d` be the raw
+displacement along that signed axis. First check the same command when the second object
+lies in another direction. Require `sum(d) > 3 sqrt(sum(d²))` on those moves. This prevents
+a slower rightward command from counting as a reversed leftward command just because
+its mean displacement is below average. Pool the supported commands on moves toward
+the second object and compute the margin
 `(-sum(d) - 3 sqrt(sum(d²))) / count`. Keep only the pair with the largest positive margin.
 This heuristic needs repeated evidence of motion in the opposite direction. Adjacent
 transitions can be correlated.
@@ -663,8 +667,10 @@ When a pair passes this check, the fit adds ten hidden units to the saved actor.
 of four signed axes `v`, use the pair displacement `z` and radius `r` to form
 `v·z - r/2` and its negative. If `t` is the first projection after normalization, subtract
 `0.5 SiLU(8t)` from the action score in units of the original gain. Weight each axis by
-the positive part of its dot product with the action's usual unit direction. The final
-two units apply a penalty of half the normalized radius to actions without a clear direction.
+the positive part of its dot product with the action's usual unit direction. Only
+supported directions with negative total displacement toward the neighbor receive
+this penalty. The final two units apply a penalty of half the normalized radius to actions
+without a clear direction.
 The network runs through the same actor path at inference.
 
 This reversal check leaves continuous controls and fits without a detected reversal unchanged.

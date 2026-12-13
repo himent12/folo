@@ -384,6 +384,25 @@ mod tests {
                 assert!(motion.reversal(2).is_none());
             }
         }
+        // A slower rightward command can have a negative centered response.
+        // Repeated rightward motion alone must not activate a reversal.
+        for n in 17..=32 {
+            motion.responses.observe(n, 0, change, &[-0.5, 0., 0.5]);
+        }
+        assert!(motion.reversal(2).is_none());
+        change[1][0] = 0.15;
+        for n in 33..=96 {
+            motion.responses.observe(n, 1, change, &[0.5, 0., 0.5]);
+        }
+        // Only the other action has shown movement in its usual direction.
+        assert!(motion.reversal(2).is_none());
+        change[1][0] = -0.1;
+        for n in 97..=160 {
+            motion.responses.observe(n, 0, change, &[-0.5, 0., 0.5]);
+        }
+        for n in 161..=176 {
+            motion.responses.observe(n, 1, change, &[-0.5, 0., 0.5]);
+        }
         let reversal = motion.reversal(2).unwrap();
         let config = OmniActorCriticConfig {
             action: WorldActionConfig::Discrete { num_actions: 2 },
