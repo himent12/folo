@@ -143,11 +143,10 @@ pub async fn get(inner: &Inner, req: GetPromptRequestParams) -> Result<GetPrompt
             let id = run_id.clone();
             let (run, metrics, logs) = match inner
                 .blocking(move |s| {
-                    Ok((
-                        s.get_run(&id)?,
-                        s.run_metrics(&id, &MetricsQuery::every(u64::MAX))?,
-                        s.run_logs(&id, &LogsQuery::last(20))?.lines,
-                    ))
+                    let metrics = s.run_metrics(&id, &MetricsQuery::every(u64::MAX))?;
+                    let run = s.get_run(&id)?;
+                    let logs = s.run_logs(&id, &LogsQuery::last(20))?.lines;
+                    Ok((run, metrics, logs))
                 })
                 .await
             {

@@ -18,12 +18,18 @@ fn outline(
     thick: i64,
 ) {
     let [x1, y1, x2, y2] = [x1, y1, x2, y2].map(|v| (v * scale).round() as i64);
-    let (x1, y1, x2, y2) = (ox as i64 + x1, oy as i64 + y1, ox as i64 + x2, oy as i64 + y2);
+    let (x1, y1, x2, y2) = (
+        (ox as i64).saturating_add(x1),
+        (oy as i64).saturating_add(y1),
+        (ox as i64).saturating_add(x2),
+        (oy as i64).saturating_add(y2),
+    );
+    let (x2_end, y2_end) = (x2.saturating_add(1), y2.saturating_add(1));
     for (a, b, c, d) in [
-        (x1, y1, x2 + 1, y1 + thick),
-        (x1, y2 - thick + 1, x2 + 1, y2 + 1),
-        (x1, y1, x1 + thick, y2 + 1),
-        (x2 - thick + 1, y1, x2 + 1, y2 + 1),
+        (x1, y1, x2_end, y1.saturating_add(thick)),
+        (x1, y2.saturating_sub(thick).saturating_add(1), x2_end, y2_end),
+        (x1, y1, x1.saturating_add(thick), y2_end),
+        (x2.saturating_sub(thick).saturating_add(1), y1, x2_end, y2_end),
     ] {
         fill(img, a, b, c, d, color);
     }

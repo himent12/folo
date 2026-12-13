@@ -227,12 +227,15 @@ fn write_to_new_dataset_dir<T>(
 /// Maps a [`DataError`] to an MCP tool error.
 pub(super) fn data_error(e: DataError) -> Error {
     match &e {
-        DataError::Config(m)
-            if !["nothing to merge", "only has test images", "no readable images"]
+        DataError::Config(m) => {
+            if ["nothing to merge", "only has test images", "no readable images"]
                 .iter()
-                .any(|s| m.contains(s)) =>
-        {
-            invalid_arguments(m.clone())
+                .any(|s| m.contains(s))
+            {
+                Error::new(StatusCode::BAD_REQUEST, "invalid_dataset", m.clone())
+            } else {
+                invalid_arguments(m.clone())
+            }
         }
         DataError::Io { source, .. } if source.kind() == std::io::ErrorKind::PermissionDenied => {
             Error::new(StatusCode::FORBIDDEN, "path_outside_data_dir", e.to_string())

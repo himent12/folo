@@ -54,7 +54,7 @@ impl Confinement {
     /// Validates a local world dataset path, its `world.yaml` manifest, and all referenced
     /// split/episode/frame entries BEFORE registering it with an embedded or local proxy store. Blocking.
     pub fn pre_register_world_local(&self, path: &Path, is_mock: bool) -> Result<(), Error> {
-        if self.skip_local()? || is_mock || self.proxy.as_ref().is_some_and(|p| p.is_mock()) {
+        if is_mock || self.proxy.as_ref().is_some_and(|p| p.is_mock()) || self.skip_local()? {
             return Ok(());
         }
         check_world_dir_confined(&self.policy, path, true)
