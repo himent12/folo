@@ -227,6 +227,7 @@ export async function check(bytes: Uint8Array, buffer: ArrayBuffer, img: ImageDa
   void [_badApproach, _badAvoid, _badAlign, _badKeep];
   const omniPolicyInfo: FoloOmniPolicyInfo = omni.loadPolicyFromBytes(bytes);
   const omniPolicyMode: FoloOmniRlFeatureMode = omniPolicyInfo.featureMode;
+  const omniUsesRelations: boolean = omniPolicyMode === "object_relations";
   const omniHasPolicy: boolean = omni.hasPolicy();
   const omniPolicyAct1: WorldActionValue = omni.selectPolicyAction();
   const omniPolicyAct2: WorldActionValue = omni.selectPolicyAction(false, 42);
@@ -263,7 +264,7 @@ export async function check(bytes: Uint8Array, buffer: ArrayBuffer, img: ImageDa
     + planStep.step.rgba.length + omniBackend.length + omniInfo.params + (omniSupportsPlanning ? 1 : 0)
     + omniDet.boxes.length + omniInit.rgba.length + omniResetImg.rgba.length
     + omniStep.anticipatedDetections.length + omniTemp.detections.length + omniPlanStep.plan.planningMs
-    + omniPolicyInfo.twohotBins + omniPolicyMode.length + (omniHasPolicy ? 1 : 0)
+    + omniPolicyInfo.twohotBins + omniPolicyMode.length + (omniHasPolicy ? 1 : 0) + Number(omniUsesRelations)
     + (typeof omniPolicyAct1 === "number" ? omniPolicyAct1 : omniPolicyAct1.length)
     + (typeof omniPolicyAct2 === "number" ? omniPolicyAct2 : omniPolicyAct2.length)
     + (hasWebGpu() ? 1 : 0) + version().length

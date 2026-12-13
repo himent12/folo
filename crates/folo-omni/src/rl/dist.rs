@@ -294,6 +294,17 @@ impl OmniPolicyDist {
         action_space: &ActionSpace,
         rng: &mut Rng,
     ) -> Result<(Vec<Action>, Option<Tensor>)> {
+        self.sample_grouped(action_space, rng, 1)
+    }
+
+    /// For discrete siblings, use the same uniform quantile in each policy's
+    /// inverse CDF. This couples the continuations without changing their marginals.
+    pub(super) fn sample_grouped(
+        &self,
+        action_space: &ActionSpace,
+        rng: &mut Rng,
+        group: usize,
+    ) -> Result<(Vec<Action>, Option<Tensor>)> {
         const C: &str = "OmniPolicyDist::sample_actions";
         validate_action_space_bounds(action_space, "OmniPolicyDist::sample_actions_with_raw")?;
         check_wasm_gpu_readback(self.device(), C)?;
@@ -302,10 +313,14 @@ impl OmniPolicyDist {
             (Self::Discrete { logits, .. }, ActionSpace::Discrete { names }) => {
                 let (_, a) = logits.dims2()?;
                 ensure_omni!(names.len() == a, "{C}: ActionSpace size ({}) != logits ({a})", names.len());
+                let mut u = 0.0;
                 let out = to_cpu_f32_vec(&self.discrete_probs()?)?
                     .chunks_exact(a)
-                    .map(|row| {
-                        let u = f64::from(rng.uniform(0.0, 1.0));
+                    .enumerate()
+                    .map(|(i, row)| {
+                        if i.is_multiple_of(group) {
+                            u = f64::from(rng.uniform(0.0, 1.0));
+                        }
                         let mut cdf = 0.0f64;
                         for (i, &p) in row.iter().enumerate() {
                             cdf += f64::from(p.max(0.0));

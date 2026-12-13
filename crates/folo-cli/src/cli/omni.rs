@@ -154,12 +154,15 @@ pub enum OmniRlFeatureModeArg {
     /// Coordinate-moment, motion-dipole, quadrant, and pairwise relational pooling (`GeoSpatial`).
     #[value(name = "geospatial", alias = "geo", alias = "geo-spatial", alias = "geo_spatial")]
     Geospatial,
+    /// Compact class geometry with proximity-weighted object relations.
+    Relations,
 }
 impl_enum_map!(OmniRlFeatureModeArg, "Convert to `folo_omni::OmniRlFeatureMode`.", to_feature_mode -> folo_omni::OmniRlFeatureMode {
     Legacy => folo_omni::OmniRlFeatureMode::LegacyPool, Geospatial => folo_omni::OmniRlFeatureMode::GeoSpatial,
+    Relations => folo_omni::OmniRlFeatureMode::ObjectRelations,
 });
 impl_enum_map!(OmniRlFeatureModeArg, "Canonical lowercase CLI name.", as_str -> &'static str {
-    Legacy => "legacy", Geospatial => "geospatial",
+    Legacy => "legacy", Geospatial => "geospatial", Relations => "relations",
 });
 
 /// Target precision of `folo omni export`.
@@ -395,7 +398,11 @@ define_args! {
         /// before applying explicit overrides.
         #[arg(long)]
         pub sota: bool,
-        /// RL state feature pooling layout (`legacy` or `geospatial`).
+        /// Rank discrete actions from shared replay states. Defaults to 48 branches, two imagined
+        /// steps, object relations, and Q critics. Use a batch divisible by three (two for binary actions).
+        #[arg(long, conflicts_with_all = ["sota", "no_q_critic"])]
+        pub ranked: bool,
+        /// RL state feature pooling layout (`legacy`, `geospatial` or `relations`).
         #[arg(long, value_enum)]
         pub feature_mode: Option<OmniRlFeatureModeArg>,
         /// Enable discrete action-value distributional `Q(s, a)` critics with Exact Expected-Q soft policy gradients.
@@ -416,7 +423,7 @@ define_args! {
         @omni_tc,
         @seed,
         @device,
-        /// Arguments given explicitly on the command line (populated by `main` for `--sota` LR precedence).
+        /// Arguments given explicitly on the command line. Explicit values override preset defaults.
         #[arg(skip)]
         pub explicit: Vec<String>,
     }

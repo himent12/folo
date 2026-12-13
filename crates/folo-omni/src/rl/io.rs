@@ -30,7 +30,7 @@ pub const OMNI_RL_FAMILY: &str = "folo-omni-rl";
 const OMNI_RL_FORMAT_SPEC_V1: u32 = 1;
 
 /// Current `folo.config.spec` schema revision for [`OmniActorCritic`] `.folo` files (`2`: supports
-/// `GeoSpatial`, `SimNorm`, and `Q(s, a)` critics while retaining full v1 backward compatibility).
+/// non-legacy features, `SimNorm`, and `Q(s, a)` critics while retaining v1 compatibility).
 pub const OMNI_RL_FORMAT_SPEC: u32 = 2;
 
 /// Returns `true` when `cfg` activates any v2 schema feature that older v1 binaries would ignore.
@@ -49,7 +49,7 @@ pub struct OmniActorCriticMeta {
     /// Always [`OMNI_RL_FAMILY`] (`"folo-omni-rl"`).
     pub family: String,
     /// Schema revision (`1` for legacy `LegacyPool` / `V(s)` models; [`OMNI_RL_FORMAT_SPEC`] = `2`
-    /// when `GeoSpatial`, `SimNorm`, or `Q(s, a)` critics are active).
+    /// when non-legacy features, `SimNorm`, or `Q(s, a)` critics are active).
     pub spec: u32,
     /// Complete [`OmniActorCriticConfig`].
     pub config: OmniActorCriticConfig,

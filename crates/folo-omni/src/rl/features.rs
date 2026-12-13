@@ -11,8 +11,8 @@ use folo_core::{DType, Device, Tensor, no_grad, with_autocast};
 use crate::engine::helpers::{PrevN3Tag, perception_weights_sig};
 use crate::engine::{BatchedOmniState, OmniRolloutState};
 use crate::error::{OmniError, Result, bail_omni, ensure_omni};
-use crate::model::ops::{match_dtype, spatial_max_safe};
-use crate::model::{FoloOmniModel, FuturePyramid, OmniPerceptionContext};
+use crate::model::ops::{match_dtype, spatial_max_safe, upsample_to};
+use crate::model::{FoloOmniModel, FuturePyramid, OmniNeckFeatures, OmniPerceptionContext};
 
 use super::config::{MAX_GEOSPATIAL_PAIRWISE_CLASSES, OmniRlFeatureMode};
 
@@ -23,7 +23,7 @@ const OMNI_RL_GEO_CACHE_CAP: usize = 64;
 
 thread_local! {
     static CPU_COORD_GRID_CACHE: RefCell<HashMap<(usize, [usize; 4]), Tensor>> = RefCell::new(HashMap::new());
-    static CPU_PAIRWISE_IDX_CACHE: RefCell<HashMap<usize, (Tensor, Tensor)>> = RefCell::new(HashMap::new());
+    static CPU_PAIRWISE_IDX_CACHE: RefCell<HashMap<(usize, bool), (Tensor, Tensor)>> = RefCell::new(HashMap::new());
 }
 
 #[inline]
@@ -124,16 +124,17 @@ fn cached_coord_grid_1d(len: usize, shape: [usize; 4], device: Device) -> Result
     })
 }
 
-fn cached_pairwise_indices(k: usize, device: Device) -> Result<(Tensor, Tensor)> {
-    let gpu_key = [device_cache_key(device), k as u64];
-    cached_cpu_or_gpu(device, &CPU_PAIRWISE_IDX_CACHE, k, OMNI_RL_PAIRWISE_IDX_NS, &gpu_key, || {
+fn cached_pairwise_indices(k: usize, device: Device, flat: bool) -> Result<(Tensor, Tensor)> {
+    let gpu_key = [device_cache_key(device), k as u64, u64::from(flat)];
+    cached_cpu_or_gpu(device, &CPU_PAIRWISE_IDX_CACHE, (k, flat), OMNI_RL_PAIRWISE_IDX_NS, &gpu_key, || {
         let _ng = no_grad();
         let num_pairs = k * (k - 1) / 2;
         let (mut idx_i, mut idx_j) = (Vec::with_capacity(num_pairs), Vec::with_capacity(num_pairs));
         for i in 0..k {
             for j in (i + 1)..k {
-                idx_i.push(i as u32);
-                idx_j.push(j as u32);
+                // Class indices for centroids, flattened ordered pairs for local displacements.
+                idx_i.push(if flat { i * k + j } else { i } as u32);
+                idx_j.push(if flat { j * k + i } else { j } as u32);
             }
         }
         let mut ti = Tensor::from_vec(idx_i, [num_pairs])?;
@@ -166,18 +167,56 @@ fn quadrant_pool_2x2(x: &Tensor) -> Result<Tensor> {
     )?)
 }
 
+/// Reduce each class heatmap relative to every other class. Factor the kernel by
+/// anchor class so the largest spatial tensor has 3K channels, independent of
+/// the number of pairs. The destination class enters only in the matrix product.
+fn local_displacements(
+    mass: &Tensor,
+    x: &Tensor,
+    y: &Tensor,
+    spread: &Tensor,
+    k: usize,
+    forward: &Tensor,
+    reverse: &Tensor,
+) -> Result<(Tensor, Tensor)> {
+    let (b, _, h, w) = mass.dims4()?;
+    let dx = x.narrow(1, 0, k)?;
+    let dy = y.narrow(1, 0, k)?;
+    let kernel = dx.square()?.add(&dy.square()?)?.add_scalar(0.08)?.square()?.recip()?;
+    let rows =
+        Tensor::cat(&[&kernel, &kernel.mul(&dx)?, &kernel.mul(&dy)?], 1)?.reshape([b, 3 * k, h * w])?;
+    let cols = mass.narrow(1, 0, k)?.reshape([b, k, h * w])?.transpose(1, 2)?;
+    let all = rows.matmul(&cols)?.reshape([b, 3, k * k])?;
+    let directed = |indices: &Tensor| -> Result<(Tensor, Tensor)> {
+        let selected = all.index_select(2, indices)?;
+        let row = |i| selected.narrow(1, i, 1)?.squeeze(1);
+        let z = row(0)?.add_scalar(GEOSPATIAL_EPS)?;
+        Ok((row(1)?.div(&z)?, row(2)?.div(&z)?))
+    };
+    let (ax, ay) = directed(forward)?;
+    let (bx, by) = directed(reverse)?;
+    // A diffuse class may span multiple objects. Trust the direction measured
+    // from the more localized anchor, in proportion to inverse spatial variance.
+    let variance = spread.narrow(1, 0, k)?.add_scalar(0.02)?;
+    let vi = variance.unsqueeze(2)?;
+    let vj = variance.unsqueeze(1)?;
+    let alpha = vj.div(&vi.add(&vj)?)?.reshape([b, k * k])?.index_select(1, forward)?;
+    let blend = |a: &Tensor, b: &Tensor| a.add(b)?.mul(&alpha)?.sub(b);
+    Ok((blend(&ax, &bx)?, blend(&ay, &by)?))
+}
+
 fn geospatial_extension_parts(
     s3: &Tensor,
     delta_n3: &Tensor,
     n5: &Tensor,
     target_dt: DType,
+    local: bool,
 ) -> Result<Vec<Tensor>> {
     let (b, nc, h3, w3) = s3.dims4()?;
     let dev = s3.device();
 
     with_autocast(false, || -> Result<Vec<Tensor>> {
-        let (s3_f, dn3_f, n5_f) =
-            (match_dtype(s3, DType::F32)?, match_dtype(delta_n3, DType::F32)?, match_dtype(n5, DType::F32)?);
+        let s3_f = match_dtype(s3, DType::F32)?;
         let u_grid = cached_coord_grid_1d(w3, [1, 1, 1, w3], dev)?;
         let v_grid = cached_coord_grid_1d(h3, [1, 1, h3, 1], dev)?;
 
@@ -185,40 +224,50 @@ fn geospatial_extension_parts(
         let w = s3_sq.div(&s3_sq.sum([2, 3], true)?.add_scalar(GEOSPATIAL_EPS)?)?;
         let raw_mu_x = w.mul(&u_grid)?.sum([2, 3], false)?;
         let raw_mu_y = w.mul(&v_grid)?.sum([2, 3], false)?;
-        let raw_sigma_x = w
-            .mul(&u_grid.sub(&raw_mu_x.reshape([b, nc, 1, 1])?)?.square()?)?
-            .sum([2, 3], false)?
-            .add_scalar(GEOSPATIAL_EPS)?
-            .sqrt()?;
-        let raw_sigma_y = w
-            .mul(&v_grid.sub(&raw_mu_y.reshape([b, nc, 1, 1])?)?.square()?)?
-            .sum([2, 3], false)?
-            .add_scalar(GEOSPATIAL_EPS)?
-            .sqrt()?;
+        let x = u_grid.sub(&raw_mu_x.reshape([b, nc, 1, 1])?)?;
+        let y = v_grid.sub(&raw_mu_y.reshape([b, nc, 1, 1])?)?;
+        let raw_sigma_x = w.mul(&x.square()?)?.sum([2, 3], false)?.add_scalar(GEOSPATIAL_EPS)?.sqrt()?;
+        let raw_sigma_y = w.mul(&y.square()?)?.sum([2, 3], false)?.add_scalar(GEOSPATIAL_EPS)?.sqrt()?;
 
         let m = spatial_max_safe(&s3_f, DType::F32)?.maximum_scalar(0.0)?;
-        let mut parts = Vec::with_capacity(12);
-        for t in [
-            m.mul(&raw_mu_x)?,
-            m.mul(&raw_mu_y)?,
-            m.mul(&raw_sigma_x)?,
-            m.mul(&raw_sigma_y)?,
-            dn3_f.mean([2, 3], false)?,
-            dn3_f.mul(&u_grid)?.mean([2, 3], false)?,
-            dn3_f.mul(&v_grid)?.mean([2, 3], false)?,
-            quadrant_pool_2x2(&s3_f)?,
-            quadrant_pool_2x2(&n5_f)?,
-        ] {
-            parts.push(match_dtype(&t, target_dt)?);
+        // Saturate the confidence of a reliably detected class. Missing classes
+        // still contribute zero to the moments and every relation they take part in.
+        let m = if local { m.div(&m.add_scalar(0.1)?)? } else { m };
+        let mut parts = Vec::with_capacity(if local { 8 } else { 12 });
+        for t in [&raw_mu_x, &raw_mu_y, &raw_sigma_x, &raw_sigma_y] {
+            parts.push(match_dtype(&m.mul(t)?, target_dt)?);
         }
-
+        if !local {
+            let dn3_f = match_dtype(delta_n3, DType::F32)?;
+            for t in [
+                dn3_f.mean([2, 3], false)?,
+                dn3_f.mul(&u_grid)?.mean([2, 3], false)?,
+                dn3_f.mul(&v_grid)?.mean([2, 3], false)?,
+            ] {
+                parts.push(match_dtype(&t, target_dt)?);
+            }
+        }
+        parts.push(match_dtype(&quadrant_pool_2x2(&s3_f)?, target_dt)?);
+        if !local {
+            parts.push(match_dtype(&quadrant_pool_2x2(&match_dtype(n5, DType::F32)?)?, target_dt)?);
+        }
         let k = nc.min(MAX_GEOSPATIAL_PAIRWISE_CLASSES);
         if k >= 2 {
-            let (ti, tj) = cached_pairwise_indices(k, dev)?;
-            let gate = m.index_select(1, &ti)?.mul(&m.index_select(1, &tj)?)?;
-            let dx = raw_mu_x.index_select(1, &tj)?.sub(&raw_mu_x.index_select(1, &ti)?)?;
-            let dy = raw_mu_y.index_select(1, &tj)?.sub(&raw_mu_y.index_select(1, &ti)?)?;
+            let (ti, tj) = cached_pairwise_indices(k, dev, local)?;
+            let (gate, dx, dy) = if local {
+                let spread = raw_sigma_x.square()?.add(&raw_sigma_y.square()?)?;
+                let (dx, dy) = local_displacements(&w, &x, &y, &spread, k, &ti, &tj)?;
+                let g = m.narrow(1, 0, k)?;
+                let gates = g.unsqueeze(2)?.mul(&g.unsqueeze(1)?)?.reshape([b, k * k])?;
+                (gates.index_select(1, &ti)?, dx, dy)
+            } else {
+                let gate = m.index_select(1, &ti)?.mul(&m.index_select(1, &tj)?)?;
+                let dx = raw_mu_x.index_select(1, &tj)?.sub(&raw_mu_x.index_select(1, &ti)?)?;
+                let dy = raw_mu_y.index_select(1, &tj)?.sub(&raw_mu_y.index_select(1, &ti)?)?;
+                (gate, dx, dy)
+            };
             let dist = dx.square()?.add(&dy.square()?)?.add_scalar(GEOSPATIAL_EPS)?.sqrt()?;
+            let gate = if local { gate.mul_scalar(3.0)?.div(&dist.add_scalar(0.1)?)? } else { gate };
             for t in [gate.mul(&dx)?, gate.mul(&dy)?, gate.mul(&dist)?] {
                 parts.push(match_dtype(&t, target_dt)?);
             }
@@ -235,6 +284,10 @@ fn pool_rl_features(
     memory: Option<&Tensor>,
     mode: OmniRlFeatureMode,
 ) -> Result<OmniRlFeatures> {
+    if mode == OmniRlFeatureMode::ObjectRelations {
+        let parts = geospatial_extension_parts(s3, delta_n3, n5, n3.dtype(), true)?;
+        return OmniRlFeatures::new(Tensor::cat(&parts, 1)?);
+    }
     let gap_n3 = n3.mean([2, 3], false)?;
     let dt = gap_n3.dtype();
     let mut parts = Vec::with_capacity(21);
@@ -252,7 +305,7 @@ fn pool_rl_features(
         parts.push(spatial_max_safe(mem, dt)?);
     }
     if mode == OmniRlFeatureMode::GeoSpatial {
-        parts.extend(geospatial_extension_parts(s3, delta_n3, n5, dt)?);
+        parts.extend(geospatial_extension_parts(s3, delta_n3, n5, dt, false)?);
     }
     OmniRlFeatures::new(Tensor::cat(&parts, 1)?)
 }
@@ -262,6 +315,7 @@ pub(crate) fn geospatial_static_externals(
     w3: usize,
     nc: usize,
     device: Device,
+    mode: OmniRlFeatureMode,
 ) -> Result<Vec<Tensor>> {
     let mut out = vec![
         cached_coord_grid_1d(w3, [1, 1, 1, w3], device)?,
@@ -269,7 +323,7 @@ pub(crate) fn geospatial_static_externals(
     ];
     let k = nc.min(MAX_GEOSPATIAL_PAIRWISE_CLASSES);
     if k >= 2 {
-        let (ti, tj) = cached_pairwise_indices(k, device)?;
+        let (ti, tj) = cached_pairwise_indices(k, device, mode == OmniRlFeatureMode::ObjectRelations)?;
         out.extend([ti, tj]);
     }
     Ok(out)
@@ -292,6 +346,50 @@ pub fn extract_rl_features_from_ctx(
     memory: Option<&Tensor>,
 ) -> Result<OmniRlFeatures> {
     extract_rl_features_from_ctx_mode(ctx, memory, OmniRlFeatureMode::LegacyPool)
+}
+
+/// A large object can be present only at a coarse level. Project its scores onto
+/// the finer grid. Halving the amplitude compensates for four copies per cell in
+/// squared-mass pooling. Trust that fallback less as finer evidence grows.
+fn relation_map(s3: &Tensor, s4: &Tensor, s5: &Tensor) -> Result<Tensor> {
+    fn merge(fine: &Tensor, coarse: &Tensor) -> Result<Tensor> {
+        let (b, c, h, w) = fine.dims4()?;
+        ensure_omni!(
+            coarse.dims4()? == (b, c, h.div_ceil(2), w.div_ceil(2)),
+            "object relation maps have incompatible shapes {:?} and {:?}",
+            fine.dims(),
+            coarse.dims()
+        );
+        let peak = spatial_max_safe(fine, DType::F32)?.reshape([b, c, 1, 1])?;
+        let weight = peak.add_scalar(0.01)?.recip()?.mul_scalar(0.005)?;
+        let scores = coarse.mul(&match_dtype(&weight, coarse.dtype())?)?;
+        Ok(fine.maximum(&upsample_to(&scores, [h, w])?)?)
+    }
+    merge(s3, &merge(s4, s5)?)
+}
+
+/// Policies use the raw one-to-many head, even when detection uses a fused neck or O2O.
+pub(crate) fn policy_class_map(
+    omni: &FoloOmniModel,
+    neck: &OmniNeckFeatures,
+    reusable: Option<&[Tensor; 3]>,
+    mode: OmniRlFeatureMode,
+) -> Result<Tensor> {
+    if mode != OmniRlFeatureMode::ObjectRelations {
+        return match reusable {
+            Some(maps) => Ok(maps[0].sigmoid()?),
+            None => Ok(omni.detect_head.forward_p3_cls_map(&neck.n3)?.sigmoid()?),
+        };
+    }
+    let computed;
+    let [p3, p4, p5] = match reusable {
+        Some(maps) => maps,
+        None => {
+            computed = omni.detect_head.forward_cls_maps_only(neck)?;
+            &computed
+        }
+    };
+    relation_map(&p3.sigmoid()?, &p4.sigmoid()?, &p5.sigmoid()?)
 }
 
 fn dims4_labeled(t: &Tensor, name: &str, caller: &str) -> Result<(usize, usize, usize, usize)> {
@@ -336,7 +434,12 @@ pub fn extract_rl_features_from_ctx_mode(
             mem.dims()
         );
     }
-    pool_rl_features(&ctx.n3, &ctx.s3, &ctx.delta_n3, &ctx.n5, memory, mode)
+    let s3 = if mode == OmniRlFeatureMode::ObjectRelations {
+        relation_map(&ctx.s3, &ctx.s4, &ctx.s5)?
+    } else {
+        ctx.s3.clone()
+    };
+    pool_rl_features(&ctx.n3, &s3, &ctx.delta_n3, &ctx.n5, memory, mode)
 }
 
 fn validate_memory_for_model(
@@ -552,7 +655,16 @@ pub fn extract_rl_features_from_future_mode(
     );
     validate_memory_for_model(omni, memory, b, CALLER)?;
 
-    let s3 = omni.detect_head.forward_p3_cls_map(&f3)?.sigmoid()?;
+    let s3 = if mode == OmniRlFeatureMode::ObjectRelations {
+        let neck = OmniNeckFeatures {
+            n3: f3.clone(),
+            n4: match_dtype(&future.f4, omni.weight_dtype())?,
+            n5: f5.clone(),
+        };
+        policy_class_map(omni, &neck, None, mode)?
+    } else {
+        omni.detect_head.forward_p3_cls_map(&f3)?.sigmoid()?
+    };
     let delta_n3 = if omni.config().context_len >= 2
         && let Some(p) = prev_n3
     {

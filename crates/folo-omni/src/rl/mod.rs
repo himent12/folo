@@ -5,8 +5,9 @@
 //!   [`OmniPolicyHead`], [`OmniPolicyDist`], [`OmniCriticNet`], [`OmniCriticEnsemble`],
 //!   [`OmniQCriticNet`], [`OmniQCriticEnsemble`], [`simnorm`], [`expected_q_actor_loss`]:
 //!   compact Actor-Critic operating directly on [`crate::FoloOmniModel`]'s shared perception
-//!   pyramid under either legacy global pooling ([`OmniRlFeatureMode::LegacyPool`]) or geometry-,
-//!   motion-, quadrant-, and relation-preserving pooling ([`OmniRlFeatureMode::GeoSpatial`]).
+//!   pyramid with global pooling ([`OmniRlFeatureMode::LegacyPool`]), geometry and motion
+//!   ([`OmniRlFeatureMode::GeoSpatial`]), or a compact class map representation
+//!   ([`OmniRlFeatureMode::ObjectRelations`]).
 //! - [`compute_imagination_lambda_returns`], [`compute_survival_weights`], [`ReturnNormalizer`]:
 //!   DreamerV3 survival-weighted TD(λ) returns and 5th/95th percentile return normalizer.
 //! - [`write_omni_actor_critic_to_bytes`] / [`load_omni_actor_critic_from_bytes`] (and native
@@ -14,7 +15,7 @@
 //!   unified `.folo` persistence (`folo.task = "omni-rl"`) with full v1 backward compatibility.
 //! - [`OmniRlTrainer`] *(native)*: Imagination Actor-Critic trainer with PPO clipped multi-epoch
 //!   trust-region updates, discrete action-value `Q(s, a)` critics with zero-variance Expected-Q
-//!   soft policy gradients, critic-ensemble epistemic curiosity, TD-error prioritized start-state
+//!   soft policy gradients, optional same-state action ranking, critic-ensemble epistemic curiosity, TD-error prioritized start-state
 //!   sampling, zero-duplicate-perception `FuturePyramid` imagination, offline TD(λ) critic
 //!   grounding, behavior-cloning anchor, MPC expert distillation, and Dyna-style
 //!   [`OmniRlTrainer::collect_env_episodes`].

@@ -36,3 +36,7 @@ harness = false
 [[bench]]
 name = "omni_train_speed"
 harness = false
+
+[[bench]]
+name = "omni_rl"
+harness = false

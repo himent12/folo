@@ -25,6 +25,9 @@ pub struct OmniRlTrainConfig {
     pub iterations: usize,
     /// Number of parallel imagination trajectories `B` rolled out per iteration (`>= 1`).
     pub batch_size: usize,
+    /// Compare distinct discrete first actions at each replay root. Uses three
+    /// branches per root (two for binary actions), so the batch must divide evenly.
+    pub rank_actions: bool,
     /// Imagination rollout horizon `H >= 1` (default `8`).
     pub imagination_horizon: usize,
     /// Discount factor `gamma` in `[0.0, 1.0]` (default `0.99`).
@@ -107,6 +110,7 @@ impl Default for OmniRlTrainConfig {
         Self {
             iterations: 100,
             batch_size: 16,
+            rank_actions: false,
             imagination_horizon: 8,
             gamma: 0.99,
             lambda: 0.95,
@@ -162,6 +166,24 @@ impl OmniRlTrainConfig {
             entropy_coef: 3e-2,
             ..Self::default()
         }
+    }
+
+    /// Short, matched rollouts for discrete policies. Pair with
+    /// [`super::OmniActorCriticConfig::ranked_for_model`] and a trained world model.
+    pub fn ranked() -> Self {
+        Self {
+            rank_actions: true,
+            batch_size: 48,
+            imagination_horizon: 2,
+            gamma: 0.95,
+            bc_weight: 0.1,
+            sample: SampleConfig::new(folo_world::OdeSolver::Euler, 1).with_deterministic_init(true),
+            ..Self::sota()
+        }
+    }
+
+    pub(crate) fn action_group_size(&self, space: &folo_data::world::ActionSpace) -> usize {
+        if self.rank_actions { space.size().min(3) } else { 1 }
     }
 
     builder_setters! {

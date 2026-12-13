@@ -12,7 +12,13 @@ use crate::error::{OmniError, Result};
 
 use super::super::episodes::OfflineCriticBatch;
 use super::super::model::expected_q_actor_loss;
-use super::OmniRlTrainer;
+use super::{OmniRlTrainer, ranking};
+
+pub(super) enum ActorSignal {
+    Advantages(Tensor),
+    ExpectedQ,
+    Ranked { targets: Tensor, group: usize },
+}
 
 fn scalar_to_f32(t: &Tensor) -> Result<f32> {
     let cpu = if t.device().is_cpu() { t.clone() } else { t.to_device(Device::Cpu)? };
@@ -238,11 +244,11 @@ impl<M: OmniModel> OmniRlTrainer<M> {
         flat_disc_idx: Option<&Tensor>,
         flat_raw_u: Option<&Tensor>,
         weights_t: &Tensor,
-        adv_t: &Tensor,
+        signal: &ActorSignal,
         bc_batch: Option<&(Tensor, Vec<Action>)>,
         mpc_distill_batch: Option<&(Tensor, Vec<Action>)>,
     ) -> Result<(f32, f32)> {
-        let use_q = self.actor_critic.config().use_q_critic;
+        let use_q = !matches!(signal, ActorSignal::Advantages(_));
         let ppo_epochs = self.cfg.ppo_epochs;
         let ppo_clip = self.cfg.ppo_clip_eps;
         let return_scale = self.actor_critic.return_normalizer.scale();
@@ -291,8 +297,17 @@ impl<M: OmniModel> OmniRlTrainer<M> {
                         let _ng = no_grad();
                         mean_ent_out = scalar_to_f32(&ent_mean)?;
                     }
-                    q_loss
+                    if let ActorSignal::Ranked { targets, group } = signal {
+                        // Anchor the actor weakly to long-run value estimates while
+                        // the direct root comparisons drive the policy update.
+                        let sampled = flat_disc_idx.expect("discrete action indices for Q critics");
+                        let rank = ranking::loss(&dist, sampled, targets, *group)?;
+                        rank.add(&q_loss.mul_scalar(0.05)?)?
+                    } else {
+                        q_loss
+                    }
                 } else {
+                    let ActorSignal::Advantages(adv_t) = signal else { unreachable!() };
                     let log_probs = self.sampled_log_probs(&dist, flat_disc_idx, flat_raw_u)?;
                     let entropy =
                         (self.cfg.entropy_coef > 0.0 || is_last_epoch).then(|| dist.entropy()).transpose()?;

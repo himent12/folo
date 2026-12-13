@@ -28,7 +28,7 @@ use crate::model::fast_infer::{
 };
 use crate::model::ops::match_dtype;
 use crate::model::{FoloOmniModel, FuturePyramid, OmniNeckFeatures, each_module_tensor};
-use crate::rl::features::{extract_rl_features_from_parts, geospatial_static_externals};
+use crate::rl::features::{extract_rl_features_from_parts, geospatial_static_externals, policy_class_map};
 use crate::rl::{OmniActorCritic, OmniActorCriticConfig, OmniCriticAgg, OmniPolicyDist, OmniRlFeatureMode};
 
 use super::helpers::{canonical_f32_bits, check_wasm_gpu_readback, encode_single_frame, ensure_tight_dense};
@@ -357,11 +357,11 @@ impl OmniReflexRunner {
         let track_prev_n3 = context_len >= 2;
 
         let ac_is_q = ac.is_some_and(|a| a.config().use_q_critic);
-        let ac_is_geo = ac.is_some_and(|a| a.config().feature_mode == OmniRlFeatureMode::GeoSpatial);
+        let feature_mode = ac.map(|a| a.config().feature_mode).unwrap_or_default();
         let ac_is_cont =
             ac.is_some_and(|a| matches!(a.config().action, folo_world::WorldActionConfig::Continuous { .. }));
-        let geo_externals = if ac_is_geo {
-            geospatial_static_externals(h_op / 8, w_op / 8, num_classes, device)?
+        let geo_externals = if feature_mode != OmniRlFeatureMode::LegacyPool {
+            geospatial_static_externals(h_op / 8, w_op / 8, num_classes, device, feature_mode)?
         } else {
             Vec::new()
         };
@@ -384,11 +384,12 @@ impl OmniReflexRunner {
             | (u64::from(mem_idx.is_some()) << 3)
             | (u64::from(has_ac) << 4)
             | (u64::from(ac_is_q) << 5)
-            | (u64::from(ac_is_geo) << 6)
+            | (u64::from(feature_mode == OmniRlFeatureMode::GeoSpatial) << 6)
             | (u64::from(eval_o2o) << 7)
             | (u64::from(use_iou) << 8)
             | (u64::from(track_prev_n3) << 9)
-            | (u64::from(ac_is_cont) << 10);
+            | (u64::from(ac_is_cont) << 10)
+            | (u64::from(feature_mode == OmniRlFeatureMode::ObjectRelations) << 11);
         let dt_tag = match dtype {
             DType::F16 => 1u64,
             _ => 0u64,
@@ -500,8 +501,7 @@ impl OmniReflexRunner {
                         omni,
                         actor_critic,
                         &neck_raw,
-                        &cls_maps_det[0],
-                        !used_prior && !eval_o2o,
+                        (!used_prior && !eval_o2o).then_some(&cls_maps_det),
                         prev_n3_idx.map(|pi| ins[pi]),
                         mem_idx.map(|mi| ins[mi]),
                         device,
@@ -636,8 +636,7 @@ impl OmniReflexRunner {
                         omni,
                         actor_critic,
                         &neck_raw,
-                        &cls_maps_det[0],
-                        !used_prior && !eval_o2o,
+                        (!used_prior && !eval_o2o).then_some(&cls_maps_det),
                         prev_n3_in.as_ref(),
                         mem_in.as_ref(),
                         device,
@@ -696,22 +695,16 @@ fn validate_ac_compat(omni: &FoloOmniModel, ac: &OmniActorCritic, device: Device
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
 fn eval_reflex_ac(
     omni: &FoloOmniModel,
     ac: &OmniActorCritic,
     neck_raw: &OmniNeckFeatures,
-    cls3_det: &Tensor,
-    reuse_det_cls3: bool,
+    class_maps: Option<&[Tensor; 3]>,
     prev_n3: Option<&Tensor>,
     mem: Option<&Tensor>,
     device: Device,
 ) -> Result<(Tensor, Option<Tensor>)> {
-    let s3 = if reuse_det_cls3 {
-        cls3_det.sigmoid()?
-    } else {
-        omni.detect_head.forward_p3_cls_map(&neck_raw.n3)?.sigmoid()?
-    };
+    let s3 = policy_class_map(omni, neck_raw, class_maps, ac.config().feature_mode)?;
     let delta_n3 = match prev_n3 {
         Some(pn3) => neck_raw.n3.sub(pn3)?,
         None => Tensor::zeros_with(neck_raw.n3.dims(), neck_raw.n3.dtype(), device)?,

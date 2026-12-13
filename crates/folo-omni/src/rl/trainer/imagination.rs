@@ -27,7 +27,8 @@ use super::super::features::{
 };
 use super::super::model::validate_action_space_compat;
 use super::super::returns::{compute_imagination_lambda_returns, compute_survival_weights};
-use super::{IterMetrics, OmniRlTrainer, to_dev_1d};
+use super::updates::ActorSignal;
+use super::{IterMetrics, OmniRlTrainer, ranking, to_dev_1d};
 
 /// RAII guard restoring [`OmniRlTrainer::rollout_engine`] (noise mode + state) on every exit path,
 /// including errors or panics while lending the engine to [`OmniPlanner`].
@@ -60,17 +61,25 @@ impl<M: OmniModel> OmniRlTrainer<M> {
         let feature_dim = self.actor_critic.config().feature_dim;
         let use_q_critic = self.actor_critic.config().use_q_critic;
 
-        // 1. Sample B real starting context windows (prioritized or uniform) and reset imagination.
-        let start_coords = sample_prioritized_transition_coords(
+        // Draw one independent real context per comparison. Keep the distinct
+        // rows for MPC teachers, expanding them only for the rollout engine.
+        let group = self.cfg.action_group_size(&self.action_space);
+        let roots = sample_prioritized_transition_coords(
             &self.episodes,
-            b,
+            b / group,
             self.cfg.prioritized_replay_alpha,
             &mut self.rng,
         );
-        let root_feats =
-            pack_cached_features_tensor(&self.episodes, &start_coords, feature_dim, feature_mode, dev)?;
+        let root_feats = pack_cached_features_tensor(&self.episodes, &roots, feature_dim, feature_mode, dev)?;
         let raw_eps: Vec<&OmniRlEpisode> = self.episodes.iter().map(|c| &c.episode).collect();
-        let (init_ctx, init_ah) = self.pack_starting_batch(&raw_eps, &start_coords)?;
+        let expanded;
+        let starts = if group > 1 {
+            expanded = roots.iter().flat_map(|&p| std::iter::repeat_n(p, group)).collect::<Vec<_>>();
+            &expanded
+        } else {
+            &roots
+        };
+        let (init_ctx, init_ah) = self.pack_starting_batch(&raw_eps, starts)?;
         let rollout_seed = mix_seed(&[self.cfg.seed, iter_idx as u64, 0x494D_4147]);
         self.engine_mut().reset_tensor_with_history(init_ctx, init_ah, Some(rollout_seed))?;
 
@@ -98,7 +107,11 @@ impl<M: OmniModel> OmniRlTrainer<M> {
         {
             let _ng = no_grad();
             self.actor_critic.actor.eval();
-            let mut cur_feats = root_feats.detach();
+            let mut cur_feats = if group > 1 {
+                root_feats.unsqueeze(1)?.expand([b / group, group, feature_dim])?.reshape([b, feature_dim])?
+            } else {
+                root_feats.detach()
+            };
             // Seed `prev_future_f3 = n3(s_0)` before step 0 when `object_prior` is absent so
             // `use_future_pyramid_features` computes true `delta_n3 = fp.f3(s_1) - n3(s_0)` at h = 1.
             let mut prev_future_f3: Option<Tensor> = if self.cfg.use_future_pyramid_features {
@@ -123,10 +136,14 @@ impl<M: OmniModel> OmniRlTrainer<M> {
                 None
             };
 
-            for _step_h in 0..h {
+            for step_h in 0..h {
                 step_feats.push(cur_feats.clone());
-                let dist = with_autocast(false, || self.actor_critic.forward_actor(&cur_feats))?;
-                let (actions, raw_u) = dist.sample_actions_with_raw(&self.action_space, &mut self.rng)?;
+                let (actions, raw_u) = if group > 1 && step_h == 0 {
+                    (ranking::proposals(b, self.action_space.size(), group, &mut self.rng), None)
+                } else {
+                    let dist = with_autocast(false, || self.actor_critic.forward_actor(&cur_feats))?;
+                    dist.sample_grouped(&self.action_space, &mut self.rng, group)?
+                };
                 if let Some(u) = raw_u {
                     step_raw_u.push(u.detach());
                 } else {
@@ -316,6 +333,11 @@ impl<M: OmniModel> OmniRlTrainer<M> {
             }
         }
 
+        let surv_weights = compute_survival_weights(&step_alives, self.cfg.gamma)?;
+        // Rank the configured objectives before adding any critic disagreement.
+        // Otherwise a tiny exploration bonus could turn a tie into a strong label.
+        let ranked_targets = (group > 1).then(|| ranking::targets(&step_rewards, &surv_weights, group));
+
         if let (Some((k, _)), Some(idx)) = (&curiosity_dev_opt, cur_dl_idx) {
             let flat_vals = host_tensor_to_f32_vec(&downloaded[idx])?;
             self.apply_epistemic_curiosity_bonus(*k, &flat_vals, &step_alives, &mut step_rewards, h, b);
@@ -336,20 +358,23 @@ impl<M: OmniModel> OmniRlTrainer<M> {
             self.cfg.gamma,
             self.cfg.lambda,
         )?;
-        let surv_weights = compute_survival_weights(&step_alives, self.cfg.gamma)?;
 
         // 3b. Update per-episode & per-transition prioritized replay weights from root TD errors
         //     (`|G_0 - Q_target(s_0, a_0)|` for Q-critics, `|G_0 - V_target(s_0)|` for V-critics).
         if want_per {
-            for (bi, &(ep_idx, t)) in start_coords.iter().enumerate() {
-                let pred = if let Some((ref rq, num_actions)) = root_q_target {
-                    let a0 = step_actions_disc[0][bi] as usize;
-                    rq[bi * num_actions + a0]
-                } else {
-                    bootstrap_values[0][bi]
-                };
-                let td_err = (f64::from(lambda_returns[0][bi]) - f64::from(pred)).abs() as f32;
-                self.episodes[ep_idx].update_priority(t, td_err);
+            for (root, &(ep_idx, t)) in roots.iter().enumerate() {
+                // A replay transition has one priority regardless of branch order.
+                let mut error = 0.0;
+                for bi in root * group..(root + 1) * group {
+                    let pred = if let Some((ref rq, num_actions)) = root_q_target {
+                        let a0 = step_actions_disc[0][bi] as usize;
+                        rq[bi * num_actions + a0]
+                    } else {
+                        bootstrap_values[0][bi]
+                    };
+                    error += (f64::from(lambda_returns[0][bi]) - f64::from(pred)).abs();
+                }
+                self.episodes[ep_idx].update_priority(t, (error / group as f64) as f32);
             }
         }
 
@@ -371,16 +396,22 @@ impl<M: OmniModel> OmniRlTrainer<M> {
         }
 
         self.actor_critic.return_normalizer.update(&flat_returns)?;
-        let mut flat_adv =
-            self.actor_critic.return_normalizer.normalize_advantages(&flat_returns, &flat_v_target)?;
-        if self.cfg.normalize_advantage_std {
-            whiten_in_place(&mut flat_adv);
-        }
+        let signal = if let Some(targets) = ranked_targets {
+            ActorSignal::Ranked { targets: to_dev_1d(targets, dev)?, group }
+        } else if use_q_critic {
+            ActorSignal::ExpectedQ
+        } else {
+            let mut adv =
+                self.actor_critic.return_normalizer.normalize_advantages(&flat_returns, &flat_v_target)?;
+            if self.cfg.normalize_advantage_std {
+                whiten_in_place(&mut adv);
+            }
+            ActorSignal::Advantages(to_dev_1d(adv, dev)?)
+        };
 
         let returns_t = to_dev_1d(flat_returns, dev)?;
         let v_target_t = to_dev_1d(flat_v_target, dev)?;
         let weights_t = to_dev_1d(flat_weights, dev)?;
-        let adv_t = to_dev_1d(flat_adv, dev)?;
 
         let flat_disc_idx = if !step_actions_disc.is_empty() {
             let flat: Vec<u32> = step_actions_disc.iter().flat_map(|v| v.iter().copied()).collect();
@@ -400,7 +431,7 @@ impl<M: OmniModel> OmniRlTrainer<M> {
             && self.cfg.mpc_distill_planner.is_some()
             && iter_idx.is_multiple_of(self.cfg.mpc_distill_every)
         {
-            Some(self.sample_mpc_distill_batch(&start_coords, &step_feats[0], iter_idx)?)
+            Some(self.sample_mpc_distill_batch(&roots, &root_feats, iter_idx)?)
         } else {
             None
         };
@@ -445,7 +476,7 @@ impl<M: OmniModel> OmniRlTrainer<M> {
             flat_disc_idx.as_ref(),
             flat_raw_u.as_ref(),
             &weights_t,
-            &adv_t,
+            &signal,
             bc_batch.as_ref(),
             mpc_distill_batch.as_ref(),
         )?;

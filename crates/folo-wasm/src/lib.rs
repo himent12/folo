@@ -500,7 +500,7 @@ export type FoloOmniPlanObjective =
   | { kind: "keep_visible" | "keepVisible"; class_name: string; bonus: number };
 
 /** RL perception feature pooling mode reported by `FoloOmni.loadPolicyFromBytes`. */
-export type FoloOmniRlFeatureMode = "legacy_pool" | "geo_spatial";
+export type FoloOmniRlFeatureMode = "legacy_pool" | "geo_spatial" | "object_relations";
 
 /** Summary metadata returned by `FoloOmni.loadPolicyFromBytes`. */
 export interface FoloOmniPolicyInfo {

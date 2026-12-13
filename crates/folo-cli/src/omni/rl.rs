@@ -144,21 +144,35 @@ pub(super) fn rl_train(args: OmniRlTrainArgs, out: Out) -> Result<(), CliError> 
 
     let is_explicit = |id: &str| args.explicit.iter().any(|k| k == id);
     let solver = args.solver.to_solver();
-    let sample = SampleConfig::new(solver, args.steps);
-    let mut train_cfg = if args.sota { OmniRlTrainConfig::sota() } else { OmniRlTrainConfig::default() };
+    let sample = SampleConfig::new(solver, args.steps).with_deterministic_init(args.ranked);
+    let mut train_cfg = if args.ranked {
+        OmniRlTrainConfig::ranked()
+    } else if args.sota {
+        OmniRlTrainConfig::sota()
+    } else {
+        OmniRlTrainConfig::default()
+    };
     train_cfg.iterations = args.iterations;
-    train_cfg.batch_size = args.batch_size;
-    train_cfg.imagination_horizon = args.horizon;
-    train_cfg.gamma = args.gamma;
+    if !args.ranked || is_explicit("batch_size") {
+        train_cfg.batch_size = args.batch_size;
+    }
+    if !args.ranked || is_explicit("horizon") {
+        train_cfg.imagination_horizon = args.horizon;
+    }
+    if !args.ranked || is_explicit("gamma") {
+        train_cfg.gamma = args.gamma;
+    }
     train_cfg.lambda = args.lambda;
-    if !args.sota || is_explicit("actor_lr") {
+    if !(args.sota || args.ranked) || is_explicit("actor_lr") {
         train_cfg.actor_lr = args.actor_lr;
     }
-    if !args.sota || is_explicit("critic_lr") {
+    if !(args.sota || args.ranked) || is_explicit("critic_lr") {
         train_cfg.critic_lr = args.critic_lr;
     }
     train_cfg.offline_critic_weight = args.offline_critic_weight;
-    train_cfg.bc_weight = args.bc_weight;
+    if !args.ranked || is_explicit("bc_weight") {
+        train_cfg.bc_weight = args.bc_weight;
+    }
     train_cfg.objectives = parsed_objs.planner_objectives;
     train_cfg.sample = sample;
     train_cfg.amp = want_amp;
@@ -169,7 +183,9 @@ pub(super) fn rl_train(args: OmniRlTrainArgs, out: Out) -> Result<(), CliError> 
     let ac_cfg = if let Some(ref ac) = resume_policy {
         ac.config().clone()
     } else {
-        let mut cfg = if args.sota {
+        let mut cfg = if args.ranked {
+            OmniActorCriticConfig::ranked_for_model(&meta.model)
+        } else if args.sota {
             OmniActorCriticConfig::sota_for_model(&meta.model)
         } else {
             OmniActorCriticConfig::for_model(&meta.model)
@@ -200,15 +216,17 @@ pub(super) fn rl_train(args: OmniRlTrainArgs, out: Out) -> Result<(), CliError> 
     let feature_mode_label = match ac_cfg.feature_mode {
         OmniRlFeatureMode::LegacyPool => "legacy",
         OmniRlFeatureMode::GeoSpatial => "geospatial",
+        OmniRlFeatureMode::ObjectRelations => "relations",
     };
 
     let action_space = train_ds.action_space().clone();
     let action_space_desc = describe_action_space(&action_space);
     out.human(format!(
-        "training omni-rl policy ({}, latent={}, sota={}, features={}, q_critic={}, simnorm={}, bins={}, iters={}, B={}, H={}, hidden={}, critics={}, device={}, amp={})",
+        "training omni-rl policy ({}, latent={}, sota={}, ranked={}, features={}, q_critic={}, simnorm={}, bins={}, iters={}, B={}, H={}, hidden={}, critics={}, device={}, amp={})",
         meta.model.scale.as_str(),
         meta.model.latent_space,
         args.sota,
+        args.ranked,
         feature_mode_label,
         ac_cfg.use_q_critic,
         ac_cfg.simnorm_groups,
@@ -222,6 +240,8 @@ pub(super) fn rl_train(args: OmniRlTrainArgs, out: Out) -> Result<(), CliError> 
         train_cfg.amp,
     ));
 
+    let batch_size = train_cfg.batch_size;
+    let horizon = train_cfg.imagination_horizon;
     let actor_lr = train_cfg.actor_lr;
     let critic_lr = train_cfg.critic_lr;
     let t0 = Instant::now();
@@ -267,6 +287,7 @@ pub(super) fn rl_train(args: OmniRlTrainArgs, out: Out) -> Result<(), CliError> 
         "amp": want_amp,
         "tensor_cores": want_amp || args.tensor_cores,
         "sota": args.sota,
+        "ranked": args.ranked,
         "feature_mode": feature_mode_label,
         "use_q_critic": ac_cfg.use_q_critic,
         "simnorm_groups": ac_cfg.simnorm_groups,
@@ -276,8 +297,8 @@ pub(super) fn rl_train(args: OmniRlTrainArgs, out: Out) -> Result<(), CliError> 
         "solver": solver_name(solver),
         "denoise_steps": args.steps,
         "iterations": args.iterations,
-        "batch_size": args.batch_size,
-        "horizon": args.horizon,
+        "batch_size": batch_size,
+        "horizon": horizon,
         "actor_lr": actor_lr,
         "critic_lr": critic_lr,
         "hidden_dim": ac_cfg.hidden_dim,
