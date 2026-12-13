@@ -32,6 +32,14 @@ function Replay(props: { frames: WorldRlFrame[] }) {
   const index = signal(0), playing = signal(false);
   const last = () => props.frames.length - 1;
   const moves = computed(() => new Set(props.frames.map((frame) => frame.action)).size);
+  const nextReward = computed(() => {
+    const at = index.get(), frames = props.frames;
+    for (let offset = 1; offset < frames.length; offset++) {
+      const i = (at + offset) % frames.length;
+      if (frames[i]!.reward !== 0) return i;
+    }
+    return -1;
+  });
   const total = computed(() => props.frames.slice(0, index.get() + 1).reduce((sum, frame) => sum + frame.reward, 0));
   const current = computed(() => props.frames[Math.min(index.get(), last())]);
   const seek = (i: number) => { playing.set(false); index.set(Math.max(0, Math.min(i, last()))); };
@@ -58,6 +66,17 @@ function Replay(props: { frames: WorldRlFrame[] }) {
           <div class="transport">
             <Slider label="Step" value={index.get() + 1} min={1} max={props.frames.length} step={1}
               format={(v) => `${v} / ${props.frames.length}`} oninput={(v) => seek(v - 1)} />
+            <div class="reward-track">
+              <div class="marks" aria-hidden="true">
+                <For each={props.frames} key={(_, i) => i}>{(frame, i) => (
+                  <i class:gain={frame().reward > 0} class:loss={frame().reward < 0} class:here={index.get() === i()}
+                    title={`Step ${i() + 1} · ${signed(frame().reward)}`}></i>
+                )}</For>
+              </div>
+              <Button size="sm" disabled={nextReward.get() < 0}
+                title={nextReward.get() < 0 ? 'No other steps with reward' : `Jump to step ${nextReward.get() + 1}`}
+                onclick={() => seek(nextReward.get())}>Next reward</Button>
+            </div>
             <div class="playback">
               <Button icon={ChevronLeft} aria-label="Previous step" disabled={index.get() === 0} onclick={() => seek(index.get() - 1)} />
               <Button icon={playing.get() ? Pause : Play} disabled={last() < 1} onclick={toggle}>{playing.get() ? 'Pause' : index.get() === last() ? 'Replay' : 'Play'}</Button>
@@ -153,6 +172,13 @@ css`
   .stage { display: grid; place-items: center; min-height: 224px; padding: var(--space-4); background: var(--bg-app); border-block-end: 1px solid var(--line-subtle); }
   .stage img { width: min(100%, 248px); aspect-ratio: 1; image-rendering: pixelated; }
   .transport { padding: var(--space-4); }
+  .reward-track { display: flex; align-items: center; gap: var(--space-3); }
+  .marks { display: flex; align-items: center; gap: 1px; min-width: 0; flex: 1; height: 16px; }
+  .marks i { position: relative; height: 100%; flex: 1; }
+  .marks i::before { content: ''; position: absolute; inset: calc(50% - 1px) 0; background: var(--line-strong); border-radius: 1px; }
+  .marks i.gain::before { top: 0; bottom: 8px; background: var(--success-text); }
+  .marks i.loss::before { top: 8px; bottom: 0; background: var(--danger-text); }
+  .marks i.here::after { content: ''; position: absolute; inset: auto 0 -4px; height: 2px; background: var(--text-primary); }
   .playback { display: flex; justify-content: center; gap: var(--space-2); }
   .readout { display: grid; grid-template-columns: minmax(0, 1.3fr) 1fr 1fr auto; gap: var(--space-3); padding: var(--space-4); border-top: 1px solid var(--line-subtle); margin: 0; }
   .readout dd { margin: var(--space-1) 0 0; font-weight: var(--weight-semibold); text-transform: capitalize; overflow-wrap: anywhere; }

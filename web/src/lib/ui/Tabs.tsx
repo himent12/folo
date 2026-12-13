@@ -13,7 +13,7 @@ export default function Tabs<T extends string>(props: TabsProps<T>) {
   const onkeydown = (e: KeyboardEvent) => rovingKey(e, root, '[role=tab]', p.tabs, value.get(), select);
 
   return (
-    <div class="tabs" role="tablist" aria-label={p.label} ref={(el) => (root = el)} onkeydown={onkeydown} tabindex={-1}>
+    <div class="tabs" class:many={p.tabs.length >= 5} role="tablist" aria-label={p.label} ref={(el) => (root = el)} onkeydown={onkeydown} tabindex={-1}>
       <For each={p.tabs} key={(t) => t.value}>
         {(t, idx) => {
           const on = () => t().value === value.get();
@@ -39,4 +39,9 @@ css`
   @media (pointer: coarse) { button { height: 44px; } }
   .meta { color: var(--text-tertiary); font-weight: var(--weight-regular); font-variant-numeric: tabular-nums; }
   button:focus-visible { outline-offset: -2px; }
+  @media (max-width: 767px) {
+    .tabs.many { flex-wrap: wrap; gap: 0 var(--space-1); justify-content: space-between; }
+    .many .meta { display: none; }
+    .many button { min-width: 44px; justify-content: center; }
+  }
 `;

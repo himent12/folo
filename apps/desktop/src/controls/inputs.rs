@@ -459,7 +459,7 @@ impl FoloApp {
                     .h(px(tsize::CONTROL_LG))
                     .row()
                     .border_b_2()
-                    .border_color(if on { t.text_primary } else { folo_ui::transparent_black() })
+                    .border_color(if on { t.accent_line } else { folo_ui::transparent_black() })
                     .cursor_pointer()
                     .child(
                         div()

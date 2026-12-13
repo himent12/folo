@@ -224,7 +224,7 @@ fn rl_lab_example_has_keyboard_replay_and_never_trains_on_demo() {
     h.assert_route(crate::app::Route::World);
     h.check(|t| t.world.tab == WorldTab::Rl);
     h.frame();
-    h.assert_keys(&["rl-export", "rl-play", "rl-next", "rl-step", "rl-metric"]);
+    h.assert_keys(&["rl-export", "rl-play", "rl-next", "rl-step", "rl-metric", "rl-next-reward"]);
     assert!(h.keys_with("rl-start").is_empty());
     let frames = h.read(|t| {
         let lab = &t.world.rl;
@@ -246,6 +246,23 @@ fn rl_lab_example_has_keyboard_replay_and_never_trains_on_demo() {
     h.focus("rl-step");
     h.press("end");
     assert_eq!(h.read(|t| t.world.rl.index), frames - 1);
+    let first_reward = h.read(|t| {
+        t.world
+            .rl
+            .current
+            .as_ref()
+            .unwrap()
+            .report
+            .as_ref()
+            .unwrap()
+            .replay
+            .iter()
+            .position(|f| f.reward != 0.)
+            .unwrap()
+    });
+    h.activate_settle("rl-next-reward");
+    assert_eq!(h.read(|t| t.world.rl.index), first_reward);
+    h.focus("rl-step");
     h.press("home");
     assert_eq!(h.read(|t| t.world.rl.index), 0);
     h.drive_settle(|t, _, cx| t.rl_start(cx));

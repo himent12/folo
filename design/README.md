@@ -17,10 +17,11 @@ together when updating the example. Showing or hiding the boxes is local and cre
 
 Both apps load `rl-example.json` locally when you open RL Lab. It contains a real, completed
 `world_rl` experiment with its server-specific ID replaced by `example`. To refresh it, start a
-CPU server, send `{"environment":"arena","seed":42,"iterations":8}` to
+CPU server, send `{"environment":"arena","seed":3,"iterations":8}` to
 `POST /api/world/rl/experiments`, then poll `GET /api/world/rl/experiments/{id}` until it completes.
-Keep the full report, training curve, losses and 32 × 32 replay frames. Use the same seed even
-when a different trial scores higher. The apps label this run as a recorded example.
+Keep the full report, training curve, losses and 32 × 32 replay frames. This example has several
+actions, a gap between rewards and a tie with the untrained actor. We chose it to demonstrate replay
+navigation. Keep the seed fixed when refreshing the recording. Live runs have their own editable seed.
 
 ## How the tokens reach each consumer
 

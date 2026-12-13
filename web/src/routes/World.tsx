@@ -138,8 +138,8 @@ export default function World() {
   return (
     <Page
       title="World Models"
-      sub={facts.get() ? () => <span class="num">{facts.get()!.join(' · ')}</span> : undefined}
-      subPhone={facts.get() ? () => <span class="num">{facts.get()!.slice(0, 2).join(' · ')}</span> : undefined}
+      sub={tab.get() === 'rl' ? 'Train a policy in a learned world and compare it on held-out simulator episodes.' : facts.get() ? () => <span class="num">{facts.get()!.join(' · ')}</span> : undefined}
+      subPhone={tab.get() === 'rl' ? 'Train a policy and replay its decisions.' : facts.get() ? () => <span class="num">{facts.get()!.slice(0, 2).join(' · ')}</span> : undefined}
     >
       {unsupported.get() ? (
         <Panel pad="none">

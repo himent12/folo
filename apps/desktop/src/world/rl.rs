@@ -86,6 +86,12 @@ impl Lab {
         self.index = index.min(self.frames.len().saturating_sub(1));
     }
 
+    /// Advance to the next nonzero reward, wrapping once and skipping this step.
+    pub fn next_reward(&self) -> Option<usize> {
+        let replay = &self.current.as_ref()?.report.as_ref()?.replay;
+        (1..replay.len()).map(|offset| (self.index + offset) % replay.len()).find(|&i| replay[i].reward != 0.)
+    }
+
     pub fn toggle_play(&mut self) {
         if self.frames.len() < 2 {
             return;

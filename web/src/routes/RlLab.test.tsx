@@ -43,6 +43,17 @@ describe('RL Lab', () => {
     expect(image().alt).toContain('step ' + frames.length + ',');
     expect(textOf(report)).toContain('Replay');
     expect(total()).toBe(signed(frames.reduce((sum, f) => sum + f.reward, 0)));
+    const reward = btn(report, 'Next reward');
+    const first = frames.findIndex((f) => f.reward !== 0);
+    expect(first).toBeGreaterThanOrEqual(0);
+    click(reward);
+    expect(image().alt).toContain(`step ${first + 1},`);
+    const gap = frames.findIndex((f, i) => !f.reward && frames.slice(i + 1).some((x) => x.reward));
+    expect(gap).toBeGreaterThan(0);
+    typeIn(slider, gap + 1);
+    click(reward);
+    const next = frames.findIndex((f, i) => i > gap && f.reward !== 0);
+    expect(image().alt).toContain(`step ${next + 1},`);
     expect(start).not.toHaveBeenCalled();
   });
 

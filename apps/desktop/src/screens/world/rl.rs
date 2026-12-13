@@ -247,6 +247,37 @@ impl FoloApp {
                 cx.notify();
             },
         );
+        let reward_jump = ui.opt(
+            "rl-next-reward",
+            "Next reward",
+            Btn::Secondary,
+            None,
+            lab.next_reward().is_none().then_some("No other steps with reward"),
+            |app, _, cx| {
+                let lab = &mut app.world.rl;
+                if let Some(next) = lab.next_reward() {
+                    lab.seek(next);
+                    cx.notify();
+                }
+            },
+        );
+        let marks =
+            hstack(1.).flex_1().min_w_0().children(report.replay.iter().enumerate().map(|(i, step)| {
+                let (offset, height, color) = if step.reward > 0. {
+                    (0., 8., t.success_text)
+                } else if step.reward < 0. {
+                    (8., 8., t.danger_text)
+                } else {
+                    (7., 2., t.line_strong)
+                };
+                div()
+                    .flex_1()
+                    .h(px(20.))
+                    .pt(px(offset))
+                    .border_b_2()
+                    .border_color(if i == index { t.text_primary } else { folo_ui::transparent_black() })
+                    .child(div().h(px(height)).w_full().rounded(px(1.)).bg(color))
+            }));
         let readout = |name, value: String| {
             vstack(4.)
                 .child(sm(t.text_secondary, name))
@@ -265,6 +296,7 @@ impl FoloApp {
                             .child(sm_tnum(t.text_primary, format!("{} / {count}", index + 1))),
                     )
                     .child(slider)
+                    .child(hstack(12.).child(marks).child(reward_jump))
                     .child(hstack(8.).mt(px(8.)).justify_center().child(previous).child(toggle).child(next)),
             )
             .child(
