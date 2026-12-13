@@ -1,4 +1,4 @@
-/** Settings › Throughput: measured training/inference speed table (phone list below 768 px) and on-demand probe. */
+// Settings › Throughput: measured training/inference speed table (phone list below 768 px) and on-demand probe.
 import Gauge from '$icons/gauge';
 import { computed, css, defaults, effect, For, MediaQuery, onCleanup, signal } from 'fw';
 import { ApiError } from '$lib/api/client';
@@ -22,7 +22,11 @@ const setting = (r: Row) => [`${r.imgsz} px`, ...('amp' in r ? [`batch ${r.batch
 const precision = (r: Row) => ('amp' in r ? (r.amp ? 'amp' : 'f32') : `${r.precision}${r.tensor_cores ? ' · tensor cores' : ''}`);
 const deviceLabel = (d: string) => (d === 'cpu' ? 'CPU' : d.replace(/^gpu:(\d+)$/, 'GPU $1'));
 const rowKey = (r: Row) => `${r.device}/${r.measured_on}/${r.arch}/${r.imgsz}/${'amp' in r ? `${r.batch}/${r.amp}` : `${r.precision}/${r.tensor_cores}`}`;
+const samples = (r: Row) => `${num(r.samples)} ${r.samples === 1 ? 'sample' : 'samples'}${'probes' in r && r.probes > 0 ? (r.probes === r.samples ? (r.samples === 1 ? ' (a probe)' : ' (probes)') : `, ${num(r.probes)} from probes`) : ''}`;
+const range = (r: Row) => ('amp' in r ? (r.mosaic && r.mosaic.samples > 1 ? `${num(r.mosaic.low)}–${num(r.mosaic.high)}` : null) : r.samples > 1 ? latencyRange(r.latency_ms_low, r.latency_ms_high) : null);
+const figure = (r: Row) => ('amp' in r ? num(r.imgs_per_s) : latencyMs(r.latency_ms));
 
+/** Settings › Throughput panel. */
 export default function Throughput(props: { benchmark?: boolean }) {
   const p = defaults(props, { benchmark: false });
   const table = new Resource((s) => hub.api.throughput(s)), rows = computed(() => (table.data ? measuredRows(table.data) : null));
@@ -31,10 +35,7 @@ export default function Throughput(props: { benchmark?: boolean }) {
   effect(() => { const t = setInterval(() => now.set(Date.now()), 30_000); return () => clearInterval(t); });
 
   const elsewhere = (r: Row) => (table.data && !measuredHere(table.data, r) ? deviceName(r.measured_on) : null);
-  const samples = (r: Row) => `${num(r.samples)} ${r.samples === 1 ? 'sample' : 'samples'}${'probes' in r && r.probes > 0 ? (r.probes === r.samples ? (r.samples === 1 ? ' (a probe)' : ' (probes)') : `, ${num(r.probes)} from probes`) : ''}`;
-
   const measuring = signal(false), elapsed = signal(0), failure = signal<{ message: string; hint?: string | null } | null>(null);
-  const reconnecting = computed(() => hub.mode === 'connecting');
   let alive = true, measureSeq = 0, started = 0;
   onCleanup(() => { alive = false; measureSeq++; });
   watchHubReset(() => { measureSeq++; measuring.set(false); failure.set(null); });
@@ -59,9 +60,8 @@ export default function Throughput(props: { benchmark?: boolean }) {
   effect(() => { const r = rows.get(); if (!picked && r && !r.training.length && r.inference.length) view.set('inference'); });
   const list = computed<Row[]>(() => (view.get() === 'training' ? (rows.get()?.training ?? []) : (rows.get()?.inference ?? [])));
   const source = (r: Row) => { const other = elsewhere(r); return other ? `Measured on ${other} · ${samples(r)} · not used here` : `Measured · ${samples(r)}`; };
-  const range = (r: Row) => ('amp' in r ? (r.mosaic && r.mosaic.samples > 1 ? `${num(r.mosaic.low)}–${num(r.mosaic.high)}` : null) : r.samples > 1 ? latencyRange(r.latency_ms_low, r.latency_ms_high) : null);
-  const figure = (r: Row) => ('amp' in r ? num(r.imgs_per_s) : latencyMs(r.latency_ms));
-  const measureButton = () => <>{p.benchmark ? <Button size="sm" icon={Gauge} loading={measuring.get()} disabled={reconnecting.get()} onclick={measure}>{measuring.get() ? 'Measuring' : 'Measure now'}</Button> : null}</>;
+  const measureButton = () => <>{p.benchmark ? <Button size="sm" icon={Gauge} loading={measuring.get()} disabled={isHubConnecting()} onclick={measure}>{measuring.get() ? 'Measuring' : 'Measure now'}</Button> : null}</>;
+  const ariaLabel = () => (view.get() === 'training' ? 'Training' : 'Predictions, end to end');
 
   return (
     <Panel title="Throughput" id="throughput" divided pad="none" actions={
@@ -83,25 +83,22 @@ export default function Throughput(props: { benchmark?: boolean }) {
           : rows.get() && !list.get().length ? <p class="tp-empty">{view.get() === 'training' ? 'No training measured here yet.' : 'No predictions measured here yet.'}</p>
             : rows.get() ? (
               phone.current ? (
-                <ul class="tp-list" aria-label={view.get() === 'training' ? 'Training' : 'Predictions, end to end'}>
+                <ul class="tp-list" aria-label={ariaLabel()}>
                   <For each={list.get()} key={rowKey}>
-                    {(r) => {
-                      const other = () => elsewhere(r());
-                      return (
-                        <li class="tp-row">
-                          <div class="tp-what">
-                            <p><Ident value={r().arch} /> <span class="tp-set num">{setting(r())}</span></p>{' '}
-                            <p class="tp-meta num">{`${samples(r())} · ${updatedWords(r(), now.get())}`}{other() ? <> · measured on another GPU ({other()}), so not used for this one</> : null}</p>
-                          </div>{' '}
-                          <div class="tp-val num"><p>{'amp' in r() ? `${figure(r())} img/s` : figure(r())}</p>{' '}{range(r()) ? <p class="tp-meta">{range(r())}</p> : null}</div>
-                        </li>
-                      );
-                    }}
+                    {(r) => (
+                      <li class="tp-row">
+                        <div class="tp-what">
+                          <p><Ident value={r().arch} /> <span class="tp-set num">{setting(r())}</span></p>{' '}
+                          <p class="tp-meta num">{`${samples(r())} · ${updatedWords(r(), now.get())}`}{elsewhere(r()) ? <> · measured on another GPU ({elsewhere(r())}), so not used for this one</> : null}</p>
+                        </div>{' '}
+                        <div class="tp-val num"><p>{'amp' in r() ? `${figure(r())} img/s` : figure(r())}</p>{' '}{range(r()) ? <p class="tp-meta">{range(r())}</p> : null}</div>
+                      </li>
+                    )}
                   </For>
                 </ul>
               ) : (
                 <div class="tp-scroll">
-                  <table class="table" aria-label={view.get() === 'training' ? 'Training' : 'Predictions, end to end'}>
+                  <table class="table" aria-label={ariaLabel()}>
                     <thead><tr><th scope="col">Device</th><th scope="col">Architecture</th><th scope="col" class="r">Image size</th><th scope="col" class="r">Batch</th><th scope="col">Precision</th><th scope="col" class="r">{view.get() === 'training' ? 'img/s' : 'Latency'}</th><th scope="col" class="r">Range</th><th scope="col">Source</th><th scope="col" class="r">Updated</th></tr></thead>
                     <tbody>
                       <For each={list.get()} key={rowKey}>
@@ -126,24 +123,21 @@ export default function Throughput(props: { benchmark?: boolean }) {
 
 css`
   .tp { display: grid; gap: var(--space-3); padding: var(--space-3) var(--space-4); }
-  .tp-note, .tp-meta { font-size: var(--type-sm-size); line-height: var(--type-sm-line); color: var(--text-tertiary); }
-  .tp-status { font-size: var(--type-sm-size); line-height: var(--type-sm-line); color: var(--text-secondary); }
+  .tp-note, .tp-meta, .tp-status, .tp-empty { font-size: var(--type-sm-size); line-height: var(--type-sm-line); }
+  .tp-note, .tp-meta, .tp-empty, .tp-status .faint, .tp-row.other td { color: var(--text-tertiary); }
+  .tp-status, .tp-set { color: var(--text-secondary); }
   .tp-status.err { color: var(--danger-text); }
-  .tp-clock { white-space: nowrap; }
-  .tp-status .faint { color: var(--text-tertiary); }
-  .tp-empty { padding: 0 var(--space-4) var(--space-4); font-size: var(--type-sm-size); line-height: var(--type-sm-line); color: var(--text-tertiary); }
+  .tp-clock, .tp-val, .tp-scroll .table td, .tp-scroll .table th { white-space: nowrap; }
+  .tp-empty { padding: 0 var(--space-4) var(--space-4); }
   .tp-scroll { overflow-x: auto; }
   .tp-scroll .table { min-width: 640px; }
-  .tp-scroll .table td, .tp-scroll .table th { white-space: nowrap; }
   .tp-scroll .tp-dev { font-weight: var(--weight-regular); }
   @media (max-width: 1023px) { .tp-scroll .table :is(th, td):not(:first-child):not(:last-child) { padding: 0 var(--space-2); } }
   .tp-scroll .table td.tp-src { min-width: 120px; padding-top: var(--space-1); padding-bottom: var(--space-1); white-space: normal; }
   .tp-fig { color: var(--text-primary); font-weight: var(--weight-medium); }
-  .tp-row.other td { color: var(--text-tertiary); }
   .tp-list { padding: 0 var(--space-4) var(--space-2); }
   .tp-list .tp-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: var(--space-4); padding: var(--space-2) 0; border-top: 1px solid var(--line-subtle); }
   .tp-what { min-width: 0; }
-  .tp-set { color: var(--text-secondary); }
-  .tp-val { text-align: right; white-space: nowrap; }
+  .tp-val { text-align: right; }
   .tp-measure :global(.btn) { width: 100%; }
 `;

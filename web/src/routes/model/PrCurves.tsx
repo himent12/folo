@@ -17,38 +17,32 @@ import Input from '$lib/ui/Input';
 import Segmented from '$lib/ui/Segmented';
 import { classMetrics, matchesClass, prContext, prEnvelope, trimPrTail } from './helpers';
 
-export interface PrCurvesProps {
-  classes: readonly string[]; ev: Evaluation; map50: number | null; view?: 'all' | 'curves' | 'classes';
-  onviewcurve?: (cls: number) => void; onback?: () => void; fill?: boolean;
-  selected?: number[]; hovered?: number | null; allCurves?: boolean; modeInHeader?: boolean;
-}
-
 const [PLOT_H, PHONE_PLOT_H, AXES_H, COLS_NARROW, ROWS_MAX, SIDE_MIN] = [300, 190, 60, 4, 16, 1100];
 const classOf = (id: string | null) => (id !== null && id.startsWith('c') ? Number(id.slice(1)) : null);
 
-export default function PrCurves(props: PrCurvesProps) {
+/** Precision-recall curves chart, class tracer bar, and per-class AP table for Model Detail. */
+export default function PrCurves(props: {
+  classes: readonly string[]; ev: Evaluation; map50: number | null; view?: 'all' | 'curves' | 'classes';
+  onviewcurve?: (cls: number) => void; onback?: () => void; fill?: boolean;
+  selected?: number[]; hovered?: number | null; allCurves?: boolean; modeInHeader?: boolean;
+}) {
   const p = defaults(props, { view: 'all', fill: false, modeInHeader: false });
   const [selected, hovered, allCurves] = [bindable(props, 'selected', []), bindable(props, 'hovered', null), bindable(props, 'allCurves', false)];
   const [plotH, width, opened, cursor, picked, tapped, tracing, tracerQuery, query, all] = [
     signal(0), signal(0), signal<number[]>([]), signal<number | null>(null), signal<string | null>(null),
     signal<number | null>(null), signal(false), signal(''), signal(''), signal(false),
   ];
-  const phoneQuery = new MediaQuery(media.phone, false);
-  const narrow = () => phoneQuery.current;
-  const side = () => p.view === 'all' && width.get() >= SIDE_MIN;
-  const context = computed(() => prContext(p.ev, false));
-  const many = computed(() => p.classes.length > 10);
+  const phoneQuery = new MediaQuery(media.phone, false), narrow = () => phoneQuery.current, side = () => p.view === 'all' && width.get() >= SIDE_MIN;
+  const context = computed(() => prContext(p.ev, false)), many = computed(() => p.classes.length > 10);
   const order = computed(() => [...p.ev.perClass].sort((a, b) => (many.get() ? b.instances - a.instances : b.ap50 - a.ap50)));
-  const toggle = (i: number) => selected.set((s) => (s.includes(i) ? s.filter((x) => x !== i) : [...s, i]));
-  const disclose = (i: number) => opened.set((o) => (o.includes(i) ? o.filter((x) => x !== i) : [...o, i]));
+  const toggleIn = (sig: typeof selected, i: number) => sig.set((s) => (s.includes(i) ? s.filter((x) => x !== i) : [...s, i]));
+  const toggle = (i: number) => toggleIn(selected, i), disclose = (i: number) => toggleIn(opened, i);
   const viewCurve = (i: number) => { if (!selected.peek().includes(i)) selected.set([...selected.peek(), i]); p.onviewcurve?.(i); };
   const lit = computed(() => { const [h, s] = [hovered.get(), selected.get()]; return h !== null && !s.includes(h) ? [...s, h] : s; });
 
   const name = (i: number) => p.classes[i] ?? `class ${i}`;
-  const trimmed = computed(() => p.classes.map((_, i) => trimPrTail(p.ev.curves[i] ?? [])));
-  const trimmedMean = computed(() => trimPrTail(p.ev.mean));
-  const banded = computed(() => many.get() && !allCurves.get());
-  const envelope = computed(() => (many.get() ? prEnvelope(trimmed.get()) : null));
+  const trimmed = computed(() => p.classes.map((_, i) => trimPrTail(p.ev.curves[i] ?? []))), trimmedMean = computed(() => trimPrTail(p.ev.mean));
+  const banded = computed(() => many.get() && !allCurves.get()), envelope = computed(() => (many.get() ? prEnvelope(trimmed.get()) : null));
   const series = computed<Series[]>(() => {
     const [env, l] = [envelope.get(), lit.get()];
     return [
@@ -60,17 +54,13 @@ export default function PrCurves(props: PrCurvesProps) {
     ];
   });
 
-  const zoom = computed(() => prDomain(trimmed.get()));
-  const plotPx = computed(() => (narrow() ? PHONE_PLOT_H : zoom.get() ? PR_ZOOM.plotPx : PLOT_H));
+  const zoom = computed(() => prDomain(trimmed.get())), plotPx = computed(() => (narrow() ? PHONE_PLOT_H : zoom.get() ? PR_ZOOM.plotPx : PLOT_H));
 
   let pickedLit = false;
-  effect(() => {
-    const c = classOf(picked.get());
-    untrack(() => { if (c !== null || (hovered.get() !== null && pickedLit)) hovered.set(c); pickedLit = c !== null; });
-  });
+  effect(() => { const c = classOf(picked.get()); untrack(() => { if (c !== null || (hovered.get() !== null && pickedLit)) hovered.set(c); pickedLit = c !== null; }); });
   const onplotup = (e: PointerEvent) => { if (e.pointerType !== 'mouse') queueMicrotask(() => tapped.set(classOf(picked.peek()))); };
   const traceTapped = () => { const t = tapped.peek(); if (t !== null && !selected.peek().includes(t)) selected.set([...selected.peek(), t]); tapped.set(null); };
-  function at(pts: { x: number; y: number }[]): string {
+  function at(pts: { x: number; y: number }[]) {
     const c = cursor.get();
     if (c === null || !pts.length || c > pts[pts.length - 1]!.x + 1e-9) return '—';
     let best = pts[0]!;
@@ -79,11 +69,9 @@ export default function PrCurves(props: PrCurvesProps) {
   }
 
   const meanAp = computed(() => p.map50 ?? p.ev.perClass.reduce((a, c) => a + c.ap50, 0) / Math.max(1, p.ev.perClass.length));
-  const apOf = computed(() => new Map(p.ev.perClass.map((c) => [c.class, c.ap50])));
-  const uid = createUniqueId();
+  const apOf = computed(() => new Map(p.ev.perClass.map((c) => [c.class, c.ap50]))), uid = createUniqueId();
   const tracerList = computed(() => {
-    const [s, q] = [selected.get(), tracerQuery.get()];
-    const rest = order.get().map((c) => c.class).filter((i) => !s.includes(i) && matchesClass(name(i), q));
+    const [s, q] = [selected.get(), tracerQuery.get()], rest = order.get().map((c) => c.class).filter((i) => !s.includes(i) && matchesClass(name(i), q));
     return [...s, ...(many.get() && !q ? rest.slice(0, 12) : rest)];
   });
   const listed = computed(() => order.get().filter((c) => matchesClass(name(c.class), query.get())));
@@ -116,9 +104,8 @@ export default function PrCurves(props: PrCurvesProps) {
           <For each={lit.get()} key={(i) => i}>
             {(i) => <span class="item"><span class="line" style:background={classStroke(i())} aria-hidden="true"></span>{name(i())} <span class="num">{cursor.get() === null ? metric(apOf.get().get(i())) : at(trimmed.get()[i()] ?? [])}</span></span>}
           </For>
-          {tapped.get() !== null && !selected.get().includes(tapped.get()!) ? (
-            <button type="button" class="clear trace-pick" onclick={traceTapped}><Plus size={14} aria-hidden="true" />Trace {name(tapped.get()!)}</button>
-          ) : classOf(picked.get()) !== null ? <span class="hint">Click to {selected.get().includes(classOf(picked.get())!) ? 'stop tracing' : 'trace'}</span> : null}
+          {tapped.get() !== null && !selected.get().includes(tapped.get()!) ? <button type="button" class="clear trace-pick" onclick={traceTapped}><Plus size={14} aria-hidden="true" />Trace {name(tapped.get()!)}</button>
+            : classOf(picked.get()) !== null ? <span class="hint">Click to {selected.get().includes(classOf(picked.get())!) ? 'stop tracing' : 'trace'}</span> : null}
           {banded.get() ? <span class="item band-key"><span class="swatch-band" aria-hidden="true"></span>10th–90th percentile of classes</span> : null}
           {p.view !== 'classes' && !narrow() ? <>{traceButton('view trace mode')}{n() ? <button type="button" class="clear" onclick={() => selected.set([])}>Clear</button> : null}</> : null}
           {many.get() && !p.modeInHeader ? <button type="button" class="clear mode" aria-pressed={allCurves.get()} onclick={() => allCurves.set(!allCurves.get())}>{allCurves.get() ? 'Show band' : 'All curves'}</button> : null}
@@ -175,11 +162,9 @@ export default function PrCurves(props: PrCurvesProps) {
               <thead>
                 <tr>
                   <th scope="col" class="cls-h" style:width={narrow() || side() ? undefined : '224px'}>Class</th>
-                  <th scope="col" class="r" style:width={narrow() || side() ? undefined : '96px'}>AP50</th>
-                  <th scope="col" class="r" style:width={narrow() || side() ? undefined : '96px'}>AP50-95</th>
-                  <th scope="col" class="r hide-sm" style:width={narrow() || side() ? undefined : '96px'}>Precision</th>
-                  <th scope="col" class="r hide-sm" style:width={narrow() || side() ? undefined : '96px'}>Recall</th>
-                  <th scope="col" class="r" style:width={narrow() || side() ? undefined : '96px'}>Instances</th>
+                  {(['AP50', 'AP50-95', 'Precision', 'Recall', 'Instances'] as const).map((h, idx) => (
+                    <th scope="col" class={idx === 2 || idx === 3 ? 'r hide-sm' : 'r'} style:width={narrow() || side() ? undefined : '96px'}>{h}</th>
+                  ))}
                   {!narrow() && !side() ? <th class="rest" aria-hidden="true"></th> : null}
                 </tr>
               </thead>
@@ -237,22 +222,17 @@ export default function PrCurves(props: PrCurvesProps) {
 css`
   .pr { flex: 1; display: flex; flex-direction: column; min-width: 0; }
   .part, .t-in { display: contents; }
-  .part.off { display: none; }
+  .part.off, .tracer[hidden] { display: none; }
   .pr.side { display: grid; grid-template-columns: minmax(0, 7fr) minmax(0, 5fr); }
   .side > .part { display: flex; flex-direction: column; min-width: 0; }
   .side > .legend-t { position: relative; border-left: 1px solid var(--line-subtle); }
   .side .t-in { position: absolute; inset: 0; display: flex; flex-direction: column; }
-  /* Reserve the second legend line so tracing a class does not move the last row under the footer. */
   .side .legend { min-height: calc(2 * var(--type-sm-line) + var(--space-4)); align-content: center; }
   .side .scroll { flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior: contain; scroll-padding-block: calc(var(--size-row) + var(--space-2)) var(--space-2); }
   .side .scroll thead th { position: sticky; top: 0; z-index: 1; background: var(--bg-raised); box-shadow: 0 1px 0 var(--line-default); }
   .side .cls { max-width: 100%; }
   .side .fixed { table-layout: fixed; }
-  .s-ap { width: 56px; }
-  .s-ap95 { width: 72px; }
-  .s-p { width: 76px; }
-  .s-r { width: 60px; }
-  .s-inst { width: 84px; }
+  .s-ap { width: 56px; } .s-ap95 { width: 72px; } .s-p { width: 76px; } .s-r { width: 60px; } .s-inst { width: 84px; }
   .side .scroll :is(th, td):not(:first-child) { padding-left: var(--space-2); }
   .side .scroll :is(th, td):not(:last-child) { padding-right: var(--space-2); }
   .swatch-band { width: 14px; height: 8px; border-radius: 2px; background: var(--text-tertiary); opacity: 0.35; }
@@ -269,7 +249,6 @@ css`
   .clear { height: 20px; padding: 0 var(--space-2); border-radius: var(--radius-sm); color: var(--text-secondary); }
   .clear:hover, .disc:hover { color: var(--text-primary); background: var(--bg-hover); }
   .tracer { display: grid; gap: var(--space-2); padding: 0 var(--space-4) var(--space-2); }
-  .tracer[hidden] { display: none; }
   .t-chips { display: flex; flex-wrap: wrap; gap: var(--space-2); }
   .t-chip { display: inline-flex; align-items: center; gap: var(--space-1-5); min-height: 32px; max-width: 100%; padding: 0 var(--space-3); border: 1px solid var(--line-default); border-radius: var(--radius-md); font-size: var(--type-sm-size); color: var(--text-secondary); }
   .t-chip[aria-pressed='true'] { padding-right: var(--space-2); background: var(--bg-active); border-color: transparent; color: var(--text-primary); }
@@ -309,8 +288,8 @@ css`
   tr.detail td { height: auto; padding: var(--space-2) var(--space-4) var(--space-3) calc(var(--space-4) + var(--space-4)); background: var(--bg-raised); box-shadow: inset 0 1px 0 var(--line-subtle); }
   tr.detail.on td { box-shadow: var(--select-bar), inset 0 1px 0 var(--line-subtle); }
   .detail dl { display: grid; grid-template-columns: repeat(2, max-content); gap: var(--space-2) var(--space-8); }
-  .ctx { margin-top: var(--space-1); font-size: var(--type-sm-size); line-height: var(--type-sm-line); color: var(--text-tertiary); }
-  .detail dt { font-size: var(--type-sm-size); line-height: var(--type-sm-line); color: var(--text-tertiary); }
+  .ctx, .detail dt { font-size: var(--type-sm-size); line-height: var(--type-sm-line); color: var(--text-tertiary); }
+  .ctx { margin-top: var(--space-1); }
   .detail dd { font-size: var(--type-base-size); line-height: var(--type-base-line); color: var(--text-primary); }
   .sw { width: 8px; height: 8px; border-radius: 2px; flex-shrink: 0; }
   .none { text-align: center; color: var(--text-tertiary); }

@@ -3,69 +3,59 @@ import ChevronRight from '$icons/chevron-right';
 import Copy from '$icons/copy';
 import TriangleAlert from '$icons/triangle-alert';
 import { computed, css, Index, signal } from 'fw';
-import type { Model, TrainConfig } from '$lib/api/types';
-import { SHELL, splitCliFlags, trainCommand, withAutoBatch } from '$lib/trainCli';
+import { SHELL, withAutoBatch } from '$lib/trainCli';
 import Button from '$lib/ui/Button';
 import { toast } from '$lib/ui/toast';
 
-/** Reactive `folo train` command for New run: prefers server-built command when present, else Studio's builder. */
-export function cliOf(config: () => TrainConfig, data: () => string, model: () => Model | undefined, served: () => string | null, maxPreemptRetries?: () => number | null, serverUrl?: () => string | null) {
-  const own = computed(() => trainCommand(config(), data(), model(), { maxPreemptRetries: maxPreemptRetries?.() ?? null, serverUrl: serverUrl?.() ?? null }));
-  return {
-    parts: computed(() => (served() ? splitCliFlags(served()!) : own.get().parts)),
-    line: computed(() => served() ?? own.get().line),
-    placeholder: computed(() => (served() ? null : own.get().placeholder)),
-  };
-}
-
-export interface CliCommandProps {
+interface CliCommandProps {
   cliParts: string[]; cli: string; cliPlaceholder: string | null; onCpu?: boolean; onCloud?: boolean;
   pending?: string | null; seedMissing?: boolean; cloudBlocked?: string | null; cloudServer?: string | null;
 }
 
+/** Expandable CLI preview showing the equivalent `folo train` command with optional `--set auto_batch=true`. */
 export default function CliCommand(props: CliCommandProps) {
-  const autoBatch = signal(false), autoBatchDisabled = computed(() => !!props.onCpu || !!props.onCloud);
-  const autoBatchActive = computed(() => autoBatch.get() && !autoBatchDisabled.get());
-  const shown = computed(() => (autoBatchActive.get() ? withAutoBatch(props.cliParts, props.cli) : { parts: props.cliParts, line: props.cli }));
+  const autoBatch = signal(false), autoDisabled = computed(() => !!props.onCpu || !!props.onCloud);
+  const autoActive = computed(() => autoBatch.get() && !autoDisabled.get());
+  const shown = computed(() => (autoActive.get() ? withAutoBatch(props.cliParts, props.cli) : { parts: props.cliParts, line: props.cli }));
   const copy = async (text: string, done: string) => { try { await navigator.clipboard.writeText(text); toast.success(done); } catch (err) { toast.error(err, 'Could not copy'); } };
+  const blocked = () => props.pending || (props.seedMissing ? 'Enter a seed first: the command needs one.' : props.cloudBlocked ?? null);
+  const copyLabel = () => (props.cliPlaceholder ? 'Copy template' : 'Copy command');
 
   return (
     <details class="cli">
       <summary><ChevronRight size={14} aria-hidden="true" />CLI command <span class="faint">the same run from a terminal</span></summary>
-      {props.pending ? <p class="cli-note">{props.pending}</p>
-        : props.seedMissing ? <p class="cli-note">Enter a seed first: the command needs one.</p>
-          : props.cloudBlocked ? <p class="cli-note">{props.cloudBlocked}</p> : (
-            <>
-              <div class="cli-top">
-                <p class="cli-shell">In {SHELL}:</p>
-                <label class="cli-auto" class:off={autoBatchDisabled.get()} title={props.onCloud ? 'Auto-batch VRAM applies to local GPU runs only.' : undefined}>
-                  <input type="checkbox" data-auto-batch-toggle checked={autoBatchActive.get()} disabled={autoBatchDisabled.get()} onchange={(e) => autoBatch.set((e.currentTarget as HTMLInputElement).checked)} />
-                  <span>Auto-batch VRAM</span>
-                </label>
-              </div>
-              {props.cliPlaceholder ? <p class="cli-req"><TriangleAlert size={14} aria-hidden="true" />Weights path required</p> : null}
-              <div class="cli-body">
-                <code aria-describedby={props.cliPlaceholder ? 'cli-note' : undefined}>
-                  <Index each={shown.get().parts}>
-                    {(p, i) => (
-                      <span class="ln" class:cont={i > 0}>
-                        {props.cliPlaceholder && p() === `--weights <path to ${props.cliPlaceholder}>`
-                          ? <>{'--weights '}<span class="ph">{'<path to '}<span class="ph-file">{props.cliPlaceholder}</span>{'>'}</span></>
-                          : p()}
-                        {i < shown.get().parts.length - 1 ? ' `' : ''}
-                      </span>
-                    )}
-                  </Index>
-                </code>
-                <span class="cli-copy">
-                  <Button size="sm" variant="ghost" icon={Copy} aria-label={props.cliPlaceholder ? 'Copy template' : 'Copy command'} title={props.cliPlaceholder ? 'Copy template' : 'Copy command'} onclick={() => copy(shown.get().line, props.cliPlaceholder ? 'Template copied: replace the weights path' : 'Command copied')} />
-                </span>
-              </div>
-              {autoBatchActive.get() ? <p class="cli-note" data-auto-batch-note>CLI-only: probes GPU VRAM budget (80% target) via <span class="mono">--set auto_batch=true</span>; Start training still uses the selected numeric batch size.</p> : null}
-              {props.cliPlaceholder ? <p class="cli-note" id="cli-note">Put the path of {props.cliPlaceholder} on the server in its place: this server does not report it.</p> : null}
-              {props.onCloud && props.cloudServer ? <p class="cli-note">Targets <span class="mono">{props.cloudServer}</span>; if this server requires a token, set <span class="mono">FOLO_TOKEN</span> (or pass <span class="mono">--token</span>).</p> : null}
-            </>
-          )}
+      {blocked() ? <p class="cli-note">{blocked()}</p> : (
+        <>
+          <div class="cli-top">
+            <p class="cli-shell">In {SHELL}:</p>
+            <label class="cli-auto" class:off={autoDisabled.get()} title={props.onCloud ? 'Auto-batch VRAM applies to local GPU runs only.' : undefined}>
+              <input type="checkbox" data-auto-batch-toggle checked={autoActive.get()} disabled={autoDisabled.get()} onchange={(e) => autoBatch.set((e.currentTarget as HTMLInputElement).checked)} />
+              <span>Auto-batch VRAM</span>
+            </label>
+          </div>
+          {props.cliPlaceholder ? <p class="cli-req"><TriangleAlert size={14} aria-hidden="true" />Weights path required</p> : null}
+          <div class="cli-body">
+            <code aria-describedby={props.cliPlaceholder ? 'cli-note' : undefined}>
+              <Index each={shown.get().parts}>
+                {(p, i) => (
+                  <span class="ln" class:cont={i > 0}>
+                    {props.cliPlaceholder && p() === `--weights <path to ${props.cliPlaceholder}>`
+                      ? <>{'--weights '}<span class="ph">{'<path to '}<span class="ph-file">{props.cliPlaceholder}</span>{'>'}</span></>
+                      : p()}
+                    {i < shown.get().parts.length - 1 ? ' `' : ''}
+                  </span>
+                )}
+              </Index>
+            </code>
+            <span class="cli-copy">
+              <Button size="sm" variant="ghost" icon={Copy} aria-label={copyLabel()} title={copyLabel()} onclick={() => copy(shown.get().line, props.cliPlaceholder ? 'Template copied: replace the weights path' : 'Command copied')} />
+            </span>
+          </div>
+          {autoActive.get() ? <p class="cli-note" data-auto-batch-note>CLI-only: probes GPU VRAM budget (80% target) via <span class="mono">--set auto_batch=true</span>; Start training still uses the selected numeric batch size.</p> : null}
+          {props.cliPlaceholder ? <p class="cli-note" id="cli-note">Put the path of {props.cliPlaceholder} on the server in its place: this server does not report it.</p> : null}
+          {props.onCloud && props.cloudServer ? <p class="cli-note">Targets <span class="mono">{props.cloudServer}</span>; if this server requires a token, set <span class="mono">FOLO_TOKEN</span> (or pass <span class="mono">--token</span>).</p> : null}
+        </>
+      )}
     </details>
   );
 }

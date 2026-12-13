@@ -1,4 +1,4 @@
-/** Settings › Cloud: cloud connections, live/recent instances, unconfirmed termination alerts, and Connect/Disconnect/Terminate flows. */
+// Settings › Cloud: cloud connections, live/recent instances, unconfirmed termination alerts, and Connect/Disconnect/Terminate flows.
 import CircleAlert from '$icons/circle-alert';
 import CircleCheck from '$icons/circle-check';
 import CloudIcon from '$icons/cloud';
@@ -39,14 +39,13 @@ import Callout from '../run/Callout';
 import { isHubConnecting, watchHubReset } from './hubReset';
 
 const TWO = [0, 1];
-const inSentence = (f: CloudField) => (/^[A-Z]{2}/.test(f.label) ? f.label : f.label.charAt(0).toLowerCase() + f.label.slice(1));
+const lowerLabel = (label: string) => (/^[A-Z]{2}/.test(label) ? label : label.charAt(0).toLowerCase() + label.slice(1));
 const noun = (f: CloudField) => f.label.toLowerCase().replace(/^api /, '');
-/** Replaces a field's JSON key in server validation text with its human label. */
-export const fieldMessage = (f: CloudField, message: string) => sentence(message.replace(`\`${f.key}\``, `the ${inSentence(f)}`), true);
-export interface ConnectDialogProps { open?: boolean; providers: CloudProvider[]; onconnected: (c: CloudConnection) => void; }
 
-/** Settings › Cloud › Connect dialog: dynamic provider credential form with strict secret isolation. */
-export function ConnectDialog(props: ConnectDialogProps) {
+/** Replaces a field's JSON key in server validation text with its human label. */
+export const fieldMessage = (f: CloudField, message: string) => sentence(message.replace(`\`${f.key}\``, `the ${lowerLabel(f.label)}`), true);
+
+function ConnectDialog(props: { open?: boolean; providers: CloudProvider[]; onconnected: (c: CloudConnection) => void }) {
   const open = bindable(props, 'open', false), uid = createUniqueId();
   const providerId = signal(''), name = signal(''), busy = signal(false), failure = signal<unknown>(undefined);
   const values = signal<Record<string, string>>({}), fieldErrors = signal<Record<string, string>>({});
@@ -71,7 +70,7 @@ export function ConnectDialog(props: ConnectDialogProps) {
     const p = provider.peek();
     if (!p || busy.peek() || isHubConnecting()) return;
     failure.set(undefined);
-    const typed = values.peek(), missing = Object.fromEntries(p.fields.filter((f) => f.required && !typed[f.key]?.trim()).map((f) => [f.key, `Enter the ${inSentence(f)}.`]));
+    const typed = values.peek(), missing = Object.fromEntries(p.fields.filter((f) => f.required && !typed[f.key]?.trim()).map((f) => [f.key, `Enter the ${lowerLabel(f.label)}.`]));
     showErrors(missing);
     if (Object.keys(missing).length) return;
     const seq = ++submitSeq, epoch = hub.epoch;
@@ -94,7 +93,7 @@ export function ConnectDialog(props: ConnectDialogProps) {
 
   return (
     <Dialog bind:open={open} title="Connect a cloud" description="Train on a rented GPU, or on another FOLO server of yours." footer={() => (
-      <><Button variant="ghost" onclick={() => open.set(false)}>Cancel</Button><Button variant="primary" type="submit" form={`${uid}-form`} icon={PlugZap} loading={busy.get()} disabled={hub.mode === 'connecting'}>Connect</Button></>
+      <><Button variant="ghost" onclick={() => open.set(false)}>Cancel</Button><Button variant="primary" type="submit" form={`${uid}-form`} icon={PlugZap} loading={busy.get()} disabled={isHubConnecting()}>Connect</Button></>
     )}>
       {provider.get() ? (
         <form id={`${uid}-form`} class="form" onsubmit={submit} novalidate autocomplete="off">
@@ -111,9 +110,7 @@ export function ConnectDialog(props: ConnectDialogProps) {
               </Field>
             )}
           </For>
-          <Field label="Name" for={`${uid}-name`} optional hint="How Settings and New run list this connection.">
-            <Input id={`${uid}-name`} bind:value={name} placeholder={provider.get()?.name} autocomplete="off" spellcheck={false} />
-          </Field>
+          <Field label="Name" for={`${uid}-name`} optional hint="How Settings and New run list this connection."><Input id={`${uid}-name`} bind:value={name} placeholder={provider.get()?.name} autocomplete="off" spellcheck={false} /></Field>
           {failure.get() ? <ErrorState error={failure.get()} title="Could not connect" compact /> : null}
         </form>
       ) : null}
@@ -121,6 +118,7 @@ export function ConnectDialog(props: ConnectDialogProps) {
   );
 }
 
+/** Settings › Cloud connections and instances panels. */
 export default function Cloud() {
   const providers = new Resource((s) => hub.api.cloudProviders(s)), connections = new Resource((s) => hub.api.cloudConnections(s));
   const instances = new Resource((s) => hub.api.cloudInstances(s)), runs = new Resource((s) => hub.api.runs(s), { startFrom: () => watched.source });
@@ -138,7 +136,6 @@ export default function Cloud() {
   let alive = true, serverGen = 0, endFocusFrame: number | null = null;
   const cancelEndFocus = () => { if (endFocusFrame !== null) { cancelAnimationFrame(endFocusFrame); endFocusFrame = null; } };
   onCleanup(() => { alive = false; serverGen++; cancelEndFocus(); });
-  const reconnecting = computed(() => hub.mode === 'connecting');
   const stale = (gen: number, epoch: number) => !alive || gen !== serverGen || isHubConnecting() || hub.epoch !== epoch;
 
   function confirmAction<T>(onClose?: () => void) {
@@ -163,7 +160,6 @@ export default function Cloud() {
           toast[tone](title, detail);
         } catch (e) {
           if (stale(gen, epoch)) return;
-          // page-level: dismissed dialog error falls back to a toast after the dialog is no longer active.
           if (mySeq === seq && open.peek()) status.error(e, errTitle(x));
           else toast.error(e, errTitle(x));
         } finally { if (alive && mySeq === seq) busy.set(false); }
@@ -183,14 +179,15 @@ export default function Cloud() {
       const next = await hub.api.checkCloudConnection(c.id);
       if (!stale(gen, epoch)) connections.set((connections.data ?? []).map((x) => (x.id === next.id ? next : x)));
     } catch (e) {
-      // page-level: Check is a row action, no dialog is open.
+      // page-level: row action outside any modal dialog.
       if (!stale(gen, epoch)) toast.error(e, `Could not check ${c.name}`);
-    } finally { if (alive && gen === serverGen && hub.epoch === epoch) checking.delete(c.id); }
+    }
+    finally { if (alive && gen === serverGen && hub.epoch === epoch) checking.delete(c.id); }
   }
 
   const secrets = computed(() => {
     const l = leave.item.get(), p = l ? providers.data?.find((x) => x.id === l.provider) : undefined;
-    const names = p?.fields.filter((f) => f.secret).map((f) => (/^[A-Z]{2}/.test(f.label) ? f.label : f.label.toLowerCase())) ?? [];
+    const names = p?.fields.filter((f) => f.secret).map((f) => lowerLabel(f.label)) ?? [];
     return names.length ? `the ${names.join(' and the ')}` : 'its credentials';
   });
   const disconnect = () => leave.run((c) => hub.api.disconnectCloud(c.id), (c) => (connections.set((connections.data ?? []).filter((x) => x.id !== c.id)), ['success', `Disconnected ${c.name}`]), (c) => `Could not disconnect ${c.name}`, (c, cur) => cur?.id === c.id);
@@ -199,16 +196,13 @@ export default function Cloud() {
   const endText = computed(() => {
     const i = end.item.get();
     if (!i) return '';
-    const run = activeRunName(i.run_id), prov = provName(i.provider);
-    const own = i.status === 'terminating'
-      ? `FOLO asks ${prov} again to terminate the ${i.offer.gpu}. Billing may continue until ${prov} confirms it is stopped.`
-      : `FOLO asks ${prov} to terminate the ${i.offer.gpu}. Billing continues until ${prov} confirms it is stopped.`;
+    const run = activeRunName(i.run_id), prov = provName(i.provider), retry = i.status === 'terminating';
+    const own = `FOLO asks ${prov}${retry ? ' again' : ''} to terminate the ${i.offer.gpu}. Billing ${retry ? 'may continue' : 'continues'} until ${prov} confirms it is stopped.`;
     return run ? `${own} Its run ${run} fails; the checkpoints already copied to this machine stay.` : own;
   });
-  function askTerminate(i: CloudInstance) {
-    if (!end.ask(i)) return;
-    endFocusFrame = requestAnimationFrame(() => { endFocusFrame = null; if (alive && end.open.peek()) document.querySelector<HTMLElement>('dialog[open] [data-safe]')?.focus(); });
-  }
+  const askTerminate = (i: CloudInstance) => {
+    if (end.ask(i)) endFocusFrame = requestAnimationFrame(() => { endFocusFrame = null; if (alive && end.open.peek()) document.querySelector<HTMLElement>('dialog[open] [data-safe]')?.focus(); });
+  };
   const terminate = () => end.run(
     (i) => hub.api.terminateCloudInstance(i.id),
     (i, next) => { const run = activeRunName(i.run_id); instances.set((instances.data ?? []).map((x) => (x.id === next.id ? next : x))); void runs.refresh(); return ['info', next.status === 'terminated' ? `Terminated the ${i.offer.gpu}` : `Terminating the ${i.offer.gpu}`, run ? `${run} fails; its copied checkpoints stay.` : undefined]; },
@@ -218,13 +212,14 @@ export default function Cloud() {
   const status = (i: () => CloudInstance) => <span class="st" data-status={i().status}><span class="dot" aria-hidden="true"></span>{INSTANCE_LABEL[i().status]}</span>;
   const gpu = (i: () => CloudInstance) => <span class="gpu"><Meta><For each={offerParts(i().offer, prefs.units)} key={(p) => p}>{(p) => <span>{p()}</span>}</For></Meta></span>;
   const cost = (i: CloudInstance) => (i.provider === 'colab' ? 'Compute units' : i.cost_usd === null ? 'not billed' : usd(i.cost_usd));
-  const stopsBy = (i: CloudInstance) => isAlive(i.status) && i.status !== 'terminating' && !!i.deadline;
-  const terminateBtn = (i: () => CloudInstance) => <Button size="sm" variant="danger" icon={Power} disabled={reconnecting.get()} onclick={() => askTerminate(i())}>Terminate</Button>;
+  const stopAt = (i: CloudInstance) => (isAlive(i.status) && i.status !== 'terminating' && i.deadline ? `stop request at ${timeOfDay(i.deadline)}` : null);
+  const runLink = (id: string) => <a href={href(`/runs/${id}`)}>{runName(id) ?? id}</a>;
+  const terminateBtn = (i: () => CloudInstance) => <Button size="sm" variant="danger" icon={Power} disabled={isHubConnecting()} onclick={() => askTerminate(i())}>Terminate</Button>;
   const stateErr = (error: unknown, title: string, retry: () => void) => <div class="state"><ErrorState error={error} title={title} retry={retry} compact /></div>;
 
   return (
     <>
-      <Panel title="Cloud" id="cloud" divided pad="none" actions={() => <>{connections.data?.length ? <Button size="sm" icon={Plus} disabled={!providers.data || reconnecting.get()} onclick={() => connecting.set(true)}>Connect</Button> : null}</>}>
+      <Panel title="Cloud" id="cloud" divided pad="none" actions={() => <>{connections.data?.length ? <Button size="sm" icon={Plus} disabled={!providers.data || isHubConnecting()} onclick={() => connecting.set(true)}>Connect</Button> : null}</>}>
         {providers.error && !providers.data && connections.error && !connections.data ? (
           stateErr(connections.error, 'Could not load cloud settings', () => { if (isHubConnecting()) return void hub.connect(); void providers.refresh(); void connections.refresh(); if (instances.error && !instances.data) void instances.refresh(); })
         ) : (
@@ -234,7 +229,7 @@ export default function Cloud() {
               : !connections.data ? (
                 <ul class="cx" aria-hidden="true"><For each={TWO} key={(i) => i}>{() => <li class="cx-row"><span class="cx-main"><Skeleton w="96px" h="14px" /><Skeleton w="220px" h="12px" /></span><span class="cx-end"><Skeleton w="72px" h="12px" /><Skeleton w="128px" h="24px" r="var(--radius-md)" /></span></li>}</For></ul>
               ) : !connections.data.length ? (
-                <EmptyState icon={CloudIcon} title="No cloud connected" description="Connect RunPod, Google Colab, Google Cloud, or another FOLO server of yours." actions={() => <Button icon={Plus} disabled={!providers.data || reconnecting.get()} onclick={() => connecting.set(true)}>Connect</Button>} />
+                <EmptyState icon={CloudIcon} title="No cloud connected" description="Connect RunPod, Google Colab, Google Cloud, or another FOLO server of yours." actions={() => <Button icon={Plus} disabled={!providers.data || isHubConnecting()} onclick={() => connecting.set(true)}>Connect</Button>} />
               ) : (
                 <ul class="cx" aria-label="Cloud connections">
                   <For each={connections.data ?? []} key={(c) => c.id}>
@@ -251,8 +246,8 @@ export default function Cloud() {
                           <div class="cx-end">
                             <span class="cx-state" data-state={c().status}>{bad() ? <><CircleAlert size={14} strokeWidth={1.75} aria-hidden="true" />Check failed</> : <><CircleCheck size={14} strokeWidth={1.75} aria-hidden="true" />Connected</>}</span>
                             <span class="cx-acts">
-                              <Button size="sm" icon={RefreshCw} loading={checking.has(c().id)} disabled={reconnecting.get()} onclick={() => check(c())}>{bad() ? 'Check again' : 'Check'}</Button>
-                              <Button size="sm" variant="danger" icon={Unplug} disabled={reconnecting.get()} onclick={() => leave.ask(c())}>Disconnect</Button>
+                              <Button size="sm" icon={RefreshCw} loading={checking.has(c().id)} disabled={isHubConnecting()} onclick={() => check(c())}>{bad() ? 'Check again' : 'Check'}</Button>
+                              <Button size="sm" variant="danger" icon={Unplug} disabled={isHubConnecting()} onclick={() => leave.ask(c())}>Disconnect</Button>
                             </span>
                           </div>
                         </li>
@@ -289,8 +284,8 @@ export default function Cloud() {
                           return (
                             <tr class:ended={!live()}>
                               <td>{gpu(i)}<span class="sub num"><Meta><span><Ident value={i().name} /></span><span>started {ago(i().created)}</span></Meta></span></td>
-                              <td class="run">{i().run_id ? <a href={href(`/runs/${i().run_id}`)}>{runName(i().run_id) ?? i().run_id}</a> : <NoValue label="no run" />}</td>
-                              <td>{status(i)}{stopsBy(i()) ? <span class="sub num">stop request at {timeOfDay(i().deadline!)}</span> : null}</td>
+                              <td class="run">{i().run_id ? runLink(i().run_id!) : <NoValue label="no run" />}</td>
+                              <td>{status(i)}{stopAt(i()) ? <span class="sub num">{stopAt(i())}</span> : null}</td>
                               <td class="r num">{cost(i())}</td>
                               <td class="act">{live() ? terminateBtn(i) : null}</td>
                             </tr>
@@ -307,7 +302,7 @@ export default function Cloud() {
                         const live = () => isAlive(i().status);
                         return (
                           <li class="m-row" class:ended={!live()}>
-                            <div class="m-main">{gpu(i)}<span class="sub num"><Meta>{status(i)}<span>{cost(i())}</span>{stopsBy(i()) ? <span>stop request at {timeOfDay(i().deadline!)}</span> : null}{i().run_id ? <span><a href={href(`/runs/${i().run_id}`)}>{runName(i().run_id) ?? i().run_id}</a></span> : null}</Meta></span></div>
+                            <div class="m-main">{gpu(i)}<span class="sub num"><Meta>{status(i)}<span>{cost(i())}</span>{stopAt(i()) ? <span>{stopAt(i())}</span> : null}{i().run_id ? <span>{runLink(i().run_id!)}</span> : null}</Meta></span></div>
                             {live() ? terminateBtn(i) : null}
                           </li>
                         );
@@ -322,10 +317,10 @@ export default function Cloud() {
 
       {providers.data ? <ConnectDialog bind:open={connecting} providers={providers.data ?? []} onconnected={connected} /> : null}
       <Dialog bind:open={leave.open} title={`Disconnect ${leave.item.get()?.name ?? ''}?`} description={`FOLO forgets ${secrets.get()}. Runs and models stay.`} size="sm" status={leave.status} footer={() => (
-        <><Button onclick={() => leave.open.set(false)}>Cancel</Button><Button variant="destructive" icon={Unplug} loading={leave.busy.get()} disabled={reconnecting.get()} onclick={disconnect}>Disconnect</Button></>
+        <><Button onclick={() => leave.open.set(false)}>Cancel</Button><Button variant="destructive" icon={Unplug} loading={leave.busy.get()} disabled={isHubConnecting()} onclick={disconnect}>Disconnect</Button></>
       )} />
       <Dialog bind:open={end.open} title={end.item.get()?.status === 'terminating' ? 'Retry termination?' : 'Terminate this instance?'} description={endText.get()} size="sm" status={end.status} footer={() => (
-        <><Button data-safe onclick={() => end.open.set(false)}>{end.item.get()?.status === 'terminating' ? 'Cancel' : 'Keep it running'}</Button><Button variant="destructive" icon={Power} loading={end.busy.get()} disabled={reconnecting.get()} onclick={terminate}>Terminate</Button></>
+        <><Button data-safe onclick={() => end.open.set(false)}>{end.item.get()?.status === 'terminating' ? 'Cancel' : 'Keep it running'}</Button><Button variant="destructive" icon={Power} loading={end.busy.get()} disabled={isHubConnecting()} onclick={terminate}>Terminate</Button></>
       )} />
     </>
   );
@@ -342,31 +337,32 @@ css`
   .state { padding: 0 var(--space-4); }
   .cx { display: grid; }
   .cx-row { display: flex; align-items: flex-start; justify-content: space-between; gap: var(--space-4); padding: var(--space-3) var(--space-4); }
-  .cx-row + .cx-row { border-top: 1px solid var(--line-subtle); }
+  .cx-row + .cx-row, .m-row + .m-row { border-top: 1px solid var(--line-subtle); }
   .cx-main { display: grid; gap: 2px; min-width: 0; }
   .cx-name { font-weight: var(--weight-medium); }
-  .cx-meta { font-size: var(--type-sm-size); line-height: var(--type-sm-line); color: var(--text-secondary); }
-  .cx-error, .cx-note { display: flex; align-items: flex-start; gap: var(--space-1-5); max-inline-size: var(--measure); margin-top: var(--space-1); font-size: var(--type-sm-size); line-height: var(--type-sm-line); text-wrap: pretty; }
+  .cx-meta, .cx-error, .cx-note, .none, .sub { font-size: var(--type-sm-size); line-height: var(--type-sm-line); }
+  .cx-meta, .cx-note, .cx-state { color: var(--text-secondary); }
+  .cx-error, .cx-note { display: flex; align-items: flex-start; gap: var(--space-1-5); max-inline-size: var(--measure); margin-top: var(--space-1); text-wrap: pretty; }
   .cx-error { color: var(--danger-text); }
-  .cx-note { color: var(--text-secondary); overflow-wrap: anywhere; }
+  .cx-note { overflow-wrap: anywhere; }
   .cx-note :global(svg) { color: var(--warning-text); }
   .cx-error :global(svg), .cx-note :global(svg) { flex-shrink: 0; margin-top: 1px; }
   .cx-end { flex-shrink: 0; display: flex; align-items: center; gap: var(--space-4); }
   .cx-acts { display: flex; gap: var(--space-2); }
-  .cx-state { display: inline-flex; align-items: center; gap: var(--space-1-5); font-size: var(--type-sm-size); color: var(--text-secondary); white-space: nowrap; }
+  .cx-state, .st { display: inline-flex; align-items: center; gap: var(--space-1-5); white-space: nowrap; }
+  .cx-state { font-size: var(--type-sm-size); }
   .cx-state[data-state='ok'] :global(svg) { color: var(--success-text); }
   .cx-state[data-state='error'] :global(svg) { color: var(--danger-text); }
   .warn { display: grid; gap: var(--space-2); padding: var(--space-3) var(--space-4) 0; }
-  .none { padding: var(--space-3) var(--space-4) var(--space-4); max-inline-size: calc(var(--measure) + 2 * var(--space-4)); font-size: var(--type-sm-size); line-height: var(--type-sm-line); color: var(--text-tertiary); }
+  .none { padding: var(--space-3) var(--space-4) var(--space-4); max-inline-size: calc(var(--measure) + 2 * var(--space-4)); color: var(--text-tertiary); }
   .inst .gpu { display: block; }
   .inst td:first-child { white-space: normal; }
-  .sub { display: block; font-size: var(--type-sm-size); line-height: var(--type-sm-line); font-weight: var(--weight-regular); color: var(--text-tertiary); }
+  .sub { display: block; font-weight: var(--weight-regular); color: var(--text-tertiary); }
   .inst td { vertical-align: top; padding-top: var(--space-2); padding-bottom: var(--space-2); }
   .inst td.act { vertical-align: middle; text-align: right; }
   .run a { color: var(--text-primary); }
   .ended, .ended .gpu, .ended .run a { color: var(--text-tertiary); }
   .ended .gpu { font-weight: var(--weight-regular); }
-  .st { display: inline-flex; align-items: center; gap: var(--space-1-5); white-space: nowrap; }
   .st .dot { width: 6px; height: 6px; border-radius: 50%; background: var(--text-tertiary); }
   .st[data-status='running'] .dot { background: var(--accent-line); }
   .st[data-status='terminating'] .dot { background: var(--warning-solid); }
@@ -379,7 +375,6 @@ css`
     .inst { display: none; }
     .m-rows { display: block; }
     .m-row { display: flex; align-items: center; gap: var(--space-3); min-height: 56px; padding: var(--space-2) var(--space-4); }
-    .m-row + .m-row { border-top: 1px solid var(--line-subtle); }
     .m-main { flex: 1; min-width: 0; display: grid; }
     .m-row .gpu { font-weight: var(--weight-medium); }
     .m-row.ended .gpu { font-weight: var(--weight-regular); }

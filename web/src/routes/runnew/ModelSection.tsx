@@ -28,7 +28,7 @@ import { noValNote, type FormErrors } from './draft';
 import { arches, archesForFamily } from './estimate';
 import type { RunNewState } from './state';
 
-export interface DatasetSectionProps { datasets: Resource<ListedDataset[]>; datasetId: string; dataset: ListedDataset | undefined; errors: FormErrors; }
+interface DatasetSectionProps { datasets: Resource<ListedDataset[]>; datasetId: string; dataset: ListedDataset | undefined; errors: FormErrors; }
 
 /** New run, section 1: dataset cards from 768 px up and a compact select with summary on phones. */
 export function DatasetSection(props: DatasetSectionProps) {
@@ -83,7 +83,7 @@ export function DatasetSection(props: DatasetSectionProps) {
   );
 }
 
-export type ModelSectionState = Pick<RunNewState, 'arch' | 'weights' | 'folo2Supported' | 'tp' | 'oomRun' | 'was' | 'pickedPublished' | 'startHint' | 'pickedAbout' | 'errors' | 'weightChoices' | 'otherChoices' | 'publishedOptions' | 'scoreCtx' | 'pickWeights'>;
+type ModelSectionState = Pick<RunNewState, 'arch' | 'weights' | 'folo2Supported' | 'tp' | 'oomRun' | 'was' | 'pickedPublished' | 'startHint' | 'pickedAbout' | 'errors' | 'weightChoices' | 'otherChoices' | 'publishedOptions' | 'scoreCtx' | 'pickWeights'>;
 
 /** New run, section 2: FOLO v1/v2 family toggle, model size specification table (segmented on phones), and Start from weights. */
 export default function ModelSection(props: { s: ModelSectionState }) {
@@ -163,8 +163,7 @@ export default function ModelSection(props: { s: ModelSectionState }) {
           <Select id="weights" bind:value={s.weights} onchange={s.pickWeights} invalid={!!s.errors.get().weights}
             options={[
               { value: 'none', label: FROM_SCRATCH },
-              ...s.weightChoices.get().map((c) => ({ value: c.model.id, label: c.label, group: c.group, short: c.short })),
-              ...s.otherChoices.get().map((c) => ({ value: c.model.id, label: c.label, group: c.group, short: c.short })),
+              ...[...s.weightChoices.get(), ...s.otherChoices.get()].map((c) => ({ value: c.model.id, label: c.label, group: c.group, short: c.short })),
               ...s.publishedOptions.get().map((m) => ({ value: m.id, label: m.metrics ? `${m.name} · ${scoreText(m.metrics.map50_95, s.scoreCtx.get()(m))}` : m.name, group: 'Published weights', title: m.about, short: m.name })),
             ]} />
         </Field>
@@ -179,11 +178,12 @@ css`
   .ds-note { color: var(--text-secondary); }
   .ds-error > :global(svg), .ds-note > :global(svg) { flex-shrink: 0; margin-top: 1px; }
   .cards { display: grid; grid-template-columns: repeat(var(--cols, 1), minmax(0, 1fr)); gap: var(--space-2); }
-  .card { position: relative; display: grid; grid-template-rows: 1fr auto; gap: 6px; padding: var(--space-3); border-radius: var(--radius-md); border: 1px solid var(--line-default); background: var(--bg-raised); cursor: pointer; transition: border-color var(--dur-fast) var(--ease-standard), background-color var(--dur-fast) var(--ease-standard), box-shadow var(--dur-fast) var(--ease-standard); }
-  .card:hover { border-color: var(--line-control); }
-  .card.on { background: var(--bg-selected); border-color: var(--accent-line); }
+  .card, .arch { position: relative; border-radius: var(--radius-md); border: 1px solid var(--line-default); background: var(--bg-raised); cursor: pointer; transition: border-color var(--dur-fast) var(--ease-standard), background-color var(--dur-fast) var(--ease-standard), box-shadow var(--dur-fast) var(--ease-standard); }
+  .card:hover, .arch:hover { border-color: var(--line-control); }
+  .card.on, .arch.on { background: var(--bg-selected); border-color: var(--accent-line); }
+  .card { display: grid; grid-template-rows: 1fr auto; gap: 6px; padding: var(--space-3); }
   .card .tick { display: inline-grid; place-items: center; width: 16px; height: 16px; margin-right: var(--space-1-5); vertical-align: -2px; border-radius: 50%; color: var(--accent-on); background: var(--accent-solid); }
-  .card:has(input:focus-visible) { outline: 2px solid var(--focus); outline-offset: 2px; }
+  .card:has(input:focus-visible), .arch:has(:focus-visible) { outline: 2px solid var(--focus); outline-offset: 2px; }
   .c-hit { display: grid; align-content: start; gap: 6px; cursor: pointer; }
   .c-hit::after { content: ''; position: absolute; inset: 0; border-radius: inherit; }
   .c-strip { position: relative; z-index: 1; }
@@ -201,10 +201,7 @@ css`
   .a-head { padding: 0 calc(var(--space-3) + 1px) var(--space-1); font-size: var(--type-sm-size); color: var(--text-tertiary); text-align: right; }
   .a-head-lead { grid-column: 1 / 4; text-align: left; }
   @media (min-width: 768px) { .a-head-lat { text-align: left; } }
-  .arch { position: relative; min-height: 40px; padding: 0 var(--space-3); border-radius: var(--radius-md); border: 1px solid var(--line-default); background: var(--bg-raised); cursor: pointer; transition: border-color var(--dur-fast) var(--ease-standard), background-color var(--dur-fast) var(--ease-standard), box-shadow var(--dur-fast) var(--ease-standard); }
-  .arch:hover { border-color: var(--line-control); }
-  .arch.on { background: var(--bg-selected); border-color: var(--accent-line); }
-  .arch:has(:focus-visible) { outline: 2px solid var(--focus); outline-offset: 2px; }
+  .arch { min-height: 40px; padding: 0 var(--space-3); }
   .arch .tick { display: grid; color: var(--accent-text); }
   .arch.on .a-size { color: var(--accent-text); }
   .a-size { font-size: var(--type-md-size); line-height: var(--type-md-line); font-weight: var(--weight-semibold); }
@@ -242,9 +239,8 @@ css`
   @media (max-width: 767px) {
     .ds-pick { display: block; }
     .ds-pick :global(select) { height: 44px; }
-    .cards { display: none; }
+    .cards, .a-head-lat, .a-note { display: none; }
     .arches { grid-template-columns: 28px minmax(0, 1fr) repeat(2, 52px) 28px; column-gap: var(--space-2); }
-    .a-head-lat, .a-note { display: none; }
     .a-head-lead { grid-column: 1 / 3; }
     .arch { min-height: 56px; grid-template-rows: auto auto; row-gap: 0; padding-block: 6px; }
     .a-size, .a-params, .a-flops, .arch .tick { grid-row: 1 / 3; }

@@ -1,4 +1,4 @@
-/** Overview's Best models table: one single-line row per comparable dataset/split group plus unranked footnote. */
+// Overview's Best models table: one single-line row per comparable dataset/split group plus unranked footnote.
 import ArrowRight from '$icons/arrow-right';
 import Box from '$icons/box';
 import { css, For } from 'fw';
@@ -14,14 +14,8 @@ import Panel from '$lib/ui/Panel';
 import Skeleton from '$lib/ui/Skeleton';
 import { tooltip } from '$lib/ui/tooltip';
 
-export interface BestModelsProps {
-  models: Resource<Model[]>;
-  ready: boolean;
-  top: { m: Model; ctx: ScoreContext }[];
-  note: string | null;
-}
-
-export default function BestModels(props: BestModelsProps) {
+/** Overview Best models panel ranked per comparable dataset/split group. */
+export default function BestModels(props: { models: Resource<Model[]>; ready: boolean; top: { m: Model; ctx: ScoreContext }[]; note: string | null }) {
   const models = props.models;
   const head = () => <thead><tr><th class="w-ds">Dataset</th><th class="w-min">Best model</th><th class="r">mAP50-95</th></tr></thead>;
   return (
@@ -34,13 +28,7 @@ export default function BestModels(props: BestModelsProps) {
             {head()}
             <tbody>
               <For each={[0, 1, 2, 3]} key={(i) => i}>
-                {() => (
-                  <tr aria-hidden="true">
-                    <td class="ds"><Skeleton w="min(72px, 100%)" h="12px" /></td>
-                    <td class="w-min"><Skeleton w="min(112px, 100%)" h="12px" /></td>
-                    <td class="r"><span class="end"><Skeleton w="40px" h="12px" /></span></td>
-                  </tr>
-                )}
+                {() => <tr aria-hidden="true"><td class="ds"><Skeleton w="min(72px, 100%)" h="12px" /></td><td class="w-min"><Skeleton w="min(112px, 100%)" h="12px" /></td><td class="r"><span class="end"><Skeleton w="40px" h="12px" /></span></td></tr>}
               </For>
             </tbody>
           </table>
@@ -56,16 +44,10 @@ export default function BestModels(props: BestModelsProps) {
                 <tbody>
                   <For each={props.top} key={(t) => t.m.id}>
                     {(t) => {
-                      const tag = () => scoreTag(t().ctx);
-                      const evalOn = () => (tag() ? `${t().ctx.datasetName} · ${tag()}` : (t().ctx.datasetName ?? ''));
+                      const tag = () => scoreTag(t().ctx), evalOn = () => (tag() ? `${t().ctx.datasetName} · ${tag()}` : (t().ctx.datasetName ?? ''));
                       return (
                         <tr class="link" onclick={() => router.go(`/models/${t().m.id}`)}>
-                          <td class="ds">
-                            <span class="ds-line" use:tooltip={evalOn()}>
-                              <span class="ds-name">{t().ctx.datasetName}</span>
-                              {tag() ? <span class="m-tag" data-fact><span class="sep">{' · '}</span>{tag()}</span> : null}
-                            </span>
-                          </td>
+                          <td class="ds"><span class="ds-line" use:tooltip={evalOn()}><span class="ds-name">{t().ctx.datasetName}</span>{tag() ? <span class="m-tag" data-fact><span class="sep">{' · '}</span>{tag()}</span> : null}</span></td>
                           <td class="w-min">
                             <a class="name cut" href={href(`/models/${t().m.id}`)} onclick={(e) => e.stopPropagation()} use:tooltip={t().m.name}>{t().m.name}</a>
                             <span class="compact-ds cut" use:tooltip={evalOn()}>{evalOn()}</span>
@@ -99,10 +81,7 @@ css`
   .ds { color: var(--text-secondary); font-weight: var(--weight-regular); }
   .m-tag { flex: none; color: var(--text-tertiary); }
   .compact-ds { display: none; }
-  @container (max-width: 479.98px) {
-    .ds-line { flex-direction: column; }
-    .sep { display: none; }
-  }
+  @container (max-width: 479.98px) { .ds-line { flex-direction: column; } .sep { display: none; } }
   @container (max-width: 399.98px) {
     .table { table-layout: fixed; }
     .ds, .w-ds { display: none; }

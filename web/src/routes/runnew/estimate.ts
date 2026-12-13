@@ -20,43 +20,39 @@ import { HEAD_LABEL, optimizerLabel } from '../run/resolved';
 import type { FormErrors, Jump } from './draft';
 import type { CloudPick } from './state';
 
-export { oomScale } from '$lib/oom';
-export { closeMosaicEpochs };
-
-export interface ArchRow { arch: Arch; family: ArchFamily; size: string; params: number; flops: number; ms?: number; note: string; }
-export interface EstimateOptions { valImages?: number; closeEpochs?: number; sameMachine?: boolean; }
-export interface Warmup { stepsPerEpoch: number; accumulate: number; steps: number; warmup: number; }
-export interface ShortRun extends Warmup { scratch: boolean; warmupHeavy: boolean; epochs: number; }
-export interface Estimate {
+interface ArchRow { arch: Arch; family: ArchFamily; size: string; params: number; flops: number; ms?: number; note: string; }
+interface EstimateOptions { valImages?: number; closeEpochs?: number; sameMachine?: boolean; }
+interface Warmup { stepsPerEpoch: number; accumulate: number; steps: number; warmup: number; }
+interface ShortRun extends Warmup { scratch: boolean; warmupHeavy: boolean; epochs: number; }
+interface Estimate {
   stepsPerEpoch: number; imgsPerS: number; epochSeconds: number; totalSeconds: number; lowSeconds: number; highSeconds: number;
   vramBytes: number; phases: { phase: 'mosaic' | 'close_mosaic'; epochs: number; train_imgs_per_s: number; epoch_s: number }[];
   valImages: number; valImgsPerS: number; startupS: number;
 }
-export interface Shown {
+interface Shown {
   lo: number; hi: number; vram: number; vramMeasured: boolean; basis: string; rough: boolean; how: string;
   phases: Pick<EstimatePhase, 'phase' | 'epochs' | 'train_imgs_per_s' | 'epoch_s'>[];
   val: { images: number; rate: number; reference: boolean }; startup: number; updated: string | null;
 }
 export interface ReviewRow { key: Jump; label: string; value: string; mono?: boolean; warn?: boolean; }
-export interface ReviewRowsInput {
+interface ReviewRowsInput {
   dataset: Dataset | undefined; errors: FormErrors; arch: string; epochs: number; batchN: number; imgszN: number;
   onCloud: boolean; cloudPick: Pick<CloudPick, 'provider' | 'provisions' | 'offer' | 'preemptRetries'> & { width?: number };
   deviceLabel: string; deviceMsg: string | null; caps: Capabilities | undefined; ampOn: boolean;
   weights: string; picked: Model | undefined; optimizer: Optimizer; e2e: boolean; spotResumeOn?: boolean;
 }
-export interface Ahead { training: Run | null; waiting: number; position: number; }
+interface Ahead { training: Run | null; waiting: number; position: number; }
 
-const row = (arch: Arch, family: ArchFamily, size: string, note: string, ms?: number): ArchRow => ({
-  arch, family, size, params: archSpec[arch].params, flops: archSpec[arch].gflops, ...(ms !== undefined ? { ms } : {}), note,
-});
-export const v1Arches: ArchRow[] = [
+const row = (arch: Arch, family: ArchFamily, size: string, note: string, ms?: number): ArchRow =>
+  ({ arch, family, size, params: archSpec[arch].params, flops: archSpec[arch].gflops, ...(ms !== undefined ? { ms } : {}), note });
+const v1Arches: ArchRow[] = [
   row('folo-n', 'folo', 'N', 'Fastest; edge devices, quick tries.', e2eMs['folo-n']),
   row('folo-s', 'folo', 'S', 'The default: fast and accurate.', e2eMs['folo-s']),
   row('folo-m', 'folo', 'M', 'More accuracy on busy scenes.'),
   row('folo-l', 'folo', 'L', 'High accuracy; a strong GPU.'),
   row('folo-x', 'folo', 'X', 'Best accuracy; the most memory.'),
 ];
-export const v2Arches: ArchRow[] = [
+const v2Arches: ArchRow[] = [
   row('folo2-n', 'folo2', 'N', 'v2 nano; SPD stem, fast edge detector.'),
   row('folo2-s', 'folo2', 'S', 'v2 small; stronger small-object recall.'),
   row('folo2-m', 'folo2', 'M', 'v2 medium; high accuracy on busy scenes.'),
@@ -84,8 +80,7 @@ export function estimate(arch: Arch, trainImages: number, epochs: number, batch:
   };
 }
 
-const NOMINAL_BATCH = 64;
-export const WARMUP_EPOCHS = 3, SHORT_RUN_STEPS = 200;
+const NOMINAL_BATCH = 64, WARMUP_EPOCHS = 3, SHORT_RUN_STEPS = 200;
 
 /** Warmup optimizer iterations (docs/MODEL.md §8.4, `warmup_floor = 0`). */
 export const warmupIters = (warmupEpochs: number, epochs: number, spe: number): number =>
@@ -124,13 +119,13 @@ export function defaultImgsz(sizes: readonly (readonly [number, number])[] | nul
 /** Serializes estimate-relevant fields of `config` (omitting `name`). */
 export const estimateKey = ({ name: _name, ...rest }: TrainConfig): string => JSON.stringify(rest);
 
-const formatNameFlag = (name: string) => (name.startsWith('-') ? quote(`--name=${name}`) : `--name ${quote(name)}`);
+const nameFlag = (name: string) => (name.startsWith('-') ? quote(`--name=${name}`) : `--name ${quote(name)}`);
 
 /** Updates `--name` inside a server-built CLI command when the user edits Run name without re-requesting an estimate. */
 export function withServerCliName(cli: string, sentName: string, currentName: string): string {
   const want = currentName.trim(), sent = sentName.trim();
   if (want === sent) return cli;
-  const oldFlag = sent ? formatNameFlag(sent) : null, newFlag = want ? formatNameFlag(want) : '';
+  const oldFlag = sent ? nameFlag(sent) : null, newFlag = want ? nameFlag(want) : '';
   if (oldFlag) {
     const idx = cli.lastIndexOf(oldFlag);
     if (idx !== -1 && (idx === 0 || cli[idx - 1] === ' ') && (idx + oldFlag.length === cli.length || cli[idx + oldFlag.length] === ' '))
@@ -145,8 +140,8 @@ export function serverEstimate(config: ReadSignal<TrainConfig>, estKey: ReadSign
   let asked = false, estSeq = 0;
   effect(() => {
     const key = estKey.get(), canAsk = possible(), c = untrack(() => config.get()), body = withoutInexactSeed({ ...c, name: c.name || 'estimate' }), seq = ++estSeq;
-    if (!canAsk) { served.set(null); estimating.set(false); return; }
-    if (untrack(() => served.get()?.key) === key) { estimating.set(false); return; }
+    if (!canAsk) return (served.set(null), estimating.set(false));
+    if (untrack(() => served.get()?.key) === key) return estimating.set(false);
     const ctrl = new AbortController();
     estimating.set(true);
     const t = setTimeout(() => {
@@ -253,6 +248,7 @@ export function startedToast(run: Run, before: Ahead | null): { title: string; p
   return pos != null && (pos > 1 || !!before?.training) ? { title: `Queued ${run.name}`, place: queuePlace(pos) } : { title: `Started ${run.name}`, place: null };
 }
 
+/** Whether a model came from FOLO's published catalog. */
 export const isPublished = (m: Model) => m.source === 'published';
 
 /** Resolves each model's dataset/split score context from loaded runs and datasets. */

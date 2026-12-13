@@ -1,4 +1,4 @@
-/** Settings › Appearance: theme mode, per-mode theme selects (with overflow readout), and custom JSON theme import/removal. */
+// Settings › Appearance: theme mode, per-mode theme selects (with overflow readout), and custom JSON theme import/removal.
 import CircleAlert from '$icons/circle-alert';
 import CircleCheck from '$icons/circle-check';
 import Monitor from '$icons/monitor';
@@ -52,6 +52,7 @@ export function importPicked(files: readonly File[]): Promise<ImportResult[]> {
   return run;
 }
 
+/** Settings › Appearance panel. */
 export default function Appearance() {
   const mode = signal<ThemePref>(prefs.theme), results = signal<ImportResult[]>([]);
   effect(() => mode.set(prefs.theme));
@@ -81,7 +82,6 @@ export default function Appearance() {
     effect(() => value.set(prefs.slotTheme(m).id));
     const options = computed(() => prefs.themesFor(m).map((t) => ({ value: t.id, label: t.name, title: t.description || undefined, group: t.custom ? 'Custom' : undefined })));
     const palette = computed(() => prefs.slotTheme(m).color);
-    const pick = (v: string) => { if (v !== prefs.slotTheme(m).id) prefs.useTheme(v); };
     const measured = (node: HTMLElement) => {
       const measure = () => {
         const s = node.querySelector('select');
@@ -97,18 +97,17 @@ export default function Appearance() {
     };
     const whole = computed(() => { const r = room.get(), name = options.get().find((o) => o.value === value.get())?.label; return r && name && textWidth(name, r.font) > r.px + 1 ? name : null; });
     return (
-      <Row name={SLOT[m].name} for={id} desc={whole.get() ? <>{SLOT[m].desc} <span class="whole">Chosen: {whole.get()}</span></> : SLOT[m].desc} descId={`${id}-desc`}
-        control={
-          <span class="pick" use:measured>
-            <span class="palette" aria-hidden="true" style:background-color={palette.get().bg.app}>
-              <span style:background-color={palette.get().accent.solid}></span>
-              <span style:background-color={palette.get().chart.series[0]}></span>
-              <span style:background-color={palette.get().chart.series[1]}></span>
-              <span style:background-color={palette.get().text.primary}></span>
-            </span>
-            <Select id={id} bind:value={value} options={options.get()} describedby={`${id}-desc`} onchange={pick} />
+      <Row name={SLOT[m].name} for={id} desc={whole.get() ? <>{SLOT[m].desc} <span class="whole">Chosen: {whole.get()}</span></> : SLOT[m].desc} descId={`${id}-desc`} control={
+        <span class="pick" use:measured>
+          <span class="palette" aria-hidden="true" style:background-color={palette.get().bg.app}>
+            <span style:background-color={palette.get().accent.solid}></span>
+            <span style:background-color={palette.get().chart.series[0]}></span>
+            <span style:background-color={palette.get().chart.series[1]}></span>
+            <span style:background-color={palette.get().text.primary}></span>
           </span>
-        } />
+          <Select id={id} bind:value={value} options={options.get()} describedby={`${id}-desc`} onchange={(v) => { if (v !== prefs.slotTheme(m).id) prefs.useTheme(v); }} />
+        </span>
+      } />
     );
   };
 
@@ -116,44 +115,37 @@ export default function Appearance() {
 
   return (
     <Panel title="Appearance" meta="saved in this browser" id="appearance" divided pad="none">
-      <Row name="Theme" desc={prefs.theme === 'system' ? <>Follows your operating system, currently {prefs.resolvedTheme}.</> : 'Dark or light. The top bar and the command palette switch it too.'}
-        control={<Segmented label="Theme" bind:value={mode} onchange={(v) => (prefs.theme = v)} options={MODES} />} />
+      <Row name="Theme" desc={prefs.theme === 'system' ? <>Follows your operating system, currently {prefs.resolvedTheme}.</> : 'Dark or light. The top bar and the command palette switch it too.'} control={<Segmented label="Theme" bind:value={mode} onchange={(v) => (prefs.theme = v)} options={MODES} />} />
       {slot('dark')}
       {slot('light')}
-      <Row
-        name="Custom themes"
-        desc={<>Theme files (.json) you import, kept in this browser.</>}
-        control={<span ref={(e) => (importBtn = e)}><input ref={(e) => (input = e)} type="file" accept=".json,application/json" multiple hidden onchange={() => void imported()} /><Button icon={Upload} onclick={() => input?.click()}>Import theme…</Button></span>}
-        below={
-          results.get().length || custom.get().length || prefs.themesUnsaved ? (
-            <div class="custom">
-              {prefs.themesUnsaved ? <p class="unsaved" role="status">Couldn't save to this browser's storage; your custom themes last until you close this tab.</p> : null}
-              {results.get().length ? (
-                <ul class="results" aria-label="Import results" aria-live="polite">
-                  <For each={results.get()} key={(r) => `${r.file}\u0000${resultText(r)}`}>
-                    {(r) => <li class="result" class:bad={!r().ok}>{r().ok ? <CircleCheck size={14} strokeWidth={1.75} aria-hidden="true" /> : <CircleAlert size={14} strokeWidth={1.75} aria-hidden="true" />}<span>{resultText(r())}</span></li>}
-                  </For>
-                </ul>
-              ) : null}
-              {custom.get().length ? (
-                <ul class="themes" aria-label="Custom themes" ref={(e) => (themesList = e)}>
-                  <For each={custom.get()} key={(t) => t.id}>
-                    {(t, idx) => (
-                      <li class="theme">
-                        <div class="t-main">
-                          <p class="t-name">{t().name}</p>
-                          <p class="t-meta"><Meta>{themeFacts(t()).map((f) => <span>{f}</span>)}<span class="t-id"><Ident value={t().id} kind="id" /></span></Meta></p>
-                        </div>
-                        <Button size="sm" aria-label={`Remove ${t().name}`} onclick={() => removeCustom(t().id, idx())}>Remove</Button>
-                      </li>
-                    )}
-                  </For>
-                </ul>
-              ) : null}
-            </div>
-          ) : undefined
-        }
-      />
+      <Row name="Custom themes" desc={<>Theme files (.json) you import, kept in this browser.</>} control={
+        <span ref={(e) => (importBtn = e)}><input ref={(e) => (input = e)} type="file" accept=".json,application/json" multiple hidden onchange={() => void imported()} /><Button icon={Upload} onclick={() => input?.click()}>Import theme…</Button></span>
+      } below={
+        results.get().length || custom.get().length || prefs.themesUnsaved ? (
+          <div class="custom">
+            {prefs.themesUnsaved ? <p class="unsaved" role="status">Couldn't save to this browser's storage; your custom themes last until you close this tab.</p> : null}
+            {results.get().length ? (
+              <ul class="results" aria-label="Import results" aria-live="polite">
+                <For each={results.get()} key={(r) => `${r.file}\u0000${resultText(r)}`}>
+                  {(r) => <li class="result" class:bad={!r().ok}>{r().ok ? <CircleCheck size={14} strokeWidth={1.75} aria-hidden="true" /> : <CircleAlert size={14} strokeWidth={1.75} aria-hidden="true" />}<span>{resultText(r())}</span></li>}
+                </For>
+              </ul>
+            ) : null}
+            {custom.get().length ? (
+              <ul class="themes" aria-label="Custom themes" ref={(e) => (themesList = e)}>
+                <For each={custom.get()} key={(t) => t.id}>
+                  {(t, idx) => (
+                    <li class="theme">
+                      <div class="t-main"><p class="t-name">{t().name}</p><p class="t-meta"><Meta>{themeFacts(t()).map((f) => <span>{f}</span>)}<span class="t-id"><Ident value={t().id} kind="id" /></span></Meta></p></div>
+                      <Button size="sm" aria-label={`Remove ${t().name}`} onclick={() => removeCustom(t().id, idx())}>Remove</Button>
+                    </li>
+                  )}
+                </For>
+              </ul>
+            ) : null}
+          </div>
+        ) : undefined
+      } />
     </Panel>
   );
 }
@@ -165,9 +157,10 @@ css`
   .pick > :global(.select) { min-width: 0; flex: 1; }
   .whole { display: block; color: var(--text-primary); overflow-wrap: anywhere; }
   .custom { display: grid; gap: var(--space-2); padding-bottom: var(--space-2); }
-  .unsaved { font-size: var(--type-sm-size); line-height: var(--type-sm-line); color: var(--text-secondary); }
+  .unsaved, .result, .t-meta { font-size: var(--type-sm-size); line-height: var(--type-sm-line); }
+  .unsaved, .result { color: var(--text-secondary); }
   .results { display: grid; gap: var(--space-1); }
-  .result { display: flex; align-items: flex-start; gap: var(--space-2); font-size: var(--type-sm-size); line-height: var(--type-sm-line); color: var(--text-secondary); }
+  .result { display: flex; align-items: flex-start; gap: var(--space-2); }
   .result > :global(svg) { flex-shrink: 0; margin-top: 1px; color: var(--success-solid); }
   .result.bad { color: var(--danger-text); }
   .result.bad > :global(svg) { color: var(--danger-solid); }
@@ -177,7 +170,7 @@ css`
   .theme + .theme { border-top: 1px solid var(--line-subtle); }
   .t-main { min-width: 0; display: grid; gap: 2px; }
   .t-name { color: var(--text-primary); overflow-wrap: anywhere; }
-  .t-meta { font-size: var(--type-sm-size); line-height: var(--type-sm-line); color: var(--text-tertiary); }
+  .t-meta { color: var(--text-tertiary); }
   .t-meta .t-id { display: flex; white-space: normal; }
   .t-id > :global(.ident) { min-width: 0; overflow-wrap: anywhere; }
 `;

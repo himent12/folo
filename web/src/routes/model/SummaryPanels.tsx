@@ -27,15 +27,10 @@ import { formatConfThreshold } from '../playground/perClassConf';
 import { HEAD_LABEL, PRECISION_LABEL } from '../run/resolved';
 import { trainedFor, weightsEpoch, type ModelOperatingSummary, type ServerModelCalibration } from './helpers';
 
-export interface KpiSummaryProps { m: Model; source: EvalSource; ev: Evaluation | null; head: 'o2m' | 'o2o'; grid?: boolean; kpiFolded?: boolean; kpiOpen?: boolean; helpOpen?: boolean; }
-export interface ThresholdsBarProps { operatingPoint: ModelOperatingSummary; calibrated: ServerModelCalibration | null; canCalibrate: boolean; calibrating?: boolean; onCalibrate?: () => void; onDownload: () => void; onApplyPlayground: () => void; }
+/** Per-resource provenance read failures surfaced under DetailsList. */
 export interface ProvenanceErrors { run?: unknown; metrics?: unknown; dataset?: unknown; parent?: unknown; }
+/** Loaded provenance records linked to a model. */
 export interface ModelContext { runId?: string | null; run: Run | null; dataset: Dataset | null; parent: Model | null; epochs: number | null; errors?: ProvenanceErrors; }
-export interface DetailsListProps {
-  m: Model; tp: Resource<ThroughputTable | null>; run: Run | null | undefined; context: Resource<ModelContext>;
-  source: EvalSource; ev: Evaluation | null; lineage: Origin | null; unevaluated?: boolean; stored: string | null;
-  head: 'o2m' | 'o2o'; removed: (id: string | null | undefined) => boolean; aboutOpen?: boolean;
-}
 
 const F16_BYTES_PER_PARAM = 2.03;
 const PROV_LABELS: readonly [keyof ProvenanceErrors, string][] = [['run', 'source run'], ['metrics', 'training history'], ['dataset', 'source dataset'], ['parent', 'parent model']];
@@ -44,18 +39,17 @@ const phoneKpis = (m: Model) => [
   { label: 'mAP50-95', value: m.metrics?.map50_95 }, { label: 'mAP50', value: m.metrics?.map50 },
   { label: 'Precision', value: m.metrics?.precision }, { label: 'Recall', value: m.metrics?.recall },
 ];
+const Kv = (p: { k: string; children: JSX.Element; id?: string; ddId?: string; cls?: string; stack?: boolean }) => (
+  <div class="kv" class:stack={!!p.stack} id={p.id}><dt>{p.k}</dt><dd class={p.cls} id={p.ddId}>{p.children}</dd></div>
+);
 
 /** Model headline numbers: 5-tile KPI strip on wider screens, or foldable 2x2 grid on phones. */
-export function KpiSummary(props: KpiSummaryProps) {
-  const p = defaults(props, { grid: false, kpiFolded: false });
-  const kpiOpen = bindable(props, 'kpiOpen');
-  const helpOpen = bindable(props, 'helpOpen');
-  const fromFile = () => !p.m.run_id;
-  const noCutoff = () => p.m.metrics?.best_f1_conf != null && p.m.metrics.precision === 0 && p.m.metrics.recall === 0;
+export function KpiSummary(props: { m: Model; source: EvalSource; ev: Evaluation | null; head: 'o2m' | 'o2o'; grid?: boolean; kpiFolded?: boolean; kpiOpen?: boolean; helpOpen?: boolean }) {
+  const p = defaults(props, { grid: false, kpiFolded: false }), kpiOpen = bindable(props, 'kpiOpen'), helpOpen = bindable(props, 'helpOpen');
+  const fromFile = () => !p.m.run_id, noCutoff = () => p.m.metrics?.best_f1_conf != null && p.m.metrics.precision === 0 && p.m.metrics.recall === 0;
   const label = () => (fromFile() ? 'Metrics stored with the file' : metricsLabel(p.source));
   const tiles = () => {
-    const [m, mm] = [p.m, p.m.metrics];
-    const where = fromFile() ? null : [p.source.datasetName, p.source.split].filter(Boolean).join(' · ') || null;
+    const [m, mm] = [p.m, p.m.metrics], where = fromFile() ? null : [p.source.datasetName, p.source.split].filter(Boolean).join(' · ') || null;
     const [[pv, pu], [bv, bu]] = [splitUnit(compact(m.params)), splitUnit(bytes(m.bytes, prefs.units))];
     const dtype = m.precision === 'f32' || m.precision === 'f16' ? `${m.precision} weights` : null;
     return [
@@ -81,59 +75,50 @@ export function KpiSummary(props: KpiSummaryProps) {
       <div>
         <dt>Evaluated on</dt>
         <dd>
-          {fromFile() ? (
-            <>Not recorded: these numbers came with the file, and it does not say which dataset or split they are on (so the Models list does not rank them).{sourceShort(p.source) ? ` The curves and the matrix are this server's own evaluation, on ${sourceShort(p.source)}.` : ''}</>
-          ) : (
-            <>{evaluatedOn(p.source, p.ev ? p.ev.images : null)}, at {p.m.imgsz} px, {p.head === 'o2o' ? 'end to end (the one-to-one head, no NMS)' : 'with NMS IoU 0.7'}.</>
-          )}
+          {fromFile() ? <>Not recorded: these numbers came with the file, and it does not say which dataset or split they are on (so the Models list does not rank them).{sourceShort(p.source) ? ` The curves and the matrix are this server's own evaluation, on ${sourceShort(p.source)}.` : ''}</>
+            : <>{evaluatedOn(p.source, p.ev ? p.ev.images : null)}, at {p.m.imgsz} px, {p.head === 'o2o' ? 'end to end (the one-to-one head, no NMS)' : 'with NMS IoU 0.7'}.</>}
         </dd>
       </div>
     </dl>
   );
 
-  return (
-    <>
-      {p.grid ? (
-        <section class="kpi-grid num" class:folded={p.kpiFolded} aria-label={label()}>
-          {p.kpiFolded ? (
-            <button type="button" class="kpi-line" aria-expanded={kpiOpen.get()} aria-controls="kpi-cells" onclick={() => kpiOpen.set(!kpiOpen.get())}>
-              <span class="kl-name">mAP50-95</span><span class="kl-value">{metric(p.m.metrics?.map50_95)}</span>
-              <span class="kl-verb">All metrics <ChevronDown size={14} aria-hidden="true" /></span>
-            </button>
-          ) : null}
-          {!p.kpiFolded || kpiOpen.get() ? (
-            <>
-              <dl class="kg" id="kpi-cells">
-                <For each={phoneKpis(p.m)} key={(k) => k.label}>
-                  {(k, i) => <div class="kg-cell" class:hero={i() === 0}><dt>{k().label}{i() === 0 ? kHelp() : null}</dt><dd>{metric(k().value)}</dd></div>}
-                </For>
-              </dl>
-              {helpOpen.get() ? metricHelp() : null}
-            </>
-          ) : null}
-        </section>
-      ) : (
-        <section class="kpis" aria-label={label()}>
-          <KpiStrip>
-            <For each={tiles()} key={(k) => k.key}>
-              {(k, i) => (
-                <div class={`kpi ${k().key}`} class:hero={i() === 0}>
-                  <span class="k-label"><span class="truncate">{k().label}</span>{i() === 0 ? kHelp() : null}</span>
-                  <span class="k-value num"><Figure value={k().pair ? k().pair!.join(' / ') : k().value!} unit={k().unit} /></span>
-                  <span class="k-sub" title={k().sub}>{k().sub}</span>
-                </div>
-              )}
-            </For>
-            {helpOpen.get() ? metricHelp() : null}
-          </KpiStrip>
-        </section>
-      )}
-    </>
-  );
+  return <>{p.grid ? (
+    <section class="kpi-grid num" class:folded={p.kpiFolded} aria-label={label()}>
+      {p.kpiFolded ? (
+        <button type="button" class="kpi-line" aria-expanded={kpiOpen.get()} aria-controls="kpi-cells" onclick={() => kpiOpen.set(!kpiOpen.get())}>
+          <span class="kl-name">mAP50-95</span><span class="kl-value">{metric(p.m.metrics?.map50_95)}</span>
+          <span class="kl-verb">All metrics <ChevronDown size={14} aria-hidden="true" /></span>
+        </button>
+      ) : null}
+      {!p.kpiFolded || kpiOpen.get() ? (
+        <>
+          <dl class="kg" id="kpi-cells">
+            <For each={phoneKpis(p.m)} key={(k) => k.label}>{(k, i) => <div class="kg-cell" class:hero={i() === 0}><dt>{k().label}{i() === 0 ? kHelp() : null}</dt><dd>{metric(k().value)}</dd></div>}</For>
+          </dl>
+          {helpOpen.get() ? metricHelp() : null}
+        </>
+      ) : null}
+    </section>
+  ) : (
+    <section class="kpis" aria-label={label()}>
+      <KpiStrip>
+        <For each={tiles()} key={(k) => k.key}>
+          {(k, i) => (
+            <div class={`kpi ${k().key}`} class:hero={i() === 0}>
+              <span class="k-label"><span class="truncate">{k().label}</span>{i() === 0 ? kHelp() : null}</span>
+              <span class="k-value num"><Figure value={k().pair ? k().pair!.join(' / ') : k().value!} unit={k().unit} /></span>
+              <span class="k-sub" title={k().sub}>{k().sub}</span>
+            </div>
+          )}
+        </For>
+        {helpOpen.get() ? metricHelp() : null}
+      </KpiStrip>
+    </section>
+  )}</>;
 }
 
 /** Operating point and server-calibrated threshold bar inside Model Detail (`#pr`). */
-export function ThresholdsBar(props: ThresholdsBarProps) {
+export function ThresholdsBar(props: { operatingPoint: ModelOperatingSummary; calibrated: ServerModelCalibration | null; canCalibrate: boolean; calibrating?: boolean; onCalibrate?: () => void; onDownload: () => void; onApplyPlayground: () => void }) {
   const [cal, op] = [() => props.calibrated, () => props.operatingPoint];
   const globalConf = () => cal()?.payload.global.best_conf ?? op().globalConf;
   const macroF1 = () => cal()?.payload.macro_f1 ?? op().macroF1;
@@ -151,12 +136,8 @@ export function ThresholdsBar(props: ThresholdsBarProps) {
         </span>
       </div>
       <div class="thr-actions">
-        {!cal() && props.canCalibrate && props.onCalibrate ? (
-          <Button size="sm" variant="ghost" icon={SlidersHorizontal} loading={!!props.calibrating} data-calibrate-thresholds onclick={props.onCalibrate}>{props.calibrating ? 'Calibrating…' : 'Calibrate per-class'}</Button>
-        ) : null}
-        {cal() || props.canCalibrate ? (
-          <Button size="sm" variant="ghost" icon={Download} loading={!!props.calibrating} data-download-thresholds onclick={props.onDownload}>Download thresholds.json</Button>
-        ) : null}
+        {!cal() && props.canCalibrate && props.onCalibrate ? <Button size="sm" variant="ghost" icon={SlidersHorizontal} loading={!!props.calibrating} data-calibrate-thresholds onclick={props.onCalibrate}>{props.calibrating ? 'Calibrating…' : 'Calibrate per-class'}</Button> : null}
+        {cal() || props.canCalibrate ? <Button size="sm" variant="ghost" icon={Download} loading={!!props.calibrating} data-download-thresholds onclick={props.onDownload}>Download thresholds.json</Button> : null}
         <Button size="sm" icon={ScanSearch} disabled={!!props.calibrating} data-apply-playground onclick={props.onApplyPlayground}>Apply in Playground</Button>
       </div>
     </div>
@@ -164,9 +145,12 @@ export function ThresholdsBar(props: ThresholdsBarProps) {
 }
 
 /** Model details panel: three-column label/value grid of specs, provenance, classes, and latency. */
-export function DetailsList(props: DetailsListProps) {
-  const aboutOpen = bindable(props, 'aboutOpen');
-  const expandedFor = signal<string | null>(null);
+export function DetailsList(props: {
+  m: Model; tp: Resource<ThroughputTable | null>; run: Run | null | undefined; context: Resource<ModelContext>;
+  source: EvalSource; ev: Evaluation | null; lineage: Origin | null; unevaluated?: boolean; stored: string | null;
+  head: 'o2m' | 'o2o'; removed: (id: string | null | undefined) => boolean; aboutOpen?: boolean;
+}) {
+  const aboutOpen = bindable(props, 'aboutOpen'), expandedFor = signal<string | null>(null);
   const classesOpen = computed(() => expandedFor.get() === props.m.id);
   const provErrorParts = computed(() => {
     const [data, errs] = [props.context.data, props.context.data?.errors];
@@ -176,97 +160,72 @@ export function DetailsList(props: DetailsListProps) {
   const here = computed(() => measuredLatency(props.tp.data, props.m.arch, props.m.imgsz));
   const [m, done, src, h, refMs] = [() => props.m, () => props.context.data?.epochs ?? null, () => props.source, () => here.get()!, () => e2eMs[props.m.arch]];
   const epochLabel = () => weightsEpoch(m(), props.run, done());
-  const chips = (slice: readonly string[], offset: number) => (
-    <For each={slice} key={(_, i) => i + offset}>{(c, i) => <span class="chip"><span class="sw" style:background={classInk(i() + offset)} aria-hidden="true"></span>{c()}</span>}</For>
-  );
+  const chips = (slice: readonly string[], offset: number) => <For each={slice} key={(_, i) => i + offset}>{(c, i) => <span class="chip"><span class="sw" style:background={classInk(i() + offset)} aria-hidden="true"></span>{c()}</span>}</For>;
 
   return (
     <>
       <div class="details" id="model-details">
         <dl class="col">
-          <div class="kv"><dt>Architecture</dt><dd><Ident value={m().arch} /></dd></div>
-          <div class="kv"><dt>Input size</dt><dd class="num">{m().imgsz} × {m().imgsz} px</dd></div>
-          <div class="kv"><dt>Parameters</dt><dd class="num">{compact(m().params)} <span class="faint">({m().params.toLocaleString('en-US')})</span></dd></div>
-          <div class="kv"><dt>Compute</dt><dd class="num">{num(m().flops_g, 1)} GFLOPs</dd></div>
-          <div class="kv"><dt>Head</dt><dd>{HEAD_LABEL[props.head]}</dd></div>
-          {m().trained_with ? <div class="kv"><dt>Trained in</dt><dd>{m().trained_with!.amp ? PRECISION_LABEL.amp : PRECISION_LABEL.f32}</dd></div> : null}
+          <Kv k="Architecture"><Ident value={m().arch} /></Kv>
+          <Kv k="Input size" cls="num">{m().imgsz} × {m().imgsz} px</Kv>
+          <Kv k="Parameters" cls="num">{compact(m().params)} <span class="faint">({m().params.toLocaleString('en-US')})</span></Kv>
+          <Kv k="Compute" cls="num">{num(m().flops_g, 1)} GFLOPs</Kv>
+          <Kv k="Head">{HEAD_LABEL[props.head]}</Kv>
+          {m().trained_with ? <Kv k="Trained in">{m().trained_with!.amp ? PRECISION_LABEL.amp : PRECISION_LABEL.f32}</Kv> : null}
         </dl>
         <dl class="col">
-          {m().trained_with ? <div class="kv" id="model-trained-for"><dt>Trained for</dt><dd class="num">{trainedFor(m(), props.run, done())}</dd></div> : null}
-          {epochLabel() ? <div class="kv"><dt>Weights from</dt><dd class="num">{epochLabel()}</dd></div> : null}
-          {props.stored ? <div class="kv"><dt>Stored as</dt><dd>{props.stored}</dd></div> : null}
-          <div class="kv">
-            <dt>File size</dt>
-            <dd class="evald">
-              <span class="num">{bytes(m().bytes, prefs.units)}</span>
-              {m().trained_with && !m().fused ? <span class="faint">training checkpoint with optimizer state; exported as FOLO f16, about {bytes(m().params * F16_BYTES_PER_PARAM, prefs.units)}</span> : null}
-            </dd>
-          </div>
-          <div class="kv">
-            <dt>Classes</dt>
-            <dd class="classes" id="model-classes">
-              {chips(m().classes.slice(0, 10), 0)}
-              {m().classes.length > 10 ? (
-                <>
-                  <button type="button" class="more-classes" aria-expanded={classesOpen.get()} aria-controls="model-classes-more" onclick={() => expandedFor.set(classesOpen.peek() ? null : props.m.id)}>
-                    {classesOpen.get() ? 'Show fewer' : `+${m().classes.length - 10} more`}
-                  </button>
-                  {classesOpen.get() ? <span class="classes-more" id="model-classes-more">{chips(m().classes.slice(10), 10)}</span> : null}
-                </>
-              ) : null}
-            </dd>
-          </div>
-          <div class="kv" class:stack={!m().run_id && m().source === 'published'}>
-            <dt>Source</dt>
-            <dd>
-              {m().run_id ? (
-                <>
-                  <a class="link" href={href(`/runs/${m().run_id}`)}>{props.run?.name ?? m().run_id}</a>{' '}
-                  {props.context.data?.dataset ? (
-                    <><span class="faint">{' on '}</span>{!props.removed(props.context.data.dataset.id) ? <a class="link" href={href(`/datasets/${props.context.data.dataset.id}`)}>{props.context.data.dataset.name}</a> : <span>{props.context.data.dataset.name}</span>}</>
-                  ) : null}
-                </>
-              ) : m().source === 'published' ? (
-                <>
-                  <span class="pub">Published weights{m().about ? <InfoButton label="Where these weights come from" controls="model-about" bind:open={aboutOpen} /> : null}</span>{' '}
-                  <span class="about">{publishedSummary(m())}</span>{' '}
-                  {m().about && aboutOpen.get() ? <span class="about" id="model-about">{m().about}</span> : null}
-                </>
-              ) : <span class="muted">Imported .folo file</span>}
-            </dd>
-          </div>
+          {m().trained_with ? <Kv k="Trained for" id="model-trained-for" cls="num">{trainedFor(m(), props.run, done())}</Kv> : null}
+          {epochLabel() ? <Kv k="Weights from" cls="num">{epochLabel()}</Kv> : null}
+          {props.stored ? <Kv k="Stored as">{props.stored}</Kv> : null}
+          <Kv k="File size" cls="evald">
+            <span class="num">{bytes(m().bytes, prefs.units)}</span>
+            {m().trained_with && !m().fused ? <span class="faint">training checkpoint with optimizer state; exported as FOLO f16, about {bytes(m().params * F16_BYTES_PER_PARAM, prefs.units)}</span> : null}
+          </Kv>
+          <Kv k="Classes" cls="classes" ddId="model-classes">
+            {chips(m().classes.slice(0, 10), 0)}
+            {m().classes.length > 10 ? (
+              <>
+                <button type="button" class="more-classes" aria-expanded={classesOpen.get()} aria-controls="model-classes-more" onclick={() => expandedFor.set(classesOpen.peek() ? null : props.m.id)}>{classesOpen.get() ? 'Show fewer' : `+${m().classes.length - 10} more`}</button>
+                {classesOpen.get() ? <span class="classes-more" id="model-classes-more">{chips(m().classes.slice(10), 10)}</span> : null}
+              </>
+            ) : null}
+          </Kv>
+          <Kv k="Source" stack={!m().run_id && m().source === 'published'}>
+            {m().run_id ? (
+              <>
+                <a class="link" href={href(`/runs/${m().run_id}`)}>{props.run?.name ?? m().run_id}</a>{' '}
+                {props.context.data?.dataset ? <><span class="faint">{' on '}</span>{!props.removed(props.context.data.dataset.id) ? <a class="link" href={href(`/datasets/${props.context.data.dataset.id}`)}>{props.context.data.dataset.name}</a> : <span>{props.context.data.dataset.name}</span>}</> : null}
+              </>
+            ) : m().source === 'published' ? (
+              <>
+                <span class="pub">Published weights{m().about ? <InfoButton label="Where these weights come from" controls="model-about" bind:open={aboutOpen} /> : null}</span>{' '}
+                <span class="about">{publishedSummary(m())}</span>{' '}
+                {m().about && aboutOpen.get() ? <span class="about" id="model-about">{m().about}</span> : null}
+              </>
+            ) : <span class="muted">Imported .folo file</span>}
+          </Kv>
         </dl>
         <dl class="col">
-          <div class="kv">
-            <dt>Evaluated on</dt>
-            <dd class="evald">
-              {props.unevaluated ? <span class="muted">Not evaluated: no registered dataset has its classes</span>
-                : src().datasetName && src().datasetId && !props.removed(src().datasetId) ? <a class="link" href={href(`/datasets/${encodeURIComponent(src().datasetId!)}`)}>{src().datasetName}</a>
+          <Kv k="Evaluated on" cls="evald">
+            {props.unevaluated ? <span class="muted">Not evaluated: no registered dataset has its classes</span>
+              : src().datasetName && src().datasetId && !props.removed(src().datasetId) ? <a class="link" href={href(`/datasets/${encodeURIComponent(src().datasetId!)}`)}>{src().datasetName}</a>
                 : src().datasetName ? <span>{src().datasetName}</span> : null}{' '}
-              {props.unevaluated ? null : <span class="num" class:faint={!!src().datasetName}>{src().split ? `${splitWord(src().split!)} split` : 'split not reported'}{props.ev ? `, ${count(props.ev.images, 'image')}` : ''}</span>}
-            </dd>
-          </div>
-          {props.lineage ? <div class="kv"><dt>Started from</dt><dd>{props.lineage.kind !== 'scratch' ? <Lineage origin={props.lineage} /> : <span class="muted">{FROM_SCRATCH}</span>}</dd></div> : null}
-          <div class="kv"><dt>Model id</dt><dd><Ident value={m().id} class="muted" /></dd></div>
-          <div class="kv"><dt>Created</dt><dd>{date(m().created)}</dd></div>
+            {props.unevaluated ? null : <span class="num" class:faint={!!src().datasetName}>{src().split ? `${splitWord(src().split!)} split` : 'split not reported'}{props.ev ? `, ${count(props.ev.images, 'image')}` : ''}</span>}
+          </Kv>
+          {props.lineage ? <Kv k="Started from">{props.lineage.kind !== 'scratch' ? <Lineage origin={props.lineage} /> : <span class="muted">{FROM_SCRATCH}</span>}</Kv> : null}
+          <Kv k="Model id"><Ident value={m().id} class="muted" /></Kv>
+          <Kv k="Created">{date(m().created)}</Kv>
           {here.get() ? (
-            <div class="kv">
-              <dt>Measured latency</dt>
-              <dd class="latency">
-                <span class="num">{latencyMs(h().latency_ms)}</span>
-                <Meta class="figs num"><span>on this server</span><span>{latencyRange(h().latency_ms_low, h().latency_ms_high)}</span></Meta>
-                <Meta class="figs num"><span>{num(h().samples)} predictions</span><span>{m().imgsz} px</span><span>{h().precision}</span></Meta>
-              </dd>
-            </div>
+            <Kv k="Measured latency" cls="latency">
+              <span class="num">{latencyMs(h().latency_ms)}</span>
+              <Meta class="figs num"><span>on this server</span><span>{latencyRange(h().latency_ms_low, h().latency_ms_high)}</span></Meta>
+              <Meta class="figs num"><span>{num(h().samples)} predictions</span><span>{m().imgsz} px</span><span>{h().precision}</span></Meta>
+            </Kv>
           ) : null}
-          <div class="kv">
-            <dt>Reference latency</dt>
-            <dd class="latency">
-              {refMs() !== undefined ? (
-                <><span class="num">{refMs()!.toFixed(2)} ms</span><Meta class="figs num"><Ident value={m().arch} /><span>640 px</span><span>RTX 4080 SUPER</span><span>end to end</span></Meta></>
-              ) : <span class="faint">Not measured for <Ident value={m().arch} /> yet</span>}
-            </dd>
-          </div>
+          <Kv k="Reference latency" cls="latency">
+            {refMs() !== undefined ? <><span class="num">{refMs()!.toFixed(2)} ms</span><Meta class="figs num"><Ident value={m().arch} /><span>640 px</span><span>RTX 4080 SUPER</span><span>end to end</span></Meta></>
+              : <span class="faint">Not measured for <Ident value={m().arch} /> yet</span>}
+          </Kv>
         </dl>
       </div>
       {provErrorParts.get().length ? (
@@ -310,7 +269,7 @@ css`
   .thr-info { display: flex; flex-wrap: wrap; align-items: baseline; gap: var(--space-1) var(--space-3); min-width: 0; }
   .thr-title, .thr-meta, .thr-hint { font-size: var(--type-sm-size); line-height: var(--type-sm-line); }
   .thr-title { font-weight: var(--weight-medium); color: var(--text-primary); }
-  .thr-meta, .thr-hint .mono { color: var(--text-secondary); }
+  .thr-meta, .thr-hint .mono, .latency :global(.figs) { color: var(--text-secondary); }
   .thr-hint { flex-basis: 100%; color: var(--text-tertiary); }
   .thr-actions { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); }
   .link { color: var(--text-primary); }
@@ -327,7 +286,6 @@ css`
   .evald { display: grid; justify-items: start; }
   .evald .faint, .latency .faint, .latency :global(.figs) { font-size: var(--type-sm-size); line-height: var(--type-sm-line); }
   .details dd.latency { display: grid; justify-items: start; gap: 2px; text-align: left; overflow-wrap: normal; }
-  .latency :global(.figs) { color: var(--text-secondary); }
   .classes, .classes-more { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-1); }
   .classes-more { flex-basis: 100%; }
   .chip { display: inline-flex; align-items: center; gap: 6px; height: 20px; padding: 0 6px; border-radius: var(--radius-xs); background: var(--bg-active); font-size: var(--type-sm-size); color: var(--text-secondary); }
