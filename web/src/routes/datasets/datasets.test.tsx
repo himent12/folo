@@ -212,6 +212,7 @@ describe('AddDatasetDialog & DatasetCard', () => {
     await register('D:/data/images-only', []); expect([q('.err').textContent?.includes('Label them first: an agent can draw the boxes in Label images.'), q('.err a')?.getAttribute('href')]).toEqual([true, '#/datasets/label']);
     const ds = await env.api.dataset('ds_shapes'); create.mockResolvedValueOnce({ ...ds, id: 'ds_new', name: 'bccd', splits: { train: 0, val: 0, test: 72 } });
     await register('D:/data/bccd/annotations/instances_test.json', [{ id: 'ds_shapes', name: 'shapes' }]);
+    expect(create.mock.lastCall![0]).not.toHaveProperty('name');
     expect(toast.items[0]).toMatchObject({ title: 'Dataset registered', detail: 'bccd · all 72 images are in the test split, none to train on' });
 
     create.mockRestore();

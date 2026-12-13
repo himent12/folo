@@ -194,10 +194,9 @@ impl FoloApp {
         if fields.name_error().is_some() || fields.path_error().is_some() {
             return;
         }
-        let name =
-            if fields.name.is_empty() { self.dataset_name_suggestion(&fields.path) } else { fields.name };
+        // Only the server can reserve a unique folder-derived name while holding the registry lock.
         let req = RegisterDataset {
-            name: (!name.is_empty()).then_some(name),
+            name: (!fields.name.is_empty()).then_some(fields.name),
             path: fields.path,
             format: fields.format,
         };
@@ -338,5 +337,17 @@ mod tests {
         assert_eq!(calls[1].name.as_deref(), Some("new-parts"));
         assert_eq!(calls[1].path, "/srv/data/parts");
         assert_eq!(calls[1].format, DatasetFormat::Coco);
+        drop(calls);
+
+        h.nav(Route::Datasets);
+        h.activate_settle("ds-add");
+        h.act_settle(|t, cx| {
+            t.set_text(&t.register.as_ref().unwrap().path, "/srv/data/parts", cx);
+            t.submit_register(cx);
+        });
+        let calls = api.requests.lock().unwrap();
+        assert_eq!(calls.len(), 3);
+        assert!(calls[2].name.is_none());
+        assert!(serde_json::to_value(&calls[2]).unwrap().get("name").is_none());
     }
 }
