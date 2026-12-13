@@ -208,7 +208,7 @@ export default function Models() {
   return (
     <Page title="Models" sub={facts.get() ? factsEl : undefined} subPhone={facts.get() ? factsEl : undefined} actions={models.data?.length ? () => (
       <>
-        {(models.data?.length ?? 0) >= 2 ? <Button icon={GitCompare} href={href(comparePath.get())} aria-label="Compare models">Compare</Button> : null}
+        {(models.data?.length ?? 0) >= 2 ? <Button icon={GitCompare} href={href(comparePath.get())} disabled={!shownCount.get()} aria-label="Compare models">Compare</Button> : null}
         {canExport.get() ? <Menu icon={Download} text={phone.current ? undefined : 'Export'} label="Export models" items={exportItems} /> : null}
       </>
     ) : undefined}>

@@ -2,7 +2,7 @@
 import { metric } from '$lib/format';
 import { toCsv, type CsvCell } from '$lib/tableExport';
 import { escMd } from '../routeUi';
-import { delta, signed, type Comparison, type ScoreRow } from './data';
+import { delta, difference, signed, type Comparison, type ScoreRow } from './data';
 
 /** Build a complete CSV or GFM report, including both AP measures and all selected models on phones. */
 export function report(data: Comparison, format: 'csv' | 'md'): string {
@@ -25,10 +25,7 @@ export function report(data: Comparison, format: 'csv' | 'md'): string {
     for (const r of values) add(section, r.label, pair(
       (i) => md ? metric(r.values[i]) : r.values[i],
       (i) => {
-        if (!md) {
-          const base = r.values[0], value = r.values[i];
-          return base == null || value == null ? null : value - base;
-        }
+        if (!md) return difference(r, i);
         const d = delta(r, i);
         return d === null ? null : signed(d);
       },

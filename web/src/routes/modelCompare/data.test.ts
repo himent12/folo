@@ -17,7 +17,7 @@ const evaluation = (values: number[]): ModelEval => ({
   per_class: values.map((v, i) => ({ class: i, map50_95: v, map50: v + 0.1, precision: 0.5, recall: 0.4 })),
 });
 const column = (m: Model, e: ModelEval = evaluation([0.6, 0.5]), c = ctx): Column =>
-  ({ choice: modelChoices([m], () => c)[0]!, report: e });
+  ({ choice: modelChoices([m], () => c)[0]!, report: e, revision: 'v1' });
 
 describe('Model comparison', () => {
   it('fills a seeded baseline from its own group, deduplicates, skips deleted models and caps at four', () => {
@@ -54,6 +54,27 @@ describe('Model comparison', () => {
     expect(data.classes.map50_95).toEqual([{ label: 'nut', values: [null, null] }]);
     expect(report(data, 'csv')).toContain('per_class_ap50_95,nut,,,\r\n');
     expect(report(data, 'md')).toContain('| nut | — | — | — |');
+  });
+
+  it('keeps individual AP but never subtracts scores across revisions, splits or different dataset sizes', () => {
+    const a = column(model('a', 0.4, ['class1']), evaluation([0.2]));
+    const b = column(model('b', 0.6, ['class1']), evaluation([0.7]));
+    const variants = [
+      { ...b, revision: undefined }, { ...b, revision: 'v2' },
+      { ...b, report: { ...b.report!, images: 13 } },
+      { ...b, report: { ...b.report!, dataset_id: 'unrelated' } },
+      { ...b, report: { ...b.report!, split: 'train' as const } },
+    ];
+    for (const peer of variants) {
+      const data = comparison([a, peer], 'metric');
+      const r = data.classes.map50_95[0]!;
+      expect(r.values).toEqual([0.2, 0.7]);
+      expect(delta(r, 1)).toBeNull();
+      expect(data.caution).toContain('same dataset revision');
+      expect(report(data, 'md')).toContain('| class1 | 0.200 | 0.700 | — |');
+      expect(report(data, 'csv')).toContain('per_class_ap50_95,class1,0.2,0.7,\r\n');
+    }
+    expect(delta(comparison([a, b], 'metric').classes.map50_95[0]!, 1)).toBe(0.5);
   });
 
   it('distinguishes current evaluations, unknown splits and training images from saved metrics', () => {

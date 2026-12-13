@@ -260,7 +260,9 @@ folo serve                      # http://127.0.0.1:7878
   The first model in `#/models/compare?ids=a,b` is the baseline. Selecting **AP50** adds `&ap=50` to the link.
   On phones the arrows page through the other models.
   **Saved metrics** come from the weights. **Per-class AP** matches class names across current evaluations.
-  Check the dataset and split above each column before interpreting a difference, especially for imported weights.
+  Studio rechecks the group when you add or replace a checkpoint. It shows per-class differences only
+  for the same dataset revision, split and image count. If a revision cannot be verified, the individual
+  scores are still available. Check the source of saved scores separately, especially for imported weights.
   **Export** copies or downloads CSV or Markdown with every selected model and both AP measures.
   For engine speed measurements, open **Engine benchmarks** below the Models list.
 - **Mock mode.** `folo serve --mock` serves deterministic demo data. If Studio cannot reach the server, choose

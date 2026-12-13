@@ -12,8 +12,9 @@ export interface Column {
   choice: Choice;
   report?: ModelEval;
   failure?: string;
+  revision?: string;
 }
-export interface ScoreRow { label: string; values: (number | null)[]; threshold?: boolean; }
+export interface ScoreRow { label: string; values: (number | null)[]; threshold?: boolean; comparable?: boolean[]; }
 export interface DetailRow { label: string; values: (string | null)[]; csvLabel?: string; raw?: (number | null)[]; }
 
 /** Preserve the URL order, preferring a comparable pair (or peer for a seeded baseline) for open slots. */
@@ -41,9 +42,13 @@ export function pickModels(choices: Choice[], requested: string[]): Choice[] {
 }
 
 /** Signed delta, suppressing negative zero at the displayed precision. */
-export function delta(row: ScoreRow, slot: number): number | null {
+export function difference(row: ScoreRow, slot: number): number | null {
   const base = row.values[0], v = row.values[slot];
-  return !slot || v == null || base == null ? null : Number((v - base).toFixed(3)) || 0;
+  return !slot || v == null || base == null || row.comparable?.[slot] === false ? null : v - base;
+}
+export function delta(row: ScoreRow, slot: number): number | null {
+  const d = difference(row, slot);
+  return d === null ? null : Number(d.toFixed(3)) || 0;
 }
 export const signed = (n: number) => `${n > 0 ? '+' : ''}${num(n, 3)}`;
 
@@ -59,7 +64,7 @@ function currentSet(c: Column) {
   };
 }
 
-function alignClasses(columns: Column[]) {
+function alignClasses(columns: Column[], comparable: boolean[]) {
   const names = new Set<string>();
   let ambiguous = false;
   const cells = columns.map(({ choice, report }) => {
@@ -79,6 +84,7 @@ function alignClasses(columns: Column[]) {
   });
   const rows = (key: Ap): ScoreRow[] => [...names].map((label) => ({
     label, values: cells.map((m) => finite(m.get(label)?.[key])),
+    ...(comparable.every(Boolean) ? {} : { comparable }),
   }));
   return { map50_95: rows('map50_95'), map50: rows('map50'), ambiguous };
 }
@@ -88,7 +94,12 @@ export function comparison(columns: Column[], units: 'binary' | 'metric') {
   const models = columns.map((c) => c.choice.model), contexts = columns.map((c) => c.choice.ctx);
   const sets = columns.map(currentSet), savedKeys = contexts.map(rankKey);
   const pending = columns.some((c) => !c.report && !c.failure);
-  const classes = alignClasses(columns);
+  // Class names alone are insufficient evidence. In particular, sparse YOLO
+  // dictionaries can give unrelated labels the same generated “class1” name.
+  const base = columns[0], first = sets[0];
+  const comparable = columns.map((c, i) => !i || !!(base?.revision && base.revision === c.revision
+    && first?.key && first.key === sets[i]?.key && c.report?.images === base.report?.images));
+  const classes = alignClasses(columns, comparable);
   const notes: string[] = [];
   const mixed = (keys: (string | null)[]) => new Set(keys.filter(Boolean)).size > 1;
   if (mixed(savedKeys) || mixed(sets.map((s) => s.key))) notes.push('The models use different datasets or splits.');
@@ -97,6 +108,8 @@ export function comparison(columns: Column[], units: 'binary' | 'metric') {
   if (columns.some((c, i) => c.failure || (c.report && !sets[i]!.key) ||
       (c.choice.ctx.kind === 'run' && (!savedKeys[i] || (c.report && sets[i]!.key !== savedKeys[i])))))
     notes.push('Some datasets or splits could not be verified.');
+  if (base?.report && columns.some((c, i) => c.report && !comparable[i]))
+    notes.push('Per-class differences require the same dataset revision, split and image count.');
   if (classes.ambiguous) notes.push('Missing or duplicate class names prevent some AP comparisons.');
   if (notes.length) notes.push('Use the differences as a guide only.');
 

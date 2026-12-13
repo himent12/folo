@@ -49,6 +49,8 @@ describe('Compare models', () => {
     await until(() => qa('tr[data-row]', target).length === 2);
     const visible = qa('tr[data-row]', target).map((tr) => tr.dataset.id);
     expect(parse(link.hash).query.get('ids')).toBe(visible.join(','));
+    typeIn(q<HTMLInputElement>('[aria-label="Filter models"]', target)!, 'does-not-match-any-model');
+    expect(q<HTMLButtonElement>('button[aria-label="Compare models"]', target)?.disabled).toBe(true);
   });
 
   it('keeps keyboard focus on a replaced slot after evaluations settle', async () => {
@@ -62,7 +64,34 @@ describe('Compare models', () => {
     expect(document.activeElement?.id).toBe(picker.id);
     choose('Add model', 'm_shapes_s');
     await ready();
-    expect(document.activeElement?.id).toBe('compare-model-2');
+    expect(document.activeElement?.id).toBe('compare-model-add');
+    choose('Add model', 'm_shapes_e5');
+    await ready();
+    expect(document.activeElement?.id).toBe('compare-model-3');
+    click(btn(document.body, 'Set baseline'));
+    await flushMicro();
+    expect(document.activeElement?.id).toBe('compare-model-baseline');
+  });
+
+  it('refreshes current evaluations together and requires an unchanged dataset revision', async () => {
+    hub.mode = 'live';
+    const detail = await api.dataset('ds_shapes');
+    const revisions = vi.spyOn(api, 'dataset').mockResolvedValue({ ...detail, revision: 'first' });
+    const reads = vi.spyOn(api, 'modelEval');
+    open();
+    await ready();
+    expect(q('#model-ap .delta .no-value')).toBeNull();
+    expect(revisions).toHaveBeenCalled();
+    revisions.mockResolvedValue({ ...detail, revision: 'new' });
+    choose('Add model', 'm_hard_s');
+    await ready();
+    expect(reads.mock.calls.filter(([id]) => id === 'm_shapes_n')).toHaveLength(2);
+    expect(reads.mock.calls.filter(([id]) => id === 'm_shapes_s')).toHaveLength(2);
+    revisions.mockResolvedValueOnce({ ...detail, revision: 'changed' });
+    choose('Model 3', 'm_fast_n');
+    await ready();
+    expect(textOf(q('[aria-label="Evaluation context"]'))).toContain('same dataset revision');
+    expect(q('#model-ap .delta .no-value')).toBeTruthy();
   });
 
   it('reconciles missing and duplicate IDs, replaces, adds, changes baseline and removes without re-evaluating peers', async () => {

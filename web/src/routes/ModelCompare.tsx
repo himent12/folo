@@ -58,18 +58,20 @@ function ComparisonPage() {
     const ids = s.ids.peek(), n = ids.length - 1;
     peer.set(ids[1 + (other() - 1 + d + n) % n]!);
   };
-  function choose(next: string[], show: string | null, focus?: number) {
+  function choose(next: string[], show: string | null, focus?: number | 'add' | 'baseline') {
     s.setIds(next);
     s.missing.set([]);
     peer.set(show);
     announce(`${next.length} models. Baseline is ${s.data.peek().names[0]}.`);
     if (focus != null) void tick().then(() => {
-      if (isAlive()) document.getElementById(`compare-model-${focus}`)?.focus();
+      if (!isAlive()) return;
+      const target = document.getElementById(`compare-model-${focus}`);
+      (target ?? document.getElementById(`compare-model-${next.length - 1}`))?.focus();
     });
   }
   function baseline(id: string) {
     const ids = s.ids.peek();
-    if (id !== ids[0]) choose([id, ...ids.filter((v) => v !== id)], ids[0]!);
+    if (id !== ids[0]) choose([id, ...ids.filter((v) => v !== id)], ids[0]!, 'baseline');
   }
   pageKeys((key) => {
     if (key.toLowerCase() !== 'b' || !ready() || isEscapeBlocked()) return false;
@@ -97,9 +99,9 @@ function ComparisonPage() {
       {s.ids.get().length < 4 && candidates.get().length ? (
         <label class="add">
           <Plus size={14} aria-hidden="true" />Add model
-          <select aria-label="Add model" onchange={(e) => {
+          <select id="compare-model-add" aria-label="Add model" onchange={(e) => {
             const id = e.currentTarget.value, ids = s.ids.peek();
-            if (id && ids.length < 4 && !ids.includes(id)) choose([...ids, id], id, ids.length);
+            if (id && ids.length < 4 && !ids.includes(id)) choose([...ids, id], id, 'add');
             e.currentTarget.value = '';
           }}>
             <option value="">Add model</option>
@@ -139,7 +141,7 @@ function ComparisonPage() {
           return (
             <div class="slot">
               <div class="tools">
-                <button type="button" class="base" aria-pressed={i === 0} aria-label={`${i === 0 ? 'Baseline' : 'Set baseline'} for ${choice().short}`} onclick={() => baseline(id())}>
+                <button type="button" class="base" id={i === 0 ? 'compare-model-baseline' : undefined} aria-pressed={i === 0} aria-label={`${i === 0 ? 'Baseline' : 'Set baseline'} for ${choice().short}`} onclick={() => baseline(id())}>
                   {i === 0 || phone.current ? 'Baseline' : 'Set baseline'}
                 </button>
                 {s.ids.get().length > 2 ? <Button variant="ghost" size="sm" icon={X} aria-label={`Remove ${choice().short}`} onclick={() => {

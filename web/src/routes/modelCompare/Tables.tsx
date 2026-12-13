@@ -50,7 +50,7 @@ export default function Tables(props: { data: Comparison; slots: number[]; ap: A
                         <span class="value">{metric(v())}</span>
                         {i() > 0 ? (
                           <span class="delta" class:up={color() > 0} class:down={color() < 0}>
-                            {d() == null ? <NoValue label="no baseline score" /> : <><span class="sr-only">Change from baseline </span>{signed(d()!)}</>}
+                            {d() == null ? <NoValue label={r().comparable?.[i()] === false ? "different or unverified evaluations" : "no baseline score"} /> : <><span class="sr-only">Change from baseline </span>{signed(d()!)}</>}
                           </span>
                         ) : null}
                       </span>

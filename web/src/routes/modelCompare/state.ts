@@ -9,24 +9,52 @@ import { prefs } from '$lib/prefs';
 import { router } from '$lib/router';
 import { modelChoices, scoreContext } from '$lib/scoreSummary';
 import { watched } from '$lib/shell/runList';
-import { comparison, pickModels, type Ap, type Column } from './data';
+import { comparison, pickModels, type Ap, type Choice, type Column } from './data';
 
-// A baseline change just reorders columns. Resource owns aborts, stale completions and reconnects.
-// Match by ID before structural comparison. A newly finished run can shift the whole list
-// without changing any selected checkpoint. Replaced weights still invalidate their own read.
-function evaluations(selected: () => Model[]) {
-  const reads = new ReactiveMap<string, { model: Model; resource: Resource<ModelEval>; dispose: () => void }>();
+// Older servers include a revision on dataset detail, but not on /eval. Bracket
+// each evaluation with fresh reads. A changed, unknown or unregistered dataset
+// can still show individual AP, never a difference based on unverifiable data.
+interface Evaluation { report: ModelEval; revision?: string }
+async function evaluate(id: string, datasetId: string | null, signal: AbortSignal): Promise<Evaluation> {
+  const api = hub.api, demo = hub.mode === 'mock';
+  const revision = async () => {
+    if (demo) return 'demo';
+    if (!datasetId) return;
+    try { return (await api.dataset(datasetId, signal)).revision; }
+    catch { signal.throwIfAborted(); return; }
+  };
+  const before = demo ? 'demo' : await revision();
+  signal.throwIfAborted();
+  const report = await api.modelEval(id, signal);
+  signal.throwIfAborted();
+  if (demo) return { report, revision: 'demo' };
+  if (!before || report.dataset_id !== datasetId) return { report };
+  return { report, revision: before === await revision() ? before : undefined };
+}
+
+// A baseline change reorders the same reports. Adding or replacing a checkpoint
+// refreshes its peers too. A list insertion alone leaves all evaluations intact.
+function evaluations(selected: () => Choice[]) {
+  const reads = new ReactiveMap<string, {
+    model: Model; datasetId: string | null; resource: Resource<Evaluation>; dispose: () => void;
+  }>();
   effect(() => {
-    const wanted = new Map(selected().map((m) => [m.id, m]));
+    const wanted = new Map(selected().map((c) => [c.model.id, c]));
     untrack(() => {
       for (const [id, entry] of reads) {
-        const model = wanted.get(id);
-        if (model && reuse(entry.model, model) === entry.model) continue;
+        const choice = wanted.get(id);
+        if (choice && entry.datasetId === choice.ctx.datasetId && reuse(entry.model, choice.model) === entry.model) continue;
         entry.dispose();
         reads.delete(id);
       }
-      for (const [id, model] of wanted) if (!reads.has(id)) {
-        reads.set(id, createRoot((dispose) => ({ model, resource: new Resource((s) => hub.api.modelEval(id, s)), dispose })));
+      if (reads.size < wanted.size) {
+        for (const entry of reads.values()) void entry.resource.refresh();
+      }
+      for (const [id, choice] of wanted) if (!reads.has(id)) {
+        const datasetId = choice.ctx.datasetId;
+        reads.set(id, createRoot((dispose) => ({
+          model: choice.model, datasetId, resource: new Resource((s) => evaluate(id, datasetId, s)), dispose,
+        })));
       }
     });
   });
@@ -84,11 +112,11 @@ export function modelCompareState() {
     setIds(next);
   });
 
-  const read = evaluations(() => router.route.name === 'model-compare' ? selected.get().map((c) => c.model) : []);
+  const read = evaluations(() => router.route.name === 'model-compare' && !runs.loading && !datasets.loading ? selected.get() : []);
   const columns = computed<Column[]>(() => selected.get().map((choice) => {
     const r = read(choice.model), error = r?.error ?? r?.stale;
     if (r?.refreshing) return { choice };
-    return error != null ? { choice, failure: failureText(error) } : { choice, report: r?.data };
+    return error != null ? { choice, failure: failureText(error) } : { choice, ...r?.data };
   }));
   const data = computed(() => comparison(columns.get(), prefs.units));
   const canExport = () => ids.get().length >= 2 && !runs.loading && !datasets.loading && !data.get().pending && !models.stale;
