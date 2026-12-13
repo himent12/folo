@@ -1,6 +1,7 @@
 //! Playground enhancement presets shared by A/B, the batch queue and single-image prediction.
 //! Keep the choices and JSON metadata in step with `web/src/lib/inference/options.ts`.
 
+use std::collections::BTreeMap;
 use std::rc::Rc;
 
 use folo_ui::{
@@ -10,9 +11,61 @@ use folo_ui::{
 use folo_vision::{PredictOptions, TileConfig, TtaConfig};
 
 use super::{between, col, hover_bg, label_med, muted_wrap, row};
+use crate::api::ScoredBox;
 use crate::app::{FoloApp, act};
+use crate::screens::bench::box_iou;
 use crate::theme::{radius, theme, ty};
 use crate::ui::*;
+
+/// Match Studio's enhanced candidate pool. Fusion uses even the low-confidence boxes.
+pub(crate) const CANDIDATES: u32 = 30_000;
+const DISPLAY_LIMIT: usize = 300;
+
+/// Apply the visible IoU threshold after merging tiles or views. Suppressing overlaps
+/// inside each pass instead changes the boxes involved in coordinate averaging.
+pub(crate) struct EnhancedFilter {
+    iou: f32,
+    global: f32,
+    classes: BTreeMap<u32, f32>,
+}
+
+impl EnhancedFilter {
+    pub(crate) fn new(iou: f32, global: f32, classes: &BTreeMap<u32, f32>) -> Self {
+        Self { iou, global, classes: classes.clone() }
+    }
+
+    pub(crate) fn floor(&self) -> f32 {
+        let min = self.classes.values().copied().fold(self.global, f32::min);
+        if min >= 0.01 { 0.01 } else { (min - 0.0001).max(0.) }
+    }
+
+    /// The server and the local engine return boxes in descending confidence order.
+    /// Filter on the worker thread and retain only the displayed candidate budget.
+    pub(crate) fn apply(&self, boxes: &mut Vec<ScoredBox>) {
+        let coords = |b: &ScoredBox| (b.x1, b.y1, b.x2, b.y2);
+        let mut kept: Vec<ScoredBox> = Vec::with_capacity(DISPLAY_LIMIT.min(boxes.len()));
+        for b in boxes.drain(..) {
+            // With no class overrides, keep lower scores available for instant slider changes.
+            if !self.classes.is_empty()
+                && b.score < super::effective_conf(self.global, &self.classes, b.class)
+            {
+                continue;
+            }
+            if self.iou < 1.
+                && kept
+                    .iter()
+                    .any(|k| k.class == b.class && box_iou(coords(k), coords(&b)) > f64::from(self.iou))
+            {
+                continue;
+            }
+            kept.push(b);
+            if kept.len() == DISPLAY_LIMIT {
+                break;
+            }
+        }
+        *boxes = kept;
+    }
+}
 
 const SIZES: [u32; 4] = [320, 512, 640, 1024];
 const OVERLAPS: [f32; 4] = [0., 0.1, 0.2, 0.3];
@@ -304,6 +357,24 @@ mod tests {
         assert_eq!((single.scales, single.hflip, single.merge_iou), (vec![1.], false, Some(0.7)));
         let summary = serde_json::to_value(state.active()).unwrap();
         assert_eq!(summary, serde_json::json!({"mode": "tta", "scales": [1.], "hflip": false}));
+    }
+
+    #[test]
+    fn enhanced_candidates_use_studio_floors_and_class_aware_suppression_after_fusion() {
+        use crate::app::test_helpers::mk_scored;
+        let det = |c, score| mk_scored(c, "object", score, 2., 2., 18., 18.);
+        let mut boxes = vec![det(0, 0.9), det(0, 0.85), det(1, 0.4), det(2, 0.03)];
+        let all = EnhancedFilter::new(0.7, 0.25, &BTreeMap::new());
+        assert_eq!(all.floor(), 0.01);
+        all.apply(&mut boxes);
+        assert_eq!(boxes, [det(0, 0.9), det(1, 0.4), det(2, 0.03)]);
+        let class = EnhancedFilter::new(0.7, 0.8, &BTreeMap::from([(2, 0.005)]));
+        assert!((class.floor() - 0.0049).abs() < 1e-6);
+        class.apply(&mut boxes);
+        assert_eq!(boxes, [det(0, 0.9), det(2, 0.03)]);
+        let mut dense = vec![det(0, 0.8); 400];
+        EnhancedFilter::new(1., 0.25, &BTreeMap::new()).apply(&mut dense);
+        assert_eq!(dense.len(), 300);
     }
 
     #[test]

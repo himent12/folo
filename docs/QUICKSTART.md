@@ -249,6 +249,7 @@ folo serve                      # http://127.0.0.1:7878
 - **Choose an inference method.** In the Playground, expand **Inference** to try **SAHI** for small objects
   in large images or **TTA** to combine predictions from several scales or mirrored views. Both can take
   longer than **Standard**. Start with the same image and confidence so you can compare the boxes.
+  Both apps merge the views before applying the overlap slider. The default view keeps at most 300 detections.
   On Desktop the method applies to both models in A/B and to the batch. After changing it, choose **Run All**
   to refresh all images. On older servers, choose a local device to use the extra methods.
 - **World Models.** With an empty workspace, open **World Models** in Studio and choose **Generate dataset**.

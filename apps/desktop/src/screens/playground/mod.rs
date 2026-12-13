@@ -13,7 +13,7 @@ mod side;
 mod stage;
 mod thresholds;
 
-pub(crate) use inference::PlayInference;
+pub(crate) use inference::{CANDIDATES, EnhancedFilter, PlayInference};
 
 use std::borrow::Cow;
 use std::rc::Rc;

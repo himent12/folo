@@ -574,7 +574,7 @@ impl FoloApp {
         item.status = BatchItemStatus::Running;
         let (source, name, per_class) =
             (item.source.clone(), item.name.to_string(), self.play_thresholds.per_class.clone());
-        let (req_template, floor) = self.build_predict_request(
+        let (req_template, floor, filter) = self.build_predict_request(
             model_id.clone(),
             PredictInput::Dataset { dataset_id: String::new(), image_id: String::new() },
             &per_class,
@@ -590,7 +590,7 @@ impl FoloApp {
             move |api| {
                 let (input, dims, content_hash) = prepare_batch_input(api, source, name, target.is_some())?;
                 let req = PredictRequest { input, ..req_template };
-                let mut pred = execute_predict(api, &req, target, local_gen, &ticket)?;
+                let mut pred = execute_predict(api, &req, filter, target, local_gen, &ticket)?;
                 normalize_box_names(&mut pred);
                 let (width, height) = dims.unwrap_or((pred.image.width, pred.image.height));
                 Ok(BatchItemResult {

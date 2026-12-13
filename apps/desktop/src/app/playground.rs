@@ -7,7 +7,7 @@ use std::sync::Arc;
 use folo_ui::{Context, SharedString, Window};
 
 use crate::api::*;
-use crate::screens::playground::{PlayPredMeta, thresholds_match};
+use crate::screens::playground::{CANDIDATES, EnhancedFilter, PlayPredMeta, thresholds_match};
 use crate::store::*;
 use crate::ui::*;
 
@@ -116,14 +116,19 @@ pub(super) fn batch_item_meta(
 pub(super) fn execute_predict(
     api: &dyn Backend,
     req: &PredictRequest,
+    filter: Option<EnhancedFilter>,
     target: Option<crate::local::Target>,
     generation: crate::local::Generation,
     ticket: &crate::local::Ticket,
 ) -> ApiResult<PredictResponse> {
-    match target {
+    let mut result = match target {
         Some(t) => crate::local::predict(api, req, t, generation, ticket),
         None => api.predict(req),
+    }?;
+    if let Some(filter) = filter {
+        filter.apply(&mut result.boxes);
     }
+    Ok(result)
 }
 
 fn engine_reads(head: &[u8]) -> bool {
@@ -220,7 +225,24 @@ impl FoloApp {
         model_id: String,
         input: PredictInput,
         per_class: &BTreeMap<u32, f32>,
-    ) -> (PredictRequest, f32) {
+    ) -> (PredictRequest, f32, Option<EnhancedFilter>) {
+        if self.play_inference.active().is_some() {
+            let e2e = self.store.model(&model_id).is_some_and(|m| self.model_e2e(m));
+            let filter = EnhancedFilter::new(if e2e { 1. } else { self.play_iou }, self.play_conf, per_class);
+            let conf = filter.floor();
+            let floor = if per_class.is_empty() { conf } else { self.play_conf };
+            let req = PredictRequest {
+                model_id,
+                input,
+                conf,
+                iou: 1.,
+                max_det: CANDIDATES,
+                options: self.play_inference.options(1., CANDIDATES),
+                per_class_conf: None,
+                conf_inclusive: false,
+            };
+            return (req, floor, Some(filter));
+        }
         let max_det = 300;
         let (conf, per_class_conf, conf_inclusive, floor) = self.play_predict_threshold_params(per_class);
         (
@@ -230,11 +252,12 @@ impl FoloApp {
                 conf,
                 iou: self.play_iou,
                 max_det,
-                options: self.play_inference.options(self.play_iou, max_det),
+                options: Default::default(),
                 per_class_conf,
                 conf_inclusive,
             },
             floor,
+            None,
         )
     }
 
@@ -259,7 +282,7 @@ impl FoloApp {
             self.play_pred_seq += 1;
             (m, self.play_thresholds.per_class.clone(), self.play_pred_seq, self.play_line.clone())
         };
-        let (req, floor) = self.build_predict_request(model.clone(), input, &per_class);
+        let (req, floor, filter) = self.build_predict_request(model.clone(), input, &per_class);
         let key = (self.play_image_gen, model.clone());
         let meta = PlayPredMeta {
             image_gen: self.play_image_gen,
@@ -273,7 +296,7 @@ impl FoloApp {
             (self.play_target, crate::local::generation(), crate::local::Ticket::take(&line), key.clone());
         self.fetch(
             cx,
-            move |api| execute_predict(api, &req, target, generation, &ticket),
+            move |api| execute_predict(api, &req, filter, target, generation, &ticket),
             move |this, r, cx| {
                 this.finish_stage_predict(is_b, seq, key_cb, Some(meta), r);
                 if !is_b {
