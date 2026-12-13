@@ -1,8 +1,8 @@
 //! Compare actor-only reward on the same real pixel observations and training budget.
 //! cargo bench -p folo-omni --bench omni_rl -- arena /path/to/arena-nano.folo
 //! Also supports breakout and pong. No dataset or expert labels are used at evaluation.
-//! Append `--sparse SEED` to isolate guidance on one random replay draw with a discrete model.
-//! The sparse comparison also accepts Snake because it only needs recorded rewards.
+//! Append `--sparse SEED` to isolate guidance on one random replay draw with either action space.
+//! The sparse comparison also accepts Snake and Drive because it only needs recorded rewards.
 
 use std::path::Path;
 use std::time::Instant;
@@ -136,7 +136,6 @@ fn compare(game: &str, weights: &Path, sparse: Option<u64>) {
     assert!(!cfg.latent_space && cfg.memory_channels == 0, "use a pixel model without recurrent memory");
     let continuous = matches!(cfg.action, WorldActionConfig::Continuous { .. });
     let eval_seed = if continuous { CONTINUOUS_SEED } else { DISCRETE_SEED };
-    assert!(!continuous || sparse.is_none(), "--sparse requires a discrete model");
     let mut common = OmniRlTrainConfig::ranked_for_model(cfg);
     let mut seeds = &[42, 97, 103, 910][..];
     let policy = if let Some(seed) = &sparse {
@@ -225,7 +224,7 @@ fn main() {
         _ => {
             eprintln!(
                 "cargo bench -p folo-omni --bench omni_rl -- <arena|breakout|pong> <weights.folo> [--sparse SEED]\n\
-                 cargo bench -p folo-omni --bench omni_rl -- snake <weights.folo> --sparse SEED"
+                 cargo bench -p folo-omni --bench omni_rl -- <snake|drive> <weights.folo> --sparse SEED"
             );
             return;
         }

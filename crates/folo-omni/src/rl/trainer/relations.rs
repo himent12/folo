@@ -1,14 +1,17 @@
-//! Infer a discrete action prior from two associations in real replay. Which
+//! Infer an action prior from two associations in real replay. Which
 //! object separations predict reward, and which ones can an action change?
 
 use folo_core::{Device, Tensor, no_grad, with_autocast};
+use folo_data::world::ActionSpace;
 
 use crate::error::{Result, bail_omni, ensure_omni};
 use crate::rl::{MAX_GEOSPATIAL_PAIRWISE_CLASSES, OmniPolicyDist};
 
 use super::CachedRlEpisode;
 
+mod controls;
 mod interaction;
+use controls::Controls;
 use interaction::{ConditionalMotion, Evidence};
 
 #[derive(Clone, Default)]
@@ -37,6 +40,7 @@ struct Axis {
 pub(super) struct RelationPrior {
     start: usize,
     weights: Tensor,
+    continuous: bool,
     conditional: Option<ConditionalMotion>,
     actions: Tensor,
 }
@@ -45,7 +49,7 @@ impl RelationPrior {
     pub(super) fn fit(
         episodes: &[CachedRlEpisode],
         classes: usize,
-        actions: usize,
+        space: &ActionSpace,
         gamma: f32,
         device: Device,
     ) -> Result<Option<Self>> {
@@ -61,67 +65,76 @@ impl RelationPrior {
             }
         }
         let width = coords.len();
-        let mut counts = vec![0usize; actions];
+        let mut controls = Controls::new(space);
         let mut reward = Moments::default();
         let mut samples = 0usize;
         for ep in episodes {
-            let Some(rewards) = &ep.scored_rewards else { continue };
+            let Some(rewards) = &ep.scored_rewards else {
+                continue;
+            };
             for (t, &r) in rewards.iter().enumerate() {
                 samples += 1;
                 reward.add(f64::from(r), samples as f64);
                 if !ep.episode.dones[t].is_done() {
-                    counts[ep.episode.actions_discrete[t] as usize] += 1;
+                    controls.observe(ep, t);
                 }
             }
         }
-        let supported: Vec<_> = (0..actions).filter(|&a| counts[a] >= 2).collect();
-        if supported.len() < 2 || reward.ss == 0.0 {
+        let mut supported = controls.supported();
+        let dof = supported.len().saturating_sub(usize::from(space.is_discrete()));
+        if dof == 0 || reward.ss == 0.0 {
             return Ok(None);
         }
 
         let mut axes = vec![Axis::default(); width];
-        let mut sums = vec![0.0; actions * width];
+        let mut sums = vec![0.0; space.size() * width];
+        let mut row = Vec::with_capacity(if space.is_discrete() { 1 } else { supported.len() });
         let mut returns = Moments::default();
         let (mut n, mut moves) = (0usize, 0usize);
         // Limit the trace to about five decisions. Subtract the average reward
         // first so a constant offset cannot turn time-to-reset into a target.
         let discount = f64::from(gamma).min(0.8);
         for ep in episodes {
-            let Some(rewards) = &ep.scored_rewards else { continue };
+            let Some(rewards) = &ep.scored_rewards else {
+                continue;
+            };
             let mut g = 0.0;
             for t in (0..rewards.len()).rev() {
                 let done = ep.episode.dones[t].is_done();
                 g = (f64::from(rewards[t]) - reward.mean) + if done { 0.0 } else { discount * g };
                 n += 1;
                 returns.add(g, n as f64);
-                let action = ep.episode.actions_discrete[t] as usize;
-                let use_motion = !done && counts[action] >= 2;
-                if use_motion {
+                row.clear();
+                if !done {
+                    controls.row(ep, t, &supported, &mut row);
+                }
+                if !row.is_empty() {
                     moves += 1;
                 }
-                let row = &mut sums[action * width..][..width];
                 let (now, next) = (ep.feature_slice(t), ep.feature_slice(t + 1));
-                for ((&(i, j), axis), sum) in coords.iter().zip(&mut axes).zip(row) {
+                for (p, (&(i, j), axis)) in coords.iter().zip(&mut axes).enumerate() {
                     let gap = |f: &[f32]| f64::from(f[j]) - f64::from(f[i]);
                     let d = gap(now);
                     axis.cross += axis.distance.add(d.abs(), n as f64) * (g - returns.mean);
                     // Keep the terminal reward but never infer motion across a reset.
-                    if use_motion {
+                    if !row.is_empty() {
                         let change = d - gap(next);
                         axis.motion.add(change, moves as f64);
-                        *sum += change;
+                        for &(a, x) in &row {
+                            sums[a * width + p] += x * change;
+                        }
                     }
                 }
             }
         }
 
-        if returns.ss == 0.0 {
+        if returns.ss == 0.0 || moves <= dof + 1 {
             return Ok(None);
         }
         // Discount the chance fit of one slope and of a separate motion mean
         // per action. Otherwise normalizing the rows can amplify sampling noise.
         let reward_floor = 1.0 / (n - 1) as f64;
-        let motion_floor = (supported.len() - 1) as f64 / (moves - 1) as f64;
+        let motion_floor = dof as f64 / (moves - 1) as f64;
         let mut weights = vec![0.0; supported.len() * width];
         // Pool evidence across the two axes of a pair in proportion to how
         // much motion the actions explain. A horizontal control should ignore
@@ -138,11 +151,13 @@ impl RelationPrior {
                 }
                 let mut between = 0.0;
                 for (row, &a) in supported.iter().enumerate() {
-                    let effect = sums[a * width + p] / counts[a] as f64 - axis.motion.mean;
-                    between += counts[a] as f64 * effect * effect;
+                    let (effect, power) = controls.effect(a, sums[a * width + p], axis.motion.mean);
+                    between += power * effect * effect;
                     weights[row * width + p] = effect;
                 }
-                let control = (between / axis.motion.ss - motion_floor).max(0.0);
+                // Continuous slopes are marginal. Correlated inputs can explain
+                // the same motion, so limit their aggregate fraction to one.
+                let control = ((between / axis.motion.ss).min(1.0) - motion_floor).max(0.0);
                 evidence -= control * axis.cross / (axis.distance.ss * returns.ss).sqrt();
                 total += control;
                 gain_by_axis[p] = control.sqrt();
@@ -169,23 +184,32 @@ impl RelationPrior {
         }
         // Compare directions without magnifying small or stationary controls.
         let scales: Vec<_> = weights.chunks_exact(width).map(|row| 3.0 / norm(row).max(0.5 * peak)).collect();
-        let conditional = ConditionalMotion::fit(
-            Evidence {
-                episodes,
-                coords: &coords,
-                classes,
-                counts: &counts,
-                supported: &supported,
-                sums: &sums,
-                gain: &gain_by_axis,
-            },
-            &mut weights,
-            &scales,
-            device,
-        )?;
+        let conditional = match &controls {
+            Controls::Discrete(counts) => ConditionalMotion::fit(
+                Evidence {
+                    episodes,
+                    coords: &coords,
+                    classes,
+                    counts,
+                    supported: &supported,
+                    sums: &sums,
+                    gain: &gain_by_axis,
+                },
+                &mut weights,
+                &scales,
+                device,
+            )?,
+            Controls::Continuous { .. } => None,
+        };
         for (row, scale) in weights.chunks_exact_mut(width).zip(scales) {
             for w in row {
                 *w *= scale;
+            }
+        }
+        if let Controls::Continuous { axes, .. } = &controls {
+            controls::retain_balanced(episodes, axes, 8 * classes, moves, &mut supported, &mut weights);
+            if supported.is_empty() {
+                return Ok(None);
             }
         }
         let rows = supported.len();
@@ -193,6 +217,7 @@ impl RelationPrior {
         let actions = Tensor::from_vec(supported.into_iter().map(|a| a as u32).collect(), [rows])?;
         Ok(Some(Self {
             start: 8 * classes,
+            continuous: !space.is_discrete(),
             conditional,
             weights: weights.to_device(device)?,
             actions: actions.to_device(device)?,
@@ -210,27 +235,41 @@ impl RelationPrior {
                 Some(condition) => scores.add(&condition.scores(&local)?)?,
                 None => scores,
             };
+            let scores = if self.continuous { paired(&scores)? } else { scores };
             let confidence = scores.max(1, true)?.sub(&scores.min(1, true)?)?.clamp(0.0, 1.0)?;
             let labels = scores.softmax(1)?.mul(&confidence)?;
-            Ok(RelationTargets { actions: self.actions.clone(), labels })
+            Ok(RelationTargets { actions: self.actions.clone(), labels, continuous: self.continuous, batch })
         })
     }
+}
+
+// Each pair [z, -z] has softmax sign expectation tanh(z), exactly
+// the greedy command in normalized coordinates.
+fn paired(values: &Tensor) -> Result<Tensor> {
+    let (batch, dim) = values.dims2()?;
+    let x = values.reshape([batch * dim, 1])?;
+    Ok(Tensor::cat(&[&x, &x.neg()?], 1)?)
 }
 
 pub(super) struct RelationTargets {
     actions: Tensor,
     labels: Tensor,
+    continuous: bool,
+    batch: usize,
 }
 
 impl RelationTargets {
     pub(super) fn loss(&self, dist: &OmniPolicyDist) -> Result<Tensor> {
-        let OmniPolicyDist::Discrete { logits, .. } = dist else {
-            bail_omni!("relation targets require a discrete actor");
+        // Select supported outputs before the exploration mixture. The auxiliary
+        // term gives no gradient to unsupported controls or Gaussian log-std.
+        let roots = match dist {
+            OmniPolicyDist::Discrete { logits, .. } if !self.continuous => logits,
+            OmniPolicyDist::Continuous { mean, .. } if self.continuous => mean,
+            _ => bail_omni!("relation targets and actor action spaces differ"),
         };
-        // Condition on supported actions before the exploration mixture so
-        // missing actions receive no gradient from this term.
-        let roots = logits.narrow(0, 0, self.labels.dims()[0])?;
-        let logp = roots.index_select(1, &self.actions)?.log_softmax(1)?;
+        let selected = roots.narrow(0, 0, self.batch)?.index_select(1, &self.actions)?;
+        let logits = if self.continuous { paired(&selected)? } else { selected };
+        let logp = logits.log_softmax(1)?;
         Ok(logp.mul(&self.labels)?.sum(1, false)?.mean_all()?.neg()?)
     }
 }
@@ -241,6 +280,10 @@ mod tests {
     use crate::rl::{OmniRlEpisode, OmniRlFeatureMode};
     use folo_core::testing::{GradCheck, grad_check_with};
     use folo_data::world::DoneFlag;
+
+    fn discrete(n: usize) -> ActionSpace {
+        ActionSpace::Discrete { names: (0..n).map(|i| i.to_string()).collect() }
+    }
 
     #[test]
     fn replay_distinguishes_approach_from_avoidance_and_leaves_unseen_actions_alone() {
@@ -270,7 +313,7 @@ mod tests {
         let roots = Tensor::from_vec(roots, [3, 19]).unwrap();
         for sign in [1., -1., 0.] {
             replay[0].scored_rewards = Some(gaps[..8].iter().map(|d| 5. - sign * d).collect());
-            let prior = RelationPrior::fit(&replay, 2, 3, 0.0, Device::Cpu).unwrap();
+            let prior = RelationPrior::fit(&replay, 2, &discrete(3), 0.0, Device::Cpu).unwrap();
             if sign == 0. {
                 assert!(prior.is_none());
                 continue;
@@ -333,7 +376,7 @@ mod tests {
                 cached.scored_rewards = Some(vec![-gap, -next]);
                 replay.push(cached);
             }
-            let prior = RelationPrior::fit(&replay, 3, 2, 0., Device::Cpu).unwrap().unwrap();
+            let prior = RelationPrior::fit(&replay, 3, &discrete(2), 0., Device::Cpu).unwrap().unwrap();
             assert_eq!(prior.conditional.is_some(), changes_effect);
             let mut query = vec![0.; 2 * 33];
             for (x, y) in query.as_chunks_mut::<33>().0.iter_mut().zip([0.5, -0.5]) {
@@ -344,6 +387,70 @@ mod tests {
             let p = prior.targets(&roots, 2).unwrap().labels.to_vec::<f32>().unwrap();
             assert!(p[0] > p[1]);
             assert_eq!(p[3] > p[2], changes_effect);
+        }
+    }
+
+    #[test]
+    fn continuous_guidance_requires_both_directions_and_trains_only_the_supported_mean() {
+        let space = ActionSpace::Continuous {
+            dim: 2,
+            names: vec!["x".into(), "y".into()],
+            low: vec![2., -2.],
+            high: vec![6., 2.],
+        };
+        // Motion is linear in the first control, whose midpoint is 4. The
+        // second stays at its maximum and should receive no auxiliary gradient.
+        for balanced in [false, true] {
+            let mut replay = Vec::new();
+            for k in 0..32 {
+                let u = if k % 2 == 0 { 1. } else { -1. };
+                let sign = if k / 2 % 2 == 0 { 1. } else { -1. };
+                let gap = sign * (0.5 + 0.25 * ((k / 4 % 2) as f32));
+                let next = gap - u * 0.125;
+                let mut feats = vec![0.; 19 * 3];
+                feats[1] = gap;
+                feats[16] = if balanced { sign } else { 1. };
+                feats[19 + 1] = next;
+                let ep = OmniRlEpisode {
+                    num_frames: 3,
+                    frame_shape: [1; 3],
+                    frames: vec![0.; 3],
+                    actions_discrete: vec![],
+                    actions_continuous: vec![4. + u, 2., 4., 2.],
+                    rewards: None,
+                    dones: vec![DoneFlag::Running, DoneFlag::Terminated],
+                };
+                replay.push(CachedRlEpisode::new(
+                    ep,
+                    feats,
+                    19,
+                    OmniRlFeatureMode::ObjectRelations,
+                    Some(vec![-gap.abs(), -next.abs()]),
+                    1.,
+                ));
+            }
+            let prior = RelationPrior::fit(&replay, 2, &space, 0., Device::Cpu).unwrap();
+            if !balanced {
+                assert!(prior.is_none());
+                continue;
+            }
+            let mut features = vec![0.; 38];
+            features[16] = 1.;
+            features[35] = -1.;
+            let targets = prior.unwrap().targets(&Tensor::from_vec(features, [2, 19]).unwrap(), 2).unwrap();
+            assert_eq!(targets.actions.to_vec::<u32>().unwrap(), [0]);
+            let labels = targets.labels.to_vec::<f32>().unwrap();
+            assert!(labels[0] > 0.99 && labels[3] > 0.99);
+            let loss = |mean: &Tensor| {
+                targets.loss(&OmniPolicyDist::Continuous {
+                    mean: mean.clone(),
+                    log_std: Tensor::zeros([3, 2]),
+                    log_std_min: -5.,
+                    log_std_max: 2.,
+                })
+            };
+            let means = Tensor::from_vec(vec![0.3f32, 1., -0.5, -1., 0., 0.], [3, 2]).unwrap();
+            grad_check_with(|xs| Ok(loss(&xs[0]).unwrap()), &[means], &GradCheck::default()).unwrap();
         }
     }
 }

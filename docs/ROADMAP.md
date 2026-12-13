@@ -141,7 +141,7 @@ are the order the project was built in; what is open is marked `[ ]` or `[~]`, m
   for fast greedy control. The [closed-loop benchmark](OMNI.md#ranking-actions-from-the-same-state)
   covers Arena, Breakout and Pong with matched training budgets and fresh starts.
 - [x] **Omni learning from sparse rewards** uses [logged motion and returns](OMNI.md#learning-which-objects-matter-from-replay)
-  to guide a discrete actor toward or away from objects, including on random replay without demonstrations.
+  to guide discrete and continuous actors toward or away from objects, including on random replay without demonstrations.
   It can also infer when the effect of a command depends on the current pose, as in Snake.
 
 ## M5 — polish

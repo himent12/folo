@@ -634,9 +634,11 @@ folo omni rl-train --weights ./arena-nano.folo --dataset ./arena-random \
 ```
 
 In Rust, use `OmniRlTrainConfig::ranked().with_bc_weight(0.0).with_relation_weight(3.0)`.
-The extra loss requires discrete actions, `ObjectRelations` and at least two classes. It also works
-without ranking. The default weight is zero. The trainer fits the following estimates once per
-replay pool and refreshes them after Dyna collection.
+The extra loss requires `ObjectRelations` and at least two classes. It works with or without
+ranking. The default weight is zero. The trainer fits these estimates once per replay pool
+and refreshes them after Dyna collection.
+
+**Discrete actions.** Use a policy with at least two choices.
 
 1. Score the real transitions using the configured objectives. For `NeuralReward`, use the
    recorded rewards. Compute a short return `G_t = r_t - mean(r) + min(gamma, 0.8) G_{t+1}`
@@ -668,6 +670,28 @@ replay pool and refreshes them after Dyna collection.
 6. Train the actor with cross-entropy between the softmax of these scores and its logits
    restricted to the supported actions, before unimix. Weight each root by
    `min(1, max(score) - min(score))` so ties contribute no loss.
+
+**Continuous controls.** Use the same return and distance estimates. For each control, map its
+recorded bounds to `[-1, 1]` and call the result `u`. Require two or more nonterminal observations
+on each side of zero and a variance above `0.000001`. Estimate the effect on each axis as
+`cov(u, d_t - d_{t+1}) / var(u)`. Sum the squared correlations with motion across the supported
+controls, cap at one, subtract `D / (M - 1)` and floor at zero to get `C`, with `D` supported
+controls. Use the reward weights from step 3 and the normalization from step 5. The pose
+correction applies only to discrete actions.
+
+A normalized row can exaggerate a weak effect. Before using a control, evaluate its proposed
+command `v = tanh(score)` at the nonterminal replay states. Sum `v²` separately for positive
+and negative commands. Keep this control only if twice the smaller sum reaches
+`min(sum((u - mean(u))²), M / 3)`. This requires a signal in both directions, with the threshold
+capped at the variance of uniform exploration. Correlated controls can still be mistaken for
+each other. Check the policy on fresh starts.
+
+For each retained control, use the two scores `[score, -score]` as the target logits and
+`[mean, -mean]` as the actor logits. Their softmax probabilities differ by the tanh of the
+corresponding scalar. The cross-entropy gradient with respect to the actor mean is
+`tanh(mean) - tanh(score)`, before averaging and weighting by `min(1, 2 abs(score))`. This
+uses the same normalized command as greedy action selection. The auxiliary loss gives no
+gradient to the log standard deviations or the outputs of unsupported controls.
 
 The prior changes only actor training. The saved actor uses the same features and inference path.
 `report.relation_prior_active` is false when guidance is disabled or replay gives no usable signal.

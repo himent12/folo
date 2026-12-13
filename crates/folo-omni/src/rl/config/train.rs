@@ -28,7 +28,7 @@ pub struct OmniRlTrainConfig {
     /// Compare actions at each replay root. Use three branches for discrete policies
     /// with at least three actions, or a pair for binary and continuous policies.
     pub rank_actions: bool,
-    /// Weight of replay-derived action preferences for discrete ObjectRelations policies.
+    /// Weight of replay-derived action preferences for ObjectRelations policies.
     /// Zero disables the extra actor loss. Requires scored replay with action and reward variation.
     pub relation_weight: f32,
     /// Imagination rollout horizon `H >= 1` (default `8`).
@@ -218,7 +218,7 @@ impl OmniRlTrainConfig {
         with_offline_critic_weight(offline_critic_weight: f32);
         /// Set offline behavior-cloning NLL weight (`>= 0.0`).
         with_bc_weight(bc_weight: f32);
-        /// Guide discrete actions using the motion and returns observed in replay.
+        /// Guide discrete or continuous actions using motion and returns observed in replay.
         with_relation_weight(relation_weight: f32);
         /// Enable or disable batch standard-deviation advantage whitening.
         with_normalize_advantage_std(normalize_advantage_std: bool);

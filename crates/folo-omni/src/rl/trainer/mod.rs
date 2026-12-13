@@ -140,10 +140,9 @@ impl<M: OmniModel> OmniRlTrainer<M> {
         if train_cfg.relation_weight > 0.0 {
             ensure_omni!(
                 feature_mode == super::OmniRlFeatureMode::ObjectRelations
-                    && action_space.is_discrete()
-                    && action_space.size() >= 2
+                    && (!action_space.is_discrete() || action_space.size() >= 2)
                     && mcfg.num_classes >= 2,
-                "relation_weight requires discrete actions, ObjectRelations features and at least two actions and classes"
+                "relation_weight requires ObjectRelations features, at least two classes, and at least two choices for discrete controls"
             );
         }
         if train_cfg.rank_actions {
@@ -348,7 +347,7 @@ impl<M: OmniModel> OmniRlTrainer<M> {
             self.relation_prior = relations::RelationPrior::fit(
                 &self.episodes,
                 self.engine().omni_model().config().num_classes,
-                self.action_space.size(),
+                &self.action_space,
                 self.cfg.gamma,
                 self.cfg.device,
             )?;

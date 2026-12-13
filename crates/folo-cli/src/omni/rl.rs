@@ -261,7 +261,7 @@ pub(super) fn rl_train(args: OmniRlTrainArgs, out: Out) -> Result<(), CliError> 
     };
     let elapsed_s = t0.elapsed().as_secs_f64();
     if args.relation_weight > 0.0 && !report.relation_prior_active {
-        out.human("skipped relation guidance because replay lacked scored, controllable motion");
+        out.human("skipped relation guidance because replay did not support a directional preference");
     }
 
     let metrics_json = json!({
