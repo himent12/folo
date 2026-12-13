@@ -492,6 +492,19 @@ impl FoloApp {
         )
     }
 
+    /// Keep the destination when a labeling draft defers navigation until the next frame.
+    pub(super) fn open_keyboard_shortcuts(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.label_route_has_renderable_dirty_draft() {
+            self.label.editor.pending_switch = Some(crate::label::PendingImageSwitch::Shortcuts);
+            return cx.notify();
+        }
+        self.navigate(Route::Settings, window, cx);
+        self.close_menus();
+        self.reveal_shortcuts = true;
+        self.focus_key("set-jump-Shortcuts", window, cx);
+        cx.notify();
+    }
+
     pub(super) fn titlebar(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = theme(cx);
         let crumbs = self.breadcrumbs();
@@ -532,15 +545,7 @@ impl FoloApp {
             "Keyboard shortcuts",
             window,
             cx,
-            act(|this, w, cx| {
-                this.navigate(Route::Settings, w, cx);
-                if this.route == Route::Settings {
-                    this.close_menus();
-                    this.reveal_shortcuts = true;
-                    this.focus_key("set-jump-Shortcuts", w, cx);
-                    cx.notify();
-                }
-            }),
+            act(Self::open_keyboard_shortcuts),
         );
         let (glyph, tip, next) = match self.theme_prefs.mode {
             ModePref::Dark => ("icons/moon.svg", "Dark mode · switch to light", ModePref::Light),

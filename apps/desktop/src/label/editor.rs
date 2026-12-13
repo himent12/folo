@@ -139,6 +139,7 @@ pub enum PendingImageSwitch {
     SetFilter(LabelImageFilter),
     SetClassFilter(Option<u32>),
     Navigate(Route),
+    Shortcuts,
     Back,
     Forward,
     CloseWindow,
@@ -148,6 +149,7 @@ pub enum PendingImageSwitch {
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum PendingRouteNav {
     Navigate(Route),
+    Shortcuts,
     Back,
     Forward,
     CloseWindow,

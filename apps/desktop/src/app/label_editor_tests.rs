@@ -703,3 +703,18 @@ fn labeling_sequence_accelerators_and_next_unlabeled_save_guards() {
     });
     h.assert_focused("label-imgs-reset");
 }
+
+#[test]
+fn keyboard_reference_survives_saving_or_discarding_box_edits() {
+    for save in [true, false] {
+        let (_, mut h) = open_job(1280., 800., Mode::Dark);
+        h.mutate_settle(|t| add_box(t, 8., 8., 48., 48.));
+        h.activate_settle("titlebar-shortcuts");
+        h.assert_route(Route::LabelJob(JOB.into()));
+        h.check_eq(|t| ed(t).pending_switch.clone(), Some(PendingImageSwitch::Shortcuts));
+        h.act_settle(|t, cx| t.resolve_pending_label_switch(JOB, save, cx));
+        h.assert_route(Route::Settings);
+        assert!(h.is_focused("set-jump-Shortcuts"));
+        assert!(h.read(|t| t.page_scroll.offset().y) < folo_ui::px(-400.));
+    }
+}

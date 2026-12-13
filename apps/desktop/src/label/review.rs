@@ -513,6 +513,7 @@ impl FoloApp {
                 return cx.notify();
             }
             PendingImageSwitch::Navigate(r) => PendingRouteNav::Navigate(r),
+            PendingImageSwitch::Shortcuts => PendingRouteNav::Shortcuts,
             PendingImageSwitch::Back => PendingRouteNav::Back,
             PendingImageSwitch::Forward => PendingRouteNav::Forward,
             PendingImageSwitch::CloseWindow => PendingRouteNav::CloseWindow,

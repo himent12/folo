@@ -7,7 +7,7 @@ import Moon from '$icons/moon';
 import Search from '$icons/search';
 import Settings from '$icons/settings';
 import Sun from '$icons/sun';
-import { computed, css, defaults, Index } from 'fw';
+import { computed, css, defaults, Index, MediaQuery } from 'fw';
 import { mark, wordmark } from '../../../../design/artwork.json';
 import { formatKeys } from '$lib/keys';
 import { prefs } from '$lib/prefs';
@@ -18,7 +18,7 @@ import { keyPrefs } from '$lib/ui/keyPrefs';
 import { tooltip } from '$lib/ui/tooltip';
 import { page } from './crumbs';
 import OfflineNotice from './OfflineNotice';
-import { showShortcuts } from './shortcuts';
+import { showShortcuts, TOUCH_ONLY } from './shortcuts';
 
 interface LogoProps { size?: number; wordmark?: boolean; product?: string }
 
@@ -40,6 +40,7 @@ export function Logo(props: LogoProps) {
 
 export default function Topbar(props: { onsearch: () => void }) {
   const parent = computed(() => (page.crumbs.length >= 2 ? page.crumbs[page.crumbs.length - 2] : undefined));
+  const touchOnly = new MediaQuery(TOUCH_ONLY, false);
   const themeIcon = computed(() => (prefs.theme === 'dark' ? Moon : prefs.theme === 'light' ? Sun : Monitor));
   const themeDetail = computed(() => {
     const active = prefs.activeTheme, sameAsMode = active.name.toLowerCase() === active.mode;
@@ -75,9 +76,11 @@ export default function Topbar(props: { onsearch: () => void }) {
           <span class="search-label">Search and commands</span>{' '}
           <span class="search-keys" aria-hidden="true"><Kbd keys="Mod+K" subtle /></span>
         </button>
-        <button class="shortcuts" type="button" aria-label="Keyboard shortcuts" onclick={showShortcuts} use:tooltip={{ text: 'Keyboard shortcuts', keys: keyPrefs.singleKeys ? '?' : undefined, side: 'bottom' }}>
-          <Keyboard size={16} strokeWidth={1.75} aria-hidden="true" /><span>Shortcuts</span>
-        </button>
+        {!touchOnly.current ? (
+          <button class="shortcuts" type="button" aria-label="Keyboard shortcuts" onclick={showShortcuts} use:tooltip={{ text: 'Keyboard shortcuts', keys: keyPrefs.singleKeys ? '?' : undefined, side: 'bottom' }}>
+            <Keyboard size={16} strokeWidth={1.75} aria-hidden="true" /><span>Shortcuts</span>
+          </button>
+        ) : null}
         <span class="theme-wrap" use:tooltip={{ text: themeTip.get(), side: 'bottom' }}>
           <Button variant="ghost" icon={themeIcon.get()} aria-label={themeAria.get()} onclick={() => prefs.cycleTheme()} />
         </span>

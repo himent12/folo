@@ -380,6 +380,8 @@ describe('CommandPalette entities, capabilities, async isolation & lifecycle', (
     expect(shortcutList).toEqual(expect.arrayContaining([expect.objectContaining({ keys: 'B', group: 'Charts', single: true })]));
     stubMatchMedia((q) => q.includes('hover: none')); shortcuts.mockClear();
     key('?'); showShortcuts(); expect(shortcuts).not.toHaveBeenCalled();
+    const { target } = mountShell(() => <Topbar onsearch={palette} />);
+    expect(target.querySelector('button.shortcuts')).toBeNull();
     offSc(); expect(gChord.get()).toBe(false);
   });
 });
