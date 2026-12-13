@@ -195,7 +195,7 @@ impl RunEntry {
                 if r.best.is_none_or(|b| e.val.map50_95 > b.map50_95) {
                     r.best = Some(BestEpoch { epoch: e.epoch, map50_95: e.val.map50_95 });
                 }
-                if r.cloud.is_none() {
+                if r.cloud.is_none() || r.config.device == "hybrid" {
                     line = Some(epoch_line(e, r.epochs));
                 }
                 self.alive(&mut st, true);

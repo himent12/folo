@@ -142,7 +142,7 @@ impl Store for RealStore {
         );
         estimate.cli = command.ok().map(|cmd| cmd.cli);
         if let Some(c) = config.compute.filter(|c| c.swarm_size > 1) {
-            return Ok(cloud::swarm_estimate(estimate, c.swarm_size));
+            return Ok(cloud::swarm_estimate(estimate, c.swarm_size, config.device == "hybrid"));
         }
         Ok(match cloud {
             Some((offer, max_hours)) => cloud::cloud_estimate(estimate, &offer, max_hours),

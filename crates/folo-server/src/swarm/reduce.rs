@@ -24,6 +24,7 @@ pub(super) fn decode(bytes: &[u8]) -> impl Iterator<Item = f32> + '_ {
 fn parallel<T: Send>(
     group: &Group,
     stop: &AtomicBool,
+    grace: Duration,
     call: impl Fn(&Client) -> folo_client::Result<Option<T>> + Sync,
 ) -> Result<Vec<T>> {
     let cancelled = AtomicBool::new(false);
@@ -33,7 +34,7 @@ fn parallel<T: Send>(
         let run = |(i, client): (usize, &Client)| {
             // A healthy "not ready" reply starts a new grace window. Time spent inside
             // the first stalled request counts against the same budget as its retries.
-            let mut deadline = collective_deadline.min(Instant::now() + TRANSIENT_GRACE);
+            let mut deadline = collective_deadline.min(Instant::now() + grace);
             let mut delay = POLL;
             loop {
                 if stop.load(Ordering::Relaxed) || cancelled.load(Ordering::Relaxed) {
@@ -46,7 +47,7 @@ fn parallel<T: Send>(
                 match call(&client.until(deadline)) {
                     Ok(Some(result)) => return Ok(Some(result)),
                     Ok(None) => {
-                        deadline = collective_deadline.min(Instant::now() + TRANSIENT_GRACE);
+                        deadline = collective_deadline.min(Instant::now() + grace);
                         delay = POLL;
                     }
                     Err(e) if e.is_transient() => {
@@ -83,7 +84,7 @@ fn parallel<T: Send>(
 }
 
 fn broadcast(group: &Group, path: &str, bytes: &[u8], stop: &AtomicBool) -> Result<()> {
-    parallel(group, stop, |c| Ok(c.put::<bool>(path, bytes)?.then_some(())))?;
+    parallel(group, stop, TRANSIENT_GRACE, |c| Ok(c.put::<bool>(path, bytes)?.then_some(())))?;
     Ok(())
 }
 
@@ -93,7 +94,10 @@ pub(super) fn average(group: &Group, block: Block, values: &mut [f32], stop: &At
         block.epoch, block.batch, block.part, block.layout, block.images
     );
     let len = values.len() * 4;
-    let inputs = parallel(group, stop, |c| {
+    // A tunnel can deliver an 8 MiB response at ~1 Mbit/s. Allow time for
+    // the payload as well as retries, still bounded by both absolute deadlines.
+    let grace = TRANSIENT_GRACE + Duration::from_secs(len as u64 / 96_000);
+    let inputs = parallel(group, stop, grace, |c| {
         let (_, bytes) = c.get_bytes_limited(&path, len as u64)?;
         Ok((!bytes.is_empty()).then_some(bytes))
     })?;
@@ -131,7 +135,7 @@ fn reduce(block: Block, values: &mut [f32], inputs: Vec<Vec<u8>>) -> Result<()> 
 
 pub(super) fn peer_scalers(group: &Group, epoch: u32, stop: &AtomicBool) -> Result<Vec<folo_nn::GradScaler>> {
     let path = format!("/swarm/boundary/{epoch}");
-    let inputs = parallel(group, stop, |c| {
+    let inputs = parallel(group, stop, TRANSIENT_GRACE, |c| {
         let (_, bytes) = c.get_bytes_limited(&path, 4096)?;
         Ok((!bytes.is_empty()).then_some(bytes))
     })?;

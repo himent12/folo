@@ -488,7 +488,7 @@ pub const ARG_REQUIRES: &[(&str, &str, &[&str])] = cmd_table! {
     },
     "folo bench create" => { ["images", "classes", "imgsz", "vary_aspect"]: &["generated"] },
     "folo bench compare" => { ["min_delta"]: &["fail_on_regression"] },
-    "folo train" => { ["offer", "max_hours", "disk_gb", "swarm_size", "max_preempt_retries"]: &["cloud"] },
+    "folo train" => { ["offer", "max_hours", "disk_gb", "swarm_size", "hybrid", "max_preempt_retries"]: &["cloud"] },
     "folo world import" => { ["chunk_overlap"]: &["episode_len"] },
     "folo world eval" => { ["split"]: &["data"] },
     "folo world rollout" => { ["split", "episode"]: &["data"], ["policy"]: &["env"] },

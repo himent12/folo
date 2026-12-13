@@ -423,6 +423,9 @@ pub struct TrainArgs {
     /// Requires a positive balance. --batch is per GPU.
     #[arg(long, value_name = "N", requires = "cloud", default_value_t = 1)]
     pub swarm_size: u32,
+    /// Train one shard on GPU 0 here and one on a single paid Colab GPU. Requires a fast connection.
+    #[arg(long, requires = "cloud")]
+    pub hybrid: bool,
     /// With --cloud: GPU offer id (`folo cloud offers CONNECTION_ID`) [default: cheapest available offer].
     #[arg(long, value_name = "OFFER_ID", requires = "cloud", value_parser = NonEmptyStringValueParser::new())]
     pub offer: Option<String>,

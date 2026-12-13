@@ -484,8 +484,7 @@ CLI's exit code; a test keeps the sources in line with it). Messages that wrap a
   "disk_gb"?, "swarm_size"? }` the run trains on that cloud connection instead of this machine. It is checked like any run plus:
   `connection_not_found`, `offer_not_found`, `400 invalid_config` (`max_hours` outside `0.25..=720`, `disk_gb`
   outside `10..=4096`), `422 cloud_auth_failed` / `502 cloud_unavailable` (the offer could not be read). `device`
-  must be `auto` (the worker picks its GPU; anything else is `400 invalid_config`), and `amp` is checked on the
-  worker, not here. The run does not enter the training queue (`queue_position` stays `null`); `Run.cloud` and
+  must be `auto` (the worker picks its GPU) or `hybrid` for the two-GPU configuration below. Each GPU checks `amp`. The run does not enter the training queue (`queue_position` stays `null`); `Run.cloud` and
   the `cloud` event say where it is. Resuming one (`resume_run_id`) launches a new instance and continues from the
   checkpoint copied to this machine, with a new `Run.cloud` (its `cost_usd` is the new instance's); `compute` may
   change like `device`, and `"compute": null` resumes it here, as a run of this machine from then on (in the
@@ -496,7 +495,10 @@ CLI's exit code; a test keeps the sources in line with it). Messages that wrap a
   Values above 1 require a Google Colab detector run, a fixed per-GPU batch, at least one training image per GPU,
   paid units and sufficient account capacity. For example, submit
   `{"dataset_id":"ds_example","batch":16,"compute":{"connection_id":"cc_example","offer_id":"L4","swarm_size":2,"max_hours":2}}`.
-  All instances share the run ID and deadline. `Run.cloud.instance_id` names the leader. Filter
+  Set `"device":"hybrid"` at the top level with `compute.swarm_size: 2` to use GPU 0 on the server as the
+  leader and rent just one Colab GPU. The server must stay online to train and write checkpoints.
+  All instances share the run ID and deadline. `Run.cloud.instance_id` names the leader in an all-cloud
+  swarm or the sole rented worker in hybrid mode. Filter
   `GET /api/cloud/instances` by `run_id` on the client to find the others. Run creation and estimation reject
   invalid targets with `400 invalid_config`. Provider refusals after creation surface on the run. A continuation
   keeps the saved width, so `compute: null` is only possible at width 1. Estimates use a single GPU as a reference.

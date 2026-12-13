@@ -23,6 +23,12 @@ struct Supervision {
     suspect: Option<String>,
 }
 
+impl Supervision {
+    fn new(interval: Duration) -> Self {
+        Self { next: Instant::now() + interval, pending: None, missed: 0, suspect: None }
+    }
+}
+
 impl Release {
     /// A failed launch or panic can happen before the coordinator has learned all the
     /// instance IDs. Include every live record for the run, also after a process restart.
@@ -55,6 +61,10 @@ impl Release {
 }
 
 impl Exec {
+    pub(super) fn hybrid(&self) -> bool {
+        self.entry.run().config.device == "hybrid"
+    }
+
     pub(super) fn swarm_size(&self) -> usize {
         self.entry.run().config.compute.map_or(1, |c| c.swarm_size as usize)
     }
@@ -100,6 +110,11 @@ impl Exec {
         let mut monitor = self.follower();
         monitor.private.instance_id.clone_from(&self.private.instance_id);
         monitor.private.swarm_instances.clone_from(&self.private.swarm_instances);
+        // The sole rental in a hybrid run must be probed as a follower.
+        if self.hybrid() {
+            monitor.private.swarm_instances.extend(monitor.private.instance_id.take());
+        }
+        monitor.private.preemptions = self.private.preemptions;
         monitor
     }
 
@@ -111,12 +126,7 @@ impl Exec {
         reason: &OnceLock<Halt>,
     ) {
         let t = &self.core.tuning;
-        let mut watch = Supervision {
-            next: Instant::now() + t.swarm_check_every,
-            pending: None,
-            missed: 0,
-            suspect: None,
-        };
+        let mut watch = Supervision::new(t.swarm_check_every);
         let tick = t.poll.min(Duration::from_millis(250));
         while let Err(RecvTimeoutError::Timeout) = done.recv_timeout(tick) {
             if self.core.halt.is_on()
@@ -274,7 +284,25 @@ impl Exec {
         self.interrupted()?;
         self.check_balance()?;
         self.ensure_deadline()?;
-        self.info(format!("starting {size} paid Colab GPU runtimes for one model, {images} training images per epoch, {} total wall time", self.hours()));
+        let devices = if self.hybrid() {
+            if size != 2 {
+                return Err(failed("invalid_config", "hybrid training requires two workers"));
+            }
+            if self.core.tuning.require_gpu {
+                let gpu =
+                    crate::engine::resolve("gpu:0").map_err(|e| failed(&e.body.code, e.body.message))?;
+                if self.entry.run().config.amp {
+                    folo_vision::train::amp_available(gpu).map_err(|e| failed(e.code(), e.summary()))?;
+                }
+            }
+            "one local GPU and one paid Colab GPU".to_string()
+        } else {
+            format!("{size} paid Colab GPU runtimes")
+        };
+        self.info(format!(
+            "starting {devices} for one model, {images} training images per epoch, {} total wall time",
+            self.hours()
+        ));
         self.launch_error = Some(Arc::new(OnceLock::new()));
         // Keep watching through the last balance check and the launch of every
         // trainer. A slow provider call must not keep the group alive on shutdown.
@@ -298,7 +326,8 @@ impl Exec {
                 other => other,
             });
         }
-        self.train(&started?)
+        let client = started?;
+        if self.hybrid() { self.train_hybrid(images) } else { self.train(&client) }
     }
 
     fn launch_group(
@@ -308,9 +337,13 @@ impl Exec {
         size: usize,
         images: usize,
     ) -> Result<Client, Halt> {
+        // In hybrid mode the primary rental is rank 1. Only the controller
+        // needs the peer's endpoint, so it never exposes a local listener.
+        let hybrid = self.hybrid();
+        let rentals = if hybrid { 1 } else { size };
         let ((client, synced), others) = thread::scope(|scope| {
             let dataset = &ds;
-            let followers: Vec<_> = (1..size)
+            let followers: Vec<_> = (1..rentals)
                 .map(|_| {
                     let mut worker = self.follower();
                     scope.spawn(move || {
@@ -330,8 +363,7 @@ impl Exec {
         self.interrupted()?;
         self.check_balance()?;
         self.interrupted()?;
-        let remaining = self.ensure_deadline()?.as_secs_f64().ceil() as u64;
-        let budget_s = remaining.clamp(1, folo_api::MAX_MAX_HOURS as u64 * 3600);
+        let budget_s = self.swarm_budget()?;
         let run = self.entry.run();
         let name = worker_run_name(&run.name, &run.id);
         let mut peers = Vec::with_capacity(others.len());
@@ -347,16 +379,100 @@ impl Exec {
                 &Assignment { name: name.clone(), rank: i + 1, size, images, budget_s, peers: vec![] },
             )?;
         }
-        self.configure(&client, &Assignment { name, rank: 0, size, images, budget_s, peers })?;
+        self.configure(
+            &client,
+            &Assignment { name, rank: usize::from(hybrid), size, images, budget_s, peers },
+        )?;
         self.save();
         for (mut worker, peer, input) in others {
             worker.start_worker_run(&peer, input)?;
         }
-        self.info(format!(
-            "all {size} GPUs ready. Each trains a distinct shard, GPU 1 validates and checkpoints"
-        ));
+        if !hybrid {
+            self.info(format!(
+                "all {size} GPUs ready. Each trains a distinct shard, GPU 1 validates and checkpoints"
+            ));
+        }
         self.start_worker_run(&client, synced)?;
         Ok(client)
+    }
+
+    fn swarm_budget(&mut self) -> Result<u64, Halt> {
+        let remaining = self.ensure_deadline()?.as_secs_f64().ceil() as u64;
+        Ok(remaining.clamp(1, folo_api::MAX_MAX_HOURS as u64 * 3600))
+    }
+
+    fn train_hybrid(&mut self, images: usize) -> Result<Outcome, Halt> {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let worker = Arc::new(crate::SwarmWorker::new(!self.core.tuning.require_gpu));
+        let peer = Peer {
+            url: self.private.worker_url.clone().expect("booted"),
+            token: self.private.token.clone().expect("provisioned"),
+        };
+        let run = self.entry.run();
+        worker
+            .configure(Assignment {
+                name: run.config.name,
+                rank: 0,
+                size: 2,
+                images,
+                budget_s: self.swarm_budget()?,
+                peers: vec![peer],
+            })
+            .map_err(|_| failed("cloud_sync_failed", "invalid hybrid worker assignment"))?;
+        let device = if self.core.tuning.require_gpu { "gpu:0" } else { "cpu" };
+        let stop = Arc::new(AtomicBool::new(false));
+        let monitor = self.training_monitor();
+        let (result, halt) = thread::scope(|scope| {
+            let (completion, done) = mpsc::channel::<()>();
+            let flag = stop.clone();
+            let watcher = scope.spawn(move || {
+                let t = &monitor.core.tuning;
+                let mut watch = Supervision::new(t.swarm_check_every);
+                while let Err(RecvTimeoutError::Timeout) =
+                    done.recv_timeout(t.poll.min(Duration::from_millis(100)))
+                {
+                    let reason = monitor
+                        .guard("hybrid training stopped", "during hybrid training")
+                        .err()
+                        .or_else(|| monitor.supervise_swarm(&mut watch));
+                    if let Some(halt) = reason {
+                        flag.store(true, Ordering::Relaxed);
+                        if !matches!(halt, Halt::Preempted(_)) {
+                            for id in &monitor.private.swarm_instances {
+                                let _ = monitor.core.terminate_once(id);
+                            }
+                        }
+                        return Some(halt);
+                    }
+                }
+                None
+            });
+            let result = crate::runs::train::hybrid_trainer(&self.entry, &worker, device, stop)
+                .map_err(|(code, msg)| failed(&code, msg))
+                .and_then(|mut trainer| {
+                    let gpu = trainer.device();
+                    self.entry.update(|r| {
+                        r.device = format!("{} + Colab", crate::engine::describe(gpu));
+                        r.steps_per_epoch = trainer.batches_per_epoch() as u64;
+                        r.resolved = Some(trainer.resolved_train());
+                    });
+                    self.info("both GPUs ready. The local GPU validates and saves checkpoints");
+                    let result = trainer.run();
+                    drop(trainer);
+                    crate::engine::release_gpu_memory(gpu);
+                    result.map(|s| Outcome::plain(s.status)).map_err(|e| failed(e.code(), e.summary()))
+                });
+            drop(completion);
+            (result, watcher.join().expect("hybrid supervisor"))
+        });
+        if let Some(reason) = halt {
+            return Err(reason);
+        }
+        if result.is_err() && self.training_monitor().follower_lost()? {
+            return Err(Halt::Preempted("the Colab follower disappeared".into()));
+        }
+        result
     }
 
     /// Only replace a failed group when Colab confirms a peer disappeared. Configuration
@@ -368,14 +484,16 @@ impl Exec {
         let t = &self.core.tuning;
         let until = Instant::now() + t.lost_grace.min(Duration::from_secs(15));
         let retries = self.entry.max_preempt_retries().unwrap_or(t.max_preemption_retries);
+        let checkpoint_available = if self.hybrid() {
+            self.dir.join("weights/last.folo").is_file()
+        } else {
+            self.private.synced.is_some()
+        };
         // The tunnel can disappear before the provider stops reporting Running. Allow
         // three spaced rechecks only when another attempt could actually resume.
         for attempt in 0..=3 {
             if attempt > 0 {
-                if Instant::now() >= until
-                    || self.private.preemptions >= retries
-                    || self.private.synced.is_none()
-                {
+                if Instant::now() >= until || self.private.preemptions >= retries || !checkpoint_available {
                     break;
                 }
                 self.wait(

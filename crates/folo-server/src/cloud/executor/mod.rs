@@ -371,7 +371,7 @@ impl Exec {
         self.private.recovering_preemption = false;
         let outcome = match result {
             Ok(o) => o,
-            Err(Halt::LetGo) if self.phase_now() >= CloudPhase::Training => {
+            Err(Halt::LetGo) if !self.hybrid() && self.phase_now() >= CloudPhase::Training => {
                 release.keep();
                 self.save();
                 self.info("this server shuts down; the run keeps training on its worker, and the next `folo serve` on this data dir follows it again");

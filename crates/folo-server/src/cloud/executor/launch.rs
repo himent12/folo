@@ -35,6 +35,11 @@ impl Exec {
         if let Some(o) = self.private.outcome.clone() {
             return Ok(o);
         }
+        // The local trainer died with the controller. The only remote run is a
+        // follower, which cannot finish or supply authoritative checkpoints.
+        if self.hybrid() {
+            return Err(Halt::Interrupted(self.phase_now()));
+        }
         if self.private.recovering_preemption && self.private.instance_id.is_none() {
             let check = self.check_stop_or_deadline(
                 "stopped during preemption recovery; synced checkpoint weights/last.folo kept",

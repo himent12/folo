@@ -116,6 +116,51 @@ fn exhausted_balance_after_provisioning_releases_the_group_before_training() {
 }
 
 #[test]
+fn hybrid_swarm_trains_two_shards_with_one_rental_and_local_checkpoints() {
+    let e = Env::new("cloud-hybrid");
+    e.cloud.swarm.store(true, Ordering::SeqCst);
+    let mut cfg = config(&e, 2);
+    cfg.device = "hybrid".into();
+    cfg.epochs = 2;
+    for size in [1, 3] {
+        let mut bad = cfg.clone();
+        bad.compute.as_mut().unwrap().swarm_size = size;
+        assert!(e.store.create_run(bad).unwrap_err().body.message.contains("swarm_size"));
+    }
+    let estimate = e.store.estimate_run(cfg.clone()).unwrap();
+    assert!(estimate.basis.note.contains("One Colab runtime"));
+    assert!(estimate.cli.unwrap().contains("--hybrid"));
+    let run = e.store.create_run(cfg).unwrap();
+    let done = e.finish(&run.id);
+    assert_eq!(done.status, RunStatus::Completed, "{:?}", log_of(&e.store, &run.id));
+    assert_eq!(phase(&done), CloudPhase::Released);
+    assert_eq!(epochs(&e.metrics(&run.id)), [1, 2]);
+    assert!(e.logged(&run.id, "averaged 2 workers"));
+    assert_eq!((e.cloud.live(), e.cloud.calls(Call::Launch)), (0, 1));
+    assert!(e.store.run_cli(&run.id).unwrap().cli.contains("--hybrid"));
+    let file = folo_nn::io::ModelFile::open(e.weights(&run.id).join("last.folo")).unwrap();
+    let checkpoint = file.checkpoint().unwrap();
+    assert_eq!(checkpoint.epoch, 2);
+    assert_eq!(checkpoint.train["swarm_size"], 2);
+    assert!(e.weights(&run.id).join("best.folo").is_file());
+}
+
+#[test]
+fn hybrid_shutdown_releases_the_only_rental_instead_of_detaching() {
+    let e = Env::new("hybrid-shutdown");
+    e.cloud.swarm.store(true, Ordering::SeqCst);
+    let mut cfg = config(&e, 2);
+    cfg.device = "hybrid".into();
+    cfg.epochs = 100;
+    let run = e.store.create_run(cfg).unwrap();
+    e.wait_training(&run.id, 1);
+    e.store.shutdown();
+    let done = e.finish(&run.id);
+    assert_eq!((done.status, phase(&done)), (RunStatus::Stopped, CloudPhase::Released));
+    assert_eq!((e.cloud.live(), e.cloud.calls(Call::Launch)), (0, 1));
+}
+
+#[test]
 fn three_swarm_workers_share_one_epoch_and_one_checkpoint() {
     let e = Env::new("cloud-swarm");
     e.cloud.swarm.store(true, Ordering::SeqCst);

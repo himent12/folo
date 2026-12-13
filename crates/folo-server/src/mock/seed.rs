@@ -277,7 +277,7 @@ impl MockStore {
         .ok()
         .map(|c| c.cli);
         if let Some(c) = config.compute.as_ref().filter(|c| c.swarm_size > 1) {
-            return Ok(crate::cloud::swarm_estimate(estimate, c.swarm_size));
+            return Ok(crate::cloud::swarm_estimate(estimate, c.swarm_size, config.device == "hybrid"));
         }
         Ok(match (offer, &config.compute) {
             (Some(offer), Some(c)) => crate::cloud::cloud_estimate(estimate, &offer, c.max_hours),

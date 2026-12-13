@@ -59,17 +59,18 @@ pub(super) fn execute(
             st.file.arch_override.clone(),
         )
     };
-    let mut trainer = match build(e, &config, &dataset, weights, auto_batch, arch_override, hold, worker) {
-        Ok(t) => t,
-        Err((code, msg)) => {
-            if let Ok(device) = engine::resolve(&config.device) {
-                engine::release_gpu_memory(device);
+    let mut trainer =
+        match build(e, &config, &dataset, weights, auto_batch, arch_override, hold, worker, e.stop.clone()) {
+            Ok(t) => t,
+            Err((code, msg)) => {
+                if let Ok(device) = engine::resolve(&config.device) {
+                    engine::release_gpu_memory(device);
+                }
+                e.log(LogLevel::Error, msg.clone());
+                e.state.lock().unwrap().outcome = Some((RunStatus::Failed, Some(msg), Some(code)));
+                return;
             }
-            e.log(LogLevel::Error, msg.clone());
-            e.state.lock().unwrap().outcome = Some((RunStatus::Failed, Some(msg), Some(code)));
-            return;
-        }
-    };
+        };
     let actual_batch = trainer.config().batch as u32;
     let device = trainer.device();
     {
@@ -112,6 +113,30 @@ pub(super) fn execute(
     engine::release_gpu_memory(device);
 }
 
+/// Local leader of a hybrid run. Its stop flag belongs to this attempt, so
+/// interrupting a lost peer does not latch a user stop across checkpoint retries.
+pub(crate) fn hybrid_trainer(
+    e: &Arc<RunEntry>,
+    worker: &Arc<crate::SwarmWorker>,
+    device: &str,
+    stop: Arc<std::sync::atomic::AtomicBool>,
+) -> std::result::Result<Trainer, (String, String)> {
+    let mut config = e.run().config;
+    config.compute = None;
+    config.device = device.into();
+    build(
+        e,
+        &config,
+        &e.dataset(),
+        e.weights(),
+        e.auto_batch(),
+        e.arch_override(),
+        &Arc::default(),
+        Some(worker),
+        stop,
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build(
     e: &Arc<RunEntry>,
@@ -122,6 +147,7 @@ fn build(
     arch_override: Option<String>,
     hold: &Arc<EpochHold>,
     worker: Option<&Arc<crate::SwarmWorker>>,
+    stop: Arc<std::sync::atomic::AtomicBool>,
 ) -> std::result::Result<Trainer, (String, String)> {
     let device =
         engine::resolve(&config.device).map_err(|err| (err.body.code.to_string(), err.body.message))?;
@@ -146,7 +172,7 @@ fn build(
         run_dir: Some(e.dir.clone()),
         events: Some(Box::new(move |ev: &RunEvent| sink.on_event(ev))),
         after_epoch: Some(Box::new(HoldHook(hold))),
-        stop: e.stop.clone(),
+        stop,
         weights,
         ..TrainOptions::default()
     };
