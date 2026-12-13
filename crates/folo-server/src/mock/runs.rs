@@ -44,18 +44,18 @@ pub(super) struct Snap {
 
 #[derive(Debug)]
 pub(super) struct LiveClock {
-    origin: Instant,
+    pub(super) origin: Instant,
     origin_wall: f64,
     pub(super) epoch_s: f64,
     queue_s: f64,
     hold_s: f64,
     looping: bool,
-    stop_at: Option<f64>,
+    pub(super) stop_at: Option<f64>,
     cycle: u64,
     min_start: f64,
     queue: Option<(Vec<Instant>, Vec<Instant>)>,
     tail_s: f64,
-    lost_at: Option<f64>,
+    pub(super) lost_at: Option<f64>,
 }
 
 impl LiveClock {
@@ -81,19 +81,6 @@ impl LiveClock {
     pub(super) fn with_tail(mut self, tail_s: f64) -> Self {
         self.tail_s = tail_s;
         self
-    }
-
-    #[cfg(test)]
-    pub(super) fn origin(&self) -> Instant {
-        self.origin
-    }
-    #[cfg(test)]
-    pub(super) fn set_stop_at(&mut self, v: Option<f64>) {
-        self.stop_at = v;
-    }
-    #[cfg(test)]
-    pub(super) fn set_lost_at(&mut self, v: Option<f64>) {
-        self.lost_at = v;
     }
 
     fn ends_at(&self, curve: &Curve) -> Instant {
@@ -378,10 +365,6 @@ impl SimRun {
         r2(self.epoch_s() * (1.0 + 0.02 * noise(&[self.curve.seed, e as u64, 50]) as f64))
     }
 
-    fn eta_at(&self, step: u64) -> f64 {
-        (self.curve.total_steps().saturating_sub(step) as f64 / self.spe as f64 * self.epoch_s()).round()
-    }
-
     pub(super) fn epochs_done(&self, snap: &Snap) -> u32 {
         (snap.step / self.spe) as u32
     }
@@ -464,9 +447,10 @@ impl SimRun {
     }
 
     pub(super) fn metrics(&self) -> RunMetrics {
-        let snap = self.snap();
+        let (snap, es) = (self.snap(), self.epoch_s());
+        let eta = |s| (self.curve.total_steps().saturating_sub(s) as f64 / self.spe as f64 * es).round();
         RunMetrics {
-            steps: (1..=snap.step).map(|s| self.curve.step(s, self.eta_at(s))).collect(),
+            steps: (1..=snap.step).map(|s| self.curve.step(s, eta(s))).collect(),
             epochs: (1..=self.epochs_done(&snap))
                 .map(|e| self.curve.epoch(e, self.epoch_duration(e)))
                 .collect(),
@@ -538,11 +522,9 @@ impl SimRun {
         }
     }
 
-    pub(super) fn subscribers(&self) -> usize {
-        self.hub.lock().unwrap().receiver_count()
-    }
-    pub(super) fn ticking(&self) -> bool {
-        self.hub.lock().unwrap().ticking
+    pub(super) fn hub_state(&self) -> (usize, bool) {
+        let hub = self.hub.lock().unwrap();
+        (hub.receiver_count(), hub.ticking)
     }
 
     fn log((level, message): (LogLevel, String)) -> RunEvent {
@@ -551,18 +533,16 @@ impl SimRun {
 
     fn msg_start(&self) -> (LogLevel, String) {
         let c = &self.config;
-        (
-            LogLevel::Info,
-            format!(
-                "training {} on {}: {} epochs, batch {}, imgsz {}, {} steps/epoch",
-                c.arch.as_str(),
-                self.device,
-                c.epochs,
-                c.batch,
-                c.imgsz,
-                self.spe
-            ),
-        )
+        let m = format!(
+            "training {} on {}: {} epochs, batch {}, imgsz {}, {} steps/epoch",
+            c.arch.as_str(),
+            self.device,
+            c.epochs,
+            c.batch,
+            c.imgsz,
+            self.spe
+        );
+        (LogLevel::Info, m)
     }
 
     fn msg_stopping() -> (LogLevel, String) {

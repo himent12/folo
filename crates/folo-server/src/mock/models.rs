@@ -86,7 +86,7 @@ pub(super) fn fake_detections(
         if b.y2 < b.y1 {
             std::mem::swap(&mut b.y1, &mut b.y2);
         }
-        b.score = (b.score * 1000.0).round() / 1000.0;
+        b.score = r3(b.score);
         for v in [&mut b.x1, &mut b.y1, &mut b.x2, &mut b.y2] {
             *v = (*v * 10.0).round() / 10.0;
         }
@@ -200,17 +200,14 @@ impl EvalBasis {
             let tp = confusion[j][j];
             let budget = ((tp as f32 / m.precision.clamp(0.05, 1.0)).round() as u32).saturating_sub(tp);
             let from_others: u32 = (0..n).filter(|&c| c != j).map(|c| confusion[c][j]).sum();
-            if from_others > budget {
-                let mut excess = from_others - budget;
-                for c in (0..n).filter(|&c| c != j) {
-                    let take = confusion[c][j].min(excess);
-                    confusion[c][j] -= take;
-                    confusion[c][n] += take;
-                    excess -= take;
-                }
+            let mut excess = from_others.saturating_sub(budget);
+            for c in (0..n).filter(|&c| c != j) {
+                let take = confusion[c][j].min(excess);
+                confusion[c][j] -= take;
+                confusion[c][n] += take;
+                excess -= take;
             }
-            let from_others: u32 = (0..n).filter(|&c| c != j).map(|c| confusion[c][j]).sum();
-            confusion[n][j] = budget - from_others;
+            confusion[n][j] = budget.saturating_sub(from_others);
         }
         for (c, m) in per_class.iter_mut().enumerate() {
             let (row, col): (u32, u32) = (confusion[c].iter().sum(), (0..=n).map(|r| confusion[r][c]).sum());
@@ -361,8 +358,8 @@ fn mock_diagnostics(report: &ValReport, seed: u64, cfg: ValDiagConfig) -> ValDia
         .map(|i| {
             let h = fnv1a(format!("{seed}:{split}:{i}").as_bytes());
             let (tp, fn_count) = (((h & 3) + 1) as u32, ((h >> 2) % 3) as u32);
-            let (loc, cls, dup, bg) =
-                (((h >> 5) % 2) as u32, ((h >> 7) % 2) as u32, ((h >> 9) % 2) as u32, ((h >> 11) % 2) as u32);
+            let bit = |s: u32| ((h >> s) & 1) as u32;
+            let (loc, cls, dup, bg) = (bit(5), bit(7), bit(9), bit(11));
             let fp = loc + cls + dup + bg;
             let denom = 2 * tp + fp + fn_count;
             let f1 = if denom == 0 { 1.0 } else { (2.0 * tp as f32) / denom as f32 };
@@ -499,15 +496,14 @@ impl MockWeights {
 
 impl MockStore {
     pub(super) fn all_models_with_arch(&self) -> Vec<(Model, String)> {
-        let mut out: Vec<(Model, String)> = self
+        let mut out: Vec<_> = self
             .models
             .read()
             .unwrap()
             .iter()
             .map(|m| (m.model.clone(), m.model.arch.as_str().to_string()))
             .collect();
-        let user_runs: Vec<_> = self.runs.read().unwrap().iter().filter(|r| r.0.user).cloned().collect();
-        for (run, ds) in user_runs {
+        for (run, ds) in self.user_runs() {
             let snap = run.snap();
             if let Some(id) = run.current_model(&snap) {
                 out.push(run.build_model(
@@ -530,12 +526,12 @@ impl MockStore {
     }
 
     pub(super) fn model_eval_impl(&self, id: &str) -> Result<ModelEval> {
-        let static_basis =
-            self.models.read().unwrap().iter().find(|m| m.model.id == id).map(|m| m.basis.clone());
-        if let Some(basis) = static_basis {
+        if let Some(basis) =
+            self.models.read().unwrap().iter().find(|m| m.model.id == id).map(|m| m.basis.clone())
+        {
             return Ok(basis.eval());
         }
-        let user_runs: Vec<_> = self.runs.read().unwrap().iter().filter(|r| r.0.user).cloned().collect();
+        let user_runs = self.user_runs();
         let (run, ds) = user_runs
             .iter()
             .find(|(r, _)| r.current_model(&r.snap()).as_deref() == Some(id))

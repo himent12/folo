@@ -261,14 +261,10 @@ fn parse_box(b: &Value, classes: &[String], size: ImageSize, scored: bool) -> Op
         },
         Value::Object(map) => {
             let coords = map.get("box")?.as_array().filter(|a| a.len() == 4)?;
-            let confidence = if scored {
-                match (map.get("confidence"), map.get("score")) {
-                    (Some(Value::Null) | None, Some(s)) if !s.is_null() => Some(parse_confidence(s)?),
-                    (Some(c), _) if !c.is_null() => Some(parse_confidence(c)?),
-                    _ => None,
-                }
-            } else {
-                None
+            let conf = [map.get("confidence"), map.get("score")].into_iter().flatten().find(|v| !v.is_null());
+            let confidence = match conf {
+                Some(v) if scored => Some(parse_confidence(v)?),
+                _ => None,
             };
             (map.get("label")?, coords.as_slice(), confidence)
         }
@@ -334,15 +330,13 @@ mod tests {
 
     #[test]
     fn prompt_schemas_replies_and_scored_confidences() {
-        let (c, t10, t100) = (cls(), th(10, 10), th(100, 100));
-        let u1 = user_prompt(&c, "  only parked cars \n", "", &[(1024, 768), (768, 1024)]);
+        let (c, t10, t100, s640) = (cls(), th(10, 10), th(100, 100), sz((640, 480), (640, 480)));
         assert_eq!(
-            u1,
+            user_prompt(&c, "  only parked cars \n", "", &[(1024, 768), (768, 1024)]),
             "Classes: car, Traffic Light\nInstructions: only parked cars\n2 images follow, in order: image 1 (1024 x 768 pixels), image 2 (768 x 1024 pixels)."
         );
-        let u2 = user_prompt(&c, "", "the boxes were too loose", &[(640, 480)]);
         assert_eq!(
-            u2,
+            user_prompt(&c, "", "the boxes were too loose", &[(640, 480)]),
             "Classes: car, Traffic Light\nFor this request: the boxes were too loose\nOne image follows: image 1, 640 x 480 pixels."
         );
         assert!(
@@ -364,7 +358,7 @@ mod tests {
             check_strict(&s);
         }
 
-        let s1 = [sz((1000, 500), (4000, 2000)), sz((640, 480), (640, 480))];
+        let s1 = [sz((1000, 500), (4000, 2000)), s640];
         let out = parse_reply(r#"{"images":[{"image":1,"boxes":[["car",100,200,500,400],["traffic light",900,0,1100,250]]},{"image":2,"boxes":[["car",10,20,30,40]]}]}"#, &c, &s1).unwrap();
         let (a, b) = (out[0].as_ref().unwrap(), out[1].as_ref().unwrap());
         assert_eq!(
@@ -392,7 +386,6 @@ mod tests {
         );
         assert_eq!((l.boxes.len(), l.dropped), (1, 5));
 
-        let s640 = sz((640, 480), (640, 480));
         let mut it = parse_reply(
             r#"{"images":[{"image":1,"boxes":[["car",700,700,900,900]]},{"image":2,"boxes":[]}]}"#,
             &c,
@@ -425,10 +418,12 @@ mod tests {
         let out = parse_reply(r#"{"images":[{"index":2,"boxes":[{"label":"car","box":[0,0,500,500]}]},{"image":2,"boxes":[]},{"image":0,"boxes":[]},{"image":9,"boxes":[]}]}"#, &c, &[t10; 2]).unwrap();
         assert_eq!((&out[0], out[1].as_ref().unwrap().boxes.len()), (&None, 1));
         let ok1 = vec![Some(Labels::default())];
-        assert_eq!(
-            parse_reply("Here you go:\n```json\n{\"images\":[{\"image\":1}]}\n```", &c, &[t10]).unwrap(),
-            ok1
-        );
+        for s in [
+            "Here you go:\n```json\n{\"images\":[{\"image\":1}]}\n```",
+            "Using {x1, y1, x2, y2} boxes: {\"images\":[{\"image\":1,\"boxes\":[]}]}",
+        ] {
+            assert_eq!(parse_reply(s, &c, &[t10]).unwrap(), ok1);
+        }
         assert_eq!(
             parse_reply("I cannot see images.", &c, &[t10]).unwrap_err(),
             "the reply has no JSON object"
@@ -438,22 +433,14 @@ mod tests {
                 .unwrap_err()
                 .starts_with("the reply is not the JSON asked for: ")
         );
+        assert!(parse_reply(&"{".repeat(10_000), &c, &[t10]).is_err());
+
         let multi = "{\"images\":[{\"image\":1,\"boxes\":[]}]}\n\n{\"images\":[{\"image\":2,\"boxes\":[{\"label\":\"car\",\"box\":[0,0,500,500]}]}]}\nNote: {image 3} had nothing to label.";
         let out = parse_reply(multi, &c, &[t10; 3]).unwrap();
         assert_eq!(
             (&out[0], out[1].as_ref().unwrap().boxes.len(), &out[2]),
             (&Some(Labels::default()), 1, &None)
         );
-        assert_eq!(
-            parse_reply(
-                "Using {x1, y1, x2, y2} boxes: {\"images\":[{\"image\":1,\"boxes\":[]}]}",
-                &c,
-                &[t10]
-            )
-            .unwrap(),
-            ok1
-        );
-        assert!(parse_reply(&"{".repeat(10_000), &c, &[t10]).is_err());
 
         let mal = r#"{"images":[{"image":1,"boxes":[{"label":"car","box":[0,null,500,500]},{"label":"car"},{"label":7,"box":[0,0,500,500]},{"label":"car","box":"0,0,500,500"},"car at 0,0",{"label":"car","box":[0,0,500]},{"label":"car","box":[0,0,500,500]}]},{"image":"2","boxes":[]},{"image":3,"boxes":"none"},{"image":4},7]}"#;
         let out = parse_reply(mal, &c, &[t10; 4]).unwrap();

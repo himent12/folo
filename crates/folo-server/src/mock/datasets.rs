@@ -389,7 +389,9 @@ impl ProcDataset {
     }
 
     fn issues(&self) -> Vec<DatasetIssue> {
-        let issue = |kind: &str, severity, file: String, line: Option<u32>, message: String| {
+        use IssueSeverity::{Error as Err, Info, Warning as Warn};
+        let mut out = Vec::new();
+        let mut add = |kind: &str, severity, file: String, line: Option<u32>, message: String| {
             let fix = match (kind, line) {
                 ("empty_image", _) => None,
                 ("clipped_box", Some(l)) => Some(format!("clip the box on line {l} to the image")),
@@ -399,69 +401,50 @@ impl ProcDataset {
                     None => "remove the image and its label file".into(),
                 }),
             };
-            DatasetIssue { kind: kind.into(), severity, file, line, message, fix }
+            out.push(DatasetIssue { kind: kind.into(), severity, file, line, message, fix });
         };
-        let (mut out, n, nc) = (Vec::new(), self.labels.len() as u64, self.meta.classes.len());
+        let (n, nc, skip) =
+            (self.labels.len() as u64, self.meta.classes.len(), "(the loader skips this image)");
         for k in 0..self.stats.broken_labels {
             let (kind, msg) = match k % 3 {
                 0 => (
                     "broken_label",
-                    "expected 5 values (class cx cy w h) or a polygon, got 4 (the loader skips this image)"
-                        .into(),
+                    format!("expected 5 values (class cx cy w h) or a polygon, got 4 {skip}"),
                 ),
                 1 => (
                     "class_overflow",
-                    format!(
-                        "class id {} out of range for {nc} classes (the loader skips this image)",
-                        nc + k as usize
-                    ),
+                    format!("class id {} out of range for {nc} classes {skip}", nc + k as usize),
                 ),
                 _ => (
                     "out_of_range_box",
-                    "coordinates out of [0, 1]: labels must be normalised (the loader skips this image)"
-                        .into(),
+                    format!("coordinates out of [0, 1]: labels must be normalised {skip}"),
                 ),
             };
-            out.push(issue(
-                kind,
-                IssueSeverity::Error,
-                format!("labels/train/{:06}.txt", n + k),
-                Some(1 + (k % 4) as u32),
-                msg,
-            ));
+            let f = format!("labels/train/{:06}.txt", n + k);
+            add(kind, Err, f, Some(1 + (k % 4) as u32), msg);
         }
         for i in 0..n {
             let (split, labels) = (self.split_of(i).as_str(), &self.labels[i as usize]);
             if labels.is_empty() {
-                out.push(issue(
-                    "empty_image",
-                    IssueSeverity::Info,
-                    format!("images/{split}/{i:06}.jpg"),
-                    None,
-                    "no label file (background image)".into(),
-                ));
+                let f = format!("images/{split}/{i:06}.jpg");
+                add("empty_image", Info, f, None, "no label file (background image)".into());
                 continue;
             }
             let h = mix64(self.seed ^ 0x155e ^ i);
             if h.is_multiple_of(97) {
-                let line = 1 + (h >> 8) % labels.len() as u64;
-                out.push(issue(
+                let (f, line) = (format!("labels/{split}/{i:06}.txt"), 1 + (h >> 8) % labels.len() as u64);
+                add(
                     "clipped_box",
-                    IssueSeverity::Warning,
-                    format!("labels/{split}/{i:06}.txt"),
+                    Warn,
+                    f,
                     Some(line as u32),
                     "box extends slightly past the image edge".into(),
-                ));
+                );
             }
             if h % 389 == 1 && i > 0 {
-                let j = (h >> 16) % i;
-                out.push(issue(
-                    "duplicate_image",
-                    IssueSeverity::Warning,
-                    format!("images/{split}/{i:06}.jpg"),
-                    None,
-                    format!("same bytes as images/{}/{j:06}.jpg", self.split_of(j).as_str()),
-                ));
+                let (j, f) = ((h >> 16) % i, format!("images/{split}/{i:06}.jpg"));
+                let msg = format!("same bytes as images/{}/{j:06}.jpg", self.split_of(j).as_str());
+                add("duplicate_image", Warn, f, None, msg);
             }
         }
         out

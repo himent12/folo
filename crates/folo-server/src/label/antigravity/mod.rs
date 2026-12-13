@@ -240,31 +240,27 @@ fn looks_like_model_slug(s: &str, tabular: bool, label: &str) -> bool {
     {
         return false;
     }
+    const LOG_LEVELS: [&str; 8] = ["WARNING", "WARN", "ERROR", "ERR", "INFO", "DEBUG", "TRACE", "FATAL"];
+    const STOP_SLUGS: [&str; 10] = [
+        "sign-in",
+        "log-in",
+        "opt-in",
+        "re-run",
+        "rate-limit",
+        "not-found",
+        "non-zero",
+        "no-auth",
+        "pre-release",
+        "model-id",
+    ];
     let has_digit = b.iter().any(u8::is_ascii_digit);
-    if (!has_digit && !b.iter().any(|c| matches!(c, b'-' | b'_' | b'/')))
-        || (!has_digit && (!tabular || label.is_empty()))
+    if (!has_digit && (!b.iter().any(|c| matches!(c, b'-' | b'_' | b'/')) || !tabular || label.is_empty()))
+        || label
+            .split_whitespace()
+            .next()
+            .is_some_and(|w| LOG_LEVELS.contains(&w.to_ascii_uppercase().trim_end_matches(':')))
     {
         return false;
     }
-    if label.split_whitespace().next().is_some_and(|w| {
-        matches!(
-            w.to_ascii_uppercase().trim_end_matches(':'),
-            "WARNING" | "WARN" | "ERROR" | "ERR" | "INFO" | "DEBUG" | "TRACE" | "FATAL"
-        )
-    }) {
-        return false;
-    }
-    !matches!(
-        s.to_ascii_lowercase().as_str(),
-        "sign-in"
-            | "log-in"
-            | "opt-in"
-            | "re-run"
-            | "rate-limit"
-            | "not-found"
-            | "non-zero"
-            | "no-auth"
-            | "pre-release"
-            | "model-id"
-    )
+    !STOP_SLUGS.contains(&s.to_ascii_lowercase().as_str())
 }

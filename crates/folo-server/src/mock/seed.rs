@@ -100,9 +100,9 @@ impl MockStore {
         use End::{Completed, Failed, Stopped};
         use Theme::{Fasteners, Shapes, Traffic};
 
-        let ds = |id, name, theme, classes: &[&str], (w, h), (tr, va, te), seed, day, broken| {
-            let classes = classes.iter().map(|s| (*s).to_string()).collect();
-            let splits = Splits { train: tr, val: va, test: te };
+        let ds = |id, name, theme, cls: &[&str], (w, h), (tr, va, te), seed, day, broken| {
+            let (classes, splits) =
+                (cls.iter().map(|s| (*s).to_string()).collect(), Splits { train: tr, val: va, test: te });
             Arc::new(DatasetEntry::Proc(ProcDataset::new(
                 id,
                 name,
@@ -116,40 +116,15 @@ impl MockStore {
                 broken,
             )))
         };
+        let (c1, c2, c3) = (
+            &["circle", "square", "triangle"][..],
+            &["car", "truck", "bus", "person", "bicycle"][..],
+            &["bolt", "nut"][..],
+        );
         let datasets = vec![
-            ds(
-                "ds_5a1e",
-                "shapes-1k",
-                Shapes,
-                &["circle", "square", "triangle"],
-                (640, 640),
-                (800, 200, 0),
-                1,
-                "12T09:14",
-                0,
-            ),
-            ds(
-                "ds_7c2f",
-                "traffic-cams",
-                Traffic,
-                &["car", "truck", "bus", "person", "bicycle"],
-                (1280, 720),
-                (1900, 400, 100),
-                2,
-                "19T14:02",
-                3,
-            ),
-            ds(
-                "ds_3b9d",
-                "fasteners",
-                Fasteners,
-                &["bolt", "nut"],
-                (1920, 1080),
-                (700, 160, 0),
-                3,
-                "27T20:41",
-                0,
-            ),
+            ds("ds_5a1e", "shapes-1k", Shapes, c1, (640, 640), (800, 200, 0), 1, "12T09:14", 0),
+            ds("ds_7c2f", "traffic-cams", Traffic, c2, (1280, 720), (1900, 400, 100), 2, "19T14:02", 3),
+            ds("ds_3b9d", "fasteners", Fasteners, c3, (1920, 1080), (700, 160, 0), 3, "27T20:41", 0),
         ];
 
         let oom = "gpu:0 out of memory: tried to allocate 2.25 GiB (15.21 GiB of 15.99 GiB in use); \

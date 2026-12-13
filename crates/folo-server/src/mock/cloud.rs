@@ -55,8 +55,25 @@ impl MockCloud {
     }
 }
 
-pub fn off() -> Error {
-    Error::not_implemented("cloud compute").hint(format!("the mock serves it unless {ENV_MOCK_CLOUD}=off"))
+fn mk_offer(
+    id: &str,
+    gpu: &str,
+    vram_gib: u64,
+    price_per_hour: Option<f64>,
+    region: Option<&str>,
+    detail: Option<&str>,
+    availability: CloudAvailability,
+) -> CloudOffer {
+    CloudOffer {
+        id: id.into(),
+        gpu: gpu.into(),
+        gpu_count: 1,
+        vram_bytes: vram_gib << 30,
+        price_per_hour,
+        region: region.map(Into::into),
+        detail: detail.map(Into::into),
+        availability,
+    }
 }
 
 pub fn offers() -> Vec<CloudOffer> {
@@ -71,60 +88,7 @@ pub fn offers() -> Vec<CloudOffer> {
         ("NVIDIA H100 80GB HBM3@secure", "H100 SXM", 80, 2.99, "Secure Cloud", High),
     ]
     .into_iter()
-    .map(|(id, gpu, vram, price, detail, availability)| CloudOffer {
-        id: id.into(),
-        gpu: gpu.into(),
-        gpu_count: 1,
-        vram_bytes: vram << 30,
-        price_per_hour: Some(price),
-        region: None,
-        detail: Some(detail.into()),
-        availability,
-    })
-    .collect()
-}
-
-pub fn colab_offers() -> Vec<CloudOffer> {
-    [
-        ("T4@SHAPE_STANDARD", "Tesla T4", 16, "Colab Compute Units · Standard RAM"),
-        ("L4@SHAPE_STANDARD", "L4", 24, "Colab Compute Units · Standard RAM"),
-        ("A100@SHAPE_HIGHMEM", "A100", 40, "Colab Compute Units · High-RAM"),
-        ("H100@SHAPE_HIGHMEM", "H100", 80, "Colab Compute Units · High-RAM"),
-    ]
-    .into_iter()
-    .map(|(id, gpu, vram, detail)| CloudOffer {
-        id: id.into(),
-        gpu: gpu.into(),
-        gpu_count: 1,
-        vram_bytes: vram << 30,
-        price_per_hour: None,
-        region: None,
-        detail: Some(detail.into()),
-        availability: CloudAvailability::High,
-    })
-    .collect()
-}
-
-pub fn gcp_offers() -> Vec<CloudOffer> {
-    [
-        ("nvidia-tesla-t4@spot", "Tesla T4", 16, 0.16, "Spot (preemptible) · n1-standard-4"),
-        ("nvidia-l4@spot", "L4", 24, 0.28, "Spot (preemptible) · g2-standard-4"),
-        ("nvidia-tesla-t4@standard", "Tesla T4", 16, 0.54, "Standard · n1-standard-4"),
-        ("nvidia-l4@standard", "L4", 24, 0.71, "Standard · g2-standard-4"),
-        ("nvidia-a100-80gb@spot", "A100 80GB", 80, 1.51, "Spot (preemptible) · a2-ultragpu-1g"),
-        ("nvidia-h100-80gb@spot", "H100 80GB", 80, 3.32, "Spot (preemptible) · a3-highgpu-1g"),
-    ]
-    .into_iter()
-    .map(|(id, gpu, vram, price, detail)| CloudOffer {
-        id: id.into(),
-        gpu: gpu.into(),
-        gpu_count: 1,
-        vram_bytes: vram << 30,
-        price_per_hour: Some(price),
-        region: Some("us-central1-a".into()),
-        detail: Some(detail.into()),
-        availability: CloudAvailability::High,
-    })
+    .map(|(id, g, v, p, d, a)| mk_offer(id, g, v, Some(p), None, Some(d), a))
     .collect()
 }
 
@@ -332,7 +296,8 @@ impl SimCloud {
 impl MockStore {
     pub(super) fn providers(&self) -> Result<Vec<CloudProvider>> {
         if self.cloud == MockCloud::Off {
-            return Err(off());
+            return Err(Error::not_implemented("cloud compute")
+                .hint(format!("the mock serves it unless {ENV_MOCK_CLOUD}=off")));
         }
         Ok(folo_cloud::providers().iter().map(|p| p.info()).collect())
     }
@@ -349,19 +314,29 @@ impl MockStore {
     }
 
     pub(super) fn offers_of(c: &CloudConnection) -> Vec<CloudOffer> {
+        use CloudAvailability::High;
         match c.provider.as_str() {
-            "remote" => vec![CloudOffer {
-                id: "gpu".into(),
-                gpu: "NVIDIA GeForce RTX 3090".into(),
-                gpu_count: 1,
-                vram_bytes: 24 << 30,
-                price_per_hour: None,
-                region: None,
-                detail: None,
-                availability: CloudAvailability::High,
-            }],
-            "colab" => colab_offers(),
-            "gcp" => gcp_offers(),
+            "remote" => vec![mk_offer("gpu", "NVIDIA GeForce RTX 3090", 24, None, None, None, High)],
+            "colab" => [
+                ("T4@SHAPE_STANDARD", "Tesla T4", 16, "Colab Compute Units · Standard RAM"),
+                ("L4@SHAPE_STANDARD", "L4", 24, "Colab Compute Units · Standard RAM"),
+                ("A100@SHAPE_HIGHMEM", "A100", 40, "Colab Compute Units · High-RAM"),
+                ("H100@SHAPE_HIGHMEM", "H100", 80, "Colab Compute Units · High-RAM"),
+            ]
+            .into_iter()
+            .map(|(id, g, v, d)| mk_offer(id, g, v, None, None, Some(d), High))
+            .collect(),
+            "gcp" => [
+                ("nvidia-tesla-t4@spot", "Tesla T4", 16, 0.16, "Spot (preemptible) · n1-standard-4"),
+                ("nvidia-l4@spot", "L4", 24, 0.28, "Spot (preemptible) · g2-standard-4"),
+                ("nvidia-tesla-t4@standard", "Tesla T4", 16, 0.54, "Standard · n1-standard-4"),
+                ("nvidia-l4@standard", "L4", 24, 0.71, "Standard · g2-standard-4"),
+                ("nvidia-a100-80gb@spot", "A100 80GB", 80, 1.51, "Spot (preemptible) · a2-ultragpu-1g"),
+                ("nvidia-h100-80gb@spot", "H100 80GB", 80, 3.32, "Spot (preemptible) · a3-highgpu-1g"),
+            ]
+            .into_iter()
+            .map(|(id, g, v, p, d)| mk_offer(id, g, v, Some(p), Some("us-central1-a"), Some(d), High))
+            .collect(),
             _ => offers(),
         }
     }
@@ -377,8 +352,7 @@ impl MockStore {
     }
 
     pub(super) fn instances(&self) -> Vec<CloudInstance> {
-        let runs: Vec<_> = self.runs.read().unwrap().iter().map(|(r, _)| r.clone()).collect();
-        let mut all: Vec<CloudInstance> = runs.into_iter().filter_map(|r| r.instance()).collect();
+        let mut all: Vec<_> = self.all_runs().into_iter().filter_map(|r| r.instance()).collect();
         all.sort_by(|a, b| {
             (b.status.is_alive(), &b.created, &b.id).cmp(&(a.status.is_alive(), &a.created, &a.id))
         });
@@ -399,7 +373,7 @@ impl MockStore {
     }
 
     pub(super) fn check_cloud_impl(&self, id: &str) -> Result<CloudConnection> {
-        self.connection(id)?;
+        self.providers()?;
         let mut list = self.connections.write().unwrap();
         let c = list.iter_mut().find(|c| c.id == id).ok_or_else(|| crate::cloud::connection_not_found(id))?;
         c.checked = Some(rfc3339(unix_now()));
@@ -408,24 +382,21 @@ impl MockStore {
 
     pub(super) fn disconnect_cloud_impl(&self, id: &str) -> Result<()> {
         self.connection(id)?;
-        let runs: Vec<_> = self
-            .runs
-            .read()
-            .unwrap()
-            .iter()
-            .filter(|(r, _)| r.cloud().is_some_and(|c| c.connection_id == id))
-            .map(|(r, _)| r.clone())
-            .collect();
-        let busy: Vec<String> = runs
+        let busy: Vec<String> = self
+            .all_runs()
             .into_iter()
-            .filter(|r| r.is_active() || r.instance().is_some_and(|i| i.status.is_alive()))
+            .filter(|r| {
+                r.cloud().is_some_and(|c| c.connection_id == id)
+                    && (r.is_active() || r.instance().is_some_and(|i| i.status.is_alive()))
+            })
             .map(|r| r.id.clone())
             .collect();
         if !busy.is_empty() {
-            let msg = format!("connection '{id}' has active run(s) {}", busy.join(", "));
-            return Err(Error::conflict("connection_in_use", msg).hint(
-                "stop its runs and wait until GET /api/cloud/instances shows its instances terminated",
-            ));
+            return Err(Error::conflict(
+                "connection_in_use",
+                format!("connection '{id}' has active run(s) {}", busy.join(", ")),
+            )
+            .hint("stop its runs and wait until GET /api/cloud/instances shows its instances terminated"));
         }
         self.connections.write().unwrap().retain(|c| c.id != id);
         Ok(())
@@ -434,12 +405,9 @@ impl MockStore {
     pub(super) fn terminate_instance_impl(&self, id: &str) -> Result<CloudInstance> {
         self.providers()?;
         let run = self
-            .runs
-            .read()
-            .unwrap()
-            .iter()
-            .find(|(r, _)| r.cloud().is_some_and(|c| c.instance_id == id))
-            .map(|(r, _)| r.clone())
+            .all_runs()
+            .into_iter()
+            .find(|r| r.cloud().is_some_and(|c| c.instance_id == id))
             .ok_or_else(|| crate::cloud::instance_not_found(id))?;
         run.lose();
         Ok(run.instance().expect("a cloud run has its instance"))

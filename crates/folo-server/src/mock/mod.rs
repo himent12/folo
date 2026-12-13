@@ -178,17 +178,23 @@ impl MockStore {
     /// `(subscribers, ticker running)` of a run's event hub. For tests that check streams do not leak.
     #[doc(hidden)]
     pub fn hub_state(&self, id: &str) -> (usize, bool) {
-        let (run, _) = self.run(id).unwrap();
-        (run.subscribers(), run.ticking())
+        self.run(id).unwrap().0.hub_state()
     }
 
     /// Lets `d` pass at once for every live run (test support).
     #[doc(hidden)]
     pub fn pass_time(&self, d: std::time::Duration) {
-        let runs: Vec<_> = self.runs.read().unwrap().iter().map(|(r, _)| Arc::clone(r)).collect();
-        for run in runs {
+        for run in self.all_runs() {
             run.pass_time(d);
         }
+    }
+
+    fn all_runs(&self) -> Vec<Arc<SimRun>> {
+        self.runs.read().unwrap().iter().map(|(r, _)| Arc::clone(r)).collect()
+    }
+
+    fn user_runs(&self) -> Vec<(Arc<SimRun>, Arc<DatasetEntry>)> {
+        self.runs.read().unwrap().iter().filter(|r| r.0.user).cloned().collect()
     }
 
     fn run(&self, id: &str) -> Result<(Arc<SimRun>, Arc<DatasetEntry>)> {
@@ -202,15 +208,10 @@ impl MockStore {
     }
 
     fn active_user_run(&self) -> Option<String> {
-        let runs: Vec<_> = self
-            .runs
-            .read()
-            .unwrap()
-            .iter()
-            .filter(|r| r.0.id != LIVE_RUN)
-            .map(|r| Arc::clone(&r.0))
-            .collect();
-        runs.into_iter().find(|r| r.snap().status.is_active()).map(|r| r.config.name.clone())
+        self.all_runs()
+            .into_iter()
+            .find(|r| r.id != LIVE_RUN && r.snap().status.is_active())
+            .map(|r| r.config.name.clone())
     }
 
     fn validate(&self, c: &TrainConfig) -> Result<()> {
@@ -403,8 +404,7 @@ impl Store for MockStore {
         }
     }
     fn gpus(&self) -> Vec<GpuInfo> {
-        let runs: Vec<_> = self.runs.read().unwrap().iter().map(|(r, _)| Arc::clone(r)).collect();
-        let busy = runs.iter().any(|r| r.snap().status == RunStatus::Running);
+        let busy = self.all_runs().iter().any(|r| r.snap().status == RunStatus::Running);
         let t = unix_now() as u64;
         let util = if busy { 0.9 + 0.06 * noise(&[t, 1]) } else { 0.03 + 0.02 * noise(&[t, 2]).abs() };
         vec![GpuInfo {
@@ -489,8 +489,7 @@ impl Store for MockStore {
         self.weights.get(&self.get_model(id)?, format)
     }
     fn list_runs(&self) -> Result<Vec<Run>> {
-        let list: Vec<_> = self.runs.read().unwrap().iter().map(|(r, _)| Arc::clone(r)).collect();
-        let mut runs: Vec<Run> = list.into_iter().map(|r| r.to_api()).collect();
+        let mut runs: Vec<Run> = self.all_runs().into_iter().map(|r| r.to_api()).collect();
         runs.sort_by(|a, b| b.created.cmp(&a.created).then(b.id.cmp(&a.id)));
         Ok(runs)
     }

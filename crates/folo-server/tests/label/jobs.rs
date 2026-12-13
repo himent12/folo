@@ -12,6 +12,14 @@ use serde_json::{Value, json};
 use crate::common::{dir_names, dir_names_opt, hdr, req_h};
 use crate::{Step, fixture, png, upload};
 
+async fn upload_imgs(f: &crate::Fixture, job_id: &str, files: &[(&str, Vec<u8>)]) -> LabelImagesAdded {
+    f.app.ok(upload(&format!("/api/label/jobs/{job_id}/images"), files)).await
+}
+
+fn failed_codes(r: &LabelReviewResult) -> Vec<(&str, &str)> {
+    r.failed.iter().map(|x| (x.id.as_str(), x.code.as_str())).collect()
+}
+
 #[tokio::test]
 async fn upload_label_review_and_make_a_dataset() {
     let t = TestDir::new("label-flow");
@@ -21,38 +29,27 @@ async fn upload_label_review_and_make_a_dataset() {
     let system: Value = f.app.get("/api/system").await;
     assert!(system["features"].as_array().unwrap().contains(&json!("agent_labeling")), "{system}");
     let agents: LabelAgentList = f.app.get("/api/label/agents").await;
-    assert_eq!(agents.agents.len(), 2);
-    assert!(
-        agents.agents[0].available && agents.agents[0].version.is_some() && agents.agents[0].hint.is_none()
-    );
-    assert!(!agents.agents[1].available && agents.agents[1].hint.is_some());
+    let a = &agents.agents;
+    assert!(a.len() == 2 && a[0].available && a[0].version.is_some() && a[0].hint.is_none());
+    assert!(!a[1].available && a[1].hint.is_some());
 
+    let (long, nope) = ("y".repeat(4001), t.join("nope"));
     f.app
         .err_posts(
             "/api/label/jobs",
             &[
                 (json!({ "name": " ", "classes": ["car"] }), 400, "invalid_body", "name"),
-                (
-                    json!({ "name": "street\npath: D:/other", "classes": ["car"] }),
-                    400,
-                    "invalid_body",
-                    "name",
-                ),
+                (json!({ "name": "a\nb", "classes": ["car"] }), 400, "invalid_body", "name"),
                 (json!({ "name": "x", "classes": [] }), 400, "invalid_body", "classes"),
                 (json!({ "name": "x", "classes": ["car", "CAR"] }), 400, "invalid_body", "class"),
                 (json!({ "name": "x", "classes": ["a,b"] }), 400, "invalid_body", "class"),
                 (
-                    json!({ "name": "x", "classes": ["car"], "instructions": "y".repeat(4001) }),
+                    json!({ "name": "x", "classes": ["car"], "instructions": long }),
                     400,
                     "invalid_body",
                     "instructions",
                 ),
-                (
-                    json!({ "name": "x", "classes": ["car"], "path": t.join("nope") }),
-                    404,
-                    "path_not_found",
-                    "",
-                ),
+                (json!({ "name": "x", "classes": ["car"], "path": nope }), 404, "path_not_found", ""),
             ],
         )
         .await;
@@ -73,8 +70,8 @@ async fn upload_label_review_and_make_a_dataset() {
         ("notes.txt".into(), b"hello".to_vec()),
         ("broken.jpg".into(), b"not a jpeg".to_vec()),
     ]);
-    let refs: Vec<(&str, Vec<u8>)> = files.iter().map(|(n, b)| (n.as_str(), b.clone())).collect();
-    let added: LabelImagesAdded = f.app.ok(upload(&format!("{uri}/images"), &refs)).await;
+    let refs: Vec<_> = files.iter().map(|(n, b)| (n.as_str(), b.clone())).collect();
+    let added = upload_imgs(&f, &job.id, &refs).await;
     assert_eq!(added.added.len(), 5);
     let a0 = &added.added[0];
     assert_eq!(
@@ -92,8 +89,7 @@ async fn upload_label_review_and_make_a_dataset() {
     );
     assert_eq!(added.job.counts, LabelCounts { images: 5, pending: 5, ..Default::default() });
     assert_eq!(dir_names(&home.join("label").join(&job.id).join("images")).len(), 5);
-    let again: LabelImagesAdded =
-        f.app.ok(upload(&format!("{uri}/images"), &[("shot 0.png", png(9, 64, 64))])).await;
+    let again = upload_imgs(&f, &job.id, &[("shot 0.png", png(9, 64, 64))]).await;
     assert_eq!(again.added[0].file, "shot_0-2.png");
     let no_parts = req_h(
         "POST",
@@ -378,105 +374,92 @@ async fn export_rejects_changed_and_corrupt_source_images() {
 }
 
 #[tokio::test]
-async fn a_person_marks_images_reviewed_and_the_agent_relabeling_one_clears_it() {
-    let t = TestDir::new("label-reviewed");
+async fn review_filters_and_revisions() {
+    let t = TestDir::new("label-review-revisions");
     let f = fixture(&t.join("home"), vec![]);
+    let system: Value = f.app.get("/api/system").await;
+    let feats = system["features"].as_array().unwrap();
+    assert!(
+        feats.contains(&json!(FEATURE_LABEL_IMAGE_FILTERS))
+            && feats.contains(&json!(FEATURE_LABEL_REVISIONS))
+    );
+    assert_eq!(f.app.get::<Value>("/api/health").await["features"], system["features"]);
+
     let job = f.job_with_images(3).await;
+    let uri = format!("/api/label/jobs/{}", job.id);
     let page = f.images(&job.id, "").await;
-    let (a, b) = (page.images[0].id.clone(), page.images[1].id.clone());
-    let a_uri = format!("/api/label/jobs/{}/images/{a}", job.id);
+    let ids: Vec<String> = page.images.iter().map(|i| i.id.clone()).collect();
+    let img_uri = |id: &str| format!("{uri}/images/{id}");
 
     assert!(
         f.app
-            .err_put(&a_uri, json!({ "reviewed": true }), 400, "invalid_body")
+            .err_put(&img_uri(&ids[0]), json!({ "reviewed": true }), 400, "invalid_body")
             .await
             .message
             .contains("save its boxes")
     );
-    f.app.err_put(&a_uri, json!({}), 400, "invalid_body").await;
+    f.app.err_put(&img_uri(&ids[0]), json!({}), 400, "invalid_body").await;
 
-    f.claude(&job.id).await;
-    let labeled = f.images(&job.id, "").await;
-    assert!(labeled.images.iter().all(|i| i.status == LabelImageStatus::Labeled && !i.reviewed));
-
-    let right = f.put_img(&job.id, &a, json!({ "reviewed": true })).await;
-    assert_eq!(
-        (right.reviewed, right.source, &right.boxes),
-        (true, Some(LabelSource::Agent), &labeled.images[0].boxes)
-    );
-    assert!(f.put_img(&job.id, &b, json!({ "boxes": [] })).await.reviewed);
-    let undone = f.put_img(&job.id, &b, json!({ "reviewed": false })).await;
-    assert_eq!((undone.reviewed, undone.source), (false, Some(LabelSource::Manual)));
-
-    f.run_idle(&job.id, json!({ "agent": "claude", "image_ids": [a] })).await;
-    let again = f.images(&job.id, "").await;
-    assert_eq!((again.images[0].source, again.images[0].reviewed), (Some(LabelSource::Agent), false));
-}
-
-#[tokio::test]
-async fn images_filter_by_review_state_and_ids() {
-    let t = TestDir::new("label-filters");
-    let f = fixture(&t.join("home"), vec![]);
-    let system: Value = f.app.get("/api/system").await;
-    assert!(system["features"].as_array().unwrap().contains(&json!(FEATURE_LABEL_IMAGE_FILTERS)));
-    let job = f.job_with_images(3).await;
-    f.claude(&job.id).await;
-    let all = f.images(&job.id, "").await;
-    let ids: Vec<&str> = all.images.iter().map(|i| i.id.as_str()).collect();
-    f.put_img(&job.id, ids[1], json!({ "reviewed": true })).await;
-
-    let rev = f.images(&job.id, "?reviewed=true").await;
-    assert_eq!((rev.total, rev.images[0].id.as_str()), (1, ids[1]));
-    let todo = f.images(&job.id, "?status=labeled&reviewed=false&limit=1").await;
-    assert_eq!((todo.total, todo.images.len(), todo.images[0].id.as_str()), (2, 1, ids[0]));
-    let picked = f.images(&job.id, &format!("?ids={},{},nope", ids[2], ids[0])).await;
-    let got: Vec<&str> = picked.images.iter().map(|i| i.id.as_str()).collect();
-    assert_eq!((picked.total, got), (2, vec![ids[0], ids[2]]));
-    assert_eq!(f.images(&job.id, "?ids=nope&reviewed=true").await.total, 0);
-    f.app.err_get(&format!("/api/label/jobs/{}/images?reviewed=maybe", job.id), 400, "invalid_query").await;
-}
-
-#[tokio::test]
-async fn box_edits_and_reviews_check_the_revision() {
-    let t = TestDir::new("label-revisions");
-    let f = fixture(&t.join("home"), vec![]);
-    let system: Value = f.app.get("/api/system").await;
-    assert!(system["features"].as_array().unwrap().contains(&json!(FEATURE_LABEL_REVISIONS)));
-    let job = f.job_with_images(3).await;
-    let uri = format!("/api/label/jobs/{}", job.id);
     let r1 = f.start(&job.id, json!({ "agent": "claude" })).await.run.unwrap().id;
     f.idle(&job.id).await;
     let r2 = f.start(&job.id, json!({ "agent": "claude", "scope": "all" })).await.run.unwrap().id;
     f.idle(&job.id).await;
     assert!(r1.starts_with("lr_") && r2.starts_with("lr_") && r1 != r2);
+
+    let labeled = f.images(&job.id, "").await;
+    assert!(labeled.images.iter().all(|i| i.status == LabelImageStatus::Labeled && !i.reviewed));
+    let right = f.put_img(&job.id, &ids[0], json!({ "reviewed": true })).await;
+    assert_eq!(
+        (right.reviewed, right.source, &right.boxes),
+        (true, Some(LabelSource::Agent), &labeled.images[0].boxes)
+    );
+    assert!(f.put_img(&job.id, &ids[1], json!({ "boxes": [] })).await.reviewed);
+    let undone = f.put_img(&job.id, &ids[1], json!({ "reviewed": false })).await;
+    assert_eq!((undone.reviewed, undone.source), (false, Some(LabelSource::Manual)));
+
+    let rev = f.images(&job.id, "?reviewed=true").await;
+    assert_eq!((rev.total, rev.images[0].id.as_str()), (1, ids[0].as_str()));
+    let todo = f.images(&job.id, "?status=labeled&reviewed=false&limit=1").await;
+    assert_eq!((todo.total, todo.images.len(), todo.images[0].id.as_str()), (2, 1, ids[1].as_str()));
+    let picked = f.images(&job.id, &format!("?ids={},{},nope", ids[2], ids[0])).await;
+    let got: Vec<&str> = picked.images.iter().map(|i| i.id.as_str()).collect();
+    assert_eq!((picked.total, got), (2, vec![ids[0].as_str(), ids[2].as_str()]));
+    assert_eq!(f.images(&job.id, "?ids=nope&reviewed=true").await.total, 0);
+    f.app.err_get(&format!("{uri}/images?reviewed=maybe"), 400, "invalid_query").await;
+
+    f.run_idle(&job.id, json!({ "agent": "claude", "image_ids": [&ids[0]] })).await;
     let all = f.images(&job.id, "").await;
-    let ids: Vec<String> = all.images.iter().map(|i| i.id.clone()).collect();
+    assert_eq!((all.images[0].source, all.images[0].reviewed), (Some(LabelSource::Agent), false));
     let rev = label_box_revision(&all.images[0].boxes);
     assert!(rev.starts_with(&format!("{}-", all.images[0].boxes.len())));
 
-    let img_uri = format!("{uri}/images/{}", ids[0]);
-    f.app.err_put(&img_uri, json!({ "boxes": [], "expect": "0-00000000" }), 409, "label_boxes_changed").await;
+    f.app
+        .err_put(
+            &img_uri(&ids[0]),
+            json!({ "boxes": [], "expect": "0-00000000" }),
+            409,
+            "label_boxes_changed",
+        )
+        .await;
     assert_eq!(f.images(&job.id, "").await.images[0].boxes, all.images[0].boxes);
     let saved = f.put_img(&job.id, &ids[0], json!({ "boxes": [], "expect": rev })).await;
     assert!(saved.boxes.is_empty() && saved.reviewed && label_box_revision(&saved.boxes) == "0-811c9dc5");
 
-    let mut body = json!({ "image_ids": [ids[1], ids[2], "nope", ids[1]] });
+    let mut body = json!({ "image_ids": [&ids[1], &ids[2], "nope", &ids[1]] });
     body["expect"][&ids[2]] = json!("9-0");
     let r = f.review(&job.id, body).await;
     assert_eq!((r.updated, r.failed_total, r.to_review), (1, 2, 1));
-    let codes: Vec<_> = r.failed.iter().map(|x| (x.id.as_str(), x.code.as_str())).collect();
-    assert_eq!(codes, [(ids[2].as_str(), "label_boxes_changed"), ("nope", "image_not_found")]);
-    let r = f.review(&job.id, json!({ "image_ids": [ids[1]], "reviewed": false })).await;
+    assert_eq!(failed_codes(&r), [(ids[2].as_str(), "label_boxes_changed"), ("nope", "image_not_found")]);
+    let r = f.review(&job.id, json!({ "image_ids": [&ids[1]], "reviewed": false })).await;
     assert_eq!((r.updated, r.to_review, r.failed.len()), (1, 2, 0));
     let rev_page = f.images(&job.id, "?reviewed=true").await;
     assert_eq!((rev_page.total, rev_page.images[0].id.as_str()), (1, ids[0].as_str()));
     let many: Vec<String> = (0..1001).map(|i| i.to_string()).collect();
     f.app.err_post(&format!("{uri}/review"), json!({ "image_ids": many }), 400, "invalid_body").await;
-    let mut stray = json!({ "image_ids": [ids[1]] });
+    let mut stray = json!({ "image_ids": [&ids[1]] });
     stray["expect"][&ids[2]] = json!(label_box_revision(&all.images[2].boxes));
     f.app.err_post(&format!("{uri}/review"), stray, 400, "invalid_body").await;
     assert_eq!(f.images(&job.id, "?reviewed=true").await.total, 1);
-    assert_eq!(f.app.get::<Value>("/api/health").await["features"], system["features"]);
 }
 
 #[tokio::test]
@@ -501,9 +484,8 @@ async fn review_false_refuses_unlabeled_images_and_keeps_active_run_waiting() {
             .err_put(&format!("{uri}/images/1"), json!({ "reviewed": reviewed }), 409, "label_job_active")
             .await;
         let r = f.review(&job.id, json!({ "image_ids": ["1", "2"], "reviewed": reviewed })).await;
-        let codes: Vec<_> = r.failed.iter().map(|x| (x.id.as_str(), x.code.as_str())).collect();
         assert_eq!((r.updated, r.failed_total), (0, 2), "reviewed={reviewed}");
-        assert_eq!(codes, [("1", "label_job_active"), ("2", "invalid_body")]);
+        assert_eq!(failed_codes(&r), [("1", "label_job_active"), ("2", "invalid_body")]);
     }
     f.app.err_put(&format!("{uri}/images/2"), json!({ "reviewed": false }), 400, "invalid_body").await;
     assert_eq!(f.job(&job.id).await.run.unwrap().total, 2);
@@ -515,8 +497,8 @@ async fn review_false_refuses_unlabeled_images_and_keeps_active_run_waiting() {
 
     assert!(f.put_img(&job.id, "1", json!({ "reviewed": true })).await.reviewed);
     assert!(!f.put_img(&job.id, "1", json!({ "reviewed": false })).await.reviewed);
-    let r = f.review(&job.id, json!({ "image_ids": ["1", "2"], "reviewed": true })).await;
-    assert_eq!((r.updated, r.failed_total, r.to_review), (2, 0, 0));
-    let r = f.review(&job.id, json!({ "image_ids": ["1", "2"], "reviewed": false })).await;
-    assert_eq!((r.updated, r.failed_total, r.to_review), (2, 0, 2));
+    for (reviewed, to_review) in [(true, 0), (false, 2)] {
+        let r = f.review(&job.id, json!({ "image_ids": ["1", "2"], "reviewed": reviewed })).await;
+        assert_eq!((r.updated, r.failed_total, r.to_review), (2, 0, to_review));
+    }
 }

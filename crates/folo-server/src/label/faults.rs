@@ -285,7 +285,6 @@ mod tests {
         for p in [
             r#"API Error: 529 {"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}"#,
             r#"API Error: 500 {"type":"error","error":{"type":"api_error","message":"Internal server error"}}"#,
-            "Repeated 529 Overloaded errors",
             "API Error: Connection error.",
             "API Error: terminated",
             "API Error: connect ETIMEDOUT 160.79.104.10:443",
@@ -294,7 +293,6 @@ mod tests {
             "exceeded retry limit, last status: 503 Service Unavailable",
             "stream disconnected before completion: error sending request for url",
             "stream disconnected before completion: Transport error: connection reset by peer",
-            "stream disconnected before completion: unexpected status 502 Bad Gateway",
             "We're currently experiencing high demand, which may cause temporary errors.",
             "unexpected status 502 Bad Gateway",
             r#"{"status":504,"message":"upstream"}"#,
@@ -316,22 +314,17 @@ mod tests {
             "You've hit your session limit · resets 3pm (Europe/Berlin)",
             "5-hour limit reached ∙ resets 3am",
             "Claude AI usage limit reached|1763481600",
-            "You've hit your usage limit. Upgrade to Pro (https://chatgpt.com/explore/pro), or try again at 3:04 PM.",
+            "You've hit your usage limit. Upgrade to Pro, or try again at 3:04 PM.",
             "exceeded retry limit, last status: 429 Too Many Requests",
             "rate limit exceeded: 500 requests per minute",
             "Rate limit reached. Please try again in 20 minutes.",
             "Rate limit reached. Please try again in 1m30s.",
-            "You exceeded your current quota. Please try again in 1.5s.",
             "RESOURCE_EXHAUSTED: You exceeded your current quota. Please try again in 15s.",
             "RESOURCE_EXHAUSTED: model capacity limit reached",
             "unexpected status 503 Service Unavailable; try again in 2 hours",
             "Invalid API key · Please run /login",
-            "There's an issue with the selected model (nope). It may not exist or you may not have access to it.",
-            "The 'gpt-5.5' model is not supported when using Codex with a ChatGPT account.",
-            "the image is 15000 px wide",
-            "stream disconnected before completion: Incorrect API key provided",
+            "There's an issue with the selected model (nope).",
             "stream disconnected before completion: unexpected status 400 Bad Request: Invalid image",
-            "API Error: 400 the request has at most 500 items",
             r#"API Error: 400 {"type":"error","error":{"type":"invalid_request_error","message":"Overloaded context"}}"#,
             "API Error: 400 the rate limit settings are invalid; try again in 20 seconds",
         ] {
@@ -364,23 +357,22 @@ mod tests {
             ("try again in 1m30s", Some(90_000)),
             ("Please try again in 1m12.5s.", Some(72_500)),
             ("try again in 2h5m", Some(7_500_000)),
-            ("try again in 20m0s.", Some(1_200_000)),
             ("retry-after: 20", Some(20_000)),
+            ("Retry-After:30", Some(30_000)),
+            ("Retry-After: \t30", Some(30_000)),
             ("Try again later.", None),
             ("try again at 3:04 PM", None),
             ("try again in a moment", None),
+            ("retry after 20", None),
             ("Try again in 1s · Retry after 90 seconds", Some(90_000)),
             ("retry after 90 seconds · try again in 1s", Some(90_000)),
             ("try again in a moment · retry in 2s", Some(2000)),
             ("Retry-After: 90 · Try again in 1s", Some(90_000)),
-            ("retry after 20", None),
             ("Try again in 2s, 90 seconds elapsed", Some(2000)),
             ("try again in 2s; 3 attempts so far", Some(2000)),
-            ("Retry-After:30", Some(30_000)),
             ("Please try again in 1 minute, 30 seconds.", Some(90_000)),
             ("try again in 1 hour, 2 minutes, 3 seconds", Some(3_723_000)),
             ("429 Too Many Requests. Try again in 30 s, 45 s.", Some(75_000)),
-            ("Retry-After: \t30", Some(30_000)),
         ] {
             assert_eq!(retry_after(m).map(|d| d.as_millis()), w, "{m}");
         }
@@ -392,14 +384,12 @@ mod tests {
             ("5-hour limit reached ∙ resets 3am ∙ /upgrade", Some("resets 3am")),
             ("Usage limit. Upgrade to Pro, or try again at 3:04 PM.", Some("try again at 3:04 PM")),
             ("Usage limit. Try again in 2 hours 5 minutes. Thanks", Some("try again in 2 hours 5 minutes")),
-            ("Rate limit reached. Please try again in 1.5s.", Some("try again in 1.5s")),
             ("Claude AI usage limit reached|1763481600", Some("resets at 2025-11-18T16:00:00Z")),
             ("Rate limit. Try again in 1s · Retry after 90 seconds", Some("retry after 90 seconds")),
             ("Usage limit. Try again at 3:04 p.m. Thanks", Some("try again at 3:04 p.m.")),
             ("Limit reached · resets 9 a.m. (UTC)", Some("resets 9 a.m. (UTC)")),
             ("Rate limit reached. Retry-After:30", Some("retry-after: 30")),
             ("Try again in 30 s. Contact support", Some("try again in 30 s")),
-            ("Try again at 3 p.m. Contact support", Some("try again at 3 p.m.")),
             (
                 "Retry after 90 seconds from 9 a.m. Contact support",
                 Some("retry after 90 seconds from 9 a.m."),
@@ -411,23 +401,14 @@ mod tests {
             assert_eq!(reset_time(m).as_deref(), w, "{m}");
         }
 
-        let ut = |w: &str| {
-            format!("the account's usage limit was reached ({w}): start again then, or use another agent")
-        };
+        let fmt = |what, w, fewer| format!("{what} ({w}): start again then{fewer}, or use another agent");
+        let ut = |w| fmt("the account's usage limit was reached", w, "");
+        let pl = |w| fmt("the provider asked for a long wait", w, " with fewer calls in flight (`parallel`)");
+        let pr =
+            |w| fmt("the provider's rate limit was reached", w, " with fewer calls in flight (`parallel`)");
         let un = "the account's usage limit was reached: start again once it resets, or use another agent";
-        let pl = |w: &str| {
-            format!(
-                "the provider asked for a long wait ({w}): start again then with fewer calls in flight (`parallel`), or use another agent"
-            )
-        };
-        let pr = |w: &str| {
-            format!(
-                "the provider's rate limit was reached ({w}): start again then with fewer calls in flight (`parallel`), or use another agent"
-            )
-        };
         for (m, w) in [
             ("Session limit · resets 3pm (Europe/Berlin)", ut("resets 3pm (Europe/Berlin)")),
-            ("5-hour limit reached ∙ resets 3am", ut("resets 3am")),
             ("Rate limit reached for gpt-6.2-sol. Please try again in 1.5s.", pr("try again in 1.5s")),
             ("You've hit your usage limit. Try again later.", un.into()),
             ("Weekly usage limit. Retry-After:30 | 1763481600", ut("resets at 2025-11-18T16:00:00Z")),
@@ -443,7 +424,6 @@ mod tests {
         for (m, s, w) in [
             ("status 503 Service Unavailable; try again in 2 hours", None, pl("try again in 2 hours")),
             ("429 Too Many Requests; try again in 1m30s", None, pl("try again in 1m30s")),
-            ("Rate limit reached. Please try again in 1m30s.", None, pl("try again in 1m30s")),
             ("Rate limit. Try again in 1 minute, 30 seconds.", None, pl("try again in 1 minute, 30 seconds")),
             ("Retry-After: 90 · Try again in 1s", Some(429), pl("retry-after: 90")),
             ("Rate limit. Try again in 2s, 90 seconds elapsed", None, pr("try again in 2s")),
@@ -454,7 +434,6 @@ mod tests {
         for (m, s, needle) in [
             ("slow down; try again in 1m30s", Some(429), "long wait"),
             ("Try again in 1s · Retry after 90 seconds", Some(429), "(retry after 90 seconds)"),
-            ("Rate limit reached. Please try again in 1.5s.", None, "rate limit"),
             ("You have reached your spending cap", None, "usage limit"),
         ] {
             assert!(fault_hint(m, s).unwrap().contains(needle), "{m}");

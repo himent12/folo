@@ -138,6 +138,22 @@ async fn upload(app: &Http, kind: &str, name: &str, bytes: &[u8]) -> Uploaded {
     app.post_empty_created(&format!("/api/uploads/{}/complete", u.id)).await
 }
 
+fn disp(h: &HeaderMap, name: &str) {
+    assert_eq!(hdr(h, header::CONTENT_DISPOSITION), format!("attachment; filename=\"{name}\""));
+}
+
+async fn check_onnx(app: &Http, base: &str, stem: &str) -> String {
+    let urix = format!("{base}?format=onnx");
+    let (hx, bx) = app.bytes(&urix).await;
+    assert!(is_onnx(&bx));
+    disp(&hx, &format!("{stem}.onnx"));
+    let etagx = check_validators(app, &urix, &hx, &bx).await;
+    let (hh, bh) = app.bytes(&format!("{urix}&decode=true&half=true")).await;
+    assert!(is_onnx(&bh) && bh.len() < bx.len() && bh != bx && hdr(&hh, header::ETAG) != etagx);
+    disp(&hh, &format!("{stem}-decoded-f16.onnx"));
+    etagx
+}
+
 #[tokio::test]
 async fn mock_weights_are_a_real_folo_n_file() {
     let app = Http::mock_app();
@@ -147,10 +163,8 @@ async fn mock_weights_are_a_real_folo_n_file() {
     let file = load_model(&body);
     let meta = file.metadata();
     assert_eq!((meta.arch.as_str(), meta.dtype, meta.imgsz), ("folo-n", FloatDType::F32, model.imgsz));
-    assert_eq!(
-        (&meta.classes, hdr(&headers, header::CONTENT_DISPOSITION)),
-        (&model.classes, &*format!("attachment; filename=\"{}.folo\"", model.name))
-    );
+    assert_eq!(meta.classes, model.classes);
+    disp(&headers, &format!("{}.folo", model.name));
     let etag = check_validators(&app, uri, &headers, &body).await;
     check_ranges(&app, uri, &body, &etag).await;
 
@@ -178,22 +192,9 @@ async fn mock_weights_are_a_real_folo_n_file() {
     }
     assert_eq!(f16_models, 1);
 
-    let urionnx = "/api/models/m_31aa/weights?format=onnx";
-    let (hx, bx) = app.bytes(urionnx).await;
-    assert!(is_onnx(&bx));
-    assert_eq!(
-        hdr(&hx, header::CONTENT_DISPOSITION),
-        format!("attachment; filename=\"{}.onnx\"", model.name)
-    );
-    let etagx = check_validators(&app, urionnx, &hx, &bx).await;
-    let (hh, bh) = app.bytes("/api/models/m_31aa/weights?format=onnx&half=true&decode=true").await;
-    assert!(is_onnx(&bh) && bh.len() < bx.len() && hdr(&hh, header::ETAG) != etagx);
-    assert!(hdr(&hh, header::CONTENT_DISPOSITION).ends_with("-decoded-f16.onnx\""));
+    check_onnx(&app, uri, &model.name).await;
     let (hd, _) = app.bytes("/api/models/m_31aa/weights?format=onnx&decode=true").await;
-    assert_eq!(
-        hdr(&hd, header::CONTENT_DISPOSITION),
-        format!("attachment; filename=\"{}-decoded.onnx\"", model.name)
-    );
+    disp(&hd, &format!("{}-decoded.onnx", model.name));
     let (h53, b53) = app.bytes("/api/models/m_53d2/weights?format=onnx").await;
     assert!(is_onnx(&b53) && hdr(&h53, header::CONTENT_DISPOSITION).ends_with(".onnx\""));
 
@@ -225,7 +226,7 @@ async fn real_weights_stream_with_validators_and_a_cached_f16_export() {
     let (status, headers, body, frames) = app.send_frames(get_req(&uri)).await;
     assert!(status == StatusCode::OK && body == on_disk);
     assert!(frames.len() >= on_disk.len() / (256 * 1024) && frames.iter().all(|&n| n <= 256 * 1024));
-    assert_eq!(hdr(&headers, header::CONTENT_DISPOSITION), "attachment; filename=\"pets_n_v2.folo\"");
+    disp(&headers, "pets_n_v2.folo");
     let etag = check_validators(&app, &uri, &headers, &body).await;
     check_ranges(&app, &uri, &body, &etag).await;
 
@@ -241,14 +242,7 @@ async fn real_weights_stream_with_validators_and_a_cached_f16_export() {
     );
 
     let urix = format!("{uri}?format=onnx");
-    let (hx, bx) = app.bytes(&urix).await;
-    assert!(
-        is_onnx(&bx) && hdr(&hx, header::CONTENT_DISPOSITION) == "attachment; filename=\"pets_n_v2.onnx\""
-    );
-    let etagx = check_validators(&app, &urix, &hx, &bx).await;
-    let (hh, bh) = app.bytes(&format!("{urix}&decode=true&half=true")).await;
-    assert!(is_onnx(&bh) && bh.len() < bx.len() && bh != bx);
-    assert_eq!(hdr(&hh, header::CONTENT_DISPOSITION), "attachment; filename=\"pets_n_v2-decoded-f16.onnx\"");
+    let etagx = check_onnx(&app, &uri, "pets_n_v2").await;
     let names = dir_names(&cache_dir);
     assert_eq!(names.len(), 3, "{names:?}");
     let ver = &cache[0][..id.len() + 18];
