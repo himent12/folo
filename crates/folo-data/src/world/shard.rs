@@ -751,11 +751,11 @@ impl FepShard {
         let action_bytes = mul_u(
             num_transitions,
             if self.header.continuous_actions {
-                mul_u(self.header.action_dim as usize, 4, "action byte size")?
+                mul_u(self.header.action_dim as usize, 4, "action byte size overflow")?
             } else {
                 4
             },
-            "action byte size",
+            "action byte size overflow",
         )?;
         let mut cursor = add_u(actions_pos, action_bytes, "actions end overflow")?;
         let rewards_pos = if self.header.has_rewards {
@@ -772,8 +772,11 @@ impl FepShard {
         } else {
             None
         };
+        if cursor > block.len() {
+            return Err(ferr(format!("episode {ep} section header exceeds block length")));
+        }
         let frame_blob_pos = align_up(cursor, 8, false)?;
-        if cursor > block.len() || frame_blob_pos > block.len() {
+        if frame_blob_pos > block.len() {
             return Err(ferr(format!("episode {ep} section header exceeds block length")));
         }
         Ok(ParsedEpisodeBlock {
@@ -846,11 +849,16 @@ impl<'a> ShardRoller<'a> {
         Self { dir, split_name, header, max_bytes: max_bytes.max(1), writer: None, paths: Vec::new() }
     }
 
-    pub(crate) fn write_episode(&mut self, ep: &EpisodeWrite<'_>) -> Result<()> {
+    fn roll_if_full(&mut self) -> Result<()> {
         if self.writer.as_ref().is_some_and(|w| w.bytes_written() >= self.max_bytes && w.episode_count() > 0)
         {
             self.writer.take().expect("checked").finish()?;
         }
+        Ok(())
+    }
+
+    pub(crate) fn write_episode(&mut self, ep: &EpisodeWrite<'_>) -> Result<()> {
+        self.roll_if_full()?;
         if self.writer.is_none() {
             let rel = format!("shards/{}-{:04}.fep", self.split_name, self.paths.len());
             self.writer = Some(FepWriter::create(&self.dir.join(&rel), self.header)?);
@@ -865,6 +873,7 @@ impl<'a> ShardRoller<'a> {
         ep: usize,
         jpeg_quality: u8,
     ) -> Result<()> {
+        self.roll_if_full()?;
         let n = ds.episode_len(ep);
         let res = ds.episode_resolution(ep);
         let frames = (0..n)

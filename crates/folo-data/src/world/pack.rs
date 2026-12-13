@@ -137,9 +137,6 @@ fn visit_world(ds: &LoadedWorldDataset, mut f: impl FnMut(&str, TarContent<'_>) 
     let mut entries = Vec::new();
     for split in Split::ALL {
         let s = ds.split(split);
-        if s.is_empty() {
-            continue;
-        }
         match ds.manifest.storage {
             WorldStorage::Packed => {
                 for (i, shard_path) in s.shard_paths().iter().enumerate() {
@@ -149,6 +146,9 @@ fn visit_world(ds: &LoadedWorldDataset, mut f: impl FnMut(&str, TarContent<'_>) 
                 }
             }
             WorldStorage::Frames => {
+                if s.is_empty() {
+                    continue;
+                }
                 canonical_splits.paths_mut(split).push(format!("episodes/{split}"));
                 for ep in s.frame_episodes() {
                     let base = format!("episodes/{split}/{}", ep.id);
