@@ -5,6 +5,59 @@ use folo_world::SymlogTwoHot;
 use super::*;
 use crate::rl::config::OmniActorCriticConfig;
 
+#[test]
+fn replay_matches_context_windows_across_resets_and_chunk_boundary() {
+    use crate::rl::extract_rl_features_from_ctx_mode;
+    use crate::{OmniModelConfig, OmniScale};
+    use folo_api::OmniPlanObjective;
+    use folo_nn::Module;
+
+    let _ng = no_grad();
+    let mut rng = Rng::seed(23);
+    let model_cfg = OmniModelConfig::new(
+        OmniScale::TinyTest,
+        [32, 32],
+        2,
+        3,
+        WorldActionConfig::Discrete { num_actions: 2 },
+    )
+    .with_o2o_head(true);
+    let mut model = FoloOmniModel::new(model_cfg, &mut rng).unwrap();
+    model.set_head_mode(HeadMode::O2o).unwrap();
+    model.eval();
+    let ac = OmniActorCriticConfig::for_model_geospatial(model.config());
+    let mut cfg = OmniRlTrainConfig::default();
+    cfg.nms.conf = 0.0;
+    cfg.objectives.push(OmniPlanObjective::KeepVisible { class_name: "0".into(), bonus: 0.5 });
+    let scorer = ObjectAwareBranchScorer::for_model(cfg.objectives.clone(), &model).unwrap();
+    let mut ep = OmniRlEpisode {
+        num_frames: 34,
+        frame_shape: [3, 32, 32],
+        frames: (0..34 * 3 * 32 * 32).map(|_| rng.uniform(-1.0, 1.0)).collect(),
+        actions_discrete: vec![0; 33],
+        actions_continuous: vec![],
+        rewards: Some((0..33).map(|i| i as f32).collect()),
+        dones: vec![DoneFlag::Running; 33],
+    };
+    ep.dones[30] = DoneFlag::Terminated;
+    ep.dones[32] = DoneFlag::Truncated;
+    let cached =
+        build_cached_episode(&model, ep, ac.feature_dim, ac.feature_mode, &scorer, &cfg, 1.0).unwrap();
+    let coords = [(0, 0), (0, 31), (0, 32), (0, 33)];
+    let windows = pack_context_tensors(&[&cached.episode], &coords, 3, Device::Cpu, DType::F32).unwrap();
+    let ctx = model.extract_perception_context(&windows).unwrap();
+    let reference = extract_rl_features_from_ctx_mode(&ctx, None, ac.feature_mode).unwrap();
+    let expected = reference.as_tensor().to_vec::<f32>().unwrap();
+    for ((_, t), row) in coords.into_iter().zip(expected.chunks_exact(ac.feature_dim)) {
+        assert!(cached.feature_slice(t).iter().zip(row).all(|(a, b)| (a - b).abs() < 1e-4), "frame {t}");
+    }
+    let scores = cached.scored_rewards.unwrap();
+    assert_eq!(scores.len(), 33);
+    for (t, value) in scores.into_iter().enumerate() {
+        assert_eq!(value, t as f32 + 0.5);
+    }
+}
+
 fn dummy_cached(num_frames: usize, fdim: usize, mode: OmniRlFeatureMode, rews: Vec<f32>) -> CachedRlEpisode {
     let t_len = num_frames - 1;
     let ep = OmniRlEpisode {
@@ -22,7 +75,9 @@ fn dummy_cached(num_frames: usize, fdim: usize, mode: OmniRlFeatureMode, rews: V
 #[test]
 fn offline_q_critic_uses_1step_expected_sarsa_not_off_policy_lambda() {
     let fdim = 6;
-    let cached = dummy_cached(3, fdim, OmniRlFeatureMode::GeoSpatial, vec![1.0, 100.0]);
+    let mut cached = dummy_cached(3, fdim, OmniRlFeatureMode::GeoSpatial, vec![1.0, 100.0]);
+    cached.episode.actions_discrete = vec![1, 0];
+    cached.episode.dones[1] = DoneFlag::Terminated;
     let q_cfg = OmniActorCriticConfig {
         feature_dim: fdim,
         action: WorldActionConfig::Discrete { num_actions: 2 },
@@ -38,8 +93,26 @@ fn offline_q_critic_uses_1step_expected_sarsa_not_off_policy_lambda() {
     let q_ac = OmniActorCritic::new(q_cfg, &mut Rng::seed(1)).unwrap();
     let v_ac = OmniActorCritic::new(v_cfg, &mut Rng::seed(1)).unwrap();
 
-    let q_tgts = sample_offline_critic_batch(
-        std::slice::from_ref(&cached),
+    // Make the target depend on the frame so a shifted gather or a masked truncation is visible.
+    let _ng = no_grad();
+    cached.features[fdim..2 * fdim].fill(-1.0);
+    let weight = q_ac
+        .active_target_critics_module()
+        .named_tensors()
+        .into_iter()
+        .find(|nt| nt.name == "0.out.weight")
+        .unwrap()
+        .tensor;
+    let mut rng = Rng::seed(7);
+    let values = (0..weight.numel()).map(|_| rng.uniform(-0.5, 0.5)).collect();
+    weight.copy_from(&Tensor::from_vec(values, weight.dims()).unwrap()).unwrap();
+    let obs = Tensor::from_slice(&cached.features, [3, fdim]).unwrap();
+    let vals = q_ac.predict_target_value(&obs).unwrap().to_vec::<f32>().unwrap();
+    assert!(vals[1].abs() > 1e-3 && (vals[1] - vals[0]).abs() > 1e-3);
+    let mut truncated = cached.clone();
+    truncated.episode.dones[0] = DoneFlag::Truncated;
+    let batch = sample_offline_critic_batch(
+        &[cached.clone(), truncated],
         &q_ac,
         32,
         0.9,
@@ -48,12 +121,12 @@ fn offline_q_critic_uses_1step_expected_sarsa_not_off_policy_lambda() {
         &mut Rng::seed(7),
     )
     .unwrap()
-    .unwrap()
-    .targets
-    .to_vec::<f32>()
     .unwrap();
-    assert!(q_tgts.iter().any(|&v| (v - 1.0).abs() < 1e-4), "Q-critic t=0 must be 1.0: {q_tgts:?}");
-    assert!(q_tgts.iter().all(|&v| (v - 1.0).abs() < 1e-4 || (v - 100.0).abs() < 1e-3));
+    let actions = batch.discrete_actions.unwrap().to_vec::<u32>().unwrap();
+    for (action, target) in actions.into_iter().zip(batch.targets.to_vec::<f32>().unwrap()) {
+        let expected = if action == 1 { 1.0 + 0.9 * vals[1] } else { 100.0 };
+        assert!((target - expected).abs() < 1e-4);
+    }
 
     let v_tgts = sample_offline_critic_batch(&[cached], &v_ac, 32, 0.9, 0.95, Device::Cpu, &mut Rng::seed(7))
         .unwrap()

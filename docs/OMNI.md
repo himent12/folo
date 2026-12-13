@@ -369,6 +369,12 @@ encoders:
   (`offline_critic_weight`), optional behavior-cloning anchor (`bc_weight`), fast SOTA LRs (`critic_lr = 2e-3`,
   `actor_lr = 5e-4`, `critic_ema_tau = 0.05`), and Dyna-style online rollouts via `collect_env_episodes` (Actor or
   Policy-Guided `OmniPlanner` across both `LegacyPool` and `GeoSpatial` policies).
+- **Real replay.** The trainer encodes each recorded frame once when adding an episode. It reuses the
+  same features for motion and optional object scoring. A transition at `t` uses the action at `t`
+  and scores the frame at `t + 1`. For logged actions the Q critics use one-step Expected SARSA,
+  `r + gamma * sum_a pi(a|s') Q_target(s', a)`, with one batch of successor states per update.
+  True terminals use `r` alone. Time limits keep the bootstrap. State-value critics use the configured
+  TD(λ) trace within each episode.
 - **Offline action values.** When a teacher can score every discrete action in each state, use
   `OmniActorCritic::distill_action_values(&features, &values, temperature, weights)` to warm-start a
   Q policy. Pass `[B, D]` features and a finite `[B, A]` table in reward units on the model device.

@@ -5,7 +5,7 @@ use folo_core::rng::Rng;
 use folo_core::{DType, Device, Shape, Tensor, no_grad, with_autocast};
 use folo_data::Image;
 use folo_data::world::{Action, ActionSpace, DoneFlag, ResizeMode, WorldDataset, resize_frame};
-use folo_vision::nms::NmsConfig;
+use folo_vision::model::HeadMode;
 use folo_world::{SpatialCodec, WorldActionConfig, compute_lambda_returns};
 
 use crate::engine::OmniModel;
@@ -13,8 +13,8 @@ use crate::error::{OmniError, Result, bail_omni, ensure_omni};
 use crate::model::FoloOmniModel;
 use crate::planner::ObjectAwareBranchScorer;
 
-use super::config::OmniRlFeatureMode;
-use super::features::extract_rl_features_from_ctx_mode;
+use super::config::{OmniRlFeatureMode, OmniRlTrainConfig};
+use super::features::extract_rl_features_from_parts;
 use super::model::OmniActorCritic;
 
 const PRIORITY_EPS: f32 = 1e-3;
@@ -304,92 +304,97 @@ pub(crate) fn encode_single_image(
     encode_rgb_chunk(codec, rgb_buf, 1, h, w, device)
 }
 
-pub(crate) fn extract_episode_features(
+/// Cache one pass over the real frames. Perception is frame-local (GroupNorm), so each
+/// P3 map is both the current observation and the previous map for the next transition.
+pub(crate) fn build_cached_episode(
     omni: &FoloOmniModel,
-    episode: &OmniRlEpisode,
+    episode: OmniRlEpisode,
     feature_dim: usize,
     feature_mode: OmniRlFeatureMode,
-    device: Device,
-) -> Result<Vec<f32>> {
+    scorer: &ObjectAwareBranchScorer,
+    cfg: &OmniRlTrainConfig,
+    init_priority: f32,
+) -> Result<CachedRlEpisode> {
     let _ng = no_grad();
-    let cfg = omni.config();
-    let [_, hz, wz] = episode.frame_shape;
+    let model = omni.config();
+    let [c, h, w] = episode.frame_shape;
+    let pixel_hw = [model.image_size[1], model.image_size[0]];
     let n = episode.num_frames;
-    let mut out = Vec::with_capacity(n * feature_dim);
+    let device = cfg.device;
+    let score =
+        cfg.offline_critic_weight > 0.0 && (!scorer.uses_neural_reward() || episode.rewards.is_some());
+    let mut rewards = score.then(|| Vec::with_capacity(n - 1));
+    let mut features = Vec::with_capacity(n * feature_dim);
+    let mut carry = None;
+    let frame_size = episode.frame_elems();
 
     with_autocast(false, || -> Result<()> {
         for start in (0..n).step_by(32) {
             let end = (start + 32).min(n);
-            let coords: Vec<(usize, usize)> = (start..end).map(|t| (0usize, t)).collect();
-            let ctx_t =
-                pack_context_tensors(&[episode], &coords, cfg.context_len, device, omni.weight_dtype())?;
-            let mem = (cfg.memory_channels > 0)
+            let b = end - start;
+            let frames = upload_f32(
+                episode.frames[start * frame_size..end * frame_size].to_vec(),
+                [b, c, h, w],
+                omni.weight_dtype(),
+                device,
+            )?;
+            let inputs = omni.encoder.forward_neck_inputs_opt(&frames, false)?;
+            let neck = omni.neck.forward_from_inputs(&inputs)?;
+            drop(inputs);
+            let mut cls3 = None;
+            if let Some(scored) = &mut rewards {
+                // A logged transition t is scored on its successor frame t + 1.
+                let skip = usize::from(start == 0);
+                let range = start.saturating_sub(1)..end - 1;
+                let zeros = [0.0; 32];
+                let raw = episode.rewards.as_ref().map_or(&zeros[..range.len()], |r| &r[range]);
+                let detections = if scorer.needs_detections() {
+                    let (head, [p3, _, _]) =
+                        omni.detect_head.forward_with_cls_maps_mode(&neck, pixel_hw, true)?;
+                    // Policies always consume the one-to-many class map, even when scoring O2O boxes.
+                    if omni.detect_head.head_mode() == HeadMode::O2m {
+                        cls3 = Some(p3);
+                    }
+                    Some(head.detections(&cfg.nms, cfg.iou_alpha)?)
+                } else {
+                    None
+                };
+                let dets = detections.as_deref().map(|rows| &rows[skip..]);
+                let values = scorer.score_batch(dets, pixel_hw, raw)?;
+                scored.extend(checked_scores_to_f32(&values)?);
+            }
+            let s3 = match cls3 {
+                Some(logits) => logits,
+                None => omni.detect_head.forward_p3_cls_map(&neck.n3)?,
+            }
+            .sigmoid()?;
+            let delta = if model.context_len > 1 {
+                let base = start.saturating_sub(1);
+                let indices: Vec<_> =
+                    (start..end).map(|t| (reset_clamped_start(&episode, t, 2) - base) as u32).collect();
+                let indices = move_to(Tensor::from_vec(indices, [b])?, device)?;
+                let src = match carry.take() {
+                    Some(prev) => Tensor::cat(&[&prev, &neck.n3], 0)?,
+                    None => neck.n3.clone(),
+                };
+                carry = Some(neck.n3.narrow(0, b - 1, 1)?);
+                neck.n3.sub(&src.index_select(0, &indices)?)?
+            } else {
+                Tensor::zeros_with(neck.n3.dims(), neck.n3.dtype(), device)?
+            };
+            let mem = (model.memory_channels > 0)
                 .then(|| {
-                    Tensor::zeros_with(
-                        [end - start, cfg.memory_channels, hz / 8, wz / 8],
-                        omni.weight_dtype(),
-                        device,
-                    )
+                    Tensor::zeros_with([b, model.memory_channels, h / 8, w / 8], omni.weight_dtype(), device)
                 })
                 .transpose()?;
-            let pctx = omni.extract_perception_context(&ctx_t)?;
-            let feats = extract_rl_features_from_ctx_mode(&pctx, mem.as_ref(), feature_mode)?;
-            out.extend(download_f32_vec(feats.as_tensor())?);
+            let row =
+                extract_rl_features_from_parts(&neck.n3, &s3, &delta, &neck.n5, mem.as_ref(), feature_mode)?;
+            features.extend(download_f32_vec(row.as_tensor())?);
         }
         Ok(())
     })?;
-    debug_assert_eq!(out.len(), n * feature_dim);
-    Ok(out)
-}
-
-pub(crate) fn score_episode_rewards(
-    omni: &FoloOmniModel,
-    episode: &OmniRlEpisode,
-    scorer: &ObjectAwareBranchScorer,
-    nms: &NmsConfig,
-    iou_alpha: f32,
-    device: Device,
-) -> Result<Option<Vec<f32>>> {
-    let t_len = episode.num_frames - 1;
-    if scorer.uses_neural_reward() && episode.rewards.is_none() {
-        return Ok(None);
-    }
-    if !scorer.needs_detections() {
-        let zeros;
-        let raw: &[f32] = match &episode.rewards {
-            Some(r) => r.as_slice(),
-            None => {
-                zeros = vec![0.0f32; t_len];
-                &zeros
-            }
-        };
-        return Ok(Some(checked_scores_to_f32(&scorer.score_batch(None, [0, 0], raw)?)?));
-    }
-
-    let _ng = no_grad();
-    let mcfg = omni.config();
-    let [c_z, hz, wz] = episode.frame_shape;
-    let img_hw = [mcfg.image_size[1], mcfg.image_size[0]];
-    let zero_buf = [0.0f32; 32];
-    let mut scored = Vec::with_capacity(t_len);
-
-    with_autocast(false, || -> Result<()> {
-        for start in (0..t_len).step_by(32) {
-            let end = (start + 32).min(t_len);
-            let chunk_len = end - start;
-            let mut buf = Vec::with_capacity(chunk_len * episode.frame_elems());
-            for t in start..end {
-                buf.extend_from_slice(episode.frame_slice(t + 1));
-            }
-            let x = upload_f32(buf, [chunk_len, c_z, hz, wz], omni.weight_dtype(), device)?;
-            let (head, _, _) = omni.forward_vision_inner(&x, None, true)?;
-            let dets = head.detections(nms, iou_alpha)?;
-            let raw_slice = episode.rewards.as_ref().map_or(&zero_buf[..chunk_len], |r| &r[start..end]);
-            scored.extend(checked_scores_to_f32(&scorer.score_batch(Some(&dets), img_hw, raw_slice)?)?);
-        }
-        Ok(())
-    })?;
-    Ok(Some(scored))
+    debug_assert_eq!(features.len(), n * feature_dim);
+    Ok(CachedRlEpisode::new(episode, features, feature_dim, feature_mode, rewards, init_priority))
 }
 
 fn checked_scores_to_f32(vals: &[f64]) -> Result<Vec<f32>> {
@@ -399,7 +404,7 @@ fn checked_scores_to_f32(vals: &[f64]) -> Result<Vec<f32>> {
             let f = v as f32;
             if !f.is_finite() {
                 Err(OmniError::Invalid(format!(
-                    "score_episode_rewards: scored transition[{i}] ({v}) overflowed f32"
+                    "build_cached_episode: scored transition[{i}] ({v}) overflowed f32"
                 )))
             } else {
                 Ok(f)
@@ -517,14 +522,46 @@ pub(crate) fn sample_offline_critic_batch(
         actor_critic.config().feature_mode,
         actor_critic.config().use_q_critic,
     );
-    let off_lambda = if use_q { 0.0 } else { lambda };
-
     let mut chosen_coords = Vec::with_capacity(batch_size);
-    let mut unique_eps = Vec::new();
     for _ in 0..batch_size {
         let ep_idx = rewarded_eps[(rng.next_u64() as usize) % rewarded_eps.len()];
         let t = (rng.next_u64() as usize) % (episodes[ep_idx].episode.num_frames - 1);
         chosen_coords.push((ep_idx, t));
+    }
+    let feats = pack_cached_features_tensor(episodes, &chosen_coords, fdim, fmode, dev)?;
+    let discrete_actions = if use_q {
+        let actions: Vec<_> =
+            chosen_coords.iter().map(|&(i, t)| episodes[i].episode.actions_discrete[t]).collect();
+        Some(move_to(Tensor::from_vec(actions, [batch_size, 1])?, dev)?)
+    } else {
+        None
+    };
+
+    // Logged Q actions are off policy. Expected SARSA needs only V(s_{t+1}) per draw,
+    // so run one target forward and readback, independent of episode length and count.
+    if use_q || lambda == 0.0 {
+        let next: Vec<_> = chosen_coords.iter().map(|&(i, t)| (i, t + 1)).collect();
+        let next_feats = pack_cached_features_tensor(episodes, &next, fdim, fmode, dev)?;
+        let mut boot = vec![0.0]; // The TD(0) recurrence never reads V(s_0).
+        boot.extend(download_f32_vec(&actor_critic.predict_target_value(&next_feats)?)?);
+        let (rewards, dones): (Vec<_>, Vec<_>) = chosen_coords
+            .iter()
+            .map(|&(i, t)| {
+                let ep = &episodes[i];
+                (ep.scored_rewards.as_ref().expect("scored episode")[t], ep.episode.dones[t])
+            })
+            .unzip();
+        // With λ=0, adjacent rows are independent even across unrelated episodes.
+        let targets = compute_lambda_returns(&rewards, &dones, &boot, gamma, 0.0)?;
+        return Ok(Some(OfflineCriticBatch {
+            feats,
+            targets: upload_f32(targets, [batch_size], DType::F32, dev)?,
+            discrete_actions,
+        }));
+    }
+
+    let mut unique_eps = Vec::new();
+    for &(ep_idx, _) in &chosen_coords {
         if !unique_eps.contains(&ep_idx) {
             unique_eps.push(ep_idx);
         }
@@ -536,30 +573,21 @@ pub(crate) fn sample_offline_critic_batch(
             .iter()
             .map(|&ep_idx| {
                 let cached = &episodes[ep_idx];
-                cached.check_features_match(ep_idx, fmode, fdim, "sample_offline_critic_batch")?;
                 let f_t =
                     upload_f32(cached.features.clone(), [cached.episode.num_frames, fdim], DType::F32, dev)?;
                 let boot = download_f32_vec(&actor_critic.predict_target_value(&f_t)?)?;
                 let rews = cached.scored_rewards.as_ref().expect("scored rewarded episode");
-                Ok((ep_idx, compute_lambda_returns(rews, &cached.episode.dones, &boot, gamma, off_lambda)?))
+                Ok((ep_idx, compute_lambda_returns(rews, &cached.episode.dones, &boot, gamma, lambda)?))
             })
             .collect::<Result<_>>()?
     };
 
-    let mut feat_buf = Vec::with_capacity(batch_size * fdim);
     let mut tgt_buf = Vec::with_capacity(batch_size);
-    let mut disc_buf = if use_q { Vec::with_capacity(batch_size) } else { Vec::new() };
     for &(ep_idx, t) in &chosen_coords {
-        feat_buf.extend_from_slice(episodes[ep_idx].feature_slice(t));
         tgt_buf.push(ep_returns.iter().find(|(id, _)| *id == ep_idx).expect("cached ep returns").1[t]);
-        if use_q {
-            disc_buf.push(episodes[ep_idx].episode.actions_discrete[t]);
-        }
     }
-    let discrete_actions =
-        use_q.then(|| move_to(Tensor::from_vec(disc_buf, [batch_size, 1])?, dev)).transpose()?;
     Ok(Some(OfflineCriticBatch {
-        feats: upload_f32(feat_buf, [batch_size, fdim], DType::F32, dev)?,
+        feats,
         targets: upload_f32(tgt_buf, [batch_size], DType::F32, dev)?,
         discrete_actions,
     }))
