@@ -338,6 +338,8 @@ impl FoloApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        const SLOT_KEYS: [&str; MODEL_COMPARE_MAX] =
+            ["model-cmp-slot-0", "model-cmp-slot-1", "model-cmp-slot-2", "model-cmp-slot-3"];
         let can_remove = chosen.len() > 2;
         let mut bar = wrap_row(8.);
 
@@ -349,7 +351,7 @@ impl FoloApp {
                 let ids: Vec<_> = candidates.iter().map(|c| c.id.clone()).collect();
                 let selected = m.id.clone();
                 let menu = self.select(
-                    &format!("model-cmp-slot-{slot}"),
+                    SLOT_KEYS[slot],
                     m.name.clone().into(),
                     self.comparison_labels(&candidates),
                     index,
