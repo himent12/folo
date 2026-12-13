@@ -163,7 +163,8 @@ mod tests {
             let intervals: Vec<_> = (0..n)
                 .map(|_| {
                     let a = next() as usize % 20;
-                    iv(sizes[next() as usize % 3], usages[next() as usize % 2], a, a + next() as usize % 8)
+                    let b = a + next() as usize % 8;
+                    iv(sizes[next() as usize % 3], usages[next() as usize % 2], a, b)
                 })
                 .collect();
             let (slot_of, slots) = alias_internal_intervals(&intervals);

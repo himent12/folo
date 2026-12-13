@@ -55,9 +55,13 @@ fn gen_rows(s: &Spec) -> String {
         out.push_str("  }\n}\n");
     } else {
         out.push_str(
-            "  if (valid) { for (var i = lid; i < units; i += 256u) { let gv = V4(G[base + i]); acc += lane_sum(select(gv * V4(Y[base + i]), gv, LOG)); } }\n\
+            "  if (valid) {\n\
+             \x20   if (LOG) { for (var i = lid; i < units; i += 256u) { acc += lane_sum(V4(G[base + i])); } }\n\
+             \x20   else { for (var i = lid; i < units; i += 256u) { acc += lane_sum(V4(G[base + i]) * V4(Y[base + i])); } }\n\
+             \x20 }\n\
              \x20 let rv = vec4<f32>(reduce_sum(lid, sgid, lane, acc)); if (!valid) { return; }\n\
-             \x20 for (var i = lid; i < units; i += 256u) { let yv = V4(Y[base + i]); let gv = V4(G[base + i]); DX[base + i] = OUT(select(yv * (gv - rv), gv - exp(yv) * rv, LOG)); }\n}\n",
+             \x20 if (LOG) { for (var i = lid; i < units; i += 256u) { DX[base + i] = OUT(V4(G[base + i]) - exp(V4(Y[base + i])) * rv); } }\n\
+             \x20 else { for (var i = lid; i < units; i += 256u) { let yv = V4(Y[base + i]); DX[base + i] = OUT(yv * (V4(G[base + i]) - rv)); } }\n}\n",
         );
     }
     out.push_str(&wg256_entry("softmax_bwd_run", sg));
@@ -68,8 +72,10 @@ fn gen_cols(s: &Spec) -> String {
     format!(
         "{}{}{WGSL_MAIN_1D}  let t = linear_id(wid, nwg, lid, 256u); if (t >= pu(0u)) {{ return; }}\n\
          \x20 let d = pu(1u); let inner = pu(2u); let base = (t / inner) * d * inner + t % inner; var acc = vec4<f32>(0.0);\n\
-         \x20 for (var i = 0u; i < d; i++) {{ let o = base + i * inner; let gv = V4(G[o]); acc += select(gv * V4(Y[o]), gv, LOG); }}\n\
-         \x20 for (var i = 0u; i < d; i++) {{ let o = base + i * inner; let yv = V4(Y[o]); let gv = V4(G[o]); DX[o] = OUT(select(yv * (gv - acc), gv - exp(yv) * acc, LOG)); }}\n}}\n",
+         \x20 if (LOG) {{ for (var i = 0u; i < d; i++) {{ acc += V4(G[base + i * inner]); }} }}\n\
+         \x20 else {{ for (var i = 0u; i < d; i++) {{ let o = base + i * inner; acc += V4(G[o]) * V4(Y[o]); }} }}\n\
+         \x20 if (LOG) {{ for (var i = 0u; i < d; i++) {{ let o = base + i * inner; DX[o] = OUT(V4(G[o]) - exp(V4(Y[o])) * acc); }} }}\n\
+         \x20 else {{ for (var i = 0u; i < d; i++) {{ let o = base + i * inner; let yv = V4(Y[o]); DX[o] = OUT(yv * (V4(G[o]) - acc)); }} }}\n}}\n",
         vec_prelude_for(s),
         bwd_binds(),
     )

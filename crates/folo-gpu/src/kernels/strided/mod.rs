@@ -17,6 +17,7 @@ use crate::kernels::elementwise::MAX_RANK;
 use crate::pipeline::{Access, KernelDef, Params, Source, Spec};
 
 /// Element types of untyped buffers (folo-core's dtypes).
+#[repr(u32)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Elem {
     /// 32-bit float.

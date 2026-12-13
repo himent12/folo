@@ -91,7 +91,27 @@ fn gen_cols(s: &Spec) -> String {
     typed(
         s,
         &format!(
-            "const SPLIT_K: bool = {split};\n{}{}var<workgroup> partial: array<{acc_ty}, 256>;\n@compute @workgroup_size(64, 4) fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {{ let g = wid.y * nwg.x + wid.x; let outer_s = pu(0u); let r = pu(1u); let inner = pu(3u); let chunks = pu(4u); let os = g / chunks; let col = (g % chunks) * 64u + lid.x; var acc = {init}; if (os < outer_s && col < inner) {{ if (SPLIT_K) {{ let splits = pu(6u); let chunk = pu(7u); let start = (os % splits) * chunk; let len = min(chunk, r - start); let base = ((os / splits) * r + start) * inner + col; for (var j = lid.y; j < len; j += 4u) {{ acc = {comb}(acc, {cast}(X[base + j * inner])); }} }} else {{ let base = os * r * inner + col; for (var i = lid.y; i < r; i += 4u) {{ acc = {comb}(acc, {cast}(X[base + i * inner])); }} }} }} partial[lid.y * 64u + lid.x] = acc; workgroupBarrier(); if (lid.y == 0u && os < outer_s && col < inner) {{ Y[os * inner + col] = {out_cast}({comb}({comb}(partial[lid.x], partial[64u + lid.x]), {comb}(partial[128u + lid.x], partial[192u + lid.x])) * pf(2u)); }} }}\n",
+            "const SPLIT_K: bool = {split};\n{}{}var<workgroup> partial: array<{acc_ty}, 256>;\n\
+             @compute @workgroup_size(64, 4)\n\
+             fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {{\n\
+             \x20 let g = wid.y * nwg.x + wid.x; let outer_s = pu(0u); let r = pu(1u); let inner = pu(3u); let chunks = pu(4u);\n\
+             \x20 let os = g / chunks; let col = (g % chunks) * 64u + lid.x; var acc = {init};\n\
+             \x20 if (os < outer_s && col < inner) {{\n\
+             \x20   if (SPLIT_K) {{\n\
+             \x20     let splits = pu(6u); let chunk = pu(7u); let start = (os % splits) * chunk; let len = min(chunk, r - start);\n\
+             \x20     let base = ((os / splits) * r + start) * inner + col;\n\
+             \x20     for (var j = lid.y; j < len; j += 4u) {{ acc = {comb}(acc, {cast}(X[base + j * inner])); }}\n\
+             \x20   }} else {{\n\
+             \x20     let base = os * r * inner + col;\n\
+             \x20     for (var i = lid.y; i < r; i += 4u) {{ acc = {comb}(acc, {cast}(X[base + i * inner])); }}\n\
+             \x20   }}\n\
+             \x20 }}\n\
+             \x20 partial[lid.y * 64u + lid.x] = acc;\n\
+             \x20 workgroupBarrier();\n\
+             \x20 if (lid.y == 0u && os < outer_s && col < inner) {{\n\
+             \x20   Y[os * inner + col] = {out_cast}({comb}({comb}(partial[lid.x], partial[64u + lid.x]), {comb}(partial[128u + lid.x], partial[192u + lid.x])) * pf(2u));\n\
+             \x20 }}\n\
+             }}\n",
             include_str!("../../shaders/reduce_cols.wgsl"),
             emit_binds(&[("X", x_ty)], &[("Y", y_ty)])
         ),
