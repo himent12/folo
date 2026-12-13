@@ -26,6 +26,7 @@ struct StepVisibleSig {
     spe: u64,
     pct: u32,
     sidebar_bar_px: u32,
+    sidebar_eta: Option<u64>,
     table_bar_px: u32,
     ahead_eta: Option<String>,
     stop_epoch_done: bool,
@@ -760,7 +761,12 @@ impl FoloApp {
         let scale = self.last_scale_factor.max(1.0);
         let progress = r.progress().clamp(0.0, 1.0);
         let bar_px = |w: f32| if w > 0.0 { (progress * w * scale).round() as u32 } else { 0 };
-        let pct = if is_sidebar_live { (progress * 100.0).round_ties_even() as u32 } else { 0 };
+        let pct = if is_sidebar_live { r.progress_percent() } else { 0 };
+        let sidebar_eta = if is_sidebar_live && !self.narrow && !self.sidebar_collapsed {
+            super::chrome::sidebar_eta(r, self.store.run_is_stale(r))
+        } else {
+            None
+        };
         let ahead_eta = if let Route::Run(open) = &self.route
             && open != run_id
             && let Some(runs) = self.store.runs.ready()
@@ -781,6 +787,7 @@ impl FoloApp {
             spe: r.steps_per_epoch,
             pct,
             sidebar_bar_px: bar_px(sidebar_w),
+            sidebar_eta,
             table_bar_px: bar_px(table_w),
             ahead_eta,
             stop_epoch_done,
@@ -806,6 +813,24 @@ mod tests {
             steps_per_epoch: spe,
             epochs,
         })
+    }
+
+    #[test]
+    fn sidebar_only_redraws_for_a_visible_eta_change() {
+        let mut h = AppHarness::open_at(1440., 900.);
+        h.drive(|this, w, cx| {
+            this.navigate(Route::Settings, w, cx);
+            let id = this.store.live_run().unwrap().id.clone();
+            let mut change = |seconds, compact| {
+                this.sidebar_collapsed = compact;
+                this.store.runs.ready_mut().unwrap().iter_mut().find(|r| r.id == id).unwrap().eta_s =
+                    Some(seconds);
+                this.step_visible_sig(&id).unwrap()
+            };
+            assert_eq!(change(185., false), change(181., false));
+            assert_ne!(change(181., false), change(180., false));
+            assert_eq!(change(181., true), change(180., true));
+        });
     }
 
     #[test]

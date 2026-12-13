@@ -44,7 +44,7 @@ export default function Page(props: PageProps) {
 }
 
 css`
-  .page { width: 100%; max-width: calc(var(--size-content-max) + 2 * var(--space-6)); margin: 0 auto; padding: var(--space-6) var(--space-6) var(--space-12); display: flex; flex-direction: column; gap: var(--space-5); }
+  .page { width: 100%; max-width: calc(var(--size-content-max) + 2 * var(--space-6)); margin: 0 auto; padding: var(--space-5) var(--space-6) var(--space-8); display: flex; flex-direction: column; gap: var(--space-4); }
   .page.enter { animation: in var(--dur-slow) var(--ease-out); }
   .page.wide { max-width: none; }
   header { display: grid; grid-template-columns: minmax(min(40%, 240px), 1fr) auto; grid-auto-flow: row dense; align-items: center; column-gap: var(--space-4); row-gap: var(--space-1); }

@@ -300,18 +300,8 @@ impl FoloApp {
                 cx
             ));
         }
-        for (name, ic, route, keys) in [
-            ("Overview", "icons/layout-dashboard.svg", Route::Overview, &["Ctrl", "1"][..]),
-            ("Datasets", "icons/images.svg", Route::Datasets, &["Ctrl", "2"]),
-            ("Runs", "icons/activity.svg", Route::Runs, &["Ctrl", "3"]),
-            ("Models", "icons/box.svg", Route::Models, &["Ctrl", "4"]),
-            ("Benchmarks", "icons/target.svg", Route::Benches, &["Ctrl", "5"]),
-            ("Playground", "icons/scan-eye.svg", Route::Playground, &["Ctrl", "6"]),
-            ("Labeling", "icons/sparkles.svg", Route::LabelJobs, &["Ctrl", "7"]),
-            ("World Models", "icons/layers.svg", Route::World, &["Ctrl", "8"]),
-            ("Settings", "icons/settings.svg", Route::Settings, &["Ctrl", ","]),
-        ] {
-            push_nav!("Go to", ic, name, "", keys, route);
+        for item in crate::app::MAIN_NAV.into_iter().chain([crate::app::SETTINGS_NAV]) {
+            push_nav!("Go to", item.icon, item.label, "", item.keys, item.route);
         }
         for r in self.store.runs.ready().into_iter().flatten() {
             let detail = match r.status {

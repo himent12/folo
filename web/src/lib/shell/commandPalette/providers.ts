@@ -57,10 +57,10 @@ export function buildPaletteItems(src: PaletteItemSources): Item[] {
 
   return [
     ...src.pageCommands.map((c): Item => ({ id: `page-${c.id}`, group: 'This page', label: c.label, match: c.match, keys: c.keys, icon: c.icon, run: c.run })),
-    ...[...mainNav, settingsNav].map((n): Item => ({ id: `nav-${n.id}`, group: 'Go to', label: n.label, keys: n.keys, icon: n.icon, run: go(n.path) })),
+    ...[...mainNav, settingsNav].map((n): Item => ({ id: `nav-${n.id}`, group: 'Go to', label: n.label, keys: n.keys, icon: n.icon,
+      match: n.id === 'label-jobs' ? ['Label images', 'Labeling jobs', 'Agent labeling', 'Claude Code', 'Codex', 'Antigravity'] : undefined, run: go(n.path) })),
     { id: 'new-run', group: 'Actions', label: 'New training run', keys: 'N', icon: Plus, run: go('/runs/new') },
     { id: 'compare', group: 'Actions', label: 'Compare runs', icon: GitCompare, run: go('/runs/compare') },
-    { id: 'label', group: 'Actions', label: 'Label images', match: ['Labeling jobs', 'Claude Code', 'Codex', 'Antigravity'], icon: Tags, run: go('/datasets/label') },
     ...(src.lacksLabel ? [] : [{ id: 'label-new', group: 'Actions', label: 'New labeling job', icon: Plus, run: goNew('label-jobs', '/datasets/label') }]),
     ...(src.benchesOk ? [{ id: 'bench-new', group: 'Actions', label: 'New benchmark', match: ['Benchmark a model', 'Vision benchmark'], icon: Plus, run: goNew('benchmarks', '/benchmarks') }] : []),
     { id: 'world-playground', group: 'Actions', label: 'Open World Playground', match: ['World Models', 'Counterfactual', 'Rollout', 'Interactive world'], icon: Globe, run: go('/world?tab=playground') },

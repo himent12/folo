@@ -183,7 +183,7 @@ impl FoloApp {
                 "Epoch",
                 metric(&t, r.epoch.to_string(), &format!("/ {}", r.epochs), KPI_VALUE, KPI_UNIT)
                     .into_any_element(),
-                Some(format!("{:.0}% complete", r.progress() * 100.)),
+                Some(format!("{}% complete", r.progress_percent())),
             ))
             .child(tile(
                 1,

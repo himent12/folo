@@ -140,6 +140,7 @@ are the order the project was built in; what is open is marked `[ ]` or `[~]`, m
   covers Arena, Breakout and Pong with matched training budgets and fresh starts.
 
 ## M5 — polish
+- [x] Shared Studio and Desktop navigation, SVG artwork, Labeling shortcut, training status and title bar controls
 - [x] README showcase, QUICKSTART, screenshots, llms.txt (#71)
 - [x] dogfooding report 3 (#134) and its fixes: GPU memory released after runs, published weights as models, AMP refused up front, server-built CLI command (#140); eval provenance (#138)
 - [x] test hygiene: every test cleans up its temp dirs, `FOLO_TEST_TMP`, CI fails on leftovers (#160)

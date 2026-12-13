@@ -1,4 +1,5 @@
 // Shared HTML shell: top bar, sidebar, table of contents, search dialog.
+import { readFileSync } from 'node:fs';
 import { NAV, REPO_URL, slugFor } from './config.ts';
 import { relUrl } from './links.ts';
 import { escapeHtml, type Heading } from './markdown.ts';
@@ -22,7 +23,8 @@ export const ICONS = {
   fileText: icon('<path d="M4 2h5.5L13 5.5V14H4V2Z"/><path d="M9.5 2v3.5H13M6 8.5h5M6 11h3.5"/>', 12),
 };
 
-export const LOGO = `<svg class="logo" viewBox="0 0 207 93" width="35.6" height="16" fill="none" aria-hidden="true"><path d="M16 91V29A20 20 0 0 1 36 9h8" stroke="currentColor" stroke-width="16"/><path d="M0 38h38" stroke="currentColor" stroke-width="14"/><circle cx="74" cy="61" r="23" stroke="currentColor" stroke-width="16"/><path d="M125 1v90" stroke="currentColor" stroke-width="16"/><circle cx="176" cy="61" r="31" fill="var(--accent-solid)"/></svg>`;
+const { wordmark } = JSON.parse(readFileSync(new URL('../../design/artwork.json', import.meta.url), 'utf8'));
+export const LOGO = `<svg class="logo" viewBox="0 0 ${wordmark.width} ${wordmark.height}" width="${16 * wordmark.width / wordmark.height}" height="16" fill-rule="evenodd" aria-hidden="true"><path d="${wordmark.ink}" fill="currentColor"/><path d="${wordmark.accent}" fill="var(--accent-line)"/></svg>`;
 
 export interface ShellPage { slug: string; title: string; description: string; main: string; kind: 'doc' | 'landing' }
 

@@ -23,7 +23,7 @@ const table: [RouteName, RegExp, string[]][] = [
 ];
 
 const SECTION: Partial<Record<RouteName, string>> = {
-  dataset: 'datasets', 'label-jobs': 'datasets', 'label-job': 'datasets',
+  dataset: 'datasets', 'label-job': 'label-jobs',
   run: 'runs', 'run-new': 'runs', 'run-compare': 'runs', model: 'models',
   benchmark: 'benchmarks', 'bench-entry': 'benchmarks', 'bench-compare': 'benchmarks', 'bench-loop': 'benchmarks',
 };
