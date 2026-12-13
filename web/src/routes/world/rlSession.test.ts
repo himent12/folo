@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ApiError } from '$lib/api/client';
 import type { WorldRlExperiment } from '$lib/api/types';
+import recorded from '../../../../design/rl-example.json';
 import { DEFAULT_RL, RlSession, sessionFor, validSeed } from './rlSession';
 
 function run(phase: WorldRlExperiment['phase']): WorldRlExperiment {
@@ -71,7 +72,14 @@ describe('RL Lab session', () => {
     const client = api(), s = new RlSession(client);
     s.resume();
     await s.start();
-    for (const invalid of [run('completed'), { ...run('actor_training'), error: 'stale failure' }, { ...run('actor_training'), world_losses: [NaN] }, { ...run('evaluating'), progress: 2 }]) {
+    const earlyDone = structuredClone(recorded) as WorldRlExperiment;
+    earlyDone.id = 'trial-1';
+    earlyDone.config = DEFAULT_RL;
+    earlyDone.report!.replay[0]!.done = true;
+    for (const invalid of [
+      run('completed'), earlyDone, { ...run('actor_training'), error: 'stale failure' },
+      { ...run('actor_training'), world_losses: [NaN] }, { ...run('evaluating'), progress: 2 },
+    ]) {
       client.worldRl.mockResolvedValueOnce(invalid);
       await s.refresh();
       expect(s.error.get()).toContain('invalid RL Lab experiment');

@@ -126,7 +126,7 @@ function Returns(props: { report: WorldRlReport }) {
 }
 
 /** Step-by-step metrics, available as soon as the first world update arrives. */
-export function LearningCurve(props: { run: WorldRlExperiment }) {
+function LearningCurve(props: { run: WorldRlExperiment }) {
   const selected = signal<Metric | null>(null);
   const metric = computed<Metric>(() => selected.get() ?? (props.run.curve.length ? 'imagined_return' : 'world_loss'));
   const series = computed(() => {
@@ -153,12 +153,18 @@ export function LearningCurve(props: { run: WorldRlExperiment }) {
   );
 }
 
-export default function RlResults(props: { run: WorldRlExperiment; report: WorldRlReport }) {
+// Keep the same metric picker mounted while the replay and measured results arrive.
+export default function RlResults(props: { run: WorldRlExperiment }) {
+  const report = () => props.run.report;
+  const analysis = signal<HTMLElement>();
+  effect(() => {
+    if (report()) analysis.get()?.querySelector('select:focus')?.scrollIntoView({ block: 'nearest' });
+  });
   return (
-    <div class="results" data-rl-report>
-      <Key when={props.report}><Replay frames={props.report.replay} /></Key>
-      <div class="analysis">
-        <Returns report={props.report} />
+    <div class="results" class:solo={!report()} data-rl-report={report() ? '' : undefined}>
+      {report() ? <Key when={report()}><Replay frames={report()!.replay} /></Key> : null}
+      <div class="analysis" ref={analysis}>
+        {report() ? <Returns report={report()!} /> : null}
         <LearningCurve run={props.run} />
       </div>
     </div>
@@ -167,6 +173,7 @@ export default function RlResults(props: { run: WorldRlExperiment; report: World
 
 css`
   .results { display: grid; grid-template-columns: minmax(280px, 2fr) minmax(0, 3fr); gap: var(--space-4); align-items: start; }
+  .results.solo { grid-template-columns: minmax(0, 1fr); }
   .analysis, .returns, .transport { min-width: 0; display: grid; gap: var(--space-4); }
   .returns, .transport { gap: var(--space-3); }
   .stage { display: grid; place-items: center; min-height: 224px; padding: var(--space-4); background: var(--bg-inset); border-block-end: 1px solid var(--line-subtle); }

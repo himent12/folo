@@ -46,8 +46,8 @@ function validSnapshot(r: WorldRlExperiment): boolean {
     && [report.actor_steps, report.critic_steps, report.world_steps, report.episodes, report.max_steps].every((n) => Number.isSafeInteger(n) && n > 0)
     && [report.random_return, report.baseline_return, report.trained_return].every(Number.isFinite)
     && Array.isArray(report.replay) && report.replay.length <= Math.min(64, report.max_steps)
-    && report.replay.every((f) => typeof f?.action === 'string' && typeof f.done === 'boolean' && Number.isFinite(f.reward)
-      && validFrameImage(f.png_base64));
+    && report.replay.every((f, i) => typeof f?.action === 'string' && typeof f.done === 'boolean'
+      && (!f.done || i === report.replay.length - 1) && Number.isFinite(f.reward) && validFrameImage(f.png_base64));
 }
 
 export class RlSession {

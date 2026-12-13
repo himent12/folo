@@ -5,7 +5,7 @@ import type { Api } from '$lib/api/client';
 import { MockApi } from '$lib/api/mock';
 import { FEATURE_WORLD_MODELS, FEATURE_WORLD_RL, type WorldRlExperiment } from '$lib/api/types';
 import recording from '../../../design/rl-example.json';
-import { btn, click, openRoute, q, teardownRoute, textOf, typeIn, until } from './routeTestHarness.testing';
+import { btn, chooseOpt, click, openRoute, q, teardownRoute, textOf, typeIn, until } from './routeTestHarness.testing';
 import World from './World';
 import RlResults from './world/RlResults';
 import { DEFAULT_RL, signed } from './world/rlSession';
@@ -60,18 +60,32 @@ describe('RL Lab', () => {
   });
 
   it('stops playback and returns to the first frame when a report is replaced directly', async () => {
-    const data = signal(recording.report);
+    const data = signal(recording as WorldRlExperiment);
     const { target } = openRoute('/world?tab=rl', () =>
-      <RlResults run={recording as WorldRlExperiment} report={data.get()} />);
+      <RlResults run={data.get()} />);
     const slider = () => q<HTMLInputElement>('input[type="range"]', target);
     await until(slider, 'replay controls');
     typeIn(slider()!, 3);
     click(btn(target, 'Play'));
     expect(textOf(target)).toContain('Pause');
-    data.set({ ...recording.report, replay: recording.report.replay.slice(0, 2) });
+    data.set({ ...data.peek(), report: { ...recording.report, replay: recording.report.replay.slice(0, 2) } });
     await until(() => slider()?.value === '1', 'new replay');
     expect(textOf(target)).not.toContain('Pause');
     expect(q<HTMLImageElement>('img', target)?.alt).toContain('step 1,');
+  });
+
+  it('keeps the selected policy metric and keyboard focus when measured returns arrive', async () => {
+    const run = signal<WorldRlExperiment>({ ...recording as WorldRlExperiment, phase: 'evaluating', report: null });
+    const { target } = openRoute('/world?tab=rl', () => <RlResults run={run.get()} />);
+    const metric = await until(() => q<HTMLSelectElement>('[aria-label="Training metric"]', target), 'learning curve');
+    metric.focus();
+    chooseOpt(metric, 'entropy');
+    expect(q('[data-rl-report]', target)).toBeNull();
+    run.set(recording as WorldRlExperiment);
+    await until(() => q('[data-rl-report]', target), 'measured results');
+    expect(document.activeElement).toBe(metric);
+    expect(metric.value).toBe('entropy');
+    expect(textOf(target)).toContain('Higher entropy means less predictable actions.');
   });
 
   it('validates the seed and starts and stops the right server experiment', async () => {

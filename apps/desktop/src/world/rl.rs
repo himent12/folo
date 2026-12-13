@@ -172,8 +172,11 @@ impl Snapshot {
             {
                 return Err(invalid());
             }
-            for frame in &report.replay {
-                if !frame.reward.is_finite() || frame.png_base64.len() > 64 * 1024 {
+            for (i, frame) in report.replay.iter().enumerate() {
+                if (frame.done && i + 1 != report.replay.len())
+                    || !frame.reward.is_finite()
+                    || frame.png_base64.len() > 64 * 1024
+                {
                     return Err(invalid());
                 }
                 let bytes = STANDARD.decode(&frame.png_base64).map_err(|_| invalid())?;
@@ -355,6 +358,9 @@ mod tests {
         assert!(Snapshot::decode(run).is_err());
         let mut run = recorded();
         run.world_losses.pop();
+        assert!(Snapshot::decode(run).is_err());
+        let mut run = recorded();
+        run.report.as_mut().unwrap().replay[0].done = true;
         assert!(Snapshot::decode(run).is_err());
         let mut run = recorded();
         run.report.as_mut().unwrap().replay[0].reward = f32::INFINITY;

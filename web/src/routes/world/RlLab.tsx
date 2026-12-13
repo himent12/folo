@@ -3,7 +3,7 @@ import Download from '$icons/download';
 import Play from '$icons/play';
 import RefreshCw from '$icons/refresh-cw';
 import Square from '$icons/square';
-import { computed, css, effect, onCleanup, untrack } from 'fw';
+import { computed, css, effect, Key, onCleanup, untrack } from 'fw';
 import { hub } from '$lib/api/index';
 import { hasFeature } from '$lib/api/queue';
 import { FEATURE_WORLD_RL, type SystemInfo, type WorldRlEnvironment, type WorldRlExperiment } from '$lib/api/types';
@@ -16,7 +16,7 @@ import Panel from '$lib/ui/Panel';
 import Progress from '$lib/ui/Progress';
 import Segmented from '$lib/ui/Segmented';
 import recorded from '../../../../design/rl-example.json';
-import RlResults, { LearningCurve } from './RlResults';
+import RlResults from './RlResults';
 import { phaseNames, sessionFor, validSeed } from './rlSession';
 
 const example = recorded as WorldRlExperiment;
@@ -98,21 +98,15 @@ export default function RlLab(props: { system?: SystemInfo }) {
         {shown().report ? <Button icon={Download} size="sm" onclick={save}>Export JSON</Button> : null}
       </div>
 
-      {shown().report ? (
-        <RlResults run={shown()} report={shown().report!} />
-      ) : (
-        <>
-          {s().running ? (
-            <div class="progress" role="status">
-              <span>{phaseNames[shown().phase]}{shown().phase === 'actor_training' ? ` · ${shown().curve.length} / ${shown().config.iterations}` : ''}</span>
-              <span class="num">{Math.floor(shown().progress * 100)}%</span>
-              <Progress label="Experiment progress" value={shown().progress} />
-            </div>
-          ) : null}
-          {shown().error ? <p class="warning" role="alert">{shown().error}</p> : null}
-          {shown().world_losses.length > 0 ? <LearningCurve run={shown()} /> : null}
-        </>
-      )}
+      {s().running ? (
+        <div class="progress" role="status">
+          <span>{phaseNames[shown().phase]}{shown().phase === 'actor_training' ? ` · ${shown().curve.length} / ${shown().config.iterations}` : ''}</span>
+          <span class="num">{Math.floor(shown().progress * 100)}%</span>
+          <Progress label="Experiment progress" value={shown().progress} />
+        </div>
+      ) : null}
+      {shown().error ? <p class="warning" role="alert">{shown().error}</p> : null}
+      {shown().world_losses.length > 0 ? <Key when={shown().id}><RlResults run={shown()} /></Key> : null}
     </div>
   );
 }
