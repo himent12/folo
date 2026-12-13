@@ -146,10 +146,21 @@ impl EpisodeMoments {
     }
 }
 
+// Return the deviation from the old mean. Pair it with a deviation from the
+// new mean of a second signal to update their centered product.
+fn observe_sample([mean, squares]: &mut [f64; 2], x: f64, inv: f64) -> f64 {
+    let dx = x - *mean;
+    *mean += dx * inv;
+    *squares += dx * (x - *mean);
+    dx
+}
+
 struct Motion {
     n: f64,
+    // Discrete counts, or continuous control means and centered sums of squares.
     actions: Vec<[f64; 2]>,
     shifts: Vec<[f64; 2]>,
+    // Conditional means for discrete actions, centered cross-products for controls.
     cross: Vec<f64>,
 }
 
@@ -173,6 +184,7 @@ impl Motion {
                 continue;
             }
             self.n += 1.;
+            let inv = 1. / self.n;
             let (before, after) = (ep.feature_slice(t), ep.feature_slice(t + 1));
             let action = match actions {
                 ActionSpace::Discrete { .. } => {
@@ -184,9 +196,8 @@ impl Motion {
                     for (a, u) in controls.iter_mut().enumerate() {
                         let x = f64::from(ep.episode.actions_continuous[t * dim + a]);
                         let (lo, hi) = (f64::from(low[a]), f64::from(high[a]));
-                        *u = 2. * (x - lo) / (hi - lo) - 1.;
-                        self.actions[a][0] += *u;
-                        self.actions[a][1] += *u * *u;
+                        let control = 2. * (x - lo) / (hi - lo) - 1.;
+                        *u = observe_sample(&mut self.actions[a], control, inv);
                     }
                     None
                 }
@@ -196,13 +207,12 @@ impl Motion {
                 let j = if i < k { i } else { nc + i - k };
                 // Clip jumps caused by respawns or sudden changes in detection confidence.
                 let v = (f64::from(after[j]) - f64::from(before[j])).clamp(-0.16, 0.16);
-                stats[0] += v;
-                stats[1] += v * v;
+                observe_sample(stats, v, inv);
                 if let Some(a) = action {
-                    row[a] += v;
+                    row[a] += (v - row[a]) / self.actions[a][0];
                 } else {
                     for (c, u) in row.iter_mut().zip(&controls) {
-                        *c += v * u;
+                        *c += (v - stats[0]) * u;
                     }
                 }
             }
@@ -214,27 +224,29 @@ impl Motion {
         let dim = self.actions.len();
         // Estimate displacement per action (or per unit control). Suppress axes on
         // which most movement cannot be explained by the logged action.
-        for ([sum, squares], row) in self.shifts.iter().zip(self.cross.chunks_exact_mut(dim)) {
-            let mean = sum / self.n;
+        for (&[mean, squares], row) in self.shifts.iter().zip(self.cross.chunks_exact_mut(dim)) {
             let mut explained = 0.;
             for (effect, &[x, xx]) in row.iter_mut().zip(&self.actions) {
                 let divisor = match space {
                     ActionSpace::Discrete { .. } => x,
-                    ActionSpace::Continuous { .. } => xx - x * x / self.n,
+                    ActionSpace::Continuous { .. } => xx,
                 };
                 ensure_omni!(
                     divisor > 1e-8,
                     "replay needs variation in every control or coverage of every action"
                 );
-                *effect = (*effect - mean * x) / divisor;
+                match space {
+                    ActionSpace::Discrete { .. } => *effect -= mean,
+                    ActionSpace::Continuous { .. } => *effect /= divisor,
+                }
                 explained += divisor * *effect * *effect;
             }
-            // A constant drift can also leave roundoff when we subtract the mean.
-            if explained <= f64::EPSILON * squares {
+            // Ignore cancellation noise in the action effects before normalizing.
+            if explained <= f64::EPSILON * (squares + self.n * mean * mean) {
                 row.fill(0.);
                 continue;
             }
-            let variance = (squares / self.n - mean * mean).max(0.);
+            let variance = squares / self.n;
             let reliability = (explained / self.n / (variance + 1e-5)).clamp(0., 1.).sqrt();
             for m in row {
                 *m *= reliability;
@@ -348,5 +360,34 @@ mod tests {
             })
             .collect();
         assert_eq!(EpisodeMoments::slopes(&episodes), [0.]);
+    }
+
+    #[test]
+    fn continuous_fit_separates_fixed_drift_from_controlled_motion() {
+        let space =
+            ActionSpace::Continuous { dim: 1, names: vec!["control".into()], low: vec![-1.], high: vec![1.] };
+        let mut motion = Motion::new(2, &space);
+        // A rare change of control affects only the vertical displacement. The
+        // fixed horizontal drift is a difference of two representable f32 values.
+        for (count, delta) in [(1, 1. / 8192.), (4095, 0.)] {
+            let episode = OmniRlEpisode {
+                num_frames: 2,
+                frame_shape: [1, 1, 1],
+                frames: vec![0., 0.],
+                actions_discrete: vec![],
+                actions_continuous: vec![0.75 + delta],
+                rewards: Some(vec![1.]),
+                dones: vec![DoneFlag::Running],
+            };
+            let features = vec![2_f32.powi(-44), 0., 0., 0., 0.125, 0., delta, 0.];
+            let cached =
+                CachedRlEpisode::new(episode, features, 4, OmniRlFeatureMode::ObjectRelations, None, 1.);
+            for _ in 0..count {
+                motion.observe(&cached, 2, &space);
+            }
+        }
+        assert_eq!(motion.cross[0], 0.);
+        assert!(motion.actions[0][1] > 1e-8);
+        assert!((motion.cross[2] / motion.actions[0][1] - 1.).abs() < 1e-8);
     }
 }
