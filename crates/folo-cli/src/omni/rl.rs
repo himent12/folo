@@ -146,7 +146,7 @@ pub(super) fn rl_train(args: OmniRlTrainArgs, out: Out) -> Result<(), CliError> 
     let solver = args.solver.to_solver();
     let sample = SampleConfig::new(solver, args.steps).with_deterministic_init(args.ranked);
     let mut train_cfg = if args.ranked {
-        OmniRlTrainConfig::ranked()
+        OmniRlTrainConfig::ranked_for_model(&meta.model)
     } else if args.sota {
         OmniRlTrainConfig::sota()
     } else {

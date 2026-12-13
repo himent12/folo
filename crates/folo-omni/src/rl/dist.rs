@@ -294,16 +294,18 @@ impl OmniPolicyDist {
         action_space: &ActionSpace,
         rng: &mut Rng,
     ) -> Result<(Vec<Action>, Option<Tensor>)> {
-        self.sample_grouped(action_space, rng, 1)
+        self.sample_grouped(action_space, rng, 1, false)
     }
 
-    /// For discrete siblings, use the same uniform quantile in each policy's
-    /// inverse CDF. This couples the continuations without changing their marginals.
+    /// Siblings share a uniform quantile or standard normal draw. For continuous
+    /// root pairs, reflect the second draw before applying the policy and tanh.
+    /// Each lane still samples from its own policy.
     pub(super) fn sample_grouped(
         &self,
         action_space: &ActionSpace,
         rng: &mut Rng,
         group: usize,
+        mirror_root: bool,
     ) -> Result<(Vec<Action>, Option<Tensor>)> {
         const C: &str = "OmniPolicyDist::sample_actions";
         validate_action_space_bounds(action_space, "OmniPolicyDist::sample_actions_with_raw")?;
@@ -338,10 +340,18 @@ impl OmniPolicyDist {
                 ensure_omni!(*dim == d, "{C}: ActionSpace dim ({dim}) != mean ({d})");
                 let (mv, sv) = (to_cpu_f32_vec(mean)?, to_cpu_f32_vec(&self.clamped_log_std()?.exp()?)?);
                 let (mut raw_u_buf, mut out) = (Vec::with_capacity(b * d), Vec::with_capacity(b));
+                let mut noise = vec![0.0; d];
                 for row in 0..b {
-                    let act = (0..d)
-                        .map(|i| {
-                            let u = mv[row * d + i] + sv[row * d + i] * rng.normal();
+                    let first = row.is_multiple_of(group);
+                    if first {
+                        noise.fill_with(|| rng.normal());
+                    }
+                    let act = noise
+                        .iter()
+                        .enumerate()
+                        .map(|(i, &z)| {
+                            let z = if mirror_root && !first { -z } else { z };
+                            let u = mv[row * d + i] + sv[row * d + i] * z;
                             raw_u_buf.push(u);
                             squash_u_to_bound(u, low[i], high[i])
                         })

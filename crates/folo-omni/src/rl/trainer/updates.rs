@@ -14,10 +14,19 @@ use super::super::episodes::OfflineCriticBatch;
 use super::super::model::expected_q_actor_loss;
 use super::{OmniRlTrainer, ranking};
 
-pub(super) enum ActorSignal {
-    Advantages(Tensor),
-    ExpectedQ,
-    Ranked { targets: Tensor, group: usize },
+pub(super) struct ActorSignal {
+    /// Present for V critics. Q critics use the exact policy expectation.
+    pub advantages: Option<Tensor>,
+    pub ranking: Option<(Tensor, usize)>,
+}
+
+impl ActorSignal {
+    /// Keep a weak long-horizon objective when comparing the sampled actions.
+    fn with_ranking(&self, base: Tensor, scores: impl FnOnce() -> Result<Tensor>) -> Result<Tensor> {
+        let Some((targets, group)) = &self.ranking else { return Ok(base) };
+        let rank = ranking::loss(&scores()?, targets, *group)?;
+        Ok(rank.add(&base.mul_scalar(0.05)?)?)
+    }
 }
 
 fn scalar_to_f32(t: &Tensor) -> Result<f32> {
@@ -248,7 +257,7 @@ impl<M: OmniModel> OmniRlTrainer<M> {
         bc_batch: Option<&(Tensor, Vec<Action>)>,
         mpc_distill_batch: Option<&(Tensor, Vec<Action>)>,
     ) -> Result<(f32, f32)> {
-        let use_q = !matches!(signal, ActorSignal::Advantages(_));
+        let use_q = self.actor_critic.config().use_q_critic;
         let ppo_epochs = self.cfg.ppo_epochs;
         let ppo_clip = self.cfg.ppo_clip_eps;
         let return_scale = self.actor_critic.return_normalizer.scale();
@@ -260,7 +269,7 @@ impl<M: OmniModel> OmniRlTrainer<M> {
                     let q = self.actor_critic.predict_q_values(imag_feats)?.detach();
                     let pi_old = self.actor_critic.forward_actor(imag_feats)?.discrete_probs()?.detach();
                     Ok((Some(q), Some(pi_old), None))
-                } else if ppo_clip > 0.0 {
+                } else if ppo_clip > 0.0 || signal.ranking.is_some() {
                     let dist0 = self.actor_critic.forward_actor(imag_feats)?;
                     Ok((
                         None,
@@ -297,17 +306,11 @@ impl<M: OmniModel> OmniRlTrainer<M> {
                         let _ng = no_grad();
                         mean_ent_out = scalar_to_f32(&ent_mean)?;
                     }
-                    if let ActorSignal::Ranked { targets, group } = signal {
-                        // Anchor the actor weakly to long-run value estimates while
-                        // the direct root comparisons drive the policy update.
-                        let sampled = flat_disc_idx.expect("discrete action indices for Q critics");
-                        let rank = ranking::loss(&dist, sampled, targets, *group)?;
-                        rank.add(&q_loss.mul_scalar(0.05)?)?
-                    } else {
-                        q_loss
-                    }
+                    signal.with_ranking(q_loss, || {
+                        dist.log_prob_discrete(flat_disc_idx.expect("discrete action indices for Q critics"))
+                    })?
                 } else {
-                    let ActorSignal::Advantages(adv_t) = signal else { unreachable!() };
+                    let adv_t = signal.advantages.as_ref().expect("advantages for V critics");
                     let log_probs = self.sampled_log_probs(&dist, flat_disc_idx, flat_raw_u)?;
                     let entropy =
                         (self.cfg.entropy_coef > 0.0 || is_last_epoch).then(|| dist.entropy()).transpose()?;
@@ -315,21 +318,27 @@ impl<M: OmniModel> OmniRlTrainer<M> {
                         let _ng = no_grad();
                         mean_ent_out = scalar_to_f32(&ent.detach().mean_all()?)?;
                     }
-                    let pg_loss = if let Some(ref old_lp) = old_log_probs_det {
-                        let ratio = log_probs.sub(old_lp)?.clamp(-20.0, 20.0)?.exp()?;
+                    // Subtracting the rollout log density cancels the squash Jacobian
+                    // and action bounds even when the mean is far from zero.
+                    let relative = old_log_probs_det.as_ref().map(|old| log_probs.sub(old)).transpose()?;
+                    let pg_loss = if ppo_clip > 0.0 {
+                        let ratio =
+                            relative.as_ref().expect("old policy for PPO").clamp(-20.0, 20.0)?.exp()?;
                         let surr1 = ratio.mul(adv_t)?;
                         let surr2 = ratio.clamp(1.0 - ppo_clip, 1.0 + ppo_clip)?.mul(adv_t)?;
                         weights_t.mul(&surr1.minimum(&surr2)?)?.mean_all()?.neg()?
                     } else {
                         weights_t.mul(adv_t)?.mul(&log_probs)?.mean_all()?.neg()?
                     };
-                    if self.cfg.entropy_coef > 0.0 {
+                    let base = if self.cfg.entropy_coef > 0.0 {
                         let weighted_ent =
                             weights_t.mul(entropy.as_ref().expect("entropy computed"))?.mean_all()?;
                         pg_loss.sub(&weighted_ent.mul_scalar(self.cfg.entropy_coef)?)?
                     } else {
                         pg_loss
-                    }
+                    };
+                    signal
+                        .with_ranking(base, || Ok(relative.expect("rollout policy for continuous pairs")))?
                 };
 
                 for (batch_opt, w) in

@@ -25,8 +25,8 @@ pub struct OmniRlTrainConfig {
     pub iterations: usize,
     /// Number of parallel imagination trajectories `B` rolled out per iteration (`>= 1`).
     pub batch_size: usize,
-    /// Compare distinct discrete first actions at each replay root. Uses three
-    /// branches per root (two for binary actions), so the batch must divide evenly.
+    /// Compare actions at each replay root. Use three branches for discrete policies
+    /// with at least three actions, or a pair for binary and continuous policies.
     pub rank_actions: bool,
     /// Imagination rollout horizon `H >= 1` (default `8`).
     pub imagination_horizon: usize,
@@ -168,7 +168,7 @@ impl OmniRlTrainConfig {
         }
     }
 
-    /// Short, matched rollouts for discrete policies. Pair with
+    /// Short, matched rollouts with an imitation anchor for discrete policies. Pair with
     /// [`super::OmniActorCriticConfig::ranked_for_model`] and a trained world model.
     pub fn ranked() -> Self {
         Self {
@@ -182,8 +182,23 @@ impl OmniRlTrainConfig {
         }
     }
 
+    /// Match the ranked preset to the model. Use pairs and no imitation by default
+    /// for continuous controls, where logged actions can be exactly at the bounds.
+    pub fn ranked_for_model(model: &crate::OmniModelConfig) -> Self {
+        let mut cfg = Self::ranked();
+        if matches!(model.action, folo_world::WorldActionConfig::Continuous { .. }) {
+            cfg.bc_weight = 0.0;
+        }
+        cfg
+    }
+
     pub(crate) fn action_group_size(&self, space: &folo_data::world::ActionSpace) -> usize {
-        if self.rank_actions { space.size().min(3) } else { 1 }
+        use folo_data::world::ActionSpace;
+        match space {
+            _ if !self.rank_actions => 1,
+            ActionSpace::Continuous { .. } => 2,
+            ActionSpace::Discrete { names } => names.len().min(3),
+        }
     }
 
     builder_setters! {

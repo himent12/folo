@@ -398,9 +398,10 @@ define_args! {
         /// before applying explicit overrides.
         #[arg(long)]
         pub sota: bool,
-        /// Rank discrete actions from shared replay states. Defaults to 48 branches, two imagined
-        /// steps, object relations, and Q critics. Use a batch divisible by three (two for binary actions).
-        #[arg(long, conflicts_with_all = ["sota", "no_q_critic"])]
+        /// Compare actions from shared replay states using object relations. Defaults to 48
+        /// branches and two imagined steps. Use a batch divisible by three for discrete Q
+        /// policies, or by two for binary actions and mirrored continuous pairs.
+        #[arg(long, conflicts_with = "sota")]
         pub ranked: bool,
         /// RL state feature pooling layout (`legacy`, `geospatial` or `relations`).
         #[arg(long, value_enum)]

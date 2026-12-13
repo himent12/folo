@@ -242,7 +242,7 @@ impl OmniActorCriticConfig {
         }
     }
 
-    /// Compact controller for ranking discrete first actions in object-centric scenes.
+    /// Compact controller for ranking first actions in object-centric scenes.
     pub fn ranked_for_model(model_cfg: &OmniModelConfig) -> Self {
         let feature_mode = OmniRlFeatureMode::ObjectRelations;
         Self {
