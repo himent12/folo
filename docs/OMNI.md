@@ -744,7 +744,15 @@ replay and evaluation starts as below, the two direct fits gave these mean retur
 
 The largest difference was on Snake, where the fitted command response depended on pose.
 Positive returns increased from 210 to 1,002 out of 1,024 evaluations. The four training seeds
-reuse the same 256 evaluation starts and a single frozen world for each game.
+reuse the same 256 evaluation starts and a single frozen world for each game. On four more
+Snake replay seeds (9029, 10319, 31759, 55381) with a fresh set of 256 starts
+(`DISCRETE_SEED = 29_631_847`), mean return rose from −0.420 to 3.676. The new policy
+won 954 paired starts, tied 36 and lost 34.
+
+For continuous actions, the earlier motion fit scored higher on both games where the new
+fit had full support. With seeds 241, 382, 709 and 886, the two means were 4.419 versus
+4.291 on Arena and 1.992 versus 1.979 on Pong. Check both policies on fresh starts before
+choosing one. These comparisons concern direct fits without policy optimization.
 
 **Random replay benchmark.** Append `--sparse SEED` to the `omni_rl` benchmark above. For example,
 `cargo bench -p folo-omni --bench omni_rl -- arena ./arena-nano.folo --sparse 241`.
