@@ -4,7 +4,7 @@
 mod experiment;
 
 use std::collections::VecDeque;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use axum::http::StatusCode;
@@ -30,11 +30,20 @@ struct History {
 
 struct Job {
     state: Mutex<State>,
+    settled: Condvar,
 }
 
 struct State {
     data: WorldRlExperiment,
     finished: Option<Instant>,
+}
+
+impl State {
+    fn cancel(&mut self) {
+        if !self.data.phase.is_terminal() {
+            self.data.phase = Phase::Cancelling;
+        }
+    }
 }
 
 impl Job {
@@ -53,13 +62,6 @@ impl Job {
         edit(&mut state.data);
         state.data.progress = state.data.progress.max(previous);
         Ok(())
-    }
-
-    fn cancel(&self) {
-        let mut state = self.lock();
-        if !state.data.phase.is_terminal() {
-            state.data.phase = Phase::Cancelling;
-        }
     }
 
     fn finish(&self, result: Trial<WorldRlReport>) {
@@ -81,6 +83,7 @@ impl Job {
             }
         }
         state.finished = Some(Instant::now());
+        self.settled.notify_all();
     }
 }
 
@@ -95,7 +98,9 @@ impl Lab {
         self.0.lock().unwrap_or_else(|p| p.into_inner())
     }
 
-    fn reserve(&self, config: WorldRlConfig) -> Result<Arc<Job>> {
+    // Start the worker under the admission lock so shutdown cannot miss it. Publish the new
+    // job and evict old results only after a successful spawn.
+    fn submit<T>(&self, config: WorldRlConfig, start: impl FnOnce(&Arc<Job>) -> Result<T>) -> Result<T> {
         if !(1..=WORLD_RL_MAX_ITERATIONS).contains(&config.iterations) {
             return Err(Error::new(
                 StatusCode::BAD_REQUEST,
@@ -124,56 +129,65 @@ impl Lab {
             report: None,
             error: None,
         };
-        let job = Arc::new(Job { state: Mutex::new(State { data, finished: None }) });
+        let job =
+            Arc::new(Job { state: Mutex::new(State { data, finished: None }), settled: Condvar::new() });
+        let initial = start(&job)?;
         if history.jobs.len() == CAPACITY {
             history.jobs.pop_front();
         }
-        history.jobs.push_back(job.clone());
-        Ok(job)
+        history.jobs.push_back(job);
+        Ok(initial)
     }
 
     pub(super) fn start(&self, config: WorldRlConfig) -> Result<WorldRlExperiment> {
-        let job = self.reserve(config)?;
-        let initial = job.lock().data.clone();
-        let worker = job.clone();
-        std::thread::Builder::new()
-            .name("folo-rl-lab".into())
-            .spawn(move || {
-                let result = std::panic::catch_unwind(|| experiment::run(&worker, config))
-                    .unwrap_or(Err("The RL worker stopped unexpectedly."));
-                worker.finish(result);
-            })
-            .map_err(|_| {
-                job.finish(Err("Could not start the RL worker."));
-                Error::internal("Could not start the RL worker.")
-            })?;
-        Ok(initial)
+        self.submit(config, |job| {
+            let initial = job.lock().data.clone();
+            let worker = job.clone();
+            std::thread::Builder::new()
+                .name("folo-rl-lab".into())
+                .spawn(move || {
+                    let result = std::panic::catch_unwind(|| experiment::run(&worker, config))
+                        .unwrap_or(Err("The RL worker stopped unexpectedly."));
+                    worker.finish(result);
+                })
+                .map_err(|_| Error::internal("Could not start the RL worker."))?;
+            Ok(initial)
+        })
     }
 
     pub(super) fn snapshot(&self, id: &str, cancel: bool) -> Result<WorldRlExperiment> {
         let mut history = self.history();
         history.expire();
-        let job = history.jobs.iter().find(|j| j.lock().data.id == id).ok_or_else(|| {
+        let job = history.jobs.iter().find(|j| j.lock().data.id == id).cloned().ok_or_else(|| {
             Error::new(StatusCode::NOT_FOUND, "world_rl_not_found", "Experiment not found or expired.")
         })?;
+        drop(history);
+        let mut state = job.lock();
         if cancel {
-            job.cancel();
+            state.cancel();
         }
-        Ok(job.lock().data.clone())
+        Ok(state.data.clone())
     }
 
-    pub(super) fn shutdown(&self) {
+    pub(super) fn shutdown(&self, wait: Option<Duration>) {
         let mut history = self.history();
         history.closed = true;
-        if let Some(job) = history.jobs.back() {
-            job.cancel();
+        let Some(job) = history.jobs.back().cloned() else { return };
+        drop(history);
+        let mut state = job.lock();
+        state.cancel();
+        if let Some(wait) = wait {
+            let _settled = job
+                .settled
+                .wait_timeout_while(state, wait, |s| s.finished.is_none())
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
         }
     }
 }
 
 impl Drop for Lab {
     fn drop(&mut self) {
-        self.shutdown();
+        self.shutdown(None);
     }
 }
 

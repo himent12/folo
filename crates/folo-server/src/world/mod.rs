@@ -1,9 +1,10 @@
 //! World models service (`/api/world/*`): built-in environments, episode datasets, training runs,
-//! trained models, and interactive rollout sessions.
+//! trained models, interactive rollout sessions and RL Lab experiments.
 //!
 //! Files: `mod.rs` ([`WorldStore`], [`Worlds`], shared conversions & error helpers), `envs.rs` (built-in
 //! environment catalog), `datasets.rs` (dataset registry, synthetic generation, episode browsing and frame
 //! rendering), `runs/` (FIFO training queue, worker thread, SSE broadcast, metrics and filmstrip samples),
+//! `rl/` (in-memory Omni experiments, cancellation and paired simulator evaluation),
 //! `models.rs` (model catalog, evaluation, export, weight downloads and deletion), and `sessions.rs` (bounded
 //! interactive rollout session pool and non-mutating counterfactual branching).
 
@@ -214,10 +215,14 @@ impl Worlds {
         self.runs.set_tiny_scale(on);
     }
 
-    /// Stops active world training runs cleanly on shutdown.
+    /// Request both cancellations immediately, sharing one graceful shutdown budget.
     pub fn shutdown(&self, wait: Option<Duration>) {
-        self.lab.shutdown();
+        let start = std::time::Instant::now();
+        self.lab.shutdown(None);
         self.runs.shutdown(wait);
+        if let Some(wait) = wait {
+            self.lab.shutdown(Some(wait.saturating_sub(start.elapsed())));
+        }
     }
 
     /// Root `<data_dir>/world` path.

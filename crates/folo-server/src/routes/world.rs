@@ -1,4 +1,4 @@
-//! `/api/world/*` HTTP + SSE route handlers: environments, datasets, training runs + SSE, models, and sessions.
+//! `/api/world/*` HTTP + SSE route handlers: environments, datasets, training runs + SSE, models, sessions and RL Lab.
 
 use std::convert::Infallible;
 

@@ -9,6 +9,18 @@ use crate::{Optimizer, codes};
 #[test]
 fn features_enums_and_forward_compat() {
     assert_eq!((FEATURE_WORLD_MODELS, FEATURE_WORLD_WASM), ("world_models", "world_wasm"));
+    assert_eq!(FEATURE_WORLD_RL, "world_rl");
+    assert_eq!(serde_json::from_str::<WorldRlPhase>(r#""future_stage""#).unwrap(), WorldRlPhase::Unknown);
+    assert!(
+        serde_json::from_value::<WorldRlConfig>(json!({
+            "environment":"arena", "seed":4, "iterations":1, "weights":"unused"
+        }))
+        .is_err()
+    );
+    for game in WorldRlEnvironment::ALL {
+        assert_eq!(WorldRlEnvironment::parse(game.as_str()), Some(game));
+        assert_eq!(serde_json::to_value(game).unwrap(), json!(game.as_str()));
+    }
     for arch in WorldArch::ALL {
         assert_eq!(WorldArch::parse(arch.as_str()), Some(arch));
         assert_eq!(serde_json::to_value(arch).unwrap(), json!(arch.as_str()));

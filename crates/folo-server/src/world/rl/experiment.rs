@@ -7,23 +7,25 @@ use base64::{Engine as _, engine::general_purpose::STANDARD};
 use folo_api::{
     OmniTrainMode, WorldRlConfig, WorldRlFrame, WorldRlPhase as Phase, WorldRlPoint, WorldRlReport,
 };
-use folo_core::rng::Rng as ModelRng;
+use folo_core::{DType, Device, no_grad, rng::Rng as ModelRng};
 use folo_data::world::{
-    Action, EnvConfig, EpisodeTransitions, InMemoryEpisode, InMemoryWorldDataset, Policy, PolicyKind,
-    ScriptedPolicy, create_env, env_entity_classes,
+    EnvConfig, EpisodeTransitions, InMemoryEpisode, InMemoryWorldDataset, Policy, PolicyKind, ScriptedPolicy,
+    create_env, env_entity_classes,
 };
 use folo_data::{Rng, Split, mix_seed};
+use folo_nn::Module;
 use folo_omni::{
-    FoloOmniModel, OmniActorCriticConfig, OmniModelConfig, OmniReflexRunner, OmniRlTrainConfig,
-    OmniRlTrainer, OmniScale, OmniTrainConfig, OmniTrainer,
+    FoloOmniModel, OmniActorCriticConfig, OmniModelConfig, OmniPolicyDist, OmniRlTrainConfig, OmniRlTrainer,
+    OmniScale, OmniTrainConfig, OmniTrainer,
 };
-use folo_world::{OdeSolver, SampleConfig, WorldActionConfig};
+use folo_world::{OdeSolver, SampleConfig, WorldActionConfig, images_to_context_tensor};
 
 use super::{Job, Trial};
 use crate::world::encode_png;
 
 const TRAIN_EPISODES: u32 = 4;
-const TRAIN_STEPS: u32 = 12;
+// A Breakout serve must travel to the bricks and back before paddle control matters.
+const TRAIN_STEPS: u32 = EVAL_STEPS;
 const WORLD_UPDATES: u64 = 10;
 const EVAL_EPISODES: u32 = 3;
 const EVAL_STEPS: u32 = 32;
@@ -41,7 +43,12 @@ fn collect(job: &Job, config: WorldRlConfig) -> Trial<InMemoryWorldDataset> {
     let mut episodes = Vec::new();
     for i in 0..TRAIN_EPISODES {
         job.update(|s| s.progress = 0.05 * i as f32 / TRAIN_EPISODES as f32)?;
-        let mut policy = ScriptedPolicy::new(PolicyKind::default());
+        // Include a tracked paddle and uncontrolled play as well as mixed exploration.
+        let mut policy = ScriptedPolicy::new(match i {
+            0 => PolicyKind::Expert,
+            1 => PolicyKind::Random { sticky_prob: 0. },
+            _ => PolicyKind::default(),
+        });
         let seed = mix_seed(&[config.seed as u64, 1, i as u64]);
         let mut rng = Rng::derive(&[seed, 2]);
         let mut obs = env.reset(seed);
@@ -96,7 +103,7 @@ fn fit_world(job: &Job, config: WorldRlConfig, data: Arc<InMemoryWorldDataset>) 
         FoloOmniModel::new(cfg, &mut ModelRng::seed(seed)).map_err(|_| "Could not initialize Omni.")?;
     let train = OmniTrainConfig {
         mode: OmniTrainMode::WorldSelfSupervised,
-        seed,
+        seed: mix_seed(&[config.seed as u64, 7]),
         epochs: 1,
         batch_size: 4,
         warmup_epochs: 0.,
@@ -122,12 +129,12 @@ fn fit_world(job: &Job, config: WorldRlConfig, data: Arc<InMemoryWorldDataset>) 
                         })
                         .is_err()
                 {
-                    stop.store(true, Ordering::Relaxed);
+                    stop.store(true, Ordering::Release);
                 }
             }),
         )
         .map_err(|_| "Omni world training failed.")?;
-    if stop.load(Ordering::Relaxed) || result.steps_completed != WORLD_UPDATES {
+    if stop.load(Ordering::Acquire) || result.steps_completed != WORLD_UPDATES {
         return Err("World training stopped before all optimizer steps were applied.");
     }
     Ok(trainer.into_model())
@@ -152,13 +159,11 @@ fn evaluate(
     let game = config.environment.as_str();
     let mut env = create_env(game, settings(EVAL_STEPS)).map_err(|_| "Could not start evaluation.")?;
     let space = env.action_space();
-    let train = trainer.config();
-    let mut runner = OmniReflexRunner::new(train.nms.clone(), train.iou_alpha)
-        .map_err(|_| "Could not create the evaluation controller.")?;
-    runner.set_actor_only(true);
+    let _guard = no_grad();
+    let actor = trainer.actor_critic();
     let mut sum = 0.;
     for i in 0..EVAL_EPISODES {
-        runner.reset();
+        let mut previous = None;
         let mut random = ScriptedPolicy::new(PolicyKind::Random { sticky_prob: 0. });
         // Separate from the collection stream. All controllers observe exactly the same starts.
         let seed = mix_seed(&[config.seed as u64, 4, i as u64]);
@@ -176,17 +181,36 @@ fn evaluate(
             let action = if controller == Controller::Random {
                 random.act(game, &space, &obs.info, &mut rng)
             } else {
-                let scores = runner
-                    .step(trainer.world_model(), Some(trainer.actor_critic()), &obs.frame)
-                    .map_err(|_| "Policy inference failed.")?
-                    .policy_scores
-                    .ok_or("Missing action scores.")?;
-                if scores.len() != space.names().len() || !scores.iter().all(|x| x.is_finite()) {
+                // The first frame pads its own history. Later steps use the cached features
+                // from the previous observation, with no detection decoding or simulator hints.
+                let pixels = images_to_context_tensor(
+                    std::slice::from_ref(&obs.frame),
+                    2,
+                    [SIZE as u32; 2],
+                    Device::Cpu,
+                    DType::F32,
+                )
+                .map_err(|_| "Could not encode the observation.")?;
+                let context = trainer
+                    .world_model()
+                    .extract_perception_context_with_prev_n3(&pixels, previous.as_ref())
+                    .map_err(|_| "Could not encode the policy context.")?;
+                let policy = actor
+                    .extract_features_from_ctx(&context, None)
+                    .and_then(|features| actor.forward_actor(features.as_tensor()))
+                    .map_err(|_| "Policy inference failed.")?;
+                previous = Some(context.n3);
+                let OmniPolicyDist::Discrete { logits, .. } = &policy else {
+                    return Err("Expected discrete policy scores.");
+                };
+                if !logits.to_vec::<f32>().is_ok_and(|v| v.iter().all(|x| x.is_finite())) {
                     return Err("Invalid policy scores.");
                 }
-                let ix =
-                    scores.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).ok_or("No action scores.")?.0;
-                Action::Discrete(ix as u32)
+                policy
+                    .greedy_actions(&space)
+                    .map_err(|_| "Invalid policy action.")?
+                    .pop()
+                    .ok_or("Missing policy action.")?
             };
             obs = env.step(&action);
             sum += obs.reward;
@@ -215,24 +239,26 @@ pub(super) fn run(job: &Job, config: WorldRlConfig) -> Trial<WorldRlReport> {
     let data = Arc::new(collect(job, config)?);
     let world = fit_world(job, config, data.clone())?;
     job.update(|s| s.phase = Phase::Baseline)?;
-    let ac = OmniActorCriticConfig::for_model(world.config());
+    let ac = OmniActorCriticConfig::sota_for_model(world.config()).with_hidden_dim(64);
     let train = OmniRlTrainConfig {
         iterations: config.iterations as usize,
         batch_size: 4,
         imagination_horizon: 2,
         sample: SampleConfig::new(OdeSolver::Euler, 1),
         seed: mix_seed(&[config.seed as u64, 6]),
-        ..Default::default()
+        ..OmniRlTrainConfig::sota()
     };
     let mut trainer = OmniRlTrainer::new(world, ac, train, data.as_ref())
         .map_err(|_| "Could not initialize the actor and critic.")?;
     let mut replay = Vec::new();
+    trainer.actor_critic_mut().actor.eval();
     let random_return = evaluate(job, config, &trainer, Controller::Random, &mut replay)?;
     let baseline_return = evaluate(job, config, &trainer, Controller::Baseline, &mut replay)?;
     job.update(|s| {
         s.phase = Phase::ActorTraining;
         s.progress = 0.45;
     })?;
+    trainer.actor_critic_mut().actor.train();
     let (mut actor_steps, mut critic_steps) = (0, 0);
     for iteration in 1..=config.iterations {
         let step = trainer.train_iterations(1).map_err(|_| "Actor-critic training failed.")?;
@@ -258,6 +284,7 @@ pub(super) fn run(job: &Job, config: WorldRlConfig) -> Trial<WorldRlReport> {
         })?;
     }
     job.update(|s| s.phase = Phase::Evaluating)?;
+    trainer.actor_critic_mut().actor.eval();
     let trained_return = evaluate(job, config, &trainer, Controller::Trained, &mut replay)?;
     Ok(WorldRlReport {
         world_steps: WORLD_UPDATES as u32,

@@ -4,6 +4,13 @@ use folo_api::WorldRlEnvironment as Environment;
 
 use super::*;
 
+impl Lab {
+    // Keep the worker under test control without sleeps or a timing-sensitive start race.
+    fn reserve(&self, config: WorldRlConfig) -> Result<Arc<Job>> {
+        self.submit(config, |job| Ok(job.clone()))
+    }
+}
+
 fn config() -> WorldRlConfig {
     WorldRlConfig { environment: Environment::Arena, seed: 42, iterations: 2 }
 }
@@ -41,7 +48,7 @@ fn concurrent_starts_have_one_winner_until_cancellation_is_acknowledged() {
     assert!(snapshot.error.is_none() && snapshot.report.is_none());
     let next = lab.reserve(config()).unwrap();
     assert_ne!(next.lock().data.id, id);
-    lab.shutdown();
+    lab.shutdown(None);
     assert_eq!(next.lock().data.phase, Phase::Cancelling);
     assert_eq!(lab.start(config()).unwrap_err().body.code, "shutting_down");
 }
@@ -53,8 +60,14 @@ fn rejected_budgets_history_eviction_and_result_expiry() {
         let err = lab.start(WorldRlConfig { iterations, ..config() }).unwrap_err();
         assert_eq!(err.body.code, "invalid_config");
     }
-    let mut ids = Vec::new();
+    let mut ids = Vec::<String>::new();
     for _ in 0..=CAPACITY {
+        if ids.len() == CAPACITY {
+            let failed: Result<()> = lab.submit(config(), |_| Err(Error::internal("spawn rejected")));
+            assert!(failed.is_err());
+            assert_eq!(lab.history().jobs.len(), CAPACITY);
+            assert!(lab.snapshot(&ids[0], false).is_ok());
+        }
         let job = lab.reserve(config()).unwrap();
         ids.push(job.lock().data.id.clone());
         job.finish(Err("Example failure"));
@@ -66,6 +79,34 @@ fn rejected_budgets_history_eviction_and_result_expiry() {
     lab.history().jobs.front().unwrap().lock().finished = Some(Instant::now() - TTL);
     assert_eq!(lab.snapshot(&ids[1], false).unwrap_err().body.code, "world_rl_not_found");
     assert!(lab.snapshot(&ids[2], false).is_ok());
+}
+
+#[test]
+fn shutdown_prevents_new_starts_and_waits_for_acknowledgement() {
+    let lab = Lab::default();
+    let job = lab
+        .submit(config(), |job| {
+            assert!(lab.0.try_lock().is_err(), "start and shutdown are serialized");
+            Ok(job.clone())
+        })
+        .unwrap();
+    lab.shutdown(Some(Duration::ZERO));
+    assert_eq!(job.lock().data.phase, Phase::Cancelling);
+    assert_eq!(lab.start(config()).unwrap_err().body.code, "shutting_down");
+    std::thread::scope(|scope| {
+        scope.spawn(|| job.finish(Err("stopped")));
+        lab.shutdown(Some(Duration::from_secs(5)));
+        assert_eq!(job.lock().data.phase, Phase::Cancelled);
+    });
+}
+
+#[test]
+fn progress_cannot_move_backwards_between_training_stages() {
+    let job = Lab::default();
+    let worker = job.reserve(config()).unwrap();
+    worker.update(|s| s.progress = 0.35000002).unwrap();
+    worker.update(|s| s.progress = 0.35).unwrap();
+    assert_eq!(worker.lock().data.progress, 0.35000002);
 }
 
 #[test]
