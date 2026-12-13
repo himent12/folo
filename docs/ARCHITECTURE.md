@@ -344,7 +344,8 @@ detection with `set_emit_anticipated(false)` fast path and O(1)-forked `anticipa
 `FuturePyramid` detection decoding), `planner/` implements `OmniPlanner` and `ObjectAwareBranchScorer` for Object-Aware
 and TD-MPC2 Policy-Guided GPU MPC (`Exhaustive`, `BeamSearch`, `Cem`, `Mppi`, zero-shot goal switching, and optional
 `WorldValueHead` or `OmniActorCritic` terminal bootstrapping), `rl/` implements native DreamerV3/TD-MPC2 imagination
-Actor-Critic RL (`OmniActorCritic`, `OmniRlTrainer`, Dyna collection, and `.folo` `folo.task = "omni-rl"` persistence),
+Actor-Critic RL (`OmniRlTrainer` and Dyna collection), direct fitting from recorded motion and rewards
+(`OmniActorCritic::fit_from_motion`), and `.folo` `folo.task = "omni-rl"` persistence,
 and `train/` implements pixel-space and latent-space (`WorldVae`) `OmniTrainer` with `OmniObjectiveConfig::sota()`,
 interleaved static-image co-training (`with_aux_vision_dataset`), `freeze_encoder_epochs`, differential LR scales,
 composite `val_psnr_1step + val_map50` checkpoint selection (`OmniBestMetric`), and fast batched GPU validation.

@@ -216,11 +216,12 @@ impl CachedRlEpisode {
     }
 }
 
-pub(crate) fn encode_world_dataset_episodes<M: OmniModel>(
+pub(crate) fn map_encoded_episodes<M: OmniModel, T>(
     ds: &dyn WorldDataset,
     model: &M,
     device: Device,
-) -> Result<Vec<OmniRlEpisode>> {
+    mut consume: impl FnMut(OmniRlEpisode) -> Result<T>,
+) -> Result<Vec<T>> {
     ensure_omni!(!ds.is_empty(), "OmniRlTrainer: dataset has zero episodes");
     let mcfg = model.omni_model().config();
     let codec = model.codec();
@@ -280,7 +281,7 @@ pub(crate) fn encode_world_dataset_episodes<M: OmniModel>(
                 dones,
             };
             episode.validate(&mcfg.action)?;
-            Ok(episode)
+            consume(episode)
         })
         .collect()
 }
