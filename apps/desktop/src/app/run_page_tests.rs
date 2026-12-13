@@ -504,11 +504,11 @@ fn validation_samples_staleness_waiting_live_refresh_evaluated_epoch_and_error_e
         )
     });
     h.assert_keys(&["smp-more", "smp-7"]);
-    assert!(h.keys_with("smp-9").is_empty());
+    h.assert_unmounted(&["smp-9"]);
     h.activate_settle("smp-more");
-    h.assert_keys(&["smp-9"]);
+    h.assert_mounted(&["smp-9"]);
     h.activate_settle("smp-more");
-    assert!(h.keys_with("smp-9").is_empty());
+    h.assert_unmounted(&["smp-9"]);
     let samples = vec![
         clean(),
         mk_sample(

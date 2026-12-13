@@ -384,7 +384,7 @@ mod tests {
                 && !find("Dataset").differs
                 && find("Model").differs
                 && find("Model").off_base == [false, true]
-                && find("Precision").values == ["mixed (f16)", "f32"]
+                && find("Precision").values == ["Mixed precision (f16)", "f32"]
         );
         assert!(
             !same_dataset(&[r_s.clone(), r_other.clone()])
