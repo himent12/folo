@@ -47,7 +47,7 @@ pub struct ReflexOutput {
     /// - `Q(s, a)` (`[A]`) when `is_q_values == true`,
     /// - discrete `log pi(a|s)` (`[A]`) or continuous `tanh(mean)` (`[D]`) when `is_q_values == false`.
     pub policy_scores: Option<Vec<f32>>,
-    /// Optional scalar state value `V(s)` when `ac` uses state-value critics (`is_q_values == false`).
+    /// Optional scalar state value `V(s)` when evaluating state-value critics. Absent in actor-only mode.
     pub state_value: Option<f32>,
     /// `true` when `policy_scores` holds distributional `Q(s, a)` values from a Q-critic ensemble.
     pub is_q_values: bool,
@@ -66,6 +66,7 @@ pub struct OmniReflexRunner {
     nms: NmsConfig,
     iou_alpha: f32,
     use_predictive_fusion: bool,
+    actor_only: bool,
     plans: ForwardPlans,
     plans_enabled: AtomicBool,
     prev_n3: Option<Tensor>,
@@ -83,6 +84,7 @@ impl OmniReflexRunner {
             nms,
             iou_alpha,
             use_predictive_fusion: true,
+            actor_only: false,
             plans: ForwardPlans::new(),
             plans_enabled: AtomicBool::new(true),
             prev_n3: None,
@@ -91,6 +93,13 @@ impl OmniReflexRunner {
             zero_memory: None,
             frame_index: 0,
         })
+    }
+
+    /// Use just the actor on each frame. Discrete scores are log probabilities and continuous
+    /// scores are tanh-transformed means. This skips all critics and returns no state value.
+    /// Defaults to false, which preserves Q scores for Q policies and a value for V policies.
+    pub fn set_actor_only(&mut self, on: bool) {
+        self.actor_only = on;
     }
 
     /// Enable or disable cached GPU [`ForwardPlans`] execution (default `true`).
@@ -356,7 +365,8 @@ impl OmniReflexRunner {
             if has_ac { self.resolve_prev_n3_input(omni, device, dtype, h_op, w_op)? } else { None };
         let track_prev_n3 = context_len >= 2;
 
-        let ac_is_q = ac.is_some_and(|a| a.config().use_q_critic);
+        let actor_only = has_ac && self.actor_only;
+        let ac_is_q = !actor_only && ac.is_some_and(|a| a.config().use_q_critic);
         let feature_mode = ac.map(|a| a.config().feature_mode).unwrap_or_default();
         let ac_is_cont =
             ac.is_some_and(|a| matches!(a.config().action, folo_world::WorldActionConfig::Continuous { .. }));
@@ -389,7 +399,8 @@ impl OmniReflexRunner {
             | (u64::from(use_iou) << 8)
             | (u64::from(track_prev_n3) << 9)
             | (u64::from(ac_is_cont) << 10)
-            | (u64::from(feature_mode == OmniRlFeatureMode::ObjectRelations) << 11);
+            | (u64::from(feature_mode == OmniRlFeatureMode::ObjectRelations) << 11)
+            | (u64::from(actor_only) << 12);
         let dt_tag = match dtype {
             DType::F16 => 1u64,
             _ => 0u64,
@@ -504,7 +515,7 @@ impl OmniReflexRunner {
                         (!used_prior && !eval_o2o).then_some(&cls_maps_det),
                         prev_n3_idx.map(|pi| ins[pi]),
                         mem_idx.map(|mi| ins[mi]),
-                        device,
+                        actor_only,
                     )?;
                     out.push(scores_f32);
                     if let Some(vf) = val_opt_f32 {
@@ -523,7 +534,7 @@ impl OmniReflexRunner {
         let det_cands = iter.next().expect("det_cands");
         let next_prev_n3 = track_prev_n3.then(|| iter.next().expect("next_prev_n3"));
         let scores_t = has_ac.then(|| iter.next().expect("policy_scores"));
-        let val_t = (has_ac && !ac_is_q).then(|| iter.next().expect("state_value"));
+        let val_t = (has_ac && !actor_only && !ac_is_q).then(|| iter.next().expect("state_value"));
 
         // ONE single GPU->CPU batched readback for detections + policy/Q scores + optional value!
         const W: usize = DETECT_RECORD_WORDS;
@@ -639,7 +650,7 @@ impl OmniReflexRunner {
                         (!used_prior && !eval_o2o).then_some(&cls_maps_det),
                         prev_n3_in.as_ref(),
                         mem_in.as_ref(),
-                        device,
+                        self.actor_only,
                     )?;
                     let scores_vec = scores_t.to_device(Device::Cpu)?.to_vec::<f32>()?;
                     let val_scalar = val_t
@@ -652,7 +663,7 @@ impl OmniReflexRunner {
                                 .unwrap_or(f32::NAN))
                         })
                         .transpose()?;
-                    (Some(scores_vec), val_scalar, actor_critic.config().use_q_critic)
+                    (Some(scores_vec), val_scalar, !self.actor_only && actor_critic.config().use_q_critic)
                 } else {
                     (None, None, false)
                 };
@@ -702,12 +713,12 @@ fn eval_reflex_ac(
     class_maps: Option<&[Tensor; 3]>,
     prev_n3: Option<&Tensor>,
     mem: Option<&Tensor>,
-    device: Device,
+    actor_only: bool,
 ) -> Result<(Tensor, Option<Tensor>)> {
     let s3 = policy_class_map(omni, neck_raw, class_maps, ac.config().feature_mode)?;
     let delta_n3 = match prev_n3 {
         Some(pn3) => neck_raw.n3.sub(pn3)?,
-        None => Tensor::zeros_with(neck_raw.n3.dims(), neck_raw.n3.dtype(), device)?,
+        None => Tensor::zeros_with(neck_raw.n3.dims(), neck_raw.n3.dtype(), neck_raw.n3.device())?,
     };
     let feats = extract_rl_features_from_parts(
         &neck_raw.n3,
@@ -717,7 +728,7 @@ fn eval_reflex_ac(
         mem,
         ac.config().feature_mode,
     )?;
-    if ac.config().use_q_critic {
+    if !actor_only && ac.config().use_q_critic {
         return Ok((match_dtype(&ac.predict_q_values(feats.as_tensor())?, DType::F32)?, None));
     }
     let dist = ac.forward_actor(feats.as_tensor())?;
@@ -725,8 +736,9 @@ fn eval_reflex_ac(
         OmniPolicyDist::Discrete { .. } => dist.discrete_log_probs()?,
         OmniPolicyDist::Continuous { mean, .. } => mean.tanh()?,
     };
-    let val = ac.predict_value(feats.as_tensor())?;
-    Ok((match_dtype(&scores, DType::F32)?, Some(match_dtype(&val, DType::F32)?)))
+    let value =
+        if actor_only { None } else { Some(match_dtype(&ac.predict_value(feats.as_tensor())?, DType::F32)?) };
+    Ok((match_dtype(&scores, DType::F32)?, value))
 }
 
 #[cfg(test)]
@@ -750,7 +762,7 @@ mod tests {
         let mut runner = OmniReflexRunner::new(nms, 0.25).unwrap();
         let (img0, img1) = (make_img(0), make_img(3));
         let zmem = Tensor::zeros([1, 4, 4, 4]);
-        let ref_q = |img: &Image, prev_n3: Option<&Tensor>| {
+        let ref_features = |img: &Image, prev_n3: Option<&Tensor>| {
             let (_, neck, cls) = model
                 .forward_vision_inner(
                     &image_to_neg_one_tensor(img, Device::Cpu, DType::F32).unwrap(),
@@ -771,18 +783,28 @@ mod tests {
                 q_ac.config().feature_mode,
             )
             .unwrap();
-            (q_ac.predict_q_values(f.as_tensor()).unwrap().to_vec::<f32>().unwrap(), neck.n3)
+            (f, neck.n3)
         };
 
         let out0 = runner.step(&model, Some(&q_ac), &img0).unwrap();
         assert!(out0.frame_index == 0 && out0.is_q_values && !out0.used_prior && out0.state_value.is_none());
-        let (q0_ref, n3_0) = ref_q(&img0, None);
+        let (f0, n3_0) = ref_features(&img0, None);
+        let q0_ref = q_ac.predict_q_values(f0.as_tensor()).unwrap().to_vec::<f32>().unwrap();
         assert!(out0.policy_scores.as_ref().unwrap().iter().zip(&q0_ref).all(|(a, b)| (a - b).abs() < 1e-5));
 
         let out1 = runner.step(&model, Some(&q_ac), &img1).unwrap();
-        let (q1_ref, _) = ref_q(&img1, Some(&n3_0));
+        let (f1, _) = ref_features(&img1, Some(&n3_0));
+        let q1_ref = q_ac.predict_q_values(f1.as_tensor()).unwrap().to_vec::<f32>().unwrap();
         assert!(out1.policy_scores.as_ref().unwrap().iter().zip(&q1_ref).all(|(a, b)| (a - b).abs() < 1e-5));
 
+        runner.reset();
+        runner.set_actor_only(true);
+        let policy = runner.step(&model, Some(&q_ac), &img0).unwrap();
+        let actor = q_ac.forward_actor(f0.as_tensor()).unwrap().discrete_log_probs().unwrap();
+        assert!(!policy.is_q_values && policy.state_value.is_none());
+        assert_eq!(policy.policy_scores.unwrap(), actor.to_vec::<f32>().unwrap());
+
+        runner.set_actor_only(false);
         runner.reset();
         let out0b = runner.step(&model, Some(&q_ac), &img0).unwrap();
         assert_eq!((out0b.frame_index, out0b.policy_scores), (0, out0.policy_scores));

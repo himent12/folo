@@ -471,9 +471,14 @@ a build that supports that layout. The ranking objective is training-only. Pass 
 continue ranking with `--resume`. The saved policy can act greedily without any rollouts.
 
 For greedy control use `OmniActorCritic::select_action` or `select_actions_batched` with
-`greedy = true`. These run the actor evaluated below. With Q critics, `OmniReflexRunner` returns
-action values in `policy_scores` (`is_q_values = true`). Their argmax can differ from the actor's
-choice because only the actor learns the ranking objective.
+`greedy = true`. To run the same actor alongside detection, call
+`OmniReflexRunner::set_actor_only(true)` before stepping the runner. This skips the critics and
+returns discrete log probabilities or continuous tanh means in `policy_scores`, with
+`is_q_values = false` and no `state_value`. For discrete actions, take the highest score.
+
+The default runner evaluates the critic. With Q critics it returns action values instead
+(`is_q_values = true`). Their argmax can differ from the actor's choice because only the actor
+learns the ranking objective. Call `set_actor_only(false)` to restore the default.
 
 **Measure the policy.** Run `cargo bench -p folo-omni --bench omni_rl -- arena /path/to/arena-nano.folo`
 on an AMP-capable GPU. The benchmark also accepts `breakout` and `pong`. Supply a matching 64×64 pixel
