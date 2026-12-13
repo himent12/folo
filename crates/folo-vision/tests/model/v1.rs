@@ -222,7 +222,9 @@ fn v1_backward_fuse_io_transfer_and_cpu_decode_batch_parity() {
     assert!(f32s(&m_tr.backbone.stem.bn.as_ref().unwrap().running_mean).iter().any(|&v| v != 0.0));
 
     // Fuse parity + save/load/export round-trip
-    let mut m = FoloModel::with_rng(ModelConfig::new("n", 3).unwrap(), &mut CoreRng::seed(5)).unwrap();
+    let mut cfg = ModelConfig::new("n", 3).unwrap();
+    cfg.dfl_margin = 4;
+    let mut m = FoloModel::with_rng(cfg, &mut CoreRng::seed(5)).unwrap();
     m.set_classes(vec!["cat".into(), "dog".into(), "bird".into()]).unwrap();
     m.set_imgsz(320);
     randomize_bn_params(&m, 6, (0.8, 1.2), (-0.1, 0.1));
@@ -236,7 +238,18 @@ fn v1_backward_fuse_io_transfer_and_cpu_decode_batch_parity() {
             && back.is_training()
             && module_bits(&back) == module_bits(&m)
             && (back.classes(), back.imgsz()) == (m.classes(), 320)
+            && back.config().dfl_margin == 4
     );
+    // Identical shapes and classes can still describe different box geometry.
+    let mut dst = v1_model("n", 3);
+    dst.set_classes(m.classes().to_vec()).unwrap();
+    let stem = &dst.backbone.stem.conv.weight;
+    let before = f32s(stem);
+    let err = dst.load(&file, LoadOptions::strict(Purpose::Inference)).unwrap_err();
+    assert!(err.to_string().contains("dfl_margin"));
+    assert_eq!(f32s(stem), before);
+    dst.transfer_from(&file).unwrap();
+    assert!(same_values(stem, &m.backbone.stem.conv.weight));
     drop(file);
 
     m.eval();

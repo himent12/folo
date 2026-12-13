@@ -203,7 +203,8 @@ object and the optimizer groups, the LR and momentum of every group at any itera
 3. **Strict** (the default) compares only the chosen source against the model's parameters and buffers. Missing names,
    unexpected names and shape mismatches are errors that list every offending name. When loading a detection file into
    an existing model that has its own class list, strict loading also requires `folo.classes` to be identical (same
-   names, same order). Otherwise it fails and suggests partial (transfer) loading. Passing a target class list when
+   names, same order). `FoloModel::load` and `FoloV2Model::load` also require matching `dfl_margin` before copying
+   any tensors. Use partial loading to transfer across class lists or margins. Passing a target class list when
    loading a non-detection file (`folo.task != "detect"`) is an error.
 4. **Partial** (`strict: false`, used for transfer learning) loads a tensor only when the name matches, the shape is
    identical, and the dtype converts. Everything else is skipped and reported. For detection files, if `folo.classes`
