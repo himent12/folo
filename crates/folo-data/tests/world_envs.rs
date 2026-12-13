@@ -383,6 +383,10 @@ fn paired_exploration_changes_controls_but_preserves_each_pair_mean() {
         assert!(space.contains(&act));
         act.as_continuous().unwrap()[0]
     };
+    // Random warm-ups must also respect the wide bounds and retain the
+    // seeded draw on the ordinary axis.
+    let mut warm = ScriptedPolicy::new(PolicyKind::Random { sticky_prob: 0.2 });
+    assert_eq!(take(&mut warm, &mut Rng::new(42)), Rng::new(42).uniform(-3., 1.));
     let first = take(&mut pol, &mut rng);
     let second = take(&mut pol, &mut rng);
     let mean = (first + second) * 0.5;

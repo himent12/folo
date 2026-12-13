@@ -207,11 +207,10 @@ fn local_displacements(
 
 fn geospatial_extension_parts(
     s3: &Tensor,
-    delta_n3: &Tensor,
-    n5: &Tensor,
     target_dt: DType,
-    local: bool,
+    motion_and_neck: Option<(&Tensor, &Tensor)>,
 ) -> Result<Vec<Tensor>> {
+    let local = motion_and_neck.is_none();
     let (b, nc, h3, w3) = s3.dims4()?;
     let dev = s3.device();
 
@@ -237,7 +236,7 @@ fn geospatial_extension_parts(
         for t in [&raw_mu_x, &raw_mu_y, &raw_sigma_x, &raw_sigma_y] {
             parts.push(match_dtype(&m.mul(t)?, target_dt)?);
         }
-        if !local {
+        if let Some((delta_n3, _)) = motion_and_neck {
             let dn3_f = match_dtype(delta_n3, DType::F32)?;
             for t in [
                 dn3_f.mean([2, 3], false)?,
@@ -248,7 +247,7 @@ fn geospatial_extension_parts(
             }
         }
         parts.push(match_dtype(&quadrant_pool_2x2(&s3_f)?, target_dt)?);
-        if !local {
+        if let Some((_, n5)) = motion_and_neck {
             parts.push(match_dtype(&quadrant_pool_2x2(&match_dtype(n5, DType::F32)?)?, target_dt)?);
         }
         let k = nc.min(MAX_GEOSPATIAL_PAIRWISE_CLASSES);
@@ -276,6 +275,11 @@ fn geospatial_extension_parts(
     })
 }
 
+pub(super) fn object_relations(s3: &Tensor, dtype: DType) -> Result<OmniRlFeatures> {
+    let parts = geospatial_extension_parts(s3, dtype, None)?;
+    OmniRlFeatures::new(Tensor::cat(&parts, 1)?)
+}
+
 fn pool_rl_features(
     n3: &Tensor,
     s3: &Tensor,
@@ -285,8 +289,7 @@ fn pool_rl_features(
     mode: OmniRlFeatureMode,
 ) -> Result<OmniRlFeatures> {
     if mode == OmniRlFeatureMode::ObjectRelations {
-        let parts = geospatial_extension_parts(s3, delta_n3, n5, n3.dtype(), true)?;
-        return OmniRlFeatures::new(Tensor::cat(&parts, 1)?);
+        return object_relations(s3, n3.dtype());
     }
     let gap_n3 = n3.mean([2, 3], false)?;
     let dt = gap_n3.dtype();
@@ -305,7 +308,7 @@ fn pool_rl_features(
         parts.push(spatial_max_safe(mem, dt)?);
     }
     if mode == OmniRlFeatureMode::GeoSpatial {
-        parts.extend(geospatial_extension_parts(s3, delta_n3, n5, dt, false)?);
+        parts.extend(geospatial_extension_parts(s3, dt, Some((delta_n3, n5)))?);
     }
     OmniRlFeatures::new(Tensor::cat(&parts, 1)?)
 }
