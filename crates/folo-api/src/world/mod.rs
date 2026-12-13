@@ -52,22 +52,24 @@ enum_str!(WorldArch [ALL, parse] {
 pub(crate) fn is_false(v: &bool) -> bool {
     !*v
 }
-
 pub(crate) fn is_zero_u32(v: &u32) -> bool {
     *v == 0
 }
-
 pub(crate) fn is_one_u32(v: &u32) -> bool {
     *v == 1
 }
 
+fn finite_f32(v: Option<f64>) -> Option<f32> {
+    v.map(|x| x as f32).filter(|f| f.is_finite())
+}
+
 /// Serialize an optional metric float, collapsing any non-finite value (`±inf`, `NaN`) to `null`.
 pub(crate) fn serialize_finite_opt_f32<S: serde::Serializer>(
-    value: &Option<f32>,
+    v: &Option<f32>,
     s: S,
 ) -> Result<S::Ok, S::Error> {
-    match value.filter(|v| v.is_finite()) {
-        Some(v) => s.serialize_f32(v),
+    match v.filter(|x| x.is_finite()) {
+        Some(x) => s.serialize_f32(x),
         None => s.serialize_none(),
     }
 }
@@ -76,11 +78,7 @@ pub(crate) fn serialize_finite_opt_f32<S: serde::Serializer>(
 pub(crate) fn deserialize_finite_opt_f32<'de, D: serde::Deserializer<'de>>(
     d: D,
 ) -> Result<Option<f32>, D::Error> {
-    let v = Option::<f64>::deserialize(d)?;
-    Ok(v.and_then(|x| {
-        let f = x as f32;
-        f.is_finite().then_some(f)
-    }))
+    Ok(finite_f32(Option::<f64>::deserialize(d)?))
 }
 
 /// Serialize a vector of optional metric floats, collapsing non-finite entries to `null`.
@@ -100,16 +98,7 @@ pub(crate) fn serialize_finite_opt_f32_vec<S: serde::Serializer>(
 pub(crate) fn deserialize_finite_opt_f32_vec<'de, D: serde::Deserializer<'de>>(
     d: D,
 ) -> Result<Vec<Option<f32>>, D::Error> {
-    let vs = Vec::<Option<f64>>::deserialize(d)?;
-    Ok(vs
-        .into_iter()
-        .map(|v| {
-            v.and_then(|x| {
-                let f = x as f32;
-                f.is_finite().then_some(f)
-            })
-        })
-        .collect())
+    Ok(Vec::<Option<f64>>::deserialize(d)?.into_iter().map(finite_f32).collect())
 }
 
 /// Action space of a world environment, dataset or model.

@@ -1,6 +1,5 @@
 //! [`Gcp`] as a [`Provider`]: check project/zone, list GPU offers, ensure firewall, launch/poll/find/delete GCE VMs.
 
-use std::collections::BTreeMap;
 use std::time::Instant;
 
 use folo_api::{CloudOffer, CloudProvider};
@@ -8,17 +7,16 @@ use serde_json::json;
 
 use super::offers::parse_offer;
 use super::{
-    AccessConfig, COMPUTE_SCOPE, CreateInstance, DEFAULT_ZONE, Disk, DiskInit, FIREWALL_NAME,
-    GUEST_ATTR_CERT_KEY, GUEST_ATTR_FAILED_KEY, GUEST_ATTR_NAMESPACE, GceDuration, GceOperation, Gcp,
-    GuestAccelerator, GuestAttributes, GuestState, IMAGE_ENV, Instance, InstanceList, LABEL_NAME,
-    MAX_OP_POLLS, METADATA_TOKEN_KEY, Metadata, MetadataItem, NetworkInterface, PROJECT_FIELD, Scheduling,
-    Tags, WORKER_TAG, ZONE_FIELD, bootstrap_script, gce_name,
+    COMPUTE_SCOPE, DEFAULT_ZONE, FIREWALL_NAME, GUEST_ATTR_CERT_KEY, GUEST_ATTR_FAILED_KEY,
+    GUEST_ATTR_NAMESPACE, GceOperation, Gcp, GuestAttributes, GuestState, IMAGE_ENV, Instance, InstanceList,
+    LABEL_NAME, MAX_OP_POLLS, METADATA_TOKEN_KEY, PROJECT_FIELD, WORKER_TAG, ZONE_FIELD, bootstrap_script,
+    gce_name,
 };
 use crate::bootstrap;
 use crate::google_auth::{CREDENTIALS_FIELD, Credentials, STATIC_TOKEN_NOTE};
 use crate::{
-    Account, Error, ErrorKind, InstanceState, LaunchSpec, Provider, Result, Values, WORKER_BASE_URL_FIELD,
-    WORKER_PORT, cloud_field,
+    Account, Error, ErrorKind, InstanceState, LaunchSpec, Provider, Result, Values, WORKER_PORT,
+    checked_worker_base_url, cloud_field, download_problem, sentence, worker_base_url_field,
 };
 
 impl Provider for Gcp {
@@ -57,15 +55,7 @@ impl Provider for Gcp {
                     "Contents of application_default_credentials.json (`gcloud auth application-default login`), \
                      a Service Account JSON key, or an OAuth2 access token.",
                 ),
-                cloud_field(
-                    WORKER_BASE_URL_FIELD,
-                    "Worker download URL",
-                    false,
-                    false,
-                    Some("https://example.com/folo"),
-                    "Where instances download FOLO from (install.sh and the release archive) when not the public \
-                     release of this version: a mirror, or your own build.",
-                ),
+                worker_base_url_field("instances"),
             ],
             provisions: true,
             self_terminates: true,
@@ -74,11 +64,7 @@ impl Provider for Gcp {
 
     fn check(&self, values: &Values) -> Result<Account> {
         let (project, zone, creds) = self.parse_connection(values)?;
-        if let Some(url) = values.get(WORKER_BASE_URL_FIELD) {
-            bootstrap::check_base_url(url)?;
-        }
-        let base_url = crate::worker_base_url(values, env!("CARGO_PKG_VERSION"));
-        bootstrap::check_base_url(&base_url)?;
+        let base_url = checked_worker_base_url(values)?;
         let token = self.token(&creds)?;
         let url = format!("{}/projects/{project}/zones/{zone}", self.compute_base);
         let reply = self.api.get_with_headers(&url, &token, &[], &creds.secrets())?;
@@ -89,7 +75,7 @@ impl Provider for Gcp {
         if creds.is_static_token() {
             notes.push(STATIC_TOKEN_NOTE.to_string());
         }
-        if let Some(problem) = self.download_problem(&base_url) {
+        if let Some(problem) = download_problem(self.check_download, &base_url) {
             notes.push(sentence(&problem));
         }
         let label = match creds.email() {
@@ -127,7 +113,7 @@ impl Provider for Gcp {
             return Err(Error::new(ErrorKind::Invalid, "a GCE VM needs at least 1 GB of disk"));
         }
         let startup = bootstrap_script(&spec.worker_base_url, WORKER_PORT, spec.lifetime_s)?;
-        if let Some(problem) = self.download_problem(&spec.worker_base_url) {
+        if let Some(problem) = download_problem(self.check_download, &spec.worker_base_url) {
             return Err(Error::new(ErrorKind::NoWorker, problem));
         }
         let token = self.token(&creds)?;
@@ -139,52 +125,49 @@ impl Provider for Gcp {
             .filter(|i| !i.trim().is_empty())
             .map(|i| i.trim().to_string())
             .unwrap_or_else(|| profile.default_image.to_string());
-        let guest_accelerators = if profile.attach_accelerator {
-            vec![GuestAccelerator {
-                accelerator_type: format!("zones/{zone}/acceleratorTypes/{}", profile.accelerator),
-                accelerator_count: 1,
-            }]
-        } else {
-            Vec::new()
-        };
         // Deep Learning VM images require at least 50 GB boot disk.
         let disk_gb = spec.disk_gb.max(50);
         let max_run_s = spec.lifetime_s.saturating_add(bootstrap::GRACE_S);
-        let body = CreateInstance {
-            name: &vm_name,
-            machine_type: format!("zones/{zone}/machineTypes/{}", profile.machine_type),
-            guest_accelerators,
-            scheduling: Scheduling {
-                on_host_maintenance: "TERMINATE",
-                automatic_restart: false,
-                provisioning_model: tier.provisioning_model(),
-                instance_termination_action: "DELETE",
-                max_run_duration: GceDuration { seconds: max_run_s.to_string() },
+        let mut body = json!({
+            "name": vm_name,
+            "machineType": format!("zones/{zone}/machineTypes/{}", profile.machine_type),
+            "scheduling": {
+                "onHostMaintenance": "TERMINATE",
+                "automaticRestart": false,
+                "provisioningModel": tier.provisioning_model(),
+                "instanceTerminationAction": "DELETE",
+                "maxRunDuration": { "seconds": max_run_s.to_string() },
             },
-            disks: vec![Disk {
-                boot: true,
-                auto_delete: true,
-                initialize_params: DiskInit {
-                    source_image: image,
-                    disk_size_gb: disk_gb.to_string(),
-                    disk_type: format!("zones/{zone}/diskTypes/pd-balanced"),
+            "disks": [{
+                "boot": true,
+                "autoDelete": true,
+                "initializeParams": {
+                    "sourceImage": image,
+                    "diskSizeGb": disk_gb.to_string(),
+                    "diskType": format!("zones/{zone}/diskTypes/pd-balanced"),
                 },
             }],
-            network_interfaces: vec![NetworkInterface {
-                network: "global/networks/default",
-                access_configs: vec![AccessConfig { kind: "ONE_TO_ONE_NAT", name: "External NAT" }],
+            "networkInterfaces": [{
+                "network": "global/networks/default",
+                "accessConfigs": [{ "type": "ONE_TO_ONE_NAT", "name": "External NAT" }],
             }],
-            tags: Tags { items: vec![WORKER_TAG] },
-            labels: BTreeMap::from([(LABEL_NAME, vm_name.clone())]),
-            metadata: Metadata {
-                items: vec![
-                    MetadataItem { key: "enable-guest-attributes", value: "TRUE".into() },
-                    MetadataItem { key: "install-nvidia-driver", value: "True".into() },
-                    MetadataItem { key: METADATA_TOKEN_KEY, value: spec.token.clone() },
-                    MetadataItem { key: "startup-script", value: startup },
+            "tags": { "items": [WORKER_TAG] },
+            "labels": { LABEL_NAME: vm_name },
+            "metadata": {
+                "items": [
+                    { "key": "enable-guest-attributes", "value": "TRUE" },
+                    { "key": "install-nvidia-driver", "value": "True" },
+                    { "key": METADATA_TOKEN_KEY, "value": spec.token },
+                    { "key": "startup-script", "value": startup },
                 ],
             },
-        };
+        });
+        if profile.attach_accelerator {
+            body["guestAccelerators"] = json!([{
+                "acceleratorType": format!("zones/{zone}/acceleratorTypes/{}", profile.accelerator),
+                "acceleratorCount": 1,
+            }]);
+        }
         let url = format!("{}/projects/{project}/zones/{zone}/instances", self.compute_base);
         let mut extra = creds.secrets();
         extra.push(&spec.token);
@@ -493,10 +476,4 @@ fn check_gcp_id(field: &str, value: &str) -> Result<()> {
 
 fn check_vm_name(name: &str) -> Result<()> {
     check_gcp_id("instance", name)
-}
-
-fn sentence(message: &str) -> String {
-    let mut chars = message.chars();
-    let first = chars.next().map(|c| c.to_uppercase().collect::<String>()).unwrap_or_default();
-    format!("{first}{}.", chars.as_str().trim_end_matches('.'))
 }

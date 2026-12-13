@@ -381,12 +381,13 @@ impl Client {
         }
     }
 
+    pub(crate) fn remaining(&self) -> Option<Duration> {
+        self.deadline.map(|d| d.saturating_duration_since(Instant::now()).max(Duration::from_millis(1)))
+    }
+
     fn auth<B>(&self, request: ureq::RequestBuilder<B>) -> ureq::RequestBuilder<B> {
-        let request = match self.deadline {
-            Some(d) => {
-                let left = d.saturating_duration_since(Instant::now()).max(Duration::from_millis(1));
-                request.config().timeout_global(Some(left)).build()
-            }
+        let request = match self.remaining() {
+            Some(left) => request.config().timeout_global(Some(left)).build(),
             None => request,
         };
         match &self.token {
@@ -422,23 +423,26 @@ impl Client {
         Error { status: Some(status), error }
     }
 
+    pub(crate) fn check_response(
+        &self,
+        res: std::result::Result<http::Response<ureq::Body>, ureq::Error>,
+    ) -> Result<(HeaderMap, ureq::Body)> {
+        let res = res.map_err(|e| self.transport_error(e))?;
+        let (status, headers) = (res.status(), res.headers().clone());
+        if status.is_success() {
+            Ok((headers, res.into_body()))
+        } else {
+            Err(self.failure(status, &read_error_body(res.into_body())))
+        }
+    }
+
     fn finish(
         &self,
         res: std::result::Result<http::Response<ureq::Body>, ureq::Error>,
     ) -> Result<(HeaderMap, Vec<u8>)> {
-        let res = res.map_err(|e| self.transport_error(e))?;
-        let (status, headers) = (res.status(), res.headers().clone());
-        if status.is_success() {
-            let bytes = res
-                .into_body()
-                .with_config()
-                .limit(MAX_BODY)
-                .read_to_vec()
-                .map_err(|e| self.unreachable(e))?;
-            Ok((headers, bytes))
-        } else {
-            Err(self.failure(status, &read_error_body(res.into_body())))
-        }
+        let (headers, mut body) = self.check_response(res)?;
+        let bytes = body.with_config().limit(MAX_BODY).read_to_vec().map_err(|e| self.unreachable(e))?;
+        Ok((headers, bytes))
     }
 
     fn parse<T: DeserializeOwned>(&self, bytes: &[u8]) -> Result<T> {
@@ -470,6 +474,16 @@ impl Client {
         self.finish(self.auth(req).header(CONTENT_TYPE, content_type).send(body))
     }
 
+    fn send_json<B: Serialize + ?Sized, T: DeserializeOwned>(
+        &self,
+        req: ureq::RequestBuilder<ureq::typestate::WithBody>,
+        body: &B,
+    ) -> Result<(HeaderMap, T)> {
+        let json = serde_json::to_vec(body).expect("request bodies serialize");
+        let (headers, b) = self.send_with_body(req, "application/json", &json)?;
+        Ok((headers, self.parse(&b)?))
+    }
+
     /// `GET /api{path}`, parsed.
     pub fn get<T: DeserializeOwned>(&self, path: &str) -> Result<T> {
         self.get_with_headers(path).map(|(_, v)| v)
@@ -490,11 +504,7 @@ impl Client {
     /// without buffering the entire oversized response into memory.
     pub fn get_bytes_limited(&self, path: &str, max_bytes: u64) -> Result<(HeaderMap, Vec<u8>)> {
         self.check_deadline()?;
-        let res = self.auth(self.agent.get(self.url(path))).call().map_err(|e| self.transport_error(e))?;
-        let (status, headers) = (res.status(), res.headers().clone());
-        if !status.is_success() {
-            return Err(self.failure(status, &read_error_body(res.into_body())));
-        }
+        let (headers, body) = self.check_response(self.auth(self.agent.get(self.url(path))).call())?;
         let too_large = || {
             Self::make_error(
                 Some(StatusCode::PAYLOAD_TOO_LARGE),
@@ -503,21 +513,14 @@ impl Client {
                 None,
             )
         };
-        let encoded = headers
-            .get(CONTENT_ENCODING)
-            .and_then(|v| v.to_str().ok())
-            .is_some_and(|v| !v.trim().is_empty() && !v.trim().eq_ignore_ascii_case("identity"));
-        if !encoded
-            && let Some(cl) =
-                headers.get(CONTENT_LENGTH).and_then(|v| v.to_str().ok()).and_then(parse_ascii_u64)
-            && cl > max_bytes
+        if !is_content_encoded(&headers)
+            && header_str(&headers, CONTENT_LENGTH).and_then(parse_ascii_u64).is_some_and(|cl| cl > max_bytes)
         {
             return Err(too_large());
         }
         let limit = max_bytes.min(MAX_BODY);
         let mut bytes = Vec::new();
-        res.into_body()
-            .into_reader()
+        body.into_reader()
             .take(limit.saturating_add(1))
             .read_to_end(&mut bytes)
             .map_err(|e| self.unreachable(e))?;
@@ -538,9 +541,7 @@ impl Client {
         path: &str,
         body: &B,
     ) -> Result<(HeaderMap, T)> {
-        let json = serde_json::to_vec(body).expect("request bodies serialize");
-        let (headers, b) = self.send_with_body(self.agent.post(self.url(path)), "application/json", &json)?;
-        Ok((headers, self.parse(&b)?))
+        self.send_json(self.agent.post(self.url(path)), body)
     }
 
     /// `POST /api{path}` without a body, parsed.
@@ -564,9 +565,7 @@ impl Client {
 
     /// `PUT /api{path}` with a JSON body, parsed.
     pub fn put_json<B: Serialize + ?Sized, T: DeserializeOwned>(&self, path: &str, body: &B) -> Result<T> {
-        let json = serde_json::to_vec(body).expect("request bodies serialize");
-        let (_, b) = self.send_with_body(self.agent.put(self.url(path)), "application/json", &json)?;
-        self.parse(&b)
+        self.send_json(self.agent.put(self.url(path)), body).map(|(_, v)| v)
     }
 
     /// `DELETE /api{path}`.
@@ -623,7 +622,7 @@ impl Client {
         if !status.is_success() {
             return Err(StreamError::Http(self.failure(status, &read_error_body(res.into_body()))));
         }
-        let etag = headers.get(ETAG).and_then(|v| v.to_str().ok()).unwrap_or_default().to_string();
+        let etag = header_str(&headers, ETAG).unwrap_or_default().to_string();
         let declared = self.range_bounds(status, &headers, range.start).map_err(StreamError::Http)?;
         let is_partial = status == StatusCode::PARTIAL_CONTENT;
         let too_large =
@@ -682,20 +681,14 @@ impl Client {
         start: u64,
     ) -> Result<Option<(u64, u64)>> {
         match status {
-            StatusCode::PARTIAL_CONTENT => headers
-                .get(CONTENT_RANGE)
-                .and_then(|v| v.to_str().ok())
+            StatusCode::PARTIAL_CONTENT => header_str(headers, CONTENT_RANGE)
                 .and_then(|v| parse_content_range(v, start))
                 .map(Some)
                 .ok_or_else(|| {
                     self.failure(StatusCode::BAD_GATEWAY, b"a 206 answer with invalid Content-Range")
                 }),
             _ if start == 0 => {
-                let encoded = headers
-                    .get(CONTENT_ENCODING)
-                    .and_then(|v| v.to_str().ok())
-                    .is_some_and(|v| !v.trim().is_empty() && !v.trim().eq_ignore_ascii_case("identity"));
-                if encoded {
+                if is_content_encoded(headers) {
                     return Ok(None);
                 }
                 match headers.get(CONTENT_LENGTH) {
@@ -711,6 +704,15 @@ impl Client {
             _ => Err(self.failure(StatusCode::BAD_GATEWAY, b"the server ignored the Range header")),
         }
     }
+}
+
+fn header_str(headers: &HeaderMap, name: http::header::HeaderName) -> Option<&str> {
+    headers.get(name).and_then(|v| v.to_str().ok())
+}
+
+fn is_content_encoded(headers: &HeaderMap) -> bool {
+    header_str(headers, CONTENT_ENCODING)
+        .is_some_and(|v| !v.trim().is_empty() && !v.trim().eq_ignore_ascii_case("identity"))
 }
 
 fn read_error_body(body: ureq::Body) -> Vec<u8> {

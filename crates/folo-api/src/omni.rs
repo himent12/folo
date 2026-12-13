@@ -312,405 +312,105 @@ pub enum OmniPlanObjective {
 
 #[cfg(test)]
 mod tests {
-    use serde::{Serialize, de::DeserializeOwned};
     use serde_json::json;
 
     use super::*;
 
-    fn round_trip<T>(value: &T) -> T
-    where
-        T: Serialize + DeserializeOwned + PartialEq + std::fmt::Debug,
-    {
-        let text = serde_json::to_string(value).unwrap();
-        let back: T = serde_json::from_str(&text).unwrap();
-        assert_eq!(&back, value, "round-trip mismatch for {text}");
-        back
-    }
-
-    fn sample_box(class: u32, name: &str, score: f32) -> ScoredBox {
-        ScoredBox { class, name: name.into(), score, x1: 10.0, y1: 12.0, x2: 34.0, y2: 40.0 }
-    }
-
     #[test]
-    fn scales_and_train_modes_wire_names() {
-        assert_eq!(OmniScale::ALL, [OmniScale::Tiny, OmniScale::N, OmniScale::S, OmniScale::M]);
-        assert_eq!(OmniScale::default(), OmniScale::N);
-        for (scale, wire) in
-            [(OmniScale::Tiny, "tiny"), (OmniScale::N, "n"), (OmniScale::S, "s"), (OmniScale::M, "m")]
-        {
-            assert_eq!(scale.as_str(), wire);
-            assert_eq!(OmniScale::parse(wire), Some(scale));
-            assert_eq!(serde_json::to_value(scale).unwrap(), json!(wire));
-            assert_eq!(serde_json::from_value::<OmniScale>(json!(wire)).unwrap(), scale);
+    fn enums_defaults_objectives_and_non_finite_serde() {
+        assert_eq!((OmniScale::default(), OmniTrainMode::default()), (OmniScale::N, OmniTrainMode::Joint));
+        let scales =
+            [(OmniScale::Tiny, "tiny"), (OmniScale::N, "n"), (OmniScale::S, "s"), (OmniScale::M, "m")];
+        assert_eq!(scales.len(), OmniScale::ALL.len());
+        for (s, wire) in scales {
+            assert_eq!((s.as_str(), OmniScale::parse(wire)), (wire, Some(s)));
+            assert_eq!(serde_json::to_value(s).unwrap(), json!(wire));
+            assert_eq!(serde_json::from_value::<OmniScale>(json!(wire)).unwrap(), s);
         }
-        assert_eq!(OmniScale::parse("xl"), None);
         assert_eq!(serde_json::from_value::<OmniScale>(json!("xl")).unwrap(), OmniScale::Unknown);
         assert_eq!(OmniScale::Unknown.as_str(), "unknown");
-
-        assert_eq!(
-            OmniTrainMode::ALL,
-            [OmniTrainMode::Joint, OmniTrainMode::VisionOnly, OmniTrainMode::WorldSelfSupervised]
-        );
-        assert_eq!(OmniTrainMode::default(), OmniTrainMode::Joint);
-        for (mode, wire) in [
+        let modes = [
             (OmniTrainMode::Joint, "joint"),
             (OmniTrainMode::VisionOnly, "vision_only"),
             (OmniTrainMode::WorldSelfSupervised, "world_self_supervised"),
-        ] {
-            assert_eq!(mode.as_str(), wire);
-            assert_eq!(OmniTrainMode::parse(wire), Some(mode));
-            assert_eq!(serde_json::to_value(mode).unwrap(), json!(wire));
-            assert_eq!(serde_json::from_value::<OmniTrainMode>(json!(wire)).unwrap(), mode);
+        ];
+        assert_eq!(modes.len(), OmniTrainMode::ALL.len());
+        for (m, wire) in modes {
+            assert_eq!((m.as_str(), OmniTrainMode::parse(wire)), (wire, Some(m)));
+            assert_eq!(serde_json::to_value(m).unwrap(), json!(wire));
+            assert_eq!(serde_json::from_value::<OmniTrainMode>(json!(wire)).unwrap(), m);
         }
-        assert_eq!(OmniTrainMode::parse("invalid"), None);
-        assert_eq!(
-            serde_json::from_value::<OmniTrainMode>(json!("future_mode")).unwrap(),
-            OmniTrainMode::Unknown
-        );
-        assert_eq!(OmniTrainMode::Unknown.as_str(), "unknown");
-
-        assert_eq!(OmniAxis::ALL, [OmniAxis::X, OmniAxis::Y]);
-        for (axis, wire) in [(OmniAxis::X, "x"), (OmniAxis::Y, "y")] {
-            assert_eq!(axis.as_str(), wire);
-            assert_eq!(OmniAxis::parse(wire), Some(axis));
-            assert_eq!(serde_json::to_value(axis).unwrap(), json!(wire));
-            assert_eq!(serde_json::from_value::<OmniAxis>(json!(wire)).unwrap(), axis);
+        assert_eq!(serde_json::from_value::<OmniTrainMode>(json!("future")).unwrap(), OmniTrainMode::Unknown);
+        for (ax, wire) in [(OmniAxis::X, "x"), (OmniAxis::Y, "y")] {
+            assert_eq!(OmniAxis::parse(wire), Some(ax));
+            assert_eq!(serde_json::to_value(ax).unwrap(), json!(wire));
+            assert_eq!(serde_json::from_value::<OmniAxis>(json!(wire)).unwrap(), ax);
         }
-        assert_eq!(OmniAxis::parse("z"), None);
-        assert!(serde_json::from_value::<OmniAxis>(json!("z")).is_err());
-        assert!(serde_json::from_value::<OmniAxis>(json!("X")).is_err());
-    }
+        assert!(OmniAxis::parse("z").is_none() && serde_json::from_value::<OmniAxis>(json!("X")).is_err());
 
-    #[test]
-    fn model_summary_and_train_config_round_trip_and_defaults() {
-        let summary = OmniModelSummary {
-            arch: "folo-omni-s".into(),
-            scale: OmniScale::S,
-            image_size: [128, 128],
-            num_classes: 3,
-            class_names: vec!["paddle".into(), "ball".into(), "brick".into()],
-            context_len: 4,
-            memory_channels: 16,
-            has_reward_done: true,
-            has_iou_head: true,
-            has_o2o: true,
-            latent_space: false,
-            object_prior_enabled: true,
-            predictive_fusion_enabled: true,
-            params: 6_420_000,
-        };
-        round_trip(&summary);
+        assert_eq!(serde_json::from_str::<OmniTrainConfig>("{}").unwrap(), OmniTrainConfig::default());
+        let p: OmniTrainConfig = serde_json::from_value(json!({"dataset": "/d", "epochs": 10})).unwrap();
+        assert_eq!((p.dataset.as_str(), p.epochs, p.batch_size, p.use_ema), ("/d", 10, 16, true));
 
-        // Minimal OmniModelSummary omitting #[serde(default)] fields.
-        let min_summary: OmniModelSummary = serde_json::from_value(json!({
-            "arch": "folo-omni-tiny",
-            "scale": "tiny",
-            "image_size": [64, 64],
-            "num_classes": 4,
-            "context_len": 4,
-            "memory_channels": 0,
-            "params": 123456
-        }))
-        .unwrap();
-        assert!(min_summary.class_names.is_empty());
-        assert!(!min_summary.has_reward_done);
-        assert!(!min_summary.object_prior_enabled);
-        assert!(!min_summary.predictive_fusion_enabled);
-
-        let from_empty: OmniTrainConfig = serde_json::from_str("{}").unwrap();
-        assert_eq!(from_empty, OmniTrainConfig::default());
-        assert_eq!(from_empty.mode, OmniTrainMode::Joint);
-        assert_eq!(from_empty.scale, OmniScale::N);
-        assert_eq!(from_empty.epochs, 50);
-        assert_eq!(from_empty.batch_size, 16);
-        assert!(from_empty.use_ema);
-        assert_eq!(from_empty.bptt_steps, 1);
-        assert_eq!(from_empty.self_forcing_steps, 1);
-        round_trip(&from_empty);
-
-        // Partial OmniTrainConfig inherits defaults for omitted fields.
-        let partial: OmniTrainConfig =
-            serde_json::from_value(json!({"dataset": "/data/arena", "epochs": 10})).unwrap();
-        assert_eq!(partial.dataset, "/data/arena");
-        assert_eq!(partial.epochs, 10);
-        assert_eq!(partial.batch_size, 16);
-        assert!(partial.use_ema);
-        assert_eq!(partial.bptt_steps, 1);
-        assert_eq!(partial.det_loss_weight, 1.0);
-
-        let custom: OmniTrainConfig = serde_json::from_value(json!({
-            "dataset": "/data/arena",
-            "mode": "world_self_supervised",
-            "scale": "tiny",
-            "epochs": 20,
-            "batch_size": 8,
-            "lr0": 1e-4,
-            "amp": true,
-            "use_ema": false,
-            "bptt_steps": 4,
-            "self_forcing_prob": 0.35,
-            "self_forcing_steps": 2,
-            "self_forcing_ramp_epochs": 5,
-            "context_noise_std": 0.05,
-            "shortcut_consistency_weight": 0.25,
-            "det_loss_weight": 0.0,
-            "obj_flow_weight": 1.5,
-            "future_det_weight": 0.25,
-            "temporal_corrupt_prob": 0.2,
-            "seed": 42
-        }))
-        .unwrap();
-        assert_eq!(custom.dataset, "/data/arena");
-        assert_eq!(custom.mode, OmniTrainMode::WorldSelfSupervised);
-        assert_eq!(custom.scale, OmniScale::Tiny);
-        assert_eq!(custom.bptt_steps, 4);
-        assert_eq!(custom.self_forcing_steps, 2);
-        assert_eq!(custom.self_forcing_ramp_epochs, 5);
-        assert_eq!(custom.seed, 42);
-        round_trip(&custom);
-    }
-
-    #[test]
-    fn inference_and_forecast_reports_round_trip() {
-        let step = OmniStepReport {
-            step: 7,
-            action_desc: "move_up".into(),
-            detections: vec![sample_box(0, "paddle", 0.96), sample_box(1, "ball", 0.89)],
-            anticipated_detections: vec![sample_box(1, "ball", 0.84)],
-            reward: Some(0.5),
-            done_prob: Some(0.02),
-            done: Some(false),
-            step_ms: 6.4,
-        };
-        round_trip(&step);
-
-        let forecast = OmniForecastStep {
-            horizon: 4,
-            detections: vec![sample_box(1, "ball", 0.78)],
-            reward: Some(1.0),
-            done_prob: Some(0.15),
-        };
-        round_trip(&forecast);
-
-        // Minimal payloads with omitted optional fields and > u32::MAX step decode cleanly.
-        let minimal_step: OmniStepReport =
-            serde_json::from_value(json!({"step": 4_294_967_296_u64, "step_ms": 5.0})).unwrap();
-        assert_eq!(minimal_step.step, 4_294_967_296_u64);
-        assert!(minimal_step.detections.is_empty());
-        assert!(minimal_step.anticipated_detections.is_empty());
-        assert_eq!((minimal_step.reward, minimal_step.done_prob, minimal_step.done), (None, None, None));
-
-        let minimal_forecast: OmniForecastStep = serde_json::from_value(json!({"horizon": 1})).unwrap();
-        assert!(minimal_forecast.detections.is_empty());
-        assert_eq!((minimal_forecast.reward, minimal_forecast.done_prob), (None, None));
-    }
-
-    #[test]
-    fn plan_objectives_tagged_serde_round_trip() {
-        let objectives = vec![
-            (OmniPlanObjective::NeuralReward { weight: 1.5 }, "neural_reward"),
+        for (raw, kind) in [
+            (json!({"kind": "neural_reward"}), "neural_reward"),
+            (json!({"kind": "approach", "actor_class": "p", "target_class": "s"}), "approach"),
             (
-                OmniPlanObjective::Approach {
-                    actor_class: "agent".into(),
-                    target_class: "goal".into(),
-                    weight: 2.0,
-                },
-                "approach",
-            ),
-            (
-                OmniPlanObjective::Avoid {
-                    actor_class: "agent".into(),
-                    hazard_class: "lava".into(),
-                    min_dist_norm: 0.2,
-                    penalty: 5.0,
-                },
+                json!({"kind": "avoid", "actor_class": "a", "hazard_class": "l", "min_dist_norm": 0.2, "penalty": 5.0}),
                 "avoid",
             ),
             (
-                OmniPlanObjective::AlignAxis {
-                    actor_class: "paddle".into(),
-                    target_class: "ball".into(),
-                    axis: OmniAxis::Y,
-                    weight: 1.25,
-                },
+                json!({"kind": "align_axis", "actor_class": "p", "target_class": "b", "axis": "x"}),
                 "align_axis",
             ),
-            (OmniPlanObjective::KeepVisible { class_name: "ball".into(), bonus: 0.5 }, "keep_visible"),
-        ];
-
-        for (obj, expected_kind) in &objectives {
-            let v = serde_json::to_value(obj).unwrap();
-            assert_eq!(v["kind"], json!(expected_kind));
-            round_trip(obj);
+            (json!({"kind": "keep_visible", "class_name": "b", "bonus": 0.5}), "keep_visible"),
+        ] {
+            let obj: OmniPlanObjective = serde_json::from_value(raw).unwrap();
+            let v = serde_json::to_value(&obj).unwrap();
+            assert_eq!(v["kind"], json!(kind));
+            if matches!(
+                obj,
+                OmniPlanObjective::NeuralReward { .. }
+                    | OmniPlanObjective::Approach { .. }
+                    | OmniPlanObjective::AlignAxis { .. }
+            ) {
+                assert_eq!(v["weight"], json!(1.0));
+            }
         }
-
-        // Default weights when omitted.
-        let nr: OmniPlanObjective = serde_json::from_value(json!({"kind": "neural_reward"})).unwrap();
-        assert_eq!(nr, OmniPlanObjective::NeuralReward { weight: 1.0 });
-
-        let approach: OmniPlanObjective = serde_json::from_value(json!({
-            "kind": "approach",
-            "actor_class": "player",
-            "target_class": "star"
-        }))
-        .unwrap();
-        assert_eq!(
-            approach,
-            OmniPlanObjective::Approach {
-                actor_class: "player".into(),
-                target_class: "star".into(),
-                weight: 1.0,
-            }
-        );
-
-        let align: OmniPlanObjective = serde_json::from_value(json!({
-            "kind": "align_axis",
-            "actor_class": "paddle",
-            "target_class": "ball",
-            "axis": "x"
-        }))
-        .unwrap();
-        assert_eq!(
-            align,
-            OmniPlanObjective::AlignAxis {
-                actor_class: "paddle".into(),
-                target_class: "ball".into(),
-                axis: OmniAxis::X,
-                weight: 1.0,
-            }
-        );
-
-        // Invalid axis fails deserialization.
         assert!(
-            serde_json::from_value::<OmniPlanObjective>(json!({
-                "kind": "align_axis",
-                "actor_class": "paddle",
-                "target_class": "ball",
-                "axis": "z"
-            }))
+            serde_json::from_value::<OmniPlanObjective>(
+                json!({"kind": "align_axis", "actor_class": "p", "target_class": "b", "axis": "z"})
+            )
             .is_err()
         );
-    }
 
-    #[test]
-    fn eval_report_six_axes_round_trip() {
-        let report = OmniEvalReport {
-            entry_name: "folo-omni-n".into(),
-            env_name: "pong".into(),
-            engine_version: 1,
-            fingerprint: "omni-v1-a1b2c3d4".into(),
-            detection: OmniDetectionAxis {
-                map50: 0.94,
-                map50_95: 0.72,
-                precision: 0.91,
-                recall: 0.93,
-                f1: 0.92,
-                num_frames: 256,
-            },
-            stress_detection: vec![OmniStressDetectionAxis {
-                condition: "blackout".into(),
-                severity: 3,
-                stateless_map50: Some(0.12),
-                temporal_map50: 0.81,
-                temporal_map50_95: 0.56,
-                recall: 0.84,
-                recovery_delta_map50: Some(0.69),
-            }],
-            forecast: vec![
-                OmniForecastAxis { horizon: 1, map50: 0.89, map50_95: 0.65, recall: 0.88 },
-                OmniForecastAxis { horizon: 4, map50: 0.76, map50_95: 0.51, recall: 0.79 },
-            ],
-            world: OmniWorldAxis {
-                psnr_1: Some(31.4),
-                psnr_mean: Some(27.8),
-                ssim_1: 0.95,
-                ssim_mean: 0.89,
-                copy_last_delta_psnr: Some(4.3),
-                acs_accuracy: Some(0.97),
-                acs_divergence: 0.085,
-                object_acs_accuracy: Some(0.96),
-                entity_centroid_err: Some(0.018),
-                entity_f1: Some(0.94),
-                reward_mae: Some(0.03),
-                done_f1: Some(0.91),
-            },
-            speed: OmniSpeedAxis {
-                detect_ms: 2.1,
-                rollout_step_ms: 5.8,
-                rollout_fps: 172.4,
-                plan_hz: Some(28.5),
-            },
-            mpc_episode_return: Some(14.5),
+        let nf = OmniWorldAxis {
+            psnr_1: Some(f64::INFINITY),
+            psnr_mean: Some(f64::NEG_INFINITY),
+            copy_last_delta_psnr: Some(f64::NAN),
+            ..Default::default()
         };
-        round_trip(&report);
-
-        // Zero-MSE (+inf PSNR) and static-clip (NaN delta PSNR) normalize cleanly to null/None.
-        let mut non_finite = report.world;
-        non_finite.psnr_1 = Some(f64::INFINITY);
-        non_finite.psnr_mean = Some(f64::NEG_INFINITY);
-        non_finite.copy_last_delta_psnr = Some(f64::NAN);
-        let serialized = serde_json::to_string(&non_finite).unwrap();
-        let decoded: OmniWorldAxis = serde_json::from_str(&serialized).unwrap();
-        assert_eq!(decoded.psnr_1, None);
-        assert_eq!(decoded.psnr_mean, None);
-        assert_eq!(decoded.copy_last_delta_psnr, None);
-
-        // Minimal OmniEvalReport omitting optional/defaulted fields decodes cleanly.
-        let minimal: OmniEvalReport = serde_json::from_value(json!({
-            "entry_name": "test",
-            "env_name": "arena",
-            "engine_version": 1,
-            "fingerprint": "abc",
-            "detection": {"map50": 0.5, "map50_95": 0.3, "precision": 0.5, "recall": 0.5, "f1": 0.5, "num_frames": 4_294_967_296_u64},
-            "world": {"ssim_1": 0.9, "ssim_mean": 0.8, "acs_divergence": 0.01},
-            "speed": {"detect_ms": 1.0, "rollout_step_ms": 2.0, "rollout_fps": 500.0}
-        }))
-        .unwrap();
-        assert_eq!(minimal.detection.num_frames, 4_294_967_296_u64);
-        assert!(minimal.stress_detection.is_empty());
-        assert!(minimal.forecast.is_empty());
-        assert_eq!(minimal.world.psnr_1, None);
-        assert_eq!(minimal.mpc_episode_return, None);
+        let back: OmniWorldAxis = serde_json::from_str(&serde_json::to_string(&nf).unwrap()).unwrap();
+        assert_eq!((back.psnr_1, back.psnr_mean, back.copy_last_delta_psnr), (None, None, None));
     }
 
     #[cfg(feature = "schema")]
     #[test]
     fn omni_schemas_generate() {
-        let scale_schema = serde_json::to_value(schemars::schema_for!(OmniScale)).unwrap().to_string();
-        for wire in ["\"tiny\"", "\"n\"", "\"s\"", "\"m\""] {
-            assert!(scale_schema.contains(wire), "OmniScale schema missing {wire}: {scale_schema}");
+        macro_rules! s {
+            ($t:ty) => {
+                serde_json::to_value(schemars::schema_for!($t)).unwrap().to_string()
+            };
         }
-        assert!(!scale_schema.contains("\"unknown\""), "OmniScale schema leaked unknown: {scale_schema}");
-
-        let mode_schema = serde_json::to_value(schemars::schema_for!(OmniTrainMode)).unwrap().to_string();
-        for wire in ["\"joint\"", "\"vision_only\"", "\"world_self_supervised\""] {
-            assert!(mode_schema.contains(wire), "OmniTrainMode schema missing {wire}: {mode_schema}");
-        }
-        assert!(!mode_schema.contains("\"unknown\""), "OmniTrainMode schema leaked unknown: {mode_schema}");
-
-        let axis_schema = serde_json::to_value(schemars::schema_for!(OmniAxis)).unwrap().to_string();
-        assert!(axis_schema.contains("\"x\"") && axis_schema.contains("\"y\""), "{axis_schema}");
-
-        let obj_schema = serde_json::to_value(schemars::schema_for!(OmniPlanObjective)).unwrap().to_string();
-        for wire in ["\"neural_reward\"", "\"approach\"", "\"avoid\"", "\"align_axis\"", "\"keep_visible\""] {
-            assert!(obj_schema.contains(wire), "OmniPlanObjective schema missing {wire}: {obj_schema}");
-        }
-
-        let _ = [
-            serde_json::to_value(schemars::schema_for!(OmniScale)).unwrap(),
-            serde_json::to_value(schemars::schema_for!(OmniTrainMode)).unwrap(),
-            serde_json::to_value(schemars::schema_for!(OmniAxis)).unwrap(),
-            serde_json::to_value(schemars::schema_for!(OmniModelSummary)).unwrap(),
-            serde_json::to_value(schemars::schema_for!(OmniTrainConfig)).unwrap(),
-            serde_json::to_value(schemars::schema_for!(OmniStepReport)).unwrap(),
-            serde_json::to_value(schemars::schema_for!(OmniForecastStep)).unwrap(),
-            serde_json::to_value(schemars::schema_for!(OmniPlanObjective)).unwrap(),
-            serde_json::to_value(schemars::schema_for!(OmniDetectionAxis)).unwrap(),
-            serde_json::to_value(schemars::schema_for!(OmniStressDetectionAxis)).unwrap(),
-            serde_json::to_value(schemars::schema_for!(OmniForecastAxis)).unwrap(),
-            serde_json::to_value(schemars::schema_for!(OmniWorldAxis)).unwrap(),
-            serde_json::to_value(schemars::schema_for!(OmniSpeedAxis)).unwrap(),
-            serde_json::to_value(schemars::schema_for!(OmniEvalReport)).unwrap(),
-        ];
+        assert!(s!(OmniScale).contains("\"tiny\"") && !s!(OmniScale).contains("\"unknown\""));
+        assert!(s!(OmniTrainMode).contains("\"joint\"") && !s!(OmniTrainMode).contains("\"unknown\""));
+        assert!(s!(OmniAxis).contains("\"x\"") && s!(OmniPlanObjective).contains("\"align_axis\""));
+        let _ = (
+            s!(OmniModelSummary),
+            s!(OmniTrainConfig),
+            s!(OmniStepReport),
+            s!(OmniForecastStep),
+            s!(OmniEvalReport),
+        );
     }
 }

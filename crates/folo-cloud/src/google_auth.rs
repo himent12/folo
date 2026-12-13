@@ -121,35 +121,25 @@ impl Credentials {
         let non_empty = |v: Option<String>| v.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
         let token_uri = non_empty(parsed.token_uri).unwrap_or_else(|| default_token_uri.to_string());
         check_token_uri(&token_uri, default_token_uri)?;
+        let req = |kind: &str, name: &str, v: Option<String>| {
+            non_empty(v).ok_or_else(|| {
+                Error::new(
+                    ErrorKind::Invalid,
+                    format!("`{CREDENTIALS_FIELD}` {kind} JSON is missing `{name}`"),
+                )
+            })
+        };
         match parsed.kind.as_deref() {
-            Some("authorized_user") => {
-                let req = |name: &str, v: Option<String>| {
-                    non_empty(v).ok_or_else(|| {
-                        Error::new(
-                            ErrorKind::Invalid,
-                            format!("`{CREDENTIALS_FIELD}` authorized_user JSON is missing `{name}`"),
-                        )
-                    })
-                };
-                Ok(Credentials::AuthorizedUser {
-                    client_id: req("client_id", parsed.client_id)?,
-                    client_secret: req("client_secret", parsed.client_secret)?,
-                    refresh_token: req("refresh_token", parsed.refresh_token)?,
-                    quota_project_id: non_empty(parsed.quota_project_id),
-                    token_uri,
-                })
-            }
+            Some("authorized_user") => Ok(Credentials::AuthorizedUser {
+                client_id: req("authorized_user", "client_id", parsed.client_id)?,
+                client_secret: req("authorized_user", "client_secret", parsed.client_secret)?,
+                refresh_token: req("authorized_user", "refresh_token", parsed.refresh_token)?,
+                quota_project_id: non_empty(parsed.quota_project_id),
+                token_uri,
+            }),
             Some("service_account") => {
-                let req = |name: &str, v: Option<String>| {
-                    non_empty(v).ok_or_else(|| {
-                        Error::new(
-                            ErrorKind::Invalid,
-                            format!("`{CREDENTIALS_FIELD}` service_account JSON is missing `{name}`"),
-                        )
-                    })
-                };
-                let client_email = req("client_email", parsed.client_email)?;
-                let private_key_pem = req("private_key", parsed.private_key)?;
+                let client_email = req("service_account", "client_email", parsed.client_email)?;
+                let private_key_pem = req("service_account", "private_key", parsed.private_key)?;
                 let private_key_der = parse_pkcs8_pem(&private_key_pem)?;
                 RsaKeyPair::from_pkcs8(&private_key_der).map_err(|_| {
                     Error::new(
@@ -443,6 +433,59 @@ pub(crate) fn sign_rs256_jwt(
     Ok(format!("{signing_input}.{}", URL_SAFE_NO_PAD.encode(&signature)))
 }
 
+/// Maps a non-2xx Google REST API reply to a scrubbed [`Error`], shared by Colab and Compute Engine.
+pub(crate) fn google_failure(
+    service: &str,
+    reply: &crate::http::Reply,
+    creds: &Credentials,
+    auth_403_msg: &str,
+    is_auth_403: fn(&str) -> bool,
+    refused_statuses: &[u16],
+) -> Error {
+    let detail = parse_google_error(reply, creds);
+    let with = |base: &str| match &detail {
+        Some(d) => format!("{base}: {d}"),
+        None => base.to_string(),
+    };
+    match reply.status {
+        401 => Error::new(ErrorKind::Auth, with(&format!("{service} rejected the credentials"))),
+        403 => {
+            let lower = detail.as_deref().unwrap_or_default().to_ascii_lowercase();
+            if is_auth_403(&lower) {
+                Error::new(ErrorKind::Auth, with(auth_403_msg))
+            } else {
+                Error::new(ErrorKind::Refused, with(&format!("{service} refused the request")))
+            }
+        }
+        429 => Error::new(ErrorKind::Refused, with(&format!("{service} rate-limited the request"))),
+        s if refused_statuses.contains(&s) => {
+            Error::new(ErrorKind::Refused, with(&format!("{service} refused the request")))
+        }
+        s => Error::new(ErrorKind::Unavailable, with(&format!("{service} answered {s}"))),
+    }
+}
+
+/// Extracts a scrubbed error summary from Google's standard `{ "error": { "status", "message" } }` JSON envelope.
+pub(crate) fn parse_google_error(reply: &crate::http::Reply, creds: &Credentials) -> Option<String> {
+    #[derive(Deserialize)]
+    struct Env {
+        error: Option<Body>,
+    }
+    #[derive(Deserialize)]
+    struct Body {
+        message: Option<String>,
+        status: Option<String>,
+    }
+    let body = serde_json::from_slice::<Env>(&reply.body).ok()?.error?;
+    let raw = match (body.status, body.message) {
+        (Some(s), Some(m)) if !m.trim().is_empty() => format!("{s}: {}", m.trim()),
+        (_, Some(m)) if !m.trim().is_empty() => m.trim().to_string(),
+        (Some(s), _) if !s.trim().is_empty() => s.trim().to_string(),
+        _ => return None,
+    };
+    Some(crate::scrub(&reply.scrub(&raw), creds.secrets()))
+}
+
 /// Standard warning note when a user connects with a short-lived static access token.
 pub(crate) const STATIC_TOKEN_NOTE: &str = "Connected with a static OAuth2 access token (expires in about \
      1 hour). For multi-hour training runs, connect with Application Default Credentials JSON \
@@ -463,53 +506,59 @@ mod tests {
     }
 
     #[test]
-    fn parses_authorized_user_and_exchanges_and_caches_token() {
-        let f = Fixture::serve(vec![Answer::json(
-            200,
-            r#"{"access_token":"ya29.fresh_token_1","expires_in":3600}"#,
-        )]);
+    fn adc_exchange_caching_errors_and_malformed_inputs() {
+        let f = Fixture::serve(vec![
+            Answer::json(200, r#"{"access_token":"ya29.fresh_token_1","expires_in":3600}"#),
+            Answer::json(
+                400,
+                format!(r#"{{"error":"invalid_grant","error_description":"revoked {REFRESH} / {SECRET}"}}"#),
+            ),
+        ]);
         let creds =
             Credentials::parse(&adc_json(r#","quota_project_id":"my-proj""#), DEFAULT_TOKEN_URI).unwrap();
-        assert!(!creds.is_static_token() && !creds.is_service_account());
-        assert_eq!(creds.quota_project_id(), Some("my-proj"));
+        assert!(
+            !creds.is_static_token()
+                && !creds.is_service_account()
+                && creds.quota_project_id() == Some("my-proj")
+        );
         let dbg = format!("{creds:?}");
-        assert!(!dbg.contains(REFRESH) && !dbg.contains(SECRET), "{dbg}");
+        assert!(!dbg.contains(REFRESH) && !dbg.contains(SECRET));
 
-        let api = Api::new("Google OAuth2");
-        let cache = TokenCache::default();
+        let (api, cache) = (Api::new("Google OAuth2"), TokenCache::default());
         let t1 = cache.access_token(&api, &creds, "scope-a", Some(&f.url("/token"))).unwrap();
         let t2 = cache.access_token(&api, &creds, "scope-a", Some(&f.url("/token"))).unwrap();
-        assert_eq!((t1.as_str(), t2.as_str()), ("ya29.fresh_token_1", "ya29.fresh_token_1"));
-        assert_eq!(f.requests().len(), 1, "second call should hit the token cache");
+        assert_eq!(
+            (t1.as_str(), t2.as_str(), f.requests().len()),
+            ("ya29.fresh_token_1", "ya29.fresh_token_1", 1)
+        );
         let req = &f.requests()[0];
-        assert_eq!(req.header("content-type"), Some("application/x-www-form-urlencoded"));
-        assert_eq!(req.header("authorization"), None);
+        assert_eq!(
+            (req.header("content-type"), req.header("authorization")),
+            (Some("application/x-www-form-urlencoded"), None)
+        );
         let body = String::from_utf8_lossy(&req.body);
         assert!(body.contains("grant_type=refresh_token") && body.contains("client_id=cid-123"));
-    }
 
-    #[test]
-    fn oauth_failure_maps_to_auth_and_scrubs_secrets() {
-        let f = Fixture::serve(vec![Answer::json(
-            400,
-            format!(r#"{{"error":"invalid_grant","error_description":"revoked {REFRESH} / {SECRET}"}}"#),
-        )]);
-        let creds = Credentials::parse(&adc_json(""), DEFAULT_TOKEN_URI).unwrap();
         let err = TokenCache::default()
-            .access_token(&Api::new("Google OAuth2"), &creds, "s", Some(&f.url("/token")))
+            .access_token(
+                &api,
+                &Credentials::parse(&adc_json(""), DEFAULT_TOKEN_URI).unwrap(),
+                "s",
+                Some(&f.url("/token")),
+            )
             .unwrap_err();
         assert_error(&err, ErrorKind::Auth, "invalid_grant", &[REFRESH, SECRET]);
-    }
 
-    #[test]
-    fn static_token_and_malformed_credentials_are_handled() {
         let tok = Credentials::parse("ya29.direct-token-12345678", DEFAULT_TOKEN_URI).unwrap();
-        assert!(tok.is_static_token() && tok.quota_project_id().is_none());
-        assert!(!format!("{tok:?}").contains("direct-token"));
-        let got = TokenCache::default()
-            .access_token(&Api::new("Test"), &tok, "s", Some("http://127.0.0.1:1/never"))
-            .unwrap();
-        assert_eq!(got, "ya29.direct-token-12345678");
+        assert!(
+            tok.is_static_token()
+                && tok.quota_project_id().is_none()
+                && !format!("{tok:?}").contains("direct-token")
+        );
+        assert_eq!(
+            cache.access_token(&api, &tok, "s", Some("http://127.0.0.1:1/never")).unwrap(),
+            "ya29.direct-token-12345678"
+        );
 
         for (bad, want) in [
             ("", "required"),

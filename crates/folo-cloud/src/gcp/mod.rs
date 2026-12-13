@@ -11,12 +11,12 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 
+use crate::Error;
 use crate::bootstrap;
 use crate::google_auth::{Credentials, DEFAULT_TOKEN_URI, TokenCache};
 use crate::http::Api;
-use crate::{Error, ErrorKind};
 
 /// Compute Engine REST API base URL.
 pub const COMPUTE_BASE_URL: &str = "https://compute.googleapis.com/compute/v1";
@@ -116,145 +116,16 @@ impl Gcp {
         self.token_url_override.as_deref().unwrap_or(DEFAULT_TOKEN_URI)
     }
 
-    pub(crate) fn download_problem(&self, base_url: &str) -> Option<String> {
-        self.check_download.then(|| crate::worker_download(base_url)).and_then(|d| d.problem())
-    }
-
     pub(crate) fn failure(&self, reply: &crate::http::Reply, creds: &Credentials) -> Error {
-        let detail = parse_google_error(reply).map(|d| crate::scrub(&d, creds.secrets()));
-        let with_detail = |base: &str| match &detail {
-            Some(d) => format!("{base}: {d}"),
-            None => base.to_string(),
-        };
-        match reply.status {
-            401 => Error::new(ErrorKind::Auth, with_detail("Google Cloud rejected the credentials")),
-            403 => {
-                let lower = detail.as_deref().unwrap_or_default().to_ascii_lowercase();
-                if lower.contains("billing") || lower.contains("quota") || lower.contains("not enabled") {
-                    Error::new(ErrorKind::Refused, with_detail("Google Cloud refused the request"))
-                } else {
-                    Error::new(
-                        ErrorKind::Auth,
-                        with_detail("Google Cloud denied permission (check IAM roles and OAuth scopes)"),
-                    )
-                }
-            }
-            400 | 404 | 409 | 412 => {
-                Error::new(ErrorKind::Refused, with_detail("Google Cloud refused the request"))
-            }
-            429 => Error::new(ErrorKind::Refused, with_detail("Google Cloud rate-limited the request")),
-            _ => Error::new(
-                ErrorKind::Unavailable,
-                with_detail(&format!("Google Cloud answered {}", reply.status)),
-            ),
-        }
+        crate::google_auth::google_failure(
+            "Google Cloud",
+            reply,
+            creds,
+            "Google Cloud denied permission (check IAM roles and OAuth scopes)",
+            |l| !(l.contains("billing") || l.contains("quota") || l.contains("not enabled")),
+            &[400, 404, 409, 412],
+        )
     }
-}
-
-#[derive(Deserialize)]
-struct GoogleErrorEnvelope {
-    error: Option<GoogleErrorBody>,
-}
-
-#[derive(Deserialize)]
-struct GoogleErrorBody {
-    message: Option<String>,
-    status: Option<String>,
-}
-
-pub(crate) fn parse_google_error(reply: &crate::http::Reply) -> Option<String> {
-    let parsed = serde_json::from_slice::<GoogleErrorEnvelope>(&reply.body).ok()?;
-    let body = parsed.error?;
-    let raw = match (body.status, body.message) {
-        (Some(s), Some(m)) if !m.trim().is_empty() => format!("{s}: {}", m.trim()),
-        (_, Some(m)) if !m.trim().is_empty() => m.trim().to_string(),
-        (Some(s), _) if !s.trim().is_empty() => s.trim().to_string(),
-        _ => return None,
-    };
-    Some(reply.scrub(&raw))
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct CreateInstance<'a> {
-    pub name: &'a str,
-    pub machine_type: String,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub guest_accelerators: Vec<GuestAccelerator>,
-    pub scheduling: Scheduling<'a>,
-    pub disks: Vec<Disk>,
-    pub network_interfaces: Vec<NetworkInterface<'a>>,
-    pub tags: Tags<'a>,
-    pub labels: std::collections::BTreeMap<&'a str, String>,
-    pub metadata: Metadata<'a>,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct GuestAccelerator {
-    pub accelerator_type: String,
-    pub accelerator_count: u32,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct Scheduling<'a> {
-    pub on_host_maintenance: &'a str,
-    pub automatic_restart: bool,
-    pub provisioning_model: &'a str,
-    pub instance_termination_action: &'a str,
-    pub max_run_duration: GceDuration,
-}
-
-#[derive(Serialize)]
-pub(crate) struct GceDuration {
-    pub seconds: String,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct Disk {
-    pub boot: bool,
-    pub auto_delete: bool,
-    pub initialize_params: DiskInit,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct DiskInit {
-    pub source_image: String,
-    pub disk_size_gb: String,
-    pub disk_type: String,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct NetworkInterface<'a> {
-    pub network: &'a str,
-    pub access_configs: Vec<AccessConfig<'a>>,
-}
-
-#[derive(Serialize)]
-pub(crate) struct AccessConfig<'a> {
-    #[serde(rename = "type")]
-    pub kind: &'a str,
-    pub name: &'a str,
-}
-
-#[derive(Serialize)]
-pub(crate) struct Tags<'a> {
-    pub items: Vec<&'a str>,
-}
-
-#[derive(Serialize)]
-pub(crate) struct Metadata<'a> {
-    pub items: Vec<MetadataItem<'a>>,
-}
-
-#[derive(Serialize)]
-pub(crate) struct MetadataItem<'a> {
-    pub key: &'a str,
-    pub value: String,
 }
 
 #[derive(Deserialize)]
@@ -367,6 +238,7 @@ pub(crate) fn bootstrap_script(base_url: &str, port: u16, lifetime_s: u64) -> cr
     let watchdog_s = lifetime_s.saturating_add(bootstrap::GRACE_S);
     // Cover runs up to MAX_MAX_HOURS (30 days) with margin so TLS never expires mid-run.
     let cert_days = watchdog_s.div_ceil(86_400).saturating_add(2).max(35);
+    let (nvidia_icd, gpu_fallback) = (bootstrap::NVIDIA_GLX_ICD_JSON, bootstrap::GPU_EGL_FALLBACK_SH);
     Ok(format!(
         r#"#!/bin/bash
 # A FOLO Google Cloud worker (generated by folo-cloud; docs/CLOUD.md).
@@ -448,7 +320,7 @@ if [ -e /etc/vulkan/icd.d/nvidia_icd.json ] || [ -e /usr/share/vulkan/icd.d/nvid
 elif ldconfig -p | grep 'libGLX_nvidia\.so\.0' >/dev/null; then
   mkdir -p /etc/vulkan/icd.d
   cat > /etc/vulkan/icd.d/nvidia_icd.json <<'EOF_ICD'
-{{ "file_format_version": "1.0.0", "ICD": {{ "library_path": "libGLX_nvidia.so.0", "api_version": "1.3.0" }} }}
+{nvidia_icd}
 EOF_ICD
 fi
 
@@ -459,23 +331,7 @@ curl -fsSL --retry 3 --proto '=https,http' -o install.sh "$BASE/install.sh"
 sh install.sh --base-url "$BASE" --dir /usr/local/bin
 
 # 6. Verify Vulkan GPU visibility, falling back to NVIDIA EGL ICD if headless GLX finds no GPU.
-has_gpu() {{
-  local doctor
-  doctor="$(folo doctor --json 2>/dev/null || true)"
-  case "$doctor" in *'"vendor":4318'*) return 0 ;; *) return 1 ;; esac
-}}
-if ! has_gpu; then
-  mkdir -p /usr/local/share/folo
-  cat > /usr/local/share/folo/nvidia_egl_icd.json <<'EOF_EGL'
-{{ "file_format_version": "1.0.0", "ICD": {{ "library_path": "libEGL_nvidia.so.0", "api_version": "1.3.0" }} }}
-EOF_EGL
-  export VK_DRIVER_FILES=/usr/local/share/folo/nvidia_egl_icd.json
-  export VK_ICD_FILENAMES=/usr/local/share/folo/nvidia_egl_icd.json
-  if ! has_gpu; then
-    unset VK_DRIVER_FILES VK_ICD_FILENAMES
-    log "warning: folo finds no NVIDIA GPU"
-  fi
-fi
+{gpu_fallback}
 
 # 7. Generate an ephemeral per-instance CA (CA:TRUE) and leaf server cert (CA:FALSE + SAN=IP:$EXT_IP) so
 #    rustls-webpki validates the handshake cleanly, and publish only the CA cert PEM in GCE Guest Attributes.

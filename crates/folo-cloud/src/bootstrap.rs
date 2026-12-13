@@ -74,6 +74,35 @@ pub fn check_base_url(url: &str) -> Result<()> {
     Ok(())
 }
 
+/// NVIDIA GLX Vulkan ICD JSON written when the driver library is mounted without an ICD manifest.
+pub(crate) const NVIDIA_GLX_ICD_JSON: &str = r#"{ "file_format_version": "1.0.0", "ICD": { "library_path": "libGLX_nvidia.so.0", "api_version": "1.3.0" } }"#;
+
+/// Shared bash fragment that verifies Vulkan GPU visibility and falls back to the NVIDIA EGL ICD in headless
+/// containers/VMs when the GLX manifest yields no NVIDIA adapter (0x10de = 4318).
+pub(crate) const GPU_EGL_FALLBACK_SH: &str = r#"has_gpu() {
+  local doctor
+  doctor="$(folo doctor --json 2>/dev/null || true)"
+  case "$doctor" in *'"vendor":4318'*) return 0 ;; *) return 1 ;; esac
+}
+log "looking for the GPU"
+if has_gpu; then
+  log "folo finds the NVIDIA GPU"
+else
+  mkdir -p /usr/local/share/folo
+  cat > /usr/local/share/folo/nvidia_egl_icd.json <<'EOF_EGL'
+{ "file_format_version": "1.0.0", "ICD": { "library_path": "libEGL_nvidia.so.0", "api_version": "1.3.0" } }
+EOF_EGL
+  # Loaders before 1.3.207 read VK_ICD_FILENAMES, later ones VK_DRIVER_FILES.
+  export VK_DRIVER_FILES=/usr/local/share/folo/nvidia_egl_icd.json
+  export VK_ICD_FILENAMES=/usr/local/share/folo/nvidia_egl_icd.json
+  if has_gpu; then
+    log "folo finds the NVIDIA GPU through the driver's EGL library"
+  else
+    unset VK_DRIVER_FILES VK_ICD_FILENAMES
+    log "warning: folo finds no NVIDIA GPU; the control plane will refuse this worker"
+  fi
+fi"#;
+
 /// The bash script for `spec`; [`ErrorKind::Invalid`] when its URL is not one ([`check_base_url`]).
 pub fn script(spec: &Spec) -> Result<String> {
     check_base_url(spec.base_url)?;
@@ -147,7 +176,7 @@ if [ -e /etc/vulkan/icd.d/nvidia_icd.json ] || [ -e /usr/share/vulkan/icd.d/nvid
 elif ldconfig -p | grep 'libGLX_nvidia\.so\.0' >/dev/null; then
   mkdir -p /etc/vulkan/icd.d
   cat > /etc/vulkan/icd.d/nvidia_icd.json <<'EOF_ICD'
-{{ "file_format_version": "1.0.0", "ICD": {{ "library_path": "libGLX_nvidia.so.0", "api_version": "1.3.0" }} }}
+{NVIDIA_GLX_ICD_JSON}
 EOF_ICD
   log "wrote /etc/vulkan/icd.d/nvidia_icd.json"
 else
@@ -160,32 +189,8 @@ cd "$(mktemp -d)"
 curl -fsSL --retry 3 --proto '=https,http' -o install.sh "$BASE/install.sh"
 sh install.sh --base-url "$BASE" --dir /usr/local/bin
 
-# 5. The GPU, as folo sees it (0x10de = 4318 is NVIDIA). The manifest's GLX library gives Vulkan no device in a
-#    container without an X server; the driver's EGL library is its headless entry, so when folo finds no GPU the
-#    loader is pointed at a manifest for that one instead.
-has_gpu() {{
-  local doctor
-  doctor="$(folo doctor --json 2>/dev/null || true)"
-  case "$doctor" in *'"vendor":4318'*) return 0 ;; *) return 1 ;; esac
-}}
-log "looking for the GPU"
-if has_gpu; then
-  log "folo finds the NVIDIA GPU"
-else
-  mkdir -p /usr/local/share/folo
-  cat > /usr/local/share/folo/nvidia_egl_icd.json <<'EOF_EGL'
-{{ "file_format_version": "1.0.0", "ICD": {{ "library_path": "libEGL_nvidia.so.0", "api_version": "1.3.0" }} }}
-EOF_EGL
-  # Loaders before 1.3.207 read VK_ICD_FILENAMES, later ones VK_DRIVER_FILES.
-  export VK_DRIVER_FILES=/usr/local/share/folo/nvidia_egl_icd.json
-  export VK_ICD_FILENAMES=/usr/local/share/folo/nvidia_egl_icd.json
-  if has_gpu; then
-    log "folo finds the NVIDIA GPU through the driver's EGL library"
-  else
-    unset VK_DRIVER_FILES VK_ICD_FILENAMES
-    log "warning: folo finds no NVIDIA GPU; the control plane will refuse this worker"
-  fi
-fi
+# 5. The GPU, as folo sees it (0x10de = 4318 is NVIDIA).
+{GPU_EGL_FALLBACK_SH}
 
 # 6. The worker.
 log "folo doctor"
@@ -221,9 +226,10 @@ mod tests {
     }
 
     #[test]
-    fn stages_run_in_order_with_the_watchdog_first() {
+    fn stages_egl_fallback_watchdog_and_syntax() {
         let s = script(&spec("https://github.com/himent12/folo/releases/download/v0.1.0/")).unwrap();
-        assert!(s.starts_with("#!/bin/bash\n") && s.trim_end().ends_with("--tensor-cores"), "{s}");
+        assert!(s.starts_with("#!/bin/bash\n") && s.trim_end().ends_with("--tensor-cores"));
+        assert!(s.contains("${FOLO_TOKEN:-}") && !s.contains("--token"));
         let stages = [
             "set -euo pipefail",
             "BASE='https://github.com/himent12/folo/releases/download/v0.1.0'\n",
@@ -244,16 +250,37 @@ mod tests {
         assert!(offsets.windows(2).all(|w| w[0] < w[1]), "stages out of order: {offsets:?}");
         let before = &s[..at(&s, "( sleep 4200")];
         assert!(["apt-get update", "curl -fsSL", "mktemp", "cd "].iter().all(|r| !before.contains(r)));
+
+        assert!(s.contains(r#"doctor="$(folo doctor --json 2>/dev/null || true)""#));
+        assert!(s.contains(r#"*'"vendor":4318'*) return 0"#));
+        assert!(s.contains(r#""library_path": "libEGL_nvidia.so.0""#));
+        let fallback = &s[at(&s, "EOF_EGL\n  #")..at(&s, "# 6. The worker.")];
+        for line in [
+            "export VK_DRIVER_FILES=/usr/local/share/folo/nvidia_egl_icd.json",
+            "export VK_ICD_FILENAMES=/usr/local/share/folo/nvidia_egl_icd.json",
+            "unset VK_DRIVER_FILES VK_ICD_FILENAMES",
+        ] {
+            assert!(fallback.contains(line), "`{line}` missing");
+        }
+        let tries = &s[at(&s, "terminate_instance() {")..at(&s, "# 1. The deadline watchdog")];
+        assert!(
+            tries.contains("for attempt in 1 2 3 4 5; do")
+                && tries.contains("sleep 30")
+                && TERMINATE_TRIES_S == 5 * 30
+        );
+
+        let max_s = script(&Spec { lifetime_s: u64::MAX, ..spec("https://x.example") }).unwrap();
+        assert!(max_s.contains(&format!("( sleep {};", u64::MAX)));
+
+        let quoted_s = script(&spec("https://example.com/it's")).unwrap();
+        if let Some(r) = bash_syntax(&quoted_s) {
+            assert_eq!(r, Ok(()), "{quoted_s}");
+            assert!(bash_syntax(&quoted_s[..at(&quoted_s, "elif ldconfig")]).is_some_and(|r| r.is_err()));
+        }
     }
 
     #[test]
-    fn the_script_holds_no_secret_and_reads_the_token_from_the_environment() {
-        let s = script(&spec("https://example.com/folo")).unwrap();
-        assert!(s.contains("${FOLO_TOKEN:-}") && !s.contains("--token"));
-    }
-
-    #[test]
-    fn a_hostile_url_stays_one_quoted_word() {
+    fn url_validation_and_hostile_quoting() {
         let hostile = "https://evil.example/'$(touch${IFS}/tmp/pwned)'`id`";
         let s = script(&spec(hostile)).unwrap();
         assert_eq!(
@@ -261,10 +288,6 @@ mod tests {
             r#"BASE='https://evil.example/'\''$(touch${IFS}/tmp/pwned)'\''`id`'"#
         );
         assert_eq!(quote("a'b"), r#"'a'\''b'"#);
-    }
-
-    #[test]
-    fn urls_that_are_not_downloads_are_refused() {
         for bad in [
             "",
             "ftp://x",
@@ -292,44 +315,5 @@ mod tests {
         }
         assert!(check_base_url("http://10.0.0.5:8000/folo").is_ok());
         assert!(check_base_url("http://[::1]:8000/folo").is_ok());
-    }
-
-    #[test]
-    fn the_gpu_check_falls_back_to_the_egl_driver() {
-        let s = script(&spec("https://example.com/folo")).unwrap();
-        assert!(s.contains(r#"doctor="$(folo doctor --json 2>/dev/null || true)""#));
-        assert!(s.contains(r#"*'"vendor":4318'*) return 0"#));
-        assert!(s.contains(r#""library_path": "libEGL_nvidia.so.0""#));
-        let fallback = &s[at(&s, "EOF_EGL\n  #")..at(&s, "# 6. The worker.")];
-        for line in [
-            "export VK_DRIVER_FILES=/usr/local/share/folo/nvidia_egl_icd.json",
-            "export VK_ICD_FILENAMES=/usr/local/share/folo/nvidia_egl_icd.json",
-            "unset VK_DRIVER_FILES VK_ICD_FILENAMES",
-        ] {
-            assert!(fallback.contains(line), "`{line}` missing from:\n{fallback}");
-        }
-    }
-
-    #[test]
-    fn the_time_it_keeps_trying_to_terminate_is_the_constant() {
-        let s = script(&spec("https://example.com/folo")).unwrap();
-        let tries = &s[at(&s, "terminate_instance() {")..at(&s, "# 1. The deadline watchdog")];
-        assert!(tries.contains("for attempt in 1 2 3 4 5; do") && tries.contains("sleep 30"));
-        assert_eq!(TERMINATE_TRIES_S, 5 * 30);
-    }
-
-    #[test]
-    fn the_watchdog_never_overflows() {
-        let s = script(&Spec { lifetime_s: u64::MAX, ..spec("https://x.example") }).unwrap();
-        assert!(s.contains(&format!("( sleep {};", u64::MAX)));
-    }
-
-    #[test]
-    fn bash_parses_the_script() {
-        let s = script(&spec("https://example.com/it's")).unwrap();
-        if let Some(r) = bash_syntax(&s) {
-            assert_eq!(r, Ok(()), "{s}");
-            assert!(bash_syntax(&s[..at(&s, "elif ldconfig")]).is_some_and(|r| r.is_err()));
-        }
     }
 }

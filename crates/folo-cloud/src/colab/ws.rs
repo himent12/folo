@@ -65,7 +65,10 @@ struct WsTarget {
     path: String,
 }
 
-fn parse_ws_target(base_url: &str, terminal_name: &str, allow_insecure_loopback: bool) -> Result<WsTarget> {
+pub(crate) fn check_proxy_url(
+    base_url: &str,
+    allow_insecure_loopback: bool,
+) -> Result<(bool, String, http::Uri)> {
     if folo_client::check_base_url(base_url).is_err() {
         return Err(Error::new(ErrorKind::Unavailable, "Colab returned an invalid runtime proxy URL"));
     }
@@ -81,17 +84,22 @@ fn parse_ws_target(base_url: &str, terminal_name: &str, allow_insecure_loopback:
     let tls = match uri.scheme_str() {
         Some(s) if s.eq_ignore_ascii_case("https") => true,
         Some(s) if s.eq_ignore_ascii_case("http") && allow_insecure_loopback && is_loopback(&host) => false,
-        _ => {
-            return Err(Error::new(ErrorKind::Unavailable, "Colab runtime proxy URL must use https://"));
-        }
+        _ => return Err(Error::new(ErrorKind::Unavailable, "Colab runtime proxy URL must use https://")),
     };
+    Ok((tls, host, uri))
+}
+
+fn parse_ws_target(base_url: &str, terminal_name: &str, allow_insecure_loopback: bool) -> Result<WsTarget> {
+    let (tls, host, uri) = check_proxy_url(base_url, allow_insecure_loopback)?;
     let default_port = if tls { 443 } else { 80 };
     let port = uri.port_u16().unwrap_or(default_port);
     let host_for_hdr = if host.contains(':') { format!("[{host}]") } else { host.clone() };
     let host_header = if port == default_port { host_for_hdr } else { format!("{host_for_hdr}:{port}") };
-    let prefix = uri.path().trim_end_matches('/');
-    let encoded_term = folo_client::encode(terminal_name);
-    let path = format!("{prefix}/terminals/websocket/{encoded_term}");
+    let path = format!(
+        "{}/terminals/websocket/{}",
+        uri.path().trim_end_matches('/'),
+        folo_client::encode(terminal_name)
+    );
     Ok(WsTarget { tls, host, port, host_header, path })
 }
 
@@ -227,56 +235,10 @@ fn run_ws_session<S: Read + Write>(
 
 /// Computes RFC 6455 `Sec-WebSocket-Accept = Base64(SHA-1(key || GUID))`.
 pub(crate) fn websocket_accept(ws_key: &str) -> String {
-    let mut input = Vec::with_capacity(ws_key.len() + WS_GUID.len());
-    input.extend_from_slice(ws_key.as_bytes());
-    input.extend_from_slice(WS_GUID.as_bytes());
-    STANDARD.encode(sha1(&input))
-}
-
-/// FIPS 180-4 SHA-1 (used strictly for the RFC 6455 WebSocket handshake nonce).
-fn sha1(data: &[u8]) -> [u8; 20] {
-    let mut h: [u32; 5] = [0x6745_2301, 0xefcd_ab89, 0x98ba_dcfe, 0x1032_5476, 0xc3d2_e1f0];
-    let bit_len = (data.len() as u64) * 8;
-    let mut msg = data.to_vec();
-    msg.push(0x80);
-    while msg.len() % 64 != 56 {
-        msg.push(0);
-    }
-    msg.extend_from_slice(&bit_len.to_be_bytes());
-    for chunk in msg.as_chunks::<64>().0 {
-        let mut w = [0u32; 80];
-        for i in 0..16 {
-            w[i] = u32::from_be_bytes(chunk[i * 4..i * 4 + 4].try_into().unwrap());
-        }
-        for i in 16..80 {
-            w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
-        }
-        let [mut a, mut b, mut c, mut d, mut e] = h;
-        for (i, &wi) in w.iter().enumerate() {
-            let (f, k) = match i {
-                0..=19 => ((b & c) | ((!b) & d), 0x5a82_7999),
-                20..=39 => (b ^ c ^ d, 0x6ed9_eba1),
-                40..=59 => ((b & c) | (b & d) | (c & d), 0x8f1b_bcdc),
-                _ => (b ^ c ^ d, 0xca62_c1d6),
-            };
-            let temp = a.rotate_left(5).wrapping_add(f).wrapping_add(e).wrapping_add(k).wrapping_add(wi);
-            e = d;
-            d = c;
-            c = b.rotate_left(30);
-            b = a;
-            a = temp;
-        }
-        h[0] = h[0].wrapping_add(a);
-        h[1] = h[1].wrapping_add(b);
-        h[2] = h[2].wrapping_add(c);
-        h[3] = h[3].wrapping_add(d);
-        h[4] = h[4].wrapping_add(e);
-    }
-    let mut out = [0u8; 20];
-    for (i, word) in h.iter().enumerate() {
-        out[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
-    }
-    out
+    let mut ctx = ring::digest::Context::new(&ring::digest::SHA1_FOR_LEGACY_USE_ONLY);
+    ctx.update(ws_key.as_bytes());
+    ctx.update(WS_GUID.as_bytes());
+    STANDARD.encode(ctx.finish().as_ref())
 }
 
 /// Encodes one masked client-to-server RFC 6455 WebSocket frame.

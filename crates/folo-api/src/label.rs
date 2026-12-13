@@ -317,13 +317,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn start_defaults_and_wire_names() {
+    fn defaults_wire_names_usage_and_events() {
         let s: StartLabeling = serde_json::from_str(r#"{"agent":"codex"}"#).unwrap();
-        assert_eq!(s.agent, LabelAgentId::Codex);
-        let a: StartLabeling = serde_json::from_str(r#"{"agent":"antigravity"}"#).unwrap();
-        assert_eq!(a.agent, LabelAgentId::Antigravity);
-        assert_eq!((s.effort, s.scope), (None, LabelScope::Unlabeled));
+        assert_eq!((s.agent, s.effort, s.scope), (LabelAgentId::Codex, None, LabelScope::Unlabeled));
         assert!(s.model.is_none() && s.image_ids.is_none() && s.batch.is_none() && s.note.is_empty());
+        assert_eq!(
+            serde_json::from_str::<StartLabeling>(r#"{"agent":"antigravity"}"#).unwrap().agent,
+            LabelAgentId::Antigravity
+        );
         assert!(serde_json::from_str::<StartLabeling>(r#"{"agent":"gemini"}"#).is_err());
         for a in LabelAgentId::ALL {
             assert_eq!(
@@ -331,18 +332,15 @@ mod tests {
                 (Some(a), a.as_str().into())
             );
         }
-        for s in LabelImageStatus::ALL {
+        for st in LabelImageStatus::ALL {
             assert_eq!(
-                (LabelImageStatus::parse(s.as_str()), serde_json::to_value(s).unwrap()),
-                (Some(s), s.as_str().into())
+                (LabelImageStatus::parse(st.as_str()), serde_json::to_value(st).unwrap()),
+                (Some(st), st.as_str().into())
             );
         }
         let d: LabelDatasetRequest = serde_json::from_str("{}").unwrap();
         assert_eq!((d.val_fraction, d), (0.2, LabelDatasetRequest::default()));
-    }
 
-    #[test]
-    fn usage_adds_and_keeps_an_unknown_cost_unknown() {
         let mut u = LabelUsage::default();
         u.add(&LabelUsage {
             calls: 1,
@@ -359,11 +357,8 @@ mod tests {
         u.add(&LabelUsage { calls: 1, cost_usd: Some(0.5), ..Default::default() });
         assert_eq!((u.calls, u.cost_usd), (3, Some(0.75)));
         let v = serde_json::to_value(LabelUsage::default()).unwrap();
-        assert!(v.as_object().unwrap().contains_key("cost_usd") && v["cost_usd"].is_null(), "{v}");
-    }
+        assert!(v.as_object().unwrap().contains_key("cost_usd") && v["cost_usd"].is_null());
 
-    #[test]
-    fn events_round_trip_by_name() {
         let image = LabelImage {
             id: "7".into(),
             file: "a.jpg".into(),
@@ -378,14 +373,18 @@ mod tests {
         let mut old = serde_json::to_value(&image).unwrap();
         old.as_object_mut().unwrap().remove("reviewed");
         assert!(!serde_json::from_value::<LabelImage>(old).unwrap().reviewed);
-        let ev = LabelEvent::Image(image);
-        assert_eq!(ev.name(), "image");
-        assert_eq!(LabelEvent::from_sse(ev.name(), &ev.data_json()).unwrap().unwrap(), ev);
-        let ev = LabelEvent::Removed(RemovedImage { id: "7".into() });
-        assert_eq!(LabelEvent::from_sse("removed", &ev.data_json()).unwrap().unwrap(), ev);
-        assert_eq!(LabelEvent::from_sse("reload", "{}").unwrap().unwrap(), LabelEvent::Reload);
-        assert_eq!((LabelEvent::Reload.name(), LabelEvent::Reload.data_json().as_str()), ("reload", "{}"));
-        assert!(LabelEvent::from_sse("later", "{}").is_none());
-        assert!(LabelEvent::from_sse("job", "{").unwrap().is_err());
+        for (ev, name) in [
+            (LabelEvent::Image(image), "image"),
+            (LabelEvent::Removed(RemovedImage { id: "7".into() }), "removed"),
+            (LabelEvent::Reload, "reload"),
+        ] {
+            assert_eq!(ev.name(), name);
+            assert_eq!(LabelEvent::from_sse(name, &ev.data_json()).unwrap().unwrap(), ev);
+        }
+        assert_eq!(LabelEvent::Reload.data_json(), "{}");
+        assert!(
+            LabelEvent::from_sse("later", "{}").is_none()
+                && LabelEvent::from_sse("job", "{").unwrap().is_err()
+        );
     }
 }

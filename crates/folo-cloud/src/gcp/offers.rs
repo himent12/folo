@@ -57,74 +57,24 @@ pub(crate) struct GpuProfile {
     pub spot_usd_hr: f64,
 }
 
+macro_rules! gpu_profiles {
+    ($(($accel:expr, $name:expr, $mach:expr, $attach:expr, $img:expr, $std:expr, $vram:expr, $std_p:expr, $spot_p:expr)),* $(,)?) => {
+        &[$(GpuProfile {
+            accelerator: $accel, display_name: $name, machine_type: $mach, attach_accelerator: $attach,
+            default_image: $img, supports_standard: $std, vram_gib: $vram,
+            standard_usd_hr: $std_p, spot_usd_hr: $spot_p,
+        }),*]
+    };
+}
+
 /// NVIDIA GPU profiles FOLO knows how to launch on Compute Engine.
-pub(crate) const PROFILES: &[GpuProfile] = &[
-    GpuProfile {
-        accelerator: "nvidia-tesla-t4",
-        display_name: "Tesla T4",
-        machine_type: "n1-standard-4",
-        attach_accelerator: true,
-        default_image: IMAGE,
-        supports_standard: true,
-        vram_gib: 16,
-        standard_usd_hr: 0.54,
-        spot_usd_hr: 0.16,
-    },
-    GpuProfile {
-        accelerator: "nvidia-l4",
-        display_name: "L4",
-        machine_type: "g2-standard-4",
-        attach_accelerator: false,
-        default_image: IMAGE_G2,
-        supports_standard: true,
-        vram_gib: 24,
-        standard_usd_hr: 0.71,
-        spot_usd_hr: 0.28,
-    },
-    GpuProfile {
-        accelerator: "nvidia-tesla-v100",
-        display_name: "Tesla V100",
-        machine_type: "n1-standard-8",
-        attach_accelerator: true,
-        default_image: IMAGE,
-        supports_standard: true,
-        vram_gib: 16,
-        standard_usd_hr: 2.86,
-        spot_usd_hr: 0.86,
-    },
-    GpuProfile {
-        accelerator: "nvidia-tesla-a100",
-        display_name: "A100 40GB",
-        machine_type: "a2-highgpu-1g",
-        attach_accelerator: false,
-        default_image: IMAGE,
-        supports_standard: true,
-        vram_gib: 40,
-        standard_usd_hr: 3.67,
-        spot_usd_hr: 1.10,
-    },
-    GpuProfile {
-        accelerator: "nvidia-a100-80gb",
-        display_name: "A100 80GB",
-        machine_type: "a2-ultragpu-1g",
-        attach_accelerator: false,
-        default_image: IMAGE,
-        supports_standard: true,
-        vram_gib: 80,
-        standard_usd_hr: 5.03,
-        spot_usd_hr: 1.51,
-    },
-    GpuProfile {
-        accelerator: "nvidia-h100-80gb",
-        display_name: "H100 80GB",
-        machine_type: "a3-highgpu-1g",
-        attach_accelerator: false,
-        default_image: IMAGE,
-        supports_standard: false,
-        vram_gib: 80,
-        standard_usd_hr: 11.06,
-        spot_usd_hr: 3.32,
-    },
+pub(crate) const PROFILES: &[GpuProfile] = gpu_profiles![
+    ("nvidia-tesla-t4", "Tesla T4", "n1-standard-4", true, IMAGE, true, 16, 0.54, 0.16),
+    ("nvidia-l4", "L4", "g2-standard-4", false, IMAGE_G2, true, 24, 0.71, 0.28),
+    ("nvidia-tesla-v100", "Tesla V100", "n1-standard-8", true, IMAGE, true, 16, 2.86, 0.86),
+    ("nvidia-tesla-a100", "A100 40GB", "a2-highgpu-1g", false, IMAGE, true, 40, 3.67, 1.10),
+    ("nvidia-a100-80gb", "A100 80GB", "a2-ultragpu-1g", false, IMAGE, true, 80, 5.03, 1.51),
+    ("nvidia-h100-80gb", "H100 80GB", "a3-highgpu-1g", false, IMAGE, false, 80, 11.06, 3.32),
 ];
 
 pub(crate) fn profile_of(accelerator: &str) -> Option<&'static GpuProfile> {
@@ -201,10 +151,7 @@ impl Gcp {
                 });
             }
         }
-        offers.sort_by(|a, b| {
-            let price = |o: &CloudOffer| o.price_per_hour.unwrap_or(0.0);
-            price(a).total_cmp(&price(b)).then_with(|| a.gpu.cmp(&b.gpu)).then_with(|| a.id.cmp(&b.id))
-        });
+        crate::sort_offers(&mut offers);
         if offers.is_empty() {
             return Err(Error::new(
                 ErrorKind::NoOffer,

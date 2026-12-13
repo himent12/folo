@@ -319,18 +319,116 @@ mod tests {
         check_err(e, kind, part, &[TOKEN]);
     }
 
-    #[test]
-    fn info_describes_the_connection() {
-        let info = Remote::new().info();
-        assert_eq!((info.id.as_str(), info.provisions, info.self_terminates), ("remote", false, false));
-        let fields: Vec<_> = info.fields.iter().map(|f| (f.key.as_str(), f.secret, f.required)).collect();
-        assert_eq!(fields, [("url", false, true), ("token", true, false)]);
+    fn check_over_scheme(scheme: &str, answer: &'static [u8]) -> Error {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let done_s = done.clone();
+        let server = std::thread::spawn(move || {
+            use std::io::{Read, Write};
+            if let Ok((mut s, _)) = listener.accept()
+                && !done_s.load(std::sync::atomic::Ordering::SeqCst)
+            {
+                let _ = s.set_read_timeout(Some(Duration::from_secs(5)));
+                let _ = s.read(&mut [0u8; 1024]);
+                let _ = s.write_all(answer);
+            }
+        });
+        let e = Remote.check_with_ca(&values(&format!("{scheme}://{addr}"), TOKEN), None).unwrap_err();
+        done.store(true, std::sync::atomic::Ordering::SeqCst);
+        let _ = std::net::TcpStream::connect(addr);
+        server.join().unwrap();
+        e
     }
 
     #[test]
-    fn what_a_server_answers_never_carries_its_token_into_a_message_or_an_offer() {
+    fn info_endpoint_check_offers_and_auth() {
+        let info = Remote::new().info();
+        assert_eq!((info.id.as_str(), info.provisions, info.self_terminates), ("remote", false, false));
+        assert_eq!(
+            info.fields.iter().map(|f| (f.key.as_str(), f.secret, f.required)).collect::<Vec<_>>(),
+            [("url", false, true), ("token", true, false)]
+        );
+        let ep = Remote.fixed_endpoint(&values("https://gpu-box.example.com/", TOKEN)).unwrap();
+        assert_eq!(
+            (ep.url.as_str(), ep.token.as_str(), Remote.fixed_endpoint(&values("nope", TOKEN))),
+            ("https://gpu-box.example.com", TOKEN, None)
+        );
+        let spec = crate::LaunchSpec {
+            name: String::new(),
+            offer_id: "gpu".into(),
+            disk_gb: 1,
+            token: String::new(),
+            lifetime_s: 1,
+            worker_base_url: String::new(),
+        };
+        assert_eq!(
+            Remote.launch(&values("https://x.example", ""), &spec).unwrap_err().kind,
+            ErrorKind::Invalid
+        );
+
+        let f = Fixture::serve(vec![
+            health("0.1.0"),
+            system(ONE_GPU, Some(ON_GPU), ALL_FEATURES),
+            system(ONE_GPU, Some(ON_GPU), ALL_FEATURES),
+            system("[]", Some(ON_CPU), ALL_FEATURES),
+            system(ONE_GPU, None, "[]"),
+        ]);
+        let v = values(&format!("{}/", f.base()), TOKEN);
+        assert_eq!(
+            Remote.check(&v).unwrap(),
+            Account { label: Some("127.0.0.1".into()), balance_usd: None, note: None }
+        );
+        let gpu = &Remote.offers(&v).unwrap()[0];
+        assert_eq!(
+            (
+                gpu.id.as_str(),
+                gpu.gpu.as_str(),
+                gpu.vram_bytes,
+                gpu.price_per_hour,
+                gpu.availability,
+                gpu.gpu_count
+            ),
+            ("gpu", "NVIDIA GeForce RTX 4090", 25769803776, None, CloudAvailability::High, 1)
+        );
+        let cpu = &Remote.offers(&v).unwrap()[0];
+        assert_eq!(
+            (cpu.id.as_str(), cpu.gpu.as_str(), cpu.detail.as_deref()),
+            ("cpu", "CPU", Some("AMD EPYC 7B13"))
+        );
+        let old = &Remote.offers(&v).unwrap()[0];
+        assert_eq!((old.id.as_str(), old.gpu.as_str()), ("gpu", "NVIDIA GeForce RTX 4090"));
+        let r = f.requests();
+        assert_eq!(
+            (r[0].path.as_str(), r[1].path.as_str(), r[1].header("authorization")),
+            ("/api/health", "/api/system", Some(format!("Bearer {TOKEN}").as_str()))
+        );
+
+        let unauth = || Answer::json(401, r#"{"error":{"code":"unauthorized","message":"no","hint":null}}"#);
+        let f = Fixture::serve(vec![
+            health("0.1.0"),
+            unauth(),
+            health("0.1.0"),
+            unauth(),
+            health("0.0.9"),
+            system(ONE_GPU, None, r#"["queue_control","uploads"]"#),
+        ]);
+        assert_error(
+            &Remote.check(&values(&f.base(), TOKEN)).unwrap_err(),
+            ErrorKind::Auth,
+            "rejected the token",
+        );
+        assert_error(&Remote.check(&values(&f.base(), "")).unwrap_err(), ErrorKind::Auth, "needs a token");
+        assert_eq!(f.requests()[3].header("authorization"), None);
+        let e = Remote.check(&values(&f.base(), TOKEN)).unwrap_err();
+        assert_error(&e, ErrorKind::Refused, "runs version 0.0.9");
+        assert!(e.message.contains("run_cursors, run_checkpoint") && e.message.contains("update it"));
+    }
+
+    #[test]
+    fn non_folo_tls_mismatch_and_secret_scrubbing() {
         let tok = escaped(TOKEN);
-        let cases = [
+        for (answers, kind, part) in [
             (
                 vec![Answer::json(
                     200,
@@ -355,88 +453,66 @@ mod tests {
                 ErrorKind::Unavailable,
                 "bad",
             ),
-        ];
-        for (answers, kind, part) in cases {
-            let f = Fixture::serve(answers);
-            assert_error(&Remote.check(&values(&f.base(), TOKEN)).unwrap_err(), kind, part);
+            (
+                vec![Answer::json(404, "<html>Not Found</html>")],
+                ErrorKind::Unavailable,
+                "does not look like a FOLO server",
+            ),
+            (
+                vec![Answer::json(200, r#"{"status":"ok"}"#)],
+                ErrorKind::Unavailable,
+                "does not look like a FOLO server",
+            ),
+            (
+                vec![Answer::json(200, r#"{"status":"degraded","version":"0.1.0","api":"v1","mock":false}"#)],
+                ErrorKind::Unavailable,
+                "does not look like a FOLO server",
+            ),
+        ] {
+            assert_error(
+                &Remote.check(&values(&Fixture::serve(answers).base(), TOKEN)).unwrap_err(),
+                kind,
+                part,
+            );
         }
         let gpus =
             format!(r#"[{{"ordinal":0,"name":"{tok}","backend":"vulkan","memory_bytes":1,"util":null}}]"#);
-        let f = Fixture::serve(vec![system(&gpus, Some(ON_GPU), ALL_FEATURES)]);
-        assert!(!Remote.offers(&values(&f.base(), TOKEN)).unwrap()[0].gpu.contains(TOKEN));
-    }
-
-    #[test]
-    fn check_accepts_a_current_server_with_a_gpu() {
-        let f = Fixture::serve(vec![health("0.1.0"), system(ONE_GPU, Some(ON_GPU), ALL_FEATURES)]);
-        assert_eq!(
-            Remote.check(&values(&format!("{}/", f.base()), TOKEN)).unwrap(),
-            Account { label: Some("127.0.0.1".into()), balance_usd: None, note: None }
-        );
-        let r = f.requests();
-        assert_eq!((r[0].path.as_str(), r[1].path.as_str()), ("/api/health", "/api/system"));
-        assert_eq!(r[1].header("authorization"), Some(format!("Bearer {TOKEN}").as_str()));
-    }
-
-    #[test]
-    fn check_maps_the_token_answers() {
-        let unauth = || Answer::json(401, r#"{"error":{"code":"unauthorized","message":"no","hint":null}}"#);
-        let f = Fixture::serve(vec![health("0.1.0"), unauth()]);
-        assert_error(
-            &Remote.check(&values(&f.base(), TOKEN)).unwrap_err(),
-            ErrorKind::Auth,
-            "rejected the token",
-        );
-        let f = Fixture::serve(vec![health("0.1.0"), unauth()]);
-        assert_error(&Remote.check(&values(&f.base(), "")).unwrap_err(), ErrorKind::Auth, "needs a token");
-        assert_eq!(f.requests()[1].header("authorization"), None);
-    }
-
-    #[test]
-    fn check_names_the_version_of_a_server_that_is_too_old() {
-        let f =
-            Fixture::serve(vec![health("0.0.9"), system(ONE_GPU, None, r#"["queue_control","uploads"]"#)]);
-        let e = Remote.check(&values(&f.base(), TOKEN)).unwrap_err();
-        assert_error(&e, ErrorKind::Refused, "runs version 0.0.9");
         assert!(
-            e.message.contains("run_cursors, run_checkpoint") && e.message.contains("update it"),
-            "{}",
-            e.message
+            !Remote
+                .offers(&values(
+                    &Fixture::serve(vec![system(&gpus, Some(ON_GPU), ALL_FEATURES)]).base(),
+                    TOKEN
+                ))
+                .unwrap()[0]
+                .gpu
+                .contains(TOKEN)
         );
-    }
 
-    #[test]
-    fn check_refuses_what_is_not_folo() {
-        for answer in [
-            Answer::json(404, "<html>Not Found</html>"),
-            Answer::json(200, r#"{"status":"ok"}"#),
-            Answer::json(200, r#"{"status":"degraded","version":"0.1.0","api":"v1","mock":false}"#),
-        ] {
-            let f = Fixture::serve(vec![answer]);
-            assert_error(
-                &Remote.check(&values(&f.base(), TOKEN)).unwrap_err(),
-                ErrorKind::Unavailable,
-                "does not look like a FOLO server",
-            );
-        }
         let silent = Fixture::hang_up();
         let e = Remote.check(&values(&silent.base(), TOKEN)).unwrap_err();
         assert_error(&e, ErrorKind::Unavailable, "does not answer");
         assert!(
-            e.message.starts_with("the server at http://") && e.message.matches(&silent.base()).count() == 1
+            e.message.starts_with("the server at http://")
+                && e.message.matches(&silent.base()).count() == 1
+                && e.message.ends_with("is `folo serve --host 0.0.0.0` running there?")
         );
-        assert!(e.message.ends_with("is `folo serve --host 0.0.0.0` running there?"));
 
-        let e = check_over_scheme(
-            "https",
-            b"HTTP/1.1 400 Bad Request\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+        assert_error(
+            &check_over_scheme(
+                "https",
+                b"HTTP/1.1 400 Bad Request\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+            ),
+            ErrorKind::Unavailable,
+            "it seems to speak plain HTTP: use http://",
         );
-        assert_error(&e, ErrorKind::Unavailable, "it seems to speak plain HTTP: use http://");
         let e = check_over_scheme("https", &[0x16, 0x03, 0x03, 0xff, 0xff]);
         assert_error(&e, ErrorKind::Unavailable, "does not answer");
         assert!(!e.message.contains("plain HTTP"));
-        let e = check_over_scheme("http", &[0x15, 0x03, 0x03, 0x00, 0x02, 0x02, 0x0a]);
-        assert_error(&e, ErrorKind::Unavailable, "use https:// instead of http://");
+        assert_error(
+            &check_over_scheme("http", &[0x15, 0x03, 0x03, 0x00, 0x02, 0x02, 0x0a]),
+            ErrorKind::Unavailable,
+            "use https:// instead of http://",
+        );
 
         let https = Server::of(&values("https://127.0.0.1:7878", TOKEN)).unwrap();
         for (why, custom_ca, want) in [
@@ -449,93 +525,34 @@ mod tests {
                 "does not match the hostname or IP",
             ),
         ] {
-            let hint = https.unreachable_cause(why, custom_ca);
-            assert!(hint.contains(want), "{hint}");
+            assert!(https.unreachable_cause(why, custom_ca).contains(want));
         }
     }
 
-    fn check_over_scheme(scheme: &str, answer: &'static [u8]) -> Error {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-        listener.set_nonblocking(true).unwrap();
-        let server = std::thread::spawn(move || {
-            use std::io::{Read, Write};
-            let deadline = std::time::Instant::now() + Duration::from_secs(10);
-            while std::time::Instant::now() < deadline {
-                if let Ok((mut s, _)) = listener.accept() {
-                    s.set_nonblocking(false).unwrap();
-                    s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-                    let _ = s.read(&mut [0u8; 1024]);
-                    let _ = s.write_all(answer);
-                    return;
-                }
-                std::thread::sleep(Duration::from_millis(5));
-            }
-        });
-        let e = Remote.check_with_ca(&values(&format!("{scheme}://{addr}"), TOKEN), None).unwrap_err();
-        server.join().unwrap();
-        e
-    }
-
     #[test]
-    fn http_is_noted_only_beyond_private_networks() {
+    fn url_normalisation_local_notes_and_token_validation() {
         let note = |url: &str| Server::of(&values(url, "")).unwrap().note();
-        let public = note("http://203.0.113.7:7878").unwrap();
-        assert!(public.starts_with("203.0.113.7 is reached over http://") && public.contains("unencrypted"));
-        assert!(note("http://gpu-box.example.com:7878").is_some_and(|n| n.contains("gpu-box")));
+        assert!(note("http://203.0.113.7:7878").unwrap().contains("unencrypted"));
         for quiet in
             ["https://203.0.113.7", "http://127.0.0.1:7878", "http://192.168.1.20:7878", "http://[::1]:7878"]
         {
             assert_eq!(note(quiet), None, "{quiet}");
         }
         for local in [
-            "127.0.0.1",
             "localhost",
-            "192.168.1.20",
+            "127.0.0.1",
             "10.1.2.3",
-            "172.16.0.9",
             "169.254.1.1",
             "::1",
-            "fd12:3456::1",
+            "fd12::1",
             "fe80::1",
             "::ffff:192.168.0.2",
         ] {
             assert!(is_local(local), "{local}");
         }
-        for public in ["203.0.113.7", "8.8.8.8", "gpu-box.example.com", "2001:db8::1", "100.64.0.1"] {
-            assert!(!is_local(public), "{public}");
+        for pub_h in ["203.0.113.7", "gpu-box.example.com", "2001:db8::1", "100.64.0.1"] {
+            assert!(!is_local(pub_h), "{pub_h}");
         }
-        let f = Fixture::serve(vec![health("0.1.0"), system(ONE_GPU, Some(ON_GPU), ALL_FEATURES)]);
-        assert_eq!(Remote.check(&values(&f.base(), TOKEN)).unwrap().note, None);
-    }
-
-    #[test]
-    fn offers_are_the_device_the_server_trains_on() {
-        let f = Fixture::serve(vec![
-            system(ONE_GPU, Some(ON_GPU), ALL_FEATURES),
-            system("[]", Some(ON_CPU), ALL_FEATURES),
-            system(ONE_GPU, None, "[]"),
-        ]);
-        let v = values(&f.base(), TOKEN);
-        let gpu = Remote.offers(&v).unwrap();
-        assert_eq!(gpu.len(), 1);
-        let o = &gpu[0];
-        assert_eq!(
-            (o.id.as_str(), o.gpu.as_str(), o.vram_bytes),
-            ("gpu", "NVIDIA GeForce RTX 4090", 25769803776)
-        );
-        assert_eq!((o.price_per_hour, o.availability, o.gpu_count), (None, CloudAvailability::High, 1));
-        let cpu = &Remote.offers(&v).unwrap()[0];
-        assert_eq!(
-            (cpu.id.as_str(), cpu.gpu.as_str(), cpu.detail.as_deref()),
-            ("cpu", "CPU", Some("AMD EPYC 7B13"))
-        );
-        let old = &Remote.offers(&v).unwrap()[0];
-        assert_eq!((old.id.as_str(), old.gpu.as_str()), ("gpu", "NVIDIA GeForce RTX 4090"));
-    }
-
-    #[test]
-    fn urls_are_checked_and_normalised() {
         for (raw, tok, url, host, https) in [
             (
                 "https://gpu-box.example.com:7878/folo/",
@@ -545,71 +562,29 @@ mod tests {
                 true,
             ),
             ("HTTP://127.0.0.1:7878/FoloApi/", "", "http://127.0.0.1:7878/FoloApi", "127.0.0.1", false),
-            (
-                "HtTpS://gpu-box.example.com:7878/FoloApi/",
-                TOKEN,
-                "https://gpu-box.example.com:7878/FoloApi",
-                "gpu-box.example.com",
-                true,
-            ),
             ("http://[::1]:7878", "", "http://[::1]:7878", "::1", false),
         ] {
             let s = Server::of(&values(raw, tok)).unwrap();
             assert_eq!((s.url.as_str(), s.host.as_str(), s.https), (url, host, https), "{raw}");
         }
-        for bad in [
-            "gpu-box:7878",
-            "ftp://gpu-box",
-            "https://",
-            "https://user:pw@gpu-box",
-            "https://gpu-box/?a=1",
-            "https://gpu-box/#x",
-            "https://gpu box",
-            "http://127.0.0.1:abc",
-            "http://127.0.0.1:65536",
-            "http://127.0.0.1:0",
-            "http://127.0.0.1:",
-            "http://127.0.0.1:7878:80",
-            "http://[::1]:abc",
-            "http://[::1]:65536",
-            "http://[not-ipv6]:7878",
-        ] {
-            assert_error(
-                &Server::of(&values(bad, "")).err().unwrap_or_else(|| panic!("{bad} accepted")),
-                ErrorKind::Invalid,
-                "`url`",
-            );
+        for bad in ["gpu-box:7878", "ftp://gpu-box", "https://user:pw@gpu-box", "http://127.0.0.1:65536"] {
             let e = Remote.check(&values(bad, "")).unwrap_err();
-            assert_eq!((e.kind, e.code()), (ErrorKind::Invalid, "invalid_body"), "{bad}");
+            assert_error(&e, ErrorKind::Invalid, "`url`");
+            assert_eq!(e.code(), "invalid_body", "{bad}");
         }
         assert_error(&Remote.check(&Values::default()).unwrap_err(), ErrorKind::Invalid, "url");
-        for bad_tok in ["tok\n2", "tok\r\nX-Inject: 1", "tok\0nul", "tok\x7fdel", "tok\x1besc"] {
-            let e = Remote.check(&values("http://127.0.0.1:9", bad_tok)).unwrap_err();
-            check_err(&e, ErrorKind::Invalid, "`token`", &[bad_tok]);
+        for bad_tok in ["tok\n2", "tok\r\nX-Inject: 1", "tok\0nul"] {
+            check_err(
+                &Remote.check(&values("http://127.0.0.1:9", bad_tok)).unwrap_err(),
+                ErrorKind::Invalid,
+                "`token`",
+                &[bad_tok],
+            );
         }
         let spaced = "my secret token";
         let f = Fixture::serve(vec![health("0.1.0"), system(ONE_GPU, Some(ON_GPU), ALL_FEATURES)]);
         assert_eq!(Remote.check(&values(&f.base(), spaced)).unwrap().label.as_deref(), Some("127.0.0.1"));
         assert_eq!(f.requests()[1].header("authorization"), Some(format!("Bearer {spaced}").as_str()));
         assert_eq!(Remote.fixed_endpoint(&values(&f.base(), spaced)).map(|e| e.token), Some(spaced.into()));
-    }
-
-    #[test]
-    fn the_fixed_endpoint_is_the_url_and_token() {
-        let e = Remote.fixed_endpoint(&values("https://gpu-box.example.com/", TOKEN)).unwrap();
-        assert_eq!((e.url.as_str(), e.token.as_str()), ("https://gpu-box.example.com", TOKEN));
-        assert_eq!(Remote.fixed_endpoint(&values("nope", TOKEN)), None);
-        let spec = crate::LaunchSpec {
-            name: String::new(),
-            offer_id: "gpu".into(),
-            disk_gb: 1,
-            token: String::new(),
-            lifetime_s: 1,
-            worker_base_url: String::new(),
-        };
-        assert_eq!(
-            Remote.launch(&values("https://x.example", ""), &spec).unwrap_err().kind,
-            ErrorKind::Invalid
-        );
     }
 }

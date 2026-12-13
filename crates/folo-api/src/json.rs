@@ -124,7 +124,7 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn milliseconds_print_without_f64_noise() {
+    fn floats_and_milliseconds_clean_noise() {
         for (raw, want) in [
             (10.516300000000001, 10.5163),
             (0.6174000000000001, 0.6174),
@@ -142,10 +142,7 @@ mod tests {
         );
         let v = crate::ValTiming { total_s: 0.4, per_image_ms: 4.3 * 3.0 };
         assert_eq!(serde_json::to_string(&v).unwrap(), r#"{"total_s":0.4,"per_image_ms":12.9}"#);
-    }
 
-    #[test]
-    fn floats_lose_their_f32_noise() {
         let v = to_value(
             &json!({ "lr0": 0.01f32, "hsv": [0.015f32, 0.7f32], "x": 207.925_28f32, "half": 0.5f32 }),
         )
@@ -159,7 +156,7 @@ mod tests {
     }
 
     #[test]
-    fn paths_use_forward_slashes() {
+    fn paths_and_cli_command_quoting() {
         assert_eq!(path("runs/a/weights/best.folo"), "runs/a/weights/best.folo");
         if cfg!(windows) {
             for (raw, want) in [
@@ -170,10 +167,6 @@ mod tests {
                 assert_eq!(path(raw), want);
             }
         }
-    }
-
-    #[test]
-    fn command_paths_are_quoted_when_they_need_it() {
         let cmd = |p: &str| cli_command("folo dataset stats {data}", &[("data", Path::new(p))]);
         let arg = |p: &str| cmd(p).strip_prefix("folo dataset stats ").unwrap().to_string();
         for bare in ["D:/data/shapes-n_2.folo", "C:/", "//server/share/x", "runs/a.b:c"] {
@@ -198,9 +191,11 @@ mod tests {
                 assert_eq!(arg(raw), want);
             }
         }
-        let unquotable =
-            ['"', '$', '`', '%', '!', '\u{201C}', '\u{201D}', '\u{201E}', '\u{201F}', '\u{2033}', '\n', '\t'];
-        for c in unquotable.into_iter().chain((!cfg!(windows)).then_some('\\')) {
+        for c in
+            ['"', '$', '`', '%', '!', '\u{201C}', '\u{201D}', '\u{201E}', '\u{201F}', '\u{2033}', '\n', '\t']
+                .into_iter()
+                .chain((!cfg!(windows)).then_some('\\'))
+        {
             let p = format!("D:/a{c}PROBE{c}b");
             assert_eq!(
                 cmd(&p),
@@ -210,10 +205,6 @@ mod tests {
                 "{c:?}"
             );
         }
-    }
-
-    #[test]
-    fn a_written_path_is_quoted_verbatim() {
         for (raw, want) in [
             ("D:/data/shapes", Some("D:/data/shapes")),
             ("D:/my data", Some("\"D:/my data\"")),
@@ -222,23 +213,19 @@ mod tests {
         ] {
             assert_eq!(quote_path(raw).as_deref(), want);
         }
-    }
-
-    #[test]
-    fn a_whole_hint_with_one_unquotable_path() {
-        let hint = |model: &str, data: Option<&str>| {
-            let mut paths = vec![("model", Path::new(model))];
-            paths.extend(data.map(|d| ("dataset", Path::new(d))));
-            cli_command("start a new run: folo train --model {model} --data {dataset} --epochs <n>", &paths)
-        };
         assert_eq!(
-            hint("runs/a$b/weights/best.folo", Some("D:/data/my set")),
-            "start a new run: folo train --model <model> --data \"D:/data/my set\" --epochs <n>. In place of \
-             <model>, paste this path quoted for your shell: runs/a$b/weights/best.folo"
+            cli_command(
+                "start: folo train --model {model} --data {dataset}",
+                &[("model", Path::new("runs/a$b/best.folo")), ("dataset", Path::new("D:/data/my set"))]
+            ),
+            "start: folo train --model <model> --data \"D:/data/my set\". In place of <model>, paste this path quoted for your shell: runs/a$b/best.folo"
         );
         assert_eq!(
-            hint("runs/a/weights/best.folo", None),
-            "start a new run: folo train --model runs/a/weights/best.folo --data <dataset> --epochs <n>"
+            cli_command(
+                "start: folo train --model {model} --data {dataset}",
+                &[("model", Path::new("runs/a/best.folo"))]
+            ),
+            "start: folo train --model runs/a/best.folo --data <dataset>"
         );
     }
 }
