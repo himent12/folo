@@ -103,6 +103,7 @@ function LastRun(props: { job: LabelJob; run: LabelRun; agents: readonly LabelAg
 export function AgentPanel(props: {
   job: LabelJob; agents: readonly LabelAgent[] | undefined; agentsError: unknown; retryAgents: () => void;
   choice: AgentChoice; instructions?: string; instructionsError: string | null; instructionsSaved?: boolean;
+  otherInstructions?: string | null; onresolveinstructions?: (keepDraft: boolean) => void;
   starting: boolean; startError: unknown; lost: boolean;
   onsaveinstructions: () => void; onstart: () => void; onagain: () => void; onstop: () => void; onedit: () => void;
 }) {
@@ -111,9 +112,14 @@ export function AgentPanel(props: {
   const who = computed((): [string, string] => (run.get() ? runAgent(run.get()!, props.agents) : ['', '']));
   const failed = computed(() => !running.get() && run.get()?.outcome === 'failed');
   const n = computed(() => toLabel(props.job)), agent = computed(() => props.choice.agent);
+  function resolveInstructions(keepDraft: boolean) {
+    props.onresolveinstructions?.(keepDraft);
+    document.getElementById(`${uid}-instructions`)?.focus();
+  }
   const why = computed(() =>
     props.job.counts.images === 0 ? 'Add images to label first'
       : !agent.get() ? (props.agents ? 'Install Claude Code, Codex or Antigravity on the server’s machine' : 'Checking which agents are installed')
+      : props.otherInstructions != null ? 'Review the changed instructions first'
       : instructions.get().length > INSTRUCTIONS_MAX ? 'Shorten the instructions first' : null,
   );
   const done = computed(() => { const r = run.get(); return r ? r.done + r.failed : 0; });
@@ -188,6 +194,18 @@ export function AgentPanel(props: {
         <Field label="Instructions" for={`${uid}-instructions`} error={props.instructionsError} hint={running.get() ? 'You can edit these after the run.' : props.instructionsSaved ? 'Saved. Sent with every image.' : 'Describe what to include or ignore. Sent with every image.'}>
           <TextArea id={`${uid}-instructions`} bind:value={instructions} rows={running.get() ? 3 : 5} readonly={running.get() || props.starting} placeholder="None: the agent goes by the class names alone." onblur={props.onsaveinstructions} />
         </Field>
+        {props.otherInstructions != null ? (
+          <div class="progress">
+            <p class="note" role="status">Instructions changed elsewhere. Your draft is above. The saved version is below.</p>
+            <div class="saved-copy">{props.otherInstructions || 'No instructions'}</div>
+            {!running.get() ? (
+              <div class="chips">
+                <Button size="sm" onclick={() => resolveInstructions(false)}>Use saved</Button>
+                <Button size="sm" onclick={() => resolveInstructions(true)}>Edit my draft</Button>
+              </div>
+            ) : null}
+          </div>
+        ) : null}
         <Field label="Classes" aside={() => (
           <Gate reason={running.get() ? 'Classes can be changed once the agent is done' : null}>
             {(reason) => <Button variant="ghost" size="sm" icon={Pencil} disabled={!!reason()} aria-describedby={reason()} onclick={props.onedit}>Edit</Button>}
@@ -207,6 +225,7 @@ css`
   .sec.run { gap: var(--space-3); }
   .sec :global(.seg) { justify-self: start; }
   .chips { display: flex; flex-wrap: wrap; gap: var(--space-1); }
+  .saved-copy { max-height: 144px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; padding: var(--space-2); background: var(--bg-active); border-radius: var(--radius-sm); font-size: var(--type-sm-size); }
   .chip { display: inline-flex; align-items: center; gap: 6px; min-height: 24px; padding: 0 var(--space-2); border-radius: var(--radius-sm); background: var(--bg-active); font-size: var(--type-sm-size); overflow-wrap: anywhere; }
   .sw { flex: none; width: 8px; height: 8px; border-radius: 2px; }
   .progress { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--space-2); }

@@ -6,12 +6,34 @@ use serde::{Deserialize, Serialize};
 
 use crate::{BBox, LogLine};
 
+/// Check a validated class edit against existing boxes. A rename may change a label at its
+/// current index, but reusing an old name at a different index would relabel existing boxes.
+pub fn label_classes_keep_indices(before: &[String], after: &[String]) -> bool {
+    if after.len() < before.len() {
+        return false;
+    }
+    let existing: std::collections::HashMap<_, _> =
+        before.iter().enumerate().map(|(i, name)| (name.to_lowercase(), i)).collect();
+    after.iter().enumerate().all(|(i, name)| existing.get(&name.to_lowercase()).is_none_or(|j| i == *j))
+}
+
+impl LabelJobExpectation {
+    /// Compare only supplied fields, without trimming or changing the order of class names.
+    pub fn matches(&self, name: &str, classes: &[String], instructions: &str) -> bool {
+        self.name.as_deref().is_none_or(|value| value == name)
+            && self.classes.as_deref().is_none_or(|value| value == classes)
+            && self.instructions.as_deref().is_none_or(|value| value == instructions)
+    }
+}
+
 /// [`SystemResponse::features`](crate::SystemResponse::features): the `/api/label` endpoints exist.
 pub const FEATURE_AGENT_LABELING: &str = "agent_labeling";
 /// [`SystemResponse::features`](crate::SystemResponse::features): `GET /api/label/jobs/{id}/images` takes the `reviewed` and `ids` filters (an older server ignores them and answers with every image).
 pub const FEATURE_LABEL_IMAGE_FILTERS: &str = "label_image_filters";
 /// [`SystemResponse::features`](crate::SystemResponse::features): `PUT /api/label/jobs/{id}/images/{image_id}` takes `expect` (a [`label_box_revision`] checked under the job's lock), and `POST /api/label/jobs/{id}/review` marks many images in one save.
 pub const FEATURE_LABEL_REVISIONS: &str = "label_revisions";
+/// The server checks the previous values in [`UpdateLabelJob::expect`] under the job lock.
+pub const FEATURE_LABEL_JOB_EXPECT: &str = "label_job_expect";
 /// [`SystemResponse::features`](crate::SystemResponse::features): `GET /api/label/jobs/{id}/images` takes the `path` filter (an older server ignores it and answers with every image).
 pub const FEATURE_LABEL_IMAGE_PATH: &str = "label_image_path";
 
@@ -184,12 +206,22 @@ api_structs! {
         #[serde(default)] pub instructions: String => "What to tell the agent about the classes and the images.",
         #[serde(default)] pub path: Option<String> => "A folder of images on the server's machine to start with (as [`ImportLabelImages::path`]).",
     }
+    /// Previous field values for a conditional job edit. Omit unrelated fields so other edits can proceed.
+    #[serde(deny_unknown_fields)]
+    [Default]
+    LabelJobExpectation {
+        #[serde(default, skip_serializing_if = "Option::is_none")] pub name: Option<String> => "Expected current display name.",
+        #[serde(default, skip_serializing_if = "Option::is_none")] pub classes: Option<Vec<String>> => "Expected current class names in index order.",
+        #[serde(default, skip_serializing_if = "Option::is_none")] pub instructions: Option<String> => "Expected current instructions, including line breaks.",
+    }
     /// `PUT /api/label/jobs/{id}`: the fields to change (absent ones stay).
     [Default]
     UpdateLabelJob {
-        #[serde(default)] pub name: Option<String> => "New display name.",
-        #[serde(default)] pub classes: Option<Vec<String>> => "New class list. Once the job has boxes, classes can be renamed and appended, not removed or reordered (boxes refer to them by position).",
-        #[serde(default)] pub instructions: Option<String> => "New instructions.",
+        #[serde(default, skip_serializing_if = "Option::is_none")] pub name: Option<String> => "New display name.",
+        #[serde(default, skip_serializing_if = "Option::is_none")] pub classes: Option<Vec<String>> => "New class list. Once the job has boxes, classes can be renamed and appended, not removed or reordered (boxes refer to them by position).",
+        #[serde(default, skip_serializing_if = "Option::is_none")] pub instructions: Option<String> => "New instructions.",
+        #[serde(default, skip_serializing_if = "Option::is_none")] pub expect: Option<LabelJobExpectation> =>
+            "With `label_job_expect`, all supplied previous values must still match or the entire update returns `409 label_job_changed`.",
     }
     /// JSON body of `POST /api/label/jobs/{id}/images`: add the images of a folder on the server's machine. (Uploads use `multipart/form-data` with one `image` file part per image.)
     ImportLabelImages { pub path: String => "The folder (searched recursively) or a single image file. Its images are read in place, not copied." }

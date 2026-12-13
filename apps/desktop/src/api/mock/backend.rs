@@ -171,6 +171,7 @@ impl Backend for MockBackend {
                     folo_api::FEATURE_VISION_BENCH,
                     FEATURE_BENCH_GENERATED_SOURCE,
                     folo_api::FEATURE_AGENT_LABELING,
+                    folo_api::FEATURE_LABEL_JOB_EXPECT,
                 ]
                 .into_iter()
                 .map(Into::into),

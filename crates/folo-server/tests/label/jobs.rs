@@ -21,6 +21,52 @@ fn failed_codes(r: &LabelReviewResult) -> Vec<(&str, &str)> {
 }
 
 #[tokio::test]
+async fn conditional_job_edits_compare_only_supplied_fields_and_commit_together() {
+    let t = TestDir::new("label-job-expect");
+    let f = fixture(&t.join("home"), vec![]);
+    let system: Value = f.app.get("/api/system").await;
+    assert!(system["features"].as_array().unwrap().contains(&json!("label_job_expect")));
+    let opened = f.job_with_images(0).await;
+    let uri = format!("/api/label/jobs/{}", opened.id);
+    // An older, unconditional client appends a class before the other client's event arrives.
+    let appended: LabelJob = f.app.put(&uri, json!({"classes": ["car", "person", "bus"]})).await;
+    f.app
+        .err_put(
+            &uri,
+            json!({
+                "name": "do not save", "classes": ["van", "person"],
+                "expect": {"name": opened.name, "classes": opened.classes}
+            }),
+            409,
+            "label_job_changed",
+        )
+        .await;
+    let after = f.job(&opened.id).await;
+    assert_eq!((&after.name, &after.classes), (&opened.name, &appended.classes));
+
+    // The same snapshot can still update instructions without overwriting the new classes.
+    let revised: LabelJob = f.app.put(&uri, json!({
+        "instructions": "Only parked cars.\nSkip reflections.", "expect": {"instructions": opened.instructions}
+    })).await;
+    assert_eq!(revised.classes, appended.classes);
+    assert_eq!(revised.instructions, "Only parked cars.\nSkip reflections.");
+    f.app
+        .err_put(
+            &uri,
+            json!({"instructions": "", "expect": {"instructions": opened.instructions}}),
+            409,
+            "label_job_changed",
+        )
+        .await;
+    f.app.err_put(&uri, json!({"name": "other", "expect": {"name": "old"}}), 409, "label_job_changed").await;
+    f.app.err_put(&uri, json!({"name": "other", "expect": {"nam": opened.name}}), 400, "invalid_body").await;
+    let renamed: LabelJob = f.app.put(&uri, json!({"name": "road", "expect": {"name": opened.name}})).await;
+    assert_eq!(renamed.name, "road");
+    assert_eq!(renamed.instructions, revised.instructions);
+    assert_eq!(renamed.classes, appended.classes);
+}
+
+#[tokio::test]
 async fn upload_label_review_and_make_a_dataset() {
     let t = TestDir::new("label-flow");
     let home = t.join("home");
@@ -176,6 +222,7 @@ async fn upload_label_review_and_make_a_dataset() {
     f.app.err_del(&format!("{uri}/images/{}", last.id), 404, "image_not_found").await;
 
     f.app.err_put(&uri, json!({ "classes": ["car"] }), 400, "invalid_body").await;
+    f.app.err_put(&uri, json!({ "classes": ["Person", "car"] }), 400, "invalid_body").await;
     let renamed: LabelJob =
         f.app.put(&uri, json!({ "name": "Street 2", "classes": ["car", "pedestrian", "bus"] })).await;
     assert_eq!(

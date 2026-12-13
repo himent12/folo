@@ -19,7 +19,7 @@ export type Split = 'train' | 'val' | 'test';
 export interface Histogram { edges: number[]; counts: number[]; }
 export interface DatasetStats { boxes: number; empty_images: number; broken_labels: number; class_counts: number[]; box_size_hist: Histogram; boxes_per_image_hist: Histogram; }
 export interface Dataset { id: string; name: string; path: string; format: DatasetFormat; classes: string[]; created: Time; splits: Record<Split, number>; stats?: DatasetStats; revision?: string; }
-export interface CreateDataset { name: string; path: string; format: 'auto' | DatasetFormat; }
+export interface CreateDataset { name?: string; path: string; format: 'auto' | DatasetFormat; }
 export interface CreateSyntheticDataset { name: string; images: number; classes: string[]; imgsz: number; seed: number; }
 export interface Box { class: number; x1: number; y1: number; x2: number; y2: number; }
 export interface ScoredBox extends Box { name: string; score: number; }
@@ -202,7 +202,8 @@ export interface LabelImage {
   boxes: Box[]; source: LabelSource | null; error: string | null; reviewed?: boolean;
 }
 export interface CreateLabelJob { name: string; classes: string[]; instructions?: string; path?: string; }
-export interface UpdateLabelJob { name?: string; classes?: string[]; instructions?: string; }
+export type LabelJobFields = Partial<Pick<LabelJob, 'name' | 'classes' | 'instructions'>>;
+export interface UpdateLabelJob extends LabelJobFields { expect?: LabelJobFields; }
 export interface SkippedImage { file: string; reason: string; }
 export interface LabelImagesAdded { added: LabelImage[]; skipped: SkippedImage[]; job: LabelJob; }
 export interface LabelImagesQuery { status?: LabelImageStatus; offset?: number; limit?: number; ids?: readonly string[]; }

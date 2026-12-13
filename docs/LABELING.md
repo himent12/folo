@@ -68,6 +68,12 @@ images you may not share with them.
    val, registered and ready for a training run. Images without labels are left out; a labeled image without
    boxes is kept as a background image. The job stays, so you can add images, label them and export again.
 
+When two people edit a job, Studio and Desktop send the previous values of the fields they change.
+On servers with `label_job_expect`, a rename can save alongside an instruction edit. If both people
+change the same field, the first save wins. For instructions in Studio, compare the saved version
+with your draft and choose **Use saved** or **Edit my draft**. For other edits, copy your draft,
+reopen the job and combine the changes. On older servers, coordinate edits to avoid overwriting them.
+
 ## Review in FOLO Desktop
 
 Open **Labeling** and choose a job. Between agent runs, use **Edit job** to change its name,

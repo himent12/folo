@@ -10,7 +10,7 @@ import { bindable, computed, createUniqueId, css, effect, Index, MediaQuery, sig
 import { ApiError } from '$lib/api/client';
 import { hub } from '$lib/api/index';
 import { hasFeature } from '$lib/api/queue';
-import type { Dataset, LabelJob, SystemInfo } from '$lib/api/types';
+import type { Dataset, LabelJob, SystemInfo, UpdateLabelJob } from '$lib/api/types';
 import { classColor, media } from '$lib/design/tokens';
 import { count, num } from '$lib/format';
 import { CLASSES_MAX, classChangeError, classesError, folderPath, folderPathError, INSTRUCTIONS_MAX, JOB_NAME_MAX, LABEL_FEATURE } from '$lib/label';
@@ -206,7 +206,7 @@ export function DatasetDialog(props: DatasetDialogProps) {
 }
 
 // ---------- JobDialog ----------
-export interface JobDialogProps { open?: boolean; job?: LabelJob; hasBoxes?: boolean; onsave?: (change: { name: string; classes: string[] }) => Promise<unknown> }
+export interface JobDialogProps { open?: boolean; job?: LabelJob; hasBoxes?: boolean; onsave?: (change: UpdateLabelJob) => Promise<unknown> }
 const FIX: Record<string, string> = { name: 'Fix the name first', classes: 'Fix the classes first', instructions: 'Shorten the instructions first' };
 const sameList = (a: readonly string[], b: readonly string[]) => a.length === b.length && a.every((x, i) => x === b[i]);
 
@@ -263,7 +263,11 @@ export function JobDialog(props: JobDialogProps) {
     const epoch = hub.epoch; busy.set(true);
     try {
       if (props.job) {
-        await props.onsave?.({ name: name.peek().trim(), classes: all.peek() });
+        if (elsewhere.peek()) return;
+        const change: UpdateLabelJob = {}, expect: NonNullable<UpdateLabelJob['expect']> = {};
+        if (name.peek().trim() !== taken.name) { change.name = name.peek().trim(); expect.name = taken.name; }
+        if (!sameList(all.peek(), taken.classes)) { change.classes = all.peek(); expect.classes = taken.classes; }
+        if (change.name !== undefined || change.classes) await props.onsave?.({ ...change, expect });
         if (hub.epoch !== epoch || connecting.peek()) return;
         open.set(false);
       } else {
@@ -286,7 +290,7 @@ export function JobDialog(props: JobDialogProps) {
       footer={() => (
         <GatedFooter
           whyHint={missing.get()} oncancel={() => open.set(false)}
-          submit={{ form: `${uid}-form`, reason: reason.get() ?? null, loading: busy.get(), icon: editing.get() ? undefined : Plus, label: editing.get() ? 'Save' : 'Create job' }}
+          submit={{ form: `${uid}-form`, reason: elsewhere.get() ? 'Reopen to see the latest values' : reason.get() ?? null, loading: busy.get(), icon: editing.get() ? undefined : Plus, label: editing.get() ? 'Save' : 'Create job' }}
         />
       )}
     >
@@ -321,7 +325,7 @@ export function JobDialog(props: JobDialogProps) {
             </Field>
           </>
         )}
-        {editing.get() && elsewhere.get() ? <p class="elsewhere" role="status">Changed elsewhere while you edited: the job was saved from another tab or window. The fields you left show its new values; Save replaces the ones you changed.</p> : null}
+        {editing.get() && elsewhere.get() ? <p class="elsewhere" role="status">Changed elsewhere while you edited. Copy your edits, then reopen this dialog to review the latest values.</p> : null}
         {error.get() ? <ErrorState error={error.get()} title={editing.get() ? 'Could not save the job' : 'Could not create the job'} compact /> : null}
       </form>
     </Dialog>

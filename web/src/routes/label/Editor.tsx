@@ -271,7 +271,13 @@ export default function Editor(props: {
   effect(() => router.guard((to, proceed) => !unsaved() || (to.path === router.route.path && to.query.get('image') === props.imageId) ? true : (leaving.set({ to: null, proceed }), false)));
   onWindow('beforeunload', (e) => { if (unsaved()) e.preventDefault(); });
 
-  const step = (d: number) => { const next = props.images[idx.peek() + d]; if (next) go(next.id); };
+  // Saving the last matching box can move the open image out of the gallery.
+  // Offer the first remaining match going forward, or the last going back.
+  const neighbor = (d: number) => {
+    const pos = idx.get(), images = props.images;
+    return images[pos < 0 ? (d > 0 ? 0 : images.length - 1) : pos + d];
+  };
+  const step = (d: number) => { const next = neighbor(d); if (next) go(next.id); };
   const jumpUnlabeled = () => {
     const cur = img.peek();
     if (!cur) return;
@@ -408,10 +414,10 @@ export default function Editor(props: {
           <div class="ed" ref={body}>
             <div class="stage">
               <div class="nav">
-                <span use:tooltip={{ text: 'Previous', keys: 'K', side: 'bottom' }}><Button variant="ghost" size="sm" icon={ChevronLeft} aria-label="Previous image" disabled={idx.get() <= 0} onclick={() => step(-1)} /></span>
+                <span use:tooltip={{ text: 'Previous', keys: 'K', side: 'bottom' }}><Button variant="ghost" size="sm" icon={ChevronLeft} aria-label="Previous image" disabled={!neighbor(-1)} onclick={() => step(-1)} /></span>
                 <span class="pos num">{idx.get() >= 0 ? `${num(idx.get() + 1)} of ${num(props.images.length)}` : 'Not in this filter'}</span>
                 <span class="sr-only" aria-live="polite" data-nav-status>{navStatus.get()}</span>
-                <span use:tooltip={{ text: 'Next', keys: 'J', side: 'bottom' }}><Button variant="ghost" size="sm" icon={ChevronRight} aria-label="Next image" disabled={idx.get() < 0 || idx.get() >= props.images.length - 1} onclick={() => step(1)} /></span>
+                <span use:tooltip={{ text: 'Next', keys: 'J', side: 'bottom' }}><Button variant="ghost" size="sm" icon={ChevronRight} aria-label="Next image" disabled={!neighbor(1)} onclick={() => step(1)} /></span>
                 {touchInput.current ? <Button size="sm" variant="ghost" class="next-unlabeled" onclick={jumpUnlabeled}>Next unlabeled</Button> : null}
                 {locked.get() ? <p class="lock" role="status">{agentBusy.get() ? <span class="dot" aria-hidden="true"></span> : null}{locked.get()}</p>
                   : touch.current ? null : <p class="tip">Drag to draw, move or resize a box. Arrows move the selected box, Alt+arrows resize it.</p>}

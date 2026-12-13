@@ -237,6 +237,12 @@ export class MockLabeling {
   update(id: string, body: UpdateLabelJob, now: number): LabelJob {
     const j = this.#job(id, now);
     if (this.#active(j)) throw this.#busy(j);
+    const prev = body.expect;
+    if (prev && ((prev.name !== undefined && prev.name !== j.name)
+      || (prev.classes && (prev.classes.length !== j.classes.length || prev.classes.some((c, i) => c !== j.classes[i])))
+      || (prev.instructions !== undefined && prev.instructions !== j.instructions))) {
+      throw conflict('label_job_changed', 'This field changed on the server. Reopen the job to review the latest value.');
+    }
     this.#checkJobFields(body);
     if (body.classes) {
       const ce = classChangeError(j.classes, body.classes, j.images.some((i) => i.boxes.length > 0));
@@ -244,7 +250,7 @@ export class MockLabeling {
       j.classes = body.classes.map((c) => c.trim());
     }
     if (body.name !== undefined) j.name = body.name.trim();
-    if (body.instructions !== undefined) j.instructions = body.instructions;
+    if (body.instructions !== undefined) j.instructions = body.instructions.trim();
     return this.#emitJob(j);
   }
 

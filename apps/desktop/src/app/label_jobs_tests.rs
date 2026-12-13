@@ -169,6 +169,15 @@ fn edits_keep_box_indices_and_preserve_unrelated_changes_when_reopened() {
         ..Default::default()
     };
     api.update_label_job(JOB, &update).unwrap();
+    // The other client's update is on the server but its event has not arrived.
+    h.act_settle(|t, cx| {
+        let f = t.label.new_job.as_ref().unwrap();
+        t.set_text(&f.instructions, "Stale client", cx);
+        t.submit_label_form(cx);
+    });
+    h.check(|t| t.label.new_job.as_ref().unwrap().error.as_ref().unwrap().code == "label_job_changed");
+    let remote = api.label_jobs().unwrap().into_iter().find(|j| j.id == JOB).unwrap();
+    assert_eq!(remote.instructions, update.instructions.unwrap());
     h.act_settle(|t, cx| {
         t.label.jobs = t.store.api.label_jobs().into();
         let f = t.label.new_job.as_ref().unwrap();

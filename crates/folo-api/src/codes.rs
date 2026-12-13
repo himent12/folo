@@ -88,6 +88,7 @@ pub const CODES: &[Code] = codes! {
     "run_not_queued" 409 1 => "moving a run that is not waiting in the queue (it is starting, running or finished)";
     "label_job_active" 409 1 => "changing a labeling job, or an image an agent call holds, while its agent run is active";
     "label_job_not_active" 409 1 => "stopping a labeling job that has no agent run";
+    "label_job_changed" 409 1 => "one of the expected labeling job fields changed before the edit was saved (refresh the job)";
     "label_boxes_changed" 409 1 => "an image's boxes changed since the revision a box edit or review was made on (view the image again)";
     "bench_frozen" 409 1 => "changing the plan of a vision benchmark that has entries";
     "bench_active" 409 1 => "deleting a vision benchmark while one of its entries or loops is active";

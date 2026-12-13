@@ -32,31 +32,26 @@ fn job_edits(
     if current.status.is_active() {
         return Err("Wait for the agent to finish before changing the job.");
     }
-    let req = UpdateLabelJob {
+    let mut req = UpdateLabelJob {
         name: (name != before.name).then_some(name),
         classes: (classes != before.classes).then_some(classes),
         instructions: (instructions != inline_instructions(&before.instructions)).then_some(instructions),
+        expect: None,
     };
-    if (req.name.is_some() && current.name != before.name)
-        || (req.classes.is_some() && current.classes != before.classes)
-        || (req.instructions.is_some() && current.instructions != before.instructions)
-    {
+    let expect = folo_api::LabelJobExpectation {
+        name: req.name.as_ref().map(|_| before.name.clone()),
+        classes: req.classes.as_ref().map(|_| before.classes.clone()),
+        instructions: req.instructions.as_ref().map(|_| before.instructions.clone()),
+    };
+    if !expect.matches(&current.name, &current.classes, &current.instructions) {
         return Err("This field changed on the server. Reopen Edit job to see the latest value.");
     }
+    req.expect = Some(expect);
     if let Some(next) = &req.classes {
         if dirty {
             return Err("Save or discard your box edits before changing classes.");
         }
-        if has_boxes
-            && (next.len() < current.classes.len()
-                || next.iter().enumerate().any(|(i, c)| {
-                    current
-                        .classes
-                        .iter()
-                        .enumerate()
-                        .any(|(j, old)| i != j && old.to_lowercase() == c.to_lowercase())
-                }))
-        {
+        if has_boxes && !folo_api::label_classes_keep_indices(&current.classes, next) {
             return Err("Boxes use class positions. Rename in place or append classes at the end.");
         }
     }
@@ -730,7 +725,12 @@ impl FoloApp {
                         this.upsert_label_job_if_fresh(job, seen);
                         this.toast(Tone::Accent, "Labeling job updated", None, cx);
                     }
-                    Err(e) => this.fail_label_form(LabelFormKind::NewJob, seq, e, cx),
+                    Err(e) => {
+                        if e.code == "label_job_changed" {
+                            this.refresh_label_jobs(cx);
+                        }
+                        this.fail_label_form(LabelFormKind::NewJob, seq, e, cx);
+                    }
                 },
             );
             return;

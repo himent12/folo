@@ -283,23 +283,46 @@ describe('Labeling dialogs (JobDialog, AddImagesDialog, DatasetDialog)', () => {
     eProps.job = { ...j, counts: { ...j.counts, images: j.counts.images + 50, pending: j.counts.pending + 50 } }; flushSync();
     expect([nameInput().value, q<HTMLInputElement>('dialog[open] input[aria-label="Class 1"]').value]).toEqual(['bins-renamed', 'hex bolt']);
 
-    const saved: { name: string; classes: string[] }[] = [], eProps2 = deep<JobDialogProps>({ open: true, job: j, onsave: async (c) => void saved.push(c) });
+    const saved: unknown[] = [], eProps2 = deep<JobDialogProps>({ open: true, job: j, onsave: async (c) => void saved.push(c) });
     env.open(JobDialog, eProps2); typeInput(nameInput(), 'bins-renamed');
     const renamed = ['hex bolt', ...j.classes.slice(1)]; eProps2.job = { ...j, classes: renamed }; flushSync();
     expect([q<HTMLInputElement>('dialog[open] input[aria-label="Class 1"]').value, document.querySelector('dialog[open] .elsewhere')]).toEqual(['hex bolt', null]);
     q<HTMLFormElement>('dialog[open] form').requestSubmit(); await settle();
-    expect(saved).toEqual([{ name: 'bins-renamed', classes: renamed }]);
+    expect(saved).toEqual([{ name: 'bins-renamed', expect: { name: j.name } }]);
 
     const eProps3 = deep<JobDialogProps>({ open: true, job: j, onsave: async () => {} });
     env.open(JobDialog, eProps3); typeInput(nameInput(), 'bins-local');
     eProps3.job = { ...j, name: 'renamed-elsewhere' }; flushSync();
     expect([nameInput().value, document.querySelector('dialog[open] .elsewhere')?.textContent]).toEqual(['bins-local', expect.stringMatching(/Changed elsewhere while you edited/)]);
+    expect(submitBtn().disabled).toBe(true);
   });
 });
 
 describe('LabelJob page states and LabelJobs list/?new=1', () => {
   const primaries = () => qa('.btn.primary').filter((b) => !b.closest('dialog:not([open])'));
   const dialogOpen = () => qa<HTMLDialogElement>('dialog').some((d) => d.open && d.textContent?.includes('New labeling job'));
+
+  it('shows competing instructions without an event and saves a reconciled draft against the new value', async () => {
+    vi.spyOn(env.api, 'labelEvents').mockImplementation(() => noop);
+    const id = 'lb_7c21';
+    await openJobPage(env, '/datasets/label/' + id);
+    const field = () => q<HTMLTextAreaElement>('textarea[id$="-instructions"]', env.target);
+    const original = (await env.api.labelJob(id)).instructions;
+    field().focus(); typeInput(field(), 'My draft');
+    await env.api.updateLabelJob(id, { instructions: 'A newer value' });
+    const edits = vi.spyOn(env.api, 'updateLabelJob');
+    field().blur();
+    await until(() => button('Edit my draft'), 'conflict choices');
+    expect(edits.mock.calls[0]).toEqual([id, { instructions: 'My draft', expect: { instructions: original } }]);
+    expect([field().value, q('.saved-copy', env.target).textContent]).toEqual(['My draft', 'A newer value']);
+    click(button('Edit my draft')!);
+    expect(document.activeElement).toBe(field());
+    typeInput(field(), 'Combined instructions'); field().blur();
+    await until(() => edits.mock.calls.length === 2, 'resolved save');
+    expect(edits.mock.calls[1]).toEqual([id, { instructions: 'Combined instructions', expect: { instructions: 'A newer value' } }]);
+    await until(() => text().includes('Saved. Sent with every image.'), 'instructions saved');
+    expect((await env.api.labelJob(id)).instructions).toBe('Combined instructions');
+  });
 
   it('steps through the intersection of class and review status and clears an empty selection', async () => {
     const job = (await env.api.labelJobs())[0]!;
@@ -315,6 +338,20 @@ describe('LabelJob page states and LabelJobs list/?new=1', () => {
     await until(() => router.route.query.get('image') === imgs[3]!.id, 'next unreviewed bolt');
     expect([router.route.query.get('class'), router.route.query.get('show')]).toEqual(['0', 'review']);
     expect(byAria('Next image').disabled).toBe(true);
+
+    // A saved edit can leave the selected image outside the current filter.
+    const outside = '/datasets/label/' + job.id + '?show=review&class=0&image=' + imgs[1]!.id;
+    for (const [go, target] of [
+      [() => click(byAria('Next image')), imgs[0]!.id],
+      [() => pressKey('j'), imgs[0]!.id],
+      [() => click(byAria('Previous image')), imgs[3]!.id],
+      [() => pressKey('k'), imgs[3]!.id],
+    ] as const) {
+      goRoute(outside); flushSync();
+      expect([byAria('Previous image').disabled, byAria('Next image').disabled]).toEqual([false, false]);
+      go();
+      await until(() => router.route.query.get('image') === target, 'navigate from outside the filter');
+    }
 
     goRoute('/datasets/label/' + job.id + '?show=failed&class=0');
     await until(() => button('Show all'), 'no matches');
