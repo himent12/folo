@@ -322,4 +322,73 @@ mod tests {
         h.activate_settle("play-inference");
         h.check(|app| !app.play_inference.expanded);
     }
+
+    /// Exercise a real model pair, input decoding, both transport paths and exported settings.
+    #[test]
+    #[ignore = "requires a disposable folo serve with two checkpoints and a validation set"]
+    fn live_playground_methods_follow_the_image_and_batch() {
+        use std::sync::Arc;
+
+        use crate::api::{Backend, http::HttpBackend};
+        use crate::theme::Mode as ThemeMode;
+
+        let url = std::env::var("FOLO_PLAYGROUND_TEST_SERVER").expect("provide an isolated CPU server");
+        let api = Arc::new(HttpBackend::new(&url));
+        let models = api.models().unwrap();
+        let first = models.first().expect("a trained model");
+        let peer = models
+            .iter()
+            .find(|m| m.id != first.id && m.classes == first.classes)
+            .expect("a second checkpoint with the same classes");
+        let mut h = AppHarness::open_live(api, 1440., 960., ThemeMode::Dark);
+        h.nav(Route::Playground);
+        h.pick_play_model(&first.id);
+        h.load_demo_batch();
+        h.check(|t| t.pred_a_is_fresh() && t.play_batch.items.len() >= 2);
+        h.activate_settle("play-inference");
+        let report = |t: &FoloApp| -> serde_json::Value {
+            assert!(t.pred_a_is_fresh(), "{:?}", t.play_pred.error());
+            if t.play_compare.enabled {
+                assert!(t.pred_b_is_fresh(), "{:?}", t.play_compare.pred_b.error());
+            }
+            serde_json::from_str(&t.build_play_export_json().unwrap().unwrap().0).unwrap()
+        };
+        assert!(h.read(report).get("inference").is_none());
+        h.set_play_compare(true);
+        h.act_settle(|t, cx| t.pick_play_model_b(peer.id.clone(), cx));
+        h.focus("play-method");
+        h.press_settle("right");
+        h.assert_mounted(&["play-tile-size", "play-overlap", "play-full"]);
+        h.focus("play-tile-size");
+        h.press_settle("home");
+        h.capture_live("play-sahi");
+        let sahi = h.read(report);
+        assert_eq!(sahi["inference"]["tile_size"], 320);
+        assert_eq!(sahi["a"]["model_id"], first.id);
+        assert_eq!(sahi["b"]["model_id"], peer.id);
+        h.focus("play-method");
+        h.press_settle("end");
+        h.assert_mounted(&["play-scales", "play-flip"]);
+        h.capture_live("play-tta");
+        let tta = h.read(report);
+        assert_eq!(tta["inference"]["mode"], "tta");
+        assert_eq!(tta["inference"]["hflip"], true);
+        h.act_settle(|t, cx| t.set_play_target(Some(crate::local::Target::Cpu), cx));
+        assert_eq!(h.read(report)["inference"], tta["inference"]);
+        h.set_play_compare(false);
+        h.act_settle(|t, cx| t.start_play_batch(true, cx));
+        h.capture_live("play-batch");
+        let batch: serde_json::Value = h.read(|t| {
+            let text = t.build_play_batch_export_json().unwrap().unwrap().0;
+            serde_json::from_str(&text).unwrap()
+        });
+        assert_eq!(batch["inference"], tta["inference"]);
+        assert_eq!(batch["exported_images"], h.read(|t| t.play_batch.items.len()));
+        h.focus("play-method");
+        h.press_settle("left");
+        assert_eq!(h.read(report)["inference"], sahi["inference"]);
+        h.focus("play-method");
+        h.press_settle("home");
+        assert!(h.read(report).get("inference").is_none());
+    }
 }

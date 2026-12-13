@@ -393,6 +393,11 @@ Everything comes through `api::Backend`, typed with the shared `crates/folo-api`
   predictions. Changing the method or a preset clears previous batch detections. Run All to refresh the batch.
   A live server needs `predict_options` for SAHI and TTA. With an older server, use Local CPU or Local GPU.
   JSON includes the selected enhancement and parameters. Standard keeps the original request and export shape.
+  For the end-to-end check, point `FOLO_PLAYGROUND_TEST_SERVER` at an isolated CPU server with a small
+  training run, two checkpoints with matching classes and at least two validation images. Run
+  `cargo test live_playground_methods -- --ignored` to exercise the keyboard controls, A/B predictions,
+  the move to local CPU, batch inference and JSON exports. Set `FOLO_DESKTOP_QA_DIR` to an existing output
+  directory to capture the SAHI, TTA and batch states.
 - **Local inference** (`src/local.rs`): Playground's *Run on* switch runs the model in this process instead of on the
   server: Local GPU (folo-gpu, wgpu) or Local CPU. Weights are the f16 export from
   `GET /api/models/{id}/weights?format=f16`, held in memory and revalidated by ETag before each run (a retrained model
