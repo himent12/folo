@@ -554,7 +554,7 @@ export class HttpApi implements Api {
   deleteWorldDataset = (id: string) => this.#del(this.#p('/world/datasets', id));
   worldDatasetEpisodes = (id: string, q: WorldEpisodesQuery = {}, signal?: AbortSignal) => this.#envelope<WorldEpisodePage>(`${this.#p('/world/datasets', id, '/episodes')}${qs({ split: q.split, offset: q.offset, limit: q.limit })}`, 'episodes', true, signal);
   worldEpisode = (datasetId: string, episodeId: string, signal?: AbortSignal) => this.#get<WorldEpisodeDetail>(this.#p('/world/datasets', datasetId, `/episodes/${enc(episodeId)}`), signal);
-  worldFrameUrl = async (url: string) => (/^(https?:|data:|blob:)/.test(url) ? url : `${this.base}${url.startsWith('/') ? '' : '/'}${url}`);
+  worldFrameUrl = async (url: string) => (/^(https?:\/\/|data:|blob:)/.test(url) ? url : `${this.base}${url.startsWith('/') ? '' : '/'}${url}`);
   worldRuns = (signal?: AbortSignal) => this.#list<WorldRun>('/world/runs', 'runs', signal);
   worldRun = (id: string, signal?: AbortSignal) => this.#get<WorldRun>(this.#p('/world/runs', id), signal);
   createWorldRun = (body: CreateWorldRun) => this.#post<WorldRun>('/world/runs', body);

@@ -176,9 +176,10 @@ describe('App routing, chunk recovery, scroll restoration & crashes', () => {
     await until(() => q('h1', main())?.textContent === 'Overview', 'Overview');
     router.route = parse('#/models'); await until(() => q('h1', main())?.textContent === 'Models' && raf.queue.size >= 1, 'Models focus frame');
     const firstId = [...raf.queue.keys()].at(-1)!;
-    router.route = parse('#/'); await until(() => q('h1', main())?.textContent === 'Overview' && raf.cancel.mock.calls.length >= 1, 'Overview focus frame');
-    expect([raf.queue.has(firstId), raf.cancel.mock.calls.some(([id]) => id === firstId)]).toEqual([false, true]);
-    const secondId = [...raf.queue.keys()].at(-1)!; v4.unmount(); expect(raf.queue.has(secondId)).toBe(false);
+    router.route = parse('#/'); await until(() => q('h1', main())?.textContent === 'Overview' && raf.cancel.mock.calls.length >= 1 && [...raf.queue.keys()].some((id) => id !== firstId), 'Overview focus frame');
+    const secondId = [...raf.queue.keys()].find((id) => id !== firstId);
+    expect([raf.queue.has(firstId), raf.cancel.mock.calls.some(([id]) => id === firstId), secondId !== undefined, secondId !== undefined && raf.queue.has(secondId)]).toEqual([false, true, true, true]);
+    v4.unmount(); expect([raf.queue.has(secondId!), raf.cancel.mock.calls.some(([id]) => id === secondId)]).toEqual([false, true]);
   });
 });
 

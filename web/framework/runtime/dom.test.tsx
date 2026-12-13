@@ -236,6 +236,10 @@ describe('control flow: Show, Switch, Key, Dynamic, For, Index, Portal & outros'
     env.mount(() => <Key when={k.get()}>{() => <KC />}</Key>); other.set(1); flush(); expect(kMade).toHaveBeenCalledTimes(1); k.set('b'); flush(); expect(kMade).toHaveBeenCalledTimes(2);
     const tag = signal<'button' | 'a'>('button'), elRef = signal<Element | undefined>(undefined), rDyn = env.mount(() => <Dynamic component={tag.get()} ref={elRef}>go</Dynamic>);
     flush(); expect(elRef.peek()?.tagName).toBe('BUTTON'); tag.set('a'); flush(); expect(elRef.peek()?.tagName).toBe('A'); rDyn.unmount(); expect(elRef.peek()).toBeUndefined();
+    let refReads = 0, gotRef: Element | undefined;
+    const oneShotRefProps = { component: 'span', get ref() { return ++refReads === 1 ? (el: Element) => { gotRef = el; } : undefined; } };
+    const rDynGet = env.mount(() => Dynamic(oneShotRefProps));
+    flush(); expect([refReads, gotRef?.tagName]).toEqual([1, 'SPAN']); rDynGet.unmount();
 
     const ok = signal(false), msg = signal('loading'), items = signal<string[]>([]), emptyText = signal('empty');
     const rFb = env.mount(() => <div><section class="s"><Show when={ok.get()} fallback={msg.get()}>{() => <span>main</span>}</Show></section><section class="f"><For each={items.get()} key={(x) => x} fallback={emptyText.get()}>{(x) => <span>{x()}</span>}</For></section><section class="i"><Index each={items.get()} fallback={emptyText.get()}>{(x) => <span>{x()}</span>}</Index></section></div>);
