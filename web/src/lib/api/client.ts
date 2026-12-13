@@ -77,15 +77,11 @@ export function openEventStream<M>(
   watch?: StreamWatch,
 ): () => void {
   const wanted = new Set<string>(events);
-  let closed = false;
-  let attempt = 0;
-  let hadError = false;
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  let watchdog: ReturnType<typeof setTimeout> | undefined;
+  let [closed, attempt, hadError, heard] = [false, 0, false, 0];
+  let timer: ReturnType<typeof setTimeout> | undefined, watchdog: ReturnType<typeof setTimeout> | undefined;
   let ctrl: AbortController | null = null;
-  let heard = 0;
-
-  const clearTimers = () => { clearTimeout(timer); timer = undefined; clearTimeout(watchdog); watchdog = undefined; };
+  const clearTimers = () => { clearTimeout(timer); clearTimeout(watchdog); timer = watchdog = undefined; };
+  const dropBody = (res: Response) => void res.body?.cancel().catch(() => {});
   const emit = (name: string, data: string) => {
     const handler = wanted.has(name) ? (handlers[name as keyof M] as ((d: unknown) => void) | undefined) : undefined;
     if (!handler) return;
@@ -94,9 +90,7 @@ export function openEventStream<M>(
 
   const drop = (notifyReachFailed = true, immediate = false) => {
     if (closed) return;
-    const old = ctrl;
-    ctrl = null;
-    old?.abort();
+    const old = ctrl; ctrl = null; old?.abort();
     clearTimers();
     hadError = true;
     if (notifyReachFailed) watch?.reach?.failed();
@@ -106,23 +100,27 @@ export function openEventStream<M>(
   };
 
   const checkSilence = () => {
-    if (closed || ctrl === null) return;
+    if (closed || !ctrl) return;
     const idle = Date.now() - heard;
     if (idle >= silence) drop();
     else watchdog = setTimeout(checkSilence, silence - idle);
   };
-
   const wake = () => {
     if (closed) return;
-    if (ctrl === null && timer !== undefined) { clearTimeout(timer); timer = undefined; attempt = 0; void connect(); }
-    else if (ctrl !== null && Date.now() - heard >= silence) drop(true, true);
+    if (!ctrl && timer !== undefined) { clearTimeout(timer); timer = undefined; attempt = 0; void connect(); }
+    else if (ctrl && Date.now() - heard >= silence) drop(true, true);
   };
   const onVisible = () => { if (typeof document !== 'undefined' && document.visibilityState === 'visible') wake(); };
-  const hasWin = typeof window !== 'undefined' && typeof window.addEventListener === 'function';
-  const hasDoc = typeof document !== 'undefined' && typeof document.addEventListener === 'function';
-  if (hasWin) window.addEventListener('online', wake);
-  if (hasDoc) document.addEventListener('visibilitychange', onVisible);
-  const offRecover = watch?.onRecover?.(wake);
+  const bind = (t: EventTarget | undefined, ev: string, fn: () => void) => {
+    if (typeof t?.addEventListener !== 'function') return () => {};
+    t.addEventListener(ev, fn);
+    return () => t.removeEventListener(ev, fn);
+  };
+  const offs = [
+    bind(typeof window !== 'undefined' ? window : undefined, 'online', wake),
+    bind(typeof document !== 'undefined' ? document : undefined, 'visibilitychange', onVisible),
+    watch?.onRecover?.(wake),
+  ];
 
   const connect = async () => {
     if (closed) return;
@@ -132,37 +130,22 @@ export function openEventStream<M>(
     watchdog = setTimeout(checkSilence, silence);
     const seen = watch?.access?.checks ?? 0;
     let res: Response;
-    try {
-      res = await fetch(url, { headers: { accept: 'text/event-stream' }, cache: 'no-store', signal: my.signal });
-    } catch {
-      if (ctrl === my) drop();
-      return;
-    }
-    if (ctrl !== my) return void res.body?.cancel().catch(() => {});
-    if (res.status === 401 || res.status === 403) {
-      res.body?.cancel().catch(() => {});
-      watch?.reach?.ok();
-      watch?.access?.refused(seen);
-      return drop(false);
-    }
+    try { res = await fetch(url, { headers: { accept: 'text/event-stream' }, cache: 'no-store', signal: my.signal }); }
+    catch { if (ctrl === my) drop(); return; }
+    if (ctrl !== my) return dropBody(res);
+    if (res.status === 401 || res.status === 403) { dropBody(res); watch?.reach?.ok(); watch?.access?.refused(seen); return drop(false); }
     if (!res.ok) {
-      res.body?.cancel().catch(() => {});
+      dropBody(res);
       const outage = res.status === 500 || (res.status >= 502 && res.status <= 504);
       if (!outage) watch?.reach?.ok();
       return drop(outage);
     }
-    if (!res.body || !(res.headers.get('content-type') ?? '').includes('text/event-stream')) {
-      res.body?.cancel().catch(() => {});
-      return drop();
-    }
-    heard = Date.now();
-    attempt = 0;
+    if (!res.body || !(res.headers.get('content-type') ?? '').includes('text/event-stream')) { dropBody(res); return drop(); }
+    heard = Date.now(); attempt = 0;
     watch?.reach?.ok();
     handlers.connection?.('open');
     if (hadError) { hadError = false; handlers.reconnect?.(); }
-    const feed = sseParser(emit);
-    const decoder = new TextDecoder();
-    const reader = res.body.getReader();
+    const [feed, decoder, reader] = [sseParser(emit), new TextDecoder(), res.body.getReader()];
     try {
       for (;;) {
         const { done, value } = await reader.read();
@@ -179,12 +162,8 @@ export function openEventStream<M>(
   return () => {
     closed = true;
     clearTimers();
-    if (hasWin) window.removeEventListener('online', wake);
-    if (hasDoc) document.removeEventListener('visibilitychange', onVisible);
-    offRecover?.();
-    const old = ctrl;
-    ctrl = null;
-    old?.abort();
+    for (const off of offs) off?.();
+    const old = ctrl; ctrl = null; old?.abort();
   };
 }
 
@@ -430,6 +409,8 @@ export class HttpApi implements Api {
   #weightsFile = (id: string, query: string, fallback: string, what: string, signal?: AbortSignal) =>
     this.#fetchBinary(`/models/${enc(id)}/weights${query}`, what, async (r) => new File([await r.blob()], attachmentName(r.headers.get('content-disposition')) ?? fallback, { type: 'application/octet-stream' }), signal);
 
+  #p = (prefix: string, id: string, tail = '') => `${prefix}/${enc(id)}${tail}`;
+
   // ---------- System & datasets ----------
   async health(signal?: AbortSignal) { const h = await this.#get<Health>('/health', signal); this.#archs.noteCapabilities(h); return h; }
   async system(signal?: AbortSignal) { const sys = await this.#get<SystemInfo>('/system', signal); this.#archs.noteCapabilities(sys); return sys; }
@@ -437,29 +418,25 @@ export class HttpApi implements Api {
   benchmark = (body: BenchmarkRequest = {}) => this.#post<BenchmarkReport>('/system/benchmark', body);
 
   datasets = (signal?: AbortSignal) => this.#list<Dataset>('/datasets', 'datasets', signal);
-  dataset = (id: string, signal?: AbortSignal) => this.#get<Dataset>(`/datasets/${enc(id)}`, signal);
+  dataset = (id: string, signal?: AbortSignal) => this.#get<Dataset>(this.#p('/datasets', id), signal);
   createDataset = (body: CreateDataset) => this.#post<Dataset>('/datasets', body);
   createSyntheticDataset = (body: CreateSyntheticDataset) => this.#post<Dataset>('/datasets/synthetic', body);
-  datasetImages = (id: string, q: DatasetImagesQuery, signal?: AbortSignal) =>
-    this.#envelope<DatasetImages>(`/datasets/${enc(id)}/images${qs({ split: q.split, offset: q.offset, limit: q.limit, class: q.class })}`, 'images', true, signal);
-  datasetIssues = (id: string, q: DatasetIssuesQuery, signal?: AbortSignal) =>
-    this.#get<DatasetIssues>(`/datasets/${enc(id)}/issues${qs({ kind: q.kind, severity: q.severity, offset: q.offset, limit: q.limit })}`, signal);
-  imageUrl = async (datasetId: string, imageId: string, thumb?: number) => `${this.base}/api/datasets/${enc(datasetId)}/images/${enc(imageId)}${qs({ thumb })}`;
-  deleteDataset = (id: string, opts: { files?: boolean } = {}) => this.#del(`/datasets/${enc(id)}${opts.files ? '?files=true' : ''}`);
+  datasetImages = (id: string, q: DatasetImagesQuery, signal?: AbortSignal) => this.#envelope<DatasetImages>(`${this.#p('/datasets', id, '/images')}${qs({ split: q.split, offset: q.offset, limit: q.limit, class: q.class })}`, 'images', true, signal);
+  datasetIssues = (id: string, q: DatasetIssuesQuery, signal?: AbortSignal) => this.#get<DatasetIssues>(`${this.#p('/datasets', id, '/issues')}${qs({ kind: q.kind, severity: q.severity, offset: q.offset, limit: q.limit })}`, signal);
+  imageUrl = async (datasetId: string, imageId: string, thumb?: number) => `${this.base}/api${this.#p('/datasets', datasetId, `/images/${enc(imageId)}`)}${qs({ thumb })}`;
+  deleteDataset = (id: string, opts: { files?: boolean } = {}) => this.#del(this.#p('/datasets', id, opts.files ? '?files=true' : ''));
 
   // ---------- Models ----------
   async models(signal?: AbortSignal) { return this.#archs.hydrateModels(await this.#list<Model>('/models', 'models', signal), signal); }
   async model(id: string, signal?: AbortSignal): Promise<Model> {
     let headerArch: string | null = null;
-    const m = await this.#get<Model>(`/models/${enc(id)}`, signal, (res) => { headerArch = res.headers.get('x-folo-arch')?.trim() ?? null; });
+    const m = await this.#get<Model>(this.#p('/models', id), signal, (res) => { headerArch = res.headers.get('x-folo-arch')?.trim() ?? null; });
     return this.#archs.recordModelProbe(m, isArch(headerArch) ? headerArch : null);
   }
-  modelEval = (id: string, signal?: AbortSignal) => this.#get<ModelEval>(`/models/${enc(id)}/eval`, signal);
+  modelEval = (id: string, signal?: AbortSignal) => this.#get<ModelEval>(this.#p('/models', id, '/eval'), signal);
   valModel = (body: ValRequest, signal?: AbortSignal) => this.#post<ValReport>('/val', body, signal);
-  exportModel = (id: string, format: ExportFormat, switches?: OnnxSwitches) =>
-    this.#post<ExportResult>(`/models/${enc(id)}/export`, format === 'onnx' && switches ? { format, ...switches } : { format });
-  modelWeights = (id: string, signal?: AbortSignal, format: WeightsFormat = 'f16') =>
-    this.#fetchBinary(`/models/${enc(id)}/weights${format === 'stored' ? '' : '?format=f16'}`, 'the model', (r) => r.arrayBuffer(), signal);
+  exportModel = (id: string, format: ExportFormat, switches?: OnnxSwitches) => this.#post<ExportResult>(this.#p('/models', id, '/export'), format === 'onnx' && switches ? { format, ...switches } : { format });
+  modelWeights = (id: string, signal?: AbortSignal, format: WeightsFormat = 'f16') => this.#fetchBinary(this.#p('/models', id, `/weights${format === 'stored' ? '' : '?format=f16'}`), 'the model', (r) => r.arrayBuffer(), signal);
   onnxFile = (id: string, switches: OnnxSwitches, signal?: AbortSignal) => {
     const on = (k: keyof OnnxSwitches) => (switches[k] ? 'true' : undefined);
     return this.#weightsFile(id, qs({ format: 'onnx', decode: on('decode'), dynamic: on('dynamic'), half: on('half') }), onnxFileName('model', !!switches.half, !!switches.decode), 'the ONNX file', signal);
@@ -468,44 +445,41 @@ export class HttpApi implements Api {
   async modelWeightsTag(id: string, signal?: AbortSignal, format: WeightsFormat = 'f16') {
     const seen = this.access?.checks ?? 0;
     try {
-      const res = await fetch(`${this.base}/api/models/${enc(id)}/weights${format === 'stored' ? '' : '?format=f16'}`, { method: 'HEAD', signal });
-      this.reach?.ok();
-      this.#answered(res, seen);
+      const res = await fetch(`${this.base}/api${this.#p('/models', id, `/weights${format === 'stored' ? '' : '?format=f16'}`)}`, { method: 'HEAD', signal });
+      this.reach?.ok(); this.#answered(res, seen);
       return res.ok ? res.headers.get('etag') : null;
     } catch { return null; }
   }
 
   // ---------- Runs & inference ----------
   async runs(signal?: AbortSignal) { return this.#archs.hydrateRuns(await this.#list<Run>('/runs', 'runs', signal), signal); }
-  async run(id: string, signal?: AbortSignal) { return this.#archs.hydrateRun(await this.#get<Run>(`/runs/${enc(id)}`, signal), signal); }
+  async run(id: string, signal?: AbortSignal) { return this.#archs.hydrateRun(await this.#get<Run>(this.#p('/runs', id), signal), signal); }
   async createRun(config: TrainConfig, opts?: CreateRunOptions) {
     const run = await this.#post<Run>('/runs', opts?.max_preempt_retries !== undefined ? { ...config, max_preempt_retries: opts.max_preempt_retries } : config);
     this.#archs.recordRun(run.id, config.arch);
     return this.#archs.promoteRun(run);
   }
   estimateRun = (config: TrainConfig, signal?: AbortSignal) => this.#post<RunEstimate>('/runs/estimate', config, signal);
-  async stopRun(id: string) { return this.#archs.promoteRun(await this.#post<Run>(`/runs/${enc(id)}/stop`)); }
+  async stopRun(id: string) { return this.#archs.promoteRun(await this.#post<Run>(this.#p('/runs', id, '/stop'))); }
   async resumeRun(id: string, device?: string) { return this.#archs.promoteRun(await this.#post<Run>('/runs', device ? { resume_run_id: id, device } : { resume_run_id: id })); }
-  deleteRun = (id: string) => this.#del(`/runs/${enc(id)}`);
-  async moveRun(id: string, req: QueueRequest) { return this.#archs.promoteRun(await this.#post<Run>(`/runs/${enc(id)}/queue`, req)); }
-  async runCli(id: string, signal?: AbortSignal) { const cmd = await this.#get<CliCommand>(`/runs/${enc(id)}/cli`, signal); this.#archs.recordRunCli(id, cmd); return cmd; }
-  runMetrics = (id: string, signal?: AbortSignal, every?: number) => this.#get<RunMetrics>(`/runs/${enc(id)}/metrics${qs({ every })}`, signal);
-  runLogs = (id: string, limit?: number, signal?: AbortSignal) => this.#get<RunLogs>(`/runs/${enc(id)}/logs${qs({ limit })}`, signal);
-  runSamples = (id: string, epoch?: number, signal?: AbortSignal) => this.#get<RunSamples>(`/runs/${enc(id)}/samples${qs({ epoch })}`, signal);
-  runEvents = (id: string, handlers: RunEventHandlers) => this.#stream(`/runs/${enc(id)}/events`, RUN_EVENTS, handlers);
+  deleteRun = (id: string) => this.#del(this.#p('/runs', id));
+  async moveRun(id: string, req: QueueRequest) { return this.#archs.promoteRun(await this.#post<Run>(this.#p('/runs', id, '/queue'), req)); }
+  async runCli(id: string, signal?: AbortSignal) { const cmd = await this.#get<CliCommand>(this.#p('/runs', id, '/cli'), signal); this.#archs.recordRunCli(id, cmd); return cmd; }
+  runMetrics = (id: string, signal?: AbortSignal, every?: number) => this.#get<RunMetrics>(`${this.#p('/runs', id, '/metrics')}${qs({ every })}`, signal);
+  runLogs = (id: string, limit?: number, signal?: AbortSignal) => this.#get<RunLogs>(`${this.#p('/runs', id, '/logs')}${qs({ limit })}`, signal);
+  runSamples = (id: string, epoch?: number, signal?: AbortSignal) => this.#get<RunSamples>(`${this.#p('/runs', id, '/samples')}${qs({ epoch })}`, signal);
+  runEvents = (id: string, handlers: RunEventHandlers) => this.#stream(this.#p('/runs', id, '/events'), RUN_EVENTS, handlers);
 
   predict(input: PredictInput, opts: PredictOptions, signal?: AbortSignal) {
     if (input.kind === 'file') {
       const fd = new FormData();
-      fd.set('image', input.file);
-      fd.set('model_id', opts.model_id);
+      fd.set('image', input.file); fd.set('model_id', opts.model_id);
       for (const k of ['conf', 'iou', 'max_det'] as const) if (opts[k] !== undefined) fd.set(k, String(opts[k]));
       for (const k of ['tile', 'tta'] as const) if (opts[k] !== undefined) fd.set(k, JSON.stringify(opts[k]));
       return this.#post<Prediction>('/predict', fd, signal);
     }
     return this.#post<Prediction>('/predict', {
-      model_id: opts.model_id, dataset_id: input.dataset_id, image_id: input.image_id,
-      conf: opts.conf, iou: opts.iou, max_det: opts.max_det,
+      model_id: opts.model_id, dataset_id: input.dataset_id, image_id: input.image_id, conf: opts.conf, iou: opts.iou, max_det: opts.max_det,
       ...(opts.tile !== undefined ? { tile: opts.tile } : {}), ...(opts.tta !== undefined ? { tta: opts.tta } : {}),
     }, signal);
   }
@@ -514,23 +488,21 @@ export class HttpApi implements Api {
   cloudProviders = (signal?: AbortSignal) => this.#list<CloudProvider>('/cloud/providers', 'providers', signal);
   cloudConnections = (signal?: AbortSignal) => this.#list<CloudConnection>('/cloud/connections', 'connections', signal);
   connectCloud = (body: ConnectCloud) => this.#post<CloudConnection>('/cloud/connections', body);
-  checkCloudConnection = (id: string) => this.#post<CloudConnection>(`/cloud/connections/${enc(id)}/check`);
-  disconnectCloud = (id: string) => this.#del(`/cloud/connections/${enc(id)}`);
-  cloudOffers = (id: string, signal?: AbortSignal, refresh = false) =>
-    this.#envelope<CloudOfferList>(`/cloud/connections/${enc(id)}/offers${qs({ refresh: refresh ? 'true' : undefined })}`, 'offers', false, signal);
+  checkCloudConnection = (id: string) => this.#post<CloudConnection>(this.#p('/cloud/connections', id, '/check'));
+  disconnectCloud = (id: string) => this.#del(this.#p('/cloud/connections', id));
+  cloudOffers = (id: string, signal?: AbortSignal, refresh = false) => this.#envelope<CloudOfferList>(`${this.#p('/cloud/connections', id, '/offers')}${qs({ refresh: refresh ? 'true' : undefined })}`, 'offers', false, signal);
   cloudInstances = (signal?: AbortSignal) => this.#list<CloudInstance>('/cloud/instances', 'instances', signal);
-  terminateCloudInstance = (id: string) => this.#del<CloudInstance>(`/cloud/instances/${enc(id)}`);
+  terminateCloudInstance = (id: string) => this.#del<CloudInstance>(this.#p('/cloud/instances', id));
 
   // ---------- Agent labeling ----------
-  #lbl = (id: string, tail = '') => `/label/jobs/${enc(id)}${tail}`;
+  #lbl = (id: string, tail = '') => this.#p('/label/jobs', id, tail);
   labelAgents = (signal?: AbortSignal) => this.#list<LabelAgent>('/label/agents', 'agents', signal);
   labelJobs = (signal?: AbortSignal) => this.#list<LabelJob>('/label/jobs', 'jobs', signal);
   labelJob = (id: string, signal?: AbortSignal) => this.#get<LabelJob>(this.#lbl(id), signal);
   createLabelJob = (body: CreateLabelJob) => this.#post<LabelJob>('/label/jobs', body);
   updateLabelJob = (id: string, body: UpdateLabelJob) => this.#put<LabelJob>(this.#lbl(id), body);
   deleteLabelJob = (id: string) => this.#del(this.#lbl(id));
-  labelImages = (jobId: string, q: LabelImagesQuery = {}, signal?: AbortSignal) =>
-    this.#envelope<LabelImagePage>(`${this.#lbl(jobId, '/images')}${qs({ status: q.status, ids: q.ids?.join(','), offset: q.offset, limit: q.limit })}`, 'images', true, signal);
+  labelImages = (jobId: string, q: LabelImagesQuery = {}, signal?: AbortSignal) => this.#envelope<LabelImagePage>(`${this.#lbl(jobId, '/images')}${qs({ status: q.status, ids: q.ids?.join(','), offset: q.offset, limit: q.limit })}`, 'images', true, signal);
   async addLabelImages(jobId: string, files: File[], onprogress?: (p: UploadProgress) => void) {
     const send = (chunk: File[]) => { const fd = new FormData(); for (const f of chunk) fd.append('image', f, f.name); return this.#post<LabelImagesAdded>(this.#lbl(jobId, '/images'), fd); };
     return (await uploadInChunks(files, send, onprogress)) ?? { added: [], skipped: [], job: await this.labelJob(jobId) };
@@ -547,7 +519,7 @@ export class HttpApi implements Api {
   labelImageUrl = async (jobId: string, imageId: string, thumb?: number) => `${this.base}/api${this.#lbl(jobId, `/images/${enc(imageId)}`)}${qs({ thumb })}`;
 
   // ---------- Vision benchmarks ----------
-  #bn = (id: string, tail = '') => `/bench/benchmarks/${enc(id)}${tail}`;
+  #bn = (id: string, tail = '') => this.#p('/bench/benchmarks', id, tail);
   benchCatalog = (signal?: AbortSignal) => this.#get<BenchCatalog>('/bench/catalog', signal);
   benches = (signal?: AbortSignal) => this.#list<Bench>('/bench/benchmarks', 'benchmarks', signal);
   bench = (id: string, signal?: AbortSignal) => this.#get<Bench>(this.#bn(id), signal);
@@ -555,16 +527,13 @@ export class HttpApi implements Api {
   updateBench = (id: string, body: UpdateBench) => this.#put<Bench>(this.#bn(id), body);
   deleteBench = (id: string) => this.#del(this.#bn(id));
   designBench = (id: string, body: DesignBench, signal?: AbortSignal) => this.#post<BenchDesign>(this.#bn(id, '/design'), body, signal);
-  benchImages = (id: string, q: BenchImagesQuery = {}, signal?: AbortSignal) =>
-    this.#envelope<BenchImagePage>(`${this.#bn(id, '/images')}${qs({ offset: q.offset, limit: q.limit, condition: q.condition, severity: q.severity })}`, 'images', true, signal);
-  benchImageUrl = async (id: string, imageId: string, opts: BenchImageOptions = {}) =>
-    `${this.base}/api${this.#bn(id, `/images/${enc(imageId)}`)}${qs({ condition: opts.condition, severity: opts.severity, thumb: opts.thumb })}`;
+  benchImages = (id: string, q: BenchImagesQuery = {}, signal?: AbortSignal) => this.#envelope<BenchImagePage>(`${this.#bn(id, '/images')}${qs({ offset: q.offset, limit: q.limit, condition: q.condition, severity: q.severity })}`, 'images', true, signal);
+  benchImageUrl = async (id: string, imageId: string, opts: BenchImageOptions = {}) => `${this.base}/api${this.#bn(id, `/images/${enc(imageId)}`)}${qs({ condition: opts.condition, severity: opts.severity, thumb: opts.thumb })}`;
   benchEntries = (id: string, signal?: AbortSignal) => this.#list<BenchEntry>(this.#bn(id, '/entries'), 'entries', signal);
   startBenchEntry = (id: string, body: StartBenchEntry) => this.#post<BenchEntry>(this.#bn(id, '/entries'), body);
   benchEntry = (id: string, entryId: string, signal?: AbortSignal) => this.#get<BenchEntry>(this.#bn(id, `/entries/${enc(entryId)}`), signal);
   benchResult = (id: string, entryId: string, signal?: AbortSignal) => this.#get<BenchResult>(this.#bn(id, `/entries/${enc(entryId)}/result`), signal);
-  benchEntryImages = (id: string, entryId: string, q: BenchEntryImagesQuery = {}, signal?: AbortSignal) =>
-    this.#envelope<BenchEntryImagePage>(`${this.#bn(id, `/entries/${enc(entryId)}/images`)}${qs({ sort: q.sort, offset: q.offset, limit: q.limit })}`, 'images', true, signal);
+  benchEntryImages = (id: string, entryId: string, q: BenchEntryImagesQuery = {}, signal?: AbortSignal) => this.#envelope<BenchEntryImagePage>(`${this.#bn(id, `/entries/${enc(entryId)}/images`)}${qs({ sort: q.sort, offset: q.offset, limit: q.limit })}`, 'images', true, signal);
   stopBenchEntry = (id: string, entryId: string) => this.#post<BenchEntry>(this.#bn(id, `/entries/${enc(entryId)}/stop`));
   sendBenchPredictions = (id: string, entryId: string, predictions: BenchPrediction[]) => this.#post<BenchEntry>(this.#bn(id, `/entries/${enc(entryId)}/predictions`), { predictions });
   finishBenchEntry = (id: string, entryId: string) => this.#post<BenchEntry>(this.#bn(id, `/entries/${enc(entryId)}/finish`));
@@ -579,35 +548,32 @@ export class HttpApi implements Api {
   // ---------- World models ----------
   worldEnvs = (signal?: AbortSignal) => this.#list<WorldEnvInfo>('/world/envs', 'envs', signal);
   worldDatasets = (signal?: AbortSignal) => this.#list<WorldDataset>('/world/datasets', 'datasets', signal);
-  worldDataset = (id: string, signal?: AbortSignal) => this.#get<WorldDataset>(`/world/datasets/${enc(id)}`, signal);
+  worldDataset = (id: string, signal?: AbortSignal) => this.#get<WorldDataset>(this.#p('/world/datasets', id), signal);
   registerWorldDataset = (body: RegisterWorldDataset) => this.#post<WorldDataset>('/world/datasets', body);
   createSyntheticWorldDataset = (body: SyntheticWorldDataset) => this.#post<WorldDataset>('/world/datasets/synthetic', body);
-  deleteWorldDataset = (id: string) => this.#del(`/world/datasets/${enc(id)}`);
-  worldDatasetEpisodes = (id: string, q: WorldEpisodesQuery = {}, signal?: AbortSignal) =>
-    this.#envelope<WorldEpisodePage>(`/world/datasets/${enc(id)}/episodes${qs({ split: q.split, offset: q.offset, limit: q.limit })}`, 'episodes', true, signal);
-  worldEpisode = (datasetId: string, episodeId: string, signal?: AbortSignal) =>
-    this.#get<WorldEpisodeDetail>(`/world/datasets/${enc(datasetId)}/episodes/${enc(episodeId)}`, signal);
-  worldFrameUrl = async (url: string) => (url.startsWith('http://') || url.startsWith('https://') || url.startsWith('data:') || url.startsWith('blob:') ? url : `${this.base}${url.startsWith('/') ? '' : '/'}${url}`);
+  deleteWorldDataset = (id: string) => this.#del(this.#p('/world/datasets', id));
+  worldDatasetEpisodes = (id: string, q: WorldEpisodesQuery = {}, signal?: AbortSignal) => this.#envelope<WorldEpisodePage>(`${this.#p('/world/datasets', id, '/episodes')}${qs({ split: q.split, offset: q.offset, limit: q.limit })}`, 'episodes', true, signal);
+  worldEpisode = (datasetId: string, episodeId: string, signal?: AbortSignal) => this.#get<WorldEpisodeDetail>(this.#p('/world/datasets', datasetId, `/episodes/${enc(episodeId)}`), signal);
+  worldFrameUrl = async (url: string) => (/^(https?:\/\/|data:|blob:)/.test(url) ? url : `${this.base}${url.startsWith('/') ? '' : '/'}${url}`);
   worldRuns = (signal?: AbortSignal) => this.#list<WorldRun>('/world/runs', 'runs', signal);
-  worldRun = (id: string, signal?: AbortSignal) => this.#get<WorldRun>(`/world/runs/${enc(id)}`, signal);
+  worldRun = (id: string, signal?: AbortSignal) => this.#get<WorldRun>(this.#p('/world/runs', id), signal);
   createWorldRun = (body: CreateWorldRun) => this.#post<WorldRun>('/world/runs', body);
-  stopWorldRun = (id: string) => this.#post<WorldRun>(`/world/runs/${enc(id)}/stop`);
-  deleteWorldRun = (id: string) => this.#del(`/world/runs/${enc(id)}`);
-  worldRunMetrics = (id: string, signal?: AbortSignal) => this.#get<WorldRunMetrics>(`/world/runs/${enc(id)}/metrics`, signal);
-  worldRunSamples = (id: string, signal?: AbortSignal) => this.#get<WorldRunSamples>(`/world/runs/${enc(id)}/samples`, signal);
-  worldRunEvents = (id: string, handlers: WorldEventHandlers) => this.#stream(`/world/runs/${enc(id)}/events`, WORLD_EVENTS, handlers);
+  stopWorldRun = (id: string) => this.#post<WorldRun>(this.#p('/world/runs', id, '/stop'));
+  deleteWorldRun = (id: string) => this.#del(this.#p('/world/runs', id));
+  worldRunMetrics = (id: string, signal?: AbortSignal) => this.#get<WorldRunMetrics>(this.#p('/world/runs', id, '/metrics'), signal);
+  worldRunSamples = (id: string, signal?: AbortSignal) => this.#get<WorldRunSamples>(this.#p('/world/runs', id, '/samples'), signal);
+  worldRunEvents = (id: string, handlers: WorldEventHandlers) => this.#stream(this.#p('/world/runs', id, '/events'), WORLD_EVENTS, handlers);
   worldModels = (signal?: AbortSignal) => this.#list<WorldModel>('/world/models', 'models', signal);
-  worldModel = (id: string, signal?: AbortSignal) => this.#get<WorldModel>(`/world/models/${enc(id)}`, signal);
-  evalWorldModel = (id: string, body: WorldEvalRequest = {}, signal?: AbortSignal) => this.#post<WorldEvalReport>(`/world/models/${enc(id)}/eval`, body, signal);
-  exportWorldModel = (id: string, body: WorldExportSpec) => this.#post<WorldExportResult>(`/world/models/${enc(id)}/export`, body);
-  worldModelWeights = (id: string, signal?: AbortSignal) =>
-    this.#fetchBinary(`/world/models/${enc(id)}/weights`, 'world model weights', (r) => r.arrayBuffer(), signal, `GET /api/world/models/${id}/weights`);
-  worldModelWeightsUrl = (id: string) => `${this.base}/api/world/models/${enc(id)}/weights`;
-  deleteWorldModel = (id: string) => this.#del(`/world/models/${enc(id)}`);
+  worldModel = (id: string, signal?: AbortSignal) => this.#get<WorldModel>(this.#p('/world/models', id), signal);
+  evalWorldModel = (id: string, body: WorldEvalRequest = {}, signal?: AbortSignal) => this.#post<WorldEvalReport>(this.#p('/world/models', id, '/eval'), body, signal);
+  exportWorldModel = (id: string, body: WorldExportSpec) => this.#post<WorldExportResult>(this.#p('/world/models', id, '/export'), body);
+  worldModelWeights = (id: string, signal?: AbortSignal) => this.#fetchBinary(this.#p('/world/models', id, '/weights'), 'world model weights', (r) => r.arrayBuffer(), signal, `GET /api/world/models/${id}/weights`);
+  worldModelWeightsUrl = (id: string) => `${this.base}/api${this.#p('/world/models', id, '/weights')}`;
+  deleteWorldModel = (id: string) => this.#del(this.#p('/world/models', id));
   createWorldSession = (body: CreateWorldSession) => this.#post<WorldSession>('/world/sessions', body);
-  worldSession = (id: string, signal?: AbortSignal) => this.#get<WorldSession>(`/world/sessions/${enc(id)}`, signal);
-  stepWorldSession = (id: string, body: WorldStepRequest) => this.#post<WorldStepResponse>(`/world/sessions/${enc(id)}/step`, body);
-  resetWorldSession = (id: string, body: WorldResetRequest = {}) => this.#post<WorldSession>(`/world/sessions/${enc(id)}/reset`, body);
-  rolloutWorldSession = (id: string, body: WorldRolloutRequest) => this.#post<WorldRolloutResponse>(`/world/sessions/${enc(id)}/rollout`, body);
-  deleteWorldSession = (id: string) => this.#del(`/world/sessions/${enc(id)}`);
+  worldSession = (id: string, signal?: AbortSignal) => this.#get<WorldSession>(this.#p('/world/sessions', id), signal);
+  stepWorldSession = (id: string, body: WorldStepRequest) => this.#post<WorldStepResponse>(this.#p('/world/sessions', id, '/step'), body);
+  resetWorldSession = (id: string, body: WorldResetRequest = {}) => this.#post<WorldSession>(this.#p('/world/sessions', id, '/reset'), body);
+  rolloutWorldSession = (id: string, body: WorldRolloutRequest) => this.#post<WorldRolloutResponse>(this.#p('/world/sessions', id, '/rollout'), body);
+  deleteWorldSession = (id: string) => this.#del(this.#p('/world/sessions', id));
 }

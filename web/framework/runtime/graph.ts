@@ -1,13 +1,9 @@
 // Doubly linked dependency graph and zero-allocation tree-order job comparator for the reactive core.
-
 export const NOTIFIED = 1, OUTDATED = 2, RUNNING = 4, DISPOSED = 8, HAS_ERROR = 16;
 export const TRACKING = 32, USER = 64, FRESH = 128, ATTACHED = 256, OWNING = 512;
 
 export interface Link { _s: Source; _ps?: Link; _ns?: Link; _t: Target; _pt?: Link; _nt?: Link; _v: number; _rb?: Link }
-export interface Source {
-  _value: unknown; _version: number; _node?: Link; _targets?: Link;
-  _refresh(): boolean; _subscribe(link: Link): void; _unsubscribe(link: Link): void;
-}
+export interface Source { _value: unknown; _version: number; _node?: Link; _targets?: Link; _refresh(): boolean; _subscribe(link: Link): void; _unsubscribe(link: Link): void }
 export interface Target { _sources?: Link; _flags: number; _notify(): void }
 export interface TreeNode { readonly _id: number; readonly _parent: TreeNode | null; readonly _depth: number }
 
@@ -21,27 +17,22 @@ export function linkDependency(source: Source, target: Target): Link | undefined
     if (target._flags & TRACKING) source._subscribe(node);
     return node;
   }
-  if (node._v === -1) {
-    node._v = 0;
-    if (node._ns !== undefined) {
-      node._ns._ps = node._ps;
-      if (node._ps !== undefined) node._ps._ns = node._ns;
-      node._ps = target._sources;
-      node._ns = undefined;
-      target._sources!._ns = node;
-      target._sources = node;
-    }
-    return node;
+  if (node._v !== -1) return undefined;
+  node._v = 0;
+  if (node._ns !== undefined) {
+    node._ns._ps = node._ps;
+    if (node._ps !== undefined) node._ps._ns = node._ns;
+    node._ps = target._sources; node._ns = undefined;
+    target._sources!._ns = node; target._sources = node;
   }
-  return undefined;
+  return node;
 }
 
 /** Before an evaluation: mark every current link unread (-1) and point `_sources` at the tail. */
 export function prepareSources(target: Target): void {
   for (let node = target._sources; node !== undefined; node = node._ns) {
     if (node._s._node !== undefined) node._rb = node._s._node;
-    node._s._node = node;
-    node._v = -1;
+    node._s._node = node; node._v = -1;
     if (node._ns === undefined) { target._sources = node; break; }
   }
 }
@@ -67,19 +58,14 @@ export function cleanupSources(target: Target): void {
 /** Unsubscribes every link in `head` and runs optional `after`, rethrowing the first error after finishing all. */
 export function unsubscribeSources(head: Link | undefined, after?: () => void): void {
   let err: unknown, hasErr = false;
-  for (let n = head; n !== undefined; n = n._ns) {
-    try { n._s._unsubscribe(n); } catch (e) { if (!hasErr) { hasErr = true; err = e; } }
-  }
-  if (after !== undefined) {
-    try { after(); } catch (e) { if (!hasErr) { hasErr = true; err = e; } }
-  }
+  for (let n = head; n !== undefined; n = n._ns) try { n._s._unsubscribe(n); } catch (e) { if (!hasErr) { hasErr = true; err = e; } }
+  if (after !== undefined) try { after(); } catch (e) { if (!hasErr) { hasErr = true; err = e; } }
   if (hasErr) throw err;
 }
 
 /** Clears `target._sources` and unsubscribes every link in it. */
 export function unsubscribeTarget(target: Target): void {
-  const sources = target._sources;
-  target._sources = undefined;
+  const sources = target._sources; target._sources = undefined;
   if (sources !== undefined) unsubscribeSources(sources);
 }
 
@@ -99,17 +85,13 @@ export function dropSourcesThrough(mark: unknown, keep?: readonly unknown[]): vo
 
 /** Restores unread links before `cleanupSources` runs so a pre-read teardown throw keeps dependencies. */
 export function retainSources(target: Target, stale = false, onSource?: (s: Source) => void): void {
-  for (let node = target._sources; node !== undefined; node = node._ps) {
-    if (node._v === -1) node._v = stale ? -2 : node._s._version;
-    onSource?.(node._s);
-  }
+  for (let node = target._sources; node !== undefined; node = node._ps) { if (node._v === -1) node._v = stale ? -2 : node._s._version; onSource?.(node._s); }
 }
 
 /** Whether any source of `target` changed since it last ran (pulling computeds up to date). */
 export function needsToRecompute(target: Target): boolean {
-  for (let node = target._sources; node !== undefined; node = node._ns) {
+  for (let node = target._sources; node !== undefined; node = node._ns)
     if (node._s._version !== node._v || !node._s._refresh() || node._s._version !== node._v) return true;
-  }
   return false;
 }
 
@@ -132,16 +114,14 @@ export function unsubscribeLink(source: Source, node: Link): void {
 /** Zero-allocation tree-order comparator matching lexicographic root-to-node `_id` paths. */
 export function compareJobs(a: TreeNode, b: TreeNode): number {
   if (a._parent === b._parent) return a._id - b._id;
-  let pa = a, pb = b, da = a._depth, db = b._depth;
+  let pa = a, pb = b, da = a._depth, db = b._depth, diff = 0;
   while (da > db) { pa = pa._parent!; da--; }
   while (db > da) { pb = pb._parent!; db--; }
-  let diff = 0;
   while (pa !== pb) {
     if (pa._id !== pb._id) diff = pa._id - pb._id;
     const ap = pa._parent, bp = pb._parent;
     if (ap === bp) break;
-    pa = ap!;
-    pb = bp!;
+    pa = ap!; pb = bp!;
   }
   return diff !== 0 ? diff : a._depth - b._depth;
 }

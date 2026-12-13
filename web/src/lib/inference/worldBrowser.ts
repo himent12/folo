@@ -2,7 +2,7 @@
 import { signal } from 'fw';
 import { ApiError } from '$lib/api/client';
 import type { WorldAction, WorldActionSpace, WorldOdeSolver } from '$lib/api/worldTypes';
-import { hasWebGpu, NO_WASM, probeWasm, type Backend, type Phase } from './browser';
+import { BUILD_WASM_HINT, hasWebGpu, loadFoloWasm, probeWasm, type Backend, type Phase } from './browser';
 
 export type WorldPrecisionChoice = 'auto' | 'f32' | 'f16';
 export type WorldPrecision = 'f32' | 'f16';
@@ -35,24 +35,13 @@ export interface LoadWorldRequest {
   backend: Backend; precision?: WorldPrecisionChoice; solver?: WorldOdeSolver; denoiseSteps?: number; seed?: number;
 }
 
-const BUILD_WASM_HINT = 'scripts/build-wasm.sh (or scripts\\build-wasm.ps1)';
 export const NO_WORLD_WASM = 'This browser runtime build does not include FoloWorld.';
-let wasmMod: Promise<WorldWasmModule> | null = null, cachedHasWorld: boolean | null = null;
+let cachedHasWorld: boolean | null = null;
 
 async function loadWorldWasm(): Promise<WorldWasmModule> {
-  if (!wasmMod) {
-    const p = (async () => {
-      let m: WorldWasmModule;
-      try { m = (await import(/* @vite-ignore */ `${import.meta.env.BASE_URL}folo-wasm/folo_wasm.js`)) as WorldWasmModule; }
-      catch { throw new ApiError(0, 'wasm_not_built', NO_WASM, `Run ${BUILD_WASM_HINT} before building or serving Studio.`); }
-      await m.default();
-      cachedHasWorld = typeof m.FoloWorld?.load === 'function';
-      return m;
-    })();
-    wasmMod = p;
-    p.catch(() => { if (wasmMod === p) wasmMod = null; });
-  }
-  return wasmMod;
+  const m = (await loadFoloWasm()) as unknown as WorldWasmModule;
+  cachedHasWorld = typeof m.FoloWorld?.load === 'function';
+  return m;
 }
 
 /** Checks whether `folo-wasm` is present and exports `FoloWorld`. Safe when `public/folo-wasm/` is absent. */
@@ -68,6 +57,8 @@ export async function hasBrowserWorld(loader: () => Promise<WorldWasmModule> = l
 
 export { hasWebGpu };
 const toUint8 = (data: ArrayBuffer | Uint8Array): Uint8Array => (data instanceof Uint8Array ? data : new Uint8Array(data));
+const abort = (msg: string) => new DOMException(msg, 'AbortError');
+const tryFree = (fn: () => void) => { try { fn(); } catch { /* ignore */ } };
 
 /** Manages one active in-browser `FoloWorld` instance, lifecycle phase, stepping, and O(1) fork/restore rollouts. */
 export class BrowserWorldEngine {
@@ -104,12 +95,13 @@ export class BrowserWorldEngine {
   }
   #endOp(h: FoloWorldHandle): void {
     this.#activeOps.delete(h);
-    if (this.#pendingFree.delete(h)) try { h.free(); } catch { /* ignore */ }
+    if (this.#pendingFree.delete(h)) tryFree(() => h.free());
   }
   #releaseHandle(h: FoloWorldHandle): void {
-    if (this.#activeOps.has(h)) { this.#pendingFree.add(h); return; }
-    try { h.free(); } catch { /* ignore */ }
+    if (this.#activeOps.has(h)) this.#pendingFree.add(h);
+    else tryFree(() => h.free());
   }
+  #assertLive(h: FoloWorldHandle): void { if (!this.#isHandleLive(h)) throw abort('Disposed'); }
 
   async load(req: LoadWorldRequest): Promise<FoloWorldHandle> {
     const seq = ++this.#loadSeq;
@@ -131,21 +123,21 @@ export class BrowserWorldEngine {
     try {
       this.#phase.set('runtime');
       const mod = await this.loadModule();
-      if (seq !== this.#loadSeq) throw new DOMException('Superseded', 'AbortError');
+      if (seq !== this.#loadSeq) throw abort('Superseded');
       if (typeof mod.FoloWorld?.load !== 'function') throw new ApiError(501, 'world_wasm_unsupported', NO_WORLD_WASM, `Rebuild folo-wasm with ${BUILD_WASM_HINT}.`);
       this.#phase.set('weights');
       const [buf, vaeBuf] = await Promise.all([
         req.download(ctrl.signal),
         req.vaeBytes ? Promise.resolve(req.vaeBytes) : req.downloadVae ? req.downloadVae(ctrl.signal) : Promise.resolve(null),
       ]);
-      if (seq !== this.#loadSeq) throw new DOMException('Superseded', 'AbortError');
+      if (seq !== this.#loadSeq) throw abort('Superseded');
       this.#phase.set('compile');
       const loadOpts: WorldLoadOptions = { backend: req.backend, precision, solver: req.solver, denoiseSteps: req.denoiseSteps, seed: req.seed ?? 0 };
       const modelBytes = toUint8(buf), vaeBytes = vaeBuf ? toUint8(vaeBuf) : null;
       const world = vaeBytes
         ? (typeof mod.FoloWorld.loadWithVae === 'function' ? await mod.FoloWorld.loadWithVae(modelBytes, vaeBytes, loadOpts) : await mod.FoloWorld.load(modelBytes, { ...loadOpts, vaeBytes }))
         : await mod.FoloWorld.load(modelBytes, loadOpts);
-      if (seq !== this.#loadSeq) { world.free(); throw new DOMException('Superseded', 'AbortError'); }
+      if (seq !== this.#loadSeq) { world.free(); throw abort('Superseded'); }
       this.#freeCurrent();
       this.#handle = world;
       this.#key = vaeCacheable ? key : null;
@@ -172,11 +164,8 @@ export class BrowserWorldEngine {
   async step(action: WorldAction, options?: WorldStepOptions): Promise<WorldStepJsResult> {
     const h = this.#requireHandle();
     this.#beginOp(h);
-    try {
-      const res = await h.step(action, options);
-      if (!this.#isHandleLive(h)) throw new DOMException('Disposed', 'AbortError');
-      return res;
-    } finally { this.#endOp(h); }
+    try { const res = await h.step(action, options); this.#assertLive(h); return res; }
+    finally { this.#endOp(h); }
   }
   setSampleConfig(options: WorldStepOptions): void {
     const h = this.#handle;
@@ -197,13 +186,13 @@ export class BrowserWorldEngine {
     try {
       snap = h.fork();
       for (let i = 0; i < branches.length; i++) {
-        if (!this.#isHandleLive(h)) throw new DOMException('Disposed', 'AbortError');
+        this.#assertLive(h);
         h.restore(snap);
         const frames: { width: number; height: number; rgba: Uint8Array }[] = [], rewards: (number | null)[] = [], dones: (boolean | null)[] = [];
         for (const action of branches[i]!) {
-          if (!this.#isHandleLive(h)) throw new DOMException('Disposed', 'AbortError');
+          this.#assertLive(h);
           const res = await h.step(action, options);
-          if (!this.#isHandleLive(h)) throw new DOMException('Disposed', 'AbortError');
+          this.#assertLive(h);
           frames.push({ width: res.width, height: res.height, rgba: res.rgba });
           rewards.push(res.reward); dones.push(res.done);
         }
@@ -211,8 +200,8 @@ export class BrowserWorldEngine {
       }
       return { branches: out, latencyMs: performance.now() - t0 };
     } finally {
-      try { if (snap !== null && this.#isHandleLive(h)) try { h.restore(snap); } catch { /* ignore */ } }
-      finally { if (snap !== null) try { h.dropSnapshot(snap); } catch { /* ignore */ } this.#endOp(h); }
+      try { if (snap !== null && this.#isHandleLive(h)) tryFree(() => h.restore(snap!)); }
+      finally { if (snap !== null) tryFree(() => h.dropSnapshot(snap!)); this.#endOp(h); }
     }
   }
 

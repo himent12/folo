@@ -1,14 +1,10 @@
 // Shared mock-only primitives (time, math, ids, pagination, box/IoU helpers, canvas encoding, URL cache, EventHub).
+import { iou } from '../../bench/match';
 import { ApiError } from '../client';
 import type { Box, LabelAgentId, LabelUsage } from '../types';
 import { hash, range, rng } from './rng';
 
-// ---------- Time, math, ids & pagination ----------
-export const SEC = 1000;
-export const MIN = 60 * SEC;
-export const HOUR = 60 * MIN;
-export const DAY = 24 * HOUR;
-
+export const SEC = 1000, MIN = 60 * SEC, HOUR = 60 * MIN, DAY = 24 * HOUR;
 export const clamp = (x: number, lo = 0, hi = 1) => Math.max(lo, Math.min(hi, x));
 export const round = (x: number, d: number) => Math.round(x * 10 ** d) / 10 ** d;
 export const r1 = (x: number) => Math.round(x * 10) / 10;
@@ -17,7 +13,6 @@ export const r3 = (x: number) => Math.round(x * 1000) / 1000;
 export const r4 = (x: number) => Math.round(x * 1e4) / 1e4;
 export const r6 = (x: number) => Math.round(x * 1e6) / 1e6;
 export const mean = (xs: readonly number[]) => (xs.length ? xs.reduce((a, b) => a + b, 0) / xs.length : 0);
-
 export const iso = (ms: number) => new Date(ms).toISOString();
 export const isoOrNull = (ms: number | null) => (ms === null ? null : new Date(ms).toISOString());
 export const hex = (n: number, len = 4) => (n >>> 0).toString(16).padStart(len, '0').slice(-len);
@@ -25,10 +20,15 @@ export const shortId = (prefix: string, seed: string) => `${prefix}_${hex(hash(s
 export const plural = (k: number, word: string) => (k === 1 ? word : word === 'box' ? 'boxes' : `${word}s`);
 export const normPath = (p: string) => p.trim().replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
 export const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
+export const byCreatedDesc = <T extends { created: string }>(a: T, b: T) => b.created.localeCompare(a.created);
 export const badBody = (msg: string, hint?: string) => new ApiError(400, 'invalid_body', msg, hint);
 export const badConfig = (msg: string) => new ApiError(400, 'invalid_config', msg);
 export const conflict = (code: string, msg: string, hint?: string) => new ApiError(409, code, msg, hint);
+export const notImpl = (msg: string, hint?: string) => new ApiError(501, 'not_implemented', msg, hint);
 export const netErr = () => new ApiError(0, 'network', 'Cannot reach the FOLO server.', 'Is folo serve running? Check the server URL in Settings.');
+export function checkInt(val: number, lo: number, hi: number, msg: string, err = badBody): void {
+  if (!Number.isInteger(val) || val < lo || val > hi) throw err(msg);
+}
 export function mustFind<T>(items: readonly T[], pred: (x: T) => boolean, code: string, msg: string, hint?: string): T {
   const hit = items.find(pred);
   if (!hit) throw new ApiError(404, code, msg, hint);
@@ -36,13 +36,7 @@ export function mustFind<T>(items: readonly T[], pred: (x: T) => boolean, code: 
 }
 export function memoWeak<K extends object, V>(make: (k: K) => V): (k: K) => V {
   const cache = new WeakMap<K, V>();
-  return (k) => {
-    const hit = cache.get(k);
-    if (hit !== undefined) return hit;
-    const v = make(k);
-    cache.set(k, v);
-    return v;
-  };
+  return (k) => { const hit = cache.get(k); if (hit !== undefined) return hit; const v = make(k); cache.set(k, v); return v; };
 }
 export const pageSlice = <T>(items: readonly T[], offset?: number, limit?: number, maxLimit = 1000): T[] => {
   const off = Math.max(0, offset ?? 0);
@@ -51,12 +45,8 @@ export const pageSlice = <T>(items: readonly T[], offset?: number, limit?: numbe
 export const sliceLogs = <T>(lines: readonly T[], limit: number): T[] => lines.slice(-Math.max(1, Math.min(5000, Math.floor(limit))));
 
 export function seededOrder(length: number, seed: number): number[] {
-  const r = rng(seed);
-  const order = Array.from({ length }, (_, i) => i);
-  for (let i = order.length - 1; i > 0; i--) {
-    const j = Math.floor(r() * (i + 1));
-    [order[i], order[j]] = [order[j]!, order[i]!];
-  }
+  const r = rng(seed), order = Array.from({ length }, (_, i) => i);
+  for (let i = order.length - 1; i > 0; i--) { const j = Math.floor(r() * (i + 1)); [order[i], order[j]] = [order[j]!, order[i]!]; }
   return order;
 }
 
@@ -78,26 +68,15 @@ export function agentCallUsage(
   return { calls, input_tokens: input, cached_input_tokens: cached, output_tokens: output, cost_usd: claudeCost(agent, model, input, cached, output) };
 }
 
-// ---------- Boxes, IoU & predictions ----------
 export type Scored = Box & { score: number };
-
-export function iou(a: Box, b: Box): number {
-  const inter = Math.max(0, Math.min(a.x2, b.x2) - Math.max(a.x1, b.x1)) * Math.max(0, Math.min(a.y2, b.y2) - Math.max(a.y1, b.y1));
-  const ua = (a.x2 - a.x1) * (a.y2 - a.y1) + (b.x2 - b.x1) * (b.y2 - b.y1) - inter;
-  return ua > 0 ? inter / ua : 0;
-}
+export { iou };
 
 export function matchDetections(truths: readonly Box[], preds: readonly Box[]): { right: number; ious: number; matched: number } {
   const used = new Set<Box>();
   let [right, ious] = [0, 0];
   for (const d of preds) {
-    let hit: Box | null = null;
-    let best = 0.5;
-    for (const t of truths) {
-      if (t.class !== d.class || used.has(t)) continue;
-      const v = iou(t, d);
-      if (v >= best) { best = v; hit = t; }
-    }
+    let hit: Box | null = null, best = 0.5;
+    for (const t of truths) { if (t.class === d.class && !used.has(t)) { const v = iou(t, d); if (v >= best) { best = v; hit = t; } } }
     if (hit) { used.add(hit); right++; ious += best; }
   }
   return { right, ious, matched: used.size };
@@ -114,33 +93,25 @@ function clampBox<T extends Scored>(b: T, W: number, H: number): T {
 }
 
 export function predictBoxes(truth: Box[], W: number, H: number, quality: number, seed: number, classes: number): Scored[] {
-  const r = rng(seed);
-  const q = clamp(quality);
-  const out: Scored[] = [];
+  const [r, q, out] = [rng(seed), clamp(quality), [] as Scored[]];
   for (const t of truth) {
     if (r() > 0.25 + 0.75 * Math.min(1, q * 1.25)) continue;
     const [w, h, j] = [t.x2 - t.x1, t.y2 - t.y1, (1 - q) * 0.22];
-    const nx1 = t.x1 + w * j * (r() - 0.5) * 2;
-    const ny1 = t.y1 + h * j * (r() - 0.5) * 2;
-    const nx2 = t.x2 + w * j * (r() - 0.5) * 2;
-    const ny2 = t.y2 + h * j * (r() - 0.5) * 2;
+    const d = () => (r() - 0.5) * 2 * j;
+    const [nx1, ny1, nx2, ny2] = [t.x1 + w * d(), t.y1 + h * d(), t.x2 + w * d(), t.y2 + h * d()];
     const cls = r() < (1 - q) * 0.25 ? Math.floor(r() * classes) : t.class;
     out.push(clampBox({ class: cls, x1: nx1, y1: ny1, x2: nx2, y2: ny2, score: Math.min(0.99, 0.3 + 0.62 * q + (r() - 0.5) * 0.3) }, W, H));
   }
   const fps = Math.round((1 - q) * 4 * r() + r() * 1.5);
   for (let i = 0; i < fps; i++) {
-    const w = range(r, W * 0.04, W * 0.2);
-    const h = w * range(r, 0.6, 1.5);
-    const x1 = range(r, 0, W - w);
-    const y1 = range(r, 0, H - h);
+    const w = range(r, W * 0.04, W * 0.2), h = w * range(r, 0.6, 1.5), x1 = range(r, 0, W - w), y1 = range(r, 0, H - h);
     out.push(clampBox({ class: Math.floor(r() * classes), x1, y1, x2: x1 + w, y2: y1 + h, score: range(r, 0.04, 0.42) }, W, H));
   }
   return out.sort((a, b) => b.score - a.score);
 }
 
 export function withDuplicates(boxes: Scored[], W: number, H: number, seed: number): Scored[] {
-  const r = rng(seed);
-  const out = [...boxes];
+  const [r, out] = [rng(seed), [...boxes]];
   for (const b of boxes) {
     if (b.score < 0.3 || r() > 0.55) continue;
     const [w, h, j] = [b.x2 - b.x1, b.y2 - b.y1, () => (r() - 0.5) * 0.08];
@@ -150,9 +121,7 @@ export function withDuplicates(boxes: Scored[], W: number, H: number, seed: numb
 }
 
 export function inventBoxes(W: number, H: number, seed: number, classes: number): Scored[] {
-  const r = rng(seed);
-  const n = 3 + Math.floor(r() * 6);
-  const out: Scored[] = [];
+  const r = rng(seed), n = 3 + Math.floor(r() * 6), out: Scored[] = [];
   for (let i = 0; i < n; i++) {
     const [w, h] = [range(r, W * 0.08, W * 0.35), range(r, H * 0.1, H * 0.45)];
     const [x1, y1] = [range(r, 0, W - w), range(r, 0, H - h)];
@@ -161,36 +130,22 @@ export function inventBoxes(W: number, H: number, seed: number, classes: number)
   return out.sort((a, b) => b.score - a.score);
 }
 
-// ---------- Canvas, blob URL cache & event hub ----------
 type Canvas2D = HTMLCanvasElement | OffscreenCanvas;
 export type Ctx2D = CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D;
-
 export function makeCanvas(w: number, h: number): { canvas: Canvas2D; ctx: Ctx2D } {
-  if (typeof OffscreenCanvas !== 'undefined') {
-    const canvas = new OffscreenCanvas(w, h);
-    return { canvas, ctx: canvas.getContext('2d') as OffscreenCanvasRenderingContext2D };
-  }
-  const canvas = document.createElement('canvas');
-  canvas.width = w;
-  canvas.height = h;
-  return { canvas, ctx: canvas.getContext('2d') as CanvasRenderingContext2D };
+  const canvas = typeof OffscreenCanvas !== 'undefined' ? new OffscreenCanvas(w, h) : Object.assign(document.createElement('canvas'), { width: w, height: h });
+  return { canvas, ctx: canvas.getContext('2d') as Ctx2D };
 }
-
-export function encodeJpeg(canvas: Canvas2D, quality: number): Promise<Blob> {
-  if ('convertToBlob' in canvas) return canvas.convertToBlob({ type: 'image/jpeg', quality });
-  return new Promise((resolve, reject) => canvas.toBlob((b) => (b ? resolve(b) : reject(new Error('toBlob failed'))), 'image/jpeg', quality));
-}
+export const encodeJpeg = (canvas: Canvas2D, quality: number): Promise<Blob> =>
+  'convertToBlob' in canvas ? canvas.convertToBlob({ type: 'image/jpeg', quality })
+    : new Promise((resolve, reject) => canvas.toBlob((b) => (b ? resolve(b) : reject(new Error('toBlob failed'))), 'image/jpeg', quality));
 
 export class UrlCache {
   #map = new Map<string, Promise<string>>();
   constructor(private readonly max = 0) {}
-
   get(key: string, make: () => Promise<Blob>): Promise<string> {
     const hit = this.#map.get(key);
-    if (hit) {
-      if (this.max > 0) { this.#map.delete(key); this.#map.set(key, hit); }
-      return hit;
-    }
+    if (hit) { if (this.max > 0) { this.#map.delete(key); this.#map.set(key, hit); } return hit; }
     const p = make().then((b) => URL.createObjectURL(b));
     this.#map.set(key, p);
     p.catch(() => { if (this.#map.get(key) === p) this.#map.delete(key); });
@@ -210,12 +165,7 @@ export class EventHub<H> {
     if (!set) this.#subs.set(id, (set = new Set()));
     set.add(h);
     let closed = false;
-    return () => {
-      if (closed) return;
-      closed = true;
-      set.delete(h);
-      if (set.size === 0 && this.#subs.get(id) === set) this.#subs.delete(id);
-    };
+    return () => { if (!closed) { closed = true; set.delete(h); if (set.size === 0 && this.#subs.get(id) === set) this.#subs.delete(id); } };
   }
   emit(id: string, fn: (h: H) => void) { for (const h of this.#subs.get(id) ?? []) fn(h); }
 }

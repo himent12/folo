@@ -99,6 +99,13 @@ export class LiveBase {
     return true;
   }
 
+  protected resetCommon(loading: boolean, error?: unknown): void {
+    this.error = error;
+    this.loading = loading;
+    this.lost = null;
+    this.connection = 'idle';
+  }
+
   /** Reloads from scratch (or reconnects hub if connecting with error). */
   retry(): void {
     if (hub.mode === 'connecting') { if (hub.connectError !== null) void hub.connect(); return; }
@@ -166,6 +173,14 @@ export class LiveBase {
       clearSync,
       scheduleSync,
       retryBackoff: (attempt: number, fn: () => void) => scheduleSync(defaultBackoff.delay(attempt), fn),
+      syncWith: (load: () => Promise<unknown>, onErr?: (e: unknown) => void) => {
+        const run = (attempt = 0) => {
+          if (closed) return;
+          clearSync();
+          load().catch((e) => { if (!closed && !gone(e)) { onErr?.(e); scheduleSync(defaultBackoff.delay(attempt), () => run(attempt + 1)); } });
+        };
+        return run;
+      },
       onConnection: (s: 'open' | 'reconnecting', onOpenIdle?: () => void, onReconnect?: () => void) => {
         if (closed) return;
         if (s === 'open' && this.connectionSig.peek() === 'idle') onOpenIdle?.();
@@ -278,20 +293,13 @@ export class LiveRun extends LiveBase {
     untrack(() => {
       // Clear `this.run` first so resetting `lost`/`loading` cannot re-trigger `onEnded` for a previous run.
       this.run = undefined;
-      this.lost = null;
       this.#waiting.set(null);
       this.#server.set(undefined);
       this.#short.set(0);
-      this.loading = loading;
-      this.error = error;
-      this.stepsLog.replace([]);
-      this.epochsLog.replace([]);
-      this.logsLog.replace([]);
-      this.logsEarlier = 0;
-      this.#streamedTail = [];
-      this.connection = 'idle';
-      if (immediate) this.#frame.flush();
-      else this.#frame.bump();
+      this.resetCommon(loading, error);
+      this.stepsLog.replace([]); this.epochsLog.replace([]); this.logsLog.replace([]);
+      this.logsEarlier = 0; this.#streamedTail = [];
+      if (immediate) this.#frame.flush(); else this.#frame.bump();
     });
   }
 

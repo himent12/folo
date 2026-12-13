@@ -117,7 +117,7 @@ function serializeJob(j: Job): LabelJob {
 
 function draftBoxes(j: Job, im: Img, r: Run): Box[] {
   const seed = hash(`${j.id}:${im.id}:${j.runs}`);
-  const quality = Math.min(0.97, (r.model ? (QUALITY[r.model] ?? 0.85) : 0.85) + (r.effort === 'high' ? 0.04 : r.effort === 'medium' ? 0.02 : 0) + (r.note ? 0.03 : 0));
+  const quality = Math.min(0.97, (r.model && Object.hasOwn(QUALITY, r.model) ? QUALITY[r.model]! : 0.85) + (r.effort === 'high' ? 0.04 : r.effort === 'medium' ? 0.02 : 0) + (r.note ? 0.03 : 0));
   const drawn = 'spec' in im.from
     ? predictBoxes(
         image(im.from.spec, im.from.index).boxes.flatMap((b) => {

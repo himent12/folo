@@ -2,6 +2,7 @@
 import { signal } from 'fw';
 import { isTyping } from '$lib/keys';
 import { router } from '$lib/router';
+import { hasOpenPopover as hasOpenPopoverBase } from '$lib/ui/internal';
 import { keyPrefs } from '$lib/ui/keyPrefs';
 import { mainNav, settingsNav } from './nav';
 import { sidebar } from './sidebarState';
@@ -69,20 +70,18 @@ export const shortcutList: { keys: string; also?: string; label: string; group: 
 /** Parent list path that Escape returns to from a detail route, or null. */
 export function backPath(route: { name: string; params?: Record<string, string> }): string | null {
   const bench = `/benchmarks/${encodeURIComponent(route.params?.id ?? '')}`;
-  return ({
+  const map: Record<string, string> = {
     run: '/runs', 'run-compare': '/runs', model: '/models', dataset: '/datasets',
     'label-jobs': '/datasets', 'label-job': '/datasets/label', benchmark: '/benchmarks',
     'bench-entry': bench, 'bench-compare': bench, 'bench-loop': `${bench}?tab=loops`,
-  } as Record<string, string>)[route.name] ?? null;
+  };
+  return Object.hasOwn(map, route.name) ? map[route.name]! : null;
 }
 
 const atRest = (el: Element | null) => !el || el === document.body || (el instanceof HTMLElement && (el.id === 'content' || el.hasAttribute('data-route-focus')));
 
 /** True when an info popover or native HTML popover is currently open. */
-export function hasOpenPopover(): boolean {
-  if (document.querySelector('.info-pop.open')) return true;
-  try { return !!document.querySelector('[popover]:popover-open'); } catch { return false; }
-}
+export const hasOpenPopover = (): boolean => hasOpenPopoverBase(false);
 
 /** Installs global Studio keyboard shortcuts and returns a cleanup callback. */
 export function installShortcuts(h: ShortcutHandlers): () => void {

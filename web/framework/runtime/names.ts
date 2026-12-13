@@ -1,9 +1,7 @@
-// Names the compiler and the runtime read the same way. No imports: the compiler (Node) loads this file too.
-
-/**
- * The event of an `on<type>` attribute, given what follows `on`: `clickcapture` is `click` in the capture phase,
- * while `gotpointercapture` and `lostpointercapture` are events of their own (Svelte's exceptions).
- */
+// Names shared by the compiler (Node) and runtime. No imports.
+/** Event types handled by delegation (Svelte's list). */
+export const DELEGATED = new Set('beforeinput click change dblclick contextmenu focusin focusout input keydown keyup mousedown mousemove mouseout mouseover mouseup pointerdown pointermove pointerout pointerover pointerup touchend touchmove touchstart'.split(' '));
+/** Event type and capture flag for `on<name>` (excluding `got/lostpointercapture`). */
 export function eventOf(name: string): { type: string; capture: boolean } {
   const capture = name.endsWith('capture') && name !== 'gotpointercapture' && name !== 'lostpointercapture';
   return { type: capture ? name.slice(0, -7) : name, capture };

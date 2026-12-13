@@ -22,7 +22,7 @@ import { image, imageIndex, indices, issues, specs, stats, synthEvaluation, toDa
 import { mockAgents, MockLabeling } from './label';
 import { renderImage } from './render';
 import { hash, smoothNoise } from './rng';
-import { badBody, badConfig, clamp, conflict, DAY, HOUR, iso, mean, MIN, mustFind, netErr, normPath, pageSlice, r1, r2, r3, r4, round, shortId, sleep, UrlCache } from './util';
+import { badBody, badConfig, byCreatedDesc, checkInt, clamp, conflict, DAY, HOUR, iso, mean, MIN, mustFind, netErr, normPath, notImpl, pageSlice, r1, r2, r3, r4, round, shortId, sleep, UrlCache } from './util';
 import { archInfo, bestOf, epochAt, GPU_NAME, profiles, progressAt, toRun, trainEnd, type RunProfile } from './runs';
 import { MockWorld } from './world';
 
@@ -75,13 +75,10 @@ const refLatency = (arch: Arch, imgsz: number, f16: boolean, cpu: boolean): numb
   cpu ? 26.9 * (compute(arch, imgsz) / compute('folo-n', 640)) ** 0.9 : REF_E2E_640[arch] * ((imgsz / 640) ** 2) ** 0.35 * (f16 ? 0.8 : 1);
 const rate = (imgs: number, lo: number, hi: number, samples: number): Rate => ({ imgs_per_s: r1(imgs), low: r1(imgs * lo), high: r1(imgs * hi), samples });
 const isoSec = (t: number) => iso(t).replace(/\.\d{3}Z$/, 'Z');
-const checkImgsz = (imgsz: number, err: (m: string) => ApiError) => {
-  if (imgsz % 32 !== 0 || imgsz < 64 || imgsz > 1280) throw err('`imgsz` must be a multiple of 32 in 64..=1280.');
-};
+const checkImgsz = (imgsz: number, err = badBody) => { if (imgsz % 32 !== 0 || imgsz < 64 || imgsz > 1280) throw err('`imgsz` must be a multiple of 32 in 64..=1280.'); };
 
 function refTrainRow(device: string, arch: Arch, imgsz: number, amp: boolean): TrainThroughput {
-  const cpu = device === 'cpu';
-  const v = referenceRates(arch, imgsz, amp, cpu);
+  const cpu = device === 'cpu', v = referenceRates(arch, imgsz, amp, cpu);
   return {
     device, measured_on: cpu ? REF_CPU : GPU_NAME, arch, imgsz, batch: 16, amp, imgs_per_s: r1(v.mosaic),
     mosaic: rate(v.mosaic, 1 / 1.6, 1 / 0.7, 0), close_mosaic: rate(v.close, 1 / 1.6, 1 / 0.7, 0), val: rate(v.val, 1 / 1.6, 1 / 0.7, 0),
@@ -89,10 +86,8 @@ function refTrainRow(device: string, arch: Arch, imgsz: number, amp: boolean): T
     source: 'reference', samples: 0, probes: 0, updated: null, note: cpu ? REF_NOTES.trainCpu : REF_NOTES.trainGpu,
   };
 }
-
 function refInferRow(device: string, arch: Arch, imgsz: number, f16: boolean): InferThroughput {
-  const cpu = device === 'cpu';
-  const ms = refLatency(arch, imgsz, f16, cpu);
+  const cpu = device === 'cpu', ms = refLatency(arch, imgsz, f16, cpu);
   return {
     device, measured_on: cpu ? REF_CPU : GPU_NAME, arch, imgsz, batch: 1, precision: f16 ? 'f16' : 'f32', tensor_cores: f16,
     latency_ms: r2(ms), latency_ms_low: r2(ms * 0.85), latency_ms_high: r2(ms * 1.3), inference_ms: r2(ms * 0.55),
@@ -108,7 +103,6 @@ const sameInfer = (a: InferThroughput, b: Pick<InferThroughput, 'device' | 'meas
 class MockThroughput {
   #training: TrainThroughput[];
   #inference: InferThroughput[];
-
   constructor(t0: number) {
     const gpuTrain = (o: Partial<TrainThroughput> & Pick<TrainThroughput, 'arch' | 'imgsz' | 'amp' | 'imgs_per_s'>): TrainThroughput =>
       ({ device: 'gpu:0', measured_on: GPU_NAME, batch: 16, mosaic: null, close_mosaic: null, val: null, startup_s: 5.4, peak_vram_bytes: null, source: 'measured', samples: 0, probes: 0, updated: null, note: null, ...o });
@@ -127,18 +121,14 @@ class MockThroughput {
 
   table(): ThroughputTable {
     const byNew = <T extends { updated: string | null }>(a: T, b: T) => (b.updated ?? '').localeCompare(a.updated ?? '');
-    const training = [...this.#training].sort(byNew);
-    const inference = [...this.#inference].sort(byNew);
+    const training = [...this.#training].sort(byNew), inference = [...this.#inference].sort(byNew);
     for (const device of ['gpu:0', 'cpu']) {
       const here = device === 'cpu' ? CPU_NAME : GPU_NAME;
-      for (const arch of ARCHES)
-        for (const imgsz of [640, 320])
-          for (const half of device === 'cpu' ? [false] : [false, true]) {
-            const t = refTrainRow(device, arch, imgsz, half);
-            if (!this.#training.some((m) => sameTrain(m, { ...t, measured_on: here }))) training.push(t);
-            const i = refInferRow(device, arch, imgsz, half);
-            if (!this.#inference.some((m) => sameInfer(m, { ...i, measured_on: here }))) inference.push(i);
-          }
+      for (const arch of ARCHES) for (const imgsz of [640, 320]) for (const half of device === 'cpu' ? [false] : [false, true]) {
+        const t = refTrainRow(device, arch, imgsz, half), i = refInferRow(device, arch, imgsz, half);
+        if (!this.#training.some((m) => sameTrain(m, { ...t, measured_on: here }))) training.push(t);
+        if (!this.#inference.some((m) => sameInfer(m, { ...i, measured_on: here }))) inference.push(i);
+      }
     }
     return { device: 'gpu:0', device_name: GPU_NAME, training, inference };
   }
@@ -147,10 +137,8 @@ class MockThroughput {
     if (!Number.isInteger(c.epochs) || c.epochs < 1) throw badConfig('`epochs` must be at least 1.');
     checkImgsz(c.imgsz, badConfig);
     if (c.batch < 1) throw badConfig('`batch` must be at least 1.');
-    const device = cloudGpu ? 'cloud' : c.device === 'auto' ? 'gpu:0' : c.device;
-    const cpu = device === 'cpu';
-    const here = cloudGpu ?? (cpu ? CPU_NAME : GPU_NAME);
-    const amp = !!c.amp && !cpu;
+    const device = cloudGpu ? 'cloud' : c.device === 'auto' ? 'gpu:0' : c.device, cpu = device === 'cpu';
+    const here = cloudGpu ?? (cpu ? CPU_NAME : GPU_NAME), amp = !!c.amp && !cpu;
     const rows = this.#training.filter((r) => r.source === 'measured' && r.device === device && r.measured_on === here && r.mosaic);
     const exact = rows.find((r) => r.arch === c.arch && r.imgsz === c.imgsz && r.batch === c.batch && r.amp === amp);
 
@@ -168,69 +156,45 @@ class MockThroughput {
       if (near) {
         row = near;
         factor = refTrainRate(c.arch, c.imgsz, amp, cpu) / refTrainRate(near.arch, near.imgsz, near.amp, cpu);
-        const ratio = Math.max(target / compute(near.arch, near.imgsz), compute(near.arch, near.imgsz) / target);
-        const close = ratio <= 4 && near.amp === amp;
-        confidence = close ? 'medium' : 'low';
-        spread = close ? [-0.25, 0.4] : [-0.4, 0.8];
+        const close = Math.max(target / compute(near.arch, near.imgsz), compute(near.arch, near.imgsz) / target) <= 4 && near.amp === amp;
+        [confidence, spread] = close ? ['medium', [-0.25, 0.4]] : ['low', [-0.4, 0.8]];
         note = `carried over from ${near.arch} at ${near.imgsz} px, batch ${near.batch}${near.amp ? ', amp' : ''}, measured on this device, by the reference's ratio`;
       } else {
         row = refTrainRow(device, c.arch, c.imgsz, amp);
-        source = 'reference';
-        confidence = 'low';
-        spread = referenceSpread(!cpu && !cloudGpu);
-        note = cloudGpu
-          ? `FOLO's reference benchmarks (RTX 4080 SUPER), scaled to these settings; the ${cloudGpu} may be faster or slower`
+        [source, confidence, spread] = ['reference', 'low', referenceSpread(!cpu && !cloudGpu)];
+        note = cloudGpu ? `FOLO's reference benchmarks (RTX 4080 SUPER), scaled to these settings; the ${cloudGpu} may be faster or slower`
           : cpu ? 'reference figures, not measured on this device' : 'reference figures (docs/BENCHMARKS.md) for this GPU model';
       }
     }
 
     const ref = referenceRates(c.arch, c.imgsz, amp, cpu);
-    const mosaicRate = row.mosaic!.imgs_per_s * factor;
-    const closeRate = row.close_mosaic ? row.close_mosaic.imgs_per_s * factor : ref.close;
-    const valRate = row.val ? row.val.imgs_per_s * factor : ref.val;
-    const startup = row.startup_s ?? REF_STARTUP_S;
-    const cappedClose = closeMosaicEpochs(c.augment.close_mosaic, c.epochs);
-    const closeN = c.augment.mosaic <= 0 ? c.epochs : cappedClose;
-    const val = valImages > 0 ? valImages : trainImages;
-    const phase = (p: EstimatePhase['phase'], epochs: number, r: number): EstimatePhase => {
-      const train_s = trainImages / r, val_s = val / valRate;
-      return { phase: p, epochs, train_imgs_per_s: r1(r), train_s: r2(train_s), val_s: r2(val_s), epoch_s: r2(train_s + val_s) };
-    };
-    const phases = [
-      ...(c.epochs - closeN > 0 ? [phase('mosaic', c.epochs - closeN, mosaicRate)] : []),
-      ...(closeN > 0 ? [phase('close_mosaic', closeN, closeRate)] : []),
-    ];
+    const [mosaicRate, closeRate, valRate, startup] = [row.mosaic!.imgs_per_s * factor, row.close_mosaic ? row.close_mosaic.imgs_per_s * factor : ref.close, row.val ? row.val.imgs_per_s * factor : ref.val, row.startup_s ?? REF_STARTUP_S];
+    const cappedClose = closeMosaicEpochs(c.augment.close_mosaic, c.epochs), closeN = c.augment.mosaic <= 0 ? c.epochs : cappedClose, val = valImages > 0 ? valImages : trainImages;
+    const phase = (p: EstimatePhase['phase'], epochs: number, r: number): EstimatePhase => { const train_s = trainImages / r, val_s = val / valRate; return { phase: p, epochs, train_imgs_per_s: r1(r), train_s: r2(train_s), val_s: r2(val_s), epoch_s: r2(train_s + val_s) }; };
+    const phases = [...(c.epochs - closeN > 0 ? [phase('mosaic', c.epochs - closeN, mosaicRate)] : []), ...(closeN > 0 ? [phase('close_mosaic', closeN, closeRate)] : [])];
     const totalS = startup + phases.reduce((s, p) => s + p.epochs * p.epoch_s, 0);
-
-    let vram: number | null = null, vramSource: ThroughputSource | null = null;
-    if (!cpu) {
-      const p = rows.filter((r) => r.arch === c.arch && r.imgsz === c.imgsz && r.amp === amp && r.peak_vram_bytes).sort((a, b) => Math.abs(a.batch - c.batch) - Math.abs(b.batch - c.batch))[0];
-      vram = p ? p.peak_vram_bytes! * (referenceVram(c.arch, c.imgsz, c.batch, amp) / referenceVram(c.arch, c.imgsz, p.batch, amp)) : referenceVram(c.arch, c.imgsz, c.batch, amp);
-      vramSource = p ? 'measured' : 'reference';
-    }
+    const vramRow = cpu ? undefined : rows.filter((r) => r.arch === c.arch && r.imgsz === c.imgsz && r.amp === amp && r.peak_vram_bytes).sort((a, b) => Math.abs(a.batch - c.batch) - Math.abs(b.batch - c.batch))[0];
+    const vram = cpu ? null : vramRow ? vramRow.peak_vram_bytes! * (referenceVram(c.arch, c.imgsz, c.batch, amp) / referenceVram(c.arch, c.imgsz, vramRow.batch, amp)) : referenceVram(c.arch, c.imgsz, c.batch, amp);
 
     return {
-      device, device_name: here, train_images: trainImages, val_images: val,
-      batches_per_epoch: Math.ceil(trainImages / c.batch), epochs: c.epochs, phases,
-      val_imgs_per_s: r1(valRate), startup_s: startup, est_epoch_s: r2((totalS - startup) / c.epochs),
+      device, device_name: here, train_images: trainImages, val_images: val, batches_per_epoch: Math.ceil(trainImages / c.batch),
+      epochs: c.epochs, phases, val_imgs_per_s: r1(valRate), startup_s: startup, est_epoch_s: r2((totalS - startup) / c.epochs),
       est_total_s: r1(totalS), est_total_s_low: r1(totalS * (1 + spread[0])), est_total_s_high: r1(totalS * (1 + spread[1])),
       source, confidence,
       basis: { source, arch: row.arch, imgsz: row.imgsz, batch: row.batch, amp: row.amp, measured_on: row.measured_on, samples: row.samples, updated: row.updated, exact: !!exact, note },
       val_source: row.val && row.val.samples > 0 ? 'measured' : 'reference',
-      est_peak_vram_bytes: vram === null ? null : Math.round(vram), vram_source: vramSource, close_mosaic: cappedClose,
+      est_peak_vram_bytes: vram === null ? null : Math.round(vram), vram_source: cpu ? null : vramRow ? 'measured' : 'reference', close_mosaic: cappedClose,
     };
   }
 
   probe(req: BenchmarkRequest, now: number, elapsedS: number) {
     const arch = req.arch ?? 'folo-n', imgsz = req.imgsz ?? 320, batch = req.batch ?? 16, amp = req.amp ?? false, budget = req.budget_s ?? 4;
-    checkImgsz(imgsz, badBody);
-    if (batch < 1 || batch > 64) throw badBody('`batch` must be in 1..=64.');
+    checkImgsz(imgsz);
+    checkInt(batch, 1, 64, '`batch` must be in 1..=64.');
     if (budget < 1 || budget > 10) throw badBody('`budget_s` must be in 1..=10.');
     const key = { device: 'gpu:0', measured_on: GPU_NAME, arch, imgsz, batch, amp };
     let t = this.#training.find((r) => sameTrain(r, key));
-    const jitter = 1 + 0.03 * Math.sin(((t?.samples ?? 0) + 1) * 2.1);
-    const trainRate = refTrainRate(arch, imgsz, amp, false) * jitter;
-    const updated = isoSec(now);
+    const jitter = 1 + 0.03 * Math.sin(((t?.samples ?? 0) + 1) * 2.1), trainRate = refTrainRate(arch, imgsz, amp, false) * jitter, updated = isoSec(now);
     if (!t) { t = { ...refTrainRow('gpu:0', arch, imgsz, amp), batch, source: 'measured', samples: 0, probes: 0, note: null, startup_s: null, close_mosaic: null, val: null }; this.#training.unshift(t); }
     const prev = t.mosaic && t.samples > 0 ? t.mosaic : null;
     t.mosaic = { imgs_per_s: r1(prev ? (prev.imgs_per_s * prev.samples + trainRate) / (prev.samples + 1) : trainRate), low: r1(Math.min(prev?.low ?? trainRate, trainRate)), high: r1(Math.max(prev?.high ?? trainRate, trainRate)), samples: (prev?.samples ?? 0) + 1 };
@@ -243,7 +207,6 @@ class MockThroughput {
     const predictions = Math.round(((budget * 0.4) / lat) * 1000);
     inf.latency_ms = r2(((inf.samples > 0 ? inf.latency_ms : lat) * inf.samples + lat * predictions) / (inf.samples + predictions));
     Object.assign(inf, { latency_ms_low: r2(Math.min(inf.latency_ms_low, lat * 0.94)), latency_ms_high: r2(Math.max(inf.latency_ms_high, lat * 1.08)), imgs_per_s: r1(1000 / inf.latency_ms), samples: inf.samples + predictions, updated });
-
     return {
       device: 'gpu:0', device_name: GPU_NAME, train_imgs_per_s: r1(trainRate),
       train_batches: Math.round((budget * 0.6 * 0.7 * trainRate) / batch), latency_ms: r2(lat),
@@ -306,7 +269,7 @@ export class MockServer {
     if (p) p.startedAt = Math.max(now + 1500, p.createdAt + 1500);
   }
 
-  protected async call<T>(fn: () => T, latency?: number): Promise<T> {
+  protected async call<T>(fn: () => T | Promise<T>, latency?: number): Promise<T> {
     if (this.scenario === 'loading') return new Promise<T>(() => {});
     const ms = latency ?? this.latency;
     if (this.latency > 0 && ms > 0) await sleep(ms * (0.7 + 0.6 * Math.random()));
@@ -314,6 +277,16 @@ export class MockServer {
     this.schedule(Date.now());
     return fn();
   }
+
+  protected gated<T>(enabled: boolean, path: string, err: (() => ApiError) | null, fn: () => T | Promise<T>, latency?: number): Promise<T> {
+    return this.call(() => {
+      if (this.scenario === 'no-throughput') throw this.noRoute(path);
+      if (!enabled) throw err ? err() : this.noRoute(path);
+      return fn();
+    }, latency);
+  }
+  protected featureCall = <T>(enabled: boolean, path: string, msg: string, hint: string, fn: () => T | Promise<T>, latency?: number): Promise<T> =>
+    this.gated(enabled, path, () => notImpl(msg, hint), fn, latency);
 
   protected spec = (id: string): MockDatasetSpec => mustFind(this.state.datasets, (d) => d.id === id, 'dataset_not_found', `No dataset with id ${id}.`, 'List datasets with GET /api/datasets.');
   protected findModel = (id: string): Model => mustFind(this.allModels(), (x) => x.id === id, 'model_not_found', `No model with id ${id}.`);
@@ -437,36 +410,23 @@ export class MockServer {
 
   datasetImages(id: string, q: DatasetImagesQuery): Promise<DatasetImages> {
     return this.call(() => {
-      const s = this.spec(id);
-      const idx = indices(s, q.split, q.class);
-      const count = idx ? idx.length : total(s);
-      const offset = Math.max(0, q.offset ?? 0);
-      const limit = Math.max(0, Math.min(500, q.limit ?? 100));
-      const images = [];
-      for (let i = offset; i < Math.min(count, offset + limit); i++) images.push(image(s, idx ? idx[i]! : i));
-      return { total: count, images };
+      const s = this.spec(id), idx = indices(s, q.split, q.class), count = idx ? idx.length : total(s);
+      const offset = Math.max(0, q.offset ?? 0), end = Math.min(count, offset + Math.max(0, Math.min(500, q.limit ?? 100)));
+      return { total: count, images: Array.from({ length: Math.max(0, end - offset) }, (_, k) => image(s, idx ? idx[offset + k]! : offset + k)) };
     }, 90);
   }
 
   datasetIssues(id: string, q: DatasetIssuesQuery): Promise<DatasetIssues> {
     return this.call(() => {
-      const all = issues(this.spec(id));
+      const all = issues(this.spec(id)), counts: IssueCounts = { error: 0, warning: 0, info: 0, by_kind: {} };
+      for (const i of all) { counts[i.severity]++; counts.by_kind[i.kind] = (counts.by_kind[i.kind] ?? 0) + 1; }
       const matching = all.filter((i) => (!q.kind || i.kind === q.kind) && (!q.severity || i.severity === q.severity));
-      const counts: IssueCounts = { error: 0, warning: 0, info: 0, by_kind: {} };
-      for (const i of all) {
-        counts[i.severity]++;
-        counts.by_kind[i.kind] = (counts.by_kind[i.kind] ?? 0) + 1;
-      }
       return { total: matching.length, issues: pageSlice(matching, q.offset, q.limit, 1000), counts };
     }, 120);
   }
 
   imageUrl(datasetId: string, imageId: string, thumb?: number): Promise<string> {
-    return this.#images.get(`${datasetId}/${imageId}/${thumb ?? 0}`, async () => {
-      const s = this.spec(datasetId);
-      const index = imageIndex(imageId);
-      return renderImage(s, image(s, index), index, thumb);
-    });
+    return this.#images.get(`${datasetId}/${imageId}/${thumb ?? 0}`, async () => { const s = this.spec(datasetId), i = imageIndex(imageId); return renderImage(s, image(s, i), i, thumb); });
   }
 
   deleteDataset(id: string, opts: { files?: boolean } = {}): Promise<void> {
@@ -521,7 +481,7 @@ export class MockServer {
         staticModel('m_mini_n', 'fasteners-mini-n', 'folo-n', ['bolt', 'nut'], 4, { map50: 0.912, map50_95: 0.701, precision: 0.884, recall: 0.861, best_f1_conf: 0.402 }, { trained_with: { amp: false, imgsz: 640, epochs: 60 } }),
       );
     }
-    return out.sort((a, b) => b.created.localeCompare(a.created));
+    return out.sort(byCreatedDesc);
   }
 
   models(): Promise<Model[]> { return this.call(() => this.allModels()); }
@@ -592,13 +552,8 @@ export class MockServer {
     }, 180);
   }
 
-  onnxFile(id: string, switches: OnnxSwitches): Promise<File> {
-    return this.call(() => new File([], onnxFileName(this.findModel(id).name, !!switches.half, !!switches.decode), { type: 'application/octet-stream' }), 1200);
-  }
-
-  f16File(id: string): Promise<File> {
-    return this.call(() => new File([], f16FileName(this.findModel(id).name), { type: 'application/octet-stream' }), 1200);
-  }
+  onnxFile(id: string, switches: OnnxSwitches): Promise<File> { return this.call(() => new File([], onnxFileName(this.findModel(id).name, !!switches.half, !!switches.decode), { type: 'application/octet-stream' }), 1200); }
+  f16File(id: string): Promise<File> { return this.call(() => new File([], f16FileName(this.findModel(id).name), { type: 'application/octet-stream' }), 1200); }
 
   exportModel(id: string, format: ExportFormat, switches?: OnnxSwitches): Promise<ExportResult> {
     return this.call(() => {
@@ -615,13 +570,12 @@ export class MockServer {
 
   // ---------- cloud ----------
 
-  #cloudCall = <T>(path: string, fn: () => T, latency?: number): Promise<T> =>
-    this.call(() => { if (!this.state.cloudOn) throw this.noRoute(path); return fn(); }, latency);
+  #cloudCall = <T>(path: string, fn: () => T, latency?: number): Promise<T> => this.gated(this.state.cloudOn, path, null, fn, latency);
 
   protected cloudConnection = (id: string): CloudConnection =>
     mustFind(this.state.connections, (x) => x.id === id, 'connection_not_found', `no cloud connection '${id}'`, 'GET /api/cloud/connections lists them.');
 
-  protected cloudOffersOf = (c: CloudConnection): CloudOffer[] => OFFERS_BY_PROVIDER[c.provider] ?? [REMOTE_OFFER];
+  protected cloudOffersOf = (c: CloudConnection): CloudOffer[] => (Object.hasOwn(OFFERS_BY_PROVIDER, c.provider) ? OFFERS_BY_PROVIDER[c.provider]! : [REMOTE_OFFER]);
 
   #instances(now: number): { instance: CloudInstance; run: RunProfile }[] {
     const out: { instance: CloudInstance; run: RunProfile }[] = [];
@@ -634,6 +588,8 @@ export class MockServer {
 
   cloudProviders(): Promise<CloudProvider[]> { return this.#cloudCall('GET /api/cloud/providers', () => structuredClone(PROVIDERS), 60); }
   cloudConnections(): Promise<CloudConnection[]> { return this.#cloudCall('GET /api/cloud/connections', () => structuredClone(this.state.connections), 80); }
+  checkCloudConnection(id: string): Promise<CloudConnection> { return this.#cloudCall(`POST /api/cloud/connections/${id}/check`, () => { const c = this.cloudConnection(id); c.checked = iso(Date.now()); return structuredClone(c); }, 900); }
+  cloudInstances(): Promise<CloudInstance[]> { return this.#cloudCall('GET /api/cloud/instances', () => this.#instances(Date.now()).map((x) => x.instance), 100); }
 
   connectCloud(body: ConnectCloud): Promise<CloudConnection> {
     return this.#cloudCall('POST /api/cloud/connections', () => {
@@ -670,14 +626,6 @@ export class MockServer {
     }, 1200);
   }
 
-  checkCloudConnection(id: string): Promise<CloudConnection> {
-    return this.#cloudCall(`POST /api/cloud/connections/${id}/check`, () => {
-      const c = this.cloudConnection(id);
-      c.checked = iso(Date.now());
-      return structuredClone(c);
-    }, 900);
-  }
-
   disconnectCloud(id: string): Promise<void> {
     return this.#cloudCall(`DELETE /api/cloud/connections/${id}`, () => {
       const c = this.cloudConnection(id);
@@ -696,10 +644,6 @@ export class MockServer {
       if (c.status === 'error') throw new ApiError(422, 'cloud_auth_failed', c.error ?? `${c.name} rejected the credentials`, 'Check the connection in Settings › Cloud.');
       return { offers: structuredClone(this.cloudOffersOf(c)), fetched: iso(Date.now()) };
     }, 400);
-  }
-
-  cloudInstances(): Promise<CloudInstance[]> {
-    return this.#cloudCall('GET /api/cloud/instances', () => this.#instances(Date.now()).map((x) => x.instance), 100);
   }
 
   terminateCloudInstance(id: string): Promise<CloudInstance> {

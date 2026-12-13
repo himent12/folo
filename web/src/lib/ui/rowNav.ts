@@ -1,6 +1,6 @@
 // Keyboard roving focus for list tables (`use:rowNav`): J/K, arrows, Home/End, Enter, optional X toggle, and session resume.
 import { isTyping } from '$lib/keys';
-import { offAll, on } from './internal';
+import { hasOpenPopover, offAll, on } from './internal';
 import { keyPrefs } from './keyPrefs';
 
 export interface RowNavOptions { toggle?: (row: HTMLElement) => void; }
@@ -69,10 +69,6 @@ export function rowNav(root: HTMLElement, opts: RowNavOptions = {}) {
     remember(row); activate(row, rows); row.focus(); row.scrollIntoView?.({ block: 'nearest' });
   };
   const closestRow = (t: EventTarget | null) => { const row = (t as HTMLElement | null)?.closest<HTMLElement>('[data-row]'); return row && root.contains(row) ? row : null; };
-  const hasOpenPopover = () => {
-    if (document.querySelector('.info-pop.open')) return true;
-    try { return !!document.querySelector('[popover]:not([role="tooltip"]):popover-open'); } catch { return false; }
-  };
 
   const observer = typeof MutationObserver === 'undefined' ? null : new MutationObserver((records) => { if (records.some((r) => hasRowNode(r.addedNodes) || hasRowNode(r.removedNodes))) settle(); });
   observer?.observe(root, { childList: true, subtree: true });
@@ -83,7 +79,7 @@ export function rowNav(root: HTMLElement, opts: RowNavOptions = {}) {
       if (!row || row !== e.target) return;
       const key = e.key.length === 1 ? e.key.toLowerCase() : e.key;
       if (LETTERS.has(key) && !keyPrefs.singleKeys) return;
-      const move = MOVES[key];
+      const move = Object.hasOwn(MOVES, key) ? MOVES[key] : undefined;
       if (move !== undefined) (e.preventDefault(), focusRow(stepVisibleRow(root, row, move)));
       else if (e.key === 'Enter') (e.preventDefault(), row.click());
       else if (key === 'x' && options.toggle) (e.preventDefault(), options.toggle(row));
@@ -92,7 +88,7 @@ export function rowNav(root: HTMLElement, opts: RowNavOptions = {}) {
     on<MouseEvent>(root, 'click', (e) => { const row = closestRow(e.target); if (row) remember(row); }),
     on<KeyboardEvent>(window, 'keydown', (e) => {
       if (e.defaultPrevented || e.metaKey || e.ctrlKey || e.altKey || isTyping(e)) return;
-      if (!keyPrefs.singleKeys || document.querySelector('dialog[open], [role="menu"], .g-chord') || hasOpenPopover()) return;
+      if (!keyPrefs.singleKeys || document.querySelector('dialog[open], [role="menu"], .g-chord') || hasOpenPopover(true)) return;
       const k = e.key.toLowerCase();
       if (k !== 'j' && k !== 'k') return;
       const active = document.activeElement;

@@ -1,9 +1,5 @@
 // Control flow: `Show`, `For`, `Index`, `Switch`/`Match`, `Key`, `Dynamic`, and `Portal`.
-
-import {
-  computed, deferFlushError, dispose, disposeSafe, getOwner, isReader, memo, onCleanup, ownedRoot, owning,
-  reader, renderEffect, signal, swapOwner, untrack, type Owner, type ReadSignal, type Reader, type Signal,
-} from './core';
+import { computed, deferFlushError, dispose, disposeSafe, getOwner, isReader, memo, onCleanup, ownedRoot, owning, reader, renderEffect, signal, swapOwner, untrack, type Owner, type ReadSignal, type Reader, type Signal } from './core';
 import { ref, spread, type Ref } from './attrs';
 import { createComponent, splitProps } from './component';
 import { clearLeaves, insert, type PortalMarker } from './dom';
@@ -12,25 +8,18 @@ import { enterBranch, exitBranch, leaveBranch, type BranchTransitions } from './
 type Falsy = false | 0 | '' | null | undefined;
 interface RowBase { root: Owner; value: JSX.Element; t: BranchTransitions }
 interface FallbackSlot { root: Owner; value: JSX.Element }
-
 const EMPTY_KEYS: readonly unknown[] = [];
 const sameKey = (a: unknown, b: unknown) => a === b || (a !== a && b !== b);
 const settle = (v: JSX.Element): JSX.Element => (typeof v === 'function' && !isReader(v) ? memo(v as () => JSX.Element) : v);
-
 function resolveChild<A>(ch: unknown, arg?: A): JSX.Element {
   if (typeof ch !== 'function' || isReader(ch)) return ch as JSX.Element;
   return arguments.length > 1 ? (ch as (a: A) => JSX.Element)(arg as A) : (ch as () => JSX.Element)();
 }
-
 const disposeRoots = (rows: readonly { root: Owner }[], from: number, to: number) => { for (let i = from; i < to; i++) disposeSafe(rows[i]!.root); };
 const setItemSignal = <T>(sig: Signal<T>, item: T) => sig.set(typeof item === 'function' ? ((() => item) as unknown as T) : item);
-
 function mountList(mapped: ReadSignal<JSX.Element[]>): JSX.Element {
-  owning(mapped);
-  try { mapped.peek(); } catch { /* thrown again where the list is read */ }
-  return reader(() => mapped.get());
+  owning(mapped); try { mapped.peek(); } catch { /* thrown again where the list is read */ } return reader(() => mapped.get());
 }
-
 function branchMemo<S>(select: () => S, render: (s: S) => JSX.Element): Reader<JSX.Element> {
   let ran = false, prevT: BranchTransitions = null, prevV: JSX.Element = undefined;
   return memo(() => {
@@ -43,7 +32,6 @@ function branchMemo<S>(select: () => S, render: (s: S) => JSX.Element): Reader<J
     return settle(v);
   });
 }
-
 function initRow<A, B>(ran: boolean, fn: (a: A, b: B) => JSX.Element, a: A, b: B, row: RowBase): void {
   const prevOwner = swapOwner(row.root);
   try {
@@ -54,7 +42,6 @@ function initRow<A, B>(ran: boolean, fn: (a: A, b: B) => JSX.Element, a: A, b: B
   } catch (e) { disposeSafe(row.root); throw e; }
   finally { swapOwner(prevOwner); }
 }
-
 function createFallback(parent: Owner | null, props: { fallback?: JSX.Element }, getRan: () => boolean): FallbackSlot {
   const root = ownedRoot(parent), prevOwner = swapOwner(root);
   try {
@@ -64,30 +51,15 @@ function createFallback(parent: Owner | null, props: { fallback?: JSX.Element },
   } catch (e) { disposeSafe(root); throw e; }
   finally { swapOwner(prevOwner); }
 }
-
 function dropTracker() {
   let err: unknown, has = false;
-  return {
-    note(e: unknown) { if (!has) { has = true; err = e; } },
-    flush() { if (has) deferFlushError(err); },
-  };
+  return { note(e: unknown) { if (!has) { has = true; err = e; } }, flush() { if (has) deferFlushError(err); } };
 }
-
 const dropRow = (row: RowBase) => { if (row.t !== null) leaveBranch(row.t, row.value); dispose(row.root); };
-const dropRows = (rows: readonly RowBase[], from: number, to: number, note: (e: unknown) => void) => {
-  for (let i = from; i < to; i++) try { dropRow(rows[i]!); } catch (e) { note(e); }
-};
-const rowValues = (rows: readonly RowBase[], n = rows.length): JSX.Element[] => {
-  const next = new Array<JSX.Element>(n);
-  for (let i = 0; i < n; i++) next[i] = rows[i]!.value;
-  return next;
-};
+const dropRows = (rows: readonly RowBase[], from: number, to: number, note: (e: unknown) => void) => { for (let i = from; i < to; i++) try { dropRow(rows[i]!); } catch (e) { note(e); } };
+const rowValues = (rows: readonly RowBase[], n = rows.length): JSX.Element[] => { const next = new Array<JSX.Element>(n); for (let i = 0; i < n; i++) next[i] = rows[i]!.value; return next; };
 
-export interface ShowProps<T> {
-  when: T | Falsy; keyed?: boolean; fallback?: JSX.Element;
-  children: JSX.Element | ((value: () => NonNullable<Exclude<T, Falsy>>) => JSX.Element);
-}
-
+export interface ShowProps<T> { when: T | Falsy; keyed?: boolean; fallback?: JSX.Element; children: JSX.Element | ((value: () => NonNullable<Exclude<T, Falsy>>) => JSX.Element) }
 /** `{#if when}children{:else}fallback{/if}`. */
 export function Show<T>(props: ShowProps<T>): JSX.Element {
   const keyed = props.keyed, value = computed(() => props.when);
@@ -95,13 +67,8 @@ export function Show<T>(props: ShowProps<T>): JSX.Element {
   return branchMemo(() => cond.get(), (c) => (!c ? props.fallback : untrack(() => resolveChild(props.children, keyed ? () => c : () => value.get()))));
 }
 
-export interface ForProps<T> {
-  each: readonly T[] | null | undefined | false; key?: (item: T, index: number) => unknown;
-  fallback?: JSX.Element; children: (item: () => T, index: () => number) => JSX.Element;
-}
-
+export interface ForProps<T> { each: readonly T[] | null | undefined | false; key?: (item: T, index: number) => unknown; fallback?: JSX.Element; children: (item: () => T, index: () => number) => JSX.Element }
 interface Row<T> extends RowBase { key: unknown; item: T; sig: Signal<T> | null; idx: Signal<number> | null }
-
 function matchesRange<T>(rows: readonly Row<T>[], keys: readonly unknown[], rowFrom: number, rowTo: number, keyFrom: number, ex1: unknown, ex2: unknown): boolean {
   for (let i = rowFrom, j = keyFrom; i <= rowTo; i++, j++) {
     const k = rows[i]!.key;
@@ -114,7 +81,6 @@ function matchesRange<T>(rows: readonly Row<T>[], keys: readonly unknown[], rowF
 export function For<T>(props: ForProps<T>): JSX.Element {
   const parent = getOwner(), keyFn = props.key, fn = props.children, withIndex = fn.length > 1;
   let rows: Row<T>[] = [], fallback: FallbackSlot | null = null, out: JSX.Element[] = [], outDirty = false, ran = false;
-
   const make = (item: T, i: number, key: unknown): Row<T> => {
     const sig = keyFn ? signal(item) : null, idx = withIndex ? signal(i) : null;
     const row: Row<T> = { key, item, sig, idx, root: ownedRoot(parent), value: undefined, t: null };
@@ -125,7 +91,6 @@ export function For<T>(props: ForProps<T>): JSX.Element {
     if (row.item !== item) { row.item = item; if (row.sig !== null) setItemSignal(row.sig, item); }
     row.idx?.set(i);
   };
-
   return mountList(computed(() => {
     const list = props.each || [], n = list.length;
     let keys: readonly unknown[] = EMPTY_KEYS;
@@ -136,30 +101,23 @@ export function For<T>(props: ForProps<T>): JSX.Element {
         ran = true;
         if (nextOut !== undefined) { out = nextOut; outDirty = false; }
         else if (outDirty) { out = n === 0 ? (fallback !== null ? [fallback.value] : []) : rowValues(rows, n); outDirty = false; }
-        drops.flush();
-        return out;
+        drops.flush(); return out;
       };
       if (n === 0) {
         if (rows.length > 0) { dropRows(rows, 0, rows.length, drops.note); rows = []; outDirty = true; }
         if (fallback === null && 'fallback' in props) { fallback = createFallback(parent, props, () => ran); outDirty = true; }
         return done();
       }
-      if (fallback !== null) {
-        const prevFallback = fallback; fallback = null; outDirty = true;
-        try { dispose(prevFallback.root); } catch (e) { drops.note(e); }
-      }
+      if (fallback !== null) { const pf = fallback; fallback = null; outDirty = true; try { dispose(pf.root); } catch (e) { drops.note(e); } }
       const prevLen = rows.length;
       if (prevLen === 0) {
         outDirty = true;
-        const next = new Array<Row<T>>(n), nextOut = new Array<JSX.Element>(n);
-        let built = 0;
+        const next = new Array<Row<T>>(n), nextOut = new Array<JSX.Element>(n); let built = 0;
         try { for (let j = 0; j < n; j++) { const r = make(list[j]!, j, keys[j]); next[j] = r; nextOut[j] = r.value; built = j + 1; } }
         catch (e) { disposeRoots(next, 0, built); throw e; }
-        rows = next;
-        return done(nextOut);
+        rows = next; return done(nextOut);
       }
-      let start = 0;
-      const min = Math.min(prevLen, n);
+      let start = 0; const min = Math.min(prevLen, n);
       while (start < min && sameKey(rows[start]!.key, keys[start])) { update(rows[start]!, list[start]!, start); start++; }
       if (start === n && n === prevLen) return done();
       if (start === prevLen) {
@@ -192,38 +150,24 @@ export function For<T>(props: ForProps<T>): JSX.Element {
         if (sameKey(rows[start]!.key, keys[start])) place(start, start);
         else {
           try { dropRow(rows[start]!); } catch (e) { drops.note(e); }
-          try { next[start] = make(list[start]!, start, keys[start]); }
-          catch (e) { rows.splice(start, 1); outDirty = true; throw e; }
+          try { next[start] = make(list[start]!, start, keys[start]); } catch (e) { rows.splice(start, 1); outDirty = true; throw e; }
         }
       } else if (end === newEnd && sameKey(rows[start]!.key, keys[newEnd]) && sameKey(rows[end]!.key, keys[start]) && matchesRange(rows, keys, start + 1, end - 1, start + 1, rows[start]!.key, rows[end]!.key)) {
-        place(newEnd, start); place(start, end);
-        for (let i = start + 1; i < end; i++) place(i, i);
+        place(newEnd, start); place(start, end); for (let i = start + 1; i < end; i++) place(i, i);
       } else if (end === newEnd && sameKey(rows[end]!.key, keys[start]) && matchesRange(rows, keys, start, end - 1, start + 1, keys[start], keys[start])) {
-        place(start, end);
-        for (let i = start; i < end; i++) place(i + 1, i);
+        place(start, end); for (let i = start; i < end; i++) place(i + 1, i);
       } else if (end === newEnd && sameKey(rows[start]!.key, keys[newEnd]) && matchesRange(rows, keys, start + 1, end, start, keys[newEnd], keys[newEnd])) {
-        for (let i = start; i < end; i++) place(i, i + 1);
-        place(newEnd, start);
+        for (let i = start; i < end; i++) place(i, i + 1); place(newEnd, start);
       } else {
         const first = new Map<unknown, number>(), chain = new Int32Array(newEnd - start + 1);
-        for (let j = newEnd; j >= start; j--) {
-          const k = keys[j], at = first.get(k);
-          chain[j - start] = at === undefined ? -1 : at;
-          first.set(k, j);
-        }
+        for (let j = newEnd; j >= start; j--) { const k = keys[j], at = first.get(k); chain[j - start] = at === undefined ? -1 : at; first.set(k, j); }
         try {
           for (let i = start; i <= end; i++) {
             const row = rows[i]!, j = first.get(row.key);
-            if (j !== undefined) {
-              next[j] = row;
-              const c = chain[j - start]!;
-              if (c === -1) first.delete(row.key); else first.set(row.key, c);
-            } else { rows[i] = undefined!; try { dropRow(row); } catch (e) { drops.note(e); } }
+            if (j !== undefined) { next[j] = row; const c = chain[j - start]!; if (c === -1) first.delete(row.key); else first.set(row.key, c); }
+            else { rows[i] = undefined!; try { dropRow(row); } catch (e) { drops.note(e); } }
           }
-          for (let j = start; j <= newEnd; j++) {
-            const row = next[j];
-            if (row !== undefined) update(row, list[j]!, j); else next[j] = make(list[j]!, j, keys[j]);
-          }
+          for (let j = start; j <= newEnd; j++) { const row = next[j]; if (row !== undefined) update(row, list[j]!, j); else next[j] = make(list[j]!, j, keys[j]); }
         } catch (e) {
           const kept = new Set(rows);
           for (let j = start; j <= newEnd; j++) { const r = next[j]; if (r !== undefined && !kept.has(r)) disposeSafe(r.root); }
@@ -236,18 +180,13 @@ export function For<T>(props: ForProps<T>): JSX.Element {
   }));
 }
 
-export interface IndexProps<T> {
-  each: readonly T[] | null | undefined | false; fallback?: JSX.Element;
-  children: (item: () => T, index: number) => JSX.Element;
-}
-
+export interface IndexProps<T> { each: readonly T[] | null | undefined | false; fallback?: JSX.Element; children: (item: () => T, index: number) => JSX.Element }
 /** Positional list (port of an unkeyed `{#each}`). */
 export function Index<T>(props: IndexProps<T>): JSX.Element {
   const parent = getOwner(), fn = props.children, rows: (RowBase & { sig: Signal<T> })[] = [];
   let fallback: FallbackSlot | null = null, out: JSX.Element[] = [], outDirty = false, ran = false;
   return mountList(computed(() => {
-    const list = props.each || [], n = list.length;
-    const items = n > 0 ? new Array<T>(n) : (EMPTY_KEYS as unknown as T[]);
+    const list = props.each || [], n = list.length, items = n > 0 ? new Array<T>(n) : (EMPTY_KEYS as unknown as T[]);
     for (let i = 0; i < n; i++) items[i] = list[i]!;
     return untrack(() => {
       const drops = dropTracker(), prevLen = rows.length, common = Math.min(n, prevLen);
@@ -257,31 +196,22 @@ export function Index<T>(props: IndexProps<T>): JSX.Element {
         try {
           for (let i = prevLen; i < n; i++) {
             const sig = signal<T>(items[i]!), row: RowBase & { sig: Signal<T> } = { sig, root: ownedRoot(parent), value: undefined, t: null };
-            initRow(ran, fn, () => sig.get(), i, row);
-            rows.push(row);
+            initRow(ran, fn, () => sig.get(), i, row); rows.push(row);
           }
         } catch (e) { disposeRoots(rows, prevLen, rows.length); rows.length = prevLen; throw e; }
       } else if (n < prevLen) { outDirty = true; dropRows(rows, n, prevLen, drops.note); rows.length = n; }
       if (n === 0 && fallback === null && 'fallback' in props) { fallback = createFallback(parent, props, () => ran); outDirty = true; }
-      else if (n > 0 && fallback !== null) {
-        outDirty = true; const prevFallback = fallback; fallback = null;
-        try { dispose(prevFallback.root); } catch (e) { drops.note(e); }
-      }
+      else if (n > 0 && fallback !== null) { outDirty = true; const pf = fallback; fallback = null; try { dispose(pf.root); } catch (e) { drops.note(e); } }
       ran = true;
       if (outDirty) { out = n === 0 ? (fallback !== null ? [fallback.value] : []) : rowValues(rows, n); outDirty = false; }
-      drops.flush();
-      return out;
+      drops.flush(); return out;
     });
   }));
 }
 
 const MATCH = Symbol('fw.match');
 interface MatchProps<T> { when: T | Falsy; children: JSX.Element | ((value: () => NonNullable<Exclude<T, Falsy>>) => JSX.Element) }
-
-/** One case of a `Switch`. */
 export function Match<T>(props: MatchProps<T>): JSX.Element { return { [MATCH]: props } as unknown as JSX.Element; }
-
-/** First matching `Match`, else `fallback`. */
 export function Switch(props: { fallback?: JSX.Element; children: JSX.Element }): JSX.Element {
   const cases: MatchProps<unknown>[] = [];
   const gather = (v: unknown): void => {
@@ -293,23 +223,15 @@ export function Switch(props: { fallback?: JSX.Element; children: JSX.Element })
   const which = computed(() => { for (let i = 0; i < cases.length; i++) if (cases[i]!.when) return i; return -1; });
   return branchMemo(() => which.get(), (i) => (i < 0 ? props.fallback : untrack(() => resolveChild(cases[i]!.children, () => cases[i]!.when))));
 }
-
-/** Re-creates its content whenever `when` changes (port of `{#key when}`). */
 export function Key<T>(props: { when: T; children: JSX.Element }): JSX.Element {
   const key = computed(() => props.when);
   return branchMemo(() => key.get(), () => untrack(() => resolveChild(props.children)));
 }
 
-const SVG_TAGS = new Set(
-  'svg g path circle rect line polyline polygon ellipse text tspan defs use symbol clipPath mask pattern linearGradient radialGradient stop marker foreignObject'.split(' '),
-);
-
+const SVG_TAGS = new Set('svg g path circle rect line polyline polygon ellipse text tspan defs use symbol clipPath mask pattern linearGradient radialGradient stop marker foreignObject'.split(' '));
 type DynamicProps<P> = { component: ((props: P) => JSX.Element) | string | null | undefined | false; $$scope?: string } & Record<string, unknown>;
-
-/** Component or element chosen at runtime (port of `<svelte:element>` / `<svelte:component>`). */
 export function Dynamic<P>(props: DynamicProps<P>): JSX.Element {
-  const [local, others] = splitProps(props, ['component', '$$scope']);
-  const c = computed(() => local.component);
+  const [local, others] = splitProps(props, ['component', '$$scope']), c = computed(() => local.component);
   return memo(() => {
     const comp = c.get();
     if (!comp) return undefined;
@@ -318,43 +240,29 @@ export function Dynamic<P>(props: DynamicProps<P>): JSX.Element {
       const el = SVG_TAGS.has(comp) ? document.createElementNS('http://www.w3.org/2000/svg', comp) : document.createElement(comp);
       const [kids, attrs] = splitProps(others as Record<string, unknown>, ['children', 'ref']);
       spread(el, attrs, local.$$scope);
-      const r = kids.ref;
-      if (r != null) ref(el, r as Ref<Element>);
+      const elRef = kids.ref;
+      if (elRef != null) ref(el, elRef as Ref<Element>);
       insert(el, () => kids.children);
       return el;
     });
   });
 }
 
-/** Renders its children into `mount` (default `document.body`) between owned comment anchors. */
 export function Portal(props: { mount?: Node; children: JSX.Element }): JSX.Element {
   const target = computed(() => props.mount ?? document.body);
   renderEffect(() => {
-    const mount = target.get();
-    const start = mount.appendChild(document.createComment(''));
-    const end = mount.appendChild(document.createComment('')) as Comment & PortalMarker;
-    const owned = new Set<Node>();
-    end.$$owned = owned;
+    const mount = target.get(), start = mount.appendChild(document.createComment('')), end = mount.appendChild(document.createComment('')) as Comment & PortalMarker;
+    const owned = new Set<Node>(); end.$$owned = owned;
     let cleaned = false;
     const cleanup = () => {
       if (cleaned) return;
       cleaned = true;
       const parent = start.parentNode;
       if (parent !== null && end.parentNode === parent && (start.compareDocumentPosition(end) & Node.DOCUMENT_POSITION_FOLLOWING) !== 0) {
-        for (let n = start.nextSibling; n !== null && n !== end; ) {
-          const next: ChildNode | null = n.nextSibling;
-          clearLeaves(n);
-          parent.removeChild(n);
-          owned.delete(n);
-          n = next;
-        }
+        for (let n = start.nextSibling; n !== null && n !== end; ) { const next: ChildNode | null = n.nextSibling; clearLeaves(n); parent.removeChild(n); owned.delete(n); n = next; }
       }
       for (const n of owned) { clearLeaves(n); n.parentNode?.removeChild(n); }
-      owned.clear();
-      end.$$owned = undefined;
-      end.$$dead = true;
-      start.remove();
-      end.remove();
+      owned.clear(); end.$$owned = undefined; end.$$dead = true; start.remove(); end.remove();
     };
     onCleanup(cleanup);
     const child = ownedRoot(getOwner()), prev = swapOwner(child);
@@ -364,5 +272,4 @@ export function Portal(props: { mount?: Node; children: JSX.Element }): JSX.Elem
   });
   return undefined;
 }
-
 export type { Reader };

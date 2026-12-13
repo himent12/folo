@@ -38,12 +38,9 @@ export class LiveBench extends LiveBase {
       this.#bench.set(undefined);
       this.#entries.set([]);
       this.#loops.set([]);
-      this.error = error;
       this.#resyncError.set(undefined);
-      this.loading = loading;
       this.#listed.set(false);
-      this.lost = null;
-      this.connection = 'idle';
+      this.resetCommon(loading, error);
     });
   }
 
@@ -87,16 +84,7 @@ export class LiveBench extends LiveBase {
           } finally { this.#inflight.delete(flight); }
         };
 
-        const sync = (attempt = 0) => {
-          if (sess.closed) return;
-          sess.clearSync();
-          load().catch((e) => {
-            if (sess.closed || sess.gone(e)) return;
-            if (!this.listed) { this.error = e; this.loading = false; }
-            else this.#resyncError.set(e);
-            sess.retryBackoff(attempt, () => sync(attempt + 1));
-          });
-        };
+        const sync = sess.syncWith(load, (e) => { if (!this.listed) { this.error = e; this.loading = false; } else this.#resyncError.set(e); });
         const soon = () => { if (resync === undefined && !sess.closed) resync = setTimeout(() => { resync = undefined; if (!sess.closed) sync(); }, RESYNC_MS); };
         const alive = () => { sess.touch(); this.#resyncError.set(undefined); };
         const change = <T extends { id: string }>(kind: 'entries' | 'loops', item: T | null, itemId: string) => {

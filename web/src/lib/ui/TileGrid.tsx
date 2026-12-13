@@ -118,7 +118,7 @@ export default function TileGrid(props: TileGridProps) {
   function onkeydown(e: KeyboardEvent) {
     const c = cols.peek(), page = Math.max(1, Math.floor((window.innerHeight - 160) / rowH.peek())) * c;
     const delta: Record<string, number> = { ArrowRight: 1, ArrowLeft: -1, ArrowDown: c, ArrowUp: -c, PageDown: page, PageUp: -page };
-    if (e.key in delta) (e.preventDefault(), void moveTo(focusIdx.peek() + delta[e.key]!));
+    if (Object.hasOwn(delta, e.key)) (e.preventDefault(), void moveTo(focusIdx.peek() + delta[e.key]!));
     else if (e.key === 'Home' || e.key === 'End') (e.preventDefault(), void moveTo(e.key === 'Home' ? 0 : props.total - 1));
     else if (e.key === 'Enter' || e.key === ' ') (e.preventDefault(), props.onopen(focusIdx.peek()));
   }

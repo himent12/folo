@@ -1,18 +1,10 @@
 // Delegated and direct DOM events (Svelte 5 propagation semantics).
-
 import { onCleanup, runWithOwner } from './core';
+import { DELEGATED } from './names';
+export { DELEGATED };
 
-/** Event types handled by delegation (Svelte's list). */
-export const DELEGATED = new Set(
-  'beforeinput click change dblclick contextmenu focusin focusout input keydown keyup mousedown mousemove mouseout mouseover mouseup pointerdown pointermove pointerout pointerover pointerup touchend touchmove touchstart'.split(' '),
-);
-
-const PASSIVE = new Set(['touchstart', 'touchmove']);
-const registered = new Set<string>();
-const roots = new Map<EventTarget, Map<string, number>>();
-const rootEntries = new Map<EventTarget, { refs: number; types: Set<string> }>();
-const handled = new WeakMap<Event, EventTarget>();
-
+const PASSIVE = new Set(['touchstart', 'touchmove']), registered = new Set<string>();
+const roots = new Map<EventTarget, Map<string, number>>(), rootEntries = new Map<EventTarget, { refs: number; types: Set<string> }>(), handled = new WeakMap<Event, EventTarget>();
 type Handler = (this: Element, e: Event) => unknown;
 type Delegating = Element & Record<string, Handler | undefined>;
 
@@ -23,19 +15,15 @@ function listen(node: EventTarget, type: string): void {
   if (n === undefined) { node.addEventListener(type, propagate, { passive: PASSIVE.has(type) }); counts.set(type, 1); }
   else counts.set(type, n + 1);
 }
-
 function unlisten(node: EventTarget, type: string): void {
   const counts = roots.get(node), n = counts?.get(type);
   if (counts === undefined || n === undefined) return;
   if (n <= 1) { node.removeEventListener(type, propagate); counts.delete(type); if (counts.size === 0) roots.delete(node); }
   else counts.set(type, n - 1);
 }
-
 function addRootType(root: EventTarget, types: Set<string>, type: string): void {
   if (types.has(type)) return;
-  types.add(type);
-  listen(root, type);
-  listen(document, type);
+  types.add(type); listen(root, type); listen(document, type);
 }
 
 /** Internal: makes `root` handle delegated events; returns an idempotent undo. */
@@ -49,8 +37,7 @@ export function delegateRoot(root: EventTarget): () => void {
     undone = true;
     if (--entry.refs === 0) {
       for (const t of entry.types) { unlisten(root, t); unlisten(document, t); }
-      entry.types.clear();
-      rootEntries.delete(root);
+      entry.types.clear(); rootEntries.delete(root);
     }
   };
 }
@@ -78,8 +65,7 @@ function propagate(this: EventTarget, event: Event): void {
   if (handledAt !== undefined && handledAt !== handlerElement) {
     const atIdx = path.indexOf(handledAt);
     if (atIdx !== -1 && (handlerElement === document || handlerElement === (window as EventTarget))) {
-      if (hasHigherDelegatedTarget(path, handlerElement, type)) handled.set(event, handlerElement);
-      else handled.delete(event);
+      if (hasHigherDelegatedTarget(path, handlerElement, type)) handled.set(event, handlerElement); else handled.delete(event);
       return;
     }
     const handlerIdx = path.indexOf(handlerElement);
@@ -121,9 +107,7 @@ export function setDelegated(el: Element, type: string, handler: unknown): void 
 }
 
 /** Adds an event listener removed with the current owner (defers pointer/touch/wheel on Elements by a microtask). */
-export function on<E extends Event = Event>(
-  target: EventTarget, type: string, handler: (this: EventTarget, e: E) => unknown, options?: AddEventListenerOptions | boolean,
-): () => void {
+export function on<E extends Event = Event>(target: EventTarget, type: string, handler: (this: EventTarget, e: E) => unknown, options?: AddEventListenerOptions | boolean): () => void {
   let removed = false;
   const fn = function (this: EventTarget, e: Event) { return runWithOwner(null, () => handler.call(this, e as E)); };
   const add = () => { if (!removed) target.addEventListener(type, fn, options); };
@@ -133,17 +117,12 @@ export function on<E extends Event = Event>(
   onCleanup(off);
   return off;
 }
-
 /** A window listener for the current component's life (port of `<svelte:window on...>`). */
-export function onWindow<K extends keyof WindowEventMap>(type: K, handler: (e: WindowEventMap[K]) => unknown, options?: AddEventListenerOptions | boolean): () => void {
-  return on(window, type, handler as (e: Event) => unknown, options);
-}
-
+export const onWindow = <K extends keyof WindowEventMap>(type: K, handler: (e: WindowEventMap[K]) => unknown, options?: AddEventListenerOptions | boolean) =>
+  on(window, type, handler as (e: Event) => unknown, options);
 /** A document listener for the current component's life (port of `<svelte:document on...>`). */
-export function onDocument<K extends keyof DocumentEventMap>(type: K, handler: (e: DocumentEventMap[K]) => unknown, options?: AddEventListenerOptions | boolean): () => void {
-  return on(document, type, handler as (e: Event) => unknown, options);
-}
-
+export const onDocument = <K extends keyof DocumentEventMap>(type: K, handler: (e: DocumentEventMap[K]) => unknown, options?: AddEventListenerOptions | boolean) =>
+  on(document, type, handler as (e: Event) => unknown, options);
 /** Internal: attaches an element `on<type>` attribute (delegated or direct). */
 export function setEvent(el: Element, type: string, handler: unknown, capture?: boolean): void {
   if (!capture && DELEGATED.has(type)) return setDelegated(el, type, handler);

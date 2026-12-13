@@ -55,7 +55,7 @@ export function parseAndCheckPredictions(text: string, ctx: PredictionContext): 
 }
 
 export function checkPredictions(records: readonly unknown[], ctx: PredictionContext, o: { part?: boolean; seen?: Set<string> } = {}): PredictionCheck {
-  const name = (id: string) => ctx.names?.[id] ?? id, fail = (error: string): PredictionCheck => ({ ok: false, error });
+  const name = (id: string) => (ctx.names && Object.hasOwn(ctx.names, id) ? ctx.names[id]! : id), fail = (error: string): PredictionCheck => ({ ok: false, error });
   const at = (i: number, msg: string) => fail(`Record ${i + 1}: ${msg}`);
   if (!records.length && !o.part) return fail('The file has no records.');
   const known = ctx.imageIds ? new Set(ctx.imageIds) : null, planned = new Map(ctx.plan.conditions.map((c) => [c.condition, c.severities]));

@@ -49,10 +49,7 @@ export class LiveLabelJob extends LiveBase {
       this.#job.set(undefined);
       this.#setImages([]);
       this.logsLog.replace([]);
-      this.error = error;
-      this.loading = loading;
-      this.lost = null;
-      this.connection = 'idle';
+      this.resetCommon(loading, error);
       this.#version.set((v) => v + 1);
     });
   }
@@ -110,11 +107,7 @@ export class LiveLabelJob extends LiveBase {
           } finally { this.#inflight.delete(flight); }
         };
 
-        const sync = (attempt = 0) => {
-          if (sess.closed) return;
-          sess.clearSync();
-          load().catch((e) => { if (!sess.closed && !sess.gone(e)) sess.retryBackoff(attempt, () => sync(attempt + 1)); });
-        };
+        const sync = sess.syncWith(load);
 
         const image = (imgId: string, img: LabelImage | null) => {
           if (sess.closed) return;

@@ -1,7 +1,7 @@
 // Bounded, one-shot canonical `folo2-*` architecture hydration for `HttpApi` list and detail endpoints.
 import type { Arch, CliCommand, Model, Run } from './types';
 import { ApiError } from './client';
-import { abortError, raceAbort } from './share';
+import { abortError, raceAbort, runPool } from './share';
 import { archFromCli, isFolo2Arch, supportsFolo2 } from '$lib/arch';
 
 const MAX_ARCH_HYDRATE = 24;
@@ -119,9 +119,7 @@ export class ArchHydrator {
     if (this.#folo2Supported === false || !items.length) return;
     if (signal?.aborted) throw abortError();
     const slice = items.slice(0, MAX_ARCH_HYDRATE);
-    let idx = 0;
-    const work = Promise.all(Array.from({ length: Math.min(ARCH_HYDRATE_CONCURRENCY, slice.length) }, async () => { while (idx < slice.length && !signal?.aborted) await task(slice[idx++]!); }));
-    await awaitHydration(work, ARCH_HYDRATE_DEADLINE_MS, signal);
+    await awaitHydration(runPool(slice, ARCH_HYDRATE_CONCURRENCY, task, () => !!signal?.aborted), ARCH_HYDRATE_DEADLINE_MS, signal);
   }
 
   async hydrateModels(list: Model[], signal?: AbortSignal): Promise<Model[]> {

@@ -44,7 +44,7 @@ export function parse(hash: string): Route {
   return { name: 'not-found', params: {}, query, path };
 }
 
-export const section = (name: RouteName): string => SECTION[name] ?? name;
+export const section = (name: RouteName): string => (Object.hasOwn(SECTION, name) ? SECTION[name]! : name);
 
 const PAGE_KEYS = new Set(['mock', 'scenario']);
 export function hashUrl(loc: { pathname: string; search: string; hash: string }, base = '/'): string | null {

@@ -156,7 +156,7 @@ const ENTITIES: Record<string, string> = {
 export function decodeEntities(s: string): string {
   if (!s.includes('&')) return s;
   return s.replace(/&(#x[0-9a-fA-F]+|#[0-9]+|[A-Za-z][A-Za-z0-9]*);/g, (m, e: string) => {
-    if (e[0] !== '#') return ENTITIES[e] ?? m;
+    if (e[0] !== '#') return Object.hasOwn(ENTITIES, e) ? ENTITIES[e]! : m;
     const code = e[1] === 'x' || e[1] === 'X' ? parseInt(e.slice(2), 16) : parseInt(e.slice(1), 10);
     return Number.isFinite(code) ? String.fromCodePoint(code) : m;
   });

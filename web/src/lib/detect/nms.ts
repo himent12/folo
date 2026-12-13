@@ -1,13 +1,9 @@
 // Client-side post-processing for Playground: class-aware greedy NMS & per-class confidence filtering mirroring `folo-vision`.
+import { iou } from '../bench/match';
+
+export { iou };
 export interface NmsBox { class: number; score: number; x1: number; y1: number; x2: number; y2: number }
 export interface FilterOptions { conf: number; iou: number; maxDet: number; perClassConf?: Readonly<Record<number, number>> | null; confInclusive?: boolean }
-
-export function iou(a: NmsBox, b: NmsBox): number {
-  const iw = Math.min(a.x2, b.x2) - Math.max(a.x1, b.x1), ih = Math.min(a.y2, b.y2) - Math.max(a.y1, b.y1);
-  if (iw <= 0 || ih <= 0) return 0;
-  const inter = iw * ih, union = (a.x2 - a.x1) * (a.y2 - a.y1) + (b.x2 - b.x1) * (b.y2 - b.y1) - inter;
-  return union > 0 ? inter / union : 0;
-}
 
 export function nms<T extends NmsBox>(boxes: readonly T[], iouThreshold: number, maxDet = Infinity): T[] {
   const kept: T[] = [], byClass = new Map<number, T[]>();

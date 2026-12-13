@@ -3,19 +3,9 @@ import type { RunStatus } from '$lib/api/types';
 import type { IconType } from '$lib/ui/types';
 
 export interface Item {
-  id: string;
-  group: string;
-  label: string;
-  hint?: string | (string | { ident: string })[];
-  describes?: boolean;
-  keys?: string;
-  icon: IconType;
-  match?: string[];
-  entityId?: string;
-  scoped?: boolean;
-  origin?: string;
-  status?: RunStatus;
-  run: () => void;
+  id: string; group: string; label: string; hint?: string | (string | { ident: string })[];
+  describes?: boolean; keys?: string; icon: IconType; match?: string[]; entityId?: string;
+  scoped?: boolean; origin?: string; status?: RunStatus; run: () => void;
 }
 export interface PaletteGroup { group: string; items: { item: Item; n: number }[] }
 export interface WordToken { at: number; w: string }
@@ -67,28 +57,18 @@ const wordStartAt = (t: string, q: string, tw: readonly WordToken[]) => {
   return -1;
 };
 
-function matchWords(words: readonly string[], tw: readonly WordToken[], spans?: [number, number][]): boolean {
+function matchSeq(needles: Iterable<string>, tw: readonly WordToken[], hit: (w: string, n: string) => boolean, spans?: [number, number][]): boolean {
   let j = 0;
-  for (let wi = 0; wi < words.length; wi++) {
-    const w = words[wi]!;
-    while (j < tw.length && !tw[j]!.w.startsWith(w)) j++;
+  for (const n of needles) {
+    while (j < tw.length && !hit(tw[j]!.w, n)) j++;
     if (j === tw.length) return false;
-    spans?.push([tw[j]!.at, tw[j]!.at + w.length]);
+    spans?.push([tw[j]!.at, tw[j]!.at + n.length]);
     j++;
   }
   return true;
 }
-
-function matchInitials(q: string, tw: readonly WordToken[], spans?: [number, number][]): boolean {
-  let j = 0;
-  for (const ch of q) {
-    while (j < tw.length && tw[j]!.w[0] !== ch) j++;
-    if (j === tw.length) return false;
-    spans?.push([tw[j]!.at, tw[j]!.at + 1]);
-    j++;
-  }
-  return true;
-}
+const matchWords = (words: readonly string[], tw: readonly WordToken[], spans?: [number, number][]) => matchSeq(words, tw, (w, n) => w.startsWith(n), spans);
+const matchInitials = (q: string, tw: readonly WordToken[], spans?: [number, number][]) => matchSeq(q, tw, (w, ch) => w[0] === ch, spans);
 
 function scorePrepared(pq: PreparedQuery, pt: PreparedText): number {
   const q = pq.norm;
