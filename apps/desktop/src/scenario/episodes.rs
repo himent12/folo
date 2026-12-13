@@ -42,7 +42,7 @@ pub(super) fn preload(app: &mut FoloApp, fail_frame: bool) {
     state.offset = offset;
     state.selected = page.episodes.len() - 1;
     state.page = Load::Ready(page);
-    state.detail = Load::Ready(detail);
+    state.set_detail(Load::Ready(detail));
     state.index = index;
     state.frame = frame;
 }

@@ -37,6 +37,8 @@ fn world_episode_paging_selects_detail_and_includes_the_last_transition() {
         let s = &t.world.inspector;
         let detail = s.detail.ready().unwrap();
         detail.id == s.page.ready().unwrap().episodes[6].id
+            && s.page.ready().unwrap().episodes[6].total_reward
+                == detail.rewards.as_ref().map(|rs| rs.iter().sum::<f32>())
             && s.index == detail.frames - 1
             && s.index as usize == detail.actions.len()
             && s.frame.ready().is_some()

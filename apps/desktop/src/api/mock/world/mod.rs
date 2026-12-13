@@ -455,7 +455,8 @@ impl MockWorlds {
                 let ep_id = ds.episode_id(idx);
                 WorldEpisodeSummary {
                     thumb_url: Some(format!("/api/world/datasets/{id}/episodes/{ep_id}/frames/0")),
-                    total_reward: Some(((hash(&ep_id) % 36) as f32) * 0.25),
+                    // The simulator computes rewards lazily when the episode is opened.
+                    total_reward: None,
                     terminated: idx.is_multiple_of(5),
                     id: ep_id,
                     split: ds.split_of(idx),

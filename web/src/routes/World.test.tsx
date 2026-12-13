@@ -226,6 +226,7 @@ describe('World Models route (#/world)', () => {
     const inspector = await until(() => q<HTMLElement>('[data-episode-inspector]', target), 'inspector');
     const fields = () => qa('dd', inspector).map((el) => textOf(el));
     expect(fields()).toEqual(['Initial frame', '—', '—']);
+    expect(textOf(inspector)).toContain('Return -1.75');
     const step = () => click(q<HTMLButtonElement>('button[aria-label="Next frame"]', inspector)!);
     step();
     expect(fields().slice(1)).toEqual(['0.250', 'No']);
@@ -236,6 +237,27 @@ describe('World Models route (#/world)', () => {
     await until(() => q<HTMLImageElement>('img', inspector)?.alt.endsWith('frame 2'), 'recovered');
     expect(load.mock.calls.slice(-2).map(([url]) => url)).toEqual(['c', 'c']);
     expect(q<HTMLButtonElement>('button[aria-label="Next frame"]', inspector)?.disabled).toBe(true);
+  });
+
+  it('clears old episode choices on a failed second page and retries only the failed request', async () => {
+    const api = new MockApi('normal', 0);
+    const { target } = openRoute('/world?tab=datasets', () => <World />, { api });
+    await until(() => q('[data-episode-inspector]', target), 'arena inspector');
+    click(qa('tbody tr', target).find((tr) => textOf(tr).includes('breakout-64'))!);
+    await until(() => textOf(target).includes('1–40 / 60') && q('[data-episode-inspector]', target), 'first page');
+    const pages = vi.spyOn(api, 'worldDatasetEpisodes').mockRejectedValueOnce(new Error('page unavailable'));
+    const details = vi.spyOn(api, 'worldEpisode').mockRejectedValueOnce(new Error('detail unavailable'));
+    click(q<HTMLButtonElement>('button[aria-label="Next episode page"]', target)!);
+    await until(() => textOf(target).includes('Could not load episode page'), 'page error');
+    expect(q('#world-ep-select', target)).toBeNull();
+    expect(details).not.toHaveBeenCalled();
+    click(btn(target, 'Retry'));
+    await until(() => details.mock.calls.length && textOf(target).includes('Could not load episode'), 'detail error');
+    expect(qa('#world-ep-select option', target)).toHaveLength(20);
+    click(btn(target, 'Retry'));
+    await until(() => q('[data-episode-inspector]', target), 'recovered');
+    expect(pages.mock.calls.map(([, query]) => query?.offset)).toEqual([40, 40]);
+    expect(details.mock.calls[1]).toEqual(details.mock.calls[0]);
   });
 
   it('Datasets tab: scrubs episodes, switches without stale errors, paginates >40, validates bounds, and generates a synthetic dataset', async () => {

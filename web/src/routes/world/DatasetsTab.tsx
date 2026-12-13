@@ -35,7 +35,7 @@ const PAGE_SIZE = 40, MAX_SYNTHETIC_WORLD_BYTES = 128 * 1024 * 1024;
 export default function DatasetsTab(props: DatasetsTabProps) {
   const selectedId = signal<string | null>(null), episodes = signal<WorldEpisodeSummary[]>([]), epLoadedDatasetId = signal<string | null>(null);
   const epOffset = signal(0), epTotal = signal(0), epId = signal(''), epDetail = signal<WorldEpisodeDetail | null>(null);
-  const frameIdx = signal(0), frameUrl = signal<string | null>(null), epLoading = signal(false), epError = signal<unknown>(null);
+  const frameIdx = signal(0), frameUrl = signal<string | null>(null), epLoading = signal(false), epError = signal<{ stage: 'page' | 'detail'; cause: unknown } | null>(null);
   const pageRetry = signal(0), detailRetry = signal(0), frameRetry = signal(0), frameFailed = signal(false);
   const synthOpen = bindable(props, 'createOpen', false), synthName = signal('arena-synth'), synthEnv = signal('arena');
   const synthEpisodes = signal('64'), synthSteps = signal('64'), synthRes = signal('64'), synthSeed = signal('0');
@@ -65,14 +65,16 @@ export default function DatasetsTab(props: DatasetsTabProps) {
     if (!id) { pageSeq++; epLoading.set(false); return; }
     const seq = ++pageSeq, api = hub.api;
     let cancelled = false;
-    untrack(() => { epLoading.set(true); epError.set(null); clearEpSelection(); });
+    untrack(() => { episodes.set([]); epLoading.set(true); epError.set(null); clearEpSelection(); });
     void api.worldDatasetEpisodes(id, { offset, limit: PAGE_SIZE }).then(
       (page) => {
         if (cancelled || seq !== pageSeq) return;
+        // A regenerated dataset may be shorter than the page previously selected.
+        if (offset && !page.episodes.length) { epOffset.set(0); return; }
         episodes.set(page.episodes); epTotal.set(page.total); epLoadedDatasetId.set(id);
         epId.set(page.episodes[0]?.id ?? ''); frameIdx.set(0); epLoading.set(false);
       },
-      (e) => { if (!cancelled && seq === pageSeq) { epError.set(e); epLoading.set(false); } },
+      (e) => { if (!cancelled && seq === pageSeq) { epError.set({ stage: 'page', cause: e }); epLoading.set(false); } },
     );
     return () => { cancelled = true; };
   });
@@ -88,7 +90,7 @@ export default function DatasetsTab(props: DatasetsTabProps) {
     untrack(() => { epError.set(null); epDetail.set(null); frameUrl.set(null); });
     void api.worldEpisode(dsId, id).then(
       (detail) => { if (!cancelled && seq === detailSeq) { epError.set(null); epDetail.set(detail); frameIdx.set(0); } },
-      (e) => { if (!cancelled && seq === detailSeq) epError.set(e); },
+      (e) => { if (!cancelled && seq === detailSeq) epError.set({ stage: 'detail', cause: e }); },
     );
     return () => { cancelled = true; };
   });
@@ -118,6 +120,12 @@ export default function DatasetsTab(props: DatasetsTabProps) {
     return action === undefined ? '—' : formatAction(selectedDataset.get()?.action_space, action).replaceAll('_', ' ');
   });
   const currentReward = computed(() => epDetail.get()?.rewards?.[frameIdx.get() - 1] ?? null);
+  const episodeReturn = computed(() => {
+    const ep = epDetail.get(), rewards = ep?.rewards;
+    const total = ep && rewards && rewards.length === ep.frames - 1 ? rewards.reduce((n, r) => n + r, 0)
+      : episodes.get().find((item) => item.id === ep?.id)?.total_reward;
+    return total != null && Number.isFinite(total) ? `Return ${total >= 0 ? '+' : ''}${num(total, 2)}` : null;
+  });
   const currentDone = computed(() => epDetail.get()?.dones?.[frameIdx.get() - 1] ?? null);
 
   async function submitSynthetic(e: SubmitEvent) {
@@ -219,7 +227,7 @@ export default function DatasetsTab(props: DatasetsTabProps) {
                   <div class="ep-pager" role="group" aria-label="Episode pages">
                     <Button size="sm" variant="ghost" icon={ChevronLeft} aria-label="Previous episode page"
                       disabled={epOffset.get() <= 0 || epLoading.get()} onclick={() => epOffset.set((o) => Math.max(0, o - PAGE_SIZE))} />
-                    <span class="ep-page-num num">{`${epOffset.get() + 1}–${Math.min(epTotal.get(), epOffset.get() + Math.max(episodes.get().length, 1))} / ${num(epTotal.get())}`}</span>
+                    <span class="ep-page-num num">{`${epOffset.get() + 1}–${Math.min(epTotal.get(), epOffset.get() + (episodes.get().length || PAGE_SIZE))} / ${num(epTotal.get())}`}</span>
                     <Button size="sm" variant="ghost" icon={ChevronRight} aria-label="Next episode page"
                       disabled={epOffset.get() + PAGE_SIZE >= epTotal.get() || epLoading.get()} onclick={() => epOffset.set((o) => o + PAGE_SIZE)} />
                   </div>
@@ -233,8 +241,8 @@ export default function DatasetsTab(props: DatasetsTabProps) {
             ) : null}
           </div>
           {epError.get() ? (
-            <ErrorState compact error={epError.get()} title="Could not load episode"
-              retry={() => (epId.get() ? detailRetry : pageRetry).set((n) => n + 1)} />
+            <ErrorState compact error={epError.get()?.cause} title={epError.get()?.stage === 'page' ? 'Could not load episode page' : 'Could not load episode'}
+              retry={() => (epError.peek()?.stage === 'page' ? pageRetry : detailRetry).set((n) => n + 1)} />
           ) : epDetail.get() ? (
             <div class="inspector" data-episode-inspector>
               <div class="scrubber-stage">
@@ -252,6 +260,7 @@ export default function DatasetsTab(props: DatasetsTabProps) {
                 <div class="episode-name">
                   <Ident value={epDetail.get()!.id} kind="id" /><Badge>{epDetail.get()!.split}</Badge>
                   <span class="muted-note">{`${num(epDetail.get()!.frames)} frames`}</span>
+                  {episodeReturn.get() ? <span class="muted-note num">{episodeReturn.get()}</span> : null}
                 </div>
                 <div class="scrub-nav">
                   <Button size="sm" icon={ChevronLeft} aria-label="Previous frame" disabled={frameIdx.get() <= 0} onclick={() => frameIdx.set((i) => Math.max(0, i - 1))} />
