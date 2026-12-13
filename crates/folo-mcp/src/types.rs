@@ -13,27 +13,31 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 macro_rules! id_args {
-    ($(#[$meta:meta])* $name:ident { $(#[$fmeta:meta])* $field:ident }) => {
-        $(#[$meta])*
-        #[derive(Debug, Deserialize, JsonSchema)]
-        pub struct $name { $(#[$fmeta])* pub $field: String }
+    ($($(#[$meta:meta])* $name:ident { $field:ident => $doc:literal })*) => {
+        $(
+            $(#[$meta])*
+            #[derive(Debug, Deserialize, JsonSchema)]
+            pub struct $name { #[doc = $doc] pub $field: String }
+        )*
     };
 }
 
 macro_rules! paged_args {
-    ($(#[$meta:meta])* $name:ident $(, $derive:ident)* { $($(#[$fmeta:meta])* pub $field:ident: $ty:ty,)* }) => {
-        $(#[$meta])*
-        #[derive(Debug, $($derive,)* Deserialize, JsonSchema)]
-        pub struct $name {
-            $($(#[$fmeta])* pub $field: $ty,)*
-            /// `next_cursor` of the previous page; omit for the first page.
-            #[serde(default)]
-            pub cursor: Option<String>,
-            /// Page size (the page may be shorter to stay under the result size limit).
-            #[serde(default)]
-            #[schemars(range(min = 1, max = 200))]
-            pub limit: Option<u32>,
-        }
+    ($($(#[$meta:meta])* $name:ident $(, $derive:ident)* { $($(#[$fmeta:meta])* $field:ident : $ty:ty => $doc:literal),* $(,)? })*) => {
+        $(
+            $(#[$meta])*
+            #[derive(Debug, $($derive,)* Deserialize, JsonSchema)]
+            pub struct $name {
+                $(#[doc = $doc] $(#[$fmeta])* pub $field: $ty,)*
+                /// `next_cursor` of the previous page; omit for the first page.
+                #[serde(default)]
+                pub cursor: Option<String>,
+                /// Page size (the page may be shorter to stay under the result size limit).
+                #[serde(default)]
+                #[schemars(range(min = 1, max = 200))]
+                pub limit: Option<u32>,
+            }
+        )*
     };
 }
 
@@ -43,6 +47,16 @@ macro_rules! args_structs {
             #[derive(Debug, Deserialize, JsonSchema)]
             $(#[$meta])*
             pub struct $name { $($(#[$fmeta])* pub $field: $ty,)* }
+        )*
+    };
+}
+
+macro_rules! mcp_args {
+    ($($(#[$meta:meta])* $name:ident { $($(#[$fmeta:meta])* $field:ident : $ty:ty => $doc:literal),* $(,)? })*) => {
+        $(
+            #[derive(Debug, Deserialize, JsonSchema)]
+            $(#[$meta])*
+            pub struct $name { $(#[doc = $doc] $(#[$fmeta])* pub $field: $ty,)* }
         )*
     };
 }
@@ -57,44 +71,53 @@ macro_rules! dto_structs {
     };
 }
 
+macro_rules! mcp_dto {
+    ($($(#[$meta:meta])* $name:ident { $($(#[$fmeta:meta])* $field:ident : $ty:ty => $doc:literal),* $(,)? })*) => {
+        $(
+            $(#[$meta])*
+            #[derive(Debug, Clone, Serialize, JsonSchema)]
+            pub struct $name { $(#[doc = $doc] $(#[$fmeta])* pub $field: $ty,)* }
+        )*
+    };
+}
+
 macro_rules! defaults {
-    ($($(#[$meta:meta])* $vis:vis fn $name:ident() -> $ty:ty = $val:expr;)*) => {
-        $($(#[$meta])* $vis fn $name() -> $ty { $val })*
+    ($($(#[$meta:meta])* $vis:vis fn $name:ident($($arg:ident: $aty:ty),*) -> $ty:ty = $val:expr;)*) => {
+        $($(#[$meta])* $vis fn $name($($arg: $aty),*) -> $ty { $val })*
     };
 }
 
 macro_rules! predict_args_struct {
     (
         $(#[$meta:meta])*
-        pub struct $name:ident { $($(#[$sm:meta])* pub $sf:ident: $st:ty,)* }
-        after_iou { $($(#[$mm:meta])* pub $mf:ident: $mt:ty,)* }
+        pub struct $name:ident { $($(#[$sm:meta])* $sf:ident : $st:ty => $sdoc:literal,)* }
+        after_iou { $($(#[$mm:meta])* $mf:ident : $mt:ty => $mdoc:literal,)* }
     ) => {
         $(#[$meta])*
         #[derive(Debug, Deserialize, JsonSchema)]
         pub struct $name {
-            /// Model id.
-            pub model_id: String,
-            $($(#[$sm])* pub $sf: $st,)*
-            /// Confidence threshold (default 0.25; mutually exclusive with `thresholds_path`; fallback for classes omitted from `per_class_conf`).
+            #[doc = "Model id."] pub model_id: String,
+            $(#[doc = $sdoc] $(#[$sm])* pub $sf: $st,)*
+            #[doc = "Confidence threshold (default 0.25; mutually exclusive with `thresholds_path`; fallback for classes omitted from `per_class_conf`)."]
             #[serde(default)] #[schemars(range(min = 0.0, max = 1.0))] pub conf: Option<f32>,
-            /// NMS IoU threshold.
+            #[doc = "NMS IoU threshold."]
             #[serde(default = "folo_api::default_iou")] #[schemars(range(min = 0.0, max = 1.0))] pub iou: f32,
-            $($(#[$mm])* pub $mf: $mt,)*
-            /// SAHI square tile size in pixels (`>= 1`). Mutually exclusive with `tta`.
+            $(#[doc = $mdoc] $(#[$mm])* pub $mf: $mt,)*
+            #[doc = "SAHI square tile size in pixels (`>= 1`). Mutually exclusive with `tta`."]
             #[serde(default)] #[schemars(range(min = 1))] pub tile: Option<u32>,
-            /// Tile overlap ratio in `[0, 1)` (requires `tile`; default 0.2).
+            #[doc = "Tile overlap ratio in `[0, 1)` (requires `tile`; default 0.2)."]
             #[serde(default)] pub tile_overlap: Option<f32>,
-            /// Run a full-image pass alongside tiles (requires `tile`; default true).
+            #[doc = "Run a full-image pass alongside tiles (requires `tile`; default true)."]
             #[serde(default)] pub tile_full_image: Option<bool>,
-            /// Enable Test-Time Augmentation (multi-scale + horizontal flip). Mutually exclusive with `tile`.
+            #[doc = "Enable Test-Time Augmentation (multi-scale + horizontal flip). Mutually exclusive with `tile`."]
             #[serde(default)] pub tta: bool,
-            /// TTA scale multipliers (`> 0`; requires `tta: true`; default `[0.83, 1.0, 1.17]`).
+            #[doc = "TTA scale multipliers (`> 0`; requires `tta: true`; default `[0.83, 1.0, 1.17]`)."]
             #[serde(default)] pub tta_scales: Option<Vec<f32>>,
-            /// Include horizontally flipped views with TTA (requires `tta: true`; default true).
+            #[doc = "Include horizontally flipped views with TTA (requires `tta: true`; default true)."]
             #[serde(default)] pub tta_hflip: Option<bool>,
-            /// Path to a `ThresholdCalibration` JSON file from `folo val --save-thresholds`. Mutually exclusive with `conf` and `per_class_conf`.
+            #[doc = "Path to a `ThresholdCalibration` JSON file from `folo val --save-thresholds`. Mutually exclusive with `conf` and `per_class_conf`."]
             #[serde(default)] pub thresholds_path: Option<String>,
-            /// Per-class confidence thresholds (`class_id -> conf` in `0..=1`; unlisted classes use `conf`). Mutually exclusive with `thresholds_path`.
+            #[doc = "Per-class confidence thresholds (`class_id -> conf` in `0..=1`; unlisted classes use `conf`). Mutually exclusive with `thresholds_path`."]
             #[serde(default)] pub per_class_conf: Option<BTreeMap<u32, f32>>,
         }
     };
@@ -119,6 +142,7 @@ pub const MAX_LIMIT: u32 = 200;
 pub struct NoArgs {}
 
 defaults! {
+    pub(crate) fn default_true() -> bool = true;
     fn default_synth_images() -> u64 = 1000;
     fn default_synth_classes() -> Vec<String> = vec!["circle".into(), "square".into(), "triangle".into()];
     fn default_imgsz() -> u32 = 640;
@@ -126,306 +150,150 @@ defaults! {
     fn default_val_split() -> Split = Split::Val;
 }
 
-paged_args! { /// Paging of a list tool.
-PageArgs, Default {} }
-id_args! { /// `get_dataset`.
-DatasetIdArgs { /// Dataset id, e.g. `ds_5a1e`.
-    dataset_id } }
-id_args! { /// `stop_run`.
-RunIdArgs { /// Run id.
-    run_id } }
-id_args! { /// `cloud_terminate`.
-InstanceIdArgs { /// Instance id, e.g. `ci_8a2f` (cloud_instances).
-    instance_id } }
+id_args! {
+    /// `get_dataset`.
+    DatasetIdArgs { dataset_id => "Dataset id, e.g. `ds_5a1e`." }
+    /// `stop_run`.
+    RunIdArgs { run_id => "Run id." }
+    /// `cloud_terminate`.
+    InstanceIdArgs { instance_id => "Instance id, e.g. `ci_8a2f` (cloud_instances)." }
+}
 
 paged_args! {
+    /// Paging of a list tool.
+    PageArgs, Default {}
     /// `list_dataset_images`.
     ListImagesArgs {
-        /// Dataset id.
-        pub dataset_id: String,
-        /// Only this split (all splits when omitted).
-        #[serde(default)] pub split: Option<Split>,
-        /// Only images with at least one box of this class index.
-        #[serde(default)] pub class: Option<u32>,
-        /// Include the ground-truth boxes of each image.
-        #[serde(default)] pub include_boxes: bool,
+        dataset_id: String => "Dataset id.",
+        #[serde(default)] split: Option<Split> => "Only this split (all splits when omitted).",
+        #[serde(default)] class: Option<u32> => "Only images with at least one box of this class index.",
+        #[serde(default)] include_boxes: bool => "Include the ground-truth boxes of each image.",
     }
-}
-
-paged_args! {
     /// `list_runs`.
     ListRunsArgs {
-        /// Only runs with this status.
-        #[serde(default)] pub status: Option<RunStatus>,
+        #[serde(default)] status: Option<RunStatus> => "Only runs with this status.",
     }
-}
-
-paged_args! {
     /// `list_dataset_issues`.
     ListIssuesArgs {
-        /// Dataset id.
-        pub dataset_id: String,
-        /// Only this severity (`error`: the loader skips the image; `warning`; `info`: background images).
-        #[serde(default)] pub severity: Option<IssueSeverity>,
-        /// Only this kind, e.g. `class_overflow`.
-        #[serde(default)] pub kind: Option<String>,
+        dataset_id: String => "Dataset id.",
+        #[serde(default)] severity: Option<IssueSeverity> => "Only this severity (`error`: the loader skips the image; `warning`; `info`: background images).",
+        #[serde(default)] kind: Option<String> => "Only this kind, e.g. `class_overflow`.",
     }
 }
 
-args_structs! {
+mcp_args! {
     /// `register_dataset`.
     RegisterArgs {
-        /// Display name; defaults to the folder name.
-        #[serde(default)] pub name: Option<String>,
-        /// Dataset folder (absolute, or relative to `--data-dir`).
-        pub path: String,
-        /// Format; `auto` detects it.
-        #[serde(default)] pub format: DatasetFormat,
+        #[serde(default)] name: Option<String> => "Display name; defaults to the folder name.",
+        path: String => "Dataset folder (absolute, or relative to `--data-dir`).",
+        #[serde(default)] format: DatasetFormat => "Format; `auto` detects it.",
     }
     /// `create_synthetic_dataset`.
     SyntheticArgs {
-        /// Display name.
-        pub name: String,
-        /// Number of images (split 80 / 20 into train / val).
-        #[serde(default = "default_synth_images")] #[schemars(range(min = 1, max = 100_000))] pub images: u64,
-        /// Class names; `circle`, `square`, `triangle` and `star` get those shapes.
-        #[serde(default = "default_synth_classes")] pub classes: Vec<String>,
-        /// Square image side in pixels.
-        #[serde(default = "default_imgsz")] #[schemars(range(min = 32, max = 4096))] pub imgsz: u32,
-        /// RNG seed.
-        #[serde(default)] pub seed: u64,
+        name: String => "Display name.",
+        #[serde(default = "default_synth_images")] #[schemars(range(min = 1, max = 100_000))] images: u64 => "Number of images (split 80 / 20 into train / val).",
+        #[serde(default = "default_synth_classes")] classes: Vec<String> => "Class names; `circle`, `square`, `triangle` and `star` get those shapes.",
+        #[serde(default = "default_imgsz")] #[schemars(range(min = 32, max = 4096))] imgsz: u32 => "Square image side in pixels.",
+        #[serde(default)] seed: u64 => "RNG seed.",
     }
     /// `train`: a `TrainConfig` (docs/API.md) plus `resume_run_id` and VRAM auto-batch controls.
     TrainArgs {
-        /// The training configuration; only `dataset_id` is required (and not even that when resuming).
-        #[serde(flatten)] pub config: TrainConfig,
-        /// Resume this `stopped` or `failed` run (same id) from its last checkpoint instead of starting a new one. The
-        /// other fields must then match the run's config or be omitted (`device` may change).
-        #[serde(default)] pub resume_run_id: Option<String>,
-        /// Probe GPU VRAM at startup and pick the largest batch size that fits (with gradient accumulation to reach
-        /// the target effective batch). Equivalent to passing `batch: "auto"`.
-        #[serde(default)] pub auto_batch: Option<bool>,
-        /// Target VRAM utilization fraction for auto-batch probing in `0.25..=0.95` (default `0.80`; requires
-        /// `batch: "auto"` or `auto_batch: true`).
-        #[serde(default)] #[schemars(range(min = 0.25, max = 0.95))] pub auto_batch_target: Option<f64>,
-        /// Cloud runs only: maximum automatic spot-preemption retries (`0..=20`, default `3`; `0` disables automatic
-        /// spot recovery). Rejected on local runs.
-        #[serde(default)] #[schemars(range(min = 0, max = 20))] pub max_preempt_retries: Option<u32>,
+        #[serde(flatten)] config: TrainConfig => "The training configuration; only `dataset_id` is required (and not even that when resuming).",
+        #[serde(default)] resume_run_id: Option<String> => "Resume this `stopped` or `failed` run (same id) from its last checkpoint instead of starting a new one. The\nother fields must then match the run's config or be omitted (`device` may change).",
+        #[serde(default)] auto_batch: Option<bool> => "Probe GPU VRAM at startup and pick the largest batch size that fits (with gradient accumulation to reach\nthe target effective batch). Equivalent to passing `batch: \"auto\"`.",
+        #[serde(default)] #[schemars(range(min = 0.25, max = 0.95))] auto_batch_target: Option<f64> => "Target VRAM utilization fraction for auto-batch probing in `0.25..=0.95` (default `0.80`; requires\n`batch: \"auto\"` or `auto_batch: true`).",
+        #[serde(default)] #[schemars(range(min = 0, max = 20))] max_preempt_retries: Option<u32> => "Cloud runs only: maximum automatic spot-preemption retries (`0..=20`, default `3`; `0` disables automatic\nspot recovery). Rejected on local runs.",
     }
     /// `run_status`.
     RunStatusArgs {
-        /// Run id.
-        pub run_id: String,
-        /// How many of the most recent log lines to include.
-        #[serde(default = "default_log_lines")] #[schemars(range(min = 0, max = 200))] pub log_lines: u32,
+        run_id: String => "Run id.",
+        #[serde(default = "default_log_lines")] #[schemars(range(min = 0, max = 200))] log_lines: u32 => "How many of the most recent log lines to include.",
     }
     /// `cloud_offers`.
     CloudOffersArgs {
-        /// Connection id, e.g. `cc_4d2a` (cloud_connections).
-        pub connection_id: String,
-        /// Ask the provider again instead of using the answer of the last minute.
-        #[serde(default)] pub refresh: bool,
+        connection_id: String => "Connection id, e.g. `cc_4d2a` (cloud_connections).",
+        #[serde(default)] refresh: bool => "Ask the provider again instead of using the answer of the last minute.",
     }
     /// `reorder_run`: exactly one of `action` and `position` (docs/API.md, `POST /api/runs/{id}/queue`).
     ReorderRunArgs {
-        /// Run id of a run waiting in the queue (`queue_position` set).
-        pub run_id: String,
-        /// `top` / `up` / `down` / `bottom` move it; `start` starts it now when nothing trains, else moves it to the
-        /// front (the active run is never preempted).
-        #[serde(default)] pub action: Option<folo_api::QueueAction>,
-        /// The 1-based place to move it to (1 starts next; past the end means the end).
-        #[serde(default)] #[schemars(range(min = 1))] pub position: Option<u32>,
+        run_id: String => "Run id of a run waiting in the queue (`queue_position` set).",
+        #[serde(default)] action: Option<folo_api::QueueAction> => "`top` / `up` / `down` / `bottom` move it; `start` starts it now when nothing trains, else moves it to the\nfront (the active run is never preempted).",
+        #[serde(default)] #[schemars(range(min = 1))] position: Option<u32> => "The 1-based place to move it to (1 starts next; past the end means the end).",
     }
     /// `val`.
     ValArgs {
-        /// Model id.
-        pub model_id: String,
-        /// Dataset id.
-        pub dataset_id: String,
-        /// Split to evaluate.
-        #[serde(default = "default_val_split")] pub split: Split,
-        /// Square input size [default: the model's].
-        #[serde(default)] pub imgsz: Option<u32>,
-        /// Confidence threshold.
-        #[serde(default = "folo_api::default_val_conf")] #[schemars(range(min = 0.0, max = 1.0))] pub conf: f32,
-        /// NMS IoU threshold.
-        #[serde(default = "folo_api::default_iou")] #[schemars(range(min = 0.0, max = 1.0))] pub iou: f32,
-        /// Include per-image error diagnosis summary and worst failing images.
-        #[serde(default)] pub diagnostics: bool,
-        /// Return the worst N failing images (1..=50; implies `diagnostics: true`).
-        #[serde(default)] #[schemars(range(min = 1, max = 50))] pub worst: Option<usize>,
-        /// Confidence threshold for error diagnosis (default 0.25; requires `diagnostics` or `worst`).
-        #[serde(default)] #[schemars(range(min = 0.0, max = 1.0))] pub diag_conf: Option<f32>,
-        /// TP IoU threshold for error diagnosis (default 0.50; requires `diagnostics` or `worst`).
-        #[serde(default)] #[schemars(range(min = 0.0, max = 1.0))] pub diag_tp_iou: Option<f32>,
-        /// Background IoU threshold for error diagnosis (default 0.10; requires `diagnostics` or `worst`).
-        #[serde(default)] #[schemars(range(min = 0.0, max = 1.0))] pub diag_bg_iou: Option<f32>,
+        model_id: String => "Model id.",
+        dataset_id: String => "Dataset id.",
+        #[serde(default = "default_val_split")] split: Split => "Split to evaluate.",
+        #[serde(default)] imgsz: Option<u32> => "Square input size [default: the model's].",
+        #[serde(default = "folo_api::default_val_conf")] #[schemars(range(min = 0.0, max = 1.0))] conf: f32 => "Confidence threshold.",
+        #[serde(default = "folo_api::default_iou")] #[schemars(range(min = 0.0, max = 1.0))] iou: f32 => "NMS IoU threshold.",
+        #[serde(default)] diagnostics: bool => "Include per-image error diagnosis summary and worst failing images.",
+        #[serde(default)] #[schemars(range(min = 1, max = 50))] worst: Option<usize> => "Return the worst N failing images (1..=50; implies `diagnostics: true`).",
+        #[serde(default)] #[schemars(range(min = 0.0, max = 1.0))] diag_conf: Option<f32> => "Confidence threshold for error diagnosis (default 0.25; requires `diagnostics` or `worst`).",
+        #[serde(default)] #[schemars(range(min = 0.0, max = 1.0))] diag_tp_iou: Option<f32> => "TP IoU threshold for error diagnosis (default 0.50; requires `diagnostics` or `worst`).",
+        #[serde(default)] #[schemars(range(min = 0.0, max = 1.0))] diag_bg_iou: Option<f32> => "Background IoU threshold for error diagnosis (default 0.10; requires `diagnostics` or `worst`).",
     }
     /// `export`.
     ExportArgs {
-        /// Model id.
-        pub model_id: String,
-        /// Target format.
-        pub format: ExportFormat,
-        /// ONNX only: decode inside the graph (one `detections` output instead of the raw head).
-        #[serde(default)] pub decode: bool,
-        /// ONNX only: symbolic batch, height and width.
-        #[serde(default)] pub dynamic: bool,
-        /// ONNX only: symbolic batch axis only (`"batch"`, static H/W unless `dynamic_hw` is also true).
-        #[serde(default)] pub dynamic_batch: Option<bool>,
-        /// ONNX only: symbolic spatial axes only (`"height"`, `"width"`, static batch unless `dynamic_batch` is also true).
-        #[serde(default)] pub dynamic_hw: Option<bool>,
-        /// ONNX only: f16 weights, input and outputs (the file name gets `-f16`).
-        #[serde(default)] pub half: bool,
+        model_id: String => "Model id.",
+        format: ExportFormat => "Target format.",
+        #[serde(default)] decode: bool => "ONNX only: decode inside the graph (one `detections` output instead of the raw head).",
+        #[serde(default)] dynamic: bool => "ONNX only: symbolic batch, height and width.",
+        #[serde(default)] dynamic_batch: Option<bool> => "ONNX only: symbolic batch axis only (`\"batch\"`, static H/W unless `dynamic_hw` is also true).",
+        #[serde(default)] dynamic_hw: Option<bool> => "ONNX only: symbolic spatial axes only (`\"height\"`, `\"width\"`, static batch unless `dynamic_batch` is also true).",
+        #[serde(default)] half: bool => "ONNX only: f16 weights, input and outputs (the file name gets `-f16`).",
     }
     /// `compare_runs`.
     CompareArgs {
-        /// 2 to 8 run ids.
-        #[schemars(length(min = 2, max = 8))] pub run_ids: Vec<String>,
+        #[schemars(length(min = 2, max = 8))] run_ids: Vec<String> => "2 to 8 run ids.",
     }
 }
 
 predict_args_struct! {
     /// `predict`. Give exactly one image source: `image_path`, `image_base64`, or `dataset_id` + `image_id`.
     pub struct PredictArgs {
-        /// An image file (absolute, or relative to `--data-dir`) on the machine running `folo mcp`.
-        #[serde(default)] pub image_path: Option<String>,
-        /// The image bytes (JPEG, PNG, BMP or WebP), base64-encoded.
-        #[serde(default)] pub image_base64: Option<String>,
-        /// A dataset image: its dataset id (with `image_id`).
-        #[serde(default)] pub dataset_id: Option<String>,
-        /// A dataset image: its id (with `dataset_id`).
-        #[serde(default)] pub image_id: Option<String>,
+        #[serde(default)] image_path: Option<String> => "An image file (absolute, or relative to `--data-dir`) on the machine running `folo mcp`.",
+        #[serde(default)] image_base64: Option<String> => "The image bytes (JPEG, PNG, BMP or WebP), base64-encoded.",
+        #[serde(default)] dataset_id: Option<String> => "A dataset image: its dataset id (with `image_id`).",
+        #[serde(default)] image_id: Option<String> => "A dataset image: its id (with `dataset_id`).",
     }
     after_iou {
-        /// Maximum detections.
-        #[serde(default = "folo_api::default_max_det")] #[schemars(range(min = 1, max = 300))] pub max_det: u32,
+        #[serde(default = "folo_api::default_max_det")] #[schemars(range(min = 1, max = 300))] max_det: u32 => "Maximum detections.",
     }
 }
 
 predict_args_struct! {
     /// `predict_batch`. Give `paths` or `glob`; at most 256 images after glob expansion.
     pub struct PredictBatchArgs {
-        /// Image files (absolute, or relative to `--data-dir`).
-        #[serde(default)] pub paths: Option<Vec<String>>,
-        /// A glob such as `D:/photos/*.jpg` (relative patterns are relative to `--data-dir`).
-        #[serde(default)] pub glob: Option<String>,
+        #[serde(default)] paths: Option<Vec<String>> => "Image files (absolute, or relative to `--data-dir`).",
+        #[serde(default)] glob: Option<String> => "A glob such as `D:/photos/*.jpg` (relative patterns are relative to `--data-dir`).",
     }
     after_iou {}
 }
 
-/// Cloud spot-preemption auto-resume status reported alongside a cloud run.
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
-pub struct CloudPreemptionSummary {
-    pub retries: u32,
-    pub max_retries: u32,
-    pub recovering: bool,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub preempted_instances: Vec<String>,
-}
-
-/// Wall time of a batch.
-#[derive(Debug, Clone, Copy, Serialize, JsonSchema)]
-pub struct BatchTiming {
-    pub total_ms: f64,
-    pub mean_ms: f64,
-}
-
 dto_structs! {
-    /// `train` result.
-    TrainResult {
-        /// The new (or resumed) run.
-        pub run_id: String,
-        /// Its status (`queued` right after creation or resuming).
-        pub status: RunStatus,
+    /// Cloud spot-preemption auto-resume status reported alongside a cloud run.
+    #[derive(Deserialize)]
+    CloudPreemptionSummary {
+        pub retries: u32, pub max_retries: u32, pub recovering: bool,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")] pub preempted_instances: Vec<String>,
     }
-    /// `reorder_run` result.
-    ReorderResult {
-        /// The moved run.
-        pub run_id: String,
-        /// Its status (`queued`, or `running` when `start` found the slot free).
-        pub status: RunStatus,
-        /// Its new 1-based place in the queue; `null` once it started.
-        pub queue_position: Option<u32>,
-    }
-    /// `run_status` result: the run plus its latest step, epoch and log lines.
-    RunStatusResult {
-        /// The run.
-        #[serde(flatten)] pub run: Run,
-        /// Cloud spot-preemption retry count and recovery state (cloud runs only).
-        #[serde(skip_serializing_if = "Option::is_none")] pub cloud_preemption: Option<CloudPreemptionSummary>,
-        /// The latest optimizer step, if any.
-        pub last_step: Option<Step>,
-        /// The latest validated epoch, if any.
-        pub last_epoch: Option<Epoch>,
-        /// The run's distinct `warn` log lines, oldest first (at most 5): for example a run too short to learn
-        /// from (docs/MODEL.md §8.4) or skipped non-finite batches. Left out when there are none.
-        #[serde(skip_serializing_if = "Vec::is_empty")] pub warnings: Vec<String>,
-        /// The most recent log lines, oldest first (fewer than asked when the result would exceed the size limit).
-        pub log: Vec<LogLine>,
-    }
+    /// Wall time of a batch.
+    #[derive(Copy)]
+    BatchTiming { pub total_ms: f64, pub mean_ms: f64 }
     /// One image `predict_batch` could not process.
     BatchFailure { pub path: String, pub code: String, pub message: String }
-    /// `predict_batch` result: summaries only; the per-image boxes are at `details_uri`.
-    PredictBatchResult {
-        /// Id of the batch (`folo://predictions/{batch_id}`).
-        pub batch_id: String,
-        /// Images processed.
-        pub processed: u64,
-        /// Images that failed (at most 50 listed; `failed_total` counts all).
-        pub failed: Vec<BatchFailure>,
-        /// All failures.
-        pub failed_total: u64,
-        /// Boxes over all images.
-        pub boxes_total: u64,
-        /// Boxes per class name.
-        pub per_class_counts: BTreeMap<String, u64>,
-        /// Timing.
-        pub timing: BatchTiming,
-        /// Resource with the per-image boxes.
-        pub details_uri: String,
-    }
     /// One run in `compare_runs`.
     CompareEntry {
         pub run_id: String, pub name: String, pub status: RunStatus, pub arch: Arch,
         pub epochs_done: u32, pub epochs: u32, pub best: Option<BestEpoch>,
         pub best_metrics: Option<ModelMetrics>, pub final_train_loss: Option<Loss>, pub duration_s: f64,
     }
-    /// `compare_runs` result.
-    CompareResult {
-        /// The runs, in the order asked.
-        pub runs: Vec<CompareEntry>,
-        /// TrainConfig fields that differ between the runs (dotted paths such as `augment.mosaic`), each with one
-        /// value per run in the same order.
-        pub config_diff: BTreeMap<String, Vec<serde_json::Value>>,
-    }
     /// `list_datasets` item.
     DatasetSummary {
         pub id: String, pub name: String, pub format: DatasetFormat,
         pub num_classes: usize, pub classes: Vec<String>, pub splits: Splits,
-    }
-    /// `get_dataset` result: the dataset with stats, plus its most serious issues.
-    DatasetDetail {
-        /// The dataset, with `stats`.
-        #[serde(flatten)] pub dataset: folo_api::Dataset,
-        /// Errors, then warnings, each in dataset order (at most 50; infos are only counted). `list_dataset_issues`
-        /// pages through all of them.
-        pub issues: Vec<DatasetIssue>,
-        /// All issues, infos included.
-        pub issues_total: u64,
-        /// All issues by severity and by kind.
-        pub issue_counts: IssueCounts,
-    }
-    /// `list_dataset_issues` result: a page of issues plus the counts of all of them.
-    IssuesPage {
-        /// This page, in dataset order.
-        pub items: Vec<DatasetIssue>,
-        /// Pass as `cursor` to get the next page; `null` on the last page.
-        pub next_cursor: Option<String>,
-        /// Issues matching the filter over all pages.
-        pub total: u64,
-        /// All issues of the dataset by severity and by kind, whatever the filter.
-        pub counts: IssueCounts,
     }
     /// `list_dataset_images` item.
     ImageSummary {
@@ -456,29 +324,70 @@ dto_structs! {
     Devices { pub cpu: CpuDevice, pub gpus: Vec<GpuInfo> }
     /// One model scale.
     ScaleInfo { pub arch: Arch, pub params: u64, pub gflops_640: f64, pub gflops_320: f64 }
+}
+
+mcp_dto! {
+    /// `train` result.
+    TrainResult {
+        run_id: String => "The new (or resumed) run.",
+        status: RunStatus => "Its status (`queued` right after creation or resuming).",
+    }
+    /// `reorder_run` result.
+    ReorderResult {
+        run_id: String => "The moved run.",
+        status: RunStatus => "Its status (`queued`, or `running` when `start` found the slot free).",
+        queue_position: Option<u32> => "Its new 1-based place in the queue; `null` once it started.",
+    }
+    /// `run_status` result: the run plus its latest step, epoch and log lines.
+    RunStatusResult {
+        #[serde(flatten)] run: Run => "The run.",
+        #[serde(skip_serializing_if = "Option::is_none")] cloud_preemption: Option<CloudPreemptionSummary> => "Cloud spot-preemption retry count and recovery state (cloud runs only).",
+        last_step: Option<Step> => "The latest optimizer step, if any.",
+        last_epoch: Option<Epoch> => "The latest validated epoch, if any.",
+        #[serde(skip_serializing_if = "Vec::is_empty")] warnings: Vec<String> => "The run's distinct `warn` log lines, oldest first (at most 5): for example a run too short to learn\nfrom (docs/MODEL.md §8.4) or skipped non-finite batches. Left out when there are none.",
+        log: Vec<LogLine> => "The most recent log lines, oldest first (fewer than asked when the result would exceed the size limit).",
+    }
+    /// `predict_batch` result: summaries only; the per-image boxes are at `details_uri`.
+    PredictBatchResult {
+        batch_id: String => "Id of the batch (`folo://predictions/{batch_id}`).",
+        processed: u64 => "Images processed.",
+        failed: Vec<BatchFailure> => "Images that failed (at most 50 listed; `failed_total` counts all).",
+        failed_total: u64 => "All failures.",
+        boxes_total: u64 => "Boxes over all images.",
+        per_class_counts: BTreeMap<String, u64> => "Boxes per class name.",
+        timing: BatchTiming => "Timing.",
+        details_uri: String => "Resource with the per-image boxes.",
+    }
+    /// `compare_runs` result.
+    CompareResult {
+        runs: Vec<CompareEntry> => "The runs, in the order asked.",
+        config_diff: BTreeMap<String, Vec<serde_json::Value>> => "TrainConfig fields that differ between the runs (dotted paths such as `augment.mosaic`), each with one\nvalue per run in the same order.",
+    }
+    /// `get_dataset` result: the dataset with stats, plus its most serious issues.
+    DatasetDetail {
+        #[serde(flatten)] dataset: folo_api::Dataset => "The dataset, with `stats`.",
+        issues: Vec<DatasetIssue> => "Errors, then warnings, each in dataset order (at most 50; infos are only counted). `list_dataset_issues`\npages through all of them.",
+        issues_total: u64 => "All issues, infos included.",
+        issue_counts: IssueCounts => "All issues by severity and by kind.",
+    }
+    /// `list_dataset_issues` result: a page of issues plus the counts of all of them.
+    IssuesPage {
+        items: Vec<DatasetIssue> => "This page, in dataset order.",
+        next_cursor: Option<String> => "Pass as `cursor` to get the next page; `null` on the last page.",
+        total: u64 => "Issues matching the filter over all pages.",
+        counts: IssueCounts => "All issues of the dataset by severity and by kind, whatever the filter.",
+    }
     /// `folo_info` result.
     FoloInfo {
-        /// FOLO version.
-        pub version: String,
-        /// `embedded`, `mock` or `proxy`.
-        pub mode: String,
-        /// The `folo serve` this server forwards to (proxy mode).
-        pub server: Option<String>,
-        /// Where FOLO keeps datasets, runs, models and exports, with `/` separators. In proxy mode the server's
-        /// (`/api/system`'s `data_dir`; `null` for a server too old to report it).
-        pub data_dir: Option<String>,
-        /// Mutating tools are disabled.
-        pub read_only: bool,
-        /// Input paths must be inside `data_dir`.
-        pub confine: bool,
-        /// Devices of this machine (of the server's machine in proxy mode).
-        pub devices: Devices,
-        /// What runs with `device: auto` can use: f16 inference, tensor cores, mixed-precision training (`amp`, with
-        /// the reason when it is not available). `/api/system`'s `capabilities` (`null` from a server too old to
-        /// report it).
-        pub capabilities: Option<Capabilities>,
-        /// Model scales.
-        pub scales: Vec<ScaleInfo>,
+        version: String => "FOLO version.",
+        mode: String => "`embedded`, `mock` or `proxy`.",
+        server: Option<String> => "The `folo serve` this server forwards to (proxy mode).",
+        data_dir: Option<String> => "Where FOLO keeps datasets, runs, models and exports, with `/` separators. In proxy mode the server's\n(`/api/system`'s `data_dir`; `null` for a server too old to report it).",
+        read_only: bool => "Mutating tools are disabled.",
+        confine: bool => "Input paths must be inside `data_dir`.",
+        devices: Devices => "Devices of this machine (of the server's machine in proxy mode).",
+        capabilities: Option<Capabilities> => "What runs with `device: auto` can use: f16 inference, tensor cores, mixed-precision training (`amp`, with\nthe reason when it is not available). `/api/system`'s `capabilities` (`null` from a server too old to\nreport it).",
+        scales: Vec<ScaleInfo> => "Model scales.",
     }
 }
 
@@ -495,11 +404,6 @@ pub struct Page<T> {
 
 /// Rebuilds the summary of a val report (kept here so `compare_runs` and `val` describe metrics the same way).
 pub fn metrics_of(v: &ValMetrics) -> ModelMetrics {
-    ModelMetrics {
-        map50: v.map50,
-        map50_95: v.map50_95,
-        precision: v.precision,
-        recall: v.recall,
-        best_f1_conf: v.best_f1_conf,
-    }
+    let &ValMetrics { map50, map50_95, precision, recall, best_f1_conf, .. } = v;
+    ModelMetrics { map50, map50_95, precision, recall, best_f1_conf }
 }

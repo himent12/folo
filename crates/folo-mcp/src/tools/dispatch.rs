@@ -47,12 +47,16 @@ impl CallIds {
             .unwrap_or_default();
         Self {
             dataset_id: take("dataset_id"),
-            model_id: take("model_id")
-                .or_else(|| (tool == "train").then(|| take("weights")).flatten())
-                .or_else(|| (tool == "world_train").then(|| take("vae_id")).flatten()),
-            run_id: take("run_id")
-                .or_else(|| (tool == "train").then(|| take("resume_run_id")).flatten())
-                .or_else(|| (tool == "world_train").then(|| take("stop_run_id")).flatten()),
+            model_id: take("model_id").or_else(|| match tool {
+                "train" => take("weights"),
+                "world_train" => take("vae_id"),
+                _ => None,
+            }),
+            run_id: take("run_id").or_else(|| match tool {
+                "train" => take("resume_run_id"),
+                "world_train" => take("stop_run_id"),
+                _ => None,
+            }),
             run_ids,
         }
     }
@@ -71,14 +75,6 @@ impl CallIds {
             "world_run_not_found" => self.run_id.clone().map(NotFoundTarget::WorldRun),
             _ => None,
         }
-    }
-}
-
-fn format_suggestion(id: &str, name: &str) -> String {
-    if name.is_empty() || name == id {
-        format!("did you mean `{id}`?")
-    } else {
-        format!("did you mean `{id}` ({})?", short(name, 48))
     }
 }
 
@@ -179,50 +175,41 @@ impl Inner {
 
     /// Appends a fuzzy `"did you mean ...?"` suggestion to `e.body.hint` on matching `*_not_found` errors.
     pub(crate) async fn enrich_not_found(&self, mut e: Error, target: NotFoundTarget) -> Error {
+        macro_rules! pairs {
+            ($iter:expr) => {
+                Ok($iter.into_iter().map(|x| (x.id, x.name)).collect::<Vec<_>>())
+            };
+        }
         let fetched = match (e.body.code.as_str(), &target) {
             ("dataset_not_found", NotFoundTarget::Dataset(id)) if within_suggest_limit(id) => {
                 let c = self.confinement.clone();
                 self.blocking(move |s| {
-                    Ok(s.list_datasets()?
-                        .into_iter()
-                        .filter(|d| c.dataset_fresh(s, &d.id).is_ok())
-                        .map(|d| (d.id, d.name))
-                        .collect())
+                    pairs!(s.list_datasets()?.into_iter().filter(|d| c.dataset_fresh(s, &d.id).is_ok()))
                 })
                 .await
             }
             ("model_not_found", NotFoundTarget::Model(id)) if within_suggest_limit(id) => {
-                self.blocking(|s| Ok(s.list_models()?.into_iter().map(|m| (m.id, m.name)).collect())).await
+                self.blocking(|s| pairs!(s.list_models()?)).await
             }
             ("run_not_found", NotFoundTarget::Run(id)) if within_suggest_limit(id) => {
-                self.blocking(|s| Ok(s.list_runs()?.into_iter().map(|r| (r.id, r.name)).collect())).await
+                self.blocking(|s| pairs!(s.list_runs()?)).await
             }
             ("run_not_found", NotFoundTarget::Runs(ids)) if ids.first().is_some_and(Option::is_some) => {
-                self.blocking(|s| Ok(s.list_runs()?.into_iter().map(|r| (r.id, r.name)).collect())).await
+                self.blocking(|s| pairs!(s.list_runs()?)).await
             }
             ("world_dataset_not_found", NotFoundTarget::WorldDataset(id)) if within_suggest_limit(id) => {
                 let c = self.confinement.clone();
-                self.blocking(move |s| {
-                    Ok(c.filter_world_datasets(s.worlds()?.list_datasets()?)?
-                        .into_iter()
-                        .map(|d| (d.id, d.name))
-                        .collect())
-                })
-                .await
+                self.blocking(move |s| pairs!(c.filter_world_datasets(s.worlds()?.list_datasets()?)?)).await
             }
             ("world_model_not_found", NotFoundTarget::WorldModel(id)) if within_suggest_limit(id) => {
-                self.blocking(|s| {
-                    Ok(s.worlds()?.list_models()?.into_iter().map(|m| (m.id, m.name)).collect())
-                })
-                .await
+                self.blocking(|s| pairs!(s.worlds()?.list_models()?)).await
             }
             ("world_run_not_found", NotFoundTarget::WorldRun(id)) if within_suggest_limit(id) => {
-                self.blocking(|s| Ok(s.worlds()?.list_runs()?.into_iter().map(|r| (r.id, r.name)).collect()))
-                    .await
+                self.blocking(|s| pairs!(s.worlds()?.list_runs()?)).await
             }
             _ => return e,
         };
-        let Ok(items): Result<Vec<(String, String)>, _> = fetched else { return e };
+        let Ok(items) = fetched else { return e };
         let needle = match &target {
             NotFoundTarget::Dataset(id)
             | NotFoundTarget::Model(id)
@@ -236,12 +223,13 @@ impl Inner {
                 .and_then(Option::as_deref),
         };
         if let Some((cid, name)) = needle.and_then(|n| closest_named(n, &items)) {
-            let extra = format_suggestion(cid, name);
+            let extra = if name.is_empty() || name == cid {
+                format!("did you mean `{cid}`?")
+            } else {
+                format!("did you mean `{cid}` ({})?", short(name, 48))
+            };
             match &mut e.body.hint {
-                Some(h) if !h.is_empty() => {
-                    h.push_str("; ");
-                    h.push_str(&extra);
-                }
+                Some(h) if !h.is_empty() => h.push_str(&format!("; {extra}")),
                 slot => *slot = Some(extra),
             }
         }
@@ -260,7 +248,7 @@ impl Inner {
     /// Resolves an input path on the blocking pool (canonicalisation touches the disk).
     pub(super) async fn resolve(&self, input: String) -> Result<std::path::PathBuf, Error> {
         let paths = self.paths.clone();
-        tokio::task::spawn_blocking(move || paths.resolve(&input)).await.map_err(join)?
+        run_blocking(move || paths.resolve(&input)).await
     }
 }
 
@@ -270,6 +258,12 @@ fn mcp_code(mut e: Error) -> Error {
         e.body.hint.get_or_insert_with(|| "check the tool's inputSchema (tools/list)".into());
     }
     e
+}
+
+pub(super) async fn run_blocking<T: Send + 'static>(
+    f: impl FnOnce() -> Result<T, Error> + Send + 'static,
+) -> Result<T, Error> {
+    tokio::task::spawn_blocking(f).await.map_err(join)?
 }
 
 pub(crate) fn join(e: tokio::task::JoinError) -> Error {

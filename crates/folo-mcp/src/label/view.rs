@@ -41,13 +41,21 @@ pub fn class_color(c: u32) -> [u8; 3] {
     CLASS_COLORS[c as usize % CLASS_COLORS.len()]
 }
 
-fn fill(img: &mut RgbImage, x1: i64, y1: i64, x2: i64, y2: i64, c: [u8; 3]) {
+pub(crate) fn fill(img: &mut RgbImage, x1: i64, y1: i64, x2: i64, y2: i64, c: [u8; 3]) {
     let (w, h) = (img.width() as i64, img.height() as i64);
     for y in y1.max(0)..y2.min(h) {
         for x in x1.max(0)..x2.min(w) {
             img.put_pixel(x as u32, y as u32, Rgb(c));
         }
     }
+}
+
+pub(crate) fn encode_jpeg(img: &RgbImage, quality: u8, what: &str) -> Result<Vec<u8>, Error> {
+    let mut out = Cursor::new(Vec::new());
+    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, quality)
+        .encode_image(img)
+        .map_err(|e| Error::internal(format!("encoding {what}: {e}")))?;
+    Ok(out.into_inner())
 }
 
 /// One box to draw: its class and unrounded corners in view pixels.
@@ -67,11 +75,7 @@ pub fn render(jpeg: &[u8], frame: [u32; 2], boxes: &[DrawBox]) -> Result<Vec<u8>
         img = image::imageops::resize(&img, frame[0], frame[1], image::imageops::FilterType::Triangle);
     }
     draw(&mut img, boxes);
-    let mut out = Cursor::new(Vec::new());
-    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 82)
-        .encode_image(&img)
-        .map_err(|e| Error::internal(format!("encoding the view: {e}")))?;
-    Ok(out.into_inner())
+    encode_jpeg(&img, 82, "the view")
 }
 
 /// Draws edge pixel ticks and numbered class-coloured boxes.
@@ -140,9 +144,7 @@ mod tests {
         );
         assert_eq!((*img.get_pixel(101, 98), *img.get_pixel(50, 1)), (c, Rgb([255; 3])));
         assert_eq!((tick_step(400), tick_step(1024)), (50, 100));
-        let mut out = Cursor::new(Vec::new());
-        image::codecs::jpeg::JpegEncoder::new(&mut out).encode_image(&img).unwrap();
-        let jpeg = out.into_inner();
+        let jpeg = encode_jpeg(&img, 75, "test").unwrap();
         for w in [400, 401] {
             let drawn = render(&jpeg, [w, 200], &[]).unwrap();
             assert_eq!(

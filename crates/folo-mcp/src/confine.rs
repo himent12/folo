@@ -2,6 +2,7 @@
 //! reporting (`path_outside_data_dir`) and local-proxy manifest/symlink verification.
 
 use std::collections::{HashMap, HashSet};
+use std::ffi::OsStr;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -24,28 +25,22 @@ fn parse_legacy_ipv4(host: &str) -> Option<std::net::Ipv4Addr> {
     let nums: Vec<u64> = parts
         .into_iter()
         .map(|s| {
-            if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
-                (!hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit()))
-                    .then(|| u64::from_str_radix(hex, 16).ok())
-                    .flatten()
-            } else if s.len() > 1 && s.starts_with('0') {
-                s.bytes().all(|b| matches!(b, b'0'..=b'7')).then(|| u64::from_str_radix(s, 8).ok()).flatten()
-            } else {
-                s.bytes().all(|b| b.is_ascii_digit()).then(|| s.parse::<u64>().ok()).flatten()
-            }
+            let (raw, radix, ok): (&str, u32, fn(u8) -> bool) =
+                if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+                    (hex, 16, |b| b.is_ascii_hexdigit())
+                } else if s.len() > 1 && s.starts_with('0') {
+                    (s, 8, |b| matches!(b, b'0'..=b'7'))
+                } else {
+                    (s, 10, |b| b.is_ascii_digit())
+                };
+            (!raw.is_empty() && raw.bytes().all(ok)).then(|| u64::from_str_radix(raw, radix).ok()).flatten()
         })
         .collect::<Option<_>>()?;
-    let addr = match nums.as_slice() {
-        [a] if *a <= 0xffff_ffff => *a as u32,
-        [a, b] if *a <= 0xff && *b <= 0x00ff_ffff => ((*a as u32) << 24) | (*b as u32),
-        [a, b, c] if *a <= 0xff && *b <= 0xff && *c <= 0xffff => {
-            ((*a as u32) << 24) | ((*b as u32) << 16) | (*c as u32)
-        }
-        [a, b, c, d] if *a <= 0xff && *b <= 0xff && *c <= 0xff && *d <= 0xff => {
-            ((*a as u32) << 24) | ((*b as u32) << 16) | ((*c as u32) << 8) | (*d as u32)
-        }
-        _ => return None,
-    };
+    let (&last, head) = nums.split_last()?;
+    if head.iter().any(|&x| x > 0xff) || last > (1u64 << (32 - 8 * head.len())) - 1 {
+        return None;
+    }
+    let addr = head.iter().enumerate().fold(last as u32, |acc, (i, &x)| acc | ((x as u32) << (24 - 8 * i)));
     Some(std::net::Ipv4Addr::from(addr))
 }
 
@@ -62,29 +57,21 @@ fn is_local_hostname(host: &str) -> bool {
 /// loopback literals, local hostname, empty host, or non-http(s) scheme).
 pub(crate) fn is_local_url(url: &str) -> bool {
     let rest = match url.split_once("://") {
-        Some((scheme, after))
-            if scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https") =>
-        {
-            after
-        }
+        Some((s, after)) if s.eq_ignore_ascii_case("http") || s.eq_ignore_ascii_case("https") => after,
         Some(_) => return true,
         None => url,
     };
     let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
     let authority = authority.rsplit('@').next().unwrap_or(authority);
-    let host = if let Some(after) = authority.strip_prefix('[') {
-        after.split(']').next().unwrap_or("").split('%').next().unwrap_or("")
-    } else {
-        authority.split(':').next().unwrap_or("")
+    let host = match authority.strip_prefix('[') {
+        Some(after) => after.split(']').next().unwrap_or("").split('%').next().unwrap_or(""),
+        None => authority.split(':').next().unwrap_or(""),
     };
     let trimmed = host.trim_end_matches('.');
-    if trimmed.is_empty() {
-        return true;
-    }
-    let suffix = b".localhost";
-    if trimmed.eq_ignore_ascii_case("localhost")
-        || (trimmed.len() > suffix.len()
-            && trimmed.as_bytes()[trimmed.len() - suffix.len()..].eq_ignore_ascii_case(suffix))
+    if trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("localhost")
+        || (trimmed.len() > 10
+            && trimmed.as_bytes()[trimmed.len() - 10..].eq_ignore_ascii_case(b".localhost"))
         || is_local_hostname(trimmed)
     {
         return true;
@@ -110,7 +97,6 @@ struct ProxyTag {
 
 type DatasetVerdict = (Option<ProxyTag>, Result<(), Error>);
 type JobCheck = (u64, Result<(), Error>);
-
 const WALK_PAGE: u64 = 1000;
 
 fn is_not_found<T>(r: std::io::Result<T>) -> bool {
@@ -119,6 +105,13 @@ fn is_not_found<T>(r: std::io::Result<T>) -> bool {
 
 fn forbidden(msg: impl Into<String>) -> Error {
     Error::new(StatusCode::FORBIDDEN, "path_outside_data_dir", msg).hint(CONFINE_HINT)
+}
+
+fn prefix_outside(mut e: Error, prefix: &str) -> Error {
+    if e.body.code == "path_outside_data_dir" {
+        e.body.message = format!("{prefix}: {}", e.body.message);
+    }
+    e
 }
 
 fn resolve_under(base: &Path, file: &str) -> PathBuf {
@@ -190,6 +183,10 @@ impl Confinement {
         Ok(is_not_found(std::fs::symlink_metadata(p)) && is_not_found(std::fs::canonicalize(p)))
     }
 
+    fn skip_local(&self) -> Result<bool, Error> {
+        Ok(!self.policy.confine || self.is_verified_remote_proxy()?)
+    }
+
     fn check_yolo_sidecars(
         &self,
         base: &Path,
@@ -228,18 +225,16 @@ impl Confinement {
             descend: &[&[&str]],
             wrap: &dyn Fn(Error) -> Error,
         ) -> Result<(), Error> {
-            let read_err = |e: std::io::Error| {
-                wrap(forbidden(format!("cannot inspect dataset folder {}: {e}", dir.display())))
-            };
-            for entry in std::fs::read_dir(dir).map_err(read_err)? {
-                let entry = entry.map_err(read_err)?;
+            let io_err = |e| wrap(forbidden(format!("cannot inspect dataset folder {}: {e}", dir.display())));
+            for entry in std::fs::read_dir(dir).map_err(io_err)? {
+                let entry = entry.map_err(io_err)?;
                 let p = entry.path();
                 policy.check_path_if_present(&p).map_err(wrap)?;
-                if let Some((allowed, rest)) = descend.split_first() {
-                    let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
-                    if allowed.contains(&name.as_str()) && p.is_dir() {
-                        check_dir(policy, &p, rest, wrap)?;
-                    }
+                if let Some((allowed, rest)) = descend.split_first()
+                    && allowed.contains(&entry.file_name().to_string_lossy().to_ascii_lowercase().as_str())
+                    && p.is_dir()
+                {
+                    check_dir(policy, &p, rest, wrap)?;
                 }
             }
             Ok(())
@@ -277,11 +272,9 @@ impl Confinement {
                 }
                 let mut entries: Vec<PathBuf> = std::fs::read_dir(p)
                     .ok()?
-                    .collect::<std::io::Result<Vec<_>>>()
-                    .ok()?
-                    .into_iter()
-                    .map(|e| e.path())
-                    .collect();
+                    .map(|e| e.map(|e| e.path()))
+                    .collect::<std::io::Result<_>>()
+                    .ok()?;
                 entries.sort();
                 for child in entries {
                     let md = std::fs::symlink_metadata(&child).ok()?;
@@ -365,7 +358,7 @@ impl Confinement {
     /// `Ok` when dataset `id` reads nothing outside the data dir (verifying cached local-proxy tags via
     /// [`Self::canonical_signature`] before [`folo_server::Fingerprint`]). Blocking.
     pub fn dataset(&self, store: &dyn Store, id: &str) -> Result<(), Error> {
-        if !self.policy.confine || self.is_verified_remote_proxy()? {
+        if self.skip_local()? {
             return Ok(());
         }
         if self.proxy.is_some() {
@@ -393,10 +386,10 @@ impl Confinement {
 
     /// Revalidates dataset `id` without trusting a cached verdict, refreshing the cache. Blocking.
     pub fn dataset_fresh(&self, store: &dyn Store, id: &str) -> Result<(), Error> {
-        if !self.policy.confine || self.is_verified_remote_proxy()? {
+        if self.skip_local()? {
             return Ok(());
         }
-        let prefetched = if self.proxy.is_some() { Some(self.lookup_registry(store, id)?) } else { None };
+        let prefetched = self.proxy.is_some().then(|| self.lookup_registry(store, id)).transpose()?;
         self.scan_and_cache(store, id, prefetched)
     }
 
@@ -427,15 +420,11 @@ impl Confinement {
                 Ok(())
             }
             Err(e) => {
-                if e.body.code == "path_outside_data_dir" {
-                    let mut cache = self.cache.lock().unwrap();
-                    if self.proxy.is_some() {
-                        cache.remove(id);
-                    } else {
-                        cache.insert(id.to_string(), (None, Err(e.clone())));
-                    }
-                } else if e.body.code == "dataset_not_found" {
-                    self.cache.lock().unwrap().remove(id);
+                let mut cache = self.cache.lock().unwrap();
+                if e.body.code == "path_outside_data_dir" && self.proxy.is_none() {
+                    cache.insert(id.to_string(), (None, Err(e.clone())));
+                } else if matches!(e.body.code.as_str(), "path_outside_data_dir" | "dataset_not_found") {
+                    cache.remove(id);
                 }
                 Err(e)
             }
@@ -459,13 +448,11 @@ impl Confinement {
         {
             return r.clone();
         }
-        let r = self.policy.check_files(files.iter().map(PathBuf::as_path)).map_err(|mut e| {
-            if e.body.code == "path_outside_data_dir" {
-                e.body.message =
-                    format!("labeling job '{id}' has images outside the data dir: {}", e.body.message);
-            }
-            e
-        });
+        let prefix = format!("labeling job '{id}' has images outside the data dir");
+        let r = self
+            .policy
+            .check_files(files.iter().map(PathBuf::as_path))
+            .map_err(|e| prefix_outside(e, &prefix));
         if r.as_ref().err().is_none_or(|e| e.body.code == "path_outside_data_dir") {
             self.jobs.lock().unwrap().insert(id.to_string(), (key, r.clone()));
         }
@@ -605,12 +592,13 @@ fn resolve_dotdot(p: &Path) -> PathBuf {
     let abs = std::path::absolute(&spelled).unwrap_or(spelled);
     let mut out = PathBuf::new();
     for c in abs.components() {
-        match c {
-            Component::CurDir => {}
-            Component::Normal(s) if s == "." => {}
-            Component::ParentDir => push_parent(&mut out),
-            Component::Normal(s) if s == ".." => push_parent(&mut out),
-            other => out.push(other),
+        if c == Component::CurDir || c == Component::Normal(OsStr::new(".")) {
+            continue;
+        }
+        if c == Component::ParentDir || c == Component::Normal(OsStr::new("..")) {
+            push_parent(&mut out);
+        } else {
+            out.push(c);
         }
     }
     out
@@ -625,21 +613,21 @@ impl LabelPaths {
     fn new(root: &Path) -> Self {
         let resolved = resolve_dotdot(root);
         let comps: Vec<Component> = resolved.components().collect();
-        let mirror = comps.iter().rposition(|c| c.as_os_str() == std::ffi::OsStr::new("images")).map(|i| {
-            let mut mirror: PathBuf = comps[..i].iter().collect();
-            mirror.push("labels");
-            mirror.extend(&comps[i + 1..]);
-            mirror
+        let mirror = comps.iter().rposition(|c| c.as_os_str() == OsStr::new("images")).map(|i| {
+            let mut m: PathBuf = comps[..i].iter().collect();
+            m.push("labels");
+            m.extend(&comps[i + 1..]);
+            m
         });
-        LabelPaths { beside: mirror.as_ref().is_some_and(|m| !m.is_dir()), root: resolved }
+        LabelPaths { beside: mirror.is_some_and(|m| !m.is_dir()), root: resolved }
     }
 
     fn of(&self, image: &Path) -> PathBuf {
         let resolved = resolve_dotdot(image);
         let beside = self.beside
-            && resolved.strip_prefix(&self.root).is_ok_and(|below| {
-                !below.components().any(|c| c.as_os_str() == std::ffi::OsStr::new("images"))
-            });
+            && resolved
+                .strip_prefix(&self.root)
+                .is_ok_and(|below| !below.components().any(|c| c.as_os_str() == OsStr::new("images")));
         if beside { resolved.with_extension("txt") } else { folo_data::label_path_for(&resolved) }
     }
 }
@@ -656,11 +644,8 @@ fn minimize_watched(dirs: Vec<PathBuf>) -> Vec<PathBuf> {
     out
 }
 
-fn in_dataset(mut e: Error, id: &str) -> Error {
-    if e.body.code == "path_outside_data_dir" {
-        e.body.message = format!("dataset '{id}' reads files outside the data dir: {}", e.body.message);
-    }
-    e
+fn in_dataset(e: Error, id: &str) -> Error {
+    prefix_outside(e, &format!("dataset '{id}' reads files outside the data dir"))
 }
 
 #[path = "confine_world.rs"]

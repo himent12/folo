@@ -101,105 +101,63 @@ dto_structs! {
     }
 }
 
-defaults! { fn default_true() -> bool = true; }
+use super::default_true;
 
-args_structs! {
+mcp_args! {
     /// `audit_dataset`.
     AuditDatasetArgs {
-        /// Dataset id.
-        pub dataset_id: String,
-        /// Enable 64-bit dHash perceptual near-duplicate and cross-split leakage detection (default true).
-        #[serde(default = "default_true")] pub perceptual: bool,
-        /// Maximum Hamming distance (0..=64) for perceptual near-duplicates (requires `perceptual: true`; default 6).
-        #[serde(default)] #[schemars(range(min = 0, max = 64))] pub dhash_threshold: Option<u32>,
-        /// Maximum example groups returned per category (1..=50, default 20).
-        #[serde(default)] #[schemars(range(min = 1, max = 50))] pub max_groups: Option<usize>,
+        dataset_id: String => "Dataset id.",
+        #[serde(default = "default_true")] perceptual: bool => "Enable 64-bit dHash perceptual near-duplicate and cross-split leakage detection (default true).",
+        #[serde(default)] #[schemars(range(min = 0, max = 64))] dhash_threshold: Option<u32> => "Maximum Hamming distance (0..=64) for perceptual near-duplicates (requires `perceptual: true`; default 6).",
+        #[serde(default)] #[schemars(range(min = 1, max = 50))] max_groups: Option<usize> => "Maximum example groups returned per category (1..=50, default 20).",
     }
     /// `merge_datasets`.
     MergeDatasetsArgs {
-        /// 2 to 32 registered dataset ids to merge.
-        #[schemars(length(min = 2, max = 32))] pub dataset_ids: Vec<String>,
-        /// Display name for the merged dataset.
-        pub name: String,
-        /// Class-name normalization (`exact` or `case-and-whitespace`).
-        #[serde(default)] pub normalize: ClassNormalizeMode,
-        /// Optional class map (`source -> target`, or `source -> null` to drop that class).
-        #[serde(default)] pub class_map: Option<BTreeMap<String, Option<String>>>,
-        /// Drop boxes whose class is absent from `class_map`.
-        #[serde(default)] pub drop_unmapped: bool,
-        /// Drop images that become empty after dropping unmapped boxes.
-        #[serde(default)] pub drop_empty_images: bool,
-        /// Split strategy (`preserve`, `pool-to-train`, or `stratified`).
-        #[serde(default)] pub splits: MergeSplitMode,
-        /// Validation fraction for `splits: "stratified"` (0..=1, default 0.2).
-        #[serde(default)] pub val: Option<f64>,
-        /// Test fraction for `splits: "stratified"` (0..=1, default 0.0).
-        #[serde(default)] pub test: Option<f64>,
-        /// Deterministic RNG seed for `splits: "stratified"`.
-        #[serde(default)] pub seed: Option<u64>,
-        /// Filename collision handling (`prefix-on-collision` or `always-prefix`).
-        #[serde(default)] pub collisions: MergeCollisionMode,
-        /// Optional per-source filename prefixes (same length as `dataset_ids`).
-        #[serde(default)] pub source_prefixes: Option<Vec<String>>,
+        #[schemars(length(min = 2, max = 32))] dataset_ids: Vec<String> => "2 to 32 registered dataset ids to merge.",
+        name: String => "Display name for the merged dataset.",
+        #[serde(default)] normalize: ClassNormalizeMode => "Class-name normalization (`exact` or `case-and-whitespace`).",
+        #[serde(default)] class_map: Option<BTreeMap<String, Option<String>>> => "Optional class map (`source -> target`, or `source -> null` to drop that class).",
+        #[serde(default)] drop_unmapped: bool => "Drop boxes whose class is absent from `class_map`.",
+        #[serde(default)] drop_empty_images: bool => "Drop images that become empty after dropping unmapped boxes.",
+        #[serde(default)] splits: MergeSplitMode => "Split strategy (`preserve`, `pool-to-train`, or `stratified`).",
+        #[serde(default)] val: Option<f64> => "Validation fraction for `splits: \"stratified\"` (0..=1, default 0.2).",
+        #[serde(default)] test: Option<f64> => "Test fraction for `splits: \"stratified\"` (0..=1, default 0.0).",
+        #[serde(default)] seed: Option<u64> => "Deterministic RNG seed for `splits: \"stratified\"`.",
+        #[serde(default)] collisions: MergeCollisionMode => "Filename collision handling (`prefix-on-collision` or `always-prefix`).",
+        #[serde(default)] source_prefixes: Option<Vec<String>> => "Optional per-source filename prefixes (same length as `dataset_ids`).",
     }
     /// `filter_dataset`.
     FilterDatasetArgs {
-        /// Source dataset id.
-        pub dataset_id: String,
-        /// Display name for the filtered dataset.
-        pub name: String,
-        /// Output format (`yolo` or `coco`; default `yolo`).
-        #[serde(default)] pub format: Option<DatasetFormat>,
-        /// Keep only boxes of these class names.
-        #[serde(default)] pub include_classes: Option<Vec<String>>,
-        /// Drop boxes of these class names.
-        #[serde(default)] pub exclude_classes: Option<Vec<String>>,
-        /// Class-name normalization for matching (`exact` or `case-and-whitespace`).
-        #[serde(default)] pub normalize: ClassNormalizeMode,
-        /// Compact surviving class ids to `0..K` (default true).
-        #[serde(default = "default_true")] pub compact_classes: bool,
-        /// Keep only these splits (default: all).
-        #[serde(default)] pub splits: Option<Vec<Split>>,
-        /// Minimum normalized box area (`w * h` in `0..=1`).
-        #[serde(default)] pub min_box_area: Option<f32>,
-        /// Maximum normalized box area (`w * h` in `0..=1`).
-        #[serde(default)] pub max_box_area: Option<f32>,
-        /// Minimum box pixel width (`>= 0`).
-        #[serde(default)] pub min_box_width_px: Option<f32>,
-        /// Minimum box pixel height (`>= 0`).
-        #[serde(default)] pub min_box_height_px: Option<f32>,
-        /// Maximum box pixel width (`>= 0`).
-        #[serde(default)] pub max_box_width_px: Option<f32>,
-        /// Maximum box pixel height (`>= 0`).
-        #[serde(default)] pub max_box_height_px: Option<f32>,
-        /// Minimum image width in pixels (`>= 1`).
-        #[serde(default)] #[schemars(range(min = 1))] pub min_width: Option<u32>,
-        /// Minimum image height in pixels (`>= 1`).
-        #[serde(default)] #[schemars(range(min = 1))] pub min_height: Option<u32>,
-        /// Maximum image width in pixels (`>= 1`).
-        #[serde(default)] #[schemars(range(min = 1))] pub max_width: Option<u32>,
-        /// Maximum image height in pixels (`>= 1`).
-        #[serde(default)] #[schemars(range(min = 1))] pub max_height: Option<u32>,
-        /// Drop images that have zero surviving boxes.
-        #[serde(default)] pub drop_empty_images: bool,
+        dataset_id: String => "Source dataset id.",
+        name: String => "Display name for the filtered dataset.",
+        #[serde(default)] format: Option<DatasetFormat> => "Output format (`yolo` or `coco`; default `yolo`).",
+        #[serde(default)] include_classes: Option<Vec<String>> => "Keep only boxes of these class names.",
+        #[serde(default)] exclude_classes: Option<Vec<String>> => "Drop boxes of these class names.",
+        #[serde(default)] normalize: ClassNormalizeMode => "Class-name normalization for matching (`exact` or `case-and-whitespace`).",
+        #[serde(default = "default_true")] compact_classes: bool => "Compact surviving class ids to `0..K` (default true).",
+        #[serde(default)] splits: Option<Vec<Split>> => "Keep only these splits (default: all).",
+        #[serde(default)] min_box_area: Option<f32> => "Minimum normalized box area (`w * h` in `0..=1`).",
+        #[serde(default)] max_box_area: Option<f32> => "Maximum normalized box area (`w * h` in `0..=1`).",
+        #[serde(default)] min_box_width_px: Option<f32> => "Minimum box pixel width (`>= 0`).",
+        #[serde(default)] min_box_height_px: Option<f32> => "Minimum box pixel height (`>= 0`).",
+        #[serde(default)] max_box_width_px: Option<f32> => "Maximum box pixel width (`>= 0`).",
+        #[serde(default)] max_box_height_px: Option<f32> => "Maximum box pixel height (`>= 0`).",
+        #[serde(default)] #[schemars(range(min = 1))] min_width: Option<u32> => "Minimum image width in pixels (`>= 1`).",
+        #[serde(default)] #[schemars(range(min = 1))] min_height: Option<u32> => "Minimum image height in pixels (`>= 1`).",
+        #[serde(default)] #[schemars(range(min = 1))] max_width: Option<u32> => "Maximum image width in pixels (`>= 1`).",
+        #[serde(default)] #[schemars(range(min = 1))] max_height: Option<u32> => "Maximum image height in pixels (`>= 1`).",
+        #[serde(default)] drop_empty_images: bool => "Drop images that have zero surviving boxes.",
     }
     /// `dataset_export` arguments.
     #[derive(Clone)]
     #[serde(deny_unknown_fields)]
     DatasetExportArgs {
-        /// Registered source dataset id (`list_datasets`).
-        pub dataset_id: String,
-        /// Target export format (default `"coco"`).
-        #[serde(default)] pub format: DatasetExportFormat,
-        /// Optional destination folder (defaults to `<data_dir>/exports/<dataset>-coco`). Must not exist or be empty.
-        #[serde(default)] pub out: Option<String>,
-        /// Optional subset of splits to export (`train`, `val`, `test`; omitted exports all present splits).
-        #[serde(default)] pub splits: Option<Vec<Split>>,
-        /// How images are materialized: `"copy"` (default), `"link"`, or `"reference"`.
-        #[serde(default)] pub images: DatasetExportImageMode,
-        /// Pretty-print COCO JSON files (default false, compact).
-        #[serde(default)] pub pretty: bool,
-        /// Optional description stored in the COCO `info.description` field.
-        #[serde(default)] pub description: Option<String>,
+        dataset_id: String => "Registered source dataset id (`list_datasets`).",
+        #[serde(default)] format: DatasetExportFormat => "Target export format (default `\"coco\"`).",
+        #[serde(default)] out: Option<String> => "Optional destination folder (defaults to `<data_dir>/exports/<dataset>-coco`). Must not exist or be empty.",
+        #[serde(default)] splits: Option<Vec<Split>> => "Optional subset of splits to export (`train`, `val`, `test`; omitted exports all present splits).",
+        #[serde(default)] images: DatasetExportImageMode => "How images are materialized: `\"copy\"` (default), `\"link\"`, or `\"reference\"`.",
+        #[serde(default)] pretty: bool => "Pretty-print COCO JSON files (default false, compact).",
+        #[serde(default)] description: Option<String> => "Optional description stored in the COCO `info.description` field.",
     }
 }

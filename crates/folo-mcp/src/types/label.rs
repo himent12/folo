@@ -20,14 +20,9 @@ defaults! {
     pub fn default_view_size() -> u32 = DEFAULT_VIEW_SIZE;
     fn default_log_lines() -> u32 = 5;
     fn first() -> u32 = 1;
-    fn yes() -> bool = true;
     fn default_val_fraction() -> f32 = 0.2;
-}
-fn is_first(n: &u32) -> bool {
-    *n == 1
-}
-fn is_zero(n: &u64) -> bool {
-    *n == 0
+    fn is_first(n: &u32) -> bool = *n == 1;
+    fn is_zero(n: &u64) -> bool = *n == 0;
 }
 
 dto_structs! {
@@ -115,133 +110,82 @@ impl From<&folo_api::LabelJob> for LabelRunStarted {
 
 impl From<LabelRun> for LabelRunSummary {
     fn from(r: LabelRun) -> Self {
-        Self {
-            agent: r.agent,
-            model: r.model,
-            effort: r.effort,
-            total: r.total,
-            done: r.done,
-            failed: r.failed,
-            outcome: r.outcome,
-            error: r.error,
-            hint: r.hint,
-        }
+        let LabelRun { agent, model, effort, total, done, failed, outcome, error, hint, .. } = r;
+        Self { agent, model, effort, total, done, failed, outcome, error, hint }
     }
 }
 
-id_args! { /// Tools that take only a job id.
-JobIdArgs { /// Job id, e.g. `lb_3f9a`.
-    job_id } }
+id_args! {
+    /// Tools that take only a job id.
+    JobIdArgs { job_id => "Job id, e.g. `lb_3f9a`." }
+}
 
-args_structs! {
+mcp_args! {
     /// `create_label_job`: a new job, or (with `job_id`) more images for one.
     CreateLabelJobArgs {
-        /// Add `paths` to this job instead of making one.
-        #[serde(default)] pub job_id: Option<String>,
-        /// New job: its name (also its dataset's).
-        #[serde(default)] pub name: Option<String>,
-        /// New job: class names (1 to 80).
-        #[serde(default)] pub classes: Option<Vec<String>>,
-        /// New job: what counts as each class, what to skip.
-        #[serde(default)] pub instructions: String,
-        /// Folders (recursive) or image files on the server's machine, read in place.
-        #[serde(default)] #[schemars(length(max = 100))] pub paths: Vec<String>,
+        #[serde(default)] job_id: Option<String> => "Add `paths` to this job instead of making one.",
+        #[serde(default)] name: Option<String> => "New job: its name (also its dataset's).",
+        #[serde(default)] classes: Option<Vec<String>> => "New job: class names (1 to 80).",
+        #[serde(default)] instructions: String => "New job: what counts as each class, what to skip.",
+        #[serde(default)] #[schemars(length(max = 100))] paths: Vec<String> => "Folders (recursive) or image files on the server's machine, read in place.",
     }
     /// `start_labeling`.
     StartLabelingArgs {
-        /// Job id.
-        pub job_id: String,
-        /// The agent CLI.
-        pub agent: LabelAgentId,
-        /// Default: the agent's.
-        #[serde(default)] pub model: Option<String>,
-        /// Default: the agent's.
-        #[serde(default)] pub effort: Option<LabelEffort>,
-        /// Codex's Fast tier (uses more of the plan).
-        #[serde(default)] pub fast: bool,
-        /// `all` also relabels labeled images.
-        #[serde(default)] pub scope: LabelScope,
-        /// Only these images (e.g. a sample, or again with a `note`).
-        #[serde(default)] pub image_ids: Option<Vec<String>>,
-        /// An instruction for this run only.
-        #[serde(default)] pub note: String,
-        /// Images per agent call (1 to 16).
-        #[serde(default)] pub batch: Option<u32>,
-        /// Agent calls in flight (1 to 8).
-        #[serde(default)] pub parallel: Option<u32>,
+        job_id: String => "Job id.",
+        agent: LabelAgentId => "The agent CLI.",
+        #[serde(default)] model: Option<String> => "Default: the agent's.",
+        #[serde(default)] effort: Option<LabelEffort> => "Default: the agent's.",
+        #[serde(default)] fast: bool => "Codex's Fast tier (uses more of the plan).",
+        #[serde(default)] scope: LabelScope => "`all` also relabels labeled images.",
+        #[serde(default)] image_ids: Option<Vec<String>> => "Only these images (e.g. a sample, or again with a `note`).",
+        #[serde(default)] note: String => "An instruction for this run only.",
+        #[serde(default)] batch: Option<u32> => "Images per agent call (1 to 16).",
+        #[serde(default)] parallel: Option<u32> => "Agent calls in flight (1 to 8).",
     }
     /// `label_status`.
     LabelStatusArgs {
-        /// Job id.
-        pub job_id: String,
-        /// Last log lines to include.
-        #[serde(default = "default_log_lines")] #[schemars(range(max = 50))] pub log_lines: u32,
+        job_id: String => "Job id.",
+        #[serde(default = "default_log_lines")] #[schemars(range(max = 50))] log_lines: u32 => "Last log lines to include.",
     }
     /// `list_label_images`.
     ListLabelImagesArgs {
-        /// Job id.
-        pub job_id: String,
-        /// Only this status.
-        #[serde(default)] pub status: Option<LabelImageStatus>,
-        /// Only reviewed or not reviewed images.
-        #[serde(default)] pub reviewed: Option<bool>,
-        /// Add each image's `boxes` (pixels of its default view, `size`) and `revision`.
-        #[serde(default)] pub include_boxes: bool,
-        /// `next_cursor` of the previous page.
-        #[serde(default)] pub cursor: Option<String>,
-        /// Page size.
-        #[serde(default)] #[schemars(range(min = 1, max = 200))] pub limit: Option<u32>,
+        job_id: String => "Job id.",
+        #[serde(default)] status: Option<LabelImageStatus> => "Only this status.",
+        #[serde(default)] reviewed: Option<bool> => "Only reviewed or not reviewed images.",
+        #[serde(default)] include_boxes: bool => "Add each image's `boxes` (pixels of its default view, `size`) and `revision`.",
+        #[serde(default)] cursor: Option<String> => "`next_cursor` of the previous page.",
+        #[serde(default)] #[schemars(range(min = 1, max = 200))] limit: Option<u32> => "Page size.",
     }
     /// `view_label_image`.
     ViewLabelImageArgs {
-        /// Job id.
-        pub job_id: String,
-        /// Default: the next image to review.
-        #[serde(default)] pub image_id: Option<String>,
-        /// Long side of the view, pixels.
-        #[serde(default = "default_view_size")] #[schemars(range(min = 256, max = 1568))] pub size: u32,
-        /// First box (1-based) to list; a dense image lists 300 at a time.
-        #[serde(default = "first")] #[schemars(range(min = 1))] pub from: u32,
+        job_id: String => "Job id.",
+        #[serde(default)] image_id: Option<String> => "Default: the next image to review.",
+        #[serde(default = "default_view_size")] #[schemars(range(min = 256, max = 1568))] size: u32 => "Long side of the view, pixels.",
+        #[serde(default = "first")] #[schemars(range(min = 1))] from: u32 => "First box (1-based) to list; a dense image lists 300 at a time.",
     }
     /// `set_label_boxes`: either `boxes`, or edits of the current boxes by their view number.
     SetLabelBoxesArgs {
-        /// Job id.
-        pub job_id: String,
-        /// Image id.
-        pub image_id: String,
-        /// The `revision` the edit was made on (required).
-        #[serde(default)] pub expect: Option<String>,
-        /// The `size` of the view the coordinates were read on; required with boxes or add.
-        #[serde(default)] pub size: Option<[u32; 2]>,
-        /// All the image's boxes (`[]`: none).
-        #[serde(default)] pub boxes: Option<Vec<PxBox>>,
-        /// `[number, class]`: give box `number` another class.
-        #[serde(default)] pub relabel: Vec<[u32; 2]>,
-        /// Numbers of boxes to delete.
-        #[serde(default)] pub remove: Vec<u32>,
-        /// Boxes to append.
-        #[serde(default)] pub add: Vec<PxBox>,
+        job_id: String => "Job id.",
+        image_id: String => "Image id.",
+        #[serde(default)] expect: Option<String> => "The `revision` the edit was made on (required).",
+        #[serde(default)] size: Option<[u32; 2]> => "The `size` of the view the coordinates were read on; required with boxes or add.",
+        #[serde(default)] boxes: Option<Vec<PxBox>> => "All the image's boxes (`[]`: none).",
+        #[serde(default)] relabel: Vec<[u32; 2]> => "`[number, class]`: give box `number` another class.",
+        #[serde(default)] remove: Vec<u32> => "Numbers of boxes to delete.",
+        #[serde(default)] add: Vec<PxBox> => "Boxes to append.",
     }
     /// `review_label_images`.
     ReviewLabelImagesArgs {
-        /// Job id.
-        pub job_id: String,
-        /// Labeled images whose boxes are right.
-        #[schemars(length(min = 1, max = 500))] pub image_ids: Vec<String>,
-        /// `false` takes the mark back.
-        #[serde(default = "yes")] pub reviewed: bool,
-        /// Image id → the `revision` it was checked on.
-        #[serde(default)] pub expect: std::collections::BTreeMap<String, String>,
+        job_id: String => "Job id.",
+        #[schemars(length(min = 1, max = 500))] image_ids: Vec<String> => "Labeled images whose boxes are right.",
+        #[serde(default = "super::default_true")] reviewed: bool => "`false` takes the mark back.",
+        #[serde(default)] expect: std::collections::BTreeMap<String, String> => "Image id → the `revision` it was checked on.",
     }
     /// `export_label_dataset`.
     ExportLabelDatasetArgs {
-        /// Job id.
-        pub job_id: String,
-        /// Default: the job's name.
-        #[serde(default)] pub name: Option<String>,
-        /// Share of the images in the val split (0 to 0.5).
-        #[serde(default = "default_val_fraction")] pub val_fraction: f32,
-        /// Seed of the train / val shuffle.
-        #[serde(default)] pub seed: u64,
+        job_id: String => "Job id.",
+        #[serde(default)] name: Option<String> => "Default: the job's name.",
+        #[serde(default = "default_val_fraction")] val_fraction: f32 => "Share of the images in the val split (0 to 0.5).",
+        #[serde(default)] seed: u64 => "Seed of the train / val shuffle.",
     }
 }
