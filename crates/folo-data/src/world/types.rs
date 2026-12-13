@@ -34,10 +34,8 @@ impl ActionSpace {
                 if names.is_empty() {
                     return Err(DataError::Config("discrete action space needs at least one action".into()));
                 }
-                for (i, n) in names.iter().enumerate() {
-                    if n.trim().is_empty() {
-                        return Err(DataError::Config(format!("discrete action {i} has an empty name")));
-                    }
+                if let Some((i, _)) = names.iter().enumerate().find(|(_, n)| n.trim().is_empty()) {
+                    return Err(DataError::Config(format!("discrete action {i} has an empty name")));
                 }
                 Ok(())
             }
@@ -46,12 +44,13 @@ impl ActionSpace {
                     return Err(DataError::Config("continuous action space needs dim >= 1".into()));
                 }
                 if names.len() != *dim || low.len() != *dim || high.len() != *dim {
-                    return Err(DataError::Config(format!(
+                    let msg = format!(
                         "continuous action space mismatch: dim={dim}, names={}, low={}, high={}",
                         names.len(),
                         low.len(),
                         high.len()
-                    )));
+                    );
+                    return Err(DataError::Config(msg));
                 }
                 for i in 0..*dim {
                     if names[i].trim().is_empty() {
@@ -108,7 +107,7 @@ impl ActionSpace {
         }
     }
 
-    /// Neutral / no-op default action for this space (`0` for discrete, `0.0` clamped to `[low, high]` for continuous).
+    /// Neutral / no-op default action (`0` for discrete, `0.0` clamped to `[low, high]` for continuous).
     pub fn default_action(&self) -> Action {
         match self {
             ActionSpace::Discrete { .. } => Action::Discrete(0),
@@ -164,9 +163,9 @@ impl DoneFlag {
     /// Converts a wire byte (`0`, `1`, `2`) into a [`DoneFlag`].
     pub fn from_u8(v: u8) -> Option<Self> {
         match v {
-            0 => Some(DoneFlag::Running),
-            1 => Some(DoneFlag::Terminated),
-            2 => Some(DoneFlag::Truncated),
+            0 => Some(Self::Running),
+            1 => Some(Self::Terminated),
+            2 => Some(Self::Truncated),
             _ => None,
         }
     }
@@ -178,7 +177,7 @@ impl DoneFlag {
 
     /// True if the episode ended (terminated or truncated).
     pub fn is_done(self) -> bool {
-        !matches!(self, DoneFlag::Running)
+        !matches!(self, Self::Running)
     }
 }
 
@@ -196,22 +195,21 @@ impl<'de> Deserialize<'de> for DoneFlag {
             fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
                 f.write_str("0, 1, 2, or \"running\"/\"terminated\"/\"truncated\"")
             }
-            fn visit_u64<E: serde::de::Error>(self, v: u64) -> std::result::Result<Self::Value, E> {
+            fn visit_u64<E: serde::de::Error>(self, v: u64) -> std::result::Result<DoneFlag, E> {
                 u8::try_from(v)
                     .ok()
                     .and_then(DoneFlag::from_u8)
                     .ok_or_else(|| E::custom(format!("invalid done flag {v} (expected 0, 1, or 2)")))
             }
-            fn visit_i64<E: serde::de::Error>(self, v: i64) -> std::result::Result<Self::Value, E> {
-                u8::try_from(v)
-                    .ok()
-                    .and_then(DoneFlag::from_u8)
-                    .ok_or_else(|| E::custom(format!("invalid done flag {v} (expected 0, 1, or 2)")))
+            fn visit_i64<E: serde::de::Error>(self, v: i64) -> std::result::Result<DoneFlag, E> {
+                let u = u64::try_from(v)
+                    .map_err(|_| E::custom(format!("invalid done flag {v} (expected 0, 1, or 2)")))?;
+                self.visit_u64(u)
             }
-            fn visit_bool<E: serde::de::Error>(self, v: bool) -> std::result::Result<Self::Value, E> {
+            fn visit_bool<E: serde::de::Error>(self, v: bool) -> std::result::Result<DoneFlag, E> {
                 Ok(if v { DoneFlag::Terminated } else { DoneFlag::Running })
             }
-            fn visit_str<E: serde::de::Error>(self, v: &str) -> std::result::Result<Self::Value, E> {
+            fn visit_str<E: serde::de::Error>(self, v: &str) -> std::result::Result<DoneFlag, E> {
                 match v {
                     "running" | "0" => Ok(DoneFlag::Running),
                     "terminated" | "1" => Ok(DoneFlag::Terminated),

@@ -183,9 +183,9 @@ impl WorldManifest {
     /// Validates all manifest fields.
     pub fn validate(&self) -> Result<()> {
         if self.format_version != WORLD_FORMAT_VERSION {
+            let v = self.format_version;
             return Err(DataError::Format(format!(
-                "unsupported world.yaml format_version {} (expected {WORLD_FORMAT_VERSION})",
-                self.format_version
+                "unsupported world.yaml format_version {v} (expected {WORLD_FORMAT_VERSION})"
             )));
         }
         if !self.fps.is_finite() || self.fps <= 0.0 {
@@ -205,8 +205,7 @@ impl WorldManifest {
                 "loose `frames` storage requires `png` or `jpeg` codec (use `packed` for `raw_rgb24`)".into(),
             ));
         }
-        self.action_space.validate()?;
-        Ok(())
+        self.action_space.validate()
     }
 }
 
@@ -219,9 +218,7 @@ pub struct WorldLocation {
     pub manifest: PathBuf,
 }
 
-/// Locates a world dataset from either a `world.yaml` / `world.yml` path or a dataset directory.
-///
-/// Checks [`crate::guard::check`] and [`crate::unfinished::check`] before returning.
+/// Locates a world dataset from a `world.yaml`/`world.yml` path or dataset directory.
 pub fn locate_world(path: &Path) -> Result<WorldLocation> {
     crate::guard::check(path).map_err(|e| DataError::io(path, e))?;
     if path.is_file() {

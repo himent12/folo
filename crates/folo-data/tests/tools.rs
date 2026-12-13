@@ -9,6 +9,10 @@ use folo_data::synthetic::{SyntheticConfig, shapes_for, write_yolo};
 use folo_data::{Dataset, Format, ImageFormat, Split, detect_format, open};
 use serde_json::json;
 
+fn check_default(p: impl AsRef<std::path::Path>) -> folo_data::check::CheckReport {
+    check(p, &CheckOptions::default()).unwrap()
+}
+
 fn kinds(report: &folo_data::check::CheckReport) -> Vec<(CheckKind, String, Option<usize>)> {
     report
         .issues
@@ -37,7 +41,7 @@ fn check_finds_every_kind_of_problem() {
     write(&t.join("images/train/corrupt.jpg"), b"\xFF\xD8\xFF\xE0 definitely not a jpeg");
     write_yolo_item(t.path(), "val", "empty.png", 8, 8, [0, 0, 200], None);
 
-    let report = check(t.path(), &CheckOptions::default()).unwrap();
+    let report = check_default(t.path());
     assert_eq!(
         (report.format, &report.classes, report.splits),
         (Format::Yolo, &vec!["a".into(), "b".into()], [4, 1, 0])
@@ -88,18 +92,17 @@ fn check_finds_label_files_whose_image_is_gone() {
     std::fs::create_dir_all(ds.join("images/val")).unwrap();
     write(&ds.join("labels/val/gone.txt"), box0);
 
-    let report = check(&ds, &CheckOptions::default()).unwrap();
+    let report = check_default(&ds);
     let orphans: Vec<_> = report.issues.iter().filter(|i| i.kind == CheckKind::MissingImage).collect();
     let names: Vec<_> = orphans.iter().map(|i| i.file.file_name().unwrap().to_string_lossy()).collect();
     assert_eq!(names, ["missing-photo.txt"], "{:?}", report.issues);
-    assert!(orphans[0].message.contains("missing-photo in images/train"));
+    assert!(orphans[0].message.contains("missing-photo in images/train") && !report.is_clean());
     assert_eq!(
         orphans[0].fix.as_deref(),
         Some(
             "delete the label file, or put its image back in images/train (and in the split's image list, if it has one)"
         )
     );
-    assert!(!report.is_clean());
 
     let listed = t.join("listed");
     write(&listed.join("data.yaml"), "train: train.txt\nnames: [a]\n");
@@ -108,12 +111,9 @@ fn check_finds_label_files_whose_image_is_gone() {
         write_png(&listed.join(format!("images/{stem}.png")), 16, 16, [0, 0, 200]);
         write(&listed.join(format!("labels/{stem}.txt")), box0);
     }
-    assert!(check(&listed, &CheckOptions::default()).unwrap().is_clean());
+    assert!(check_default(&listed).is_clean());
     write(&listed.join("labels/c.txt"), box0);
-    assert_eq!(
-        kinds(&check(&listed, &CheckOptions::default()).unwrap()),
-        [(CheckKind::MissingImage, "c.txt".into(), None)]
-    );
+    assert_eq!(kinds(&check_default(&listed)), [(CheckKind::MissingImage, "c.txt".into(), None)]);
 }
 
 #[test]
@@ -121,12 +121,7 @@ fn check_never_calls_a_label_training_reads_an_orphan() {
     let t = TempDir::new("check-orphans-clean");
     let box0 = "0 0.5 0.5 0.3 0.3\n";
     let orphans = |ds: &std::path::Path| {
-        check(ds, &CheckOptions::default())
-            .unwrap()
-            .issues
-            .into_iter()
-            .filter(|i| i.kind == CheckKind::MissingImage)
-            .collect::<Vec<_>>()
+        check_default(ds).issues.into_iter().filter(|i| i.kind == CheckKind::MissingImage).collect::<Vec<_>>()
     };
 
     let curated = t.join("curated");
@@ -204,10 +199,7 @@ fn check_treats_linked_label_folders_as_one() {
             return;
         }
     }
-    assert_eq!(
-        kinds(&check(&ds, &CheckOptions::default()).unwrap()),
-        [(CheckKind::MissingImage, "c.txt".into(), None)]
-    );
+    assert_eq!(kinds(&check_default(&ds)), [(CheckKind::MissingImage, "c.txt".into(), None)]);
 
     let out = t.join("linked-out");
     for stem in ["a", "b"] {
@@ -218,13 +210,7 @@ fn check_treats_linked_label_folders_as_one() {
     if link_folder(&out.join("labels/train"), &t.join("archive/labels/train")).is_err() {
         return;
     }
-    assert!(
-        check(&out, &CheckOptions::default())
-            .unwrap()
-            .issues
-            .iter()
-            .all(|i| i.kind != CheckKind::MissingImage)
-    );
+    assert!(check_default(&out).issues.iter().all(|i| i.kind != CheckKind::MissingImage));
 }
 
 #[test]

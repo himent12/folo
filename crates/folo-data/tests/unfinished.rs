@@ -32,45 +32,41 @@ fn assert_refused_output(err: &DataError, kind: ErrorKind) {
     );
 }
 
+fn write_small(dir: &Path) -> folo_data::Result<folo_data::synthetic::WrittenDataset> {
+    write_yolo(&small(6), dir, ImageFormat::Png)
+}
+
 #[test]
 fn a_write_stopped_part_way_is_refused_and_kept() {
     let t = TempDir::new("unfinished-midway");
     let dir = t.join("shapes");
     assert!(
-        std::panic::catch_unwind(|| write_yolo_with_progress(
-            &small(40),
-            claim(&dir).unwrap(),
-            ImageFormat::Png,
-            |done| assert!(done < 20)
-        ))
+        std::panic::catch_unwind(|| {
+            write_yolo_with_progress(&small(40), claim(&dir).unwrap(), ImageFormat::Png, |done| {
+                assert!(done < 20)
+            })
+        })
         .is_err()
     );
     let left = sorted_files(&dir);
     assert!(left.contains(&MARKER.to_string()) && left.len() > 20);
     assert_unfinished(&dir);
-
-    assert_refused_output(
-        &write_yolo(&small(6), &dir, ImageFormat::Png).unwrap_err(),
-        ErrorKind::AlreadyExists,
-    );
+    assert_refused_output(&write_small(&dir).unwrap_err(), ErrorKind::AlreadyExists);
     assert_eq!(sorted_files(&dir), left);
 
     let done = t.join("done");
-    write_yolo(&small(6), &done, ImageFormat::Png).unwrap();
+    write_small(&done).unwrap();
     assert!(!done.join(MARKER).exists() && open(&done).unwrap().split_sizes() == [5, 1, 0]);
 }
 
 #[test]
 fn a_second_writer_is_refused_and_changes_nothing() {
     let t = TempDir::new("unfinished-second");
-    write_yolo(&small(6), &t.join("src"), ImageFormat::Png).unwrap();
+    write_small(&t.join("src")).unwrap();
     let ds = open(t.join("src")).unwrap();
     let dir = t.join("busy");
     write(&dir.join(MARKER), "theirs");
-    assert_refused_output(
-        &write_yolo(&small(6), &dir, ImageFormat::Png).unwrap_err(),
-        ErrorKind::AlreadyExists,
-    );
+    assert_refused_output(&write_small(&dir).unwrap_err(), ErrorKind::AlreadyExists);
     for to in [Format::Yolo, Format::Coco] {
         assert_refused_output(
             &folo_data::convert::convert(&ds, &dir, to).unwrap_err(),
@@ -86,13 +82,13 @@ fn a_second_writer_is_refused_and_changes_nothing() {
 #[test]
 fn a_folder_filled_before_the_claim_is_refused_as_not_empty() {
     let t = TempDir::new("unfinished-filled");
-    write_yolo(&small(6), &t.join("src"), ImageFormat::Png).unwrap();
+    write_small(&t.join("src")).unwrap();
     let ds = open(t.join("src")).unwrap();
     let dir = t.join("filled");
     write(&dir.join("theirs.txt"), "theirs");
     for err in [
         claim(&dir).unwrap_err(),
-        write_yolo(&small(6), &dir, ImageFormat::Png).unwrap_err(),
+        write_small(&dir).unwrap_err(),
         folo_data::convert::convert(&ds, &dir, Format::Coco).unwrap_err(),
     ] {
         assert_refused_output(&err, ErrorKind::DirectoryNotEmpty);
@@ -107,7 +103,7 @@ fn a_folder_filled_before_the_claim_is_refused_as_not_empty() {
 fn a_yaml_pointing_into_a_marked_folder_is_refused() {
     let t = TempDir::new("unfinished-yaml");
     let dir = t.join("shapes");
-    write_yolo(&small(6), &dir, ImageFormat::Png).unwrap();
+    write_small(&dir).unwrap();
     write(&dir.join(MARKER), "");
     let outside = t.join("outside.yaml");
     write(
@@ -123,7 +119,7 @@ fn a_yaml_pointing_into_a_marked_folder_is_refused() {
 #[test]
 fn a_coco_annotation_file_of_a_marked_folder_is_refused() {
     let t = TempDir::new("unfinished-coco");
-    write_yolo(&small(6), &t.join("src"), ImageFormat::Png).unwrap();
+    write_small(&t.join("src")).unwrap();
     let out = t.join("coco");
     folo_data::convert::convert(&open(t.join("src")).unwrap(), &out, Format::Coco).unwrap();
     assert!(!out.join(MARKER).exists());
@@ -137,7 +133,7 @@ fn a_coco_annotation_file_of_a_marked_folder_is_refused() {
 #[test]
 fn a_coco_file_beside_a_marked_folder_opens() {
     let t = TempDir::new("unfinished-coco-beside");
-    write_yolo(&small(6), &t.join("src"), ImageFormat::Png).unwrap();
+    write_small(&t.join("src")).unwrap();
     let out = t.join("coco");
     folo_data::convert::convert(&open(t.join("src")).unwrap(), &out, Format::Coco).unwrap();
     std::fs::rename(out.join("annotations/instances_val.json"), out.join("instances_val.json")).unwrap();

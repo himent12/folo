@@ -68,22 +68,20 @@ fn refused_reads_are_reported_and_not_descended() {
         assert_eq!(ds.train.entries().len(), 1, "verify={verify_images}");
     }
 
+    let cls = vec!["x".into()];
+    let entry = ImageEntry {
+        image: voc.join("forbidden/secret.png"),
+        label: None,
+        size: Some((16, 12)),
+        boxes: vec![],
+    };
     let forbidden_ds = LoadedDataset {
         format: Format::Yolo,
         root: voc.path().to_path_buf(),
-        classes: vec!["x".into()],
-        train: FileDataset::new(
-            Split::Train,
-            vec!["x".into()],
-            vec![ImageEntry {
-                image: voc.join("forbidden/secret.png"),
-                label: None,
-                size: Some((16, 12)),
-                boxes: vec![],
-            }],
-        ),
-        val: FileDataset::new(Split::Val, vec!["x".into()], vec![]),
-        test: FileDataset::new(Split::Test, vec!["x".into()], vec![]),
+        classes: cls.clone(),
+        train: FileDataset::new(Split::Train, cls.clone(), vec![entry]),
+        val: FileDataset::new(Split::Val, cls.clone(), vec![]),
+        test: FileDataset::new(Split::Test, cls, vec![]),
         report: Default::default(),
         sources: vec![],
     };

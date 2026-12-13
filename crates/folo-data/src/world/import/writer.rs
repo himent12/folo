@@ -10,7 +10,7 @@ use crate::world::import::{WorldImportConfig, WorldImportReport};
 use crate::world::manifest::{
     WORLD_FORMAT_VERSION, WORLD_MANIFEST_FILE, WorldManifest, WorldSplits, WorldStorage,
 };
-use crate::world::shard::{EpisodeWrite, FepHeader, FepWriter, encode_frame};
+use crate::world::shard::{EpisodeWrite, FepHeader, ShardRoller, encode_frame};
 use crate::world::split::{WorldSplitConfig, split_episode_indices};
 use crate::world::types::ActionSpace;
 use std::collections::HashMap;
@@ -221,41 +221,21 @@ pub(crate) fn write_world_dataset_into(
         ep_counts[si] = idxs.len();
         match cfg.storage {
             WorldStorage::Packed => {
-                let mut shard_idx = 0usize;
-                let mut writer: Option<FepWriter<_>> = None;
+                let hdr = FepHeader::for_dataset(
+                    &space,
+                    cfg.codec,
+                    nominal_resolution,
+                    cfg.fps,
+                    has_rewards,
+                    has_dones,
+                );
+                let mut roller = ShardRoller::new(dir, split.as_str(), hdr, max_bytes);
                 for &ep_i in idxs {
                     let ep = &episodes[ep_i];
                     let ([w, h], encoded) = load_and_encode_episode_frames(ep, cfg)?;
                     frame_counts[si] += encoded.len();
                     trans_counts[si] += encoded.len() - 1;
-
-                    if writer
-                        .as_ref()
-                        .is_some_and(|w| w.bytes_written() >= max_bytes && w.episode_count() > 0)
-                    {
-                        writer.take().expect("checked").finish()?;
-                        shard_idx += 1;
-                    }
-                    if writer.is_none() {
-                        let rel = format!("shards/{split}-{shard_idx:04}.fep");
-                        splits.paths_mut(split).push(rel.clone());
-                        let hdr = FepHeader {
-                            version: 1,
-                            has_rewards,
-                            has_dones,
-                            continuous_actions: space.is_continuous(),
-                            codec: cfg.codec,
-                            action_dim: space.size() as u32,
-                            width: nominal_resolution[0],
-                            height: nominal_resolution[1],
-                            fps: cfg.fps,
-                            episode_count: 0,
-                            index_offset: 64,
-                            payload_hash: 0,
-                        };
-                        writer = Some(FepWriter::create(&dir.join(&rel), hdr)?);
-                    }
-                    let ep_write = EpisodeWrite {
+                    roller.write_episode(&EpisodeWrite {
                         id: &ep.id,
                         width: w,
                         height: h,
@@ -265,12 +245,9 @@ pub(crate) fn write_world_dataset_into(
                         rewards: ep.transitions.rewards.as_deref(),
                         dones: ep.transitions.dones.as_deref(),
                         meta_json: ep.meta_json.as_deref(),
-                    };
-                    writer.as_mut().expect("opened").write_episode(&ep_write)?;
+                    })?;
                 }
-                if let Some(w) = writer {
-                    w.finish()?;
-                }
+                splits.paths_mut(split).extend(roller.finish()?);
             }
             WorldStorage::Frames => {
                 let rel = format!("episodes/{split}");

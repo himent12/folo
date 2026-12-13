@@ -56,13 +56,11 @@ pub fn write_yolo_item(
     if let Some(txt) = label {
         let rel = Path::new(name);
         let stem = rel.file_stem().unwrap().to_string_lossy();
-        let lpath = match rel.parent() {
-            Some(p) if !p.as_os_str().is_empty() => {
-                root.join(format!("labels/{split}")).join(p).join(format!("{stem}.txt"))
-            }
-            _ => root.join(format!("labels/{split}/{stem}.txt")),
+        let dir = match rel.parent().filter(|p| !p.as_os_str().is_empty()) {
+            Some(p) => root.join(format!("labels/{split}")).join(p),
+            None => root.join(format!("labels/{split}")),
         };
-        write(&lpath, txt);
+        write(&dir.join(format!("{stem}.txt")), txt);
     }
 }
 
@@ -110,16 +108,20 @@ pub fn with_exif_orientation(jpeg: &[u8], orientation: u16, big_endian: bool) ->
     let u16b = |v: u16| if big_endian { v.to_be_bytes() } else { v.to_le_bytes() };
     let u32b = |v: u32| if big_endian { v.to_be_bytes() } else { v.to_le_bytes() };
     let mut seg = b"Exif\0\0".to_vec();
-    seg.extend_from_slice(if big_endian { b"MM" } else { b"II" });
-    seg.extend_from_slice(&u16b(42));
-    seg.extend_from_slice(&u32b(8));
-    seg.extend_from_slice(&u16b(1));
-    seg.extend_from_slice(&u16b(0x0112));
-    seg.extend_from_slice(&u16b(3));
-    seg.extend_from_slice(&u32b(1));
-    seg.extend_from_slice(&u16b(orientation));
-    seg.extend_from_slice(&[0, 0]);
-    seg.extend_from_slice(&u32b(0));
+    for s in [
+        if big_endian { b"MM".as_slice() } else { b"II" },
+        &u16b(42),
+        &u32b(8),
+        &u16b(1),
+        &u16b(0x0112),
+        &u16b(3),
+        &u32b(1),
+        &u16b(orientation),
+        &[0, 0],
+        &u32b(0),
+    ] {
+        seg.extend_from_slice(s);
+    }
     let mut out = Vec::with_capacity(jpeg.len() + seg.len() + 4);
     out.extend_from_slice(&jpeg[..2]);
     out.extend_from_slice(&[0xFF, 0xE1]);
@@ -274,5 +276,55 @@ pub fn assert_consistent(s: &Sample, tol: f32, min_fill: f32, what: &str) {
                 [x1, y1, x2, y2]
             );
         }
+    }
+}
+
+/// Builds a [`folo_data::world::FepHeader`] template for tests.
+pub fn fep_header(
+    codec: folo_data::world::FrameCodec,
+    continuous_actions: bool,
+    action_dim: u32,
+    width: u32,
+    height: u32,
+) -> folo_data::world::FepHeader {
+    use folo_data::world::{FEP_VERSION, FepHeader};
+    FepHeader {
+        version: FEP_VERSION,
+        has_rewards: true,
+        has_dones: true,
+        continuous_actions,
+        codec,
+        action_dim,
+        width,
+        height,
+        fps: 15.0,
+        episode_count: 0,
+        index_offset: 64,
+        payload_hash: 0,
+    }
+}
+
+/// Builds a discrete [`folo_data::world::WorldManifest`] for tests.
+pub fn world_manifest(
+    storage: folo_data::world::WorldStorage,
+    codec: folo_data::world::FrameCodec,
+    resolution: [u32; 2],
+    names: &[&str],
+    has_rd: bool,
+    splits: folo_data::world::WorldSplits,
+) -> folo_data::world::WorldManifest {
+    use folo_data::world::{ActionSpace, WORLD_FORMAT_VERSION, WorldManifest};
+    WorldManifest {
+        format_version: WORLD_FORMAT_VERSION,
+        storage,
+        codec,
+        fps: 15.0,
+        resolution,
+        environment: None,
+        seed: None,
+        action_space: ActionSpace::Discrete { names: names.iter().map(|s| (*s).into()).collect() },
+        has_rewards: has_rd,
+        has_dones: has_rd,
+        splits,
     }
 }

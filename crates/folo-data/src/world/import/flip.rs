@@ -76,103 +76,84 @@ fn mirror_compact(compact: &str) -> Option<String> {
     }
 }
 
+const HORIZ_EXACT: &[&str] = &[
+    "steer",
+    "steering",
+    "steer_angle",
+    "steering_angle",
+    "dx",
+    "vx",
+    "ax",
+    "fx",
+    "x",
+    "yaw",
+    "yaw_rate",
+    "turn",
+    "turn_rate",
+    "pan",
+    "pan_rate",
+    "pan_vel",
+    "paddle_vel",
+    "paddle_x",
+    "strafe",
+    "lateral",
+    "horiz",
+    "horizontal",
+    "roll",
+    "heading_delta",
+    "angular_z",
+    "ang_z",
+];
+const HORIZ_TOKEN: &[&str] = &[
+    "steer",
+    "steering",
+    "dx",
+    "vx",
+    "ax",
+    "yaw",
+    "turn",
+    "pan",
+    "strafe",
+    "lateral",
+    "horiz",
+    "horizontal",
+];
+const MOTION_TOKEN: &[&str] = &[
+    "vel",
+    "velocity",
+    "acc",
+    "accel",
+    "pos",
+    "position",
+    "delta",
+    "move",
+    "force",
+    "speed",
+    "cmd",
+    "axis",
+    "paddle",
+    "linear",
+    "lin",
+    "target",
+    "dir",
+    "step",
+    "offset",
+    "shift",
+    "trans",
+    "translation",
+];
+
 fn is_horizontal_continuous_dim(raw: &str) -> bool {
     let tokens = tokenize_name(raw);
     if tokens.is_empty() {
         return false;
     }
-    let norm = tokens.join("_");
-    if matches!(
-        norm.as_str(),
-        "steer"
-            | "steering"
-            | "steer_angle"
-            | "steering_angle"
-            | "dx"
-            | "vx"
-            | "ax"
-            | "fx"
-            | "x"
-            | "yaw"
-            | "yaw_rate"
-            | "turn"
-            | "turn_rate"
-            | "pan"
-            | "pan_rate"
-            | "pan_vel"
-            | "paddle_vel"
-            | "paddle_x"
-            | "strafe"
-            | "lateral"
-            | "horiz"
-            | "horizontal"
-            | "roll"
-            | "heading_delta"
-            | "angular_z"
-            | "ang_z"
-    ) {
-        return true;
-    }
-    if tokens.iter().any(|t| {
-        matches!(
-            t.as_str(),
-            "steer"
-                | "steering"
-                | "dx"
-                | "vx"
-                | "ax"
-                | "yaw"
-                | "turn"
-                | "pan"
-                | "strafe"
-                | "lateral"
-                | "horiz"
-                | "horizontal"
-        )
-    }) {
-        return true;
-    }
-    let has_x_tok = tokens.iter().any(|t| t == "x");
-    let has_motion_tok = tokens.iter().any(|t| {
-        matches!(
-            t.as_str(),
-            "vel"
-                | "velocity"
-                | "acc"
-                | "accel"
-                | "pos"
-                | "position"
-                | "delta"
-                | "move"
-                | "force"
-                | "speed"
-                | "cmd"
-                | "axis"
-                | "paddle"
-                | "linear"
-                | "lin"
-                | "target"
-                | "dir"
-                | "step"
-                | "offset"
-                | "shift"
-                | "trans"
-                | "translation"
-        )
-    });
-    has_x_tok && has_motion_tok
+    HORIZ_EXACT.contains(&tokens.join("_").as_str())
+        || tokens.iter().any(|t| HORIZ_TOKEN.contains(&t.as_str()))
+        || (tokens.iter().any(|t| t == "x") && tokens.iter().any(|t| MOTION_TOKEN.contains(&t.as_str())))
 }
 
-/// Automatically infers a horizontal-flip [`FlipActionMap`] from action or dimension names.
-///
-/// - For [`ActionSpace::Discrete`], pairs mirror names case-insensitively (`left` <-> `right`,
-///   `up_left` <-> `up_right`, `down_left` <-> `down_right`, `steer_left` <-> `steer_right`,
-///   `turn_left` <-> `turn_right`, camelCase, kebab-case, and concatenated forms such as `upleft`/`upright`).
-///   Returns `None` if no directional pairs exist or if a directional action is missing its mirror partner.
-/// - For [`ActionSpace::Continuous`], negates dimensions whose names indicate horizontal/lateral/yaw control
-///   (such as `steer`, `steering`, `dx`, `vx`, `ax`, `yaw`, `turn`, `pan`, `x`, `paddle_vel`) and whose
-///   declared bounds span zero symmetrically so negation stays in range.
-///   Returns `None` if no eligible horizontal dimension is recognised.
+/// Automatically infers a horizontal-flip [`FlipActionMap`] from discrete or continuous action names.
 pub fn infer_flip_action_map(space: &ActionSpace) -> Option<FlipActionMap> {
     match space {
         ActionSpace::Discrete { names } => {
@@ -186,40 +167,30 @@ pub fn infer_flip_action_map(space: &ActionSpace) -> Option<FlipActionMap> {
             let mut by_norm: HashMap<&str, Option<usize>> = HashMap::with_capacity(names.len());
             let mut by_compact: HashMap<&str, Option<usize>> = HashMap::with_capacity(names.len());
             for i in 0..names.len() {
-                by_norm.entry(norm_keys[i].as_str()).and_modify(|slot| *slot = None).or_insert(Some(i));
-                by_compact.entry(compact_keys[i].as_str()).and_modify(|slot| *slot = None).or_insert(Some(i));
+                by_norm.entry(norm_keys[i].as_str()).and_modify(|s| *s = None).or_insert(Some(i));
+                by_compact.entry(compact_keys[i].as_str()).and_modify(|s| *s = None).or_insert(Some(i));
             }
 
-            let mut perm: Vec<u32> = (0..names.len()).map(|i| i as u32).collect();
+            let mut perm: Vec<u32> = (0..names.len() as u32).collect();
             let mut any_swapped = false;
             for i in 0..names.len() {
-                if let Some(mirrored) = mirror_tokens(&tokenized[i]) {
-                    let partner = by_norm.get(mirrored.as_str()).and_then(|v| *v)?;
-                    if partner == i {
+                let partner = if let Some(m) = mirror_tokens(&tokenized[i]) {
+                    Some(by_norm.get(m.as_str()).and_then(|v| *v)?)
+                } else if let Some(m) = mirror_compact(&compact_keys[i]) {
+                    Some(by_compact.get(m.as_str()).and_then(|v| *v)?)
+                } else {
+                    None
+                };
+                if let Some(p) = partner {
+                    if p == i {
                         return None;
                     }
-                    perm[i] = partner as u32;
-                    any_swapped = true;
-                } else if let Some(mirrored) = mirror_compact(&compact_keys[i]) {
-                    let partner = by_compact.get(mirrored.as_str()).and_then(|v| *v)?;
-                    if partner == i {
-                        return None;
-                    }
-                    perm[i] = partner as u32;
+                    perm[i] = p as u32;
                     any_swapped = true;
                 }
             }
-
-            if !any_swapped {
-                return None;
-            }
-            // Verify involution: flipping twice always returns the original action.
-            for (i, &p) in perm.iter().enumerate() {
-                if perm[p as usize] as usize != i {
-                    return None;
-                }
-            }
-            Some(FlipActionMap::Discrete { perm })
+            (any_swapped && perm.iter().enumerate().all(|(i, &p)| perm[p as usize] as usize == i))
+                .then_some(FlipActionMap::Discrete { perm })
         }
         ActionSpace::Continuous { dim, names, low, high } => {
             let count = (*dim).min(names.len()).min(low.len()).min(high.len());
@@ -232,7 +203,7 @@ pub fn infer_flip_action_map(space: &ActionSpace) -> Option<FlipActionMap> {
                         && -low[i] <= high[i] + 1e-6
                 })
                 .collect();
-            if dims.is_empty() { None } else { Some(FlipActionMap::ContinuousNegate { dims }) }
+            (!dims.is_empty()).then_some(FlipActionMap::ContinuousNegate { dims })
         }
     }
 }

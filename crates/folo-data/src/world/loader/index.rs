@@ -54,19 +54,14 @@ pub(super) fn validate_config(ds: &dyn WorldDataset, cfg: &SequenceLoaderConfig)
     if cfg.frame_stride == 0 {
         return Err(DataError::Config("frame_stride must be at least 1".into()));
     }
-    const MAX_TERMINAL_OVERSAMPLE: usize = 64;
-    if cfg.terminal_oversample == 0 || cfg.terminal_oversample > MAX_TERMINAL_OVERSAMPLE {
-        return Err(DataError::Config(format!(
-            "terminal_oversample must be in 1..={MAX_TERMINAL_OVERSAMPLE}, got {}",
-            cfg.terminal_oversample
-        )));
-    }
-    if cfg.rare_class_oversample == 0 || cfg.rare_class_oversample > MAX_RARE_CLASS_OVERSAMPLE {
-        return Err(DataError::Config(format!(
-            "rare_class_oversample must be in 1..={MAX_RARE_CLASS_OVERSAMPLE}, got {}",
-            cfg.rare_class_oversample
-        )));
-    }
+    let check_bound = |name: &str, v: usize, max: usize| -> Result<()> {
+        if v == 0 || v > max {
+            return Err(DataError::Config(format!("{name} must be in 1..={max}, got {v}")));
+        }
+        Ok(())
+    };
+    check_bound("terminal_oversample", cfg.terminal_oversample, 64)?;
+    check_bound("rare_class_oversample", cfg.rare_class_oversample, MAX_RARE_CLASS_OVERSAMPLE)?;
     if cfg.size[0] == 0 || cfg.size[1] == 0 {
         return Err(DataError::Config(format!("invalid target size {:?}", cfg.size)));
     }
@@ -246,22 +241,15 @@ pub(super) fn build_window_index(
                     })
                 });
                 let term_repeat = if is_term { cfg.terminal_oversample } else { 1 };
-                let rare_repeat = if let (Some(frames), Some(repeats)) = (ep_boxes, class_repeats.as_deref())
-                {
-                    let mut boost = 1usize;
-                    for s in 0..=cfg.rollout_len {
-                        let fi = c_last + s * stride;
-                        if let Some(boxes) = frames.get(fi) {
-                            for b in boxes {
-                                if let Some(&cr) = repeats.get(b.class_id as usize) {
-                                    boost = boost.max(cr);
-                                }
-                            }
-                        }
-                    }
-                    boost
-                } else {
-                    1
+                let rare_repeat = match (ep_boxes, class_repeats.as_deref()) {
+                    (Some(frames), Some(repeats)) => (0..=cfg.rollout_len)
+                        .filter_map(|s| frames.get(c_last + s * stride))
+                        .flatten()
+                        .filter_map(|b| repeats.get(b.class_id as usize).copied())
+                        .max()
+                        .unwrap_or(1)
+                        .max(1),
+                    _ => 1,
                 };
                 let repeat = term_repeat.max(rare_repeat);
                 if all_windows.len().checked_add(repeat).is_none_or(|n| n > MAX_ALL_WINDOWS) {
@@ -269,9 +257,7 @@ pub(super) fn build_window_index(
                         "expanded sequence window count exceeds maximum {MAX_ALL_WINDOWS}"
                     )));
                 }
-                for _ in 0..repeat {
-                    all_windows.push(WindowSpec { ep: r.ep, c_last });
-                }
+                all_windows.extend(std::iter::repeat_n(WindowSpec { ep: r.ep, c_last }, repeat));
             }
         }
     }

@@ -115,11 +115,43 @@ pub struct WorldDatasetStats {
     pub total_bytes: u64,
 }
 
+#[derive(Clone, Copy)]
+struct MomentAcc {
+    count: u64,
+    min: f64,
+    max: f64,
+    sum: f64,
+    sq: f64,
+}
+
+impl MomentAcc {
+    fn new() -> Self {
+        Self { count: 0, min: f64::INFINITY, max: f64::NEG_INFINITY, sum: 0.0, sq: 0.0 }
+    }
+
+    fn push(&mut self, v: f64) {
+        self.count += 1;
+        self.min = self.min.min(v);
+        self.max = self.max.max(v);
+        self.sum += v;
+        self.sq += v * v;
+    }
+
+    fn summary(&self) -> (f64, f64, f64, f64) {
+        if self.count == 0 {
+            (0.0, 0.0, 0.0, 0.0)
+        } else {
+            let mean = self.sum / self.count as f64;
+            let var = (self.sq / self.count as f64 - mean * mean).max(0.0);
+            (self.min, mean, var.sqrt(), self.max)
+        }
+    }
+}
+
 /// Computes statistics for a single [`WorldSplitDataset`].
 pub fn compute_split_stats(ds: &WorldSplitDataset) -> Result<WorldSplitStats> {
     let episodes = ds.len() as u64;
-    let mut frames = 0u64;
-    let mut transitions = 0u64;
+    let (mut frames, mut transitions) = (0u64, 0u64);
     let mut episode_len_hist = Histogram::new(&EPISODE_LEN_EDGES);
 
     let space = ds.action_space();
@@ -127,33 +159,22 @@ pub fn compute_split_stats(ds: &WorldSplitDataset) -> Result<WorldSplitStats> {
         ActionSpace::Discrete { names } => vec![0u64; names.len()],
         ActionSpace::Continuous { .. } => Vec::new(),
     };
-    let (mut cont_min, mut cont_max, mut cont_sum, mut cont_sq, mut cont_cnt, mut cont_hists) = match space {
+    let (mut cont_acc, mut cont_hists) = match space {
         ActionSpace::Continuous { dim, low, high, .. } => {
             let hists = (0..*dim)
                 .map(|d| {
-                    let lo = low[d] as f64;
-                    let hi = high[d] as f64;
+                    let (lo, hi) = (low[d] as f64, high[d] as f64);
                     let span = if hi > lo { hi - lo } else { 1.0 };
                     let edges: Vec<f64> = (0..=10).map(|i| lo + span * (i as f64 / 10.0)).collect();
                     Histogram::new(&edges)
                 })
                 .collect();
-            (
-                vec![f64::INFINITY; *dim],
-                vec![f64::NEG_INFINITY; *dim],
-                vec![0.0f64; *dim],
-                vec![0.0f64; *dim],
-                vec![0u64; *dim],
-                hists,
-            )
+            (vec![MomentAcc::new(); *dim], hists)
         }
-        ActionSpace::Discrete { .. } => {
-            (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new())
-        }
+        ActionSpace::Discrete { .. } => (Vec::new(), Vec::new()),
     };
 
-    let (mut r_count, mut r_min, mut r_max, mut r_sum, mut r_sq) =
-        (0u64, f64::INFINITY, f64::NEG_INFINITY, 0.0f64, 0.0f64);
+    let mut rew_acc = MomentAcc::new();
     let mut done_stats = DoneStats::default();
     let mut saw_dones = false;
 
@@ -176,13 +197,8 @@ pub fn compute_split_stats(ds: &WorldSplitDataset) -> Result<WorldSplitStats> {
                 for chunk in tr.actions_continuous.chunks_exact(*dim) {
                     for (d, &v) in chunk.iter().enumerate() {
                         if v.is_finite() {
-                            let vf = v as f64;
-                            cont_min[d] = cont_min[d].min(vf);
-                            cont_max[d] = cont_max[d].max(vf);
-                            cont_sum[d] += vf;
-                            cont_sq[d] += vf * vf;
-                            cont_cnt[d] += 1;
-                            cont_hists[d].add(vf);
+                            cont_acc[d].push(v as f64);
+                            cont_hists[d].add(v as f64);
                         }
                     }
                 }
@@ -191,12 +207,7 @@ pub fn compute_split_stats(ds: &WorldSplitDataset) -> Result<WorldSplitStats> {
         if let Some(rews) = &tr.rewards {
             for &r in rews {
                 if r.is_finite() {
-                    let rf = r as f64;
-                    r_count += 1;
-                    r_min = r_min.min(rf);
-                    r_max = r_max.max(rf);
-                    r_sum += rf;
-                    r_sq += rf * rf;
+                    rew_acc.push(r as f64);
                 }
             }
         }
@@ -220,14 +231,7 @@ pub fn compute_split_stats(ds: &WorldSplitDataset) -> Result<WorldSplitStats> {
         ActionSpace::Continuous { dim, names, .. } => {
             let dims = (0..*dim)
                 .map(|d| {
-                    let c = cont_cnt[d];
-                    let (min, max, mean, std) = if c == 0 {
-                        (0.0, 0.0, 0.0, 0.0)
-                    } else {
-                        let mean = cont_sum[d] / c as f64;
-                        let var = (cont_sq[d] / c as f64 - mean * mean).max(0.0);
-                        (cont_min[d], cont_max[d], mean, var.sqrt())
-                    };
+                    let (min, mean, std, max) = cont_acc[d].summary();
                     ContinuousDimStats {
                         name: names[d].clone(),
                         min,
@@ -242,16 +246,10 @@ pub fn compute_split_stats(ds: &WorldSplitDataset) -> Result<WorldSplitStats> {
         }
     };
 
-    let rewards = if ds.has_rewards() && r_count > 0 {
-        let mean = r_sum / r_count as f64;
-        let var = (r_sq / r_count as f64 - mean * mean).max(0.0);
-        Some(RewardStats { count: r_count, min: r_min, mean, std: var.sqrt(), max: r_max, sum: r_sum })
-    } else if ds.has_rewards() {
-        Some(RewardStats { count: 0, min: 0.0, mean: 0.0, std: 0.0, max: 0.0, sum: 0.0 })
-    } else {
-        None
-    };
-
+    let rewards = ds.has_rewards().then(|| {
+        let (min, mean, std, max) = rew_acc.summary();
+        RewardStats { count: rew_acc.count, min, mean, std, max, sum: rew_acc.sum }
+    });
     let dones = (ds.has_dones() || saw_dones).then_some(done_stats);
 
     Ok(WorldSplitStats {

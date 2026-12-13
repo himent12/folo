@@ -345,8 +345,8 @@ fn infer_action_space(
                 .into(),
         ));
     }
-    if let Some(dim) = vec_dim {
-        if has_int || has_float {
+    if let Some(dim) = vec_dim.or(has_float.then_some(1)) {
+        if vec_dim.is_some() && (has_int || has_float) {
             return Err(DataError::Format(
                 "cannot mix scalar actions with vector actions across episodes".into(),
             ));
@@ -354,12 +354,6 @@ fn infer_action_space(
         let canonical = episode_dim_names.iter().find_map(|d| d.as_deref());
         let perms = compute_episode_permutations(episode_dim_names, canonical, dim, false)?;
         let space = infer_continuous_space(episode_logs, &perms, dim, canonical)?;
-        return Ok((space, perms));
-    }
-    if has_float {
-        let canonical = episode_dim_names.iter().find_map(|d| d.as_deref());
-        let perms = compute_episode_permutations(episode_dim_names, canonical, 1, false)?;
-        let space = infer_continuous_space(episode_logs, &perms, 1, canonical)?;
         return Ok((space, perms));
     }
     if has_name {
@@ -394,8 +388,7 @@ fn infer_continuous_space(
             match &rec.action {
                 RawAction::Vec(v) => {
                     for d in 0..dim {
-                        let src = ep_perm.map_or(d, |p| p[d]);
-                        let x = v[src];
+                        let x = v[ep_perm.map_or(d, |p| p[d])];
                         if !x.is_finite() {
                             return Err(DataError::Format(format!("non-finite action value {x}")));
                         }
@@ -411,9 +404,8 @@ fn infer_continuous_space(
                     high[0] = high[0].max(*x);
                 }
                 RawAction::Int(i) => {
-                    let x = *i as f32;
-                    low[0] = low[0].min(x);
-                    high[0] = high[0].max(x);
+                    low[0] = low[0].min(*i as f32);
+                    high[0] = high[0].max(*i as f32);
                 }
                 RawAction::Name(_) => {}
             }

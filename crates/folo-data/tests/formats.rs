@@ -13,6 +13,19 @@ fn approx(a: f32, b: f32) -> bool {
     (a - b).abs() < 1e-5
 }
 
+fn cimg(id: impl Into<serde_json::Value>, f: &str, w: u32, h: u32) -> serde_json::Value {
+    json!({"id": id.into(), "file_name": f, "width": w, "height": h})
+}
+
+fn write_coco(
+    p: &std::path::Path,
+    imgs: serde_json::Value,
+    anns: serde_json::Value,
+    cats: serde_json::Value,
+) {
+    write_json(p, &json!({"images": imgs, "annotations": anns, "categories": cats}));
+}
+
 #[test]
 fn yolo_yaml_with_lists_segments_and_broken_files() {
     let t = TempDir::new("yolo");
@@ -332,13 +345,14 @@ fn coco_integral_float_ids_match_integer_ids() {
     for f in ["a.png", "b.png"] {
         write_png(&r.join("train").join(f), 10, 10, [0; 3]);
     }
-    write_json(
+    write_coco(
         &r.join("train/_annotations.coco.json"),
-        &json!({
-            "images": [{"id": 1, "file_name": "a.png", "width": 10, "height": 10}, {"id": 2.0, "file_name": "b.png", "width": 10, "height": 10}],
-            "annotations": [{"image_id": 1.0, "category_id": 0, "bbox": [0, 0, 5, 5]}, {"image_id": 2, "category_id": 0, "bbox": [5, 5, 5, 5]}],
-            "categories": [{"id": 0, "name": "thing"}]
-        }),
+        json!([cimg(1, "a.png", 10, 10), cimg(2.0, "b.png", 10, 10)]),
+        json!([
+            {"image_id": 1.0, "category_id": 0, "bbox": [0, 0, 5, 5]},
+            {"image_id": 2, "category_id": 0, "bbox": [5, 5, 5, 5]}
+        ]),
+        json!([{"id": 0, "name": "thing"}]),
     );
     let ds = open(r).unwrap();
     assert!(ds.report.issues.is_empty(), "{:#?}", ds.report);
@@ -353,23 +367,21 @@ fn coco_integral_float_category_ids_match_integer_ids() {
     for name in ["a", "b", "c", "d"] {
         write_png(&r.join(format!("train/{name}.png")), 10, 10, [0; 3]);
     }
-    write_json(
+    write_coco(
         &r.join("train/_annotations.coco.json"),
-        &json!({
-            "images": [
-                {"id": 1, "file_name": "a.png", "width": 10, "height": 10},
-                {"id": 2, "file_name": "b.png", "width": 10, "height": 10},
-                {"id": 3, "file_name": "c.png", "width": 10, "height": 10},
-                {"id": 4, "file_name": "d.png", "width": 10, "height": 10}
-            ],
-            "annotations": [
-                {"image_id": 1, "category_id": 7.0, "bbox": [0, 0, 5, 5]},
-                {"image_id": 2, "category_id": 9, "bbox": [0, 0, 5, 5]},
-                {"image_id": 3, "category_id": 7.5, "bbox": [0, 0, 5, 5]},
-                {"image_id": 4, "category_id": -7.0, "bbox": [0, 0, 5, 5]}
-            ],
-            "categories": [{"id": 7, "name": "seven"}, {"id": 9.0, "name": "nine"}]
-        }),
+        json!([
+            cimg(1, "a.png", 10, 10),
+            cimg(2, "b.png", 10, 10),
+            cimg(3, "c.png", 10, 10),
+            cimg(4, "d.png", 10, 10)
+        ]),
+        json!([
+            {"image_id": 1, "category_id": 7.0, "bbox": [0, 0, 5, 5]},
+            {"image_id": 2, "category_id": 9, "bbox": [0, 0, 5, 5]},
+            {"image_id": 3, "category_id": 7.5, "bbox": [0, 0, 5, 5]},
+            {"image_id": 4, "category_id": -7.0, "bbox": [0, 0, 5, 5]}
+        ]),
+        json!([{"id": 7, "name": "seven"}, {"id": 9.0, "name": "nine"}]),
     );
     let ds = open(r).unwrap();
     assert_eq!(ds.classes, ["seven", "nine"], "{:#?}", ds.report);
@@ -392,16 +404,19 @@ fn coco_crowd_flag_in_every_spelling() {
     let r = t.path();
     write_png(&r.join("train/a.png"), 10, 10, [0; 3]);
     let ann = |iscrowd: serde_json::Value, x: u32| json!({"image_id": 1, "category_id": 1, "bbox": [x, 0, 1, 5], "iscrowd": iscrowd});
-    write_json(
+    write_coco(
         &r.join("train/_annotations.coco.json"),
-        &json!({
-            "images": [{"id": 1, "file_name": "a.png", "width": 10, "height": 10}],
-            "annotations": [
-                ann(1.into(), 0), ann(1.0.into(), 1), ann(true.into(), 2),
-                ann(0.into(), 3), ann(0.0.into(), 4), ann(false.into(), 5), ann(serde_json::Value::Null, 6)
-            ],
-            "categories": [{"id": 1, "name": "thing"}]
-        }),
+        json!([cimg(1, "a.png", 10, 10)]),
+        json!([
+            ann(1.into(), 0),
+            ann(1.0.into(), 1),
+            ann(true.into(), 2),
+            ann(0.into(), 3),
+            ann(0.0.into(), 4),
+            ann(false.into(), 5),
+            ann(serde_json::Value::Null, 6)
+        ]),
+        json!([{"id": 1, "name": "thing"}]),
     );
     let ds = open(r).unwrap();
     let left: Vec<u32> = ds.train.boxes(0).iter().map(|b| (b.cx * 10.0 - 0.5).round() as u32).collect();
@@ -415,13 +430,11 @@ fn coco_duplicate_image_ids_are_reported() {
     for f in ["a.png", "b.png"] {
         write_png(&r.join("train").join(f), 10, 10, [0; 3]);
     }
-    write_json(
+    write_coco(
         &r.join("train/_annotations.coco.json"),
-        &json!({
-            "images": [{"id": 7, "file_name": "a.png", "width": 10, "height": 10}, {"id": 7, "file_name": "b.png", "width": 10, "height": 10}],
-            "annotations": [{"image_id": 7, "category_id": 0, "bbox": [0, 0, 5, 5]}],
-            "categories": [{"id": 0, "name": "thing"}]
-        }),
+        json!([cimg(7, "a.png", 10, 10), cimg(7, "b.png", 10, 10)]),
+        json!([{"image_id": 7, "category_id": 0, "bbox": [0, 0, 5, 5]}]),
+        json!([{"id": 0, "name": "thing"}]),
     );
     let ds = open(r).unwrap();
     assert_eq!(ds.split_sizes(), [1, 0, 0], "{:#?}", ds.report);
