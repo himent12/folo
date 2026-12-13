@@ -125,6 +125,8 @@ impl InteractiveElementState {
 pub enum AccessibleRole {
     /// A command.
     Button,
+    /// An invokable command with a read-only, public status.
+    StatusButton { value: SharedString },
     /// An item in a numbered set. Only a public ordinal and a non-sensitive readout are published.
     IndexedButton { number: usize, value: SharedString },
     /// A navigation destination. The flag marks the current page.

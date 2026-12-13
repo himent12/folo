@@ -45,7 +45,7 @@ impl Render for Controls {
         let disabled = div()
             .id("disabled")
             .track_focus(&self.disabled)
-            .accessible("Save", AccessibleRole::Button)
+            .accessible("Save", AccessibleRole::StatusButton { value: "Waiting for data".into() })
             .size(px(30.));
         let val = if s2.selected.get() { "selected" } else { "not selected" }.into();
         let row = div()
@@ -114,6 +114,12 @@ fn uia_controls_focus_actions_and_stale_rejection() {
         let disabled = fragment.Navigate(NavigateDirection_FirstChild).unwrap();
         let button: IRawElementProviderSimple = disabled.cast().unwrap();
         assert_eq!(button.GetPropertyValue(UIA_NamePropertyId).unwrap().to_string(), "Save");
+        let readout: IValueProvider = button.GetPatternProvider(UIA_ValuePatternId).unwrap().cast().unwrap();
+        assert!(readout.IsReadOnly().unwrap().as_bool() && readout.Value().unwrap() == "Waiting for data");
+        assert_eq!(
+            button.GetPropertyValue(UIA_ItemStatusPropertyId).unwrap().to_string(),
+            "Waiting for data"
+        );
         assert!(!bool::try_from(&button.GetPropertyValue(UIA_IsEnabledPropertyId).unwrap()).unwrap());
         let invoke: IInvokeProvider = button.GetPatternProvider(UIA_InvokePatternId).unwrap().cast().unwrap();
         assert_eq!(invoke.Invoke().unwrap_err().code().0 as u32, UIA_E_ELEMENTNOTENABLED);

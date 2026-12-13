@@ -368,6 +368,11 @@ Everything above is also available to agents in two ways:
 
 ## Troubleshooting
 
+In **Settings → Diagnostics**, check which tools the server reports. In Desktop, choose **Refresh**
+to measure a new system request. The built-in demo makes no network request. Choose **Copy diagnostics**
+to include the app version, system response time and supported tools in a bug report. Desktop leaves
+out server addresses, paths, device names, credentials and raw error messages.
+
 | symptom | fix |
 |---|---|
 | `folo serve` says the web app is not built | `(cd web && npm ci && npm run build)` from the repo root, or pass `--web-dir` |

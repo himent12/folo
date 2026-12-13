@@ -189,16 +189,18 @@ impl IRawElementProviderSimple_Impl for Child_Impl {
 
     fn GetPatternProvider(&self, pattern: UIA_PATTERN_ID) -> Result<IUnknown> {
         match (self.node()?.role, pattern) {
-            (Button | IndexedButton { .. } | Link { .. } | StatusLink { .. }, UIA_InvokePatternId) => {
-                Ok(self.to_interface::<IInvokeProvider>().into())
-            }
+            (
+                Button | StatusButton { .. } | IndexedButton { .. } | Link { .. } | StatusLink { .. },
+                UIA_InvokePatternId,
+            ) => Ok(self.to_interface::<IInvokeProvider>().into()),
             (Toggle { .. }, UIA_TogglePatternId) => Ok(self.to_interface::<IToggleProvider>().into()),
             (Slider { .. }, UIA_RangeValuePatternId) => Ok(self.to_interface::<IRangeValueProvider>().into()),
             (ComboBox { .. }, UIA_ExpandCollapsePatternId) => {
                 Ok(self.to_interface::<IExpandCollapseProvider>().into())
             }
             (
-                IndexedButton { .. }
+                StatusButton { .. }
+                | IndexedButton { .. }
                 | StatusLink { .. }
                 | Number { .. }
                 | Choice { .. }
@@ -229,7 +231,7 @@ impl IRawElementProviderSimple_Impl for Child_Impl {
                 _ => node.name.into(),
             },
             UIA_ControlTypePropertyId => match node.role {
-                Button | IndexedButton { .. } => UIA_ButtonControlTypeId,
+                Button | StatusButton { .. } | IndexedButton { .. } => UIA_ButtonControlTypeId,
                 Link { .. } | StatusLink { .. } => UIA_HyperlinkControlTypeId,
                 Toggle { .. } => UIA_CheckBoxControlTypeId,
                 Number { .. } | Edit => UIA_EditControlTypeId,
@@ -258,7 +260,9 @@ impl IRawElementProviderSimple_Impl for Child_Impl {
             },
             UIA_HasKeyboardFocusPropertyId => focused.into(),
             UIA_ItemStatusPropertyId if node.role == (Link { current: true }) => "Current page".into(),
-            UIA_ItemStatusPropertyId if matches!(node.role, IndexedButton { .. } | StatusLink { .. }) => {
+            UIA_ItemStatusPropertyId
+                if matches!(node.role, StatusButton { .. } | IndexedButton { .. } | StatusLink { .. }) =>
+            {
                 public_text(&node.role).map(VARIANT::from).unwrap_or_default()
             }
             UIA_ToggleToggleStatePropertyId if matches!(node.role, Toggle { .. }) => {
@@ -333,7 +337,10 @@ impl IRawElementProviderFragment_Impl for Child_Impl {
 
 impl IInvokeProvider_Impl for Child_Impl {
     fn Invoke(&self) -> Result<()> {
-        if !matches!(self.node()?.role, Button | IndexedButton { .. } | Link { .. } | StatusLink { .. }) {
+        if !matches!(
+            self.node()?.role,
+            Button | StatusButton { .. } | IndexedButton { .. } | Link { .. } | StatusLink { .. }
+        ) {
             return Err(unavailable());
         }
         self.0.request(self.1, Request::Activate(self.1))
@@ -357,7 +364,8 @@ impl IToggleProvider_Impl for Child_Impl {
 
 fn public_text(role: &AccessibleRole) -> Option<&str> {
     match role {
-        IndexedButton { value, .. }
+        StatusButton { value }
+        | IndexedButton { value, .. }
         | StatusLink { value }
         | Number { value }
         | Choice { value, .. }
@@ -471,7 +479,7 @@ pub(super) fn raise_changes(child: &IRawElementProviderSimple, old: &AccessibleR
         && a != b
     {
         raise(UIA_ValueValuePropertyId, a.into(), b.into());
-        if matches!(new, IndexedButton { .. } | StatusLink { .. }) {
+        if matches!(new, StatusButton { .. } | IndexedButton { .. } | StatusLink { .. }) {
             raise(UIA_ItemStatusPropertyId, a.into(), b.into());
         }
     }

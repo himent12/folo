@@ -241,6 +241,7 @@ impl FoloApp {
             };
             sections.push(("Cloud", target, cloud.into_any_element()));
         }
+        sections.push(("Diagnostics", "set-check-system", self.diagnostics_panel(window, cx)));
         if self.store.features.iter().any(|f| f == "throughput") {
             sections.push(("Throughput", "tp-reload", self.throughput_panel(window, cx)));
         }
@@ -256,6 +257,7 @@ impl FoloApp {
             col().id("page").size_full().overflow_y_scroll().track_scroll(&self.page_scroll).on_scroll_wheel(
                 cx.listener(|this, _, w, cx| {
                     this.reveal_shortcuts = false;
+                    this.store.reveal_diagnostics = false;
                     if w.default_prevented() && this.close_menus() {
                         cx.notify();
                     }
@@ -263,8 +265,10 @@ impl FoloApp {
             );
         for (i, (name, target, content)) in sections.into_iter().enumerate() {
             // Cloud and throughput rows can grow after the first frame. Follow them until
-            // they settle, unless the user has scrolled or left the shortcuts control.
-            if self.reveal_shortcuts && name == "Shortcuts" {
+            // they settle, unless the user has scrolled or left the target control.
+            if (self.reveal_shortcuts && name == "Shortcuts")
+                || (self.store.reveal_diagnostics && name == "Diagnostics")
+            {
                 let focused = self.fh(target, cx).is_focused(window) && self.scroll_drag.is_none();
                 if focused {
                     self.page_scroll.scroll_to_top_of_item(i);
@@ -275,7 +279,11 @@ impl FoloApp {
                         || self.cloud.instances.is_loading());
                 let throughput_loading =
                     self.store.features.iter().any(|f| f == "throughput") && self.throughput.is_loading();
-                self.reveal_shortcuts = focused && (cloud_loading || throughput_loading);
+                if name == "Diagnostics" {
+                    self.store.reveal_diagnostics = focused && cloud_loading;
+                } else {
+                    self.reveal_shortcuts = focused && (cloud_loading || throughput_loading);
+                }
             }
             let key = format!("set-jump-{name}");
             let link = hstack(4.)
@@ -297,6 +305,7 @@ impl FoloApp {
                 act(move |this, w, cx| {
                     this.close_menus();
                     this.reveal_shortcuts = name == "Shortcuts";
+                    this.store.reveal_diagnostics = name == "Diagnostics";
                     this.page_scroll.scroll_to_top_of_item(i);
                     this.focus_key(target, w, cx);
                     cx.notify();

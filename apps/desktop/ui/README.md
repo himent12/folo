@@ -167,6 +167,8 @@ optional COM interface outputs so a missing sibling, pattern, host or focus retu
 Keep names static and values explicitly public. Never pass element keys, paths, IDs, arbitrary labels,
 secrets or free-form text. Desktop's shared controls opt in as follows.
 
+- **Refresh diagnostics** and **Copy diagnostics** use `StatusButton` for Invoke, read-only Value and
+  ItemStatus. Only fields already approved for the public report and fixed action messages are exposed.
 - The sidebar's **Training run** link uses `StatusLink` for read-only Value and ItemStatus.
   It exposes the epoch, completion percentage and remaining time while keeping the run name and ID private.
 - New run exposes the name field for focus only. Epochs, final epochs without mosaic, learning rate and
