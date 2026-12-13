@@ -15,34 +15,15 @@ use crate::error::{GpuError, Result, shape_err};
 use crate::kernels::coop;
 use crate::pipeline::{Access, KernelDef, Params, Source, Spec};
 
-pub(crate) static GEMM: KernelDef = KernelDef {
-    name: "gemm",
-    storage: &[Access::Read, Access::Read, Access::Read, Access::ReadWrite],
-    source: Source::Generated(gen_gemm),
-};
-pub(crate) static GEMM_CAT: KernelDef = KernelDef {
-    name: "gemm_cat",
-    storage: &[
-        Access::Read,
-        Access::Read,
-        Access::Read,
-        Access::ReadWrite,
-        Access::Read,
-        Access::Read,
-        Access::Read,
-    ],
-    source: Source::Generated(gen_gemm),
-};
-pub(crate) static GEMM_SITES: KernelDef = KernelDef {
-    name: "gemm_sites",
-    storage: &[Access::Read, Access::Read, Access::Read, Access::ReadWrite, Access::Read],
-    source: Source::Generated(gen_gemm),
-};
-pub(crate) static GEMM_RES: KernelDef = KernelDef {
-    name: "gemm_res",
-    storage: &[Access::Read, Access::Read, Access::Read, Access::ReadWrite, Access::Read],
-    source: Source::Generated(gen_gemm),
-};
+use Access::{Read as R, ReadWrite as RW};
+pub(crate) static GEMM: KernelDef =
+    KernelDef { name: "gemm", storage: &[R, R, R, RW], source: Source::Generated(gen_gemm) };
+pub(crate) static GEMM_CAT: KernelDef =
+    KernelDef { name: "gemm_cat", storage: &[R, R, R, RW, R, R, R], source: Source::Generated(gen_gemm) };
+pub(crate) static GEMM_SITES: KernelDef =
+    KernelDef { name: "gemm_sites", storage: &[R, R, R, RW, R], source: Source::Generated(gen_gemm) };
+pub(crate) static GEMM_RES: KernelDef =
+    KernelDef { name: "gemm_res", storage: &[R, R, R, RW, R], source: Source::Generated(gen_gemm) };
 
 /// Highest element index (exclusive) a strided batched matrix operand touches (0 when empty).
 pub(crate) fn extent(
@@ -195,7 +176,7 @@ pub fn gemm(
     bias: Option<&wgpu::Buffer>,
     c: &wgpu::Buffer,
 ) -> Result<()> {
-    gemm_impl(ctx, d, a, b, bias, c, None)
+    gemm_impl(ctx, d, a, b, bias, None, c, None)
 }
 
 /// [`gemm`] with an explicit tile configuration (benchmarks and tuning).
@@ -208,26 +189,48 @@ pub fn gemm_with_config(
     c: &wgpu::Buffer,
     cfg: TileConfig,
 ) -> Result<()> {
-    gemm_impl(ctx, d, a, b, bias, c, Some(cfg))
+    gemm_impl(ctx, d, a, b, bias, None, c, Some(cfg))
 }
 
+/// [`gemm_with_config`] adding a dense residual `res` (same layout and dtype as `C`) in F32 registers.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn gemm_with_config_res(
+    ctx: &GpuContext,
+    d: &GemmDesc,
+    a: &wgpu::Buffer,
+    b: &wgpu::Buffer,
+    bias: Option<&wgpu::Buffer>,
+    res: &wgpu::Buffer,
+    c: &wgpu::Buffer,
+    cfg: TileConfig,
+) -> Result<()> {
+    gemm_impl(ctx, d, a, b, bias, Some(res), c, Some(cfg))
+}
+
+#[allow(clippy::too_many_arguments)]
 fn gemm_impl(
     ctx: &GpuContext,
     d: &GemmDesc,
     a: &wgpu::Buffer,
     b: &wgpu::Buffer,
     bias: Option<&wgpu::Buffer>,
+    res: Option<&wgpu::Buffer>,
     c: &wgpu::Buffer,
     cfg: Option<TileConfig>,
 ) -> Result<()> {
-    check_dtype(ctx, d.dtype, "gemm")?;
+    check_dtype(ctx, d.dtype, if res.is_some() { "gemm_res" } else { "gemm" })?;
+    if res.is_some() && ctx.caps().max_storage_buffers < 5 {
+        return Err(GpuError::Unsupported("gemm_res: 5 storage buffers per shader stage"));
+    }
     if let Some(cfg) = cfg {
         check_config(ctx, cfg)?;
     }
     let Some(bias_buf) = validate_gemm_buffers(ctx, d, d.dtype, d.dtype, a, b, bias, c)? else {
         return Ok(());
     };
-    if cfg.is_none()
+    if let Some(r) = res {
+        check_buf(r, extent(&d.c, d.batch, d.m, d.n, d.ldc)?, d.dtype, "gemm residual")?;
+    } else if cfg.is_none()
         && d.k > 0
         && d.dtype == DType::F16
         && ctx.tensor_cores()
@@ -243,50 +246,19 @@ fn gemm_impl(
             cfg
         }
     };
-    let spec = matmul_spec(base_spec(d, cfg), d, (cfg.bm, cfg.bn, cfg.bk), vec_flags(d), 0);
-    let k = ctx.kernel(&GEMM, spec)?;
-    let batch =
-        d.batch.0.checked_mul(d.batch.1).ok_or_else(|| GpuError::Limit("gemm batch too large".into()))?;
-    ctx.dispatch(
-        &k,
-        &[a, b, bias_buf, c],
-        &gemm_params(d)?,
-        grid_mn(d.m, d.n, cfg.bm, cfg.bn, batch, u32::MAX as usize)?,
-    )
-}
-
-/// [`gemm_with_config`] adding a dense residual `res` (same layout and dtype as `C`) in F32 registers.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn gemm_with_config_res(
-    ctx: &GpuContext,
-    d: &GemmDesc,
-    a: &wgpu::Buffer,
-    b: &wgpu::Buffer,
-    bias: Option<&wgpu::Buffer>,
-    res: &wgpu::Buffer,
-    c: &wgpu::Buffer,
-    cfg: TileConfig,
-) -> Result<()> {
-    check_dtype(ctx, d.dtype, "gemm_res")?;
-    if ctx.caps().max_storage_buffers < 5 {
-        return Err(GpuError::Unsupported("gemm_res: 5 storage buffers per shader stage"));
-    }
-    check_config(ctx, cfg)?;
-    let Some(bias_buf) = validate_gemm_buffers(ctx, d, d.dtype, d.dtype, a, b, bias, c)? else {
-        return Ok(());
+    let mut spec = matmul_spec(base_spec(d, cfg), d, (cfg.bm, cfg.bn, cfg.bk), vec_flags(d), 0);
+    let def = if res.is_some() {
+        spec = spec.bool("HAS_RESIDUAL", true);
+        &GEMM_RES
+    } else {
+        &GEMM
     };
-    check_buf(res, extent(&d.c, d.batch, d.m, d.n, d.ldc)?, d.dtype, "gemm residual")?;
-    let spec = matmul_spec(base_spec(d, cfg), d, (cfg.bm, cfg.bn, cfg.bk), vec_flags(d), 0)
-        .bool("HAS_RESIDUAL", true);
-    let k = ctx.kernel(&GEMM_RES, spec)?;
+    let k = ctx.kernel(def, spec)?;
     let batch =
         d.batch.0.checked_mul(d.batch.1).ok_or_else(|| GpuError::Limit("gemm batch too large".into()))?;
-    ctx.dispatch(
-        &k,
-        &[a, b, bias_buf, c, res],
-        &gemm_params(d)?,
-        grid_mn(d.m, d.n, cfg.bm, cfg.bn, batch, u32::MAX as usize)?,
-    )
+    let bufs_5 = [a, b, bias_buf, c, res.unwrap_or(ctx.dummy())];
+    let bufs = if res.is_some() { &bufs_5[..] } else { &bufs_5[..4] };
+    ctx.dispatch(&k, bufs, &gemm_params(d)?, grid_mn(d.m, d.n, cfg.bm, cfg.bn, batch, u32::MAX as usize)?)
 }
 
 /// This module's kernels, for the precompile registry (`kernels::find_def`).

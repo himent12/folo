@@ -372,16 +372,19 @@ pub(crate) fn storage_buffer(t: &Tensor) -> wgpu::Buffer {
     raw_tensor_buf(t).expect("a GPU tensor")
 }
 
+fn is_gpu_err(e: &Error, sample: GpuError) -> bool {
+    let prefix = sample.to_string();
+    matches!(e, Error::Backend { backend, msg } if *backend == BACKEND_NAME && msg.starts_with(prefix.as_str()))
+}
+
 /// Whether `e` is this backend reporting [`GpuError::DeviceLost`].
 pub fn is_device_lost(e: &Error) -> bool {
-    let lost = GpuError::DeviceLost(String::new()).to_string();
-    matches!(e, Error::Backend { backend, msg } if *backend == BACKEND_NAME && msg.starts_with(lost.as_str()))
+    is_gpu_err(e, GpuError::DeviceLost(String::new()))
 }
 
 /// Whether `e` is this backend reporting [`GpuError::OutOfMemory`].
 pub fn is_out_of_memory(e: &Error) -> bool {
-    let oom = GpuError::OutOfMemory(String::new()).to_string();
-    matches!(e, Error::Backend { backend, msg } if *backend == BACKEND_NAME && msg.starts_with(oom.as_str()))
+    is_gpu_err(e, GpuError::OutOfMemory(String::new()))
 }
 
 impl From<GpuError> for Error {

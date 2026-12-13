@@ -12,6 +12,13 @@ use crate::kernels::peak_suppress::{self, PeakSuppressConfig, PeakSuppressGradOu
 use crate::kernels::vision;
 use crate::profile;
 
+fn check_shape_eq(op: &'static str, expected: &[usize], actual: &Shape) -> Result<()> {
+    if actual.dims() != expected {
+        return Err(Error::ShapeMismatch { op, lhs: Shape::new(expected), rhs: actual.clone() });
+    }
+    Ok(())
+}
+
 impl GpuBackend {
     pub(super) fn run_detect_candidates(
         &self,
@@ -23,108 +30,57 @@ impl GpuBackend {
         iou_alpha: f32,
     ) -> Result<Storage> {
         const OP: &str = "detect_candidates";
+        let inv_arg = |msg: String| Error::InvalidArgument { op: OP, msg };
+        let inv_shape = |msg: String| Error::InvalidShape { op: OP, shape: box_raw.shape().clone(), msg };
+        let check_dt = |v: &View<'_>, expected: CoreDType| -> Result<()> {
+            if v.storage.dtype() != expected {
+                Err(Error::DTypeMismatch { op: OP, expected, got: v.storage.dtype() })
+            } else {
+                Ok(())
+            }
+        };
+
         if self.ctx.caps().max_storage_buffers < 5 {
             return Err(Error::NotSupported { op: OP, backend: BACKEND_NAME });
         }
         if !iou_alpha.is_finite() || !(0.0..=1.0).contains(&iou_alpha) {
-            return Err(Error::InvalidArgument {
-                op: OP,
-                msg: format!("iou_alpha must be in 0..=1, got {iou_alpha}"),
-            });
+            return Err(inv_arg(format!("iou_alpha must be in 0..=1, got {iou_alpha}")));
         }
-        for v in [&box_raw, &cls_raw, &anchors] {
+        for v in [&box_raw, &cls_raw, &anchors].into_iter().chain(iou_raw.as_ref()) {
             self.buf(v)?;
             self.check_fits(v, OP)?;
         }
-        if let Some(iv) = &iou_raw {
-            self.buf(iv)?;
-            self.check_fits(iv, OP)?;
-        }
         let box_dt = check_norm_float(self, &box_raw, OP)?;
-        if cls_raw.storage.dtype() != box_dt {
-            return Err(Error::DTypeMismatch { op: OP, expected: box_dt, got: cls_raw.storage.dtype() });
-        }
-        if anchors.storage.dtype() != CoreDType::F32 {
-            return Err(Error::DTypeMismatch {
-                op: OP,
-                expected: CoreDType::F32,
-                got: anchors.storage.dtype(),
-            });
-        }
-        if let Some(iv) = &iou_raw
-            && iv.storage.dtype() != box_dt
-        {
-            return Err(Error::DTypeMismatch { op: OP, expected: box_dt, got: iv.storage.dtype() });
+        check_dt(&cls_raw, box_dt)?;
+        check_dt(&anchors, CoreDType::F32)?;
+        if let Some(iv) = &iou_raw {
+            check_dt(iv, box_dt)?;
         }
         if p.reg_max == 0 || p.num_classes == 0 {
-            return Err(Error::InvalidArgument {
-                op: OP,
-                msg: format!("reg_max and num_classes must be non-zero ({p:?})"),
-            });
+            return Err(inv_arg(format!("reg_max and num_classes must be non-zero ({p:?})")));
         }
-        let Some(box_ch) = p.reg_max.checked_mul(4) else {
-            return Err(Error::InvalidShape {
-                op: OP,
-                shape: box_raw.shape().clone(),
-                msg: format!("4 * reg_max overflows ({p:?})"),
-            });
-        };
+        let box_ch =
+            p.reg_max.checked_mul(4).ok_or_else(|| inv_shape(format!("4 * reg_max overflows ({p:?})")))?;
         let [b, r, a] = *box_raw.shape().dims() else {
-            return Err(Error::InvalidShape {
-                op: OP,
-                shape: box_raw.shape().clone(),
-                msg: "expected [B, 4 * reg_max, A]".into(),
-            });
+            return Err(inv_shape("expected [B, 4 * reg_max, A]".into()));
         };
         if a == 0 || r != box_ch {
-            return Err(Error::InvalidShape {
-                op: OP,
-                shape: box_raw.shape().clone(),
-                msg: format!("expected [{b}, {box_ch}, A] with A > 0"),
-            });
+            return Err(inv_shape(format!("expected [{b}, {box_ch}, A] with A > 0")));
         }
-        if cls_raw.shape().dims() != [b, p.num_classes, a] {
-            return Err(Error::ShapeMismatch {
-                op: OP,
-                lhs: Shape::new(&[b, p.num_classes, a]),
-                rhs: cls_raw.shape().clone(),
-            });
-        }
-        if anchors.shape().dims() != [3, a] {
-            return Err(Error::ShapeMismatch {
-                op: OP,
-                lhs: Shape::new(&[3, a]),
-                rhs: anchors.shape().clone(),
-            });
-        }
-        if let Some(iv) = &iou_raw
-            && iv.shape().dims() != [b, 1, a]
-        {
-            return Err(Error::ShapeMismatch {
-                op: OP,
-                lhs: Shape::new(&[b, 1, a]),
-                rhs: iv.shape().clone(),
-            });
+        check_shape_eq(OP, &[b, p.num_classes, a], cls_raw.shape())?;
+        check_shape_eq(OP, &[3, a], anchors.shape())?;
+        if let Some(iv) = &iou_raw {
+            check_shape_eq(OP, &[b, 1, a], iv.shape())?;
         }
         let words = vision::RECORD_WORDS
             .checked_mul(a)
             .and_then(|n| n.checked_add(1))
             .and_then(|row| b.checked_mul(row))
-            .ok_or_else(|| Error::InvalidShape {
-                op: OP,
-                shape: box_raw.shape().clone(),
-                msg: "candidate output size overflows".into(),
-            })?;
-        let ba = b.checked_mul(a).ok_or_else(|| Error::InvalidShape {
-            op: OP,
-            shape: box_raw.shape().clone(),
-            msg: "batch * anchors overflows".into(),
-        })?;
-        let max_in = ba.checked_mul(p.num_classes.max(box_ch)).ok_or_else(|| Error::InvalidShape {
-            op: OP,
-            shape: box_raw.shape().clone(),
-            msg: "head input size overflows".into(),
-        })?;
+            .ok_or_else(|| inv_shape("candidate output size overflows".into()))?;
+        let ba = b.checked_mul(a).ok_or_else(|| inv_shape("batch * anchors overflows".into()))?;
+        let max_in = ba
+            .checked_mul(p.num_classes.max(box_ch))
+            .ok_or_else(|| inv_shape("head input size overflows".into()))?;
         if (words as u64).max(max_in as u64) > u32::MAX as u64 {
             return Err(GpuError::Limit("detect_candidates: head too large".into()).into());
         }
@@ -165,28 +121,20 @@ impl GpuBackend {
             self.buf(v)?;
             self.check_fits(v, op)?;
         }
-        let cls_dt = check_norm_float(self, cls, op)?;
-        let alpha_dt = check_norm_float(self, alpha_raw, op)?;
-        let gate_dt = check_norm_float(self, gate_logit, op)?;
-        if cls.shape().rank() != 4 {
+        let (cls_dt, alpha_dt, gate_dt) = (
+            check_norm_float(self, cls, op)?,
+            check_norm_float(self, alpha_raw, op)?,
+            check_norm_float(self, gate_logit, op)?,
+        );
+        let [b, c, h, w] = *cls.shape().dims() else {
             return Err(Error::InvalidShape {
                 op,
                 shape: cls.shape().clone(),
                 msg: "expected NCHW [B, C, H, W]".into(),
             });
-        }
-        let cd = cls.shape().dims();
-        let (b, c, h, w) = (cd[0], cd[1], cd[2], cd[3]);
-        if alpha_raw.shape().dims() != [c] {
-            return Err(Error::ShapeMismatch { op, lhs: Shape::new(&[c]), rhs: alpha_raw.shape().clone() });
-        }
-        if gate_logit.shape().dims() != [b, 1, h, w] {
-            return Err(Error::ShapeMismatch {
-                op,
-                lhs: Shape::new(&[b, 1, h, w]),
-                rhs: gate_logit.shape().clone(),
-            });
-        }
+        };
+        check_shape_eq(op, &[c], alpha_raw.shape())?;
+        check_shape_eq(op, &[b, 1, h, w], gate_logit.shape())?;
         Ok((
             PeakSuppressConfig {
                 b,
@@ -214,10 +162,9 @@ impl GpuBackend {
             return Err(Error::NotSupported { op: OP, backend: BACKEND_NAME });
         }
         let (cfg, cls_dt, _, _) = self.validate_peak_suppress(&cls, &alpha_raw, &gate_logit, OP)?;
-        let len = cls.layout.numel();
         let _p =
             profile::scope(|| format!("peak_suppress {}x{}x{}x{} {cls_dt:?}", cfg.b, cfg.c, cfg.h, cfg.w));
-        self.alloc_wrap_nonempty(cls_dt, len, |out| {
+        self.alloc_wrap_nonempty(cls_dt, cls.layout.numel(), |out| {
             let (cd, ad, gd) = (self.dense(&cls)?, self.dense(&alpha_raw)?, self.dense(&gate_logit)?);
             peak_suppress::peak_suppress_forward(&self.ctx, cd.raw(), ad.raw(), gd.raw(), out, cfg).core()
         })
@@ -239,21 +186,22 @@ impl GpuBackend {
         self.buf(&grad)?;
         self.check_fits(&grad, OP)?;
         let grad_dt = check_norm_float(self, &grad, OP)?;
-        if grad.shape() != cls.shape() {
-            return Err(Error::ShapeMismatch { op: OP, lhs: cls.shape().clone(), rhs: grad.shape().clone() });
-        }
-        let total = cls.layout.numel();
-        let gate_n = gate_logit.layout.numel();
+        check_shape_eq(OP, cls.shape().dims(), grad.shape())?;
+        let (total, gate_n) = (cls.layout.numel(), gate_logit.layout.numel());
         let _p = profile::scope(|| {
             format!("peak_suppress_bwd {}x{}x{}x{} {cls_dt:?}/{grad_dt:?}", cfg.b, cfg.c, cfg.h, cfg.w)
         });
         let dc_buf = need[0].then(|| self.alloc(cls_dt, total)).transpose()?;
         let da_buf = need[1].then(|| self.alloc(CoreDType::F32, cfg.c)).transpose()?;
         let dg_buf = need[2].then(|| self.alloc(gate_dt, gate_n)).transpose()?;
-
         if need.iter().any(|&v| v) {
             let (cd, ad, gd, dyd) =
                 (self.dense(&cls)?, self.dense(&alpha_raw)?, self.dense(&gate_logit)?, self.dense(&grad)?);
+            let out = PeakSuppressGradOut {
+                d_cls: dc_buf.as_ref().map(|b| b.raw()),
+                d_alpha: da_buf.as_ref().map(|b| b.raw()),
+                d_gate: dg_buf.as_ref().map(|b| b.raw()),
+            };
             peak_suppress::peak_suppress_backward(
                 &self.ctx,
                 cd.raw(),
@@ -261,11 +209,7 @@ impl GpuBackend {
                 gd.raw(),
                 dyd.raw(),
                 kdt(grad_dt),
-                PeakSuppressGradOut {
-                    d_cls: dc_buf.as_ref().map(|b| b.raw()),
-                    d_alpha: da_buf.as_ref().map(|b| b.raw()),
-                    d_gate: dg_buf.as_ref().map(|b| b.raw()),
-                },
+                out,
                 cfg,
             )
             .core()?;

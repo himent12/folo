@@ -1,7 +1,7 @@
 //! Reductions along every dim, softmax/log-softmax, multi-tensor optimizer & detection-loss subgroup parity.
 
 use super::{
-    Rng, close, f16_round, gpu, on_dev, raw_buf, read_dtype, read_pod, sg_guard, tensor,
+    Rng, assert_registered, close, f16_round, gpu, on_dev, raw_buf, read_dtype, read_pod, sg_guard, tensor,
     try_register_private_dev, upload_dtype, upload_pod,
 };
 use crate::kernels::optim::{
@@ -218,7 +218,7 @@ fn reduce_rows_vec4_matches_cpu_and_propagates_nan() {
     let ctx = gpu!();
     let cases = [[3, 4, 1], [2, 256, 1], [4, 1024, 1], [2, 8192, 1], [2, 8196, 1], [1, 16388, 1]];
     check_split(&ctx, 97, &cases, &[[3, 1024, 1], [2, 8196, 1]], 1);
-    assert!(ctx.kernels_without_registry().is_empty());
+    assert_registered(&ctx);
 }
 
 #[test]
@@ -247,30 +247,32 @@ fn detect_cached_anchors_and_subgroup_loss_match_portable() {
         ImageGt { boxes: &[[16.0, 16.0, 96.0, 88.0], [120.0, 40.0, 220.0, 160.0]], labels: &[0, 2] },
         ImageGt { boxes: &[[32.0, 48.0, 160.0, 180.0]], labels: &[1] },
     ];
-    let (topk, topk2, alpha, beta, eps, min_box_size, eps_free, nwd_weight) =
-        (10, None, 0.5, 6.0, 1e-9, 16.0, false, 0.0);
-    let tal = TalSettings { topk, topk2, alpha, beta, eps, min_box_size, eps_free, nwd_weight };
-    let (cls_loss, box_loss) = (ClsLossKind::Bce, BoxLossKind::Ciou);
-    let mk = |mal_gamma, dfl_ot_weight| {
-        let (reg_max, gains, vfl_alpha, vfl_gamma, qfl_beta) = (16, [7.5, 0.5, 1.5], 0.75, 2.0, 2.0);
-        let (rpiou_beta, rpiou_kappa, rpiou_delta, dfl_crps_weight) = (0.5, 2.0, 0.5, 0.0);
-        LossSettings {
-            reg_max,
-            gains,
-            tal,
-            mal_gamma,
-            cls_loss,
-            vfl_alpha,
-            vfl_gamma,
-            qfl_beta,
-            nwd_weight,
-            box_loss,
-            rpiou_beta,
-            rpiou_kappa,
-            rpiou_delta,
-            dfl_ot_weight,
-            dfl_crps_weight,
-        }
+    let tal = TalSettings {
+        topk: 10,
+        topk2: None,
+        alpha: 0.5,
+        beta: 6.0,
+        eps: 1e-9,
+        min_box_size: 16.0,
+        eps_free: false,
+        nwd_weight: 0.0,
+    };
+    let mk = |mal_gamma, dfl_ot_weight| LossSettings {
+        reg_max: 16,
+        gains: [7.5, 0.5, 1.5],
+        tal,
+        mal_gamma,
+        cls_loss: ClsLossKind::Bce,
+        vfl_alpha: 0.75,
+        vfl_gamma: 2.0,
+        qfl_beta: 2.0,
+        nwd_weight: 0.0,
+        box_loss: BoxLossKind::Ciou,
+        rpiou_beta: 0.5,
+        rpiou_kappa: 2.0,
+        rpiou_delta: 0.5,
+        dfl_ot_weight,
+        dfl_crps_weight: 0.0,
     };
     let run = |cls: &Tensor, s: &LossSettings, fb| {
         let _g = sg_guard(fb);
@@ -290,7 +292,7 @@ fn detect_cached_anchors_and_subgroup_loss_match_portable() {
         let stats = run(&bad_t, &s, fb);
         assert!(stats[0].is_nan() && stats[6] == 1.0, "fb={fb}: {stats:?}");
     }
-    assert!(ctx.kernels_without_registry().is_empty());
+    assert_registered(&ctx);
 }
 
 #[test]
@@ -300,7 +302,7 @@ fn reduce_cols_vec4_matches_cpu_and_propagates_nan() {
     check_split(&ctx, 131, &cases, &[[2, 70, 260], [2, 8193, 16]], 2);
     let tiny = raw_buf(ctx.device().unwrap(), 4, wgpu::BufferUsages::STORAGE);
     assert_eq!(run_split(&ctx, ReduceOp::Sum, &tiny, [1, 0, 4], DType::F32), [0.0; 4]);
-    assert!(ctx.kernels_without_registry().is_empty());
+    assert_registered(&ctx);
 }
 
 type OptState = Option<(Vec<f32>, GpuBuffer)>;
@@ -457,5 +459,5 @@ fn optim_vec4_and_mixed_many_match_cpu() {
         (ts[0][lane], ts[1][252 + lane], ts[2][256 + lane]) = (f32::NAN, f32::NAN, f32::NAN);
         check_partials_sg(&ctx, &ts, bh.raw(), &[(0, true), (1, true), (2, false), (3, true), (4, false)]);
     }
-    assert!(ctx.kernels_without_registry().is_empty());
+    assert_registered(&ctx);
 }

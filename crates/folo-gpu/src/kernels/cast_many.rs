@@ -49,11 +49,10 @@ fn many_def(j: usize) -> &'static KernelDef {
 
 /// Looks up a multi-tensor cast kernel for the precompile registry (`kernels::find_def`).
 pub(crate) fn many_def_for(name: &str, spec: &Spec) -> Option<&'static KernelDef> {
-    if name != "cast_many_f32_to_f16" {
-        return None;
-    }
-    let j = spec.get_u32("J", 0) as usize;
-    (1..=MAX_PAIRS).contains(&j).then(|| many_def(j))
+    (name == "cast_many_f32_to_f16")
+        .then(|| spec.get_u32("J", 0) as usize)
+        .filter(|j| (1..=MAX_PAIRS).contains(j))
+        .map(many_def)
 }
 
 /// Generates WGSL for `J` `(src_f32, dst_f16)` pairs.
@@ -73,14 +72,13 @@ fn gen_cast_many(spec: &Spec) -> String {
             2 * t + 2,
         );
     }
-    let _ = write!(
-        s,
+    s.push_str(
         "@compute @workgroup_size(256)\n\
          fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>,\n\
-         \x20       @builtin(local_invocation_index) lid: u32) {{\n\
+         \x20       @builtin(local_invocation_index) lid: u32) {\n\
          \x20 let w = wid.y * nwg.x + wid.x;\n\
-         \x20 if (w >= pu(32u)) {{ return; }}\n\
-         \x20 var j = 0u;\n"
+         \x20 if (w >= pu(32u)) { return; }\n\
+         \x20 var j = 0u;\n",
     );
     for t in 1..j {
         let _ = writeln!(s, "  if (w >= pu({t}u)) {{ j = {t}u; }}");
@@ -97,15 +95,12 @@ fn gen_cast_many(spec: &Spec) -> String {
             let _ = writeln!(
                 s,
                 "  case {t}u: {{\n\
-                 \x20   let n = pu({}u);\n\
-                 \x20   let e0 = 2u * i;\n\
+                 \x20   let n = pu({}u); let e0 = 2u * i;\n\
                  \x20   if (e0 < n) {{\n\
                  \x20     let lo = f16bits_u32(X{t}[e0]);\n\
-                 \x20     var hi = 0u;\n\
-                 \x20     if (e0 + 1u < n) {{ hi = f16bits_u32(X{t}[e0 + 1u]); }}\n\
+                 \x20     var hi = 0u; if (e0 + 1u < n) {{ hi = f16bits_u32(X{t}[e0 + 1u]); }}\n\
                  \x20     Y{t}[i] = lo | (hi << 16u);\n\
-                 \x20   }}\n\
-                 \x20 }}",
+                 \x20   }}\n  }}",
                 16 + t
             );
         }
@@ -115,19 +110,14 @@ fn gen_cast_many(spec: &Spec) -> String {
 }
 
 fn check_pair_bufs(it: &CastPair<'_>) -> Result<()> {
-    let src_need = Elem::F32.buffer_bytes(it.n)?;
-    if it.src.size() < src_need {
-        return Err(shape_err(format!(
-            "cast_many_f32_to_f16 input: buffer of {} bytes is smaller than {src_need} bytes",
-            it.src.size()
-        )));
-    }
-    let dst_need = Elem::F16.buffer_bytes(it.n)?;
-    if it.dst.size() < dst_need {
-        return Err(shape_err(format!(
-            "cast_many_f32_to_f16 output: buffer of {} bytes is smaller than {dst_need} bytes",
-            it.dst.size()
-        )));
+    for (buf, elem, label) in [(it.src, Elem::F32, "input"), (it.dst, Elem::F16, "output")] {
+        let need = elem.buffer_bytes(it.n)?;
+        if buf.size() < need {
+            return Err(shape_err(format!(
+                "cast_many_f32_to_f16 {label}: buffer of {} bytes is smaller than {need} bytes",
+                buf.size()
+            )));
+        }
     }
     Ok(())
 }
@@ -163,23 +153,24 @@ fn check_no_dst_alias(items: &[CastPair<'_>]) -> Result<()> {
 }
 
 fn item_wgs(n: usize, vec4: bool) -> u64 {
-    let units = if vec4 { n / 4 } else { n.div_ceil(2) };
-    (units as u64).div_ceil(WG)
+    ((if vec4 { n / 4 } else { n.div_ceil(2) }) as u64).div_ceil(WG)
 }
 
 fn dispatch_chunk(ctx: &GpuContext, chunk: &[CastPair<'_>], vec4: bool) -> Result<()> {
-    let mut starts = Vec::with_capacity(chunk.len());
-    let mut counts = Vec::with_capacity(chunk.len());
+    let (mut starts, mut counts) = ([0u32; MAX_PAIRS], [0u32; MAX_PAIRS]);
+    let mut bufs = [ctx.dummy(); MAX_PAIRS * 2];
     let mut total_wgs = 0u64;
-    for it in chunk {
-        starts.push(
-            u32::try_from(total_wgs).map_err(|_| GpuError::Limit("cast_many: too many workgroups".into()))?,
-        );
+    for (idx, it) in chunk.iter().enumerate() {
+        starts[idx] =
+            u32::try_from(total_wgs).map_err(|_| GpuError::Limit("cast_many: too many workgroups".into()))?;
         let count = if vec4 { it.n / 4 } else { it.n };
-        counts.push(u32::try_from(count).map_err(|_| GpuError::Limit("cast_many: tensor too large".into()))?);
+        counts[idx] =
+            u32::try_from(count).map_err(|_| GpuError::Limit("cast_many: tensor too large".into()))?;
         total_wgs = total_wgs
             .checked_add(item_wgs(it.n, vec4))
             .ok_or_else(|| GpuError::Limit("cast_many: workgroup count overflow".into()))?;
+        bufs[2 * idx] = it.src;
+        bufs[2 * idx + 1] = it.dst;
     }
     let total_wgs_u32 =
         u32::try_from(total_wgs).map_err(|_| GpuError::Limit("cast_many: too many workgroups".into()))?;
@@ -189,22 +180,17 @@ fn dispatch_chunk(ctx: &GpuContext, chunk: &[CastPair<'_>], vec4: bool) -> Resul
     let grid = ctx.grid_1d(threads, WG as u32)?;
 
     let mut p = Params::new();
-    for s in starts {
+    for &s in &starts[..chunk.len()] {
         p = p.u(s);
     }
     p = p.at(16);
-    for c in counts {
+    for &c in &counts[..chunk.len()] {
         p = p.u(c);
     }
     p = p.at(32).u(total_wgs_u32);
 
     let k = ctx.kernel(many_def(chunk.len()), Spec::new().u32("J", chunk.len() as u32).bool("VEC4", vec4))?;
-    let mut bufs = Vec::with_capacity(chunk.len() * 2);
-    for it in chunk {
-        bufs.push(it.src);
-        bufs.push(it.dst);
-    }
-    ctx.dispatch(&k, &bufs, &p, grid)
+    ctx.dispatch(&k, &bufs[..chunk.len() * 2], &p, grid)
 }
 
 /// Converts every `(src_f32, dst_f16, n)` pair in `items`, batching up to
@@ -222,10 +208,8 @@ pub fn cast_many_f32_to_f16_capped(ctx: &GpuContext, items: &[CastPair<'_>], max
     check_no_dst_alias(items)?;
     let j_max = max_pairs.min(MAX_PAIRS).min(ctx.caps().max_storage_buffers as usize / 2);
     if j_max < 2 {
-        for it in items {
-            if it.n > 0 {
-                strided::cast(ctx, it.src, Elem::F32, 0, it.dst, Elem::F16, it.n)?;
-            }
+        for it in items.iter().filter(|it| it.n > 0) {
+            strided::cast(ctx, it.src, Elem::F32, 0, it.dst, Elem::F16, it.n)?;
         }
         return Ok(());
     }
@@ -237,10 +221,7 @@ pub fn cast_many_f32_to_f16_capped(ctx: &GpuContext, items: &[CastPair<'_>], max
     };
 
     let (mut aligned, mut unaligned) = (Vec::new(), Vec::new());
-    for &it in items {
-        if it.n == 0 {
-            continue;
-        }
+    for &it in items.iter().filter(|it| it.n > 0) {
         if it.n.is_multiple_of(4) && it.n / 4 <= u32::MAX as usize && item_wgs(it.n, true) <= max_total_wgs {
             aligned.push(it);
         } else if !it.n.is_multiple_of(4)
@@ -256,8 +237,7 @@ pub fn cast_many_f32_to_f16_capped(ctx: &GpuContext, items: &[CastPair<'_>], max
     for (vec4, group) in [(true, aligned), (false, unaligned)] {
         let mut start = 0;
         while start < group.len() {
-            let mut end = start;
-            let mut acc_wgs = 0u64;
+            let (mut end, mut acc_wgs) = (start, 0u64);
             while end < group.len() && (end - start) < j_max {
                 let wgs = item_wgs(group[end].n, vec4);
                 if end > start && acc_wgs.saturating_add(wgs) > max_total_wgs {

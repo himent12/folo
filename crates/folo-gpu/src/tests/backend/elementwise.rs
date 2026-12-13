@@ -1,9 +1,10 @@
 //! Unary, binary (broadcasting) and `where` ops with their gradients.
 
 use folo_core::backend::UnaryOp as U;
-use folo_core::{DType, Result, Tensor};
+use folo_core::{Conv2dParams, DType, Result, Tensor};
 
 use super::fixtures::{assert_close_t, check, check_one, dev, randn, uniform};
+use crate::tests::on_dev;
 
 #[test]
 fn unary_ops_and_gradients() {
@@ -67,7 +68,7 @@ fn unary_ops_and_gradients() {
         [U::Round, U::Sign, U::Relu, U::Abs, U::Floor, U::Ceil, U::Sigmoid, U::Tanh, U::Gelu, U::Softplus]
     {
         assert_close_t(
-            &s.to_device(dev).unwrap().unary(op).unwrap(),
+            &on_dev(s.clone(), dev).unary(op).unwrap(),
             &s.unary(op).unwrap(),
             1e-6,
             1e-6,
@@ -80,45 +81,42 @@ fn unary_ops_and_gradients() {
         [10],
     )
     .unwrap();
-    let (ec, eg) = (ext.clone().requires_grad_(), ext.to_device(dev).unwrap().detach().requires_grad_());
+    let (ec, eg) = (ext.clone().requires_grad_(), on_dev(ext, dev).detach().requires_grad_());
     let (yc, yg) = (ec.gelu().unwrap(), eg.gelu().unwrap());
     assert_close_t(&yg, &yc, 1e-6, 1e-6, "gelu extreme fwd");
     let g_ones = Tensor::ones([10]);
     let (dc, dg) = (
         yc.backward_with(&g_ones).unwrap().get(&ec).unwrap().clone(),
-        yg.backward_with(&g_ones.to_device(dev).unwrap()).unwrap().get(&eg).unwrap().clone(),
+        yg.backward_with(&on_dev(g_ones, dev)).unwrap().get(&eg).unwrap().clone(),
     );
     assert_close_t(&dg, &dc, 1e-6, 1e-6, "gelu extreme bwd");
     assert_eq!(crate::kernels::elementwise::UnaryOp::Gelu.apply(f32::NEG_INFINITY), 0.0);
     assert_eq!(crate::kernels::elementwise::UnaryOp::Gelu.apply(f32::INFINITY), f32::INFINITY);
 
     // Fused conv2d_act with GELU (exercises unary_fn.wgsl case 11u + convert::conv_act), including +/-inf.
-    let cx = uniform(&[2, 4, 6, 6], -15.0, 15.0, 99);
-    let cw = uniform(&[8, 4, 3, 3], -0.5, 0.5, 100);
-    let cb = uniform(&[8], -1.0, 1.0, 101);
-    let p = folo_core::Conv2dParams { stride: [1, 1], padding: [1, 1], dilation: [1, 1], groups: 1 };
+    let (cx, cw, cb) = (
+        uniform(&[2, 4, 6, 6], -15.0, 15.0, 99),
+        uniform(&[8, 4, 3, 3], -0.5, 0.5, 100),
+        uniform(&[8], -1.0, 1.0, 101),
+    );
+    let p = Conv2dParams { stride: [1, 1], padding: [1, 1], dilation: [1, 1], groups: 1 };
     let _ng = folo_core::no_grad();
     assert_close_t(
-        &cx.to_device(dev)
-            .unwrap()
-            .conv2d_act(&cw.to_device(dev).unwrap(), Some(&cb.to_device(dev).unwrap()), &p, Some(U::Gelu))
+        &on_dev(cx.clone(), dev)
+            .conv2d_act(&on_dev(cw.clone(), dev), Some(&on_dev(cb.clone(), dev)), &p, Some(U::Gelu))
             .unwrap(),
         &cx.conv2d_act(&cw, Some(&cb), &p, Some(U::Gelu)).unwrap(),
         1e-4,
         1e-4,
         "conv2d_act gelu",
     );
-    let p1 = folo_core::Conv2dParams { stride: [1, 1], padding: [0, 0], dilation: [1, 1], groups: 1 };
+    let p1 = Conv2dParams::default();
     let inf_x =
         Tensor::from_slice(&[f32::NEG_INFINITY, -20.0, 0.0, 20.0, f32::INFINITY, f32::NAN], [1, 1, 1, 6])
             .unwrap();
     let w1 = Tensor::from_slice(&[1.0f32], [1, 1, 1, 1]).unwrap();
     assert_close_t(
-        &inf_x
-            .to_device(dev)
-            .unwrap()
-            .conv2d_act(&w1.to_device(dev).unwrap(), None, &p1, Some(U::Gelu))
-            .unwrap(),
+        &on_dev(inf_x.clone(), dev).conv2d_act(&on_dev(w1.clone(), dev), None, &p1, Some(U::Gelu)).unwrap(),
         &inf_x.conv2d_act(&w1, None, &p1, Some(U::Gelu)).unwrap(),
         1e-6,
         1e-6,
@@ -135,13 +133,17 @@ fn binary_ops_broadcasting() {
         uniform(&[2, 3, 5], 0.2, 3.0, 6),
         uniform(&[5], -2.0, 2.0, 7),
     );
-    check(dev, &[a.clone(), b.clone()], 1e-5, 1e-5, "add bcast", |v| v[0].add(&v[1]));
-    check(dev, &[a.clone(), b.clone()], 1e-5, 1e-5, "sub bcast", |v| v[0].sub(&v[1]));
-    check(dev, &[a.clone(), c.clone()], 1e-5, 1e-5, "mul bcast", |v| v[0].mul(&v[1]));
-    check(dev, &[a.clone(), pos.clone()], 1e-5, 1e-5, "div", |v| v[0].div(&v[1]));
-    check(dev, &[pos, b.clone()], 1e-5, 1e-5, "pow", |v| v[0].pow(&v[1]));
-    check(dev, &[a.clone(), c.clone()], 1e-5, 1e-5, "maximum", |v| v[0].maximum(&v[1]));
-    check(dev, &[a.clone(), c], 1e-5, 1e-5, "minimum", |v| v[0].minimum(&v[1]));
+    for (name, lhs, rhs, f) in [
+        ("add bcast", &a, &b, Tensor::add as fn(&Tensor, &Tensor) -> Result<Tensor>),
+        ("sub bcast", &a, &b, Tensor::sub),
+        ("mul bcast", &a, &c, Tensor::mul),
+        ("div", &a, &pos, Tensor::div),
+        ("pow", &pos, &b, Tensor::pow),
+        ("maximum", &a, &c, Tensor::maximum),
+        ("minimum", &a, &c, Tensor::minimum),
+    ] {
+        check(dev, &[lhs.clone(), rhs.clone()], 1e-5, 1e-5, name, |v| f(&v[0], &v[1]));
+    }
     check(dev, &[a.clone(), b], 1e-5, 1e-5, "transposed lhs", |v| v[0].transpose(0, 2)?.mul(&v[1]));
     check_one(dev, &a, 1e-5, 1e-5, "scalar rhs", |t| t.add(&t.sum_all()?));
     check(dev, &[randn(&[2, 4, 6, 6], 8), randn(&[1, 4, 1, 1], 9)], 1e-5, 1e-5, "nchw bias", |v| {
@@ -164,7 +166,7 @@ fn binary_ops_broadcasting() {
     let nb = Tensor::from_slice(&[-2.0f32, -0.5, 0.0, -3.0], [4]).unwrap();
     let ex = Tensor::from_slice(&[3.0f32, 2.0, -1.0, 0.5], [4]).unwrap();
     assert_close_t(
-        &nb.to_device(dev).unwrap().pow(&ex.to_device(dev).unwrap()).unwrap(),
+        &on_dev(nb.clone(), dev).pow(&on_dev(ex.clone(), dev)).unwrap(),
         &nb.pow(&ex).unwrap(),
         1e-6,
         1e-6,
@@ -174,8 +176,7 @@ fn binary_ops_broadcasting() {
 
 #[test]
 fn where_and_masks() {
-    let dev = dev!();
-    let (a, b) = (randn(&[3, 4], 10), randn(&[4], 11));
+    let (dev, a, b) = (dev!(), randn(&[3, 4], 10), randn(&[4], 11));
     check(dev, &[a.clone(), b.clone()], 0.0, 0.0, "where f32 mask", |v| {
         v[0].gt_scalar(0.0)?.where_cond(&v[0], &v[1])
     });
@@ -208,8 +209,7 @@ fn broadcast_vec4_binary_and_where() {
         v[0].mul(&v[1])
     });
 
-    let (y, c_ch, val_ch) = (randn(&[2, 5, 8, 8], 28), randn(&[1, 5, 1, 1], 29), randn(&[1, 5, 1, 1], 30));
-    let quad = [x, y, c_ch, val_ch];
+    let quad = [x, randn(&[2, 5, 8, 8], 28), randn(&[1, 5, 1, 1], 29), randn(&[1, 5, 1, 1], 30)];
     check(dev, &quad, 0.0, 0.0, "where u8 vec4 dense", |v| {
         v[0].gt(&v[1])?.to_dtype(DType::U8)?.where_cond(&v[0], &v[1])
     });
@@ -225,7 +225,7 @@ fn broadcast_vec4_binary_and_where() {
 
     let t_val = Tensor::from_slice(&[1.0f32, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0], [2, 4]).unwrap();
     let f_val = Tensor::from_slice(&[-1.0f32, -2.0, -3.0, -4.0, -5.0, -6.0, -7.0, -8.0], [2, 4]).unwrap();
-    let (tg, fg) = (t_val.to_device(dev).unwrap(), f_val.to_device(dev).unwrap());
+    let (tg, fg) = (on_dev(t_val.clone(), dev), on_dev(f_val.clone(), dev));
     for (cond, label) in [
         (
             Tensor::from_slice(&[0.0f32, -0.0, f32::NAN, 1.0, -0.0, 2.0, 0.0, f32::NAN], [2, 4]).unwrap(),
@@ -234,7 +234,7 @@ fn broadcast_vec4_binary_and_where() {
         (Tensor::from_slice(&[-0.0f32, f32::NAN], [2, 1]).unwrap(), "bcast"),
     ] {
         assert_close_t(
-            &cond.to_device(dev).unwrap().where_cond(&tg, &fg).unwrap(),
+            &on_dev(cond.clone(), dev).where_cond(&tg, &fg).unwrap(),
             &cond.where_cond(&t_val, &f_val).unwrap(),
             0.0,
             0.0,
