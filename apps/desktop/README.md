@@ -192,6 +192,11 @@ If a run exhausts GPU memory, the recovery button shows the smaller batch size w
 It opens the new run form so you can review the settings before training. Choose **Technical details**
 in the failure notice to read the original memory diagnostic.
 
+In Playground, expand **Inference** to choose a single pass (**Standard**), overlapping tiles (**SAHI**)
+or several views (**TTA**). The same presets in `src/screens/playground/inference.rs` apply to both sides
+of a comparison and to every image in a batch. The demo uses Standard. On servers without enhanced
+prediction, choose a local device to run SAHI or TTA.
+
 In Playground **Compare A/B**, choose **Inspect** on either image to open that model’s detection
 list. Moving focus down the list highlights each box and shows its class and confidence above the image.
 The **Boxes** and **Labels** toggles stay in view as you scroll. Use **Setup** to jump to the model
