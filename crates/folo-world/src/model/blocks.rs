@@ -179,64 +179,60 @@ impl ActionEncoder {
                 Ok(proj.forward(&embedded)?)
             }
             Self::Continuous { fc1, fc2, dim, context_len, slot_dim } => {
-                let dt = fc1.weight.dtype();
-                let a = match_dtype(action, dt)?;
-                let seq_with_flag = match a.dims() {
-                    [b, l, d] if *b == batch && *l == *context_len && (*d == *dim || *d == *dim + 1) => {
-                        let needs_flag = *d == *dim;
-                        append_cond_flag(a, needs_flag, 2, [batch, *context_len, 1], dt)?
-                    }
-                    [b, d] if *b == batch && (*d == *dim || *d == *dim + 1) => {
-                        let needs_flag = *d == *dim;
-                        let cur = append_cond_flag(a, needs_flag, 1, [batch, 1], dt)?.reshape([
-                            batch,
-                            1,
-                            dim + 1,
-                        ])?;
-                        if *context_len == 1 {
-                            cur
-                        } else {
-                            let pad =
-                                Tensor::zeros_with([batch, context_len - 1, dim + 1], dt, cur.device())?;
-                            Tensor::cat(&[pad, cur], 1)?
-                        }
-                    }
-                    dims => {
-                        return Err(WorldError::Invalid(format!(
-                            "continuous action must have shape [{batch}, {context_len}, {dim}|{}] or [{batch}, {dim}|{}], got {dims:?}",
-                            dim + 1,
-                            dim + 1
-                        )));
-                    }
-                };
-                let flat = seq_with_flag.reshape([batch * context_len, dim + 1])?;
-                let h = fc1.forward(&flat)?.gelu()?.reshape([batch, context_len * slot_dim])?;
+                let (dt, a) = (fc1.weight.dtype(), match_dtype(action, fc1.weight.dtype())?);
+                let seq = prepare_cont_action(a, batch, *dim, *context_len, true, dt)?;
+                let h = fc1
+                    .forward(&seq.reshape([batch * context_len, dim + 1])?)?
+                    .gelu()?
+                    .reshape([batch, context_len * slot_dim])?;
                 Ok(fc2.forward(&h)?)
             }
             Self::ContinuousV1 { fc1, fc2, dim, context_len } => {
-                let dt = fc1.weight.dtype();
-                let a = match_dtype(action, dt)?;
-                let with_flag = match a.dims() {
-                    [b, d] if *b == batch && (*d == *dim || *d == *dim + 1) => {
-                        let needs_flag = *d == *dim;
-                        append_cond_flag(a, needs_flag, 1, [batch, 1], dt)?
-                    }
-                    [b, l, d] if *b == batch && *l == *context_len && (*d == *dim || *d == *dim + 1) => {
-                        let last = a.narrow(1, context_len - 1, 1)?.reshape([batch, *d])?;
-                        append_cond_flag(last, *d == *dim, 1, [batch, 1], dt)?
-                    }
-                    dims => {
-                        return Err(WorldError::Invalid(format!(
-                            "continuous action must have shape [{batch}, {dim}|{}] or [{batch}, {context_len}, {dim}|{}], got {dims:?}",
-                            dim + 1,
-                            dim + 1
-                        )));
-                    }
-                };
-                let h = fc1.forward(&with_flag)?.gelu()?;
-                Ok(fc2.forward(&h)?)
+                let (dt, a) = (fc1.weight.dtype(), match_dtype(action, fc1.weight.dtype())?);
+                let with_flag = prepare_cont_action(a, batch, *dim, *context_len, false, dt)?;
+                Ok(fc2.forward(&fc1.forward(&with_flag)?.gelu()?)?)
             }
         }
+    }
+}
+
+fn prepare_cont_action(
+    a: Tensor,
+    batch: usize,
+    dim: usize,
+    context_len: usize,
+    want_seq: bool,
+    dt: DType,
+) -> Result<Tensor> {
+    match a.dims() {
+        [b, l, d] if *b == batch && *l == context_len && (*d == dim || *d == dim + 1) => {
+            let (d, needs_flag) = (*d, *d == dim);
+            if want_seq {
+                append_cond_flag(a, needs_flag, 2, [batch, context_len, 1], dt)
+            } else {
+                let last = a.narrow(1, context_len - 1, 1)?.reshape([batch, d])?;
+                append_cond_flag(last, needs_flag, 1, [batch, 1], dt)
+            }
+        }
+        [b, d] if *b == batch && (*d == dim || *d == dim + 1) => {
+            let needs_flag = *d == dim;
+            let cur = append_cond_flag(a, needs_flag, 1, [batch, 1], dt)?;
+            if !want_seq {
+                return Ok(cur);
+            }
+            let cur = cur.reshape([batch, 1, dim + 1])?;
+            if context_len == 1 {
+                Ok(cur)
+            } else {
+                let pad = Tensor::zeros_with([batch, context_len - 1, dim + 1], dt, cur.device())?;
+                Ok(Tensor::cat(&[pad, cur], 1)?)
+            }
+        }
+        dims => Err(WorldError::Invalid(format!(
+            "continuous action must have shape [{batch}, {context_len}, {dim}|{}] or [{batch}, {dim}|{}], got {dims:?}",
+            dim + 1,
+            dim + 1
+        ))),
     }
 }
 

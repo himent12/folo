@@ -2,20 +2,20 @@
 //! initialization (`deterministic_init`), zero-sync `FlowObjective` discrete CFG dropout &
 //! binary one-hot `done` targets (CPU & GPU parity), and `ForwardPlans` plan-key isolation.
 
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use folo_core::rng::Rng;
 use folo_core::{DType, Device, Tensor, no_grad};
 use folo_data::world::Action;
-use folo_nn::Module;
 use folo_world::{
     BatchedNoiseMode, BatchedRolloutEngine, FlowObjective, FlowObjectiveConfig, FlowWorldModel, OdeSolver,
-    RolloutEngine, SampleConfig, TimeSchedule, VelocityOutput, WorldActionConfig, WorldModel,
-    WorldModelConfig, sample_next_frame, sample_next_frame_from_noise,
+    RolloutEngine, SampleConfig, TimeSchedule, VelocityOutput, WorldActionConfig, WorldModelConfig,
+    sample_next_frame, sample_next_frame_from_noise,
 };
 
 use super::common::{
-    assert_close, assert_slice_close, bits, clone_flow_model, f32s, gpu, perturb_layers, tiny_cfg,
+    FnWorldModel, assert_close, assert_slice_close, bits, clone_flow_model, f32s, gpu, perturb_layers,
+    tiny_cfg, vel_only,
 };
 
 fn sample_std(vals: &[f32]) -> f32 {
@@ -67,33 +67,6 @@ fn time_schedule_bounds_validation_serde_and_solvers() {
     );
 
     // Analytic v(t) = 2*t integration across Euler, Midpoint, Heun and all schedules.
-    struct LinearVel {
-        cfg: WorldModelConfig,
-        seen: Mutex<Vec<f32>>,
-    }
-    impl Module for LinearVel {}
-    impl WorldModel for LinearVel {
-        fn config(&self) -> &WorldModelConfig {
-            &self.cfg
-        }
-        fn predict_velocity(
-            &self,
-            x: &Tensor,
-            _: &Tensor,
-            t: &Tensor,
-            _: &Tensor,
-            _: &Tensor,
-        ) -> folo_world::Result<VelocityOutput> {
-            let tv = t.to_vec::<f32>()?[0];
-            self.seen.lock().unwrap().push(tv);
-            Ok(VelocityOutput {
-                velocity: Tensor::full_with(x.dims(), (2.0 * tv) as f64, x.dtype(), x.device())?,
-                reward: None,
-                done_logits: None,
-                memory_out: None,
-            })
-        }
-    }
     let (m_cfg, ctx, z0, act, n) = (
         tiny_cfg(16, 1, 2),
         Tensor::zeros([1, 3, 16, 16]),
@@ -101,12 +74,15 @@ fn time_schedule_bounds_validation_serde_and_solvers() {
         Tensor::from_slice(&[0u32], [1]).unwrap(),
         4usize,
     );
+    let lin_vel = FnWorldModel::new(m_cfg, |x, _, t, _, _| {
+        let tv = t.to_vec::<f32>()?[0];
+        Ok(vel_only(Tensor::full_with(x.dims(), (2.0 * tv) as f64, x.dtype(), x.device())?))
+    });
     for sched in [TimeSchedule::Uniform, TimeSchedule::Shifted(3.0), TimeSchedule::Cosine] {
         for solver in [OdeSolver::Euler, OdeSolver::Midpoint, OdeSolver::Heun] {
-            let m = LinearVel { cfg: m_cfg.clone(), seen: Default::default() };
             let mut sc = SampleConfig::new(solver, n).with_schedule(sched);
             sc.clamp_output = false;
-            let got = f32s(&sample_next_frame_from_noise(&m, &ctx, &act, &z0, &sc).unwrap().frame)[0];
+            let got = f32s(&sample_next_frame_from_noise(&lin_vel, &ctx, &act, &z0, &sc).unwrap().frame)[0];
             let want: f32 = match solver {
                 OdeSolver::Midpoint => 1.0,
                 OdeSolver::Euler => {
@@ -129,36 +105,22 @@ fn cfg_rescale_accuracy_zero_variance_f16_and_neg_zero_tau() {
     for bad in [-0.01f32, 1.01, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
         assert!(SampleConfig::default().with_cfg_rescale(bad).validate().is_err());
     }
-    struct AnalyticCfg {
-        cfg: WorldModelConfig,
-        vc: Tensor,
-        vu: Tensor,
-        tau_bits: Mutex<Option<u32>>,
-    }
-    impl Module for AnalyticCfg {}
-    impl WorldModel for AnalyticCfg {
-        fn config(&self) -> &WorldModelConfig {
-            &self.cfg
-        }
-        fn predict_velocity(
-            &self,
-            _: &Tensor,
-            _: &Tensor,
-            _: &Tensor,
-            tau: &Tensor,
-            a: &Tensor,
-        ) -> folo_world::Result<VelocityOutput> {
-            *self.tau_bits.lock().unwrap() =
+    let mk_analytic = |cfg: WorldModelConfig, vc: Tensor, vu: Tensor| {
+        let tau_bits = Arc::new(Mutex::new(None::<u32>));
+        let tb = tau_bits.clone();
+        let WorldActionConfig::Discrete { num_actions } = cfg.action else { unreachable!() };
+        let m = FnWorldModel::new(cfg, move |_, _, _, tau, a| {
+            *tb.lock().unwrap() =
                 Some(tau.to_device(Device::Cpu)?.to_dtype(DType::F32)?.to_vec::<f32>()?[0].to_bits());
-            let WorldActionConfig::Discrete { num_actions } = self.cfg.action else { unreachable!() };
             let v = if a.to_device(Device::Cpu)?.to_vec::<u32>()?[0] == num_actions as u32 {
-                self.vu.clone()
+                vu.clone()
             } else {
-                self.vc.clone()
+                vc.clone()
             };
-            Ok(VelocityOutput { velocity: v, reward: None, done_logits: None, memory_out: None })
-        }
-    }
+            Ok(vel_only(v))
+        });
+        (m, tau_bits)
+    };
     let mut rng = Rng::seed(101);
     let m_cfg = tiny_cfg(16, 1, 4);
     let vc = Tensor::cat(
@@ -167,8 +129,7 @@ fn cfg_rescale_accuracy_zero_variance_f16_and_neg_zero_tau() {
     )
     .unwrap();
     let vu = Tensor::randn([2, 3, 4, 4], 0.0, 0.3, &mut rng);
-    let model =
-        AnalyticCfg { cfg: m_cfg.clone(), vc: vc.clone(), vu: vu.clone(), tau_bits: Default::default() };
+    let (model, _) = mk_analytic(m_cfg.clone(), vc.clone(), vu.clone());
     let (ctx, z0, act) = (
         Tensor::zeros([2, 3, 4, 4]),
         Tensor::zeros([2, 3, 4, 4]),
@@ -194,13 +155,7 @@ fn cfg_rescale_accuracy_zero_variance_f16_and_neg_zero_tau() {
     let want_blend: Vec<f32> = vfullv.iter().zip(&vcfgv).map(|(&r, &c)| 0.7 * r + 0.3 * c).collect();
     assert_slice_close(&f32s(&blend.frame), &want_blend, 1e-5, 0.0, "cfg_rescale=0.7");
 
-    // Zero-variance, constant guided fallback, and constant 32x32 anchor + `-0.0` tau normalization.
-    let zero_m = AnalyticCfg {
-        cfg: m_cfg.clone(),
-        vc: Tensor::zeros([2, 3, 4, 4]),
-        vu: Tensor::zeros([2, 3, 4, 4]),
-        tau_bits: Default::default(),
-    };
+    let (zero_m, _) = mk_analytic(m_cfg.clone(), Tensor::zeros([2, 3, 4, 4]), Tensor::zeros([2, 3, 4, 4]));
     assert!(
         f32s(
             &sample_next_frame_from_noise(&zero_m, &ctx, &act, &z0, &base.with_cfg_rescale(1.0))
@@ -213,8 +168,8 @@ fn cfg_rescale_accuracy_zero_variance_f16_and_neg_zero_tau() {
     let c_vc =
         Tensor::cat(&[Tensor::full([1, 3, 4, 4], 1.0), Tensor::randn([1, 3, 4, 4], 1.0, 0.5, &mut rng)], 0)
             .unwrap();
-    let c_vu = c_vc.mul_scalar(1.5).unwrap().sub_scalar(1.0).unwrap();
-    let c_m = AnalyticCfg { cfg: m_cfg.clone(), vc: c_vc, vu: c_vu, tau_bits: Default::default() };
+    let (c_m, c_tau) =
+        mk_analytic(m_cfg.clone(), c_vc.clone(), c_vc.mul_scalar(1.5).unwrap().sub_scalar(1.0).unwrap());
     assert_slice_close(
         &f32s(
             &sample_next_frame_from_noise(&c_m, &ctx, &act, &z0, &base.with_cfg_rescale(1.0)).unwrap().frame,
@@ -232,14 +187,10 @@ fn cfg_rescale_accuracy_zero_variance_f16_and_neg_zero_tau() {
         &SampleConfig::new(OdeSolver::Euler, 1).with_context_noise_level(-0.0),
     )
     .unwrap();
-    assert_eq!(*c_m.tau_bits.lock().unwrap(), Some(0.0f32.to_bits()));
+    assert_eq!(*c_tau.lock().unwrap(), Some(0.0f32.to_bits()));
 
-    let c32 = AnalyticCfg {
-        cfg: tiny_cfg(32, 1, 4),
-        vc: Tensor::zeros([1, 3, 32, 32]),
-        vu: Tensor::full([1, 3, 32, 32], -0.882),
-        tau_bits: Default::default(),
-    };
+    let (c32, _) =
+        mk_analytic(tiny_cfg(32, 1, 4), Tensor::zeros([1, 3, 32, 32]), Tensor::full([1, 3, 32, 32], -0.882));
     let mut c32_sc = SampleConfig::new(OdeSolver::Euler, 1).with_cfg_scale(2.0).with_cfg_rescale(1.0);
     c32_sc.clamp_output = false;
     let out32 = sample_next_frame_from_noise(
@@ -252,27 +203,26 @@ fn cfg_rescale_accuracy_zero_variance_f16_and_neg_zero_tau() {
     .unwrap();
     assert_slice_close(&f32s(&out32.frame), &vec![0.882; 3 * 1024], 1e-6, 0.0, "0.882 anchor");
 
-    // F16 high-CFG on GPU widens to F32 before forming guided velocity.
     if let Some(dev) = gpu() {
         let alt: Vec<f32> = (0..48).map(|i| if i % 2 == 0 { 1000.0 } else { -1000.0 }).collect();
-        let f16_m = AnalyticCfg {
-            cfg: m_cfg,
-            vc: Tensor::from_slice(&alt, [1, 3, 4, 4])
+        let (f16_m, _) = mk_analytic(
+            m_cfg,
+            Tensor::from_slice(&alt, [1, 3, 4, 4])
                 .unwrap()
                 .to_device(dev)
                 .unwrap()
                 .to_dtype(DType::F16)
                 .unwrap(),
-            vu: Tensor::zeros_with([1, 3, 4, 4], DType::F16, dev).unwrap(),
-            tau_bits: Default::default(),
-        };
+            Tensor::zeros_with([1, 3, 4, 4], DType::F16, dev).unwrap(),
+        );
         let mut sc = SampleConfig::new(OdeSolver::Euler, 1).with_cfg_scale(100.0).with_cfg_rescale(1.0);
         sc.clamp_output = false;
+        let z = Tensor::zeros_with([1, 3, 4, 4], DType::F16, dev).unwrap();
         let out = sample_next_frame_from_noise(
             &f16_m,
-            &Tensor::zeros_with([1, 3, 4, 4], DType::F16, dev).unwrap(),
+            &z,
             &Tensor::from_slice(&[1u32], [1]).unwrap().to_device(dev).unwrap(),
-            &Tensor::zeros_with([1, 3, 4, 4], DType::F16, dev).unwrap(),
+            &z,
             &sc,
         )
         .unwrap();
@@ -298,9 +248,11 @@ fn deterministic_init_zero_noise_parity_and_rollout_engines() {
     let o2 = sample_next_frame(&model, &ctx, &act_t, &det, &mut r2).unwrap();
     let oz =
         sample_next_frame_from_noise(&model, &ctx, &act_t, &Tensor::zeros([1, 3, 16, 16]), &det).unwrap();
-    assert_eq!(bits(&o1.frame), bits(&o2.frame));
-    assert_eq!(bits(&o1.frame), bits(&oz.frame));
-    assert_eq!(r1.next_f32(), r1c.next_f32());
+    assert!(
+        bits(&o1.frame) == bits(&o2.frame)
+            && bits(&o1.frame) == bits(&oz.frame)
+            && r1.next_f32() == r1c.next_f32()
+    );
 
     let mut ea = RolloutEngine::new(clone_flow_model(&model, Device::Cpu), det, 1).unwrap();
     let mut eb = RolloutEngine::new(clone_flow_model(&model, Device::Cpu), det, 42_424).unwrap();
@@ -332,51 +284,29 @@ fn deterministic_init_zero_noise_parity_and_rollout_engines() {
 
 #[test]
 fn flow_objective_discrete_cfg_dropout_and_done_one_hot_cpu_and_gpu_parity() {
-    struct CapModel {
-        cfg: WorldModelConfig,
-        u32s: Mutex<Vec<u32>>,
-        i64s: Mutex<Vec<i64>>,
-        logits: Tensor,
-    }
-    impl Module for CapModel {}
-    impl WorldModel for CapModel {
-        fn config(&self) -> &WorldModelConfig {
-            &self.cfg
-        }
-        fn predict_velocity(
-            &self,
-            x: &Tensor,
-            _: &Tensor,
-            _: &Tensor,
-            _: &Tensor,
-            a: &Tensor,
-        ) -> folo_world::Result<VelocityOutput> {
-            let cpu = a.to_device(Device::Cpu)?;
-            match cpu.dtype() {
-                DType::U32 => *self.u32s.lock().unwrap() = cpu.to_vec::<u32>()?,
-                _ => *self.i64s.lock().unwrap() = cpu.to_vec::<i64>()?,
-            }
-            let dl = if self.logits.device() == x.device() {
-                self.logits.clone()
-            } else {
-                self.logits.to_device(x.device())?
-            };
-            Ok(VelocityOutput {
-                velocity: Tensor::zeros_like(x)?,
-                reward: None,
-                done_logits: Some(dl),
-                memory_out: None,
-            })
-        }
-    }
     let (batch, ctx_len) = (4usize, 3usize);
     let logits_v = [1.2f32, -0.3, -0.5, 1.5, 0.4, 0.4, -2.0, 0.8];
-    let cap = CapModel {
-        cfg: tiny_cfg(16, ctx_len, 5).with_reward_done(true),
-        u32s: Default::default(),
-        i64s: Default::default(),
-        logits: Tensor::from_slice(&logits_v, [batch, 2]).unwrap(),
-    };
+    let (u32s, i64s) = (Arc::new(Mutex::new(Vec::<u32>::new())), Arc::new(Mutex::new(Vec::<i64>::new())));
+    let (u32c, i64c, logits_t) =
+        (u32s.clone(), i64s.clone(), Tensor::from_slice(&logits_v, [batch, 2]).unwrap());
+    let cap = FnWorldModel::new(tiny_cfg(16, ctx_len, 5).with_reward_done(true), move |x, _, _, _, a| {
+        let cpu = a.to_device(Device::Cpu)?;
+        match cpu.dtype() {
+            DType::U32 => *u32c.lock().unwrap() = cpu.to_vec::<u32>()?,
+            _ => *i64c.lock().unwrap() = cpu.to_vec::<i64>()?,
+        }
+        let dl = if logits_t.device() == x.device() {
+            logits_t.clone()
+        } else {
+            logits_t.to_device(x.device())?
+        };
+        Ok(VelocityOutput {
+            velocity: Tensor::zeros_like(x)?,
+            reward: None,
+            done_logits: Some(dl),
+            memory_out: None,
+        })
+    });
     let obj = FlowObjective::new(FlowObjectiveConfig {
         t_zero_prob: 1.0,
         cfg_drop_prob: 0.5,
@@ -398,13 +328,8 @@ fn flow_objective_discrete_cfg_dropout_and_done_one_hot_cpu_and_gpu_parity() {
         .sum::<f32>()
         / batch as f32;
 
-    let mut devices = vec![Device::Cpu];
-    if let Some(d) = gpu() {
-        devices.push(d);
-    }
     let (mut ref1_u32, mut ref2_u32, mut ref1_i64, mut ref2_i64) = (None, None, None, None);
-
-    for &dev in &devices {
+    for dev in [Some(Device::Cpu), gpu()].into_iter().flatten() {
         let (x1, ctx) = (
             Tensor::zeros_with([batch, 3, 16, 16], DType::F32, dev).unwrap(),
             Tensor::zeros_with([batch, 9, 16, 16], DType::F32, dev).unwrap(),
@@ -418,7 +343,7 @@ fn flow_objective_discrete_cfg_dropout_and_done_one_hot_cpu_and_gpu_parity() {
             .unwrap();
         let l = obj.compute_loss(&cap, &x1, &ctx, &a1u, None, Some(&d_u8), &mut Rng::seed(777)).unwrap();
         assert!((l.done - expected_ce).abs() < 1e-5);
-        let g1u = cap.u32s.lock().unwrap().clone();
+        let g1u = u32s.lock().unwrap().clone();
         assert!(g1u.contains(&5) && g1u.iter().any(|&v| v < 5));
         if dev.is_cpu() {
             ref1_u32 = Some(g1u);
@@ -426,7 +351,6 @@ fn flow_objective_discrete_cfg_dropout_and_done_one_hot_cpu_and_gpu_parity() {
             assert_eq!(Some(g1u), ref1_u32);
         }
 
-        // Strided [B, L] U32 + strided U8 done.
         let a2u = Tensor::from_slice(&[0u32, 3, 1, 4, 1, 4, 2, 0, 2, 0, 3, 1], [ctx_len, batch])
             .unwrap()
             .to_device(dev)
@@ -439,21 +363,28 @@ fn flow_objective_discrete_cfg_dropout_and_done_one_hot_cpu_and_gpu_parity() {
             .unwrap()
             .narrow(1, 1, 1)
             .unwrap();
-        let l2 = obj.compute_loss(&cap, &x1, &ctx, &a2u, None, Some(&d_st), &mut Rng::seed(777)).unwrap();
-        assert!((l2.done - expected_ce).abs() < 1e-5);
-        let g2u = cap.u32s.lock().unwrap().clone();
+        assert!(
+            (obj.compute_loss(&cap, &x1, &ctx, &a2u, None, Some(&d_st), &mut Rng::seed(777)).unwrap().done
+                - expected_ce)
+                .abs()
+                < 1e-5
+        );
+        let g2u = u32s.lock().unwrap().clone();
         if dev.is_cpu() {
             ref2_u32 = Some(g2u);
         } else {
             assert_eq!(Some(g2u), ref2_u32);
         }
 
-        // I64 [B] & [B, L] with negative non-zero done flag (-3).
         let a1i = Tensor::from_slice(&[0i64, 1, 2, 3], [batch]).unwrap().to_device(dev).unwrap();
         let d_i64 = Tensor::from_slice(&[0i64, 1, -3, 0], [batch]).unwrap().to_device(dev).unwrap();
-        let li = obj.compute_loss(&cap, &x1, &ctx, &a1i, None, Some(&d_i64), &mut Rng::seed(777)).unwrap();
-        assert!((li.done - expected_ce).abs() < 1e-5);
-        let g1i = cap.i64s.lock().unwrap().clone();
+        assert!(
+            (obj.compute_loss(&cap, &x1, &ctx, &a1i, None, Some(&d_i64), &mut Rng::seed(777)).unwrap().done
+                - expected_ce)
+                .abs()
+                < 1e-5
+        );
+        let g1i = i64s.lock().unwrap().clone();
         if dev.is_cpu() {
             ref1_i64 = Some(g1i);
         } else {
@@ -465,17 +396,16 @@ fn flow_objective_discrete_cfg_dropout_and_done_one_hot_cpu_and_gpu_parity() {
             .to_device(dev)
             .unwrap();
         obj.compute_loss(&cap, &x1, &ctx, &a2i, None, Some(&d_i64), &mut Rng::seed(777)).unwrap();
-        let g2i = cap.i64s.lock().unwrap().clone();
+        let g2i = i64s.lock().unwrap().clone();
         if dev.is_cpu() {
             ref2_i64 = Some(g2i);
         } else {
             assert_eq!(Some(g2i), ref2_i64);
         }
 
-        // [B, 1] U32 when context_len > 1 + positive tiny cfg_drop_prob that drops 0 rows.
         let ab1 = Tensor::from_slice(&[0u32, 1, 2, 3], [batch, 1]).unwrap().to_device(dev).unwrap();
         obj.compute_loss(&cap, &x1, &ctx, &ab1, None, None, &mut Rng::seed(777)).unwrap();
-        assert_eq!(Some(cap.u32s.lock().unwrap().clone()), ref1_u32);
+        assert_eq!(Some(u32s.lock().unwrap().clone()), ref1_u32);
         let nodrop = FlowObjective::new(FlowObjectiveConfig {
             t_zero_prob: 1.0,
             cfg_drop_prob: 1e-6,
@@ -484,7 +414,7 @@ fn flow_objective_discrete_cfg_dropout_and_done_one_hot_cpu_and_gpu_parity() {
         })
         .unwrap();
         nodrop.compute_loss(&cap, &x1, &ctx, &a1u, None, None, &mut Rng::seed(777)).unwrap();
-        assert_eq!(cap.u32s.lock().unwrap().as_slice(), &[0u32, 1, 2, 3]);
+        assert_eq!(u32s.lock().unwrap().as_slice(), &[0u32, 1, 2, 3]);
     }
 }
 
@@ -503,7 +433,6 @@ fn gpu_shifted_cfg_rescaled_deterministic_init_forward_plans_replay() {
     let init_ctx = Tensor::randn([1, 6, 32, 32], 0.0, 0.4, &mut rng);
     let actions = [Action::Discrete(1), Action::Discrete(2), Action::Discrete(3), Action::Discrete(0)];
 
-    // Single-stream RolloutEngine GPU parity + ForwardPlans replay + plan-key isolation.
     let mut c_eng = RolloutEngine::new(clone_flow_model(&cpu_model, Device::Cpu), cfg, 10).unwrap();
     let mut g_eng = RolloutEngine::new(clone_flow_model(&cpu_model, dev), cfg, 9999).unwrap();
     c_eng.reset_tensor(init_ctx.clone(), Some(10)).unwrap();
@@ -529,7 +458,6 @@ fn gpu_shifted_cfg_rescaled_deterministic_init_forward_plans_replay() {
         assert_ne!(base_b, bits(&g_eng.step_with_config(&Action::Discrete(1), &alt).unwrap().frame));
     }
 
-    // BatchedRolloutEngine GPU parity + ForwardPlans replay + plan-key isolation.
     let mut c_beng =
         BatchedRolloutEngine::new(clone_flow_model(&cpu_model, Device::Cpu), cfg, 2, 10).unwrap();
     let mut g_beng = BatchedRolloutEngine::new(clone_flow_model(&cpu_model, dev), cfg, 2, 8888).unwrap();

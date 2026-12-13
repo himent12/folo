@@ -7,10 +7,12 @@ mod bptt_self_forcing;
 pub(crate) mod common;
 mod rollout_and_contracts;
 
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-use common::{assert_close, bits, copy_module_tensors, gpu, perturb_layers};
+use common::{
+    assert_close, bits, copy_module_tensors, gpu_f16, perturb_layers, state_bits, stop_after_epoch, tiny_cfg,
+    tiny_train_cfg,
+};
 use folo_core::rng::Rng;
 use folo_core::{DType, Device, Tensor, no_grad};
 use folo_data::world::{Action, ActionSpace, EpisodeTransitions, InMemoryEpisode, InMemoryWorldDataset};
@@ -25,10 +27,6 @@ use folo_world::{
     load_world_weights_from_bytes, sample_next_frame_from_noise_with_memory, save_world_weights,
     write_world_weights_to_bytes,
 };
-
-pub(crate) fn state_bits(m: &dyn Module) -> Vec<(String, Vec<u32>)> {
-    m.named_tensors().into_iter().map(|nt| (nt.name, bits(&nt.tensor))).collect()
-}
 
 #[test]
 fn config_memory_channels_cell_finite_diff_and_ode_substep_contract() {
@@ -45,10 +43,9 @@ fn config_memory_channels_cell_finite_diff_and_ode_substep_contract() {
     for inv in [1usize, 2, 3, 5, 6, 7, 12, 520, 1024, usize::MAX] {
         assert!(base_cfg.clone().with_memory_channels(inv).validate().is_err());
     }
-    assert!(SpatialMemoryCell::new(8, 520, &mut Rng::seed(1)).is_err());
-    assert!(SpatialMemoryCell::new(usize::MAX, 16, &mut Rng::seed(1)).is_err());
-    assert!(SpatialMemoryCell::new(1_000_000, 64, &mut Rng::seed(1)).is_err());
-
+    for (fc, mc) in [(8, 520), (usize::MAX, 16), (1_000_000, 64)] {
+        assert!(SpatialMemoryCell::new(fc, mc, &mut Rng::seed(1)).is_err());
+    }
     let mem_cfg = base_cfg.clone().with_memory_channels(64);
     assert!(!base_cfg.same_architecture(&mem_cfg));
     assert_eq!(
@@ -171,13 +168,7 @@ fn config_memory_channels_cell_finite_diff_and_ode_substep_contract() {
             })
         }
     }
-    let scfg = WorldModelConfig::new(
-        WorldScale::TinyTest,
-        [16, 16],
-        2,
-        WorldActionConfig::Discrete { num_actions: 4 },
-    )
-    .with_memory_channels(4);
+    let scfg = tiny_cfg(16, 2, 4).with_memory_channels(4);
     let (ctx, z0, act, hp) = (
         Tensor::zeros([1, 6, 16, 16]),
         Tensor::zeros([1, 3, 16, 16]),
@@ -214,18 +205,10 @@ pub(crate) fn build_delayed_cue_dataset(size: u32) -> (Arc<InMemoryWorldDataset>
     );
     let mk = |id: &str, cue: &Image| InMemoryEpisode {
         id: id.into(),
-        frames: vec![
-            cue.clone(),
-            gray.clone(),
-            gray.clone(),
-            gray.clone(),
-            gray.clone(),
-            gray.clone(),
-            gray.clone(),
-            cue.clone(),
-            gray.clone(),
-            gray.clone(),
-        ],
+        frames: [0, 1, 1, 1, 1, 1, 1, 0, 1, 1]
+            .into_iter()
+            .map(|k| if k == 0 { cue.clone() } else { gray.clone() })
+            .collect(),
         transitions: EpisodeTransitions {
             actions_discrete: vec![0, 0, 0, 0, 0, 0, 1, 0, 0],
             actions_continuous: Vec::new(),
@@ -288,13 +271,7 @@ fn delayed_cue_memory_recall_beats_stateless_and_passes_pure_memory_control() {
     let (ds, red, blue, gray) = build_delayed_cue_dataset(8);
     let train_variant = |mem_ch: usize| {
         let cfg = WorldTrainConfig {
-            model: WorldModelConfig::new(
-                WorldScale::TinyTest,
-                [8, 8],
-                2,
-                WorldActionConfig::Discrete { num_actions: 2 },
-            )
-            .with_memory_channels(mem_ch),
+            model: tiny_cfg(8, 2, 2).with_memory_channels(mem_ch),
             flow: FlowObjectiveConfig {
                 t_zero_prob: 1.0,
                 x1_loss_weighting: true,
@@ -304,7 +281,6 @@ fn delayed_cue_memory_recall_beats_stateless_and_passes_pure_memory_control() {
                 cfg_drop_prob: 0.0,
                 ..Default::default()
             },
-            sample: SampleConfig::new(OdeSolver::Euler, 1),
             optimizer: WorldOptimizerChoice::MuSgd,
             epochs: 85,
             batch_size: 2,
@@ -313,13 +289,9 @@ fn delayed_cue_memory_recall_beats_stateless_and_passes_pure_memory_control() {
             weight_decay: 0.0,
             warmup_iters: 2,
             bptt_steps: 9,
-            self_forcing_prob: 0.0,
             use_ema: false,
             seed: 42,
-            device: Device::Cpu,
-            eval_every: 0,
-            loader_workers: 0,
-            ..Default::default()
+            ..tiny_train_cfg(8, 2, 2, 85)
         };
         let mut tr = WorldTrainer::new(cfg, ds.clone(), None).unwrap();
         tr.train().unwrap();
@@ -341,31 +313,12 @@ fn delayed_cue_memory_recall_beats_stateless_and_passes_pure_memory_control() {
         (SampleConfig::new(OdeSolver::Euler, 1), Tensor::randn([1, 3, 8, 8], 0.0, 1.0, &mut Rng::seed(707)));
     let (a_cor, a_rev) =
         (Tensor::from_slice(&[0u32, 0], [1, 2]).unwrap(), Tensor::from_slice(&[0u32, 1], [1, 2]).unwrap());
-    let ctx_gg = folo_world::images_to_context_tensor(
-        &[gray.clone(), gray.clone()],
-        2,
-        [8, 8],
-        Device::Cpu,
-        DType::F32,
-    )
-    .unwrap();
+    let to_ctx = |imgs: &[Image]| {
+        folo_world::images_to_context_tensor(imgs, 2, [8, 8], Device::Cpu, DType::F32).unwrap()
+    };
+    let ctx_gg = to_ctx(&[gray.clone(), gray.clone()]);
     let harvest = |cue: &Image| {
-        let c0 = folo_world::images_to_context_tensor(
-            std::slice::from_ref(cue),
-            2,
-            [8, 8],
-            Device::Cpu,
-            DType::F32,
-        )
-        .unwrap();
-        let c1 = folo_world::images_to_context_tensor(
-            &[cue.clone(), gray.clone()],
-            2,
-            [8, 8],
-            Device::Cpu,
-            DType::F32,
-        )
-        .unwrap();
+        let (c0, c1) = (to_ctx(std::slice::from_ref(cue)), to_ctx(&[cue.clone(), gray.clone()]));
         let mut h = None;
         for step in 0..6 {
             let ctx = match step {
@@ -401,14 +354,7 @@ fn delayed_cue_memory_recall_beats_stateless_and_passes_pure_memory_control() {
 #[test]
 fn weights_io_f16_and_bit_exact_bptt_resume() {
     let dir = TestDir::new("world-memory-io");
-    let cfg = WorldModelConfig::new(
-        WorldScale::TinyTest,
-        [16, 16],
-        2,
-        WorldActionConfig::Discrete { num_actions: 4 },
-    )
-    .with_memory_channels(16)
-    .with_reward_done(true);
+    let cfg = tiny_cfg(16, 2, 4).with_memory_channels(16).with_reward_done(true);
     let mut rng = Rng::seed(77);
     let model = FlowWorldModel::new(cfg.clone(), &mut rng).unwrap();
     perturb_layers(&model, 77, 0.2, &["out_conv.", "fuse_out"]);
@@ -446,7 +392,7 @@ fn weights_io_f16_and_bit_exact_bptt_resume() {
     let up = f16_m.predict_velocity_with_memory(&x, &ctx, &t, &tau, &act, Some(&h_in)).unwrap();
     assert_close(&up.velocity, &want.velocity, 2e-2, 2e-2, "f16 vel");
     assert_close(up.memory_out.as_ref().unwrap(), want.memory_out.as_ref().unwrap(), 2e-2, 2e-2, "f16 mem");
-    if let Some(dev) = gpu().filter(|_| folo_gpu::GpuContext::shared().is_ok_and(|c| c.caps().shader_f16)) {
+    if let Some(dev) = gpu_f16() {
         f16_m.to_dtype(DType::F16).unwrap();
         f16_m.to_device(dev).unwrap();
         let gf = f16_m
@@ -472,47 +418,25 @@ fn weights_io_f16_and_bit_exact_bptt_resume() {
     // Bit-exact WorldTrainer::resume with memory_channels=16 + bptt_steps=4 + mismatch rejection.
     let (ds, _, _, _) = build_delayed_cue_dataset(16);
     let bcfg = WorldTrainConfig {
-        model: WorldModelConfig::new(
-            WorldScale::TinyTest,
-            [16, 16],
-            2,
-            WorldActionConfig::Discrete { num_actions: 2 },
-        )
-        .with_memory_channels(16),
-        optimizer: WorldOptimizerChoice::AdamW,
-        epochs: 2,
-        batch_size: 4,
+        model: tiny_cfg(16, 2, 2).with_memory_channels(16),
         lr0: 1e-3,
         bptt_steps: 4,
-        use_ema: true,
         seed: 123,
-        device: Device::Cpu,
-        eval_every: 0,
-        loader_workers: 0,
-        ..Default::default()
+        ..tiny_train_cfg(16, 2, 2, 2)
     };
     let mut full = WorldTrainer::new(bcfg.clone(), ds.clone(), None).unwrap();
     let sfull = full.train().unwrap();
 
     let rdir = dir.path().join("resume_run");
-    let stop = Arc::new(AtomicBool::new(false));
-    let scb = stop.clone();
-    let s1 = WorldTrainer::new(
-        WorldTrainConfig { save_dir: Some(rdir.clone()), ..bcfg.clone() },
-        ds.clone(),
-        None,
-    )
-    .unwrap()
-    .with_stop_flag(stop)
-    .with_event_callback(move |ev| {
-        if let folo_api::WorldEvent::Epoch(ep) = ev
-            && ep.epoch == 1
-        {
-            scb.store(true, Ordering::Release);
-        }
-    })
-    .train()
-    .unwrap();
+    let s1 = stop_after_epoch(
+        WorldTrainer::new(
+            WorldTrainConfig { save_dir: Some(rdir.clone()), ..bcfg.clone() },
+            ds.clone(),
+            None,
+        )
+        .unwrap(),
+        1,
+    );
     assert!(s1.epochs_completed == 1 && s1.stopped);
     let ckpt = rdir.join("weights/last.folo");
     assert!(

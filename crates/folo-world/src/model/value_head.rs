@@ -6,14 +6,18 @@
 
 use folo_core::rng::Rng;
 use folo_core::{DType, Device, NormAct, Tensor, with_autocast};
-use folo_nn::io::{CustomMetadata, FileKind, FileMetadata, FoloFile, TaskKind, write_weights_any};
+use folo_nn::io::{CustomMetadata, FileKind, FileMetadata, FoloFile, TaskKind};
 use folo_nn::{Conv2d, Conv2dConfig, Forward, GroupNorm, Linear, Module};
 use serde::{Deserialize, Serialize};
 
 use super::blocks::max_reduce_safe;
-use super::{match_dtype, symexp, symexp_f32, symlog};
+use super::{match_dtype, symexp, symexp_f32, symlog, zero_linear};
 use crate::codec::{copy_module_weights, move_module_to, to_device_if_needed};
 use crate::error::{Result, WorldError, check_pos_usize, check_range_usize};
+use crate::io::{
+    build_custom_metadata, check_required_folo_tensor, parse_folo_meta, validate_family_and_spec,
+    write_module_to_bytes,
+};
 
 /// Default number of bins for [`SymlogTwoHot`] (DreamerV3 uses 255 odd bins so `0.0` is an exact center).
 pub const DEFAULT_VALUE_NUM_BINS: usize = 255;
@@ -496,9 +500,7 @@ impl WorldValueHead {
         })?;
         let fc1 = Linear::new(pooled_dim, config.hidden_dim, true, rng);
         // Zero-initialise the final projection layer (DreamerV3 trick) so initial V(s) == 0.0.
-        let out_w = Tensor::zeros([config.dist.num_bins, config.hidden_dim]).requires_grad_();
-        let out_b = Tensor::zeros([config.dist.num_bins]).requires_grad_();
-        let out = Linear::from_tensors(out_w, Some(out_b))?;
+        let out = zero_linear(config.hidden_dim, config.dist.num_bins)?;
         let bins_f32 = config.dist.bin_centers_tensor(Device::Cpu)?;
         let idx_grid_f32 = config.dist.bin_index_tensor(Device::Cpu)?;
         Ok(Self { config, stages, fc1, out, bins_f32, idx_grid_f32 })
@@ -620,18 +622,13 @@ impl WorldValueHead {
     /// Serialise this [`WorldValueHead`] with optional JSON metrics into an in-memory `.folo` buffer
     /// (`wasm32`-safe).
     pub fn to_bytes_with_metrics(&self, metrics: Option<serde_json::Value>) -> Result<Vec<u8>> {
-        let fm = self.file_metadata(metrics)?;
-        let mut buf = Vec::new();
-        write_weights_any(&mut buf, &fm, self)?;
-        Ok(buf)
+        write_module_to_bytes(&self.file_metadata(metrics)?, self)
     }
 
     /// Load an eval-mode [`WorldValueHead`] from an in-memory `.folo` (`folo.task = "world-value"`)
     /// buffer onto `device` (`wasm32`-safe).
     pub fn from_bytes(bytes: Vec<u8>, device: Device) -> Result<Self> {
-        let file = FoloFile::from_bytes(bytes)?;
-        let (model, _meta) = load_value_head_from_file(&file, device)?;
-        Ok(model)
+        Ok(load_value_head_from_file(&FoloFile::from_bytes(bytes)?, device)?.0)
     }
 }
 
@@ -680,20 +677,14 @@ impl WorldValueHeadMeta {
 
     /// Validate family, spec version, and value-head config.
     pub fn validate(&self) -> Result<()> {
-        if self.family != WORLD_VALUE_FAMILY {
-            return Err(WorldError::Invalid(format!(
-                "unsupported world value-head family `{}` (expected `{WORLD_VALUE_FAMILY}`)",
-                self.family
-            )));
-        }
-        if self.spec != WORLD_VALUE_FORMAT_SPEC {
-            return Err(WorldError::Invalid(format!(
-                "unsupported world value-head format spec {} (expected {WORLD_VALUE_FORMAT_SPEC})",
-                self.spec
-            )));
-        }
-        self.value_head.validate()?;
-        Ok(())
+        validate_family_and_spec(
+            &self.family,
+            WORLD_VALUE_FAMILY,
+            self.spec,
+            WORLD_VALUE_FORMAT_SPEC,
+            "world value-head",
+        )?;
+        self.value_head.validate()
     }
 
     /// Build a validated `folo-nn` [`CustomMetadata`] header.
@@ -703,9 +694,7 @@ impl WorldValueHeadMeta {
         metrics: Option<serde_json::Value>,
     ) -> Result<CustomMetadata> {
         self.validate()?;
-        let mut cm = CustomMetadata::new(world_value_task_kind(), kind, self.value_head.arch_name(), self)?;
-        cm.metrics = metrics;
-        Ok(cm)
+        build_custom_metadata(world_value_task_kind(), kind, self.value_head.arch_name(), self, metrics)
     }
 }
 
@@ -714,17 +703,7 @@ fn validate_value_head_header_shapes(file: &FoloFile, cfg: &WorldValueHeadConfig
     // Match `FoloFile::load_for_inference`'s exact EMA namespace selection (`file.has_ema()`).
     let use_ema = file.has_ema();
     let check = |name: &str, want: &[usize]| -> Result<()> {
-        let key = if use_ema { format!("ema.{name}") } else { name.to_string() };
-        let info = file.info(&key).ok_or_else(|| {
-            WorldError::Invalid(format!("world-value .folo file is missing required tensor `{key}`"))
-        })?;
-        if info.shape != want {
-            return Err(WorldError::Invalid(format!(
-                "world-value tensor `{key}` has shape {:?}, expected {want:?} for {cfg:?}",
-                info.shape
-            )));
-        }
-        Ok(())
+        check_required_folo_tensor(file, use_ema, name, want, WORLD_VALUE_TASK, cfg)
     };
     let mut cur_ch = cfg.in_channels;
     for (i, &out_ch) in cfg.channels.iter().enumerate() {
@@ -743,18 +722,7 @@ fn validate_value_head_header_shapes(file: &FoloFile, cfg: &WorldValueHeadConfig
 }
 
 fn parse_value_head_meta(file: &FoloFile) -> Result<WorldValueHeadMeta> {
-    if file.task() != world_value_task_kind() {
-        return Err(WorldError::Invalid(format!(
-            "expected folo.task = `{WORLD_VALUE_TASK}`, found `{}`",
-            file.task()
-        )));
-    }
-    let cm = file
-        .as_custom_metadata()
-        .ok_or_else(|| WorldError::Invalid("world-value .folo file is missing CustomMetadata".into()))?;
-    let meta: WorldValueHeadMeta = cm.parse_config()?;
-    meta.validate()?;
-    Ok(meta)
+    Ok(parse_folo_meta(file, world_value_task_kind(), WORLD_VALUE_TASK, WorldValueHeadMeta::validate)?.1)
 }
 
 fn load_value_head_from_file(

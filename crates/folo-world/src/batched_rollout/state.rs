@@ -1,12 +1,15 @@
 //! Batched rollout state ([`BatchedRolloutState`]) and per-step output ([`BatchedRolloutStep`])
 //! types with single-transfer CPU decoding helpers.
 
-use folo_core::{DType, Tensor, no_grad};
+use folo_core::{Tensor, no_grad};
 use folo_data::Image;
 use folo_data::world::DoneFlag;
 
 use super::helpers::ensure_tight_dense;
-use crate::codec::{neg_one_tensor_to_image, neg_one_tensor_to_image_checked, tensor_all_finite};
+use crate::codec::{
+    decode_neg_one_plane, neg_one_tensor_to_image, neg_one_tensor_to_image_checked, tensor_all_finite,
+    tensor_to_cpu_f32,
+};
 use crate::error::{Result, WorldError};
 use crate::model::symexp_f32;
 use crate::rollout::RolloutState;
@@ -240,7 +243,7 @@ impl BatchedRolloutStep {
         let raw_finite: Vec<bool> = if self.raw_latents.id() == frames.id() {
             vec![true; b]
         } else {
-            let raw_vals = to_f32_vec(&self.raw_latents)?;
+            let raw_vals = tensor_to_cpu_f32(&self.raw_latents)?;
             raw_vals
                 .chunks_exact(raw_vals.len() / b)
                 .map(|raw_chunk| raw_chunk.iter().all(|v| v.is_finite()))
@@ -270,7 +273,7 @@ impl BatchedRolloutStep {
                 t.dims()
             )));
         }
-        Ok(Some(to_f32_vec(t)?))
+        Ok(Some(tensor_to_cpu_f32(t)?))
     }
 
     fn download_frames_f32(&self, caller: &str) -> Result<(usize, usize, usize, Vec<f32>)> {
@@ -290,7 +293,7 @@ impl BatchedRolloutStep {
                 "BatchedRolloutStep::{caller}: shape [{b}, {c}, {h}, {w}] does not match [B>0, 3, H>0, W>0]"
             )));
         }
-        Ok((b, h, w, to_f32_vec(frames)?))
+        Ok((b, h, w, tensor_to_cpu_f32(frames)?))
     }
 
     /// Download 2-class done logits for all `B` branches in a single CPU transfer and decode each
@@ -322,8 +325,7 @@ impl BatchedRolloutStep {
                 t.dims()
             )));
         }
-        let vals = t.to_dtype(DType::F32)?.to_vec::<f32>()?;
-        Ok(Some(vals))
+        Ok(Some(tensor_to_cpu_f32(t)?))
     }
 
     fn require_frames(&self, caller: &str, branch: usize) -> Result<&Tensor> {
@@ -352,10 +354,6 @@ impl BatchedRolloutStep {
     }
 }
 
-fn to_f32_vec(t: &Tensor) -> Result<Vec<f32>> {
-    Ok(if t.dtype() == DType::F32 { t.to_vec::<f32>()? } else { t.to_dtype(DType::F32)?.to_vec::<f32>()? })
-}
-
 fn decode_rgb_planes(
     vals: &[f32],
     b: usize,
@@ -363,33 +361,13 @@ fn decode_rgb_planes(
     w: usize,
     raw_finite: Option<&[bool]>,
 ) -> Vec<(bool, Image)> {
-    let plane = h * w;
-    let stride = 3 * plane;
+    let stride = 3 * h * w;
+    let check_finite = raw_finite.is_some();
     let mut out = Vec::with_capacity(b);
     for (idx, chunk) in vals.chunks_exact(stride).enumerate() {
-        let mut finite = raw_finite.is_none_or(|rf| rf[idx]);
-        let (r, rest) = chunk.split_at(plane);
-        let (g, bl) = rest.split_at(plane);
-        let mut rgb = vec![0u8; stride];
-        for i in 0..plane {
-            let (rv, gv, bv) = (r[i], g[i], bl[i]);
-            if raw_finite.is_some() && finite && (!rv.is_finite() || !gv.is_finite() || !bv.is_finite()) {
-                finite = false;
-            }
-            rgb[i * 3] = neg_one_to_u8(rv);
-            rgb[i * 3 + 1] = neg_one_to_u8(gv);
-            rgb[i * 3 + 2] = neg_one_to_u8(bv);
-        }
-        out.push((finite, Image { width: w as u32, height: h as u32, data: rgb }));
+        let (frame_finite, img) = decode_neg_one_plane(chunk, h, w, check_finite);
+        let finite = raw_finite.is_none_or(|rf| rf[idx] && frame_finite);
+        out.push((finite, img));
     }
     out
-}
-
-#[inline]
-fn neg_one_to_u8(v: f32) -> u8 {
-    if !v.is_finite() {
-        return 0;
-    }
-    let u = ((v.clamp(-1.0, 1.0) + 1.0) * 0.5 * 255.0 + 0.5).floor();
-    u.clamp(0.0, 255.0) as u8
 }

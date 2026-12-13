@@ -225,6 +225,24 @@ impl WorldVaeTrainer {
         save_world_vae(path, m, &meta, metrics)
     }
 
+    fn estimate_live_and_ema_scales(&mut self, check_stop: bool) -> Result<(ScaleEstimate, ScaleEstimate)> {
+        let was_training = self.model.is_training();
+        self.model.eval();
+        let live_est = self.estimate_latent_scale(&self.model, check_stop);
+        if was_training {
+            self.model.train();
+        }
+        let live_est = live_est?;
+        if check_stop && matches!(live_est, ScaleEstimate::Stopped) {
+            return Ok((live_est, ScaleEstimate::Stopped));
+        }
+        let ema_est = match self.ema.as_ref() {
+            Some(ema) => self.estimate_latent_scale(ema.module(), check_stop)?,
+            None => ScaleEstimate::Unchanged,
+        };
+        Ok((live_est, ema_est))
+    }
+
     /// Deterministically calibrate `latent_scale = 1.0 / std(mu)` over a capped sample of training
     /// batches in `no_grad` + `F32` eval mode, clamp to `[0.05, 20.0]`, and apply it to the live
     /// model, EMA shadow (if enabled), and stored [`WorldVaeMeta`].
@@ -233,22 +251,8 @@ impl WorldVaeTrainer {
     /// live). If unscaled `mu` contains non-finite values or has near-zero variance (`<= 1e-12`),
     /// leaves the existing `latent_scale` unchanged and returns it.
     pub fn calibrate_latent_scale(&mut self) -> Result<f32> {
-        let live_est = self.estimate_live_latent_scale(false)?;
-        let ema_est = match self.ema.as_ref() {
-            Some(ema) => self.estimate_latent_scale(ema.module(), false)?,
-            None => ScaleEstimate::Unchanged,
-        };
+        let (live_est, ema_est) = self.estimate_live_and_ema_scales(false)?;
         self.apply_calibrated_scales(live_est, ema_est)
-    }
-
-    fn estimate_live_latent_scale(&mut self, check_stop: bool) -> Result<ScaleEstimate> {
-        let was_training = self.model.is_training();
-        self.model.eval();
-        let res = self.estimate_latent_scale(&self.model, check_stop);
-        if was_training {
-            self.model.train();
-        }
-        res
     }
 
     fn apply_calibrated_scales(&mut self, live_est: ScaleEstimate, ema_est: ScaleEstimate) -> Result<f32> {
@@ -551,15 +555,8 @@ impl WorldVaeTrainer {
         best_metrics: Option<serde_json::Value>,
     ) -> Result<(f32, bool)> {
         let existing_scale = self.ema_model().unwrap_or(&self.model).config().latent_scale;
-        let live_est = self.estimate_live_latent_scale(true)?;
-        if matches!(live_est, ScaleEstimate::Stopped) {
-            return Ok((existing_scale, true));
-        }
-        let ema_est = match self.ema.as_ref() {
-            Some(ema) => self.estimate_latent_scale(ema.module(), true)?,
-            None => ScaleEstimate::Unchanged,
-        };
-        if matches!(ema_est, ScaleEstimate::Stopped) {
+        let (live_est, ema_est) = self.estimate_live_and_ema_scales(true)?;
+        if matches!(live_est, ScaleEstimate::Stopped) || matches!(ema_est, ScaleEstimate::Stopped) {
             return Ok((existing_scale, true));
         }
 

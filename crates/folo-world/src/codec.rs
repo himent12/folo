@@ -253,6 +253,15 @@ fn pack_episode_context(
     Ok(())
 }
 
+fn checked_context_ep_elems(context_len: usize, expected_size: [u32; 2], label: &str) -> Result<usize> {
+    let [w, h] = expected_size;
+    context_len
+        .checked_mul(3)
+        .and_then(|c| c.checked_mul(w as usize))
+        .and_then(|cw| cw.checked_mul(h as usize))
+        .ok_or_else(|| WorldError::Invalid(format!("{label}: [3*{context_len}, {h}, {w}] overflows")))
+}
+
 /// Stack `context_len` RGB [`Image`]s into a `[1, 3 * context_len, H, W]` tensor in `[-1.0, 1.0]`.
 ///
 /// If fewer than `context_len` frames are supplied, the earliest frame is repeated at the front; if more
@@ -268,18 +277,11 @@ pub fn images_to_context_tensor(
         return Err(WorldError::Invalid("context frames cannot be empty".into()));
     }
     check_pos_usize(context_len, "context_len")?;
-    let [ew, eh] = expected_size;
-    let (w, h) = (ew as usize, eh as usize);
-    let total_elems = context_len
-        .checked_mul(3)
-        .and_then(|c| c.checked_mul(w))
-        .and_then(|cw| cw.checked_mul(h))
-        .ok_or_else(|| {
-            WorldError::Invalid(format!("context tensor [1, 3*{context_len}, {h}, {w}] overflows"))
-        })?;
+    let total_elems = checked_context_ep_elems(context_len, expected_size, "context tensor")?;
     let mut buf = vec![0.0f32; total_elems];
     pack_episode_context(frames, context_len, expected_size, None, &mut buf)?;
-    to_device_dtype(Tensor::from_vec(buf, [1, 3 * context_len, h, w])?, device, dtype)
+    let [w, h] = expected_size;
+    to_device_dtype(Tensor::from_vec(buf, [1, 3 * context_len, h as usize, w as usize])?, device, dtype)
 }
 
 /// Stack `B` episodes' `context_len` RGB [`Image`]s into a `[B, 3 * context_len, H, W]` tensor in
@@ -301,15 +303,8 @@ pub(crate) fn images_batch_to_context_tensor(
     }
     check_pos_usize(context_len, "context_len")?;
     let b = episodes.len();
-    let [ew, eh] = expected_size;
-    let (w, h) = (ew as usize, eh as usize);
-    let ep_elems = context_len
-        .checked_mul(3)
-        .and_then(|c| c.checked_mul(w))
-        .and_then(|cw| cw.checked_mul(h))
-        .ok_or_else(|| {
-            WorldError::Invalid(format!("context batch tensor [{b}, 3*{context_len}, {h}, {w}] overflows"))
-        })?;
+    let ep_elems = checked_context_ep_elems(context_len, expected_size, "context batch tensor")?;
+    let [w, h] = expected_size;
     let total_elems = b.checked_mul(ep_elems).ok_or_else(|| {
         WorldError::Invalid(format!("context batch tensor [{b}, {}, {h}, {w}] overflows", 3 * context_len))
     })?;
@@ -318,7 +313,25 @@ pub(crate) fn images_batch_to_context_tensor(
         let ep_dst = &mut buf[ep_idx * ep_elems..(ep_idx + 1) * ep_elems];
         pack_episode_context(frames, context_len, expected_size, Some(ep_idx), ep_dst)?;
     }
-    to_device_dtype(Tensor::from_vec(buf, [b, 3 * context_len, h, w])?, device, dtype)
+    to_device_dtype(Tensor::from_vec(buf, [b, 3 * context_len, h as usize, w as usize])?, device, dtype)
+}
+
+pub(crate) fn decode_neg_one_plane(vals: &[f32], h: usize, w: usize, check_finite: bool) -> (bool, Image) {
+    let plane = h * w;
+    let (r, rest) = vals.split_at(plane);
+    let (g, b) = rest.split_at(plane);
+    let mut rgb = vec![0u8; 3 * plane];
+    let mut finite = true;
+    for i in 0..plane {
+        let (rv, gv, bv) = (r[i], g[i], b[i]);
+        if check_finite && finite && (!rv.is_finite() || !gv.is_finite() || !bv.is_finite()) {
+            finite = false;
+        }
+        rgb[i * 3] = neg_one_to_u8(rv);
+        rgb[i * 3 + 1] = neg_one_to_u8(gv);
+        rgb[i * 3 + 2] = neg_one_to_u8(bv);
+    }
+    (finite, Image { width: w as u32, height: h as u32, data: rgb })
 }
 
 fn decode_neg_one_frame(frame: &Tensor, op: &str, require_finite: bool) -> Result<Option<Image>> {
@@ -334,16 +347,7 @@ fn decode_neg_one_frame(frame: &Tensor, op: &str, require_finite: bool) -> Resul
     if require_finite && !vals.iter().all(|v| v.is_finite()) {
         return Ok(None);
     }
-    let plane = h * w;
-    let (r, rest) = vals.split_at(plane);
-    let (g, b) = rest.split_at(plane);
-    let mut rgb = vec![0u8; 3 * plane];
-    for i in 0..plane {
-        rgb[i * 3] = neg_one_to_u8(r[i]);
-        rgb[i * 3 + 1] = neg_one_to_u8(g[i]);
-        rgb[i * 3 + 2] = neg_one_to_u8(b[i]);
-    }
-    Ok(Some(Image { width: w as u32, height: h as u32, data: rgb }))
+    Ok(Some(decode_neg_one_plane(&vals, h, w, false).1))
 }
 
 /// Convert a `[1, 3, H, W]` (or `[3, H, W]`) tensor in `[-1.0, 1.0]` back to an RGB [`Image`].

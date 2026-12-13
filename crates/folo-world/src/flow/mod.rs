@@ -201,7 +201,6 @@ impl FlowObjective {
         memory: Option<&Tensor>,
         rng: &mut Rng,
     ) -> Result<(FlowLoss, Option<Tensor>)> {
-        let device = x1.device();
         let (tensors, memory_out) = self.compute_loss_tensors_with_memory_and_teacher(
             model,
             teacher,
@@ -213,7 +212,7 @@ impl FlowObjective {
             memory,
             rng,
         )?;
-        let [velocity, reward, done, shortcut, total_value] = tensors.download_scalars(device)?;
+        let [velocity, reward, done, shortcut, total_value] = tensors.download_scalars(x1.device())?;
         Ok((FlowLoss { total: tensors.total, velocity, reward, done, shortcut, total_value }, memory_out))
     }
 
@@ -499,40 +498,31 @@ fn apply_cfg_dropout(
         }
         WorldActionConfig::Continuous { dim } => {
             let keep: Vec<f32> = dropped.iter().map(|&d| if d { 0.0 } else { 1.0 }).collect();
-            match action.dims() {
-                [b, d] if *b == batch && *d == dim => {
-                    let flag = to_device_f32(&keep, [batch, 1], device)?;
-                    let flag =
-                        if flag.dtype() == action.dtype() { flag } else { flag.to_dtype(action.dtype())? };
-                    let masked = action.mul(&flag)?;
-                    Ok(Tensor::cat(&[masked, flag], 1)?)
+            let (is_seq, needs_flag) = match action.dims() {
+                [b, d] if *b == batch && (*d == dim || *d == dim + 1) => (false, *d == dim),
+                [b, l, d] if *b == batch && *l == context_len && (*d == dim || *d == dim + 1) => {
+                    (true, *d == dim)
                 }
-                [b, d] if *b == batch && *d == dim + 1 => {
-                    let mask = to_device_f32(&keep, [batch, 1], device)?;
-                    let mask =
-                        if mask.dtype() == action.dtype() { mask } else { mask.to_dtype(action.dtype())? };
-                    Ok(action.mul(&mask)?)
+                dims => {
+                    return Err(WorldError::Invalid(format!(
+                        "continuous action shape {dims:?} != [{batch}, {dim}|{}] or [{batch}, {context_len}, {dim}|{}]",
+                        dim + 1,
+                        dim + 1
+                    )));
                 }
-                [b, l, d] if *b == batch && *l == context_len && *d == dim => {
-                    let flag = to_device_f32(&keep, [batch, 1, 1], device)?
-                        .broadcast_to([batch, *l, 1])?
-                        .contiguous()?;
-                    let flag =
-                        if flag.dtype() == action.dtype() { flag } else { flag.to_dtype(action.dtype())? };
-                    let masked = action.mul(&flag)?;
-                    Ok(Tensor::cat(&[masked, flag], 2)?)
-                }
-                [b, l, d] if *b == batch && *l == context_len && *d == dim + 1 => {
-                    let mask = to_device_f32(&keep, [batch, 1, 1], device)?;
-                    let mask =
-                        if mask.dtype() == action.dtype() { mask } else { mask.to_dtype(action.dtype())? };
-                    Ok(action.mul(&mask)?)
-                }
-                dims => Err(WorldError::Invalid(format!(
-                    "continuous action shape {dims:?} != [{batch}, {dim}|{}] or [{batch}, {context_len}, {dim}|{}]",
-                    dim + 1,
-                    dim + 1
-                ))),
+            };
+            let mask = if is_seq {
+                let m = to_device_f32(&keep, [batch, 1, 1], device)?;
+                if needs_flag { m.broadcast_to([batch, context_len, 1])?.contiguous()? } else { m }
+            } else {
+                to_device_f32(&keep, [batch, 1], device)?
+            };
+            let mask = match_dtype(&mask, action.dtype())?;
+            let masked = action.mul(&mask)?;
+            if needs_flag {
+                Ok(Tensor::cat(&[masked, mask], if is_seq { 2 } else { 1 })?)
+            } else {
+                Ok(masked)
             }
         }
     }

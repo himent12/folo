@@ -2,12 +2,52 @@
 //! [`super::WorldTrainer`].
 
 use folo_core::rng::Rng;
-use folo_core::{DType, Device, Tensor, no_grad};
+use folo_core::{DType, Device, Tensor, no_grad, with_autocast};
 use folo_data::world::SequenceBatch;
 
+use crate::codec::to_device_if_needed;
 use crate::config::{WorldActionConfig, WorldModelConfig};
 use crate::error::{Result, WorldError};
 use crate::model::{WorldModel, match_dtype};
+
+/// Gather batch rows `lanes` from `tensor` on `device`.
+pub(super) fn select_rows(tensor: &Tensor, lanes: &[u32], device: Device) -> Result<Tensor> {
+    let idx = to_device_if_needed(Tensor::from_slice(lanes, [lanes.len()])?, device)?;
+    Ok(tensor.index_select(0, &idx)?)
+}
+
+/// Detached 1-step `t = 0` Euler self-forcing prediction `x1_hat = z0 + v_theta(z0, ctx, 0, 0, act[, h])`,
+/// clamped to `[-1, 1]` iff `!latent_space`.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn predict_self_forcing_frame<W: WorldModel + ?Sized>(
+    model: &W,
+    in_ctx: &Tensor,
+    in_act: &Tensor,
+    in_h: Option<&Tensor>,
+    k_sel: usize,
+    c_z: usize,
+    h: usize,
+    w: usize,
+    amp: Option<bool>,
+    latent_space: bool,
+    device: Device,
+    rng: &mut Rng,
+) -> Result<Tensor> {
+    let t_zero = Tensor::zeros_with([k_sel], DType::F32, device)?;
+    let tau_zero = Tensor::zeros_with([k_sel], DType::F32, device)?;
+    let z0 = Tensor::randn_on([k_sel, c_z, h, w], 0.0, 1.0, DType::F32, device, rng)?;
+    let pred = match amp {
+        Some(on) => {
+            let _amp = on.then(folo_core::autocast);
+            model.predict_velocity_with_memory(&z0, in_ctx, &t_zero, &tau_zero, in_act, in_h)?
+        }
+        None => model.predict_velocity_with_memory(&z0, in_ctx, &t_zero, &tau_zero, in_act, in_h)?,
+    };
+    with_autocast(false, || -> Result<Tensor> {
+        let v_f32 = match_dtype(&pred.velocity, DType::F32)?;
+        Ok(if latent_space { z0.add(&v_f32)? } else { z0.add(&v_f32)?.clamp(-1.0, 1.0)? })
+    })
+}
 
 /// Merge `updates` (for batch rows `lanes`) into `base` (of batch size `b`) via a single
 /// `cat + index_select` without `0 * Inf/NaN` arithmetic.
@@ -22,9 +62,7 @@ pub(super) fn merge_selected_lanes(
     for (pos, &lane) in lanes.iter().enumerate() {
         merge[lane as usize] = (b + pos) as u32;
     }
-    let merge_cpu = Tensor::from_slice(&merge, [b])?;
-    let merge_idx = if device.is_cpu() { merge_cpu } else { merge_cpu.to_device(device)? };
-    Ok(Tensor::cat(&[base, updates], 0)?.index_select(0, &merge_idx)?)
+    select_rows(&Tensor::cat(&[base, updates], 0)?, &merge, device)
 }
 
 /// Unpacked `(x1, context, action, reward, done)` tensors for one training microbatch.
@@ -42,6 +80,70 @@ pub(super) struct SelfForcingChain {
     /// Per-step lane indices (`0..B`) where transition `start_off + k + L - 1` ended an episode
     /// (`dones != 0`), so the sliding context resets to `RepeatFirst(gt_frame)` for subsequent steps.
     pub reset_lanes: Vec<Vec<u32>>,
+}
+
+/// Unpack a single target transition `(x1, ctx, act, rew, done)` at `offset` from `batch`,
+/// optionally isolating interior episode boundaries (`RepeatFirst` frames + null pre-reset actions).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn unpack_target_step(
+    batch: &SequenceBatch,
+    offset: usize,
+    cfg: &WorldModelConfig,
+    has_rewards: bool,
+    has_dones: bool,
+    isolate_boundaries: bool,
+    device: Device,
+) -> Result<UnpackedBatch> {
+    let [b, t, c, h, w] = batch.shape;
+    let l = cfg.context_len;
+    let c_z = cfg.latent_channels;
+    if c != c_z || t < offset + l + 1 {
+        return Err(WorldError::Invalid(format!(
+            "SequenceBatch shape {:?} incompatible with latent_channels={c_z}, context_len={l}, offset={offset}",
+            batch.shape
+        )));
+    }
+    if batch.frames.is_empty() {
+        return Err(WorldError::Invalid("WorldTrainer requires float frames (`u8_frames = false`)".into()));
+    }
+
+    let steps = t - 1;
+    let frame_elems = c_z * h * w;
+    let ctx_elems = l * frame_elems;
+    let act_step = offset + l - 1;
+    let target_ep_starts = if isolate_boundaries {
+        interior_ep_start_slots(batch, b, l, steps, offset)
+    } else {
+        vec![0usize; b]
+    };
+    let mut ctx_buf = Vec::with_capacity(b * ctx_elems);
+    let mut x1_buf = Vec::with_capacity(b * frame_elems);
+    for (bi, &ep_start) in target_ep_starts.iter().enumerate() {
+        let base = bi * t * frame_elems + offset * frame_elems;
+        push_context_frames(&batch.frames, base, ep_start, frame_elems, ctx_elems, &mut ctx_buf);
+        let x1_off = base + ctx_elems;
+        x1_buf.extend_from_slice(&batch.frames[x1_off..x1_off + frame_elems]);
+    }
+
+    let ctx = to_device_if_needed(Tensor::from_vec(ctx_buf, [b, c_z * l, h, w])?, device)?;
+    let x1 = to_device_if_needed(Tensor::from_vec(x1_buf, [b, c_z, h, w])?, device)?;
+    let act = to_device_if_needed(
+        pack_action_window(batch, &cfg.action, b, l, steps, offset, &target_ep_starts, true)?,
+        device,
+    )?;
+    let rew = (cfg.predict_reward_done && has_rewards)
+        .then(|| {
+            let r: Vec<f32> = (0..b).map(|bi| batch.rewards[bi * steps + act_step]).collect();
+            to_device_if_needed(Tensor::from_vec(r, [b])?, device)
+        })
+        .transpose()?;
+    let done = (cfg.predict_reward_done && has_dones)
+        .then(|| {
+            let d: Vec<u8> = (0..b).map(|bi| u8::from(batch.dones[bi * steps + act_step] == 1)).collect();
+            to_device_if_needed(Tensor::from_vec(d, [b])?, device)
+        })
+        .transpose()?;
+    Ok((x1, ctx, act, rew, done))
 }
 
 /// Unpack the target transition `(x1, ctx, act, rew, done)` starting at `prefix_offset` from `batch`.
@@ -62,77 +164,26 @@ pub(super) fn unpack_batch(
     want_sf: bool,
     device: Device,
 ) -> Result<(UnpackedBatch, Option<SelfForcingChain>)> {
-    let [b, t, c, h, w] = batch.shape;
+    let [b, t, _, h, w] = batch.shape;
     let l = cfg.context_len;
     let c_z = cfg.latent_channels;
-    if c != c_z || t < prefix_offset + l + 1 {
-        return Err(WorldError::Invalid(format!(
-            "SequenceBatch shape {:?} incompatible with latent_channels={c_z}, context_len={l}, prefix_offset={prefix_offset}",
-            batch.shape
-        )));
-    }
-    if batch.frames.is_empty() {
-        return Err(WorldError::Invalid("WorldTrainer requires float frames (`u8_frames = false`)".into()));
-    }
-
-    let offset = prefix_offset;
-    let steps = t - 1;
-    let frame_elems = c_z * h * w;
-    let ctx_elems = l * frame_elems;
-    let act_step = offset + l - 1;
-
+    let sf_steps = if want_sf { prefix_offset.min(l) } else { 0 };
     // Isolate interior episode boundaries (`RepeatFirst` frames + null pre-reset actions) when
     // running an active multi-step Self-Forcing chain (`sf_steps > 1`), while preserving exact
     // pre-PR behavior during warmup (`!want_sf`), single-step Self-Forcing (`sf_steps == 1`),
     // teacher-forced batches, and direct `step_batch` calls for bit-exact legacy checkpoint resume.
-    let sf_steps = if want_sf { offset.min(l) } else { 0 };
     let isolate_boundaries = sf_steps > 1;
-    let target_ep_starts = if isolate_boundaries {
-        interior_ep_start_slots(batch, b, l, steps, offset)
-    } else {
-        vec![0usize; b]
-    };
-    let mut ctx_buf = Vec::with_capacity(b * ctx_elems);
-    let mut x1_buf = Vec::with_capacity(b * frame_elems);
-    for (bi, &ep_start) in target_ep_starts.iter().enumerate() {
-        let base = bi * t * frame_elems + offset * frame_elems;
-        push_context_frames(&batch.frames, base, ep_start, frame_elems, ctx_elems, &mut ctx_buf);
-        let x1_off = base + ctx_elems;
-        x1_buf.extend_from_slice(&batch.frames[x1_off..x1_off + frame_elems]);
-    }
+    let unpacked =
+        unpack_target_step(batch, prefix_offset, cfg, has_rewards, has_dones, isolate_boundaries, device)?;
 
-    let mut ctx = Tensor::from_vec(ctx_buf, [b, c_z * l, h, w])?;
-    let mut x1 = Tensor::from_vec(x1_buf, [b, c_z, h, w])?;
-    let mut act = pack_action_window(batch, &cfg.action, b, l, steps, offset, &target_ep_starts, true)?;
-
-    let mut rew = if cfg.predict_reward_done && has_rewards {
-        let mut r = Vec::with_capacity(b);
-        for bi in 0..b {
-            r.push(batch.rewards[bi * steps + act_step]);
-        }
-        Some(Tensor::from_vec(r, [b])?)
-    } else {
-        None
-    };
-    let mut done = if cfg.predict_reward_done && has_dones {
-        let mut d = Vec::with_capacity(b);
-        for bi in 0..b {
-            d.push(u8::from(batch.dones[bi * steps + act_step] == 1));
-        }
-        Some(Tensor::from_vec(d, [b])?)
-    } else {
-        None
-    };
-
+    let steps = t - 1;
+    let frame_elems = c_z * h * w;
+    let ctx_elems = l * frame_elems;
     let sf_chain = if sf_steps >= 1 {
-        let start_off = offset - sf_steps;
+        let start_off = prefix_offset - sf_steps;
         let mut masks = vec![vec![0.0f32; b]; sf_steps];
         let mut reset_lanes = vec![Vec::new(); sf_steps];
         let mut any_valid = false;
-        // Propagate validity backward from the most recent chain step (`sf_steps - 1`) down to `0`
-        // so any left-padded (`step_mask == 0`) or episode-boundary (`dones != 0`) transition masks
-        // out all earlier chain steps on that lane, ensuring the self-forced suffix is always a
-        // contiguous valid non-boundary span ending at slot `L - 1`.
         let mut lane_valid = vec![true; b];
         for k in (0..sf_steps).rev() {
             let step_idx = start_off + k + l - 1;
@@ -164,10 +215,7 @@ pub(super) fn unpack_batch(
                 let base = bi * t * frame_elems + start_off * frame_elems;
                 push_context_frames(&batch.frames, base, ep_start, frame_elems, ctx_elems, &mut init_buf);
             }
-            let mut init_ctx = Tensor::from_vec(init_buf, [b, c_z * l, h, w])?;
-            if !device.is_cpu() {
-                init_ctx = init_ctx.to_device(device)?;
-            }
+            let init_ctx = to_device_if_needed(Tensor::from_vec(init_buf, [b, c_z * l, h, w])?, device)?;
             let mut actions = Vec::with_capacity(sf_steps);
             for k in 0..sf_steps {
                 let step_ep_starts = if isolate_boundaries {
@@ -175,19 +223,19 @@ pub(super) fn unpack_batch(
                 } else {
                     vec![0usize; b]
                 };
-                let mut a_k = pack_action_window(
-                    batch,
-                    &cfg.action,
-                    b,
-                    l,
-                    steps,
-                    start_off + k,
-                    &step_ep_starts,
-                    false,
+                let a_k = to_device_if_needed(
+                    pack_action_window(
+                        batch,
+                        &cfg.action,
+                        b,
+                        l,
+                        steps,
+                        start_off + k,
+                        &step_ep_starts,
+                        false,
+                    )?,
+                    device,
                 )?;
-                if !device.is_cpu() {
-                    a_k = a_k.to_device(device)?;
-                }
                 actions.push(a_k);
             }
             Some(SelfForcingChain { init_ctx, actions, masks, reset_lanes })
@@ -198,14 +246,7 @@ pub(super) fn unpack_batch(
         None
     };
 
-    if !device.is_cpu() {
-        ctx = ctx.to_device(device)?;
-        x1 = x1.to_device(device)?;
-        act = act.to_device(device)?;
-        rew = rew.map(|t| t.to_device(device)).transpose()?;
-        done = done.map(|t| t.to_device(device)).transpose()?;
-    }
-    Ok(((x1, ctx, act, rew, done), sf_chain))
+    Ok((unpacked, sf_chain))
 }
 
 /// Roll out `chain` (`1..=L` detached `no_grad` 1-step `t = 0` predictions) and substitute the
@@ -238,24 +279,22 @@ pub(super) fn apply_self_forcing<W: WorldModel + ?Sized>(
     let mut cur_ctx = chain.init_ctx.clone();
 
     if k_steps == 1 {
-        let t_zero = Tensor::zeros_with([b], DType::F32, device)?;
-        let tau_zero = Tensor::zeros_with([b], DType::F32, device)?;
-        let z0 = Tensor::randn_on([b, c_z, h, w], 0.0, 1.0, DType::F32, device, rng)?;
-        let pred = {
-            let _amp = amp.then(folo_core::autocast);
-            model.predict_velocity(&z0, &cur_ctx, &t_zero, &tau_zero, &chain.actions[0])?
-        };
-        let v_f32 = if pred.velocity.dtype() == DType::F32 {
-            pred.velocity
-        } else {
-            pred.velocity.to_dtype(DType::F32)?
-        };
-        // At t = 0, 1-step Euler integrates x1_hat = z0 + 1.0 * v_theta(z0, cur_ctx, 0, 0, act).
-        // Latent-space Gaussian latents must remain unclamped; only pixel-space frames live in [-1, 1].
-        let x_self = if cfg.latent_space { z0.add(&v_f32)? } else { z0.add(&v_f32)?.clamp(-1.0, 1.0)? };
+        let x_self = predict_self_forcing_frame(
+            model,
+            &cur_ctx,
+            &chain.actions[0],
+            None,
+            b,
+            c_z,
+            h,
+            w,
+            Some(amp),
+            cfg.latent_space,
+            device,
+            rng,
+        )?;
         let gt_frame = gt_ctx.narrow(1, c_z * (l - 1), c_z)?;
-        let mask_cpu = Tensor::from_slice(&chain.masks[0], [b, 1, 1, 1])?;
-        let mask_4d = if device.is_cpu() { mask_cpu } else { mask_cpu.to_device(device)? };
+        let mask_4d = to_device_if_needed(Tensor::from_slice(&chain.masks[0], [b, 1, 1, 1])?, device)?;
         let keep_gt = mask_4d.rsub_scalar(1.0)?;
         let next_frame = x_self.mul(&mask_4d)?.add(&gt_frame.mul(&keep_gt)?)?;
 
@@ -272,8 +311,7 @@ pub(super) fn apply_self_forcing<W: WorldModel + ?Sized>(
     for step in 0..k_steps {
         // Ground-truth frame corresponding to this step lives at slot `l - k_steps + step` of `gt_ctx`.
         let gt_slot = l - k_steps + step;
-        let gt_frame = gt_ctx.narrow(1, c_z * gt_slot, c_z)?;
-        let gt_f32 = if gt_frame.dtype() == DType::F32 { gt_frame } else { gt_frame.to_dtype(DType::F32)? };
+        let gt_f32 = match_dtype(&gt_ctx.narrow(1, c_z * gt_slot, c_z)?, DType::F32)?;
         let selected_lanes: Vec<u32> = chain.masks[step]
             .iter()
             .enumerate()
@@ -288,19 +326,25 @@ pub(super) fn apply_self_forcing<W: WorldModel + ?Sized>(
             let (in_ctx, in_act) = if all_selected {
                 (cur_ctx.clone(), chain.actions[step].clone())
             } else {
-                let sel_cpu = Tensor::from_slice(&selected_lanes, [k_sel])?;
-                let sel_idx = if device.is_cpu() { sel_cpu } else { sel_cpu.to_device(device)? };
-                (cur_ctx.index_select(0, &sel_idx)?, chain.actions[step].index_select(0, &sel_idx)?)
+                (
+                    select_rows(&cur_ctx, &selected_lanes, device)?,
+                    select_rows(&chain.actions[step], &selected_lanes, device)?,
+                )
             };
-            let t_zero = Tensor::zeros_with([k_sel], DType::F32, device)?;
-            let tau_zero = Tensor::zeros_with([k_sel], DType::F32, device)?;
-            let z0 = Tensor::randn_on([k_sel, c_z, h, w], 0.0, 1.0, DType::F32, device, rng)?;
-            let pred = {
-                let _amp = amp.then(folo_core::autocast);
-                model.predict_velocity(&z0, &in_ctx, &t_zero, &tau_zero, &in_act)?
-            };
-            let v_f32 = match_dtype(&pred.velocity, DType::F32)?;
-            let x_self = if cfg.latent_space { z0.add(&v_f32)? } else { z0.add(&v_f32)?.clamp(-1.0, 1.0)? };
+            let x_self = predict_self_forcing_frame(
+                model,
+                &in_ctx,
+                &in_act,
+                None,
+                k_sel,
+                c_z,
+                h,
+                w,
+                Some(amp),
+                cfg.latent_space,
+                device,
+                rng,
+            )?;
             if all_selected {
                 x_self
             } else {
@@ -316,9 +360,7 @@ pub(super) fn apply_self_forcing<W: WorldModel + ?Sized>(
         } else if rst.len() == b {
             Tensor::cat(&vec![next_frame; l], 1)?
         } else {
-            let rst_cpu = Tensor::from_slice(rst, [rst.len()])?;
-            let rst_idx = if device.is_cpu() { rst_cpu } else { rst_cpu.to_device(device)? };
-            let rst_rows = Tensor::cat(&vec![next_frame.index_select(0, &rst_idx)?; l], 1)?;
+            let rst_rows = Tensor::cat(&vec![select_rows(&next_frame, rst, device)?; l], 1)?;
             merge_selected_lanes(shifted, rst_rows, rst, b, device)?
         };
     }
@@ -477,6 +519,9 @@ mod tests {
         let ((_, _, act_d, _, _), prev_d) =
             unpack_batch(&batch_d, &cfg_d, 0, false, false, true, Device::Cpu).unwrap();
         assert!(prev_d.is_none() && act_d.to_vec::<u32>().unwrap() == vec![5, 1, 3]);
+        let (_, _, act_d_iso, _, _) =
+            unpack_target_step(&batch_d, 0, &cfg_d, false, false, true, Device::Cpu).unwrap();
+        assert_eq!(act_d_iso.to_vec::<u32>().unwrap(), vec![5, 1, 3]);
 
         let batch_c = mk_batch(
             [1, 4, 3, 8, 8],
@@ -492,6 +537,9 @@ mod tests {
         let ((_, _, act_c, _, _), _) =
             unpack_batch(&batch_c, &cfg_c, 0, false, false, false, Device::Cpu).unwrap();
         assert_eq!(act_c.to_vec::<f32>().unwrap(), vec![0.0, 0.0, 0.0, 0.25, -0.5, 1.0, 0.1, 0.2, 1.0]);
+        let (_, _, act_c_iso, _, _) =
+            unpack_target_step(&batch_c, 0, &cfg_c, false, false, true, Device::Cpu).unwrap();
+        assert_eq!(act_c_iso.to_vec::<f32>().unwrap(), vec![0.0, 0.0, 0.0, 0.25, -0.5, 1.0, 0.1, 0.2, 1.0]);
 
         // 2. Two-step chain preserves terminal target and masks padded lane.
         let plane = 3 * 64;

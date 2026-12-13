@@ -3,15 +3,16 @@
 use std::sync::Arc;
 
 use folo_core::rng::Rng;
-use folo_core::{DType, NormAct, Tensor, is_grad_enabled};
+use folo_core::{NormAct, Tensor, is_grad_enabled};
 use folo_nn::{Conv2d, Conv2dConfig, FiLM, Forward, GroupNorm, Module, RoPE2d, checkpoint_module};
 
 use super::blocks::{AdaGnResBlock, BottleneckAttnBlock, CondEmbed, RewardDoneHead};
 use super::memory::SpatialMemoryCell;
 use super::{
-    VelocityOutput, WorldModel, match_dtype, prepare_spatial_memory_input, world_to_nn_err,
-    x1_residual_velocity,
+    BlockRopePair, VelocityOutput, WorldModel, match_dtype, prepare_spatial_memory_input,
+    validate_xt_and_context, world_to_nn_err, x1_residual_velocity, zero_conv2d,
 };
+use crate::codec::move_module_to;
 use crate::config::WorldModelConfig;
 use crate::error::{Result, WorldError};
 
@@ -68,20 +69,6 @@ impl Module for UpLevel {
     }
 }
 
-/// Helper module pairing a bottleneck attention block and its shared `RoPE2d` buffers for
-/// [`checkpoint_module`] so storage versions of both weights and RoPE tables are tracked.
-struct AttnCheckpointPair {
-    block: Arc<BottleneckAttnBlock>,
-    rope: Arc<RoPE2d>,
-}
-
-impl Module for AttnCheckpointPair {
-    fn visit_children(&self, f: &mut dyn FnMut(&str, &dyn Module)) {
-        f("block", self.block.as_ref());
-        f("rope", self.rope.as_ref());
-    }
-}
-
 fn run_res_block(block: &Arc<AdaGnResBlock>, x: &Tensor, cond: &Tensor, ckpt: bool) -> Result<Tensor> {
     if ckpt && is_grad_enabled() {
         let b = Arc::clone(block);
@@ -100,7 +87,7 @@ fn run_attn_block(
     ckpt: bool,
 ) -> Result<Tensor> {
     if ckpt && is_grad_enabled() {
-        let pair = AttnCheckpointPair { block: Arc::clone(block), rope: Arc::clone(rope) };
+        let pair = BlockRopePair { block: Arc::clone(block), rope: Arc::clone(rope) };
         let b = Arc::clone(block);
         let r = Arc::clone(rope);
         Ok(checkpoint_module(&pair, &[x], move |xs| b.forward(&xs[0], r.as_ref()).map_err(world_to_nn_err))?)
@@ -214,11 +201,7 @@ impl FlowWorldModel {
         let out_norm = GroupNorm::new(groups.min(ch[0]), ch[0])?;
         let out_film = FiLM::new(cond_dim, ch[0])?;
         // Zero-initialise output projection so initial residual `delta = 0` (`x1_hat = (1 - tau) * c_last`).
-        let out_conv = Conv2d::from_tensors(
-            Conv2dConfig::new(ch[0], c_z, 3).padding(1),
-            Tensor::zeros([c_z, ch[0], 3, 3]).requires_grad_(),
-            Some(Tensor::zeros([c_z]).requires_grad_()),
-        )?;
+        let out_conv = zero_conv2d(Conv2dConfig::new(ch[0], c_z, 3).padding(1))?;
 
         let reward_done_head = if config.predict_reward_done {
             Some(RewardDoneHead::new_for_spec(mid_c, ch[0], cond_dim, format_spec, rng)?)
@@ -259,14 +242,7 @@ impl FlowWorldModel {
     /// freshly initialised from `seed` (useful for EMA shadow allocation before copying tensors).
     pub fn clone_structure(&self, seed: u64) -> Result<Self> {
         let mut copy = Self::new_for_spec(self.config.clone(), self.format_spec, &mut Rng::seed(seed))?;
-        let dev = self.device();
-        let dt = self.weight_dtype();
-        if dt != DType::F32 {
-            copy.to_dtype(dt)?;
-        }
-        if !dev.is_cpu() {
-            copy.to_device(dev)?;
-        }
+        move_module_to(&mut copy, self.weight_dtype(), self.device())?;
         Ok(copy)
     }
 }
@@ -337,36 +313,16 @@ impl WorldModel for FlowWorldModel {
         memory: Option<&Tensor>,
     ) -> Result<VelocityOutput> {
         let c_z = self.config.latent_channels;
-        let (b, cx, h, w) = x_t.dims4().map_err(|_| {
-            WorldError::Invalid(format!("FlowWorldModel: x_t must be [B, {c_z}, H, W], got {:?}", x_t.dims()))
-        })?;
-        if cx != c_z {
-            return Err(WorldError::Invalid(format!(
-                "FlowWorldModel: x_t must have {c_z} channels, got {cx}"
-            )));
-        }
-        if h < 8 || w < 8 || !h.is_multiple_of(8) || !w.is_multiple_of(8) {
-            return Err(WorldError::Invalid(format!(
-                "FlowWorldModel: spatial size {h}x{w} must be >= 8 and divisible by 8"
-            )));
-        }
-        let expected_cc = self.config.context_channels();
-        let (bc, cc, hc, wc) = context.dims4().map_err(|_| {
-            WorldError::Invalid(format!(
-                "FlowWorldModel: context must be [B, {expected_cc}, H, W], got {:?}",
-                context.dims()
-            ))
-        })?;
-        if (bc, cc, hc, wc) != (b, expected_cc, h, w) {
-            return Err(WorldError::Invalid(format!(
-                "FlowWorldModel: context shape [{bc}, {cc}, {hc}, {wc}] does not match expected [{b}, {expected_cc}, {h}, {w}]"
-            )));
-        }
-        if self.spatial_memory.is_none() && memory.is_some() {
-            return Err(WorldError::Invalid(
-                "FlowWorldModel: received memory tensor for stateless model (memory_channels = 0)".into(),
-            ));
-        }
+        let (b, h, w) = validate_xt_and_context(
+            x_t,
+            context,
+            c_z,
+            self.config.context_channels(),
+            8,
+            "8",
+            self.spatial_memory.is_none() && memory.is_some(),
+            "FlowWorldModel",
+        )?;
 
         let ckpt = self.config.grad_checkpoint;
         let cond = self.cond_embed.forward(t, tau, action, b)?;

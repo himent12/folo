@@ -125,10 +125,87 @@ impl WorldWeightsMeta {
         metrics: Option<serde_json::Value>,
     ) -> Result<CustomMetadata> {
         self.validate()?;
-        let mut cm = CustomMetadata::new(TaskKind::World, kind, self.model.scale.as_str(), self)?;
-        cm.metrics = metrics;
-        Ok(cm)
+        build_custom_metadata(TaskKind::World, kind, self.model.scale.as_str(), self, metrics)
     }
+}
+
+pub(crate) fn validate_family_and_spec(
+    family: &str,
+    expected_family: &str,
+    spec: u32,
+    expected_spec: u32,
+    label: &str,
+) -> Result<()> {
+    if family != expected_family {
+        return Err(WorldError::Invalid(format!(
+            "unsupported {label} family `{family}` (expected `{expected_family}`)"
+        )));
+    }
+    if spec != expected_spec {
+        return Err(WorldError::Invalid(format!(
+            "unsupported {label} format spec {spec} (expected {expected_spec})"
+        )));
+    }
+    Ok(())
+}
+
+pub(crate) fn build_custom_metadata<T: Serialize>(
+    task: TaskKind,
+    kind: FileKind,
+    arch: impl Into<String>,
+    cfg: &T,
+    metrics: Option<serde_json::Value>,
+) -> Result<CustomMetadata> {
+    let mut cm = CustomMetadata::new(task, kind, arch, cfg)?;
+    cm.metrics = metrics;
+    Ok(cm)
+}
+
+pub(crate) fn write_module_to_bytes(fm: &FileMetadata, module: &dyn Module) -> Result<Vec<u8>> {
+    let mut buf = Vec::new();
+    write_weights_any(&mut buf, fm, module)?;
+    Ok(buf)
+}
+
+pub(crate) fn parse_folo_meta<'a, M: serde::de::DeserializeOwned>(
+    file: &'a FoloFile,
+    expected_task: TaskKind,
+    task_label: &str,
+    validate: impl FnOnce(&M) -> Result<()>,
+) -> Result<(&'a CustomMetadata, M)> {
+    if file.task() != expected_task {
+        return Err(WorldError::Invalid(format!(
+            "expected folo.task = `{task_label}`, found `{}`",
+            file.task()
+        )));
+    }
+    let cm = file
+        .as_custom_metadata()
+        .ok_or_else(|| WorldError::Invalid(format!("{task_label} .folo file is missing CustomMetadata")))?;
+    let meta: M = cm.parse_config()?;
+    validate(&meta)?;
+    Ok((cm, meta))
+}
+
+pub(crate) fn check_required_folo_tensor(
+    file: &FoloFile,
+    use_ema: bool,
+    name: &str,
+    want: &[usize],
+    label: &str,
+    ctx: &dyn std::fmt::Debug,
+) -> Result<()> {
+    let key = if use_ema { format!("ema.{name}") } else { name.to_string() };
+    let info = file.info(&key).ok_or_else(|| {
+        WorldError::Invalid(format!("{label} .folo file is missing required tensor `{key}`"))
+    })?;
+    if info.shape != want {
+        return Err(WorldError::Invalid(format!(
+            "{label} tensor `{key}` has shape {:?}, expected {want:?} for {ctx:?}",
+            info.shape
+        )));
+    }
+    Ok(())
 }
 
 fn check_meta_matches_model(model: &FlowWorldModel, meta: &WorldWeightsMeta) -> Result<()> {
@@ -157,11 +234,8 @@ pub fn write_world_weights_to_bytes(
     metrics: Option<serde_json::Value>,
 ) -> Result<Vec<u8>> {
     check_meta_matches_model(model, meta)?;
-    let cm = meta.to_custom_metadata(FileKind::Weights, metrics)?;
-    let fm = FileMetadata::from(cm);
-    let mut buf = Vec::new();
-    write_weights_any(&mut buf, &fm, model)?;
-    Ok(buf)
+    let fm = FileMetadata::from(meta.to_custom_metadata(FileKind::Weights, metrics)?);
+    write_module_to_bytes(&fm, model)
 }
 
 /// Parse an in-memory `.folo` (`TaskKind::World`) weights or checkpoint buffer into an eval-mode
@@ -169,20 +243,11 @@ pub fn write_world_weights_to_bytes(
 ///
 /// Automatically loads EMA weights when present in a checkpoint file, matching `docs/FORMAT.md` rules.
 pub fn load_world_weights_from_bytes(bytes: Vec<u8>) -> Result<(FlowWorldModel, WorldWeightsMeta)> {
-    let file = FoloFile::from_bytes(bytes)?;
-    load_from_opened_file(&file)
+    load_from_opened_file(&FoloFile::from_bytes(bytes)?)
 }
 
 fn parse_world_meta(file: &FoloFile) -> Result<(&CustomMetadata, WorldWeightsMeta)> {
-    if file.task() != TaskKind::World {
-        return Err(WorldError::Invalid(format!("expected folo.task = `world`, found `{}`", file.task())));
-    }
-    let cm = file
-        .as_custom_metadata()
-        .ok_or_else(|| WorldError::Invalid("world .folo file is missing CustomMetadata".into()))?;
-    let meta: WorldWeightsMeta = cm.parse_config()?;
-    meta.validate()?;
-    Ok((cm, meta))
+    parse_folo_meta(file, TaskKind::World, "world", WorldWeightsMeta::validate)
 }
 
 fn load_from_opened_file(file: &FoloFile) -> Result<(FlowWorldModel, WorldWeightsMeta)> {

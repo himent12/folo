@@ -11,10 +11,7 @@ use crate::batched_rollout::{BatchedRolloutEngine, BatchedRolloutState};
 use crate::error::Result;
 use crate::model::WorldModel;
 
-use super::cem::{
-    DistWarmStart, argmax_prob, finalize_plan_result, init_continuous_means, init_discrete_probs,
-    normalize_probs, sample_continuous_sequences, sample_discrete_sequences,
-};
+use super::cem::{DistState, DistWarmStart, finalize_plan_result, normalize_probs};
 use super::scoring::{BranchScorer, evaluate_trajectories};
 use super::{PlanResult, PlannerConfig};
 
@@ -54,24 +51,8 @@ pub(crate) fn plan_mppi<'a, W: WorldModel>(
     warm_start: Option<&DistWarmStart>,
     mut scorer: Option<&mut (dyn BranchScorer + 'a)>,
 ) -> Result<(PlanResult, DistWarmStart)> {
-    let horizon = config.horizon;
     let num_samples = config.num_samples;
-
-    enum State {
-        Discrete { probs: Vec<Vec<f32>>, num_actions: usize, uniform: f32 },
-        Continuous { nominal: Vec<Vec<f32>>, dim: usize },
-    }
-    let mut state = match action_space {
-        ActionSpace::Discrete { names } => State::Discrete {
-            probs: init_discrete_probs(horizon, names.len(), warm_start),
-            num_actions: names.len(),
-            uniform: 1.0 / names.len() as f32,
-        },
-        ActionSpace::Continuous { dim, low, high, .. } => State::Continuous {
-            nominal: init_continuous_means(horizon, *dim, low, high, warm_start),
-            dim: *dim,
-        },
-    };
+    let mut state = DistState::new(action_space, config.horizon, config.init_std, warm_start);
 
     let mut best_return = f64::NEG_INFINITY;
     let mut best_survival = 1.0f64;
@@ -83,15 +64,8 @@ pub(crate) fn plan_mppi<'a, W: WorldModel>(
     let mut branches_evaluated = 0usize;
 
     for iter in 0..config.iterations {
-        let sequences = match (&state, action_space) {
-            (State::Discrete { probs, .. }, _) => sample_discrete_sequences(probs, num_samples, rng),
-            (State::Continuous { nominal, dim }, ActionSpace::Continuous { low, high, .. }) => {
-                let sigma = (config.init_std * 0.7_f32.powi(iter as i32)).max(config.min_std);
-                let stds = vec![vec![sigma; *dim]; horizon];
-                sample_continuous_sequences(nominal, &stds, low, high, num_samples, rng)
-            }
-            _ => unreachable!(),
-        };
+        let sigma = (config.init_std * 0.7_f32.powi(iter as i32)).max(config.min_std);
+        let sequences = state.sample(action_space, num_samples, Some(sigma), rng);
 
         let eval = evaluate_trajectories(
             engine,
@@ -115,7 +89,7 @@ pub(crate) fn plan_mppi<'a, W: WorldModel>(
         let weights = softmax_importance_weights(&eval.returns, config.temperature);
 
         match (&mut state, action_space) {
-            (State::Discrete { probs, num_actions, uniform }, _) => {
+            (DistState::Discrete { probs, num_actions, uniform }, _) => {
                 let keep_floor = if iter + 1 < config.iterations { 0.15 * *uniform } else { 0.0 };
                 for (t, p_t) in probs.iter_mut().enumerate() {
                     let mut next_p = vec![0.0f64; *num_actions];
@@ -130,7 +104,10 @@ pub(crate) fn plan_mppi<'a, W: WorldModel>(
                     normalize_probs(p_t);
                 }
             }
-            (State::Continuous { nominal, dim }, ActionSpace::Continuous { low, high, .. }) => {
+            (
+                DistState::Continuous { means: nominal, dim, .. },
+                ActionSpace::Continuous { low, high, .. },
+            ) => {
                 for (t, nom_t) in nominal.iter_mut().enumerate() {
                     let mut next_u = vec![0.0f64; *dim];
                     for (b, seq) in sequences.iter().enumerate() {
@@ -158,12 +135,7 @@ pub(crate) fn plan_mppi<'a, W: WorldModel>(
     // Verify the synthesized nominal/mode sequence so `expected_return` and `survival_prob` always
     // correspond to the exact returned `action_sequence` and multimodal averaging cannot silently
     // pick a hazardous valley.
-    let synth_seq: Vec<Action> = match &state {
-        State::Discrete { probs, .. } => {
-            probs.iter().map(|p| Action::Discrete(argmax_prob(p) as u32)).collect()
-        }
-        State::Continuous { nominal, .. } => nominal.iter().map(|m| Action::Continuous(m.clone())).collect(),
-    };
+    let synth_seq = state.nominal_sequence();
     let (synth_ret, synth_surv) = if let Some(pos) = last_sequences.iter().position(|s| *s == synth_seq) {
         (last_returns[pos], last_survivals[pos])
     } else {
@@ -183,7 +155,7 @@ pub(crate) fn plan_mppi<'a, W: WorldModel>(
     let (action_sequence, final_ret, final_surv) = if synth_ret >= best_return {
         (synth_seq, synth_ret, synth_surv)
     } else {
-        if let State::Continuous { nominal, dim } = &mut state {
+        if let DistState::Continuous { means: nominal, dim, .. } = &mut state {
             *nominal = best_seq
                 .iter()
                 .map(|a| match a {
@@ -203,9 +175,5 @@ pub(crate) fn plan_mppi<'a, W: WorldModel>(
         imagined_steps,
         "Mppi",
     )?;
-    let ws = match state {
-        State::Discrete { probs, .. } => DistWarmStart::Discrete { probs },
-        State::Continuous { nominal, .. } => DistWarmStart::Continuous { means: nominal },
-    };
-    Ok((result, ws))
+    Ok((result, state.into_warm_start()))
 }

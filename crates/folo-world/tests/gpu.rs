@@ -9,15 +9,31 @@ use folo_data::Split;
 use folo_data::world::Action;
 use folo_nn::{AdaLNZero, Forward, Module, RoPE2d};
 use folo_world::{
-    AdaGnResBlock, DiTBlock, DiTScale, DiTWorldConfig, DiTWorldModel, FlowObjective, FlowObjectiveConfig,
-    FlowWorldModel, OdeSolver, RolloutEngine, SampleConfig, SpatialCodec, WorldActionConfig, WorldModel,
-    WorldOptimizerChoice, WorldTrainConfig, WorldTrainer, WorldVae, WorldVaeConfig,
+    AdaGnResBlock, DiTBlock, DiTWorldModel, FlowWorldModel, OdeSolver, RolloutEngine, SampleConfig,
+    SpatialCodec, WorldModel, WorldTrainConfig, WorldTrainer, WorldVae, WorldVaeConfig,
 };
 
 use common::{
-    assert_close, clone_dit_model, clone_flow_model, copy_module_tensors, gpu, perturb_layers,
-    record_env_dataset, tiny_cfg,
+    assert_close, assert_gpu_world_model_parity, assert_param_grads_close, assert_rollout_gpu_parity,
+    clone_dit_model, clone_flow_model, copy_module_tensors, gpu, perturb_layers, record_env_dataset,
+    tiny_cfg, tiny_dit_cfg, tiny_train_cfg,
 };
+
+fn to_gpu_dt(t: &Tensor, dev: Device, dt: DType, req_grad: bool) -> Tensor {
+    let out = t.detach().to_device(dev).unwrap().to_dtype(dt).unwrap();
+    if req_grad { out.detach().requires_grad_() } else { out }
+}
+
+fn sq_mean_pair(a: &Tensor, b: &Tensor) -> Tensor {
+    a.to_dtype(DType::F32)
+        .unwrap()
+        .square()
+        .unwrap()
+        .mean_all()
+        .unwrap()
+        .add(&b.to_dtype(DType::F32).unwrap().square().unwrap().mean_all().unwrap())
+        .unwrap()
+}
 
 #[test]
 fn gpu_flow_world_model_parity_amp_train_and_forward_plans() {
@@ -29,70 +45,24 @@ fn gpu_flow_world_model_parity_amp_train_and_forward_plans() {
     let gpu_model = clone_flow_model(&cpu_model, dev);
 
     // 1. Forward & backward parity on GPU vs CPU.
-    let (xc, ctxc) = (
-        Tensor::randn([2, 3, 32, 32], 0.0, 0.5, &mut rng).requires_grad_(),
-        Tensor::randn([2, 6, 32, 32], 0.0, 0.5, &mut rng),
+    assert_gpu_world_model_parity(
+        &cpu_model,
+        &gpu_model,
+        dev,
+        32,
+        None,
+        &Tensor::from_slice(&[1u32, 4], [2]).unwrap(),
+        2e-3,
+        5e-3,
+        &mut rng,
     );
-    let (tc, tauc, actc) = (
-        Tensor::from_slice(&[0.25f32, 0.75], [2]).unwrap(),
-        Tensor::from_slice(&[0.0f32, 0.3], [2]).unwrap(),
-        Tensor::from_slice(&[1u32, 4], [2]).unwrap(),
-    );
-    let (xg, ctxg, tg, taug, actg) = (
-        xc.detach().to_device(dev).unwrap().requires_grad_(),
-        ctxc.to_device(dev).unwrap(),
-        tc.to_device(dev).unwrap(),
-        tauc.to_device(dev).unwrap(),
-        actc.to_device(dev).unwrap(),
-    );
-    let yc = cpu_model.predict_velocity(&xc, &ctxc, &tc, &tauc, &actc).unwrap();
-    let yg = gpu_model.predict_velocity(&xg, &ctxg, &tg, &taug, &actg).unwrap();
-    assert_close(&yg.velocity, &yc.velocity, 2e-3, 2e-3, "gpu vel");
-    assert_close(yg.reward.as_ref().unwrap(), yc.reward.as_ref().unwrap(), 2e-3, 2e-3, "gpu rew");
-    assert_close(yg.done_logits.as_ref().unwrap(), yc.done_logits.as_ref().unwrap(), 2e-3, 2e-3, "gpu done");
-
-    let obj = FlowObjective::new(FlowObjectiveConfig {
-        context_noise_prob: 0.0,
-        cfg_drop_prob: 0.0,
-        ..Default::default()
-    })
-    .unwrap();
-    let (rewc, donec) =
-        (Tensor::from_slice(&[1.0f32, -0.25], [2]).unwrap(), Tensor::from_slice(&[0u8, 1], [2]).unwrap());
-    let (rewg, doneg) = (rewc.to_device(dev).unwrap(), donec.to_device(dev).unwrap());
-    let lc = obj
-        .compute_loss(&cpu_model, &xc.detach(), &ctxc, &actc, Some(&rewc), Some(&donec), &mut Rng::seed(33))
-        .unwrap();
-    let lg = obj
-        .compute_loss(&gpu_model, &xg.detach(), &ctxg, &actg, Some(&rewg), Some(&doneg), &mut Rng::seed(33))
-        .unwrap();
-    assert!((lg.total_value - lc.total_value).abs() < 2e-3);
-    let (gc, gg) = (lc.total.backward().unwrap(), lg.total.backward().unwrap());
-    for ((name, pc), (_, pg)) in cpu_model.named_parameters().into_iter().zip(gpu_model.named_parameters()) {
-        assert_close(gg.get(&pg).unwrap(), gc.get(&pc).unwrap(), 5e-3, 5e-3, &format!("gpu grad {name}"));
-    }
 
     // 2. RolloutEngine GPU-vs-CPU parity & ForwardPlans replay (2-step Midpoint, 3-step Euler, L=1 repeated action).
-    let init_ctx = Tensor::randn([1, 6, 32, 32], 0.0, 0.5, &mut rng);
-    let mut ce = RolloutEngine::new(cpu_model, SampleConfig::new(OdeSolver::Midpoint, 2), 555).unwrap();
-    let mut ge = RolloutEngine::new(gpu_model, SampleConfig::new(OdeSolver::Midpoint, 2), 555).unwrap();
-    ce.reset_tensor(init_ctx.clone(), Some(555)).unwrap();
-    ge.reset_tensor(init_ctx, Some(555)).unwrap();
-    let actions = [Action::Discrete(1), Action::Discrete(2), Action::Discrete(3), Action::Discrete(0)];
-    for (i, a) in actions.iter().enumerate() {
-        assert_close(
-            &ge.step(a).unwrap().frame,
-            &ce.step(a).unwrap().frame,
-            5e-3,
-            5e-3,
-            &format!("midpoint {i}"),
-        );
-    }
+    let mut ge = assert_rollout_gpu_parity(cpu_model, gpu_model, 32, 555, &mut rng);
     let before = ge.plan_replays();
-    assert!(before >= 1, "refusal={:?}", ge.plan_refusal());
     ge.set_sample_config(SampleConfig::new(OdeSolver::Euler, 3)).unwrap();
-    for a in &actions {
-        ge.step(a).unwrap();
+    for a in [Action::Discrete(1), Action::Discrete(2), Action::Discrete(3), Action::Discrete(0)] {
+        ge.step(&a).unwrap();
     }
     assert!(ge.plan_replays() > before);
 
@@ -107,19 +77,7 @@ fn gpu_flow_world_model_parity_amp_train_and_forward_plans() {
 
     // 3. AMP training step on GPU.
     let ds = record_env_dataset("arena", 32, 1, 8, 19, Split::Train);
-    let tcfg = WorldTrainConfig {
-        model: tiny_cfg(32, 2, 9).with_reward_done(true),
-        optimizer: WorldOptimizerChoice::AdamW,
-        epochs: 1,
-        batch_size: 4,
-        lr0: 1e-3,
-        amp: true,
-        use_ema: true,
-        device: dev,
-        eval_every: 0,
-        loader_workers: 0,
-        ..Default::default()
-    };
+    let tcfg = WorldTrainConfig { lr0: 1e-3, amp: true, device: dev, ..tiny_train_cfg(32, 2, 9, 1) };
     let sum = WorldTrainer::new(tcfg, ds, None).unwrap().train().unwrap();
     assert!(sum.epochs_completed == 1 && sum.final_train_loss.total.is_finite() && sum.steps_completed >= 1);
 }
@@ -158,26 +116,15 @@ fn gpu_fused_adagn_resblock_and_world_vae_match_unfused_reference() {
         let y_ref = h.add(&blk_ref.skip.as_ref().unwrap().forward(&xc).unwrap()).unwrap();
         let g_ref = y_ref.backward_with(&goc).unwrap();
 
-        let (xg, cg, gog) = (
-            xc.detach().to_device(dev).unwrap().to_dtype(dt).unwrap().detach().requires_grad_(),
-            cc.detach().to_device(dev).unwrap().to_dtype(dt).unwrap().detach().requires_grad_(),
-            goc.to_device(dev).unwrap().to_dtype(dt).unwrap(),
-        );
+        let (xg, cg, gog) =
+            (to_gpu_dt(&xc, dev, dt, true), to_gpu_dt(&cc, dev, dt, true), to_gpu_dt(&goc, dev, dt, false));
         let yg = blk.forward(&xg, &cg).unwrap();
         assert_eq!(yg.dtype(), dt);
         assert_close(&yg, &y_ref, atol, atol, &format!("adagn fwd {dt}"));
         let gg = yg.backward_with(&gog).unwrap();
         assert_close(gg.get(&xg).unwrap(), g_ref.get(&xc).unwrap(), gatol, gatol, &format!("adagn dx {dt}"));
         assert_close(gg.get(&cg).unwrap(), g_ref.get(&cc).unwrap(), gatol, gatol, &format!("adagn dc {dt}"));
-        for ((name, pr), (_, pg)) in blk_ref.named_parameters().into_iter().zip(blk.named_parameters()) {
-            assert_close(
-                gg.get(&pg).unwrap(),
-                g_ref.get(&pr).unwrap(),
-                gatol,
-                gatol,
-                &format!("adagn {name} {dt}"),
-            );
-        }
+        assert_param_grads_close(&blk_ref, &blk, &g_ref, &gg, gatol, &format!("adagn {dt}"));
 
         // 2. WorldVae GPU fwd+bwd parity vs CPU.
         let vcfg = WorldVaeConfig::new(4, 4).with_base_channels(16).with_groups(8);
@@ -192,30 +139,14 @@ fn gpu_fused_adagn_resblock_and_world_vae_match_unfused_reference() {
         let img_c = Tensor::rand_uniform([2, 3, 16, 16], 0.0, 1.0, &mut rng).requires_grad_();
         let (mu_c, lv_c) = cpu_vae.encode_dist(&img_c).unwrap();
         let dec_c = cpu_vae.decode_unscaled(&mu_c).unwrap();
-        let g_c = dec_c
-            .square()
-            .unwrap()
-            .mean_all()
-            .unwrap()
-            .add(&lv_c.square().unwrap().mean_all().unwrap())
-            .unwrap()
-            .backward()
-            .unwrap();
+        let g_c = sq_mean_pair(&dec_c, &lv_c).backward().unwrap();
 
-        let img_g = img_c.detach().to_device(dev).unwrap().to_dtype(dt).unwrap().detach().requires_grad_();
+        let img_g = to_gpu_dt(&img_c, dev, dt, true);
         let (mu_g, lv_g) = gpu_vae.encode_dist(&img_g).unwrap();
         let dec_g = gpu_vae.decode_unscaled(&mu_g).unwrap();
         assert_close(&mu_g, &mu_c, atol, atol, &format!("vae mu {dt}"));
         assert_close(&dec_g, &dec_c, atol, atol, &format!("vae dec {dt}"));
-        let g_g = dec_g
-            .square()
-            .unwrap()
-            .mean_all()
-            .unwrap()
-            .add(&lv_g.square().unwrap().mean_all().unwrap())
-            .unwrap()
-            .backward()
-            .unwrap();
+        let g_g = sq_mean_pair(&dec_g, &lv_g).backward().unwrap();
         assert_close(
             g_g.get(&img_g).unwrap(),
             g_c.get(&img_c).unwrap(),
@@ -223,15 +154,7 @@ fn gpu_fused_adagn_resblock_and_world_vae_match_unfused_reference() {
             gatol,
             &format!("vae dimg {dt}"),
         );
-        for ((name, pc), (_, pg)) in cpu_vae.named_parameters().into_iter().zip(gpu_vae.named_parameters()) {
-            assert_close(
-                g_g.get(&pg).unwrap(),
-                g_c.get(&pc).unwrap(),
-                gatol,
-                gatol,
-                &format!("vae {name} {dt}"),
-            );
-        }
+        assert_param_grads_close(&cpu_vae, &gpu_vae, &g_c, &g_g, gatol, &format!("vae {dt}"));
         assert_eq!(
             gpu_vae.decode(&gpu_vae.encode(&img_g.detach()).unwrap()).unwrap().dims(),
             &[2, 3, 16, 16]
@@ -243,11 +166,10 @@ fn gpu_fused_adagn_resblock_and_world_vae_match_unfused_reference() {
 fn gpu_fused_dit_block_and_world_model_parity_trace_and_plans() {
     let Some(dev) = gpu() else { return };
     let mut rng = Rng::seed(2028);
-    let dtypes: &[DType] =
-        if folo_core::backend::computes_f16(dev) { &[DType::F32, DType::F16] } else { &[DType::F32] };
+    let has_f16 = folo_core::backend::computes_f16(dev);
 
     // 1. DiTBlock fused GPU fwd+bwd vs explicit unfused CPU composite.
-    for &dt in dtypes {
+    for &dt in if has_f16 { &[DType::F32, DType::F16][..] } else { &[DType::F32][..] } {
         let (atol, gatol) = if dt == DType::F16 { (3e-2, 6e-2) } else { (2e-3, 3e-3) };
         let mut blk = DiTBlock::new(32, 32, 4, 64, &mut Rng::seed(91)).unwrap();
         perturb_layers(&blk, 2028, 0.2, &["adaln.proj."]);
@@ -302,11 +224,8 @@ fn gpu_fused_dit_block_and_world_model_parity_trace_and_plans() {
         let y_ref = x1.add(&AdaLNZero::gate(&ffn_out, &m.gate_mlp).unwrap()).unwrap();
         let g_ref = y_ref.backward_with(&goc).unwrap();
 
-        let (xg, cg, gog) = (
-            xc.detach().to_device(dev).unwrap().to_dtype(dt).unwrap().detach().requires_grad_(),
-            cc.detach().to_device(dev).unwrap().to_dtype(dt).unwrap().detach().requires_grad_(),
-            goc.to_device(dev).unwrap().to_dtype(dt).unwrap(),
-        );
+        let (xg, cg, gog) =
+            (to_gpu_dt(&xc, dev, dt, true), to_gpu_dt(&cc, dev, dt, true), to_gpu_dt(&goc, dev, dt, false));
         let yg = blk.forward(&xg, &cg, &rope_g, 4, 4).unwrap();
         assert_eq!(yg.dtype(), dt);
         assert_close(&yg, &y_ref, atol, atol, &format!("dit_blk fwd {dt}"));
@@ -325,25 +244,11 @@ fn gpu_fused_dit_block_and_world_model_parity_trace_and_plans() {
             gatol,
             &format!("dit_blk dc {dt}"),
         );
-        for ((name, pr), (_, pg)) in blk_ref.named_parameters().into_iter().zip(blk.named_parameters()) {
-            assert_close(
-                gg.get(&pg).unwrap(),
-                g_ref.get(&pr).unwrap(),
-                gatol,
-                gatol,
-                &format!("dit_blk {name} {dt}"),
-            );
-        }
+        assert_param_grads_close(&blk_ref, &blk, &g_ref, &gg, gatol, &format!("dit_blk {dt}"));
     }
 
     // 2. DiTWorldModel fused GPU fwd+bwd parity (F32, F16, AMP) + isolated dispatch trace & ForwardPlans.
-    let dcfg = DiTWorldConfig::from_scale(
-        DiTScale::TinyTest,
-        [16, 16],
-        2,
-        WorldActionConfig::Discrete { num_actions: 5 },
-    )
-    .with_reward_done(true);
+    let dcfg = tiny_dit_cfg(16, 2, 5).with_reward_done(true);
     let depth = dcfg.depth;
     let cpu_dit = DiTWorldModel::new(dcfg.clone(), &mut Rng::seed(95)).unwrap();
     perturb_layers(&cpu_dit, 2028, 0.15, &["adaln.proj.", "final_film.proj.", "final_proj."]);
@@ -358,18 +263,9 @@ fn gpu_fused_dit_block_and_world_model_parity_trace_and_plans() {
         Tensor::from_slice(&[1u32, 4], [2]).unwrap(),
     );
     let yc = cpu_dit.predict_velocity(&xc, &ctxc, &tc, &tauc, &actc).unwrap();
-    let gc = yc
-        .velocity
-        .square()
-        .unwrap()
-        .mean_all()
-        .unwrap()
-        .add(&yc.reward.as_ref().unwrap().square().unwrap().mean_all().unwrap())
-        .unwrap()
-        .backward()
-        .unwrap();
+    let gc = sq_mean_pair(&yc.velocity, yc.reward.as_ref().unwrap()).backward().unwrap();
 
-    for &(dt, amp) in if folo_core::backend::computes_f16(dev) {
+    for &(dt, amp) in if has_f16 {
         &[(DType::F32, false), (DType::F16, false), (DType::F32, true)][..]
     } else {
         &[(DType::F32, false)][..]
@@ -380,10 +276,10 @@ fn gpu_fused_dit_block_and_world_model_parity_trace_and_plans() {
         }
         gdit.to_device(dev).unwrap();
         let (xg, ctxg, tg, taug, actg) = (
-            xc.detach().to_device(dev).unwrap().to_dtype(dt).unwrap().detach().requires_grad_(),
-            ctxc.to_device(dev).unwrap().to_dtype(dt).unwrap(),
-            tc.to_device(dev).unwrap().to_dtype(dt).unwrap(),
-            tauc.to_device(dev).unwrap().to_dtype(dt).unwrap(),
+            to_gpu_dt(&xc, dev, dt, true),
+            to_gpu_dt(&ctxc, dev, dt, false),
+            to_gpu_dt(&tc, dev, dt, false),
+            to_gpu_dt(&tauc, dev, dt, false),
             actc.to_device(dev).unwrap(),
         );
         let yg =
@@ -391,34 +287,9 @@ fn gpu_fused_dit_block_and_world_model_parity_trace_and_plans() {
         let (atol, gatol) = if dt == DType::F16 || amp { (5e-2, 8e-2) } else { (3e-3, 4e-3) };
         assert_close(&yg.velocity, &yc.velocity, atol, atol, "dit vel");
         assert_close(yg.reward.as_ref().unwrap(), yc.reward.as_ref().unwrap(), atol, atol, "dit rew");
-        let gg = yg
-            .velocity
-            .to_dtype(DType::F32)
-            .unwrap()
-            .square()
-            .unwrap()
-            .mean_all()
-            .unwrap()
-            .add(
-                &yg.reward
-                    .as_ref()
-                    .unwrap()
-                    .to_dtype(DType::F32)
-                    .unwrap()
-                    .square()
-                    .unwrap()
-                    .mean_all()
-                    .unwrap(),
-            )
-            .unwrap()
-            .backward()
-            .unwrap();
+        let gg = sq_mean_pair(&yg.velocity, yg.reward.as_ref().unwrap()).backward().unwrap();
         assert_close(gg.get(&xg).unwrap(), gc.get(&xc).unwrap(), gatol, gatol, "dit dx");
-        for ((name, pc), (_, pg)) in cpu_dit.named_parameters().into_iter().zip(gdit.named_parameters()) {
-            if let (Some(g_ref), Some(g_got)) = (gc.get(&pc), gg.get(&pg)) {
-                assert_close(g_got, g_ref, gatol, gatol, &format!("dit {name}"));
-            }
-        }
+        assert_param_grads_close(&cpu_dit, &gdit, &gc, &gg, gatol, "dit");
     }
 
     // Isolated dispatch trace & ForwardPlans::run_many replay on private GPU context.

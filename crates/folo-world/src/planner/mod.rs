@@ -37,7 +37,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::batched_rollout::{BatchedNoiseMode, BatchedRolloutEngine, BatchedRolloutState};
 use crate::config::WorldActionConfig;
-use crate::error::{Result, WorldError};
+use crate::error::{
+    Result, WorldError, check_finite_nonneg_f32, check_finite_pos_f32, check_half_open_f32, check_pos_usize,
+};
 use crate::model::WorldModel;
 use crate::rollout::RolloutState;
 use crate::sampler::SampleConfig;
@@ -269,11 +271,17 @@ impl PlannerConfig {
     /// Strictly validate every hyperparameter against `action_space`.
     pub fn validate(&self, action_space: &ActionSpace) -> Result<()> {
         action_space.validate()?;
-        if self.horizon == 0 {
-            return Err(WorldError::Invalid("PlannerConfig: horizon must be >= 1".into()));
-        }
-        if self.action_repeat == 0 {
-            return Err(WorldError::Invalid("PlannerConfig: action_repeat must be >= 1".into()));
+        for (val, name) in [
+            (self.horizon, "PlannerConfig: horizon"),
+            (self.action_repeat, "PlannerConfig: action_repeat"),
+            (self.max_branches, "PlannerConfig: max_branches"),
+            (self.beam_width, "PlannerConfig: beam_width"),
+            (self.continuous_branch_factor, "PlannerConfig: continuous_branch_factor"),
+            (self.num_samples, "PlannerConfig: num_samples"),
+            (self.num_elites, "PlannerConfig: num_elites"),
+            (self.iterations, "PlannerConfig: iterations"),
+        ] {
+            check_pos_usize(val, name)?;
         }
         if self.horizon.checked_mul(self.action_repeat).is_none() {
             return Err(WorldError::Invalid(format!(
@@ -281,60 +289,17 @@ impl PlannerConfig {
                 self.horizon, self.action_repeat
             )));
         }
-        if !self.discount.is_finite() || self.discount <= 0.0 || self.discount > 1.0 {
-            return Err(WorldError::Invalid(format!(
-                "PlannerConfig: discount must be finite and in (0.0, 1.0], got {}",
-                self.discount
-            )));
-        }
-        if !self.terminal_penalty.is_finite() || self.terminal_penalty < 0.0 {
-            return Err(WorldError::Invalid(format!(
-                "PlannerConfig: terminal_penalty must be finite and >= 0.0, got {}",
-                self.terminal_penalty
-            )));
-        }
-        if self.max_branches == 0 {
-            return Err(WorldError::Invalid("PlannerConfig: max_branches must be >= 1".into()));
-        }
-        if self.beam_width == 0 {
-            return Err(WorldError::Invalid("PlannerConfig: beam_width must be >= 1".into()));
-        }
-        if self.continuous_branch_factor == 0 {
-            return Err(WorldError::Invalid("PlannerConfig: continuous_branch_factor must be >= 1".into()));
-        }
-        if self.num_samples == 0 {
-            return Err(WorldError::Invalid("PlannerConfig: num_samples must be >= 1".into()));
-        }
-        if self.num_elites == 0 {
-            return Err(WorldError::Invalid("PlannerConfig: num_elites must be >= 1".into()));
-        }
-        if self.iterations == 0 {
-            return Err(WorldError::Invalid("PlannerConfig: iterations must be >= 1".into()));
-        }
-        if !self.init_std.is_finite() || self.init_std <= 0.0 {
-            return Err(WorldError::Invalid(format!(
-                "PlannerConfig: init_std must be finite and > 0.0, got {}",
-                self.init_std
-            )));
-        }
-        if !self.min_std.is_finite() || self.min_std <= 0.0 || self.min_std > self.init_std {
-            return Err(WorldError::Invalid(format!(
-                "PlannerConfig: min_std must be finite and in (0.0, init_std={}], got {}",
-                self.init_std, self.min_std
-            )));
-        }
+        check_half_open_f32(self.discount, 1.0, "PlannerConfig: discount")?;
+        check_finite_nonneg_f32(self.terminal_penalty, "PlannerConfig: terminal_penalty")?;
+        check_finite_pos_f32(self.init_std, "PlannerConfig: init_std")?;
+        check_half_open_f32(self.min_std, self.init_std, "PlannerConfig: min_std")?;
         if !self.momentum.is_finite() || !(0.0..1.0).contains(&self.momentum) {
             return Err(WorldError::Invalid(format!(
                 "PlannerConfig: momentum must be finite and in [0.0, 1.0), got {}",
                 self.momentum
             )));
         }
-        if !self.temperature.is_finite() || self.temperature <= 0.0 {
-            return Err(WorldError::Invalid(format!(
-                "PlannerConfig: temperature must be finite and > 0.0, got {}",
-                self.temperature
-            )));
-        }
+        check_finite_pos_f32(self.temperature, "PlannerConfig: temperature")?;
 
         match self.kind {
             PlannerKind::Exhaustive => match action_space {
@@ -475,16 +440,8 @@ impl<W: WorldModel> WorldPlanner<W> {
         config.validate(&action_space)?;
         validate_action_space_matches_model(&action_space, &model.config().action)?;
         let batch_size = Self::recommended_batch_size(&config, &action_space)?;
-        let mut engine = BatchedRolloutEngine::new(model, sample_cfg, batch_size, config.seed)?;
-        engine.set_noise_mode(config.noise_mode);
-        Ok(Self {
-            engine,
-            action_space,
-            config,
-            warm_start: None,
-            warm_start_pending_shift: false,
-            plan_step: 0,
-        })
+        let engine = BatchedRolloutEngine::new(model, sample_cfg, batch_size, config.seed)?;
+        Self::from_engine(engine, action_space, config)
     }
 
     /// Wrap an existing [`BatchedRolloutEngine`] (with any `batch_size >= 1`; planners chunk
@@ -687,11 +644,10 @@ impl<W: WorldModel> WorldPlanner<W> {
         let mut rng = Rng::seed(mix_seed(&[self.config.seed, effective_step, 0x4D50_4352]));
 
         let (result, next_ws) = match self.config.kind {
-            PlannerKind::Exhaustive => {
-                let res =
-                    plan_exhaustive(&mut self.engine, root_state, &self.action_space, &self.config, scorer)?;
-                (res, None)
-            }
+            PlannerKind::Exhaustive => (
+                plan_exhaustive(&mut self.engine, root_state, &self.action_space, &self.config, scorer)?,
+                None,
+            ),
             PlannerKind::BeamSearch => {
                 let ws = match &shifted_ws {
                     Some(WarmStartState::Beam(b)) => Some(b),

@@ -9,10 +9,10 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-use common::{bits, perturb_layers, record_env_dataset};
+use common::{continuous_space, perturb_layers, record_env_dataset, state_bits, tiny_cfg, tiny_train_cfg};
 use folo_api::WorldEvent;
 use folo_core::rng::Rng;
-use folo_core::{Device, Tensor, no_grad};
+use folo_core::{Tensor, no_grad};
 use folo_data::Split;
 use folo_data::world::{
     Action, ActionSpace, FrameNormalize, InMemoryWorldDataset, SequenceLoader, SequenceLoaderConfig,
@@ -28,13 +28,35 @@ use folo_world::{
     save_world_checkpoint, save_world_weights, write_world_weights_to_bytes,
 };
 
-fn state_bits(m: &dyn Module) -> Vec<(String, Vec<u32>)> {
-    m.named_tensors().into_iter().map(|nt| (nt.name, bits(&nt.tensor))).collect()
+fn seq_loader(
+    ds: Arc<InMemoryWorldDataset>,
+    batch_size: usize,
+    ctx: usize,
+    size: [u32; 2],
+) -> SequenceLoader {
+    SequenceLoader::new(
+        ds,
+        SequenceLoaderConfig {
+            batch_size,
+            context_len: ctx,
+            rollout_len: 1,
+            size,
+            u8_frames: false,
+            normalize: FrameNormalize::NegOneToOne,
+            workers: 0,
+            ..Default::default()
+        },
+    )
+    .unwrap()
 }
 
 fn save_legacy_ckpt(path: &Path, spec: u32, cfg: &WorldTrainConfig, ds: &Arc<InMemoryWorldDataset>) {
-    let mut init_rng = Rng::seed(folo_data::mix_seed(&[cfg.seed, 0x1717_0001]));
-    let model = FlowWorldModel::new_for_spec(cfg.model.clone(), spec, &mut init_rng).unwrap();
+    let model = FlowWorldModel::new_for_spec(
+        cfg.model.clone(),
+        spec,
+        &mut Rng::seed(folo_data::mix_seed(&[cfg.seed, 0x1717_0001])),
+    )
+    .unwrap();
     let ema = folo_nn::ModelEma::with_power(
         model.clone_structure(cfg.seed.wrapping_add(1)).unwrap(),
         &model,
@@ -42,20 +64,7 @@ fn save_legacy_ckpt(path: &Path, spec: u32, cfg: &WorldTrainConfig, ds: &Arc<InM
     )
     .unwrap();
     let opt = cfg.build_optimizer(&model).unwrap();
-    let loader = SequenceLoader::new(
-        ds.clone(),
-        SequenceLoaderConfig {
-            batch_size: cfg.batch_size,
-            context_len: cfg.model.context_len,
-            rollout_len: 1,
-            size: cfg.model.image_size,
-            u8_frames: false,
-            normalize: FrameNormalize::NegOneToOne,
-            workers: 0,
-            ..Default::default()
-        },
-    )
-    .unwrap();
+    let loader = seq_loader(ds.clone(), cfg.batch_size, cfg.model.context_len, cfg.model.image_size);
     let sched = cfg.build_schedule(loader.batches_per_epoch() as u64).unwrap();
     let meta = WorldWeightsMeta::new_with_spec(
         cfg.model.clone(),
@@ -94,21 +103,16 @@ fn save_legacy_ckpt(path: &Path, spec: u32, cfg: &WorldTrainConfig, ds: &Arc<InM
 fn folo_world_weights_from_bytes_and_f16_export() {
     let dir = TestDir::new("world-io");
     let mut rng = Rng::seed(11);
-    let cfg = WorldModelConfig::new(
-        WorldScale::TinyTest,
-        [32, 32],
-        2,
-        WorldActionConfig::Discrete { num_actions: 9 },
-    )
-    .with_reward_done(true);
+    let cfg = tiny_cfg(32, 2, 9).with_reward_done(true);
     let src = FlowWorldModel::new(cfg.clone(), &mut rng).unwrap();
     perturb_layers(&src, 11, 0.1, &["out_conv."]);
 
     let meta = WorldWeightsMeta::new(cfg, OdeSolver::Midpoint, 2, None).unwrap();
     let f32_path = dir.join("world-f32.folo");
     save_world_weights(&f32_path, &src, &meta, Some(serde_json::json!({ "psnr_1step": 28.4 }))).unwrap();
-    assert!(ModelFile::open(&f32_path).is_err());
-    assert_eq!(FoloFile::open(&f32_path).unwrap().task(), TaskKind::World);
+    assert!(
+        ModelFile::open(&f32_path).is_err() && FoloFile::open(&f32_path).unwrap().task() == TaskKind::World
+    );
 
     let (loaded, lmeta) = load_world_weights(&f32_path).unwrap();
     assert_eq!((lmeta, state_bits(&loaded)), (meta.clone(), state_bits(&src)));
@@ -148,27 +152,13 @@ fn trainer_checkpoint_bit_exact_resume_and_events() {
 
     for opt in [WorldOptimizerChoice::AdamW, WorldOptimizerChoice::MuSgd] {
         let base_cfg = WorldTrainConfig {
-            model: WorldModelConfig::new(
-                WorldScale::TinyTest,
-                [32, 32],
-                2,
-                WorldActionConfig::Discrete { num_actions: 9 },
-            )
-            .with_reward_done(true),
             flow: FlowObjectiveConfig { context_noise_prob: 0.5, cfg_drop_prob: 0.1, ..Default::default() },
             sample: SampleConfig::new(OdeSolver::Euler, 2),
             optimizer: opt,
-            epochs: 2,
-            batch_size: 4,
             lr0: 1e-3,
-            lrf: 0.1,
             warmup_iters: 2,
-            use_ema: true,
             seed: 55,
-            device: Device::Cpu,
-            eval_every: 0,
-            loader_workers: 0,
-            ..WorldTrainConfig::default()
+            ..tiny_train_cfg(32, 2, 9, 2)
         };
         let mut ref_tr = WorldTrainer::new(base_cfg.clone(), ds.clone(), None).unwrap();
         let ref_sum = ref_tr.train().unwrap();
@@ -218,43 +208,13 @@ fn trainer_checkpoint_bit_exact_resume_and_events() {
 #[test]
 fn resize_resume_validation_f32_nan_and_metadata_regressions() {
     let dir = TestDir::new("world-r1-reg");
-    let mut rng = Rng::seed(302);
-    let cfg32 = WorldModelConfig::new(
-        WorldScale::TinyTest,
-        [32, 32],
-        2,
-        WorldActionConfig::Discrete { num_actions: 9 },
-    );
-    let model32 = FlowWorldModel::new(cfg32.clone(), &mut rng).unwrap();
-    let wrong_meta = WorldWeightsMeta::new(
-        WorldModelConfig::new(
-            WorldScale::TinyTest,
-            [64, 64],
-            2,
-            WorldActionConfig::Discrete { num_actions: 9 },
-        ),
-        OdeSolver::Euler,
-        1,
-        None,
-    )
-    .unwrap();
+    let cfg32 = tiny_cfg(32, 2, 9);
+    let model32 = FlowWorldModel::new(cfg32.clone(), &mut Rng::seed(302)).unwrap();
+    let wrong_meta = WorldWeightsMeta::new(tiny_cfg(64, 2, 9), OdeSolver::Euler, 1, None).unwrap();
     assert!(write_world_weights_to_bytes(&model32, &wrong_meta, None).is_err());
     assert!(save_world_weights(dir.join("bad.folo"), &model32, &wrong_meta, None).is_err());
     assert!(export_world_f16(dir.join("bad-f16.folo"), &model32, &wrong_meta, None).is_err());
-    assert!(
-        WorldWeightsMeta::new(
-            cfg32.clone(),
-            OdeSolver::Euler,
-            1,
-            Some(ActionSpace::Continuous {
-                dim: 2,
-                low: vec![-1.0; 2],
-                high: vec![1.0; 2],
-                names: vec!["x".into(), "y".into()]
-            })
-        )
-        .is_err()
-    );
+    assert!(WorldWeightsMeta::new(cfg32.clone(), OdeSolver::Euler, 1, Some(continuous_space(2))).is_err());
 
     // 64x64 dataset without rewards/dones resized cleanly to 32x32 + absent-label loss skipping.
     let mut ds64 = (*record_env_dataset("arena", 64, 1, 8, 19, Split::Train)).clone();
@@ -265,20 +225,14 @@ fn resize_resume_validation_f32_nan_and_metadata_regressions() {
     let ds64 = Arc::new(ds64);
 
     let train_cfg = WorldTrainConfig {
-        model: cfg32.clone().with_reward_done(true),
-        sample: SampleConfig::new(OdeSolver::Euler, 1),
-        epochs: 1,
-        batch_size: 4,
         grad_accum_steps: 2,
         lr0: 1e-3,
-        use_ema: true,
         seed: 77,
-        device: Device::Cpu,
         eval_every: 1,
         eval_episodes: 1,
         eval_horizon: 2,
         save_dir: Some(dir.join("resize-run")),
-        ..WorldTrainConfig::default()
+        ..tiny_train_cfg(32, 2, 9, 1)
     };
     let sum =
         WorldTrainer::new(train_cfg.clone(), ds64.clone(), Some(ds64.clone())).unwrap().train().unwrap();
@@ -330,12 +284,7 @@ fn resize_resume_validation_f32_nan_and_metadata_regressions() {
     // Eager val_ds & resume action-space mismatch rejection (wrong kind & reordered discrete names).
     let bad_val = Arc::new(InMemoryWorldDataset {
         split: Split::Val,
-        action_space: ActionSpace::Continuous {
-            dim: 2,
-            low: vec![-1.0; 2],
-            high: vec![1.0; 2],
-            names: vec!["x".into(), "y".into()],
-        },
+        action_space: continuous_space(2),
         fps: 15.0,
         resolution: [32, 32],
         has_rewards: false,
@@ -356,42 +305,14 @@ fn resize_resume_validation_f32_nan_and_metadata_regressions() {
     // Non-finite F32 batch must not step optimizer or corrupt live/EMA weights.
     let ds32 = record_env_dataset("arena", 32, 1, 6, 23, Split::Train);
     let mut nan_tr = WorldTrainer::new(
-        WorldTrainConfig {
-            model: cfg32,
-            epochs: 1,
-            batch_size: 2,
-            lr0: 1e-3,
-            use_ema: true,
-            amp: false,
-            seed: 88,
-            device: Device::Cpu,
-            eval_every: 0,
-            ..WorldTrainConfig::default()
-        },
+        WorldTrainConfig { model: cfg32, batch_size: 2, lr0: 1e-3, seed: 88, ..tiny_train_cfg(32, 2, 9, 1) },
         ds32.clone(),
         None,
     )
     .unwrap();
     let (b_live, b_ema, b_steps) =
         (state_bits(nan_tr.model()), state_bits(nan_tr.ema_model().unwrap()), nan_tr.step_count());
-    let mut batch = SequenceLoader::new(
-        ds32,
-        SequenceLoaderConfig {
-            batch_size: 2,
-            context_len: 2,
-            rollout_len: 1,
-            size: [32, 32],
-            u8_frames: false,
-            normalize: FrameNormalize::NegOneToOne,
-            workers: 0,
-            ..Default::default()
-        },
-    )
-    .unwrap()
-    .epoch(0)
-    .next()
-    .unwrap()
-    .unwrap();
+    let mut batch = seq_loader(ds32, 2, 2, [32, 32]).epoch(0).next().unwrap().unwrap();
     batch.frames[0] = f32::NAN;
     assert!(!nan_tr.step_batch(&batch).unwrap().total.is_finite());
     assert_eq!(
@@ -468,7 +389,7 @@ fn spec1_and_spec2_legacy_weights_serde_and_checkpoint_resume() {
 
     // Legacy vs v2 FlowObjectiveConfig & WorldTrainConfig serde defaults.
     let partial: FlowObjectiveConfig = serde_json::from_str(r#"{"cfg_drop_prob":0.0}"#).unwrap();
-    assert!(
+    assert_eq!(
         (
             partial.t_zero_prob,
             partial.x1_loss_weighting,
@@ -476,19 +397,21 @@ fn spec1_and_spec2_legacy_weights_serde_and_checkpoint_resume() {
             partial.edge_loss_weight,
             partial.done_pos_weight,
             partial.aux_low_t_weighting
-        ) == (0.0, false, 0.0, 0.0, 1.0, false)
+        ),
+        (0.0, false, 0.0, 0.0, 1.0, false)
     );
     let leg_tr: WorldTrainConfig = serde_json::from_str(r#"{"epochs":5}"#).unwrap();
     assert_eq!((leg_tr.terminal_oversample, leg_tr.self_forcing_prob), (1, 0.0));
     let fresh = FlowObjectiveConfig::default();
-    assert!(
+    assert_eq!(
         (
             fresh.t_zero_prob,
             fresh.x1_loss_weighting,
             fresh.l1_loss_weight,
             fresh.edge_loss_weight,
             fresh.aux_low_t_weighting
-        ) == (0.20, true, 0.10, 0.20, true)
+        ),
+        (0.20, true, 0.10, 0.20, true)
     );
     let ft = WorldTrainConfig::default();
     assert_eq!((ft.terminal_oversample, ft.self_forcing_prob), (4, 0.20));
@@ -498,25 +421,13 @@ fn spec1_and_spec2_legacy_weights_serde_and_checkpoint_resume() {
     // End-to-end WorldTrainer::resume on BOTH spec-1 and spec-2 checkpoints + mismatch guards.
     let ds = record_env_dataset("arena", 32, 2, 6, 71, Split::Train);
     let v1_cfg = WorldTrainConfig {
-        model: WorldModelConfig::new(
-            WorldScale::TinyTest,
-            [32, 32],
-            2,
-            WorldActionConfig::Discrete { num_actions: 9 },
-        )
-        .with_reward_done(true),
         flow: partial,
-        epochs: 2,
         batch_size: 2,
         lr0: 1e-3,
-        use_ema: true,
-        amp: false,
         seed: 71,
-        device: Device::Cpu,
-        eval_every: 0,
         terminal_oversample: 1,
         self_forcing_prob: 0.0,
-        ..WorldTrainConfig::default()
+        ..tiny_train_cfg(32, 2, 9, 2)
     };
     for spec in [WORLD_FORMAT_SPEC_V1, WORLD_FORMAT_SPEC_V2] {
         let p = dir.join(format!("v{spec}-ckpt.folo"));

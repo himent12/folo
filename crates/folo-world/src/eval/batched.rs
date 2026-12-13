@@ -16,7 +16,10 @@ use folo_data::{Image, Rng, mix_seed};
 
 use super::WorldEvalConfig;
 use super::accum::{HorizonAccum, RewardDoneAccum, StepTimer, contrasting_action, pair_actions};
-use super::dataset::{QualifiedEpisode, extract_action, fit_frame};
+use super::dataset::{
+    QualifiedEpisode, extract_action, fit_frame, prefix_already_terminated, record_dataset_rd,
+    terminal_probe_window,
+};
 use crate::batched_rollout::{BatchedRolloutCore, BatchedRolloutState};
 use crate::config::WorldActionConfig;
 use crate::error::Result;
@@ -75,6 +78,115 @@ fn pad_actions(actions: &mut Vec<Action>, target: usize, dummy: &Action) {
     while actions.len() < target {
         actions.push(dummy.clone());
     }
+}
+
+/// Pad `(ep_specs, seeds)` up to `padded_b` by repeating slot 0, fetch/create the pooled
+/// [`BatchedRolloutCore`], and reset it with the padded batch.
+fn reset_padded_chunk<'a, W: WorldModel>(
+    pool: &'a mut BatchedCorePool,
+    model: &W,
+    ep_specs: &mut Vec<(&[Image], &[Action])>,
+    seeds: &mut Vec<u64>,
+    padded_b: usize,
+) -> Result<(&'a mut BatchedRolloutCore, Device, DType)> {
+    while ep_specs.len() < padded_b {
+        ep_specs.push(ep_specs[0]);
+        seeds.push(seeds[0]);
+    }
+    let core = pool.get_or_create(model, padded_b, seeds[0])?;
+    core.reset_batch_frames_with_actions(model, ep_specs, Some(seeds[0]))?;
+    let (device, dtype) = (core.device(), core.dtype());
+    Ok((core, device, dtype))
+}
+
+impl EnvBatchAccum<'_> {
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn record_step(
+        &mut self,
+        step_i: usize,
+        ctx_last: &Image,
+        pred_prev: &mut Image,
+        gt_prev: &mut Image,
+        gt_already_terminated: &mut bool,
+        is_finite: bool,
+        pred_img: Image,
+        gt: folo_data::world::StepOut,
+        pred_r: Option<f32>,
+        pred_d: Option<Option<DoneFlag>>,
+        entity_color_tol: u8,
+    ) -> Result<()> {
+        if is_finite {
+            self.acc.add_step(step_i, ctx_last, pred_prev, &pred_img, gt_prev, &gt.frame)?;
+            if !gt.info.entities.is_empty() {
+                let tracks = track_entities_by_color(&pred_img, &gt.info.entities, entity_color_tol);
+                if let Some(err) = mean_tracking_error(&tracks) {
+                    *self.ent_err_sum += err as f64;
+                    *self.ent_err_n += 1;
+                }
+                *self.ent_vis_sum += visibility_recall(&tracks) as f64;
+                *self.ent_vis_n += 1;
+            }
+        } else {
+            self.acc.mark_non_finite(step_i);
+        }
+        *pred_prev = pred_img;
+        self.reward_acc.record(pred_r, gt.reward, pred_d, gt.done, *gt_already_terminated);
+        if matches!(gt.done, DoneFlag::Terminated) {
+            *gt_already_terminated = true;
+        }
+        *gt_prev = gt.frame;
+        Ok(())
+    }
+}
+
+pub(super) fn rollout_gt_counterfactual_pair(
+    env: &dyn Environment,
+    a1: &Action,
+    a2: &Action,
+    cf_h: usize,
+) -> (Vec<Image>, Vec<Image>) {
+    let mut gt_env1 = env.clone_box();
+    let mut gt_env2 = env.clone_box();
+    let mut gt1 = Vec::with_capacity(cf_h);
+    let mut gt2 = Vec::with_capacity(cf_h);
+    for _ in 0..cf_h {
+        gt1.push(gt_env1.step(a1).frame);
+        gt2.push(gt_env2.step(a2).frame);
+    }
+    (gt1, gt2)
+}
+
+pub(super) fn score_counterfactual_pair(
+    gt1: &[Image],
+    gt2: &[Image],
+    preds: Option<(&[Image], &[Image])>,
+    eligible: &mut u64,
+    matched: &mut u64,
+    div_sum: &mut f64,
+) -> Result<()> {
+    let cf_h = gt1.len();
+    let mut gdiv = 0.0;
+    for t in 0..cf_h {
+        gdiv += l1(&gt1[t], &gt2[t])?;
+    }
+    if gdiv > 0.0 {
+        *eligible += 1;
+    }
+    if let Some((p1, p2)) = preds {
+        let (mut l11, mut l22, mut l12, mut l21, mut pdiv) = (0.0, 0.0, 0.0, 0.0, 0.0);
+        for t in 0..cf_h {
+            l11 += l1(&p1[t], &gt1[t])?;
+            l22 += l1(&p2[t], &gt2[t])?;
+            l12 += l1(&p1[t], &gt2[t])?;
+            l21 += l1(&p2[t], &gt1[t])?;
+            pdiv += l1(&p1[t], &p2[t])?;
+        }
+        *div_sum += pdiv / (cf_h as f64);
+        if gdiv > 0.0 && (l11 + l22) < (l12 + l21) {
+            *matched += 1;
+        }
+    }
+    Ok(())
 }
 
 pub(super) type EnvPrefix = (
@@ -265,21 +377,10 @@ pub(super) fn evaluate_env_episodes_batched<W: WorldModel>(
             });
         }
 
-        let mut ep_specs: Vec<(&[Image], &[Action])> = Vec::with_capacity(padded_b);
-        let mut seeds = Vec::with_capacity(padded_b);
-        for slot in &slots {
-            ep_specs.push((&slot.ctx_frames, &slot.ctx_actions));
-            seeds.push(slot.rollout_seed);
-        }
-        while ep_specs.len() < padded_b {
-            ep_specs.push((&slots[0].ctx_frames, &slots[0].ctx_actions));
-            seeds.push(slots[0].rollout_seed);
-        }
-
-        let core = pool.get_or_create(model, padded_b, seeds[0])?;
-        core.reset_batch_frames_with_actions(model, &ep_specs, Some(seeds[0]))?;
-        let device = core.device();
-        let dtype = core.dtype();
+        let mut ep_specs: Vec<(&[Image], &[Action])> =
+            slots.iter().map(|s| (s.ctx_frames.as_slice(), s.ctx_actions.as_slice())).collect();
+        let mut seeds: Vec<u64> = slots.iter().map(|s| s.rollout_seed).collect();
+        let (core, device, dtype) = reset_padded_chunk(pool, model, &mut ep_specs, &mut seeds, padded_b)?;
 
         for step_i in 0..h_steps {
             let mut step_actions = Vec::with_capacity(padded_b);
@@ -305,37 +406,19 @@ pub(super) fn evaluate_env_episodes_batched<W: WorldModel>(
             for ((slot_idx, slot), (gt, (is_finite, pred_img))) in
                 slots.iter_mut().enumerate().zip(gts.into_iter().zip(checked_frames))
             {
-                if is_finite {
-                    out.acc.add_step(
-                        step_i,
-                        &slot.ctx_last,
-                        &slot.pred_prev,
-                        &pred_img,
-                        &slot.gt_prev,
-                        &gt.frame,
-                    )?;
-                    if !gt.info.entities.is_empty() {
-                        let tracks =
-                            track_entities_by_color(&pred_img, &gt.info.entities, cfg.entity_color_tol);
-                        if let Some(err) = mean_tracking_error(&tracks) {
-                            *out.ent_err_sum += err as f64;
-                            *out.ent_err_n += 1;
-                        }
-                        *out.ent_vis_sum += visibility_recall(&tracks) as f64;
-                        *out.ent_vis_n += 1;
-                    }
-                    slot.pred_prev = pred_img;
-                } else {
-                    out.acc.mark_non_finite(step_i);
-                    slot.pred_prev = pred_img;
-                }
-                let pred_r = rewards_opt.as_ref().map(|v| v[slot_idx]);
-                let pred_d = dones_opt.as_ref().map(|v| v[slot_idx]);
-                out.reward_acc.record(pred_r, gt.reward, pred_d, gt.done, slot.gt_already_terminated);
-                if matches!(gt.done, DoneFlag::Terminated) {
-                    slot.gt_already_terminated = true;
-                }
-                slot.gt_prev = gt.frame;
+                out.record_step(
+                    step_i,
+                    &slot.ctx_last,
+                    &mut slot.pred_prev,
+                    &mut slot.gt_prev,
+                    &mut slot.gt_already_terminated,
+                    is_finite,
+                    pred_img,
+                    gt,
+                    rewards_opt.as_ref().map(|v| v[slot_idx]),
+                    dones_opt.as_ref().map(|v| v[slot_idx]),
+                    cfg.entity_color_tol,
+                )?;
             }
         }
 
@@ -399,14 +482,7 @@ pub(super) fn evaluate_env_counterfactuals_batched<W: WorldModel>(
             )?;
 
             let (a1, a2) = pair_actions(&space, pair_idx);
-            let mut gt_env1 = env.clone_box();
-            let mut gt_env2 = env.clone_box();
-            let mut gt1 = Vec::with_capacity(cf_h);
-            let mut gt2 = Vec::with_capacity(cf_h);
-            for _ in 0..cf_h {
-                gt1.push(gt_env1.step(&a1).frame);
-                gt2.push(gt_env2.step(&a2).frame);
-            }
+            let (gt1, gt2) = rollout_gt_counterfactual_pair(env.as_ref(), &a1, &a2, cf_h);
 
             pairs.push(CfPair {
                 ctx_frames,
@@ -430,15 +506,8 @@ pub(super) fn evaluate_env_counterfactuals_batched<W: WorldModel>(
             seeds.push(pair.seed);
             seeds.push(pair.seed);
         }
-        while ep_specs.len() < padded_branches {
-            ep_specs.push((&pairs[0].ctx_frames, &pairs[0].ctx_actions));
-            seeds.push(pairs[0].seed);
-        }
-
-        let core = pool.get_or_create(model, padded_branches, seeds[0])?;
-        core.reset_batch_frames_with_actions(model, &ep_specs, Some(seeds[0]))?;
-        let device = core.device();
-        let dtype = core.dtype();
+        let (core, device, dtype) =
+            reset_padded_chunk(pool, model, &mut ep_specs, &mut seeds, padded_branches)?;
 
         for t in 0..cf_h {
             if !pairs.iter().any(|p| p.finite) {
@@ -478,27 +547,15 @@ pub(super) fn evaluate_env_counterfactuals_batched<W: WorldModel>(
         }
 
         for pair in &pairs {
-            let mut gdiv = 0.0;
-            for t in 0..cf_h {
-                gdiv += l1(&pair.gt1[t], &pair.gt2[t])?;
-            }
-            if gdiv > 0.0 {
-                eligible += 1;
-            }
-            if pair.finite {
-                let (mut l11, mut l22, mut l12, mut l21, mut pdiv) = (0.0, 0.0, 0.0, 0.0, 0.0);
-                for t in 0..cf_h {
-                    l11 += l1(&pair.p1[t], &pair.gt1[t])?;
-                    l22 += l1(&pair.p2[t], &pair.gt2[t])?;
-                    l12 += l1(&pair.p1[t], &pair.gt2[t])?;
-                    l21 += l1(&pair.p2[t], &pair.gt1[t])?;
-                    pdiv += l1(&pair.p1[t], &pair.p2[t])?;
-                }
-                div_sum += pdiv / (cf_h as f64);
-                if gdiv > 0.0 && (l11 + l22) < (l12 + l21) {
-                    matched += 1;
-                }
-            }
+            let preds = pair.finite.then_some((pair.p1.as_slice(), pair.p2.as_slice()));
+            score_counterfactual_pair(
+                &pair.gt1,
+                &pair.gt2,
+                preds,
+                &mut eligible,
+                &mut matched,
+                &mut div_sum,
+            )?;
         }
 
         pair_start = pair_end;
@@ -589,10 +646,7 @@ pub(super) fn evaluate_dataset_batched<W: WorldModel>(
             let has_done = ds.has_dones() && q.trans.dones.is_some();
             any_has_rew |= has_rew;
             any_has_done |= has_done;
-            let gt_already_terminated = has_done
-                && q.trans.dones.as_ref().is_some_and(|d| {
-                    d[..ctx_len.saturating_sub(1)].iter().any(|f| matches!(f, DoneFlag::Terminated))
-                });
+            let gt_already_terminated = prefix_already_terminated(&q.trans, ctx_len, has_done);
             let pred_prev = ctx_last.clone();
             let gt_prev = ctx_last.clone();
             slots.push(DatasetSlot {
@@ -613,23 +667,13 @@ pub(super) fn evaluate_dataset_batched<W: WorldModel>(
             });
         }
 
-        let mut ep_specs: Vec<(&[Image], &[Action])> = Vec::with_capacity(padded_b);
-        let mut seeds = Vec::with_capacity(padded_b);
-        for slot in &slots {
-            ep_specs.push((&slot.ctx_frames, &slot.ctx_actions));
-            seeds.push(slot.rollout_seed);
-        }
-        while ep_specs.len() < padded_b {
-            ep_specs.push((&slots[0].ctx_frames, &slots[0].ctx_actions));
-            seeds.push(slots[0].rollout_seed);
-        }
-
-        let core = pool.get_or_create(model, padded_b, seeds[0])?;
-        core.reset_batch_frames_with_actions(model, &ep_specs, Some(seeds[0]))?;
+        let mut ep_specs: Vec<(&[Image], &[Action])> =
+            slots.iter().map(|s| (s.ctx_frames.as_slice(), s.ctx_actions.as_slice())).collect();
+        let mut seeds: Vec<u64> = slots.iter().map(|s| s.rollout_seed).collect();
+        let (core, device, dtype) =
+            reset_padded_chunk(&mut pool, model, &mut ep_specs, &mut seeds, padded_b)?;
         let need_acs_budget = acs_pairs < cfg.counterfactual_pairs as u64;
         let initial_state = need_acs_budget.then(|| core.fork_state());
-        let device = core.device();
-        let dtype = core.dtype();
         let mut step0_z0: Option<Tensor> = None;
 
         for step_i in 0..h_steps {
@@ -679,22 +723,19 @@ pub(super) fn evaluate_dataset_batched<W: WorldModel>(
                 }
                 if slot.has_rew || slot.has_done {
                     let q = &qualifying[slot.qual_idx];
-                    let gt_r =
-                        if slot.has_rew { q.trans.rewards.as_ref().map_or(0.0, |v| v[t_idx]) } else { 0.0 };
-                    let gt_d = if slot.has_done {
-                        q.trans.dones.as_ref().map_or(DoneFlag::Running, |v| v[t_idx])
-                    } else {
-                        DoneFlag::Running
-                    };
                     let pred_r = if slot.has_rew { rewards_opt.as_ref().map(|v| v[slot_idx]) } else { None };
                     let pred_d = if slot.has_done { dones_opt.as_ref().map(|v| v[slot_idx]) } else { None };
-                    if pred_d.is_some() {
-                        slot.initial_saw_done = true;
-                    }
-                    reward_acc.record(pred_r, gt_r, pred_d, gt_d, slot.gt_already_terminated);
-                    if matches!(gt_d, DoneFlag::Terminated) {
-                        slot.gt_already_terminated = true;
-                    }
+                    record_dataset_rd(
+                        &mut reward_acc,
+                        &q.trans,
+                        t_idx,
+                        slot.has_rew,
+                        slot.has_done,
+                        pred_r,
+                        pred_d,
+                        &mut slot.gt_already_terminated,
+                        Some(&mut slot.initial_saw_done),
+                    );
                 }
                 slot.gt_prev = gt_frame;
             }
@@ -763,18 +804,15 @@ pub(super) fn evaluate_dataset_batched<W: WorldModel>(
         // Queue qualifying terminal-aligned reward/done probes in deterministic episode order.
         for slot in &slots {
             let q = &qualifying[slot.qual_idx];
-            if slot.has_done
-                && (model.config().predict_reward_done || slot.initial_saw_done)
-                && let Some(term_t) = q
-                    .trans
-                    .dones
-                    .as_ref()
-                    .and_then(|d| d.iter().position(|f| matches!(f, DoneFlag::Terminated)))
-                && term_t >= initial_end_t
-                && term_t < q.expected_trans
-            {
-                let probe_first_t = term_t + 1 - h_steps;
-                let probe_ctx_start = probe_first_t - (ctx_len - 1);
+            if let Some((probe_first_t, probe_ctx_start)) = terminal_probe_window(
+                &q.trans,
+                slot.has_done,
+                model.config().predict_reward_done || slot.initial_saw_done,
+                ctx_len,
+                h_steps,
+                initial_end_t,
+                q.expected_trans,
+            ) {
                 terminal_probes.push(TerminalProbeSpec {
                     qual_idx: slot.qual_idx,
                     ep: q.ep,
@@ -811,29 +849,20 @@ pub(super) fn evaluate_dataset_batched<W: WorldModel>(
                 ctx_actions_all.push(probe_ctx_actions);
                 seeds.push(mix_seed(&[cfg.seed, 0x7E43_0001, probe.ep as u64]));
             }
-            let mut ep_specs: Vec<(&[Image], &[Action])> = Vec::with_capacity(padded_b);
-            for (f, a) in ctx_frames_all.iter().zip(ctx_actions_all.iter()) {
-                ep_specs.push((f.as_slice(), a.as_slice()));
-            }
-            while ep_specs.len() < padded_b {
-                ep_specs.push((ctx_frames_all[0].as_slice(), ctx_actions_all[0].as_slice()));
-                seeds.push(seeds[0]);
-            }
-
-            let core = pool.get_or_create(model, padded_b, seeds[0])?;
-            core.reset_batch_frames_with_actions(model, &ep_specs, Some(seeds[0]))?;
-            let device = core.device();
-            let dtype = core.dtype();
+            let mut ep_specs: Vec<(&[Image], &[Action])> = ctx_frames_all
+                .iter()
+                .zip(ctx_actions_all.iter())
+                .map(|(f, a)| (f.as_slice(), a.as_slice()))
+                .collect();
+            let (core, device, dtype) =
+                reset_padded_chunk(&mut pool, model, &mut ep_specs, &mut seeds, padded_b)?;
 
             for step_i in 0..h_steps {
-                let mut step_actions = Vec::with_capacity(padded_b);
-                for probe in probe_chunk {
-                    let q = &qualifying[probe.qual_idx];
-                    step_actions.push(extract_action(&q.trans, space, probe.probe_first_t + step_i));
-                }
-                while step_actions.len() < padded_b {
-                    step_actions.push(dummy_action.clone());
-                }
+                let mut step_actions: Vec<Action> = probe_chunk
+                    .iter()
+                    .map(|p| extract_action(&qualifying[p.qual_idx].trans, space, p.probe_first_t + step_i))
+                    .collect();
+                pad_actions(&mut step_actions, padded_b, &dummy_action);
 
                 let z0 = build_per_branch_z0(model, &seeds, step_i as u64, &cfg.sample, device, dtype)?;
                 // Terminal-aligned probes only score reward/done heads; skipping RGB decode saves
@@ -846,16 +875,21 @@ pub(super) fn evaluate_dataset_batched<W: WorldModel>(
                     let t_idx = probe.probe_first_t + step_i;
                     if t_idx >= initial_end_t {
                         let q = &qualifying[probe.qual_idx];
-                        let gt_r = if probe.has_rew {
-                            q.trans.rewards.as_ref().map_or(0.0, |v| v[t_idx])
-                        } else {
-                            0.0
-                        };
-                        let gt_d = q.trans.dones.as_ref().map_or(DoneFlag::Running, |v| v[t_idx]);
                         let pred_r =
                             if probe.has_rew { rewards_opt.as_ref().map(|v| v[slot_idx]) } else { None };
                         let pred_d = dones_opt.as_ref().map(|v| v[slot_idx]);
-                        reward_acc.record(pred_r, gt_r, pred_d, gt_d, false);
+                        let mut dummy_term = false;
+                        record_dataset_rd(
+                            &mut reward_acc,
+                            &q.trans,
+                            t_idx,
+                            probe.has_rew,
+                            true,
+                            pred_r,
+                            pred_d,
+                            &mut dummy_term,
+                            None,
+                        );
                     }
                 }
             }

@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use folo_core::rng::Rng;
 use folo_core::{DType, Device, Tensor};
+use folo_data::Image;
 use folo_data::world::{Action, DoneFlag};
 use folo_nn::Module;
 use folo_world::{
@@ -57,6 +58,27 @@ impl WorldModel for SchemaFlipWorldModel {
     }
 }
 
+fn make_singles<W: WorldModel>(
+    clone_fn: impl Fn() -> W,
+    batch: usize,
+    sc: SampleConfig,
+    frames: &[Image],
+    init_a: &[Action],
+    seed: u64,
+) -> Vec<RolloutEngine<W>> {
+    (0..batch)
+        .map(|_| {
+            let mut e = RolloutEngine::new(clone_fn(), sc, seed).unwrap();
+            e.reset_frames_with_actions(frames, init_a, Some(seed)).unwrap();
+            e
+        })
+        .collect()
+}
+
+fn max_abs_diff(a: &Tensor, b: &Tensor) -> f32 {
+    a.sub(b).unwrap().abs().unwrap().to_vec::<f32>().unwrap().into_iter().fold(0.0f32, f32::max)
+}
+
 #[test]
 fn batched_parity_discrete_continuous_and_memory() {
     // 1. Discrete pixel-space stateless & recurrent memory + branch_state + reset_from_rollout_state.
@@ -69,24 +91,20 @@ fn batched_parity_discrete_continuous_and_memory() {
         randomize_zero_init_layers(&base, 101, 0.15);
         let (batch, sc, seed) =
             (4usize, SampleConfig::new(OdeSolver::Midpoint, 2).with_cfg_scale(1.5), 777u64);
-        let (frames, init_a) =
-            (vec![synth_image(16, 16, 1), synth_image(16, 16, 2)], vec![Action::Discrete(3)]);
+        let (frames, init_a) = ([synth_image(16, 16, 1), synth_image(16, 16, 2)], [Action::Discrete(3)]);
         let mut batched =
             BatchedRolloutEngine::new(clone_flow_model(&base, Device::Cpu), sc, batch, seed).unwrap();
         batched.reset_broadcast(&frames, &init_a, Some(seed)).unwrap();
-        let mut singles: Vec<_> = (0..batch)
-            .map(|_| {
-                let mut e = RolloutEngine::new(clone_flow_model(&base, Device::Cpu), sc, seed).unwrap();
-                e.reset_frames_with_actions(&frames, &init_a, Some(seed)).unwrap();
-                e
-            })
-            .collect();
-        let sched = [
-            vec![Action::Discrete(0), Action::Discrete(1), Action::Discrete(2), Action::Discrete(4)],
-            vec![Action::Discrete(4), Action::Discrete(3), Action::Discrete(1), Action::Discrete(0)],
-            vec![Action::Discrete(2), Action::Discrete(2), Action::Discrete(0), Action::Discrete(3)],
-        ];
-        for (t, acts) in sched.iter().enumerate() {
+        let mut singles =
+            make_singles(|| clone_flow_model(&base, Device::Cpu), batch, sc, &frames, &init_a, seed);
+        for (t, acts) in [
+            [Action::Discrete(0), Action::Discrete(1), Action::Discrete(2), Action::Discrete(4)],
+            [Action::Discrete(4), Action::Discrete(3), Action::Discrete(1), Action::Discrete(0)],
+            [Action::Discrete(2), Action::Discrete(2), Action::Discrete(0), Action::Discrete(3)],
+        ]
+        .iter()
+        .enumerate()
+        {
             let bs = batched.step_batch(acts).unwrap();
             let (b_rews, b_probs, b_dones, b_imgs) = (
                 bs.rewards().unwrap().unwrap(),
@@ -120,7 +138,6 @@ fn batched_parity_discrete_continuous_and_memory() {
                 );
             }
         }
-        // branch_state(2) tightness & continuation + reset_from_rollout_state parity.
         let extracted = batched.state().branch_state(2).unwrap();
         assert_tight_dense(&extracted.context, "ctx");
         assert_tight_dense(&extracted.action_history, "ah");
@@ -151,20 +168,15 @@ fn batched_parity_discrete_continuous_and_memory() {
         let fb = batched
             .step_batch(&[Action::Discrete(4), Action::Discrete(0), Action::Discrete(4), Action::Discrete(2)])
             .unwrap();
-        assert_close(
-            &fb.frames.as_ref().unwrap().narrow(0, 0, 1).unwrap(),
-            &fs.frame,
-            1e-4,
-            1e-4,
-            "reset_from b0",
-        );
-        assert_close(
-            &fb.frames.as_ref().unwrap().narrow(0, 2, 1).unwrap(),
-            &fs.frame,
-            1e-4,
-            1e-4,
-            "reset_from b2",
-        );
+        for b in [0, 2] {
+            assert_close(
+                &fb.frames.as_ref().unwrap().narrow(0, b, 1).unwrap(),
+                &fs.frame,
+                1e-4,
+                1e-4,
+                "reset_from",
+            );
+        }
     }
 
     // 2. Continuous actions with context_len in {2, 1} & clamp_output in {true, false}.
@@ -192,20 +204,14 @@ fn batched_parity_discrete_continuous_and_memory() {
         let mut batched =
             BatchedRolloutEngine::new(clone_flow_model(&base, Device::Cpu), sc, 3, 314).unwrap();
         batched.reset_broadcast(&frames, &init_a, Some(314)).unwrap();
-        let mut singles: Vec<_> = (0..3)
-            .map(|_| {
-                let mut e = RolloutEngine::new(clone_flow_model(&base, Device::Cpu), sc, 314).unwrap();
-                e.reset_frames_with_actions(&frames, &init_a, Some(314)).unwrap();
-                e
-            })
-            .collect();
+        let mut singles = make_singles(|| clone_flow_model(&base, Device::Cpu), 3, sc, &frames, &init_a, 314);
         for acts in [
-            vec![
+            [
                 Action::Continuous(vec![0.0, 0.0, 0.0]),
                 Action::Continuous(vec![1.0, -0.5, 0.25]),
                 Action::Continuous(vec![-0.75, 0.5, -1.0]),
             ],
-            vec![
+            [
                 Action::Continuous(vec![0.3, -0.2, 0.8]),
                 Action::Continuous(vec![-0.1, 0.9, -0.4]),
                 Action::Continuous(vec![0.5, 0.5, 0.5]),
@@ -238,14 +244,13 @@ fn batched_parity_discrete_continuous_and_memory() {
 #[test]
 fn batched_parity_latent_flow_and_latents_only_planning() {
     for ctx_len in [2usize, 1usize] {
-        let vae = tiny_vae(4, 4, 31);
         let flow = FlowWorldModel::new(
             tiny_cfg(32, ctx_len, 4).with_latent_channels(4).with_memory_channels(8).with_reward_done(true),
             &mut Rng::seed(32),
         )
         .unwrap();
         randomize_zero_init_layers(&flow, 303, 0.15);
-        let base = LatentFlowWorldModel::new(flow, vae).unwrap();
+        let base = LatentFlowWorldModel::new(flow, tiny_vae(4, 4, 31)).unwrap();
         let sc = SampleConfig::new(OdeSolver::Euler, 2);
         let frames = if ctx_len == 1 {
             vec![synth_image(32, 32, 9)]
@@ -259,19 +264,13 @@ fn batched_parity_latent_flow_and_latents_only_planning() {
             BatchedRolloutEngine::new(clone_latent_model(&base, Device::Cpu), sc, 3, 888).unwrap();
         b_dec.reset_broadcast(&frames, &init_a, Some(888)).unwrap();
         b_lat.reset_broadcast(&frames, &init_a, Some(888)).unwrap();
-        let mut singles: Vec<_> = (0..3)
-            .map(|_| {
-                let mut e = RolloutEngine::new(clone_latent_model(&base, Device::Cpu), sc, 888).unwrap();
-                e.reset_frames_with_actions(&frames, &init_a, Some(888)).unwrap();
-                e
-            })
-            .collect();
+        let mut singles =
+            make_singles(|| clone_latent_model(&base, Device::Cpu), 3, sc, &frames, &init_a, 888);
         for acts in [
-            vec![Action::Discrete(0), Action::Discrete(2), Action::Discrete(3)],
-            vec![Action::Discrete(3), Action::Discrete(1), Action::Discrete(0)],
+            [Action::Discrete(0), Action::Discrete(2), Action::Discrete(3)],
+            [Action::Discrete(3), Action::Discrete(1), Action::Discrete(0)],
         ] {
-            let ds = b_dec.step_batch(&acts).unwrap();
-            let ls = b_lat.step_batch_latents(&acts).unwrap();
+            let (ds, ls) = (b_dec.step_batch(&acts).unwrap(), b_lat.step_batch_latents(&acts).unwrap());
             assert!(ds.frames.is_some() && ls.frames.is_none() && ls.frame_image(0).is_err());
             assert_close(&ls.raw_latents, &ds.raw_latents, 1e-6, 1e-6, "raw");
             assert_close(&b_lat.state().context, &b_dec.state().context, 1e-6, 1e-6, "ctx");
@@ -294,10 +293,9 @@ fn batched_parity_latent_flow_and_latents_only_planning() {
                 "decode",
             );
             for b in 0..3 {
-                let ss = singles[b].step(&acts[b]).unwrap();
                 assert_close(
                     &ds.frames.as_ref().unwrap().narrow(0, b, 1).unwrap(),
-                    &ss.frame,
+                    &singles[b].step(&acts[b]).unwrap().frame,
                     1e-4,
                     1e-4,
                     "lat single",
@@ -309,11 +307,10 @@ fn batched_parity_latent_flow_and_latents_only_planning() {
 
 #[test]
 fn batched_fork_select_noise_helpers_validation_and_schema_flip() {
-    // 1. Shared vs Independent noise, fork/restore determinism, and select_branches.
     let m = FlowWorldModel::new(tiny_cfg(16, 2, 4).with_memory_channels(8), &mut Rng::seed(51)).unwrap();
     randomize_zero_init_layers(&m, 505, 0.15);
     let mut eng = BatchedRolloutEngine::new(m, SampleConfig::new(OdeSolver::Euler, 2), 4, 42).unwrap();
-    let frames = vec![synth_image(16, 16, 3), synth_image(16, 16, 4)];
+    let frames = [synth_image(16, 16, 3), synth_image(16, 16, 4)];
     eng.reset_broadcast(&frames, &[Action::Discrete(1)], Some(42)).unwrap();
     let same = vec![Action::Discrete(2); 4];
     let f0 = eng.step_batch(&same).unwrap().frames.unwrap();
@@ -327,19 +324,7 @@ fn batched_fork_select_noise_helpers_validation_and_schema_flip() {
     let oa1 = eng.step_batch(&aa).unwrap().frames.unwrap();
     eng.restore_state(fork.clone()).unwrap();
     let ob = eng.step_batch(&ab).unwrap().frames.unwrap();
-    assert!(
-        oa1.narrow(0, 0, 1)
-            .unwrap()
-            .sub(&ob.narrow(0, 0, 1).unwrap())
-            .unwrap()
-            .abs()
-            .unwrap()
-            .to_vec::<f32>()
-            .unwrap()
-            .into_iter()
-            .fold(0.0f32, f32::max)
-            > 1e-4
-    );
+    assert!(max_abs_diff(&oa1.narrow(0, 0, 1).unwrap(), &ob.narrow(0, 0, 1).unwrap()) > 1e-4);
     eng.restore_state(fork).unwrap();
     assert_close(&eng.step_batch(&aa).unwrap().frames.unwrap(), &oa1, 0.0, 0.0, "fork replay");
 
@@ -365,30 +350,22 @@ fn batched_fork_select_noise_helpers_validation_and_schema_flip() {
     eng.reset_broadcast(&frames, &[Action::Discrete(1)], Some(42)).unwrap();
     eng.set_noise_mode(BatchedNoiseMode::Independent);
     let ind = eng.step_batch(&same).unwrap().raw_latents;
-    assert!(
-        ind.narrow(0, 0, 1)
-            .unwrap()
-            .sub(&ind.narrow(0, 1, 1).unwrap())
-            .unwrap()
-            .abs()
-            .unwrap()
-            .to_vec::<f32>()
-            .unwrap()
-            .into_iter()
-            .fold(0.0f32, f32::max)
-            > 1e-3
-    );
+    assert!(max_abs_diff(&ind.narrow(0, 0, 1).unwrap(), &ind.narrow(0, 1, 1).unwrap()) > 1e-3);
 
-    // 2. Step helpers & validation errors.
-    let step = BatchedRolloutStep {
-        frames: Some(Tensor::zeros([4, 3, 4, 4])),
-        raw_latents: Tensor::zeros([4, 3, 4, 4]),
-        reward_tensor: Some(Tensor::from_slice(&[0.0f32, 1.0, -1.0, 2.0], [4, 1]).unwrap()),
-        done_logits: Some(
-            Tensor::from_slice(&[0.0f32, 0.0, 1e38, -1e38, -1e38, 1e38, 1000.0, 1001.0], [4, 2]).unwrap(),
-        ),
+    // Step helpers & validation errors.
+    let mk_step = |frames, raw_latents, reward_tensor, done_logits| BatchedRolloutStep {
+        frames,
+        raw_latents,
+        reward_tensor,
+        done_logits,
         step: 1,
     };
+    let step = mk_step(
+        Some(Tensor::zeros([4, 3, 4, 4])),
+        Tensor::zeros([4, 3, 4, 4]),
+        Some(Tensor::from_slice(&[0.0f32, 1.0, -1.0, 2.0], [4, 1]).unwrap()),
+        Some(Tensor::from_slice(&[0.0f32, 0.0, 1e38, -1e38, -1e38, 1e38, 1000.0, 1001.0], [4, 2]).unwrap()),
+    );
     let (rews, probs, dones) = (
         step.rewards().unwrap().unwrap(),
         step.done_probs().unwrap().unwrap(),
@@ -403,64 +380,54 @@ fn batched_fork_select_noise_helpers_validation_and_schema_flip() {
     assert_eq!(dones, vec![DoneFlag::Running, DoneFlag::Running, DoneFlag::Terminated, DoneFlag::Terminated]);
     assert!(step.frame_image(4).is_err());
 
-    for bad_r in [vec![0.0f32, f32::NAN], vec![0.0, f32::INFINITY], vec![0.0, 100.0]] {
+    for bad_r in [[0.0f32, f32::NAN], [0.0, f32::INFINITY], [0.0, 100.0]] {
         assert!(
-            BatchedRolloutStep {
-                frames: None,
-                raw_latents: Tensor::zeros([2, 3, 4, 4]),
-                reward_tensor: Some(Tensor::from_vec(bad_r, [2, 1]).unwrap()),
-                done_logits: None,
-                step: 1
-            }
+            mk_step(
+                None,
+                Tensor::zeros([2, 3, 4, 4]),
+                Some(Tensor::from_slice(&bad_r, [2, 1]).unwrap()),
+                None
+            )
             .rewards()
             .is_err()
         );
     }
-    for bad_d in [vec![f32::NAN, 0.0, 0.0, 1.0], vec![0.0, f32::INFINITY, 0.0, 1.0]] {
-        let s = BatchedRolloutStep {
-            frames: None,
-            raw_latents: Tensor::zeros([2, 3, 4, 4]),
-            reward_tensor: None,
-            done_logits: Some(Tensor::from_vec(bad_d, [2, 2]).unwrap()),
-            step: 1,
-        };
+    for bad_d in [[f32::NAN, 0.0, 0.0, 1.0], [0.0, f32::INFINITY, 0.0, 1.0]] {
+        let s = mk_step(
+            None,
+            Tensor::zeros([2, 3, 4, 4]),
+            None,
+            Some(Tensor::from_slice(&bad_d, [2, 2]).unwrap()),
+        );
         assert!(s.done_probs().is_err() && s.dones().is_err());
     }
     assert!(
-        BatchedRolloutStep {
-            frames: Some(Tensor::zeros([1, 3, 0, 4])),
-            raw_latents: Tensor::zeros([1, 3, 4, 4]),
-            reward_tensor: None,
-            done_logits: None,
-            step: 1
-        }
-        .frame_images()
-        .is_err()
+        mk_step(Some(Tensor::zeros([1, 3, 0, 4])), Tensor::zeros([1, 3, 4, 4]), None, None)
+            .frame_images()
+            .is_err()
     );
     let mut raw_bad = vec![0.0f32; 2 * 3 * 16];
     raw_bad[53] = f32::NAN;
-    let chk = BatchedRolloutStep {
-        frames: Some(Tensor::zeros([2, 3, 4, 4])),
-        raw_latents: Tensor::from_vec(raw_bad, [2, 3, 4, 4]).unwrap(),
-        reward_tensor: None,
-        done_logits: None,
-        step: 1,
-    };
+    let chk = mk_step(
+        Some(Tensor::zeros([2, 3, 4, 4])),
+        Tensor::from_vec(raw_bad, [2, 3, 4, 4]).unwrap(),
+        None,
+        None,
+    );
     assert!(chk.frame_image_checked(0).unwrap().is_some() && chk.frame_image_checked(1).unwrap().is_none());
 
     let m2 = FlowWorldModel::new(tiny_cfg(16, 2, 3).with_memory_channels(4), &mut Rng::seed(7)).unwrap();
-    assert!(
-        BatchedRolloutEngine::new(clone_flow_model(&m2, Device::Cpu), SampleConfig::default(), 0, 1).is_err()
-    );
-    assert!(
-        BatchedRolloutEngine::new(clone_flow_model(&m2, Device::Cpu), SampleConfig::default(), usize::MAX, 1)
-            .is_err()
-    );
+    for b in [0, usize::MAX] {
+        assert!(
+            BatchedRolloutEngine::new(clone_flow_model(&m2, Device::Cpu), SampleConfig::default(), b, 1)
+                .is_err()
+        );
+    }
     let mut e2 = BatchedRolloutEngine::new(m2, SampleConfig::new(OdeSolver::Euler, 1), 2, 1).unwrap();
-    assert!(e2.step_batch(&[Action::Discrete(0)]).is_err());
-    assert!(e2.step_batch(&[Action::Discrete(0), Action::Discrete(3)]).is_err());
     assert!(
-        e2.select_branches(&[0]).is_err()
+        e2.step_batch(&[Action::Discrete(0)]).is_err()
+            && e2.step_batch(&[Action::Discrete(0), Action::Discrete(3)]).is_err()
+            && e2.select_branches(&[0]).is_err()
             && e2.select_branches(&[0, 2]).is_err()
             && e2.state().branch_state(2).is_err()
     );
@@ -472,14 +439,14 @@ fn batched_fork_select_noise_helpers_validation_and_schema_flip() {
 
     let mut bad_s = e2.fork_state();
     bad_s.batch_size = 3;
-    assert!(e2.restore_state(bad_s).is_err());
     let mut no_m = e2.fork_state();
     no_m.memory = None;
-    assert!(e2.restore_state(no_m).is_err());
     let mut tiny_hw = e2.fork_state();
     tiny_hw.context = Tensor::zeros([2, 6, 4, 4]);
     tiny_hw.memory = Some(Tensor::zeros([2, 4, 0, 0]));
-    assert!(e2.restore_state(tiny_hw).is_err());
+    for s in [bad_s, no_m, tiny_hw] {
+        assert!(e2.restore_state(s).is_err());
+    }
 
     let mut ce = BatchedRolloutEngine::new(
         FlowWorldModel::new(
@@ -502,7 +469,7 @@ fn batched_fork_select_noise_helpers_validation_and_schema_flip() {
             .is_err()
     );
 
-    // 3. Mid-stream schema flip rejected without mutating state.
+    // Mid-stream schema flip rejected without mutating state.
     let mut sf = BatchedRolloutEngine::new(
         SchemaFlipWorldModel {
             cfg: tiny_cfg(8, 1, 2).with_reward_done(true),
