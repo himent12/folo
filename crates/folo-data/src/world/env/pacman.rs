@@ -9,8 +9,11 @@
 use crate::image::Image;
 use crate::rng::Rng;
 use crate::synthetic::raster::{Canvas, Prim};
-use crate::world::env::{EnvConfig, Environment, entity_paint, fill_canvas_rect, flat_paint, rgb_f32};
-use crate::world::types::{Action, ActionSpace, DoneFlag, EntityState, StepInfo, StepOut, event};
+use crate::world::env::{
+    EnvConfig, Environment, discrete_space, draw_hud_bar, entity, entity_paint, fill_canvas_rect, flat_paint,
+    impl_env_common, parse_4dir, rgb_f32,
+};
+use crate::world::types::{Action, ActionSpace, DoneFlag, StepInfo, StepOut, event};
 
 pub(crate) const MAZE_COLS: usize = 11;
 pub(crate) const MAZE_ROWS: usize = 11;
@@ -189,27 +192,6 @@ impl PacmanEnv {
         self.bg_cache = std::sync::Arc::new(c);
     }
 
-    fn parse_dir(&self, action: &Action) -> Option<(i32, i32)> {
-        match action {
-            Action::Discrete(1) => Some((0, -1)),
-            Action::Discrete(2) => Some((0, 1)),
-            Action::Discrete(3) => Some((-1, 0)),
-            Action::Discrete(4) => Some((1, 0)),
-            Action::Discrete(_) => None,
-            Action::Continuous(v) => {
-                let dx = v.first().copied().filter(|x| x.is_finite()).unwrap_or(0.0);
-                let dy = v.get(1).copied().filter(|x| x.is_finite()).unwrap_or(0.0);
-                if dx.abs() < 0.25 && dy.abs() < 0.25 {
-                    None
-                } else if dx.abs() >= dy.abs() {
-                    Some((if dx > 0.0 { 1 } else { -1 }, 0))
-                } else {
-                    Some((0, if dy > 0.0 { 1 } else { -1 }))
-                }
-            }
-        }
-    }
-
     fn resolve_ghost_collisions(&mut self, reward: &mut f32, events: &mut u32, done: &mut DoneFlag) {
         for g in &mut self.ghosts {
             if g.just_respawned {
@@ -294,22 +276,10 @@ impl PacmanEnv {
 }
 
 impl Environment for PacmanEnv {
-    fn name(&self) -> &'static str {
-        "pacman"
-    }
-
-    fn resolution(&self) -> [u32; 2] {
-        self.cfg.resolution
-    }
-
-    fn fps(&self) -> f32 {
-        self.cfg.fps
-    }
+    impl_env_common!("pacman");
 
     fn action_space(&self) -> ActionSpace {
-        ActionSpace::Discrete {
-            names: vec!["noop".into(), "up".into(), "down".into(), "left".into(), "right".into()],
-        }
+        discrete_space(&["noop", "up", "down", "left", "right"])
     }
 
     fn reset(&mut self, seed: u64) -> StepOut {
@@ -388,7 +358,7 @@ impl Environment for PacmanEnv {
         let (mut events, mut reward, mut done) = (event::NONE, 0.0f32, DoneFlag::Running);
 
         // Pac-Man movement with classic arcade corridor continuation.
-        let chosen = match self.parse_dir(action) {
+        let chosen = match parse_4dir(action) {
             Some(d) if self.is_open(self.pac_x + d.0, self.pac_y + d.1) => Some(d),
             Some(_) => {
                 events |= event::WALL_BOUNCE;
@@ -475,13 +445,14 @@ impl Environment for PacmanEnv {
         let (bar_y0, pad_x) = (hud_h.saturating_sub(bar_h) / 2, (w / 14).max(2));
         let max_w = w.saturating_sub(pad_x * 2);
         if max_w >= 2 {
-            fill_canvas_rect(&mut canvas, pad_x, bar_y0, pad_x + max_w, bar_y0 + bar_h, [0.13, 0.16, 0.24]);
             let cleared = self.pellets_total.saturating_sub(self.pellets_remaining);
-            let frac = (cleared as f32 / self.pellets_total.max(1) as f32).clamp(0.0, 1.0);
-            let fill_w = (max_w as f32 * frac).round() as usize;
-            if fill_w > 0 {
-                fill_canvas_rect(&mut canvas, pad_x, bar_y0, pad_x + fill_w, bar_y0 + bar_h, HUD_BAR_RGB);
-            }
+            draw_hud_bar(
+                &mut canvas,
+                [pad_x, bar_y0, max_w, bar_h],
+                cleared as f32 / self.pellets_total.max(1) as f32,
+                [0.13, 0.16, 0.24],
+                HUD_BAR_RGB,
+            );
         }
 
         let pellet_r = (cmin * 0.21).max(1.1);
@@ -551,31 +522,29 @@ impl Environment for PacmanEnv {
         let cmin = cw.min(ch);
         let mut entities = Vec::with_capacity(3 + self.pellets_remaining as usize);
         let (px, py) = self.cell_center(self.pac_x, self.pac_y);
-        entities.push(EntityState {
-            id: 0,
-            kind: "player".into(),
-            x: px,
-            y: py,
-            vx: self.pac_moved_dir.0 as f32 * cw,
-            vy: self.pac_moved_dir.1 as f32 * ch,
-            radius: (cmin * 0.43).max(1.8),
-            color_rgb: PACMAN_RGB,
-            active: self.player_alive,
-        });
+        entities.push(entity(
+            0,
+            "player",
+            [px, py],
+            [self.pac_moved_dir.0 as f32 * cw, self.pac_moved_dir.1 as f32 * ch],
+            (cmin * 0.43).max(1.8),
+            PACMAN_RGB,
+            self.player_alive,
+        ));
         for g in &self.ghosts {
             let (gx, gy) = self.cell_center(g.x, g.y);
             let fright = g.frightened && self.fright_steps > 0;
-            entities.push(EntityState {
-                id: g.id,
-                kind: if fright { "frightened_ghost".into() } else { "ghost".into() },
-                x: gx,
-                y: gy,
-                vx: g.moved_dir.0 as f32 * cw,
-                vy: g.moved_dir.1 as f32 * ch,
-                radius: (cmin * 0.42).max(1.8),
-                color_rgb: if fright { GHOST_FRIGHT_RGB } else { g.color },
-                active: true,
-            });
+            let (kind, col) =
+                if fright { ("frightened_ghost", GHOST_FRIGHT_RGB) } else { ("ghost", g.color) };
+            entities.push(entity(
+                g.id,
+                kind,
+                [gx, gy],
+                [g.moved_dir.0 as f32 * cw, g.moved_dir.1 as f32 * ch],
+                (cmin * 0.42).max(1.8),
+                col,
+                true,
+            ));
         }
         let (pellet_r, power_r) = ((cmin * 0.21).max(1.1), (cmin * 0.34).max(1.6));
         for (gy, row) in self.items.iter().enumerate() {
@@ -586,25 +555,18 @@ impl Environment for PacmanEnv {
                     CellItem::Empty => continue,
                 };
                 let (cx, cy) = self.cell_center(gx as i32, gy as i32);
-                let id = 20 + (gy * MAZE_COLS + gx) as u32;
-                entities.push(EntityState {
-                    id,
-                    kind: kind.into(),
-                    x: cx,
-                    y: cy,
-                    vx: 0.0,
-                    vy: 0.0,
+                entities.push(entity(
+                    20 + (gy * MAZE_COLS + gx) as u32,
+                    kind,
+                    [cx, cy],
+                    [0.0, 0.0],
                     radius,
                     color_rgb,
-                    active: true,
-                });
+                    true,
+                ));
             }
         }
         StepInfo { step: self.step_count, score: self.score, events: self.last_events, entities }
-    }
-
-    fn clone_box(&self) -> Box<dyn Environment> {
-        Box::new(self.clone())
     }
 }
 

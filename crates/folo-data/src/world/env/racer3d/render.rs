@@ -11,7 +11,9 @@ use crate::buffers;
 use crate::image::Image;
 use crate::synthetic::math;
 use crate::world::boxes::{FrameBox, env_entity_classes, rect_to_frame_box};
-use crate::world::env::{fill_rect_u8 as fill_rect, lerp_rgb_u8 as lerp_rgb};
+use crate::world::env::{
+    draw_flash_borders_u8, draw_hud_bar_u8, fill_rect_u8 as fill_rect, lerp_rgb_u8 as lerp_rgb, px_range,
+};
 use std::f32::consts::TAU;
 
 fn compute_clip_y(proj: &[ProjSeg; DRAW_DIST + 1], hf: f32) -> [f32; DRAW_DIST + 1] {
@@ -47,11 +49,9 @@ fn draw_car_sprite(
 ) {
     let [w, h] = dims;
     let [cx, bottom_y, car_w, car_h] = rect;
-    let x0 = ((cx - car_w * 0.5).floor() as isize).max(0) as usize;
-    let x1 = ((cx + car_w * 0.5).ceil() as isize).min(w as isize).max(0) as usize;
+    let (x0, x1) = px_range(cx - car_w * 0.5, cx + car_w * 0.5, w);
     let y_top = bottom_y - car_h;
-    let y0 = (y_top.floor() as isize).max(0) as usize;
-    let y1 = (bottom_y.min(clip_y).ceil() as isize).min(h as isize).max(0) as usize;
+    let (y0, y1) = px_range(y_top, bottom_y.min(clip_y), h);
     if x0 >= x1 || y0 >= y1 {
         return;
     }
@@ -219,10 +219,8 @@ impl Racer3dEnv {
         let sun_x = ((0.68 - self.sky_offset).rem_euclid(1.0)) * wf;
         let sun_y = hf * 0.28;
         let sun_r = (wf.min(hf) * 0.085).max(3.0);
-        let sx0 = ((sun_x - sun_r).floor() as isize).max(0) as usize;
-        let sx1 = ((sun_x + sun_r).ceil() as isize).min(w as isize).max(0) as usize;
-        let sy0 = ((sun_y - sun_r).floor() as isize).max(0) as usize;
-        let sy1 = ((sun_y + sun_r).ceil() as isize).min(horizon_y as isize).max(0) as usize;
+        let (sx0, sx1) = px_range(sun_x - sun_r, sun_x + sun_r, w);
+        let (sy0, sy1) = px_range(sun_y - sun_r, sun_y + sun_r, horizon_y);
         for py in sy0..sy1 {
             let dy = py as f32 + 0.5 - sun_y;
             for px in sx0..sx1 {
@@ -346,10 +344,8 @@ impl Racer3dEnv {
                 if self.segments[p.seg_idx].curve.abs() > 0.45 { [250, 195, 45] } else { [225, 230, 238] };
             for side in [-1.28f32, 1.28f32] {
                 let px_c = p.sx + side * p.rw;
-                let x0 = ((px_c - py_w * 0.5).floor() as isize).max(0) as usize;
-                let x1 = ((px_c + py_w * 0.5).ceil() as isize).min(w as isize).max(0) as usize;
-                let y0 = ((p.sy - py_h).floor() as isize).max(0) as usize;
-                let y1 = (p.sy.min(clip_y[n]).ceil() as isize).min(h as isize).max(0) as usize;
+                let (x0, x1) = px_range(px_c - py_w * 0.5, px_c + py_w * 0.5, w);
+                let (y0, y1) = px_range(p.sy - py_h, p.sy.min(clip_y[n]), h);
                 fill_rect(&mut data, dims, [x0, y0, x1, y1], post_col);
             }
         }
@@ -399,7 +395,6 @@ impl Racer3dEnv {
         }
 
         let (spd_x0, spd_w) = (w / 4, (w / 3).max(6));
-        fill_rect(&mut data, dims, [spd_x0, 1, spd_x0 + spd_w, hud_h], [30, 36, 48]);
         let spd_frac = (self.speed / BOOST_MAX_SPEED).clamp(0.0, 1.0);
         let spd_col = if self.boost_timer > 0 {
             BOOST_RGB
@@ -408,22 +403,23 @@ impl Racer3dEnv {
         } else {
             [70, 225, 115]
         };
-        let spd_fill = (spd_w as f32 * spd_frac).round() as usize;
-        fill_rect(&mut data, dims, [spd_x0, 1, spd_x0 + spd_fill, hud_h], spd_col);
+        draw_hud_bar_u8(&mut data, dims, [spd_x0, 1, spd_w, hud_h], spd_frac, [30, 36, 48], spd_col);
 
         let lap_x0 = spd_x0 + spd_w + pad;
         let lap_w = w.saturating_sub(lap_x0 + pad);
         if lap_w >= 4 {
-            fill_rect(&mut data, dims, [lap_x0, 1, lap_x0 + lap_w, hud_h], [30, 36, 48]);
-            let lap_fill =
-                (lap_w as f32 * (self.player_z / ROAD_SEGS as f32).clamp(0.0, 1.0)).round() as usize;
-            fill_rect(&mut data, dims, [lap_x0, 1, lap_x0 + lap_fill, hud_h], [230, 236, 245]);
+            draw_hud_bar_u8(
+                &mut data,
+                dims,
+                [lap_x0, 1, lap_w, hud_h],
+                self.player_z / ROAD_SEGS as f32,
+                [30, 36, 48],
+                [230, 236, 245],
+            );
         }
 
         if self.hit_flash > 0 {
-            let b = (w.min(h) / 24).max(1);
-            fill_rect(&mut data, dims, [0, hud_h + 2, b, h], [235, 50, 50]);
-            fill_rect(&mut data, dims, [w.saturating_sub(b), hud_h + 2, w, h], [235, 50, 50]);
+            draw_flash_borders_u8(&mut data, dims, hud_h, [235, 50, 50]);
         }
 
         Image { width: w as u32, height: h as u32, data }
@@ -513,8 +509,7 @@ impl Racer3dEnv {
                     let road_r = cx + rw;
                     let pad_l = (cx + (bp.lane_x - 0.24) * rw).max(road_l);
                     let pad_r = (cx + (bp.lane_x + 0.24) * rw).min(road_r);
-                    let x_lo = (pad_l.floor() as isize).max(0) as usize;
-                    let x_hi = (pad_r.ceil() as isize).min(w as isize).max(0) as usize;
+                    let (x_lo, x_hi) = px_range(pad_l, pad_r, w);
                     for x in x_lo..x_hi {
                         let fx = x as f32 + 0.5;
                         if fx >= road_l && fx <= road_r && ((fx - cx) / rw - bp.lane_x).abs() < 0.24 {

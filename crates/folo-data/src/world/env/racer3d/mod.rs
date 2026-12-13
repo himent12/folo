@@ -14,8 +14,10 @@ use crate::image::Image;
 use crate::rng::Rng;
 use crate::synthetic::math;
 use crate::world::boxes::FrameBox;
-use crate::world::env::{EnvConfig, Environment};
-use crate::world::types::{Action, ActionSpace, DoneFlag, EntityState, StepInfo, StepOut, event};
+use crate::world::env::{
+    EnvConfig, Environment, clamp_axis, continuous_space, discrete_space, entity, impl_env_common,
+};
+use crate::world::types::{Action, ActionSpace, DoneFlag, StepInfo, StepOut, event};
 use std::f32::consts::TAU;
 
 pub(super) const ROAD_SEGS: usize = 180;
@@ -184,11 +186,7 @@ impl Racer3dEnv {
 
     fn parse_action(&self, action: &Action) -> (f32, f32) {
         match action {
-            Action::Continuous(v) => {
-                let steer = v.first().copied().filter(|x| x.is_finite()).unwrap_or(0.0).clamp(-1.0, 1.0);
-                let throttle = v.get(1).copied().filter(|x| x.is_finite()).unwrap_or(0.0).clamp(-1.0, 1.0);
-                (steer, throttle)
-            }
+            Action::Continuous(v) => (clamp_axis(v, 0), clamp_axis(v, 1)),
             Action::Discrete(a) => match a {
                 1 => (0.0, 1.0),   // accel
                 2 => (0.0, -0.8),  // brake
@@ -201,30 +199,13 @@ impl Racer3dEnv {
 }
 
 impl Environment for Racer3dEnv {
-    fn name(&self) -> &'static str {
-        "racer3d"
-    }
-
-    fn resolution(&self) -> [u32; 2] {
-        self.cfg.resolution
-    }
-
-    fn fps(&self) -> f32 {
-        self.cfg.fps
-    }
+    impl_env_common!("racer3d");
 
     fn action_space(&self) -> ActionSpace {
         if self.continuous {
-            ActionSpace::Continuous {
-                dim: 2,
-                names: vec!["steer".into(), "throttle".into()],
-                low: vec![-1.0, -1.0],
-                high: vec![1.0, 1.0],
-            }
+            continuous_space(&["steer", "throttle"], &[-1.0, -1.0], &[1.0, 1.0])
         } else {
-            ActionSpace::Discrete {
-                names: vec!["coast".into(), "accel".into(), "brake".into(), "left".into(), "right".into()],
-            }
+            discrete_space(&["coast", "accel", "brake", "left", "right"])
         }
     }
 
@@ -465,83 +446,55 @@ impl Environment for Racer3dEnv {
     }
 
     fn state_info(&self) -> StepInfo {
-        let w = self.cfg.resolution[0] as f32;
-        let h = self.cfg.resolution[1] as f32;
+        let (w, h) = (self.cfg.resolution[0] as f32, self.cfg.resolution[1] as f32);
         let proj = self.project_road();
         let mut entities = Vec::with_capacity(2 + self.rivals.len() + self.boost_pads.len());
 
-        // Player chase car with true screen-space displacement velocity.
         let player_sx = self.player_screen_x();
-        entities.push(EntityState {
-            id: 0,
-            kind: "player".into(),
-            x: player_sx,
-            y: h * 0.86,
-            vx: player_sx - self.prev_player_sx,
-            vy: 0.0,
-            radius: (w * 0.11).max(3.0),
-            color_rgb: PLAYER_RGB,
-            active: self.hp > 0,
-        });
+        entities.push(entity(
+            0,
+            "player",
+            [player_sx, h * 0.86],
+            [player_sx - self.prev_player_sx, 0.0],
+            (w * 0.11).max(3.0),
+            PLAYER_RGB,
+            self.hp > 0,
+        ));
 
-        // Lookahead road centerline checkpoint (7 segments ahead) with true screen-space velocity.
         let look = proj[7.min(DRAW_DIST)];
         let (cp_x, cp_y) = (look.sx.clamp(0.0, w), look.sy.clamp(0.0, h));
         let (cp_vx, cp_vy) = self.prev_cp_screen.map_or((0.0, 0.0), |(px, py)| (cp_x - px, cp_y - py));
-        entities.push(EntityState {
-            id: 1,
-            kind: "checkpoint".into(),
-            x: cp_x,
-            y: cp_y,
-            vx: cp_vx,
-            vy: cp_vy,
-            radius: (look.rw * 0.35).clamp(2.0, w * 0.5),
-            color_rgb: CHECKPOINT_RGB,
-            active: true,
-        });
+        entities.push(entity(
+            1,
+            "checkpoint",
+            [cp_x, cp_y],
+            [cp_vx, cp_vy],
+            (look.rw * 0.35).clamp(2.0, w * 0.5),
+            CHECKPOINT_RGB,
+            true,
+        ));
 
+        let mut push_road = |id, kind, z, lane_x, prev: Option<(f32, f32)>, r_mul: f32, col| {
+            if let Some((sx, sy, rw, _, _)) = self.project_on_road(&proj, z, lane_x) {
+                let (cx, cy) = (sx.clamp(0.0, w), sy.clamp(0.0, h));
+                let (vx, vy) = prev.map_or((0.0, 0.0), |(px, py)| (cx - px, cy - py));
+                entities.push(entity(
+                    id,
+                    kind,
+                    [cx, cy],
+                    [vx, vy],
+                    (rw * r_mul).clamp(1.5, w * 0.35),
+                    col,
+                    true,
+                ));
+            }
+        };
         for rv in &self.rivals {
-            if let Some((sx, sy, rw, _, _)) = self.project_on_road(&proj, rv.z, rv.lane_x) {
-                let (cx, cy) = (sx.clamp(0.0, w), sy.clamp(0.0, h));
-                let (vx, vy) = rv.prev_screen.map_or((0.0, 0.0), |(px, py)| (cx - px, cy - py));
-                entities.push(EntityState {
-                    id: rv.id,
-                    kind: "rival".into(),
-                    x: cx,
-                    y: cy,
-                    vx,
-                    vy,
-                    radius: (rw * 0.17).clamp(1.5, w * 0.35),
-                    color_rgb: rv.color,
-                    active: true,
-                });
-            }
+            push_road(rv.id, "rival", rv.z, rv.lane_x, rv.prev_screen, 0.17, rv.color);
         }
-
-        for bp in &self.boost_pads {
-            if bp.cooldown == 0
-                && let Some((sx, sy, rw, _, _)) = self.project_on_road(&proj, bp.seg as f32, bp.lane_x)
-            {
-                let (cx, cy) = (sx.clamp(0.0, w), sy.clamp(0.0, h));
-                let (vx, vy) = bp.prev_screen.map_or((0.0, 0.0), |(px, py)| (cx - px, cy - py));
-                entities.push(EntityState {
-                    id: bp.id,
-                    kind: "boost".into(),
-                    x: cx,
-                    y: cy,
-                    vx,
-                    vy,
-                    radius: (rw * 0.22).clamp(1.5, w * 0.35),
-                    color_rgb: BOOST_RGB,
-                    active: true,
-                });
-            }
+        for bp in self.boost_pads.iter().filter(|bp| bp.cooldown == 0) {
+            push_road(bp.id, "boost", bp.seg as f32, bp.lane_x, bp.prev_screen, 0.22, BOOST_RGB);
         }
-
         StepInfo { step: self.step_count, score: self.score, events: self.last_events, entities }
-    }
-
-    fn clone_box(&self) -> Box<dyn Environment> {
-        Box::new(self.clone())
     }
 }

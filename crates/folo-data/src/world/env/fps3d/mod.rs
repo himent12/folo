@@ -14,8 +14,8 @@ use crate::image::Image;
 use crate::rng::Rng;
 use crate::synthetic::math;
 use crate::world::boxes::FrameBox;
-use crate::world::env::{EnvConfig, Environment};
-use crate::world::types::{Action, ActionSpace, DoneFlag, EntityState, StepInfo, StepOut, event};
+use crate::world::env::{EnvConfig, Environment, continuous_space, discrete_space, entity, impl_env_common};
+use crate::world::types::{Action, ActionSpace, DoneFlag, StepInfo, StepOut, event};
 use std::f32::consts::TAU;
 
 /// Map grid width in cells.
@@ -344,39 +344,22 @@ impl Fps3dEnv {
 }
 
 impl Environment for Fps3dEnv {
-    fn name(&self) -> &'static str {
-        "fps3d"
-    }
-
-    fn resolution(&self) -> [u32; 2] {
-        self.cfg.resolution
-    }
-
-    fn fps(&self) -> f32 {
-        self.cfg.fps
-    }
+    impl_env_common!("fps3d");
 
     fn action_space(&self) -> ActionSpace {
         if self.continuous {
-            ActionSpace::Continuous {
-                dim: 4,
-                names: vec!["forward".into(), "strafe".into(), "turn".into(), "fire".into()],
-                low: vec![-1.0, -1.0, -1.0, -1.0],
-                high: vec![1.0, 1.0, 1.0, 1.0],
-            }
+            continuous_space(&["forward", "strafe", "turn", "fire"], &[-1.0; 4], &[1.0; 4])
         } else {
-            ActionSpace::Discrete {
-                names: vec![
-                    "noop".into(),
-                    "forward".into(),
-                    "back".into(),
-                    "turn_left".into(),
-                    "turn_right".into(),
-                    "strafe_left".into(),
-                    "strafe_right".into(),
-                    "fire".into(),
-                ],
-            }
+            discrete_space(&[
+                "noop",
+                "forward",
+                "back",
+                "turn_left",
+                "turn_right",
+                "strafe_left",
+                "strafe_right",
+                "fire",
+            ])
         }
     }
 
@@ -644,66 +627,47 @@ impl Environment for Fps3dEnv {
     }
 
     fn state_info(&self) -> StepInfo {
-        let scale = self.cfg.resolution[0].min(self.cfg.resolution[1]) as f32 / MAP_W as f32;
+        let s = self.cfg.resolution[0].min(self.cfg.resolution[1]) as f32 / MAP_W as f32;
         let (sin_y, cos_y) = math::sin_cos(self.yaw);
         let (aim_x, aim_y) = (self.px + cos_y * 0.5, self.py + sin_y * 0.5);
         let mut entities =
             Vec::with_capacity(2 + self.enemies.len() + self.projectiles.len() + self.pickups.len());
-        let mk = |id, kind: &str, x, y, vx, vy, r, color_rgb, active| EntityState {
-            id,
-            kind: kind.into(),
-            x,
-            y,
-            vx,
-            vy,
-            radius: r,
-            color_rgb,
-            active,
-        };
-        entities.push(mk(
+        entities.push(entity(
             0,
             "player",
-            self.px * scale,
-            self.py * scale,
-            self.pvx * scale,
-            self.pvy * scale,
-            PLAYER_RADIUS * scale,
+            [self.px * s, self.py * s],
+            [self.pvx * s, self.pvy * s],
+            PLAYER_RADIUS * s,
             PLAYER_RGB,
             self.hp > 0,
         ));
-        entities.push(mk(
+        entities.push(entity(
             1,
             "aim",
-            aim_x * scale,
-            aim_y * scale,
-            (aim_x - self.prev_aim_x) * scale,
-            (aim_y - self.prev_aim_y) * scale,
+            [aim_x * s, aim_y * s],
+            [(aim_x - self.prev_aim_x) * s, (aim_y - self.prev_aim_y) * s],
             1.0,
             PLAYER_RGB,
             self.hp > 0,
         ));
         for e in &self.enemies {
-            entities.push(mk(
+            entities.push(entity(
                 e.id,
                 "enemy",
-                e.x * scale,
-                e.y * scale,
-                e.vx * scale,
-                e.vy * scale,
-                ENEMY_RADIUS * scale,
+                [e.x * s, e.y * s],
+                [e.vx * s, e.vy * s],
+                ENEMY_RADIUS * s,
                 ENEMY_RGB,
                 e.hp > 0,
             ));
         }
         for pr in &self.projectiles {
-            entities.push(mk(
+            entities.push(entity(
                 pr.id,
                 "enemy_projectile",
-                pr.x * scale,
-                pr.y * scale,
-                pr.vx * scale,
-                pr.vy * scale,
-                PROJ_RADIUS * scale,
+                [pr.x * s, pr.y * s],
+                [pr.vx * s, pr.vy * s],
+                PROJ_RADIUS * s,
                 PROJ_RGB,
                 true,
             ));
@@ -714,22 +678,16 @@ impl Environment for Fps3dEnv {
             } else {
                 ("ammo_pickup", AMMO_RGB)
             };
-            entities.push(mk(
+            entities.push(entity(
                 pk.id,
                 kind,
-                pk.x * scale,
-                pk.y * scale,
-                0.0,
-                0.0,
-                PICKUP_RADIUS * scale,
+                [pk.x * s, pk.y * s],
+                [0.0, 0.0],
+                PICKUP_RADIUS * s,
                 col,
                 pk.active,
             ));
         }
         StepInfo { step: self.step_count, score: self.score, events: self.last_events, entities }
-    }
-
-    fn clone_box(&self) -> Box<dyn Environment> {
-        Box::new(self.clone())
     }
 }

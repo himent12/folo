@@ -5,8 +5,9 @@ mod common;
 use common::*;
 use folo_data::synthetic::{SyntheticConfig, SyntheticDataset};
 use folo_data::{
-    AugmentConfig, BBox, Batch, CacheMode, DataError, DataLoader, Dataset, InMemoryDataset, LoaderConfig,
-    Result, Sample, Split, multi_scale_bounds, multi_scale_imgsz,
+    AugmentConfig, BBox, Batch, CacheMode, DataError, DataLoader, Dataset, Image, InMemoryDataset,
+    LoaderConfig, PAD_VALUE, Result, Rng, Sample, Split, TrainTransform, multi_scale_bounds,
+    multi_scale_imgsz, ram_cache_bytes_rect,
 };
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -565,4 +566,205 @@ fn multi_scale_loader_determinism_boxes_pooling_and_ram_cache() {
     let fixed_a = DataLoader::new(ds.clone(), cfg(2)).unwrap();
     let fixed_b = DataLoader::new(ds, LoaderConfig { multi_scale: 0.0, ..cfg(2) }).unwrap();
     assert_eq!(collect(&fixed_a, 0), collect(&fixed_b, 0));
+}
+
+#[test]
+fn rect_loader_geometry_augments_determinism_cache_and_validation() {
+    let specs: [(u64, u32, u32, usize); 6] = [
+        (10, 1280, 720, 4),
+        (11, 640, 640, 3),
+        (12, 400, 800, 3),
+        (13, 1280, 400, 3),
+        (14, 100, 50, 2),
+        (15, 333, 211, 3),
+    ];
+    let ds: Arc<dyn Dataset> = Arc::new(InMemoryDataset {
+        samples: specs.into_iter().map(|(s, w, h, n)| random_rect_sample(s, w, h, n)).collect(),
+        classes: ["a", "b", "c", "d"].map(String::from).into(),
+        split: Split::Train,
+    });
+
+    // 1. Exact 512x288 validation geometry + unmap_xyxy across aspect ratios + PAD_VALUE bars.
+    let mut vcfg = LoaderConfig::val(6, 512);
+    vcfg.workers = 2;
+    let vloader = DataLoader::new_rect(ds.clone(), vcfg, [512, 288]).unwrap();
+    assert_eq!((vloader.output_size(), vloader.config().imgsz), ([512, 288], 512));
+    let vb = vloader.epoch(0).next().unwrap().unwrap();
+    assert_eq!(
+        (vb.shape, vb.meta[0].pad, vb.meta[1].pad, vb.meta[3].pad),
+        ([6, 3, 288, 512], [0.0, 0.0], [112.0, 0.0], [0.0, 64.0])
+    );
+    assert!((vb.meta[0].ratio[0] - 0.4).abs() < 1e-6 && (vb.meta[1].ratio[0] - 0.45).abs() < 1e-6);
+    for (k, m) in vb.meta.iter().enumerate() {
+        let src = ds.get(k).unwrap();
+        let rows: Vec<_> = vb.targets.iter().filter(|t| t[0] as usize == k).collect();
+        assert_eq!(rows.len(), src.boxes.len());
+        for (t, sb) in rows.iter().zip(&src.boxes) {
+            let back = m.unmap_xyxy(BBox::new(t[1] as u32, t[2], t[3], t[4], t[5]).pixel_xyxy(512, 288));
+            assert!(
+                back.iter()
+                    .zip(sb.pixel_xyxy(src.image.width, src.image.height))
+                    .all(|(a, w)| (a - w).abs() < 1e-3)
+            );
+        }
+    }
+    let bar_ds: Arc<dyn Dataset> = Arc::new(InMemoryDataset {
+        samples: vec![Sample {
+            image: Image::new(640, 640, [20, 200, 40]),
+            boxes: vec![BBox::new(0, 0.5, 0.5, 0.25, 0.25)],
+        }],
+        classes: vec!["obj".into()],
+        split: Split::Val,
+    });
+    let mut bcfg = LoaderConfig::val(1, 512);
+    bcfg.u8_images = true;
+    bcfg.workers = 0;
+    let bb = DataLoader::new_rect(bar_ds, bcfg, [512, 288]).unwrap().epoch(0).next().unwrap().unwrap();
+    let plane = 288 * 512;
+    assert_eq!([bb.images_u8[0], bb.images_u8[plane], bb.images_u8[2 * plane]], [PAD_VALUE; 3]);
+    let mid = 144 * 512 + 256;
+    assert_eq!([bb.images_u8[mid], bb.images_u8[plane + mid], bb.images_u8[2 * plane + mid]], [20, 200, 40]);
+
+    // 2. Rectangular training augmentations (landscape + portrait) keep boxes on pixels.
+    let perm =
+        |c: AugmentConfig| AugmentConfig { min_box_px: 0.0, min_area_ratio: 0.0, max_aspect: 1e9, ..c };
+    for size in [[256u32, 144u32], [144, 256]] {
+        let val =
+            TrainTransform::val(size[0]).apply_dataset_rect(size, ds.as_ref(), 1, &mut Rng::new(0)).unwrap();
+        let none = TrainTransform::train(size[0], AugmentConfig::none(), 0, 0)
+            .apply_dataset_rect(size, ds.as_ref(), 1, &mut Rng::new(0))
+            .unwrap();
+        assert_eq!(
+            ([val.sample.image.width, val.sample.image.height], &val.sample, val.letterbox),
+            (size, &none.sample, none.letterbox)
+        );
+        for flip in [
+            AugmentConfig { fliplr: 1.0, ..AugmentConfig::none() },
+            AugmentConfig { flipud: 1.0, ..AugmentConfig::none() },
+            AugmentConfig { fliplr: 1.0, flipud: 1.0, ..AugmentConfig::none() },
+        ] {
+            let tf = TrainTransform::train(size[0], flip, 0, 0);
+            for i in 0..ds.len() {
+                assert_consistent(
+                    &tf.apply_dataset_rect(size, ds.as_ref(), i, &mut Rng::new(i as u64 + 7)).unwrap().sample,
+                    1.5,
+                    0.9,
+                    "flip",
+                );
+            }
+        }
+        let tf = TrainTransform::train(
+            size[0],
+            perm(AugmentConfig {
+                mosaic: 1.0,
+                copy_paste: 0.5,
+                mixup: 0.0,
+                hsv: [0.0; 3],
+                fliplr: 0.5,
+                flipud: 0.5,
+                scale: 0.4,
+                translate: 0.15,
+                degrees: 10.0,
+                shear: 3.0,
+                erasing_prob: 0.0,
+                ..AugmentConfig::default()
+            }),
+            0,
+            0,
+        );
+        for seed in 0..6u64 {
+            assert_consistent(
+                &tf.apply_dataset_rect(size, ds.as_ref(), (seed as usize) % ds.len(), &mut Rng::new(seed))
+                    .unwrap()
+                    .sample,
+                2.0,
+                0.35,
+                "full",
+            );
+        }
+    }
+
+    // 3. Worker determinism, RAM cache parity, u8 parity, square delegation & config validation.
+    let size = [160u32, 96u32];
+    let full_aug = AugmentConfig {
+        mosaic: 0.8,
+        mixup: 0.4,
+        copy_paste: 0.4,
+        blur_prob: 0.3,
+        gray_prob: 0.3,
+        erasing_prob: 0.5,
+        hsv: [0.015, 0.7, 0.4],
+        fliplr: 0.5,
+        flipud: 0.5,
+        scale: 0.4,
+        translate: 0.1,
+        degrees: 8.0,
+        shear: 2.0,
+        ..AugmentConfig::default()
+    };
+    let mk = |workers, u8_images, cache| LoaderConfig {
+        batch_size: 3,
+        imgsz: 640,
+        workers,
+        shuffle: true,
+        seed: 77,
+        augment: Some(full_aug),
+        epochs: 10,
+        u8_images,
+        cache,
+        ..LoaderConfig::default()
+    };
+    let ref_f32 = collect(&DataLoader::new_rect(ds.clone(), mk(0, false, CacheMode::None), size).unwrap(), 0);
+    assert_eq!(ref_f32[0].shape, [3, 3, 96, 160]);
+    for w in [1, 2, 4] {
+        assert_eq!(
+            collect(&DataLoader::new_rect(ds.clone(), mk(w, false, CacheMode::None), size).unwrap(), 0),
+            ref_f32
+        );
+    }
+    let ram = DataLoader::new_rect(ds.clone(), mk(2, false, CacheMode::Ram), size).unwrap();
+    assert_eq!(collect(&ram, 0), ref_f32);
+    assert_eq!(
+        collect(&ram, 1),
+        collect(&DataLoader::new_rect(ds.clone(), mk(0, false, CacheMode::None), size).unwrap(), 1)
+    );
+    assert!(ram_cache_bytes_rect(ds.as_ref(), size) < folo_data::ram_cache_bytes(ds.as_ref(), size[0]));
+    let ref_u8 = collect(&DataLoader::new_rect(ds.clone(), mk(0, true, CacheMode::None), size).unwrap(), 0);
+    assert_eq!(
+        collect(&DataLoader::new_rect(ds.clone(), mk(3, true, CacheMode::Ram), size).unwrap(), 0),
+        ref_u8
+    );
+    for (bf, bu) in ref_f32.iter().zip(&ref_u8) {
+        assert!(
+            bf.images.iter().zip(&bu.images_u8).all(|(&f, &u)| f.to_bits() == (u as f32 / 255.0).to_bits())
+        );
+    }
+
+    let sq_cfg = LoaderConfig {
+        batch_size: 2,
+        imgsz: 64,
+        workers: 2,
+        seed: 9,
+        multi_scale: 0.25,
+        ..LoaderConfig::default()
+    };
+    assert_eq!(
+        collect(&DataLoader::new_rect(ds.clone(), sq_cfg.clone(), [64, 64]).unwrap(), 0),
+        collect(&DataLoader::new(ds.clone(), sq_cfg.clone()).unwrap(), 0)
+    );
+    assert!(DataLoader::new_rect(ds.clone(), sq_cfg, [128, 64]).is_err());
+    assert!(DataLoader::new_rect(ds.clone(), LoaderConfig::val(2, 64), [64, 4]).is_err());
+    assert!(DataLoader::new_rect(ds.clone(), LoaderConfig::val(2, 64), [4, 64]).is_err());
+    assert!(
+        DataLoader::new_rect(
+            ds.clone(),
+            LoaderConfig { multi_scale: f32::NAN, ..LoaderConfig::val(2, 64) },
+            [128, 64]
+        )
+        .is_err()
+    );
+    for s in [[0, 8], [8, 0], [0, 0]] {
+        assert_eq!(ram_cache_bytes_rect(ds.as_ref(), s), u64::MAX);
+    }
+    assert!(DataLoader::new_rect(ds, LoaderConfig::val(1, 64), [u32::MAX, 8]).is_err());
 }

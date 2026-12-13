@@ -13,8 +13,10 @@ mod render;
 use crate::image::Image;
 use crate::rng::Rng;
 use crate::world::boxes::FrameBox;
-use crate::world::env::{EnvConfig, Environment};
-use crate::world::types::{Action, ActionSpace, DoneFlag, EntityState, StepInfo, StepOut, event};
+use crate::world::env::{
+    EnvConfig, Environment, clamp_axis, continuous_space, discrete_space, entity, impl_env_common,
+};
+use crate::world::types::{Action, ActionSpace, DoneFlag, StepInfo, StepOut, event};
 
 pub(super) const TRENCH_HALF_W: f32 = 4.6;
 pub(super) const TRENCH_H: f32 = 5.8;
@@ -211,48 +213,23 @@ impl Flight3dEnv {
             Action::Discrete(4) => (0.0, -1.0, false), // down
             Action::Discrete(5) => (0.0, 0.0, true),   // fire
             Action::Discrete(_) => (0.0, 0.0, false),  // noop
-            Action::Continuous(v) => {
-                let sx = v.first().copied().filter(|x| x.is_finite()).unwrap_or(0.0).clamp(-1.0, 1.0);
-                let sy = v.get(1).copied().filter(|x| x.is_finite()).unwrap_or(0.0).clamp(-1.0, 1.0);
-                let fire = v.get(2).copied().filter(|x| x.is_finite()).unwrap_or(0.0) > 0.25;
-                (sx, sy, fire)
-            }
+            Action::Continuous(v) => (
+                clamp_axis(v, 0),
+                clamp_axis(v, 1),
+                v.get(2).copied().filter(|x| x.is_finite()).unwrap_or(0.0) > 0.25,
+            ),
         }
     }
 }
 
 impl Environment for Flight3dEnv {
-    fn name(&self) -> &'static str {
-        "flight3d"
-    }
-
-    fn resolution(&self) -> [u32; 2] {
-        self.cfg.resolution
-    }
-
-    fn fps(&self) -> f32 {
-        self.cfg.fps
-    }
+    impl_env_common!("flight3d");
 
     fn action_space(&self) -> ActionSpace {
         if self.continuous {
-            ActionSpace::Continuous {
-                dim: 3,
-                names: vec!["yaw".into(), "pitch".into(), "fire".into()],
-                low: vec![-1.0, -1.0, -1.0],
-                high: vec![1.0, 1.0, 1.0],
-            }
+            continuous_space(&["yaw", "pitch", "fire"], &[-1.0; 3], &[1.0; 3])
         } else {
-            ActionSpace::Discrete {
-                names: vec![
-                    "noop".into(),
-                    "left".into(),
-                    "right".into(),
-                    "up".into(),
-                    "down".into(),
-                    "fire".into(),
-                ],
-            }
+            discrete_space(&["noop", "left", "right", "up", "down", "fire"])
         }
     }
 
@@ -506,86 +483,56 @@ impl Environment for Flight3dEnv {
     }
 
     fn state_info(&self) -> StepInfo {
-        let w = self.cfg.resolution[0] as f32;
-        let h = self.cfg.resolution[1] as f32;
-        let focal = self.focal();
+        let (w, h, focal) = (self.cfg.resolution[0] as f32, self.cfg.resolution[1] as f32, self.focal());
         let mut entities = Vec::with_capacity(1 + self.rings.len() + self.hazards.len() + self.bolts.len());
-
-        entities.push(EntityState {
-            id: 0,
-            kind: "player".into(),
-            x: w * 0.5,
-            y: h * 0.5,
-            vx: 0.0,
-            vy: 0.0,
-            radius: (w.min(h) * 0.045).max(2.0),
-            color_rgb: PLAYER_RGB,
-            active: self.shields > 0,
-        });
-
+        entities.push(entity(
+            0,
+            "player",
+            [w * 0.5, h * 0.5],
+            [0.0, 0.0],
+            (w.min(h) * 0.045).max(2.0),
+            PLAYER_RGB,
+            self.shields > 0,
+        ));
+        let mut push_proj =
+            |id, kind, pos: [f32; 3], prev: Option<(f32, f32)>, r_scale: f32, max_r: f32, col, active| {
+                if let Some((sx, sy, dz)) = self.project(pos[0], pos[1], pos[2]) {
+                    let (cx, cy) = (sx.clamp(0.0, w), sy.clamp(0.0, h));
+                    let (vx, vy) = prev.map_or((0.0, 0.0), |(px, py)| (cx - px, cy - py));
+                    entities.push(entity(
+                        id,
+                        kind,
+                        [cx, cy],
+                        [vx, vy],
+                        (r_scale * focal / dz).clamp(1.0, max_r),
+                        col,
+                        active,
+                    ));
+                }
+            };
         for r in &self.rings {
-            if let Some((sx, sy, dz)) = self.project(r.x, r.y, r.z) {
-                let (cx, cy) = (sx.clamp(0.0, w), sy.clamp(0.0, h));
-                let (vx, vy) = r.prev_screen.map_or((0.0, 0.0), |(px, py)| (cx - px, cy - py));
-                entities.push(EntityState {
-                    id: r.id,
-                    kind: "ring".into(),
-                    x: cx,
-                    y: cy,
-                    vx,
-                    vy,
-                    radius: (r.r * focal / dz).clamp(1.0, w.max(h)),
-                    color_rgb: RING_RGB,
-                    active: !r.passed,
-                });
-            }
+            push_proj(r.id, "ring", [r.x, r.y, r.z], r.prev_screen, r.r, w.max(h), RING_RGB, !r.passed);
         }
-
         for hz in &self.hazards {
             let hy = if hz.kind == HazardKind::Pillar { hz.y * 0.5 } else { hz.y };
-            if let Some((sx, sy, dz)) = self.project(hz.x, hy, hz.z) {
-                let (cx, cy) = (sx.clamp(0.0, w), sy.clamp(0.0, h));
-                let (vx, vy) = hz.prev_screen.map_or((0.0, 0.0), |(px, py)| (cx - px, cy - py));
-                let (kind, col) = match hz.kind {
-                    HazardKind::Pillar => ("pillar", PILLAR_RGB),
-                    HazardKind::Asteroid => ("asteroid", ASTEROID_RGB),
-                };
-                entities.push(EntityState {
-                    id: hz.id,
-                    kind: kind.into(),
-                    x: cx,
-                    y: cy,
-                    vx,
-                    vy,
-                    radius: (hz.r * focal / dz).clamp(1.0, w.max(h)),
-                    color_rgb: col,
-                    active: hz.active && !hz.passed,
-                });
-            }
+            let (kind, col) = match hz.kind {
+                HazardKind::Pillar => ("pillar", PILLAR_RGB),
+                HazardKind::Asteroid => ("asteroid", ASTEROID_RGB),
+            };
+            push_proj(
+                hz.id,
+                kind,
+                [hz.x, hy, hz.z],
+                hz.prev_screen,
+                hz.r,
+                w.max(h),
+                col,
+                hz.active && !hz.passed,
+            );
         }
-
         for b in &self.bolts {
-            if let Some((sx, sy, dz)) = self.project(b.x, b.y, b.z) {
-                let (cx, cy) = (sx.clamp(0.0, w), sy.clamp(0.0, h));
-                let (vx, vy) = b.prev_screen.map_or((0.0, 0.0), |(px, py)| (cx - px, cy - py));
-                entities.push(EntityState {
-                    id: b.id,
-                    kind: "bolt".into(),
-                    x: cx,
-                    y: cy,
-                    vx,
-                    vy,
-                    radius: (0.18 * focal / dz).clamp(1.0, 6.0),
-                    color_rgb: BOLT_RGB,
-                    active: true,
-                });
-            }
+            push_proj(b.id, "bolt", [b.x, b.y, b.z], b.prev_screen, 0.18, 6.0, BOLT_RGB, true);
         }
-
         StepInfo { step: self.step_count, score: self.score, events: self.last_events, entities }
-    }
-
-    fn clone_box(&self) -> Box<dyn Environment> {
-        Box::new(self.clone())
     }
 }

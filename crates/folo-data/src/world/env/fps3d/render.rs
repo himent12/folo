@@ -10,7 +10,9 @@ use crate::buffers;
 use crate::image::Image;
 use crate::synthetic::math;
 use crate::world::boxes::{FrameBox, env_entity_classes, rect_to_frame_box};
-use crate::world::env::{fill_rect_u8 as fill_rect, lerp_rgb_u8 as lerp_rgb};
+use crate::world::env::{
+    draw_flash_borders_u8, draw_hud_bar_u8, fill_rect_u8 as fill_rect, lerp_rgb_u8 as lerp_rgb, px_range,
+};
 
 struct Camera {
     w: usize,
@@ -171,10 +173,8 @@ impl Fps3dEnv {
             };
             let (sp_h, sp_w) = ((cam.h as f32 / ty * sh).max(2.0), (cam.h as f32 / ty * sw).max(2.0));
             let cy_s = cam.horizon as f32 + (cam.h as f32 / ty) * vs;
-            let y0 = ((cy_s - sp_h * 0.5).floor() as isize).max(0) as usize;
-            let y1 = ((cy_s + sp_h * 0.5).ceil() as isize).min(cam.h as isize).max(0) as usize;
-            let x0 = ((screen_x - sp_w * 0.5).floor() as isize).max(0) as usize;
-            let x1 = ((screen_x + sp_w * 0.5).ceil() as isize).min(cam.w as isize).max(0) as usize;
+            let (y0, y1) = px_range(cy_s - sp_h * 0.5, cy_s + sp_h * 0.5, cam.h);
+            let (x0, x1) = px_range(screen_x - sp_w * 0.5, screen_x + sp_w * 0.5, cam.w);
             if x0 >= x1 || y0 >= y1 {
                 continue;
             }
@@ -227,8 +227,7 @@ impl Fps3dEnv {
             *z_slot = dist;
             let line_h = (h as f32 / dist).max(1.0);
             let y_top = horizon as f32 - line_h * 0.5;
-            let y0 = (y_top.floor() as isize).max(0) as usize;
-            let y1 = ((horizon as f32 + line_h * 0.5).ceil() as isize).min(h as isize).max(0) as usize;
+            let (y0, y1) = px_range(y_top, horizon as f32 + line_h * 0.5, h);
             let base_col = match wall {
                 2 => [178, 94, 58],
                 3 => [54, 148, 134],
@@ -311,17 +310,18 @@ impl Fps3dEnv {
         } else {
             [240, 60, 60]
         };
-        fill_rect(&mut data, dims, [pad, 1, pad + bar_w, hud_h], [36, 42, 54]);
-        fill_rect(&mut data, dims, [pad, 1, pad + (bar_w as f32 * hp_frac).round() as usize, hud_h], hp_col);
+        draw_hud_bar_u8(&mut data, dims, [pad, 1, bar_w, hud_h], hp_frac, [36, 42, 54], hp_col);
         let ammo_x0 = w.saturating_sub(pad + bar_w);
-        let ammo_fill =
-            (bar_w as f32 * (self.ammo as f32 / MAX_AMMO as f32).clamp(0.0, 1.0)).round() as usize;
-        fill_rect(&mut data, dims, [ammo_x0, 1, ammo_x0 + bar_w, hud_h], [36, 42, 54]);
-        fill_rect(&mut data, dims, [ammo_x0, 1, ammo_x0 + ammo_fill, hud_h], AMMO_RGB);
+        draw_hud_bar_u8(
+            &mut data,
+            dims,
+            [ammo_x0, 1, bar_w, hud_h],
+            self.ammo as f32 / MAX_AMMO as f32,
+            [36, 42, 54],
+            AMMO_RGB,
+        );
         if self.damage_flash > 0 {
-            let b = (w.min(h) / 24).max(1);
-            fill_rect(&mut data, dims, [0, hud_h + 2, b, h], [215, 45, 45]);
-            fill_rect(&mut data, dims, [w.saturating_sub(b), hud_h + 2, w, h], [215, 45, 45]);
+            draw_flash_borders_u8(&mut data, dims, hud_h, [215, 45, 45]);
         }
 
         Image { width: w as u32, height: h as u32, data }

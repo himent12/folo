@@ -15,8 +15,8 @@ pub mod snake;
 use crate::error::{DataError, Result};
 use crate::image::Image;
 use crate::synthetic::raster::Canvas;
-use crate::world::boxes::{FrameBox, entities_to_frame_boxes, env_entity_classes};
-use crate::world::types::{Action, ActionSpace, StepInfo, StepOut};
+use crate::world::boxes::{FrameBox, entities_to_frame_boxes, env_entity_classes, rect_to_frame_box};
+use crate::world::types::{Action, ActionSpace, EntityState, StepInfo, StepOut};
 use serde::{Deserialize, Serialize};
 
 /// Core benchmark built-in synthetic world environment names.
@@ -226,3 +226,154 @@ pub(crate) fn lerp_rgb_u8(a: [u8; 3], b: [u8; 3], t: f32) -> [u8; 3] {
         (a[2] as f32 * inv + b[2] as f32 * t).round().clamp(0.0, 255.0) as u8,
     ]
 }
+
+/// Concise constructor for [`EntityState`].
+#[inline]
+pub(crate) fn entity(
+    id: u32,
+    kind: &str,
+    pos: [f32; 2],
+    vel: [f32; 2],
+    radius: f32,
+    color_rgb: [u8; 3],
+    active: bool,
+) -> EntityState {
+    EntityState {
+        id,
+        kind: kind.into(),
+        x: pos[0],
+        y: pos[1],
+        vx: vel[0],
+        vy: vel[1],
+        radius,
+        color_rgb,
+        active,
+    }
+}
+
+/// Pushes a clamped normalized [`FrameBox`] for `name` if present in `classes` and non-empty.
+#[inline]
+pub(crate) fn push_box(
+    boxes: &mut Vec<FrameBox>,
+    classes: &[&str],
+    name: &str,
+    rect: [f32; 4],
+    res: [u32; 2],
+) {
+    if let Some(cid) = classes.iter().position(|&c| c == name).map(|i| i as u32)
+        && let Some(fb) = rect_to_frame_box(cid, rect[0], rect[1], rect[2], rect[3], res)
+    {
+        boxes.push(fb);
+    }
+}
+
+/// Squared 2D Euclidean distance.
+#[inline]
+pub(crate) fn dist2(x0: f32, y0: f32, x1: f32, y1: f32) -> f32 {
+    let (dx, dy) = (x0 - x1, y0 - y1);
+    dx * dx + dy * dy
+}
+
+/// Builds a discrete [`ActionSpace`] from static names.
+pub(crate) fn discrete_space(names: &[&str]) -> ActionSpace {
+    ActionSpace::Discrete { names: names.iter().map(|&s| s.into()).collect() }
+}
+
+/// Builds a continuous [`ActionSpace`] from static names and bounds.
+pub(crate) fn continuous_space(names: &[&str], low: &[f32], high: &[f32]) -> ActionSpace {
+    ActionSpace::Continuous {
+        dim: names.len(),
+        names: names.iter().map(|&s| s.into()).collect(),
+        low: low.to_vec(),
+        high: high.to_vec(),
+    }
+}
+
+/// Reads finite continuous axis `idx` clamped to `[-1, 1]`, defaulting to `0.0`.
+#[inline]
+pub(crate) fn clamp_axis(v: &[f32], idx: usize) -> f32 {
+    v.get(idx).copied().filter(|x| x.is_finite()).unwrap_or(0.0).clamp(-1.0, 1.0)
+}
+
+/// Maps standard 4-way discrete (`1=up, 2=down, 3=left, 4=right`) or 2D continuous action to a grid step.
+#[inline]
+pub(crate) fn parse_4dir(action: &Action) -> Option<(i32, i32)> {
+    match action {
+        Action::Discrete(1) => Some((0, -1)),
+        Action::Discrete(2) => Some((0, 1)),
+        Action::Discrete(3) => Some((-1, 0)),
+        Action::Discrete(4) => Some((1, 0)),
+        Action::Discrete(_) => None,
+        Action::Continuous(v) => {
+            let dx = v.first().copied().filter(|x| x.is_finite()).unwrap_or(0.0);
+            let dy = v.get(1).copied().filter(|x| x.is_finite()).unwrap_or(0.0);
+            if dx.abs() < 0.25 && dy.abs() < 0.25 {
+                None
+            } else if dx.abs() >= dy.abs() {
+                Some((if dx > 0.0 { 1 } else { -1 }, 0))
+            } else {
+                Some((0, if dy > 0.0 { 1 } else { -1 }))
+            }
+        }
+    }
+}
+
+/// Draws a left-aligned horizontal HUD progress bar `[x0, y0, w, h]` onto a [`Canvas`].
+pub(crate) fn draw_hud_bar(canvas: &mut Canvas, rect: [usize; 4], frac: f32, bg: [f32; 3], fg: [f32; 3]) {
+    let [x0, y0, w, h] = rect;
+    fill_canvas_rect(canvas, x0, y0, x0 + w, y0 + h, bg);
+    let fill_w = (w as f32 * frac.clamp(0.0, 1.0)).round() as usize;
+    if fill_w > 0 {
+        fill_canvas_rect(canvas, x0, y0, x0 + fill_w, y0 + h, fg);
+    }
+}
+
+/// Draws a left-aligned horizontal HUD progress bar `[x0, y0, bar_w, y1]` directly into an RGB24 buffer.
+pub(crate) fn draw_hud_bar_u8(
+    data: &mut [u8],
+    dims: [usize; 2],
+    rect: [usize; 4],
+    frac: f32,
+    bg: [u8; 3],
+    fg: [u8; 3],
+) {
+    let [x0, y0, bar_w, y1] = rect;
+    fill_rect_u8(data, dims, [x0, y0, x0 + bar_w, y1], bg);
+    let fill_w = (bar_w as f32 * frac.clamp(0.0, 1.0)).round() as usize;
+    if fill_w > 0 {
+        fill_rect_u8(data, dims, [x0, y0, x0 + fill_w, y1], fg);
+    }
+}
+
+/// Draws vertical damage-flash borders below the top HUD strip into an RGB24 buffer.
+pub(crate) fn draw_flash_borders_u8(data: &mut [u8], dims: [usize; 2], hud_h: usize, rgb: [u8; 3]) {
+    let [w, h] = dims;
+    let b = (w.min(h) / 24).max(1);
+    fill_rect_u8(data, dims, [0, hud_h + 2, b, h], rgb);
+    fill_rect_u8(data, dims, [w.saturating_sub(b), hud_h + 2, w, h], rgb);
+}
+
+/// Converts floating pixel interval `[lo, hi]` into clamped `[0..lim]` integer bounds (`floor`..`ceil`).
+#[inline]
+pub(crate) fn px_range(lo: f32, hi: f32, lim: usize) -> (usize, usize) {
+    ((lo.floor() as isize).max(0) as usize, (hi.ceil() as isize).min(lim as isize).max(0) as usize)
+}
+
+/// Implements the trivial `name`, `resolution`, `fps`, and `clone_box` methods of [`Environment`].
+macro_rules! impl_env_common {
+    ($name:literal) => {
+        fn name(&self) -> &'static str {
+            $name
+        }
+        fn resolution(&self) -> [u32; 2] {
+            self.cfg.resolution
+        }
+        fn fps(&self) -> f32 {
+            self.cfg.fps
+        }
+        fn clone_box(&self) -> Box<dyn Environment> {
+            Box::new(self.clone())
+        }
+    };
+}
+pub(crate) use impl_env_common;

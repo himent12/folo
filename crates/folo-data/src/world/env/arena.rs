@@ -7,8 +7,11 @@ use crate::image::Image;
 use crate::rng::Rng;
 use crate::synthetic::math;
 use crate::synthetic::raster::{Canvas, Paint, Prim};
-use crate::world::env::{EnvConfig, Environment, fill_canvas_rect, rgb_f32};
-use crate::world::types::{Action, ActionSpace, DoneFlag, EntityState, StepInfo, StepOut, event};
+use crate::world::env::{
+    EnvConfig, Environment, continuous_space, discrete_space, dist2, draw_hud_bar, entity, fill_canvas_rect,
+    flat_paint, impl_env_common, rgb_f32,
+};
+use crate::world::types::{Action, ActionSpace, DoneFlag, StepInfo, StepOut, event};
 use std::f32::consts::PI;
 
 const PLAYER_RGB: [u8; 3] = [30, 225, 245];
@@ -189,12 +192,6 @@ impl ArenaEnv {
     }
 }
 
-#[inline]
-fn dist2(x0: f32, y0: f32, x1: f32, y1: f32) -> f32 {
-    let (dx, dy) = (x0 - x1, y0 - y1);
-    dx * dx + dy * dy
-}
-
 fn star_poly(cx: f32, cy: f32, r: f32) -> Prim {
     let mut pts = Vec::with_capacity(10);
     for i in 0..10 {
@@ -269,40 +266,23 @@ fn bounce_static_obs(x: &mut f32, y: &mut f32, vx: &mut f32, vy: &mut f32, r: f3
 }
 
 impl Environment for ArenaEnv {
-    fn name(&self) -> &'static str {
-        "arena"
-    }
-
-    fn resolution(&self) -> [u32; 2] {
-        self.cfg.resolution
-    }
-
-    fn fps(&self) -> f32 {
-        self.cfg.fps
-    }
+    impl_env_common!("arena");
 
     fn action_space(&self) -> ActionSpace {
         if self.continuous {
-            ActionSpace::Continuous {
-                dim: 2,
-                names: vec!["ax".into(), "ay".into()],
-                low: vec![-1.0, -1.0],
-                high: vec![1.0, 1.0],
-            }
+            continuous_space(&["ax", "ay"], &[-1.0, -1.0], &[1.0, 1.0])
         } else {
-            ActionSpace::Discrete {
-                names: vec![
-                    "noop".into(),
-                    "up".into(),
-                    "down".into(),
-                    "left".into(),
-                    "right".into(),
-                    "up_left".into(),
-                    "up_right".into(),
-                    "down_left".into(),
-                    "down_right".into(),
-                ],
-            }
+            discrete_space(&[
+                "noop",
+                "up",
+                "down",
+                "left",
+                "right",
+                "up_left",
+                "up_right",
+                "down_left",
+                "down_right",
+            ])
         }
     }
 
@@ -513,12 +493,13 @@ impl Environment for ArenaEnv {
         let bar_y0 = ((h as f32 * 0.045) as usize).saturating_sub(bar_h / 2).max(1);
         let bar_x0 = (w / 16).max(3);
         let bar_max_w = w.saturating_sub(bar_x0 * 2);
-        fill_canvas_rect(&mut canvas, bar_x0, bar_y0, bar_x0 + bar_max_w, bar_y0 + bar_h, [0.18, 0.21, 0.27]);
-        let frac = (self.score / 10.0).clamp(0.0, 1.0);
-        let fill_w = (bar_max_w as f32 * frac).round() as usize;
-        if fill_w > 0 {
-            fill_canvas_rect(&mut canvas, bar_x0, bar_y0, bar_x0 + fill_w, bar_y0 + bar_h, rgb_f32(STAR_RGB));
-        }
+        draw_hud_bar(
+            &mut canvas,
+            [bar_x0, bar_y0, bar_max_w, bar_h],
+            self.score / 10.0,
+            [0.18, 0.21, 0.27],
+            rgb_f32(STAR_RGB),
+        );
 
         // Stars.
         for s in &self.stars {
@@ -554,10 +535,7 @@ impl Environment for ArenaEnv {
             [self.player_x - dx * r * 0.35 + px * r * 0.42, self.player_y - dy * r * 0.35 + py * r * 0.42];
         let right =
             [self.player_x - dx * r * 0.35 - px * r * 0.42, self.player_y - dy * r * 0.35 - py * r * 0.42];
-        canvas.draw(
-            &[Prim::Poly(vec![tip, left, right])],
-            &Paint { color: [0.95, 0.99, 1.0], shade: 0.0, shadow: ([0.0, 0.0], 0.0), rim: 0.0 },
-        );
+        canvas.draw(&[Prim::Poly(vec![tip, left, right])], &flat_paint([0.95, 0.99, 1.0]));
 
         canvas.to_image_clean()
     }
@@ -565,60 +543,24 @@ impl Environment for ArenaEnv {
     fn state_info(&self) -> StepInfo {
         let mut entities =
             Vec::with_capacity(1 + self.bouncers.len() + self.stars.len() + self.obstacles.len());
-        entities.push(EntityState {
-            id: 0,
-            kind: "player".into(),
-            x: self.player_x,
-            y: self.player_y,
-            vx: self.player_vx,
-            vy: self.player_vy,
-            radius: self.player_r,
-            color_rgb: PLAYER_RGB,
-            active: true,
-        });
+        entities.push(entity(
+            0,
+            "player",
+            [self.player_x, self.player_y],
+            [self.player_vx, self.player_vy],
+            self.player_r,
+            PLAYER_RGB,
+            true,
+        ));
         for b in &self.bouncers {
-            entities.push(EntityState {
-                id: b.id,
-                kind: "bouncer".into(),
-                x: b.x,
-                y: b.y,
-                vx: b.vx,
-                vy: b.vy,
-                radius: b.r,
-                color_rgb: b.color,
-                active: true,
-            });
+            entities.push(entity(b.id, "bouncer", [b.x, b.y], [b.vx, b.vy], b.r, b.color, true));
         }
         for s in &self.stars {
-            entities.push(EntityState {
-                id: s.id,
-                kind: "star".into(),
-                x: s.x,
-                y: s.y,
-                vx: 0.0,
-                vy: 0.0,
-                radius: s.r,
-                color_rgb: STAR_RGB,
-                active: true,
-            });
+            entities.push(entity(s.id, "star", [s.x, s.y], [0.0, 0.0], s.r, STAR_RGB, true));
         }
         for o in &self.obstacles {
-            entities.push(EntityState {
-                id: o.id,
-                kind: "obstacle".into(),
-                x: o.x,
-                y: o.y,
-                vx: 0.0,
-                vy: 0.0,
-                radius: o.r,
-                color_rgb: OBSTACLE_RGB,
-                active: true,
-            });
+            entities.push(entity(o.id, "obstacle", [o.x, o.y], [0.0, 0.0], o.r, OBSTACLE_RGB, true));
         }
         StepInfo { step: self.step_count, score: self.score, events: self.last_events, entities }
-    }
-
-    fn clone_box(&self) -> Box<dyn Environment> {
-        Box::new(self.clone())
     }
 }

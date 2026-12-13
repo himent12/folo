@@ -11,8 +11,11 @@
 use crate::image::Image;
 use crate::rng::Rng;
 use crate::synthetic::raster::{Canvas, Prim};
-use crate::world::env::{EnvConfig, Environment, entity_paint, fill_canvas_rect, flat_paint, rect_prim};
-use crate::world::types::{Action, ActionSpace, DoneFlag, EntityState, StepInfo, StepOut, event};
+use crate::world::env::{
+    EnvConfig, Environment, discrete_space, draw_hud_bar, entity, entity_paint, fill_canvas_rect, flat_paint,
+    impl_env_common, parse_4dir, rect_prim,
+};
+use crate::world::types::{Action, ActionSpace, DoneFlag, StepInfo, StepOut, event};
 use std::collections::VecDeque;
 
 const GRID_COLS: i32 = 12;
@@ -148,48 +151,13 @@ impl SnakeEnv {
             Some(free[idx])
         }
     }
-
-    fn parse_dir(&self, action: &Action) -> Option<(i32, i32)> {
-        match action {
-            Action::Discrete(a) => match a {
-                1 => Some((0, -1)), // up
-                2 => Some((0, 1)),  // down
-                3 => Some((-1, 0)), // left
-                4 => Some((1, 0)),  // right
-                _ => None,          // noop
-            },
-            Action::Continuous(v) => {
-                let dx = v.first().copied().filter(|x| x.is_finite()).unwrap_or(0.0);
-                let dy = v.get(1).copied().filter(|x| x.is_finite()).unwrap_or(0.0);
-                if dx.abs() < 0.25 && dy.abs() < 0.25 {
-                    None
-                } else if dx.abs() >= dy.abs() {
-                    Some((if dx > 0.0 { 1 } else { -1 }, 0))
-                } else {
-                    Some((0, if dy > 0.0 { 1 } else { -1 }))
-                }
-            }
-        }
-    }
 }
 
 impl Environment for SnakeEnv {
-    fn name(&self) -> &'static str {
-        "snake"
-    }
-
-    fn resolution(&self) -> [u32; 2] {
-        self.cfg.resolution
-    }
-
-    fn fps(&self) -> f32 {
-        self.cfg.fps
-    }
+    impl_env_common!("snake");
 
     fn action_space(&self) -> ActionSpace {
-        ActionSpace::Discrete {
-            names: vec!["noop".into(), "up".into(), "down".into(), "left".into(), "right".into()],
-        }
+        discrete_space(&["noop", "up", "down", "left", "right"])
     }
 
     fn reset(&mut self, seed: u64) -> StepOut {
@@ -221,7 +189,7 @@ impl Environment for SnakeEnv {
         self.step_count += 1;
 
         // Prevent instant 180-degree self-reversal.
-        if let Some(req) = self.parse_dir(action)
+        if let Some(req) = parse_4dir(action)
             && (req.0 != -self.dir.0 || req.1 != -self.dir.1)
         {
             self.dir = req;
@@ -301,12 +269,13 @@ impl Environment for SnakeEnv {
         let pad_x = (w / 14).max(2);
         let max_w = w.saturating_sub(pad_x * 2);
         if max_w >= 2 && bar_h >= 1 {
-            fill_canvas_rect(&mut canvas, pad_x, bar_y0, pad_x + max_w, bar_y0 + bar_h, [0.13, 0.16, 0.22]);
-            let frac = (self.apples_eaten as f32 / 15.0).clamp(0.0, 1.0);
-            let fill_w = (max_w as f32 * frac).round() as usize;
-            if fill_w > 0 {
-                fill_canvas_rect(&mut canvas, pad_x, bar_y0, pad_x + fill_w, bar_y0 + bar_h, HUD_BAR_RGB);
-            }
+            draw_hud_bar(
+                &mut canvas,
+                [pad_x, bar_y0, max_w, bar_h],
+                self.apples_eaten as f32 / 15.0,
+                [0.13, 0.16, 0.22],
+                HUD_BAR_RGB,
+            );
         }
 
         // Pulsing red apple (deterministic triangle wave, zero libm).
@@ -360,50 +329,32 @@ impl Environment for SnakeEnv {
         let mut entities = Vec::with_capacity(self.segments.len() + 1);
         if let Some(&(hx, hy)) = self.segments.front() {
             let (cx, cy) = self.cell_center(hx, hy);
-            entities.push(EntityState {
-                id: 0,
-                kind: "head".into(),
-                x: cx,
-                y: cy,
-                vx: self.dir.0 as f32 * cw,
-                vy: self.dir.1 as f32 * ch,
-                radius: (cmin * 0.44).max(1.0),
-                color_rgb: HEAD_RGB,
-                active: true,
-            });
+            entities.push(entity(
+                0,
+                "head",
+                [cx, cy],
+                [self.dir.0 as f32 * cw, self.dir.1 as f32 * ch],
+                (cmin * 0.44).max(1.0),
+                HEAD_RGB,
+                true,
+            ));
         }
         if let Some((ax, ay)) = self.apple {
             let (cx, cy) = self.cell_center(ax, ay);
-            entities.push(EntityState {
-                id: 1,
-                kind: "apple".into(),
-                x: cx,
-                y: cy,
-                vx: 0.0,
-                vy: 0.0,
-                radius: (cmin * 0.40).max(1.4),
-                color_rgb: APPLE_RGB,
-                active: true,
-            });
+            entities.push(entity(1, "apple", [cx, cy], [0.0, 0.0], (cmin * 0.40).max(1.4), APPLE_RGB, true));
         }
         for (i, &(bx, by)) in self.segments.iter().skip(1).enumerate() {
             let (cx, cy) = self.cell_center(bx, by);
-            entities.push(EntityState {
-                id: 10 + i as u32,
-                kind: "body".into(),
-                x: cx,
-                y: cy,
-                vx: 0.0,
-                vy: 0.0,
-                radius: (cmin * 0.36).max(0.8),
-                color_rgb: BODY_RGB,
-                active: true,
-            });
+            entities.push(entity(
+                10 + i as u32,
+                "body",
+                [cx, cy],
+                [0.0, 0.0],
+                (cmin * 0.36).max(0.8),
+                BODY_RGB,
+                true,
+            ));
         }
         StepInfo { step: self.step_count, score: self.score, events: self.last_events, entities }
-    }
-
-    fn clone_box(&self) -> Box<dyn Environment> {
-        Box::new(self.clone())
     }
 }
