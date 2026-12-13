@@ -59,7 +59,7 @@ async fn conditional_job_edits_compare_only_supplied_fields_and_commit_together(
         )
         .await;
     f.app.err_put(&uri, json!({"name": "other", "expect": {"name": "old"}}), 409, "label_job_changed").await;
-    f.app.err_put(&uri, json!({"name": "other", "expect": {"nam": opened.name}}), 400, "invalid_body").await;
+    f.app.err_put(&uri, json!({"name": "other", "expect": {"nam": opened.name}}), 422, "invalid_body").await;
     let renamed: LabelJob = f.app.put(&uri, json!({"name": "road", "expect": {"name": opened.name}})).await;
     assert_eq!(renamed.name, "road");
     assert_eq!(renamed.instructions, revised.instructions);
