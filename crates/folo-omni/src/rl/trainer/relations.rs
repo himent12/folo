@@ -8,6 +8,9 @@ use crate::rl::{MAX_GEOSPATIAL_PAIRWISE_CLASSES, OmniPolicyDist};
 
 use super::CachedRlEpisode;
 
+mod interaction;
+use interaction::{ConditionalMotion, Evidence};
+
 #[derive(Clone, Default)]
 struct Moments {
     mean: f64,
@@ -34,6 +37,7 @@ struct Axis {
 pub(super) struct RelationPrior {
     start: usize,
     weights: Tensor,
+    conditional: Option<ConditionalMotion>,
     actions: Tensor,
 }
 
@@ -123,6 +127,7 @@ impl RelationPrior {
         // much motion the actions explain. A horizontal control should ignore
         // reward timing correlated with an uncontrolled vertical trajectory.
         let pairs = width / 2;
+        let mut gain_by_axis = vec![0.; width];
         for pair in 0..pairs {
             let mut evidence = 0.0;
             let mut total = 0.0;
@@ -140,6 +145,7 @@ impl RelationPrior {
                 let control = (between / axis.motion.ss - motion_floor).max(0.0);
                 evidence -= control * axis.cross / (axis.distance.ss * returns.ss).sqrt();
                 total += control;
+                gain_by_axis[p] = control.sqrt();
                 for row in weights.chunks_exact_mut(width) {
                     row[p] *= control.sqrt();
                 }
@@ -147,6 +153,8 @@ impl RelationPrior {
             if total > 0.0 {
                 let align = evidence / total;
                 let gain = (align * align - reward_floor).max(0.0).copysign(align);
+                gain_by_axis[pair] *= gain;
+                gain_by_axis[pair + pairs] *= gain;
                 for row in weights.chunks_exact_mut(width) {
                     row[pair] *= gain;
                     row[pair + pairs] *= gain;
@@ -160,8 +168,22 @@ impl RelationPrior {
             return Ok(None);
         }
         // Compare directions without magnifying small or stationary controls.
-        for row in weights.chunks_exact_mut(width) {
-            let scale = 3.0 / norm(row).max(0.5 * peak);
+        let scales: Vec<_> = weights.chunks_exact(width).map(|row| 3.0 / norm(row).max(0.5 * peak)).collect();
+        let conditional = ConditionalMotion::fit(
+            Evidence {
+                episodes,
+                coords: &coords,
+                classes,
+                counts: &counts,
+                supported: &supported,
+                sums: &sums,
+                gain: &gain_by_axis,
+            },
+            &mut weights,
+            &scales,
+            device,
+        )?;
+        for (row, scale) in weights.chunks_exact_mut(width).zip(scales) {
             for w in row {
                 *w *= scale;
             }
@@ -171,6 +193,7 @@ impl RelationPrior {
         let actions = Tensor::from_vec(supported.into_iter().map(|a| a as u32).collect(), [rows])?;
         Ok(Some(Self {
             start: 8 * classes,
+            conditional,
             weights: weights.to_device(device)?,
             actions: actions.to_device(device)?,
         }))
@@ -183,6 +206,10 @@ impl RelationPrior {
         with_autocast(false, || {
             let local = feats.narrow(0, 0, batch)?.narrow(1, self.start, self.weights.dims()[1])?;
             let scores = local.matmul(&self.weights.transpose(0, 1)?)?;
+            let scores = match &self.conditional {
+                Some(condition) => scores.add(&condition.scores(&local)?)?,
+                None => scores,
+            };
             let confidence = scores.max(1, true)?.sub(&scores.min(1, true)?)?.clamp(0.0, 1.0)?;
             let labels = scores.softmax(1)?.mul(&confidence)?;
             Ok(RelationTargets { actions: self.actions.clone(), labels })
@@ -260,6 +287,54 @@ mod tests {
             // Only the supported pair contributes at each non-tied real root.
             assert!((loss(&logits).item::<f32>().unwrap() - 2.0 * std::f32::consts::LN_2 / 3.0).abs() < 1e-6);
             grad_check_with(|xs| Ok(loss(&xs[0])), &[logits], &GradCheck::default()).unwrap();
+        }
+    }
+
+    #[test]
+    fn only_action_dependent_motion_changes_the_preferred_turn() {
+        // A moves toward B on average with command 0. The vertical position
+        // of C can change that response, or merely predict common drift.
+        for changes_effect in [false, true] {
+            let mut replay = Vec::new();
+            for sample in 0..64 {
+                let action = (sample % 2) as u32;
+                let sign = if action == 0 { 1.0 } else { -1.0 };
+                let cue = if sample / 2 % 2 == 0 { 1.0 } else { -1.0 };
+                let gap = 0.5 + 0.25 * ((sample / 4 % 2) as f32);
+                let drift = 0.15 * cue * if changes_effect { sign } else { 1.0 };
+                let next = gap - 0.05 * sign - drift;
+                let mut features = vec![0.; 3 * 33];
+                for (row, d) in features.as_chunks_mut::<33>().0.iter_mut().zip([gap, next]) {
+                    row[0] = -d * 0.5;
+                    row[1] = d * 0.5;
+                    row[24] = 1.; // local A→B, x
+                    row[28] = cue; // local A→C, y
+                }
+                let ep = OmniRlEpisode {
+                    num_frames: 3,
+                    frame_shape: [1; 3],
+                    frames: vec![0.; 3],
+                    actions_discrete: vec![action; 2],
+                    actions_continuous: vec![],
+                    rewards: None,
+                    dones: vec![DoneFlag::Running, DoneFlag::Truncated],
+                };
+                let mut cached =
+                    CachedRlEpisode::new(ep, features, 33, OmniRlFeatureMode::ObjectRelations, None, 1.);
+                cached.scored_rewards = Some(vec![-gap, -next]);
+                replay.push(cached);
+            }
+            let prior = RelationPrior::fit(&replay, 3, 2, 0., Device::Cpu).unwrap().unwrap();
+            assert_eq!(prior.conditional.is_some(), changes_effect);
+            let mut query = vec![0.; 2 * 33];
+            for (x, y) in query.as_chunks_mut::<33>().0.iter_mut().zip([1., -1.]) {
+                x[24] = 1.;
+                x[28] = y;
+            }
+            let roots = Tensor::from_vec(query, [2, 33]).unwrap();
+            let p = prior.targets(&roots, 2).unwrap().labels.to_vec::<f32>().unwrap();
+            assert!(p[0] > p[1]);
+            assert_eq!(p[3] > p[2], changes_effect);
         }
     }
 }

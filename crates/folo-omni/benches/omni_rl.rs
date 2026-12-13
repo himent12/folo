@@ -2,6 +2,7 @@
 //! cargo bench -p folo-omni --bench omni_rl -- arena /path/to/arena-nano.folo
 //! Also supports breakout and pong. No dataset or expert labels are used at evaluation.
 //! Append `--sparse SEED` to isolate guidance on one random replay draw with a discrete model.
+//! The sparse comparison also accepts Snake because it only needs recorded rewards.
 
 use std::path::Path;
 use std::time::Instant;
@@ -223,7 +224,8 @@ fn main() {
         }
         _ => {
             eprintln!(
-                "cargo bench -p folo-omni --bench omni_rl -- <arena|breakout|pong> <weights.folo> [--sparse SEED]"
+                "cargo bench -p folo-omni --bench omni_rl -- <arena|breakout|pong> <weights.folo> [--sparse SEED]\n\
+                 cargo bench -p folo-omni --bench omni_rl -- snake <weights.folo> --sparse SEED"
             );
             return;
         }

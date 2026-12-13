@@ -142,6 +142,7 @@ are the order the project was built in; what is open is marked `[ ]` or `[~]`, m
   covers Arena, Breakout and Pong with matched training budgets and fresh starts.
 - [x] **Omni learning from sparse rewards** uses [logged motion and returns](OMNI.md#learning-which-objects-matter-from-replay)
   to guide a discrete actor toward or away from objects, including on random replay without demonstrations.
+  It can also infer when the effect of a command depends on the current pose, as in Snake.
 
 ## M5 — polish
 - [x] Shared Studio and Desktop navigation, SVG artwork, Labeling shortcut, training status and title bar controls (#1107)
