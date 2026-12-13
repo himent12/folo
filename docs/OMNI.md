@@ -573,6 +573,8 @@ For each transition, use the features *before* the action. Accumulate the observ
    `c_e = sum_e((x - mean(x)) (G - mean(G))) / N`. Set `c = sum_e(c_e)`. Use the slope
    `b = c max(c² - sum_e(c_e²), 0) / ((v + 0.001) (1.15 v + 0.0015))`.
    Removing the terms where an episode multiplies itself favors agreement across trajectories.
+   Compute centered moments and ignore agreement at floating-point roundoff so a constant
+   return cannot turn into a preference when the scores are normalized.
 2. Measure the change in each center coordinate, clipped to ±0.16 to limit jumps. Skip
    transitions ending in a reset. For discrete actions, subtract the overall mean change
    from the mean change under each action. For continuous controls, regress the change
@@ -584,8 +586,10 @@ For each transition, use the features *before* the action. Accumulate the observ
    applies a common positive scale. A discrete policy picks the highest score. A continuous
    policy applies tanh and maps to the recorded action bounds.
 
-This estimates associations in the replay. A biased logging policy, correlated controls or
-detection errors can distort the estimate. The policy cannot infer velocity, remember a
+This estimates associations across the replay. Control variation can be within or between
+trajectories. For example, one randomly assigned control per episode is valid. If a control
+is always assigned on runs with a specific drift, the fit can mistake drift for the effect
+of that control. Correlated controls and detection errors can also distort the estimate. The policy cannot infer velocity, remember a
 previous frame, plan around a wall or identify an unseen outcome. Check performance on new
 starts before using it for control.
 

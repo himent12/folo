@@ -25,7 +25,9 @@ impl OmniActorCritic {
     /// Use for tasks where actions move visible objects in consistent directions and
     /// relative positions predict the return. Replay must cover the actions, include
     /// at least two episodes with rewards and show changes in object locations.
-    /// Strongly correlated controls or a biased logging policy can confound the fit.
+    /// Control variation is measured across the replay. Randomizing one fixed action
+    /// per episode is valid, but systematic differences in drift across such episodes
+    /// or strongly correlated controls can confound the fit.
     pub fn fit_from_motion<M: OmniModel>(model: &M, dataset: &dyn WorldDataset) -> Result<Self> {
         let world = model.omni_model();
         let cfg = world.config();
@@ -68,8 +70,9 @@ impl OmniActorCritic {
 /// One summary per episode, independent of the number and resolution of its frames.
 struct EpisodeMoments {
     n: f64,
-    returns: f64,
-    // sum x, sum x², sum xG for each absolute horizontal, vertical or radial separation.
+    mean_return: f64,
+    return_squares: f64,
+    // Mean x, centered sum of squares, centered sum of xG per absolute separation.
     sums: Vec<[f64; 3]>,
 }
 
@@ -77,46 +80,66 @@ impl EpisodeMoments {
     fn new(ep: &CachedRlEpisode, dim: usize) -> Self {
         let rewards = ep.episode.rewards.as_ref().expect("validated rewards");
         let mut sums = vec![[0.; 3]; dim];
-        let mut g = 0.;
-        let mut returns = 0.;
+        let (mut n, mut g, mut mean_return, mut return_squares) = (0., 0., 0., 0.);
         for t in (0..rewards.len()).rev() {
             if ep.episode.dones[t].is_done() {
                 g = 0.;
             }
             g = f64::from(rewards[t]) + 0.84 * g;
-            returns += g;
+            // Welford's updates keep the centered products exactly zero on a
+            // constant signal. Even a tiny residual could become a full-scale logit.
+            n += 1.;
+            let inv = 1. / n;
+            let dg = g - mean_return;
+            mean_return += dg * inv;
+            return_squares += dg * (g - mean_return);
             // Reward t follows action t. Measure the relation *before* that action.
             let row = &ep.feature_slice(t)[ep.feature_dim - dim..];
-            for ([sum, squares, cross], &v) in sums.iter_mut().zip(row) {
+            for ([mean, squares, cross], &v) in sums.iter_mut().zip(row) {
                 let x = f64::from(v.abs());
-                *sum += x;
-                *squares += x * x;
-                *cross += x * g;
+                let dx = x - *mean;
+                *mean += dx * inv;
+                *squares += dx * (x - *mean);
+                *cross += dx * (g - mean_return);
             }
         }
-        Self { n: rewards.len() as f64, returns, sums }
+        Self { n, mean_return, return_squares, sums }
+    }
+
+    // Subtract a common origin before averaging to preserve constant inputs.
+    fn mean(episodes: &[Self], n: f64, value: impl Fn(&Self) -> f64) -> f64 {
+        let first = value(&episodes[0]);
+        first + episodes.iter().map(|ep| (value(ep) - first) * ep.n).sum::<f64>() / n
     }
 
     fn slopes(episodes: &[Self]) -> Vec<f64> {
         let n: f64 = episodes.iter().map(|e| e.n).sum();
-        let g = episodes.iter().map(|e| e.returns).sum::<f64>() / n;
+        let g = Self::mean(episodes, n, |ep| ep.mean_return);
+        let vg =
+            episodes.iter().map(|ep| ep.return_squares + ep.n * (ep.mean_return - g).powi(2)).sum::<f64>()
+                / n;
         (0..episodes[0].sums.len())
             .map(|i| {
-                let mean = episodes.iter().map(|e| e.sums[i][0]).sum::<f64>() / n;
+                let mean = Self::mean(episodes, n, |ep| ep.sums[i][0]);
                 let mut xx = 0.;
                 let mut cov = 0.;
                 let mut within = 0.;
                 for ep in episodes {
                     let [x, squares, xy] = ep.sums[i];
-                    xx += squares;
-                    let c = (xy - mean * ep.returns - g * (x - ep.n * mean)) / n;
+                    // Shift centered moments from the episode means to the global means.
+                    xx += squares + ep.n * (x - mean).powi(2);
+                    let c = (xy + ep.n * (x - mean) * (ep.mean_return - g)) / n;
                     cov += c;
                     within += c * c;
                 }
-                let variance = (xx / n - mean * mean).max(0.);
+                let variance = xx / n;
                 // Removing each episode's self-product leaves only agreement across
-                // different episodes. Downweight accidental single-trajectory signals.
-                let evidence = (cov * cov - within).max(0.) / (variance + 0.001);
+                // different episodes. Ignore roundoff relative to the two variances.
+                let agreement = cov * cov - within;
+                if agreement <= f64::EPSILON * variance * vg {
+                    return 0.;
+                }
+                let evidence = agreement / (variance + 0.001);
                 evidence * cov / (variance + 0.15 * (variance + 0.01))
             })
             .collect()
@@ -206,6 +229,11 @@ impl Motion {
                 *effect = (*effect - mean * x) / divisor;
                 explained += divisor * *effect * *effect;
             }
+            // A constant drift can also leave roundoff when we subtract the mean.
+            if explained <= f64::EPSILON * squares {
+                row.fill(0.);
+                continue;
+            }
             let variance = (squares / self.n - mean * mean).max(0.);
             let reliability = (explained / self.n / (variance + 1e-5)).clamp(0., 1.).sqrt();
             for m in row {
@@ -292,5 +320,33 @@ mod tests {
             [Action::Discrete(0), Action::Discrete(1)]
         );
         assert!(ac.actor.set_motion_scores(&[0.; 4], 1).is_err());
+    }
+
+    #[test]
+    fn constant_returns_cannot_be_normalized_into_a_preference() {
+        let episodes: Vec<_> = [0., 0., 0., 0., 0.25, 0.25]
+            .into_iter()
+            .map(|x| {
+                let episode = OmniRlEpisode {
+                    num_frames: 2,
+                    frame_shape: [1, 1, 1],
+                    frames: vec![0., 0.],
+                    actions_discrete: vec![0],
+                    actions_continuous: vec![],
+                    rewards: Some(vec![5.]),
+                    dones: vec![DoneFlag::Running],
+                };
+                let cached = CachedRlEpisode::new(
+                    episode,
+                    vec![x, 0.],
+                    1,
+                    OmniRlFeatureMode::ObjectRelations,
+                    None,
+                    1.,
+                );
+                EpisodeMoments::new(&cached, 1)
+            })
+            .collect();
+        assert_eq!(EpisodeMoments::slopes(&episodes), [0.]);
     }
 }
