@@ -43,6 +43,12 @@ fn act_bwd<const ACT: u8>(z: f32, g: f32) -> f32 {
 }
 
 #[inline(always)]
+fn plane_range(b: usize, c: usize, ch: usize, hw: usize) -> std::ops::Range<usize> {
+    let base = (b * c + ch) * hw;
+    base..base + hw
+}
+
+#[inline(always)]
 fn finish_channel(sum: f64, m2: f64, n: f64, eps: f64, g: f32, b: f32) -> (ChParams, f32) {
     let v = m2 / n;
     let i = (1.0 / (v + eps).sqrt()) as f32;
@@ -79,14 +85,12 @@ pub(super) fn train_cpu_raw<const ACT: u8>(
                 .map(|(ch, mut planes)| {
                     with_avx2(|| {
                         let (sum, mom) = (0..nb).fold((0.0, Moments::default()), |(s, m), b| {
-                            let base = (b * c + ch) * hw;
-                            let (ps, pm) = plane_stats(&xs[base..base + hw]);
+                            let (ps, pm) = plane_stats(&xs[plane_range(b, c, ch, hw)]);
                             (s + ps, Moments::merge(m, pm))
                         });
                         let (p, v) = finish_channel(sum, mom.m2, n, eps, g[ch], bv[ch]);
                         for (b, o) in planes.iter_mut().enumerate() {
-                            let base = (b * c + ch) * hw;
-                            fwd_norm_plane::<ACT>(o, &xs[base..base + hw], p);
+                            fwd_norm_plane::<ACT>(o, &xs[plane_range(b, c, ch, hw)], p);
                         }
                         (p, v)
                     })
@@ -143,13 +147,13 @@ pub(super) fn train_cpu_raw<const ACT: u8>(
                             with_avx2(|| {
                                 let (mut s0, mut s1) = (0.0f64, 0.0f64);
                                 for (b, o) in planes.iter_mut().enumerate() {
-                                    let r = (b * c + ch) * hw..((b * c + ch) + 1) * hw;
+                                    let r = plane_range(b, c, ch, hw);
                                     let (p0, p1) = bwd_plane_sum::<ACT>(o, &gs[r.clone()], &xs[r], cp);
                                     s0 += p0;
                                     s1 += p1;
                                 }
                                 for (b, o) in planes.iter_mut().enumerate() {
-                                    let r = (b * c + ch) * hw..((b * c + ch) + 1) * hw;
+                                    let r = plane_range(b, c, ch, hw);
                                     bwd_write_dx::<ACT>(
                                         o,
                                         &gs[r.clone()],
@@ -301,43 +305,55 @@ fn split_planes_by_channel(buf: &mut [f32], nb: usize, c: usize, hw: usize) -> V
 }
 
 #[inline(always)]
-fn bwd_plane_sum<const ACT: u8>(o: &mut [f32], gp: &[f32], xp: &[f32], p: ChParams) -> (f64, f64) {
-    if ACT == ACT_NONE {
-        sum2_f64(gp, xp, |gv, v| (gv as f64, gv as f64 * ((v - p.m) * p.i) as f64))
-    } else {
-        bwd_act_and_sum::<ACT>(o, gp, xp, p)
+fn acc4_bwd<'a>(
+    g: &'a [f32],
+    x: &'a [f32],
+    p: ChParams,
+    s0: &mut [f64; 4],
+    s1: &mut [f64; 4],
+) -> (&'a [f32], &'a [f32]) {
+    let ((cg, rg), (cx, rx)) = (g.as_chunks::<4>(), x.as_chunks::<4>());
+    for (g4, x4) in cg.iter().zip(cx) {
+        for k in 0..4 {
+            let gv = g4[k] as f64;
+            s0[k] += gv;
+            s1[k] += gv * ((x4[k] - p.m) * p.i) as f64;
+        }
     }
+    (rg, rx)
+}
+
+#[inline(always)]
+fn finish_bwd_sum(s0: [f64; 4], s1: [f64; 4], rg: &[f32], rx: &[f32], p: ChParams) -> (f64, f64) {
+    let (mut t0, mut t1) = (s0.iter().sum::<f64>(), s1.iter().sum::<f64>());
+    for (&gv, &v) in rg.iter().zip(rx) {
+        let g = gv as f64;
+        t0 += g;
+        t1 += g * ((v - p.m) * p.i) as f64;
+    }
+    (t0, t1)
 }
 
 #[inline]
-fn bwd_act_and_sum<const ACT: u8>(o: &mut [f32], gp: &[f32], xp: &[f32], p: ChParams) -> (f64, f64) {
+fn bwd_plane_sum<const ACT: u8>(o: &mut [f32], gp: &[f32], xp: &[f32], p: ChParams) -> (f64, f64) {
     let (mut s0, mut s1) = ([0f64; 4], [0f64; 4]);
+    if ACT == ACT_NONE {
+        let (rg, rx) = acc4_bwd(gp, xp, p, &mut s0, &mut s1);
+        return finish_bwd_sum(s0, s1, rg, rx, p);
+    }
     let (mut tail_o, mut tail_x, mut tail_len) = ([0.0f32; 3], [0.0f32; 3], 0usize);
     for ((ob, gpb), xpb) in o.chunks_mut(256).zip(gp.chunks(256)).zip(xp.chunks(256)) {
         for ((dst, &gv), &v) in ob.iter_mut().zip(gpb).zip(xpb) {
             *dst = act_bwd::<ACT>((v - p.m) * p.s + p.b, gv);
         }
-        let ((co, ro), (cx, rx)) = (ob.as_chunks::<4>(), xpb.as_chunks::<4>());
-        for (g4, x4) in co.iter().zip(cx) {
-            for k in 0..4 {
-                let g = g4[k] as f64;
-                s0[k] += g;
-                s1[k] += g * ((x4[k] - p.m) * p.i) as f64;
-            }
-        }
+        let (ro, rx) = acc4_bwd(ob, xpb, p, &mut s0, &mut s1);
         if !ro.is_empty() {
             tail_len = ro.len();
             tail_o[..tail_len].copy_from_slice(ro);
             tail_x[..tail_len].copy_from_slice(rx);
         }
     }
-    let (mut t0, mut t1) = (s0.iter().sum::<f64>(), s1.iter().sum::<f64>());
-    for k in 0..tail_len {
-        let g = tail_o[k] as f64;
-        t0 += g;
-        t1 += g * ((tail_x[k] - p.m) * p.i) as f64;
-    }
-    (t0, t1)
+    finish_bwd_sum(s0, s1, &tail_o[..tail_len], &tail_x[..tail_len], p)
 }
 
 #[inline]
@@ -359,24 +375,4 @@ fn bwd_write_dx<const ACT: u8>(
             *dst = p.k * (n * *dst - sg - (v - p.m) * p.i * sgx);
         }
     }
-}
-
-#[inline]
-fn sum2_f64(a: &[f32], b: &[f32], f: impl Fn(f32, f32) -> (f64, f64)) -> (f64, f64) {
-    let (mut s0, mut s1) = ([0f64; 4], [0f64; 4]);
-    let ((ca, ra), (cb, rb)) = (a.as_chunks::<4>(), b.as_chunks::<4>());
-    for (x, y) in ca.iter().zip(cb) {
-        for i in 0..4 {
-            let (p, q) = f(x[i], y[i]);
-            s0[i] += p;
-            s1[i] += q;
-        }
-    }
-    let (mut t0, mut t1) = (s0.iter().sum::<f64>(), s1.iter().sum::<f64>());
-    for (&x, &y) in ra.iter().zip(rb) {
-        let (p, q) = f(x, y);
-        t0 += p;
-        t1 += q;
-    }
-    (t0, t1)
 }

@@ -1,7 +1,7 @@
 //! [`FoloFile`] and [`ModelFile`]: opened `.folo` files, their namespaces, and the loading rules of
 //! docs/FORMAT.md.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 
 use folo_core::{DType, Tensor, no_grad};
@@ -84,22 +84,18 @@ impl LoadOptions {
 
 /// Class-dependent output layers for v1 and v2 (`o2m` and `o2o`, docs/MODEL.md §5/§6.6/§11).
 pub fn is_class_output(name: &str) -> bool {
-    if let Some(r) = name.strip_prefix("head.o2o.cls.").or_else(|| name.strip_prefix("head.cls.")) {
-        let mut p = r.split('.');
-        return matches!(
-            (p.next(), p.next(), p.next(), p.next()),
-            (Some("p3" | "p4" | "p5"), Some("out"), Some("weight" | "bias"), None)
-        );
-    }
-    if let Some(r) = name.strip_prefix("head.o2o.") {
-        let mut p = r.split('.');
-        return matches!(
-            (p.next(), p.next(), p.next(), p.next(), p.next()),
-            (Some("p3" | "p4" | "p5"), Some("cls"), Some("out"), Some("weight" | "bias"), None)
-                | (Some("p3" | "p4" | "p5"), Some("suppress"), Some("alpha_raw"), None, None)
-        );
-    }
-    false
+    let mut p = name.split('.');
+    let mut n = || p.next().unwrap_or("");
+    let segs = [n(), n(), n(), n(), n(), n()];
+    !name.ends_with('.')
+        && p.next().is_none()
+        && matches!(
+            segs,
+            ["head", "cls", "p3" | "p4" | "p5", "out", "weight" | "bias", ""]
+                | ["head", "o2o", "cls", "p3" | "p4" | "p5", "out", "weight" | "bias"]
+                | ["head", "o2o", "p3" | "p4" | "p5", "cls", "out", "weight" | "bias"]
+                | ["head", "o2o", "p3" | "p4" | "p5", "suppress", "alpha_raw", ""]
+        )
 }
 
 /// Where loaded tensors came from.
@@ -181,9 +177,13 @@ pub struct FoloFile {
     checkpoint: Option<CheckpointMeta>,
 }
 
+fn valid_segments(name: &str) -> bool {
+    !name.is_empty() && !name.split('.').any(str::is_empty)
+}
+
 pub(crate) fn validate_model_tensor_name(name: &str) -> Result<()> {
     ensure_err!(
-        Namespace::of(name) == Namespace::Model && !name.is_empty() && !name.split('.').any(str::is_empty),
+        Namespace::of(name) == Namespace::Model && valid_segments(name),
         Invalid,
         "invalid model tensor name `{name}` (must not be empty, have empty segments, or use reserved prefix `ema.`, `optim.`, `sched.`, or `__`)"
     );
@@ -242,12 +242,7 @@ impl FoloFile {
             match Namespace::of(&t.name) {
                 Namespace::Reserved => warnings.push(format!("ignoring reserved tensor `{}`", t.name)),
                 Namespace::Model => {
-                    ensure_err!(
-                        !t.name.is_empty() && !t.name.split('.').any(str::is_empty),
-                        Metadata,
-                        "invalid tensor name `{}`",
-                        t.name
-                    );
+                    ensure_err!(valid_segments(&t.name), Metadata, "invalid tensor name `{}`", t.name);
                     ensure_err!(
                         !t.dtype.to_core().is_some_and(DType::is_float)
                             || t.dtype.to_core() == Some(meta.dtype().core()),
@@ -376,12 +371,11 @@ impl FoloFile {
                     .filter(|n| !n.starts_with("ema.__"))
                     .map(|n| (n["ema.".len()..].to_string(), n))
                     .collect();
-                let covered: HashSet<String> = ema_entries.iter().map(|(m, _)| m.clone()).collect();
                 // Non-floating buffers (e.g. U32/I64 index buffers) are not tracked by ModelEma;
                 // carry them from the live model namespace for inference and export.
                 for n in self.names(Namespace::Model) {
-                    if !covered.contains(n)
-                        && self.info(n).is_some_and(|i| !i.dtype.to_core().is_some_and(DType::is_float))
+                    if self.info(n).is_some_and(|i| !i.dtype.to_core().is_some_and(DType::is_float))
+                        && !self.index.contains_key(&format!("ema.{n}"))
                     {
                         ema_entries.push((n.to_string(), n));
                     }
@@ -405,33 +399,29 @@ impl FoloFile {
             if opts.purpose == Purpose::Inference && self.has_ema() { Source::Ema } else { Source::Model };
         let file_names = self.source_names(source);
         let by_name: HashMap<&str, &str> = file_names.iter().map(|(m, f)| (m.as_str(), *f)).collect();
-        let classes_differ = match &self.meta {
-            FileMetadata::Detect(m) => {
-                let differ = opts.classes.as_ref().is_some_and(|c| *c != m.classes);
+        let classes_differ = match (&self.meta, &opts.classes) {
+            (FileMetadata::Detect(m), Some(c)) if *c != m.classes => {
                 ensure_err!(
-                    !(opts.strict && differ),
+                    !opts.strict,
                     Load,
-                    "the file's classes {:?} differ from the model's {:?}; use partial loading (strict: false) to \
+                    "the file's classes {:?} differ from the model's {c:?}; use partial loading (strict: false) to \
                      transfer the other weights",
-                    m.classes,
-                    opts.classes.as_ref().expect("checked")
+                    m.classes
                 );
-                differ
+                true
             }
-            FileMetadata::Custom(c) => {
-                ensure_err!(
-                    opts.classes.is_none(),
-                    Load,
+            (FileMetadata::Custom(c), Some(_)) => {
+                return Err(Error::Load(format!(
                     "class-list checking is only valid for detection files, but this file has folo.task = `{}`",
                     c.task
-                );
-                false
+                )));
             }
+            _ => false,
         };
 
         let targets = model.named_tensors();
         let (mut model_names, mut plan, mut skipped, mut absent, mut problems) =
-            (BTreeSet::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
+            (HashSet::with_capacity(targets.len()), Vec::new(), Vec::new(), Vec::new(), Vec::new());
         for t in &targets {
             model_names.insert(t.name.as_str());
             let Some(&fname) = by_name.get(t.name.as_str()) else {
@@ -479,11 +469,22 @@ impl FoloFile {
             loaded.push(name.to_string());
         }
         skipped.sort_by(|a, b| a.name.cmp(&b.name));
-        let done: BTreeSet<&str> = loaded.iter().map(String::as_str).collect();
+        let done: HashSet<&str> = loaded.iter().map(String::as_str).collect();
         let missing =
             targets.iter().filter(|t| !done.contains(t.name.as_str())).map(|t| t.name.clone()).collect();
         Ok(LoadReport { source, loaded, skipped, missing })
     }
+}
+
+macro_rules! delegate_folo {
+    ($( $(#[$attr:meta])* pub fn $name:ident(&self $(, $arg:ident: $ty:ty)*) -> $ret:ty; )*) => {
+        $(
+            $(#[$attr])*
+            pub fn $name(&self $(, $arg: $ty)*) -> $ret {
+                self.0.$name($($arg),*)
+            }
+        )*
+    };
 }
 
 /// An opened, validated detection `.folo` file (tensors decoded on demand; drop before replacing on Windows).
@@ -522,44 +523,23 @@ impl ModelFile {
         self.0.as_detect_metadata().expect("ModelFile always wraps Detect metadata")
     }
 
-    /// Parsed checkpoint contracts (`None` for a weights file).
-    pub fn checkpoint(&self) -> Option<&CheckpointMeta> {
-        self.0.checkpoint()
-    }
-
-    /// Warnings from opening (ignored reserved tensors).
-    pub fn warnings(&self) -> &[String] {
-        self.0.warnings()
-    }
-
-    /// Every tensor entry, in header order.
-    pub fn tensor_infos(&self) -> &[TensorInfo] {
-        self.0.tensor_infos()
-    }
-
-    /// Entry of `name`.
-    pub fn info(&self, name: &str) -> Option<&TensorInfo> {
-        self.0.info(name)
-    }
-
-    /// Full names in namespace `ns`, sorted.
-    pub fn names(&self, ns: Namespace) -> Vec<&str> {
-        self.0.names(ns)
-    }
-
-    /// True if the file has `ema.*` model tensors.
-    pub fn has_ema(&self) -> bool {
-        self.0.has_ema()
-    }
-
-    /// Decode a tensor (CPU).
-    pub fn tensor(&self, name: &str) -> Result<Tensor> {
-        self.0.tensor(name)
-    }
-
-    /// Load the file into `model` under `no_grad` following docs/FORMAT.md's loading rules.
-    pub fn load(&self, model: &dyn Module, opts: &LoadOptions) -> Result<LoadReport> {
-        self.0.load(model, opts)
+    delegate_folo! {
+        /// Parsed checkpoint contracts (`None` for a weights file).
+        pub fn checkpoint(&self) -> Option<&CheckpointMeta>;
+        /// Warnings from opening (ignored reserved tensors).
+        pub fn warnings(&self) -> &[String];
+        /// Every tensor entry, in header order.
+        pub fn tensor_infos(&self) -> &[TensorInfo];
+        /// Entry of `name`.
+        pub fn info(&self, name: &str) -> Option<&TensorInfo>;
+        /// Full names in namespace `ns`, sorted.
+        pub fn names(&self, ns: Namespace) -> Vec<&str>;
+        /// True if the file has `ema.*` model tensors.
+        pub fn has_ema(&self) -> bool;
+        /// Decode a tensor (CPU).
+        pub fn tensor(&self, name: &str) -> Result<Tensor>;
+        /// Load the file into `model` under `no_grad` following docs/FORMAT.md's loading rules.
+        pub fn load(&self, model: &dyn Module, opts: &LoadOptions) -> Result<LoadReport>;
     }
 }
 

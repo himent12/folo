@@ -92,6 +92,10 @@ impl GradAccumulator {
         self.valid_bufs().collect()
     }
 
+    fn use_par(&self) -> bool {
+        self.valid_bufs().map(Tensor::numel).sum::<usize>() >= PAR_THRESHOLD
+    }
+
     fn fold_valid_bufs<T: Send, A>(
         &self,
         par: bool,
@@ -99,21 +103,10 @@ impl GradAccumulator {
         f: impl Fn(&Tensor) -> Result<T> + Sync,
         mut fold: impl FnMut(A, T) -> A,
     ) -> Result<A> {
-        if par {
-            let items: Vec<T> = folo_core::cpu::in_pool(|| {
-                self.slots
-                    .par_iter()
-                    .filter(|s| s.valid)
-                    .map(|s| {
-                        let _g = no_grad();
-                        f(s.buf.as_ref().expect("valid"))
-                    })
-                    .collect::<Result<Vec<_>>>()
-            })?;
-            Ok(items.into_iter().fold(init, fold))
-        } else {
-            self.valid_bufs().try_fold(init, |acc, b| Ok(fold(acc, f(b)?)))
+        if !par {
+            return self.valid_bufs().try_fold(init, |acc, t| Ok(fold(acc, f(t)?)));
         }
+        fold_tensors(&self.valid_bufs_vec(), true, init, f, fold)
     }
 
     /// Add the gradients of one backward pass, copying into private accumulation buffers.
@@ -121,8 +114,7 @@ impl GradAccumulator {
         let _g = no_grad();
         let pairs: Vec<(usize, &Tensor)> =
             self.slots.iter().enumerate().filter_map(|(i, s)| grads.get(&s.param).map(|g| (i, g))).collect();
-        let empty_snaps = self.snapshot_aliased_empty(&pairs)?;
-        self.add_valid_pairs(&pairs)?;
+        let empty_snaps = self.add_valid_pairs(&pairs)?;
         for (pos, &(i, g)) in pairs.iter().enumerate() {
             if !self.slots[i].valid {
                 let src = empty_snaps.get(pos).and_then(Option::as_ref).unwrap_or(g);
@@ -162,8 +154,7 @@ impl GradAccumulator {
         drop(grads);
 
         let all_pairs: Vec<(usize, &Tensor)> = extracted.iter().map(|(i, g)| (*i, g)).collect();
-        let empty_snaps = self.snapshot_aliased_empty(&all_pairs)?;
-        self.add_valid_pairs(&all_pairs)?;
+        let empty_snaps = self.add_valid_pairs(&all_pairs)?;
 
         for (pos, (i, g)) in extracted.into_iter().enumerate() {
             let s = &mut self.slots[i];
@@ -192,95 +183,90 @@ impl GradAccumulator {
         Ok(())
     }
 
-    fn snapshot_aliased_empty(&self, pairs: &[(usize, &Tensor)]) -> Result<Vec<Option<Tensor>>> {
-        if !pairs.iter().any(|&(i, _)| !self.slots[i].valid)
-            || !pairs.iter().any(|&(i, _)| self.slots[i].buf.is_some())
-        {
-            return Ok(Vec::new());
-        }
-        let written_keys: HashSet<usize> =
-            pairs.iter().filter_map(|&(i, _)| self.slots[i].buf.as_ref().map(storage_key)).collect();
-        let mut snaps = Vec::new();
-        for (pos, &(i, g)) in pairs.iter().enumerate() {
-            if !self.slots[i].valid && written_keys.contains(&storage_key(g)) {
-                if snaps.is_empty() {
-                    snaps.resize(pairs.len(), None);
-                }
-                snaps[pos] = Some(g.mul_scalar(1.0)?);
-            }
-        }
-        Ok(snaps)
-    }
-
-    fn add_valid_pairs(&mut self, pairs: &[(usize, &Tensor)]) -> Result<()> {
-        let mut written_keys = HashSet::new();
+    fn add_valid_pairs(&mut self, pairs: &[(usize, &Tensor)]) -> Result<Vec<Option<Tensor>>> {
+        let has_empty = pairs.iter().any(|&(i, _)| !self.slots[i].valid);
+        let mut all_keys = HashSet::new();
+        let mut valid_keys = HashSet::new();
         let mut valid_count = 0usize;
         for &(i, _) in pairs {
-            if self.slots[i].valid {
-                written_keys.insert(storage_key(self.slots[i].buf.as_ref().expect("valid")));
-                valid_count += 1;
+            if let Some(b) = &self.slots[i].buf {
+                let k = storage_key(b);
+                if has_empty {
+                    all_keys.insert(k);
+                }
+                if self.slots[i].valid {
+                    valid_keys.insert(k);
+                    valid_count += 1;
+                }
+            }
+        }
+        let mut empty_snaps = Vec::new();
+        if has_empty && !all_keys.is_empty() {
+            for (pos, &(i, g)) in pairs.iter().enumerate() {
+                if !self.slots[i].valid && all_keys.contains(&storage_key(g)) {
+                    if empty_snaps.is_empty() {
+                        empty_snaps.resize(pairs.len(), None);
+                    }
+                    empty_snaps[pos] = Some(g.mul_scalar(1.0)?);
+                }
             }
         }
         if valid_count == 0 {
-            return Ok(());
+            return Ok(empty_snaps);
         }
-        let mut snapshots: Vec<Option<Tensor>> = vec![None; pairs.len()];
+        let mut snapshots: Vec<Option<Tensor>> = Vec::new();
         for (pos, &(i, g)) in pairs.iter().enumerate() {
-            if self.slots[i].valid && written_keys.contains(&storage_key(g)) {
+            if self.slots[i].valid && valid_keys.contains(&storage_key(g)) {
+                if snapshots.is_empty() {
+                    snapshots.resize(pairs.len(), None);
+                }
                 snapshots[pos] = Some(g.mul_scalar(1.0)?);
             }
         }
-        let grad_at = |pos: usize| -> &Tensor { snapshots[pos].as_ref().unwrap_or(pairs[pos].1) };
-        let mut dev_done = vec![false; pairs.len()];
-
-        if pairs.iter().any(|&(i, _)| self.slots[i].valid && !self.slots[i].param.device().is_cpu()) {
-            let (mut idxs, mut bufs, mut gs) = (Vec::new(), Vec::new(), Vec::new());
-            for (pos, &(i, _)) in pairs.iter().enumerate() {
-                let s = &self.slots[i];
-                if s.valid && !s.param.device().is_cpu() {
-                    idxs.push(pos);
-                    bufs.push(s.buf.as_ref().expect("valid"));
-                    gs.push(grad_at(pos));
-                }
-            }
-            if !bufs.is_empty()
-                && Tensor::optimizer_step_many_(
-                    &bufs,
-                    &gs,
-                    &vec![Vec::new(); bufs.len()],
-                    &OptimStep::Axpby { a: 1.0, b: 1.0 },
-                )?
-            {
-                idxs.into_iter().for_each(|pos| dev_done[pos] = true);
+        let grad_at =
+            |pos: usize| -> &Tensor { snapshots.get(pos).and_then(Option::as_ref).unwrap_or(pairs[pos].1) };
+        let mut done = vec![false; pairs.len()];
+        let (mut idxs, mut bufs, mut gs) = (Vec::new(), Vec::new(), Vec::new());
+        for (pos, &(i, _)) in pairs.iter().enumerate() {
+            let s = &self.slots[i];
+            if s.valid && !s.param.device().is_cpu() {
+                idxs.push(pos);
+                bufs.push(s.buf.as_ref().expect("valid"));
+                gs.push(grad_at(pos));
             }
         }
-
-        if written_keys.len() == valid_count {
-            let cpu_fast_total: usize = pairs
+        let axpby = OptimStep::Axpby { a: 1.0, b: 1.0 };
+        if !bufs.is_empty()
+            && Tensor::optimizer_step_many_(&bufs, &gs, &vec![Vec::new(); bufs.len()], &axpby)?
+        {
+            idxs.into_iter().for_each(|pos| done[pos] = true);
+        }
+        if valid_keys.len() == valid_count {
+            let total: usize = pairs
                 .iter()
                 .enumerate()
                 .filter_map(|(pos, &(i, _))| {
-                    if dev_done[pos] || !self.slots[i].valid {
-                        return None;
+                    if !done[pos] && self.slots[i].valid {
+                        let (buf, g) = (self.slots[i].buf.as_ref().expect("valid"), grad_at(pos));
+                        is_cpu_fast_pair(buf, g).then(|| buf.numel())
+                    } else {
+                        None
                     }
-                    let (buf, g) = (self.slots[i].buf.as_ref().expect("valid"), grad_at(pos));
-                    is_cpu_fast_pair(buf, g).then_some(buf.numel())
                 })
                 .sum();
-            if cpu_fast_total >= PAR_THRESHOLD {
-                let mut fast_items: Vec<(&Tensor, &Tensor)> = Vec::with_capacity(valid_count);
+            if total >= PAR_THRESHOLD {
+                let mut fast = Vec::new();
                 for (pos, &(i, _)) in pairs.iter().enumerate() {
-                    if dev_done[pos] || !self.slots[i].valid {
-                        continue;
-                    }
-                    let (buf, g) = (self.slots[i].buf.as_ref().expect("valid"), grad_at(pos));
-                    if is_cpu_fast_pair(buf, g) {
-                        fast_items.push((buf, g));
-                        dev_done[pos] = true;
+                    if !done[pos] && self.slots[i].valid {
+                        let (buf, g) = (self.slots[i].buf.as_ref().expect("valid"), grad_at(pos));
+                        if is_cpu_fast_pair(buf, g) {
+                            done[pos] = true;
+                            fast.push((buf, g));
+                        }
                     }
                 }
                 folo_core::cpu::in_pool(|| {
-                    fast_items.par_iter().try_for_each(|&(buf, g)| -> Result<()> {
+                    fast.par_iter().try_for_each(|&(buf, g)| -> Result<()> {
                         let _g = no_grad();
                         g.with_f32_slice(|gs| buf.update_f32(|bs| axpby_slice(bs, gs, 1.0, 1.0)))??;
                         Ok(())
@@ -288,13 +274,12 @@ impl GradAccumulator {
                 })?;
             }
         }
-
         for (pos, &(i, _)) in pairs.iter().enumerate() {
-            if dev_done[pos] || !self.slots[i].valid {
+            if done[pos] || !self.slots[i].valid {
                 continue;
             }
             let (buf, g) = (self.slots[i].buf.as_ref().expect("valid"), grad_at(pos));
-            if !buf.device().is_cpu() && buf.optimizer_step_(g, &[], &OptimStep::Axpby { a: 1.0, b: 1.0 })? {
+            if !buf.device().is_cpu() && buf.optimizer_step_(g, &[], &axpby)? {
                 continue;
             }
             if is_cpu_fast_pair(buf, g) {
@@ -303,7 +288,7 @@ impl GradAccumulator {
                 buf.add_assign(g)?;
             }
         }
-        Ok(())
+        Ok(empty_snaps)
     }
 
     /// Move the tracked parameters and the accumulation buffers to `device`, in place.
@@ -345,7 +330,7 @@ impl GradAccumulator {
         {
             return Ok(n);
         }
-        let par = !self.on_device() && self.valid_bufs().map(Tensor::numel).sum::<usize>() >= PAR_THRESHOLD;
+        let par = !self.on_device() && self.use_par();
         self.fold_valid_bufs(par, ScaledSumSq::ZERO, scaled_sum_sq, ScaledSumSq::merge).map(ScaledSumSq::norm)
     }
 
@@ -381,9 +366,8 @@ impl GradAccumulator {
 
     fn scale_cpu_valid_f64(&self, c64: f64) -> Result<()> {
         let _g = no_grad();
-        let par = self.valid_bufs().map(Tensor::numel).sum::<usize>() >= PAR_THRESHOLD;
         self.fold_valid_bufs(
-            par,
+            self.use_par(),
             (),
             |b| {
                 if cpu_fast(&[b]) {
@@ -407,8 +391,7 @@ impl GradAccumulator {
             return Ok(true);
         }
         if !self.on_device() && self.valid_bufs().all(|b| cpu_fast(&[b])) {
-            let par = self.valid_bufs().map(Tensor::numel).sum::<usize>() >= PAR_THRESHOLD;
-            let unit = inv_scale == 1.0;
+            let (par, unit) = (self.use_par(), inv_scale == 1.0);
             if max_norm <= 0.0 {
                 return self.fold_valid_bufs(
                     par,
@@ -533,15 +516,12 @@ struct PeakSum {
 }
 
 fn device_peak_and_sum(bufs: &[&Tensor], allow_fallback: bool) -> Result<Option<PeakSum>> {
-    let cat = |v: Vec<Tensor>| -> Result<Tensor> {
-        let refs: Vec<&Tensor> = v.iter().collect();
-        Ok(Tensor::cat(&refs, 0)?)
-    };
     let peak = match Tensor::norm_partials_many(bufs, NormReduce::AbsMax, None)? {
         Some(p) => p.max_all()?,
         None if allow_fallback => {
-            cat(bufs.iter().map(|b| Ok(b.abs()?.max_all()?.reshape([1])?)).collect::<Result<Vec<_>>>()?)?
-                .max_all()?
+            let parts =
+                bufs.iter().map(|b| Ok(b.abs()?.max_all()?.reshape([1])?)).collect::<Result<Vec<_>>>()?;
+            Tensor::cat(&parts, 0)?.max_all()?
         }
         None => return Ok(None),
     };
@@ -550,11 +530,13 @@ fn device_peak_and_sum(bufs: &[&Tensor], allow_fallback: bool) -> Result<Option<
     let h = root.recip()?;
     let sum = match Tensor::norm_partials_many(bufs, NormReduce::ScaledSquares, Some(&h))? {
         Some(p) => p.sum_all()?,
-        None if allow_fallback => cat(bufs
-            .iter()
-            .map(|b| Ok(b.mul(&h)?.mul(&h)?.square()?.sum_all()?.reshape([1])?))
-            .collect::<Result<Vec<_>>>()?)?
-        .sum_all()?,
+        None if allow_fallback => {
+            let parts = bufs
+                .iter()
+                .map(|b| Ok(b.mul(&h)?.mul(&h)?.square()?.sum_all()?.reshape([1])?))
+                .collect::<Result<Vec<_>>>()?;
+            Tensor::cat(&parts, 0)?.sum_all()?
+        }
         None => return Ok(None),
     };
     Ok(Some(PeakSum { peak, one, root, h, sum }))
@@ -592,6 +574,29 @@ impl GradSource for GradAccumulator {
     }
 }
 
+fn fold_tensors<T: Send, A>(
+    tensors: &[&Tensor],
+    par: bool,
+    init: A,
+    f: impl Fn(&Tensor) -> Result<T> + Sync,
+    mut fold: impl FnMut(A, T) -> A,
+) -> Result<A> {
+    if par {
+        let items = folo_core::cpu::in_pool(|| {
+            tensors
+                .par_iter()
+                .map(|b| {
+                    let _g = no_grad();
+                    f(b)
+                })
+                .collect::<Result<Vec<_>>>()
+        })?;
+        Ok(items.into_iter().fold(init, fold))
+    } else {
+        tensors.iter().try_fold(init, |acc, b| Ok(fold(acc, f(b)?)))
+    }
+}
+
 /// The global L2 norm of the gradients of `params` found in `grads`.
 pub fn global_grad_norm(params: &[Tensor], grads: &dyn GradSource) -> Result<f64> {
     let gs: Vec<&Tensor> = params.iter().filter_map(|p| grads.grad(p)).collect();
@@ -603,14 +608,9 @@ pub fn global_grad_norm(params: &[Tensor], grads: &dyn GradSource) -> Result<f64
     {
         return Ok(n);
     }
-    let all_cpu = gs.iter().all(|g| g.device().is_cpu());
-    let total: usize = gs.iter().map(|g| g.numel()).sum();
-    if all_cpu && total >= PAR_THRESHOLD {
-        let partials: Vec<ScaledSumSq> =
-            folo_core::cpu::in_pool(|| gs.par_iter().map(|g| scaled_sum_sq(g)).collect::<Result<Vec<_>>>())?;
-        return Ok(partials.into_iter().fold(ScaledSumSq::ZERO, ScaledSumSq::merge).norm());
-    }
-    gs.iter().try_fold(ScaledSumSq::ZERO, |acc, &g| Ok(acc.merge(scaled_sum_sq(g)?))).map(ScaledSumSq::norm)
+    let par = gs.iter().all(|g| g.device().is_cpu())
+        && gs.iter().map(|g| g.numel()).sum::<usize>() >= PAR_THRESHOLD;
+    fold_tensors(&gs, par, ScaledSumSq::ZERO, scaled_sum_sq, ScaledSumSq::merge).map(ScaledSumSq::norm)
 }
 
 fn device_global_norm(bufs: &[&Tensor]) -> Result<Option<f64>> {
@@ -659,11 +659,13 @@ mod tests {
 
     #[test]
     fn clip_grad_norm_does_not_zero_finite_grads_when_norm_is_infinite() {
-        let p_fin = Tensor::from_vec(vec![1.0f32, 2.0], [2]).unwrap().requires_grad_();
-        let p_inf = Tensor::from_vec(vec![3.0f32, 4.0], [2]).unwrap().requires_grad_();
+        let (p_fin, p_inf) = (
+            Tensor::from_slice(&[1.0f32, 2.0], [2]).unwrap().requires_grad_(),
+            Tensor::from_slice(&[3.0f32, 4.0], [2]).unwrap().requires_grad_(),
+        );
         let mut acc = GradAccumulator::new(&[p_fin.clone(), p_inf.clone()]);
-        let g_fin = Tensor::from_vec(vec![3.0f32, -4.0], [2]).unwrap();
-        let g_inf = Tensor::from_vec(vec![f32::INFINITY, 1.0], [2]).unwrap();
+        let g_fin = Tensor::from_slice(&[3.0f32, -4.0], [2]).unwrap();
+        let g_inf = Tensor::from_slice(&[f32::INFINITY, 1.0], [2]).unwrap();
         let loss = p_fin
             .mul(&g_fin)
             .unwrap()
@@ -672,7 +674,6 @@ mod tests {
             .add(&p_inf.mul(&g_inf).unwrap().sum_all().unwrap())
             .unwrap();
         acc.add(&loss.backward().unwrap()).unwrap();
-
         let n = acc.clip_grad_norm(1.0).unwrap();
         assert!(n.is_infinite() && n.is_sign_positive(), "expected +Inf norm, got {n}");
         assert_eq!(acc.grad(&p_fin).unwrap().to_vec::<f32>().unwrap(), vec![3.0, -4.0]);

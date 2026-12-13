@@ -34,10 +34,7 @@ pub fn leaky_relu_gain(a: f64) -> f64 {
 
 fn fan(shape: &Shape, mode: FanMode) -> Result<usize> {
     let (fi, fo) = fans(shape);
-    let f = match mode {
-        FanMode::FanIn => fi,
-        FanMode::FanOut => fo,
-    };
+    let f = if mode == FanMode::FanIn { fi } else { fo };
     if f == 0 {
         return Err(Error::Invalid(format!("init: zero fan for shape {shape}")));
     }
@@ -92,11 +89,8 @@ pub fn orthogonal(shape: impl Into<Shape>, gain: f64, rng: &mut Rng) -> Result<T
     let shape = shape.into();
     let dims = shape.dims();
     let bad = |m: String| Error::Invalid(format!("init::orthogonal: {m}"));
-    if dims.len() < 2 {
-        return Err(bad(format!("expected rank >= 2 tensor, got shape {shape}")));
-    }
-    if dims.contains(&0) {
-        return Err(bad(format!("zero dimension in shape {shape}")));
+    if dims.len() < 2 || dims.contains(&0) {
+        return Err(bad(format!("expected rank >= 2 non-empty shape, got {shape}")));
     }
     if !(gain.is_finite() && (gain as f32).is_finite()) {
         return Err(bad(format!("gain must be finite in f32 range, got {gain}")));
@@ -118,13 +112,8 @@ pub fn orthogonal(shape: impl Into<Shape>, gain: f64, rng: &mut Rng) -> Result<T
         Tensor::randn([m, n], 0.0, 1.0, rng).to_vec::<f32>()?.into_iter().map(f64::from).collect();
     let q = householder_qr_thin_q(&mut a, m, n, gain);
     let out: Vec<f32> = if transposed {
-        let mut t = vec![0.0f32; total];
-        for i in 0..m {
-            for j in 0..n {
-                t[j * m + i] = q[i * n + j] as f32;
-            }
-        }
-        t
+        let q = &q;
+        (0..n).flat_map(|j| (0..m).map(move |i| q[i * n + j] as f32)).collect()
     } else {
         q.into_iter().map(|v| v as f32).collect()
     };
@@ -136,6 +125,22 @@ pub fn orthogonal(shape: impl Into<Shape>, gain: f64, rng: &mut Rng) -> Result<T
 
 fn householder_qr_thin_q(a: &mut [f64], m: usize, n: usize, gain: f64) -> Vec<f64> {
     debug_assert!(m >= n && a.len() == m * n);
+    macro_rules! apply_reflector {
+        ($mat:expr, $k:expr, $j_start:expr, $beta:expr) => {
+            for j in ($j_start)..n {
+                let mut dot = $mat[$k * n + j];
+                for i in ($k + 1)..m {
+                    dot += a[i * n + $k] * $mat[i * n + j];
+                }
+                let tau = $beta * dot;
+                $mat[$k * n + j] -= tau;
+                for i in ($k + 1)..m {
+                    $mat[i * n + j] -= tau * a[i * n + $k];
+                }
+            }
+        };
+    }
+
     let (mut betas, mut r_diag) = (vec![0.0f64; n], vec![0.0f64; n]);
     for k in 0..n {
         let scale = (k..m).fold(0.0f64, |acc, i| acc.max(a[i * n + k].abs()));
@@ -156,17 +161,7 @@ fn householder_qr_thin_q(a: &mut [f64], m: usize, n: usize, gain: f64) -> Vec<f6
         }
         let beta = 2.0 / v_norm_sq;
         betas[k] = beta;
-        for j in (k + 1)..n {
-            let mut dot = a[k * n + j];
-            for i in (k + 1)..m {
-                dot += a[i * n + k] * a[i * n + j];
-            }
-            let tau = beta * dot;
-            a[k * n + j] -= tau;
-            for i in (k + 1)..m {
-                a[i * n + j] -= tau * a[i * n + k];
-            }
-        }
+        apply_reflector!(a, k, k + 1, beta);
     }
 
     let mut q = vec![0.0f64; m * n];
@@ -174,20 +169,8 @@ fn householder_qr_thin_q(a: &mut [f64], m: usize, n: usize, gain: f64) -> Vec<f6
         q[i * n + i] = 1.0;
     }
     for k in (0..n).rev() {
-        let beta = betas[k];
-        if beta == 0.0 {
-            continue;
-        }
-        for j in k..n {
-            let mut dot = q[k * n + j];
-            for i in (k + 1)..m {
-                dot += a[i * n + k] * q[i * n + j];
-            }
-            let tau = beta * dot;
-            q[k * n + j] -= tau;
-            for i in (k + 1)..m {
-                q[i * n + j] -= tau * a[i * n + k];
-            }
+        if betas[k] != 0.0 {
+            apply_reflector!(q, k, k, betas[k]);
         }
     }
     for k in 0..n {
@@ -229,6 +212,10 @@ pub fn cls_bias_prior(num_classes: usize, stride: u32) -> f32 {
 mod tests {
     use super::*;
 
+    fn mean_sq(v: &[f32]) -> f64 {
+        v.iter().map(|&x| (x as f64).powi(2)).sum::<f64>() / v.len() as f64
+    }
+
     #[test]
     fn bounds_and_priors() {
         assert_eq!(fans(&Shape::new(&[16, 3, 3, 3])), (27, 144));
@@ -244,16 +231,11 @@ mod tests {
             assert!((cls_bias_prior(nc, s) - want).abs() < 1e-4);
         }
         let n = kaiming_normal([2000, 50], 0.0, FanMode::FanIn, &mut rng).unwrap().to_vec::<f32>().unwrap();
-        assert!(
-            (n.iter().map(|&x| (x as f64).powi(2)).sum::<f64>() / n.len() as f64 - 2.0 / 50.0).abs() < 2e-3
-        );
+        assert!((mean_sq(&n) - 2.0 / 50.0).abs() < 2e-3);
         let x = xavier_uniform([30, 20], 1.0, &mut rng).unwrap().to_vec::<f32>().unwrap();
         assert!(x.iter().all(|v| v.abs() <= (6.0f32 / 50.0).sqrt()));
         let xn = xavier_normal([400, 600], 1.0, &mut rng).unwrap().to_vec::<f32>().unwrap();
-        assert!(
-            (xn.iter().map(|&x| (x as f64).powi(2)).sum::<f64>() / xn.len() as f64 - 2.0 / 1000.0).abs()
-                < 1e-4
-        );
+        assert!((mean_sq(&xn) - 2.0 / 1000.0).abs() < 1e-4);
     }
 
     fn assert_gram(
@@ -276,8 +258,7 @@ mod tests {
 
     #[test]
     fn orthogonal_2d_4d_orthogonality_gain_and_determinism() {
-        let mut rng = Rng::seed(2026);
-        let gain_relu = leaky_relu_gain(0.0);
+        let (mut rng, gain_relu) = (Rng::seed(2026), leaky_relu_gain(0.0));
         for &(dims, gain) in &[
             (&[16, 16][..], 1.0),
             (&[16, 16], gain_relu),
@@ -290,9 +271,8 @@ mod tests {
             (&[8, 8], 0.0),
         ] {
             let w = orthogonal(dims, gain, &mut rng).unwrap();
-            assert_eq!(w.dims(), dims);
             let data = w.to_vec::<f32>().unwrap();
-            assert!(data.iter().all(|v| v.is_finite()));
+            assert!(w.dims() == dims && data.iter().all(|v| v.is_finite()));
             let (rows, cols) = (dims[0], dims[1..].iter().product());
             if rows >= cols {
                 assert_gram(cols, rows, |i, r| data[r * cols + i] as f64, gain, 1e-5, "W^T W");
@@ -314,24 +294,20 @@ mod tests {
 
     #[test]
     fn householder_qr_positive_diagonal_and_rank_deficient_orthogonality() {
-        let (m, n) = (10usize, 6usize);
-        let mut rng = Rng::seed(123);
+        let (m, n, mut rng) = (10usize, 6usize, Rng::seed(123));
         let orig: Vec<f64> = Tensor::randn([m, n], 0.0, 1.0, &mut rng)
             .to_vec::<f32>()
             .unwrap()
             .into_iter()
             .map(f64::from)
             .collect();
-        let mut work = orig.clone();
-        let q = householder_qr_thin_q(&mut work, m, n, 1.0);
-
+        let q = householder_qr_thin_q(&mut orig.clone(), m, n, 1.0);
         let mut r = vec![0.0f64; n * n];
         for i in 0..n {
             for j in 0..n {
                 r[i * n + j] = (0..m).map(|row| q[row * n + i] * orig[row * n + j]).sum();
             }
-            assert!(r[i * n + i] >= 0.0);
-            assert!((0..i).all(|j| r[i * n + j].abs() < 1e-12));
+            assert!(r[i * n + i] >= 0.0 && (0..i).all(|j| r[i * n + j].abs() < 1e-12));
         }
         for row in 0..m {
             for col in 0..n {
@@ -339,7 +315,6 @@ mod tests {
                 assert!((s - orig[row * n + col]).abs() < 1e-12);
             }
         }
-
         let q_zero = householder_qr_thin_q(&mut vec![0.0f64; m * n], m, n, 1.0);
         let mut rank1: Vec<f64> = (0..m * n).map(|idx| ((idx / n + 1) * (idx % n + 1)) as f64).collect();
         let q_rank1 = householder_qr_thin_q(&mut rank1, m, n, 1.0);

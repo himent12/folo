@@ -30,8 +30,10 @@ fn polynomial_schedule_identities_monotonicity_and_serde() {
     let poly1 = LrSchedule::new(DecayKind::Polynomial, 10, 13, lrf, 2.0, 0.1, 0.8).unwrap();
     let group = ParamGroup::new("decay", vec![("w".into(), Tensor::zeros([1]))]).lr(0.01).momentum(0.9);
     for t in 0..=130 {
-        assert!((poly1.lf(t) - lin.lf(t)).abs() < 1e-15, "poly(p=1) vs linear at t={t}");
-        assert!((poly1.lr_at(t, &group) - lin.lr_at(t, &group)).abs() < 1e-15);
+        assert!(
+            (poly1.lf(t) - lin.lf(t)).abs() < 1e-15
+                && (poly1.lr_at(t, &group) - lin.lr_at(t, &group)).abs() < 1e-15
+        );
     }
 
     for p in [0.5f64, 2.0, 3.5] {
@@ -39,11 +41,8 @@ fn polynomial_schedule_identities_monotonicity_and_serde() {
         assert_eq!(s.lf(0), 1.0);
         assert!((s.lf(50) - (lrf + (1.0 - lrf) * 0.5f64.powf(p))).abs() < 1e-15, "p={p} midpoint");
         assert!((s.lf(100) - lrf).abs() < 1e-15 && s.lf(101) == lrf, "p={p} end");
-        let mut prev = s.lf(0);
         for t in 1..=101 {
-            let cur = s.lf(t);
-            assert!(cur <= prev + 1e-15, "p={p} non-monotonic at t={t}");
-            prev = cur;
+            assert!(s.lf(t) <= s.lf(t - 1) + 1e-15, "p={p} t={t} non-monotone");
         }
     }
 
@@ -77,8 +76,7 @@ fn one_cycle_schedule_phases_inverse_momentum_and_serde() {
 
     assert!((s.lf(0) - init_f).abs() < 1e-15 && (s.lf(30) - 1.0).abs() < 1e-15);
     assert!((s.lf(100) - lrf).abs() < 1e-15 && s.lf(101) == s.lf(100));
-    assert!((1..=30).all(|t| s.lf(t) > s.lf(t - 1)));
-    assert!((31..=100).all(|t| s.lf(t) < s.lf(t - 1)));
+    assert!((1..=30).all(|t| s.lf(t) > s.lf(t - 1)) && (31..=100).all(|t| s.lf(t) < s.lf(t - 1)));
     assert!((s.lf(15) - 0.5 * (init_f + 1.0)).abs() < 1e-14 && (s.lf(65) - 0.5 * (1.0 + lrf)).abs() < 1e-14);
 
     for (t, want, tol) in
@@ -104,10 +102,12 @@ fn one_cycle_schedule_phases_inverse_momentum_and_serde() {
     let two = sched(DecayKind::OneCycle, 2, lrf, 0.85);
     assert!((two.lf(0) - init_f).abs() < 1e-15 && (two.lf(1) - lrf).abs() < 1e-15);
 
-    assert!(LrSchedule::with_warmup_iters(DecayKind::OneCycle, 100, 1, lrf, 10, 0.0, 0.85).is_err());
+    for (lrf_bad, warmup) in [(lrf, 10), (-0.01, 0), (1.5, 0)] {
+        assert!(
+            LrSchedule::with_warmup_iters(DecayKind::OneCycle, 100, 1, lrf_bad, warmup, 0.0, 0.85).is_err()
+        );
+    }
     assert!(LrSchedule::new(DecayKind::OneCycle, 10, 10, lrf, 1.0, 0.0, 0.85).is_err());
-    assert!(LrSchedule::with_warmup_iters(DecayKind::OneCycle, 100, 1, -0.01, 0, 0.0, 0.85).is_err());
-    assert!(LrSchedule::with_warmup_iters(DecayKind::OneCycle, 100, 1, 1.5, 0, 0.0, 0.85).is_err());
     for (pct, div) in [
         (0.0, 10.0),
         (1.0, 10.0),

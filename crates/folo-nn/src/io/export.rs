@@ -7,8 +7,9 @@ use std::path::Path;
 use folo_core::{DType, Tensor};
 
 use super::checkpoint::FileContents;
+use super::ensure_err;
 use super::file::{FoloFile, LoadOptions, ModelFile, Purpose, Source};
-use super::meta::{FileKind, FloatDType, Metadata};
+use super::meta::{FloatDType, Metadata};
 use super::safetensors;
 use super::task::FileMetadata;
 use crate::module::Module;
@@ -22,11 +23,7 @@ pub fn fuse_bn_tensors(tensors: Vec<(String, Tensor)>, eps: f64) -> Result<Vec<(
     let get = |name: &str| index.get(name).map(|&i| &tensors[i].1);
     let (mut fused, mut consumed) = (HashMap::new(), HashSet::new());
     for (name, _) in &tensors {
-        let Some(p) = (if name == "bn.weight" {
-            Some("")
-        } else {
-            name.strip_suffix("bn.weight").filter(|p| p.ends_with('.'))
-        }) else {
+        let Some(p) = name.strip_suffix("bn.weight").filter(|p| p.is_empty() || p.ends_with('.')) else {
             continue;
         };
         let need = |s: &str| -> Result<&Tensor> {
@@ -54,16 +51,14 @@ pub fn fuse_bn_tensors(tensors: Vec<(String, Tensor)>, eps: f64) -> Result<Vec<(
     }
     let mut out = Vec::with_capacity(tensors.len());
     for (name, t) in tensors {
-        if consumed.contains(&name) {
-            continue;
-        }
-        match fused.remove(&name) {
-            Some((w, b)) => {
-                let bias = format!("{}bias", name.strip_suffix("weight").expect("conv.weight"));
-                out.push((name, w));
-                out.push((bias, b));
+        if !consumed.contains(&name) {
+            match fused.remove(&name) {
+                Some((w, b)) => {
+                    let bias = format!("{}bias", name.strip_suffix("weight").expect("conv.weight"));
+                    out.extend([(name, w), (bias, b)]);
+                }
+                None => out.push((name, t)),
             }
-            None => out.push((name, t)),
         }
     }
     Ok(out)
@@ -104,9 +99,11 @@ fn weights_contents_any(meta: &FileMetadata, model: &dyn Module) -> Result<FileC
             DType::F16 => FloatDType::F16,
             _ => continue,
         };
-        if seen.is_some_and(|s| s != d) {
-            return Err(Error::Invalid(format!("mixed floating dtypes (at `{n}`): a .folo file has one")));
-        }
+        ensure_err!(
+            seen.is_none_or(|s| s == d),
+            Invalid,
+            "mixed floating dtypes (at `{n}`): a .folo file has one"
+        );
         seen = Some(d);
     }
     let mut m = meta.for_weights();
@@ -169,10 +166,7 @@ fn bn_eps_for(meta: &FileMetadata) -> Result<f64> {
             None => Ok(crate::BN_EPS),
             Some(v) => v
                 .as_f64()
-                .filter(|&eps| {
-                    let eps32 = eps as f32;
-                    eps > 0.0 && eps.is_finite() && eps32 > 0.0 && eps32.is_finite()
-                })
+                .filter(|&e| e > 0.0 && e.is_finite() && (e as f32) > 0.0 && (e as f32).is_finite())
                 .ok_or_else(|| {
                     Error::Metadata(
                         "folo.config.bn_eps must be a positive finite f32-representable number".into(),
@@ -189,24 +183,21 @@ fn export_contents_any(
     fuse: bool,
 ) -> Result<FileContents> {
     meta.validate()?;
-    let mut seen = std::collections::HashSet::with_capacity(tensors.len());
+    let mut seen = HashSet::with_capacity(tensors.len());
     for (n, _) in &tensors {
         super::file::validate_model_tensor_name(n)?;
-        if !seen.insert(n.as_str()) {
-            return Err(Error::Invalid(format!("duplicate model tensor name `{n}`")));
-        }
+        ensure_err!(seen.insert(n.as_str()), Invalid, "duplicate model tensor name `{n}`");
     }
     let tensors = if fuse && !meta.fused() {
         let before_len = tensors.len();
         let fused = fuse_bn_tensors(tensors, bn_eps_for(meta)?)?;
-        if matches!(meta, FileMetadata::Custom(_)) && fused.len() == before_len {
-            return Err(Error::Invalid(
-                "fuse = true on a custom-task model requires at least one `<prefix>.conv.weight` + \
-                 `<prefix>.bn.{weight,bias,running_mean,running_var}` Conv+BN pair; pass fuse = false for \
-                 models without BatchNorm"
-                    .into(),
-            ));
-        }
+        ensure_err!(
+            !(matches!(meta, FileMetadata::Custom(_)) && fused.len() == before_len),
+            Invalid,
+            "fuse = true on a custom-task model requires at least one `<prefix>.conv.weight` + \
+             `<prefix>.bn.{{weight,bias,running_mean,running_var}}` Conv+BN pair; pass fuse = false for \
+             models without BatchNorm"
+        );
         fused
     } else {
         tensors
@@ -219,7 +210,6 @@ fn export_contents_any(
         })
         .collect::<Result<Vec<_>>>()?;
     let mut m = meta.for_weights();
-    m.set_kind(FileKind::Weights);
     if fuse {
         m.set_fused(true);
     }

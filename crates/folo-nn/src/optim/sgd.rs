@@ -70,19 +70,8 @@ impl Sgd {
         let f16_shadows = if refresh_f16 { collect_f16_shadow_indices(groups, grads) } else { Vec::new() };
         let scale_of = |gi: usize| lr_scales.map_or(1.0, |s| s[gi]);
         let sgd_step = |gi: usize| {
-            let g = &groups[gi];
-            let (lr, momentum) = ((g.lr * scale_of(gi)) as f32, g.momentum as f32);
-            if g.decoupled_wd || g.cautious_wd {
-                OptimStep::SgdDecoupled {
-                    lr,
-                    momentum,
-                    wd_step: (g.lr * g.weight_decay) as f32,
-                    nesterov: g.nesterov,
-                    cautious: g.cautious_wd,
-                }
-            } else {
-                OptimStep::Sgd { lr, momentum, weight_decay: g.weight_decay as f32, nesterov: g.nesterov }
-            }
+            let (c, decoupled) = sgd_params(&groups[gi], scale_of(gi));
+            to_optim_step(c, decoupled)
         };
         let state = |gi: usize, pi: usize| -> Vec<&Tensor> {
             bufs[gi][pi].as_ref().filter(|_| groups[gi].momentum as f32 != 0.0).into_iter().collect()
@@ -109,7 +98,7 @@ impl Sgd {
     }
 }
 
-fn update_param(p: &Tensor, g: &Tensor, buf: Option<&Tensor>, grp: &ParamGroup, lr_scale: f64) -> Result<()> {
+fn sgd_params(grp: &ParamGroup, lr_scale: f64) -> (SgdParams, bool) {
     let decoupled = grp.decoupled_wd || grp.cautious_wd;
     let c = SgdParams {
         lr: (grp.lr * lr_scale) as f32,
@@ -118,6 +107,25 @@ fn update_param(p: &Tensor, g: &Tensor, buf: Option<&Tensor>, grp: &ParamGroup, 
         nesterov: grp.nesterov,
         cautious_wd: grp.cautious_wd,
     };
+    (c, decoupled)
+}
+
+fn to_optim_step(c: SgdParams, decoupled: bool) -> OptimStep {
+    if decoupled {
+        OptimStep::SgdDecoupled {
+            lr: c.lr,
+            momentum: c.mu,
+            wd_step: c.wd,
+            nesterov: c.nesterov,
+            cautious: c.cautious_wd,
+        }
+    } else {
+        OptimStep::Sgd { lr: c.lr, momentum: c.mu, weight_decay: c.wd, nesterov: c.nesterov }
+    }
+}
+
+fn update_param(p: &Tensor, g: &Tensor, buf: Option<&Tensor>, grp: &ParamGroup, lr_scale: f64) -> Result<()> {
+    let (c, decoupled) = sgd_params(grp, lr_scale);
     let fast_ok = buf.map_or_else(|| cpu_fast_disjoint(&[p], g), |b| cpu_fast_disjoint(&[p, b], g));
     if fast_ok {
         let kernel = match (decoupled, grp.cautious) {
@@ -137,18 +145,7 @@ fn update_param(p: &Tensor, g: &Tensor, buf: Option<&Tensor>, grp: &ParamGroup, 
     let g = g.to_dtype(DType::F32)?;
     if !grp.cautious && !p.device().is_cpu() {
         let state: Vec<&Tensor> = buf.filter(|_| c.mu != 0.0).into_iter().collect();
-        let step = if decoupled {
-            OptimStep::SgdDecoupled {
-                lr: c.lr,
-                momentum: c.mu,
-                wd_step: c.wd,
-                nesterov: c.nesterov,
-                cautious: c.cautious_wd,
-            }
-        } else {
-            OptimStep::Sgd { lr: c.lr, momentum: c.mu, weight_decay: c.wd, nesterov: c.nesterov }
-        };
-        if p.optimizer_step_(&g, &state, &step)? {
+        if p.optimizer_step_(&g, &state, &to_optim_step(c, decoupled))? {
             return Ok(());
         }
     }
@@ -253,9 +250,14 @@ impl Optimizer for Sgd {
         let _g = folo_core::no_grad();
         for (gi, pi, _, t) in loaded {
             let p = &self.groups[gi].params[pi].1;
-            let b = Tensor::zeros_with(p.shape(), DType::F32, p.device())?;
-            b.copy_from(&t.to_device(p.device())?)?;
-            self.bufs[gi][pi] = Some(b);
+            let src = t.to_device(p.device())?;
+            if let Some(b) = &self.bufs[gi][pi] {
+                b.copy_from(&src)?;
+            } else {
+                let b = Tensor::zeros_with(p.shape(), DType::F32, p.device())?;
+                b.copy_from(&src)?;
+                self.bufs[gi][pi] = Some(b);
+            }
         }
         self.step = step;
         Ok(())
