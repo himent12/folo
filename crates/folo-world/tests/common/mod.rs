@@ -242,13 +242,25 @@ pub fn assert_param_grads_close(
     gc: &folo_core::Grads,
     gg: &folo_core::Grads,
     tol: f32,
+    require_all: bool,
     label: &str,
 ) {
+    let mut checked = 0usize;
     for ((name, pc), (_, pg)) in cpu_m.named_parameters().into_iter().zip(gpu_m.named_parameters()) {
-        if let (Some(g_ref), Some(g_got)) = (gc.get(&pc), gg.get(&pg)) {
-            assert_close(g_got, g_ref, tol, tol, &format!("{label} {name}"));
+        match (gc.get(&pc), gg.get(&pg)) {
+            (Some(g_ref), Some(g_got)) => {
+                assert_close(g_got, g_ref, tol, tol, &format!("{label} {name}"));
+                checked += 1;
+            }
+            (None, None) if !require_all => {}
+            (r, g) => panic!(
+                "{label} {name}: grad presence mismatch (ref={}, got={}, require_all={require_all})",
+                r.is_some(),
+                g.is_some()
+            ),
         }
     }
+    assert!(checked > 0, "{label}: no parameter gradients checked");
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -306,7 +318,7 @@ pub fn assert_gpu_world_model_parity<W: WorldModel>(
         .unwrap();
     assert!((lg.total_value - lc.total_value).abs() < tol);
     let (gc, gg) = (lc.total.backward().unwrap(), lg.total.backward().unwrap());
-    assert_param_grads_close(cpu_model, gpu_model, &gc, &gg, grad_tol, "gpu grad");
+    assert_param_grads_close(cpu_model, gpu_model, &gc, &gg, grad_tol, true, "gpu grad");
 }
 
 pub fn assert_rollout_gpu_parity<W: WorldModel>(

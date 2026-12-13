@@ -260,7 +260,7 @@ impl WorldModel for DiTWorldModel {
             c_z,
             self.config.base.context_channels(),
             p,
-            &format!("patch_size ({p})"),
+            format_args!("patch_size ({p})"),
             self.spatial_memory.is_none() && memory.is_some(),
             "DiTWorldModel",
         )?;

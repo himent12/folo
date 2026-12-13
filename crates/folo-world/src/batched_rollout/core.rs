@@ -198,7 +198,7 @@ impl BatchedRolloutCore {
             validate_context_actions_len(
                 frames.len(),
                 context_actions.len(),
-                &format!("BatchedRolloutCore::reset_batch_frames_with_actions: branch {branch}"),
+                format_args!("BatchedRolloutCore::reset_batch_frames_with_actions: branch {branch}"),
             )?;
             frame_slices.push(frames);
             action_slices.push(context_actions);
@@ -541,6 +541,7 @@ impl BatchedRolloutCore {
                 use_history,
                 decode_frames,
                 tile_z0,
+                true,
                 "BatchedRolloutEngine::step_batch",
             )?;
             if let Some(ah) = out.next_action_history {

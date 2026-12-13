@@ -99,5 +99,5 @@ fn dit_gpu_parity_and_forward_plans_run_many() {
         (l.total_value, l.total.backward().unwrap())
     });
     assert!((lc - lp).abs() < 1e-3);
-    assert_param_grads_close(&gamp, &gamp, &gp, &gc, 5e-3, "amp ckpt");
+    assert_param_grads_close(&gamp, &gamp, &gp, &gc, 5e-3, true, "amp ckpt");
 }

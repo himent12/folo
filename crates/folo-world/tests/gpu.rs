@@ -124,7 +124,7 @@ fn gpu_fused_adagn_resblock_and_world_vae_match_unfused_reference() {
         let gg = yg.backward_with(&gog).unwrap();
         assert_close(gg.get(&xg).unwrap(), g_ref.get(&xc).unwrap(), gatol, gatol, &format!("adagn dx {dt}"));
         assert_close(gg.get(&cg).unwrap(), g_ref.get(&cc).unwrap(), gatol, gatol, &format!("adagn dc {dt}"));
-        assert_param_grads_close(&blk_ref, &blk, &g_ref, &gg, gatol, &format!("adagn {dt}"));
+        assert_param_grads_close(&blk_ref, &blk, &g_ref, &gg, gatol, true, &format!("adagn {dt}"));
 
         // 2. WorldVae GPU fwd+bwd parity vs CPU.
         let vcfg = WorldVaeConfig::new(4, 4).with_base_channels(16).with_groups(8);
@@ -154,7 +154,7 @@ fn gpu_fused_adagn_resblock_and_world_vae_match_unfused_reference() {
             gatol,
             &format!("vae dimg {dt}"),
         );
-        assert_param_grads_close(&cpu_vae, &gpu_vae, &g_c, &g_g, gatol, &format!("vae {dt}"));
+        assert_param_grads_close(&cpu_vae, &gpu_vae, &g_c, &g_g, gatol, true, &format!("vae {dt}"));
         assert_eq!(
             gpu_vae.decode(&gpu_vae.encode(&img_g.detach()).unwrap()).unwrap().dims(),
             &[2, 3, 16, 16]
@@ -244,7 +244,7 @@ fn gpu_fused_dit_block_and_world_model_parity_trace_and_plans() {
             gatol,
             &format!("dit_blk dc {dt}"),
         );
-        assert_param_grads_close(&blk_ref, &blk, &g_ref, &gg, gatol, &format!("dit_blk {dt}"));
+        assert_param_grads_close(&blk_ref, &blk, &g_ref, &gg, gatol, true, &format!("dit_blk {dt}"));
     }
 
     // 2. DiTWorldModel fused GPU fwd+bwd parity (F32, F16, AMP) + isolated dispatch trace & ForwardPlans.
@@ -289,7 +289,7 @@ fn gpu_fused_dit_block_and_world_model_parity_trace_and_plans() {
         assert_close(yg.reward.as_ref().unwrap(), yc.reward.as_ref().unwrap(), atol, atol, "dit rew");
         let gg = sq_mean_pair(&yg.velocity, yg.reward.as_ref().unwrap()).backward().unwrap();
         assert_close(gg.get(&xg).unwrap(), gc.get(&xc).unwrap(), gatol, gatol, "dit dx");
-        assert_param_grads_close(&cpu_dit, &gdit, &gc, &gg, gatol, "dit");
+        assert_param_grads_close(&cpu_dit, &gdit, &gc, &gg, gatol, false, "dit");
     }
 
     // Isolated dispatch trace & ForwardPlans::run_many replay on private GPU context.

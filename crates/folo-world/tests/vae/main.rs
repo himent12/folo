@@ -43,6 +43,7 @@ pub(crate) fn check_vae_cpu_gpu_parity(
     vcfg: &WorldVaeConfig,
     dev: Device,
     seed: u64,
+    total_tol: f32,
     grad_tol: f32,
     rng: &mut Rng,
 ) -> (WorldVae, WorldVae) {
@@ -63,7 +64,7 @@ pub(crate) fn check_vae_cpu_gpu_parity(
     assert!(
         (lg.ssim_loss - lc.ssim_loss).abs() < 3e-3
             && (lg.laplacian - lc.laplacian).abs() < 3e-3
-            && (lg.total_value - lc.total_value).abs() < 5e-3
+            && (lg.total_value - lc.total_value).abs() < total_tol
     );
     let (gc, gg) = (lc.total.backward().unwrap(), lg.total.backward().unwrap());
     for ((n, pc), (_, pg)) in cpu_v.named_parameters().into_iter().zip(gpu_v.named_parameters()) {
@@ -445,7 +446,7 @@ fn gpu_latent_vae_and_rollout_parity_with_forward_plans() {
     let Some(dev) = gpu() else { return };
     let mut rng = Rng::seed(2027);
     let vcfg = WorldVaeConfig::new(8, 8).with_base_channels(8).with_groups(4);
-    let (cpu_vae, gpu_vae) = check_vae_cpu_gpu_parity(&vcfg, dev, 55, 1e-2, &mut rng);
+    let (cpu_vae, gpu_vae) = check_vae_cpu_gpu_parity(&vcfg, dev, 55, 3e-3, 1e-2, &mut rng);
 
     // 64x64 latent GPU-vs-CPU rollout parity + ForwardPlans replays >= 2.
     let fcfg_64 = tiny_cfg(64, 2, 5).with_latent_channels(8).with_reward_done(true);

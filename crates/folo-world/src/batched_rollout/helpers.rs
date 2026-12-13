@@ -100,7 +100,7 @@ pub(crate) fn encode_context_rgb<W: WorldModel>(
 pub(crate) fn validate_context_actions_len(
     frames_len: usize,
     actions_len: usize,
-    caller: &str,
+    caller: impl std::fmt::Display,
 ) -> Result<()> {
     let max_actions = frames_len.saturating_sub(1);
     if actions_len > max_actions {
@@ -553,6 +553,7 @@ pub(crate) fn run_planned_rollout_step<W: WorldModel>(
     use_history: bool,
     decode_frames: bool,
     tile_z0: bool,
+    check_schema_stability: bool,
     caller: &str,
 ) -> Result<PlannedStepOutput> {
     let codec = model.codec();
@@ -691,7 +692,8 @@ pub(crate) fn run_planned_rollout_step<W: WorldModel>(
             out.push(next_mem);
             mask |= SLOT_NEXT_MEMORY;
         }
-        if let Some(prev) = expected_mask
+        if check_schema_stability
+            && let Some(prev) = expected_mask
             && prev != mask
         {
             return Err(WorldError::Invalid(format!(

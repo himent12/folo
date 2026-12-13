@@ -6,7 +6,7 @@ use folo_data::world::SequenceBatch;
 
 use crate::error::Result;
 use crate::model::{WorldModel, match_dtype};
-use crate::train::batch::{merge_selected_lanes, predict_self_forcing_frame, select_rows};
+use crate::train::batch::{lane_indices_tensor, merge_selected_lanes, predict_self_forcing_frame};
 
 /// Deterministically select eligible non-boundary, unpadded batch lanes for BPTT Self-Forcing.
 pub(super) fn select_bptt_sf_lanes(
@@ -61,10 +61,11 @@ pub(super) fn apply_bptt_self_forcing<W: WorldModel + ?Sized>(
     let (in_ctx, in_act, in_h) = if all_selected {
         (prev_ctx.clone(), prev_act.clone(), prev_h_in.cloned())
     } else {
+        let idx = lane_indices_tensor(selected_lanes, device)?;
         (
-            select_rows(prev_ctx, selected_lanes, device)?,
-            select_rows(prev_act, selected_lanes, device)?,
-            prev_h_in.map(|hm| select_rows(hm, selected_lanes, device)).transpose()?,
+            prev_ctx.index_select(0, &idx)?,
+            prev_act.index_select(0, &idx)?,
+            prev_h_in.map(|hm| hm.index_select(0, &idx)).transpose()?,
         )
     };
     let x_self = predict_self_forcing_frame(

@@ -398,7 +398,7 @@ fn gpu_pixel_shuffle_vae_parity_amp_and_forward_plans() {
         .with_base_channels(8)
         .with_groups(4)
         .with_upsample(VaeUpsample::PixelShuffle);
-    let _ = check_vae_cpu_gpu_parity(&vcfg, dev, 61, 1.5e-2, &mut rng);
+    let _ = check_vae_cpu_gpu_parity(&vcfg, dev, 61, 5e-3, 1.5e-2, &mut rng);
     check_ssim_flat_and_nan(dev, "gpu");
 
     // PixelShuffle ForwardPlans::run_many (F32 & F16) + GPU AMP trainer.

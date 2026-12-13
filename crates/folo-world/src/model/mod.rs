@@ -296,7 +296,7 @@ pub(crate) fn validate_xt_and_context(
     c_z: usize,
     expected_cc: usize,
     align: usize,
-    align_label: &str,
+    align_label: impl std::fmt::Display,
     stateless_has_memory: bool,
     caller: &str,
 ) -> Result<(usize, usize, usize)> {

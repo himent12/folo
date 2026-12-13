@@ -399,6 +399,7 @@ impl<W: WorldModel> RolloutEngine<W> {
                 use_history,
                 true,
                 false,
+                false,
                 "RolloutEngine::step",
             )?;
             if let Some(ah) = out.next_action_history {

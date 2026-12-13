@@ -10,9 +10,14 @@ use crate::config::{WorldActionConfig, WorldModelConfig};
 use crate::error::{Result, WorldError};
 use crate::model::{WorldModel, match_dtype};
 
+/// Build a 1D `U32` batch-row index tensor on `device`.
+pub(super) fn lane_indices_tensor(lanes: &[u32], device: Device) -> Result<Tensor> {
+    to_device_if_needed(Tensor::from_slice(lanes, [lanes.len()])?, device)
+}
+
 /// Gather batch rows `lanes` from `tensor` on `device`.
 pub(super) fn select_rows(tensor: &Tensor, lanes: &[u32], device: Device) -> Result<Tensor> {
-    let idx = to_device_if_needed(Tensor::from_slice(lanes, [lanes.len()])?, device)?;
+    let idx = lane_indices_tensor(lanes, device)?;
     Ok(tensor.index_select(0, &idx)?)
 }
 
@@ -326,10 +331,8 @@ pub(super) fn apply_self_forcing<W: WorldModel + ?Sized>(
             let (in_ctx, in_act) = if all_selected {
                 (cur_ctx.clone(), chain.actions[step].clone())
             } else {
-                (
-                    select_rows(&cur_ctx, &selected_lanes, device)?,
-                    select_rows(&chain.actions[step], &selected_lanes, device)?,
-                )
+                let idx = lane_indices_tensor(&selected_lanes, device)?;
+                (cur_ctx.index_select(0, &idx)?, chain.actions[step].index_select(0, &idx)?)
             };
             let x_self = predict_self_forcing_frame(
                 model,
@@ -518,10 +521,12 @@ mod tests {
         );
         let ((_, _, act_d, _, _), prev_d) =
             unpack_batch(&batch_d, &cfg_d, 0, false, false, true, Device::Cpu).unwrap();
-        assert!(prev_d.is_none() && act_d.to_vec::<u32>().unwrap() == vec![5, 1, 3]);
+        assert!(
+            prev_d.is_none() && act_d.dims() == [1, 3] && act_d.to_vec::<u32>().unwrap() == vec![5, 1, 3]
+        );
         let (_, _, act_d_iso, _, _) =
             unpack_target_step(&batch_d, 0, &cfg_d, false, false, true, Device::Cpu).unwrap();
-        assert_eq!(act_d_iso.to_vec::<u32>().unwrap(), vec![5, 1, 3]);
+        assert!(act_d_iso.dims() == [1, 3] && act_d_iso.to_vec::<u32>().unwrap() == vec![5, 1, 3]);
 
         let batch_c = mk_batch(
             [1, 4, 3, 8, 8],
@@ -536,10 +541,16 @@ mod tests {
             WorldModelConfig::new(WorldScale::TinyTest, [8, 8], 3, WorldActionConfig::Continuous { dim: 2 });
         let ((_, _, act_c, _, _), _) =
             unpack_batch(&batch_c, &cfg_c, 0, false, false, false, Device::Cpu).unwrap();
-        assert_eq!(act_c.to_vec::<f32>().unwrap(), vec![0.0, 0.0, 0.0, 0.25, -0.5, 1.0, 0.1, 0.2, 1.0]);
+        assert!(
+            act_c.dims() == [1, 3, 3]
+                && act_c.to_vec::<f32>().unwrap() == vec![0.0, 0.0, 0.0, 0.25, -0.5, 1.0, 0.1, 0.2, 1.0]
+        );
         let (_, _, act_c_iso, _, _) =
             unpack_target_step(&batch_c, 0, &cfg_c, false, false, true, Device::Cpu).unwrap();
-        assert_eq!(act_c_iso.to_vec::<f32>().unwrap(), vec![0.0, 0.0, 0.0, 0.25, -0.5, 1.0, 0.1, 0.2, 1.0]);
+        assert!(
+            act_c_iso.dims() == [1, 3, 3]
+                && act_c_iso.to_vec::<f32>().unwrap() == vec![0.0, 0.0, 0.0, 0.25, -0.5, 1.0, 0.1, 0.2, 1.0]
+        );
 
         // 2. Two-step chain preserves terminal target and masks padded lane.
         let plane = 3 * 64;

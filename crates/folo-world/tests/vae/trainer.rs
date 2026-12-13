@@ -15,7 +15,7 @@ use folo_world::{
     load_world_vae,
 };
 
-use crate::common::{f32s, state_bits, tiny_vae_train_cfg};
+use crate::common::{f32s, record_env_dataset, state_bits, tiny_vae_train_cfg};
 use crate::synth_arena_dataset;
 
 macro_rules! delegate_world_dataset_meta {
@@ -288,7 +288,7 @@ fn vae_trainer_preserves_earlier_best_and_respects_stop_flags() {
 
     // 1. Earlier best_epoch=1 preserved on disk while calibrating latent_scale.
     let val: Arc<dyn WorldDataset> = Arc::new(ShiftingValDataset {
-        inner: synth_arena_dataset(1, 2, 32, 0),
+        inner: record_env_dataset("arena", 32, 1, 1, 0, Split::Val),
         frames_per_ep: 2,
         reads: AtomicUsize::new(0),
     });
