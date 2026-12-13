@@ -97,13 +97,7 @@ impl FoloApp {
         .into_iter()
         .cloned()
         .collect();
-        let selection = is_filtered.then(|| {
-            super::compare::data::default_compare_models(
-                &self.store,
-                &filtered,
-                filtered.first().filter(|_| filtered.len() == 1).map(|m| m.id.as_str()),
-            )
-        });
+        let selection = is_filtered.then(|| filtered.iter().map(|m| m.id.clone()).collect::<Vec<_>>());
         let mut header_actions = Vec::new();
         {
             let mut u = self.mctx(window, cx);
@@ -116,10 +110,8 @@ impl FoloApp {
                         Some("icons/git-compare-arrows.svg"),
                         filtered.is_empty().then_some("Clear filters to compare models"),
                         move |t, w, cx| {
-                            if let Some(ids) = &selection {
-                                t.model_compare.ids.clone_from(ids);
-                            }
                             t.open_model_compare(None, w, cx);
+                            t.model_compare.from_filter.clone_from(&selection);
                         },
                     )
                     .into_any_element(),

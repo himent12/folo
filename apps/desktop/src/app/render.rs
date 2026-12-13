@@ -467,9 +467,8 @@ impl FoloApp {
         if self.route == Route::ModelCompare && plain && key == "b" && self.model_compare.ids.len() >= 2 {
             if !ev.is_held {
                 self.model_compare.ids.rotate_left(1);
-                let first = &self.model_compare.ids[0];
-                window.focus(&self.fh(format!("model-cmp-open-{first}"), cx));
-                cx.notify();
+                let key = format!("model-cmp-open-{}", self.model_compare.ids[0]);
+                self.focus_key_and_reveal(&key, window, cx);
             }
             cx.stop_propagation();
             return;

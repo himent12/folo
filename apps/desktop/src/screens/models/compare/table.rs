@@ -4,7 +4,7 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::api::{Model, ModelEval, Split};
-use crate::screens::models::groups::eval_set;
+use crate::screens::models::groups::{eval_set, eval_set_with_report};
 use crate::store::Store;
 
 use super::ModelCompareState;
@@ -130,7 +130,14 @@ impl Comparison {
         {
             warnings.push("Saved scores may cover different datasets or splits. Compare them with care.");
         }
-        if reports.iter().flatten().any(|r| r.split == Some(Split::Train) || r.split_fallback.is_some()) {
+        if models.iter().zip(&saved).zip(&reports).any(|((m, set), report)| {
+            set.ranked && report.is_some() && set.key != eval_set_with_report(store, m, *report).key
+        }) {
+            warnings.push("A current evaluation uses a different dataset or split from its saved scores.");
+        }
+        if saved.iter().any(|s| s.ranked && s.key.ends_with(":train"))
+            || reports.iter().flatten().any(|r| r.split == Some(Split::Train) || r.split_fallback.is_some())
+        {
             warnings.push("Training scores measure fit on images the model trained on.");
         }
         if base.is_some() && reports.iter().zip(&comparable).any(|(r, ok)| r.is_some() && !*ok) {

@@ -14,6 +14,8 @@ use crate::store::{Load, Store};
 pub struct ModelCompareState {
     /// Ordered model ids. Slot zero is the baseline.
     pub ids: Vec<String>,
+    /// Models visible under a list filter, resolved once the run and dataset lists are available.
+    pub(crate) from_filter: Option<Vec<String>>,
     /// Show AP at 0.5 IoU instead of the mean over 0.5 through 0.95.
     pub(super) ap50: bool,
     reads: HashMap<String, Read>,
@@ -127,6 +129,18 @@ mod tests {
     use super::*;
     use crate::api::ApiError;
     use crate::app::test_helpers::AppHarness;
+
+    #[test]
+    fn comparison_waits_for_context_and_recovers_when_the_dataset_list_fails() {
+        let mut h = AppHarness::open();
+        h.mutate_settle(|app| app.store.datasets = Load::Loading);
+        h.drive_settle(|app, w, cx| app.open_model_compare(Some("m_7c12".into()), w, cx));
+        h.check(|app| app.model_compare.reads.is_empty() && app.model_compare.ids.len() == 1);
+        h.mutate_settle(|app| app.store.datasets = Load::Failed(ApiError::new("failed", "test")));
+        h.assert_mounted(&["model-cmp-retry"]);
+        h.activate_settle("model-cmp-retry");
+        h.check(|app| app.model_compare.ids.len() == 2 && app.model_compare_export_inputs().is_some());
+    }
 
     #[test]
     fn group_refreshes_on_add_but_not_on_reorder_and_failed_reads_retry_alone() {

@@ -48,9 +48,13 @@ fn disambiguate(chosen: &mut [Model], all: &[Model]) {
     let duplicates = duplicate_names(all);
     for model in chosen {
         if duplicates.contains(model.name.as_str()) {
-            model.name = format!("{} ({})", model.name, model.id);
+            model.name = format!("{} · {}", model.id, model.name);
         }
     }
+}
+
+fn missing_delta(t: &Theme, slot: usize) -> Option<Div> {
+    (slot > 0).then(|| text(ty::XS, t.text_tertiary).w_fix(46.).text_right().child("—"))
 }
 
 fn delta_span(t: &Theme, d: f32, decimals: usize, dir: bool) -> Div {
@@ -62,7 +66,11 @@ fn delta_span(t: &Theme, d: f32, decimals: usize, dir: bool) -> Div {
     } else {
         t.danger_text
     };
-    text(ty::XS, ink).tnum().child(if decimals == 2 { fmt_signed_delta2(d) } else { fmt_signed_delta(d) })
+    text(ty::XS, ink).tnum().w_fix(46.).text_right().child(if decimals == 2 {
+        fmt_signed_delta2(d)
+    } else {
+        fmt_signed_delta(d)
+    })
 }
 
 // Keep enough room for the score and signed difference on a four-model laptop view.
@@ -107,9 +115,7 @@ impl FoloApp {
             self.model_compare.ids.retain(|id| id != &sid);
             self.model_compare.ids.insert(0, sid);
         }
-        if let Some(models) = self.store.models.ready().cloned() {
-            reconcile_compare_models(&mut self.model_compare.ids, &self.store, &models);
-        }
+        self.model_compare.from_filter = None;
         self.navigate(Route::ModelCompare, window, cx);
     }
 
@@ -136,6 +142,8 @@ impl FoloApp {
     }
 
     fn model_compare_export_inputs(&self) -> Option<CompareExportInputs> {
+        self.store.runs.ready()?;
+        self.store.datasets.ready()?;
         let all = self.store.models.ready()?;
         let mut ids = self.model_compare.ids.clone();
         reconcile_compare_models(&mut ids, &self.store, all);
@@ -221,7 +229,8 @@ impl FoloApp {
 
     pub fn model_compare_view(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let t = theme(cx);
-        let all_models = self.store.models.ready().cloned();
+        let context_ready = self.store.runs.ready().is_some() && self.store.datasets.ready().is_some();
+        let all_models = self.store.models.ready().filter(|_| context_ready).cloned();
         let back_btn = self
             .mctx(window, cx)
             .sec("model-cmp-back", "All models", Some("icons/arrow-left.svg"), |t, w, cx| {
@@ -231,13 +240,34 @@ impl FoloApp {
 
         let Some(all) = all_models else {
             let header = page_header(&t, "Compare models", "Loading…", vec![back_btn]);
-            if let Some(e) = self.store.models.error().cloned() {
-                let err = self.error_panel(&e, "model-cmp-retry", window, cx);
+            if let Some(e) = self
+                .store
+                .models
+                .error()
+                .or_else(|| self.store.runs.error())
+                .or_else(|| self.store.datasets.error())
+            {
+                let err = self.error_panel_for(
+                    Some("Could not load comparison details"),
+                    e,
+                    "model-cmp-retry",
+                    window,
+                    cx,
+                );
                 return self.page_frame(&t, header, err, cx);
             }
             return self.page_frame(&t, header, panel(&t).child(loading_rows(&t, "model-cmp", 4)), cx);
         };
 
+        if let Some(ids) = self.model_compare.from_filter.take() {
+            let candidates =
+                ids.iter().filter_map(|id| all.iter().find(|m| m.id == *id).cloned()).collect::<Vec<_>>();
+            self.model_compare.ids = data::default_compare_models(
+                &self.store,
+                &candidates,
+                candidates.first().filter(|_| candidates.len() == 1).map(|m| m.id.as_str()),
+            );
+        }
         reconcile_compare_models(&mut self.model_compare.ids, &self.store, &all);
         let mut chosen: Vec<Model> = self
             .model_compare
@@ -272,7 +302,7 @@ impl FoloApp {
                 ("model-cmp-copy-csv", "Copy CSV", Btn::Secondary, "icons/copy.svg", false, false),
                 ("model-cmp-save-csv", "Save CSV", Btn::Secondary, "icons/download.svg", false, true),
                 ("model-cmp-copy-md", "Copy Markdown", Btn::Secondary, "icons/file-text.svg", true, false),
-                ("model-cmp-save-md", "Save Markdown", Btn::Primary, "icons/download.svg", true, true),
+                ("model-cmp-save-md", "Save Markdown", Btn::Secondary, "icons/download.svg", true, true),
             ]
             .into_iter()
             .map(|(k, lbl, kind, ic, md, save)| {
@@ -331,7 +361,7 @@ impl FoloApp {
                     .as_ref()
                     .map_or_else(|| arch.into(), |x| format!("{arch} · mAP {}", f3(x.map50_95)));
                 let title = if duplicates.contains(m.name.as_str()) {
-                    format!("{} ({})", m.name, m.id)
+                    format!("{} · {}", m.id, m.name)
                 } else {
                     m.name.clone()
                 };
@@ -378,7 +408,7 @@ impl FoloApp {
                         }
                     }),
                 );
-                div().w(px(188.)).child(menu)
+                div().w(px(if chosen.len() >= 3 { 138. } else { 188. })).child(menu)
             } else {
                 sm(t.text_primary, m.name.clone()).med().max_w(px(180.)).ellipsis()
             };
@@ -424,7 +454,7 @@ impl FoloApp {
                     .pad_xy(10., 6.)
                     .surface_box(t.bg_raised, if is_base { t.accent_line } else { t.line_subtle }, radius::MD)
                     .child(picker)
-                    .child(arch_badge(t, arch))
+                    .when(chosen.len() == 2, |d| d.child(arch_badge(t, arch)))
                     .when(is_base, |d| d.child(badge(t, "Baseline", Tone::Accent)))
                     .children(base_btn)
                     .child(open_btn)
@@ -454,7 +484,7 @@ impl FoloApp {
                     }
                 }),
             );
-            bar = bar.child(div().w(px(220.)).child(adder));
+            bar = bar.child(div().w(px(if chosen.len() >= 3 { 132. } else { 220. })).child(adder));
         }
         bar.into_any_element()
     }
@@ -467,7 +497,7 @@ impl FoloApp {
         comparison: &Comparison,
         lead_w: f32,
     ) -> (AnyElement, AnyElement) {
-        let same_set = comparison.warnings.is_empty();
+        let same_set = !self.model_compare.pending() && comparison.warnings.is_empty();
         let row_frame = |label: &'static str, cells: Vec<AnyElement>| {
             let mut r = row_rule(t, 12.)
                 .min_h(px(36.))
@@ -504,9 +534,10 @@ impl FoloApp {
                     let delta = (i > 0)
                         .then(|| val.zip(base))
                         .flatten()
-                        .map(|(v, b)| delta_span(t, v - b, d, dir && same_set));
+                        .map(|(v, b)| delta_span(t, v - b, d, dir && same_set))
+                        .or_else(|| missing_delta(t, i));
                     row(8.)
-                        .children(score_bar(t, i, val, chosen.len(), lead_w))
+                        .children(score_bar(t, i, val.filter(|_| dir), chosen.len(), lead_w))
                         .child(main)
                         .children(delta)
                         .into_any_element()
@@ -536,15 +567,11 @@ impl FoloApp {
             .child(compare_table_head(t, lead_w, "Detail", false, chosen))
             .child(row_frame(
                 "Architecture",
-                archs
-                    .iter()
-                    .map(|&ma| {
-                        row(6.)
-                            .child(sm(t.text_primary, ma.as_str()).font_family(crate::theme::MONO))
-                            .when(ma.is_v2(), |d| d.child(badge(t, "v2", Tone::Accent)))
-                            .into_any_element()
-                    })
-                    .collect(),
+                archs.iter().map(|ma| sm(t.text_primary, ma.as_str()).into_any_element()).collect(),
+            ))
+            .child(row_frame(
+                "Family",
+                archs.iter().map(|ma| sm(t.text_secondary, ma.family.label()).into_any_element()).collect(),
             ))
             .child(tnum_row("Input size", |m| format!("{} px", m.imgsz)))
             .child(row_frame(
@@ -601,7 +628,16 @@ impl FoloApp {
                 cell = cell.child(self.mctx(window, cx).retry(
                     &format!("model-cmp-retry-{id}"),
                     move |app, w, cx| {
-                        if let Some(model) = app.store.model(&id).cloned() {
+                        if app
+                            .model_compare
+                            .reply(&id)
+                            .and_then(|r| r.error())
+                            .is_some_and(|e| e.code == "model_not_found")
+                        {
+                            app.model_compare.clear_reports();
+                            app.retry_models(cx);
+                            w.focus(&app.fh("model-cmp-back", cx));
+                        } else if let Some(model) = app.store.model(&id).cloned() {
                             app.read_comparison(&model, cx);
                             w.focus(&app.fh(format!("model-cmp-open-{id}"), cx));
                         }
@@ -641,7 +677,15 @@ impl FoloApp {
                 let delta = score
                     .zip(base)
                     .filter(|_| i > 0 && comparison.comparable[i])
-                    .map(|(v, b)| delta_span(t, v - b, 3, comparison.warnings.is_empty()));
+                    .map(|(v, b)| {
+                        delta_span(
+                            t,
+                            v - b,
+                            3,
+                            !self.model_compare.pending() && comparison.warnings.is_empty(),
+                        )
+                    })
+                    .or_else(|| missing_delta(t, i));
                 r = r.child(
                     div()
                         .grow_min0()

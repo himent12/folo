@@ -233,6 +233,7 @@ impl FoloApp {
             self.rerun_predict_b(cx);
         }
         self.reconnects += 1;
+        self.model_compare.clear_reports();
         self.forget_unreachable_loads(cx);
         self.store.images_px.forget_failed();
         self.store.clear_arch_caches();

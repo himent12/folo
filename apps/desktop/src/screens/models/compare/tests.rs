@@ -244,7 +244,7 @@ fn class_identity_and_revision_checks_are_pairwise_across_reordered_sparse_repor
     assert!(md.contains("| circle | 0.300 | 0.600 | +0.300 | — | — | 0.700 | — |"));
     let mut named = vec![a.clone(), b.clone()];
     disambiguate(&mut named, &[a.clone(), b.clone()]);
-    assert_eq!(named[1].name, "same (m_b)");
+    assert_eq!(named[1].name, "m_b · same");
     peer.report.images += 1;
     assert!(!table(&peer).comparable[1]);
     peer.report.images -= 1;
@@ -292,9 +292,12 @@ fn live_comparison_snapshot() {
     h.focus("model-cmp-ap");
     h.press_settle("right");
     h.check(|app| app.model_compare.ap50);
-    h.scroll_page_to_bottom();
+    let bottom = h.scroll_page_to_bottom();
     h.capture_live("compare-mixed");
     h.press_settle("b");
+    h.assert_focused(&format!("model-cmp-open-{}", b.id));
+    h.check(|app| bottom == 0. || f32::from(app.page_scroll.offset().y) > bottom);
+    h.capture_live("compare-rotated");
     h.drive(|app, _, cx| {
         assert_eq!(app.model_compare.ids[0], b.id);
         for md in [false, true] {
