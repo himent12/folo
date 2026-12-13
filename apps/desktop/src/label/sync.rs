@@ -159,6 +159,7 @@ impl FoloApp {
                             }
                         }
                         this.label.jobs = Load::Ready(list);
+                        this.reconcile_label_class_filter();
                     }
                     Err(e) if this.label.jobs.ready().is_none() => this.label.jobs = Load::Failed(e),
                     Err(_) => {}
@@ -396,6 +397,7 @@ impl FoloApp {
         (l.selected_image, l.pending_advance, l.zoom, l.pan, l.scope) =
             (None, None, 1.0, (0., 0.), LabelScope::Unlabeled);
         l.editor.reset();
+        l.focus_edit_after_save = false;
         l.new_job.take_if(|f| match &f.editing {
             None => !matches!(self.route, Route::LabelJobs),
             Some(job) => open_job.as_deref() != Some(&job.id),
@@ -425,6 +427,18 @@ impl FoloApp {
                 self.label.jobs_seq += 1;
             }
             upsert_by_id(list, job, |j| j.id.as_str(), true);
+            self.reconcile_label_class_filter();
+        }
+    }
+
+    // Both a local save and a remote update can remove a class on an empty job.
+    fn reconcile_label_class_filter(&mut self) {
+        let Some(class) = self.label.class_filter else { return };
+        let Some(id) = route_label(&self.route) else { return };
+        if self.label_job_by_id(id).is_some_and(|j| class as usize >= j.classes.len()) {
+            let id = id.to_string();
+            self.label.class_filter = None;
+            self.reconcile_selected_label_image(&id);
         }
     }
 

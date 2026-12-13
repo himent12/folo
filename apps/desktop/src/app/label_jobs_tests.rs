@@ -117,6 +117,12 @@ fn edits_keep_box_indices_and_preserve_unrelated_changes_when_reopened() {
     h.nav(Route::LabelJob(JOB.into()));
     let before = h.read(|t| t.label_job_by_id(JOB).unwrap().clone());
     assert!(before.counts.boxes > 0 && before.classes.len() > 1);
+    // A job event can omit boxes on non-labeled images from the aggregate.
+    // The loaded annotations must still protect class positions.
+    h.act(|t, _| {
+        t.label.jobs.ready_mut().unwrap().iter_mut().find(|j| j.id == JOB).unwrap().counts.boxes = 0;
+        assert!(t.label_job_has_boxes(JOB));
+    });
     h.activate_settle("label-edit");
     h.assert_mounted(&["label-edit-submit", "label-edit-cancel"]);
     let mut swapped = before.classes.clone();
@@ -148,6 +154,7 @@ fn edits_keep_box_indices_and_preserve_unrelated_changes_when_reopened() {
         t.submit_label_form(cx);
     });
     h.check(|t| t.label.new_job.is_none());
+    h.assert_focused("label-edit");
     let saved = api.label_jobs().unwrap().into_iter().find(|j| j.id == JOB).unwrap();
     assert_eq!(saved.name, "Seal review");
     assert_eq!(saved.classes, changed);
@@ -187,6 +194,20 @@ fn edits_keep_box_indices_and_preserve_unrelated_changes_when_reopened() {
     let final_job = api.label_jobs().unwrap().into_iter().find(|j| j.id == JOB).unwrap();
     assert_eq!(final_job.name, "Seals");
     assert_eq!(final_job.instructions, "Mark the rim.\nSkip shadows.");
+    h.activate_settle("label-edit");
+    let seq = h.read(|t| t.label.jobs_seq);
+    h.activate_settle("label-edit-submit");
+    h.assert_focused("label-edit");
+    assert_eq!(h.read(|t| t.label.jobs_seq), seq, "an unchanged form needs no PUT");
+
+    // A relist can drop the previous class. The visible filter and selection
+    // must agree even when that class was the only one selected.
+    h.act_settle(|t, cx| {
+        t.label.class_filter = Some(final_job.classes.len() as u32);
+        t.label.selected_image = None;
+        t.refresh_label_jobs(cx);
+    });
+    h.check(|t| t.label.class_filter.is_none() && t.label.selected_image.is_some());
 }
 
 #[test]

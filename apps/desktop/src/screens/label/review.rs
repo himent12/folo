@@ -143,22 +143,23 @@ impl FoloApp {
         };
 
         if all_images.is_empty() {
-            let cta = self
-                .kit(window, cx)
-                .pri(
-                    "label-imgs-empty-add",
-                    "Add folder",
-                    Some("icons/folder-open.svg"),
-                    move |this, w, cx| this.open_add_label_folder(&jid, w, cx),
-                )
-                .into_any_element();
+            let cta = self.label.new_job.is_none().then(|| {
+                self.kit(window, cx)
+                    .pri(
+                        "label-imgs-empty-add",
+                        "Add folder",
+                        Some("icons/folder-open.svg"),
+                        move |this, w, cx| this.open_add_label_folder(&jid, w, cx),
+                    )
+                    .into_any_element()
+            });
             return empty_panel(
                 t,
                 "icons/images.svg",
                 "No images in this job yet",
                 "Add a folder of JPEG, PNG, BMP, or WebP images on the server's machine, then run an agent to generate draft boxes.",
                 Tone::Neutral,
-                Some(cta),
+                cta,
             );
         }
 

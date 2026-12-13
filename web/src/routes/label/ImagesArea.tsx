@@ -202,7 +202,9 @@ export default function ImagesArea(props: {
         </div>
       ) : shown.get().length === 0 ? (
         <Panel><EmptyState icon={ImageOff} title="No images here"
-          description={classId() === null ? emptyFilterDescription(props.show, counts.get()) : `No images with a “${props.classes[classId()!]}” box match this status.`}
+          description={classId() === null ? emptyFilterDescription(props.show, counts.get())
+            : props.show === 'all' ? `No images have a “${props.classes[classId()!]}” box.`
+              : `No images with a “${props.classes[classId()!]}” box match this status.`}
           actions={() => <Button onclick={() => props.onclear ? props.onclear() : props.onshow('all')}>Show all</Button>} /></Panel>
       ) : (
         <div class="grid-wrap">

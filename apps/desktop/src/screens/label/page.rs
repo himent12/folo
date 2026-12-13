@@ -51,6 +51,12 @@ impl FoloApp {
             return self.page_frame(&t, header, body, cx);
         };
 
+        if std::mem::take(&mut self.label.focus_edit_after_save)
+            && !self.any_overlay()
+            && self.label.new_job.is_none()
+        {
+            self.focus_key_and_reveal("label-edit", window, cx);
+        }
         let reviewed_n = self.label.images.get(id).and_then(|l| l.ready()).map(|imgs| {
             imgs.iter().filter(|i| i.status == LabelImageStatus::Labeled && i.reviewed).count() as u64
         });

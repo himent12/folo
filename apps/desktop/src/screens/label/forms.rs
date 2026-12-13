@@ -121,7 +121,7 @@ impl FoloApp {
                         classes_preview.iter().enumerate().take(16).map(|(i, c)| class_pill(t, i, c)),
                     ))
                 })
-                .when(form.editing.as_ref().is_some_and(|j| j.counts.boxes > 0), |d| {
+                .when(form.editing.as_ref().is_some_and(|j| self.label_job_has_boxes(&j.id)), |d| {
                     d.child(
                         sm(
                             t.text_secondary,

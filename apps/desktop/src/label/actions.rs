@@ -26,6 +26,7 @@ fn job_edits(
     classes: Vec<String>,
     instructions: String,
     dirty: bool,
+    has_boxes: bool,
 ) -> Result<UpdateLabelJob, &'static str> {
     let current = current.ok_or("The job is no longer available.")?;
     if current.status.is_active() {
@@ -46,7 +47,7 @@ fn job_edits(
         if dirty {
             return Err("Save or discard your box edits before changing classes.");
         }
-        if current.counts.boxes > 0
+        if has_boxes
             && (next.len() < current.classes.len()
                 || next.iter().enumerate().any(|(i, c)| {
                     current
@@ -659,6 +660,24 @@ impl FoloApp {
         }
     }
 
+    /// Counts exclude some image statuses. Any stored box still references a class index.
+    pub(crate) fn label_job_has_boxes(&self, id: &str) -> bool {
+        self.label_job_by_id(id).is_some_and(|job| job.counts.boxes > 0)
+            || self
+                .label
+                .images
+                .get(id)
+                .and_then(|load| load.ready())
+                .is_some_and(|images| images.iter().any(|image| !image.boxes.is_empty()))
+    }
+
+    fn finish_job_edit(&mut self, seq: u64, cx: &mut Context<Self>) {
+        if self.label.new_job.take_if(|f| f.seq == seq).is_some() {
+            self.label.focus_edit_after_save = true;
+            cx.notify();
+        }
+    }
+
     /// Validates and submits the New labeling job form.
     pub fn submit_new_label_job(&mut self, cx: &mut Context<Self>) {
         let Some(form) = self.label.new_job.as_mut().filter(|f| !f.submitting) else { return };
@@ -686,6 +705,7 @@ impl FoloApp {
                 classes,
                 instructions,
                 self.label.editor.is_dirty(),
+                self.label_job_has_boxes(&original.id),
             );
             let req = match result {
                 Ok(req) => req,
@@ -694,6 +714,10 @@ impl FoloApp {
                     return cx.notify();
                 }
             };
+            if req.name.is_none() && req.classes.is_none() && req.instructions.is_none() {
+                self.finish_job_edit(seq, cx);
+                return;
+            }
             let id = original.id;
             let seen = self.job_event_seq(&id);
             cx.notify();
@@ -702,7 +726,7 @@ impl FoloApp {
                 move |api| api.update_label_job(&id, &req),
                 move |this, r, cx| match r {
                     Ok(job) => {
-                        this.label.new_job.take_if(|f| f.seq == seq);
+                        this.finish_job_edit(seq, cx);
                         this.upsert_label_job_if_fresh(job, seen);
                         this.toast(Tone::Accent, "Labeling job updated", None, cx);
                     }

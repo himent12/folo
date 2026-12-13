@@ -307,7 +307,7 @@ describe('LabelJob page states and LabelJobs list/?new=1', () => {
       ...im, status: 'labeled' as const, reviewed: i === 2,
       boxes: [{ class: i === 1 ? 1 : 0, x1: 10, y1: 10, x2: 40, y2: 40 }],
     }));
-    vi.spyOn(env.api, 'labelJob').mockResolvedValue({ ...job, run: null, classes: ['bolt', 'nut'] });
+    vi.spyOn(env.api, 'labelJob').mockResolvedValue({ ...job, run: null, classes: ['bolt', 'nut', 'washer'] });
     vi.spyOn(env.api, 'labelImages').mockResolvedValue({ images: imgs, total: imgs.length });
     vi.spyOn(env.api, 'labelEvents').mockImplementation(() => noop);
     await openEditor(env, imgs[0]!.id, job.id, '&show=review&class=0');
@@ -319,6 +319,8 @@ describe('LabelJob page states and LabelJobs list/?new=1', () => {
     goRoute('/datasets/label/' + job.id + '?show=failed&class=0');
     await until(() => button('Show all'), 'no matches');
     expect(text()).toContain('“bolt” box');
+    goRoute('/datasets/label/' + job.id + '?class=2');
+    await until(() => text().includes('No images have a “washer” box.'), 'empty class with all statuses');
     click(button('Show all'));
     await until(() => !router.route.query.has('class') && !router.route.query.has('show'), 'clear both filters');
   });
