@@ -187,6 +187,42 @@ mod tests {
     use folo_data::world::DoneFlag;
 
     #[test]
+    fn a_dominant_axis_without_a_tracking_target_still_allows_reward_jumps() {
+        let space = ActionSpace::Discrete { names: (0..4).map(|i| i.to_string()).collect() };
+        let mut fit = Motion::new(2, &space);
+        let mut rows = [[0_f32; 7]; 33];
+        for (t, row) in rows.iter_mut().enumerate() {
+            // Horizontal control dominates, but the same object also owns
+            // the smaller vertical motion. There is no transverse target.
+            let x = if t % 4 == 1 { 0.125 } else { 0. };
+            let y = if t % 4 == 3 { 0.015625 } else { 0. };
+            let goal = match t {
+                31 => 0.5,
+                32 => 0.875,
+                _ => 0.25,
+            };
+            let gap: f32 = goal - x;
+            *row = [x, goal, y, 0., gap, -y, gap.hypot(y)];
+        }
+        let mut rewards = [0.; 32];
+        rewards[31] = 1.;
+        let trace = MotionTrace {
+            features: rows.as_flattened(),
+            feature_dim: 7,
+            discrete: &[0, 1, 2, 3].repeat(8),
+            continuous: &[],
+            rewards: &rewards,
+            dones: &[DoneFlag::Running; 32],
+        };
+        let episodes = [(); 2].map(|()| {
+            fit.observe(trace, 2, &space);
+            EpisodeMoments::new(trace, 3)
+        });
+        let (w, _) = fit.scores(&episodes, 2, &space).unwrap();
+        assert!(w[0] > 0. && w[1] < 0., "move toward the target to the right: {w:?}");
+    }
+
+    #[test]
     fn reward_jump_identifies_the_target_and_removes_carried_motion() {
         let space = ActionSpace::Discrete { names: (0..4).map(|i| i.to_string()).collect() };
         let mut fit = Motion::new(2, &space);

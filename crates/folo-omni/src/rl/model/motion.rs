@@ -303,7 +303,7 @@ impl Motion {
     // A controller constrained to one axis can track an object moving
     // across it. Exclude radial distance, which mixes the controllable gap
     // with the other object's approach and retreat on the perpendicular axis.
-    fn focus_axis(&mut self, coordinate: usize, slopes: &mut [f64], supported: &[bool]) {
+    fn focus_axis(&mut self, coordinate: usize, slopes: &mut [f64], supported: &[bool]) -> bool {
         let k = self.shifts.len() / 2;
         let source = coordinate % k;
         let axis = coordinate / k;
@@ -315,14 +315,14 @@ impl Motion {
             .expect("at least two classes");
         let rest = transverse.iter().map(|v| v[1]).sum::<f64>() - peak;
         if target == source || peak <= 2. * (rest + 1e-5 * self.n) {
-            return;
+            return false;
         }
 
         let (i, j) = (source.min(target), source.max(target));
         let pair = i * (2 * k - i - 1) / 2 + (j - i - 1);
         let idx = axis * (slopes.len() / 3) + pair;
         if !supported[idx] || slopes[idx] == 0. {
-            return;
+            return false;
         }
         let slope = slopes[idx].signum();
         slopes.fill(0.);
@@ -332,6 +332,7 @@ impl Motion {
         let dim = self.actions.len();
         let start = (axis * k + target) * dim;
         self.cross[start..start + dim].fill(0.);
+        true
     }
 
     fn scores(
@@ -392,16 +393,15 @@ impl Motion {
             .as_ref()
             .and_then(|progress| progress.apply(&self.actions, &mut slopes, &mut self.cross));
         let reversal = self.reversal(k, directional);
-        if directional.is_none()
-            && reversal.is_none()
-            && (space.is_discrete() || dim == 1)
-            && self.n >= (4 * dim).max(32) as f64
-            && peak > 0.9 * total
-            && fraction > 1. / 3.
-        {
-            self.focus_axis(winner, &mut slopes, &supported);
-        } else if directional.is_none() && reversal.is_none() {
-            self.focus_jump(&mut slopes);
+        if directional.is_none() && reversal.is_none() {
+            let tracking = (space.is_discrete() || dim == 1)
+                && self.n >= (4 * dim).max(32) as f64
+                && peak > 0.9 * total
+                && fraction > 1. / 3.
+                && self.focus_axis(winner, &mut slopes, &supported);
+            if !tracking {
+                self.focus_jump(&mut slopes);
+            }
         }
         let p = slopes.len() / 3;
         let mut w = vec![0.; 2 * p * dim];

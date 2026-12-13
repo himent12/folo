@@ -12,7 +12,6 @@ use serde::{Deserialize, Serialize};
 
 use super::{EpisodeMoments, MAX_GEOSPATIAL_PAIRWISE_CLASSES, Motion, MotionTrace, Reversal};
 use crate::error::{Result, ensure_omni};
-use crate::rl::dist::validate_action_space_bounds;
 
 /// Greedy policy for a frozen FOLO or FOLO2 detector, fitted from logged actions and rewards.
 ///
@@ -138,8 +137,21 @@ impl DetectorMotionPolicy {
         Ok(out)
     }
 
+    fn check_space(&self) -> Result<()> {
+        self.space.validate()?;
+        // Both normalization and action selection use f64. A positive
+        // span is sufficient even when its reciprocal overflows f32.
+        if let ActionSpace::Continuous { low, high, .. } = &self.space {
+            ensure_omni!(
+                low.iter().zip(high).all(|(lo, hi)| lo < hi),
+                "detector control needs positive continuous spans"
+            );
+        }
+        Ok(())
+    }
+
     fn check_model(&self, model: &Detector) -> Result<()> {
-        validate_action_space_bounds(&self.space, "detector control")?;
+        self.check_space()?;
         ensure_omni!(!model.is_training(), "detector control needs an evaluation-mode model");
         ensure_omni!(
             (32..=8192).contains(&self.imgsz)
@@ -409,5 +421,17 @@ mod tests {
         rows.clear();
         policy.project(&[at(36.)], &[0., 1., 0.5], 3, &mut rows).unwrap();
         assert_eq!(policy.choose(&rows[4..7]), Action::Continuous(vec![1.]));
+
+        // The policy normalizes controls in f64, even when the inverse span
+        // cannot be represented in f32. A fixed axis still cannot be fitted.
+        let narrow =
+            |hi| ActionSpace::Continuous { dim: 1, names: vec!["x".into()], low: vec![0.], high: vec![hi] };
+        policy.space = narrow(1e-39);
+        policy.check_space().unwrap();
+        assert!(
+            matches!(policy.choose(&[1., 0., 1.]), Action::Continuous(u) if u[0] > 5e-40 && u[0] <= 1e-39)
+        );
+        policy.space = narrow(0.);
+        assert!(policy.check_space().is_err());
     }
 }
