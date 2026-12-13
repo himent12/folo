@@ -1,10 +1,10 @@
 //! Shared kernel dispatch helpers for [`GpuBackend`]: elementwise, conv/BN descriptions, batch splitting,
 //! strided matmul, index backwards, and vision preprocessing.
 
-use folo_core::backend::{Backend, Conv2dParams, LetterboxImage, UnaryOp, View};
+use folo_core::backend::{Backend, Conv2dParams, LetterboxImage, Pool2dParams, UnaryOp, View};
 use folo_core::{DType as CoreDType, Error, Layout, Result, Shape, Storage};
 
-use super::convert::{Core, bn_act, elem, kdt, nchw, split3, strided_of};
+use super::convert::{Core, bn_act, elem, kdt, nchw, pool2d, split3, strided_of};
 use super::{BACKEND_NAME, GpuBackend, core_err};
 use crate::error::GpuError;
 use crate::kernels::conv::{Conv2dDesc, ConvInput};
@@ -13,6 +13,7 @@ use crate::kernels::elementwise::UnaryOp as GpuUnary;
 use crate::kernels::ew::{self, EwInput, EwOp};
 use crate::kernels::gemm::{self, BatchStrides, GemmDesc};
 use crate::kernels::norm::BnDesc;
+use crate::kernels::pool_grad;
 use crate::kernels::pooling::Window2d;
 use crate::kernels::strided::{self, Elem, Indices, Strided};
 use crate::kernels::vision::{self, LetterboxDesc};
@@ -84,6 +85,72 @@ impl GpuBackend {
         let act = bn_act(act).ok_or(Error::NotSupported { op, backend: BACKEND_NAME })?;
         let (n, c, h, w) = nchw(x.shape());
         Ok(BnDesc { n, c, hw: h * w, act, dtype: kdt(x.storage.dtype()) })
+    }
+
+    pub(super) fn via_f32(
+        &self,
+        x: View<'_>,
+        f: impl FnOnce(View<'_>) -> Result<Storage>,
+    ) -> Result<Storage> {
+        if x.storage.dtype() != CoreDType::F16 {
+            return f(x);
+        }
+        let tmp = self.cast(x, CoreDType::F32)?;
+        let out = f(View::new(&tmp, &Layout::contiguous(x.shape().clone())))?;
+        let whole = Layout::contiguous(Shape::new(&[out.len()]));
+        self.cast(View::new(&out, &whole), CoreDType::F16)
+    }
+
+    pub(super) fn run_scatter(
+        &self,
+        op: &'static str,
+        x: View<'_>,
+        dim: usize,
+        idx: View<'_>,
+        src: View<'_>,
+        di: Option<usize>,
+    ) -> Result<Storage> {
+        let dims = split3(x.shape().dims(), dim);
+        let out = self.copy_strided(x)?;
+        let ((id, i64), sd) = (self.indices(&idx, op)?, self.dense(&src)?);
+        let (ix, ob) = (Indices { buf: id.raw(), i64, len: idx.layout.numel() }, self.storage_buf(&out)?);
+        match di {
+            None => strided::index_add(&self.ctx, ob, dims, ix, sd.raw()).core()?,
+            Some(di) => strided::scatter_add(&self.ctx, ob, dims, ix, di, sd.raw()).core()?,
+        }
+        Ok(out)
+    }
+
+    pub(super) fn run_gather(
+        &self,
+        op: &'static str,
+        x: View<'_>,
+        dim: usize,
+        idx: View<'_>,
+        di: Option<usize>,
+    ) -> Result<Storage> {
+        let (dtype, dims, l) = (x.storage.dtype(), split3(x.shape().dims(), dim), idx.layout.numel());
+        let len = if di.is_some() { l } else { dims.0 * l * dims.2 };
+        self.alloc_wrap(dtype, len, |out| {
+            let ((id, i64), xd) = (self.indices(&idx, op)?, self.dense(&x)?);
+            let ix = Indices { buf: id.raw(), i64, len: l };
+            match di {
+                None => strided::index_select(&self.ctx, elem(dtype), xd.raw(), dims, ix, out).core(),
+                Some(di) => strided::gather(&self.ctx, elem(dtype), xd.raw(), dims, ix, di, out).core(),
+            }
+        })
+    }
+
+    pub(super) fn pool_setup(
+        &self,
+        x: &View<'_>,
+        p: &Pool2dParams,
+    ) -> Result<((usize, usize, usize), pool_grad::Pool2d, usize)> {
+        let (n, c, h, w) = nchw(x.shape());
+        let win = pool2d(p);
+        let (oh, ow) = win.output(h, w).core()?;
+        let len = crate::kernels::prod(&[n, c, oh, ow]).core()?;
+        Ok(((n * c, h, w), win, len))
     }
 
     pub(super) fn ew(&self, op: EwOp, out_shape: &Shape, inputs: &[View<'_>]) -> Result<Storage> {

@@ -155,7 +155,7 @@ impl Spec {
         self
     }
 
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn f32(mut self, name: &'static str, v: f32) -> Self {
         self.vals.push((name, SpecVal::F32(v.to_bits())));
         self
@@ -171,7 +171,6 @@ impl Spec {
         self
     }
 
-    #[allow(dead_code)]
     pub fn subgroups(mut self, on: bool) -> Self {
         self.subgroups = on;
         self

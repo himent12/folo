@@ -27,6 +27,25 @@ fn dlevel<'a>(
 ) -> DecodeLevel<'a> {
     DecodeLevel { raw: raw.raw(), sites: sites.raw(), recs: recs.raw(), cap, w, stride, start }
 }
+fn sorted_records(v: &[u32], n: usize) -> Vec<[u32; 7]> {
+    let mut r: Vec<[u32; 7]> = v[..7 * n].as_chunks::<7>().0.to_vec();
+    r.sort_unstable();
+    r
+}
+fn cat_levels(parts: &[Vec<f32>], levels: &[(usize, usize, f32)], b: usize, rows: usize) -> Vec<f32> {
+    let mut v = Vec::new();
+    for (img, r) in (0..b).flat_map(|i| (0..rows).map(move |r| (i, r))) {
+        for (l, p) in parts.iter().enumerate() {
+            let hw = levels[l].0 * levels[l].1;
+            v.extend_from_slice(&p[(img * rows + r) * hw..(img * rows + r + 1) * hw]);
+        }
+    }
+    v
+}
+fn rnd_dt(rng: &mut Rng, n: usize, lo: f32, hi: f32, dt: DType) -> Vec<f32> {
+    let v = rng.vec(n, lo, hi);
+    if dt == DType::F16 { f16_round(&v) } else { v }
+}
 
 fn check_sites_with(ctx: &Ctx, d: &Conv2dDesc, (cap, scatter, seed): (usize, bool, u64), counts: &[usize]) {
     let (mut rng, (kh, kw), (oh, ow)) = (Rng::new(seed), d.win.kernel, d.output().unwrap());
@@ -48,8 +67,9 @@ fn check_sites_with(ctx: &Ctx, d: &Conv2dDesc, (cap, scatter, seed): (usize, boo
     let srows: Vec<u32> = pixels
         .iter()
         .flat_map(|p| {
-            let tail = std::iter::repeat_n(u32::MAX, cap - p.len().min(cap));
-            std::iter::once(p.len() as u32).chain(p.iter().copied().take(cap)).chain(tail)
+            std::iter::once(p.len() as u32)
+                .chain(p.iter().copied().take(cap))
+                .chain(std::iter::repeat_n(u32::MAX, cap - p.len().min(cap)))
         })
         .collect();
     let (sites, y) = (upload_u32(ctx, &srows), empty(ctx, d.n * d.c_out * cap, d.dtype));
@@ -58,8 +78,8 @@ fn check_sites_with(ctx: &Ctx, d: &Conv2dDesc, (cap, scatter, seed): (usize, boo
     let got = bits(&y, d.dtype);
     let got_map = scatter.then(|| {
         let map = zeros(ctx, d.n * d.c_out * hw, d.dtype);
-        let dims = (d.n, d.c_out, cap, hw);
-        detect_sites::scatter_sites(ctx, y.raw(), sites.raw(), map.raw(), dims, d.dtype).unwrap();
+        detect_sites::scatter_sites(ctx, y.raw(), sites.raw(), map.raw(), (d.n, d.c_out, cap, hw), d.dtype)
+            .unwrap();
         bits(&map, d.dtype)
     });
     for (img, p) in pixels.iter().enumerate() {
@@ -115,18 +135,11 @@ fn conv_sites_on_tensor_cores_and_off() {
     ctx.set_tensor_cores(true);
 }
 
-fn sorted_records(v: &[u32], n: usize) -> Vec<[u32; 7]> {
-    let mut r: Vec<[u32; 7]> = v[..7 * n].as_chunks::<7>().0.to_vec();
-    r.sort_unstable();
-    r
-}
-
-type DetCfg = (usize, usize, usize, f32, DType);
 fn detect_dense(
     ctx: &Ctx,
-    (gb, gc): (&T, &T),
+    (gb, gc, gi): (&T, &T, Option<&T>),
     lv: &[(usize, usize, f32)],
-    (b, nc, rm, conf, dt): DetCfg,
+    (b, nc, rm, conf, alpha, dt): (usize, usize, usize, f32, f32, DType),
 ) -> Vec<Vec<[u32; 7]>> {
     let a: usize = lv.iter().map(|l| l.0 * l.1).sum();
     let mut anc = Vec::with_capacity(3 * a);
@@ -136,8 +149,27 @@ fn detect_dense(
         }
     }
     let (out, ganc) = (empty(ctx, b * (1 + 7 * a), DType::F32), upload_tensor(ctx, &anc, DType::F32));
-    vision::detect_candidates(ctx, gb.raw(), gc.raw(), ganc.raw(), out.raw(), b, a, nc, rm, conf, dt)
+    if let Some(iou) = gi {
+        vision::detect_candidates_with_iou(
+            ctx,
+            gb.raw(),
+            gc.raw(),
+            Some(iou.raw()),
+            ganc.raw(),
+            out.raw(),
+            b,
+            a,
+            nc,
+            rm,
+            conf,
+            alpha,
+            dt,
+        )
         .unwrap();
+    } else {
+        vision::detect_candidates(ctx, gb.raw(), gc.raw(), ganc.raw(), out.raw(), b, a, nc, rm, conf, dt)
+            .unwrap();
+    }
     let dense = bits(&out, DType::F32);
     (0..b)
         .map(|i| {
@@ -149,37 +181,48 @@ fn detect_dense(
 
 fn run_class(ctx: &Ctx, gc: &T, sl: &SiteLists, conf: f32, dt: DType) -> (T, T, T) {
     let e = |n| empty(ctx, n, DType::F32);
-    let (s, r) = (e(sl.b * (sl.cap + 1)), e(sl.b * 2 * sl.cap));
-    let (f, m) = (e(sl.b * (sl.fcap + 1)), e(sl.b * sl.h * sl.w));
+    let (s, r, f, m) =
+        (e(sl.b * (sl.cap + 1)), e(sl.b * 2 * sl.cap), e(sl.b * (sl.fcap + 1)), e(sl.b * sl.h * sl.w));
     detect_sites::class_sites(ctx, gc.raw(), sl, conf, dt, (s.raw(), r.raw(), f.raw(), m.raw())).unwrap();
     (s, r, f)
+}
+
+fn gather_site_boxes(
+    sv: &[u32],
+    box_l: &[f32],
+    iou_l: Option<&[f32]>,
+    (b, rm, hw, cap): (usize, usize, usize, usize),
+) -> (Vec<f32>, Vec<f32>) {
+    let (mut raw, mut iou_s) =
+        (vec![0f32; b * 4 * rm * cap], vec![0f32; if iou_l.is_some() { b * cap } else { 0 }]);
+    for img in 0..b {
+        let row = &sv[img * (cap + 1)..(img + 1) * (cap + 1)];
+        for s in 0..(row[0] as usize).min(cap) {
+            let j = row[1 + s] as usize;
+            (0..4 * rm).for_each(|r| raw[(img * 4 * rm + r) * cap + s] = box_l[(img * 4 * rm + r) * hw + j]);
+            if let Some(iou) = iou_l {
+                iou_s[img * cap + s] = iou[img * hw + j];
+            }
+        }
+    }
+    (raw, iou_s)
 }
 
 fn check_decode(ctx: &Ctx, dt: DType, seed: u64) {
     let (levels, b, nc, rm, conf) =
         ([(16usize, 12usize, 8.0f32), (8, 6, 16.0), (4, 3, 32.0)], 3, 5, 16, 0.25);
     let mut rng = Rng::new(seed);
-    let rnd = |rng: &mut Rng, n, lo, hi| {
-        let v = rng.vec(n, lo, hi);
-        if dt == DType::F16 { f16_round(&v) } else { v }
-    };
-    let mut cls_l: Vec<_> = levels.iter().map(|l| rnd(&mut rng, b * nc * l.0 * l.1, -14.0, -0.9)).collect();
+    let mut cls_l: Vec<_> =
+        levels.iter().map(|l| rnd_dt(&mut rng, b * nc * l.0 * l.1, -14.0, -0.9, dt)).collect();
     let p5 = levels[2].0 * levels[2].1;
     cls_l[2][2 * nc * p5..2 * nc * p5 + p5].fill(3.0);
-    let box_l: Vec<_> = levels.iter().map(|l| rnd(&mut rng, b * 4 * rm * l.0 * l.1, -4.0, 4.0)).collect();
-    let cat = |parts: &[Vec<f32>], rows: usize| {
-        let mut v = Vec::new();
-        for (img, r) in (0..b).flat_map(|i| (0..rows).map(move |r| (i, r))) {
-            for (l, p) in parts.iter().enumerate() {
-                let hw = levels[l].0 * levels[l].1;
-                v.extend_from_slice(&p[(img * rows + r) * hw..(img * rows + r + 1) * hw]);
-            }
-        }
-        v
-    };
-    let (gcls, gbox) =
-        (upload_tensor(ctx, &cat(&cls_l, nc), dt), upload_tensor(ctx, &cat(&box_l, 4 * rm), dt));
-    let want = detect_dense(ctx, (&gbox, &gcls), &levels, (b, nc, rm, conf, dt));
+    let box_l: Vec<_> =
+        levels.iter().map(|l| rnd_dt(&mut rng, b * 4 * rm * l.0 * l.1, -4.0, 4.0, dt)).collect();
+    let (gcls, gbox) = (
+        upload_tensor(ctx, &cat_levels(&cls_l, &levels, b, nc), dt),
+        upload_tensor(ctx, &cat_levels(&box_l, &levels, b, 4 * rm), dt),
+    );
+    let want = detect_dense(ctx, (&gbox, &gcls, None), &levels, (b, nc, rm, conf, 0.0, dt));
 
     let (caps, mut lists, mut start) = ([40, 16, 8], Vec::new(), 0);
     for (l, &(h, w, stride)) in levels.iter().enumerate() {
@@ -187,13 +230,11 @@ fn check_decode(ctx: &Ctx, dt: DType, seed: u64) {
         let sl = SiteLists { b, h, w, nc, cap, fcap: (9 * cap).min(hw) };
         let (sites, recs, field) = run_class(ctx, &upload_tensor(ctx, &cls_l[l], dt), &sl, conf, dt);
         let (sv, fv) = (bits(&sites, DType::F32), bits(&field, DType::F32));
-        let mut raw = vec![0f32; b * 4 * rm * cap];
+        let (raw, _) = gather_site_boxes(&sv, &box_l[l], None, (b, rm, hw, cap));
         for img in 0..b {
             let (row, mut wf) = (&sv[img * (cap + 1)..(img + 1) * (cap + 1)], Vec::new());
             for s in 0..(row[0] as usize).min(cap) {
                 let j = row[1 + s] as usize;
-                (0..4 * rm)
-                    .for_each(|r| raw[(img * 4 * rm + r) * cap + s] = box_l[l][(img * 4 * rm + r) * hw + j]);
                 for yy in (j / w).saturating_sub(1)..(j / w + 2).min(h) {
                     for xx in (j % w).saturating_sub(1)..(j % w + 2).min(w) {
                         wf.push((yy * w + xx) as u32);
@@ -240,11 +281,12 @@ fn run_single_head(
     (c, dt): (f32, DType),
 ) -> (Rec7, Rec7) {
     let (a, gcls, gbox) = (h * w, upload_tensor(ctx, cls, dt), upload_tensor(ctx, b, dt));
-    let dense = detect_dense(ctx, (&gbox, &gcls), &[(h, w, 8.0)], (1, nc, 4, c, dt)).pop().unwrap();
+    let dense =
+        detect_dense(ctx, (&gbox, &gcls, None), &[(h, w, 8.0)], (1, nc, 4, c, 0.0, dt)).pop().unwrap();
     let (sites, recs, _) = run_class(ctx, &gcls, &SiteLists { b: 1, h, w, nc, cap: a, fcap: a }, c, dt);
     let sout = empty(ctx, detect_sites::HEADER_WORDS + 7 * a, DType::F32);
-    let dl = [dlevel(&gbox, &sites, &recs, (a, w, 8.0, 0))];
-    detect_sites::decode_sites(ctx, &dl, 1, 4, dt, sout.raw()).unwrap();
+    detect_sites::decode_sites(ctx, &[dlevel(&gbox, &sites, &recs, (a, w, 8.0, 0))], 1, 4, dt, sout.raw())
+        .unwrap();
     let sb = bits(&sout, DType::F32);
     assert_eq!(sb[1], 0);
     (dense, sorted_records(&sb[2..], sb[0] as usize))
@@ -354,101 +396,37 @@ fn iou_pre_conf_ref(conf: f32, alpha: f32) -> f32 {
     (bound * (1.0 - 1e-5)).min(bound.next_down()).max(0.0)
 }
 
-type DetIouCfg = (usize, usize, usize, f32, f32, DType);
-fn detect_dense_iou(
-    ctx: &Ctx,
-    (gb, gc, gi): (&T, &T, &T),
-    lv: &[(usize, usize, f32)],
-    (b, nc, rm, conf, alpha, dt): DetIouCfg,
-) -> Vec<Vec<[u32; 7]>> {
-    let a: usize = lv.iter().map(|l| l.0 * l.1).sum();
-    let mut anc = Vec::with_capacity(3 * a);
-    for k in 0..3 {
-        for &(h, w, s) in lv {
-            anc.extend((0..h * w).map(|p| [(p % w) as f32 + 0.5, (p / w) as f32 + 0.5, s][k]));
-        }
-    }
-    let (out, ganc) = (empty(ctx, b * (1 + 7 * a), DType::F32), upload_tensor(ctx, &anc, DType::F32));
-    vision::detect_candidates_with_iou(
-        ctx,
-        gb.raw(),
-        gc.raw(),
-        Some(gi.raw()),
-        ganc.raw(),
-        out.raw(),
-        b,
-        a,
-        nc,
-        rm,
-        conf,
-        alpha,
-        dt,
-    )
-    .unwrap();
-    let dense = bits(&out, DType::F32);
-    (0..b)
-        .map(|i| {
-            let row = &dense[i * (1 + 7 * a)..(i + 1) * (1 + 7 * a)];
-            sorted_records(&row[1..], row[0] as usize)
-        })
-        .collect()
-}
-
 fn check_decode_iou(ctx: &Ctx, dt: DType, rm: usize, seed: u64) {
     let (levels, b, nc, conf) = ([(16usize, 12usize, 8.0f32), (8, 6, 16.0), (4, 3, 32.0)], 3, 5, 0.25f32);
     let mut rng = Rng::new(seed);
-    let rnd = |rng: &mut Rng, n, lo, hi| {
-        let v = rng.vec(n, lo, hi);
-        if dt == DType::F16 { f16_round(&v) } else { v }
-    };
-    let mut cls_l: Vec<_> = levels.iter().map(|l| rnd(&mut rng, b * nc * l.0 * l.1, -10.0, 1.5)).collect();
+    let mut cls_l: Vec<_> =
+        levels.iter().map(|l| rnd_dt(&mut rng, b * nc * l.0 * l.1, -10.0, 1.5, dt)).collect();
     let p5 = levels[2].0 * levels[2].1;
-    // Keep images 0..2 safely below P5's `cap = 8` even at `alpha = 0.8`, while overflowing image 2.
     for img in 0..2 {
         for c in 0..nc {
             cls_l[2][(img * nc + c) * p5 + 6..(img * nc + c + 1) * p5].fill(-14.0);
         }
     }
     cls_l[2][2 * nc * p5..2 * nc * p5 + p5].fill(3.0);
-    let box_l: Vec<_> = levels.iter().map(|l| rnd(&mut rng, b * 4 * rm * l.0 * l.1, -4.0, 4.0)).collect();
-    let iou_l: Vec<_> = levels.iter().map(|l| rnd(&mut rng, b * l.0 * l.1, -3.5, 2.5)).collect();
-    let cat = |parts: &[Vec<f32>], rows: usize| {
-        let mut v = Vec::new();
-        for (img, r) in (0..b).flat_map(|i| (0..rows).map(move |r| (i, r))) {
-            for (l, p) in parts.iter().enumerate() {
-                let hw = levels[l].0 * levels[l].1;
-                v.extend_from_slice(&p[(img * rows + r) * hw..(img * rows + r + 1) * hw]);
-            }
-        }
-        v
-    };
-    let gcls_all = upload_tensor(ctx, &cat(&cls_l, nc), dt);
-    let gbox_all = upload_tensor(ctx, &cat(&box_l, 4 * rm), dt);
-    let giou_all = upload_tensor(ctx, &cat(&iou_l, 1), dt);
+    let box_l: Vec<_> =
+        levels.iter().map(|l| rnd_dt(&mut rng, b * 4 * rm * l.0 * l.1, -4.0, 4.0, dt)).collect();
+    let iou_l: Vec<_> = levels.iter().map(|l| rnd_dt(&mut rng, b * l.0 * l.1, -3.5, 2.5, dt)).collect();
+    let gcls_all = upload_tensor(ctx, &cat_levels(&cls_l, &levels, b, nc), dt);
+    let gbox_all = upload_tensor(ctx, &cat_levels(&box_l, &levels, b, 4 * rm), dt);
+    let giou_all = upload_tensor(ctx, &cat_levels(&iou_l, &levels, b, 1), dt);
     let gcls_levels: Vec<_> = cls_l.iter().map(|c| upload_tensor(ctx, c, dt)).collect();
 
     for &alpha in &[0.0f32, 0.3, 0.5, 0.8] {
         let want =
-            detect_dense_iou(ctx, (&gbox_all, &gcls_all, &giou_all), &levels, (b, nc, rm, conf, alpha, dt));
+            detect_dense(ctx, (&gbox_all, &gcls_all, Some(&giou_all)), &levels, (b, nc, rm, conf, alpha, dt));
         let pre_conf = iou_pre_conf_ref(conf, alpha);
         let (caps, mut lists, mut start) = ([192, 48, 8], Vec::new(), 0);
         for (l, &(h, w, stride)) in levels.iter().enumerate() {
             let (cap, hw) = (caps[l], h * w);
             let sl = SiteLists { b, h, w, nc, cap, fcap: (9 * cap).min(hw) };
             let (sites, recs, _) = run_class(ctx, &gcls_levels[l], &sl, pre_conf, dt);
-            let sv = bits(&sites, DType::F32);
-            let mut raw = vec![0f32; b * 4 * rm * cap];
-            let mut iou_s = vec![0f32; b * cap];
-            for img in 0..b {
-                let row = &sv[img * (cap + 1)..(img + 1) * (cap + 1)];
-                for s in 0..(row[0] as usize).min(cap) {
-                    let j = row[1 + s] as usize;
-                    for r in 0..4 * rm {
-                        raw[(img * 4 * rm + r) * cap + s] = box_l[l][(img * 4 * rm + r) * hw + j];
-                    }
-                    iou_s[img * cap + s] = iou_l[l][img * hw + j];
-                }
-            }
+            let (raw, iou_s) =
+                gather_site_boxes(&bits(&sites, DType::F32), &box_l[l], Some(&iou_l[l]), (b, rm, hw, cap));
             lists.push((
                 sites,
                 recs,
@@ -484,12 +462,11 @@ fn check_decode_iou(ctx: &Ctx, dt: DType, rm: usize, seed: u64) {
             if img == 2 {
                 assert_eq!(row[1], 1 << 2, "dt={dt:?} rm={rm} alpha={alpha}: expected P5 overflow bit");
             } else {
-                assert_eq!(row[1], 0, "dt={dt:?} rm={rm} alpha={alpha} img={img}: unexpected overflow");
-                assert!(!want[img].is_empty(), "dt={dt:?} rm={rm} alpha={alpha} img={img}: expected hits");
+                assert!(row[1] == 0 && !want[img].is_empty(), "dt={dt:?} rm={rm} alpha={alpha} img={img}");
                 assert_eq!(
                     sorted_records(&row[2..], row[0] as usize),
                     want[img],
-                    "dt={dt:?} rm={rm} alpha={alpha} img={img}: sites_decode_iou diverged from detect.wgsl"
+                    "dt={dt:?} rm={rm} alpha={alpha} img={img}"
                 );
             }
         }
@@ -502,9 +479,7 @@ fn class_pass_and_decode_iou_match_detect_candidates_with_iou() {
     if ctx.caps().max_storage_buffers < 6 {
         return;
     }
-    for (i, &dt) in f16_dtypes(&ctx).iter().enumerate() {
-        check_decode_iou(&ctx, dt, 16, 101 + i as u64);
-    }
+    f16_dtypes(&ctx).iter().enumerate().for_each(|(i, &dt)| check_decode_iou(&ctx, dt, 16, 101 + i as u64));
     // Also exercise the dynamic `R == 0` loop (`rm > MAX_REG_MAX`).
     check_decode_iou(&ctx, DType::F32, 34, 202);
 }
@@ -522,44 +497,31 @@ fn check_iou_edge_cases(ctx: &Ctx, dt: DType) {
         [inf, inf, -5.0, -5.0],
         [ninf, -100.0, -90.0, -100.0],
         [0.0, 2.0f32.powi(-25), -5.0, -5.0],
-        // Adjacent logits can tie across an intervening lower rounded sigmoid.
         [f32::from_bits(0xbe6f463b), f32::from_bits(0xbe6f463a), f32::from_bits(0xbe6f4636), -5.0],
     ];
     let iou_vals = [0.0f32, 2.0, 2.0, 0.0, nan, inf, ninf, 0.0, 0.0, 0.0, 0.0];
     let (a, nc, rm) = (cls_rows.len(), 4usize, 4usize);
     let mut cls = vec![0.0f32; nc * a];
     for (p, row) in cls_rows.iter().enumerate() {
-        for (c, &v) in row.iter().enumerate() {
-            cls[c * a + p] = v;
-        }
+        row.iter().enumerate().for_each(|(c, &v)| cls[c * a + p] = v);
     }
     let mut box_v = vec![0.0f32; 4 * rm * a];
     box_v[rm + 1] = nan;
-    let gcls = upload_tensor(ctx, &cls, dt);
-    let gbox = upload_tensor(ctx, &box_v, dt);
-    let giou = upload_tensor(ctx, &iou_vals, dt);
+    let (gcls, gbox, giou) =
+        (upload_tensor(ctx, &cls, dt), upload_tensor(ctx, &box_v, dt), upload_tensor(ctx, &iou_vals, dt));
     let sl = SiteLists { b: 1, h: 1, w: a, nc, cap: a, fcap: a };
 
     for &conf in &[0.25f32, 0.4, -0.1, nan] {
         for &alpha in &[0.0f32, 0.5, 0.7] {
             let want =
-                detect_dense_iou(ctx, (&gbox, &gcls, &giou), &[(1, a, 8.0)], (1, nc, rm, conf, alpha, dt))
+                detect_dense(ctx, (&gbox, &gcls, Some(&giou)), &[(1, a, 8.0)], (1, nc, rm, conf, alpha, dt))
                     .pop()
                     .unwrap();
             let pre_conf = if conf.is_nan() { -0.1 } else { iou_pre_conf_ref(conf, alpha) };
             let (sites, recs, _) = run_class(ctx, &gcls, &sl, pre_conf, dt);
-            let sv = bits(&sites, DType::F32);
-            let mut raw = vec![0.0f32; 4 * rm * a];
-            let mut iou_s = vec![0.0f32; a];
-            for s in 0..(sv[0] as usize).min(a) {
-                let j = sv[1 + s] as usize;
-                for r in 0..4 * rm {
-                    raw[r * a + s] = box_v[r * a + j];
-                }
-                iou_s[s] = iou_vals[j];
-            }
-            let graw = upload_tensor(ctx, &raw, dt);
-            let giou_s = upload_tensor(ctx, &iou_s, dt);
+            let (raw, iou_s) =
+                gather_site_boxes(&bits(&sites, DType::F32), &box_v, Some(&iou_vals), (1, rm, a, a));
+            let (graw, giou_s) = (upload_tensor(ctx, &raw, dt), upload_tensor(ctx, &iou_s, dt));
             let out = empty(ctx, detect_sites::HEADER_WORDS + 7 * a, DType::F32);
             let dl = [DecodeIouLevel {
                 raw: graw.raw(),
@@ -578,18 +540,13 @@ fn check_iou_edge_cases(ctx: &Ctx, dt: DType) {
             let sb = bits(&out, DType::F32);
             assert_eq!(sb[1], 0);
             let got = sorted_records(&sb[2..], sb[0] as usize);
-            assert_eq!(
-                got, want,
-                "edge dt={dt:?} conf={conf} alpha={alpha}: sites_decode_iou diverged from detect.wgsl"
-            );
+            assert_eq!(got, want, "edge dt={dt:?} conf={conf} alpha={alpha}");
             if dt == DType::F32 && conf == 0.25 && alpha == 0.5 {
-                let r0 = got.iter().find(|r| r[0] == 0).expect("anchor 0");
-                assert_eq!(r0[1], 0, "post-fusion sqrt tie must resolve to class 0");
-                let r3 = got.iter().find(|r| r[0] == 3).expect("anchor 3");
-                assert_eq!(r3[1], 2, "post-fusion sqrt tie past NaN at c=1 must resolve to class 2");
+                assert_eq!(got.iter().find(|r| r[0] == 0).unwrap()[1], 0);
+                assert_eq!(got.iter().find(|r| r[0] == 3).unwrap()[1], 2);
             }
             if conf == -0.1 && alpha == 0.5 {
-                let r6 = got.iter().find(|r| r[0] == 6).expect("anchor 6 with p_iou == 0.0");
+                let r6 = got.iter().find(|r| r[0] == 6).unwrap();
                 assert_eq!((r6[1], r6[2]), (0, 0.0f32.to_bits()));
             }
         }

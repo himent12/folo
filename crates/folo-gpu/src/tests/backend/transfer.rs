@@ -22,14 +22,14 @@ fn memory_roundtrip_and_fill() {
             &format!("narrow {}", t.dtype()),
         );
     }
-    for (dtype, v) in
+    for (dt, v) in
         [(DType::F32, -2.5), (DType::F16, 3.25), (DType::U8, 7.0), (DType::U32, 70000.0), (DType::I64, -5.0)]
     {
         for len in [0usize, 1, 3, 7] {
             assert_same(
-                &Tensor::full_with([len], v, dtype, dev).unwrap(),
-                &Tensor::full_with([len], v, dtype, Device::Cpu).unwrap(),
-                &format!("full {dtype} x{len}"),
+                &Tensor::full_with([len], v, dt, dev).unwrap(),
+                &Tensor::full_with([len], v, dt, Device::Cpu).unwrap(),
+                &format!("full {dt} x{len}"),
             );
         }
     }
@@ -51,15 +51,10 @@ fn strided_copies_all_dtypes() {
     ];
     let idx = Tensor::from_slice(&[4i64, 0, 4], [3]).unwrap();
     let gidx = idx.to_device(dev).unwrap();
-    for dtype in [DType::F32, DType::F16, DType::U8, DType::U32, DType::I64] {
-        let c = base.to_dtype(dtype).unwrap();
-        let g = c.to_device(dev).unwrap();
+    for dt in [DType::F32, DType::F16, DType::U8, DType::U32, DType::I64] {
+        let (c, g) = (base.to_dtype(dt).unwrap(), base.to_dtype(dt).unwrap().to_device(dev).unwrap());
         for &(name, v) in views {
-            assert_same(
-                &v(&g).contiguous().unwrap(),
-                &v(&c).contiguous().unwrap(),
-                &format!("{name} {dtype}"),
-            );
+            assert_same(&v(&g).contiguous().unwrap(), &v(&c).contiguous().unwrap(), &format!("{name} {dt}"));
         }
         for dim in 0..3 {
             let n = c.dims()[dim];
@@ -73,10 +68,10 @@ fn strided_copies_all_dtypes() {
             assert_same(
                 &Tensor::cat(&pieces(&g), dim).unwrap(),
                 &Tensor::cat(&pieces(&c), dim).unwrap(),
-                &format!("cat dim {dim} {dtype}"),
+                &format!("cat dim {dim} {dt}"),
             );
         }
-        if dtype == DType::F32 {
+        if dt == DType::F32 {
             assert_same(
                 &g.pad(&[(1, 2), (0, 3)], -1.0).unwrap(),
                 &c.pad(&[(1, 2), (0, 3)], -1.0).unwrap(),
@@ -86,7 +81,7 @@ fn strided_copies_all_dtypes() {
         assert_same(
             &g.t().unwrap().index_select(1, &gidx).unwrap(),
             &c.t().unwrap().index_select(1, &idx).unwrap(),
-            &format!("index_select {dtype}"),
+            &format!("index_select {dt}"),
         );
     }
     let (cpu, src) = (Tensor::zeros([4, 6]), randn(&[6, 2], 3));
@@ -136,8 +131,7 @@ fn casts_all_pairs() {
     let all = [DType::F32, DType::F16, DType::U8, DType::U32, DType::I64];
     for src in [&f, &ints] {
         for &from in &all {
-            let c = src.to_dtype(from).unwrap();
-            let g = c.to_device(dev).unwrap();
+            let (c, g) = (src.to_dtype(from).unwrap(), src.to_dtype(from).unwrap().to_device(dev).unwrap());
             for &to in &all {
                 assert_same(
                     &g.to_dtype(to).unwrap(),
@@ -290,7 +284,7 @@ fn strided_fast_vec4_tiled_transpose_and_f16_cast() {
 
     let dev = dev!();
     // 1. Vec4 fill across all dtypes.
-    for (dtype, v) in [
+    for (dt, v) in [
         (DType::F32, -3.5),
         (DType::F16, 2.75),
         (DType::U8, 42.0),
@@ -299,38 +293,39 @@ fn strided_fast_vec4_tiled_transpose_and_f16_cast() {
     ] {
         for len in [16usize, 32, 64] {
             assert_same(
-                &Tensor::full_with([len], v, dtype, dev).unwrap(),
-                &Tensor::full_with([len], v, dtype, Device::Cpu).unwrap(),
-                &format!("vec4 full {dtype} x{len}"),
+                &Tensor::full_with([len], v, dt, dev).unwrap(),
+                &Tensor::full_with([len], v, dt, Device::Cpu).unwrap(),
+                &format!("vec4 full {dt} x{len}"),
             );
         }
     }
 
     // 2. Vec4 strided gather, scatter (`cat`), and `index_select` (i64 and u32) across all dtypes.
     let base = Tensor::arange(0.0, (2 * 6 * 16) as f32, 1.0).unwrap().reshape([2, 6, 16]).unwrap();
-    let idx_i64 = Tensor::from_slice(&[5i64, 0, 2, 5, 1], [5]).unwrap();
-    let idx_u32 = Tensor::from_slice(&[5u32, 0, 2, 5, 1], [5]).unwrap();
+    let (idx_i64, idx_u32) = (
+        Tensor::from_slice(&[5i64, 0, 2, 5, 1], [5]).unwrap(),
+        Tensor::from_slice(&[5u32, 0, 2, 5, 1], [5]).unwrap(),
+    );
     let (gidx_i64, gidx_u32) = (idx_i64.to_device(dev).unwrap(), idx_u32.to_device(dev).unwrap());
-    for dtype in [DType::F32, DType::F16, DType::U8, DType::U32, DType::I64] {
-        let c = base.to_dtype(dtype).unwrap();
-        let g = c.to_device(dev).unwrap();
+    for dt in [DType::F32, DType::F16, DType::U8, DType::U32, DType::I64] {
+        let (c, g) = (base.to_dtype(dt).unwrap(), base.to_dtype(dt).unwrap().to_device(dev).unwrap());
         assert_same(
             &g.narrow(1, 2, 3).unwrap().contiguous().unwrap(),
             &c.narrow(1, 2, 3).unwrap().contiguous().unwrap(),
-            &format!("vec4 gather {dtype}"),
+            &format!("vec4 gather {dt}"),
         );
         let cat =
             |t: &Tensor| Tensor::cat(&[&t.narrow(1, 3, 3).unwrap(), &t.narrow(1, 0, 3).unwrap()], 1).unwrap();
-        assert_same(&cat(&g), &cat(&c), &format!("vec4 scatter cat {dtype}"));
+        assert_same(&cat(&g), &cat(&c), &format!("vec4 scatter cat {dt}"));
         assert_same(
             &g.index_select(1, &gidx_i64).unwrap(),
             &c.index_select(1, &idx_i64).unwrap(),
-            &format!("vec4 index_select i64 {dtype}"),
+            &format!("vec4 index_select i64 {dt}"),
         );
         assert_same(
             &g.index_select(1, &gidx_u32).unwrap(),
             &c.index_select(1, &idx_u32).unwrap(),
-            &format!("vec4 index_select u32 {dtype}"),
+            &format!("vec4 index_select u32 {dt}"),
         );
     }
 
@@ -339,8 +334,7 @@ fn strided_fast_vec4_tiled_transpose_and_f16_cast() {
     let src: Vec<u32> = (1..=32u32).collect();
     let x_buf = ctx.upload(bytemuck::cast_slice(&src)).unwrap();
     let run_isel = |idx_bytes: &[u8], i64: bool| -> Vec<u32> {
-        let ib = ctx.upload(idx_bytes).unwrap();
-        let out = ctx.alloc(32 * 4).unwrap();
+        let (ib, out) = (ctx.upload(idx_bytes).unwrap(), ctx.alloc(32 * 4).unwrap());
         strided::index_select(
             &ctx,
             Elem::U32,
@@ -367,12 +361,12 @@ fn strided_fast_vec4_tiled_transpose_and_f16_cast() {
             .reshape(shape.clone())
             .unwrap();
         let last = shape.len() - 1;
-        for dtype in [DType::F32, DType::F16, DType::U32, DType::I64, DType::U8] {
-            let c = raw.to_dtype(dtype).unwrap();
-            check_same(dev, &c, &format!("tiled transpose {shape:?} {dtype}"), |t| {
+        for dt in [DType::F32, DType::F16, DType::U32, DType::I64, DType::U8] {
+            let c = raw.to_dtype(dt).unwrap();
+            check_same(dev, &c, &format!("tiled transpose {shape:?} {dt}"), |t| {
                 t.transpose(last - 1, last).unwrap().contiguous().unwrap()
             });
-            check_same(dev, &c, &format!("tiled sliced transpose {shape:?} {dtype}"), |t| {
+            check_same(dev, &c, &format!("tiled sliced transpose {shape:?} {dt}"), |t| {
                 t.narrow(last, 1, shape[last] - 3)
                     .unwrap()
                     .transpose(last - 1, last)
@@ -386,10 +380,21 @@ fn strided_fast_vec4_tiled_transpose_and_f16_cast() {
         [0x0000, 0x8000, 0x0001, 0x8001, 0x03ff, 0x7bff, 0x7c00, 0xfc00, 0x7e05, 0xfe09];
     let bits: Vec<half::f16> =
         (0..(3 * 38 * 39)).map(|i| half::f16::from_bits(specials[i % specials.len()])).collect();
-    let c = Tensor::from_slice(&bits, [3, 38, 39]).unwrap();
-    check_same(dev, &c, "tiled 3D F16 double-sliced raw-bit transpose", |t| {
-        t.narrow(1, 2, 34).unwrap().narrow(2, 3, 35).unwrap().transpose(1, 2).unwrap().contiguous().unwrap()
-    });
+    check_same(
+        dev,
+        &Tensor::from_slice(&bits, [3, 38, 39]).unwrap(),
+        "tiled 3D F16 double-sliced raw-bit transpose",
+        |t| {
+            t.narrow(1, 2, 34)
+                .unwrap()
+                .narrow(2, 3, 35)
+                .unwrap()
+                .transpose(1, 2)
+                .unwrap()
+                .contiguous()
+                .unwrap()
+        },
+    );
 
     // 4. Branchless integer vec4 f32 <-> f16 cast.
     let mut fl: Vec<f32> = vec![
@@ -429,22 +434,19 @@ fn strided_fast_vec4_tiled_transpose_and_f16_cast() {
     let f = Tensor::from_slice(&fl, [fl.len()]).unwrap();
     let (gf, h_cpu) = (f.to_device(dev).unwrap(), f.to_dtype(DType::F16).unwrap());
     let h_gpu = gf.to_dtype(DType::F16).unwrap();
-    assert_same(&h_gpu, &h_cpu, "vec4 f32 -> f16");
-    assert_same(
-        &h_gpu.to_dtype(DType::F32).unwrap(),
-        &h_cpu.to_dtype(DType::F32).unwrap(),
-        "vec4 f16 -> f32",
-    );
-    assert_same(
-        &gf.narrow(0, 4, fl.len() - 4).unwrap().to_dtype(DType::F16).unwrap(),
-        &f.narrow(0, 4, fl.len() - 4).unwrap().to_dtype(DType::F16).unwrap(),
-        "vec4 f32 -> f16 offset 4",
-    );
-    assert_same(
-        &h_gpu.narrow(0, 4, fl.len() - 4).unwrap().to_dtype(DType::F32).unwrap(),
-        &h_cpu.narrow(0, 4, fl.len() - 4).unwrap().to_dtype(DType::F32).unwrap(),
-        "vec4 f16 -> f32 offset 4",
-    );
+    for (off, tag) in [(0usize, ""), (4, " offset 4")] {
+        let len = fl.len() - off;
+        assert_same(
+            &gf.narrow(0, off, len).unwrap().to_dtype(DType::F16).unwrap(),
+            &f.narrow(0, off, len).unwrap().to_dtype(DType::F16).unwrap(),
+            &format!("vec4 f32->f16{tag}"),
+        );
+        assert_same(
+            &h_gpu.narrow(0, off, len).unwrap().to_dtype(DType::F32).unwrap(),
+            &h_cpu.narrow(0, off, len).unwrap().to_dtype(DType::F32).unwrap(),
+            &format!("vec4 f16->f32{tag}"),
+        );
+    }
 
     // 5. Raw-bit F16 -> F32 widening on both 4-aligned (`cast_f16_vec4`) and odd-offset (`cast_any`) inputs.
     let raw_h: Vec<half::f16> = [
@@ -455,11 +457,11 @@ fn strided_fast_vec4_tiled_transpose_and_f16_cast() {
     .map(half::f16::from_bits)
     .collect();
     let hc = Tensor::from_slice(&raw_h, [raw_h.len()]).unwrap();
-    for (off, len, label) in [
+    for (off, len, lbl) in [
         (0, raw_h.len(), "raw vec4"),
         (4, raw_h.len() - 4, "raw vec4 off4"),
         (1, raw_h.len() - 3, "raw odd off1"),
     ] {
-        check_same(dev, &hc, label, |t| t.narrow(0, off, len).unwrap().to_dtype(DType::F32).unwrap());
+        check_same(dev, &hc, lbl, |t| t.narrow(0, off, len).unwrap().to_dtype(DType::F32).unwrap());
     }
 }

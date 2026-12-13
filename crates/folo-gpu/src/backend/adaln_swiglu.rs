@@ -1,11 +1,14 @@
 //! Fused `LayerNorm + AdaLN` and `SwiGLU` / `SwiGLU-split` backend hooks for [`GpuBackend`].
 
-use folo_core::backend::{Backend, View};
+use folo_core::backend::View;
 use folo_core::{DType as CoreDType, Error, Result, Shape, Storage};
 
 use super::GpuBackend;
-use super::convert::{Core, kdt, require_f32};
-use super::norm::{check_norm_float, check_norm_views, dense_param};
+use super::convert::{Core, kdt};
+use super::norm::{
+    check_eps, check_f32_stats, check_matching_grad, check_norm_float, check_norm_param_dtype,
+    check_norm_views, dense_param,
+};
 use super::storage::Dense;
 use crate::kernels::{layer_norm, swiglu};
 use crate::profile;
@@ -28,15 +31,7 @@ fn check_adaln_param(
     x_dims: &[usize],
     op: &'static str,
 ) -> Result<()> {
-    backend.buf(p)?;
-    let pdt = p.storage.dtype();
-    match pdt {
-        CoreDType::F32 => {}
-        CoreDType::F16 if x_dtype == CoreDType::F16 && backend.computes_f16() => {}
-        CoreDType::F16 => return Err(Error::DTypeMismatch { op, expected: CoreDType::F32, got: pdt }),
-        _ => return Err(Error::UnsupportedDType { op, dtype: pdt }),
-    }
-    backend.check_fits(p, op)?;
+    check_norm_param_dtype(backend, p, x_dtype, op)?;
     if !is_adaln_shape(p.shape().dims(), x_dims) {
         let (b, d) = (x_dims[0], x_dims[x_dims.len() - 1]);
         return Err(Error::ShapeMismatch { op, lhs: Shape::new(&[b, d]), rhs: p.shape().clone() });
@@ -141,12 +136,7 @@ impl GpuBackend {
         eps: f32,
     ) -> Result<(Storage, Storage)> {
         let op = "layer_norm_adaln";
-        if !eps.is_finite() || eps < 0.0 {
-            return Err(Error::InvalidArgument {
-                op,
-                msg: format!("eps must be finite and >= 0 (got {eps})"),
-            });
-        }
+        check_eps(eps, op)?;
         if x.shape().rank() < 2 {
             return Err(Error::InvalidShape {
                 op,
@@ -224,29 +214,13 @@ impl GpuBackend {
         for p in [scale.as_ref(), shift.as_ref()].into_iter().flatten() {
             check_adaln_param(self, p, dtype, dims, op)?;
         }
-        self.buf(&grad)?;
-        if grad.storage.dtype() != dtype {
-            return Err(Error::DTypeMismatch { op, expected: dtype, got: grad.storage.dtype() });
-        }
-        self.check_fits(&grad, op)?;
-        if grad.shape() != x.shape() {
-            return Err(Error::ShapeMismatch { op, lhs: x.shape().clone(), rhs: grad.shape().clone() });
-        }
+        check_matching_grad(self, &x, &grad, dtype, op)?;
         let stats_len = outer.checked_mul(2).ok_or_else(|| Error::InvalidShape {
             op,
             shape: stats.shape().clone(),
             msg: "stats size overflow".into(),
         })?;
-        self.buf(&stats)?;
-        require_f32(&stats, op)?;
-        self.check_fits(&stats, op)?;
-        if stats.layout.numel() != stats_len {
-            return Err(Error::InvalidShape {
-                op,
-                shape: stats.shape().clone(),
-                msg: "stats length mismatch".into(),
-            });
-        }
+        check_f32_stats(self, &stats, stats_len, op, "stats length mismatch")?;
         if self.ctx.caps().max_storage_buffers < 6 {
             return Err(Error::NotSupported { op, backend: super::BACKEND_NAME });
         }

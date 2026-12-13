@@ -5,7 +5,7 @@ use folo_core::{DType, Layout, Shape, Tensor, no_grad};
 
 use super::fixtures::{
     FreshCtx, assert_close_t, assert_same, check, check_f16_fwd_bwd, check_one, check_same, cpu_f32, dev,
-    f16_dtypes, f16_round, randn,
+    f16_dtypes, f16_round, randn, to_dev,
 };
 
 fn p2d(k: [usize; 2], s: [usize; 2], p: [usize; 2]) -> Pool2dParams {
@@ -25,29 +25,20 @@ fn pooling_and_upsampling() {
     for hw in [[1usize, 1], [3, 5], [11, 13], [20, 7]] {
         check_one(dev, &x, 1e-6, 1e-5, &format!("adaptive {hw:?}"), move |t| t.adaptive_avg_pool2d(hw));
     }
-    let tall = Tensor::ones([1, 1, 65536, 1]).to_device(dev).unwrap();
+    let tall = to_dev(&Tensor::ones([1, 1, 65536, 1]), dev, DType::F32);
     assert!(tall.adaptive_avg_pool2d([65536, 1]).unwrap_err().to_string().contains("overflows"));
     assert!(tall.adaptive_avg_pool2d([1, 1]).is_ok());
     check_one(dev, &x, 1e-6, 1e-5, "upsample 2x", |t| t.upsample_nearest2d(2));
     check_one(dev, &x, 1e-6, 1e-5, "upsample 2x3", |t| t.upsample_nearest2d_hw([2, 3]));
     // Huge gradients: each window's share is scaled before summing, so nothing overflows.
     let small = randn(&[1, 1, 3, 3], 71);
-    let (cs, gs) = (small.detach().requires_grad_(), small.to_device(dev).unwrap().requires_grad_());
+    let (cs, gs) = (small.detach().requires_grad_(), to_dev(&small, dev, DType::F32).requires_grad_());
     let big = Tensor::full([1, 1, 3, 3], 1e38);
-    assert_close_t(
-        gs.avg_pool2d(3, 1, 1)
-            .unwrap()
-            .backward_with(&big.to_device(dev).unwrap())
-            .unwrap()
-            .get(&gs)
-            .unwrap(),
-        cs.avg_pool2d(3, 1, 1).unwrap().backward_with(&big).unwrap().get(&cs).unwrap(),
-        0.0,
-        1e-6,
-        "avg_pool backward of 1e38",
-    );
+    let g_grad = gs.avg_pool2d(3, 1, 1).unwrap().backward_with(&to_dev(&big, dev, DType::F32)).unwrap();
+    let c_grad = cs.avg_pool2d(3, 1, 1).unwrap().backward_with(&big).unwrap();
+    assert_close_t(g_grad.get(&gs).unwrap(), c_grad.get(&cs).unwrap(), 0.0, 1e-6, "avg_pool backward 1e38");
     check_one(dev, &Tensor::ones([1, 1, 4, 4]), 0.0, 0.0, "max_pool ties", |t| t.max_pool2d(2, 1, 0));
-    check_one(dev, &x, 0.0, 0.0, "max_pool of transposed", |t| t.transpose(2, 3)?.max_pool2d(3, 2, 1));
+    check_one(dev, &x, 0.0, 0.0, "max_pool transposed", |t| t.transpose(2, 3)?.max_pool2d(3, 2, 1));
 }
 
 #[test]
@@ -62,14 +53,13 @@ fn max_pool2d_values_inference_parity_and_edges() {
         ("k2 s2 p0", p2d([2, 2], [2, 2], [0, 0])),
         ("asym k3x2 s1x2 p1x0", p2d([3, 2], [1, 2], [1, 0])),
     ];
-    let run_pair =
-        |src: &Tensor, dt: DType, f: &dyn Fn(&Tensor) -> folo_core::Result<Tensor>, label: &str| {
-            let rounded = src.to_dtype(dt).unwrap();
-            let want = f(&cpu_f32(&rounded)).unwrap().to_dtype(dt).unwrap();
-            let got = f(&rounded.to_device(dev).unwrap()).unwrap();
-            assert_eq!(got.dtype(), dt, "{label}: dtype");
-            assert_close_t(&got, &want, 0.0, 0.0, label);
-        };
+    let run_pair = |src: &Tensor, dt: DType, f: &dyn Fn(&Tensor) -> folo_core::Result<Tensor>, lbl: &str| {
+        let r = src.to_dtype(dt).unwrap();
+        let want = f(&cpu_f32(&r)).unwrap().to_dtype(dt).unwrap();
+        let got = f(&r.to_device(dev).unwrap()).unwrap();
+        assert_eq!(got.dtype(), dt, "{lbl}: dtype");
+        assert_close_t(&got, &want, 0.0, 0.0, lbl);
+    };
 
     let (nan, inf, ninf) = (f32::NAN, f32::INFINITY, f32::NEG_INFINITY);
     let special = Tensor::from_slice(
@@ -85,8 +75,8 @@ fn max_pool2d_values_inference_parity_and_edges() {
     let center_nan = Tensor::from_slice(&grid, [1, 1, 3, 3]).unwrap();
 
     for dt in f16_dtypes(dev) {
-        for (label, p) in &shapes {
-            run_pair(&x, dt, &|t| t.max_pool2d_with(p), &format!("max_pool2d_values {dt:?} {label}"));
+        for (lbl, p) in &shapes {
+            run_pair(&x, dt, &|t| t.max_pool2d_with(p), &format!("max_pool2d_values {dt:?} {lbl}"));
         }
         run_pair(&x, dt, &|t| t.transpose(2, 3)?.max_pool2d(5, 1, 2), &format!("values {dt:?} transposed"));
         run_pair(&x, dt, &|t| t.narrow(1, 1, 2)?.max_pool2d(5, 1, 2), &format!("values {dt:?} narrowed"));
@@ -97,13 +87,7 @@ fn max_pool2d_values_inference_parity_and_edges() {
             &format!("values {dt:?} 1x1 k5 p2"),
         );
         for dims in [[0, 3, 8, 8], [2, 0, 8, 8]] {
-            let got = Tensor::zeros(dims)
-                .to_dtype(dt)
-                .unwrap()
-                .to_device(dev)
-                .unwrap()
-                .max_pool2d(5, 1, 2)
-                .unwrap();
+            let got = to_dev(&Tensor::zeros(dims), dev, dt).max_pool2d(5, 1, 2).unwrap();
             assert_eq!((got.dims(), got.dtype()), (&dims[..], dt));
         }
         run_pair(&special, dt, &|t| t.max_pool2d(2, 2, 0), &format!("values {dt:?} special"));
@@ -121,29 +105,30 @@ fn max_pool2d_values_inference_parity_and_edges() {
     let small = Tensor::from_slice(&[1.0f32, 2.0, 3.0, 4.0], [1, 1, 2, 2]).unwrap();
     let huge = p2d([1, 1], [65_537, 1], [0, 0]);
     assert_close_t(
-        &small.to_device(dev).unwrap().max_pool2d_with(&huge).unwrap(),
+        &to_dev(&small, dev, DType::F32).max_pool2d_with(&huge).unwrap(),
         &small.max_pool2d_with(&huge).unwrap(),
         0.0,
         0.0,
-        "max_pool2d_values fallback huge stride",
+        "huge stride fallback",
     );
 
     // Empty-batch plane with huge spatial dim (> i32::MAX) succeeds without error.
     let dummy = ctx.alloc(16).unwrap();
     let w1 = crate::kernels::pooling::Window2d::square(1, 1, 0);
+    let big_h = i32::MAX as usize + 1;
     assert_eq!(
         crate::kernels::pooling::max_pool2d(
             &ctx,
             dummy.raw(),
             dummy.raw(),
             0,
-            i32::MAX as usize + 1,
+            big_h,
             1,
             &w1,
             crate::DType::F32
         )
         .unwrap(),
-        (i32::MAX as usize + 1, 1)
+        (big_h, 1)
     );
 
     // Verify `max_pool2d_values` uses value-only `max_pool2d` and skips allocating the I64 index buffer.
@@ -169,16 +154,16 @@ fn upsample_2x_vec4_and_native_f16_avg_pool2d() {
     for shape in [[1usize, 1, 1, 2], [2, 8, 20, 20], [1, 4, 7, 14], [2, 3, 5, 7]] {
         let x = randn(&shape, 80 + shape[3] as u64);
         assert_close_t(
-            &x.to_device(dev).unwrap().upsample_nearest2d(2).unwrap(),
+            &to_dev(&x, dev, DType::F32).upsample_nearest2d(2).unwrap(),
             &x.upsample_nearest2d(2).unwrap(),
             0.0,
             0.0,
-            &format!("upsample 2x f32 fwd exact {shape:?}"),
+            &format!("upsample 2x f32 exact {shape:?}"),
         );
         check_one(dev, &x, 1e-6, 1e-5, &format!("upsample 2x f32 {shape:?}"), |t| t.upsample_nearest2d(2));
         if has_f16 {
             let want = f16_round(&x).upsample_nearest2d(2).unwrap().to_dtype(DType::F16).unwrap();
-            let got = x.to_device(dev).unwrap().to_dtype(DType::F16).unwrap().upsample_nearest2d(2).unwrap();
+            let got = to_dev(&x, dev, DType::F16).upsample_nearest2d(2).unwrap();
             assert_eq!(got.dtype(), DType::F16);
             assert_close_t(&got, &want, 0.0, 0.0, &format!("upsample 2x f16 {shape:?}"));
         }
@@ -207,12 +192,9 @@ fn upsample_2x_vec4_and_native_f16_avg_pool2d() {
         let (s_in, l_in, b_in) = f.full(&[1, 4, 11, 13], DType::F16, 1.0);
         let p = p2d([3, 3], [2, 2], [1, 1]);
         let (b_out, ops1) = f.ops(|| f.backend.avg_pool2d(View::new(&b_in, &l_in), &p).unwrap());
-        assert_eq!(ops1, vec!["pool"]);
         let l_out = Layout::contiguous(Shape::new(&[1, 4, 6, 7]));
-        assert_eq!(
-            f.ops(|| f.backend.avg_pool2d_backward(View::new(&b_out, &l_out), &s_in, &p).unwrap()).1,
-            vec!["pool"]
-        );
+        let ops2 = f.ops(|| f.backend.avg_pool2d_backward(View::new(&b_out, &l_out), &s_in, &p).unwrap()).1;
+        assert_eq!((ops1, ops2), (vec!["pool"], vec!["pool"]));
     }
 }
 
@@ -220,8 +202,7 @@ fn upsample_2x_vec4_and_native_f16_avg_pool2d() {
 fn tiled_max_pool_vec4_2x2_and_gap_fast_paths() {
     let dev = dev!();
     let has_f16 = folo_core::backend::computes_f16(dev);
-    let sppf = p2d([5, 5], [1, 1], [2, 2]);
-    let p2 = p2d([2, 2], [2, 2], [0, 0]);
+    let (sppf, p2) = (p2d([5, 5], [1, 1], [2, 2]), p2d([2, 2], [2, 2], [0, 0]));
 
     // 1. Multi-tile, partial-tile, and 1x1 stride-1 max_pool2d fwd + bwd.
     for &(shape, p) in &[
@@ -275,12 +256,12 @@ fn tiled_max_pool_vec4_2x2_and_gap_fast_paths() {
     }
     let tie_t = Tensor::from_slice(&tie_data, [1, 1, 20, 20]).unwrap();
     let (c_in, g_in) =
-        (tie_t.detach().requires_grad_(), tie_t.to_device(dev).unwrap().detach().requires_grad_());
+        (tie_t.detach().requires_grad_(), to_dev(&tie_t, dev, DType::F32).detach().requires_grad_());
     let (c_out, g_out) = (c_in.max_pool2d_with(&sppf).unwrap(), g_in.max_pool2d_with(&sppf).unwrap());
     assert_close_t(&g_out, &c_out, 0.0, 0.0, "tiled max_pool ties+nan fwd");
     let grad_out = randn(&[1, 1, 20, 20], 99);
     assert_close_t(
-        g_out.backward_with(&grad_out.to_device(dev).unwrap()).unwrap().get(&g_in).unwrap(),
+        g_out.backward_with(&to_dev(&grad_out, dev, DType::F32)).unwrap().get(&g_in).unwrap(),
         c_out.backward_with(&grad_out).unwrap().get(&c_in).unwrap(),
         1e-6,
         1e-6,
@@ -293,24 +274,13 @@ fn tiled_max_pool_vec4_2x2_and_gap_fast_paths() {
         check_one(dev, &x, 1e-6, 1e-5, &format!("avg_pool 2x2 s2 {shape:?}"), |t| t.avg_pool2d(2, 2, 0));
         check_one(dev, &x, 1e-6, 1e-5, &format!("upsample 2x2 {shape:?}"), |t| t.upsample_nearest2d(2));
         if has_f16 {
-            check_f16_fwd_bwd(
-                dev,
-                std::slice::from_ref(&x),
-                120 + shape[3] as u64,
-                Some(2e-3),
-                &[2e-3],
-                "f16 avg 2x2",
-                |v| v[0].avg_pool2d(2, 2, 0),
-            );
-            check_f16_fwd_bwd(
-                dev,
-                std::slice::from_ref(&x),
-                130 + shape[3] as u64,
-                None,
-                &[5e-3],
-                "f16 upsample 2x2",
-                |v| v[0].upsample_nearest2d(2),
-            );
+            let xs = std::slice::from_ref(&x);
+            check_f16_fwd_bwd(dev, xs, 120 + shape[3] as u64, Some(2e-3), &[2e-3], "f16 avg 2x2", |v| {
+                v[0].avg_pool2d(2, 2, 0)
+            });
+            check_f16_fwd_bwd(dev, xs, 130 + shape[3] as u64, None, &[5e-3], "f16 upsample 2x2", |v| {
+                v[0].upsample_nearest2d(2)
+            });
         }
     }
 
@@ -399,11 +369,7 @@ fn tiled_max_pool_vec4_2x2_and_gap_fast_paths() {
         )
         .unwrap();
         for dt in f16_dtypes(dev) {
-            let got_v = t_nan
-                .to_dtype(dt)
-                .unwrap()
-                .to_device(dev)
-                .unwrap()
+            let got_v = to_dev(&t_nan, dev, dt)
                 .max_pool2d(2, 2, 0)
                 .unwrap()
                 .to_dtype(DType::F32)
@@ -504,24 +470,31 @@ fn stride1_vec4_max_pool_all_tiers_and_edges() {
     for (h, w) in [(20usize, 20usize), (40, 40), (48, 44)] {
         let hw = h * w;
         let mut vals: Vec<f32> = (0..hw).map(|i| ((i * 11 + 3) % 7) as f32).collect();
-        vals[2 * w + 5] = f32::NAN;
-        vals[2 * w + 6] = f32::NAN;
+        (vals[2 * w + 5], vals[2 * w + 6]) = (f32::NAN, f32::NAN);
         let (gx_buf, gy_buf, gi_buf) = (
             ctx.upload(bytemuck::cast_slice(&vals)).unwrap(),
             ctx.alloc(Gdt::F32.bytes(hw)).unwrap(),
             ctx.alloc(Gdt::F32.bytes(hw * 2)).unwrap(),
         );
-        let (xr, yr, ir) = (gx_buf.raw(), gy_buf.raw(), gi_buf.raw());
-        pool_grad::max_pool2d_indices(&ctx, xr, yr, ir, (1, h, w), &win, Gdt::F32).unwrap();
-        let got_i: Vec<i64> = bytemuck::pod_collect_to_vec(&ctx.read(ir, 0, (hw * 8) as u64).unwrap());
+        pool_grad::max_pool2d_indices(
+            &ctx,
+            gx_buf.raw(),
+            gy_buf.raw(),
+            gi_buf.raw(),
+            (1, h, w),
+            &win,
+            Gdt::F32,
+        )
+        .unwrap();
+        let got_i: Vec<i64> =
+            bytemuck::pod_collect_to_vec(&ctx.read(gi_buf.raw(), 0, (hw * 8) as u64).unwrap());
         let mut want_i = vec![0i64; hw];
         for oy in 0..h {
             for ox in 0..w {
                 let (mut best, mut bi) = (f32::NEG_INFINITY, -1i64);
-                for iy in (oy.saturating_sub(2))..=(oy + 2).min(h - 1) {
-                    for ix in (ox.saturating_sub(2))..=(ox + 2).min(w - 1) {
-                        let at = (iy * w + ix) as i64;
-                        let v = vals[at as usize];
+                for iy in oy.saturating_sub(2)..=(oy + 2).min(h - 1) {
+                    for ix in ox.saturating_sub(2)..=(ox + 2).min(w - 1) {
+                        let (at, v) = ((iy * w + ix) as i64, vals[iy * w + ix]);
                         if bi < 0 || (!best.is_nan() && (v.is_nan() || v > best)) {
                             (best, bi) = (v, at);
                         }
@@ -549,8 +522,7 @@ fn stride1_vec4_max_pool_all_tiers_and_edges() {
         .unwrap();
         let raw_gx = ctx.read(out_buf.raw(), 0, (hw * 4) as u64).unwrap();
         let got_gx: &[f32] = bytemuck::cast_slice(&raw_gx);
-        assert_eq!(got_gx[0], 9.0, "out-of-window synthetic index leaked on {h}x{w}");
-        assert!(got_gx[1..].iter().all(|&v| v == 0.0), "unexpected non-zero grad on {h}x{w}");
+        assert!(got_gx[0] == 9.0 && got_gx[1..].iter().all(|&v| v == 0.0), "synthetic index leak on {h}x{w}");
     }
     assert!(ctx.kernels_without_registry().is_empty());
 }

@@ -43,21 +43,12 @@ use Access::{Read as R, ReadWrite as RW};
 static NORM_FWD: KernelDef = KernelDef {
     name: "norm_fwd",
     storage: &[R, R, R, RW, RW, RW],
-    source: Source::Generated(|s| {
-        shader::gen_row_norm(s, include_str!("../../shaders/layer_norm_fwd.wgsl"), "norm_fwd_run", true)
-    }),
+    source: Source::Generated(|s| shader::gen_row_norm_fwd(s, false)),
 };
 static NORM_BWD_DX: KernelDef = KernelDef {
     name: "norm_bwd_dx",
     storage: &[R, R, R, R, R, RW],
-    source: Source::Generated(|s| {
-        shader::gen_row_norm(
-            s,
-            include_str!("../../shaders/layer_norm_bwd_dx.wgsl"),
-            "norm_bwd_dx_run",
-            false,
-        )
-    }),
+    source: Source::Generated(|s| shader::gen_row_norm_bwd_dx(s, false)),
 };
 static NORM_BWD_DWB: KernelDef = KernelDef {
     name: "norm_bwd_dwb",

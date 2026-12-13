@@ -7,7 +7,7 @@ mod qkv_shader;
 pub use qkv::{QkvGradIn, QkvGradOut, QkvNormRopeConfig, qkv_qk_norm_rope2d_bwd, qkv_qk_norm_rope2d_fwd};
 
 use super::layer_norm::{check_storage_buf, check_u32_span};
-use super::{prod, vec_prelude, vec_prelude_f16};
+use super::{check_storage_slots, prod, vec_prelude, vec_prelude_f16};
 use crate::DType;
 use crate::context::GpuContext;
 use crate::error::{GpuError, Result};
@@ -46,25 +46,6 @@ fn gen_rope2d(spec: &Spec) -> String {
     let (x_f16, t_f16) = (spec.is_f16() && spec.get_bool("X_F16"), spec.is_f16() && spec.get_bool("T_F16"));
     let x_pre = if x_f16 { vec_prelude_f16(vec) } else { vec_prelude(vec) };
     format!("{x_pre}{}{}", table_prelude(t_f16, vec), include_str!("../../shaders/rope2d.wgsl"))
-}
-
-pub(super) fn scalar_read_ty(alias: &str, load: &str, f16: bool) -> String {
-    let (ty, expr) = if f16 { ("f16", "f32(x)") } else { ("f32", "x") };
-    format!("alias {alias} = {ty};\nfn {load}(x: {alias}) -> f32 {{ return {expr}; }}\n")
-}
-
-pub(super) fn scalar_x_prelude(f16: bool) -> &'static str {
-    if f16 {
-        "alias XE = f16;\nfn XL(x: XE) -> f32 { return f32(x); }\n\
-         fn XOUT(x: f32) -> XE {\n\
-           let b = bitcast<u32>(x); let a = b & 0x7fffffffu;\n\
-           let inf = bitcast<f32>((b & 0x80000000u) | 0x7f800000u);\n\
-           let fin = clamp(x, -65504.0, 65504.0);\n\
-           return f16(select(select(fin, inf, a >= 0x477ff000u), x, a > 0x7f800000u));\n\
-         }\n"
-    } else {
-        "alias XE = f32;\nfn XL(x: XE) -> f32 { return x; }\nfn XOUT(x: f32) -> XE { return x; }\n"
-    }
 }
 
 pub(super) fn check_rope_bufs(
@@ -130,12 +111,7 @@ pub fn rope2d(
     let op = "rope2d";
     check_dtype(ctx, x_dtype, op)?;
     check_dtype(ctx, table_dtype, op)?;
-    if ctx.caps().max_storage_buffers < 6 {
-        return Err(GpuError::Limit(format!(
-            "{op}: requires 6 storage buffers, adapter supports {}",
-            ctx.caps().max_storage_buffers
-        )));
-    }
+    check_storage_slots(ctx, 6, op)?;
     let total_elems = prod(&[bh, h, w, prod(&[4, q])?])?;
     let (h_elems, w_elems) = (prod(&[h, q])?, prod(&[w, q])?);
     check_storage_buf(x, total_elems, x_dtype, op)?;

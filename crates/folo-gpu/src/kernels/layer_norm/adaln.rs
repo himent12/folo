@@ -1,6 +1,6 @@
 //! Fused WGSL LayerNorm + per-batch AdaLN modulation `(1 + scale) * y + shift` forward and backward dispatch.
 
-use super::super::{check_buf, prod, strided, use_subgroups};
+use super::super::{check_buf, check_storage_slots, prod, strided, use_subgroups};
 use super::shader;
 use super::{
     DWB_MIN_CHUNK, DWB_SPLIT_MIN_OUTER, NORM_ROW_CACHE_MAX, check_eps, check_param_buf, check_storage_buf,
@@ -29,12 +29,12 @@ use Access::{Read as R, ReadWrite as RW};
 static NORM_ADALN_FWD: KernelDef = KernelDef {
     name: "norm_adaln_fwd",
     storage: &[R, R, R, R, R, RW, RW],
-    source: Source::Generated(shader::gen_adaln_fwd),
+    source: Source::Generated(|s| shader::gen_row_norm_fwd(s, true)),
 };
 static NORM_ADALN_BWD_DX: KernelDef = KernelDef {
     name: "norm_adaln_bwd_dx",
     storage: &[R, R, R, R, R, RW],
-    source: Source::Generated(shader::gen_adaln_bwd_dx),
+    source: Source::Generated(|s| shader::gen_row_norm_bwd_dx(s, true)),
 };
 static NORM_ADALN_BWD_AC: KernelDef = KernelDef {
     name: "norm_adaln_bwd_ac",
@@ -158,12 +158,7 @@ pub fn layer_norm_adaln_forward(
     let vec4 = d.is_multiple_of(4);
     check_adaln_buf(ctx, scale, batch, d, dtype, vec4, op)?;
     check_adaln_buf(ctx, shift, batch, d, dtype, vec4, op)?;
-    if ctx.caps().max_storage_buffers < 7 {
-        return Err(GpuError::Limit(format!(
-            "{op}: requires 7 storage buffers, adapter supports {}",
-            ctx.caps().max_storage_buffers
-        )));
-    }
+    check_storage_slots(ctx, 7, op)?;
     if total == 0 {
         return Ok(());
     }
@@ -269,12 +264,7 @@ pub fn layer_norm_adaln_backward(
     for opt in [dscale, dshift].into_iter().flatten() {
         check_storage_buf(opt, bd, DType::F32, op)?;
     }
-    if ctx.caps().max_storage_buffers < 6 {
-        return Err(GpuError::Limit(format!(
-            "{op}: requires 6 storage buffers, adapter supports {}",
-            ctx.caps().max_storage_buffers
-        )));
-    }
+    check_storage_slots(ctx, 6, op)?;
     if total == 0 {
         for opt in [dweight, dbias].into_iter().flatten() {
             strided::fill_words(ctx, opt, d, 0, 0)?;
