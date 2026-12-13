@@ -13,7 +13,8 @@ use folo_data::{
 use folo_server::Store as _;
 use http::StatusCode;
 
-use super::arguments::{check_name, check_unit};
+use super::arguments::{check_name, check_range, check_unit, ensure};
+use super::dispatch::run_blocking;
 use super::results::{MAX_NAME_CHARS, MAX_RESULT_BYTES, Output, out, short, summary_classes, trim_to_budget};
 use crate::errors::{Error, invalid_arguments};
 use crate::server::Inner;
@@ -64,34 +65,22 @@ fn validate_class_map(
     normalize: ClassNormalize,
 ) -> Result<HashMap<String, Option<String>>, Error> {
     let mut seen: HashMap<String, Option<String>> = HashMap::with_capacity(map.len());
-    let mut out_map: HashMap<String, Option<String>> = HashMap::with_capacity(map.len());
     for (src, dst) in map {
-        if src.trim().is_empty() {
-            return Err(invalid_arguments("class_map keys must not be empty"));
-        }
-        if dst.as_deref().is_some_and(|t| t.trim().is_empty()) {
-            return Err(invalid_arguments(format!(
-                "class_map target for `{src}` must not be empty (use null to drop a class)"
-            )));
-        }
-        let norm_src = normalize_key(src, normalize);
+        ensure(!src.trim().is_empty(), "class_map keys must not be empty")?;
+        ensure(
+            !dst.as_deref().is_some_and(|t| t.trim().is_empty()),
+            format!("class_map target for `{src}` must not be empty (use null to drop a class)"),
+        )?;
         let norm_dst = dst.as_deref().map(|t| normalize_key(t, normalize));
-        if let Some(prev) = seen.insert(norm_src, norm_dst.clone())
-            && prev != norm_dst
-        {
-            return Err(invalid_arguments(format!(
-                "class_map has conflicting targets for `{src}` under the selected normalization mode"
-            )));
-        }
-        out_map.insert(src.clone(), dst.clone());
+        ensure(
+            seen.insert(normalize_key(src, normalize), norm_dst.clone()).is_none_or(|p| p == norm_dst),
+            format!("class_map has conflicting targets for `{src}` under the selected normalization mode"),
+        )?;
     }
-    Ok(out_map)
+    Ok(map.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
 }
 
-/// Whether `path` is a confirmed COCO annotation location (explicitly passed input file, inside `annotations/` or
-/// a split folder `train|val|valid|test/`, a split/annotations directory itself, or a root `instances*.json` /
-/// `_annotations.coco.json`) as opposed to a root-level heuristic candidate like `coco_predictions.json` whose lack
-/// of an `images` array is benign.
+/// Whether `path` is a confirmed COCO annotation location as opposed to a root-level heuristic candidate.
 fn is_confirmed_coco_annotation(path: &Path, input: &Path, root: &Path) -> bool {
     let is_coco_dir =
         |p: &Path| ["annotations", "train", "val", "valid", "test"].iter().any(|s| p == root.join(s));
@@ -124,36 +113,40 @@ pub(super) fn check_unreadable_splits(ds: &LoadedDataset, input: &Path) -> Resul
         .map(|i| (i.path.clone(), i.message.clone()))
         .collect();
     match ds.format {
-        Format::Coco if !input.is_file() => {
-            bad.extend(
-                folo_server::coco_dangling_annotation_links(&ds.root)
-                    .into_iter()
-                    .filter(|(p, _)| is_confirmed_coco_annotation(p, input, &ds.root)),
-            );
-        }
+        Format::Coco if !input.is_file() => bad.extend(
+            folo_server::coco_dangling_annotation_links(&ds.root)
+                .into_iter()
+                .filter(|(p, _)| is_confirmed_coco_annotation(p, input, &ds.root)),
+        ),
         Format::Voc => {
             if let Some(dir) = ["ImageSets/Main", "imagesets/main", "ImageSets/main", "imagesets/Main"]
                 .iter()
                 .map(|rel| ds.root.join(rel))
                 .find(|d| d.is_dir())
             {
-                for name in ["train.txt", "val.txt", "trainval.txt", "test.txt"] {
-                    let p = dir.join(name);
-                    if let Some(msg) = folo_server::dangling_link_message(&p) {
-                        bad.push((p, msg));
-                    }
-                }
+                bad.extend(["train.txt", "val.txt", "trainval.txt", "test.txt"].into_iter().filter_map(
+                    |name| {
+                        let p = dir.join(name);
+                        folo_server::dangling_link_message(&p).map(|msg| (p, msg))
+                    },
+                ));
             }
         }
         _ => {}
     }
     if let Some((first_path, first_msg)) = bad.first() {
         let rel = folo_data::paths::relative_to(first_path, &ds.root);
-        let mut msg = format!("{rel}: {first_msg}");
-        if bad.len() > 1 {
-            msg.push_str(&format!(" (+{} more unreadable split file(s))", bad.len() - 1));
-        }
-        return Err(Error::new(StatusCode::BAD_REQUEST, "invalid_dataset", msg).hint(
+        let extra = if bad.len() > 1 {
+            format!(" (+{} more unreadable split file(s))", bad.len() - 1)
+        } else {
+            String::new()
+        };
+        return Err(Error::new(
+            StatusCode::BAD_REQUEST,
+            "invalid_dataset",
+            format!("{rel}: {first_msg}{extra}"),
+        )
+        .hint(
             "fix the corrupt annotation or split file and run `list_dataset_issues` to inspect all issues",
         ));
     }
@@ -176,7 +169,7 @@ pub(super) fn slug(name: &str) -> String {
     for c in name.chars() {
         if c.is_ascii_alphanumeric() {
             s.push(c.to_ascii_lowercase());
-        } else if !s.ends_with('-') && !s.is_empty() {
+        } else if !s.is_empty() && !s.ends_with('-') {
             s.push('-');
         }
         if s.len() >= 48 {
@@ -184,7 +177,7 @@ pub(super) fn slug(name: &str) -> String {
         }
     }
     let trimmed = s.trim_matches('-');
-    if trimmed.is_empty() { "dataset".to_string() } else { trimmed.to_string() }
+    if trimmed.is_empty() { "dataset" } else { trimmed }.to_string()
 }
 
 /// Picks and creates a fresh empty directory under `<root>/<stem>[-N]`, running `check_root` before and after
@@ -195,18 +188,17 @@ pub(super) fn allocate_unique_dir(
     kind: &str,
     check_root: impl Fn(&Path) -> Result<(), Error>,
 ) -> Result<PathBuf, Error> {
+    let io_err =
+        |p: &Path, e: std::io::Error| Error::internal(format!("creating {}: {e}", folo_api::json::path(p)));
     check_root(root)?;
-    std::fs::create_dir_all(root)
-        .map_err(|e| Error::internal(format!("creating {}: {e}", folo_api::json::path(root))))?;
+    std::fs::create_dir_all(root).map_err(|e| io_err(root, e))?;
     check_root(root)?;
     for n in 1u32..10_000 {
         let candidate = if n == 1 { root.join(stem) } else { root.join(format!("{stem}-{n}")) };
         match std::fs::create_dir(&candidate) {
             Ok(()) => return Ok(candidate),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(e) => {
-                return Err(Error::internal(format!("creating {}: {e}", folo_api::json::path(&candidate))));
-            }
+            Err(e) => return Err(io_err(&candidate, e)),
         }
     }
     Err(Error::internal(format!(
@@ -219,14 +211,11 @@ pub(super) fn allocate_unique_dir(
 fn write_to_new_dataset_dir<T>(
     base: &Path,
     name: &str,
-    confine_policy: Option<&crate::paths::PathPolicy>,
+    confine: Option<&crate::paths::PathPolicy>,
     write: impl FnOnce(&Path) -> Result<T, DataError>,
 ) -> Result<(PathBuf, T), Error> {
     let out_dir = allocate_unique_dir(&base.join("datasets"), &slug(name), "", |r| {
-        if let Some(paths) = confine_policy {
-            paths.check_dir_inside(r)?;
-        }
-        Ok(())
+        confine.map_or(Ok(()), |p| p.check_dir_inside(r))
     })?;
     let res = write(&out_dir).map_err(|e| {
         let _ = std::fs::remove_dir_all(&out_dir);
@@ -239,9 +228,9 @@ fn write_to_new_dataset_dir<T>(
 pub(super) fn data_error(e: DataError) -> Error {
     match &e {
         DataError::Config(m) => {
-            if m.contains("nothing to merge")
-                || m.contains("only has test images")
-                || m.contains("no readable images")
+            if ["nothing to merge", "only has test images", "no readable images"]
+                .iter()
+                .any(|s| m.contains(s))
             {
                 Error::new(StatusCode::BAD_REQUEST, "invalid_dataset", m.clone())
             } else {
@@ -256,13 +245,10 @@ pub(super) fn data_error(e: DataError) -> Error {
 }
 
 fn dataset_counts(ds: &LoadedDataset) -> (usize, usize) {
-    [folo_data::Split::Train, folo_data::Split::Val, folo_data::Split::Test].into_iter().fold(
-        (0, 0),
-        |(imgs, boxes), split| {
-            let e = ds.split(split).entries();
-            (imgs + e.len(), boxes + e.iter().map(|x| x.boxes.len()).sum::<usize>())
-        },
-    )
+    folo_data::Split::ALL.into_iter().fold((0, 0), |(imgs, boxes), split| {
+        let e = ds.split(split).entries();
+        (imgs + e.len(), boxes + e.iter().map(|x| x.boxes.len()).sum::<usize>())
+    })
 }
 
 fn remote_fs_err(msg: String) -> Error {
@@ -276,8 +262,7 @@ fn bounded_classes(classes: &[String]) -> Vec<String> {
 
 impl Inner {
     /// Resolves a registered dataset's exact on-disk path (`ds.path`, matching `RealStore` and `models::eval`)
-    /// for local disk tools (`audit_dataset`, `merge_datasets`, `filter_dataset`). Refuses mock procedural
-    /// datasets and remote non-local proxies.
+    /// for local disk tools. Refuses mock procedural datasets and remote non-local proxies.
     pub(super) async fn resolve_local_dataset(
         &self,
         tool: &str,
@@ -305,17 +290,14 @@ impl Inner {
         }
         let path = PathBuf::from(&ds.path);
         if self.confinement.active() {
-            let (paths, check_path) = (self.paths.clone(), path.clone());
-            tokio::task::spawn_blocking(move || paths.resolve(&check_path.to_string_lossy()))
-                .await
-                .map_err(super::join)??;
+            let (paths, p) = (self.paths.clone(), path.clone());
+            run_blocking(move || paths.resolve(&p.to_string_lossy())).await?;
         }
         Ok((ds, path))
     }
 
-    /// Resolves the root `data_dir` where local disk tools (`merge_datasets`, `filter_dataset`, `dataset_export`)
-    /// write output. Refuses mock stores (embedded and proxied), remote non-local proxies, and (when
-    /// `confine_subdir` is given) any `<root>/<subdir>` escaping `--confine`.
+    /// Resolves the root `data_dir` where local disk tools write output. Refuses mock stores, remote non-local
+    /// proxies, and (when `confine_subdir` is given) any `<root>/<subdir>` escaping `--confine`.
     pub(super) async fn local_write_root(
         &self,
         tool: &str,
@@ -333,7 +315,7 @@ impl Inner {
             }
             Some(proxy) => {
                 let (proxy, fallback, tool) = (proxy.clone(), self.paths.data_dir.clone(), tool.to_string());
-                tokio::task::spawn_blocking(move || -> Result<PathBuf, Error> {
+                run_blocking(move || {
                     if !crate::confine::is_local_url(proxy.base()) {
                         return Err(remote_fs_err(format!(
                             "{tool} is not available through remote server {}",
@@ -350,24 +332,19 @@ impl Inner {
                     }
                     Ok(proxy.remote_data_dir()?.map(PathBuf::from).unwrap_or(fallback))
                 })
-                .await
-                .map_err(super::join)??
+                .await?
             }
         };
         if self.confinement.active()
             && let Some(sub) = confine_subdir
         {
             let (paths, target) = (self.paths.clone(), dir.join(sub));
-            tokio::task::spawn_blocking(move || paths.check_dir_inside(&target))
-                .await
-                .map_err(super::join)??;
+            run_blocking(move || paths.check_dir_inside(&target)).await?;
         }
         Ok(dir)
     }
 
-    /// Registers a newly written dataset folder. Only removes `out_dir` when registration definitely did not
-    /// commit (embedded error or definitive 4xx proxy rejection) or when rollback unregistration succeeded;
-    /// uncertain proxy transport/5xx errors or failed rollbacks preserve the files on disk.
+    /// Registers a newly written dataset folder, cleaning up `out_dir` on definitive failure or rollback.
     async fn register_written_dataset(
         &self,
         name: String,
@@ -386,8 +363,6 @@ impl Inner {
             }
         };
         if let Err(e) = self.ensure_dataset(&dataset.id).await {
-            // Only roll back and remove files when we own a fresh registration token; if the store reused an
-            // existing registration (`rollback == None`), never delete someone else's registration or files.
             if let Some(token) = rollback {
                 let id = dataset.id.clone();
                 if self.blocking(move |s| s.delete_dataset_if_unused(&id, &token)).await.is_ok() {
@@ -401,34 +376,22 @@ impl Inner {
     }
 
     pub(super) async fn audit_dataset(&self, a: AuditDatasetArgs) -> Result<Output, Error> {
-        if !a.perceptual && a.dhash_threshold.is_some() {
-            return Err(invalid_arguments("dhash_threshold requires `perceptual: true`"));
-        }
-        if let Some(t) = a.dhash_threshold
-            && t > 64
-        {
-            return Err(invalid_arguments(format!("dhash_threshold must be in 0..=64, got {t}")));
+        ensure(a.perceptual || a.dhash_threshold.is_none(), "dhash_threshold requires `perceptual: true`")?;
+        if let Some(t) = a.dhash_threshold {
+            check_range("dhash_threshold", t, 0, 64)?;
         }
         let max_groups = a.max_groups.unwrap_or(DEFAULT_AUDIT_GROUPS);
-        if !(1..=MAX_AUDIT_GROUPS).contains(&max_groups) {
-            return Err(invalid_arguments(format!(
-                "max_groups must be in 1..={MAX_AUDIT_GROUPS}, got {max_groups}"
-            )));
-        }
+        check_range("max_groups", max_groups, 1, MAX_AUDIT_GROUPS)?;
         let (ds, path) = self.resolve_local_dataset("audit_dataset", &a.dataset_id).await?;
         let threshold = a.perceptual.then(|| a.dhash_threshold.unwrap_or(folo_data::DEFAULT_DHASH_THRESHOLD));
         let fmt = to_data_format(ds.format);
-        let audit_res = tokio::task::spawn_blocking(move || -> Result<AuditDatasetResult, Error> {
+        let mut res = run_blocking(move || {
             let loaded =
                 open_with(&path, &OpenOptions { format: fmt, verify_images: false }).map_err(data_error)?;
-            let images = dataset_counts(&loaded).0;
-            let opts = match threshold {
-                Some(t) => AuditOptions::perceptual(t),
-                None => AuditOptions::default(),
-            };
-            let report = loaded.audit_with(&opts);
+            let report =
+                loaded.audit_with(&threshold.map_or_else(AuditOptions::default, AuditOptions::perceptual));
             let rel = |p: &Path| folo_data::paths::relative_to(p, &loaded.root);
-            macro_rules! group_examples {
+            macro_rules! ex {
                 ($groups:expr) => {
                     $groups
                         .iter()
@@ -439,7 +402,7 @@ impl Inner {
             }
             Ok(AuditDatasetResult {
                 dataset_id: ds.id,
-                images,
+                images: dataset_counts(&loaded).0,
                 exact_duplicate_groups: report.duplicate_groups.len(),
                 exact_leakage_groups: report.split_leakage.len(),
                 perceptual_enabled: threshold.is_some(),
@@ -448,15 +411,12 @@ impl Inner {
                 near_leakage_groups: report.near_duplicate_leakage.len(),
                 has_split_leakage: !report.split_leakage.is_empty()
                     || !report.near_duplicate_leakage.is_empty(),
-                exact_leakage_examples: group_examples!(report.split_leakage),
-                near_leakage_examples: group_examples!(report.near_duplicate_leakage),
-                near_duplicate_examples: group_examples!(report.near_duplicate_groups),
+                exact_leakage_examples: ex!(report.split_leakage),
+                near_leakage_examples: ex!(report.near_duplicate_leakage),
+                near_duplicate_examples: ex!(report.near_duplicate_groups),
             })
         })
-        .await
-        .map_err(super::join)??;
-
-        let mut res = audit_res;
+        .await?;
         trim_to_budget(&mut res, MAX_RESULT_BYTES, |r| {
             r.near_duplicate_examples.pop().is_some()
                 || r.near_leakage_examples.pop().is_some()
@@ -483,54 +443,49 @@ impl Inner {
 
     pub(super) async fn merge_datasets(&self, a: MergeDatasetsArgs) -> Result<Output, Error> {
         check_name("name", &a.name)?;
-        if !(2..=32).contains(&a.dataset_ids.len()) {
-            return Err(invalid_arguments("dataset_ids must contain 2 to 32 dataset ids"));
-        }
-        if a.drop_unmapped && a.class_map.as_ref().is_none_or(BTreeMap::is_empty) {
-            return Err(invalid_arguments("drop_unmapped requires a non-empty class_map"));
-        }
-        if a.splits != MergeSplitMode::Stratified && (a.val.is_some() || a.test.is_some() || a.seed.is_some())
-        {
-            return Err(invalid_arguments("val, test and seed require `splits: \"stratified\"`"));
-        }
-        if let Some(prefixes) = &a.source_prefixes
-            && prefixes.len() != a.dataset_ids.len()
-        {
-            return Err(invalid_arguments(format!(
-                "source_prefixes length ({}) must match dataset_ids length ({})",
-                prefixes.len(),
-                a.dataset_ids.len()
-            )));
+        ensure((2..=32).contains(&a.dataset_ids.len()), "dataset_ids must contain 2 to 32 dataset ids")?;
+        ensure(
+            !a.drop_unmapped || a.class_map.as_ref().is_some_and(|m| !m.is_empty()),
+            "drop_unmapped requires a non-empty class_map",
+        )?;
+        ensure(
+            a.splits == MergeSplitMode::Stratified
+                || (a.val.is_none() && a.test.is_none() && a.seed.is_none()),
+            "val, test and seed require `splits: \"stratified\"`",
+        )?;
+        if let Some(prefixes) = &a.source_prefixes {
+            ensure(
+                prefixes.len() == a.dataset_ids.len(),
+                format!(
+                    "source_prefixes length ({}) must match dataset_ids length ({})",
+                    prefixes.len(),
+                    a.dataset_ids.len()
+                ),
+            )?;
         }
         let splits = match a.splits {
             MergeSplitMode::Preserve => MergeSplitPolicy::Preserve,
             MergeSplitMode::PoolToTrain => MergeSplitPolicy::PoolToTrain,
             MergeSplitMode::Stratified => {
-                let val = a.val.unwrap_or(0.2);
-                let test = a.test.unwrap_or(0.0);
-                if !(0.0..=1.0).contains(&val) || !(0.0..=1.0).contains(&test) || val + test >= 1.0 {
-                    return Err(invalid_arguments(format!(
-                        "val ({val}) and test ({test}) must be in 0..=1 with val + test < 1"
-                    )));
-                }
+                let (val, test) = (a.val.unwrap_or(0.2), a.test.unwrap_or(0.0));
+                ensure(
+                    (0.0..=1.0).contains(&val) && (0.0..=1.0).contains(&test) && val + test < 1.0,
+                    format!("val ({val}) and test ({test}) must be in 0..=1 with val + test < 1"),
+                )?;
                 let sc = SplitConfig::train_val_test(1.0 - val - test, val, test, a.seed.unwrap_or(42));
                 sc.validate().map_err(|e| invalid_arguments(e.to_string()))?;
                 MergeSplitPolicy::Stratified(sc)
             }
         };
         let normalize = to_class_normalize(a.normalize);
-        let class_map = match &a.class_map {
-            Some(m) => validate_class_map(m, normalize)?,
-            None => HashMap::new(),
-        };
-
+        let class_map =
+            a.class_map.as_ref().map(|m| validate_class_map(m, normalize)).transpose()?.unwrap_or_default();
         let write_root = self.local_write_root("merge_datasets", Some("datasets")).await?;
         let mut sources = Vec::with_capacity(a.dataset_ids.len());
         for id in &a.dataset_ids {
             let (ds, path) = self.resolve_local_dataset("merge_datasets", id).await?;
             sources.push((path, to_data_format(ds.format)));
         }
-
         let cfg = MergeConfig {
             normalize,
             class_map,
@@ -543,27 +498,25 @@ impl Inner {
             },
             source_prefixes: a.source_prefixes.unwrap_or_default(),
         };
-        let out_name = a.name.clone();
-        let confine_paths = self.confinement.active().then(|| self.paths.clone());
-        let (out_dir, boxes, renamed_collisions) =
-            tokio::task::spawn_blocking(move || -> Result<(PathBuf, usize, usize), Error> {
-                let mut loaded = Vec::with_capacity(sources.len());
-                for (path, fmt) in sources {
-                    loaded.push(open_checked(&path, fmt, data_error)?);
-                }
-                let refs: Vec<&LoadedDataset> = loaded.iter().collect();
-                let (out_dir, report) =
-                    write_to_new_dataset_dir(&write_root, &out_name, confine_paths.as_ref(), |dir| {
-                        write_merged(&refs, dir, &cfg)
-                    })?;
-                Ok((out_dir, report.boxes, report.renamed_collisions))
-            })
-            .await
-            .map_err(super::join)??;
+        let (out_name, confine_paths) =
+            (a.name.clone(), self.confinement.active().then(|| self.paths.clone()));
+        let (out_dir, boxes, renamed_collisions) = run_blocking(move || {
+            let loaded: Vec<_> = sources
+                .into_iter()
+                .map(|(p, f)| open_checked(&p, f, data_error))
+                .collect::<Result<_, _>>()?;
+            let refs: Vec<&LoadedDataset> = loaded.iter().collect();
+            let (out_dir, report) =
+                write_to_new_dataset_dir(&write_root, &out_name, confine_paths.as_ref(), |dir| {
+                    write_merged(&refs, dir, &cfg)
+                })?;
+            Ok((out_dir, report.boxes, report.renamed_collisions))
+        })
+        .await?;
 
         let dataset = self.register_written_dataset(a.name, out_dir, DatasetFormat::Yolo).await?;
         let mut res = MergeDatasetsResult {
-            dataset_id: dataset.id.clone(),
+            dataset_id: dataset.id,
             name: short(&dataset.name, MAX_NAME_CHARS),
             path: dataset.path,
             format: dataset.format,
@@ -598,32 +551,28 @@ impl Inner {
                 ));
             }
         };
-        for (name, val) in [("min_box_area", a.min_box_area), ("max_box_area", a.max_box_area)] {
-            if let Some(v) = val {
-                check_unit(name, v)?;
+        for (n, v) in [("min_box_area", a.min_box_area), ("max_box_area", a.max_box_area)] {
+            if let Some(v) = v {
+                check_unit(n, v)?;
             }
         }
-        for (name, val) in [
+        for (n, v) in [
             ("min_box_width_px", a.min_box_width_px),
             ("min_box_height_px", a.min_box_height_px),
             ("max_box_width_px", a.max_box_width_px),
             ("max_box_height_px", a.max_box_height_px),
         ] {
-            if let Some(v) = val
-                && (!v.is_finite() || v < 0.0)
-            {
-                return Err(invalid_arguments(format!("{name} must be finite and >= 0, got {v}")));
+            if let Some(v) = v {
+                ensure(v.is_finite() && v >= 0.0, format!("{n} must be finite and >= 0, got {v}"))?;
             }
         }
-        for (name, val) in [
+        for (n, v) in [
             ("min_width", a.min_width),
             ("min_height", a.min_height),
             ("max_width", a.max_width),
             ("max_height", a.max_height),
         ] {
-            if val == Some(0) {
-                return Err(invalid_arguments(format!("{name} must be >= 1, got 0")));
-            }
+            ensure(v != Some(0), format!("{n} must be >= 1, got 0"))?;
         }
         let cfg = FilterConfig {
             include_classes: a.include_classes,
@@ -652,12 +601,11 @@ impl Inner {
             (to_data_format(ds.format), a.name.clone(), out_fmt.1, a.dataset_id.clone());
         let confine_paths = self.confinement.active().then(|| self.paths.clone());
         let (out_dir, src_images, src_boxes, kept_images, kept_boxes, unmatched_classes) =
-            tokio::task::spawn_blocking(move || -> Result<_, Error> {
+            run_blocking(move || {
                 let loaded = open_checked(&path, src_fmt, data_error)?;
                 let known: HashSet<String> =
                     loaded.classes.iter().map(|c| normalize_key(c, cfg.normalize)).collect();
-                let mut seen = HashSet::new();
-                let mut unmatched = Vec::new();
+                let (mut seen, mut unmatched) = (HashSet::new(), Vec::new());
                 for name in cfg.include_classes.iter().flatten().chain(&cfg.exclude_classes) {
                     let key = normalize_key(name, cfg.normalize);
                     if !known.contains(&key) && seen.insert(key) {
@@ -668,16 +616,17 @@ impl Inner {
                 let filtered = filter_dataset(&loaded, &cfg).map_err(data_error)?;
                 let (kept_images, kept_boxes) = dataset_counts(&filtered);
                 if kept_images == 0 {
-                    let mut hint = "relax the split, class, box, or image dimension filters".to_string();
-                    if !unmatched.is_empty() {
-                        hint.push_str(&format!(" (unmatched class filter(s): {})", unmatched.join(", ")));
-                    }
+                    let extra = if unmatched.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" (unmatched class filter(s): {})", unmatched.join(", "))
+                    };
                     return Err(Error::new(
                         StatusCode::BAD_REQUEST,
                         "invalid_dataset",
                         format!("no images in '{src_id}' matched the filter (0 of {src_images} kept)"),
                     )
-                    .hint(hint));
+                    .hint(format!("relax the split, class, box, or image dimension filters{extra}")));
                 }
                 let (out_dir, ()) =
                     write_to_new_dataset_dir(&write_root, &out_name, confine_paths.as_ref(), |dir| {
@@ -685,12 +634,11 @@ impl Inner {
                     })?;
                 Ok((out_dir, src_images, src_boxes, kept_images, kept_boxes, unmatched))
             })
-            .await
-            .map_err(super::join)??;
+            .await?;
 
         let dataset = self.register_written_dataset(a.name, out_dir, out_fmt.0).await?;
         let mut res = FilterDatasetResult {
-            dataset_id: dataset.id.clone(),
+            dataset_id: dataset.id,
             name: short(&dataset.name, MAX_NAME_CHARS),
             path: dataset.path,
             format: dataset.format,
@@ -708,14 +656,16 @@ impl Inner {
         trim_to_budget(&mut res, MAX_RESULT_BYTES, |r| {
             r.unmatched_classes.pop().is_some() || r.classes.pop().is_some()
         });
-        let mut summary = format!(
-            "filtered {} into {} ({}): kept {kept_images}/{src_images} images, {kept_boxes}/{src_boxes} boxes, {} classes",
+        let warn = if unmatched_classes.is_empty() {
+            String::new()
+        } else {
+            let shown: Vec<&str> = unmatched_classes.iter().take(5).map(String::as_str).collect();
+            format!("; warning: unmatched class filter(s): {}", shown.join(", "))
+        };
+        let summary = format!(
+            "filtered {} into {} ({}): kept {kept_images}/{src_images} images, {kept_boxes}/{src_boxes} boxes, {} classes{warn}",
             a.dataset_id, res.name, res.dataset_id, res.num_classes,
         );
-        if !unmatched_classes.is_empty() {
-            let shown: Vec<&str> = unmatched_classes.iter().take(5).map(String::as_str).collect();
-            summary.push_str(&format!("; warning: unmatched class filter(s): {}", shown.join(", ")));
-        }
         out(&res, summary)
     }
 }

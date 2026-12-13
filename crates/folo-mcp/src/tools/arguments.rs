@@ -1,4 +1,6 @@
-//! Checking a tool call's arguments: unknown names (with a suggestion), parsing, names and `0..=1` values.
+//! Checking a tool call's arguments: unknown names (with a suggestion), parsing, names and range checks.
+
+use std::collections::HashMap;
 
 use rmcp::model::JsonObject;
 use serde::de::DeserializeOwned;
@@ -7,21 +9,23 @@ use serde_json::Value;
 use super::results::{MAX_NAME_CHARS, short};
 use crate::errors::{Error, invalid_arguments};
 
+fn resolve_ref<'a>(s: &'a JsonObject, root: &'a JsonObject) -> Option<&'a JsonObject> {
+    let name = s.get("$ref")?.as_str()?.rsplit('/').next()?;
+    root.get("$defs").or_else(|| root.get("definitions"))?.as_object()?.get(name)?.as_object()
+}
+
 /// Resolves `s` to the object schema matching `v` (handling `$ref`, nullable `anyOf`, and tagged `oneOf` unions).
 fn object_schema_for<'a>(s: &'a JsonObject, root: &'a JsonObject, v: &JsonObject) -> Option<&'a JsonObject> {
     if s.contains_key("properties") {
         return Some(s);
     }
-    if let Some(name) = s.get("$ref").and_then(Value::as_str).and_then(|r| r.rsplit('/').next()) {
-        let defs = root.get("$defs").or_else(|| root.get("definitions"))?.as_object()?;
-        return object_schema_for(defs.get(name)?.as_object()?, root, v);
+    if let Some(target) = resolve_ref(s, root) {
+        return object_schema_for(target, root, v);
     }
     for k in ["anyOf", "oneOf", "allOf"] {
         let Some(branches) = s.get(k).and_then(Value::as_array) else { continue };
-        let objs: Vec<&JsonObject> = branches
-            .iter()
-            .filter_map(|b| b.as_object().and_then(|o| object_schema_for(o, root, v)))
-            .collect();
+        let objs: Vec<_> =
+            branches.iter().filter_map(|b| object_schema_for(b.as_object()?, root, v)).collect();
         if objs.len() == 1 {
             return Some(objs[0]);
         }
@@ -45,9 +49,8 @@ fn array_item_schema_for<'a>(
     if let Some(items) = s.get("items").and_then(Value::as_object) {
         return object_schema_for(items, root, v);
     }
-    if let Some(name) = s.get("$ref").and_then(Value::as_str).and_then(|r| r.rsplit('/').next()) {
-        let defs = root.get("$defs").or_else(|| root.get("definitions"))?.as_object()?;
-        return array_item_schema_for(defs.get(name)?.as_object()?, root, v);
+    if let Some(target) = resolve_ref(s, root) {
+        return array_item_schema_for(target, root, v);
     }
     ["anyOf", "oneOf", "allOf"]
         .iter()
@@ -90,17 +93,11 @@ pub(crate) fn within_suggest_limit(s: &str) -> bool {
 /// Optimal string alignment (Damerau-Levenshtein) distance: insertion, deletion, substitution, or
 /// adjacent transposition each count as 1 edit.
 fn edit_distance(a: &[char], b: &[char]) -> usize {
-    let m = a.len();
-    let n = b.len();
-    if m == 0 {
-        return n;
+    let (m, n) = (a.len(), b.len());
+    if m == 0 || n == 0 {
+        return m | n;
     }
-    if n == 0 {
-        return m;
-    }
-    let mut prev2 = vec![0usize; n + 1];
-    let mut prev = (0..=n).collect::<Vec<_>>();
-    let mut cur = vec![0usize; n + 1];
+    let (mut prev2, mut prev, mut cur) = (vec![0; n + 1], (0..=n).collect::<Vec<_>>(), vec![0; n + 1]);
     for i in 1..=m {
         cur[0] = i;
         for j in 1..=n {
@@ -123,49 +120,39 @@ pub(crate) fn closest_match<'a>(needle: &str, candidates: &[&'a str]) -> Option<
     if !within_suggest_limit(needle) || candidates.contains(&needle) {
         return None;
     }
-    let needle_chars: Vec<char> = needle.to_lowercase().chars().collect();
+    let needle_lc = needle.to_lowercase();
+    let needle_chars: Vec<char> = needle_lc.chars().collect();
     if needle_chars.is_empty() || needle_chars.len() > MAX_SUGGEST_CHARS {
         return None;
     }
-    let needle_lc: String = needle_chars.iter().collect();
 
     // 1. Case-insensitive exact match (e.g. `api` -> `API`).
-    if let Some(exact) =
-        candidates.iter().copied().filter(|k| *k != needle && k.to_lowercase() == needle_lc).min()
-    {
+    if let Some(exact) = candidates.iter().copied().filter(|k| k.to_lowercase() == needle_lc).min() {
         return Some(exact);
     }
 
-    // 2. Unambiguous case-insensitive prefix match (unique, or shortest is a prefix of every other
-    //    prefix match such as `pred` -> `predict` vs `predict_batch`, while rejecting siblings like `ds_`).
+    // 2. Unambiguous case-insensitive prefix match (>= 2 chars; shortest prefixes every other match).
     if needle_chars.len() >= 2 {
-        let mut prefix_matches: Vec<(&'a str, String, usize)> = candidates
+        let mut prefixes: Vec<_> = candidates
             .iter()
             .copied()
-            .filter(|k| *k != needle)
             .filter_map(|k| {
                 let lc = k.to_lowercase();
-                lc.starts_with(&needle_lc).then(|| {
-                    let len = lc.chars().count();
-                    (k, lc, len)
-                })
+                lc.starts_with(&needle_lc).then(|| (lc.chars().count(), k, lc))
             })
             .collect();
-        if !prefix_matches.is_empty() {
-            prefix_matches.sort_by(|a, b| a.2.cmp(&b.2).then_with(|| a.0.cmp(b.0)));
-            let (best, best_lc, _) = &prefix_matches[0];
-            if prefix_matches[1..].iter().all(|(_, lc, _)| lc.starts_with(best_lc.as_str())) {
-                return Some(*best);
+        if !prefixes.is_empty() {
+            prefixes.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(b.1)));
+            if prefixes[1..].iter().all(|(_, _, lc)| lc.starts_with(prefixes[0].2.as_str())) {
+                return Some(prefixes[0].1);
             }
         }
     }
 
-    // 3. Edit distance <= 1 for short names (<= 3 chars), <= 2 for longer names (strictly less than
-    //    the shorter string length).
+    // 3. Edit distance <= 1 for short names (<= 3 chars), <= 2 for longer names (< shorter length).
     candidates
         .iter()
         .copied()
-        .filter(|k| *k != needle)
         .filter_map(|k| {
             let kc: Vec<char> = k.to_lowercase().chars().collect();
             let min_len = kc.len().min(needle_chars.len());
@@ -187,45 +174,38 @@ pub(crate) fn closest_named<'a>(needle: &str, items: &'a [(String, String)]) -> 
         return None;
     }
     let ids: Vec<&str> = items.iter().map(|(id, _)| id.as_str()).collect();
-    if let Some(id) = closest_match(needle, &ids)
-        && let Some((id, name)) = items.iter().find(|(cand, _)| cand == id)
-    {
-        return Some((id.as_str(), name.as_str()));
+    if let Some(id) = closest_match(needle, &ids) {
+        return items.iter().find(|(c, _)| c == id).map(|(i, n)| (i.as_str(), n.as_str()));
     }
-    let needle_lc = needle.to_lowercase();
-    let exact_names: Vec<&(String, String)> =
-        items.iter().filter(|(_, name)| !name.is_empty() && name.to_lowercase() == needle_lc).collect();
-    if exact_names.len() == 1 {
-        return Some((exact_names[0].0.as_str(), exact_names[0].1.as_str()));
-    }
-    if exact_names.len() > 1 {
-        return None;
-    }
-    let mut name_counts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
-    let mut all_names: Vec<&str> = Vec::new();
+    let mut counts: HashMap<String, usize> = HashMap::new();
+    let mut all_names = Vec::new();
     for (_, name) in items {
         if !name.is_empty() {
-            *name_counts.entry(name.to_lowercase()).or_default() += 1;
+            *counts.entry(name.to_lowercase()).or_default() += 1;
             all_names.push(name.as_str());
         }
     }
-    if let Some(matched) = closest_match(needle, &all_names)
-        && name_counts.get(&matched.to_lowercase()) == Some(&1)
-        && let Some((id, name)) = items.iter().find(|(_, name)| name == matched)
-    {
-        return Some((id.as_str(), name.as_str()));
+    let needle_lc = needle.to_lowercase();
+    if let Some(&n) = counts.get(&needle_lc) {
+        return (n == 1)
+            .then(|| items.iter().find(|(_, name)| name.to_lowercase() == needle_lc))
+            .flatten()
+            .map(|(i, n)| (i.as_str(), n.as_str()));
     }
-    None
+    let matched = closest_match(needle, &all_names)?;
+    (counts.get(&matched.to_lowercase()) == Some(&1))
+        .then(|| items.iter().find(|(_, name)| name == matched))
+        .flatten()
+        .map(|(i, n)| (i.as_str(), n.as_str()))
 }
 
 /// The known argument name closest to `key`: an alias, a name `key` is a prefix of, or one within two edits.
 fn did_you_mean<'a>(key: &str, known: &[&'a str]) -> Option<&'a str> {
-    if let Some((_, to)) = ALIASES.iter().find(|(from, _)| from.eq_ignore_ascii_case(key))
-        && let Some(m) = known.iter().copied().find(|k| k == to)
-    {
-        return Some(m);
-    }
-    closest_match(key, known)
+    ALIASES
+        .iter()
+        .find(|(from, _)| from.eq_ignore_ascii_case(key))
+        .and_then(|(_, to)| known.iter().copied().find(|k| k == to))
+        .or_else(|| closest_match(key, known))
 }
 
 /// The first argument (dotted path for nested objects and arrays of objects) that `schema` does not declare, as
@@ -241,27 +221,27 @@ pub(super) fn unknown_argument(tool: &str, schema: &JsonObject, args: &JsonObjec
         let props = s.get("properties").and_then(Value::as_object).unwrap_or(&empty);
         for (k, val) in v {
             let path = if prefix.is_empty() { k.clone() } else { format!("{prefix}.{k}") };
-            match props.get(k) {
-                None => return Some((path, props.keys().cloned().collect())),
-                Some(Value::Object(ps)) => {
-                    if let Value::Object(inner) = val
-                        && let Some(os) = object_schema_for(ps, root, inner)
-                        && let Some(found) = walk(&path, os, root, inner)
+            let Some(Value::Object(ps)) = props.get(k) else {
+                if !props.contains_key(k) {
+                    return Some((path, props.keys().cloned().collect()));
+                }
+                continue;
+            };
+            if let Value::Object(inner) = val
+                && let Some(os) = object_schema_for(ps, root, inner)
+                && let Some(found) = walk(&path, os, root, inner)
+            {
+                return Some(found);
+            }
+            if let Value::Array(items) = val {
+                for (idx, item) in items.iter().enumerate() {
+                    if let Value::Object(inner) = item
+                        && let Some(item_os) = array_item_schema_for(ps, root, inner)
+                        && let Some(found) = walk(&format!("{path}[{idx}]"), item_os, root, inner)
                     {
                         return Some(found);
                     }
-                    if let Value::Array(items) = val {
-                        for (idx, item) in items.iter().enumerate() {
-                            if let Value::Object(inner) = item
-                                && let Some(item_os) = array_item_schema_for(ps, root, inner)
-                                && let Some(found) = walk(&format!("{path}[{idx}]"), item_os, root, inner)
-                            {
-                                return Some(found);
-                            }
-                        }
-                    }
                 }
-                Some(_) => {}
             }
         }
         None
@@ -279,16 +259,17 @@ pub(super) fn unknown_argument(tool: &str, schema: &JsonObject, args: &JsonObjec
     )
 }
 
+pub(super) fn ensure(cond: bool, msg: impl Into<String>) -> Result<(), Error> {
+    cond.then_some(()).ok_or_else(|| invalid_arguments(msg))
+}
+
 pub(super) fn check_name(what: &str, s: &str) -> Result<(), Error> {
     check_name_at(what, s, MAX_NAME_CHARS)
 }
 
 /// [`check_name`] with the limit the server sets for this kind of name (a run's: `MAX_RUN_NAME_CHARS`).
 pub(super) fn check_name_at(what: &str, s: &str, max: usize) -> Result<(), Error> {
-    if s.chars().count() > max {
-        return Err(invalid_arguments(format!("{what} must be at most {max} characters")));
-    }
-    Ok(())
+    ensure(s.chars().count() <= max, format!("{what} must be at most {max} characters"))
 }
 
 pub(super) fn parse_args<T: DeserializeOwned>(args: JsonObject) -> Result<T, Error> {
@@ -296,10 +277,15 @@ pub(super) fn parse_args<T: DeserializeOwned>(args: JsonObject) -> Result<T, Err
         .map_err(|e| invalid_arguments(format!("invalid arguments: {e}")))
 }
 
+pub(super) fn check_range<T: PartialOrd + std::fmt::Display>(
+    name: &str,
+    v: T,
+    min: T,
+    max: T,
+) -> Result<(), Error> {
+    ensure(v >= min && v <= max, format!("{name} must be in {min}..={max}, got {v}"))
+}
+
 pub(super) fn check_unit(name: &str, v: f32) -> Result<(), Error> {
-    if (0.0..=1.0).contains(&v) {
-        Ok(())
-    } else {
-        Err(invalid_arguments(format!("{name} must be in 0..=1, got {v}")))
-    }
+    check_range(name, v, 0.0, 1.0)
 }

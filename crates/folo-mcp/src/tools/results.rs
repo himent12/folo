@@ -5,6 +5,7 @@ use rmcp::model::ContentBlock;
 use serde::Serialize;
 use serde_json::Value;
 
+use super::arguments::check_range;
 use crate::errors::{Error, invalid_arguments};
 use crate::types::*;
 
@@ -12,6 +13,12 @@ use crate::types::*;
 pub const MAX_RESULT_BYTES: usize = 32 * 1024;
 /// List pages stop adding items once they reach this many bytes, leaving room for the envelope.
 const PAGE_BUDGET: usize = 30 * 1024;
+/// Longest one-line summary, in characters.
+pub(super) const MAX_SUMMARY_CHARS: usize = 300;
+/// Longest name (dataset, run) accepted from tool arguments, in characters.
+pub(super) const MAX_NAME_CHARS: usize = 128;
+/// List summaries carry at most this many class names (`num_classes` counts all).
+const SUMMARY_CLASSES: usize = 100;
 
 /// What a successful tool call returns.
 pub struct Output {
@@ -22,13 +29,6 @@ pub struct Output {
     /// Extra content (resource links).
     pub links: Vec<ContentBlock>,
 }
-
-/// Longest one-line summary, in characters.
-pub(super) const MAX_SUMMARY_CHARS: usize = 300;
-/// Longest name (dataset, run) accepted from tool arguments, in characters.
-pub(super) const MAX_NAME_CHARS: usize = 128;
-/// List summaries carry at most this many class names (`num_classes` counts all).
-const SUMMARY_CLASSES: usize = 100;
 
 /// `s` cut to at most `max` characters (with an ellipsis when cut).
 pub(crate) fn short(s: &str, max: usize) -> String {
@@ -88,7 +88,7 @@ pub(super) fn trim_to_budget<T: Serialize>(
 pub(super) fn page_window(cursor: Option<&str>, limit: Option<u32>) -> Result<(u64, u64), Error> {
     let offset = match cursor {
         None => 0,
-        Some(c) => c.strip_prefix("o").and_then(|n| n.parse::<u64>().ok()).ok_or_else(|| {
+        Some(c) => c.strip_prefix('o').and_then(|n| n.parse().ok()).ok_or_else(|| {
             invalid_arguments(format!(
                 "invalid cursor `{}`; pass a next_cursor from a previous page",
                 short(c, 40)
@@ -96,9 +96,7 @@ pub(super) fn page_window(cursor: Option<&str>, limit: Option<u32>) -> Result<(u
         })?,
     };
     let limit = limit.unwrap_or(DEFAULT_LIMIT);
-    if !(1..=MAX_LIMIT).contains(&limit) {
-        return Err(invalid_arguments(format!("limit must be in 1..={MAX_LIMIT}, got {limit}")));
-    }
+    check_range("limit", limit, 1, MAX_LIMIT)?;
     Ok((offset, limit as u64))
 }
 
@@ -113,8 +111,7 @@ pub(super) fn fit_page<T: Serialize>(
     limit: u64,
     total: u64,
 ) -> Page<T> {
-    let mut page = Vec::new();
-    let mut bytes = 0;
+    let (mut page, mut bytes) = (Vec::new(), 0);
     for item in items.into_iter().take(limit as usize) {
         let n = json_len(&item) + 1;
         if !page.is_empty() && bytes + n > PAGE_BUDGET {
@@ -130,8 +127,7 @@ pub(super) fn fit_page<T: Serialize>(
 /// A page of an in-memory list for an already validated `(offset, limit)` window from [`page_window`].
 pub(super) fn page_of_window<T: Serialize>(all: Vec<T>, offset: u64, limit: u64) -> Page<T> {
     let total = all.len() as u64;
-    let skip = usize::try_from(offset).unwrap_or(usize::MAX);
-    fit_page(all.into_iter().skip(skip), offset, limit, total)
+    fit_page(all.into_iter().skip(usize::try_from(offset).unwrap_or(usize::MAX)), offset, limit, total)
 }
 
 /// A page of an in-memory list.

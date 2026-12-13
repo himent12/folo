@@ -2,7 +2,7 @@
 
 use folo_api::Arch;
 
-use super::dispatch::join;
+use super::dispatch::run_blocking;
 use super::results::{Output, out};
 use crate::errors::Error;
 use crate::server::Inner;
@@ -34,21 +34,19 @@ impl Inner {
         let (cpu, gpus, data_dir, capabilities) = match &self.proxy {
             Some(p) => {
                 let p = p.clone();
-                let (sys, cpu_simd) =
-                    tokio::task::spawn_blocking(move || p.system_with_simd()).await.map_err(join)??;
-                let (data_dir, capabilities, sys) = (sys.data_dir, sys.capabilities, sys.system);
+                let (sys, cpu_simd) = run_blocking(move || p.system_with_simd()).await?;
+                let (data_dir, capabilities, s) = (sys.data_dir, sys.capabilities, sys.system);
                 let cpu = CpuDevice {
-                    name: sys.cpu.name,
-                    threads: sys.cpu.threads,
-                    memory_bytes: sys.memory.total_bytes,
+                    name: s.cpu.name,
+                    threads: s.cpu.threads,
+                    memory_bytes: s.memory.total_bytes,
                     simd: cpu_simd.map(simd_info),
                 };
-                // The server's data dir: runs, models and exports live there, not under this process's default.
-                (cpu, sys.gpus, data_dir, capabilities)
+                (cpu, s.gpus, data_dir, capabilities)
             }
             None => {
-                let store = self.store.clone();
-                tokio::task::spawn_blocking(move || {
+                let (store, dir) = (self.store.clone(), folo_api::json::path(&self.paths.data_dir));
+                run_blocking(move || {
                     let host = folo_server::system::host_info();
                     let cpu = CpuDevice {
                         name: host.cpu_name,
@@ -56,18 +54,15 @@ impl Inner {
                         memory_bytes: host.memory_total_bytes,
                         simd: Some(simd_info(folo_server::system::cpu_simd())),
                     };
-                    // Capabilities first, as `/api/system` does: they create the GPU context, and `gpus()` (cached
-                    // on first use) puts the context's adapter at ordinal 0 only once it exists.
+                    // Capabilities first, as `/api/system` does: they create the GPU context before `gpus()`.
                     let caps = store.capabilities();
-                    (cpu, store.gpus(), caps)
+                    Ok((cpu, store.gpus(), Some(dir), caps))
                 })
-                .await
-                .map(|(cpu, gpus, caps)| (cpu, gpus, Some(folo_api::json::path(&self.paths.data_dir)), caps))
-                .map_err(join)?
+                .await?
             }
         };
         Ok(FoloInfo {
-            version: env!("CARGO_PKG_VERSION").to_string(),
+            version: env!("CARGO_PKG_VERSION").into(),
             mode: if self.proxy.is_some() {
                 "proxy"
             } else if self.mock {
@@ -75,16 +70,16 @@ impl Inner {
             } else {
                 "embedded"
             }
-            .to_string(),
-            server: self.proxy.as_ref().map(|p| p.base().to_string()),
+            .into(),
+            server: self.proxy.as_ref().map(|p| p.base().into()),
             data_dir,
             read_only: self.opts.read_only,
             confine: self.paths.confine,
             devices: Devices { cpu, gpus },
             capabilities,
             scales: SCALES
-                .iter()
-                .map(|&(arch, params, gflops_640, gflops_320)| ScaleInfo {
+                .into_iter()
+                .map(|(arch, params, gflops_640, gflops_320)| ScaleInfo {
                     arch,
                     params,
                     gflops_640,

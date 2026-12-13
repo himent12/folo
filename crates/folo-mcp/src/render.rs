@@ -1,39 +1,37 @@
 //! `folo://runs/{id}/samples/{epoch}`: an epoch's validation samples as one annotated JPEG grid.
 
-use std::io::Cursor;
-
-use folo_api::BBox;
 use folo_server::Store;
 use image::{Rgb, RgbImage};
 
 use crate::errors::Error;
-use crate::label::view::class_color;
+use crate::label::view::{class_color, encode_jpeg, fill};
 
 const COLS: u32 = 4;
-const TRUTH: Rgb<u8> = Rgb([255, 255, 255]);
 
-fn outline(img: &mut RgbImage, b: &BBox, scale: f32, ox: u32, oy: u32, color: Rgb<u8>, thick: i64) {
-    let (w, h) = (img.width() as i64, img.height() as i64);
-    let [x1, y1, x2, y2] = [
-        ox as i64 + (b.x1 * scale).round() as i64,
-        oy as i64 + (b.y1 * scale).round() as i64,
-        ox as i64 + (b.x2 * scale).round() as i64,
-        oy as i64 + (b.y2 * scale).round() as i64,
-    ];
-    let mut put = |x: i64, y: i64| {
-        if (0..w).contains(&x) && (0..h).contains(&y) {
-            img.put_pixel(x as u32, y as u32, color);
-        }
-    };
-    for t in 0..thick {
-        for x in x1..=x2 {
-            put(x, y1 + t);
-            put(x, y2 - t);
-        }
-        for y in y1..=y2 {
-            put(x1 + t, y);
-            put(x2 - t, y);
-        }
+fn outline(
+    img: &mut RgbImage,
+    [x1, y1, x2, y2]: [f32; 4],
+    scale: f32,
+    ox: u32,
+    oy: u32,
+    color: [u8; 3],
+    thick: i64,
+) {
+    let [x1, y1, x2, y2] = [x1, y1, x2, y2].map(|v| (v * scale).round() as i64);
+    let (x1, y1, x2, y2) = (
+        (ox as i64).saturating_add(x1),
+        (oy as i64).saturating_add(y1),
+        (ox as i64).saturating_add(x2),
+        (oy as i64).saturating_add(y2),
+    );
+    let (x2_end, y2_end) = (x2.saturating_add(1), y2.saturating_add(1));
+    for (a, b, c, d) in [
+        (x1, y1, x2_end, y1.saturating_add(thick)),
+        (x1, y2.saturating_sub(thick).saturating_add(1), x2_end, y2_end),
+        (x1, y1, x1.saturating_add(thick), y2_end),
+        (x2.saturating_sub(thick).saturating_add(1), y1, x2_end, y2_end),
+    ] {
+        fill(img, a, b, c, d, color);
     }
 }
 
@@ -54,16 +52,11 @@ pub fn sample_grid(store: &dyn Store, run_id: &str, epoch: u32, tile: u32) -> Re
             image::imageops::replace(&mut grid, &img, ox as i64, oy as i64);
         }
         for b in &s.truth {
-            outline(&mut grid, b, scale, ox, oy, TRUTH, 1);
+            outline(&mut grid, [b.x1, b.y1, b.x2, b.y2], scale, ox, oy, [255; 3], 1);
         }
         for p in &s.pred {
-            let b = BBox { class: p.class, x1: p.x1, y1: p.y1, x2: p.x2, y2: p.y2 };
-            outline(&mut grid, &b, scale, ox, oy, Rgb(class_color(p.class)), 2);
+            outline(&mut grid, [p.x1, p.y1, p.x2, p.y2], scale, ox, oy, class_color(p.class), 2);
         }
     }
-    let mut out = Cursor::new(Vec::new());
-    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 80)
-        .encode_image(&grid)
-        .map_err(|e| Error::internal(format!("encoding the sample grid: {e}")))?;
-    Ok(out.into_inner())
+    encode_jpeg(&grid, 80, "the sample grid")
 }

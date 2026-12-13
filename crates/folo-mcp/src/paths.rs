@@ -63,8 +63,7 @@ impl PathPolicy {
         if !self.confine {
             return Ok(BatchPath::Ready(joined));
         }
-        let root = self.canonical_root()?;
-        Ok(match check_confined(&root, &joined)? {
+        Ok(match check_confined(&self.canonical_root()?, &joined)? {
             Some(canon) => BatchPath::Ready(canon),
             None => BatchPath::Missing(missing_path_err(&joined)),
         })
@@ -79,10 +78,10 @@ impl PathPolicy {
 
     /// With `confine`, fails unless `dir` (which may not exist yet) resolves inside the canonical data dir.
     pub fn check_dir_inside(&self, dir: &Path) -> Result<(), Error> {
-        if !self.confine {
-            return Ok(());
+        if self.confine {
+            check_confined(&self.canonical_root()?, dir)?;
         }
-        check_confined(&self.canonical_root()?, dir).map(|_| ())
+        Ok(())
     }
 
     /// With `confine`, fails closed unless `path` canonicalizes locally inside the canonical data dir.
@@ -91,9 +90,7 @@ impl PathPolicy {
         if !self.confine {
             return Ok(path.to_path_buf());
         }
-        let canon = std::fs::canonicalize(path).map_err(|_| path_outside_error(&root, path))?;
-        outside_error(&root, &canon)?;
-        Ok(canon)
+        canonical_inside(&root, path)
     }
 
     /// With `confine`, checks `path` whenever an entry exists (including dangling symlinks); skips `NotFound`
@@ -106,10 +103,7 @@ impl PathPolicy {
         match std::fs::symlink_metadata(path) {
             Ok(_) => check_confined(&root, path).map(|_| ()),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(_) => {
-                let canon = std::fs::canonicalize(path).map_err(|_| path_outside_error(&root, path))?;
-                outside_error(&root, &canon)
-            }
+            Err(_) => canonical_inside(&root, path).map(|_| ()),
         }
     }
 
@@ -170,6 +164,12 @@ impl PathPolicy {
     }
 }
 
+fn canonical_inside(root: &Path, path: &Path) -> Result<PathBuf, Error> {
+    let canon = std::fs::canonicalize(path).map_err(|_| path_outside_error(root, path))?;
+    outside_error(root, &canon)?;
+    Ok(canon)
+}
+
 /// Checks `path` against `root`: returns `Ok(Some(canon))` if it canonicalizes inside `root`, `Ok(None)` if it
 /// does not exist yet but resolves inside `root`, or `Err(path_outside_data_dir)` if it escapes or cannot resolve.
 fn check_confined(root: &Path, path: &Path) -> Result<Option<PathBuf>, Error> {
@@ -198,11 +198,10 @@ fn normalize_verbatim_for_components(p: &Path) -> PathBuf {
         if let Some(rest) = s.strip_prefix(r"\\?\UNC\").or_else(|| s.strip_prefix(r"\\?\unc\")) {
             return PathBuf::from(format!(r"\\{rest}"));
         }
-        if let Some(rest) = s.strip_prefix(r"\\?\") {
-            let bytes = rest.as_bytes();
-            if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
-                return PathBuf::from(rest);
-            }
+        if let Some(rest) = s.strip_prefix(r"\\?\")
+            && rest.as_bytes().get(..2).is_some_and(|b| b[0].is_ascii_alphabetic() && b[1] == b':')
+        {
+            return PathBuf::from(rest);
         }
     }
     p.to_path_buf()
@@ -210,11 +209,9 @@ fn normalize_verbatim_for_components(p: &Path) -> PathBuf {
 
 fn step_canon_parent(cur: &mut PathBuf, missing: &mut bool) {
     let _ = cur.pop();
-    if let Ok(canon) = std::fs::canonicalize(&*cur) {
-        *cur = canon;
-        *missing = false;
-    } else {
-        *missing = true;
+    match std::fs::canonicalize(&*cur) {
+        Ok(canon) => (*cur, *missing) = (canon, false),
+        Err(_) => *missing = true,
     }
 }
 
@@ -257,10 +254,9 @@ pub(crate) fn resolve_nonexistent(p: &Path, depth: u8) -> Option<PathBuf> {
             Component::Prefix(prefix) => cur.push(prefix.as_os_str()),
             Component::RootDir => {
                 cur.push(Component::RootDir);
-                if let Ok(canon) = std::fs::canonicalize(&cur) {
-                    (cur, missing) = (canon, false);
-                } else {
-                    missing = true;
+                match std::fs::canonicalize(&cur) {
+                    Ok(canon) => (cur, missing) = (canon, false),
+                    Err(_) => missing = true,
                 }
             }
             Component::ParentDir => step_canon_parent(&mut cur, &mut missing),
@@ -289,8 +285,7 @@ struct ParsedGlob {
 }
 
 fn unescape_glob_literal(raw: &str) -> Option<String> {
-    let mut out = String::with_capacity(raw.len());
-    let mut chars = raw.chars();
+    let (mut out, mut chars) = (String::with_capacity(raw.len()), raw.chars());
     while let Some(c) = chars.next() {
         match c {
             '*' | '?' => return None,
@@ -311,13 +306,8 @@ fn parse_glob(data_dir: &Path, pattern: &str) -> Result<ParsedGlob, Error> {
     let trailing_sep = pattern.ends_with('/') || (cfg!(windows) && pattern.ends_with('\\'));
     let mut comps = Path::new(pattern).components().peekable();
     let (mut prefix_path, mut has_prefix_or_root) = (PathBuf::new(), false);
-    if let Some(Component::Prefix(p)) = comps.peek().copied() {
-        prefix_path.push(p.as_os_str());
-        comps.next();
-        has_prefix_or_root = true;
-    }
-    if let Some(Component::RootDir) = comps.peek().copied() {
-        prefix_path.push(Component::RootDir);
+    while let Some(c @ (Component::Prefix(_) | Component::RootDir)) = comps.peek().copied() {
+        prefix_path.push(c);
         comps.next();
         has_prefix_or_root = true;
     }
@@ -326,7 +316,6 @@ fn parse_glob(data_dir: &Path, pattern: &str) -> Result<ParsedGlob, Error> {
     } else {
         data_dir.to_path_buf()
     };
-
     let (mut segs, mut raw_count) = (Vec::new(), 0usize);
     let mut bump = || -> Result<(), Error> {
         raw_count += 1;
@@ -360,13 +349,14 @@ fn parse_glob(data_dir: &Path, pattern: &str) -> Result<ParsedGlob, Error> {
                         "glob `{pattern}` is invalid: recursive wildcards must form a single path component"
                     )));
                 } else if raw.contains(['*', '?', '[']) {
-                    if let Some(lit) = unescape_glob_literal(&raw) {
-                        segs.push(Seg::Literal(OsString::from(lit)));
-                    } else {
-                        let pat = glob::Pattern::new(&raw)
-                            .map_err(|e| invalid_arguments(format!("glob `{pattern}` is invalid: {e}")))?;
-                        segs.push(Seg::Pattern(pat));
-                    }
+                    segs.push(match unescape_glob_literal(&raw) {
+                        Some(lit) => Seg::Literal(OsString::from(lit)),
+                        None => {
+                            Seg::Pattern(glob::Pattern::new(&raw).map_err(|e| {
+                                invalid_arguments(format!("glob `{pattern}` is invalid: {e}"))
+                            })?)
+                        }
+                    });
                 } else {
                     segs.push(Seg::Literal(os.to_os_string()));
                 }
@@ -393,9 +383,7 @@ fn resolve_static_prefix(
             match seg {
                 Seg::Literal(lit) => cur.push(lit),
                 Seg::Parent => {
-                    if !cur.is_dir() {
-                        crossed_missing_dir = true;
-                    }
+                    crossed_missing_dir |= !cur.is_dir();
                     step_unconfined_parent(&mut cur);
                 }
                 Seg::GlobStar | Seg::Pattern(_) => unreachable!("static prefix has no wildcards"),
@@ -431,9 +419,7 @@ fn resolve_static_prefix(
                 if !cur.starts_with(root) {
                     return Err(path_outside_error(root, &cur));
                 }
-                if missing || !cur.is_dir() {
-                    crossed_missing_dir = true;
-                }
+                crossed_missing_dir |= missing || !cur.is_dir();
                 step_canon_parent(&mut cur, &mut missing);
                 outside_error(root, &cur)?;
             }
@@ -462,7 +448,7 @@ fn check_link_confined(root: &Path, path: &Path) -> Result<(), Error> {
 }
 
 fn sorted_dir_names(dir: &Path) -> Option<Vec<OsString>> {
-    let mut names: Vec<OsString> =
+    let mut names: Vec<_> =
         std::fs::read_dir(dir).ok()?.filter_map(|e| e.ok().map(|e| e.file_name())).collect();
     names.sort();
     Some(names)
@@ -472,6 +458,12 @@ struct Frame {
     dir: PathBuf,
     seg_idx: usize,
     star_ancestors: Vec<PathBuf>,
+}
+
+impl Frame {
+    fn at(dir: PathBuf, seg_idx: usize) -> Self {
+        Self { dir, seg_idx, star_ancestors: Vec::new() }
+    }
 }
 
 struct GlobWalker<'a> {
@@ -490,23 +482,18 @@ impl GlobWalker<'_> {
         next: PathBuf,
         star_ancestors: Option<&[PathBuf]>,
     ) -> Result<Option<(PathBuf, PathBuf)>, Error> {
-        let canon = if let Some(root) = self.root {
-            let Some(canon) = check_confined(root, &next)? else { return Ok(None) };
-            if !canon.is_dir() {
-                return Ok(None);
-            }
-            canon
-        } else {
-            if !next.is_dir() {
-                return Ok(None);
-            }
-            let Ok(canon) = std::fs::canonicalize(&next) else { return Ok(None) };
-            canon
+        let canon = match self.root {
+            Some(root) => match check_confined(root, &next)? {
+                Some(canon) if canon.is_dir() => canon,
+                _ => return Ok(None),
+            },
+            None if next.is_dir() => match std::fs::canonicalize(&next) {
+                Ok(canon) => canon,
+                Err(_) => return Ok(None),
+            },
+            None => return Ok(None),
         };
-        if star_ancestors.is_some_and(|anc| anc.iter().any(|a| a == &canon)) {
-            return Ok(None);
-        }
-        Ok(Some((next, canon)))
+        Ok((!star_ancestors.is_some_and(|anc| anc.iter().any(|a| a == &canon))).then_some((next, canon)))
     }
 
     fn enter_parent(&mut self, dir: &Path) -> Result<Option<PathBuf>, Error> {
@@ -526,8 +513,8 @@ impl GlobWalker<'_> {
     }
 
     fn push_file(&mut self, path: PathBuf) -> Result<(), Error> {
-        let (key, value) = if let Some(root) = self.root {
-            match std::fs::canonicalize(&path) {
+        let (key, value) = match self.root {
+            Some(root) => match std::fs::canonicalize(&path) {
                 Ok(canon) => {
                     outside_error(root, &canon)?;
                     if !canon.is_file() {
@@ -539,12 +526,9 @@ impl GlobWalker<'_> {
                     check_link_confined(root, &path)?;
                     return Ok(());
                 }
-            }
-        } else {
-            if !path.is_file() {
-                return Ok(());
-            }
-            (path.clone(), path)
+            },
+            None if path.is_file() => (path.clone(), path),
+            None => return Ok(()),
         };
         if !self.seen.insert(key) {
             return Ok(());
@@ -559,8 +543,23 @@ impl GlobWalker<'_> {
         Ok(())
     }
 
+    fn step_entry(
+        &mut self,
+        next: PathBuf,
+        seg_idx: usize,
+        is_last: bool,
+        dst: &mut Vec<Frame>,
+    ) -> Result<(), Error> {
+        if is_last && !self.trailing_sep {
+            self.push_file(next)?;
+        } else if let Some((dir, _)) = self.enter_dir(next, None)? {
+            dst.push(Frame::at(dir, seg_idx + 1));
+        }
+        Ok(())
+    }
+
     fn run(&mut self, start_dir: PathBuf, segs: &[Seg]) -> Result<(), Error> {
-        let mut stack = vec![Frame { dir: start_dir, seg_idx: 0, star_ancestors: Vec::new() }];
+        let mut stack = vec![Frame::at(start_dir, 0)];
         while let Some(frame) = stack.pop() {
             if !self.visited.insert((frame.dir.clone(), frame.seg_idx)) {
                 continue;
@@ -572,42 +571,22 @@ impl GlobWalker<'_> {
                 continue;
             }
             let is_last = frame.seg_idx + 1 == segs.len();
-            let push_next = |stack: &mut Vec<Frame>, dir: PathBuf| {
-                stack.push(Frame { dir, seg_idx: frame.seg_idx + 1, star_ancestors: Vec::new() });
-            };
             match &segs[frame.seg_idx] {
                 Seg::Literal(lit) => {
-                    let next = frame.dir.join(lit);
-                    if is_last && !self.trailing_sep {
-                        self.push_file(next)?;
-                    } else if let Some((dir, _)) = self.enter_dir(next, None)? {
-                        push_next(&mut stack, dir);
-                    }
+                    self.step_entry(frame.dir.join(lit), frame.seg_idx, is_last, &mut stack)?
                 }
                 Seg::Parent => {
                     if let Some(dir) = self.enter_parent(&frame.dir)?
                         && !is_last
                     {
-                        push_next(&mut stack, dir);
+                        stack.push(Frame::at(dir, frame.seg_idx + 1));
                     }
                 }
                 Seg::Pattern(pat) => {
                     let Some(names) = sorted_dir_names(&frame.dir) else { continue };
-                    let mut next_frames = Vec::new();
-                    for name in names {
-                        if !pat.matches_with(&name.to_string_lossy(), self.opts) {
-                            continue;
-                        }
-                        let next = frame.dir.join(name);
-                        if is_last && !self.trailing_sep {
-                            self.push_file(next)?;
-                        } else if let Some((dir, _)) = self.enter_dir(next, None)? {
-                            next_frames.push(Frame {
-                                dir,
-                                seg_idx: frame.seg_idx + 1,
-                                star_ancestors: Vec::new(),
-                            });
-                        }
+                    let (opts, mut next_frames) = (self.opts, Vec::new());
+                    for name in names.into_iter().filter(|n| pat.matches_with(&n.to_string_lossy(), opts)) {
+                        self.step_entry(frame.dir.join(name), frame.seg_idx, is_last, &mut next_frames)?;
                     }
                     stack.extend(next_frames.into_iter().rev());
                 }
@@ -618,37 +597,33 @@ impl GlobWalker<'_> {
                     {
                         star_anc.push(canon);
                     }
-                    let Some(names) = sorted_dir_names(&frame.dir) else {
-                        if !is_last {
-                            push_next(&mut stack, frame.dir);
-                        }
-                        continue;
-                    };
-                    let mut next_frames = Vec::new();
-                    for name in names {
-                        let next = frame.dir.join(name);
-                        if next.is_dir() {
-                            if let Some((dir, canon)) = self.enter_dir(next, Some(&star_anc))? {
-                                let mut child_anc = star_anc.clone();
-                                child_anc.push(canon);
-                                next_frames.push(Frame {
-                                    dir,
-                                    seg_idx: frame.seg_idx,
-                                    star_ancestors: child_anc,
-                                });
-                            }
-                        } else {
-                            if let Some(root) = self.root {
-                                check_link_confined(root, &next)?;
-                            }
-                            if is_last && !self.trailing_sep {
-                                self.push_file(next)?;
+                    if let Some(names) = sorted_dir_names(&frame.dir) {
+                        let mut next_frames = Vec::new();
+                        for name in names {
+                            let next = frame.dir.join(name);
+                            if next.is_dir() {
+                                if let Some((dir, canon)) = self.enter_dir(next, Some(&star_anc))? {
+                                    let mut child_anc = star_anc.clone();
+                                    child_anc.push(canon);
+                                    next_frames.push(Frame {
+                                        dir,
+                                        seg_idx: frame.seg_idx,
+                                        star_ancestors: child_anc,
+                                    });
+                                }
+                            } else {
+                                if let Some(root) = self.root {
+                                    check_link_confined(root, &next)?;
+                                }
+                                if is_last && !self.trailing_sep {
+                                    self.push_file(next)?;
+                                }
                             }
                         }
+                        stack.extend(next_frames.into_iter().rev());
                     }
-                    stack.extend(next_frames.into_iter().rev());
                     if !is_last {
-                        push_next(&mut stack, frame.dir);
+                        stack.push(Frame::at(frame.dir, frame.seg_idx + 1));
                     }
                 }
             }

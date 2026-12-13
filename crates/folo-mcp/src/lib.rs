@@ -1,5 +1,5 @@
 //! `folo mcp`: Model Context Protocol server over stdio (`docs/MCP.md`), built on `rmcp` and `folo-server`'s
-//! [`Store`] (embedded [`RealStore`]/[`MockStore`] or HTTP [`proxy::HttpStore`]).
+//! [`folo_server::Store`] (embedded [`RealStore`]/[`MockStore`] or HTTP [`proxy::HttpStore`]).
 
 mod batch_cache;
 pub mod bench;
@@ -19,7 +19,7 @@ pub mod types;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use folo_server::{MockStore, RealStore, Store};
+use folo_server::{MockStore, RealStore};
 use rmcp::ServiceExt;
 use rmcp::service::ServerInitializeError;
 
@@ -81,12 +81,12 @@ pub fn describe_tools() -> serde_json::Value {
 
 /// Opens the embedded [`RealStore`] configured by `opts`, skipping `Benches::open` when `--confine` is set.
 pub(crate) fn open_real_store(opts: &Options) -> RealStore {
-    let store = if opts.confine {
+    let mut store = if opts.confine {
         RealStore::open_without_benches(opts.data_dir.clone())
     } else {
         RealStore::open(opts.data_dir.clone())
-    };
-    let mut store = store.device(opts.device.clone());
+    }
+    .device(opts.device.clone());
     if let Some(dir) = &opts.published_weights {
         store = store.published_weights(dir);
     }
@@ -106,14 +106,11 @@ pub fn build(backend: Backend, opts: Options) -> Result<FoloMcp, String> {
         Backend::Real => FoloMcp::new(Arc::new(open_real_store(&opts)), None, opts),
         Backend::Mock => FoloMcp::new(Arc::new(MockStore::new()), None, opts),
         Backend::Proxy { url, token, tls_ca } => {
-            if let Err(why) = folo_client::check_base_url(&url) {
-                return Err(format!(
-                    "--server (or FOLO_SERVER) must be a valid http:// or https:// URL of a `folo serve` ({why})"
-                ));
-            }
+            folo_client::check_base_url(&url).map_err(|why| {
+                format!("--server (or FOLO_SERVER) must be a valid http:// or https:// URL of a `folo serve` ({why})")
+            })?;
             let http = Arc::new(proxy::HttpStore::with_tls_ca(&url, token.as_deref(), tls_ca.as_ref()));
-            let store: Arc<dyn Store> = http.clone();
-            FoloMcp::new(store, Some(http), opts)
+            FoloMcp::new(http.clone(), Some(http), opts)
         }
     })
 }
@@ -124,19 +121,13 @@ pub async fn serve_stdio(
     shutdown: impl std::future::Future<Output = ()> + Send,
 ) -> Result<(), String> {
     let transport = (tokio::io::stdin(), stdio::ErrorIdWriter::new(tokio::io::stdout()));
-    let running = match server.clone().serve(transport).await {
-        Ok(r) => Some(r),
-        Err(ServerInitializeError::ConnectionClosed(_)) => None,
-        Err(e) => {
-            tracing::warn!("MCP session ended during startup: {e}");
-            None
-        }
-    };
-    if let Some(running) = running {
-        tokio::select! {
+    match server.clone().serve(transport).await {
+        Ok(running) => tokio::select! {
             r = running.waiting() => if let Err(e) = r { tracing::warn!("MCP service task failed: {e}"); },
             _ = shutdown => tracing::info!("shutting down"),
-        }
+        },
+        Err(ServerInitializeError::ConnectionClosed(_)) => {}
+        Err(e) => tracing::warn!("MCP session ended during startup: {e}"),
     }
     server.stop_session_runs().await;
     server.shutdown_store().await;

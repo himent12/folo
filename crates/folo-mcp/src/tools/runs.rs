@@ -1,6 +1,7 @@
 //! The training-run tools: train (or resume), status, list, stop, reorder and compare.
 
 use std::collections::{BTreeMap, HashSet};
+use std::fmt::Write as _;
 
 use folo_api::{LogLevel, LogLine, QueueRequest, Run, RunMetrics};
 use folo_server::store::{
@@ -10,7 +11,7 @@ use folo_server::store::{
 use rmcp::model::JsonObject;
 use serde_json::Value;
 
-use super::arguments::{check_name_at, parse_args};
+use super::arguments::{check_name_at, check_range, ensure, parse_args};
 use super::results::{
     MAX_NAME_CHARS, MAX_RESULT_BYTES, Output, enum_word, json_len, out, page_of_window, page_window, short,
     trim_to_budget,
@@ -43,8 +44,6 @@ impl Inner {
     }
 
     pub(crate) async fn train(&self, mut args: JsonObject) -> Result<Output, Error> {
-        // Resuming takes the arguments as given: the other fields must match the run's config or be omitted, so
-        // they are not filled with TrainConfig's defaults (and `dataset_id` may be left out).
         if let Some(id) = args.get("resume_run_id").filter(|v| !v.is_null()) {
             let id =
                 id.as_str().ok_or_else(|| invalid_arguments("resume_run_id must be a string"))?.to_string();
@@ -52,32 +51,27 @@ impl Inner {
         }
         let mut batch_was_auto = false;
         if let Some(Value::String(s)) = args.get("batch") {
-            if s == "auto" {
-                if args.get("auto_batch").and_then(Value::as_bool) == Some(false) {
-                    return Err(invalid_config("batch: \"auto\" conflicts with auto_batch: false"));
-                }
-                batch_was_auto = true;
-                args.remove("batch");
-            } else {
+            if s != "auto" {
                 return Err(invalid_config(format!(
                     "invalid train config: batch must be an integer in 1..=1024 or \"auto\", got \"{s}\""
                 )));
             }
+            if args.get("auto_batch").and_then(Value::as_bool) == Some(false) {
+                return Err(invalid_config("batch: \"auto\" conflicts with auto_batch: false"));
+            }
+            batch_was_auto = true;
+            args.remove("batch");
         }
-        // An explicit `arch` next to `weights` (a fine-tune takes the weights' architecture, as `folo train --weights`
-        // does) must name that architecture. Also normalize `folo2-*` arch strings before deserializing `TrainConfig`.
-        let explicit_arch = args.get("arch").and_then(|v| v.as_str()).map(str::to_string);
+        let explicit_arch = args.get("arch").and_then(Value::as_str).map(str::to_string);
         let mut arch_override = None;
         if let Some(raw) = &explicit_arch {
             let (api_arch, ov) = parse_arch_override(raw)
                 .map_err(|e| invalid_config(format!("invalid train config: {}", e.body.message)))?;
             if ov.is_some() {
-                args.insert("arch".into(), Value::String(api_arch.as_str().to_string()));
+                args.insert("arch".into(), Value::String(api_arch.as_str().into()));
                 arch_override = ov;
             }
         }
-        // A TrainConfig value the trainer cannot use (`arch: "folo-q"`, a negative `epochs`) is `invalid_config`,
-        // as in the CLI and `POST /api/runs`' range checks; a missing `dataset_id` stays `invalid_arguments`.
         let a: TrainArgs = parse_args(args).map_err(|mut e| {
             if !e.body.message.contains("missing field") {
                 e.body.code = "invalid_config".into();
@@ -93,7 +87,6 @@ impl Inner {
         };
         check_auto_batch_options(&auto_batch)?;
         check_max_preempt_retries(a.max_preempt_retries, a.config.compute.is_some())?;
-        // The server's limit (`POST /api/runs`), also in the inputSchema's `maxLength`.
         check_name_at("name", &a.config.name, MAX_RUN_NAME_CHARS)?;
         self.ensure_dataset(&a.config.dataset_id).await?;
         let mut summary_arch = arch_override.clone();
@@ -130,20 +123,17 @@ impl Inner {
         out(&TrainResult { run_id: run.id, status: run.status }, summary)
     }
 
-    /// A `not_supported` from `train` (an `amp` run this server cannot train: no tensor cores, or the CPU) gets a
-    /// hint an MCP client can act on: the switch, or how to restart this server with tensor cores. A resumed run
-    /// keeps its `amp`, so its hint is the restart, or a new f32 run from its model.
     fn amp_hint(&self, mut e: Error, resume: bool) -> Error {
         if e.body.code != "not_supported" {
             return e;
         }
         let restart = match &self.proxy {
             Some(p) => format!("restart the `folo serve` at {} with `--tensor-cores`", p.base()),
-            None if self.mock => "this mock server's tensor cores are off".to_string(),
+            None if self.mock => "this mock server's tensor cores are off".into(),
             None => {
                 "restart this MCP server with tensor cores: add `--tensor-cores` to `folo mcp`'s args (or \
                      FOLO_GPU_TENSOR_CORES=1 to its `env`) in the MCP client's config"
-                    .to_string()
+                    .into()
             }
         };
         e.body.hint = Some(if resume {
@@ -154,7 +144,7 @@ impl Inner {
         } else {
             format!(
                 "set `amp: false` to train in f32 (or `device: \"auto\"` if the run asked for the CPU), or {restart}; \
-             folo_info's `capabilities.amp` says when amp is available"
+                 folo_info's `capabilities.amp` says when amp is available"
             )
         });
         e
@@ -164,9 +154,8 @@ impl Inner {
         let rid = id.clone();
         let dataset_id = self.blocking(move |s| Ok(s.get_run(&rid)?.config.dataset_id)).await?;
         self.ensure_dataset(&dataset_id).await?;
-        let rid = id.clone();
         let run =
-            self.blocking(move |s| s.resume_run(&rid, &args)).await.map_err(|e| self.amp_hint(e, true))?;
+            self.blocking(move |s| s.resume_run(&id, &args)).await.map_err(|e| self.amp_hint(e, true))?;
         self.track_local_run(&run);
         let summary = format!(
             "resuming {} ({}) after epoch {} of {}; follow it with run_status or folo://runs/{}",
@@ -176,16 +165,12 @@ impl Inner {
     }
 
     pub(super) async fn run_status(&self, a: RunStatusArgs) -> Result<Output, Error> {
-        if a.log_lines > 200 {
-            return Err(invalid_arguments(format!("log_lines must be in 0..=200, got {}", a.log_lines)));
-        }
-        let id = a.run_id.clone();
-        let n = a.log_lines as usize;
+        check_range("log_lines", a.log_lines, 0, 200)?;
+        let (id, n) = (a.run_id, a.log_lines as usize);
         let (run, preemption, metrics, mut log) = self
             .blocking(move |s| {
                 let (run, preemption) = s.get_run_with_preemption(&id)?;
                 let metrics = s.run_metrics(&id, &MetricsQuery::every(u64::MAX))?;
-                // The whole log (as far as /logs serves it), for the warnings; `log` keeps the last n lines.
                 let log = s.run_logs(&id, &LogsQuery::last(WARNING_SCAN_LINES))?.lines;
                 Ok((run, preemption, metrics, log))
             })
@@ -207,9 +192,7 @@ impl Inner {
             log,
         };
         trim_to_budget(&mut r, MAX_RESULT_BYTES, |r| {
-            if r.log.is_empty() {
-                false
-            } else {
+            !r.log.is_empty() && {
                 r.log.remove(0);
                 true
             }
@@ -221,9 +204,9 @@ impl Inner {
         }
         let mut line = run_line(&r.run, r.cloud_preemption.as_ref());
         if let Some(w) = r.warnings.first() {
-            line.push_str(&format!("; warning: {w}"));
+            let _ = write!(line, "; warning: {w}");
             if r.warnings.len() > 1 {
-                line.push_str(&format!(" (+{} more in `warnings`)", r.warnings.len() - 1));
+                let _ = write!(line, " (+{} more in `warnings`)", r.warnings.len() - 1);
             }
         }
         out(&r, line)
@@ -235,8 +218,7 @@ impl Inner {
         if let Some(st) = a.status {
             all.retain(|r| r.status == st);
         }
-        let all: Vec<Run> = all.into_iter().map(run_summary).collect();
-        let page = page_of_window(all, offset, limit);
+        let page = page_of_window(all.into_iter().map(run_summary).collect(), offset, limit);
         out(&page, format!("{} of {} runs", page.items.len(), page.total))
     }
 
@@ -258,10 +240,11 @@ impl Inner {
     }
 
     pub(super) async fn compare_runs(&self, a: CompareArgs) -> Result<Output, Error> {
-        if !(2..=8).contains(&a.run_ids.len()) {
-            return Err(invalid_arguments(format!("run_ids must hold 2 to 8 ids, got {}", a.run_ids.len())));
-        }
-        let ids = a.run_ids.clone();
+        ensure(
+            (2..=8).contains(&a.run_ids.len()),
+            format!("run_ids must hold 2 to 8 ids, got {}", a.run_ids.len()),
+        )?;
+        let ids = a.run_ids;
         let runs: Vec<(Run, RunMetrics)> = self
             .blocking(move |s| {
                 ids.iter()
@@ -269,25 +252,22 @@ impl Inner {
                     .collect()
             })
             .await?;
-        let entries: Vec<CompareEntry> = runs
+        let entries: Vec<_> = runs
             .iter()
-            .map(|(run, m)| {
-                let best_metrics = run
+            .map(|(run, m)| CompareEntry {
+                run_id: run.id.clone(),
+                name: run.name.clone(),
+                status: run.status,
+                arch: run.config.arch,
+                epochs_done: m.epochs.len() as u32,
+                epochs: run.epochs,
+                best: run.best,
+                best_metrics: run
                     .best
                     .and_then(|b| m.epochs.iter().find(|e| e.epoch == b.epoch))
-                    .map(|e| metrics_of(&e.val));
-                CompareEntry {
-                    run_id: run.id.clone(),
-                    name: run.name.clone(),
-                    status: run.status,
-                    arch: run.config.arch,
-                    epochs_done: m.epochs.len() as u32,
-                    epochs: run.epochs,
-                    best: run.best,
-                    best_metrics,
-                    final_train_loss: m.epochs.last().map(|e| e.train_loss),
-                    duration_s: (m.epochs.iter().map(|e| e.duration_s).sum::<f64>() * 10.0).round() / 10.0,
-                }
+                    .map(|e| metrics_of(&e.val)),
+                final_train_loss: m.epochs.last().map(|e| e.train_loss),
+                duration_s: (m.epochs.iter().map(|e| e.duration_s).sum::<f64>() * 10.0).round() / 10.0,
             })
             .collect();
         let configs: Vec<Value> =
@@ -316,14 +296,13 @@ impl Inner {
 
 /// Log lines `run_status` reads for its `warnings` (the server's `/logs` maximum).
 const WARNING_SCAN_LINES: usize = 5000;
-
 /// Distinct `warn` lines `run_status` reports.
 pub(super) const MAX_WARNINGS: usize = 5;
 
 /// The distinct `warn`-level messages of a run's log, oldest first, at most [`MAX_WARNINGS`] (each capped at 400
 /// characters).
 pub(super) fn log_warnings(log: &[LogLine]) -> Vec<String> {
-    let mut out: Vec<String> = Vec::new();
+    let mut out = Vec::new();
     for l in log.iter().filter(|l| l.level == LogLevel::Warn) {
         let m = folo_api::codes::cap(&l.message, 400);
         if !out.contains(&m) {
@@ -348,22 +327,22 @@ fn run_line(r: &Run, preemption: Option<&CloudPreemptionSummary>) -> String {
     );
     if let Some(p) = preemption {
         if p.recovering {
-            s.push_str(&format!(", spot recovery in progress (preemptions {}/{})", p.retries, p.max_retries));
+            let _ = write!(s, ", spot recovery in progress (preemptions {}/{})", p.retries, p.max_retries);
         } else if p.retries > 0 {
-            s.push_str(&format!(", spot preemptions {}/{}", p.retries, p.max_retries));
+            let _ = write!(s, ", spot preemptions {}/{}", p.retries, p.max_retries);
         }
     }
     if let Some(b) = r.best {
-        s.push_str(&format!(", best mAP50-95 {:.3} at epoch {}", b.map50_95, b.epoch));
+        let _ = write!(s, ", best mAP50-95 {:.3} at epoch {}", b.map50_95, b.epoch);
     }
     if let Some(eta) = r.eta_s {
-        s.push_str(&format!(", ETA {eta:.0} s"));
+        let _ = write!(s, ", ETA {eta:.0} s");
     }
     if let Some(m) = &r.model_id {
-        s.push_str(&format!(", model {m}"));
+        let _ = write!(s, ", model {m}");
     }
     if let Some(e) = &r.error {
-        s.push_str(&format!(", error: {e}"));
+        let _ = write!(s, ", error: {e}");
     }
     s
 }
@@ -374,8 +353,7 @@ pub(super) fn config_diff(configs: &[Value]) -> BTreeMap<String, Vec<Value>> {
         match v {
             Value::Object(m) => {
                 for (k, v) in m {
-                    let key = if prefix.is_empty() { k.clone() } else { format!("{prefix}.{k}") };
-                    flatten(&key, v, out);
+                    flatten(&if prefix.is_empty() { k.clone() } else { format!("{prefix}.{k}") }, v, out);
                 }
             }
             other => {
@@ -391,13 +369,13 @@ pub(super) fn config_diff(configs: &[Value]) -> BTreeMap<String, Vec<Value>> {
             m
         })
         .collect();
-    let keys: HashSet<&String> = flat.iter().flat_map(|m| m.keys()).collect();
-    let mut diff = BTreeMap::new();
-    for k in keys {
-        let values: Vec<Value> = flat.iter().map(|m| m.get(k).cloned().unwrap_or(Value::Null)).collect();
-        if values.windows(2).any(|w| w[0] != w[1]) {
-            diff.insert(k.clone(), values);
-        }
-    }
-    diff
+    flat.iter()
+        .flat_map(BTreeMap::keys)
+        .collect::<HashSet<_>>()
+        .into_iter()
+        .filter_map(|k| {
+            let values: Vec<Value> = flat.iter().map(|m| m.get(k).cloned().unwrap_or(Value::Null)).collect();
+            values.windows(2).any(|w| w[0] != w[1]).then(|| (k.clone(), values))
+        })
+        .collect()
 }

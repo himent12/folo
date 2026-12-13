@@ -145,6 +145,7 @@ dto_structs! {
 
 impl From<BenchEntryState> for BenchEntryBrief {
     fn from(s: BenchEntryState) -> BenchEntryBrief {
+        let score = s.result.map(|r| r.score).or(s.summary_score);
         BenchEntryBrief {
             benchmark_id: s.benchmark_id,
             entry_id: s.entry_id,
@@ -152,107 +153,75 @@ impl From<BenchEntryState> for BenchEntryBrief {
             status: s.status,
             done: s.done,
             total: s.total,
-            score: s.result.map(|r| r.score).or(s.summary_score),
+            score,
         }
     }
 }
 
-id_args! { /// `get_benchmark` and `delete_benchmark`.
-BenchmarkIdArgs { /// Benchmark id, e.g. `bn_3f9a0c1e5b7d`.
-    benchmark_id } }
+id_args! {
+    /// `get_benchmark` and `delete_benchmark`.
+    BenchmarkIdArgs { benchmark_id => "Benchmark id, e.g. `bn_3f9a0c1e5b7d`." }
+}
 
-args_structs! {
+mcp_args! {
     /// `stop_bench_entry`.
     BenchEntryIdArgs {
-        /// Benchmark id.
-        pub benchmark_id: String,
-        /// Entry id, e.g. `be_91c2`.
-        pub entry_id: String,
+        benchmark_id: String => "Benchmark id.",
+        entry_id: String => "Entry id, e.g. `be_91c2`.",
     }
     /// `bench_entry`.
     BenchEntryArgs {
-        /// Benchmark id.
-        pub benchmark_id: String,
-        /// Entry id.
-        pub entry_id: String,
-        /// Seconds to wait for a running entry to end before answering (0 to 50).
-        #[serde(default)] #[schemars(range(max = 50))] pub wait: u32,
+        benchmark_id: String => "Benchmark id.",
+        entry_id: String => "Entry id.",
+        #[serde(default)] #[schemars(range(max = 50))] wait: u32 => "Seconds to wait for a running entry to end before answering (0 to 50).",
     }
     /// Deterministic generated-image benchmark source (procedural shapes via `folo-data`, no dataset required).
     #[serde(deny_unknown_fields)]
     GeneratedBenchSourceArgs {
-        /// Scenes (1..=5000, default 64).
-        #[serde(default)] #[schemars(range(min = 1, max = 5000))] pub images: Option<u32>,
-        /// Class names (1..=8, default circle/square/triangle).
-        #[serde(default)] pub classes: Option<Vec<String>>,
-        /// Long side in px (32..=4096, default 640).
-        #[serde(default)] #[schemars(range(min = 32, max = 4096))] pub imgsz: Option<u32>,
-        /// Mix aspect ratios instead of square.
-        #[serde(default)] pub vary_aspect: bool,
+        #[serde(default)] #[schemars(range(min = 1, max = 5000))] images: Option<u32> => "Scenes (1..=5000, default 64).",
+        #[serde(default)] classes: Option<Vec<String>> => "Class names (1..=8, default circle/square/triangle).",
+        #[serde(default)] #[schemars(range(min = 32, max = 4096))] imgsz: Option<u32> => "Long side in px (32..=4096, default 640).",
+        #[serde(default)] vary_aspect: bool => "Mix aspect ratios instead of square.",
     }
     /// `create_benchmark`: from a dataset split, a labeling job's labeled images, or deterministic generated scenes.
     CreateBenchmarkArgs {
-        /// Name.
-        pub name: String,
-        /// A dataset (with split, default val).
-        #[serde(default)] pub dataset_id: Option<String>,
-        /// The dataset's split.
-        #[serde(default)] pub split: Option<Split>,
-        /// Or a labeling job's labeled images.
-        #[serde(default)] pub label_job_id: Option<String>,
-        /// Or deterministic generated scenes.
-        #[serde(default)] pub generated: Option<GeneratedBenchSourceArgs>,
-        /// What it stands for (camera, hard cases).
-        #[serde(default)] pub description: String,
-        /// At most this many images (1 to 5000, default 500; for `generated`, default 64).
-        #[serde(default)] pub max_images: Option<u32>,
-        /// Seed of the sample, generated scenes, and conditions.
-        #[serde(default)] pub seed: u64,
-        /// The plan (default: bench_catalog's default_plan).
-        #[serde(default)] pub plan: Option<BenchPlanArgs>,
+        name: String => "Name.",
+        #[serde(default)] dataset_id: Option<String> => "A dataset (with split, default val).",
+        #[serde(default)] split: Option<Split> => "The dataset's split.",
+        #[serde(default)] label_job_id: Option<String> => "Or a labeling job's labeled images.",
+        #[serde(default)] generated: Option<GeneratedBenchSourceArgs> => "Or deterministic generated scenes.",
+        #[serde(default)] description: String => "What it stands for (camera, hard cases).",
+        #[serde(default)] max_images: Option<u32> => "At most this many images (1 to 5000, default 500; for `generated`, default 64).",
+        #[serde(default)] seed: u64 => "Seed of the sample, generated scenes, and conditions.",
+        #[serde(default)] plan: Option<BenchPlanArgs> => "The plan (default: bench_catalog's default_plan).",
     }
     /// A plan: the conditions to run (bench_catalog lists them).
     #[serde(deny_unknown_fields)]
     BenchPlanArgs {
-        /// Each at most once; [] runs the unchanged images only.
-        pub conditions: Vec<BenchPlanConditionArgs>,
+        conditions: Vec<BenchPlanConditionArgs> => "Each at most once; [] runs the unchanged images only.",
     }
     /// One condition of a plan.
     #[serde(deny_unknown_fields)]
     BenchPlanConditionArgs {
-        /// Condition id.
-        pub condition: String,
-        /// 1 to 5 distinct severities in 1..=5, ascending.
-        pub severities: Vec<u8>,
-        /// Weight in the robustness axis (0 to 10, default 1).
-        #[serde(default)] pub weight: Option<f32>,
+        condition: String => "Condition id.",
+        severities: Vec<u8> => "1 to 5 distinct severities in 1..=5, ascending.",
+        #[serde(default)] weight: Option<f32> => "Weight in the robustness axis (0 to 10, default 1).",
     }
     /// `start_bench_entry`: a model of the store, or a file of predictions made elsewhere.
     StartBenchEntryArgs {
-        /// Benchmark id.
-        pub benchmark_id: String,
-        /// A model (list_models).
-        #[serde(default)] pub model_id: Option<String>,
-        /// Or a JSON Lines file of {image, condition?, severity?, boxes: [{class, score, x1, y1, x2, y2}]}.
-        #[serde(default)] pub predictions_file: Option<String>,
-        /// Leaderboard name (required with predictions_file).
-        #[serde(default)] pub name: Option<String>,
-        /// model_id: the first this many images only.
-        #[serde(default)] pub max_images: Option<u32>,
-        /// model_id: run the plan's conditions (default true).
-        #[serde(default)] pub conditions: Option<bool>,
-        /// predictions_file: false without confidences (default true).
-        #[serde(default)] pub scored: Option<bool>,
+        benchmark_id: String => "Benchmark id.",
+        #[serde(default)] model_id: Option<String> => "A model (list_models).",
+        #[serde(default)] predictions_file: Option<String> => "Or a JSON Lines file of {image, condition?, severity?, boxes: [{class, score, x1, y1, x2, y2}]}.",
+        #[serde(default)] name: Option<String> => "Leaderboard name (required with predictions_file).",
+        #[serde(default)] max_images: Option<u32> => "model_id: the first this many images only.",
+        #[serde(default)] conditions: Option<bool> => "model_id: run the plan's conditions (default true).",
+        #[serde(default)] scored: Option<bool> => "predictions_file: false without confidences (default true).",
     }
     /// `compare_bench_entries`: head-to-head comparison of two finished entries of one benchmark.
     CompareBenchEntriesArgs {
-        /// Benchmark id.
-        pub benchmark_id: String,
-        /// Baseline entry id (reference, e.g. `be_91c2`).
-        pub baseline_entry_id: String,
-        /// Candidate entry id (compared against baseline; deltas are `candidate - baseline`, where higher is better
-        /// for score/accuracy/robustness/IoU and lower is better for `ece_delta` and `delta_ms_per_image`).
-        pub candidate_entry_id: String,
+        benchmark_id: String => "Benchmark id.",
+        baseline_entry_id: String => "Baseline entry id (reference, e.g. `be_91c2`).",
+        candidate_entry_id: String => "Candidate entry id (compared against baseline; deltas are `candidate - baseline`, where higher is better\nfor score/accuracy/robustness/IoU and lower is better for `ece_delta` and `delta_ms_per_image`).",
     }
 }
 
