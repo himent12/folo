@@ -215,7 +215,7 @@ pub(super) fn train(args: OmniTrainArgs, out: Out) -> Result<(), CliError> {
         })
     });
 
-    out.record(&json!({
+    let mut done = json!({
         "event": "done",
         "status": status,
         "mode": mode.as_str(),
@@ -257,7 +257,9 @@ pub(super) fn train(args: OmniTrainArgs, out: Out) -> Result<(), CliError> {
         "output_dir": args.output.as_deref().map(json::path),
         "weights": weights_json,
         "seconds": secs,
-    }));
+    });
+    done["subcell_weight"] = json!(tcfg.objective.subcell_weight);
+    out.record(&done);
     let map_summary = run_out.best_val_map50.map_or_else(String::new, |m| format!(", best_val_map50={m:.4}"));
     out.human(format!(
         "omni training {status}: {} epoch(s), {} step(s), final loss {:.4} (flow={:.4} det={:.4}){map_summary} in {secs:.2}s",

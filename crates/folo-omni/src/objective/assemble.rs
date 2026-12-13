@@ -147,12 +147,16 @@ pub(super) fn assemble_joint_losses(inp: JointLossInputs<'_>) -> Result<OmniLoss
             &mut det_specs,
             inp.temporal_head_opt.map(|h| (h, inp.next_targets_opt.expect("parsed"))),
         );
-        let det_losses = compute_heads_detection_losses_batched(
+        let mut det_losses = compute_heads_detection_losses_batched(
             &det_specs,
             &cfg.loss_cfg,
             cfg.iou_loss_weight,
             inp.o2m_w,
         )?;
+        if let Some(i) = cur_slot {
+            let (head, targets) = det_specs[i];
+            super::subcell::add(&mut det_losses[i], head, targets, cfg.subcell_weight)?;
+        }
         let det_known_finite = det_losses.iter().all(|d| d.known_finite);
 
         let det = cur_slot

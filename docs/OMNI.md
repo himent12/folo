@@ -176,6 +176,15 @@ zero duplicate encoder/neck passes:
    default with `eps_free` TAL (`tal.eps_free = true`, `tal.nwd_weight = 0.5`), **`R-PIoU`** box regression
    (`BoxLossKind::Rpiou`), **`OT-DFL`** (`dfl_ot_weight`), scale-adaptive **`NWD`** (`0.5`) for tiny objects, plus
    optional `iou_quality_loss` and dual `o2m`/`o2o` loss.
+   In `Joint` and `VisionOnly` training, `subcell_weight` (default `0`) adds a location loss to the current
+   image's detection term. Small boxes can miss every anchor center even when their location matters for control.
+   For each class present in an image, include it only if every box has both dimensions below the finest stride.
+   Deposit each center bilinearly on the neighboring P3 anchor centers, clamping to the grid at the edges. Average
+   those distributions over the class's `n` boxes to get `q`. With `p` the spatial softmax of that class's P3 logits,
+   the contribution is `max(0, KL(q || p) − ln(4)) / n`. Divide the sum by the number of present image-class
+   pairs, including skipped pairs. The margin stops sharpening a well-localized class and the count reduces
+   the influence of crowded rows. The term can improve relative position features even when box AP falls.
+   It leaves the temporal and future heads, model format and inference unchanged.
 3. **Calibrated V-JEPA `future_feat` (`0.05`) & anticipatory `future_det` (`0.03`):** aligns `FuturePyramid` with
    detached clean next-frame neck features (from `model.encoder + neck` by default, or from the frozen EMA
    `teacher.encoder + neck` when `jepa_use_ema_target = true` — reusing `teacher.encoder(&x1)` directly when

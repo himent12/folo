@@ -58,6 +58,7 @@ pub(super) fn validate_train_args(args: &OmniTrainArgs) -> Result<(), CliError> 
         "in 1..=16",
     )?;
     for (flag, opt) in [
+        ("--subcell-weight", args.subcell_weight),
         ("--motion-flow-weight", args.motion_flow_weight),
         ("--laplacian-flow-weight", args.laplacian_flow_weight),
         ("--flow-straightness-weight", args.flow_straightness_weight),
@@ -143,6 +144,9 @@ pub(super) fn is_sota_v2_objective(obj: &OmniObjectiveConfig) -> bool {
 }
 
 fn apply_objective_overrides(args: &OmniTrainArgs, obj: &mut OmniObjectiveConfig) {
+    if let Some(w) = args.subcell_weight {
+        obj.subcell_weight = w;
+    }
     if let Some(w) = args.motion_flow_weight {
         obj.motion_flow_weight = w;
     }

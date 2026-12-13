@@ -159,6 +159,7 @@ batched rollouts, and Object-Aware GPU MPC planning inside a single pure GroupNo
 | [src/io.rs](src/io.rs) | `.folo` (`folo.task = "omni"`) weights, byte IO, inspect, and F16 export |
 | [src/objective/config.rs](src/objective/config.rs) | `OmniObjectiveConfig`, `OmniObjectiveConfig::sota()`, and `OmniObjectiveConfig::sota_v2()` hyperparameters & validation |
 | [src/objective/assemble.rs](src/objective/assemble.rs) | Total loss assembly and packed on-device `OmniLossTensors` aggregation (`det_weight_scale` support for adaptive task balance) |
+| [src/objective/subcell.rs](src/objective/subcell.rs) | Optional bilinear center targets for tiny objects on the current P3 grid |
 | [src/objective/flow_losses.rs](src/objective/flow_losses.rs), [src/objective/flow_losses_tests.rs](src/objective/flow_losses_tests.rs) | 2-octave spectral Laplacian pyramid flow loss, two-point Straight-Flow trajectory rectification, Vision → World `scale_grad_st` soft prior gradient scaling, and unit tests |
 | [src/objective/temporal.rs](src/objective/temporal.rs) | Zero-leakage causal `TemporalOcclusionTraining`, small/minority entity knockout, and causal high-`t` `FuturePyramid` calibration |
 | [src/objective/mask.rs](src/objective/mask.rs) | Tight-ROI + rayon `build_object_weight_map`, `combine_frame_boxes`, `build_pseudo_saliency_weight_map`, `build_motion_salience_map`, and `combine_object_and_motion_weight_map` |

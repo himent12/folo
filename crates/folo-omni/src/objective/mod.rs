@@ -10,6 +10,7 @@ mod flow_losses_tests;
 mod loss_helpers;
 mod loss_types;
 pub mod mask;
+mod subcell;
 mod temporal;
 
 use folo_core::rng::Rng;
@@ -184,13 +185,7 @@ impl OmniObjective {
     ) -> Result<(Tensor, bool)> {
         let img_targets = parse_vision_targets(model, images_neg1_to_1, targets)?;
         let (head, _, _) = model.forward_vision(images_neg1_to_1)?;
-        let det = compute_head_detection_loss(
-            &head,
-            &img_targets,
-            &self.config.loss_cfg,
-            self.config.iou_loss_weight,
-            o2m_w,
-        )?;
+        let det = compute_head_detection_loss(&head, &img_targets, &self.config, o2m_w)?;
         Ok((det.tensor, det.known_finite))
     }
 
@@ -216,14 +211,7 @@ impl OmniObjective {
         #[cfg(target_arch = "wasm32")]
         guard_wasm32_gpu_readback(images_neg1_to_1.device(), "compute_vision_only_targets")?;
         let (head, _, _) = model.forward_vision(images_neg1_to_1)?;
-        let det_t = compute_head_detection_loss(
-            &head,
-            targets,
-            &self.config.loss_cfg,
-            self.config.iou_loss_weight,
-            o2m_w,
-        )?
-        .tensor;
+        let det_t = compute_head_detection_loss(&head, targets, &self.config, o2m_w)?.tensor;
         let det_val = with_autocast(false, || -> Result<f32> {
             Ok(det_t.detach().to_device(Device::Cpu)?.item::<f32>()?)
         })?;
