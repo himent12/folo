@@ -30,9 +30,9 @@ import {
   aheadLine, aheadOf, AMP_SPEEDUP, archesForFamily, autoCloseMosaic, defaultImgsz, estimate, estimateKey, reviewRows,
   shortRun, startedToast, startHintOf, warmup, warmupIters, withServerCliName,
 } from './estimate';
-import ModelSection, { DatasetSection, type ModelSectionState } from './ModelSection';
-import { runNewState, type CloudPick } from './state';
-import { EstimateFigures, WhyLine, type EstimateFiguresState } from './SummaryRail';
+import ModelSection, { DatasetSection } from './ModelSection';
+import { runNewState, CloudPick } from './state';
+import { EstimateFigures, WhyLine } from './SummaryRail';
 
 beforeEach(saveRouteState);
 afterEach(teardownRoute);
