@@ -73,7 +73,7 @@ fn dummy_cached(num_frames: usize, fdim: usize, mode: OmniRlFeatureMode, rews: V
 }
 
 #[test]
-fn offline_q_critic_uses_1step_expected_sarsa_not_off_policy_lambda() {
+fn offline_q_targets_use_one_step_and_value_traces_keep_sample_order() {
     let fdim = 6;
     let mut cached = dummy_cached(3, fdim, OmniRlFeatureMode::GeoSpatial, vec![1.0, 100.0]);
     cached.episode.actions_discrete = vec![1, 0];
@@ -96,16 +96,18 @@ fn offline_q_critic_uses_1step_expected_sarsa_not_off_policy_lambda() {
     // Make the target depend on the frame so a shifted gather or a masked truncation is visible.
     let _ng = no_grad();
     cached.features[fdim..2 * fdim].fill(-1.0);
-    let weight = q_ac
-        .active_target_critics_module()
-        .named_tensors()
-        .into_iter()
-        .find(|nt| nt.name == "0.out.weight")
-        .unwrap()
-        .tensor;
-    let mut rng = Rng::seed(7);
-    let values = (0..weight.numel()).map(|_| rng.uniform(-0.5, 0.5)).collect();
-    weight.copy_from(&Tensor::from_vec(values, weight.dims()).unwrap()).unwrap();
+    for ac in [&q_ac, &v_ac] {
+        let weight = ac
+            .active_target_critics_module()
+            .named_tensors()
+            .into_iter()
+            .find(|nt| nt.name == "0.out.weight")
+            .unwrap()
+            .tensor;
+        let mut rng = Rng::seed(7);
+        let values = (0..weight.numel()).map(|_| rng.uniform(-0.5, 0.5)).collect();
+        weight.copy_from(&Tensor::from_vec(values, weight.dims()).unwrap()).unwrap();
+    }
     let obs = Tensor::from_slice(&cached.features, [3, fdim]).unwrap();
     let vals = q_ac.predict_target_value(&obs).unwrap().to_vec::<f32>().unwrap();
     assert!(vals[1].abs() > 1e-3 && (vals[1] - vals[0]).abs() > 1e-3);
@@ -128,16 +130,28 @@ fn offline_q_critic_uses_1step_expected_sarsa_not_off_policy_lambda() {
         assert!((target - expected).abs() < 1e-4);
     }
 
-    let v_tgts = sample_offline_critic_batch(&[cached], &v_ac, 32, 0.9, 0.95, Device::Cpu, &mut Rng::seed(7))
-        .unwrap()
-        .unwrap()
-        .targets
-        .to_vec::<f32>()
-        .unwrap();
-    assert!(
-        v_tgts.iter().any(|&v| (v - 86.5).abs() < 1e-3),
-        "V-critic t=0 must use lambda=0.95 (86.5): {v_tgts:?}"
-    );
+    // Two lengths and repeated draws in random order. The observations identify each transition.
+    let vals = v_ac.predict_target_value(&obs).unwrap().to_vec::<f32>().unwrap();
+    let mut short = dummy_cached(2, fdim, OmniRlFeatureMode::GeoSpatial, vec![-2.0]);
+    short.features[..fdim].fill(0.0);
+    short.episode.dones[0] = DoneFlag::Truncated;
+    let batch =
+        sample_offline_critic_batch(&[cached, short], &v_ac, 32, 0.9, 0.95, Device::Cpu, &mut Rng::seed(7))
+            .unwrap()
+            .unwrap();
+    let rows = batch.feats.to_vec::<f32>().unwrap();
+    let mut seen = [false; 3];
+    for (row, target) in rows.chunks_exact(fdim).zip(batch.targets.to_vec::<f32>().unwrap()) {
+        let (idx, expected) = match row[0] {
+            0.5 => (0, 1.0 + 0.9 * (0.05 * vals[1] + 0.95 * 100.0)),
+            -1.0 => (1, 100.0),
+            0.0 => (2, -2.0 + 0.9 * vals[0]),
+            _ => unreachable!(),
+        };
+        seen[idx] = true;
+        assert!((target - expected).abs() < 1e-4);
+    }
+    assert!(seen.into_iter().all(|s| s));
 }
 
 #[test]
