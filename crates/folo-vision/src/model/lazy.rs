@@ -125,10 +125,15 @@ impl ImageCandidates {
         b: usize,
         wants: DflWants,
         want_strides: bool,
+        margin: u32,
     ) -> Vec<ImageCandidates> {
         (0..b)
             .map(|i| ImageCandidates {
-                cands: boxed.iter().flat_map(|lv| lv[i].cands.iter().copied()).collect(),
+                cands: boxed
+                    .iter()
+                    .flat_map(|lv| lv[i].cands.iter())
+                    .map(|c| Candidate { bbox: c.bbox.remove_dfl_margin(margin), ..*c })
+                    .collect(),
                 precisions: wants.side.then(|| {
                     boxed.iter().flat_map(|lv| lv[i].precisions.iter().flatten().copied()).collect()
                 }),
@@ -167,6 +172,7 @@ pub(crate) fn predict_candidates_cpu_levels(
     b: usize,
     mode: HeadMode,
     nms: &NmsConfig,
+    margin: u32,
     class_level: impl Fn(usize, &Tensor, f32) -> Result<Vec<Vec<Found>>> + Sync,
     box_level: impl Fn(usize, &Tensor, &[Vec<Found>], usize, DflWants, bool) -> Result<Vec<ImageCandidates>>
     + Sync,
@@ -199,7 +205,7 @@ pub(crate) fn predict_candidates_cpu_levels(
         .into_par_iter()
         .map(|l| with_no_grad(|| box_level(l, &feats[l], &need[l], offsets[l], wants, want_strides)))
         .collect::<Result<_>>()?;
-    Ok(ImageCandidates::merge_levels(&boxed, b, wants, want_strides))
+    Ok(ImageCandidates::merge_levels(&boxed, b, wants, want_strides, margin))
 }
 
 /// Build sparse `(sites, field)` index tensors for one level's box branch, returning `Ok(None)` when
@@ -451,6 +457,7 @@ impl FoloModel {
             b,
             self.head_mode,
             nms,
+            self.config.dfl_margin,
             |l, x, conf| {
                 let (b, _, h, w) = x.dims4()?;
                 let cls = levels[l].cls_branch.forward(x)?;

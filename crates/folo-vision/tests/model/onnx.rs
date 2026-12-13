@@ -507,7 +507,7 @@ fn dynamic_axes_and_v2_match_folo_in_onnxruntime() {
     }
 
     let v2_o2o = calibrated_v2(
-        v2_cfg("n", 5)
+        FoloV2Config { dfl_margin: 4, ..v2_cfg("n", 5) }
             .with_head(HeadMode::O2o)
             .with_iou_head(true)
             .with_plus(true)

@@ -32,6 +32,8 @@ pub struct Anchors {
     pub strides: Vec<f32>,
     /// Per-level grid descriptions.
     pub levels: Vec<AnchorLevel>,
+    /// Input pixels removed from each side of a predicted box before suppression.
+    pub dfl_margin: u32,
 }
 
 impl Anchors {
@@ -363,7 +365,7 @@ pub fn decode_boxes(reg: &[f32], anchors: &Anchors, reg_max: usize) -> Vec<Xyxy>
     let one = |i: usize, r: &[f32]| {
         let d = std::array::from_fn(|s| softmax_expectation(&r[s * reg_max..(s + 1) * reg_max]));
         let s = anchors.strides[i];
-        dist2bbox(d, anchors.points[i]).scale(s, s)
+        dist2bbox(d, anchors.points[i]).scale(s, s).remove_dfl_margin(anchors.dfl_margin)
     };
     if anchors.len() >= PAR_ANCHORS {
         reg.par_chunks_exact(4 * reg_max).enumerate().map(|(i, r)| one(i, r)).collect()

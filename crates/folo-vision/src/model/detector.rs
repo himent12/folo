@@ -248,6 +248,11 @@ impl Detector {
         match_det!(self, |m| m.head.reg_max)
     }
 
+    /// Offset in input pixels for signed DFL side distances.
+    pub fn dfl_margin(&self) -> u32 {
+        match_det!(self, |m| m.config().dfl_margin)
+    }
+
     /// Set `o2o_detach` during training.
     pub fn set_o2o_detach(&mut self, detach: bool) {
         match_det!(self, |m| m.head.o2o_detach = detach)

@@ -171,6 +171,7 @@ impl FoloV2Model {
             h,
             w,
             self.strides(),
+            self.config.dfl_margin,
             self.head.reg_max,
             o2o,
             wants,

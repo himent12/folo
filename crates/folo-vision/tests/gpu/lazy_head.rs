@@ -253,11 +253,12 @@ fn v1_gpu_candidates_first_fusion_dfl_stats_per_class_and_mixed_overflow() {
 // ---- FOLO v2-Iso GPU parity ----
 
 fn v2_model(nc: usize, head: HeadMode, iou_head: bool, dev: Device, dt: DType, cls_bias: f32) -> FoloV2Model {
-    let m = FoloV2Model::with_rng(
-        FoloV2Config::new("n", nc).unwrap().with_head(head).with_iou_head(iou_head),
-        &mut Rng::seed(13),
-    )
-    .unwrap();
+    let mut cfg = FoloV2Config::new("n", nc).unwrap().with_head(head).with_iou_head(iou_head);
+    // Exercise signed distances through sparse, overflow and dense decode on the dual head.
+    if head == HeadMode::O2o && !iou_head {
+        cfg.dfl_margin = 4;
+    }
+    let m = FoloV2Model::with_rng(cfg, &mut Rng::seed(13)).unwrap();
     let rng = &mut Rng::seed(29);
     {
         let _g = no_grad();

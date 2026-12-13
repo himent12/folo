@@ -185,7 +185,20 @@ impl Trainer {
                 c.trim_pool();
             }
             prev_hw = Some((bh, bw));
-            let targets = targets_from_normalized(&batch.targets, n, bw, bh)?;
+            let mut targets = targets_from_normalized(&batch.targets, n, bw, bh)?;
+            // The distance for each side is d + margin. Keep the border even at
+            // the edge of the canvas so decoding can undo it without moving the centre.
+            let margin = self.model.dfl_margin() as f32;
+            if margin > 0.0 {
+                for image in &mut targets {
+                    for b in &mut image.boxes {
+                        b.x1 -= margin;
+                        b.y1 -= margin;
+                        b.x2 += margin;
+                        b.y2 += margin;
+                    }
+                }
+            }
             let x = feed::load_batch_tensor(ctx.as_ref(), self.device, &mut batch, staged, in_dt)?;
             let lr = self.sched.lr_at(self.sched.step(), &self.opt.groups()[decay]);
             if snapshot_dirty {

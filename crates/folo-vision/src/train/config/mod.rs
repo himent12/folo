@@ -192,6 +192,9 @@ pub struct TrainConfig {
     pub transfer: bool,
     /// Initialize box logits for sub-cell objects on new runs from scratch (docs/MODEL.md §6.5).
     pub tiny_box_prior: bool,
+    /// Train with signed DFL side distances. Inherit the source model's margin on transfer,
+    /// otherwise default to zero. Set to 1–4 input pixels for objects smaller than a stride.
+    pub dfl_margin: Option<u32>,
     /// Dense distillation from a frozen teacher (docs/MODEL.md §8.9).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub distill: Option<crate::loss::DistillConfig>,
@@ -317,6 +320,7 @@ impl Default for TrainConfig {
             musgd: MuSgdConfig::default(),
             transfer: false,
             tiny_box_prior: false,
+            dfl_margin: None,
             distill: None,
             decoupled_wd: false,
             cautious_wd: false,
@@ -482,6 +486,9 @@ impl TrainConfig {
         let (lo, hi) = (super::MIN_AUTO_BATCH_UTILIZATION, super::MAX_AUTO_BATCH_UTILIZATION);
         check!((1..=10_000).contains(&self.epochs), "epochs must be in 1..=10000, got {}", self.epochs);
         check!((1..=1024).contains(&self.batch), "batch must be in 1..=1024, got {}", self.batch);
+        if let Some(margin) = self.dfl_margin {
+            check!(margin <= 4, "dfl_margin must be in 0..=4, got {margin}");
+        }
         check!(
             self.imgsz.is_multiple_of(32) && (64..=4096).contains(&self.imgsz),
             "imgsz must be a multiple of 32 in 64..=4096 for training, got {}",

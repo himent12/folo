@@ -14,6 +14,33 @@ use folo_vision::predict::{PredictConfig, Predictor, letterbox_on_host};
 
 use crate::*;
 
+#[test]
+fn signed_dfl_decodes_a_box_wholly_to_the_right_of_its_anchor() {
+    let mut anchors = folo_vision::decode::make_anchors(8, 8, &[8], 0.5);
+    anchors.dfl_margin = 4;
+    // DFL expectations in pixels are [3,6,7,6]. Removing the margin gives
+    // [-1,2,3,2] at (4,4), so even the left edge lies beyond the anchor.
+    let logits = [5., 3., 2., 6., 1., 7., 2., 6.].map(f32::ln);
+    let head = folo_vision::model::HeadOutput {
+        box_raw: Tensor::from_slice(&logits, [1, 8, 1]).unwrap(),
+        cls_raw: Tensor::zeros([1, 1, 1]),
+        anchors,
+        reg_max: 2,
+        num_classes: 1,
+        mode: HeadMode::O2m,
+        o2o: None,
+    };
+    for bbox in [
+        head.decode_images().unwrap()[0].0[0],
+        head.decode_on_device().unwrap()[0].0[0],
+        head.detections(&NmsConfig::default()).unwrap()[0][0].bbox,
+    ] {
+        for (actual, expected) in bbox.to_array().into_iter().zip([5., 2., 7., 6.]) {
+            assert!((actual - expected).abs() < 1e-5, "{bbox:?}");
+        }
+    }
+}
+
 const SCALES: [&str; 5] = ["n", "s", "m", "l", "x"];
 #[rustfmt::skip]
 const LAYER_PARAMS: [[usize; 24]; 5] = [

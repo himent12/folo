@@ -72,6 +72,7 @@ impl Graph {
         &mut self,
         strides: &[u32; 3],
         reg_max: usize,
+        margin: u32,
         opts: &OnnxOptions,
         axes: DynamicAxes,
         feats: &[String; 3],
@@ -100,6 +101,18 @@ impl Graph {
         let x2y2 = self.add("decode.x2y2_cells", &points, &rb);
         let x1y1 = self.mul("decode.x1y1", &x1y1, &strides);
         let x2y2 = self.mul("decode.x2y2", &x2y2, &strides);
+        let (x1y1, x2y2) = if margin > 0 {
+            let half = self.f32_init("decode.margin.half", &[], &[0.5]);
+            let zero = self.f32_init("decode.margin.zero", &[], &[0.]);
+            let limit = self.f32_init("decode.margin.limit", &[], &[margin as f32]);
+            let size = self.sub("decode.margin.size", &x2y2, &x1y1);
+            let room = self.sub("decode.margin.room", &size, &half);
+            let radius = self.mul("decode.margin.radius", &room, &half);
+            let delta = self.op("Clip", "decode.margin.inset", &[&radius, &zero, &limit]);
+            (self.add("decode.margin.lo", &x1y1, &delta), self.sub("decode.margin.hi", &x2y2, &delta))
+        } else {
+            (x1y1, x2y2)
+        };
         let mut boxes = self.concat("decode.boxes", &[&x1y1, &x2y2], 1);
 
         let widen = half && (iou_raw.is_some() || f32_output);

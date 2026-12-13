@@ -523,7 +523,7 @@ fn lazyalign_iou_quality_loss_grad_check_and_score_fusion() {
         iou_raw: Some(Tensor::zeros([2, 1, 0])),
         mode: HeadMode::O2m,
         o2o: None,
-        anchors: folo_vision::decode::Anchors { points: vec![], strides: vec![], levels: vec![] },
+        anchors: folo_vision::decode::Anchors::default(),
         reg_max: 16,
         num_classes: 3,
     };

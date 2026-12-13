@@ -332,6 +332,7 @@ fn build_export(
         let all = g.decode(
             &spec.strides,
             spec.reg_max,
+            spec.model_meta.config.dfl_margin,
             opts,
             axes,
             &feats,

@@ -79,6 +79,11 @@ All values are strings; structured values are JSON encoded into a string.
 
 Unknown `folo.*` keys must be preserved by tools that rewrite a file. Keys outside the `folo.` namespace are ignored.
 
+For `folo` and `folo2` detectors, `folo.config.dfl_margin` is an optional integer from 0 to 4.
+It defaults to zero and writers omit it at zero. A positive value changes the box coordinates
+decoded from the same tensor shapes. Readers must apply the inset in [MODEL.md §6.4](MODEL.md#64-decode-inference)
+or reject the model. The field also travels with raw ONNX heads in `folo.config`.
+
 ### Unified Vision-World metadata (`folo.task = "omni"`)
 
 Unified FOLO-Omni (`FoloOmniModel`, [OMNI.md](OMNI.md)) weights and checkpoints use the custom-task `.folo` contract:

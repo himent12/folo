@@ -494,6 +494,29 @@ score[c] = sigmoid(cls_raw[c, a])
 The decoded output is `[B, A, 4 + nc]`, anchor-major (`x1, y1, x2, y2, score_0 … score_{nc−1}`) in input-image
 pixels. Anchor-major keeps the NMS scan contiguous; a GPU decode kernel writes this layout directly.
 
+**Signed distances for tiny boxes.** A standard DFL side distance is nonnegative, so a box must
+cover its anchor. At stride 8, a 3 px object can sit between all the anchors. On FOLO and FOLO2,
+`folo train --set dfl_margin=4` lets each edge cross the anchor by up to four input pixels, half the
+finest stride. This covers the offset to the nearest anchor along each axis.
+
+The trainer expands each augmented box by `m = dfl_margin` pixels per edge before assignment
+and loss, even at the canvas boundary. It leaves the image and validation labels alone.
+The logits then encode side distances in the range `[−m, 15s − m]` pixels. After the usual
+decode above, inset each axis independently, before NMS or top-k. For endpoints `lo, hi` use
+
+```text
+inset = clamp((hi − lo − 0.5) / 2, 0, m)
+lo' = lo + inset
+hi' = hi − inset
+```
+
+This keeps short predictions centred and avoids inverting the corners. Decoded ONNX outputs
+already include the correction. For raw heads, read `dfl_margin` from `folo.config` and apply it
+once. The margin stays in input pixels at every level and image size. It reduces the maximum
+reach of each edge by the same amount. Start with zero for large objects. A compatible transfer
+inherits the source margin unless overridden. A resume keeps the checkpoint's geometry.
+The optional bias prior below uses the original labels.
+
 ### 6.5 Bias priors
 After random init (§2.9):
 - `head.box.L.out.bias = 2.0` for every element. Any constant gives uniform bins, so the initial distance is 7.5
@@ -803,6 +826,7 @@ Implementation: `folo_vision::loss` (`detection_loss`, `LossConfig` with these w
 | `iou_loss_gain` | 1.0 | loss gain for `folo2-*` opt-in `iou_head` quality branch (§11.4) |
 | `transfer_load_ema` | false | when starting from `--weights`, load `ema.*` weights (if present) instead of live weights (continuation-safe warm-start) |
 | `tiny_box_prior` | false | initialize box distances from the training labels when their mean area is at most one finest-grid cell on a run from scratch (§6.5) |
+| `dfl_margin` | 0 or inherited | allow negative side distances by up to 0–4 whole input pixels (§6.4) |
 | `transfer_bias_lr_cap` | none | optional upper clamp on `warmup_bias_lr` during `--weights` transfer runs |
 | `ema_bn_recalibrate_batches` | 0 | opt-in number of clean (non-mosaic) batches used to recalibrate EMA BatchNorm running stats at the close-mosaic transition and final epoch |
 
@@ -1208,7 +1232,7 @@ and the HTTP API do not change: the teacher exists only in the trainer.
 
 | key | default | notes |
 |---|---|---|
-| `teacher` | (required) | a `.folo` file or a published name (`folo weights pull`); same `nc`, `reg_max` and strides as the student |
+| `teacher` | (required) | a `.folo` file or a published name (`folo weights pull`); same `nc`, `reg_max`, `dfl_margin` and strides as the student |
 | `cls_gain` | 0.5 | `λc`, 0 to 1e6 |
 | `dfl_gain` | 1.5 | `λd`, 0 to 1e6 |
 | `temperature` | 4.0 | `T`, 0.05 to 100 (DFL term only; 4 beat 1 on the proxy, docs/notes/hill/r4-distill.md) |

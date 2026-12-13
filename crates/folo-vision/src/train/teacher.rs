@@ -87,11 +87,12 @@ impl Teacher {
         for (what, t, s) in [
             ("nc", model.num_classes().to_string(), student.num_classes().to_string()),
             ("reg_max", model.reg_max().to_string(), student.reg_max().to_string()),
+            ("dfl_margin", model.dfl_margin().to_string(), student.dfl_margin().to_string()),
             ("strides", format!("{:?}", model.strides()), format!("{:?}", student.strides())),
         ] {
             if t != s {
                 return Err(Error::Config(format!(
-                    "the teacher {shown} has {what} {t}, the student {s}: distillation needs a teacher with the student's number of classes, reg_max and strides (distill.teacher)"
+                    "the teacher {shown} has {what} {t}, the student {s}: distillation needs a teacher with the student's number of classes, reg_max, dfl_margin and strides (distill.teacher)"
                 )));
             }
         }
