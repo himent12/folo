@@ -8,10 +8,10 @@
 mod cache;
 mod loader;
 
-use folo_core::{DType, Device, no_grad};
+use folo_core::no_grad;
 use folo_nn::Module;
 
-use crate::codec::SpatialCodec;
+use crate::codec::{SpatialCodec, tensor_to_cpu_f32};
 use crate::config::WorldModelConfig;
 use crate::error::{Result, WorldError};
 use crate::vae::WorldVae;
@@ -51,13 +51,7 @@ pub(super) fn vae_fingerprint(vae: &WorldVae) -> Result<u64> {
     for nt in vae.named_tensors() {
         feed(nt.name.as_bytes());
         feed(&[0xff]);
-        let t = if nt.tensor.dtype() == DType::F32 {
-            nt.tensor.clone()
-        } else {
-            nt.tensor.to_dtype(DType::F32)?
-        };
-        let cpu = if t.device().is_cpu() { t } else { t.to_device(Device::Cpu)? };
-        let vals = cpu.to_vec::<f32>()?;
+        let vals = tensor_to_cpu_f32(&nt.tensor)?;
         feed(&(vals.len() as u64).to_le_bytes());
         for v in vals {
             feed(&v.to_bits().to_le_bytes());
@@ -130,50 +124,31 @@ pub(super) fn validate_latent_cache_compat(
     cache: &LatentEpisodeCache,
     need_flipped: bool,
 ) -> Result<()> {
-    if cache.is_empty() {
-        return Err(WorldError::Invalid("LatentEpisodeCache has zero episodes".into()));
-    }
-    if cache.image_size() != model_cfg.image_size {
-        return Err(WorldError::Invalid(format!(
-            "LatentEpisodeCache image_size {:?} != model.image_size {:?}",
-            cache.image_size(),
-            model_cfg.image_size
-        )));
-    }
-    if cache.latent_channels() != vae.latent_channels() {
-        return Err(WorldError::Invalid(format!(
-            "LatentEpisodeCache latent_channels {} != WorldVae latent_channels {}",
-            cache.latent_channels(),
-            vae.latent_channels()
-        )));
-    }
-    if cache.downsample() != vae.spatial_downsample() {
-        return Err(WorldError::Invalid(format!(
-            "LatentEpisodeCache downsample {} != WorldVae downsample {}",
-            cache.downsample(),
-            vae.spatial_downsample()
-        )));
-    }
-    if cache.latent_scale().to_bits() != vae.config().latent_scale.to_bits() {
-        return Err(WorldError::Invalid(format!(
-            "LatentEpisodeCache latent_scale {} != WorldVae latent_scale {}",
-            cache.latent_scale(),
-            vae.config().latent_scale
-        )));
-    }
-    let vae_fp = vae_fingerprint(vae)?;
-    if cache.vae_fingerprint() != vae_fp {
-        return Err(WorldError::Invalid(
-            "LatentEpisodeCache was built with a different WorldVae (config or weights fingerprint mismatch)"
-                .into(),
-        ));
-    }
-    if need_flipped && !cache.has_flipped() {
-        return Err(WorldError::Invalid(
-            "LatentEpisodeCache was built without flipped latents, but augment.flip_lr > 0".into(),
-        ));
-    }
-    Ok(())
+    let check = |ok: bool, msg: &str| -> Result<()> {
+        if ok { Ok(()) } else { Err(WorldError::Invalid(msg.into())) }
+    };
+    check(!cache.is_empty(), "LatentEpisodeCache has zero episodes")?;
+    check(cache.image_size() == model_cfg.image_size, "LatentEpisodeCache image_size != model.image_size")?;
+    check(
+        cache.latent_channels() == vae.latent_channels(),
+        "LatentEpisodeCache latent_channels != WorldVae latent_channels",
+    )?;
+    check(
+        cache.downsample() == vae.spatial_downsample(),
+        "LatentEpisodeCache downsample != WorldVae downsample",
+    )?;
+    check(
+        cache.latent_scale().to_bits() == vae.config().latent_scale.to_bits(),
+        "LatentEpisodeCache latent_scale != WorldVae latent_scale",
+    )?;
+    check(
+        cache.vae_fingerprint() == vae_fingerprint(vae)?,
+        "LatentEpisodeCache was built with a different WorldVae (config or weights fingerprint mismatch)",
+    )?;
+    check(
+        !need_flipped || cache.has_flipped(),
+        "LatentEpisodeCache was built without flipped latents, but augment.flip_lr > 0",
+    )
 }
 
 #[cfg(test)]

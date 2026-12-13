@@ -11,7 +11,12 @@ use serde::{Deserialize, Serialize};
 
 #[cfg(not(target_arch = "wasm32"))]
 use super::loss::VaeLossConfig;
-use crate::error::{Result, WorldError};
+use crate::error::{Result, WorldError, check_range_usize};
+#[cfg(not(target_arch = "wasm32"))]
+use crate::error::{
+    check_divisible_hw, check_finite_nonneg_f32, check_finite_nonneg_f64, check_finite_pos_f64,
+    check_half_open_01_f64, check_pos_usize,
+};
 
 /// Spatial 2× upsampling operator used by each decoder stage in [`super::WorldVae`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -136,12 +141,7 @@ impl WorldVaeConfig {
     pub fn validate(&self) -> Result<()> {
         const MAX_LATENT_CHANNELS: usize = 512;
         const MAX_BASE_CHANNELS: usize = 1024;
-        if self.latent_channels == 0 || self.latent_channels > MAX_LATENT_CHANNELS {
-            return Err(WorldError::Invalid(format!(
-                "WorldVaeConfig::latent_channels must be in 1..={MAX_LATENT_CHANNELS}, got {}",
-                self.latent_channels
-            )));
-        }
+        check_range_usize(self.latent_channels, 1, MAX_LATENT_CHANNELS, "WorldVaeConfig::latent_channels")?;
         if self.latent_channels.checked_mul(2).is_none() {
             return Err(WorldError::Invalid(
                 "WorldVaeConfig::latent_channels overflows posterior width".into(),
@@ -153,12 +153,7 @@ impl WorldVaeConfig {
                 self.downsample
             )));
         }
-        if self.base_channels == 0 || self.base_channels > MAX_BASE_CHANNELS {
-            return Err(WorldError::Invalid(format!(
-                "WorldVaeConfig::base_channels must be in 1..={MAX_BASE_CHANNELS}, got {}",
-                self.base_channels
-            )));
-        }
+        check_range_usize(self.base_channels, 1, MAX_BASE_CHANNELS, "WorldVaeConfig::base_channels")?;
         if self.base_channels.checked_mul(4).is_none()
             || (self.upsample == VaeUpsample::PixelShuffle && self.base_channels.checked_mul(16).is_none())
         {
@@ -172,17 +167,17 @@ impl WorldVaeConfig {
                 self.base_channels, self.groups
             )));
         }
-        if !self.latent_scale.is_finite()
-            || self.latent_scale <= 0.0
-            || !(1.0f32 / self.latent_scale).is_finite()
-        {
-            return Err(WorldError::Invalid(format!(
-                "WorldVaeConfig::latent_scale must be finite, > 0.0, and invertible, got {}",
-                self.latent_scale
-            )));
-        }
-        Ok(())
+        validate_latent_scale(self.latent_scale, "WorldVaeConfig::latent_scale")
     }
+}
+
+pub(super) fn validate_latent_scale(scale: f32, label: &str) -> Result<()> {
+    if !scale.is_finite() || scale <= 0.0 || !(1.0f32 / scale).is_finite() {
+        return Err(WorldError::Invalid(format!(
+            "{label} must be finite, > 0.0, and invertible, got {scale}"
+        )));
+    }
+    Ok(())
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -332,46 +327,14 @@ impl WorldVaeTrainConfig {
     pub fn validate(&self) -> Result<()> {
         self.vae.validate()?;
         self.loss.validate()?;
-        let [w, h] = self.image_size;
-        let ds = self.vae.downsample as u32;
-        if w < ds || h < ds || !w.is_multiple_of(ds) || !h.is_multiple_of(ds) {
-            return Err(WorldError::Invalid(format!(
-                "WorldVaeTrainConfig::image_size [{w}, {h}] must be >= {ds} and divisible by downsample {ds}"
-            )));
-        }
-        if self.epochs == 0 {
-            return Err(WorldError::Invalid("WorldVaeTrainConfig::epochs must be >= 1".into()));
-        }
-        if self.batch_size == 0 {
-            return Err(WorldError::Invalid("WorldVaeTrainConfig::batch_size must be >= 1".into()));
-        }
-        if !self.lr0.is_finite() || self.lr0 <= 0.0 {
-            return Err(WorldError::Invalid(format!("lr0 must be finite and > 0, got {}", self.lr0)));
-        }
-        if !self.lrf.is_finite() || self.lrf <= 0.0 || self.lrf > 1.0 {
-            return Err(WorldError::Invalid(format!("lrf must be finite and in (0, 1], got {}", self.lrf)));
-        }
-        if !self.weight_decay.is_finite() || self.weight_decay < 0.0 {
-            return Err(WorldError::Invalid(format!(
-                "weight_decay must be finite and >= 0, got {}",
-                self.weight_decay
-            )));
-        }
-        if !self.wsd_decay_fraction.is_finite()
-            || self.wsd_decay_fraction <= 0.0
-            || self.wsd_decay_fraction > 1.0
-        {
-            return Err(WorldError::Invalid(format!(
-                "wsd_decay_fraction must be in (0, 1], got {}",
-                self.wsd_decay_fraction
-            )));
-        }
-        if !self.grad_clip.is_finite() || self.grad_clip < 0.0 {
-            return Err(WorldError::Invalid(format!(
-                "grad_clip must be finite and >= 0, got {}",
-                self.grad_clip
-            )));
-        }
+        check_divisible_hw(self.image_size, self.vae.downsample, "WorldVaeTrainConfig::image_size")?;
+        check_pos_usize(self.epochs as usize, "WorldVaeTrainConfig::epochs")?;
+        check_pos_usize(self.batch_size, "WorldVaeTrainConfig::batch_size")?;
+        check_finite_pos_f64(self.lr0, "lr0")?;
+        check_half_open_01_f64(self.lrf, "lrf")?;
+        check_finite_nonneg_f64(self.weight_decay, "weight_decay")?;
+        check_half_open_01_f64(self.wsd_decay_fraction, "wsd_decay_fraction")?;
+        check_finite_nonneg_f32(self.grad_clip, "grad_clip")?;
         if self.use_ema {
             self.ema_power.validate()?;
         }

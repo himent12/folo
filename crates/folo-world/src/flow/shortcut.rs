@@ -4,8 +4,8 @@
 use folo_core::rng::Rng;
 use folo_core::{DType, Device, Tensor, no_grad, with_autocast};
 
-use crate::error::{Result, WorldError};
-use crate::model::WorldModel;
+use crate::error::{Result, WorldError, check_finite_nonneg_f32};
+use crate::model::{WorldModel, match_dtype};
 
 /// Apply Diffusion Forcing independent per-frame zero-mean Gaussian context noise on device with
 /// zero host-GPU syncs.
@@ -24,11 +24,7 @@ pub fn apply_context_noise(
     latent_space: bool,
     rng: &mut Rng,
 ) -> Result<Tensor> {
-    if !noise_std.is_finite() || noise_std < 0.0 {
-        return Err(WorldError::Invalid(format!(
-            "context_noise_std must be finite and >= 0.0, got {noise_std}"
-        )));
-    }
+    check_finite_nonneg_f32(noise_std, "context_noise_std")?;
     if context_len == 0 || latent_channels == 0 {
         return Err(WorldError::Invalid(format!(
             "apply_context_noise requires context_len >= 1 and latent_channels >= 1, got ({context_len}, {latent_channels})"
@@ -55,8 +51,7 @@ pub fn apply_context_noise(
     let device = context.device();
     let _ng = no_grad();
     with_autocast(false, || -> Result<Tensor> {
-        let ctx_f32 =
-            if context.dtype() == DType::F32 { context.clone() } else { context.to_dtype(DType::F32)? };
+        let ctx_f32 = match_dtype(context, DType::F32)?;
         let frame_elems = latent_channels * h * w;
         let frames = b * context_len;
         let ctx_2d = ctx_f32.contiguous()?.reshape([frames, frame_elems])?;
@@ -125,11 +120,7 @@ pub(super) fn compute_shortcut_predictions<W: WorldModel + ?Sized>(
             mem_sc_det.as_ref(),
         )?;
         let (v1_f32, x_mid, t_mid) = with_autocast(false, || -> Result<(Tensor, Tensor, Tensor)> {
-            let v1 = if out1.velocity.dtype() == DType::F32 {
-                out1.velocity
-            } else {
-                out1.velocity.to_dtype(DType::F32)?
-            };
+            let v1 = match_dtype(&out1.velocity, DType::F32)?;
             let x_mid = x_t_sc.add(&v1.mul_scalar(dt)?)?;
             let t_mid = t_sc.add_scalar(dt)?;
             Ok((v1, x_mid, t_mid))
@@ -143,11 +134,7 @@ pub(super) fn compute_shortcut_predictions<W: WorldModel + ?Sized>(
             mem_sc_det.as_ref(),
         )?;
         with_autocast(false, || -> Result<Tensor> {
-            let v2 = if out2.velocity.dtype() == DType::F32 {
-                out2.velocity
-            } else {
-                out2.velocity.to_dtype(DType::F32)?
-            };
+            let v2 = match_dtype(&out2.velocity, DType::F32)?;
             Ok(v1_f32.add(&v2)?.mul_scalar(0.5)?.detach())
         })?
     };

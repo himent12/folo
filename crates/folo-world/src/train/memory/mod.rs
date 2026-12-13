@@ -5,12 +5,13 @@ mod unpack;
 
 use folo_api::WorldLoss;
 use folo_core::rng::Rng;
-use folo_core::{DType, Device, Tensor, with_autocast};
+use folo_core::{Device, Tensor, with_autocast};
 use folo_data::world::SequenceBatch;
 
 use self_forcing::{apply_bptt_self_forcing, select_bptt_sf_lanes};
 use unpack::unpack_batch_step;
 
+use crate::codec::to_device_dtype;
 use crate::config::WorldModelConfig;
 use crate::error::{Result, WorldError};
 use crate::flow::{FlowLossTensors, FlowObjective, apply_context_noise};
@@ -140,47 +141,26 @@ pub(super) fn compute_bptt_microbatch<W: WorldModel + ?Sized>(
         };
 
         with_autocast(false, || -> Result<()> {
-            let vel_d = fl.velocity.detach();
-            sum_vel = Some(match sum_vel.take() {
-                Some(prev) => prev.add(&vel_d)?,
-                None => vel_d,
-            });
+            accum_tensor(&mut sum_vel, fl.velocity.detach())?;
             if let Some(r) = fl.reward {
-                let r_d = r.detach();
-                sum_rew = Some(match sum_rew.take() {
-                    Some(prev) => prev.add(&r_d)?,
-                    None => r_d,
-                });
+                accum_tensor(&mut sum_rew, r.detach())?;
             }
             if let Some(d) = fl.done {
-                let d_d = d.detach();
-                sum_done = Some(match sum_done.take() {
-                    Some(prev) => prev.add(&d_d)?,
-                    None => d_d,
-                });
+                accum_tensor(&mut sum_done, d.detach())?;
             }
-            total_tensor = Some(match total_tensor.take() {
-                Some(prev) => prev.add(&fl.total)?,
-                None => fl.total,
-            });
+            accum_tensor(&mut total_tensor, fl.total)?;
             Ok(())
         })?;
     }
 
     let inv_k = 1.0f32 / (bptt_steps as f32);
+    let scale =
+        |t: Tensor| -> Result<Tensor> { if bptt_steps > 1 { Ok(t.mul_scalar(inv_k)?) } else { Ok(t) } };
     let (avg_tensor, packed) = with_autocast(false, || -> Result<(Tensor, FlowLossTensors)> {
-        let tot = total_tensor.expect("bptt_steps >= 1");
-        let vel = sum_vel.expect("bptt_steps >= 1");
-        let avg_tot = if bptt_steps > 1 { tot.mul_scalar(inv_k)? } else { tot };
-        let avg_vel = if bptt_steps > 1 { vel.mul_scalar(inv_k)? } else { vel };
-        let avg_rew = match sum_rew {
-            Some(r) if bptt_steps > 1 => Some(r.mul_scalar(inv_k)?),
-            other => other,
-        };
-        let avg_done = match sum_done {
-            Some(d) if bptt_steps > 1 => Some(d.mul_scalar(inv_k)?),
-            other => other,
-        };
+        let avg_tot = scale(total_tensor.expect("bptt_steps >= 1"))?;
+        let avg_vel = scale(sum_vel.expect("bptt_steps >= 1"))?;
+        let avg_rew = sum_rew.map(&scale).transpose()?;
+        let avg_done = sum_done.map(&scale).transpose()?;
         let packed = FlowLossTensors {
             total: avg_tot.clone(),
             velocity: avg_vel,
@@ -225,14 +205,16 @@ fn mask_boundary_lanes(
     if !any_reset {
         return Ok(h_cur);
     }
-    let mut mask = Tensor::from_vec(keep, [b, 1, 1, 1])?;
-    if h_cur.dtype() != DType::F32 {
-        mask = mask.to_dtype(h_cur.dtype())?;
-    }
-    if !device.is_cpu() {
-        mask = mask.to_device(device)?;
-    }
+    let mask = to_device_dtype(Tensor::from_vec(keep, [b, 1, 1, 1])?, device, h_cur.dtype())?;
     Ok(h_cur.mul(&mask)?)
+}
+
+fn accum_tensor(slot: &mut Option<Tensor>, val: Tensor) -> Result<()> {
+    *slot = Some(match slot.take() {
+        Some(prev) => prev.add(&val)?,
+        None => val,
+    });
+    Ok(())
 }
 
 #[cfg(test)]

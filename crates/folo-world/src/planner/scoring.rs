@@ -8,13 +8,14 @@
 //! asynchronously via `folo_gpu::download_many_async` and pass the decoded slices to
 //! [`TrajectoryAccumulator::accumulate_values`].
 
-use folo_core::{DType, Device, Tensor};
+use folo_core::{Device, Tensor};
 use folo_data::mix_seed;
 use folo_data::world::Action;
 
 use crate::batched_rollout::{
     BatchedNoiseMode, BatchedRolloutEngine, BatchedRolloutState, BatchedRolloutStep,
 };
+use crate::codec::tensor_to_cpu_f32;
 use crate::error::{Result, WorldError};
 use crate::model::WorldModel;
 
@@ -105,10 +106,9 @@ pub trait BranchScorer {
                 custom_dones.len()
             )));
         }
-        let rewards: Vec<f64> = custom_rewards.into_iter().map(f64::from).collect();
-        let done_probs: Vec<f64> = custom_dones.into_iter().map(f64::from).collect();
-        let alive_probs: Vec<f64> =
-            done_probs.iter().map(|&d| (1.0 - d.clamp(0.0, 1.0)).clamp(0.0, 1.0)).collect();
+        let rewards = slice_f32_to_f64(&custom_rewards);
+        let done_probs = slice_f32_to_f64(&custom_dones);
+        let alive_probs = dones_to_alive_f64(&done_probs);
         Ok(StepScore {
             rewards,
             done_probs,
@@ -126,6 +126,21 @@ where
     fn score_step(&mut self, ctx: &BranchScoreContext<'_>) -> Result<(Vec<f32>, Vec<f32>)> {
         self(ctx)
     }
+}
+
+#[inline]
+pub(crate) fn slice_f32_to_f64(vals: &[f32]) -> Vec<f64> {
+    vals.iter().map(|&v| f64::from(v)).collect()
+}
+
+#[inline]
+pub(crate) fn dones_to_alive_f64(dones: &[f64]) -> Vec<f64> {
+    dones.iter().map(|&d| (1.0 - d.clamp(0.0, 1.0)).clamp(0.0, 1.0)).collect()
+}
+
+#[inline]
+pub(crate) fn narrow_batch(t: &Tensor, batch: usize, active: usize) -> Result<Tensor> {
+    Ok(if active == batch { t.clone() } else { t.narrow(0, 0, active)? })
 }
 
 /// Narrow a finite `f64` scalar to `f32`, returning [`WorldError::Invalid`] if the narrowed value
@@ -212,10 +227,9 @@ impl TrajectoryAccumulator {
                 done_probs.len()
             )));
         }
-        let rew_f64: Vec<f64> = rewards.iter().map(|&r| f64::from(r)).collect();
-        let done_f64: Vec<f64> = done_probs.iter().map(|&d| f64::from(d)).collect();
-        let alive_f64: Vec<f64> =
-            done_f64.iter().map(|&d| (1.0 - d.clamp(0.0, 1.0)).clamp(0.0, 1.0)).collect();
+        let rew_f64 = slice_f32_to_f64(rewards);
+        let done_f64 = slice_f32_to_f64(done_probs);
+        let alive_f64 = dones_to_alive_f64(&done_f64);
         self.accumulate_f64_full(rollout_step, &rew_f64, &done_f64, &alive_f64, None, None)
     }
 
@@ -237,29 +251,25 @@ impl TrajectoryAccumulator {
                 alive_probs.len()
             )));
         }
-        if let Some(tb) = terminal_bonus_survival_weighted
-            && tb.len() != n
-        {
-            return Err(WorldError::Invalid(format!(
-                "TrajectoryAccumulator: expected {n} survival-weighted terminal_bonus entries, got {}",
-                tb.len()
-            )));
-        }
-        if let Some(tb) = terminal_bonus_unweighted
-            && tb.len() != n
-        {
-            return Err(WorldError::Invalid(format!(
-                "TrajectoryAccumulator: expected {n} unweighted terminal_bonus entries, got {}",
-                tb.len()
-            )));
+        let bonuses = [
+            (terminal_bonus_survival_weighted, true, "survival-weighted"),
+            (terminal_bonus_unweighted, false, "unweighted"),
+        ];
+        for &(tb, _, kind) in &bonuses {
+            if let Some(tb) = tb
+                && tb.len() != n
+            {
+                return Err(WorldError::Invalid(format!(
+                    "TrajectoryAccumulator: expected {n} {kind} terminal_bonus entries, got {}",
+                    tb.len()
+                )));
+            }
         }
         let gamma_t = self.discount.powf(rollout_step as f64);
         let mut next_returns = Vec::with_capacity(n);
         let mut next_survivals = Vec::with_capacity(n);
         for b in 0..n {
-            let r = rewards[b];
-            let d_raw = done_probs[b];
-            let a_raw = alive_probs[b];
+            let (r, d_raw, a_raw) = (rewards[b], done_probs[b], alive_probs[b]);
             if !r.is_finite() || !d_raw.is_finite() || !a_raw.is_finite() {
                 return Err(WorldError::Invalid(format!(
                     "TrajectoryAccumulator: branch {b} step {rollout_step} produced non-finite reward ({r}) or done_prob ({d_raw})"
@@ -275,23 +285,16 @@ impl TrajectoryAccumulator {
                 r - self.terminal_penalty * d
             };
             let mut term_val = 0.0f64;
-            if let Some(tb) = terminal_bonus_survival_weighted {
-                let bonus = tb[b];
-                if !bonus.is_finite() {
-                    return Err(WorldError::Invalid(format!(
-                        "TrajectoryAccumulator: branch {b} step {rollout_step} produced non-finite survival-weighted terminal bonus ({bonus})"
-                    )));
+            for &(tb, surv_weighted, kind) in &bonuses {
+                if let Some(tb) = tb {
+                    let bonus = tb[b];
+                    if !bonus.is_finite() {
+                        return Err(WorldError::Invalid(format!(
+                            "TrajectoryAccumulator: branch {b} step {rollout_step} produced non-finite {kind} terminal bonus ({bonus})"
+                        )));
+                    }
+                    term_val += if surv_weighted { next_surv * bonus } else { bonus };
                 }
-                term_val += next_surv * bonus;
-            }
-            if let Some(tb) = terminal_bonus_unweighted {
-                let bonus = tb[b];
-                if !bonus.is_finite() {
-                    return Err(WorldError::Invalid(format!(
-                        "TrajectoryAccumulator: branch {b} step {rollout_step} produced non-finite unweighted terminal bonus ({bonus})"
-                    )));
-                }
-                term_val += bonus;
             }
             let next_ret = self.returns[b] + gamma_t * step_val + gamma_t * term_val;
             if !next_ret.is_finite() {
@@ -386,7 +389,7 @@ impl TrajectoryAccumulator {
                 scored.terminal_bonus_unweighted.as_deref(),
             )
         } else {
-            let rew_f64: Vec<f64> = scores.rewards.iter().map(|&r| f64::from(r)).collect();
+            let rew_f64 = slice_f32_to_f64(&scores.rewards);
             self.accumulate_f64_full(
                 rollout_step,
                 &rew_f64,
@@ -475,25 +478,18 @@ pub(crate) fn extract_step_scores(
                     t.dims()
                 )));
             }
-            Some(if active_branches == b { t.clone() } else { t.narrow(0, 0, active_branches)? })
+            Some(narrow_batch(t, b, active_branches)?)
         }
         None => None,
     };
     let reward_step = BatchedRolloutStep {
         frames: None,
-        raw_latents: if active_branches == b {
-            step.raw_latents.clone()
-        } else {
-            step.raw_latents.narrow(0, 0, active_branches)?
-        },
+        raw_latents: narrow_batch(&step.raw_latents, b, active_branches)?,
         reward_tensor: reward_view,
         done_logits: None,
         step: step.step,
     };
-    let rewards = match reward_step.rewards()? {
-        Some(v) => v,
-        None => vec![0.0; active_branches],
-    };
+    let rewards = reward_step.rewards()?.unwrap_or_else(|| vec![0.0; active_branches]);
 
     // Decode both `P(terminated)` and `P(running)` directly in `f64` from active-lane logits.
     let (done_probs_f64, alive_probs_f64) = match &step.done_logits {
@@ -504,9 +500,7 @@ pub(crate) fn extract_step_scores(
                     t.dims()
                 )));
             }
-            let active_logits =
-                if active_branches == b { t.clone() } else { t.narrow(0, 0, active_branches)? };
-            let vals = active_logits.to_dtype(DType::F32)?.to_vec::<f32>()?;
+            let vals = tensor_to_cpu_f32(&narrow_batch(t, b, active_branches)?)?;
             let mut dones = Vec::with_capacity(active_branches);
             let mut alives = Vec::with_capacity(active_branches);
             for (branch, &[l0, l1]) in vals.as_chunks::<2>().0.iter().enumerate() {

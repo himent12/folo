@@ -11,7 +11,7 @@ use folo_nn::{
 
 use super::match_dtype;
 use crate::config::WorldActionConfig;
-use crate::error::{Result, WorldError};
+use crate::error::{Result, WorldError, check_pos_usize};
 
 /// Scale factor mapping unit flow/noise scalars `[0, 1]` to `[0, 1000]` before sinusoidal encoding.
 const TIME_SCALE: f32 = 1000.0;
@@ -89,9 +89,7 @@ impl ActionEncoder {
         rng: &mut Rng,
     ) -> Result<Self> {
         cfg.validate()?;
-        if context_len == 0 {
-            return Err(WorldError::Invalid("ActionEncoder: context_len must be >= 1".into()));
-        }
+        check_pos_usize(context_len, "ActionEncoder: context_len")?;
         if format_spec == crate::io::WORLD_FORMAT_SPEC_V1 {
             return Ok(match *cfg {
                 WorldActionConfig::Discrete { num_actions } => {
@@ -135,12 +133,7 @@ impl ActionEncoder {
     pub fn forward(&self, action: &Tensor, batch: usize) -> Result<Tensor> {
         match self {
             Self::DiscreteV1 { emb, num_actions, context_len } => {
-                if !matches!(action.dtype(), DType::U32 | DType::I64) {
-                    return Err(WorldError::Invalid(format!(
-                        "discrete action must have dtype U32 or I64, got {}",
-                        action.dtype()
-                    )));
-                }
+                check_discrete_dtype(action)?;
                 let ids = match action.dims() {
                     [b] if *b == batch => action.clone(),
                     [b, 1] if *b == batch => action.reshape([batch])?,
@@ -156,16 +149,12 @@ impl ActionEncoder {
                 Ok(emb.forward(&ids)?)
             }
             Self::Discrete { emb, proj, num_actions, context_len, slot_dim } => {
-                if !matches!(action.dtype(), DType::U32 | DType::I64) {
-                    return Err(WorldError::Invalid(format!(
-                        "discrete action must have dtype U32 or I64, got {}",
-                        action.dtype()
-                    )));
-                }
+                check_discrete_dtype(action)?;
                 let seq = match action.dims() {
                     [b, l] if *b == batch && *l == *context_len => action.clone(),
-                    [b] if *b == batch => {
-                        let cur = action.reshape([batch, 1])?;
+                    [b] | [b, 1] if *b == batch => {
+                        let cur =
+                            if action.rank() == 1 { action.reshape([batch, 1])? } else { action.clone() };
                         if *context_len == 1 {
                             cur
                         } else {
@@ -178,52 +167,38 @@ impl ActionEncoder {
                             Tensor::cat(&[pad, cur], 1)?
                         }
                     }
-                    [b, 1] if *b == batch => {
-                        if *context_len == 1 {
-                            action.clone()
-                        } else {
-                            let pad = Tensor::full_with(
-                                [batch, context_len - 1],
-                                *num_actions as f64,
-                                action.dtype(),
-                                action.device(),
-                            )?;
-                            Tensor::cat(&[pad, action.clone()], 1)?
-                        }
-                    }
                     dims => {
                         return Err(WorldError::Invalid(format!(
                             "discrete action must have shape [{batch}, {context_len}], [{batch}], or [{batch}, 1], got {dims:?} (num_actions={num_actions})"
                         )));
                     }
                 };
-                let flat_ids = seq.reshape([batch * context_len])?;
-                let embedded = emb.forward(&flat_ids)?.reshape([batch, context_len * slot_dim])?;
+                let embedded = emb
+                    .forward(&seq.reshape([batch * context_len])?)?
+                    .reshape([batch, context_len * slot_dim])?;
                 Ok(proj.forward(&embedded)?)
             }
             Self::Continuous { fc1, fc2, dim, context_len, slot_dim } => {
                 let dt = fc1.weight.dtype();
                 let a = match_dtype(action, dt)?;
                 let seq_with_flag = match a.dims() {
-                    [b, l, d] if *b == batch && *l == *context_len && *d == *dim => {
-                        let flag = Tensor::full_with([batch, *context_len, 1], 1.0, dt, a.device())?;
-                        Tensor::cat(&[a, flag], 2)?
+                    [b, l, d] if *b == batch && *l == *context_len && (*d == *dim || *d == *dim + 1) => {
+                        let needs_flag = *d == *dim;
+                        append_cond_flag(a, needs_flag, 2, [batch, *context_len, 1], dt)?
                     }
-                    [b, l, d] if *b == batch && *l == *context_len && *d == *dim + 1 => a,
                     [b, d] if *b == batch && (*d == *dim || *d == *dim + 1) => {
-                        let cur = if *d == *dim {
-                            let flag = Tensor::full_with([batch, 1], 1.0, dt, a.device())?;
-                            Tensor::cat(&[a, flag], 1)?
-                        } else {
-                            a
-                        };
-                        let cur_3d = cur.reshape([batch, 1, dim + 1])?;
+                        let needs_flag = *d == *dim;
+                        let cur = append_cond_flag(a, needs_flag, 1, [batch, 1], dt)?.reshape([
+                            batch,
+                            1,
+                            dim + 1,
+                        ])?;
                         if *context_len == 1 {
-                            cur_3d
+                            cur
                         } else {
                             let pad =
-                                Tensor::zeros_with([batch, context_len - 1, dim + 1], dt, cur_3d.device())?;
-                            Tensor::cat(&[pad, cur_3d], 1)?
+                                Tensor::zeros_with([batch, context_len - 1, dim + 1], dt, cur.device())?;
+                            Tensor::cat(&[pad, cur], 1)?
                         }
                     }
                     dims => {
@@ -242,19 +217,13 @@ impl ActionEncoder {
                 let dt = fc1.weight.dtype();
                 let a = match_dtype(action, dt)?;
                 let with_flag = match a.dims() {
-                    [b, d] if *b == batch && *d == *dim => {
-                        let flag = Tensor::full_with([batch, 1], 1.0, dt, a.device())?;
-                        Tensor::cat(&[a, flag], 1)?
+                    [b, d] if *b == batch && (*d == *dim || *d == *dim + 1) => {
+                        let needs_flag = *d == *dim;
+                        append_cond_flag(a, needs_flag, 1, [batch, 1], dt)?
                     }
-                    [b, d] if *b == batch && *d == *dim + 1 => a,
                     [b, l, d] if *b == batch && *l == *context_len && (*d == *dim || *d == *dim + 1) => {
                         let last = a.narrow(1, context_len - 1, 1)?.reshape([batch, *d])?;
-                        if *d == *dim {
-                            let flag = Tensor::full_with([batch, 1], 1.0, dt, last.device())?;
-                            Tensor::cat(&[last, flag], 1)?
-                        } else {
-                            last
-                        }
+                        append_cond_flag(last, *d == *dim, 1, [batch, 1], dt)?
                     }
                     dims => {
                         return Err(WorldError::Invalid(format!(
@@ -347,16 +316,8 @@ impl CondEmbed {
 
     /// Encode `(t, tau, action)` into a `[B, cond_dim]` conditioning vector.
     pub fn forward(&self, t: &Tensor, tau: &Tensor, action: &Tensor, batch: usize) -> Result<Tensor> {
-        let t_scaled = t.mul_scalar(TIME_SCALE)?;
-        let te = self.time_emb.forward(&t_scaled)?;
-        let te = match_dtype(&te, self.time_fc1.weight.dtype())?;
-        let ht = self.time_fc2.forward(&self.time_fc1.forward(&te)?.gelu()?)?;
-
-        let tau_scaled = tau.mul_scalar(TIME_SCALE)?;
-        let ue = self.tau_emb.forward(&tau_scaled)?;
-        let ue = match_dtype(&ue, self.tau_fc1.weight.dtype())?;
-        let hu = self.tau_fc2.forward(&self.tau_fc1.forward(&ue)?.gelu()?)?;
-
+        let ht = encode_scalar_cond(t, &self.time_emb, &self.time_fc1, &self.time_fc2)?;
+        let hu = encode_scalar_cond(tau, &self.tau_emb, &self.tau_fc1, &self.tau_fc2)?;
         let ha = self.action.forward(action, batch)?;
         let target_dt = ht.dtype();
         let sum = ht.add(&match_dtype(&hu, target_dt)?)?.add(&match_dtype(&ha, target_dt)?)?;
@@ -558,7 +519,7 @@ impl RewardDoneHead {
         let joined = match self.mode {
             RewardDoneMode::MidMeanV1 => Tensor::cat(&[mid_mean, cond_c], 1)?,
             RewardDoneMode::MidMeanMaxV2 => {
-                let mid_max = spatial_max_safe(mid_feat, target_dt)?;
+                let mid_max = max_reduce_safe(mid_feat, [2, 3], target_dt)?;
                 Tensor::cat(&[mid_mean, mid_max, cond_c], 1)?
             }
             RewardDoneMode::MultiScaleV3 => {
@@ -567,9 +528,9 @@ impl RewardDoneHead {
                         "RewardDoneHead (spec 3): full-resolution decoder feature map is required".into(),
                     )
                 })?;
-                let mid_max = spatial_max_safe(mid_feat, target_dt)?;
+                let mid_max = max_reduce_safe(mid_feat, [2, 3], target_dt)?;
                 let out_mean = match_dtype(&out.mean([2, 3], false)?, target_dt)?;
-                let out_max = spatial_max_safe(out, target_dt)?;
+                let out_max = max_reduce_safe(out, [2, 3], target_dt)?;
                 Tensor::cat(&[mid_mean, mid_max, out_mean, out_max, cond_c], 1)?
             }
         };
@@ -580,14 +541,52 @@ impl RewardDoneHead {
     }
 }
 
-/// Global spatial max pooling over `[H, W]`, promoting F16 training activations to F32 so large
-/// tied-maximum regions (e.g. `256×256` constant channels = 65,536 ties > F16 max 65,504) never
-/// overflow the tie-count denominator in `max` backward under AMP.
-fn spatial_max_safe(x: &Tensor, target_dt: DType) -> Result<Tensor> {
+fn check_discrete_dtype(action: &Tensor) -> Result<()> {
+    if !matches!(action.dtype(), DType::U32 | DType::I64) {
+        return Err(WorldError::Invalid(format!(
+            "discrete action must have dtype U32 or I64, got {}",
+            action.dtype()
+        )));
+    }
+    Ok(())
+}
+
+fn append_cond_flag<const N: usize>(
+    a: Tensor,
+    needs_flag: bool,
+    axis: usize,
+    flag_shape: [usize; N],
+    dt: DType,
+) -> Result<Tensor> {
+    if !needs_flag {
+        return Ok(a);
+    }
+    let flag = Tensor::full_with(flag_shape, 1.0, dt, a.device())?;
+    Ok(Tensor::cat(&[a, flag], axis)?)
+}
+
+fn encode_scalar_cond(
+    x: &Tensor,
+    emb: &SinusoidalTimeEmbedding,
+    fc1: &Linear,
+    fc2: &Linear,
+) -> Result<Tensor> {
+    let e = emb.forward(&x.mul_scalar(TIME_SCALE)?)?;
+    let e = match_dtype(&e, fc1.weight.dtype())?;
+    Ok(fc2.forward(&fc1.forward(&e)?.gelu()?)?)
+}
+
+/// Max-reduction over `axes`, promoting F16 training activations to F32 so tied maxima across large
+/// spatial/token regions never overflow the tie-count denominator in `max` backward under AMP.
+pub(crate) fn max_reduce_safe<const N: usize>(
+    x: &Tensor,
+    axes: [usize; N],
+    target_dt: DType,
+) -> Result<Tensor> {
     let raw = if x.dtype() == DType::F16 && x.requires_grad() {
-        x.to_dtype(DType::F32)?.max([2, 3], false)?
+        x.to_dtype(DType::F32)?.max(axes, false)?
     } else {
-        x.max([2, 3], false)?
+        x.max(axes, false)?
     };
     match_dtype(&raw, target_dt)
 }

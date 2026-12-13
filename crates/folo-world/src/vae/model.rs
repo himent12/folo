@@ -5,8 +5,8 @@ use folo_core::rng::Rng;
 use folo_core::{DType, Device, NormAct, Tensor};
 use folo_nn::{Conv2d, Conv2dConfig, Forward, GroupNorm, Module, Upsample};
 
-use super::config::{VaeUpsample, WorldVaeConfig};
-use crate::codec::SpatialCodec;
+use super::config::{VaeUpsample, WorldVaeConfig, validate_latent_scale};
+use crate::codec::{SpatialCodec, copy_module_weights, move_module_to};
 use crate::error::{Result, WorldError};
 use crate::model::match_dtype;
 
@@ -188,11 +188,7 @@ impl WorldVae {
 
     /// Update the runtime latent normalization scale factor (`> 0.0`, invertible).
     pub fn set_latent_scale(&mut self, latent_scale: f32) -> Result<()> {
-        if !latent_scale.is_finite() || latent_scale <= 0.0 || !(1.0f32 / latent_scale).is_finite() {
-            return Err(WorldError::Invalid(format!(
-                "WorldVae::set_latent_scale: scale must be finite, > 0.0, and invertible, got {latent_scale}"
-            )));
-        }
+        validate_latent_scale(latent_scale, "WorldVae::set_latent_scale")?;
         self.config.latent_scale = latent_scale;
         Ok(())
     }
@@ -210,24 +206,14 @@ impl WorldVae {
     /// Create an independent [`WorldVae`] with the same config, device, and dtype (useful for EMA).
     pub fn clone_structure(&self, seed: u64) -> Result<Self> {
         let mut copy = Self::new(self.config.clone(), &mut Rng::seed(seed))?;
-        let dev = self.device();
-        let dt = self.weight_dtype();
-        if dt != DType::F32 {
-            copy.to_dtype(dt)?;
-        }
-        if !dev.is_cpu() {
-            copy.to_device(dev)?;
-        }
+        move_module_to(&mut copy, self.weight_dtype(), self.device())?;
         Ok(copy)
     }
 
     /// Create an independent [`WorldVae`] with identical weights, config, device, and dtype.
     pub fn clone_weights(&self) -> Result<Self> {
         let copy = self.clone_structure(0)?;
-        let _g = folo_core::no_grad();
-        for (dst, src) in copy.named_tensors().iter().zip(self.named_tensors()) {
-            dst.tensor.copy_from(&src.tensor)?;
-        }
+        copy_module_weights(&copy, self)?;
         Ok(copy)
     }
 

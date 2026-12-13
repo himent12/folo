@@ -15,10 +15,8 @@ struct WindowSpec {
     c_last: usize,
 }
 
-/// Deterministic sequence batch loader slicing windows directly out of a [`LatentEpisodeCache`].
-pub(crate) struct LatentSequenceLoader {
-    cache: Arc<LatentEpisodeCache>,
-    all_windows: Vec<WindowSpec>,
+#[derive(Clone)]
+struct LoaderParams {
     batch_size: usize,
     context_len: usize,
     rollout_len: usize,
@@ -26,6 +24,13 @@ pub(crate) struct LatentSequenceLoader {
     augment: SequenceAugmentConfig,
     continuous: bool,
     action_dim: usize,
+}
+
+/// Deterministic sequence batch loader slicing windows directly out of a [`LatentEpisodeCache`].
+pub(crate) struct LatentSequenceLoader {
+    cache: Arc<LatentEpisodeCache>,
+    all_windows: Vec<WindowSpec>,
+    params: LoaderParams,
 }
 
 impl LatentSequenceLoader {
@@ -99,13 +104,15 @@ impl LatentSequenceLoader {
         Ok(Self {
             cache,
             all_windows,
-            batch_size,
-            context_len,
-            rollout_len,
-            seed,
-            augment,
-            continuous,
-            action_dim,
+            params: LoaderParams {
+                batch_size,
+                context_len,
+                rollout_len,
+                seed,
+                augment,
+                continuous,
+                action_dim,
+            },
         })
     }
 
@@ -114,23 +121,17 @@ impl LatentSequenceLoader {
     }
 
     pub(crate) fn batches_per_epoch(&self) -> usize {
-        self.all_windows.len().div_ceil(self.batch_size)
+        self.all_windows.len().div_ceil(self.params.batch_size)
     }
 
     pub(crate) fn epoch(&self, epoch: u32) -> LatentEpochIter {
         let mut specs = self.all_windows.clone();
-        folo_data::Rng::derive(&[self.seed, epoch as u64, u64::MAX]).shuffle(&mut specs);
+        folo_data::Rng::derive(&[self.params.seed, epoch as u64, u64::MAX]).shuffle(&mut specs);
         LatentEpochIter {
             cache: Arc::clone(&self.cache),
             specs,
-            batch_size: self.batch_size,
-            context_len: self.context_len,
-            rollout_len: self.rollout_len,
-            seed: self.seed,
+            params: self.params.clone(),
             epoch,
-            augment: self.augment.clone(),
-            continuous: self.continuous,
-            action_dim: self.action_dim,
             cursor: 0,
         }
     }
@@ -140,14 +141,8 @@ impl LatentSequenceLoader {
 pub(crate) struct LatentEpochIter {
     cache: Arc<LatentEpisodeCache>,
     specs: Vec<WindowSpec>,
-    batch_size: usize,
-    context_len: usize,
-    rollout_len: usize,
-    seed: u64,
+    params: LoaderParams,
     epoch: u32,
-    augment: SequenceAugmentConfig,
-    continuous: bool,
-    action_dim: usize,
     cursor: usize,
 }
 
@@ -159,7 +154,7 @@ impl Iterator for LatentEpochIter {
             return None;
         }
         let start = self.cursor;
-        let end = (start + self.batch_size).min(self.specs.len());
+        let end = (start + self.params.batch_size).min(self.specs.len());
         self.cursor = end;
         Some(self.build_batch(start, &self.specs[start..end]))
     }
@@ -167,19 +162,20 @@ impl Iterator for LatentEpochIter {
 
 impl LatentEpochIter {
     fn build_batch(&self, batch_start: usize, specs: &[WindowSpec]) -> Result<SequenceBatch> {
+        let p = &self.params;
         let b = specs.len();
-        let t_len = self.context_len + self.rollout_len;
+        let t_len = p.context_len + p.rollout_len;
         let steps = t_len - 1;
         let c_z = self.cache.latent_channels;
         let [hz, wz] = self.cache.latent_hw;
         let frame_elems = self.cache.frame_elems();
-        let ctx_off = self.context_len - 1;
-        let flip_map = self.augment.flip_action_map.as_ref();
+        let ctx_off = p.context_len - 1;
+        let flip_map = p.augment.flip_action_map.as_ref();
 
         let mut frames = Vec::with_capacity(b * t_len * frame_elems);
-        let mut actions_discrete = if self.continuous { Vec::new() } else { vec![0u32; b * steps] };
+        let mut actions_discrete = if p.continuous { Vec::new() } else { vec![0u32; b * steps] };
         let mut actions_continuous =
-            if self.continuous { vec![0.0f32; b * steps * self.action_dim] } else { Vec::new() };
+            if p.continuous { vec![0.0f32; b * steps * p.action_dim] } else { Vec::new() };
         let mut rewards = vec![0.0f32; b * steps];
         let mut dones = vec![0u8; b * steps];
         let mut frame_mask = vec![0u8; b * t_len];
@@ -189,12 +185,8 @@ impl LatentEpochIter {
 
         for (bi, &spec) in specs.iter().enumerate() {
             let pos = batch_start + bi;
-            let flip_lr = if self.augment.flip_lr > 0.0 {
-                let mut rng = folo_data::Rng::derive(&[self.seed, self.epoch as u64, pos as u64]);
-                rng.chance(self.augment.flip_lr)
-            } else {
-                false
-            };
+            let flip_lr = p.augment.flip_lr > 0.0
+                && folo_data::Rng::derive(&[p.seed, self.epoch as u64, pos as u64]).chance(p.augment.flip_lr);
 
             let ep = &self.cache.episodes[spec.ep];
             let src_latents: &[f32] = if flip_lr {
@@ -232,8 +224,7 @@ impl LatentEpochIter {
 
             // Copy pre-encoded latents with StartPadding::RepeatFirst semantics.
             for &maybe_idx in &slot_indices {
-                let fi = maybe_idx.unwrap_or(0);
-                let off = fi * frame_elems;
+                let off = maybe_idx.unwrap_or(0) * frame_elems;
                 frames.extend_from_slice(&src_latents[off..off + frame_elems]);
             }
 
@@ -242,13 +233,11 @@ impl LatentEpochIter {
                 if let (Some(f_src), Some(_)) = (slot_indices[k], slot_indices[k + 1]) {
                     let out_idx = step_base + k;
                     step_mask[out_idx] = 1;
-                    if self.continuous {
-                        let a_src = f_src * self.action_dim;
-                        let a_dst = out_idx * self.action_dim;
-                        let dst = &mut actions_continuous[a_dst..a_dst + self.action_dim];
-                        dst.copy_from_slice(
-                            &ep.transitions.actions_continuous[a_src..a_src + self.action_dim],
-                        );
+                    if p.continuous {
+                        let a_src = f_src * p.action_dim;
+                        let a_dst = out_idx * p.action_dim;
+                        let dst = &mut actions_continuous[a_dst..a_dst + p.action_dim];
+                        dst.copy_from_slice(&ep.transitions.actions_continuous[a_src..a_src + p.action_dim]);
                         if flip_lr && let Some(FlipActionMap::ContinuousNegate { dims }) = flip_map {
                             for &d in dims {
                                 if let Some(v) = dst.get_mut(d) {
@@ -258,15 +247,11 @@ impl LatentEpochIter {
                         }
                     } else {
                         let raw_a = ep.transitions.actions_discrete[f_src];
-                        actions_discrete[out_idx] = if flip_lr {
-                            match flip_map {
-                                Some(FlipActionMap::Discrete { perm }) => {
-                                    perm.get(raw_a as usize).copied().unwrap_or(raw_a)
-                                }
-                                _ => raw_a,
+                        actions_discrete[out_idx] = match (flip_lr, flip_map) {
+                            (true, Some(FlipActionMap::Discrete { perm })) => {
+                                perm.get(raw_a as usize).copied().unwrap_or(raw_a)
                             }
-                        } else {
-                            raw_a
+                            _ => raw_a,
                         };
                     }
                     if let Some(ref r) = ep.transitions.rewards {
@@ -295,7 +280,7 @@ impl LatentEpochIter {
             shape: [b, t_len, c_z, hz, wz],
             actions_discrete,
             actions_continuous,
-            action_dim: self.action_dim,
+            action_dim: p.action_dim,
             rewards,
             dones,
             frame_mask,

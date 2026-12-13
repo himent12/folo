@@ -70,13 +70,7 @@ impl WorldTrainer {
             ));
         }
         let train_space = train_ds.action_space().clone();
-        if let Some(ref saved_space) = ckpt_meta.action_space
-            && saved_space != &train_space
-        {
-            return Err(WorldError::Invalid(format!(
-                "cannot resume: dataset action space {train_space:?} does not match checkpoint action space {saved_space:?}"
-            )));
-        }
+        check_saved_action_space(ckpt_meta.action_space.as_ref(), &train_space)?;
         let mut trainer = Self::new_latent_with_spec(cfg, ckpt_meta.spec, vae, train_ds, val_ds)?;
         trainer.restore_from_checkpoint(&ckpt_path, &train_space)?;
         Ok(trainer)
@@ -87,10 +81,7 @@ impl WorldTrainer {
         ckpt_path: impl AsRef<Path>,
         train_space: &ActionSpace,
     ) -> Result<()> {
-        let ema_ref: Option<&mut dyn EmaState> = match self.ema.as_mut() {
-            Some(e) => Some(e),
-            None => None,
-        };
+        let ema_ref = self.ema.as_mut().map(|e| e as &mut dyn EmaState);
         let resumed = resume_world_checkpoint(&ckpt_path, &self.model, self.optimizer.as_mut(), ema_ref)?;
 
         let saved_cfg: WorldTrainConfig = serde_json::from_value(resumed.resumed.train_config.clone())
@@ -100,23 +91,15 @@ impl WorldTrainer {
         if let Some(ref vae) = self.vae
             && let Some(saved_fp) =
                 resumed.resumed.train_config.get("vae_fingerprint").and_then(|v| v.as_u64())
+            && saved_fp != vae_fingerprint(vae)?
         {
-            let cur_fp = vae_fingerprint(vae)?;
-            if saved_fp != cur_fp {
-                return Err(WorldError::Invalid(
-                    "cannot resume: WorldVae config (including latent_scale) or weights do not match checkpoint"
-                        .into(),
-                ));
-            }
+            return Err(WorldError::Invalid(
+                "cannot resume: WorldVae config (including latent_scale) or weights do not match checkpoint"
+                    .into(),
+            ));
         }
 
-        if let Some(ref saved_space) = resumed.meta.action_space
-            && saved_space != train_space
-        {
-            return Err(WorldError::Invalid(format!(
-                "cannot resume: dataset action space {train_space:?} does not match checkpoint action space {saved_space:?}"
-            )));
-        }
+        check_saved_action_space(resumed.meta.action_space.as_ref(), train_space)?;
 
         let want_sched = self.schedule.contract();
         let got_sched = resumed.resumed.schedule.contract();
@@ -211,10 +194,7 @@ impl WorldTrainer {
                 obj.insert("vae_fingerprint".into(), serde_json::Value::from(fp));
             }
         }
-        let ema_ref: Option<&dyn EmaState> = match self.ema.as_ref() {
-            Some(e) => Some(e),
-            None => None,
-        };
+        let ema_ref = self.ema.as_ref().map(|e| e as &dyn EmaState);
         let parts = WorldCheckpointParts {
             model: &self.model,
             meta: &self.meta,
@@ -237,4 +217,15 @@ impl WorldTrainer {
         let m = if use_ema { self.ema_model().unwrap_or(&self.model) } else { &self.model };
         save_world_weights(path, m, &self.meta, None)
     }
+}
+
+fn check_saved_action_space(saved: Option<&ActionSpace>, train_space: &ActionSpace) -> Result<()> {
+    if let Some(saved_space) = saved
+        && saved_space != train_space
+    {
+        return Err(WorldError::Invalid(format!(
+            "cannot resume: dataset action space {train_space:?} does not match checkpoint action space {saved_space:?}"
+        )));
+    }
+    Ok(())
 }

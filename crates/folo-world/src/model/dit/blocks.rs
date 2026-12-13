@@ -2,12 +2,13 @@
 //! AdaLN-Zero + 2-D RoPE Transformer block ([`DiTBlock`]), and token-pooled auxiliary symlog reward
 //! & terminal (`done`) head ([`DiTRewardDoneHead`]).
 
+use folo_core::Tensor;
 use folo_core::rng::Rng;
-use folo_core::{DType, Tensor};
 use folo_nn::{
     AdaLNZero, Forward, LayerNorm, Linear, Module, MultiHeadAttention, MultiHeadAttentionConfig, RoPE2d,
 };
 
+use super::super::blocks::max_reduce_safe;
 use super::super::match_dtype;
 use crate::error::{Result, WorldError};
 
@@ -123,15 +124,7 @@ impl DiTBlock {
         grid_h: usize,
         grid_w: usize,
     ) -> Result<Tensor> {
-        let (bx, _, _) = x.dims3().map_err(|_| {
-            WorldError::Invalid(format!("DiTBlock: expected [B, N, D] tokens, got {:?}", x.dims()))
-        })?;
-        let (bc, _) = cond.dims2().map_err(|_| {
-            WorldError::Invalid(format!("DiTBlock: expected [B, cond_dim] cond, got {:?}", cond.dims()))
-        })?;
-        if bx != bc {
-            return Err(WorldError::Invalid(format!("DiTBlock: batch mismatch (tokens {bx}, cond {bc})")));
-        }
+        validate_tokens_cond(x, cond, "DiTBlock")?;
         let m = self.adaln.forward(cond)?;
 
         let h_msa = self.norm1.forward_adaln(x, Some(&m.scale_msa), Some(&m.shift_msa))?;
@@ -195,26 +188,10 @@ impl DiTRewardDoneHead {
 
     /// Predict `(reward_symlog [B, 1], done_logits [B, 2])` from `tokens [B, N, D]` and `cond [B, cond_dim]`.
     pub fn forward(&self, tokens: &Tensor, cond: &Tensor) -> Result<(Tensor, Tensor)> {
-        let (bt, _, _) = tokens.dims3().map_err(|_| {
-            WorldError::Invalid(format!(
-                "DiTRewardDoneHead: expected [B, N, D] tokens, got {:?}",
-                tokens.dims()
-            ))
-        })?;
-        let (bc, _) = cond.dims2().map_err(|_| {
-            WorldError::Invalid(format!(
-                "DiTRewardDoneHead: expected [B, cond_dim] cond, got {:?}",
-                cond.dims()
-            ))
-        })?;
-        if bt != bc {
-            return Err(WorldError::Invalid(format!(
-                "DiTRewardDoneHead: batch mismatch (tokens {bt}, cond {bc})"
-            )));
-        }
+        validate_tokens_cond(tokens, cond, "DiTRewardDoneHead")?;
         let tok_mean = tokens.mean([1], false)?;
         let target_dt = tok_mean.dtype();
-        let tok_max = token_max_safe(tokens, target_dt)?;
+        let tok_max = max_reduce_safe(tokens, [1], target_dt)?;
         let cond_c = match_dtype(cond, target_dt)?;
         let joined = Tensor::cat(&[tok_mean, tok_max, cond_c], 1)?;
         let h = self.fc1.forward(&joined)?.gelu()?;
@@ -224,15 +201,17 @@ impl DiTRewardDoneHead {
     }
 }
 
-/// Token-dimension max pooling over `[N]`, promoting F16 training activations to F32 so tied maxima
-/// across large token grids never overflow the tie-count denominator in `max` backward under AMP.
-fn token_max_safe(tokens: &Tensor, target_dt: DType) -> Result<Tensor> {
-    let raw = if tokens.dtype() == DType::F16 && tokens.requires_grad() {
-        tokens.to_dtype(DType::F32)?.max([1], false)?
-    } else {
-        tokens.max([1], false)?
-    };
-    match_dtype(&raw, target_dt)
+fn validate_tokens_cond(tokens: &Tensor, cond: &Tensor, op: &str) -> Result<()> {
+    let (bt, _, _) = tokens.dims3().map_err(|_| {
+        WorldError::Invalid(format!("{op}: expected [B, N, D] tokens, got {:?}", tokens.dims()))
+    })?;
+    let (bc, _) = cond.dims2().map_err(|_| {
+        WorldError::Invalid(format!("{op}: expected [B, cond_dim] cond, got {:?}", cond.dims()))
+    })?;
+    if bt != bc {
+        return Err(WorldError::Invalid(format!("{op}: batch mismatch (tokens {bt}, cond {bc})")));
+    }
+    Ok(())
 }
 
 impl Module for DiTRewardDoneHead {

@@ -7,7 +7,7 @@ use std::str::FromStr;
 use serde::{Deserialize, Serialize};
 
 use crate::config::{WorldActionConfig, WorldModelConfig, WorldScale};
-use crate::error::{Result, WorldError};
+use crate::error::{Result, WorldError, check_divisible_hw, check_half_open_f32, check_range_usize};
 
 /// Default SwiGLU FFN expansion ratio (`8 / 3 ≈ 2.6667`, rounded to a multiple of 8), matching a
 /// standard `4×` 2-matrix MLP's parameter budget across SwiGLU's three projections.
@@ -92,14 +92,18 @@ pub enum DiTScale {
 }
 
 impl DiTScale {
+    const fn spec_tuple(self) -> (&'static str, WorldScale, usize, usize, usize) {
+        match self {
+            Self::TinyTest => ("folo-dit-tiny", WorldScale::TinyTest, 128, 2, 4),
+            Self::Nano => ("folo-dit-n", WorldScale::Nano, 256, 6, 4),
+            Self::Small => ("folo-dit-s", WorldScale::Small, 384, 8, 6),
+            Self::Medium => ("folo-dit-m", WorldScale::Medium, 512, 12, 8),
+        }
+    }
+
     /// Canonical architecture identifier.
     pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::TinyTest => "folo-dit-tiny",
-            Self::Nano => "folo-dit-n",
-            Self::Small => "folo-dit-s",
-            Self::Medium => "folo-dit-m",
-        }
+        self.spec_tuple().0
     }
 
     /// Parse a scale name (`"tiny"`, `"folo-dit-tiny"`, `"n"`, `"folo-dit-n"`, etc.).
@@ -117,42 +121,22 @@ impl DiTScale {
 
     /// Corresponding [`WorldScale`] stored inside [`DiTWorldConfig::base`].
     pub const fn to_world_scale(self) -> WorldScale {
-        match self {
-            Self::TinyTest => WorldScale::TinyTest,
-            Self::Nano => WorldScale::Nano,
-            Self::Small => WorldScale::Small,
-            Self::Medium => WorldScale::Medium,
-        }
+        self.spec_tuple().1
     }
 
     /// Token embedding width `D` for this preset.
     pub const fn embed_dim(self) -> usize {
-        match self {
-            Self::TinyTest => 128,
-            Self::Nano => 256,
-            Self::Small => 384,
-            Self::Medium => 512,
-        }
+        self.spec_tuple().2
     }
 
     /// Number of [`super::DiTBlock`] layers for this preset.
     pub const fn depth(self) -> usize {
-        match self {
-            Self::TinyTest => 2,
-            Self::Nano => 6,
-            Self::Small => 8,
-            Self::Medium => 12,
-        }
+        self.spec_tuple().3
     }
 
     /// Number of attention heads for this preset (`embed_dim / num_heads` is divisible by 4).
     pub const fn num_heads(self) -> usize {
-        match self {
-            Self::TinyTest => 4,
-            Self::Nano => 4,
-            Self::Small => 6,
-            Self::Medium => 8,
-        }
+        self.spec_tuple().4
     }
 
     /// Default spatial patch size (`2` for all presets).
@@ -218,9 +202,7 @@ impl DiTWorldConfig {
         action: WorldActionConfig,
     ) -> Self {
         let patch_size = scale.default_patch_size();
-        let mut base = WorldModelConfig::new(scale.to_world_scale(), image_size, context_len, action);
-        let need_patch_grid = (image_size[0].max(image_size[1]) as usize).div_ceil(patch_size);
-        base.max_grid_hw = base.max_grid_hw.max(need_patch_grid);
+        let base = WorldModelConfig::new(scale.to_world_scale(), image_size, context_len, action);
         Self {
             base,
             scale,
@@ -230,6 +212,7 @@ impl DiTWorldConfig {
             num_heads: scale.num_heads(),
             mlp_ratio: DEFAULT_DIT_MLP_RATIO,
         }
+        .with_patch_size(patch_size)
     }
 
     /// Set the spatial patch size `patch_size >= 1` and grow `base.max_grid_hw` if needed so the
@@ -347,36 +330,12 @@ impl DiTWorldConfig {
                 self.scale.to_world_scale()
             )));
         }
-        if self.base.context_len > MAX_DIT_CONTEXT_LEN {
-            return Err(WorldError::Invalid(format!(
-                "DiTWorldConfig: context_len must be in 1..={MAX_DIT_CONTEXT_LEN}, got {}",
-                self.base.context_len
-            )));
-        }
+        check_range_usize(self.base.context_len, 1, MAX_DIT_CONTEXT_LEN, "DiTWorldConfig: context_len")?;
         let action_size = self.base.action.size();
-        if action_size > MAX_DIT_ACTION_SIZE || action_size.checked_add(1).is_none() {
-            return Err(WorldError::Invalid(format!(
-                "DiTWorldConfig: action size must be in 1..={MAX_DIT_ACTION_SIZE}, got {action_size}"
-            )));
-        }
-        if self.patch_size == 0 || self.patch_size > MAX_DIT_PATCH_SIZE {
-            return Err(WorldError::Invalid(format!(
-                "DiTWorldConfig: patch_size must be in 1..={MAX_DIT_PATCH_SIZE}, got {}",
-                self.patch_size
-            )));
-        }
-        if self.embed_dim == 0 || self.embed_dim > MAX_DIT_EMBED_DIM {
-            return Err(WorldError::Invalid(format!(
-                "DiTWorldConfig: embed_dim must be in 1..={MAX_DIT_EMBED_DIM}, got {}",
-                self.embed_dim
-            )));
-        }
-        if self.depth == 0 || self.depth > MAX_DIT_DEPTH {
-            return Err(WorldError::Invalid(format!(
-                "DiTWorldConfig: depth must be in 1..={MAX_DIT_DEPTH}, got {}",
-                self.depth
-            )));
-        }
+        check_range_usize(action_size, 1, MAX_DIT_ACTION_SIZE, "DiTWorldConfig: action size")?;
+        check_range_usize(self.patch_size, 1, MAX_DIT_PATCH_SIZE, "DiTWorldConfig: patch_size")?;
+        check_range_usize(self.embed_dim, 1, MAX_DIT_EMBED_DIM, "DiTWorldConfig: embed_dim")?;
+        check_range_usize(self.depth, 1, MAX_DIT_DEPTH, "DiTWorldConfig: depth")?;
         if self.num_heads == 0 || !self.embed_dim.is_multiple_of(self.num_heads) {
             return Err(WorldError::Invalid(format!(
                 "DiTWorldConfig: embed_dim ({}) must be divisible by num_heads ({})",
@@ -390,83 +349,10 @@ impl DiTWorldConfig {
                 self.embed_dim, self.num_heads
             )));
         }
-        if !self.mlp_ratio.is_finite() || self.mlp_ratio <= 0.0 || self.mlp_ratio > MAX_DIT_MLP_RATIO {
-            return Err(WorldError::Invalid(format!(
-                "DiTWorldConfig: mlp_ratio must be finite and in (0.0, {MAX_DIT_MLP_RATIO}], got {}",
-                self.mlp_ratio
-            )));
-        }
-        if self.base.max_grid_hw == 0 || self.base.max_grid_hw > MAX_DIT_GRID_HW {
-            return Err(WorldError::Invalid(format!(
-                "DiTWorldConfig: max_grid_hw must be in 1..={MAX_DIT_GRID_HW}, got {}",
-                self.base.max_grid_hw
-            )));
-        }
-        // Checked total parameter element count across every submodule so construction cannot
-        // panic or OOM on validated configs.
-        let d = self.embed_dim;
-        let p2 = self
-            .patch_size
-            .checked_mul(self.patch_size)
-            .ok_or_else(|| WorldError::Invalid("DiTWorldConfig: patch_size^2 overflows usize".into()))?;
-        let patch_out = p2.checked_mul(self.base.latent_channels).ok_or_else(|| {
-            WorldError::Invalid("DiTWorldConfig: unpatchify output dim overflows usize".into())
-        })?;
-        let patch_in_elems = self
-            .base
-            .in_channels()
-            .checked_mul(p2)
-            .and_then(|v| v.checked_mul(d))
-            .and_then(|v| v.checked_add(d));
-        let ffn_hidden = self.ffn_hidden_dim();
-        let per_block_elems = d
-            .checked_mul(6)
-            .and_then(|d6| d6.checked_mul(d))
-            .and_then(|adaln| adaln.checked_add(d.checked_mul(6)?))
-            .and_then(|acc| acc.checked_add(d.checked_mul(3)?.checked_mul(d)?))
-            .and_then(|acc| acc.checked_add(d.checked_mul(d)?))
-            .and_then(|acc| acc.checked_add(ffn_hidden.checked_mul(3)?.checked_mul(d)?));
-        let blocks_elems = per_block_elems.and_then(|per| per.checked_mul(self.depth));
-        let slot_dim = (d / self.base.context_len).max(16);
-        let action_elems = action_size
-            .checked_add(1)
-            .and_then(|rows| rows.checked_mul(slot_dim))
-            .and_then(|e| e.checked_add(self.base.context_len.checked_mul(slot_dim)?.checked_mul(d)?));
-        let cond_elems = action_elems.and_then(|ae| {
-            let td = self.time_dim();
-            let mlp = td.checked_mul(d)?.checked_mul(2)?.checked_add(d.checked_mul(d)?.checked_mul(4)?)?;
-            ae.checked_add(mlp)
-        });
-        let head_elems = patch_out
-            .checked_mul(d)
-            .and_then(|fp| fp.checked_add(patch_out))
-            .and_then(|acc| acc.checked_add(d.checked_mul(2)?.checked_mul(d)?))
-            .and_then(|acc| {
-                if self.base.predict_reward_done {
-                    acc.checked_add(d.checked_mul(3)?.checked_mul(d)?)
-                } else {
-                    Some(acc)
-                }
-            });
-        let mem_elems = if self.base.memory_channels > 0 {
-            let m = self.base.memory_channels;
-            let m2 = m.checked_mul(2);
-            m2.and_then(|two_m| {
-                let io_proj = d.checked_mul(m)?.checked_mul(2)?;
-                let gates = two_m.checked_mul(two_m)?.checked_mul(9)?;
-                let cand = m.checked_mul(two_m)?.checked_mul(9)?;
-                let norms_and_biases = d.checked_mul(3)?.checked_add(m.checked_mul(6)?)?;
-                io_proj.checked_add(gates)?.checked_add(cand)?.checked_add(norms_and_biases)
-            })
-        } else {
-            Some(0)
-        };
-        let total_elems = patch_in_elems
-            .and_then(|a| a.checked_add(blocks_elems?))
-            .and_then(|a| a.checked_add(cond_elems?))
-            .and_then(|a| a.checked_add(head_elems?))
-            .and_then(|a| a.checked_add(mem_elems?));
-        match total_elems {
+        check_half_open_f32(self.mlp_ratio, MAX_DIT_MLP_RATIO, "DiTWorldConfig: mlp_ratio")?;
+        check_range_usize(self.base.max_grid_hw, 1, MAX_DIT_GRID_HW, "DiTWorldConfig: max_grid_hw")?;
+
+        match self.estimate_param_elems(action_size) {
             Some(total) if total <= MAX_DIT_PARAM_ELEMS => {}
             Some(total) => {
                 return Err(WorldError::Invalid(format!(
@@ -479,20 +365,10 @@ impl DiTWorldConfig {
                 ));
             }
         }
-        let [w, h] = self.base.image_size;
         if !self.base.latent_space {
-            let (wu, hu) = (w as usize, h as usize);
-            if wu < self.patch_size
-                || hu < self.patch_size
-                || !wu.is_multiple_of(self.patch_size)
-                || !hu.is_multiple_of(self.patch_size)
-            {
-                return Err(WorldError::Invalid(format!(
-                    "DiTWorldConfig: image_size {w}x{h} must be >= patch_size ({}) and divisible by it",
-                    self.patch_size
-                )));
-            }
-            let (w_p, h_p) = (wu / self.patch_size, hu / self.patch_size);
+            check_divisible_hw(self.base.image_size, self.patch_size, "DiTWorldConfig: image_size")?;
+            let [w, h] = self.base.image_size;
+            let (w_p, h_p) = ((w as usize) / self.patch_size, (h as usize) / self.patch_size);
             let need_grid = w_p.max(h_p);
             if self.base.max_grid_hw < need_grid {
                 return Err(WorldError::Invalid(format!(
@@ -506,5 +382,48 @@ impl DiTWorldConfig {
             validate_attention_score_budget(1, self.num_heads, n_tokens)?;
         }
         Ok(())
+    }
+
+    fn estimate_param_elems(&self, action_size: usize) -> Option<usize> {
+        let d = self.embed_dim;
+        let d2 = d.checked_mul(d)?;
+        let p2 = self.patch_size.checked_mul(self.patch_size)?;
+        let patch_out = p2.checked_mul(self.base.latent_channels)?;
+        let patch_in_elems = self.base.in_channels().checked_mul(p2)?.checked_mul(d)?.checked_add(d)?;
+        let ffn_hidden = self.ffn_hidden_dim();
+        let per_block = d2
+            .checked_mul(10)?
+            .checked_add(d.checked_mul(6)?)?
+            .checked_add(ffn_hidden.checked_mul(3)?.checked_mul(d)?)?;
+        let blocks_elems = per_block.checked_mul(self.depth)?;
+        let slot_dim = (d / self.base.context_len).max(16);
+        let action_elems = action_size
+            .checked_add(1)?
+            .checked_mul(slot_dim)?
+            .checked_add(self.base.context_len.checked_mul(slot_dim)?.checked_mul(d)?)?;
+        let cond_elems = action_elems
+            .checked_add(self.time_dim().checked_mul(d)?.checked_mul(2)?)?
+            .checked_add(d2.checked_mul(4)?)?;
+        let head_elems = patch_out
+            .checked_mul(d)?
+            .checked_add(patch_out)?
+            .checked_add(d2.checked_mul(if self.base.predict_reward_done { 5 } else { 2 })?)?;
+        let mem_elems = if self.base.memory_channels > 0 {
+            let m = self.base.memory_channels;
+            let two_m = m.checked_mul(2)?;
+            d.checked_mul(m)?
+                .checked_mul(2)?
+                .checked_add(two_m.checked_mul(two_m)?.checked_mul(9)?)?
+                .checked_add(m.checked_mul(two_m)?.checked_mul(9)?)?
+                .checked_add(d.checked_mul(3)?)?
+                .checked_add(m.checked_mul(6)?)?
+        } else {
+            0
+        };
+        patch_in_elems
+            .checked_add(blocks_elems)?
+            .checked_add(cond_elems)?
+            .checked_add(head_elems)?
+            .checked_add(mem_elems)
     }
 }

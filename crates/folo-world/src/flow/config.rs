@@ -2,7 +2,9 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::error::{Result, WorldError};
+use crate::error::{
+    Result, WorldError, check_finite_nonneg_f32, check_finite_pos_f32, check_half_open_f32, check_unit_f32,
+};
 
 /// Hyperparameters for [`super::FlowObjective`].
 ///
@@ -15,32 +17,32 @@ use crate::error::{Result, WorldError};
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FlowObjectiveConfig {
     /// Mean `mu` of the logit-normal flow-time distribution `u ~ N(mu, sigma^2)`, `t = sigmoid(u)`.
-    #[serde(default = "default_logit_normal_mean")]
+    #[serde(default)]
     pub logit_normal_mean: f32,
     /// Standard deviation `sigma > 0` of the logit-normal flow-time distribution.
-    #[serde(default = "default_logit_normal_std")]
+    #[serde(default = "default_one")]
     pub logit_normal_std: f32,
     /// Probability of sampling exact `t = 0.0` so step-0 of 1-step and few-step Euler rollouts is
     /// densely supervised (`0.0` disables boundary sampling).
-    #[serde(default = "default_legacy_t_zero_prob")]
+    #[serde(default)]
     pub t_zero_prob: f32,
     /// When `true` (default in [`Self::default`]), weight the velocity residual by `(1 - t)` so the flow MSE
     /// operates in clean `x1`-space (`mean(((v_pred - v*) * (1 - t))^2) == mean((x1_hat - x1)^2)`), eliminating
     /// the `1 / (1 - t)^2` (up to 400×) gradient skew near `t = 0.95`.
-    #[serde(default = "default_legacy_x1_loss_weighting")]
+    #[serde(default)]
     pub x1_loss_weighting: bool,
     /// Weight multiplying the zero-anchored smooth Charbonnier L1 `x1`-space loss
     /// `mean(sqrt((x1_hat - x1)^2 + 1e-4) - 1e-2)` (`0.0` disables; default `0.10` in
     /// [`Self::default`], `0.0` for legacy deserialised JSON).
-    #[serde(default = "default_legacy_l1_loss_weight")]
+    #[serde(default)]
     pub l1_loss_weight: f32,
     /// Weight multiplying the spatial-gradient edge-preserving `x1`-space MSE loss on horizontal/vertical
     /// finite differences `dx(x1_hat - x1)` and `dy(x1_hat - x1)` (`0.0` disables; default `0.20` in
     /// [`Self::default`], `0.0` for legacy deserialised JSON).
-    #[serde(default = "default_legacy_edge_loss_weight")]
+    #[serde(default)]
     pub edge_loss_weight: f32,
     /// Probability of applying context noise augmentation (`tau ~ U(0, max_context_noise)`) to a sample.
-    #[serde(default = "default_context_noise_prob")]
+    #[serde(default = "default_half")]
     pub context_noise_prob: f32,
     /// Upper bound `tau_max` in `[0.0, 1.0]` for context noise augmentation.
     #[serde(default = "default_max_context_noise")]
@@ -49,20 +51,20 @@ pub struct FlowObjectiveConfig {
     #[serde(default = "default_cfg_drop_prob")]
     pub cfg_drop_prob: f32,
     /// Weight multiplying the auxiliary symlog reward MSE loss when reward head & targets are present.
-    #[serde(default = "default_reward_loss_weight")]
+    #[serde(default = "default_half")]
     pub reward_loss_weight: f32,
     /// Weight multiplying the auxiliary 2-class done cross-entropy loss when done head & targets are present.
-    #[serde(default = "default_done_loss_weight")]
+    #[serde(default = "default_half")]
     pub done_loss_weight: f32,
     /// Positive-class (`Terminated`) weight multiplier in the 2-class done cross-entropy loss (`> 0.0`,
     /// default `1.0`; paired with `WorldTrainConfig::terminal_oversample = 4` so rare terminations are
     /// lifted via data oversampling without stacking an additional class-weight multiplier).
-    #[serde(default = "default_legacy_done_pos_weight")]
+    #[serde(default = "default_one")]
     pub done_pos_weight: f32,
     /// When `true` (default in [`Self::default`]), weight per-sample auxiliary reward & done losses by
     /// `(1 - t)` so high-`t` samples where `x_t` leaks ground-truth `x_1` do not dominate auxiliary head
     /// gradients (forcing accurate predictions at `t = 0.0` and low `t`).
-    #[serde(default = "default_legacy_aux_low_t_weighting")]
+    #[serde(default)]
     pub aux_low_t_weighting: bool,
     /// Weight multiplying the Rectified-Flow Self-Consistency / Shortcut distillation velocity MSE loss
     /// (`0.0` disables shortcut distillation with zero extra forward passes or RNG draws).
@@ -71,59 +73,29 @@ pub struct FlowObjectiveConfig {
     /// Half-step size `dt` in `(0.0, 0.5]` used by the two-step detached teacher integration
     /// (`t -> t + dt -> t + 2 * dt`, default `0.25`; e.g., `0.5` distills 1-step from 2-step,
     /// `0.25` distills 2-step from 4-step).
-    #[serde(default = "default_shortcut_dt")]
+    #[serde(default = "default_quarter")]
     pub shortcut_dt: f32,
     /// Fraction of each training batch in `(0.0, 1.0]` supervised by the shortcut self-consistency
     /// loss when `shortcut_consistency_weight > 0.0` (default `0.25`, selecting a deterministic
     /// leading slice of at least 1 sample so training throughput stays high).
-    #[serde(default = "default_shortcut_batch_fraction", alias = "shortcut_fraction")]
+    #[serde(default = "default_quarter", alias = "shortcut_fraction")]
     pub shortcut_batch_fraction: f32,
 }
 
-fn default_logit_normal_mean() -> f32 {
-    0.0
-}
-fn default_logit_normal_std() -> f32 {
+const fn default_one() -> f32 {
     1.0
 }
-fn default_legacy_t_zero_prob() -> f32 {
-    0.0
-}
-fn default_legacy_x1_loss_weighting() -> bool {
-    false
-}
-fn default_legacy_l1_loss_weight() -> f32 {
-    0.0
-}
-fn default_legacy_edge_loss_weight() -> f32 {
-    0.0
-}
-fn default_context_noise_prob() -> f32 {
+const fn default_half() -> f32 {
     0.5
 }
-fn default_max_context_noise() -> f32 {
+const fn default_quarter() -> f32 {
+    0.25
+}
+const fn default_max_context_noise() -> f32 {
     0.7
 }
-fn default_cfg_drop_prob() -> f32 {
+const fn default_cfg_drop_prob() -> f32 {
     0.1
-}
-fn default_reward_loss_weight() -> f32 {
-    0.5
-}
-fn default_done_loss_weight() -> f32 {
-    0.5
-}
-fn default_legacy_done_pos_weight() -> f32 {
-    1.0
-}
-fn default_legacy_aux_low_t_weighting() -> bool {
-    false
-}
-fn default_shortcut_dt() -> f32 {
-    0.25
-}
-fn default_shortcut_batch_fraction() -> f32 {
-    0.25
 }
 
 impl Default for FlowObjectiveConfig {
@@ -143,8 +115,8 @@ impl Default for FlowObjectiveConfig {
             done_pos_weight: 1.0,
             aux_low_t_weighting: true,
             shortcut_consistency_weight: 0.0,
-            shortcut_dt: default_shortcut_dt(),
-            shortcut_batch_fraction: default_shortcut_batch_fraction(),
+            shortcut_dt: default_quarter(),
+            shortcut_batch_fraction: default_quarter(),
         }
     }
 }
@@ -193,9 +165,7 @@ impl FlowObjectiveConfig {
             ("max_context_noise", self.max_context_noise),
             ("cfg_drop_prob", self.cfg_drop_prob),
         ] {
-            if !p.is_finite() || !(0.0..=1.0).contains(&p) {
-                return Err(WorldError::Invalid(format!("{name} must be finite and in [0.0, 1.0], got {p}")));
-            }
+            check_unit_f32(p, name)?;
         }
         for (name, w) in [
             ("l1_loss_weight", self.l1_loss_weight),
@@ -204,31 +174,11 @@ impl FlowObjectiveConfig {
             ("done_loss_weight", self.done_loss_weight),
             ("shortcut_consistency_weight", self.shortcut_consistency_weight),
         ] {
-            if !w.is_finite() || w < 0.0 {
-                return Err(WorldError::Invalid(format!("{name} must be finite and >= 0, got {w}")));
-            }
+            check_finite_nonneg_f32(w, name)?;
         }
-        if !self.done_pos_weight.is_finite() || self.done_pos_weight <= 0.0 {
-            return Err(WorldError::Invalid(format!(
-                "done_pos_weight must be finite and > 0, got {}",
-                self.done_pos_weight
-            )));
-        }
-        if !self.shortcut_dt.is_finite() || self.shortcut_dt <= 0.0 || self.shortcut_dt > 0.5 {
-            return Err(WorldError::Invalid(format!(
-                "shortcut_dt must be finite and in (0.0, 0.5], got {}",
-                self.shortcut_dt
-            )));
-        }
-        if !self.shortcut_batch_fraction.is_finite()
-            || self.shortcut_batch_fraction <= 0.0
-            || self.shortcut_batch_fraction > 1.0
-        {
-            return Err(WorldError::Invalid(format!(
-                "shortcut_batch_fraction must be finite and in (0.0, 1.0], got {}",
-                self.shortcut_batch_fraction
-            )));
-        }
+        check_finite_pos_f32(self.done_pos_weight, "done_pos_weight")?;
+        check_half_open_f32(self.shortcut_dt, 0.5, "shortcut_dt")?;
+        check_half_open_f32(self.shortcut_batch_fraction, 1.0, "shortcut_batch_fraction")?;
         Ok(())
     }
 }

@@ -10,8 +10,10 @@ use folo_nn::io::{CustomMetadata, FileKind, FileMetadata, FoloFile, TaskKind, wr
 use folo_nn::{Conv2d, Conv2dConfig, Forward, GroupNorm, Linear, Module};
 use serde::{Deserialize, Serialize};
 
+use super::blocks::max_reduce_safe;
 use super::{match_dtype, symexp, symexp_f32, symlog};
-use crate::error::{Result, WorldError};
+use crate::codec::{copy_module_weights, move_module_to, to_device_if_needed};
+use crate::error::{Result, WorldError, check_pos_usize, check_range_usize};
 
 /// Default number of bins for [`SymlogTwoHot`] (DreamerV3 uses 255 odd bins so `0.0` is an exact center).
 pub const DEFAULT_VALUE_NUM_BINS: usize = 255;
@@ -162,21 +164,7 @@ impl SymlogTwoHot {
     /// on `targets.device()` (zero host-to-device uploads).
     pub(crate) fn encode_twohot_with_indices(&self, targets: &Tensor, idx_grid: &Tensor) -> Result<Tensor> {
         self.validate()?;
-        if !targets.dtype().is_float() {
-            return Err(WorldError::Invalid(format!(
-                "SymlogTwoHot::encode_twohot: targets must be floating-point, got {}",
-                targets.dtype()
-            )));
-        }
-        let b = match targets.dims() {
-            [b] if *b >= 1 => *b,
-            [b, 1] if *b >= 1 => *b,
-            dims => {
-                return Err(WorldError::Invalid(format!(
-                    "SymlogTwoHot::encode_twohot: expected targets shape [B] or [B, 1] with B >= 1, got {dims:?}"
-                )));
-            }
-        };
+        let b = validate_target_batch(targets, None, "SymlogTwoHot::encode_twohot")?;
         let k = self.num_bins;
         let half_k = ((k - 1) / 2) as f32;
 
@@ -259,20 +247,7 @@ impl SymlogTwoHot {
                 targets.device()
             )));
         }
-        let target_b = match targets.dims() {
-            [tb] => *tb,
-            [tb, 1] => *tb,
-            dims => {
-                return Err(WorldError::Invalid(format!(
-                    "SymlogTwoHot::loss: expected targets shape [{b}] or [{b}, 1], got {dims:?}"
-                )));
-            }
-        };
-        if target_b != b {
-            return Err(WorldError::Invalid(format!(
-                "SymlogTwoHot::loss: logits batch ({b}) != targets batch ({target_b})"
-            )));
-        }
+        validate_target_batch(targets, Some(b), "SymlogTwoHot::loss")?;
 
         with_autocast(false, || -> Result<Tensor> {
             let logits_f32 = match_dtype(logits, DType::F32)?;
@@ -290,21 +265,40 @@ impl SymlogTwoHot {
     }
 
     fn bin_centers_tensor(&self, device: Device) -> Result<Tensor> {
-        let mut t = Tensor::from_vec(self.bin_centers(), [1, self.num_bins])?;
-        if !device.is_cpu() {
-            t = t.to_device(device)?;
-        }
-        Ok(t)
+        row_tensor(self.bin_centers(), device)
     }
 
     fn bin_index_tensor(&self, device: Device) -> Result<Tensor> {
-        let indices: Vec<f32> = (0..self.num_bins).map(|i| i as f32).collect();
-        let mut t = Tensor::from_vec(indices, [1, self.num_bins])?;
-        if !device.is_cpu() {
-            t = t.to_device(device)?;
-        }
-        Ok(t)
+        row_tensor((0..self.num_bins).map(|i| i as f32).collect(), device)
     }
+}
+
+fn row_tensor(vals: Vec<f32>, device: Device) -> Result<Tensor> {
+    let n = vals.len();
+    to_device_if_needed(Tensor::from_vec(vals, [1, n])?, device)
+}
+
+fn validate_target_batch(targets: &Tensor, expected_b: Option<usize>, op: &str) -> Result<usize> {
+    if !targets.dtype().is_float() {
+        return Err(WorldError::Invalid(format!(
+            "{op}: targets must be floating-point, got {}",
+            targets.dtype()
+        )));
+    }
+    let b = match targets.dims() {
+        [b] | [b, 1] if *b >= 1 => *b,
+        dims => {
+            return Err(WorldError::Invalid(format!(
+                "{op}: expected targets shape [B] or [B, 1] with B >= 1, got {dims:?}"
+            )));
+        }
+    };
+    if let Some(exp) = expected_b
+        && b != exp
+    {
+        return Err(WorldError::Invalid(format!("{op}: logits batch ({exp}) != targets batch ({b})")));
+    }
+    Ok(b)
 }
 
 fn validate_logits(logits: &Tensor, num_bins: usize, op: &str) -> Result<(usize, usize)> {
@@ -406,28 +400,15 @@ impl WorldValueHeadConfig {
     /// Validate all architecture and distributional hyperparameters (including overflow checks on
     /// derived layer dimensions and tensor element counts).
     pub fn validate(&self) -> Result<()> {
-        if self.in_channels == 0 {
-            return Err(WorldError::Invalid("WorldValueHeadConfig: in_channels must be >= 1".into()));
-        }
-        if self.channels.is_empty() || self.channels.len() > 8 {
-            return Err(WorldError::Invalid(format!(
-                "WorldValueHeadConfig: channels must have 1..=8 stages, got {}",
-                self.channels.len()
-            )));
-        }
-        if self.hidden_dim == 0 {
-            return Err(WorldError::Invalid("WorldValueHeadConfig: hidden_dim must be >= 1".into()));
-        }
-        if self.groups == 0 {
-            return Err(WorldError::Invalid("WorldValueHeadConfig: groups must be >= 1".into()));
-        }
+        check_pos_usize(self.in_channels, "WorldValueHeadConfig: in_channels")?;
+        check_range_usize(self.channels.len(), 1, 8, "WorldValueHeadConfig: channels stages")?;
+        check_pos_usize(self.hidden_dim, "WorldValueHeadConfig: hidden_dim")?;
+        check_pos_usize(self.groups, "WorldValueHeadConfig: groups")?;
         self.dist.validate()?;
 
         let mut cur_ch = self.in_channels;
         for (i, &out_ch) in self.channels.iter().enumerate() {
-            if out_ch == 0 {
-                return Err(WorldError::Invalid(format!("WorldValueHeadConfig: channels[{i}] must be >= 1")));
-            }
+            check_pos_usize(out_ch, &format!("WorldValueHeadConfig: channels[{i}]"))?;
             if out_ch.checked_mul(cur_ch).and_then(|v| v.checked_mul(9)).is_none() {
                 return Err(WorldError::Invalid(format!(
                     "WorldValueHeadConfig: stage {i} conv weight [{out_ch}, {cur_ch}, 3, 3] overflows usize"
@@ -438,17 +419,12 @@ impl WorldValueHeadConfig {
         let pooled_dim = cur_ch.checked_mul(2).ok_or_else(|| {
             WorldError::Invalid(format!("WorldValueHeadConfig: 2 * last_channels ({cur_ch}) overflows usize"))
         })?;
-        if self.hidden_dim.checked_mul(pooled_dim).is_none() {
-            return Err(WorldError::Invalid(format!(
-                "WorldValueHeadConfig: fc1 weight [{}, {pooled_dim}] overflows usize",
-                self.hidden_dim
-            )));
-        }
-        if self.dist.num_bins.checked_mul(self.hidden_dim).is_none() {
-            return Err(WorldError::Invalid(format!(
-                "WorldValueHeadConfig: out weight [{}, {}] overflows usize",
-                self.dist.num_bins, self.hidden_dim
-            )));
+        if self.hidden_dim.checked_mul(pooled_dim).is_none()
+            || self.dist.num_bins.checked_mul(self.hidden_dim).is_none()
+        {
+            return Err(WorldError::Invalid(
+                "WorldValueHeadConfig: MLP weight dimensions overflow usize".into(),
+            ));
         }
         Ok(())
     }
@@ -551,24 +527,14 @@ impl WorldValueHead {
     /// Allocate a fresh [`WorldValueHead`] with the exact same architecture, device, and dtype.
     pub fn clone_structure(&self, seed: u64) -> Result<Self> {
         let mut copy = Self::new(self.config.clone(), &mut Rng::seed(seed))?;
-        let dt = self.weight_dtype();
-        if dt != DType::F32 {
-            copy.to_dtype(dt)?;
-        }
-        let dev = self.device();
-        if !dev.is_cpu() {
-            copy.to_device(dev)?;
-        }
+        move_module_to(&mut copy, self.weight_dtype(), self.device())?;
         Ok(copy)
     }
 
     /// Deep-copy this value head's structure and parameter weights onto the same device and dtype.
     pub fn clone_weights(&self) -> Result<Self> {
         let copy = self.clone_structure(0)?;
-        let _ng = folo_core::no_grad();
-        for (dst, src) in copy.named_tensors().iter().zip(self.named_tensors()) {
-            dst.tensor.copy_from(&src.tensor)?;
-        }
+        copy_module_weights(&copy, self)?;
         Ok(copy)
     }
 
@@ -613,8 +579,7 @@ impl WorldValueHead {
             h_feat = stage.forward(&h_feat)?;
         }
         let gap = h_feat.mean([2, 3], false)?;
-        let target_dt = gap.dtype();
-        let gmp = spatial_max_safe(&h_feat, target_dt)?;
+        let gmp = max_reduce_safe(&h_feat, [2, 3], gap.dtype())?;
         let pooled = Tensor::cat(&[gap, gmp], 1)?;
         let hidden = self.fc1.forward(&pooled)?.silu()?;
         Ok(self.out.forward(&hidden)?)
@@ -623,11 +588,7 @@ impl WorldValueHead {
     /// Decode pre-computed two-hot logits `[B, num_bins]` into scalar values `[B]` in `F32` using
     /// the cached device-resident bin centers (zero host-to-device uploads).
     pub fn decode_logits(&self, logits: &Tensor) -> Result<Tensor> {
-        let bins = if self.bins_f32.device() == logits.device() {
-            self.bins_f32.clone()
-        } else {
-            self.bins_f32.to_device(logits.device())?
-        };
+        let bins = to_device_if_needed(self.bins_f32.clone(), logits.device())?;
         self.config.dist.decode_expectation_with_bins(logits, &bins)
     }
 
@@ -635,11 +596,7 @@ impl WorldValueHead {
     /// `targets` (`[B]` or `[B, 1]`) using the cached device-resident bin index grid (zero
     /// host-to-device uploads).
     pub fn loss_from_logits(&self, logits: &Tensor, targets: &Tensor) -> Result<Tensor> {
-        let idx_grid = if self.idx_grid_f32.device() == logits.device() {
-            self.idx_grid_f32.clone()
-        } else {
-            self.idx_grid_f32.to_device(logits.device())?
-        };
+        let idx_grid = to_device_if_needed(self.idx_grid_f32.clone(), logits.device())?;
         self.config.dist.loss_with_indices(logits, targets, &idx_grid)
     }
 
@@ -647,6 +604,11 @@ impl WorldValueHead {
     pub fn predict_value(&self, x: &Tensor) -> Result<Tensor> {
         let logits = self.forward_logits(x)?;
         self.decode_logits(&logits)
+    }
+
+    fn file_metadata(&self, metrics: Option<serde_json::Value>) -> Result<FileMetadata> {
+        let meta = WorldValueHeadMeta::from_model(self)?;
+        Ok(FileMetadata::from(meta.to_custom_metadata(FileKind::Weights, metrics)?))
     }
 
     /// Serialise this [`WorldValueHead`] into an in-memory `.folo` (`folo.task = "world-value"`)
@@ -658,9 +620,7 @@ impl WorldValueHead {
     /// Serialise this [`WorldValueHead`] with optional JSON metrics into an in-memory `.folo` buffer
     /// (`wasm32`-safe).
     pub fn to_bytes_with_metrics(&self, metrics: Option<serde_json::Value>) -> Result<Vec<u8>> {
-        let meta = WorldValueHeadMeta::from_model(self)?;
-        let cm = meta.to_custom_metadata(FileKind::Weights, metrics)?;
-        let fm = FileMetadata::from(cm);
+        let fm = self.file_metadata(metrics)?;
         let mut buf = Vec::new();
         write_weights_any(&mut buf, &fm, self)?;
         Ok(buf)
@@ -673,17 +633,6 @@ impl WorldValueHead {
         let (model, _meta) = load_value_head_from_file(&file, device)?;
         Ok(model)
     }
-}
-
-/// Global spatial max pooling over `[H, W]`, promoting F16 training activations to F32 so tied
-/// maxima never overflow tie-count denominators in `max` backward under AMP.
-fn spatial_max_safe(x: &Tensor, target_dt: DType) -> Result<Tensor> {
-    let raw = if x.dtype() == DType::F16 && x.requires_grad() {
-        x.to_dtype(DType::F32)?.max([2, 3], false)?
-    } else {
-        x.max([2, 3], false)?
-    };
-    match_dtype(&raw, target_dt)
 }
 
 impl Module for WorldValueHead {
@@ -762,43 +711,38 @@ impl WorldValueHeadMeta {
 
 fn validate_value_head_header_shapes(file: &FoloFile, cfg: &WorldValueHeadConfig) -> Result<()> {
     cfg.validate()?;
-    let mut expected: Vec<(String, Vec<usize>)> = Vec::new();
+    // Match `FoloFile::load_for_inference`'s exact EMA namespace selection (`file.has_ema()`).
+    let use_ema = file.has_ema();
+    let check = |name: &str, want: &[usize]| -> Result<()> {
+        let key = if use_ema { format!("ema.{name}") } else { name.to_string() };
+        let info = file.info(&key).ok_or_else(|| {
+            WorldError::Invalid(format!("world-value .folo file is missing required tensor `{key}`"))
+        })?;
+        if info.shape != want {
+            return Err(WorldError::Invalid(format!(
+                "world-value tensor `{key}` has shape {:?}, expected {want:?} for {cfg:?}",
+                info.shape
+            )));
+        }
+        Ok(())
+    };
     let mut cur_ch = cfg.in_channels;
     for (i, &out_ch) in cfg.channels.iter().enumerate() {
-        expected.push((format!("stages.{i}.conv.weight"), vec![out_ch, cur_ch, 3, 3]));
-        expected.push((format!("stages.{i}.norm.weight"), vec![out_ch]));
-        expected.push((format!("stages.{i}.norm.bias"), vec![out_ch]));
+        check(&format!("stages.{i}.conv.weight"), &[out_ch, cur_ch, 3, 3])?;
+        check(&format!("stages.{i}.norm.weight"), &[out_ch])?;
+        check(&format!("stages.{i}.norm.bias"), &[out_ch])?;
         cur_ch = out_ch;
     }
     let pooled_dim = cur_ch.checked_mul(2).ok_or_else(|| {
         WorldError::Invalid(format!("world-value header: 2 * last_channels ({cur_ch}) overflows usize"))
     })?;
-    expected.push(("fc1.weight".into(), vec![cfg.hidden_dim, pooled_dim]));
-    expected.push(("fc1.bias".into(), vec![cfg.hidden_dim]));
-    expected.push(("out.weight".into(), vec![cfg.dist.num_bins, cfg.hidden_dim]));
-    expected.push(("out.bias".into(), vec![cfg.dist.num_bins]));
-
-    // Match `FoloFile::load_for_inference`'s exact EMA namespace selection (`file.has_ema()`).
-    let use_ema = file.has_ema();
-    for (name, want_shape) in expected {
-        let key = if use_ema { format!("ema.{name}") } else { name };
-        let info = file.info(&key).ok_or_else(|| {
-            WorldError::Invalid(format!("world-value .folo file is missing required tensor `{key}`"))
-        })?;
-        if info.shape != want_shape {
-            return Err(WorldError::Invalid(format!(
-                "world-value tensor `{key}` has shape {:?}, expected {want_shape:?} for {cfg:?}",
-                info.shape
-            )));
-        }
-    }
-    Ok(())
+    check("fc1.weight", &[cfg.hidden_dim, pooled_dim])?;
+    check("fc1.bias", &[cfg.hidden_dim])?;
+    check("out.weight", &[cfg.dist.num_bins, cfg.hidden_dim])?;
+    check("out.bias", &[cfg.dist.num_bins])
 }
 
-fn load_value_head_from_file(
-    file: &FoloFile,
-    device: Device,
-) -> Result<(WorldValueHead, WorldValueHeadMeta)> {
+fn parse_value_head_meta(file: &FoloFile) -> Result<WorldValueHeadMeta> {
     if file.task() != world_value_task_kind() {
         return Err(WorldError::Invalid(format!(
             "expected folo.task = `{WORLD_VALUE_TASK}`, found `{}`",
@@ -810,6 +754,14 @@ fn load_value_head_from_file(
         .ok_or_else(|| WorldError::Invalid("world-value .folo file is missing CustomMetadata".into()))?;
     let meta: WorldValueHeadMeta = cm.parse_config()?;
     meta.validate()?;
+    Ok(meta)
+}
+
+fn load_value_head_from_file(
+    file: &FoloFile,
+    device: Device,
+) -> Result<(WorldValueHead, WorldValueHeadMeta)> {
+    let meta = parse_value_head_meta(file)?;
     validate_value_head_header_shapes(file, &meta.value_head)?;
 
     let mut model = WorldValueHead::new(meta.value_head.clone(), &mut Rng::seed(0))?;
@@ -826,13 +778,10 @@ mod native {
     use std::path::Path;
 
     use folo_core::Device;
-    use folo_nn::io::{FileKind, FileMetadata, FloatDType, FoloFile, export_module_any, save_weights_any};
+    use folo_nn::io::{FloatDType, FoloFile, export_module_any, save_weights_any};
 
-    use super::{
-        WORLD_VALUE_TASK, WorldValueHead, WorldValueHeadMeta, load_value_head_from_file,
-        world_value_task_kind,
-    };
-    use crate::error::{Result, WorldError};
+    use super::{WorldValueHead, WorldValueHeadMeta, load_value_head_from_file, parse_value_head_meta};
+    use crate::error::Result;
 
     impl WorldValueHead {
         /// Save this [`WorldValueHead`] atomically to a standalone `.folo`
@@ -847,17 +796,13 @@ mod native {
             path: impl AsRef<Path>,
             metrics: Option<serde_json::Value>,
         ) -> Result<()> {
-            let meta = WorldValueHeadMeta::from_model(self)?;
-            let cm = meta.to_custom_metadata(FileKind::Weights, metrics)?;
-            save_weights_any(path, &FileMetadata::from(cm), self)?;
+            save_weights_any(path, &self.file_metadata(metrics)?, self)?;
             Ok(())
         }
 
         /// Export unfused `F16` [`WorldValueHead`] weights atomically to `path`.
         pub fn export_f16(&self, path: impl AsRef<Path>) -> Result<()> {
-            let meta = WorldValueHeadMeta::from_model(self)?;
-            let cm = meta.to_custom_metadata(FileKind::Weights, None)?;
-            export_module_any(path, &FileMetadata::from(cm), self, FloatDType::F16, false)?;
+            export_module_any(path, &self.file_metadata(None)?, self, FloatDType::F16, false)?;
             Ok(())
         }
 
@@ -865,26 +810,13 @@ mod native {
         /// onto `device`.
         pub fn load_folo(path: impl AsRef<Path>, device: Device) -> Result<Self> {
             let file = FoloFile::open(path)?;
-            let (model, _meta) = load_value_head_from_file(&file, device)?;
-            Ok(model)
+            Ok(load_value_head_from_file(&file, device)?.0)
         }
     }
 
     /// Inspect only the [`WorldValueHeadMeta`] of a `world-value` `.folo` file without allocating weights.
     pub fn inspect_world_value_head_meta(path: impl AsRef<Path>) -> Result<WorldValueHeadMeta> {
-        let file = FoloFile::open(path)?;
-        if file.task() != world_value_task_kind() {
-            return Err(WorldError::Invalid(format!(
-                "expected folo.task = `{WORLD_VALUE_TASK}`, found `{}`",
-                file.task()
-            )));
-        }
-        let cm = file
-            .as_custom_metadata()
-            .ok_or_else(|| WorldError::Invalid("world-value .folo file is missing CustomMetadata".into()))?;
-        let meta: WorldValueHeadMeta = cm.parse_config()?;
-        meta.validate()?;
-        Ok(meta)
+        parse_value_head_meta(&FoloFile::open(path)?)
     }
 }
 

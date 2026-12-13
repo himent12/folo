@@ -223,6 +223,8 @@ impl RewardDoneAccum {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+type StepMark = std::time::Instant;
 #[cfg(target_arch = "wasm32")]
 pub(super) struct StepMark;
 
@@ -236,37 +238,29 @@ impl StepTimer {
         Self { total_ms: 0.0, steps: 0 }
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
-    pub(super) fn mark(&self) -> std::time::Instant {
-        std::time::Instant::now()
-    }
-
-    #[cfg(target_arch = "wasm32")]
     pub(super) fn mark(&self) -> StepMark {
-        StepMark
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            std::time::Instant::now()
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            StepMark
+        }
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
-    pub(super) fn record(&mut self, start: std::time::Instant) {
-        self.record_batch(start, 1);
-    }
-
-    #[cfg(target_arch = "wasm32")]
     pub(super) fn record(&mut self, start: StepMark) {
         self.record_batch(start, 1);
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
-    pub(super) fn record_batch(&mut self, start: std::time::Instant, count: u64) {
+    pub(super) fn record_batch(&mut self, _start: StepMark, count: u64) {
         if count > 0 {
-            self.total_ms += start.elapsed().as_secs_f64() * 1000.0;
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                self.total_ms += _start.elapsed().as_secs_f64() * 1000.0;
+            }
             self.steps += count;
         }
-    }
-
-    #[cfg(target_arch = "wasm32")]
-    pub(super) fn record_batch(&mut self, _start: StepMark, count: u64) {
-        self.steps += count;
     }
 
     pub(super) fn summary(&self) -> (f64, f64) {

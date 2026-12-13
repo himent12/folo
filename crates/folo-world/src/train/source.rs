@@ -91,12 +91,9 @@ pub(super) fn validate_val_dataset(
     Ok(())
 }
 
-pub(super) fn build_sequence_loader(
-    ds: Arc<dyn WorldDataset>,
-    cfg: &WorldTrainConfig,
-) -> Result<(SequenceLoader, usize)> {
+fn loader_window_params(cfg: &WorldTrainConfig, has_dones: bool) -> Result<(usize, usize, usize)> {
     let effective_oversample =
-        if cfg.model.predict_reward_done && ds.has_dones() { cfg.terminal_oversample } else { 1 };
+        if cfg.model.predict_reward_done && has_dones { cfg.terminal_oversample } else { 1 };
     // Request `self_forcing_steps` extra preceding context frames when single-step Self-Forcing is
     // enabled (`T = L + self_forcing_steps + 1`) while keeping `rollout_len = 1` so 100% of
     // episode-final terminal transitions (`c_last = n - 2`) remain included. Multi-step BPTT
@@ -109,6 +106,15 @@ pub(super) fn build_sequence_loader(
             cfg.model.context_len
         ))
     })?;
+    Ok((effective_oversample, prefix_offset, loader_context_len))
+}
+
+pub(super) fn build_sequence_loader(
+    ds: Arc<dyn WorldDataset>,
+    cfg: &WorldTrainConfig,
+) -> Result<(SequenceLoader, usize)> {
+    let (effective_oversample, prefix_offset, loader_context_len) =
+        loader_window_params(cfg, ds.has_dones())?;
     let augment = is_augment_active(&cfg.augment).then(|| cfg.augment.clone());
     let cache = if cfg.cache_ram { CacheMode::Ram } else { CacheMode::None };
     let lcfg = SequenceLoaderConfig {
@@ -137,16 +143,8 @@ pub(super) fn build_latent_loader(
     cache: Arc<LatentEpisodeCache>,
     cfg: &WorldTrainConfig,
 ) -> Result<(LatentSequenceLoader, usize)> {
-    let effective_oversample =
-        if cfg.model.predict_reward_done && cache.has_dones() { cfg.terminal_oversample } else { 1 };
-    let prefix_offset =
-        if cfg.bptt_steps == 1 && cfg.self_forcing_prob > 0.0 { cfg.self_forcing_steps } else { 0 };
-    let loader_context_len = cfg.model.context_len.checked_add(prefix_offset).ok_or_else(|| {
-        WorldError::Invalid(format!(
-            "context_len ({}) + self_forcing_steps ({prefix_offset}) overflows usize",
-            cfg.model.context_len
-        ))
-    })?;
+    let (effective_oversample, prefix_offset, loader_context_len) =
+        loader_window_params(cfg, cache.has_dones())?;
     let loader = LatentSequenceLoader::new(
         cache,
         cfg.batch_size,

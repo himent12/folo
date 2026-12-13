@@ -11,7 +11,10 @@ use folo_core::Device;
 use folo_data::world::DoneFlag;
 use serde::{Deserialize, Serialize};
 
-use crate::error::{Result, WorldError};
+use crate::error::{
+    Result, WorldError, check_all_finite_f32, check_finite_nonneg_f32, check_finite_pos_f32,
+    check_half_open_f32, check_pos_usize, check_unit_f32,
+};
 use crate::model::WorldValueHeadConfig;
 
 pub use trainer::ValueHeadTrainer;
@@ -55,16 +58,8 @@ pub fn compute_lambda_returns(
             done_flags.len()
         )));
     }
-    if !gamma.is_finite() || !(0.0..=1.0).contains(&gamma) {
-        return Err(WorldError::Invalid(format!(
-            "compute_lambda_returns: gamma must be finite and in [0.0, 1.0], got {gamma}"
-        )));
-    }
-    if !lambda.is_finite() || !(0.0..=1.0).contains(&lambda) {
-        return Err(WorldError::Invalid(format!(
-            "compute_lambda_returns: lambda must be finite and in [0.0, 1.0], got {lambda}"
-        )));
-    }
+    check_unit_f32(gamma, "compute_lambda_returns: gamma")?;
+    check_unit_f32(lambda, "compute_lambda_returns: lambda")?;
 
     let t_len = rewards.len();
     if t_len == 0 {
@@ -74,13 +69,7 @@ pub fn compute_lambda_returns(
                 bootstrap_values.len()
             )));
         }
-        for (i, &v) in bootstrap_values.iter().enumerate() {
-            if !v.is_finite() {
-                return Err(WorldError::Invalid(format!(
-                    "compute_lambda_returns: bootstrap_values[{i}] is non-finite ({v})"
-                )));
-            }
-        }
+        check_all_finite_f32(bootstrap_values, "compute_lambda_returns", "bootstrap_values")?;
         return Ok(Vec::new());
     }
     if bootstrap_values.len() != t_len + 1 {
@@ -90,20 +79,8 @@ pub fn compute_lambda_returns(
             bootstrap_values.len()
         )));
     }
-    for (i, &r) in rewards.iter().enumerate() {
-        if !r.is_finite() {
-            return Err(WorldError::Invalid(format!(
-                "compute_lambda_returns: rewards[{i}] is non-finite ({r})"
-            )));
-        }
-    }
-    for (i, &v) in bootstrap_values.iter().enumerate() {
-        if !v.is_finite() {
-            return Err(WorldError::Invalid(format!(
-                "compute_lambda_returns: bootstrap_values[{i}] is non-finite ({v})"
-            )));
-        }
-    }
+    check_all_finite_f32(rewards, "compute_lambda_returns", "rewards")?;
+    check_all_finite_f32(bootstrap_values, "compute_lambda_returns", "bootstrap_values")?;
 
     let g = f64::from(gamma);
     let l = f64::from(lambda);
@@ -292,61 +269,17 @@ impl ValueHeadTrainConfig {
                 self.image_size
             )));
         }
-        if self.epochs == 0 {
-            return Err(WorldError::Invalid("ValueHeadTrainConfig: epochs must be >= 1".into()));
-        }
-        if self.batch_size == 0 {
-            return Err(WorldError::Invalid("ValueHeadTrainConfig: batch_size must be >= 1".into()));
-        }
-        if self.encode_batch_size == 0 {
-            return Err(WorldError::Invalid("ValueHeadTrainConfig: encode_batch_size must be >= 1".into()));
-        }
-        if self.context_len == 0 {
-            return Err(WorldError::Invalid("ValueHeadTrainConfig: context_len must be >= 1".into()));
-        }
-        if !self.gamma.is_finite() || !(0.0..=1.0).contains(&self.gamma) {
-            return Err(WorldError::Invalid(format!(
-                "ValueHeadTrainConfig: gamma must be finite and in [0.0, 1.0], got {}",
-                self.gamma
-            )));
-        }
-        if !self.lambda.is_finite() || !(0.0..=1.0).contains(&self.lambda) {
-            return Err(WorldError::Invalid(format!(
-                "ValueHeadTrainConfig: lambda must be finite and in [0.0, 1.0], got {}",
-                self.lambda
-            )));
-        }
-        if !self.target_ema_decay.is_finite() || !(0.0..=1.0).contains(&self.target_ema_decay) {
-            return Err(WorldError::Invalid(format!(
-                "ValueHeadTrainConfig: target_ema_decay must be finite and in [0.0, 1.0], got {}",
-                self.target_ema_decay
-            )));
-        }
-        if !self.lr.is_finite() || self.lr <= 0.0 {
-            return Err(WorldError::Invalid(format!(
-                "ValueHeadTrainConfig: lr must be finite and > 0.0, got {}",
-                self.lr
-            )));
-        }
-        if !self.lrf.is_finite() || self.lrf <= 0.0 || self.lrf > 1.0 {
-            return Err(WorldError::Invalid(format!(
-                "ValueHeadTrainConfig: lrf must be finite and in (0.0, 1.0], got {}",
-                self.lrf
-            )));
-        }
-        if !self.weight_decay.is_finite() || self.weight_decay < 0.0 {
-            return Err(WorldError::Invalid(format!(
-                "ValueHeadTrainConfig: weight_decay must be finite and >= 0.0, got {}",
-                self.weight_decay
-            )));
-        }
-        if !self.grad_clip.is_finite() || self.grad_clip <= 0.0 {
-            return Err(WorldError::Invalid(format!(
-                "ValueHeadTrainConfig: grad_clip must be finite and > 0.0, got {}",
-                self.grad_clip
-            )));
-        }
-        Ok(())
+        check_pos_usize(self.epochs, "ValueHeadTrainConfig: epochs")?;
+        check_pos_usize(self.batch_size, "ValueHeadTrainConfig: batch_size")?;
+        check_pos_usize(self.encode_batch_size, "ValueHeadTrainConfig: encode_batch_size")?;
+        check_pos_usize(self.context_len, "ValueHeadTrainConfig: context_len")?;
+        check_unit_f32(self.gamma, "ValueHeadTrainConfig: gamma")?;
+        check_unit_f32(self.lambda, "ValueHeadTrainConfig: lambda")?;
+        check_unit_f32(self.target_ema_decay, "ValueHeadTrainConfig: target_ema_decay")?;
+        check_finite_pos_f32(self.lr, "ValueHeadTrainConfig: lr")?;
+        check_half_open_f32(self.lrf, 1.0, "ValueHeadTrainConfig: lrf")?;
+        check_finite_nonneg_f32(self.weight_decay, "ValueHeadTrainConfig: weight_decay")?;
+        check_finite_pos_f32(self.grad_clip, "ValueHeadTrainConfig: grad_clip")
     }
 }
 
@@ -403,12 +336,7 @@ impl ValueEpisode {
                 self.dones.len()
             )));
         }
-        for (i, &r) in self.rewards.iter().enumerate() {
-            if !r.is_finite() {
-                return Err(WorldError::Invalid(format!("ValueEpisode: rewards[{i}] is non-finite ({r})")));
-            }
-        }
-        Ok(())
+        check_all_finite_f32(&self.rewards, "ValueEpisode", "rewards")
     }
 
     #[inline]
