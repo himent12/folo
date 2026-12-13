@@ -9,11 +9,12 @@
 use crate::image::Image;
 use crate::rng::Rng;
 use crate::synthetic::raster::{Canvas, Prim};
-use crate::world::boxes::{FrameBox, env_entity_classes, rect_to_frame_box};
+use crate::world::boxes::{FrameBox, env_entity_classes};
 use crate::world::env::{
-    EnvConfig, Environment, entity_paint, fill_canvas_rect, flat_paint, rect_prim, rgb_f32,
+    EnvConfig, Environment, clamp_axis, discrete_space, dist2, draw_hud_bar, entity, entity_paint,
+    fill_canvas_rect, flat_paint, impl_env_common, push_box, rect_prim, rgb_f32,
 };
-use crate::world::types::{Action, ActionSpace, DoneFlag, EntityState, StepInfo, StepOut, event};
+use crate::world::types::{Action, ActionSpace, DoneFlag, StepInfo, StepOut, event};
 
 const PLAYER_RGB: [u8; 3] = [30, 225, 245];
 const ENEMY_TOP_RGB: [u8; 3] = [235, 55, 75];
@@ -170,17 +171,10 @@ impl ShooterEnv {
             Action::Discrete(5) => (1.0, true),
             Action::Discrete(_) => (0.0, false),
             Action::Continuous(v) => {
-                let mv = v.first().copied().filter(|x| x.is_finite()).unwrap_or(0.0).clamp(-1.0, 1.0);
-                let fire = v.get(1).copied().filter(|x| x.is_finite()).unwrap_or(0.0) > 0.25;
-                (mv, fire)
+                (clamp_axis(v, 0), v.get(1).copied().filter(|x| x.is_finite()).unwrap_or(0.0) > 0.25)
             }
         }
     }
-}
-
-fn dist2(x0: f32, y0: f32, x1: f32, y1: f32) -> f32 {
-    let (dx, dy) = (x0 - x1, y0 - y1);
-    dx * dx + dy * dy
 }
 
 fn player_bolt_half_extents(r: f32) -> (f32, f32) {
@@ -198,29 +192,10 @@ fn diamond_poly(cx: f32, cy: f32, rx: f32, ry: f32) -> Prim {
 }
 
 impl Environment for ShooterEnv {
-    fn name(&self) -> &'static str {
-        "shooter"
-    }
-
-    fn resolution(&self) -> [u32; 2] {
-        self.cfg.resolution
-    }
-
-    fn fps(&self) -> f32 {
-        self.cfg.fps
-    }
+    impl_env_common!("shooter");
 
     fn action_space(&self) -> ActionSpace {
-        ActionSpace::Discrete {
-            names: vec![
-                "noop".into(),
-                "left".into(),
-                "right".into(),
-                "fire".into(),
-                "left_fire".into(),
-                "right_fire".into(),
-            ],
-        }
+        discrete_space(&["noop", "left", "right", "fire", "left_fire", "right_fire"])
     }
 
     fn reset(&mut self, seed: u64) -> StepOut {
@@ -431,11 +406,13 @@ impl Environment for ShooterEnv {
         let bar_x0 = w / 3;
         let bar_w = w.saturating_sub(bar_x0 + pad_x);
         if bar_w >= 4 {
-            fill_canvas_rect(&mut canvas, bar_x0, pip_y0, bar_x0 + bar_w, pip_y0 + pip_h, [0.12, 0.14, 0.22]);
-            let fill_w = (bar_w as f32 * (self.score.max(0.0) / 16.0).clamp(0.0, 1.0)).round() as usize;
-            if fill_w > 0 {
-                fill_canvas_rect(&mut canvas, bar_x0, pip_y0, bar_x0 + fill_w, pip_y0 + pip_h, HUD_SCORE_RGB);
-            }
+            draw_hud_bar(
+                &mut canvas,
+                [bar_x0, pip_y0, bar_w, pip_h],
+                self.score.max(0.0) / 16.0,
+                [0.12, 0.14, 0.22],
+                HUD_SCORE_RGB,
+            );
         }
 
         for a in self.aliens.iter().filter(|a| a.active) {
@@ -467,56 +444,24 @@ impl Environment for ShooterEnv {
     fn state_info(&self) -> StepInfo {
         let mut entities =
             Vec::with_capacity(1 + self.aliens.len() + self.player_bullets.len() + self.enemy_bullets.len());
-        entities.push(EntityState {
-            id: 0,
-            kind: "player".into(),
-            x: self.player_x,
-            y: self.player_y,
-            vx: self.player_vx,
-            vy: 0.0,
-            radius: self.player_r,
-            color_rgb: PLAYER_RGB,
-            active: self.lives > 0,
-        });
+        entities.push(entity(
+            0,
+            "player",
+            [self.player_x, self.player_y],
+            [self.player_vx, 0.0],
+            self.player_r,
+            PLAYER_RGB,
+            self.lives > 0,
+        ));
         for a in &self.aliens {
-            let (vx, vy) = if a.active { (self.last_enemy_vx, self.last_enemy_vy) } else { (0.0, 0.0) };
-            entities.push(EntityState {
-                id: a.id,
-                kind: "enemy".into(),
-                x: a.x,
-                y: a.y,
-                vx,
-                vy,
-                radius: a.r,
-                color_rgb: a.color,
-                active: a.active,
-            });
+            let vel = if a.active { [self.last_enemy_vx, self.last_enemy_vy] } else { [0.0, 0.0] };
+            entities.push(entity(a.id, "enemy", [a.x, a.y], vel, a.r, a.color, a.active));
         }
         for b in &self.player_bullets {
-            entities.push(EntityState {
-                id: b.id,
-                kind: "player_bullet".into(),
-                x: b.x,
-                y: b.y,
-                vx: 0.0,
-                vy: b.vy,
-                radius: b.r,
-                color_rgb: PLAYER_BOLT_RGB,
-                active: true,
-            });
+            entities.push(entity(b.id, "player_bullet", [b.x, b.y], [0.0, b.vy], b.r, PLAYER_BOLT_RGB, true));
         }
         for b in &self.enemy_bullets {
-            entities.push(EntityState {
-                id: b.id,
-                kind: "enemy_bullet".into(),
-                x: b.x,
-                y: b.y,
-                vx: 0.0,
-                vy: b.vy,
-                radius: b.r,
-                color_rgb: ENEMY_BOLT_RGB,
-                active: true,
-            });
+            entities.push(entity(b.id, "enemy_bullet", [b.x, b.y], [0.0, b.vy], b.r, ENEMY_BOLT_RGB, true));
         }
         StepInfo { step: self.step_count, score: self.score, events: self.last_events, entities }
     }
@@ -527,58 +472,39 @@ impl Environment for ShooterEnv {
         if res[0] == 0 || res[1] == 0 || classes.is_empty() {
             return Vec::new();
         }
-        let class_id = |name: &str| classes.iter().position(|&c| c == name).map(|i| i as u32);
         let mut boxes =
             Vec::with_capacity(1 + self.aliens.len() + self.player_bullets.len() + self.enemy_bullets.len());
-
-        if self.lives > 0
-            && let Some(cid) = class_id("player")
-        {
+        if self.lives > 0 {
             let r = self.player_r;
-            if let Some(fb) = rect_to_frame_box(
-                cid,
-                self.player_x - r * 1.10,
-                self.player_y - r * 1.15,
-                self.player_x + r * 1.10,
-                self.player_y + r * 0.85,
+            push_box(
+                &mut boxes,
+                classes,
+                "player",
+                [
+                    self.player_x - r * 1.10,
+                    self.player_y - r * 1.15,
+                    self.player_x + r * 1.10,
+                    self.player_y + r * 0.85,
+                ],
                 res,
-            ) {
-                boxes.push(fb);
-            }
+            );
         }
-        if let Some(cid) = class_id("enemy") {
-            for a in self.aliens.iter().filter(|a| a.active) {
-                if let Some(fb) = rect_to_frame_box(
-                    cid,
-                    a.x - a.r * 1.1,
-                    a.y - a.r * 0.9,
-                    a.x + a.r * 1.1,
-                    a.y + a.r * 0.9,
-                    res,
-                ) {
-                    boxes.push(fb);
-                }
-            }
+        for a in self.aliens.iter().filter(|a| a.active) {
+            push_box(
+                &mut boxes,
+                classes,
+                "enemy",
+                [a.x - a.r * 1.1, a.y - a.r * 0.9, a.x + a.r * 1.1, a.y + a.r * 0.9],
+                res,
+            );
         }
-        if let Some(cid) = class_id("player_bullet") {
-            for b in &self.player_bullets {
-                let (hw, hh) = player_bolt_half_extents(b.r);
-                if let Some(fb) = rect_to_frame_box(cid, b.x - hw, b.y - hh, b.x + hw, b.y + hh, res) {
-                    boxes.push(fb);
-                }
-            }
+        for b in &self.player_bullets {
+            let (hw, hh) = player_bolt_half_extents(b.r);
+            push_box(&mut boxes, classes, "player_bullet", [b.x - hw, b.y - hh, b.x + hw, b.y + hh], res);
         }
-        if let Some(cid) = class_id("enemy_bullet") {
-            for b in &self.enemy_bullets {
-                if let Some(fb) = rect_to_frame_box(cid, b.x - b.r, b.y - b.r, b.x + b.r, b.y + b.r, res) {
-                    boxes.push(fb);
-                }
-            }
+        for b in &self.enemy_bullets {
+            push_box(&mut boxes, classes, "enemy_bullet", [b.x - b.r, b.y - b.r, b.x + b.r, b.y + b.r], res);
         }
         boxes
-    }
-
-    fn clone_box(&self) -> Box<dyn Environment> {
-        Box::new(self.clone())
     }
 }

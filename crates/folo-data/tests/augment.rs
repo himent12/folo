@@ -305,65 +305,134 @@ fn edge_sizes_empty_labels_oob_mosaic_and_formats_end_to_end() {
 }
 
 #[test]
-fn loader_mixup_fused_matches_apply_bit_exact() {
-    let ds = Arc::new(InMemoryDataset {
+fn fused_planar_loader_matches_apply_bit_exact() {
+    let ds1 = Arc::new(InMemoryDataset {
         samples: (0..6).map(|k| random_rect_sample(200 + k, 150 + 17 * k as u32, 110, 4)).collect(),
         classes: vec!["a".into(); 4],
         split: Split::Train,
     });
-    for (mosaic, degrees) in [(1.0f32, 0.0f32), (0.0, 0.0), (1.0, 12.0), (0.0, 12.0)] {
-        let aug = AugmentConfig {
-            mosaic,
+    let ds2 = Arc::new(InMemoryDataset {
+        samples: (0..6).map(|k| random_rect_sample(400 + k, 130 + 19 * k as u32, 96, 4)).collect(),
+        classes: vec!["a".into(); 4],
+        split: Split::Train,
+    });
+    let configs1 = [
+        AugmentConfig { mosaic: 1.0, mixup: 1.0, flipud: 0.5, fliplr: 0.5, ..Default::default() },
+        AugmentConfig { mosaic: 0.0, mixup: 1.0, flipud: 0.5, fliplr: 0.5, ..Default::default() },
+        AugmentConfig {
+            mosaic: 1.0,
             mixup: 1.0,
-            degrees,
-            shear: if degrees > 0.0 { 3.0 } else { 0.0 },
+            degrees: 12.0,
+            shear: 3.0,
             flipud: 0.5,
             fliplr: 0.5,
             ..Default::default()
-        };
-        let t = TrainTransform::train(96, aug, 0, 0);
-        for u8_images in [true, false] {
-            let loader = DataLoader::new(
-                ds.clone(),
-                LoaderConfig {
-                    batch_size: 3,
-                    imgsz: 96,
-                    workers: 2,
-                    shuffle: true,
-                    seed: 77,
-                    augment: Some(aug),
-                    u8_images,
-                    ..Default::default()
-                },
-            )
-            .unwrap();
-            let order = loader.order(0);
-            let (plane, mut pos) = (96 * 96, 0usize);
-            for batch in loader.epoch(0) {
-                let batch = batch.unwrap();
-                for k in 0..batch.len() {
-                    let want = t
-                        .apply_dataset(ds.as_ref(), order[pos], &mut Rng::derive(&[77, 0, pos as u64]))
-                        .unwrap();
-                    let off = k * 3 * plane;
-                    let pxs = want.sample.image.data.as_chunks::<3>().0;
-                    if u8_images {
-                        let mut ref_u8 = vec![0u8; 3 * plane];
-                        for (i, px) in pxs.iter().enumerate() {
-                            (ref_u8[i], ref_u8[plane + i], ref_u8[2 * plane + i]) = (px[0], px[1], px[2]);
+        },
+        AugmentConfig {
+            mosaic: 0.0,
+            mixup: 1.0,
+            degrees: 12.0,
+            shear: 3.0,
+            flipud: 0.5,
+            fliplr: 0.5,
+            ..Default::default()
+        },
+    ];
+    let configs2 = [
+        AugmentConfig { copy_paste: 1.0, fliplr: 0.5, flipud: 0.5, ..Default::default() },
+        AugmentConfig { copy_paste: 1.0, mixup: 1.0, degrees: 7.0, ..Default::default() },
+        AugmentConfig { blur_prob: 1.0, fliplr: 0.5, ..Default::default() },
+        AugmentConfig { gray_prob: 1.0, fliplr: 0.5, flipud: 0.5, ..Default::default() },
+        AugmentConfig { erasing_prob: 1.0, fliplr: 0.5, flipud: 0.5, ..Default::default() },
+        AugmentConfig { mixup: 1.0, erasing_prob: 1.0, ..Default::default() },
+        AugmentConfig { mixup: 1.0, blur_prob: 1.0, gray_prob: 1.0, erasing_prob: 1.0, ..Default::default() },
+        AugmentConfig {
+            copy_paste: 1.0,
+            mixup: 0.5,
+            blur_prob: 0.5,
+            gray_prob: 0.5,
+            erasing_prob: 0.5,
+            degrees: 8.0,
+            shear: 2.0,
+            fliplr: 0.5,
+            flipud: 0.5,
+            ..Default::default()
+        },
+        AugmentConfig {
+            mosaic: 0.0,
+            blur_prob: 1.0,
+            gray_prob: 1.0,
+            erasing_prob: 1.0,
+            ..Default::default()
+        },
+    ];
+    for (ds, seed, configs) in [(ds1, 77u64, &configs1[..]), (ds2, 101u64, &configs2[..])] {
+        for &aug in configs {
+            let t = TrainTransform::train(96, aug, 0, 0);
+            for u8_images in [true, false] {
+                let loader = DataLoader::new(
+                    ds.clone(),
+                    LoaderConfig {
+                        batch_size: 3,
+                        imgsz: 96,
+                        workers: 2,
+                        shuffle: true,
+                        seed,
+                        augment: Some(aug),
+                        u8_images,
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+                let order = loader.order(0);
+                let (plane, mut pos) = (96 * 96, 0usize);
+                for batch in loader.epoch(0) {
+                    let batch = batch.unwrap();
+                    for k in 0..batch.len() {
+                        let want = t
+                            .apply_dataset(ds.as_ref(), order[pos], &mut Rng::derive(&[seed, 0, pos as u64]))
+                            .unwrap();
+                        let got_boxes: Vec<[f32; 5]> = batch
+                            .targets
+                            .iter()
+                            .filter(|row| row[0] as usize == k)
+                            .map(|row| [row[1], row[2], row[3], row[4], row[5]])
+                            .collect();
+                        let want_boxes: Vec<[f32; 5]> = want
+                            .sample
+                            .boxes
+                            .iter()
+                            .map(|b| [b.class as f32, b.cx, b.cy, b.w, b.h])
+                            .collect();
+                        assert_eq!(got_boxes.len(), want_boxes.len(), "boxes len mismatch for {aug:?}");
+                        for (gb, wb) in got_boxes.iter().zip(&want_boxes) {
+                            assert!(
+                                gb.iter().zip(wb).all(|(a, b)| a.to_bits() == b.to_bits()),
+                                "box bits mismatch for {aug:?}"
+                            );
                         }
-                        assert_eq!(&batch.images_u8[off..off + 3 * plane], &ref_u8[..]);
-                    } else {
-                        let mut ref_f32 = vec![0f32; 3 * plane];
-                        for (i, px) in pxs.iter().enumerate() {
-                            (ref_f32[i], ref_f32[plane + i], ref_f32[2 * plane + i]) =
-                                (px[0] as f32 / 255.0, px[1] as f32 / 255.0, px[2] as f32 / 255.0);
+                        let off = k * 3 * plane;
+                        let pxs = want.sample.image.data.as_chunks::<3>().0;
+                        if u8_images {
+                            let mut ref_u8 = vec![0u8; 3 * plane];
+                            for (i, px) in pxs.iter().enumerate() {
+                                (ref_u8[i], ref_u8[plane + i], ref_u8[2 * plane + i]) = (px[0], px[1], px[2]);
+                            }
+                            assert_eq!(&batch.images_u8[off..off + 3 * plane], &ref_u8[..], "u8 {aug:?}");
+                        } else {
+                            let mut ref_f32 = vec![0f32; 3 * plane];
+                            for (i, px) in pxs.iter().enumerate() {
+                                (ref_f32[i], ref_f32[plane + i], ref_f32[2 * plane + i]) =
+                                    (px[0] as f32 / 255.0, px[1] as f32 / 255.0, px[2] as f32 / 255.0);
+                            }
+                            let got = &batch.images[off..off + 3 * plane];
+                            assert!(
+                                got.iter().zip(&ref_f32).all(|(a, b)| a.to_bits() == b.to_bits()),
+                                "f32 {aug:?}"
+                            );
                         }
-                        let got = &batch.images[off..off + 3 * plane];
-                        assert_eq!(got.len(), ref_f32.len());
-                        assert!(got.iter().zip(&ref_f32).all(|(a, b)| a.to_bits() == b.to_bits()));
+                        pos += 1;
                     }
-                    pos += 1;
                 }
             }
         }
@@ -438,109 +507,6 @@ fn copy_paste_ioa_guard_clipping_determinism_and_close_mosaic() {
         .map(Result::unwrap)
         .collect();
     assert_eq!(uncached, cached, "CacheMode::Ram must match uncached with copy_paste");
-}
-
-#[test]
-fn copy_paste_and_photometric_fused_planar_match_apply_bit_exact() {
-    let ds = Arc::new(InMemoryDataset {
-        samples: (0..6).map(|k| random_rect_sample(400 + k, 130 + 19 * k as u32, 96, 4)).collect(),
-        classes: vec!["a".into(); 4],
-        split: Split::Train,
-    });
-    let configs = [
-        AugmentConfig { copy_paste: 1.0, fliplr: 0.5, flipud: 0.5, ..Default::default() },
-        AugmentConfig { copy_paste: 1.0, mixup: 1.0, degrees: 7.0, ..Default::default() },
-        AugmentConfig { blur_prob: 1.0, fliplr: 0.5, ..Default::default() },
-        AugmentConfig { gray_prob: 1.0, fliplr: 0.5, flipud: 0.5, ..Default::default() },
-        AugmentConfig { erasing_prob: 1.0, fliplr: 0.5, flipud: 0.5, ..Default::default() },
-        AugmentConfig { mixup: 1.0, erasing_prob: 1.0, ..Default::default() },
-        AugmentConfig { mixup: 1.0, blur_prob: 1.0, gray_prob: 1.0, erasing_prob: 1.0, ..Default::default() },
-        AugmentConfig {
-            copy_paste: 1.0,
-            mixup: 0.5,
-            blur_prob: 0.5,
-            gray_prob: 0.5,
-            erasing_prob: 0.5,
-            degrees: 8.0,
-            shear: 2.0,
-            fliplr: 0.5,
-            flipud: 0.5,
-            ..Default::default()
-        },
-        AugmentConfig {
-            mosaic: 0.0,
-            blur_prob: 1.0,
-            gray_prob: 1.0,
-            erasing_prob: 1.0,
-            ..Default::default()
-        },
-    ];
-    for aug in configs {
-        let t = TrainTransform::train(96, aug, 0, 0);
-        for u8_images in [true, false] {
-            let loader = DataLoader::new(
-                ds.clone(),
-                LoaderConfig {
-                    batch_size: 3,
-                    imgsz: 96,
-                    workers: 2,
-                    seed: 101,
-                    augment: Some(aug),
-                    u8_images,
-                    ..Default::default()
-                },
-            )
-            .unwrap();
-            let order = loader.order(0);
-            let (plane, mut pos) = (96 * 96, 0usize);
-            for batch in loader.epoch(0) {
-                let batch = batch.unwrap();
-                for k in 0..batch.len() {
-                    let want = t
-                        .apply_dataset(ds.as_ref(), order[pos], &mut Rng::derive(&[101, 0, pos as u64]))
-                        .unwrap();
-                    // Targets match bit-for-bit.
-                    let got_boxes: Vec<[f32; 5]> = batch
-                        .targets
-                        .iter()
-                        .filter(|row| row[0] as usize == k)
-                        .map(|row| [row[1], row[2], row[3], row[4], row[5]])
-                        .collect();
-                    let want_boxes: Vec<[f32; 5]> =
-                        want.sample.boxes.iter().map(|b| [b.class as f32, b.cx, b.cy, b.w, b.h]).collect();
-                    assert_eq!(got_boxes.len(), want_boxes.len(), "boxes len mismatch for {aug:?}");
-                    for (gb, wb) in got_boxes.iter().zip(&want_boxes) {
-                        assert!(
-                            gb.iter().zip(wb).all(|(a, b)| a.to_bits() == b.to_bits()),
-                            "box bits mismatch for {aug:?}"
-                        );
-                    }
-                    // Pixels match bit-for-bit.
-                    let off = k * 3 * plane;
-                    let pxs = want.sample.image.data.as_chunks::<3>().0;
-                    if u8_images {
-                        let mut ref_u8 = vec![0u8; 3 * plane];
-                        for (i, px) in pxs.iter().enumerate() {
-                            (ref_u8[i], ref_u8[plane + i], ref_u8[2 * plane + i]) = (px[0], px[1], px[2]);
-                        }
-                        assert_eq!(&batch.images_u8[off..off + 3 * plane], &ref_u8[..], "u8 {aug:?}");
-                    } else {
-                        let mut ref_f32 = vec![0f32; 3 * plane];
-                        for (i, px) in pxs.iter().enumerate() {
-                            (ref_f32[i], ref_f32[plane + i], ref_f32[2 * plane + i]) =
-                                (px[0] as f32 / 255.0, px[1] as f32 / 255.0, px[2] as f32 / 255.0);
-                        }
-                        let got = &batch.images[off..off + 3 * plane];
-                        assert!(
-                            got.iter().zip(&ref_f32).all(|(a, b)| a.to_bits() == b.to_bits()),
-                            "f32 {aug:?}"
-                        );
-                    }
-                    pos += 1;
-                }
-            }
-        }
-    }
 }
 
 #[test]

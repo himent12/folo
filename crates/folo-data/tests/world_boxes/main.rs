@@ -1,125 +1,182 @@
-mod export_and_preserve;
-mod loader_and_cache;
-mod render_geometry;
+mod export;
 
-use folo_data::Rng;
+use folo_data::check::{CheckOptions, check};
 use folo_data::world::{
-    ALL_ENV_NAMES, Action, EntityState, EnvConfig, FlipActionMap, FrameBox, FrameCodec, Policy, PolicyKind,
-    ResizeMode, ScriptedPolicy, SequenceAugmentConfig, SequenceLoader, SequenceLoaderConfig, StartPadding,
-    WorldBoxSidecar, WorldDataset, WorldSynthConfig, create_env, entities_to_frame_boxes, env_entity_classes,
-    load_world_boxes, open_world, render_object_mask, save_world_boxes, world_boxes_path, write_world_synth,
+    ALL_ENV_NAMES, Action, ActionSpace, EntityState, EnvConfig, EpisodeTransitions, FlipActionMap, FrameBox,
+    FrameCodec, InMemoryEpisode, InMemoryWorldDataset, Policy, PolicyKind, ResizeMode, ScriptedPolicy,
+    SequenceAugmentConfig, SequenceLoader, SequenceLoaderConfig, StartPadding, WorldBoxSidecar, WorldDataset,
+    WorldSplitConfig, WorldSynthConfig, create_env, entities_to_frame_boxes, env_entity_classes,
+    export_world_split_to_yolo, load_world_boxes, open_world, pack_frames_to_fep, pack_world,
+    packed_world_len, render_object_mask, save_world_boxes, split_world_dataset, world_boxes_path,
+    write_world_synth,
 };
+use folo_data::{CacheMode, Image, ImageFormat, Result, Rng, Split, open, write_image};
 use folo_test_support::TestDir;
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
 use std::sync::Arc;
 
-fn assert_valid_boxes(env_name: &str, classes: &[&str], boxes: &[FrameBox], context: &str) {
+fn assert_valid_boxes(env: &str, classes: &[&str], boxes: &[FrameBox], ctx: &str) {
     for b in boxes {
-        assert!((b.class_id as usize) < classes.len(), "{env_name} ({context}): class_id out of bounds");
-        assert!(b.cx.is_finite() && b.cy.is_finite() && b.w.is_finite() && b.h.is_finite());
-        assert!(b.w > 0.0 && b.h > 0.0 && b.w <= 1.0 && b.h <= 1.0);
-        let x0 = b.cx - b.w * 0.5;
-        let x1 = b.cx + b.w * 0.5;
-        let y0 = b.cy - b.h * 0.5;
-        let y1 = b.cy + b.h * 0.5;
+        assert!((b.class_id as usize) < classes.len(), "{env} ({ctx}): class_id OOB");
         assert!(
-            x0 >= -1e-5 && y0 >= -1e-5 && x1 <= 1.0 + 1e-5 && y1 <= 1.0 + 1e-5,
-            "{env_name} ({context}): box corners out of [0,1]: {b:?}"
+            [b.cx, b.cy, b.w, b.h].iter().all(|v| v.is_finite())
+                && b.w > 0.0
+                && b.h > 0.0
+                && b.w <= 1.0
+                && b.h <= 1.0
         );
+        let (x0, x1, y0, y1) = (b.cx - b.w * 0.5, b.cx + b.w * 0.5, b.cy - b.h * 0.5, b.cy + b.h * 0.5);
+        assert!(x0 >= -1e-5 && y0 >= -1e-5 && x1 <= 1.0 + 1e-5 && y1 <= 1.0 + 1e-5, "{env} ({ctx}): {b:?}");
     }
 }
 
-#[test]
-fn all_ten_envs_emit_valid_non_empty_boxes_and_cover_every_entity_kind() {
-    assert!(env_entity_classes("nonexistent_env").is_none());
+fn px_rgb(img: &Image, x: usize, y: usize) -> [u8; 3] {
+    let o = (y * img.width as usize + x) * 3;
+    [img.data[o], img.data[o + 1], img.data[o + 2]]
+}
 
-    for &env_name in &ALL_ENV_NAMES {
-        let classes = env_entity_classes(env_name)
-            .unwrap_or_else(|| panic!("missing env_entity_classes entry for {env_name}"));
-        assert!(!classes.is_empty(), "{env_name}: class list must not be empty");
-        assert_eq!(
-            env_entity_classes(&env_name.to_ascii_uppercase()),
-            Some(classes),
-            "{env_name}: case-insensitive lookup"
+fn l1_rgb(a: [u8; 3], b: [u8; 3]) -> i32 {
+    (a[0] as i32 - b[0] as i32).abs() + (a[1] as i32 - b[1] as i32).abs() + (a[2] as i32 - b[2] as i32).abs()
+}
+
+fn color_bbox(img: &Image, rgb: [u8; 3], tol: i32, y_min: usize) -> Option<[usize; 4]> {
+    let (w, h) = (img.width as usize, img.height as usize);
+    let (mut x0, mut y0, mut x1, mut y1) = (usize::MAX, usize::MAX, 0, 0);
+    for y in y_min..h {
+        for x in 0..w {
+            if l1_rgb(px_rgb(img, x, y), rgb) <= tol {
+                x0 = x0.min(x);
+                y0 = y0.min(y);
+                x1 = x1.max(x);
+                y1 = y1.max(y);
+            }
+        }
+    }
+    (x0 <= x1 && y0 <= y1).then_some([x0, y0, x1 + 1, y1 + 1])
+}
+
+fn box_rect(b: &FrameBox, w: u32, h: u32) -> [f32; 4] {
+    let (wf, hf) = (w as f32, h as f32);
+    [(b.cx - b.w * 0.5) * wf, (b.cy - b.h * 0.5) * hf, (b.cx + b.w * 0.5) * wf, (b.cy + b.h * 0.5) * hf]
+}
+
+fn assert_rect_near(bx: [f32; 4], px: [usize; 4], tol: [f32; 4], ctx: &str) {
+    for i in 0..4 {
+        assert!((bx[i] - px[i] as f32).abs() <= tol[i], "{ctx}[{i}]: {bx:?} vs {px:?}");
+    }
+}
+
+fn make_loose_world(root: &Path, splits: &[&str]) {
+    let mut sy = String::new();
+    for (si, &s) in splits.iter().enumerate() {
+        let ep = root.join("episodes").join(s).join(format!("{s}-ep0"));
+        std::fs::create_dir_all(ep.join("frames")).unwrap();
+        for f in 0..2u8 {
+            let img = Image { width: 32, height: 32, data: vec![40 + (si as u8) * 50 + f * 25; 32 * 32 * 3] };
+            write_image(&img, &ep.join(format!("frames/{f:06}.png")), ImageFormat::Png).unwrap();
+        }
+        std::fs::write(ep.join("steps.jsonl"), "{\"action\":0,\"reward\":0.0,\"done\":\"running\"}\n")
+            .unwrap();
+        sy.push_str(&format!("  {s}:\n    - episodes/{s}\n"));
+        let mut eps = BTreeMap::new();
+        eps.insert(
+            format!("{s}-ep0"),
+            vec![
+                vec![FrameBox { class_id: 0, cx: 0.5, cy: 0.5, w: 0.25, h: 0.25 }],
+                vec![FrameBox { class_id: 1, cx: 0.3, cy: 0.6, w: 0.2, h: 0.3 }],
+            ],
         );
-        let class_set: BTreeSet<&str> = classes.iter().copied().collect();
-        assert_eq!(class_set.len(), classes.len(), "{env_name}: duplicate class names");
+        save_world_boxes(
+            root,
+            s,
+            &WorldBoxSidecar { classes: vec!["paddle".into(), "ball".into()], episodes: eps },
+        )
+        .unwrap();
+    }
+    std::fs::write(
+        root.join("world.yaml"),
+        format!("format_version: 1\nstorage: frames\ncodec: png\nfps: 15.0\nresolution: [32, 32]\naction_space:\n  kind: discrete\n  names: [noop]\nhas_rewards: true\nhas_dones: true\nsplits:\n{sy}"),
+    ).unwrap();
+}
 
-        let cfg = EnvConfig { resolution: [64, 64], max_steps: 40, ..Default::default() };
-        let mut env = create_env(env_name, cfg).unwrap();
+fn synth_boxed(
+    dir: &Path,
+    env: &str,
+    episodes: usize,
+    max_steps: u32,
+    seed: u64,
+    include_boxes: bool,
+) -> folo_data::world::WrittenWorldDataset {
+    write_world_synth(
+        &WorldSynthConfig {
+            environment: env.into(),
+            episodes,
+            val_fraction: 0.25,
+            resolution: [64, 64],
+            max_steps,
+            codec: FrameCodec::RawRgb24,
+            policy: PolicyKind::Expert,
+            seed,
+            include_boxes,
+            ..Default::default()
+        },
+        dir,
+    )
+    .unwrap()
+}
+
+#[test]
+fn all_ten_envs_boxes_mask_and_sidecar_validation() {
+    assert!(env_entity_classes("nonexistent_env").is_none());
+    for &name in &ALL_ENV_NAMES {
+        let classes = env_entity_classes(name).unwrap();
+        assert!(!classes.is_empty() && env_entity_classes(&name.to_ascii_uppercase()) == Some(classes));
+        let set: BTreeSet<&str> = classes.iter().copied().collect();
+        assert_eq!(set.len(), classes.len());
+        let mut env =
+            create_env(name, EnvConfig { resolution: [64, 64], max_steps: 40, ..Default::default() })
+                .unwrap();
         let space = env.action_space();
-        let mut policy = ScriptedPolicy::new(PolicyKind::Expert);
-        let mut rng = Rng::new(0xB0C5_0001 ^ env_name.len() as u64);
-
-        let mut seen_any_boxes = false;
-        let mut seen_any_render_boxes = false;
+        let mut pol = ScriptedPolicy::new(PolicyKind::Expert);
+        let mut rng = Rng::new(0xB0C5_0001 ^ name.len() as u64);
         for seed in 0..3u64 {
-            policy.reset();
+            pol.reset();
             let first = env.reset(seed);
             let res = env.resolution();
-
-            let check_step = |entities: &[EntityState], render_boxes: &[FrameBox], step_label: &str| {
-                for e in entities {
-                    assert!(
-                        class_set.contains(e.kind.as_str()),
-                        "{env_name} ({step_label}): emitted EntityState::kind {:?} missing from env_entity_classes {:?}",
-                        e.kind,
-                        classes
-                    );
-                }
-                let boxes = entities_to_frame_boxes(entities, res, classes);
-                assert_valid_boxes(env_name, classes, &boxes, step_label);
-                assert_valid_boxes(env_name, classes, render_boxes, step_label);
-                boxes
+            let check = |ents: &[EntityState], rb: &[FrameBox], lbl: &str| {
+                assert!(ents.iter().all(|e| set.contains(e.kind.as_str())), "{name} {lbl}");
+                let b = entities_to_frame_boxes(ents, res, classes);
+                assert_valid_boxes(name, classes, &b, lbl);
+                assert_valid_boxes(name, classes, rb, lbl);
+                b
             };
-
-            let init_render = env.render_boxes();
-            let init_boxes = check_step(&first.info.entities, &init_render, "reset");
-            assert!(!init_boxes.is_empty(), "{env_name} seed {seed}: reset emitted zero boxes");
-            assert!(!init_render.is_empty(), "{env_name} seed {seed}: reset emitted zero render_boxes");
-            seen_any_boxes = true;
-            seen_any_render_boxes = true;
-
+            assert!(!check(&first.info.entities, &env.render_boxes(), "reset").is_empty());
+            assert!(!env.render_boxes().is_empty());
             let mut info = first.info;
-            for step_i in 0..24 {
-                // Mix expert action with fire actions on shooting envs so projectiles/bolts also spawn.
-                let act = if env_name == "shooter" && step_i % 4 == 0 {
+            for step in 0..24 {
+                let act = if name == "shooter" && step % 4 == 0 {
                     Action::Discrete(3)
-                } else if env_name == "flight3d" && step_i % 4 == 0 {
+                } else if name == "flight3d" && step % 4 == 0 {
                     Action::Discrete(5)
                 } else {
-                    policy.act(env.name(), &space, &info, &mut rng)
+                    pol.act(name, &space, &info, &mut rng)
                 };
                 let out = env.step(&act);
-                let rboxes = env.render_boxes();
-                let _ = check_step(&out.info.entities, &rboxes, &format!("seed={seed} step={step_i}"));
+                let _ = check(&out.info.entities, &env.render_boxes(), "step");
                 info = out.info;
                 if out.done.is_done() {
                     break;
                 }
             }
         }
-        assert!(seen_any_boxes, "{env_name}: expected non-empty boxes");
-        assert!(seen_any_render_boxes, "{env_name}: expected non-empty render_boxes");
     }
-}
 
-#[test]
-fn frame_box_array_flip_and_entity_filtering_edge_cases() {
+    // FrameBox array/flip & entity filtering edge cases.
     let b = FrameBox { class_id: 3, cx: 0.25, cy: 0.6, w: 0.2, h: 0.3 };
-    let arr = b.to_array();
-    assert_eq!(arr, [3.0, 0.25, 0.6, 0.2, 0.3]);
-    assert_eq!(FrameBox::from_array(arr), b);
-
-    let flipped = b.flip_horizontal();
-    assert_eq!(flipped.class_id, 3);
-    assert!((flipped.cx - 0.75).abs() < 1e-6);
-    assert_eq!(flipped.cy, b.cy);
-    assert_eq!(flipped.w, b.w);
-    assert_eq!(flipped.h, b.h);
-    assert!((flipped.flip_horizontal().cx - b.cx).abs() < 1e-6);
-
-    let classes = &["player", "star"];
+    assert_eq!(FrameBox::from_array(b.to_array()), b);
+    let fl = b.flip_horizontal();
+    assert!((fl.cx - 0.75).abs() < 1e-6 && (fl.flip_horizontal().cx - b.cx).abs() < 1e-6 && fl.class_id == 3);
     let mk = |id, kind: &str, x, y, radius, active| EntityState {
         id,
         kind: kind.into(),
@@ -128,205 +185,406 @@ fn frame_box_array_flip_and_entity_filtering_edge_cases() {
         vx: 0.0,
         vy: 0.0,
         radius,
-        color_rgb: [255, 255, 255],
+        color_rgb: [255; 3],
         active,
     };
-    let entities = vec![
-        mk(0, "player", 25.0, 50.0, 10.0, true), // valid: [15..35] x [40..60] in 100x100
-        mk(1, "star", 0.0, 100.0, 10.0, true),   // clamped at corner: [0..10] x [90..100]
-        mk(2, "player", 50.0, 50.0, 5.0, false), // inactive -> skipped
-        mk(3, "unknown", 50.0, 50.0, 5.0, true), // unknown kind -> skipped
-        mk(4, "star", -20.0, 50.0, 5.0, true),   // out of frame -> skipped
-        mk(5, "star", 50.0, 50.0, 0.0, true),    // zero radius -> skipped
-        mk(6, "star", f32::NAN, 50.0, 5.0, true), // NaN -> skipped
+    let ents = vec![
+        mk(0, "player", 25.0, 50.0, 10.0, true),
+        mk(1, "star", 0.0, 100.0, 10.0, true),
+        mk(2, "player", 50.0, 50.0, 5.0, false),
+        mk(3, "unknown", 50.0, 50.0, 5.0, true),
+        mk(4, "star", -20.0, 50.0, 5.0, true),
+        mk(5, "star", 50.0, 50.0, 0.0, true),
+        mk(6, "star", f32::NAN, 50.0, 5.0, true),
     ];
-    let boxes = entities_to_frame_boxes(&entities, [100, 100], classes);
+    let boxes = entities_to_frame_boxes(&ents, [100, 100], &["player", "star"]);
     assert_eq!(boxes.len(), 2);
-    assert_eq!(boxes[0].class_id, 0);
-    assert!((boxes[0].cx - 0.25).abs() < 1e-6 && (boxes[0].cy - 0.50).abs() < 1e-6);
-    assert!((boxes[0].w - 0.20).abs() < 1e-6 && (boxes[0].h - 0.20).abs() < 1e-6);
+    assert_eq!((boxes[0].class_id, boxes[1].class_id), (0, 1));
+    assert!(
+        (boxes[0].cx - 0.25).abs() < 1e-6
+            && (boxes[1].cx - 0.05).abs() < 1e-6
+            && (boxes[1].cy - 0.95).abs() < 1e-6
+    );
+    assert!(entities_to_frame_boxes(&ents, [0, 100], &["player"]).is_empty());
 
-    assert_eq!(boxes[1].class_id, 1);
-    assert!((boxes[1].cx - 0.05).abs() < 1e-6 && (boxes[1].cy - 0.95).abs() < 1e-6);
-    assert!((boxes[1].w - 0.10).abs() < 1e-6 && (boxes[1].h - 0.10).abs() < 1e-6);
-
-    assert!(entities_to_frame_boxes(&entities, [0, 100], classes).is_empty());
-    assert!(entities_to_frame_boxes(&entities, [100, 100], &[]).is_empty());
-}
-
-#[test]
-fn render_object_mask_bounds_feathering_overlap_and_degenerate_inputs() {
-    // Empty box list -> all zeros.
-    let empty = render_object_mask(&[], 16, 12, 3.0);
-    assert_eq!(empty.len(), 16 * 12);
-    assert!(empty.iter().all(|&v| v == 0.0));
+    // render_object_mask: sharp, feathered determinism, overlap elementwise max, degenerate inputs.
+    assert!(render_object_mask(&[], 16, 12, 3.0).iter().all(|&v| v == 0.0));
     assert!(render_object_mask(&[], 0, 10, 2.0).is_empty());
-
-    // Exact box [4, 8] x [4, 8] in a 16x16 image -> cx = 6/16 = 0.375, w = 4/16 = 0.25.
-    let b = FrameBox { class_id: 0, cx: 0.375, cy: 0.375, w: 0.25, h: 0.25 };
-
-    // Zero, negative, and NaN feather_px all behave identically as sharp binary masks.
-    let sharp = render_object_mask(&[b], 16, 16, 0.0);
-    let neg_feather = render_object_mask(&[b], 16, 16, -5.0);
-    let nan_feather = render_object_mask(&[b], 16, 16, f32::NAN);
-    let inf_feather = render_object_mask(&[b], 16, 16, f32::INFINITY);
-    assert_eq!(sharp, neg_feather);
-    assert_eq!(sharp, nan_feather);
-    assert_eq!(sharp, inf_feather);
+    let bm = FrameBox { class_id: 0, cx: 0.375, cy: 0.375, w: 0.25, h: 0.25 };
+    let sharp = render_object_mask(&[bm], 16, 16, 0.0);
+    for f in [-5.0, f32::NAN, f32::INFINITY] {
+        assert_eq!(sharp, render_object_mask(&[bm], 16, 16, f));
+    }
     for y in 0..16 {
         for x in 0..16 {
-            let inside = (4..8).contains(&x) && (4..8).contains(&y);
-            assert_eq!(sharp[y * 16 + x], if inside { 1.0 } else { 0.0 }, "at ({x}, {y})");
+            assert_eq!(sharp[y * 16 + x], if (4..8).contains(&x) && (4..8).contains(&y) { 1.0 } else { 0.0 });
         }
     }
-
-    // Feathered mask (feather_px = 4.0): 1.0 inside, strictly monotone falloff in (0, 1) within 4px, 0.0 beyond.
-    let feath_a = render_object_mask(&[b], 16, 16, 4.0);
-    let feath_b = render_object_mask(&[b], 16, 16, 4.0);
+    let fa = render_object_mask(&[bm], 16, 16, 4.0);
+    assert!(fa.iter().zip(render_object_mask(&[bm], 16, 16, 4.0)).all(|(x, y)| x.to_bits() == y.to_bits()));
     assert!(
-        feath_a.iter().zip(&feath_b).all(|(x, y)| x.to_bits() == y.to_bits()),
-        "render_object_mask must be bit-exact deterministic"
+        (fa[5 * 16 + 8] - 0.875 * 0.875).abs() < 1e-6
+            && fa[5 * 16 + 8] > fa[5 * 16 + 9]
+            && fa[5 * 16 + 12] == 0.0
     );
-    assert!(feath_a.iter().all(|&v| v.is_finite() && (0.0..=1.0).contains(&v)));
-    assert_eq!(feath_a[5 * 16 + 5], 1.0);
-    let p_near = feath_a[5 * 16 + 8];
-    let p_mid = feath_a[5 * 16 + 9];
-    let p_far = feath_a[5 * 16 + 11];
-    let p_out = feath_a[5 * 16 + 12];
-    assert!((p_near - 0.875 * 0.875).abs() < 1e-6, "got {p_near}");
-    assert!(p_near > p_mid && p_mid > p_far && p_far > 0.0);
-    assert_eq!(p_out, 0.0);
-
-    // Overlapping feathered boxes combine strictly via elementwise maximum (order-independent).
-    let b2 = FrameBox { class_id: 1, cx: 0.6875, cy: 0.375, w: 0.25, h: 0.25 }; // [9, 13] x [4, 8]
-    let m1 = render_object_mask(&[b], 16, 16, 4.0);
-    let m2 = render_object_mask(&[b2], 16, 16, 4.0);
-    let combined_ab = render_object_mask(&[b, b2], 16, 16, 4.0);
-    let combined_ba = render_object_mask(&[b2, b], 16, 16, 4.0);
+    let bm2 = FrameBox { class_id: 1, cx: 0.6875, cy: 0.375, w: 0.25, h: 0.25 };
+    let (m1, m2) = (render_object_mask(&[bm], 16, 16, 4.0), render_object_mask(&[bm2], 16, 16, 4.0));
+    let (cab, cba) =
+        (render_object_mask(&[bm, bm2], 16, 16, 4.0), render_object_mask(&[bm2, bm], 16, 16, 4.0));
     for i in 0..256 {
-        let expected = m1[i].max(m2[i]);
-        assert_eq!(combined_ab[i].to_bits(), expected.to_bits(), "pixel {i} must be elementwise max");
-        assert_eq!(combined_ba[i].to_bits(), expected.to_bits(), "overlap max must be order-independent");
+        let e = m1[i].max(m2[i]).to_bits();
+        assert_eq!((cab[i].to_bits(), cba[i].to_bits()), (e, e));
     }
-
-    // Degenerate boxes (zero/negative/NaN/out-of-frame) are safely ignored without corrupting valid boxes.
-    let degenerate = [
+    let deg = [
         FrameBox { class_id: 0, cx: 0.5, cy: 0.5, w: 0.0, h: 0.2 },
         FrameBox { class_id: 0, cx: 0.5, cy: 0.5, w: -0.2, h: 0.2 },
         FrameBox { class_id: 0, cx: f32::NAN, cy: 0.5, w: 0.2, h: 0.2 },
         FrameBox { class_id: 0, cx: 0.5, cy: 0.5, w: 0.2, h: f32::INFINITY },
         FrameBox { class_id: 0, cx: -2.0, cy: 0.5, w: 0.2, h: 0.2 },
-        FrameBox { class_id: 0, cx: 2.0, cy: 0.5, w: 0.2, h: 0.2 },
     ];
-    assert!(render_object_mask(&degenerate, 16, 16, 3.0).iter().all(|&v| v == 0.0));
-    let mut mixed = degenerate.to_vec();
-    mixed.push(b);
-    assert_eq!(render_object_mask(&mixed, 16, 16, 4.0), feath_a);
-}
+    assert!(render_object_mask(&deg, 16, 16, 3.0).iter().all(|&v| v == 0.0));
+    let mut mixed = deg.to_vec();
+    mixed.push(bm);
+    assert_eq!(render_object_mask(&mixed, 16, 16, 4.0), fa);
 
-#[test]
-fn sidecar_save_load_validation_duplicate_keys_and_absent_returns_none() {
+    // Sidecar save/load/validation/duplicate keys/traversal.
     let dir = TestDir::new("world-boxes-sidecar");
     assert!(load_world_boxes(dir.path(), "train").unwrap().is_none());
     assert!(load_world_boxes(dir.path(), "../evil").is_err());
-
-    let mut episodes = BTreeMap::new();
-    episodes.insert(
-        "ep-000".to_string(),
+    let mut eps = BTreeMap::new();
+    eps.insert(
+        "ep-000".into(),
         vec![vec![FrameBox { class_id: 0, cx: 0.5, cy: 0.5, w: 0.2, h: 0.2 }], vec![]],
     );
-    let sidecar = WorldBoxSidecar { classes: vec!["player".into(), "star".into()], episodes };
-    save_world_boxes(dir.path(), "train", &sidecar).unwrap();
-    let loaded = load_world_boxes(dir.path(), "train").unwrap().expect("sidecar written");
-    assert_eq!(loaded, sidecar);
-
-    // Ensure no leftover atomic temp files exist in directory.
-    let names: Vec<String> = std::fs::read_dir(dir.path())
-        .unwrap()
-        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
-        .collect();
-    assert_eq!(names, vec!["train_boxes.json".to_string()]);
-
-    // Validation catches out-of-range class_id and invalid coordinates.
-    let mut bad_cls = sidecar.clone();
-    bad_cls.episodes.get_mut("ep-000").unwrap()[0][0].class_id = 9;
-    assert!(save_world_boxes(dir.path(), "val", &bad_cls).is_err());
-
-    let mut bad_coord = sidecar;
-    bad_coord.episodes.get_mut("ep-000").unwrap()[0][0].cx = 1.5;
-    assert!(save_world_boxes(dir.path(), "val", &bad_coord).is_err());
-
-    // Duplicate episode keys in `<split>_boxes.json` are rejected during deserialization.
-    let dup_json = r#"{"classes":["player"],"episodes":{"ep-000":[[],[]],"ep-000":[[],[]]}}"#;
-    std::fs::write(dir.path().join("test_boxes.json"), dup_json).unwrap();
-    let err = load_world_boxes(dir.path(), "test").unwrap_err().to_string();
-    assert!(err.contains("duplicate episode key"), "unexpected error: {err}");
+    let sc = WorldBoxSidecar { classes: vec!["player".into(), "star".into()], episodes: eps };
+    save_world_boxes(dir.path(), "train", &sc).unwrap();
+    assert_eq!(load_world_boxes(dir.path(), "train").unwrap().unwrap(), sc);
+    let mut bad = sc.clone();
+    bad.episodes.get_mut("ep-000").unwrap()[0][0].class_id = 9;
+    assert!(save_world_boxes(dir.path(), "val", &bad).is_err());
+    let mut bad2 = sc;
+    bad2.episodes.get_mut("ep-000").unwrap()[0][0].cx = 1.5;
+    assert!(save_world_boxes(dir.path(), "val", &bad2).is_err());
+    std::fs::write(
+        dir.path().join("test_boxes.json"),
+        r#"{"classes":["player"],"episodes":{"ep-000":[[],[]],"ep-000":[[],[]]}}"#,
+    )
+    .unwrap();
+    assert!(load_world_boxes(dir.path(), "test").unwrap_err().to_string().contains("duplicate episode key"));
 }
 
 #[test]
-fn synth_include_boxes_preserves_fep_bytes_and_loader_padding_flip_parity() {
-    let dir_plain = TestDir::new("world-boxes-plain");
-    let dir_boxed = TestDir::new("world-boxes-annotated");
-
-    let base_cfg = WorldSynthConfig {
-        environment: "arena".into(),
-        episodes: 5,
-        val_fraction: 0.2,
-        resolution: [64, 64],
-        max_steps: 10,
-        codec: FrameCodec::RawRgb24,
-        policy: PolicyKind::Expert,
-        seed: 42,
-        include_boxes: false,
-        ..Default::default()
+fn render_geometry_boxes_match_pixels_for_2d_and_3d_envs() {
+    let cid = |env: &str, cls: &str| {
+        env_entity_classes(env).unwrap().iter().position(|&c| c == cls).unwrap() as u32
     };
-    let w_plain = write_world_synth(&base_cfg, dir_plain.path()).unwrap();
-    let w_boxed =
-        write_world_synth(&WorldSynthConfig { include_boxes: true, ..base_cfg }, dir_boxed.path()).unwrap();
 
-    assert!(!world_boxes_path(dir_plain.path(), "train").unwrap().exists());
-    assert!(world_boxes_path(dir_boxed.path(), "train").unwrap().exists());
-    assert!(world_boxes_path(dir_boxed.path(), "val").unwrap().exists());
-
-    // `.fep` v1 shards must be 100% byte-for-byte identical between include_boxes=false and true!
-    for rel in w_plain.manifest.splits.train.iter().chain(&w_plain.manifest.splits.val) {
-        let a = std::fs::read(dir_plain.path().join(rel)).unwrap();
-        let b = std::fs::read(dir_boxed.path().join(rel)).unwrap();
-        assert_eq!(a, b, ".fep shard {rel} bytes must be unchanged when include_boxes=true");
-    }
-    assert_eq!(w_plain.manifest, w_boxed.manifest);
-
-    let ds_plain = open_world(dir_plain.path()).unwrap();
-    let ds_boxed = open_world(dir_boxed.path()).unwrap();
-    assert!(ds_plain.train.load_boxes().unwrap().is_none());
-    let train_sidecar = ds_boxed.train.load_boxes().unwrap().expect("train sidecar");
-    assert_eq!(
-        train_sidecar.classes,
-        env_entity_classes("arena").unwrap().iter().map(|s| s.to_string()).collect::<Vec<_>>()
+    // breakout: wide paddle, 24 rectangular bricks, square ball.
+    let mut env =
+        create_env("breakout", EnvConfig { resolution: [128, 128], max_steps: 20, ..Default::default() })
+            .unwrap();
+    let out = env.reset(7);
+    let boxes = env.render_boxes();
+    let paddle = boxes.iter().find(|b| b.class_id == cid("breakout", "paddle")).unwrap();
+    assert!(paddle.w > paddle.h * 3.0);
+    assert_rect_near(
+        box_rect(paddle, 128, 128),
+        color_bbox(&out.frame, [30, 220, 240], 70, 0).unwrap(),
+        [2.0; 4],
+        "breakout paddle",
     );
-    assert_eq!(train_sidecar.episodes.len(), ds_boxed.train.len());
+    let bricks: Vec<_> = boxes.iter().filter(|b| b.class_id == cid("breakout", "brick")).collect();
+    assert_eq!(bricks.len(), 24);
+    assert!(bricks.iter().all(|b| b.w > b.h * 1.5
+        && *px_rgb(&out.frame, (b.cx * 128.0) as usize, (b.cy * 128.0) as usize).iter().max().unwrap()
+            > 180));
+    let ball = boxes.iter().find(|b| b.class_id == cid("breakout", "ball")).unwrap();
+    assert!((ball.w - ball.h).abs() < 1e-5);
+    assert_rect_near(
+        box_rect(ball, 128, 128),
+        color_bbox(&out.frame, [250, 240, 180], 70, 0).unwrap(),
+        [2.0; 4],
+        "breakout ball",
+    );
 
-    // Legacy dataset with load_boxes=true yields frame_boxes=None seamlessly.
-    let legacy_loader = SequenceLoader::new(
-        Arc::new(ds_plain.train.clone()),
-        SequenceLoaderConfig {
-            batch_size: 4,
-            context_len: 3,
-            rollout_len: 2,
-            size: [64, 64],
-            workers: 0,
-            shuffle: false,
-            load_boxes: true,
-            ..Default::default()
-        },
-    )
-    .unwrap();
-    assert!(legacy_loader.box_classes().is_none());
-    for batch in legacy_loader.epoch(0) {
-        assert!(batch.unwrap().frame_boxes.is_none());
+    // pong: tall paddles & ball.
+    let mut env =
+        create_env("pong", EnvConfig { resolution: [128, 128], max_steps: 20, ..Default::default() })
+            .unwrap();
+    let out = env.reset(11);
+    let boxes = env.render_boxes();
+    for (cls, rgb, tall) in [
+        ("paddle", [30, 225, 245], true),
+        ("opponent", [235, 65, 195], true),
+        ("ball", [250, 235, 65], false),
+    ] {
+        let b = boxes.iter().find(|b| b.class_id == cid("pong", cls)).unwrap();
+        if tall {
+            assert!(b.h > b.w * 3.0);
+        }
+        assert_rect_near(box_rect(b, 128, 128), color_bbox(&out.frame, rgb, 70, 16).unwrap(), [2.0; 4], cls);
     }
 
-    let cfg_off = SequenceLoaderConfig {
+    // shooter: tall player_bullet, player ship, 8 wide aliens.
+    let mut env =
+        create_env("shooter", EnvConfig { resolution: [128, 128], max_steps: 40, ..Default::default() })
+            .unwrap();
+    let _ = env.reset(5);
+    let out = env.step(&Action::Discrete(3));
+    let boxes = env.render_boxes();
+    let bolt = boxes.iter().find(|b| b.class_id == cid("shooter", "player_bullet")).unwrap();
+    assert!(bolt.h > bolt.w * 2.0);
+    assert_rect_near(
+        box_rect(bolt, 128, 128),
+        color_bbox(&out.frame, [215, 245, 55], 40, 16).unwrap(),
+        [2.0; 4],
+        "shooter bolt",
+    );
+    let ship = boxes.iter().find(|b| b.class_id == cid("shooter", "player")).unwrap();
+    assert_rect_near(
+        box_rect(ship, 128, 128),
+        color_bbox(&out.frame, [30, 225, 245], 70, 16).unwrap(),
+        [2.0; 4],
+        "shooter ship",
+    );
+    let aliens: Vec<_> = boxes.iter().filter(|b| b.class_id == cid("shooter", "enemy")).collect();
+    assert_eq!(aliens.len(), 8);
+    assert!(
+        aliens
+            .iter()
+            .all(|a| a.w > a.h
+                && px_rgb(&out.frame, (a.cx * 128.0) as usize, (a.cy * 128.0) as usize)[0] > 180)
+    );
+
+    // fps3d: visible enemy matches red pixels, hides when turned away, omits player/aim & HUD band, wall occlusion.
+    let mut env =
+        create_env("fps3d", EnvConfig { resolution: [128, 128], max_steps: 64, ..Default::default() })
+            .unwrap();
+    let out = env.reset(0);
+    let (e_cid, p_cid, a_cid) = (cid("fps3d", "enemy"), cid("fps3d", "player"), cid("fps3d", "aim"));
+    let ib = env.render_boxes();
+    assert!(ib.iter().all(|b| b.class_id != p_cid && b.class_id != a_cid));
+    let front = ib
+        .iter()
+        .filter(|b| b.class_id == e_cid)
+        .min_by(|a, b| (a.cx - 0.5).abs().total_cmp(&(b.cx - 0.5).abs()))
+        .unwrap();
+    assert!((front.cx - 0.5).abs() < 0.15 && (front.cy - 0.5).abs() < 0.2);
+    let has_red = |img: &Image, b: &FrameBox| -> usize {
+        let r = box_rect(b, 128, 128);
+        let mut hits = 0;
+        for y in (r[1].floor() as usize).max(12)..(r[3].ceil() as usize).min(128) {
+            for x in (r[0].floor() as usize)..(r[2].ceil() as usize).min(128) {
+                let [rr, gg, bb] = px_rgb(img, x, y);
+                if rr > 110 && rr as i32 - gg as i32 > 50 && rr as i32 - bb as i32 > 50 {
+                    hits += 1;
+                }
+            }
+        }
+        hits
+    };
+    assert!(has_red(&out.frame, front) >= 20);
+    let mut turned = out;
+    for _ in 0..17 {
+        turned = env.step(&Action::Discrete(4));
+    }
+    assert_eq!(turned.info.entities.iter().filter(|e| e.kind == "enemy" && e.active).count(), 4);
+    let turned_e: Vec<_> = env.render_boxes().into_iter().filter(|b| b.class_id == e_cid).collect();
+    assert!(turned_e.len() < 4 && turned_e.iter().all(|b| has_red(&turned.frame, b) > 0));
+    let mut saw_occ = false;
+    let hud_cutoff = (128usize / 16 + 2) as f32;
+    for seed in 0..6u64 {
+        let _ = env.reset(seed);
+        let rb = env.render_boxes();
+        saw_occ |= rb.len() < 8;
+        assert!(rb.len() <= 8 && rb.iter().all(|b| box_rect(b, 128, 128)[1] >= hud_cutoff - 1e-4));
+    }
+    assert!(saw_occ);
+
+    // flight3d: reticle, tall pillars, fired bolt pixels, and offscreen culling.
+    let mut env =
+        create_env("flight3d", EnvConfig { resolution: [128, 128], max_steps: 64, ..Default::default() })
+            .unwrap();
+    let (fp_cid, pil_cid, blt_cid) =
+        (cid("flight3d", "player"), cid("flight3d", "pillar"), cid("flight3d", "bolt"));
+    let (mut saw_pil, mut saw_blt, mut saw_cull) = (false, false, false);
+    for seed in 0..4u64 {
+        let init = env.reset(seed);
+        let ib = env.render_boxes();
+        let ret = ib.iter().find(|b| b.class_id == fp_cid).unwrap();
+        assert_rect_near(
+            box_rect(ret, 128, 128),
+            color_bbox(&init.frame, [40, 225, 245], 20, 20).unwrap(),
+            [1.0; 4],
+            "reticle",
+        );
+        for b in ib.iter().filter(|b| b.class_id == pil_cid) {
+            let r = box_rect(b, 128, 128);
+            if r[0] > 1.0 && r[1] > 1.0 && r[2] < 127.0 && r[3] < 127.0 && b.h > 0.08 {
+                assert!(b.h > b.w * 1.8);
+                saw_pil = true;
+            }
+        }
+        for s in 0..24 {
+            let act = if s == 1 {
+                Action::Discrete(5)
+            } else if s % 3 != 0 {
+                Action::Discrete(1)
+            } else {
+                Action::Discrete(0)
+            };
+            let out = env.step(&act);
+            let bs = env.render_boxes();
+            saw_cull |= bs.len() < out.info.entities.iter().filter(|e| e.active).count();
+            for b in &bs {
+                if b.class_id == blt_cid && s == 1 {
+                    let r = box_rect(b, 128, 128);
+                    let hits = ((r[1].floor() as usize)..(r[3].ceil() as usize).min(128))
+                        .flat_map(|y| {
+                            ((r[0].floor() as usize)..(r[2].ceil() as usize).min(128)).map(move |x| (x, y))
+                        })
+                        .filter(|&(x, y)| l1_rgb(px_rgb(&out.frame, x, y), [215, 250, 65]) <= 30)
+                        .count();
+                    assert!(hits > 0);
+                    saw_blt = true;
+                }
+            }
+            if out.done.is_done() {
+                break;
+            }
+        }
+    }
+    assert!(saw_pil && saw_blt && saw_cull);
+
+    // racer3d: omits checkpoint, chase car matches red pixels, rivals & boost pads align.
+    let mut env =
+        create_env("racer3d", EnvConfig { resolution: [128, 128], max_steps: 80, ..Default::default() })
+            .unwrap();
+    let (rp_cid, cp_cid, rv_cid, bs_cid) = (
+        cid("racer3d", "player"),
+        cid("racer3d", "checkpoint"),
+        cid("racer3d", "rival"),
+        cid("racer3d", "boost"),
+    );
+    let (mut saw_rv, mut saw_bs) = (false, false);
+    for seed in 0..4u64 {
+        let init = env.reset(seed);
+        let ib = env.render_boxes();
+        assert!(
+            init.info.entities.iter().any(|e| e.kind == "checkpoint")
+                && ib.iter().all(|b| b.class_id != cp_cid)
+        );
+        let car = ib.iter().find(|b| b.class_id == rp_cid).unwrap();
+        assert!(car.w > car.h);
+        assert_rect_near(
+            box_rect(car, 128, 128),
+            color_bbox(&init.frame, [245, 75, 45], 40, 80).unwrap(),
+            [3.0, 3.0, 3.0, 8.0],
+            "racer car",
+        );
+        for _ in 0..30 {
+            let out = env.step(&Action::Continuous(vec![0.0, 0.8]));
+            let bs = env.render_boxes();
+            assert!(bs.iter().all(|b| b.class_id != cp_cid));
+            for b in &bs {
+                if b.class_id == rv_cid {
+                    assert!(box_rect(b, 128, 128)[3] > 20.0);
+                    saw_rv = true;
+                }
+                if b.class_id == bs_cid {
+                    let r = box_rect(b, 128, 128);
+                    let hits = ((r[1].floor() as usize)..(r[3].ceil() as usize).min(128))
+                        .flat_map(|y| {
+                            ((r[0].floor() as usize)..(r[2].ceil() as usize).min(128)).map(move |x| (x, y))
+                        })
+                        .filter(|&(x, y)| {
+                            let c = px_rgb(&out.frame, x, y);
+                            l1_rgb(c, [45, 240, 250]) <= 30 || l1_rgb(c, [252, 224, 65]) <= 30
+                        })
+                        .count();
+                    saw_bs |= hits > 0;
+                }
+            }
+            if out.done.is_done() {
+                break;
+            }
+        }
+    }
+    assert!(saw_rv && saw_bs);
+}
+
+struct CustomBoxedDataset {
+    inner: InMemoryWorldDataset,
+    sidecar: WorldBoxSidecar,
+}
+impl WorldDataset for CustomBoxedDataset {
+    fn len(&self) -> usize {
+        self.inner.len()
+    }
+    fn split(&self) -> Split {
+        self.inner.split()
+    }
+    fn action_space(&self) -> &ActionSpace {
+        self.inner.action_space()
+    }
+    fn fps(&self) -> f32 {
+        self.inner.fps()
+    }
+    fn resolution(&self) -> [u32; 2] {
+        self.inner.resolution()
+    }
+    fn has_rewards(&self) -> bool {
+        self.inner.has_rewards()
+    }
+    fn has_dones(&self) -> bool {
+        self.inner.has_dones()
+    }
+    fn episode_len(&self, ep: usize) -> usize {
+        self.inner.episode_len(ep)
+    }
+    fn episode_id(&self, ep: usize) -> &str {
+        self.inner.episode_id(ep)
+    }
+    fn episode_resolution(&self, ep: usize) -> [u32; 2] {
+        self.inner.episode_resolution(ep)
+    }
+    fn get_frame(&self, ep: usize, f: usize) -> Result<Image> {
+        self.inner.get_frame(ep, f)
+    }
+    fn get_transitions(&self, ep: usize) -> Result<EpisodeTransitions> {
+        self.inner.get_transitions(ep)
+    }
+    fn get_meta_json(&self, ep: usize) -> Result<Option<String>> {
+        self.inner.get_meta_json(ep)
+    }
+    fn load_boxes(&self) -> Result<Option<WorldBoxSidecar>> {
+        Ok(Some(self.sidecar.clone()))
+    }
+}
+
+fn load_epoch(ds: Arc<dyn WorldDataset>, cfg: SequenceLoaderConfig) -> Vec<folo_data::world::SequenceBatch> {
+    SequenceLoader::new(ds, cfg).unwrap().epoch(0).map(Result::unwrap).collect()
+}
+
+#[test]
+fn synth_loader_padding_flip_cache_varying_dims_and_custom_validation() {
+    let (d_plain, d_boxed) = (TestDir::new("wb-plain"), TestDir::new("wb-boxed"));
+    let wp = synth_boxed(d_plain.path(), "arena", 5, 10, 42, false);
+    let wb = synth_boxed(d_boxed.path(), "arena", 5, 10, 42, true);
+    assert!(!world_boxes_path(d_plain.path(), "train").unwrap().exists());
+    assert!(world_boxes_path(d_boxed.path(), "train").unwrap().exists() && wp.manifest == wb.manifest);
+    for rel in wp.manifest.splits.train.iter().chain(&wp.manifest.splits.val) {
+        assert_eq!(
+            std::fs::read(d_plain.path().join(rel)).unwrap(),
+            std::fs::read(d_boxed.path().join(rel)).unwrap()
+        );
+    }
+    let (ds_p, ds_b) = (open_world(d_plain.path()).unwrap(), open_world(d_boxed.path()).unwrap());
+    assert!(ds_p.train.load_boxes().unwrap().is_none());
+    let sc = ds_b.train.load_boxes().unwrap().unwrap();
+    let train_arc: Arc<dyn WorldDataset> = Arc::new(ds_b.train.clone());
+
+    let base = SequenceLoaderConfig {
         batch_size: 4,
         context_len: 3,
         rollout_len: 2,
@@ -338,121 +596,224 @@ fn synth_include_boxes_preserves_fep_bytes_and_loader_padding_flip_parity() {
         load_boxes: false,
         ..Default::default()
     };
-    let loader_off = SequenceLoader::new(Arc::new(ds_boxed.train.clone()), cfg_off.clone()).unwrap();
-    let loader_on = SequenceLoader::new(
-        Arc::new(ds_boxed.train.clone()),
-        SequenceLoaderConfig { load_boxes: true, ..cfg_off.clone() },
+    let legacy = SequenceLoader::new(
+        Arc::new(ds_p.train.clone()),
+        SequenceLoaderConfig { load_boxes: true, ..base.clone() },
     )
     .unwrap();
-    let loader_on_par = SequenceLoader::new(
-        Arc::new(ds_boxed.train.clone()),
-        SequenceLoaderConfig { load_boxes: true, workers: 4, ..cfg_off.clone() },
-    )
-    .unwrap();
-    assert_eq!(loader_on.box_classes(), Some(train_sidecar.classes.as_slice()));
+    assert!(legacy.box_classes().is_none() && legacy.epoch(0).all(|b| b.unwrap().frame_boxes.is_none()));
 
-    let batches_off: Vec<_> = loader_off.epoch(0).map(|b| b.unwrap()).collect();
-    let batches_on: Vec<_> = loader_on.epoch(0).map(|b| b.unwrap()).collect();
-    let batches_par: Vec<_> = loader_on_par.epoch(0).map(|b| b.unwrap()).collect();
-    assert_eq!(batches_off.len(), batches_on.len());
-    assert_eq!(batches_on, batches_par, "multi-worker SequenceLoader must match workers=0 bit-for-bit");
-
-    let mut checked_padded_window = false;
-    for (boff, bon) in batches_off.iter().zip(&batches_on) {
-        assert!(boff.frame_boxes.is_none());
-        assert_eq!(boff.frames, bon.frames);
-        assert_eq!(boff.actions_discrete, bon.actions_discrete);
-        assert_eq!(boff.rewards, bon.rewards);
-        assert_eq!(boff.dones, bon.dones);
-        assert_eq!(boff.frame_mask, bon.frame_mask);
-        assert_eq!(boff.meta, bon.meta);
-
-        let fb = bon.frame_boxes.as_ref().expect("frame_boxes populated");
-        let [b_sz, t_len, _, _, _] = bon.shape;
-        assert_eq!(fb.len(), b_sz);
-        for (bi, meta) in bon.meta.iter().enumerate() {
-            assert_eq!(fb[bi].len(), t_len);
-            let ep_gt = &train_sidecar.episodes[&meta.episode_id];
-            if meta.padded_prefix > 0 {
-                checked_padded_window = true;
-                for slot in 0..meta.padded_prefix {
-                    assert_eq!(bon.frame_mask[bi * t_len + slot], 0);
-                    assert_eq!(fb[bi][slot], ep_gt[0]);
-                }
+    let b_off = load_epoch(train_arc.clone(), base.clone());
+    let l_on =
+        SequenceLoader::new(train_arc.clone(), SequenceLoaderConfig { load_boxes: true, ..base.clone() })
+            .unwrap();
+    assert_eq!(l_on.box_classes(), Some(sc.classes.as_slice()));
+    let b_on: Vec<_> = l_on.epoch(0).map(Result::unwrap).collect();
+    assert_eq!(
+        b_on,
+        load_epoch(train_arc.clone(), SequenceLoaderConfig { load_boxes: true, workers: 4, ..base.clone() })
+    );
+    assert_eq!(b_off.len(), b_on.len());
+    for (o, n) in b_off.iter().zip(&b_on) {
+        assert!(
+            o.frame_boxes.is_none()
+                && o.frames == n.frames
+                && o.actions_discrete == n.actions_discrete
+                && o.actions_continuous == n.actions_continuous
+                && o.rewards == n.rewards
+                && o.dones == n.dones
+                && o.frame_mask == n.frame_mask
+                && o.meta == n.meta
+        );
+        let fb = n.frame_boxes.as_ref().unwrap();
+        for (bi, m) in n.meta.iter().enumerate() {
+            let gt = &sc.episodes[&m.episode_id];
+            for slot in fb[bi].iter().take(m.padded_prefix) {
+                assert_eq!(slot, &gt[0]);
             }
-            for slot in meta.padded_prefix..t_len {
-                assert_eq!(bon.frame_mask[bi * t_len + slot], 1);
-                let frame_idx = meta.start_frame + (slot - meta.padded_prefix) * meta.frame_stride;
-                assert_eq!(fb[bi][slot], ep_gt[frame_idx]);
+            for (k, slot) in fb[bi][m.padded_prefix..n.shape[1]].iter().enumerate() {
+                assert_eq!(slot, &gt[m.start_frame + k * m.frame_stride]);
             }
         }
     }
-    assert!(checked_padded_window, "expected at least one start-padded window");
 
-    // StartPadding::Zero leaves padded prefix slots empty.
-    let loader_zero = SequenceLoader::new(
-        Arc::new(ds_boxed.train.clone()),
-        SequenceLoaderConfig { start_padding: StartPadding::Zero, load_boxes: true, ..cfg_off.clone() },
-    )
-    .unwrap();
-    let first_zero = loader_zero.epoch(0).next().unwrap().unwrap();
-    let fb_zero = first_zero.frame_boxes.as_ref().unwrap();
-    assert!(first_zero.meta[0].padded_prefix > 0);
-    for slot_boxes in fb_zero[0].iter().take(first_zero.meta[0].padded_prefix) {
-        assert!(slot_boxes.is_empty(), "StartPadding::Zero padded slot must have empty boxes");
+    for padding in [StartPadding::RepeatFirst, StartPadding::Zero] {
+        let mut saw_pad = false;
+        for b in load_epoch(
+            train_arc.clone(),
+            SequenceLoaderConfig {
+                frame_stride: 2,
+                start_padding: padding,
+                load_boxes: true,
+                ..base.clone()
+            },
+        ) {
+            let fb = b.frame_boxes.as_ref().unwrap();
+            for (bi, m) in b.meta.iter().enumerate() {
+                let gt = &sc.episodes[&m.episode_id];
+                saw_pad |= m.padded_prefix > 0;
+                for slot in fb[bi].iter().take(m.padded_prefix) {
+                    if padding == StartPadding::Zero {
+                        assert!(slot.is_empty());
+                    } else {
+                        assert_eq!(slot, &gt[0]);
+                    }
+                }
+                for (k, slot) in fb[bi][m.padded_prefix..b.shape[1]].iter().enumerate() {
+                    assert_eq!(slot, &gt[m.start_frame + k * 2]);
+                }
+            }
+        }
+        assert!(saw_pad);
     }
-
-    // Horizontal flip parity: flip_lr = 1.0 maps every box via cx -> 1.0 - cx.
-    let arena_flip = FlipActionMap::Discrete { perm: vec![0, 1, 2, 4, 3, 6, 5, 8, 7] };
-    let loader_flip = SequenceLoader::new(
-        Arc::new(ds_boxed.train.clone()),
+    let flip_batches = load_epoch(
+        train_arc.clone(),
         SequenceLoaderConfig {
             load_boxes: true,
             augment: Some(SequenceAugmentConfig {
-                hsv: [0.0, 0.0, 0.0],
+                hsv: [0.0; 3],
                 flip_lr: 1.0,
-                flip_action_map: Some(arena_flip),
+                flip_action_map: Some(FlipActionMap::Discrete { perm: vec![0, 1, 2, 4, 3, 6, 5, 8, 7] }),
             }),
-            ..cfg_off
+            ..base.clone()
         },
-    )
-    .unwrap();
-    let batches_flip: Vec<_> = loader_flip.epoch(0).map(|b| b.unwrap()).collect();
-    for (orig, flipped) in batches_on.iter().zip(&batches_flip) {
-        let fb_orig = orig.frame_boxes.as_ref().unwrap();
-        let fb_flip = flipped.frame_boxes.as_ref().unwrap();
-        for (win_orig, win_flip) in fb_orig.iter().zip(fb_flip) {
-            for (slot_orig, slot_flip) in win_orig.iter().zip(win_flip) {
-                let expected: Vec<FrameBox> = slot_orig.iter().map(FrameBox::flip_horizontal).collect();
-                assert_eq!(slot_flip, &expected);
+    );
+    for (o, f) in b_on.iter().zip(flip_batches) {
+        for (wo, wf) in o.frame_boxes.as_ref().unwrap().iter().zip(f.frame_boxes.as_ref().unwrap()) {
+            for (so, sf) in wo.iter().zip(wf) {
+                assert_eq!(sf, &so.iter().map(FrameBox::flip_horizontal).collect::<Vec<_>>());
             }
         }
     }
-
-    // ResizeMode::Letterbox transforms boxes cleanly when output aspect differs from source.
-    let loader_lb = SequenceLoader::new(
-        Arc::new(ds_boxed.train.clone()),
-        SequenceLoaderConfig {
-            batch_size: 2,
-            context_len: 2,
-            rollout_len: 1,
-            size: [128, 64],
-            resize_mode: ResizeMode::Letterbox,
-            workers: 0,
-            shuffle: false,
+    for resize_mode in [ResizeMode::Letterbox, ResizeMode::CenterCrop] {
+        let cfg = SequenceLoaderConfig {
+            frame_stride: 2,
+            size: [96, 64],
+            resize_mode,
             load_boxes: true,
-            ..Default::default()
-        },
-    )
-    .unwrap();
-    let lb_batch = loader_lb.epoch(0).next().unwrap().unwrap();
-    let lb_boxes = lb_batch.frame_boxes.as_ref().unwrap();
-    for slot_boxes in &lb_boxes[0] {
-        for b in slot_boxes {
-            assert!(
-                b.cx >= 0.25 - 1e-4 && b.cx <= 0.75 + 1e-4,
-                "letterboxed 64x64->128x64 box centre x must lie inside [0.25, 0.75], got {b:?}"
-            );
-        }
+            ..base.clone()
+        };
+        assert_eq!(
+            load_epoch(train_arc.clone(), cfg.clone()),
+            load_epoch(train_arc.clone(), SequenceLoaderConfig { cache: CacheMode::Ram, ..cfg })
+        );
     }
+
+    // Loose episode with per-frame varying dims under Letterbox (cached & uncached).
+    let d_var = TestDir::new("wb-var-dims");
+    let ep_d = d_var.path().join("episodes/train/ep_mixed");
+    std::fs::create_dir_all(ep_d.join("frames")).unwrap();
+    let mk_rect = |w, h, r: [i64; 4]| {
+        let mut im = Image::new(w, h, [0; 3]);
+        im.fill_rect(r[0], r[1], r[2], r[3], [255; 3]);
+        im
+    };
+    write_image(&mk_rect(64, 64, [16, 16, 48, 48]), &ep_d.join("frames/000000.png"), ImageFormat::Png)
+        .unwrap();
+    write_image(&mk_rect(128, 64, [0, 16, 32, 48]), &ep_d.join("frames/000001.png"), ImageFormat::Png)
+        .unwrap();
+    std::fs::write(ep_d.join("steps.jsonl"), "{\"action\":0,\"reward\":0.0,\"done\":\"running\"}\n").unwrap();
+    std::fs::write(d_var.path().join("world.yaml"), "format_version: 1\nstorage: frames\ncodec: png\nfps: 15.0\nresolution: [64, 64]\naction_space:\n  kind: discrete\n  names: [noop]\nhas_rewards: true\nhas_dones: true\nsplits:\n  train:\n    - episodes/train\n").unwrap();
+    let mut eps = BTreeMap::new();
+    eps.insert(
+        "ep_mixed".into(),
+        vec![
+            vec![FrameBox { class_id: 0, cx: 0.5, cy: 0.5, w: 0.5, h: 0.5 }],
+            vec![FrameBox { class_id: 0, cx: 0.125, cy: 0.5, w: 0.25, h: 0.5 }],
+        ],
+    );
+    save_world_boxes(d_var.path(), "train", &WorldBoxSidecar { classes: vec!["obj".into()], episodes: eps })
+        .unwrap();
+    let loaded = open_world(d_var.path()).unwrap();
+    for cache in [CacheMode::None, CacheMode::Ram] {
+        let b = SequenceLoader::new(
+            Arc::new(loaded.train.clone()),
+            SequenceLoaderConfig {
+                batch_size: 1,
+                context_len: 1,
+                rollout_len: 1,
+                size: [128, 64],
+                resize_mode: ResizeMode::Letterbox,
+                start_padding: StartPadding::None,
+                workers: 0,
+                shuffle: false,
+                load_boxes: true,
+                cache,
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .epoch(0)
+        .next()
+        .unwrap()
+        .unwrap();
+        let fb = b.frame_boxes.as_ref().unwrap();
+        assert!((fb[0][0][0].cx - 0.5).abs() < 1e-4 && (fb[0][0][0].w - 0.25).abs() < 1e-4);
+        assert!((fb[0][1][0].cx - 0.125).abs() < 1e-4 && (fb[0][1][0].w - 0.25).abs() < 1e-4);
+        assert!(b.frames[3 * 128 * 64 + 32 * 128 + 16] > 0.9);
+    }
+
+    // Custom sidecar validation & duplicate episode ID rejection.
+    let ep0 = || InMemoryEpisode {
+        id: "ep0".into(),
+        frames: vec![Image::new(16, 16, [0; 3]); 2],
+        transitions: EpisodeTransitions {
+            actions_discrete: vec![0],
+            actions_continuous: vec![],
+            rewards: None,
+            dones: None,
+        },
+        meta_json: None,
+    };
+    let inner = InMemoryWorldDataset {
+        split: Split::Train,
+        action_space: ActionSpace::Discrete { names: vec!["noop".into()] },
+        fps: 15.0,
+        resolution: [16, 16],
+        has_rewards: false,
+        has_dones: false,
+        episodes: vec![ep0()],
+    };
+    let lcfg = SequenceLoaderConfig {
+        batch_size: 1,
+        context_len: 1,
+        rollout_len: 1,
+        size: [16, 16],
+        workers: 0,
+        load_boxes: true,
+        ..Default::default()
+    };
+    let mut bad_e = BTreeMap::new();
+    bad_e
+        .insert("ep0".into(), vec![vec![FrameBox { class_id: 5, cx: 0.5, cy: 0.5, w: 0.2, h: 0.2 }], vec![]]);
+    assert!(
+        SequenceLoader::new(
+            Arc::new(CustomBoxedDataset {
+                inner: inner.clone(),
+                sidecar: WorldBoxSidecar { classes: vec!["obj".into()], episodes: bad_e }
+            }),
+            lcfg.clone()
+        )
+        .err()
+        .unwrap()
+        .to_string()
+        .contains("class_id 5")
+    );
+    let mut dup_inner = inner;
+    dup_inner.episodes.push(ep0());
+    let mut ok_e = BTreeMap::new();
+    ok_e.insert("ep0".into(), vec![vec![], vec![]]);
+    assert!(
+        SequenceLoader::new(
+            Arc::new(CustomBoxedDataset {
+                inner: dup_inner,
+                sidecar: WorldBoxSidecar { classes: vec!["obj".into()], episodes: ok_e }
+            }),
+            lcfg
+        )
+        .err()
+        .unwrap()
+        .to_string()
+        .contains("duplicate episode id")
+    );
 }

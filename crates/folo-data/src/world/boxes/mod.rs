@@ -19,45 +19,24 @@ use std::collections::{BTreeMap, HashSet};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
-const ARENA_CLASSES: &[&str] = &["player", "bouncer", "star", "obstacle"];
-const BREAKOUT_CLASSES: &[&str] = &["paddle", "ball", "brick"];
-const DRIVE_CLASSES: &[&str] = &["car", "checkpoint", "hazard"];
-const PONG_CLASSES: &[&str] = &["paddle", "opponent", "ball"];
-const SNAKE_CLASSES: &[&str] = &["head", "apple", "body"];
-const SHOOTER_CLASSES: &[&str] = &["player", "enemy", "player_bullet", "enemy_bullet"];
-const PACMAN_CLASSES: &[&str] = &["player", "ghost", "frightened_ghost", "pellet", "power_pellet"];
-const FPS3D_CLASSES: &[&str] =
-    &["player", "aim", "enemy", "enemy_projectile", "health_pickup", "ammo_pickup"];
-const FLIGHT3D_CLASSES: &[&str] = &["player", "ring", "pillar", "asteroid", "bolt"];
-const RACER3D_CLASSES: &[&str] = &["player", "checkpoint", "rival", "boost"];
+const ENV_CLASSES: &[(&str, &[&str])] = &[
+    ("arena", &["player", "bouncer", "star", "obstacle"]),
+    ("breakout", &["paddle", "ball", "brick"]),
+    ("drive", &["car", "checkpoint", "hazard"]),
+    ("pong", &["paddle", "opponent", "ball"]),
+    ("snake", &["head", "apple", "body"]),
+    ("shooter", &["player", "enemy", "player_bullet", "enemy_bullet"]),
+    ("pacman", &["player", "ghost", "frightened_ghost", "pellet", "power_pellet"]),
+    ("fps3d", &["player", "aim", "enemy", "enemy_projectile", "health_pickup", "ammo_pickup"]),
+    ("flight3d", &["player", "ring", "pillar", "asteroid", "bolt"]),
+    ("racer3d", &["player", "checkpoint", "rival", "boost"]),
+];
 
 /// Canonical deterministic ordered semantic entity class list for each of the 10 built-in world environments.
 ///
 /// Returns `None` for unknown environment names.
 pub fn env_entity_classes(env_name: &str) -> Option<&'static [&'static str]> {
-    if env_name.eq_ignore_ascii_case("arena") {
-        Some(ARENA_CLASSES)
-    } else if env_name.eq_ignore_ascii_case("breakout") {
-        Some(BREAKOUT_CLASSES)
-    } else if env_name.eq_ignore_ascii_case("drive") {
-        Some(DRIVE_CLASSES)
-    } else if env_name.eq_ignore_ascii_case("pong") {
-        Some(PONG_CLASSES)
-    } else if env_name.eq_ignore_ascii_case("snake") {
-        Some(SNAKE_CLASSES)
-    } else if env_name.eq_ignore_ascii_case("shooter") {
-        Some(SHOOTER_CLASSES)
-    } else if env_name.eq_ignore_ascii_case("pacman") {
-        Some(PACMAN_CLASSES)
-    } else if env_name.eq_ignore_ascii_case("fps3d") {
-        Some(FPS3D_CLASSES)
-    } else if env_name.eq_ignore_ascii_case("flight3d") {
-        Some(FLIGHT3D_CLASSES)
-    } else if env_name.eq_ignore_ascii_case("racer3d") {
-        Some(RACER3D_CLASSES)
-    } else {
-        None
-    }
+    ENV_CLASSES.iter().find(|(n, _)| env_name.eq_ignore_ascii_case(n)).map(|(_, c)| *c)
 }
 
 /// One entity bounding box in normalized `[0, 1]` YOLO centre coordinates `(cx, cy, w, h)`.

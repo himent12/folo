@@ -1,19 +1,18 @@
 //! CSV and TSV action-log parsing, header resolution, and RFC-4180 cell decoding.
 
 use super::values::parse_bool_str;
-use super::{ActionLogMapping, LogRecord, ParsedLog, RawAction, parse_done_str};
+use super::{
+    ActionLogMapping, DEFAULT_ACTION_COLS, DEFAULT_DONE_COLS, DEFAULT_EP_COLS, DEFAULT_FRAME_COLS,
+    DEFAULT_REWARD_COLS, DEFAULT_TS_COLS, LogRecord, ParsedLog, RawAction, lbl_err, parse_done_str,
+};
 use crate::error::{DataError, Result};
 use crate::world::import::align::compute_dim_permutation;
 use crate::world::types::DoneFlag;
 use std::path::Path;
 
-/// Parses one RFC-4180 CSV/TSV line into unescaped cells.
 fn parse_csv_line(line: &str, delim: char) -> std::result::Result<Vec<String>, String> {
-    let mut fields = Vec::new();
-    let mut cur = String::new();
-    let mut chars = line.chars().peekable();
-    let mut in_quotes = false;
-    let mut field_start = true;
+    let (mut fields, mut cur, mut chars, mut in_quotes, mut field_start) =
+        (Vec::new(), String::new(), line.chars().peekable(), false, true);
     while let Some(c) = chars.next() {
         if in_quotes {
             if c == '"' {
@@ -51,12 +50,7 @@ fn find_csv_col(headers: &[String], explicit: Option<&str>, defaults: &[&str]) -
             .position(|h| h == target)
             .or_else(|| headers.iter().position(|h| h.eq_ignore_ascii_case(target)));
     }
-    for &cand in defaults {
-        if let Some(idx) = headers.iter().position(|h| h.eq_ignore_ascii_case(cand)) {
-            return Some(idx);
-        }
-    }
-    None
+    defaults.iter().find_map(|&cand| headers.iter().position(|h| h.eq_ignore_ascii_case(cand)))
 }
 
 fn is_known_meta_column(name: &str) -> bool {
@@ -151,6 +145,19 @@ fn parse_single_csv_action(raw: &str) -> std::result::Result<RawAction, String> 
     Ok(RawAction::Name(s.to_string()))
 }
 
+fn parse_finite<T: std::str::FromStr>(
+    raw: &str,
+    label: &str,
+    is_finite: impl Fn(&T) -> bool,
+) -> std::result::Result<T, String> {
+    let s = raw.trim();
+    let v: T = s.parse().map_err(|_| format!("invalid {label} {s:?}"))?;
+    if !is_finite(&v) {
+        return Err(format!("non-finite {label} {s:?}"));
+    }
+    Ok(v)
+}
+
 pub(super) fn parse_csv_log(path: &Path, text: &str, mapping: &ActionLogMapping) -> Result<ParsedLog> {
     let mut lines = text.lines().enumerate().filter(|(_, l)| !l.trim().is_empty());
     let Some((hdr_idx, hdr_line)) = lines.next() else {
@@ -164,94 +171,63 @@ pub(super) fn parse_csv_log(path: &Path, text: &str, mapping: &ActionLogMapping)
         ','
     };
     let headers: Vec<String> = parse_csv_line(hdr_line, delim)
-        .map_err(|m| DataError::Label { path: path.to_path_buf(), line: hdr_idx + 1, message: m })?
+        .map_err(|m| lbl_err(path, hdr_idx + 1, m))?
         .into_iter()
         .map(|h| h.trim().to_string())
         .collect();
 
     let reward_col =
-        resolve_csv_col(path, &headers, "reward", mapping.reward_column.as_deref(), &["reward", "rew", "r"])?;
-    let done_col = resolve_csv_col(
-        path,
-        &headers,
-        "done",
-        mapping.done_column.as_deref(),
-        &["done", "is_done", "terminal"],
-    )?;
+        resolve_csv_col(path, &headers, "reward", mapping.reward_column.as_deref(), DEFAULT_REWARD_COLS)?;
+    let done_col =
+        resolve_csv_col(path, &headers, "done", mapping.done_column.as_deref(), DEFAULT_DONE_COLS)?;
     let term_col =
         resolve_csv_col(path, &headers, "terminated", mapping.terminated_column.as_deref(), &["terminated"])?;
     let trunc_col =
         resolve_csv_col(path, &headers, "truncated", mapping.truncated_column.as_deref(), &["truncated"])?;
-    let ts_col = resolve_csv_col(
-        path,
-        &headers,
-        "timestamp",
-        mapping.timestamp_column.as_deref(),
-        &["timestamp", "time", "ts", "t", "timestamp_s", "time_s", "timestamp_ms", "time_ms", "timestamp_us"],
-    )?;
-    let ep_col = resolve_csv_col(
-        path,
-        &headers,
-        "episode",
-        mapping.episode_column.as_deref(),
-        &["episode_id", "episode", "episode_index", "ep_id", "ep"],
-    )?;
-    let frame_col = resolve_csv_col(
-        path,
-        &headers,
-        "frame",
-        mapping.frame_column.as_deref(),
-        &["frame", "frame_path", "image", "image_path", "frame_file"],
-    )?;
+    let ts_col =
+        resolve_csv_col(path, &headers, "timestamp", mapping.timestamp_column.as_deref(), DEFAULT_TS_COLS)?;
+    let ep_col =
+        resolve_csv_col(path, &headers, "episode", mapping.episode_column.as_deref(), DEFAULT_EP_COLS)?;
+    let frame_col =
+        resolve_csv_col(path, &headers, "frame", mapping.frame_column.as_deref(), DEFAULT_FRAME_COLS)?;
 
     let action_cols: Vec<usize> = if !mapping.action_columns.is_empty() {
-        let mut idxs = Vec::with_capacity(mapping.action_columns.len());
-        for col_name in &mapping.action_columns {
-            let idx = find_csv_col(&headers, Some(col_name), &[]).ok_or_else(|| {
-                DataError::Format(format!(
-                    "{}: configured action column {col_name:?} not found in CSV header {headers:?}",
-                    crate::paths::shown(path)
-                ))
-            })?;
-            idxs.push(idx);
-        }
-        idxs
-    } else if let Some(single) =
-        find_csv_col(&headers, None, &["action", "act", "actions", "cmd", "command", "label"])
-    {
+        mapping
+            .action_columns
+            .iter()
+            .map(|col_name| {
+                find_csv_col(&headers, Some(col_name), &[]).ok_or_else(|| {
+                    DataError::Format(format!(
+                        "{}: configured action column {col_name:?} not found in CSV header {headers:?}",
+                        crate::paths::shown(path)
+                    ))
+                })
+            })
+            .collect::<Result<_>>()?
+    } else if let Some(single) = find_csv_col(&headers, None, DEFAULT_ACTION_COLS) {
         vec![single]
     } else {
         let prefixed: Vec<usize> = headers
             .iter()
             .enumerate()
             .filter(|(i, h)| {
-                let lower = h.to_ascii_lowercase();
-                (lower.starts_with("action_")
-                    || lower.starts_with("action.")
-                    || lower.starts_with("act_")
-                    || lower.starts_with("a_"))
-                    && Some(*i) != reward_col
-                    && Some(*i) != done_col
-                    && Some(*i) != ts_col
+                let l = h.to_ascii_lowercase();
+                (l.starts_with("action_")
+                    || l.starts_with("action.")
+                    || l.starts_with("act_")
+                    || l.starts_with("a_"))
+                    && ![reward_col, done_col, ts_col].contains(&Some(*i))
             })
             .map(|(i, _)| i)
             .collect();
         if !prefixed.is_empty() {
             prefixed
         } else {
+            let reserved = [reward_col, done_col, term_col, trunc_col, ts_col, ep_col, frame_col];
             headers
                 .iter()
                 .enumerate()
-                .filter(|(i, h)| {
-                    Some(*i) != reward_col
-                        && Some(*i) != done_col
-                        && Some(*i) != term_col
-                        && Some(*i) != trunc_col
-                        && Some(*i) != ts_col
-                        && Some(*i) != ep_col
-                        && Some(*i) != frame_col
-                        && !is_known_meta_column(h)
-                })
+                .filter(|(i, h)| !reserved.contains(&Some(*i)) && !is_known_meta_column(h))
                 .map(|(i, _)| i)
                 .collect()
         }
@@ -265,141 +241,94 @@ pub(super) fn parse_csv_log(path: &Path, text: &str, mapping: &ActionLogMapping)
     }
 
     let ts_scale = ts_col.map(|i| mapping.timestamp_unit.scale_for(Some(&headers[i]))).unwrap_or(1.0);
-    let has_rewards = reward_col.is_some();
-    let has_dones = done_col.is_some() || term_col.is_some() || trunc_col.is_some();
+    let (has_rewards, has_dones) =
+        (reward_col.is_some(), done_col.is_some() || term_col.is_some() || trunc_col.is_some());
 
     let mut records = Vec::new();
     for (line_idx, raw_line) in lines {
-        let line_no = line_idx + 1;
-        let cells = parse_csv_line(raw_line, delim).map_err(|m| DataError::Label {
-            path: path.to_path_buf(),
-            line: line_no,
-            message: m,
-        })?;
+        let ln = line_idx + 1;
+        let cells = parse_csv_line(raw_line, delim).map_err(|m| lbl_err(path, ln, m))?;
         if cells.len() != headers.len() {
-            return Err(DataError::Label {
-                path: path.to_path_buf(),
-                line: line_no,
-                message: format!("expected {} CSV columns, got {}", headers.len(), cells.len()),
-            });
+            return Err(lbl_err(
+                path,
+                ln,
+                format!("expected {} CSV columns, got {}", headers.len(), cells.len()),
+            ));
         }
 
         let action = if action_cols.len() == 1 {
-            parse_single_csv_action(&cells[action_cols[0]]).map_err(|m| DataError::Label {
-                path: path.to_path_buf(),
-                line: line_no,
-                message: m,
-            })?
+            parse_single_csv_action(&cells[action_cols[0]]).map_err(|m| lbl_err(path, ln, m))?
         } else {
-            let mut vals = Vec::with_capacity(action_cols.len());
-            for &ci in &action_cols {
-                let s = cells[ci].trim();
-                let v: f32 = s.parse().map_err(|_| DataError::Label {
-                    path: path.to_path_buf(),
-                    line: line_no,
-                    message: format!("invalid float {s:?} in action column {:?}", headers[ci]),
-                })?;
-                if !v.is_finite() {
-                    return Err(DataError::Label {
-                        path: path.to_path_buf(),
-                        line: line_no,
-                        message: format!("non-finite float {v} in action column {:?}", headers[ci]),
-                    });
-                }
-                vals.push(v);
-            }
+            let vals = action_cols
+                .iter()
+                .map(|&ci| {
+                    parse_finite::<f32>(
+                        &cells[ci],
+                        &format!("float in action column {:?}", headers[ci]),
+                        |v| v.is_finite(),
+                    )
+                    .map_err(|m| lbl_err(path, ln, m))
+                })
+                .collect::<Result<Vec<_>>>()?;
             RawAction::Vec(vals)
         };
 
-        let reward = if let Some(ri) = reward_col {
-            let s = cells[ri].trim();
-            if s.is_empty() {
-                Some(0.0)
-            } else {
-                let v: f32 = s.parse().map_err(|_| DataError::Label {
-                    path: path.to_path_buf(),
-                    line: line_no,
-                    message: format!("invalid reward {s:?}"),
-                })?;
-                if !v.is_finite() {
-                    return Err(DataError::Label {
-                        path: path.to_path_buf(),
-                        line: line_no,
-                        message: format!("non-finite reward {v}"),
-                    });
-                }
-                Some(v)
-            }
-        } else {
-            None
+        let reward = match reward_col {
+            Some(ri) if cells[ri].trim().is_empty() => Some(0.0),
+            Some(ri) => Some(
+                parse_finite::<f32>(&cells[ri], "reward", |v| v.is_finite())
+                    .map_err(|m| lbl_err(path, ln, m))?,
+            ),
+            None => None,
         };
 
         let done = if has_dones {
-            let mut flag = if let Some(di) = done_col {
-                parse_done_str(&cells[di]).ok_or_else(|| DataError::Label {
-                    path: path.to_path_buf(),
-                    line: line_no,
-                    message: format!("invalid done value {:?}", cells[di].trim()),
-                })?
-            } else {
-                DoneFlag::Running
+            let mut flag = match done_col {
+                Some(di) => parse_done_str(&cells[di])
+                    .ok_or_else(|| lbl_err(path, ln, format!("invalid done value {:?}", cells[di].trim())))?,
+                None => DoneFlag::Running,
             };
-            if let Some(ti) = term_col {
-                let b = parse_bool_str(&cells[ti]).ok_or_else(|| DataError::Label {
-                    path: path.to_path_buf(),
-                    line: line_no,
-                    message: format!("invalid terminated value {:?}", cells[ti].trim()),
-                })?;
-                if b {
-                    flag = DoneFlag::Terminated;
-                }
+            if let Some(ti) = term_col
+                && parse_bool_str(&cells[ti]).ok_or_else(|| {
+                    lbl_err(path, ln, format!("invalid terminated value {:?}", cells[ti].trim()))
+                })?
+            {
+                flag = DoneFlag::Terminated;
             }
             if flag == DoneFlag::Running
                 && let Some(ti) = trunc_col
+                && parse_bool_str(&cells[ti]).ok_or_else(|| {
+                    lbl_err(path, ln, format!("invalid truncated value {:?}", cells[ti].trim()))
+                })?
             {
-                let b = parse_bool_str(&cells[ti]).ok_or_else(|| DataError::Label {
-                    path: path.to_path_buf(),
-                    line: line_no,
-                    message: format!("invalid truncated value {:?}", cells[ti].trim()),
-                })?;
-                if b {
-                    flag = DoneFlag::Truncated;
-                }
+                flag = DoneFlag::Truncated;
             }
             Some(flag)
         } else {
             None
         };
 
-        let timestamp_s = if let Some(ti) = ts_col {
-            let s = cells[ti].trim();
-            let raw_t: f64 = s.parse().map_err(|_| DataError::Label {
-                path: path.to_path_buf(),
-                line: line_no,
-                message: format!("invalid timestamp {s:?}"),
-            })?;
-            if !raw_t.is_finite() {
-                return Err(DataError::Label {
-                    path: path.to_path_buf(),
-                    line: line_no,
-                    message: format!("non-finite timestamp {raw_t}"),
-                });
-            }
-            Some(raw_t * ts_scale)
-        } else {
-            None
+        let timestamp_s = ts_col
+            .map(|ti| {
+                parse_finite::<f64>(&cells[ti], "timestamp", |v| v.is_finite())
+                    .map(|t| t * ts_scale)
+                    .map_err(|m| lbl_err(path, ln, m))
+            })
+            .transpose()?;
+        let non_empty = |col: Option<usize>| {
+            col.and_then(|i| {
+                let s = cells[i].trim();
+                (!s.is_empty()).then(|| s.to_string())
+            })
         };
-
-        let episode_id = ep_col.and_then(|ei| {
-            let s = cells[ei].trim();
-            (!s.is_empty()).then(|| s.to_string())
+        records.push(LogRecord {
+            action,
+            reward,
+            done,
+            timestamp_s,
+            episode_id: non_empty(ep_col),
+            frame_path: non_empty(frame_col),
         });
-        let frame_path = frame_col.and_then(|fi| {
-            let s = cells[fi].trim();
-            (!s.is_empty()).then(|| s.to_string())
-        });
-
-        records.push(LogRecord { action, reward, done, timestamp_s, episode_id, frame_path });
     }
 
     if records.is_empty() {

@@ -9,10 +9,23 @@ use crate::world::types::DoneFlag;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
-pub(crate) use jsonl::{check_explicit_step_cols_seen, find_key, parse_done_from_json_obj};
+pub(crate) use jsonl::JsonlStepAccum;
 pub(crate) use values::{
     parse_bool_json, parse_done_json, parse_done_str, parse_f32_json, parse_f64_json, parse_raw_action_json,
 };
+
+pub(crate) const DEFAULT_ACTION_COLS: &[&str] = &["action", "act", "actions", "cmd", "command", "label"];
+pub(crate) const DEFAULT_REWARD_COLS: &[&str] = &["reward", "rew", "r"];
+pub(crate) const DEFAULT_DONE_COLS: &[&str] = &["done", "is_done", "terminal"];
+pub(crate) const DEFAULT_TS_COLS: &[&str] =
+    &["timestamp", "time", "ts", "t", "timestamp_s", "time_s", "timestamp_ms", "time_ms", "timestamp_us"];
+pub(crate) const DEFAULT_EP_COLS: &[&str] = &["episode_id", "episode", "episode_index", "ep_id", "ep"];
+pub(crate) const DEFAULT_FRAME_COLS: &[&str] = &["frame", "frame_path", "image", "image_path", "frame_file"];
+
+#[inline]
+pub(crate) fn lbl_err(path: &Path, line: usize, message: impl Into<String>) -> DataError {
+    DataError::Label { path: path.to_path_buf(), line, message: message.into() }
+}
 
 fn default_true() -> bool {
     true

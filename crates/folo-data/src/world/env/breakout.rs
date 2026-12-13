@@ -6,9 +6,12 @@
 use crate::image::Image;
 use crate::rng::Rng;
 use crate::synthetic::raster::{Canvas, Paint, Prim};
-use crate::world::boxes::{FrameBox, env_entity_classes, rect_to_frame_box};
-use crate::world::env::{EnvConfig, Environment, fill_canvas_rect, rgb_f32};
-use crate::world::types::{Action, ActionSpace, DoneFlag, EntityState, StepInfo, StepOut, event};
+use crate::world::boxes::{FrameBox, env_entity_classes};
+use crate::world::env::{
+    EnvConfig, Environment, continuous_space, discrete_space, entity, fill_canvas_rect, impl_env_common,
+    push_box, rect_prim, rgb_f32,
+};
+use crate::world::types::{Action, ActionSpace, DoneFlag, StepInfo, StepOut, event};
 
 const PADDLE_RGB: [u8; 3] = [30, 220, 240];
 const BALL_RGB: [u8; 3] = [250, 240, 180];
@@ -153,33 +156,14 @@ fn circle_aabb_hit(cx: f32, cy: f32, r: f32, x0: f32, y0: f32, x1: f32, y1: f32)
     }
 }
 
-fn rect_prim(x0: f32, y0: f32, x1: f32, y1: f32) -> Prim {
-    Prim::Poly(vec![[x0, y0], [x1, y0], [x1, y1], [x0, y1]])
-}
-
 impl Environment for BreakoutEnv {
-    fn name(&self) -> &'static str {
-        "breakout"
-    }
-
-    fn resolution(&self) -> [u32; 2] {
-        self.cfg.resolution
-    }
-
-    fn fps(&self) -> f32 {
-        self.cfg.fps
-    }
+    impl_env_common!("breakout");
 
     fn action_space(&self) -> ActionSpace {
         if self.continuous {
-            ActionSpace::Continuous {
-                dim: 1,
-                names: vec!["paddle_vel".into()],
-                low: vec![-1.0],
-                high: vec![1.0],
-            }
+            continuous_space(&["paddle_vel"], &[-1.0], &[1.0])
         } else {
-            ActionSpace::Discrete { names: vec!["stay".into(), "left".into(), "right".into()] }
+            discrete_space(&["stay", "left", "right"])
         }
     }
 
@@ -393,40 +377,34 @@ impl Environment for BreakoutEnv {
 
     fn state_info(&self) -> StepInfo {
         let mut entities = Vec::with_capacity(2 + self.bricks.len());
-        entities.push(EntityState {
-            id: 0,
-            kind: "paddle".into(),
-            x: self.paddle_x,
-            y: self.paddle_y,
-            vx: self.paddle_vx,
-            vy: 0.0,
-            radius: self.paddle_hw,
-            color_rgb: PADDLE_RGB,
-            active: true,
-        });
-        entities.push(EntityState {
-            id: 1,
-            kind: "ball".into(),
-            x: self.ball_x,
-            y: self.ball_y,
-            vx: self.ball_vx,
-            vy: self.ball_vy,
-            radius: self.ball_r,
-            color_rgb: BALL_RGB,
-            active: self.ball_y - self.ball_r <= self.cfg.resolution[1] as f32,
-        });
+        entities.push(entity(
+            0,
+            "paddle",
+            [self.paddle_x, self.paddle_y],
+            [self.paddle_vx, 0.0],
+            self.paddle_hw,
+            PADDLE_RGB,
+            true,
+        ));
+        entities.push(entity(
+            1,
+            "ball",
+            [self.ball_x, self.ball_y],
+            [self.ball_vx, self.ball_vy],
+            self.ball_r,
+            BALL_RGB,
+            self.ball_y - self.ball_r <= self.cfg.resolution[1] as f32,
+        ));
         for b in &self.bricks {
-            entities.push(EntityState {
-                id: b.id,
-                kind: "brick".into(),
-                x: (b.x0 + b.x1) * 0.5,
-                y: (b.y0 + b.y1) * 0.5,
-                vx: 0.0,
-                vy: 0.0,
-                radius: ((b.x1 - b.x0) * 0.5).min((b.y1 - b.y0) * 0.5),
-                color_rgb: b.color,
-                active: b.active,
-            });
+            entities.push(entity(
+                b.id,
+                "brick",
+                [(b.x0 + b.x1) * 0.5, (b.y0 + b.y1) * 0.5],
+                [0.0, 0.0],
+                ((b.x1 - b.x0) * 0.5).min((b.y1 - b.y0) * 0.5),
+                b.color,
+                b.active,
+            ));
         }
         StepInfo { step: self.step_count, score: self.score, events: self.last_events, entities }
     }
@@ -434,48 +412,36 @@ impl Environment for BreakoutEnv {
     fn render_boxes(&self) -> Vec<FrameBox> {
         let res = self.cfg.resolution;
         let classes = env_entity_classes(self.name()).unwrap_or(&[]);
-        let class_id = |name: &str| classes.iter().position(|&c| c == name).map(|i| i as u32);
         let mut boxes = Vec::with_capacity(2 + self.bricks.len());
-
-        if let Some(cid) = class_id("paddle")
-            && let Some(fb) = rect_to_frame_box(
-                cid,
+        push_box(
+            &mut boxes,
+            classes,
+            "paddle",
+            [
                 self.paddle_x - self.paddle_hw,
                 self.paddle_y - self.paddle_hh,
                 self.paddle_x + self.paddle_hw,
                 self.paddle_y + self.paddle_hh,
+            ],
+            res,
+        );
+        if self.ball_y - self.ball_r <= res[1] as f32 {
+            push_box(
+                &mut boxes,
+                classes,
+                "ball",
+                [
+                    self.ball_x - self.ball_r,
+                    self.ball_y - self.ball_r,
+                    self.ball_x + self.ball_r,
+                    self.ball_y + self.ball_r,
+                ],
                 res,
-            )
-        {
-            boxes.push(fb);
+            );
         }
-        if let Some(cid) = class_id("ball")
-            && self.ball_y - self.ball_r <= res[1] as f32
-            && let Some(fb) = rect_to_frame_box(
-                cid,
-                self.ball_x - self.ball_r,
-                self.ball_y - self.ball_r,
-                self.ball_x + self.ball_r,
-                self.ball_y + self.ball_r,
-                res,
-            )
-        {
-            boxes.push(fb);
-        }
-        if let Some(cid) = class_id("brick") {
-            for b in &self.bricks {
-                if !b.active {
-                    continue;
-                }
-                if let Some(fb) = rect_to_frame_box(cid, b.x0, b.y0, b.x1, b.y1, res) {
-                    boxes.push(fb);
-                }
-            }
+        for b in self.bricks.iter().filter(|b| b.active) {
+            push_box(&mut boxes, classes, "brick", [b.x0, b.y0, b.x1, b.y1], res);
         }
         boxes
-    }
-
-    fn clone_box(&self) -> Box<dyn Environment> {
-        Box::new(self.clone())
     }
 }

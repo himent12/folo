@@ -7,9 +7,12 @@
 use crate::image::Image;
 use crate::rng::Rng;
 use crate::synthetic::raster::{Canvas, Prim};
-use crate::world::boxes::{FrameBox, env_entity_classes, rect_to_frame_box};
-use crate::world::env::{EnvConfig, Environment, entity_paint, fill_canvas_rect, rect_prim};
-use crate::world::types::{Action, ActionSpace, DoneFlag, EntityState, StepInfo, StepOut, event};
+use crate::world::boxes::{FrameBox, env_entity_classes};
+use crate::world::env::{
+    EnvConfig, Environment, clamp_axis, continuous_space, discrete_space, draw_hud_bar, entity, entity_paint,
+    fill_canvas_rect, impl_env_common, push_box, rect_prim,
+};
+use crate::world::types::{Action, ActionSpace, DoneFlag, StepInfo, StepOut, event};
 
 const PLAYER_RGB: [u8; 3] = [30, 225, 245];
 const OPPONENT_RGB: [u8; 3] = [235, 65, 195];
@@ -137,9 +140,7 @@ impl PongEnv {
             Action::Discrete(1) => -1.0,
             Action::Discrete(2) => 1.0,
             Action::Discrete(_) => 0.0,
-            Action::Continuous(v) => {
-                v.first().copied().filter(|x| x.is_finite()).unwrap_or(0.0).clamp(-1.0, 1.0)
-            }
+            Action::Continuous(v) => clamp_axis(v, 0),
         }
     }
 }
@@ -151,28 +152,13 @@ fn circle_aabb_hit(cx: f32, cy: f32, r: f32, px: f32, py: f32, hw: f32, hh: f32)
 }
 
 impl Environment for PongEnv {
-    fn name(&self) -> &'static str {
-        "pong"
-    }
-
-    fn resolution(&self) -> [u32; 2] {
-        self.cfg.resolution
-    }
-
-    fn fps(&self) -> f32 {
-        self.cfg.fps
-    }
+    impl_env_common!("pong");
 
     fn action_space(&self) -> ActionSpace {
         if self.continuous {
-            ActionSpace::Continuous {
-                dim: 1,
-                names: vec!["paddle_vel".into()],
-                low: vec![-1.0],
-                high: vec![1.0],
-            }
+            continuous_space(&["paddle_vel"], &[-1.0], &[1.0])
         } else {
-            ActionSpace::Discrete { names: vec!["noop".into(), "up".into(), "down".into()] }
+            discrete_space(&["noop", "up", "down"])
         }
     }
 
@@ -336,17 +322,25 @@ impl Environment for PongEnv {
         let pad_x = (w / 14).max(2);
         let half_w = (w / 2).saturating_sub(pad_x + 2);
         if half_w >= 2 {
-            fill_canvas_rect(&mut canvas, pad_x, bar_y0, pad_x + half_w, bar_y0 + bar_h, [0.14, 0.17, 0.24]);
-            let p_fill = (half_w as f32 * (self.score.max(0.0) / 10.0).clamp(0.0, 1.0)).round() as usize;
-            if p_fill > 0 {
-                fill_canvas_rect(&mut canvas, pad_x, bar_y0, pad_x + p_fill, bar_y0 + bar_h, HUD_PLAYER_PIP);
-            }
+            draw_hud_bar(
+                &mut canvas,
+                [pad_x, bar_y0, half_w, bar_h],
+                self.score.max(0.0) / 10.0,
+                [0.14, 0.17, 0.24],
+                HUD_PLAYER_PIP,
+            );
             let rx0 = w / 2 + 2;
             fill_canvas_rect(&mut canvas, rx0, bar_y0, rx0 + half_w, bar_y0 + bar_h, [0.14, 0.17, 0.24]);
             let a_fill = (half_w as f32 * (self.ai_points as f32 / 5.0).clamp(0.0, 1.0)).round() as usize;
             if a_fill > 0 {
-                let ax0 = rx0 + half_w.saturating_sub(a_fill);
-                fill_canvas_rect(&mut canvas, ax0, bar_y0, rx0 + half_w, bar_y0 + bar_h, HUD_AI_PIP);
+                fill_canvas_rect(
+                    &mut canvas,
+                    rx0 + half_w.saturating_sub(a_fill),
+                    bar_y0,
+                    rx0 + half_w,
+                    bar_y0 + bar_h,
+                    HUD_AI_PIP,
+                );
             }
         }
 
@@ -370,39 +364,33 @@ impl Environment for PongEnv {
         let ball_vis =
             self.ball_x + self.ball_r >= 0.0 && self.ball_x - self.ball_r <= self.cfg.resolution[0] as f32;
         let entities = vec![
-            EntityState {
-                id: 0,
-                kind: "paddle".into(),
-                x: self.player_x,
-                y: self.player_y,
-                vx: 0.0,
-                vy: self.player_vy,
-                radius: self.paddle_hh,
-                color_rgb: PLAYER_RGB,
-                active: true,
-            },
-            EntityState {
-                id: 1,
-                kind: "opponent".into(),
-                x: self.ai_x,
-                y: self.ai_y,
-                vx: 0.0,
-                vy: self.ai_vy,
-                radius: self.paddle_hh,
-                color_rgb: OPPONENT_RGB,
-                active: true,
-            },
-            EntityState {
-                id: 2,
-                kind: "ball".into(),
-                x: self.ball_x,
-                y: self.ball_y,
-                vx: self.ball_vx,
-                vy: self.ball_vy,
-                radius: self.ball_r,
-                color_rgb: BALL_RGB,
-                active: ball_vis,
-            },
+            entity(
+                0,
+                "paddle",
+                [self.player_x, self.player_y],
+                [0.0, self.player_vy],
+                self.paddle_hh,
+                PLAYER_RGB,
+                true,
+            ),
+            entity(
+                1,
+                "opponent",
+                [self.ai_x, self.ai_y],
+                [0.0, self.ai_vy],
+                self.paddle_hh,
+                OPPONENT_RGB,
+                true,
+            ),
+            entity(
+                2,
+                "ball",
+                [self.ball_x, self.ball_y],
+                [self.ball_vx, self.ball_vy],
+                self.ball_r,
+                BALL_RGB,
+                ball_vis,
+            ),
         ];
         StepInfo { step: self.step_count, score: self.score, events: self.last_events, entities }
     }
@@ -410,46 +398,31 @@ impl Environment for PongEnv {
     fn render_boxes(&self) -> Vec<FrameBox> {
         let res = self.cfg.resolution;
         let classes = env_entity_classes(self.name()).unwrap_or(&[]);
-        let class_id = |name: &str| classes.iter().position(|&c| c == name).map(|i| i as u32);
+        let (hw, hh, r) = (self.paddle_hw, self.paddle_hh, self.ball_r);
         let mut boxes = Vec::with_capacity(3);
-        let (hw, hh) = (self.paddle_hw, self.paddle_hh);
-
-        if let Some(cid) = class_id("paddle")
-            && let Some(fb) = rect_to_frame_box(
-                cid,
-                self.player_x - hw,
-                self.player_y - hh,
-                self.player_x + hw,
-                self.player_y + hh,
+        push_box(
+            &mut boxes,
+            classes,
+            "paddle",
+            [self.player_x - hw, self.player_y - hh, self.player_x + hw, self.player_y + hh],
+            res,
+        );
+        push_box(
+            &mut boxes,
+            classes,
+            "opponent",
+            [self.ai_x - hw, self.ai_y - hh, self.ai_x + hw, self.ai_y + hh],
+            res,
+        );
+        if self.ball_x + r >= 0.0 && self.ball_x - r <= res[0] as f32 {
+            push_box(
+                &mut boxes,
+                classes,
+                "ball",
+                [self.ball_x - r, self.ball_y - r, self.ball_x + r, self.ball_y + r],
                 res,
-            )
-        {
-            boxes.push(fb);
-        }
-        if let Some(cid) = class_id("opponent")
-            && let Some(fb) =
-                rect_to_frame_box(cid, self.ai_x - hw, self.ai_y - hh, self.ai_x + hw, self.ai_y + hh, res)
-        {
-            boxes.push(fb);
-        }
-        let ball_vis = self.ball_x + self.ball_r >= 0.0 && self.ball_x - self.ball_r <= res[0] as f32;
-        if ball_vis
-            && let Some(cid) = class_id("ball")
-            && let Some(fb) = rect_to_frame_box(
-                cid,
-                self.ball_x - self.ball_r,
-                self.ball_y - self.ball_r,
-                self.ball_x + self.ball_r,
-                self.ball_y + self.ball_r,
-                res,
-            )
-        {
-            boxes.push(fb);
+            );
         }
         boxes
-    }
-
-    fn clone_box(&self) -> Box<dyn Environment> {
-        Box::new(self.clone())
     }
 }

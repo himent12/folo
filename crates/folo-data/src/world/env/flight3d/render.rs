@@ -11,7 +11,9 @@ use crate::buffers;
 use crate::image::Image;
 use crate::synthetic::math;
 use crate::world::boxes::{FrameBox, env_entity_classes, rect_to_frame_box};
-use crate::world::env::{fill_rect_u8 as fill_rect, lerp_rgb_u8 as lerp_rgb};
+use crate::world::env::{
+    draw_flash_borders_u8, draw_hud_bar_u8, fill_rect_u8 as fill_rect, lerp_rgb_u8 as lerp_rgb, px_range,
+};
 
 #[inline]
 fn ring_outer_radius(r: f32, focal: f32, dz: f32, wf: f32, hf: f32) -> f32 {
@@ -201,10 +203,8 @@ impl Flight3dEnv {
                     let fog = 1.0 / (1.0 + dz * dz * 0.0018);
                     let ring_col = lerp_rgb(fog_col, RING_RGB, fog);
                     let rim_col = lerp_rgb(fog_col, [250, 240, 125], fog);
-                    let x0 = ((sx - outer_r - 1.0).floor() as isize).max(0) as usize;
-                    let x1 = ((sx + outer_r + 1.0).ceil() as isize).min(w as isize).max(0) as usize;
-                    let y0 = ((sy - outer_r - 1.0).floor() as isize).max(0) as usize;
-                    let y1 = ((sy + outer_r + 1.0).ceil() as isize).min(h as isize).max(0) as usize;
+                    let (x0, x1) = px_range(sx - outer_r - 1.0, sx + outer_r + 1.0, w);
+                    let (y0, y1) = px_range(sy - outer_r - 1.0, sy + outer_r + 1.0, h);
                     let outer2 = outer_r * outer_r;
                     let inner2 = inner_r * inner_r;
                     let mid2 = (outer_r * 0.86) * (outer_r * 0.86);
@@ -238,16 +238,13 @@ impl Flight3dEnv {
                             let col_a = lerp_rgb(fog_col, PILLAR_RGB, fog);
                             let col_b = lerp_rgb(fog_col, [120, 36, 32], fog);
                             let col_hi = lerp_rgb(fog_col, [252, 200, 75], fog);
-                            let y_top = ty.min(by);
-                            let y_bot = ty.max(by);
-                            let y0 = (y_top.floor() as isize).max(0) as usize;
-                            let y1 = (y_bot.ceil() as isize).min(h as isize).max(0) as usize;
+                            let (y_top, y_bot) = (ty.min(by), ty.max(by));
+                            let (y0, y1) = px_range(y_top, y_bot, h);
                             let span_y = (y_bot - y_top).max(1.0);
                             for py in y0..y1 {
                                 let t = ((py as f32 + 0.5 - y_top) / span_y).clamp(0.0, 1.0);
                                 let cx_row = tx + (bx - tx) * t;
-                                let x0 = ((cx_row - hw).floor() as isize).max(0) as usize;
-                                let x1 = ((cx_row + hw).ceil() as isize).min(w as isize).max(0) as usize;
+                                let (x0, x1) = px_range(cx_row - hw, cx_row + hw, w);
                                 let stripe = ((t * 6.0).floor() as i32) & 1 == 0;
                                 for px in x0..x1 {
                                     let u = ((px as f32 + 0.5 - (cx_row - hw)) / (2.0 * hw)).clamp(0.0, 1.0);
@@ -276,10 +273,8 @@ impl Flight3dEnv {
                             let body = lerp_rgb(fog_col, ASTEROID_RGB, fog);
                             let shade = lerp_rgb(fog_col, [145, 76, 30], fog);
                             let core = lerp_rgb(fog_col, [255, 75, 55], fog);
-                            let x0 = ((sx - rad).floor() as isize).max(0) as usize;
-                            let x1 = ((sx + rad).ceil() as isize).min(w as isize).max(0) as usize;
-                            let y0 = ((sy - rad).floor() as isize).max(0) as usize;
-                            let y1 = ((sy + rad).ceil() as isize).min(h as isize).max(0) as usize;
+                            let (x0, x1) = px_range(sx - rad, sx + rad, w);
+                            let (y0, y1) = px_range(sy - rad, sy + rad, h);
                             for py in y0..y1 {
                                 let dy = (py as f32 + 0.5 - sy) / rad;
                                 for px in x0..x1 {
@@ -311,10 +306,8 @@ impl Flight3dEnv {
                         continue;
                     };
                     let rad = bolt_radius(focal, dz);
-                    let x0 = ((sx - rad).floor() as isize).max(0) as usize;
-                    let x1 = ((sx + rad).ceil() as isize).min(w as isize).max(0) as usize;
-                    let y0 = ((sy - rad).floor() as isize).max(0) as usize;
-                    let y1 = ((sy + rad).ceil() as isize).min(h as isize).max(0) as usize;
+                    let (x0, x1) = px_range(sx - rad, sx + rad, w);
+                    let (y0, y1) = px_range(sy - rad, sy + rad, h);
                     fill_rect(&mut data, [w, h], [x0, y0, x1, y1], BOLT_RGB);
                 }
             }
@@ -378,15 +371,18 @@ impl Flight3dEnv {
         let bar_x0 = w / 3;
         let bar_w = w.saturating_sub(bar_x0 + pad);
         if bar_w >= 4 {
-            fill_rect(&mut data, dims, [bar_x0, 1, bar_x0 + bar_w, hud_h], [28, 34, 48]);
-            let fill = (bar_w as f32 * (self.score.max(0.0) / 14.0).clamp(0.0, 1.0)).round() as usize;
-            fill_rect(&mut data, dims, [bar_x0, 1, bar_x0 + fill, hud_h], RING_RGB);
+            draw_hud_bar_u8(
+                &mut data,
+                dims,
+                [bar_x0, 1, bar_w, hud_h],
+                self.score.max(0.0) / 14.0,
+                [28, 34, 48],
+                RING_RGB,
+            );
         }
 
         if self.hit_flash > 0 {
-            let b = (w.min(h) / 24).max(1);
-            fill_rect(&mut data, dims, [0, hud_h + 2, b, h], [235, 55, 55]);
-            fill_rect(&mut data, dims, [w.saturating_sub(b), hud_h + 2, w, h], [235, 55, 55]);
+            draw_flash_borders_u8(&mut data, dims, hud_h, [235, 55, 55]);
         }
 
         Image { width: w as u32, height: h as u32, data }
@@ -424,10 +420,9 @@ impl Flight3dEnv {
                 if let Some((sx, sy, dz)) = self.project(r.x, r.y, r.z) {
                     let outer_r = ring_outer_radius(r.r, focal, dz, wf, hf);
                     let inner_r = outer_r * 0.72;
-                    let x0 = ((sx - outer_r - 1.0).floor() as isize).max(0) as usize;
-                    let x1 = ((sx + outer_r + 1.0).ceil() as isize).min(w as isize).max(0) as usize;
-                    let y0 = (((sy - outer_r - 1.0).floor() as isize).max(0) as usize).max(hud_cutoff);
-                    let y1 = ((sy + outer_r + 1.0).ceil() as isize).min(h as isize).max(0) as usize;
+                    let (x0, x1) = px_range(sx - outer_r - 1.0, sx + outer_r + 1.0, w);
+                    let (y0_raw, y1) = px_range(sy - outer_r - 1.0, sy + outer_r + 1.0, h);
+                    let y0 = y0_raw.max(hud_cutoff);
                     let outer2 = outer_r * outer_r;
                     let inner2 = inner_r * inner_r;
                     let mut min_x = w;
@@ -487,10 +482,9 @@ impl Flight3dEnv {
                         && let Some((tx, ty, _)) = self.project(hz.x, hz.y, hz.z)
                     {
                         let hw = pillar_half_width(hz.r, focal, dz);
-                        let y_top = ty.min(by);
-                        let y_bot = ty.max(by);
-                        let y0 = ((y_top.floor() as isize).max(0) as usize).max(hud_cutoff);
-                        let y1 = (y_bot.ceil() as isize).min(h as isize).max(0) as usize;
+                        let (y_top, y_bot) = (ty.min(by), ty.max(by));
+                        let (y0_raw, y1) = px_range(y_top, y_bot, h);
+                        let y0 = y0_raw.max(hud_cutoff);
                         let span_y = (y_bot - y_top).max(1.0);
                         let mut min_x = w;
                         let mut min_y = h;
@@ -500,8 +494,7 @@ impl Flight3dEnv {
                         for py in y0..y1 {
                             let t = ((py as f32 + 0.5 - y_top) / span_y).clamp(0.0, 1.0);
                             let cx_row = tx + (bx - tx) * t;
-                            let rx0 = ((cx_row - hw).floor() as isize).max(0) as usize;
-                            let rx1 = ((cx_row + hw).ceil() as isize).min(w as isize).max(0) as usize;
+                            let (rx0, rx1) = px_range(cx_row - hw, cx_row + hw, w);
                             if rx0 < rx1 {
                                 if rx0 < min_x {
                                     min_x = rx0;

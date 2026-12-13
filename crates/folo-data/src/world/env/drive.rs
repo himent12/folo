@@ -8,8 +8,10 @@ use crate::image::Image;
 use crate::rng::Rng;
 use crate::synthetic::math;
 use crate::synthetic::raster::{Canvas, Paint, Prim};
-use crate::world::env::{EnvConfig, Environment, rgb_f32};
-use crate::world::types::{Action, ActionSpace, DoneFlag, EntityState, StepInfo, StepOut, event};
+use crate::world::env::{
+    EnvConfig, Environment, continuous_space, discrete_space, entity, flat_paint, impl_env_common, rgb_f32,
+};
+use crate::world::types::{Action, ActionSpace, DoneFlag, StepInfo, StepOut, event};
 use std::f32::consts::TAU;
 
 const CAR_RGB: [u8; 3] = [245, 85, 40];
@@ -197,30 +199,13 @@ fn rotated_rect(cx: f32, cy: f32, half_len: f32, half_wid: f32, heading: f32) ->
 }
 
 impl Environment for DriveEnv {
-    fn name(&self) -> &'static str {
-        "drive"
-    }
-
-    fn resolution(&self) -> [u32; 2] {
-        self.cfg.resolution
-    }
-
-    fn fps(&self) -> f32 {
-        self.cfg.fps
-    }
+    impl_env_common!("drive");
 
     fn action_space(&self) -> ActionSpace {
         if self.continuous {
-            ActionSpace::Continuous {
-                dim: 2,
-                names: vec!["steer".into(), "throttle".into()],
-                low: vec![-1.0, -1.0],
-                high: vec![1.0, 1.0],
-            }
+            continuous_space(&["steer", "throttle"], &[-1.0, -1.0], &[1.0, 1.0])
         } else {
-            ActionSpace::Discrete {
-                names: vec!["coast".into(), "accel".into(), "brake".into(), "left".into(), "right".into()],
-            }
+            discrete_space(&["coast", "accel", "brake", "left", "right"])
         }
     }
 
@@ -381,7 +366,7 @@ impl Environment for DriveEnv {
         let wy = self.car_y + sh * half_len * 0.32;
         canvas.draw(
             &[rotated_rect(wx, wy, half_len * 0.25, half_wid * 0.65, self.car_heading)],
-            &Paint { color: [0.15, 0.20, 0.28], shade: 0.0, shadow: ([0.0, 0.0], 0.0), rim: 0.0 },
+            &flat_paint([0.15, 0.20, 0.28]),
         );
 
         canvas.to_image_clean()
@@ -391,47 +376,31 @@ impl Environment for DriveEnv {
         let (sh, ch) = math::sin_cos(self.car_heading);
         let gate_r = (self.cfg.resolution[0].min(self.cfg.resolution[1]) as f32 * 0.044).max(3.0);
         let mut entities = Vec::with_capacity(2 + self.gates.len());
-        entities.push(EntityState {
-            id: 0,
-            kind: "car".into(),
-            x: self.car_x,
-            y: self.car_y,
-            vx: ch * self.car_speed,
-            vy: sh * self.car_speed,
-            radius: self.car_r,
-            color_rgb: CAR_RGB,
-            active: true,
-        });
+        entities.push(entity(
+            0,
+            "car",
+            [self.car_x, self.car_y],
+            [ch * self.car_speed, sh * self.car_speed],
+            self.car_r,
+            CAR_RGB,
+            true,
+        ));
         for (i, &g) in self.gates.iter().enumerate() {
             let is_next = i == self.next_gate;
-            entities.push(EntityState {
-                id: 1 + i as u32,
-                kind: "checkpoint".into(),
-                x: g[0],
-                y: g[1],
-                vx: 0.0,
-                vy: 0.0,
-                radius: if is_next { gate_r * 1.15 } else { gate_r * 0.75 },
-                color_rgb: if is_next { GATE_ACTIVE_RGB } else { GATE_INACTIVE_RGB },
-                active: is_next,
-            });
+            let (r, col) =
+                if is_next { (gate_r * 1.15, GATE_ACTIVE_RGB) } else { (gate_r * 0.75, GATE_INACTIVE_RGB) };
+            entities.push(entity(1 + i as u32, "checkpoint", g, [0.0, 0.0], r, col, is_next));
         }
-        entities.push(EntityState {
-            id: 10,
-            kind: "hazard".into(),
-            x: self.hazard_x,
-            y: self.hazard_y,
-            vx: self.hazard_vx,
-            vy: self.hazard_vy,
-            radius: self.hazard_r,
-            color_rgb: HAZARD_RGB,
-            active: true,
-        });
+        entities.push(entity(
+            10,
+            "hazard",
+            [self.hazard_x, self.hazard_y],
+            [self.hazard_vx, self.hazard_vy],
+            self.hazard_r,
+            HAZARD_RGB,
+            true,
+        ));
         StepInfo { step: self.step_count, score: self.score, events: self.last_events, entities }
-    }
-
-    fn clone_box(&self) -> Box<dyn Environment> {
-        Box::new(self.clone())
     }
 }
 
