@@ -18,6 +18,12 @@ export function linesFigure(spec, t) {
   out.push(cardRect(cardX, y, cardW, cardH, t));
   const plotTop = y + CARD_PAD_Y, x0 = cardX + CARD_PAD_X + LEFT, x1 = cardX + cardW - CARD_PAD_X - RIGHT;
   const xMax = spec.xMax ?? spec.xTicks.at(-1), yMax = spec.yMax ?? spec.yTicks.at(-1);
+  if (![xMax, yMax].every((v) => Number.isFinite(v) && v > 0)) {
+    throw new Error(`${spec.title}: axis maxima must be finite and positive`);
+  }
+  if (!spec.series.length || spec.series.some((s) => !s.values.length)) {
+    throw new Error(`${spec.title}: expected at least one series and one sample per series`);
+  }
   for (const s of spec.series) {
     if (s.values.some((v) => !Number.isFinite(v) || v < 0 || v > yMax)) {
       throw new Error(`${spec.title}: expected finite values in [0, ${yMax}] for ${s.label}`);

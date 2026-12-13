@@ -1,4 +1,4 @@
-<p align="center" id="folo">
+<p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="design/logo-wordmark.svg">
     <img src="design/logo-wordmark-light.svg" alt="folo" width="207" height="93">

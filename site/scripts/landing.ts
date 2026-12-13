@@ -65,11 +65,7 @@ export function renderLanding(md: MarkdownIt, page: ParsedPage, slug: string): L
   if (!lead || !example || imageOf(example) || !heroShot) {
     throw new Error('README.md: the landing page needs an opening paragraph, an example and its image');
   }
-  const kids = (lead[1].children ?? []).filter((c) => !(c.type === 'text' && c.content === ''));
-  const hasStrong = kids[0]?.type === 'strong_open' && kids[2]?.type === 'strong_close';
-  const eyebrow = hasStrong ? kids[1].content.replace(/\.$/, '') : '';
-  const plain = (hasStrong ? kids.slice(3) : kids).map((c) => (c.type === 'text' || c.type === 'code_inline' ? c.content : c.type === 'softbreak' ? ' ' : '')).join('').trim();
-  const colon = plain.indexOf(':'), headline = colon > 0 ? plain.slice(0, colon) : plain, leadRest = colon > 0 ? plain.slice(colon + 1).trim() : '';
+  const plain = inlineText(lead[1]).trim();
   const features = introBlocks.find((b) => isType(b, 'bullet_list_open')), status = introBlocks.find((b) => isType(b, 'blockquote_open'));
 
   const [numbers, world, quick, studio, desktop, agent, projectStatus, docsTable] = [
@@ -78,9 +74,8 @@ export function renderLanding(md: MarkdownIt, page: ParsedPage, slug: string): L
 
   const hero = `<section class="hero" aria-labelledby="hero-title">
   <div class="hero-text">
-    ${eyebrow ? `<p class="eyebrow eyebrow-strong">${escapeHtml(eyebrow)}</p>` : ''}
-    <h1 id="hero-title">${escapeHtml(headline)}</h1>
-    ${leadRest ? `<p class="hero-lead">${escapeHtml(leadRest.charAt(0).toUpperCase() + leadRest.slice(1))}</p>` : ''}
+    <p class="eyebrow eyebrow-strong">${escapeHtml(page.title)}</p>
+    <h1 id="hero-title">${escapeHtml(plain.replace(/\.$/, ''))}</h1>
     <div class="hero-lead prose">${render(example)}</div>
     <div class="hero-actions">
       <a class="btn btn-primary" href="${relUrl(slug, slugFor('docs/QUICKSTART.md'))}">Get started ${ICONS.arrowRight}</a>
@@ -96,8 +91,8 @@ export function renderLanding(md: MarkdownIt, page: ParsedPage, slug: string): L
     ? `<ul class="features" aria-label="Highlights">${blocks(features.slice(1, -1)).map((li) => `<li class="feature">${render(li.slice(1, -1))}</li>`).join('')}</ul>` : '';
 
   const appSections: SearchSection[] = [];
-  const app = (s: Section, name: string, href: string, shotIndex: number) => {
-    const bs = blocks(s.tokens), shots = bs.map(imageOf).filter((x): x is Token => !!x), shot = shots[Math.min(shotIndex, shots.length - 1)];
+  const app = (s: Section, name: string, href: string) => {
+    const bs = blocks(s.tokens), shot = bs.map(imageOf).find(Boolean);
     const at = bs.findIndex((b) => isType(b, 'paragraph_open') && !imageOf(b));
     if (!shot || at < 0) throw new Error(`README.md: "## ${s.title}" needs a screenshot and a paragraph`);
     const para = [...bs[at], ...(/:\s*$/.test(inlineText(bs[at][1])) && bs[at + 1] && isType(bs[at + 1], 'bullet_list_open') ? bs[at + 1] : [])];
@@ -105,7 +100,7 @@ export function renderLanding(md: MarkdownIt, page: ParsedPage, slug: string): L
     appSections.push({ id: s.id, title: s.title, text: plainText(para) });
     return `<article class="app-card" id="${s.id}" aria-labelledby="${s.id}-h">\n  <img src="${attr(shot, 'src')}" alt="${escapeHtml(inlineText(shot))}"${dims(shot)} loading="lazy" decoding="async">\n  <div class="app-card-body">\n    <h3 id="${s.id}-h">${escapeHtml(s.title)}</h3>\n    <div class="prose">${render(para)}</div>\n    <a class="more" href="${href}">${escapeHtml(name)} README ${ICONS.external}</a>\n  </div>\n</article>`;
   };
-  const appsHtml = `<section class="l-section l-apps" aria-labelledby="apps-h">\n  <div class="l-section-head"><p class="eyebrow">Apps</p><h2 id="apps-h">Studio and Desktop</h2></div>\n  <div class="apps">${app(studio, 'Studio', `${REPO_URL}/blob/main/web/README.md`, 1)}${app(desktop, 'Desktop', `${REPO_URL}/blob/main/apps/desktop/README.md`, 0)}</div>\n</section>`;
+  const appsHtml = `<section class="l-section l-apps" aria-labelledby="apps-h">\n  <div class="l-section-head"><p class="eyebrow">Apps</p><h2 id="apps-h">Studio and Desktop</h2></div>\n  <div class="apps">${app(studio, 'Studio', `${REPO_URL}/blob/main/web/README.md`)}${app(desktop, 'Desktop', `${REPO_URL}/blob/main/apps/desktop/README.md`)}</div>\n</section>`;
 
   const ab = blocks(agent.tokens), agentPara = ab.find((b) => isType(b, 'paragraph_open')), agentCode = ab.find((b) => isType(b, 'fence'));
   const agentHtml = section(agent, 'l-agent', `<div class="l-prose prose">${agentPara ? render(agentPara) : ''}${agentCode ? render(agentCode) : ''}<p><a class="more" href="${relUrl(slug, slugFor('docs/AGENT_COOKBOOK.md'))}">Agent cookbook ${ICONS.arrowRight}</a> <a class="more" href="${relUrl(slug, slugFor('docs/MCP.md'))}">MCP reference ${ICONS.arrowRight}</a></p></div>`, 'Agents');
