@@ -17,7 +17,7 @@ use super::io_error;
 use super::state::Slot;
 use crate::error::{Error, Result};
 use crate::label::agent::{AgentRequest, BatchError, ask, failure_hint};
-use crate::label::{agent_jpeg, check_text};
+use crate::label::{ScratchDir, agent_jpeg, check_text};
 use crate::store::Store;
 
 /// Images of the benchmark shown to the designing agent.
@@ -188,12 +188,13 @@ pub(super) fn design(
         .collect::<Result<Vec<_>>>()?;
     let prompt = user_prompt(&file.description, &note, &file.classes, &file.class_boxes(), jpegs.len());
     let schema = reply_schema();
-    let scratch = slot.dir.join("tmp").join(format!("design-{}", CALLS.fetch_add(1, Ordering::Relaxed)));
-    std::fs::create_dir_all(&scratch).map_err(|e| io_error("creating", &scratch, e))?;
+    let scratch_path = slot.dir.join("tmp").join(format!("design-{}", CALLS.fetch_add(1, Ordering::Relaxed)));
+    let scratch =
+        ScratchDir::create(scratch_path.clone()).map_err(|e| io_error("creating", &scratch_path, e))?;
     let (cancel, timed_out) = (AtomicBool::new(false), AtomicBool::new(false));
     let designer = BenchDesigner { agent: req.agent, model: model.clone() };
     let name = req.agent.display_name();
-    let answer = std::thread::scope(|s| {
+    std::thread::scope(|s| {
         let (done, wait) = std::sync::mpsc::channel::<()>();
         let (cancel, timed_out) = (&cancel, &timed_out);
         s.spawn(move || {
@@ -217,7 +218,7 @@ pub(super) fn design(
             model: model.as_deref(),
             effort,
             fast: false,
-            scratch: &scratch,
+            scratch: &scratch.0,
             cancel,
         };
         let mut usage = LabelUsage::default();
@@ -243,9 +244,7 @@ pub(super) fn design(
         };
         drop(done);
         answer
-    });
-    let _ = std::fs::remove_dir_all(&scratch);
-    answer
+    })
 }
 
 #[cfg(test)]
@@ -254,12 +253,9 @@ mod tests {
 
     use super::*;
 
-    fn designer() -> BenchDesigner {
-        BenchDesigner { agent: LabelAgentId::Claude, model: Some("sonnet".into()) }
-    }
-
     #[test]
-    fn the_prompt_has_the_setting_the_classes_and_the_catalog() {
+    fn prompt_schema_and_answer_parsing() {
+        let designer = BenchDesigner { agent: LabelAgentId::Claude, model: Some("sonnet".into()) };
         let p = user_prompt(" a pond camera ", "", &["fish".into(), "frog".into()], &[12, 3], 4);
         assert!(p.starts_with(
             "About this camera: a pond camera\nClasses to find: fish (12 boxes), frog (3 boxes)\n"
@@ -268,17 +264,18 @@ mod tests {
         assert!(p.ends_with("4 images of the camera follow.") && !p.contains("For this request"));
         assert!(user_prompt("", "more fog", &[], &[], 1).starts_with("For this request: more fog\n"));
         assert!(!SYSTEM.contains('\n'));
-    }
 
-    #[test]
-    fn a_clean_answer_is_the_plan() {
-        let text = r#"{"rationale":"Murky water.","conditions":[
-            {"condition":"haze","severities":[2,4],"weight":3,"why":"turbid water"},
-            {"condition":"color_cast","severities":[1,3,5],"weight":2,"why":"green cast"}]}"#;
-        let plan = parse_answer(text, designer()).unwrap();
+        let s = reply_schema();
+        let item = &s["properties"]["conditions"]["items"];
+        assert_eq!(item["additionalProperties"], false);
+        assert_eq!(item["properties"]["condition"]["enum"].as_array().unwrap().len(), Condition::ALL.len());
+        assert_eq!(s["required"], serde_json::json!(["rationale", "conditions"]));
+
+        let clean = r#"{"rationale":"Murky water.","conditions":[{"condition":"haze","severities":[2,4],"weight":3,"why":"turbid water"},{"condition":"color_cast","severities":[1,3,5],"weight":2,"why":"green cast"}]}"#;
+        let plan = parse_answer(clean, designer.clone()).unwrap();
         assert_eq!(
             (plan.rationale.as_deref(), plan.designed_by.as_ref(), plan.conditions.len()),
-            (Some("Murky water."), Some(&designer()), 2)
+            (Some("Murky water."), Some(&designer), 2)
         );
         assert_eq!(
             plan.conditions[0],
@@ -286,66 +283,42 @@ mod tests {
                 condition: "haze".into(),
                 severities: vec![2, 4],
                 weight: 3.0,
-                why: Some("turbid water".into()),
+                why: Some("turbid water".into())
             }
         );
-    }
 
-    #[test]
-    fn a_messy_answer_is_cleaned() {
-        let text = "Here is my plan:\n```json\n{\"rationale\":\"  \",\"conditions\":[\
-            {\"condition\":\"fog\",\"severities\":[1]},\
-            {\"condition\":\"Haze\",\"severities\":[5,1,1,9,0,2.6],\"weight\":50},\
-            {\"condition\":\"haze\",\"severities\":[1]},\
-            {\"condition\":\"jpeg\",\"weight\":-2},\
-            {\"condition\":\"defocus\",\"severities\":\"high\",\"weight\":\"heavy\",\"why\":7}]}\n```\nGood luck {!}";
-        let plan = parse_answer(text, designer()).unwrap();
+        let messy = "Here is my plan:\n```json\n{\"rationale\":\"  \",\"conditions\":[{\"condition\":\"fog\",\"severities\":[1]},{\"condition\":\"Haze\",\"severities\":[5,1,1,9,0,2.6],\"weight\":50},{\"condition\":\"haze\",\"severities\":[1]},{\"condition\":\"jpeg\",\"weight\":-2},{\"condition\":\"defocus\",\"severities\":\"high\",\"weight\":\"heavy\",\"why\":7}]}\n```\nGood luck {!}";
+        let plan = parse_answer(messy, designer.clone()).unwrap();
         let got: Vec<_> = plan
             .conditions
             .iter()
             .map(|c| (c.condition.as_str(), c.severities.clone(), c.weight, c.why.as_deref()))
             .collect();
         assert_eq!(
-            got,
-            [
-                ("haze", vec![1, 3, 5], 10.0, None),
-                ("jpeg", vec![1, 3, 5], 0.1, None),
-                ("defocus", vec![1, 3, 5], 1.0, None)
-            ]
+            (got, plan.rationale),
+            (
+                vec![
+                    ("haze", vec![1, 3, 5], 10.0, None),
+                    ("jpeg", vec![1, 3, 5], 0.1, None),
+                    ("defocus", vec![1, 3, 5], 1.0, None),
+                ],
+                None
+            )
         );
-        assert_eq!(plan.rationale, None);
-    }
 
-    #[test]
-    fn unusable_answers_say_why() {
+        for (raw, prefix) in [
+            ("I cannot help.", "the answer has no JSON object with a list of conditions"),
+            (r#"{"conditions":[{"condition":"fog"}]}"#, "the answer names no condition of the catalog"),
+            ("{\"conditions\": [", "the answer is not the JSON"),
+        ] {
+            assert!(parse_answer(raw, designer.clone()).unwrap_err().starts_with(prefix), "{raw}");
+        }
         assert_eq!(
-            parse_answer("I cannot help.", designer()).unwrap_err(),
-            "the answer has no JSON object with a list of conditions"
-        );
-        assert_eq!(
-            parse_answer(r#"{"conditions":[{"condition":"fog"}]}"#, designer()).unwrap_err(),
-            "the answer names no condition of the catalog"
-        );
-        assert!(
-            parse_answer("{\"conditions\": [", designer())
-                .unwrap_err()
-                .starts_with("the answer is not the JSON")
-        );
-        assert_eq!(
-            parse_answer(r#"{"note":1} {"conditions":[{"condition":"haze","severities":[1]}]}"#, designer())
+            parse_answer(r#"{"note":1} {"conditions":[{"condition":"haze","severities":[1]}]}"#, designer)
                 .unwrap()
                 .conditions
                 .len(),
             1
         );
-    }
-
-    #[test]
-    fn the_schema_is_strict() {
-        let s = reply_schema();
-        let item = &s["properties"]["conditions"]["items"];
-        assert_eq!(item["additionalProperties"], false);
-        assert_eq!(item["properties"]["condition"]["enum"].as_array().unwrap().len(), Condition::ALL.len());
-        assert_eq!(s["required"], serde_json::json!(["rationale", "conditions"]));
     }
 }

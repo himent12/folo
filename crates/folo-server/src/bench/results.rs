@@ -82,7 +82,7 @@ mod tests {
     }
 
     #[test]
-    fn images_hold_every_detection_without_a_best_f1_and_keep_where_they_were_taken() {
+    fn images_conf_and_back_compat() {
         let truths = vec![BBox { class: 0, x1: 0.0, y1: 0.0, x2: 10.0, y2: 10.0 }; 2];
         let out = |g: &Graded| (g.images[0].detections.len(), g.images[0].missed, g.images[0].wrong);
 
@@ -104,10 +104,7 @@ mod tests {
         }]);
         assert_eq!((out(&g), g.parts.images_conf), ((1, 0, 0), Some(g.parts.accuracy.best_conf)));
         assert!(g.parts.accuracy.best_conf > 0.0);
-    }
 
-    #[test]
-    fn an_entry_graded_before_images_conf_reads_as_taken_at_best_conf() {
         let g = graded(&[Sample { truths: Vec::new(), detections: vec![det(0.3, 0.0)] }]);
         let mut json = serde_json::to_value(&g.parts).unwrap();
         assert_eq!(json["images_conf"], serde_json::json!(0.0));

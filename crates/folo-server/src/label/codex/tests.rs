@@ -238,52 +238,33 @@ fn catalog_lean_stripping_fast_tier_conflicts_and_refusal() {
     let c = Catalog::read(&json, cfg_c.as_deref());
     assert!(c.lean.is_none() && c.check_fast(Some("b")).is_err());
 
-    let refusal = || {
-        output(
-            "",
-            "Error: failed to parse model_catalog_json path `x` as JSON: missing field `slug`\n",
-            false,
-        )
-    };
-    let (mut seen, mut refused) = (Vec::new(), false);
-    let out = with_lean_fallback(
-        Some("{}"),
-        || refused = true,
-        |c| {
-            seen.push(c.is_some());
-            Ok(if c.is_some() { refusal() } else { output(SUCCESS, "", true) })
-        },
-    )
-    .unwrap();
-    assert!(parse(&out).is_ok() && seen == [true, false] && refused);
-
+    let refusal = output(
+        "",
+        "Error: failed to parse model_catalog_json path `x` as JSON: missing field `slug`\n",
+        false,
+    );
     let started = output(
         "{\"type\":\"thread.started\",\"thread_id\":\"t\"}\n{\"type\":\"turn.failed\",\"error\":{\"message\":\"model_catalog_json says no\"}}",
         "",
         false,
     );
-    let (mut calls, mut refused) = (0, false);
-    let out = with_lean_fallback(
-        Some("{}"),
-        || refused = true,
-        |_| {
-            calls += 1;
-            Ok(started.clone())
-        },
-    )
-    .unwrap();
-    assert!(parse(&out).is_err() && calls == 1 && !refused);
-
-    let mut calls = 0;
-    let _ = with_lean_fallback(
-        None,
-        || {},
-        |_| {
-            calls += 1;
-            Ok(refusal())
-        },
-    );
-    assert_eq!(calls, 1);
+    for (cat, first, want_ok, want_seen, want_refused) in [
+        (Some("{}"), refusal.clone(), true, &[true, false][..], true),
+        (Some("{}"), started, false, &[true], false),
+        (None, refusal, false, &[false], false),
+    ] {
+        let (mut seen, mut refused) = (Vec::new(), false);
+        let out = with_lean_fallback(
+            cat,
+            || refused = true,
+            |c| {
+                seen.push(c.is_some());
+                Ok(if seen.len() == 1 { first.clone() } else { output(SUCCESS, "", true) })
+            },
+        )
+        .unwrap();
+        assert_eq!((parse(&out).is_ok(), seen.as_slice(), refused), (want_ok, want_seen, want_refused));
+    }
 
     let codex = Codex::new();
     let snap = |v: &str| Catalog { version: v.into(), ..Catalog::read(&json, None) };

@@ -1,13 +1,112 @@
 //! One batch's calls ([`ask`]): at most [`MAX_CALLS`] model calls, whatever made the first one fail, and every
 //! call's usage counted whatever the outcome.
 
-use std::sync::atomic::Ordering;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use folo_api::LabelUsage;
 
-use super::agent::{Agent, AgentError, AgentRequest, Failure, POLL};
+use super::agent::{Agent, AgentError, AgentRequest, CALL_TIMEOUT, Failure, POLL};
 use super::faults::{fault_hint, retry_after};
+
+/// Removes a temporary scratch directory when dropped.
+pub(crate) struct ScratchDir(pub PathBuf);
+
+impl ScratchDir {
+    pub(crate) fn create(path: PathBuf) -> std::io::Result<Self> {
+        std::fs::create_dir_all(&path)?;
+        Ok(Self(path))
+    }
+}
+
+impl Drop for ScratchDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Shared soft-failure / fatal-abort / cancellation tracker for parallel agent batch runs.
+pub(crate) struct BatchState {
+    pub cancel: Arc<AtomicBool>,
+    soft_failures: AtomicU32,
+    fatal: Mutex<Option<(String, Option<String>)>>,
+}
+
+impl BatchState {
+    pub(crate) fn new(cancel: Arc<AtomicBool>) -> Self {
+        Self { cancel, soft_failures: AtomicU32::new(0), fatal: Mutex::new(None) }
+    }
+
+    pub(crate) fn cancelled(&self) -> bool {
+        self.cancel.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn fail(&self, why: String, hint: Option<String>) {
+        self.fatal.lock().unwrap().get_or_insert((why, hint));
+        self.cancel.store(true, Ordering::Relaxed);
+    }
+
+    pub(crate) fn soft_failure(&self, why: &str, hint: Option<String>) {
+        let max = super::run::MAX_SOFT_FAILURES;
+        if self.soft_failures.fetch_add(1, Ordering::Relaxed) + 1 >= max {
+            self.fail(format!("{max} calls in a row failed; the last one: {why}"), hint);
+        }
+    }
+
+    pub(crate) fn take_fatal(&self) -> Option<(String, Option<String>)> {
+        self.fatal.lock().unwrap().take()
+    }
+
+    /// Runs [`ask`] and classifies soft vs. fatal failures; returns `None` when cancelled or fatal.
+    pub(crate) fn ask_batch<T>(
+        &self,
+        agent: &dyn Agent,
+        (req, backoff): (&AgentRequest<'_>, Duration),
+        usage: &mut LabelUsage,
+        read: impl FnMut(&str) -> Result<T, String>,
+        mut on_again: impl FnMut(&str, Option<Duration>),
+        after_ask: impl FnOnce(),
+    ) -> Option<Result<T, String>> {
+        let on = |ev: Event<'_>| match ev {
+            Event::Unreadable(why) => self.soft_failure(why, agent.hint(why)),
+            Event::Again { why, wait } => on_again(why, wait),
+        };
+        let raw = ask(agent, req, backoff, usage, read, on);
+        after_ask();
+        let (soft, fatal) = match raw {
+            Ok(v) => {
+                self.soft_failures.store(0, Ordering::Relaxed);
+                return Some(Ok(v));
+            }
+            Err(BatchError::Cancelled) => return None,
+            Err(BatchError::Unreadable(why)) => return Some(Err(why)),
+            Err(BatchError::Timeout) => {
+                let w = format!(
+                    "{} did not answer within {} s",
+                    agent.id().display_name(),
+                    CALL_TIMEOUT.as_secs()
+                );
+                (Some((w.clone(), agent.hint(&w))), None)
+            }
+            Err(BatchError::Transient(f)) => (Some((f.shown(), failure_hint(agent, &f))), None),
+            Err(BatchError::Failed(f)) => (None, Some((f.shown(), failure_hint(agent, &f)))),
+            Err(BatchError::Unavailable(w)) => {
+                let h = agent.hint(&w);
+                (None, Some((w, h)))
+            }
+        };
+        if let Some((why, hint)) = soft {
+            self.soft_failure(&why, hint);
+            return Some(Err(why));
+        }
+        if let Some((why, hint)) = fatal {
+            self.fail(why, hint);
+        }
+        None
+    }
+}
 
 /// The most model calls one batch may make, all reasons together.
 pub const MAX_CALLS: u32 = 2;
@@ -213,36 +312,38 @@ mod tests {
         assert!(a.res == Ok("{}".into()) && a.n == 2 && a.u == used(2) && a.took >= WAIT);
         assert!(a.ev.len() == 1 && a.ev[0].contains("Again"));
 
-        let a = run(&[Step::Fail(OV), Step::Fail("status 503 again")], false);
         let f503 = Failure { used: used(1), ..Failure::new("status 503 again") };
-        assert_eq!((a.res, a.n, a.u), (Err(BatchError::Transient(f503)), 2, used(2)));
-
-        let a = run(&[Step::Fail(OV), Step::Fail("Please run /login")], false);
-        assert!(matches!(a.res, Err(BatchError::Failed(f)) if f.message == "Please run /login"));
-        assert_eq!((a.n, a.u), (2, used(2)));
-
-        let a = run(&[Step::Fail("You've hit your session limit")], false);
-        assert!(matches!(a.res, Err(BatchError::Failed(_))) && a.n == 1 && a.ev.is_empty());
-
+        let f_login = Failure { used: used(1), ..Failure::new("Please run /login") };
+        let f_lim = Failure { used: used(1), ..Failure::new("You've hit your session limit") };
+        let f_ov = Failure { used: used(1), ..Failure::new(OV) };
+        let unr = |s: &str| Err(BatchError::Unreadable(format!("unreadable: {s}")));
+        for (steps, want_res, n, ev_n, unr_n) in [
+            (
+                &[Step::Fail(OV), Step::Fail("status 503 again")][..],
+                Err(BatchError::Transient(f503)),
+                2,
+                1,
+                0,
+            ),
+            (&[Step::Fail(OV), Step::Fail("Please run /login")], Err(BatchError::Failed(f_login)), 2, 1, 0),
+            (&[Step::Fail("You've hit your session limit")], Err(BatchError::Failed(f_lim)), 1, 0, 0),
+            (&[Step::Fail(OV), Step::Reply("garbage"), Step::Fail(OV)], unr("garbage"), 2, 2, 1),
+            (
+                &[Step::Reply("garbage"), Step::Fail(OV), Step::Reply("{}")],
+                Err(BatchError::Transient(f_ov)),
+                2,
+                2,
+                1,
+            ),
+            (&[Step::Reply("garbage"), Step::Reply("still garbage")], unr("still garbage"), 2, 3, 2),
+            (&[Step::Fail(OV), Step::Timeout], Err(BatchError::Timeout), 2, 1, 0),
+        ] {
+            let a = run(steps, false);
+            let got_unr = a.ev.iter().filter(|e| e.starts_with("Unreadable(")).count();
+            assert_eq!((a.res, a.n, a.u, a.ev.len(), got_unr), (want_res, n, used(n as u64), ev_n, unr_n));
+        }
         let a = run(&[Step::Fail("Rate limit reached. Please try again in 0.2s.")], false);
         assert!(a.res.is_ok() && a.n == 2 && a.took >= Duration::from_millis(200));
-
-        let a = run(&[Step::Fail(OV), Step::Reply("garbage"), Step::Fail(OV)], false);
-        assert_eq!(
-            (a.res, a.n, a.u),
-            (Err(BatchError::Unreadable("unreadable: garbage".into())), 2, used(2))
-        );
-
-        let a = run(&[Step::Reply("garbage"), Step::Fail(OV), Step::Reply("{}")], false);
-        assert!(matches!(a.res, Err(BatchError::Transient(_))) && a.n == 2 && a.ev.len() == 2);
-
-        let a = run(&[Step::Reply("garbage"), Step::Reply("still garbage")], false);
-        assert!(matches!(a.res, Err(BatchError::Unreadable(_))) && a.n == 2);
-        assert_eq!(a.ev.iter().filter(|e| e.starts_with("Unreadable")).count(), 2);
-
-        let a = run(&[Step::Fail(OV), Step::Timeout], false);
-        assert_eq!((a.res, a.n, a.u), (Err(BatchError::Timeout), 2, used(2)));
-
         let a = run(&[Step::Fail("Rate limit reached. Please try again in 30s.")], true);
         assert_eq!((a.res, a.n, a.u), (Err(BatchError::Cancelled), 1, used(1)));
         assert!(a.waits == [Some(Duration::from_secs(30))] && a.took < Duration::from_secs(5));

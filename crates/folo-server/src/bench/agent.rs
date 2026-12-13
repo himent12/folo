@@ -2,7 +2,7 @@
 //! confidences when every detection reports one and falling back to unscored grading otherwise.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -14,13 +14,13 @@ use folo_bench::score::{self, Sample};
 use folo_bench::{Condition, conditions};
 
 use super::entries::{add_entry, entry_images, new_entry};
-use super::model::{PROGRESS_EVERY, finish_entry, passes, set_progress};
+use super::model::{PROGRESS_EVERY, decode_variant, finish_entry, passes, set_progress};
 use super::results;
 use super::state::{BenchFile, Slot};
 use super::{AGENT_IMAGES, Benches, invalid};
 use crate::error::{Error, Result};
-use crate::label::agent::{Agent, AgentRequest, BatchError, CALL_TIMEOUT, Event, ask, failure_hint};
-use crate::label::{AgentImage, MAX_SOFT_FAILURES, agent_jpeg, agent_jpeg_of, check_model, prompt};
+use crate::label::agent::{Agent, AgentRequest};
+use crate::label::{AgentImage, BatchState, ScratchDir, agent_jpeg, agent_jpeg_of, check_model, prompt};
 use crate::store::Store;
 
 /// Maximum concurrent agent calls per entry.
@@ -122,8 +122,7 @@ struct Run<'a> {
     queue: Mutex<VecDeque<Unit>>,
     answers: Mutex<Vec<Vec<Option<Vec<prompt::ScoredBox>>>>>,
     failed: Mutex<(usize, Option<String>)>,
-    soft_failures: AtomicU32,
-    fatal: Mutex<Option<(String, Option<String>)>>,
+    batch: BatchState,
     done: Mutex<(u64, Option<Instant>)>,
 }
 
@@ -146,8 +145,7 @@ fn run(job: AgentJob, closing: &AtomicBool) {
         passes,
         queue: Mutex::new(units),
         failed: Mutex::new((0, None)),
-        soft_failures: AtomicU32::new(0),
-        fatal: Mutex::new(None),
+        batch: BatchState::new(job.cancel.clone()),
         done: Mutex::new((0, None)),
     };
     let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -171,25 +169,10 @@ fn run(job: AgentJob, closing: &AtomicBool) {
 }
 
 impl Run<'_> {
-    fn cancelled(&self) -> bool {
-        self.job.cancel.load(Ordering::Relaxed)
-    }
-
     fn work(&self) {
-        while !self.cancelled() {
+        while !self.batch.cancelled() {
             let Some(unit) = self.queue.lock().unwrap().pop_front() else { break };
             self.call(unit);
-        }
-    }
-
-    fn fail(&self, why: String, hint: Option<String>) {
-        self.fatal.lock().unwrap().get_or_insert((why, hint));
-        self.job.cancel.store(true, Ordering::Relaxed);
-    }
-
-    fn soft_failure(&self, why: &str, hint: Option<String>) {
-        if self.soft_failures.fetch_add(1, Ordering::Relaxed) + 1 >= MAX_SOFT_FAILURES {
-            self.fail(format!("{MAX_SOFT_FAILURES} calls in a row failed; the last one: {why}"), hint);
         }
     }
 
@@ -197,12 +180,11 @@ impl Run<'_> {
         let im = &self.file.images[i];
         let (path, side) = (self.job.slot.image_path(im), self.job.agent.image_side());
         match self.passes[pass] {
-            None => agent_jpeg(&path, side),
-            Some((c, s)) => {
-                let bytes = std::fs::read(&path).map_err(|e| e.to_string())?;
-                let seed = conditions::variant_seed(self.file.seed, &im.id, c, s);
-                let r = conditions::render(&bytes, c, s, &im.boxes, seed).map_err(|e| e.to_string())?;
-                agent_jpeg_of(folo_data::decode(&r.jpeg).map_err(|e| e.to_string())?, side)
+            None => agent_jpeg(&path, side).map_err(|why| format!("image '{}': {why}", im.id)),
+            variant => {
+                let (img, _) = decode_variant(&path, &im.id, &im.boxes, variant, self.file.seed)
+                    .map_err(|e| e.body.message)?;
+                agent_jpeg_of(img, side).map_err(|why| format!("image '{}': {why}", im.id))
             }
         }
     }
@@ -218,16 +200,20 @@ impl Run<'_> {
                     jpegs.push(img.jpeg);
                 }
                 Err(why) => {
-                    self.fail(format!("image '{}': {why}", self.file.images[i].id), None);
+                    self.batch.fail(why, None);
                     return;
                 }
             }
         }
-        let scratch = self.job.slot.dir.join("tmp").join(&self.job.entry).join(format!("call-{}", unit.n));
-        if let Err(e) = std::fs::create_dir_all(&scratch) {
-            self.fail(format!("creating {}: {e}", scratch.display()), None);
-            return;
-        }
+        let scratch_path =
+            self.job.slot.dir.join("tmp").join(&self.job.entry).join(format!("call-{}", unit.n));
+        let scratch = match ScratchDir::create(scratch_path.clone()) {
+            Ok(s) => s,
+            Err(e) => {
+                self.batch.fail(format!("creating {}: {e}", scratch_path.display()), None);
+                return;
+            }
+        };
         let sent: Vec<_> = sizes.iter().map(|s| s.sent).collect();
         let text = prompt::user_prompt(&self.file.classes, &self.file.description, "", &sent);
         let req = AgentRequest {
@@ -238,47 +224,19 @@ impl Run<'_> {
             model: self.job.model.as_deref(),
             effort: self.job.effort,
             fast: false,
-            scratch: &scratch,
+            scratch: &scratch.0,
             cancel: &self.job.cancel,
         };
-        let (mut usage, agent) = (LabelUsage::default(), &*self.job.agent);
-        let read = |t: &str| prompt::parse_scored_reply(t, &self.file.classes, &sizes);
-        let on = |ev: Event<'_>| {
-            if let Event::Unreadable(why) = ev {
-                self.soft_failure(why, agent.hint(why));
-            }
-        };
-        let result = match ask(agent, &req, self.job.backoff, &mut usage, read, on) {
-            Ok(labels) => {
-                self.soft_failures.store(0, Ordering::Relaxed);
-                Some(Ok(labels))
-            }
-            Err(BatchError::Cancelled) => None,
-            Err(BatchError::Timeout) => {
-                let why = format!(
-                    "{} did not answer within {} s",
-                    agent.id().display_name(),
-                    CALL_TIMEOUT.as_secs()
-                );
-                self.soft_failure(&why, agent.hint(&why));
-                Some(Err(why))
-            }
-            Err(BatchError::Transient(f)) => {
-                self.soft_failure(&f.shown(), failure_hint(agent, &f));
-                Some(Err(f.shown()))
-            }
-            Err(BatchError::Unreadable(why)) => Some(Err(why)),
-            Err(BatchError::Failed(f)) => {
-                self.fail(f.shown(), failure_hint(agent, &f));
-                None
-            }
-            Err(BatchError::Unavailable(why)) => {
-                let h = agent.hint(&why);
-                self.fail(why, h);
-                None
-            }
-        };
-        let _ = std::fs::remove_dir_all(&scratch);
+        let mut usage = LabelUsage::default();
+        let result = self.batch.ask_batch(
+            &*self.job.agent,
+            (&req, self.job.backoff),
+            &mut usage,
+            |t| prompt::parse_scored_reply(t, &self.file.classes, &sizes),
+            |_, _| {},
+            || {},
+        );
+        drop(scratch);
         self.settle(&unit, result, &usage);
     }
 
@@ -328,11 +286,11 @@ impl Run<'_> {
     }
 
     fn outcome(&self) -> Result<Option<results::Graded>> {
-        if let Some((why, hint)) = self.fatal.lock().unwrap().take() {
+        if let Some((why, hint)) = self.batch.take_fatal() {
             let e = Error::new(axum::http::StatusCode::BAD_GATEWAY, "agent_failed", why);
             return Err(hint.map_or(e.clone(), |h| e.hint(h)));
         }
-        if self.cancelled() {
+        if self.batch.cancelled() {
             return Ok(None);
         }
         let total = self.job.images * self.passes.len();

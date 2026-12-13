@@ -7,8 +7,8 @@ use folo_test_support::TestDir;
 use serde_json::{Value, json};
 
 use crate::{
-    Fixture, Http, TIMEOUT, axis, dir_names_opt, external, hdr, multipart, open_entry, small_plan,
-    truth_predictions,
+    Fixture, Http, TIMEOUT, axis, b_uri, dir_names_opt, ds_src, e_uri, external, hdr, model_req, multipart,
+    open_entry, small_plan, truth_predictions,
 };
 
 #[tokio::test(flavor = "multi_thread")]
@@ -32,15 +32,15 @@ async fn benchmarks_from_a_dataset_split_their_images_and_plans() {
     );
 
     let ds = f.ds("shapes", 20).await;
-    let src = json!({ "kind": "dataset", "dataset_id": ds.id });
+    let src = ds_src(&ds.id, None);
     c.err_posts("/api/bench/benchmarks", &[
         (json!({ "name": " ", "source": src }), 400, "invalid_body", ""),
         (json!({ "name": "b", "source": src, "max_images": 0 }), 400, "invalid_body", ""),
         (json!({ "name": "b", "source": src, "max_images": 5001 }), 400, "invalid_body", ""),
         (json!({ "name": "b", "source": src, "plan": { "conditions": [{ "condition": "fog", "severities": [1] }] } }), 400, "invalid_body", ""),
         (json!({ "name": "b", "source": src, "description": "x".repeat(4001) }), 400, "invalid_body", ""),
-        (json!({ "name": "b", "source": { "kind": "dataset", "dataset_id": ds.id, "split": "test" } }), 400, "invalid_dataset", ""),
-        (json!({ "name": "b", "source": { "kind": "dataset", "dataset_id": "ds_none" } }), 404, "dataset_not_found", ""),
+        (json!({ "name": "b", "source": ds_src(&ds.id, Some("test")) }), 400, "invalid_dataset", ""),
+        (json!({ "name": "b", "source": ds_src("ds_none", None) }), 404, "dataset_not_found", ""),
         (json!({ "name": "b", "source": { "kind": "label_job", "job_id": "lb_none" } }), 404, "label_job_not_found", ""),
     ]).await;
     assert!(c.get::<BenchList>("/api/bench/benchmarks").await.benchmarks.is_empty());
@@ -71,15 +71,21 @@ async fn benchmarks_from_a_dataset_split_their_images_and_plans() {
     );
     let other = f.bench(json!({ "name": "other", "source": src, "seed": 4 })).await;
     assert_ne!(other.fingerprint, b.fingerprint);
-    let train = json!({ "kind": "dataset", "dataset_id": ds.id, "split": "train" });
+    let train = ds_src(&ds.id, Some("train"));
     let ten = f.bench(json!({ "name": "ten", "source": train, "max_images": 10, "seed": 9 })).await;
     let five = f.bench(json!({ "name": "five", "source": train, "max_images": 5, "seed": 9 })).await;
     let files = |p: BenchImagePage| p.images.into_iter().map(|i| i.file).collect::<Vec<_>>();
-    assert_eq!((ten.images, five.images), (10, 5));
+    assert_eq!(
+        (
+            ten.images,
+            five.images,
+            c.get::<BenchList>("/api/bench/benchmarks").await.benchmarks[0].id.as_str()
+        ),
+        (10, 5, five.id.as_str())
+    );
     assert_eq!(files(f.page(&ten.id, "").await)[..5], files(f.page(&five.id, "").await));
-    assert_eq!(c.get::<BenchList>("/api/bench/benchmarks").await.benchmarks[0].id, five.id);
 
-    let uri = format!("/api/bench/benchmarks/{}", b.id);
+    let uri = b_uri(&b.id);
     c.err_put(
         &uri,
         json!({ "plan": { "conditions": [{ "condition": "haze", "severities": [3, 1] }] } }),
@@ -149,13 +155,13 @@ async fn benchmarks_from_a_dataset_split_their_images_and_plans() {
     }
     c.err_get(&format!("{uri}/images/99"), 404, "image_not_found").await;
 
-    c.del(&format!("/api/bench/benchmarks/{}", other.id)).await;
-    c.err_get(&format!("/api/bench/benchmarks/{}", other.id), 404, "bench_not_found").await;
+    c.del(&b_uri(&other.id)).await;
+    c.err_get(&b_uri(&other.id), 404, "bench_not_found").await;
     assert!(!t.join("home/bench").join(&other.id).exists());
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_benchmark_from_a_labeling_job_and_its_events() {
+async fn label_job_source_events_lag_and_integrity() {
     let t = TestDir::new("bench-job");
     let f = Fixture::new(&t.join("home"));
     let c = &f.c;
@@ -198,12 +204,13 @@ async fn a_benchmark_from_a_labeling_job_and_its_events() {
     )
     .await;
 
+    // Live SSE events + lag resync.
     let mut ev = f.events(&b.id).await;
     let (n, d) = ev.next_json(TIMEOUT).await;
     assert_eq!((&*n, d["id"].as_str()), ("bench", Some(&*b.id)));
     let e: BenchEntry = c
         .post(
-            &format!("/api/bench/benchmarks/{}/entries", b.id),
+            &format!("{}/entries", b_uri(&b.id)),
             external("truth", true, truth_predictions(&truth.images, None, 0.9)),
         )
         .await;
@@ -214,30 +221,66 @@ async fn a_benchmark_from_a_labeling_job_and_its_events() {
         (&*n2, d2["entries"].as_u64(), d2["best"]["entry_id"].as_str()),
         ("bench", Some(1), Some(&*e.id))
     );
-    let _: Bench = c.put(&format!("/api/bench/benchmarks/{}", b.id), json!({ "name": "pond 2" })).await;
+    let _: Bench = c.put(&b_uri(&b.id), json!({ "name": "pond 2" })).await;
     let (n3, d3) = ev.next_json(TIMEOUT).await;
     assert_eq!((&*n3, d3["name"].as_str()), ("bench", Some("pond 2")));
-    c.del(&format!("/api/bench/benchmarks/{}/entries/{}", b.id, e.id)).await;
+    c.del(&e_uri(&b.id, &e.id)).await;
     let (n4, d4) = ev.next_json(TIMEOUT).await;
-    assert_eq!((&*n4, d4["id"].as_str()), ("removed", Some(&*e.id)));
     let (n5, d5) = ev.next_json(TIMEOUT).await;
-    assert_eq!((&*n5, d5["entries"].as_u64(), d5["best"].is_null()), ("bench", Some(0), true));
-}
+    assert_eq!(
+        (&*n4, d4["id"].as_str(), &*n5, d5["entries"].as_u64(), d5["best"].is_null()),
+        ("removed", Some(&*e.id), "bench", Some(0), true)
+    );
 
-#[tokio::test(flavor = "multi_thread")]
-async fn a_subscriber_that_falls_behind_gets_the_benchmark_again() {
-    let t = TestDir::new("bench-lag");
-    let f = Fixture::new(&t.join("home"));
-    let ds = f.ds("shapes", 10).await;
-    let b = f.bench(json!({ "name": "b", "source": { "kind": "dataset", "dataset_id": ds.id } })).await;
-    let uri = format!("/api/bench/benchmarks/{}", b.id);
-    let mut ev = f.events(&b.id).await;
-    assert_eq!(ev.next_json(TIMEOUT).await.0, "bench");
     for i in 0..1100 {
-        let _: Bench = f.c.put(&uri, json!({ "name": format!("name {i}") })).await;
+        let _: Bench = c.put(&b_uri(&b.id), json!({ "name": format!("name {i}") })).await;
     }
     let (name, data) = ev.next_json(TIMEOUT).await;
     assert_eq!((&*name, data["name"].as_str()), ("bench", Some("name 1099")));
+
+    // Changed / resized / corrupt / missing source images are rejected without leaving benchmark folders.
+    let t2 = TestDir::new("bench-label-changed-image");
+    let home2 = t2.join("home");
+    let f2 = Fixture::new(&home2);
+    let folder = t2.join("images");
+    std::fs::create_dir_all(&folder).unwrap();
+    let img = folder.join("item.jpg");
+    image::RgbImage::from_pixel(64, 64, image::Rgb([10, 20, 30])).save(&img).unwrap();
+    let lj: LabelJob =
+        f2.c.post(
+            "/api/label/jobs",
+            json!({ "name": "label source", "classes": ["circle"], "path": folder.to_string_lossy() }),
+        )
+        .await;
+    let iid =
+        f2.c.get::<LabelImagePage>(&format!("/api/label/jobs/{}/images", lj.id)).await.images[0].id.clone();
+    let _: LabelImage =
+        f2.c.put(
+            &format!("/api/label/jobs/{}/images/{iid}", lj.id),
+            json!({ "boxes": [{ "class": 0, "x1": 8.0, "y1": 8.0, "x2": 40.0, "y2": 40.0 }] }),
+        )
+        .await;
+    let body = json!({ "name": "from label job", "source": { "kind": "label_job", "job_id": lj.id }, "plan": { "conditions": [] } });
+
+    let chk = |st, code: &'static str, needle: &'static str| {
+        let (c, body) = (&f2.c, body.clone());
+        async move {
+            let m = c.err_post("/api/bench/benchmarks", body, st, code).await.message;
+            assert!(m.contains(needle), "{needle}: {m}");
+        }
+    };
+    image::RgbImage::from_pixel(64, 64, image::Rgb([220, 10, 10])).save(&img).unwrap();
+    chk(400, "invalid_dataset", "changed on disk since it was added to the job").await;
+    image::RgbImage::from_pixel(32, 32, image::Rgb([10, 20, 30])).save(&img).unwrap();
+    chk(400, "invalid_dataset", "changed size on disk").await;
+    std::fs::write(&img, b"not a valid jpeg").unwrap();
+    chk(422, "image_decode_failed", "").await;
+    std::fs::remove_file(&img).unwrap();
+    chk(404, "image_not_found", "").await;
+    assert!(
+        f2.c.get::<BenchList>("/api/bench/benchmarks").await.benchmarks.is_empty()
+            && dir_names_opt(&home2.join("bench")).is_empty()
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -246,7 +289,7 @@ async fn plans_seeds_and_the_leaderboard() {
     let f = Fixture::new(&t.join("home"));
     let c = &f.c;
     let ds = f.ds("shapes", 20).await;
-    let src = json!({ "kind": "dataset", "dataset_id": ds.id });
+    let src = ds_src(&ds.id, None);
     let e = c
         .err_post(
             "/api/bench/benchmarks",
@@ -260,8 +303,7 @@ async fn plans_seeds_and_the_leaderboard() {
         .bench(json!({ "name": "b", "source": src, "seed": 9_007_199_254_740_991u64, "plan": small_plan() }))
         .await;
     assert!(b.id.len() > 12);
-    let (uri, entries) =
-        (format!("/api/bench/benchmarks/{}", b.id), format!("/api/bench/benchmarks/{}/entries", b.id));
+    let (uri, entries) = (b_uri(&b.id), format!("{}/entries", b_uri(&b.id)));
     let images = f.page(&b.id, "").await.images;
 
     let open: BenchEntry = c.post(&entries, open_entry("open", vec![])).await;
@@ -306,65 +348,13 @@ async fn plans_seeds_and_the_leaderboard() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn benchmark_from_label_job_rejects_changed_resized_corrupt_or_missing_images() {
-    let t = TestDir::new("bench-label-changed-image");
-    let home = t.join("home");
-    let f = Fixture::new(&home);
-    let c = &f.c;
-    let folder = t.join("images");
-    std::fs::create_dir_all(&folder).unwrap();
-    let img = folder.join("item.jpg");
-    image::RgbImage::from_pixel(64, 64, image::Rgb([10, 20, 30])).save(&img).unwrap();
-
-    let job: LabelJob = c
-        .post(
-            "/api/label/jobs",
-            json!({ "name": "label source", "classes": ["circle"], "path": folder.to_string_lossy() }),
-        )
-        .await;
-    let iid =
-        c.get::<LabelImagePage>(&format!("/api/label/jobs/{}/images", job.id)).await.images[0].id.clone();
-    let _: LabelImage = c
-        .put(
-            &format!("/api/label/jobs/{}/images/{iid}", job.id),
-            json!({ "boxes": [{ "class": 0, "x1": 8.0, "y1": 8.0, "x2": 40.0, "y2": 40.0 }] }),
-        )
-        .await;
-    let body = json!({ "name": "from label job", "source": { "kind": "label_job", "job_id": job.id }, "plan": { "conditions": [] } });
-
-    image::RgbImage::from_pixel(64, 64, image::Rgb([220, 10, 10])).save(&img).unwrap();
-    assert!(
-        c.err_post("/api/bench/benchmarks", body.clone(), 400, "invalid_dataset")
-            .await
-            .message
-            .contains("changed on disk since it was added to the job")
-    );
-    image::RgbImage::from_pixel(32, 32, image::Rgb([10, 20, 30])).save(&img).unwrap();
-    assert!(
-        c.err_post("/api/bench/benchmarks", body.clone(), 400, "invalid_dataset")
-            .await
-            .message
-            .contains("changed size on disk")
-    );
-    std::fs::write(&img, b"not a valid jpeg").unwrap();
-    c.err_post("/api/bench/benchmarks", body.clone(), 422, "image_decode_failed").await;
-    std::fs::remove_file(&img).unwrap();
-    c.err_post("/api/bench/benchmarks", body, 404, "image_not_found").await;
-
-    assert!(
-        c.get::<BenchList>("/api/bench/benchmarks").await.benchmarks.is_empty()
-            && dir_names_opt(&home.join("bench")).is_empty()
-    );
-}
-
-#[tokio::test(flavor = "multi_thread")]
 async fn model_entries_run_on_the_queue_and_agree_with_validation() {
     let t = TestDir::new("bench-model");
     let home = t.join("home");
     let f = Fixture::new(&home);
     let c = &f.c;
     let ds = f.ds("shapes", 20).await;
-    let src = json!({ "kind": "dataset", "dataset_id": ds.id });
+    let src = ds_src(&ds.id, None);
     let val = c.ds_imgs(&ds.id, "?split=val").await;
     let mut seed = 0;
     let b = loop {
@@ -378,13 +368,13 @@ async fn model_entries_run_on_the_queue_and_agree_with_validation() {
         seed += 1;
         assert!(seed < 500);
     };
-    let entries = format!("/api/bench/benchmarks/{}/entries", b.id);
+    let entries = format!("{}/entries", b_uri(&b.id));
     let m = f.model(&home, "shapes-n", &["circle", "square"], 1, true).await;
     let n = b.images;
 
     let mut ev = f.events(&b.id).await;
     assert_eq!(ev.next_json(TIMEOUT).await.0, "bench");
-    let run_m = json!({ "contestant": { "kind": "model", "model_id": m } });
+    let run_m = model_req(&m);
     let e: BenchEntry = c.post(&entries, run_m.clone()).await;
     assert!(
         e.id.starts_with("be_")
@@ -405,8 +395,7 @@ async fn model_entries_run_on_the_queue_and_agree_with_validation() {
         (done.status, done.progress.done, done.progress.total, done.conditions_run, done.ci95.is_some()),
         (BenchEntryStatus::Done, 4 * n, 4 * n, 2, true)
     );
-    let sc = done.score.clone().unwrap();
-    let spd = done.speed.clone().unwrap();
+    let (sc, spd) = (done.score.clone().unwrap(), done.speed.clone().unwrap());
     assert!(
         sc.partial == axis(&sc, BenchAxis::Calibration).is_none()
             && spd.device == "cpu"
@@ -441,14 +430,18 @@ async fn model_entries_run_on_the_queue_and_agree_with_validation() {
     assert_eq!(gal.total, n);
     for im in &gal.images {
         assert!(im.detections.iter().all(|d| d.score >= r.accuracy.best_conf && d.class < 2));
-        assert!(im.missed as usize <= im.image.boxes.len());
-        assert_eq!(im.detections.len() as u32 - im.wrong + im.missed, im.image.boxes.len() as u32);
+        assert!(
+            im.missed as usize <= im.image.boxes.len()
+                && im.detections.len() as u32 - im.wrong + im.missed == im.image.boxes.len() as u32
+        );
     }
     let v: ValReport =
         c.post("/api/val", json!({ "model_id": m, "dataset_id": ds.id, "split": "val" })).await;
-    assert!(v.images == n && v.val.map50 > 0.0);
     assert!(
-        (r.accuracy.map50_95 - v.val.map50_95).abs() < 1e-5 && (r.accuracy.map50 - v.val.map50).abs() < 1e-5
+        v.images == n
+            && v.val.map50 > 0.0
+            && (r.accuracy.map50_95 - v.val.map50_95).abs() < 1e-5
+            && (r.accuracy.map50 - v.val.map50).abs() < 1e-5
     );
 
     let partly = f.model(&home, "squares", &["Square", "triangle"], 2, false).await;
@@ -458,22 +451,12 @@ async fn model_entries_run_on_the_queue_and_agree_with_validation() {
         (vec!["circle".into()], 2, false, 2)
     );
     let pets = f.model(&home, "pets", &["dog", "cat"], 3, false).await;
-    assert!(
-        c.err_post(
-            &entries,
-            json!({ "contestant": { "kind": "model", "model_id": pets } }),
-            400,
-            "bench_class_mismatch"
-        )
-        .await
-        .message
-        .contains("dog")
-    );
-    c.err_post(
+    c.err_posts(
         &entries,
-        json!({ "contestant": { "kind": "model", "model_id": "m_none" } }),
-        404,
-        "model_not_found",
+        &[
+            (model_req(&pets), 400, "bench_class_mismatch", "dog"),
+            (model_req("m_none"), 404, "model_not_found", ""),
+        ],
     )
     .await;
     assert!(f.ended(&b.id, &p.id).await.score.unwrap().partial);
@@ -487,7 +470,7 @@ async fn model_entries_run_on_the_queue_and_agree_with_validation() {
         BenchEntryStatus::Stopped | BenchEntryStatus::Stopping
     ));
     assert_eq!(f.ended(&b.id, &w.id).await.status, BenchEntryStatus::Stopped);
-    c.err_get(&format!("{entries}/{}/result", w.id), 409, "bench_entry_not_done").await;
+    c.err_get(&format!("{}/result", e_uri(&b.id, &w.id)), 409, "bench_entry_not_done").await;
     assert_eq!(f.ended(&b.id, &a.id).await.status, BenchEntryStatus::Done);
 
     f.store.hold_bench_entries(true);

@@ -69,11 +69,18 @@ pub(crate) fn check_text(what: &str, text: &str, max: usize) -> Result<String> {
     Ok(text.trim().to_string())
 }
 
-pub(super) fn check_boxes(boxes: &[BBox], classes: usize, (width, height): (u32, u32)) -> Result<Vec<BBox>> {
+/// Clamps a finite box to `(width, height)`, normalizing corners; returns `None` if < 1 px on either axis.
+pub(crate) fn clip_box(b: &BBox, (width, height): (u32, u32)) -> Option<BBox> {
+    let (w, h) = (width as f32, height as f32);
+    let (x1, x2) = (b.x1.min(b.x2).clamp(0.0, w), b.x1.max(b.x2).clamp(0.0, w));
+    let (y1, y2) = (b.y1.min(b.y2).clamp(0.0, h), b.y1.max(b.y2).clamp(0.0, h));
+    (x2 - x1 >= 1.0 && y2 - y1 >= 1.0).then_some(BBox { class: b.class, x1, y1, x2, y2 })
+}
+
+pub(super) fn check_boxes(boxes: &[BBox], classes: usize, size: (u32, u32)) -> Result<Vec<BBox>> {
     if boxes.len() > prompt::MAX_BOXES {
         return Err(invalid(format!("an image takes at most {} boxes", prompt::MAX_BOXES)));
     }
-    let (w, h) = (width as f32, height as f32);
     boxes
         .iter()
         .enumerate()
@@ -87,14 +94,12 @@ pub(super) fn check_boxes(boxes: &[BBox], classes: usize, (width, height): (u32,
             if ![b.x1, b.y1, b.x2, b.y2].iter().all(|v| v.is_finite()) {
                 return Err(invalid(format!("boxes[{i}]: coordinates must be finite numbers")));
             }
-            let (x1, x2) = (b.x1.min(b.x2).clamp(0.0, w), b.x1.max(b.x2).clamp(0.0, w));
-            let (y1, y2) = (b.y1.min(b.y2).clamp(0.0, h), b.y1.max(b.y2).clamp(0.0, h));
-            if x2 - x1 < 1.0 || y2 - y1 < 1.0 {
-                return Err(invalid(format!(
-                    "boxes[{i}]: less than a pixel of it is inside the {width}x{height} image"
-                )));
-            }
-            Ok(BBox { class: b.class, x1, y1, x2, y2 })
+            clip_box(b, size).ok_or_else(|| {
+                invalid(format!(
+                    "boxes[{i}]: less than a pixel of it is inside the {}x{} image",
+                    size.0, size.1
+                ))
+            })
         })
         .collect()
 }

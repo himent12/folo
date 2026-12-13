@@ -9,8 +9,9 @@ use folo_test_support::TestDir;
 use serde_json::{Value, json};
 
 use crate::{
-    Fixture, Http, Step, TIMEOUT, axis, external, multipart, open_entry, parts, patch_json, post_req, setup,
-    small_plan, truth_predictions, wait_async, walk_files,
+    Fixture, Http, Step, TIMEOUT, axis, b_uri, claude_req, ds_src, e_uri, external, l_uri, model_req,
+    multipart, open_entry, parts, patch_json, post_req, setup, small_plan, truth_predictions, wait_async,
+    walk_files,
 };
 
 async fn records(f: &Fixture, bench: &str, shift: f32) -> Vec<Value> {
@@ -25,8 +26,7 @@ async fn records(f: &Fixture, bench: &str, shift: f32) -> Vec<Value> {
             boxes.push(json!({ "class": 0, "score": 0.2, "x1": 1, "y1": 1, "x2": 9, "y2": 9 }));
             let mut r = json!({ "image": im.id, "boxes": boxes });
             if let Some((c, s)) = v {
-                r["condition"] = json!(c);
-                r["severity"] = json!(s);
+                (r["condition"], r["severity"]) = (json!(c), json!(s));
             }
             out.push(r);
         }
@@ -101,8 +101,8 @@ async fn external_entries_are_checked_and_scored() {
     }).collect();
     let s: BenchEntry = c.post(&entries, external("shifted", true, shifted)).await;
     let sc = s.score.unwrap();
-    let (iou, near) = (0.9f32 / 1.1, |a: Option<f32>, v: f32| (a.unwrap() - v).abs() < 1e-3);
-    let ci = s.ci95.unwrap();
+    let (iou, near, ci) =
+        (0.9f32 / 1.1, |a: Option<f32>, v: f32| (a.unwrap() - v).abs() < 1e-3, s.ci95.unwrap());
     assert!(
         sc.partial && axis(&sc, BenchAxis::Robustness).is_none() && !s.conditions && s.conditions_run == 0
     );
@@ -129,14 +129,14 @@ async fn external_entries_are_checked_and_scored() {
     assert!(gal.images[1..].iter().all(|i| i.missed == 0 && i.wrong == 0));
     let ord = f.gallery(&b.id, &p.id, "?limit=2&offset=1").await;
     assert_eq!(ord.images.iter().map(|i| i.image.id.as_str()).collect::<Vec<_>>(), ["2", "3"]);
-    c.err_get(&format!("{entries}/{}/images?sort=best", m.id), 400, "invalid_query").await;
+    c.err_get(&format!("{}/images?sort=best", e_uri(&b.id, &m.id)), 400, "invalid_query").await;
 
     let board: BenchEntryList = c.get(&entries).await;
     assert_eq!(
         board.entries.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(),
         ["perfect", "missing", "shifted"]
     );
-    let uri = format!("/api/bench/benchmarks/{}", b.id);
+    let uri = b_uri(&b.id);
     let bb: Bench = c.get(&uri).await;
     let best = bb.best.unwrap();
     assert_eq!((bb.entries, best.entry_id, best.partial, bb.active), (3, p.id.clone(), false, false));
@@ -151,8 +151,8 @@ async fn external_entries_are_checked_and_scored() {
         (json!({ "contestant": { "kind": "external", "predictions": clean.clone() } }), 400, "invalid_body", "name is required"),
         (json!({ "name": "x", "max_images": 2, "contestant": { "kind": "external", "predictions": clean.clone() } }), 400, "invalid_body", "not for an external contestant"),
     ]).await;
-    c.err_get(&format!("{entries}/be_none"), 404, "bench_entry_not_found").await;
-    c.err_post(&format!("{entries}/{}/stop", p.id), json!({}), 409, "bench_entry_not_active").await;
+    c.err_get(&e_uri(&b.id, "be_none"), 404, "bench_entry_not_found").await;
+    c.err_post(&format!("{}/stop", e_uri(&b.id, &p.id)), json!({}), 409, "bench_entry_not_active").await;
 
     let bx = json!({ "class": 0, "score": 0.0123456789, "x1": 1.0000001, "y1": 1.0000001, "x2": 3.0000001, "y2": 9.0000001 });
     let mut big = clean;
@@ -166,7 +166,7 @@ async fn external_entries_are_checked_and_scored() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn open_external_entries_are_filled_in_parts() {
+async fn open_external_entries_parts_expiry_and_stop_race() {
     let (t, f, _, b, entries) = setup("bench-open", 20, small_plan()).await;
     let (home, c) = (t.join("home"), &f.c);
     let all = records(&f, &b.id, 2.0).await;
@@ -194,12 +194,12 @@ async fn open_external_entries_are_filled_in_parts() {
     let done = f.finish_entry(&b.id, &o.id).await;
     assert_eq!((done.status, done.progress.done, done.progress.total), (BenchEntryStatus::Done, 16, 16));
     assert_eq!(
-        comparable(c.get(&format!("{entries}/{}/result", whole.id)).await),
-        comparable(c.get(&format!("{entries}/{}/result", o.id)).await)
+        comparable(c.get(&format!("{}/result", e_uri(&b.id, &whole.id))).await),
+        comparable(c.get(&format!("{}/result", e_uri(&b.id, &o.id))).await)
     );
     assert_eq!(
-        c.get::<Value>(&format!("{entries}/{}/images?sort=worst", whole.id)).await,
-        c.get::<Value>(&format!("{entries}/{}/images?sort=worst", o.id)).await
+        c.get::<Value>(&format!("{}/images?sort=worst", e_uri(&b.id, &whole.id))).await,
+        c.get::<Value>(&format!("{}/images?sort=worst", e_uri(&b.id, &o.id))).await
     );
     let mut seen = Vec::new();
     loop {
@@ -223,53 +223,41 @@ async fn open_external_entries_are_filled_in_parts() {
     assert!((sc.total - 100.0).abs() < 1e-3 && !sc.partial && p.conditions && p.conditions_run == 2);
 
     let e: BenchEntry = c.post(&entries, open_entry("fixable", all[..2].to_vec())).await;
-    let euri = format!("{entries}/{}", e.id);
+    let euri = e_uri(&b.id, &e.id);
     assert_eq!(f.send_parts(&b.id, &e.id, &all[..2]).await.progress.done, 2);
     let mut changed = all[1].clone();
     changed["boxes"] = json!([]);
     let mut bad = all[2..4].to_vec();
     bad[1]["boxes"][0]["class"] = json!(7);
+    let m1 = "prediction 2 (image '2', unchanged) was received in an earlier part with other boxes";
+    let m2 = "prediction 2 (image '4', unchanged), box 1: class 7";
     c.err_posts(
         &format!("{euri}/predictions"),
         &[
-            (
-                parts(&[all[2].clone(), changed]),
-                400,
-                "invalid_body",
-                "prediction 2 (image '2', unchanged) was received in an earlier part with other boxes",
-            ),
-            (parts(&bad), 400, "invalid_body", "prediction 2 (image '4', unchanged), box 1: class 7"),
+            (parts(&[all[2].clone(), changed]), 400, "invalid_body", m1),
+            (parts(&bad), 400, "invalid_body", m2),
         ],
     )
     .await;
     let now = f.entry(&b.id, &e.id).await;
     assert_eq!((now.status, now.progress.done), (BenchEntryStatus::Running, 2));
-    assert!(
-        c.err_post(&format!("{euri}/finish"), json!({}), 400, "invalid_body")
-            .await
-            .message
-            .contains("no prediction for image '3' (unchanged)")
-    );
+    let m = c.err_post(&format!("{euri}/finish"), json!({}), 400, "invalid_body").await.message;
+    assert!(m.contains("no prediction for image '3' (unchanged)"));
     f.send_parts(&b.id, &e.id, &all[2..5]).await;
-    assert!(
-        c.err_post(&format!("{euri}/finish"), json!({}), 400, "invalid_body")
-            .await
-            .message
-            .contains("condition 'haze' is answered, but not for image '2' at severity 1")
-    );
+    let m = c.err_post(&format!("{euri}/finish"), json!({}), 400, "invalid_body").await.message;
+    assert!(m.contains("condition 'haze' is answered, but not for image '2' at severity 1"));
     assert_eq!(f.entry(&b.id, &e.id).await.status, BenchEntryStatus::Running);
     f.send_parts(&b.id, &e.id, &all[5..]).await;
     let fixed = f.finish_entry(&b.id, &e.id).await;
     assert_eq!((fixed.status, fixed.score), (BenchEntryStatus::Done, done.score));
 
-    for target in [&euri, &format!("{entries}/{}", whole.id)] {
+    for target in [&euri, &e_uri(&b.id, &whole.id)] {
         c.err_post(&format!("{target}/predictions"), parts(&all[..1]), 409, "bench_entry_not_open").await;
         c.err_post(&format!("{target}/finish"), json!({}), 409, "bench_entry_not_open").await;
     }
     f.agent.script(vec![Step::Hold, Step::Hold]);
-    let ag: BenchEntry =
-        c.post(&entries, json!({ "contestant": { "kind": "agent", "agent": "claude" } })).await;
-    let auri = format!("{entries}/{}", ag.id);
+    let ag: BenchEntry = c.post(&entries, claude_req()).await;
+    let auri = e_uri(&b.id, &ag.id);
     assert!(
         c.err_post(&format!("{auri}/predictions"), parts(&all[..1]), 409, "bench_entry_not_open")
             .await
@@ -279,11 +267,10 @@ async fn open_external_entries_are_filled_in_parts() {
     c.err_post(&format!("{auri}/finish"), json!({}), 409, "bench_entry_not_open").await;
     f.stop_entry(&b.id, &ag.id).await;
     assert_eq!(f.ended(&b.id, &ag.id).await.status, BenchEntryStatus::Stopped);
-    c.err_post(&format!("{entries}/be_none/finish"), json!({}), 404, "bench_entry_not_found").await;
+    c.err_post(&format!("{}/finish", e_uri(&b.id, "be_none")), json!({}), 404, "bench_entry_not_found").await;
 
     let s: BenchEntry = c.post(&entries, open_entry("stopped", all[..4].to_vec())).await;
-    let suri = format!("{entries}/{}", s.id);
-    let buri = format!("/api/bench/benchmarks/{}", b.id);
+    let (suri, buri) = (e_uri(&b.id, &s.id), b_uri(&b.id));
     assert!(c.get::<Bench>(&buri).await.active);
     c.err_del(&suri, 409, "bench_entry_active").await;
     c.err_del(&buri, 409, "bench_active").await;
@@ -301,7 +288,7 @@ async fn open_external_entries_are_filled_in_parts() {
     let wf = f.finish_entry(&b.id, &w.id).await;
     assert_eq!((wf.status, wf.score), (BenchEntryStatus::Failed, None));
     assert!(wf.error.as_deref().unwrap().starts_with("the entry's result could not be written"));
-    c.err_get(&format!("{entries}/{}/result", w.id), 409, "bench_entry_not_done").await;
+    c.err_get(&format!("{}/result", e_uri(&b.id, &w.id)), 409, "bench_entry_not_done").await;
     std::fs::remove_dir(&file).unwrap();
 
     let left: BenchEntry = c.post(&entries, open_entry("left", all[..4].to_vec())).await;
@@ -312,74 +299,65 @@ async fn open_external_entries_are_filled_in_parts() {
         (l.status, l.error.as_deref()),
         (BenchEntryStatus::Failed, Some("the server stopped before the entry finished"))
     );
-    f.c.err_post(&format!("{entries}/{}/finish", left.id), json!({}), 409, "bench_entry_not_open").await;
-}
+    f.c.err_post(&format!("{}/finish", e_uri(&b.id, &left.id)), json!({}), 409, "bench_entry_not_open").await;
 
-#[tokio::test(flavor = "multi_thread")]
-async fn open_entries_expire_without_parts() {
-    let t = TestDir::new("bench-expire");
+    // Idle expiry of open entries.
+    let te = TestDir::new("bench-expire");
     let timeout = Duration::from_secs(3600);
-    let f = Fixture::with(&t.join("home"), |s| s.bench_open_timeout(timeout));
-    let ds = f.ds("shapes", 10).await;
-    let b = f.bench(json!({ "name": "b", "source": { "kind": "dataset", "dataset_id": ds.id }, "plan": { "conditions": [] } })).await;
-    let entries = format!("/api/bench/benchmarks/{}/entries", b.id);
-    let all = truth_predictions(&f.page(&b.id, "").await.images, None, 0.9);
-    let mut ev = f.events(&b.id).await;
-    assert_eq!(ev.next_json(TIMEOUT).await.0, "bench");
-
-    let kept: BenchEntry = f.c.post(&entries, open_entry("kept", vec![])).await;
-    f.send_parts(&b.id, &kept.id, &all).await;
-    let left: BenchEntry = f.c.post(&entries, open_entry("left", vec![])).await;
+    let fe = Fixture::with(&te.join("home"), |s| s.bench_open_timeout(timeout));
+    let ds = fe.ds("shapes", 10).await;
+    let be =
+        fe.bench(json!({ "name": "b", "source": ds_src(&ds.id, None), "plan": { "conditions": [] } })).await;
+    let e_ent = format!("{}/entries", b_uri(&be.id));
+    let e_all = truth_predictions(&fe.page(&be.id, "").await.images, None, 0.9);
+    let mut e_ev = fe.events(&be.id).await;
+    assert_eq!(e_ev.next_json(TIMEOUT).await.0, "bench");
+    let kept: BenchEntry = fe.c.post(&e_ent, open_entry("kept", vec![])).await;
+    fe.send_parts(&be.id, &kept.id, &e_all).await;
+    let left: BenchEntry = fe.c.post(&e_ent, open_entry("left", vec![])).await;
     let opened = std::time::Instant::now();
     while std::time::Instant::now() <= opened {
         std::thread::yield_now();
     }
-    f.send_parts(&b.id, &kept.id, &all[..1]).await;
-
-    f.store.expire_bench_entries_at(opened);
-    assert!(f.entry(&b.id, &left.id).await.status.is_active());
-    f.store.expire_bench_entries_at(opened + timeout);
-    let l = f.entry(&b.id, &left.id).await;
+    fe.send_parts(&be.id, &kept.id, &e_all[..1]).await;
+    fe.store.expire_bench_entries_at(opened);
+    assert!(fe.entry(&be.id, &left.id).await.status.is_active());
+    fe.store.expire_bench_entries_at(opened + timeout);
+    let l = fe.entry(&be.id, &left.id).await;
     assert_eq!(
-        (l.status, l.error.as_deref()),
-        (BenchEntryStatus::Failed, Some("no predictions arrived for 60 minutes"))
+        (l.status, l.error.as_deref(), l.hint.is_some(), l.finished.is_some()),
+        (BenchEntryStatus::Failed, Some("no predictions arrived for 60 minutes"), true, true)
     );
-    assert!(l.hint.is_some() && l.finished.is_some());
-    f.c.err_post(&format!("{entries}/{}/finish", left.id), json!({}), 409, "bench_entry_not_open").await;
-    assert_eq!(f.finish_entry(&b.id, &kept.id).await.status, BenchEntryStatus::Done);
-    assert!(!f.c.get::<Bench>(&format!("/api/bench/benchmarks/{}", b.id)).await.active);
-
+    fe.c.err_post(&format!("{}/finish", e_uri(&be.id, &left.id)), json!({}), 409, "bench_entry_not_open")
+        .await;
+    assert_eq!(fe.finish_entry(&be.id, &kept.id).await.status, BenchEntryStatus::Done);
+    assert!(!fe.c.get::<Bench>(&b_uri(&be.id)).await.active);
     let mut actives = Vec::new();
     while actives.last() != Some(&false) {
-        let (n, d) = ev.next_json(TIMEOUT).await;
+        let (n, d) = e_ev.next_json(TIMEOUT).await;
         if n == "bench" {
             actives.push(d["active"].as_bool().unwrap());
         }
     }
     assert!(actives.contains(&true));
-}
 
-#[tokio::test(flavor = "multi_thread")]
-async fn finish_and_stop_race_without_a_hang_and_one_wins() {
-    let (_t, f, _, b, entries) = setup("bench-race", 10, json!({ "conditions": [] })).await;
-    let all = truth_predictions(&f.page(&b.id, "").await.images, None, 0.9);
+    // Concurrent finish vs stop race: no hang, exactly one wins.
     for i in 0..40 {
-        let e: BenchEntry = f.c.post(&entries, open_entry(&format!("race {i}"), all.clone())).await;
-        let uri = format!("{entries}/{}", e.id);
+        let e: BenchEntry = fe.c.post(&e_ent, open_entry(&format!("race {i}"), e_all.clone())).await;
+        let uri = e_uri(&be.id, &e.id);
         let race = async {
             tokio::join!(
-                f.c.send(post_req(&format!("{uri}/finish"), json!({}))),
-                f.c.send(post_req(&format!("{uri}/stop"), json!({})))
+                fe.c.send(post_req(&format!("{uri}/finish"), json!({}))),
+                fe.c.send(post_req(&format!("{uri}/stop"), json!({})))
             )
         };
         let ((fs, _, _), (ss, _, _)) =
             tokio::time::timeout(Duration::from_secs(20), race).await.expect("no hang");
-        let end = f.entry(&b.id, &e.id).await;
+        let end = fe.entry(&be.id, &e.id).await;
         match end.status {
             BenchEntryStatus::Done => assert_eq!((fs, ss), (StatusCode::OK, StatusCode::CONFLICT)),
             BenchEntryStatus::Stopped => {
-                assert_eq!((ss, fs), (StatusCode::OK, StatusCode::CONFLICT));
-                assert!(end.score.is_none());
+                assert_eq!((ss, fs, end.score), (StatusCode::OK, StatusCode::CONFLICT, None))
             }
             other => panic!("ended {other:?}"),
         }
@@ -387,17 +365,17 @@ async fn finish_and_stop_race_without_a_hang_and_one_wins() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_loop_teaches_a_student_on_the_teachers_labels_only() {
+async fn self_improvement_loops_and_threshold_chaining() {
     let plan = json!({ "conditions": [{ "condition": "haze", "severities": [2] }] });
-    let (t, f, ds, b, entries) = setup("bench-loop", 20, plan).await;
+    let (t, f, ds, b, entries) = setup("bench-loop", 20, plan.clone()).await;
     let (home, c) = (t.join("home"), &f.c);
     let teacher = f.model(&home, "teacher", &["circle", "square"], 7, false).await;
-    let loops = format!("/api/bench/benchmarks/{}/loops", b.id);
-    let train = c.ds_imgs(&ds.id, "?split=train&limit=12").await;
-    let train_ids: Vec<String> = train.images.iter().map(|i| i.id.clone()).collect();
+    let loops = format!("{}/loops", b_uri(&b.id));
+    let train_ids: Vec<String> =
+        c.ds_imgs(&ds.id, "?split=train&limit=12").await.images.into_iter().map(|i| i.id).collect();
     let copies = vec![
-        c.bytes(&format!("/api/bench/benchmarks/{}/images/1", b.id)).await.1,
-        c.bytes(&format!("/api/bench/benchmarks/{}/images/2", b.id)).await.1,
+        c.bytes(&format!("{}/images/1", b_uri(&b.id))).await.1,
+        c.bytes(&format!("{}/images/2", b_uri(&b.id))).await.1,
     ];
     let pool = pool_job(c, &ds, &train_ids, &copies).await;
     let student = json!({ "epochs": 1, "imgsz": 64, "batch": 4, "device": "cpu" });
@@ -406,7 +384,7 @@ async fn a_loop_teaches_a_student_on_the_teachers_labels_only() {
 
     c.err_posts(&loops, &[
         (json!({ "teacher": wrong_order, "pool": psrc }), 400, "invalid_body", "same names, same order"),
-        (json!({ "teacher": teacher, "pool": { "kind": "dataset", "dataset_id": ds.id, "split": "val" }, "student": student }), 400, "invalid_dataset", "every image of the pool"),
+        (json!({ "teacher": teacher, "pool": ds_src(&ds.id, Some("val")), "student": student }), 400, "invalid_dataset", "every image of the pool"),
         (json!({ "teacher": teacher, "pool": psrc, "generations": 6 }), 400, "invalid_body", ""),
         (json!({ "teacher": "m_none", "pool": psrc }), 404, "model_not_found", ""),
         (json!({ "teacher": teacher, "pool": psrc, "student": { "seed": 9_007_199_254_740_992u64 } }), 400, "invalid_body", "student.seed must be at most 9007199254740991"),
@@ -415,8 +393,7 @@ async fn a_loop_teaches_a_student_on_the_teachers_labels_only() {
     ]).await;
     assert!(c.get::<BenchLoopList>(&loops).await.loops.is_empty());
 
-    let req = json!({ "teacher": teacher, "pool": psrc, "min_confidence": 0.001, "student": student, "name": "selfie" });
-    let started: BenchLoop = c.post(&loops, req).await;
+    let started: BenchLoop = c.post(&loops, json!({ "teacher": teacher, "pool": psrc, "min_confidence": 0.001, "student": student, "name": "selfie" })).await;
     assert!(started.id.starts_with("bl_") && started.status == BenchLoopStatus::Running);
     assert_eq!(
         (started.config.generations, started.config.student.arch.as_deref(), started.config.student.epochs),
@@ -428,8 +405,8 @@ async fn a_loop_teaches_a_student_on_the_teachers_labels_only() {
             && done.verdict.is_some()
             && done.phase.is_none()
             && done.finished.is_some()
+            && done.generations.len() == 2
     );
-    assert_eq!(done.generations.len(), 2);
     let (g0, g1) = (&done.generations[0], &done.generations[1]);
     assert_eq!((g0.model_id.as_deref(), &g0.labels, &g0.run_id), (Some(&*teacher), &None, &None));
     assert!(g0.entry_id.is_some() && g0.score.is_some() && g0.map50_95.is_some() && g0.ci95.is_some());
@@ -480,84 +457,72 @@ async fn a_loop_teaches_a_student_on_the_teachers_labels_only() {
             .as_deref()
             .unwrap()
             .starts_with("'teacher' never reaches 90% precision on at least 10 labels")
-            && guess.hint.as_deref().unwrap().contains("min_confidence")
     );
+    assert!(guess.hint.as_deref().unwrap().contains("min_confidence"));
 
-    let s_id = c
-        .post::<BenchLoop>(
-            &loops,
-            json!({ "teacher": teacher, "pool": psrc, "min_confidence": 1.0, "student": student }),
-        )
-        .await
-        .id;
+    let s_body = json!({ "teacher": teacher, "pool": psrc, "min_confidence": 1.0, "student": student });
+    let s_id = c.post::<BenchLoop>(&loops, s_body).await.id;
     let silent = f.loop_ended(&b.id, &s_id).await;
     assert!(
         silent.status == BenchLoopStatus::Failed
             && silent.error.as_deref().unwrap().contains("too few to train a student on")
-            && silent.hint.is_some()
-            && silent.generations[1].run_id.is_none()
     );
+    assert!(silent.hint.is_some() && silent.generations[1].run_id.is_none());
 
     f.store.hold_runs_after_epochs(true);
     let second: BenchLoop = c.post(&loops, json!({ "teacher": teacher, "pool": psrc, "min_confidence": 0.001, "student": { "epochs": 3, "imgsz": 64, "batch": 4, "device": "cpu" } })).await;
     let run_id = wait_async("gen 1 run_id", TIMEOUT, || async {
-        let l: BenchLoop = c.get(&format!("{loops}/{}", second.id)).await;
+        let l: BenchLoop = c.get(&l_uri(&b.id, &second.id)).await;
         assert!(l.status.is_active(), "{l:?}");
-        l.generations.get(1).and_then(|g| g.run_id.clone()).inspect(|_| {
-            assert_eq!(l.generations[0].entry_id, g0.entry_id);
-        })
+        l.generations
+            .get(1)
+            .and_then(|g| g.run_id.clone())
+            .inspect(|_| assert_eq!(l.generations[0].entry_id, g0.entry_id))
     })
     .await;
-    c.err_del(&format!("{loops}/{}", second.id), 409, "bench_loop_active").await;
-    c.err_del(&format!("{entries}/{}", g0.entry_id.as_deref().unwrap()), 409, "bench_entry_in_loop").await;
+    c.err_del(&l_uri(&b.id, &second.id), 409, "bench_loop_active").await;
+    c.err_del(&e_uri(&b.id, g0.entry_id.as_deref().unwrap()), 409, "bench_entry_in_loop").await;
     assert_eq!(
-        c.post::<BenchLoop>(&format!("{loops}/{}/stop", second.id), json!({})).await.status,
+        c.post::<BenchLoop>(&format!("{}/stop", l_uri(&b.id, &second.id)), json!({})).await.status,
         BenchLoopStatus::Stopping
     );
     f.store.hold_runs_after_epochs(false);
     let stopped = f.loop_ended(&b.id, &second.id).await;
-    assert_eq!((stopped.status, stopped.verdict), (BenchLoopStatus::Stopped, None));
-    assert_eq!(c.run_get(&run_id).await.status, RunStatus::Stopped);
-    c.err_post(&format!("{loops}/{}/stop", second.id), json!({}), 409, "bench_loop_not_active").await;
-    let list: BenchLoopList = c.get(&loops).await;
     assert_eq!(
-        list.loops.iter().map(|l| l.id.as_str()).collect::<Vec<_>>(),
+        (stopped.status, stopped.verdict, c.run_get(&run_id).await.status),
+        (BenchLoopStatus::Stopped, None, RunStatus::Stopped)
+    );
+    c.err_post(&format!("{}/stop", l_uri(&b.id, &second.id)), json!({}), 409, "bench_loop_not_active").await;
+    assert_eq!(
+        c.get::<BenchLoopList>(&loops).await.loops.iter().map(|l| l.id.as_str()).collect::<Vec<_>>(),
         [&*second.id, &*silent.id, &*guess.id, &*started.id]
     );
-    c.del(&format!("{loops}/{}", second.id)).await;
-    c.err_get(&format!("{loops}/{}", second.id), 404, "bench_loop_not_found").await;
-}
+    c.del(&l_uri(&b.id, &second.id)).await;
+    c.err_get(&l_uri(&b.id, &second.id), 404, "bench_loop_not_found").await;
 
-#[tokio::test(flavor = "multi_thread")]
-async fn a_loop_labels_from_each_teachers_own_threshold_unless_told() {
-    let plan = json!({ "conditions": [{ "condition": "haze", "severities": [2] }] });
-    let (t, f, ds, b, entries) = setup("bench-loop-chain", 20, plan).await;
-    let home = t.join("home");
-    let teacher = f.model(&home, "teacher", &["circle", "square"], 3, true).await;
-    let e: BenchEntry =
-        f.c.post(&entries, json!({ "contestant": { "kind": "model", "model_id": teacher } })).await;
-    assert_eq!(f.ended(&b.id, &e.id).await.status, BenchEntryStatus::Done);
-    let psrc = json!({ "kind": "dataset", "dataset_id": ds.id, "split": "train" });
-    drop(f);
-
-    patch_json(&home.join("bench").join(&b.id).join("entries").join(format!("{}.json", e.id)), |v| {
+    // Multi-generation teacher threshold chaining.
+    let (t2, f2, ds2, b2, entries2) = setup("bench-loop-chain", 20, plan).await;
+    let home2 = t2.join("home");
+    let teacher2 = f2.model(&home2, "teacher", &["circle", "square"], 3, true).await;
+    let e2: BenchEntry = f2.c.post(&entries2, model_req(&teacher2)).await;
+    assert_eq!(f2.ended(&b2.id, &e2.id).await.status, BenchEntryStatus::Done);
+    drop(f2);
+    patch_json(&home2.join("bench").join(&b2.id).join("entries").join(format!("{}.json", e2.id)), |v| {
         v["result"]["self_labeling"]["threshold"] = json!(0.37);
     });
-    let f = Fixture::new(&home);
-    let loops = format!("/api/bench/benchmarks/{}/loops", b.id);
-    let stu = json!({ "epochs": 1, "imgsz": 64, "batch": 4, "device": "cpu" });
-
+    let f2 = Fixture::new(&home2);
+    let (loops2, psrc2) = (format!("{}/loops", b_uri(&b2.id)), ds_src(&ds2.id, Some("train")));
     let id =
-        f.c.post::<BenchLoop>(
-            &loops,
-            json!({ "teacher": teacher, "pool": psrc, "generations": 2, "student": stu }),
+        f2.c.post::<BenchLoop>(
+            &loops2,
+            json!({ "teacher": teacher2, "pool": psrc2, "generations": 2, "student": student }),
         )
         .await
         .id;
-    let own = f.loop_ended(&b.id, &id).await;
+    let own = f2.loop_ended(&b2.id, &id).await;
     assert_eq!(
         (own.generations[0].entry_id.as_deref(), own.generations[1].labels.as_ref().map(|l| l.threshold)),
-        (Some(&*e.id), Some(0.37))
+        (Some(&*e2.id), Some(0.37))
     );
     let sname = own.generations[1].model_name.clone().unwrap();
     assert_eq!(
@@ -566,8 +531,8 @@ async fn a_loop_labels_from_each_teachers_own_threshold_unless_told() {
     );
     assert!(own.error.as_deref().unwrap().starts_with(&format!("'{sname}' never reaches 90% precision")));
 
-    let id2 = f.c.post::<BenchLoop>(&loops, json!({ "teacher": teacher, "pool": psrc, "generations": 2, "min_confidence": 0.2, "student": stu })).await.id;
-    let told = f.loop_ended(&b.id, &id2).await;
+    let id2 = f2.c.post::<BenchLoop>(&loops2, json!({ "teacher": teacher2, "pool": psrc2, "generations": 2, "min_confidence": 0.2, "student": student })).await.id;
+    let told = f2.loop_ended(&b2.id, &id2).await;
     assert_eq!(told.generations[1].labels.as_ref().map(|l| l.threshold), Some(0.2));
     match told.status {
         BenchLoopStatus::Done => {

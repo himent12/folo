@@ -221,21 +221,21 @@ pub struct Item {
     pub boxes: Vec<BBox>,
 }
 
-fn prepare(
-    item: &Item,
+pub(super) fn decode_variant(
+    path: &Path,
+    id: &str,
+    boxes: &[BBox],
     variant: Option<(Condition, u8)>,
     seed: u64,
 ) -> Result<(folo_data::Image, Vec<BBox>)> {
-    let bytes = std::fs::read(&item.path).map_err(|e| {
-        Error::internal(format!("reading image '{}' ({}): {e}", item.id, item.path.display()))
-    })?;
-    let bad = |e: &dyn std::fmt::Display| Error::internal(format!("image '{}': {e}", item.id));
+    let bytes = std::fs::read(path)
+        .map_err(|e| Error::internal(format!("reading image '{id}' ({}): {e}", path.display())))?;
+    let bad = |e: &dyn std::fmt::Display| Error::internal(format!("image '{id}': {e}"));
     match variant {
-        None => Ok((folo_data::decode(&bytes).map_err(|e| bad(&e))?, item.boxes.clone())),
+        None => Ok((folo_data::decode(&bytes).map_err(|e| bad(&e))?, boxes.to_vec())),
         Some((c, s)) => {
-            let r =
-                conditions::render(&bytes, c, s, &item.boxes, conditions::variant_seed(seed, &item.id, c, s))
-                    .map_err(|e| bad(&e))?;
+            let r = conditions::render(&bytes, c, s, boxes, conditions::variant_seed(seed, id, c, s))
+                .map_err(|e| bad(&e))?;
             Ok((folo_data::decode(&r.jpeg).map_err(|e| bad(&e))?, r.boxes))
         }
     }
@@ -291,7 +291,10 @@ fn predict_pass(
                 if cancel.load(Ordering::Relaxed) {
                     return;
                 }
-                let prep = chunk.par_iter().map(|it| prepare(it, variant, seed)).collect::<Result<Vec<_>>>();
+                let prep = chunk
+                    .par_iter()
+                    .map(|it| decode_variant(&it.path, &it.id, &it.boxes, variant, seed))
+                    .collect::<Result<Vec<_>>>();
                 let failed = prep.is_err();
                 if tx.send(prep).is_err() || failed {
                     return;

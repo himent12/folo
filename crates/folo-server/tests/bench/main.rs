@@ -23,6 +23,28 @@ pub(crate) use common::{
 
 pub(crate) const TIMEOUT: Duration = Duration::from_secs(300);
 
+pub(crate) fn b_uri(b: &str) -> String {
+    format!("/api/bench/benchmarks/{b}")
+}
+pub(crate) fn e_uri(b: &str, id: &str) -> String {
+    format!("/api/bench/benchmarks/{b}/entries/{id}")
+}
+pub(crate) fn l_uri(b: &str, id: &str) -> String {
+    format!("/api/bench/benchmarks/{b}/loops/{id}")
+}
+pub(crate) fn claude_req() -> Value {
+    json!({ "contestant": { "kind": "agent", "agent": "claude" } })
+}
+pub(crate) fn model_req(id: &str) -> Value {
+    json!({ "contestant": { "kind": "model", "model_id": id } })
+}
+pub(crate) fn ds_src(id: &str, split: Option<&str>) -> Value {
+    match split {
+        Some(s) => json!({ "kind": "dataset", "dataset_id": id, "split": s }),
+        None => json!({ "kind": "dataset", "dataset_id": id }),
+    }
+}
+
 pub(crate) struct Fixture {
     pub(crate) c: Http,
     pub(crate) store: Arc<RealStore>,
@@ -71,7 +93,7 @@ impl Fixture {
     }
     pub(crate) async fn loop_ended(&self, b: &str, id: &str) -> BenchLoop {
         wait_async(&format!("loop {id}"), TIMEOUT, || async {
-            let l: BenchLoop = self.c.get(&format!("/api/bench/benchmarks/{b}/loops/{id}")).await;
+            let l: BenchLoop = self.c.get(&l_uri(b, id)).await;
             (!l.status.is_active()).then_some(l)
         })
         .await
@@ -84,10 +106,10 @@ impl Fixture {
         .await;
     }
     pub(crate) async fn page(&self, b: &str, q: &str) -> BenchImagePage {
-        self.c.get(&format!("/api/bench/benchmarks/{b}/images?limit=1000{q}")).await
+        self.c.get(&format!("{}/images?limit=1000{q}", b_uri(b))).await
     }
     pub(crate) async fn events(&self, b: &str) -> SseStream {
-        self.c.sse(&format!("/api/bench/benchmarks/{b}/events")).await
+        self.c.sse(&format!("{}/events", b_uri(b))).await
     }
     pub(crate) async fn small_plan_truth(&self, b: &str, clean_s: f32, cond_s: f32) -> Vec<Value> {
         let mut out = truth_predictions(&self.page(b, "").await.images, None, clean_s);
@@ -98,28 +120,28 @@ impl Fixture {
         out
     }
     pub(crate) async fn entry(&self, b: &str, id: &str) -> BenchEntry {
-        self.c.get(&format!("/api/bench/benchmarks/{b}/entries/{id}")).await
+        self.c.get(&e_uri(b, id)).await
     }
     pub(crate) async fn result(&self, b: &str, id: &str) -> BenchResult {
-        self.c.get(&format!("/api/bench/benchmarks/{b}/entries/{id}/result")).await
+        self.c.get(&format!("{}/result", e_uri(b, id))).await
     }
     pub(crate) async fn gallery(&self, b: &str, id: &str, q: &str) -> BenchEntryImagePage {
-        self.c.get(&format!("/api/bench/benchmarks/{b}/entries/{id}/images{q}")).await
+        self.c.get(&format!("{}/images{q}", e_uri(b, id))).await
     }
     pub(crate) async fn stop_entry(&self, b: &str, id: &str) -> BenchEntry {
-        self.c.post(&format!("/api/bench/benchmarks/{b}/entries/{id}/stop"), json!({})).await
+        self.c.post(&format!("{}/stop", e_uri(b, id)), json!({})).await
     }
     pub(crate) async fn send_parts(&self, b: &str, id: &str, p: &[Value]) -> BenchEntry {
-        self.c.post(&format!("/api/bench/benchmarks/{b}/entries/{id}/predictions"), parts(p)).await
+        self.c.post(&format!("{}/predictions", e_uri(b, id)), parts(p)).await
     }
     pub(crate) async fn finish_entry(&self, b: &str, id: &str) -> BenchEntry {
-        self.c.post(&format!("/api/bench/benchmarks/{b}/entries/{id}/finish"), json!({})).await
+        self.c.post(&format!("{}/finish", e_uri(b, id)), json!({})).await
     }
     pub(crate) async fn run_agent(&self, b: &str, body: Value, steps: Vec<Step>) -> BenchEntry {
         if !steps.is_empty() {
             self.agent.script(steps);
         }
-        let e: BenchEntry = self.c.post(&format!("/api/bench/benchmarks/{b}/entries"), body).await;
+        let e: BenchEntry = self.c.post(&format!("{}/entries", b_uri(b)), body).await;
         self.ended(b, &e.id).await
     }
 }
@@ -128,9 +150,10 @@ pub(crate) async fn setup(tag: &str, images: u32, plan: Value) -> (TestDir, Fixt
     let t = TestDir::new(tag);
     let f = Fixture::new(&t.join("home"));
     let ds = f.ds("shapes", images).await;
-    let body = json!({ "name": "b", "description": "Count the shapes.", "source": { "kind": "dataset", "dataset_id": ds.id }, "plan": plan });
-    let b = f.bench(body).await;
-    let entries = format!("/api/bench/benchmarks/{}/entries", b.id);
+    let b = f
+        .bench(json!({ "name": "b", "description": "Count the shapes.", "source": ds_src(&ds.id, None), "plan": plan }))
+        .await;
+    let entries = format!("{}/entries", b_uri(&b.id));
     (t, f, ds, b, entries)
 }
 
@@ -146,7 +169,9 @@ pub(crate) fn truth_predictions(
     images
         .iter()
         .map(|im| {
-            let boxes: Vec<Value> = im.boxes.iter()
+            let boxes: Vec<Value> = im
+                .boxes
+                .iter()
                 .map(|b| json!({ "class": b.class, "score": score, "x1": b.x1, "y1": b.y1, "x2": b.x2, "y2": b.y2 }))
                 .collect();
             match variant {

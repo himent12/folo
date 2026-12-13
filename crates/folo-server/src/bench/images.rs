@@ -215,19 +215,7 @@ pub fn image(
     }
     let jpeg = renders.render(slot, im, condition, severity, seed)?;
     let img = folo_data::decode(&jpeg).map_err(|e| Error::internal(e.to_string()))?;
-    let long = img.width.max(img.height);
-    let img = if side < long {
-        let scale = side as f64 / long as f64;
-        folo_data::resize::resize(
-            &img,
-            ((img.width as f64 * scale).round() as u32).max(1),
-            ((img.height as f64 * scale).round() as u32).max(1),
-        )
-    } else {
-        img
-    };
-    let bytes = folo_data::encode(&img, folo_data::ImageFormat::Jpeg(85))
-        .map_err(|e| Error::internal(e.to_string()))?;
+    let bytes = crate::label::agent_jpeg_of(img, side).map_err(Error::internal)?.jpeg;
     save(&cached, &bytes);
     Ok(ImageData { content_type: "image/jpeg", bytes, immutable: true })
 }

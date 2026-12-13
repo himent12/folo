@@ -15,7 +15,8 @@ use sha2::{Digest, Sha256};
 use tokio::sync::broadcast;
 
 use crate::error::{Error, Result};
-use crate::index::write_atomic;
+use crate::label::dataset::hex_digest;
+pub(super) use crate::label::job::{read_json, write_json};
 use crate::store::SseFrame;
 use crate::util::{parse_rfc3339_millis, rfc3339, rfc3339_millis, unix_now};
 
@@ -113,12 +114,7 @@ pub fn fingerprint(file: &BenchFile) -> String {
         feed(&mut h, &pc.severities);
         h.update(pc.weight.to_bits().to_le_bytes());
     }
-    hex(&h.finalize())
-}
-
-/// Lowercase hex encoding.
-pub fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
+    hex_digest(&h.finalize())
 }
 
 /// Persisted result payload for a finished entry.
@@ -340,22 +336,22 @@ impl Slot {
             "benchmark entry",
             &dir.join("entries"),
             |h: &EntryHead| (h.version, h.entry.id.as_str()),
-            |h| {
-                let mut e = h.entry;
-                let active = e.status.is_active();
+            |mut h| {
+                let active = h.entry.status.is_active();
                 if active {
-                    if e.status == BenchEntryStatus::Stopping {
-                        e.status = BenchEntryStatus::Stopped;
+                    if h.entry.status == BenchEntryStatus::Stopping {
+                        h.entry.status = BenchEntryStatus::Stopped;
                     } else {
-                        e.status = BenchEntryStatus::Failed;
-                        e.error = Some(SERVER_STOPPED_ENTRY.into());
-                        e.hint =
-                            Some("start the entry again: POST /api/bench/benchmarks/{id}/entries".into());
+                        (h.entry.status, h.entry.error, h.entry.hint) = (
+                            BenchEntryStatus::Failed,
+                            Some(SERVER_STOPPED_ENTRY.into()),
+                            Some("start the entry again: POST /api/bench/benchmarks/{id}/entries".into()),
+                        );
                     }
-                    e.finished = Some(now.clone());
+                    h.entry.finished = Some(now.clone());
                 }
-                let id = active.then(|| e.id.clone());
-                (EntryState { entry: e, cancel: Arc::new(AtomicBool::new(false)), open: None }, id)
+                let id = active.then(|| h.entry.id.clone());
+                (EntryState { entry: h.entry, cancel: Arc::new(AtomicBool::new(false)), open: None }, id)
             },
             |e| (parse_rfc3339_millis(&e.entry.created), e.entry.id.clone()),
         );
@@ -363,21 +359,22 @@ impl Slot {
             "benchmark loop",
             &dir.join("loops"),
             |f: &LoopFile| (f.version, f.lp.id.as_str()),
-            |f| {
-                let mut lp = f.lp;
-                let active = lp.status.is_active();
+            |mut f| {
+                let active = f.lp.status.is_active();
                 if active {
-                    if lp.status == BenchLoopStatus::Stopping {
-                        lp.status = BenchLoopStatus::Stopped;
+                    if f.lp.status == BenchLoopStatus::Stopping {
+                        f.lp.status = BenchLoopStatus::Stopped;
                     } else {
-                        lp.status = BenchLoopStatus::Failed;
-                        lp.error = Some(SERVER_STOPPED_LOOP.into());
-                        lp.hint = Some("its finished generations are kept; start a new loop to run the rest: POST /api/bench/benchmarks/{id}/loops".into());
+                        (f.lp.status, f.lp.error, f.lp.hint) = (
+                            BenchLoopStatus::Failed,
+                            Some(SERVER_STOPPED_LOOP.into()),
+                            Some("its finished generations are kept; start a new loop to run the rest: POST /api/bench/benchmarks/{id}/loops".into()),
+                        );
                     }
-                    (lp.phase, lp.finished) = (None, Some(now.clone()));
+                    (f.lp.phase, f.lp.finished) = (None, Some(now.clone()));
                 }
-                let id = active.then(|| lp.id.clone());
-                (LoopState { lp, cancel: Arc::new(AtomicBool::new(false)) }, id)
+                let id = active.then(|| f.lp.id.clone());
+                (LoopState { lp: f.lp, cancel: Arc::new(AtomicBool::new(false)) }, id)
             },
             |l| (parse_rfc3339_millis(&l.lp.created), l.lp.id.clone()),
         );
@@ -494,17 +491,6 @@ impl Slot {
     }
 }
 
-pub(super) fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T> {
-    let err = |e: &dyn std::fmt::Display| Error::internal(format!("reading {}: {e}", path.display()));
-    let bytes = std::fs::read(path).map_err(|e| err(&e))?;
-    serde_json::from_slice(&bytes).map_err(|e| err(&e))
-}
-
-pub(super) fn write_json<T: Serialize>(path: &Path, value: &T) -> Result<()> {
-    let bytes = serde_json::to_vec(value).expect("benchmark files serialize");
-    write_atomic(path, &bytes).map_err(|e| Error::internal(format!("writing {}: {e}", path.display())))
-}
-
 fn load_records<R: serde::de::DeserializeOwned, S, K: Ord>(
     kind: &str,
     dir: &Path,
@@ -546,7 +532,7 @@ fn load_records<R: serde::de::DeserializeOwned, S, K: Ord>(
 
 #[cfg(test)]
 pub(super) mod test_util {
-    use folo_api::{BenchContestant, BenchPlanCondition, BenchProgress, BenchScore};
+    use folo_api::{BenchPlanCondition, BenchScore};
 
     use super::*;
 
@@ -587,29 +573,15 @@ pub(super) mod test_util {
         status: BenchEntryStatus,
         score: Option<(f32, bool)>,
     ) -> BenchEntry {
-        BenchEntry {
-            id: id.into(),
-            bench_id: "bn_1".into(),
-            name: id.into(),
-            contestant: BenchContestant::External,
-            status,
-            created: "2026-11-09T00:00:00Z".into(),
-            finished: None,
-            progress: BenchProgress::default(),
-            images: 1,
-            conditions: false,
-            scored: true,
-            fingerprint: String::new(),
-            missing_classes: vec![],
-            score: score.map(|(total, partial)| BenchScore { total, partial, axes: vec![] }),
-            map50_95: None,
-            ci95: None,
-            conditions_run: 0,
-            speed: None,
-            usage: None,
-            error: None,
-            hint: None,
-        }
+        let mut e: BenchEntry = serde_json::from_value(serde_json::json!({
+            "id": id, "bench_id": "bn_1", "name": id, "contestant": { "kind": "external" },
+            "status": status, "created": "2026-11-09T00:00:00Z", "images": 1, "conditions": false,
+            "scored": true, "fingerprint": "", "missing_classes": [], "conditions_run": 0,
+            "progress": { "done": 0, "total": 0 }
+        }))
+        .unwrap();
+        e.score = score.map(|(total, partial)| BenchScore { total, partial, axes: vec![] });
+        e
     }
 }
 
@@ -635,7 +607,7 @@ mod tests {
     }
 
     #[test]
-    fn the_leaderboard_ranks_complete_then_partial_then_unfinished() {
+    fn ranked_fingerprints_and_backup_dedup() {
         let mut es = [
             entry("partial-high", S::Done, Some((90.0, true))),
             entry("complete-a", S::Done, Some((50.0, false))),
@@ -651,18 +623,20 @@ mod tests {
             e.created = format!("2026-11-09T00:00:{i:02}Z");
         }
         let rev: Vec<&BenchEntry> = es.iter().rev().collect();
-        let want = [
-            "complete-b",
-            "complete-a",
-            "complete-tie",
-            "partial-high",
-            "partial-low",
-            "older-engine",
-            "queued-new",
-            "failed",
-            "running-old",
-        ];
-        assert_eq!(ids(&rev), want);
+        assert_eq!(
+            ids(&rev),
+            [
+                "complete-b",
+                "complete-a",
+                "complete-tie",
+                "partial-high",
+                "partial-low",
+                "older-engine",
+                "queued-new",
+                "failed",
+                "running-old"
+            ]
+        );
         let tw = [entry("be_b", S::Done, Some((50.0, false))), entry("be_a", S::Done, Some((50.0, false)))];
         for g in [[&tw[0], &tw[1]], [&tw[1], &tw[0]]] {
             assert_eq!(ids(&g), ["be_a", "be_b"]);
@@ -683,50 +657,44 @@ mod tests {
         assert!(st(vec![es[5].clone(), entry("s", S::Stopped, None)]).frozen_by().is_none());
         assert_eq!(st(vec![es[5].clone(), es[2].clone()]).frozen_by().unwrap().id, "running-old");
         assert_eq!(st(vec![es[1].clone()]).frozen_by().unwrap().id, "complete-a");
-    }
 
-    #[test]
-    fn fingerprints_follow_content_plan_and_seed_not_names() {
+        // Fingerprints follow content, plan, and seed — not names/descriptions/rationales.
         let a = file();
         let fp = fingerprint(&a);
-        assert_eq!(fp.len(), 64);
+        assert_eq!((fp.len(), a.class_boxes()), (64, vec![0, 1]));
         assert_eq!(
             fingerprint(&BenchFile { name: "other".into(), description: "x".into(), ..a.clone() }),
             fp
         );
         let mut plan = a.clone();
         plan.plan.conditions.push(plan_cond("haze", &[1]));
-        assert_ne!(fingerprint(&plan), fp);
         let mut why = plan.clone();
         (why.plan.conditions[0].why, why.plan.rationale) = (Some("murky".into()), Some("a pond".into()));
-        assert_eq!(fingerprint(&why), fingerprint(&plan));
+        assert!(fingerprint(&plan) != fp && fingerprint(&why) == fingerprint(&plan));
         assert_ne!(fingerprint(&BenchFile { seed: 1, ..a.clone() }), fp);
-        let mut truth = a.clone();
-        truth.images[0].boxes[0].x2 = 6.0;
-        assert_ne!(fingerprint(&truth), fp);
-        let mut bytes = a.clone();
-        bytes.images[0].sha256 = "cd".into();
-        assert_ne!(fingerprint(&bytes), fp);
-        assert_eq!(a.class_boxes(), [0, 1]);
-    }
+        let (mut truth, mut bytes) = (a.clone(), a.clone());
+        (truth.images[0].boxes[0].x2, bytes.images[0].sha256) = (6.0, "cd".into());
+        assert!(fingerprint(&truth) != fp && fingerprint(&bytes) != fp);
 
-    #[test]
-    fn ranked_compares_mixed_precision_timestamps_and_load_deduplicates_backup_files() {
-        let mut a = entry("be_earlier", S::Done, Some((50.0, false)));
-        a.created = "2026-11-09T00:00:00Z".into();
-        let mut b = entry("be_later", S::Done, Some((50.0, false)));
-        b.created = "2026-11-09T00:00:00.500Z".into();
-        assert_eq!(ids(&[&b, &a]), ["be_earlier", "be_later"]);
+        // Mixed-precision timestamp tie-break + backup file deduplication on load.
+        let mut t1 = entry("be_earlier", S::Done, Some((50.0, false)));
+        let mut t2 = entry("be_later", S::Done, Some((50.0, false)));
+        (t1.created, t2.created) = ("2026-11-09T00:00:00Z".into(), "2026-11-09T00:00:00.500Z".into());
+        assert_eq!(ids(&[&t2, &t1]), ["be_earlier", "be_later"]);
 
         let dir = folo_test_support::TestDir::new("bench-state-dedup");
         let bdir = dir.join("bn_1");
         std::fs::create_dir_all(bdir.join("entries")).unwrap();
-        write_json(&bdir.join("bench.json"), &file()).unwrap();
-        for (name, st, sc) in
+        write_json(&bdir.join("bench.json"), &a).unwrap();
+        for (name, status, sc) in
             [("be_1.json", S::Done, Some((80.0, false))), ("be_1.bak.json", S::Running, None)]
         {
-            let ef =
-                EntryFile { version: VERSION, entry: entry("be_1", st, sc), result: None, images: vec![] };
+            let ef = EntryFile {
+                version: VERSION,
+                entry: entry("be_1", status, sc),
+                result: None,
+                images: vec![],
+            };
             write_json(&bdir.join("entries").join(name), &ef).unwrap();
         }
         let slot = Slot::load(bdir.clone()).unwrap();

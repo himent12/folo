@@ -534,31 +534,24 @@ mod tests {
     }
 
     #[test]
-    fn complete_partial_and_moved_truth() {
-        let f = file();
-        let c = check(&f, true, &all()).unwrap();
-        let ran: Vec<_> = c.runs.iter().map(|r| (r.0.id(), r.1)).collect();
-        assert!(c.complete && c.clean.len() == 2 && ran == [("haze", 1), ("haze", 3), ("distance", 2)]);
-        assert_eq!((c.runs[0].2.map50, c.runs[2].2.map50), (1.0, 0.0));
-        let clean = check(&f, true, &all()[..2]).unwrap();
-        assert!(!clean.complete && clean.runs.is_empty());
-    }
-
-    #[test]
-    fn parts_in_any_order_come_to_what_one_request_does() {
+    fn filling_parts_dedup_memory_cap_and_validation() {
         let f = file();
         let whole = check(&f, true, &all()).unwrap();
-        let (mut fill, mut recs) = (Filling::new(f, true), all());
+        let ran: Vec<_> = whole.runs.iter().map(|r| (r.0.id(), r.1)).collect();
+        assert!(
+            whole.complete && whole.clean.len() == 2 && ran == [("haze", 1), ("haze", 3), ("distance", 2)]
+        );
+        assert_eq!((whole.runs[0].2.map50, whole.runs[2].2.map50), (1.0, 0.0));
+        let clean = check(&f, true, &all()[..2]).unwrap();
+        assert!(!clean.complete && clean.runs.is_empty());
+
+        let (mut fill, mut recs) = (Filling::new(f.clone(), true), all());
         recs.reverse();
         recs.chunks(2).for_each(|part| fill.add(part.to_vec()).unwrap());
         assert!(fill.passes[1..].iter().all(|v| v.map.is_some() && v.boxes.is_empty()) && fill.received == 8);
         let parts = fill.finish().unwrap();
         assert_eq!((parts.clean, parts.runs, fill.closed), (whole.clean, whole.runs, true));
-    }
 
-    #[test]
-    fn a_part_is_all_or_nothing_and_repeats_are_refused_across_parts() {
-        let f = file();
         let mut fill = Filling::new(f.clone(), true);
         fill.add(vec![p("1")]).unwrap();
         assert!(fill.add(vec![p("2"), p("9")]).unwrap_err().body.message.contains("no image '9'"));
@@ -575,83 +568,82 @@ mod tests {
 
         let mut other = p("1");
         other.boxes[0].x2 = 51.0;
-        let msg = fill.add(vec![other]).unwrap_err().body.message;
-        assert!(msg.contains("was received in an earlier part with other boxes"));
+        assert!(
+            fill.add(vec![other])
+                .unwrap_err()
+                .body
+                .message
+                .contains("was received in an earlier part with other boxes")
+        );
 
         let mut rescored = p("1");
         rescored.boxes[0].score = 0.7;
         assert!(fill.add(vec![rescored.clone()]).is_err());
-        let mut unscored = Filling::new(f, false);
+        let mut unscored = Filling::new(f.clone(), false);
         unscored.add(vec![p("1")]).unwrap();
         unscored.add(vec![rescored]).unwrap();
         assert_eq!(unscored.received, 1);
 
-        let err = fill.finish().err().unwrap().body.message;
-        assert!(err.contains("no prediction for image '2'") && !fill.closed);
+        assert!(
+            fill.finish().err().unwrap().body.message.contains("no prediction for image '2'") && !fill.closed
+        );
         fill.add(vec![p("2")]).unwrap();
         assert!(!fill.finish().unwrap().complete);
-    }
 
-    #[test]
-    fn identical_repeats_in_one_part_count_once_and_what_is_held_is_capped() {
-        let mut fill = Filling::new(file(), true);
-        fill.add(vec![p("1"), p("1")]).unwrap();
-        assert_eq!((fill.received, fill.held), (1, 1));
-        fill.max_held = 4;
-        fill.add(vec![pv("1", "haze", 1), pv("2", "haze", 1)]).unwrap();
-        assert_eq!(fill.held, 1);
-        let e = fill.add(vec![BenchPrediction { boxes: vec![p("2").boxes[0]; 4], ..p("2") }]).unwrap_err();
+        let mut capped = Filling::new(f.clone(), true);
+        capped.add(vec![p("1"), p("1")]).unwrap();
+        assert_eq!((capped.received, capped.held), (1, 1));
+        capped.max_held = 4;
+        capped.add(vec![pv("1", "haze", 1), pv("2", "haze", 1)]).unwrap();
+        assert_eq!(capped.held, 1);
+        let e = capped.add(vec![BenchPrediction { boxes: vec![p("2").boxes[0]; 4], ..p("2") }]).unwrap_err();
         assert!(e.body.message.contains("would make the entry hold 5 boxes in memory, more than its 4"));
-        assert!(e.body.message.contains("pass by pass") && fill.received == 3);
-    }
+        assert!(e.body.message.contains("pass by pass") && capped.received == 3);
 
-    #[test]
-    fn every_wrong_record_is_named() {
-        let (f, base) = (file(), vec![p("1"), p("2")]);
+        let base = vec![p("1"), p("2")];
         let mb = |i: usize, ed: fn(&mut BenchPrediction)| {
             let mut v = base.clone();
             ed(&mut v[i]);
             v
         };
-        let empty = BenchPrediction { boxes: vec![], ..p("1") };
-        let sev_only = BenchPrediction { severity: Some(1), ..p("1") };
-        let cond_only = BenchPrediction { severity: None, ..pv("1", "haze", 1) };
-        let partial_haze =
-            [base.clone(), vec![pv("1", "haze", 1), pv("2", "haze", 1), pv("1", "haze", 3)]].concat();
-        let cases: Vec<(Vec<BenchPrediction>, &str)> = vec![
-            (vec![p("1"), p("9")], "prediction 2 (image '9', unchanged): the benchmark has no image '9'"),
-            (vec![pv("1", "fog", 1)], "'fog' is not a condition of the catalog"),
-            (vec![pv("1", "jpeg", 1)], "the benchmark's plan does not run jpeg at severity 1"),
-            (vec![pv("1", "haze", 2)], "does not run haze at severity 2"),
-            (
-                vec![p("1"), empty],
-                "prediction 2 (image '1', unchanged) repeats prediction 1 with other boxes",
-            ),
-            (vec![sev_only], "a severity needs its condition"),
-            (vec![cond_only], "condition 'haze' needs its severity"),
-            (vec![p("1")], "no prediction for image '2' (unchanged)"),
-            (partial_haze, "condition 'haze' is answered, but not for image '2' at severity 3"),
-            (mb(1, |r| r.boxes[0].class = 2), "prediction 2 (image '2', unchanged), box 1: class 2"),
-            (mb(0, |r| r.boxes[0].score = 1.5), "score 1.5"),
-            (
-                mb(1, |r| r.boxes[0].x2 = 5.0),
-                "prediction 2 (image '2', unchanged), box 1: x2 5 or y2 50 is less than x1 10",
-            ),
-            (mb(0, |r| r.boxes[0].y1 = 60.0), "is less than"),
-            (mb(0, |r| r.boxes[0].x2 = f32::INFINITY), "not a finite number"),
-            (
-                mb(0, |r| r.boxes = vec![r.boxes[0]; MAX_BOXES + 1]),
-                "has 1001 boxes; a record carries at most 1000",
-            ),
-        ];
-        for (preds, want) in cases {
+        let chk_err = |preds: Vec<BenchPrediction>, want: &str| {
             let e = check(&f, true, &preds).err().expect(want);
             assert!(
                 e.body.code == "invalid_body" && e.body.message.contains(want),
                 "{} / {want}",
                 e.body.message
             );
-        }
+        };
+        let partial_haze =
+            [base.clone(), vec![pv("1", "haze", 1), pv("2", "haze", 1), pv("1", "haze", 3)]].concat();
+        chk_err(vec![p("1"), p("9")], "prediction 2 (image '9', unchanged): the benchmark has no image '9'");
+        chk_err(vec![pv("1", "fog", 1)], "'fog' is not a condition of the catalog");
+        chk_err(vec![pv("1", "jpeg", 1)], "the benchmark's plan does not run jpeg at severity 1");
+        chk_err(vec![pv("1", "haze", 2)], "does not run haze at severity 2");
+        chk_err(
+            vec![p("1"), BenchPrediction { boxes: vec![], ..p("1") }],
+            "prediction 2 (image '1', unchanged) repeats prediction 1 with other boxes",
+        );
+        chk_err(vec![BenchPrediction { severity: Some(1), ..p("1") }], "a severity needs its condition");
+        chk_err(
+            vec![BenchPrediction { severity: None, ..pv("1", "haze", 1) }],
+            "condition 'haze' needs its severity",
+        );
+        chk_err(vec![p("1")], "no prediction for image '2' (unchanged)");
+        chk_err(partial_haze, "condition 'haze' is answered, but not for image '2' at severity 3");
+        chk_err(mb(1, |r| r.boxes[0].class = 2), "prediction 2 (image '2', unchanged), box 1: class 2");
+        chk_err(mb(0, |r| r.boxes[0].score = 1.5), "score 1.5");
+        chk_err(
+            mb(1, |r| r.boxes[0].x2 = 5.0),
+            "prediction 2 (image '2', unchanged), box 1: x2 5 or y2 50 is less than x1 10",
+        );
+        chk_err(mb(0, |r| r.boxes[0].y1 = 60.0), "is less than");
+        chk_err(mb(0, |r| r.boxes[0].x2 = f32::INFINITY), "not a finite number");
+        chk_err(
+            mb(0, |r| r.boxes = vec![r.boxes[0]; MAX_BOXES + 1]),
+            "has 1001 boxes; a record carries at most 1000",
+        );
+
         let hint = check(&f, true, &mb(1, |r| r.boxes[0].x2 = 5.0)).err().unwrap().body.hint.unwrap();
         assert!(hint.contains("not x, y, width, height"));
         assert!(check(&f, false, &mb(0, |r| r.boxes[0].score = 1.5)).is_ok());

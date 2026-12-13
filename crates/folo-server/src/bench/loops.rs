@@ -6,7 +6,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
-use axum::http::StatusCode;
 use folo_api::{
     BenchEntryStatus, BenchEvent, BenchGeneration, BenchLabels, BenchLoop, BenchLoopPhase, BenchLoopStatus,
     BenchLoopVerdict, BenchSource, BenchStudent, DatasetFormat, Model, RegisterDataset, RunStatus, Split,
@@ -17,10 +16,11 @@ use rayon::prelude::*;
 use super::model::{self, Engine, Item};
 use super::source::{self, SourceImage};
 use super::state::{LoopState, SERVER_STOPPED_LOOP, Slot, next_created};
-use super::{MAX_SEED, invalid, sha256};
+use super::{MAX_SEED, invalid};
 use crate::error::{Error, Result};
+use crate::label::check_name;
+use crate::label::dataset::{self, sha256_bytes};
 use crate::label::job::unique_file_name;
-use crate::label::{check_name, dataset};
 use crate::store::Store;
 use crate::util::{claim_dir, fnv1a, rfc3339, slug, unique_id, unix_now};
 
@@ -89,10 +89,6 @@ pub fn run(job: LoopJob) {
     });
 }
 
-fn failed(message: impl Into<String>) -> Error {
-    Error::new(StatusCode::INTERNAL_SERVER_ERROR, "internal", message)
-}
-
 pub fn check(store: &dyn Store, slot: &Slot, req: StartBenchLoop) -> Result<Checked> {
     let gens = req.generations.unwrap_or(1);
     if !(1..=MAX_GENERATIONS).contains(&gens) {
@@ -158,7 +154,7 @@ pub fn check(store: &dyn Store, slot: &Slot, req: StartBenchLoop) -> Result<Chec
         .map(|im| {
             let len = std::fs::metadata(&im.path).map(|m| m.len()).unwrap_or(u64::MAX);
             !sizes.contains(&len)
-                || std::fs::read(&im.path).map(|b| !hashes.contains(&sha256(&b))).unwrap_or(true)
+                || std::fs::read(&im.path).map(|b| !hashes.contains(&sha256_bytes(&b))).unwrap_or(true)
         })
         .collect();
     let images: Vec<_> = pool.images.into_iter().zip(keep).filter_map(|(im, k)| k.then_some(im)).collect();
@@ -223,12 +219,9 @@ fn student_config(student: &BenchStudent, teacher: &Model, dataset: &str, name: 
     c.arch = student.arch.as_deref().and_then(folo_api::Arch::parse).unwrap_or(teacher.arch);
     c.epochs = student.epochs.unwrap_or(30);
     c.imgsz = student.imgsz.unwrap_or(teacher.imgsz);
-    if let Some(b) = student.batch {
-        c.batch = b;
-    }
+    c.batch = student.batch.unwrap_or(c.batch);
     c.device = student.device.clone().unwrap_or_else(|| "auto".into());
-    c.weights = student.weights.clone();
-    c.seed = student.seed;
+    (c.weights, c.seed) = (student.weights.clone(), student.seed);
     c
 }
 
@@ -258,7 +251,7 @@ impl LoopJob {
         self.cancel.load(Ordering::Relaxed)
     }
     fn store(&self) -> Result<Arc<dyn Store>> {
-        self.store.upgrade().ok_or_else(|| failed(SERVER_STOPPED_LOOP))
+        self.store.upgrade().ok_or_else(|| Error::internal(SERVER_STOPPED_LOOP))
     }
     fn name(&self) -> &str {
         self.checked.config.name.as_deref().unwrap_or("loop")
@@ -366,14 +359,14 @@ fn graded(job: &LoopJob, g: u32, m: &Model) -> Result<Option<Graded>> {
             .lock()
             .entry(&entry_id)
             .map(|e| e.entry.clone())
-            .map_err(|_| failed(format!("entry '{entry_id}' of the loop was deleted")))?;
+            .map_err(|_| Error::internal(format!("entry '{entry_id}' of the loop was deleted")))?;
         match entry.status {
             BenchEntryStatus::Done => {
                 let res = job
                     .slot
                     .read_entry(&entry_id)?
                     .result
-                    .ok_or_else(|| failed(format!("entry '{entry_id}' has no result")))?;
+                    .ok_or_else(|| Error::internal(format!("entry '{entry_id}' has no result")))?;
                 let gr = Graded {
                     model: m.clone(),
                     map50_95: res.accuracy.map50_95,
@@ -392,12 +385,13 @@ fn graded(job: &LoopJob, g: u32, m: &Model) -> Result<Option<Graded>> {
                     m.id,
                     entry.error.unwrap_or_default()
                 );
-                Err(failed(msg).hint("see the entry; start a new loop once it can run"))
+                Err(Error::internal(msg).hint("see the entry; start a new loop once it can run"))
             }
             BenchEntryStatus::Stopped if stopping || job.cancelled() => Ok(Some(None)),
-            BenchEntryStatus::Stopped => {
-                Err(failed(format!("the benchmark entry of model '{}' ({entry_id}) was stopped", m.id)))
-            }
+            BenchEntryStatus::Stopped => Err(Error::internal(format!(
+                "the benchmark entry of model '{}' ({entry_id}) was stopped",
+                m.id
+            ))),
             _ => Ok(None),
         }
     };
@@ -417,7 +411,7 @@ fn teach(job: &LoopJob, g: u32, teacher: &Graded) -> Result<Option<String>> {
         .model
         .path
         .as_deref()
-        .ok_or_else(|| failed(format!("model '{}' has no file", teacher.model.id)))?;
+        .ok_or_else(|| Error::internal(format!("model '{}' has no file", teacher.model.id)))?;
     let pool = &job.checked.pool;
     let items: Vec<Item> = pool
         .iter()
@@ -468,11 +462,11 @@ fn teach(job: &LoopJob, g: u32, teacher: &Graded) -> Result<Option<String>> {
         .collect();
     let name = format!("{} gen {g}", job.name());
     let dir = claim_dir(&job.datasets, &slug(&name, "loop"))
-        .map_err(|e| failed(format!("creating a folder in {}: {e}", job.datasets.display())))?;
+        .map_err(|e| Error::internal(format!("creating a folder in {}: {e}", job.datasets.display())))?;
     let seed = job.checked.config.student.seed;
     if let Err(e) = dataset::write(&dir, &classes, &written, VAL_FRACTION, seed, PROVENANCE) {
         let _ = std::fs::remove_dir_all(&dir);
-        return Err(failed(format!("writing the dataset {}: {e}", dir.display())));
+        return Err(Error::internal(format!("writing the dataset {}: {e}", dir.display())));
     }
     let reg = RegisterDataset {
         name: Some(name),
@@ -516,7 +510,7 @@ fn train(job: &LoopJob, g: u32, dataset: &str) -> Result<Option<Model>> {
         match run.status {
             RunStatus::Completed => {
                 let mid = run.model_id.ok_or_else(|| {
-                    failed(format!("the training run '{}' finished without weights", run.id))
+                    Error::internal(format!("the training run '{}' finished without weights", run.id))
                 })?;
                 Ok(Some(Some(job.store()?.get_model(&mid)?)))
             }
@@ -524,7 +518,7 @@ fn train(job: &LoopJob, g: u32, dataset: &str) -> Result<Option<Model>> {
             RunStatus::Stopped => {
                 let msg =
                     format!("the training run '{}' of generation {g} was stopped before it finished", run.id);
-                Err(failed(msg).hint("a loop's student must train to the end; start a new loop"))
+                Err(Error::internal(msg).hint("a loop's student must train to the end; start a new loop"))
             }
             _ => {
                 let msg = format!(
@@ -532,7 +526,7 @@ fn train(job: &LoopJob, g: u32, dataset: &str) -> Result<Option<Model>> {
                     run.id,
                     run.error.unwrap_or_default()
                 );
-                Err(failed(msg).hint("GET /api/runs/{id}/logs says why"))
+                Err(Error::internal(msg).hint("GET /api/runs/{id}/logs says why"))
             }
         }
     };
@@ -547,7 +541,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_verdict_is_on_the_first_teachers_interval_bounds_included() {
+    fn verdict_and_label_threshold() {
         for (score, ci, want) in [
             (0.41, [0.30, 0.40], BenchLoopVerdict::Improved),
             (0.40, [0.30, 0.40], BenchLoopVerdict::Held),
@@ -558,12 +552,13 @@ mod tests {
         ] {
             assert_eq!(verdict(score, ci), want);
         }
-    }
-
-    #[test]
-    fn a_loop_labels_from_min_confidence_else_the_teachers_threshold_never_a_guess() {
-        assert_eq!(label_threshold(Some(0.2), Some(0.6), "t").unwrap(), 0.2);
-        assert_eq!(label_threshold(None, Some(0.6), "t").unwrap(), 0.6);
+        assert_eq!(
+            (
+                label_threshold(Some(0.2), Some(0.6), "t").unwrap(),
+                label_threshold(None, Some(0.6), "t").unwrap()
+            ),
+            (0.2, 0.6)
+        );
         let e = label_threshold(None, None, "folo-n pond").unwrap_err();
         assert!(
             e.body.message.starts_with("'folo-n pond' never reaches 90% precision on at least 10 labels")

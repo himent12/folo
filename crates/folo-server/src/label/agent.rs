@@ -334,24 +334,11 @@ impl DoneSignal {
         *self.lock()
     }
     pub(super) fn wait_timeout(&self, wait: Duration) -> bool {
-        let mut done = self.lock();
+        let done = self.lock();
         if *done || wait.is_zero() {
             return *done;
         }
-        let deadline = Instant::now().checked_add(wait);
-        while !*done {
-            done = match deadline {
-                None => self.cv.wait(done).unwrap_or_else(|p| p.into_inner()),
-                Some(end) => {
-                    let rem = end.saturating_duration_since(Instant::now());
-                    if rem.is_zero() {
-                        break;
-                    }
-                    self.cv.wait_timeout(done, rem).unwrap_or_else(|p| p.into_inner()).0
-                }
-            };
-        }
-        *done
+        *self.cv.wait_timeout_while(done, wait, |d| !*d).unwrap_or_else(|p| p.into_inner()).0
     }
 }
 

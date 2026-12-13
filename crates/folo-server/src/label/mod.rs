@@ -23,7 +23,7 @@ mod run;
 mod tree;
 mod validate;
 
-pub(crate) use run::MAX_SOFT_FAILURES;
+pub(crate) use ask::{BatchState, ScratchDir};
 pub use run::{AGENT_IMAGE_SIDE, AgentImage, TRANSIENT_BACKOFF, agent_jpeg, agent_jpeg_of};
 
 use std::path::{Path, PathBuf};
@@ -47,7 +47,7 @@ use crate::store::SseFrame;
 use crate::util::{fnv1a, unique_id, unix_now};
 use job::{Exporting, Job, JobFile};
 use validate::check_classes;
-pub(crate) use validate::{check_model, check_name, check_text};
+pub(crate) use validate::{check_model, check_name, check_text, clip_box};
 
 /// Most images a job holds.
 pub const MAX_IMAGES: usize = 10_000;
@@ -125,11 +125,11 @@ pub struct Labeler {
     backoff: Duration,
 }
 
-fn invalid(message: impl Into<String>) -> Error {
+pub(crate) fn invalid(message: impl Into<String>) -> Error {
     Error::new(StatusCode::BAD_REQUEST, "invalid_body", message)
 }
 
-fn io_error(what: &str, path: &Path, e: std::io::Error) -> Error {
+pub(crate) fn io_error(what: &str, path: &Path, e: std::io::Error) -> Error {
     Error::internal(format!("{what} {}: {e}", path.display()))
 }
 

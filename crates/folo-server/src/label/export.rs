@@ -58,28 +58,7 @@ impl Labeler {
             dataset::write(&path, &classes, &items, req.val_fraction, req.seed, dataset::PROVENANCE)
         {
             let _ = std::fs::remove_dir_all(&path);
-            let changed_hint =
-                "restore the original image, or remove it from the job, add the new image and label it again";
-            return Err(match e {
-                dataset::WriteError::Missing(src) => missing_image_error(1, &src),
-                dataset::WriteError::Unreadable { .. } => Error::new(
-                    StatusCode::UNPROCESSABLE_ENTITY,
-                    "image_decode_failed",
-                    format!("labeled image {e}"),
-                )
-                .hint("restore the original image file, or remove the corrupt image from the job"),
-                dataset::WriteError::DimensionsChanged { .. } => {
-                    Error::new(StatusCode::BAD_REQUEST, "invalid_dataset", format!("labeled image {e}"))
-                        .hint(changed_hint)
-                }
-                dataset::WriteError::ContentChanged { .. } => Error::new(
-                    StatusCode::BAD_REQUEST,
-                    "invalid_dataset",
-                    format!("labeled image {e} to the job"),
-                )
-                .hint(changed_hint),
-                dataset::WriteError::Io(e) => io_error("writing the dataset", &path, e),
-            });
+            return Err(e.into_api_error(true, "writing the dataset", &path));
         }
         Ok(WrittenDataset { name, path, export })
     }
@@ -125,7 +104,7 @@ impl Labeler {
     }
 }
 
-fn missing_image_error(count: usize, first: &std::path::Path) -> Error {
+pub(super) fn missing_image_error(count: usize, first: &std::path::Path) -> Error {
     let what = if count == 1 { "1 labeled image is".into() } else { format!("{count} labeled images are") };
     Error::new(
         StatusCode::NOT_FOUND,
