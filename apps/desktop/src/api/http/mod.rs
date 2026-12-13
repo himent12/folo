@@ -1,6 +1,7 @@
 //! [`Backend`] over HTTP + SSE against `folo serve` (docs/API.md), and a local server launcher.
 
 mod refused;
+mod rl;
 mod server;
 mod world;
 
@@ -567,6 +568,23 @@ impl Backend for HttpBackend {
         fn world_rollout_session(&self, id: &str, req: &WorldRolloutRequest) -> WorldRolloutResponse => call(world_rollout_session_impl, id, req);
         fn world_session_frame(&self, id: &str, key: &str) -> ImageData => call(world_session_frame_impl, id, key);
         fn world_delete_session(&self, id: &str) -> () => call(world_delete_session_impl, id);
+
+        fn rl_agents(&self) -> Vec<LabelAgent> => call(rl_agents_impl);
+        fn rl_base_models(&self) -> Vec<RlBaseModel> => call(rl_base_models_impl);
+        fn register_rl_base_model(&self, req: &RegisterRlBaseModel) -> RlBaseModel => call(register_rl_base_model_impl, req);
+        fn rl_envs(&self) -> Vec<RlEnv> => call(rl_envs_impl);
+        fn generate_rl_envs(&self, req: &GenerateRlEnvsRequest) -> GenerateRlEnvsResponse => call(generate_rl_envs_impl, req);
+        fn delete_rl_env(&self, id: &str) -> () => call(delete_rl_env_impl, id);
+        fn rl_env_preview(&self, id: &str, seed: u64) -> Vec<u8> => call(rl_env_preview_impl, id, seed);
+        fn rl_runs(&self) -> Vec<RlRun> => call(rl_runs_impl);
+        fn create_rl_run(&self, cfg: &RlRunConfig) -> RlRun => call(create_rl_run_impl, cfg);
+        fn rl_run(&self, id: &str) -> RlRun => call(rl_run_impl, id);
+        fn stop_rl_run(&self, id: &str) -> RlRun => call(stop_rl_run_impl, id);
+        fn delete_rl_run(&self, id: &str) -> () => call(delete_rl_run_impl, id);
+        fn rl_run_metrics(&self, id: &str) -> RlRunMetrics => call(rl_run_metrics_impl, id);
+        fn rl_run_events(&self, id: &str) -> RlSubscription => call(rl_run_events_impl, id);
+        fn rl_policies(&self) -> Vec<RlPolicy> => call(rl_policies_impl);
+        fn delete_rl_policy(&self, id: &str) -> () => call(delete_rl_policy_impl, id);
     }
 
     fn val_thresholds(

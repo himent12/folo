@@ -69,7 +69,7 @@ CLI's exit code; a test keeps the sources in line with it). Messages that wrap a
 | 422 | `invalid_body`, `image_decode_failed`, `invalid_weights`, `invalid_upload`, `cloud_auth_failed` | well-formed JSON with wrong types / missing required fields; an upload that is not an image; a `.folo` file that cannot be read; an uploaded archive that is not a readable tar or holds something unsafe; credentials a cloud provider rejects |
 | 500 | `internal`, `io_error`, `data_error` | a bug or unexpected failure (`internal`), a file read/write failure (`io_error`), a dataset read failure while validating (`data_error`). A run that fails while it trains records the code in `Run.error_code` (`training_failed`, `data_error`, ...); that does not set the HTTP status of the request that created or resumed the run |
 | 501 | `not_implemented`, `not_supported` | the feature exists in the API but not yet in the engine (streaming inference; in mock mode, resuming runs); `not_supported`: valid, but this machine cannot run it (`POST /api/runs` with `"amp": true` where `capabilities.amp.available` is false: refused before anything is queued, with the same reason and a hint) |
-| 502 | `cloud_unavailable`, `server_unreachable`, `bad_gateway`, `agent_failed` | a cloud provider's API does not answer or fails; a worker (another FOLO server) does not answer, or answers with something that is not this API; a coding agent's call fails or its answer is not usable (designing a benchmark plan). As `Run.error_code` of a cloud run also `cloud_boot_failed`, `cloud_sync_failed` and `cloud_instance_lost` (docs/CLOUD.md) |
+| 502 | `cloud_unavailable`, `server_unreachable`, `bad_gateway`, `agent_failed` | a cloud provider's API does not answer or fails; a worker (another FOLO server) does not answer, or answers with something that is not this API; a coding agent's call fails or its answer is not usable (designing a benchmark plan or generating RL environments). As `Run.error_code` of a cloud run also `cloud_boot_failed`, `cloud_sync_failed` and `cloud_instance_lost` (docs/CLOUD.md) |
 | 503 | `shutting_down` | the server is shutting down (new or resumed runs refused). As `Run.error_code` of a `stopped` run also `interrupted` (the server stopped or restarted while the run trained or waited) |
 | 507 | `gpu_out_of_memory` | the GPU ran out of memory, or one tensor is larger than the GPU allows a buffer to be (inference; a training run fails with this message in `Run.error`); the hint says to lower `batch` or `imgsz` or use a smaller `arch` |
 
@@ -97,7 +97,7 @@ CLI's exit code; a test keeps the sources in line with it). Messages that wrap a
   (`path` on `GET /api/label/jobs/{id}/images`; older servers ignore it), `uploads` (`/api/uploads`),
   `run_cursors` (`after_step` / `after_epoch` on `/metrics`, `after` and `total` on `/logs`, `Range` on `/weights`),
   `run_checkpoint` (`checkpoint` on `POST /api/runs`; these three are what a cloud worker needs, docs/CLOUD.md),
-  `cloud` (`/api/cloud`, `TrainConfig.compute`, `Run.cloud` and `cloud` events), `colab_swarm` (paid Colab detector groups via `compute.swarm_size`), `vision_bench` (the `/api/bench` endpoints, Vision benchmarks below), `bench_upload_safe` (client-chosen `?entry_id=` on `POST /api/bench/benchmarks/{id}/entries` and atomic conditional `?only_if_open=true[&delete=true]` on `POST .../stop`), `bench_generated_source` (`source: { "kind": "generated", ... }` on `POST /api/bench/benchmarks`), `train_auto_batch` (`batch: "auto"`, `auto_batch`, and `auto_batch_target` on `POST /api/runs`), `predict_options` (optional `tile` / `tta` fields on `POST /api/predict`), `val_diagnostics` (optional `diagnostics` / `worst` / `diag_*` fields on `POST /api/val`), `export_dynamic_axes` (optional independent `dynamic_batch` / `dynamic_hw` fields on `POST /api/models/{id}/export`), `folo2_arch` (`folo2-n..folo2-x` architectures on `POST /api/runs` and `POST /api/runs/estimate`), `threshold_calibration` (calibrated `thresholds` on `POST /api/val` and optional `per_class_conf` / `conf_inclusive` fields on `POST /api/predict`), `train_schedule_overrides` (optional `cos_lr`, `patience`, `lrf`, and `warmup_epochs` fields on `POST /api/runs`), `world_models` (World models below), `world_rl` (Omni RL Lab), and `world_wasm` (Studio includes the in-browser world model runtime). `folo mcp --server` refuses the
+  `cloud` (`/api/cloud`, `TrainConfig.compute`, `Run.cloud` and `cloud` events), `colab_swarm` (paid Colab detector groups via `compute.swarm_size`), `vision_bench` (the `/api/bench` endpoints, Vision benchmarks below), `bench_upload_safe` (client-chosen `?entry_id=` on `POST /api/bench/benchmarks/{id}/entries` and atomic conditional `?only_if_open=true[&delete=true]` on `POST .../stop`), `bench_generated_source` (`source: { "kind": "generated", ... }` on `POST /api/bench/benchmarks`), `train_auto_batch` (`batch: "auto"`, `auto_batch`, and `auto_batch_target` on `POST /api/runs`), `predict_options` (optional `tile` / `tta` fields on `POST /api/predict`), `val_diagnostics` (optional `diagnostics` / `worst` / `diag_*` fields on `POST /api/val`), `export_dynamic_axes` (optional independent `dynamic_batch` / `dynamic_hw` fields on `POST /api/models/{id}/export`), `folo2_arch` (`folo2-n..folo2-x` architectures on `POST /api/runs` and `POST /api/runs/estimate`), `threshold_calibration` (calibrated `thresholds` on `POST /api/val` and optional `per_class_conf` / `conf_inclusive` fields on `POST /api/predict`), `train_schedule_overrides` (optional `cos_lr`, `patience`, `lrf`, and `warmup_epochs` fields on `POST /api/runs`), `world_models` (the `/api/world` endpoints, World models below), `world_rl` (Omni RL Lab), `world_wasm` (Studio includes the in-browser world model runtime), and `rl` (`FEATURE_RL`, the `/api/rl` endpoints, Reinforcement learning & agent-generated environments below). `folo mcp --server` refuses the
   export switches without `export_onnx_switches` (and split dynamic axes without `export_dynamic_axes`, validation diagnostics without `val_diagnostics`, `tile`/`tta` without `predict_options`, calibrated thresholds without `threshold_calibration`, auto-batch training without `train_auto_batch`, `folo2-*` architectures without `folo2_arch`, and generated benchmarks without `bench_generated_source`).) In real mode `gpus` comes from folo-gpu
   (wgpu): every physical adapter once, through its preferred backend (software adapters are left out), best first,
   so ordinal 0 is the adapter `gpu:0` and `device: auto` use. `memory_bytes` is the adapter's largest device-local
@@ -1589,6 +1589,120 @@ returns `404 world_rl_not_found`.
 - `GET /api/world/sessions/{id}/frames/{index}` → PNG bytes of frame `index` (`WorldStepFrame.url`).
 - `DELETE /api/world/sessions/{id}` → `204`.
 
+## Reinforcement learning & agent-generated environments (`/api/rl`)
+Multi-environment reinforcement learning and agent-authored procedural RL environments live under `/api/rl`.
+Servers implementing these endpoints advertise `"rl"` (`folo_api::FEATURE_RL`) in `GET /api/health` and
+`GET /api/system`'s `features`. The Rust wire types live in `folo_api::rl` (`crates/folo-api/src/rl.rs`).
+
+**Coding agents**
+- `GET /api/rl/agents` → `LabelAgentList` (`{ "agents": [LabelAgent] }`): coding agent CLIs available to synthesize
+  procedural RL environments (`claude`, `codex`, `antigravity`), reusing the same installation probe, version, model
+  list, default model/effort, and Fast-tier metadata as `GET /api/label/agents`.
+
+**Base models**
+- `GET /api/rl/base-models` → `RlBaseModelList` (`{ "models": [RlBaseModel] }`, newest first): unified catalog across
+  every FOLO model family that can seed an RL run, with composite ids scoped by `RlBaseModelKind` (`"detect"`,
+  `"world"`, `"omni"`, or `"omni-rl"`):
+  - `detect:<id>` — Vision detectors from `/api/models` (`ready_for_direct_rl: false`; perception weights transfer into
+    `FoloOmniModel` followed by dynamics adaptation).
+  - `world:<id>` — Action-conditioned world models from `/api/world/models`, skipping `world-vae` spatial codecs
+    (`ready_for_direct_rl: false`; dynamics weights transfer into `FoloOmniModel` followed by adaptation).
+  - `omni:<id>` — Unified Vision-World (`FoloOmniModel` / `LatentOmniModel`) checkpoints registered from disk
+    (`ready_for_direct_rl: true` for pixel models or latent models paired with `vae_path`).
+  - `omni-rl:<id>` — Saved RL policies (`folo.task = "omni-rl"`) from `/api/rl/policies` or registered from disk
+    (`ready_for_direct_rl: true`).
+  `RlBaseModel` fields: `id`, `source_id`, `kind`, `name`, `arch`, `classes`, `resolution: [width, height]`,
+  `action_space?` (`WorldActionSpace`), `predict_reward_done`, `size_bytes`, `created`, `path?`,
+  `ready_for_direct_rl`.
+- `POST /api/rl/base-models` body `RegisterRlBaseModel` (`{ "name"?, "path", "vae_path"? }`) → `201 RlBaseModel`.
+  Inspects a server-local `.folo` weights file (`detect`, `world`, `omni`, or `omni-rl`) and persists it in
+  `<data dir>/rl/base_models.json` (updating metadata in place when the same `(kind, path)` is already registered).
+  `name` defaults to the file stem; `vae_path` is only valid for latent-space `omni` base models (passing `vae_path`
+  for non-`omni` or non-latent models — including latent `world` checkpoints — is rejected with `400 invalid_config`).
+  Unreadable or unsupported `.folo` files answer `422 invalid_weights`.
+
+**Environments**
+- `GET /api/rl/envs[?source=builtin|agent|custom&base_model_id=<id>&difficulty=easy|medium|hard|adversarial]` →
+  `RlEnvList` (`{ "envs": [RlEnv] }`): persisted agent-generated and custom procedural environments (newest first),
+  followed by all 10 built-in simulation environments (`builtin:arena`, `builtin:breakout`, `builtin:drive`,
+  `builtin:pong`, `builtin:snake`, `builtin:shooter`, `builtin:pacman`, `builtin:fps3d`, `builtin:flight3d`,
+  `builtin:racer3d`). Optional query parameters filter by `source` (`builtin`, `agent`, or `custom`),
+  `base_model_id` (exact base model id), and `difficulty` (`easy`, `medium`, `hard`, or `adversarial`).
+  `RlEnv` fields: `id` (`rlenv_…` or `builtin:<name>`), `name`, `description`, `source` (`RlEnvSource`:
+  `"builtin" | "agent" | "custom"`), `difficulty` (`RlEnvDifficulty`: `"easy" | "medium" | "hard" | "adversarial"`,
+  default `"medium"`), `base_model_id?`, `base_model_kind?`, `rationale?`, `goal?`, `generated_by?` (`RlEnvGenerator`:
+  `{ "agent", "model"?, "effort"? }`), `resolution: [width, height]`, `fps`, `max_steps`, `action_space`
+  (`WorldActionSpace`), `classes`, `objectives: [OmniPlanObjective]`, `spec?` (declarative `ProceduralEnvSpec` JSON
+  for `agent` and `custom` environments), `preview_url`, `created`.
+- `POST /api/rl/envs` body `CreateRlEnvRequest` (`{ "name"?, "difficulty"?: "medium", "base_model_id"?, "rationale"?,
+  "objectives"?: [], "spec": ProceduralEnvSpec }`) → `201 RlEnv`. Validates `spec` via `ProceduralEnv::new`, runs an
+  8-step deterministic `smoke_test` (finite rewards/scores, exact frame dimensions, valid normalized boxes), derives
+  default `OmniPlanObjective`s when `objectives` is empty, and saves `<data dir>/rl/envs/<id>.json`. Invalid specs or
+  failed smoke tests answer `400 invalid_body`.
+- `POST /api/rl/envs/generate` body `GenerateRlEnvsRequest` (`{ "agent": "claude|codex|antigravity", "model"?,
+  "effort"?, "fast"?, "base_model_id", "goal"?: "", "count"?: 4, "difficulty_spread"?, "resolution"?: [w, h],
+  "action_space"?: WorldActionSpace }`) → `201 GenerateRlEnvsResponse` (`{ "envs": [RlEnv], "rationale"?,
+  "usage": LabelUsage }`). Invokes the chosen coding agent CLI (attaching up to 4 sample domain JPEGs from the base
+  model's dataset when available and enforcing a structured JSON schema) to synthesize `count` (`1..=12`, default `4`)
+  diverse procedural environments matched to `base_model_id`; every candidate is normalized, validated, smoke-tested,
+  and persisted. Errors: `404 model_not_found` (unknown `base_model_id`), `400 invalid_body` (`count` outside `1..=12`,
+  `goal` over 2000 characters, `resolution` outside `32..=512`), `501 not_supported` (agent CLI not installed),
+  `502 agent_failed` (agent call failed or produced no valid environments).
+- `GET /api/rl/envs/{id}` → `RlEnv`; `404 world_env_not_found`.
+- `GET /api/rl/envs/{id}/preview?seed=0&step=0` → deterministic PNG preview frame (`image/png`, strong `ETag` with
+  RFC 9110 `If-None-Match` / `If-Match`); `step` is clamped to `0..=64`. `404 world_env_not_found`.
+- `DELETE /api/rl/envs/{id}` → `204`. Built-in environments (`builtin:*`) cannot be deleted (`400 invalid_body`);
+  unknown ids answer `404 world_env_not_found`.
+
+**RL training runs**
+- `GET /api/rl/runs` → `RlRunList` (`{ "runs": [RlRun] }`, newest first).
+- `POST /api/rl/runs` body `RlRunConfig` (`{ "name"?, "base_model_id", "env_ids": [...], "preset"?: "fast|balanced|sota",
+  "iterations"?: 20, "episodes_per_env"?: 4, "dyna_rounds"?: 2, "horizon"?: 6, "batch_size"?: 8, "adapt_epochs"?: 1,
+  "device"?: "auto", "amp"?: false, "ranked"?: false, "seed"?: 42, "objectives"?: [OmniPlanObjective] }`) →
+  `201 RlRun`.
+  Validates bounds (`env_ids` non-empty, unique, at most 12 environments per run; `iterations` `1..=10000`,
+  `episodes_per_env` `1..=500`, `dyna_rounds` `1..=100`, `horizon` `1..=64`, `batch_size` `1..=512`,
+  `adapt_epochs` `0..=100`, `device` in `auto | cpu | gpu:<n>`), enforces a 256 MiB aggregate RGB replay frame-byte
+  budget across all selected environments (`400 invalid_config` if exceeded), checks AMP support when `amp: true`
+  (`501 not_supported`), requires full `ActionSpace` equality (exact ordered discrete action names, or exact continuous
+  dimension, axis names, and lower/upper bounds) across all selected environments and any base model declaring an
+  `action_space` (`world`, `omni`, `omni-rl`), rejects latent-space `world` checkpoints (`400 invalid_config`), and
+  enqueues the run on a FIFO worker thread (`folo-rl-runs`).
+  Lifecycle status (`RlRunStatus`): `"queued"`, `"running"`, `"done"`, `"failed"`, `"stopped"`.
+  Pipeline phases (`RlRunPhase`): `"queued"` → `"preparing_base"` (direct load for `omni`, weight transfer into
+  `FoloOmniModel` for `detect` / `world` reporting `RlTransferSummary`, or policy resume for `omni-rl`) →
+  `"collecting_episodes"` → `"adapting_dynamics"` (for `detect` / `world` when `adapt_epochs > 0`) → `"training_rl"`
+  (`OmniRlTrainer` imagination updates + interleaved online Dyna collection) → `"evaluating"` (greedy per-env
+  evaluation producing `env_scores: [RlEnvScore]`) → `"done"` (saves `policy.folo` and registers an `RlPolicy`), or
+  `"failed"` / `"stopped"`.
+- `GET /api/rl/runs/{id}` → `RlRun`; `404 run_not_found`.
+- `POST /api/rl/runs/{id}/stop` → `RlRun`. Requests cooperative stop on a queued or running RL run;
+  `409 run_not_active` once terminal, `404 run_not_found` if unknown.
+- `DELETE /api/rl/runs/{id}` → `204`; `409 run_active` while queued or running, `404 run_not_found` if unknown.
+- `GET /api/rl/runs/{id}/metrics` → `RlRunMetrics` (`{ "run_id", "iterations": [RlRunIteration],
+  "env_scores": [RlEnvScore] }`), where each `RlRunIteration` carries `iteration`, `total_iterations`, `actor_loss`,
+  `critic_loss`, `entropy`, `mean_return`, and `elapsed_s`, and each `RlEnvScore` carries `env_id`, `env_name`,
+  `mean_return`, and `episodes`.
+- `GET /api/rl/runs/{id}/events` (SSE): sends an initial `status` frame, then streams `RlEvent` frames with `event:` in:
+  - `status` (`StatusEvent`)
+  - `phase` (`RlPhaseEvent`: `{ "phase", "detail"?, "transfer"?: RlTransferSummary }`)
+  - `iteration` (`RlRunIteration`)
+  - `env_eval` (`RlEnvEvalEvent`: `{ "iteration", "scores": [RlEnvScore] }`)
+  - `done` (`RlRunDone`: `{ "mean_return", "best_return", "policy_id"? }`)
+  - `failed` (`RunFailed`: `{ "error" }`)
+  - `stopped` (`{}`)
+  Includes atomic lag resynchronization (re-emitting `status` at the live tail). Clients ignore unknown event names.
+
+**Trained policies**
+- `GET /api/rl/policies` → `RlPolicyList` (`{ "policies": [RlPolicy] }`, newest first). `RlPolicy` fields: `id`
+  (`rlpol_…`), `name`, `run_id?`, `base_model_id`, `base_model_kind`, `base_model_name`, `env_ids`, `action_space`
+  (`WorldActionSpace`), `mean_return?`, `size_bytes`, `created`.
+- `GET /api/rl/policies/{id}` → `RlPolicy`; `404 model_not_found`.
+- `GET /api/rl/policies/{id}/weights` → raw `.folo` (`folo.task = "omni-rl"`) weights (`application/octet-stream` with
+  `ETag`, `Last-Modified`, `Content-Disposition`, and `Range` support); `404 model_not_found`.
+- `DELETE /api/rl/policies/{id}` → `204` (removes catalog entry, `.folo` weights file, and any unreferenced owned
+  `.omni.folo` backbone); `409 run_active` while pinned by a queued or running continuation run; `404 model_not_found`.
+
 ## Uploads
 Sending a dataset, world dataset, or weights file to a server that cannot read the sender's disk (feature `uploads`): a cloud
 worker, a server on another machine. An upload is a byte stream cut into parts, so every request is small,
@@ -1776,6 +1890,10 @@ mostly shown) for the others.
   has there and its cursors) and `cloud.lock`, which the process that follows the run holds locked (the file
   stays). `cloud/.lock` is held across every change of `connections.json` and of a ledger record, so a server and
   `folo cloud` on one data dir never lose each other's changes.
+- `rl/`: reinforcement learning state: `base_models.json` (manually registered base models), `envs/<id>.json`
+  (persisted custom and agent-generated procedural environments), `runs/<id>/` (`run.json`, `metrics.json`, optional
+  `omni_adapted.folo`, and `policy.folo`; runs left active by a prior process recover as `failed` on restart), and
+  `policies.json` + `policies/<id>.folo` (saved `omni-rl` policies).
 - `uploads/<id>/`: the files of upload sessions in progress (a dataset is unpacked here and moved to
   `datasets/<name>/` when it completes, so a crash never leaves half a dataset there), removed when a session
   completes, is deleted or expires (swept by a condvar-gated background thread with zero idle wakeups), and on start.
@@ -1849,6 +1967,10 @@ start, except live-run timestamps):
   per-class metrics from the model's metrics (deterministic per model, dataset and split).
 - Agent labeling (`/api/label/…`) answers `501 not_implemented` and `agent_labeling` is not in `features`: the
   mock never starts an agent CLI. Studio's own in-browser mock simulates a job for UI work.
+- Reinforcement learning (`/api/rl/…`, feature `rl`): `MockRl` seeds representative `omni`, `world`, and `detect` base
+  models (merged with mock models/world models), returns mock coding agents (`claude`, `codex`, `antigravity`),
+  synthesizes deterministic validated `ProceduralEnvSpec` environments with real PNG previews, and simulates live RL
+  runs emitting `RlEvent` SSE frames and downloadable mock policies.
 - Cloud: the real providers are listed; one RunPod connection exists (`cc_4d2a`, `you@example.com`, balance 42.17)
   with a fixed list of offers (one of them with `availability: none`). `POST /api/cloud/connections` accepts any
   values except a secret containing `bad` (`422 cloud_auth_failed`). A run created with `compute` is simulated

@@ -77,6 +77,7 @@ pub enum Route {
     LabelJobs,
     LabelJob(String),
     World,
+    Rl,
     Settings,
 }
 
@@ -90,6 +91,7 @@ pub enum Section {
     Playground,
     Labeling,
     World,
+    Rl,
     Settings,
 }
 
@@ -104,6 +106,7 @@ impl Section {
             Section::Playground => "nav-Playground",
             Section::Labeling => "nav-Labeling",
             Section::World => "nav-World",
+            Section::Rl => "nav-Rl",
             Section::Settings => "nav-Settings",
         }
     }
@@ -138,9 +141,36 @@ impl Route {
             ("labeling" | "label", None) => Route::LabelJobs,
             ("label", Some(id)) if ok(id) => Route::LabelJob(id.to_string()),
             ("world", None) => Route::World,
+            ("rl" | "/rl", None) => Route::Rl,
             ("settings", None) => Route::Settings,
             _ => return None,
         })
+    }
+
+    /// Canonical URL path for this route.
+    #[allow(dead_code)]
+    pub fn path(&self) -> String {
+        match self {
+            Route::Overview => "/".into(),
+            Route::Datasets => "/datasets".into(),
+            Route::Dataset(id) => format!("/datasets/{id}"),
+            Route::Runs => "/runs".into(),
+            Route::Run(id) => format!("/runs/{id}"),
+            Route::RunCompare => "/runs/compare".into(),
+            Route::Models => "/models".into(),
+            Route::Model(id) => format!("/models/{id}"),
+            Route::ModelCompare => "/models/compare".into(),
+            Route::Benches => "/benchmarks".into(),
+            Route::Bench(id) => format!("/benchmarks/{id}"),
+            Route::BenchEntry(b, e) => format!("/benchmarks/{b}/entries/{e}"),
+            Route::BenchCompare(b) => format!("/benchmarks/{b}/compare"),
+            Route::Playground => "/playground".into(),
+            Route::LabelJobs => "/labeling".into(),
+            Route::LabelJob(id) => format!("/labeling/{id}"),
+            Route::World => "/world".into(),
+            Route::Rl => "/rl".into(),
+            Route::Settings => "/settings".into(),
+        }
     }
 
     pub fn section(&self) -> Section {
@@ -155,6 +185,7 @@ impl Route {
             Route::Playground => Section::Playground,
             Route::LabelJobs | Route::LabelJob(_) => Section::Labeling,
             Route::World => Section::World,
+            Route::Rl => Section::Rl,
             Route::Settings => Section::Settings,
         }
     }
@@ -449,6 +480,7 @@ impl FoloApp {
             &self.bench_search,
             &self.label_search,
             &self.log_search,
+            &self.rl_goal_input,
         ]
         .into_iter()
         .any(check)

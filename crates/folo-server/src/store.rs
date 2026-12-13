@@ -429,6 +429,10 @@ impl SseFrame {
     pub fn world(ev: &folo_api::WorldEvent) -> Self {
         Self::new(ev.name(), ev.data_json())
     }
+    /// Encodes a [`folo_api::RlEvent`] for SSE broadcast.
+    pub fn rl(ev: &folo_api::RlEvent) -> Self {
+        Self::new(ev.name(), ev.data_json())
+    }
     pub(crate) fn to_sse(&self) -> axum::response::sse::Event {
         axum::response::sse::Event::default().event(self.event).data(self.data.as_ref())
     }
@@ -805,6 +809,10 @@ pub trait Store: Send + Sync + 'static {
     /// World-models service behind `/api/world`.
     fn worlds(&self) -> Result<&dyn crate::world::WorldStore> {
         Err(Error::not_implemented("this store does not implement world models"))
+    }
+    /// Reinforcement-learning and agent-generated environments service behind `/api/rl`.
+    fn rl(&self) -> Result<&dyn crate::rl::RlStore> {
+        Err(Error::not_implemented("reinforcement learning"))
     }
     /// Validates a run config without checking its dataset.
     fn check_run(&self, _config: &TrainConfig) -> Result<()> {

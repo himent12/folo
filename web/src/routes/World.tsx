@@ -6,7 +6,7 @@ import { ApiError } from '$lib/api/client';
 import { hub } from '$lib/api/index';
 import { hasFeature } from '$lib/api/queue';
 import { Resource } from '$lib/api/resource';
-import { FEATURE_WORLD_MODELS, type WorldCheckpointKind, type WorldDataset, type WorldEnvInfo, type WorldModel, type WorldRun } from '$lib/api/types';
+import { FEATURE_WORLD_MODELS, RL_FEATURE, type WorldCheckpointKind, type WorldDataset, type WorldEnvInfo, type WorldModel, type WorldRun } from '$lib/api/types';
 import { num } from '$lib/format';
 import { href, router } from '$lib/router';
 import Page from '$lib/shell/Page';
@@ -167,6 +167,7 @@ export default function World() {
                 onRefresh={() => { runs.refresh(); models.refresh(); }} onOpenPlayground={(target) => selectTab('playground', target)} />
             ) : (
               <ModelsTab setupAction={setupAction} models={models.data ?? []} loading={!models.data && !models.error} error={models.error}
+                rlEnabled={!hub.lacks(RL_FEATURE) && hasFeature(system.data, RL_FEATURE)}
                 onRefresh={() => models.refresh()} onOpenPlayground={(id) => selectTab('playground', { kind: 'model', modelId: id })} />
             )}
           </div>

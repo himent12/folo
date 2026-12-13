@@ -164,7 +164,7 @@ fn describe_arg(cmd: &Command, cmd_path: &str, arg: &Arg) -> Value {
     })
 }
 
-fn describe_command(cmd: &Command, path: &[&str]) -> Value {
+fn describe_command(cmd: &Command, path: &[&str], root_globals: &BTreeSet<&str>) -> Value {
     let mut path = path.to_vec();
     path.push(cmd.get_name());
     let cmd_path = path.join(" ");
@@ -176,11 +176,14 @@ fn describe_command(cmd: &Command, path: &[&str]) -> Value {
         .collect();
     let args: Vec<Value> = cmd
         .get_arguments()
-        .filter(|a| !a.is_global_set() && !a.is_hide_set())
+        .filter(|a| !a.is_hide_set() && !root_globals.contains(a.get_id().as_str()))
         .map(|a| describe_arg(cmd, &cmd_path, a))
         .collect();
-    let subs: Vec<Value> =
-        cmd.get_subcommands().filter(|c| !c.is_hide_set()).map(|c| describe_command(c, &path)).collect();
+    let subs: Vec<Value> = cmd
+        .get_subcommands()
+        .filter(|c| !c.is_hide_set())
+        .map(|c| describe_command(c, &path, root_globals))
+        .collect();
     json!({
         "name": cmd.get_name(),
         "aliases": aliases,
@@ -201,6 +204,8 @@ pub fn describe(root: &Command, path: &[String], mcp_tools: bool) -> Result<Valu
         }
         return Ok(all);
     }
+    let root_globals: BTreeSet<&str> =
+        root.get_arguments().filter(|a| a.is_global_set()).map(|a| a.get_id().as_str()).collect();
     let mut cmd = root;
     let mut names = vec![root.get_name()];
     for name in path {
@@ -222,7 +227,7 @@ pub fn describe(root: &Command, path: &[String], mcp_tools: bool) -> Result<Valu
         names.push(cmd.get_name());
     }
     names.pop();
-    Ok(describe_command(cmd, &names))
+    Ok(describe_command(cmd, &names, &root_globals))
 }
 
 fn architectures() -> Vec<Value> {
@@ -248,6 +253,8 @@ fn architectures() -> Vec<Value> {
 }
 
 fn describe_all(root: &Command) -> Value {
+    let root_globals: BTreeSet<&str> =
+        root.get_arguments().filter(|a| a.is_global_set()).map(|a| a.get_id().as_str()).collect();
     let globals: Vec<Value> = root
         .get_arguments()
         .filter(|a| a.is_global_set())
@@ -256,7 +263,7 @@ fn describe_all(root: &Command) -> Value {
     let commands: Vec<Value> = root
         .get_subcommands()
         .filter(|c| !c.is_hide_set())
-        .map(|c| describe_command(c, &[root.get_name()]))
+        .map(|c| describe_command(c, &[root.get_name()], &root_globals))
         .collect();
     let mut out = json!({
         "name": root.get_name(),

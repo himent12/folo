@@ -111,6 +111,7 @@ impl FoloApp {
             self.play_target = None;
         }
         self.clear_world(cx);
+        self.clear_rl(cx);
         self.store.api = api;
         self.store.clear_arch_caches();
         self.store.sync_known_archs();
@@ -157,6 +158,7 @@ impl FoloApp {
             self.log_search.clone(),
             self.play_thresh_json.clone(),
             self.play_thresh_filter.clone(),
+            self.rl_goal_input.clone(),
         ] {
             set_input(&input, "", cx);
         }
@@ -289,6 +291,7 @@ impl FoloApp {
         reset_if_unreachable(&mut l.jobs);
         reset_if_unreachable(&mut l.agents);
         self.forget_unreachable_world(cx);
+        self.forget_unreachable_rl();
         if refresh_cloud && self.cloud_on() {
             self.refresh_instances(cx);
         }

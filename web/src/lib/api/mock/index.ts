@@ -1,18 +1,19 @@
 // In-browser mock of the Studio API (`?mock=1`): training runs, agent labeling, vision benchmarks, and inference.
 // Extends `./server` (scenarios, throughput, shared state, system, datasets, models, cloud compute).
 
-import { ApiError, type Api, type BenchEventHandlers, type LabelEventHandlers, type RunEventHandlers, type WeightsFormat, type WorldEventHandlers } from '../client';
+import { ApiError, type Api, type BenchEventHandlers, type LabelEventHandlers, type RlEventHandlers, type RunEventHandlers, type WeightsFormat, type WorldEventHandlers } from '../client';
 import type {
   Bench, BenchCatalog, BenchDesign, BenchEntry, BenchEntryImagePage, BenchEntryImagesQuery, BenchImageOptions,
   BenchImagePage, BenchImagesQuery, BenchLoop, BenchPrediction, BenchResult, Box, CliCommand, CloudConnection,
-  CloudOffer, CreateBench, CreateLabelJob, CreateRunOptions, CreateWorldRun, CreateWorldSession, Dataset, DesignBench,
-  LabelAgent, LabelDatasetRequest, LabelImage, LabelImagePage, LabelImagesAdded, LabelImagesQuery, LabelJob, LogLine,
-  PredictBox, PredictInput, PredictOptions, Prediction, QueueRequest, RegisterWorldDataset, Run, RunCloud, RunEstimate,
-  RunLogs, RunMetrics, RunSamples, Sample, StartBenchEntry, StartBenchLoop, StartLabeling, SyntheticWorldDataset,
-  TrainConfig, UpdateBench, UpdateLabelJob, WorldDataset, WorldEnvInfo, WorldEpisodeDetail, WorldEpisodePage,
-  WorldEpisodesQuery, WorldEvalReport, WorldEvalRequest, WorldExportResult, WorldExportSpec, WorldModel,
-  WorldResetRequest, WorldRolloutRequest, WorldRolloutResponse, WorldRun, WorldRunMetrics, WorldRunSamples,
-  WorldSession, WorldStepRequest, WorldStepResponse,
+  CloudOffer, CreateBench, CreateLabelJob, CreateRlEnvRequest, CreateRunOptions, CreateWorldRun, CreateWorldSession,
+  Dataset, DesignBench, GenerateRlEnvsRequest, GenerateRlEnvsResponse, LabelAgent, LabelDatasetRequest, LabelImage,
+  LabelImagePage, LabelImagesAdded, LabelImagesQuery, LabelJob, LogLine, PredictBox, PredictInput, PredictOptions,
+  Prediction, QueueRequest, RegisterRlBaseModel, RegisterWorldDataset, RlBaseModel, RlEnv, RlEnvsQuery, RlPolicy,
+  RlRun, RlRunConfig, RlRunMetrics, Run, RunCloud, RunEstimate, RunLogs, RunMetrics, RunSamples, Sample,
+  StartBenchEntry, StartBenchLoop, StartLabeling, SyntheticWorldDataset, TrainConfig, UpdateBench, UpdateLabelJob,
+  WorldDataset, WorldEnvInfo, WorldEpisodeDetail, WorldEpisodePage, WorldEpisodesQuery, WorldEvalReport,
+  WorldEvalRequest, WorldExportResult, WorldExportSpec, WorldModel, WorldResetRequest, WorldRolloutRequest,
+  WorldRolloutResponse, WorldRun, WorldRunMetrics, WorldRunSamples, WorldSession, WorldStepRequest, WorldStepResponse,
 } from '../types';
 import { applyQueueMove } from '../queue';
 import { uploadInChunks, type UploadProgress } from '../upload';
@@ -507,6 +508,40 @@ export class MockApi extends MockServer implements Api {
   resetWorldSession(id: string, body: WorldResetRequest = {}): Promise<WorldSession> { return this.#w(`POST /api/world/sessions/${id}/reset`, (w) => w.resetSession(id, body), 80); }
   rolloutWorldSession(id: string, body: WorldRolloutRequest): Promise<WorldRolloutResponse> { return this.#w(`POST /api/world/sessions/${id}/rollout`, (w) => w.rolloutSession(id, body), 120); }
   deleteWorldSession(id: string): Promise<void> { return this.#w(`DELETE /api/world/sessions/${id}`, (w) => w.deleteSession(id)); }
+
+  // ---------- reinforcement learning ----------
+  #rl = <T>(path: string, fn: (rl: typeof this.state.rl, now: number) => T, latency?: number): Promise<T> =>
+    this.featureCall(this.rlOn(), path, 'Reinforcement learning is not enabled on this server.', 'Upgrade folo serve to a build with `rl` support.', () => fn(this.state.rl, Date.now()), latency);
+
+  rlAgents(): Promise<LabelAgent[]> { return this.#rl('GET /api/rl/agents', () => mockAgents(true), 60); }
+  rlBaseModels(): Promise<RlBaseModel[]> { return this.#rl('GET /api/rl/base-models', (rl) => rl.baseModels(), 80); }
+  registerRlBaseModel(req: RegisterRlBaseModel): Promise<RlBaseModel> { return this.#rl('POST /api/rl/base-models', (rl, t) => rl.registerBaseModel(req, t), 160); }
+  rlEnvs(params?: RlEnvsQuery): Promise<RlEnv[]> { return this.#rl('GET /api/rl/envs', (rl) => rl.envs(params), 80); }
+  createRlEnv(req: CreateRlEnvRequest): Promise<RlEnv> { return this.#rl('POST /api/rl/envs', (rl, t) => rl.createEnv(req, t), 180); }
+  generateRlEnvs(req: GenerateRlEnvsRequest): Promise<GenerateRlEnvsResponse> { return this.#rl('POST /api/rl/envs/generate', (rl, t) => rl.generateEnvs(req, t), 450); }
+  rlEnv(id: string): Promise<RlEnv> { return this.#rl(`GET /api/rl/envs/${id}`, (rl) => rl.env(id), 60); }
+  deleteRlEnv(id: string): Promise<void> { return this.#rl(`DELETE /api/rl/envs/${id}`, (rl) => rl.deleteEnv(id)); }
+  rlEnvPreviewUrl(id: string, seed?: number, step?: number): string { return this.state.rl.previewUrl(id, seed, step); }
+  rlRuns(): Promise<RlRun[]> { return this.#rl('GET /api/rl/runs', (rl, t) => rl.runs(t), 80); }
+  createRlRun(cfg: RlRunConfig): Promise<RlRun> { return this.#rl('POST /api/rl/runs', (rl, t) => rl.createRun(cfg, t), 200); }
+  rlRun(id: string): Promise<RlRun> { return this.#rl(`GET /api/rl/runs/${id}`, (rl, t) => rl.run(id, t), 60); }
+  stopRlRun(id: string): Promise<RlRun> { return this.#rl(`POST /api/rl/runs/${id}/stop`, (rl, t) => rl.stopRun(id, t), 120); }
+  deleteRlRun(id: string): Promise<void> { return this.#rl(`DELETE /api/rl/runs/${id}`, (rl, t) => rl.deleteRun(id, t)); }
+  rlRunMetrics(id: string): Promise<RlRunMetrics> { return this.#rl(`GET /api/rl/runs/${id}/metrics`, (rl, t) => rl.runMetrics(id, t), 80); }
+  rlRunEvents(id: string, h: RlEventHandlers): () => void {
+    const interval = this.latency === 0 ? 25 : 150;
+    return this.#pollStream(
+      this.rlOn() && this.scenario !== 'no-throughput', interval, (s) => h.connection?.(s), () => this.state.rl.subscribeRun(id, h),
+      () => {
+        const r = this.state.rl.run(id, Date.now());
+        h.phase?.({ phase: r.phase, detail: r.phase_detail ?? null, transfer: r.transfer ?? null });
+      },
+      (now) => this.state.rl.tickRun(id, now),
+    );
+  }
+  rlPolicies(): Promise<RlPolicy[]> { return this.#rl('GET /api/rl/policies', (rl) => rl.policies(), 80); }
+  deleteRlPolicy(id: string): Promise<void> { return this.#rl(`DELETE /api/rl/policies/${id}`, (rl) => rl.deletePolicy(id)); }
+  rlPolicyWeightsUrl(id: string): string { return `/api/rl/policies/${encodeURIComponent(id)}/weights`; }
 
   // ---------- inference ----------
   modelWeightsTag(_id: string, _signal?: AbortSignal, _format?: WeightsFormat): Promise<string | null> { return Promise.resolve(null); }

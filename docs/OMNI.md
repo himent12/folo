@@ -757,6 +757,38 @@ start for every seed. The small Drive difference is run-to-run variation with gu
 inactive. In development, dropping the two-direction check hurt both of those games.
 These results cover one world per game and reuse the evaluation starts across training seeds.
 
+### Agent-generated RL environments & universal base-model RL
+
+To train RL policies across custom visual tasks without hand-coding Rust simulators, FOLO pairs a declarative
+procedural environment engine in `folo-data` with coding-agent environment synthesis and a universal base-model RL
+pipeline in `folo-server` (`/api/rl`, [API.md](API.md#reinforcement-learning--agent-generated-environments-apirl)):
+
+- **Declarative procedural engine (`ProceduralEnvSpec` / `ProceduralEnv` in `crates/folo-data/src/world/env/procedural/`):**
+  compiles pure JSON specifications into deterministic, zero-`libm`, SplitMix64-seeded, `wasm32`-safe 2D visual
+  `Environment`s supporting discrete or continuous action spaces (`VelocityXy`, `SteerThrottle`), 6 backdrop styles
+  (`grid`, `arena`, `road`, `corridor`, `space`, `plain`), up to 24 solid/deadly walls, up to 12 entity archetypes with
+  10 autonomous motion policies (`static`, `patrol`, `wander`, `chase_player`, `flee_player`, `orbit`, `scroll_down`,
+  `scroll_left`, `bounce`, `sine_wave`), projectiles, dense potential/avoidance/alignment shaping, contact effects,
+  exact screen-space `FrameBox` output matching `class_names()`, and an 8-step `smoke_test()` gate.
+- **Agent-authored environment curricula (`POST /api/rl/envs/generate`):** reuses FOLO's **Codex**, **Antigravity**,
+  and **Claude Code** connections (`GET /api/rl/agents`, optionally attaching up to 4 sample domain JPEGs from the base
+  model's dataset) to design progressively challenging batches (`easy`, `medium`, `hard`, `adversarial`) matched to the
+  target base model's semantic classes, resolution, and action space. Every candidate is normalized, validated,
+  smoke-tested, and saved with deterministic PNG previews (`GET /api/rl/envs/{id}/preview`).
+- **Universal base-model RL (`POST /api/rl/runs`):** trains `OmniActorCritic` policies across any selection of built-in,
+  custom, or agent-generated environments sharing an action space, seeded from **any** FOLO base train
+  (`GET /api/rl/base-models`):
+  - **`omni:<id>`** (`FoloOmniModel` or `LatentOmniModel` + `WorldVae`): enters `OmniRlTrainer` + online Dyna rollout
+    collection directly (`ready_for_direct_rl = true`).
+  - **`detect:<id>`** (v1/v2 vision detector) and **`world:<id>`** (`FlowWorldModel`): automatically instantiates a
+    matched `FoloOmniModel`, transfers shape-compatible perception or dynamics tensors via
+    `transfer_from_world_or_vision` (reporting `RlTransferSummary`), collects multi-environment exploration trajectories,
+    and runs `WorldSelfSupervised` dynamics adaptation (`adapt_epochs`) before entering Dyna imagination RL and greedy
+    per-environment evaluation.
+  - **`omni-rl:<id>`**: resumes an existing `OmniActorCritic` policy checkpoint paired with its persisted parent Omni
+    model (and optional VAE).
+  Every completed run exports a loadable `folo.task = "omni-rl"` `.folo` policy (`GET /api/rl/policies/{id}/weights`).
+
 ## CLI quickstart (`folo omni`)
 
 Every `folo omni` subcommand supports `--json` (NDJSON stdout, progress on stderr) and is self-described via

@@ -12,6 +12,7 @@ mod models;
 mod probe;
 mod raster;
 pub mod real;
+pub mod rl;
 mod routes;
 mod runs;
 mod stats;

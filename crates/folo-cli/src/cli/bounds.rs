@@ -372,6 +372,18 @@ pub const OMNI_CONTEXT_LEN: NumericBounds = NumericBounds::int_range(1, 64);
 pub const OMNI_RARE_CLASS_OVERSAMPLE: NumericBounds = NumericBounds::int_range(1, 16);
 /// `folo omni rl-train --critics` (`1..=16`).
 pub const OMNI_RL_CRITICS: NumericBounds = NumericBounds::int_range(1, folo_omni::rl::MAX_RL_CRITICS as u64);
+/// `folo rl generate --count` / `folo rl train --generate-envs` (`1..=12`).
+pub const RL_ENV_COUNT: NumericBounds = NumericBounds::int_range(1, 12);
+/// `folo rl train --episodes-per-env` (`1..=500`).
+pub const RL_EPISODES_PER_ENV: NumericBounds = NumericBounds::int_range(1, 500);
+/// `folo rl train --dyna-rounds` (`1..=100`).
+pub const RL_DYNA_ROUNDS: NumericBounds = NumericBounds::int_range(1, 100);
+/// `folo rl train --horizon` (`1..=64`).
+pub const RL_HORIZON: NumericBounds = NumericBounds::int_range(1, 64);
+/// `folo rl train --batch-size` (`1..=512`).
+pub const RL_BATCH_SIZE: NumericBounds = NumericBounds::int_range(1, 512);
+/// `folo rl train --adapt-epochs` (`0..=100`).
+pub const RL_ADAPT_EPOCHS: NumericBounds = NumericBounds::int_range(0, 100);
 
 /// Validated numeric bounds for CLI arguments, keyed by `(command_path, arg_id)`.
 pub const ARG_BOUNDS: &[(&str, &str, NumericBounds)] = cmd_table! {
@@ -471,6 +483,16 @@ pub const ARG_BOUNDS: &[(&str, &str, NumericBounds)] = cmd_table! {
         ["episodes", "horizon", "denoise_steps"]: POSITIVE_INT,
         ["counterfactual_pairs", "mpc_episodes"]: NON_NEGATIVE_INT, ["conf", "iou"]: UNIT_INTERVAL,
     },
+    "folo rl generate" => { ["count"]: RL_ENV_COUNT },
+    "folo rl train" => {
+        ["generate_envs"]: RL_ENV_COUNT,
+        ["iterations"]: TRAIN_EPOCHS,
+        ["episodes_per_env"]: RL_EPISODES_PER_ENV,
+        ["dyna_rounds"]: RL_DYNA_ROUNDS,
+        ["horizon"]: RL_HORIZON,
+        ["batch_size"]: RL_BATCH_SIZE,
+        ["adapt_epochs"]: RL_ADAPT_EPOCHS,
+    },
 };
 
 /// Looks up the validated numeric bounds for `(cmd_path, arg_id)`, if any.
@@ -495,6 +517,7 @@ pub const ARG_REQUIRES: &[(&str, &str, &[&str])] = cmd_table! {
     "folo omni train" => { ["aux_vision_every", "aux_vision_weight"]: &["aux_vision"] },
     "folo omni detect" => { ["split", "episode"]: &["dataset"] },
     "folo omni rollout" => { ["split", "episode"]: &["dataset"], ["policy"]: &["env"] },
+    "folo rl train" => { ["agent_model", "effort", "fast", "generate_envs", "goal", "spread"]: &["agent"] },
 };
 
 /// Peer arguments required when an env-backed argument is passed explicitly on the command line.
@@ -513,6 +536,7 @@ pub const ARG_EFFECTIVE_DEFAULTS: &[(&str, &str, &str)] = cmd_table! {
     "folo omni rl-train" => { ["hidden_dim"]: "256", ["critics"]: "2" },
     "folo omni detect" => { ["split"]: "val", ["episode"]: "0" },
     "folo omni rollout" => { ["split"]: "val", ["episode"]: "0", ["policy"]: "mixed" },
+    "folo rl train" => { ["generate_envs"]: "4", ["spread"]: "curriculum" },
 };
 
 /// Looks up the peer argument ids required whenever `(cmd_path, arg_id)` is supplied on the command line.

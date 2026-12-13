@@ -308,6 +308,27 @@ pub trait Backend: Send + Sync + 'static {
         fn world_session_frame(&self, _id: &str, _key: &str) -> ApiResult<ImageData>;
         fn world_delete_session(&self, _id: &str) -> ApiResult<()>;
     }
+
+    unsupported_methods! { no_rl();
+        fn rl_agents(&self) -> ApiResult<Vec<LabelAgent>>;
+        fn rl_base_models(&self) -> ApiResult<Vec<RlBaseModel>>;
+        #[allow(dead_code)]
+        fn register_rl_base_model(&self, _req: &RegisterRlBaseModel) -> ApiResult<RlBaseModel>;
+        fn rl_envs(&self) -> ApiResult<Vec<RlEnv>>;
+        fn generate_rl_envs(&self, _req: &GenerateRlEnvsRequest) -> ApiResult<GenerateRlEnvsResponse>;
+        fn delete_rl_env(&self, _id: &str) -> ApiResult<()>;
+        fn rl_env_preview(&self, _id: &str, _seed: u64) -> ApiResult<Vec<u8>>;
+        fn rl_runs(&self) -> ApiResult<Vec<RlRun>>;
+        fn create_rl_run(&self, _cfg: &RlRunConfig) -> ApiResult<RlRun>;
+        #[allow(dead_code)]
+        fn rl_run(&self, _id: &str) -> ApiResult<RlRun>;
+        fn stop_rl_run(&self, _id: &str) -> ApiResult<RlRun>;
+        fn delete_rl_run(&self, _id: &str) -> ApiResult<()>;
+        fn rl_run_metrics(&self, _id: &str) -> ApiResult<RlRunMetrics>;
+        fn rl_run_events(&self, _id: &str) -> ApiResult<RlSubscription>;
+        fn rl_policies(&self) -> ApiResult<Vec<RlPolicy>>;
+        fn delete_rl_policy(&self, _id: &str) -> ApiResult<()>;
+    }
 }
 
 fn no_bench() -> ApiError {
@@ -317,6 +338,11 @@ fn no_bench() -> ApiError {
 
 fn no_world() -> ApiError {
     ApiError::new("not_supported", "This server does not support world models")
+        .with_hint("Upgrade folo serve, or switch to the built-in demo in Settings.")
+}
+
+fn no_rl() -> ApiError {
+    ApiError::new("not_supported", "This server does not support reinforcement learning")
         .with_hint("Upgrade folo serve, or switch to the built-in demo in Settings.")
 }
 
@@ -335,6 +361,7 @@ pub struct EventStream<E> {
 pub type Subscription = EventStream<RunEvent>;
 pub type BenchSubscription = EventStream<BenchEvent>;
 pub type LabelSubscription = EventStream<LabelEvent>;
+pub type RlSubscription = EventStream<RlEvent>;
 
 impl<E> EventStream<E> {
     pub fn new(rx: Receiver<E>) -> (Self, Arc<AtomicBool>) {
@@ -372,19 +399,23 @@ pub mod types {
         CloudInstanceStatus, CloudOffer, CloudOfferList, CloudPhase, CloudProvider, Compute, Confidence,
         ConnectCloud, CostEstimate, CpuInfo, CreateBench, CreateLabelJob, CreateWorldSession, Dataset,
         DatasetFormat, DatasetStats, DesignBench, Epoch, EstimateBasis, EstimatePhase, ExportResult,
-        FEATURE_AGENT_LABELING, FEATURE_VISION_BENCH, FEATURE_WORLD_MODELS, GpuBackend, GpuInfo, Head,
-        Health, Histogram, ImageInfo, ImagePage, ImageSize, ImportLabelImages, InferPrecision,
-        InferThroughput, IssueCounts, IssuePage, LabelAgent, LabelAgentId, LabelAgentList, LabelCounts,
-        LabelDatasetRequest, LabelEffort, LabelEvent, LabelImage, LabelImagePage, LabelImageStatus,
-        LabelImagesAdded, LabelJob, LabelJobList, LabelJobStatus, LabelModel, LabelOutcome, LabelRun,
-        LabelScope, LabelSource, LabelUsage, LogLevel, LogLine, Loss, MemoryInfo, Model, ModelEval,
-        ModelMetrics, ModelPrecision, ModelSource, Optimizer, PhaseKind, PrCurve, PredictResponse,
-        QueueAction, QueueRequest, RegisterDataset, ResolvedOptimizer, ResolvedTrain, Run, RunCloud,
-        RunDataset, RunEstimate, RunEvent, RunLogs, RunMetrics, RunSamples, RunStatus, Sample, ScoredBox,
-        Split, Splits, StartBenchEntry, StartBenchLoop, StartLabeling, StatusEvent, Step, SyntheticDataset,
-        SyntheticWorldDataset, SystemInfo, SystemResponse, TensorCoreSupport, ThroughputSource,
-        ThroughputTable, Timing, TrainConfig, TrainThroughput, TransferProgress, UpdateBench,
-        UpdateLabelImage, UpdateLabelJob, ValMetrics, WorldAction, WorldActionSpace, WorldArch,
+        FEATURE_AGENT_LABELING, FEATURE_RL, FEATURE_VISION_BENCH, FEATURE_WORLD_MODELS,
+        GenerateRlEnvsRequest, GenerateRlEnvsResponse, GpuBackend, GpuInfo, Head, Health, Histogram,
+        ImageInfo, ImagePage, ImageSize, ImportLabelImages, InferPrecision, InferThroughput, IssueCounts,
+        IssuePage, LabelAgent, LabelAgentId, LabelAgentList, LabelCounts, LabelDatasetRequest, LabelEffort,
+        LabelEvent, LabelImage, LabelImagePage, LabelImageStatus, LabelImagesAdded, LabelJob, LabelJobList,
+        LabelJobStatus, LabelModel, LabelOutcome, LabelRun, LabelScope, LabelSource, LabelUsage, LogLevel,
+        LogLine, Loss, MemoryInfo, Model, ModelEval, ModelMetrics, ModelPrecision, ModelSource,
+        OmniPlanObjective, Optimizer, PhaseKind, PrCurve, PredictResponse, QueueAction, QueueRequest,
+        RegisterDataset, RegisterRlBaseModel, ResolvedOptimizer, ResolvedTrain, RlBaseModel, RlBaseModelKind,
+        RlBaseModelList, RlEnv, RlEnvDifficulty, RlEnvEvalEvent, RlEnvGenerator, RlEnvList, RlEnvScore,
+        RlEnvSource, RlEvent, RlPhaseEvent, RlPolicy, RlPolicyList, RlPreset, RlRun, RlRunConfig, RlRunDone,
+        RlRunIteration, RlRunList, RlRunMetrics, RlRunPhase, RlRunStatus, RlTransferSummary, Run, RunCloud,
+        RunDataset, RunEstimate, RunEvent, RunFailed, RunLogs, RunMetrics, RunSamples, RunStatus, Sample,
+        ScoredBox, Split, Splits, StartBenchEntry, StartBenchLoop, StartLabeling, StatusEvent, Step,
+        SyntheticDataset, SyntheticWorldDataset, SystemInfo, SystemResponse, TensorCoreSupport,
+        ThroughputSource, ThroughputTable, Timing, TrainConfig, TrainThroughput, TransferProgress,
+        UpdateBench, UpdateLabelImage, UpdateLabelJob, ValMetrics, WorldAction, WorldActionSpace, WorldArch,
         WorldBestEpoch, WorldDataset, WorldDatasetFormat, WorldDatasetList, WorldDatasetStats, WorldEnvInfo,
         WorldEnvList, WorldEpisodeDetail, WorldEpisodePage, WorldEpisodeSummary, WorldEpoch, WorldEvalReport,
         WorldEvalRequest, WorldExportFormat, WorldExportResult, WorldExportSpec, WorldHorizonMetric,
@@ -431,6 +462,12 @@ pub mod types {
         WorldArch { FoloWorldN => "folo-world-n", FoloWorldS => "folo-world-s", FoloWorldM => "folo-world-m", Unknown => "unknown" }
         WorldDatasetFormat { Auto => "Auto", Packed => "Packed", Frames => "Frames", Unknown => "Unknown" }
         WorldExportFormat { FoloF16 => "folo-f16", FoloF32 => "folo-f32", Onnx => "onnx" }
+        RlBaseModelKind { Detect => "Detect", World => "World", Omni => "Omni", OmniRl => "RL Policy" }
+        RlEnvSource { Builtin => "Built-in", Agent => "Agent", Custom => "Custom" }
+        RlEnvDifficulty { Easy => "Easy", Medium => "Medium", Hard => "Hard", Adversarial => "Adversarial" }
+        RlRunStatus { Queued => "Queued", Running => "Running", Done => "Done", Failed => "Failed", Stopped => "Stopped" }
+        RlRunPhase { Queued => "Queued", PreparingBase => "Preparing base", AdaptingDynamics => "Adapting dynamics", CollectingEpisodes => "Collecting episodes", TrainingRl => "Training RL", Evaluating => "Evaluating", Done => "Done", Failed => "Failed", Stopped => "Stopped" }
+        RlPreset { Fast => "Fast", Balanced => "Balanced", Sota => "SOTA" }
     }
 
     /// Derived values of a run.

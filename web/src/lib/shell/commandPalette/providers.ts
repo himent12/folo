@@ -10,6 +10,7 @@ import Plus from '$icons/plus';
 import Repeat from '$icons/repeat';
 import ScanSearch from '$icons/scan-search';
 import SettingsIcon from '$icons/settings';
+import Sparkles from '$icons/sparkles';
 import SunMoon from '$icons/sun-moon';
 import Tags from '$icons/tags';
 import Target from '$icons/target';
@@ -65,6 +66,7 @@ export function buildPaletteItems(src: PaletteItemSources): Item[] {
     ...(src.lacksLabel ? [] : [{ id: 'label-new', group: 'Actions', label: 'New labeling job', icon: Plus, run: goNew('label-jobs', '/datasets/label') }]),
     ...(src.benchesOk ? [{ id: 'bench-new', group: 'Actions', label: 'New benchmark', match: ['Benchmark a model', 'Vision benchmark'], icon: Plus, run: goNew('benchmarks', '/benchmarks') }] : []),
     { id: 'world-playground', group: 'Actions', label: 'Open World Playground', match: ['World Models', 'Counterfactual', 'Rollout', 'Interactive world'], icon: Globe, run: go('/world?tab=playground') },
+    { id: 'rl-studio', group: 'Actions', label: 'Open RL Studio', match: ['Reinforcement learning', 'RL environments', 'Policy', 'Codex', 'Antigravity', 'Claude Code'], icon: Sparkles, run: go('/rl') },
     { id: 'theme', group: 'Actions', label: `Switch theme (now ${prefs.theme})`, match: ['Toggle theme', 'Dark theme', 'Light theme'], icon: SunMoon, run: () => prefs.cycleTheme() },
     ...themeCommands(),
     ...(src.touchOnly ? [] : [

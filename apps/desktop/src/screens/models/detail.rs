@@ -94,8 +94,9 @@ impl FoloApp {
         }
         let header_actions = {
             let has_cmp = self.store.models.ready().is_some_and(|l| l.len() >= 2);
+            let rl_on = self.rl_on();
             let mut u = self.mctx(window, cx);
-            let mut acts = Vec::with_capacity(3);
+            let mut acts = Vec::with_capacity(4);
             if has_cmp {
                 let cmp_id = m.id.clone();
                 acts.push(
@@ -105,6 +106,16 @@ impl FoloApp {
                         Some("icons/git-compare-arrows.svg"),
                         move |t, w, cx| t.open_model_compare(Some(cmp_id.clone()), w, cx),
                     )
+                    .into_any_element(),
+                );
+            }
+            if rl_on {
+                let rl_id = m.id.clone();
+                acts.push(
+                    u.sec("model-rl", "RL this model", Some("icons/zap.svg"), move |t, w, cx| {
+                        t.open_rl_for_base(format!("detect:{rl_id}"), w, cx)
+                    })
+                    .tooltip(tip("Generate RL environments and train a policy from this detector", None))
                     .into_any_element(),
                 );
             }

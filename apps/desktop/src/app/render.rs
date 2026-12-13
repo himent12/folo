@@ -13,8 +13,8 @@ use crate::ui::*;
 use super::navigation::REVEAL;
 use super::{
     Back, Dismiss, FocusNext, FocusPrev, FoloApp, Forward, GoBenchmarks, GoDatasets, GoLabeling, GoModels,
-    GoOverview, GoPlayground, GoRuns, GoSettings, GoWorld, NewRunAction, NextRegion, OpenImage, OpenPalette,
-    PrevRegion, Route, Submit, ToggleFullscreen, ToggleSidebar, ToggleTheme,
+    GoOverview, GoPlayground, GoRl, GoRuns, GoSettings, GoWorld, NewRunAction, NextRegion, OpenImage,
+    OpenPalette, PrevRegion, Route, Submit, ToggleFullscreen, ToggleSidebar, ToggleTheme,
 };
 
 /// Whether an OS appearance is dark.
@@ -77,6 +77,7 @@ impl FoloApp {
             Route::LabelJobs => self.label_jobs_screen(window, cx),
             Route::LabelJob(id) => self.label_job_view(&id, window, cx),
             Route::World => self.world_screen(window, cx),
+            Route::Rl => self.rl_screen(window, cx),
             Route::Settings => self.settings(window, cx),
         }
     }
@@ -665,7 +666,8 @@ impl Render for FoloApp {
             nav: [
                 GoOverview => Route::Overview, GoDatasets => Route::Datasets, GoRuns => Route::Runs,
                 GoModels => Route::Models, GoBenchmarks => Route::Benches, GoPlayground => Route::Playground,
-                GoLabeling => Route::LabelJobs, GoWorld => Route::World, GoSettings => Route::Settings,
+                GoLabeling => Route::LabelJobs, GoWorld => Route::World, GoRl => Route::Rl,
+                GoSettings => Route::Settings,
             ],
             act: [
                 OpenPalette => |this, w, cx| this.open_palette(w, cx),

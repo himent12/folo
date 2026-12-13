@@ -25,6 +25,7 @@ const READS = new Set<string>([
   'worldEnvs', 'worldDatasets', 'worldDataset', 'worldDatasetEpisodes', 'worldEpisode',
   'worldRuns', 'worldRun', 'worldRunMetrics', 'worldRunSamples',
   'worldModels', 'worldModel', 'worldSession',
+  'rlAgents', 'rlBaseModels', 'rlEnvs', 'rlEnv', 'rlRuns', 'rlRun', 'rlRunMetrics', 'rlPolicies',
 ]);
 
 interface Shared { key: string; promise: Promise<unknown>; ctrl: AbortController; waiting: number; callers: number; }

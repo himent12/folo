@@ -85,6 +85,18 @@ macro_rules! delegate_mock {
     (@body $self:ident, world_pixels($target:ident $(, $a:ident)*)) => {{
         $self.check()?; $self.pixels_check()?; $self.worlds.$target($($a),*)
     }};
+    (@body $self:ident, rl($target:ident $(, $a:ident)*)) => {{
+        $self.check()?; $self.rl.$target($($a),*)
+    }};
+    (@body $self:ident, rl_empty($target:ident)) => {{
+        $self.check()?; $self.rl.$target($self.empty)
+    }};
+    (@body $self:ident, rl_now($target:ident $(, $a:ident)*)) => {{
+        $self.check()?; $self.rl.$target($($a,)* $self.sim_now())
+    }};
+    (@body $self:ident, rl_pixels($target:ident $(, $a:ident)*)) => {{
+        $self.check()?; $self.pixels_check()?; $self.rl.$target($($a),*)
+    }};
     (@body $self:ident, call($target:ident $(, $a:expr)*)) => {{
         $self.$target($($a),*)
     }};
@@ -161,6 +173,7 @@ impl Backend for MockBackend {
             folo_api::FEATURE_CLOUD,
             folo_api::FEATURE_COLAB_SWARM,
             folo_api::FEATURE_WORLD_MODELS,
+            folo_api::FEATURE_RL,
         ]
         .into_iter()
         .map(Into::into)
@@ -847,5 +860,22 @@ impl Backend for MockBackend {
         fn world_reset_session(&self, id: &str, req: &WorldResetRequest) -> WorldSession => world(reset_session, id, req);
         fn world_rollout_session(&self, id: &str, req: &WorldRolloutRequest) -> WorldRolloutResponse => world(rollout_session, id, req);
         fn world_delete_session(&self, id: &str) -> () => world(delete_session, id);
+
+        fn rl_agents(&self) -> Vec<LabelAgent> => rl(agents);
+        fn rl_base_models(&self) -> Vec<RlBaseModel> => rl_empty(base_models);
+        fn register_rl_base_model(&self, req: &RegisterRlBaseModel) -> RlBaseModel => rl_now(register_base_model, req);
+        fn rl_envs(&self) -> Vec<RlEnv> => rl_empty(envs);
+        fn generate_rl_envs(&self, req: &GenerateRlEnvsRequest) -> GenerateRlEnvsResponse => rl_now(generate_envs, req);
+        fn delete_rl_env(&self, id: &str) -> () => rl(delete_env, id);
+        fn rl_env_preview(&self, id: &str, seed: u64) -> Vec<u8> => rl_pixels(env_preview, id, seed);
+        fn rl_runs(&self) -> Vec<RlRun> => rl_empty(runs);
+        fn create_rl_run(&self, cfg: &RlRunConfig) -> RlRun => rl_now(create_run, cfg);
+        fn rl_run(&self, id: &str) -> RlRun => rl(run, id);
+        fn stop_rl_run(&self, id: &str) -> RlRun => rl_now(stop_run, id);
+        fn delete_rl_run(&self, id: &str) -> () => rl(delete_run, id);
+        fn rl_run_metrics(&self, id: &str) -> RlRunMetrics => rl(run_metrics, id);
+        fn rl_run_events(&self, id: &str) -> RlSubscription => rl(run_events, id);
+        fn rl_policies(&self) -> Vec<RlPolicy> => rl_empty(policies);
+        fn delete_rl_policy(&self, id: &str) -> () => rl(delete_policy, id);
     }
 }

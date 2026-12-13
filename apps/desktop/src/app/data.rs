@@ -711,7 +711,8 @@ impl FoloApp {
                         let changed = this.drain_streams(cx)
                             | this.bench_pump(tick, cx)
                             | this.label_pump(tick, cx)
-                            | this.world_pump(tick, cx);
+                            | this.world_pump(tick, cx)
+                            | this.rl_pump(tick, cx);
                         if tick.is_multiple_of(20) {
                             this.refresh_system(cx);
                             this.ensure_core(cx);

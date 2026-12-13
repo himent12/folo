@@ -3,16 +3,17 @@ import type {
   Bench, BenchCatalog, BenchDesign, BenchEntry, BenchEntryImagePage, BenchEntryImagesQuery, BenchEventMap,
   BenchImageOptions, BenchImagePage, BenchImagesQuery, BenchLoop, BenchPrediction, BenchmarkReport, BenchmarkRequest,
   BenchResult, Box, CliCommand, CloudConnection, CloudInstance, CloudOfferList, CloudProvider, ConnectCloud,
-  CreateBench, CreateDataset, CreateLabelJob, CreateRunOptions, CreateSyntheticDataset, CreateWorldRun,
+  CreateBench, CreateDataset, CreateLabelJob, CreateRlEnvRequest, CreateRunOptions, CreateSyntheticDataset, CreateWorldRun,
   CreateWorldSession, Dataset, DatasetImages, DatasetImagesQuery, DatasetIssues, DatasetIssuesQuery, DesignBench,
-  ExportFormat, ExportResult, Health, LabelAgent, LabelDatasetRequest, LabelEventMap, LabelImage, LabelImagePage,
-  LabelImagesAdded, LabelImagesQuery, LabelJob, LogLine, Model, ModelEval, OnnxSwitches, PredictInput, PredictOptions,
-  Prediction, QueueRequest, RegisterWorldDataset, Run, RunEstimate, RunEventMap, RunLogs, RunMetrics, RunSamples,
-  StartBenchEntry, StartBenchLoop, StartLabeling, SyntheticWorldDataset, SystemInfo, ThroughputTable, TrainConfig,
-  UpdateBench, UpdateLabelJob, ValReport, ValRequest, WorldDataset, WorldEnvInfo, WorldEpisodeDetail, WorldEpisodePage,
-  WorldEpisodesQuery, WorldEvalReport, WorldEvalRequest, WorldEventMap, WorldExportResult, WorldExportSpec, WorldModel,
-  WorldResetRequest, WorldRolloutRequest, WorldRolloutResponse, WorldRun, WorldRunMetrics, WorldRunSamples,
-  WorldSession, WorldStepRequest, WorldStepResponse,
+  ExportFormat, ExportResult, GenerateRlEnvsRequest, GenerateRlEnvsResponse, Health, LabelAgent, LabelDatasetRequest,
+  LabelEventMap, LabelImage, LabelImagePage, LabelImagesAdded, LabelImagesQuery, LabelJob, LogLine, Model, ModelEval,
+  OnnxSwitches, PredictInput, PredictOptions, Prediction, QueueRequest, RegisterRlBaseModel, RegisterWorldDataset,
+  RlBaseModel, RlEnv, RlEnvsQuery, RlEventMap, RlPolicy, RlRun, RlRunConfig, RlRunMetrics, Run, RunEstimate, RunEventMap,
+  RunLogs, RunMetrics, RunSamples, StartBenchEntry, StartBenchLoop, StartLabeling, SyntheticWorldDataset, SystemInfo,
+  ThroughputTable, TrainConfig, UpdateBench, UpdateLabelJob, ValReport, ValRequest, WorldDataset, WorldEnvInfo,
+  WorldEpisodeDetail, WorldEpisodePage, WorldEpisodesQuery, WorldEvalReport, WorldEvalRequest, WorldEventMap,
+  WorldExportResult, WorldExportSpec, WorldModel, WorldResetRequest, WorldRolloutRequest, WorldRolloutResponse, WorldRun,
+  WorldRunMetrics, WorldRunSamples, WorldSession, WorldStepRequest, WorldStepResponse,
 } from './types';
 import { isArch } from '$lib/arch';
 import { ArchHydrator } from './archHydrate';
@@ -30,11 +31,13 @@ export type RunEventHandlers = EventHandlers<RunEventMap>;
 export type LabelEventHandlers = EventHandlers<LabelEventMap>;
 export type BenchEventHandlers = EventHandlers<BenchEventMap>;
 export type WorldEventHandlers = EventHandlers<WorldEventMap>;
+export type RlEventHandlers = EventHandlers<RlEventMap>;
 
 export const RUN_EVENTS: readonly (keyof RunEventMap)[] = ['status', 'step', 'epoch', 'log', 'queue', 'cloud'];
 export const LABEL_EVENTS: readonly (keyof LabelEventMap)[] = ['job', 'image', 'removed', 'reload', 'log'];
 export const BENCH_EVENTS: readonly (keyof BenchEventMap)[] = ['bench', 'entry', 'loop', 'removed'];
 export const WORLD_EVENTS: readonly (keyof WorldEventMap)[] = ['status', 'step', 'epoch', 'sample', 'log', 'cloud'];
+export const RL_EVENTS: readonly (keyof RlEventMap)[] = ['status', 'phase', 'iteration', 'env_eval', 'done', 'failed', 'stopped'];
 /** Silence timeout (ms) before an unresponsive stream is aborted and reopened (3 × 15 s keep-alive). */
 export const STREAM_SILENCE_MS = 45_000;
 
@@ -310,6 +313,26 @@ export interface Api {
   resetWorldSession(id: string, body?: WorldResetRequest): Promise<WorldSession>;
   rolloutWorldSession(id: string, body: WorldRolloutRequest): Promise<WorldRolloutResponse>;
   deleteWorldSession(id: string): Promise<void>;
+
+  rlAgents(signal?: AbortSignal): Promise<LabelAgent[]>;
+  rlBaseModels(signal?: AbortSignal): Promise<RlBaseModel[]>;
+  registerRlBaseModel(req: RegisterRlBaseModel): Promise<RlBaseModel>;
+  rlEnvs(params?: RlEnvsQuery, signal?: AbortSignal): Promise<RlEnv[]>;
+  createRlEnv(req: CreateRlEnvRequest): Promise<RlEnv>;
+  generateRlEnvs(req: GenerateRlEnvsRequest): Promise<GenerateRlEnvsResponse>;
+  rlEnv(id: string, signal?: AbortSignal): Promise<RlEnv>;
+  deleteRlEnv(id: string): Promise<void>;
+  rlEnvPreviewUrl(id: string, seed?: number, step?: number): string;
+  rlRuns(signal?: AbortSignal): Promise<RlRun[]>;
+  createRlRun(cfg: RlRunConfig): Promise<RlRun>;
+  rlRun(id: string, signal?: AbortSignal): Promise<RlRun>;
+  stopRlRun(id: string): Promise<RlRun>;
+  deleteRlRun(id: string): Promise<void>;
+  rlRunMetrics(id: string, signal?: AbortSignal): Promise<RlRunMetrics>;
+  rlRunEvents(id: string, handlers: RlEventHandlers): () => void;
+  rlPolicies(signal?: AbortSignal): Promise<RlPolicy[]>;
+  deleteRlPolicy(id: string): Promise<void>;
+  rlPolicyWeightsUrl(id: string): string;
 }
 
 const enc = encodeURIComponent;
@@ -576,4 +599,26 @@ export class HttpApi implements Api {
   resetWorldSession = (id: string, body: WorldResetRequest = {}) => this.#post<WorldSession>(this.#p('/world/sessions', id, '/reset'), body);
   rolloutWorldSession = (id: string, body: WorldRolloutRequest) => this.#post<WorldRolloutResponse>(this.#p('/world/sessions', id, '/rollout'), body);
   deleteWorldSession = (id: string) => this.#del(this.#p('/world/sessions', id));
+
+  // ---------- Reinforcement learning ----------
+  rlAgents = (signal?: AbortSignal) => this.#list<LabelAgent>('/rl/agents', 'agents', signal);
+  rlBaseModels = (signal?: AbortSignal) => this.#list<RlBaseModel>('/rl/base-models', 'models', signal);
+  registerRlBaseModel = (req: RegisterRlBaseModel) => this.#post<RlBaseModel>('/rl/base-models', req);
+  rlEnvs = (params?: RlEnvsQuery, signal?: AbortSignal) =>
+    this.#list<RlEnv>(`/rl/envs${qs({ source: params?.source, base_model_id: params?.base_model_id, difficulty: params?.difficulty })}`, 'envs', signal);
+  createRlEnv = (req: CreateRlEnvRequest) => this.#post<RlEnv>('/rl/envs', req);
+  generateRlEnvs = (req: GenerateRlEnvsRequest) => this.#post<GenerateRlEnvsResponse>('/rl/envs/generate', req);
+  rlEnv = (id: string, signal?: AbortSignal) => this.#get<RlEnv>(this.#p('/rl/envs', id), signal);
+  deleteRlEnv = (id: string) => this.#del(this.#p('/rl/envs', id));
+  rlEnvPreviewUrl = (id: string, seed?: number, step?: number) => `${this.base}/api${this.#p('/rl/envs', id, '/preview')}${qs({ seed, step })}`;
+  rlRuns = (signal?: AbortSignal) => this.#list<RlRun>('/rl/runs', 'runs', signal);
+  createRlRun = (cfg: RlRunConfig) => this.#post<RlRun>('/rl/runs', cfg);
+  rlRun = (id: string, signal?: AbortSignal) => this.#get<RlRun>(this.#p('/rl/runs', id), signal);
+  stopRlRun = (id: string) => this.#post<RlRun>(this.#p('/rl/runs', id, '/stop'));
+  deleteRlRun = (id: string) => this.#del(this.#p('/rl/runs', id));
+  rlRunMetrics = (id: string, signal?: AbortSignal) => this.#get<RlRunMetrics>(this.#p('/rl/runs', id, '/metrics'), signal);
+  rlRunEvents = (id: string, handlers: RlEventHandlers) => this.#stream(this.#p('/rl/runs', id, '/events'), RL_EVENTS, handlers);
+  rlPolicies = (signal?: AbortSignal) => this.#list<RlPolicy>('/rl/policies', 'policies', signal);
+  deleteRlPolicy = (id: string) => this.#del(this.#p('/rl/policies', id));
+  rlPolicyWeightsUrl = (id: string) => `${this.base}/api${this.#p('/rl/policies', id, '/weights')}`;
 }

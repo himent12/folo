@@ -16,7 +16,7 @@ use crate::ui::*;
 
 pub(super) const COLUMN_MAX: f32 = 880.;
 
-const GO_TO_KEYS: [(&str, &[&str]); 11] = [
+const GO_TO_KEYS: [(&str, &[&str]); 12] = [
     ("Overview", &["Ctrl", "1"]),
     ("Datasets", &["Ctrl", "2"]),
     ("Runs", &["Ctrl", "3"]),
@@ -25,6 +25,7 @@ const GO_TO_KEYS: [(&str, &[&str]); 11] = [
     ("Playground", &["Ctrl", "6"]),
     ("Labeling", &["Ctrl", "7"]),
     ("World Models", &["Ctrl", "8"]),
+    ("RL", &["Ctrl", "9"]),
     ("Settings", &["Ctrl", "Comma"]),
     ("Next region", &["F6"]),
     ("Previous region", &["Shift", "F6"]),
