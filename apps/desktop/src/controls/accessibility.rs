@@ -80,6 +80,7 @@ pub(super) fn choice(
         "nr-device" => "Device",
         "play-mode" => "Playground mode",
         "play-target" => "Inference location",
+        "reg-format" => "Dataset format",
         "run-loss-smooth" => "Loss smoothing",
         "run-loss-scale" => "Loss scale",
         "run-x-fit" => "Epoch range",
@@ -230,6 +231,11 @@ impl FoloApp {
         input: &folo_ui::Entity<crate::input::TextInput>,
     ) -> Option<crate::input::PublicField> {
         use crate::input::PublicField::{Label, Number};
+        if let Some(f) = &self.register {
+            return [(&f.path, Label("Server path")), (&f.name, Label("Dataset name"))]
+                .into_iter()
+                .find_map(|(entity, field)| (entity.entity_id() == input.entity_id()).then_some(field));
+        }
         let f = self.new_run.as_ref()?;
         [
             (&f.name, Label("Run name")),

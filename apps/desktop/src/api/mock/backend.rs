@@ -811,6 +811,7 @@ impl Backend for MockBackend {
         fn stop_bench_loop(&self, id: &str, loop_id: &str) -> BenchLoop => bench(stop_loop, id, loop_id);
         fn delete_bench_loop(&self, id: &str, loop_id: &str) -> () => bench(delete_loop, id, loop_id);
         fn label_agents(&self) -> Vec<LabelAgent> => bench(agents);
+        fn update_label_job(&self, id: &str, req: &UpdateLabelJob) -> LabelJob => bench(update_label_job, id, req);
         fn create_label_job(&self, req: &CreateLabelJob) -> LabelJob => bench(create_label_job, req);
         fn delete_label_job(&self, id: &str) -> () => bench(delete_label_job, id);
         fn import_label_images(&self, id: &str, req: &ImportLabelImages) -> LabelImagesAdded => bench(import_label_images, id, req);

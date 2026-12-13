@@ -304,7 +304,7 @@ pub struct Spec {
 #[rustfmt::skip]
 pub const ALL: &[&str] = &[
     "overview", "overview+light", "overview+loading", "overview+empty", "overview+error", "overview+lost",
-    "palette", "palette+light", "datasets", "synth", "synth+invalid", "dataset", "dataset+light",
+    "palette", "palette+light", "datasets", "register", "synth", "synth+invalid", "dataset", "dataset+light",
     "dataset+filter", "dataset+stats", "inspector", "inspector+light", "inspector+sample", "runs",
     "runs-compare", "runs-compare+light", "run-live", "run-live+light", "run-live+hover",
     "run-live+charts-focus", "run-live+log-focus", "run-done", "run-done+bottom", "run-done+sample-focus",
@@ -317,7 +317,7 @@ pub const ALL: &[&str] = &[
     "bench-new", "bench", "bench+light", "bench+score-key", "bench-plan", "bench-design", "bench-design+proposal",
     "bench-loops", "bench-loop-new", "bench-entry", "bench-entry+light", "bench-entry+bottom",
     "bench-compare", "bench-compare+light", "bench-external", "labeling", "labeling+light", "label-job",
-    "label-job+light", "label-job+review", "label-job+image-error", "world", "world+light", "world+empty", "world+episodes", "world+episodes+frame-error", "world+frame-error", "overview+cloud", "runs+cloud", "settings+cloud", "settings+cloud+light",
+    "label-job+light", "label-job+edit", "label-job+review", "label-job+image-error", "world", "world+light", "world+empty", "world+episodes", "world+episodes+frame-error", "world+frame-error", "overview+cloud", "runs+cloud", "settings+cloud", "settings+cloud+light",
     "settings+cloud+empty", "settings+cloud+trouble", "settings+cloud+trouble+light", "cloud-connect",
     "cloud-connect+light", "cloud-connect+rejected", "cloud-connect+remote", "cloud-connect+remote+light",
     "cloud-connect+colab", "cloud-connect+colab+light",
@@ -346,7 +346,7 @@ const SCREEN_MODIFIERS: &[(&str, &[&str])] = &[
     ("bench-entry", &["bottom"]),
     ("bench-compare", &["bottom", "partial"]),
     ("bench", &["score-key"]),
-    ("label-job", &["review", "image-error"]),
+    ("label-job", &["review", "image-error", "edit"]),
     ("world", &["frame-error", "episodes"]),
     ("cloud-connect", &["remote", "colab", "rejected"]),
     ("run-cloud", &["syncing", "training", "released", "no-history"]),
@@ -447,6 +447,15 @@ pub fn apply(app: &mut FoloApp, s: &Spec, window: &mut Window, cx: &mut Context<
     match screen {
         "overview" | "toast" | "kb-focus" | "palette" => app.route = Route::Overview,
         "datasets" => app.route = Route::Datasets,
+        "register" => {
+            app.route = Route::Datasets;
+            let mode = std::mem::replace(&mut app.server_mode, crate::app::ServerMode::Local);
+            app.add_dataset_folder(window, cx);
+            app.server_mode = mode;
+            if let Some(f) = app.register.as_ref() {
+                f.path.clone().update(cx, |i, cx| i.set_text("/srv/datasets/fasteners", cx));
+            }
+        }
         "synth" => {
             app.route = Route::Datasets;
             let mode = std::mem::replace(&mut app.server_mode, crate::app::ServerMode::Local);
@@ -563,6 +572,9 @@ pub fn apply(app: &mut FoloApp, s: &Spec, window: &mut Window, cx: &mut Context<
             preload_bench(app, &app.route.clone(), s.has("partial"));
         } else if screen == "labeling" || screen == "label-job" {
             preload_label(app, &app.route.clone());
+            if s.has("edit") {
+                app.edit_label_job("lb_4f10", window, cx);
+            }
             if (s.has("review") || s.has("image-error"))
                 && let Route::LabelJob(id) = &app.route
             {

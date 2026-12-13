@@ -171,6 +171,28 @@ impl MockBench {
         })
     }
 
+    pub fn update_label_job(&self, id: &str, req: &UpdateLabelJob, ctx: BenchCtx<'_>) -> ApiResult<LabelJob> {
+        self.with(ctx, |d, _, _| {
+            let job = find_job_mut(&mut d.jobs, id)?;
+            ensure!(!job.status.is_active(), err("label_job_active", "Stop the active agent run first."));
+            let (name, classes) = validate_job(
+                req.name.as_deref().unwrap_or(&job.name),
+                req.classes.as_deref().unwrap_or(&job.classes),
+            )?;
+            ensure!(
+                job.counts.boxes == 0 || classes.len() >= job.classes.len(),
+                bad("Existing boxes depend on the class order. Rename classes or add them at the end.")
+            );
+            if let Some(text) = &req.instructions {
+                ensure!(text.chars().count() <= 4000, bad("Instructions must be at most 4000 characters."));
+                job.instructions = text.trim().to_owned();
+            }
+            job.name = name;
+            job.classes = classes;
+            Ok(job.clone())
+        })
+    }
+
     pub fn delete_label_job(&self, id: &str, ctx: BenchCtx<'_>) -> ApiResult<()> {
         self.with(ctx, |d, _, _| {
             let idx = find_job_idx(&d.jobs, id)?;

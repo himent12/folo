@@ -1,4 +1,4 @@
-//! Inline forms for Agent Labeling: New labeling job, Add folder, and Export/Register as Dataset.
+//! Inline forms for Agent Labeling: Create or edit a labeling job, Add folder, and Export/Register as Dataset.
 
 use folo_ui::prelude::FluentBuilder;
 use folo_ui::{AnyElement, Context, Div, IntoElement, ParentElement, Styled, Window, div, px};
@@ -90,19 +90,22 @@ impl FoloApp {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let Some(form) = self.label.new_job.as_ref() else { return div().into_any_element() };
+        let edit = form.editing.is_some();
         let classes_preview = parse_class_list(&form.classes.read(cx).text());
         let inp = |e| text_box(t, self, e, false, 34., window, cx).w_full();
         let (name_el, classes_el, instr_el) =
             (inp(form.name.clone()), inp(form.classes.clone()), inp(form.instructions.clone()));
         let (path_inp, err, sub) = (form.path.clone(), form.error.clone(), form.submitting);
-        let folder = self.folder_row(
-            t,
-            path_inp,
-            "label-new-browse",
-            |this, _, cx| this.browse_new_label_folder(cx),
-            window,
-            cx,
-        );
+        let folder = (!edit).then(|| {
+            self.folder_row(
+                t,
+                path_inp,
+                "label-new-browse",
+                |this, _, cx| this.browse_new_label_folder(cx),
+                window,
+                cx,
+            )
+        });
         let body =
             vstack(12.)
                 .child(
@@ -118,16 +121,29 @@ impl FoloApp {
                         classes_preview.iter().enumerate().take(16).map(|(i, c)| class_pill(t, i, c)),
                     ))
                 })
-                .child(field_sm(t, "Source folder (optional)", folder))
+                .when(form.editing.as_ref().is_some_and(|j| j.counts.boxes > 0), |d| {
+                    d.child(
+                        sm(
+                            t.text_secondary,
+                            "Boxes keep their class position. Rename in place or add classes at the end.",
+                        )
+                        .wrap(),
+                    )
+                })
+                .when_some(folder, |d, folder| d.child(field_sm(t, "Source folder (optional)", folder)))
                 .child(field_sm(t, "Instructions for the agent (optional)", instr_el));
         self.label_form_card(
             t,
-            "New labeling job",
+            if edit { "Edit labeling job" } else { "New labeling job" },
             body,
             err.as_ref(),
-            "label-new",
+            if edit { "label-edit" } else { "label-new" },
             sub,
-            ("Creating…", "Create job", "icons/plus.svg", "Creating labeling job"),
+            if edit {
+                ("Saving…", "Save changes", "icons/check.svg", "Saving job changes")
+            } else {
+                ("Creating…", "Create job", "icons/plus.svg", "Creating labeling job")
+            },
             4.,
             |this, w, cx| this.close_new_label_job(w, cx),
             |this, _, cx| this.submit_new_label_job(cx),

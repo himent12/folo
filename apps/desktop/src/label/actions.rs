@@ -5,13 +5,62 @@ use folo_ui::{AppContext, Context, Entity, FocusHandle, Focusable, Window};
 use super::editor::{EditTool, PendingImageSwitch};
 use super::sync::{route_label, upsert_by_id};
 use super::{
-    AddFolderForm, ExportDatasetForm, LABEL_VAL_FRACTIONS, NewLabelJobForm, SelectedBox, filter_label_images,
+    AddFolderForm, ExportDatasetForm, LABEL_VAL_FRACTIONS, LabelJobForm, SelectedBox, filter_label_images,
     validate_new_job,
 };
 use crate::api::*;
 use crate::app::{FoloApp, Route, act};
 use crate::input::TextInput;
 use crate::ui::Tone;
+
+// The native text field is single-line. Keep the original line breaks on
+// the server whenever the displayed instructions have not been edited.
+fn inline_instructions(text: &str) -> String {
+    text.lines().collect::<Vec<_>>().join(" ")
+}
+
+fn job_edits(
+    before: &LabelJob,
+    current: Option<&LabelJob>,
+    name: String,
+    classes: Vec<String>,
+    instructions: String,
+    dirty: bool,
+) -> Result<UpdateLabelJob, &'static str> {
+    let current = current.ok_or("The job is no longer available.")?;
+    if current.status.is_active() {
+        return Err("Wait for the agent to finish before changing the job.");
+    }
+    let req = UpdateLabelJob {
+        name: (name != before.name).then_some(name),
+        classes: (classes != before.classes).then_some(classes),
+        instructions: (instructions != inline_instructions(&before.instructions)).then_some(instructions),
+    };
+    if (req.name.is_some() && current.name != before.name)
+        || (req.classes.is_some() && current.classes != before.classes)
+        || (req.instructions.is_some() && current.instructions != before.instructions)
+    {
+        return Err("This field changed on the server. Reopen Edit job to see the latest value.");
+    }
+    if let Some(next) = &req.classes {
+        if dirty {
+            return Err("Save or discard your box edits before changing classes.");
+        }
+        if current.counts.boxes > 0
+            && (next.len() < current.classes.len()
+                || next.iter().enumerate().any(|(i, c)| {
+                    current
+                        .classes
+                        .iter()
+                        .enumerate()
+                        .any(|(j, old)| i != j && old.to_lowercase() == c.to_lowercase())
+                }))
+        {
+            return Err("Boxes use class positions. Rename in place or append classes at the end.");
+        }
+    }
+    Ok(req)
+}
 
 enum LabelFormKind {
     NewJob,
@@ -534,14 +583,36 @@ impl FoloApp {
         (self.label.form_seq, input, ret)
     }
 
+    /// Open job details for an idle job. Keep the original values for a partial PUT.
+    pub fn edit_label_job(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(job) = self.label_job_by_id(id).cloned() else { return };
+        if job.status.is_active() || self.label.editor.is_dirty() || self.label.new_job.is_some() {
+            return;
+        }
+        self.label.add_folder = None;
+        self.label.export_ds = None;
+        self.label.confirm_delete_job = None;
+        self.open_job_fields(Some(job), window, cx);
+    }
+
     /// Opens the inline New labeling job form.
     pub fn open_new_label_job(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.label_on() {
             return;
         }
-        let (seq, name, return_focus) =
-            self.begin_label_form(&["label-new", "label-empty-new"], "e.g. street-scenes", None, window, cx);
-        self.label.new_job = Some(NewLabelJobForm {
+        self.open_job_fields(None, window, cx);
+    }
+
+    fn open_job_fields(&mut self, editing: Option<LabelJob>, window: &mut Window, cx: &mut Context<Self>) {
+        let (seq, name, return_focus) = self.begin_label_form(
+            &["label-new", "label-empty-new", "label-edit"],
+            "e.g. street-scenes",
+            editing.as_ref().map(|j| j.name.clone()),
+            window,
+            cx,
+        );
+        let form = LabelJobForm {
+            editing,
             seq,
             name,
             classes: cx.new(|cx| TextInput::new("car, person, bicycle", cx)),
@@ -553,14 +624,20 @@ impl FoloApp {
             submitting: false,
             touched: false,
             error: None,
-        });
+        };
+        if let Some(job) = &form.editing {
+            form.classes.update(cx, |i, cx| i.set_text(job.classes.join(", "), cx));
+            form.instructions.update(cx, |i, cx| i.set_text(inline_instructions(&job.instructions), cx));
+        }
+        self.label.new_job = Some(form);
         cx.notify();
     }
 
-    /// Closes the New labeling job form and restores focus.
+    /// Closes the job form and restores focus.
     pub fn close_new_label_job(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let ret = self.label.new_job.take().and_then(|f| f.return_focus);
-        self.restore_label_focus(ret, "label-new", window, cx);
+        let Some(f) = self.label.new_job.take() else { return };
+        let key = if f.editing.is_some() { "label-edit" } else { "label-new" };
+        self.restore_label_focus(f.return_focus, key, window, cx);
     }
 
     /// Closes the Add folder form and restores focus.
@@ -601,6 +678,39 @@ impl FoloApp {
         };
         (form.submitting, form.error) = (true, None);
         let seq = form.seq;
+        if let Some(original) = form.editing.clone() {
+            let result = job_edits(
+                &original,
+                self.label_job_by_id(&original.id),
+                name,
+                classes,
+                instructions,
+                self.label.editor.is_dirty(),
+            );
+            let req = match result {
+                Ok(req) => req,
+                Err(msg) => {
+                    self.fail_label_form(LabelFormKind::NewJob, seq, ApiError::new("invalid_body", msg), cx);
+                    return cx.notify();
+                }
+            };
+            let id = original.id;
+            let seen = self.job_event_seq(&id);
+            cx.notify();
+            self.fetch_label(
+                cx,
+                move |api| api.update_label_job(&id, &req),
+                move |this, r, cx| match r {
+                    Ok(job) => {
+                        this.label.new_job.take_if(|f| f.seq == seq);
+                        this.upsert_label_job_if_fresh(job, seen);
+                        this.toast(Tone::Accent, "Labeling job updated", None, cx);
+                    }
+                    Err(e) => this.fail_label_form(LabelFormKind::NewJob, seq, e, cx),
+                },
+            );
+            return;
+        }
         let req =
             CreateLabelJob { name, classes, instructions, path: (!path_raw.is_empty()).then_some(path_raw) };
         cx.notify();
@@ -636,6 +746,9 @@ impl FoloApp {
 
     /// Opens the inline Add folder form for `job_id`.
     pub fn open_add_label_folder(&mut self, job_id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if self.label.new_job.is_some() {
+            return;
+        }
         self.label.export_ds = None;
         let (seq, path, return_focus) = self.begin_label_form(
             &["label-add-folder", "label-imgs-empty-add"],
@@ -699,6 +812,9 @@ impl FoloApp {
 
     /// Opens the inline Export dataset form for `job`.
     pub fn open_export_label_dataset(&mut self, job: &LabelJob, window: &mut Window, cx: &mut Context<Self>) {
+        if self.label.new_job.is_some() {
+            return;
+        }
         self.label.add_folder = None;
         let (seq, name, return_focus) =
             self.begin_label_form(&["label-export-open"], "Dataset name", Some(job.name.clone()), window, cx);

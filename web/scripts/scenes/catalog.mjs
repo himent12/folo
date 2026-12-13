@@ -193,6 +193,7 @@ export const labelScenes = [
   { name: 'label-job-fresh', path: '/datasets/label?new=1', viewports: VP_DTM, setup: async (page) => (await fillNewJob(page, 'car, person'), await page.locator('dialog[open] button[type="submit"]').click(), await until(page, '.zone'), park(page, 500)) },
   .../** @type {[string, string, readonly import('../scenes.mjs').Viewport[]][]} */ ([
     ['label-job-pending', '/datasets/label/lb_7c21', VP_ALL], ['label-job-running', '/datasets/label/lb_3f9a?show=pending', VP_ALL],
+    ['label-job-class', '/datasets/label/lb_51d0?show=review&class=1', [...VP_ALL, 'small']],
     ['label-job-review', '/datasets/label/lb_51d0', VP_ALL], ['label-job-failed', '/datasets/label/lb_9e44', VP_DTM],
   ]).map(([name, path, viewports]) => /** @type {Scene} */ ({ name, path, fullPage: false, viewports, setup: tiles })),
   { name: 'label-editor', path: '/datasets/label/lb_51d0?image=5', fullPage: false, viewports: VP_ALL, setup: async (page) => (await until(page, 'dialog[open] .boxes button'), await page.clock.runFor(800), await page.locator('dialog[open] .boxes button').first().click(), park(page)) },

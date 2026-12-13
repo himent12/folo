@@ -46,6 +46,10 @@ images you may not share with them.
    Drag from the centre of a small box to move it, or from a handle to resize it. The header counts unsaved
    boxes as you work. Use **Next unlabeled** to jump to an image that still needs boxes.
 
+   To check one class at a time, choose a class and a status above the grid. The status counts and
+   the editor’s previous and next buttons follow that selection. **Show all** clears both filters
+   when they have no matches.
+
    With a keyboard, press `1`–`9` (or click the quick class
    bar) to switch the active drawing class or reclassify the selected box, `D` to duplicate the selected box, `P` (or
    **Copy prev**) to copy boxes from the nearest preceding labeled image in the current filter (falling back to the
@@ -66,7 +70,11 @@ images you may not share with them.
 
 ## Review in FOLO Desktop
 
-Open **Labeling**, choose a job and filter the images by review status or class. Use the numbered colour
+Open **Labeling** and choose a job. Between agent runs, use **Edit job** to change its name,
+classes or instructions. Once boxes exist, rename classes in place or add classes at the end.
+Each box keeps the same class index. Save box edits before changing the job.
+
+You can filter the images by review status and class. Use the numbered colour
 buttons to choose a drawing class or reclassify the selected box. Short windows and jobs with more than
 three classes use a swatch menu to leave room for the box list. On Windows, assistive tools can select
 numbered boxes and read each box's class number, dimensions and selection state.

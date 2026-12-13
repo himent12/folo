@@ -111,6 +111,85 @@ fn validation_routing_palette_job_crud_and_unsupported_backends() {
 }
 
 #[test]
+fn edits_keep_box_indices_and_preserve_unrelated_changes_when_reopened() {
+    let api = mock();
+    let mut h = AppHarness::open_api_keys(api.clone(), 1120., 720., Mode::Dark);
+    h.nav(Route::LabelJob(JOB.into()));
+    let before = h.read(|t| t.label_job_by_id(JOB).unwrap().clone());
+    assert!(before.counts.boxes > 0 && before.classes.len() > 1);
+    h.activate_settle("label-edit");
+    h.assert_mounted(&["label-edit-submit", "label-edit-cancel"]);
+    let mut swapped = before.classes.clone();
+    swapped.swap(0, 1);
+    for text in ["missing classes".to_string(), swapped.join(", ")] {
+        h.act_settle(|t, cx| {
+            let f = t.label.new_job.as_ref().unwrap();
+            t.set_text(&f.classes, &text, cx);
+            t.submit_label_form(cx);
+        });
+        h.check(|t| {
+            t.label
+                .new_job
+                .as_ref()
+                .unwrap()
+                .error
+                .as_ref()
+                .is_some_and(|e| e.message.contains("class position"))
+        });
+    }
+    let mut changed = before.classes.clone();
+    changed[0] = "seal".into();
+    changed.push("scratch".into());
+    h.act_settle(|t, cx| {
+        let f = t.label.new_job.as_ref().unwrap();
+        t.set_text(&f.name, "Seal review", cx);
+        t.set_text(&f.classes, &changed.join(", "), cx);
+        t.set_text(&f.instructions, "Mark the outer rim.", cx);
+        t.submit_label_form(cx);
+    });
+    h.check(|t| t.label.new_job.is_none());
+    let saved = api.label_jobs().unwrap().into_iter().find(|j| j.id == JOB).unwrap();
+    assert_eq!(saved.name, "Seal review");
+    assert_eq!(saved.classes, changed);
+    assert_eq!(saved.instructions, "Mark the outer rim.");
+    assert_eq!(saved.counts.boxes, before.counts.boxes);
+
+    h.nav(Route::LabelJobs);
+    h.nav(Route::LabelJob(JOB.into()));
+    h.activate_settle("label-edit");
+    let update = crate::api::UpdateLabelJob {
+        instructions: Some("Mark the rim.\nSkip shadows.".into()),
+        ..Default::default()
+    };
+    api.update_label_job(JOB, &update).unwrap();
+    h.act_settle(|t, cx| {
+        t.label.jobs = t.store.api.label_jobs().into();
+        let f = t.label.new_job.as_ref().unwrap();
+        t.set_text(&f.instructions, "Overwrite", cx);
+        t.submit_label_form(cx);
+    });
+    h.check(|t| {
+        t.label
+            .new_job
+            .as_ref()
+            .unwrap()
+            .error
+            .as_ref()
+            .is_some_and(|e| e.message.contains("changed on the server"))
+    });
+    h.press_settle("escape");
+    h.assert_route(Route::LabelJob(JOB.into()));
+    h.activate_settle("label-edit");
+    h.act_settle(|t, cx| {
+        t.set_text(&t.label.new_job.as_ref().unwrap().name, "Seals", cx);
+        t.submit_label_form(cx);
+    });
+    let final_job = api.label_jobs().unwrap().into_iter().find(|j| j.id == JOB).unwrap();
+    assert_eq!(final_job.name, "Seals");
+    assert_eq!(final_job.instructions, "Mark the rim.\nSkip shadows.");
+}
+
+#[test]
 fn review_workspace_keyboard_mutations_conflicts_agent_and_export() {
     let api = mock();
     let mut h = AppHarness::open_api_keys(api.clone(), 1280., 800., Mode::Light);

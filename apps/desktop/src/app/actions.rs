@@ -14,7 +14,12 @@ impl FoloApp {
         self.store.runs.ready_mut()?.iter_mut().find(|r| r.id == id)
     }
 
-    fn require_server(&mut self, title: &'static str, body: &'static str, cx: &mut Context<Self>) -> bool {
+    pub(super) fn require_server(
+        &mut self,
+        title: &'static str,
+        body: &'static str,
+        cx: &mut Context<Self>,
+    ) -> bool {
         if self.server_mode == ServerMode::Mock {
             self.toast(Tone::Info, title, Some(body.into()), cx);
             return false;
@@ -110,48 +115,6 @@ impl FoloApp {
                 }
             },
         );
-    }
-
-    /// Prompts for a local dataset folder and registers it with `folo serve`.
-    pub fn add_dataset_folder(&mut self, cx: &mut Context<Self>) {
-        if !self.require_server(
-            "Registering folders needs folo serve",
-            "The built-in demo has a fixed set of datasets.",
-            cx,
-        ) {
-            return;
-        }
-        let rx = cx.prompt_for_paths(folo_ui::PathPromptOptions {
-            files: false,
-            directories: true,
-            multiple: false,
-            prompt: Some("Add dataset".into()),
-        });
-        cx.spawn(async move |this, cx| {
-            if let Some(p) = picked(&this, rx.await, cx) {
-                this.update(cx, |this, cx| {
-                    let path = p.to_string_lossy().to_string();
-                    let folder = p.file_name().map_or(path.clone(), |n| n.to_string_lossy().to_string());
-                    this.toast(
-                        Tone::Info,
-                        format!("Indexing {folder}"),
-                        Some("Reading every image header…".into()),
-                        cx,
-                    );
-                    let req = RegisterDataset { name: None, path, format: Default::default() };
-                    this.fetch(
-                        cx,
-                        move |api| api.register_dataset(&req),
-                        |this, r, cx| match r {
-                            Ok(ds) => this.dataset_added(ds, "Added", cx),
-                            Err(e) => this.toast_api_err(e, cx),
-                        },
-                    );
-                })
-                .ok();
-            }
-        })
-        .detach();
     }
 
     pub(super) fn dataset_added(&mut self, ds: Dataset, verb: &str, cx: &mut Context<Self>) {

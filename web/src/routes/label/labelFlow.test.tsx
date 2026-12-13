@@ -25,7 +25,7 @@ import { AddImagesDialog, DatasetDialog, JobDialog, type DatasetDialogProps, typ
 import Editor from './Editor';
 import ImagesArea, { LabelTile, type Show } from './ImagesArea';
 import UploadStatus, { Uploads } from './UploadStatus';
-import { button, click, deferred, makeLabelImage, openJobPage, pressKey, q, qa, settle, submitForm, tick, typeInput, until, useLabelDom } from './testHelpers';
+import { button, byAria, click, deferred, makeLabelImage, openEditor, openJobPage, pressKey, q, qa, settle, submitForm, tick, typeInput, until, useLabelDom } from './testHelpers';
 
 const env = useLabelDom();
 const noop = () => {};
@@ -300,6 +300,28 @@ describe('Labeling dialogs (JobDialog, AddImagesDialog, DatasetDialog)', () => {
 describe('LabelJob page states and LabelJobs list/?new=1', () => {
   const primaries = () => qa('.btn.primary').filter((b) => !b.closest('dialog:not([open])'));
   const dialogOpen = () => qa<HTMLDialogElement>('dialog').some((d) => d.open && d.textContent?.includes('New labeling job'));
+
+  it('steps through the intersection of class and review status and clears an empty selection', async () => {
+    const job = (await env.api.labelJobs())[0]!;
+    const imgs = (await env.api.labelImages(job.id, { limit: 4 })).images.slice(0, 4).map((im, i) => ({
+      ...im, status: 'labeled' as const, reviewed: i === 2,
+      boxes: [{ class: i === 1 ? 1 : 0, x1: 10, y1: 10, x2: 40, y2: 40 }],
+    }));
+    vi.spyOn(env.api, 'labelJob').mockResolvedValue({ ...job, run: null, classes: ['bolt', 'nut'] });
+    vi.spyOn(env.api, 'labelImages').mockResolvedValue({ images: imgs, total: imgs.length });
+    vi.spyOn(env.api, 'labelEvents').mockImplementation(() => noop);
+    await openEditor(env, imgs[0]!.id, job.id, '&show=review&class=0');
+    click(byAria('Next image'));
+    await until(() => router.route.query.get('image') === imgs[3]!.id, 'next unreviewed bolt');
+    expect([router.route.query.get('class'), router.route.query.get('show')]).toEqual(['0', 'review']);
+    expect(byAria('Next image').disabled).toBe(true);
+
+    goRoute('/datasets/label/' + job.id + '?show=failed&class=0');
+    await until(() => button('Show all'), 'no matches');
+    expect(text()).toContain('“bolt” box');
+    click(button('Show all'));
+    await until(() => !router.route.query.has('class') && !router.route.query.has('show'), 'clear both filters');
+  });
 
   it('renders idle, running, completed, failed, unsupported, and missing job page states', async () => {
     await openJobPage(env, '/datasets/label/lb_7c21');

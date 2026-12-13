@@ -483,6 +483,8 @@ impl FoloApp {
             self.close_connect(window, cx);
         } else if self.new_run.is_some() {
             self.close_new_run(window, cx);
+        } else if self.register.is_some() {
+            self.close_register(window, cx);
         } else if self.synth.is_some() {
             self.close_synth(window, cx);
         } else if self.inspector.is_some() {

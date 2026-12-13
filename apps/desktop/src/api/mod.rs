@@ -264,6 +264,7 @@ pub trait Backend: Send + Sync + 'static {
     unsupported_methods! { ApiError::new("not_supported", "This server does not run coding agents");
         fn label_agents(&self) -> ApiResult<Vec<LabelAgent>>;
         fn label_jobs(&self) -> ApiResult<Vec<LabelJob>>;
+        fn update_label_job(&self, _id: &str, _req: &UpdateLabelJob) -> ApiResult<LabelJob>;
         fn create_label_job(&self, _req: &CreateLabelJob) -> ApiResult<LabelJob>;
         fn delete_label_job(&self, _id: &str) -> ApiResult<()>;
         fn import_label_images(&self, _id: &str, _req: &ImportLabelImages) -> ApiResult<LabelImagesAdded>;
@@ -383,9 +384,9 @@ pub mod types {
         Split, Splits, StartBenchEntry, StartBenchLoop, StartLabeling, StatusEvent, Step, SyntheticDataset,
         SyntheticWorldDataset, SystemInfo, SystemResponse, TensorCoreSupport, ThroughputSource,
         ThroughputTable, Timing, TrainConfig, TrainThroughput, TransferProgress, UpdateBench,
-        UpdateLabelImage, ValMetrics, WorldAction, WorldActionSpace, WorldArch, WorldBestEpoch, WorldDataset,
-        WorldDatasetFormat, WorldDatasetList, WorldDatasetStats, WorldEnvInfo, WorldEnvList,
-        WorldEpisodeDetail, WorldEpisodePage, WorldEpisodeSummary, WorldEpoch, WorldEvalReport,
+        UpdateLabelImage, UpdateLabelJob, ValMetrics, WorldAction, WorldActionSpace, WorldArch,
+        WorldBestEpoch, WorldDataset, WorldDatasetFormat, WorldDatasetList, WorldDatasetStats, WorldEnvInfo,
+        WorldEnvList, WorldEpisodeDetail, WorldEpisodePage, WorldEpisodeSummary, WorldEpoch, WorldEvalReport,
         WorldEvalRequest, WorldExportFormat, WorldExportResult, WorldExportSpec, WorldHorizonMetric,
         WorldLoss, WorldModel, WorldModelList, WorldOdeSolver, WorldResetRequest, WorldRolloutBranch,
         WorldRolloutRequest, WorldRolloutResponse, WorldRun, WorldRunList, WorldRunMetrics, WorldSession,

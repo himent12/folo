@@ -75,7 +75,21 @@ export default function LabelJob() {
   effect(() => { setCrumbs({ label: 'Labeling', path: '/datasets/label' }, { label: job.get()?.name ?? id.get() }); });
 
   const { setQuery, isBacking } = useQueryPatch('label-job', () => id.peek(), (x) => `/datasets/label/${encodeURIComponent(x)}`, 'labeljob.from');
-  const shown = computed(() => (show.get() === 'all' ? live.images : live.images.filter((i) => inFilter(i, show.get()))));
+  const classId = computed(() => {
+    const raw = router.route.query.get('class');
+    if (!raw || !/^(0|[1-9]\d*)$/.test(raw)) return null;
+    const index = Number(raw);
+    return index < (job.get()?.classes.length ?? 0) ? index : null;
+  });
+  const matching = computed(() => {
+    const cls = classId.get();
+    return cls === null ? live.images : live.images.filter((i) => i.boxes.some((b) => b.class === cls));
+  });
+  // The editor must step through exactly the sequence shown in the tile grid.
+  const shown = computed(() => {
+    const status = show.get();
+    return status === 'all' ? matching.get() : matching.get().filter((i) => inFilter(i, status));
+  });
   const reviewed = computed(() => live.images.reduce((n, i) => n + (i.status === 'labeled' && i.reviewed ? 1 : 0), 0));
 
   effect(() => {
@@ -248,7 +262,10 @@ export default function LabelJob() {
             <div class="work" class:review-first={datasetNext.get() || j().counts.images === 0}>
               <div class="main">
                 <ImagesArea
-                  jobId={j().id} classes={j().classes} images={live.images} show={show.get()} uploads={uploads}
+                  jobId={j().id} classes={j().classes} images={matching.get()} show={show.get()} uploads={uploads}
+                  filter={{ classId: classId.get(), total: live.images.length, shown: shown.get() }}
+                  onclass={(value) => setQuery({ class: value })}
+                  onclear={() => setQuery({ class: null, show: null })}
                   onshow={(s) => setQuery({ show: s === 'all' ? null : s })}
                   onopen={(imageId) => setQuery({ image: imageId }, !imageParam.peek())}
                   onbrowse={() => fileInput?.click()} onadd={openAdd}

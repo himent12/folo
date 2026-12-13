@@ -334,6 +334,7 @@ impl FoloApp {
             (self.cloud.connect, self.cloud.disconnect, self.cloud.terminate) = (None, None, None);
             self.new_run_draft =
                 self.new_run.take().and_then(|f| self.keep_draft(f)).or(self.new_run_draft.take());
+            self.register = None;
             self.synth = None;
             self.take_inspector(cx);
             self.overlay_return = None;
@@ -519,6 +520,8 @@ impl FoloApp {
             self.submit_connect(w, cx);
         } else if self.new_run.is_some() {
             self.submit_new_run(w, cx);
+        } else if self.register.is_some() {
+            self.submit_register(cx);
         } else if self.synth.is_some() {
             self.submit_synth(w, cx);
         } else if !self.modal_open()

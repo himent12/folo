@@ -396,9 +396,10 @@ impl FoloApp {
         (l.selected_image, l.pending_advance, l.zoom, l.pan, l.scope) =
             (None, None, 1.0, (0., 0.), LabelScope::Unlabeled);
         l.editor.reset();
-        if !matches!(&self.route, Route::LabelJobs) {
-            l.new_job = None;
-        }
+        l.new_job.take_if(|f| match &f.editing {
+            None => !matches!(self.route, Route::LabelJobs),
+            Some(job) => open_job.as_deref() != Some(&job.id),
+        });
         l.add_folder.take_if(|f| open_job.as_deref() != Some(f.job.as_str()));
         l.export_ds.take_if(|f| open_job.as_deref() != Some(f.job.as_str()));
         match &self.route {

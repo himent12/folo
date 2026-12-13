@@ -87,7 +87,7 @@ impl FoloApp {
             } else {
                 ui.pri("ov-empty-ds", "Add dataset", Some("icons/plus.svg"), |this, w, cx| {
                     this.navigate(Route::Datasets, w, cx);
-                    this.add_dataset_folder(cx);
+                    this.add_dataset_folder(w, cx);
                 })
             }
         });

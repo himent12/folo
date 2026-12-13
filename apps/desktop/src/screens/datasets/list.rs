@@ -115,8 +115,8 @@ impl FoloApp {
                     this.open_synth(w, cx)
                 })
                 .into_any_element(),
-                ui.pri("ds-add", "Add dataset", Some("icons/folder-open.svg"), |this, _, cx| {
-                    this.add_dataset_folder(cx)
+                ui.pri("ds-add", "Add dataset", Some("icons/folder-open.svg"), |this, w, cx| {
+                    this.add_dataset_folder(w, cx)
                 })
                 .into_any_element(),
             ]

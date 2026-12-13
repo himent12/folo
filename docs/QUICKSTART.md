@@ -233,6 +233,9 @@ folo serve                      # http://127.0.0.1:7878
 - **First run.** On an empty Overview, choose **Add dataset** for a YOLO or COCO folder, or **Generate sample set**
   for labeled shapes. The bolt, nut and washer illustrate how boxes work. Switch **Show boxes** off to see the
   original image. Studio and Desktop both keep this example local and separate from your training data.
+- **Server folders.** In Studio or Desktop, enter the path as the server sees it. Desktop’s **Browse**
+  fills in a folder on this computer. Choose **Auto**, **YOLO** or **COCO** and optionally give the dataset
+  a name. A rejected path stays in the form so you can correct it.
 - **Train and inspect.** Open a dataset and choose **Train on this dataset**. Follow validation scores on Overview.
   **So far** focuses on measured epochs. **All** shows the planned run. Open the run for validation samples,
   per-class mAP and logs, then try a saved model on a new image in the Playground.
