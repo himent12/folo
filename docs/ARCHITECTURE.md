@@ -466,7 +466,9 @@ diagnostics panel with live ping latency and sanitized report copy. See [web/REA
 ### FOLO Desktop
 `apps/desktop/`: a native Rust app on folo-ui, its own UI framework (below), with the same design language and main
 screens as Studio (Overview, Datasets, Runs, Models, Benchmarks, Playground, Agent Labeling, World Models and Settings).
-Both support run and benchmark comparisons and importing external predictions. Desktop talks to a local `folo serve` over the same API
+Both compare runs, trained models and benchmark entries and support importing external predictions.
+Trained model comparison (`web/src/routes/modelCompare/` and `apps/desktop/src/screens/models/compare/`) combines
+saved model metrics with per-class AP from each model's `/eval` report. Desktop talks to a local `folo serve` over the same API
 (it can spawn one), so the engine and the UI stay decoupled, and Settings provides a direct Studio handoff alongside a
 themes-folder shortcut and saved server URL. Keyboard navigation covers `Ctrl+K` palette, `Ctrl+1–8` screens (`Ctrl+5`
 Benchmarks, `Ctrl+6` Playground, `Ctrl+7` Agent Labeling, `Ctrl+8` World Models), `Ctrl+,` Settings, `Ctrl+B` manual sidebar collapse, and `Alt+←/→` back/forward.

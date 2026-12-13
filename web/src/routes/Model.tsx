@@ -3,6 +3,7 @@ import ArrowLeft from '$icons/arrow-left';
 import ChevronDown from '$icons/chevron-down';
 import Copy from '$icons/copy';
 import Download from '$icons/download';
+import GitCompare from '$icons/git-compare-arrows';
 import Play from '$icons/play';
 import ScanSearch from '$icons/scan-search';
 import TriangleAlert from '$icons/triangle-alert';
@@ -69,6 +70,7 @@ export default function Model() {
   const runId = computed(() => model.data?.run_id ?? null);
   const finetunePath = (mid: string) => `/runs/new?weights=${encodeURIComponent(mid)}`;
   const tryPath = (mid: string) => `/playground?model=${encodeURIComponent(mid)}`;
+  const comparePath = () => `/models/compare?ids=${encodeURIComponent(model.data!.id)}`;
 
   pageCommands((): PageCommand[] => {
     const m = model.data;
@@ -264,10 +266,11 @@ export default function Model() {
             actions={() => phone.current ? (
               <>
                 <Button variant="primary" icon={ScanSearch} aria-label="Try in Playground" href={href(tryPath(m().id))}>Try</Button>
-                <Menu label="More model actions" items={[...(m().fused !== true ? [{ label: 'Fine-tune', icon: Play, onclick: () => router.go(finetunePath(m().id)) }] : []), { label: 'Export', icon: Download, onclick: () => exportOpen.set(true) }]} />
+                <Menu label="More model actions" items={[{ label: 'Compare', icon: GitCompare, href: href(comparePath()) }, ...(m().fused !== true ? [{ label: 'Fine-tune', icon: Play, onclick: () => router.go(finetunePath(m().id)) }] : []), { label: 'Export', icon: Download, onclick: () => exportOpen.set(true) }]} />
               </>
             ) : (
               <>
+                <Button icon={GitCompare} href={href(comparePath())}>Compare</Button>
                 {m().fused !== true ? <Button icon={Play} href={href(finetunePath(m().id))}>Fine-tune</Button> : null}
                 <Button icon={Download} onclick={() => exportOpen.set(true)}>Export</Button>
                 <Button variant="primary" icon={ScanSearch} href={href(tryPath(m().id))}>Try in Playground</Button>

@@ -40,7 +40,7 @@ export const shortcutList: { keys: string; also?: string; label: string; group: 
   ]),
   ...grp('Charts', [
     ['ArrowLeft ArrowRight', 'Move the chart cursor (focused chart)'],
-    ['B', 'Make the next run or entry the baseline (Compare)', 1],
+    ['B', 'Make the next run, model or entry the baseline (Compare)', 1],
     ['1–4', 'Pin or unpin a run or entry (Compare)', 1],
     ['Escape', 'Unpin the highlighted run or entry (Compare)', 1],
     ['ArrowLeft ArrowRight', "Move through the confusion matrix's cells, paging its columns (focused matrix)"],
@@ -71,7 +71,7 @@ export const shortcutList: { keys: string; also?: string; label: string; group: 
 export function backPath(route: { name: string; params?: Record<string, string> }): string | null {
   const bench = `/benchmarks/${encodeURIComponent(route.params?.id ?? '')}`;
   const map: Record<string, string> = {
-    run: '/runs', 'run-compare': '/runs', model: '/models', dataset: '/datasets',
+    run: '/runs', 'run-compare': '/runs', model: '/models', 'model-compare': '/models', dataset: '/datasets',
     'label-job': '/datasets/label', benchmark: '/benchmarks',
     'bench-entry': bench, 'bench-compare': bench, 'bench-loop': `${bench}?tab=loops`,
   };

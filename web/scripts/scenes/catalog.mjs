@@ -1,7 +1,7 @@
 // Catalog & evaluation scenes: Datasets, Models, Agent labeling, and Vision benchmarks.
 import {
   btnClick, clickPark, clickWhen, imagesDecoded, park, pickOption, scrollTo, tabClick, tabTo, until, untilDrawn,
-  VP_ALL, VP_D, VP_DLM, VP_DM, VP_DTM, VP_M, VP_TM, VP_WIDE, wait, waitPark,
+  VP_ALL, VP_ALL_S, VP_D, VP_DLM, VP_DM, VP_DTM, VP_M, VP_TM, VP_WIDE, wait, waitPark,
 } from './drive.mjs';
 
 /** @typedef {import('playwright-core').Page} Page */
@@ -92,6 +92,30 @@ const mFast = (/** @type {string} */ name, /** @type {Partial<Scene>} */ extra =
 /** @type {Scene[]} */
 export const modelScenes = [
   { name: 'models', path: '/models', viewports: VP_ALL },
+  { name: 'model-compare', path: '/models/compare?ids=m_shapes_n,m_shapes_s', viewports: VP_ALL_S, fullPage: true, setup: waitPark('#model-ap table[aria-busy="false"]') },
+  {
+    name: 'model-compare-four', path: '/models/compare?ids=m_shapes_s,m_shapes_n,m_hard_s', viewports: VP_ALL_S, fullPage: true,
+    setup: async (page) => {
+      await pickOption(page, 'select[aria-label="Add model"]', 'm_shapes_e5');
+      await until(page, '#compare-model-3');
+      await page.getByRole('button', { name: 'Set shapes-n-best as baseline' }).click();
+      await page.getByRole('radio', { name: 'AP50', exact: true }).click();
+      await until(page, '#model-ap table[aria-busy="false"]');
+      await park(page);
+    },
+  },
+  { name: 'model-compare-missing', path: '/models/compare?ids=m_gone,m_mini_n,m_fast_n', viewports: VP_DM, fullPage: true, setup: waitPark('#model-ap table[aria-busy="false"]') },
+  {
+    name: 'model-compare-export', path: '/models', viewports: VP_DM, fullPage: false,
+    setup: async (page) => {
+      await clickWhen(page, 'a[aria-label="Compare models"]');
+      await clickWhen(page, 'button[aria-label="Export model comparison"]:enabled');
+      await until(page, '[role="menuitem"]');
+      await park(page, 300);
+    },
+  },
+  { name: 'model-compare-empty', path: '/models/compare', search: 'scenario=empty', viewports: VP_DM, setup: waitPark('main .empty') },
+  { name: 'model-compare-error', path: '/models/compare', search: 'scenario=error', viewports: VP_DM, setup: waitPark('main button:has-text("Retry")') },
   mFast('model-detail', { viewports: VP_WIDE, setup: waitModel }),
   {
     name: 'model-coco-table-scrolled', path: '/models/m_coco_s', viewports: ['desktop', 'wide'], fullPage: false, keepScroll: true,

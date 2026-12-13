@@ -3,7 +3,7 @@ import { computed, signal } from 'fw';
 
 export type RouteName =
   | 'overview' | 'datasets' | 'dataset' | 'label-jobs' | 'label-job'
-  | 'runs' | 'run-new' | 'run-compare' | 'run' | 'models' | 'model'
+  | 'runs' | 'run-new' | 'run-compare' | 'run' | 'models' | 'model-compare' | 'model'
   | 'benchmarks' | 'benchmark' | 'bench-entry' | 'bench-compare' | 'bench-loop'
   | 'playground' | 'world' | 'settings' | 'not-found';
 export interface Route { name: RouteName; params: Record<string, string>; query: URLSearchParams; path: string; }
@@ -14,7 +14,8 @@ const table: [RouteName, RegExp, string[]][] = [
   ['overview', /^\/$/, []], ['datasets', /^\/datasets$/, []], ['label-jobs', /^\/datasets\/label$/, []],
   ['label-job', /^\/datasets\/label\/([^/]+)$/, ['id']], ['dataset', /^\/datasets\/([^/]+)$/, ['id']],
   ['runs', /^\/runs$/, []], ['run-new', /^\/runs\/new$/, []], ['run-compare', /^\/runs\/compare$/, []],
-  ['run', /^\/runs\/([^/]+)$/, ['id']], ['models', /^\/models$/, []], ['model', /^\/models\/([^/]+)$/, ['id']],
+  ['run', /^\/runs\/([^/]+)$/, ['id']], ['models', /^\/models$/, []], ['model-compare', /^\/models\/compare$/, []],
+  ['model', /^\/models\/([^/]+)$/, ['id']],
   ['benchmarks', /^\/benchmarks$/, []], ['bench-compare', /^\/benchmarks\/([^/]+)\/compare$/, ['id']],
   ['bench-entry', /^\/benchmarks\/([^/]+)\/entries\/([^/]+)$/, ['id', 'entryId']],
   ['bench-loop', /^\/benchmarks\/([^/]+)\/loops\/([^/]+)$/, ['id', 'loopId']],
@@ -24,7 +25,7 @@ const table: [RouteName, RegExp, string[]][] = [
 
 const SECTION: Partial<Record<RouteName, string>> = {
   dataset: 'datasets', 'label-job': 'label-jobs',
-  run: 'runs', 'run-new': 'runs', 'run-compare': 'runs', model: 'models',
+  run: 'runs', 'run-new': 'runs', 'run-compare': 'runs', model: 'models', 'model-compare': 'models',
   benchmark: 'benchmarks', 'bench-entry': 'benchmarks', 'bench-compare': 'benchmarks', 'bench-loop': 'benchmarks',
 };
 
