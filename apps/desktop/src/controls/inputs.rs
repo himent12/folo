@@ -388,6 +388,9 @@ impl FoloApp {
                     self.cancel_play_batch();
                 }
             }
+            "world-ep-frame" => {
+                self.world_seek_frame(at(0., self.world.inspector.last() as f32).round() as u32, cx)
+            }
             "sample-conf" => self.sample_conf = clamp_q(crate::screens::runs::SAMPLE_CONF),
             "model-cli-conf" => self.model_cli.predict_conf = clamp_q(crate::screens::models::MODEL_CLI_CONF),
             "model-cli-iou" => self.model_cli.predict_iou = clamp_q(crate::screens::models::MODEL_CLI_IOU),

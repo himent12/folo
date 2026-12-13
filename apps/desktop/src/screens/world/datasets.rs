@@ -1,5 +1,5 @@
 //! World Datasets tab: dataset table, inline Generate Synthetic form, delete action, and episode
-//! list preview for the selected dataset.
+//! inspector for the selected dataset.
 
 use folo_ui::prelude::FluentBuilder;
 use folo_ui::{AnyElement, Context, IntoElement, ParentElement, Styled, Window, div, px};
@@ -125,7 +125,10 @@ impl FoloApp {
             }
         };
 
-        let episodes_panel = self.world_episodes_preview_panel(t);
+        if let Some(id) = self.world.selected_dataset_id.clone() {
+            self.ensure_world_episodes(&id, cx);
+        }
+        let episodes_panel = self.world_episode_panel(t, window, cx);
 
         vstack(space::S_4).children(synth_form).child(table_panel).children(episodes_panel).into_any_element()
     }
@@ -206,63 +209,5 @@ impl FoloApp {
                 )
                 .into_any_element(),
         )
-    }
-
-    fn world_episodes_preview_panel(&self, t: &Theme) -> Option<AnyElement> {
-        let ds_id = self.world.selected_dataset_id.as_ref()?;
-        let ds = self.world.datasets.ready()?.datasets.iter().find(|d| &d.id == ds_id)?;
-        let header = panel_header(t, &format!("Episodes · {}", ds.name)).child(sm_tnum(
-            t.text_tertiary,
-            format!(
-                "{} train · {} val · {} fps",
-                int(ds.splits.train),
-                int(ds.splits.val),
-                ds.fps.round() as u32
-            ),
-        ));
-        let body: AnyElement = match self.world.episodes.get(ds_id) {
-            None | Some(Load::Idle | Load::Loading) => loading_rows(t, "world-ep-load", 3).into_any_element(),
-            Some(Load::Failed(e)) => {
-                div().p(px(space::S_4)).child(sm(t.danger_text, e.message.clone())).into_any_element()
-            }
-            Some(Load::Ready(page)) if page.episodes.is_empty() => {
-                div().p(px(space::S_4)).child(sm(t.text_tertiary, "No episodes recorded.")).into_any_element()
-            }
-            Some(Load::Ready(page)) => {
-                let head = world_table_head(t)
-                    .child(div().grow().child(th(t, "Episode")))
-                    .child(w_fix(space::S_16 + space::S_4).child(th(t, "Split")))
-                    .child(r_cell(space::S_16 + space::S_4, th(t, "Frames")))
-                    .child(r_cell(space::S_16 + space::S_6, th(t, "Total Reward")))
-                    .child(r_cell(space::S_16 + space::S_6, th(t, "Outcome")));
-                let rows = page.episodes.iter().take(10).map(|ep| {
-                    let rew = ep.total_reward.map_or_else(|| "–".into(), |r| format!("{r:+.2}"));
-                    let outcome = if ep.terminated {
-                        badge(t, "Terminated", Tone::Warning)
-                    } else {
-                        badge(t, "Full horizon", Tone::Neutral)
-                    };
-                    hstack(space::S_3)
-                        .h(px(tsize::ROW))
-                        .mx(px(space::S_1))
-                        .px(px(space::S_3))
-                        .rule_b(t)
-                        .child(div().grow().child(text(ty::SM, t.text_primary).child(ep.id.clone())))
-                        .child(w_fix(space::S_16 + space::S_4).child(badge(
-                            t,
-                            ep.split.label(),
-                            Tone::Neutral,
-                        )))
-                        .child(r_cell(
-                            space::S_16 + space::S_4,
-                            sm_tnum(t.text_secondary, int(ep.frames as u64)),
-                        ))
-                        .child(r_cell(space::S_16 + space::S_6, sm_tnum(t.text_primary, rew)))
-                        .child(r_cell(space::S_16 + space::S_6, outcome))
-                });
-                vstack(space::S_0).child(head).children(rows).into_any_element()
-            }
-        };
-        Some(panel_col(t).child(header).child(body).into_any_element())
     }
 }

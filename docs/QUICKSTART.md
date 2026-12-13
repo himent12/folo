@@ -244,7 +244,9 @@ folo serve                      # http://127.0.0.1:7878
   handle to adjust how much of the image each model covers. A and B count detections at the current
   settings. An extra detection might be a false positive, so check the boxes before choosing a model.
 - **World Models.** With an empty workspace, open **World Models** in Studio and choose **Generate dataset**.
-  Once a dataset is available, choose **New world run**. With a model ready, click or tab to the live frame in
+  In Studio or Desktop, open **World Models → Datasets** and select a recording. Frame zero is the starting
+  state. Move the slider to see which action led to each frame, the reward and whether the episode ended.
+  To train a model on the dataset, choose **New world run**. With a model ready, click or tab to the live frame in
   **Playground** to use the action keys. Press **Escape** to return focus to **Keyboard controls**.
   If **Previous frame** appears, the image is from the step shown in the warning. **Retry frame** tries
   to display the current step again without advancing the simulation. On a phone, **Back to frame**

@@ -36,6 +36,7 @@ export default function DatasetsTab(props: DatasetsTabProps) {
   const selectedId = signal<string | null>(null), episodes = signal<WorldEpisodeSummary[]>([]), epLoadedDatasetId = signal<string | null>(null);
   const epOffset = signal(0), epTotal = signal(0), epId = signal(''), epDetail = signal<WorldEpisodeDetail | null>(null);
   const frameIdx = signal(0), frameUrl = signal<string | null>(null), epLoading = signal(false), epError = signal<unknown>(null);
+  const pageRetry = signal(0), detailRetry = signal(0), frameRetry = signal(0), frameFailed = signal(false);
   const synthOpen = bindable(props, 'createOpen', false), synthName = signal('arena-synth'), synthEnv = signal('arena');
   const synthEpisodes = signal('64'), synthSteps = signal('64'), synthRes = signal('64'), synthSeed = signal('0');
   const synthBusy = signal(false), synthErr = signal<string | null>(null);
@@ -54,6 +55,7 @@ export default function DatasetsTab(props: DatasetsTabProps) {
 
   effect(() => {
     const id = selectedId.get();
+    void pageRetry.get();
     let offset = epOffset.get();
     if (id !== prevDsId) {
       prevDsId = id;
@@ -76,6 +78,7 @@ export default function DatasetsTab(props: DatasetsTabProps) {
   });
 
   effect(() => {
+    void detailRetry.get();
     const dsId = selectedId.get(), id = epId.get();
     if (!dsId || !id || epLoadedDatasetId.get() !== dsId || !episodes.get().some((e) => e.id === id)) {
       detailSeq++; epDetail.set(null); frameUrl.set(null); return;
@@ -91,24 +94,31 @@ export default function DatasetsTab(props: DatasetsTabProps) {
   });
 
   effect(() => {
-    const raw = epDetail.get()?.frame_urls[frameIdx.get()];
+    void frameRetry.get();
+    const detail = epDetail.get(), raw = detail?.frame_urls[frameIdx.get()];
+    frameFailed.set(!!detail && !raw);
     if (!raw) { frameSeq++; frameUrl.set(null); return; }
     frameUrl.set(null);
     const seq = ++frameSeq, api = hub.api;
     let cancelled = false;
-    void api.worldFrameUrl(raw).then((u) => { if (!cancelled && seq === frameSeq) frameUrl.set(u); }, () => {});
+    void api.worldFrameUrl(raw).then(
+      (u) => { if (!cancelled && seq === frameSeq) { frameUrl.set(u); frameFailed.set(!u); } },
+      () => { if (!cancelled && seq === frameSeq) frameFailed.set(true); },
+    );
     return () => { cancelled = true; };
   });
 
   const envOptions = computed(() =>
     (props.envs.length ? props.envs : [{ id: 'arena', name: 'Arena' }, { id: 'breakout', name: 'Breakout' }, { id: 'drive', name: 'Drive' }]).map((e) => ({ value: e.id, label: e.name })));
   const episodeOptions = computed(() => episodes.get().map((e) => ({ value: e.id, label: `${e.id} · ${e.split} · ${e.frames} frames` })));
+  // Frame zero is the reset observation. Transition i produces frame i + 1.
   const currentAction = computed(() => {
-    const d = epDetail.get(), i = frameIdx.get();
-    return !d || i >= d.actions.length ? 'End of episode' : formatAction(selectedDataset.get()?.action_space, d.actions[i]!);
+    const i = frameIdx.get() - 1, action = epDetail.get()?.actions[i];
+    if (i < 0) return 'Initial frame';
+    return action === undefined ? '—' : formatAction(selectedDataset.get()?.action_space, action).replaceAll('_', ' ');
   });
-  const currentReward = computed(() => { const d = epDetail.get(), i = frameIdx.get(); return d?.rewards && i < d.rewards.length ? d.rewards[i]! : null; });
-  const currentDone = computed(() => { const d = epDetail.get(), i = frameIdx.get(); return d?.dones && i < d.dones.length ? d.dones[i]! : null; });
+  const currentReward = computed(() => epDetail.get()?.rewards?.[frameIdx.get() - 1] ?? null);
+  const currentDone = computed(() => epDetail.get()?.dones?.[frameIdx.get() - 1] ?? null);
 
   async function submitSynthetic(e: SubmitEvent) {
     e.preventDefault();
@@ -223,11 +233,20 @@ export default function DatasetsTab(props: DatasetsTabProps) {
             ) : null}
           </div>
           {epError.get() ? (
-            <ErrorState compact error={epError.get()} title="Could not load episode" />
+            <ErrorState compact error={epError.get()} title="Could not load episode"
+              retry={() => (epId.get() ? detailRetry : pageRetry).set((n) => n + 1)} />
           ) : epDetail.get() ? (
             <div class="inspector" data-episode-inspector>
               <div class="scrubber-stage">
-                {frameUrl.get() ? <img class="ep-frame" src={frameUrl.get()!} alt={`Episode ${epDetail.get()!.id} frame ${frameIdx.get()}`} /> : <div class="ep-frame blank" />}
+                {frameFailed.get() ? (
+                  <div class="ep-frame recovery" role="status">
+                    <span>Frame unavailable</span>
+                    <Button size="sm" onclick={() => frameRetry.set((n) => n + 1)}>Retry frame</Button>
+                  </div>
+                ) : frameUrl.get() ? (
+                  <img class="ep-frame" src={frameUrl.get()!} alt={`Episode ${epDetail.get()!.id} frame ${frameIdx.get()}`}
+                    onerror={(event) => { if (event.currentTarget.isConnected && event.currentTarget.getAttribute('src') === frameUrl.peek()) frameFailed.set(true); }} />
+                ) : <div class="ep-frame blank" aria-busy="true" />}
               </div>
               <div class="scrubber-meta">
                 <div class="episode-name">
@@ -246,7 +265,7 @@ export default function DatasetsTab(props: DatasetsTabProps) {
                 <dl class="step-facts">
                   <div><dt>Action</dt><dd>{currentAction.get()}</dd></div>
                   <div><dt>Reward</dt><dd class="num">{currentReward.get() !== null ? num(currentReward.get(), 3) : '—'}</dd></div>
-                  {currentDone.get() !== null ? <div><dt>Done</dt><dd>{currentDone.get() ? 'Yes' : 'No'}</dd></div> : null}
+                  <div><dt>Done</dt><dd>{currentDone.get() === null ? '—' : currentDone.get() ? 'Yes' : 'No'}</dd></div>
                 </dl>
               </div>
             </div>
@@ -302,6 +321,7 @@ css`
   .inspector { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 2fr); gap: var(--space-6); align-items: center; }
   .scrubber-stage { display: grid; place-items: center; padding: var(--space-3); border-radius: var(--radius-md); background: var(--bg-inset); border: 1px solid var(--line-subtle); }
   .ep-frame { width: min(100%, 256px); aspect-ratio: 1; object-fit: contain; image-rendering: pixelated; border-radius: var(--radius-sm); border: 1px solid var(--line-default); background: var(--bg-app); }
+  .recovery { display: flex; flex-direction: column; gap: var(--space-2); align-items: center; justify-content: center; color: var(--text-secondary); }
   .scrubber-meta { display: flex; flex-direction: column; gap: var(--space-5); min-width: 0; }
   .scrub-nav { display: flex; align-items: flex-end; gap: var(--space-2); }
   .scrub-slider { flex: 1; min-width: 0; }

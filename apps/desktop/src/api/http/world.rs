@@ -44,12 +44,10 @@ impl HttpBackend {
         self.get(&path)
     }
 
-    #[allow(dead_code)]
     pub(super) fn world_episode_impl(&self, id: &str, episode_id: &str) -> ApiResult<WorldEpisodeDetail> {
         self.get(&format!("/world/datasets/{}/episodes/{}", seg(id), seg(episode_id)))
     }
 
-    #[allow(dead_code)]
     pub(super) fn world_episode_frame_impl(
         &self,
         id: &str,

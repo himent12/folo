@@ -2,6 +2,7 @@
 //! world training runs, diagnostic charts, mid-run checkpoint Playground, model eval/export,
 //! and counterfactual branching rollouts.
 
+mod episodes;
 mod parity;
 mod playground;
 mod runs;
@@ -54,6 +55,9 @@ pub(super) struct WorldSpyBackend {
     pub(super) deleted_sessions: Mutex<Vec<String>>,
     pub(super) fail_next_create: AtomicBool,
     pub(super) fail_next_frame: AtomicBool,
+    pub(super) episode_gate: Mutex<Option<Arc<CallGate>>>,
+    pub(super) frame_requests: Mutex<Vec<(String, u32)>>,
+    pub(super) fail_next_episode_frame: AtomicBool,
     pub(super) create_gate: Mutex<Option<Arc<CallGate>>>,
     pub(super) rollout_gate: Mutex<Option<Arc<CallGate>>>,
     pub(super) runs_override: Mutex<Option<WorldRunList>>,
@@ -75,6 +79,9 @@ impl WorldSpyBackend {
             deleted_sessions: Default::default(),
             fail_next_create: Default::default(),
             fail_next_frame: Default::default(),
+            episode_gate: Default::default(),
+            frame_requests: Default::default(),
+            fail_next_episode_frame: Default::default(),
             create_gate: Default::default(),
             rollout_gate: Default::default(),
             runs_override: Default::default(),
@@ -145,12 +152,25 @@ impl Backend for WorldSpyBackend {
         fn world_create_synthetic_dataset(&self, req: &SyntheticWorldDataset) -> ApiResult<WorldDataset>;
         fn world_delete_dataset(&self, id: &str) -> ApiResult<()>;
         fn world_episodes(&self, id: &str, split: Option<Split>, offset: u64, limit: u64) -> ApiResult<WorldEpisodePage>;
+        fn world_episode(&self, id: &str, episode_id: &str) -> ApiResult<WorldEpisodeDetail>;
         fn world_stop_run(&self, id: &str) -> ApiResult<WorldRun>;
         fn world_delete_run(&self, id: &str) -> ApiResult<()>;
         fn world_eval_model(&self, id: &str, req: &WorldEvalRequest) -> ApiResult<WorldEvalReport>;
         fn world_export_model(&self, id: &str, req: &WorldExportSpec) -> ApiResult<WorldExportResult>;
         fn world_step_session(&self, id: &str, req: &WorldStepRequest) -> ApiResult<WorldStepResponse>;
         fn world_reset_session(&self, id: &str, req: &WorldResetRequest) -> ApiResult<WorldSession>;
+    }
+
+    fn world_episode_frame(&self, id: &str, episode_id: &str, frame: u32) -> ApiResult<ImageData> {
+        self.frame_requests.lock().unwrap().push((id.into(), frame));
+        let gate = self.episode_gate.lock().unwrap().take();
+        if let Some(gate) = gate {
+            gate.pause();
+        }
+        if self.fail_next_episode_frame.swap(false, Ordering::SeqCst) {
+            return Err(ApiError::new("image_not_found", "Frame unavailable"));
+        }
+        self.inner.world_episode_frame(id, episode_id, frame)
     }
 
     fn system(&self) -> ApiResult<SystemResponse> {

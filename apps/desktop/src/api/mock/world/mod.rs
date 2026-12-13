@@ -466,7 +466,6 @@ impl MockWorlds {
         Ok(WorldEpisodePage { total, episodes })
     }
 
-    #[allow(dead_code)]
     pub(super) fn episode(&self, id: &str, episode_id: &str) -> ApiResult<WorldEpisodeDetail> {
         let ds = self.find_dataset(id)?;
         let idx = ds
@@ -489,7 +488,6 @@ impl MockWorlds {
         })
     }
 
-    #[allow(dead_code)]
     pub(super) fn episode_frame(&self, id: &str, episode_id: &str, frame: u32) -> ApiResult<ImageData> {
         let ds = self.find_dataset(id)?;
         let idx = ds

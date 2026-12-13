@@ -7,6 +7,7 @@ use folo_ui::{AccessibleRole, SharedString};
 
 pub(super) fn slider_name(key: &str) -> Option<&'static str> {
     Some(match key {
+        "world-ep-frame" => "Episode frame",
         "play-conf" => "Confidence",
         "play-iou" => "IoU threshold",
         "sample-conf" => "Sample confidence",
@@ -38,6 +39,7 @@ pub(super) fn dropdown(
         "play-model-b" => "Model B",
         "samples-epoch" => "Sample epoch",
         "label-class-picker" => "Annotation class",
+        "world-ep-select" => "Select episode",
         _ => return None,
     };
     // The detail is derived from public numeric fields and fixed presets, never the label.
@@ -112,6 +114,11 @@ impl FoloApp {
                     dataset.splits.val,
                     dataset.classes.len()
                 )
+            }
+            "world-ep-select" => {
+                let state = &self.world.inspector;
+                let ep = state.page.ready()?.episodes.get(i)?;
+                format!("Episode {}, {}, {} frames", state.offset + i as u64 + 1, ep.split.label(), ep.frames)
             }
             "play-model" | "play-model-b" => describe_model(self, self.store.models.ready()?.get(i)?),
             "nr-weights" if i == 0 => "From scratch".into(),

@@ -264,6 +264,7 @@ impl FoloApp {
         if let Some((id, api)) = self.world_take_session_handle() {
             spawn_delete_world_session(api, id, cx);
         }
+        self.clear_world_episodes(cx);
         let textures = self.world.take_textures();
         if !textures.is_empty() {
             cx.defer(move |cx| {
@@ -288,7 +289,7 @@ impl FoloApp {
         reset(&mut self.world.datasets, unreachable);
         reset(&mut self.world.runs, unreachable);
         reset(&mut self.world.models, unreachable);
-        self.world.episodes.retain(|_, l| !l.error().is_some_and(unreachable));
+        reset(&mut self.world.inspector.page, unreachable);
         self.world.run_metrics.retain(|_, l| !l.error().is_some_and(unreachable));
         self.world.eval_reports.retain(|_, l| !l.error().is_some_and(unreachable));
     }

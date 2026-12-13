@@ -211,6 +211,33 @@ describe('World Models route (#/world)', () => {
     expect([stepVal(tRace), deletedIds.includes(createdIds[0]!), deletedIds.includes(createdIds[1]!)]).toEqual(['0', true, true]);
   });
 
+  it('shows the transition into a frame, including terminal reward, and retries the same missing frame', async () => {
+    const api = new MockApi('normal', 0), read = api.worldEpisode.bind(api);
+    api.worldEpisode = async (dataset, id) => ({
+      ...await read(dataset, id), frames: 3, actions: [0, 1], rewards: [0.25, -2], dones: [false, true],
+      frame_urls: ['a', 'b', 'c'],
+    });
+    let fail = true;
+    const load = vi.spyOn(api, 'worldFrameUrl').mockImplementation(async (raw) => {
+      if (raw === 'c' && fail) { fail = false; throw new Error('unreachable'); }
+      return 'data:image/svg+xml,%3Csvg xmlns=%22http://www.w3.org/2000/svg%22/%3E';
+    });
+    const { target } = openRoute('/world?tab=datasets', () => <World />, { api });
+    const inspector = await until(() => q<HTMLElement>('[data-episode-inspector]', target), 'inspector');
+    const fields = () => qa('dd', inspector).map((el) => textOf(el));
+    expect(fields()).toEqual(['Initial frame', '—', '—']);
+    const step = () => click(q<HTMLButtonElement>('button[aria-label="Next frame"]', inspector)!);
+    step();
+    expect(fields().slice(1)).toEqual(['0.250', 'No']);
+    step();
+    await until(() => textOf(inspector).includes('Retry frame'), 'frame error');
+    expect(fields().slice(1)).toEqual(['-2.000', 'Yes']);
+    click(btn(inspector, 'Retry frame'));
+    await until(() => q<HTMLImageElement>('img', inspector)?.alt.endsWith('frame 2'), 'recovered');
+    expect(load.mock.calls.slice(-2).map(([url]) => url)).toEqual(['c', 'c']);
+    expect(q<HTMLButtonElement>('button[aria-label="Next frame"]', inspector)?.disabled).toBe(true);
+  });
+
   it('Datasets tab: scrubs episodes, switches without stale errors, paginates >40, validates bounds, and generates a synthetic dataset', async () => {
     stubDialogEnv();
     const api = new MockApi('normal', 0);
