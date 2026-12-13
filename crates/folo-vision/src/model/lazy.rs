@@ -202,6 +202,39 @@ pub(crate) fn predict_candidates_cpu_levels(
     Ok(ImageCandidates::merge_levels(&boxed, b, wants, want_strides))
 }
 
+/// Build sparse `(sites, field)` index tensors for one level's box branch, returning `Ok(None)` when
+/// `>= 2/3` of `conv0`'s receptive field is active (in which case running the dense box branch avoids
+/// sparse-tile overhead and is bit-identical).
+pub(crate) fn build_sparse_sites_and_field(
+    need: &[Vec<Found>],
+    b: usize,
+    h: usize,
+    w: usize,
+    tile: usize,
+) -> Result<Option<(Tensor, Tensor)>> {
+    let hw = h * w;
+    let mut sites = Vec::new();
+    let mut field = vec![false; b * hw];
+    for (i, v) in need.iter().enumerate() {
+        for &(j, _, _) in v {
+            let j = j as usize;
+            sites.push((i * hw + j) as u32);
+            let (by, bx) = ((j / w) / tile * tile, (j % w) / tile * tile);
+            let (y_lo, y_hi) = (by.saturating_sub(1), (by + tile + 1).min(h));
+            let (x_lo, x_hi) = (bx.saturating_sub(1), (bx + tile + 1).min(w));
+            for y in y_lo..y_hi {
+                field[i * hw + y * w + x_lo..i * hw + y * w + x_hi].fill(true);
+            }
+        }
+    }
+    let field: Vec<u32> = (0..b * hw).filter(|&p| field[p]).map(|p| p as u32).collect();
+    if field.len() * 3 >= 2 * b * hw {
+        return Ok(None);
+    }
+    let (n1, n0) = (sites.len(), field.len());
+    Ok(Some((Tensor::from_vec(sites, [n1])?, Tensor::from_vec(field, [n0])?)))
+}
+
 /// Shared CPU sparse-or-dense box branch execution and DFL decode for one level (`FoloModel` and `FoloV2Model`).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn run_box_branch_at(
@@ -221,36 +254,16 @@ pub(crate) fn run_box_branch_at(
     if need.iter().all(Vec::is_empty) {
         return Ok(vec![ImageCandidates::empty(wants, want_strides); b]);
     }
-    let tile = if is_3x3_s1_p1 && h >= 24 && w >= 24 {
-        4
-    } else if is_3x3_s1_p1 {
-        2
-    } else {
+    let tile = if !is_3x3_s1_p1 {
         1
-    };
-    let mut sites = Vec::new();
-    let mut field = vec![false; b * hw];
-    for (i, v) in need.iter().enumerate() {
-        for &(j, _, _) in v {
-            let j = j as usize;
-            sites.push((i * hw + j) as u32);
-            let (by, bx) = ((j / w) / tile * tile, (j % w) / tile * tile);
-            let (y_lo, y_hi) = (by.saturating_sub(1), (by + tile + 1).min(h));
-            let (x_lo, x_hi) = (bx.saturating_sub(1), (bx + tile + 1).min(w));
-            for y in y_lo..y_hi {
-                field[i * hw + y * w + x_lo..i * hw + y * w + x_hi].fill(true);
-            }
-        }
-    }
-    let field: Vec<u32> = (0..b * hw).filter(|&p| field[p]).map(|p| p as u32).collect();
-    let (n1, n0) = (sites.len(), field.len());
-    // When >= 2/3 of `conv0`'s receptive field is active (e.g. crowded scenes or low-conf validation),
-    // running dense box branch avoids sparse-tile index overhead and is bit-identical to dense forward.
-    let raw = if n0 * 3 >= 2 * b * hw {
-        run_dense()?
+    } else if h >= 24 && w >= 24 {
+        4
     } else {
-        let (sites, field) = (Tensor::from_vec(sites, [n1])?, Tensor::from_vec(field, [n0])?);
-        run_sparse(&sites, &field)?
+        2
+    };
+    let raw = match build_sparse_sites_and_field(need, b, h, w, tile)? {
+        Some((sites, field)) => run_sparse(&sites, &field)?,
+        None => run_dense()?,
     };
     let per = 4 * rm * hw;
     Ok(raw.with_f32_slice(|rg| {

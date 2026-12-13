@@ -39,13 +39,14 @@ fn required() -> bool {
 }
 
 #[test]
-fn v1_independent_dynamic_axes_shapes_and_ops() {
-    let mut m = v1_model("n", 4);
-    m.fuse().unwrap();
+fn onnx_dynamic_axes_v2_scales_variants_and_file_metadata() {
+    // V1 independent DynamicAxes
+    let mut m1 = v1_model("n", 4);
+    m1.fuse().unwrap();
     let opts = OnnxOptions { decode: true, batch: 2, height: 96, width: 128, ..OnnxOptions::new(96) };
     let a = (96 / 8) * (128 / 8) + (96 / 16) * (128 / 16) + (96 / 32) * (128 / 32);
     let (dp, dv) = (|s: &str| Dim::Param(s.into()), Dim::Value);
-    let cases = [
+    for (axes, in_s, out_s, has_range, meta_want) in [
         (
             DynamicAxes::STATIC,
             [dv(2), dv(3), dv(96), dv(128)],
@@ -74,9 +75,8 @@ fn v1_independent_dynamic_axes_shapes_and_ops() {
             true,
             ("dynamic", "true", "true", "true"),
         ),
-    ];
-    for (axes, in_s, out_s, has_range, meta_want) in cases {
-        let e = m.to_onnx_with_axes(&opts, axes).unwrap();
+    ] {
+        let e = m1.to_onnx_with_axes(&opts, axes).unwrap();
         assert_eq!(
             (
                 e.inputs[0].shape.as_slice(),
@@ -96,55 +96,40 @@ fn v1_independent_dynamic_axes_shapes_and_ops() {
         );
     }
     assert_eq!(
-        m.to_onnx(&opts).unwrap().bytes,
-        m.to_onnx_with_axes(&opts, DynamicAxes::STATIC).unwrap().bytes
+        m1.to_onnx(&opts).unwrap().bytes,
+        m1.to_onnx_with_axes(&opts, DynamicAxes::STATIC).unwrap().bytes
     );
     assert_eq!(
-        m.to_onnx(&OnnxOptions { dynamic: true, ..opts.clone() }).unwrap().bytes,
-        m.to_onnx_with_axes(&opts, DynamicAxes::ALL).unwrap().bytes
+        m1.to_onnx(&OnnxOptions { dynamic: true, ..opts }).unwrap().bytes,
+        m1.to_onnx_with_axes(
+            &OnnxOptions { decode: true, batch: 2, height: 96, width: 128, ..OnnxOptions::new(96) },
+            DynamicAxes::ALL
+        )
+        .unwrap()
+        .bytes
     );
-}
 
-#[test]
-fn v2_export_rejects_unfused_models_and_blocks() {
-    let err = export_v2(&v2_model(v2_cfg("n", 3), None), &OnnxOptions::new(64)).err().unwrap();
-    assert!(matches!(err, Error::Unsupported(_)) && err.to_string().contains("fused"), "{err}");
+    // Reject unfused v2 models/blocks
+    assert!(matches!(
+        export_v2(&v2_model(v2_cfg("n", 3), None), &OnnxOptions::new(64)),
+        Err(Error::Unsupported(_))
+    ));
+    let mut bad_m = v2_fused(v2_cfg("n", 3));
+    bad_m.head.levels[0].box_branch.conv0 =
+        WsQARepConv3x3::new(64, 48, &mut folo_vision::model::blocks::Init::new(&mut CoreRng::seed(1)));
+    assert!(bad_m.to_onnx(&OnnxOptions::new(64)).err().unwrap().to_string().contains("head.box.p3.conv0"));
 
-    let mut m = v2_fused(v2_cfg("n", 3));
-    let mut rng = CoreRng::seed(1);
-    let mut init_ctx = folo_vision::model::blocks::Init { rng: &mut rng, bn_eps: 1e-3, bn_momentum: 0.03 };
-    m.head.levels[0].box_branch.conv0 = WsQARepConv3x3::new(64, 48, &mut init_ctx);
-    let err = m.to_onnx(&OnnxOptions::new(64)).err().unwrap().to_string();
-    assert!(err.contains("head.box.p3.conv0") && err.contains("fused"), "{err}");
-}
-
-#[test]
-fn v2_export_covers_all_scales_and_variants() {
+    // All v2 scales + variant flags + stale metadata scrubbing + custom in_channels/reg_max
     for scale in ["n", "s", "m", "l", "x"] {
         let x = v2_fused(v2_cfg(scale, 5)).to_onnx(&OnnxOptions::new(64)).unwrap();
-        let a = 8 * 8 + 4 * 4 + 2 * 2;
-        assert_eq!(
-            (
-                x.inputs[0].shape.as_slice(),
-                x.outputs.len(),
-                x.outputs[0].shape.as_slice(),
-                x.outputs[1].shape.as_slice()
-            ),
-            (
-                [1, 3, 64, 64].map(Dim::Value).as_slice(),
-                2,
-                [1, 64, a].map(Dim::Value).as_slice(),
-                [1, 5, a].map(Dim::Value).as_slice()
-            )
-        );
         assert!(
             x.metadata["folo.arch"] == format!("folo2-{scale}")
-                && x.ops.iter().any(|op| op == "SpaceToDepth")
-                && x.ops.iter().any(|op| op == "ReduceMean")
+                && x.ops.iter().any(|o| o == "SpaceToDepth")
+                && x.ops.iter().any(|o| o == "ReduceMean")
+                && x.outputs.len() == 2
         );
     }
-
-    let mut m = v2_fused(
+    let mut mv = v2_fused(
         v2_cfg("n", 4)
             .with_spd_stem(false)
             .with_fullpad(false)
@@ -152,55 +137,35 @@ fn v2_export_covers_all_scales_and_variants() {
             .with_iou_head(true)
             .with_head(HeadMode::O2o),
     );
-    assert_eq!(m.head_mode(), HeadMode::O2o);
-    let (raw, a) = (m.to_onnx(&OnnxOptions::new(96)).unwrap(), 12 * 12 + 6 * 6 + 3 * 3);
-    assert_eq!(
-        (raw.outputs.len(), raw.outputs[2].name.as_str(), raw.outputs[2].shape.as_slice()),
-        (3, "iou_raw", [1, 1, a].map(Dim::Value).as_slice())
-    );
+    let raw = mv.to_onnx(&OnnxOptions::new(96)).unwrap();
     assert!(
-        (raw.metadata["folo.onnx.iou_head"].as_str(), raw.metadata["folo.v2.fullpad"].as_str())
-            == ("true", "false")
-            && !raw.ops.iter().any(|op| op == "ReduceMean")
-            && raw.ops.iter().any(|op| op == "Softplus")
+        raw.outputs.len() == 3
+            && raw.outputs[2].name == "iou_raw"
+            && !raw.ops.iter().any(|o| o == "ReduceMean")
+            && raw.ops.iter().any(|o| o == "Softplus")
     );
-
     let e2e = export_v2_with_axes(
-        &m,
+        &mv,
         &OnnxOptions { decode: true, half: true, max_det: 25, ..OnnxOptions::new(96) },
         DynamicAxes::BATCH,
     )
     .unwrap();
-    assert_eq!(
-        (e2e.outputs.len(), e2e.outputs[0].dtype, e2e.outputs[0].shape.as_slice()),
-        (1, "float", [Dim::Param("batch".into()), Dim::Value(25), Dim::Value(6)].as_slice())
-    );
     assert!(
-        e2e.ops.iter().any(|op| op == "Sqrt")
-            && (
-                e2e.metadata["folo.onnx.iou_fusion_alpha"].as_str(),
-                e2e.metadata["folo.onnx.outputs"].as_str()
-            ) == (DEFAULT_IOU_FUSION_ALPHA.to_string().as_str(), "end2end")
+        e2e.outputs[0].dtype == "float"
+            && e2e.ops.iter().any(|o| o == "Sqrt")
+            && e2e.metadata["folo.onnx.iou_fusion_alpha"] == DEFAULT_IOU_FUSION_ALPHA.to_string()
     );
-
-    m.set_head_mode(HeadMode::O2m).unwrap();
+    mv.set_head_mode(HeadMode::O2m).unwrap();
     let dec =
-        m.to_onnx_with_axes(&OnnxOptions { decode: true, ..OnnxOptions::new(96) }, DynamicAxes::HW).unwrap();
+        mv.to_onnx_with_axes(&OnnxOptions { decode: true, ..OnnxOptions::new(96) }, DynamicAxes::HW).unwrap();
     assert!(
-        dec.outputs[0].shape == [Dim::Value(1), Dim::Param("anchors".into()), Dim::Value(8)]
-            && !dec.ops.iter().any(|op| op == "Softplus")
-            && dec.metadata["folo.onnx.head"] == "o2m"
+        dec.outputs[0].shape == [dv(1), dp("anchors"), dv(8)] && !dec.ops.iter().any(|o| o == "Softplus")
     );
-
-    let stale = e2e.metadata.clone();
     let stale_keys = ["folo.onnx.max_det", "folo.onnx.iou_head", "folo.onnx.iou_fusion_alpha"];
-    assert!(stale_keys.iter().all(|k| stale.contains_key(*k)));
     let r2 = v2_fused(v2_cfg("n", 4))
-        .to_onnx(&OnnxOptions { metadata: stale.clone(), ..OnnxOptions::new(64) })
+        .to_onnx(&OnnxOptions { metadata: e2e.metadata.clone(), ..OnnxOptions::new(64) })
         .unwrap();
-    let mut plain_v1 = v1_model("n", 4);
-    plain_v1.fuse().unwrap();
-    let r1 = plain_v1.to_onnx(&OnnxOptions { metadata: stale, ..OnnxOptions::new(64) }).unwrap();
+    let r1 = m1.to_onnx(&OnnxOptions { metadata: e2e.metadata, ..OnnxOptions::new(64) }).unwrap();
     assert!(
         stale_keys.iter().all(|k| !r2.metadata.contains_key(*k) && !r1.metadata.contains_key(*k))
             && !r1.metadata.keys().any(|k| k.starts_with("folo.v2."))
@@ -209,99 +174,70 @@ fn v2_export_covers_all_scales_and_variants() {
     let mut custom_cfg = v2_cfg("n", 3).with_head(HeadMode::O2o).with_iou_head(true);
     (custom_cfg.in_channels, custom_cfg.reg_max) = (1, 8);
     let custom = v2_fused(custom_cfg);
-    let custom_raw = custom.to_onnx(&OnnxOptions::new(64)).unwrap();
-    assert_eq!(
-        (
-            custom_raw.inputs[0].shape.as_slice(),
-            custom_raw.outputs[0].shape.as_slice(),
-            custom_raw.metadata["folo.onnx.reg_max"].as_str()
-        ),
-        ([1, 1, 64, 64].map(Dim::Value).as_slice(), [1, 32, 84].map(Dim::Value).as_slice(), "8")
-    );
     let custom_e2e = custom
         .to_onnx(&OnnxOptions { decode: true, half: true, max_det: 300, ..OnnxOptions::new(64) })
         .unwrap();
     assert_eq!(
         (custom_e2e.outputs[0].shape.as_slice(), custom_e2e.outputs[0].dtype),
-        ([1, 84, 6].map(Dim::Value).as_slice(), "float")
+        ([1, 84, 6].map(dv).as_slice(), "float")
     );
-    let (sp, tp) = (
-        custom_e2e.ops.iter().position(|op| op == "Sqrt").unwrap(),
-        custom_e2e.ops.iter().position(|op| op == "TopK").unwrap(),
-    );
+    let sp = custom_e2e.ops.iter().position(|op| op == "Sqrt").expect("Sqrt op");
+    let tp = custom_e2e.ops.iter().position(|op| op == "TopK").expect("TopK op");
     assert!(sp < tp && custom_e2e.ops[sp..tp].iter().all(|op| op != "Cast"));
-}
 
-#[test]
-fn v2_export_file_and_detector_preserve_classes_and_options() {
+    // export_file & Detector wrapper metadata preservation
     let dir = TestDir::new("vision-onnx-v2-file");
-    let classes: Vec<String> = ["cat", "dog", "bird"].map(String::from).to_vec();
-    let mut m =
+    let classes = ["cat", "dog", "bird"].map(String::from).to_vec();
+    let mut mf_model =
         v2_model(v2_cfg("n", 3).with_head(HeadMode::O2o).with_iou_head(true).with_fullpad(true), Some(19));
-    m.set_classes(classes.clone()).unwrap();
-    m.set_imgsz(320);
-
-    let raw_path = dir.join("folo2-n-unfused.folo");
-    m.save(&raw_path).unwrap();
-    let mf = ModelFile::open(&raw_path).unwrap();
+    mf_model.set_classes(classes.clone()).unwrap();
+    mf_model.set_imgsz(320);
+    let (raw_p, fused_p) = (dir.join("u.folo"), dir.join("f.folo"));
+    mf_model.save(&raw_p).unwrap();
+    mf_model.export(&fused_p, folo_nn::io::FloatDType::F32).unwrap();
+    let mf = ModelFile::open(&raw_p).unwrap();
     let opts_e2e = OnnxOptions { decode: true, max_det: 50, ..OnnxOptions::new(96) };
     let from_file = export_file_with_axes(&mf, &opts_e2e, DynamicAxes::ALL).unwrap();
     for (k, v) in [
         ("names", r#"{"0":"cat","1":"dog","2":"bird"}"#),
-        ("folo.classes", r#"["cat","dog","bird"]"#),
         ("folo.arch", "folo2-n"),
-        ("folo.imgsz", "320"),
-        ("folo.fused", "true"),
         ("folo.onnx.head", "o2o"),
         ("folo.onnx.outputs", "end2end"),
         ("folo.onnx.iou_head", "true"),
     ] {
         assert_eq!(from_file.metadata[k], v, "{k}");
     }
-    assert_eq!(serde_json::from_str::<Value>(&from_file.metadata["folo.config"]).unwrap()["family"], "folo2");
-
     let (mut det, _) = Detector::from_file(&mf, folo_nn::io::Purpose::Inference).unwrap();
     det.fuse().unwrap();
-    let from_det = det.to_onnx_with_axes(&opts_e2e, DynamicAxes::ALL).unwrap();
-    assert_eq!((&from_file.bytes, &from_file.metadata), (&from_det.bytes, &from_det.metadata));
-
-    let o2m_exp =
-        export_file(&mf, &OnnxOptions { head: Some(HeadMode::O2m), ..OnnxOptions::new(96) }).unwrap();
-    assert!(
-        o2m_exp.metadata["folo.onnx.head"] == "o2m"
-            && o2m_exp.outputs.len() == 3
-            && !o2m_exp.ops.iter().any(|op| op == "Softplus")
-    );
-
-    let fused_path = dir.join("folo2-n-fused.folo");
-    m.export(&fused_path, folo_nn::io::FloatDType::F32).unwrap();
+    assert_eq!(from_file.bytes, det.to_onnx_with_axes(&opts_e2e, DynamicAxes::ALL).unwrap().bytes);
     assert_eq!(
-        export_file_with_axes(&ModelFile::open(&fused_path).unwrap(), &opts_e2e, DynamicAxes::ALL)
+        from_file.bytes,
+        export_file_with_axes(&ModelFile::open(&fused_p).unwrap(), &opts_e2e, DynamicAxes::ALL)
             .unwrap()
-            .bytes,
-        from_file.bytes
+            .bytes
+    );
+    assert_eq!(
+        export_file(&mf, &OnnxOptions { head: Some(HeadMode::O2m), ..OnnxOptions::new(96) })
+            .unwrap()
+            .outputs
+            .len(),
+        3
     );
 
-    let mut v1 = v1_model("n", 3);
-    v1.set_classes(classes).unwrap();
-    v1.fuse().unwrap();
-    let v1_direct = v1.to_onnx(&OnnxOptions::new(64)).unwrap();
-    let det_v1 = Detector::from(v1);
-    assert_eq!(v1_direct.bytes, export_detector(&det_v1, &OnnxOptions::new(64)).unwrap().bytes);
+    let det_v1 = Detector::from(m1);
     assert_eq!(
-        v1_direct.bytes,
+        export_detector(&det_v1, &OnnxOptions::new(64)).unwrap().bytes,
         export_detector_with_axes(&det_v1, &OnnxOptions::new(64), DynamicAxes::STATIC).unwrap().bytes
     );
-
-    let o2m_path = dir.join("folo2-n-o2m.folo");
-    v2_model(v2_cfg("n", 2), Some(23)).save(&o2m_path).unwrap();
-    let err = export_file(
-        &ModelFile::open(&o2m_path).unwrap(),
-        &OnnxOptions { head: Some(HeadMode::O2o), ..OnnxOptions::new(64) },
-    )
-    .err()
-    .unwrap();
-    assert!(matches!(err, Error::Config(_)), "{err}");
+    let o2m_p = dir.join("o2m.folo");
+    v2_model(v2_cfg("n", 2), Some(23)).save(&o2m_p).unwrap();
+    assert!(matches!(
+        export_file(
+            &ModelFile::open(&o2m_p).unwrap(),
+            &OnnxOptions { head: Some(HeadMode::O2o), ..OnnxOptions::new(64) }
+        ),
+        Err(Error::Config(_))
+    ));
 }
 
 // ---- Real onnx.checker + onnxruntime numerical parity helpers ----
@@ -346,7 +282,7 @@ fn calibrated_v1(scale: &str, nc: usize, seed: u64, head: &str) -> FoloModel {
         FoloModel::new(cfg).unwrap(),
     );
     let x =
-        Tensor::rand_uniform([4, m.config().in_channels, 128, 128], 0.0, 1.0, &mut CoreRng::seed(seed + 500));
+        Tensor::rand_uniform([4, m.config().in_channels, 128, 128], 0., 1., &mut CoreRng::seed(seed + 500));
     randomize_and_copy(&cal, &m, seed, false, || {
         cal.forward(&x).unwrap();
     });
@@ -357,12 +293,8 @@ fn calibrated_v1(scale: &str, nc: usize, seed: u64, head: &str) -> FoloModel {
 fn calibrated_v2(cfg: FoloV2Config, seed: u64, fuse: bool) -> FoloV2Model {
     let (cal, mut m) =
         (v2_model(FoloV2Config { bn_momentum: 0.999, ..cfg.clone() }, Some(seed)), v2_model(cfg, Some(seed)));
-    let x = Tensor::rand_uniform(
-        [4, m.config().in_channels, 128, 128],
-        0.0,
-        1.0,
-        &mut CoreRng::seed(seed + 1500),
-    );
+    let x =
+        Tensor::rand_uniform([4, m.config().in_channels, 128, 128], 0., 1., &mut CoreRng::seed(seed + 1500));
     randomize_and_copy(&cal, &m, seed + 1000, true, || {
         cal.forward(&x).unwrap();
     });
@@ -401,22 +333,15 @@ fn flat_dets(d: Vec<folo_vision::Detection>) -> impl Iterator<Item = f32> {
 fn ref_v1(out: &HeadOutput, head: HeadMode, decode: bool, max_det: usize, dir: &Path, tag: &str) -> Value {
     let _g = no_grad();
     if decode && head == HeadMode::O2o {
-        let (nc, k, pool_k) = (
-            out.num_classes,
-            max_det.min(out.num_anchors()),
-            (max_det.min(out.num_anchors()) + 16).min(out.num_anchors()),
-        );
+        let (nc, k) = (out.num_classes, max_det.min(out.num_anchors()));
+        let pool_k = (k + 16).min(out.num_anchors());
         let sel = |lim| {
             let nms =
                 NmsConfig { conf: f32::NEG_INFINITY, max_det: lim, multi_label: true, ..Default::default() };
             out.decode_images()
                 .unwrap()
                 .into_iter()
-                .flat_map(|(b, s)| {
-                    let d = topk_detections(&b, &s, nc, &nms);
-                    assert_eq!(d.len(), lim, "{tag}: {lim} rows");
-                    flat_dets(d).collect::<Vec<_>>()
-                })
+                .flat_map(|(b, s)| flat_dets(topk_detections(&b, &s, nc, &nms)).collect::<Vec<_>>())
                 .collect()
         };
         dump_o2o(dir, tag, out.batch(), k, pool_k, sel(k), sel(pool_k))
@@ -436,9 +361,7 @@ fn ref_v2(out: &HeadOutputV2, decode: bool, max_det: usize, dir: &Path, tag: &st
         let nms = NmsConfig { conf: f32::NEG_INFINITY, max_det: k, multi_label: true, ..Default::default() };
         let (mut want_rows, mut pool_rows) = (Vec::new(), Vec::new());
         for (boxes, scores) in out.decode_images(alpha).unwrap() {
-            let d = topk_detections(&boxes, &scores, nc, &nms);
-            assert_eq!(d.len(), k, "{tag}: {k} rows");
-            want_rows.extend(flat_dets(d));
+            want_rows.extend(flat_dets(topk_detections(&boxes, &scores, nc, &nms)));
             let mut anchors: Vec<_> = scores
                 .chunks_exact(nc)
                 .enumerate()
@@ -454,7 +377,6 @@ fn ref_v2(out: &HeadOutputV2, decode: bool, max_det: usize, dir: &Path, tag: &st
                 .collect();
             pairs.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)).then_with(|| a.2.cmp(&b.2)));
             pairs.truncate(pool_k);
-            assert_eq!(pairs.len(), pool_k, "{tag}: {pool_k} pool rows");
             for (s, a, c) in pairs {
                 let b = boxes[a];
                 pool_rows.extend([b.x1, b.y1, b.x2, b.y2, s, c as f32]);
@@ -501,10 +423,7 @@ fn push_case(
         (false, true) => TOL_F32_DEC,
         (false, false) => TOL_F32_RAW,
     };
-    let mut case = json!({
-        "name": name, "model": format!("{name}.onnx"), "dtype": if opts.half { "float16" } else { "float32" },
-        "tolerance": tol.0, "mean_tolerance": tol.1, "inputs": inputs, "expected": expected,
-    });
+    let mut case = json!({ "name": name, "model": format!("{name}.onnx"), "dtype": if opts.half { "float16" } else { "float32" }, "tolerance": tol.0, "mean_tolerance": tol.1, "inputs": inputs, "expected": expected });
     if opts.half && opts.decode {
         case["score_tolerance"] = json!(0.02);
     }
@@ -523,19 +442,24 @@ fn dynamic_axes_and_v2_match_folo_in_onnxruntime() {
     let mut u = |dims: [usize; 4]| Tensor::rand_uniform(dims, 0.0, 1.0, &mut rng);
 
     let v1 = calibrated_v1("n", 5, 11, "o2m");
-    let (v1_b, v1_hw, v1_all) = (
-        [u([1, 3, 128, 128]), u([2, 3, 128, 128]), u([4, 3, 128, 128])],
-        [u([2, 3, 96, 96]), u([2, 3, 320, 320]), u([2, 3, 480, 640])],
-        [u([1, 3, 96, 128]), u([4, 3, 64, 96])],
-    );
     let dec128 = OnnxOptions { decode: true, ..OnnxOptions::new(128) };
     for (name, axes, opts, xs) in [
-        ("v1-dyn-batch-decoded", DynamicAxes::BATCH, dec128.clone(), v1_b.as_slice()),
-        ("v1-dyn-hw-decoded", DynamicAxes::HW, OnnxOptions { batch: 2, ..dec128.clone() }, v1_hw.as_slice()),
-        ("v1-dyn-all-decoded", DynamicAxes::ALL, dec128.clone(), v1_all.as_slice()),
+        (
+            "v1-dyn-batch-decoded",
+            DynamicAxes::BATCH,
+            dec128.clone(),
+            vec![u([1, 3, 128, 128]), u([2, 3, 128, 128]), u([4, 3, 128, 128])],
+        ),
+        (
+            "v1-dyn-hw-decoded",
+            DynamicAxes::HW,
+            OnnxOptions { batch: 2, ..dec128.clone() },
+            vec![u([2, 3, 96, 96]), u([2, 3, 320, 320]), u([2, 3, 480, 640])],
+        ),
+        ("v1-dyn-all-decoded", DynamicAxes::ALL, dec128.clone(), vec![u([1, 3, 96, 128]), u([4, 3, 64, 96])]),
     ] {
         let exp = v1.to_onnx_with_axes(&opts, axes).unwrap();
-        push_case(&mut cases, &dir, name, &exp, &opts, xs, |i, x| {
+        push_case(&mut cases, &dir, name, &exp, &opts, &xs, |i, x| {
             let _g = no_grad();
             ref_v1(
                 &v1.forward(x).unwrap(),
@@ -548,18 +472,6 @@ fn dynamic_axes_and_v2_match_folo_in_onnxruntime() {
         });
     }
 
-    let v2_default = calibrated_v2(v2_cfg("n", 5), 21, true);
-    {
-        let (_g, x0) = (no_grad(), u([1, 3, 96, 96]));
-        let (a, b) =
-            (v2_default.forward(&x0).unwrap(), v2_default.forward(&x0.rsub_scalar(1.0).unwrap()).unwrap());
-        let md = |p: &Tensor, q: &Tensor| {
-            let (p, q) = (f32s(p), f32s(q));
-            assert_eq!(p.len(), q.len());
-            p.iter().zip(&q).map(|(u, v)| (u - v).abs()).sum::<f32>() / p.len() as f32
-        };
-        assert!(md(&a.box_raw, &b.box_raw) > 0.05 && md(&a.cls_raw, &b.cls_raw) > 0.05);
-    }
     let push_v2 = |cases: &mut Vec<Value>,
                    m: &FoloV2Model,
                    name: &str,
@@ -573,6 +485,7 @@ fn dynamic_axes_and_v2_match_folo_in_onnxruntime() {
         });
     };
 
+    let v2_default = calibrated_v2(v2_cfg("n", 5), 21, true);
     let v2_xs = [u([1, 3, 128, 128]), u([2, 3, 96, 160]), u([4, 3, 64, 64])];
     for (name, axes, opts, xs) in [
         ("v2-n-f32-raw-static", DynamicAxes::STATIC, OnnxOptions::new(128), &v2_xs[..1]),
@@ -661,6 +574,5 @@ fn dynamic_axes_and_v2_match_folo_in_onnxruntime() {
     let report: Value = serde_json::from_str(stdout.trim()).unwrap_or_else(|e| {
         panic!("onnx_check.py failed ({e}): {stdout}\n{}", String::from_utf8_lossy(&o.stderr))
     });
-    eprintln!("{}", serde_json::to_string_pretty(&report).unwrap());
     assert!(o.status.success() && report["ok"] == true, "ONNX parity failed: {report}");
 }

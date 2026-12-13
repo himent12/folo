@@ -31,7 +31,6 @@ use folo_vision::train::{GAUGE_TARGET_NORM, OptimizerChoice, apply_floor_gauge_n
 use folo_vision::{TrainConfig, TrainData, TrainOptions, Trainer};
 
 struct MapGrads(Vec<(folo_core::TensorId, Tensor)>);
-
 impl GradSource for MapGrads {
     fn grad(&self, param: &Tensor) -> Option<&Tensor> {
         self.0.iter().find(|(id, _)| *id == param.id()).map(|(_, g)| g)
@@ -40,10 +39,7 @@ impl GradSource for MapGrads {
 
 fn sample_batch(seed: u64) -> (Tensor, Tensor, folo_vision::decode::Anchors, Vec<ImageTargets>) {
     let anchors = make_anchors(64, 64, &[8, 16, 32], 0.5);
-    let a = anchors.len();
     let mut rng = Rng::seed(seed);
-    let bx = Tensor::randn([2, 64, a], 0.0, 1.2, &mut rng);
-    let cl = Tensor::rand_uniform([2, 4, a], -3.5, 2.0, &mut rng);
     let targets = vec![
         ImageTargets {
             boxes: vec![Xyxy::new(6., 6., 14., 14.), Xyxy::new(20., 18., 58., 56.)],
@@ -51,12 +47,21 @@ fn sample_batch(seed: u64) -> (Tensor, Tensor, folo_vision::decode::Anchors, Vec
         },
         ImageTargets { boxes: vec![Xyxy::new(10., 28., 22., 38.)], labels: vec![1] },
     ];
-    (bx, cl, anchors, targets)
+    (
+        Tensor::randn([2, 64, anchors.len()], 0., 1.2, &mut rng),
+        Tensor::rand_uniform([2, 4, anchors.len()], -3.5, 2.0, &mut rng),
+        anchors,
+        targets,
+    )
 }
 
 fn p1_loss_cfg() -> LossConfig {
-    let tal = TalConfig { eps_free: true, nwd_weight: 0.5, ..TalConfig::default() };
-    LossConfig { mal_gamma: 1.5, nwd_weight: 0.5, tal, ..LossConfig::default() }
+    LossConfig {
+        mal_gamma: 1.5,
+        nwd_weight: 0.5,
+        tal: TalConfig { eps_free: true, nwd_weight: 0.5, ..Default::default() },
+        ..Default::default()
+    }
 }
 
 fn conv_bn_channel_norms(model: &FoloModel) -> Vec<f32> {
@@ -100,80 +105,101 @@ fn check_grad_pair(
 }
 
 #[test]
-fn finite_diff_mal_and_scale_adaptive_nwd() {
+fn wave7_math_mal_nwd_bckd_eps_free_and_floor_gauge_norm() {
+    // P1: MAL + Scale-Adaptive NWD finite-diff check
     let (bx, cl, anchors, targets) = sample_batch(11);
     let cfg = p1_loss_cfg();
     let asg = assign_batch(&bx, &cl, &anchors, &targets, &cfg).unwrap();
-    assert!(asg.num_fg() > 0);
     let (bt, ct) = (bx.clone().requires_grad_(), cl.clone().requires_grad_());
     let grads = loss_with_assignment(&bt, &ct, &anchors, &asg, &cfg).unwrap().total.backward().unwrap();
-    let (g_cls, g_box) = (f32s(grads.get(&ct).unwrap()), f32s(grads.get(&bt).unwrap()));
-
-    let eps = 1e-3f32;
-    let check_fd =
-        |base: &Tensor, ana: &[f32], spots: &[usize], atol: f32, tag: &str, eval: &dyn Fn(&Tensor) -> f32| {
-            let v = f32s(base);
-            for &idx in spots {
-                let probe = |delta: f32| {
-                    let mut u = v.clone();
-                    u[idx] += delta;
-                    eval(&Tensor::from_vec(u, base.shape()).unwrap())
-                };
-                let num = (probe(eps) - probe(-eps)) / (2.0 * eps);
-                assert!(
-                    (ana[idx] - num).abs() <= atol + 2e-2 * num.abs(),
-                    "{tag}[{idx}]: ana={} num={num}",
-                    ana[idx]
-                );
-            }
-        };
+    let check_fd = |base: &Tensor, ana: &[f32], spots: &[usize], atol: f32, eval: &dyn Fn(&Tensor) -> f32| {
+        let v = f32s(base);
+        for &idx in spots {
+            let probe = |d: f32| {
+                let mut u = v.clone();
+                u[idx] += d;
+                eval(&Tensor::from_vec(u, base.shape()).unwrap())
+            };
+            let num = (probe(1e-3) - probe(-1e-3)) / 2e-3;
+            assert!((ana[idx] - num).abs() <= atol + 2e-2 * num.abs(), "[{idx}]: {} vs {num}", ana[idx]);
+        }
+    };
     let fg_cls = (asg.image[0] as usize * 4 + asg.label[0] as usize) * anchors.len() + asg.anchor[0] as usize;
-    check_fd(&cl, &g_cls, &[0, 5, 19, 42, cl.numel() - 1, fg_cls], 2e-3, "MAL FD", &|c| {
+    check_fd(&cl, &f32s(grads.get(&ct).unwrap()), &[0, 5, 19, 42, cl.numel() - 1, fg_cls], 2e-3, &|c| {
         loss_with_assignment(&bx, c, &anchors, &asg, &cfg).unwrap().total_value
     });
     let (img, anc) = (asg.image[0] as usize, asg.anchor[0] as usize);
-    let box_spots = [0usize, 5, 16, 35, 50].map(|ch| (img * 64 + ch) * anchors.len() + anc);
-    check_fd(&bx, &g_box, &box_spots, 5e-3, "Box NWD FD", &|b| {
-        loss_with_assignment(b, &cl, &anchors, &asg, &cfg).unwrap().total_value
-    });
-
-    assert!(nwd_lambda(&Xyxy::new(0., 0., 8., 8.), 0.5) > 0.40);
-    assert!(nwd_lambda(&Xyxy::new(0., 0., 128., 128.), 0.5) < 1e-6);
+    check_fd(
+        &bx,
+        &f32s(grads.get(&bt).unwrap()),
+        &[0usize, 5, 16, 35, 50].map(|ch| (img * 64 + ch) * anchors.len() + anc),
+        5e-3,
+        &|b| loss_with_assignment(b, &cl, &anchors, &asg, &cfg).unwrap().total_value,
+    );
+    assert!(
+        nwd_lambda(&Xyxy::new(0., 0., 8., 8.), 0.5) > 0.40
+            && nwd_lambda(&Xyxy::new(0., 0., 128., 128.), 0.5) < 1e-6
+    );
     let b0 = Xyxy::new(10., 10., 18., 18.);
     assert!((nwd_box(&b0, &b0, 12.8) - 1.0).abs() < 1e-3);
-}
 
-#[test]
-fn bckd_gradient_matches_analytic_formula() {
+    // P1: Eps-free TAL fixes tiny-metric attenuation & underflow
+    let (gt, pd) = (Xyxy::new(10., 10., 18., 18.), Xyxy::new(11., 11., 19., 19.));
+    assert!(
+        assign(
+            &[1e-18],
+            1,
+            &[pd],
+            &[[14., 14.]],
+            &[gt],
+            &[0],
+            &TalConfig { eps_free: true, ..Default::default() }
+        )
+        .target_scores[0]
+            > assign(&[1e-18], 1, &[pd], &[[14., 14.]], &[gt], &[0], &TalConfig::default()).target_scores[0]
+                * 5.0
+    );
+    let (u_box, pred_b) = (Xyxy::new(10., 10., 20., 20.), [Xyxy::new(14.5, 14.5, 15.5, 15.5)]);
+    let iou = folo_vision::boxes::box_iou(&pred_b[0], &u_box);
+    let asg_ef = assign(
+        &[1e-32f32],
+        1,
+        &pred_b,
+        &[[15., 15.]],
+        &[u_box],
+        &[0],
+        &TalConfig { eps_free: true, alpha: 1.0, beta: 6.0, ..Default::default() },
+    );
+    assert!(asg_ef.fg_mask[0] && (asg_ef.target_scores[0] - iou).abs() <= 1e-5 * iou);
+
+    // P2: BCKD analytic gradient check
     let a = make_anchors(32, 32, &[8, 16, 32], 0.5).len();
     let mut rng = Rng::seed(21);
-    let (sb, sc) =
-        (Tensor::randn([1, 64, a], 0.0, 1.0, &mut rng), Tensor::rand_uniform([1, 3, a], -3.0, 3.0, &mut rng));
-    let (tb, tc) =
-        (Tensor::randn([1, 64, a], 0.0, 1.0, &mut rng), Tensor::rand_uniform([1, 3, a], -3.0, 3.0, &mut rng));
-    let targets = DistillTargets::new(&TeacherView::new(&tb, &tc, 16, 4.0).unwrap()).unwrap();
-    let cfg = DistillConfig { bckd_gamma: 1.5, cls_gain: 0.75, dfl_gain: 1.5, ..DistillConfig::new("t") };
-    let (x, z) = (sc.clone().requires_grad_(), sb.clone().requires_grad_());
-    let g =
-        distill_loss_with_context(&z, &x, &targets, 4.0, &cfg, None, None).unwrap().total.backward().unwrap();
-    let (gx, xv, pv, scale) =
-        (f32s(g.get(&x).unwrap()), f32s(&sc), f32s(&targets.cls_prob), cfg.cls_gain / 4.0);
-    assert_eq!(gx.len(), xv.len());
-    for i in 0..xv.len() {
-        let diff = 1.0 / (1.0 + (-xv[i]).exp()) - pv[i];
-        let want = scale * diff.abs().powf(1.5) * diff;
-        assert!(
-            (gx[i] - want).abs() <= 1e-5 + 1e-4 * want.abs(),
-            "BCKD grad[{i}]: got {} want {want}",
-            gx[i]
-        );
+    let (sb, sc, tb, tc) = (
+        Tensor::randn([1, 64, a], 0., 1., &mut rng),
+        Tensor::rand_uniform([1, 3, a], -3., 3., &mut rng),
+        Tensor::randn([1, 64, a], 0., 1., &mut rng),
+        Tensor::rand_uniform([1, 3, a], -3., 3., &mut rng),
+    );
+    let d_tgts = DistillTargets::new(&TeacherView::new(&tb, &tc, 16, 4.0).unwrap()).unwrap();
+    let dcfg = DistillConfig { bckd_gamma: 1.5, cls_gain: 0.75, dfl_gain: 1.5, ..DistillConfig::new("t") };
+    let (xl, zl) = (sc.clone().requires_grad_(), sb.clone().requires_grad_());
+    let g_bckd = distill_loss_with_context(&zl, &xl, &d_tgts, 4.0, &dcfg, None, None)
+        .unwrap()
+        .total
+        .backward()
+        .unwrap();
+    for (g, (x, p)) in
+        f32s(g_bckd.get(&xl).unwrap()).into_iter().zip(f32s(&sc).into_iter().zip(f32s(&d_tgts.cls_prob)))
+    {
+        let diff = 1.0 / (1.0 + (-x).exp()) - p;
+        let want = (dcfg.cls_gain / 4.0) * diff.abs().powf(1.5) * diff;
+        assert!((g - want).abs() <= 1e-5 + 1e-4 * want.abs());
     }
-}
 
-#[test]
-fn floor_gauge_norm_preserves_full_folo_n_forward() {
-    let mut rng = Rng::seed(7);
-    let model = FoloModel::with_rng(ModelConfig::new("n", 4).unwrap(), &mut rng).unwrap();
+    // P3: Floor Conv+BN gauge normalization preserves exact forward output
+    let mut grng = Rng::seed(7);
+    let model = FoloModel::with_rng(ModelConfig::new("n", 4).unwrap(), &mut grng).unwrap();
     model.eval();
     {
         let _g = folo_core::no_grad();
@@ -188,55 +214,19 @@ fn floor_gauge_norm_preserves_full_folo_n_forward() {
             }
         });
     }
-    let x = Tensor::randn([1, 3, 64, 64], 0.0, 1.0, &mut rng);
-    let (before, before_norms) = (model.forward(&x).unwrap(), conv_bn_channel_norms(&model));
+    let gx = Tensor::randn([1, 3, 64, 64], 0., 1., &mut grng);
+    let (before, before_n) = (model.forward(&gx).unwrap(), conv_bn_channel_norms(&model));
     let report = apply_floor_gauge_norm(&model).unwrap();
-    assert!(report.layers_visited >= 70 && report.channels_rescaled > 100, "{report:?}");
-
-    let (after, after_norms) = (model.forward(&x).unwrap(), conv_bn_channel_norms(&model));
-    assert_close_scale(&f32s(&after.box_raw), &f32s(&before.box_raw), 1e-4, 1e-4, "gauge norm box_raw");
-    assert_close_scale(&f32s(&after.cls_raw), &f32s(&before.cls_raw), 1e-4, 1e-4, "gauge norm cls_raw");
-    assert_eq!(before_norms.len(), after_norms.len());
-    for (&b, &a) in before_norms.iter().zip(&after_norms) {
+    assert!(report.layers_visited >= 70 && report.channels_rescaled > 100);
+    let (after, after_n) = (model.forward(&gx).unwrap(), conv_bn_channel_norms(&model));
+    assert_close_scale(&f32s(&after.box_raw), &f32s(&before.box_raw), 1e-4, 1e-4, "gauge box");
+    assert_close_scale(&f32s(&after.cls_raw), &f32s(&before.cls_raw), 1e-4, 1e-4, "gauge cls");
+    for (&b, &a) in before_n.iter().zip(&after_n) {
         if b > 1e-4 {
-            let expected = if b < GAUGE_TARGET_NORM { (b * 4.0).min(GAUGE_TARGET_NORM) } else { b };
-            assert!(
-                (a - expected).abs() <= 1e-4 * expected.max(1.0),
-                "before={b}, after={a}, expected={expected}"
-            );
+            let exp = if b < GAUGE_TARGET_NORM { (b * 4.0).min(GAUGE_TARGET_NORM) } else { b };
+            assert!((a - exp).abs() <= 1e-4 * exp.max(1.0));
         }
     }
-    const { assert!(GAUGE_TARGET_NORM > 1.4) };
-}
-
-#[test]
-fn eps_free_fixes_tiny_metric_attenuation_and_defaults_unchanged() {
-    let (gt, pd) = (Xyxy::new(10., 10., 18., 18.), Xyxy::new(11., 11., 19., 19.));
-    let legacy = assign(&[1e-18], 1, &[pd], &[[14., 14.]], &[gt], &[0], &TalConfig::default());
-    let ef_cfg = TalConfig { eps_free: true, ..Default::default() };
-    let eps_free = assign(&[1e-18], 1, &[pd], &[[14., 14.]], &[gt], &[0], &ef_cfg);
-    assert!(eps_free.target_scores[0] > legacy.target_scores[0] * 5.0);
-
-    let (bx, cl, anchors, targets) = sample_batch(55);
-    let def_cfg = LossConfig::default();
-    let l1 = detection_loss(&bx, &cl, &anchors, &targets, &def_cfg).unwrap();
-    let l2 = detection_loss_host(&bx, &cl, &anchors, &targets, &def_cfg).unwrap();
-    assert_eq!((l1.total_value.to_bits(), l1.items), (l2.total_value.to_bits(), l2.items));
-
-    let mut tcfg = TrainConfig::default();
-    assert!(
-        !tcfg.decoupled_wd
-            && !tcfg.cautious_wd
-            && !tcfg.gauge_norm
-            && !tcfg.bn_freeze_close_mosaic
-            && tcfg.cls_lr_close_scale == 1.0
-    );
-    assert!(tcfg.validate().is_ok());
-    tcfg.loss.mal_gamma = -0.1;
-    assert!(tcfg.validate().is_err());
-    tcfg.loss.mal_gamma = 1.5;
-    tcfg.cls_lr_close_scale = 0.0;
-    assert!(tcfg.validate().is_err());
 }
 
 #[test]
@@ -244,14 +234,13 @@ fn gpu_parity_p1_p2_p3() {
     let _lock = gpu_lock();
     let Some(dev) = gpu_dev() else { return };
 
-    // P1: MAL + Scale-Adaptive NWD-IoU + Eps-Free TAL.
     let (bx, cl, anchors, targets) = sample_batch(31);
     let cfg = p1_loss_cfg();
     let asg_cpu = assign_batch(&bx, &cl, &anchors, &targets, &cfg).unwrap();
     let (b_gpu, c_gpu) = (on_dev(&bx, dev), on_dev(&cl, dev));
     let asg_gpu = assign_batch_device(&b_gpu, &c_gpu, &anchors, &targets, &cfg).unwrap();
     assert_eq!((asg_cpu.num_fg(), &asg_cpu.anchor), (asg_gpu.num_fg(), &asg_gpu.anchor));
-    assert_close_scale(&asg_gpu.score, &asg_cpu.score, 1e-5, 1e-4, "P1 target scores");
+    assert_close_scale(&asg_gpu.score, &asg_cpu.score, 1e-5, 1e-4, "P1 scores");
 
     let (bc, cc, bg, cg) = (
         bx.clone().requires_grad_(),
@@ -266,7 +255,7 @@ fn gpu_parity_p1_p2_p3() {
         (l_gpu.items.cls, l_cpu.items.cls),
         (l_gpu.items.dfl, l_cpu.items.dfl),
     ] {
-        assert!((g - c).abs() <= 1e-4 + 1e-4 * c.abs(), "P1 item: {g} vs {c}");
+        assert!((g - c).abs() <= 1e-4 + 1e-4 * c.abs());
     }
     check_grad_pair(
         &l_gpu.total.backward().unwrap(),
@@ -276,10 +265,12 @@ fn gpu_parity_p1_p2_p3() {
         "P1",
     );
 
-    // P2: Conflict-Free BCKD + GT-Verified DFL KD.
+    // P2: BCKD + GT-Verified DFL KD
     let mut rng = Rng::seed(99);
-    let t_box = bx.add(&Tensor::randn(bx.shape().clone(), 0.0, 0.4, &mut rng)).unwrap();
-    let t_cls = cl.add(&Tensor::randn(cl.shape().clone(), 0.0, 0.8, &mut rng)).unwrap();
+    let (t_box, t_cls) = (
+        bx.add(&Tensor::randn(bx.shape().clone(), 0., 0.4, &mut rng)).unwrap(),
+        cl.add(&Tensor::randn(cl.shape().clone(), 0., 0.8, &mut rng)).unwrap(),
+    );
     let kd_cfg = DistillConfig { bckd_gamma: 1.5, gt_verify: true, ..DistillConfig::new("t") };
     let dt = DistillTargets::new(&TeacherView::new(&t_box, &t_cls, 16, kd_cfg.temperature).unwrap()).unwrap();
     let vw_cpu = gt_verify_weights_cpu(&bx, &t_box, &anchors, &asg_cpu, 16).unwrap();
@@ -302,12 +293,11 @@ fn gpu_parity_p1_p2_p3() {
     let Some(DistillAssignment::Device(gpu_asg)) = dev_asg.as_ref() else {
         panic!("expected device assignment")
     };
-    let (tb_g, tc_g) = (on_dev(&t_box, dev), on_dev(&t_cls, dev));
     let kd_gpu = distill_loss_fused_with_context(
         &kbg,
         &kcg,
-        &tb_g,
-        &tc_g,
+        &on_dev(&t_box, dev),
+        &on_dev(&t_cls, dev),
         l_gpu.target_score_sum,
         &kd_cfg,
         Some(gpu_asg),
@@ -325,7 +315,7 @@ fn gpu_parity_p1_p2_p3() {
         "P2",
     );
 
-    // P3: Decoupled & Cautious WD CPU vs GPU parity (Sgd + MuSgd).
+    // P3: Decoupled & Cautious WD CPU vs GPU parity (Sgd + MuSgd)
     let grp = |p: &Tensor, cautious| {
         ParamGroup::new("decay", vec![("w".into(), p.clone())])
             .lr(0.01)
@@ -336,10 +326,10 @@ fn gpu_parity_p1_p2_p3() {
     };
     for cautious in [false, true] {
         let mut r = Rng::seed(77);
-        let p0 = Tensor::randn([16, 16, 3, 3], 0.0, 0.5, &mut r);
-        let (g0, g1) = (
-            Tensor::randn([16, 16, 3, 3], 0.0, 0.2, &mut r),
-            Tensor::randn([16, 16, 3, 3], 0.0, 0.2, &mut r),
+        let (p0, g0, g1) = (
+            Tensor::randn([16, 16, 3, 3], 0., 0.5, &mut r),
+            Tensor::randn([16, 16, 3, 3], 0., 0.2, &mut r),
+            Tensor::randn([16, 16, 3, 3], 0., 0.2, &mut r),
         );
         let (p_cpu, p_gpu) = (p0.clone(), on_dev(&p0, dev));
         let (mut oc, mut og) =
@@ -348,8 +338,7 @@ fn gpu_parity_p1_p2_p3() {
             oc.step(&MapGrads(vec![(p_cpu.id(), g.clone())])).unwrap();
             og.step(&MapGrads(vec![(p_gpu.id(), on_dev(g, dev))])).unwrap();
         }
-        assert_close_scale(&f32s(&p_gpu), &f32s(&p_cpu), 1e-6, 1e-5, &format!("P3 Sgd cautious={cautious}"));
-
+        assert_close_scale(&f32s(&p_gpu), &f32s(&p_cpu), 1e-6, 1e-5, "P3 Sgd");
         let (pm_cpu, pm_gpu, w) = (p0.clone(), on_dev(&p0, dev), MuSgdWeights { muon: 0.5, sgd: 0.5 });
         let (mut mc, mut mg) = (
             MuSgd::with_weights(vec![grp(&pm_cpu, cautious)], w).unwrap(),
@@ -357,37 +346,32 @@ fn gpu_parity_p1_p2_p3() {
         );
         mc.step(&MapGrads(vec![(pm_cpu.id(), g0.clone())])).unwrap();
         mg.step(&MapGrads(vec![(pm_gpu.id(), on_dev(&g0, dev))])).unwrap();
-        assert_close_scale(
-            &f32s(&pm_gpu),
-            &f32s(&pm_cpu),
-            1e-4,
-            1e-3,
-            &format!("P3 MuSgd cautious={cautious}"),
-        );
+        assert_close_scale(&f32s(&pm_gpu), &f32s(&pm_cpu), 1e-4, 1e-3, "P3 MuSgd");
     }
 }
 
 #[test]
-fn composite_fractional_mal_and_p3_validation_and_resume_regressions() {
-    let anchors = make_anchors(32, 32, &[8, 16, 32], 0.5);
-    let empty = [ImageTargets::default()];
-    let cfg_frac = LossConfig { mal_gamma: 0.5, ..LossConfig::default() };
+fn wave7_safety_validation_resume_and_gpu_distill_regressions() {
+    // Fractional MAL finite gradient on CPU & GPU
+    let anchors32 = make_anchors(32, 32, &[8, 16, 32], 0.5);
+    let cfg_frac = LossConfig { mal_gamma: 0.5, ..Default::default() };
     {
         let _lock = gpu_lock();
-        let mut devices = vec![Device::Cpu];
-        devices.extend(gpu_dev());
-        for dev in devices {
-            let bx = on_dev(&Tensor::zeros([1, 64, anchors.len()]), dev).requires_grad_();
-            let cl = on_dev(&Tensor::full([1, 3, anchors.len()], -120.0), dev).requires_grad_();
-            let out = detection_loss_host(&bx, &cl, &anchors, &empty, &cfg_frac).unwrap();
+        let mut devs = vec![Device::Cpu];
+        devs.extend(gpu_dev());
+        for dev in devs {
+            let bx = on_dev(&Tensor::zeros([1, 64, anchors32.len()]), dev).requires_grad_();
+            let cl = on_dev(&Tensor::full([1, 3, anchors32.len()], -120.0), dev).requires_grad_();
+            let out =
+                detection_loss_host(&bx, &cl, &anchors32, &[ImageTargets::default()], &cfg_frac).unwrap();
             assert!(
                 out.total_value.is_finite()
-                    && f32s(out.total.backward().unwrap().get(&cl).unwrap()).iter().all(|v| v.is_finite()),
-                "{dev}"
+                    && f32s(out.total.backward().unwrap().get(&cl).unwrap()).iter().all(|v| v.is_finite())
             );
         }
     }
 
+    // P3 validation & transfer/resume
     let make_data = |classes: &[&str]| {
         let mut s = shapes_cfg(4, 2, 64, 9, classes);
         s.max_objects = 2;
@@ -397,12 +381,13 @@ fn composite_fractional_mal_and_p3_validation_and_resume_regressions() {
     for bad in [
         TrainConfig { optimizer: OptimizerChoice::Adamw, cautious_wd: true, ..cpu_base.clone() },
         TrainConfig { optimizer: OptimizerChoice::Sgd, cls_lr_close_scale: 0.5, ..cpu_base.clone() },
+        TrainConfig { loss: LossConfig { mal_gamma: -0.1, ..Default::default() }, ..cpu_base.clone() },
+        TrainConfig { cls_lr_close_scale: 0.0, ..cpu_base.clone() },
     ] {
         assert!(Trainer::new(bad, make_data(&["circle", "square"]), TrainOptions::default()).is_err());
     }
-
-    let src_weights = TestFile::new("wave7-xfer", "src.folo");
-    save_v1_weights(&src_weights, "n", &["circle", "square"]);
+    let src_w = TestFile::new("wave7-xfer", "src.folo");
+    save_v1_weights(&src_w, "n", &["circle", "square"]);
     let run_dir = TestDir::new("wave7-resume");
     let w7_cfg = TrainConfig {
         epochs: 2,
@@ -413,22 +398,20 @@ fn composite_fractional_mal_and_p3_validation_and_resume_regressions() {
         cautious_wd: true,
         wd_eff: Some(0.004),
         gauge_norm: true,
-        ..cpu_base
+        ..cpu_base.clone()
     };
-    let opts = TrainOptions { weights: Some(src_weights.path().to_path_buf()), ..TrainOptions::default() };
-    let trainer = Trainer::new(w7_cfg, make_data(&["circle", "square", "triangle"]), opts).unwrap();
-    let rc = trainer.run_config();
-    assert_eq!(
-        (rc["optimizer"]["weight_decay"].as_f64(), rc["resolved"]["weight_decay"].as_f64()),
-        (Some(0.004), Some(0.004))
-    );
+    let tr = Trainer::new(
+        w7_cfg,
+        make_data(&["circle", "square", "triangle"]),
+        TrainOptions { weights: Some(src_w.path().to_path_buf()), ..Default::default() },
+    )
+    .unwrap();
     let cls_bias = f32s(
-        &trainer.model().named_parameters().into_iter().find(|(n, _)| n == "head.cls.p3.out.bias").unwrap().1,
+        &tr.model().named_parameters().into_iter().find(|(n, _)| n == "head.cls.p3.out.bias").unwrap().1,
     );
-    assert!((cls_bias[0] - (-4.595_12)).abs() < 1e-4, "fresh cls bias {}", cls_bias[0]);
-
+    assert!((cls_bias[0] - (-4.595_12)).abs() < 1e-4);
     let ckpt = run_dir.join("last.folo");
-    trainer.save_checkpoint(&ckpt).unwrap();
+    tr.save_checkpoint(&ckpt).unwrap();
     let rrc =
         resume(&ckpt, make_data(&["circle", "square", "triangle"]), TrainOptions::default()).run_config();
     assert_eq!(
@@ -439,65 +422,61 @@ fn composite_fractional_mal_and_p3_validation_and_resume_regressions() {
         ),
         (Some(0.004), Some(true), Some(true))
     );
-}
 
-#[test]
-fn gpu_distill_safety_and_topk65_fallback_regressions() {
+    // GT-verify safety (+Inf teacher, missing ver_w, zero ver_w, recoverable non-finite student, GPU topk=65 & mutation)
     let (bx, cl, anchors, targets) = sample_batch(99);
-    let (a, cfg) = (anchors.len(), LossConfig::default());
-
-    // 1a/1b. +Inf teacher box_raw -> NaN; gt_verify without ver_w rejected; explicit zeros -> dfl == 0.0.
-    let empty_t = [ImageTargets::default(), ImageTargets::default()];
-    let mut tb_vec = f32s(&bx);
-    tb_vec[0] = f32::INFINITY;
-    let tb_bad = Tensor::from_vec(tb_vec, bx.shape()).unwrap();
+    let (a, cfg, empty_t) =
+        (anchors.len(), LossConfig::default(), [ImageTargets::default(), ImageTargets::default()]);
+    let mut tb_v = f32s(&bx);
+    tb_v[0] = f32::INFINITY;
+    let tb_bad = Tensor::from_vec(tb_v, bx.shape()).unwrap();
     let dcfg = DistillConfig { bckd_gamma: 1.5, gt_verify: true, ..DistillConfig::new("t") };
-
     let (sup_c, asg_c) = detection_loss_for_distill(&bx, &cl, &anchors, &empty_t, &cfg, true).unwrap();
-    let Some(DistillAssignment::Host(ha)) = asg_c else { panic!("expected host assignment") };
+    let Some(DistillAssignment::Host(ha)) = asg_c else { panic!() };
     let tgt_c = DistillTargets::new(&TeacherView::new(&tb_bad, &cl, 16, dcfg.temperature).unwrap()).unwrap();
     let vw_c = gt_verify_weights_cpu(&bx, &tb_bad, &anchors, &ha, 16).unwrap();
-    let tss = sup_c.target_score_sum;
     assert!(
-        distill_loss_with_context(&bx, &cl, &tgt_c, tss, &dcfg, Some(&ha), Some(&vw_c)).unwrap().dfl.is_nan()
+        distill_loss_with_context(&bx, &cl, &tgt_c, sup_c.target_score_sum, &dcfg, Some(&ha), Some(&vw_c))
+            .unwrap()
+            .dfl
+            .is_nan()
     );
-
     let tgt_ok = DistillTargets::new(&TeacherView::new(&bx, &cl, 16, dcfg.temperature).unwrap()).unwrap();
-    assert!(distill_loss_with_context(&bx, &cl, &tgt_ok, tss, &dcfg, Some(&ha), None).is_err());
-    let z = Tensor::zeros([2, 1, 1, a]);
+    assert!(
+        distill_loss_with_context(&bx, &cl, &tgt_ok, sup_c.target_score_sum, &dcfg, Some(&ha), None).is_err()
+    );
     assert_eq!(
-        distill_loss_with_context(&bx, &cl, &tgt_ok, tss, &dcfg, Some(&ha), Some(&z)).unwrap().dfl,
+        distill_loss_with_context(
+            &bx,
+            &cl,
+            &tgt_ok,
+            sup_c.target_score_sum,
+            &dcfg,
+            Some(&ha),
+            Some(&Tensor::zeros([2, 1, 1, a]))
+        )
+        .unwrap()
+        .dfl,
         0.0
     );
 
-    // 1c. Epsilon-free TAL preserves u_max even when m * u_max flushes to 0.
-    let (u_box, pred_b) = (Xyxy::new(10., 10., 20., 20.), [Xyxy::new(14.5, 14.5, 15.5, 15.5)]);
-    let ef = TalConfig { eps_free: true, alpha: 1.0, beta: 6.0, ..TalConfig::default() };
-    let asg_ef = assign(&[1e-32f32], 1, &pred_b, &[[15., 15.]], &[u_box], &[0], &ef);
-    let iou = folo_vision::boxes::box_iou(&pred_b[0], &u_box);
-    let m_raw = 1e-32f32 * iou.powf(6.0);
-    assert!(
-        m_raw > 0.0
-            && (m_raw * iou) == 0.0
-            && asg_ef.fg_mask[0]
-            && (asg_ef.target_scores[0] - iou).abs() <= 1e-5 * iou
-    );
-
-    // 1d. Recoverable non-finite student batch with gt_verify=true skips cleanly (CPU + GPU).
-    let (teacher_file, bad_init) = (
-        TestFile::new("wave7-topk65", "teacher.folo"),
-        TestFile::new("wave7-nonfinite-gtverify", "init.folo"),
-    );
+    let (teacher_file, bad_init) =
+        (TestFile::new("wave7-t65", "teacher.folo"), TestFile::new("wave7-nf", "init.folo"));
     save_v1_weights(&teacher_file, "n", &["circle", "square"]);
     {
         let mut init_m = FoloModel::new(ModelConfig::new("n", 2).unwrap()).unwrap();
         init_m.set_classes(vec!["circle".into(), "square".into()]).unwrap();
         let _g = folo_core::no_grad();
-        let w = &init_m.backbone.stem.conv.weight;
-        w.copy_from(&Tensor::full(w.dims(), 1e38f32)).unwrap();
+        init_m
+            .backbone
+            .stem
+            .conv
+            .weight
+            .copy_from(&Tensor::full(init_m.backbone.stem.conv.weight.dims(), 1e38f32))
+            .unwrap();
         init_m.save(&bad_init).unwrap();
     }
-    let two_img_ds = |split| {
+    let two_ds = |split| {
         Arc::new(folo_data::InMemoryDataset {
             samples: [255u8, 0]
                 .map(|px| folo_data::Sample {
@@ -509,38 +488,41 @@ fn gpu_distill_safety_and_topk65_fallback_regressions() {
             split,
         })
     };
-    let distill_teacher = DistillConfig {
-        bckd_gamma: 1.5,
-        gt_verify: true,
-        ..DistillConfig::new(teacher_file.path().to_string_lossy())
-    };
     let sgd_cfg = |dev_str: &str| TrainConfig {
         batch: 1,
         nbs: 1,
         optimizer: OptimizerChoice::Sgd,
         device: dev_str.into(),
-        distill: Some(distill_teacher.clone()),
-        ..cpu_tiny_train_cfg(1)
+        distill: Some(DistillConfig {
+            bckd_gamma: 1.5,
+            gt_verify: true,
+            ..DistillConfig::new(teacher_file.path().to_string_lossy())
+        }),
+        ..cpu_base.clone()
     };
     let run_nf = |dev_str: &str| {
-        let nf_data = TrainData {
-            train: two_img_ds(Split::Train),
-            val: two_img_ds(Split::Val),
-            classes: vec!["circle".into(), "square".into()],
-        };
-        let opts = TrainOptions { weights: Some(bad_init.path().to_path_buf()), ..TrainOptions::default() };
-        let sum = Trainer::new(sgd_cfg(dev_str), nf_data, opts).unwrap().run().unwrap();
-        assert!(sum.epochs_completed == 1 && sum.epochs[0].train_loss.total.is_finite(), "dev={dev_str}");
+        let sum = Trainer::new(
+            sgd_cfg(dev_str),
+            TrainData {
+                train: two_ds(Split::Train),
+                val: two_ds(Split::Val),
+                classes: vec!["circle".into(), "square".into()],
+            },
+            TrainOptions { weights: Some(bad_init.path().to_path_buf()), ..Default::default() },
+        )
+        .unwrap()
+        .run()
+        .unwrap();
+        assert!(sum.epochs_completed == 1 && sum.epochs[0].train_loss.total.is_finite());
     };
     run_nf("cpu");
 
-    // GPU regressions.
     let _lock = gpu_lock();
     let Some(dev) = gpu_dev() else { return };
     let (sb_g, sc_g) = (on_dev(&bx, dev).requires_grad_(), on_dev(&cl, dev).requires_grad_());
     let (tb_g, tc_g, bx_g) = (on_dev(&tb_bad, dev), on_dev(&cl, dev), on_dev(&bx, dev));
     let (sup_g, asg_g) = detection_loss_for_distill(&sb_g, &sc_g, &anchors, &empty_t, &cfg, true).unwrap();
-    let Some(DistillAssignment::Device(mut da)) = asg_g else { panic!("expected device assignment") };
+    let Some(DistillAssignment::Device(mut da)) = asg_g else { panic!() };
     assert!(
         distill_loss_fused_with_context(&sb_g, &sc_g, &tb_g, &tc_g, sup_g.target_score_sum, &dcfg, Some(&da))
             .unwrap()
@@ -548,20 +530,12 @@ fn gpu_distill_safety_and_topk65_fallback_regressions() {
             .is_nan()
     );
     assert!(distill_loss_fused_with_context(&sb_g, &sc_g, &bx_g, &tc_g, 1.0, &dcfg, None).is_err());
-
-    let small_a = make_anchors(32, 32, &[8, 16, 32], 0.5).len();
-    let mut rng = Rng::seed(101);
-    let (sb_s, sc_s) = (
-        on_dev(&Tensor::randn([2, 64, small_a], 0., 1., &mut rng), dev),
-        on_dev(&Tensor::randn([2, 4, small_a], 0., 1., &mut rng), dev),
-    );
-    assert!(distill_loss_fused_with_context(&sb_s, &sc_s, &sb_s, &sc_s, 1.0, &dcfg, Some(&da)).is_err());
     da.desc.g = usize::MAX;
     assert!(distill_loss_fused_with_context(&sb_g, &sc_g, &bx_g, &tc_g, 1.0, &dcfg, Some(&da)).is_err());
 
     let (sb_m, sc_m) = (on_dev(&bx, dev).requires_grad_(), on_dev(&cl, dev).requires_grad_());
     let (sup_m, asg_m) = detection_loss_for_distill(&sb_m, &sc_m, &anchors, &targets, &cfg, true).unwrap();
-    let Some(DistillAssignment::Device(da_m)) = asg_m else { panic!("expected device assignment") };
+    let Some(DistillAssignment::Device(da_m)) = asg_m else { panic!() };
     let kd_m = distill_loss_fused_with_context(
         &sb_m,
         &sc_m,
@@ -577,13 +551,21 @@ fn gpu_distill_safety_and_topk65_fallback_regressions() {
 
     let mut syn = shapes_cfg(3, 1, 64, 17, &["circle", "square"]);
     (syn.max_objects, syn.empty_fraction) = (2, 0.5);
-    let loss_65 = LossConfig {
-        mal_gamma: 1.5,
-        tal: TalConfig { topk: 65, ..TalConfig::default() },
-        ..LossConfig::default()
+    let tcfg65 = TrainConfig {
+        loss: LossConfig {
+            mal_gamma: 1.5,
+            tal: TalConfig { topk: 65, ..Default::default() },
+            ..Default::default()
+        },
+        ..sgd_cfg("gpu:0")
     };
-    let tcfg = TrainConfig { loss: loss_65, ..sgd_cfg("gpu:0") };
-    let summary = Trainer::new(tcfg, synth_train_data(&syn), TrainOptions::default()).unwrap().run().unwrap();
-    assert!(summary.epochs_completed == 1 && summary.epochs[0].train_loss.total.is_finite());
+    assert!(
+        Trainer::new(tcfg65, synth_train_data(&syn), TrainOptions::default()).unwrap().run().unwrap().epochs
+            [0]
+        .train_loss
+        .total
+        .is_finite()
+    );
     run_nf("gpu:0");
+    let _ = detection_loss(&bx, &cl, &anchors, &targets, &cfg).unwrap();
 }

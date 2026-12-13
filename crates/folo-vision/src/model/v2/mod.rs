@@ -585,16 +585,7 @@ impl FoloV2Model {
                 (HeadMode::O2m, b_raw, c_raw, i_raw, None)
             };
             Ok((
-                HeadOutputV2 {
-                    box_raw,
-                    cls_raw,
-                    iou_raw,
-                    mode: active_mode,
-                    o2o,
-                    anchors: self.anchors(h, w),
-                    reg_max: self.head.reg_max,
-                    num_classes: self.head.num_classes,
-                },
+                self.make_head_output(box_raw, cls_raw, iou_raw, active_mode, o2o, self.anchors(h, w)),
                 cross,
             ))
         };
@@ -617,16 +608,7 @@ impl FoloV2Model {
                     anchors.len()
                 )));
             }
-            Ok(HeadOutputV2 {
-                box_raw,
-                cls_raw,
-                iou_raw: None,
-                mode: HeadMode::O2m,
-                o2o: None,
-                anchors,
-                reg_max: self.head.reg_max,
-                num_classes: self.head.num_classes,
-            })
+            Ok(self.make_head_output(box_raw, cls_raw, None, HeadMode::O2m, None, anchors))
         };
         if feats.box_feats[0].device().is_cpu() { folo_core::cpu::in_pool(run) } else { run() }
     }
@@ -638,19 +620,15 @@ impl FoloV2Model {
         if mode == HeadMode::O2o && !self.has_o2o() {
             return Err(Error::Invalid(format!("{} has no one-to-one head branch", self.arch())));
         }
-        if x.device().is_cpu() {
-            folo_core::cpu::in_pool(|| {
-                let (h, w) = self.check_input(x)?;
-                let feats = self.forward_features(x)?;
-                self.head_from_features(feats, h, w, mode)
-            })
-        } else if self.fused && !self.is_training() {
-            self.forward_planned(x, mode)
-        } else {
+        if !x.device().is_cpu() && self.fused && !self.is_training() {
+            return self.forward_planned(x, mode);
+        }
+        let run = || -> Result<HeadOutputV2> {
             let (h, w) = self.check_input(x)?;
             let feats = self.forward_features(x)?;
             self.head_from_features(feats, h, w, mode)
-        }
+        };
+        if x.device().is_cpu() { folo_core::cpu::in_pool(run) } else { run() }
     }
 
     /// Eval forward through [`folo_gpu::ForwardPlans`]: with plans enabled ([`FoloV2Model::set_forward_plans`])
@@ -665,9 +643,8 @@ impl FoloV2Model {
         let mut out = self.plans.run(&[0, o2o as u64, has_iou as u64, sig], x, &tensors, |x| {
             let feats = self.forward_features(x)?;
             let o = self.head_from_features(feats, h, w, mode)?;
-            let mut tensors = Vec::with_capacity(if o.iou_raw.is_some() { 3 } else { 2 });
-            tensors.push(o.box_raw);
-            tensors.push(o.cls_raw);
+            let mut tensors = Vec::with_capacity(2 + usize::from(o.iou_raw.is_some()));
+            tensors.extend([o.box_raw, o.cls_raw]);
             if let Some(iou) = o.iou_raw {
                 tensors.push(iou);
             }
@@ -677,16 +654,35 @@ impl FoloV2Model {
         let (Some(cls_raw), Some(box_raw)) = (out.pop(), out.pop()) else {
             unreachable!("dense forward_planned returns box_raw and cls_raw");
         };
-        Ok(HeadOutputV2 {
+        Ok(self.make_head_output(
             box_raw,
             cls_raw,
             iou_raw,
-            mode: if o2o { HeadMode::O2o } else { HeadMode::O2m },
-            o2o: None,
-            anchors: self.anchors(h, w),
+            if o2o { HeadMode::O2o } else { HeadMode::O2m },
+            None,
+            self.anchors(h, w),
+        ))
+    }
+
+    pub(super) fn make_head_output(
+        &self,
+        box_raw: Tensor,
+        cls_raw: Tensor,
+        iou_raw: Option<Tensor>,
+        mode: HeadMode,
+        o2o: Option<(Tensor, Tensor)>,
+        anchors: Anchors,
+    ) -> HeadOutputV2 {
+        HeadOutputV2 {
+            box_raw,
+            cls_raw,
+            iou_raw,
+            mode,
+            o2o,
+            anchors,
             reg_max: self.head.reg_max,
             num_classes: self.head.num_classes,
-        })
+        }
     }
 
     fn head_from_features(
@@ -709,16 +705,7 @@ impl FoloV2Model {
             let (b_raw, c_raw, i_raw) = self.head.forward(feats)?;
             (HeadMode::O2m, b_raw, c_raw, i_raw, None)
         };
-        Ok(HeadOutputV2 {
-            box_raw,
-            cls_raw,
-            iou_raw,
-            mode: active_mode,
-            o2o,
-            anchors: self.anchors(h, w),
-            reg_max: self.head.reg_max,
-            num_classes: self.head.num_classes,
-        })
+        Ok(self.make_head_output(box_raw, cls_raw, iou_raw, active_mode, o2o, self.anchors(h, w)))
     }
 
     fn check_hw(&self, b: usize, h: usize, w: usize) -> Result<()> {

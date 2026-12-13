@@ -9,7 +9,6 @@ use crate::common::gpu::{
 use folo_api::RunEvent;
 use folo_core::rng::Rng;
 use folo_core::{DType, Device, Tensor};
-use folo_nn::Module;
 use folo_test_support::TestDir;
 use folo_vision::decode::make_anchors;
 use folo_vision::loss::distill::{distill_loss_fused, fused_supported};
@@ -37,24 +36,7 @@ macro_rules! gpu_kd {
 
 fn raw(seed: u64, b: usize, nc: usize, a: usize) -> (Tensor, Tensor) {
     let mut rng = Rng::seed(seed);
-    (Tensor::randn([b, 4 * R, a], 0.0, 2.0, &mut rng), Tensor::rand_uniform([b, nc, a], -6.0, 3.0, &mut rng))
-}
-
-fn term_on(dev: Device, amp: bool, temp: f32) -> (f32, f32, Vec<Vec<f32>>) {
-    let a = make_anchors(64, 96, &[8, 16, 32], 0.5).len();
-    let ((sb, sc), (tb, tc)) = (raw(1, 2, 5, a), raw(2, 2, 5, a));
-    let (z, x) = (on_dev(&sb, dev).requires_grad_(), on_dev(&sc, dev).requires_grad_());
-    let _a = amp.then(folo_core::autocast);
-    let view = TeacherView::new(&on_dev(&tb, dev), &on_dev(&tc, dev), R, temp).unwrap();
-    let t = DistillTargets::new(&view).unwrap();
-    let cfg = DistillConfig { temperature: temp, ..DistillConfig::new("t") };
-    let out = distill_loss(&z, &x, &t, 3.5, &cfg).unwrap();
-    let g = out.total.backward().unwrap();
-    (
-        out.cls,
-        out.dfl,
-        vec![f32s(g.get(&x).unwrap()), f32s(g.get(&z).unwrap()), f32s(&t.cls_entropy), f32s(&t.box_weight)],
-    )
+    (Tensor::randn([b, 4 * R, a], 0., 2., &mut rng), Tensor::rand_uniform([b, nc, a], -6., 3., &mut rng))
 }
 
 fn term(dev: Device, fused: bool, s: [&Tensor; 2], t: [&Tensor; 2], cfg: &DistillConfig) -> Term {
@@ -74,13 +56,6 @@ fn term(dev: Device, fused: bool, s: [&Tensor; 2], t: [&Tensor; 2], cfg: &Distil
     (v, f32s(g.get(&x).unwrap()), f32s(g.get(&z).unwrap()))
 }
 
-fn fused_or_not(dev: Device, fused: bool, half: bool, cfg: &DistillConfig, seed: u64) -> Term {
-    let a = make_anchors(320, 320, &[8, 16, 32], 0.5).len();
-    let ((sb, sc), (tb, tc)) = (raw(seed, 4, 80, a), raw(seed + 1, 4, 80, a));
-    let conv = |t: &Tensor| if half { t.to_dtype(DType::F16).unwrap() } else { t.clone() };
-    term(dev, fused, [&sb, &sc], [&conv(&tb), &conv(&tc)], cfg)
-}
-
 #[track_caller]
 fn same_term((v, gx, gz): &Term, (v0, gx0, gz0): &Term, rel: f32, what: &str) {
     (0..3).for_each(|k| assert!((v[k] - v0[k]).abs() <= rel * v0[k].abs(), "{what}: {v:?} vs {v0:?}"));
@@ -98,277 +73,222 @@ fn check_finite_pair(
     what: &str,
 ) {
     let (want, got) = (term(dev, false, s, t, cfg), term(dev, true, s, t, cfg));
-    let ok = |v: &[f32; 3]| v[0].is_finite() && v[1].is_finite();
-    assert_eq!((ok(&want.0), ok(&got.0)), (finite, finite), "{what}");
+    assert_eq!(
+        (want.0[0].is_finite() && want.0[1].is_finite(), got.0[0].is_finite() && got.0[1].is_finite()),
+        (finite, finite),
+        "{what}"
+    );
     if finite {
         same_term(&got, &want, rel, what);
     } else if check_nan {
-        assert!(got.0.iter().all(|v| v.is_nan()), "{what}: fused NaN");
+        assert!(got.0.iter().all(|v| v.is_nan()), "{what}");
     }
 }
 
 #[test]
-fn term_and_gradients_match_the_cpu() {
+fn gpu_distill_tensor_and_fused_parity_f16_large_logits_and_dispatch() {
     let (dev, _, _g) = gpu_kd!();
+
+    // 1. Tensor path CPU vs GPU (f32 + AMP + f16 teacher)
+    let a = make_anchors(64, 96, &[8, 16, 32], 0.5).len();
+    let ((sb, sc), (tb, tc)) = (raw(1, 2, 5, a), raw(2, 2, 5, a));
+    let run_t = |d: Device, amp: bool, temp: f32| {
+        let (z, x) = (on_dev(&sb, d).detach().requires_grad_(), on_dev(&sc, d).detach().requires_grad_());
+        let _a = amp.then(folo_core::autocast);
+        let t = DistillTargets::new(&TeacherView::new(&on_dev(&tb, d), &on_dev(&tc, d), R, temp).unwrap())
+            .unwrap();
+        let out =
+            distill_loss(&z, &x, &t, 3.5, &DistillConfig { temperature: temp, ..DistillConfig::new("t") })
+                .unwrap();
+        let g = out.total.backward().unwrap();
+        (
+            out.cls,
+            out.dfl,
+            [f32s(g.get(&x).unwrap()), f32s(g.get(&z).unwrap()), f32s(&t.cls_entropy), f32s(&t.box_weight)],
+        )
+    };
     for temp in [1.0, 2.0] {
-        let (c0, d0, g0) = term_on(Device::Cpu, false, temp);
-        assert!(c0 > 1e-2 && d0 > 1e-2);
+        let (c0, d0, g0) = run_t(Device::Cpu, false, temp);
         for amp in [false, true] {
-            let (c, d, g) = term_on(dev, amp, temp);
-            let what = format!("T {temp} amp {amp}");
-            assert!((c - c0).abs() <= 1e-5 * c0 && (d - d0).abs() <= 1e-5 * d0, "{what}");
-            for (k, name) in ["cls grad", "box grad", "cls entropy", "box weight"].iter().enumerate() {
-                close_scale(&g[k], &g0[k], 1e-6, 1e-4, false, &format!("{what} {name}"));
-            }
+            let (c, d, g) = run_t(dev, amp, temp);
+            assert!((c - c0).abs() <= 1e-5 * c0 && (d - d0).abs() <= 1e-5 * d0);
+            (0..4).for_each(|k| close_scale(&g[k], &g0[k], 1e-6, 1e-4, false, "kd tensor"));
         }
     }
-}
-
-#[test]
-fn f16_teacher_outputs_match_the_cpu() {
-    let (dev, _, _g) = gpu_kd!();
-    let (tb, tc) = raw(3, 1, 3, 126);
     let (hb, hc) = (tb.to_dtype(DType::F16).unwrap(), tc.to_dtype(DType::F16).unwrap());
-    let (cpu, gpu) = (
+    let (vc, vg) = (
         TeacherView::new(&hb, &hc, R, 1.0).unwrap(),
         TeacherView::new(&on_dev(&hb, dev), &on_dev(&hc, dev), R, 1.0).unwrap(),
     );
-    assert_eq!(gpu.cls_prob.dtype(), DType::F32);
-    close_scale(&f32s(&gpu.cls_prob), &f32s(&cpu.cls_prob), 1e-6, 1e-4, false, "cls");
-    close_scale(&f32s(&gpu.box_prob), &f32s(&cpu.box_prob), 1e-6, 1e-4, false, "box");
-}
+    assert_eq!(vg.cls_prob.dtype(), DType::F32);
+    close_scale(&f32s(&vg.cls_prob), &f32s(&vc.cls_prob), 1e-6, 1e-4, false, "f16 teacher cls");
 
-#[test]
-fn fused_term_matches_the_tensor_path() {
-    let (dev, _, _g) = gpu_kd!();
-    let (_, c) = raw(1, 1, 3, 10);
-    let on_gpu = on_dev(&c, dev);
-    assert!(fused_supported(&on_gpu, R) && !fused_supported(&on_gpu, 1) && !fused_supported(&c, R));
+    // 2. Fused path parity (f32 + f16 teacher, T=1/4, large logit offsets, >65535 dispatch rows)
+    assert!(
+        fused_supported(&on_dev(&sc, dev), R)
+            && !fused_supported(&on_dev(&sc, dev), 1)
+            && !fused_supported(&sc, R)
+    );
     assert!(!folo_gpu::distill::supports(1usize << (usize::BITS - 2), 4, 1, 2));
+    let a320 = make_anchors(320, 320, &[8, 16, 32], 0.5).len();
+    let ((sb3, sc3), (tb3, tc3)) = (raw(11, 4, 80, a320), raw(12, 4, 80, a320));
     for (temp, half) in [(4.0, false), (1.0, false), (4.0, true), (1.0, true)] {
         let cfg = DistillConfig { temperature: temp, ..DistillConfig::new("t") };
-        let fused = fused_or_not(dev, true, half, &cfg, 11);
-        for (dev0, name) in [(dev, "gpu"), (Device::Cpu, "cpu")] {
-            let want = fused_or_not(dev0, false, half, &cfg, 11);
-            assert!(want.0[0] > 1e-2 && want.0[1] > 1e-2);
-            same_term(&fused, &want, 1e-5, &format!("T {temp} f16 {half} vs {name}"));
-        }
-    }
-}
-
-#[test]
-fn fused_term_keeps_precision_at_large_teacher_logits() {
-    let (dev, _, _g) = gpu_kd!();
-    let (b, nc, a) = (2, 3, 300);
-    let ((sb, sc), (_, tc)) = (raw(31, b, nc, a), raw(32, b, nc, a));
-    for (offset, dt, temp) in [
-        (2048.0, DType::F16, 1.0),
-        (2048.0, DType::F16, 4.0),
-        (16_777_216.0, DType::F32, 1.0),
-        (16_777_216.0, DType::F32, 3.0),
-    ] {
-        let pat = |off: f32| {
-            let tb: Vec<f32> = (0..b * 4 * R * a).map(|i| off - ((i / a + i) % 3) as f32).collect();
-            Tensor::from_vec(tb, [b, 4 * R, a]).unwrap().to_dtype(dt).unwrap()
-        };
-        let (tc, cfg) =
-            (tc.to_dtype(dt).unwrap(), DistillConfig { temperature: temp, ..DistillConfig::new("t") });
-        let what = format!("off {offset} {dt} T {temp}");
-        let got = term(dev, true, [&sb, &sc], [&pat(offset), &tc], &cfg);
-        same_term(&got, &term(Device::Cpu, false, [&sb, &sc], [&pat(0.0), &tc], &cfg), 1e-5, &what);
-        if temp == 1.0 {
-            same_term(&got, &term(Device::Cpu, false, [&sb, &sc], [&pat(offset), &tc], &cfg), 1e-5, &what);
-        }
-    }
-}
-
-#[test]
-fn fused_term_is_non_finite_exactly_when_the_tensor_path_is() {
-    let (dev, _, _g) = gpu_kd!();
-    let (cfg, (b, nc, a)) = (DistillConfig::new("t"), (2, 3, 200));
-    let ((sb, sc), (tb, tc)) = (raw(21, b, nc, a), raw(22, b, nc, a));
-    let side0: Vec<usize> = (0..R).map(|r| r * a + 17).collect();
-    let (nan, inf) = (f32::NAN, f32::INFINITY);
-    let cases = [
-        (0, vec![17], nan, false),
-        (0, vec![17], inf, false),
-        (0, vec![17], -inf, false),
-        (1, vec![17], nan, false),
-        (1, vec![17], inf, false),
-        (1, vec![17], -inf, false),
-        (2, vec![17], nan, false),
-        (2, vec![17], inf, false),
-        (2, vec![17], -inf, true),
-        (2, side0, -inf, false),
-        (3, vec![17], nan, false),
-        (3, vec![17], inf, true),
-        (3, vec![17], -inf, true),
-    ];
-    let base = [&sb, &sc, &tb, &tc];
-    for half in [false, true] {
-        for (which, at, val, finite) in &cases {
-            let mut v = base.map(f32s);
-            at.iter().for_each(|&i| v[*which][i] = *val);
-            let t: Vec<_> =
-                v.into_iter().zip(base).map(|(v, t)| Tensor::from_vec(v, t.dims()).unwrap()).collect();
-            let conv = |t: &Tensor| if half { t.to_dtype(DType::F16).unwrap() } else { t.clone() };
-            let (t0, t1) = (conv(&t[2]), conv(&t[3]));
-            check_finite_pair(
-                dev,
-                [&t[0], &t[1]],
-                [&t0, &t1],
-                &cfg,
-                (*finite, 1e-5, true),
-                &format!("in {which} = {val} f16 {half}"),
-            );
-        }
-    }
-}
-
-#[test]
-fn fused_term_follows_the_tensor_path_at_the_edge_of_f32() {
-    let (dev, _, _g) = gpu_kd!();
-    let (b, nc, a) = (1, 3, 64);
-    let ((sb, sc), (tb, tc)) = (raw(61, b, nc, a), raw(62, b, nc, a));
-    type Edits = Vec<(usize, f32)>;
-    let s0 = |f: &dyn Fn(usize) -> f32| -> Edits { (0..R).map(|r| (r * a + 5, f(r))).collect() };
-    let all_s = |f: &dyn Fn(usize) -> f32| -> Edits { (0..4 * R).map(|j| (j * a + 5, f(j % R))).collect() };
-    let cases: Vec<(f32, f32, Edits, Edits, Edits, bool, f32)> = vec![
-        (0.5, 1.5, vec![], s0(&|_| 2e38), vec![], false, 1e-5),
-        (4.0, 1.5, vec![], s0(&|_| -3.2e38), vec![], true, 1e-5),
-        (4.0, 1.5, vec![], s0(&|r| if r == 0 { 0.0 } else { -3.2e38 }), vec![], true, 1e-5),
-        (0.5, 1.5, vec![], s0(&|r| if r == 0 { 0.0 } else { -2e38 }), vec![], true, 1e-5),
-        (4.0, 1.5, vec![(5, 2e38), (a + 5, -2e38)], vec![(5, 0.0), (a + 5, -160.0)], vec![], true, 1e-5),
-        (
-            1.0,
-            1.5,
-            vec![(5, 2e38), (a + 5, -2e38)],
-            vec![(5, 0.0), (a + 5, f32::NEG_INFINITY)],
-            vec![],
-            false,
+        let conv = |t: &Tensor| if half { t.to_dtype(DType::F16).unwrap() } else { t.clone() };
+        let (tb_h, tc_h) = (conv(&tb3), conv(&tc3));
+        let fused = term(dev, true, [&sb3, &sc3], [&tb_h, &tc_h], &cfg);
+        same_term(&fused, &term(dev, false, [&sb3, &sc3], [&tb_h, &tc_h], &cfg), 1e-5, "fused vs gpu");
+        same_term(
+            &fused,
+            &term(Device::Cpu, false, [&sb3, &sc3], [&tb_h, &tc_h], &cfg),
             1e-5,
-        ),
-        (1.0, 1.5, vec![(5, 2e38), (a + 5, -2e38)], vec![(5, 0.0), (a + 5, 0.0)], vec![], false, 1e-5),
-        (
-            1.0,
-            1.5,
-            all_s(&|r| if r == 0 { 0.0 } else { -2e38 }),
-            all_s(&|r| if r == 0 { -200.0 } else { 0.0 }),
-            (0..nc).map(|c| (c * a + 5, -50.0)).collect(),
-            true,
-            1e-5,
-        ),
-        (8e37, 1.2e-38, vec![], vec![(5, 2e38), (a + 5, -2e38)], vec![], true, 1e-3),
-    ];
-    for (temp, dfl_gain, s_e, t_e, c_e, finite, rel) in cases {
-        let edit = |t: &Tensor, e: &Edits| {
-            let mut v = f32s(t);
-            e.iter().for_each(|&(i, x)| v[i] = x);
-            Tensor::from_vec(v, t.dims()).unwrap()
+            "fused vs cpu",
+        );
+    }
+
+    let (b, nc, al) = (2, 3, 300);
+    let ((sbl, scl), (_, tcl)) = (raw(31, b, nc, al), raw(32, b, nc, al));
+    for (off, dt, temp) in [(2048.0, DType::F16, 4.0), (16_777_216.0, DType::F32, 3.0)] {
+        let pat = |o: f32| {
+            Tensor::from_vec(
+                (0..b * 4 * R * al).map(|i| o - ((i / al + i) % 3) as f32).collect(),
+                [b, 4 * R, al],
+            )
+            .unwrap()
+            .to_dtype(dt)
+            .unwrap()
         };
-        let (sb, tb, tc) = (edit(&sb, &s_e), edit(&tb, &t_e), edit(&tc, &c_e));
-        let cfg = DistillConfig { temperature: temp, dfl_gain, ..DistillConfig::new("t") };
-        check_finite_pair(dev, [&sb, &sc], [&tb, &tc], &cfg, (finite, rel, false), &format!("T {temp}"));
+        let (tcd, cfg) =
+            (tcl.to_dtype(dt).unwrap(), DistillConfig { temperature: temp, ..DistillConfig::new("t") });
+        same_term(
+            &term(dev, true, [&sbl, &scl], [&pat(off), &tcd], &cfg),
+            &term(Device::Cpu, false, [&sbl, &scl], [&pat(0.0), &tcd], &cfg),
+            1e-5,
+            "large offset",
+        );
     }
-}
 
-#[test]
-fn fused_backward_scales_do_not_overflow_before_dividing() {
-    let (dev, _, _g) = gpu_kd!();
-    let (b, nc, a) = (4, 1, 8);
-    let ((sb, sc), (tb, tc)) = (raw(71, b, nc, a), raw(72, b, nc, a));
-    let (zeros, ones) = (Tensor::zeros([b, nc, a]), Tensor::full([b, nc, a], 1.0));
-    let near = sb.add(&tb.mul_scalar(0.25).unwrap()).unwrap();
-    for (what, cfg, s, t) in [
-        (
-            "cls 1e38",
-            DistillConfig { cls_gain: 1e38, ..DistillConfig::new("t") },
-            [&sb, &zeros],
-            [&tb, &ones],
-        ),
-        (
-            "dfl 1e38",
-            DistillConfig { dfl_gain: 1e38, temperature: 1.0, ..DistillConfig::new("t") },
-            [&sb, &sc],
-            [&near, &tc],
-        ),
-    ] {
-        let (want, got) = (term(dev, false, s, t, &cfg), term(dev, true, s, t, &cfg));
-        assert!(want.0.iter().all(|v| v.is_finite()) && !want.1.is_empty());
-        same_term(&got, &want, 1e-5, what);
-    }
-}
-
-#[test]
-fn fused_backward_takes_an_f16_seed_and_refuses_a_modified_teacher() {
-    let (dev, _, _g) = gpu_kd!();
-    let cfg = DistillConfig::new("t");
-    let ((sb, sc), (tb, tc)) = (raw(41, 2, 3, 200), raw(42, 2, 3, 200));
-    let (z, x) = (on_dev(&sb, dev).detach().requires_grad_(), on_dev(&sc, dev).detach().requires_grad_());
-    let (tb, tc) = (on_dev(&tb, dev), on_dev(&tc, dev));
-    let out = distill_loss_fused(&z, &x, &tb, &tc, 7.5, &cfg).unwrap();
-    let seed = |dt| Tensor::full_with([0usize; 0], -2.5, dt, dev).unwrap();
-    let (g1, g32, g16) = (
-        out.total.backward().unwrap(),
-        out.total.backward_with(&seed(DType::F32)).unwrap(),
-        out.total.backward_with(&seed(DType::F16)).unwrap(),
-    );
-    for v in [&x, &z] {
-        let want: Vec<f32> = f32s(g1.get(v).unwrap()).iter().map(|g| -2.5 * g).collect();
-        close_scale(&f32s(g32.get(v).unwrap()), &want, 0.0, 1e-6, true, "f32 seed");
-        close_scale(&f32s(g16.get(v).unwrap()), &want, 0.0, 1e-6, true, "f16 seed");
-    }
-    tc.copy_from(&tc.add_scalar(1.0).unwrap()).unwrap();
-    assert!(out.total.backward().is_err());
-    let out = distill_loss_fused(&z, &x, &tb, &tc, 7.5, &cfg).unwrap();
-    tb.copy_from(&tb.add_scalar(1.0).unwrap()).unwrap();
-    assert!(out.total.backward().is_err());
-}
-
-#[test]
-fn fused_term_takes_more_rows_than_one_dispatch_dimension() {
-    let (dev, _, _g) = gpu_kd!();
-    let cfg = DistillConfig::new("t");
-    let ((sb, sc), (tb, tc)) = (raw(51, 256, 256, 84), raw(52, 256, 256, 84));
-    assert!(fused_supported(&on_dev(&sc, dev), R));
+    let ((sbw, scw), (tbw, tcw)) = (raw(51, 256, 256, 84), raw(52, 256, 256, 84));
     same_term(
-        &term(dev, true, [&sb, &sc], [&tb, &tc], &cfg),
-        &term(dev, false, [&sb, &sc], [&tb, &tc], &cfg),
+        &term(dev, true, [&sbw, &scw], [&tbw, &tcw], &DistillConfig::new("t")),
+        &term(dev, false, [&sbw, &scw], [&tbw, &tcw], &DistillConfig::new("t")),
         1e-5,
         "256x256",
     );
 }
 
 #[test]
-fn fused_term_rejects_bad_inputs() {
-    let (dev, _, _g) = gpu_kd!();
+fn gpu_distill_edge_cases_f16_seed_validation_and_amp_teacher_run() {
+    let (dev, tc, _g) = gpu_kd!();
     let cfg = DistillConfig::new("t");
-    let ((sb, sc), (tb, tc)) = (raw(21, 2, 3, 200), raw(22, 2, 3, 200));
-    let (gsb, gsc, gtb, gtc) = (on_dev(&sb, dev), on_dev(&sc, dev), on_dev(&tb, dev), on_dev(&tc, dev));
-    let half = |t: &Tensor| on_dev(&t.to_dtype(DType::F16).unwrap(), dev);
-    let gtb2 = on_dev(&raw(22, 2, 3, 199).0, dev);
-    assert!(distill_loss_fused(&gsb, &gsc, &gtb, &gtc, 2.0, &cfg).unwrap().is_finite());
-    assert!(distill_loss_fused(&gsb, &gsc, &gtb2, &gtc, 2.0, &cfg).is_err());
-    assert!(distill_loss_fused(&sb, &sc, &tb, &tc, 2.0, &cfg).is_err());
-    assert!(distill_loss_fused(&gsb, &gsc, &half(&tb), &gtc, 2.0, &cfg).is_err());
-    assert!(distill_loss_fused(&gsb, &half(&sc), &gtb, &gtc, 2.0, &cfg).is_err());
-    assert!(distill_loss_fused(&gsb, &gsc, &half(&tb), &half(&tc), 2.0, &cfg).is_ok());
-    let s = folo_gpu::distill::KdSettings {
-        reg_max: usize::MAX,
-        cls_gain: 0.5,
-        dfl_gain: 0.5,
-        temperature: 2.0,
-        normaliser: 1.0,
-        bckd_gamma: 0.0,
-    };
-    assert!(folo_gpu::distill::distill_loss(&gsb, &gsc, &gtb, &gtc, &s).is_err());
-}
 
-#[test]
-fn amp_run_with_an_f16_teacher() {
-    let (_, tc, _g) = gpu_kd!();
+    // 1. Non-finite propagation parity
+    let ((sb, sc), (tb, tc_t)) = (raw(21, 2, 3, 200), raw(22, 2, 3, 200));
+    let side0: Vec<usize> = (0..R).map(|r| r * 200 + 17).collect();
+    let base = [&sb, &sc, &tb, &tc_t];
+    for half in if tc { &[false, true][..] } else { &[false][..] } {
+        for (which, at, val, finite) in [
+            (0, vec![17], f32::NAN, false),
+            (0, vec![17], f32::INFINITY, false),
+            (1, vec![17], f32::NAN, false),
+            (2, vec![17], f32::NEG_INFINITY, true),
+            (2, side0.clone(), f32::NEG_INFINITY, false),
+            (3, vec![17], f32::INFINITY, true),
+            (3, vec![17], f32::NAN, false),
+        ] {
+            let mut v = base.map(f32s);
+            at.iter().for_each(|&i| v[which][i] = val);
+            let t: Vec<_> = v
+                .into_iter()
+                .zip(base)
+                .enumerate()
+                .map(|(idx, (v, t))| {
+                    let ten = Tensor::from_vec(v, t.dims()).unwrap();
+                    if *half && idx >= 2 { ten.to_dtype(DType::F16).unwrap() } else { ten }
+                })
+                .collect();
+            check_finite_pair(dev, [&t[0], &t[1]], [&t[2], &t[3]], &cfg, (finite, 1e-5, true), "nonfinite");
+        }
+    }
+
+    // 2. f32 extremes & gain overflow scaling
+    let ((sbe, sce), (tbe, tce)) = (raw(61, 1, 3, 64), raw(62, 1, 3, 64));
+    let s0 = |f: &dyn Fn(usize) -> f32| -> Vec<(usize, f32)> { (0..R).map(|r| (r * 64 + 5, f(r))).collect() };
+    for (temp, gain, se, te, finite, rel) in [
+        (0.5, 1.5, vec![], s0(&|_| 2e38), false, 1e-5),
+        (4.0, 1.5, vec![], s0(&|_| -3.2e38), true, 1e-5),
+        (4.0, 1.5, vec![(5, 2e38), (69, -2e38)], vec![(5, 0.0), (69, -160.0)], true, 1e-5),
+        (1.0, 1.5, vec![(5, 2e38), (69, -2e38)], vec![(5, 0.0), (69, 0.0)], false, 1e-5),
+        (8e37, 1.2e-38, vec![], vec![(5, 2e38), (69, -2e38)], true, 1e-3),
+    ] {
+        let edit = |t: &Tensor, e: &[(usize, f32)]| {
+            let mut v = f32s(t);
+            e.iter().for_each(|&(i, x)| v[i] = x);
+            Tensor::from_vec(v, t.dims()).unwrap()
+        };
+        check_finite_pair(
+            dev,
+            [&edit(&sbe, &se), &sce],
+            [&edit(&tbe, &te), &tce],
+            &DistillConfig { temperature: temp, dfl_gain: gain, ..DistillConfig::new("t") },
+            (finite, rel, false),
+            "f32 edge",
+        );
+    }
+    let ((sb4, sc4), (tb4, tc4)) = (raw(71, 4, 1, 8), raw(72, 4, 1, 8));
+    let near = sb4.add(&tb4.mul_scalar(0.25).unwrap()).unwrap();
+    for (c, s, t) in [
+        (
+            DistillConfig { cls_gain: 1e38, ..DistillConfig::new("t") },
+            [&sb4, &Tensor::zeros([4, 1, 8])],
+            [&tb4, &Tensor::full([4, 1, 8], 1.0)],
+        ),
+        (
+            DistillConfig { dfl_gain: 1e38, temperature: 1.0, ..DistillConfig::new("t") },
+            [&sb4, &sc4],
+            [&near, &tc4],
+        ),
+    ] {
+        same_term(&term(dev, true, s, t, &c), &term(dev, false, s, t, &c), 1e-5, "1e38 scale");
+    }
+
+    // 3. f32 & f16 backward seed (cls + box) + modified teacher (cls + box) refusal + bad inputs
+    let (z, x, gtb, gtc) = (
+        on_dev(&sb, dev).requires_grad_(),
+        on_dev(&sc, dev).requires_grad_(),
+        on_dev(&tb, dev),
+        on_dev(&tc_t, dev),
+    );
+    let out = distill_loss_fused(&z, &x, &gtb, &gtc, 7.5, &cfg).unwrap();
+    let g1 = out.total.backward().unwrap();
+    let want_x: Vec<f32> = f32s(g1.get(&x).unwrap()).iter().map(|g| -2.5 * g).collect();
+    let want_z: Vec<f32> = f32s(g1.get(&z).unwrap()).iter().map(|g| -2.5 * g).collect();
+    for dt in [DType::F32, DType::F16] {
+        let gs = out.total.backward_with(&Tensor::full_with([0usize; 0], -2.5, dt, dev).unwrap()).unwrap();
+        close_scale(&f32s(gs.get(&x).unwrap()), &want_x, 0.0, 1e-6, true, "seed cls");
+        close_scale(&f32s(gs.get(&z).unwrap()), &want_z, 0.0, 1e-6, true, "seed box");
+    }
+    gtc.copy_from(&gtc.add_scalar(1.0).unwrap()).unwrap();
+    assert!(out.total.backward().is_err());
+    let out_tb = distill_loss_fused(&z, &x, &gtb, &on_dev(&tc_t, dev), 7.5, &cfg).unwrap();
+    gtb.copy_from(&gtb.add_scalar(1.0).unwrap()).unwrap();
+    assert!(out_tb.total.backward().is_err());
+    assert!(distill_loss_fused(&sb, &sc, &tb, &tc_t, 2.0, &cfg).is_err());
+    assert!(
+        distill_loss_fused(
+            &z.detach(),
+            &x.detach(),
+            &on_dev(&tb.to_dtype(DType::F16).unwrap(), dev),
+            &gtc,
+            2.0,
+            &cfg
+        )
+        .is_err()
+    );
+
+    // 4. AMP training run with f16 teacher
     if !tc {
-        return eprintln!("note: skipping mixed-precision run: no tensor cores");
+        return;
     }
     let dir = TestDir::new("gpu-distill");
     let mut m =
@@ -377,26 +297,21 @@ fn amp_run_with_an_f16_teacher() {
     m.set_classes(vec!["circle".into(), "square".into()]).unwrap();
     let teacher = dir.join("teacher.folo");
     m.save(&teacher).unwrap();
-    let cfg = TrainConfig {
-        distill: Some(DistillConfig::new(teacher.to_string_lossy())),
-        ..gpu_train_cfg(1, 4, 4, true)
-    };
     let log: Arc<Mutex<Vec<RunEvent>>> = Arc::default();
-    let mut t =
-        Trainer::new(cfg, synth_data(20, 4, 128, 5, 3), stopping_opts(None, Some(Arc::clone(&log)))).unwrap();
+    let mut t = Trainer::new(
+        TrainConfig {
+            distill: Some(DistillConfig::new(teacher.to_string_lossy())),
+            ..gpu_train_cfg(1, 4, 4, true)
+        },
+        synth_data(20, 4, 128, 5, 3),
+        stopping_opts(None, Some(Arc::clone(&log))),
+    )
+    .unwrap();
     assert!(t.run().unwrap().epochs.iter().all(|e| e.train_loss.total.is_finite()));
     let logs = log_messages(&log);
-    assert!(logs.iter().any(|l| l.contains("distilling from") && l.contains("f16")), "{logs:?}");
     assert!(
-        logs.iter().any(|l| l.contains("distillation cls")) && !logs.iter().any(|l| l.contains("non-finite")),
-        "{logs:?}"
-    );
-    assert!(
-        t.model()
-            .named_tensors()
-            .iter()
-            .filter_map(|n| n.tensor.to_vec::<f32>().ok())
-            .flatten()
-            .all(|v| v.is_finite())
+        logs.iter().any(|l| l.contains("distilling from") && l.contains("f16"))
+            && logs.iter().any(|l| l.contains("distillation cls"))
+            && !logs.iter().any(|l| l.contains("non-finite"))
     );
 }

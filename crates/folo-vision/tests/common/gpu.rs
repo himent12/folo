@@ -158,7 +158,7 @@ pub fn det_bits(d: &[Detection]) -> Vec<[u32; 6]> {
         .collect()
 }
 
-pub fn randomize_bn(m: &dyn Module, seed: u64, cls_bias: Option<f32>) {
+fn randomize_bn(m: &dyn Module, seed: u64, cls_bias: Option<f32>) {
     let (rng, _g) = (&mut Rng::seed(seed), no_grad());
     for t in m.named_tensors() {
         let n = t.tensor.numel();
@@ -353,6 +353,7 @@ pub fn assert_gpu_resume_bit_exact(
     let sa = a.run().unwrap();
     assert_eq!((sa.status, sa.epochs_completed), (RunStatus::Completed, 2));
     assert!(sa.epochs.iter().all(|e| e.train_loss.total.is_finite() && e.val.map50.is_finite()));
+    std::fs::create_dir_all(root).unwrap();
     let (pa, ckpt, pb) = (
         root.join(format!("{tag}-a.folo")),
         root.join(format!("{tag}-b1.folo")),

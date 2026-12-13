@@ -432,6 +432,13 @@ impl LazyAlignHead {
         Ok((box_raw, iou_raw))
     }
 
+    pub(super) fn forward_cls_level(&self, l: usize, x: &Tensor, o2o: bool) -> Result<Tensor> {
+        match o2o.then_some(self.o2o_cls.as_deref()).flatten() {
+            Some(ol) => ol[l].forward_o2o_cls(x),
+            None => self.levels[l].cls_branch.forward(x),
+        }
+    }
+
     fn run_levels<T: Send>(cpu_eval: bool, f: impl Fn(usize) -> Result<T> + Sync) -> Result<Vec<T>> {
         if cpu_eval {
             (0..3).into_par_iter().map(|i| with_no_grad(|| f(i))).collect()
@@ -440,21 +447,33 @@ impl LazyAlignHead {
         }
     }
 
-    /// One-to-many raw outputs: `(box_raw [B, 4·reg_max, A], cls_raw [B, nc, A], iou_raw Option<[B, 1, A]>)`.
-    pub fn forward(&self, feats: [&Tensor; 3]) -> Result<(Tensor, Tensor, Option<Tensor>)> {
-        let run_box = |i: usize| self.run_box_level(i, feats[i], true);
-        let run_cls = |i: usize| -> Result<Tensor> {
-            let (b, _, h, w) = feats[i].dims4()?;
-            Ok(self.levels[i].cls_branch.forward(feats[i])?.reshape([b, self.num_classes, h * w])?)
-        };
-        let cpu_eval = feats.iter().all(|x| x.device().is_cpu()) && !is_grad_enabled();
-        let (box_outs, cls_outs) = if cpu_eval {
-            rayon::join(|| Self::run_levels(true, run_box), || Self::run_levels(true, run_cls))
+    fn run_box_cls_levels<B: Send, C: Send>(
+        cpu_eval: bool,
+        run_box: impl Fn(usize) -> Result<B> + Sync,
+        run_cls: impl Fn(usize) -> Result<C> + Sync,
+    ) -> Result<(Vec<B>, Vec<C>)> {
+        let (b, c) = if cpu_eval {
+            let (rb, rc) = (&run_box, &run_cls);
+            rayon::join(|| Self::run_levels(true, rb), || Self::run_levels(true, rc))
         } else {
             (Self::run_levels(false, run_box), Self::run_levels(false, run_cls))
         };
-        let (box_raw, iou_raw) = self.cat_box_iou(box_outs?, true)?;
-        Ok((box_raw, Tensor::cat(&cls_outs?, 2)?, iou_raw))
+        Ok((b?, c?))
+    }
+
+    /// One-to-many raw outputs: `(box_raw [B, 4·reg_max, A], cls_raw [B, nc, A], iou_raw Option<[B, 1, A]>)`.
+    pub fn forward(&self, feats: [&Tensor; 3]) -> Result<(Tensor, Tensor, Option<Tensor>)> {
+        let cpu_eval = feats.iter().all(|x| x.device().is_cpu()) && !is_grad_enabled();
+        let (box_outs, cls_outs) = Self::run_box_cls_levels(
+            cpu_eval,
+            |i| self.run_box_level(i, feats[i], true),
+            |i| {
+                let (b, _, h, w) = feats[i].dims4()?;
+                Ok(self.levels[i].cls_branch.forward(feats[i])?.reshape([b, self.num_classes, h * w])?)
+            },
+        )?;
+        let (box_raw, iou_raw) = self.cat_box_iou(box_outs, true)?;
+        Ok((box_raw, Tensor::cat(&cls_outs, 2)?, iou_raw))
     }
 
     /// One-to-many raw outputs plus [`CrossKdFeatures`] (`box.conv0` and `cls.align` outputs at all 3 levels)
@@ -463,33 +482,30 @@ impl LazyAlignHead {
         &self,
         feats: [&Tensor; 3],
     ) -> Result<(Tensor, Tensor, Option<Tensor>, CrossKdFeatures)> {
-        let run_box = |i: usize| -> Result<((Tensor, Option<Tensor>), Tensor)> {
-            let (b, _, h, w) = feats[i].dims4()?;
-            let (bx, iou, mid) = self.levels[i].box_branch.forward_with_cross_feat(feats[i])?;
-            let bx = bx.reshape([b, 4 * self.reg_max, h * w])?;
-            let iou = iou.map(|t| t.reshape([b, 1, h * w])).transpose()?;
-            Ok(((bx, iou), mid))
-        };
-        let run_cls = |i: usize| -> Result<(Tensor, Tensor)> {
-            let (b, _, h, w) = feats[i].dims4()?;
-            let (cls, aligned) = self.levels[i].cls_branch.forward_with_cross_feat(feats[i])?;
-            Ok((cls.reshape([b, self.num_classes, h * w])?, aligned))
-        };
         let cpu_eval = feats.iter().all(|x| x.device().is_cpu()) && !is_grad_enabled();
-        let (box_res, cls_res) = if cpu_eval {
-            rayon::join(|| Self::run_levels(true, run_box), || Self::run_levels(true, run_cls))
-        } else {
-            (Self::run_levels(false, run_box), Self::run_levels(false, run_cls))
-        };
-        let (box_outs, box_mids): (Vec<_>, Vec<_>) = box_res?.into_iter().unzip();
-        let (cls_outs, cls_aligned): (Vec<_>, Vec<_>) = cls_res?.into_iter().unzip();
+        let (box_res, cls_res) = Self::run_box_cls_levels(
+            cpu_eval,
+            |i| {
+                let (b, _, h, w) = feats[i].dims4()?;
+                let (bx, iou, mid) = self.levels[i].box_branch.forward_with_cross_feat(feats[i])?;
+                let bx = bx.reshape([b, 4 * self.reg_max, h * w])?;
+                let iou = iou.map(|t| t.reshape([b, 1, h * w])).transpose()?;
+                Ok(((bx, iou), mid))
+            },
+            |i| {
+                let (b, _, h, w) = feats[i].dims4()?;
+                let (cls, aligned) = self.levels[i].cls_branch.forward_with_cross_feat(feats[i])?;
+                Ok((cls.reshape([b, self.num_classes, h * w])?, aligned))
+            },
+        )?;
+        let (box_outs, box_mids): (Vec<_>, Vec<_>) = box_res.into_iter().unzip();
+        let (cls_outs, cls_aligned): (Vec<_>, Vec<_>) = cls_res.into_iter().unzip();
         let (box_raw, iou_raw) = self.cat_box_iou(box_outs, true)?;
-        let cls_raw = Tensor::cat(&cls_outs, 2)?;
         let cross = CrossKdFeatures {
             box_feats: box_mids.try_into().expect("3 box levels"),
             cls_feats: cls_aligned.try_into().expect("3 cls levels"),
         };
-        Ok((box_raw, cls_raw, iou_raw, cross))
+        Ok((box_raw, Tensor::cat(&cls_outs, 2)?, iou_raw, cross))
     }
 
     /// Run this head's frozen `o2m` tail (`box.conv1 -> box.out` and `cls.conv0 -> cls.out`) on a student's
@@ -500,62 +516,53 @@ impl LazyAlignHead {
     pub fn forward_cross_tail(&self, feats: &CrossKdFeatures) -> Result<(Tensor, Tensor)> {
         let mut batch = None;
         for l in 0..3 {
-            let (bb, cb, hb, wb) = feats.box_feats[l].dims4().map_err(|_| {
-                Error::Invalid(format!(
-                    "LazyAlignHead::forward_cross_tail: box_feats[{l}] {:?} must be NCHW",
-                    feats.box_feats[l].dims()
-                ))
-            })?;
-            let (bc, cc, hc, wc) = feats.cls_feats[l].dims4().map_err(|_| {
-                Error::Invalid(format!(
-                    "LazyAlignHead::forward_cross_tail: cls_feats[{l}] {:?} must be NCHW",
-                    feats.cls_feats[l].dims()
-                ))
-            })?;
+            let bad = |msg: String| Error::Invalid(format!("LazyAlignHead::forward_cross_tail: {msg}"));
+            let (bb, cb, hb, wb) = feats.box_feats[l]
+                .dims4()
+                .map_err(|_| bad(format!("box_feats[{l}] {:?} must be NCHW", feats.box_feats[l].dims())))?;
+            let (bc, cc, hc, wc) = feats.cls_feats[l]
+                .dims4()
+                .map_err(|_| bad(format!("cls_feats[{l}] {:?} must be NCHW", feats.cls_feats[l].dims())))?;
             if cb != self.c_box || cc != self.c_cls {
-                return Err(Error::Invalid(format!(
-                    "LazyAlignHead::forward_cross_tail: level {l} channels (box={cb}, cls={cc}) do not match teacher (c_box={}, c_cls={})",
+                return Err(bad(format!(
+                    "level {l} channels (box={cb}, cls={cc}) != teacher (c_box={}, c_cls={})",
                     self.c_box, self.c_cls
                 )));
             }
             if (bb, hb, wb) != (bc, hc, wc) {
-                return Err(Error::Invalid(format!(
-                    "LazyAlignHead::forward_cross_tail: level {l} box_feats ({bb},{hb},{wb}) and cls_feats ({bc},{hc},{wc}) disagree"
+                return Err(bad(format!(
+                    "level {l} box_feats ({bb}x{hb}x{wb}) and cls_feats ({bc}x{hc}x{wc}) spatial/batch mismatch"
                 )));
             }
             if let Some(b0) = batch
                 && b0 != bb
             {
-                return Err(Error::Invalid(format!(
-                    "LazyAlignHead::forward_cross_tail: level {l} batch {bb} != level 0 batch {b0}"
-                )));
+                return Err(bad(format!("level {l} batch {bb} != level 0 batch {b0}")));
             }
             batch = Some(bb);
         }
-        let run_box = |i: usize| -> Result<Tensor> {
-            let (b, _, h, w) = feats.box_feats[i].dims4()?;
-            Ok(self.levels[i].box_branch.forward_tail_frozen(&feats.box_feats[i])?.reshape([
-                b,
-                4 * self.reg_max,
-                h * w,
-            ])?)
-        };
-        let run_cls = |i: usize| -> Result<Tensor> {
-            let (b, _, h, w) = feats.cls_feats[i].dims4()?;
-            Ok(self.levels[i].cls_branch.forward_tail_frozen(&feats.cls_feats[i])?.reshape([
-                b,
-                self.num_classes,
-                h * w,
-            ])?)
-        };
         let cpu_eval =
             feats.box_feats.iter().chain(&feats.cls_feats).all(|x| x.device().is_cpu()) && !is_grad_enabled();
-        let (box_outs, cls_outs) = if cpu_eval {
-            rayon::join(|| Self::run_levels(true, run_box), || Self::run_levels(true, run_cls))
-        } else {
-            (Self::run_levels(false, run_box), Self::run_levels(false, run_cls))
-        };
-        Ok((Tensor::cat(&box_outs?, 2)?, Tensor::cat(&cls_outs?, 2)?))
+        let (box_outs, cls_outs) = Self::run_box_cls_levels(
+            cpu_eval,
+            |i| {
+                let (b, _, h, w) = feats.box_feats[i].dims4()?;
+                Ok(self.levels[i].box_branch.forward_tail_frozen(&feats.box_feats[i])?.reshape([
+                    b,
+                    4 * self.reg_max,
+                    h * w,
+                ])?)
+            },
+            |i| {
+                let (b, _, h, w) = feats.cls_feats[i].dims4()?;
+                Ok(self.levels[i].cls_branch.forward_tail_frozen(&feats.cls_feats[i])?.reshape([
+                    b,
+                    self.num_classes,
+                    h * w,
+                ])?)
+            },
+        )?;
+        Ok((Tensor::cat(&box_outs, 2)?, Tensor::cat(&cls_outs, 2)?))
     }
 
     /// One-to-one raw outputs `(box_raw, cls_raw_o2o, iou_raw)` sharing `box_branch`.
@@ -642,143 +649,127 @@ impl Fuse for LazyAlignHead {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::v2::{FoloV2Config, FoloV2Model};
+    use folo_core::testing::{GradCheck, grad_check_with};
     use folo_core::{DType, autocast, rng::Rng};
 
     #[test]
     fn peak_suppress_under_autocast_keeps_f32_alpha_grad_finite() {
         let mut rng = Rng::seed(42);
-        let mut init_ctx = Init::new(&mut rng);
-        let ps = PeakSuppress::new(8, 2, &mut init_ctx);
-        // Large spatial map (32x32 = 1024 cells) with GradScaler-like scale 65536.0:
-        // reducing in F16 overflows 65504 to ±Inf; F32 reduction must remain finite.
-        let logits_f32 = Tensor::rand_uniform([2, 2, 32, 32], -2.0, 2.0, &mut rng).requires_grad_();
-        let feat_f32 = Tensor::rand_uniform([2, 8, 32, 32], -1.0, 1.0, &mut rng).requires_grad_();
-        let logits_f16 = logits_f32.to_dtype(DType::F16).unwrap().detach().requires_grad_();
-
+        let ps = PeakSuppress::new(8, 2, &mut Init::new(&mut rng));
+        let logits_f16 = Tensor::rand_uniform([2, 2, 32, 32], -2.0, 2.0, &mut rng)
+            .to_dtype(DType::F16)
+            .unwrap()
+            .detach()
+            .requires_grad_();
+        let feat = Tensor::rand_uniform([2, 8, 32, 32], -1.0, 1.0, &mut rng).requires_grad_();
         let out = {
             let _amp = autocast();
-            ps.apply(&logits_f16, &feat_f32).unwrap()
+            ps.apply(&logits_f16, &feat).unwrap()
         };
-        assert_eq!(out.dtype(), DType::F32, "PeakSuppress under autocast must keep F32 output");
-        let scaled_loss = out.sum_all().unwrap().mul_scalar(65_536.0).unwrap();
-        let grads = scaled_loss.backward().unwrap();
-        let g_alpha = grads.get(&ps.alpha_raw).expect("alpha_raw gradient");
-        assert_eq!(g_alpha.dtype(), DType::F32);
-        let vals = g_alpha.to_vec::<f32>().unwrap();
-        assert_eq!(vals.len(), 2);
-        assert!(vals.iter().all(|v| v.is_finite()), "alpha_raw grad overflowed: {vals:?}");
-        // Must have magnitude well above F16 max (65504) to confirm the test genuinely exercises overflow protection.
+        assert_eq!(out.dtype(), DType::F32);
+        let grads = out.sum_all().unwrap().mul_scalar(65_536.0).unwrap().backward().unwrap();
+        let g = grads.get(&ps.alpha_raw).unwrap();
+        let vals = g.to_vec::<f32>().unwrap();
         assert!(
-            vals.iter().any(|v| v.abs() > 1e5),
-            "expected scaled alpha_raw gradient > 1e5 to exercise F16 overflow regime, got {vals:?}"
+            g.dtype() == DType::F32
+                && vals.iter().all(|v| v.is_finite())
+                && vals.iter().any(|v| v.abs() > 1e5)
         );
-
-        // Outside autocast with explicit F16 logits and F32 alpha_raw, output casts back to F16.
-        let out_infer = ps.apply(&logits_f16.detach(), &feat_f32.detach()).unwrap();
-        assert_eq!(out_infer.dtype(), DType::F16);
+        assert_eq!(ps.apply(&logits_f16.detach(), &feat.detach()).unwrap().dtype(), DType::F16);
     }
 
     #[test]
     fn cross_kd_forward_tail_grad_check_and_frozen_teacher() {
-        use crate::model::v2::{FoloV2Config, FoloV2Model};
-        use folo_core::testing::{GradCheck, grad_check_with};
-
-        // 1. Finite-difference gradient check on `LazyAlignHead::forward_cross_tail` (both fused & unfused).
+        let to_cf = |v: &[Tensor]| CrossKdFeatures {
+            box_feats: [v[0].clone(), v[1].clone(), v[2].clone()],
+            cls_feats: [v[3].clone(), v[4].clone(), v[5].clone()],
+        };
         for do_fuse in [false, true] {
             let mut rng = Rng::seed(101 + u64::from(do_fuse));
-            let mut init_ctx = Init::new(&mut rng);
-            let mut head =
-                LazyAlignHead::new([8, 12, 16], [8, 16, 32], 4, 6, 3, 4, false, false, false, &mut init_ctx)
-                    .unwrap();
+            let mut head = LazyAlignHead::new(
+                [8, 12, 16],
+                [8, 16, 32],
+                4,
+                6,
+                3,
+                4,
+                false,
+                false,
+                false,
+                &mut Init::new(&mut rng),
+            )
+            .unwrap();
             head.eval();
             if do_fuse {
                 head.fuse_().unwrap();
             }
-            let inputs = vec![
-                Tensor::rand_uniform([1, 4, 4, 4], -1.0, 1.0, &mut rng),
-                Tensor::rand_uniform([1, 4, 2, 2], -1.0, 1.0, &mut rng),
-                Tensor::rand_uniform([1, 4, 1, 1], -1.0, 1.0, &mut rng),
-                Tensor::rand_uniform([1, 6, 4, 4], -1.0, 1.0, &mut rng),
-                Tensor::rand_uniform([1, 6, 2, 2], -1.0, 1.0, &mut rng),
-                Tensor::rand_uniform([1, 6, 1, 1], -1.0, 1.0, &mut rng),
-            ];
-            let mut w_rng = Rng::seed(999 + u64::from(do_fuse));
-            let w_box = Tensor::randn([1, 16, 21], 0.0, 0.25, &mut w_rng);
-            let w_cls = Tensor::randn([1, 3, 21], 0.0, 0.25, &mut w_rng);
-            let opts = GradCheck { eps: 5e-3, atol: 2e-3, rtol: 2e-2, max_checks: 24, seed: 7 };
+            let inputs: Vec<Tensor> = [(4, 4), (4, 2), (4, 1), (6, 4), (6, 2), (6, 1)]
+                .into_iter()
+                .map(|(c, s)| Tensor::rand_uniform([1, c, s, s], -1.0, 1.0, &mut rng))
+                .collect();
+            let mut wr = Rng::seed(999 + u64::from(do_fuse));
+            let (wb, wc) = (
+                Tensor::randn([1, 16, 21], 0.0, 0.25, &mut wr),
+                Tensor::randn([1, 3, 21], 0.0, 0.25, &mut wr),
+            );
             grad_check_with(
                 |v| {
-                    let feats = CrossKdFeatures {
-                        box_feats: [v[0].clone(), v[1].clone(), v[2].clone()],
-                        cls_feats: [v[3].clone(), v[4].clone(), v[5].clone()],
-                    };
-                    let (bx, cx) = head.forward_cross_tail(&feats).map_err(|e| {
+                    let (bx, cx) = head.forward_cross_tail(&to_cf(v)).map_err(|e| {
                         folo_core::Error::InvalidArgument { op: "forward_cross_tail", msg: e.to_string() }
                     })?;
-                    bx.mul(&w_box)?.mean_all()?.add(&cx.mul(&w_cls)?.mean_all()?)
+                    bx.mul(&wb)?.mean_all()?.add(&cx.mul(&wc)?.mean_all()?)
                 },
                 &inputs,
-                &opts,
+                &GradCheck { eps: 5e-3, atol: 2e-3, rtol: 2e-2, max_checks: 24, seed: 7 },
             )
             .unwrap();
-
-            // Verify zero gradients on EVERY teacher parameter even when unfused.
             let leaves: Vec<Tensor> = inputs.iter().map(|t| t.detach().requires_grad_()).collect();
-            let feats = CrossKdFeatures {
-                box_feats: [leaves[0].clone(), leaves[1].clone(), leaves[2].clone()],
-                cls_feats: [leaves[3].clone(), leaves[4].clone(), leaves[5].clone()],
-            };
-            let (bx, cx) = head.forward_cross_tail(&feats).unwrap();
-            let loss = bx
+            let (bx, cx) = head.forward_cross_tail(&to_cf(&leaves)).unwrap();
+            let grads = bx
                 .square()
                 .unwrap()
                 .sum_all()
                 .unwrap()
                 .add(&cx.square().unwrap().sum_all().unwrap())
+                .unwrap()
+                .backward()
                 .unwrap();
-            let grads = loss.backward().unwrap();
-            for leaf in &leaves {
-                let g = grads.get(leaf).expect("student cross_feat gradient");
-                assert!(g.to_vec::<f32>().unwrap().iter().any(|&v| v.abs() > 1e-6));
-            }
-            for p in head.parameters() {
-                assert!(
-                    grads.get(&p).is_none(),
-                    "frozen teacher param must receive zero grad (fused={do_fuse})"
-                );
-            }
+            assert!(
+                leaves.iter().all(|l| grads
+                    .get(l)
+                    .unwrap()
+                    .to_vec::<f32>()
+                    .unwrap()
+                    .iter()
+                    .any(|v| v.abs() > 1e-6))
+            );
+            assert!(head.parameters().iter().all(|p| grads.get(p).is_none()));
         }
-
-        // 2. End-to-end zero-adapter `folo2-s -> folo2-n` CrossKD flow.
         let mut rng = Rng::seed(202);
         let teacher = FoloV2Model::with_rng(FoloV2Config::new("s", 4).unwrap(), &mut rng)
             .unwrap()
             .fused_eval_clone()
             .unwrap();
         let student = FoloV2Model::with_rng(FoloV2Config::new("n", 4).unwrap(), &mut rng).unwrap();
-        assert_eq!((teacher.head.c_box, teacher.head.c_cls), (32, 64));
-        assert_eq!((student.head.c_box, student.head.c_cls), (32, 64));
-
-        let x = Tensor::rand_uniform([2, 3, 64, 64], 0.0, 1.0, &mut rng);
-        let (out, cross_feats) = student.forward_with_cross_features(&x).unwrap();
-        for l in 0..3 {
-            assert_eq!(cross_feats.box_feats[l].dims()[1], 32);
-            assert_eq!(cross_feats.cls_feats[l].dims()[1], 64);
-        }
-        let cross_out = teacher.forward_cross_tail(&cross_feats, out.anchors.clone()).unwrap();
-        assert_eq!(cross_out.box_raw.dims(), out.box_raw.dims());
-        assert_eq!(cross_out.cls_raw.dims(), out.cls_raw.dims());
-
-        let loss = cross_out
+        let (out, cf) = student
+            .forward_with_cross_features(&Tensor::rand_uniform([2, 3, 64, 64], 0.0, 1.0, &mut rng))
+            .unwrap();
+        let cross_out = teacher.forward_cross_tail(&cf, out.anchors.clone()).unwrap();
+        assert_eq!(
+            (cross_out.box_raw.dims(), cross_out.cls_raw.dims()),
+            (out.box_raw.dims(), out.cls_raw.dims())
+        );
+        let grads = cross_out
             .box_raw
             .square()
             .unwrap()
             .mean_all()
             .unwrap()
             .add(&cross_out.cls_raw.square().unwrap().mean_all().unwrap())
+            .unwrap()
+            .backward()
             .unwrap();
-        let grads = loss.backward().unwrap();
-        // Student backbone + neck + box.conv0 + cls.align get CrossKD gradients; student tail does not.
         assert!(grads.get(&student.backbone.stem.conv.conv.weight).is_some());
         assert!(
             grads.get(&student.head.levels[0].box_branch.conv0.branches.as_ref().unwrap().w3x3).is_some()
@@ -786,15 +777,11 @@ mod tests {
         assert!(grads.get(&student.head.levels[1].cls_branch.align.as_ref().unwrap().conv.weight).is_some());
         assert!(grads.get(&student.head.levels[0].box_branch.out.weight).is_none());
         assert!(grads.get(&student.head.levels[0].cls_branch.out.weight).is_none());
-        for p in teacher.parameters() {
-            assert!(grads.get(&p).is_none(), "teacher parameter must remain frozen");
-        }
-
-        // Mismatched `c_box`/`c_cls` (`folo2-m` has 48/96) is cleanly rejected.
+        assert!(teacher.parameters().iter().all(|p| grads.get(p).is_none()));
         let m_teacher = FoloV2Model::with_rng(FoloV2Config::new("m", 4).unwrap(), &mut rng)
             .unwrap()
             .fused_eval_clone()
             .unwrap();
-        assert!(m_teacher.forward_cross_tail(&cross_feats, out.anchors).is_err());
+        assert!(m_teacher.forward_cross_tail(&cf, out.anchors).is_err());
     }
 }

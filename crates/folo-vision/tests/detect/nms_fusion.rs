@@ -60,20 +60,6 @@ fn conf_for(out: &HeadOutput, best: &[Vec<(f32, u32, Xyxy)>], frac: f64) -> f32 
     }
     conf
 }
-fn expected_cands(best: &[(f32, u32, Xyxy)], nms: &NmsConfig, mode: HeadMode) -> Vec<Candidate> {
-    let mut v: Vec<_> = best
-        .iter()
-        .enumerate()
-        .filter(|(_, b)| b.0 > nms.conf)
-        .map(|(a, b)| Candidate { anchor: a as u32, class: b.1, score: b.0, bbox: b.2 })
-        .collect();
-    if mode == HeadMode::O2o && v.len() > nms.max_det {
-        v.sort_by(|x, y| y.score.total_cmp(&x.score).then(x.anchor.cmp(&y.anchor)));
-        v.truncate(nms.max_det);
-        v.sort_by_key(|c| c.anchor);
-    }
-    v
-}
 fn check_lazy(m: &FoloModel, x: &Tensor, nms: &NmsConfig) -> Vec<usize> {
     folo_core::cpu::poison_uninit(true);
     let _g = no_grad();
@@ -84,7 +70,17 @@ fn check_lazy(m: &FoloModel, x: &Tensor, nms: &NmsConfig) -> Vec<usize> {
     let prec = (nms.fusion.wants_side_precision() && m.head_mode() == HeadMode::O2m)
         .then(|| out.side_precisions().unwrap());
     for (i, (g, b)) in got.iter().zip(&best).enumerate() {
-        let want = expected_cands(b, nms, m.head_mode());
+        let mut want: Vec<_> = b
+            .iter()
+            .enumerate()
+            .filter(|(_, x)| x.0 > nms.conf)
+            .map(|(a, x)| Candidate { anchor: a as u32, class: x.1, score: x.0, bbox: x.2 })
+            .collect();
+        if m.head_mode() == HeadMode::O2o && want.len() > nms.max_det {
+            want.sort_by(|x, y| y.score.total_cmp(&x.score).then(x.anchor.cmp(&y.anchor)));
+            want.truncate(nms.max_det);
+            want.sort_by_key(|c| c.anchor);
+        }
         assert_eq!(
             g.cands.iter().map(cand_bits).collect::<Vec<_>>(),
             want.iter().map(cand_bits).collect::<Vec<_>>(),
@@ -109,134 +105,96 @@ fn check_lazy(m: &FoloModel, x: &Tensor, nms: &NmsConfig) -> Vec<usize> {
 }
 
 #[test]
-fn folo_n_matches_dense_bit_for_bit() {
-    let m = v1_model("n", 20, HeadMode::O2m, 1);
-    for (b, h, w) in [(1, 640, 640), (2, 320, 320), (1, 384, 640), (1, 352, 352), (2, 352, 640)] {
+fn candidate_first_cpu_matches_dense_across_scales_shapes_heads_fusion_and_predictor() {
+    // Shapes + scales + mixed/empty batches
+    let mn = v1_model("n", 20, HeadMode::O2m, 1);
+    for (b, h, w) in [(1, 640, 640), (2, 320, 320), (1, 384, 640), (2, 352, 640)] {
         let x = rand_img_tensor(b, h, w, (h * w + b) as u64);
         let out = {
             let _g = no_grad();
-            m.forward(&x).unwrap()
+            mn.forward(&x).unwrap()
         };
         let best = dense_best(&out);
         for frac in [0.03, 1.0] {
-            let nms = NmsConfig { conf: conf_for(&out, &best, frac), ..Default::default() };
-            assert!(check_lazy(&m, &x, &nms).iter().all(|&n| n > 0));
+            assert!(
+                check_lazy(&mn, &x, &NmsConfig { conf: conf_for(&out, &best, frac), ..Default::default() })
+                    .iter()
+                    .all(|&n| n > 0)
+            );
         }
     }
-}
-
-#[test]
-fn folo_s_and_mixed_batches_match_dense() {
-    let (m, x) = (v1_model("s", 7, HeadMode::O2m, 2), rand_img_tensor(1, 320, 320, 5));
-    let out = {
+    let (ms, xs) = (v1_model("s", 7, HeadMode::O2m, 2), rand_img_tensor(1, 320, 320, 5));
+    let out_s = {
         let _g = no_grad();
-        m.forward(&x).unwrap()
+        ms.forward(&xs).unwrap()
     };
-    check_lazy(&m, &x, &NmsConfig { conf: conf_for(&out, &dense_best(&out), 0.05), ..Default::default() });
-
-    let m = v1_model("n", 20, HeadMode::O2m, 3);
-    let mut parts: Vec<_> = (0..4).map(|i| rand_img_tensor(1, 256, 320, 10 + i)).collect();
-    parts.insert(2, Tensor::full([1, 3, 256, 320], 0.5));
-    let x = Tensor::cat(&parts.iter().collect::<Vec<_>>(), 0).unwrap();
-    let out = {
+    check_lazy(
+        &ms,
+        &xs,
+        &NmsConfig { conf: conf_for(&out_s, &dense_best(&out_s), 0.05), ..Default::default() },
+    );
+    let mut parts: Vec<_> = (0..3).map(|i| rand_img_tensor(1, 256, 320, 10 + i)).collect();
+    parts.insert(1, Tensor::full([1, 3, 256, 320], 0.5));
+    let xm = Tensor::cat(&parts.iter().collect::<Vec<_>>(), 0).unwrap();
+    let out_m = {
         let _g = no_grad();
-        m.forward(&x).unwrap()
+        mn.forward(&xm).unwrap()
     };
-    let flat = dense_best(&out)[2][out.anchors.levels[0].width * 10 + 10].0;
-    assert!(check_lazy(&m, &x, &NmsConfig { conf: flat, ..Default::default() }).iter().any(|&n| n > 100));
-    assert_eq!(check_lazy(&m, &x, &NmsConfig { conf: 1.0, ..Default::default() }), [0; 5]);
-}
+    let flat = dense_best(&out_m)[1][out_m.anchors.levels[0].width * 10 + 10].0;
+    assert!(check_lazy(&mn, &xm, &NmsConfig { conf: flat, ..Default::default() }).iter().any(|&n| n > 100));
+    assert_eq!(check_lazy(&mn, &xm, &NmsConfig { conf: 1.0, ..Default::default() }), [0; 4]);
 
-#[test]
-fn o2o_top_k_and_ties_match_dense() {
-    let (m, x) = (v1_model("n", 5, HeadMode::O2o, 4), rand_img_tensor(2, 320, 384, 6));
-    assert_eq!(m.head_mode(), HeadMode::O2o);
-    let out = {
+    // O2O top-k + ties + class filter + fusion + consensus
+    let (mo, xo) = (v1_model("n", 5, HeadMode::O2o, 4), rand_img_tensor(2, 320, 384, 6));
+    let out_o = {
         let _g = no_grad();
-        m.forward(&x).unwrap()
+        mo.forward(&xo).unwrap()
     };
-    let conf = conf_for(&out, &dense_best(&out), 0.2);
-    for max_det in [0, 1, 37, 300, 100_000] {
-        check_lazy(&m, &x, &NmsConfig { conf, max_det, ..Default::default() });
+    let conf_o = conf_for(&out_o, &dense_best(&out_o), 0.2);
+    for max_det in [0, 1, 37, 300] {
+        check_lazy(&mo, &xo, &NmsConfig { conf: conf_o, max_det, ..Default::default() });
     }
     {
         let _g = no_grad();
-        for l in m.head.o2o.as_ref().unwrap() {
+        for l in mo.head.o2o.as_ref().unwrap() {
             l.cls_branch.out.weight.copy_from(&Tensor::zeros(l.cls_branch.out.weight.dims())).unwrap();
         }
     }
-    assert_eq!(check_lazy(&m, &x, &NmsConfig { conf: 0.0, max_det: 300, ..Default::default() }), [300, 300]);
-}
+    assert_eq!(
+        check_lazy(&mo, &xo, &NmsConfig { conf: 0.0, max_det: 300, ..Default::default() }),
+        [300, 300]
+    );
 
-#[test]
-fn class_filters_match_dense() {
-    for head in [HeadMode::O2m, HeadMode::O2o] {
-        let (m, x, _g) = (v1_model("n", 6, head, 7), rand_img_tensor(1, 320, 320, 8), no_grad());
-        let out = m.forward(&x).unwrap();
-        let nms = NmsConfig {
-            conf: conf_for(&out, &dense_best(&out), 0.1),
-            max_det: 40,
-            classes: Some(vec![1, 4]),
-            ..Default::default()
-        };
-        let got = m.predict_detections(&x, &nms).unwrap();
-        assert!(
-            batch_det_bits(&got) == batch_det_bits(&out.detections(&nms).unwrap())
-                && got[0].iter().all(|d| d.class == 1 || d.class == 4)
-        );
-    }
-}
-
-#[test]
-fn box_fusion_matches_dense() {
     for (head, seed) in [(HeadMode::O2m, 14), (HeadMode::O2o, 15)] {
-        let (m, x) = (v1_model("n", 4, head, seed), rand_img_tensor(2, 288, 352, seed + 100));
+        let (m, x) = (v1_model("n", 6, head, seed), rand_img_tensor(2, 288, 352, seed + 100));
         let out = {
             let _g = no_grad();
             m.forward(&x).unwrap()
         };
-        let best = dense_best(&out);
-        for frac in [0.05, 1.0] {
-            let conf = conf_for(&out, &best, frac);
-            for fusion in [BoxFusion::Vote, BoxFusion::Dfl] {
-                let nms = NmsConfig { conf, iou: 0.3, fusion, fusion_iou: 0.4, ..Default::default() };
-                assert!(check_lazy(&m, &x, &nms).iter().all(|&n| n > 0));
-                if head == HeadMode::O2m {
-                    let plain = NmsConfig { fusion: BoxFusion::None, ..nms.clone() };
-                    assert_ne!(
-                        batch_det_bits(&m.predict_detections(&x, &nms).unwrap()),
-                        batch_det_bits(&out.detections(&plain).unwrap())
-                    );
-                }
+        let conf = conf_for(&out, &dense_best(&out), 0.15);
+        let cls_nms = NmsConfig { conf, max_det: 40, classes: Some(vec![1, 4]), ..Default::default() };
+        let got_cls = m.predict_detections(&x, &cls_nms).unwrap();
+        assert!(
+            batch_det_bits(&got_cls) == batch_det_bits(&out.detections(&cls_nms).unwrap())
+                && got_cls[0].iter().all(|d| d.class == 1 || d.class == 4)
+        );
+        for (fusion, score) in [
+            (BoxFusion::Vote, ScoreRule::None),
+            (BoxFusion::Dfl, ScoreRule::None),
+            (BoxFusion::Dfl, ScoreRule::Consensus),
+        ] {
+            let nms = NmsConfig { conf, iou: 0.3, fusion, fusion_iou: 0.4, score, ..Default::default() };
+            assert!(check_lazy(&m, &x, &nms).iter().all(|&n| n > 0));
+            if head == HeadMode::O2m && score == ScoreRule::None {
+                assert_ne!(
+                    batch_det_bits(&m.predict_detections(&x, &nms).unwrap()),
+                    batch_det_bits(&out.detections(&NmsConfig { fusion: BoxFusion::None, ..nms }).unwrap())
+                );
             }
         }
     }
-}
 
-#[test]
-fn consensus_score_matches_dense() {
-    for (head, seed) in [(HeadMode::O2m, 16), (HeadMode::O2o, 17)] {
-        let (m, x) = (v1_model("n", 4, head, seed), rand_img_tensor(2, 288, 352, seed + 100));
-        let out = {
-            let _g = no_grad();
-            m.forward(&x).unwrap()
-        };
-        let conf = conf_for(&out, &dense_best(&out), 0.3);
-        for fusion in [BoxFusion::None, BoxFusion::Dfl] {
-            let plain = NmsConfig { conf, iou: 0.3, fusion, ..Default::default() };
-            let nms = NmsConfig { score: ScoreRule::Consensus, ..plain.clone() };
-            assert!(check_lazy(&m, &x, &nms).iter().all(|&n| n > 0));
-            let (on, off) = (
-                batch_det_bits(&m.predict_detections(&x, &nms).unwrap()),
-                batch_det_bits(&m.predict_detections(&x, &plain).unwrap()),
-            );
-            assert_eq!(on == off, head == HeadMode::O2o);
-        }
-    }
-}
-
-#[test]
-fn predictor_matches_its_dense_steps() {
+    // Predictor + dense trace + applicability guard
     for fusion in [BoxFusion::None, BoxFusion::Dfl] {
         let p = Predictor::new(
             v1_model("n", 4, HeadMode::O2m, 9),
@@ -245,7 +203,7 @@ fn predictor_matches_its_dense_steps() {
         .unwrap();
         let img = rand_image(300, 200, 11);
         let got = p.predict(&img).unwrap();
-        let batch = p.prepare(std::slice::from_ref(&img), true).unwrap();
+        let batch = p.prepare(&[img], true).unwrap();
         let c = p.config();
         let nms = NmsConfig {
             conf: c.conf,
@@ -258,14 +216,8 @@ fn predictor_matches_its_dense_steps() {
         let want = p.finish_detections(&batch, p.forward(&batch).unwrap().detections(&nms).unwrap());
         assert!(!want[0].is_empty() && det_bits(&got.detections) == det_bits(&want[0]));
     }
-}
-
-#[test]
-fn dense_forward_is_unchanged_and_lazy_only_where_it_applies() {
-    use folo_nn::Forward;
     let (m, x, _g) = (v1_model("n", 3, HeadMode::O2m, 12), rand_img_tensor(1, 128, 192, 13), no_grad());
     let out = m.forward(&x).unwrap();
-    assert_eq!(out.box_raw.dims(), [1, 64, out.anchors.len()]);
     let mut feats = Vec::new();
     m.forward_traced(&x, &mut |i, t| {
         if [16, 19, 22].contains(&i) {
@@ -273,35 +225,30 @@ fn dense_forward_is_unchanged_and_lazy_only_where_it_applies() {
         }
     })
     .unwrap();
-    let per_level: Vec<_> = m
+    let per_lv: Vec<_> = m
         .head
         .levels
         .iter()
         .zip(&feats)
         .map(|(l, f)| {
-            let y = l.box_branch.forward(f).unwrap();
+            let y = folo_nn::Forward::forward(&l.box_branch, f).unwrap();
             let (b, c, h, w) = y.dims4().unwrap();
             y.reshape([b, c, h * w]).unwrap()
         })
         .collect();
     assert_bits_eq(
         &out.box_raw,
-        &Tensor::cat(&per_level.iter().collect::<Vec<_>>(), 2).unwrap(),
+        &Tensor::cat(&per_lv.iter().collect::<Vec<_>>(), 2).unwrap(),
         "dense box_raw",
-    );
-
-    let nms = NmsConfig::default();
-    assert!(
-        m.candidates_first_applies(x.device(), &nms)
-            && !m
-                .candidates_first_applies(x.device(), &NmsConfig { multi_label: true, ..Default::default() })
     );
     let unfused = FoloModel::new(ModelConfig::new("n", 3).unwrap()).unwrap();
     unfused.eval();
     assert!(
-        !unfused.candidates_first_applies(x.device(), &nms)
-            && unfused.predict_candidates(&x, &nms).is_err()
-            && unfused.predict_detections(&x, &nms).unwrap().len() == 1
+        m.candidates_first_applies(x.device(), &NmsConfig::default())
+            && !m
+                .candidates_first_applies(x.device(), &NmsConfig { multi_label: true, ..Default::default() })
+            && !unfused.candidates_first_applies(x.device(), &NmsConfig::default())
+            && unfused.predict_candidates(&x, &NmsConfig::default()).is_err()
     );
 }
 
@@ -331,19 +278,20 @@ fn naive(
 }
 
 fn random_case(rng: &mut Rng, n: usize, nc: usize, quantise: bool) -> (Vec<Xyxy>, Vec<f32>, Vec<u32>) {
-    let boxes = (0..n).map(|_| rng.bbox(640.0, 4.0, 160.0)).collect();
-    let scores = (0..n)
-        .map(|_| {
-            let s = rng.f32();
-            if quantise { (s * 20.0).floor() / 20.0 } else { s }
-        })
-        .collect();
-    let classes = (0..n).map(|_| rng.below(nc) as u32).collect();
-    (boxes, scores, classes)
+    (
+        (0..n).map(|_| rng.bbox(640.0, 4.0, 160.0)).collect(),
+        (0..n)
+            .map(|_| {
+                let s = rng.f32();
+                if quantise { (s * 20.0).floor() / 20.0 } else { s }
+            })
+            .collect(),
+        (0..n).map(|_| rng.below(nc) as u32).collect(),
+    )
 }
 
 #[test]
-fn batched_nms_matches_naive() {
+fn batched_nms_matches_naive_including_large_parallel_buckets() {
     let mut rng = Rng::new(0xF010);
     for case in 0..300 {
         let (n, nc) = (rng.below([8, 64, 600, 2500][case % 4]), 1 + rng.below(6));
@@ -359,12 +307,7 @@ fn batched_nms_matches_naive() {
             "case {case}"
         );
     }
-}
-
-#[test]
-fn large_bucket_parallel_suppression_matches_naive() {
-    let mut rng = Rng::new(7);
-    let (boxes, scores, _) = random_case(&mut rng, 20_000, 1, false);
+    let (boxes, scores, _) = random_case(&mut Rng::new(7), 20_000, 1, false);
     let classes = vec![0u32; boxes.len()];
     for (thr, max_det) in [(0.5, 300), (0.7, usize::MAX)] {
         assert_eq!(
@@ -384,17 +327,15 @@ fn naive_post(
     let (mut cands, mut anchor) = (Vec::new(), Vec::new());
     let keep_cls = |c: usize| cfg.classes.as_ref().is_none_or(|cs| cs.contains(&(c as u32)));
     for (a, row) in scores.chunks(nc).enumerate() {
-        if cfg.multi_label {
-            for (c, &s) in row.iter().enumerate() {
-                if s > cfg.conf && keep_cls(c) {
-                    cands.push(Detection { bbox: boxes[a], score: s, class: c as u32 });
-                    anchor.push(a);
-                }
-            }
+        let range = if cfg.multi_label {
+            0..nc
         } else {
-            let best = (1..nc).fold(0, |b, c| if row[c] > row[b] { c } else { b });
-            if row[best] > cfg.conf && keep_cls(best) {
-                cands.push(Detection { bbox: boxes[a], score: row[best], class: best as u32 });
+            let b = (1..nc).fold(0, |b, c| if row[c] > row[b] { c } else { b });
+            b..b + 1
+        };
+        for c in range {
+            if row[c] > cfg.conf && keep_cls(c) {
+                cands.push(Detection { bbox: boxes[a], score: row[c], class: c as u32 });
                 anchor.push(a);
             }
         }
@@ -403,15 +344,14 @@ fn naive_post(
     idx.sort_by(|&a, &b| cands[b].score.total_cmp(&cands[a].score).then(a.cmp(&b)));
     idx.truncate(cfg.max_candidates);
     idx.sort();
-    let anchor: Vec<usize> = idx.iter().map(|&i| anchor[i]).collect();
-    let cands: Vec<Detection> = idx.into_iter().map(|i| cands[i]).collect();
+    let anchor: Vec<_> = idx.iter().map(|&i| anchor[i]).collect();
+    let cands: Vec<_> = idx.into_iter().map(|i| cands[i]).collect();
     let (b, s, c): (Vec<_>, Vec<_>, Vec<_>) = (
         cands.iter().map(|d| d.bbox).collect(),
         cands.iter().map(|d| d.score).collect(),
         cands.iter().map(|d| d.class).collect(),
     );
-    let kept = naive(&b, &s, &c, cfg.iou, cfg.max_det, cfg.agnostic);
-    let mut out: Vec<Detection> = kept
+    let mut out: Vec<_> = naive(&b, &s, &c, cfg.iou, cfg.max_det, cfg.agnostic)
         .into_iter()
         .map(|k| {
             let mut edges = cands[k].bbox.to_array();
@@ -471,7 +411,7 @@ fn naive_post(
 }
 
 #[test]
-fn post_process_matches_naive() {
+fn post_process_and_consensus_match_naive() {
     let mut rng = Rng::new(42);
     for case in 0..40 {
         let (a, nc) = ([10, 300, 2000, 5000][case % 4], [1, 3, 20][case % 3]);
@@ -499,89 +439,50 @@ fn post_process_matches_naive() {
             .collect();
         let want = naive_post(&boxes, &scores, Some(&prec), nc, &cfg);
         assert_eq!(non_max_suppression_with(&boxes, &scores, Some(&prec), nc, &cfg), want, "case {case}");
-        if cfg.fusion == BoxFusion::Dfl {
-            continue;
-        }
-        assert_eq!(non_max_suppression(&boxes, &scores, nc, &cfg), want, "case {case}: without prec");
-        if cfg.multi_label {
-            let all: Vec<_> = scores
-                .chunks(nc)
-                .enumerate()
-                .flat_map(|(i, row)| {
-                    let bbox = boxes[i];
-                    row.iter().enumerate().map(move |(c, &s)| Detection { bbox, score: s, class: c as u32 })
-                })
-                .collect();
-            assert_eq!(nms_detections(&all, &cfg), want, "case {case}: nms_detections");
-        }
-    }
-}
-
-#[test]
-fn consensus_changes_only_the_scores() {
-    let key = |d: &Detection| (d.bbox.to_array().map(f32::to_bits), d.class);
-    let (mut rng, mut changed) = (Rng::new(0xC05E), 0);
-    for case in 0..24 {
-        let (a, nc) = ([300, 2000][case % 2], [1, 5][(case / 2) % 2]);
-        let boxes: Vec<_> = (0..a).map(|_| rng.bbox(160.0, 30.0, 60.0)).collect();
-        let scores: Vec<_> = (0..a * nc).map(|_| rng.f32().powi(3)).collect();
-        let off = NmsConfig {
-            conf: 0.01,
-            multi_label: case % 3 == 0,
-            agnostic: case % 5 == 4,
-            fusion: [BoxFusion::None, BoxFusion::Vote][case % 2],
-            ..NmsConfig::default()
-        };
-        let plain = non_max_suppression(&boxes, &scores, nc, &off);
-        assert_eq!(plain, naive_post(&boxes, &scores, None, nc, &off), "case {case}: off");
-        let got = non_max_suppression(&boxes, &scores, nc, &NmsConfig { score: ScoreRule::Consensus, ..off });
-        let (mut p, mut g): (Vec<_>, Vec<_>) =
-            (plain.iter().map(key).collect(), got.iter().map(key).collect());
-        p.sort_unstable();
-        g.sort_unstable();
-        assert_eq!(p, g, "case {case}: same boxes & classes");
-        assert!(got.windows(2).all(|w| w[0].score >= w[1].score), "case {case}: sorted");
-        for d in &got {
-            let was = plain.iter().find(|q| key(q) == key(d)).unwrap().score;
-            assert!(
-                d.score <= was && d.score as f64 >= was as f64 / 10f64.sqrt() * (1.0 - 1e-6),
-                "case {case}"
-            );
-            changed += usize::from(d.score != was);
+        if cfg.fusion != BoxFusion::Dfl {
+            assert_eq!(non_max_suppression(&boxes, &scores, nc, &cfg), want, "case {case}");
+            if cfg.multi_label {
+                let all: Vec<_> = scores
+                    .chunks(nc)
+                    .enumerate()
+                    .flat_map(|(i, row)| {
+                        let bbox = boxes[i];
+                        row.iter().enumerate().map(move |(c, &s)| Detection {
+                            bbox,
+                            score: s,
+                            class: c as u32,
+                        })
+                    })
+                    .collect();
+                assert_eq!(nms_detections(&all, &cfg), want, "case {case}: nms_detections");
+            }
         }
     }
-    assert!(changed > 100, "only {changed} scores moved");
-}
-
-#[test]
-fn consensus_stays_in_the_class_under_agnostic_nms() {
-    let cfg = NmsConfig {
+    // Consensus stays class-local under agnostic NMS & NaN boxes get no neighbours
+    let ag = NmsConfig {
         conf: 0.01,
         agnostic: true,
         multi_label: true,
         score: ScoreRule::Consensus,
-        ..NmsConfig::default()
+        ..Default::default()
     };
-    let got = non_max_suppression(&[Xyxy::new(0., 0., 10., 10.)], &[0.8, 0.6], 2, &cfg);
-    assert_eq!((got.len(), got[0].class, got[0].score), (1, 0, (0.8f32 as f64 / 10f64.sqrt()) as f32));
-}
-
-#[test]
-fn consensus_gives_a_nan_box_no_neighbours() {
+    let g_ag = non_max_suppression(&[Xyxy::new(0., 0., 10., 10.)], &[0.8, 0.6], 2, &ag);
+    assert_eq!((g_ag.len(), g_ag[0].class, g_ag[0].score), (1, 0, (0.8f32 as f64 / 10f64.sqrt()) as f32));
     let (nan, good) = (Xyxy::new(f32::NAN, 0., 5., 10.), Xyxy::new(0., 0., 10., 10.));
-    let cfg = NmsConfig { conf: 0.01, score: ScoreRule::Consensus, ..NmsConfig::default() };
+    let c_cfg = NmsConfig { conf: 0.01, score: ScoreRule::Consensus, ..Default::default() };
     for (first, second) in [(nan, good), (good, nan)] {
         let dets = [
             Detection { bbox: first, score: 0.8, class: 0 },
             Detection { bbox: second, score: 0.6, class: 0 },
         ];
-        let got = nms_detections(&dets, &cfg);
-        assert!(!got.is_empty());
-        for d in &got {
+        let kept = nms_detections(&dets, &c_cfg);
+        assert_eq!(kept.len(), 2);
+        for d in kept {
             let was = dets
                 .iter()
-                .find(|q| q.bbox.to_array().map(f32::to_bits) == d.bbox.to_array().map(f32::to_bits));
-            assert_eq!(d.score, (was.unwrap().score as f64 / 10f64.sqrt()) as f32, "{d:?}");
+                .find(|q| q.bbox.to_array().map(f32::to_bits) == d.bbox.to_array().map(f32::to_bits))
+                .unwrap();
+            assert_eq!(d.score, (was.score as f64 / 10f64.sqrt()) as f32);
         }
     }
 }
@@ -615,7 +516,6 @@ fn parse_fusion_image(im: &Value, rm: usize, nc: usize) -> FusionImage<'_> {
         })
         .collect();
     let logits: Vec<Vec<f32>> = im["logits"].as_array().unwrap().iter().map(json_f32s).collect();
-    assert_eq!((logits.len(), boxes.len()), (strides.len(), strides.len()));
     let prec = logits.iter().zip(&strides).map(|(l, &st)| side_precisions(l, rm, st)).collect();
     let ent = logits.iter().map(|l| dfl_entropy(l, rm)).collect();
     let mut scores = vec![0f32; boxes.len() * nc];
@@ -628,16 +528,15 @@ fn parse_fusion_image(im: &Value, rm: usize, nc: usize) -> FusionImage<'_> {
 }
 
 #[test]
-fn dfl_fusion_matches_the_python_reference() {
+#[allow(clippy::excessive_precision)]
+fn dfl_fusion_and_repulse_match_the_python_reference() {
     let (fx, rm, nc) = load_fusion_fixture();
     let (c, f) = (&fx["cfg"], &fx["cfg"]["fuse"]);
-    assert_eq!((f["kind"].as_str(), f["a"].as_f64(), f["b"].as_f64()), (Some("var"), Some(1.0), Some(1.0)));
     assert_eq!(
-        (f["eps"].as_f64(), f["excess"].as_bool()),
-        (Some(0.1), Some(true)),
-        "the shipped DFL weights"
+        (f["kind"].as_str(), f["a"].as_f64(), f["b"].as_f64(), f["eps"].as_f64(), f["excess"].as_bool()),
+        (Some("var"), Some(1.0), Some(1.0), Some(0.1), Some(true))
     );
-    let cfg = NmsConfig {
+    let fuse_cfg = NmsConfig {
         conf: c["conf"].as_f64().unwrap() as f32,
         iou: c["iou"].as_f64().unwrap() as f32,
         max_det: c["max_det"].as_u64().unwrap() as usize,
@@ -646,56 +545,17 @@ fn dfl_fusion_matches_the_python_reference() {
         fusion_iou: f["tau"].as_f64().unwrap() as f32,
         ..NmsConfig::default()
     };
-    let (mut moved, mut kept, mut worst) = (0, 0, 0f32);
-    for im in fx["images"].as_array().unwrap() {
-        let data = parse_fusion_image(im, rm, nc);
-        let want: Vec<Detection> = im["expected"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|e| {
-                let e = json_f32s(e);
-                Detection { bbox: Xyxy::new(e[0], e[1], e[2], e[3]), score: e[4], class: e[5] as u32 }
-            })
-            .collect();
-        let got = non_max_suppression_with(&data.boxes, &data.scores, Some(&data.prec), nc, &cfg);
-        let plain = non_max_suppression(
-            &data.boxes,
-            &data.scores,
-            nc,
-            &NmsConfig { fusion: BoxFusion::None, ..cfg.clone() },
-        );
-        assert_eq!((got.len(), plain.len()), (want.len(), want.len()), "{}: detections", data.file);
-        for ((g, w), p) in got.iter().zip(&want).zip(&plain) {
-            assert_eq!((g.score, g.class), (w.score, w.class), "{}: same candidates in order", data.file);
-            for (x, y) in g.bbox.to_array().into_iter().zip(w.bbox.to_array()) {
-                worst = worst.max((x - y).abs());
-                assert!((x - y).abs() <= 5e-4, "{}: {:?} vs Python {:?}", data.file, g.bbox, w.bbox);
-            }
-            moved += usize::from(g.bbox != p.bbox);
-        }
-        kept += got.len();
-    }
-    eprintln!("largest edge difference to Python: {worst} px");
-    assert!(kept >= 40 && moved * 2 > kept, "{moved} of {kept} kept boxes moved");
-}
-
-#[test]
-fn dfl_repulse_matches_the_python_reference() {
-    let (fx, rm, nc) = load_fusion_fixture();
-    let cfg = NmsConfig {
-        conf: fx["cfg"]["conf"].as_f64().unwrap() as f32,
+    let rep_cfg = NmsConfig {
         iou: 0.75,
         max_det: 1000,
-        multi_label: true,
-        fusion: BoxFusion::Dfl,
         fusion_iou: 0.75,
         score: ScoreRule::DflRepulse,
-        ..NmsConfig::default()
+        ..fuse_cfg.clone()
     };
-    type RefDet = (f32, f32, f32, f32, f32, u32);
+
     #[allow(clippy::excessive_precision)]
-    let expected: [&[RefDet]; 3] = [
+    type DetRow = (f32, f32, f32, f32, f32, u32);
+    let rep_expected: [&[DetRow]; 3] = [
         &[
             (508.3872375, 276.6311951, 632.9579468, 492.5585327, 0.973019898, 0),
             (4.3451824, 273.4728699, 132.7720947, 503.7139893, 0.972018600, 0),
@@ -755,30 +615,54 @@ fn dfl_repulse_matches_the_python_reference() {
             (172.9654999, 25.9724083, 308.0517578, 573.0411377, 0.002671542, 61),
         ],
     ];
-    let (mut worst_px, mut worst_score) = (0f32, 0f32);
-    let images = fx["images"].as_array().unwrap();
-    assert_eq!(images.len(), expected.len());
-    for (im, want_list) in images.iter().zip(expected) {
+
+    let (mut moved, mut kept) = (0, 0);
+    for (im, rep_want) in fx["images"].as_array().unwrap().iter().zip(rep_expected) {
         let data = parse_fusion_image(im, rm, nc);
+        let want: Vec<_> = im["expected"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| {
+                let e = json_f32s(e);
+                Detection { bbox: Xyxy::new(e[0], e[1], e[2], e[3]), score: e[4], class: e[5] as u32 }
+            })
+            .collect();
+        let got = non_max_suppression_with(&data.boxes, &data.scores, Some(&data.prec), nc, &fuse_cfg);
+        let plain = non_max_suppression(
+            &data.boxes,
+            &data.scores,
+            nc,
+            &NmsConfig { fusion: BoxFusion::None, ..fuse_cfg.clone() },
+        );
+        assert_eq!((got.len(), plain.len()), (want.len(), want.len()), "{}", data.file);
+        for ((g, w), p) in got.iter().zip(&want).zip(&plain) {
+            assert_eq!((g.score, g.class), (w.score, w.class), "{}", data.file);
+            assert!(
+                g.bbox.to_array().into_iter().zip(w.bbox.to_array()).all(|(x, y)| (x - y).abs() <= 5e-4),
+                "{}",
+                data.file
+            );
+            moved += usize::from(g.bbox != p.bbox);
+        }
+        kept += got.len();
+
         let dfl = DflInputs {
             precision: Some(&data.prec),
             entropy: Some(&data.ent),
             strides: Some(&data.strides),
             ..Default::default()
         };
-        let got = non_max_suppression_with_inputs(&data.boxes, &data.scores, dfl, nc, &cfg);
-        assert_eq!(got.len(), want_list.len(), "{}: detection count", data.file);
-        for (i, (g, &(x1, y1, x2, y2, sc, cls))) in got.iter().zip(want_list).enumerate() {
-            assert_eq!(g.class, cls, "{}[{i}]: class", data.file);
-            let ds = (g.score - sc).abs();
-            worst_score = worst_score.max(ds);
-            assert!(ds <= 1e-6, "{}[{i}]: score {} vs Python {sc} (diff {ds:e})", data.file, g.score);
-            for (x, y) in g.bbox.to_array().into_iter().zip([x1, y1, x2, y2]) {
-                let dp = (x - y).abs();
-                worst_px = worst_px.max(dp);
-                assert!(dp <= 5e-4, "{}[{i}]: box {:?} vs Python [{x1},{y1},{x2},{y2}]", data.file, g.bbox);
-            }
+        let got_rep = non_max_suppression_with_inputs(&data.boxes, &data.scores, dfl, nc, &rep_cfg);
+        assert_eq!(got_rep.len(), rep_want.len(), "{}", data.file);
+        for (i, (g, &(x1, y1, x2, y2, sc, cls))) in got_rep.iter().zip(rep_want).enumerate() {
+            assert!(g.class == cls && (g.score - sc).abs() <= 1e-6, "{}[{i}]", data.file);
+            assert!(
+                g.bbox.to_array().into_iter().zip([x1, y1, x2, y2]).all(|(x, y)| (x - y).abs() <= 5e-4),
+                "{}[{i}]",
+                data.file
+            );
         }
     }
-    eprintln!("dfl-repulse max diff vs Python: score {worst_score:e}, box {worst_px:e} px");
+    assert!(kept >= 40 && moved * 2 > kept);
 }

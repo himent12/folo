@@ -14,13 +14,13 @@ use super::blocks::{FoloBlock, WsQARepConv3x3};
 use super::head::ClsBranchV2;
 use super::iou::{DEFAULT_IOU_FUSION_ALPHA, iou_pre_conf};
 use super::{FoloV2Model, HeadMode, HeadOutputV2};
+use crate::model::ImageCandidates;
 use crate::model::lazy_gpu::{
     GPU_SITE_SLOTS, SitePart, dense_candidates_from_head, pack_site_records, run_gpu_candidates_plan,
     run_gpu_sites_levels,
 };
 use crate::model::predict::DflWants;
 use crate::model::quant::cache::FnvHasher;
-use crate::model::{HeadOutput, ImageCandidates};
 use crate::nms::{Candidate, NmsConfig, class_allowed};
 
 fn hash_act(h: &mut FnvHasher, a: Activation) {
@@ -201,15 +201,10 @@ impl FoloV2Model {
         wants: DflWants,
         bins: Option<&Tensor>,
     ) -> Result<Option<Vec<Tensor>>> {
-        let o2o_levels = o2o.then_some(self.head.o2o_cls.as_deref()).flatten();
-        let b = feats[0].dims()[0];
-        let rm = self.head.reg_max;
-        let mut parts: Vec<SitePart> = Vec::with_capacity(3);
-        let mut ious = Vec::with_capacity(3);
-        let mut classes = Vec::with_capacity(3);
-        let alpha = DEFAULT_IOU_FUSION_ALPHA;
+        let (b, rm, alpha) = (feats[0].dims()[0], self.head.reg_max, DEFAULT_IOU_FUSION_ALPHA);
         let pre_conf = iou_pre_conf(conf, alpha);
-        let mut start = 0usize;
+        let (mut parts, mut ious, mut classes, mut start) =
+            (Vec::<SitePart>::with_capacity(3), Vec::with_capacity(3), Vec::with_capacity(3), 0usize);
         for (l, x) in feats.iter().enumerate() {
             let (_, _, h, w) = x.dims4()?;
             let lv = &self.head.levels[l];
@@ -217,13 +212,7 @@ impl FoloV2Model {
             let iou_conv = bx.iou_out.as_ref().ok_or_else(|| {
                 Error::Invalid(format!("FoloV2Model: level {l} missing iou_out with has_iou_head=true"))
             })?;
-            let cls = match o2o_levels {
-                Some(ol) => {
-                    let (logits, feat) = ol[l].cls_branch.forward_with_feat(x)?;
-                    ol[l].suppress.apply(&logits, &feat)?
-                }
-                None => lv.cls_branch.forward(x)?,
-            };
+            let cls = self.head.forward_cls_level(l, x, o2o)?;
             let cap = GPU_SITE_SLOTS[l].min(h * w);
             let Some((sites, recs, field)) = cls.detect_class_sites(&ClassSites { conf: pre_conf, cap })?
             else {
@@ -231,18 +220,21 @@ impl FoloV2Model {
             };
             let Some(h0) = rep_conv_sites(&bx.conv0, x, &field, true)? else { return Ok(None) };
             let Some(h1) = rep_conv_sites(&bx.conv1, &h0, &sites, false)? else { return Ok(None) };
-            let c = h1.dims()[1];
-            let h1_4d = h1.reshape([b, c, 1, cap])?;
-            let raw = bx.out.forward(&h1_4d)?.reshape([b, 4 * rm, cap])?;
-            let iou = iou_conv.forward(&h1_4d)?.reshape([b, 1, cap])?;
-            parts.push((raw, sites, recs, w, lv.stride as f32, start));
-            ious.push(iou);
+            let h1_4d = h1.reshape([b, h1.dims()[1], 1, cap])?;
+            parts.push((
+                bx.out.forward(&h1_4d)?.reshape([b, 4 * rm, cap])?,
+                sites,
+                recs,
+                w,
+                lv.stride as f32,
+                start,
+            ));
+            ious.push(iou_conv.forward(&h1_4d)?.reshape([b, 1, cap])?);
             classes.push(cls);
             start += h * w;
         }
         let refs: Vec<_> = parts.iter().map(|(r, s, c, w, st, a)| (r, s, c, *w, *st, *a)).collect();
-        let ious: Vec<_> = ious.iter().collect();
-        let classes: Vec<_> = classes.iter().collect();
+        let (ious, classes): (Vec<_>, Vec<_>) = (ious.iter().collect(), classes.iter().collect());
         let Some(records) = folo_gpu::detect_decode_sites_with_iou(&refs, &ious, &classes, rm, conf, alpha)?
         else {
             return Ok(None);
@@ -258,42 +250,21 @@ impl FoloV2Model {
         h: usize,
         w: usize,
     ) -> Result<Vec<ImageCandidates>> {
-        let feats = match feats {
-            Some(f) => f,
-            None => self.forward_features(x)?,
-        };
-        let feats = [&feats[0], &feats[1], &feats[2]];
+        let feats = feats.map_or_else(|| self.forward_features(x), Ok)?;
+        let frefs = [&feats[0], &feats[1], &feats[2]];
         let mode = self.head_mode;
         let (box_raw, cls_raw, iou_raw) = match mode {
             HeadMode::O2o => self
                 .head
-                .forward_o2o(feats, None)?
+                .forward_o2o(frefs, None)?
                 .ok_or_else(|| Error::Invalid(format!("{} has no one-to-one head branch", self.arch())))?,
-            HeadMode::O2m => self.head.forward(feats)?,
+            HeadMode::O2m => self.head.forward(frefs)?,
         };
-        if let Some(iou_raw) = iou_raw {
-            let out_v2 = HeadOutputV2 {
-                box_raw,
-                cls_raw,
-                iou_raw: Some(iou_raw),
-                mode,
-                o2o: None,
-                anchors: self.anchors(h, w),
-                reg_max: self.head.reg_max,
-                num_classes: self.head.num_classes,
-            };
+        let out_v2 = self.make_head_output(box_raw, cls_raw, iou_raw, mode, None, self.anchors(h, w));
+        if out_v2.iou_raw.is_some() {
             return dense_candidates_from_v2_iou(&out_v2, nms, DEFAULT_IOU_FUSION_ALPHA);
         }
-        let out = HeadOutput {
-            box_raw,
-            cls_raw,
-            mode,
-            o2o: None,
-            anchors: self.anchors(h, w),
-            reg_max: self.head.reg_max,
-            num_classes: self.head.num_classes,
-        };
-        dense_candidates_from_head(out, x.device(), nms, true)
+        dense_candidates_from_head(out_v2.into_head_output(), x.device(), nms, true)
     }
 
     fn sites_on_device(
@@ -304,7 +275,6 @@ impl FoloV2Model {
         wants: DflWants,
         bins: Option<&Tensor>,
     ) -> Result<Option<Vec<Tensor>>> {
-        let o2o_levels = o2o.then_some(self.head.o2o_cls.as_deref()).flatten();
         let strides = [self.head.levels[0].stride, self.head.levels[1].stride, self.head.levels[2].stride];
         run_gpu_sites_levels(
             feats,
@@ -313,17 +283,7 @@ impl FoloV2Model {
             conf,
             wants,
             bins,
-            |l, x| {
-                let lv = &self.head.levels[l];
-                let cls = match o2o_levels {
-                    Some(ol) => {
-                        let (logits, feat) = ol[l].cls_branch.forward_with_feat(x)?;
-                        ol[l].suppress.apply(&logits, &feat)?
-                    }
-                    None => lv.cls_branch.forward(x)?,
-                };
-                Ok((cls, &lv.box_branch.out))
-            },
+            |l, x| Ok((self.head.forward_cls_level(l, x, o2o)?, &self.head.levels[l].box_branch.out)),
             |l, x, field, sites| {
                 let bx = &self.head.levels[l].box_branch;
                 let Some(h0) = rep_conv_sites(&bx.conv0, x, field, true)? else { return Ok(None) };

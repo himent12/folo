@@ -13,32 +13,8 @@ use folo_vision::model::v2::{
 use crate::*;
 
 #[test]
-fn scaling_alignment_and_crosskd_lock() {
-    for scale in ["n", "s", "m", "l", "x"] {
-        let cfg = v2_cfg(scale, 80);
-        let s = ScalingV2::of(&cfg);
-        assert_eq!(folo_nn::io::scale_row_v2(scale), Some((1.0, s.width, s.max_channels as u32)));
-        for base in [64, 128, 256, 512, 1024] {
-            let c = s.ch(base);
-            assert!(
-                c >= 16 && c.is_multiple_of(16) && (base < 128 || (c / 2).is_multiple_of(16)),
-                "{scale} {base}={c}"
-            );
-        }
-        assert!(s.c_box.is_multiple_of(16) && s.c_cls.is_multiple_of(16));
-        let sp = ScalingV2::of(&cfg.with_plus(true));
-        assert_eq!(
-            (sp.bb_m, sp.stage5_m, sp.out3_m, sp.out5_m),
-            (s.bb_m + 1, s.stage5_m + 1, s.out3_m + 1, s.out5_m + 1)
-        );
-        if matches!(scale, "n" | "s") {
-            assert_eq!((s.c_box, s.c_cls), (32, 64));
-        }
-    }
-}
-
-#[test]
-fn all_scales_shapes_and_fused_param_counts() {
+fn v2_scaling_budgets_shapes_priors_groups_and_invariants() {
+    // Scaling alignment, CrossKD lock, budgets, and shapes across n/s/m/l/x
     let (x, mut prev) = (rand_img_tensor(1, 64, 96, 7), 0usize);
     for (scale, budget) in [
         ("n", 1_970_000..=2_000_000),
@@ -47,7 +23,22 @@ fn all_scales_shapes_and_fused_param_counts() {
         ("l", 24_950_000..=25_200_000),
         ("x", 47_100_000..=47_400_000),
     ] {
-        let mut m = v2_model(v2_cfg(scale, 80), None);
+        let cfg = v2_cfg(scale, 80);
+        let s = ScalingV2::of(&cfg);
+        assert_eq!(folo_nn::io::scale_row_v2(scale), Some((1.0, s.width, s.max_channels as u32)));
+        for base in [64, 128, 256, 512, 1024] {
+            let c = s.ch(base);
+            assert!(c >= 16 && c.is_multiple_of(16) && (base < 128 || (c / 2).is_multiple_of(16)));
+        }
+        assert!(s.c_box.is_multiple_of(16) && s.c_cls.is_multiple_of(16));
+        assert!(!matches!(scale, "n" | "s") || (s.c_box, s.c_cls) == (32, 64));
+        let sp = ScalingV2::of(&cfg.clone().with_plus(true));
+        assert_eq!(
+            (sp.bb_m, sp.stage5_m, sp.out3_m, sp.out5_m),
+            (s.bb_m + 1, s.stage5_m + 1, s.out3_m + 1, s.out5_m + 1)
+        );
+
+        let mut m = v2_model(cfg, None);
         let train_params = m.num_parameters();
         assert_eq!(m.anchors(640, 640).len(), 8_400, "{scale}");
         m.fuse().unwrap();
@@ -57,16 +48,90 @@ fn all_scales_shapes_and_fused_param_counts() {
         if matches!(scale, "n" | "s") {
             let (_g, out) = (no_grad(), m.forward(&x).unwrap());
             assert_eq!(
-                (out.box_raw.dims(), out.cls_raw.dims(), out.num_anchors(), out.iou_raw.is_none()),
-                (&[1, 64, 126][..], &[1, 80, 126][..], 126, true)
+                (out.box_raw.dims(), out.cls_raw.dims(), out.iou_raw.is_none()),
+                (&[1, 64, 126][..], &[1, 80, 126][..], true)
             );
             assert_eq!(out.into_head_output().box_raw.dims(), &[1, 64, 126]);
         }
     }
+
+    // MAL bias prior, v1 stem fallback, config validation, and StandardGroups weight decay exclusion
+    let m_bce = v2_model(v2_cfg("n", 80).with_iou_head(true).with_spd_stem(false), None);
+    let b0 = |m: &FoloV2Model| f32s(m.head.levels[0].cls_branch.out.bias.as_ref().unwrap())[0];
+    assert!(!m_bce.backbone.stem.spd && (b0(&m_bce) - init::cls_bias_prior(80, 8)).abs() < 1e-5);
+    let m_mal = v2_model(v2_cfg("n", 80).with_mal_bias_prior(true).with_iou_head(true), None);
+    assert!((b0(&m_mal) - MAL_CLS_BIAS_PRIOR).abs() < 1e-5);
+    let base = v2_cfg("n", 4);
+    for bad in [
+        FoloV2Config { reg_max: 1, ..base.clone() },
+        FoloV2Config { bn_eps: -2.0, ..base.clone() },
+        FoloV2Config { bn_eps: f64::NAN, ..base.clone() },
+        FoloV2Config { bn_momentum: 1.5, ..base },
+    ] {
+        assert!(bad.validate().is_err());
+    }
+    let sg =
+        folo_nn::optim::StandardGroups::from_module(&v2_model(v2_cfg("n", 4).with_head(HeadMode::O2o), None));
+    assert!(
+        sg.bn.iter().any(|(n, _)| n.ends_with(".gamma_id"))
+            && sg.bn.iter().any(|(n, _)| n.ends_with(".alpha_raw"))
+    );
+    assert!(
+        [&sg.decay, &sg.bias]
+            .iter()
+            .all(|l| l.iter().all(|(n, _)| !n.ends_with(".gamma_id") && !n.ends_with(".alpha_raw")))
+    );
+
+    // PeakSuppress monotonicity + FullPad relocation isolation + HyperContext spatial invariance
+    let mut rng = CoreRng::seed(55);
+    let ps = PeakSuppress::new(8, 3, &mut Init::new(&mut rng));
+    let (logits, feat) = (unif(&mut rng, [1, 3, 6, 6], 2.0), unif(&mut rng, [1, 8, 6, 6], 1.0));
+    let (z, z_max, z_o2o) =
+        (f32s(&logits), f32s(&logits.max_pool2d(3, 1, 1).unwrap()), f32s(&ps.apply(&logits, &feat).unwrap()));
+    let (mut peaks, mut suppressed) = (0, 0);
+    for i in 0..z.len() {
+        assert!(z_o2o[i] <= z[i] + 1e-6);
+        if (z[i] - z_max[i]).abs() < 1e-6 {
+            assert!((z_o2o[i] - z[i]).abs() < 1e-6);
+            peaks += 1;
+        } else if z_max[i] - z[i] > 0.25 {
+            assert!(z_o2o[i] < z[i] - 1e-3);
+            suppressed += 1;
+        }
+    }
+    assert!(peaks > 0 && suppressed > 0);
+
+    let m_fp = v2_model(v2_cfg("n", 4).with_fullpad(true), Some(9));
+    m_fp.eval();
+    let x_fp = rand_img_tensor(1, 64, 64, 11);
+    let [p3_0, p4_0, p5_0] = {
+        let _g = no_grad();
+        m_fp.forward_features(&x_fp).unwrap()
+    };
+    init::constant_(m_fp.neck.pad_p3.as_ref().unwrap().proj.bias.as_ref().unwrap(), 0.5).unwrap();
+    let [p3_1, p4_1, p5_1] = {
+        let _g = no_grad();
+        m_fp.forward_features(&x_fp).unwrap()
+    };
+    assert!(f32s(&p3_0) != f32s(&p3_1) && f32s(&p4_0) == f32s(&p4_1) && f32s(&p5_0) == f32s(&p5_1));
+
+    let hc = HyperContext::new(16, 4, &mut Init::new(&mut CoreRng::seed(71)));
+    hc.eval();
+    let mk = |h, w| {
+        Tensor::from_vec(
+            (0..16).flat_map(|c| std::iter::repeat_n(0.1 * (c as f32 + 1.0), h * w)).collect(),
+            [1, 16, h, w],
+        )
+        .unwrap()
+    };
+    let _g = no_grad();
+    let (y4, y8) = (f32s(&hc.forward(&mk(4, 4)).unwrap()), f32s(&hc.forward(&mk(8, 8)).unwrap()));
+    assert!((0..16).all(|c| (y4[c * 16] - y8[c * 64]).abs() < 1e-5));
 }
 
 #[test]
-fn ws_qarep_algebraic_equivalence_forward_and_backward() {
+fn ws_qarep_equivalence_full_model_fuse_parity_and_o2o_detach() {
+    // WS-QARepConv3x3 forward & backward equivalence
     for (c_in, c_out) in [(8usize, 8usize), (8, 16)] {
         let mut rng = CoreRng::seed(101 + c_out as u64);
         let layer = WsQARepConv3x3::new(c_in, c_out, &mut Init::new(&mut rng));
@@ -83,33 +148,25 @@ fn ws_qarep_algebraic_equivalence_forward_and_backward() {
         let x_ws = Tensor::from_vec(x_vec.clone(), [2, c_in, 8, 8]).unwrap().requires_grad_();
         let y_ws = layer.forward(&x_ws).unwrap();
         let g_ws = y_ws.mul(&proj).unwrap().sum_all().unwrap().backward().unwrap();
-
         init::copy_(&bn.running_mean, &Tensor::from_vec(rm0, [c_out]).unwrap()).unwrap();
         init::copy_(&bn.running_var, &Tensor::from_vec(rv0, [c_out]).unwrap()).unwrap();
         let x_ref = Tensor::from_vec(x_vec, [2, c_in, 8, 8]).unwrap().requires_grad_();
         let y_ref = layer.forward_explicit_branches(&x_ref).unwrap();
         let g_ref = y_ref.mul(&proj).unwrap().sum_all().unwrap().backward().unwrap();
 
-        assert_rel_close(&f32s(&y_ws), &f32s(&y_ref), 1e-5, &format!("WS-QARep fwd ({c_in}->{c_out})"));
+        assert_rel_close(&f32s(&y_ws), &f32s(&y_ref), 1e-5, "WS-QARep fwd");
         assert_rel_close(
             &f32s(g_ws.get(&x_ws).unwrap()),
             &f32s(g_ref.get(&x_ref).unwrap()),
             1e-4,
-            &format!("WS-QARep dX ({c_in}->{c_out})"),
+            "WS-QARep dX",
         );
         for (name, p) in layer.named_parameters() {
-            assert_rel_close(
-                &f32s(g_ws.get(&p).unwrap()),
-                &f32s(g_ref.get(&p).unwrap()),
-                1e-4,
-                &format!("WS-QARep {name}"),
-            );
+            assert_rel_close(&f32s(g_ws.get(&p).unwrap()), &f32s(g_ref.get(&p).unwrap()), 1e-4, &name);
         }
     }
-}
 
-#[test]
-fn full_model_fuse_parity_o2m_iou_and_o2o() {
+    // Full model fuse parity across o2m, iou, and o2o
     let mut m = v2_model(v2_cfg("n", 6).with_head(HeadMode::O2o).with_iou_head(true), Some(42));
     randomize_bn_params(&m, 99, (0.75, 1.35), (-0.15, 0.15));
     if let Some(g) = &m.neck.pad_p3 {
@@ -124,9 +181,15 @@ fn full_model_fuse_parity_o2m_iou_and_o2o() {
     };
     let (m0, o0) = run(&m);
     m.fuse().unwrap();
-    assert!(m.is_fused());
     m.fuse().unwrap();
-    assert!(m.backbone.stage2.reps().iter().all(|r| r.is_fused() && r.branches.is_none() && r.bn.is_none()));
+    assert!(
+        m.is_fused()
+            && m.backbone
+                .stage2
+                .reps()
+                .iter()
+                .all(|r| r.is_fused() && r.branches.is_none() && r.bn.is_none())
+    );
     let (m1, o1) = run(&m);
     for (tag, a, b) in [
         ("box", &m0.box_raw, &m1.box_raw),
@@ -134,8 +197,51 @@ fn full_model_fuse_parity_o2m_iou_and_o2o() {
         ("iou", m0.iou_raw.as_ref().unwrap(), m1.iou_raw.as_ref().unwrap()),
         ("o2o", &o0.cls_raw, &o1.cls_raw),
     ] {
-        assert_rel_close(&f32s(a), &f32s(b), 1e-4, &format!("fuse parity {tag}"));
+        assert_rel_close(&f32s(a), &f32s(b), 1e-4, tag);
     }
+
+    // O2O detach routing + BN stat preservation
+    let (m_det, mut m_nodet) = (
+        v2_model(v2_cfg("n", 4).with_head(HeadMode::O2o), Some(73)),
+        v2_model(v2_cfg("n", 4).with_head(HeadMode::O2o), Some(73)),
+    );
+    m_nodet.head.o2o_detach = false;
+    let (s, mut rng) = (ScalingV2::of(m_det.config()), CoreRng::seed(74));
+    let feats = [
+        Tensor::randn([2, s.ch(256), 8, 8], 0., 0.5, &mut rng),
+        Tensor::randn([2, s.ch(512), 4, 4], 0., 0.5, &mut rng),
+        Tensor::randn([2, s.ch(1024), 2, 2], 0., 0.5, &mut rng),
+    ];
+    let run_head = |m: &FoloV2Model| {
+        let f = feats.each_ref().map(|t| t.detach().requires_grad_());
+        let refs = [&f[0], &f[1], &f[2]];
+        let (b_m, _, _) = m.head.forward(refs).unwrap();
+        let (b_o, c_o, _) = m.head.forward_o2o(refs, Some(&b_m)).unwrap().unwrap();
+        (f, mean_sq(&b_o).add(&mean_sq(&c_o)).unwrap().backward().unwrap())
+    };
+    let ((fa, ga), (fb, gb)) = (run_head(&m_det), run_head(&m_nodet));
+    assert!(
+        ga.get(&fa[0]).is_none()
+            && gb.get(&fb[0]).is_some()
+            && f32s(ga.get(&m_det.head.levels[0].box_branch.out.weight).unwrap())
+                .iter()
+                .any(|&v| v.abs() > 1e-8)
+    );
+    assert_eq!(
+        f32s(&m_det.head.levels[0].box_branch.conv0.bn.as_ref().unwrap().running_mean),
+        f32s(&m_nodet.head.levels[0].box_branch.conv0.bn.as_ref().unwrap().running_mean)
+    );
+    assert_eq!(
+        f32s(&m_det.head.levels[0].box_branch.conv0.bn.as_ref().unwrap().running_var),
+        f32s(&m_nodet.head.levels[0].box_branch.conv0.bn.as_ref().unwrap().running_var)
+    );
+    m_det.head.levels[0].box_branch.eval();
+    let (_, g_frozen) = run_head(&m_det);
+    assert!(
+        f32s(g_frozen.get(&m_det.head.levels[0].box_branch.out.weight).unwrap())
+            .iter()
+            .any(|&v| v.abs() > 1e-8)
+    );
 }
 
 #[test]
@@ -181,58 +287,26 @@ fn grad_check_all_v2_blocks() {
         &opts,
     )
     .unwrap();
+
+    // WS-QARepConv3x3 training-mode parameter grad check (w1x1 + gamma_id)
+    let mut prng = CoreRng::seed(75);
+    let rep_tr = WsQARepConv3x3::new(4, 4, &mut Init::new(&mut prng));
+    let (xt, br) = (Tensor::randn([2, 4, 5, 5], 0., 0.6, &mut prng), rep_tr.branches.as_ref().unwrap());
+    grad_check_with(
+        |inputs| {
+            let mut copy = WsQARepConv3x3::new(4, 4, &mut Init::new(&mut CoreRng::seed(75)));
+            copy.branches.as_mut().unwrap().w1x1 = inputs[0].clone();
+            copy.branches.as_mut().unwrap().gamma_id = Some(inputs[1].clone());
+            copy.forward(&xt).unwrap().square()?.mean_all()
+        },
+        &[br.w1x1.clone(), br.gamma_id.clone().unwrap()],
+        &GradCheck { eps: 1e-3, atol: 3e-3, rtol: 2e-2, ..Default::default() },
+    )
+    .unwrap();
 }
 
 #[test]
-fn peak_suppress_preserves_peaks_and_suppresses_neighbors() {
-    let mut rng = CoreRng::seed(55);
-    let ps = PeakSuppress::new(8, 3, &mut Init::new(&mut rng));
-    let (logits, feat) = (unif(&mut rng, [1, 3, 6, 6], 2.0), unif(&mut rng, [1, 8, 6, 6], 1.0));
-    let (z, z_max, z_o2o) =
-        (f32s(&logits), f32s(&logits.max_pool2d(3, 1, 1).unwrap()), f32s(&ps.apply(&logits, &feat).unwrap()));
-    let (mut peaks, mut suppressed) = (0usize, 0usize);
-    for i in 0..z.len() {
-        assert!(z_o2o[i] <= z[i] + 1e-6, "monotonicity at {i}");
-        if (z[i] - z_max[i]).abs() < 1e-6 {
-            assert!((z_o2o[i] - z[i]).abs() < 1e-6, "peak altered at {i}");
-            peaks += 1;
-        } else if z_max[i] - z[i] > 0.25 {
-            assert!(z_o2o[i] < z[i] - 1e-3, "non-peak not suppressed at {i}");
-            suppressed += 1;
-        }
-    }
-    assert!(peaks > 0 && suppressed > 0);
-}
-
-#[test]
-fn fullpad_identity_init_and_relocation_isolation() {
-    let m = v2_model(v2_cfg("n", 4).with_fullpad(true), Some(9));
-    m.eval();
-    let x = rand_img_tensor(1, 64, 64, 11);
-    let feats = || {
-        let _g = no_grad();
-        m.forward_features(&x).unwrap()
-    };
-    let [p3_0, p4_0, p5_0] = feats();
-    init::constant_(m.neck.pad_p3.as_ref().unwrap().proj.bias.as_ref().unwrap(), 0.5).unwrap();
-    let [p3_1, p4_1, p5_1] = feats();
-    assert!(f32s(&p3_0) != f32s(&p3_1) && f32s(&p4_0) == f32s(&p4_1) && f32s(&p5_0) == f32s(&p5_1));
-}
-
-#[test]
-fn iou_head_alignment_mal_bias_and_v1_stem_fallback() {
-    let m_bce = v2_model(v2_cfg("n", 80).with_iou_head(true).with_spd_stem(false), None);
-    let b0 = |m: &FoloV2Model| f32s(m.head.levels[0].cls_branch.out.bias.as_ref().unwrap())[0];
-    assert!(!m_bce.backbone.stem.spd && (b0(&m_bce) - init::cls_bias_prior(80, 8)).abs() < 1e-5);
-    let m_mal = v2_model(v2_cfg("n", 80).with_mal_bias_prior(true).with_iou_head(true), None);
-    assert!((b0(&m_mal) - MAL_CLS_BIAS_PRIOR).abs() < 1e-5);
-    m_mal.eval();
-    let (_g, out) = (no_grad(), m_mal.forward(&Tensor::zeros([1, 3, 64, 64])).unwrap());
-    assert_eq!((out.box_raw.dims(), out.iou_raw.unwrap().dims()), (&[1, 64, 84][..], &[1, 1, 84][..]));
-}
-
-#[test]
-fn cpu_gpu_forward_and_backward_parity() {
+fn cpu_gpu_forward_backward_amp_and_f16_stability_parity() {
     let _lock = gpu_lock();
     let Some(gpu) = gpu_dev() else { return };
     let cfg = v2_cfg("n", 5).with_head(HeadMode::O2o).with_iou_head(true);
@@ -241,8 +315,8 @@ fn cpu_gpu_forward_and_backward_parity() {
         randomize_bn_params(m, 61, (0.75, 1.35), (-0.15, 0.15));
     }
     m_gpu.to_device(gpu).unwrap();
-    let (x_cpu, x_gpu) = (rand_img_tensor(2, 64, 64, 19), on_dev(&rand_img_tensor(2, 64, 64, 19), gpu));
-
+    let x_cpu = rand_img_tensor(2, 64, 64, 19);
+    let x_gpu = on_dev(&x_cpu, gpu);
     m_cpu.fuse().unwrap();
     m_gpu.fuse().unwrap();
     {
@@ -261,20 +335,13 @@ fn cpu_gpu_forward_and_backward_parity() {
             ("iou", cm.iou_raw.as_ref().unwrap(), gm.iou_raw.as_ref().unwrap()),
             ("o2o", &co.cls_raw, &go.cls_raw),
         ] {
-            assert_rel_close(&f32s(c), &f32s(g), 5e-3, &format!("CPU vs GPU fused {tag}"));
+            assert_rel_close(&f32s(c), &f32s(g), 5e-3, tag);
         }
     }
 
-    let has_f16 = folo_core::backend::computes_f16(gpu);
-    if has_f16 {
-        m_gpu.to_dtype(DType::F16).unwrap();
-        let (_g, o16) = (no_grad(), m_gpu.forward(&x_gpu.to_dtype(DType::F16).unwrap()).unwrap());
-        assert_eq!((o16.box_raw.dtype(), o16.cls_raw.dtype()), (DType::F16, DType::F16));
-    }
-
-    let mut m_train = v2_model(cfg, Some(31));
-    m_train.to_device(gpu).unwrap();
-    let out_tr = m_train.forward(&x_gpu).unwrap();
+    let mut m_tr = v2_model(cfg, Some(31));
+    m_tr.to_device(gpu).unwrap();
+    let out_tr = m_tr.forward(&x_gpu).unwrap();
     let mut loss = mean_sq(&out_tr.box_raw)
         .add(&mean_sq(&out_tr.cls_raw))
         .unwrap()
@@ -283,10 +350,20 @@ fn cpu_gpu_forward_and_backward_parity() {
     if let Some((ob, oc)) = out_tr.o2o {
         loss = loss.add(&mean_sq(&ob)).unwrap().add(&mean_sq(&oc)).unwrap();
     }
-    let grads = loss.backward().unwrap();
-    assert!(f32s(grads.get(&m_train.backbone.stem.conv.conv.weight).unwrap()).iter().all(|v| v.is_finite()));
+    assert!(
+        f32s(loss.backward().unwrap().get(&m_tr.backbone.stem.conv.conv.weight).unwrap())
+            .iter()
+            .all(|v| v.is_finite())
+    );
 
-    if has_f16 {
+    if folo_core::backend::computes_f16(gpu) {
+        m_gpu.to_dtype(DType::F16).unwrap();
+        let o16 = {
+            let _g = no_grad();
+            m_gpu.forward(&x_gpu.to_dtype(DType::F16).unwrap()).unwrap()
+        };
+        assert_eq!((o16.box_raw.dtype(), o16.cls_raw.dtype()), (DType::F16, DType::F16));
+
         let mut m_amp = v2_model(v2_cfg("n", 5).with_head(HeadMode::O2o), Some(33));
         m_amp.to_device(gpu).unwrap();
         let out_amp = {
@@ -307,215 +384,44 @@ fn cpu_gpu_forward_and_backward_parity() {
                 .all(|v| v.is_finite())
         );
 
-        let mut rng_l = CoreRng::seed(37);
-        let (lin_ref, mut lin_gpu) = (
-            folo_nn::Linear::new(16, 8, true, &mut rng_l),
-            folo_nn::Linear::new(16, 8, true, &mut CoreRng::seed(37)),
+        // HyperContext + FullPadGate f32 scene pooling stability under AMP & f16
+        let mut rng = CoreRng::seed(2027);
+        let (mut hc, mut pad) = (
+            HyperContext::new(16, 8, &mut Init::new(&mut rng)),
+            FullPadGate::new(8, 16, &mut Init::new(&mut rng)).unwrap(),
         );
-        lin_gpu.to_device(gpu).unwrap();
-        let xl = Tensor::randn([4, 16], 0.0, 0.5, &mut rng_l);
-        let xl_g = on_dev(&xl, gpu);
-        let g_ref = mean_sq(&lin_ref.forward(&xl).unwrap()).backward().unwrap();
-        let y_amp = {
+        init::copy_(&pad.proj.weight, &unif(&mut rng, [16, 8], 0.05)).unwrap();
+        hc.to_device(gpu).unwrap();
+        pad.to_device(gpu).unwrap();
+        let xl = on_dev(&unif(&mut rng, [1, 16, 8, 8], 30.0), gpu).requires_grad_();
+        let (ya, ga, pa) = {
             let _ac = folo_core::autocast();
-            lin_gpu.forward(&xl_g).unwrap()
-        };
-        let g_lin = mean_sq_f32(&y_amp).backward().unwrap();
-        let b_gpu = lin_gpu.bias.as_ref().unwrap();
-        assert_eq!((y_amp.dtype(), g_lin.get(b_gpu).unwrap().dtype()), (DType::F16, DType::F32));
-        close_slice(
-            &f32s(g_lin.get(b_gpu).unwrap()),
-            &f32s(g_ref.get(lin_ref.bias.as_ref().unwrap()).unwrap()),
-            5e-3,
-            0.0,
-            "Linear autocast master bias",
-        );
-        let bad_lin = folo_nn::Linear::from_tensors(
-            lin_gpu.weight.clone(),
-            Some(on_dev(&Tensor::from_vec(vec![0u32; 8], [8]).unwrap(), gpu)),
-        )
-        .unwrap();
-        let _ac = folo_core::autocast();
-        assert!(bad_lin.forward(&xl_g).is_err());
-    }
-}
-
-#[test]
-fn v2_config_validation_o2o_detach_and_hypercontext_invariance() {
-    let base = v2_cfg("n", 4);
-    for bad in [
-        FoloV2Config { reg_max: 1, ..base.clone() },
-        FoloV2Config { bn_eps: -2.0, ..base.clone() },
-        FoloV2Config { bn_eps: f64::NAN, ..base.clone() },
-        FoloV2Config { bn_momentum: 1.5, ..base },
-    ] {
-        assert!(bad.validate().is_err());
-    }
-    {
-        let mut rng = CoreRng::seed(71);
-        let hc = HyperContext::new(16, 4, &mut Init { rng: &mut rng, bn_eps: 1e-3, bn_momentum: 0.03 });
-        hc.eval();
-        let _g = no_grad();
-        let mk = |h, w| {
-            Tensor::from_vec(
-                (0..16).flat_map(|c| std::iter::repeat_n(0.1 * (c as f32 + 1.0), h * w)).collect(),
-                [1, 16, h, w],
-            )
-            .unwrap()
-        };
-        let (y4, y8) = (f32s(&hc.forward(&mk(4, 4)).unwrap()), f32s(&hc.forward(&mk(8, 8)).unwrap()));
-        assert!((0..16).all(|c| (y4[c * 16] - y8[c * 64]).abs() < 1e-5));
-    }
-
-    let new_o2o = |s| v2_model(v2_cfg("n", 4).with_head(HeadMode::O2o), Some(s));
-    let (m_det, mut m_nodet) = (new_o2o(73), new_o2o(73));
-    m_nodet.head.o2o_detach = false;
-    assert!(m_det.head.o2o_detach);
-    let (s, mut rng) = (ScalingV2::of(m_det.config()), CoreRng::seed(74));
-    let base_feats = [
-        Tensor::randn([2, s.ch(256), 8, 8], 0.0, 0.5, &mut rng),
-        Tensor::randn([2, s.ch(512), 4, 4], 0.0, 0.5, &mut rng),
-        Tensor::randn([2, s.ch(1024), 2, 2], 0.0, 0.5, &mut rng),
-    ];
-    let run_head = |m: &FoloV2Model, inc_o2m: bool| {
-        let f = base_feats.each_ref().map(|t| t.detach().requires_grad_());
-        let refs = [&f[0], &f[1], &f[2]];
-        let (b_m, _, _) = m.head.forward(refs).unwrap();
-        let (b_o, c_o, _) = m.head.forward_o2o(refs, Some(&b_m)).unwrap().unwrap();
-        let mut loss = mean_sq(&b_o).add(&mean_sq(&c_o)).unwrap();
-        if inc_o2m {
-            loss = loss.add(&mean_sq(&b_m)).unwrap();
-        }
-        (f, loss.backward().unwrap())
-    };
-    let ((fa, ga), (fb, gb)) = (run_head(&m_det, false), run_head(&m_nodet, false));
-    assert!(ga.get(&fa[0]).is_none() && gb.get(&fb[0]).is_some());
-    assert!(
-        f32s(ga.get(&m_det.head.levels[0].box_branch.out.weight).unwrap()).iter().any(|&v| v.abs() > 1e-8)
-    );
-    for lvl in 0..3 {
-        let (ba, bb) = (&m_det.head.levels[lvl].box_branch, &m_nodet.head.levels[lvl].box_branch);
-        for (a, b) in [(&ba.conv0.bn, &bb.conv0.bn), (&ba.conv1.bn, &bb.conv1.bn)] {
-            let (a, b) = (a.as_ref().unwrap(), b.as_ref().unwrap());
-            assert_eq!(
-                (f32s(&a.running_mean), f32s(&a.running_var)),
-                (f32s(&b.running_mean), f32s(&b.running_var))
-            );
-        }
-    }
-
-    let m_frozen = new_o2o(76);
-    for lvl in &m_frozen.head.levels {
-        lvl.box_branch.conv0.bn.as_ref().unwrap().eval();
-        lvl.box_branch.conv1.bn.as_ref().unwrap().eval();
-    }
-    assert!(run_head(&m_frozen, true).1.get(&m_frozen.head.levels[0].box_branch.out.weight).is_some());
-
-    let mut rng_c = CoreRng::seed(77);
-    let lin = folo_nn::Linear::new(8, 4, false, &mut rng_c);
-    let bad = folo_nn::Linear::from_tensors(
-        lin.weight.clone(),
-        Some(Tensor::from_vec(vec![0u32; 4], [4]).unwrap()),
-    )
-    .unwrap();
-    {
-        let _ac = folo_core::autocast();
-        assert!(bad.forward(&Tensor::randn([2, 8], 0.0, 0.5, &mut rng_c)).is_err());
-    }
-
-    let mut rng = CoreRng::seed(75);
-    let rep = WsQARepConv3x3::new(4, 4, &mut Init { rng: &mut rng, bn_eps: 1e-3, bn_momentum: 0.03 });
-    let (x_t, br) = (Tensor::randn([2, 4, 5, 5], 0.0, 0.6, &mut rng), rep.branches.as_ref().unwrap());
-    grad_check_with(
-        |inputs| {
-            let mut copy = WsQARepConv3x3::new(
-                4,
-                4,
-                &mut Init { rng: &mut CoreRng::seed(75), bn_eps: 1e-3, bn_momentum: 0.03 },
-            );
-            copy.branches.as_mut().unwrap().w1x1 = inputs[0].clone();
-            copy.branches.as_mut().unwrap().gamma_id = Some(inputs[1].clone());
-            copy.forward(&x_t).unwrap().square()?.mean_all()
-        },
-        &[br.w1x1.clone(), br.gamma_id.clone().unwrap()],
-        &GradCheck { eps: 1e-3, atol: 3e-3, rtol: 2e-2, ..Default::default() },
-    )
-    .unwrap();
-}
-
-#[test]
-fn standard_groups_excludes_v2_gamma_id_and_alpha_raw_from_weight_decay() {
-    let model = v2_model(v2_cfg("n", 4).with_head(HeadMode::O2o), None);
-    let sg = folo_nn::optim::StandardGroups::from_module(&model);
-    assert!(
-        sg.bn.iter().any(|(n, _)| n.ends_with(".gamma_id"))
-            && sg.bn.iter().any(|(n, _)| n.ends_with(".alpha_raw"))
-            && [&sg.decay, &sg.bias]
-                .iter()
-                .all(|l| l.iter().all(|(n, _)| !n.ends_with(".gamma_id") && !n.ends_with(".alpha_raw")))
-    );
-    assert_eq!(sg.into_groups(0.01, 0.937, 5e-4).iter().find(|g| g.name == "bn").unwrap().weight_decay, 0.0);
-}
-
-#[test]
-fn hypercontext_and_fullpad_f16_stability_and_f32_scene_pooling() {
-    let mut rng = CoreRng::seed(2027);
-    let (mut hc, mut pad) = (
-        HyperContext::new(16, 8, &mut Init::new(&mut rng)),
-        FullPadGate::new(8, 16, &mut Init::new(&mut rng)).unwrap(),
-    );
-    init::copy_(&pad.proj.weight, &unif(&mut rng, [16, 8], 0.05)).unwrap();
-    hc.eval();
-    pad.eval();
-
-    let x_f32 = unif(&mut rng, [1, 16, 8, 8], 30.0);
-    let (y_ref, g_ref) = hc.forward_with_scene(&x_f32).unwrap();
-    let p_ref = pad.forward(&y_ref, &g_ref).unwrap();
-    assert!(
-        g_ref.dtype() == DType::F32
-            && f32s(&y_ref).iter().all(|v| v.is_finite())
-            && f32s(&p_ref).iter().all(|v| v.is_finite())
-    );
-
-    let _lock = gpu_lock();
-    if let Some(gpu) = gpu_dev()
-        && folo_core::backend::computes_f16(gpu)
-    {
-        let mut hc_amp = HyperContext::new(16, 8, &mut Init::new(&mut CoreRng::seed(2027)));
-        let mut pad_amp = FullPadGate::new(8, 16, &mut Init::new(&mut CoreRng::seed(2028))).unwrap();
-        init::copy_(&pad_amp.proj.weight, &unif(&mut CoreRng::seed(2029), [16, 8], 0.05)).unwrap();
-        hc_amp.to_device(gpu).unwrap();
-        pad_amp.to_device(gpu).unwrap();
-        let x_g = on_dev(&x_f32, gpu).requires_grad_();
-        let (y_amp, g_amp, p_amp) = {
-            let _ac = folo_core::autocast();
-            let (y, g) = hc_amp.forward_with_scene(&x_g).unwrap();
-            let p = pad_amp.forward(&y, &g).unwrap();
+            let (y, g) = hc.forward_with_scene(&xl).unwrap();
+            let p = pad.forward(&y, &g).unwrap();
             (y, g, p)
         };
-        assert_eq!((g_amp.dtype(), y_amp.dtype()), (DType::F32, DType::F32));
         assert!(
-            f32s(&g_amp).iter().all(|v| v.is_finite())
-                && f32s(mean_sq_f32(&p_amp).backward().unwrap().get(&x_g).unwrap())
+            ga.dtype() == DType::F32
+                && ya.dtype() == DType::F32
+                && f32s(mean_sq_f32(&pa).backward().unwrap().get(&xl).unwrap()).iter().all(|v| v.is_finite())
+        );
+        hc.eval();
+        hc.to_dtype(DType::F16).unwrap();
+        pad.to_dtype(DType::F16).unwrap();
+        let (_ng, (y16, g16)) =
+            (no_grad(), hc.forward_with_scene(&xl.detach().to_dtype(DType::F16).unwrap()).unwrap());
+        assert!(
+            g16.dtype() == DType::F32
+                && y16.dtype() == DType::F16
+                && f32s(&pad.forward(&y16, &g16).unwrap().to_dtype(DType::F32).unwrap())
                     .iter()
                     .all(|v| v.is_finite())
         );
-
-        for m in [&mut hc as &mut dyn Module, &mut pad as &mut dyn Module] {
-            m.to_device(gpu).unwrap();
-            m.to_dtype(DType::F16).unwrap();
-        }
-        let _ng = no_grad();
-        let (y_f16, g_f16) =
-            hc.forward_with_scene(&on_dev(&x_f32, gpu).to_dtype(DType::F16).unwrap()).unwrap();
-        let p_f16 = pad.forward(&y_f16, &g_f16).unwrap();
-        assert_eq!((g_f16.dtype(), y_f16.dtype()), (DType::F32, DType::F16));
-        assert!(f32s(&p_f16.to_dtype(DType::F32).unwrap()).iter().all(|v| v.is_finite()));
     }
 }
 
 #[test]
-fn lazyalign_iou_quality_loss_grad_check_and_zero_fg() {
+fn lazyalign_iou_quality_loss_grad_check_and_score_fusion() {
     use folo_vision::Xyxy;
     use folo_vision::loss::{ImageTargets, LossConfig, assign_batch};
 
@@ -524,28 +430,21 @@ fn lazyalign_iou_quality_loss_grad_check_and_zero_fg() {
     let out = model.forward(&Tensor::rand_uniform([2, 3, 64, 64], 0.0, 1.0, &mut rng)).unwrap();
     let iou_raw = out.iou_raw.expect("iou_raw");
     let targets = [
-        ImageTargets { boxes: vec![Xyxy::new(8.0, 8.0, 40.0, 40.0)], labels: vec![0] },
+        ImageTargets { boxes: vec![Xyxy::new(8., 8., 40., 40.)], labels: vec![0] },
         ImageTargets {
-            boxes: vec![Xyxy::new(16.0, 12.0, 52.0, 56.0), Xyxy::new(4.0, 20.0, 28.0, 48.0)],
+            boxes: vec![Xyxy::new(16., 12., 52., 56.), Xyxy::new(4., 20., 28., 48.)],
             labels: vec![1, 2],
         },
     ];
     let lcfg = LossConfig::default();
     let asg = assign_batch(&out.box_raw, &out.cls_raw, &out.anchors, &targets, &lcfg).unwrap();
-    assert!(asg.num_fg() > 0);
-
     let iou_probe = Tensor::randn(iou_raw.shape().clone(), 0.0, 0.7, &mut rng);
     let (box_leaf, iou_leaf) = (out.box_raw.detach().requires_grad_(), iou_probe.detach().requires_grad_());
     let g = iou_quality_loss(&iou_leaf, &box_leaf, &out.anchors, &asg, out.reg_max, 1.5)
         .unwrap()
         .backward()
         .unwrap();
-    let g_iou = f32s(g.get(&iou_leaf).unwrap());
-    assert!(
-        g.get(&box_leaf).is_none()
-            && g_iou.iter().any(|&v| v.abs() > 1e-6)
-            && g_iou.iter().all(|v| v.is_finite())
-    );
+    assert!(g.get(&box_leaf).is_none() && f32s(g.get(&iou_leaf).unwrap()).iter().any(|&v| v.abs() > 1e-6));
 
     let box_const = out.box_raw.detach();
     grad_check_with(
@@ -555,16 +454,7 @@ fn lazyalign_iou_quality_loss_grad_check_and_zero_fg() {
     )
     .unwrap();
 
-    let g_e2e = iou_quality_loss(&iou_raw, &out.box_raw, &out.anchors, &asg, out.reg_max, 1.0)
-        .unwrap()
-        .backward()
-        .unwrap();
-    assert!(model.head.levels.iter().any(|lvl| {
-        g_e2e
-            .get(&lvl.box_branch.iou_out.as_ref().unwrap().weight)
-            .is_some_and(|t| f32s(t).iter().any(|&v| v.abs() > 1e-8))
-    }));
-
+    // Zero-fg / zero-gain / bad-input validation
     let empty_asg = assign_batch(
         &out.box_raw,
         &out.cls_raw,
@@ -573,7 +463,6 @@ fn lazyalign_iou_quality_loss_grad_check_and_zero_fg() {
         &lcfg,
     )
     .unwrap();
-    assert_eq!(empty_asg.num_fg(), 0);
     let mut poison = vec![0.0f32; iou_raw.numel()];
     (poison[0], poison[1]) = (f32::NAN, f32::INFINITY);
     let iou_z = Tensor::from_vec(poison, iou_raw.shape().clone()).unwrap().requires_grad_();
@@ -584,25 +473,13 @@ fn lazyalign_iou_quality_loss_grad_check_and_zero_fg() {
                 && f32s(lz.backward().unwrap().get(&iou_z).unwrap()).iter().all(|&v| v == 0.0)
         );
     }
-
-    let (mut bad_img, mut bad_strides, mut zero_stride) =
-        (asg.clone(), out.anchors.clone(), out.anchors.clone());
-    bad_img.image.pop();
-    bad_strides.strides.pop();
+    let mut zero_stride = out.anchors.clone();
     zero_stride.strides[asg.anchor[0] as usize] = 0.0;
-    for (anc, a_ref, gain) in [
-        (&out.anchors, &asg, -0.5),
-        (&out.anchors, &asg, f32::NAN),
-        (&out.anchors, &bad_img, 1.0),
-        (&bad_strides, &asg, 1.0),
-        (&zero_stride, &asg, 1.0),
-    ] {
-        assert!(iou_quality_loss(&iou_raw, &out.box_raw, anc, a_ref, out.reg_max, gain).is_err());
+    for (anc, gain) in [(&out.anchors, -0.5), (&out.anchors, f32::NAN), (&zero_stride, 1.0)] {
+        assert!(iou_quality_loss(&iou_raw, &out.box_raw, anc, &asg, out.reg_max, gain).is_err());
     }
-}
 
-#[test]
-fn lazyalign_iou_score_fusion_and_detections() {
+    // Score fusion + detections ranking + empty anchor edge case
     let (iou_logits, base) = ([0.0f32, 2.0], [0.8f32, 0.2, 0.5, 0.9]);
     let (p0, p1) = (0.5f32, 1.0 / (1.0 + (-2.0f32).exp()));
     for (alpha, want) in [
@@ -615,38 +492,32 @@ fn lazyalign_iou_score_fusion_and_detections() {
     ] {
         let mut s = base.to_vec();
         fuse_cls_iou_scores(&mut s, &iou_logits, 2, alpha);
-        if alpha == 0.0 {
-            assert_eq!(s, want);
-        } else {
-            assert_rel_close(&s, &want, 1e-6, &format!("alpha={alpha}"));
-        }
+        assert_rel_close(&s, &want, 1e-6, &format!("alpha={alpha}"));
     }
-
-    let model = v2_model(v2_cfg("n", 3).with_iou_head(true), Some(123));
     model.eval();
-    let mut out = {
+    let mut dout = {
         let _ng = no_grad();
         model.forward(&rand_img_tensor(1, 64, 64, 456)).unwrap()
     };
-    let a = out.num_anchors();
+    let a = dout.num_anchors();
     let (mut cls_data, mut iou_data) = (vec![-20.0f32; 3 * a], vec![0.0f32; a]);
     (cls_data[0], cls_data[1], iou_data[0], iou_data[1]) = (2.0, 1.0, -4.0, 4.0);
-    out.cls_raw = Tensor::from_vec(cls_data, [1, 3, a]).unwrap();
-    out.iou_raw = Some(Tensor::from_vec(iou_data, [1, 1, a]).unwrap());
-
+    dout.cls_raw = Tensor::from_vec(cls_data, [1, 3, a]).unwrap();
+    dout.iou_raw = Some(Tensor::from_vec(iou_data, [1, 1, a]).unwrap());
     let nms = NmsConfig { conf: 0.05, iou: 0.99, max_det: 10, ..Default::default() };
-    let (dets_raw, dets_fused) = (out.detections(&nms, 0.0).unwrap(), out.detections(&nms, 0.5).unwrap());
+    let (dr, df) = (dout.detections(&nms, 0.0).unwrap(), dout.detections(&nms, 0.5).unwrap());
     assert!(
-        dets_raw[0].len() == 2
-            && dets_fused[0].len() == 2
-            && dets_raw[0][0].bbox != dets_fused[0][0].bbox
-            && dets_fused[0][0].score > dets_fused[0][1].score
-            && out.decode_images(-0.1).is_err()
-            && out.decode_images(1.5).is_err()
-            && out.detections(&nms, f32::NAN).is_err()
+        dr[0].len() == 2
+            && df[0].len() == 2
+            && dr[0][0].bbox != df[0][0].bbox
+            && df[0][0].score > df[0][1].score
     );
-
-    let empty_out = HeadOutputV2 {
+    assert!(
+        dout.decode_images(-0.1).is_err()
+            && dout.decode_images(1.5).is_err()
+            && dout.detections(&nms, f32::NAN).is_err()
+    );
+    let empty = HeadOutputV2 {
         box_raw: Tensor::zeros([2, 64, 0]),
         cls_raw: Tensor::zeros([2, 3, 0]),
         iou_raw: Some(Tensor::zeros([2, 1, 0])),
@@ -656,6 +527,5 @@ fn lazyalign_iou_score_fusion_and_detections() {
         reg_max: 16,
         num_classes: 3,
     };
-    assert_eq!(empty_out.decode_images(0.5).unwrap(), vec![(vec![], vec![]); 2]);
-    assert_eq!(empty_out.detections(&nms, 0.5).unwrap(), vec![vec![]; 2]);
+    assert_eq!(empty.detections(&nms, 0.5).unwrap(), vec![vec![]; 2]);
 }

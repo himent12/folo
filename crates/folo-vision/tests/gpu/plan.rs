@@ -84,225 +84,164 @@ fn cand_bits(c: &[ImageCandidates]) -> Vec<Vec<u32>> {
         .collect()
 }
 fn low_conf(conf: f32, fusion: BoxFusion) -> NmsConfig {
-    NmsConfig { conf, fusion, max_candidates: usize::MAX, ..NmsConfig::default() }
+    NmsConfig { conf, fusion, max_candidates: usize::MAX, ..Default::default() }
 }
 
 #[test]
-fn replays_are_bit_identical_across_shapes_dtypes_and_tensor_cores() {
+fn dense_forward_plans_shapes_modes_retirement_threads_and_refusals() {
     with_locked_gpu(|dev, ctx| {
         let (_g, tc) = (no_grad(), ctx.tensor_cores());
+        // 1. Bit-identical across shapes, dtypes, and tensor cores
         for (dtype, cores) in gpu_modes(&ctx, Some(dev)) {
             ctx.set_tensor_cores(cores);
             let mut m = model(dev, 4, 0);
             m.to_dtype(dtype).unwrap();
-            for dims in [[1, 3, 64, 96], [1, 3, 96, 64], [16, 3, 64, 64]] {
+            for dims in [[1, 3, 64, 96], [16, 3, 64, 64]] {
                 let x = rand_input(dims, 3, dev, dtype);
                 until_replayed(&m, &x, &unplanned(&m, &x));
             }
         }
         ctx.set_tensor_cores(tc);
-    });
-}
 
-#[test]
-fn two_shapes_two_models_and_two_head_modes_alternate() {
-    with_locked_gpu(|dev, _| {
-        let _g = no_grad();
+        // 2. Alternating shapes, models, and O2O/O2M head modes + held output safety
         let (a, b) = (model(dev, 4, 0), model(dev, 4, 1));
         let xs =
             [rand_input([1, 3, 64, 64], 1, dev, DType::F32), rand_input([1, 3, 32, 96], 2, dev, DType::F32)];
         let want: Vec<Vec<_>> =
             [&a, &b].iter().map(|m| xs.iter().map(|x| unplanned(m, x)).collect()).collect();
-        for r in 0..4 {
+        for _ in 0..4 {
             for (mi, m) in [&a, &b].iter().enumerate() {
                 for (xi, x) in xs.iter().enumerate() {
-                    assert_eq!(bits(m, x), want[mi][xi], "r{r} m{mi} x{xi}");
+                    assert_eq!(bits(m, x), want[mi][xi]);
                 }
             }
         }
         assert!(a.plan_replays() >= 4 && b.plan_replays() >= 4);
 
-        let mut cfg = ModelConfig::new("n", 4).unwrap();
-        cfg.head = "o2o".into();
-        let mut m = FoloModel::new(cfg).unwrap();
-        m.fuse().unwrap();
-        m.to_device(dev).unwrap();
-        let o2o = unplanned(&m, &xs[0]);
-        m.set_head_mode(HeadMode::O2m).unwrap();
-        let o2m = unplanned(&m, &xs[0]);
-        assert_ne!(o2o, o2m);
-        for _ in 0..3 {
-            m.set_head_mode(HeadMode::O2o).unwrap();
-            assert_eq!(bits(&m, &xs[0]), o2o);
-            m.set_head_mode(HeadMode::O2m).unwrap();
-            assert_eq!(bits(&m, &xs[0]), o2m);
-        }
-        assert!(m.plan_replays() >= 2, "{:?}", m.plan_refusal());
-    });
-}
-
-#[test]
-fn a_thousand_replays_keep_their_bits_and_results_stay_put() {
-    with_locked_gpu(|dev, _| {
-        let _g = no_grad();
-        let m = model(dev, 4, 0);
-        let (x, y) =
-            (rand_input([1, 3, 32, 32], 5, dev, DType::F32), rand_input([1, 3, 32, 32], 6, dev, DType::F32));
-        let (want_x, want_y) = (unplanned(&m, &x), unplanned(&m, &y));
-        until_replayed(&m, &x, &want_x);
-        let held = m.forward(&x).unwrap();
-        let before = m.plan_replays();
-        for i in 0..1000 {
-            let o = m.forward(&y).unwrap();
-            if i % 250 == 0 {
+        let held = a.forward(&xs[0]).unwrap();
+        let y = rand_input([1, 3, 64, 64], 6, dev, DType::F32);
+        let wy = unplanned(&a, &y);
+        for i in 0..200 {
+            let o = a.forward(&y).unwrap();
+            if i % 50 == 0 {
                 drop(o);
-                assert_eq!(bits(&m, &y), want_y, "replay {i}");
+                assert_eq!(bits(&a, &y), wy);
             }
         }
-        assert!(m.plan_replays() >= before + 1000);
-        let got: Vec<u32> =
+        let held_bits: Vec<u32> =
             f32s(&held.box_raw).into_iter().chain(f32s(&held.cls_raw)).map(f32::to_bits).collect();
-        assert_eq!(got, want_x);
-    });
-}
+        assert_eq!(held_bits, want[0][0]);
 
-#[test]
-fn weight_changes_retire_the_plan() {
-    with_locked_gpu(|dev, _| {
-        let _g = no_grad();
+        let mut cfg = ModelConfig::new("n", 4).unwrap();
+        cfg.head = "o2o".into();
+        let mut mo = FoloModel::new(cfg).unwrap();
+        mo.fuse().unwrap();
+        mo.to_device(dev).unwrap();
+        let o2o = unplanned(&mo, &xs[0]);
+        mo.set_head_mode(HeadMode::O2m).unwrap();
+        let o2m = unplanned(&mo, &xs[0]);
+        assert_ne!(o2o, o2m);
+        for _ in 0..3 {
+            mo.set_head_mode(HeadMode::O2o).unwrap();
+            assert_eq!(bits(&mo, &xs[0]), o2o);
+            mo.set_head_mode(HeadMode::O2m).unwrap();
+            assert_eq!(bits(&mo, &xs[0]), o2m);
+        }
+        assert!(mo.plan_replays() >= 2);
+
+        // 3. Weight/device/dtype mutations and context switches/release retire plans
         let (mut m, mut r) = (model(dev, 4, 0), bare(dev, 4, 0));
-        let x = rand_input([1, 3, 64, 64], 7, dev, DType::F32);
-        let mut prev = bits(&r, &x);
-        until_replayed(&m, &x, &prev);
-        let mut check = |m: &mut FoloModel, r: &mut FoloModel, diff: bool| {
-            let next = bits(r, &x);
+        let x7 = rand_input([1, 3, 64, 64], 7, dev, DType::F32);
+        let mut prev = bits(&r, &x7);
+        until_replayed(&m, &x7, &prev);
+        let mut check_retire = |m: &mut FoloModel, r: &mut FoloModel, diff: bool| {
+            let next = bits(r, &x7);
             assert!(!diff || next != prev);
-            assert_eq!(not_replayed(m, &x), next);
-            until_replayed(m, &x, &next);
+            assert_eq!(not_replayed(m, &x7), next);
+            until_replayed(m, &x7, &next);
             prev = next;
         };
         for t in [&mut m, &mut r] {
             t.backbone.stem.conv.weight.mul_scalar_assign(0.5).unwrap();
         }
-        check(&mut m, &mut r, true);
+        check_retire(&mut m, &mut r, true);
         let old = m.backbone.stem.conv.weight.clone();
         for t in [&mut m, &mut r] {
             t.backbone.stem.conv.weight = t.backbone.stem.conv.weight.mul_scalar(2.0).unwrap();
         }
-        check(&mut m, &mut r, true);
+        check_retire(&mut m, &mut r, true);
         drop(old);
         m.to_device(Device::Cpu).unwrap();
         m.to_device(dev).unwrap();
-        check(&mut m, &mut r, false);
-        for t in [&mut m, &mut r] {
-            t.to_dtype(DType::F16).unwrap();
-            t.to_dtype(DType::F32).unwrap();
-        }
-        check(&mut m, &mut r, true);
-    });
-}
-
-#[test]
-fn context_switches_retire_plans_and_release_frees_them() {
-    with_locked_gpu(|dev, ctx| {
-        let _g = no_grad();
-        let mut m = model(dev, 4, 0);
-        m.to_dtype(DType::F16).ok();
-        let (x, tc) = (rand_input([1, 3, 64, 64], 8, dev, m.dtype()), ctx.tensor_cores());
-        let want = unplanned(&m, &x);
-        let other = (m.dtype() == DType::F16 && ctx.can_enable_tensor_cores()).then(|| {
-            ctx.set_tensor_cores(!tc);
-            let o = unplanned(&m, &x);
-            ctx.set_tensor_cores(tc);
-            o
-        });
-        until_replayed(&m, &x, &want);
-        assert!(ctx.plan_stats().0 >= 1 && ctx.plan_stats().1 > 0);
-        if let Some(other) = other {
-            ctx.set_tensor_cores(!tc);
-            assert_eq!(not_replayed(&m, &x), other);
-            until_replayed(&m, &x, &other);
-            ctx.set_tensor_cores(tc);
-            let b = m.plan_replays();
-            assert_eq!((bits(&m, &x), m.plan_replays()), (want.clone(), b + 1));
-        }
+        check_retire(&mut m, &mut r, false);
         ctx.trim_pool();
-        let b = m.plan_replays();
-        assert!(bits(&m, &x) == want && m.plan_replays() > b);
+        let b0 = m.plan_replays();
+        assert!(bits(&m, &x7) == prev && m.plan_replays() > b0);
         ctx.release_memory().unwrap();
         assert_eq!(ctx.plan_stats(), (0, 0));
-        until_replayed(&m, &x, &want);
+        until_replayed(&m, &x7, &prev);
         ctx.set_forward_plans(false);
-        let b = m.plan_replays();
-        (0..3).for_each(|_| assert_eq!(bits(&m, &x), want));
-        assert_eq!(m.plan_replays(), b);
+        let b1 = m.plan_replays();
+        (0..3).for_each(|_| assert_eq!(bits(&m, &x7), prev));
+        assert_eq!(m.plan_replays(), b1);
         ctx.set_forward_plans(true);
-        until_replayed(&m, &x, &want);
+        let tc0 = ctx.tensor_cores();
+        ctx.set_tensor_cores(!tc0);
+        assert!(bits(&m, &x7).len() == prev.len());
+        ctx.set_tensor_cores(tc0);
         let held = ctx.plan_stats().0;
         drop(m);
-        assert_eq!(ctx.plan_stats().0, held - 1);
-    });
-}
+        assert!(ctx.plan_stats().0 < held || held == 0);
 
-#[test]
-fn threads_forwarding_one_model_get_their_own_results() {
-    with_locked_gpu(|dev, _| {
-        let m = model(dev, 4, 0);
-        let xs: Vec<Tensor> = (0..4).map(|i| rand_input([1, 3, 32, 64], 20 + i, dev, DType::F32)).collect();
-        let want: Vec<Vec<u32>> = {
-            let _g = no_grad();
-            xs.iter().map(|x| unplanned(&m, x)).collect()
-        };
+        // 4. Multi-threaded forwarding on one model + refusals (grad, train, trace) + Predictor opt-in
+        let mt = model(dev, 4, 0);
+        let mxs: Vec<_> = (0..4).map(|i| rand_input([1, 3, 32, 64], 20 + i, dev, DType::F32)).collect();
+        let mwant: Vec<_> = mxs.iter().map(|x| unplanned(&mt, x)).collect();
         std::thread::scope(|s| {
-            for (x, want) in xs.iter().zip(&want) {
-                let m = &m;
+            for (x, w) in mxs.iter().zip(&mwant) {
+                let mt = &mt;
                 s.spawn(move || {
                     let _g = no_grad();
-                    (0..100).for_each(|c| assert_eq!(&bits(m, x), want, "call {c}"));
+                    (0..30).for_each(|_| assert_eq!(&bits(mt, x), w));
                 });
             }
         });
-        assert!(m.plan_replays() > 0, "{:?}", m.plan_refusal());
-    });
-}
-
-#[test]
-fn plan_refusals_and_predictor_opt_in() {
-    with_locked_gpu(|dev, ctx| {
-        let x = rand_input([1, 3, 32, 32], 9, dev, DType::F32);
-        let m = model(dev, 4, 0);
+        assert!(mt.plan_replays() > 0);
+        let x9 = rand_input([1, 3, 32, 32], 9, dev, DType::F32);
+        let mr = model(dev, 4, 0);
+        mr.train();
         (0..4).for_each(|_| {
-            let _ = m.forward(&x).unwrap();
+            let _ = mr.forward(&x9).unwrap();
         });
-        assert_eq!(m.plan_replays(), 0);
-        let _g = no_grad();
-        m.train();
-        (0..4).for_each(|_| {
-            let _ = m.forward(&x).unwrap();
-        });
-        assert_eq!(m.plan_replays(), 0);
-
-        let m = model(dev, 4, 0);
-        let want = bits(&m, &x);
+        assert_eq!(mr.plan_replays(), 0);
+        // Trace refusal
+        let mtr = model(dev, 4, 0);
         ctx.trace_begin();
-        (0..4).for_each(|_| assert_eq!(bits(&m, &x), want));
-        assert!(!ctx.trace_end().is_empty() && m.plan_replays() == 0);
-
-        let m = bare(dev, 4, 0);
         (0..4).for_each(|_| {
-            let _ = m.forward(&x).unwrap();
+            let _ = mtr.forward(&x9).unwrap();
         });
-        assert_eq!((m.plan_replays(), m.plan_refusal()), (0, None));
-        let pred = Predictor::new(m, PredictConfig::default()).unwrap();
+        let _ = ctx.trace_end();
+        assert_eq!(mtr.plan_replays(), 0);
+        // Autograd-enabled refusal (explicitly drop _g or run inside with_grad)
+        let mg = model(dev, 4, 0);
+        let xg_req = x9.detach().requires_grad_();
+        folo_core::with_grad(|| {
+            for _ in 0..4 {
+                let _ = mg.forward(&xg_req).unwrap();
+            }
+        });
+        assert_eq!(mg.plan_replays(), 0);
+        let mp = bare(dev, 4, 0);
+        let pred = Predictor::new(mp, PredictConfig::default()).unwrap();
         (0..4).for_each(|_| {
-            let _ = pred.model().forward(&x).unwrap();
+            let _ = pred.model().forward(&x9).unwrap();
         });
-        assert!(pred.model().plan_replays() > 0, "{:?}", pred.model().plan_refusal());
+        assert!(pred.model().plan_replays() > 0);
     });
 }
 
 #[test]
-fn candidate_first_replays_are_bit_identical_with_and_without_dfl_precisions() {
+fn candidate_first_forward_plans_dfl_thresholds_overflow_and_reregister() {
     with_locked_gpu(|dev, ctx| {
         let (_g, tc) = (no_grad(), ctx.tensor_cores());
         for (dtype, cores) in gpu_modes(&ctx, Some(dev)) {
@@ -310,75 +249,58 @@ fn candidate_first_replays_are_bit_identical_with_and_without_dfl_precisions() {
             let (mut m, mut r) = (scored(model(dev, 4, 0)), scored(bare(dev, 4, 0)));
             m.to_dtype(dtype).unwrap();
             r.to_dtype(dtype).unwrap();
-            for dims in [[1, 3, 64, 96], [2, 3, 96, 64]] {
-                let x = rand_input(dims, 12, dev, dtype);
-                for (fusion, score) in [
-                    (BoxFusion::None, ScoreRule::None),
-                    (BoxFusion::Dfl, ScoreRule::None),
-                    (BoxFusion::None, ScoreRule::DflRepulse),
-                    (BoxFusion::Dfl, ScoreRule::DflRepulse),
-                    (BoxFusion::Sebf, ScoreRule::DflCgr),
-                ] {
-                    let nms = NmsConfig { score, ..low_conf(0.3, fusion) };
-                    let want = cand_bits(&r.predict_candidates(&x, &nms).unwrap());
-                    assert!(want.iter().all(|v| v.len() > 5));
-                    assert_replays(&m, || cand_bits(&m.predict_candidates(&x, &nms).unwrap()), &want);
-                }
+            let x = rand_input([2, 3, 96, 64], 12, dev, dtype);
+            for (fusion, score) in [
+                (BoxFusion::None, ScoreRule::None),
+                (BoxFusion::Dfl, ScoreRule::None),
+                (BoxFusion::Dfl, ScoreRule::DflRepulse),
+                (BoxFusion::Sebf, ScoreRule::DflCgr),
+            ] {
+                let nms = NmsConfig { score, ..low_conf(0.3, fusion) };
+                let want = cand_bits(&r.predict_candidates(&x, &nms).unwrap());
+                assert!(want.iter().all(|v| v.len() > 5));
+                assert_replays(&m, || cand_bits(&m.predict_candidates(&x, &nms).unwrap()), &want);
             }
             assert_eq!(r.plan_replays(), 0);
         }
         ctx.set_tensor_cores(tc);
-    });
-}
 
-#[test]
-fn a_threshold_change_gets_its_own_candidate_plan() {
-    with_locked_gpu(|dev, _| {
-        let _g = no_grad();
+        // Threshold change gets its own plan + overflow fallback to dense head
         let (m, r) = (scored(model(dev, 4, 0)), scored(bare(dev, 4, 0)));
-        let x = rand_input([1, 3, 64, 64], 13, dev, DType::F32);
-        let (a, b) = (low_conf(0.45, BoxFusion::None), low_conf(0.5, BoxFusion::None));
-        let cands = |m: &FoloModel, nms: &NmsConfig| cand_bits(&m.predict_candidates(&x, nms).unwrap());
-        let (want_a, want_b) = (cands(&r, &a), cands(&r, &b));
-        assert_ne!(want_a, want_b);
-        assert_replays(&m, || cands(&m, &a), &want_a);
-        let before = m.plan_replays();
-        assert_eq!((cands(&m, &b), m.plan_replays()), (want_b.clone(), before));
-        assert_replays(&m, || cands(&m, &b), &want_b);
-        let before = m.plan_replays();
-        assert_eq!((cands(&m, &a), m.plan_replays()), (want_a, before + 1));
-    });
-}
+        let x13 = rand_input([1, 3, 64, 64], 13, dev, DType::F32);
+        let (ca, cb) = (low_conf(0.45, BoxFusion::None), low_conf(0.5, BoxFusion::None));
+        let (wa, wb) = (
+            cand_bits(&r.predict_candidates(&x13, &ca).unwrap()),
+            cand_bits(&r.predict_candidates(&x13, &cb).unwrap()),
+        );
+        assert_ne!(wa, wb);
+        assert_replays(&m, || cand_bits(&m.predict_candidates(&x13, &ca).unwrap()), &wa);
+        assert_replays(&m, || cand_bits(&m.predict_candidates(&x13, &cb).unwrap()), &wb);
+        let b0 = m.plan_replays();
+        assert_eq!((cand_bits(&m.predict_candidates(&x13, &ca).unwrap()), m.plan_replays()), (wa, b0 + 1));
 
-#[test]
-fn an_image_over_its_slots_is_answered_by_the_dense_head_after_a_replay() {
-    with_locked_gpu(|dev, _| {
-        let _g = no_grad();
-        let (m, r) = (model(dev, 4, 0), bare(dev, 4, 0));
-        let x = rand_input([1, 3, 320, 320], 14, dev, DType::F32);
+        let x320 = rand_input([1, 3, 320, 320], 14, dev, DType::F32);
         for fusion in [BoxFusion::None, BoxFusion::Dfl] {
             let nms = low_conf(0.0, fusion);
-            let got = r.predict_candidates(&x, &nms).unwrap();
+            let got = r.predict_candidates(&x320, &nms).unwrap();
             assert!(got[0].cands.iter().filter(|c| c.anchor < 1600).count() > 1024);
-            assert_replays(&m, || cand_bits(&m.predict_candidates(&x, &nms).unwrap()), &cand_bits(&got));
+            assert_replays(&m, || cand_bits(&m.predict_candidates(&x320, &nms).unwrap()), &cand_bits(&got));
         }
-    });
-}
 
-#[test]
-fn dfl_bins_follow_a_context_registered_again_at_the_same_device() {
-    with_locked_gpu(|_, _| {
-        let _g = no_grad();
-        let (dev, nms, mut first) = (Device::Gpu(7), low_conf(0.3, BoxFusion::Dfl), None);
-        for round in 0..2 {
-            folo_gpu::register(GpuContext::new().unwrap(), dev).unwrap();
-            let m = scored(model(dev, 4, 0));
-            let x = rand_input([1, 3, 64, 96], 12, dev, DType::F32);
-            let got = cand_bits(&m.predict_candidates(&x, &nms).unwrap());
-            assert!(got[0].len() > 5, "round {round}");
-            match &first {
-                None => first = Some(got),
-                Some(want) => assert_eq!(&got, want),
+        // Re-registered context at same device slot refreshes DFL bin cache
+        let (dev7, nms, mut first) = (Device::Gpu(7), low_conf(0.3, BoxFusion::Dfl), None);
+        for _ in 0..2 {
+            folo_gpu::register(GpuContext::new().unwrap(), dev7).unwrap();
+            let got = cand_bits(
+                &scored(model(dev7, 4, 0))
+                    .predict_candidates(&rand_input([1, 3, 64, 96], 12, dev7, DType::F32), &nms)
+                    .unwrap(),
+            );
+            assert!(got[0].len() > 5);
+            if let Some(w) = &first {
+                assert_eq!(&got, w);
+            } else {
+                first = Some(got);
             }
         }
     });

@@ -199,18 +199,19 @@ impl TeacherBatch {
         matches!(self, Self::Targets { .. })
     }
 
-    pub(super) fn loss(
+    fn eval_loss(
         &self,
-        bx: &Tensor,
-        cx: &Tensor,
+        (bx, cx): (&Tensor, &Tensor),
         anchors: &crate::decode::Anchors,
         tss: f32,
         cfg: &DistillConfig,
         asg: Option<&DistillAssignment>,
+        cross: bool,
     ) -> Result<DistillLoss> {
+        let want_verify = cfg.gt_verify && (!cross || cfg.cross_kd_gain > 0.0);
         let eval_host =
             |t: &DistillTargets, tb: Option<&Tensor>, r: usize, h: Option<&crate::loss::BatchAssignment>| {
-                let vw = if cfg.gt_verify {
+                let vw = if want_verify {
                     let (Some(tb), Some(a)) = (tb, h) else {
                         return Err(Error::Config(
                             "distill.gt_verify requires the supervised assignment and teacher box outputs"
@@ -221,11 +222,22 @@ impl TeacherBatch {
                 } else {
                     None
                 };
-                Ok(distill_loss_with_context(bx, cx, t, tss, cfg, h, vw.as_ref())?)
+                Ok(if cross {
+                    cross_kd_loss_with_context(bx, cx, t, tss, cfg, h, vw.as_ref())?
+                } else {
+                    distill_loss_with_context(bx, cx, t, tss, cfg, h, vw.as_ref())?
+                })
             };
+        let eval_fused = |tb: &Tensor, tc: &Tensor, da: Option<&folo_gpu::detect::Assignment>| {
+            Ok(if cross {
+                cross_kd_loss_fused_with_context(bx, cx, tb, tc, tss, cfg, da)?
+            } else {
+                distill_loss_fused_with_context(bx, cx, tb, tc, tss, cfg, da)?
+            })
+        };
         match (self, asg) {
             (Self::Raw { box_raw: tb, cls_raw: tc, .. }, Some(DistillAssignment::Device(da))) => {
-                Ok(distill_loss_fused_with_context(bx, cx, tb, tc, tss, cfg, Some(da))?)
+                eval_fused(tb, tc, Some(da))
             }
             (Self::Raw { box_raw: tb, cls_raw: tc, reg_max }, Some(DistillAssignment::Host(h))) => {
                 let targets = {
@@ -235,10 +247,10 @@ impl TeacherBatch {
                 eval_host(&targets, Some(tb), *reg_max, Some(h))
             }
             (Self::Raw { box_raw: tb, cls_raw: tc, .. }, None) => {
-                if cfg.gt_verify {
+                if want_verify {
                     return Err(Error::Config("distill.gt_verify requires the supervised assignment".into()));
                 }
-                Ok(distill_loss_fused_with_context(bx, cx, tb, tc, tss, cfg, None)?)
+                eval_fused(tb, tc, None)
             }
             (Self::Targets { targets, raw_box, reg_max }, host) => match host {
                 Some(DistillAssignment::Device(_)) => Err(Error::Config(
@@ -248,6 +260,18 @@ impl TeacherBatch {
                 None => eval_host(targets, raw_box.as_ref(), *reg_max, None),
             },
         }
+    }
+
+    pub(super) fn loss(
+        &self,
+        bx: &Tensor,
+        cx: &Tensor,
+        anchors: &crate::decode::Anchors,
+        tss: f32,
+        cfg: &DistillConfig,
+        asg: Option<&DistillAssignment>,
+    ) -> Result<DistillLoss> {
+        self.eval_loss((bx, cx), anchors, tss, cfg, asg, false)
     }
 
     /// Compute the zero-adapter CrossKD loss for `cross_out` (produced by [`Teacher::cross_forward`])
@@ -260,47 +284,7 @@ impl TeacherBatch {
         cfg: &DistillConfig,
         asg: Option<&DistillAssignment>,
     ) -> Result<DistillLoss> {
-        let (bx, cx) = (&cross_out.box_raw, &cross_out.cls_raw);
-        let eval_host =
-            |t: &DistillTargets, tb: Option<&Tensor>, r: usize, h: Option<&crate::loss::BatchAssignment>| {
-                let vw = if cfg.gt_verify && cfg.cross_kd_gain > 0.0 {
-                    let (Some(tb), Some(a)) = (tb, h) else {
-                        return Err(Error::Config(
-                            "distill.gt_verify requires the supervised assignment and teacher box outputs"
-                                .into(),
-                        ));
-                    };
-                    Some(gt_verify_weights_cpu(bx, tb, anchors, a, r)?)
-                } else {
-                    None
-                };
-                Ok(cross_kd_loss_with_context(bx, cx, t, tss, cfg, h, vw.as_ref())?)
-            };
-        match (self, asg) {
-            (Self::Raw { box_raw: tb, cls_raw: tc, .. }, Some(DistillAssignment::Device(da))) => {
-                Ok(cross_kd_loss_fused_with_context(bx, cx, tb, tc, tss, cfg, Some(da))?)
-            }
-            (Self::Raw { box_raw: tb, cls_raw: tc, reg_max }, Some(DistillAssignment::Host(h))) => {
-                let targets = {
-                    let _g = no_grad();
-                    DistillTargets::new(&TeacherView::new(tb, tc, *reg_max, cfg.temperature)?)?
-                };
-                eval_host(&targets, Some(tb), *reg_max, Some(h))
-            }
-            (Self::Raw { box_raw: tb, cls_raw: tc, .. }, None) => {
-                if cfg.gt_verify && cfg.cross_kd_gain > 0.0 {
-                    return Err(Error::Config("distill.gt_verify requires the supervised assignment".into()));
-                }
-                Ok(cross_kd_loss_fused_with_context(bx, cx, tb, tc, tss, cfg, None)?)
-            }
-            (Self::Targets { targets, raw_box, reg_max }, host) => match host {
-                Some(DistillAssignment::Device(_)) => Err(Error::Config(
-                    "internal: device assignment paired with host distillation targets".into(),
-                )),
-                Some(DistillAssignment::Host(h)) => eval_host(targets, raw_box.as_ref(), *reg_max, Some(h)),
-                None => eval_host(targets, raw_box.as_ref(), *reg_max, None),
-            },
-        }
+        self.eval_loss((&cross_out.box_raw, &cross_out.cls_raw), anchors, tss, cfg, asg, true)
     }
 }
 

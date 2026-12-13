@@ -296,7 +296,10 @@ fn vfl_qfl_and_focal_specializations_parity_grad_and_edge_cases() {
     let base_asg = assign_batch(&bx, &cx, &anchors, &targets, &LossConfig::default()).unwrap();
     assert!(base_asg.num_fg() > 0);
     for cfg in [
+        lc(|c| c.mal_gamma = 1.0),
+        lc(|c| c.mal_gamma = 2.0),
         lc(|c| (c.cls_loss, c.vfl_alpha, c.vfl_gamma) = (ClsLossKind::Vfl, 0.75, 2.0)),
+        lc(|c| (c.cls_loss, c.vfl_gamma) = (ClsLossKind::Vfl, 1.0)),
         lc(|c| (c.cls_loss, c.vfl_alpha, c.vfl_gamma) = (ClsLossKind::Vfl, 0.5, 0.0)),
         lc(|c| (c.cls_loss, c.qfl_beta) = (ClsLossKind::Qfl, 2.0)),
         lc(|c| (c.cls_loss, c.qfl_beta) = (ClsLossKind::Qfl, 1.5)),
@@ -304,40 +307,6 @@ fn vfl_qfl_and_focal_specializations_parity_grad_and_edge_cases() {
         lc(|c| (c.cls_loss, c.qfl_beta) = (ClsLossKind::Qfl, 0.0)),
     ] {
         assert_fused_eq_comp_cls(&bx, &cx, &anchors, &base_asg, &cfg);
-    }
-
-    // Focal gamma == 1.0 and 2.0 specializations must match composite within strict 1e-4 absolute tolerance.
-    let mut frng = folo_core::rng::Rng::seed(123);
-    let (fbx, fcx) = (
-        Tensor::rand_uniform([2, 64, a], -1.5, 1.5, &mut frng),
-        Tensor::rand_uniform([2, 3, a], -4.0, 4.0, &mut frng),
-    );
-    let ftgt = vec![
-        ImageTargets { boxes: vec![Xyxy::new(4.0, 4.0, 32.0, 36.0)], labels: vec![1] },
-        ImageTargets { boxes: vec![Xyxy::new(16.0, 12.0, 52.0, 48.0)], labels: vec![2] },
-    ];
-    for cfg in [
-        lc(|c| c.mal_gamma = 1.0),
-        lc(|c| c.mal_gamma = 2.0),
-        lc(|c| (c.cls_loss, c.vfl_gamma) = (ClsLossKind::Vfl, 1.0)),
-        lc(|c| (c.cls_loss, c.vfl_gamma) = (ClsLossKind::Vfl, 2.0)),
-        lc(|c| (c.cls_loss, c.qfl_beta) = (ClsLossKind::Qfl, 1.0)),
-        lc(|c| (c.cls_loss, c.qfl_beta) = (ClsLossKind::Qfl, 2.0)),
-    ] {
-        let asg = assign_batch(&fbx, &fcx, &anchors, &ftgt, &cfg).unwrap();
-        let (bx1, cx1) = (fbx.detach().requires_grad_(), fcx.detach().requires_grad_());
-        let (bx2, cx2) = (fbx.detach().requires_grad_(), fcx.detach().requires_grad_());
-        let (f, c) = (
-            loss_impl(&bx1, &cx1, &anchors, &asg, &cfg, true).unwrap(),
-            loss_impl(&bx2, &cx2, &anchors, &asg, &cfg, false).unwrap(),
-        );
-        assert!((f.items.cls - c.items.cls).abs() < 1e-4, "{cfg:?}: {} vs {}", f.items.cls, c.items.cls);
-        let max_diff = grad_vec(&f.total, &cx1)
-            .iter()
-            .zip(&grad_vec(&c.total, &cx2))
-            .map(|(x, y)| (x - y).abs())
-            .fold(0.0f32, f32::max);
-        assert!(max_diff < 1e-4, "{cfg:?}: max cls grad diff {max_diff}");
     }
 
     let sa_anc = make_anchors(32, 32, &[16, 32], 0.5);
