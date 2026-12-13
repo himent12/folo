@@ -349,7 +349,17 @@ impl FoloApp {
             "rl-learning",
             vec![Series::new(label, t.chart_series[0], Arc::new(points)).width(1.75)],
         );
+        // A finished report must show its final point immediately, even when the
+        // preceding poll was still animating a shorter series.
+        chart.ease_key = crate::charts::ease_key(&run.id) ^ u64::from(run.phase.is_terminal());
+        if run.phase.is_terminal()
+            && let Some(&(x, y)) = chart.series[0].points.last()
+        {
+            chart.dots.push((x, y, t.chart_series[0]));
+        }
         chart.x_int = true;
+        chart.x_fmt = |x| format!("{x:.0}");
+        chart.value_fmt = Some(|y| format!("{y:.4}"));
         chart.x_name = if world { "Update" } else { "Iteration" };
         chart.height = 156.;
         chart.y_ticks = 4;
