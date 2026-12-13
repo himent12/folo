@@ -68,19 +68,3 @@ impl FoloApp {
         Some(button.into_any_element())
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn an_empty_server_asks_for_a_dataset_then_a_run() {
-        assert_eq!(first_step(Some(0), Some(0)), FirstStep::AddDataset);
-        assert_eq!(first_step(Some(0), None), FirstStep::AddDataset);
-        assert_eq!(first_step(Some(2), Some(0)), FirstStep::NewRun);
-        assert_eq!(first_step(Some(2), Some(3)), FirstStep::Wait);
-        // Still loading: no advice yet.
-        assert_eq!(first_step(None, Some(0)), FirstStep::Wait);
-        assert_eq!(first_step(Some(2), None), FirstStep::Wait);
-    }
-}

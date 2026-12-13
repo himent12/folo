@@ -38,7 +38,7 @@ impl FoloApp {
         let now = self.store.api.now();
         let name_w = (self.content_width(w) - (220. + 84. + 116.) - 3. * 16. - 42.).clamp(120., 640.);
         let new_btn = self.bench.new_loop.is_none().then(|| {
-            self.bui(t, w, cx).btn("bench-loop-new", "New loop", Some("icons/repeat.svg"), |this, w, cx| {
+            self.bui(t, w, cx).sec("bench-loop-new", "New loop", Some("icons/repeat.svg"), |this, w, cx| {
                 this.open_new_loop(cx);
                 this.focus_key("bench-loop-teacher", w, cx);
             })
@@ -66,6 +66,7 @@ impl FoloApp {
             Load::Failed(e) => {
                 let bid = b.id.clone();
                 let err = self.bui(t, w, cx).retry_empty(
+                    &t,
                     "bench-loops-retry",
                     "Loops didn't load",
                     &e.message,

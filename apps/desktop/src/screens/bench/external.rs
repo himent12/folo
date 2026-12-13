@@ -56,8 +56,9 @@ impl FoloApp {
 
         let busy = reading || submitting;
         let mut u = self.bui(t, w, cx);
-        let path_field = u.text_field(file_path, 220., check_err.is_some(), false).flex_1().min_w(px(220.));
-        let name_field = u.text_field(name_ent, 240., check_ok.is_some() && name_val.is_empty(), false);
+        let path_field =
+            u.text_field(&t, file_path, 220., check_err.is_some(), false).flex_1().min_w(px(220.));
+        let name_field = u.text_field(&t, name_ent, 240., check_ok.is_some() && name_val.is_empty(), false);
         let pick_btn = u.opt(
             "bench-ext-pick",
             if !busy && file_name.is_some() { "Choose another…" } else { "Choose file…" },

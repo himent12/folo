@@ -98,7 +98,7 @@ impl FoloApp {
         );
         let retry_btn = failed.then(|| {
             let (bid, iid) = (b.id.clone(), im.image.id.clone());
-            u.btn("eimg-detail-retry", "Retry", Some("icons/refresh-cw.svg"), move |this, _, cx| {
+            u.sec("eimg-detail-retry", "Retry", Some("icons/refresh-cw.svg"), move |this, _, cx| {
                 this.retry_bench_image(&bid, &iid, None, cx)
             })
         });

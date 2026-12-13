@@ -231,130 +231,68 @@ fn copy_cmd(t: &Theme, label: &'static str) -> Div {
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn the_broken_labels_tip_counts_labels_as_the_health_finding_does() {
-        let tip = super::broken_tip();
-        assert!(tip.starts_with(super::super::health::BROKEN_LABELS_DETAIL), "{tip}");
-        assert!(tip.contains("File checks count issues across all images and labels."), "{tip}");
-        assert!(tip.ends_with("Click to copy the check command."), "{tip}");
-        assert!(!tip.contains("label files") && !tip.contains("images are skipped"), "{tip}");
-    }
+    use crate::app::test_helpers::{AppHarness, quads_in, sprites_in};
+    use crate::app::{DsTab, Route};
+    use crate::store::Load;
+    use folo_ui::px;
 
     #[test]
-    fn the_check_command_quotes_its_path_as_the_cli_does() {
-        let cmd = |p: &str| super::check_command(p).0;
-        assert_eq!(cmd("D:/data/shapes"), "folo dataset check D:/data/shapes");
-        assert_eq!(cmd("D:/my data/shapes"), "folo dataset check \"D:/my data/shapes\"");
-        assert_eq!(
-            super::check_command("D:/my data").1,
-            "Run `folo dataset check \"D:/my data\"` in a terminal to list the broken labels."
+    fn broken_tip_check_command_and_long_class_clip_in_strip() {
+        let tip = super::broken_tip();
+        assert!(
+            tip.starts_with(super::super::health::BROKEN_LABELS_DETAIL)
+                && tip.ends_with("Click to copy the check command.")
         );
+        assert_eq!(super::check_command("D:/my data/shapes").0, "folo dataset check \"D:/my data/shapes\"");
         for odd in ["D:/O\"Brien/$set", r"/data/set\blue"] {
             let (cmd, how) = super::check_command(odd);
-            assert_eq!(cmd, "folo dataset check <dataset>");
-            assert_eq!(
-                how,
-                format!("Replace <dataset> with this path, quoted for your shell, then run it: {odd}")
-            );
+            assert!(cmd == "folo dataset check <dataset>" && how.ends_with(odd));
         }
-    }
-
-    #[test]
-    fn long_class_name_clips_inside_classes_tile() {
-        use crate::app::test_helpers::AppHarness;
-        use crate::app::{DsTab, Route};
-        use crate::store::Load;
-        use folo_ui::px;
 
         let mut h = AppHarness::open_at(960., 720.);
         h.settle();
-        let long_name = "circle-shaped-object-with-an-intentionally-long-class-name-for-testing";
         h.drive_settle(|this, w, cx| {
-            let mut ds = this.store.datasets.ready().unwrap()[0].clone();
-            ds.classes = vec![long_name.into(), "square".into()];
+            let mut ds = this.ds_list()[0].clone();
+            ds.classes = vec![
+                "circle-shaped-object-with-an-intentionally-long-class-name-for-testing".into(),
+                "square".into(),
+            ];
             if let Some(stats) = ds.stats.as_mut() {
                 stats.empty_images = 2;
             }
             let id = ds.id.clone();
-            if let Load::Ready(list) = &mut this.store.datasets {
-                list[0] = ds.clone();
-            }
+            this.ds_list_mut()[0] = ds.clone();
             this.store.dataset.insert(id.clone(), Load::Ready(ds));
-            this.ds_tab = DsTab::Statistics;
-            this.kb = true;
-            this.focus_key("ds-empty-tile", w, cx);
+            (this.ds_tab, this.kb) = (DsTab::Statistics, true);
             this.navigate(Route::Dataset(id), w, cx);
         });
-        h.drive_frame(|this, w, cx| {
-            this.kb = true;
-            this.focus_key("ds-empty-tile", w, cx);
-            cx.notify();
-        });
-        let scene = h.app.scene(h.window.into());
+        h.focus("ds-empty-tile");
         let s1 = px(1.).scale(1.);
-        let mut dividers: Vec<_> = scene
-            .primitives
-            .iter()
-            .filter_map(|p| match p {
-                folo_ui::Primitive::Quad(q)
-                    if q.bounds.size.width == s1
-                        && q.bounds.size.height >= px(60.).scale(1.)
-                        && (px(100.).scale(1.)..=px(350.).scale(1.)).contains(&q.bounds.origin.y) =>
-                {
-                    Some(q)
-                }
-                _ => None,
-            })
-            .collect();
-        dividers.sort_by(|a, b| a.bounds.origin.x.partial_cmp(&b.bounds.origin.x).unwrap());
-        assert_eq!(dividers.len(), 4, "expected 4 KPI strip dividers, got {}", dividers.len());
-        let (classes_left, classes_right) = (dividers[1].bounds.origin.x, dividers[2].bounds.origin.x);
-        let (strip_top, strip_bottom) = (dividers[1].bounds.origin.y, dividers[1].bounds.bottom());
-
-        let classes_glyphs: Vec<_> = scene
-            .primitives
-            .iter()
-            .filter_map(|p| match p {
-                folo_ui::Primitive::MonoSprite(s)
-                    if (strip_top..=strip_bottom).contains(&s.bounds.origin.y)
-                        && (classes_left..classes_right).contains(&s.bounds.origin.x) =>
-                {
-                    Some(s)
-                }
-                _ => None,
-            })
-            .collect();
-        assert!(!classes_glyphs.is_empty(), "Classes tile rendered text glyphs");
-        assert!(
-            classes_glyphs.len() < 45,
-            "Classes tile should ellipsize long class name rather than painting all 70+ glyphs (got {})",
-            classes_glyphs.len()
+        let mut divs = quads_in(h.scene(), |q| {
+            q.bounds.size.width == s1
+                && q.bounds.size.height >= px(60.).scale(1.)
+                && (px(100.).scale(1.)..=px(350.).scale(1.)).contains(&q.bounds.origin.y)
+        });
+        divs.sort_by(|a, b| a.bounds.origin.x.partial_cmp(&b.bounds.origin.x).unwrap());
+        assert_eq!(divs.len(), 4);
+        let ((c_left, c_right), (top, bot)) = (
+            (divs[1].bounds.origin.x, divs[2].bounds.origin.x),
+            (divs[1].bounds.origin.y, divs[1].bounds.bottom()),
         );
+        let glyphs = sprites_in(h.scene(), |s| {
+            (top..=bot).contains(&s.bounds.origin.y) && (c_left..c_right).contains(&s.bounds.origin.x)
+        });
         assert!(
-            classes_glyphs.iter().all(|s| s.clip.right() <= classes_right + s1),
-            "Classes tile glyph clip spills past right divider {classes_right:?}"
+            !glyphs.is_empty() && glyphs.len() < 45 && glyphs.iter().all(|s| s.clip.right() <= c_right + s1)
         );
-
-        let focus_color = crate::theme::Theme::new(crate::theme::Mode::Dark).focus;
-        let ring_quads: Vec<_> = scene
-            .primitives
-            .iter()
-            .filter_map(|p| match p {
-                folo_ui::Primitive::Quad(q)
-                    if q.border_color == focus_color
-                        && q.bounds.origin.y < strip_top
-                        && q.bounds.bottom() > strip_bottom =>
-                {
-                    Some(q.clip)
-                }
-                _ => None,
-            })
-            .collect();
-        assert_eq!(ring_quads.len(), 4, "ds-empty-tile focus ring should emit all 4 edge bands");
+        let focus = crate::theme::Theme::new(crate::theme::Mode::Dark).focus;
+        let rings = quads_in(h.scene(), |q| {
+            q.border_color == focus && q.bounds.origin.y < top && q.bounds.bottom() > bot
+        });
         assert!(
-            ring_quads.iter().any(|c| c.origin.y < strip_top && c.size.height > px(0.).scale(1.))
-                && ring_quads.iter().any(|c| c.bottom() > strip_bottom && c.size.height > px(0.).scale(1.)),
-            "ds-empty-tile focus ring top and bottom edges must paint unclipped outside the tile: {ring_quads:?}"
+            rings.len() == 4
+                && rings.iter().any(|q| q.clip.origin.y < top && q.clip.size.height > px(0.).scale(1.))
+                && rings.iter().any(|q| q.clip.bottom() > bot && q.clip.size.height > px(0.).scale(1.))
         );
     }
 }

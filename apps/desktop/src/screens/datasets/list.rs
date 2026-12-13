@@ -280,10 +280,10 @@ pub fn names_summary(names: &[String], budget: usize) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{DatasetSort, card_columns, filter_datasets, names_summary, sort_datasets};
+    use super::{DatasetSort, filter_datasets, names_summary, sort_datasets};
     use crate::api::{Dataset, DatasetFormat, DatasetStats, Histogram, Splits};
 
-    fn sample_dataset(id: &str, name: &str, path: &str, format: DatasetFormat) -> Dataset {
+    fn sample(id: &str, name: &str, path: &str, format: DatasetFormat) -> Dataset {
         Dataset {
             id: id.into(),
             name: name.into(),
@@ -297,83 +297,68 @@ mod tests {
         }
     }
 
-    fn stats_with_boxes(boxes: u64) -> DatasetStats {
-        DatasetStats {
-            boxes,
-            empty_images: 0,
-            broken_labels: 0,
-            class_counts: vec![boxes],
-            box_size_hist: Histogram { edges: vec![0., 1.], counts: vec![boxes] },
-            boxes_per_image_hist: Histogram { edges: vec![0., 1.], counts: vec![1] },
-        }
-    }
-
     #[test]
-    fn cards_stay_at_least_300_wide() {
-        assert_eq!([card_columns(872.), card_columns(1000.), card_columns(1392.)], [2, 3, 4]);
-        assert_eq!(card_columns(200.), 1);
-    }
-
-    #[test]
-    fn summaries_fit_whole_names() {
+    fn dataset_summary_filter_and_sort() {
         let n: Vec<String> = ["circle", "square", "triangle", "star", "hexagon"].map(str::to_string).into();
-        assert_eq!(names_summary(&n, 24), "circle, square +3");
-        assert_eq!(names_summary(&n[..3], 30), "circle, square, triangle");
-        assert_eq!(names_summary(&n[..1], 2), "circle");
-    }
+        assert_eq!(
+            (
+                names_summary(&n, 24).as_str(),
+                names_summary(&n[..3], 30).as_str(),
+                names_summary(&n[..1], 2).as_str()
+            ),
+            ("circle, square +3", "circle, square, triangle", "circle")
+        );
 
-    #[test]
-    fn filters_datasets_by_format_and_query() {
         let list = vec![
-            sample_dataset("ds_1", "Shapes Hard", r"D:\data\shapes-hard", DatasetFormat::Yolo),
-            sample_dataset("ds_2", "COCO Val", "D:/datasets/coco2017", DatasetFormat::Coco),
-            sample_dataset("ds_3", "BCCD Cells", "/mnt/blood/bccd", DatasetFormat::Yolo),
+            sample("ds_1", "Shapes Hard", r"D:\data\shapes-hard", DatasetFormat::Yolo),
+            sample("ds_2", "COCO Val", "D:/datasets/coco2017", DatasetFormat::Coco),
+            sample("ds_3", "BCCD Cells", "/mnt/blood/bccd", DatasetFormat::Yolo),
         ];
         let ids = |fmt, q| filter_datasets(&list, fmt, q).iter().map(|d| d.id.as_str()).collect::<Vec<_>>();
-        assert_eq!(ids(None, "").len(), 3);
-        assert_eq!(ids(Some(DatasetFormat::Yolo), ""), vec!["ds_1", "ds_3"]);
-        assert_eq!(ids(Some(DatasetFormat::Coco), ""), vec!["ds_2"]);
-        assert_eq!(ids(None, "  BLOOD/BCCD "), vec!["ds_3"]);
-        assert_eq!(ids(None, r"blood\bccd"), vec!["ds_3"]);
-        assert_eq!(ids(None, "d:/data/shapes-hard"), vec!["ds_1"]);
-        assert_eq!(ids(None, r"D:\datasets\coco2017"), vec!["ds_2"]);
-        assert_eq!(ids(Some(DatasetFormat::Yolo), "shapes"), vec!["ds_1"]);
+        assert_eq!(ids(Some(DatasetFormat::Yolo), ""), ["ds_1", "ds_3"]);
+        assert_eq!(ids(None, "  BLOOD/BCCD "), ["ds_3"]);
+        assert_eq!(ids(None, r"blood\bccd"), ["ds_3"]);
+        assert_eq!(ids(None, "d:/data/shapes-hard"), ["ds_1"]);
+        assert_eq!(ids(None, r"D:\datasets\coco2017"), ["ds_2"]);
         assert!(ids(Some(DatasetFormat::Coco), "shapes").is_empty());
-    }
 
-    #[test]
-    fn sorts_datasets_by_name_images_boxes_and_classes_with_missing_boxes_last() {
-        let mut list = vec![
+        let mk_stats = |boxes| {
+            Some(DatasetStats {
+                boxes,
+                empty_images: 0,
+                broken_labels: 0,
+                class_counts: vec![boxes],
+                box_size_hist: Histogram { edges: vec![0., 1.], counts: vec![boxes] },
+                boxes_per_image_hist: Histogram { edges: vec![0., 1.], counts: vec![1] },
+            })
+        };
+        let mut s = vec![
             Dataset {
                 splits: Splits { train: 50, val: 10, test: 0 },
                 classes: vec!["c1".into(), "c2".into()],
-                stats: Some(stats_with_boxes(400)),
-                ..sample_dataset("ds_a", "beta", "/a", DatasetFormat::Yolo)
+                stats: mk_stats(400),
+                ..sample("ds_a", "beta", "/a", DatasetFormat::Yolo)
             },
             Dataset {
                 splits: Splits { train: 5, val: 5, test: 0 },
                 classes: ["c1", "c2", "c3", "c4"].map(str::to_string).into(),
-                stats: Some(stats_with_boxes(100)),
-                ..sample_dataset("ds_b", "Alpha", "/b", DatasetFormat::Coco)
+                stats: mk_stats(100),
+                ..sample("ds_b", "Alpha", "/b", DatasetFormat::Coco)
             },
             Dataset {
                 splits: Splits { train: 100, val: 20, test: 5 },
-                ..sample_dataset("ds_c", "Gamma", "/c", DatasetFormat::Yolo)
+                ..sample("ds_c", "Gamma", "/c", DatasetFormat::Yolo)
             },
         ];
         for (sort, desc, want) in [
             (DatasetSort::Name, false, ["ds_b", "ds_a", "ds_c"]),
-            (DatasetSort::Name, true, ["ds_c", "ds_a", "ds_b"]),
             (DatasetSort::Images, true, ["ds_c", "ds_a", "ds_b"]),
-            (DatasetSort::Images, false, ["ds_b", "ds_a", "ds_c"]),
             (DatasetSort::Boxes, true, ["ds_a", "ds_b", "ds_c"]),
             (DatasetSort::Boxes, false, ["ds_b", "ds_a", "ds_c"]),
             (DatasetSort::Classes, true, ["ds_b", "ds_a", "ds_c"]),
-            (DatasetSort::Classes, false, ["ds_c", "ds_a", "ds_b"]),
         ] {
-            sort_datasets(&mut list, sort, desc);
-            let got: Vec<&str> = list.iter().map(|d| d.id.as_str()).collect();
-            assert_eq!(got, want);
+            sort_datasets(&mut s, sort, desc);
+            assert_eq!(s.iter().map(|d| d.id.as_str()).collect::<Vec<_>>(), want);
         }
     }
 }

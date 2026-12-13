@@ -17,16 +17,22 @@ use std::rc::Rc;
 
 use folo_ui::prelude::FluentBuilder;
 use folo_ui::{
-    AnyElement, Context, Div, FontWeight, Hsla, InteractiveElement, IntoElement, ParentElement, SharedString,
-    Stateful, StatefulInteractiveElement, Styled, Window, div, px, relative,
+    AnyElement, Context, Div, Hsla, InteractiveElement, IntoElement, ParentElement, SharedString, Stateful,
+    StatefulInteractiveElement, Styled, Window, div, px, relative,
 };
 
 use crate::api::{Model, ScoredBox};
 use crate::app::{FoloApp, act};
 use crate::controls::{Btn, tip};
+use crate::screens::kit;
 use crate::screens::th;
 use crate::theme::{Theme, radius, ty};
 use crate::ui::*;
+
+pub(super) use kit::{
+    ScreenDivExt, ScreenDivExt as PlayDivExt, ell_sm, hover_bg, hstack as row, hwrap as wrap_row,
+    sm_tnum as tnum_sm, vstack as col, xs_tnum as tnum_xs,
+};
 
 #[cfg(test)]
 pub(crate) use batch::batch_action_labels;
@@ -52,51 +58,11 @@ pub use thresholds::{
     map_per_class_to_classes, parse_thresholds_json, round_conf, thresholds_match,
 };
 
-pub(super) trait PlayDivExt: Styled {
-    fn col(self) -> Self {
-        self.flex().flex_col()
-    }
-    fn pad(self, p: f32) -> Self {
-        self.p(px(p))
-    }
-    fn pad_xy(self, x: f32, y: f32) -> Self {
-        self.px(px(x)).py(px(y))
-    }
-    fn rule_b(self, t: &Theme) -> Self {
-        self.border_b_1().border_color(t.line_subtle)
-    }
-    fn rule_t(self, t: &Theme) -> Self {
-        self.border_t_1().border_color(t.line_subtle)
-    }
-    fn grow_min0(self) -> Self {
-        self.flex_1().min_w_0()
-    }
-    fn w_fix(self, w: f32) -> Self {
-        self.w(px(w)).flex_none()
-    }
-    fn med(self) -> Self {
-        self.font_weight(FontWeight::MEDIUM)
-    }
-    fn mono(self) -> Self {
-        self.font_family(crate::theme::MONO)
-    }
-}
-impl<T: Styled> PlayDivExt for T {}
-
-pub(super) fn col(gap: f32) -> Div {
-    div().col().gap(px(gap))
-}
-pub(super) fn row(gap: f32) -> Div {
-    div().flex().items_center().gap(px(gap))
-}
 pub(super) fn between(gap: f32) -> Div {
     row(gap).justify_between()
 }
-pub(super) fn wrap_row(gap: f32) -> Div {
-    row(gap).flex_wrap()
-}
 pub(super) fn surface(bg: Hsla, border: Hsla, r: f32) -> Div {
-    div().rounded(px(r)).bg(bg).border_1().border_color(border)
+    div().surface_box(bg, border, r)
 }
 pub(super) fn section_bar(t: &Theme, py: f32) -> Div {
     div().pad_xy(12., py).rule_b(t)
@@ -111,16 +77,7 @@ pub(super) fn label_med(t: &Theme, s: impl Into<SharedString>) -> Div {
     text(ty::SM, t.text_secondary).med().child(s.into())
 }
 pub(super) fn muted_wrap(t: &Theme, s: impl Into<SharedString>) -> Div {
-    text(ty::SM, t.text_tertiary).whitespace_normal().child(s.into())
-}
-pub(super) fn tnum_sm(ink: Hsla, s: impl Into<SharedString>) -> Div {
-    text(ty::SM, ink).tnum().child(s.into())
-}
-pub(super) fn tnum_xs(ink: Hsla, s: impl Into<SharedString>) -> Div {
-    text(ty::XS, ink).tnum().child(s.into())
-}
-pub(super) fn ell_sm(ink: Hsla, s: impl Into<SharedString>) -> Div {
-    text(ty::SM, ink).min_w_0().ellipsis().child(s.into())
+    kit::sm_wrap(t.text_tertiary, s)
 }
 pub(super) fn right_tnum(ink: Hsla, w: f32, s: impl Into<SharedString>) -> Div {
     tnum_sm(ink, s).w(px(w)).text_right()
@@ -154,9 +111,6 @@ pub(super) fn stage_frame(t: &Theme) -> Stateful<Div> {
         .grow_min0()
         .col()
         .overflow_hidden()
-}
-pub(super) fn hover_bg<E: StatefulInteractiveElement + Styled>(t: &Theme, el: E) -> E {
-    el.rounded(px(radius::SM)).cursor_pointer().hover(|s| s.bg(t.bg_hover)).active(|s| s.bg(t.bg_active))
 }
 pub(super) fn err_panel(
     t: &Theme,
@@ -373,12 +327,7 @@ impl FoloApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let dis = format!("{key}-disabled");
-        if !enabled && self.fh(key, cx).is_focused(window) {
-            window.focus(&self.fh(dis, cx));
-        } else if enabled && self.fh(&dis, cx).is_focused(window) {
-            window.focus(&self.fh(key, cx));
-        }
+        kit::sync_disabled_focus(self, key, !enabled, window, cx);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -568,33 +517,27 @@ impl FoloApp {
 
 #[cfg(test)]
 pub(super) mod test_util {
-    use std::collections::BTreeMap;
-
     use super::{BatchItemResult, BatchItemStatus, PlayBatchItem, PlayBatchSource};
-    use crate::api::{ImageSize, PredictResponse, ScoredBox, Timing};
+    use crate::api::{PredictResponse, ScoredBox, Timing};
+    use crate::app::test_helpers::{mk_batch_res, mk_pred, mk_scored};
     use crate::app::tests::{drive, open};
     use crate::app::{FoloApp, Route};
 
     pub(super) fn sbox(class: u32, name: &str, score: f32) -> ScoredBox {
-        sbox_rect(class, name, score, [10., 10., 50., 50.])
+        mk_scored(class, name, score, 10., 10., 50., 50.)
     }
     pub(super) fn sbox_rect(class: u32, name: &str, score: f32, [x1, y1, x2, y2]: [f32; 4]) -> ScoredBox {
-        ScoredBox { class, name: name.into(), score, x1, y1, x2, y2 }
+        mk_scored(class, name, score, x1, y1, x2, y2)
     }
     pub(super) fn fake_pred(model_id: &str, total_ms: f64, boxes: Vec<ScoredBox>) -> PredictResponse {
-        PredictResponse {
-            model_id: model_id.into(),
-            image: ImageSize { width: 640, height: 480 },
-            boxes,
-            timing: Timing {
-                preprocess_ms: 1.0,
-                inference_ms: (total_ms - 1.5).max(0.1),
-                postprocess_ms: 0.5,
-                total_ms,
-            },
-            device: "cpu".into(),
-            cold: false,
-        }
+        let mut p = mk_pred(model_id, 640, 480, boxes);
+        p.timing = Timing {
+            preprocess_ms: 1.0,
+            inference_ms: (total_ms - 1.5).max(0.1),
+            postprocess_ms: 0.5,
+            total_ms,
+        };
+        p
     }
     pub(super) fn batch_result(
         model_id: &str,
@@ -602,17 +545,7 @@ pub(super) mod test_util {
         floor: f32,
         boxes: Vec<ScoredBox>,
     ) -> BatchItemResult {
-        BatchItemResult {
-            pred: fake_pred(model_id, 5.5, boxes),
-            width: 640,
-            height: 480,
-            model_id: model_id.into(),
-            iou_bits: iou.to_bits(),
-            target: None,
-            floor,
-            per_class_conf: BTreeMap::new(),
-            content_hash: None,
-        }
+        mk_batch_res(model_id, 640, 480, iou, floor, Default::default(), boxes)
     }
     pub(super) fn batch_done(name: &str, boxes: Vec<ScoredBox>) -> PlayBatchItem {
         PlayBatchItem {

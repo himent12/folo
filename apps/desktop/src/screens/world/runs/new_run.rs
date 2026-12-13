@@ -1,8 +1,6 @@
 //! Inline New World Training Run form: rectangular W×H presets & inputs, SOTA memory/BPTT/
 //! self-forcing/terminal-oversample/RAM-cache/flip-augment/VAE controls, and cloud compute picker.
 
-use std::rc::Rc;
-
 use folo_ui::prelude::FluentBuilder;
 use folo_ui::{
     AnyElement, Context, InteractiveElement, IntoElement, ParentElement, SharedString,
@@ -10,18 +8,54 @@ use folo_ui::{
 };
 
 use crate::api::*;
-use crate::app::{FoloApp, Route, act};
+use crate::app::{FoloApp, Route};
 use crate::controls::Btn;
-use crate::screens::overview::kit::*;
+use crate::screens::kit::*;
 use crate::store::Load;
-use crate::theme::{Theme, radius, size as tsize, space};
+use crate::theme::{Theme, size as tsize, space};
 use crate::ui::*;
 use crate::world::{
     WORLD_ARCHS, WORLD_BPTT_OPTIONS, WORLD_EPOCHS_OPTIONS, WORLD_MEMORY_OPTIONS, WORLD_SELF_FORCING_OPTIONS,
-    WORLD_SIZE_PRESETS, WORLD_SOLVERS, WORLD_TERMINAL_OVERSAMPLE_OPTIONS,
+    WORLD_SIZE_PRESETS, WORLD_SOLVERS, WORLD_TERMINAL_OVERSAMPLE_OPTIONS, WorldNewRunForm,
 };
 
 use super::super::world_field;
+
+fn form_seg(
+    ui: &mut ScreenUi<'_, '_, '_, '_>,
+    k: &str,
+    opts: &[&str],
+    sel: usize,
+    len: usize,
+    slot: fn(&mut WorldNewRunForm) -> &mut usize,
+) -> S {
+    ui.seg(k, opts, sel, move |this, i, cx| {
+        if let Some(f) = this.world.new_run_form.as_mut() {
+            *slot(f) = i % len;
+        }
+        cx.notify();
+    })
+}
+
+fn form_switch(
+    ui: &mut ScreenUi<'_, '_, '_, '_>,
+    t: &Theme,
+    k: &'static str,
+    on: bool,
+    slot: fn(&mut WorldNewRunForm) -> &mut bool,
+) -> folo_ui::Div {
+    let sw = ui.switch(k, on, move |this, _, cx| {
+        if let Some(f) = this.world.new_run_form.as_mut() {
+            let v = slot(f);
+            *v = !*v;
+            cx.notify();
+        }
+    });
+    hstack(space::S_2)
+        .h(px(tsize::CONTROL_MD))
+        .child(sw)
+        .child(sm(t.text_secondary, if on { "On" } else { "Off" }))
+}
 
 impl FoloApp {
     pub(super) fn world_new_run_form_panel(
@@ -34,67 +68,10 @@ impl FoloApp {
         let cloud_on = self.cloud_on();
         let f = self.world.new_run_form.as_ref()?;
         let datasets = self.world.datasets.ready().map(|l| l.datasets.clone()).unwrap_or_default();
-        let (
-            name_input,
-            ds_idx,
-            arch_idx,
-            ep_idx,
-            width,
-            height,
-            width_input,
-            height_input,
-            width_invalid,
-            height_invalid,
-            solver_idx,
-            amp,
-        ) = (
-            f.name.clone(),
-            f.dataset_idx.min(datasets.len().saturating_sub(1)),
-            f.arch_idx,
-            f.epochs_idx,
-            f.width,
-            f.height,
-            f.width_input.clone(),
-            f.height_input.clone(),
-            f.width_invalid,
-            f.height_invalid,
-            f.solver_idx,
-            f.amp,
-        );
-        let (
-            memory_idx,
-            bptt_idx,
-            sf_idx,
-            term_idx,
-            cache_ram,
-            flip_augment,
-            vae_input,
-            run_on,
-            offer_id,
-            max_hours,
-            hours_input,
-            hours_invalid,
-            submitting,
-            err,
-        ) = (
-            f.memory_idx,
-            f.bptt_idx,
-            f.self_forcing_idx,
-            f.terminal_oversample_idx,
-            f.cache_ram,
-            f.flip_augment,
-            f.vae_id.clone(),
-            f.run_on.clone(),
-            f.offer.clone(),
-            f.max_hours,
-            f.hours_input.clone(),
-            f.hours_invalid,
-            f.submitting,
-            f.error.clone(),
-        );
-        let is_cloud = cloud_on && run_on.is_some();
+        let ds_idx = f.dataset_idx.min(datasets.len().saturating_sub(1));
+        let is_cloud = cloud_on && f.run_on.is_some();
         let amp_available = self.world_amp_available() || is_cloud;
-        let amp_on = amp && amp_available;
+        let amp_on = f.amp && amp_available;
         sync_disabled_focus(self, "world-run-amp", !amp_available, window, cx);
 
         let cur_ds = datasets.get(ds_idx).map_or_else(|| "Select dataset".into(), |d| d.name.clone());
@@ -105,11 +82,13 @@ impl FoloApp {
             })
             .collect();
         let name_box =
-            text_box(t, self, name_input, false, tsize::CONTROL_LG, window, cx).w(px(tsize::SIDEBAR));
+            text_box(t, self, f.name.clone(), false, tsize::CONTROL_LG, window, cx).w(px(tsize::SIDEBAR));
         let width_box =
-            text_box(t, self, width_input, width_invalid, tsize::CONTROL_MD, window, cx).w(px(72.));
+            text_box(t, self, f.width_input.clone(), f.width_invalid, tsize::CONTROL_MD, window, cx)
+                .w(px(72.));
         let height_box =
-            text_box(t, self, height_input, height_invalid, tsize::CONTROL_MD, window, cx).w(px(72.));
+            text_box(t, self, f.height_input.clone(), f.height_invalid, tsize::CONTROL_MD, window, cx)
+                .w(px(72.));
         let vae_control: AnyElement = if is_cloud {
             div()
                 .h(px(tsize::CONTROL_MD))
@@ -126,7 +105,8 @@ impl FoloApp {
                     l.models.iter().filter(|m| crate::world::is_world_vae(m)).map(|m| m.id.clone()).collect()
                 })
                 .unwrap_or_default();
-            let box_el = text_box(t, self, vae_input, false, tsize::CONTROL_MD, window, cx).w(px(300.));
+            let box_el =
+                text_box(t, self, f.vae_id.clone(), false, tsize::CONTROL_MD, window, cx).w(px(300.));
             if vae_ids.is_empty() {
                 box_el.into_any_element()
             } else {
@@ -137,25 +117,40 @@ impl FoloApp {
             }
         };
 
-        let amp_switch: AnyElement = if amp_available {
-            self.switch(
-                "world-run-amp",
-                amp_on,
-                window,
-                cx,
-                act(|this, _, cx| {
-                    if let Some(f) = this.world.new_run_form.as_mut() {
-                        f.amp = !f.amp;
-                        cx.notify();
-                    }
-                }),
-            )
-            .into_any_element()
+        let size_preset_idx = WORLD_SIZE_PRESETS
+            .iter()
+            .position(|&(pw, ph)| !f.width_invalid && !f.height_invalid && pw == f.width && ph == f.height)
+            .unwrap_or(WORLD_SIZE_PRESETS.len());
+        let compute_section = cloud_on.then(|| self.world_compute_section(t, f, window, cx));
+        let (width_invalid, height_invalid, submitting, err) =
+            (f.width_invalid, f.height_invalid, f.submitting, f.error.clone());
+        let (arch_idx, ep_idx, solver_idx, memory_idx, bptt_idx, sf_idx, term_idx, cache_ram, flip_augment) = (
+            f.arch_idx,
+            f.epochs_idx,
+            f.solver_idx,
+            f.memory_idx,
+            f.bptt_idx,
+            f.self_forcing_idx,
+            f.terminal_oversample_idx,
+            f.cache_ram,
+            f.flip_augment,
+        );
+        let amp_reason = (!amp_available).then(|| {
+            self.amp_blocked("auto")
+                .unwrap_or_else(|| "Mixed precision isn't available on this server".into())
+        });
+
+        let mut ui = self.kit(window, cx);
+        let amp_switch: AnyElement = if let Some(reason) = amp_reason {
+            ui.app.switch_disabled("world-run-amp", ui.cx).tooltip(tip0(reason)).into_any_element()
         } else {
-            let reason = self
-                .amp_blocked("auto")
-                .unwrap_or_else(|| "Mixed precision isn't available on this server".into());
-            self.switch_disabled("world-run-amp", cx).tooltip(tip0(reason)).into_any_element()
+            ui.switch("world-run-amp", amp_on, |this, _, cx| {
+                if let Some(f) = this.world.new_run_form.as_mut() {
+                    f.amp = !f.amp;
+                    cx.notify();
+                }
+            })
+            .into_any_element()
         };
         let amp_control = hstack(space::S_2).h(px(tsize::CONTROL_MD)).child(amp_switch).child(sm(
             if amp_available { t.text_secondary } else { t.text_tertiary },
@@ -167,47 +162,10 @@ impl FoloApp {
                 "Off"
             },
         ));
-        let cache_ram_ctl = hstack(space::S_2)
-            .h(px(tsize::CONTROL_MD))
-            .child(self.switch(
-                "world-run-cache-ram",
-                cache_ram,
-                window,
-                cx,
-                act(|this, _, cx| {
-                    if let Some(f) = this.world.new_run_form.as_mut() {
-                        f.cache_ram = !f.cache_ram;
-                        cx.notify();
-                    }
-                }),
-            ))
-            .child(sm(t.text_secondary, if cache_ram { "On" } else { "Off" }));
-        let flip_aug_ctl = hstack(space::S_2)
-            .h(px(tsize::CONTROL_MD))
-            .child(self.switch(
-                "world-run-flip-augment",
-                flip_augment,
-                window,
-                cx,
-                act(|this, _, cx| {
-                    if let Some(f) = this.world.new_run_form.as_mut() {
-                        f.flip_augment = !f.flip_augment;
-                        cx.notify();
-                    }
-                }),
-            ))
-            .child(sm(t.text_secondary, if flip_augment { "On" } else { "Off" }));
+        let cache_ram_ctl = form_switch(&mut ui, t, "world-run-cache-ram", cache_ram, |f| &mut f.cache_ram);
+        let flip_aug_ctl =
+            form_switch(&mut ui, t, "world-run-flip-augment", flip_augment, |f| &mut f.flip_augment);
 
-        let size_preset_idx = WORLD_SIZE_PRESETS
-            .iter()
-            .position(|&(pw, ph)| !width_invalid && !height_invalid && pw == width && ph == height)
-            .unwrap_or(WORLD_SIZE_PRESETS.len());
-
-        let compute_section = cloud_on.then(|| {
-            self.world_compute_section(t, run_on, offer_id, max_hours, hours_input, hours_invalid, window, cx)
-        });
-
-        let mut ui = self.kit(window, cx);
         let ds_sel =
             ui.select("world-run-ds-sel", SharedString::from(cur_ds), ds_opts, ds_idx, |this, i, cx| {
                 if let Some(f) = this.world.new_run_form.as_mut() {
@@ -215,23 +173,22 @@ impl FoloApp {
                 }
                 cx.notify();
             });
-        let arch_seg = ui.seg(
+        let arch_seg = form_seg(
+            &mut ui,
             "world-run-arch",
             &["folo-world-n", "folo-world-s", "folo-world-m"],
             arch_idx,
-            |this, i, cx| {
-                if let Some(f) = this.world.new_run_form.as_mut() {
-                    f.arch_idx = i % WORLD_ARCHS.len();
-                }
-                cx.notify();
-            },
+            WORLD_ARCHS.len(),
+            |f| &mut f.arch_idx,
         );
-        let ep_seg = ui.seg("world-run-epochs", &["10", "25", "50"], ep_idx, |this, i, cx| {
-            if let Some(f) = this.world.new_run_form.as_mut() {
-                f.epochs_idx = i % WORLD_EPOCHS_OPTIONS.len();
-            }
-            cx.notify();
-        });
+        let ep_seg = form_seg(
+            &mut ui,
+            "world-run-epochs",
+            &["10", "25", "50"],
+            ep_idx,
+            WORLD_EPOCHS_OPTIONS.len(),
+            |f| &mut f.epochs_idx,
+        );
         let size_seg = ui.seg(
             "world-run-size-preset",
             &["64×64", "128×72", "128×128", "256×144", "256×256"],
@@ -242,47 +199,48 @@ impl FoloApp {
                 }
             },
         );
-        let solver_seg =
-            ui.seg("world-run-solver", &["Euler", "Midpoint", "Heun"], solver_idx, |this, i, cx| {
-                if let Some(f) = this.world.new_run_form.as_mut() {
-                    f.solver_idx = i % WORLD_SOLVERS.len();
-                }
-                cx.notify();
-            });
-        let mem_seg =
-            ui.seg("world-run-memory", &["Off", "16 ch", "32 ch", "64 ch"], memory_idx, |this, i, cx| {
-                if let Some(f) = this.world.new_run_form.as_mut() {
-                    f.memory_idx = i % WORLD_MEMORY_OPTIONS.len();
-                }
-                cx.notify();
-            });
-        let bptt_seg = ui.seg("world-run-bptt", &["1", "2", "4", "8"], bptt_idx, |this, i, cx| {
-            if let Some(f) = this.world.new_run_form.as_mut() {
-                f.bptt_idx = i % WORLD_BPTT_OPTIONS.len();
-            }
-            cx.notify();
-        });
-        let sf_seg = ui.seg(
+        let solver_seg = form_seg(
+            &mut ui,
+            "world-run-solver",
+            &["Euler", "Midpoint", "Heun"],
+            solver_idx,
+            WORLD_SOLVERS.len(),
+            |f| &mut f.solver_idx,
+        );
+        let mem_seg = form_seg(
+            &mut ui,
+            "world-run-memory",
+            &["Off", "16 ch", "32 ch", "64 ch"],
+            memory_idx,
+            WORLD_MEMORY_OPTIONS.len(),
+            |f| &mut f.memory_idx,
+        );
+        let bptt_seg = form_seg(
+            &mut ui,
+            "world-run-bptt",
+            &["1", "2", "4", "8"],
+            bptt_idx,
+            WORLD_BPTT_OPTIONS.len(),
+            |f| &mut f.bptt_idx,
+        );
+        let sf_seg = form_seg(
+            &mut ui,
             "world-run-self-forcing",
             &["Auto", "0.0", "0.25", "0.50", "0.75"],
             sf_idx,
-            |this, i, cx| {
-                if let Some(f) = this.world.new_run_form.as_mut() {
-                    f.self_forcing_idx = i % WORLD_SELF_FORCING_OPTIONS.len();
-                }
-                cx.notify();
-            },
+            WORLD_SELF_FORCING_OPTIONS.len(),
+            |f| &mut f.self_forcing_idx,
         );
-        let term_seg =
-            ui.seg("world-run-terminal", &["Auto", "2×", "4×", "8×"], term_idx, |this, i, cx| {
-                if let Some(f) = this.world.new_run_form.as_mut() {
-                    f.terminal_oversample_idx = i % WORLD_TERMINAL_OVERSAMPLE_OPTIONS.len();
-                }
-                cx.notify();
-            });
-        let cancel = ui.sec("world-run-cancel", "Cancel", None, |this, _, cx| {
-            this.world_close_new_run_form(cx);
-        });
+        let term_seg = form_seg(
+            &mut ui,
+            "world-run-terminal",
+            &["Auto", "2×", "4×", "8×"],
+            term_idx,
+            WORLD_TERMINAL_OVERSAMPLE_OPTIONS.len(),
+            |f| &mut f.terminal_oversample_idx,
+        );
+        let cancel =
+            ui.sec("world-run-cancel", "Cancel", None, |this, _, cx| this.world_close_new_run_form(cx));
         let submit = ui.opt(
             "world-run-submit",
             if submitting { "Starting…" } else { "Start Training" },
@@ -344,20 +302,15 @@ impl FoloApp {
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn world_compute_section(
-        &mut self,
+        &self,
         t: &Theme,
-        run_on: Option<String>,
-        offer_id: Option<String>,
-        max_hours: f32,
-        hours_input: folo_ui::Entity<crate::input::TextInput>,
-        hours_invalid: bool,
-        window: &mut Window,
+        f: &WorldNewRunForm,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let connections = self.cloud.connections.ready().cloned().unwrap_or_default();
-        let cloud = run_on.as_deref().and_then(|id| connections.iter().find(|c| c.id == id).cloned());
+        let cloud = f.run_on.as_deref().and_then(|id| connections.iter().find(|c| c.id == id).cloned());
         let here = self
             .store
             .system
@@ -383,22 +336,20 @@ impl FoloApp {
         let selected =
             cloud.as_ref().and_then(|c| connections.iter().position(|x| x.id == c.id)).map_or(0, |i| i + 1);
         let ids: Vec<String> = connections.iter().map(|c| c.id.clone()).collect();
-        let run_on_sel = self.select_with(
+        let run_on_sel = self.kit(window, cx).sel_with(
             "world-run-on",
             cloud.as_ref().map_or("This machine".into(), |c| c.name.clone().into()),
             options,
             selected,
             &disabled,
-            window,
-            cx,
-            Rc::new(move |this, i, _, cx| {
+            move |this, i, cx| {
                 if let Some(f) = this.world.new_run_form.as_mut() {
                     f.run_on = i.checked_sub(1).and_then(|idx| ids.get(idx).cloned());
                     f.offer = None;
                 }
                 this.world_sync_compute(cx);
                 cx.notify();
-            }),
+            },
         );
 
         let mut row = hwrap(space::S_4)
@@ -407,13 +358,7 @@ impl FoloApp {
 
         let Some(conn) = cloud else {
             if self.cloud.connections.ready().is_some_and(|l| l.is_empty()) {
-                let link = div()
-                    .id("world-cloud-settings")
-                    .px(px(space::S_2))
-                    .py(px(space::S_1))
-                    .rounded(px(radius::SM))
-                    .cursor_pointer()
-                    .hover(|s| s.bg(t.bg_hover))
+                let link = hover_bg(t, div().id("world-cloud-settings").pad_xy(space::S_2, space::S_1))
                     .child(
                         hstack(space::S_1)
                             .child(sm(
@@ -422,14 +367,9 @@ impl FoloApp {
                             ))
                             .child(icon("icons/chevron-right.svg", 12., t.text_secondary)),
                     );
-                let bound = self.bind(
-                    link,
-                    "world-cloud-settings",
-                    radius::SM,
-                    window,
-                    cx,
-                    act(|this, w, cx| this.navigate(Route::Settings, w, cx)),
-                );
+                let bound = self.kit(window, cx).bind_sm(link, "world-cloud-settings", |this, w, cx| {
+                    this.navigate(Route::Settings, w, cx)
+                });
                 row = row.child(div().pt(px(20.)).child(bound));
             }
             return row.into_any_element();
@@ -437,7 +377,7 @@ impl FoloApp {
 
         let offers = self.cloud.offers.get(&conn.id).cloned().unwrap_or(Load::Loading);
         let offer =
-            offers.ready().and_then(|l| l.offers.iter().find(|o| Some(&o.id) == offer_id.as_ref()).cloned());
+            offers.ready().and_then(|l| l.offers.iter().find(|o| Some(&o.id) == f.offer.as_ref()).cloned());
         let gpu_ctl: AnyElement = match &offers {
             Load::Ready(list) => {
                 let shown = crate::cloud::menu_order(&list.offers);
@@ -465,46 +405,37 @@ impl FoloApp {
                     .and_then(|o| shown.iter().position(|x| x.id == o.id))
                     .unwrap_or(shown.len());
                 let oids: Vec<String> = shown.iter().map(|o| o.id.clone()).collect();
-                self.select_with(
+                self.kit(window, cx).sel_with(
                     "world-run-gpu",
                     offer.as_ref().map_or("Choose a GPU".into(), |o| offer_summary(o).into()),
                     opts,
                     picked,
                     &off,
-                    window,
-                    cx,
-                    Rc::new(move |this, i, _, cx| {
+                    move |this, i, cx| {
                         if let Some(f) = this.world.new_run_form.as_mut() {
                             f.offer = oids.get(i).cloned();
                         }
                         cx.notify();
-                    }),
+                    },
                 )
             }
             Load::Failed(e) => {
                 let id = conn.id.clone();
-                hstack(space::S_2)
-                    .child(sm(t.danger_text, e.message.clone()))
-                    .child(self.button(
-                        "world-offers-retry",
-                        "Retry",
-                        Btn::Secondary,
-                        Some("icons/refresh-cw.svg"),
-                        window,
-                        cx,
-                        act(move |this, _, cx| this.ensure_offers(&id, true, cx)),
-                    ))
-                    .into_any_element()
+                let retry = self
+                    .kit(window, cx)
+                    .retry("world-offers-retry", move |this, _, cx| this.ensure_offers(&id, true, cx));
+                hstack(space::S_2).child(sm(t.danger_text, e.message.clone())).child(retry).into_any_element()
             }
             _ => sm(t.text_tertiary, "Loading GPU offers…").into_any_element(),
         };
 
         let hours_box =
-            text_box(t, self, hours_input, hours_invalid, tsize::CONTROL_MD, window, cx).w(px(76.));
-        let stop_note = if hours_invalid {
+            text_box(t, self, f.hours_input.clone(), f.hours_invalid, tsize::CONTROL_MD, window, cx)
+                .w(px(76.));
+        let stop_note = if f.hours_invalid {
             sm(t.danger_text, "Enter 0.25–720 h")
         } else if let Some(price) = offer.as_ref().and_then(|o| o.price_per_hour) {
-            sm_tnum(t.text_tertiary, format!("est. {} at limit", fmt_cost(price * max_hours as f64)))
+            sm_tnum(t.text_tertiary, format!("est. {} at limit", fmt_cost(price * f.max_hours as f64)))
         } else {
             sm(t.text_tertiary, "hours")
         };

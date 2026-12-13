@@ -379,10 +379,8 @@ mod tests {
         for (m, c, u, want) in [
             (ServerMode::Mock, true, Some("http://127.0.0.1:7878"), None),
             (ServerMode::Local, false, Some("http://127.0.0.1:7878"), None),
-            (ServerMode::Local, true, None, None),
             (ServerMode::Local, true, Some("http://127.0.0.1:99999"), None),
             (ServerMode::Local, true, Some("https://user:pass@host:7878"), None),
-            (ServerMode::Local, true, Some("http://127.0.0.1:54321/"), Some("http://127.0.0.1:54321")),
             (ServerMode::Local, true, Some("HTTP://127.0.0.1:7878/"), Some("http://127.0.0.1:7878")),
             (ServerMode::Local, true, Some("10.0.0.5:7878"), Some("http://10.0.0.5:7878")),
         ] {

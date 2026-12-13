@@ -84,7 +84,7 @@ impl FoloApp {
             Some((Load::Ready(p), more, err)) => (p, more, err),
             Some((Load::Failed(err), _, _)) => {
                 let (bid, eid) = (b.id.clone(), e.id.clone());
-                let retry = self.bui(t, w, cx).btn(
+                let retry = self.bui(t, w, cx).sec(
                     "bench-entry-images-retry",
                     "Retry",
                     Some("icons/refresh-cw.svg"),

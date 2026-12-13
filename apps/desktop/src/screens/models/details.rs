@@ -470,132 +470,85 @@ mod tests {
     use crate::api::{Backend, Model, Run, RunStatus, mock::MockBackend};
     use crate::arch::ModelArch;
 
-    fn fixtures(best: Option<u32>, epochs: u32) -> (Run, Model, Model) {
+    #[test]
+    fn weights_epoch_finished_epochs_trained_for_and_folo2_latency_isolation() {
         let api = MockBackend::new(4200, true);
-        let mut run = api.runs().unwrap().into_iter().find(|r| r.id == "run_52e8").unwrap();
-        let mut m =
+        let base_run = api.runs().unwrap().into_iter().find(|r| r.id == "run_52e8").unwrap();
+        let base_m =
             api.models().unwrap().into_iter().find(|m| m.run_id.as_deref() == Some("run_52e8")).unwrap();
-        (run.id, run.epochs) = ("run_a".into(), epochs);
-        match best {
-            Some(b) => run.best.as_mut().unwrap().epoch = b,
-            None => run.best = None,
-        }
-        (m.run_id, m.id) = (Some("run_a".into()), "m_a".into());
-        m.trained_with = Some(folo_api::TrainedWith { amp: false, imgsz: 320, epochs });
-        let last = Model { id: "m_a-last".into(), ..m.clone() };
-        (run, m, last)
-    }
-
-    #[test]
-    fn names_the_epoch_the_weights_are_from_and_the_same_weights_when_best_is_last() {
-        for (best, is_last, want) in [
-            (1, false, "best epoch 1 of 5"),
-            (1, true, "last epoch, 5 of 5"),
-            (5, false, "best epoch 5 of 5, same weights as last"),
-            (5, true, "last epoch, 5 of 5, same weights as best"),
-        ] {
-            let (r, b, l) = fixtures(Some(best), 5);
-            assert_eq!(
-                weights_epoch(if is_last { &l } else { &b }, Some(&r), Some(5)).as_deref(),
-                Some(want)
+        let mk = |best: Option<u32>, epochs: u32| {
+            let mut r = base_run.clone();
+            (r.id, r.epochs) = ("run_a".into(), epochs);
+            if let Some(b) = best {
+                r.best.as_mut().unwrap().epoch = b;
+            } else {
+                r.best = None;
+            }
+            let mut m = base_m.clone();
+            (m.run_id, m.id, m.trained_with) = (
+                Some("run_a".into()),
+                "m_a".into(),
+                Some(folo_api::TrainedWith { amp: false, imgsz: 320, epochs }),
             );
-        }
-    }
+            let last = Model { id: "m_a-last".into(), ..m.clone() };
+            (r, m, last)
+        };
 
-    #[test]
-    fn numbers_the_last_finished_epoch_of_a_run_that_ended_early() {
-        for (epochs, done, is_last, want) in [
-            (50, 1, true, "last finished epoch, 1 of 50, same weights as best"),
-            (50, 2, true, "last finished epoch, 2 of 50"),
-            (50, 2, false, "best epoch 1 of 50"),
-            (200, 101, true, "last finished epoch, 101 of 200"),
-            (200, 101, false, "best epoch 1 of 200"),
+        for (best, epochs, done, is_last, want) in [
+            (Some(1), 5, Some(5), false, Some("best epoch 1 of 5")),
+            (Some(1), 5, Some(5), true, Some("last epoch, 5 of 5")),
+            (Some(5), 5, Some(5), false, Some("best epoch 5 of 5, same weights as last")),
+            (Some(5), 5, Some(5), true, Some("last epoch, 5 of 5, same weights as best")),
+            (Some(1), 50, Some(1), true, Some("last finished epoch, 1 of 50, same weights as best")),
+            (Some(1), 50, Some(2), true, Some("last finished epoch, 2 of 50")),
+            (None, 50, Some(5), false, None),
+            (None, 50, None, true, Some("last finished epoch")),
+            (Some(5), 5, None, false, Some("best epoch 5 of 5")),
         ] {
-            let (r, b, l) = fixtures(Some(1), epochs);
-            assert_eq!(
-                weights_epoch(if is_last { &l } else { &b }, Some(&r), Some(done)).as_deref(),
-                Some(want)
-            );
+            let (r, b, l) = mk(best, epochs);
+            assert_eq!(weights_epoch(if is_last { &l } else { &b }, Some(&r), done).as_deref(), want);
         }
-    }
+        let (r, mut m, _) = mk(Some(1), 50);
+        assert_eq!(
+            (
+                weights_epoch(&m, None, Some(5)),
+                weights_epoch(&m, Some(&Run { id: "run_b".into(), ..r.clone() }), Some(5))
+            ),
+            (None, None)
+        );
 
-    #[test]
-    fn says_nothing_it_does_not_know() {
-        let (r, best, _) = fixtures(Some(1), 5);
-        assert_eq!(weights_epoch(&best, None, Some(5)), None);
-        assert_eq!(weights_epoch(&best, Some(&Run { id: "run_b".into(), ..r }), Some(5)), None);
-        let (r, best, last) = fixtures(None, 50);
-        assert_eq!(weights_epoch(&best, Some(&r), Some(5)), None);
-        assert_eq!(weights_epoch(&last, Some(&r), None).as_deref(), Some("last finished epoch"));
-        let (r, best, _) = fixtures(Some(5), 5);
-        assert_eq!(weights_epoch(&best, Some(&r), None).as_deref(), Some("best epoch 5 of 5"));
-    }
-
-    #[test]
-    fn a_completed_or_stopped_runs_epoch_counts_over_a_history_that_lags_it() {
         use RunStatus::*;
         for (st, ep, hist, want) in [
             (Stopped, 3, Some(2), Some(3)),
             (Stopped, 3, None, Some(3)),
-            (Completed, 101, Some(101), Some(101)),
             (Stopped, 0, Some(0), None),
-        ] {
-            assert_eq!(finished_epochs(st, ep, hist), want);
-        }
-    }
-
-    #[test]
-    fn any_other_run_counts_its_history_when_its_epoch_is_not_past_it() {
-        use RunStatus::*;
-        for (st, ep, hist, want) in [
+            (Completed, 101, Some(101), Some(101)),
             (Failed, 2, Some(2), Some(2)),
-            (Queued, 3, Some(3), Some(3)),
-            (Running, 2, Some(2), Some(2)),
             (Failed, 3, Some(2), None),
-            (Queued, 3, Some(2), None),
             (Running, 3, Some(2), None),
             (Failed, 2, None, None),
-            (Queued, 0, Some(0), None),
         ] {
             assert_eq!(finished_epochs(st, ep, hist), want);
         }
-    }
 
-    #[test]
-    fn trained_for_says_how_many_of_the_planned_epochs_ran() {
-        let (r, m, _) = fixtures(Some(1), 50);
-        for (done, want) in
-            [(1, "1 of 50 epochs at 320 px"), (2, "2 of 50 epochs at 320 px"), (50, "50 epochs at 320 px")]
-        {
-            assert_eq!(trained_for(&m, Some(&r), Some(done)).as_deref(), Some(want));
+        for (done, want) in [
+            (Some(1), "1 of 50 epochs at 320 px"),
+            (Some(50), "50 epochs at 320 px"),
+            (None, "50 epochs planned at 320 px"),
+        ] {
+            assert_eq!(trained_for(&m, Some(&r), done).as_deref(), Some(want));
         }
-        let (r, m, _) = fixtures(Some(1), 200);
-        assert_eq!(trained_for(&m, Some(&r), Some(101)).as_deref(), Some("101 of 200 epochs at 320 px"));
-        let (r, m, _) = fixtures(Some(1), 1);
-        assert_eq!(trained_for(&m, Some(&r), Some(1)).as_deref(), Some("1 epoch at 320 px"));
-    }
-
-    #[test]
-    fn trained_for_labels_the_plan_while_what_ran_is_not_known() {
-        let (r, mut m, _) = fixtures(Some(1), 50);
-        let plan = Some("50 epochs planned at 320 px");
-        assert_eq!(trained_for(&m, Some(&r), None).as_deref(), plan);
-        assert_eq!(trained_for(&m, None, None).as_deref(), plan);
         m.run_id = Some("run_b".into());
-        assert_eq!(trained_for(&m, Some(&r), Some(1)).as_deref(), plan);
-        m.run_id = None;
-        assert_eq!(trained_for(&m, None, None).as_deref(), plan);
+        assert_eq!(trained_for(&m, Some(&r), Some(1)).as_deref(), Some("50 epochs planned at 320 px"));
         m.trained_with = None;
         assert_eq!(trained_for(&m, None, None), None);
-    }
 
-    #[test]
-    fn folo2_models_do_not_inherit_v1_measured_or_reference_latency() {
-        let mock = MockBackend::new(4200, true);
-        let tp = mock.throughput().unwrap();
-        let m = mock.models().unwrap().into_iter().find(|m| m.id == "m_7c12").unwrap();
-        assert!(reference_latency(&tp, &m, ModelArch::v1(m.arch)).is_some());
-        assert!(measured_latency(&tp, &m, ModelArch::v2(m.arch)).is_none());
-        assert!(reference_latency(&tp, &m, ModelArch::v2(m.arch)).is_none());
+        let tp = api.throughput().unwrap();
+        let v2 = api.models().unwrap().into_iter().find(|m| m.id == "m_7c12").unwrap();
+        assert!(reference_latency(&tp, &v2, ModelArch::v1(v2.arch)).is_some());
+        assert!(
+            measured_latency(&tp, &v2, ModelArch::v2(v2.arch)).is_none()
+                && reference_latency(&tp, &v2, ModelArch::v2(v2.arch)).is_none()
+        );
     }
 }

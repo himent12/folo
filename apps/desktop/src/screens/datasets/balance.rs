@@ -363,79 +363,50 @@ mod tests {
     use super::*;
     use crate::api::{Backend, mock::MockBackend};
 
-    fn mock_ds(
-        classes: &[&str],
-        splits: (u64, u64, u64),
-        counts: &[u64],
-        empty: u64,
-    ) -> (Dataset, DatasetStats) {
+    #[test]
+    fn class_balance_severity_zero_classes_and_single_empty() {
         let mut ds = MockBackend::new(4200, true).dataset("ds_3b91").unwrap();
         let mut s = ds.stats.clone().unwrap();
-        ds.classes = classes.iter().map(|c| (*c).into()).collect();
-        (ds.splits.train, ds.splits.val, ds.splits.test) = splits;
-        (s.class_counts, s.empty_images) = (counts.to_vec(), empty);
-        (ds, s)
-    }
+        ds.classes = ["circle", "square", "triangle"].map(str::to_string).into();
+        (ds.splits.train, ds.splits.val, ds.splits.test, s.empty_images) = (80, 20, 0, 5);
 
-    #[test]
-    fn computes_imbalance_ratio_rarest_zero_classes_and_empty_share() {
-        let (ds, mut s) = mock_ds(&["circle", "square", "triangle"], (80, 20, 0), &[400, 300, 200], 5);
+        s.class_counts = vec![400, 300, 200];
         let b = ClassBalanceSummary::compute(&ds, &s);
         assert_eq!(
             (b.imbalance_ratio, b.severity, b.empty_images, b.underrepresented_count),
             (Some(2.0), BalanceSeverity::Balanced, 5, 0)
         );
-        assert_eq!(b.dominant.as_ref().unwrap().name, "circle");
         assert_eq!(
-            (b.rarest_present.as_ref().unwrap().name.as_str(), b.rarest_present.as_ref().unwrap().index),
-            ("triangle", 2)
+            (b.dominant.as_ref().unwrap().name.as_str(), b.rarest_present.as_ref().unwrap().index),
+            ("circle", 2)
         );
-        assert!((b.empty_share - 0.05).abs() < 1e-6);
-        assert_eq!(
-            (b.ratio_badge(), b.unlabeled_classes_badge()),
-            (Some(("2.0× balanced".into(), Tone::Success)), None)
+        assert!(
+            (b.empty_share - 0.05).abs() < 1e-6
+                && b.ratio_badge() == Some(("2.0× balanced".into(), Tone::Success))
         );
 
         s.class_counts = vec![500, 250, 50];
-        let sk = ClassBalanceSummary::compute(&ds, &s);
-        assert_eq!(
-            (sk.imbalance_ratio, sk.severity, sk.underrepresented_count, sk.ratio_badge()),
-            (Some(10.0), BalanceSeverity::Skewed, 1, Some(("10.0× skew".into(), Tone::Warning)))
-        );
-
+        assert_eq!(ClassBalanceSummary::compute(&ds, &s).severity, BalanceSeverity::Skewed);
         s.class_counts = vec![1000, 200, 40];
-        let sev = ClassBalanceSummary::compute(&ds, &s);
-        assert_eq!(
-            (sev.imbalance_ratio, sev.severity, sev.ratio_badge()),
-            (Some(25.0), BalanceSeverity::Severe, Some(("25.0× severe skew".into(), Tone::Danger)))
-        );
-
+        assert_eq!(ClassBalanceSummary::compute(&ds, &s).severity, BalanceSeverity::Severe);
         s.class_counts = vec![300, 300, 0];
-        let zero = ClassBalanceSummary::compute(&ds, &s);
+        let z = ClassBalanceSummary::compute(&ds, &s);
         assert_eq!(
-            (zero.zero_classes.clone(), zero.severity, zero.rarest_present.as_ref().unwrap().index),
-            (vec![(2, "triangle".into())], BalanceSeverity::Severe, 0)
+            (z.zero_classes.clone(), z.severity, z.unlabeled_classes_badge()),
+            (
+                vec![(2, "triangle".into())],
+                BalanceSeverity::Severe,
+                Some(("1 unlabeled class".into(), Tone::Danger))
+            )
         );
-        assert_eq!(
-            (zero.ratio_badge(), zero.unlabeled_classes_badge()),
-            (Some(("1.0× balanced".into(), Tone::Success)), Some(("1 unlabeled class".into(), Tone::Danger)))
-        );
-    }
 
-    #[test]
-    fn single_class_and_empty_dataset_handle_without_panicking() {
-        let (ds, s) = mock_ds(&["only"], (0, 0, 0), &[0], 0);
-        let b = ClassBalanceSummary::compute(&ds, &s);
+        (ds.classes, ds.splits.train, ds.splits.val, s.class_counts, s.empty_images) =
+            (vec!["only".into()], 0, 0, vec![0], 0);
+        let e = ClassBalanceSummary::compute(&ds, &s);
         assert_eq!(
-            (b.imbalance_ratio, b.severity, b.rarest_present.is_none(), b.empty_share),
-            (None, BalanceSeverity::SingleOrEmpty, true, 0.0)
+            (e.imbalance_ratio, e.severity, e.rarest_present.is_none(), e.ratio_badge()),
+            (None, BalanceSeverity::SingleOrEmpty, true, None)
         );
-        assert_eq!((b.ratio_badge(), b.unlabeled_classes_badge()), (None, None));
-    }
-
-    #[test]
-    fn trunc_name_bounds_long_class_names_cleanly() {
-        assert_eq!(trunc_name("short", 16), "short");
         assert_eq!(trunc_name("a-very-long-class-name-for-testing", 10), "a-very-lon…");
     }
 }

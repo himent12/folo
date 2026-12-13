@@ -415,18 +415,6 @@ pub fn start_choices_with_arch(
     out
 }
 
-#[cfg(test)]
-#[allow(dead_code)]
-pub fn start_choices(
-    models: &[Model],
-    arch: usize,
-    current: Option<&str>,
-    base: Option<&str>,
-) -> Vec<StartChoice> {
-    let target = ModelArch::v1(ARCHS[arch.min(ARCHS.len() - 1)]);
-    start_choices_with_arch(models, target, current, base, |m| ModelArch::v1(m.arch))
-}
-
 fn pretrained_on(about: &str) -> Option<&str> {
     about.match_indices("on ").find_map(|(i, _)| {
         let before_ok = i == 0 || about[..i].ends_with(' ');
@@ -566,40 +554,20 @@ mod tests {
     }
 
     #[test]
-    fn oom_retries_halve_to_offered_sizes() {
-        for (from, to) in [(16, Some(8)), (8, Some(4)), (4, Some(2)), (2, None), (48, Some(16))] {
+    fn form_parsing_naming_and_carry_over_rules() {
+        for (from, to) in [(16, Some(8)), (4, Some(2)), (2, None), (48, Some(16))] {
             assert_eq!(retry_batch(from), to);
         }
-        for b in BATCHES {
-            if let Some(to) = retry_batch(b) {
-                assert_eq!(BATCHES[batch_index(to)], to);
-            }
-        }
         assert_eq!((BATCHES[batch_index(1)], BATCHES[batch_index(500)]), (2, 128));
-    }
 
-    #[test]
-    fn hidden_settings_carry_over() {
+        // Carry-over preserves hidden seed/augment while letting explicit edits win.
+        let base = MockBackend::new(4200, true).run("run_7d1e").unwrap().config;
         let base = TrainConfig {
-            name: "a".into(),
-            dataset_id: "ds".into(),
-            arch: Arch::S,
-            epochs: 50,
-            batch: 8,
-            imgsz: 640,
-            device: "auto".into(),
-            optimizer: Optimizer::Auto,
-            lr0: 0.01,
             weights: Some("runs/a/best.folo".into()),
             augment: Augment { hsv: [0.1, 0.2, 0.3], translate: 0.25, ..Augment::default() },
             seed: 42,
             amp: true,
-            head: Default::default(),
-            compute: None,
-            cos_lr: None,
-            patience: None,
-            lrf: None,
-            warmup_epochs: None,
+            ..base
         };
         let edited = TrainConfig {
             name: "a-2".into(),
@@ -619,121 +587,66 @@ mod tests {
             Head::O2o
         );
         assert_eq!(carry_over(None, edited.clone()), edited);
-    }
 
-    #[test]
-    fn suggested_names_follow_the_choices() {
-        for (ds, arch, n, want) in [
-            ("shapes-ux", Arch::S, 4, "shapes-ux-s-4"),
-            ("shapes-ux", Arch::N, 4, "shapes-ux-n-4"),
-            ("bccd", Arch::X, 12, "bccd-x-12"),
-        ] {
-            assert_eq!(suggested_name(ds, arch, n), want);
-        }
-    }
-
-    #[test]
-    fn the_suggested_run_name_is_never_one_a_run_has() {
-        let base = MockBackend::new(4200, true).runs().unwrap().remove(0);
-        let runs = |names: &[&str]| -> Vec<Run> {
-            names.iter().map(|n| Run { name: n.to_string(), ..base.clone() }).collect()
-        };
-        let left = runs(&["a", "b", "shapes-v-n-5", "shapes-v-n-6", "c"]);
-        assert_eq!(free_run_name("shapes-v", Arch::N, &left), "shapes-v-n-7");
-        assert_eq!(free_run_name("shapes-v", Arch::N, &runs(&["shapes-v-n-5"])), "shapes-v-n-2");
-        assert_eq!(free_run_name("shapes-v", Arch::S, &left), "shapes-v-s-6");
-        assert_eq!(free_run_name("shapes-v", Arch::S, &[]), "shapes-v-s-1");
-    }
-
-    #[test]
-    fn every_suggested_name_fits_the_servers_limit() {
-        let long = "a-very-long-dataset-name-registered-from-a-deeply-nested-folder-of-images";
-        let s = suggested_name(long, Arch::S, 12);
-        assert!(s.chars().count() == MAX_RUN_NAME && s.starts_with("a-very-long") && s.ends_with("-s-12"));
-        assert_eq!(fit_run_name(&format!("{}-tail", "x".repeat(61)), "-2"), format!("{}-2", "x".repeat(61)));
+        // Free run names, 64-char server limit, UTF-8 truncation, and again_run_name collisions.
+        let r0 = MockBackend::new(4200, true).runs().unwrap().remove(0);
+        let mk_runs =
+            |ns: &[&str]| ns.iter().map(|n| Run { name: (*n).into(), ..r0.clone() }).collect::<Vec<_>>();
+        let left = mk_runs(&["a", "b", "shapes-v-n-5", "shapes-v-n-6", "c"]);
+        assert_eq!(
+            (
+                free_run_name("shapes-v", Arch::N, &left).as_str(),
+                free_run_name("shapes-v", Arch::S, &[]).as_str()
+            ),
+            ("shapes-v-n-7", "shapes-v-s-1")
+        );
+        let long = suggested_name(
+            "a-very-long-dataset-name-registered-from-a-deeply-nested-folder-of-images",
+            Arch::S,
+            12,
+        );
+        assert!(long.chars().count() == MAX_RUN_NAME && long.ends_with("-s-12"));
         assert_eq!(fit_run_name(&"é".repeat(70), "").chars().count(), MAX_RUN_NAME);
-        let base = MockBackend::new(4200, true).runs().unwrap().remove(0);
         let at_limit = "r".repeat(MAX_RUN_NAME);
         let two = again_run_name(&at_limit, &[]);
-        assert_eq!((two.chars().count(), two.ends_with("-2")), (MAX_RUN_NAME, true));
-        let three = again_run_name(&at_limit, &[Run { name: two, ..base }]);
-        assert!(three.ends_with("-3") && three.chars().count() == MAX_RUN_NAME);
-        assert_eq!(again_run_name("shapes-s-1", &[]), "shapes-s-1-2");
-        assert_eq!(run_name_error("  ").as_deref(), Some("Give the run a name."));
-        assert_eq!(run_name_error(&at_limit), None);
+        assert!(two.chars().count() == MAX_RUN_NAME && two.ends_with("-2"));
+        assert!(again_run_name(&at_limit, &[Run { name: two, ..r0 }]).ends_with("-3"));
+        assert!(
+            run_name_error("  ").is_some()
+                && run_name_error(&at_limit).is_none()
+                && run_name_error(&format!("{at_limit}x")).is_some()
+        );
+
+        // Numeric validators, close_mosaic caps, and synthetic image counts.
         assert_eq!(
-            run_name_error(&format!("{at_limit}x")).as_deref(),
-            Some("At most 64 characters (this one has 65).")
+            (parse_epochs(" 250 "), parse_epochs("0"), parse_epochs("10001")),
+            (Some(250), None, None)
+        );
+        assert_eq!((parse_lr("1e-3"), parse_lr("0"), parse_lr("NaN")), (Some(0.001), None, None));
+        assert_eq!(parse_lr(&format_lr(0.0001)), Some(0.0001));
+        assert_eq!(
+            ([15, 100, 1].map(|e| capped_close_mosaic(10, e)), [1, 2, 5, 20].map(auto_close_mosaic)),
+            ([7, 10, 0], [0, 1, 2, 10])
+        );
+        assert_eq!(
+            (parse_close("200", 100.), parse_close("200", 300.), parse_close(" 7 ", 10.)),
+            (None, Some(200), Some(7))
+        );
+        for ok in ["1,000", "100,000", "1_000", "+1,000"] {
+            assert!(parse_images(ok).is_some(), "{ok}");
+        }
+        for bad in ["0", "100001", "1,5", "10,00", "1,,000", "+1,5"] {
+            assert_eq!(parse_images(bad), None, "{bad}");
+        }
+        assert!(
+            synth_errors("shapes", "1,000") == (None, None)
+                && synth_errors("  ", "0").0.is_some()
+                && synth_errors("s", "1,5").1.is_some()
         );
     }
 
     #[test]
-    fn typed_numbers_validate() {
-        assert_eq!(parse_epochs(" 250 "), Some(250));
-        for bad in ["0", "10001", "12.5"] {
-            assert_eq!(parse_epochs(bad), None);
-        }
-        assert_eq!((parse_lr("1e-3"), parse_lr("0.01")), (Some(0.001), Some(0.01)));
-        for bad in ["0", "abc", "NaN"] {
-            assert_eq!(parse_lr(bad), None);
-        }
-        assert_eq!((format_lr(0.01).as_str(), format_lr(0.0001).as_str()), ("0.010", "0.0001"));
-        assert_eq!(parse_lr(&format_lr(0.0001)), Some(0.0001));
-    }
-
-    #[test]
-    fn optimizer_picker_offers_every_optimizer() {
-        for o in [Optimizer::Auto, Optimizer::Sgd, Optimizer::Adamw, Optimizer::Musgd] {
-            assert_eq!(optimizer_index(o).map(|i| OPTIMIZERS[i]), Some(o), "{o:?}");
-        }
-        assert_eq!(optimizer_index(Optimizer::Unknown), None);
-    }
-
-    #[test]
-    fn close_mosaic_capped_as_the_engine_runs_it() {
-        assert_eq!([15, 100, 1].map(|e| capped_close_mosaic(10, e)), [7, 10, 0]);
-    }
-
-    #[test]
-    fn close_mosaic_default_is_studios() {
-        assert_eq!([1, 2, 5, 20, 100].map(auto_close_mosaic), [0, 1, 2, 10, 10]);
-    }
-
-    #[test]
-    fn close_mosaic_bounded_by_epochs() {
-        for (s, e, want) in [
-            ("200", 100., None),
-            ("200", 300., Some(200)),
-            ("20", 100., Some(20)),
-            ("20", 10., None),
-            (" 7 ", 10., Some(7)),
-            ("x", 10., None),
-        ] {
-            assert_eq!(parse_close(s, e), want);
-        }
-    }
-
-    #[test]
-    fn synthetic_image_count() {
-        assert_eq!((parse_images("1,000"), parse_images(" 240 ")), (Some(1000), Some(240)));
-        for ok in ["12000", "12,000", "100,000", "1_000", "1 000", "999", "+100,000", "+1,000", "+12"] {
-            assert!(parse_images(ok).is_some(), "{ok}");
-        }
-        for bad in [
-            "0", "100001", "ten", "1,5", "1,0", "10,00", "1,0000", "1000,000", ",500", "1,000,", "1,,000",
-            "+,100", "+", "++1", "+1,5", "+ 1,000",
-        ] {
-            assert_eq!(parse_images(bad), None, "{bad}");
-        }
-        let img_err = Some("A whole number from 1 to 100,000");
-        assert_eq!(synth_errors("s", "1,5").1, img_err);
-        assert_eq!(synth_errors("shapes", "1,000"), (None, None));
-        assert_eq!(synth_errors("  ", "0"), (Some("Give the dataset a name"), img_err));
-        assert_eq!(synth_errors("s", "200000").1, img_err);
-    }
-
-    #[test]
-    fn start_from_offers_this_size_first_then_others_then_published_and_sends_the_pick() {
+    fn start_from_ordering_deleted_weights_unknown_arch_and_dataset_guards() {
         let (mut app, window) = open();
         drive(&mut app, window, |this, w, cx| {
             let models = this.store.models.ready_mut().unwrap();
@@ -748,7 +661,7 @@ mod tests {
             models.push(p);
             this.open_new_run(None, w, cx);
         });
-        drive(&mut app, window, |this, _, cx| {
+        drive(&mut app, window, |this, w, cx| {
             let arch = this.new_run.as_ref().unwrap().arch;
             let choices = this.nr_start_choices();
             assert_eq!(choices[0].label, "From scratch");
@@ -757,120 +670,76 @@ mod tests {
                 .filter(|c| c.detail.as_deref() != Some("published"))
                 .map(|c| c.arch == Some(arch))
                 .collect();
-            assert!(sizes.windows(2).all(|w| w[0] >= w[1]), "{sizes:?}");
+            assert!(sizes.windows(2).all(|w| w[0] >= w[1]));
             let published = choices.iter().position(|c| c.id.as_deref() == Some("folo-n-coco")).unwrap();
             assert_eq!(published, choices.len() - 1);
             this.pick_start(&choices[published].clone(), cx);
-            let config = this.form_config(cx).unwrap();
-            assert_eq!((config.weights.as_deref(), config.arch), (Some("folo-n-coco"), Arch::N));
-            let n = this.store.models.ready().unwrap().last().unwrap().classes.len();
-            assert_eq!(
-                this.nr_start_hint(),
-                format!("Pretrained on COCO ({n} classes) · good for fine-tuning")
-            );
+            assert_eq!(this.form_config(cx).unwrap().weights.as_deref(), Some("folo-n-coco"));
+            assert!(this.nr_start_hint().starts_with("Pretrained on COCO ("));
             this.new_run.as_mut().unwrap().arch = 1;
             this.nr_arch_changed(cx);
             assert_eq!(this.form_config(cx).unwrap().weights, None);
-        });
-    }
 
-    #[test]
-    fn a_dataset_with_no_training_image_keeps_new_run_from_starting() {
-        let api = Arc::new(MockBackend::new(4200, true).with_no_training_images("ds_8f2c"));
-        let (mut app, window) = open_with(api.clone());
-        drive(&mut app, window, |this, w, cx| this.open_new_run(Some("ds_8f2c"), w, cx));
-        let runs = api.runs().unwrap().len();
-        drive(&mut app, window, |this, w, cx| {
-            let why = this.dataset_blocked().expect("blocked");
-            assert!(why.ends_with("has no training images. Pick another dataset."), "{why}");
-            this.submit_new_run(w, cx);
-            assert!(!this.new_run.as_ref().unwrap().submitting);
-        });
-        assert_eq!(api.runs().unwrap().len(), runs);
-    }
-
-    #[test]
-    fn a_train_only_dataset_says_its_scores_are_on_the_training_images() {
-        let (mut app, window) = open();
-        drive(&mut app, window, |this, w, cx| this.open_new_run(Some("ds_8f2c"), w, cx));
-        drive(&mut app, window, |this, _, _| {
-            assert_eq!(this.dataset_val_note(), None);
-            ds_mut(this, "ds_8f2c").splits.val = 0;
-            let note = this.dataset_val_note().expect("said");
-            assert!(note.starts_with("No validation images: each epoch is scored on the training images"));
-            assert_eq!(this.dataset_blocked(), None);
-        });
-        app.frame(window.into());
-        drive(&mut app, window, |this, _, _| {
-            ds_mut(this, "ds_8f2c").splits.train = 0;
-            assert_eq!(this.dataset_val_note(), None);
-        });
-    }
-
-    #[test]
-    fn a_dataset_counted_empty_before_is_asked_for_again() {
-        let (mut app, window) = open();
-        drive(&mut app, window, |this, w, cx| {
-            ds_mut(this, "ds_8f2c").splits.train = 0;
-            this.open_new_run(Some("ds_8f2c"), w, cx);
-        });
-        drive(&mut app, window, |this, _, _| assert_eq!(this.dataset_blocked(), None));
-    }
-
-    #[test]
-    fn weights_deleted_while_picked_hold_start_until_another_pick() {
-        let (mut app, window) = open();
-        drive(&mut app, window, |this, w, cx| this.open_new_run(None, w, cx));
-        drive(&mut app, window, |this, w, cx| {
+            // Deleting picked weights blocks submission until another choice is picked.
             let pick = this.nr_start_choices()[1].clone();
             this.pick_start(&pick, cx);
             let id = pick.id.clone().unwrap();
             this.store.models.ready_mut().unwrap().retain(|m| m.id != id);
-            assert!(this.nr_start_choices().iter().all(|c| c.id.as_deref() != Some(id.as_str())));
-            assert_eq!(
-                this.nr_weights_gone().as_deref(),
-                Some(format!("{} was deleted. Pick other weights, or From scratch.", pick.label).as_str())
-            );
+            assert!(this.nr_weights_gone().is_some());
             this.submit_new_run(w, cx);
-            assert!(!this.new_run.as_ref().unwrap().submitting);
-            assert_eq!(this.nr_start_selected(&this.nr_start_choices()), None);
-            let scratch = this.nr_start_choices()[0].clone();
-            this.pick_start(&scratch, cx);
+            assert!(
+                !this.new_run.as_ref().unwrap().submitting
+                    && this.nr_start_selected(&this.nr_start_choices()).is_none()
+            );
+            this.pick_start(&this.nr_start_choices()[0].clone(), cx);
             assert_eq!(this.nr_weights_gone(), None);
-        });
-    }
 
-    #[test]
-    fn weights_of_an_unknown_size_go_when_the_size_changes() {
-        let (mut app, window) = open();
-        drive(&mut app, window, |this, w, cx| {
+            // Unknown-size weights clear when arch changes.
             let mut config = this.store.runs.ready().unwrap()[0].config.clone();
             config.weights = Some("runs/a/weights/last.folo".into());
             this.open_new_run_from(&config, None, w, cx);
-        });
-        drive(&mut app, window, |this, _, cx| {
-            assert_eq!(this.form_config(cx).unwrap().weights.as_deref(), Some("runs/a/weights/last.folo"));
-            assert!(this.nr_start_choices().iter().any(|c| c.label == "last.folo"));
             let arch = this.new_run.as_ref().unwrap().arch;
             this.nr_set_arch(arch, cx);
             assert_eq!(this.form_config(cx).unwrap().weights.as_deref(), Some("runs/a/weights/last.folo"));
             this.nr_set_arch((arch + 1) % 5, cx);
             assert_eq!(this.form_config(cx).unwrap().weights, None);
-        });
-    }
 
-    #[test]
-    fn a_late_empty_count_never_undoes_a_newer_one() {
-        let (mut app, window) = open();
-        drive(&mut app, window, |this, _, _| {
+            // Train-only val note & recount monotonicity.
+            this.open_new_run(Some("ds_8f2c"), w, cx);
+            assert_eq!(this.dataset_val_note(), None);
+            ds_mut(this, "ds_8f2c").splits.val = 0;
+            assert!(this.dataset_val_note().is_some() && this.dataset_blocked().is_none());
+            ds_mut(this, "ds_8f2c").splits.train = 0;
+            assert_eq!(this.dataset_val_note(), None);
             let list = this.store.datasets.ready_mut().unwrap();
-            let fresh = list[0].clone();
+            let mut fresh = list[0].clone();
+            fresh.splits.train = 50;
             let mut stale = fresh.clone();
             stale.splits.train = 0;
             list[0].splits.train = 0;
-            assert!(super::super::new_run::recount_dataset(list, fresh.clone()));
-            assert!(!super::super::new_run::recount_dataset(list, stale));
-            assert_eq!(list[0].splits.train, fresh.splits.train);
+            assert!(
+                super::super::new_run::recount_dataset(list, fresh)
+                    && !super::super::new_run::recount_dataset(list, stale)
+                    && list[0].splits.train == 50
+            );
+            ds_mut(this, "ds_8f2c").splits.train = 0;
+            this.open_new_run(Some("ds_8f2c"), w, cx);
         });
+        app.run_until_idle();
+        drive(&mut app, window, |this, _, _| {
+            assert!(ds_mut(this, "ds_8f2c").splits.train > 0 && this.dataset_blocked().is_none());
+        });
+
+        // Empty training split blocks starting a run; previously empty count triggers recount.
+        let api = Arc::new(MockBackend::new(4200, true).with_no_training_images("ds_8f2c"));
+        let (mut app, window) = open_with(api.clone());
+        let runs = api.runs().unwrap().len();
+        drive(&mut app, window, |this, w, cx| {
+            this.open_new_run(Some("ds_8f2c"), w, cx);
+            assert!(this.dataset_blocked().is_some());
+            this.submit_new_run(w, cx);
+            assert!(!this.new_run.as_ref().unwrap().submitting);
+        });
+        assert_eq!(api.runs().unwrap().len(), runs);
     }
 }

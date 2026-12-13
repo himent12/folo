@@ -66,7 +66,7 @@ fn bench_list_row(
     leader_w: f32,
     now: i64,
 ) -> AnyElement {
-    let (t, b) = (u.t, shown[i]);
+    let (t, b) = (crate::theme::theme(u.cx), shown[i]);
     let (key, id) = (format!("bench-row-{}", b.id), b.id.clone());
     let (prev_id, next_id) =
         (i.checked_sub(1).map(|j| shown[j].id.clone()), shown.get(i + 1).map(|x| x.id.clone()));
@@ -162,7 +162,7 @@ impl FoloApp {
         w: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let settings = self.bui(*t, w, cx).btn(
+        let settings = self.bui(*t, w, cx).sec(
             "bench-settings",
             "Connection settings",
             Some("icons/settings.svg"),
@@ -352,45 +352,33 @@ struct BenchCols {
     created: bool,
 }
 
-type Flag = fn(&mut BenchCols) -> &mut bool;
 impl BenchCols {
     const BASE: [f32; 4] = [FROM_W, 72., 64., LEADER_W];
     fn fit(content: f32) -> Self {
-        let mut c = Self::default();
-        for (flag, w) in [(|c| &mut c.conditions, 84.), (|c| &mut c.classes, 64.), (|c| &mut c.created, 84.)]
-            as [(Flag, f32); 3]
-        {
-            if c.fixed() + w + 16. + BENCH_NAME_MIN + BENCH_SLACK > content {
-                break;
-            }
-            *flag(&mut c) = true;
-        }
-        c
+        let n = crate::screens::kit::fit_prefix(
+            content,
+            &Self::BASE,
+            &[84., 64., 84.],
+            BENCH_NAME_MIN + BENCH_SLACK,
+        );
+        Self { conditions: n >= 1, classes: n >= 2, created: n >= 3 }
     }
     fn fixed(&self) -> f32 {
-        let opt = [(self.conditions, 84.), (self.classes, 64.), (self.created, 84.)];
-        Self::BASE.iter().map(|w| w + 16.).sum::<f32>()
-            + opt.iter().filter(|(on, _)| *on).map(|(_, w)| w + 16.).sum::<f32>()
+        crate::screens::kit::fixed_cols_width(
+            &Self::BASE,
+            &[(self.conditions, 84.), (self.classes, 64.), (self.created, 84.)],
+        )
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{BenchCols, filter_benches, sort_benches};
+    use super::{filter_benches, sort_benches};
     use crate::api::{Backend, Bench, BenchBest, mock::MockBackend};
-    use crate::app::Route;
-    use crate::app::test_helpers::AppHarness;
     use crate::bench::BenchListFilter;
-    use crate::store::Load;
 
     fn bench_ids<'a>(v: &[&'a Bench]) -> Vec<&'a str> {
         v.iter().map(|x| x.id.as_str()).collect()
-    }
-
-    #[test]
-    fn every_column_at_1280_and_whole_columns_drop_below() {
-        assert_eq!(BenchCols::fit(1000.), BenchCols { conditions: true, classes: true, created: true });
-        assert_eq!(BenchCols::fit(872.), BenchCols { conditions: true, classes: false, created: false });
     }
 
     #[test]
@@ -466,10 +454,15 @@ mod tests {
             sort_benches(&mut refs, Some(sort));
             assert_eq!(bench_ids(&refs), want);
         }
+        let (wide, narrow) = (super::BenchCols::fit(1200.), super::BenchCols::fit(500.));
+        assert!(wide.created && !narrow.created && wide.fixed() > narrow.fixed());
     }
 
     #[test]
     fn bench_rows_navigate_with_up_and_down_arrow_keys() {
+        use crate::app::Route;
+        use crate::app::test_helpers::AppHarness;
+        use crate::store::Load;
         let mut h = AppHarness::open();
         h.nav(Route::Benches);
         let (first, second) = h.drive_frame(|this, _, cx| {

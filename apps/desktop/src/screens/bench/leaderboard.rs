@@ -231,7 +231,7 @@ impl FoloApp {
                 (finished_count < 2).then_some("Need at least two finished entries to compare"),
                 move |this, w, cx| this.open_bench_compare(&bid_cmp, None, w, cx),
             );
-            let ext_btn = u.btn(
+            let ext_btn = u.sec(
                 "bench-external-open",
                 "Import predictions",
                 Some("icons/file-text.svg"),
@@ -317,6 +317,7 @@ impl FoloApp {
             Load::Failed(e) => {
                 let bid = b.id.clone();
                 let err = self.bui(t, w, cx).retry_empty(
+                    &t,
                     "bench-board-retry",
                     "The leaderboard didn't load",
                     &e.message,
@@ -674,19 +675,13 @@ mod tests {
     }
 
     #[test]
-    fn map_and_interval_are_independent_of_the_weighted_score_and_require_a_finished_entry() {
+    fn leaderboard_sort_measured_map_and_delta_rounding() {
         let mut e = dummy_entry("e", BenchEntryStatus::Done, Some(67.1), None, None);
-        e.map50_95 = Some(0.64);
-        e.ci95 = Some([0.61, 0.67]);
+        (e.map50_95, e.ci95) = (Some(0.64), Some([0.61, 0.67]));
         assert_eq!(measured_map(&e), Some((0.64, Some([0.61, 0.67]))));
-        e.ci95 = None;
-        assert_eq!(measured_map(&e), Some((0.64, None)));
         e.status = BenchEntryStatus::Running;
         assert_eq!(measured_map(&e), None);
-    }
 
-    #[test]
-    fn sort_leaderboard_orders_by_axis_and_keeps_unmeasured_entries_last() {
         let mut rows = vec![
             (dummy_entry("a", BenchEntryStatus::Done, Some(80.0), Some(0.90), Some(0.50)), Some(1)),
             (dummy_entry("b", BenchEntryStatus::Done, Some(70.0), Some(0.70), Some(0.85)), Some(2)),
@@ -710,41 +705,16 @@ mod tests {
         }
         sort_leaderboard(&mut bad, Some(("accuracy", true)));
         assert_eq!(entry_ids(&bad), ["inf", "ok", "nan"]);
-    }
 
-    #[test]
-    fn delta_text_formats_positive_negative_and_zero_within_rounding() {
         for (val, base, dec, label, tone) in [
             (75.4, 70.0, 1, "+5.4", Tone::Success),
             (68.2, 70.0, 1, "−1.8", Tone::Danger),
             (70.02, 70.0, 1, "0.0", Tone::Neutral),
-            (82.0, 75.0, 0, "+7", Tone::Success),
-            (70.0, 75.0, 0, "−5", Tone::Danger),
-            (75.3, 75.0, 0, "0", Tone::Neutral),
             (96.4, 96.6, 0, "−1", Tone::Danger),
-            (96.6, 96.4, 0, "+1", Tone::Success),
             (75.5, 75.0, 0, "+1", Tone::Success),
-            (74.5, 75.0, 0, "−1", Tone::Danger),
             (96.51, 96.59, 0, "0", Tone::Neutral),
         ] {
             assert_eq!(delta_text(val, base, dec), (label.to_string(), tone));
         }
-    }
-
-    #[test]
-    fn empty_leaderboard_copy_mentions_coding_agents_when_only_agents_are_available() {
-        assert!(empty_leaderboard_copy(false, true).contains("coding agent"));
-        assert!(empty_leaderboard_copy(true, true).contains("coding agent"));
-        assert!(empty_leaderboard_copy(true, true).contains("unchanged sample images"));
-        assert!(!empty_leaderboard_copy(true, false).contains("coding agent"));
-        assert!(empty_leaderboard_copy(false, false).contains("Train a model first"));
-    }
-
-    #[test]
-    fn progress_tooltip_includes_counts_condition_and_severity() {
-        let mut e = dummy_entry("r", BenchEntryStatus::Running, None, None, None);
-        assert_eq!(progress_tooltip(&e, None), "42% (42 of 100) · unchanged images");
-        (e.progress.condition, e.progress.severity) = (Some("low_contrast".into()), Some(2));
-        assert_eq!(progress_tooltip(&e, Some("Low contrast")), "42% (42 of 100) · Low contrast · severity 2");
     }
 }

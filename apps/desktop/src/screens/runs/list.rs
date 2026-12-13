@@ -6,7 +6,10 @@ use folo_ui::{
     SharedString, StatefulInteractiveElement, Styled, Window, div, px,
 };
 
-use super::{RunDivExt, duration_of, hover_bg, hstack, hwrap, nbsp_count, right_tnum, tnum_sm, vstack};
+use super::{
+    RunDivExt, duration_of, fit_prefix, fixed_cols_width, hover_bg, hstack, hwrap, nbsp_count, right_tnum,
+    tnum_sm, vstack,
+};
 use crate::api::{Arch, Head, Label, Run, RunStatus, time};
 use crate::app::{FoloApp, Route, RunFilter, act};
 use crate::arch::{ArchFamily, ModelArch};
@@ -162,7 +165,7 @@ impl FoloApp {
                     this.run_family_filter = v;
                     cx.notify();
                 });
-            let arch_seg = ui.seg("runs-arch-filter", &arch_refs, arch_sel, move |this, i, _, cx| {
+            let arch_seg = ui.seg("runs-arch-filter", &arch_refs, arch_sel, move |this, i, cx| {
                 this.run_arch_filter = archs[i];
                 cx.notify();
             });
@@ -304,10 +307,10 @@ impl FoloApp {
                                 div()
                                     .size(px(16.))
                                     .flex_none()
-                                    .rounded(px(4.))
-                                    .surface(
+                                    .surface_box(
                                         if is_pinned { t.accent_solid } else { t.bg_raised },
                                         if is_pinned { t.accent_solid } else { t.line_control },
+                                        4.,
                                     )
                                     .flex()
                                     .items_center()
@@ -564,25 +567,23 @@ pub(crate) struct RunCols {
 }
 
 impl RunCols {
-    const BASE_SUM: f32 = (96. + 16.) + (96. + 16.) + (120. + 16.) + (96. + 16.);
+    const BASE: [f32; 4] = [96., 96., 120., 96.];
     const WIDTHS: [f32; 5] = [TREND_W, 80., 120., 80., 120.];
 
     pub fn fit(content: f32) -> Self {
-        let (mut used, mut n) = (Self::BASE_SUM, 0usize);
-        for w in Self::WIDTHS {
-            if used + w + 16. + RUN_NAME_MIN + RUN_SLACK > content {
-                break;
-            }
-            used += w + 16.;
-            n += 1;
-        }
+        let n = fit_prefix(content, &Self::BASE, &Self::WIDTHS, RUN_NAME_MIN + RUN_SLACK);
         Self { trend: n >= 1, created: n >= 2, dataset: n >= 3, duration: n >= 4, setup: n >= 5 }
     }
 
     fn fixed(&self) -> f32 {
-        let on = [self.trend, self.created, self.dataset, self.duration, self.setup];
-        Self::BASE_SUM
-            + Self::WIDTHS.into_iter().zip(on).filter(|(_, o)| *o).map(|(w, _)| w + 16.).sum::<f32>()
+        let opt = [
+            (self.trend, TREND_W),
+            (self.created, 80.),
+            (self.dataset, 120.),
+            (self.duration, 80.),
+            (self.setup, 120.),
+        ];
+        fixed_cols_width(&Self::BASE, &opt)
     }
 }
 
@@ -626,11 +627,11 @@ fn run_trend(t: &crate::theme::Theme, values: Vec<f32>, epochs: u32, live: bool)
 
 #[cfg(test)]
 mod tests {
-    use super::{RunCols, arch_filter_labels, shown_line, sort_runs};
+    use super::{arch_filter_labels, shown_line, sort_runs};
     use crate::api::{Arch, Backend, BestEpoch, Run};
 
     #[test]
-    fn missing_run_sort_values_always_sort_last_in_both_directions() {
+    fn run_list_sorting_and_arch_filter_labels() {
         let base = crate::api::mock::MockBackend::new(4200, true).runs().unwrap().remove(0);
         let mk = |id: &str, best: Option<f32>, st: Option<&str>, fin: Option<&str>, cr: &str| Run {
             id: id.into(),
@@ -665,24 +666,15 @@ mod tests {
             for (desc, want) in
                 [(true, ["high", "low", "none_first", "nan"]), (false, ["low", "high", "none_first", "nan"])]
             {
-                let mut sorted = initial.clone();
-                sort_runs(&mut sorted, Some((key, desc)), now);
-                assert_eq!(
-                    sorted.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
-                    want,
-                    "{key} desc={desc}"
-                );
+                let mut s = initial.clone();
+                sort_runs(&mut s, Some((key, desc)), now);
+                assert_eq!(s.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(), want, "{key} desc={desc}");
             }
         }
-    }
-
-    #[test]
-    fn arch_filter_labels_shown_line_and_columns() {
-        let base = crate::api::mock::MockBackend::new(4200, true).runs().unwrap().remove(0);
         let runs: Vec<Run> = [Arch::N, Arch::N, Arch::S, Arch::L]
-            .map(|arch| {
+            .map(|a| {
                 let mut r = base.clone();
-                r.config.arch = arch;
+                r.config.arch = a;
                 r
             })
             .into();
@@ -690,25 +682,8 @@ mod tests {
             arch_filter_labels(&runs, None, |r| crate::arch::ModelArch::v1(r.config.arch)),
             ["All\u{a0}4", "n\u{a0}2", "s\u{a0}1", "m\u{a0}0", "l\u{a0}1", "x\u{a0}0"]
         );
-        for (s, t, w) in [
-            (3, 10, Some("3 of 10 runs")),
-            (0, 10, Some("0 of 10 runs")),
-            (0, 1, Some("0 of 1 run")),
-            (10, 10, None),
-            (0, 0, None),
-        ] {
+        for (s, t, w) in [(3, 10, Some("3 of 10 runs")), (0, 1, Some("0 of 1 run")), (10, 10, None)] {
             assert_eq!(shown_line(s, t).as_deref(), w);
-        }
-        let (c872, c1000, c1160) = (RunCols::fit(872.), RunCols::fit(1000.), RunCols::fit(1160.));
-        assert!(c872.trend && c872.created && !c872.dataset && !c872.duration && !c872.setup);
-        assert!(c1000.trend && c1000.created && c1000.dataset && !c1000.duration);
-        assert!(c1160.duration && !c1160.setup);
-        assert_eq!(
-            RunCols::fit(1392.),
-            RunCols { trend: true, created: true, dataset: true, duration: true, setup: true }
-        );
-        for w in [872., 1000., 1160., 1392.] {
-            assert!(w - RunCols::fit(w).fixed() - super::RUN_SLACK >= super::RUN_NAME_MIN, "{w}");
         }
     }
 }

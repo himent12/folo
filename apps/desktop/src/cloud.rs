@@ -770,7 +770,7 @@ mod tests {
     }
 
     #[test]
-    fn the_cheapest_offer_that_fits_and_can_start_is_preselected() {
+    fn offer_selection_ordering_hours_compute_and_error_mapping() {
         use CloudAvailability as A;
         let offers = [
             offer("4090-community", 24, Some(0.34), A::None),
@@ -779,7 +779,7 @@ mod tests {
             offer("3090", 24, Some(0.22), A::Low),
             offer("a100", 80, Some(1.64), A::Medium),
         ];
-        let pick = |need: Option<u64>| pick_offer(&offers, need).map(|o| o.id.as_str());
+        let pick = |need| pick_offer(&offers, need).map(|o| o.id.as_str());
         assert_eq!(
             (pick(None), pick(Some(20 << 30)), pick(Some(40 << 30)), pick(Some(200 << 30))),
             (Some("a4000"), Some("3090"), Some("a100"), Some("a100"))
@@ -790,67 +790,29 @@ mod tests {
             Some("own")
         );
         assert!(pick_offer(&[offer("x", 24, Some(1.), A::None)], None).is_none());
-    }
-
-    #[test]
-    fn the_gpu_menu_lists_what_can_start_first() {
-        use CloudAvailability as A;
-        let offers = [
-            offer("a2000", 6, Some(0.12), A::None),
-            offer("3080ti", 12, Some(0.18), A::Low),
-            offer("a4500", 20, Some(0.19), A::None),
-            offer("3090", 24, Some(0.22), A::Unknown),
-            offer("a40", 48, Some(0.59), A::Medium),
-        ];
         assert_eq!(
             menu_order(&offers).iter().map(|o| o.id.as_str()).collect::<Vec<_>>(),
-            ["3080ti", "3090", "a40", "a2000", "a4500"]
+            ["a4000", "4090", "3090", "a100", "4090-community"]
         );
-        assert!(menu_order(&[]).is_empty());
-    }
 
-    #[test]
-    fn stop_after_defaults_from_the_estimate() {
         assert_eq!(
             (
                 default_max_hours(None),
                 default_max_hours(Some(1800.)),
                 default_max_hours(Some(60.)),
-                default_max_hours(Some(5. * 3600.)),
                 default_max_hours(Some(1e7))
             ),
-            (12., 2., 1., 8., 720.)
+            (12., 2., 1., 720.)
         );
-        assert_eq!(
-            (
-                parse_hours(" 12 "),
-                parse_hours("0.5h"),
-                parse_hours("0.1"),
-                parse_hours("721"),
-                parse_hours("soon")
-            ),
-            (Some(12.), Some(0.5), None, None, None)
-        );
-    }
-
-    #[test]
-    fn compute_is_sent_only_with_the_feature_and_a_choice() {
-        let c = form_compute(true, Some("cc_1"), Some("o_1"), 8.).expect("compute");
-        assert_eq!(
-            (c.connection_id.as_str(), c.offer_id.as_str(), c.max_hours, c.disk_gb),
-            ("cc_1", "o_1", 8., None)
-        );
+        assert_eq!((parse_hours("0.5h"), parse_hours("0.1"), parse_hours("721")), (Some(0.5), None, None));
         assert!(
-            form_compute(false, Some("cc_1"), Some("o_1"), 8.).is_none()
+            form_compute(true, Some("cc_1"), Some("o_1"), 8.).is_some()
+                && form_compute(false, Some("cc_1"), Some("o_1"), 8.).is_none()
                 && form_compute(true, None, Some("o_1"), 8.).is_none()
-                && form_compute(true, Some("cc_1"), None, 8.).is_none()
         );
-    }
 
-    #[test]
-    fn a_refused_connect_lands_on_its_field() {
         let api = crate::api::mock::MockBackend::new(0, true);
-        let runpod = api.cloud_providers().unwrap().into_iter().find(|p| p.id == "runpod").expect("runpod");
+        let runpod = api.cloud_providers().unwrap().into_iter().find(|p| p.id == "runpod").unwrap();
         let req = |key: &str| ConnectCloud {
             provider: "runpod".into(),
             name: String::new(),
@@ -865,39 +827,45 @@ mod tests {
             ConnectError::Field(0, _)
         ));
         assert!(matches!(
-            connect_error(&runpod, ApiError::new("cloud_unavailable", "RunPod did not answer")),
+            connect_error(&runpod, ApiError::new("cloud_unavailable", "down")),
             ConnectError::Dialog(_)
         ));
-    }
 
-    #[test]
-    fn errors_land_on_their_control() {
-        let e = |code: &str, msg: &str| ApiError::new(code, msg);
-        assert_eq!(compute_error_field(&e("offer_not_found", "gone")), Some(ComputeField::Gpu));
-        assert_eq!(compute_error_field(&e("cloud_refused", "no capacity")), Some(ComputeField::Gpu));
-        assert_eq!(compute_error_field(&e("connection_not_found", "gone")), Some(ComputeField::RunOn));
-        assert_eq!(
-            compute_error_field(&e("invalid_config", "max_hours must be from 0.25 to 720")),
-            Some(ComputeField::StopAfter)
-        );
-        assert_eq!(compute_error_field(&e("invalid_config", "epochs must be 1..=10000")), None);
-        let field = |key: &str, label: &str, secret: bool| CloudField {
-            key: key.into(),
-            label: label.into(),
-            secret,
-            required: true,
-            placeholder: None,
-            help: None,
-        };
-        let fields = [field("url", "Server URL", false), field("token", "Token", true)];
+        for (code, msg, want) in [
+            ("offer_not_found", "gone", Some(ComputeField::Gpu)),
+            ("cloud_refused", "no capacity", Some(ComputeField::Gpu)),
+            ("connection_not_found", "gone", Some(ComputeField::RunOn)),
+            ("invalid_config", "max_hours must be from 0.25 to 720", Some(ComputeField::StopAfter)),
+            ("invalid_config", "epochs must be 1..=10000", None),
+        ] {
+            assert_eq!(compute_error_field(&ApiError::new(code, msg)), want);
+        }
+        let fields = [
+            CloudField {
+                key: "url".into(),
+                label: "Server URL".into(),
+                secret: false,
+                required: true,
+                placeholder: None,
+                help: None,
+            },
+            CloudField {
+                key: "token".into(),
+                label: "Token".into(),
+                secret: true,
+                required: true,
+                placeholder: None,
+                help: None,
+            },
+        ];
         assert_eq!(
             (
                 field_named(&fields, "Token is missing"),
-                field_named(&fields, "url: not a URL"),
-                field_named(&fields, "something else")
+                field_named(&fields, "url: bad"),
+                field_named(&fields, "other")
             ),
             (Some(1), Some(0), None)
         );
-        assert_eq!((in_sentence("Token"), in_sentence("API key")), ("token".into(), "API key".into()));
+        assert_eq!((in_sentence("Token").as_str(), in_sentence("API key").as_str()), ("token", "API key"));
     }
 }

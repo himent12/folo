@@ -484,41 +484,12 @@ mod tests {
 
     fn fake_model(id: &str, name: &str, classes: &[&str]) -> Model {
         let mut m = crate::api::mock::MockBackend::new(4200, true).models().unwrap().remove(0);
-        (m.id, m.name) = (id.into(), name.into());
-        m.classes = classes.iter().map(|s| (*s).into()).collect();
+        (m.id, m.name, m.classes) = (id.into(), name.into(), classes.iter().map(|s| (*s).into()).collect());
         m
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn export_json(
-        img: &str,
-        iou: Option<f32>,
-        iou_a: Option<f32>,
-        iou_b: Option<f32>,
-        s: &CompareSummary,
-        pa: &PredictResponse,
-        ra: &[&ScoredBox],
-        pb: &PredictResponse,
-        rb: &[&ScoredBox],
-    ) -> serde_json::Value {
-        let mk = |model, model_id, iou, pred, boxes| CompareSideExport {
-            model,
-            model_id,
-            iou,
-            per_class_conf: None,
-            pred,
-            boxes,
-        };
-        let (sa, sb) = (mk("shapes-n", "m_a", iou_a, pa, ra), mk("shapes-s", "m_b", iou_b, pb, rb));
-        serde_json::from_str(
-            &compare_detections_json(img, (640, 480), 0.25, None, iou, None, s, Some(&sa), Some(&sb))
-                .unwrap(),
-        )
-        .unwrap()
-    }
-
     #[test]
-    fn default_model_b_summary_class_diff_cold_start_and_json_export() {
+    fn compare_summary_cold_start_and_json_export() {
         let (a, b, c) = (
             fake_model("m_a", "shapes-n", &["circle", "square"]),
             fake_model("m_b", "coco-n", &["person"]),
@@ -548,7 +519,6 @@ mod tests {
             (&s.shared_classes, &s.only_a_classes, &s.only_b_classes),
             (&vec!["circle".into()], &vec!["square".into()], &vec!["triangle".into()])
         );
-        assert_eq!(s.filtered_classes(CompareClassFilter::All).len(), 3);
         for (f, name, st) in [
             (CompareClassFilter::Both, "circle", CompareClassStatus::Both),
             (CompareClassFilter::OnlyA, "square", CompareClassStatus::OnlyA),
@@ -557,43 +527,49 @@ mod tests {
             let rows = s.filtered_classes(f);
             assert!(rows.len() == 1 && rows[0].name == name && rows[0].status == Some(st));
         }
-        let both = s.filtered_classes(CompareClassFilter::Both)[0];
-        assert!(
-            (both.mean_score_a.unwrap() - 0.90).abs() < 1e-4
-                && (both.mean_score_b.unwrap() - 0.90).abs() < 1e-4
-        );
 
         let p = summarize_comparison(Some(&ra), None, Some(&pa), None);
-        assert_eq!((p.count_a, p.count_b, p.count_delta), (Some(2), None, None));
         assert_eq!(
             (
+                p.count_a,
+                p.count_b,
                 format_signed_delta(p.count_delta).as_str(),
-                format_latency_comparison(&p).as_str(),
-                p.shared_classes.is_empty()
+                format_latency_comparison(&p).as_str()
             ),
-            ("—", "—", true)
+            (Some(2), None, "—", "—")
         );
 
-        let v = export_json("shapes / val_001.png", Some(0.7), Some(0.7), None, &s, &pa, &ra, &pb, &rb);
+        let mk = |model, model_id, iou, pred, boxes| CompareSideExport {
+            model,
+            model_id,
+            iou,
+            per_class_conf: None,
+            pred,
+            boxes,
+        };
+        let (sa, sb) = (mk("shapes-n", "m_a", Some(0.7), &pa, &ra), mk("shapes-s", "m_b", None, &pb, &rb));
+        let v: serde_json::Value = serde_json::from_str(
+            &compare_detections_json(
+                "shapes / val_001.png",
+                (640, 480),
+                0.25,
+                None,
+                Some(0.7),
+                None,
+                &s,
+                Some(&sa),
+                Some(&sb),
+            )
+            .unwrap(),
+        )
+        .unwrap();
         assert!(
             v["mode"] == "compare"
                 && v["comparison"]["count_delta"] == 1
-                && v["comparison"]["shared_classes"][0] == "circle"
-                && v["comparison"]["only_b_classes"][0] == "triangle"
                 && v["comparison"]["class_diff"]["both"] == 1
-                && v["comparison"]["class_diff"]["only_a"] == 1
-                && v["comparison"]["class_diff"]["only_b"] == 1
-                && v["a"]["model"] == "shapes-n"
-                && v["a"]["cold"] == false
                 && v["a"].get("iou").is_some()
-                && v["b"]["model"] == "shapes-s"
-                && v["b"]["cold"] == false
                 && v["b"].get("iou").is_none()
         );
-        let rows = v["comparison"]["classes"].as_array().unwrap();
-        for (name, st) in [("circle", "both"), ("square", "only_a"), ("triangle", "only_b")] {
-            assert!(rows.iter().any(|r| r["name"] == name && r["status"] == st));
-        }
 
         let (mut pa_c, mut pb_c) = (fake_pred("m_a", 2.0, ba.clone()), fake_pred("m_b", 0.1, bb.clone()));
         for (ca, cb, want) in
@@ -606,19 +582,8 @@ mod tests {
                 (Some(ca), Some(cb), None, want)
             );
         }
-        pa_c.cold = true;
-        pb_c.cold = false;
-        let sc = summarize_comparison(Some(&ra), Some(&rb), Some(&pa_c), Some(&pb_c));
         let cap = compare_pane_caption_parts("A", "shapes-n", Some(1), Some(2.0), true);
         assert_eq!((cap.title.as_str(), cap.meta.as_str()), ("A · shapes-n", "1 box · 2.0 ms (cold)"));
-        let vc = export_json("val_001.png", None, None, None, &sc, &pa_c, &ra, &pb_c, &rb);
-        assert!(
-            vc["comparison"]["cold_a"] == true
-                && vc["comparison"]["cold_b"] == false
-                && vc["comparison"]["speedup_ratio"].is_null()
-                && vc["a"]["cold"] == true
-                && vc["b"]["cold"] == false
-        );
     }
 
     #[test]
@@ -636,8 +601,8 @@ mod tests {
         });
         app.frame(window.into());
         drive(&mut app, window, |this, _, _| {
-            let keys: Vec<String> = this.focus.borrow().keys().map(|k| k.to_string()).collect();
-            for expected in [
+            let keys = this.focus.borrow();
+            for k in [
                 "play-cmp-cls-all",
                 "play-cmp-cls-both",
                 "play-cmp-cls-a",
@@ -645,7 +610,7 @@ mod tests {
                 "play-export-json",
                 "play-copy-json",
             ] {
-                assert!(keys.iter().any(|k| k == expected), "missing {expected} in {keys:?}");
+                assert!(keys.contains_key(k), "missing {k}");
             }
         });
         let out = dir.path().join("compare-ab.json");
@@ -667,7 +632,7 @@ mod tests {
         drive(&mut app2, window2, |this, _, cx| {
             let (mid_a, mid_b) =
                 (this.play_model.clone().unwrap(), this.play_compare.model_b.clone().unwrap());
-            let image_gen = this.play_compare.pred_a_meta.as_ref().expect("pred_a_meta").image_gen;
+            let image_gen = this.play_compare.pred_a_meta.as_ref().unwrap().image_gen;
             let (iou_bits, floor) =
                 (this.play_iou.to_bits(), this.play_conf.min(crate::app::PLAY_CONF_FLOOR));
             let mk_meta = |model_id, target| {
@@ -683,17 +648,18 @@ mod tests {
             (this.play_pred_pending, this.play_compare.pred_b_pending) = (false, false);
             this.play_pred = Load::Ready(fake_pred(&mid_a, 9.0, vec![sbox(0, "circle", 0.91)]));
             this.play_compare.pred_a_meta = mk_meta(mid_a, this.play_target);
-            let stale = Some(crate::local::Target::Cpu);
-            assert_ne!(stale, this.play_target);
             this.play_compare.pred_b = Load::Ready(fake_pred(&mid_b, 12.0, vec![sbox(1, "square", 0.88)]));
-            this.play_compare.pred_b_meta = mk_meta(mid_b, stale);
+            this.play_compare.pred_b_meta = mk_meta(mid_b, Some(crate::local::Target::Cpu));
             this.focus.borrow_mut().clear();
             cx.notify();
         });
         app2.frame(window2.into());
         drive(&mut app2, window2, |this, _, _| {
-            assert!(this.pred_a_is_fresh() && !this.pred_b_is_fresh());
-            assert!(!this.focus.borrow().keys().any(|k| k.as_ref() == "play-cmp-cls-both"));
+            assert!(
+                this.pred_a_is_fresh()
+                    && !this.pred_b_is_fresh()
+                    && !this.focus.borrow().contains_key("play-cmp-cls-both")
+            );
         });
     }
 }

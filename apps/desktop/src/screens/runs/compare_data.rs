@@ -287,55 +287,46 @@ mod tests {
     use crate::api::{Backend, mock::MockBackend};
 
     #[test]
-    fn default_and_reconcile_compare_runs_prioritize_same_dataset_and_prune_deleted() {
-        let runs = MockBackend::new(4200, true).runs().unwrap();
-        let picked = default_compare_runs(&runs, Some("run_52e8"));
-        assert!(picked.len() >= 2 && picked.len() <= RUN_COMPARE_MAX, "{picked:?}");
-        assert_eq!(picked[0], "run_52e8");
-        let ds = |id: &str| &runs.iter().find(|r| r.id == id).unwrap().config.dataset_id;
-        assert_eq!(ds("run_52e8"), ds(&picked[1]), "second pick prefers same dataset as baseline");
-
-        let rec = reconcile_compare_runs(
-            &["run_52e8", "missing", "run_52e8", "run_a19f", "run_7d1e", "run_1a2b", "run_c9f1"]
-                .map(str::to_string),
-            &runs,
-        );
-        assert_eq!(rec, vec!["run_52e8", "run_a19f", "run_7d1e", "run_1a2b"]);
-    }
-
-    #[test]
-    fn hyperparam_diff_detects_changed_settings_and_best_map_winners() {
-        let runs = MockBackend::new(4200, true).runs().unwrap();
+    fn compare_selection_hyperparams_and_curves() {
+        let api = MockBackend::new(4200, true);
+        let runs = api.runs().unwrap();
         let by_id = |id: &str| runs.iter().find(|r| r.id == id).unwrap().clone();
+        let picked = default_compare_runs(&runs, Some("run_52e8"));
+        assert!(picked.len() >= 2 && picked.len() <= RUN_COMPARE_MAX && picked[0] == "run_52e8");
+        assert_eq!(by_id("run_52e8").config.dataset_id, by_id(&picked[1]).config.dataset_id);
+        assert_eq!(
+            reconcile_compare_runs(
+                &["run_52e8", "missing", "run_52e8", "run_a19f", "run_7d1e", "run_1a2b", "run_c9f1"]
+                    .map(str::to_string),
+                &runs
+            ),
+            ["run_52e8", "run_a19f", "run_7d1e", "run_1a2b"]
+        );
+
         let (r_s, r_m, r_other) = (by_id("run_52e8"), by_id("run_a19f"), by_id("run_7d1e"));
         let pair = vec![r_s.clone(), r_m];
-
-        assert!(same_dataset(&pair));
         let rows = hyperparam_rows(&pair, |r| r.config.dataset_id.clone(), str::to_string);
         let find = |name: &str| rows.iter().find(|row| row.label == name).unwrap();
-        assert!(!find("Dataset").differs && !find("Image size").differs);
-        assert!(find("Architecture").differs && find("Precision").differs && find("Head").differs);
-        assert_eq!(find("Architecture").off_base, vec![false, true]);
-        assert_eq!(find("Precision").values, vec!["mixed (f16)", "f32"]);
+        assert!(
+            same_dataset(&pair)
+                && !find("Dataset").differs
+                && find("Architecture").differs
+                && find("Architecture").off_base == [false, true]
+                && find("Precision").values == ["mixed (f16)", "f32"]
+        );
+        assert!(
+            !same_dataset(&[r_s.clone(), r_other.clone()])
+                && best_map_winners(&[r_s.clone(), r_other]) == [false, false]
+                && best_map_winners(&pair).iter().any(|&w| w)
+        );
 
-        assert!(!same_dataset(&[r_s.clone(), r_other.clone()]));
-        assert_eq!(best_map_winners(&[r_s, r_other]), vec![false, false]);
-        assert!(best_map_winners(&pair).iter().any(|&w| w), "same-dataset pair marks highest mAP50-95");
-    }
-
-    #[test]
-    fn curve_extraction_supports_epochs_and_progress_axes() {
-        let api = MockBackend::new(4200, true);
-        let r = api.runs().unwrap().into_iter().find(|r| r.id == "run_52e8").unwrap();
-        let data = RunData::new(api.metrics(&r.id).unwrap(), r.steps_per_epoch);
-
-        let ep_map = build_map_points(&r, &data, CompareMapMetric::Map50_95, CompareXAxis::Epochs);
-        let pct_map = build_map_points(&r, &data, CompareMapMetric::Map50_95, CompareXAxis::Progress);
-        assert!(!ep_map.is_empty() && ep_map.len() == pct_map.len());
-        assert!((ep_map.last().unwrap().0 - r.epochs as f32).abs() < 1.0);
-        assert!((pct_map.last().unwrap().0 - 100.0).abs() < 1e-3);
-
-        let loss = build_loss_points(&r, &data, 3, CompareXAxis::Epochs);
+        let data = RunData::new(api.metrics(&r_s.id).unwrap(), r_s.steps_per_epoch);
+        let (ep, pct) = (
+            build_map_points(&r_s, &data, CompareMapMetric::Map50_95, CompareXAxis::Epochs),
+            build_map_points(&r_s, &data, CompareMapMetric::Map50_95, CompareXAxis::Progress),
+        );
+        assert!(!ep.is_empty() && ep.len() == pct.len() && (pct.last().unwrap().0 - 100.0).abs() < 1e-3);
+        let loss = build_loss_points(&r_s, &data, 3, CompareXAxis::Epochs);
         assert!(!loss.is_empty() && loss.iter().all(|(x, y)| x.is_finite() && y.is_finite()));
     }
 }

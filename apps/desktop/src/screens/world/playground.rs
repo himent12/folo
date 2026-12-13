@@ -19,7 +19,7 @@ use crate::ui::*;
 use crate::viz::Fit;
 use crate::world::{WORLD_DENOISE_STEPS, WORLD_ENV_OPTIONS, WORLD_SOLVERS, is_world_vae};
 
-use super::{fmt_world_size, world_arch_meta_badges, world_field};
+use super::{fmt_world_size, world_arch_meta_badges, world_field, world_kpi_row};
 
 // Match only the built-in directional vocabulary. Every other action set keeps its own
 // names and ordering. In particular a custom action must never disappear into an empty cell.
@@ -258,37 +258,35 @@ impl FoloApp {
         let lat_points = Arc::new(self.world.latency_history.clone());
 
         let kpi_strip = panel(t).pad_xy(space::S_4, space::S_3).child(
-            hstack(space::S_6)
-                .child(div().grow().child(stat_at(t, "Step", step_str, "", None, KPI_VALUE)))
-                .child(div().grow().child(stat_at(t, "Latency", lat_str, "ms", None, KPI_VALUE)))
-                .child(div().grow().child(stat_at(t, "Est. steps/s", step_rate, "", None, KPI_VALUE)))
-                .child(div().grow().child(stat_at(t, "Reward", reward_str, "", None, KPI_VALUE)))
-                .child(div().grow().child(stat_at(t, "Done", done_str, "", None, KPI_VALUE)))
-                .child(
-                    div().w(px(space::S_16 * 2.5)).flex_none().child(
-                        vstack(space::S_1).child(kpi_label(t, "Latency history")).child(
-                            div()
-                                .w_full()
-                                .h(px(tsize::CONTROL_LG))
-                                .rounded(px(radius::SM))
-                                .bg(t.bg_inset)
-                                .px(px(space::S_1))
-                                .flex()
-                                .items_center()
-                                .child(if lat_points.len() >= 2 {
-                                    sparkline(
-                                        t,
-                                        lat_points,
-                                        t.chart_series[0],
-                                        tsize::CONTROL_MD,
-                                        has_session,
-                                    )
-                                } else {
-                                    sm(t.text_tertiary, "Step to plot").into_any_element()
-                                }),
-                        ),
+            world_kpi_row(
+                t,
+                &[
+                    ("Step", step_str, ""),
+                    ("Latency", lat_str, "ms"),
+                    ("Est. steps/s", step_rate, ""),
+                    ("Reward", reward_str, ""),
+                    ("Done", done_str.into(), ""),
+                ],
+            )
+            .child(
+                div().w(px(space::S_16 * 2.5)).flex_none().child(
+                    vstack(space::S_1).child(kpi_label(t, "Latency history")).child(
+                        div()
+                            .w_full()
+                            .h(px(tsize::CONTROL_LG))
+                            .rounded(px(radius::SM))
+                            .bg(t.bg_inset)
+                            .px(px(space::S_1))
+                            .flex()
+                            .items_center()
+                            .child(if lat_points.len() >= 2 {
+                                sparkline(t, lat_points, t.chart_series[0], tsize::CONTROL_MD, has_session)
+                            } else {
+                                sm(t.text_tertiary, "Step to plot").into_any_element()
+                            }),
                     ),
                 ),
+            ),
         );
 
         // Main interactive stage + Action Pad
@@ -467,25 +465,17 @@ impl FoloApp {
                     let hi = high.get(axis).copied().unwrap_or(1.0);
                     let cur = continuous_vals.get(axis).copied().unwrap_or(0.0).clamp(lo, hi);
                     let label = names.get(axis).cloned().unwrap_or_else(|| format!("Axis {axis}"));
-                    let dec =
-                        ui.sec(&format!("world-cont-dec-{axis}"), "−0.25", None, move |this, _, cx| {
+                    let mut axis_btn = |suf: &str, lbl: &'static str, op: fn(f32) -> f32| {
+                        ui.sec(&format!("world-cont-{suf}-{axis}"), lbl, None, move |this, _, cx| {
                             if let Some(slot) = this.world.continuous_values.get_mut(axis) {
-                                *slot = (*slot - 0.25).clamp(lo, hi);
+                                *slot = op(*slot).clamp(lo, hi);
                             }
                             cx.notify();
-                        });
-                    let zero = ui.sec(&format!("world-cont-zero-{axis}"), "0", None, move |this, _, cx| {
-                        if let Some(slot) = this.world.continuous_values.get_mut(axis) {
-                            *slot = 0.0f32.clamp(lo, hi);
-                        }
-                        cx.notify();
-                    });
-                    let inc = ui.sec(&format!("world-cont-inc-{axis}"), "+0.25", None, move |this, _, cx| {
-                        if let Some(slot) = this.world.continuous_values.get_mut(axis) {
-                            *slot = (*slot + 0.25).clamp(lo, hi);
-                        }
-                        cx.notify();
-                    });
+                        })
+                    };
+                    let dec = axis_btn("dec", "−0.25", |v| v - 0.25);
+                    let zero = axis_btn("zero", "0", |_| 0.0);
+                    let inc = axis_btn("inc", "+0.25", |v| v + 0.25);
                     rows.push(
                         hstack(space::S_2)
                             .child(div().w(px(space::S_16 + space::S_6)).child(sm(t.text_secondary, label)))

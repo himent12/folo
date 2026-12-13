@@ -111,7 +111,7 @@ impl FoloApp {
                     cx.notify();
                 })
             });
-            let note = u.text_field(note_input, 420., false, false);
+            let note = u.text_field(&t, note_input, 420., false, false);
             let who = agents.iter().find(|a| a.id == agent).map_or("the agent", |a| a.name.as_str());
             let (ask_label, ask_off): (SharedString, Option<&'static str>) = if agents.is_empty() {
                 ("Ask".into(), Some("Install Claude Code, Codex or Antigravity on the server's machine"))

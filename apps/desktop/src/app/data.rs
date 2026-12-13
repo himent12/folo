@@ -793,8 +793,7 @@ mod tests {
     use std::sync::mpsc::channel;
 
     use crate::api::{Loss, RunEvent, RunStatus, Step, Subscription};
-    use crate::app::Route;
-    use crate::app::tests::{drive, open};
+    use crate::app::{Route, test_helpers::AppHarness};
 
     fn make_step(step: u64, spe: u64, epochs: u32) -> RunEvent {
         RunEvent::Step(Step {
@@ -811,66 +810,57 @@ mod tests {
 
     #[test]
     fn idle_pages_skip_noop_step_rebuilds_while_live_views_notify_every_step() {
-        let (mut app, window) = open();
+        let mut h = AppHarness::open();
         let (tx, rx) = channel();
         let (sub, _cancel) = Subscription::new(rx);
-        let (live_id, start_step, spe, epochs) = drive(&mut app, window, |this, w, cx| {
-            let live = this.store.live_run().expect("mock has a live run").clone();
+        let (live_id, start_step, spe, epochs) = h.drive(|this, w, cx| {
+            let live = this.store.live_run().unwrap().clone();
             this.subscriptions.insert(live.id.clone(), sub);
             this.last_scale_factor = 1.5;
             this.navigate(Route::Settings, w, cx);
             (live.id, live.step, live.steps_per_epoch, live.epochs)
         });
-        assert_eq!((spe, epochs), (100, 100));
-
         let mut settings_notifies = 0usize;
         for delta in 1..=40 {
             tx.send(make_step(start_step + delta, spe, epochs)).unwrap();
-            if drive(&mut app, window, |this, _, cx| this.drain_streams(cx)) {
+            if h.drive(|this, _, cx| this.drain_streams(cx)) {
                 settings_notifies += 1;
             }
         }
-        assert_eq!(
-            drive(&mut app, window, |this, _, _| this.store.run(&live_id).unwrap().step),
-            start_step + 40
-        );
+        assert_eq!(h.read(|t| t.store.run(&live_id).unwrap().step), start_step + 40);
         assert!((1..=3).contains(&settings_notifies), "got {settings_notifies}");
 
         for route in [Route::Run(live_id.clone()), Route::Overview] {
-            drive(&mut app, window, |this, w, cx| this.navigate(route.clone(), w, cx));
+            h.drive(|this, w, cx| this.navigate(route.clone(), w, cx));
             for i in 1..=5 {
-                let next = drive(&mut app, window, |this, _, _| this.store.run(&live_id).unwrap().step + 1);
+                let next = h.read(|t| t.store.run(&live_id).unwrap().step + 1);
                 tx.send(make_step(next, spe, epochs)).unwrap();
-                assert!(drive(&mut app, window, |this, _, cx| this.drain_streams(cx)), "{route:?} tick {i}");
+                assert!(h.drive(|this, _, cx| this.drain_streams(cx)), "{route:?} tick {i}");
             }
         }
-
-        let set_progress = |this: &mut crate::app::FoloApp, id: &str, epochs, spe, step, epoch| {
+        let set_prog = |this: &mut crate::app::FoloApp, id: &str, ep, spe, step, e| {
             let r = this.store.runs.ready_mut().unwrap().iter_mut().find(|r| r.id == id).unwrap();
-            (r.epochs, r.steps_per_epoch, r.step, r.epoch) = (epochs, spe, step, epoch);
+            (r.epochs, r.steps_per_epoch, r.step, r.epoch) = (ep, spe, step, e);
         };
-
-        drive(&mut app, window, |this, w, cx| {
+        h.drive(|this, w, cx| {
             this.navigate(Route::Settings, w, cx);
-            set_progress(this, &live_id, 5, 10, 10, 1);
+            set_prog(this, &live_id, 5, 10, 10, 1);
         });
         for s in 11..=15 {
             tx.send(make_step(s, 10, 5)).unwrap();
-            assert!(drive(&mut app, window, |this, _, cx| this.drain_streams(cx)), "step {s}");
+            assert!(h.drive(|this, _, cx| this.drain_streams(cx)), "step {s}");
         }
-
-        drive(&mut app, window, |this, w, cx| {
-            this.last_scale_factor = 1.0;
-            this.sidebar_collapsed = true;
+        h.drive(|this, w, cx| {
+            (this.last_scale_factor, this.sidebar_collapsed) = (1.0, true);
             this.navigate(Route::Runs, w, cx);
-            set_progress(this, &live_id, 10, 100, 20, 1);
+            set_prog(this, &live_id, 10, 100, 20, 1);
         });
         tx.send(make_step(22, 100, 10)).unwrap();
-        assert!(drive(&mut app, window, |this, _, cx| this.drain_streams(cx)));
+        assert!(h.drive(|this, _, cx| this.drain_streams(cx)));
 
         let (tx2, rx2) = channel();
         let (sub2, _cancel2) = Subscription::new(rx2);
-        let other_id = drive(&mut app, window, |this, w, cx| {
+        let other_id = h.drive(|this, w, cx| {
             let other = this.store.runs.ready_mut().unwrap().iter_mut().find(|r| r.id != live_id).unwrap();
             (other.status, other.epochs, other.steps_per_epoch, other.step, other.epoch) =
                 (RunStatus::Running, 10, 100, 20, 1);
@@ -880,7 +870,7 @@ mod tests {
             id
         });
         tx2.send(make_step(30, 100, 10)).unwrap();
-        assert!(drive(&mut app, window, |this, _, cx| this.drain_streams(cx)));
-        assert_eq!(drive(&mut app, window, |this, _, _| this.store.run(&other_id).unwrap().step), 30);
+        assert!(h.drive(|this, _, cx| this.drain_streams(cx)));
+        assert_eq!(h.read(|t| t.store.run(&other_id).unwrap().step), 30);
     }
 }

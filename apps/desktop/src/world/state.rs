@@ -246,13 +246,10 @@ impl WorldState {
 
     /// True if any inline World form text field currently holds focus.
     pub fn any_input_focused(&self, window: &Window, cx: &App) -> bool {
-        self.synth_form.as_ref().is_some_and(|f| f.name.read(cx).focus_handle(cx).is_focused(window))
+        let focused = |e: &Entity<TextInput>| e.read(cx).focus_handle(cx).is_focused(window);
+        self.synth_form.as_ref().is_some_and(|f| focused(&f.name))
             || self.new_run_form.as_ref().is_some_and(|f| {
-                f.name.read(cx).focus_handle(cx).is_focused(window)
-                    || f.width_input.read(cx).focus_handle(cx).is_focused(window)
-                    || f.height_input.read(cx).focus_handle(cx).is_focused(window)
-                    || f.vae_id.read(cx).focus_handle(cx).is_focused(window)
-                    || f.hours_input.read(cx).focus_handle(cx).is_focused(window)
+                [&f.name, &f.width_input, &f.height_input, &f.vae_id, &f.hours_input].into_iter().any(focused)
             })
     }
 
@@ -263,15 +260,9 @@ impl WorldState {
 
     /// Drops the current counterfactual rollout and returns its decoded textures for GPU release.
     pub fn take_rollout_textures(&mut self) -> Vec<Arc<RenderImage>> {
-        let mut out = Vec::new();
-        if let Some(r) = self.rollout.take() {
-            for b in r.branches {
-                if let Some(img) = b.decoded {
-                    out.push(img);
-                }
-            }
-        }
-        out
+        self.rollout
+            .take()
+            .map_or_else(Vec::new, |r| r.branches.into_iter().filter_map(|b| b.decoded).collect())
     }
 
     /// Collects all currently held `RenderImage` textures so they can be dropped cleanly.
@@ -283,58 +274,49 @@ impl WorldState {
         out
     }
 
+    fn push_capped(buf: &mut Vec<f32>, v: f32) {
+        buf.push(v);
+        if buf.len() > 48 {
+            buf.remove(0);
+        }
+    }
+
     /// Pushes a latency sample (capped at 48 points) for the Playground sparkline.
     pub fn push_latency(&mut self, ms: f64) {
         if ms.is_finite() && ms >= 0.0 {
-            self.latency_history.push(ms as f32);
-            if self.latency_history.len() > 48 {
-                self.latency_history.remove(0);
-            }
+            Self::push_capped(&mut self.latency_history, ms as f32);
         }
     }
 
     /// Pushes a reward sample (capped at 48 points).
     pub fn push_reward(&mut self, r: f32) {
         if r.is_finite() {
-            self.reward_history.push(r);
-            if self.reward_history.len() > 48 {
-                self.reward_history.remove(0);
-            }
+            Self::push_capped(&mut self.reward_history, r);
+        }
+    }
+
+    fn apply_continuous(&mut self, space: &WorldActionSpace, reset: bool) {
+        let WorldActionSpace::Continuous { dim, low, high, .. } = space else {
+            return self.continuous_values.clear();
+        };
+        let n = *dim as usize;
+        if reset || self.continuous_values.len() != n {
+            self.continuous_values.clear();
+            self.continuous_values.resize(n, 0.0);
+        }
+        for (i, slot) in self.continuous_values.iter_mut().enumerate() {
+            *slot = slot.clamp(low.get(i).copied().unwrap_or(-1.0), high.get(i).copied().unwrap_or(1.0));
         }
     }
 
     /// Ensures `continuous_values` matches `space` dimensions and bounds.
     pub fn sync_continuous_for(&mut self, space: &WorldActionSpace) {
-        if let WorldActionSpace::Continuous { dim, low, high, .. } = space {
-            let n = *dim as usize;
-            if self.continuous_values.len() != n {
-                self.reset_continuous_for(space);
-            } else {
-                for (i, slot) in self.continuous_values.iter_mut().enumerate() {
-                    let lo = low.get(i).copied().unwrap_or(-1.0);
-                    let hi = high.get(i).copied().unwrap_or(1.0);
-                    *slot = slot.clamp(lo, hi);
-                }
-            }
-        } else {
-            self.continuous_values.clear();
-        }
+        self.apply_continuous(space, false);
     }
 
     /// Resets `continuous_values` to clamped zeroes for `space` (used when switching models).
     pub fn reset_continuous_for(&mut self, space: &WorldActionSpace) {
-        if let WorldActionSpace::Continuous { dim, low, high, .. } = space {
-            let n = *dim as usize;
-            self.continuous_values = (0..n)
-                .map(|i| {
-                    let lo = low.get(i).copied().unwrap_or(-1.0);
-                    let hi = high.get(i).copied().unwrap_or(1.0);
-                    0.0f32.clamp(lo, hi)
-                })
-                .collect();
-        } else {
-            self.continuous_values.clear();
-        }
+        self.apply_continuous(space, true);
     }
 
     /// Returns the currently selected runnable world model (excluding registered VAE codecs),

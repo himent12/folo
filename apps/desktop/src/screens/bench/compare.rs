@@ -490,6 +490,7 @@ impl FoloApp {
             if let Some((idx, err)) = failed.first() {
                 let (bid, eid, name) = (b.id.clone(), shown[*idx].id.clone(), shown[*idx].name.clone());
                 let empty = u.retry_empty(
+                    &t,
                     &format!("bench-cmp-res-retry-{eid}"),
                     &format!("Could not load result for {name}"),
                     &err.message,
@@ -504,7 +505,7 @@ impl FoloApp {
         let failed_banner = (!failed.is_empty()).then(|| {
             let box_el = vpad(8., 16., 10.).children(failed.iter().map(|(idx, err)| {
                 let (bid, eid, name) = (b.id.clone(), shown[*idx].id.clone(), shown[*idx].name.clone());
-                let retry = u.btn(
+                let retry = u.sec(
                     &format!("bench-cmp-res-retry-{eid}"),
                     "Retry",
                     Some("icons/refresh-cw.svg"),

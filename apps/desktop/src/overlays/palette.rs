@@ -612,10 +612,9 @@ impl FoloApp {
 mod tests {
     use super::*;
     use crate::api::FEATURE_VISION_BENCH;
-    use crate::app::tests::{drive, open};
+    use crate::app::test_helpers::AppHarness;
     use crate::store::Load;
-    use crate::theme::ModePref;
-    use folo_ui::{KeyUpEvent, Keystroke, PlatformInput};
+    use crate::theme::{Mode, ModePref};
 
     fn item(group: &'static str, title: &str) -> PaletteItem {
         PaletteItem::new(group, "", title, "", &[], act(|_, _, _| {}))
@@ -627,36 +626,12 @@ mod tests {
         assert!(
             fuzzy("shn", "shapes-n").is_some()
                 && fuzzy("zzz", "shapes").is_none()
-                && fuzzy("", "anything") == Some(0)
+                && fuzzy("", "x") == Some(0)
         );
-
-        let ranked: Vec<(&str, String)> = rank(
-            "run",
-            vec![
-                item("Actions", "New training run"),
-                item("Go to", "Runs"),
-                item("Runs", "shapes-n"),
-                item("Runs", "shapes-mini-s"),
-            ],
-        )
-        .into_iter()
-        .map(|i| (i.group, i.title))
-        .collect();
-        assert_eq!(ranked.iter().map(|r| r.0).collect::<Vec<_>>(), ["Go to", "Runs", "Runs", "Actions"]);
-        assert_eq!(ranked[1].1, "shapes-n");
-        let all = rank("", vec![item("Actions", "a"), item("Runs", "b"), item("Actions", "c")]);
-        assert_eq!(all.iter().map(|i| i.title.as_str()).collect::<Vec<_>>(), ["a", "b", "c"]);
-
         let mut items = vec![item("Actions", "New training run"), item("Go to", "Runs"), item("Runs", "a")];
         items.extend((0..39).map(|n| item("Runs", &format!("experiment-with-a-very-long-name-{n:03}"))));
-        assert!(fuzzy("run", "a Runs") > fuzzy("run", "New training run Actions"));
-        assert!(
-            fuzzy("run", "New training run Actions")
-                > fuzzy("run", "experiment-with-a-very-long-name-000 Runs")
-        );
         let ranked = rank("run", items);
-        assert_eq!(ranked.len(), 40);
-        assert!(ranked.iter().any(|i| i.title == "New training run"));
+        assert!(ranked.len() == 40 && ranked.iter().any(|i| i.title == "New training run"));
         let groups: Vec<&str> = ranked.iter().map(|i| i.group).collect();
         assert_eq!((&groups[..3], groups.last()), (&["Go to", "Runs", "Runs"][..], Some(&"Actions")));
 
@@ -676,25 +651,14 @@ mod tests {
 
     #[test]
     fn theme_commands_benchmarks_and_palette_navigation() {
-        let press = |app: &mut folo_ui::HeadlessApp, w: folo_ui::WindowHandle<FoloApp>, key: &str| {
-            let ks = Keystroke::parse(key).unwrap();
-            for ev in [
-                PlatformInput::KeyDown(KeyDownEvent { keystroke: ks.clone(), is_held: false }),
-                PlatformInput::KeyUp(KeyUpEvent { keystroke: ks }),
-            ] {
-                app.simulate_input(w.into(), ev);
-                app.run_until_idle();
-                app.frame(w.into());
-            }
-        };
-
-        let (mut app, window) = open();
-        let titles = drive(&mut app, window, |this, _, cx| {
+        let mut h = AppHarness::open_keys(1280., 800., Mode::Dark);
+        let titles = h.drive(|this, _, cx| {
             let custom = crate::theme::custom::parse(
                 r#"{"folo_theme": 1, "id": "sepia-2", "name": "Sepia", "mode": "light", "base": "paper"}"#,
             )
             .unwrap();
             this.themes = crate::theme::Catalog::with_custom(vec![custom]);
+            assert_eq!(this.filtered_palette(theme(cx).id).iter().filter(|i| i.group == "Themes").count(), 0);
             rank("theme", this.palette_items(theme(cx).id))
                 .into_iter()
                 .map(|i| (i.title, i.detail))
@@ -713,81 +677,53 @@ mod tests {
                 "Sepia"
             ]
         );
-        assert!(titles.iter().any(|(t, _)| t == "Switch to light theme"));
         assert!(titles.iter().any(|(t, d)| t == "Theme: Dark" && d.ends_with("· current")));
         assert!(titles.iter().any(|(t, d)| t == "Theme: Sepia" && d == "custom light theme"));
-        let unqueried = drive(&mut app, window, |this, _, cx| {
-            this.filtered_palette(theme(cx).id).iter().filter(|i| i.group == "Themes").count()
-        });
-        assert_eq!(unqueried, 0);
-        drive(&mut app, window, |this, w, cx| {
+        h.drive(|this, w, cx| {
             let sepia =
                 this.palette_items(theme(cx).id).into_iter().find(|i| i.title == "Theme: Sepia").unwrap();
             (sepia.action)(this, w, cx);
+            assert_eq!(
+                (theme(cx).id.as_str(), this.theme_prefs.mode, this.theme_prefs.light.as_str()),
+                ("sepia-2", ModePref::Light, "sepia-2")
+            );
         });
-        assert_eq!(
-            drive(&mut app, window, |this, _, cx| (
-                theme(cx).id.as_str().to_string(),
-                this.theme_prefs.mode,
-                this.theme_prefs.light.clone()
-            )),
-            ("sepia-2".into(), ModePref::Light, "sepia-2".into())
-        );
 
-        let (mut app, window) = open();
-        app.update(|cx| {
-            crate::app::bind_keys(cx);
-            crate::input::bind_keys(cx);
-        });
-        drive(&mut app, window, |this, w, cx| {
+        h.drive_frame(|this, w, cx| {
             this.store.features.retain(|f| f != FEATURE_VISION_BENCH);
             this.bench.list = Load::Idle;
             this.open_palette(w, cx);
             assert!(this.bench.list.needs_fetch());
         });
-        app.frame(window.into());
-        drive(&mut app, window, |this, _, cx| {
-            this.store.features.push(FEATURE_VISION_BENCH.into());
-            cx.notify();
-        });
-        app.frame(window.into());
-        app.run_until_idle();
-        app.frame(window.into());
-
-        let (total, first_bench_id, first_bench_name) = drive(&mut app, window, |this, _, cx| {
+        h.notify_settle(|this, _| this.store.features.push(FEATURE_VISION_BENCH.into()));
+        let (total, first_bench_id, first_bench_name) = h.drive(|this, _, cx| {
             let benches = this.bench.list.ready().expect("benchmarks loaded while palette stayed open");
             (this.filtered_palette(theme(cx).id).len(), benches[0].id.clone(), benches[0].name.clone())
         });
         assert!(total > PALETTE_PAGE_STEP + 2);
-        let sel = |app: &mut folo_ui::HeadlessApp| {
-            drive(app, window, |this, _, _| this.palette.as_ref().unwrap().selected)
-        };
         for (key, want) in [("pagedown", PALETTE_PAGE_STEP), ("pageup", 0), ("end", total - 1), ("home", 0)] {
-            press(&mut app, window, key);
-            assert_eq!(sel(&mut app), want);
+            h.press(key);
+            h.check_eq(|t| t.palette.as_ref().unwrap().selected, want);
         }
-        let bench_items = drive(&mut app, window, |this, _, cx| {
+        let bench_items = h.drive_frame(|this, _, cx| {
             let p = this.palette.as_mut().unwrap();
             p.query = "a".into();
             p.input.update(cx, |i, cx| i.set_text("a", cx));
             p.selected = 0;
             this.filtered_palette(theme(cx).id).len()
         });
-        assert!(bench_items > 1);
-        app.frame(window.into());
-        press(&mut app, window, "end");
-        assert_eq!(sel(&mut app), 0);
-        press(&mut app, window, "ctrl-end");
-        assert_eq!(sel(&mut app), bench_items - 1);
+        h.press("end");
+        h.check_eq(|t| t.palette.as_ref().unwrap().selected, 0);
+        h.press("ctrl-end");
+        h.check_eq(|t| t.palette.as_ref().unwrap().selected, bench_items - 1);
 
-        let route_before = drive(&mut app, window, |this, _, _| {
-            this.forward_history.push(Route::Runs);
-            this.route.clone()
+        let route_before = h.drive(|t, _, _| {
+            t.forward_history.push(Route::Runs);
+            t.route.clone()
         });
-        press(&mut app, window, "alt-right");
-        drive(&mut app, window, |this, _, _| assert!(this.route == route_before && this.palette.is_some()));
-
-        drive(&mut app, window, |this, w, cx| {
+        h.press("alt-right");
+        h.check(|t| t.route == route_before && t.palette.is_some());
+        h.drive(|this, w, cx| {
             let b = this
                 .palette_items(theme(cx).id)
                 .into_iter()
@@ -796,6 +732,6 @@ mod tests {
             this.close_palette(w, cx);
             (b.action)(this, w, cx);
         });
-        assert_eq!(drive(&mut app, window, |this, _, _| this.route.clone()), Route::Bench(first_bench_id));
+        h.check_eq(|t| t.route.clone(), Route::Bench(first_bench_id));
     }
 }

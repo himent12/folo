@@ -385,7 +385,7 @@ impl FoloApp {
             let mut ui = self.ui_ctx(window, cx);
             let x_switch = show_x_switch.then(|| {
                 let all = format!("All {}", r.epochs);
-                ui.seg("run-x-fit", &["So far", &all], usize::from(planned), |this, i, _, _| {
+                ui.seg("run-x-fit", &["So far", &all], usize::from(planned), |this, i, _| {
                     this.run_x_fit = Some(i == 0)
                 })
                 .tooltip(tip("The x axis of every chart: the epochs trained, or the planned run", None))

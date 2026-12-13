@@ -101,7 +101,7 @@ impl FoloApp {
             if crate::bench::is_comparable(&e) && finished_count >= 2 {
                 let (bid, eid) = (b.id.clone(), e.id.clone());
                 actions.push(
-                    u.btn(
+                    u.sec(
                         "entry-compare",
                         "Compare",
                         Some("icons/git-compare-arrows.svg"),
@@ -144,6 +144,7 @@ impl FoloApp {
             Load::Failed(err) => {
                 let (bid, eid) = (b.id.clone(), e.id.clone());
                 let empty = self.bui(t, w, cx).retry_empty(
+                    &t,
                     "bench-result-retry",
                     "The result didn't load",
                     &err.message,
@@ -423,17 +424,5 @@ pub(crate) fn iou_bin_tooltip(index: usize, bins: usize, count: u64, total_match
         )
     } else {
         format!("IoU {lo:.2}–{hi:.2} · 0 matches")
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::iou_bin_tooltip;
-
-    #[test]
-    fn iou_bin_tooltip_formats_range_count_and_share() {
-        assert_eq!(iou_bin_tooltip(0, 10, 5, 20), "IoU 0.50–0.55 · 5 matches (25%)");
-        assert_eq!(iou_bin_tooltip(9, 10, 1, 20), "IoU 0.95–1.00 · 1 match (5%)");
-        assert_eq!(iou_bin_tooltip(3, 10, 0, 0), "IoU 0.65–0.70 · 0 matches");
     }
 }

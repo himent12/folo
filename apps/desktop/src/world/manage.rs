@@ -25,25 +25,38 @@ impl FoloApp {
         cx.notify();
     }
 
-    pub fn ensure_world_episodes(&mut self, dataset_id: &str, cx: &mut Context<Self>) {
+    fn ensure_world_cached<T: Send + 'static>(
+        &mut self,
+        id: &str,
+        map: fn(&mut super::WorldState) -> &mut std::collections::HashMap<String, Load<T>>,
+        call: impl FnOnce(&dyn Backend, &str) -> ApiResult<T> + Send + 'static,
+        cx: &mut Context<Self>,
+    ) {
         if !self.world_on() || self.hold_loading {
             return;
         }
-        if !self.world.episodes.get(dataset_id).is_none_or(|l| l.needs_fetch()) {
+        if !map(&mut self.world).get(id).is_none_or(|l| l.needs_fetch()) {
             return;
         }
-        let id = dataset_id.to_string();
-        let key = id.clone();
-        let epoch = self.world.epoch;
-        self.world.episodes.insert(id.clone(), Load::Loading);
+        let (req_id, key, epoch) = (id.to_string(), id.to_string(), self.world.epoch);
+        map(&mut self.world).insert(req_id.clone(), Load::Loading);
         self.fetch(
             cx,
-            move |api| api.world_episodes(&id, None, 0, 24),
+            move |api| call(api, &req_id),
             move |this, r, _| {
                 if this.world.epoch == epoch {
-                    this.world.episodes.insert(key, r.into());
+                    map(&mut this.world).insert(key, r.into());
                 }
             },
+        );
+    }
+
+    pub fn ensure_world_episodes(&mut self, dataset_id: &str, cx: &mut Context<Self>) {
+        self.ensure_world_cached(
+            dataset_id,
+            |w| &mut w.episodes,
+            |api, id| api.world_episodes(id, None, 0, 24),
+            cx,
         );
     }
 
@@ -127,44 +140,53 @@ impl FoloApp {
         );
     }
 
-    pub fn world_delete_dataset(&mut self, id: String, cx: &mut Context<Self>) {
-        if !self.world.deleting_datasets.insert(id.clone()) {
+    fn world_busy_op<T: Send + 'static>(
+        &mut self,
+        key: String,
+        set: fn(&mut super::WorldState) -> &mut std::collections::HashSet<String>,
+        call: impl FnOnce(&dyn Backend) -> ApiResult<T> + Send + 'static,
+        on_ok: impl FnOnce(&mut Self, T, &mut Context<Self>) + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        if !set(&mut self.world).insert(key.clone()) {
             return;
         }
         let epoch = self.world.epoch;
-        let req_id = id.clone();
         cx.notify();
-        self.fetch(
-            cx,
+        self.fetch(cx, call, move |this, r, cx| {
+            if this.world.epoch != epoch {
+                return;
+            }
+            set(&mut this.world).remove(&key);
+            match r {
+                Ok(v) => on_ok(this, v, cx),
+                Err(e) => this.toast_api_err(e, cx),
+            }
+        });
+    }
+
+    pub fn world_delete_dataset(&mut self, id: String, cx: &mut Context<Self>) {
+        let req_id = id.clone();
+        self.world_busy_op(
+            id.clone(),
+            |w| &mut w.deleting_datasets,
             move |api| api.world_delete_dataset(&req_id),
-            move |this, r, cx| {
-                if this.world.epoch != epoch {
-                    return;
+            move |this, (), cx| {
+                if let Some(list) = this.world.datasets.ready_mut() {
+                    list.datasets.retain(|d| d.id != id);
                 }
-                this.world.deleting_datasets.remove(&id);
-                match r {
-                    Ok(()) => {
-                        if let Some(list) = this.world.datasets.ready_mut() {
-                            list.datasets.retain(|d| d.id != id);
-                        }
-                        this.world.episodes.remove(&id);
-                        if this.world.selected_dataset_id.as_deref() == Some(id.as_str()) {
-                            let next_id = this
-                                .world
-                                .datasets
-                                .ready()
-                                .and_then(|l| l.datasets.first())
-                                .map(|d| d.id.clone());
-                            this.world.selected_dataset_id = next_id.clone();
-                            if let Some(next_id) = next_id {
-                                this.ensure_world_episodes(&next_id, cx);
-                            }
-                        }
-                        this.toast(Tone::Info, "World dataset removed", None, cx);
+                this.world.episodes.remove(&id);
+                if this.world.selected_dataset_id.as_deref() == Some(id.as_str()) {
+                    let next =
+                        this.world.datasets.ready().and_then(|l| l.datasets.first()).map(|d| d.id.clone());
+                    this.world.selected_dataset_id = next.clone();
+                    if let Some(n) = next {
+                        this.ensure_world_episodes(&n, cx);
                     }
-                    Err(e) => this.toast_api_err(e, cx),
                 }
+                this.toast(Tone::Info, "World dataset removed", None, cx);
             },
+            cx,
         );
     }
 
@@ -177,25 +199,7 @@ impl FoloApp {
     }
 
     pub fn ensure_world_run_metrics(&mut self, run_id: &str, cx: &mut Context<Self>) {
-        if !self.world_on() || self.hold_loading {
-            return;
-        }
-        if !self.world.run_metrics.get(run_id).is_none_or(|l| l.needs_fetch()) {
-            return;
-        }
-        let id = run_id.to_string();
-        let key = id.clone();
-        let epoch = self.world.epoch;
-        self.world.run_metrics.insert(id.clone(), Load::Loading);
-        self.fetch(
-            cx,
-            move |api| api.world_run_metrics(&id),
-            move |this, r, _| {
-                if this.world.epoch == epoch {
-                    this.world.run_metrics.insert(key, r.into());
-                }
-            },
-        );
+        self.ensure_world_cached(run_id, |w| &mut w.run_metrics, |api, id| api.world_run_metrics(id), cx);
     }
 
     pub fn world_open_new_run_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -207,33 +211,40 @@ impl FoloApp {
         let vae_id = text_input("Optional registered WorldVae ID (leave blank for pixel space)", "", cx);
         let default_hours = folo_api::DEFAULT_MAX_HOURS;
         let hours_input = text_input("12", hours_value(default_hours), cx);
-        let sub_w = cx.subscribe(&width_input, |this: &mut FoloApp, _, InputEvent::Changed(s), cx| {
-            if let Some(f) = this.world.new_run_form.as_mut() {
-                match parse_world_dim(s) {
-                    Some(v) => (f.width, f.width_invalid) = (v, false),
-                    None => f.width_invalid = true,
+        let sub_field = |input: &folo_ui::Entity<crate::input::TextInput>,
+                         apply: fn(&mut WorldNewRunForm, &str),
+                         cx: &mut Context<Self>| {
+            cx.subscribe(input, move |this: &mut FoloApp, _, InputEvent::Changed(s), cx| {
+                if let Some(f) = this.world.new_run_form.as_mut() {
+                    apply(f, s);
+                    cx.notify();
                 }
-                cx.notify();
-            }
-        });
-        let sub_h = cx.subscribe(&height_input, |this: &mut FoloApp, _, InputEvent::Changed(s), cx| {
-            if let Some(f) = this.world.new_run_form.as_mut() {
-                match parse_world_dim(s) {
-                    Some(v) => (f.height, f.height_invalid) = (v, false),
-                    None => f.height_invalid = true,
-                }
-                cx.notify();
-            }
-        });
-        let sub_hrs = cx.subscribe(&hours_input, |this: &mut FoloApp, _, InputEvent::Changed(s), cx| {
-            if let Some(f) = this.world.new_run_form.as_mut() {
-                match crate::cloud::parse_hours(s) {
-                    Some(h) => (f.max_hours, f.hours_invalid) = (h, false),
-                    None => f.hours_invalid = true,
-                }
-                cx.notify();
-            }
-        });
+            })
+        };
+        let sub_w = sub_field(
+            &width_input,
+            |f, s| match parse_world_dim(s) {
+                Some(v) => (f.width, f.width_invalid) = (v, false),
+                None => f.width_invalid = true,
+            },
+            cx,
+        );
+        let sub_h = sub_field(
+            &height_input,
+            |f, s| match parse_world_dim(s) {
+                Some(v) => (f.height, f.height_invalid) = (v, false),
+                None => f.height_invalid = true,
+            },
+            cx,
+        );
+        let sub_hrs = sub_field(
+            &hours_input,
+            |f, s| match crate::cloud::parse_hours(s) {
+                Some(h) => (f.max_hours, f.hours_invalid) = (h, false),
+                None => f.hours_invalid = true,
+            },
+            cx,
+        );
         window.focus(&name.read(cx).focus_handle(cx));
         self.world.new_run_form = Some(WorldNewRunForm {
             seq: self.world.form_seq,
@@ -435,82 +446,56 @@ impl FoloApp {
     }
 
     pub fn world_stop_run(&mut self, id: String, cx: &mut Context<Self>) {
-        if !self.world.busy_runs.insert(id.clone()) {
-            return;
-        }
-        let epoch = self.world.epoch;
         let req_id = id.clone();
-        cx.notify();
-        self.fetch(
-            cx,
+        self.world_busy_op(
+            id,
+            |w| &mut w.busy_runs,
             move |api| api.world_stop_run(&req_id),
-            move |this, r, cx| {
-                if this.world.epoch != epoch {
-                    return;
+            |this, updated, cx| {
+                let (name, terminal, uid) =
+                    (updated.name.clone(), !updated.status.is_active(), updated.id.clone());
+                if let Some(slot) =
+                    this.world.runs.ready_mut().and_then(|l| l.runs.iter_mut().find(|r| r.id == uid))
+                {
+                    *slot = updated;
                 }
-                this.world.busy_runs.remove(&id);
-                match r {
-                    Ok(updated) => {
-                        let name = updated.name.clone();
-                        let terminal = !updated.status.is_active();
-                        let updated_id = updated.id.clone();
-                        if let Some(list) = this.world.runs.ready_mut()
-                            && let Some(slot) = list.runs.iter_mut().find(|r| r.id == updated.id)
-                        {
-                            *slot = updated;
-                        }
-                        if terminal {
-                            if this.world.selected_run_id.as_deref() == Some(updated_id.as_str()) {
-                                this.refresh_world_run_metrics(&updated_id, cx);
-                            }
-                            this.refresh_world_models(cx);
-                        }
-                        this.toast(Tone::Neutral, format!("Stopped {name}"), None, cx);
+                if terminal {
+                    if this.world.selected_run_id.as_deref() == Some(uid.as_str()) {
+                        this.refresh_world_run_metrics(&uid, cx);
                     }
-                    Err(e) => this.toast_api_err(e, cx),
+                    this.refresh_world_models(cx);
                 }
+                this.toast(Tone::Neutral, format!("Stopped {name}"), None, cx);
             },
+            cx,
         );
     }
 
     pub fn world_delete_run(&mut self, id: String, cx: &mut Context<Self>) {
-        if !self.world.busy_runs.insert(id.clone()) {
-            return;
-        }
-        let epoch = self.world.epoch;
         let req_id = id.clone();
-        cx.notify();
-        self.fetch(
-            cx,
+        self.world_busy_op(
+            id.clone(),
+            |w| &mut w.busy_runs,
             move |api| api.world_delete_run(&req_id),
-            move |this, r, cx| {
-                if this.world.epoch != epoch {
-                    return;
+            move |this, (), cx| {
+                if let Some(list) = this.world.runs.ready_mut() {
+                    list.runs.retain(|r| r.id != id);
                 }
-                this.world.busy_runs.remove(&id);
-                match r {
-                    Ok(()) => {
-                        if let Some(list) = this.world.runs.ready_mut() {
-                            list.runs.retain(|r| r.id != id);
-                        }
-                        this.world.run_metrics.remove(&id);
-                        if this.world.active_run_source.as_ref().is_some_and(|(rid, _)| rid == &id) {
-                            this.world.active_run_source = None;
-                            this.world_invalidate_session(cx);
-                        }
-                        if this.world.selected_run_id.as_deref() == Some(id.as_str()) {
-                            let next_id =
-                                this.world.runs.ready().and_then(|l| l.runs.first()).map(|r| r.id.clone());
-                            this.world.selected_run_id = next_id.clone();
-                            if let Some(next_id) = next_id {
-                                this.ensure_world_run_metrics(&next_id, cx);
-                            }
-                        }
-                        this.toast(Tone::Info, "World run deleted", None, cx);
+                this.world.run_metrics.remove(&id);
+                if this.world.active_run_source.as_ref().is_some_and(|(rid, _)| rid == &id) {
+                    this.world.active_run_source = None;
+                    this.world_invalidate_session(cx);
+                }
+                if this.world.selected_run_id.as_deref() == Some(id.as_str()) {
+                    let next = this.world.runs.ready().and_then(|l| l.runs.first()).map(|r| r.id.clone());
+                    this.world.selected_run_id = next.clone();
+                    if let Some(n) = next {
+                        this.ensure_world_run_metrics(&n, cx);
                     }
-                    Err(e) => this.toast_api_err(e, cx),
                 }
+                this.toast(Tone::Info, "World run deleted", None, cx);
             },
+            cx,
         );
     }
 
@@ -560,33 +545,21 @@ impl FoloApp {
 
     pub fn world_export_model(&mut self, id: String, format: WorldExportFormat, cx: &mut Context<Self>) {
         let key = format!("{id}:{}", format.as_str());
-        if !self.world.exporting_models.insert(key.clone()) {
-            return;
-        }
-        let epoch = self.world.epoch;
         let spec = WorldExportSpec { format, dynamic: false };
-        cx.notify();
-        self.fetch(
-            cx,
+        self.world_busy_op(
+            key,
+            |w| &mut w.exporting_models,
             move |api| api.world_export_model(&id, &spec),
-            move |this, r, cx| {
-                if this.world.epoch != epoch {
-                    return;
-                }
-                this.world.exporting_models.remove(&key);
-                match r {
-                    Ok(res) => {
-                        let (v, u) = bytes(res.bytes);
-                        this.toast(
-                            Tone::Success,
-                            format!("Exported {} ({v} {u})", res.format.label()),
-                            Some(res.path.into()),
-                            cx,
-                        );
-                    }
-                    Err(e) => this.toast_api_err(e, cx),
-                }
+            |this, res, cx| {
+                let (v, u) = bytes(res.bytes);
+                this.toast(
+                    Tone::Success,
+                    format!("Exported {} ({v} {u})", res.format.label()),
+                    Some(res.path.into()),
+                    cx,
+                );
             },
+            cx,
         );
     }
 

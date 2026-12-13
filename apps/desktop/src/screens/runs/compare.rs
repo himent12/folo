@@ -269,10 +269,10 @@ impl FoloApp {
             bar = bar.child(
                 hstack(8.)
                     .pad_xy(10., 6.)
-                    .rounded(px(radius::MD))
-                    .surface(
+                    .surface_box(
                         if is_focused { t.bg_active } else { t.bg_panel },
                         if is_focused || is_base { t.accent_line } else { t.line_default },
+                        radius::MD,
                     )
                     .child(slot_swatch(&t, self.run_compare.styles.slot(&r.id)))
                     .child(
@@ -552,7 +552,7 @@ impl FoloApp {
                     "run-cmp-loss-part",
                     &["Total", "Box", "Cls", "DFL"],
                     PARTS.iter().position(|&p| p == loss_part).unwrap_or(3),
-                    |this, i, _, cx| {
+                    |this, i, cx| {
                         this.run_compare.loss_part = PARTS.get(i).copied().unwrap_or(2);
                         cx.notify();
                     },

@@ -288,7 +288,7 @@ mod tests {
     }
 
     #[test]
-    fn greedy_matching_classifies_tp_fp_fn_and_duplicates() {
+    fn matching_edges_filtering_and_ordering() {
         let st = analyze_entry_image(&entry_img(
             "img_1",
             vec![gt(0, 0., 0., 100., 100.), gt(1, 200., 200., 300., 300.)],
@@ -298,8 +298,7 @@ mod tests {
                 det(0, 0.70, 200., 200., 300., 300.),
             ],
         ));
-        assert_eq!((st.tp, st.fp, st.fn_count), (1, 2, 1));
-        assert_eq!(st.gt_matched, vec![true, false]);
+        assert_eq!((st.tp, st.fp, st.fn_count, st.gt_matched), (1, 2, 1, vec![true, false]));
         assert!(matches!(st.det_matches[0], DetMatch::Tp { gt_index: 0, iou } if (iou - 1.0).abs() < 1e-5));
         assert!(
             matches!(st.det_matches[1], DetMatch::Fp { best_same_class_iou } if best_same_class_iou > 0.99)
@@ -307,35 +306,24 @@ mod tests {
         assert!(
             matches!(st.det_matches[2], DetMatch::Fp { best_same_class_iou } if best_same_class_iou == 0.0)
         );
-        assert!((st.mean_iou.unwrap() - 1.0).abs() < 1e-5);
-    }
-
-    #[test]
-    fn nan_and_degenerate_boxes_never_match_and_ties_match_folo_bench() {
-        assert_eq!(box_iou((f32::NAN, 0., 100., 100.), (0., 0., 200., 100.)), 0.0);
-        assert_eq!(box_iou((0., 0., 0., 100.), (0., 0., 100., 100.)), 0.0);
-        let nan_st = analyze_entry_image(&entry_img(
-            "nan",
-            vec![gt(0, 0., 0., 200., 100.)],
-            vec![det(0, 0.9, f32::NAN, 0., 100., 100.)],
-        ));
-        let nan_score_st = analyze_entry_image(&entry_img(
-            "nan_score",
-            vec![gt(0, 0., 0., 100., 100.)],
-            vec![det(0, f32::NAN, 0., 0., 100., 100.)],
-        ));
-        assert_eq!((nan_st.tp, nan_st.fp, nan_st.fn_count), (0, 1, 1));
-        assert_eq!((nan_score_st.tp, nan_score_st.fp, nan_score_st.fn_count), (0, 1, 1));
-        let tie_st = analyze_entry_image(&entry_img(
+        assert_eq!(
+            (
+                box_iou((f32::NAN, 0., 100., 100.), (0., 0., 200., 100.)),
+                box_iou((0., 0., 0., 100.), (0., 0., 100., 100.))
+            ),
+            (0.0, 0.0)
+        );
+        for d in [det(0, 0.9, f32::NAN, 0., 100., 100.), det(0, f32::NAN, 0., 0., 100., 100.)] {
+            let s = analyze_entry_image(&entry_img("nan", vec![gt(0, 0., 0., 100., 100.)], vec![d]));
+            assert_eq!((s.tp, s.fp, s.fn_count), (0, 1, 1));
+        }
+        let tie = analyze_entry_image(&entry_img(
             "tie",
             vec![gt(0, 0., 0., 100., 100.), gt(0, 50., 0., 150., 100.)],
             vec![det(0, 0.9, 0., 0., 150., 100.), det(0, 0.8, 0., 0., 100., 100.)],
         ));
-        assert_eq!((tie_st.tp, tie_st.fp, tie_st.fn_count), (2, 0, 0));
-    }
+        assert_eq!((tie.tp, tie.fp, tie.fn_count), (2, 0, 0));
 
-    #[test]
-    fn filters_and_orders_entry_images_accurately() {
         let all = vec![
             entry_img("clean", vec![gt(0, 0., 0., 100., 100.)], vec![det(0, 0.9, 0., 0., 100., 100.)]),
             entry_img("low_iou", vec![gt(0, 0., 0., 100., 100.)], vec![det(0, 0.9, 25., 0., 125., 100.)]),

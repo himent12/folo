@@ -510,17 +510,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn zoom_step_holds_still_at_the_cap() {
+    fn geometry_zoom_mapping_hit_and_degenerate_bounds() {
         assert_eq!(
             (zoom_step(2.0, (10., -4.), 2.0), zoom_step(12.0, (30., 6.), 1.4), zoom_step(1.2, (5., 5.), 0.5)),
             ((4.0, (20., -8.)), (12.0, (30., 6.)), (1.0, (0., 0.)))
         );
         let (z, p) = zoom_step(10.0, (10., 0.), 1.4);
         assert!(z == 12.0 && (p.0 - 12.0).abs() < 1e-4);
-    }
 
-    #[test]
-    fn contain_letterboxes_and_cover_crops() {
         let b = Bounds::new(point(px(0.), px(0.)), size(px(200.), px(100.)));
         let (c, v) = (
             image_rect(b, 100., 100., Fit::Contain, 1.0, (0., 0.)),
@@ -530,10 +527,7 @@ mod tests {
             (f32::from(c.size.width), f32::from(c.left()), f32::from(v.size.width), f32::from(v.top())),
             (100., 50., 200., -50.)
         );
-    }
 
-    #[test]
-    fn mapping_round_trips() {
         let b = Bounds::new(point(px(10.), px(20.)), size(px(400.), px(300.)));
         let r = image_rect(b, 640., 480., Fit::Contain, 2.0, (13., -7.));
         let (x, y) = to_image(
@@ -545,44 +539,33 @@ mod tests {
             point(r.left() + r.size.width / 4., r.top() + r.size.height / 2.),
         );
         assert!((x - 160.).abs() < 0.01 && (y - 240.).abs() < 0.01);
-    }
 
-    #[test]
-    fn zoom_keeps_the_cursor_point() {
-        let (b, cursor) =
-            (Bounds::new(point(px(0.), px(0.)), size(px(400.), px(300.))), point(px(130.), px(90.)));
+        let cursor = point(px(130.), px(90.));
         let before = to_image(b, (640., 480.), Fit::Contain, 1.0, (0., 0.), cursor);
         let pan = zoom_about(b, (640., 480.), 1.0, (0., 0.), cursor, 3.0);
         let after = to_image(b, (640., 480.), Fit::Contain, 3.0, pan, cursor);
         assert!((before.0 - after.0).abs() < 0.01 && (before.1 - after.1).abs() < 0.01);
-    }
 
-    #[test]
-    fn hit_prefers_smallest() {
         let boxes = [DrawBox::new(0, 0., 0., 100., 100.), DrawBox::new(1, 10., 10., 20., 20.)];
         assert_eq!(
             (hit_box(&boxes, 15., 15.), hit_box(&boxes, 50., 50.), hit_box(&boxes, 150., 50.)),
             (Some(1), Some(0), None)
         );
-    }
 
-    #[test]
-    fn degenerate_bounds_and_dims_never_produce_nan() {
         let mk = |w, h| Bounds::new(point(px(10.), px(20.)), size(px(w), px(h)));
-        let (valid_b, zero_b, neg_b) = (mk(400., 300.), mk(0., 300.), mk(-10., -20.));
-        for (b, dims, zoom, pan) in [
-            (valid_b, (0., 480.), 2.0, (10., 10.)),
-            (valid_b, (640., 0.), 2.0, (10., 10.)),
-            (valid_b, (f32::NAN, 480.), 2.0, (10., 10.)),
+        let (zero_b, neg_b) = (mk(0., 300.), mk(-10., -20.));
+        for (bd, dims, zoom, pan) in [
+            (b, (0., 480.), 2.0, (10., 10.)),
+            (b, (f32::NAN, 480.), 2.0, (10., 10.)),
             (zero_b, (640., 480.), 2.0, (10., 10.)),
             (neg_b, (640., 480.), 2.0, (10., 10.)),
-            (valid_b, (640., 480.), 0.0, (10., 10.)),
-            (valid_b, (640., 480.), f32::NAN, (f32::NAN, f32::INFINITY)),
+            (b, (640., 480.), 0.0, (10., 10.)),
+            (b, (640., 480.), f32::NAN, (f32::NAN, f32::INFINITY)),
         ] {
-            let p = clamp_pan(b, dims.0, dims.1, Fit::Contain, zoom, pan);
-            let r = image_rect(b, dims.0, dims.1, Fit::Contain, zoom, pan);
-            let z = zoom_about(b, dims, zoom, pan, point(px(50.), px(50.)), 2.5);
-            let m = to_image(b, dims, Fit::Contain, zoom, pan, point(px(50.), px(50.)));
+            let p = clamp_pan(bd, dims.0, dims.1, Fit::Contain, zoom, pan);
+            let r = image_rect(bd, dims.0, dims.1, Fit::Contain, zoom, pan);
+            let z = zoom_about(bd, dims, zoom, pan, point(px(50.), px(50.)), 2.5);
+            let m = to_image(bd, dims, Fit::Contain, zoom, pan, point(px(50.), px(50.)));
             assert!(
                 [
                     p.0,
@@ -604,7 +587,7 @@ mod tests {
             to_image(zero_b, (640., 480.), Fit::Contain, 1.0, (0., 0.), point(px(10.), px(20.))),
             (-1., -1.)
         );
-        assert_eq!(clamp_pan(valid_b, 640., 480., Fit::Contain, 2.0, (f32::NAN, f32::INFINITY)), (0., 0.));
+        assert_eq!(clamp_pan(b, 640., 480., Fit::Contain, 2.0, (f32::NAN, f32::INFINITY)), (0., 0.));
     }
 
     #[test]

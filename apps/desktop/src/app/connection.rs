@@ -525,7 +525,7 @@ impl FoloApp {
 
 #[cfg(test)]
 mod tests {
-    use super::super::tests::{drive, open};
+    use super::super::test_helpers::AppHarness;
     use super::persistable_server_url;
     use crate::api::{ApiError, BenchEntryImagePage};
     use crate::bench::{EntryImages, ImageSort};
@@ -537,11 +537,9 @@ mod tests {
     fn unreachable_err() -> ApiError {
         ApiError::new("server_unreachable", "Could not reach folo serve")
     }
-
     fn server_err() -> ApiError {
         ApiError { status: Some(500), code: "internal".into(), message: "Internal error".into(), hint: None }
     }
-
     fn mk_connect(
         submitting: bool,
         error: Option<ConnectError>,
@@ -558,12 +556,8 @@ mod tests {
         }
     }
 
-    fn mk_entry(page: Load<BenchEntryImagePage>, more_error: Option<ApiError>, seq: u64) -> EntryImages {
-        EntryImages { sort: ImageSort::Worst, page, more: false, more_error, seq }
-    }
-
     #[test]
-    fn persistable_server_url_rejects_credentials_and_bad_addresses() {
+    fn persistable_url_reconnected_reset_and_late_fetch_cleanup() {
         assert_eq!(persistable_server_url(" http://10.0.0.5:7878 "), Some("http://10.0.0.5:7878".into()));
         assert_eq!(
             persistable_server_url("https://folo.internal/api"),
@@ -574,41 +568,47 @@ mod tests {
         {
             assert_eq!(persistable_server_url(bad), None, "{bad}");
         }
-    }
 
-    #[test]
-    #[cfg(windows)]
-    fn accessibility_confirmations_track_the_target_even_if_the_dialog_stays_open() {
-        let (mut app, window) = open();
-        drive(&mut app, window, |this, _, _| {
-            let confirm = |id: &str| Some(Confirm { id: id.into(), busy: false, error: None });
-            this.cloud.disconnect = confirm("c1");
-            let connection = this.control_scope();
-            this.cloud.disconnect = confirm("c2");
-            assert_ne!(this.control_scope(), connection);
-            this.cloud.disconnect = None;
-            this.cloud.terminate = confirm("i1");
-            let instance = this.control_scope();
-            this.cloud.terminate = confirm("i2");
-            assert_ne!(this.control_scope(), instance);
-        });
-    }
-
-    #[test]
-    fn reconnected_clears_unreachable_throughput_cloud_and_bench_loads_and_dialog_errors() {
-        let (mut app, window) = open();
-        drive(&mut app, window, |this, _, cx| {
-            this.throughput = Load::Failed(unreachable_err());
-            this.cloud.providers = Load::Failed(unreachable_err());
-            this.cloud.connections = Load::Failed(unreachable_err());
-            this.cloud.instances = Load::Failed(unreachable_err());
+        let mut h = AppHarness::open();
+        let mk_entry = |page, more_error, seq| EntryImages {
+            sort: ImageSort::Worst,
+            page,
+            more: false,
+            more_error,
+            seq,
+        };
+        h.drive(|this, _, cx| {
+            #[cfg(windows)]
+            {
+                let confirm = |id: &str| Some(Confirm { id: id.into(), busy: false, error: None });
+                this.cloud.disconnect = confirm("c1");
+                let c1 = this.control_scope();
+                this.cloud.disconnect = confirm("c2");
+                assert_ne!(this.control_scope(), c1);
+                (this.cloud.disconnect, this.cloud.terminate) = (None, confirm("i1"));
+                let i1 = this.control_scope();
+                this.cloud.terminate = confirm("i2");
+                assert_ne!(this.control_scope(), i1);
+            }
+            (
+                this.throughput,
+                this.cloud.providers,
+                this.cloud.connections,
+                this.cloud.instances,
+                this.bench.jobs,
+            ) = (
+                Load::Failed(unreachable_err()),
+                Load::Failed(unreachable_err()),
+                Load::Failed(unreachable_err()),
+                Load::Failed(unreachable_err()),
+                Load::Failed(unreachable_err()),
+            );
             this.cloud.offers.insert("c_unreach".into(), Load::Failed(unreachable_err()));
             this.cloud.offers.insert("c_other".into(), Load::Failed(server_err()));
             this.cloud.connect = Some(mk_connect(false, Some(ConnectError::Dialog(unreachable_err())), cx));
             this.cloud.disconnect =
                 Some(Confirm { id: "c1".into(), busy: false, error: Some(unreachable_err()) });
             this.cloud.terminate = Some(Confirm { id: "i1".into(), busy: false, error: Some(server_err()) });
-            this.bench.jobs = Load::Failed(unreachable_err());
             this.bench.previews.insert("b_unreach".into(), Load::Failed(unreachable_err()));
             this.bench.previews.insert("b_other".into(), Load::Failed(server_err()));
             this.bench
@@ -636,28 +636,29 @@ mod tests {
                     && !this.bench.previews.contains_key("b_unreach")
                     && this.bench.previews.contains_key("b_other")
             );
-            assert_eq!(this.cloud.connect.as_ref().unwrap().error, None);
-            assert_eq!(this.cloud.disconnect.as_ref().unwrap().error, None);
-            assert!(this.cloud.terminate.as_ref().unwrap().error.is_some());
-            assert!(!this.bench.entry_images.contains_key(&("b1".into(), "e_fail".into())));
             assert!(
-                this.bench.entry_images.get(&("b1".into(), "e_more".into())).unwrap().more_error.is_none()
+                this.cloud.connect.as_ref().unwrap().error.is_none()
+                    && this.cloud.disconnect.as_ref().unwrap().error.is_none()
+                    && this.cloud.terminate.as_ref().unwrap().error.is_some()
             );
-        });
-        drive(&mut app, window, |this, _, cx| {
-            this.cloud.instances = Load::Ready(Vec::new());
-            this.cloud.instances_failed = true;
+            assert!(
+                !this.bench.entry_images.contains_key(&("b1".into(), "e_fail".into()))
+                    && this
+                        .bench
+                        .entry_images
+                        .get(&("b1".into(), "e_more".into()))
+                        .unwrap()
+                        .more_error
+                        .is_none()
+            );
+
+            (this.cloud.instances, this.cloud.instances_failed) = (Load::Ready(Vec::new()), true);
             this.reconnected(cx);
         });
-        drive(&mut app, window, |this, _, _| {
-            assert!(!this.cloud.instances_failed && this.cloud.instances.ready().is_some());
-        });
-    }
+        h.settle();
+        h.read(|t| assert!(!t.cloud.instances_failed && t.cloud.instances.ready().is_some()));
 
-    #[test]
-    fn late_unreachable_fetch_after_reconnect_clears_cloud_dialog_errors() {
-        let (mut app, window) = open();
-        drive(&mut app, window, |this, _, cx| {
+        h.drive(|this, _, cx| {
             this.cloud.disconnect = Some(Confirm { id: "c1".into(), busy: true, error: None });
             this.cloud.connect = Some(mk_connect(true, None, cx));
             this.fetch(
@@ -676,8 +677,9 @@ mod tests {
             );
             this.reconnected(cx);
         });
-        drive(&mut app, window, |this, _, _| {
-            let (d, c) = (this.cloud.disconnect.as_ref().unwrap(), this.cloud.connect.as_ref().unwrap());
+        h.settle();
+        h.read(|t| {
+            let (d, c) = (t.cloud.disconnect.as_ref().unwrap(), t.cloud.connect.as_ref().unwrap());
             assert!(!d.busy && d.error.is_none() && !c.submitting && c.error.is_none());
         });
     }

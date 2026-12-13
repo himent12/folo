@@ -79,7 +79,7 @@ impl FoloApp {
         let design_here = self.bench.design.as_ref().is_some_and(|f| f.bench == b.id);
         let design_btn = (open && self.agents_on() && !design_here).then(|| {
             let bid = b.id.clone();
-            self.bui(t, w, cx).btn(
+            self.bui(t, w, cx).sec(
                 "bench-design",
                 "Design with an agent",
                 Some("icons/sparkles.svg"),

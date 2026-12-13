@@ -402,3 +402,483 @@ pub fn th(t: &Theme, label: &str) -> Div {
         .whitespace_nowrap()
         .child(label.to_string())
 }
+
+/// Shared zero-wrapper layout, text, sorting, and control-builder helpers used across screens.
+pub(crate) mod kit {
+    use std::cmp::Ordering;
+    use std::fmt::Display;
+    use std::rc::Rc;
+
+    use folo_ui::prelude::FluentBuilder;
+    use folo_ui::{
+        AnyElement, AnyView, Context, Div, Entity, Focusable, FontWeight, Hsla, InteractiveElement,
+        IntoElement, ParentElement, SharedString, Stateful, StatefulInteractiveElement, Styled, Window, div,
+        px,
+    };
+
+    use crate::app::{FoloApp, act};
+    use crate::controls::Btn;
+    use crate::theme::{Theme, radius, ty};
+    use crate::ui::{Ellipsis, StyledExt, Tone, empty_state, panel, text};
+
+    pub trait Str: Into<SharedString> {}
+    impl<T: Into<SharedString>> Str for T {}
+    pub trait AppFn: Fn(&mut FoloApp, &mut Window, &mut Context<FoloApp>) + 'static {}
+    impl<F: Fn(&mut FoloApp, &mut Window, &mut Context<FoloApp>) + 'static> AppFn for F {}
+    pub trait IdxFn: Fn(&mut FoloApp, usize, &mut Context<FoloApp>) + 'static {}
+    impl<F: Fn(&mut FoloApp, usize, &mut Context<FoloApp>) + 'static> IdxFn for F {}
+
+    pub type S = Stateful<Div>;
+    pub type Opt = Option<&'static str>;
+    pub type SelOpts = Vec<(SharedString, Option<SharedString>)>;
+    type Cx<'b> = Context<'b, FoloApp>;
+
+    pub trait ScreenDivExt: Styled {
+        fn col(self) -> Self {
+            self.flex().flex_col()
+        }
+        fn pad(self, p: f32) -> Self {
+            self.p(px(p))
+        }
+        fn pad_xy(self, x: f32, y: f32) -> Self {
+            self.px(px(x)).py(px(y))
+        }
+        fn rule_b(self, t: &Theme) -> Self {
+            self.border_b_1().border_color(t.line_subtle)
+        }
+        fn rule_t(self, t: &Theme) -> Self {
+            self.border_t_1().border_color(t.line_subtle)
+        }
+        fn rule_l(self, t: &Theme) -> Self {
+            self.border_l_1().border_color(t.line_subtle)
+        }
+        fn grow(self) -> Self {
+            self.flex_1().min_w_0()
+        }
+        fn grow_min0(self) -> Self {
+            self.flex_1().min_w_0()
+        }
+        fn full_min0(self) -> Self {
+            self.w_full().min_w_0()
+        }
+        fn w_fix(self, w: f32) -> Self {
+            self.w(px(w)).flex_none()
+        }
+        fn med(self) -> Self {
+            self.font_weight(FontWeight::MEDIUM)
+        }
+        fn mono(self) -> Self {
+            self.font_family(crate::theme::MONO)
+        }
+        fn nw(self) -> Self {
+            self.whitespace_nowrap()
+        }
+        fn wrap(self) -> Self {
+            self.whitespace_normal()
+        }
+        fn row_end(self) -> Self {
+            self.flex().items_center().justify_end()
+        }
+        fn row_between(self, gap: f32) -> Self {
+            self.flex().items_center().justify_between().gap(px(gap))
+        }
+        fn wrap_between(self, gap: f32) -> Self {
+            self.flex().flex_wrap().items_center().justify_between().gap(px(gap))
+        }
+        fn surface_box(self, bg: Hsla, border: Hsla, r: f32) -> Self {
+            self.rounded(px(r)).bg(bg).border_1().border_color(border)
+        }
+    }
+    impl<T: Styled> ScreenDivExt for T {}
+
+    pub trait ClickBgExt: StatefulInteractiveElement + Styled {
+        fn click_bg(self, t: &Theme) -> Self {
+            self.cursor_pointer().hover(|s| s.bg(t.bg_hover)).active(|s| s.bg(t.bg_active))
+        }
+    }
+    impl<T: StatefulInteractiveElement + Styled> ClickBgExt for T {}
+
+    pub fn col() -> Div {
+        div().flex().flex_col()
+    }
+    pub fn row(g: f32) -> Div {
+        div().flex().gap(px(g))
+    }
+    pub fn vstack(g: f32) -> Div {
+        col().gap(px(g))
+    }
+    pub fn hstack(g: f32) -> Div {
+        div().flex().items_center().gap(px(g))
+    }
+    pub fn hwrap(g: f32) -> Div {
+        hstack(g).flex_wrap()
+    }
+    pub fn w_fix(w: f32) -> Div {
+        div().w(px(w)).flex_none()
+    }
+    pub fn r_cell(w: f32, child: impl IntoElement) -> Div {
+        w_fix(w).flex().justify_end().child(child)
+    }
+    pub fn panel_col(t: &Theme) -> Div {
+        panel(t).flex().flex_col().overflow_hidden()
+    }
+    pub fn hover_bg<E: StatefulInteractiveElement + Styled>(t: &Theme, el: E) -> E {
+        el.rounded(px(radius::SM)).click_bg(t)
+    }
+    pub fn dot(c: Hsla) -> Div {
+        dot_px(6., c)
+    }
+    pub fn dot_px(sz: f32, c: Hsla) -> Div {
+        div().size(px(sz)).flex_none().rounded_full().bg(c)
+    }
+    pub fn sm(c: Hsla, s: impl Str) -> Div {
+        text(ty::SM, c).child(s.into())
+    }
+    pub fn sm_tnum(c: Hsla, s: impl Str) -> Div {
+        text(ty::SM, c).tnum().child(s.into())
+    }
+    pub fn sm_wrap(c: Hsla, s: impl Str) -> Div {
+        text(ty::SM, c).whitespace_normal().child(s.into())
+    }
+    pub fn ell_sm(c: Hsla, s: impl Str) -> Div {
+        text(ty::SM, c).min_w_0().ellipsis().child(s.into())
+    }
+    pub fn mono_sm(c: Hsla, s: impl Str) -> Div {
+        text(ty::SM, c).font_family(crate::theme::MONO).child(s.into())
+    }
+    pub fn xs(c: Hsla, s: impl Str) -> Div {
+        text(ty::XS, c).child(s.into())
+    }
+    pub fn xs_tnum(c: Hsla, s: impl Str) -> Div {
+        text(ty::XS, c).tnum().child(s.into())
+    }
+    pub fn tip(
+        s: impl Str,
+        key: Option<&'static str>,
+    ) -> impl Fn(&mut Window, &mut folo_ui::App) -> AnyView + 'static {
+        crate::controls::tip(s, key)
+    }
+    pub fn tip0(s: impl Str) -> impl Fn(&mut Window, &mut folo_ui::App) -> AnyView + 'static {
+        crate::controls::tip(s, None)
+    }
+    pub fn empty_panel(
+        t: &Theme,
+        ic: &'static str,
+        title: &str,
+        body: &str,
+        tone: Tone,
+        action: Option<AnyElement>,
+    ) -> AnyElement {
+        panel(t).child(empty_state(t, ic, title, body, tone).children(action)).into_any_element()
+    }
+    pub fn text_box(
+        t: &Theme,
+        app: &FoloApp,
+        input: Entity<crate::input::TextInput>,
+        mono: bool,
+        h: f32,
+        window: &Window,
+        cx: &Context<FoloApp>,
+    ) -> Div {
+        let fh = input.read(cx).focus_handle(cx);
+        let ring = app.ring(&fh, window);
+        div()
+            .relative()
+            .h(px(h))
+            .px(px(10.))
+            .flex()
+            .items_center()
+            .rounded(px(radius::MD))
+            .bg(t.bg_raised)
+            .border_1()
+            .border_color(if fh.is_focused(window) { t.accent_line } else { t.line_control })
+            .when(mono, |d| d.font_family(crate::theme::MONO))
+            .text_size(px(ty::SM.size))
+            .when(ring, |d| d.child(crate::app::focus_ring(t, radius::MD)))
+            .child(input)
+    }
+    pub fn sync_disabled_focus(app: &FoloApp, key: &'static str, dis: bool, w: &mut Window, cx: &mut Cx<'_>) {
+        let dis_key = format!("{key}-disabled");
+        if dis && app.fh(key, cx).is_focused(w) {
+            w.focus(&app.fh(dis_key, cx));
+        } else if !dis && app.fh(&dis_key, cx).is_focused(w) {
+            w.focus(&app.fh(key, cx));
+        }
+    }
+    pub fn passing_anchor(app: &FoloApp, key: &str, active: bool, cx: &mut Cx<'_>) -> Option<Div> {
+        app.passing_stop(key, active, cx).filter(|_| !active).map(|fh| div().track_focus(&fh))
+    }
+    pub fn nbsp_count(label: &str, count: impl Display) -> String {
+        format!("{label}\u{a0}{count}")
+    }
+    pub fn class_name(classes: &[String], c: usize) -> String {
+        classes.get(c).cloned().unwrap_or_else(|| format!("class {c}"))
+    }
+    /// Compares optional values so `None` always sorts last in both ascending and descending order.
+    pub fn cmp_opt<T>(
+        a: Option<T>,
+        b: Option<T>,
+        desc: bool,
+        cmp: impl FnOnce(&T, &T) -> Ordering,
+    ) -> Ordering {
+        match (a, b) {
+            (Some(av), Some(bv)) if desc => cmp(&bv, &av),
+            (Some(av), Some(bv)) => cmp(&av, &bv),
+            (Some(_), None) => Ordering::Less,
+            (None, Some(_)) => Ordering::Greater,
+            (None, None) => Ordering::Equal,
+        }
+    }
+    pub fn cmp_opt_f32(a: Option<f32>, b: Option<f32>, desc: bool) -> Ordering {
+        cmp_opt(a.filter(|v| v.is_finite()), b.filter(|v| v.is_finite()), desc, f32::total_cmp)
+    }
+    pub fn cmp_opt_f64(a: Option<f64>, b: Option<f64>, desc: bool) -> Ordering {
+        cmp_opt(a.filter(|v| v.is_finite()), b.filter(|v| v.is_finite()), desc, f64::total_cmp)
+    }
+
+    pub struct ScreenUi<'a, 'w, 'c, 'b> {
+        pub app: &'a FoloApp,
+        pub w: &'w Window,
+        pub cx: &'c mut Cx<'b>,
+    }
+
+    impl ScreenUi<'_, '_, '_, '_> {
+        pub fn btn(&mut self, k: &str, l: impl Str, kind: Btn, ic: Opt, f: impl AppFn) -> S {
+            self.app.button(k, l, kind, ic, self.w, self.cx, act(f))
+        }
+        pub fn sec(&mut self, k: &str, l: impl Str, ic: Opt, f: impl AppFn) -> S {
+            self.btn(k, l, Btn::Secondary, ic, f)
+        }
+        pub fn sec_tip(&mut self, k: &str, l: impl Str, ic: Opt, msg: impl Str, f: impl AppFn) -> S {
+            self.sec(k, l, ic, f).tooltip(tip0(msg))
+        }
+        pub fn pri(&mut self, k: &str, l: impl Str, ic: Opt, f: impl AppFn) -> S {
+            self.btn(k, l, Btn::Primary, ic, f)
+        }
+        pub fn plain(&mut self, k: &str, l: impl Str, f: impl AppFn) -> S {
+            self.sec(k, l, None, f)
+        }
+        pub fn retry(&mut self, k: &str, f: impl AppFn) -> S {
+            self.sec(k, "Retry", Some("icons/refresh-cw.svg"), f)
+        }
+        pub fn dis(&mut self, k: &str, l: impl Str, kind: Btn, ic: Opt, why: &'static str) -> S {
+            self.app.button_disabled(k, l, kind, ic, why, self.w, self.cx)
+        }
+        pub fn opt(&mut self, k: &str, l: impl Str, kind: Btn, ic: Opt, off: Opt, f: impl AppFn) -> S {
+            match off {
+                Some(why) => self.dis(k, l, kind, ic, why),
+                None => self.btn(k, l, kind, ic, f),
+            }
+        }
+        pub fn opt_tip(
+            &mut self,
+            k: &str,
+            l: impl Str,
+            kind: Btn,
+            ic: Opt,
+            off: Opt,
+            h: (impl Str, Opt),
+            f: impl AppFn,
+        ) -> S {
+            match off {
+                Some(why) => self.dis(k, l, kind, ic, why),
+                None => self.btn(k, l, kind, ic, f).tooltip(tip(h.0, h.1)),
+            }
+        }
+        pub fn ico(&mut self, k: &str, ic: &'static str, hint: &'static str, f: impl AppFn) -> S {
+            self.app.icon_button(k, ic, hint, self.w, self.cx, act(f))
+        }
+        pub fn seg(&mut self, k: &str, items: &[&str], sel: usize, f: impl IdxFn) -> S {
+            self.app.segmented(k, items, sel, self.w, self.cx, Rc::new(move |this, i, _, cx| f(this, i, cx)))
+        }
+        pub fn seg_bool(
+            &mut self,
+            k: &str,
+            opts: [&str; 2],
+            first: bool,
+            f: impl Fn(&mut FoloApp, bool) + 'static,
+        ) -> S {
+            self.seg(k, &opts, usize::from(!first), move |this, i, cx| {
+                f(this, i == 0);
+                cx.notify();
+            })
+        }
+        pub fn seg_nums(&mut self, k: &str, v: &[u32], suf: &str, i: usize, f: impl IdxFn) -> S {
+            let labels: Vec<String> = v.iter().map(|n| format!("{n}{suf}")).collect();
+            let refs: Vec<&str> = labels.iter().map(String::as_str).collect();
+            self.seg(k, &refs, i, f)
+        }
+        pub fn enum_seg<T: Copy + PartialEq + 'static>(
+            &mut self,
+            k: &str,
+            all: &'static [T],
+            labels: &[&str],
+            cur: T,
+            f: impl Fn(&mut FoloApp, T) + 'static,
+        ) -> S {
+            let sel = all.iter().position(|v| *v == cur).unwrap_or(0);
+            self.seg(k, labels, sel, move |this, i, cx| {
+                f(this, all[i.min(all.len() - 1)]);
+                cx.notify();
+            })
+        }
+        pub fn count_seg<T: Copy + PartialEq + 'static>(
+            &mut self,
+            k: &str,
+            items: &[(T, &str, usize)],
+            cur: T,
+            f: impl Fn(&mut FoloApp, T, &mut Context<FoloApp>) + 'static,
+        ) -> S {
+            let labels: Vec<String> = items.iter().map(|(_, n, c)| nbsp_count(n, c)).collect();
+            let refs: Vec<&str> = labels.iter().map(String::as_str).collect();
+            let vals: Vec<T> = items.iter().map(|(v, _, _)| *v).collect();
+            let sel = vals.iter().position(|v| *v == cur).unwrap_or(0);
+            self.seg(k, &refs, sel, move |this, i, cx| f(this, vals[i], cx))
+        }
+        pub fn select(
+            &mut self,
+            k: &'static str,
+            cur: SharedString,
+            o: SelOpts,
+            sel: usize,
+            f: impl IdxFn,
+        ) -> AnyElement {
+            self.app
+                .select(k, cur, o, sel, self.w, self.cx, Rc::new(move |this, i, _, cx| f(this, i, cx)))
+                .into_any_element()
+        }
+        pub fn sel_with(
+            &mut self,
+            k: &'static str,
+            l: SharedString,
+            opts: SelOpts,
+            cur: usize,
+            off: &[Option<SharedString>],
+            f: impl IdxFn,
+        ) -> AnyElement {
+            self.app.select_with(
+                k,
+                l,
+                opts,
+                cur,
+                off,
+                self.w,
+                self.cx,
+                Rc::new(move |this, i, _, cx| f(this, i, cx)),
+            )
+        }
+        pub fn switch(&mut self, k: &'static str, on: bool, f: impl AppFn) -> S {
+            self.app.switch(k, on, self.w, self.cx, act(f))
+        }
+        pub fn chip(
+            &mut self,
+            k: &str,
+            l: impl Str,
+            on: bool,
+            dot: Option<u32>,
+            n: Option<u64>,
+            f: impl AppFn,
+        ) -> S {
+            self.app.chip(k, l, on, dot, n, self.w, self.cx, act(f))
+        }
+        pub fn chip_tip(&mut self, k: &str, l: impl Str, on: bool, msg: impl Str, f: impl AppFn) -> S {
+            self.chip(k, l, on, None, None, f).tooltip(tip0(msg))
+        }
+        pub fn bind(&mut self, el: S, k: &str, rad: f32, f: impl AppFn) -> S {
+            self.app.bind(el, k, rad, self.w, self.cx, act(f))
+        }
+        pub fn bind_sm(&mut self, el: S, k: &str, f: impl AppFn) -> S {
+            self.bind(el, k, radius::SM, f)
+        }
+        pub fn bind_any(&mut self, el: S, k: &str, rad: f32, f: impl AppFn) -> AnyElement {
+            self.bind(el, k, rad, f).into_any_element()
+        }
+        pub fn copy_btn(&mut self, k: &str, l: &'static str, txt: String, toast: &'static str) -> S {
+            self.sec(k, l, Some("icons/copy.svg"), move |this, _, cx| {
+                cx.write_to_clipboard(folo_ui::ClipboardItem::new_string(txt.clone()));
+                this.toast(Tone::Neutral, toast, None, cx);
+            })
+        }
+        pub fn failed_row(&mut self, t: &Theme, msg: impl Str, k: &str, f: impl AppFn) -> AnyElement {
+            let retry = self.retry(k, f);
+            hstack(16.)
+                .p(px(16.))
+                .justify_between()
+                .child(sm_wrap(t.danger_text, msg).grow())
+                .child(retry)
+                .into_any_element()
+        }
+    }
+
+    /// Counts how many optional columns (each plus 16px gap) fit alongside `base` + `reserve`.
+    pub fn fit_prefix(content: f32, base: &[f32], opt: &[f32], reserve: f32) -> usize {
+        let mut used: f32 = base.iter().map(|w| w + 16.).sum();
+        let mut n = 0;
+        for &w in opt {
+            if used + w + 16. + reserve > content {
+                break;
+            }
+            used += w + 16.;
+            n += 1;
+        }
+        n
+    }
+
+    /// Total fixed width of `base` columns plus enabled `opt` columns (each with 16px gap).
+    pub fn fixed_cols_width(base: &[f32], opt: &[(bool, f32)]) -> f32 {
+        base.iter().map(|w| w + 16.).sum::<f32>()
+            + opt.iter().filter(|(on, _)| *on).map(|(_, w)| w + 16.).sum::<f32>()
+    }
+
+    impl FoloApp {
+        pub(crate) fn kit<'a, 'w, 'c, 'b>(
+            &'a self,
+            w: &'w Window,
+            cx: &'c mut Cx<'b>,
+        ) -> ScreenUi<'a, 'w, 'c, 'b> {
+            ScreenUi { app: self, w, cx }
+        }
+
+        pub(crate) fn unsupported_frame(
+            &self,
+            t: &Theme,
+            title: &'static str,
+            key: &'static str,
+            heading: &'static str,
+            body_text: &'static str,
+            window: &Window,
+            cx: &mut Cx<'_>,
+        ) -> AnyElement {
+            let header = super::page_header(t, title, "Not available on this server", vec![]);
+            let settings = self
+                .kit(window, cx)
+                .sec(key, "Connection settings", Some("icons/settings.svg"), |this, w, cx| {
+                    this.navigate(crate::app::Route::Settings, w, cx)
+                })
+                .into_any_element();
+            let body = empty_panel(t, "icons/lock.svg", heading, body_text, Tone::Neutral, Some(settings));
+            self.page_frame(t, header, body, cx)
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::{fit_prefix, fixed_cols_width};
+
+        #[test]
+        fn fit_prefix_and_fixed_cols_width_respect_breakpoints() {
+            let base = [100., 80.];
+            let opt = [60., 70., 90.];
+            let base_w = fixed_cols_width(&base, &[]);
+            assert_eq!(base_w, 212.);
+            assert_eq!(fit_prefix(base_w + 100., &base, &opt, 100.), 0);
+            assert_eq!(fit_prefix(base_w + 176., &base, &opt, 100.), 1);
+            assert_eq!(fit_prefix(base_w + 262., &base, &opt, 100.), 2);
+            assert_eq!(fit_prefix(base_w + 368., &base, &opt, 100.), 3);
+            assert_eq!(
+                fixed_cols_width(&base, &[(true, 60.), (false, 70.), (true, 90.)]),
+                base_w + 76. + 106.
+            );
+        }
+    }
+}

@@ -5,7 +5,7 @@ mod cloud;
 mod page;
 mod throughput;
 
-use folo_ui::{AnyElement, Context, Div, InteractiveElement, IntoElement, ParentElement, Styled, div, px};
+use folo_ui::{AnyElement, Context, Div, IntoElement, ParentElement, Styled, div, px};
 
 use crate::app::FoloApp;
 pub(super) use crate::screens::overview::kit::*;
@@ -33,5 +33,5 @@ pub(super) fn settings_row(t: &Theme, title: &str, help: AnyElement, control: An
 }
 
 pub(super) fn retry_anchor(app: &FoloApp, k: &str, shown: bool, cx: &mut Context<FoloApp>) -> Option<Div> {
-    app.passing_stop(k, shown, cx).filter(|_| !shown).map(|fh| div().track_focus(&fh))
+    passing_anchor(app, k, shown, cx)
 }

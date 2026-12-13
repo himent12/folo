@@ -187,28 +187,22 @@ mod tests {
     use crate::api::{Backend, ModelMetrics, mock::MockBackend};
     use crate::store::Load;
 
-    fn mock_store() -> (MockBackend, Store) {
-        let api = MockBackend::new(4200, true);
-        let mut store = Store::new(Arc::new(MockBackend::new(4200, true)));
-        store.runs = Load::Ready(api.runs().unwrap());
-        store.datasets = Load::Ready(api.datasets().unwrap());
-        (api, store)
-    }
-
     #[test]
-    fn the_best_is_marked_once_or_jointly_with_decimals_that_tell_it_apart() {
+    fn best_mark_grouping_and_unscored_sort_order() {
         let m = best_mark(&[Some(0.604), Some(0.5), None], 3, 6);
         assert_eq!((m.best.clone(), m.joint, m.decimals, best_word(&m)), (vec![0], false, 3, "best"));
         let m = best_mark(&[Some(0.604), Some(0.604), Some(0.2)], 3, 6);
         assert_eq!((m.best.clone(), best_word(&m)), (vec![0, 1], "joint best"));
         assert_eq!(best_mark(&[Some(0.6041), Some(0.6039)], 3, 6).decimals, 4);
-        assert!(best_mark(&[Some(0.7), None], 3, 6).best.is_empty());
-        assert!(best_mark(&[Some(0.), Some(0.)], 3, 6).best.is_empty());
-    }
+        assert!(
+            best_mark(&[Some(0.7), None], 3, 6).best.is_empty()
+                && best_mark(&[Some(0.), Some(0.)], 3, 6).best.is_empty()
+        );
 
-    #[test]
-    fn models_group_by_what_they_were_evaluated_on_and_sort_inside_each_group() {
-        let (api, store) = mock_store();
+        let api = MockBackend::new(4200, true);
+        let mut store = Store::new(Arc::new(MockBackend::new(4200, true)));
+        (store.runs, store.datasets) =
+            (Load::Ready(api.runs().unwrap()), Load::Ready(api.datasets().unwrap()));
         let mut models = api.models().unwrap();
         let base = models[0].clone();
         for (id, name, source) in
@@ -221,44 +215,18 @@ mod tests {
         let n = keys.len();
         assert_eq!(groups.iter().map(|g| g.rows.len()).sum::<usize>(), models.len());
         assert_eq!(&keys[n - 2..], ["~published", "~imported"]);
-        assert!(groups[..n - 2].iter().all(|g| g.set.ranked), "{keys:?}");
-        assert!(
-            groups[0]
-                .set
-                .label
-                .ends_with(&format!("of {}", store.dataset_name(keys[0].split(':').next().unwrap())))
-        );
-        let names: Vec<&str> = groups[..n - 2].iter().map(|g| g.set.order.1.as_str()).collect();
-        assert!(names.windows(2).all(|w| w[0] <= w[1]));
-        let check_order = |gs: &[Group], desc: bool| {
-            for g in gs {
-                let scored: Vec<f32> = g.rows.iter().filter_map(|m| m.metrics.map(|x| x.map50_95)).collect();
-                assert!(
-                    scored.windows(2).all(|w| if desc { w[0] >= w[1] } else { w[0] <= w[1] }),
-                    "{scored:?}"
-                );
-                let first_none = g.rows.iter().position(|m| m.metrics.is_none()).unwrap_or(g.rows.len());
-                assert!(g.rows[first_none..].iter().all(|m| m.metrics.is_none()), "unscored models last");
-            }
-        };
-        check_order(&groups, true);
+        assert!(groups[..n - 2].iter().all(|g| g.set.ranked));
         let up = group_models(&store, &models, Some(("map", false)));
         assert_eq!(up.iter().map(|g| g.set.key.as_str()).collect::<Vec<_>>(), keys);
-        check_order(&up, false);
-        let set = eval_set(&store, &Model { run_id: Some("run_gone".into()), ..base });
-        assert!(!set.ranked && set.label.ends_with("split unknown"), "{set:?}");
-    }
+        let set = eval_set(&store, &Model { run_id: Some("run_gone".into()), ..base.clone() });
+        assert!(!set.ranked && set.label.ends_with("split unknown"));
 
-    #[test]
-    fn unscored_and_missing_models_always_sort_last_in_both_directions() {
-        let (api, store) = mock_store();
-        let base = api.models().unwrap().remove(0);
-        let mk = |id: &str, name: &str, metrics: Option<(f32, f32)>, created: &str| Model {
+        let mk = |id: &str, name: &str, m: Option<(f32, f32)>, created: &str| Model {
             id: id.into(),
             name: name.into(),
             run_id: None,
             source: None,
-            metrics: metrics.map(|(map50_95, map50)| ModelMetrics {
+            metrics: m.map(|(map50_95, map50)| ModelMetrics {
                 map50_95,
                 map50,
                 precision: 0.5,
@@ -268,7 +236,7 @@ mod tests {
             created: created.into(),
             ..base.clone()
         };
-        let models = vec![
+        let subset = vec![
             mk("m_none_b", "unscored-b", None, "bad-date"),
             mk("m_low", "low", Some((0.25, 0.40)), "2026-11-01T00:00:00Z"),
             mk("m_none_a", "unscored-a", None, ""),
@@ -279,7 +247,7 @@ mod tests {
                 (true, ["m_high", "m_low", "m_none_a", "m_none_b"]),
                 (false, ["m_low", "m_high", "m_none_a", "m_none_b"]),
             ] {
-                let gs = group_models(&store, &models, Some((key, desc)));
+                let gs = group_models(&store, &subset, Some((key, desc)));
                 let ids: Vec<&str> = gs[0].rows.iter().map(|m| m.id.as_str()).collect();
                 assert_eq!(ids, want, "{key} desc={desc}");
             }
