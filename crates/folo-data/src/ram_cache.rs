@@ -409,14 +409,14 @@ mod tests {
     use crate::image::Image;
 
     fn sample(w: u32, h: u32) -> Sample {
-        let data = (0..w * h * 3).map(|k| (k * 7 % 251) as u8).collect();
-        Sample { image: Image { width: w, height: h, data }, boxes: vec![BBox::new(0, 0.5, 0.5, 0.2, 0.3)] }
+        Sample {
+            image: Image { width: w, height: h, data: (0..w * h * 3).map(|k| (k * 7 % 251) as u8).collect() },
+            boxes: vec![BBox::new(0, 0.5, 0.5, 0.2, 0.3)],
+        }
     }
 
-    /// The cache keeps what `resize_long_side` makes of the decoded image (long side `imgsz`, for images larger
-    /// and smaller than it) with the decoded size, and serves the same shared `Arc` without loading or copying.
     #[test]
-    fn keeps_the_resized_sample_and_its_decoded_size() {
+    fn cache_reservations_meminfo_and_cgroups() {
         let ds = InMemoryDataset {
             samples: vec![sample(200, 120), sample(30, 50)],
             classes: vec!["a".into()],
@@ -425,42 +425,32 @@ mod tests {
         let cache = RamCache::new(&ds, 64).unwrap();
         for (i, size, orig) in [(0, [64, 38], [200, 120]), (1, [38, 64], [30, 50])] {
             let entry = cache.get(i, || ds.get(i)).unwrap();
-            let (s, o) = (&entry.0, entry.1);
-            assert_eq!(([s.image.width, s.image.height], o), (size, orig), "image {i}");
-            assert_eq!(*s, resize_long_side(ds.get(i).unwrap(), 64));
-            // What the slot holds is the exact same `Arc` returned by `get` (zero-copy).
-            let kept = cache.slots[i].get().expect("filled");
-            assert!(Arc::ptr_eq(&entry, kept), "image {i} is shared without copying");
-            assert_eq!((&kept.0, kept.1), (s, orig), "image {i} is stored resized");
-            let again = cache.get(i, || panic!("image {i} loaded twice")).unwrap();
-            assert!(Arc::ptr_eq(&again, &entry), "image {i} repeat hit shares the same Arc");
+            assert_eq!(([entry.0.image.width, entry.0.image.height], entry.1), (size, orig));
+            assert_eq!(entry.0, resize_long_side(ds.get(i).unwrap(), 64));
+            assert!(Arc::ptr_eq(&entry, cache.slots[i].get().unwrap()));
+            assert!(Arc::ptr_eq(&cache.get(i, || panic!("loaded twice")).unwrap(), &entry));
         }
-    }
 
-    #[test]
-    fn reservations_add_up_until_dropped() {
         static POOL: AtomicU64 = AtomicU64::new(0);
-        let free = 1000;
-        let a = Reservation::take(&POOL, 500, free).unwrap();
-        assert_eq!(Reservation::take(&POOL, 500, free).err(), Some(500), "1000 bytes exceed 80% of 1000");
-        let b = Reservation::take(&POOL, 300, free).unwrap();
+        let a = Reservation::take(&POOL, 500, 1000).unwrap();
+        assert_eq!(Reservation::take(&POOL, 500, 1000).err(), Some(500));
+        let b = Reservation::take(&POOL, 300, 1000).unwrap();
         drop(a);
-        let c = Reservation::take(&POOL, 500, free).unwrap();
+        let c = Reservation::take(&POOL, 500, 1000).unwrap();
         drop((b, c));
         assert_eq!(POOL.load(Ordering::SeqCst), 0);
-    }
 
-    #[test]
-    fn cgroup_limits_of_the_cgroup_and_its_ancestors() {
         let root = folo_test_support::TestDir::new("data-cgroup");
         let write = |rel: &str, name: &str, text: &str| {
             let d = root.join(rel);
             std::fs::create_dir_all(&d).unwrap();
             std::fs::write(d.join(name), text).unwrap();
         };
-        let at = |rel: &str| root.join(rel).to_string_lossy().replace('\\', "/").replace(' ', "\\040");
-        let mount = |root_in: &str, point: &str, fs: &str, opts: &str| {
-            format!("30 23 0:26 {root_in} {} rw,nosuid shared:4 - {fs} cgroup {opts}\n", at(point))
+        let mount = |r: &str, p: &str, fs: &str, opts: &str| {
+            format!(
+                "30 23 0:26 {r} {} rw,nosuid shared:4 - {fs} cgroup {opts}\n",
+                root.join(p).to_string_lossy().replace('\\', "/").replace(' ', "\\040")
+            )
         };
         let v2 = mount("/", "v2", "cgroup2", "rw,nsdelegate");
         for (rel, f, v) in [
@@ -474,9 +464,14 @@ mod tests {
         }
         assert_eq!(cgroup_free("0::/user.slice/run.scope\n", &v2), Some(400));
         write("v2/user.slice/run.scope", "memory.max", "50\n");
-        assert_eq!(cgroup_free("0::/user.slice/run.scope\n", &v2), Some(40));
-        assert_eq!(cgroup_free("0::/user.slice/run.scope\n", ""), None);
-        assert_eq!(cgroup_free("4:memory:/user.slice\n", &v2), None);
+        assert_eq!(
+            (
+                cgroup_free("0::/user.slice/run.scope\n", &v2),
+                cgroup_free("0::/user.slice/run.scope\n", ""),
+                cgroup_free("4:memory:/user.slice\n", &v2)
+            ),
+            (Some(40), None, None)
+        );
 
         let v1 = mount("/", "cpu,memory", "cgroup", "rw,cpu,memory");
         for (rel, f, v) in [
@@ -502,41 +497,41 @@ mod tests {
         ] {
             write(rel, f, v);
         }
-        assert_eq!(cgroup_free("0::/tenant/job\n", &sub), Some(200));
-        assert_eq!(cgroup_free("0::/elsewhere/job\n", &sub), None);
-        assert_eq!(cgroup_free("", &sub), None);
-    }
+        assert_eq!(
+            (
+                cgroup_free("0::/tenant/job\n", &sub),
+                cgroup_free("0::/elsewhere/job\n", &sub),
+                cgroup_free("", &sub)
+            ),
+            (Some(200), None, None)
+        );
 
-    /// Escapes up to `\377` decode, anything else (`\400`, a short or non-octal one) stays as written.
-    #[test]
-    fn unescapes_mountinfo_fields() {
-        assert_eq!(unescape(r"/sys/fs/cgroup/a\040b"), "/sys/fs/cgroup/a b");
-        assert_eq!(unescape(r"x\134y\011"), "x\u{5c}y\t");
-        assert_eq!(unescape(r"\400\777\08\12"), r"\400\777\08\12");
-    }
-
-    /// `MemAvailable` when the kernel writes it, else the pre-3.14 estimate; KiB to bytes; nothing readable is 0.
-    #[test]
-    fn reads_meminfo() {
-        let new = "MemTotal:       32000000 kB\nMemFree:          100 kB\nMemAvailable:   2000000 kB\nCached: 5 kB\n";
-        assert_eq!(meminfo_available(new), 2_000_000 * 1024);
-        let old = "MemFree: 100 kB\nBuffers: 20 kB\nCached: 300 kB\nShmem: 50 kB\nSReclaimable: 30 kB\n";
-        assert_eq!(meminfo_available(old), (100 + 20 + 300 + 30 - 50) * 1024);
-        assert_eq!(meminfo_available("MemAvailable: x kB\nMemFree: 7 kB\n"), 7 * 1024);
-        assert_eq!(meminfo_available(""), 0);
-    }
-
-    /// The host figure is there on the platforms the crate reads it on itself.
-    #[cfg(any(windows, target_os = "linux"))]
-    #[test]
-    fn host_has_memory_available() {
+        assert_eq!(
+            (unescape(r"/sys/fs/cgroup/a\040b"), unescape(r"x\134y\011"), unescape(r"\400\777\08\12")),
+            ("/sys/fs/cgroup/a b".into(), "x\\y\t".into(), r"\400\777\08\12".into())
+        );
+        assert_eq!(
+            meminfo_available("MemTotal: 32000000 kB\nMemFree: 100 kB\nMemAvailable: 2000000 kB\n"),
+            2_000_000 * 1024
+        );
+        assert_eq!(
+            meminfo_available(
+                "MemFree: 100 kB\nBuffers: 20 kB\nCached: 300 kB\nShmem: 50 kB\nSReclaimable: 30 kB\n"
+            ),
+            400 * 1024
+        );
+        assert_eq!(
+            (meminfo_available("MemAvailable: x kB\nMemFree: 7 kB\n"), meminfo_available("")),
+            (7 * 1024, 0)
+        );
+        assert_eq!(
+            (
+                stat_value("active_file 7\ninactive_file_x 1\ninactive_file 4096\n", "inactive_file"),
+                stat_value("inactive_file 4096\n", "total_inactive_file")
+            ),
+            (Some(4096), None)
+        );
+        #[cfg(any(windows, target_os = "linux"))]
         assert!(host_available() > 0);
-    }
-
-    #[test]
-    fn reads_memory_stat() {
-        let stat = "active_file 7\ninactive_file_x 1\ninactive_file 4096\n";
-        assert_eq!(stat_value(stat, "inactive_file"), Some(4096));
-        assert_eq!(stat_value(stat, "total_inactive_file"), None);
     }
 }

@@ -19,6 +19,8 @@ pub(crate) use hinterp::{
 };
 #[cfg(test)]
 pub(crate) use warp::warp_hinterp_interior_to_rgb_scalar;
+#[cfg(target_arch = "x86_64")]
+pub(crate) use warp::warp_interior_fits_avx2;
 pub(crate) use warp::{warp_general_interior_to_rgb, warp_hinterp_interior_to_rgb};
 
 pub(crate) const WBITS: u32 = 11;

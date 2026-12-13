@@ -1,4 +1,4 @@
-//! Datasets: the [`Dataset`] trait, YOLO, COCO, and Pascal VOC readers with format auto-detection, and the load report.
+//! Datasets: [`Dataset`] trait, YOLO/COCO/Pascal VOC readers with format auto-detection, and load reporting.
 
 pub(crate) mod cache;
 mod coco;
@@ -259,7 +259,7 @@ impl LoadReport {
 pub struct OpenOptions {
     /// Format to read; `Auto` detects it.
     pub format: Format,
-    /// Read every image header while opening (in parallel) so corrupt files are skipped up front. Default `true`.
+    /// Read every image header while opening so corrupt files are skipped up front. Default `true`.
     pub verify_images: bool,
 }
 
@@ -454,8 +454,8 @@ fn root_above_annotations(parent: &Path, ignore_case: bool) -> PathBuf {
 }
 
 fn locate(path: &Path, format: Format) -> Result<Source> {
-    let ext = path.extension().and_then(|e| e.to_str()).map(|e| e.to_ascii_lowercase());
     if path.is_file() {
+        let ext = path.extension().and_then(|e| e.to_str()).map(|e| e.to_ascii_lowercase());
         let parent = crate::paths::parent_dir(path);
         return match (format, ext.as_deref()) {
             (Format::Auto | Format::Yolo, Some("yaml" | "yml")) => Ok(Source::Yaml(path.to_path_buf())),
@@ -722,7 +722,6 @@ pub(crate) fn guarded_is_dir(p: &Path) -> bool {
     crate::guard::check(p).is_ok() && p.is_dir()
 }
 
-/// Sorted regular files directly inside `dir` whose ASCII extension matches one of `exts` (read-guarded).
 pub(crate) fn files_with_ext(dir: &Path, exts: &[&str]) -> Vec<PathBuf> {
     let Ok(rd) = crate::guard::check(dir).and_then(|_| std::fs::read_dir(dir)) else { return Vec::new() };
     let mut out: Vec<PathBuf> = rd
@@ -735,8 +734,6 @@ pub(crate) fn files_with_ext(dir: &Path, exts: &[&str]) -> Vec<PathBuf> {
     out
 }
 
-/// Reads a line-per-class `classes.txt` file (BOM-stripped, trimmed, non-empty lines).
-/// Always reports guard denials; reports read/UTF-8 errors only when `report_io_err` is `true`.
 pub(crate) fn read_classes_file(
     p: &Path,
     report: &mut LoadReport,

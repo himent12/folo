@@ -243,20 +243,19 @@ fn validate_entries(ds: &LoadedDataset, splits: &[Split], image_mode: CocoImageM
 }
 
 fn sanitize_stem_and_ext(p: &Path) -> (String, String) {
-    let raw_stem = p.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-    let mut stem: String = raw_stem
+    let raw = p.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+    let mut stem: String = raw
         .chars()
         .map(|c| if matches!(c, '/' | '\\' | ':' | '\0') || c.is_control() { '_' } else { c })
         .collect();
-    if stem.is_empty() || stem == "." || stem == ".." || stem.chars().all(|c| c == '.') {
+    if stem.is_empty() || stem.chars().all(|c| c == '.') {
         stem = "image".into();
     }
     (stem, clean_ext(p))
 }
 
 fn next_candidate_name(stem: &str, ext: &str, taken: &mut HashSet<String>, n: &mut usize) -> Result<String> {
-    let candidate = next_unique_stem(stem, taken, n);
-    let file_name = format!("{candidate}.{ext}");
+    let file_name = format!("{}.{ext}", next_unique_stem(stem, taken, n));
     validate_single_component(&file_name)?;
     Ok(file_name)
 }
@@ -266,11 +265,8 @@ fn materialize_images(
     ordered: &[&ImageEntry],
     link: bool,
 ) -> Result<(Vec<String>, usize, usize)> {
-    let mut taken = HashSet::with_capacity(ordered.len());
-    let mut names = Vec::with_capacity(ordered.len());
-    let mut copy_jobs: Vec<(PathBuf, PathBuf)> = Vec::new();
-    let mut linked = 0usize;
-
+    let (mut taken, mut names, mut copy_jobs, mut linked) =
+        (HashSet::with_capacity(ordered.len()), Vec::with_capacity(ordered.len()), Vec::new(), 0usize);
     for e in ordered {
         let src = if link { resolve_link_source(&e.image)? } else { e.image.clone() };
         let (stem, ext) = sanitize_stem_and_ext(&e.image);
@@ -279,24 +275,16 @@ fn materialize_images(
             let file_name = next_candidate_name(&stem, &ext, &mut taken, &mut n)?;
             let dest = img_dir.join(&file_name);
             match reserve_image(link.then_some(src.as_path()), &dest)? {
-                LinkAttempt::Linked => {
-                    linked += 1;
-                    names.push(file_name);
-                    break;
-                }
-                LinkAttempt::CopyReserved => {
-                    copy_jobs.push((src, dest));
-                    names.push(file_name);
-                    break;
-                }
+                LinkAttempt::Linked => linked += 1,
+                LinkAttempt::CopyReserved => copy_jobs.push((src, dest)),
                 LinkAttempt::AlreadyExists => continue,
             }
+            names.push(file_name);
+            break;
         }
     }
-
-    let copied = copy_jobs.len();
     copy_jobs.par_iter().try_for_each(|(src, dest)| copy(src, dest))?;
-    Ok((names, linked, copied))
+    Ok((names, linked, copy_jobs.len()))
 }
 
 fn reference_file_name(base: &Path, target: &Path) -> Result<String> {
@@ -356,23 +344,19 @@ fn lexical_normalize(p: &Path) -> PathBuf {
 
 fn diff_paths(target: &Path, base: &Path) -> Option<PathBuf> {
     let (t, b): (Vec<_>, Vec<_>) = (target.components().collect(), base.components().collect());
-    let mut common = 0usize;
-    while common < t.len() && common < b.len() && components_equal(t[common], b[common]) {
-        common += 1;
-    }
+    let common = t.iter().zip(&b).take_while(|&(&a, &b)| components_equal(a, b)).count();
     if common == 0
         && (matches!(t.first(), Some(Component::Prefix(_) | Component::RootDir))
             || matches!(b.first(), Some(Component::Prefix(_) | Component::RootDir)))
     {
         return None;
     }
+    if b[common..].iter().any(|c| !matches!(c, Component::Normal(_))) {
+        return None;
+    }
     let mut rel = PathBuf::new();
-    for comp in &b[common..] {
-        if matches!(comp, Component::Normal(_)) {
-            rel.push("..");
-        } else {
-            return None;
-        }
+    for _ in &b[common..] {
+        rel.push("..");
     }
     for comp in &t[common..] {
         rel.push(comp.as_os_str());
@@ -396,25 +380,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn safe_coco_names_prevent_traversal_and_collisions() {
-        let paths =
-            [Path::new("dir/a.jpg"), Path::new("other/A.png"), Path::new("x/.."), Path::new("y/a:b.jpg")];
+    fn safe_coco_names_and_diff_paths() {
         let mut taken = HashSet::new();
-        let got: Vec<String> = paths
-            .into_iter()
-            .map(|p| {
-                let (stem, ext) = sanitize_stem_and_ext(p);
-                next_candidate_name(&stem, &ext, &mut taken, &mut 0).unwrap()
-            })
-            .collect();
+        let got: Vec<String> =
+            [Path::new("dir/a.jpg"), Path::new("other/A.png"), Path::new("x/.."), Path::new("y/a:b.jpg")]
+                .into_iter()
+                .map(|p| {
+                    let (stem, ext) = sanitize_stem_and_ext(p);
+                    next_candidate_name(&stem, &ext, &mut taken, &mut 0).unwrap()
+                })
+                .collect();
         assert_eq!(got, vec!["a.jpg", "A_1.png", "image.jpg", "a_b.jpg"]);
-        for name in &got {
-            assert!(!name.contains(['/', '\\', ':', '\0']) && !name.contains(".."), "{name}");
-        }
-    }
+        assert!(got.iter().all(|n| !n.contains(['/', '\\', ':', '\0']) && !n.contains("..")));
 
-    #[test]
-    fn diff_paths_and_lexical_normalize_handle_roots() {
         let rel = diff_paths(
             Path::new("/tmp/work/yolo/images/train/img_01.png"),
             Path::new("/tmp/work/coco-ref/annotations"),

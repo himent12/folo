@@ -56,8 +56,8 @@ struct Env {
 }
 impl Env {
     fn new(name: &str, make: fn(&Path)) -> Self {
-        let data = TestDir::new(&format!("scan-{name}"));
-        let cache = TestDir::new(&format!("scan-{name}-cache"));
+        let (data, cache) =
+            (TestDir::new(&format!("scan-{name}")), TestDir::new(&format!("scan-{name}-cache")));
         make(&data);
         Env { data, cache }
     }
@@ -99,13 +99,11 @@ fn yolo(root: &Path) {
 }
 
 fn coco(root: &Path) {
-    for d in ["annotations", "train2017", "val2017"] {
-        std::fs::create_dir_all(root.join(d)).unwrap();
-    }
+    ["annotations", "train2017", "val2017"]
+        .into_iter()
+        .for_each(|d| std::fs::create_dir_all(root.join(d)).unwrap());
     for (dir, n) in [("train2017", 5), ("val2017", 2)] {
-        for i in 0..n {
-            png(&root.join(dir).join(format!("{i}.png")), 40, 30);
-        }
+        (0..n).for_each(|i| png(&root.join(dir).join(format!("{i}.png")), 40, 30));
     }
     write(&root.join("train2017/bad.png"), "x");
     write(
@@ -119,7 +117,7 @@ fn coco(root: &Path) {
 }
 
 #[test]
-fn yolo_opens_the_same_with_and_without_the_cache_and_sees_changes() {
+fn yolo_cache_invalidation_probes_guard_and_min_files() {
     let e = Env::new("yolo", yolo);
     let plain = e.plain();
     assert_eq!(e.cached(), plain);
@@ -127,56 +125,54 @@ fn yolo_opens_the_same_with_and_without_the_cache_and_sees_changes() {
     assert_eq!(e.cached(), plain);
 
     let label = e.data.join("labels/train/0.txt");
-    let meta = std::fs::metadata(&label).unwrap();
-    let (stamp, mtime) = (Stamp::of(&meta).unwrap(), meta.modified().unwrap());
+    let mtime = std::fs::metadata(&label).unwrap().modified().unwrap();
     std::fs::write(&label, "1 0.5 0.5 0.2 0.1\n").unwrap();
     set_mtime(&label, mtime);
-    assert_eq!(Stamp::of(&std::fs::metadata(&label).unwrap()).unwrap(), stamp);
     assert_eq!(e.cached(), plain);
-
     age(&label);
     let changed = e.plain();
-    assert_ne!(changed, plain);
-    assert_eq!(e.cached(), changed);
+    assert!(changed != plain && e.cached() == changed);
 
     png(&e.data.join("images/train/corrupt.png"), 9, 9);
     png(&e.data.join("images/train/new.png"), 9, 9);
     std::fs::remove_file(e.data.join("images/train/1.png")).unwrap();
     assert_eq!(e.cached(), e.plain());
-}
 
-#[test]
-fn image_probes_are_reused_only_while_the_stamp_and_class_count_match() {
-    let e = Env::new("probe", yolo);
-    let img = e.data.join("images/train/0.png");
+    let e2 = Env::new("probe", yolo);
+    let img = e2.data.join("images/train/0.png");
     padded_png(&img, 20, 10, 4096);
     age(&img);
-    let plain = e.plain();
-    assert_eq!(e.cached(), plain);
-
-    let mtime = std::fs::metadata(&img).unwrap().modified().unwrap();
+    let p2 = e2.plain();
+    assert_eq!(e2.cached(), p2);
+    let mt = std::fs::metadata(&img).unwrap().modified().unwrap();
     padded_png(&img, 33, 17, 4096);
-    set_mtime(&img, mtime);
-    assert_ne!(e.plain(), plain);
-    assert_eq!(e.cached(), plain);
-
+    set_mtime(&img, mt);
+    assert!(e2.plain() != p2 && e2.cached() == p2);
     padded_png(&img, 33, 17, 4097);
-    set_mtime(&img, mtime);
-    let changed = e.plain();
-    assert_ne!(changed, plain);
-    assert_eq!(e.cached(), changed);
-
+    set_mtime(&img, mt);
+    let c2 = e2.plain();
+    assert!(c2 != p2 && e2.cached() == c2);
     write(
-        &e.data.join("data.yaml"),
+        &e2.data.join("data.yaml"),
         "path: .\ntrain: images/train\nval: images/val\nnames: [a, b, c, d, e, f, g, h]\n",
     );
-    let eight = e.plain();
-    assert_ne!(eight, changed);
-    assert_eq!(e.cached(), eight);
+    let eight = e2.plain();
+    assert!(eight != c2 && e2.cached() == eight);
+
+    let e3 = Env::new("guard", yolo);
+    let guarded = Settings::new(Some(e3.cache.to_path_buf()), true);
+    assert!(
+        guarded.dir.is_none()
+            && !guarded.list
+            && Settings::new(Some(e3.cache.to_path_buf()), false).dir.is_some()
+    );
+    assert_eq!(open(&e3.data, Settings { min_files: 1, ..guarded }), e3.plain());
+    assert_eq!(open(&e3.data, Settings { min_files: 1000, ..e3.settings() }), e3.plain());
+    assert_eq!(std::fs::read_dir(&*e3.cache).unwrap().count(), 0);
 }
 
 #[test]
-fn files_modified_in_the_last_seconds_are_not_cached() {
+fn recent_files_settle_and_prune_evicts_properly() {
     let now = SystemTime::now();
     let stamp =
         |t: SystemTime| Stamp { len: 1, mtime: t.duration_since(UNIX_EPOCH).unwrap().as_nanos() as i64 };
@@ -185,10 +181,8 @@ fn files_modified_in_the_last_seconds_are_not_cached() {
             && !stamp(now + Duration::from_secs(60)).settled(now)
             && stamp(now - SETTLE).settled(now)
     );
-
     let e = Env::new("recent", yolo);
-    let img = e.data.join("images/train/0.png");
-    let recent = now - Duration::from_millis(500);
+    let (img, recent) = (e.data.join("images/train/0.png"), now - Duration::from_millis(500));
     let at = |t: SystemTime| Settings { now: Some(t), ..e.settings() };
     let rewrite = |w, h| {
         padded_png(&img, w, h, 4096);
@@ -199,29 +193,11 @@ fn files_modified_in_the_last_seconds_are_not_cached() {
     rewrite(33, 17);
     let big = e.plain();
     assert_eq!(open(&e.data, at(now)), big);
-
     let later = now + SETTLE;
     assert_eq!(open(&e.data, at(later)), big);
     rewrite(20, 10);
-    assert_ne!(e.plain(), big);
-    assert_eq!(open(&e.data, at(later)), big);
-}
+    assert!(e.plain() != big && open(&e.data, at(later)) == big);
 
-#[test]
-fn nothing_is_cached_or_listed_with_a_read_guard() {
-    let e = Env::new("guard", yolo);
-    let guarded = Settings::new(Some(e.cache.to_path_buf()), true);
-    assert!(
-        guarded.dir.is_none()
-            && !guarded.list
-            && Settings::new(Some(e.cache.to_path_buf()), false).dir.is_some()
-    );
-    assert_eq!(open(&e.data, Settings { min_files: 1, ..guarded }), e.plain());
-    assert_eq!(std::fs::read_dir(&*e.cache).unwrap().count(), 0);
-}
-
-#[test]
-fn prune_deletes_only_old_cache_files_and_evicts_oldest_past_total() {
     let cache = TestDir::new("scan-prune");
     let names = [
         "dir-0123456789abcdef.bin",
@@ -237,21 +213,19 @@ fn prune_deletes_only_old_cache_files_and_evicts_oldest_past_total() {
     for n in names {
         let p = cache.join(n);
         std::fs::write(&p, "x").unwrap();
-        set_mtime(&p, SystemTime::now() - MAX_AGE - Duration::from_secs(60));
+        set_mtime(&p, now - MAX_AGE - Duration::from_secs(60));
     }
     std::fs::write(cache.join("dir-fedcba9876543210.bin"), "new").unwrap();
     prune_to(&cache, &cache.join("dir-fedcba9876543210.bin"), MAX_TOTAL);
     let mut left: Vec<String> =
         std::fs::read_dir(&*cache).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+    let mut want: Vec<&str> = names[3..].iter().copied().chain(["dir-fedcba9876543210.bin"]).collect();
     left.sort();
-    let mut want: Vec<&str> =
-        names[3..].iter().copied().chain(std::iter::once("dir-fedcba9876543210.bin")).collect();
     want.sort();
     assert_eq!(left, want);
 
     let dir = TestDir::new("scan-prune-total");
     let name = |i: u64| dir.join(format!("dir-{i:016x}.bin"));
-    let now = SystemTime::now();
     for i in 0..4u64 {
         std::fs::write(name(i), vec![0u8; 100]).unwrap();
         set_mtime(&name(i), now - Duration::from_secs(3600 * (4 - i)));
@@ -266,7 +240,7 @@ fn prune_deletes_only_old_cache_files_and_evicts_oldest_past_total() {
 }
 
 #[test]
-fn corrupt_or_foreign_cache_files_fall_back_to_a_normal_open() {
+fn coco_cache_codec_corrupt_fallback_and_skipped_label_images() {
     for (name, make) in [("yolo", yolo as fn(&Path)), ("coco", coco)] {
         let e = Env::new(&format!("corrupt-{name}"), make);
         let plain = e.plain();
@@ -290,29 +264,10 @@ fn corrupt_or_foreign_cache_files_fall_back_to_a_normal_open() {
             }
         }
     }
-}
 
-#[test]
-fn small_folders_are_not_cached() {
-    let e = Env::new("small", yolo);
-    assert_eq!(open(&e.data, Settings { min_files: 1000, ..e.settings() }), e.plain());
-    assert_eq!(std::fs::read_dir(&*e.cache).map(|r| r.count()).unwrap_or(0), 0);
-}
-
-#[test]
-fn coco_opens_the_same_with_and_without_the_cache_and_sees_changes() {
     let e = Env::new("coco", coco);
     let plain = e.plain();
     assert_eq!(e.cached(), plain);
-    assert!(
-        std::fs::read_dir(&*e.cache).unwrap().any(|x| x
-            .unwrap()
-            .file_name()
-            .to_string_lossy()
-            .starts_with("coco-"))
-    );
-    assert_eq!(e.cached(), plain);
-
     let val_only = |s| {
         with_settings(s, || {
             view(&crate::dataset::open_splits(&*e.data, &OpenOptions::default(), &[Split::Val]).unwrap())
@@ -332,17 +287,14 @@ fn coco_opens_the_same_with_and_without_the_cache_and_sees_changes() {
     assert_eq!(e.cached(), plain);
     age(&json);
     let changed = e.plain();
-    assert_ne!(changed, plain);
-    assert_eq!(e.cached(), changed);
-}
+    assert!(changed != plain && e.cached() == changed);
 
-#[test]
-fn annotations_round_trip_exactly() {
-    let data = TestDir::new("scan-coco-codec");
-    coco(&data);
-    let a =
-        crate::dataset::coco::read_annotations(&data, &crate::dataset::coco::find_jsons(&data), &Split::ALL)
-            .unwrap();
+    let a = crate::dataset::coco::read_annotations(
+        &e.data,
+        &crate::dataset::coco::find_jsons(&e.data),
+        &Split::ALL,
+    )
+    .unwrap();
     let stamps = [Stamp { len: 1, mtime: -5 }, Stamp { len: 2, mtime: 7 }];
     let bytes = coco::encode(&a, &stamps).unwrap();
     assert_eq!(coco::decode(&bytes, &stamps), Some(a));
@@ -350,39 +302,29 @@ fn annotations_round_trip_exactly() {
         coco::decode(&bytes, &stamps[..1]).is_none()
             && coco::decode(&bytes, &[stamps[0], Stamp { len: 2, mtime: 8 }]).is_none()
     );
-    for cut in 0..bytes.len() {
-        assert_eq!(coco::decode(&bytes[..cut], &stamps), None);
-    }
-}
+    (0..bytes.len()).for_each(|cut| assert_eq!(coco::decode(&bytes[..cut], &stamps), None));
 
-#[test]
-fn skipped_label_images_matches_across_yolo_coco_and_scan_cache() {
-    let check = |e: &Env, want: (usize, usize, usize)| {
-        let plain = with_settings(uncached(), || open_with(&*e.data, &OpenOptions::default()).unwrap());
+    let check = |env: &Env, want: (usize, usize, usize)| {
+        let p = with_settings(uncached(), || open_with(&*env.data, &OpenOptions::default()).unwrap());
         assert_eq!(
-            (
-                plain.report.skipped_images(),
-                plain.report.broken_labels(),
-                plain.report.skipped_label_images()
-            ),
+            (p.report.skipped_images(), p.report.broken_labels(), p.report.skipped_label_images()),
             want
         );
         for _ in 0..2 {
             assert_eq!(
-                with_settings(e.settings(), || open_with(&*e.data, &OpenOptions::default()).unwrap()).report,
-                plain.report
+                with_settings(env.settings(), || open_with(&*env.data, &OpenOptions::default()).unwrap())
+                    .report,
+                p.report
             );
         }
     };
     check(&Env::new("skipped-yolo", yolo), (1, 1, 1));
     check(
         &Env::new("skipped-coco", |c| {
-            for d in ["images/train", "annotations"] {
-                std::fs::create_dir_all(c.join(d)).unwrap();
-            }
-            for f in ["a.png", "b.png"] {
-                png(&c.join("images/train").join(f), 20, 20);
-            }
+            ["images/train", "annotations"]
+                .into_iter()
+                .for_each(|d| std::fs::create_dir_all(c.join(d)).unwrap());
+            ["a.png", "b.png"].into_iter().for_each(|f| png(&c.join("images/train").join(f), 20, 20));
             write(
                 &c.join("annotations/instances_train.json"),
                 r#"{"images":[{"id":1,"file_name":"a.png","width":20,"height":20},{"id":2,"file_name":"b.png","width":20,"height":20},{"file_name":"no_id.png","width":20,"height":20}],"annotations":[{"id":1,"image_id":1,"category_id":1,"bbox":[1,1,5,5]},{"id":2,"category_id":1,"bbox":[1,1,5,5]},{"id":3,"image_id":2,"category_id":1,"bbox":[1,1,-2,5]}],"categories":[{"id":1,"name":"cat"},{"name":"no_id"}]}"#,

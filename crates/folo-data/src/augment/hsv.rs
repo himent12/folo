@@ -61,20 +61,16 @@ mod tests {
     fn check_fused_row(row: &[u8], t: &HsvTables, check_f32: bool, ctx: &str) {
         let len = row.len() / 3;
         for flip_lr in [false, true] {
-            let (mut exp, mut got) = (
-                [vec![0u8; len], vec![0u8; len], vec![0u8; len]],
-                [vec![0u8; len], vec![0u8; len], vec![0u8; len]],
-            );
-            let ([er, eg, eb], [gr, gg, gb]) = (&mut exp, &mut got);
+            let (mut exp, mut got) = (vec![0u8; 3 * len], vec![0u8; 3 * len]);
+            let (er, eg, eb) = split3_mut(&mut exp, len);
+            let (gr, gg, gb) = split3_mut(&mut got, len);
             rgb_row_hsv_to_planar_scalar(row, t, flip_lr, &mut PlanarRow::U8 { r: er, g: eg, b: eb });
             rgb_row_to_planar_fused(row, Some(t), flip_lr, &mut PlanarRow::U8 { r: gr, g: gg, b: gb });
             assert_eq!(got, exp, "{ctx} fused u8 len={len} flip={flip_lr}");
             if check_f32 {
-                let (mut ef, mut gf) = (
-                    [vec![0f32; len], vec![0f32; len], vec![0f32; len]],
-                    [vec![0f32; len], vec![0f32; len], vec![0f32; len]],
-                );
-                let ([efr, efg, efb], [gfr, gfg, gfb]) = (&mut ef, &mut gf);
+                let (mut ef, mut gf) = (vec![0f32; 3 * len], vec![0f32; 3 * len]);
+                let (efr, efg, efb) = split3_mut(&mut ef, len);
+                let (gfr, gfg, gfb) = split3_mut(&mut gf, len);
                 rgb_row_hsv_to_planar_scalar(
                     row,
                     t,
@@ -87,15 +83,18 @@ mod tests {
                     flip_lr,
                     &mut PlanarRow::F32Div255 { r: gfr, g: gfg, b: gfb },
                 );
-                for c in 0..3 {
-                    assert_eq!(gf[c].len(), ef[c].len());
-                    assert!(
-                        gf[c].iter().zip(&ef[c]).all(|(x, y)| x.to_bits() == y.to_bits()),
-                        "{ctx} fused f32 c={c} len={len} flip={flip_lr}"
-                    );
-                }
+                assert!(
+                    gf.iter().zip(&ef).all(|(x, y)| x.to_bits() == y.to_bits()),
+                    "{ctx} fused f32 len={len} flip={flip_lr}"
+                );
             }
         }
+    }
+
+    fn split3_mut<T>(buf: &mut [T], n: usize) -> (&mut [T], &mut [T], &mut [T]) {
+        let (r, gb) = buf.split_at_mut(n);
+        let (g, b) = gb.split_at_mut(n);
+        (r, g, b)
     }
 
     /// Reference integer hexcone HSV with explicit `/ 255` and `/ (255 * 256)` divisions.

@@ -151,9 +151,9 @@ mod tests {
         assert!(ln(-1.0).is_nan());
         assert!(ln(f64::NAN).is_nan());
 
-        let samples: [f64; 18] = [
+        let samples = [
             f64::MIN_POSITIVE,
-            f64::MIN_POSITIVE * 1e-10, // subnormal
+            f64::MIN_POSITIVE * 1e-10,
             1e-300,
             1e-12,
             1e-6,

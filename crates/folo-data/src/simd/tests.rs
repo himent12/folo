@@ -41,15 +41,8 @@ fn assert_f32_bits_eq(got: &[f32], want: &[f32], ctx: &str) {
     }
 }
 
-fn planes_u8(w: usize, fill: u8, f: impl FnOnce(&mut [u8], &mut [u8], &mut [u8])) -> [Vec<u8>; 3] {
-    let mut p: [Vec<u8>; 3] = std::array::from_fn(|_| vec![fill; w]);
-    let [r, g, b] = &mut p;
-    f(r, g, b);
-    p
-}
-
-fn planes_f32(w: usize, fill: f32, f: impl FnOnce(&mut [f32], &mut [f32], &mut [f32])) -> [Vec<f32>; 3] {
-    let mut p: [Vec<f32>; 3] = std::array::from_fn(|_| vec![fill; w]);
+fn planes<T: Copy>(w: usize, fill: T, f: impl FnOnce(&mut [T], &mut [T], &mut [T])) -> [Vec<T>; 3] {
+    let mut p: [Vec<T>; 3] = std::array::from_fn(|_| vec![fill; w]);
     let [r, g, b] = &mut p;
     f(r, g, b);
     p
@@ -89,7 +82,7 @@ fn check_warp_fused(
     type WarpFusedFn =
         fn(&[u32], i64, i64, usize, usize, usize, Option<&HsvTables>, bool, &mut PlanarRow<'_>);
     let run_u8 = |f: WarpFusedFn| {
-        planes_u8(width, fill, |r, g, b| {
+        planes(width, fill, |r, g, b| {
             f(v, rel_fu0, du, width, x0, x1, hsv, flip, &mut PlanarRow::U8 { r, g, b })
         })
     };
@@ -100,7 +93,7 @@ fn check_warp_fused(
     );
     if check_f32 {
         let run_f32 = |f: WarpFusedFn| {
-            planes_f32(width, -1.0, |r, g, b| {
+            planes(width, -1.0f32, |r, g, b| {
                 f(v, rel_fu0, du, width, x0, x1, hsv, flip, &mut PlanarRow::F32Div255 { r, g, b })
             })
         };
@@ -117,17 +110,23 @@ fn planar_conversions_and_flip_match_scalar_bit_exact() {
     for &w in &[0usize, 1, 2, 3, 4, 5, 6, 7, 8, 9, 15, 16, 17, 31, 32, 33, 47, 63, 64, 65, 127, 640, 641] {
         let src = noisy_bytes(100 + w as u64, w * 3);
         for flip in [false, true] {
-            let u0 = planes_u8(w, 0, |r, g, b| rgb_to_planar_u8_scalar(&src, r, g, b, flip));
-            let u1 = planes_u8(w, 0, |r, g, b| rgb_to_planar_u8(&src, r, g, b, flip));
-            assert_eq!(u1, u0, "planar_u8 w={w} flip={flip}");
-            let f0 = planes_f32(w, 0.0, |r, g, b| rgb_to_planar_f32_div255_scalar(&src, r, g, b, flip));
-            let f1 = planes_f32(w, 0.0, |r, g, b| rgb_to_planar_f32_div255(&src, r, g, b, flip));
-            assert_planes_f32(&f1, &f0, &format!("planar_f32_div255 w={w} flip={flip}"));
+            assert_eq!(
+                planes(w, 0u8, |r, g, b| rgb_to_planar_u8(&src, r, g, b, flip)),
+                planes(w, 0u8, |r, g, b| rgb_to_planar_u8_scalar(&src, r, g, b, flip)),
+                "planar_u8 w={w} flip={flip}"
+            );
+            assert_planes_f32(
+                &planes(w, 0f32, |r, g, b| rgb_to_planar_f32_div255(&src, r, g, b, flip)),
+                &planes(w, 0f32, |r, g, b| rgb_to_planar_f32_div255_scalar(&src, r, g, b, flip)),
+                &format!("planar_f32_div255 w={w} flip={flip}"),
+            );
         }
         for &sc in &[1.0 / 255.0_f32, 0.5, 1.0, 0.003921569] {
-            let f0 = planes_f32(w, 0.0, |r, g, b| rgb_to_planar_f32_scale_scalar(&src, r, g, b, sc));
-            let f1 = planes_f32(w, 0.0, |r, g, b| rgb_to_planar_f32_scale(&src, r, g, b, sc));
-            assert_planes_f32(&f1, &f0, &format!("planar_f32_scale w={w} sc={sc}"));
+            assert_planes_f32(
+                &planes(w, 0f32, |r, g, b| rgb_to_planar_f32_scale(&src, r, g, b, sc)),
+                &planes(w, 0f32, |r, g, b| rgb_to_planar_f32_scale_scalar(&src, r, g, b, sc)),
+                &format!("planar_f32_scale w={w} sc={sc}"),
+            );
         }
         let (mut u0, mut u1) = (vec![0u32; w], vec![0u32; w]);
         rgb_to_rgb0_u32_scalar(&src, &mut u0);
@@ -164,26 +163,27 @@ fn vblend_and_hinterp_match_scalar_bit_exact() {
                 // SAFETY: `v1` holds `(cols + 1) * 4` elements and every `plan.x0[x] < cols`.
                 unsafe { hinterp_taps_to_rgb(&v1, &plan.x0, &plan.wx, &mut o1) };
                 assert_eq!(o1, o0, "hinterp_rgb {ctx}");
-
-                let u0 = planes_u8(w, 0, |r, g, b| rgb_to_planar_u8_scalar(&o0, r, g, b, false));
-                let u1 = planes_u8(w, 0, |r, g, b| unsafe {
-                    hinterp_taps_to_planar_u8(&v1, &plan.x0, &plan.wx, r, g, b)
-                });
-                assert_eq!(u1, u0, "hinterp_planar_u8 {ctx}");
-
-                let s0 =
-                    planes_f32(w, 0.0, |r, g, b| rgb_to_planar_f32_scale_scalar(&o0, r, g, b, 1.0 / 255.0));
-                let s1 = planes_f32(w, 0.0, |r, g, b| unsafe {
-                    hinterp_taps_to_planar_f32_scale(&v1, &plan.x0, &plan.wx, 1.0 / 255.0, r, g, b);
-                });
-                assert_planes_f32(&s1, &s0, &format!("hinterp_f32_scale {ctx}"));
-
-                let d0 = planes_f32(w, 0.0, |r, g, b| rgb_to_planar_f32_div255_scalar(&o0, r, g, b, false));
-                let d1 = planes_f32(w, 0.0, |r, g, b| unsafe {
-                    hinterp_taps_to_planar_f32_div255(&v1, &plan.x0, &plan.wx, r, g, b)
-                });
-                assert_planes_f32(&d1, &d0, &format!("hinterp_f32_div255 {ctx}"));
-
+                assert_eq!(
+                    planes(w, 0u8, |r, g, b| unsafe {
+                        hinterp_taps_to_planar_u8(&v1, &plan.x0, &plan.wx, r, g, b)
+                    }),
+                    planes(w, 0u8, |r, g, b| rgb_to_planar_u8_scalar(&o0, r, g, b, false)),
+                    "hinterp_planar_u8 {ctx}"
+                );
+                assert_planes_f32(
+                    &planes(w, 0f32, |r, g, b| unsafe {
+                        hinterp_taps_to_planar_f32_scale(&v1, &plan.x0, &plan.wx, 1.0 / 255.0, r, g, b)
+                    }),
+                    &planes(w, 0f32, |r, g, b| rgb_to_planar_f32_scale_scalar(&o0, r, g, b, 1.0 / 255.0)),
+                    &format!("hinterp_f32_scale {ctx}"),
+                );
+                assert_planes_f32(
+                    &planes(w, 0f32, |r, g, b| unsafe {
+                        hinterp_taps_to_planar_f32_div255(&v1, &plan.x0, &plan.wx, r, g, b)
+                    }),
+                    &planes(w, 0f32, |r, g, b| rgb_to_planar_f32_div255_scalar(&o0, r, g, b, false)),
+                    &format!("hinterp_f32_div255 {ctx}"),
+                );
                 let (mut w0, mut w1) = (vec![0u32; w], vec![0u32; w]);
                 rgb_to_rgb0_u32_scalar(&o0, &mut w0);
                 unsafe { hinterp_taps_to_rgb0_u32(&v1, &plan.x0, &plan.wx, &mut w1) };
@@ -416,14 +416,16 @@ fn malformed_short_image_panics_safely_in_public_apis() {
 fn fma_div255_is_bit_exact_for_all_u8_values() {
     let src: Vec<u8> = (0..=255u8).flat_map(|v| [v, 255 - v, v.wrapping_mul(37)]).collect();
     for flip in [false, true] {
-        let f0 = planes_f32(256, 0.0, |r, g, b| rgb_to_planar_f32_div255_scalar(&src, r, g, b, flip));
-        let f1 = planes_f32(256, 0.0, |r, g, b| rgb_to_planar_f32_div255(&src, r, g, b, flip));
-        assert_planes_f32(&f1, &f0, &format!("fma_div255 flip={flip}"));
+        assert_planes_f32(
+            &planes(256, 0f32, |r, g, b| rgb_to_planar_f32_div255(&src, r, g, b, flip)),
+            &planes(256, 0f32, |r, g, b| rgb_to_planar_f32_div255_scalar(&src, r, g, b, flip)),
+            &format!("fma_div255 flip={flip}"),
+        );
     }
-    let f0 = planes_f32(256, 0.0, |r, g, b| rgb_to_planar_f32_div255_scalar(&src, r, g, b, false));
+    let f0 = planes(256, 0f32, |r, g, b| rgb_to_planar_f32_div255_scalar(&src, r, g, b, false));
     #[cfg(target_arch = "x86_64")]
     if super::has_avx2() {
-        let f1 = planes_f32(256, 0.0, |r, g, b| unsafe {
+        let f1 = planes(256, 0f32, |r, g, b| unsafe {
             super::planar::rgb_to_planar_f32_div255_avx2(&src, r, g, b, false)
         });
         assert_planes_f32(&f1, &f0, "avx2_div255");
@@ -432,9 +434,11 @@ fn fma_div255_is_bit_exact_for_all_u8_values() {
     vblend_rgb_to_rgba32(&src, &src, 0, &mut v);
     v.copy_within(255 * 4..256 * 4, 256 * 4);
     let (x0, wx): (Vec<u32>, Vec<u32>) = ((0..256).collect(), vec![0u32; 256]);
-    let f1 =
-        planes_f32(256, 0.0, |r, g, b| unsafe { hinterp_taps_to_planar_f32_div255(&v, &x0, &wx, r, g, b) });
-    assert_planes_f32(&f1, &f0, "hinterp_div255");
+    assert_planes_f32(
+        &planes(256, 0f32, |r, g, b| unsafe { hinterp_taps_to_planar_f32_div255(&v, &x0, &wx, r, g, b) }),
+        &f0,
+        "hinterp_div255",
+    );
 }
 
 #[test]
@@ -570,20 +574,30 @@ fn hsv_avx2_fma_and_warp_u8_16px_match_scalar_bit_exact() {
                 assert_eq!(sa, s0, "hsv_inplace_avx2 c={ci} w={w}");
             }
             for flip in [false, true] {
-                let u0 = planes_u8(w, 0, |r, g, b| {
-                    rgb_row_hsv_to_planar_scalar(&src, hsv, flip, &mut PlanarRow::U8 { r, g, b })
-                });
-                let u1 = planes_u8(w, 0, |r, g, b| {
-                    rgb_row_to_planar_fused(&src, Some(hsv), flip, &mut PlanarRow::U8 { r, g, b })
-                });
-                assert_eq!(u1, u0, "rgb_row_fused_u8 c={ci} w={w} flip={flip}");
-                let f0 = planes_f32(w, 0.0, |r, g, b| {
-                    rgb_row_hsv_to_planar_scalar(&src, hsv, flip, &mut PlanarRow::F32Div255 { r, g, b })
-                });
-                let f1 = planes_f32(w, 0.0, |r, g, b| {
-                    rgb_row_to_planar_fused(&src, Some(hsv), flip, &mut PlanarRow::F32Div255 { r, g, b })
-                });
-                assert_planes_f32(&f1, &f0, &format!("rgb_row_fused_f32 c={ci} w={w} flip={flip}"));
+                assert_eq!(
+                    planes(w, 0u8, |r, g, b| rgb_row_to_planar_fused(
+                        &src,
+                        Some(hsv),
+                        flip,
+                        &mut PlanarRow::U8 { r, g, b }
+                    )),
+                    planes(w, 0u8, |r, g, b| rgb_row_hsv_to_planar_scalar(
+                        &src,
+                        hsv,
+                        flip,
+                        &mut PlanarRow::U8 { r, g, b }
+                    )),
+                    "rgb_row_fused_u8 c={ci} w={w} flip={flip}"
+                );
+                assert_planes_f32(
+                    &planes(w, 0f32, |r, g, b| {
+                        rgb_row_to_planar_fused(&src, Some(hsv), flip, &mut PlanarRow::F32Div255 { r, g, b })
+                    }),
+                    &planes(w, 0f32, |r, g, b| {
+                        rgb_row_hsv_to_planar_scalar(&src, hsv, flip, &mut PlanarRow::F32Div255 { r, g, b })
+                    }),
+                    &format!("rgb_row_fused_f32 c={ci} w={w} flip={flip}"),
+                );
             }
         }
     }

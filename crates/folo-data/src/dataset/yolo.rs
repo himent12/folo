@@ -16,29 +16,19 @@ use std::path::{Component, Path, PathBuf};
 /// becomes `.txt` (`ds/images/train/a.jpg` → `ds/labels/train/a.txt`). Without an `images` component the label sits
 /// next to the image.
 pub fn label_path_for(image: &Path) -> PathBuf {
-    let mut count = 0usize;
-    let mut last_images = None;
-    for (i, c) in image.components().enumerate() {
-        count = i + 1;
-        if c.as_os_str() == OsStr::new("images") {
-            last_images = Some(i);
-        }
-    }
-    let replace = last_images.filter(|&pos| pos + 1 < count);
+    let comps: Vec<_> = image.components().collect();
+    let replace = comps
+        .iter()
+        .rposition(|c| c.as_os_str() == OsStr::new("images"))
+        .filter(|&pos| pos + 1 < comps.len());
     let mut out = PathBuf::with_capacity(image.as_os_str().len() + 8);
-    for (i, c) in image.components().enumerate() {
-        if Some(i) == replace {
-            out.push("labels");
-        } else {
-            out.push(c.as_os_str());
-        }
+    for (i, c) in comps.into_iter().enumerate() {
+        out.push(if Some(i) == replace { OsStr::new("labels") } else { c.as_os_str() });
     }
     out.set_extension("txt");
     out
 }
 
-/// The label files of one dataset's images, ignoring an `images` folder at or above the dataset root unless its
-/// `labels` mirror exists.
 pub(crate) struct LabelPaths {
     root: PathBuf,
     mirror: Option<PathBuf>,
@@ -49,7 +39,6 @@ impl LabelPaths {
     pub(crate) fn new(root: &Path) -> Self {
         let spelled = Path::new(".").join(root);
         let full = std::path::absolute(&spelled).unwrap_or_else(|_| spelled.clone());
-        let root = crate::paths::normalize(&spelled);
         let comps: Vec<Component> = full.components().collect();
         let mirror = comps.iter().rposition(|c| c.as_os_str() == OsStr::new("images")).map(|i| {
             let mut m: PathBuf = comps[..i].iter().collect();
@@ -58,7 +47,7 @@ impl LabelPaths {
             m
         });
         let beside = mirror.as_ref().is_some_and(|m| !m.is_dir());
-        LabelPaths { root, mirror, beside }
+        LabelPaths { root: crate::paths::normalize(&spelled), mirror, beside }
     }
 
     pub(crate) fn of(&self, image: &Path) -> PathBuf {
@@ -70,31 +59,27 @@ impl LabelPaths {
     }
 }
 
-/// A `data.yaml` (or `dataset.yaml`, or any YAML with a `train` key) directly inside `dir`.
 pub(crate) fn find_yaml(dir: &Path) -> Option<PathBuf> {
-    if let Some(p) = ["data.yaml", "data.yml", "dataset.yaml", "dataset.yml"]
+    ["data.yaml", "data.yml", "dataset.yaml", "dataset.yml"]
         .into_iter()
         .map(|n| dir.join(n))
         .find(|p| p.is_file())
-    {
-        return Some(p);
-    }
-    files_with_ext(dir, &["yaml", "yml"]).into_iter().find(|p| {
-        crate::guard::check(p)
-            .and_then(|_| std::fs::read_to_string(p))
-            .ok()
-            .and_then(|t| serde_yaml::from_str::<Value>(strip_bom(&t)).ok())
-            .is_some_and(|v| v.get("train").is_some())
-    })
+        .or_else(|| {
+            files_with_ext(dir, &["yaml", "yml"]).into_iter().find(|p| {
+                crate::guard::check(p)
+                    .and_then(|_| std::fs::read_to_string(p))
+                    .ok()
+                    .and_then(|t| serde_yaml::from_str::<Value>(strip_bom(&t)).ok())
+                    .is_some_and(|v| v.get("train").is_some())
+            })
+        })
 }
 
-/// Whether `dir` has YOLO `images/` and `labels/` folders (at the root or under `train|valid|val|test/`).
 pub(crate) fn looks_like_yolo_dir(dir: &Path) -> bool {
     (dir.join("images").is_dir() && dir.join("labels").is_dir())
         || ["train", "valid", "val"].iter().any(|s| dir.join(s).join("images").is_dir())
 }
 
-/// The image files of a YOLO dataset before their labels are read.
 pub(crate) struct YoloScan {
     pub root: PathBuf,
     pub names: Option<Vec<String>>,
@@ -116,24 +101,23 @@ pub(crate) fn scan_yaml(yaml: &Path) -> Result<YoloScan> {
         )));
     }
     let yaml_dir = crate::paths::parent_dir(yaml).to_path_buf();
-    let mut report = LoadReport::default();
-    let mut deps = vec![yaml.to_path_buf()];
+    let (mut report, mut deps) = (LoadReport::default(), vec![yaml.to_path_buf()]);
     let root = match v.get("path").and_then(scalar_string) {
         Some(p) if !p.is_empty() => {
             let p = PathBuf::from(p);
-            let candidate = if p.is_absolute() { p } else { yaml_dir.join(p) };
-            if candidate.is_dir() {
-                candidate
+            let cand = if p.is_absolute() { p } else { yaml_dir.join(p) };
+            if cand.is_dir() {
+                cand
             } else {
                 report.push(
                     IssueKind::Other,
                     yaml,
                     format!(
                         "`path` {} does not exist; using the YAML's directory",
-                        crate::paths::shown(&candidate)
+                        crate::paths::shown(&cand)
                     ),
                 );
-                deps.push(candidate);
+                deps.push(cand);
                 yaml_dir.clone()
             }
         }
@@ -194,10 +178,8 @@ pub(crate) fn scan_yaml(yaml: &Path) -> Result<YoloScan> {
 }
 
 pub(crate) fn scan_dir(root: &Path) -> YoloScan {
-    let mut report = LoadReport::default();
-    let mut splits: BTreeMap<Split, Vec<PathBuf>> = BTreeMap::new();
-    let images = root.join("images");
-    let mut found = false;
+    let (mut report, mut splits, images, mut found) =
+        (LoadReport::default(), BTreeMap::new(), root.join("images"), false);
     for (split, name) in
         [(Split::Train, "train"), (Split::Val, "val"), (Split::Val, "valid"), (Split::Test, "test")]
     {
@@ -243,8 +225,14 @@ pub(crate) fn finish(scan: YoloScan, opts: &OpenOptions, wanted: &[Split]) -> Re
         built.insert(split, build_entries(candidates, nc, opts, &mut report));
     }
     let classes = names.unwrap_or_else(|| {
-        let max = built.values().flatten().flat_map(|e| e.boxes.iter().map(|b| b.class as usize + 1)).max();
-        default_names(max.unwrap_or(0))
+        default_names(
+            built
+                .values()
+                .flatten()
+                .flat_map(|e| e.boxes.iter().map(|b| b.class as usize + 1))
+                .max()
+                .unwrap_or(0),
+        )
     });
     Ok(LoadedDataset::from_split_map(Format::Yolo, root, classes, built, report, deps.into_iter().collect()))
 }
@@ -261,10 +249,8 @@ fn scalar_string(v: &Value) -> Option<String> {
 fn parse_names(v: &Value, yaml: &Path) -> Result<Option<Vec<String>>> {
     let shown = || crate::paths::shown(yaml);
     let nc = v.get("nc").and_then(Value::as_u64).map(|n| n as usize);
-    if let Some(n) = nc
-        && n > MAX_CLASSES
-    {
-        return Err(DataError::Format(format!("{}: nc {n} is implausibly large", shown())));
+    if nc.is_some_and(|n| n > MAX_CLASSES) {
+        return Err(DataError::Format(format!("{}: nc {} is implausibly large", shown(), nc.unwrap())));
     }
     let names = match v.get("names") {
         Some(Value::Sequence(seq)) => {
@@ -329,20 +315,16 @@ fn collect_images(src: &Path, root: &Path, out: &mut Vec<PathBuf>, report: &mut 
             .into_iter()
             .filter_entry(|e| {
                 !e.file_type().is_dir()
-                    || match crate::guard::check(e.path()) {
-                        Ok(()) => true,
-                        Err(err) => {
-                            denied.push((e.path().to_path_buf(), err));
-                            false
-                        }
-                    }
+                    || crate::guard::check(e.path())
+                        .map_err(|err| denied.push((e.path().to_path_buf(), err)))
+                        .is_ok()
             })
-            .filter_map(|e| e.ok())
+            .filter_map(std::result::Result::ok)
             .filter(|e| e.file_type().is_file() && is_image_path(e.path()))
             .collect();
-        for (dir, err) in denied {
-            report.push(IssueKind::Other, dir, format!("cannot read folder: {err}"));
-        }
+        denied
+            .into_iter()
+            .for_each(|(dir, err)| report.push(IssueKind::Other, dir, format!("cannot read folder: {err}")));
         let mut found = Vec::new();
         for e in files {
             match crate::guard::check(e.path()) {
@@ -355,26 +337,20 @@ fn collect_images(src: &Path, root: &Path, out: &mut Vec<PathBuf>, report: &mut 
     } else if src.extension().is_some_and(|e| e.eq_ignore_ascii_case("txt")) {
         let text = match std::fs::read_to_string(src) {
             Ok(t) => t,
-            Err(e) => {
-                report.push(IssueKind::Other, src, format!("cannot read image list: {e}"));
-                return;
-            }
+            Err(e) => return report.push(IssueKind::Other, src, format!("cannot read image list: {e}")),
         };
-        let parent = crate::paths::parent_dir(src);
-        let body = strip_bom(&text);
-        let est_lines = body.as_bytes().iter().filter(|&&b| b == b'\n').count() + 1;
-        out.reserve(est_lines.min(body.len() / 4 + 1));
+        let (parent, body) = (crate::paths::parent_dir(src), strip_bom(&text));
+        out.reserve((body.as_bytes().iter().filter(|&&b| b == b'\n').count() + 1).min(body.len() / 4 + 1));
         for line in body.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')) {
             let p = Path::new(line);
-            let path = if p.is_absolute() {
+            out.push(if p.is_absolute() {
                 p.to_path_buf()
             } else if let Some(rest) = line.strip_prefix("./") {
                 parent.join(rest)
             } else {
                 let joined = root.join(p);
                 if joined.exists() { joined } else { parent.join(p) }
-            };
-            out.push(path);
+            });
         }
     } else if is_image_path(src) {
         out.push(src.to_path_buf());
@@ -388,7 +364,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn label_paths() {
+    fn label_paths_and_non_utf8_classes_txt() {
         assert_eq!(
             label_path_for(Path::new("ds/images/train/a.jpg")),
             PathBuf::from("ds/labels/train/a.txt")
@@ -398,16 +374,12 @@ mod tests {
             PathBuf::from("x/images/ds/labels/v/b.txt")
         );
         assert_eq!(label_path_for(Path::new("flat/c.jpeg")), PathBuf::from("flat/c.txt"));
-    }
 
-    #[test]
-    fn non_utf8_classes_txt_falls_back_silently_without_other_warning() {
         let dir = folo_test_support::TestDir::new("yolo-bad-classes-txt");
         std::fs::create_dir_all(dir.join("images")).unwrap();
         std::fs::create_dir_all(dir.join("labels")).unwrap();
         std::fs::write(dir.join("classes.txt"), [0xff, 0xfe, 0x00]).unwrap();
         let scan = scan_dir(dir.path());
-        assert_eq!(scan.names, None);
-        assert!(scan.report.issues.is_empty(), "expected no issues, got {:?}", scan.report.issues);
+        assert!(scan.names.is_none() && scan.report.issues.is_empty());
     }
 }

@@ -346,33 +346,30 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_voc_xml_with_entities_cdata_comments_and_bom() {
+    fn parses_escapes_decodes_and_rejects_malformed_xml() {
         let xml = "\u{feff}<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!-- sample comment -->\n\
             <annotation verified=\"yes\">\n<filename>cat &amp; dog &#x23;1.jpg</filename>\n\
             <size><width>640</width><height>480</height><depth>3</depth></size>\n<segmented/>\n\
             <object><name><![CDATA[a < b & c]]></name><difficult>0</difficult>\n\
             <bndbox><xmin>10</xmin><ymin>20</ymin><xmax>110</xmax><ymax>220</ymax></bndbox></object>\n</annotation>\n";
         let root = parse_document(xml).unwrap();
-        assert_eq!(root.name, "annotation");
-        assert_eq!(root.child_text("filename"), Some("cat & dog #1.jpg"));
+        assert_eq!(
+            (root.name.as_str(), root.child_text("filename")),
+            ("annotation", Some("cat & dog #1.jpg"))
+        );
         let obj = root.child("object").unwrap();
-        assert_eq!(obj.child_text("name"), Some("a < b & c"));
-        assert_eq!(obj.child("bndbox").unwrap().child_text("xmax"), Some("110"));
-    }
+        assert_eq!(
+            (obj.child_text("name"), obj.child("bndbox").unwrap().child_text("xmax")),
+            (Some("a < b & c"), Some("110"))
+        );
 
-    #[test]
-    fn entity_decoding_and_escaping() {
         assert_eq!(decode_entities("&lt;&gt;&amp;&quot;&apos;&#65;&#x42;", 1).unwrap(), "<>&\"'AB");
         assert_eq!(escape_text("a < b & \"c\" 'd' > e"), "a &lt; b &amp; &quot;c&quot; &apos;d&apos; &gt; e");
         assert!(decode_entities("&unknown;", 3).unwrap_err().contains("line 3"));
+        assert!(decode_entities("&amp", 2).unwrap_err().contains("line 2"));
         for bad in ["&#0;", "&#+65;", "&#x+41;"] {
             assert!(decode_entities(bad, 1).is_err(), "{bad}");
         }
-        assert!(decode_entities("&amp", 2).unwrap_err().contains("line 2"));
-    }
-
-    #[test]
-    fn rejects_malformed_xml_with_clear_line_numbers() {
         for (doc, needle) in [
             ("", "empty"),
             ("<annotation>\n<xmin>1</xmax>\n</annotation>", "mismatched"),

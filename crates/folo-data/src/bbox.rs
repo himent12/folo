@@ -69,26 +69,18 @@ impl BBox {
 
     /// Intersection over union with another box (class is ignored).
     pub fn iou(&self, other: &BBox) -> f32 {
-        if !(self.cx.is_finite()
-            && self.cy.is_finite()
-            && self.w.is_finite()
-            && self.h.is_finite()
-            && other.cx.is_finite()
-            && other.cy.is_finite()
-            && other.w.is_finite()
-            && other.h.is_finite()
-            && self.w > 0.0
-            && self.h > 0.0
-            && other.w > 0.0
-            && other.h > 0.0)
+        if ![self.cx, self.cy, self.w, self.h, other.cx, other.cy, other.w, other.h]
+            .iter()
+            .all(|v| v.is_finite())
+            || self.w <= 0.0
+            || self.h <= 0.0
+            || other.w <= 0.0
+            || other.h <= 0.0
         {
             return 0.0;
         }
-        let [a1, b1, a2, b2] = self.xyxy();
-        let [c1, d1, c2, d2] = other.xyxy();
-        let iw = (a2.min(c2) - a1.max(c1)).max(0.0);
-        let ih = (b2.min(d2) - b1.max(d1)).max(0.0);
-        let inter = iw * ih;
+        let ([a1, b1, a2, b2], [c1, d1, c2, d2]) = (self.xyxy(), other.xyxy());
+        let inter = (a2.min(c2) - a1.max(c1)).max(0.0) * (b2.min(d2) - b1.max(d1)).max(0.0);
         let union = self.area() + other.area() - inter;
         if union > 0.0 { inter / union } else { 0.0 }
     }
@@ -99,39 +91,30 @@ mod tests {
     use super::*;
 
     #[test]
-    fn xyxy_round_trip() {
+    fn xyxy_clipped_iou_and_edge_cases() {
         let b = BBox::new(3, 0.5, 0.4, 0.2, 0.1);
         let r = BBox::from_xyxy(3, b.xyxy());
         assert!((r.cx - b.cx).abs() < 1e-6 && (r.w - b.w).abs() < 1e-6 && (r.h - b.h).abs() < 1e-6);
         let p = b.pixel_xyxy(200, 100);
-        for (got, want) in p.iter().zip([80.0, 35.0, 120.0, 45.0]) {
-            assert!((got - want).abs() < 1e-4);
-        }
-        let q = BBox::from_pixel_xyxy(3, p, 200, 100);
-        assert!((q.cy - 0.4).abs() < 1e-6);
-        assert!((b.iou(&b) - 1.0).abs() < 1e-6);
-        assert!((BBox::new(0, 1.0, 0.5, 0.4, 0.2).clipped().w - 0.2).abs() < 1e-6);
-    }
+        assert!(p.iter().zip([80.0, 35.0, 120.0, 45.0]).all(|(a, b)| (a - b).abs() < 1e-4));
+        assert!((BBox::from_pixel_xyxy(3, p, 200, 100).cy - 0.4).abs() < 1e-6);
+        assert!(
+            (b.iou(&b) - 1.0).abs() < 1e-6
+                && (BBox::new(0, 1.0, 0.5, 0.4, 0.2).clipped().w - 0.2).abs() < 1e-6
+        );
 
-    #[test]
-    fn clipped_iou_and_zero_dim_edge_cases() {
-        // Out-of-bounds box is clamped to [0, 1].
         let oob = BBox::new(1, -0.5, 1.2, 0.4, 0.6).clipped();
-        assert_eq!(oob.w, 0.0);
-        assert!((oob.h - 0.1).abs() < 1e-6, "got {}", oob.h);
-        // Inverted (negative width/height) and NaN boxes never yield negative dimensions or NaN IoU.
+        assert!(oob.w == 0.0 && (oob.h - 0.1).abs() < 1e-6);
         let inv = BBox::new(2, 0.5, 0.5, -0.3, -0.2);
         let c = inv.clipped();
-        assert!(c.w >= 0.0 && c.h >= 0.0 && c.cx.is_finite() && c.cy.is_finite());
-        assert_eq!(inv.iou(&inv), 0.0);
+        assert!(c.w >= 0.0 && c.h >= 0.0 && c.cx.is_finite() && c.cy.is_finite() && inv.iou(&inv) == 0.0);
         let nan_box = BBox::new(0, f32::NAN, 0.5, 0.2, 0.2);
-        let cn = nan_box.clipped();
-        assert_eq!((cn.cx, cn.w), (0.0, 0.0));
-        assert_eq!(nan_box.iou(&BBox::new(0, 0.5, 0.5, 0.2, 0.2)), 0.0);
-        // Zero-dimension image returns finite zero-size box rather than inf/NaN.
+        assert_eq!((nan_box.clipped().cx, nan_box.clipped().w, nan_box.iou(&b)), (0.0, 0.0, 0.0));
         for (w, h) in [(0, 100), (100, 0), (0, 0)] {
-            let z = BBox::from_pixel_xyxy(4, [10.0, 20.0, 30.0, 40.0], w, h);
-            assert_eq!(z, BBox::new(4, 0.0, 0.0, 0.0, 0.0));
+            assert_eq!(
+                BBox::from_pixel_xyxy(4, [10.0, 20.0, 30.0, 40.0], w, h),
+                BBox::new(4, 0.0, 0.0, 0.0, 0.0)
+            );
         }
     }
 }

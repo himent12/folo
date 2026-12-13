@@ -79,17 +79,9 @@ impl Image {
         if x0 >= x1 || y0 >= y1 {
             return;
         }
-        let stride = self.stride();
-        let x0b = x0 as usize * 3;
-        let x1b = x1 as usize * 3;
-        let is_grey = p[0] == p[1] && p[1] == p[2];
+        let (stride, x0b, x1b) = (self.stride(), x0 as usize * 3, x1 as usize * 3);
         for y in y0..y1 {
-            let row = &mut self.data[y as usize * stride..][x0b..x1b];
-            if is_grey {
-                row.fill(p[0]);
-            } else {
-                fill_rgb_pattern(row, p);
-            }
+            fill_rgb_pattern(&mut self.data[y as usize * stride..][x0b..x1b], p);
         }
     }
 
@@ -105,14 +97,10 @@ impl Image {
         }
         crate::simd::assert_image_data(self);
         let mut out = crate::buffers::scratch(ow * oh * 3);
-        let sstride = w * 3;
-        let ostride = ow * 3;
+        let (sstride, ostride) = (w * 3, ow * 3);
         match orientation {
-            2 => crate::par::for_rows(&mut out, ostride, |y, dst_row| {
-                crate::simd::planar::copy_flip_lr_row(&self.data[y * sstride..(y + 1) * sstride], dst_row);
-            }),
-            3 => crate::par::for_rows(&mut out, ostride, |y, dst_row| {
-                let sy = h - 1 - y;
+            2 | 3 => crate::par::for_rows(&mut out, ostride, |y, dst_row| {
+                let sy = if orientation == 3 { h - 1 - y } else { y };
                 crate::simd::planar::copy_flip_lr_row(&self.data[sy * sstride..(sy + 1) * sstride], dst_row);
             }),
             4 => crate::par::for_rows(&mut out, ostride, |y, dst_row| {
@@ -128,8 +116,6 @@ impl Image {
     }
 }
 
-/// Cache-blocked 32x32 transpose for EXIF orientations 5–8 (`(w, h) -> (h, w)`), keeping both source and
-/// destination tiles (~3 KiB each) resident in L1d cache.
 #[inline(always)]
 fn transpose_tiles<const FLIP_SX: bool, const FLIP_SY: bool>(
     src: &[u8],
@@ -151,8 +137,7 @@ fn transpose_tiles<const FLIP_SX: bool, const FLIP_SY: bool>(
                     let drow = &mut band[ly * ostride..][..ostride];
                     for x in tx..x_end {
                         let sy = if FLIP_SY { h - 1 - x } else { x };
-                        let s = (sy * w + sx) * 3;
-                        let d = x * 3;
+                        let (s, d) = ((sy * w + sx) * 3, x * 3);
                         drow[d..d + 3].copy_from_slice(&src[s..s + 3]);
                     }
                 }
@@ -561,39 +546,13 @@ mod tests {
     use super::*;
 
     fn grid() -> Image {
-        let mut img = Image::new(3, 2, [0, 0, 0]);
+        let mut img = Image::new(3, 2, [0; 3]);
         for y in 0..2 {
             for x in 0..3 {
                 img.set_pixel(x, y, [x as u8 * 10, y as u8 * 10, 1]);
             }
         }
         img
-    }
-
-    #[test]
-    fn orientations() {
-        let img = grid();
-        // 6: rotate 90 CW. The new top-left is the old bottom-left.
-        let r = img.oriented(6);
-        assert_eq!((r.width, r.height), (2, 3));
-        assert_eq!(r.pixel(0, 0), img.pixel(0, 1));
-        assert_eq!(r.pixel(1, 0), img.pixel(0, 0));
-        // 8: rotate 90 CCW. The new top-left is the old top-right.
-        assert_eq!(img.oriented(8).pixel(0, 0), img.pixel(2, 0));
-        assert_eq!(img.oriented(3).pixel(0, 0), img.pixel(2, 1));
-        assert_eq!(img.oriented(2).oriented(2), img);
-        assert_eq!(img.oriented(6).oriented(8), img);
-        assert_eq!(img.oriented(5).oriented(5), img);
-        assert_eq!(img.oriented(7).oriented(7), img);
-    }
-
-    #[test]
-    fn encode_decode_png_exact() {
-        let img = grid();
-        let png = encode(&img, ImageFormat::Png).unwrap();
-        assert_eq!(decode(&png).unwrap(), img);
-        assert!(decode(b"not an image").is_err());
-        assert!(decode(&png[..png.len() / 2]).is_err());
     }
 
     fn generic_decode(bytes: &[u8]) -> image::ImageResult<(u32, u32, Vec<u8>)> {
@@ -611,50 +570,137 @@ mod tests {
         }
     }
 
-    fn assert_ok_matches_generic(got: image::ImageResult<Image>, bytes: &[u8], label: &str) {
-        let a = got.unwrap_or_else(|e| panic!("{label}: fast decoder failed: {e}"));
-        let (w, h, data) =
-            generic_decode(bytes).unwrap_or_else(|e| panic!("{label}: generic decoder failed: {e}"));
-        assert_eq!((a.width, a.height, a.data), (w, h, data), "{label}");
-    }
-
-    fn encode_png_ct(buf: &[u8], w: u32, h: u32, ct: image::ExtendedColorType) -> Vec<u8> {
+    fn encode_ct(buf: &[u8], w: u32, h: u32, ct: image::ExtendedColorType, png: bool) -> Vec<u8> {
         use image::ImageEncoder;
         let mut out = Vec::new();
-        image::codecs::png::PngEncoder::new(&mut out).write_image(buf, w, h, ct).unwrap();
-        out
-    }
-
-    fn encode_jpeg_l8(luma: &[u8], w: u32, h: u32) -> Vec<u8> {
-        use image::ImageEncoder;
-        let mut out = Vec::new();
-        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 85)
-            .write_image(luma, w, h, image::ExtendedColorType::L8)
-            .unwrap();
+        if png {
+            image::codecs::png::PngEncoder::new(&mut out).write_image(buf, w, h, ct).unwrap();
+        } else {
+            image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 85)
+                .write_image(buf, w, h, ct)
+                .unwrap();
+        }
         out
     }
 
     fn pattern_img(w: u32, h: u32, step: usize) -> Image {
-        let mut img = Image::new(w, h, [0, 0, 0]);
-        for (i, v) in img.data.iter_mut().enumerate() {
-            *v = (i.wrapping_mul(step) % 251) as u8;
-        }
+        let mut img = Image::new(w, h, [0; 3]);
+        img.data.iter_mut().enumerate().for_each(|(i, v)| *v = (i.wrapping_mul(step) % 251) as u8);
         img
     }
 
-    /// The JPEG path decodes as `image::load_from_memory` + `into_rgb8` does: colour and greyscale, files from
-    /// another encoder with 4:2:0, 4:2:2 and 4:4:4 chroma, progressive, and CMYK (`tests/fixtures/jpeg`, written by
-    /// Pillow), whole and cut short (a cut scan still decodes), and fails where it fails.
     #[test]
-    fn jpeg_decodes_as_the_generic_path() {
+    fn orientations_fill_and_truncated_jpegs() {
+        let img = grid();
+        let r = img.oriented(6);
+        assert_eq!(
+            (r.width, r.height, r.pixel(0, 0), r.pixel(1, 0)),
+            (2, 3, img.pixel(0, 1), img.pixel(0, 0))
+        );
+        assert_eq!(
+            (img.oriented(8).pixel(0, 0), img.oriented(3).pixel(0, 0)),
+            (img.pixel(2, 0), img.pixel(2, 1))
+        );
+        assert_eq!(
+            (
+                img.oriented(2).oriented(2),
+                img.oriented(6).oriented(8),
+                img.oriented(5).oriented(5),
+                img.oriented(7).oriented(7)
+            ),
+            (img.clone(), img.clone(), img.clone(), img.clone())
+        );
+
+        let png = encode(&img, ImageFormat::Png).unwrap();
+        assert_eq!(decode(&png).unwrap(), img);
+        assert!(decode(b"not an image").is_err() && decode(&png[..png.len() / 2]).is_err());
+
+        for &(w, h) in &[(1u32, 1u32), (5, 7), (31, 33), (32, 32), (97, 67), (257, 193)] {
+            let mut src = Image::new(w, h, [0; 3]);
+            src.data.iter_mut().enumerate().for_each(|(i, v)| *v = (i.wrapping_mul(2654435761) >> 11) as u8);
+            for o in 1..=8u8 {
+                let want = if o == 1 {
+                    src.clone()
+                } else {
+                    let (sw, sh) = (w as usize, h as usize);
+                    let (ow, oh) = if o >= 5 { (sh, sw) } else { (sw, sh) };
+                    let mut out = vec![0u8; ow * oh * 3];
+                    for y in 0..oh {
+                        for x in 0..ow {
+                            let (sx, sy) = match o {
+                                2 => (sw - 1 - x, y),
+                                3 => (sw - 1 - x, sh - 1 - y),
+                                4 => (x, sh - 1 - y),
+                                5 => (y, x),
+                                6 => (y, sh - 1 - x),
+                                7 => (sw - 1 - y, sh - 1 - x),
+                                _ => (sw - 1 - y, x),
+                            };
+                            out[(y * ow + x) * 3..][..3]
+                                .copy_from_slice(&src.data[(sy * sw + sx) * 3..][..3]);
+                        }
+                    }
+                    Image { width: ow as u32, height: oh as u32, data: out }
+                };
+                assert_eq!(src.oriented(o), want);
+                assert_eq!(crate::par::serial(|| src.oriented(o)), want);
+            }
+        }
+
+        let grad = pattern_img(64, 48, 37);
+        let jpg = encode(&grad, ImageFormat::Jpeg(90)).unwrap();
+        let mut trailer = jpg.clone();
+        trailer.extend_from_slice(b"trailer");
+        assert!(
+            !jpeg_truncated(&jpg)
+                && !jpeg_truncated(&trailer)
+                && jpeg_truncated(&jpg[..jpg.len() * 3 / 4])
+                && jpeg_truncated(&jpg[..10])
+        );
+        assert!(
+            !jpeg_truncated(&encode(&grad, ImageFormat::Png).unwrap()) && !jpeg_truncated(b"not an image")
+        );
+
+        for &(w, h) in &[(0u32, 0u32), (1, 1), (3, 1), (1, 3), (17, 19), (65, 33)] {
+            let f = Image::new(w, h, [11, 122, 233]);
+            assert!(
+                f.data.len() == w as usize * h as usize * 3
+                    && f.data.as_chunks::<3>().0.iter().all(|&px| px == [11, 122, 233])
+            );
+        }
+        let mut box_img = Image::new(10, 8, [5, 6, 7]);
+        let orig = box_img.clone();
+        for (x0, y0, x1, y1) in [(8, 2, 3, 6), (2, 6, 8, 2), (-10, -5, -1, 4), (20, 2, 30, 6)] {
+            box_img.fill_rect(x0, y0, x1, y1, [255, 0, 0]);
+        }
+        assert_eq!(box_img, orig);
+        box_img.fill_rect(-2, 1, 4, 3, [90; 3]);
+        box_img.fill_rect(6, 5, 15, 12, [10, 20, 30]);
+        for y in 0..8 {
+            for x in 0..10 {
+                let want = if x < 4 && (1..3).contains(&y) {
+                    [90; 3]
+                } else if x >= 6 && y >= 5 {
+                    [10, 20, 30]
+                } else {
+                    [5, 6, 7]
+                };
+                assert_eq!(box_img.pixel(x, y), want);
+            }
+        }
+    }
+
+    #[test]
+    fn fast_jpeg_png_and_pooled_decoders_match_generic() {
+        use image::ExtendedColorType;
         let img = pattern_img(61, 37, 37);
         let luma: Vec<u8> = img.data.chunks(3).map(|p| p[1]).collect();
-        let mut files = vec![
+        let mut jpegs = vec![
             encode(&img, ImageFormat::Jpeg(90)).unwrap(),
             encode(&img, ImageFormat::Jpeg(100)).unwrap(),
-            encode_jpeg_l8(&luma, 61, 37),
+            encode_ct(&luma, 61, 37, ExtendedColorType::L8, false),
         ];
-        files.extend(
+        jpegs.extend(
             [
                 &include_bytes!("../tests/fixtures/jpeg/s420.jpg")[..],
                 include_bytes!("../tests/fixtures/jpeg/s422.jpg"),
@@ -664,180 +710,63 @@ mod tests {
             ]
             .map(<[u8]>::to_vec),
         );
-        for f in files {
+        for f in jpegs {
             for bytes in [&f[..], &f[..f.len() * 2 / 3], &f[..f.len() / 4], &f[..3]] {
                 assert_matches_generic(decode_jpeg(bytes).unwrap(), bytes, f.len());
             }
         }
         assert!(decode_jpeg(&encode(&img, ImageFormat::Png).unwrap()).is_none());
-    }
 
-    #[test]
-    fn truncated_jpegs_are_detected() {
-        let mut img = Image::new(64, 48, [0, 0, 0]);
-        for y in 0..48 {
-            for x in 0..64 {
-                img.set_pixel(x, y, [(x * 4) as u8, (y * 5) as u8, ((x ^ y) * 3) as u8]);
-            }
-        }
-        let jpg = encode(&img, ImageFormat::Jpeg(90)).unwrap();
-        assert!(!jpeg_truncated(&jpg));
-        // Trailing bytes after EOI (camera trailers) are fine.
-        let mut trailer = jpg.clone();
-        trailer.extend_from_slice(b"trailer");
-        assert!(!jpeg_truncated(&trailer));
-        // Cut mid-scan: the decoder still accepts it, the marker walk does not.
-        let cut = &jpg[..jpg.len() * 3 / 4];
-        assert!(jpeg_truncated(cut));
-        // Cut inside the headers.
-        assert!(jpeg_truncated(&jpg[..10]));
-        let png = encode(&img, ImageFormat::Png).unwrap();
-        assert!(!jpeg_truncated(&png));
-        assert!(!jpeg_truncated(b"not an image"));
-    }
-
-    #[test]
-    fn orientations_match_reference_across_sizes_and_tiles() {
-        fn ref_oriented(img: &Image, o: u8) -> Image {
-            let (w, h) = (img.width as usize, img.height as usize);
-            let (ow, oh) = if o >= 5 { (h, w) } else { (w, h) };
-            let mut out = vec![0u8; ow * oh * 3];
-            for y in 0..oh {
-                for x in 0..ow {
-                    let (sx, sy) = match o {
-                        2 => (w - 1 - x, y),
-                        3 => (w - 1 - x, h - 1 - y),
-                        4 => (x, h - 1 - y),
-                        5 => (y, x),
-                        6 => (y, h - 1 - x),
-                        7 => (w - 1 - y, h - 1 - x),
-                        _ => (w - 1 - y, x),
-                    };
-                    let s = (sy * w + sx) * 3;
-                    let d = (y * ow + x) * 3;
-                    out[d..d + 3].copy_from_slice(&img.data[s..s + 3]);
-                }
-            }
-            Image { width: ow as u32, height: oh as u32, data: out }
-        }
-        for &(w, h) in &[(1u32, 1u32), (5, 7), (31, 33), (32, 32), (97, 67), (257, 193)] {
-            let mut img = Image::new(w, h, [0, 0, 0]);
-            for (i, v) in img.data.iter_mut().enumerate() {
-                *v = (i.wrapping_mul(2654435761) >> 11) as u8;
-            }
-            for o in 1..=8u8 {
-                let got = img.oriented(o);
-                let want = if o == 1 { img.clone() } else { ref_oriented(&img, o) };
-                assert_eq!(got, want, "oriented({o}) {w}x{h}");
-                let serial = crate::par::serial(|| img.oriented(o));
-                assert_eq!(serial, want, "oriented({o}) serial {w}x{h}");
-            }
-        }
-    }
-
-    #[test]
-    fn png_decodes_as_the_generic_path() {
-        use image::ExtendedColorType;
-        let (w, h) = (73u32, 41u32);
-        let n = (w * h) as usize;
+        let (pw, ph) = (73u32, 41u32);
+        let pn = (pw * ph) as usize;
         let pat = |len: usize, mul: usize| -> Vec<u8> {
             (0..len).map(|i| (i.wrapping_mul(mul) % 251) as u8).collect()
         };
-        let files = [
-            encode_png_ct(&pat(n * 3, 37), w, h, ExtendedColorType::Rgb8),
-            encode_png_ct(&pat(n * 4, 53), w, h, ExtendedColorType::Rgba8),
-            encode_png_ct(&pat(n, 29), w, h, ExtendedColorType::L8),
-            encode_png_ct(&pat(n * 2, 19), w, h, ExtendedColorType::La8),
-            encode_png_ct(&pat(n * 6, 41), w, h, ExtendedColorType::Rgb16),
-        ];
-        for f in &files {
+        for (buf, ct) in [
+            (pat(pn * 3, 37), ExtendedColorType::Rgb8),
+            (pat(pn * 4, 53), ExtendedColorType::Rgba8),
+            (pat(pn, 29), ExtendedColorType::L8),
+            (pat(pn * 2, 19), ExtendedColorType::La8),
+            (pat(pn * 6, 41), ExtendedColorType::Rgb16),
+        ] {
+            let f = encode_ct(&buf, pw, ph, ct, true);
             for bytes in [&f[..], &f[..f.len() * 2 / 3], &f[..12]] {
                 assert_matches_generic(decode_png(bytes).unwrap(), bytes, f.len());
             }
         }
         assert!(decode_png(&encode(&grid(), ImageFormat::Jpeg(90)).unwrap()).is_none());
-    }
 
-    #[test]
-    fn non_grey_fill_and_inverted_fill_rect_edge_cases() {
-        for &(w, h) in &[(0u32, 0u32), (1, 1), (3, 1), (1, 3), (17, 19), (65, 33)] {
-            let img = Image::new(w, h, [11, 122, 233]);
-            assert_eq!(img.data.len(), w as usize * h as usize * 3);
-            assert!(img.data.as_chunks::<3>().0.iter().all(|&px| px == [11, 122, 233]), "{w}x{h}");
-        }
-        let mut img = Image::new(10, 8, [5, 6, 7]);
-        let orig = img.clone();
-        // Inverted or out-of-bounds rects are no-ops without panicking.
-        img.fill_rect(8, 2, 3, 6, [255, 0, 0]);
-        img.fill_rect(2, 6, 8, 2, [255, 0, 0]);
-        img.fill_rect(-10, -5, -1, 4, [255, 0, 0]);
-        img.fill_rect(20, 2, 30, 6, [255, 0, 0]);
-        assert_eq!(img, orig);
-        // Valid clipped grey and non-grey fills.
-        img.fill_rect(-2, 1, 4, 3, [90, 90, 90]);
-        img.fill_rect(6, 5, 15, 12, [10, 20, 30]);
-        for y in 0..8 {
-            for x in 0..10 {
-                let want = if x < 4 && (1..3).contains(&y) {
-                    [90, 90, 90]
-                } else if x >= 6 && y >= 5 {
-                    [10, 20, 30]
-                } else {
-                    [5, 6, 7]
-                };
-                assert_eq!(img.pixel(x, y), want, "({x},{y})");
-            }
-        }
-    }
-
-    /// Under `buffers::pooled`, recycled dirty buffers (`0xAA`) never leak into decoded pixels for complete
-    /// JPEGs (scratch path), truncated JPEGs (zeroed fallback), or PNGs (scratch path).
-    #[test]
-    fn pooled_dirty_buffers_decode_identically_to_generic() {
-        use image::ExtendedColorType;
         let _guard = crate::buffers::TEST_POOL_LOCK.lock().unwrap_or_else(|p| p.into_inner());
-        // Large enough (> 64 KiB `buffers::MIN_LEN`) to exercise the pooled scratch/zeroed paths.
         let (w, h) = (200u32, 160u32);
         let n = (w * h) as usize;
-        let img = pattern_img(w, h, 37);
-        let luma: Vec<u8> = img.data.chunks(3).map(|p| p[1]).collect();
-        let rgba: Vec<u8> = img.data.chunks(3).flat_map(|p| [p[0], p[1], p[2], 200]).collect();
-
-        let jpg_rgb = encode(&img, ImageFormat::Jpeg(90)).unwrap();
-        let jpg_luma = encode_jpeg_l8(&luma, w, h);
+        let big = pattern_img(w, h, 37);
+        let bluma: Vec<u8> = big.data.chunks(3).map(|p| p[1]).collect();
+        let brgba: Vec<u8> = big.data.chunks(3).flat_map(|p| [p[0], p[1], p[2], 200]).collect();
+        let jpg_rgb = encode(&big, ImageFormat::Jpeg(90)).unwrap();
+        let jpg_luma = encode_ct(&bluma, w, h, ExtendedColorType::L8, false);
         let pngs = [
-            encode_png_ct(&img.data, w, h, ExtendedColorType::Rgb8),
-            encode_png_ct(&rgba, w, h, ExtendedColorType::Rgba8),
-            encode_png_ct(&luma, w, h, ExtendedColorType::L8),
+            encode_ct(&big.data, w, h, ExtendedColorType::Rgb8, true),
+            encode_ct(&brgba, w, h, ExtendedColorType::Rgba8, true),
+            encode_ct(&bluma, w, h, ExtendedColorType::L8, true),
         ];
-
         let dirty_seed = |len: usize| {
             let mut b = crate::buffers::scratch(len);
             b.fill(0xAA);
             crate::buffers::recycle(b);
         };
         crate::buffers::pooled(|| {
-            // Complete JPEGs, truncated JPEGs, and truncated JPEGs with a trailing EOI (zeroed path).
-            for (kind, f) in [("rgb", &jpg_rgb), ("luma", &jpg_luma)] {
-                let mut trunc_with_eoi = f[..f.len() * 2 / 3].to_vec();
-                trunc_with_eoi.extend_from_slice(&[0xFF, 0xD9]);
-                for (case, bytes) in
-                    [("full", &f[..]), ("trunc", &f[..f.len() * 2 / 3]), ("trunc_eoi", &trunc_with_eoi[..])]
-                {
+            for f in [&jpg_rgb, &jpg_luma] {
+                let mut trunc_eoi = f[..f.len() * 2 / 3].to_vec();
+                trunc_eoi.extend_from_slice(&[0xFF, 0xD9]);
+                for bytes in [&f[..], &f[..f.len() * 2 / 3], &trunc_eoi[..]] {
                     dirty_seed(n * 3);
                     dirty_seed(n);
-                    assert_ok_matches_generic(
-                        decode_jpeg(bytes).unwrap(),
-                        bytes,
-                        &format!("jpeg {kind} {case}"),
-                    );
+                    assert_matches_generic(decode_jpeg(bytes).unwrap(), bytes, f.len());
                 }
             }
-            for (i, f) in pngs.iter().enumerate() {
-                for len in [n * 4, n * 3, n] {
-                    dirty_seed(len);
-                }
-                assert_ok_matches_generic(decode_png(f).unwrap(), f, &format!("png[{i}]"));
+            for f in &pngs {
+                [n * 4, n * 3, n].into_iter().for_each(dirty_seed);
+                assert_matches_generic(decode_png(f).unwrap(), f, f.len());
             }
         });
     }

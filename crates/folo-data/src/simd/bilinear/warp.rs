@@ -4,27 +4,36 @@ use super::{ROUND, SHIFT, WONE, hinterp_px_scalar};
 #[cfg(target_arch = "x86_64")]
 use crate::simd::has_avx2;
 
+#[cfg(target_arch = "x86_64")]
+#[inline]
+pub(crate) fn warp_interior_fits_avx2(
+    v: &[u32],
+    rel_fu0: i64,
+    du: i64,
+    count: usize,
+    min_count: usize,
+) -> bool {
+    let cols = v.len() / 4;
+    let hi_excl = (cols as i128 - 1) << 16;
+    let last_rel = rel_fu0 as i128 + (count as i128 - 1) * du as i128;
+    has_avx2()
+        && count >= min_count
+        && (2..=32000).contains(&cols)
+        && du.abs() <= 4 << 16
+        && (0..hi_excl).contains(&(rel_fu0 as i128))
+        && (0..hi_excl).contains(&last_rel)
+}
+
 /// Horizontal fixed-point warp interpolation along an interior span, writing interleaved RGB `u8`.
 #[inline]
 pub(crate) fn warp_hinterp_interior_to_rgb(v: &[u32], rel_fu0: i64, du: i64, out_rgb: &mut [u8]) {
     let count = out_rgb.len() / 3;
     assert_eq!(out_rgb.len(), count * 3);
     #[cfg(target_arch = "x86_64")]
-    {
-        let cols = v.len() / 4;
-        let hi_excl = (cols as i128 - 1) << 16;
-        let last_rel = rel_fu0 as i128 + (count as i128 - 1) * du as i128;
-        if has_avx2()
-            && count >= 6
-            && (2..=32000).contains(&cols)
-            && du.abs() <= 4 << 16
-            && (0..hi_excl).contains(&(rel_fu0 as i128))
-            && (0..hi_excl).contains(&last_rel)
-        {
-            // SAFETY: CPU supports AVX2; endpoints prove every tap `k < cols - 1` fits in `v` and `rel_fu` fits `i32`.
-            unsafe { avx2::hinterp_interior(v, rel_fu0 as i32, du as i32, out_rgb) };
-            return;
-        }
+    if warp_interior_fits_avx2(v, rel_fu0, du, count, 6) {
+        // SAFETY: CPU supports AVX2; endpoints prove every tap `k < cols - 1` fits in `v` and `rel_fu` fits `i32`.
+        unsafe { avx2::hinterp_interior(v, rel_fu0 as i32, du as i32, out_rgb) };
+        return;
     }
     warp_hinterp_interior_to_rgb_scalar(v, rel_fu0, du, out_rgb);
 }

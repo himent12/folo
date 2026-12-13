@@ -15,7 +15,7 @@ use crate::warp::{Plane, PlaneTiles, Tile};
 /// are offset and clipped to each image's visible tile on the canvas; follow with an affine (as
 /// [`crate::TrainTransform`] does) to get back to `s x s` and to drop boxes that became too small.
 pub fn mosaic4(parts: [&Sample; 4], s: u32, rng: &mut Rng) -> Sample {
-    let (plane, boxes, _) = mosaic_plane(parts, s, rng);
+    let (plane, boxes, _) = mosaic_plane_rect(parts, [s, s], rng);
     Sample { image: plane.render(), boxes }
 }
 
@@ -37,18 +37,7 @@ pub(crate) fn mosaic_affine_rect(
     random_affine_plane(&plane, &boxes, Some(&orig_areas), out[0], out[1], cfg, rng)
 }
 
-/// [`mosaic4`] as its canvas's tiles on a grey plane (the canvas is [`Plane::render`]), its canvas-clamped boxes, and
-/// a parallel `Vec<f32>` of each kept box's pre-clip in-image area (in pixels²), drawing the same numbers from `rng`:
-/// the training transform warps the tiles without painting the canvas and filters boxes against their original areas.
-pub(crate) fn mosaic_plane<'a>(
-    parts: [&'a Sample; 4],
-    s: u32,
-    rng: &mut Rng,
-) -> (Plane<'a>, Vec<BBox>, Vec<f32>) {
-    mosaic_plane_rect(parts, [s, s], rng)
-}
-
-/// Rectangular generalisation of [`mosaic_plane`] on a `2*out_w x 2*out_h` grey plane.
+/// [`mosaic4`] as its canvas's tiles on a `2*out_w x 2*out_h` grey plane, its clamped boxes, and pre-clip areas.
 pub(crate) fn mosaic_plane_rect<'a>(
     parts: [&'a Sample; 4],
     [out_w, out_h]: [u32; 2],

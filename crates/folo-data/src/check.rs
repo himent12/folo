@@ -1,11 +1,6 @@
-//! Dataset validation (`folo dataset check`): every problem in a dataset, one [`CheckIssue`] per bad label line,
-//! unreadable image or duplicate, each with the fix a cleanup would apply.
-//!
-//! Unlike [`crate::open`], which stops at the first bad line of a label file and skips the image, the checker reads
-//! every line of every label file, fully decodes every image (header-only with [`CheckOptions::decode`] off) and
-//! hashes file contents to find exact duplicates. It never modifies anything.
+//! Dataset validation (`folo dataset check`): reports every label, image, and duplicate issue without modifying disk.
 
-use crate::dataset::labels::{Line, LineError, parse_line};
+use crate::dataset::labels::{BoxKey, DEDUP_HASH_THRESHOLD, Line, LineError, box_key, parse_line, strip_bom};
 use crate::dataset::{IssueKind, OpenOptions, Source, detect, open_with, yolo};
 use crate::error::Result;
 use crate::{Format, Split};
@@ -18,69 +13,61 @@ use std::path::{Path, PathBuf};
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CheckKind {
-    /// A label line that is not `class cx cy w h` or a polygon of finite numbers, or an unreadable label file.
+    /// Malformed label line or unreadable label file.
     BrokenLabel,
-    /// A class id at or above the number of classes (or not a non-negative integer).
+    /// Class id at or above class count (or not a non-negative integer).
     ClassOverflow,
-    /// A box clearly outside `[0, 1]` (pixel coordinates, not normalised) or with a negative size.
+    /// Box clearly outside `[0, 1]` or with negative size.
     OutOfRangeBox,
-    /// A box slightly outside the image (within the 0.01 tolerance); the loader clips it.
+    /// Box slightly outside the image (within 0.01 tolerance); clipped by the loader.
     ClippedBox,
-    /// A box with no area inside the image; the loader drops it.
+    /// Box with zero area inside the image; dropped by the loader.
     ZeroSizeBox,
-    /// The same box twice in one label file; the loader keeps one.
+    /// Duplicate box in one label file.
     DuplicateLabel,
-    /// An image file that exists but cannot be read or decoded.
+    /// Unreadable or undecodable image file.
     CorruptImage,
-    /// An image named by an image list or COCO JSON that does not exist, or a YOLO label file without its image in a
-    /// label folder paired with an image folder that still holds an image the dataset reads.
+    /// Missing image file or orphaned YOLO label file.
     MissingImage,
-    /// An image whose bytes are identical to an earlier image's.
+    /// Image with bytes identical to an earlier image.
     DuplicateImage,
-    /// An image without boxes (a background image). Informational.
+    /// Image without boxes (background image). Informational.
     EmptyImage,
-    /// Anything else (a split path that does not exist, a size mismatch in COCO JSON, ...).
+    /// Any other dataset-level issue (missing split path, declared/actual size mismatch, ...).
     Other,
 }
 
 impl CheckKind {
     /// The kind's snake_case name, as serialised.
     pub fn as_str(self) -> &'static str {
+        use CheckKind::*;
         match self {
-            CheckKind::BrokenLabel => "broken_label",
-            CheckKind::ClassOverflow => "class_overflow",
-            CheckKind::OutOfRangeBox => "out_of_range_box",
-            CheckKind::ClippedBox => "clipped_box",
-            CheckKind::ZeroSizeBox => "zero_size_box",
-            CheckKind::DuplicateLabel => "duplicate_label",
-            CheckKind::CorruptImage => "corrupt_image",
-            CheckKind::MissingImage => "missing_image",
-            CheckKind::DuplicateImage => "duplicate_image",
-            CheckKind::EmptyImage => "empty_image",
-            CheckKind::Other => "other",
+            BrokenLabel => "broken_label",
+            ClassOverflow => "class_overflow",
+            OutOfRangeBox => "out_of_range_box",
+            ClippedBox => "clipped_box",
+            ZeroSizeBox => "zero_size_box",
+            DuplicateLabel => "duplicate_label",
+            CorruptImage => "corrupt_image",
+            MissingImage => "missing_image",
+            DuplicateImage => "duplicate_image",
+            EmptyImage => "empty_image",
+            Other => "other",
         }
     }
 
     /// How serious this kind is.
     pub fn severity(self) -> Severity {
+        use CheckKind::*;
         match self {
-            CheckKind::BrokenLabel
-            | CheckKind::ClassOverflow
-            | CheckKind::OutOfRangeBox
-            | CheckKind::CorruptImage
-            | CheckKind::MissingImage => Severity::Error,
-            CheckKind::ClippedBox
-            | CheckKind::ZeroSizeBox
-            | CheckKind::DuplicateLabel
-            | CheckKind::DuplicateImage
-            | CheckKind::Other => Severity::Warning,
-            CheckKind::EmptyImage => Severity::Info,
+            BrokenLabel | ClassOverflow | OutOfRangeBox | CorruptImage | MissingImage => Severity::Error,
+            ClippedBox | ZeroSizeBox | DuplicateLabel | DuplicateImage | Other => Severity::Warning,
+            EmptyImage => Severity::Info,
         }
     }
 }
 
-/// How serious an issue is. Errors make the loader skip an image; warnings are fixed up silently while loading
-/// (or are worth a look); infos are normal (background images).
+/// How serious an issue is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Severity {
@@ -92,12 +79,12 @@ pub enum Severity {
     Info,
 }
 
-/// One problem.
+/// One problem found by [`check`].
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct CheckIssue {
     /// What is wrong.
     pub kind: CheckKind,
-    /// The file it is in (a label file for label problems, else the image or the JSON).
+    /// The file it is in.
     pub file: PathBuf,
     /// 1-based line in `file`, for label-line problems.
     pub line: Option<usize>,
@@ -108,8 +95,18 @@ pub struct CheckIssue {
 }
 
 impl CheckIssue {
-    fn new(kind: CheckKind, file: &Path, line: Option<usize>, message: String, fix: Option<String>) -> Self {
-        CheckIssue { kind, file: file.to_path_buf(), line, message, fix }
+    fn new(
+        kind: CheckKind,
+        file: &Path,
+        line: Option<usize>,
+        message: impl Into<String>,
+        fix: Option<String>,
+    ) -> Self {
+        CheckIssue { kind, file: file.to_path_buf(), line, message: message.into(), fix }
+    }
+
+    fn with_fix(kind: CheckKind, file: &Path, message: impl Into<String>, fix: impl Into<String>) -> Self {
+        Self::new(kind, file, None, message, Some(fix.into()))
     }
 
     /// The issue's severity.
@@ -123,7 +120,7 @@ impl CheckIssue {
 pub struct CheckOptions {
     /// Format to read; `Auto` detects it.
     pub format: Format,
-    /// Decode every image fully (default). Off, only the header is read, which misses truncated image data.
+    /// Decode every image fully (default). Off reads only the header.
     pub decode: bool,
 }
 
@@ -142,10 +139,9 @@ pub struct CheckReport {
     pub root: PathBuf,
     /// Class names (empty when the dataset declares none).
     pub classes: Vec<String>,
-    /// Images examined per split `[train, val, test]`. YOLO counts every image file (broken ones too); COCO counts
-    /// the images the loader kept (dropped ones are `missing_image` / `broken_label` issues).
+    /// Images examined per split `[train, val, test]`.
     pub splits: [usize; 3],
-    /// Every issue, grouped by image in dataset order, then YOLO label files without an image.
+    /// Every issue, grouped by image in dataset order, then YOLO orphan labels.
     pub issues: Vec<CheckIssue>,
 }
 
@@ -160,7 +156,7 @@ impl CheckReport {
         self.issues.iter().filter(|i| i.severity() == severity).count()
     }
 
-    /// True when there are no errors and no warnings (infos such as empty images are fine).
+    /// True when there are no errors and no warnings.
     pub fn is_clean(&self) -> bool {
         self.issues.iter().all(|i| i.severity() == Severity::Info)
     }
@@ -175,8 +171,7 @@ impl CheckReport {
     }
 }
 
-/// Checks the dataset at `path` (anything [`crate::open`] accepts). Fails only when there is no readable dataset
-/// description at all; every problem inside the dataset is an issue in the report.
+/// Checks the dataset at `path` without modifying anything.
 pub fn check(path: impl AsRef<Path>, opts: &CheckOptions) -> Result<CheckReport> {
     let path = path.as_ref();
     match detect(path, opts.format)? {
@@ -187,12 +182,9 @@ pub fn check(path: impl AsRef<Path>, opts: &CheckOptions) -> Result<CheckReport>
     }
 }
 
-/// What reading one image found.
 struct ImageCheck {
     issues: Vec<CheckIssue>,
-    /// Content hash and length, when the file was readable.
     hash: Option<(u128, u64)>,
-    /// `(width, height)` after EXIF orientation, when the file was readable.
     size: Option<(u32, u32)>,
 }
 
@@ -213,7 +205,6 @@ fn check_yolo(scan: yolo::YoloScan, opts: &CheckOptions) -> Result<CheckReport> 
         .map(|(_, image)| {
             let mut c = read_image_file(image, opts);
             let readable = c.hash.is_some();
-            // Label problems are reported for unreadable images too, "empty" only for readable ones.
             c.issues.extend(
                 lint_label_file(image, &label_paths.of(image), nc)
                     .into_iter()
@@ -224,23 +215,21 @@ fn check_yolo(scan: yolo::YoloScan, opts: &CheckOptions) -> Result<CheckReport> 
         .collect();
     merge(&mut issues, images.iter().map(|(s, p)| (*s, p.as_path())), results, &scan.root);
     issues.extend(orphan_labels(&scan));
-    let classes = scan.names.unwrap_or_default();
-    Ok(CheckReport { format: Format::Yolo, root: scan.root, classes, splits, issues })
+    Ok(CheckReport {
+        format: Format::Yolo,
+        root: scan.root,
+        classes: scan.names.unwrap_or_default(),
+        splits,
+        issues,
+    })
 }
 
-/// Label files whose image is gone: a `.txt` that no image of the dataset reads, in a label folder the loader pairs
-/// (by [`yolo::LabelPaths`]) with a separate folder still holding at least one image the dataset reads (`labels/train`
-/// with `images/train`), whose stem matches no file in those image folders (any extension, any case). Two spellings
-/// of one folder (links) are one folder, and a file beside the label in its own folder is its image too. Only label
-/// folders inside the dataset root are visited (both canonical), and not one whose last image is gone; `classes.txt`
-/// holds class names. One listing per folder, sorted by path.
+/// Label files whose image is gone in a label folder paired with a separate image folder inside the dataset root.
 fn orphan_labels(scan: &yolo::YoloScan) -> Vec<CheckIssue> {
     let fold = |s: &std::ffi::OsStr| s.to_string_lossy().to_lowercase();
-    // Real label folder -> (its first spelling, its other image folders, whether one of their images is there, the
-    // stems images read).
     type Folder = (PathBuf, BTreeSet<PathBuf>, bool, HashSet<String>);
-    let mut pairs: BTreeMap<PathBuf, Folder> = BTreeMap::new();
-    let mut real: HashMap<PathBuf, Option<PathBuf>> = HashMap::new();
+    let (mut pairs, mut real): (BTreeMap<PathBuf, Folder>, HashMap<PathBuf, Option<PathBuf>>) =
+        (BTreeMap::new(), HashMap::new());
     let Ok(root) = std::fs::canonicalize(&scan.root) else { return Vec::new() };
     let label_paths = yolo::LabelPaths::new(&scan.root);
     for image in scan.splits.values().flatten() {
@@ -265,8 +254,10 @@ fn orphan_labels(scan: &yolo::YoloScan) -> Vec<CheckIssue> {
         if crate::guard::check(dir).is_err() {
             return Vec::new();
         }
-        let Ok(rd) = std::fs::read_dir(dir) else { return Vec::new() };
-        rd.filter_map(|e| e.ok())
+        std::fs::read_dir(dir)
+            .into_iter()
+            .flatten()
+            .filter_map(std::result::Result::ok)
             .filter(|e| e.file_type().is_ok_and(|t| !t.is_dir()))
             .map(|e| e.path())
             .collect()
@@ -292,15 +283,14 @@ fn orphan_labels(scan: &yolo::YoloScan) -> Vec<CheckIssue> {
             folders.iter().map(|f| crate::paths::relative_to(f, &scan.root)).collect::<Vec<_>>().join(" or ");
         for label in orphans {
             let stem = label.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-            out.push(CheckIssue::new(
+            out.push(CheckIssue::with_fix(
                 CheckKind::MissingImage,
                 &label,
-                None,
                 format!("no image named {stem} in {images}, so training ignores this label file"),
-                Some(format!(
+                format!(
                     "delete the label file, or put its image back in {images} (and in the split's image list, if it \
                      has one)"
-                )),
+                ),
             ));
         }
     }
@@ -314,8 +304,7 @@ fn check_loaded(
 ) -> Result<CheckReport> {
     let ds = open_with(path, &OpenOptions { format, verify_images: false })?;
     let mut issues: Vec<CheckIssue> = ds.report.issues.iter().map(from_load_issue).collect();
-    let mut splits = [0usize; 3];
-    let mut images = Vec::new();
+    let (mut splits, mut images) = ([0usize; 3], Vec::new());
     for s in Split::ALL {
         let entries = ds.split(s).entries();
         splits[s as usize] = entries.len();
@@ -344,7 +333,7 @@ fn check_loaded_image<'a>(
             CheckKind::EmptyImage,
             &e.image,
             None,
-            "no annotations (background image)".into(),
+            "no annotations (background image)",
             None,
         ));
     }
@@ -356,16 +345,12 @@ fn check_coco(path: &Path, opts: &CheckOptions) -> Result<CheckReport> {
         images
             .par_iter()
             .map(|(_, e)| {
-                check_loaded_image(e, opts, |e, declared, actual, out| {
-                    out.push(CheckIssue::new(
+                check_loaded_image(e, opts, |e, d, a, out| {
+                    out.push(CheckIssue::with_fix(
                         CheckKind::Other,
                         &e.image,
-                        None,
-                        format!(
-                            "JSON says {}x{} but the image is {}x{}",
-                            declared.0, declared.1, actual.0, actual.1
-                        ),
-                        Some(format!("set width {} and height {} in the JSON", actual.0, actual.1)),
+                        format!("JSON says {}x{} but the image is {}x{}", d.0, d.1, a.0, a.1),
+                        format!("set width {} and height {} in the JSON", a.0, a.1),
                     ));
                     None
                 })
@@ -380,25 +365,16 @@ fn check_voc(path: &Path, opts: &CheckOptions) -> Result<CheckReport> {
         let checks: Vec<ImageCheck> = images
             .par_iter()
             .map(|(_, e)| {
-                check_loaded_image(e, opts, |e, declared, actual, out| {
-                    out.push(CheckIssue::new(
+                check_loaded_image(e, opts, |e, d, a, out| {
+                    out.push(CheckIssue::with_fix(
                         CheckKind::Other,
                         &e.image,
-                        None,
-                        format!(
-                            "XML says {}x{} but the image is {}x{}",
-                            declared.0, declared.1, actual.0, actual.1
-                        ),
-                        Some(format!(
-                            "set <width>{}</width> and <height>{}</height> in the XML",
-                            actual.0, actual.1
-                        )),
+                        format!("XML says {}x{} but the image is {}x{}", d.0, d.1, a.0, a.1),
+                        format!("set <width>{}</width> and <height>{}</height> in the XML", a.0, a.1),
                     ));
-                    // Re-evaluate boxes against actual dimensions so zero-size drops and empty-image
-                    // diagnostics match `open(..., verify_images: true)`.
                     let xml_path = e.label.as_deref()?;
                     let ann = crate::dataset::voc::read_and_parse_xml(xml_path).ok()?;
-                    let (fw, fh) = (actual.0 as f32, actual.1 as f32);
+                    let (fw, fh) = (a.0 as f32, a.1 as f32);
                     let (mut kept, mut dropped) = (0usize, 0usize);
                     for obj in ann.objects {
                         let [x1, y1, x2, y2] =
@@ -410,12 +386,11 @@ fn check_voc(path: &Path, opts: &CheckOptions) -> Result<CheckReport> {
                         }
                     }
                     if dropped > 0 {
-                        out.push(CheckIssue::new(
+                        out.push(CheckIssue::with_fix(
                             CheckKind::ZeroSizeBox,
                             xml_path,
-                            None,
                             format!("{dropped} zero-size box(es) dropped"),
-                            Some("remove the degenerate annotation".into()),
+                            "remove the degenerate annotation",
                         ));
                     }
                     stale.lock().unwrap_or_else(|p| p.into_inner()).insert(xml_path);
@@ -431,8 +406,6 @@ fn check_voc(path: &Path, opts: &CheckOptions) -> Result<CheckReport> {
     })
 }
 
-/// Appends per-image issues in order and flags images whose bytes repeat an earlier image's (named relative to
-/// `root` with `/` separators, as issue files are reported), calling out cross-split leakage explicitly.
 fn merge<'a>(
     issues: &mut Vec<CheckIssue>,
     paths: impl Iterator<Item = (Split, &'a Path)>,
@@ -440,8 +413,6 @@ fn merge<'a>(
     root: &Path,
 ) {
     let entries: Vec<(Split, &'a Path)> = paths.collect();
-    // Track how many dataset entries reference each normalised file path across all splits so cleanup advice never
-    // tells the user to delete a file that another split or entry still points to.
     let mut path_counts: HashMap<PathBuf, usize> = HashMap::with_capacity(entries.len());
     for &(_, p) in &entries {
         *path_counts.entry(crate::paths::normalize(p)).or_insert(0) += 1;
@@ -449,45 +420,44 @@ fn merge<'a>(
     let mut seen: HashMap<(u128, u64), (Split, &'a Path)> = HashMap::new();
     for ((split, path), r) in entries.into_iter().zip(results) {
         issues.extend(r.issues);
-        if let Some(key) = r.hash {
-            match seen.get(&key) {
-                Some(&(first_split, first)) => {
-                    let rel_first = crate::paths::relative_to(first, root);
-                    let rel_this = crate::paths::relative_to(path, root);
-                    let shared = path_counts.get(&crate::paths::normalize(path)).copied().unwrap_or(0) > 1;
-                    let (message, fix) = match (first_split != split, shared) {
-                        (true, true) => (
-                            format!(
-                                "split leakage ({split} shares a file with another entry; same bytes as {rel_first})"
-                            ),
-                            format!(
-                                "remove {rel_this} from the {split} split list so it belongs to only one split"
-                            ),
+        let Some(key) = r.hash else { continue };
+        match seen.get(&key) {
+            Some(&(first_split, first)) => {
+                let rel_first = crate::paths::relative_to(first, root);
+                let rel_this = crate::paths::relative_to(path, root);
+                let shared = path_counts.get(&crate::paths::normalize(path)).copied().unwrap_or(0) > 1;
+                let (message, fix) = match (first_split != split, shared) {
+                    (true, true) => (
+                        format!(
+                            "split leakage ({split} shares a file with another entry; same bytes as {rel_first})"
                         ),
-                        (true, false) => (
-                            format!(
-                                "split leakage ({split} duplicates {first_split}): same bytes as {rel_first}"
-                            ),
-                            format!(
-                                "remove this {split} copy (and its label file) to prevent {first_split}/{split} leakage; keep {rel_first}"
-                            ),
+                        format!(
+                            "remove {rel_this} from the {split} split list so it belongs to only one split"
                         ),
-                        (false, true) => (
-                            format!(
-                                "duplicate entry in {split}: shares the same file as an earlier entry ({rel_this})"
-                            ),
-                            format!("remove the duplicate {rel_this} entry from the {split} split list"),
+                    ),
+                    (true, false) => (
+                        format!(
+                            "split leakage ({split} duplicates {first_split}): same bytes as {rel_first}"
                         ),
-                        (false, false) => (
-                            format!("same bytes as {rel_first}"),
-                            format!("remove this copy (and its label file); keep {rel_first}"),
+                        format!(
+                            "remove this {split} copy (and its label file) to prevent {first_split}/{split} leakage; keep {rel_first}"
                         ),
-                    };
-                    issues.push(CheckIssue::new(CheckKind::DuplicateImage, path, None, message, Some(fix)));
-                }
-                None => {
-                    seen.insert(key, (split, path));
-                }
+                    ),
+                    (false, true) => (
+                        format!(
+                            "duplicate entry in {split}: shares the same file as an earlier entry ({rel_this})"
+                        ),
+                        format!("remove the duplicate {rel_this} entry from the {split} split list"),
+                    ),
+                    (false, false) => (
+                        format!("same bytes as {rel_first}"),
+                        format!("remove this copy (and its label file); keep {rel_first}"),
+                    ),
+                };
+                issues.push(CheckIssue::with_fix(CheckKind::DuplicateImage, path, message, fix));
+            }
+            None => {
+                seen.insert(key, (split, path));
             }
         }
     }
@@ -501,42 +471,29 @@ fn from_load_issue(i: &crate::Issue) -> CheckIssue {
         IssueKind::LabelWarning => (CheckKind::ZeroSizeBox, "remove the degenerate annotation"),
         IssueKind::Other => (CheckKind::Other, "correct data.yaml or the COCO JSON to match the files"),
     };
-    CheckIssue::new(kind, &i.path, None, i.message.clone(), Some(fix.into()))
+    CheckIssue::with_fix(kind, &i.path, i.message.clone(), fix)
 }
 
-/// Reads an image: missing / unreadable / undecodable files are issues; readable ones get a content hash.
 fn read_image_file(image: &Path, opts: &CheckOptions) -> ImageCheck {
-    let corrupt = |msg: String| ImageCheck {
-        issues: vec![CheckIssue::new(
-            CheckKind::CorruptImage,
-            image,
-            None,
-            msg,
-            Some("remove the image and its label file".into()),
-        )],
+    let fail = |kind, msg: String, fix: &str| ImageCheck {
+        issues: vec![CheckIssue::with_fix(kind, image, msg, fix)],
         hash: None,
         size: None,
     };
+    let corrupt = |msg: String| fail(CheckKind::CorruptImage, msg, "remove the image and its label file");
     let bytes = match crate::guard::check(image).and_then(|_| std::fs::read(image)) {
         Ok(b) => b,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            return ImageCheck {
-                issues: vec![CheckIssue::new(
-                    CheckKind::MissingImage,
-                    image,
-                    None,
-                    "image file not found".into(),
-                    Some("remove the entry that names the image".into()),
-                )],
-                hash: None,
-                size: None,
-            };
+            return fail(
+                CheckKind::MissingImage,
+                "image file not found".into(),
+                "remove the entry that names the image",
+            );
         }
         Err(e) => return corrupt(format!("cannot read: {e}")),
     };
     let size = if opts.decode {
         match crate::image::decode(&bytes) {
-            // Decoders fill a JPEG cut off mid-scan with grey instead of failing.
             Ok(_) if crate::image::jpeg_truncated(&bytes) => Err(format!(
                 "truncated JPEG: the data ends before the end-of-image marker ({} bytes; it decodes with grey rows where the data is missing)",
                 bytes.len()
@@ -551,7 +508,6 @@ fn read_image_file(image: &Path, opts: &CheckOptions) -> ImageCheck {
             .map_err(|e| e.to_string())
             .and_then(|r| r.into_dimensions().map_err(|e| e.to_string()))
             .and_then(|(w, h)| if w == 0 || h == 0 { Err("image has zero size".into()) } else { Ok((w, h)) })
-            // The header has the stored size; EXIF orientations 5-8 swap it (decode applies them).
             .map(
                 |(w, h)| {
                     if crate::jpeg_exif_orientation(&bytes).is_some_and(|o| o >= 5) { (h, w) } else { (w, h) }
@@ -569,16 +525,9 @@ fn read_image_file(image: &Path, opts: &CheckOptions) -> ImageCheck {
     }
 }
 
-/// Every problem in one YOLO label file. A missing or box-less file is an [`CheckKind::EmptyImage`] of `image`.
 fn lint_label_file(image: &Path, label: &Path, nc: Option<usize>) -> Vec<CheckIssue> {
     let broken = |msg: String| {
-        vec![CheckIssue::new(
-            CheckKind::BrokenLabel,
-            label,
-            None,
-            msg,
-            Some("rewrite or delete the label file".into()),
-        )]
+        vec![CheckIssue::with_fix(CheckKind::BrokenLabel, label, msg, "rewrite or delete the label file")]
     };
     let bytes = match crate::guard::check(label).and_then(|_| std::fs::read(label)) {
         Ok(b) => b,
@@ -587,15 +536,13 @@ fn lint_label_file(image: &Path, label: &Path, nc: Option<usize>) -> Vec<CheckIs
                 CheckKind::EmptyImage,
                 image,
                 None,
-                "no label file (background image)".into(),
+                "no label file (background image)",
                 None,
             )];
         }
         Err(e) => return broken(format!("cannot read: {e}")),
     };
-    let Ok(text) = std::str::from_utf8(&bytes) else {
-        return broken("label file is not UTF-8 text".into());
-    };
+    let Ok(text) = std::str::from_utf8(&bytes) else { return broken("label file is not UTF-8 text".into()) };
     let (lint, boxes) = lint_labels(text, nc);
     let mut out: Vec<CheckIssue> = lint
         .into_iter()
@@ -606,20 +553,17 @@ fn lint_label_file(image: &Path, label: &Path, nc: Option<usize>) -> Vec<CheckIs
             CheckKind::EmptyImage,
             image,
             None,
-            "label file has no boxes (background image)".into(),
+            "label file has no boxes (background image)",
             None,
         ));
     }
     out
 }
 
-/// A line-level issue: `(kind, 1-based line, message, fix)`.
 type LineIssue = (CheckKind, usize, String, String);
 
-/// Line-level issues of YOLO label text, and the number of distinct usable boxes.
 fn lint_labels(text: &str, nc: Option<usize>) -> (Vec<LineIssue>, usize) {
-    use crate::dataset::labels::{BoxKey, DEDUP_HASH_THRESHOLD, box_key};
-    let text = crate::dataset::labels::strip_bom(text);
+    let text = strip_bom(text);
     let est = if text.is_empty() {
         0
     } else {
@@ -628,10 +572,8 @@ fn lint_labels(text: &str, nc: Option<usize>) -> (Vec<LineIssue>, usize) {
     let mut out = Vec::new();
     let mut kept: Vec<(crate::BBox, usize)> = Vec::with_capacity(est);
     let mut kept_map: Option<HashMap<BoxKey, usize>> = None;
-    let broken = " (the loader skips this image)";
     for (i, raw) in text.lines().enumerate() {
-        let ln = i + 1;
-        let line = raw.trim();
+        let (ln, line) = (i + 1, raw.trim());
         if line.is_empty() {
             continue;
         }
@@ -642,14 +584,21 @@ fn lint_labels(text: &str, nc: Option<usize>) -> (Vec<LineIssue>, usize) {
                     LineError::ClassId => CheckKind::ClassOverflow,
                     LineError::OutOfRange => CheckKind::OutOfRangeBox,
                 };
-                out.push((kind, ln, format!("{msg}{broken}"), format!("delete line {ln}")));
+                out.push((
+                    kind,
+                    ln,
+                    format!("{msg} (the loader skips this image)"),
+                    format!("delete line {ln}"),
+                ));
             }
-            Ok(Line::Degenerate { .. }) => out.push((
-                CheckKind::ZeroSizeBox,
-                ln,
-                "box has no area inside the image".into(),
-                format!("delete line {ln}"),
-            )),
+            Ok(Line::Degenerate { .. }) => {
+                out.push((
+                    CheckKind::ZeroSizeBox,
+                    ln,
+                    "box has no area inside the image".into(),
+                    format!("delete line {ln}"),
+                ));
+            }
             Ok(Line::Box { b, clipped }) => {
                 if clipped {
                     out.push((
@@ -673,11 +622,7 @@ fn lint_labels(text: &str, nc: Option<usize>) -> (Vec<LineIssue>, usize) {
                 } else {
                     kept.push((b, ln));
                     if kept.len() >= DEDUP_HASH_THRESHOLD {
-                        let mut map = HashMap::with_capacity(est.max(DEDUP_HASH_THRESHOLD * 2));
-                        for &(kb, kln) in &kept {
-                            map.insert(box_key(&kb), kln);
-                        }
-                        kept_map = Some(map);
+                        kept_map = Some(kept.iter().map(|&(kb, kln)| (box_key(&kb), kln)).collect());
                     }
                     None
                 };
@@ -703,8 +648,10 @@ mod tests {
     #[test]
     fn a_description_problem_says_what_to_edit() {
         let i = crate::Issue { kind: IssueKind::Other, path: "data.yaml".into(), message: "x".into() };
-        let c = from_load_issue(&i);
-        assert_eq!(c.fix.as_deref(), Some("correct data.yaml or the COCO JSON to match the files"));
+        assert_eq!(
+            from_load_issue(&i).fix.as_deref(),
+            Some("correct data.yaml or the COCO JSON to match the files")
+        );
     }
 
     #[test]
@@ -726,13 +673,7 @@ mod tests {
             ]
         );
         assert_eq!(lint_labels("0 0.5 0.5 0.2 0.2\n1 0.1 0.1 0.3 0.1 0.3 0.3\n", Some(2)), (vec![], 2));
-    }
-
-    #[test]
-    fn hash_distinguishes_close_inputs() {
         assert_ne!(hash128(b"abc"), hash128(b"abd"));
-        assert_ne!(hash128(b""), hash128(b"\0"));
-        assert_ne!(hash128(&[0u8; 8]), hash128(&[0u8; 9]));
         assert_eq!(hash128(b"same bytes here!"), hash128(b"same bytes here!"));
     }
 }

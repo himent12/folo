@@ -78,8 +78,8 @@ pub fn convert(ds: &LoadedDataset, out: &Path, to: Format) -> Result<Converted> 
         if d.is_empty() {
             continue;
         }
-        let img_dir = out.join("images").join(split.as_str());
-        let lbl_dir = out.join("labels").join(split.as_str());
+        let (img_dir, lbl_dir) =
+            (out.join("images").join(split.as_str()), out.join("labels").join(split.as_str()));
         mkdir(&img_dir)?;
         mkdir(&lbl_dir)?;
         let names = unique_names(d.entries().iter().map(|e| e.image.as_path()));
@@ -104,7 +104,6 @@ pub fn convert(ds: &LoadedDataset, out: &Path, to: Format) -> Result<Converted> 
     Ok(Converted { root: out.to_path_buf(), format: to, splits, boxes })
 }
 
-/// Formats boxes with exact shortest round-trip `f32` decimals.
 pub(crate) fn format_yolo_labels(boxes: &[BBox]) -> String {
     let mut text = String::with_capacity(boxes.len() * 48);
     for b in boxes {
@@ -113,7 +112,6 @@ pub(crate) fn format_yolo_labels(boxes: &[BBox]) -> String {
     text
 }
 
-/// Formats a YOLO `data.yaml` with a comment header, split lines, and JSON-quoted class names.
 pub(crate) fn format_yolo_yaml(header: &str, splits_yaml: &str, classes: &[String]) -> String {
     let mut yaml = format!("{header}\n{splits_yaml}names:\n");
     for (i, c) in classes.iter().enumerate() {
@@ -131,7 +129,6 @@ pub(super) fn copy(from: &Path, to: &Path) -> Result<()> {
     std::fs::copy(from, to).map(|_| ()).map_err(|e| DataError::io(from, e))
 }
 
-/// Resolves requested splits in canonical `[Train, Val, Test]` order, rejecting empty selections before writing.
 pub(super) fn select_splits(ds: &LoadedDataset, requested: &[Split]) -> Result<Vec<Split>> {
     let candidates: Vec<Split> = Split::ALL
         .into_iter()
@@ -152,7 +149,6 @@ pub(super) fn select_splits(ds: &LoadedDataset, requested: &[Split]) -> Result<V
     Ok(candidates)
 }
 
-/// Validates image paths (no NUL bytes), class indices, and finite non-negative box dimensions before claiming `out`.
 pub(super) fn validate_common_entries(ds: &LoadedDataset, splits: &[Split]) -> Result<()> {
     let nc = ds.classes.len();
     for &split in splits {
@@ -226,7 +222,7 @@ pub(super) fn clean_ext(p: &Path) -> String {
 }
 
 /// Picks the next stem not yet in `taken` (case-insensitively).
-pub(super) fn next_unique_stem(base: &str, taken: &mut HashSet<String>, n: &mut usize) -> String {
+pub(crate) fn next_unique_stem(base: &str, taken: &mut HashSet<String>, n: &mut usize) -> String {
     loop {
         let stem = if *n == 0 { base.to_string() } else { format!("{base}_{}", *n) };
         *n += 1;

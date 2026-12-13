@@ -178,9 +178,9 @@ pub(crate) fn mixup_blend_u8(dst: &mut [u8], other: &[u8], wa: u32) {
     }
     #[cfg(target_arch = "x86_64")]
     let done = if has_avx2() && dst.len() >= 32 {
-        let dp = dst.as_mut_ptr();
-        // SAFETY: CPU supports AVX2, lengths are equal, `dp` is valid for reads & writes over `dst.len()` bytes.
-        unsafe { avx2::mixup_blend_ptrs(dp as *const u8, other.as_ptr(), dp, dst.len(), wa) }
+        let (n, dp) = (dst.len(), dst.as_mut_ptr());
+        // SAFETY: CPU supports AVX2, lengths are equal, `dp` is valid for reads & writes over `n` bytes.
+        unsafe { avx2::mixup_blend_ptrs(dp as *const u8, other.as_ptr(), dp, n, wa) }
     } else {
         0
     };
@@ -211,8 +211,9 @@ pub(crate) fn mixup_blend_u8_into(a: &[u8], b: &[u8], wa: u32, dst: &mut [u8]) {
     }
     #[cfg(target_arch = "x86_64")]
     let done = if has_avx2() && dst.len() >= 32 {
+        let n = dst.len();
         // SAFETY: CPU supports AVX2 and slice lengths are asserted equal.
-        unsafe { avx2::mixup_blend_ptrs(a.as_ptr(), b.as_ptr(), dst.as_mut_ptr(), dst.len(), wa) }
+        unsafe { avx2::mixup_blend_ptrs(a.as_ptr(), b.as_ptr(), dst.as_mut_ptr(), n, wa) }
     } else {
         0
     };

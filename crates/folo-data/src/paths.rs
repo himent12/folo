@@ -57,27 +57,29 @@ mod tests {
     use super::*;
 
     #[test]
-    fn shown_paths_use_forward_slashes() {
+    fn shown_lexical_and_relative() {
         assert_eq!(shown("runs/a/best.folo"), "runs/a/best.folo");
         if cfg!(windows) {
             assert_eq!(shown(r"D:\data\images/x.jpg"), "D:/data/images/x.jpg");
             assert_eq!(shown(r"\\?\D:\data"), "D:/data");
             assert_eq!(shown(r"\\?\UNC\server\share\x"), "//server/share/x");
         }
-    }
-
-    #[test]
-    fn lexical_and_relative() {
-        assert_eq!(lexical(Path::new("a/./b/../c")), PathBuf::from("a/c"));
-        assert_eq!(lexical(Path::new("../x")), PathBuf::from("../x"));
+        assert_eq!(
+            (lexical(Path::new("a/./b/../c")), lexical(Path::new("../x"))),
+            (PathBuf::from("a/c"), PathBuf::from("../x"))
+        );
         assert_eq!(relative_to(Path::new("d/images/../images/a.jpg"), Path::new("./d")), "images/a.jpg");
-        let outside = relative_to(Path::new("elsewhere/a.jpg"), Path::new("d"));
-        assert!(Path::new(&outside).is_absolute(), "{outside}");
+        assert!(Path::new(&relative_to(Path::new("elsewhere/a.jpg"), Path::new("d"))).is_absolute());
         assert_eq!(normalize(Path::new("")), normalize(Path::new(".")));
         assert_eq!(relative_to(Path::new("labels/train/a.txt"), Path::new("")), "labels/train/a.txt");
-        assert_eq!(parent_dir(Path::new("data.yaml")), Path::new("."));
-        assert_eq!(parent_dir(Path::new("")), Path::new("."));
-        assert_eq!(parent_dir(Path::new("annotations/instances_val.json")), Path::new("annotations"));
-        assert_eq!(parent_dir(Path::new("annotations")), Path::new("."));
+        assert_eq!(
+            (
+                parent_dir(Path::new("data.yaml")),
+                parent_dir(Path::new("")),
+                parent_dir(Path::new("annotations/instances_val.json")),
+                parent_dir(Path::new("annotations"))
+            ),
+            (Path::new("."), Path::new("."), Path::new("annotations"), Path::new("."))
+        );
     }
 }

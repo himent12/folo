@@ -19,46 +19,48 @@ const BILINEAR_BITS: u32 = 11;
 const BILINEAR_ONE: u32 = 1 << BILINEAR_BITS;
 const BILINEAR_ROUND: u32 = 1 << (2 * BILINEAR_BITS - 1);
 
+#[inline]
+fn box_valid(b: &BBox) -> bool {
+    [b.cx, b.cy, b.w, b.h].iter().all(|v| v.is_finite()) && b.w > 0.0 && b.h > 0.0
+}
+
 /// Intersection area of `pasted` and `existing` divided by the area of `existing` (class is ignored).
 /// Returns `0.0` when either box has non-finite or non-positive dimensions.
 pub fn box_ioa(pasted: &BBox, existing: &BBox) -> f32 {
-    if !(pasted.cx.is_finite()
-        && pasted.cy.is_finite()
-        && pasted.w.is_finite()
-        && pasted.h.is_finite()
-        && existing.cx.is_finite()
-        && existing.cy.is_finite()
-        && existing.w.is_finite()
-        && existing.h.is_finite()
-        && pasted.w > 0.0
-        && pasted.h > 0.0
-        && existing.w > 0.0
-        && existing.h > 0.0)
-    {
+    if !box_valid(pasted) || !box_valid(existing) {
         return 0.0;
     }
-    let [a1, b1, a2, b2] = pasted.xyxy();
-    let [c1, d1, c2, d2] = existing.xyxy();
-    let iw = (a2.min(c2) - a1.max(c1)).max(0.0);
-    let ih = (b2.min(d2) - b1.max(d1)).max(0.0);
-    let existing_area = existing.area();
-    if existing_area > 0.0 { (iw * ih) / existing_area } else { 0.0 }
+    let ([a1, b1, a2, b2], [c1, d1, c2, d2]) = (pasted.xyxy(), existing.xyxy());
+    let area = existing.area();
+    if area > 0.0 {
+        ((a2.min(c2) - a1.max(c1)).max(0.0) * (b2.min(d2) - b1.max(d1)).max(0.0)) / area
+    } else {
+        0.0
+    }
 }
 
 /// Extracts a valid clamped pixel crop `[x0, y0, x1, y1]` for `b` inside a `w x h` image, or `None` if empty.
 #[inline]
 fn donor_crop_rect(b: &BBox, w: u32, h: u32) -> Option<[u32; 4]> {
-    if !(b.cx.is_finite() && b.cy.is_finite() && b.w.is_finite() && b.h.is_finite() && b.w > 0.0 && b.h > 0.0)
-    {
+    if !box_valid(b) {
         return None;
     }
     let [x1f, y1f, x2f, y2f] = b.pixel_xyxy(w, h);
     let (wi, hi) = (w as i64, h as i64);
-    let x0 = (x1f.floor() as i64).clamp(0, wi) as u32;
-    let y0 = (y1f.floor() as i64).clamp(0, hi) as u32;
-    let x1 = (x2f.ceil() as i64).clamp(0, wi) as u32;
-    let y1 = (y2f.ceil() as i64).clamp(0, hi) as u32;
+    let [x0, y0, x1, y1] = [
+        (x1f.floor() as i64).clamp(0, wi) as u32,
+        (y1f.floor() as i64).clamp(0, hi) as u32,
+        (x2f.ceil() as i64).clamp(0, wi) as u32,
+        (y2f.ceil() as i64).clamp(0, hi) as u32,
+    ];
     (x1 > x0 && y1 > y0).then_some([x0, y0, x1, y1])
+}
+
+#[inline]
+fn bilinear_axis(d: usize, src: u32, dst: u32) -> (u32, u32, u32) {
+    let f = (((d as f64 + 0.5) * src as f64 / dst as f64) - 0.5).clamp(0.0, (src - 1) as f64);
+    let i0 = f.floor() as u32;
+    (i0, (i0 + 1).min(src - 1), ((f - i0 as f64) * BILINEAR_ONE as f64).round() as u32)
 }
 
 /// Blits crop `[sx0..sx1, sy0..sy1]` from `src` into `dst` at `[dx0..dx0+tw, dy0..dy0+th]`.
@@ -86,27 +88,15 @@ fn blit_crop(
         return;
     }
 
-    // Precompute per-column `(ix0, ix1, wx)` into reusable TLS scratch: 3 `u32`s per output column.
     let mut x_plan = scratch_u32(tw as usize * 3);
-    let (cw_f, ch_f) = (cw as f64, ch as f64);
-    let (tw_f, th_f) = (tw as f64, th as f64);
-    let (cw_max, ch_max) = ((cw - 1) as f64, (ch - 1) as f64);
     for dx in 0..tw as usize {
-        let fx = (((dx as f64 + 0.5) * cw_f / tw_f) - 0.5).clamp(0.0, cw_max);
-        let ix0 = fx.floor() as u32;
-        let ix1 = (ix0 + 1).min(cw - 1);
-        let wx = ((fx - ix0 as f64) * BILINEAR_ONE as f64).round() as u32;
-        x_plan[dx * 3] = (sx0 + ix0) * 3;
-        x_plan[dx * 3 + 1] = (sx0 + ix1) * 3;
-        x_plan[dx * 3 + 2] = wx;
+        let (ix0, ix1, wx) = bilinear_axis(dx, cw, tw);
+        x_plan[dx * 3..dx * 3 + 3].copy_from_slice(&[(sx0 + ix0) * 3, (sx0 + ix1) * 3, wx]);
     }
 
     let dx_b = dx0 as usize * 3;
     for dy in 0..th as usize {
-        let fy = (((dy as f64 + 0.5) * ch_f / th_f) - 0.5).clamp(0.0, ch_max);
-        let iy0 = fy.floor() as u32;
-        let iy1 = (iy0 + 1).min(ch - 1);
-        let wy = ((fy - iy0 as f64) * BILINEAR_ONE as f64).round() as u32;
+        let (iy0, iy1, wy) = bilinear_axis(dy, ch, th);
         let wy0 = BILINEAR_ONE - wy;
         let srow0 = &src.data[(sy0 + iy0) as usize * src_stride..][..src_stride];
         let srow1 = &src.data[(sy0 + iy1) as usize * src_stride..][..src_stride];
@@ -115,13 +105,12 @@ fn blit_crop(
             let (i0, i1, wx) = (x_plan[dx * 3] as usize, x_plan[dx * 3 + 1] as usize, x_plan[dx * 3 + 2]);
             let wx0 = BILINEAR_ONE - wx;
             let (w00, w01, w10, w11) = (wy0 * wx0, wy0 * wx, wy * wx0, wy * wx);
-            let out = &mut drow[dx * 3..dx * 3 + 3];
-            for c in 0..3 {
+            for (c, o) in drow[dx * 3..dx * 3 + 3].iter_mut().enumerate() {
                 let sum = w00 * srow0[i0 + c] as u32
                     + w01 * srow0[i1 + c] as u32
                     + w10 * srow1[i0 + c] as u32
                     + w11 * srow1[i1 + c] as u32;
-                out[c] = ((sum + BILINEAR_ROUND) >> (2 * BILINEAR_BITS)) as u8;
+                *o = ((sum + BILINEAR_ROUND) >> (2 * BILINEAR_BITS)) as u8;
             }
         }
     }
@@ -139,26 +128,21 @@ pub fn copy_paste(dst: &mut Sample, donor: &Sample, filter: &BoxFilter, rng: &mu
     crate::simd::assert_image_data(&dst.image);
     crate::simd::assert_image_data(&donor.image);
 
-    // Avoid heap allocation for typical images (<= 64 donor boxes).
     let mut stack_buf = [0usize; 64];
-    let mut heap_buf: Vec<usize> = Vec::new();
+    let mut heap_buf = Vec::new();
+    let valid_iter =
+        donor.boxes.iter().enumerate().filter_map(|(i, b)| donor_crop_rect(b, sw, sh).map(|_| i));
     let valid: &mut [usize] = if donor.boxes.len() <= stack_buf.len() {
-        let mut n = 0usize;
-        for (i, b) in donor.boxes.iter().enumerate() {
-            if donor_crop_rect(b, sw, sh).is_some() {
-                stack_buf[n] = i;
-                n += 1;
-            }
+        let mut n = 0;
+        for i in valid_iter {
+            stack_buf[n] = i;
+            n += 1;
         }
         &mut stack_buf[..n]
     } else {
         heap_buf.reserve(donor.boxes.len());
-        for (i, b) in donor.boxes.iter().enumerate() {
-            if donor_crop_rect(b, sw, sh).is_some() {
-                heap_buf.push(i);
-            }
-        }
-        &mut heap_buf[..]
+        heap_buf.extend(valid_iter);
+        &mut heap_buf
     };
     if valid.is_empty() {
         return;

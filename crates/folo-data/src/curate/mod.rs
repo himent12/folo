@@ -63,74 +63,55 @@ fn collapse_ws(s: &str) -> String {
 
 /// Configuration for [`remap_classes`] / [`LoadedDataset::remap_classes`].
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct RemapConfig {
     /// Explicit mapping from source class name to target class name (`Some(new_name)`) or drop (`None`).
-    #[serde(default)]
     pub map: HashMap<String, Option<String>>,
     /// How source and target class names are matched and unified.
-    #[serde(default)]
     pub normalize: ClassNormalize,
     /// When `true`, classes absent from `map` are dropped instead of kept as-is.
-    #[serde(default)]
     pub drop_unmapped: bool,
     /// When `true`, remove images that end up with zero boxes after class dropping.
-    #[serde(default)]
     pub drop_empty_images: bool,
 }
 
 /// Configuration for [`filter_dataset`] / [`LoadedDataset::filter`].
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct FilterConfig {
     /// Keep only boxes whose class name is in this whitelist (`None` keeps all classes).
-    #[serde(default)]
     pub include_classes: Option<Vec<String>>,
     /// Drop boxes whose class name is in this blacklist (applied after `include_classes`).
-    #[serde(default)]
     pub exclude_classes: Vec<String>,
     /// How class names in `include_classes` / `exclude_classes` are matched against `dataset.classes`.
-    #[serde(default)]
     pub normalize: ClassNormalize,
     /// When `true` (default), compact `classes` to retained classes and remap box class IDs to `0..n`.
-    #[serde(default = "default_true")]
     pub compact_classes: bool,
     /// Keep only these splits (`None` keeps all splits: `train`, `val`, `test`).
-    #[serde(default)]
     pub splits: Option<Vec<Split>>,
     /// Minimum normalised box area `w * h` in `[0.0, 1.0]` (inclusive).
-    #[serde(default)]
     pub min_box_area: Option<f32>,
     /// Maximum normalised box area `w * h` in `[0.0, 1.0]` (inclusive).
-    #[serde(default)]
     pub max_box_area: Option<f32>,
     /// Minimum box width in pixels (inclusive).
-    #[serde(default)]
     pub min_box_width_px: Option<f32>,
     /// Minimum box height in pixels (inclusive).
-    #[serde(default)]
     pub min_box_height_px: Option<f32>,
     /// Maximum box width in pixels (inclusive).
-    #[serde(default)]
     pub max_box_width_px: Option<f32>,
     /// Maximum box height in pixels (inclusive).
-    #[serde(default)]
     pub max_box_height_px: Option<f32>,
     /// Minimum image width in pixels (inclusive).
-    #[serde(default)]
     pub min_image_width: Option<u32>,
     /// Minimum image height in pixels (inclusive).
-    #[serde(default)]
     pub min_image_height: Option<u32>,
     /// Maximum image width in pixels (inclusive).
-    #[serde(default)]
     pub max_image_width: Option<u32>,
     /// Maximum image height in pixels (inclusive).
-    #[serde(default)]
     pub max_image_height: Option<u32>,
     /// Always probe on-disk image headers for candidates needing pixel dimensions (default `false`).
-    #[serde(default)]
     pub probe_image_sizes: bool,
     /// When `true`, remove images that have zero surviving boxes after filtering.
-    #[serde(default)]
     pub drop_empty_images: bool,
 }
 
@@ -396,14 +377,13 @@ pub fn filter_dataset(dataset: &LoadedDataset, config: &FilterConfig) -> Result<
             && (!val.is_finite() || val < 0.0 || min.is_some_and(|m| val < m) || max.is_some_and(|m| val > m))
     };
 
-    let mut splits: [Vec<ImageEntry>; 3] = [Vec::new(), Vec::new(), Vec::new()];
+    let (mut splits, mut kept): ([Vec<ImageEntry>; 3], _) =
+        ([Vec::new(), Vec::new(), Vec::new()], Vec::new());
     for split in Split::ALL {
         if config.splits.as_ref().is_some_and(|allowed| !allowed.contains(&split)) {
             continue;
         }
         let entries = dataset.split(split).entries();
-
-        // Phase 1: Pure in-memory class & normalised-area filtering.
         let mut prefiltered: Vec<(usize, Vec<BBox>)> = Vec::with_capacity(entries.len());
         for (idx, e) in entries.iter().enumerate() {
             let mut boxes = Vec::with_capacity(e.boxes.len());
@@ -425,7 +405,6 @@ pub fn filter_dataset(dataset: &LoadedDataset, config: &FilterConfig) -> Result<
             }
         }
 
-        // Phase 2: Resolve pixel sizes lazily only for entries that actually need them.
         let resolved_sizes: Vec<Option<(u32, u32)>> = if has_img_bounds || has_px_bounds {
             prefiltered
                 .par_iter()
@@ -437,15 +416,15 @@ pub fn filter_dataset(dataset: &LoadedDataset, config: &FilterConfig) -> Result<
                     if config.probe_image_sizes {
                         let actual = probe_size(&e.image)?;
                         if matches!(dataset.format, Format::Coco | Format::Voc)
-                            && let Some(declared) = e.size
-                            && declared != actual
+                            && let Some(d) = e.size
+                            && d != actual
                         {
                             return Err(DataError::Config(format!(
                                 "{}: metadata size {}x{} disagrees with image header {}x{}; reopen with \
                                  verify_images: true before filtering by pixel dimensions",
                                 crate::paths::shown(&e.image),
-                                declared.0,
-                                declared.1,
+                                d.0,
+                                d.1,
                                 actual.0,
                                 actual.1,
                             )));
@@ -459,8 +438,7 @@ pub fn filter_dataset(dataset: &LoadedDataset, config: &FilterConfig) -> Result<
             prefiltered.iter().map(|(idx, _)| entries[*idx].size).collect()
         };
 
-        // Phase 3: Apply image-dimension and pixel-box bounds.
-        let mut kept = Vec::with_capacity(prefiltered.len());
+        kept.clear();
         for ((idx, mut boxes), sz) in prefiltered.into_iter().zip(resolved_sizes) {
             let e = &entries[idx];
             if has_img_bounds
@@ -487,7 +465,7 @@ pub fn filter_dataset(dataset: &LoadedDataset, config: &FilterConfig) -> Result<
                 kept.push(ImageEntry { image: e.image.clone(), label: e.label.clone(), size: sz, boxes });
             }
         }
-        splits[split as usize] = kept;
+        splits[split as usize] = std::mem::take(&mut kept);
     }
 
     Ok(LoadedDataset::from_split_vecs(
@@ -515,23 +493,20 @@ mod tests {
     use super::*;
 
     #[test]
-    fn class_normalize_and_conflict_detection() {
+    fn normalize_conflict_and_filter_bounds() {
         assert_eq!(ClassNormalize::Exact.key(" Person "), " Person ");
         assert_eq!(ClassNormalize::CaseAndWhitespace.key("  Traffic   Light \t"), "traffic light");
         assert_eq!(ClassNormalize::CaseAndWhitespace.display("  Traffic   Light "), "Traffic Light");
-
         let bad =
             HashMap::from([("Car".into(), Some("vehicle".into())), ("car".into(), Some("auto".into()))]);
         assert!(build_normalized_map(&bad, ClassNormalize::CaseAndWhitespace).is_err());
-
         let ok =
             HashMap::from([("Car".into(), Some("Vehicle".into())), ("car".into(), Some("vehicle".into()))]);
-        let built = build_normalized_map(&ok, ClassNormalize::CaseAndWhitespace).unwrap();
-        assert_eq!(built.get("car"), Some(&Some("Vehicle".into())));
-    }
+        assert_eq!(
+            build_normalized_map(&ok, ClassNormalize::CaseAndWhitespace).unwrap().get("car"),
+            Some(&Some("Vehicle".into()))
+        );
 
-    #[test]
-    fn filter_config_validates_bounds() {
         assert!(FilterConfig::default().validate().is_ok());
         for bad in [
             FilterConfig { min_box_area: Some(-0.1), ..Default::default() },

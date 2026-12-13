@@ -461,9 +461,16 @@ impl DataLoader {
     }
 }
 
+fn batch_wh(output_size: [u32; 2], multi_scale: f32, seed: u64, epoch: u32, batch_idx: usize) -> [u32; 2] {
+    if multi_scale > 0.0 {
+        let s = multi_scale_imgsz(output_size[0], multi_scale, seed, epoch, batch_idx);
+        [s, s]
+    } else {
+        output_size
+    }
+}
+
 struct BatchEntry {
-    /// Lazily initialized outside the [`Gate`] mutex so allocating/zero-faulting a multi-megabyte batch buffer
-    /// never blocks other batches, workers, or the collator's [`Gate::advance`].
     alloc: Arc<OnceLock<Arc<BatchAlloc>>>,
     next_slot: usize,
     len: usize,
@@ -483,8 +490,6 @@ impl BatchEntry {
     }
 }
 
-/// Window gate: workers may claim position `p` only while `p < done + window`, receiving that position's exclusive
-/// write [`Slot`] in its batch buffer.
 struct Gate {
     state: Mutex<GateState>,
     cv: Condvar,
@@ -501,8 +506,6 @@ struct Gate {
 struct GateState {
     next: usize,
     done: usize,
-    /// Active batch currently being handed out; positions are issued strictly monotonically, so at most one
-    /// batch is ever partially claimed at a time.
     current_batch: Option<BatchEntry>,
 }
 
@@ -521,19 +524,10 @@ impl Gate {
                     let lo = b * self.batch_size;
                     let batch_len = (lo + self.batch_size).min(total) - lo;
                     let entry = st.current_batch.get_or_insert_with(|| {
-                        let wh = if self.multi_scale > 0.0 {
-                            let s_b = multi_scale_imgsz(
-                                self.output_size[0],
-                                self.multi_scale,
-                                self.seed,
-                                self.epoch,
-                                b,
-                            );
-                            [s_b, s_b]
-                        } else {
-                            self.output_size
-                        };
-                        BatchEntry::new(batch_len, wh)
+                        BatchEntry::new(
+                            batch_len,
+                            batch_wh(self.output_size, self.multi_scale, self.seed, self.epoch, b),
+                        )
                     });
                     let batch_size_wh = entry.size;
                     let (cell, slot_idx, last) = entry.take_slot();
@@ -548,9 +542,6 @@ impl Gate {
         if self.stop.load(Ordering::Acquire) {
             return None;
         }
-        // Allocate and zero-fault the batch buffer outside `self.state` so unrelated batches and `advance` proceed
-        // concurrently. Dropping `cell` before returning guarantees `OnceLock` holds no extra `Arc<BatchAlloc>` ref
-        // once all slots of the batch have been returned and finished.
         let alloc = cell
             .get_or_init(|| {
                 Arc::new(BatchAlloc::new(batch_len, batch_size_wh, self.u8_images, self.pool.clone()))
@@ -567,8 +558,7 @@ impl Gate {
 
     fn shutdown(&self) {
         self.stop.store(true, Ordering::Release);
-        let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
-        st.current_batch = None;
+        self.state.lock().unwrap_or_else(|p| p.into_inner()).current_batch = None;
         self.cv.notify_all();
     }
 }
@@ -783,18 +773,13 @@ impl Iterator for EpochIter {
         let batch = match &mut self.inner {
             Inner::Sync { shared, transform, order, epoch, offset } => {
                 let bs = shared.cfg.batch_size;
-                let size = if shared.cfg.multi_scale > 0.0 {
-                    let s_b = multi_scale_imgsz(
-                        shared.output_size[0],
-                        shared.cfg.multi_scale,
-                        shared.cfg.seed,
-                        *epoch,
-                        self.batches,
-                    );
-                    [s_b, s_b]
-                } else {
-                    shared.output_size
-                };
+                let size = batch_wh(
+                    shared.output_size,
+                    shared.cfg.multi_scale,
+                    shared.cfg.seed,
+                    *epoch,
+                    self.batches,
+                );
                 let (w, h) = (size[0] as usize, size[1] as usize);
                 let plane = w * h;
                 let (lo, hi) = (self.batches * bs, ((self.batches + 1) * bs).min(order.len()));
