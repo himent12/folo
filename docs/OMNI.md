@@ -374,7 +374,8 @@ encoders:
   and scores the frame at `t + 1`. For logged actions the Q critics use one-step Expected SARSA,
   `r + gamma * sum_a pi(a|s') Q_target(s', a)`, with one batch of successor states per update.
   True terminals use `r` alone. Time limits keep the bootstrap. State-value critics use the configured
-  TD(λ) trace within each episode.
+  TD(λ) trace within each episode. They evaluate the suffix from the earliest sampled step in
+  each episode, packing those frames into shared critic batches before computing each trace.
 - **Offline action values.** When a teacher can score every discrete action in each state, use
   `OmniActorCritic::distill_action_values(&features, &values, temperature, weights)` to warm-start a
   Q policy. Pass `[B, D]` features and a finite `[B, A]` table in reward units on the model device.

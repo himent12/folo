@@ -555,31 +555,43 @@ pub(crate) fn sample_offline_critic_batch(
         }));
     }
 
-    let mut unique_eps = Vec::new();
-    for &(ep_idx, _) in &chosen_coords {
-        if !unique_eps.contains(&ep_idx) {
-            unique_eps.push(ep_idx);
-        }
+    // For a state-value trace, the earliest draw in each episode needs every
+    // subsequent value. A later draw in that episode can reuse the same suffix.
+    let mut order: Vec<_> = (0..batch_size).collect();
+    order.sort_unstable_by_key(|&i| chosen_coords[i]);
+    let by_episode = || order.chunk_by(|&i, &j| chosen_coords[i].0 == chosen_coords[j].0);
+    let mut rows = Vec::new();
+    for draws in by_episode() {
+        let (ep, start) = chosen_coords[draws[0]];
+        rows.extend((start..episodes[ep].episode.num_frames).map(|t| (ep, t)));
     }
 
-    let ep_returns: Vec<(usize, Vec<f32>)> = {
-        let _ng = no_grad();
-        unique_eps
-            .iter()
-            .map(|&ep_idx| {
-                let cached = &episodes[ep_idx];
-                let f_t =
-                    upload_f32(cached.features.clone(), [cached.episode.num_frames, fdim], DType::F32, dev)?;
-                let boot = download_f32_vec(&actor_critic.predict_target_value(&f_t)?)?;
-                let rews = cached.scored_rewards.as_ref().expect("scored rewarded episode");
-                Ok((ep_idx, compute_lambda_returns(rews, &cached.episode.dones, &boot, gamma, lambda)?))
-            })
-            .collect::<Result<_>>()?
-    };
+    // Limit the size of critic activations even for long recordings. The
+    // boundaries of these device batches need not coincide with the traces.
+    let mut boot = Vec::with_capacity(rows.len());
+    for chunk in rows.chunks(1024) {
+        let x = pack_cached_features_tensor(episodes, chunk, fdim, fmode, dev)?;
+        boot.extend(download_f32_vec(&actor_critic.predict_target_value(&x)?)?);
+    }
 
-    let mut tgt_buf = Vec::with_capacity(batch_size);
-    for &(ep_idx, t) in &chosen_coords {
-        tgt_buf.push(ep_returns.iter().find(|(id, _)| *id == ep_idx).expect("cached ep returns").1[t]);
+    let mut tgt_buf = vec![0.0; batch_size];
+    let mut offset = 0;
+    for draws in by_episode() {
+        let (ep, start) = chosen_coords[draws[0]];
+        let cached = &episodes[ep];
+        let rewards = cached.scored_rewards.as_ref().expect("scored rewarded episode");
+        let end = offset + cached.episode.num_frames - start;
+        let returns = compute_lambda_returns(
+            &rewards[start..],
+            &cached.episode.dones[start..],
+            &boot[offset..end],
+            gamma,
+            lambda,
+        )?;
+        for &draw in draws {
+            tgt_buf[draw] = returns[chosen_coords[draw].1 - start];
+        }
+        offset = end;
     }
     Ok(Some(OfflineCriticBatch {
         feats,
