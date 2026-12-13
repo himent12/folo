@@ -1700,7 +1700,8 @@ Servers implementing these endpoints advertise `"rl"` (`folo_api::FEATURE_RL`) i
 - `GET /api/rl/policies/{id}` → `RlPolicy`; `404 model_not_found`.
 - `GET /api/rl/policies/{id}/weights` → raw `.folo` (`folo.task = "omni-rl"`) weights (`application/octet-stream` with
   `ETag`, `Last-Modified`, `Content-Disposition`, and `Range` support); `404 model_not_found`.
-- `DELETE /api/rl/policies/{id}` → `204` (removes catalog entry and `.folo` weights file); `404 model_not_found`.
+- `DELETE /api/rl/policies/{id}` → `204` (removes catalog entry, `.folo` weights file, and any unreferenced owned
+  `.omni.folo` backbone); `409 run_active` while pinned by a queued or running continuation run; `404 model_not_found`.
 
 ## Uploads
 Sending a dataset, world dataset, or weights file to a server that cannot read the sender's disk (feature `uploads`): a cloud

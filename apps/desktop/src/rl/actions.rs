@@ -112,6 +112,7 @@ impl FoloApp {
     /// Pre-selects `base_model_id` (e.g. `detect:<id>` or `world:<id>`) and opens `Route::Rl`.
     pub fn open_rl_for_base(&mut self, base_model_id: String, window: &mut Window, cx: &mut Context<Self>) {
         self.rl.selected_base_id = Some(base_model_id);
+        self.rl.on_base_model_changed();
         self.rl.tab = RlTab::Studio;
         self.rl.gen_error = None;
         self.rl.run_error = None;

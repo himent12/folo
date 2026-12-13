@@ -439,7 +439,7 @@ async fn rl_run_validation_rejects_duplicates_cap_budget_action_order_and_latent
     .await;
 
     // 4. Aggregate replay frame byte budget (> 256 MiB) rejected upfront with hint:
-    //    4a. High episode count on 64x64 env.
+    //    4a. High episode count on 64x64 env (352 eps * 65 frames * 64*64*3 = ~279 MiB > 256 MiB).
     let oom = c
         .err_post(
             "/api/rl/runs",
@@ -447,7 +447,7 @@ async fn rl_run_validation_rejects_duplicates_cap_budget_action_order_and_latent
                 "base_model_id": base.id,
                 "env_ids": [env_lr.id],
                 "iterations": 1,
-                "episodes_per_env": 200,
+                "episodes_per_env": 350,
                 "device": "cpu"
             }),
             400,
@@ -487,9 +487,11 @@ async fn rl_run_validation_rejects_duplicates_cap_budget_action_order_and_latent
     assert!(oom_512.message.contains("256 MiB"), "{}", oom_512.message);
     assert!(oom_512.message.contains("512x512"), "{}", oom_512.message);
 
-    //    4c. Low initial episodes_per_env=1 but high dyna_rounds=100, iterations=100 must include
-    //        planned online Dyna + eval episodes (1 + 99 + 2 = 102 episodes/env).
-    //        102 * (64 + 1) * 128 * 128 * 3 = 325,877,760 bytes (~311 MiB > 256 MiB).
+    //    4c. Pixel 128x128 Omni with 1 initial + 77 Dyna + 2 eval = 80 episodes in f32 (~975 MiB > 256 MiB).
+    let omni128_path = dir.join("base_128.folo");
+    save_tiny_omni(&omni128_path, &["player", "target"], &["stay", "left", "right"], 128);
+    let base128: RlBaseModel =
+        c.created("/api/rl/base-models", json!({ "name": "omni-128", "path": omni128_path })).await;
     let env_128: RlEnv = c
         .created(
             "/api/rl/envs",
@@ -500,11 +502,11 @@ async fn rl_run_validation_rejects_duplicates_cap_budget_action_order_and_latent
         .err_post(
             "/api/rl/runs",
             json!({
-                "base_model_id": base.id,
+                "base_model_id": base128.id,
                 "env_ids": [env_128.id],
-                "iterations": 100,
+                "iterations": 78,
                 "episodes_per_env": 1,
-                "dyna_rounds": 100,
+                "dyna_rounds": 78,
                 "device": "cpu"
             }),
             400,
@@ -512,6 +514,32 @@ async fn rl_run_validation_rejects_duplicates_cap_budget_action_order_and_latent
         )
         .await;
     assert!(oom_dyna.message.contains("256 MiB"), "{}", oom_dyna.message);
+
+    //    4d. A 2048-step env shares the worker's 64-step collection cap and is NOT falsely rejected.
+    let env_long: RlEnv = c
+        .created(
+            "/api/rl/envs",
+            json!({ "spec": custom_discrete_env_spec("Long2048", &["stay", "left", "right"], 32, 2048) }),
+        )
+        .await;
+    let ok_long: RlRun = c
+        .created(
+            "/api/rl/runs",
+            json!({
+                "base_model_id": base.id,
+                "env_ids": [env_long.id],
+                "preset": "fast",
+                "iterations": 1,
+                "episodes_per_env": 1,
+                "dyna_rounds": 1,
+                "horizon": 2,
+                "batch_size": 4,
+                "device": "cpu"
+            }),
+        )
+        .await;
+    let done_long = wait_rl_run_done(&c, &ok_long.id).await;
+    assert_eq!(done_long.status, RlRunStatus::Done, "error: {:?}", done_long.error);
 
     // 5. Latent `folo.task = "world"` checkpoint rejected cleanly at registration.
     let latent_world_path = dir.join("latent_world.folo");

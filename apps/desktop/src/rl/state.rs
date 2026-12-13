@@ -230,6 +230,21 @@ impl RlState {
         }
     }
 
+    /// Revalidates selected environments whenever the active base model changes: recomputes the
+    /// automatic default if untouched, or prunes environments incompatible with the new base's
+    /// declared `action_space`.
+    pub fn on_base_model_changed(&mut self) {
+        if !self.env_selection_touched {
+            self.select_default_env();
+            return;
+        }
+        let Some(sp) = self.selected_base().and_then(|b| b.action_space.clone()) else { return };
+        let Some(envs) = self.envs.ready() else { return };
+        self.selected_env_ids.retain(|id| {
+            envs.iter().find(|e| &e.id == id).is_some_and(|e| action_spaces_compatible(&e.action_space, &sp))
+        });
+    }
+
     /// Toggles selection of an RL environment id.
     pub fn toggle_env(&mut self, id: &str) {
         self.env_selection_touched = true;

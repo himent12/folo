@@ -38,8 +38,13 @@ use super::policies::{RegisterTrainedPolicy, RlPolicies};
 use super::runs::RlRunEntry;
 use super::{err_invalid_config, from_data_action_space, omni_error};
 
-const MAX_COLLECT_STEPS: usize = 64;
+pub(super) const MAX_COLLECT_STEPS: usize = 64;
 pub(super) const EVAL_EPISODES_PER_ENV: usize = 2;
+
+/// Effective per-episode step limit shared by preflight replay budgeting and rollout collection.
+pub(super) fn effective_collect_steps(max_steps: u32) -> u32 {
+    max_steps.clamp(4, MAX_COLLECT_STEPS as u32)
+}
 
 enum PreparedOmni {
     Pixel {
@@ -472,7 +477,7 @@ fn collect_initial_dataset(
     let fps = envs[0].env.fps();
 
     for (env_i, item) in envs.iter_mut().enumerate() {
-        let max_steps = (item.meta.max_steps as usize).clamp(4, MAX_COLLECT_STEPS);
+        let max_steps = effective_collect_steps(item.meta.max_steps) as usize;
         for ep_i in 0..episodes_per_env {
             if entry.stop_requested() {
                 return Ok(None);
@@ -678,6 +683,16 @@ fn run_rl_and_eval<M: OmniModel>(
 
     let total = cfg.iterations as usize;
     let rounds = (cfg.dyna_rounds as usize).clamp(1, total);
+    let [op_w, op_h] = mcfg.operating_size();
+    let op_frame_bytes = (op_w as u64)
+        .saturating_mul(op_h as u64)
+        .saturating_mul(mcfg.latent_channels as u64)
+        .saturating_mul(std::mem::size_of::<f32>() as u64);
+    let mut retained_bytes: u64 = dataset
+        .episodes
+        .iter()
+        .map(|ep| (ep.frames.len() as u64).saturating_mul(op_frame_bytes))
+        .fold(0u64, u64::saturating_add);
 
     for i in 1..=total {
         if entry.stop_requested() {
@@ -695,7 +710,8 @@ fn run_rl_and_eval<M: OmniModel>(
         };
         entry.record_iteration(iter_metrics);
 
-        // Between Dyna rounds, collect fresh online rollouts from every selected environment.
+        // Between Dyna rounds, collect fresh online rollouts from every selected environment
+        // while enforcing the aggregate retained replay byte budget.
         let cur_round = (i * rounds) / total;
         let prev_round = ((i - 1) * rounds) / total;
         if rounds > 1 && i < total && cur_round > prev_round {
@@ -703,10 +719,15 @@ fn run_rl_and_eval<M: OmniModel>(
                 if entry.stop_requested() {
                     return Ok(None);
                 }
-                let steps = (item.meta.max_steps as usize).clamp(4, MAX_COLLECT_STEPS);
+                let steps = effective_collect_steps(item.meta.max_steps) as usize;
+                let ep_bytes = (steps as u64 + 1).saturating_mul(op_frame_bytes);
+                if retained_bytes.saturating_add(ep_bytes) > super::runs::MAX_RL_REPLAY_BYTES {
+                    break;
+                }
                 let _ = trainer
                     .collect_env_episodes(item.env.as_mut(), 1, steps, false, None)
                     .map_err(omni_error)?;
+                retained_bytes = retained_bytes.saturating_add(ep_bytes);
             }
         }
     }
@@ -726,7 +747,7 @@ fn run_rl_and_eval<M: OmniModel>(
         if entry.stop_requested() {
             return Ok(None);
         }
-        let steps = (item.meta.max_steps as usize).clamp(4, MAX_COLLECT_STEPS);
+        let steps = effective_collect_steps(item.meta.max_steps) as usize;
         let eval_rep = trainer
             .collect_env_episodes(item.env.as_mut(), EVAL_EPISODES_PER_ENV, steps, true, None)
             .map_err(omni_error)?;

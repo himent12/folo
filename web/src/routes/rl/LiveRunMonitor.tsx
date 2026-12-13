@@ -132,6 +132,7 @@ export default function LiveRunMonitor(props: {
           if (ev.error !== undefined && ev.error !== null) errorMsg.set(ev.error);
           if (isRlTerminal(next)) {
             phase.set(next);
+            phaseDetail.set(null);
             stopStream();
             reconcile(false);
             notifyTerminalRefresh();

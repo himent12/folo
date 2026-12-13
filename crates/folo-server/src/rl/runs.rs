@@ -473,17 +473,20 @@ impl RlRuns {
             }
         }
 
-        // Preflight aggregate replay RAM across initial, Dyna online, and evaluation episodes at
-        // max(env.resolution, target_res) so high-res base models or high Dyna rounds fail upfront.
-        let target_res = target_replay_resolution(&base, envs[0].resolution);
+        // Preflight aggregate retained replay RAM across initial, Dyna online, and evaluation
+        // episodes using the shared collection step limit and actual codec `f32` frame layout.
+        let (target_op_res, target_channels) = target_replay_frame_spec(&base, envs[0].resolution);
         let total_eps = planned_episodes_per_env(&config);
         let mut total_replay_bytes: u64 = 0;
         let mut max_budget_res = [0u32; 2];
         for env in &envs {
-            let budget_res = [env.resolution[0].max(target_res[0]), env.resolution[1].max(target_res[1])];
+            let budget_res =
+                [env.resolution[0].max(target_op_res[0]), env.resolution[1].max(target_op_res[1])];
             max_budget_res = [max_budget_res[0].max(budget_res[0]), max_budget_res[1].max(budget_res[1])];
             let acc = total_eps
-                .and_then(|eps| env_replay_bytes(eps, env.max_steps, budget_res))
+                .and_then(|eps| {
+                    env_replay_bytes(eps, env.max_steps, env.resolution, target_op_res, target_channels)
+                })
                 .and_then(|b| total_replay_bytes.checked_add(b));
             match acc {
                 Some(sum) if sum <= MAX_RL_REPLAY_BYTES => total_replay_bytes = sum,
@@ -753,31 +756,46 @@ impl RlRuns {
     }
 }
 
-/// Target frame resolution `[w, h]` that `train_exec` stores replay frames at for `base`.
-pub(crate) fn target_replay_resolution(base: &ResolvedBaseModel, first_env_res: [u32; 2]) -> [u32; 2] {
+/// Target operating frame layout `([op_w, op_h], channels)` that `OmniRlTrainer` retains in `f32`.
+pub(crate) fn target_replay_frame_spec(base: &ResolvedBaseModel, first_env_res: [u32; 2]) -> ([u32; 2], u32) {
     match base.model.kind {
         RlBaseModelKind::Omni => inspect_omni_meta(&base.path)
-            .map(|m| [m.model.image_size[0] as u32, m.model.image_size[1] as u32])
-            .unwrap_or(base.model.resolution),
+            .map(|m| {
+                let op = m.model.operating_size();
+                ([op[0] as u32, op[1] as u32], m.model.latent_channels as u32)
+            })
+            .unwrap_or((base.model.resolution, 3)),
         RlBaseModelKind::World => inspect_world_meta(&base.path)
             .map(|m| {
-                [round_omni_dim(m.model.image_size[0]) as u32, round_omni_dim(m.model.image_size[1]) as u32]
+                (
+                    [
+                        round_omni_dim(m.model.image_size[0]) as u32,
+                        round_omni_dim(m.model.image_size[1]) as u32,
+                    ],
+                    3,
+                )
             })
             .unwrap_or_else(|_| {
-                [
-                    round_omni_dim(base.model.resolution[0]) as u32,
-                    round_omni_dim(base.model.resolution[1]) as u32,
-                ]
+                (
+                    [
+                        round_omni_dim(base.model.resolution[0]) as u32,
+                        round_omni_dim(base.model.resolution[1]) as u32,
+                    ],
+                    3,
+                )
             }),
         RlBaseModelKind::Detect => {
-            [round_omni_dim(first_env_res[0]) as u32, round_omni_dim(first_env_res[1]) as u32]
+            ([round_omni_dim(first_env_res[0]) as u32, round_omni_dim(first_env_res[1]) as u32], 3)
         }
         RlBaseModelKind::OmniRl => base
             .parent_omni_path
             .as_deref()
             .and_then(|p| inspect_omni_meta(p).ok())
-            .map(|m| [m.model.image_size[0] as u32, m.model.image_size[1] as u32])
-            .unwrap_or(base.model.resolution),
+            .map(|m| {
+                let op = m.model.operating_size();
+                ([op[0] as u32, op[1] as u32], m.model.latent_channels as u32)
+            })
+            .unwrap_or((base.model.resolution, 3)),
     }
 }
 
@@ -787,12 +805,25 @@ pub(crate) fn planned_episodes_per_env(config: &RlRunConfig) -> Option<u32> {
     config.episodes_per_env.checked_add(dyna)?.checked_add(EVAL_EPISODES_PER_ENV as u32)
 }
 
-/// Computes the worst-case RGB replay frame byte footprint for one environment using checked arithmetic:
-/// `total_episodes * (max_steps + 1) * w * h * 3`.
-pub(crate) fn env_replay_bytes(total_episodes: u32, max_steps: u32, resolution: [u32; 2]) -> Option<u64> {
-    let frames = u64::from(max_steps).checked_add(1)?;
-    let pixels = u64::from(resolution[0]).checked_mul(u64::from(resolution[1]))?;
-    let frame_bytes = pixels.checked_mul(3)?;
+/// Computes the worst-case retained replay frame byte footprint for one environment using checked
+/// arithmetic: `total_episodes * (effective_collect_steps(max_steps) + 1) * max(f32_codec_bytes, u8_rgb_bytes)`.
+pub(crate) fn env_replay_bytes(
+    total_episodes: u32,
+    max_steps: u32,
+    env_resolution: [u32; 2],
+    target_op_resolution: [u32; 2],
+    target_channels: u32,
+) -> Option<u64> {
+    let steps = super::train_exec::effective_collect_steps(max_steps);
+    let frames = u64::from(steps).checked_add(1)?;
+    let retained_frame = u64::from(target_op_resolution[0])
+        .checked_mul(u64::from(target_op_resolution[1]))?
+        .checked_mul(u64::from(target_channels))?
+        .checked_mul(std::mem::size_of::<f32>() as u64)?;
+    let capture_frame = u64::from(env_resolution[0].max(target_op_resolution[0]))
+        .checked_mul(u64::from(env_resolution[1].max(target_op_resolution[1])))?
+        .checked_mul(3)?;
+    let frame_bytes = retained_frame.max(capture_frame);
     u64::from(total_episodes).checked_mul(frames)?.checked_mul(frame_bytes)
 }
 
@@ -882,16 +913,19 @@ mod tests {
     }
 
     #[test]
-    fn env_replay_bytes_uses_checked_arithmetic_and_includes_dyna_and_eval() {
-        assert_eq!(env_replay_bytes(2, 128, [64, 64]), Some(2 * 129 * 64 * 64 * 3));
-        assert!(env_replay_bytes(200, 128, [64, 64]).unwrap() > MAX_RL_REPLAY_BYTES);
-        assert_eq!(env_replay_bytes(u32::MAX, u32::MAX, [u32::MAX, u32::MAX]), None);
+    fn env_replay_bytes_uses_checked_arithmetic_f32_layout_and_collect_step_cap() {
+        // 128-step env is capped at MAX_COLLECT_STEPS (64) -> 65 frames, f32 pixel layout (3 * 4 = 12 B/px).
+        assert_eq!(env_replay_bytes(2, 128, [64, 64], [64, 64], 3), Some(2 * 65 * 64 * 64 * 3 * 4));
+        // A 2048-step env shares the same 64-step collection cap and is not falsely rejected.
+        assert_eq!(env_replay_bytes(2, 2048, [64, 64], [64, 64], 3), Some(2 * 65 * 64 * 64 * 3 * 4));
+        assert_eq!(env_replay_bytes(u32::MAX, u32::MAX, [u32::MAX, u32::MAX], [u32::MAX, u32::MAX], 3), None);
 
+        // 128x128 pixel Omni with 1 initial + 77 Dyna + 2 eval = 80 episodes exceeds 256 MiB in f32 (~975 MiB).
         let mut dyna_cfg = base_cfg(vec!["builtin:arena".into()]);
         dyna_cfg.episodes_per_env = 1;
-        dyna_cfg.dyna_rounds = 100;
-        dyna_cfg.iterations = 100;
-        assert_eq!(planned_episodes_per_env(&dyna_cfg), Some(102));
-        assert!(env_replay_bytes(102, 128, [128, 128]).unwrap() > MAX_RL_REPLAY_BYTES);
+        dyna_cfg.dyna_rounds = 78;
+        dyna_cfg.iterations = 78;
+        assert_eq!(planned_episodes_per_env(&dyna_cfg), Some(80));
+        assert!(env_replay_bytes(80, 64, [128, 128], [128, 128], 3).unwrap() > MAX_RL_REPLAY_BYTES);
     }
 }

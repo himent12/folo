@@ -73,6 +73,7 @@ impl FoloApp {
                 let base_sel = ui.select("rl-base-select", cur_label, opts, sel_idx, move |this, i, cx| {
                     if let Some(id) = ids.get(i) {
                         this.rl.selected_base_id = Some(id.clone());
+                        this.rl.on_base_model_changed();
                         this.rl.gen_error = None;
                         this.rl.run_error = None;
                         cx.notify();
