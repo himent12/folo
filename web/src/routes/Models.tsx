@@ -1,6 +1,7 @@
 // Models list (`#/models`): grouped by evaluation dataset/split, ranked per comparable group, URL-synced filters & export.
 import Box from '$icons/box';
 import Download from '$icons/download';
+import GitCompare from '$icons/git-compare-arrows';
 import Search from '$icons/search';
 import { computed, css, effect, For, MediaQuery, signal } from 'fw';
 import { hub } from '$lib/api/index';
@@ -173,6 +174,11 @@ export default function Models() {
     best.get().marks.has(m().id) ? <span class="best" title={sameAsBest(m()) ? 'Best and last are the same epoch: the same weights' : undefined}>{best.get().marks.get(m().id)}</span> : null;
 
   const canExport = computed(() => !!models.data && shownCount.get() > 0);
+  const comparePath = computed(() => {
+    if (dsFilter.get() === 'all' && !query.get().trim()) return '/models/compare';
+    const ids = groups.get().flatMap((g) => g.rows).slice(0, 2).map((m) => encodeURIComponent(m.id)).join(',');
+    return ids ? `/models/compare?ids=${ids}` : '/models/compare';
+  });
   const searchEl = signal<HTMLInputElement | undefined>(undefined);
   const { liveNote, announce, isAlive } = useAnnounce();
   const filterStatus = useFilterStatus({
@@ -200,7 +206,12 @@ export default function Models() {
   const filterBind = { get: () => (loadedFilter() ? dsFilter.get() : 'all'), set: (v: string) => { if (loadedFilter()) dsFilter.set(v); } };
 
   return (
-    <Page title="Models" sub={facts.get() ? factsEl : undefined} subPhone={facts.get() ? factsEl : undefined} actions={canExport.get() ? () => <Menu icon={Download} text={phone.current ? undefined : 'Export'} label="Export models" items={exportItems} /> : undefined}>
+    <Page title="Models" sub={facts.get() ? factsEl : undefined} subPhone={facts.get() ? factsEl : undefined} actions={models.data?.length ? () => (
+      <>
+        {(models.data?.length ?? 0) >= 2 ? <Button icon={GitCompare} href={href(comparePath.get())} disabled={!shownCount.get()} aria-label="Compare models">Compare</Button> : null}
+        {canExport.get() ? <Menu icon={Download} text={phone.current ? undefined : 'Export'} label="Export models" items={exportItems} /> : null}
+      </>
+    ) : undefined}>
       <PhoneSections label="Models and benchmarks" items={[{ label: 'Models', path: '/models', current: true }, { label: 'Benchmarks', path: '/benchmarks', current: false }]} />{' '}
       <div class="list-toolbar">
         <div class="lt-filter">

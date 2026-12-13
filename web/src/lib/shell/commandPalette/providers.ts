@@ -61,6 +61,7 @@ export function buildPaletteItems(src: PaletteItemSources): Item[] {
       match: n.id === 'label-jobs' ? ['Label images', 'Labeling jobs', 'Agent labeling', 'Claude Code', 'Codex', 'Antigravity'] : undefined, run: go(n.path) })),
     { id: 'new-run', group: 'Actions', label: 'New training run', keys: 'N', icon: Plus, run: go('/runs/new') },
     { id: 'compare', group: 'Actions', label: 'Compare runs', icon: GitCompare, run: go('/runs/compare') },
+    { id: 'compare-models', group: 'Actions', label: 'Compare models', match: ['Trained models', 'Per-class AP'], icon: GitCompare, run: go('/models/compare') },
     ...(src.lacksLabel ? [] : [{ id: 'label-new', group: 'Actions', label: 'New labeling job', icon: Plus, run: goNew('label-jobs', '/datasets/label') }]),
     ...(src.benchesOk ? [{ id: 'bench-new', group: 'Actions', label: 'New benchmark', match: ['Benchmark a model', 'Vision benchmark'], icon: Plus, run: goNew('benchmarks', '/benchmarks') }] : []),
     { id: 'world-playground', group: 'Actions', label: 'Open World Playground', match: ['World Models', 'Counterfactual', 'Rollout', 'Interactive world'], icon: Globe, run: go('/world?tab=playground') },

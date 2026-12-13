@@ -235,25 +235,25 @@ css`
   .how summary:focus-visible { outline-offset: -2px; }
   .how summary :global(svg) { color: var(--text-tertiary); transform: rotate(-90deg); transition: transform var(--dur-fast) var(--ease-standard); }
   .how[open] summary :global(svg) { transform: none; }
-  .how-body { display: grid; gap: var(--space-4); padding: var(--space-1) var(--space-4) var(--space-4) calc(var(--space-4) + 18px); color: var(--text-secondary); }
-  .facts { display: grid; grid-template-columns: repeat(auto-fill, minmax(36ch, 1fr)); gap: var(--space-1) var(--space-6); }
+  .how-body { display: grid; grid-template-columns: minmax(0, 1fr); overflow-wrap: anywhere; gap: var(--space-4); padding: var(--space-1) var(--space-4) var(--space-4) calc(var(--space-4) + 18px); color: var(--text-secondary); }
+  .facts { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 36ch), 1fr)); gap: var(--space-1) var(--space-6); }
   .facts > div { display: grid; grid-template-columns: 80px minmax(0, 1fr); gap: var(--space-3); max-inline-size: var(--measure); }
   .facts dt, .src { color: var(--text-tertiary); }
   .facts dd, .cv-m { color: var(--text-primary); }
-  .caveats { display: grid; grid-template-columns: repeat(auto-fill, minmax(36ch, 1fr)); gap: var(--space-3) var(--space-6); align-items: start; }
+  .caveats { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 36ch), 1fr)); gap: var(--space-3) var(--space-6); align-items: start; }
   .caveats p { max-inline-size: var(--measure); }
   @media (pointer: coarse) { .how summary { min-height: 44px; } }
   @media (max-width: 767px) {
-    .vs thead tr, .vs tbody tr { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) minmax(0, 1.5fr); gap: var(--space-1) var(--space-3); padding: var(--space-3) var(--space-4); border-bottom: 1px solid var(--line-subtle); }
+    .vs thead tr, .vs tbody tr { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) minmax(0, 1.5fr); gap: var(--space-1) var(--space-2); padding: var(--space-3) var(--space-4); border-bottom: 1px solid var(--line-subtle); }
     .vs tbody tr:last-child { border-bottom: 0; }
     .vs thead tr { padding: 0 var(--space-4); border-bottom: 1px solid var(--line-subtle); }
-    .vs thead th { height: 32px; padding: 0; border: 0; text-align: left; }
+    .vs thead th { min-height: 32px; height: auto; padding: var(--space-1) 0; border: 0; white-space: normal; text-align: left; align-content: center; }
     .vs thead th:first-child { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
     .vs tbody tr { padding-block: var(--space-2); }
     .vs tbody :is(td, th) { height: auto; padding: 0; border: 0; }
     .vs tbody th { grid-column: 1 / -1; max-width: none; width: auto; }
     .vs .r { text-align: left; }
-    .vs .lead { white-space: normal; }
+    .vs .lead, .vs .nr { white-space: normal; }
     .vs tbody tr.unlike .lead { grid-column: 1 / -1; }
     .unlike .lead :is(.dc, .why), .lg-n { display: none; }
     .cond { display: block; font-size: var(--type-sm-size); line-height: var(--type-sm-line); color: var(--text-secondary); }

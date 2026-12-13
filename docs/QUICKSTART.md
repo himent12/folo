@@ -255,6 +255,16 @@ folo serve                      # http://127.0.0.1:7878
 - **Models.** Models are the finished runs' weights, plus every `.folo` file under `<data dir>/models/`. To bring in
   a model you trained with the CLI, copy it there: `mkdir -p ~/.folo/models && cp runs/shapes-n/weights/best.folo
   ~/.folo/models/shapes-n.folo` (with `--data-dir D`, use `D/models/`).
+- **Compare models.** Choose **Compare** on Models to see two to four checkpoints side by side. Start from a
+  model's own page to use it as the baseline. Choose another baseline or press **B** to cycle through them.
+  The first model in `#/models/compare?ids=a,b` is the baseline. Selecting **AP50** adds `&ap=50` to the link.
+  On phones the arrows page through the other models.
+  **Saved metrics** come from the weights. **Per-class AP** matches class names across current evaluations.
+  Studio rechecks the group when you add or replace a checkpoint. It shows per-class differences only
+  for the same dataset revision, split and image count. If a revision cannot be verified, the individual
+  scores are still available. Check the source of saved scores separately, especially for imported weights.
+  **Export** copies or downloads CSV or Markdown with every selected model and both AP measures.
+  For engine speed measurements, open **Engine benchmarks** below the Models list.
 - **Mock mode.** `folo serve --mock` serves deterministic demo data. If Studio cannot reach the server, choose
   **Use demo data** on Overview to explore the app locally. Return with **Settings → Connection → Leave demo data**.
 - **Ports.** If port 7878 is taken, `folo serve` says so and exits; `--port 0` picks a free one. Its first line

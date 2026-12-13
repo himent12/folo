@@ -1,7 +1,7 @@
 // Catalog & evaluation scenes: Datasets, Models, Agent labeling, and Vision benchmarks.
 import {
   btnClick, clickPark, clickWhen, imagesDecoded, park, pickOption, scrollTo, tabClick, tabTo, until, untilDrawn,
-  VP_ALL, VP_D, VP_DLM, VP_DM, VP_DTM, VP_M, VP_TM, VP_WIDE, wait, waitPark,
+  VP_ALL, VP_ALL_S, VP_D, VP_DLM, VP_DM, VP_DTM, VP_M, VP_TM, VP_WIDE, wait, waitPark,
 } from './drive.mjs';
 
 /** @typedef {import('playwright-core').Page} Page */
@@ -91,7 +91,34 @@ const mFast = (/** @type {string} */ name, /** @type {Partial<Scene>} */ extra =
 
 /** @type {Scene[]} */
 export const modelScenes = [
-  { name: 'models', path: '/models', viewports: VP_ALL },
+  { name: 'models', path: '/models', viewports: VP_ALL_S },
+  { name: 'model-compare', path: '/models/compare?ids=m_shapes_n,m_shapes_s', viewports: VP_ALL_S, fullPage: true, setup: waitPark('#model-ap table[aria-busy="false"]') },
+  {
+    name: 'model-compare-four', path: '/models/compare?ids=m_shapes_s,m_shapes_n,m_hard_s', viewports: VP_ALL_S, fullPage: true,
+    setup: async (page) => {
+      await pickOption(page, 'select[aria-label="Add model"]', 'm_shapes_e5');
+      await until(page, '#compare-model-3');
+      await until(page, '#model-ap table[aria-busy="false"]');
+      if (!await page.locator('#compare-model-3').evaluate((el) => document.activeElement === el))
+        throw new Error('Adding a model lost focus when the evaluations finished.');
+      await page.getByRole('button', { name: 'Set baseline for shapes-n-best' }).click();
+      await page.getByRole('radio', { name: 'AP50', exact: true }).click();
+      await until(page, '#model-ap table[aria-busy="false"]');
+      await park(page);
+    },
+  },
+  { name: 'model-compare-missing', path: '/models/compare?ids=m_gone,m_mini_n,m_fast_n', viewports: VP_DM, fullPage: true, setup: waitPark('#model-ap table[aria-busy="false"]') },
+  {
+    name: 'model-compare-export', path: '/models', viewports: VP_DM, fullPage: false,
+    setup: async (page) => {
+      await clickWhen(page, 'a[aria-label="Compare models"]');
+      await clickWhen(page, 'button[aria-label="Export model comparison"]:enabled');
+      await until(page, '[role="menuitem"]');
+      await park(page, 300);
+    },
+  },
+  { name: 'model-compare-empty', path: '/models/compare', search: 'scenario=empty', viewports: VP_DM, setup: waitPark('main .empty') },
+  { name: 'model-compare-error', path: '/models/compare', search: 'scenario=error', viewports: VP_DM, setup: waitPark('main button:has-text("Retry")') },
   mFast('model-detail', { viewports: VP_WIDE, setup: waitModel }),
   {
     name: 'model-coco-table-scrolled', path: '/models/m_coco_s', viewports: ['desktop', 'wide'], fullPage: false, keepScroll: true,
@@ -143,7 +170,7 @@ export const modelScenes = [
   mFast('model-export-onnx', { fullPage: false, viewports: VP_ALL, setup: async (page, { vp }) => (await openExport(page, vp, true), await page.locator('dialog[open] footer button:has-text("Export")').click(), until(page, 'dialog[open] .done')) }),
   mFast('model-metric-help', { fullPage: false, viewports: VP_ALL, setup: async (page, { vp }) => (await until(page, '#pr svg'), vp === 'mobile' && (await page.locator('button.meta-line').click(), await page.locator('.kpi-line').click()), await btnClick(page, 'What these metrics mean'), page.clock.runFor(1500)) }),
   mFast('model-classes-selected', { fullPage: true, viewports: ['desktop', 'laptop'], setup: async (page) => (await until(page, '#cm .cell'), await page.locator('#pr button.cls').nth(1).click(), await page.locator('#pr button.cls').nth(4).click(), park(page)) }),
-  { name: 'models-engine-how', path: '/models', fullPage: true, viewports: VP_ALL, setup: async (page) => (await clickWhen(page, 'details.bench > summary'), await until(page, '#engine-speed'), page.locator('#engine-speed summary', { hasText: 'How this was measured' }).click()) },
+  { name: 'models-engine-how', path: '/models', fullPage: true, viewports: VP_ALL_S, setup: async (page) => (await clickWhen(page, 'details.bench > summary'), await until(page, '#engine-speed'), page.locator('#engine-speed summary', { hasText: 'How this was measured' }).click()) },
   { name: 'models-train-split', path: '/models', search: 'scenario=train-split', viewports: VP_DM },
   { name: 'models-bench', path: '/models', viewports: VP_DM, setup: clickPark('details.bench > summary') },
   { name: 'models-published', path: '/models', viewports: VP_DLM },

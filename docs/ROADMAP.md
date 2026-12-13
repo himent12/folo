@@ -142,7 +142,9 @@ are the order the project was built in; what is open is marked `[ ]` or `[~]`, m
   to guide a discrete actor toward or away from objects, including on random replay without demonstrations.
 
 ## M5 — polish
-- [x] Shared Studio and Desktop navigation, SVG artwork, Labeling shortcut, training status and title bar controls
+- [x] Shared Studio and Desktop navigation, SVG artwork, Labeling shortcut, training status and title bar controls (#1107)
+- [x] Compare two to four trained models in Studio and Desktop, switch the baseline, check evaluation
+  context and export saved metrics and class-aligned AP to CSV or Markdown.
 - [x] README showcase, QUICKSTART, screenshots, llms.txt (#71)
 - [x] dogfooding report 3 (#134) and its fixes: GPU memory released after runs, published weights as models, AMP refused up front, server-built CLI command (#140); eval provenance (#138)
 - [x] test hygiene: every test cleans up its temp dirs, `FOLO_TEST_TMP`, CI fails on leftovers (#160)
