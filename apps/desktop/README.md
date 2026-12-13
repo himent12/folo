@@ -408,7 +408,7 @@ Everything comes through `api::Backend`, typed with the shared `crates/folo-api`
   `cargo test real_server_rl_lab_round_trip -- --ignored`. The test launches and stops a 32-iteration job,
   completes a four-iteration run, checks its report against the server and scrubs the replay.
   Set `FOLO_DESKTOP_QA_DIR` to an existing output directory to capture the example, completed report and final
-  frame as PNGs. The test only writes captures when that variable is set.
+  frame as PNGs, plus the completed JSON report. The test only writes captures when that variable is set.
 - **`MockBackend`** is built-in demo data (procedural shapes datasets, models and runs with a live simulator) used
   for screenshots and tests, and when picked (`--mock`, `--scenario`, Settings › Connection); an unreachable server
   shows as unreachable, never as demo data. It also has cloud compute (docs/CLOUD.md), as

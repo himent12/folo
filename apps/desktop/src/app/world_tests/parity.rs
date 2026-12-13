@@ -337,10 +337,15 @@ fn real_server_rl_lab_round_trip() {
         }
         assert_eq!(result.phase, WorldRlPhase::Completed, "{:?}", result.error);
         assert_eq!(result.curve.len(), 4);
-        let wire = api.world_rl(&result.id).unwrap().report.unwrap();
+        let snapshot = api.world_rl(&result.id).unwrap();
+        assert_eq!(result.as_ref(), &snapshot);
+        if let Some(output) = std::env::var_os("FOLO_DESKTOP_QA_DIR") {
+            let json = serde_json::to_vec_pretty(result.as_ref()).unwrap();
+            std::fs::write(std::path::PathBuf::from(output).join("rl-completed.json"), json).unwrap();
+        }
+        let wire = snapshot.report.unwrap();
         assert!(wire.world_steps > 0 && wire.actor_steps > 0 && wire.critic_steps > 0);
         assert_eq!(h.read(|t| t.world.rl.frames.len()), wire.replay.len());
-        assert_eq!(result.report.as_ref().unwrap().trained_return, wire.trained_return);
         h.capture_live("rl-completed");
         h.activate_settle("rl-next");
         assert_eq!(h.read(|t| t.world.rl.index), 1);
