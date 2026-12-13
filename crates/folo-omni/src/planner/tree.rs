@@ -253,9 +253,9 @@ impl<M: OmniModel> BeamCtx<'_, M> {
             let num_candidates = beams.len() * self.k;
             branches_evaluated = branches_evaluated.saturating_add(num_candidates);
 
-            let parent_slots: Vec<usize> = beams.iter().map(|b| b.slot).collect();
             let use_fast = self.config.fast_future_rl_features && h > 0;
             let (parent_dist, policy_hints) = self.eval_actor_dist(|m, st, mode| {
+                let parent_slots: Vec<usize> = beams.iter().map(|b| b.slot).collect();
                 extract_batched_slots_rl_features(m, st, &parent_slots, use_fast, mode)
             })?;
 
@@ -367,9 +367,9 @@ impl<M: OmniModel> BeamCtx<'_, M> {
 
             for (p_chunk_idx, beam_chunk) in beams.chunks(self.setup.batch_size).enumerate() {
                 let p_base = p_chunk_idx * self.setup.batch_size;
-                let parent_states: Vec<&OmniRolloutState> = beam_chunk.iter().map(|b| &b.state).collect();
                 let use_fast = self.config.fast_future_rl_features && h > 0;
                 let (chunk_dist, policy_hints) = self.eval_actor_dist(|m, _, mode| {
+                    let parent_states: Vec<&OmniRolloutState> = beam_chunk.iter().map(|b| &b.state).collect();
                     extract_states_rl_features(m, &parent_states, use_fast, mode)
                 })?;
 

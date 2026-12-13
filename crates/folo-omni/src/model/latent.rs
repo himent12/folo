@@ -99,12 +99,10 @@ impl LatentOmniModel {
         iou_alpha: f32,
     ) -> Result<Vec<Detection>> {
         #[cfg(target_arch = "wasm32")]
-        if !self.omni.device().is_cpu() {
-            return Err(OmniError::Invalid(
-                "LatentOmniModel::detect_image: synchronous GPU readback is unsupported on wasm32 WebGPU; encode via vae(), call omni().forward_vision (or forward_vision_with_prior), and download asynchronously"
-                    .into(),
-            ));
-        }
+        ensure_omni!(
+            self.omni.device().is_cpu(),
+            "LatentOmniModel::detect_image: synchronous GPU readback is unsupported on wasm32 WebGPU; encode via vae(), call omni().forward_vision (or forward_vision_with_prior), and download asynchronously"
+        );
         let _g = no_grad();
         let neg1 = image_to_neg_one_tensor(image, self.omni.device(), self.omni.weight_dtype())?;
         let unit = neg1.add_scalar(1.0)?.mul_scalar(0.5)?;

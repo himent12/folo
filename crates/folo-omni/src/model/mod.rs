@@ -30,6 +30,7 @@ pub use detect_head::{OmniBoxBranch, OmniClsBranch, OmniDetectHead, OmniHeadLeve
 pub use dynamics::{OmniDynamicsCore, OmniRewardDoneHead};
 pub use encoder::{OmniPerceptionEncoder, OmniSppf, PerceptionPyramid};
 pub use latent::LatentOmniModel;
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) use latent::validate_latent_omni_vae_compat;
 pub use neck::{OmniNeck, OmniNeckFeatures, PredictiveFusionGate, PredictiveFusionLevel};
 pub use ops::{ConvGnSilu, GnResBlock};

@@ -5,12 +5,11 @@
 use folo_core::{DType, Device, Tensor, no_grad, with_autocast};
 use folo_data::mix_seed;
 use folo_data::world::Action;
-use folo_world::{BatchedNoiseMode, PlannerConfig, WorldValueHead};
+use folo_world::{BatchedNoiseMode, PlannerConfig, WorldValueHead, symexp_f32};
 
 use crate::engine::helpers::{check_wasm_gpu_readback, done_and_alive_probs_f64, future_pyramid_pixel_hw};
 use crate::engine::{
     BatchedOmniRolloutEngine, BatchedOmniState, BatchedOmniStep, BatchedPriorMode, OmniModel,
-    decode_symlog_rewards,
 };
 use crate::error::{OmniError, Result, check_nonneg_f32, check_prob_f32, ensure_omni};
 use crate::model::fast_infer::host_tensor_to_f32_vec;
@@ -467,8 +466,15 @@ pub(crate) fn download_many_to_host(tensors: &[&Tensor]) -> Result<Vec<Tensor>> 
     Ok(out)
 }
 
-pub(crate) fn decode_symexp_rewards(vals: &[f32], _active_branches: usize) -> Result<Vec<f32>> {
-    decode_symlog_rewards(vals, "BatchedOmniStep")
+pub(crate) fn decode_symexp_rewards(vals: &[f32], active_branches: usize) -> Result<Vec<f32>> {
+    let mut out = Vec::with_capacity(active_branches);
+    for (branch, &raw) in vals.iter().enumerate() {
+        ensure_omni!(raw.is_finite(), "BatchedOmniStep: branch {branch} non-finite symlog reward ({raw})");
+        let decoded = symexp_f32(raw);
+        ensure_omni!(decoded.is_finite(), "BatchedOmniStep: branch {branch} symexp({raw}) overflowed");
+        out.push(decoded);
+    }
+    Ok(out)
 }
 
 pub(crate) fn decode_done_alive_probs(vals: &[f32], active_branches: usize) -> Result<(Vec<f64>, Vec<f64>)> {

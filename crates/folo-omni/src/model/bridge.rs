@@ -329,7 +329,7 @@ mod tests {
     use folo_nn::Module;
 
     use super::{ObjectPriorInjector, OmniPerceptionContext};
-    use crate::test_util::{assert_close, gpu, tiny_disc_cfg, to_cpu_f32};
+    use crate::test_util::{gpu, tiny_disc_cfg, to_cpu_f32};
 
     #[test]
     fn object_prior_injector_amp_and_f16_dtype_alignment() {
@@ -388,14 +388,21 @@ mod tests {
             (if scale != 1.0 { l.mul_scalar(scale).unwrap() } else { l }).backward().unwrap()
         };
 
+        let check_close = |got: &Tensor, want: &Tensor, tol: f32, label: &str| {
+            let (g, w) = (to_cpu_f32(got), to_cpu_f32(want));
+            assert_eq!(g.len(), w.len(), "{label} len");
+            for (i, (&a, &b)) in g.iter().zip(&w).enumerate() {
+                assert!(a.is_finite() && (a - b).abs() <= tol * (1.0 + b.abs()), "{label}[{i}]: {a} vs {b}");
+            }
+        };
         let (sp_c, cd_c) = inj_cpu.forward(&ctx_cpu).unwrap();
         let g_c = sq_loss(&sp_c, &cd_c, 1.0);
         let (sp_g32, cd_g32) = inj_g.forward(&ctx_to(DType::F32, true)).unwrap();
-        assert_close(&sp_g32, &sp_c, 1e-4, 1e-4, "gpu f32 sp");
-        assert_close(&cd_g32, &cd_c, 1e-4, 1e-4, "gpu f32 cd");
+        check_close(&sp_g32, &sp_c, 1e-4, "gpu f32 sp");
+        check_close(&cd_g32, &cd_c, 1e-4, "gpu f32 cd");
         let g_g32 = sq_loss(&sp_g32, &cd_g32, 1.0);
         for ((name, pc), (_, pg)) in inj_cpu.named_parameters().into_iter().zip(inj_g.named_parameters()) {
-            assert_close(g_g32.get(&pg).unwrap(), g_c.get(&pc).unwrap(), 1e-3, 1e-3, &format!("grad {name}"));
+            check_close(g_g32.get(&pg).unwrap(), g_c.get(&pc).unwrap(), 1e-3, &format!("grad {name}"));
         }
 
         if !folo_core::backend::computes_f16(dev) {
@@ -403,8 +410,8 @@ mod tests {
         }
         let (sp_amp, cd_amp) = with_autocast(true, || inj_g.forward(&ctx_to(DType::F16, true)).unwrap());
         assert_eq!((sp_amp.dtype(), cd_amp.dtype()), (DType::F16, DType::F16));
-        assert_close(&sp_amp, &sp_c, 3e-2, 3e-2, "gpu amp sp");
-        assert_close(&cd_amp, &cd_c, 3e-2, 3e-2, "gpu amp cd");
+        check_close(&sp_amp, &sp_c, 3e-2, "gpu amp sp");
+        check_close(&cd_amp, &cd_c, 3e-2, "gpu amp cd");
         let g_amp = sq_loss(&sp_amp, &cd_amp, 65_536.0);
         let mut any_nonzero = false;
         for (_, p) in inj_g.named_parameters() {
@@ -426,7 +433,7 @@ mod tests {
             inj_g.forward(&ctx_to(DType::F32, false)).unwrap()
         };
         assert_eq!((sp_f16.dtype(), cd_f16.dtype()), (DType::F16, DType::F16));
-        assert_close(&sp_f16, &sp_c, 3e-2, 3e-2, "gpu f16 sp");
-        assert_close(&cd_f16, &cd_c, 3e-2, 3e-2, "gpu f16 cd");
+        check_close(&sp_f16, &sp_c, 3e-2, "gpu f16 sp");
+        check_close(&cd_f16, &cd_c, 3e-2, "gpu f16 cd");
     }
 }

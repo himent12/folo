@@ -100,7 +100,12 @@ pub(crate) mod test_util {
     }
 
     pub fn max_diff(a: &Tensor, b: &Tensor) -> f32 {
-        to_cpu_f32(a).iter().zip(to_cpu_f32(b)).map(|(x, y)| (x - y).abs()).fold(0.0f32, f32::max)
+        let (av, bv) = (to_cpu_f32(a), to_cpu_f32(b));
+        assert_eq!(av.len(), bv.len(), "max_diff len mismatch");
+        av.iter().zip(bv).fold(0.0f32, |acc, (&x, y)| {
+            let d = (x - y).abs();
+            if acc.is_nan() || !x.is_finite() || !y.is_finite() || d.is_nan() { f32::NAN } else { acc.max(d) }
+        })
     }
 
     pub fn assert_close(got: &Tensor, want: &Tensor, atol: f32, rtol: f32, label: &str) {

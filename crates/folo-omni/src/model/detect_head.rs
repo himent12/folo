@@ -304,11 +304,12 @@ impl OmniDetectHead {
                     feat.dims()
                 ))
             })?;
-            ensure_omni!(
-                expected_batch.is_none_or(|eb| eb == b),
-                "OmniDetectHead: level {i} batch {b} does not match level 0 batch {:?}",
-                expected_batch
-            );
+            if let Some(eb) = expected_batch {
+                ensure_omni!(
+                    eb == b,
+                    "OmniDetectHead: level {i} batch {b} does not match level 0 batch {eb}"
+                );
+            }
             expected_batch = Some(b);
             let s = self.strides[i];
             ensure_omni!(s != 0, "OmniDetectHead: level {i} has zero stride");

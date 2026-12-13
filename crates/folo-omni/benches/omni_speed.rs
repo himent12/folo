@@ -182,7 +182,7 @@ fn bench_rollout_engines(dtypes: &[(&str, DType)], dev: Device) {
             }
             let omni_rep0 = omni_eng.plan_replays();
             let omni_ms = measure_ms(dev, 0, iters, |i| {
-                let _ = omni_eng.step(&Action::Discrete(((i - warmup) % 9) as u32)).expect("omni step");
+                let _ = omni_eng.step(&Action::Discrete((i % 9) as u32)).expect("omni step");
             });
             let omni_rep = omni_eng.plan_replays() - omni_rep0;
 
@@ -194,7 +194,7 @@ fn bench_rollout_engines(dtypes: &[(&str, DType)], dev: Device) {
             }
             let world_rep0 = world_eng.plan_replays();
             let world_ms = measure_ms(dev, 0, iters, |i| {
-                let _ = world_eng.step(&Action::Discrete(((i - warmup) % 9) as u32)).expect("world step");
+                let _ = world_eng.step(&Action::Discrete((i % 9) as u32)).expect("world step");
             });
             let world_rep = world_eng.plan_replays() - world_rep0;
 

@@ -30,9 +30,8 @@ use crate::engine::helpers::check_wasm_gpu_readback;
 use crate::engine::{
     BatchedOmniRolloutEngine, BatchedOmniState, BatchedPriorMode, OmniModel, OmniRolloutState,
 };
-use crate::error::{Result, builder_setters, check_nonneg_f32, check_prob_f32};
+use crate::error::{OmniError, Result, builder_setters, check_nonneg_f32, check_prob_f32};
 use crate::rl::OmniActorCritic;
-use crate::rl::model::validate_action_space_compat;
 
 use self::sampling::{OmniWarmStart, plan_cem, plan_mppi};
 use self::scoring::{validate_actor_critic, validate_value_head};
@@ -650,7 +649,21 @@ pub(crate) fn plan_with_borrowed_engine<M: OmniModel>(
 }
 
 fn validate_action_space_matches_model(space: &ActionSpace, model_action: &WorldActionConfig) -> Result<()> {
-    validate_action_space_compat(model_action, space, "OmniPlanner")
+    match (space, model_action) {
+        (ActionSpace::Discrete { names }, WorldActionConfig::Discrete { num_actions })
+            if names.len() == *num_actions =>
+        {
+            Ok(())
+        }
+        (ActionSpace::Continuous { dim, .. }, WorldActionConfig::Continuous { dim: model_dim })
+            if *dim == *model_dim =>
+        {
+            Ok(())
+        }
+        _ => Err(OmniError::Invalid(format!(
+            "OmniPlanner: ActionSpace {space:?} does not match model WorldActionConfig {model_action:?}"
+        ))),
+    }
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]

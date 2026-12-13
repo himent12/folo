@@ -125,7 +125,7 @@ pub(super) fn check_tensor_spec(
     exp_dims: &[usize],
     device: Device,
     dtype: DType,
-    label: &str,
+    label: impl std::fmt::Display,
 ) -> Result<()> {
     ensure_omni!(
         t.dims() == exp_dims && t.device() == device && t.dtype() == dtype,

@@ -214,7 +214,7 @@ pub(crate) fn validate_prev_n3(
         (true, Some(p)) => {
             let [h, w] = latent_hw;
             let exp_dims = [expected_b, omni.config().scale.spec().neck[0], h / 8, w / 8];
-            check_tensor_spec(p, &exp_dims, device, dtype, &format!("{caller}: invalid prev_n3"))
+            check_tensor_spec(p, &exp_dims, device, dtype, format_args!("{caller}: invalid prev_n3"))
         }
     }
 }
@@ -639,7 +639,7 @@ pub(crate) fn validate_memory<M: OmniModel + ?Sized>(
             "{caller}: invalid memory_shape {exp:?} for batch_size {batch_size}, latent_hw {latent_hw:?}"
         ),
         (Some(exp), Some(mem)) => {
-            check_tensor_spec(mem, &exp, device, dtype, &format!("{caller}: invalid memory"))
+            check_tensor_spec(mem, &exp, device, dtype, format_args!("{caller}: invalid memory"))
         }
         (Some(exp), None) => bail_omni!("{caller}: missing recurrent memory tensor (expected {exp:?})"),
         (None, Some(mem)) => {
@@ -667,7 +667,7 @@ pub(crate) fn validate_future_pyramid(
         ("f4", &fp.f4, [batch_size, nc4, h / 16, w / 16]),
         ("f5", &fp.f5, [batch_size, nc5, h / 32, w / 32]),
     ] {
-        check_tensor_spec(t, &exp, device, dtype, &format!("{caller}: invalid last_future.{name}"))?;
+        check_tensor_spec(t, &exp, device, dtype, format_args!("{caller}: invalid last_future.{name}"))?;
     }
     Ok(())
 }

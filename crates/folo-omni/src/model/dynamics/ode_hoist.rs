@@ -385,14 +385,25 @@ mod tests {
 
     use crate::model::FoloOmniModel;
     use crate::model::dynamics::ObjGrounding;
-    use crate::test_util::{assert_close, gpu, perturb_zero_inits, tiny_disc_cfg};
+    use crate::test_util::{assert_close, gpu, tiny_disc_cfg};
 
     #[test]
     fn prepared_ode_hoist_validation_and_parity_cpu_gpu_f32_amp_f16() {
         let mut rng = Rng::seed(901);
         let cfg = tiny_disc_cfg(3).with_memory_channels(8);
         let model = FoloOmniModel::new(cfg, &mut rng).unwrap();
-        perturb_zero_inits(&model, 0.015, false, &mut rng);
+        {
+            let _ng = no_grad();
+            for (n, p) in model.named_parameters() {
+                if n.contains("spatial_proj.")
+                    || n.contains("cond_fc2.")
+                    || n.contains("out_conv.")
+                    || n.contains("film.proj.")
+                {
+                    p.copy_from(&Tensor::randn(p.dims(), 0.0, 0.015, &mut rng)).unwrap();
+                }
+            }
+        }
         model.eval();
 
         let (ctx1, act1) = (Tensor::zeros([1, 6, 32, 32]), Tensor::from_slice(&[0u32, 1], [1, 2]).unwrap());
