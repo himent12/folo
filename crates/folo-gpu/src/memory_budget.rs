@@ -236,7 +236,7 @@ pub struct HeadroomEstimate {
 
 impl fmt::Display for HeadroomEstimate {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let kind_label = match self.kind {
+        let kind = match self.kind {
             AllocationKind::Storage => "storage buffer",
             AllocationKind::Buffer => "buffer",
         };
@@ -244,38 +244,28 @@ impl fmt::Display for HeadroomEstimate {
             Some(a) if a != self.requested_bytes => format!(" (aligned {a} B / {})", fmt_bytes(a)),
             _ => String::new(),
         };
-        write!(
-            f,
-            "{kind_label} of {} bytes ({}){aligned} ",
-            self.requested_bytes,
-            fmt_bytes(self.requested_bytes)
-        )?;
+        let (r, sl, mb) = (self.requested_bytes, self.single_buffer_limit, self.max_buffer_size);
+        write!(f, "{kind} of {r} bytes ({}){aligned} ", fmt_bytes(r))?;
         match self.blocker {
-            Some(HeadroomBlocker::ExceedsStorageBindingLimit) => write!(
-                f,
-                "exceeds max_storage_buffer_binding_size ({} bytes / {})",
-                self.single_buffer_limit,
-                fmt_bytes(self.single_buffer_limit),
-            ),
-            Some(HeadroomBlocker::ExceedsMaxBufferSize) => write!(
-                f,
-                "exceeds max_buffer_size ({} bytes / {})",
-                self.max_buffer_size,
-                fmt_bytes(self.max_buffer_size),
-            ),
+            Some(HeadroomBlocker::ExceedsStorageBindingLimit) => {
+                write!(f, "exceeds max_storage_buffer_binding_size ({sl} bytes / {})", fmt_bytes(sl))
+            }
+            Some(HeadroomBlocker::ExceedsMaxBufferSize) => {
+                write!(f, "exceeds max_buffer_size ({mb} bytes / {})", fmt_bytes(mb))
+            }
             Some(HeadroomBlocker::ExceedsDeviceMemory) => {
-                let avail = self.available_vram_bytes.unwrap_or(0);
+                let a = self.available_vram_bytes.unwrap_or(0);
                 write!(
                     f,
-                    "exceeds estimated remaining VRAM ({avail} bytes / {}; reclaimable cache {})",
-                    fmt_bytes(avail),
-                    fmt_bytes(self.reclaimable_bytes),
+                    "exceeds estimated remaining VRAM ({a} bytes / {}; reclaimable cache {})",
+                    fmt_bytes(a),
+                    fmt_bytes(self.reclaimable_bytes)
                 )
             }
             None => {
-                write!(f, "fits (limit {})", fmt_bytes(self.single_buffer_limit))?;
-                if let Some(avail) = self.available_vram_bytes {
-                    write!(f, "; estimated free VRAM {}", fmt_bytes(avail))?;
+                write!(f, "fits (limit {})", fmt_bytes(sl))?;
+                if let Some(a) = self.available_vram_bytes {
+                    write!(f, "; estimated free VRAM {}", fmt_bytes(a))?;
                     if self.needs_reclaim {
                         write!(f, " (reclaim/evict from {} cache)", fmt_bytes(self.reclaimable_bytes))?;
                     }
@@ -472,17 +462,11 @@ pub(crate) fn aligned_within_limit(requested_bytes: u64, limit: u64) -> Option<u
 }
 
 fn fmt_bytes(bytes: u64) -> String {
-    const KIB: u64 = 1 << 10;
-    const MIB: u64 = 1 << 20;
-    const GIB: u64 = 1 << 30;
-    if bytes >= GIB {
-        format!("{:.2} GiB", bytes as f64 / GIB as f64)
-    } else if bytes >= MIB {
-        format!("{:.1} MiB", bytes as f64 / MIB as f64)
-    } else if bytes >= KIB {
-        format!("{:.1} KiB", bytes as f64 / KIB as f64)
-    } else {
-        format!("{bytes} B")
+    match bytes {
+        b if b >= 1 << 30 => format!("{:.2} GiB", b as f64 / (1u64 << 30) as f64),
+        b if b >= 1 << 20 => format!("{:.1} MiB", b as f64 / (1u64 << 20) as f64),
+        b if b >= 1 << 10 => format!("{:.1} KiB", b as f64 / (1u64 << 10) as f64),
+        b => format!("{b} B"),
     }
 }
 

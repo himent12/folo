@@ -30,8 +30,7 @@ fn dispatch_philox(
         return Ok(());
     }
     let blocks = len.div_ceil(4);
-    let spec = Spec::new().u32("MODE", mode).f16(dtype == DType::F16);
-    let k = ctx.kernel(&PHILOX_RNG, spec)?;
+    let k = ctx.kernel(&PHILOX_RNG, Spec::new().u32("MODE", mode).f16(dtype == DType::F16))?;
     let p = Params::new()
         .uz(len)?
         .uz(blocks)?
@@ -59,10 +58,7 @@ pub fn rand_uniform_philox(
     offset: u64,
     dtype: DType,
 ) -> Result<()> {
-    let core_dt = match dtype {
-        DType::F32 => folo_core::DType::F32,
-        DType::F16 => folo_core::DType::F16,
-    };
+    let core_dt = if dtype == DType::F16 { folo_core::DType::F16 } else { folo_core::DType::F32 };
     let clamp = folo_core::rng::philox::uniform_clamp_bounds(core_dt, lo, hi)
         .map_err(|e| crate::GpuError::Shape(e.to_string()))?;
     dispatch_philox(ctx, out, len, 0, (lo, hi), clamp, (key, offset), dtype)

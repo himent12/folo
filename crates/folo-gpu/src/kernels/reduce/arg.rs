@@ -7,7 +7,7 @@ use super::split_plan;
 use crate::DType;
 use crate::context::GpuContext;
 use crate::error::{Result, shape_err};
-use crate::kernels::{check_buf, prod, use_subgroups};
+use crate::kernels::{check_buf, emit_binds, prod, use_subgroups, wg256_entry};
 use crate::pipeline::{Access, KernelDef, Params, Source, Spec};
 
 pub(super) static ARG: KernelDef = KernelDef {
@@ -17,9 +17,8 @@ pub(super) static ARG: KernelDef = KernelDef {
 };
 
 fn gen_arg_rows(spec: &Spec) -> String {
-    let mode = spec.get_u32("MODE", 0);
+    let (mode, sg) = (spec.get_u32("MODE", 0), spec.is_subgroups());
     let vec4 = mode < 2 && spec.get_bool("VEC4");
-    let sg = spec.is_subgroups();
     let x_ty = match (mode, vec4) {
         (2, _) => "u32",
         (_, true) => "vec4<f32>",
@@ -28,9 +27,7 @@ fn gen_arg_rows(spec: &Spec) -> String {
     let loop_hdr = match mode {
         0 => "let r = pu(1u); let base = row * r; for (var i = lid; i < r; i += 256u)",
         1 => {
-            "let r = pu(1u); let splits = pu(2u); let chunk = pu(3u); \
-              let o = row / splits; let start = (row % splits) * chunk; let end = min(start + chunk, r); \
-              let base = o * r; for (var i = start + lid; i < end; i += 256u)"
+            "let r = pu(1u); let splits = pu(2u); let chunk = pu(3u); let start = (row % splits) * chunk; let end = min(start + chunk, r); let base = (row / splits) * r; for (var i = start + lid; i < end; i += 256u)"
         }
         _ => "let splits = pu(1u); let base = row * splits; for (var i = lid; i < splits; i += 256u)",
     };
@@ -39,57 +36,35 @@ fn gen_arg_rows(spec: &Spec) -> String {
             "let o = 2u * (base + i); let v = bitcast<f32>(X[o]); let idx = X[o + 1u]; if (arg_better(v, idx, bv, bi)) { bv = v; bi = idx; }"
         }
         (_, true) => {
-            "let v = X[base + i]; let b = i * 4u;\n\
-                      if (arg_better(v.x, b, bv, bi)) { bv = v.x; bi = b; }\n\
-                      if (arg_better(v.y, b + 1u, bv, bi)) { bv = v.y; bi = b + 1u; }\n\
-                      if (arg_better(v.z, b + 2u, bv, bi)) { bv = v.z; bi = b + 2u; }\n\
-                      if (arg_better(v.w, b + 3u, bv, bi)) { bv = v.w; bi = b + 3u; }"
+            "let v = X[base + i]; let b = i * 4u; \
+            if (arg_better(v.x, b, bv, bi)) { bv = v.x; bi = b; } if (arg_better(v.y, b + 1u, bv, bi)) { bv = v.y; bi = b + 1u; } \
+            if (arg_better(v.z, b + 2u, bv, bi)) { bv = v.z; bi = b + 2u; } if (arg_better(v.w, b + 3u, bv, bi)) { bv = v.w; bi = b + 3u; }"
         }
         _ => "let v = X[base + i]; if (arg_better(v, i, bv, bi)) { bv = v; bi = i; }",
     };
-    let (sh_n, sig_extra, finish) = if sg {
+    let (sh_n, finish) = if sg {
         (
             8u32,
-            ",\n        @builtin(subgroup_id) sgid: u32, @builtin(subgroup_invocation_id) lane: u32",
-            "  for (var off = 16u; off > 0u; off >>= 1u) {\n\
-             \x20   let ov = subgroupShuffleDown(bv, off); let oi = subgroupShuffleDown(bi, off);\n\
-             \x20   if (lane < off && arg_better(ov, oi, bv, bi)) { bv = ov; bi = oi; }\n\
-             \x20 }\n\
-             \x20 let sg = min(sgid, 7u);\n\
-             \x20 if (lane == 0u) { sh_v[sg] = bv; sh_i[sg] = bi; }\n\
-             \x20 workgroupBarrier();\n\
-             \x20 if (lid == 0u && valid) {\n\
-             \x20   var fv = sh_v[0]; var fi = sh_i[0];\n\
-             \x20   for (var s = 1u; s < 8u; s += 1u) { if (arg_better(sh_v[s], sh_i[s], fv, fi)) { fv = sh_v[s]; fi = sh_i[s]; } }\n\
-             \x20   arg_write(row, fv, fi);\n\
-             \x20 }\n",
+            "  for (var off = 16u; off > 0u; off >>= 1u) { let ov = subgroupShuffleDown(bv, off); let oi = subgroupShuffleDown(bi, off); if (lane < off && arg_better(ov, oi, bv, bi)) { bv = ov; bi = oi; } }\n\
+             \x20 if (lane == 0u) { sh_v[min(sgid, 7u)] = bv; sh_i[min(sgid, 7u)] = bi; } workgroupBarrier();\n\
+             \x20 if (lid == 0u && valid) { var fv = sh_v[0]; var fi = sh_i[0]; for (var s = 1u; s < 8u; s += 1u) { if (arg_better(sh_v[s], sh_i[s], fv, fi)) { fv = sh_v[s]; fi = sh_i[s]; } } arg_write(row, fv, fi); }\n",
         )
     } else {
         (
             256u32,
-            "",
             "  sh_v[lid] = bv; sh_i[lid] = bi; workgroupBarrier();\n\
-             \x20 for (var s = 128u; s > 0u; s >>= 1u) {\n\
-             \x20   if (lid < s && arg_better(sh_v[lid + s], sh_i[lid + s], sh_v[lid], sh_i[lid])) {\n\
-             \x20     sh_v[lid] = sh_v[lid + s]; sh_i[lid] = sh_i[lid + s];\n\
-             \x20   }\n\
-             \x20   workgroupBarrier();\n\
-             \x20 }\n\
+             \x20 for (var s = 128u; s > 0u; s >>= 1u) { if (lid < s && arg_better(sh_v[lid + s], sh_i[lid + s], sh_v[lid], sh_i[lid])) { sh_v[lid] = sh_v[lid + s]; sh_i[lid] = sh_i[lid + s]; } workgroupBarrier(); }\n\
              \x20 if (lid == 0u && valid) { arg_write(row, sh_v[0], sh_i[0]); }\n",
         )
     };
     format!(
-        "@group(0) @binding(1) var<storage, read> X: array<{x_ty}>;\n\
-         @group(0) @binding(2) var<storage, read_write> Y: array<u32>;\n\
-         {}var<workgroup> sh_v: array<f32, {sh_n}>;\nvar<workgroup> sh_i: array<u32, {sh_n}>;\n\
-         @compute @workgroup_size(256)\n\
-         fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>,\n\
-         \x20       @builtin(local_invocation_index) lid: u32{sig_extra}) {{\n\
-         \x20 let row = wid.y * nwg.x + wid.x; let valid = row < pu(0u);\n\
-         \x20 var bv = 0.0; var bi = ARG_EMPTY;\n\
-         \x20 if (valid) {{ {loop_hdr} {{ {step} }} }}\n\
-         {finish}}}\n",
-        include_str!("../../shaders/arg_reduce_rows.wgsl")
+        "{}{}var<workgroup> sh_v: array<f32, {sh_n}>; var<workgroup> sh_i: array<u32, {sh_n}>;\n\
+         fn arg_rows_run(wid: vec3<u32>, nwg: vec3<u32>, lid: u32, sgid: u32, lane: u32) {{\n\
+         \x20 let row = wid.y * nwg.x + wid.x; let valid = row < pu(0u); var bv = 0.0; var bi = ARG_EMPTY;\n\
+         \x20 if (valid) {{ {loop_hdr} {{ {step} }} }}\n{finish}}}{}",
+        emit_binds(&[("X", x_ty)], &[("Y", "u32")]),
+        include_str!("../../shaders/arg_reduce_rows.wgsl"),
+        wg256_entry("arg_rows_run", sg),
     )
 }
 
@@ -123,32 +98,28 @@ pub fn arg_reduce(
         && r < u32::MAX as usize
         && (r >= 256 || (!r.is_multiple_of(4) && r >= 128) || (outer < 256 && r >= 64));
     if use_rows {
-        let sg = use_subgroups(ctx);
-        let vec4 = r.is_multiple_of(4);
-        let q = if vec4 { 4 } else { 1 };
-        let (splits, chunk) = split_plan(outer, r, 1);
+        let (sg, vec4) = (use_subgroups(ctx), r.is_multiple_of(4));
+        let (q, (splits, chunk)) = (if vec4 { 4 } else { 1 }, split_plan(outer, r, 1));
+        let run_rows = |mode, v4, bufs: &[&wgpu::Buffer], p: &Params, rows: usize| -> Result<()> {
+            let k = ctx.kernel(
+                &ARG_ROWS,
+                Spec::new().bool("MAX", max).u32("MODE", mode).bool("VEC4", v4).subgroups(sg),
+            )?;
+            ctx.dispatch(&k, bufs, p, ctx.grid_1d(rows as u64 * 256, 256)?)
+        };
         if splits > 1 {
             let outer_s = prod(&[outer, splits])?;
             let part = ctx.alloc(DType::F32.bytes(prod(&[outer_s, 2])?))?;
-            let k1 = ctx.kernel(
-                &ARG_ROWS,
-                Spec::new().bool("MAX", max).u32("MODE", 1).bool("VEC4", vec4).subgroups(sg),
+            run_rows(
+                1,
+                vec4,
+                &[x, part.raw()],
+                &Params::new().uz(outer_s)?.uz(r / q)?.uz(splits)?.uz(chunk / q)?,
+                outer_s,
             )?;
-            let p1 = Params::new().uz(outer_s)?.uz(r / q)?.uz(splits)?.uz(chunk / q)?;
-            ctx.dispatch(&k1, &[x, part.raw()], &p1, ctx.grid_1d(outer_s as u64 * 256, 256)?)?;
-            let k2 = ctx.kernel(
-                &ARG_ROWS,
-                Spec::new().bool("MAX", max).u32("MODE", 2).bool("VEC4", false).subgroups(sg),
-            )?;
-            let p2 = Params::new().uz(outer)?.uz(splits)?;
-            return ctx.dispatch(&k2, &[part.raw(), y], &p2, ctx.grid_1d(outer as u64 * 256, 256)?);
+            return run_rows(2, false, &[part.raw(), y], &Params::new().uz(outer)?.uz(splits)?, outer);
         }
-        let k = ctx.kernel(
-            &ARG_ROWS,
-            Spec::new().bool("MAX", max).u32("MODE", 0).bool("VEC4", vec4).subgroups(sg),
-        )?;
-        let p = Params::new().uz(outer)?.uz(r / q)?;
-        return ctx.dispatch(&k, &[x, y], &p, ctx.grid_1d(outer as u64 * 256, 256)?);
+        return run_rows(0, vec4, &[x, y], &Params::new().uz(outer)?.uz(r / q)?, outer);
     }
     let k = ctx.kernel(&ARG, Spec::new().bool("MAX", max))?;
     let p = Params::new().uz(n)?.uz(r)?.uz(inner)?;

@@ -58,6 +58,10 @@ pub(crate) fn cat_source(parts: u32, name: &str, ty: &str, vec: bool) -> String 
     s
 }
 
+fn u32_param(v: usize) -> Result<u32> {
+    u32::try_from(v).map_err(|_| GpuError::Limit(format!("{v} does not fit a u32 parameter")))
+}
+
 /// Checks `parts` against `d` and returns `(part_table, vec4_eligible)`.
 pub(crate) fn part_table(d: &GemmDesc, parts: &[CatPart<'_>]) -> Result<([u32; 12], bool)> {
     if !(2..=MAX_CAT_PARTS).contains(&parts.len()) {
@@ -72,16 +76,12 @@ pub(crate) fn part_table(d: &GemmDesc, parts: &[CatPart<'_>]) -> Result<([u32; 1
     if d.ldb < d.n {
         return Err(shape_err(format!("gemm_cat: ldb {} < N {}", d.ldb, d.n)));
     }
-    let u =
-        |v: usize| u32::try_from(v).map_err(|_| GpuError::Limit(format!("{v} does not fit a u32 parameter")));
     let (mut table, mut end, mut vec) = ([0u32; 12], 0, d.ldb.is_multiple_of(4) && d.n.is_multiple_of(4));
     for (i, p) in parts.iter().enumerate() {
         let at = BatchStrides { offset: p.offset, outer: p.outer, inner: 0 };
         check_buf(p.buf, extent(&at, d.batch, p.rows, d.n, d.ldb)?, d.dtype, "gemm_cat B part")?;
         end += p.rows;
-        table[i] = u(end)?;
-        table[4 + i] = u(p.offset)?;
-        table[8 + i] = u(p.outer)?;
+        (table[i], table[4 + i], table[8 + i]) = (u32_param(end)?, u32_param(p.offset)?, u32_param(p.outer)?);
         vec &= p.offset.is_multiple_of(4) && p.outer.is_multiple_of(4);
     }
     Ok((table, vec))
@@ -101,10 +101,7 @@ pub(crate) fn conv_part_table(
     if parts.iter().map(|p| p.channels).sum::<usize>() != d.c_in || parts.iter().any(|p| p.channels == 0) {
         return Err(shape_err(format!("conv2d_cat: parts must be non-empty and sum to C_in={}", d.c_in)));
     }
-    let hw = super::prod(&[d.h, d.w])?;
-    let u =
-        |v: usize| u32::try_from(v).map_err(|_| GpuError::Limit(format!("{v} does not fit a u32 parameter")));
-    let (mut table, mut end) = ([0u32; 12], 0usize);
+    let (hw, mut table, mut end) = (super::prod(&[d.h, d.w])?, [0u32; 12], 0usize);
     for (i, p) in parts.iter().enumerate() {
         let image = super::prod(&[p.channels, hw])?;
         if d.n > 1 && p.at.n_stride < image {
@@ -122,9 +119,8 @@ pub(crate) fn conv_part_table(
         };
         check_buf(p.buf, last, d.dtype, "conv2d_cat part")?;
         end += p.channels;
-        table[i] = u(end)?;
-        table[4 + i] = u(p.at.offset)?;
-        table[8 + i] = u(p.at.n_stride)?;
+        (table[i], table[4 + i], table[8 + i]) =
+            (u32_param(end)?, u32_param(p.at.offset)?, u32_param(p.at.n_stride)?);
     }
     Ok(table)
 }

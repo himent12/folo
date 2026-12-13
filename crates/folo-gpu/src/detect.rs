@@ -219,9 +219,8 @@ fn check(
             rhs: cls_raw.device(),
         });
     }
-    let ((b, ch, a), (b2, nc, a2)) = match (box_raw.dims3(), cls_raw.dims3()) {
-        (Ok(x), Ok(y)) => (x, y),
-        _ => return Err(err("box_raw and cls_raw must be rank 3")),
+    let (Ok((b, ch, a)), Ok((b2, nc, a2))) = (box_raw.dims3(), cls_raw.dims3()) else {
+        return Err(err("box_raw and cls_raw must be rank 3"));
     };
     if ch != 4 * reg_max || b2 != b || a2 != a || nc == 0 || a == 0 {
         return Err(err(format!(
@@ -257,9 +256,6 @@ fn check(
     }
     check_f32("tal.nwd_weight", tal.nwd_weight, (0.0..=1.0).contains(&tal.nwd_weight), "in [0, 1]")?;
     Ok(DetectDesc {
-        b,
-        a,
-        nc,
         g: gts.iter().map(|g| g.boxes.len()).max().unwrap_or(0),
         k: tal.topk,
         k2: tal.topk2.filter(|&k2| k2 < tal.topk).unwrap_or(0),
@@ -270,19 +266,7 @@ fn check(
         min_box_size: tal.min_box_size,
         eps_free: tal.eps_free,
         tal_nwd_weight: tal.nwd_weight,
-        mal_gamma: 0.0,
-        cls_loss_kind: 0,
-        cls_param0: 1.0,
-        cls_param1: 1.0,
-        box_nwd_weight: 0.0,
-        box_loss_kind: 0,
-        rpiou_beta: 0.5,
-        rpiou_kappa: 2.0,
-        rpiou_delta: 0.5,
-        dfl_ot_weight: 0.0,
-        dfl_crps_weight: 0.0,
-        box_gain: 0.0,
-        dfl_gain: 0.0,
+        ..DetectDesc::base(b, a, nc)
     })
 }
 
@@ -580,18 +564,20 @@ mod tests {
     }
 
     fn small_fixture(dev: Device, reg_max: usize) -> SmallFixture {
-        let mut pts = Vec::new();
-        for y in 0..4 {
-            for x in 0..4 {
-                pts.push([x as f32 + 0.5, y as f32 + 0.5]);
-            }
-        }
-        let strides = vec![8.0; pts.len()];
+        let pts: Vec<_> =
+            (0..4).flat_map(|y| (0..4).map(move |x| [x as f32 + 0.5, y as f32 + 0.5])).collect();
         let mut rng = folo_core::rng::Rng::seed(1234);
         let bx =
             Tensor::rand_uniform([1, 4 * reg_max, pts.len()], -1.0, 1.5, &mut rng).to_device(dev).unwrap();
         let cx = Tensor::rand_uniform([1, 3, pts.len()], -2.0, 1.0, &mut rng).to_device(dev).unwrap();
-        SmallFixture { bx, cx, pts, strides, gt_boxes: vec![[4.0, 4.0, 28.0, 28.0]], gt_labels: vec![1u32] }
+        SmallFixture {
+            bx,
+            cx,
+            strides: vec![8.0; pts.len()],
+            pts,
+            gt_boxes: vec![[4.0, 4.0, 28.0, 28.0]],
+            gt_labels: vec![1],
+        }
     }
 
     impl SmallFixture {
@@ -609,35 +595,27 @@ mod tests {
     #[test]
     fn detect_backward_f16_grad_device_mismatch_and_mal_gamma_cap() {
         let dev = dev!();
-        let reg_max = 8;
-        let f = small_fixture(dev, reg_max);
-        let (anchors, gts) = (f.anchors(), f.gts());
-        let mut cfg = default_settings(reg_max);
-
+        let f = small_fixture(dev, 8);
+        let (anchors, gts, mut cfg) = (f.anchors(), f.gts(), default_settings(8));
         cfg.mal_gamma = 5.1;
         assert!(detection_loss(&f.bx, &f.cx, &anchors, &gts, &cfg).is_err());
         cfg.mal_gamma = 5.0;
         assert!(detection_loss(&f.bx, &f.cx, &anchors, &gts, &cfg).is_ok());
         cfg.mal_gamma = 0.0;
-
         let (b_leaf, c_leaf) = f.leaves();
         let loss = detection_loss(&b_leaf, &c_leaf, &anchors, &gts, &cfg).unwrap();
         assert!(matches!(
             loss.total.backward_with(&Tensor::scalar(2.0f32)),
             Err(Error::DeviceMismatch { .. })
         ));
-
         if folo_core::backend::computes_f16(dev) {
-            let (b32, c32) = f.leaves();
+            let ((b32, c32), (b16, c16)) = (f.leaves(), f.leaves());
             let g32 = Tensor::scalar(2.5f32).to_device(dev).unwrap();
             let gr32 =
                 detection_loss(&b32, &c32, &anchors, &gts, &cfg).unwrap().total.backward_with(&g32).unwrap();
-
-            let (b16, c16) = f.leaves();
             let g16 = g32.to_dtype(DType::F16).unwrap();
             let gr16 =
                 detection_loss(&b16, &c16, &anchors, &gts, &cfg).unwrap().total.backward_with(&g16).unwrap();
-
             assert_close_t(gr16.get(&b16).unwrap(), gr32.get(&b32).unwrap(), 1e-5, 1e-5, "detect f16 g dbox");
             assert_close_t(gr16.get(&c16).unwrap(), gr32.get(&c32).unwrap(), 1e-5, 1e-5, "detect f16 g dcls");
         }
@@ -645,20 +623,17 @@ mod tests {
 
     #[test]
     fn detect_non_finite_grad_propagates_in_det_box() {
-        let dev = dev!();
-        let reg_max = 8;
-        let f = small_fixture(dev, reg_max);
+        let (dev, base) = (dev!(), default_settings(8));
+        let f = small_fixture(dev, 8);
         let (anchors, gts) = (f.anchors(), f.gts());
-        let base = default_settings(reg_max);
         let cases = [
             ("rpiou", LossSettings { box_loss: BoxLossKind::Rpiou, gains: [7.5, 0.5, 0.0], ..base }),
             ("saeiou", LossSettings { box_loss: BoxLossKind::Saeiou, gains: [7.5, 0.5, 0.0], ..base }),
             ("ot_dfl", LossSettings { dfl_ot_weight: 0.5, gains: [0.0, 0.5, 1.5], ..base }),
             ("crps_dfl", LossSettings { dfl_crps_weight: 0.5, gains: [0.0, 0.5, 1.5], ..base }),
         ];
-
         for (label, cfg) in &cases {
-            for &bad_g in &[f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            for bad_g in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
                 let (b_leaf, c_leaf) = f.leaves();
                 let loss = detection_loss(&b_leaf, &c_leaf, &anchors, &gts, cfg).unwrap();
                 assert!(loss.stats.to_vec::<f32>().unwrap()[4] > 0.0, "{label}: expected positive anchors");
@@ -666,31 +641,25 @@ mod tests {
                 let dbox =
                     loss.total.backward_with(&g_bad).unwrap().get(&b_leaf).unwrap().to_vec::<f32>().unwrap();
                 assert!(
-                    dbox.iter().any(|v| !v.is_finite()),
-                    "{label} g={bad_g}: expected non-finite box gradients, got all finite (max={})",
-                    dbox.iter().fold(0.0f32, |m, v| m.max(v.abs()))
+                    dbox.iter().any(|v| !v.is_finite())
+                        && (!bad_g.is_nan() || dbox.iter().any(|v| v.is_nan())),
+                    "{label} g={bad_g}"
                 );
-                if bad_g.is_nan() {
-                    assert!(dbox.iter().any(|v| v.is_nan()), "{label} g=NaN: expected NaN gradients");
-                }
             }
         }
     }
 
     #[test]
     fn detect_saeiou_sharp_dfl_jacobian_and_focal_specializations() {
-        let dev = dev!();
-        let reg_max = 8;
-        let (pts, strides) = (vec![[2.5f32, 2.5]], vec![8.0f32]);
-        let anchors = AnchorTable { points: &pts, strides: &strides };
-        let (gt_boxes, gt_labels) = (vec![[2.0f32, 2.0, 38.0, 38.0]], vec![0u32]);
-        let gts = [ImageGt { boxes: &gt_boxes, labels: &gt_labels }];
-
+        let (dev, reg_max) = (dev!(), 8);
+        let (pts, strides, gt_boxes, gt_labels) =
+            ([[2.5f32, 2.5]], [8.0f32], [[2.0f32, 2.0, 38.0, 38.0]], [0u32]);
+        let (anchors, gts) = (
+            AnchorTable { points: &pts, strides: &strides },
+            [ImageGt { boxes: &gt_boxes, labels: &gt_labels }],
+        );
         let mut bx_data = vec![-100.0f32; 4 * reg_max];
-        for side in 0..4 {
-            bx_data[side * reg_max + 2] = 30.0;
-            bx_data[side * reg_max + 3] = 0.0;
-        }
+        (0..4).for_each(|s| (bx_data[s * reg_max + 2], bx_data[s * reg_max + 3]) = (30.0, 0.0));
         let bx =
             Tensor::from_vec(bx_data, [1, 4 * reg_max, 1]).unwrap().to_device(dev).unwrap().requires_grad_();
         let cx =
@@ -702,29 +671,25 @@ mod tests {
             tal: TalSettings { topk: 1, ..base.tal },
             ..base
         };
-        let dbox = detection_loss(&bx, &cx, &anchors, &gts, &cfg)
-            .unwrap()
-            .total
-            .backward()
-            .unwrap()
-            .get(&bx)
-            .unwrap()
-            .to_vec::<f32>()
-            .unwrap();
+        let g = detection_loss(&bx, &cx, &anchors, &gts, &cfg).unwrap().total.backward().unwrap();
+        let dbox = g.get(&bx).unwrap().to_vec::<f32>().unwrap();
         for side in 0..4 {
             let (g2, g3) = (dbox[side * reg_max + 2], dbox[side * reg_max + 3]);
-            assert!(g2.is_finite() && g2.abs() > 1e-16, "side {side}: sharp S-AEIoU g2 cancelled to {g2}");
-            assert!(g3.is_finite() && g3.abs() > 1e-16, "side {side}: sharp S-AEIoU g3 cancelled to {g3}");
             assert!(
-                ((g2 + g3) / g3.abs()).abs() < 1e-4,
-                "side {side}: softmax conservation broken: g2={g2:e}, g3={g3:e}"
+                g2.is_finite() && g2.abs() > 1e-16 && g3.is_finite() && g3.abs() > 1e-16,
+                "side {side}: {g2:e}, {g3:e}"
             );
+            assert!(((g2 + g3) / g3.abs()).abs() < 1e-4, "side {side}: g2={g2:e}, g3={g3:e}");
         }
 
         let f2 = small_fixture(dev, reg_max);
-        let bx2 = Tensor::zeros_with([1, 4 * reg_max, f2.pts.len()], DType::F32, dev).unwrap();
-        let anc2 = AnchorTable { points: &f2.pts, strides: &f2.strides };
-        let gts2 = [ImageGt { boxes: &f2.gt_boxes, labels: &f2.gt_labels }];
+        let (bx2, anc2, gts2, a2, base_cls) = (
+            Tensor::zeros_with([1, 4 * reg_max, f2.pts.len()], DType::F32, dev).unwrap(),
+            f2.anchors(),
+            f2.gts(),
+            f2.pts.len(),
+            f2.cx.to_vec::<f32>().unwrap(),
+        );
         let cls_cfg = |cls_loss, mal_gamma, vfl_gamma, qfl_beta| LossSettings {
             cls_loss,
             mal_gamma,
@@ -733,32 +698,29 @@ mod tests {
             gains: [0.0, 1.0, 0.0],
             ..base
         };
-        let focal_cases = [
+        for (label, cfg) in [
             ("mal_g1", cls_cfg(ClsLossKind::Bce, 1.0, base.vfl_gamma, base.qfl_beta)),
             ("mal_g2", cls_cfg(ClsLossKind::Bce, 2.0, base.vfl_gamma, base.qfl_beta)),
             ("vfl_g1", cls_cfg(ClsLossKind::Vfl, 0.0, 1.0, base.qfl_beta)),
             ("vfl_g2", cls_cfg(ClsLossKind::Vfl, 0.0, 2.0, base.qfl_beta)),
             ("qfl_b1", cls_cfg(ClsLossKind::Qfl, 0.0, base.vfl_gamma, 1.0)),
             ("qfl_b2", cls_cfg(ClsLossKind::Qfl, 0.0, base.vfl_gamma, 2.0)),
-        ];
-        let a2 = f2.pts.len();
-        let base_cls = f2.cx.to_vec::<f32>().unwrap();
-        for (label, cfg) in focal_cases {
+        ] {
             let c_leaf = f2.cx.detach().requires_grad_();
             let (loss, asg) = detection_loss_with_assignment(&bx2, &c_leaf, &anc2, &gts2, &cfg).unwrap();
-            let stats = loss.stats.to_vec::<f32>().unwrap();
-            let dense = asg.dense.to_vec::<u32>().unwrap();
+            let (stats, dense) = (loss.stats.to_vec::<f32>().unwrap(), asg.dense.to_vec::<u32>().unwrap());
             let dcls = loss.total.backward().unwrap().get(&c_leaf).unwrap().to_vec::<f32>().unwrap();
-            let scale = stats[9] as f64;
-            let mut sum_ref = 0.0f64;
+            let (scale, mut sum_ref) = (stats[9] as f64, 0.0f64);
             for c in 0..3 {
                 for a in 0..a2 {
-                    let idx = c * a2 + a;
-                    let x = base_cls[idx] as f64;
+                    let (idx, x) = (c * a2 + a, base_cls[c * a2 + a] as f64);
                     let t =
                         if dense[a] == (c + 1) as u32 { f32::from_bits(dense[a2 + a]) as f64 } else { 0.0 };
-                    let (p, q) = (1.0 / (1.0 + (-x).exp()), 1.0 / (1.0 + x.exp()));
-                    let sp = x.max(0.0) + (-x.abs()).exp().ln_1p();
+                    let (p, q, sp) = (
+                        1.0 / (1.0 + (-x).exp()),
+                        1.0 / (1.0 + x.exp()),
+                        x.max(0.0) + (-x.abs()).exp().ln_1p(),
+                    );
                     let (elem, gx) = if t == 0.0 {
                         let (al, g) = match cfg.cls_loss {
                             ClsLossKind::Bce => (1.0, cfg.mal_gamma as f64),
@@ -774,8 +736,10 @@ mod tests {
                             ClsLossKind::Qfl => {
                                 let (b, diff) = (cfg.qfl_beta as f64, p - t);
                                 let d = diff.abs();
-                                let db = b * d.powf(b - 1.0) * diff.signum();
-                                (d.powf(b) * bce, d.powf(b) * diff + db * p * q * bce)
+                                (
+                                    d.powf(b) * bce,
+                                    d.powf(b) * diff + b * d.powf(b - 1.0) * diff.signum() * p * q * bce,
+                                )
                             }
                         }
                     };
@@ -783,7 +747,7 @@ mod tests {
                     let want_g = (scale * gx) as f32;
                     assert!(
                         (dcls[idx] - want_g).abs() <= 1e-5 + 1e-4 * want_g.abs(),
-                        "{label}[{idx}]: got {} vs f64 {want_g}",
+                        "{label}[{idx}]: {} vs {want_g}",
                         dcls[idx]
                     );
                 }
@@ -791,7 +755,7 @@ mod tests {
             let want_loss = (sum_ref / stats[7] as f64) as f32;
             assert!(
                 (stats[2] - want_loss).abs() <= 1e-5 + 1e-4 * want_loss.abs(),
-                "{label} cls loss: got {} vs f64 {want_loss}",
+                "{label}: {} vs {want_loss}",
                 stats[2]
             );
         }
