@@ -402,7 +402,10 @@ events) and FOLO Desktop share. `codes::CODES` lists every error code with its H
 ### folo-server
 axum + tokio, implementing [API.md](API.md): datasets, models, training runs with live SSE metrics, inference, cloud
 compute, agent labeling, vision benchmarks, and world models (`/api/world/*`: episode datasets, training runs with SSE,
-checkpoints, evaluation, and interactive rollout sessions). Handlers sit on a `Store` trait: `MockStore` for `--mock`, `RealStore`
+checkpoints, evaluation, interactive rollout sessions and bounded Omni policy experiments). The real
+store's `world/rl/` worker fits a pixel world, freezes it for actor-critic training and tests the
+policy in held-out simulations. Studio and Desktop request snapshots through the same API.
+Handlers sit on a `Store` trait: `MockStore` for `--mock`, `RealStore`
 for the engine, and folo-mcp's HTTP-backed store. The real store trains with folo-vision's `Trainer` on one background
 worker thread (a FIFO queue, one run at a time), fans the trainer's events out to SSE subscribers through a per-run
 broadcast channel and persists each run under `<data dir>/runs/<id>/`. `folo serve` runs it and serves the built

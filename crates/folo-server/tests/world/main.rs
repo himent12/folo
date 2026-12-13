@@ -362,8 +362,12 @@ async fn lab_requires_its_own_capability_and_refuses_unbounded_inputs() {
     let (_dir, _store, c) = real_world("world-rl-api");
     assert!(supported(c.get("/api/system").await));
     for extra in [
-        json!({"seed": -1}), json!({"seed": 4294967296_u64}), json!({"environment":"drive"}),
-        json!({"dataset":"/tmp"}), json!({"command":"train"}), json!({"iterations":1.5})
+        json!({"seed": -1}),
+        json!({"seed": 4294967296_u64}),
+        json!({"environment":"drive"}),
+        json!({"dataset":"/tmp"}),
+        json!({"command":"train"}),
+        json!({"iterations":1.5}),
     ] {
         c.err_post(route, merge(valid.clone(), extra), 400, "invalid_body").await;
     }
@@ -371,6 +375,34 @@ async fn lab_requires_its_own_capability_and_refuses_unbounded_inputs() {
     c.err_post(route, merge(valid, json!({"iterations":33})), 400, "invalid_config").await;
     c.err_get(&format!("{route}/missing"), 404, "world_rl_not_found").await;
     c.err_del(&format!("{route}/missing"), 404, "world_rl_not_found").await;
+}
+
+#[tokio::test]
+async fn lab_cancellation_is_pollable_and_idempotent() {
+    let (_dir, _store, c) = real_world("world-rl-cancel");
+    let route = "/api/world/rl/experiments";
+    let created: WorldRlExperiment = c
+        .created(route, json!({"environment":"breakout", "seed":u32::MAX, "iterations":32}))
+        .await;
+    assert_eq!(created.phase, WorldRlPhase::Collecting);
+    assert_eq!(created.config.seed, u32::MAX);
+    let uri = format!("{route}/{}", created.id);
+    let cancel = || common::empty_req("DELETE", &uri);
+    let request: WorldRlExperiment = c.ok(cancel()).await;
+    assert_eq!(request.id, created.id);
+    assert!(request.phase == WorldRlPhase::Cancelling || request.phase.is_terminal());
+    let final_state = wait_async("stop RL Lab", Duration::from_secs(10), || async {
+        let cur: WorldRlExperiment = c.get(&uri).await;
+        cur.phase.is_terminal().then_some(cur)
+    })
+    .await;
+    // A terminal experiment is immutable, including one that won the race with DELETE.
+    if request.phase == WorldRlPhase::Cancelling {
+        assert_eq!(final_state.phase, WorldRlPhase::Cancelled);
+    }
+    assert!(matches!(final_state.phase, WorldRlPhase::Cancelled | WorldRlPhase::Completed));
+    assert_eq!(final_state.report.is_some(), final_state.phase == WorldRlPhase::Completed);
+    assert_eq!(c.ok::<WorldRlExperiment>(cancel()).await, final_state);
 }
 
 #[tokio::test]
