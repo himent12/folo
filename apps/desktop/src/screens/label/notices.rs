@@ -77,7 +77,9 @@ impl FoloApp {
                 err.clone(),
             ));
         }
-        if let Some(err) = &self.label.review_error {
+        if let Some(err) = &self.label.review_error
+            && !(changed_elsewhere && err.code == "label_classes_changed")
+        {
             notices.push(simple_notice(
                 t.warning_muted,
                 "icons/triangle-alert.svg",
@@ -90,6 +92,8 @@ impl FoloApp {
         let locked_or_busy = lock.or(busy.then_some("Saving…"));
         let busy_off = busy.then_some("Saving…");
         if changed_elsewhere {
+            let missing = self.label_draft_has_missing_class(jid);
+            let locked_or_busy = locked_or_busy.or(missing.then_some("A class in this draft was removed"));
             let (j_ov, i_ov) = (jid.to_string(), active.id.clone());
             let (j_ld, i_ld) = (jid.to_string(), active.id.clone());
             let overwrite_btn = ui
@@ -118,7 +122,13 @@ impl FoloApp {
                 200.,
                 "icons/info.svg",
                 false,
-                "Boxes changed on the server while you edited. Choose whether to overwrite with your draft or load the latest server boxes.",
+                if missing {
+                    "A class in this draft was removed. Load the latest server boxes to continue."
+                } else if self.label.review_error.as_ref().is_some_and(|e| e.code == "label_classes_changed") {
+                    "Classes changed on the server. Check each box before overwriting, or load the latest server boxes."
+                } else {
+                    "Boxes changed on the server while you edited. Choose whether to overwrite with your draft or load the latest server boxes."
+                },
                 vec![load_btn, overwrite_btn],
             ));
         }

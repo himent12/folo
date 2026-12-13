@@ -72,7 +72,10 @@ images you may not share with them.
 
 Open **Labeling** and choose a job. Between agent runs, use **Edit job** to change its name,
 classes or instructions. Once boxes exist, rename classes in place or add classes at the end.
-Each box keeps the same class index. Save box edits before changing the job.
+Each box keeps the same class index. Save box edits before changing the job. Adding classes at
+the end preserves Undo and Redo. Changing an existing class or removing a class clears that
+history. If someone else changes classes while you draw, review your draft before overwriting
+their changes. If a box uses a removed class, reload the server boxes to continue.
 
 You can filter the images by review status and class. Use the numbered colour
 buttons to choose a drawing class or reclassify the selected box. Short windows and jobs with more than

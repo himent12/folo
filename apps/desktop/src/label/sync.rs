@@ -158,6 +158,11 @@ impl FoloApp {
                                 }
                             }
                         }
+                        if let Some(id) = route_label(&this.route)
+                            && let Some(next) = list.iter().find(|j| j.id == id)
+                        {
+                            this.prepare_label_class_update(next);
+                        }
                         this.label.jobs = Load::Ready(list);
                         this.reconcile_label_class_filter();
                     }
@@ -422,12 +427,35 @@ impl FoloApp {
         if from_event {
             *self.label.job_event_seq.entry(job.id.clone()).or_insert(0) += 1;
         }
+        self.prepare_label_class_update(&job);
         if let Some(list) = self.label.jobs.ready_mut() {
             if !from_event {
                 self.label.jobs_seq += 1;
             }
             upsert_by_id(list, job, |j| j.id.as_str(), true);
             self.reconcile_label_class_filter();
+        }
+    }
+
+    // A clean image can still have undo or redo snapshots with class indices that
+    // no longer exist or have a new meaning. Appends preserve all previous indices.
+    fn prepare_label_class_update(&mut self, next: &LabelJob) {
+        if self.label.editor.job_id.as_ref() != Some(&next.id)
+            || self.label_job_by_id(&next.id).is_none_or(|old| next.classes.starts_with(&old.classes))
+        {
+            return;
+        }
+        let editor = &mut self.label.editor;
+        editor.clear_drag();
+        editor.undo.clear();
+        editor.redo.clear();
+        editor.draw_class = editor.clamped_draw_class(next.classes.len());
+        if editor.is_dirty() {
+            editor.changed_elsewhere = true;
+            self.label.review_error = Some(ApiError::new(
+                "label_classes_changed",
+                "Classes changed on the server. Check the class of each box before saving.",
+            ));
         }
     }
 
