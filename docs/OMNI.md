@@ -369,6 +369,13 @@ encoders:
   (`offline_critic_weight`), optional behavior-cloning anchor (`bc_weight`), fast SOTA LRs (`critic_lr = 2e-3`,
   `actor_lr = 5e-4`, `critic_ema_tau = 0.05`), and Dyna-style online rollouts via `collect_env_episodes` (Actor or
   Policy-Guided `OmniPlanner` across all three feature layouts).
+- **CPU actor initialization.** For a short experiment on a small replay buffer, use
+  `OmniRlTrainer::new_with_calibrated_actor` in place of `new`. It measures each feature over
+  the training frames and folds centering and scaling into the new actor’s first linear layer.
+  The scale is the population standard deviation with a floor of `max(0.001, abs(mean) / 32)`.
+  This limits rounding error for nearly constant features. Calibration never reads evaluation
+  frames, action labels or rewards. The actor still accepts ordinary features during optimization
+  and deployment. This option requires a CPU F32 model and leaves critic initialization unchanged.
 - **Real replay.** The trainer encodes each recorded frame once when adding an episode. It reuses the
   same features for motion and optional object scoring. A transition at `t` uses the action at `t`
   and scores the frame at `t + 1`. For logged actions the Q critics use one-step Expected SARSA,

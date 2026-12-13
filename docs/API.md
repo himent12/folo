@@ -1478,6 +1478,13 @@ to detection wire types). Servers implementing these endpoints advertise `world_
 Servers with the additional `world_rl` feature run small CPU experiments on synthetic RGB observations.
 Check the capability separately from `world_models`. The demo server returns `501 not_implemented`.
 
+The server collects four training episodes of up to 32 actions, including expert, exploratory and
+random play. Breakout episodes can reach the first paddle return or miss. It fits a small pixel
+model for ten optimizer steps, freezes it, and calibrates a fresh actor on the training features.
+It then trains the policy and discrete action-value critics in that learned world. The measured
+returns come from three separate simulator starts of up to 32 actions each. The evaluation
+policies see only image observations. No model, policy or episode is written to disk.
+
 | Request | Response |
 | --- | --- |
 | `POST /api/world/rl/experiments` with `{"environment":"arena","seed":42,"iterations":8}` | `201 WorldRlExperiment`. Keep the returned `id` to poll or cancel. |

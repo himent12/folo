@@ -26,8 +26,6 @@ use crate::world::encode_png;
 const TRAIN_EPISODES: u32 = 4;
 // A Breakout serve must travel to the bricks and back before paddle control matters.
 const TRAIN_STEPS: u32 = EVAL_STEPS;
-const WORLD_UPDATES: u64 = 10;
-const EVAL_EPISODES: u32 = 3;
 const EVAL_STEPS: u32 = 32;
 const SIZE: usize = 32;
 
@@ -46,7 +44,7 @@ fn collect(job: &Job, config: WorldRlConfig) -> Trial<InMemoryWorldDataset> {
         // Include a tracked paddle and uncontrolled play as well as mixed exploration.
         let mut policy = ScriptedPolicy::new(match i {
             0 => PolicyKind::Expert,
-            1 => PolicyKind::Random { sticky_prob: 0. },
+            3 => PolicyKind::Random { sticky_prob: 0. },
             _ => PolicyKind::default(),
         });
         let seed = mix_seed(&[config.seed as u64, 1, i as u64]);
@@ -88,7 +86,12 @@ fn collect(job: &Job, config: WorldRlConfig) -> Trial<InMemoryWorldDataset> {
     })
 }
 
-fn fit_world(job: &Job, config: WorldRlConfig, data: Arc<InMemoryWorldDataset>) -> Trial<FoloOmniModel> {
+fn fit_world(
+    job: &Job,
+    config: WorldRlConfig,
+    data: Arc<InMemoryWorldDataset>,
+    world_updates: u64,
+) -> Trial<FoloOmniModel> {
     job.update(|s| {
         s.phase = Phase::WorldTraining;
         s.progress = 0.05;
@@ -117,7 +120,7 @@ fn fit_world(job: &Job, config: WorldRlConfig, data: Arc<InMemoryWorldDataset>) 
     let stop = AtomicBool::new(false);
     let result = trainer
         .run_steps(
-            WORLD_UPDATES,
+            world_updates,
             Some(&stop),
             Some(&mut |_, _, applied, loss| {
                 if !applied
@@ -125,7 +128,7 @@ fn fit_world(job: &Job, config: WorldRlConfig, data: Arc<InMemoryWorldDataset>) 
                     || job
                         .update(|s| {
                             s.world_losses.push(loss.total);
-                            s.progress = 0.05 + 0.30 * s.world_losses.len() as f32 / WORLD_UPDATES as f32;
+                            s.progress = 0.05 + 0.30 * s.world_losses.len() as f32 / world_updates as f32;
                         })
                         .is_err()
                 {
@@ -134,7 +137,7 @@ fn fit_world(job: &Job, config: WorldRlConfig, data: Arc<InMemoryWorldDataset>) 
             }),
         )
         .map_err(|_| "Omni world training failed.")?;
-    if stop.load(Ordering::Acquire) || result.steps_completed != WORLD_UPDATES {
+    if stop.load(Ordering::Acquire) || result.steps_completed != world_updates {
         return Err("World training stopped before all optimizer steps were applied.");
     }
     Ok(trainer.into_model())
@@ -154,6 +157,7 @@ fn evaluate(
     config: WorldRlConfig,
     trainer: &Trainer,
     controller: Controller,
+    eval_episodes: u32,
     replay: &mut Vec<WorldRlFrame>,
 ) -> Trial<f32> {
     let game = config.environment.as_str();
@@ -162,7 +166,7 @@ fn evaluate(
     let _guard = no_grad();
     let actor = trainer.actor_critic();
     let mut sum = 0.;
-    for i in 0..EVAL_EPISODES {
+    for i in 0..eval_episodes {
         let mut previous = None;
         let mut random = ScriptedPolicy::new(PolicyKind::Random { sticky_prob: 0. });
         // Separate from the collection stream. All controllers observe exactly the same starts.
@@ -171,7 +175,7 @@ fn evaluate(
         let mut rng = Rng::derive(&[seed, 5]);
         for step in 0..EVAL_STEPS {
             job.update(|s| {
-                let frac = (i * EVAL_STEPS + step) as f32 / (EVAL_EPISODES * EVAL_STEPS) as f32;
+                let frac = (i * EVAL_STEPS + step) as f32 / (eval_episodes * EVAL_STEPS) as f32;
                 s.progress = match controller {
                     Controller::Random => 0.35 + frac * 0.01,
                     Controller::Baseline => 0.36 + frac * 0.09,
@@ -232,28 +236,43 @@ fn evaluate(
     if !sum.is_finite() {
         return Err("Evaluation returned a non-finite reward.");
     }
-    Ok(sum / EVAL_EPISODES as f32)
+    Ok(sum / eval_episodes as f32)
 }
 
 pub(super) fn run(job: &Job, config: WorldRlConfig) -> Trial<WorldRlReport> {
+    run_trial(job, config, 10, 3)
+}
+
+// Tests can shorten the fit and hold-out set without changing the training
+// data, the full paddle-return window or the action selection code.
+pub(super) fn run_trial(
+    job: &Job,
+    config: WorldRlConfig,
+    world_updates: u64,
+    eval_episodes: u32,
+) -> Trial<WorldRlReport> {
     let data = Arc::new(collect(job, config)?);
-    let world = fit_world(job, config, data.clone())?;
+    let world = fit_world(job, config, data.clone(), world_updates)?;
     job.update(|s| s.phase = Phase::Baseline)?;
     let ac = OmniActorCriticConfig::sota_for_model(world.config()).with_hidden_dim(64);
     let train = OmniRlTrainConfig {
         iterations: config.iterations as usize,
-        batch_size: 4,
+        // Small actor updates keep state-dependent logits distinguishable in a
+        // short run. The discrete critic still learns at the normal SOTA rate.
+        actor_lr: 1e-4,
+        ppo_epochs: 1,
+        batch_size: 8,
         imagination_horizon: 2,
         sample: SampleConfig::new(OdeSolver::Euler, 1),
         seed: mix_seed(&[config.seed as u64, 6]),
         ..OmniRlTrainConfig::sota()
     };
-    let mut trainer = OmniRlTrainer::new(world, ac, train, data.as_ref())
+    let mut trainer = OmniRlTrainer::new_with_calibrated_actor(world, ac, train, data.as_ref())
         .map_err(|_| "Could not initialize the actor and critic.")?;
     let mut replay = Vec::new();
     trainer.actor_critic_mut().actor.eval();
-    let random_return = evaluate(job, config, &trainer, Controller::Random, &mut replay)?;
-    let baseline_return = evaluate(job, config, &trainer, Controller::Baseline, &mut replay)?;
+    let random_return = evaluate(job, config, &trainer, Controller::Random, eval_episodes, &mut replay)?;
+    let baseline_return = evaluate(job, config, &trainer, Controller::Baseline, eval_episodes, &mut replay)?;
     job.update(|s| {
         s.phase = Phase::ActorTraining;
         s.progress = 0.45;
@@ -285,16 +304,29 @@ pub(super) fn run(job: &Job, config: WorldRlConfig) -> Trial<WorldRlReport> {
     }
     job.update(|s| s.phase = Phase::Evaluating)?;
     trainer.actor_critic_mut().actor.eval();
-    let trained_return = evaluate(job, config, &trainer, Controller::Trained, &mut replay)?;
+    let trained_return = evaluate(job, config, &trainer, Controller::Trained, eval_episodes, &mut replay)?;
     Ok(WorldRlReport {
-        world_steps: WORLD_UPDATES as u32,
+        world_steps: world_updates as u32,
         actor_steps: actor_steps as u32,
         critic_steps: critic_steps as u32,
-        episodes: EVAL_EPISODES,
+        episodes: eval_episodes,
         max_steps: EVAL_STEPS,
         random_return,
         baseline_return,
         trained_return,
         replay,
     })
+}
+
+#[cfg(test)]
+#[test]
+fn breakout_collection_reaches_the_paddle_and_records_misses() {
+    use folo_api::WorldRlEnvironment;
+    let config = WorldRlConfig { environment: WorldRlEnvironment::Breakout, seed: 42, iterations: 1 };
+    let lab = super::Lab::default();
+    let job = lab.submit(config, |job| Ok(job.clone())).unwrap();
+    let data = collect(&job, config).unwrap();
+    let episodes = &data.episodes;
+    assert!(episodes.iter().any(|e| e.transitions.actions_discrete.len() == TRAIN_STEPS as usize));
+    assert!(episodes.iter().any(|e| e.transitions.rewards.as_ref().unwrap().iter().any(|&r| r < 0.)));
 }

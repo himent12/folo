@@ -114,7 +114,7 @@ fn seeded_trial_trains_and_records_post_action_frames() {
     let lab = Lab::default();
     let cfg = config();
     let job = lab.reserve(cfg).unwrap();
-    let report = experiment::run(&job, cfg).unwrap();
+    let report = experiment::run_trial(&job, cfg, 1, 1).unwrap();
     assert!(report.world_steps > 0 && report.actor_steps > 0 && report.critic_steps > 0);
     assert!(!report.replay.is_empty() && report.replay.len() <= report.max_steps as usize);
     assert!(report.replay.last().unwrap().done);
@@ -132,4 +132,23 @@ fn seeded_trial_trains_and_records_post_action_frames() {
     assert_eq!(snapshot.curve[0].iteration, 1);
     assert_eq!(snapshot.world_losses.len(), snapshot.report.as_ref().unwrap().world_steps as usize);
     assert!(serde_json::to_vec(snapshot).unwrap().len() < 256 * 1024);
+}
+
+#[test]
+fn seeded_breakout_reproduces_the_training_trace_and_the_full_first_episode() {
+    let trial = || {
+        let lab = Lab::default();
+        let cfg = WorldRlConfig { environment: Environment::Breakout, seed: 42, iterations: 1 };
+        let job = lab.reserve(cfg).unwrap();
+        let report = experiment::run_trial(&job, cfg, 1, 1).unwrap();
+        assert_eq!(report.world_steps, 1);
+        assert!(report.actor_steps > 0 && report.critic_steps > 0);
+        assert!(report.replay.len() > 12);
+        assert!(report.replay.last().unwrap().done);
+        let total: f32 = report.replay.iter().map(|f| f.reward).sum();
+        assert_eq!(total, report.trained_return);
+        let state = job.lock();
+        serde_json::to_vec(&(&state.data.world_losses, &state.data.curve, &report)).unwrap()
+    };
+    assert_eq!(trial(), trial());
 }
