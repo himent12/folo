@@ -196,8 +196,18 @@ pub trait Styled: Sized {
         "the opacity of this element and its children" opacity(opacity: f32) => opacity = opacity;
         "the number of grid columns" grid_cols(cols: u16) => grid_cols = cols;
         "the number of grid rows" grid_rows(rows: u16) => grid_rows = rows;
-        "the border color" border_color(border_color: impl Into<Hsla>) => border_color = border_color.into();
-        "the background fill" bg(fill: impl Into<Fill>) => background = fill.into();
+    }
+
+    /// Sets the border color.
+    fn border_color<C: Into<Hsla>>(mut self, border_color: C) -> Self {
+        self.style().border_color = Some(border_color.into());
+        self
+    }
+
+    /// Sets the background fill.
+    fn bg<F: Into<Fill>>(mut self, fill: F) -> Self {
+        self.style().background = Some(fill.into());
+        self
     }
 
     style_field_setters! { text

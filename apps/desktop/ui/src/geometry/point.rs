@@ -52,6 +52,22 @@ impl<T: Mul<Rhs, Output = T> + Clone + Debug + Default + PartialEq, Rhs: Clone +
 }
 
 impl<T: PartialOrd + Clone + Debug + Default + PartialEq> Point<T> {
+    /// Returns a new point with the maximum values of each dimension from `self` and `other`.
+    pub fn max(&self, other: &Self) -> Self {
+        Point {
+            x: if self.x > other.x { self.x.clone() } else { other.x.clone() },
+            y: if self.y > other.y { self.y.clone() } else { other.y.clone() },
+        }
+    }
+
+    /// Returns a new point with the minimum values of each dimension from `self` and `other`.
+    pub fn min(&self, other: &Self) -> Self {
+        Point {
+            x: if self.x <= other.x { self.x.clone() } else { other.x.clone() },
+            y: if self.y <= other.y { self.y.clone() } else { other.y.clone() },
+        }
+    }
+
     /// Clamps the point to a specified range.
     pub fn clamp(&self, min: &Self, max: &Self) -> Self {
         self.max(min).min(max)

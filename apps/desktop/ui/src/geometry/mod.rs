@@ -109,22 +109,6 @@ mod macros {
                     self.map(|v| v.scale(factor))
                 }
             }
-            impl<T: PartialOrd + Clone + std::fmt::Debug + Default + PartialEq> $ty<T> {
-                /// Returns a new value with the component-wise maximum of `self` and `other`.
-                pub fn max(&self, other: &Self) -> Self {
-                    Self {
-                        $a: if self.$a >= other.$a { self.$a.clone() } else { other.$a.clone() },
-                        $b: if self.$b >= other.$b { self.$b.clone() } else { other.$b.clone() },
-                    }
-                }
-                /// Returns a new value with the component-wise minimum of `self` and `other`.
-                pub fn min(&self, other: &Self) -> Self {
-                    Self {
-                        $a: if self.$a <= other.$a { self.$a.clone() } else { other.$a.clone() },
-                        $b: if self.$b <= other.$b { self.$b.clone() } else { other.$b.clone() },
-                    }
-                }
-            }
             impl<T: Clone + std::fmt::Debug + Default + PartialEq> Along for $ty<T> {
                 type Unit = T;
                 fn along(&self, axis: Axis) -> T {

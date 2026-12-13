@@ -22,6 +22,24 @@ pub const fn size<T: Clone + Debug + Default + PartialEq>(width: T, height: T) -
 
 impl_vec2_ops!(Size { width, height });
 
+impl<T: PartialOrd + Clone + Debug + Default + PartialEq> Size<T> {
+    /// Returns a new `Size` with the maximum width and height from `self` and `other`.
+    pub fn max(&self, other: &Self) -> Self {
+        Size {
+            width: if self.width >= other.width { self.width.clone() } else { other.width.clone() },
+            height: if self.height >= other.height { self.height.clone() } else { other.height.clone() },
+        }
+    }
+
+    /// Returns a new `Size` with the minimum width and height from `self` and `other`.
+    pub fn min(&self, other: &Self) -> Self {
+        Size {
+            width: if self.width >= other.width { other.width.clone() } else { self.width.clone() },
+            height: if self.height >= other.height { other.height.clone() } else { self.height.clone() },
+        }
+    }
+}
+
 impl<T: Clone + Debug + Default + PartialEq + Half> Size<T> {
     /// Compute the center point of the size.
     pub fn center(&self) -> Point<T> {

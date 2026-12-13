@@ -169,7 +169,11 @@ impl<T: Add<T, Output = T> + Sub<Output = T> + Clone + Debug + Default + Partial
     /// Dilates the bounds by a specified amount in all directions.
     #[must_use]
     pub fn dilate(&self, amount: T) -> Bounds<T> {
-        self.extend(Edges::all(amount))
+        let double_amount = amount.clone() + amount.clone();
+        Bounds {
+            origin: self.origin.clone() - point(amount.clone(), amount),
+            size: self.size.clone() + size(double_amount.clone(), double_amount),
+        }
     }
 
     /// Extends the bounds different amounts in each direction.
@@ -305,6 +309,9 @@ impl Bounds<Pixels> {
 impl Bounds<DevicePixels> {
     /// Convert the bounds from physical pixels to logical pixels.
     pub fn to_pixels(self, scale_factor: f32) -> Bounds<Pixels> {
-        self.map(|v| px(v.0 as f32 / scale_factor))
+        Bounds {
+            origin: self.origin.map(|v| px(v.0 as f32 / scale_factor)),
+            size: self.size.to_pixels(scale_factor),
+        }
     }
 }

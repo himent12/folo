@@ -16,7 +16,7 @@ pub trait FluentBuilder {
     where
         Self: Sized,
     {
-        if condition { then(self) } else { self }
+        self.map(|this| if condition { then(this) } else { this })
     }
 
     /// Applies `then` when `condition` holds, else `else_fn`.
@@ -29,7 +29,7 @@ pub trait FluentBuilder {
     where
         Self: Sized,
     {
-        if condition { then(self) } else { else_fn(self) }
+        self.map(|this| if condition { then(this) } else { else_fn(this) })
     }
 
     /// Applies `then` with the value when `option` is `Some`.
@@ -37,7 +37,7 @@ pub trait FluentBuilder {
     where
         Self: Sized,
     {
-        if let Some(value) = option { then(self, value) } else { self }
+        self.map(|this| if let Some(value) = option { then(this, value) } else { this })
     }
 
     /// Applies `then` when `option` is `None`.
@@ -45,6 +45,6 @@ pub trait FluentBuilder {
     where
         Self: Sized,
     {
-        if option.is_some() { self } else { then(self) }
+        self.map(|this| if option.is_some() { this } else { then(this) })
     }
 }
