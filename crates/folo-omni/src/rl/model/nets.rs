@@ -129,33 +129,41 @@ pub struct OmniPolicyHead {
     head: PolicyOutHead,
 }
 
+fn build_mlp_layers(cfg: &OmniActorCriticConfig, rng: &mut Rng) -> Result<Vec<MlpLayer>> {
+    let mut layers = Vec::with_capacity(cfg.num_layers);
+    let mut in_dim = cfg.feature_dim;
+    for _ in 0..cfg.num_layers {
+        layers.push(MlpLayer::new(in_dim, cfg.hidden_dim, rng)?);
+        in_dim = cfg.hidden_dim;
+    }
+    Ok(layers)
+}
+
+fn small_out_linear(out_dim: usize, in_dim: usize, rng: &mut Rng) -> Result<Linear> {
+    let w = Tensor::randn([out_dim, in_dim], 0.0, ACTOR_OUT_INIT_STD, rng).requires_grad_();
+    let b = Tensor::zeros([out_dim]).requires_grad_();
+    Ok(Linear::from_tensors(w, Some(b))?)
+}
+
+fn zero_out_linear(out_dim: usize, in_dim: usize) -> Result<Linear> {
+    let w = Tensor::zeros([out_dim, in_dim]).requires_grad_();
+    let b = Tensor::zeros([out_dim]).requires_grad_();
+    Ok(Linear::from_tensors(w, Some(b))?)
+}
+
 impl OmniPolicyHead {
     /// Construct a fresh [`OmniPolicyHead`] with small-gain output projection initialization.
     pub fn new(cfg: &OmniActorCriticConfig, rng: &mut Rng) -> Result<Self> {
         cfg.validate()?;
-        let mut layers = Vec::with_capacity(cfg.num_layers);
-        let mut in_dim = cfg.feature_dim;
-        for _ in 0..cfg.num_layers {
-            layers.push(MlpLayer::new(in_dim, cfg.hidden_dim, rng)?);
-            in_dim = cfg.hidden_dim;
-        }
+        let layers = build_mlp_layers(cfg, rng)?;
         let head = match cfg.action {
             WorldActionConfig::Discrete { num_actions } => {
-                let w = Tensor::randn([num_actions, cfg.hidden_dim], 0.0, ACTOR_OUT_INIT_STD, rng)
-                    .requires_grad_();
-                let b = Tensor::zeros([num_actions]).requires_grad_();
-                PolicyOutHead::Discrete { out: Linear::from_tensors(w, Some(b))? }
+                PolicyOutHead::Discrete { out: small_out_linear(num_actions, cfg.hidden_dim, rng)? }
             }
-            WorldActionConfig::Continuous { dim } => {
-                let mw = Tensor::randn([dim, cfg.hidden_dim], 0.0, ACTOR_OUT_INIT_STD, rng).requires_grad_();
-                let mb = Tensor::zeros([dim]).requires_grad_();
-                let sw = Tensor::randn([dim, cfg.hidden_dim], 0.0, ACTOR_OUT_INIT_STD, rng).requires_grad_();
-                let sb = Tensor::zeros([dim]).requires_grad_();
-                PolicyOutHead::Continuous {
-                    mean_out: Linear::from_tensors(mw, Some(mb))?,
-                    log_std_out: Linear::from_tensors(sw, Some(sb))?,
-                }
-            }
+            WorldActionConfig::Continuous { dim } => PolicyOutHead::Continuous {
+                mean_out: small_out_linear(dim, cfg.hidden_dim, rng)?,
+                log_std_out: small_out_linear(dim, cfg.hidden_dim, rng)?,
+            },
         };
         Ok(Self {
             action: cfg.action.clone(),
@@ -239,16 +247,8 @@ pub struct OmniCriticNet {
 
 impl OmniCriticNet {
     fn new(cfg: &OmniActorCriticConfig, rng: &mut Rng) -> Result<Self> {
-        let mut layers = Vec::with_capacity(cfg.num_layers);
-        let mut in_dim = cfg.feature_dim;
-        for _ in 0..cfg.num_layers {
-            layers.push(MlpLayer::new(in_dim, cfg.hidden_dim, rng)?);
-            in_dim = cfg.hidden_dim;
-        }
-        // DreamerV3 zero-init output projection so initial V_k(s) == 0.0 identically.
-        let out_w = Tensor::zeros([cfg.twohot.num_bins, cfg.hidden_dim]).requires_grad_();
-        let out_b = Tensor::zeros([cfg.twohot.num_bins]).requires_grad_();
-        let out = Linear::from_tensors(out_w, Some(out_b))?;
+        let layers = build_mlp_layers(cfg, rng)?;
+        let out = zero_out_linear(cfg.twohot.num_bins, cfg.hidden_dim)?;
         Ok(Self { simnorm_groups: cfg.simnorm_groups, layers, out })
     }
 
@@ -349,17 +349,8 @@ impl OmniQCriticNet {
         let WorldActionConfig::Discrete { num_actions } = cfg.action else {
             return Err(OmniError::Invalid("OmniQCriticNet: requires WorldActionConfig::Discrete".into()));
         };
-        let mut layers = Vec::with_capacity(cfg.num_layers);
-        let mut in_dim = cfg.feature_dim;
-        for _ in 0..cfg.num_layers {
-            layers.push(MlpLayer::new(in_dim, cfg.hidden_dim, rng)?);
-            in_dim = cfg.hidden_dim;
-        }
-        let out_dim = num_actions * cfg.twohot.num_bins;
-        // DreamerV3 zero-init output projection so initial Q_k(s, a) == 0.0 for all (s, a).
-        let out_w = Tensor::zeros([out_dim, cfg.hidden_dim]).requires_grad_();
-        let out_b = Tensor::zeros([out_dim]).requires_grad_();
-        let out = Linear::from_tensors(out_w, Some(out_b))?;
+        let layers = build_mlp_layers(cfg, rng)?;
+        let out = zero_out_linear(num_actions * cfg.twohot.num_bins, cfg.hidden_dim)?;
         Ok(Self {
             num_actions,
             num_bins: cfg.twohot.num_bins,

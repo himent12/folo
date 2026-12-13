@@ -8,7 +8,7 @@ use folo_api::{OmniModelSummary, OmniScale as ApiOmniScale};
 use folo_world::{WorldActionConfig, WorldModelConfig, WorldScale};
 use serde::{Deserialize, Serialize};
 
-use crate::error::{OmniError, Result};
+use crate::error::{OmniError, Result, check_mul_usize, check_prob_f32, check_range_usize};
 
 /// Maximum recurrent spatial memory width (`memory_channels`), matching `folo-world`.
 const MAX_MEMORY_CHANNELS: usize = 512;
@@ -209,46 +209,15 @@ impl FromStr for OmniScale {
     }
 }
 
-const fn default_context_len() -> usize {
-    4
-}
-
-const fn default_true() -> bool {
-    true
-}
-
-const fn default_reg_max() -> usize {
-    16
-}
-
-const fn default_latent_channels() -> usize {
-    3
-}
-
-const fn default_latent_downsample() -> usize {
-    1
-}
-
-const fn default_max_context_noise() -> f32 {
-    0.15
-}
-
-const fn default_max_grid_hw() -> usize {
-    64
-}
-
 fn is_default_latent_channels(v: &usize) -> bool {
     *v == 3
 }
-
 fn is_default_latent_downsample(v: &usize) -> bool {
     *v == 1
 }
-
 fn is_false(v: &bool) -> bool {
     !*v
 }
-
 fn is_zero_usize(v: &usize) -> bool {
     *v == 0
 }
@@ -268,51 +237,43 @@ pub struct OmniModelConfig {
     /// Number of object detection classes (`>= 1`).
     pub num_classes: usize,
     /// Optional human-readable class names (either empty or length `== num_classes`).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub class_names: Vec<String>,
     /// Number of past context frames `L >= 1` concatenated along channels.
-    #[serde(default = "default_context_len")]
     pub context_len: usize,
     /// Action conditioning interface (discrete or continuous).
     pub action: WorldActionConfig,
     /// Recurrent spatial bottleneck memory channels (`0` disables `SpatialMemoryCell`).
-    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    #[serde(skip_serializing_if = "is_zero_usize")]
     pub memory_channels: usize,
     /// Enable the auxiliary symlog reward and 2-class terminal (`done`) head.
-    #[serde(default = "default_true")]
     pub predict_reward_done: bool,
     /// DFL bins per box side (`>= 2`, default `16`).
-    #[serde(default = "default_reg_max")]
     pub reg_max: usize,
     /// Enable the separate geometric IoU localization-quality head branch (`Conv1x1: c_box -> 1`).
-    #[serde(default = "default_true")]
     pub iou_head: bool,
     /// Enable the NMS-free one-to-one (`PeakSuppress`) classification head branch.
-    #[serde(default, skip_serializing_if = "is_false")]
+    #[serde(skip_serializing_if = "is_false")]
     pub o2o_head: bool,
     /// Enable Vision → World `ObjectPriorInjector` conditioning into the dynamics core.
-    #[serde(default = "default_true")]
     pub object_prior: bool,
     /// Enable World → Vision `PredictiveFusionGate` blending world priors into neck features.
-    #[serde(default = "default_true")]
     pub predictive_fusion: bool,
     /// Channels per frame in the model's operating space (`3` for RGB pixel mode, `C_z` in latent mode).
-    #[serde(default = "default_latent_channels", skip_serializing_if = "is_default_latent_channels")]
+    #[serde(skip_serializing_if = "is_default_latent_channels")]
     pub latent_channels: usize,
     /// Whether the model operates in a [`folo_world::SpatialCodec`] latent space (`true`) or pixel space (`false`).
-    #[serde(default, skip_serializing_if = "is_false")]
+    #[serde(skip_serializing_if = "is_false")]
     pub latent_space: bool,
     /// Spatial downsampling factor of the paired [`folo_world::SpatialCodec`] (`1` in pixel mode; e.g. `4` or `8` in latent mode).
-    #[serde(default = "default_latent_downsample", skip_serializing_if = "is_default_latent_downsample")]
+    #[serde(skip_serializing_if = "is_default_latent_downsample")]
     pub latent_downsample: usize,
     /// Maximum context noise level `tau_max` in `[0.0, 1.0]` used during training.
-    #[serde(default = "default_max_context_noise")]
     pub max_context_noise: f32,
     /// Enable activation checkpointing across residual and attention blocks during training.
-    #[serde(default, skip_serializing_if = "is_false")]
+    #[serde(skip_serializing_if = "is_false")]
     pub grad_checkpoint: bool,
     /// Maximum spatial bottleneck grid size (`max(H_op/8, W_op/8)`) precomputed in [`folo_nn::RoPE2d`].
-    #[serde(default = "default_max_grid_hw")]
     pub max_grid_hw: usize,
 }
 
@@ -323,21 +284,21 @@ impl Default for OmniModelConfig {
             image_size: [64, 64],
             num_classes: 1,
             class_names: Vec::new(),
-            context_len: default_context_len(),
+            context_len: 4,
             action: WorldActionConfig::Discrete { num_actions: 9 },
             memory_channels: 0,
             predict_reward_done: true,
-            reg_max: default_reg_max(),
+            reg_max: 16,
             iou_head: true,
             o2o_head: false,
             object_prior: true,
             predictive_fusion: true,
-            latent_channels: default_latent_channels(),
+            latent_channels: 3,
             latent_space: false,
-            latent_downsample: default_latent_downsample(),
-            max_context_noise: default_max_context_noise(),
+            latent_downsample: 1,
+            max_context_noise: 0.15,
             grad_checkpoint: false,
-            max_grid_hw: default_max_grid_hw(),
+            max_grid_hw: 64,
         }
     }
 }
@@ -358,7 +319,7 @@ impl OmniModelConfig {
             num_classes,
             context_len,
             action,
-            max_grid_hw: min_grid.max(default_max_grid_hw()),
+            max_grid_hw: min_grid.max(64),
             ..Self::default()
         }
     }
@@ -499,124 +460,80 @@ impl OmniModelConfig {
 
     /// Validate every architectural and numeric invariant.
     pub fn validate(&self) -> Result<()> {
-        if self.num_classes == 0 || self.num_classes > MAX_NUM_CLASSES {
-            return Err(OmniError::Invalid(format!(
-                "OmniModelConfig: num_classes must be in 1..={MAX_NUM_CLASSES}, got {}",
-                self.num_classes
-            )));
-        }
+        const C: &str = "OmniModelConfig";
+        check_range_usize(C, "num_classes", self.num_classes, 1, MAX_NUM_CLASSES)?;
         if !self.class_names.is_empty() && self.class_names.len() != self.num_classes {
             return Err(OmniError::Invalid(format!(
-                "OmniModelConfig: class_names length ({}) must be empty or match num_classes ({})",
+                "{C}: class_names length ({}) must be empty or match num_classes ({})",
                 self.class_names.len(),
                 self.num_classes
             )));
         }
-        if self.context_len == 0 || self.context_len > MAX_CONTEXT_LEN {
-            return Err(OmniError::Invalid(format!(
-                "OmniModelConfig: context_len must be in 1..={MAX_CONTEXT_LEN}, got {}",
-                self.context_len
-            )));
-        }
-        if self.reg_max < 2 || self.reg_max > MAX_REG_MAX {
-            return Err(OmniError::Invalid(format!(
-                "OmniModelConfig: reg_max must be in 2..={MAX_REG_MAX}, got {}",
-                self.reg_max
-            )));
-        }
-        if self.latent_channels == 0 || self.latent_channels > MAX_LATENT_CHANNELS {
-            return Err(OmniError::Invalid(format!(
-                "OmniModelConfig: latent_channels must be in 1..={MAX_LATENT_CHANNELS}, got {}",
-                self.latent_channels
-            )));
-        }
-        if 4usize.checked_mul(self.reg_max).is_none() {
-            return Err(OmniError::Invalid("OmniModelConfig: 4 * reg_max overflows usize".into()));
-        }
-        if self.context_len.checked_mul(self.latent_channels).is_none()
-            || self.context_len.checked_add(1).and_then(|n| n.checked_mul(self.latent_channels)).is_none()
-        {
-            return Err(OmniError::Invalid("OmniModelConfig: dynamics_in_channels overflows usize".into()));
-        }
+        check_range_usize(C, "context_len", self.context_len, 1, MAX_CONTEXT_LEN)?;
+        check_range_usize(C, "reg_max", self.reg_max, 2, MAX_REG_MAX)?;
+        check_range_usize(C, "latent_channels", self.latent_channels, 1, MAX_LATENT_CHANNELS)?;
+        check_mul_usize(C, "4 * reg_max", 4, self.reg_max)?;
+        let ctx_plus_1 = self
+            .context_len
+            .checked_add(1)
+            .ok_or_else(|| OmniError::Invalid(format!("{C}: dynamics_in_channels overflows usize")))?;
+        check_mul_usize(C, "dynamics_in_channels", ctx_plus_1, self.latent_channels)?;
 
         let [w, h] = self.image_size;
         if u32::try_from(w).is_err() || u32::try_from(h).is_err() {
-            return Err(OmniError::Invalid(format!(
-                "OmniModelConfig: image_size [{w}, {h}] exceeds u32::MAX"
-            )));
+            return Err(OmniError::Invalid(format!("{C}: image_size [{w}, {h}] exceeds u32::MAX")));
         }
         if self.latent_space {
-            if self.latent_downsample == 0 || u32::try_from(self.latent_downsample).is_err() {
+            if self.latent_downsample == 0
+                || 32usize.checked_mul(self.latent_downsample).and_then(|v| u32::try_from(v).ok()).is_none()
+            {
                 return Err(OmniError::Invalid(format!(
-                    "OmniModelConfig: latent_downsample must be in 1..={}, got {}",
+                    "{C}: latent_downsample must be in 1..={}, got {}",
                     u32::MAX / 32,
-                    self.latent_downsample
-                )));
-            }
-            if 32usize.checked_mul(self.latent_downsample).and_then(|v| u32::try_from(v).ok()).is_none() {
-                return Err(OmniError::Invalid(format!(
-                    "OmniModelConfig: 32 * latent_downsample ({}) overflows u32",
                     self.latent_downsample
                 )));
             }
             if !w.is_multiple_of(self.latent_downsample) || !h.is_multiple_of(self.latent_downsample) {
                 return Err(OmniError::Invalid(format!(
-                    "OmniModelConfig: image_size [{w}, {h}] must be divisible by latent_downsample {}",
-                    self.latent_downsample
-                )));
-            }
-            let (lw, lh) = (w / self.latent_downsample, h / self.latent_downsample);
-            if lw < 32 || lh < 32 || !lw.is_multiple_of(32) || !lh.is_multiple_of(32) {
-                return Err(OmniError::Invalid(format!(
-                    "OmniModelConfig: latent size {lw}x{lh} (from {w}x{h} / {}) must be >= 32 and divisible by 32",
+                    "{C}: image_size [{w}, {h}] must be divisible by latent_downsample {}",
                     self.latent_downsample
                 )));
             }
         } else {
             if self.latent_channels != 3 {
                 return Err(OmniError::Invalid(format!(
-                    "OmniModelConfig: pixel mode requires latent_channels=3, got {} (set latent_space=true for latent models)",
+                    "{C}: pixel mode requires latent_channels=3, got {} (set latent_space=true for latent models)",
                     self.latent_channels
                 )));
             }
             if self.latent_downsample != 1 {
                 return Err(OmniError::Invalid(format!(
-                    "OmniModelConfig: pixel mode requires latent_downsample=1, got {}",
+                    "{C}: pixel mode requires latent_downsample=1, got {}",
                     self.latent_downsample
                 )));
             }
-            if w < 32 || h < 32 || !w.is_multiple_of(32) || !h.is_multiple_of(32) {
-                return Err(OmniError::Invalid(format!(
-                    "OmniModelConfig: pixel image_size must be >= 32 and divisible by 32 in both dimensions, got {w}x{h}"
-                )));
-            }
+        }
+        let [op_w, op_h] = self.operating_size();
+        if op_w < 32 || op_h < 32 || !op_w.is_multiple_of(32) || !op_h.is_multiple_of(32) {
+            return Err(OmniError::Invalid(format!(
+                "{C}: operating size {op_w}x{op_h} (from {w}x{h} / {}) must be >= 32 and divisible by 32",
+                self.effective_downsample()
+            )));
         }
 
         self.action.validate()?;
         if self.action.size() > MAX_ACTION_SIZE {
             return Err(OmniError::Invalid(format!(
-                "OmniModelConfig: action size ({}) exceeds MAX_ACTION_SIZE ({MAX_ACTION_SIZE})",
+                "{C}: action size ({}) exceeds MAX_ACTION_SIZE ({MAX_ACTION_SIZE})",
                 self.action.size()
             )));
         }
-        if !self.max_context_noise.is_finite() || !(0.0..=1.0).contains(&self.max_context_noise) {
-            return Err(OmniError::Invalid(format!(
-                "OmniModelConfig: max_context_noise must be finite and in [0.0, 1.0], got {}",
-                self.max_context_noise
-            )));
-        }
-
-        if self.max_grid_hw == 0 || self.max_grid_hw > MAX_GRID_HW {
-            return Err(OmniError::Invalid(format!(
-                "OmniModelConfig: max_grid_hw must be in 1..={MAX_GRID_HW}, got {}",
-                self.max_grid_hw
-            )));
-        }
-        let [op_w, op_h] = self.operating_size();
+        check_prob_f32(C, "max_context_noise", self.max_context_noise)?;
+        check_range_usize(C, "max_grid_hw", self.max_grid_hw, 1, MAX_GRID_HW)?;
         let need_grid = op_w.max(op_h) / 8;
         if self.max_grid_hw < need_grid {
             return Err(OmniError::Invalid(format!(
-                "OmniModelConfig: max_grid_hw ({}) must be >= max(op_W, op_H) / 8 ({need_grid})",
+                "{C}: max_grid_hw ({}) must be >= max(op_W, op_H) / 8 ({need_grid})",
                 self.max_grid_hw
             )));
         }

@@ -14,7 +14,7 @@
 mod mixed;
 pub mod objectives;
 mod sampling;
-mod scoring;
+pub(crate) mod scoring;
 mod tree;
 
 use folo_api::OmniPlanObjective;
@@ -30,7 +30,7 @@ use crate::engine::helpers::check_wasm_gpu_readback;
 use crate::engine::{
     BatchedOmniRolloutEngine, BatchedOmniState, BatchedPriorMode, OmniModel, OmniRolloutState,
 };
-use crate::error::{OmniError, Result};
+use crate::error::{OmniError, Result, check_nonneg_f32, check_prob_f32};
 use crate::rl::OmniActorCritic;
 
 use self::sampling::{OmniWarmStart, plan_cem, plan_mppi};
@@ -39,28 +39,8 @@ use self::tree::{branch_factor, checked_pow_usize, plan_beam, plan_exhaustive};
 
 pub use self::objectives::ObjectAwareBranchScorer;
 
-fn default_objectives() -> Vec<OmniPlanObjective> {
-    vec![OmniPlanObjective::NeuralReward { weight: 1.0 }]
-}
-
-fn default_iou_alpha() -> f32 {
-    DEFAULT_IOU_FUSION_ALPHA
-}
-
-fn default_value_weight() -> f32 {
-    1.0
-}
-
-fn default_policy_prior_fraction() -> f32 {
-    0.25
-}
-
 fn prior_mode_for_config(config: &OmniPlannerConfig) -> BatchedPriorMode {
     if config.fast_future_prior { BatchedPriorMode::FuturePyramidReuse } else { BatchedPriorMode::FullEncode }
-}
-
-fn default_policy_prior_weight() -> f32 {
-    0.15
 }
 
 /// Configuration for [`OmniPlanner`]: wraps [`folo_world::PlannerConfig`] with object-aware
@@ -74,31 +54,25 @@ pub struct OmniPlannerConfig {
     /// action_repeat, warm_start, noise_mode, etc.).
     pub planner: PlannerConfig,
     /// Object-aware and neural-reward objectives summed at every imagined transition.
-    #[serde(default = "default_objectives")]
     pub objectives: Vec<OmniPlanObjective>,
     /// Post-processing / NMS settings used when decoding imagined [`crate::FuturePyramid`] boxes.
     pub nms: NmsConfig,
     /// IoU score fusion exponent in `[0.0, 1.0]` used when decoding imagined detections.
-    #[serde(default = "default_iou_alpha")]
     pub iou_alpha: f32,
     /// Multiplier applied to optional terminal [`WorldValueHead`] or [`OmniActorCritic`] critic
     /// bootstrapping (`gamma^H * S_H * value_weight * V(s_H)`). Must be finite and `>= 0.0` (`0.0` disables).
-    #[serde(default = "default_value_weight")]
     pub value_weight: f32,
     /// Fraction of `Cem` / `Mppi` candidate trajectories seeded by [`OmniActorCritic`]'s Actor
     /// policy when attached (in `[0.0, 1.0]`, default `0.25`). Ignored when no actor-critic is attached.
-    #[serde(default = "default_policy_prior_fraction")]
     pub policy_prior_fraction: f32,
     /// Prior log-probability bonus weight (`policy_prior_weight * log_pi(a | s)`) used for
     /// policy-guided [`PlannerKind::BeamSearch`] ranking when an [`OmniActorCritic`] is attached
     /// (`>= 0.0`, default `0.15`).
-    #[serde(default = "default_policy_prior_weight")]
     pub policy_prior_weight: f32,
     /// Opt-in fast multi-step imagination prior mode: switches [`BatchedOmniRolloutEngine`] to
     /// [`BatchedPriorMode::FuturePyramidReuse`] on steps `h >= 1`, building Vision → World priors
     /// directly from the preceding step's V-JEPA-aligned [`crate::FuturePyramid`] without re-running
     /// `OmniPerceptionEncoder + OmniNeck` (default `false` for exact backward compatibility).
-    #[serde(default)]
     pub fast_future_prior: bool,
     /// Opt-in fast RL state feature extraction: when an [`OmniActorCritic`] is attached, extracts
     /// Actor features at rollout steps `h >= 1` (Policy-Guided `Cem`/`Mppi`/`BeamSearch`) and
@@ -106,7 +80,6 @@ pub struct OmniPlannerConfig {
     /// [`crate::extract_rl_features_from_future_mode`] (honoring `actor_critic.config().feature_mode`)
     /// instead of re-encoding imagined frames through `OmniPerceptionEncoder + OmniNeck`
     /// (default `false` for exact backward compatibility).
-    #[serde(default)]
     pub fast_future_rl_features: bool,
 }
 
@@ -114,12 +87,12 @@ impl Default for OmniPlannerConfig {
     fn default() -> Self {
         Self {
             planner: PlannerConfig::default(),
-            objectives: default_objectives(),
+            objectives: vec![OmniPlanObjective::NeuralReward { weight: 1.0 }],
             nms: NmsConfig::default(),
-            iou_alpha: default_iou_alpha(),
-            value_weight: default_value_weight(),
-            policy_prior_fraction: default_policy_prior_fraction(),
-            policy_prior_weight: default_policy_prior_weight(),
+            iou_alpha: DEFAULT_IOU_FUSION_ALPHA,
+            value_weight: 1.0,
+            policy_prior_fraction: 0.25,
+            policy_prior_weight: 0.15,
             fast_future_prior: false,
             fast_future_rl_features: false,
         }
@@ -182,31 +155,12 @@ impl OmniPlannerConfig {
         class_names: &[String],
         num_classes: usize,
     ) -> Result<ObjectAwareBranchScorer> {
+        const C: &str = "OmniPlannerConfig";
         self.planner.validate(action_space)?;
-        if !self.iou_alpha.is_finite() || !(0.0..=1.0).contains(&self.iou_alpha) {
-            return Err(OmniError::Invalid(format!(
-                "OmniPlannerConfig: iou_alpha must be finite and in [0.0, 1.0], got {}",
-                self.iou_alpha
-            )));
-        }
-        if !self.value_weight.is_finite() || self.value_weight < 0.0 {
-            return Err(OmniError::Invalid(format!(
-                "OmniPlannerConfig: value_weight must be finite and >= 0.0, got {}",
-                self.value_weight
-            )));
-        }
-        if !self.policy_prior_fraction.is_finite() || !(0.0..=1.0).contains(&self.policy_prior_fraction) {
-            return Err(OmniError::Invalid(format!(
-                "OmniPlannerConfig: policy_prior_fraction must be finite and in [0.0, 1.0], got {}",
-                self.policy_prior_fraction
-            )));
-        }
-        if !self.policy_prior_weight.is_finite() || self.policy_prior_weight < 0.0 {
-            return Err(OmniError::Invalid(format!(
-                "OmniPlannerConfig: policy_prior_weight must be finite and >= 0.0, got {}",
-                self.policy_prior_weight
-            )));
-        }
+        check_prob_f32(C, "iou_alpha", self.iou_alpha)?;
+        check_nonneg_f32(C, "value_weight", self.value_weight)?;
+        check_prob_f32(C, "policy_prior_fraction", self.policy_prior_fraction)?;
+        check_nonneg_f32(C, "policy_prior_weight", self.policy_prior_weight)?;
         ObjectAwareBranchScorer::new(self.objectives.clone(), class_names, num_classes)
     }
 }
@@ -257,22 +211,10 @@ impl<M: OmniModel> OmniPlanner<M> {
     ) -> Result<Self> {
         validate_action_space_matches_model(&action_space, &model.config().action)?;
         let mcfg = model.omni_model().config();
-        let scorer = config.validate(&action_space, &mcfg.class_names, mcfg.num_classes)?;
+        let _ = config.validate(&action_space, &mcfg.class_names, mcfg.num_classes)?;
         let batch_size = Self::recommended_batch_size(&config.planner, &action_space)?;
-        let mut engine = BatchedOmniRolloutEngine::new(model, sample_cfg, batch_size, config.planner.seed)?;
-        engine.set_noise_mode(config.planner.noise_mode);
-        engine.set_prior_mode(prior_mode_for_config(&config));
-        Ok(Self {
-            engine,
-            action_space,
-            config,
-            scorer,
-            value_head: None,
-            actor_critic: None,
-            warm_start: None,
-            warm_start_pending_shift: false,
-            plan_step: 0,
-        })
+        let engine = BatchedOmniRolloutEngine::new(model, sample_cfg, batch_size, config.planner.seed)?;
+        Self::from_engine(engine, action_space, config)
     }
 
     /// Wrap an existing [`BatchedOmniRolloutEngine`] (any `batch_size >= 1`).
@@ -506,16 +448,21 @@ impl<M: OmniModel> OmniPlanner<M> {
         }
     }
 
-    fn plan_from_state_inner(
+    fn plan_transactional<F>(
         &mut self,
-        state: &OmniRolloutState,
+        op_name: &'static str,
         override_vh: Option<&WorldValueHead>,
         override_ac: Option<&OmniActorCritic>,
-    ) -> Result<PlanResult> {
-        check_wasm_gpu_readback(self.engine.device(), "OmniPlanner::plan_from_state")?;
+        reset: F,
+    ) -> Result<PlanResult>
+    where
+        F: FnOnce(&mut BatchedOmniRolloutEngine<M>, u64) -> Result<()>,
+    {
+        check_wasm_gpu_readback(self.engine.device(), op_name)?;
         let prev_engine = self.engine.fork_state();
+        let step_idx = self.effective_plan_step();
         let res = (|| -> Result<PlanResult> {
-            self.engine.reset_from_rollout_state(state)?;
+            reset(&mut self.engine, step_idx)?;
             let root_state = self.engine.fork_state();
             self.plan_from_batched_root(&root_state, override_vh, override_ac)
         })();
@@ -525,6 +472,17 @@ impl<M: OmniModel> OmniPlanner<M> {
         res
     }
 
+    fn plan_from_state_inner(
+        &mut self,
+        state: &OmniRolloutState,
+        override_vh: Option<&WorldValueHead>,
+        override_ac: Option<&OmniActorCritic>,
+    ) -> Result<PlanResult> {
+        self.plan_transactional("OmniPlanner::plan_from_state", override_vh, override_ac, |eng, _| {
+            eng.reset_from_rollout_state(state)
+        })
+    }
+
     fn plan_from_frames_inner(
         &mut self,
         frames: &[Image],
@@ -532,19 +490,16 @@ impl<M: OmniModel> OmniPlanner<M> {
         override_vh: Option<&WorldValueHead>,
         override_ac: Option<&OmniActorCritic>,
     ) -> Result<PlanResult> {
-        check_wasm_gpu_readback(self.engine.device(), "OmniPlanner::plan_from_context_frames")?;
-        let prev_engine = self.engine.fork_state();
-        let res = (|| -> Result<PlanResult> {
-            let step_idx = self.effective_plan_step();
-            let rollout_seed = mix_seed(&[self.config.planner.seed, step_idx, 0x504C_414E]);
-            self.engine.reset_broadcast(frames, context_actions, Some(rollout_seed))?;
-            let root_state = self.engine.fork_state();
-            self.plan_from_batched_root(&root_state, override_vh, override_ac)
-        })();
-        if res.is_err() {
-            let _ = self.engine.restore_state(&prev_engine);
-        }
-        res
+        let seed = self.config.planner.seed;
+        self.plan_transactional(
+            "OmniPlanner::plan_from_context_frames",
+            override_vh,
+            override_ac,
+            |eng, step_idx| {
+                let rollout_seed = mix_seed(&[seed, step_idx, 0x504C_414E]);
+                eng.reset_broadcast(frames, context_actions, Some(rollout_seed))
+            },
+        )
     }
 
     fn plan_from_batched_root(
@@ -755,9 +710,11 @@ mod tests {
         let mut data = Vec::with_capacity(32 * 32 * 3);
         for y in 0..32u32 {
             for x in 0..32u32 {
-                data.push(((x * 7 + phase as u32 * 19) & 0xFF) as u8);
-                data.push(((y * 11 + phase as u32 * 31) & 0xFF) as u8);
-                data.push((((x + y) * 5 + phase as u32 * 13) & 0xFF) as u8);
+                data.extend_from_slice(&[
+                    ((x * 7 + phase as u32 * 19) & 0xFF) as u8,
+                    ((y * 11 + phase as u32 * 31) & 0xFF) as u8,
+                    (((x + y) * 5 + phase as u32 * 13) & 0xFF) as u8,
+                ]);
             }
         }
         Image { width: 32, height: 32, data }
@@ -780,11 +737,9 @@ mod tests {
         {
             let _ng = no_grad();
             for (name, p) in model.named_parameters() {
-                if name.contains("spatial_proj.")
-                    || name.contains("cond_fc2.")
-                    || name.contains("out_conv.")
-                    || name.contains("film.proj.")
-                    || name.contains("fuse_out.")
+                if ["spatial_proj.", "cond_fc2.", "out_conv.", "film.proj.", "fuse_out."]
+                    .iter()
+                    .any(|k| name.contains(k))
                     || name.ends_with(".gamma")
                 {
                     p.copy_from(&Tensor::randn(p.dims(), 0.0, 0.2, &mut rng)).unwrap();
@@ -796,48 +751,31 @@ mod tests {
         let sample_cfg = SampleConfig::new(OdeSolver::Euler, 1).with_deterministic_init(true);
         let frames = [make_img(2), make_img(11)];
         let space = ActionSpace::Discrete { names: vec!["a".into(), "b".into(), "c".into(), "d".into()] };
-        let objectives = vec![OmniPlanObjective::NeuralReward { weight: 1.0 }];
-        let cfg_full =
-            OmniPlannerConfig::new(PlannerConfig::cem(3, 4, 2, 1).with_seed(19), objectives.clone())
-                .with_fast_future_prior(false);
-        let cfg_fast = OmniPlannerConfig::new(PlannerConfig::cem(3, 4, 2, 1).with_seed(19), objectives)
+        let obj = vec![OmniPlanObjective::NeuralReward { weight: 1.0 }];
+        let cfg_full = OmniPlannerConfig::new(PlannerConfig::cem(3, 4, 2, 1).with_seed(19), obj.clone())
+            .with_fast_future_prior(false);
+        let cfg_fast = OmniPlannerConfig::new(PlannerConfig::cem(3, 4, 2, 1).with_seed(19), obj)
             .with_fast_future_prior(true);
 
-        let mut eng_borrowed_fp =
+        let mut eng_borrowed =
             BatchedOmniRolloutEngine::new(model.clone_weights().unwrap(), sample_cfg, 4, 19)
                 .unwrap()
                 .with_prior_mode(BatchedPriorMode::FuturePyramidReuse);
-        let mut eng_clean_full =
+        let mut eng_full =
             BatchedOmniRolloutEngine::new(model.clone_weights().unwrap(), sample_cfg, 4, 19).unwrap();
-        let mut eng_ref_fast = BatchedOmniRolloutEngine::new(model, sample_cfg, 4, 19)
+        let mut eng_fast = BatchedOmniRolloutEngine::new(model, sample_cfg, 4, 19)
             .unwrap()
             .with_prior_mode(BatchedPriorMode::FuturePyramidReuse);
 
-        let res_borrowed =
-            plan_with_borrowed_engine(&mut eng_borrowed_fp, &frames, &[], &space, &cfg_full, None, 5)
-                .unwrap();
-        let res_clean_full =
-            plan_with_borrowed_engine(&mut eng_clean_full, &frames, &[], &space, &cfg_full, None, 5).unwrap();
-        let res_ref_fast =
-            plan_with_borrowed_engine(&mut eng_ref_fast, &frames, &[], &space, &cfg_fast, None, 5).unwrap();
+        let r_b =
+            plan_with_borrowed_engine(&mut eng_borrowed, &frames, &[], &space, &cfg_full, None, 5).unwrap();
+        let r_f = plan_with_borrowed_engine(&mut eng_full, &frames, &[], &space, &cfg_full, None, 5).unwrap();
+        let r_fast =
+            plan_with_borrowed_engine(&mut eng_fast, &frames, &[], &space, &cfg_fast, None, 5).unwrap();
 
-        assert_eq!(
-            eng_borrowed_fp.prior_mode(),
-            BatchedPriorMode::FuturePyramidReuse,
-            "plan_with_borrowed_engine must restore caller's prior_mode on exit"
-        );
-        assert_eq!(res_borrowed.action_sequence, res_clean_full.action_sequence);
-        assert!(
-            (res_borrowed.expected_return - res_clean_full.expected_return).abs() < 1e-6,
-            "borrowed FuturePyramidReuse engine with fast_future_prior=false ({}) must match FullEncode ({})",
-            res_borrowed.expected_return,
-            res_clean_full.expected_return
-        );
-        assert!(
-            (res_ref_fast.expected_return - res_clean_full.expected_return).abs() > 1e-6,
-            "non-vacuity: fast_future_prior=true ({}) and false ({}) should differ on perturbed weights",
-            res_ref_fast.expected_return,
-            res_clean_full.expected_return
-        );
+        assert_eq!(eng_borrowed.prior_mode(), BatchedPriorMode::FuturePyramidReuse);
+        assert_eq!(r_b.action_sequence, r_f.action_sequence);
+        assert!((r_b.expected_return - r_f.expected_return).abs() < 1e-6);
+        assert!((r_fast.expected_return - r_f.expected_return).abs() > 1e-6);
     }
 }

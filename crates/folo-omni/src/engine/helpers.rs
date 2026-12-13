@@ -127,16 +127,26 @@ pub(crate) struct PreparedPriorTag {
     pub(crate) weights_sig: u64,
 }
 
+fn visit_object_prior_modules(omni: &FoloOmniModel, f: &mut dyn FnMut(&dyn Module)) {
+    f(&omni.encoder);
+    f(&omni.neck);
+    f(&omni.detect_head);
+    if let Some(inj) = &omni.object_prior {
+        f(inj);
+    }
+}
+
+fn visit_future_pyramid_modules(omni: &FoloOmniModel, f: &mut dyn FnMut(&dyn Module)) {
+    visit_object_prior_modules(omni, f);
+    f(&omni.future_adapter);
+    f(&omni.dynamics);
+}
+
 /// Deterministic 64-bit signature of the weights that feed [`crate::model::PreparedObjectPrior`]
 /// (`encoder`, `neck`, `detect_head`, and `object_prior`).
 pub(crate) fn object_prior_weights_sig(omni: &FoloOmniModel) -> u64 {
     let mut h = Fnv1a64::new();
-    hash_module_tensors(&omni.encoder, &mut h);
-    hash_module_tensors(&omni.neck, &mut h);
-    hash_module_tensors(&omni.detect_head, &mut h);
-    if let Some(inj) = &omni.object_prior {
-        hash_module_tensors(inj, &mut h);
-    }
+    visit_object_prior_modules(omni, &mut |m| hash_module_tensors(m, &mut h));
     h.finish()
 }
 
@@ -145,14 +155,7 @@ pub(crate) fn object_prior_weights_sig(omni: &FoloOmniModel) -> u64 {
 /// invalidating cached `last_future` and `prev_future_f3` whenever any relevant weight mutates.
 pub(crate) fn future_pyramid_weights_sig(omni: &FoloOmniModel) -> u64 {
     let mut h = Fnv1a64::new();
-    hash_module_tensors(&omni.encoder, &mut h);
-    hash_module_tensors(&omni.neck, &mut h);
-    hash_module_tensors(&omni.detect_head, &mut h);
-    if let Some(inj) = &omni.object_prior {
-        hash_module_tensors(inj, &mut h);
-    }
-    hash_module_tensors(&omni.future_adapter, &mut h);
-    hash_module_tensors(&omni.dynamics, &mut h);
+    visit_future_pyramid_modules(omni, &mut |m| hash_module_tensors(m, &mut h));
     h.finish()
 }
 
@@ -166,14 +169,7 @@ fn collect_module_tensors(m: &dyn Module, out: &mut Vec<Tensor>) {
 /// with zero module-tree traversal on hot rollout steps.
 pub(crate) fn collect_future_pyramid_weight_tensors(omni: &FoloOmniModel) -> Vec<Tensor> {
     let mut out = Vec::new();
-    collect_module_tensors(&omni.encoder, &mut out);
-    collect_module_tensors(&omni.neck, &mut out);
-    collect_module_tensors(&omni.detect_head, &mut out);
-    if let Some(inj) = &omni.object_prior {
-        collect_module_tensors(inj, &mut out);
-    }
-    collect_module_tensors(&omni.future_adapter, &mut out);
-    collect_module_tensors(&omni.dynamics, &mut out);
+    visit_future_pyramid_modules(omni, &mut |m| collect_module_tensors(m, &mut out));
     out
 }
 

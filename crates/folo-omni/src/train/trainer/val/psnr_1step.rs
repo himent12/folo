@@ -309,57 +309,48 @@ mod tests {
     use crate::model::FoloOmniModel;
     use crate::train::{OmniTrainConfig, OmniTrainer};
 
-    struct SyntheticContValDataset {
+    struct ContValDs {
         space: ActionSpace,
         frames: Vec<Image>,
         trans: EpisodeTransitions,
-        has_rewards: bool,
-        has_dones: bool,
     }
-
-    impl SyntheticContValDataset {
-        fn with_frames(
-            num_frames: usize,
-            actions_continuous: Vec<f32>,
-            rewards: Option<Vec<f32>>,
-            dones: Option<Vec<DoneFlag>>,
-        ) -> Self {
-            let space = ActionSpace::Continuous {
-                dim: 2,
-                names: vec!["dx".into(), "dy".into()],
-                low: vec![-1.0, -1.0],
-                high: vec![1.0, 1.0],
-            };
-            let frames = (0..num_frames)
-                .map(|i| Image { width: 32, height: 32, data: vec![(32 + i * 20) as u8; 32 * 32 * 3] })
-                .collect();
-            let has_rewards = rewards.is_some();
-            let has_dones = dones.is_some();
-            let trans =
-                EpisodeTransitions { actions_discrete: Vec::new(), actions_continuous, rewards, dones };
-            Self { space, frames, trans, has_rewards, has_dones }
-        }
-
+    impl ContValDs {
         fn new(
+            n: usize,
             actions_continuous: Vec<f32>,
             rewards: Option<Vec<f32>>,
             dones: Option<Vec<DoneFlag>>,
         ) -> Self {
-            Self::with_frames(4, actions_continuous, rewards, dones)
+            Self {
+                space: ActionSpace::Continuous {
+                    dim: 2,
+                    names: vec!["dx".into(), "dy".into()],
+                    low: vec![-1.0; 2],
+                    high: vec![1.0; 2],
+                },
+                frames: (0..n)
+                    .map(|i| Image { width: 32, height: 32, data: vec![(32 + i * 20) as u8; 32 * 32 * 3] })
+                    .collect(),
+                trans: EpisodeTransitions {
+                    actions_discrete: Vec::new(),
+                    actions_continuous,
+                    rewards,
+                    dones,
+                },
+            }
         }
     }
-
-    impl WorldDataset for SyntheticContValDataset {
+    impl WorldDataset for ContValDs {
         fn split(&self) -> Split {
             Split::Val
         }
         fn len(&self) -> usize {
             1
         }
-        fn episode_len(&self, _ep: usize) -> usize {
+        fn episode_len(&self, _: usize) -> usize {
             self.frames.len()
         }
-        fn episode_id(&self, _ep: usize) -> &str {
+        fn episode_id(&self, _: usize) -> &str {
             "ep_cont_0"
         }
         fn action_space(&self) -> &ActionSpace {
@@ -371,22 +362,22 @@ mod tests {
         fn resolution(&self) -> [u32; 2] {
             [32, 32]
         }
-        fn episode_resolution(&self, _ep: usize) -> [u32; 2] {
+        fn episode_resolution(&self, _: usize) -> [u32; 2] {
             [32, 32]
         }
         fn has_rewards(&self) -> bool {
-            self.has_rewards
+            self.trans.rewards.is_some()
         }
         fn has_dones(&self) -> bool {
-            self.has_dones
+            self.trans.dones.is_some()
         }
-        fn get_frame(&self, _ep: usize, frame: usize) -> folo_data::Result<Image> {
-            Ok(self.frames[frame].clone())
+        fn get_frame(&self, _: usize, f: usize) -> folo_data::Result<Image> {
+            Ok(self.frames[f].clone())
         }
-        fn get_transitions(&self, _ep: usize) -> folo_data::Result<EpisodeTransitions> {
+        fn get_transitions(&self, _: usize) -> folo_data::Result<EpisodeTransitions> {
             Ok(self.trans.clone())
         }
-        fn get_meta_json(&self, _ep: usize) -> folo_data::Result<Option<String>> {
+        fn get_meta_json(&self, _: usize) -> folo_data::Result<Option<String>> {
             Ok(None)
         }
     }
@@ -402,9 +393,8 @@ mod tests {
         )
         .with_reward_done(false);
         let valid_ds: Arc<dyn WorldDataset> =
-            Arc::new(SyntheticContValDataset::new(vec![0.1, -0.2, 0.3, 0.4, -0.5, 0.2], None, None));
-        let make_trainer = |val_ds: Arc<dyn WorldDataset>, val_horizon: usize| {
-            let model = FoloOmniModel::new(mcfg.clone(), &mut Rng::seed(721)).unwrap();
+            Arc::new(ContValDs::new(4, vec![0.1, -0.2, 0.3, 0.4, -0.5, 0.2], None, None));
+        let run = |val_ds: Arc<dyn WorldDataset>, val_horizon: usize| {
             let cfg = OmniTrainConfig {
                 mode: OmniTrainMode::WorldSelfSupervised,
                 epochs: 1,
@@ -417,73 +407,47 @@ mod tests {
                 device: Device::Cpu,
                 ..OmniTrainConfig::default()
             };
-            OmniTrainer::new_world(model, valid_ds.clone(), Some(val_ds), cfg, None).unwrap()
+            OmniTrainer::new_world(
+                FoloOmniModel::new(mcfg.clone(), &mut Rng::seed(721)).unwrap(),
+                valid_ds.clone(),
+                Some(val_ds),
+                cfg,
+                None,
+            )
+            .unwrap()
+            .run_validation()
         };
-
-        // 1. NaN in context transition 0 must error with OmniError::Invalid naming episode & transition.
-        let nan_ctx_ds: Arc<dyn WorldDataset> =
-            Arc::new(SyntheticContValDataset::new(vec![0.1, f32::NAN, 0.3, 0.4, -0.5, 0.2], None, None));
-        let err = make_trainer(nan_ctx_ds, 1).run_validation().unwrap_err();
-        let msg = match err {
-            OmniError::Invalid(s) => s,
-            other => panic!("expected OmniError::Invalid, got {other:?}"),
-        };
-        assert!(msg.contains("ep_cont_0") && msg.contains("transition 0"), "unexpected error message: {msg}");
-
-        // 2. +Inf in first predicted transition 1 must also error naming episode & transition.
-        let inf_pred_ds: Arc<dyn WorldDataset> = Arc::new(SyntheticContValDataset::new(
-            vec![0.1, -0.2, f32::INFINITY, 0.4, -0.5, 0.2],
-            None,
-            None,
-        ));
-        let err = make_trainer(inf_pred_ds, 1).run_validation().unwrap_err();
-        let msg = match err {
-            OmniError::Invalid(s) => s,
-            other => panic!("expected OmniError::Invalid, got {other:?}"),
-        };
-        assert!(msg.contains("ep_cont_0") && msg.contains("transition 1"), "unexpected error message: {msg}");
-
-        // 3. NaN in horizon transition 2 (with context_len = 2, val_horizon = 3 -> 5 frames,
-        //    4 transitions 0..4) must also be rejected matching WorldEvaluator's horizon checks.
-        let nan_horizon_ds: Arc<dyn WorldDataset> = Arc::new(SyntheticContValDataset::with_frames(
-            5,
-            vec![0.1, -0.2, 0.3, 0.4, f32::NAN, 0.2, -0.1, 0.5],
-            None,
-            None,
-        ));
-        let err = make_trainer(nan_horizon_ds, 3).run_validation().unwrap_err();
-        let msg = match err {
-            OmniError::Invalid(s) => s,
-            other => panic!("expected OmniError::Invalid, got {other:?}"),
-        };
-        assert!(msg.contains("ep_cont_0") && msg.contains("transition 2"), "unexpected error message: {msg}");
-
-        // 4. Short rewards / dones arrays when declared present must error cleanly.
-        let short_rew_ds: Arc<dyn WorldDataset> = Arc::new(SyntheticContValDataset::new(
-            vec![0.1, -0.2, 0.3, 0.4, -0.5, 0.2],
-            Some(vec![0.0]),
-            None,
-        ));
-        let err = make_trainer(short_rew_ds, 1).run_validation().unwrap_err();
-        assert!(matches!(err, OmniError::Invalid(ref s) if s.contains("rewards")));
-
-        let short_done_ds: Arc<dyn WorldDataset> = Arc::new(SyntheticContValDataset::new(
-            vec![0.1, -0.2, 0.3, 0.4, -0.5, 0.2],
-            None,
-            Some(vec![DoneFlag::Running]),
-        ));
-        let err = make_trainer(short_done_ds, 1).run_validation().unwrap_err();
-        assert!(matches!(err, OmniError::Invalid(ref s) if s.contains("dones")));
-
-        // 5. Valid finite continuous actions succeed with a finite PSNR.
-        let metrics = make_trainer(valid_ds.clone(), 1).run_validation().unwrap();
+        for (ds, h, needle) in [
+            (ContValDs::new(4, vec![0.1, f32::NAN, 0.3, 0.4, -0.5, 0.2], None, None), 1, "transition 0"),
+            (
+                ContValDs::new(4, vec![0.1, -0.2, f32::INFINITY, 0.4, -0.5, 0.2], None, None),
+                1,
+                "transition 1",
+            ),
+            (
+                ContValDs::new(5, vec![0.1, -0.2, 0.3, 0.4, f32::NAN, 0.2, -0.1, 0.5], None, None),
+                3,
+                "transition 2",
+            ),
+            (ContValDs::new(4, vec![0.1, -0.2, 0.3, 0.4, -0.5, 0.2], Some(vec![0.0]), None), 1, "rewards"),
+            (
+                ContValDs::new(4, vec![0.1, -0.2, 0.3, 0.4, -0.5, 0.2], None, Some(vec![DoneFlag::Running])),
+                1,
+                "dones",
+            ),
+        ] {
+            let err = run(Arc::new(ds), h).unwrap_err();
+            assert!(
+                matches!(err, OmniError::Invalid(ref s) if s.contains(needle)),
+                "expected `{needle}`, got {err:?}"
+            );
+        }
+        let m = run(valid_ds.clone(), 1).unwrap();
         assert!(
-            metrics.val_psnr_1step.is_some_and(f32::is_finite),
-            "expected finite PSNR, got {:?}",
-            metrics.val_psnr_1step
+            m.val_psnr_1step.is_some_and(f32::is_finite)
+                && m.val_det_loss.is_none()
+                && m.expect_psnr
+                && !m.expect_det
         );
-        assert!(metrics.val_det_loss.is_none());
-        assert!(metrics.expect_psnr);
-        assert!(!metrics.expect_det);
     }
 }

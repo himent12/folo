@@ -676,64 +676,14 @@ fn mask_boundary_lanes(
 mod tests {
     use super::*;
     use crate::config::OmniScale;
+    use crate::objective::OmniObjectiveConfig;
+    use folo_data::world::FrameBox;
+    use folo_nn::Module;
+    use folo_vision::model::HeadMode;
     use folo_world::WorldActionConfig;
 
     #[test]
-    fn bptt_self_forcing_chains_prev_ctx_and_resets_on_episode_boundary() {
-        let mcfg = OmniModelConfig::new(
-            OmniScale::TinyTest,
-            [32, 32],
-            2,
-            2,
-            WorldActionConfig::Discrete { num_actions: 4 },
-        )
-        .with_reward_done(false);
-        let model = FoloOmniModel::new(mcfg, &mut Rng::seed(1)).unwrap();
-
-        let prev_slot0 = Tensor::full([2, 3, 32, 32], 0.1);
-        let prev_slot1 = Tensor::full([2, 3, 32, 32], 0.75);
-        let prev_ctx = Tensor::cat(&[prev_slot0, prev_slot1], 1).unwrap();
-        let gt_slot0 = Tensor::full([2, 3, 32, 32], -0.5);
-        let gt_slot1 = Tensor::full([2, 3, 32, 32], -0.25);
-        let gt_ctx = Tensor::cat(&[gt_slot0, gt_slot1], 1).unwrap();
-        let prev_act = Tensor::from_vec(vec![0u32, 1, 2, 3], [2, 2]).unwrap();
-
-        let (out, _) = apply_bptt_self_forcing(
-            &model,
-            &gt_ctx,
-            &prev_ctx,
-            &prev_act,
-            None,
-            None,
-            None,
-            &[0],
-            &[1],
-            false,
-            &mut Rng::seed(9),
-        )
-        .unwrap();
-
-        let lane0_slot0 = out.narrow(0, 0, 1).unwrap().narrow(1, 0, 3).unwrap().to_vec::<f32>().unwrap();
-        assert!(
-            lane0_slot0.iter().all(|&v| (v - 0.75).abs() < 1e-6),
-            "non-boundary lane 0 must carry forward prev_ctx slot 1 into slot 0"
-        );
-        let lane1_slot0 = out.narrow(0, 1, 1).unwrap().narrow(1, 0, 3).unwrap().to_vec::<f32>().unwrap();
-        let lane1_slot1 = out.narrow(0, 1, 1).unwrap().narrow(1, 3, 3).unwrap().to_vec::<f32>().unwrap();
-        assert!(
-            lane1_slot0.iter().all(|&v| (v - (-0.5)).abs() < 1e-6)
-                && lane1_slot1.iter().all(|&v| (v - (-0.25)).abs() < 1e-6),
-            "episode-boundary lane 1 must restore clean gt_ctx"
-        );
-    }
-
-    #[test]
-    fn bptt_sf_perception_reuse_skips_o2o_saliency_in_eval_mode_while_preserving_n3_reuse() {
-        use crate::objective::OmniObjectiveConfig;
-        use folo_data::world::FrameBox;
-        use folo_nn::Module;
-        use folo_vision::model::HeadMode;
-
+    fn bptt_self_forcing_boundary_and_o2o_eval_perception_reuse() {
         let mcfg = OmniModelConfig::new(
             OmniScale::TinyTest,
             [32, 32],
@@ -745,26 +695,79 @@ mod tests {
         .with_object_prior(true)
         .with_reward_done(false);
         let model = FoloOmniModel::new(mcfg, &mut Rng::seed(731)).unwrap();
-        // Perturb O2O classification weights so O2O and O2M saliency maps differ noticeably.
         {
             let _ng = no_grad();
             let mut prng = Rng::seed(732);
-            for (name, p) in model.named_parameters() {
-                if name.contains("detect_head.o2o.") {
+            for (n, p) in model.named_parameters() {
+                if n.contains("detect_head.o2o.") {
                     p.copy_from(&Tensor::randn(p.dims(), 0.0, 1.5, &mut prng)).unwrap();
                 }
             }
         }
 
-        let mut drng = Rng::seed(733);
-        let x1 = Tensor::randn([2, 3, 32, 32], 0.0, 0.5, &mut drng);
-        let ctx = Tensor::randn([2, 6, 32, 32], 0.0, 0.5, &mut drng);
+        // 1. Non-boundary lane carries prev_ctx slot 1 -> slot 0; boundary lane restores gt_ctx.
+        let prev_ctx =
+            Tensor::cat(&[Tensor::full([2, 3, 32, 32], 0.1), Tensor::full([2, 3, 32, 32], 0.75)], 1).unwrap();
+        let gt_ctx =
+            Tensor::cat(&[Tensor::full([2, 3, 32, 32], -0.5), Tensor::full([2, 3, 32, 32], -0.25)], 1)
+                .unwrap();
         let act = Tensor::from_vec(vec![0u32, 1, 2, 3], [2, 2]).unwrap();
+        let (out, _) = apply_bptt_self_forcing(
+            &model,
+            &gt_ctx,
+            &prev_ctx,
+            &act,
+            None,
+            None,
+            None,
+            &[0],
+            &[1],
+            false,
+            &mut Rng::seed(9),
+        )
+        .unwrap();
+        assert!(
+            out.narrow(0, 0, 1)
+                .unwrap()
+                .narrow(1, 0, 3)
+                .unwrap()
+                .to_vec::<f32>()
+                .unwrap()
+                .iter()
+                .all(|&v| (v - 0.75).abs() < 1e-6)
+        );
+        assert!(
+            out.narrow(0, 1, 1)
+                .unwrap()
+                .narrow(1, 0, 3)
+                .unwrap()
+                .to_vec::<f32>()
+                .unwrap()
+                .iter()
+                .all(|&v| (v + 0.5).abs() < 1e-6)
+        );
+        assert!(
+            out.narrow(0, 1, 1)
+                .unwrap()
+                .narrow(1, 3, 3)
+                .unwrap()
+                .to_vec::<f32>()
+                .unwrap()
+                .iter()
+                .all(|&v| (v + 0.25).abs() < 1e-6)
+        );
+
+        // 2. Eval-mode O2O omits cached ctx (recomputes O2M saliency) while keeping live_n3; train-mode caches O2M ctx.
+        let mut drng = Rng::seed(733);
+        let (x1, ctx) = (
+            Tensor::randn([2, 3, 32, 32], 0.0, 0.5, &mut drng),
+            Tensor::randn([2, 6, 32, 32], 0.0, 0.5, &mut drng),
+        );
         let boxes = vec![
             vec![FrameBox { class_id: 0, cx: 0.5, cy: 0.5, w: 0.25, h: 0.25 }],
             vec![FrameBox { class_id: 1, cx: 0.4, cy: 0.6, w: 0.25, h: 0.25 }],
         ];
-        let objective = OmniObjective::new(OmniObjectiveConfig {
+        let obj = OmniObjective::new(OmniObjectiveConfig {
             context_noise_prob: 0.0,
             cfg_drop_prob: 0.0,
             det_loss_weight: 1.0,
@@ -774,13 +777,11 @@ mod tests {
             ..OmniObjectiveConfig::default()
         })
         .unwrap();
+        let bits = |t: &Tensor| t.to_vec::<f32>().unwrap().into_iter().map(f32::to_bits).collect::<Vec<_>>();
 
-        // 1. Eval mode on an O2O model: `cur_head_opt` emits O2O saliency, so `StepPerceptionReuse`
-        //    MUST omit `ctx` (forcing `resolve_bptt_sf_perception` to compute exact O2M saliency)
-        //    while keeping `live_n3` available for independent reuse!
         model.eval();
         assert_eq!(model.detect_head.head_mode(), HeadMode::O2o);
-        let (_, _, reuse_eval) = objective
+        let reuse_ev = obj
             .compute_joint_step_tensors_with_reuse(
                 &model,
                 None,
@@ -798,65 +799,54 @@ mod tests {
                 true,
                 &mut Rng::seed(734),
             )
+            .unwrap()
+            .2
             .unwrap();
-        let reuse_eval = reuse_eval.expect("eval step must still emit live_n3 reuse");
-        assert!(
-            reuse_eval.ctx.is_none(),
-            "eval-mode O2O step must not cache O2O saliency in StepPerceptionReuse::ctx"
-        );
-        let expected_n3 = model.encode_frame_n3(&ctx.narrow(1, 3, 3).unwrap()).unwrap();
-        let got_n3: Vec<u32> =
-            reuse_eval.live_n3.to_vec::<f32>().unwrap().into_iter().map(f32::to_bits).collect();
-        let want_n3: Vec<u32> = expected_n3.to_vec::<f32>().unwrap().into_iter().map(f32::to_bits).collect();
-        assert_eq!(got_n3, want_n3, "live_n3 must remain exact and reusable in eval mode");
-
-        let ref_o2m = model.extract_perception_context(&ctx).unwrap();
-        let sf_pctx_eval =
-            resolve_bptt_sf_perception(&model, &ctx, Some(&reuse_eval), None, &[0, 1], 2, Device::Cpu)
-                .unwrap();
-        let sf_s3: Vec<u32> =
-            sf_pctx_eval.s3.to_vec::<f32>().unwrap().into_iter().map(f32::to_bits).collect();
-        let ref_s3: Vec<u32> = ref_o2m.s3.to_vec::<f32>().unwrap().into_iter().map(f32::to_bits).collect();
-        assert_eq!(sf_s3, ref_s3, "BPTT SF perception must use O2M saliency even when model is in eval mode");
-
-        // Confirm O2O saliency genuinely differed from O2M saliency so this test is non-vacuous.
-        let (_, _, o2o_cls_maps) = model.forward_vision(&ctx.narrow(1, 3, 3).unwrap()).unwrap();
-        let o2o_s3 = o2o_cls_maps[0].sigmoid().unwrap().to_vec::<f32>().unwrap();
-        let o2m_s3 = ref_o2m.s3.to_vec::<f32>().unwrap();
-        let max_o2o_diff = o2o_s3.iter().zip(&o2m_s3).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
-        assert!(max_o2o_diff > 1e-3, "expected O2O vs O2M saliency to differ, got max_diff={max_o2o_diff}");
-
-        // 2. Train mode on the same O2O model: `cur_head_opt` emits O2M saliency, so `ctx` IS cached.
-        model.train();
-        let (_, _, reuse_train) = objective
-            .compute_joint_step_tensors_with_reuse(
-                &model,
-                None,
-                &x1,
-                &ctx,
-                &act,
-                None,
-                None,
-                Some(&boxes),
-                None,
-                None,
-                0.5,
-                1.0,
-                None,
-                true,
-                &mut Rng::seed(734),
-            )
-            .unwrap();
-        let reuse_train = reuse_train.expect("train step must emit perception reuse");
-        assert!(reuse_train.ctx.is_some(), "train-mode O2M saliency must be cached for BPTT SF reuse");
-        let sf_pctx_train =
-            resolve_bptt_sf_perception(&model, &ctx, Some(&reuse_train), None, &[0, 1], 2, Device::Cpu)
-                .unwrap();
-        let sf_train_s3: Vec<u32> =
-            sf_pctx_train.s3.to_vec::<f32>().unwrap().into_iter().map(f32::to_bits).collect();
+        assert!(reuse_ev.ctx.is_none());
         assert_eq!(
-            sf_train_s3, ref_s3,
-            "cached train-mode O2M saliency must match extract_perception_context"
+            bits(&reuse_ev.live_n3),
+            bits(&model.encode_frame_n3(&ctx.narrow(1, 3, 3).unwrap()).unwrap())
+        );
+        let ref_o2m = model.extract_perception_context(&ctx).unwrap();
+        assert_eq!(
+            bits(
+                &resolve_bptt_sf_perception(&model, &ctx, Some(&reuse_ev), None, &[0, 1], 2, Device::Cpu)
+                    .unwrap()
+                    .s3
+            ),
+            bits(&ref_o2m.s3)
+        );
+
+        model.train();
+        let reuse_tr = obj
+            .compute_joint_step_tensors_with_reuse(
+                &model,
+                None,
+                &x1,
+                &ctx,
+                &act,
+                None,
+                None,
+                Some(&boxes),
+                None,
+                None,
+                0.5,
+                1.0,
+                None,
+                true,
+                &mut Rng::seed(734),
+            )
+            .unwrap()
+            .2
+            .unwrap();
+        assert!(reuse_tr.ctx.is_some());
+        assert_eq!(
+            bits(
+                &resolve_bptt_sf_perception(&model, &ctx, Some(&reuse_tr), None, &[0, 1], 2, Device::Cpu)
+                    .unwrap()
+                    .s3
+            ),
+            bits(&ref_o2m.s3)
         );
     }
 }

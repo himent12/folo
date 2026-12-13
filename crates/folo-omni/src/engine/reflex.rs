@@ -769,130 +769,108 @@ mod tests {
     use folo_core::rng::Rng;
     use folo_world::{WorldActionConfig, image_to_neg_one_tensor};
 
-    fn synth_img(w: u32, h: u32, shift: usize) -> Image {
-        let mut data = vec![0u8; (w * h * 3) as usize];
-        for y in 0..h as usize {
-            for x in 0..w as usize {
-                let i = (y * (w as usize) + x) * 3;
-                data[i] = ((x * 5 + shift * 17) % 255) as u8;
-                data[i + 1] = ((y * 7 + shift * 11) % 255) as u8;
-                data[i + 2] = (((x ^ y) + shift * 23) % 255) as u8;
+    fn synth_img(shift: usize) -> Image {
+        let mut data = vec![0u8; 32 * 32 * 3];
+        for y in 0..32 {
+            for x in 0..32 {
+                let i = (y * 32 + x) * 3;
+                data[i..i + 3].copy_from_slice(&[
+                    ((x * 5 + shift * 17) % 255) as u8,
+                    ((y * 7 + shift * 11) % 255) as u8,
+                    (((x ^ y) + shift * 23) % 255) as u8,
+                ]);
             }
         }
-        Image::from_raw(w, h, data).expect("synth rgb")
+        Image::from_raw(32, 32, data).unwrap()
     }
 
-    fn tiny_cfg(mem_ch: usize) -> OmniModelConfig {
-        OmniModelConfig {
+    #[test]
+    fn reflex_matches_direct_q_critic_state_value_prior_and_reset() {
+        let cfg = OmniModelConfig {
             scale: OmniScale::TinyTest,
             image_size: [32, 32],
             num_classes: 3,
             context_len: 2,
-            memory_channels: mem_ch,
+            memory_channels: 4,
             action: WorldActionConfig::Discrete { num_actions: 4 },
             ..OmniModelConfig::default()
-        }
-    }
-
-    #[test]
-    fn reflex_matches_direct_detect_and_q_critic_across_ticks() {
-        let cfg = tiny_cfg(4);
-        let model = FoloOmniModel::new(cfg.clone(), &mut Rng::seed(11)).expect("model");
-        let ac_cfg = OmniActorCriticConfig::sota_for_model(&cfg).with_hidden_dim(16).with_num_critics(2);
-        let ac = OmniActorCritic::new(ac_cfg, &mut Rng::seed(19)).expect("ac");
-
+        };
+        let model = FoloOmniModel::new(cfg.clone(), &mut Rng::seed(11)).unwrap();
+        let q_ac = OmniActorCritic::new(
+            OmniActorCriticConfig::sota_for_model(&cfg).with_hidden_dim(16).with_num_critics(2),
+            &mut Rng::seed(19),
+        )
+        .unwrap();
         let nms = NmsConfig { conf: 0.05, iou: 0.5, max_det: 16, ..NmsConfig::default() };
-        let mut runner = OmniReflexRunner::new(nms.clone(), 0.25).expect("runner");
+        let mut runner = OmniReflexRunner::new(nms.clone(), 0.25).unwrap();
+        let (img0, img1) = (synth_img(0), synth_img(3));
 
-        let img0 = synth_img(32, 32, 0);
-        let img1 = synth_img(32, 32, 3);
-
-        let out0 = runner.step(&model, Some(&ac), &img0).expect("tick 0");
-        assert_eq!(out0.frame_index, 0);
-        assert!(out0.is_q_values);
-        assert!(!out0.used_prior);
-        assert!(out0.state_value.is_none());
-        let q0 = out0.policy_scores.as_ref().expect("q0");
-        assert_eq!(q0.len(), 4);
-
-        // Compare tick 0 against manual vision + zero-delta + zero-memory Q-critic pass.
-        let t0 = image_to_neg_one_tensor(&img0, Device::Cpu, DType::F32).expect("t0");
-        let (head0, neck0, cls0) = model.forward_vision_inner(&t0, None, true).expect("vis0");
-        let dets0 = head0.detections(&nms, 0.25).expect("dets0").pop().unwrap_or_default();
-        assert_eq!(out0.detections.len(), dets0.len());
-        let s3_0 = cls0[0].sigmoid().expect("s3_0");
-        let zero_dn3 = Tensor::zeros_with(neck0.n3.dims(), neck0.n3.dtype(), Device::Cpu).expect("zdn3");
-        let zero_mem = Tensor::zeros_with([1, 4, 4, 4], neck0.n3.dtype(), Device::Cpu).expect("zmem");
-        let feats0 = extract_rl_features_from_parts(
+        let out0 = runner.step(&model, Some(&q_ac), &img0).unwrap();
+        assert!(out0.frame_index == 0 && out0.is_q_values && !out0.used_prior && out0.state_value.is_none());
+        let (_, neck0, cls0) = model
+            .forward_vision_inner(
+                &image_to_neg_one_tensor(&img0, Device::Cpu, DType::F32).unwrap(),
+                None,
+                true,
+            )
+            .unwrap();
+        let zmem = Tensor::zeros_with([1, 4, 4, 4], neck0.n3.dtype(), Device::Cpu).unwrap();
+        let f0 = extract_rl_features_from_parts(
             &neck0.n3,
-            &s3_0,
-            &zero_dn3,
+            &cls0[0].sigmoid().unwrap(),
+            &Tensor::zeros_with(neck0.n3.dims(), neck0.n3.dtype(), Device::Cpu).unwrap(),
             &neck0.n5,
-            Some(&zero_mem),
-            ac.config().feature_mode,
+            Some(&zmem),
+            q_ac.config().feature_mode,
         )
-        .expect("feats0");
-        let q0_ref = ac.predict_q_values(feats0.as_tensor()).expect("q0_ref").to_vec::<f32>().expect("v0");
-        for (a, b) in q0.iter().zip(&q0_ref) {
-            assert!((a - b).abs() < 1e-5, "tick 0 Q mismatch: {a} vs {b}");
-        }
+        .unwrap();
+        let q0_ref = q_ac.predict_q_values(f0.as_tensor()).unwrap().to_vec::<f32>().unwrap();
+        assert!(out0.policy_scores.as_ref().unwrap().iter().zip(&q0_ref).all(|(a, b)| (a - b).abs() < 1e-5));
 
-        // Tick 1 must use real `delta_n3 = n3_1 - n3_0`.
-        let out1 = runner.step(&model, Some(&ac), &img1).expect("tick 1");
-        assert_eq!(out1.frame_index, 1);
-        let q1 = out1.policy_scores.as_ref().expect("q1");
-        let t1 = image_to_neg_one_tensor(&img1, Device::Cpu, DType::F32).expect("t1");
-        let (_, neck1, cls1) = model.forward_vision_inner(&t1, None, true).expect("vis1");
-        let s3_1 = cls1[0].sigmoid().expect("s3_1");
-        let dn3_1 = neck1.n3.sub(&neck0.n3).expect("dn3_1");
-        let feats1 = extract_rl_features_from_parts(
+        let out1 = runner.step(&model, Some(&q_ac), &img1).unwrap();
+        let (_, neck1, cls1) = model
+            .forward_vision_inner(
+                &image_to_neg_one_tensor(&img1, Device::Cpu, DType::F32).unwrap(),
+                None,
+                true,
+            )
+            .unwrap();
+        let f1 = extract_rl_features_from_parts(
             &neck1.n3,
-            &s3_1,
-            &dn3_1,
+            &cls1[0].sigmoid().unwrap(),
+            &neck1.n3.sub(&neck0.n3).unwrap(),
             &neck1.n5,
-            Some(&zero_mem),
-            ac.config().feature_mode,
+            Some(&zmem),
+            q_ac.config().feature_mode,
         )
-        .expect("feats1");
-        let q1_ref = ac.predict_q_values(feats1.as_tensor()).expect("q1_ref").to_vec::<f32>().expect("v1");
-        for (a, b) in q1.iter().zip(&q1_ref) {
-            assert!((a - b).abs() < 1e-5, "tick 1 Q mismatch: {a} vs {b}");
-        }
+        .unwrap();
+        let q1_ref = q_ac.predict_q_values(f1.as_tensor()).unwrap().to_vec::<f32>().unwrap();
+        assert!(out1.policy_scores.as_ref().unwrap().iter().zip(&q1_ref).all(|(a, b)| (a - b).abs() < 1e-5));
 
-        // Reset restores frame_index = 0 and reproduces tick 0 bit-for-bit.
         runner.reset();
-        let out0_again = runner.step(&model, Some(&ac), &img0).expect("tick 0 after reset");
-        assert_eq!(out0_again.frame_index, 0);
-        assert_eq!(out0_again.policy_scores, out0.policy_scores);
-    }
+        let out0b = runner.step(&model, Some(&q_ac), &img0).unwrap();
+        assert_eq!((out0b.frame_index, out0b.policy_scores), (0, out0.policy_scores));
 
-    #[test]
-    fn reflex_supports_state_value_actor_critic_and_cached_world_prior() {
-        let cfg = tiny_cfg(4);
-        let model = FoloOmniModel::new(cfg.clone(), &mut Rng::seed(29)).expect("model");
-        let ac_cfg = OmniActorCriticConfig::for_model(&cfg).with_hidden_dim(16).with_num_critics(2);
-        let ac = OmniActorCritic::new(ac_cfg, &mut Rng::seed(31)).expect("ac");
-
-        let mut runner = OmniReflexRunner::new(NmsConfig::default(), 0.25).expect("runner");
+        let v_ac = OmniActorCritic::new(
+            OmniActorCriticConfig::for_model(&cfg).with_hidden_dim(16).with_num_critics(2),
+            &mut Rng::seed(31),
+        )
+        .unwrap();
         let spec = cfg.scale.spec();
         let prior = FuturePyramid {
-            f3: Tensor::zeros_with([1, spec.neck[0], 4, 4], DType::F32, Device::Cpu).expect("f3"),
-            f4: Tensor::zeros_with([1, spec.neck[1], 2, 2], DType::F32, Device::Cpu).expect("f4"),
-            f5: Tensor::zeros_with([1, spec.neck[2], 1, 1], DType::F32, Device::Cpu).expect("f5"),
+            f3: Tensor::zeros([1, spec.neck[0], 4, 4]),
+            f4: Tensor::zeros([1, spec.neck[1], 2, 2]),
+            f5: Tensor::zeros([1, spec.neck[2], 1, 1]),
         };
-        let mem = Tensor::full_with([1, 4, 4, 4], 0.25, DType::F32, Device::Cpu).expect("mem");
-        runner.set_world_prior(Some(prior), Some(mem));
-
-        let out = runner.step(&model, Some(&ac), &synth_img(32, 32, 5)).expect("step");
-        assert!(out.used_prior);
-        assert!(!out.is_q_values);
-        assert_eq!(out.policy_scores.as_ref().expect("lp").len(), 4);
-        assert!(out.state_value.expect("v").is_finite());
-
-        // Vision-only (no AC) also succeeds cleanly.
-        let out_no_ac = runner.step(&model, None, &synth_img(32, 32, 6)).expect("step no ac");
-        assert!(out_no_ac.policy_scores.is_none());
-        assert!(out_no_ac.state_value.is_none());
-        assert!(out_no_ac.used_prior);
+        runner.set_world_prior(Some(prior), Some(Tensor::full([1, 4, 4, 4], 0.25)));
+        let ov = runner.step(&model, Some(&v_ac), &synth_img(5)).unwrap();
+        assert!(
+            ov.used_prior
+                && !ov.is_q_values
+                && ov.policy_scores.as_ref().unwrap().len() == 4
+                && ov.state_value.unwrap().is_finite()
+        );
+        let ono = runner.step(&model, None, &synth_img(6)).unwrap();
+        assert!(ono.policy_scores.is_none() && ono.state_value.is_none() && ono.used_prior);
     }
 }

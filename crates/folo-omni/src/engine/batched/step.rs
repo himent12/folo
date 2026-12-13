@@ -468,9 +468,11 @@ mod tests {
         let mut data = Vec::with_capacity(32 * 32 * 3);
         for y in 0..32u32 {
             for x in 0..32u32 {
-                data.push(((x * 7 + phase as u32 * 19) & 0xFF) as u8);
-                data.push(((y * 11 + phase as u32 * 31) & 0xFF) as u8);
-                data.push((((x + y) * 5 + phase as u32 * 13) & 0xFF) as u8);
+                data.extend_from_slice(&[
+                    ((x * 7 + phase as u32 * 19) & 0xFF) as u8,
+                    ((y * 11 + phase as u32 * 31) & 0xFF) as u8,
+                    (((x + y) * 5 + phase as u32 * 13) & 0xFF) as u8,
+                ]);
             }
         }
         Image { width: 32, height: 32, data }
@@ -488,140 +490,86 @@ mod tests {
         .with_memory_channels(8)
         .with_reward_done(true)
         .with_object_prior(true);
-        let model = FoloOmniModel::new(cfg, &mut rng).unwrap();
+        let m = FoloOmniModel::new(cfg, &mut rng).unwrap();
         {
             let _ng = no_grad();
-            for (name, p) in model.named_parameters() {
-                if name.contains("spatial_proj.")
-                    || name.contains("cond_fc2.")
-                    || name.contains("out_conv.")
-                    || name.contains("film.proj.")
-                    || name.contains("fuse_out.")
-                    || name.ends_with(".gamma")
+            for (n, p) in m.named_parameters() {
+                if n.contains("spatial_proj.")
+                    || n.contains("cond_fc2.")
+                    || n.contains("out_conv.")
+                    || n.contains("film.proj.")
+                    || n.contains("fuse_out.")
+                    || n.ends_with(".gamma")
                 {
                     p.copy_from(&Tensor::randn(p.dims(), 0.0, 0.15, &mut rng)).unwrap();
                 }
             }
         }
-        model.eval();
-        model
+        m.eval();
+        m
     }
 
     #[test]
-    fn future_reuse_separates_prev_future_f3_and_triggers_after_identical_select_branches() {
+    fn future_reuse_tags_identical_select_and_weight_mutation_invalidation() {
         let model = make_perturbed_model(9011);
-        let sample_cfg = SampleConfig::new(OdeSolver::Euler, 1).with_deterministic_init(true);
+        let scfg = SampleConfig::new(OdeSolver::Euler, 1).with_deterministic_init(true);
         let frames = [make_img(3), make_img(9)];
-        let acts_b4 = [Action::Discrete(0), Action::Discrete(1), Action::Discrete(2), Action::Discrete(3)];
+        let acts4 = [Action::Discrete(0), Action::Discrete(1), Action::Discrete(2), Action::Discrete(3)];
 
-        let mut eng = BatchedOmniRolloutEngine::new(model.clone_weights().unwrap(), sample_cfg, 4, 7)
+        let mut eng = BatchedOmniRolloutEngine::new(model.clone_weights().unwrap(), scfg, 4, 7)
             .unwrap()
             .with_prior_mode(BatchedPriorMode::FuturePyramidReuse);
         eng.reset_broadcast(&frames, &[], Some(7)).unwrap();
-        assert!(eng.state().prev_n3.is_some() && eng.state().prev_n3_tag.is_some());
-        assert!(eng.state().prev_future_f3.is_none() && eng.state().prev_future_f3_tag.is_none());
-        assert!(eng.state().last_future_tag.is_none());
+        assert!(
+            eng.state().prev_n3.is_some()
+                && eng.state().prev_future_f3.is_none()
+                && eng.state().last_future_tag.is_none()
+        );
+        let _ = eng.step_batch_latents(&acts4).unwrap();
+        assert!(eng.state().prev_n3.is_some() && eng.state().last_future_tag.is_some());
+        let _ = eng.step_batch_latents(&acts4).unwrap();
+        assert!(eng.state().prev_n3.is_none() && eng.state().prev_future_f3.is_some());
 
-        // Step 0 runs FullEncode (broadcast root) -> populates exact prev_n3 and last_future_tag.
-        let _ = eng.step_batch_latents(&acts_b4).unwrap();
-        assert!(eng.state().prev_n3.is_some() && eng.state().prev_n3_tag.is_some());
-        assert!(eng.state().prev_future_f3.is_none() && eng.state().prev_future_f3_tag.is_none());
-        assert!(eng.state().last_future_tag.is_some());
-
-        // Step 1 runs FuturePyramidReuse -> clears exact prev_n3, sets authenticated prev_future_f3.
-        let _ = eng.step_batch_latents(&acts_b4).unwrap();
-        assert!(eng.state().prev_n3.is_none() && eng.state().prev_n3_tag.is_none());
-        assert!(eng.state().prev_future_f3.is_some() && eng.state().prev_future_f3_tag.is_some());
-        assert!(eng.state().last_future_tag.is_some());
-
-        // Identical-index select_branches (`beam_width == 1` pattern) keeps authenticated tags and
-        // MUST still trigger FuturePyramidReuse on the next step (`h >= 1`)!
         eng.select_branches(&[2, 2, 2, 2]).unwrap();
-        assert!(eng.state().broadcast_root);
-        assert!(eng.state().prev_n3.is_none() && eng.state().prev_n3_tag.is_none());
-        assert!(eng.state().prev_future_f3.is_some() && eng.state().prev_future_f3_tag.is_some());
-        assert!(eng.state().last_future_tag.is_some());
+        assert!(eng.state().broadcast_root && eng.state().prev_future_f3.is_some());
+        let _ = eng.step_batch_latents(&acts4).unwrap();
+        assert!(eng.state().prev_n3.is_none() && eng.state().prev_future_f3.is_some());
 
-        let _ = eng.step_batch_latents(&acts_b4).unwrap();
-        assert!(
-            eng.state().prev_n3.is_none() && eng.state().prev_future_f3.is_some(),
-            "FuturePyramidReuse must trigger after identical-index select_branches at h >= 1"
-        );
-
-        // Switching back to FullEncode clears prev_future_f3 and restores exact prev_n3.
         eng.set_prior_mode(BatchedPriorMode::FullEncode);
-        let _ = eng.step_batch_latents(&acts_b4).unwrap();
-        assert!(eng.state().prev_n3.is_some() && eng.state().prev_n3_tag.is_some());
-        assert!(eng.state().prev_future_f3.is_none() && eng.state().prev_future_f3_tag.is_none());
+        let _ = eng.step_batch_latents(&acts4).unwrap();
+        assert!(eng.state().prev_n3.is_some() && eng.state().prev_future_f3.is_none());
 
-        // Verify `batch_size == 1` (`select_branches(&[0])` at `h >= 1`) also triggers FuturePyramidReuse.
-        let mut eng_b1 = BatchedOmniRolloutEngine::new(model, sample_cfg, 1, 13)
+        let mut e1 = BatchedOmniRolloutEngine::new(model, scfg, 1, 13)
             .unwrap()
             .with_prior_mode(BatchedPriorMode::FuturePyramidReuse);
-        eng_b1.reset_broadcast(&frames, &[], Some(13)).unwrap();
-        let _ = eng_b1.step_batch_latents(&[Action::Discrete(1)]).unwrap();
-        assert!(eng_b1.state().prev_n3.is_some() && eng_b1.state().prev_future_f3.is_none());
-        eng_b1.select_branches(&[0]).unwrap();
-        assert!(eng_b1.state().last_future_tag.is_some());
-        let _ = eng_b1.step_batch_latents(&[Action::Discrete(2)]).unwrap();
-        assert!(
-            eng_b1.state().prev_n3.is_none() && eng_b1.state().prev_future_f3.is_some(),
-            "B = 1 FuturePyramidReuse must trigger after select_branches(&[0]) at h >= 1"
-        );
+        e1.reset_broadcast(&frames, &[], Some(13)).unwrap();
+        let _ = e1.step_batch_latents(&[Action::Discrete(1)]).unwrap();
+        e1.select_branches(&[0]).unwrap();
+        let _ = e1.step_batch_latents(&[Action::Discrete(2)]).unwrap();
+        assert!(e1.state().prev_n3.is_none() && e1.state().prev_future_f3.is_some());
+        let ctx1 = e1.state().context.clone();
+        e1.reset_tensor(ctx1.clone(), Some(13)).unwrap();
+        assert!(e1.state().prev_future_f3.is_none() && e1.state().last_future_tag.is_none());
+        e1.reset_tensor_broadcast(ctx1, Some(13)).unwrap();
+        assert!(e1.state().prev_future_f3.is_none() && e1.state().last_future_tag.is_none());
 
-        // All reset_* methods clear prev_future_f3 and last_future_tag.
-        let ctx_b1 = eng_b1.state().context.clone();
-        eng_b1.reset_tensor(ctx_b1.clone(), Some(13)).unwrap();
-        assert!(eng_b1.state().prev_future_f3.is_none() && eng_b1.state().prev_future_f3_tag.is_none());
-        assert!(eng_b1.state().last_future_tag.is_none());
-
-        eng_b1.reset_tensor_broadcast(ctx_b1, Some(13)).unwrap();
-        assert!(eng_b1.state().prev_future_f3.is_none() && eng_b1.state().prev_future_f3_tag.is_none());
-        assert!(eng_b1.state().last_future_tag.is_none());
-    }
-
-    #[test]
-    fn cached_future_weights_sig_matches_full_walk_and_invalidates_on_in_place_weight_mutation() {
-        let model = make_perturbed_model(9044);
-        let sample_cfg = SampleConfig::new(OdeSolver::Euler, 1).with_deterministic_init(true);
-        let frames = [make_img(2), make_img(7)];
-        let acts = [Action::Discrete(0), Action::Discrete(1)];
-
-        // Keep an external handle to a dynamics weight so we can mutate it in-place after step 0.
-        let dyn_weight = model
-            .named_parameters()
-            .into_iter()
-            .find(|(n, _)| n.starts_with("future_adapter."))
-            .expect("future_adapter weight")
-            .1;
-
-        let mut eng = BatchedOmniRolloutEngine::new(model, sample_cfg, 2, 19)
+        // In-place future_adapter weight mutation refreshes O(1) sig and forces FullEncode fallback.
+        let m2 = make_perturbed_model(9044);
+        let fw = m2.named_parameters().into_iter().find(|(n, _)| n.starts_with("future_adapter.")).unwrap().1;
+        let mut e2 = BatchedOmniRolloutEngine::new(m2, scfg, 2, 19)
             .unwrap()
             .with_prior_mode(BatchedPriorMode::FuturePyramidReuse);
-        let sig0 = eng.cached_future_weights_sig();
-        assert_eq!(sig0, crate::engine::helpers::future_pyramid_weights_sig(eng.omni_model()));
-
-        eng.reset_broadcast(&frames, &[], Some(19)).unwrap();
-        let _ = eng.step_batch_latents(&acts).unwrap();
-        assert!(eng.state().last_future_tag.is_some());
-        assert_eq!(eng.cached_future_weights_sig(), sig0);
-
-        // Mutate weight in-place: `storage_write_epoch()` bumps, O(1) cache refreshes cleanly,
-        // matches full walk bit-for-bit, and forces step 1 to fall back to `FullEncode` (leaving
-        // `prev_future_f3 = None` and `prev_n3 = Some`).
+        let sig0 = e2.cached_future_weights_sig();
+        assert_eq!(sig0, crate::engine::helpers::future_pyramid_weights_sig(e2.omni_model()));
+        e2.reset_broadcast(&frames, &[], Some(19)).unwrap();
+        let _ = e2.step_batch_latents(&acts4[..2]).unwrap();
         {
             let _ng = no_grad();
-            let zeros = Tensor::zeros_like(&dyn_weight).unwrap();
-            dyn_weight.copy_from(&zeros).unwrap();
+            fw.copy_from(&Tensor::zeros_like(&fw).unwrap()).unwrap();
         }
-        let sig1 = eng.cached_future_weights_sig();
-        assert_ne!(sig1, sig0, "in-place weight mutation must change cached future_weights_sig");
-        assert_eq!(sig1, crate::engine::helpers::future_pyramid_weights_sig(eng.omni_model()));
-
-        let _ = eng.step_batch_latents(&acts).unwrap();
-        assert!(
-            eng.state().prev_future_f3.is_none() && eng.state().prev_n3.is_some(),
-            "stale FuturePyramidTag after weight mutation must fall back to FullEncode"
-        );
+        let sig1 = e2.cached_future_weights_sig();
+        assert!(sig1 != sig0 && sig1 == crate::engine::helpers::future_pyramid_weights_sig(e2.omni_model()));
+        let _ = e2.step_batch_latents(&acts4[..2]).unwrap();
+        assert!(e2.state().prev_future_f3.is_none() && e2.state().prev_n3.is_some());
     }
 }

@@ -496,20 +496,23 @@ impl OmniTrainer {
                     }
                     window_finite &= mb_finite;
                 }
-                let finite = window_finite && grads_finite;
-                if let Some(ref mut sc) = self.scaler {
-                    sc.update(!finite);
-                }
-                if finite {
-                    self.commit_scaled_optimizer_step()?;
-                }
-                self.acc.zero();
-                return Ok(finite);
+                return self.finish_optimizer_step(window_finite && grads_finite);
             }
         }
 
         let wf = flush_pending_window(pending, sums, finite_samples, win_sums, win_finite_samples)?;
         self.apply_optimizer_step(window_samples, wf)
+    }
+
+    fn finish_optimizer_step(&mut self, finite: bool) -> Result<bool> {
+        if let Some(ref mut sc) = self.scaler {
+            sc.update(!finite);
+        }
+        if finite {
+            self.commit_scaled_optimizer_step()?;
+        }
+        self.acc.zero();
+        Ok(finite)
     }
 
     pub(super) fn apply_optimizer_step(
@@ -545,15 +548,7 @@ impl OmniTrainer {
             self.acc.unscale_clip(inv_scale, clip)?
         };
 
-        let finite = window_finite && grads_finite;
-        if let Some(ref mut sc) = self.scaler {
-            sc.update(!finite);
-        }
-        if finite {
-            self.commit_scaled_optimizer_step()?;
-        }
-        self.acc.zero();
-        Ok(finite)
+        self.finish_optimizer_step(window_finite && grads_finite)
     }
 }
 
@@ -803,33 +798,10 @@ pub(super) fn average_loss_sums(
 ) -> OmniLossValues {
     if finite_samples > 0 {
         let denom = finite_samples as f64;
-        OmniLossValues {
-            total: (sums[0] / denom) as f32,
-            flow: (sums[1] / denom) as f32,
-            perceptual: (sums[2] / denom) as f32,
-            straightness: (sums[3] / denom) as f32,
-            det: (sums[4] / denom) as f32,
-            future_feat: (sums[5] / denom) as f32,
-            future_det: (sums[6] / denom) as f32,
-            temporal_det: (sums[7] / denom) as f32,
-            shortcut: (sums[8] / denom) as f32,
-            reward: (sums[9] / denom) as f32,
-            done: (sums[10] / denom) as f32,
-        }
+        let arr = sums.map(|s| (s / denom) as f32);
+        OmniLossTensors::values_from_array(&arr)
     } else if total_samples > 0 {
-        OmniLossValues {
-            total: f32::NAN,
-            flow: f32::NAN,
-            perceptual: f32::NAN,
-            straightness: f32::NAN,
-            det: f32::NAN,
-            future_feat: f32::NAN,
-            future_det: f32::NAN,
-            temporal_det: f32::NAN,
-            shortcut: f32::NAN,
-            reward: f32::NAN,
-            done: f32::NAN,
-        }
+        OmniLossTensors::values_from_array(&[f32::NAN; NUM_LOSS_SLOTS])
     } else {
         OmniLossValues::default()
     }

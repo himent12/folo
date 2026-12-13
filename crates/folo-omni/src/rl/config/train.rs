@@ -8,28 +8,11 @@ use folo_vision::nms::NmsConfig;
 use folo_world::SampleConfig;
 use serde::{Deserialize, Serialize};
 
-use crate::error::{OmniError, Result};
+use crate::error::{
+    OmniError, Result, check_ge1, check_nonneg_f32, check_nonneg_f64, check_pos_f32, check_pos_f64,
+    check_prob_f32, check_unit_open_hi_f32, check_unit_open_lo_f32,
+};
 use crate::planner::OmniPlannerConfig;
-
-fn default_rl_objectives() -> Vec<OmniPlanObjective> {
-    vec![OmniPlanObjective::NeuralReward { weight: 1.0 }]
-}
-
-const fn default_iou_alpha() -> f32 {
-    DEFAULT_IOU_FUSION_ALPHA
-}
-
-const fn default_ppo_epochs() -> usize {
-    1
-}
-
-const fn default_mpc_distill_every() -> usize {
-    4
-}
-
-const fn default_mpc_distill_batch_size() -> usize {
-    2
-}
 
 /// Native configuration for [`crate::rl::OmniRlTrainer`] (DreamerV3 / TD-MPC2 / PPO / Expected-Q
 /// imagination Actor-Critic with optional epistemic curiosity, TD-error prioritized replay,
@@ -73,52 +56,40 @@ pub struct OmniRlTrainConfig {
     /// Optional behavior-cloning NLL anchor weight on offline dataset actions (`>= 0.0`, default `0.0`).
     pub bc_weight: f32,
     /// Number of gradient reuse epochs over each imagined rollout batch (`>= 1`, default `1`, SOTA `3`).
-    #[serde(default = "default_ppo_epochs")]
     pub ppo_epochs: usize,
     /// PPO clipped trust-region epsilon in `[0.0, 1.0)` (`0.0` = unclipped PG [default], SOTA `0.2`).
-    #[serde(default)]
     pub ppo_clip_eps: f32,
     /// When `true`, whiten advantages by batch standard deviation after percentile scaling
     /// (default `false` for legacy parity, SOTA `true`).
-    #[serde(default)]
     pub normalize_advantage_std: bool,
     /// Epistemic curiosity weight `beta >= 0.0` adding clamped critic-ensemble disagreement
     /// `beta * std_k(V_k(s_{h+1}))` to imagined rewards (default `0.0`, SOTA `0.05`).
-    #[serde(default)]
     pub curiosity_beta: f32,
     /// TD-error prioritized replay exponent `alpha >= 0.0` controlling start-state sampling focus
     /// (`0.0` = uniform [default], SOTA `0.6`).
-    #[serde(default)]
     pub prioritized_replay_alpha: f32,
     /// Optional MPC-to-policy expert distillation NLL loss weight (`>= 0.0`, default `0.0`).
-    #[serde(default)]
     pub mpc_distill_weight: f32,
     /// Run MPC expert distillation every `mpc_distill_every` iterations (`>= 1`, default `4`).
-    #[serde(default = "default_mpc_distill_every")]
     pub mpc_distill_every: usize,
     /// Number of sampled root states distilled via MPC per distillation step (`>= 1`, default `2`,
     /// capped at `batch_size`).
-    #[serde(default = "default_mpc_distill_batch_size")]
     pub mpc_distill_batch_size: usize,
     /// Optional [`OmniPlannerConfig`] used when `mpc_distill_weight > 0.0` to query an Object-Aware
     /// MPC expert on sampled root states and distill its action into the sub-ms Actor.
-    #[serde(default)]
     pub mpc_distill_planner: Option<OmniPlannerConfig>,
     /// When `true`, extract imagination step `h >= 1` RL features directly from
     /// `step_out.future_pyramid` (`extract_rl_features_from_future_mode`) instead of re-running
     /// `encoder + neck` (default `false` for legacy parity, SOTA `true`).
-    #[serde(default)]
     pub use_future_pyramid_features: bool,
     /// Imagination reward objectives evaluated at every imagined step (default `[NeuralReward { weight: 1.0 }]`;
     /// supports zero-shot object-aware objectives like `Approach`, `Avoid`, `AlignAxis`, `KeepVisible`).
-    #[serde(default = "default_rl_objectives")]
     pub objectives: Vec<OmniPlanObjective>,
     /// ODE sampling config for imagination rollouts inside [`crate::BatchedOmniRolloutEngine`].
     pub sample: SampleConfig,
     /// NMS configuration used when `objectives` require decoding imagined [`crate::FuturePyramid`] boxes.
     pub nms: NmsConfig,
     /// IoU score fusion exponent in `[0.0, 1.0]` for imagined detections.
-    #[serde(default = "default_iou_alpha")]
     pub iou_alpha: f32,
     /// Enable `F16` AMP + [`folo_nn::amp::GradScaler`] for Critic ensemble trunk updates
     /// (Actor sampling, Actor policy-gradient updates, and two-hot / policy distribution math
@@ -156,11 +127,11 @@ impl Default for OmniRlTrainConfig {
             curiosity_beta: 0.0,
             prioritized_replay_alpha: 0.0,
             mpc_distill_weight: 0.0,
-            mpc_distill_every: default_mpc_distill_every(),
-            mpc_distill_batch_size: default_mpc_distill_batch_size(),
+            mpc_distill_every: 4,
+            mpc_distill_batch_size: 2,
             mpc_distill_planner: None,
             use_future_pyramid_features: false,
-            objectives: default_rl_objectives(),
+            objectives: vec![OmniPlanObjective::NeuralReward { weight: 1.0 }],
             sample: SampleConfig::default(),
             nms: NmsConfig::default(),
             iou_alpha: DEFAULT_IOU_FUSION_ALPHA,
@@ -327,146 +298,53 @@ impl OmniRlTrainConfig {
 
     /// Validate all training hyperparameters.
     pub fn validate(&self) -> Result<()> {
-        if self.iterations == 0 {
-            return Err(OmniError::Invalid("OmniRlTrainConfig: iterations must be >= 1".into()));
+        const C: &str = "OmniRlTrainConfig";
+        for (name, v) in [
+            ("iterations", self.iterations),
+            ("batch_size", self.batch_size),
+            ("imagination_horizon", self.imagination_horizon),
+            ("ppo_epochs", self.ppo_epochs),
+            ("mpc_distill_every", self.mpc_distill_every),
+            ("mpc_distill_batch_size", self.mpc_distill_batch_size),
+        ] {
+            check_ge1(C, name, v)?;
         }
-        if self.batch_size == 0 {
-            return Err(OmniError::Invalid("OmniRlTrainConfig: batch_size must be >= 1".into()));
+        for (name, v) in [("gamma", self.gamma), ("lambda", self.lambda), ("iou_alpha", self.iou_alpha)] {
+            check_prob_f32(C, name, v)?;
         }
-        if self.imagination_horizon == 0 {
-            return Err(OmniError::Invalid("OmniRlTrainConfig: imagination_horizon must be >= 1".into()));
-        }
-        if !self.gamma.is_finite() || !(0.0..=1.0).contains(&self.gamma) {
-            return Err(OmniError::Invalid(format!(
-                "OmniRlTrainConfig: gamma must be finite and in [0.0, 1.0], got {}",
-                self.gamma
-            )));
-        }
-        if !self.lambda.is_finite() || !(0.0..=1.0).contains(&self.lambda) {
-            return Err(OmniError::Invalid(format!(
-                "OmniRlTrainConfig: lambda must be finite and in [0.0, 1.0], got {}",
-                self.lambda
-            )));
-        }
-        if !self.actor_lr.is_finite() || self.actor_lr <= 0.0 {
-            return Err(OmniError::Invalid(format!(
-                "OmniRlTrainConfig: actor_lr must be finite and > 0.0, got {}",
-                self.actor_lr
-            )));
-        }
-        if !self.critic_lr.is_finite() || self.critic_lr <= 0.0 {
-            return Err(OmniError::Invalid(format!(
-                "OmniRlTrainConfig: critic_lr must be finite and > 0.0, got {}",
-                self.critic_lr
-            )));
-        }
-        if !self.weight_decay.is_finite() || self.weight_decay < 0.0 {
-            return Err(OmniError::Invalid(format!(
-                "OmniRlTrainConfig: weight_decay must be finite and >= 0.0, got {}",
-                self.weight_decay
-            )));
-        }
-        if !self.grad_clip.is_finite() || self.grad_clip <= 0.0 {
-            return Err(OmniError::Invalid(format!(
-                "OmniRlTrainConfig: grad_clip must be finite and > 0.0, got {}",
-                self.grad_clip
-            )));
-        }
-        if !self.entropy_coef.is_finite() || self.entropy_coef < 0.0 {
-            return Err(OmniError::Invalid(format!(
-                "OmniRlTrainConfig: entropy_coef must be finite and >= 0.0, got {}",
-                self.entropy_coef
-            )));
-        }
-        if !self.critic_ema_tau.is_finite() || self.critic_ema_tau <= 0.0 || self.critic_ema_tau > 1.0 {
-            return Err(OmniError::Invalid(format!(
-                "OmniRlTrainConfig: critic_ema_tau must be finite and in (0.0, 1.0], got {}",
-                self.critic_ema_tau
-            )));
-        }
-        if !self.critic_slow_reg.is_finite() || self.critic_slow_reg < 0.0 {
-            return Err(OmniError::Invalid(format!(
-                "OmniRlTrainConfig: critic_slow_reg must be finite and >= 0.0, got {}",
-                self.critic_slow_reg
-            )));
-        }
-        if !self.return_ema_decay.is_finite() || !(0.0..1.0).contains(&self.return_ema_decay) {
-            return Err(OmniError::Invalid(format!(
-                "OmniRlTrainConfig: return_ema_decay must be finite and in [0.0, 1.0), got {}",
-                self.return_ema_decay
-            )));
-        }
-        if !self.return_scale_floor.is_finite() || self.return_scale_floor <= 0.0 {
-            return Err(OmniError::Invalid(format!(
-                "OmniRlTrainConfig: return_scale_floor must be finite and > 0.0, got {}",
-                self.return_scale_floor
-            )));
-        }
-        if !self.offline_critic_weight.is_finite() || self.offline_critic_weight < 0.0 {
-            return Err(OmniError::Invalid(format!(
-                "OmniRlTrainConfig: offline_critic_weight must be finite and >= 0.0, got {}",
-                self.offline_critic_weight
-            )));
-        }
-        if !self.bc_weight.is_finite() || self.bc_weight < 0.0 {
-            return Err(OmniError::Invalid(format!(
-                "OmniRlTrainConfig: bc_weight must be finite and >= 0.0, got {}",
-                self.bc_weight
-            )));
-        }
-        if self.ppo_epochs == 0 {
-            return Err(OmniError::Invalid("OmniRlTrainConfig: ppo_epochs must be >= 1".into()));
-        }
-        if !self.ppo_clip_eps.is_finite() || !(0.0..1.0).contains(&self.ppo_clip_eps) {
-            return Err(OmniError::Invalid(format!(
-                "OmniRlTrainConfig: ppo_clip_eps must be finite and in [0.0, 1.0), got {}",
-                self.ppo_clip_eps
-            )));
+        check_pos_f64(C, "actor_lr", self.actor_lr)?;
+        check_pos_f64(C, "critic_lr", self.critic_lr)?;
+        check_nonneg_f64(C, "weight_decay", self.weight_decay)?;
+        check_pos_f32(C, "grad_clip", self.grad_clip)?;
+        check_pos_f32(C, "return_scale_floor", self.return_scale_floor)?;
+        check_unit_open_lo_f32(C, "critic_ema_tau", self.critic_ema_tau)?;
+        check_unit_open_hi_f32(C, "return_ema_decay", self.return_ema_decay)?;
+        check_unit_open_hi_f32(C, "ppo_clip_eps", self.ppo_clip_eps)?;
+        for (name, v) in [
+            ("entropy_coef", self.entropy_coef),
+            ("critic_slow_reg", self.critic_slow_reg),
+            ("offline_critic_weight", self.offline_critic_weight),
+            ("bc_weight", self.bc_weight),
+            ("curiosity_beta", self.curiosity_beta),
+            ("prioritized_replay_alpha", self.prioritized_replay_alpha),
+            ("mpc_distill_weight", self.mpc_distill_weight),
+        ] {
+            check_nonneg_f32(C, name, v)?;
         }
         if self.ppo_epochs > 1 && self.ppo_clip_eps == 0.0 {
             return Err(OmniError::Invalid(format!(
-                "OmniRlTrainConfig: ppo_epochs ({}) > 1 requires ppo_clip_eps > 0.0 to guard multi-epoch policy reuse",
+                "{C}: ppo_epochs ({}) > 1 requires ppo_clip_eps > 0.0 to guard multi-epoch policy reuse",
                 self.ppo_epochs
             )));
         }
-        if !self.curiosity_beta.is_finite() || self.curiosity_beta < 0.0 {
-            return Err(OmniError::Invalid(format!(
-                "OmniRlTrainConfig: curiosity_beta must be finite and >= 0.0, got {}",
-                self.curiosity_beta
-            )));
-        }
-        if !self.prioritized_replay_alpha.is_finite() || self.prioritized_replay_alpha < 0.0 {
-            return Err(OmniError::Invalid(format!(
-                "OmniRlTrainConfig: prioritized_replay_alpha must be finite and >= 0.0, got {}",
-                self.prioritized_replay_alpha
-            )));
-        }
-        if !self.mpc_distill_weight.is_finite() || self.mpc_distill_weight < 0.0 {
-            return Err(OmniError::Invalid(format!(
-                "OmniRlTrainConfig: mpc_distill_weight must be finite and >= 0.0, got {}",
-                self.mpc_distill_weight
-            )));
-        }
-        if self.mpc_distill_every == 0 {
-            return Err(OmniError::Invalid("OmniRlTrainConfig: mpc_distill_every must be >= 1".into()));
-        }
-        if self.mpc_distill_batch_size == 0 {
-            return Err(OmniError::Invalid("OmniRlTrainConfig: mpc_distill_batch_size must be >= 1".into()));
-        }
         if self.mpc_distill_weight > 0.0 && self.mpc_distill_planner.is_none() {
-            return Err(OmniError::Invalid(
-                "OmniRlTrainConfig: mpc_distill_weight > 0.0 requires mpc_distill_planner = Some(...)".into(),
-            ));
+            return Err(OmniError::Invalid(format!(
+                "{C}: mpc_distill_weight > 0.0 requires mpc_distill_planner = Some(...)"
+            )));
         }
         if self.objectives.is_empty() {
-            return Err(OmniError::Invalid(
-                "OmniRlTrainConfig: objectives must contain at least one OmniPlanObjective".into(),
-            ));
-        }
-        if !self.iou_alpha.is_finite() || !(0.0..=1.0).contains(&self.iou_alpha) {
             return Err(OmniError::Invalid(format!(
-                "OmniRlTrainConfig: iou_alpha must be finite and in [0.0, 1.0], got {}",
-                self.iou_alpha
+                "{C}: objectives must contain at least one OmniPlanObjective"
             )));
         }
         self.sample.validate()?;

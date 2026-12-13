@@ -13,16 +13,7 @@ use crate::model::{
 
 /// Detach every tensor in an [`OmniPerceptionContext`] for `no_grad` causal prior reuse.
 pub(super) fn detach_perception_ctx(ctx: &OmniPerceptionContext) -> OmniPerceptionContext {
-    OmniPerceptionContext {
-        n3: ctx.n3.detach(),
-        n4: ctx.n4.detach(),
-        n5: ctx.n5.detach(),
-        s3: ctx.s3.detach(),
-        s4: ctx.s4.detach(),
-        s5: ctx.s5.detach(),
-        delta_n3: ctx.delta_n3.detach(),
-        scene_vec: ctx.scene_vec.detach(),
-    }
+    ctx.try_map(|t| Ok(t.detach())).expect("detach is infallible")
 }
 
 /// Gather batch rows `idx` while keeping native `F16` on GPU (where `index_select_backward`
@@ -36,8 +27,6 @@ pub(super) fn index_select_batch_amp_safe(t: &Tensor, idx: &Tensor) -> Result<Te
     }
 }
 
-/// Select a subset of batch rows from an [`OmniPerceptionContext`] on the live autograd tape
-/// (zero-copy when all rows selected).
 fn select_perception_ctx(
     ctx: &OmniPerceptionContext,
     idx: &Tensor,
@@ -47,20 +36,9 @@ fn select_perception_ctx(
     if selected_len == batch {
         return Ok(ctx.clone());
     }
-    Ok(OmniPerceptionContext {
-        n3: index_select_batch_amp_safe(&ctx.n3, idx)?,
-        n4: index_select_batch_amp_safe(&ctx.n4, idx)?,
-        n5: index_select_batch_amp_safe(&ctx.n5, idx)?,
-        s3: index_select_batch_amp_safe(&ctx.s3, idx)?,
-        s4: index_select_batch_amp_safe(&ctx.s4, idx)?,
-        s5: index_select_batch_amp_safe(&ctx.s5, idx)?,
-        delta_n3: index_select_batch_amp_safe(&ctx.delta_n3, idx)?,
-        scene_vec: index_select_batch_amp_safe(&ctx.scene_vec, idx)?,
-    })
+    ctx.try_map(|t| index_select_batch_amp_safe(t, idx))
 }
 
-/// Select a subset of batch rows from a detached [`OmniPerceptionContext`] inside `no_grad()`,
-/// keeping native `F16`/`F32` dtype without forcing unnecessary `F16 -> F32` casts.
 fn select_perception_ctx_no_grad(
     ctx: &OmniPerceptionContext,
     idx: &Tensor,
@@ -70,20 +48,9 @@ fn select_perception_ctx_no_grad(
     if selected_len == batch {
         return Ok(detach_perception_ctx(ctx));
     }
-    Ok(OmniPerceptionContext {
-        n3: ctx.n3.detach().index_select(0, idx)?,
-        n4: ctx.n4.detach().index_select(0, idx)?,
-        n5: ctx.n5.detach().index_select(0, idx)?,
-        s3: ctx.s3.detach().index_select(0, idx)?,
-        s4: ctx.s4.detach().index_select(0, idx)?,
-        s5: ctx.s5.detach().index_select(0, idx)?,
-        delta_n3: ctx.delta_n3.detach().index_select(0, idx)?,
-        scene_vec: ctx.scene_vec.detach().index_select(0, idx)?,
-    })
+    ctx.try_map(|t| Ok(t.detach().index_select(0, idx)?))
 }
 
-/// Merge a small corrupted-lane [`OmniPerceptionContext`] (`K` rows) into a full-batch detached
-/// clean [`OmniPerceptionContext`] (`B` rows) inside `no_grad()`, keeping native `F16`/`F32` dtypes.
 fn merge_perception_ctx_no_grad(
     clean_full: &OmniPerceptionContext,
     corrupt_sub: &OmniPerceptionContext,
@@ -97,20 +64,10 @@ fn merge_perception_ctx_no_grad(
     }
     let m_cpu = Tensor::from_slice(&merge, [batch])?;
     let m_idx = if device.is_cpu() { m_cpu } else { m_cpu.to_device(device)? };
-    let join = |clean: &Tensor, corr: &Tensor| -> Result<Tensor> {
+    clean_full.try_zip_map(corrupt_sub, |clean, corr| {
         let c0 = clean.detach();
         let c1 = match_dtype(&corr.detach(), c0.dtype())?;
         Ok(Tensor::cat(&[c0, c1], 0)?.index_select(0, &m_idx)?)
-    };
-    Ok(OmniPerceptionContext {
-        n3: join(&clean_full.n3, &corrupt_sub.n3)?,
-        n4: join(&clean_full.n4, &corrupt_sub.n4)?,
-        n5: join(&clean_full.n5, &corrupt_sub.n5)?,
-        s3: join(&clean_full.s3, &corrupt_sub.s3)?,
-        s4: join(&clean_full.s4, &corrupt_sub.s4)?,
-        s5: join(&clean_full.s5, &corrupt_sub.s5)?,
-        delta_n3: join(&clean_full.delta_n3, &corrupt_sub.delta_n3)?,
-        scene_vec: join(&clean_full.scene_vec, &corrupt_sub.scene_vec)?,
     })
 }
 

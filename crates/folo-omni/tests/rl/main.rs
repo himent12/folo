@@ -1,134 +1,169 @@
-//! Integration tests for `folo_omni::rl` (DreamerV3 / TD-MPC2 Imagination Actor-Critic RL)
-//! and Policy-Guided GPU MPC (`OmniPlanner` + `OmniActorCritic`).
+//! Integration tests for `folo_omni::rl` (DreamerV3 / TD-MPC2 / PPO / Expected-Q Imagination
+//! Actor-Critic RL, `GeoSpatial`, `SimNorm`, Q-Critics, offline distillation) and Policy-Guided GPU MPC.
 
-mod geospatial_and_q;
-mod geospatial_planner;
+#[path = "../common/mod.rs"]
+pub mod common;
+
 mod imagination_and_mpc;
 mod model_and_grad;
 mod offline;
-mod r2_regressions;
-mod r3_regressions;
+mod planner_and_cache_regressions;
 mod regressions;
-mod returns_and_io;
 mod sota_trainer_and_convergence;
 
-use std::sync::Arc;
+pub use common::{
+    assert_close, gpu, make_arena_world_ds, make_test_image, map_err, perturb_zero_inits,
+    tiny_arena_model_cfg,
+};
 
 use folo_core::rng::Rng;
-use folo_core::{DType, Device, Tensor, no_grad};
-use folo_data::Image;
-use folo_data::world::{WorldDataset, WorldSynthConfig, env_entity_classes, open_world, write_world_synth};
+use folo_core::{Tensor, no_grad};
+use folo_data::world::DoneFlag;
 use folo_nn::Module;
-use folo_test_support::TestDir;
-use folo_world::WorldActionConfig;
+use folo_world::{OdeSolver, SampleConfig, WorldActionConfig, symlog_f32};
 
-use folo_omni::{FoloOmniModel, OmniModelConfig, OmniScale};
+use folo_omni::{FoloOmniModel, OmniPerceptionContext, OmniRlEpisode};
 
-pub fn gpu() -> Option<Device> {
-    let ctx = match folo_gpu::GpuContext::shared() {
-        Ok(c) => c,
-        Err(e) => {
-            eprintln!("note: skipping GPU test, no adapter: {e}");
-            return None;
+pub fn make_tiny_model(action: WorldActionConfig, ctx_len: usize, mem_ch: usize, seed: u64) -> FoloOmniModel {
+    common::make_tiny_model(action, ctx_len, mem_ch, false, seed)
+}
+
+pub fn sample_1_det() -> SampleConfig {
+    SampleConfig {
+        solver: OdeSolver::Euler,
+        num_steps: 1,
+        cfg_scale: 1.0,
+        deterministic_init: true,
+        ..SampleConfig::default()
+    }
+}
+
+pub fn make_synthetic_episode(frames: usize, num_actions: usize, val: f32) -> OmniRlEpisode {
+    let t = frames - 1;
+    OmniRlEpisode {
+        num_frames: frames,
+        frame_shape: [3, 32, 32],
+        frames: vec![val; frames * 3 * 32 * 32],
+        actions_discrete: (0..t).map(|i| (i % num_actions) as u32).collect(),
+        actions_continuous: Vec::new(),
+        rewards: Some(vec![0.5f32; t]),
+        dones: vec![DoneFlag::Running; t],
+    }
+}
+
+pub fn synthetic_ctx(n3: Tensor, s3: Tensor, delta_n3: Tensor, n5: Tensor) -> OmniPerceptionContext {
+    let b = n3.dims()[0];
+    OmniPerceptionContext {
+        n4: n3.clone(),
+        s4: s3.clone(),
+        s5: s3.clone(),
+        scene_vec: Tensor::zeros([b, 4]),
+        n3,
+        n5,
+        s3,
+        delta_n3,
+    }
+}
+
+pub fn check_param_grads(params: &[Tensor], loss_fn: impl Fn() -> Tensor, eps: f32, atol: f32, rtol: f32) {
+    let grads = loss_fn().backward().unwrap();
+    for (p_idx, p) in params.iter().enumerate() {
+        let g = grads.get(p).expect("param grad").to_vec::<f32>().unwrap();
+        let orig = p.to_vec::<f32>().unwrap();
+        for elem in (0..orig.len()).step_by((orig.len() / 4).max(1)) {
+            let eval = |delta: f32| {
+                let mut v = orig.clone();
+                v[elem] += delta;
+                let _ng = no_grad();
+                p.copy_from(&Tensor::from_vec(v, p.dims()).unwrap()).unwrap();
+                loss_fn().item::<f32>().unwrap()
+            };
+            let num = (eval(eps) - eval(-eps)) / (2.0 * eps);
+            {
+                let _ng = no_grad();
+                p.copy_from(&Tensor::from_vec(orig.clone(), p.dims()).unwrap()).unwrap();
+            }
+            assert!(
+                (g[elem] - num).abs() <= atol + rtol * g[elem].abs().max(num.abs()),
+                "param[{p_idx}][{elem}]: ana={} num={num}",
+                g[elem]
+            );
         }
-    };
-    if ctx.summary().device_type == "Cpu" && std::env::var("FOLO_GPU_TEST_SOFTWARE").is_err() {
-        eprintln!("note: skipping GPU test on software adapter {}", ctx.summary().name);
-        return None;
-    }
-    folo_gpu::init().ok()
-}
-
-pub fn assert_close(got: &Tensor, want: &Tensor, atol: f32, rtol: f32, label: &str) {
-    assert_eq!(got.dims(), want.dims(), "{label}: shape mismatch");
-    let g = got.to_dtype(DType::F32).unwrap().to_device(Device::Cpu).unwrap().to_vec::<f32>().unwrap();
-    let w = want.to_dtype(DType::F32).unwrap().to_device(Device::Cpu).unwrap().to_vec::<f32>().unwrap();
-    for (i, (&a, &b)) in g.iter().zip(&w).enumerate() {
-        assert!(
-            (a - b).abs() <= atol + rtol * b.abs(),
-            "{label}[{i}]: got {a}, want {b} (atol={atol}, rtol={rtol})"
-        );
     }
 }
 
-pub fn perturb_zero_inits(model: &FoloOmniModel, rng: &mut Rng) {
-    let _g = no_grad();
-    for (name, p) in model.named_parameters() {
-        if name.contains("spatial_proj.")
-            || name.contains("cond_fc2.")
-            || name.contains("out_conv.")
-            || name.contains("film.proj.")
-            || name.contains("fuse_out.")
-            || name.ends_with(".gamma")
-        {
-            p.copy_from(&Tensor::randn(p.dims(), 0.0, 0.15, rng)).unwrap();
+/// Wire a `FoloOmniModel`'s `cond_embed` + `reward_done_head` deterministically so discrete Action 2
+/// produces strong positive neural reward while all other actions produce negative reward.
+pub fn wire_reward_favors_action_2(model: &FoloOmniModel) {
+    let _ng = no_grad();
+    let params: std::collections::HashMap<String, Tensor> = model.named_parameters().into_iter().collect();
+    let spec = model.config().scale.spec();
+    let cond_off = 2 * spec.dynamics[3] + 2 * spec.dynamics[0];
+    if let Some(fc1_w) = params.get("dynamics.reward_done_head.fc1.weight") {
+        let [od, id] = [fc1_w.dims()[0], fc1_w.dims()[1]];
+        let mut w = vec![0.0f32; od * id];
+        w[cond_off] = 1.0;
+        fc1_w.copy_from(&Tensor::from_vec(w, [od, id]).unwrap()).unwrap();
+    }
+    if let Some(rew_w) = params.get("dynamics.reward_done_head.reward_out.weight") {
+        let mut w = vec![0.0f32; rew_w.numel()];
+        w[0] = 3.0;
+        rew_w.copy_from(&Tensor::from_vec(w, rew_w.dims()).unwrap()).unwrap();
+    }
+    if let Some(rb) = params.get("dynamics.reward_done_head.reward_out.bias") {
+        rb.copy_from(&Tensor::full(rb.dims(), symlog_f32(0.0))).unwrap();
+    }
+    if let Some(db) = params.get("dynamics.reward_done_head.done_out.bias") {
+        db.copy_from(&Tensor::from_vec(vec![4.0f32, -4.0], db.dims()).unwrap()).unwrap();
+    }
+    for z in [
+        "dynamics.reward_done_head.fc1.bias",
+        "dynamics.reward_done_head.done_out.weight",
+        "dynamics.cond_embed.time_fc2.weight",
+        "dynamics.cond_embed.time_fc2.bias",
+        "dynamics.cond_embed.tau_fc2.weight",
+        "dynamics.cond_embed.tau_fc2.bias",
+        "dynamics.cond_embed.action.proj.bias",
+        "dynamics.cond_embed.out_fc1.bias",
+        "dynamics.cond_embed.out_fc2.bias",
+    ] {
+        if let Some(p) = params.get(z) {
+            p.copy_from(&Tensor::zeros(p.dims())).unwrap();
+        }
+    }
+    for emb_key in ["dynamics.cond_embed.action.emb.weight", "dynamics.cond_embed.action_embed.weight"] {
+        if let Some(ae) = params.get(emb_key) {
+            let [r, c] = [ae.dims()[0], ae.dims()[1]];
+            let mut w = vec![0.0f32; r * c];
+            for row in 0..r {
+                w[row * c..(row + 1) * c].fill(if row == 2 { 3.0 } else { -1.5 });
+            }
+            ae.copy_from(&Tensor::from_vec(w, [r, c]).unwrap()).unwrap();
+        }
+    }
+    for id_k in [
+        "dynamics.cond_embed.action.proj.weight",
+        "dynamics.cond_embed.out_fc1.weight",
+        "dynamics.cond_embed.out_fc2.weight",
+        "dynamics.cond_embed.mlp1.weight",
+        "dynamics.cond_embed.mlp2.weight",
+    ] {
+        if let Some(mw) = params.get(id_k) {
+            let [r, c] = [mw.dims()[0], mw.dims()[1]];
+            let mut w = vec![0.0f32; r * c];
+            for i in 0..r.min(c) {
+                w[i * c + i] = 1.0;
+            }
+            mw.copy_from(&Tensor::from_vec(w, [r, c]).unwrap()).unwrap();
         }
     }
 }
 
-pub fn make_test_image(w: u32, h: u32, phase: u8) -> Image {
-    let mut data = Vec::with_capacity((w * h * 3) as usize);
-    for y in 0..h {
-        for x in 0..w {
-            data.push(((x * 7 + phase as u32 * 19) & 0xFF) as u8);
-            data.push(((y * 11 + phase as u32 * 31) & 0xFF) as u8);
-            data.push((((x + y) * 5 + phase as u32 * 13) & 0xFF) as u8);
+pub fn perturb_critic_out_weights(m: &dyn Module, std: f32, rng: &mut Rng) {
+    let _ng = no_grad();
+    for nt in m.named_tensors() {
+        if nt.name.ends_with(".out.weight") {
+            nt.tensor.copy_from(&Tensor::randn(nt.tensor.dims(), 0.0, std, rng)).unwrap();
         }
     }
-    Image { width: w, height: h, data }
-}
-
-pub fn make_tiny_model(
-    action: WorldActionConfig,
-    context_len: usize,
-    memory_channels: usize,
-    seed: u64,
-) -> FoloOmniModel {
-    let mut rng = Rng::seed(seed);
-    let cfg = OmniModelConfig::new(OmniScale::TinyTest, [32, 32], 3, context_len, action)
-        .with_class_names(vec!["actor".into(), "target".into(), "hazard".into()])
-        .with_memory_channels(memory_channels)
-        .with_reward_done(true)
-        .with_object_prior(true)
-        .with_predictive_fusion(true);
-    let model = FoloOmniModel::new(cfg, &mut rng).unwrap();
-    perturb_zero_inits(&model, &mut rng);
-    model.eval();
-    model
-}
-
-pub fn tiny_arena_model_cfg(context_len: usize, memory_channels: usize) -> OmniModelConfig {
-    let classes: Vec<String> =
-        env_entity_classes("arena").expect("arena classes").iter().map(|s| (*s).to_string()).collect();
-    OmniModelConfig::new(
-        OmniScale::TinyTest,
-        [32, 32],
-        classes.len(),
-        context_len,
-        WorldActionConfig::Discrete { num_actions: 9 },
-    )
-    .with_class_names(classes)
-    .with_memory_channels(memory_channels)
-}
-
-pub fn make_arena_world_ds(
-    dir: &TestDir,
-    episodes: usize,
-    max_steps: u32,
-    include_boxes: bool,
-    seed: u64,
-) -> Arc<dyn WorldDataset> {
-    let synth_cfg = WorldSynthConfig {
-        environment: "arena".into(),
-        episodes,
-        val_fraction: 0.0,
-        resolution: [32, 32],
-        max_steps,
-        seed,
-        include_boxes,
-        ..WorldSynthConfig::default()
-    };
-    write_world_synth(&synth_cfg, dir.path()).expect("write synthetic arena dataset");
-    let loaded = open_world(dir.path()).expect("open synthetic arena dataset");
-    Arc::new(loaded.train)
 }

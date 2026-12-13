@@ -64,45 +64,40 @@ impl ObjectAwareBranchScorer {
         let mut needs_detections = false;
         let mut uses_neural_reward = false;
 
+        let check_finite = |idx: usize, label: &str, v: f32| -> Result<f64> {
+            if !v.is_finite() {
+                return Err(OmniError::Invalid(format!(
+                    "ObjectAwareBranchScorer: objectives[{idx}] {label} ({v}) must be finite"
+                )));
+            }
+            Ok(f64::from(v))
+        };
+
         for (idx, obj) in objectives.iter().enumerate() {
             match obj {
                 OmniPlanObjective::NeuralReward { weight } => {
-                    if !weight.is_finite() {
-                        return Err(OmniError::Invalid(format!(
-                            "ObjectAwareBranchScorer: objectives[{idx}] NeuralReward weight ({weight}) must be finite"
-                        )));
-                    }
                     uses_neural_reward = true;
-                    compiled.push(CompiledObjective::NeuralReward { weight: f64::from(*weight) });
+                    compiled.push(CompiledObjective::NeuralReward {
+                        weight: check_finite(idx, "NeuralReward weight", *weight)?,
+                    });
                 }
                 OmniPlanObjective::Approach { actor_class, target_class, weight } => {
-                    if !weight.is_finite() {
-                        return Err(OmniError::Invalid(format!(
-                            "ObjectAwareBranchScorer: objectives[{idx}] Approach weight ({weight}) must be finite"
-                        )));
-                    }
+                    let weight = check_finite(idx, "Approach weight", *weight)?;
                     let actor_id =
                         resolve_class_id(actor_class, class_names, num_classes, idx, "actor_class")?;
                     let target_id =
                         resolve_class_id(target_class, class_names, num_classes, idx, "target_class")?;
                     needs_detections = true;
-                    compiled.push(CompiledObjective::Approach {
-                        actor_id,
-                        target_id,
-                        weight: f64::from(*weight),
-                    });
+                    compiled.push(CompiledObjective::Approach { actor_id, target_id, weight });
                 }
                 OmniPlanObjective::Avoid { actor_class, hazard_class, min_dist_norm, penalty } => {
-                    if !min_dist_norm.is_finite() || *min_dist_norm <= 0.0 {
+                    let min_dist_norm = check_finite(idx, "Avoid min_dist_norm", *min_dist_norm)?;
+                    if min_dist_norm <= 0.0 {
                         return Err(OmniError::Invalid(format!(
-                            "ObjectAwareBranchScorer: objectives[{idx}] Avoid min_dist_norm ({min_dist_norm}) must be finite and > 0.0"
+                            "ObjectAwareBranchScorer: objectives[{idx}] Avoid min_dist_norm ({min_dist_norm}) must be > 0.0"
                         )));
                     }
-                    if !penalty.is_finite() {
-                        return Err(OmniError::Invalid(format!(
-                            "ObjectAwareBranchScorer: objectives[{idx}] Avoid penalty ({penalty}) must be finite"
-                        )));
-                    }
+                    let penalty_abs = check_finite(idx, "Avoid penalty", *penalty)?.abs();
                     let actor_id =
                         resolve_class_id(actor_class, class_names, num_classes, idx, "actor_class")?;
                     let hazard_id =
@@ -111,37 +106,24 @@ impl ObjectAwareBranchScorer {
                     compiled.push(CompiledObjective::Avoid {
                         actor_id,
                         hazard_id,
-                        min_dist_norm: f64::from(*min_dist_norm),
-                        penalty_abs: f64::from(*penalty).abs(),
+                        min_dist_norm,
+                        penalty_abs,
                     });
                 }
                 OmniPlanObjective::AlignAxis { actor_class, target_class, axis, weight } => {
-                    if !weight.is_finite() {
-                        return Err(OmniError::Invalid(format!(
-                            "ObjectAwareBranchScorer: objectives[{idx}] AlignAxis weight ({weight}) must be finite"
-                        )));
-                    }
+                    let weight = check_finite(idx, "AlignAxis weight", *weight)?;
                     let actor_id =
                         resolve_class_id(actor_class, class_names, num_classes, idx, "actor_class")?;
                     let target_id =
                         resolve_class_id(target_class, class_names, num_classes, idx, "target_class")?;
                     needs_detections = true;
-                    compiled.push(CompiledObjective::AlignAxis {
-                        actor_id,
-                        target_id,
-                        axis: *axis,
-                        weight: f64::from(*weight),
-                    });
+                    compiled.push(CompiledObjective::AlignAxis { actor_id, target_id, axis: *axis, weight });
                 }
                 OmniPlanObjective::KeepVisible { class_name, bonus } => {
-                    if !bonus.is_finite() {
-                        return Err(OmniError::Invalid(format!(
-                            "ObjectAwareBranchScorer: objectives[{idx}] KeepVisible bonus ({bonus}) must be finite"
-                        )));
-                    }
+                    let bonus = check_finite(idx, "KeepVisible bonus", *bonus)?;
                     let class_id = resolve_class_id(class_name, class_names, num_classes, idx, "class_name")?;
                     needs_detections = true;
-                    compiled.push(CompiledObjective::KeepVisible { class_id, bonus: f64::from(*bonus) });
+                    compiled.push(CompiledObjective::KeepVisible { class_id, bonus });
                 }
             }
         }

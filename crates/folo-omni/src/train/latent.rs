@@ -19,7 +19,9 @@ use folo_data::world::{
 use folo_nn::Module;
 use folo_world::{DEFAULT_LATENT_ENCODE_BATCH, LatentEpisodeCache, SpatialCodec, WorldVae};
 
-use super::checkpoint::{inspect_omni_checkpoint, inspect_omni_checkpoint_vae_meta};
+use super::checkpoint::{
+    inspect_omni_checkpoint, inspect_omni_checkpoint_vae_meta, validate_resume_vae_meta,
+};
 use super::config::{OmniTrainConfig, validate_dataset_action_compat};
 use super::trainer::{OmniTrainer, TrainDataSource, validate_dataset_classes};
 use crate::config::OmniModelConfig;
@@ -641,6 +643,43 @@ fn validate_val_boxes(
     Ok(Some(val_sidecar))
 }
 
+fn validate_latent_train_common(
+    caller: &str,
+    mcfg: &OmniModelConfig,
+    vae: &WorldVae,
+    cfg: &OmniTrainConfig,
+    train_space: &folo_data::world::ActionSpace,
+    val_ds: Option<&Arc<dyn WorldDataset>>,
+) -> Result<()> {
+    if !matches!(cfg.mode, OmniTrainMode::Joint | OmniTrainMode::WorldSelfSupervised) {
+        return Err(OmniError::Invalid(format!(
+            "{caller} requires Joint or WorldSelfSupervised mode, got {:?}",
+            cfg.mode
+        )));
+    }
+    cfg.validate(mcfg)?;
+    validate_latent_omni_vae_compat(mcfg, vae)?;
+    if cfg.augment.hsv.iter().any(|&g| g > 0.0) {
+        return Err(OmniError::Invalid(
+            "latent pre-encoded training does not support pixel-space HSV augmentation (set augment.hsv = [0.0, 0.0, 0.0])"
+                .into(),
+        ));
+    }
+    validate_dataset_action_compat(&mcfg.action, train_space)?;
+    cfg.augment.validate(train_space)?;
+    if let Some(vds) = val_ds {
+        validate_dataset_action_compat(&mcfg.action, vds.action_space())?;
+        if vds.action_space() != train_space {
+            return Err(OmniError::Invalid(format!(
+                "validation action space {:?} does not match training action space {:?}",
+                vds.action_space(),
+                train_space
+            )));
+        }
+    }
+    Ok(())
+}
+
 impl OmniTrainer {
     /// Construct a fresh latent-space [`OmniTrainer`] for `Joint` (with box sidecars) or
     /// `WorldSelfSupervised` training, pre-encoding `train_ds` once through the frozen `vae`
@@ -653,33 +692,15 @@ impl OmniTrainer {
         cfg: OmniTrainConfig,
         run_dir: Option<PathBuf>,
     ) -> Result<Self> {
-        if !matches!(cfg.mode, OmniTrainMode::Joint | OmniTrainMode::WorldSelfSupervised) {
-            return Err(OmniError::Invalid(format!(
-                "OmniTrainer::new_latent requires Joint or WorldSelfSupervised mode, got {:?}",
-                cfg.mode
-            )));
-        }
         let mcfg = model.config().clone();
-        cfg.validate(&mcfg)?;
-        validate_latent_omni_vae_compat(&mcfg, &vae)?;
-        if cfg.augment.hsv.iter().any(|&g| g > 0.0) {
-            return Err(OmniError::Invalid(
-                "latent pre-encoded training does not support pixel-space HSV augmentation (set augment.hsv = [0.0, 0.0, 0.0])"
-                    .into(),
-            ));
-        }
-        validate_dataset_action_compat(&mcfg.action, train_ds.action_space())?;
-        cfg.augment.validate(train_ds.action_space())?;
-        if let Some(ref vds) = val_ds {
-            validate_dataset_action_compat(&mcfg.action, vds.action_space())?;
-            if vds.action_space() != train_ds.action_space() {
-                return Err(OmniError::Invalid(format!(
-                    "validation action space {:?} does not match training action space {:?}",
-                    vds.action_space(),
-                    train_ds.action_space()
-                )));
-            }
-        }
+        validate_latent_train_common(
+            "OmniTrainer::new_latent",
+            &mcfg,
+            &vae,
+            &cfg,
+            train_ds.action_space(),
+            val_ds.as_ref(),
+        )?;
 
         let train_boxes = if cfg.mode == OmniTrainMode::Joint {
             let Some(sidecar) = train_ds.load_boxes()? else {
@@ -690,7 +711,6 @@ impl OmniTrainer {
             };
             sidecar.validate()?;
             validate_dataset_classes("training world dataset", &sidecar.classes, &mcfg)?;
-            // Fail fast on missing/duplicate episodes or frame-count mismatches before VAE encoding.
             let mut seen_ids = HashSet::with_capacity(train_ds.len());
             for ep in 0..train_ds.len() {
                 let ep_id = train_ds.episode_id(ep);
@@ -715,7 +735,6 @@ impl OmniTrainer {
             None
         };
 
-        // Fail fast on invalid validation sidecar before pre-encoding `train_ds`.
         if cfg.mode == OmniTrainMode::Joint
             && let Some(ref vds) = val_ds
         {
@@ -726,13 +745,12 @@ impl OmniTrainer {
         let vae = prepare_frozen_vae(vae, cfg.device)?;
         let img_size = [mcfg.image_size[0] as u32, mcfg.image_size[1] as u32];
         let encode_batch = auto_latent_encode_batch(&vae, img_size);
-        let include_flipped = cfg.augment.flip_lr > 0.0;
         let cache = Arc::new(LatentEpisodeCache::build_with_flip(
             train_ds.as_ref(),
             &vae,
             img_size,
             encode_batch,
-            include_flipped,
+            cfg.augment.flip_lr > 0.0,
         )?);
         Self::new_latent_from_cache(model, vae, cache, train_boxes, val_ds, cfg, run_dir)
     }
@@ -749,35 +767,16 @@ impl OmniTrainer {
         cfg: OmniTrainConfig,
         run_dir: Option<PathBuf>,
     ) -> Result<Self> {
-        if !matches!(cfg.mode, OmniTrainMode::Joint | OmniTrainMode::WorldSelfSupervised) {
-            return Err(OmniError::Invalid(format!(
-                "OmniTrainer::new_latent_from_cache requires Joint or WorldSelfSupervised mode, got {:?}",
-                cfg.mode
-            )));
-        }
         let mcfg = model.config().clone();
-        cfg.validate(&mcfg)?;
-        validate_latent_omni_vae_compat(&mcfg, &vae)?;
-        if cfg.augment.hsv.iter().any(|&g| g > 0.0) {
-            return Err(OmniError::Invalid(
-                "latent pre-encoded training does not support pixel-space HSV augmentation (set augment.hsv = [0.0, 0.0, 0.0])"
-                    .into(),
-            ));
-        }
-        validate_dataset_action_compat(&mcfg.action, cache.action_space())?;
-        cfg.augment.validate(cache.action_space())?;
+        validate_latent_train_common(
+            "OmniTrainer::new_latent_from_cache",
+            &mcfg,
+            &vae,
+            &cfg,
+            cache.action_space(),
+            val_ds.as_ref(),
+        )?;
         validate_latent_cache_compat(&mcfg, &vae, &cache, cfg.augment.flip_lr > 0.0)?;
-
-        if let Some(ref vds) = val_ds {
-            validate_dataset_action_compat(&mcfg.action, vds.action_space())?;
-            if vds.action_space() != cache.action_space() {
-                return Err(OmniError::Invalid(format!(
-                    "validation action space {:?} does not match training action space {:?}",
-                    vds.action_space(),
-                    cache.action_space()
-                )));
-            }
-        }
 
         let train_boxes = if cfg.mode == OmniTrainMode::Joint {
             let Some(sidecar) = train_boxes else {
@@ -870,27 +869,7 @@ impl OmniTrainer {
                     .into(),
             ));
         }
-        // Fail fast on missing or mismatched WorldVae metadata before pre-encoding `train_ds`.
-        let Some(saved_fp) = saved_vae_fp else {
-            return Err(OmniError::Invalid(
-                "cannot resume_latent: checkpoint is missing folo.omni.vae_fingerprint metadata".into(),
-            ));
-        };
-        if let Some(saved_scale) = saved_vae_scale
-            && vae.config().latent_scale.to_bits() != saved_scale.to_bits()
-        {
-            return Err(OmniError::Invalid(format!(
-                "cannot resume_latent: WorldVae latent_scale {} does not match checkpoint latent_scale {saved_scale}",
-                vae.config().latent_scale
-            )));
-        }
-        let cur_fp = vae_fingerprint(&vae)?;
-        if cur_fp != saved_fp {
-            return Err(OmniError::Invalid(
-                "cannot resume_latent: WorldVae config (including latent_scale) or weights do not match checkpoint"
-                    .into(),
-            ));
-        }
+        validate_resume_vae_meta(&vae, saved_vae_fp, saved_vae_scale)?;
         let model = FoloOmniModel::new(ckpt_meta.model.clone(), &mut Rng::seed(0))?;
         let train_space = train_ds.action_space().clone();
         let mut trainer = Self::new_latent(model, vae, train_ds, val_ds, cfg, run_dir)?;
