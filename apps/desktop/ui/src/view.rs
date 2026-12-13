@@ -40,16 +40,12 @@ fn render_view<V: Render>(view: &AnyView, window: &mut Window, cx: &mut App) -> 
 
 crate::element::impl_simple_element!(
     for () AnyView,
-    req_state = Option<AnyElement>,
-    id(this) { Some(ElementId::View(this.entity_id())) },
-    request_layout(this, window, cx) {
+    state = (Option<AnyElement>, ()),
+    id(this) => Some(ElementId::View(this.entity_id())),
+    request_layout(this, _, window, cx) => {
         let mut el = (this.render)(this, window, cx);
         (el.request_layout(window, cx), Some(el))
     },
-    prepaint(_this, el, window, cx) {
-        if let Some(el) = el { el.prepaint(window, cx); }
-    },
-    paint(_this, el, window, cx) {
-        if let Some(el) = el { el.paint(window, cx); }
-    }
+    prepaint(_this, _, _, el, window, cx) => if let Some(el) = el { el.prepaint(window, cx); },
+    paint(_this, _, _, el, _, window, cx) => if let Some(el) = el { el.paint(window, cx); }
 );

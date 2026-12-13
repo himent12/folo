@@ -6,7 +6,7 @@ use std::fmt::{self, Debug, Display};
 use std::ops::{AddAssign, Mul, Sub, SubAssign};
 
 /// A point in a 2D cartesian space.
-#[derive(Default, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[repr(C)]
 pub struct Point<T: Clone + Debug + Default + PartialEq> {
     /// The x coordinate of the point.
@@ -20,13 +20,6 @@ pub const fn point<T: Clone + Debug + Default + PartialEq>(x: T, y: T) -> Point<
     Point { x, y }
 }
 
-impl<T: Clone + Debug + Default + PartialEq> Point<T> {
-    /// Creates a new `Point` with the specified `x` and `y` coordinates.
-    pub const fn new(x: T, y: T) -> Self {
-        Self { x, y }
-    }
-}
-
 impl_vec2_ops!(Point { x, y });
 
 impl<T: Clone + Debug + Default + PartialEq + Negate> Negate for Point<T> {
@@ -36,11 +29,6 @@ impl<T: Clone + Debug + Default + PartialEq + Negate> Negate for Point<T> {
 }
 
 impl Point<Pixels> {
-    /// Scales the point by a given factor.
-    pub fn scale(&self, factor: f32) -> Point<ScaledPixels> {
-        Point { x: self.x.scale(factor), y: self.y.scale(factor) }
-    }
-
     /// Calculates the Euclidean distance from the origin (0, 0) to this point.
     pub fn magnitude(&self) -> f64 {
         ((self.x.0.powi(2) + self.y.0.powi(2)) as f64).sqrt()
@@ -64,31 +52,9 @@ impl<T: Mul<Rhs, Output = T> + Clone + Debug + Default + PartialEq, Rhs: Clone +
 }
 
 impl<T: PartialOrd + Clone + Debug + Default + PartialEq> Point<T> {
-    /// Returns a new point with the maximum values of each dimension from `self` and `other`.
-    pub fn max(&self, other: &Self) -> Self {
-        Point {
-            x: if self.x > other.x { self.x.clone() } else { other.x.clone() },
-            y: if self.y > other.y { self.y.clone() } else { other.y.clone() },
-        }
-    }
-
-    /// Returns a new point with the minimum values of each dimension from `self` and `other`.
-    pub fn min(&self, other: &Self) -> Self {
-        Point {
-            x: if self.x <= other.x { self.x.clone() } else { other.x.clone() },
-            y: if self.y <= other.y { self.y.clone() } else { other.y.clone() },
-        }
-    }
-
     /// Clamps the point to a specified range.
     pub fn clamp(&self, min: &Self, max: &Self) -> Self {
         self.max(min).min(max)
-    }
-}
-
-impl<T: Clone + Debug + Default + PartialEq> Clone for Point<T> {
-    fn clone(&self) -> Self {
-        Self { x: self.x.clone(), y: self.y.clone() }
     }
 }
 

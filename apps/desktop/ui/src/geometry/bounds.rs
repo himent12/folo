@@ -47,20 +47,17 @@ impl<T: Clone + Debug + Default + PartialEq> Bounds<T> {
 impl<T: Sub<Output = T> + Clone + Debug + Default + PartialEq> Bounds<T> {
     /// Constructs a `Bounds` from two corner points: the top left and bottom right corners.
     pub fn from_corners(top_left: Point<T>, bottom_right: Point<T>) -> Self {
-        let origin = Point { x: top_left.x.clone(), y: top_left.y.clone() };
-        let size = Size { width: bottom_right.x - top_left.x, height: bottom_right.y - top_left.y };
-        Bounds { origin, size }
+        let size = size(bottom_right.x - top_left.x.clone(), bottom_right.y - top_left.y.clone());
+        Bounds { origin: top_left, size }
     }
 
     /// Constructs a `Bounds` from a corner point and size, placing that corner at `origin`.
     pub fn from_corner_and_size(corner: Corner, origin: Point<T>, size: Size<T>) -> Bounds<T> {
         let origin = match corner {
             Corner::TopLeft => origin,
-            Corner::TopRight => Point { x: origin.x - size.width.clone(), y: origin.y },
-            Corner::BottomLeft => Point { x: origin.x, y: origin.y - size.height.clone() },
-            Corner::BottomRight => {
-                Point { x: origin.x - size.width.clone(), y: origin.y - size.height.clone() }
-            }
+            Corner::TopRight => point(origin.x - size.width.clone(), origin.y),
+            Corner::BottomLeft => point(origin.x, origin.y - size.height.clone()),
+            Corner::BottomRight => point(origin.x - size.width.clone(), origin.y - size.height.clone()),
         };
         Bounds { origin, size }
     }
@@ -130,8 +127,8 @@ impl<T: Add<T, Output = T> + Clone + Debug + Default + PartialEq> Bounds<T> {
         T: Half,
     {
         Point {
-            x: self.origin.x.clone() + self.size.width.clone().half(),
-            y: self.origin.y.clone() + self.size.height.clone().half(),
+            x: self.origin.x.clone() + self.size.width.half(),
+            y: self.origin.y.clone() + self.size.height.half(),
         }
     }
 
@@ -172,11 +169,7 @@ impl<T: Add<T, Output = T> + Sub<Output = T> + Clone + Debug + Default + Partial
     /// Dilates the bounds by a specified amount in all directions.
     #[must_use]
     pub fn dilate(&self, amount: T) -> Bounds<T> {
-        let double_amount = amount.clone() + amount.clone();
-        Bounds {
-            origin: self.origin.clone() - point(amount.clone(), amount),
-            size: self.size.clone() + size(double_amount.clone(), double_amount),
-        }
+        self.extend(Edges::all(amount))
     }
 
     /// Extends the bounds different amounts in each direction.
@@ -300,7 +293,7 @@ impl Size<DevicePixels> {
 impl Bounds<Pixels> {
     /// Scales the bounds by a given factor.
     pub fn scale(&self, factor: f32) -> Bounds<ScaledPixels> {
-        Bounds { origin: self.origin.scale(factor), size: self.size.scale(factor) }
+        self.map(|v| v.scale(factor))
     }
 
     /// Convert the bounds from logical pixels to physical pixels.
@@ -312,9 +305,6 @@ impl Bounds<Pixels> {
 impl Bounds<DevicePixels> {
     /// Convert the bounds from physical pixels to logical pixels.
     pub fn to_pixels(self, scale_factor: f32) -> Bounds<Pixels> {
-        Bounds {
-            origin: self.origin.map(|v| px(v.0 as f32 / scale_factor)),
-            size: self.size.to_pixels(scale_factor),
-        }
+        self.map(|v| px(v.0 as f32 / scale_factor))
     }
 }

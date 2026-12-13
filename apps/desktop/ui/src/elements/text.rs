@@ -2,14 +2,14 @@
 //! Text as elements: `&'static str`, `String`, `SharedString`, and `StyledText` (text with runs).
 //! Owner tag: `"elements"`.
 
-use std::{borrow::Cow, cell::RefCell, panic, rc::Rc};
+use std::{borrow::Cow, cell::RefCell, rc::Rc};
 
 use smallvec::SmallVec;
 
-use super::impl_into_element;
 use crate::{
-    App, AvailableSpace, Bounds, Element, ElementId, GlobalElementId, InspectorElementId, IntoElement,
-    LayoutId, Pixels, SharedString, Size, TextAlign, TextOverflow, TextRun, WhiteSpace, Window, WrappedLine,
+    App, AvailableSpace, Bounds, IntoElement, LayoutId, Pixels, SharedString, Size, Style, TextAlign,
+    TextOverflow, TextRun, WhiteSpace, Window, WrappedLine,
+    element::impl_simple_element,
     text::{fx_hash::FxHasher, runs_after_truncation},
     window::MeasureKey,
 };
@@ -66,7 +66,7 @@ impl TextLayout {
         let reset_state = self.clone();
 
         window.request_keyed_measured_layout(
-            Default::default(),
+            Style::default(),
             key,
             move || *reset_state.0.borrow_mut() = None,
             move |known, available, window, cx| {
@@ -230,75 +230,26 @@ fn measure_key(
     MeasureKey::Text { hash: h.finish(), text: text.clone() }
 }
 
-macro_rules! text_element {
-    ($ty:ty, state $st:ty, layout |$this:ident, $w:ident, $cx:ident| $layout:expr, get |$gthis:ident, $gst:ident| ($tl:expr, $txt:expr)) => {
-        impl Element for $ty {
-            type RequestLayoutState = $st;
-            type PrepaintState = ();
-            fn id(&self) -> Option<ElementId> {
-                None
-            }
-            fn source_location(&self) -> Option<&'static panic::Location<'static>> {
-                None
-            }
-            fn request_layout(
-                &mut self,
-                _: Option<&GlobalElementId>,
-                _: Option<&InspectorElementId>,
-                $w: &mut Window,
-                $cx: &mut App,
-            ) -> (LayoutId, $st) {
-                let $this = self;
-                $layout
-            }
-            fn prepaint(
-                &mut self,
-                _: Option<&GlobalElementId>,
-                _: Option<&InspectorElementId>,
-                bounds: Bounds<Pixels>,
-                $gst: &mut $st,
-                _: &mut Window,
-                _: &mut App,
-            ) {
-                let $gthis = self;
-                let (layout, txt): (&TextLayout, &str) = ($tl, $txt);
-                layout.prepaint(bounds, txt);
-            }
-            fn paint(
-                &mut self,
-                _: Option<&GlobalElementId>,
-                _: Option<&InspectorElementId>,
-                _: Bounds<Pixels>,
-                $gst: &mut $st,
-                _: &mut (),
-                window: &mut Window,
-                cx: &mut App,
-            ) {
-                let $gthis = self;
-                let (layout, txt): (&TextLayout, &str) = ($tl, $txt);
-                layout.paint(txt, window, cx);
-            }
-        }
-        impl_into_element!($ty);
-    };
-}
-
-text_element!(&'static str, state TextLayout,
-    layout |this, w, cx| { let l = TextLayout::default(); (l.layout(SharedString::from(*this), None, w, cx), l) },
-    get |this, l| (l, this)
+impl_simple_element!(
+    for () &'static str,
+    state = (TextLayout, ()),
+    request_layout(this, _, w, cx) => { let l = TextLayout::default(); (l.layout(SharedString::from(*this), None, w, cx), l) },
+    prepaint(this, _, bounds, l, _, _) => l.prepaint(bounds, this),
+    paint(this, _, _, l, _, w, cx) => l.paint(this, w, cx)
 );
-text_element!(SharedString, state TextLayout,
-    layout |this, w, cx| { let l = TextLayout::default(); (l.layout(this.clone(), None, w, cx), l) },
-    get |this, l| (l, this)
+impl_simple_element!(
+    for () SharedString,
+    state = (TextLayout, ()),
+    request_layout(this, _, w, cx) => { let l = TextLayout::default(); (l.layout(this.clone(), None, w, cx), l) },
+    prepaint(this, _, bounds, l, _, _) => l.prepaint(bounds, this),
+    paint(this, _, _, l, _, w, cx) => l.paint(this, w, cx)
 );
-text_element!(
-    StyledText,
-    state(),
-    layout | this,
-    w,
-    cx | (this.layout.layout(this.text.clone(), this.runs.take(), w, cx), ()),
-    get | this,
-    _s | (&this.layout, &this.text)
+impl_simple_element!(
+    for () StyledText,
+    state = ((), ()),
+    request_layout(this, _, w, cx) => (this.layout.layout(this.text.clone(), this.runs.take(), w, cx), ()),
+    prepaint(this, _, bounds, _, _, _) => this.layout.prepaint(bounds, &this.text),
+    paint(this, _, _, _, _, w, cx) => this.layout.paint(&this.text, w, cx)
 );
 
 impl IntoElement for String {

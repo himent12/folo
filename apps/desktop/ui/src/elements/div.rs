@@ -2,11 +2,11 @@
 
 use smallvec::SmallVec;
 
-use super::{children_bounds_size, impl_interactive_element, impl_into_element};
+use super::{children_bounds_size, impl_interactive_element};
 use crate::{
-    AnyElement, App, Bounds, Element, ElementId, GlobalElementId, Hitbox, InspectorElementId,
-    InteractiveElement, Interactivity, LayoutId, ParentElement, Pixels, StatefulInteractiveElement,
-    StyleRefinement, Styled, Window, interactive::skips_children,
+    AnyElement, Element, Hitbox, InteractiveElement, Interactivity, LayoutId, ParentElement,
+    StatefulInteractiveElement, StyleRefinement, Styled, element::impl_simple_element,
+    interactive::skips_children,
 };
 
 /// A new `Div`.
@@ -38,116 +38,50 @@ impl ParentElement for Div {
     }
 }
 
-impl Element for Div {
-    type RequestLayoutState = DivFrameState;
-    type PrepaintState = DivPrepaintState;
-
-    fn id(&self) -> Option<ElementId> {
-        self.interactivity.element_id.clone()
-    }
-    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
-        None
-    }
-
-    fn request_layout(
-        &mut self,
-        global_id: Option<&GlobalElementId>,
-        inspector_id: Option<&InspectorElementId>,
-        window: &mut Window,
-        cx: &mut App,
-    ) -> (LayoutId, Self::RequestLayoutState) {
+impl_simple_element!(
+    for () Div,
+    state = (DivFrameState, DivPrepaintState),
+    id(this) => this.interactivity.element_id.clone(),
+    request_layout(this, gid, window, cx) => {
         let mut child_layout_ids = SmallVec::new();
-        let children = &mut self.children;
-        let layout_id = self.interactivity.request_layout_ref(
-            global_id,
-            inspector_id,
-            window,
-            cx,
-            |style, window, cx| {
-                window.with_text_style_ref(style.text_style(), |window| {
-                    child_layout_ids.extend(children.iter_mut().map(|c| c.request_layout(window, cx)));
-                });
-                window.request_layout_ref(style, child_layout_ids.iter().copied())
-            },
-        );
+        let children = &mut this.children;
+        let layout_id = this.interactivity.request_layout_ref(gid, None, window, cx, |style, window, cx| {
+            window.with_text_style_ref(style.text_style(), |window| {
+                child_layout_ids.extend(children.iter_mut().map(|c| c.request_layout(window, cx)));
+            });
+            window.request_layout_ref(style, child_layout_ids.iter().copied())
+        });
         (layout_id, DivFrameState { child_layout_ids })
-    }
-
-    fn prepaint(
-        &mut self,
-        global_id: Option<&GlobalElementId>,
-        inspector_id: Option<&InspectorElementId>,
-        bounds: Bounds<Pixels>,
-        request_layout: &mut Self::RequestLayoutState,
-        window: &mut Window,
-        cx: &mut App,
-    ) -> Self::PrepaintState {
-        let needs_content_size =
-            self.interactivity.scroll_offset.is_some() || self.interactivity.tracked_scroll_handle.is_some();
-        let content_size = if !needs_content_size {
+    },
+    prepaint(this, gid, bounds, req, window, cx) => {
+        let needs_content = this.interactivity.scroll_offset.is_some()
+            || this.interactivity.tracked_scroll_handle.is_some();
+        let content_size = if !needs_content {
             bounds.size
         } else {
-            let mut handle_state =
-                self.interactivity.tracked_scroll_handle.as_ref().map(|h| h.0.borrow_mut());
-            children_bounds_size(
-                &request_layout.child_layout_ids,
-                window,
-                handle_state.as_deref_mut().map(|s| &mut s.child_bounds),
-            )
+            let mut handle_state = this.interactivity.tracked_scroll_handle.as_ref().map(|h| h.0.borrow_mut());
+            children_bounds_size(&req.child_layout_ids, window, handle_state.as_deref_mut().map(|s| &mut s.child_bounds))
         };
-
-        let children = &mut self.children;
-        let hitbox = self.interactivity.prepaint(
-            global_id,
-            inspector_id,
-            bounds,
-            content_size,
-            window,
-            cx,
-            |style, scroll_offset, hitbox, window, cx| {
-                if !skips_children(style) {
-                    window.with_element_offset(scroll_offset, |window| {
-                        for child in children.iter_mut() {
-                            child.prepaint(window, cx);
-                        }
-                    });
-                }
-                hitbox
-            },
-        );
+        let children = &mut this.children;
+        let hitbox = this.interactivity.prepaint(gid, None, bounds, content_size, window, cx, |style, scroll_offset, hitbox, window, cx| {
+            if !skips_children(style) {
+                window.with_element_offset(scroll_offset, |window| {
+                    for child in children.iter_mut() { child.prepaint(window, cx); }
+                });
+            }
+            hitbox
+        });
         DivPrepaintState { hitbox }
+    },
+    paint(this, gid, bounds, _, prepaint, window, cx) => {
+        let children = &mut this.children;
+        this.interactivity.paint(gid, None, bounds, prepaint.hitbox.as_ref(), window, cx, |style, window, cx| {
+            if !skips_children(style) {
+                for child in children.iter_mut() { child.paint(window, cx); }
+            }
+        });
     }
-
-    fn paint(
-        &mut self,
-        global_id: Option<&GlobalElementId>,
-        inspector_id: Option<&InspectorElementId>,
-        bounds: Bounds<Pixels>,
-        _: &mut Self::RequestLayoutState,
-        prepaint: &mut Self::PrepaintState,
-        window: &mut Window,
-        cx: &mut App,
-    ) {
-        let children = &mut self.children;
-        self.interactivity.paint(
-            global_id,
-            inspector_id,
-            bounds,
-            prepaint.hitbox.as_ref(),
-            window,
-            cx,
-            |style, window, cx| {
-                if !skips_children(style) {
-                    for child in children.iter_mut() {
-                        child.paint(window, cx);
-                    }
-                }
-            },
-        );
-    }
-}
-
-impl_into_element!(Div);
+);
 
 /// An element with an id (`div().id("x")`): enables the stateful listeners.
 pub struct Stateful<E> {
@@ -171,51 +105,11 @@ impl<E: ParentElement> ParentElement for Stateful<E> {
     }
 }
 
-impl<E: Element> Element for Stateful<E> {
-    type RequestLayoutState = E::RequestLayoutState;
-    type PrepaintState = E::PrepaintState;
-
-    fn id(&self) -> Option<ElementId> {
-        self.element.id()
-    }
-    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
-        None
-    }
-
-    fn request_layout(
-        &mut self,
-        id: Option<&GlobalElementId>,
-        inspector_id: Option<&InspectorElementId>,
-        window: &mut Window,
-        cx: &mut App,
-    ) -> (LayoutId, Self::RequestLayoutState) {
-        self.element.request_layout(id, inspector_id, window, cx)
-    }
-
-    fn prepaint(
-        &mut self,
-        id: Option<&GlobalElementId>,
-        inspector_id: Option<&InspectorElementId>,
-        bounds: Bounds<Pixels>,
-        request_layout: &mut Self::RequestLayoutState,
-        window: &mut Window,
-        cx: &mut App,
-    ) -> Self::PrepaintState {
-        self.element.prepaint(id, inspector_id, bounds, request_layout, window, cx)
-    }
-
-    fn paint(
-        &mut self,
-        id: Option<&GlobalElementId>,
-        inspector_id: Option<&InspectorElementId>,
-        bounds: Bounds<Pixels>,
-        request_layout: &mut Self::RequestLayoutState,
-        prepaint: &mut Self::PrepaintState,
-        window: &mut Window,
-        cx: &mut App,
-    ) {
-        self.element.paint(id, inspector_id, bounds, request_layout, prepaint, window, cx)
-    }
-}
-
-impl_into_element!([E: Element] Stateful<E>);
+impl_simple_element!(
+    for (E: Element) Stateful<E>,
+    state = (E::RequestLayoutState, E::PrepaintState),
+    id(this) => this.element.id(),
+    request_layout(this, gid, window, cx) => this.element.request_layout(gid, None, window, cx),
+    prepaint(this, gid, bounds, req, window, cx) => this.element.prepaint(gid, None, bounds, req, window, cx),
+    paint(this, gid, bounds, req, pre, window, cx) => this.element.paint(gid, None, bounds, req, pre, window, cx)
+);

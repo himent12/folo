@@ -187,8 +187,9 @@ impl ClickEvent {
     /// Returns the position of the click event.
     pub fn position(&self) -> Point<Pixels> {
         match self {
-            Self::Keyboard(e) => e.bounds.bottom_left(),
-            Self::Accessibility(bounds) => bounds.bottom_left(),
+            Self::Keyboard(KeyboardClickEvent { bounds, .. }) | Self::Accessibility(bounds) => {
+                bounds.bottom_left()
+            }
             Self::Mouse(e) => e.up.position,
         }
     }

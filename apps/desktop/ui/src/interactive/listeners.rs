@@ -25,12 +25,19 @@ pub(crate) enum ActiveTooltip {
 type TooltipState = Rc<RefCell<Option<ActiveTooltip>>>;
 type PrepaintHoverCheck = Rc<dyn Fn(Option<HitboxId>, &Window) -> bool>;
 
+fn swap_tooltip(slot: &TooltipState, next: Option<ActiveTooltip>) -> Option<ActiveTooltip> {
+    std::mem::replace(&mut *slot.borrow_mut(), next)
+}
+
 fn clear_active_tooltip(active_tooltip: &TooltipState, window: &mut Window) {
-    let prev = active_tooltip.borrow_mut().take();
+    let prev = swap_tooltip(active_tooltip, None);
     if matches!(prev, Some(ActiveTooltip::Visible { .. })) {
         window.refresh();
     }
-    drop(prev);
+}
+
+fn tooltip_input_idle(pending: &Rc<RefCell<Option<MouseDownEvent>>>, window: &Window) -> bool {
+    window.pressed_buttons.is_empty() && window.active_drag.is_none() && pending.borrow().is_none()
 }
 
 pub(crate) fn set_tooltip_on_window(
@@ -134,13 +141,7 @@ impl Interactivity {
                 let is_hovered = has_mouse_down.borrow().is_none()
                     && window.active_drag.is_none()
                     && hitbox.is_hovered(window);
-                let changed = {
-                    let mut was = was_hovered.borrow_mut();
-                    let changed = is_hovered != *was;
-                    *was = is_hovered;
-                    changed
-                };
-                if changed {
+                if std::mem::replace(&mut *was_hovered.borrow_mut(), is_hovered) != is_hovered {
                     hover_listener(&is_hovered, window, cx);
                 }
             });
@@ -259,9 +260,7 @@ impl Interactivity {
             let source_bounds = hitbox.bounds;
             move |source_hitbox: Option<HitboxId>, window: &Window| {
                 window.hovered.get()
-                    && window.pressed_buttons.is_empty()
-                    && window.active_drag.is_none()
-                    && pending.borrow().is_none()
+                    && tooltip_input_idle(&pending, window)
                     && match source_hitbox {
                         Some(id) => id.is_hovered(window),
                         None => source_bounds.contains(&window.mouse_position()),
@@ -271,14 +270,10 @@ impl Interactivity {
         let check_hovered: Rc<dyn Fn(&Window) -> bool> = Rc::new({
             let hitbox = hitbox.clone();
             move |window: &Window| {
-                window.pressed_buttons.is_empty()
-                    && window.active_drag.is_none()
-                    && pending_mouse_down.borrow().is_none()
-                    && hitbox.is_hovered(window)
+                tooltip_input_idle(&pending_mouse_down, window) && hitbox.is_hovered(window)
             }
         });
-        let source_hitbox = hitbox.id;
-        let tooltip_id = self.tooltip_id;
+        let (source_hitbox, tooltip_id) = (hitbox.id, self.tooltip_id);
 
         let tt_move = active_tooltip.clone();
         window.on_mouse_event(move |_: &MouseMoveEvent, phase, window, cx| {
@@ -293,17 +288,17 @@ impl Interactivity {
                 cx,
             )
         });
-        let tt_down = active_tooltip.clone();
-        window.on_mouse_event(move |_: &MouseDownEvent, _, window, _| {
-            if !tooltip_id.is_some_and(|id| id.is_hovered(window)) {
-                clear_active_tooltip(&tt_down, window);
-            }
-        });
-        window.on_mouse_event(move |_: &ScrollWheelEvent, _, window, _| {
-            if !tooltip_id.is_some_and(|id| id.is_hovered(window)) {
-                clear_active_tooltip(&active_tooltip, window);
-            }
-        });
+        macro_rules! dismiss_on {
+            ($($ev:ty),+) => {$(
+                let tt = active_tooltip.clone();
+                window.on_mouse_event(move |_: &$ev, _, window, _| {
+                    if !tooltip_id.is_some_and(|id| id.is_hovered(window)) {
+                        clear_active_tooltip(&tt, window);
+                    }
+                });
+            )+};
+        }
+        dismiss_on!(MouseDownEvent, ScrollWheelEvent);
     }
 
     pub(crate) fn paint_keyboard_listeners(&mut self, window: &mut Window) {
@@ -368,13 +363,7 @@ impl Interactivity {
                 if !delta.0.is_finite() || delta == Pixels::ZERO {
                     return current;
                 }
-                let min = if max.0.is_finite() && max.0 > 0.0 {
-                    -max
-                } else if max.0 == f32::INFINITY {
-                    Pixels(f32::NEG_INFINITY)
-                } else {
-                    Pixels::ZERO
-                };
+                let min = if max.0 > 0.0 { -max } else { Pixels::ZERO };
                 let next = current + delta;
                 if next.0.is_finite() {
                     next.clamp(min, Pixels::ZERO)
@@ -410,21 +399,9 @@ fn handle_tooltip_mouse_move(
     window: &mut Window,
     cx: &mut App,
 ) {
-    let (waiting, visible) = match active_tooltip.borrow().as_ref() {
-        None => (false, false),
-        Some(ActiveTooltip::WaitingForShow { .. }) => (true, false),
-        Some(ActiveTooltip::Visible { .. }) => (false, true),
-    };
-    if visible {
+    if active_tooltip.borrow().is_some() {
         if !check_is_hovered(window) {
             clear_active_tooltip(active_tooltip, window);
-        }
-        return;
-    }
-    if waiting {
-        if !check_is_hovered(window) {
-            let prev = active_tooltip.borrow_mut().take();
-            drop(prev);
         }
         return;
     }
@@ -444,8 +421,7 @@ fn handle_tooltip_mouse_move(
                 _ => return,
             };
             if !check_prepaint(latest_hitbox, window) {
-                let prev = active_tooltip.borrow_mut().take();
-                drop(prev);
+                swap_tooltip(&active_tooltip, None);
                 return;
             }
             let view = build_tooltip(window, cx);
@@ -456,15 +432,14 @@ fn handle_tooltip_mouse_move(
                 });
             let tooltip =
                 AnyTooltip { view, mouse_position: window.mouse_position(), check_visible_and_update };
-            let prev = active_tooltip.borrow_mut().replace(ActiveTooltip::Visible { tooltip });
-            drop(prev);
+            swap_tooltip(&active_tooltip, Some(ActiveTooltip::Visible { tooltip }));
             window.refresh();
         });
     });
-    let prev = active_tooltip
-        .borrow_mut()
-        .replace(ActiveTooltip::WaitingForShow { _task: task, source_hitbox: Some(source_hitbox) });
-    drop(prev);
+    swap_tooltip(
+        active_tooltip,
+        Some(ActiveTooltip::WaitingForShow { _task: task, source_hitbox: Some(source_hitbox) }),
+    );
 }
 
 fn check_tooltip_visible(
@@ -477,8 +452,7 @@ fn check_tooltip_visible(
     let Some(active_tooltip) = active_tooltip.upgrade() else { return false };
     let visible = matches!(active_tooltip.borrow().as_ref(), Some(ActiveTooltip::Visible { .. }));
     if visible && !check_prepaint(source_hitbox, window) {
-        let prev = active_tooltip.borrow_mut().take();
-        drop(prev);
+        swap_tooltip(&active_tooltip, None);
     }
     active_tooltip.borrow().is_some()
 }

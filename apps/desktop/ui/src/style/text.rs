@@ -1,7 +1,7 @@
 // Adapted from GPUI (Apache-2.0): crates/gpui/src/style.rs
 //! Text styles: `TextStyle` and its refinement, `HighlightStyle`, white space, overflow and alignment.
 
-use super::refine::{full_ty, refine_full, refine_part, refineable, refinement_ty};
+use super::refine::{refine_field, refineable};
 use crate::{
     AbsoluteLength, DefiniteLength, Font, FontFallbacks, FontFeatures, FontStyle, FontWeight, Hsla, Pixels,
     Rgba, SharedString, StrikethroughStyle, TextRun, UnderlineStyle, black, phi, rems,
@@ -31,12 +31,12 @@ refineable! {
     /// The properties that style text (they cascade from an element to its children).
     #[derive(Clone, Debug, PartialEq)]
     pub struct TextStyle / #[derive(Clone, Debug, Default, PartialEq)] TextStyleRefinement {
-        "The color of the text." plain color: Hsla,
-        "The font family." plain font_family: SharedString,
+        "The color of the text." plain color: Hsla = black(),
+        "The font family." plain font_family: SharedString = ".SystemUIFont".into(),
         "The font features." plain font_features: FontFeatures,
         "The fallback fonts." opt font_fallbacks: FontFallbacks,
-        "The font size, in pixels or rems." plain font_size: AbsoluteLength,
-        "The line height, in pixels or a fraction of the font size." plain line_height: DefiniteLength,
+        "The font size, in pixels or rems." plain font_size: AbsoluteLength = rems(1.).into(),
+        "The line height, in pixels or a fraction of the font size." plain line_height: DefiniteLength = phi(),
         "The font weight." plain font_weight: FontWeight,
         "The font style." plain font_style: FontStyle,
         "The background color of the text." opt background_color: Hsla,
@@ -46,28 +46,6 @@ refineable! {
         "Truncate the text if it overflows the element." opt text_overflow: TextOverflow,
         "How the text is aligned within the element." plain text_align: TextAlign,
         "The number of lines to show before truncating." opt line_clamp: usize,
-    }
-}
-
-impl Default for TextStyle {
-    fn default() -> Self {
-        TextStyle {
-            color: black(),
-            font_family: ".SystemUIFont".into(),
-            font_features: FontFeatures::default(),
-            font_fallbacks: None,
-            font_size: rems(1.).into(),
-            line_height: phi(),
-            font_weight: FontWeight::default(),
-            font_style: FontStyle::default(),
-            background_color: None,
-            underline: None,
-            strikethrough: None,
-            white_space: WhiteSpace::Normal,
-            text_overflow: None,
-            text_align: TextAlign::default(),
-            line_clamp: None,
-        }
     }
 }
 
@@ -156,12 +134,15 @@ impl Eq for HighlightStyle {}
 
 impl Hash for HighlightStyle {
     fn hash<H: Hasher>(&self, state: &mut H) {
-        self.color.hash(state);
-        self.font_weight.hash(state);
-        self.font_style.hash(state);
-        self.background_color.hash(state);
-        self.underline.hash(state);
-        self.strikethrough.hash(state);
+        (
+            self.color,
+            self.font_weight,
+            self.font_style,
+            self.background_color,
+            self.underline,
+            self.strikethrough,
+        )
+            .hash(state);
         state.write_u32(u32::from_be_bytes(self.fade_out.map(f32::to_be_bytes).unwrap_or_default()));
     }
 }

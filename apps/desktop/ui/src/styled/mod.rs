@@ -38,13 +38,10 @@ macro_rules! style_field_setters {
     )*};
 }
 
-macro_rules! underline_thickness_setters {
-    ($( $name:ident = $px:expr ),* $(,)?) => {$(
-        #[doc = concat!("A ", stringify!($px), " px underline.")]
-        fn $name(mut self) -> Self {
-            underline_of(&mut self).thickness = px($px);
-            self
-        }
+macro_rules! underline_setters {
+    ($( $doc:literal $name:ident => $field:ident = $val:expr ),* $(,)?) => {$(
+        #[doc = $doc]
+        fn $name(mut self) -> Self { underline_of(&mut self).$field = $val; self }
     )*};
 }
 
@@ -182,12 +179,14 @@ pub trait Styled: Sized {
         line_through: strikethrough = StrikethroughStyle { thickness: px(1.), ..Default::default() };
     }
 
-    underline_thickness_setters!(
-        text_decoration_0 = 0.,
-        text_decoration_1 = 1.,
-        text_decoration_2 = 2.,
-        text_decoration_4 = 4.,
-        text_decoration_8 = 8.,
+    underline_setters!(
+        "A 0. px underline." text_decoration_0 => thickness = px(0.),
+        "A 1. px underline." text_decoration_1 => thickness = px(1.),
+        "A 2. px underline." text_decoration_2 => thickness = px(2.),
+        "A 4. px underline." text_decoration_4 => thickness = px(4.),
+        "A 8. px underline." text_decoration_8 => thickness = px(8.),
+        "A straight underline." text_decoration_solid => wavy = false,
+        "A wavy underline." text_decoration_wavy => wavy = true,
     );
 
     style_field_setters! { style
@@ -197,6 +196,8 @@ pub trait Styled: Sized {
         "the opacity of this element and its children" opacity(opacity: f32) => opacity = opacity;
         "the number of grid columns" grid_cols(cols: u16) => grid_cols = cols;
         "the number of grid rows" grid_rows(rows: u16) => grid_rows = rows;
+        "the border color" border_color(border_color: impl Into<Hsla>) => border_color = border_color.into();
+        "the background fill" bg(fill: impl Into<Fill>) => background = fill.into();
     }
 
     style_field_setters! { text
@@ -213,18 +214,6 @@ pub trait Styled: Sized {
     /// No cursor (GPUI's signature takes, and ignores, a cursor style).
     fn cursor_none(self, _cursor: CursorStyle) -> Self {
         self.cursor(CursorStyle::None)
-    }
-
-    /// Sets the border color.
-    fn border_color<C: Into<Hsla>>(mut self, border_color: C) -> Self {
-        self.style().border_color = Some(border_color.into());
-        self
-    }
-
-    /// Sets the background fill.
-    fn bg<F: Into<Fill>>(mut self, fill: F) -> Self {
-        self.style().background = Some(fill.into());
-        self
     }
 
     /// One line of text, clipped, truncated with an ellipsis.
@@ -258,18 +247,6 @@ pub trait Styled: Sized {
     /// Sets the underline color.
     fn text_decoration_color(mut self, color: impl Into<Hsla>) -> Self {
         underline_of(&mut self).color = Some(color.into());
-        self
-    }
-
-    /// A straight underline.
-    fn text_decoration_solid(mut self) -> Self {
-        underline_of(&mut self).wavy = false;
-        self
-    }
-
-    /// A wavy underline.
-    fn text_decoration_wavy(mut self) -> Self {
-        underline_of(&mut self).wavy = true;
         self
     }
 

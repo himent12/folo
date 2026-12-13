@@ -19,74 +19,57 @@ pub trait Refineable: Clone {
     }
 }
 
-macro_rules! full_ty {
-    (plain $ty:ty) => { $ty };
-    (opt $ty:ty) => { Option<$ty> };
-    (nested $ty:ty => $rty:ty) => { $ty };
-}
-
-macro_rules! refinement_ty {
-    (plain $ty:ty) => { Option<$ty> };
-    (opt $ty:ty) => { Option<$ty> };
-    (nested $ty:ty => $rty:ty) => { $rty };
-}
-
-macro_rules! refine_full {
-    (plain, $full:expr, $part:expr) => {
-        if let Some(v) = &$part {
-            $full = v.clone();
-        }
-    };
-    (opt, $full:expr, $part:expr) => {
-        if let Some(v) = &$part {
-            $full = Some(v.clone());
-        }
-    };
-    (nested, $full:expr, $part:expr) => {
-        $crate::style::Refineable::refine(&mut $full, &$part)
-    };
-}
-
-macro_rules! refine_part {
-    (nested, $full:expr, $part:expr) => {
-        $crate::style::Refineable::refine(&mut $full, &$part)
-    };
-    ($kind:ident, $full:expr, $part:expr) => {
-        if let Some(v) = &$part {
-            $full = Some(v.clone());
-        }
-    };
+macro_rules! refine_field {
+    (full_ty plain $ty:ty) => { $ty };
+    (full_ty opt $ty:ty) => { Option<$ty> };
+    (full_ty nested $ty:ty => $rty:ty) => { $ty };
+    (ref_ty plain $ty:ty) => { Option<$ty> };
+    (ref_ty opt $ty:ty) => { Option<$ty> };
+    (ref_ty nested $ty:ty => $rty:ty) => { $rty };
+    (default) => { Default::default() };
+    (default $expr:expr) => { $expr };
+    (full plain, $full:expr, $part:expr) => { if let Some(v) = &$part { $full = v.clone(); } };
+    (full opt, $full:expr, $part:expr) => { if let Some(v) = &$part { $full = Some(v.clone()); } };
+    (full nested, $full:expr, $part:expr) => { $crate::style::Refineable::refine(&mut $full, &$part) };
+    (part nested, $full:expr, $part:expr) => { $crate::style::Refineable::refine(&mut $full, &$part) };
+    (part $kind:ident, $full:expr, $part:expr) => { if let Some(v) = &$part { $full = Some(v.clone()); } };
 }
 
 macro_rules! refineable {
     (
         $(#[$attr:meta])*
         pub struct $name:ident / $(#[$rattr:meta])* $refinement:ident {
-            $( $fdoc:literal $kind:ident $field:ident : $ty:ty $(=> $rty:ty)? ),* $(,)?
+            $( $fdoc:literal $kind:ident $field:ident : $ty:ty $(=> $rty:ty)? $(= $def:expr)? ),* $(,)?
         }
     ) => {
         $(#[$attr])*
         pub struct $name {
-            $( #[doc = $fdoc] pub $field: full_ty!($kind $ty $(=> $rty)?), )*
+            $( #[doc = $fdoc] pub $field: refine_field!(full_ty $kind $ty $(=> $rty)?), )*
+        }
+
+        impl Default for $name {
+            fn default() -> Self {
+                Self { $( $field: refine_field!(default $($def)?), )* }
+            }
         }
 
         #[doc = concat!("A refinement of [`", stringify!($name), "`]: each field `Some` where it overrides.")]
         $(#[$rattr])*
         pub struct $refinement {
-            $( #[doc = $fdoc] pub $field: refinement_ty!($kind $ty $(=> $rty)?), )*
+            $( #[doc = $fdoc] pub $field: refine_field!(ref_ty $kind $ty $(=> $rty)?), )*
         }
 
         impl $crate::style::Refineable for $name {
             type Refinement = $refinement;
             fn refine(&mut self, refinement: &$refinement) {
-                $( refine_full!($kind, self.$field, refinement.$field); )*
+                $( refine_field!(full $kind, self.$field, refinement.$field); )*
             }
         }
 
         impl $crate::style::Refineable for $refinement {
             type Refinement = $refinement;
             fn refine(&mut self, refinement: &$refinement) {
-                $( refine_part!($kind, self.$field, refinement.$field); )*
+                $( refine_field!(part $kind, self.$field, refinement.$field); )*
             }
         }
 
@@ -99,7 +82,7 @@ macro_rules! refineable {
     };
 }
 
-pub(crate) use {full_ty, refine_full, refine_part, refineable, refinement_ty};
+pub(crate) use {refine_field, refineable};
 
 macro_rules! geometry_refinement {
     ($( $(#[$attr:meta])* $ty:ident => $refinement:ident { $($field:ident),+ } )*) => {$(

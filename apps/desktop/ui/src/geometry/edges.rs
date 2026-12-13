@@ -27,24 +27,24 @@ impl<T: Clone + Debug + Default + PartialEq> Edges<T> {
     }
 }
 
+macro_rules! impl_edges_zero {
+    ($($t:ty),+) => {$(
+        impl Edges<$t> {
+            /// Sets all edges to zero.
+            pub fn zero() -> Self { Self::all(px(0.).into()) }
+        }
+    )+};
+}
+impl_edges_zero!(Length, DefiniteLength, AbsoluteLength);
+
 impl Edges<Length> {
     /// Sets all edges to `auto`.
     pub fn auto() -> Self {
         Self::all(Length::Auto)
     }
-
-    /// Sets all edges to zero.
-    pub fn zero() -> Self {
-        Self::all(px(0.).into())
-    }
 }
 
 impl Edges<DefiniteLength> {
-    /// Sets all edges to zero.
-    pub fn zero() -> Self {
-        Self::all(px(0.).into())
-    }
-
     /// Converts the `DefiniteLength` to `Pixels` based on the parent size and the REM size.
     pub fn to_pixels(self, parent_size: Size<AbsoluteLength>, rem_size: Pixels) -> Edges<Pixels> {
         Edges {
@@ -53,12 +53,5 @@ impl Edges<DefiniteLength> {
             bottom: self.bottom.to_pixels(parent_size.height, rem_size),
             left: self.left.to_pixels(parent_size.width, rem_size),
         }
-    }
-}
-
-impl Edges<AbsoluteLength> {
-    /// Sets all edges to zero.
-    pub fn zero() -> Self {
-        Self::all(px(0.).into())
     }
 }

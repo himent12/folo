@@ -300,34 +300,31 @@ impl ScrollHandleState {
     pub(crate) fn scroll_to_active_item(&mut self) {
         let Some((index, strategy)) = self.active_item else { return };
         let Some(bounds) = self.child_bounds.get(index).copied() else { return };
-        let container = self.bounds;
-        let overflow = self.overflow;
-        {
-            let mut offset = self.offset.borrow_mut();
-            let fit_axis = |cur: &mut Pixels, b_lo: Pixels, b_hi: Pixels, c_lo: Pixels, c_hi: Pixels| {
-                if b_lo + *cur < c_lo {
-                    *cur = c_lo - b_lo;
-                } else if b_hi + *cur > c_hi {
-                    *cur = c_hi - b_hi;
-                }
-            };
-            if overflow.y == Overflow::Scroll {
-                match strategy {
-                    ScrollToStrategy::FirstVisible => fit_axis(
-                        &mut offset.y,
-                        bounds.top(),
-                        bounds.bottom(),
-                        container.top(),
-                        container.bottom(),
-                    ),
-                    ScrollToStrategy::Top => offset.y = container.top() - bounds.top(),
-                }
+        self.active_item = None;
+        let (container, overflow) = (self.bounds, self.overflow);
+        let mut offset = self.offset.borrow_mut();
+        let fit_axis = |cur: &mut Pixels, b_lo: Pixels, b_hi: Pixels, c_lo: Pixels, c_hi: Pixels| {
+            if b_lo + *cur < c_lo {
+                *cur = c_lo - b_lo;
+            } else if b_hi + *cur > c_hi {
+                *cur = c_hi - b_hi;
             }
-            if overflow.x == Overflow::Scroll {
-                fit_axis(&mut offset.x, bounds.left(), bounds.right(), container.left(), container.right());
+        };
+        if overflow.y == Overflow::Scroll {
+            match strategy {
+                ScrollToStrategy::FirstVisible => fit_axis(
+                    &mut offset.y,
+                    bounds.top(),
+                    bounds.bottom(),
+                    container.top(),
+                    container.bottom(),
+                ),
+                ScrollToStrategy::Top => offset.y = container.top() - bounds.top(),
             }
         }
-        self.active_item = None;
+        if overflow.x == Overflow::Scroll {
+            fit_axis(&mut offset.x, bounds.left(), bounds.right(), container.left(), container.right());
+        }
     }
 }
 
@@ -341,6 +338,15 @@ macro_rules! mouse_listener_methods {
         fn $name(mut self, $($btn: MouseButton,)? listener: impl Fn(&$event, &mut Window, &mut App) + 'static) -> Self {
             self.interactivity().$field.push(Box::new(move |$e, $phase, $hitbox, $win, cx| {
                 if $cond { listener($e, $win, cx) }
+            }));
+            self
+        }
+    )*};
+    (key $( $doc:literal $name:ident => $want:ident; )*) => {$(
+        #[doc = $doc]
+        fn $name(mut self, listener: impl Fn(&KeyDownEvent, &mut Window, &mut App) + 'static) -> Self {
+            self.interactivity().key_down_listeners.push(Box::new(move |e, phase, w, cx| {
+                if phase == DispatchPhase::$want { listener(e, w, cx) }
             }));
             self
         }
@@ -366,37 +372,32 @@ pub trait InteractiveElement: Sized {
 
     /// Exposes a static, public name and role to Windows UI Automation. Requires a tracked
     /// focus handle. Commands require a click listener to be enabled. Pass only public values.
-    fn accessible(self, name: &'static str, role: AccessibleRole) -> Self {
+    #[cfg_attr(not(windows), allow(unused_mut))]
+    fn accessible(mut self, name: &'static str, role: AccessibleRole) -> Self {
         #[cfg(windows)]
         {
-            let mut el = self;
-            el.interactivity().accessible = Some(AccessibleControl { name, role, setter: None });
-            el
+            self.interactivity().accessible = Some(AccessibleControl { name, role, setter: None });
         }
         #[cfg(not(windows))]
-        {
-            let _ = (name, role);
-            self
-        }
+        let _ = (name, role);
+        self
     }
 
     /// Makes a previously declared accessible number or slider writable.
-    fn on_accessible_value(self, setter: impl Fn(&AccessibleValue, &mut Window, &mut App) + 'static) -> Self {
+    #[cfg_attr(not(windows), allow(unused_mut))]
+    fn on_accessible_value(
+        mut self,
+        setter: impl Fn(&AccessibleValue, &mut Window, &mut App) + 'static,
+    ) -> Self {
         #[cfg(windows)]
+        if let Some(control) = &mut self.interactivity().accessible
+            && matches!(control.role, AccessibleRole::Slider { .. } | AccessibleRole::Number { .. })
         {
-            let mut el = self;
-            if let Some(control) = &mut el.interactivity().accessible
-                && matches!(control.role, AccessibleRole::Slider { .. } | AccessibleRole::Number { .. })
-            {
-                control.setter = Some(Rc::new(setter));
-            }
-            el
+            control.setter = Some(Rc::new(setter));
         }
         #[cfg(not(windows))]
-        {
-            let _ = setter;
-            self
-        }
+        let _ = setter;
+        self
     }
 
     /// Tracks a focus handle (focus styles, key dispatch, tab stops).
@@ -487,24 +488,9 @@ pub trait InteractiveElement: Sized {
         self
     }
 
-    /// Bubble-phase key down when the element is on the focus path.
-    fn on_key_down(mut self, listener: impl Fn(&KeyDownEvent, &mut Window, &mut App) + 'static) -> Self {
-        self.interactivity().key_down_listeners.push(Box::new(move |e, phase, w, cx| {
-            if phase == DispatchPhase::Bubble {
-                listener(e, w, cx)
-            }
-        }));
-        self
-    }
-
-    /// Capture-phase key down when the element is on the focus path.
-    fn capture_key_down(mut self, listener: impl Fn(&KeyDownEvent, &mut Window, &mut App) + 'static) -> Self {
-        self.interactivity().key_down_listeners.push(Box::new(move |e, phase, w, cx| {
-            if phase == DispatchPhase::Capture {
-                listener(e, w, cx)
-            }
-        }));
-        self
+    mouse_listener_methods! { key
+        "Bubble-phase key down when the element is on the focus path." on_key_down => Bubble;
+        "Capture-phase key down when the element is on the focus path." capture_key_down => Capture;
     }
 
     /// A `T` (`ExternalPaths` for files) dropped on the element.

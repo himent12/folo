@@ -107,8 +107,8 @@ impl Debug for ScaledPixels {
 }
 
 impl_float_unit_ops!(Pixels, ScaledPixels);
-impl_unit_ops!(Radians: f32, Percentage: f32, Pixels: f32, DevicePixels: i32, ScaledPixels: f32);
-impl_neg_and_div_assign!(Radians: f32, Percentage: f32, Pixels: f32, ScaledPixels: f32);
+impl_unit_ops!(base DevicePixels: i32);
+impl_unit_ops!(signed Radians: f32, Percentage: f32, Pixels: f32, ScaledPixels: f32);
 
 impl_from_casts! {
     Percentage => Radians : |v| radians(v.0 * std::f32::consts::PI * 2.0),

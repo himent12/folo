@@ -64,11 +64,6 @@ impl Borrow<str> for SharedString {
         self.as_str()
     }
 }
-impl PartialEq for SharedString {
-    fn eq(&self, other: &Self) -> bool {
-        self.as_str() == other.as_str()
-    }
-}
 impl Eq for SharedString {}
 impl PartialOrd for SharedString {
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
@@ -104,6 +99,7 @@ macro_rules! impl_str_eq {
     )*};
 }
 impl_str_eq! {
+    SharedString = SharedString : |a, b| a.as_str() == b.as_str(),
     SharedString = String : |a, b| a.as_str() == b,
     String = SharedString : |a, b| a == b.as_str(),
     SharedString = str : |a, b| a.as_str() == b,

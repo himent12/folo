@@ -13,7 +13,7 @@ pub use refine::*;
 pub use text::*;
 pub use to_taffy::{AvailableSpace, ToTaffy};
 
-use refine::{full_ty, refine_full, refine_part, refineable, refinement_ty};
+use refine::{refine_field, refineable};
 
 use crate::{
     AbsoluteLength, BorderStyle, Bounds, Corners, CursorStyle, DefiniteLength, DevicePixels, Edges, Fill,
@@ -50,17 +50,15 @@ impl ObjectFit {
             size: new_size,
         };
         let wider = bounds.size.width / bounds.size.height > img.width / img.height;
+        let fit = |by_h| centered(if by_h { fit_h() } else { fit_w() });
         match self {
             ObjectFit::Fill => bounds,
-            ObjectFit::Contain => centered(if wider { fit_h() } else { fit_w() }),
-            ObjectFit::Cover => centered(if wider { fit_w() } else { fit_h() }),
-            ObjectFit::ScaleDown => {
-                if img.width > bounds.size.width || img.height > bounds.size.height {
-                    centered(if wider { fit_h() } else { fit_w() })
-                } else {
-                    centered(img)
-                }
+            ObjectFit::Contain => fit(wider),
+            ObjectFit::Cover => fit(!wider),
+            ObjectFit::ScaleDown if img.width > bounds.size.width || img.height > bounds.size.height => {
+                fit(wider)
             }
+            ObjectFit::ScaleDown => centered(img),
             ObjectFit::None => Bounds { origin: bounds.origin, size: img },
         }
     }
@@ -93,17 +91,17 @@ refineable! {
     /// The CSS-like style of an element, set through the [`Styled`](crate::Styled) methods.
     #[derive(Clone, Debug)]
     pub struct Style / #[derive(Clone, Debug, Default, PartialEq)] StyleRefinement {
-        "The layout algorithm for the children." plain display: Display,
+        "The layout algorithm for the children." plain display: Display = Display::Block,
         "Whether the element is painted." plain visibility: Visibility,
         "How overflowing children affect layout (and whether they are clipped)." nested overflow: Point<Overflow> => PointRefinement<Overflow>,
         "Space reserved for the scrollbars of `Overflow::Scroll` nodes." plain scrollbar_width: AbsoluteLength,
         "Whether both axes may scroll at the same time." plain allow_concurrent_scroll: bool,
         "Whether scrolling is restricted to the axis the wheel indicates (shift for x)." plain restrict_scroll_to_axis: bool,
         "What `inset` is relative to." plain position: Position,
-        "Offsets from the position the layout gives." nested inset: Edges<Length> => EdgesRefinement<Length>,
-        "The initial size." nested size: Size<Length> => SizeRefinement<Length>,
-        "The minimum size." nested min_size: Size<Length> => SizeRefinement<Length>,
-        "The maximum size." nested max_size: Size<Length> => SizeRefinement<Length>,
+        "Offsets from the position the layout gives." nested inset: Edges<Length> => EdgesRefinement<Length> = Edges::auto(),
+        "The initial size." nested size: Size<Length> => SizeRefinement<Length> = Size::auto(),
+        "The minimum size." nested min_size: Size<Length> => SizeRefinement<Length> = Size::auto(),
+        "The maximum size." nested max_size: Size<Length> => SizeRefinement<Length> = Size::auto(),
         "The preferred aspect ratio (width divided by height)." opt aspect_ratio: f32,
         "The margin on each side." nested margin: Edges<Length> => EdgesRefinement<Length>,
         "The padding on each side." nested padding: Edges<DefiniteLength> => EdgesRefinement<DefiniteLength>,
@@ -115,9 +113,9 @@ refineable! {
         "The gaps between children." nested gap: Size<DefiniteLength> => SizeRefinement<DefiniteLength>,
         "The main axis direction." plain flex_direction: FlexDirection,
         "Whether children wrap onto several lines." plain flex_wrap: FlexWrap,
-        "The initial main-axis size." plain flex_basis: Length,
+        "The initial main-axis size." plain flex_basis: Length = Length::Auto,
         "How much this element grows into free space (0 by default)." plain flex_grow: f32,
-        "How much this element shrinks when space is short (1 by default)." plain flex_shrink: f32,
+        "How much this element shrinks when space is short (1 by default)." plain flex_shrink: f32 = 1.0,
         "The fill." opt background: Fill,
         "The border color." opt border_color: Hsla,
         "Solid or dashed borders." plain border_style: BorderStyle,
@@ -128,48 +126,6 @@ refineable! {
         "The opacity of this element and its children." opt opacity: f32,
         "The number of grid columns (Tailwind `grid-cols-<n>`)." opt grid_cols: u16,
         "The number of grid rows (Tailwind `grid-rows-<n>`)." opt grid_rows: u16,
-    }
-}
-
-impl Default for Style {
-    fn default() -> Self {
-        Style {
-            display: Display::Block,
-            visibility: Visibility::Visible,
-            overflow: Point { x: Overflow::Visible, y: Overflow::Visible },
-            allow_concurrent_scroll: false,
-            restrict_scroll_to_axis: false,
-            scrollbar_width: AbsoluteLength::default(),
-            position: Position::Relative,
-            inset: Edges::auto(),
-            margin: Edges::<Length>::zero(),
-            padding: Edges::<DefiniteLength>::zero(),
-            border_widths: Edges::<AbsoluteLength>::zero(),
-            size: Size::auto(),
-            min_size: Size::auto(),
-            max_size: Size::auto(),
-            aspect_ratio: None,
-            gap: Size::default(),
-            align_items: None,
-            align_self: None,
-            align_content: None,
-            justify_content: None,
-            flex_direction: FlexDirection::Row,
-            flex_wrap: FlexWrap::NoWrap,
-            flex_grow: 0.0,
-            flex_shrink: 1.0,
-            flex_basis: Length::Auto,
-            background: None,
-            border_color: None,
-            border_style: BorderStyle::default(),
-            corner_radii: Corners::default(),
-            box_shadow: Vec::new(),
-            text: TextStyleRefinement::default(),
-            mouse_cursor: None,
-            opacity: None,
-            grid_rows: None,
-            grid_cols: None,
-        }
     }
 }
 

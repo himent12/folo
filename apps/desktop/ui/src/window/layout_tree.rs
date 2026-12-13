@@ -456,8 +456,9 @@ fn hash_style(s: &Style, h: &mut FxHasher) {
     for r in [s.padding, s.border] {
         [r.left, r.right, r.top, r.bottom].into_iter().for_each(|v| raw(v.into_raw()));
     }
-    raw(s.gap.width.into_raw());
-    raw(s.gap.height.into_raw());
+    [s.gap.width, s.gap.height].into_iter().for_each(|v| raw(v.into_raw()));
+    let opt_u8 = |o: Option<taffy::AlignItems>| o.map_or(255, |v| v as u8);
+    let opt_c = |o: Option<taffy::AlignContent>| o.map_or(255, |v| v as u8);
     for b in [
         s.display as u8,
         s.position as u8,
@@ -465,10 +466,10 @@ fn hash_style(s: &Style, h: &mut FxHasher) {
         s.overflow.y as u8,
         s.flex_direction as u8,
         s.flex_wrap as u8,
-        s.align_items.map_or(255, |v| v as u8),
-        s.align_self.map_or(255, |v| v as u8),
-        s.align_content.map_or(255, |v| v as u8),
-        s.justify_content.map_or(255, |v| v as u8),
+        opt_u8(s.align_items),
+        opt_u8(s.align_self),
+        opt_c(s.align_content),
+        opt_c(s.justify_content),
     ] {
         h.write_u8(b);
     }
@@ -570,46 +571,20 @@ impl taffy::CacheTree for View<'_> {
 }
 
 macro_rules! impl_taffy_container {
-    ($trait:ident, $c_ty:ident, $i_ty:ident, $c_fn:ident, $i_fn:ident) => {
+    ($( $trait:ident : $c_ty:ident, $i_ty:ident, $c_fn:ident, $i_fn:ident );* $(;)?) => {$(
         impl taffy::$trait for View<'_> {
-            type $c_ty<'a>
-                = &'a Style
-            where
-                Self: 'a;
-            type $i_ty<'a>
-                = &'a Style
-            where
-                Self: 'a;
-            fn $c_fn(&self, node: NodeId) -> Self::$c_ty<'_> {
-                &self.tree.nodes[usize::from(node)].style
-            }
-            fn $i_fn(&self, child: NodeId) -> Self::$i_ty<'_> {
-                &self.tree.nodes[usize::from(child)].style
-            }
+            type $c_ty<'a> = &'a Style where Self: 'a;
+            type $i_ty<'a> = &'a Style where Self: 'a;
+            fn $c_fn(&self, node: NodeId) -> Self::$c_ty<'_> { &self.tree.nodes[usize::from(node)].style }
+            fn $i_fn(&self, child: NodeId) -> Self::$i_ty<'_> { &self.tree.nodes[usize::from(child)].style }
         }
-    };
+    )*};
 }
-impl_taffy_container!(
-    LayoutBlockContainer,
-    BlockContainerStyle,
-    BlockItemStyle,
-    get_block_container_style,
-    get_block_child_style
-);
-impl_taffy_container!(
-    LayoutFlexboxContainer,
-    FlexboxContainerStyle,
-    FlexboxItemStyle,
-    get_flexbox_container_style,
-    get_flexbox_child_style
-);
-impl_taffy_container!(
-    LayoutGridContainer,
-    GridContainerStyle,
-    GridItemStyle,
-    get_grid_container_style,
-    get_grid_child_style
-);
+impl_taffy_container! {
+    LayoutBlockContainer: BlockContainerStyle, BlockItemStyle, get_block_container_style, get_block_child_style;
+    LayoutFlexboxContainer: FlexboxContainerStyle, FlexboxItemStyle, get_flexbox_container_style, get_flexbox_child_style;
+    LayoutGridContainer: GridContainerStyle, GridItemStyle, get_grid_container_style, get_grid_child_style;
+}
 
 impl taffy::RoundTree for View<'_> {
     fn get_unrounded_layout(&self, node: NodeId) -> Layout {
@@ -694,23 +669,26 @@ impl Window {
         self.request_layout_ref(&style, children)
     }
 
-    pub(crate) fn request_layout_ref(
+    fn add_layout_node(
         &mut self,
         style: &UiStyle,
         children: impl IntoIterator<Item = LayoutId>,
+        measured: Option<Measured>,
     ) -> LayoutId {
         let (rem, scale, fgen) = (self.rem_size(), self.scale_factor(), self.text_system.font_generation());
         let eng = self.layout_engine_mut();
         let taffy_style = style.to_taffy(rem, scale);
         eng.child_buffer.clear();
         eng.child_buffer.extend(children.into_iter().map(|id| id.0));
-        LayoutId(eng.tree.add(taffy_style, &eng.child_buffer, None, scale, fgen))
+        LayoutId(eng.tree.add(taffy_style, &eng.child_buffer, measured, scale, fgen))
     }
 
-    fn request_measured_inner(&mut self, style: &UiStyle, measured: Measured) -> LayoutId {
-        let (rem, scale, fgen) = (self.rem_size(), self.scale_factor(), self.text_system.font_generation());
-        let taffy_style = style.to_taffy(rem, scale);
-        LayoutId(self.layout_engine_mut().tree.add(taffy_style, &[], Some(measured), scale, fgen))
+    pub(crate) fn request_layout_ref(
+        &mut self,
+        style: &UiStyle,
+        children: impl IntoIterator<Item = LayoutId>,
+    ) -> LayoutId {
+        self.add_layout_node(style, children, None)
     }
 
     /// Adds a leaf whose size `measure` computes from known dimensions and available space.
@@ -724,12 +702,16 @@ impl Window {
             ) -> crate::Size<Pixels>
             + 'static,
     {
-        self.request_measured_inner(&style, Measured { measure: Box::new(measure), key: None, reset: None })
+        self.add_layout_node(
+            &style,
+            None,
+            Some(Measured { measure: Box::new(measure), key: None, reset: None }),
+        )
     }
 
     pub(crate) fn request_keyed_measured_layout(
         &mut self,
-        style: UiStyle,
+        style: impl std::borrow::Borrow<UiStyle>,
         key: MeasureKey,
         reset: impl Fn() + 'static,
         measure: impl FnMut(
@@ -740,25 +722,10 @@ impl Window {
         ) -> crate::Size<Pixels>
         + 'static,
     ) -> LayoutId {
-        self.request_keyed_measured_layout_ref(&style, key, reset, measure)
-    }
-
-    pub(crate) fn request_keyed_measured_layout_ref(
-        &mut self,
-        style: &UiStyle,
-        key: MeasureKey,
-        reset: impl Fn() + 'static,
-        measure: impl FnMut(
-            crate::Size<Option<Pixels>>,
-            crate::Size<AvailableSpace>,
-            &mut Window,
-            &mut App,
-        ) -> crate::Size<Pixels>
-        + 'static,
-    ) -> LayoutId {
-        self.request_measured_inner(
-            style,
-            Measured { measure: Box::new(measure), key: Some(key), reset: Some(Box::new(reset)) },
+        self.add_layout_node(
+            style.borrow(),
+            None,
+            Some(Measured { measure: Box::new(measure), key: Some(key), reset: Some(Box::new(reset)) }),
         )
     }
 

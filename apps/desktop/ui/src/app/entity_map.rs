@@ -34,6 +34,7 @@ impl fmt::Display for EntityId {
     }
 }
 
+#[derive(Default)]
 pub(crate) struct EntityRefCounts {
     pub(crate) counts: HashMap<EntityId, AtomicUsize>,
     pub(crate) dropped_entity_ids: Vec<EntityId>,
@@ -53,14 +54,7 @@ pub(crate) struct Lease<T> {
 
 impl EntityMap {
     pub(crate) fn new() -> Self {
-        EntityMap {
-            entities: HashMap::new(),
-            ref_counts: Arc::new(RwLock::new(EntityRefCounts {
-                counts: HashMap::new(),
-                dropped_entity_ids: Vec::new(),
-            })),
-            next_id: AtomicU64::new(1),
-        }
+        EntityMap { entities: HashMap::new(), ref_counts: Arc::default(), next_id: AtomicU64::new(1) }
     }
 
     pub(crate) fn reserve<T: 'static>(&self) -> Entity<T> {
@@ -309,21 +303,19 @@ impl AnyWeakEntity {
         let counts = ref_counts.read();
         let count = counts.counts.get(&self.entity_id)?;
         let mut current = count.load(SeqCst);
-        loop {
-            if current == 0 {
-                return None;
-            }
+        while current > 0 {
             match count.compare_exchange_weak(current, current + 1, SeqCst, SeqCst) {
-                Ok(_) => break,
+                Ok(_) => {
+                    return Some(AnyEntity {
+                        entity_id: self.entity_id,
+                        entity_type: self.entity_type,
+                        entity_map: self.entity_ref_counts.clone(),
+                    });
+                }
                 Err(actual) => current = actual,
             }
         }
-        drop(counts);
-        Some(AnyEntity {
-            entity_id: self.entity_id,
-            entity_type: self.entity_type,
-            entity_map: self.entity_ref_counts.clone(),
-        })
+        None
     }
 }
 
