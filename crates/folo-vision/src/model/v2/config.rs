@@ -39,6 +39,9 @@ pub struct FoloV2Config {
     pub in_channels: usize,
     /// DFL bins per box side (default `16`, giving `4 * reg_max = 64` box channels).
     pub reg_max: usize,
+    /// Pixels subtracted from each predicted side distance (0 through 4).
+    #[serde(default)]
+    pub dfl_margin: u32,
     /// Detection head strides (default `[8, 16, 32]`).
     pub strides: [u32; 3],
     /// Detection head mode (`O2m` or dual `O2m + O2o` with `PeakSuppress`).
@@ -84,6 +87,7 @@ impl FoloV2Config {
             num_classes,
             in_channels: 3,
             reg_max: 16,
+            dfl_margin: 0,
             strides: [8, 16, 32],
             head: HeadMode::O2m,
             iou_head: false,
@@ -133,6 +137,7 @@ impl FoloV2Config {
         mc.in_channels = self.in_channels;
         mc.strides = self.strides.to_vec();
         mc.reg_max = self.reg_max as u32;
+        mc.dfl_margin = self.dfl_margin;
         mc.head = self.head.as_str().into();
         mc.bn_eps = self.bn_eps;
         mc.bn_momentum = self.bn_momentum;
@@ -167,6 +172,7 @@ impl FoloV2Config {
             num_classes: mc.num_classes,
             in_channels: mc.in_channels,
             reg_max: mc.reg_max as usize,
+            dfl_margin: mc.dfl_margin,
             strides,
             head,
             iou_head: mc.iou_head.unwrap_or(false),
@@ -203,6 +209,7 @@ impl FoloV2Config {
         check!(self.num_classes > 0, "num_classes must be positive");
         check!(self.in_channels > 0, "in_channels must be positive");
         check!(self.reg_max >= 2, "reg_max must be at least 2, got {}", self.reg_max);
+        check!(self.dfl_margin <= 4, "dfl_margin must be in 0..=4, got {}", self.dfl_margin);
         check!(
             self.bn_eps.is_finite() && self.bn_eps > 0.0,
             "bn_eps must be finite and > 0, got {}",

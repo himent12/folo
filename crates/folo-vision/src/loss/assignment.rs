@@ -540,6 +540,7 @@ mod tests {
                 points: (0..w).map(|x| [x as f32 + off, 0.5]).collect(),
                 strides: vec![stride as f32; w],
                 levels: vec![AnchorLevel { stride, height: 1, width: w, start: 0 }],
+                dfl_margin: 0,
             };
             assert_bit_exact(
                 &Tensor::zeros([1, 4 * r, w]),

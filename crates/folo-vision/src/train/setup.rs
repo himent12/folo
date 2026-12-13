@@ -146,10 +146,13 @@ impl Trainer {
     /// A new run of `cfg` on `data`.
     pub fn new(cfg: TrainConfig, data: TrainData, opts: TrainOptions) -> Result<Self> {
         let weights = opts.weights.clone();
-        let cfg = TrainConfig { transfer: weights.is_some(), ..cfg };
+        let mut cfg = TrainConfig { transfer: weights.is_some(), ..cfg };
         validate_setup(&cfg, &data, &opts)?;
         let opened =
             weights.as_ref().map(|w| Ok::<_, Error>((w.clone(), ModelFile::open(w)?))).transpose()?;
+        if let Some((_, file)) = &opened {
+            cfg.dfl_margin.get_or_insert(file.metadata().config.dfl_margin);
+        }
         let v2_mc = opened.as_ref().and_then(|(_, file)| {
             let (src, scale) = (&file.metadata().config, cfg.scale().ok()?);
             (cfg.is_v2() && src.is_v2() && src.scale == scale).then(|| {
@@ -345,7 +348,7 @@ impl Trainer {
             amp_support(device)?;
         }
 
-        let mconf = match resume_mconf {
+        let mut mconf = match resume_mconf {
             Some(mc) => mc.clone(),
             None => {
                 let mut mc = if cfg.is_v2() {
@@ -360,6 +363,9 @@ impl Trainer {
                 mc
             }
         };
+        if !is_resume {
+            mconf.dfl_margin = cfg.dfl_margin.unwrap_or_default();
+        }
         let auto_batch_plan = (!is_resume && cfg.auto_batch)
             .then(|| apply_auto_batch(&mut cfg, &mconf, device, n_train, nc, &mut pending_logs))
             .transpose()?

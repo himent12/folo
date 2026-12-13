@@ -228,6 +228,13 @@ macro_rules! impl_model_io {
                 file: &folo_nn::io::ModelFile,
                 opts: folo_nn::io::LoadOptions,
             ) -> folo_nn::Result<folo_nn::io::LoadReport> {
+                let source_margin = file.metadata().config.dfl_margin;
+                let target_margin = self.config().dfl_margin;
+                if opts.strict && source_margin != target_margin {
+                    return Err(folo_nn::Error::Load(format!(
+                        "dfl_margin mismatch (file {source_margin}, model {target_margin}). Use partial loading for transfer."
+                    )));
+                }
                 crate::model::io::load_checked(
                     self,
                     self.fused,

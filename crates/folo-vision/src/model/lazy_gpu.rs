@@ -224,6 +224,7 @@ pub(crate) fn run_gpu_candidates_plan(
     h: usize,
     w: usize,
     strides: [u32; 3],
+    margin: u32,
     rm: usize,
     o2o: bool,
     wants: DflWants,
@@ -258,7 +259,7 @@ pub(crate) fn run_gpu_candidates_plan(
     if out.is_empty() {
         return dense_fn(unsited);
     }
-    let (cands, fits) = read_sites_for_strides(&out, strides, h, w, wants, want_strides)?;
+    let (cands, fits) = read_sites_for_strides(&out, strides, h, w, wants, want_strides, margin)?;
     if fits.iter().all(|&f| f) {
         return Ok(cands);
     }
@@ -311,6 +312,7 @@ impl FoloModel {
             h,
             w,
             strides,
+            self.config.dfl_margin,
             self.head.reg_max,
             o2o,
             wants,
@@ -393,6 +395,7 @@ pub(crate) fn read_sites_for_strides(
     w: usize,
     wants: DflWants,
     want_strides: bool,
+    margin: u32,
 ) -> Result<(Vec<ImageCandidates>, Vec<bool>)> {
     let mut start = 0usize;
     let layout: Vec<(usize, f32, usize)> = strides
@@ -429,7 +432,7 @@ pub(crate) fn read_sites_for_strides(
         let rec = &row[..rec_words];
         let n = (rec[0] as usize).min((rec_words - 2) / 7);
         let fit = rec[1] == 0;
-        let list = candidates_of_records(&rec[2..2 + 7 * n]);
+        let list = candidates_of_records(&rec[2..2 + 7 * n], margin);
         let strides = (want_strides && fit)
             .then(|| list.iter().map(|c| stride_of(&layout, c.anchor as usize)).collect());
         cands.push(ImageCandidates { cands: list, strides, ..ImageCandidates::default() });

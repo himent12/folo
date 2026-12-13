@@ -37,6 +37,18 @@ pub struct Cxcywh {
 }
 
 impl Xyxy {
+    /// Convert an expanded DFL box to image coordinates before suppression.
+    /// Preserve the centre when a short prediction leaves less than half a pixel.
+    #[inline]
+    pub fn remove_dfl_margin(self, margin: u32) -> Self {
+        if margin == 0 {
+            return self;
+        }
+        let inset = |side: f32| ((side - 0.5) * 0.5).clamp(0.0, margin as f32);
+        let (dx, dy) = (inset(self.width()), inset(self.height()));
+        Self::new(self.x1 + dx, self.y1 + dy, self.x2 - dx, self.y2 - dy)
+    }
+
     /// A box from its corners.
     #[inline]
     pub const fn new(x1: f32, y1: f32, x2: f32, y2: f32) -> Self {

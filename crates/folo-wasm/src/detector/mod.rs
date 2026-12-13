@@ -611,13 +611,14 @@ impl Detector {
         let gpu_cands = self.try_gpu_candidates(&det_out.head, det_out.iou_raw.as_ref(), canvas, nms)?;
         let (dets, inf, t2) = match gpu_cands {
             Some((cands_tensor, mode, b, a)) => {
+                let margin = det_out.head.anchors.dfl_margin;
                 drop(det_out);
                 let records = download_candidate_records_batch(ctx, &cands_tensor, b, a).await?;
                 let (inf, t2) = (ms(t1), Instant::now());
                 let raw_dets = records
                     .into_iter()
                     .map(|r| {
-                        let cands = candidates_of_records(&r);
+                        let cands = candidates_of_records(&r, margin);
                         match mode {
                             HeadMode::O2m => nms_candidates(&cands, nms),
                             HeadMode::O2o => topk_candidates(&cands, nms),
@@ -827,7 +828,7 @@ async fn download_candidate_records_batch(
     Ok(records.into_iter().map(|r| r.expect("populated record row")).collect())
 }
 
-fn candidates_of_records(r: &[u32]) -> Vec<Candidate> {
+fn candidates_of_records(r: &[u32], margin: u32) -> Vec<Candidate> {
     let mut c: Vec<Candidate> = r
         .as_chunks::<DETECT_RECORD_WORDS>()
         .0
@@ -841,7 +842,8 @@ fn candidates_of_records(r: &[u32]) -> Vec<Candidate> {
                 f32::from_bits(w[4]),
                 f32::from_bits(w[5]),
                 f32::from_bits(w[6]),
-            ),
+            )
+            .remove_dfl_margin(margin),
         })
         .collect();
     c.sort_unstable_by_key(|c| c.anchor);

@@ -201,6 +201,15 @@ impl HeadOutput {
         let xy1 = points.sub(&dist.narrow(1, 0, 2)?)?;
         let xy2 = points.add(&dist.narrow(1, 2, 2)?)?;
         let boxes = Tensor::cat(&[&xy1, &xy2], 1)?.mul(&stride)?;
+        let boxes = if self.anchors.dfl_margin > 0 {
+            let lo = boxes.narrow(1, 0, 2)?;
+            let hi = boxes.narrow(1, 2, 2)?;
+            let delta =
+                hi.sub(&lo)?.add_scalar(-0.5)?.mul_scalar(0.5)?.clamp(0., self.anchors.dfl_margin as f32)?;
+            Tensor::cat(&[&lo.add(&delta)?, &hi.sub(&delta)?], 1)?
+        } else {
+            boxes
+        };
         let scores = cls_raw.sigmoid()?;
         Ok(Tensor::cat(&[&boxes, &scores], 1)?.transpose(1, 2)?) // [B, A, 4 + nc]
     }
@@ -280,6 +289,7 @@ impl HeadOutput {
                 let j = j as usize;
                 let (point, st) = (anchors.points[j], anchors.strides[j]);
                 let (bbox, p, bp, ent) = dfl_box(&mut bins, |i| rg[i * a + j], point, st, wants);
+                let bbox = bbox.remove_dfl_margin(anchors.dfl_margin);
                 out.push_cand(Candidate { anchor: j as u32, class, score, bbox }, p, bp, ent, st);
             }
             out
@@ -376,7 +386,7 @@ impl HeadOutput {
             });
         }
         let cands_per_img: Vec<Vec<Candidate>> =
-            records.into_par_iter().map(|r| candidates_of_records(&r)).collect();
+            records.into_par_iter().map(|r| candidates_of_records(&r, self.anchors.dfl_margin)).collect();
         let wants = self.dfl_wants(nms);
         let want_strides = self.wants_strides(nms);
         let strides = &self.anchors.strides;
@@ -470,7 +480,7 @@ impl HeadOutput {
 
 /// The candidates of a device decode's records (`DETECT_RECORD_WORDS` words each, in arrival order), in anchor
 /// order (NMS tie-breaks by anchor).
-pub(super) fn candidates_of_records(r: &[u32]) -> Vec<Candidate> {
+pub(super) fn candidates_of_records(r: &[u32], margin: u32) -> Vec<Candidate> {
     let mut c: Vec<Candidate> = r
         .as_chunks::<DETECT_RECORD_WORDS>()
         .0
@@ -484,7 +494,8 @@ pub(super) fn candidates_of_records(r: &[u32]) -> Vec<Candidate> {
                 f32::from_bits(w[4]),
                 f32::from_bits(w[5]),
                 f32::from_bits(w[6]),
-            ),
+            )
+            .remove_dfl_margin(margin),
         })
         .collect();
     c.sort_unstable_by_key(|c| c.anchor);

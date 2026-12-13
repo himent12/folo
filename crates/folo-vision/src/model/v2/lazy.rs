@@ -100,6 +100,7 @@ impl FoloV2Model {
             b,
             self.head_mode,
             nms,
+            self.config.dfl_margin,
             |l, x, conf| {
                 let (b, _, h, w) = x.dims4()?;
                 let cls = self.head.forward_cls_level(l, x, o2o)?;
@@ -198,7 +199,7 @@ impl FoloV2Model {
                 })
             })
             .collect::<Result<_>>()?;
-        Ok(ImageCandidates::merge_levels(&boxed, b, wants, want_strides))
+        Ok(ImageCandidates::merge_levels(&boxed, b, wants, want_strides, self.config.dfl_margin))
     }
 
     #[allow(clippy::too_many_arguments)]

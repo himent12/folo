@@ -594,7 +594,9 @@ macro_rules! impl_detector_common {
 
             /// Anchors for an `h × w` input (MODEL.md §6.2).
             pub fn anchors(&self, h: usize, w: usize) -> crate::decode::Anchors {
-                crate::decode::make_anchors(h as u32, w as u32, &self.config.strides, 0.5)
+                let mut anchors = crate::decode::make_anchors(h as u32, w as u32, &self.config.strides, 0.5);
+                anchors.dfl_margin = self.config.dfl_margin;
+                anchors
             }
 
             /// Active evaluation head mode (`O2m` or `O2o`).

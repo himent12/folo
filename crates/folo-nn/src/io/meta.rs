@@ -174,6 +174,10 @@ fn default_bn_momentum() -> f64 {
     crate::BN_MOMENTUM
 }
 
+fn zero_margin(pixels: &u32) -> bool {
+    *pixels == 0
+}
+
 /// The model config, `folo.config` (docs/MODEL.md §3 for `"folo"`, §11 for `"folo2"`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -198,6 +202,9 @@ pub struct ModelConfig {
     pub strides: Vec<u32>,
     /// DFL bins, 16.
     pub reg_max: u32,
+    /// Pixels subtracted from each predicted side distance, at most half the finest stride.
+    #[serde(default, skip_serializing_if = "zero_margin")]
+    pub dfl_margin: u32,
     /// Head type: `"o2m"` (NMS) or `"o2o"` (dual branches, NMS-free).
     pub head: String,
     /// BatchNorm ε.
@@ -237,6 +244,7 @@ impl ModelConfig {
             in_channels: 3,
             strides: vec![8, 16, 32],
             reg_max: 16,
+            dfl_margin: 0,
             head: "o2m".into(),
             bn_eps: crate::BN_EPS,
             bn_momentum: crate::BN_MOMENTUM,
@@ -290,6 +298,7 @@ impl ModelConfig {
         macro_rules! check {
             ($ok:expr, $($t:tt)+) => { if !$ok { bad.push(format!($($t)+)); } };
         }
+        check!(self.dfl_margin <= 4, "dfl_margin must be in 0..=4, got {}", self.dfl_margin);
         let row = match self.family.as_str() {
             "folo" => {
                 check!(self.spec == 1, "spec {} is not supported for family `folo` (expected 1)", self.spec);

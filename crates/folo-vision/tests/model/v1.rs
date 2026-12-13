@@ -14,6 +14,33 @@ use folo_vision::predict::{PredictConfig, Predictor, letterbox_on_host};
 
 use crate::*;
 
+#[test]
+fn signed_dfl_decodes_a_box_wholly_to_the_right_of_its_anchor() {
+    let mut anchors = folo_vision::decode::make_anchors(8, 8, &[8], 0.5);
+    anchors.dfl_margin = 4;
+    // DFL expectations in pixels are [3,6,7,6]. Removing the margin gives
+    // [-1,2,3,2] at (4,4), so even the left edge lies beyond the anchor.
+    let logits = [5., 3., 2., 6., 1., 7., 2., 6.].map(f32::ln);
+    let head = folo_vision::model::HeadOutput {
+        box_raw: Tensor::from_slice(&logits, [1, 8, 1]).unwrap(),
+        cls_raw: Tensor::zeros([1, 1, 1]),
+        anchors,
+        reg_max: 2,
+        num_classes: 1,
+        mode: HeadMode::O2m,
+        o2o: None,
+    };
+    for bbox in [
+        head.decode_images().unwrap()[0].0[0],
+        head.decode_on_device().unwrap()[0].0[0],
+        head.detections(&NmsConfig::default()).unwrap()[0][0].bbox,
+    ] {
+        for (actual, expected) in bbox.to_array().into_iter().zip([5., 2., 7., 6.]) {
+            assert!((actual - expected).abs() < 1e-5, "{bbox:?}");
+        }
+    }
+}
+
 const SCALES: [&str; 5] = ["n", "s", "m", "l", "x"];
 #[rustfmt::skip]
 const LAYER_PARAMS: [[usize; 24]; 5] = [
@@ -195,7 +222,9 @@ fn v1_backward_fuse_io_transfer_and_cpu_decode_batch_parity() {
     assert!(f32s(&m_tr.backbone.stem.bn.as_ref().unwrap().running_mean).iter().any(|&v| v != 0.0));
 
     // Fuse parity + save/load/export round-trip
-    let mut m = FoloModel::with_rng(ModelConfig::new("n", 3).unwrap(), &mut CoreRng::seed(5)).unwrap();
+    let mut cfg = ModelConfig::new("n", 3).unwrap();
+    cfg.dfl_margin = 4;
+    let mut m = FoloModel::with_rng(cfg, &mut CoreRng::seed(5)).unwrap();
     m.set_classes(vec!["cat".into(), "dog".into(), "bird".into()]).unwrap();
     m.set_imgsz(320);
     randomize_bn_params(&m, 6, (0.8, 1.2), (-0.1, 0.1));
@@ -209,7 +238,18 @@ fn v1_backward_fuse_io_transfer_and_cpu_decode_batch_parity() {
             && back.is_training()
             && module_bits(&back) == module_bits(&m)
             && (back.classes(), back.imgsz()) == (m.classes(), 320)
+            && back.config().dfl_margin == 4
     );
+    // Identical shapes and classes can still describe different box geometry.
+    let mut dst = v1_model("n", 3);
+    dst.set_classes(m.classes().to_vec()).unwrap();
+    let stem = &dst.backbone.stem.conv.weight;
+    let before = f32s(stem);
+    let err = dst.load(&file, LoadOptions::strict(Purpose::Inference)).unwrap_err();
+    assert!(err.to_string().contains("dfl_margin"));
+    assert_eq!(f32s(stem), before);
+    dst.transfer_from(&file).unwrap();
+    assert!(same_values(stem, &m.backbone.stem.conv.weight));
     drop(file);
 
     m.eval();
