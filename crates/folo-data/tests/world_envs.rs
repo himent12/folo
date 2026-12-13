@@ -368,6 +368,38 @@ fn sanitize_malformed_actions_termination_freeze_and_fep_roundtrip() {
 }
 
 #[test]
+fn paired_exploration_changes_controls_but_preserves_each_pair_mean() {
+    let space = ActionSpace::Continuous {
+        dim: 3,
+        names: vec!["angle".into(), "fixed".into(), "wide".into()],
+        low: vec![-3., 2., -f32::MAX],
+        high: vec![1., 2., f32::MAX],
+    };
+    let mut pol = ScriptedPolicy::new(PolicyKind::Paired);
+    let mut rng = Rng::new(42);
+    let info = Default::default();
+    let take = |p: &mut ScriptedPolicy, rng: &mut Rng| {
+        let act = p.act("", &space, &info, rng);
+        assert!(space.contains(&act));
+        act.as_continuous().unwrap()[0]
+    };
+    let first = take(&mut pol, &mut rng);
+    let second = take(&mut pol, &mut rng);
+    let mean = (first + second) * 0.5;
+    assert!((mean + 1.).abs() >= 0.5);
+    let third = take(&mut pol, &mut rng);
+    assert_ne!(first, third);
+    assert!((mean - 0.5 * (third + take(&mut pol, &mut rng))).abs() < 1e-6);
+    // Reset in the middle of a pair. Neither the direction nor its partner should leak.
+    take(&mut pol, &mut rng);
+    pol.reset();
+    assert_eq!(take(&mut pol, &mut Rng::new(42)), first);
+    pol.reset();
+    let discrete = ActionSpace::Discrete { names: vec!["L".into(), "R".into()] };
+    assert_eq!(pol.act("", &discrete, &info, &mut rng), pol.act("", &discrete, &info, &mut rng));
+}
+
+#[test]
 fn expert_policies_outperform_random_and_hit_game_objectives() {
     // Core experts score + random/mixed action coverage.
     for (name, seed, steps) in [("arena", 3, 90), ("breakout", 5, 90), ("drive", 9, 120)] {

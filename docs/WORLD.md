@@ -184,6 +184,36 @@ in `[-1, 1]` for pixel-space models, or `C_z = latent_channels` in scaled codec 
        loss weighting on top; binary one-hot targets are built purely on device via `ne(0.0)` with zero
        GPU→CPU readbacks, and rollout evaluates the raw logit ordering).
 
+## Paired exploration
+
+When a simulator has inertia, changing direction every step can leave most of the track
+unseen. Try `--policy paired` with `world synth` or `omni synth` to cover longer paths
+while varying each control. The default remains `mixed`.
+
+```bash
+folo omni synth --env drive --continuous --policy paired --episodes 220 --steps 32 --size 64 --seed 781325 --out ./drive-pairs
+```
+
+For each continuous axis, draw a base command once per episode. In normalized coordinates,
+draw independent uniform samples from `[-1, 1]`, using a fresh `u` per axis and a fresh `v`
+per axis and pair.
+
+```text
+b = (0.25 + 0.75 |u|) × (−1 if u < 0 else 1)
+d = 0.5 (1 − |b|) v
+actions = b + d, b − d
+```
+
+Map both actions to the recorded bounds. The average of each complete pair is `b`.
+The perturbation shrinks near either limit so neither action needs clipping. An episode
+can end after the first action of a pair. On a discrete space the policy samples one
+uniform action per pair and repeats it. Neither mode needs expert actions.
+
+Use this for collecting training data. Long runs in one direction can push a paddle
+against the edge or move an agent away from a goal. Check coverage and evaluate the
+trained policy on fresh starts. In Rust, use `PolicyKind::Paired` and reset the
+`ScriptedPolicy` at each episode boundary.
+
 ## Training recipe (`WorldTrainer`)
 
 `WorldTrainer` (native-only, `#[cfg(not(target_arch = "wasm32"))]`) drives `folo_data::world::SequenceLoader`

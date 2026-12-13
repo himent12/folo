@@ -77,6 +77,8 @@ pub enum WorldPolicyArg {
     Random,
     /// Sticky random exploration (repeats the previous action with probability 0.65).
     Explore,
+    /// Perturb a sustained continuous command in opposite pairs, or repeat each random discrete action twice.
+    Paired,
 }
 
 impl WorldPolicyArg {
@@ -88,6 +90,7 @@ impl WorldPolicyArg {
             Self::Expert => PolicyKind::Expert,
             Self::Random => PolicyKind::Random { sticky_prob: 0.0 },
             Self::Explore => PolicyKind::Random { sticky_prob: 0.65 },
+            Self::Paired => PolicyKind::Paired,
         }
     }
 }
