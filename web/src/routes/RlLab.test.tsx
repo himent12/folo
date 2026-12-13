@@ -6,7 +6,7 @@ import { FEATURE_WORLD_MODELS, FEATURE_WORLD_RL, type WorldRlExperiment } from '
 import recording from '../../../design/rl-example.json';
 import { btn, click, openRoute, q, teardownRoute, textOf, typeIn, until } from './routeTestHarness.testing';
 import World from './World';
-import { DEFAULT_RL } from './world/rlSession';
+import { DEFAULT_RL, signed } from './world/rlSession';
 
 afterEach(teardownRoute);
 
@@ -24,10 +24,15 @@ describe('RL Lab', () => {
     expect(textOf(target)).not.toContain('Start experiment');
     expect(textOf(report)).toContain('Simulator returns');
     expect(textOf(report)).toContain('Imagined return');
-    expect(textOf(report)).toContain('No change');
+    const change = recording.report.trained_return - recording.report.baseline_return;
+    expect(textOf(report)).toContain(change ? `${signed(change)} vs. start` : 'No change');
     expect(textOf(report)).toContain('Return predicted by the learned world model.');
     const frames = recording.report.replay;
     expect(frames.length).toBeGreaterThan(1);
+    const moves = new Set(frames.map((f) => f.action)).size;
+    expect(textOf(report)).toContain(moves === 1 ? 'One move only' : `${moves} unique moves`);
+    const total = () => [...report.querySelectorAll('dt')].find((dt) => dt.textContent === 'Total')?.nextElementSibling?.textContent;
+    expect(total()).toBe(signed(frames[0]!.reward));
     expect(recording.curve).toHaveLength(recording.config.iterations);
     const image = () => q<HTMLImageElement>('img', report)!;
     expect(image().alt).toContain('step 1,');
@@ -37,6 +42,7 @@ describe('RL Lab', () => {
     typeIn(slider, frames.length);
     expect(image().alt).toContain('step ' + frames.length + ',');
     expect(textOf(report)).toContain('Replay');
+    expect(total()).toBe(signed(frames.reduce((sum, f) => sum + f.reward, 0)));
     expect(start).not.toHaveBeenCalled();
   });
 

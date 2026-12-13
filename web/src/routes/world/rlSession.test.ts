@@ -63,6 +63,23 @@ describe('RL Lab session', () => {
     s.pause();
   });
 
+  it('rejects incomplete reports and non-finite metrics without replacing the last usable snapshot', async () => {
+    vi.useFakeTimers();
+    const client = api(), s = new RlSession(client);
+    s.resume();
+    await s.start();
+    for (const invalid of [run('completed'), { ...run('actor_training'), world_losses: [NaN] }, { ...run('evaluating'), progress: 2 }]) {
+      client.worldRl.mockResolvedValueOnce(invalid);
+      await s.refresh();
+      expect(s.error.get()).toContain('invalid RL Lab experiment');
+      expect(s.data.get()?.phase).toBe('collecting');
+    }
+    await s.refresh();
+    expect(s.data.get()?.phase).toBe('actor_training');
+    expect(s.error.get()).toBeNull();
+    s.pause();
+  });
+
   it('retains input on rejection, retries a lost read and clears an expired run', async () => {
     vi.useFakeTimers();
     const client = api(), s = new RlSession(client);

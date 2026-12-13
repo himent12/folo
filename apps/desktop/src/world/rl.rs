@@ -29,6 +29,7 @@ pub(crate) struct Lab {
     pub current: Option<Arc<WorldRlExperiment>>,
     pub example: bool,
     pub frames: Vec<Arc<RenderImage>>,
+    pub distinct_actions: usize,
     pub index: usize,
     pub playing: bool,
     pub metric: usize,
@@ -47,6 +48,7 @@ impl Default for Lab {
             current: None,
             example: true,
             frames: Vec::new(),
+            distinct_actions: 0,
             index: 0,
             playing: false,
             metric: 0,
@@ -99,6 +101,9 @@ impl Lab {
             cx.drop_image(image, None);
         }
         self.frames = data.frames;
+        self.distinct_actions = data.run.report.as_ref().map_or(0, |r| {
+            r.replay.iter().map(|frame| &frame.action).collect::<std::collections::BTreeSet<_>>().len()
+        });
         self.current = Some(Arc::new(data.run));
         self.example = example;
         self.seek(0);
@@ -119,18 +124,42 @@ impl Snapshot {
     fn decode(run: WorldRlExperiment) -> ApiResult<Self> {
         if run.phase == WorldRlPhase::Unknown
             || run.id.is_empty()
-            || run.phase == WorldRlPhase::Completed && run.report.is_none()
+            || (run.phase == WorldRlPhase::Completed) != run.report.is_some()
             || !(0.0..=1.0).contains(&run.progress)
+            || !(1..=folo_api::WORLD_RL_MAX_ITERATIONS).contains(&run.config.iterations)
+            || run.world_losses.len() > 128
+            || run.world_losses.iter().any(|v| !v.is_finite())
+            || run.curve.len() > run.config.iterations as usize
+            || run.curve.iter().enumerate().any(|(i, p)| {
+                p.iteration as usize != i + 1
+                    || [p.actor_loss, p.critic_loss, p.imagined_return, p.entropy]
+                        .iter()
+                        .any(|v| !v.is_finite())
+            })
         {
             return Err(invalid());
         }
         let mut frames = Vec::new();
         if let Some(report) = &run.report {
-            if report.replay.len() > 64 {
+            if run.curve.len() != run.config.iterations as usize
+                || run.world_losses.len() != report.world_steps as usize
+                || [
+                    report.actor_steps,
+                    report.critic_steps,
+                    report.world_steps,
+                    report.episodes,
+                    report.max_steps,
+                ]
+                .contains(&0)
+                || [report.random_return, report.baseline_return, report.trained_return]
+                    .iter()
+                    .any(|v| !v.is_finite())
+                || report.replay.len() > 64.min(report.max_steps as usize)
+            {
                 return Err(invalid());
             }
             for frame in &report.replay {
-                if frame.png_base64.len() > 64 * 1024 {
+                if !frame.reward.is_finite() || frame.png_base64.len() > 64 * 1024 {
                     return Err(invalid());
                 }
                 let bytes = STANDARD.decode(&frame.png_base64).map_err(|_| invalid())?;
@@ -276,5 +305,30 @@ impl FoloApp {
         let built =
             serde_json::to_string_pretty(run.as_ref()).map(|text| (text, filename, "RL experiment".into()));
         self.save_text_export(built.map_err(Into::into), "Exported RL experiment", "Export failed", cx);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn refuses_incomplete_or_mismatched_results_before_display() {
+        let recorded = || {
+            serde_json::from_str::<WorldRlExperiment>(include_str!("../../../../design/rl-example.json"))
+                .unwrap()
+        };
+        let mut run = recorded();
+        run.report = None;
+        assert!(Snapshot::decode(run).is_err());
+        let mut run = recorded();
+        run.curve[0].iteration = 0;
+        assert!(Snapshot::decode(run).is_err());
+        let mut run = recorded();
+        run.world_losses.pop();
+        assert!(Snapshot::decode(run).is_err());
+        let mut run = recorded();
+        run.report.as_mut().unwrap().replay[0].reward = f32::INFINITY;
+        assert!(Snapshot::decode(run).is_err());
     }
 }

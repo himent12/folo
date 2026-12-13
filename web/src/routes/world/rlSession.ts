@@ -17,6 +17,27 @@ const words = (e: unknown) => e instanceof ApiError && e.code === 'world_rl_busy
   ? 'Another experiment is running on this server. Try again after it finishes.'
   : e instanceof Error ? e.message : 'Could not reach RL Lab.';
 
+// Only a completed run can own a replay. Refuse mismatched or unbounded series
+// before any chart, image or download uses the response.
+function validSnapshot(r: WorldRlExperiment): boolean {
+  const config = r?.config;
+  if (!config || !['arena', 'breakout'].includes(config.environment)
+    || !Number.isInteger(config.seed) || config.seed < 0 || config.seed > 0xffff_ffff
+    || !Number.isInteger(config.iterations) || config.iterations < 1 || config.iterations > 32
+    || typeof r.id !== 'string' || !r.id || !Number.isFinite(r.progress) || r.progress < 0 || r.progress > 1
+    || !Array.isArray(r.world_losses) || r.world_losses.length > 128 || !r.world_losses.every(Number.isFinite)
+    || !Array.isArray(r.curve) || r.curve.length > config.iterations
+    || !r.curve.every((p, i) => p?.iteration === i + 1 && [p.actor_loss, p.critic_loss, p.entropy, p.imagined_return].every(Number.isFinite))) return false;
+  if (r.phase !== 'completed') return r.report == null;
+  const report = r.report;
+  return !!report && r.curve.length === config.iterations && r.world_losses.length === report.world_steps
+    && [report.actor_steps, report.critic_steps, report.world_steps, report.episodes, report.max_steps].every((n) => Number.isSafeInteger(n) && n > 0)
+    && [report.random_return, report.baseline_return, report.trained_return].every(Number.isFinite)
+    && Array.isArray(report.replay) && report.replay.length <= Math.min(64, report.max_steps)
+    && report.replay.every((f) => typeof f?.action === 'string' && typeof f.done === 'boolean' && Number.isFinite(f.reward)
+      && typeof f.png_base64 === 'string' && f.png_base64.length <= 64 * 1024 && f.png_base64.startsWith('iVBORw0KGgo'));
+}
+
 export class RlSession {
   readonly data = signal<WorldRlExperiment | null>(null);
   readonly error = signal<string | null>(null);
@@ -50,7 +71,8 @@ export class RlSession {
   }
 
   #accept(r: WorldRlExperiment) {
-    if (!Object.hasOwn(phaseNames, r.phase)) throw new Error('This server uses a newer RL Lab protocol. Update Studio.');
+    if (!r || !Object.hasOwn(phaseNames, r.phase)) throw new Error('This server uses a newer RL Lab protocol. Update Studio.');
+    if (!validSnapshot(r)) throw new Error('The server returned an invalid RL Lab experiment.');
     this.data.set(r);
     if (this.#alive && !finished(r.phase)) {
       this.#timer = setTimeout(() => { void this.refresh(); }, 500);

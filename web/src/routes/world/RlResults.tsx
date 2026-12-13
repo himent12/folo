@@ -2,7 +2,7 @@
 import ChevronLeft from '$icons/chevron-left';
 import ChevronRight from '$icons/chevron-right';
 import Play from '$icons/play';
-import Square from '$icons/square';
+import Pause from '$icons/pause';
 import { computed, css, effect, For, onCleanup, signal } from 'fw';
 import type { WorldRlExperiment, WorldRlFrame, WorldRlPoint, WorldRlReport } from '$lib/api/types';
 import LineChart from '$lib/charts/LineChart';
@@ -31,6 +31,8 @@ const notes: Record<Metric, string> = {
 function Replay(props: { frames: WorldRlFrame[] }) {
   const index = signal(0), playing = signal(false);
   const last = () => props.frames.length - 1;
+  const moves = computed(() => new Set(props.frames.map((frame) => frame.action)).size);
+  const total = computed(() => props.frames.slice(0, index.get() + 1).reduce((sum, frame) => sum + frame.reward, 0));
   const current = computed(() => props.frames[Math.min(index.get(), last())]);
   const seek = (i: number) => { playing.set(false); index.set(Math.max(0, Math.min(i, last()))); };
   function toggle() {
@@ -47,7 +49,7 @@ function Replay(props: { frames: WorldRlFrame[] }) {
     onCleanup(() => clearInterval(timer));
   });
   return (
-    <Panel title="Policy replay" meta="Episode 1" pad="none">
+    <Panel title="Policy replay" meta={moves.get() === 1 ? 'Episode 1 · One move only' : `Episode 1 · ${moves.get()} unique moves`} pad="none">
       {current.get() ? (
         <>
           <div class="stage">
@@ -58,13 +60,14 @@ function Replay(props: { frames: WorldRlFrame[] }) {
               format={(v) => `${v} / ${props.frames.length}`} oninput={(v) => seek(v - 1)} />
             <div class="playback">
               <Button icon={ChevronLeft} aria-label="Previous step" disabled={index.get() === 0} onclick={() => seek(index.get() - 1)} />
-              <Button icon={playing.get() ? Square : Play} disabled={last() < 1} onclick={toggle}>{playing.get() ? 'Pause' : index.get() === last() ? 'Replay' : 'Play'}</Button>
+              <Button icon={playing.get() ? Pause : Play} disabled={last() < 1} onclick={toggle}>{playing.get() ? 'Pause' : index.get() === last() ? 'Replay' : 'Play'}</Button>
               <Button icon={ChevronRight} aria-label="Next step" disabled={index.get() === last()} onclick={() => seek(index.get() + 1)} />
             </div>
           </div>
           <dl class="readout">
             <div><dt>Action</dt><dd>{current.get()!.action.replaceAll('_', ' ')}</dd></div>
             <div><dt>Reward</dt><dd class="num">{signed(current.get()!.reward)}</dd></div>
+            <div><dt>Total</dt><dd class="num">{signed(total.get())}</dd></div>
             <div><dt>Done</dt><dd>{current.get()!.done ? 'Yes' : 'No'}</dd></div>
           </dl>
         </>
@@ -151,7 +154,7 @@ css`
   .stage img { width: min(100%, 248px); aspect-ratio: 1; image-rendering: pixelated; }
   .transport { padding: var(--space-4); }
   .playback { display: flex; justify-content: center; gap: var(--space-2); }
-  .readout { display: grid; grid-template-columns: 1.3fr 1fr auto; gap: var(--space-3); padding: var(--space-4); border-top: 1px solid var(--line-subtle); margin: 0; }
+  .readout { display: grid; grid-template-columns: minmax(0, 1.3fr) 1fr 1fr auto; gap: var(--space-3); padding: var(--space-4); border-top: 1px solid var(--line-subtle); margin: 0; }
   .readout dd { margin: var(--space-1) 0 0; font-weight: var(--weight-semibold); text-transform: capitalize; overflow-wrap: anywhere; }
   .readout dt, .returns p, .footnote, .missing { font-size: var(--type-sm-size); line-height: var(--type-sm-line); color: var(--text-secondary); }
   .comparison { display: grid; grid-template-columns: 104px minmax(0, 1fr) 72px; gap: var(--space-2); align-items: center; color: var(--text-secondary); }

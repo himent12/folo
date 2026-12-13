@@ -193,8 +193,13 @@ impl FoloApp {
         let lab = &self.world.rl;
         let count = lab.frames.len();
         let index = lab.index;
-        let panel =
-            panel_col(t).child(panel_header(t, "Policy replay").child(sm(t.text_secondary, "Episode 1")));
+        let moves = lab.distinct_actions;
+        let episode = match moves {
+            0 => "Episode 1".to_owned(),
+            1 => "Episode 1 · One move only".to_owned(),
+            _ => format!("Episode 1 · {moves} unique moves"),
+        };
+        let panel = panel_col(t).child(panel_header(t, "Policy replay").child(sm(t.text_secondary, episode)));
         let (Some(image), Some(frame)) = (lab.frames.get(index), report.replay.get(index)) else {
             return panel
                 .child(div().p(px(16.)).child(sm(t.text_secondary, "No replay frames were recorded.")));
@@ -224,7 +229,7 @@ impl FoloApp {
                 "Play"
             },
             Btn::Secondary,
-            Some(if lab.playing { "icons/square.svg" } else { "icons/play.svg" }),
+            Some(if lab.playing { "icons/pause.svg" } else { "icons/play.svg" }),
             (count < 2).then_some("Only one frame"),
             |app, _, cx| {
                 app.world.rl.toggle_play();
@@ -268,6 +273,7 @@ impl FoloApp {
                     .justify_between()
                     .child(readout("Action", frame.action.replace('_', " ")))
                     .child(readout("Reward", signed(frame.reward)))
+                    .child(readout("Total", signed(report.replay[..=index].iter().map(|f| f.reward).sum())))
                     .child(readout("Done", if frame.done { "Yes" } else { "No" }.to_string())),
             )
     }
