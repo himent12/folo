@@ -6,7 +6,7 @@ mod common;
 use common::{Rng, bench_med_min as bench};
 use folo_core::Tensor;
 use folo_vision::decode::make_anchors;
-use folo_vision::loss::{ImageTargets, LossConfig, assign_batch, detection_loss};
+use folo_vision::loss::{LossConfig, assign_batch, detection_loss};
 
 fn main() {
     let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
@@ -19,12 +19,7 @@ fn main() {
     let cls: Vec<f32> = (0..b * nc * a).map(|_| rng.range(-12.0, -6.0)).collect();
     let box_raw = Tensor::from_vec(reg, [b, 4 * reg_max, a]).unwrap().requires_grad_();
     let cls_raw = Tensor::from_vec(cls, [b, nc, a]).unwrap().requires_grad_();
-    let targets: Vec<ImageTargets> = (0..b)
-        .map(|_| ImageTargets {
-            boxes: (0..gts).map(|_| rng.bbox(640.0, 12.0, 320.0)).collect(),
-            labels: (0..gts).map(|_| rng.below(nc) as u32).collect(),
-        })
-        .collect();
+    let targets = rng.targets(b, gts, nc, 640.0, 12.0, 320.0);
     let cfg = LossConfig::default();
 
     let out = detection_loss(&box_raw, &cls_raw, &anchors, &targets, &cfg).unwrap();

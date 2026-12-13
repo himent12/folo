@@ -50,6 +50,14 @@ pub struct ThresholdCalibration {
     pub macro_f1: f32,
 }
 
+fn check_conf(what: &str, v: f32) -> Result<()> {
+    if (0.0..=1.0).contains(&v) {
+        Ok(())
+    } else {
+        Err(Error::Config(format!("{what} must be finite and in 0..=1, got {v}")))
+    }
+}
+
 impl ThresholdCalibration {
     /// Whether no classes with ground truth were calibrated.
     #[inline]
@@ -69,12 +77,7 @@ impl ThresholdCalibration {
 
     /// Validate that global and per-class thresholds are finite, in `0.0..=1.0`, with unique class IDs.
     pub fn validate(&self) -> Result<()> {
-        if !(0.0..=1.0).contains(&self.global.best_conf) {
-            return Err(Error::Config(format!(
-                "calibrated global best_conf must be finite and in 0..=1, got {}",
-                self.global.best_conf
-            )));
-        }
+        check_conf("calibrated global best_conf", self.global.best_conf)?;
         let mut seen = BTreeSet::new();
         for c in &self.per_class {
             if !seen.insert(c.class) {
@@ -83,12 +86,7 @@ impl ThresholdCalibration {
                     c.class
                 )));
             }
-            if !(0.0..=1.0).contains(&c.best_conf) {
-                return Err(Error::Config(format!(
-                    "calibrated per-class best_conf for class {} must be finite and in 0..=1, got {}",
-                    c.class, c.best_conf
-                )));
-            }
+            check_conf(&format!("calibrated per-class best_conf for class {}", c.class), c.best_conf)?;
         }
         Ok(())
     }
@@ -97,11 +95,7 @@ impl ThresholdCalibration {
 /// Validate a per-class confidence threshold map: every threshold must be finite and in `0.0..=1.0`.
 pub fn validate_per_class_conf(map: &BTreeMap<u32, f32>) -> Result<()> {
     for (&class, &conf) in map {
-        if !(0.0..=1.0).contains(&conf) {
-            return Err(Error::Config(format!(
-                "per_class_conf for class {class} must be finite and in 0..=1, got {conf}"
-            )));
-        }
+        check_conf(&format!("per_class_conf for class {class}"), conf)?;
     }
     Ok(())
 }

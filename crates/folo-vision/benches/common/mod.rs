@@ -12,6 +12,7 @@ use folo_core::{Device, Tensor, no_grad};
 use folo_data::Image;
 use folo_gpu::GpuContext;
 use folo_vision::Xyxy;
+use folo_vision::loss::ImageTargets;
 use folo_vision::model::quant::{self, Calibration, Method, SensitivityPolicy};
 use folo_vision::model::v2::{FoloV2Config, FoloV2Model};
 use folo_vision::model::{FoloModel, ImageCandidates, LAYER_NAMES, ModelConfig};
@@ -55,6 +56,22 @@ impl Rng {
             b.y2 + self.range(-frac, frac) * h,
         )
     }
+    pub fn targets(
+        &mut self,
+        b: usize,
+        gts: usize,
+        nc: usize,
+        size: f32,
+        min_side: f32,
+        max_side: f32,
+    ) -> Vec<ImageTargets> {
+        (0..b)
+            .map(|_| ImageTargets {
+                boxes: (0..gts).map(|_| self.bbox(size, min_side, max_side)).collect(),
+                labels: (0..gts).map(|_| self.below(nc) as u32).collect(),
+            })
+            .collect()
+    }
 }
 
 pub fn env<T: FromStr>(name: &str, default: T) -> T {
@@ -80,8 +97,25 @@ pub fn env_list(name: &str, default: &str) -> Vec<String> {
     env_str(name, default).split(',').map(str::trim).filter(|s| !s.is_empty()).map(str::to_string).collect()
 }
 
+pub fn env_parsed_list<T: FromStr>(name: &str, default: &str) -> Vec<T>
+where
+    T::Err: std::fmt::Debug,
+{
+    env_list(name, default).iter().map(|s| s.parse().expect(name)).collect()
+}
+
 pub fn env_flag(name: &str) -> bool {
     std::env::var(name).is_ok_and(|v| v != "0" && !v.is_empty())
+}
+
+pub fn env_weights_images(skip_msg: &str) -> Option<(String, String)> {
+    match (env_opt::<String>("FOLO_BENCH_WEIGHTS"), env_opt::<String>("FOLO_BENCH_IMAGES")) {
+        (Some(w), Some(d)) => Some((w, d)),
+        _ => {
+            println!("{skip_msg}");
+            None
+        }
+    }
 }
 
 pub fn ms(d: Duration) -> f64 {
@@ -98,9 +132,8 @@ pub struct Stats {
     pub min: f64,
 }
 
-pub fn stats_dur(mut t: Vec<Duration>) -> Stats {
-    t.sort();
-    Stats { median: ms(t[t.len() / 2]), p90: ms(t[(t.len() * 9 / 10).min(t.len() - 1)]), min: ms(t[0]) }
+pub fn stats_dur(t: Vec<Duration>) -> Stats {
+    stats_f64(&mut t.into_iter().map(ms).collect::<Vec<_>>())
 }
 
 pub fn stats_f64(v: &mut [f64]) -> Stats {
@@ -109,16 +142,7 @@ pub fn stats_f64(v: &mut [f64]) -> Stats {
 }
 
 pub fn median(v: &mut [f64]) -> f64 {
-    if v.is_empty() {
-        return 0.0;
-    }
-    v.sort_by(f64::total_cmp);
-    v[v.len() / 2]
-}
-
-pub fn median_dur(mut t: Vec<Duration>) -> f64 {
-    t.sort();
-    ms(t[t.len() / 2])
+    if v.is_empty() { 0.0 } else { pct(v, 0.5) }
 }
 
 pub fn pct(v: &mut [f64], p: f64) -> f64 {
@@ -139,23 +163,13 @@ pub fn quantile_usize(v: &mut [usize], q: f64) -> usize {
 }
 
 pub fn range_summary(v: &[f64]) -> String {
-    let lo = v.iter().copied().fold(f64::INFINITY, f64::min);
-    let hi = v.iter().copied().fold(0.0, f64::max);
-    format!("{:.3} ({lo:.3}-{hi:.3})", pct_ref(v, 0.5))
+    let mut s = v.to_vec();
+    s.sort_by(f64::total_cmp);
+    format!("{:.3} ({:.3}-{:.3})", s[s.len() / 2], s[0], s[s.len() - 1])
 }
 
-pub fn time_ms<T>(warm: usize, iters: usize, mut f: impl FnMut() -> T) -> Stats {
-    for _ in 0..warm {
-        black_box(f());
-    }
-    let mut times: Vec<f64> = (0..iters)
-        .map(|_| {
-            let t0 = Instant::now();
-            black_box(f());
-            ms(t0.elapsed())
-        })
-        .collect();
-    stats_f64(&mut times)
+pub fn time_ms<T>(warm: usize, iters: usize, f: impl FnMut() -> T) -> Stats {
+    time_ms_last(warm, iters, f).0
 }
 
 pub fn time_ms_last<T>(warm: usize, iters: usize, mut f: impl FnMut() -> T) -> (Stats, T) {
@@ -166,9 +180,8 @@ pub fn time_ms_last<T>(warm: usize, iters: usize, mut f: impl FnMut() -> T) -> (
     let mut last = None;
     for _ in 0..iters {
         let t0 = Instant::now();
-        let r = black_box(f());
+        last = Some(black_box(f()));
         times.push(ms(t0.elapsed()));
-        last = Some(r);
     }
     (stats_f64(&mut times), last.expect("iters >= 1"))
 }
@@ -210,36 +223,19 @@ pub fn parse_precisions(default: &str) -> Vec<(String, Precision, bool)> {
         .collect()
 }
 
-pub fn gpu_prec_ready(
-    dev: Device,
-    ctx: &GpuContext,
-    scale: &str,
-    prec: Precision,
-    tc: bool,
-    prefix: &str,
-) -> bool {
-    if prec == Precision::F16
-        && let Some(why) = f16_unavailable(dev)
-    {
-        println!("{prefix}folo-{scale} f16: skipped ({why})");
-        return false;
-    }
-    if tc && !ctx.caps().coop_f16 {
-        println!("{prefix}folo-{scale} f16 on tensor cores: skipped ({})", ctx.tensor_cores_status());
-        return false;
-    }
-    true
+pub fn prec_label(prec: Precision, tc: bool) -> String {
+    if tc { format!("{prec}, tensor cores") } else { prec.to_string() }
 }
 
-pub fn gpu_prec_ready_skip(dev: Device, ctx: &GpuContext, prec: Precision, tc: bool) -> bool {
-    if tc && !ctx.caps().coop_f16 {
-        println!("skipping {prec} on tensor cores: {}", ctx.tensor_cores_status());
-        return false;
-    }
+pub fn gpu_prec_ready(dev: Device, ctx: &GpuContext, tag: &str, prec: Precision, tc: bool) -> bool {
     if prec == Precision::F16
         && let Some(why) = f16_unavailable(dev)
     {
-        println!("skipping f16: {why}");
+        println!("{tag}f16: skipped ({why})");
+        return false;
+    }
+    if tc && !ctx.caps().coop_f16 {
+        println!("{tag}f16 on tensor cores: skipped ({})", ctx.tensor_cores_status());
         return false;
     }
     true
@@ -281,11 +277,26 @@ pub fn gpu_latency(dev: Device, warm: usize, warm_dur: Duration, iters: usize, m
     )
 }
 
-pub fn gpu_calls(dev: Device, warm: usize, iters: usize, mut f: impl FnMut()) -> Vec<f64> {
-    for _ in 0..warm {
+pub fn gpu_warmup(dev: Device, n: usize, mut f: impl FnMut()) {
+    for _ in 0..n {
         f();
         synchronize(dev).expect("sync");
     }
+}
+
+pub fn gpu_timed_call(dev: Device, ctx: &GpuContext, mut f: impl FnMut()) -> (f64, f64, f64) {
+    let t = Instant::now();
+    f();
+    let e = ms(t.elapsed());
+    ctx.flush();
+    let s = ms(t.elapsed());
+    synchronize(dev).expect("sync");
+    let w = ms(t.elapsed());
+    (e, s - e, w - s)
+}
+
+pub fn gpu_calls(dev: Device, warm: usize, iters: usize, mut f: impl FnMut()) -> Vec<f64> {
+    gpu_warmup(dev, warm, &mut f);
     (0..iters)
         .map(|_| {
             let t = Instant::now();
@@ -309,10 +320,13 @@ pub fn gpu_throughput(dev: Device, warm: usize, iters: usize, mut f: impl FnMut(
     ms(t.elapsed()) / iters as f64
 }
 
-pub fn synth_image(w: u32, h: u32, seed: u64) -> Image {
-    let mut rng = CoreRng::seed(seed);
+pub fn rand_image(rng: &mut CoreRng, w: u32, h: u32) -> Image {
     let data = (0..w * h * 3).map(|_| (rng.uniform(0.0, 256.0) as u32).min(255) as u8).collect();
     Image::from_raw(w, h, data).expect("image")
+}
+
+pub fn synth_image(w: u32, h: u32, seed: u64) -> Image {
+    rand_image(&mut CoreRng::seed(seed), w, h)
 }
 
 pub fn list_image_paths(dir: impl AsRef<Path>, cap: usize) -> Vec<PathBuf> {
@@ -320,7 +334,11 @@ pub fn list_image_paths(dir: impl AsRef<Path>, cap: usize) -> Vec<PathBuf> {
         .expect("FOLO_BENCH_IMAGES")
         .filter_map(|e| e.ok().map(|e| e.path()))
         .filter(|p| {
-            p.extension().is_some_and(|e| e.eq_ignore_ascii_case("jpg") || e.eq_ignore_ascii_case("png"))
+            p.extension().is_some_and(|e| {
+                e.eq_ignore_ascii_case("jpg")
+                    || e.eq_ignore_ascii_case("jpeg")
+                    || e.eq_ignore_ascii_case("png")
+            })
         })
         .collect();
     paths.sort();
@@ -350,30 +368,24 @@ pub fn cand_bits(c: &ImageCandidates) -> (Vec<[u32; 7]>, Option<Vec<[u32; 4]>>) 
         .cands
         .iter()
         .map(|c| {
-            let b = c.bbox;
-            [
-                c.anchor,
-                c.class,
-                c.score.to_bits(),
-                b.x1.to_bits(),
-                b.y1.to_bits(),
-                b.x2.to_bits(),
-                b.y2.to_bits(),
-            ]
+            let [x1, y1, x2, y2] = c.bbox.to_array().map(f32::to_bits);
+            [c.anchor, c.class, c.score.to_bits(), x1, y1, x2, y2]
         })
         .collect();
     (cands, c.precisions.as_ref().map(|p| p.iter().map(|q| q.map(f32::to_bits)).collect()))
 }
 
+fn warmup_x() -> Tensor {
+    Tensor::rand_uniform([1, 3, 640, 640], 0.0, 1.0, &mut CoreRng::seed(2))
+}
+
 pub fn build_fused_v1_n() -> (FoloModel, Tensor) {
-    let mut c = ModelConfig::new("n", 80).expect("config");
-    c.bn_momentum = 0.999;
-    let mut m = FoloModel::with_rng(c, &mut CoreRng::seed(1)).expect("model");
-    let x_cal = Tensor::rand_uniform([1, 3, 640, 640], 0.0, 1.0, &mut CoreRng::seed(2));
-    {
+    let c = ModelConfig { bn_momentum: 0.999, ..ModelConfig::new("n", 80).expect("config") };
+    let (mut m, x_cal) = (FoloModel::with_rng(c, &mut CoreRng::seed(1)).expect("model"), warmup_x());
+    let _ = {
         let _g = no_grad();
-        m.forward(&x_cal).expect("warmup");
-    }
+        m.forward(&x_cal).expect("warmup")
+    };
     m.fuse().expect("fuse");
     (m, x_cal)
 }
@@ -388,14 +400,12 @@ pub fn calibrate_v1_n() -> (FoloModel, Calibration) {
 }
 
 pub fn build_fused_v2_n() -> (FoloV2Model, Tensor) {
-    let mut c = FoloV2Config::new("n", 80).expect("v2 cfg");
-    c.bn_momentum = 0.999;
-    let mut m = FoloV2Model::with_rng(c, &mut CoreRng::seed(1)).expect("v2 model");
-    let x_cal = Tensor::rand_uniform([1, 3, 640, 640], 0.0, 1.0, &mut CoreRng::seed(2));
-    {
+    let c = FoloV2Config { bn_momentum: 0.999, ..FoloV2Config::new("n", 80).expect("v2 cfg") };
+    let (mut m, x_cal) = (FoloV2Model::with_rng(c, &mut CoreRng::seed(1)).expect("v2 model"), warmup_x());
+    let _ = {
         let _g = no_grad();
-        m.forward(&x_cal).expect("v2 warmup");
-    }
+        m.forward(&x_cal).expect("v2 warmup")
+    };
     m.fuse().expect("v2 fuse");
     (m, x_cal)
 }
@@ -429,25 +439,25 @@ pub fn layer_times(model: &FoloModel, x: &Tensor, warm: usize, iters: usize, wit
             assert!(seen < n - 1);
         }
     }
-    if with_min {
-        let (mut sum_min, mut sum_med) = (0.0, 0.0);
-        for (i, v) in t.iter_mut().enumerate().filter(|(_, v)| !v.is_empty()) {
-            let med = median(v);
+    if !with_min {
+        println!("per-layer median (fused, 640, b1):");
+    }
+    let (mut sum_min, mut sum_med) = (0.0, 0.0);
+    for (i, v) in t.iter_mut().enumerate().filter(|(_, v)| !with_min || !v.is_empty()) {
+        let med = median(v);
+        sum_med += med;
+        if with_min {
             sum_min += v[0];
-            sum_med += med;
             let name = if LAYER_NAMES[i].is_empty() { "(upsample / concat)" } else { LAYER_NAMES[i] };
             println!("  layer {i:>2} {name:<22} min {:>6.3} ms   median {med:>6.3} ms", v[0]);
+        } else {
+            let name = if LAYER_NAMES[i].is_empty() { "(upsample/concat)" } else { LAYER_NAMES[i] };
+            println!("  {i:>2} {name:<18} {med:>7.2} ms");
         }
+    }
+    if with_min {
         println!("  layers total                    min {sum_min:>6.3} ms   median {sum_med:>6.3} ms");
     } else {
-        println!("per-layer median (fused, 640, b1):");
-        let mut total = 0.0;
-        for (l, v) in t.iter_mut().enumerate() {
-            let m = median(v);
-            total += m;
-            let name = if LAYER_NAMES[l].is_empty() { "(upsample/concat)" } else { LAYER_NAMES[l] };
-            println!("  {l:>2} {:<18} {m:>7.2} ms", name);
-        }
-        println!("  sum of medians       {total:>7.2} ms");
+        println!("  sum of medians       {sum_med:>7.2} ms");
     }
 }

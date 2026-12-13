@@ -57,22 +57,7 @@ fn gpu_non_amp_optimizer_step_skips_nonfinite_grad() {
 fn vfl_and_qfl_initialize_focal_bias_prior() {
     use crate::loss::{ClsLossKind, LossConfig};
     const FOCAL_PRIOR: f32 = -4.595_12;
-    const V1: [(&str, u32); 6] = [
-        ("head.cls.p3.out.bias", 8),
-        ("head.cls.p4.out.bias", 16),
-        ("head.cls.p5.out.bias", 32),
-        ("head.o2o.cls.p3.out.bias", 8),
-        ("head.o2o.cls.p4.out.bias", 16),
-        ("head.o2o.cls.p5.out.bias", 32),
-    ];
-    const V2: [(&str, u32); 6] = [
-        ("head.cls.p3.out.bias", 8),
-        ("head.cls.p4.out.bias", 16),
-        ("head.cls.p5.out.bias", 32),
-        ("head.o2o.p3.cls.out.bias", 8),
-        ("head.o2o.p4.cls.out.bias", 16),
-        ("head.o2o.p5.cls.out.bias", 32),
-    ];
+    const LEVELS: [(&str, u32); 3] = [("p3", 8), ("p4", 16), ("p5", 32)];
     let make_data = |cls: &[&str]| synthetic_data(4, cls, 7, 0.5);
     let make_cfg = |arch: &str, loss: LossConfig| TrainConfig {
         arch: arch.into(),
@@ -81,12 +66,25 @@ fn vfl_and_qfl_initialize_focal_bias_prior() {
         loss,
         ..small_cfg(OptimizerChoice::Auto)
     };
-    let assert_biases = |t: &Trainer, table: &[(&str, u32)], want_fn: &dyn Fn(u32) -> f32| {
+    let bias_names = |v2: bool| -> Vec<(String, u32)> {
+        LEVELS
+            .into_iter()
+            .flat_map(|(l, s)| {
+                let o2o = if v2 {
+                    format!("head.o2o.{l}.cls.out.bias")
+                } else {
+                    format!("head.o2o.cls.{l}.out.bias")
+                };
+                [(format!("head.cls.{l}.out.bias"), s), (o2o, s)]
+            })
+            .collect()
+    };
+    let assert_biases = |t: &Trainer, v2: bool, want_fn: &dyn Fn(u32) -> f32| {
         let params: std::collections::HashMap<_, _> = t.detector().named_parameters().into_iter().collect();
-        for &(name, s) in table {
+        for (name, s) in bias_names(v2) {
             let want = want_fn(s);
             assert!(
-                params[name].to_vec::<f32>().unwrap().iter().all(|v| (v - want).abs() < 1e-5),
+                params[name.as_str()].to_vec::<f32>().unwrap().iter().all(|v| (v - want).abs() < 1e-5),
                 "`{name}`"
             );
         }
@@ -104,7 +102,7 @@ fn vfl_and_qfl_initialize_focal_bias_prior() {
     ] {
         let t = Trainer::new(make_cfg(arch, loss), make_data(&["circle", "square"]), TrainOptions::default())
             .unwrap();
-        assert_biases(&t, if arch == "folo2-n" { &V2 } else { &V1 }, &|s| {
+        assert_biases(&t, arch == "folo2-n", &|s| {
             if focal { FOCAL_PRIOR } else { folo_nn::init::cls_bias_prior(2, s) }
         });
     }
@@ -112,9 +110,9 @@ fn vfl_and_qfl_initialize_focal_bias_prior() {
     let dir = TestDir::new("focal-bias-transfer");
     let (src_w, ckpt, vfl_cfg) = (dir.join("src.folo"), dir.join("last.folo"), make_cfg("folo-n", vfl_loss));
     let set_v1 = |t: &Trainer, val: f32| {
-        for &(name, _) in &V1 {
-            let p = t.detector().named_parameters().into_iter().find(|(n, _)| n == name).unwrap().1;
-            folo_nn::init::constant_(&p, val).unwrap();
+        let params: std::collections::HashMap<_, _> = t.detector().named_parameters().into_iter().collect();
+        for (name, _) in bias_names(false) {
+            folo_nn::init::constant_(&params[name.as_str()], val).unwrap();
         }
     };
     let src =
@@ -126,7 +124,7 @@ fn vfl_and_qfl_initialize_focal_bias_prior() {
         [(&["circle", "square", "triangle"][..], FOCAL_PRIOR), (&["circle", "square"][..], -1.25)]
     {
         let opts = TrainOptions { weights: Some(src_w.clone()), ..TrainOptions::default() };
-        assert_biases(&Trainer::new(vfl_cfg.clone(), make_data(cls), opts).unwrap(), &V1, &|_| want);
+        assert_biases(&Trainer::new(vfl_cfg.clone(), make_data(cls), opts).unwrap(), false, &|_| want);
     }
     let t_ck = Trainer::new(vfl_cfg, make_data(&["circle", "square"]), TrainOptions::default()).unwrap();
     set_v1(&t_ck, -2.5);
@@ -138,7 +136,7 @@ fn vfl_and_qfl_initialize_focal_bias_prior() {
         ResumeOverrides::default(),
     )
     .unwrap();
-    assert_biases(&t_res, &V1, &|_| -2.5);
+    assert_biases(&t_res, false, &|_| -2.5);
 }
 
 #[test]
@@ -215,8 +213,10 @@ fn wiou_v3_o2o_tracks_independent_ema_and_round_trips_checkpoint() {
             && f.metadata().extra.contains_key(WIOU_IOU_MEAN_O2O_KEY)
     );
     drop(f);
-    let res =
-        Trainer::resume(&ckpt, make_data(), TrainOptions::default(), ResumeOverrides::default()).unwrap();
+    let resume = |p: &std::path::Path| {
+        Trainer::resume(p, make_data(), TrainOptions::default(), ResumeOverrides::default()).unwrap()
+    };
+    let res = resume(&ckpt);
     assert_eq!(
         (res.wiou_iou_mean.to_bits(), res.wiou_iou_mean_o2o.to_bits()),
         (t.wiou_iou_mean.to_bits(), t.wiou_iou_mean_o2o.to_bits())
@@ -224,9 +224,7 @@ fn wiou_v3_o2o_tracks_independent_ema_and_round_trips_checkpoint() {
     rewrite_checkpoint_meta(&ckpt, &legacy_ckpt, |_, hdr| {
         hdr.remove(WIOU_IOU_MEAN_O2O_KEY);
     });
-    let lres =
-        Trainer::resume(&legacy_ckpt, make_data(), TrainOptions::default(), ResumeOverrides::default())
-            .unwrap();
+    let lres = resume(&legacy_ckpt);
     assert_eq!(
         (lres.wiou_iou_mean.to_bits(), lres.wiou_iou_mean_o2o.to_bits()),
         (t.wiou_iou_mean.to_bits(), t.wiou_iou_mean.to_bits())

@@ -76,17 +76,15 @@ pub(super) fn wrote(f: &EpochFiles) {
 
 fn canonical(mut v: Value) -> Value {
     let o = v.as_object_mut().unwrap();
-    for k in ["imgs_per_s", "eta_s", "duration_s", "t"] {
+    ["imgs_per_s", "eta_s", "duration_s", "t"].into_iter().for_each(|k| {
         o.remove(k);
-    }
+    });
     if let Some(Value::String(m)) = o.get_mut("message") {
         *m = m.chars().fold(String::with_capacity(m.len()), |mut out, c| {
-            if c.is_ascii_digit() {
-                if !out.ends_with('#') {
-                    out.push('#');
-                }
-            } else {
+            if !c.is_ascii_digit() {
                 out.push(c);
+            } else if !out.ends_with('#') {
+                out.push('#');
             }
             out
         });

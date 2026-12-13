@@ -3,13 +3,13 @@
 
 mod common;
 
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
-use common::{Rng, env, median_dur, ms};
+use common::{Rng, env, median, ms};
 use folo_core::Tensor;
 use folo_nn::Module;
 use folo_nn::optim::{AdamW, GradAccumulator, Optimizer, StandardGroups};
-use folo_vision::loss::{ImageTargets, LossConfig, detection_loss};
+use folo_vision::loss::{LossConfig, detection_loss};
 use folo_vision::model::{FoloModel, ModelConfig};
 
 fn main() {
@@ -22,12 +22,7 @@ fn main() {
     let mut acc = GradAccumulator::new(&model.parameters());
     let mut rng = Rng::new(7);
     let x = Tensor::from_vec((0..b * 3 * s * s).map(|_| rng.f32()).collect(), [b, 3, s, s]).expect("input");
-    let targets: Vec<ImageTargets> = (0..b)
-        .map(|_| ImageTargets {
-            boxes: (0..4).map(|_| rng.bbox(s as f32, 20.0, 110.0)).collect(),
-            labels: (0..4).map(|_| rng.below(nc) as u32).collect(),
-        })
-        .collect();
+    let targets = rng.targets(b, 4, nc, s as f32, 20.0, 110.0);
     let cfg = LossConfig::default();
     let (mut fwd, mut bwd, mut stp) = (Vec::new(), Vec::new(), Vec::new());
     for i in 0..8 {
@@ -43,15 +38,13 @@ fn main() {
         acc.zero();
         let t3 = Instant::now();
         if i >= 2 {
-            fwd.push(t1 - t0);
-            bwd.push(t2 - t1);
-            stp.push(t3 - t2);
+            fwd.push(ms(t1 - t0));
+            bwd.push(ms(t2 - t1));
+            stp.push(ms(t3 - t2));
         }
     }
-    let (f, bw, st) = (median_dur(fwd), median_dur(bwd), median_dur(stp));
-    let total = Duration::from_secs_f64((f + bw + st) * 1e-3);
-    println!("forward + loss {:>8.1} ms", f);
-    println!("backward       {:>8.1} ms", bw);
-    println!("AdamW step     {:>8.1} ms", st);
-    println!("total          {:>8.1} ms   = {:.1} imgs/s", ms(total), b as f64 / total.as_secs_f64());
+    let (f, bw, st) = (median(&mut fwd), median(&mut bwd), median(&mut stp));
+    let total = f + bw + st;
+    println!("forward + loss {f:>8.1} ms\nbackward       {bw:>8.1} ms\nAdamW step     {st:>8.1} ms");
+    println!("total          {total:>8.1} ms   = {:.1} imgs/s", b as f64 * 1e3 / total);
 }

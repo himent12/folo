@@ -224,16 +224,14 @@ pub fn rect_pattern_image(w: u32, h: u32) -> Image {
 }
 
 pub fn hash_pattern_image(w: u32, h: u32, phase: u32) -> Image {
-    let mut data = vec![0u8; w as usize * h as usize * 3];
+    let mut data = Vec::with_capacity(w as usize * h as usize * 3);
     for y in 0..h {
         for x in 0..w {
-            let i = (y as usize * w as usize + x as usize) * 3;
-            data[i] =
-                ((x.wrapping_mul(7).wrapping_add(y.wrapping_mul(3)).wrapping_add(phase * 19)) & 255) as u8;
-            data[i + 1] =
-                ((x.wrapping_mul(5).wrapping_add(y.wrapping_mul(11)).wrapping_add(phase * 31)) & 255) as u8;
-            data[i + 2] =
-                ((x.wrapping_mul(13).wrapping_add(y.wrapping_mul(2)).wrapping_add(phase * 17)) & 255) as u8;
+            for (mx, my, mp) in [(7, 3, 19), (5, 11, 31), (13, 2, 17)] {
+                data.push(
+                    (x.wrapping_mul(mx).wrapping_add(y.wrapping_mul(my)).wrapping_add(phase * mp)) as u8,
+                );
+            }
         }
     }
     Image { width: w, height: h, data }
@@ -442,14 +440,8 @@ pub fn weights_hash(t: &Trainer) -> u64 {
 pub fn patch_safetensors_meta(src: &Path, dst: &Path, edit: impl FnOnce(&mut BTreeMap<String, String>)) {
     let file = ModelFile::open(src).unwrap();
     let raw = std::fs::read(src).unwrap();
-    let n = u64::from_le_bytes(raw[..8].try_into().unwrap()) as usize;
-    let hdr: serde_json::Value = serde_json::from_slice(&raw[8..8 + n]).unwrap();
-    let mut map: BTreeMap<String, String> = hdr["__metadata__"]
-        .as_object()
-        .unwrap()
-        .iter()
-        .map(|(k, v)| (k.clone(), v.as_str().unwrap().to_string()))
-        .collect();
+    let c = folo_nn::io::safetensors::Container::parse(&raw).unwrap();
+    let mut map = c.metadata.unwrap();
     edit(&mut map);
     let tensors: Vec<_> =
         file.tensor_infos().iter().map(|i| (i.name.clone(), file.tensor(&i.name).unwrap())).collect();
@@ -474,7 +466,7 @@ pub fn save_v2_iou_seed_checkpoint(path: &Path, cfg: &TrainConfig, data: &TrainD
     )
     .unwrap();
     let mut train_json = serde_json::to_value(cfg).unwrap();
-    train_json.as_object_mut().unwrap().insert("train_images".into(), serde_json::json!(data.train.len()));
+    train_json["train_images"] = serde_json::json!(data.train.len());
     let groups =
         folo_nn::optim::StandardGroups::from_module(&v2).into_groups(cfg.lr0, cfg.momentum, cfg.weight_decay);
     let opt = folo_nn::optim::AdamW::new(groups).unwrap();

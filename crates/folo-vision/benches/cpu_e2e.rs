@@ -8,7 +8,8 @@ use std::hint::black_box;
 use std::time::{Duration, Instant};
 
 use common::{
-    env, env_opt, env_str, layer_times, load_images, median, ms, resize_all, stats_f64, synth_image,
+    env, env_opt, env_str, env_weights_images, layer_times, load_images, median, ms, resize_all, stats_f64,
+    synth_image, time_ms,
 };
 use folo_core::rng::Rng;
 use folo_core::{Tensor, no_grad};
@@ -18,22 +19,13 @@ use folo_vision::model::{FoloModel, ModelConfig};
 use folo_vision::predict::{PredictConfig, Predictor};
 
 fn bench_batch(pred: &Predictor, label: &str, set: &[Image], iters: usize) {
-    for _ in 0..3 {
-        black_box(pred.predict_batch(set).expect("predict"));
-    }
-    let mut wall: Vec<f64> = (0..iters.div_ceil(4))
-        .map(|_| {
-            let s = Instant::now();
-            black_box(pred.predict_batch(set).expect("predict"));
-            ms(s.elapsed())
-        })
-        .collect();
-    let med = median(&mut wall);
+    let st = time_ms(3, iters.div_ceil(4), || pred.predict_batch(set).expect("predict"));
     println!(
-        "{label:<38} median {med:>7.2} ms   min {:>7.2}   {:>6.1} img/s (best {:.1})",
-        wall[0],
-        set.len() as f64 * 1e3 / med,
-        set.len() as f64 * 1e3 / wall[0],
+        "{label:<38} median {:>7.2} ms   min {:>7.2}   {:>6.1} img/s (best {:.1})",
+        st.median,
+        st.min,
+        set.len() as f64 * 1e3 / st.median,
+        set.len() as f64 * 1e3 / st.min,
     );
 }
 
@@ -138,12 +130,10 @@ fn main() {
 }
 
 fn trained(iters: usize, batch: usize) {
-    let (Some(weights), Some(dir)) =
-        (env_opt::<String>("FOLO_BENCH_WEIGHTS"), env_opt::<String>("FOLO_BENCH_IMAGES"))
-    else {
-        return println!(
-            "trained rows skipped: set FOLO_BENCH_WEIGHTS (a .folo file) and FOLO_BENCH_IMAGES (an image folder)"
-        );
+    let Some((weights, dir)) = env_weights_images(
+        "trained rows skipped: set FOLO_BENCH_WEIGHTS (a .folo file) and FOLO_BENCH_IMAGES (an image folder)",
+    ) else {
+        return;
     };
     let imgs = load_images(&dir, env("FOLO_BENCH_IMAGES_N", 16));
     assert!(!imgs.is_empty(), "no images in {dir}");

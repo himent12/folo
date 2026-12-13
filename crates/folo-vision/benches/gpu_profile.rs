@@ -9,8 +9,8 @@ use std::hint::black_box;
 use std::time::Instant;
 
 use common::{
-    env_flag, env_list, gpu_fused_model, gpu_init, gpu_prec_ready, gpu_rand_input, median_dur, ms,
-    parse_precisions,
+    env_flag, env_list, env_parsed_list, gpu_fused_model, gpu_init, gpu_prec_ready, gpu_rand_input,
+    gpu_throughput, gpu_timed_call, gpu_warmup, median, ms, parse_precisions, prec_label,
 };
 use folo_core::backend::synchronize;
 use folo_core::rng::Rng;
@@ -20,35 +20,22 @@ use folo_vision::predict::Precision;
 
 fn profile(scale: &str, dev: Device, ctx: &GpuContext, prec: Precision, tc: bool, batch: usize, list: bool) {
     ctx.set_tensor_cores(tc);
-    let label = if tc { format!("{prec}, tensor cores") } else { prec.to_string() };
+    let label = prec_label(prec, tc);
     let model = gpu_fused_model(scale, dev, prec);
     let _g = no_grad();
     let x = gpu_rand_input(batch, dev, prec, &mut Rng::seed(0));
     let forward = || drop(black_box(model.forward(&x).expect("forward")));
-    for _ in 0..20 {
-        forward();
-        synchronize(dev).expect("sync");
-    }
+    gpu_warmup(dev, 20, forward);
     let iters = if batch == 1 { 100 } else { 30 };
     let (mut enc, mut sub, mut wait) = (Vec::new(), Vec::new(), Vec::new());
     for _ in 0..iters {
-        let t0 = Instant::now();
-        forward();
-        let t1 = Instant::now();
-        ctx.flush();
-        let t2 = Instant::now();
-        synchronize(dev).expect("sync");
-        enc.push(t1 - t0);
-        sub.push(t2 - t1);
-        wait.push(t2.elapsed());
+        let (e, s, w) = gpu_timed_call(dev, ctx, forward);
+        enc.push(e);
+        sub.push(s);
+        wait.push(w);
     }
-    let (enc, sub, wait) = (median_dur(enc), median_dur(sub), median_dur(wait));
-    let t = Instant::now();
-    for _ in 0..iters {
-        forward();
-    }
-    synchronize(dev).expect("sync");
-    let piped = ms(t.elapsed()) / iters as f64;
+    let (enc, sub, wait) = (median(&mut enc), median(&mut sub), median(&mut wait));
+    let piped = gpu_throughput(dev, 0, iters, forward);
     println!(
         "\nfolo-{scale} {label} b{batch}: encode {enc:.2} ms, submit {sub:.2} ms, wait {wait:.2} ms (sum {:.2}); \
          pipelined {piped:.2} ms/call = {:.0} img/s",
@@ -109,14 +96,11 @@ fn main() {
     let s = ctx.summary();
     println!("folo-vision GPU profile on {} ({}, driver {})", s.name, s.backend, s.driver);
     let list = env_flag("FOLO_BENCH_OPS");
-    let batches: Vec<usize> = env_list("FOLO_BENCH_BATCH", "1,16")
-        .iter()
-        .map(|b| b.parse().expect("FOLO_BENCH_BATCH: batch sizes"))
-        .collect();
+    let batches: Vec<usize> = env_parsed_list("FOLO_BENCH_BATCH", "1,16");
     let tc = ctx.tensor_cores();
     for scale in env_list("FOLO_BENCH_SCALES", "n") {
         for (_, prec, on) in parse_precisions("f32,f16tc") {
-            if !gpu_prec_ready(dev, &ctx, &scale, prec, on, "\n") {
+            if !gpu_prec_ready(dev, &ctx, &format!("\nfolo-{scale} "), prec, on) {
                 continue;
             }
             for &batch in &batches {

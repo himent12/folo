@@ -3,9 +3,7 @@
 
 mod common;
 
-use std::time::Instant;
-
-use common::{env, median_dur, stats_f64};
+use common::{env, stats_f64, time_ms};
 use folo_core::backend::synchronize;
 use folo_core::rng::Rng;
 use folo_core::{DType, Device, Tensor};
@@ -74,14 +72,7 @@ fn main() {
     let (mut tp, mut fu) = (Vec::new(), Vec::new());
     for round in 0..rounds {
         for fused in [false, true] {
-            let times: Vec<_> = (0..30)
-                .map(|_| {
-                    let t0 = Instant::now();
-                    call(dev, fused, &s, &t, &cfg);
-                    t0.elapsed()
-                })
-                .collect();
-            let m = median_dur(times);
+            let m = time_ms(0, 30, || call(dev, fused, &s, &t, &cfg)).median;
             println!(
                 "round {round} {}: median {m:.3} ms per call",
                 if fused { "fused" } else { "tensor path" }

@@ -12,8 +12,8 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use common::{
-    env_flag, env_list, env_str, gpu_fused_model, gpu_init, gpu_prec_ready, gpu_rand_input, ms,
-    parse_precisions, pct,
+    env_flag, env_list, env_str, gpu_fused_model, gpu_init, gpu_prec_ready, gpu_rand_input, gpu_warmup, ms,
+    parse_precisions, pct, prec_label,
 };
 use folo_core::backend::synchronize;
 use folo_core::rng::Rng;
@@ -102,15 +102,14 @@ impl Clocks {
             .into_iter()
             .filter_map(|(at, line)| {
                 let f: Vec<&str> = line.split(',').map(str::trim).collect();
-                (f.len() >= 4).then(|| {
-                    Some(Sample {
-                        at,
-                        gr: f[0].parse().ok()?,
-                        mem: f[1].parse().ok()?,
-                        state: f[2].to_string(),
-                        util: f[3].parse().ok()?,
-                    })
-                })?
+                let [gr, mem, state, util, ..] = f.as_slice() else { return None };
+                Some(Sample {
+                    at,
+                    gr: gr.parse().ok()?,
+                    mem: mem.parse().ok()?,
+                    state: (*state).to_string(),
+                    util: util.parse().ok()?,
+                })
             })
             .collect()
     }
@@ -184,7 +183,7 @@ fn run(
 ) {
     ctx.set_tensor_cores(tc);
     ctx.set_wait_spin(spin0);
-    let label = if tc { format!("{prec}, tensor cores") } else { prec.to_string() };
+    let label = prec_label(prec, tc);
     let models: Vec<FoloModel> =
         [true, false][..1 + toggle as usize].iter().map(|&p| load_model(scale, dev, prec, p)).collect();
     let nms = NmsConfig::default();
@@ -195,10 +194,7 @@ fn run(
         Call0::Candidates => drop(black_box(models[m].predict_candidates(&x, &nms).expect("candidates"))),
     };
     for m in 0..models.len() {
-        for _ in 0..25 {
-            call(m);
-            synchronize(dev).expect("sync");
-        }
+        gpu_warmup(dev, 25, || call(m));
     }
     if env_flag("FOLO_BENCH_RAMP") {
         ramp(dev, &|| call(0), &label, scale);
@@ -388,7 +384,7 @@ fn main() {
     let (spin0, tc) = (ctx.wait_spin(), ctx.tensor_cores());
     for scale in env_list("FOLO_BENCH_SCALES", "n") {
         for (_, prec, on) in parse_precisions("f32,f16tc") {
-            if !gpu_prec_ready(dev, &ctx, &scale, prec, on, "\n") {
+            if !gpu_prec_ready(dev, &ctx, &format!("\nfolo-{scale} "), prec, on) {
                 continue;
             }
             run(&scale, dev, &ctx, prec, on, calls, gap, &spins, spin0, &e_cores, what, toggle);

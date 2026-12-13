@@ -130,12 +130,8 @@ fn clustered_fusion() {
     // One kept detection and four nearby proposals per cluster. Use a
     // separate seed so adding fixtures does not change the evaluation bench.
     for (count, nc) in [(20, 4), (500, 4), (500, 1)] {
-        let mut rng = Rng::new(0xF053);
-        let mut boxes = Vec::new();
-        let mut scores = Vec::new();
-        let mut classes = Vec::new();
-        let mut owners = Vec::new();
-        let mut kept = Vec::new();
+        let (mut rng, mut boxes, mut scores, mut classes, mut owners, mut kept) =
+            (Rng::new(0xF053), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
         for i in 0..count {
             let base = rng.bbox(640., 14., 105.);
             let class = rng.below(nc) as u32;
