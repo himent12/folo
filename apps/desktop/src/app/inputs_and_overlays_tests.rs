@@ -343,6 +343,7 @@ fn inspector_hover_stuck_drag_release_select_menus_and_modified_arrows() {
     h.focus("bench-tab-0");
     h.settle();
     h.check_keys_noop(&["ctrl-right"], |t| t.bench.tab);
+    h.check(|t| t.bench.tab == BenchTab::Leaderboard);
 
     let rid = h.first_run();
     h.nav(Route::Run(rid));
@@ -352,6 +353,7 @@ fn inspector_hover_stuck_drag_release_select_menus_and_modified_arrows() {
     h.focus("run-charts");
     h.settle();
     h.check_keys_noop(&["ctrl-left", "ctrl-right"], |t| t.chart_hover);
+    h.check(|t| t.chart_hover.is_none());
 
     let ds = h.first_ds();
     h.nav(Route::Dataset(ds));

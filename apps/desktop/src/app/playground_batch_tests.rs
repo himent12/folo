@@ -234,8 +234,10 @@ fn playground_batch_corrupt_basename_iou_hash_and_playtest_r13_compare_guards() 
 
     let cur = h.read(|t| t.play_model.clone().unwrap());
     let other = h.other_model(&cur);
-    h.select_batch(1);
-    h.pick_play_model(&other);
+    h.act_settle(|t, cx| {
+        t.select_play_batch_item(1, cx);
+        t.pick_play_model(other.clone(), cx);
+    });
     h.check(|t| t.play_loading.is_none());
     h.check(|t| t.play_image.as_ref().and_then(|i| i.batch_ref) == Some((t.play_batch.batch_id, 1)));
 

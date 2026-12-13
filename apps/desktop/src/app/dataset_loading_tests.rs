@@ -390,10 +390,10 @@ fn stale_dataset_reads_relists_issue_checks_pixel_forgets_and_reconnect_rechecks
             t.ds_recheck.insert(id.clone());
             t.ensure_dataset(&id, cx);
         });
-        let is_err = |h: &mut AppHarness| h.upd(|t| map_err(&t.store.dataset, &id).is_some());
-        assert_eq!(is_err(&mut h), !first_broken);
+        let is_err = |h: &mut AppHarness| h.upd(|t| t.store.dataset.get(&id).map(|l| l.error().is_some()));
+        assert_eq!(is_err(&mut h), Some(!first_broken));
         h.release(first);
-        assert_eq!(is_err(&mut h), !first_broken);
+        assert_eq!(is_err(&mut h), Some(!first_broken));
     }
 
     let mut h = AppHarness::open();

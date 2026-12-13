@@ -391,6 +391,7 @@ fn interactive_draw_relabel_delete_undo_redo_discard_save_and_conflict_guards() 
         assert_eq!(t.route, Route::LabelJob(JOB.into()));
         assert_eq!(ed(t).pending_switch, Some(PendingImageSwitch::Navigate(Route::Overview)));
         t.back(w, cx);
+        assert_eq!(t.route, Route::LabelJob(JOB.into()));
         assert_eq!(ed(t).pending_switch, Some(PendingImageSwitch::Back));
         t.resolve_pending_label_switch(JOB, false, cx);
     });
