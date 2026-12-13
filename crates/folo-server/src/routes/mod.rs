@@ -6,6 +6,7 @@
 //! - `assets`: `/datasets*`, `/models*`, `/val`, `/predict*`, plus shared `serve_image`;
 //! - `runs`: `/runs*` and `/runs/estimate` with live SSE;
 //! - `bench_label`: `/label/*` and `/bench/*` with live SSE;
+//! - `world`: `/world/*` (envs, datasets, runs + SSE, models, sessions);
 //! - `mod.rs`: `/uploads*`, `/cloud/*`, shared response/ETag/SSE helpers, and `404`/`405` fallbacks.
 
 macro_rules! handler {
@@ -37,6 +38,17 @@ macro_rules! handler {
     ($k:ident |$s:ident, $a:ident, $c:ident| $b:expr) => {
         |axum::extract::State(st): crate::routes::St, crate::error::ApiPath(($a, $c)): crate::routes::Path2| async move {
             handler!(@call $k st, |$s| { let ($a, $c): (&str, &str) = (&$a, &$c); $b })
+        }
+    };
+    ($k:ident |$s:ident, wjson $r:ident: $t:ty| $b:expr) => {
+        |axum::extract::State(st): crate::routes::St, crate::routes::world::WorldJson($r): crate::routes::world::WorldJson<$t>| async move {
+            handler!(@call $k st, |$s| $b)
+        }
+    };
+    ($k:ident |$s:ident, $id:ident, wjson $r:ident: $t:ty| $b:expr) => {
+        |axum::extract::State(st): crate::routes::St, crate::error::ApiPath($id): crate::routes::Path1,
+         crate::routes::world::WorldJson($r): crate::routes::world::WorldJson<$t>| async move {
+            handler!(@call $k st, |$s| { let $id: &str = &$id; $b })
         }
     };
     ($k:ident |$s:ident, $r:ident: $t:ty| $b:expr) => {
@@ -331,6 +343,38 @@ where
                 Some((pending.pop_front()?, (pending, rx, on_lag)))
             }
         }
+    })
+}
+
+pub(super) type StatusResync =
+    std::sync::Arc<dyn Fn() -> Option<(folo_api::StatusEvent, broadcast::Receiver<SseFrame>)> + Send + Sync>;
+
+/// Streams `initial` then live frames from `rx`, emitting a lag warning and atomic status resync on lag.
+pub(super) fn status_resync_sse_frames(
+    initial: SseFrame,
+    rx: broadcast::Receiver<SseFrame>,
+    resync: Option<StatusResync>,
+    log_frame: fn(folo_api::LogLine) -> SseFrame,
+    status_frame: fn(folo_api::StatusEvent) -> SseFrame,
+) -> impl Stream<Item = SseFrame> + Send {
+    let lag_log = move |dropped: u64| {
+        log_frame(folo_api::LogLine {
+            t: crate::util::rfc3339(crate::util::unix_now()),
+            level: folo_api::LogLevel::Warn,
+            message: format!(
+                "client fell behind; {dropped} events dropped (reload /metrics for the full history)"
+            ),
+        })
+    };
+    resync_sse_frames(initial, rx, move |dropped, rx, pending| {
+        let Some(resync_fn) = resync.as_ref() else {
+            pending.push_back(lag_log(dropped));
+            return Some(None);
+        };
+        let (status, new_rx) = resync_fn()?;
+        pending.push_back(lag_log(dropped.saturating_add(rx.len() as u64)));
+        pending.push_back(status_frame(status));
+        Some(Some(new_rx))
     })
 }
 

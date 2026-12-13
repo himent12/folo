@@ -107,7 +107,74 @@ struct Synced {
     model: Option<(String, bool)>,
 }
 
+pub(crate) use launch::{
+    LaunchError, launch_with_find_recovery, mark_instance_running, poll_worker_ready, wait_instance_running,
+};
 pub(crate) use sync::worker_run_name;
+
+pub(crate) fn run_limit(core: &Core, max_hours: f32) -> Duration {
+    core.tuning.max_run.unwrap_or(Duration::from_secs_f64(max_hours as f64 * 3600.0))
+}
+
+pub(crate) fn format_hours(core: &Core, max_hours: f32) -> String {
+    match core.tuning.max_run {
+        Some(d) => format!("{:.1} s", d.as_secs_f64()),
+        None => format!("{max_hours} h"),
+    }
+}
+
+pub(crate) fn lookup_instance_state(core: &Core, c: &Connected, id: Option<&str>) -> Option<InstanceState> {
+    let provider_ref = core.ledger.get(id?).ok()?.provider_ref?;
+    c.provider.state(&c.connection.values(), &provider_ref).ok()
+}
+
+pub(crate) fn is_instance_ended(core: &Core, id: Option<&str>) -> bool {
+    let Some(id) = id else { return false };
+    core.ledger.get(id).is_ok_and(|i| {
+        matches!(
+            i.status,
+            folo_api::CloudInstanceStatus::Terminating
+                | folo_api::CloudInstanceStatus::Terminated
+                | folo_api::CloudInstanceStatus::Lost
+        )
+    })
+}
+
+pub(crate) fn terminate_and_log(
+    core: &Core,
+    id: &str,
+    start_msg: &str,
+    ok_verb: &str,
+    noun: &str,
+    log: impl Fn(LogLevel, String),
+) -> bool {
+    log(LogLevel::Info, start_msg.to_string());
+    let wait = if core.halt.is_on() { Duration::ZERO } else { core.tuning.release_wait };
+    match core.terminate_within(id, wait) {
+        Ok(i) if !i.status.is_alive() => {
+            let cost = i.cost_usd.map_or(String::new(), |c| format!("; it cost about ${c:.2}"));
+            log(LogLevel::Info, format!("{ok_verb} {noun}{cost}"));
+            true
+        }
+        Ok(i) => {
+            let why = i.error.as_deref().unwrap_or("the provider has not confirmed it");
+            log(
+                LogLevel::Warn,
+                format!(
+                    "{noun} is not terminated yet ({why}); FOLO keeps trying in the background, see GET /api/cloud/instances or `folo cloud instances`"
+                ),
+            );
+            true
+        }
+        Err(e) => {
+            log(
+                LogLevel::Warn,
+                format!("terminating {noun}: {}; check GET /api/cloud/instances", e.body.message),
+            );
+            false
+        }
+    }
+}
 
 pub(crate) fn size(bytes: u64) -> String {
     let b = bytes as f64;
@@ -172,27 +239,7 @@ impl Release {
     }
 
     fn terminate_instance(&self, id: &str, start_msg: &str, ok_verb: &str, noun: &str) -> bool {
-        self.entry.log(LogLevel::Info, start_msg);
-        let wait = if self.core.halt.is_on() { Duration::ZERO } else { self.core.tuning.release_wait };
-        match self.core.terminate_within(id, wait) {
-            Ok(i) if !i.status.is_alive() => {
-                let cost = i.cost_usd.map_or(String::new(), |c| format!("; it cost about ${c:.2}"));
-                self.entry.log(LogLevel::Info, format!("{ok_verb} {noun}{cost}"));
-                true
-            }
-            Ok(i) => {
-                let why = i.error.as_deref().unwrap_or("the provider has not confirmed it");
-                self.entry.log(LogLevel::Warn, format!("{noun} is not terminated yet ({why}); FOLO keeps trying in the background, see GET /api/cloud/instances or `folo cloud instances`"));
-                true
-            }
-            Err(e) => {
-                self.entry.log(
-                    LogLevel::Warn,
-                    format!("terminating {noun}: {}; check GET /api/cloud/instances", e.body.message),
-                );
-                false
-            }
-        }
+        terminate_and_log(&self.core, id, start_msg, ok_verb, noun, |lvl, msg| self.entry.log(lvl, msg))
     }
 
     fn release_for_retry(&mut self) -> Option<String> {
@@ -431,14 +478,13 @@ impl Exec {
         self.entry.run().cloud.map(|c| c.offer).expect("a cloud run has its offer")
     }
     fn limit(&self) -> Duration {
-        let hours = self.entry.run().config.compute.map_or(folo_api::DEFAULT_MAX_HOURS, |c| c.max_hours);
-        self.core.tuning.max_run.unwrap_or(Duration::from_secs_f64(hours as f64 * 3600.0))
+        run_limit(
+            &self.core,
+            self.entry.run().config.compute.map_or(folo_api::DEFAULT_MAX_HOURS, |c| c.max_hours),
+        )
     }
     fn hours(&self) -> String {
-        match self.core.tuning.max_run {
-            Some(d) => format!("{:.1} s", d.as_secs_f64()),
-            None => format!("{} h", self.entry.run().config.compute.map_or(0.0, |c| c.max_hours)),
-        }
+        format_hours(&self.core, self.entry.run().config.compute.map_or(0.0, |c| c.max_hours))
     }
     fn arm_deadline(&mut self) {
         let dl = unix_now() + self.limit().as_secs_f64();

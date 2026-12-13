@@ -10,16 +10,20 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use folo_api::{
-    CloudInstanceStatus, CloudOffer, CloudPhase, FEATURE_WORLD_MODELS, Health, LogLevel, RunStatus,
-    StatusEvent, SystemResponse, TransferProgress, WorldEvent, WorldRun, WorldRunMetrics,
+    CloudInstanceStatus, CloudOffer, CloudPhase, FEATURE_WORLD_MODELS, LogLevel, RunStatus, StatusEvent,
+    TransferProgress, WorldEvent, WorldRun, WorldRunMetrics, WorldSample,
 };
 use folo_client::Client;
 use folo_client::sse::SseEnd;
 use folo_client::transfer::{self, Control, TransferError};
-use folo_cloud::{ErrorKind, InstanceState, LaunchSpec};
+use folo_cloud::LaunchSpec;
 use folo_data::world::{LoadedWorldDataset, WorldDataset as _, pack_world, packed_world_len};
 
-use super::executor::{GoneSince, disk_for, ended_in, size, sum_instance_costs, worker_run_name};
+use super::executor::{
+    GoneSince, LaunchError, disk_for, ended_in, format_hours, is_instance_ended, launch_with_find_recovery,
+    lookup_instance_state, mark_instance_running, poll_worker_ready, run_limit, size, sum_instance_costs,
+    terminate_and_log, wait_instance_running, worker_run_name,
+};
 use super::files::{self, RunLock};
 use super::state::Outcome;
 use super::{Connected, Core, worker};
@@ -30,7 +34,6 @@ const PROGRESS_EVERY: Duration = Duration::from_secs(1);
 const COST_EVERY: Duration = Duration::from_secs(60);
 const ATTEMPTS: u32 = 5;
 const GONE_POLLS: u32 = 10;
-const STATE_POLLS: u32 = 5;
 
 pub(crate) struct WorldJob {
     pub entry: Arc<WorldRunEntry>,
@@ -42,10 +45,11 @@ pub(crate) struct WorldJob {
 pub(crate) fn spawn(core: Arc<Core>, job: WorldJob, lock: RunLock) -> std::io::Result<JoinHandle<()>> {
     std::thread::Builder::new().name(format!("folo-cloud-world-{}", job.entry.id())).spawn(move || {
         let entry = job.entry.clone();
-        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
             WorldExec::new(core, job, lock).drive();
-        }));
-        if res.is_err() {
+        }))
+        .is_err()
+        {
             let msg = "the cloud world run panicked (a bug); its instance was released";
             entry.log(LogLevel::Error, msg);
             entry.finish_outcome(RunStatus::Failed, Some(msg.into()), Some("internal".into()));
@@ -102,35 +106,18 @@ impl WorldRelease {
             c.ended_in = ended_in(c.ended_in, c.phase);
             (c.unanswered_since, c.phase, c.progress) = (None, CloudPhase::Releasing, None);
         });
-        if let Some(id) = self.instance.take() {
-            self.entry.log(LogLevel::Info, "terminating the instance");
-            let wait = if self.core.halt.is_on() { Duration::ZERO } else { self.core.tuning.release_wait };
-            match self.core.terminate_within(&id, wait) {
-                Ok(i) if !i.status.is_alive() => {
-                    let cost = i.cost_usd.map_or(String::new(), |c| format!("; it cost about ${c:.2}"));
-                    self.entry.log(LogLevel::Info, format!("terminated the instance{cost}"));
-                    let total = sum_instance_costs(&self.core, &[], Some(&id));
-                    self.entry.update_cloud(|c| c.cost_usd = total);
-                }
-                Ok(i) => {
-                    let why = i.error.as_deref().unwrap_or("the provider has not confirmed it");
-                    self.entry.log(
-                        LogLevel::Warn,
-                        format!(
-                            "the instance is not terminated yet ({why}); FOLO keeps trying in the background"
-                        ),
-                    );
-                }
-                Err(e) => {
-                    self.entry.log(
-                        LogLevel::Warn,
-                        format!(
-                            "terminating the instance: {}; check GET /api/cloud/instances",
-                            e.body.message
-                        ),
-                    );
-                }
-            }
+        if let Some(id) = self.instance.take()
+            && terminate_and_log(
+                &self.core,
+                &id,
+                "terminating the instance",
+                "terminated",
+                "the instance",
+                |l, m| self.entry.log(l, m),
+            )
+        {
+            let total = sum_instance_costs(&self.core, &[], Some(&id));
+            self.entry.update_cloud(|c| c.cost_usd = total);
         }
         self.entry.update_cloud(|c| c.phase = CloudPhase::Released);
     }
@@ -189,33 +176,26 @@ impl WorldExec {
     fn offer(&self) -> CloudOffer {
         self.entry.run().cloud.map(|c| c.offer).expect("a cloud world run has its offer")
     }
-
     fn limit(&self) -> Duration {
-        let hours = self.entry.run().config.compute.map_or(folo_api::DEFAULT_MAX_HOURS, |c| c.max_hours);
-        self.core.tuning.max_run.unwrap_or(Duration::from_secs_f64(hours as f64 * 3600.0))
+        run_limit(
+            &self.core,
+            self.entry.run().config.compute.map_or(folo_api::DEFAULT_MAX_HOURS, |c| c.max_hours),
+        )
     }
-
     fn hours(&self) -> String {
-        match self.core.tuning.max_run {
-            Some(d) => format!("{:.1} s", d.as_secs_f64()),
-            None => format!("{} h", self.entry.run().config.compute.map_or(0.0, |c| c.max_hours)),
-        }
+        format_hours(&self.core, self.entry.run().config.compute.map_or(0.0, |c| c.max_hours))
     }
-
     fn arm_deadline(&mut self) {
         let dl = unix_now() + self.limit().as_secs_f64();
         self.deadline = Some(dl);
         self.entry.update_cloud(|c| c.deadline = Some(rfc3339(dl)));
     }
-
     fn past_deadline(&self) -> bool {
         self.deadline.is_some_and(|d| unix_now() >= d)
     }
-
     fn is_stopping(&self) -> bool {
         self.entry.stop_requested() || self.entry.run().status == RunStatus::Stopping
     }
-
     fn wait(&self, d: Duration) -> std::result::Result<(), WorldHalt> {
         if self.core.halt.pause(d) {
             Err(WorldHalt::Stopped("stopped because the server is shutting down".into()))
@@ -223,24 +203,9 @@ impl WorldExec {
             Ok(())
         }
     }
-
-    fn instance_state(&self) -> Option<InstanceState> {
-        let provider_ref = self.core.ledger.get(self.instance_id.as_ref()?).ok()?.provider_ref?;
-        self.c.provider.state(&self.c.connection.values(), &provider_ref).ok()
-    }
-
     fn instance_ended(&self) -> bool {
-        let Some(id) = &self.instance_id else { return false };
-        self.core.ledger.get(id).is_ok_and(|i| {
-            matches!(
-                i.status,
-                CloudInstanceStatus::Terminating
-                    | CloudInstanceStatus::Terminated
-                    | CloudInstanceStatus::Lost
-            )
-        })
+        is_instance_ended(&self.core, self.instance_id.as_deref())
     }
-
     fn phase(&self, phase: CloudPhase, message: impl Into<String>) {
         let cost = sum_instance_costs(&self.core, &[], self.instance_id.as_deref());
         self.entry.update_cloud(|c| (c.phase, c.progress, c.cost_usd) = (phase, None, cost.or(c.cost_usd)));
@@ -249,24 +214,22 @@ impl WorldExec {
 
     fn interrupted(&self) -> std::result::Result<(), WorldHalt> {
         if self.core.halt.is_on() {
-            return Err(WorldHalt::Stopped("stopped because the server is shutting down".into()));
-        }
-        if self.instance_ended() {
-            return Err(failed(
+            Err(WorldHalt::Stopped("stopped because the server is shutting down".into()))
+        } else if self.instance_ended() {
+            Err(failed(
                 "cloud_instance_lost",
                 "the instance was terminated by hand before the world run ended",
-            ));
-        }
-        if self.is_stopping() {
-            return Err(WorldHalt::Stopped("stopped before the worker trained".into()));
-        }
-        if self.past_deadline() {
-            return Err(WorldHalt::Stopped(format!(
+            ))
+        } else if self.is_stopping() {
+            Err(WorldHalt::Stopped("stopped before the worker trained".into()))
+        } else if self.past_deadline() {
+            Err(WorldHalt::Stopped(format!(
                 "the time limit of {} ended the world run before it trained",
                 self.hours()
-            )));
+            )))
+        } else {
+            Ok(())
         }
-        Ok(())
     }
 
     fn drive(mut self) {
@@ -329,8 +292,7 @@ impl WorldExec {
             return Err(api_err(e));
         }
         release.arm(&record.id);
-        self.instance_id = Some(record.id.clone());
-        self.token = Some(token.clone());
+        (self.instance_id, self.token) = (Some(record.id.clone()), Some(token.clone()));
         self.entry.update_cloud(|c| c.instance_id = Some(record.id.clone()));
         let spec = LaunchSpec {
             name: record.name.clone(),
@@ -340,21 +302,10 @@ impl WorldExec {
             lifetime_s: remaining.as_secs().max(1),
             worker_base_url: folo_cloud::worker_base_url(&values, env!("CARGO_PKG_VERSION")),
         };
-        let provider_ref = match self.c.provider.launch(&values, &spec) {
+        let provider_ref = match launch_with_find_recovery(&self.c, &values, &spec, |m| self.warn(m)) {
             Ok(r) => r,
-            Err(e) if e.kind == ErrorKind::Unavailable => match self.c.provider.find(&values, &spec.name) {
-                Ok(refs) if !refs.is_empty() => {
-                    self.warn(format!("the launch request failed ({e}), but the instance exists; using it"));
-                    for extra in &refs[1..] {
-                        if let Err(e) = self.c.provider.terminate(&values, extra) {
-                            self.warn(format!("terminating the extra instance {extra}: {e}"));
-                        }
-                    }
-                    refs[0].clone()
-                }
-                Ok(_) | Err(_) => return Err(failed(e.code(), e.message)),
-            },
-            Err(e) => {
+            Err(LaunchError::Unavailable(e)) => return Err(failed(e.code(), e.message)),
+            Err(LaunchError::Rejected(e)) => {
                 self.core.ledger.remove(&record.id);
                 release.disarm();
                 self.instance_id = None;
@@ -402,56 +353,43 @@ impl WorldExec {
             }
             Endpoint::Instance(r) => {
                 self.phase(CloudPhase::Booting, "waiting for the instance to start");
-                let (url, tls_ca_pem) = loop {
-                    self.interrupted()?;
-                    match self.c.provider.state(&values, &r) {
-                        Ok(state) if gone.believed(&state, believe_after) => {
-                            self.interrupted()?;
-                            return Err(boot_failed("the instance stopped before it started".into()));
-                        }
-                        Ok(InstanceState::Running { url, tls_ca_pem }) => break (url, tls_ca_pem),
-                        _ => {}
-                    }
-                    if t0.elapsed() >= timeout {
-                        return Err(boot_failed("the instance did not start before the boot timeout".into()));
-                    }
-                    self.wait(self.core.tuning.poll)?;
-                };
+                let (url, tls_ca_pem) = wait_instance_running(
+                    &self.c,
+                    &values,
+                    &r,
+                    t0,
+                    timeout,
+                    self.core.tuning.poll,
+                    believe_after,
+                    &mut gone,
+                    || self.interrupted(),
+                    |d| self.wait(d),
+                    boot_failed,
+                    || "the instance did not start before the boot timeout".into(),
+                )?;
                 self.info(format!("the instance runs; waiting for its worker at {url}"));
                 (url, tls_ca_pem, self.token.clone().unwrap_or_default(), Some(r))
             }
         };
         let client =
             worker::client(&url, &token, !provisioned, tls_ca_pem.as_deref()).map_err(boot_failed)?;
-        let mut asked = Instant::now();
-        let (health, system) = loop {
-            self.interrupted()?;
-            match client
-                .get::<Health>("/health")
-                .and_then(|h| Ok((h, client.get::<SystemResponse>("/system")?)))
-            {
-                Ok(x) => break x,
-                Err(e) if e.status.map(|s| s.as_u16()) == Some(401) => {
-                    return Err(boot_failed(format!("the worker at {url} rejected the token")));
-                }
-                Err(e) if t0.elapsed() >= timeout => {
-                    return Err(boot_failed(format!("the worker at {url} did not answer in time ({e})")));
-                }
-                Err(_) => {}
-            }
-            if let Some(r) =
-                instance.as_ref().filter(|_| asked.elapsed() >= self.core.tuning.poll * STATE_POLLS)
-            {
-                asked = Instant::now();
-                if let Ok(state) = self.c.provider.state(&values, r)
-                    && gone.believed(&state, believe_after)
-                {
-                    self.interrupted()?;
-                    return Err(boot_failed("the instance stopped before its worker answered".into()));
-                }
-            }
-            self.wait(self.core.tuning.poll)?;
-        };
+        let (health, system) = poll_worker_ready(
+            &client,
+            &url,
+            &self.c,
+            &values,
+            instance.as_deref(),
+            t0,
+            timeout,
+            self.core.tuning.poll,
+            believe_after,
+            &mut gone,
+            || self.interrupted(),
+            |d| self.wait(d),
+            boot_failed,
+            |e| format!("the worker at {url} did not answer in time ({e})"),
+            || "the instance stopped before its worker answered".into(),
+        )?;
         worker::check(
             &system,
             &health.version,
@@ -467,14 +405,7 @@ impl WorldExec {
                 health.version
             )));
         }
-        if let Some(id) = &self.instance_id {
-            let _ = self.core.ledger.update(id, |i| {
-                if i.status == CloudInstanceStatus::Starting {
-                    i.status = CloudInstanceStatus::Running;
-                }
-            });
-            let _ = self.core.ledger.booted(id);
-        }
+        mark_instance_running(&self.core, self.instance_id.as_deref());
         let device = system.capabilities.map_or_else(|| "its default device".into(), |c| c.device);
         self.info(format!("the worker answers: FOLO {} training world models on {device}", health.version));
         Ok(client)
@@ -489,8 +420,7 @@ impl WorldExec {
             format!("uploading world dataset {} ({episodes} episodes, {})", self.dataset_name, size(total)),
         );
         let fp = world_dataset_fingerprint(&self.dataset);
-        let mut sent = 0u64;
-        let mut shown = None::<Instant>;
+        let (mut sent, mut shown) = (0u64, None::<Instant>);
         let mut progress = |p: TransferProgress| {
             sent = p.done_bytes;
             self.emit_progress(&mut shown, p, total);
@@ -530,10 +460,8 @@ impl WorldExec {
         let run = self.entry.run();
         let name = worker_run_name(&run.name, &run.id);
         let mut cfg = run.config.clone();
-        cfg.compute = None;
-        cfg.device = "auto".into();
-        cfg.dataset_id = remote_dataset_id;
-        cfg.name = name.clone();
+        (cfg.compute, cfg.device, cfg.dataset_id, cfg.name) =
+            (None, "auto".into(), remote_dataset_id, name.clone());
 
         self.interrupted()?;
         let earlier: Vec<String> = self
@@ -543,7 +471,6 @@ impl WorldExec {
             .filter(|r| r.name == name)
             .map(|r| r.id)
             .collect();
-
         let created = self.retry_worker(
             "starting the world run on the worker",
             || client.create_world_run(&cfg),
@@ -585,8 +512,30 @@ impl WorldExec {
 
     fn stop_remote_on_halt(&self, client: &Client, remote_id: &str) {
         if self.instance_id.is_none() {
-            let quick = client.until(Instant::now() + Duration::from_secs(2));
-            let _ = quick.stop_world_run(remote_id);
+            let _ = client.until(Instant::now() + Duration::from_secs(2)).stop_world_run(remote_id);
+        }
+    }
+
+    fn record_remote_sample(
+        &self,
+        client: &Client,
+        remote_id: &str,
+        sample: WorldSample,
+        skip_existing: bool,
+    ) {
+        if !is_valid_sample_id(&sample.sample_id) {
+            tracing::warn!(
+                run = %self.entry.id(),
+                sample_id = %sample.sample_id,
+                "ignoring remote world sample with invalid sample_id"
+            );
+            return;
+        }
+        if skip_existing && self.entry.has_sample(sample.epoch, &sample.sample_id) {
+            return;
+        }
+        if let Ok(png) = client.world_run_sample_png(remote_id, &sample.sample_id) {
+            let _ = self.entry.record_sample(sample, &png);
         }
     }
 
@@ -643,31 +592,17 @@ impl WorldExec {
                 }
             }
 
-            let window = match stop_requested_at {
-                Some(req_at) => sse_window
+            let window = stop_requested_at.map_or(sse_window, |req_at| {
+                sse_window
                     .min((req_at + t.lost_grace).saturating_duration_since(Instant::now()))
-                    .max(Duration::from_millis(1)),
-                None => sse_window,
-            };
-
+                    .max(Duration::from_millis(1))
+            });
             let mut terminal_status: Option<StatusEvent> = None;
             let sse_res = client.stream_world_events(remote_id, Some(window), |ev| {
                 match ev {
                     WorldEvent::Step(s) => self.entry.record_step(s),
                     WorldEvent::Epoch(e) => self.entry.record_epoch(e),
-                    WorldEvent::Sample(sample) => {
-                        if is_valid_sample_id(&sample.sample_id) {
-                            if let Ok(png) = client.world_run_sample_png(remote_id, &sample.sample_id) {
-                                let _ = self.entry.record_sample(sample, &png);
-                            }
-                        } else {
-                            tracing::warn!(
-                                run = %self.entry.id(),
-                                sample_id = %sample.sample_id,
-                                "ignoring remote world sample with invalid sample_id"
-                            );
-                        }
-                    }
+                    WorldEvent::Sample(sample) => self.record_remote_sample(client, remote_id, sample, false),
                     WorldEvent::Log(line) => self.entry.record_log(line),
                     WorldEvent::Status(st) => {
                         if st.steps_per_epoch > 0 {
@@ -697,55 +632,41 @@ impl WorldExec {
                 return Err(WorldHalt::Stopped("stopped because the server is shutting down".into()));
             }
 
+            // Reconcile state via REST after SSE closes/times out, or when a proxy (e.g. Cloudflare Quick Tunnel)
+            // rejects SSE outright — fall back to REST polling before treating the worker as unreachable.
             let mut need_poll_wait = false;
-            let worker_err = match sse_res {
-                Ok(end @ (SseEnd::Stopped | SseEnd::Eof | SseEnd::TimedOut)) => {
-                    match client.get_world_run(remote_id) {
-                        Ok(remote) => {
-                            self.clear_unanswered();
-                            (wait, unreachable, gone) = (t.poll, None, None);
-                            self.entry.mark_running(Some(remote.device.clone()), remote.steps_per_epoch);
-                            let _ = self.sync_metrics(client, remote_id);
-                            self.sync_latest_samples(client, remote_id);
-                            if terminal_status.is_some() || !remote.status.is_active() {
-                                return Ok(MirrorEnd { remote: Some(remote), terminal_status, time_up });
-                            }
-                            if matches!(end, SseEnd::Eof) {
-                                need_poll_wait = true;
-                            }
-                            None
-                        }
-                        Err(_) if terminal_status.is_some() => {
-                            return Ok(MirrorEnd { remote: None, terminal_status, time_up });
-                        }
-                        Err(e) => Some(e),
-                    }
-                }
-                Err(sse_err) if sse_err.code() == "world_run_not_found" => Some(sse_err),
-                // Proxies such as Cloudflare Quick Tunnels do not support SSE: fall back to REST polling before
-                // treating the worker as unreachable so training progress and completion still mirror cleanly.
-                Err(sse_err) => match client.get_world_run(remote_id) {
+            let worker_err = if matches!(&sse_res, Err(e) if e.code() == "world_run_not_found") {
+                sse_res.err()
+            } else {
+                match client.get_world_run(remote_id) {
                     Ok(remote) => {
                         self.clear_unanswered();
                         (wait, unreachable, gone) = (t.poll, None, None);
                         self.entry.mark_running(Some(remote.device.clone()), remote.steps_per_epoch);
                         let _ = self.sync_metrics(client, remote_id);
                         self.sync_latest_samples(client, remote_id);
-                        if !remote.status.is_active() {
+                        if terminal_status.is_some() || !remote.status.is_active() {
                             return Ok(MirrorEnd { remote: Some(remote), terminal_status, time_up });
                         }
-                        need_poll_wait = true;
+                        need_poll_wait = matches!(sse_res, Ok(SseEnd::Eof) | Err(_));
                         None
                     }
-                    Err(_) => Some(sse_err),
-                },
+                    Err(_) if sse_res.is_ok() && terminal_status.is_some() => {
+                        return Ok(MirrorEnd { remote: None, terminal_status, time_up });
+                    }
+                    Err(get_err) => Some(sse_res.err().unwrap_or(get_err)),
+                }
             };
 
-            if need_poll_wait && let Err(halt) = self.wait(t.poll) {
-                if self.core.halt.is_on() && !stop_acked {
-                    self.stop_remote_on_halt(client, remote_id);
-                }
-                return Err(halt);
+            let wait_halt = |dur: Duration| -> std::result::Result<(), WorldHalt> {
+                self.wait(dur).inspect_err(|_| {
+                    if self.core.halt.is_on() && !stop_acked {
+                        self.stop_remote_on_halt(client, remote_id);
+                    }
+                })
+            };
+            if need_poll_wait {
+                wait_halt(t.poll)?;
             }
 
             if let Some(e) = worker_err {
@@ -766,7 +687,7 @@ impl WorldExec {
                 }
                 let since = *unreachable.get_or_insert_with(Instant::now);
                 wait = (wait * 2).min(t.poll_max);
-                let lost = match self.instance_state() {
+                let lost = match lookup_instance_state(&self.core, &self.c, self.instance_id.as_deref()) {
                     Some(state) => {
                         if state.is_lost() {
                             gone.get_or_insert_with(Instant::now);
@@ -783,12 +704,7 @@ impl WorldExec {
                         format!("the worker stopped answering ({e}) and its instance is gone"),
                     ));
                 }
-                if let Err(halt) = self.wait(wait) {
-                    if self.core.halt.is_on() && !stop_acked {
-                        self.stop_remote_on_halt(client, remote_id);
-                    }
-                    return Err(halt);
-                }
+                wait_halt(wait)?;
             }
 
             if cost_at.elapsed() >= COST_EVERY {
@@ -808,32 +724,15 @@ impl WorldExec {
 
     fn sync_metrics(&self, client: &Client, remote_id: &str) -> folo_client::Result<()> {
         let m: WorldRunMetrics = client.world_run_metrics(remote_id)?;
-        for s in m.steps {
-            self.entry.record_step(s);
-        }
-        for e in m.epochs {
-            self.entry.record_epoch(e);
-        }
+        m.steps.into_iter().for_each(|s| self.entry.record_step(s));
+        m.epochs.into_iter().for_each(|e| self.entry.record_epoch(e));
         Ok(())
     }
 
     fn sync_latest_samples(&self, client: &Client, remote_id: &str) {
         if let Ok(samples) = client.world_run_samples(remote_id, None) {
             for sample in samples.samples {
-                if !is_valid_sample_id(&sample.sample_id) {
-                    tracing::warn!(
-                        run = %self.entry.id(),
-                        sample_id = %sample.sample_id,
-                        "ignoring remote world sample with invalid sample_id"
-                    );
-                    continue;
-                }
-                if self.entry.has_sample(sample.epoch, &sample.sample_id) {
-                    continue;
-                }
-                if let Ok(png) = client.world_run_sample_png(remote_id, &sample.sample_id) {
-                    let _ = self.entry.record_sample(sample, &png);
-                }
+                self.record_remote_sample(client, remote_id, sample, true);
             }
         }
     }
@@ -937,8 +836,7 @@ fn world_dataset_fingerprint(ds: &LoadedWorldDataset) -> Option<String> {
         return None;
     }
     entries.sort_by(|a, b| a.0.cmp(&b.0));
-    let mut hash = 0xcbf2_9ce4_8422_2325u64;
-    let mut total = 0u64;
+    let (mut hash, mut total) = (0xcbf2_9ce4_8422_2325u64, 0u64);
     for (rel, len, mtime) in &entries {
         total = total.saturating_add(*len);
         hash ^= fnv1a(rel.as_bytes());
