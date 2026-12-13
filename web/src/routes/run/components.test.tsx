@@ -157,6 +157,49 @@ describe('RunCharts, KPI strip, Samples & SampleInspector', () => {
     });
   });
 
+  it('keeps sample filtering, error sorting, box visibility and inspector navigation in sync', async () => {
+    const api = setupHub('normal'), done = (await api.runs()).find((r) => r.status === 'completed' && r.config.dataset_id === 'ds_shapes')!;
+    const original = (await api.runSamples(done.id)).samples[0]!;
+    const box = { x1: 1, y1: 1, x2: 8, y2: 8, class: 0 }, det = { ...box, name: 'circle', score: 0.6 };
+    const samples = [
+      { ...original, image_id: 'same', truth: [box], pred: [det] },
+      { ...original, image_id: 'miss', truth: [box], pred: [] },
+      { ...original, image_id: 'extra', truth: [], pred: [det] },
+      { ...original, image_id: 'two', truth: [box, box], pred: [] },
+    ];
+    const fetch = vi.spyOn(api, 'runSamples').mockResolvedValue({ epoch: 1, samples });
+    vi.spyOn(api, 'imageUrl').mockResolvedValue('data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7');
+    const { target } = mountRunView(() => <Samples runId={done.id} classes={['circle']} epochsDone={1} />);
+    const cells = () => qa<HTMLButtonElement>('.cell', target);
+    const labels = () => cells().map((b) => b.getAttribute('aria-label')!.split('.')[0]);
+    await until(() => cells().length === 4, 'initial samples');
+    const choose = (group: string, label: string) => {
+      const buttons = qa<HTMLButtonElement>(`[aria-label="${group}"] button`, target);
+      buttons.find((b) => textOf(b).startsWith(label))!.click(); flushSync();
+    };
+    choose('Filter samples', 'FN');
+    expect(labels()).toEqual(['Open sample miss', 'Open sample two']);
+    const order = target.querySelector<HTMLSelectElement>('select[aria-label="Sort samples"]')!;
+    order.value = 'worst'; order.dispatchEvent(new Event('change', { bubbles: true })); flushSync();
+    expect(labels()).toEqual(['Open sample two', 'Open sample miss']);
+    cells()[0]!.click();
+    await until(() => document.querySelector('dialog[open]'), 'filtered inspector');
+    expect(textOf(document.querySelector('dialog[open]'))).toContain('2 missed');
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight' })); flushSync();
+    expect(textOf(document.querySelector('dialog[open]'))).toContain('1 missed');
+    expect(findControl(document, 'Next', 'dialog footer button').disabled).toBe(true);
+    document.querySelector<HTMLDialogElement>('dialog[open]')!.close(); flushSync();
+    choose('Filter samples', 'FP');
+    choose('Show boxes', 'Truth');
+    expect(labels()).toEqual(['Open sample extra']);
+    const slider = target.querySelector<HTMLInputElement>('input[type="range"]')!;
+    slider.value = '0.75'; slider.dispatchEvent(new Event('input', { bubbles: true })); flushSync();
+    expect(cells()).toHaveLength(0);
+    findControl(target, 'Show all', 'button').click(); flushSync();
+    expect(cells()).toHaveLength(4);
+    expect(fetch).toHaveBeenCalledTimes(1);
+  });
+
   it('steps SampleInspector via buttons/arrows, suppresses arrows under top modal, caches file names, and rewinds picked epochs', async () => {
     const api = setupHub('normal'), done = (await api.runs()).find((r) => r.status === 'completed' && r.config.dataset_id === 'ds_shapes')!;
     const { samples, epoch } = await api.runSamples(done.id);
