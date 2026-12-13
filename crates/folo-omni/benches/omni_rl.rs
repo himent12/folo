@@ -4,21 +4,22 @@
 //! Append `--sparse SEED` to isolate guidance on one random replay draw with either action space.
 //! The sparse comparison also accepts Snake and Drive because it only needs recorded rewards.
 //! Use `--direct SEED` to compare saved motion and replay policies without optimizer steps.
+//! Use `--steer SEED` to try active search on a continuous model, including Drive and Racer3D.
 
 use std::path::Path;
 use std::time::Instant;
 
 use folo_api::{OmniAxis, OmniPlanObjective};
-use folo_core::{Tensor, no_grad};
+use folo_core::{Device, Tensor, no_grad};
 use folo_data::world::{
-    EnvConfig, FrameCodec, Policy, PolicyKind, ScriptedPolicy, WorldDataset, WorldSynthConfig, create_env,
-    open_world, write_world_synth,
+    EnvConfig, FrameCodec, InMemoryEpisode, InMemoryWorldDataset, Policy, PolicyKind, ScriptedPolicy,
+    WorldDataset, WorldSynthConfig, create_env, open_world, write_world_synth,
 };
 use folo_data::{Image, Rng, mix_seed};
 use folo_nn::Module;
 use folo_omni::{
     FoloOmniModel, OmniActorCritic, OmniActorCriticConfig, OmniRlTrainConfig, OmniRlTrainer,
-    load_omni_actor_critic, load_omni_weights, save_omni_actor_critic,
+    OmniSteeringPolicy, OmniSteeringState, load_omni_actor_critic, load_omni_weights, save_omni_actor_critic,
 };
 use folo_test_support::TestDir;
 use folo_world::WorldActionConfig;
@@ -71,11 +72,22 @@ fn fill(dst: &mut [f32], frame: &Image) {
 /// Greedy closed-loop evaluation. Reuse the previous P3 like the reflex runner.
 /// The controller receives only RGB, never the simulator's object positions.
 fn evaluate(game: &str, model: &FoloOmniModel, ac: &OmniActorCritic, eval_seed: u64) -> Vec<f32> {
+    evaluate_steps(game, model, ac, eval_seed, STEPS, None)
+}
+
+fn evaluate_steps(
+    game: &str,
+    model: &FoloOmniModel,
+    ac: &OmniActorCritic,
+    eval_seed: u64,
+    steps: u32,
+    steering: Option<&OmniSteeringPolicy>,
+) -> Vec<f32> {
     let _ng = no_grad();
     let mut scores = vec![0.0; N];
     let continuous = matches!(model.config().action, WorldActionConfig::Continuous { .. });
     let cfg =
-        EnvConfig { resolution: [64, 64], fps: 15.0, max_steps: STEPS + 8, continuous: Some(continuous) };
+        EnvConfig { resolution: [64, 64], fps: 15.0, max_steps: steps + 8, continuous: Some(continuous) };
     for (batch, totals) in scores.as_chunks_mut::<BATCH>().0.iter_mut().enumerate() {
         let mut envs: Vec<_> = (0..BATCH).map(|_| create_env(game, cfg.clone()).unwrap()).collect();
         let space = envs[0].action_space();
@@ -95,7 +107,8 @@ fn evaluate(game: &str, model: &FoloOmniModel, ac: &OmniActorCritic, eval_seed: 
             states.push(obs);
         }
         let mut prev = None;
-        for step in 0..STEPS {
+        let mut trackers = std::array::from_fn::<_, BATCH, _>(|_| OmniSteeringState::default());
+        for step in 0..steps {
             if step > 0 {
                 for context in pixels.as_chunks_mut::<{ CONTEXT * IMAGE }>().0 {
                     context.copy_within(IMAGE.., 0);
@@ -112,7 +125,15 @@ fn evaluate(game: &str, model: &FoloOmniModel, ac: &OmniActorCritic, eval_seed: 
             let ctx = model.extract_perception_context_with_prev_n3(&input, prev.as_ref()).unwrap();
             let feats = ac.extract_features_from_ctx(&ctx, None).unwrap();
             prev = Some(ctx.n3);
-            let actions = ac.forward_actor(feats.as_tensor()).unwrap().greedy_actions(&space).unwrap();
+            let actions = if let Some(control) = steering {
+                let rows = feats.as_tensor().to_device(Device::Cpu).unwrap().to_vec::<f32>().unwrap();
+                rows.chunks_exact(feats.feature_dim())
+                    .zip(&mut trackers)
+                    .map(|(row, state)| control.action(&space, row, state).unwrap())
+                    .collect()
+            } else {
+                ac.forward_actor(feats.as_tensor()).unwrap().greedy_actions(&space).unwrap()
+            };
             for (i, env) in envs.iter_mut().enumerate() {
                 if !states[i].done.is_done() {
                     states[i] = env.step(&actions[i]);
@@ -170,7 +191,58 @@ fn direct(
     }
 }
 
-fn compare(game: &str, weights: &Path, sparse: Option<u64>, direct_fit: bool) {
+fn steering(game: &str, model: &FoloOmniModel, data: &dyn WorldDataset, seed: u64) {
+    const TEST_SEED: u64 = 86_107_349;
+    // Give both arms a budget of 256 starts. Search needs at most 195,
+    // leaving a common prefix of 61 random episodes for its incumbent.
+    assert_eq!(data.len(), 256);
+    let replay = InMemoryWorldDataset {
+        split: data.split(),
+        action_space: data.action_space().clone(),
+        fps: data.fps(),
+        resolution: data.resolution(),
+        has_rewards: true,
+        has_dones: true,
+        episodes: (0..61)
+            .map(|i| InMemoryEpisode {
+                id: data.episode_id(i).to_owned(),
+                frames: (0..data.episode_len(i)).map(|t| data.get_frame(i, t).unwrap()).collect(),
+                transitions: data.get_transitions(i).unwrap(),
+                meta_json: None,
+            })
+            .collect(),
+    };
+    let env = create_env(
+        game,
+        EnvConfig { resolution: [64, 64], fps: 15., max_steps: 104, continuous: Some(true) },
+    )
+    .unwrap();
+    let t = Instant::now();
+    let full = OmniActorCritic::fit_from_motion(model, data).unwrap();
+    let full_s = t.elapsed().as_secs_f64();
+    let t = Instant::now();
+    let actor = OmniActorCritic::fit_from_motion(model, &replay).unwrap();
+    let actor_s = t.elapsed().as_secs_f64();
+    let t = Instant::now();
+    let found = OmniSteeringPolicy::search(model, &actor, &*env, 93, seed).unwrap();
+    let search_s = t.elapsed().as_secs_f64();
+    let bytes = serde_json::to_vec(&found).unwrap();
+    let saved: Option<OmniSteeringPolicy> = serde_json::from_slice(&bytes).unwrap();
+    let reference = evaluate_steps(game, model, &full, TEST_SEED, 96, None);
+    let initial = evaluate_steps(game, model, &actor, TEST_SEED, 96, None);
+    let selected = saved.as_ref().map(|p| evaluate_steps(game, model, &actor, TEST_SEED, 96, Some(p)));
+    let scores = selected.as_ref().unwrap_or(&initial);
+    let avg = |x: &[f32]| x.iter().sum::<f32>() / N as f32;
+    println!(
+        "{}",
+        serde_json::json!({"game":game,"seed":seed,"evaluation_seed":TEST_SEED,"policy":saved,
+         "full_s":full_s,"actor_s":actor_s,"search_s":search_s,"return":[avg(&reference),avg(&initial),avg(scores)],
+         "scores":[reference,initial,scores]})
+    );
+}
+
+fn compare(game: &str, weights: &Path, sparse: Option<u64>, mode: &str) {
+    let steer = mode == "--steer";
     folo_gpu::request_tensor_cores();
     let device = folo_gpu::init().expect("GPU with AMP support");
     let (mut model, _) = load_omni_weights(weights).unwrap();
@@ -195,11 +267,11 @@ fn compare(game: &str, weights: &Path, sparse: Option<u64>, direct_fit: bool) {
     let tmp = TestDir::new("omni-rl-bench");
     let data = WorldSynthConfig {
         environment: game.into(),
-        episodes: 220,
-        val_fraction: 1.0 / 11.0,
+        episodes: if steer { 272 } else { 220 },
+        val_fraction: if steer { 1. / 17. } else { 1.0 / 11.0 },
         resolution: [64, 64],
         fps: 15.0,
-        max_steps: 32,
+        max_steps: if steer { 96 } else { 32 },
         continuous: Some(continuous),
         policy,
         codec: FrameCodec::RawRgb24,
@@ -209,7 +281,11 @@ fn compare(game: &str, weights: &Path, sparse: Option<u64>, direct_fit: bool) {
     };
     write_world_synth(&data, tmp.path()).unwrap();
     let ds = open_world(tmp.path()).unwrap();
-    if direct_fit {
+    if steer {
+        assert!(continuous, "steering needs continuous actions");
+        return steering(game, &model, &ds.train, sparse.unwrap());
+    }
+    if mode == "--direct" {
         return direct(game, model, &ds.train, sparse.unwrap(), eval_seed, tmp.path());
     }
     for &seed in seeds {
@@ -263,21 +339,22 @@ fn compare(game: &str, weights: &Path, sparse: Option<u64>, direct_fit: bool) {
 }
 fn main() {
     let args: Vec<_> = std::env::args_os().skip(1).filter(|s| s != "--bench").collect();
-    let (game, weights, sparse, direct_fit) = match args.as_slice() {
-        [game, weights] => (game, weights, None, false),
-        [game, weights, flag, seed] if flag == "--sparse" || flag == "--direct" => (
+    let (game, weights, sparse, mode) = match args.as_slice() {
+        [game, weights] => (game, weights, None, ""),
+        [game, weights, flag, seed] if flag == "--sparse" || flag == "--direct" || flag == "--steer" => (
             game,
             weights,
             Some(seed.to_str().unwrap().parse().expect("expected a numeric seed")),
-            flag == "--direct",
+            flag.to_str().unwrap(),
         ),
         _ => {
             eprintln!(
                 "cargo bench -p folo-omni --bench omni_rl -- <arena|breakout|pong> <weights.folo> [--sparse SEED | --direct SEED]\n\
-                 cargo bench -p folo-omni --bench omni_rl -- <snake|drive> <weights.folo> (--sparse SEED | --direct SEED)"
+                 cargo bench -p folo-omni --bench omni_rl -- <snake|drive> <weights.folo> (--sparse SEED | --direct SEED)\n\
+                 cargo bench -p folo-omni --bench omni_rl -- <continuous-env> <weights.folo> --steer SEED"
             );
             return;
         }
     };
-    compare(game.to_str().unwrap(), Path::new(weights), sparse, direct_fit);
+    compare(game.to_str().unwrap(), Path::new(weights), sparse, mode);
 }

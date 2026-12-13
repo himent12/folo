@@ -32,6 +32,8 @@ pub mod io;
 pub mod model;
 pub mod returns;
 #[cfg(not(target_arch = "wasm32"))]
+pub mod steering;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod trainer;
 
 pub use config::{
@@ -61,5 +63,7 @@ pub use model::{
     OmniQCriticNet, expected_q_actor_loss, simnorm,
 };
 pub use returns::{ReturnNormalizer, compute_imagination_lambda_returns, compute_survival_weights};
+#[cfg(not(target_arch = "wasm32"))]
+pub use steering::{OmniSteeringPolicy, OmniSteeringState};
 #[cfg(not(target_arch = "wasm32"))]
 pub use trainer::OmniRlTrainer;

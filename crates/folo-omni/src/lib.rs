@@ -68,7 +68,8 @@ pub use rl::{
 #[cfg(not(target_arch = "wasm32"))]
 pub use rl::{
     OmniCollectReport, OmniRlEpisode, OmniRlTrainConfig, OmniRlTrainReport, OmniRlTrainer,
-    inspect_omni_actor_critic_meta, load_omni_actor_critic, save_omni_actor_critic,
+    OmniSteeringPolicy, OmniSteeringState, inspect_omni_actor_critic_meta, load_omni_actor_critic,
+    save_omni_actor_critic,
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use train::{

@@ -918,6 +918,72 @@ start for every seed. The small Drive difference is run-to-run variation with gu
 inactive. In development, dropping the two-direction check hurt both of those games.
 These results cover one world per game and reuse the evaluation starts across training seeds.
 
+### Learning to steer from simulator rewards
+
+When a continuous control changes *heading*, its immediate effect on position can cancel
+across turns. A native `OmniSteeringPolicy` can try actions in a resettable simulator,
+identify a turning object from pixels and compare a feedback controller and a steady
+command with a greedy `ObjectRelations` actor. This is an active search. It needs a
+simulator with reproducible seeded resets, matching resolution and one to six controls.
+
+```rust
+world.eval();
+let actor = OmniActorCritic::fit_from_motion(&world, &replay)?;
+let found = OmniSteeringPolicy::search(&world, &actor, &*env, 93, seed)?;
+if let Some(policy) = found {
+    let bytes = serde_json::to_vec(&policy)?;
+    let mut state = OmniSteeringState::default();
+    // One step. Keep state across frames, then reset it at the next episode.
+    let action = policy.action(&env.action_space(), &row, &mut state)?;
+    env.step(&action);
+}
+```
+
+Keep the actor when the search returns `None`. Otherwise save the policy as JSON and
+reuse the same frozen world, class order and control bounds. For `row`, pass one CPU
+`f32` row from `actor.extract_features_from_ctx(&ctx, None)?`. A steady policy accepts
+an empty row. Each stream needs its own state. A steering policy has no critic and does
+not replace an actor checkpoint for further PPO training.
+
+1. Use 75 trials to compare normalized steady commands at `0`, `±0.5` and `±0.999`.
+   For two or more controls a 25-command grid covers every pair of control levels.
+   Retest the five commands with the best individual outcomes and take the best mean.
+2. With one or two controls, compare the object tracks from opposite commands. Score
+   clockwise and counterclockwise circular fits after subtracting mean position, with
+   evidence discounted for short tracks. Require the direction to reverse with the
+   command. If the evidence is weak, keep only the steady candidate.
+3. For feedback, rotate a running velocity estimate with the fitted turn rate and
+   update it from observed positions by exponentially weighted least squares. Add a
+   scaled, damped sine of the angle between that velocity and a local target offset
+   to the steady command. Try up to 12 target and gain choices and retest the top three.
+4. Compare the finalists with the actor on 16 new shared starts. A replacement must
+   improve mean return by more than two paired standard errors. This heuristic can
+   still pick the wrong policy. Evaluate it again on independent seeds.
+
+The search runs 107–195 trials, including final comparisons. Each begins with
+`context_len - 1` random warm-up moves followed by at most the requested number of
+scored actions. The search reads frames, rewards and termination flags. It requires
+neither ground-truth positions nor an expert policy. Ambiguous detections, camera
+rotation and changing turn rates can break the single-turn model.
+
+Run `cargo bench -p folo-omni --bench omni_rl -- drive ./drive-nano.folo --steer 9719`.
+This compares a motion fit on 256 random episodes with one on the first 61 episodes
+plus up to 195 active trials. The benchmark reloads the selected policy and reports
+returns on the same 256 fresh starts for all three policies. Each evaluation uses
+three warm-up actions and up to 96 scored actions.
+
+On Drive, three frozen Nano worlds trained on paired exploration were each evaluated
+with two policy training seeds (9719 and 44017). Mean return on 256 new starts
+(seed 86107349) rose from −2.260 for 256 random episodes to 6.534 with search.
+The 61-episode actor alone scored −2.184. All six searches chose visual feedback.
+The selected policy beat the 256-episode fit on 1,498 of 1,536 matched evaluations.
+The six comparisons share the same starts and some select identical policies.
+
+In a single-seed check on Racer3D, the selected **steady** command scored 2.026,
+compared with −2.821 for the 256-episode fit. The same search kept the 61-episode
+actor in Arena, Breakout and Pong. The short replay can itself produce a weaker
+actor. Treat the selection rule as a budget tradeoff and measure it on your task.
+
 ### Agent-generated RL environments & universal base-model RL
 
 To train RL policies across custom visual tasks without hand-coding Rust simulators, FOLO pairs a declarative
