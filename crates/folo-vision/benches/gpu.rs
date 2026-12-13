@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use common::{
     Stats, env_list, env_str, gpu_init, gpu_latency, gpu_prec_ready, gpu_rand_input, gpu_throughput, mib,
-    parse_precisions, stats_dur,
+    parse_precisions, prec_label, rand_image, stats_dur,
 };
 use folo_core::backend::synchronize;
 use folo_core::rng::Rng;
@@ -49,7 +49,7 @@ fn row(name: &str, s: &Stats, batch: usize) {
 
 fn bench_infer(scale: &str, dev: Device, ctx: &GpuContext, prec: Precision, tc: bool, sections: &str) {
     ctx.set_tensor_cores(tc);
-    let label = if tc { format!("{prec}, tensor cores") } else { prec.to_string() };
+    let label = prec_label(prec, tc);
     let mut model = FoloModel::new(ModelConfig::new(scale, 80).expect("config")).expect("model");
     println!("\nfolo-{scale} {label}: {} parameters (unfused)", model.num_parameters());
     model.to_device(dev).expect("to_device");
@@ -113,8 +113,7 @@ fn bench_infer(scale: &str, dev: Device, ctx: &GpuContext, prec: Precision, tc: 
         let images: Vec<Image> = (0..batch)
             .map(|i| {
                 let (w, h) = wh(i);
-                let data = (0..w * h * 3).map(|_| (rng.uniform(0.0, 256.0) as u32).min(255) as u8).collect();
-                Image::from_raw(w, h, data).expect("image")
+                rand_image(rng, w, h)
             })
             .collect();
         let mut dets = 0;
@@ -275,17 +274,13 @@ fn bench_train(scale: &str, dev: Device, ctx: &GpuContext, amp: bool) {
     row(&format!("train step b16 ({label}, {optim})"), &s, 16);
     let mut split = |host: bool| {
         step(true, host);
-        let runs: Vec<([Duration; 4], [Duration; 4])> = (0..10)
-            .map(|_| {
-                let r = step(true, host);
-                (r.1, r.2)
-            })
-            .collect();
-        let m = |i: usize| stats_dur(runs.iter().map(|r| r.0[i]).collect()).median;
-        let e = |i: usize| stats_dur(runs.iter().map(|r| r.1[i]).collect()).median;
-        ((m(0), m(1), m(2), m(3)), [e(0), e(1), e(2), e(3)])
+        let runs: Vec<_> = (0..10).map(|_| step(true, host)).collect();
+        (
+            std::array::from_fn::<f64, 4, _>(|i| stats_dur(runs.iter().map(|r| r.1[i]).collect()).median),
+            std::array::from_fn::<f64, 4, _>(|i| stats_dur(runs.iter().map(|r| r.2[i]).collect()).median),
+        )
     };
-    let ((f, l, b, o), enc) = split(false);
+    let ([f, l, b, o], enc) = split(false);
     println!(
         "    split (medians, each phase synchronised): forward {f:.1} ms, loss {l:.1} ms, backward {b:.1} ms, \
          {} {o:.1} ms; {} dispatches, {} submissions, {:.0} new bind groups and {:.0} new buffers per step; \
@@ -305,7 +300,7 @@ fn bench_train(scale: &str, dev: Device, ctx: &GpuContext, amp: bool) {
         enc[0], enc[1], enc[2], enc[3]
     );
     if !amp && !ctx.profiling() {
-        let ((_, l, b, _), _) = split(true);
+        let ([_, l, b, _], _) = split(true);
         println!("    host assigner instead (detection_loss_host): loss {l:.1} ms, backward {b:.1} ms");
     }
     if ctx.profiling() {
@@ -333,21 +328,16 @@ fn print_profile(profile: &[Profile; 4], steps: usize) {
             total * per,
             count / steps as u64
         );
-        let mut groups: Vec<(String, u64, f64)> = Vec::new();
+        let mut by_key: std::collections::HashMap<String, (u64, f64)> = Default::default();
         for (label, &(n, ms)) in rows {
             let tag = label.split(' ').next().unwrap_or(label);
-            let kernel = label.rsplit('/').next().unwrap_or("");
-            let key = if label.contains('/') { format!("{tag}/{kernel}") } else { tag.to_string() };
-            match groups.iter_mut().find(|g| g.0 == key) {
-                Some(g) => {
-                    g.1 += n;
-                    g.2 += ms;
-                }
-                None => groups.push((key, n, ms)),
-            }
+            let key = label.rsplit_once('/').map_or_else(|| tag.to_string(), |(_, k)| format!("{tag}/{k}"));
+            let e = by_key.entry(key).or_default();
+            *e = (e.0 + n, e.1 + ms);
         }
-        groups.sort_by(|a, b| b.2.total_cmp(&a.2));
-        for (key, n, ms) in groups.iter().filter(|g| g.2 * per >= 0.02) {
+        let mut groups: Vec<_> = by_key.into_iter().collect();
+        groups.sort_by(|a, b| b.1.1.total_cmp(&a.1.1));
+        for (key, (n, ms)) in groups.iter().filter(|g| g.1.1 * per >= 0.02) {
             println!("      {:>7.2} ms {:>5} x  {key}", ms * per, n / steps as u64);
         }
         let mut top: Vec<_> = rows.iter().collect();
@@ -369,7 +359,7 @@ fn main() {
     let tc = ctx.tensor_cores();
     for scale in env_list("FOLO_BENCH_SCALES", "n,s") {
         for &(_, prec, on) in &precisions {
-            if !gpu_prec_ready(dev, &ctx, &scale, prec, on, "\n") {
+            if !gpu_prec_ready(dev, &ctx, &format!("\nfolo-{scale} "), prec, on) {
                 continue;
             }
             bench_infer(&scale, dev, &ctx, prec, on, &sections);

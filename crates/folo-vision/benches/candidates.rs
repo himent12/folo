@@ -8,11 +8,23 @@ mod common;
 use std::hint::black_box;
 use std::time::Instant;
 
-use common::{cand_bits, det_bits, env, env_opt, list_image_paths, median, ms, quantile_usize};
+use common::{
+    cand_bits, det_bits, env, env_opt, env_weights_images, list_image_paths, median, ms, quantile_usize,
+    time_ms,
+};
 use folo_core::{Device, Tensor, no_grad};
 use folo_vision::fusion::BoxFusion;
+use folo_vision::model::ImageCandidates;
 use folo_vision::nms::NmsConfig;
 use folo_vision::predict::{Precision, PredictConfig, Predictor};
+
+fn level_counts(anchors: &folo_vision::decode::Anchors, c: &ImageCandidates) -> [usize; 3] {
+    std::array::from_fn(|l| {
+        let lv = &anchors.levels[l];
+        let range = lv.start as u32..(lv.start + lv.height * lv.width) as u32;
+        c.cands.iter().filter(|c| range.contains(&c.anchor)).count()
+    })
+}
 
 /// Fixed-input, weights-free timing of the V2 IoU predictor, including decode and readback.
 fn bench_iou_replay() {
@@ -43,18 +55,12 @@ fn bench_iou_replay() {
             black_box(pred.predict(&image).unwrap());
         }
         let start = pred.detector().plan_replays();
-        let mut times = Vec::with_capacity(rounds);
-        for _ in 0..rounds {
-            let now = Instant::now();
-            black_box(pred.predict(&image).unwrap());
-            times.push(ms(now.elapsed()));
-        }
+        let st = time_ms(0, rounds, || pred.predict(&image).unwrap());
         let replays = pred.detector().plan_replays() - start;
-        times.sort_unstable_by(f64::total_cmp);
         println!(
             "folo2-n 4 classes + IoU 256x256 {prec:?} median {:.3} ms p90 {:.3} ms replays {replays}/{rounds} refusal {:?}",
-            times[rounds / 2],
-            times[9 * rounds / 10],
+            st.median,
+            st.p90,
             pred.detector().plan_refusal(),
         );
     }
@@ -64,12 +70,10 @@ fn main() {
     if std::env::args().any(|arg| arg == "--iou-replay") {
         return bench_iou_replay();
     }
-    let (Some(weights), Some(dir)) =
-        (env_opt::<String>("FOLO_BENCH_WEIGHTS"), env_opt::<String>("FOLO_BENCH_IMAGES"))
-    else {
-        return println!(
-            "candidates bench skipped: set FOLO_BENCH_WEIGHTS (a .folo file) and FOLO_BENCH_IMAGES (an image folder)"
-        );
+    let Some((weights, dir)) = env_weights_images(
+        "candidates bench skipped: set FOLO_BENCH_WEIGHTS (a .folo file) and FOLO_BENCH_IMAGES (an image folder)",
+    ) else {
+        return;
     };
     let conf: f32 = env("FOLO_BENCH_CONF", 0.25);
     let paths = list_image_paths(&dir, env("FOLO_BENCH_IMAGES_N", usize::MAX));
@@ -120,9 +124,8 @@ fn main() {
         let anchors = model.anchors(h, w);
         let cands = model.predict_candidates(&x, &nms).expect("candidates");
         let c = &cands[0];
-        for (l, lv) in anchors.levels.iter().enumerate() {
-            let range = lv.start as u32..(lv.start + lv.height * lv.width) as u32;
-            per_level[l].push(c.cands.iter().filter(|c| range.contains(&c.anchor)).count());
+        for (l, n) in level_counts(&anchors, c).into_iter().enumerate() {
+            per_level[l].push(n);
         }
         total.push(c.cands.len());
         if let Some(u) = &unplanned {
@@ -200,9 +203,8 @@ fn main() {
                     );
                     if r == 0 {
                         let (h, w) = (x.dims()[2], x.dims()[3]);
-                        for (l, lv) in model.anchors(h, w).levels.iter().enumerate() {
-                            let range = lv.start as u32..(lv.start + lv.height * lv.width) as u32;
-                            counts[l] += c[0].cands.iter().filter(|c| range.contains(&c.anchor)).count();
+                        for (dst, n) in counts.iter_mut().zip(level_counts(&model.anchors(h, w), &c[0])) {
+                            *dst += n;
                         }
                     }
                     lazy_t.push(black_box(tl));

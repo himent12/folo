@@ -3,10 +3,10 @@
 
 mod common;
 
-use common::{build_fused_v1_n, build_fused_v2_n, calibrate_v1_n, env, env_str, synth_image, time_ms_last};
-use folo_core::Device;
+use common::{
+    build_fused_v1_n, build_fused_v2_n, calibrate_v1_n, env, env_str, gpu_init, synth_image, time_ms_last,
+};
 use folo_data::Image;
-use folo_gpu::GpuContext;
 use folo_vision::model::Detector;
 use folo_vision::predict::{Precision, PredictConfig, Predictor};
 use folo_vision::{TileConfig, TtaConfig};
@@ -69,25 +69,15 @@ fn main() {
 
     if mode == "all" || mode == "gpu" {
         let iters = env("FOLO_BENCH_ITERS", 10usize);
-        if let Ok(ctx) = GpuContext::new() {
-            let dev = Device::Gpu(0);
-            folo_gpu::register(ctx, dev).expect("register gpu");
-            println!("sahi_tta GPU f16 ({iters} iters):");
-            let (mut v1, _) = build_fused_v1_n();
-            v1.to_device(dev).expect("to_device");
-            let p_v1 = Predictor::with_precision(v1, PredictConfig::default(), Precision::F16).expect("pred");
-            bench_predictor("folo-n gpu-f16", &p_v1, &img_hd, &batch_sq, &batch_hd, iters);
-            let (mut v2, _) = build_fused_v2_n();
-            v2.to_device(dev).expect("to_device");
-            let p_v2 = Predictor::from_detector_with_precision(
-                Detector::from(v2),
-                PredictConfig::default(),
-                Precision::F16,
-            )
-            .expect("pred");
-            bench_predictor("folo2-n gpu-f16", &p_v2, &img_hd, &batch_sq, &batch_hd, iters);
-        } else {
-            println!("sahi_tta GPU: skipped (no GPU adapter)");
-        }
+        let Some((dev, _)) = gpu_init("benchmark sahi_tta GPU") else { return };
+        println!("sahi_tta GPU f16 ({iters} iters):");
+        let run_gpu = |tag: &str, mut det: Detector| {
+            det.to_device(dev).expect("to_device");
+            let pred = Predictor::from_detector_with_precision(det, PredictConfig::default(), Precision::F16)
+                .expect("pred");
+            bench_predictor(tag, &pred, &img_hd, &batch_sq, &batch_hd, iters);
+        };
+        run_gpu("folo-n gpu-f16", build_fused_v1_n().0.into());
+        run_gpu("folo2-n gpu-f16", build_fused_v2_n().0.into());
     }
 }

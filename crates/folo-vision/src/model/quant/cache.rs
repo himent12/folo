@@ -50,9 +50,7 @@ impl Hasher for FnvHasher {
 
     #[inline]
     fn write_u64(&mut self, i: u64) {
-        let mut h = self.0 ^ i;
-        h = h.wrapping_mul(Self::PRIME);
-        self.0 = h;
+        self.0 = (self.0 ^ i).wrapping_mul(Self::PRIME);
     }
 
     #[inline]
@@ -96,14 +94,11 @@ pub(crate) fn should_decouple_max_scales(max_scales: &[f32]) -> bool {
     if max_scales.len() <= 1 {
         return false;
     }
-    let mut lo = f32::INFINITY;
-    let mut hi = 0.0f32;
-    for &m in max_scales {
-        if m > 0.0 {
-            lo = lo.min(m);
-            hi = hi.max(m);
-        }
-    }
+    let (lo, hi) = max_scales
+        .iter()
+        .copied()
+        .filter(|&m| m > 0.0)
+        .fold((f32::INFINITY, 0.0f32), |(lo, hi), m| (lo.min(m), hi.max(m)));
     lo.is_finite() && hi > 1.5 * lo
 }
 
@@ -180,15 +175,14 @@ impl BoundaryGrids {
         if offset == 0 && len == total {
             return (self.hash, self.max_scale);
         }
-        if let (Some((h0, h1)), Some((m0, m1))) = (self.half_hashes, self.half_max_scales) {
-            let mid = total / 2;
-            if len == mid {
-                if offset == 0 {
-                    return (h0, m0);
-                }
-                if offset == mid {
-                    return (h1, m1);
-                }
+        if let (Some((h0, h1)), Some((m0, m1))) = (self.half_hashes, self.half_max_scales)
+            && len == total / 2
+        {
+            if offset == 0 {
+                return (h0, m0);
+            }
+            if offset == len {
+                return (h1, m1);
             }
         }
         let s = &self.grids[offset..offset + len];

@@ -236,10 +236,9 @@ impl Detect {
         } else {
             (0..n).map(branch).collect::<Result<_>>()?
         };
-        let (boxes, classes): (Vec<_>, Vec<_>) =
-            outs.into_iter().enumerate().partition(|(j, _)| j.is_multiple_of(2));
-        let strip = |v: Vec<(usize, Tensor)>| v.into_iter().map(|(_, t)| t).collect::<Vec<_>>();
-        Ok((Tensor::cat(&strip(boxes), 2)?, Tensor::cat(&strip(classes), 2)?))
+        let boxes: Vec<_> = outs.iter().step_by(2).collect();
+        let classes: Vec<_> = outs.iter().skip(1).step_by(2).collect();
+        Ok((Tensor::cat(&boxes, 2)?, Tensor::cat(&classes, 2)?))
     }
 }
 

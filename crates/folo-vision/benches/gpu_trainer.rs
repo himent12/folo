@@ -7,7 +7,7 @@ mod common;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use common::{env, env_list, median, ms};
+use common::{env, env_list, gpu_init, median, ms};
 use folo_api::RunEvent;
 use folo_data::synthetic::{SyntheticConfig, SyntheticDataset};
 use folo_data::{AugmentConfig, CacheMode, Split};
@@ -118,13 +118,7 @@ fn run_case(arch: &str, mode: &str, imgsz: u32, data: TrainData) {
 
 fn main() {
     folo_gpu::request_tensor_cores();
-    let ctx = match folo_gpu::GpuContext::shared() {
-        Ok(c) => c,
-        Err(e) => return println!("no GPU adapter ({e}); skipping"),
-    };
-    if folo_gpu::init().is_err() {
-        return println!("GPU init failed; skipping");
-    }
+    let Some((_, ctx)) = gpu_init("benchmark") else { return };
     let s = ctx.summary();
     let (imgsz, images): (u32, usize) = (env("FOLO_BENCH_IMGSZ", 640), env("FOLO_BENCH_IMAGES", 256));
     println!(

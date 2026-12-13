@@ -22,6 +22,33 @@ fn print_t(label: &str, s: common::Stats) {
     println!("{label:<32} median {:>6.2} ms  min {:>6.2}  p90 {:>6.2}", s.median, s.min, s.p90);
 }
 
+fn bench_synth_core<O, H: Send>(
+    tag: &str,
+    iters: usize,
+    fwd_f32: impl Fn() -> O,
+    fwd_q8: impl Fn() -> O,
+    feats_f32: impl Fn() -> [Tensor; 3] + Sync,
+    feats_u8: impl Fn() -> [Tensor; 3] + Sync,
+    head_dense: impl Fn(&[Tensor; 3]) -> H + Sync,
+) {
+    let _g = no_grad();
+    print_t(&format!("{tag} f32  forward 640 b1"), time_ms(8, iters, &fwd_f32));
+    print_t(&format!("{tag} int8 forward 640 b1"), time_ms(8, iters, &fwd_q8));
+    print_t(
+        &format!("{tag} int8 features(f32 in) 640"),
+        time_ms(8, iters, || folo_core::cpu::in_pool(&feats_f32)),
+    );
+    print_t(
+        &format!("{tag} int8 features(u8  in) 640"),
+        time_ms(8, iters, || folo_core::cpu::in_pool(&feats_u8)),
+    );
+    let feats = folo_core::cpu::in_pool(&feats_f32);
+    print_t(
+        &format!("{tag} f32  head(dense) 640"),
+        time_ms(8, iters, || folo_core::cpu::in_pool(|| head_dense(&feats))),
+    );
+}
+
 fn bench_synth_preds(tag: &str, p_f32: &Predictor, p_q8: &Predictor, imgs: &[(&str, &Image)], iters: usize) {
     for &(label, img) in imgs {
         for (prec, pred) in [("f32 ", p_f32), ("int8", p_q8)] {
@@ -56,34 +83,15 @@ fn run_synthetic(iters: usize) {
     let mut m_q8 = m_f32.fused_eval_clone().expect("clone");
     m_q8.set_int8(Some(cal.clone())).expect("set_int8");
     let plan = Int8Plan::new(cal);
-    {
-        let _g = no_grad();
-        print_t("folo-n f32  forward 640 b1", time_ms(8, iters, || m_f32.forward(&x1).expect("fwd")));
-        print_t("folo-n int8 forward 640 b1", time_ms(8, iters, || m_q8.forward(&x1).expect("fwd")));
-        print_t(
-            "folo-n int8 features(f32 in) 640",
-            time_ms(8, iters, || {
-                folo_core::cpu::in_pool(|| quant::exec::features(&m_f32, &plan, &x1).expect("feats"))
-            }),
-        );
-        print_t(
-            "folo-n int8 features(u8  in) 640",
-            time_ms(8, iters, || {
-                folo_core::cpu::in_pool(|| {
-                    quant::exec::features_rgb0_u8(&m_f32, &plan, &rgb0, 1, 640, 640).expect("feats")
-                })
-            }),
-        );
-        let feats = folo_core::cpu::in_pool(|| quant::exec::features(&m_f32, &plan, &x1).expect("feats"));
-        print_t(
-            "folo-n f32  head(dense) 640",
-            time_ms(8, iters, || {
-                folo_core::cpu::in_pool(|| {
-                    m_f32.head.forward([&feats[0], &feats[1], &feats[2]]).expect("head")
-                })
-            }),
-        );
-    }
+    bench_synth_core(
+        "folo-n",
+        iters,
+        || m_f32.forward(&x1).expect("fwd"),
+        || m_q8.forward(&x1).expect("fwd"),
+        || quant::exec::features(&m_f32, &plan, &x1).expect("feats"),
+        || quant::exec::features_rgb0_u8(&m_f32, &plan, &rgb0, 1, 640, 640).expect("feats"),
+        |f| m_f32.head.forward([&f[0], &f[1], &f[2]]).expect("head"),
+    );
     let p_f32 = Predictor::new(m_f32, PredictConfig::default()).expect("pred");
     let p_q8 = Predictor::new(m_q8, PredictConfig::default()).expect("pred");
     bench_synth_preds("folo-n", &p_f32, &p_q8, &imgs, iters);
@@ -92,37 +100,15 @@ fn run_synthetic(iters: usize) {
     let mut v2_q8 = v2_f32.fused_eval_clone().expect("v2 clone");
     v2_q8.set_int8(Some(v2_cal.clone())).expect("v2 set_int8");
     let v2_plan = Int8Plan::new(v2_cal);
-    {
-        let _g = no_grad();
-        print_t("folo2-n f32  forward 640 b1", time_ms(8, iters, || v2_f32.forward(&x1).expect("v2 fwd")));
-        print_t("folo2-n int8 forward 640 b1", time_ms(8, iters, || v2_q8.forward(&x1).expect("v2 q8 fwd")));
-        print_t(
-            "folo2-n int8 features(f32 in)640",
-            time_ms(8, iters, || {
-                folo_core::cpu::in_pool(|| {
-                    quant::exec::features_v2(&v2_f32, &v2_plan, &x1).expect("v2 feats")
-                })
-            }),
-        );
-        print_t(
-            "folo2-n int8 features(u8  in)640",
-            time_ms(8, iters, || {
-                folo_core::cpu::in_pool(|| {
-                    quant::exec::features_v2_rgb0_u8(&v2_f32, &v2_plan, &rgb0, 1, 640, 640).expect("v2 feats")
-                })
-            }),
-        );
-        let feats =
-            folo_core::cpu::in_pool(|| quant::exec::features_v2(&v2_f32, &v2_plan, &x1).expect("v2 feats"));
-        print_t(
-            "folo2-n f32  head(dense) 640",
-            time_ms(8, iters, || {
-                folo_core::cpu::in_pool(|| {
-                    v2_f32.head.forward([&feats[0], &feats[1], &feats[2]]).expect("v2 head")
-                })
-            }),
-        );
-    }
+    bench_synth_core(
+        "folo2-n",
+        iters,
+        || v2_f32.forward(&x1).expect("v2 fwd"),
+        || v2_q8.forward(&x1).expect("v2 q8 fwd"),
+        || quant::exec::features_v2(&v2_f32, &v2_plan, &x1).expect("v2 feats"),
+        || quant::exec::features_v2_rgb0_u8(&v2_f32, &v2_plan, &rgb0, 1, 640, 640).expect("v2 feats"),
+        |f| v2_f32.head.forward([&f[0], &f[1], &f[2]]).expect("v2 head"),
+    );
     let p_v2_f32 = Predictor::new_v2(v2_f32, PredictConfig::default()).expect("pred v2");
     let p_v2_q8 = Predictor::new_v2(v2_q8, PredictConfig::default()).expect("pred v2 q8");
     bench_synth_preds("folo2-n", &p_v2_f32, &p_v2_q8, &imgs, iters);

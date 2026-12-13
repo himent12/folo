@@ -100,9 +100,9 @@ fn rescale_conv_bn(
         let w_t = Tensor::from_vec(w, weight.shape())?.to_device(dev)?;
         let mu_t = Tensor::from_vec(mu, running_mean.shape())?.to_device(dev)?;
         let var_t = Tensor::from_vec(var, running_var.shape())?.to_device(dev)?;
-        weight.copy_from(&w_t)?;
-        running_mean.copy_from(&mu_t)?;
-        running_var.copy_from(&var_t)?;
+        for (src, dst) in [(&w_t, weight), (&mu_t, running_mean), (&var_t, running_var)] {
+            dst.copy_from(src)?;
+        }
     }
     Ok((rescaled, c_out))
 }

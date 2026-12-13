@@ -46,8 +46,28 @@ fn arg(args: &[String], name: &str) -> Option<String> {
     args.iter().position(|a| a == name).and_then(|i| args.get(i + 1).cloned())
 }
 
+fn write_u32s(w: &mut impl Write, iter: impl IntoIterator<Item = u32>) -> std::io::Result<()> {
+    for v in iter {
+        w.write_all(&v.to_le_bytes())?;
+    }
+    Ok(())
+}
+
+fn download_levels<T: folo_core::Element>(
+    ts: &[Tensor],
+    dt: DType,
+) -> folo_core::Result<Vec<(Vec<T>, usize)>> {
+    ts.iter()
+        .map(|t| {
+            let per = t.shape().dims()[1..].iter().product();
+            Ok((t.to_dtype(dt)?.to_device(folo_core::Device::Cpu)?.to_vec()?, per))
+        })
+        .collect()
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = std::env::args().collect();
+    let flag = |name: &str| args.iter().any(|a| a == name);
     let model_path = PathBuf::from(arg(&args, "--model").ok_or("--model is required")?);
     let data = arg(&args, "--data").ok_or("--data is required")?;
     let out = PathBuf::from(arg(&args, "--out").ok_or("--out is required")?);
@@ -59,11 +79,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let batch: usize = arg(&args, "--batch").map_or(Ok(32), |s| s.parse())?;
     let conf: f32 = arg(&args, "--conf").map_or(Ok(0.001), |s| s.parse())?;
     let device = arg(&args, "--device").unwrap_or_else(|| "gpu:0".into());
-    let half = args.iter().any(|a| a == "--half");
-    let features = args.iter().any(|a| a == "--features");
+    let (half, features, input, stem) = (flag("--half"), flag("--features"), flag("--input"), flag("--stem"));
     let aug: Option<u64> = arg(&args, "--aug").map(|s| s.parse()).transpose()?;
-    let input = args.iter().any(|a| a == "--input");
-    let stem = args.iter().any(|a| a == "--stem");
 
     if device.starts_with("gpu") {
         folo_gpu::init()?;
@@ -108,15 +125,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         },
     )?;
 
-    let mut anchors_f = BufWriter::new(std::fs::File::create(out.join("anchors.bin"))?);
-    let mut pairs_f = BufWriter::new(std::fs::File::create(out.join("pairs.bin"))?);
-    let mut images_f = BufWriter::new(std::fs::File::create(out.join("images.jsonl"))?);
-    let mut input_f =
-        if input { Some(BufWriter::new(std::fs::File::create(out.join("input.bin"))?)) } else { None };
-    let mut stem_f =
-        if stem { Some(BufWriter::new(std::fs::File::create(out.join("stem.bin"))?)) } else { None };
-    let mut feats_f =
-        if features { Some(BufWriter::new(std::fs::File::create(out.join("feats.bin"))?)) } else { None };
+    let open_w = |name: &str| std::fs::File::create(out.join(name)).map(BufWriter::new);
+    let (mut anchors_f, mut pairs_f, mut images_f) =
+        (open_w("anchors.bin")?, open_w("pairs.bin")?, open_w("images.jsonl")?);
+    let (mut input_f, mut stem_f, mut feats_f) = (
+        input.then(|| open_w("input.bin")).transpose()?,
+        stem.then(|| open_w("stem.bin")).transpose()?,
+        features.then(|| open_w("feats.bin")).transpose()?,
+    );
     let (mut n_anchors, mut n_pairs, mut n_images) = (0u64, 0u64, 0usize);
     let mut header = None;
     let t0 = std::time::Instant::now();
@@ -174,23 +190,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 model.forward_head(&x, HeadMode::O2m)?
             }
         };
-        // The pyramid as f16 on the host, per level [B, C, H, W].
-        let pyramid: Vec<(Vec<folo_core::f16>, usize)> = pyramid
-            .iter()
-            .map(|t| {
-                let per = t.shape().dims()[1..].iter().product::<usize>();
-                let v = t.to_dtype(DType::F16)?.to_device(folo_core::Device::Cpu)?.to_vec()?;
-                Ok::<_, folo_core::Error>((v, per))
-            })
-            .collect::<Result<_, _>>()?;
-        let stem_out: Vec<(Vec<f32>, usize)> = stem_out
-            .iter()
-            .map(|t| {
-                let per = t.shape().dims()[1..].iter().product::<usize>();
-                let v = t.to_dtype(DType::F32)?.to_device(folo_core::Device::Cpu)?.to_vec()?;
-                Ok::<_, folo_core::Error>((v, per))
-            })
-            .collect::<Result<_, _>>()?;
+        let pyramid = download_levels::<folo_core::f16>(&pyramid, DType::F16)?;
+        let stem_out = download_levels::<f32>(&stem_out, DType::F32)?;
         let (a, nc, rm) = (output.num_anchors(), output.num_classes, output.reg_max);
         if header.is_none() {
             header = Some(serde_json::json!({
@@ -230,19 +231,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 let best = s.iter().copied().fold(f32::NEG_INFINITY, f32::max);
                 let orig = meta.unmap_xyxy([r[0], r[1], r[2], r[3]]);
-                let mut w: Vec<u32> = Vec::with_capacity(12 + 4 * rm);
-                w.extend([j as u32, best.to_bits(), 0, 0]);
-                w.extend(r[..4].iter().map(|v| v.to_bits()));
-                w.extend(orig.iter().map(|v| v.to_bits()));
-                w.extend((0..4 * rm).map(|k| rg[k * a + j].to_bits()));
-                for v in w {
-                    anchors_f.write_all(&v.to_le_bytes())?;
-                }
+                write_u32s(&mut anchors_f, [j as u32, best.to_bits(), 0, 0])?;
+                write_u32s(&mut anchors_f, r[..4].iter().chain(&orig).map(|v| v.to_bits()))?;
+                write_u32s(&mut anchors_f, (0..4 * rm).map(|k| rg[k * a + j].to_bits()))?;
                 for (c, &v) in s.iter().enumerate() {
                     if v > conf {
-                        for v in [local, c as u32, v.to_bits()] {
-                            pairs_f.write_all(&v.to_le_bytes())?;
-                        }
+                        write_u32s(&mut pairs_f, [local, c as u32, v.to_bits()])?;
                         n_pairs += 1;
                     }
                 }
@@ -255,9 +249,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             if let Some(f) = stem_f.as_mut() {
                 for (v, per) in &stem_out {
-                    for x in &v[i * per..(i + 1) * per] {
-                        f.write_all(&x.to_le_bytes())?;
-                    }
+                    write_u32s(f, v[i * per..(i + 1) * per].iter().map(|x| x.to_bits()))?;
                 }
             }
             if let Some(f) = feats_f.as_mut() {

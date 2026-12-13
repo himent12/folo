@@ -77,25 +77,19 @@ impl DistillConfig {
         if self.teacher.trim().is_empty() {
             return Err("distill.teacher must name a .folo weights file or published weights".into());
         }
-        for (name, v) in [
-            ("distill.cls_gain", self.cls_gain),
-            ("distill.dfl_gain", self.dfl_gain),
-            ("distill.cross_kd_gain", self.cross_kd_gain),
+        for (name, v, lo, hi, fmt_range) in [
+            ("distill.cls_gain", self.cls_gain, 0.0, MAX_GAIN, None),
+            ("distill.dfl_gain", self.dfl_gain, 0.0, MAX_GAIN, None),
+            ("distill.cross_kd_gain", self.cross_kd_gain, 0.0, MAX_GAIN, None),
+            ("distill.temperature", self.temperature, *TEMPERATURE.start(), *TEMPERATURE.end(), None),
+            ("distill.bckd_gamma", self.bckd_gamma, 0.0, 5.0, Some("in 0..=5")),
         ] {
-            if !(0.0..=MAX_GAIN).contains(&v) {
-                return Err(format!("{name} must be a number from 0 to {MAX_GAIN}, got {v}"));
+            if !(lo..=hi).contains(&v) {
+                return Err(match fmt_range {
+                    Some(r) => format!("{name} must be {r}, got {v}"),
+                    None => format!("{name} must be a number from {lo} to {hi}, got {v}"),
+                });
             }
-        }
-        if !TEMPERATURE.contains(&self.temperature) {
-            return Err(format!(
-                "distill.temperature must be a number from {} to {}, got {}",
-                TEMPERATURE.start(),
-                TEMPERATURE.end(),
-                self.temperature
-            ));
-        }
-        if !(0.0..=5.0).contains(&self.bckd_gamma) {
-            return Err(format!("distill.bckd_gamma must be in 0..=5, got {}", self.bckd_gamma));
         }
         Ok(())
     }

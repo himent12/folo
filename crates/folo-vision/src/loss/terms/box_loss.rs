@@ -40,15 +40,19 @@ fn atan(x: &Tensor) -> Result<Tensor> {
     Tensor::custom_op("atan", &[x], out, move |g| Ok(vec![Some(g.div(&xs.square()?.add_scalar(1.0)?)?)]))
 }
 
+fn check_f32_dev(t: &Tensor, dev: folo_core::Device, op: &'static str) -> Result<()> {
+    if t.dtype() != DType::F32 {
+        return Err(folo_core::Error::DTypeMismatch { op, expected: DType::F32, got: t.dtype() });
+    }
+    if t.device() != dev {
+        return Err(folo_core::Error::DeviceMismatch { op, lhs: dev, rhs: t.device() });
+    }
+    Ok(())
+}
+
 pub(super) fn check_box_pair(b1: &Tensor, b2: &Tensor, op: &'static str) -> Result<usize> {
-    for t in [b1, b2] {
-        if t.dtype() != DType::F32 {
-            return Err(folo_core::Error::DTypeMismatch { op, expected: DType::F32, got: t.dtype() });
-        }
-    }
-    if b1.device() != b2.device() {
-        return Err(folo_core::Error::DeviceMismatch { op, lhs: b1.device(), rhs: b2.device() });
-    }
+    check_f32_dev(b1, b1.device(), op)?;
+    check_f32_dev(b2, b1.device(), op)?;
     let (n1, c1) = b1.dims2().map_err(|_| invalid(format!("{op}: b1 must be [N, 4], got {}", b1.shape())))?;
     let (n2, c2) = b2.dims2().map_err(|_| invalid(format!("{op}: b2 must be [N, 4], got {}", b2.shape())))?;
     if c1 != 4 || c2 != 4 || n1 != n2 {
@@ -106,12 +110,7 @@ pub(super) fn nwd_blend_loss_eps(b1: &Tensor, b2: &Tensor, c: &Tensor) -> Result
 /// Differentiable Normalized Wasserstein Distance loss `1 − NWD(b1, b2; c)` (`[N, 4]` `xyxy`, `[N]` scale `c`).
 pub fn nwd_loss(b1: &Tensor, b2: &Tensor, c: &Tensor) -> Result<Tensor> {
     let (n, dev) = (check_box_pair(b1, b2, "nwd_loss")?, b1.device());
-    if c.dtype() != DType::F32 {
-        return Err(folo_core::Error::DTypeMismatch { op: "nwd_loss", expected: DType::F32, got: c.dtype() });
-    }
-    if c.device() != dev {
-        return Err(folo_core::Error::DeviceMismatch { op: "nwd_loss", lhs: dev, rhs: c.device() });
-    }
+    check_f32_dev(c, dev, "nwd_loss")?;
     if c.dims() != [n] {
         return Err(invalid(format!("nwd_loss: c must have shape [{n}], got {}", c.shape())));
     }

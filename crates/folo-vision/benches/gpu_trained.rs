@@ -9,13 +9,13 @@ use std::hint::black_box;
 use std::time::Duration;
 
 use common::{
-    env, env_list, env_opt, gpu_calls, gpu_init, gpu_latency, load_images, parse_precisions, pct_ref,
-    range_summary, resize_all,
+    env, env_list, env_opt, env_weights_images, gpu_calls, gpu_init, gpu_latency, gpu_prec_ready,
+    load_images, parse_precisions, pct_ref, range_summary, resize_all,
 };
 use folo_core::Device;
 use folo_data::Image;
 use folo_vision::nms::NmsConfig;
-use folo_vision::predict::{Precision, PredictConfig, Predictor, f16_unavailable};
+use folo_vision::predict::{Precision, PredictConfig, Predictor};
 
 fn toggle(dev: Device, path: &str, prec: Precision, label: &str, images: &[Image], iters: usize) {
     let rounds: usize = env("FOLO_BENCH_ROUNDS", 6);
@@ -25,8 +25,8 @@ fn toggle(dev: Device, path: &str, prec: Precision, label: &str, images: &[Image
     let nms = NmsConfig { conf: on.config().conf, ..NmsConfig::default() };
     let x = on.prepare(std::slice::from_ref(&images[0]), true).expect("prepare").input;
     const ROWS: [&str; 3] = ["b1", "b1 one", "step"];
-    let mut all: Vec<[Vec<f64>; 2]> = (0..3).map(|_| Default::default()).collect();
-    let mut med: Vec<[Vec<f64>; 2]> = (0..3).map(|_| Default::default()).collect();
+    let mut all: [[Vec<f64>; 2]; 3] = Default::default();
+    let mut med: [[Vec<f64>; 2]; 3] = Default::default();
     for r in 0..rounds {
         for k in 0..2 {
             let side = (r + k) % 2;
@@ -72,12 +72,10 @@ fn toggle(dev: Device, path: &str, prec: Precision, label: &str, images: &[Image
 }
 
 fn main() {
-    let (Some(weights), Some(dir)) =
-        (env_opt::<String>("FOLO_BENCH_WEIGHTS"), env_opt::<String>("FOLO_BENCH_IMAGES"))
-    else {
-        return println!(
-            "gpu_trained bench skipped: set FOLO_BENCH_WEIGHTS (with {{scale}}) and FOLO_BENCH_IMAGES"
-        );
+    let Some((weights, dir)) = env_weights_images(
+        "gpu_trained bench skipped: set FOLO_BENCH_WEIGHTS (with {scale}) and FOLO_BENCH_IMAGES",
+    ) else {
+        return;
     };
     let Some((dev, ctx)) = gpu_init("benchmark") else { return };
     let s = ctx.summary();
@@ -96,14 +94,7 @@ fn main() {
     for scale in env_list("FOLO_BENCH_SCALES", "n,s") {
         let path = weights.replace("{scale}", &scale);
         for (p, prec, on) in parse_precisions("f32,f16,f16tc") {
-            if prec == Precision::F16
-                && let Some(why) = f16_unavailable(dev)
-            {
-                println!("folo-{scale} {p}: skipped ({why})");
-                continue;
-            }
-            if on && !ctx.caps().coop_f16 {
-                println!("folo-{scale} {p}: skipped ({})", ctx.tensor_cores_status());
+            if !gpu_prec_ready(dev, &ctx, &format!("folo-{scale} "), prec, on) {
                 continue;
             }
             ctx.set_tensor_cores(on);

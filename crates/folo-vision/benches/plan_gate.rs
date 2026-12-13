@@ -5,11 +5,10 @@
 mod common;
 
 use std::hint::black_box;
-use std::time::Instant;
 
 use common::{
-    env_list, env_strict, gpu_fused_model, gpu_init, gpu_prec_ready_skip, gpu_rand_input, mib, ms,
-    parse_precisions, pct, range_summary,
+    env_list, env_parsed_list, env_strict, gpu_fused_model, gpu_init, gpu_prec_ready, gpu_rand_input,
+    gpu_throughput, gpu_timed_call, gpu_warmup, mib, parse_precisions, pct, range_summary,
 };
 use folo_core::backend::synchronize;
 use folo_core::no_grad;
@@ -22,11 +21,10 @@ fn main() {
     let (rounds, calls): (usize, usize) =
         (env_strict("FOLO_BENCH_ROUNDS", "12"), env_strict("FOLO_BENCH_CALLS", "60"));
     println!("folo-vision plan gate on {} (forward vs trace replays, {rounds} rounds)", ctx.summary().name);
-    let batches: Vec<usize> =
-        env_list("FOLO_BENCH_BATCH", "1").iter().map(|b| b.parse().expect("batch")).collect();
+    let batches: Vec<usize> = env_parsed_list("FOLO_BENCH_BATCH", "1");
     for scale in env_list("FOLO_BENCH_SCALES", "n") {
         for (_, prec, want_tc) in parse_precisions("f32,f16tc") {
-            if !gpu_prec_ready_skip(dev, &ctx, prec, want_tc) {
+            if !gpu_prec_ready(dev, &ctx, "skipping ", prec, want_tc) {
                 continue;
             }
             ctx.set_tensor_cores(want_tc);
@@ -77,32 +75,19 @@ fn main() {
                     let mut line = String::new();
                     for k in 0..4 {
                         let m = (r + k) % 4;
-                        for _ in 0..5 {
-                            run(m);
-                            synchronize(dev).expect("sync");
-                        }
+                        gpu_warmup(dev, 5, || run(m));
                         let d0 = ctx.work_stats().dispatches;
                         let mut tot = Vec::with_capacity(calls);
                         for _ in 0..calls {
-                            let t = Instant::now();
-                            run(m);
-                            let e = ms(t.elapsed());
-                            ctx.flush();
-                            let s = ms(t.elapsed());
-                            synchronize(dev).expect("sync");
-                            let w = ms(t.elapsed());
-                            for (dst, val) in all[m].iter_mut().zip([e, s - e, w - s, w]) {
+                            let (e, s, w) = gpu_timed_call(dev, &ctx, || run(m));
+                            let t = e + s + w;
+                            for (dst, val) in all[m].iter_mut().zip([e, s, w, t]) {
                                 dst.push(val);
                             }
-                            tot.push(w);
+                            tot.push(t);
                         }
                         dispatches[m] = (ctx.work_stats().dispatches - d0) / calls as u64;
-                        let t = Instant::now();
-                        for _ in 0..30 {
-                            run(m);
-                        }
-                        synchronize(dev).expect("sync");
-                        per_round[m][1].push(ms(t.elapsed()) / 30.0);
+                        per_round[m][1].push(gpu_throughput(dev, 0, 30, || run(m)));
                         per_round[m][0].push(pct(&mut tot, 0.5));
                     }
                     for m in 0..4 {
