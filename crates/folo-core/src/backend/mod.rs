@@ -165,7 +165,7 @@ pub trait Backend: Send + Sync + 'static {
         } else {
             self.reduce(op, x, dim)?
         };
-        cast_if_needed(self, s, x.shape().with_dim(dim, 1), out)
+        cast_if_needed(self, s, || x.shape().with_dim(dim, 1), out)
     }
 
     /// Scaled [`Backend::matmul`] `alpha * (a @ b)` storing the result as `out` (`F16 x F16 -> F32`
@@ -190,7 +190,7 @@ pub trait Backend: Send + Sync + 'static {
             let sl = Layout::new(out_shape.clone(), crate::shape::DimVec::from_elem(0, out_shape.rank()), 0);
             s = self.binary(BinaryOp::Mul, View::new(&s, &l), View::new(&sc, &sl))?;
         }
-        cast_if_needed(self, s, out_shape, out)
+        cast_if_needed(self, s, || out_shape, out)
     }
 
     /// [`Backend::conv2d_backward_weight`] stored as `out`; defaults to computing then casting.
@@ -205,7 +205,7 @@ pub trait Backend: Send + Sync + 'static {
         cast_if_needed(
             self,
             self.conv2d_backward_weight(x, grad, weight_shape, p)?,
-            weight_shape.clone(),
+            || weight_shape.clone(),
             out,
         )
     }
@@ -265,8 +265,13 @@ pub trait Backend: Send + Sync + 'static {
     }
 }
 
-fn cast_if_needed<B: Backend + ?Sized>(b: &B, s: Storage, shape: Shape, out: DType) -> Result<Storage> {
-    if s.dtype() == out { Ok(s) } else { b.cast(View::new(&s, &Layout::contiguous(shape)), out) }
+fn cast_if_needed<B: Backend + ?Sized>(
+    b: &B,
+    s: Storage,
+    shape: impl FnOnce() -> Shape,
+    out: DType,
+) -> Result<Storage> {
+    if s.dtype() == out { Ok(s) } else { b.cast(View::new(&s, &Layout::contiguous(shape())), out) }
 }
 
 static GPU_BACKENDS: RwLock<Vec<Option<Arc<dyn Backend>>>> = RwLock::new(Vec::new());

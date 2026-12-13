@@ -138,8 +138,12 @@ fn separable_avg_pool_and_backward_match_direct_including_edges() {
             let gy = wave(np * ohw[0] * ohw[1], 0.19, 2.0, true);
             let (got, gx) =
                 (avg_pool2d(&x, (np, h, w), &p, ohw), avg_pool2d_backward(&gy, (np, h, w), &p, ohw));
-            let yr = |oy| clipped_range(oy, stride[0], padding[0], kernel[0], h);
-            let xr = |ox| clipped_range(ox, stride[1], padding[1], kernel[1], w);
+            let win = |o: usize, s: usize, pad: usize, k: usize, lim: usize| {
+                let lo = (o * s) as isize - pad as isize;
+                lo.max(0) as usize..(lo + k as isize).clamp(0, lim as isize) as usize
+            };
+            let yr = |oy| win(oy, stride[0], padding[0], kernel[0], h);
+            let xr = |ox| win(ox, stride[1], padding[1], kernel[1], w);
             check_avg_ref(
                 [&x, &gy, &got, &gx],
                 (np, h, w),

@@ -19,7 +19,8 @@ macro_rules! sweep_fused_512 {
     (
         $tc:expr, $ks_total:expr,
         |$g:ident, $c0:ident, $c1:ident| flat => $flat:block,
-        |$g2:ident, $col:ident, $oy0:ident, $ox0:ident| pair48 => $pair48:block,
+        |$g2:ident| setup => { $($setup:stmt;)* },
+        |$col:ident, $oy0:ident, $ox0:ident| pair48 => $pair48:block,
         |$cols:ident| single24 => $single24:block
     ) => {{
         if $tc.wq == $tc.ow {
@@ -38,6 +39,7 @@ macro_rules! sweep_fused_512 {
         while c0 < $tc.cb_end {
             let c1 = (c0 + cb_tile).min($tc.cb_end);
             for $g2 in $tc.ob_start..$tc.ob_end {
+                $($setup)*
                 let mut chunk = c0;
                 while chunk < c1 {
                     let $col = chunk * NR;
@@ -81,13 +83,15 @@ unsafe fn run_single_spec<const SILU: bool, const HAS_RES: bool, const OUT_U8: b
                 }
                 sweep_zmm_cols!(c0, c1, on_z, on_8);
             },
-            |g, col, oy0, ox0| pair48 => {
-                let (a_panel, ge) = (t.a.as_ptr().add(g * ks * MR), GroupEpi::single::<HAS_RES, OUT_U8>(t, g));
+            |g| setup => {
+                let a_panel = t.a.as_ptr().add(g * ks * MR);
+                let ge = GroupEpi::single::<HAS_RES, OUT_U8>(t, g);
+            },
+            |col, oy0, ox0| pair48 => {
                 k_loop_rows_512::<3>(ks, a_panel, tc.rows.as_ptr(), col, &mut sc512.acc);
                 emit_contig_512::<SILU, HAS_RES, OUT_U8, 3, false>(&ge, std::ptr::null(), &mut sc512, oy0 * tc.ow + ox0, NR512);
             },
             |cols| single24 => {
-                let (a_panel, ge) = (t.a.as_ptr().add(g * ks * MR), GroupEpi::single::<HAS_RES, OUT_U8>(t, g));
                 kernel_avx512vnni_zmm(ks, a_panel, tc.rows.as_ptr(), col, &mut sc24.acc.0);
                 ge.emit_noncontig::<SILU, HAS_RES, OUT_U8, 3, false>(
                     std::ptr::null(), &mut sc24, cols, (oy0, ox0), (tc.oh, tc.ow, tc.wq),
@@ -162,12 +166,13 @@ unsafe fn run_multi_spec<const SILU: bool, const HAS_RES: bool, const OUT_U8: bo
                 macro_rules! multi_tail { ($col:expr, $len:expr) => { run_multi_z!(ge, g, $col, $col, 1, $len) }; }
                 sweep_zmm_cols!(c0, c1, multi_z, multi_tail);
             },
-            |g, col, oy0, ox0| pair48 => {
+            |g| setup => {
                 let ge = GroupEpi::multi::<HAS_RES, OUT_U8>(tc, g);
+            },
+            |col, oy0, ox0| pair48 => {
                 run_multi_z!(ge, g, col, oy0 * tc.ow + ox0, 3, NR512);
             },
             |cols| single24 => {
-                let ge = GroupEpi::multi::<HAS_RES, OUT_U8>(tc, g);
                 if t.parts.is_empty() {
                     tile24.0 = [[0.0; NR]; MR];
                 }

@@ -244,25 +244,45 @@ pub(super) unsafe fn store_block_avx2(
         None => v,
         Some(e) => apply_bias_act_avx2(v, e.act, _mm256_set1_ps(e.bias[i])),
     };
-    let mut tmp = [0f32; NR];
-    // SAFETY: every access is inside the mr x nr block at `c` (the caller's) or the local `tmp`.
-    unsafe {
-        for (i, r) in rows.iter().enumerate().take(mr) {
-            let cp = c.add(i * ldc);
-            let dst = if nr == NR { cp } else { tmp.as_mut_ptr() };
-            let (mut v0, mut v1) = (r[0], r[1]);
-            if acc {
-                if nr != NR {
-                    std::ptr::copy_nonoverlapping(cp, dst, nr);
+    #[target_feature(enable = "avx2,fma")]
+    #[inline]
+    unsafe fn store_rows<const FULL_NR: bool>(
+        rows: &[[__m256; 2]],
+        c: *mut f32,
+        ldc: usize,
+        mr: usize,
+        nr: usize,
+        acc: bool,
+        finish: impl Fn(__m256, usize) -> __m256,
+    ) {
+        let mut tmp = [0f32; NR];
+        // SAFETY: every access is inside the mr x nr block at `c` (the caller's) or the local `tmp`.
+        unsafe {
+            for (i, r) in rows.iter().enumerate().take(mr) {
+                let cp = c.add(i * ldc);
+                let dst = if FULL_NR { cp } else { tmp.as_mut_ptr() };
+                let (mut v0, mut v1) = (r[0], r[1]);
+                if acc {
+                    if !FULL_NR {
+                        std::ptr::copy_nonoverlapping(cp, dst, nr);
+                    }
+                    v0 = _mm256_add_ps(_mm256_loadu_ps(dst), v0);
+                    v1 = _mm256_add_ps(_mm256_loadu_ps(dst.add(8)), v1);
                 }
-                v0 = _mm256_add_ps(_mm256_loadu_ps(dst), v0);
-                v1 = _mm256_add_ps(_mm256_loadu_ps(dst.add(8)), v1);
+                _mm256_storeu_ps(dst, finish(v0, i));
+                _mm256_storeu_ps(dst.add(8), finish(v1, i));
+                if !FULL_NR {
+                    std::ptr::copy_nonoverlapping(dst, cp, nr);
+                }
             }
-            _mm256_storeu_ps(dst, finish(v0, i));
-            _mm256_storeu_ps(dst.add(8), finish(v1, i));
-            if nr != NR {
-                std::ptr::copy_nonoverlapping(dst, cp, nr);
-            }
+        }
+    }
+    // SAFETY: AVX2+FMA enabled by caller; `mr <= rows.len() && nr <= NR` asserted above.
+    unsafe {
+        if nr == NR {
+            store_rows::<true>(rows, c, ldc, mr, nr, acc, finish);
+        } else {
+            store_rows::<false>(rows, c, ldc, mr, nr, acc, finish);
         }
     }
 }

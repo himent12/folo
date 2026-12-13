@@ -368,11 +368,11 @@ impl Epi<'_> {
         self.apply_scalar::<true>(None, Some(tile), n, res, q, f);
     }
 
-    /// Shared full-`NR` epilogue writer (`DIRECT_U8 = true` writes straight to `q_ptr` with a dummy `f`).
+    /// Shared full-`NR` epilogue writer.
     ///
     /// # Safety
     /// `q_ptr` is writable for `NR` words when `Out::U8`; `res_ptr` is readable for `NR` words when `res.is_some()`.
-    unsafe fn apply_raw_impl<const FROM_F32: bool, const DIRECT_U8: bool>(
+    unsafe fn apply_raw_impl<const FROM_F32: bool>(
         &self,
         acc: Option<&Tile>,
         tile: Option<&TileF32>,
@@ -395,19 +395,21 @@ impl Epi<'_> {
             };
         }
         let (mut resw, mut qw) = ([0u32; NR], [0u32; NR]);
-        if !DIRECT_U8 || self.res.is_some() {
-            // SAFETY: `res_ptr` is readable for `NR` words.
+        if self.res.is_some() {
+            // SAFETY: `res_ptr` is readable for `NR` words when `self.res.is_some()`.
             unsafe { std::ptr::copy_nonoverlapping(res_ptr, resw.as_mut_ptr(), NR) };
         }
         self.apply_scalar::<FROM_F32>(acc, tile, NR, &resw, &mut qw, f);
-        // SAFETY: `q_ptr` is writable for `NR` words.
-        unsafe { std::ptr::copy_nonoverlapping(qw.as_ptr(), q_ptr, NR) };
+        if matches!(self.out, Out::U8 { .. }) {
+            // SAFETY: `q_ptr` is writable for `NR` words when `Out::U8`.
+            unsafe { std::ptr::copy_nonoverlapping(qw.as_ptr(), q_ptr, NR) };
+        }
     }
 
     /// [`Epi::apply`] for all `NR` columns, vectorised when the CPU has AVX2+FMA or Wasm SIMD128; the same bits.
     pub(crate) fn apply_full(&self, acc: &Tile, res: &[u32; NR], q: &mut [u32; NR], f: &mut [[f32; NR]; MR]) {
         // SAFETY: `res` and `q` have length `NR`.
-        unsafe { self.apply_raw_impl::<false, false>(Some(acc), None, res.as_ptr(), q.as_mut_ptr(), f) };
+        unsafe { self.apply_raw_impl::<false>(Some(acc), None, res.as_ptr(), q.as_mut_ptr(), f) };
     }
 
     /// [`Epi::apply_f32`] for all `NR` columns, vectorised when the CPU has AVX2+FMA or Wasm SIMD128; the same bits.
@@ -419,7 +421,7 @@ impl Epi<'_> {
         f: &mut [[f32; NR]; MR],
     ) {
         // SAFETY: `res` and `q` have length `NR`.
-        unsafe { self.apply_raw_impl::<true, false>(None, Some(tile), res.as_ptr(), q.as_mut_ptr(), f) };
+        unsafe { self.apply_raw_impl::<true>(None, Some(tile), res.as_ptr(), q.as_mut_ptr(), f) };
     }
 
     /// The AVX2 epilogue, 8 columns at a time (used directly by unit tests).
@@ -450,7 +452,7 @@ impl Epi<'_> {
     /// `q_dst` is writable for `NR` words; `res_ptr` is readable for `NR` words when `self.res.is_some()`.
     pub(crate) unsafe fn apply_full_u8_direct(&self, acc: &Tile, res_ptr: *const u32, q_dst: *mut u32) {
         // SAFETY: forwarded.
-        unsafe { self.apply_raw_impl::<false, true>(Some(acc), None, res_ptr, q_dst, &mut [[0f32; NR]; MR]) }
+        unsafe { self.apply_raw_impl::<false>(Some(acc), None, res_ptr, q_dst, &mut [[0f32; NR]; MR]) }
     }
 
     /// [`apply_f32_full`] writing a full `NR`-word contiguous C4 tile directly to `q_dst`.
@@ -464,7 +466,7 @@ impl Epi<'_> {
         q_dst: *mut u32,
     ) {
         // SAFETY: forwarded.
-        unsafe { self.apply_raw_impl::<true, true>(None, Some(tile), res_ptr, q_dst, &mut [[0f32; NR]; MR]) }
+        unsafe { self.apply_raw_impl::<true>(None, Some(tile), res_ptr, q_dst, &mut [[0f32; NR]; MR]) }
     }
 
     #[cfg(target_arch = "x86_64")]

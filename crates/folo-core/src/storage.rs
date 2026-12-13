@@ -254,8 +254,8 @@ impl StorageCell {
         self.f16_cache.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn hit_f16(slot: &Option<(u64, Arc<StorageCell>)>, ver: u64) -> Option<Arc<StorageCell>> {
-        slot.as_ref().filter(|(v, c)| *v == ver && c.version() == 0).map(|(_, c)| c.clone())
+    fn hit_f16(slot: &Option<(u64, Arc<StorageCell>)>, ver: u64) -> Option<&Arc<StorageCell>> {
+        slot.as_ref().filter(|(v, c)| *v == ver && c.version() == 0).map(|(_, c)| c)
     }
 
     #[inline]
@@ -296,13 +296,13 @@ impl StorageCell {
     ) -> Result<Arc<StorageCell>> {
         let ver = self.version();
         if self.has_f16.load(Ordering::Acquire)
-            && let Some(c) = Self::hit_f16(&self.lock_f16(), ver)
+            && let Some(c) = Self::hit_f16(&self.lock_f16(), ver).cloned()
         {
             return Ok(c);
         }
         let f16_cell = Arc::new(StorageCell::new(make()?));
         let mut slot = self.lock_f16();
-        if let Some(c) = Self::hit_f16(&slot, ver) {
+        if let Some(c) = Self::hit_f16(&slot, ver).cloned() {
             return Ok(c);
         }
         *slot = Some((ver, f16_cell.clone()));

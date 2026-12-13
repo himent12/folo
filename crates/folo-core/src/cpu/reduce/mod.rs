@@ -253,20 +253,28 @@ pub(crate) fn split3(dims: &[usize], dim: usize) -> (usize, usize, usize) {
     (dims[..dim].iter().product(), dims[dim], dims[dim + 1..].iter().product())
 }
 
-/// Combine `v` pairwise in a fixed order: `((v0 ∘ v1) ∘ (v2 ∘ v3)) ∘ ...`.
-pub(crate) fn tree_combine<T>(mut v: Vec<T>, comb: impl Fn(T, T) -> T) -> Option<T> {
-    while v.len() > 1 {
-        let mut it = v.into_iter();
-        let mut next = Vec::with_capacity(it.len().div_ceil(2));
-        while let Some(a) = it.next() {
-            next.push(match it.next() {
-                Some(b) => comb(a, b),
-                None => a,
-            });
-        }
-        v = next;
+/// Combine `v` pairwise in a fixed order: `((v0 ∘ v1) ∘ (v2 ∘ v3)) ∘ ...`, compacting in place.
+pub(crate) fn tree_combine<T: Default>(mut v: Vec<T>, comb: impl Fn(T, T) -> T) -> Option<T> {
+    let mut n = v.len();
+    if n == 0 {
+        return None;
     }
-    v.pop()
+    while n > 1 {
+        let (mut dst, mut i) = (0, 0);
+        while i + 1 < n {
+            let a = std::mem::take(&mut v[i]);
+            let b = std::mem::take(&mut v[i + 1]);
+            v[dst] = comb(a, b);
+            dst += 1;
+            i += 2;
+        }
+        if i < n {
+            v[dst] = std::mem::take(&mut v[i]);
+            dst += 1;
+        }
+        n = dst;
+    }
+    Some(std::mem::take(&mut v[0]))
 }
 
 pub(super) fn combine(op: ReduceOp, a: f32, b: f32) -> f32 {

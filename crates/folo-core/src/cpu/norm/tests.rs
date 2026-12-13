@@ -203,4 +203,12 @@ fn norm_backward_all_param_combos_tails_and_grad_check() {
         crate::testing::grad_check(|v| v[0].rms_norm(Some(&v[1]), 1e-5), &[x.clone(), w]).unwrap();
         crate::testing::grad_check(|v| v[0].rms_norm(None, 1e-5), &[x]).unwrap();
     }
+    // Gradual-underflow signed-zero preservation: 16-lane reduction must seed from +0.0.
+    let (x, eps) = (vec![0.25f32; 17], 0.9375f32);
+    let mut g = vec![-f32::from_bits(1); 17];
+    g[16] = -0.0;
+    let (_, rrms) = rms_norm(&x, None, 1, 17, eps);
+    let (dx, _) = rms_norm_backward(&x, &g, None, &rrms, 1, 17, false);
+    let (sc_dx, _, _) = scalar_norm_bwd::<false>(&x, &g, None, &[], &rrms, (1, 17), (false, false));
+    assert_eq!(dx[16].to_bits(), sc_dx[16].to_bits());
 }

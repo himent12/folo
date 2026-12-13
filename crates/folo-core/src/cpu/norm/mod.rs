@@ -368,7 +368,7 @@ pub(super) fn finish_bwd_sums16<const LN: bool, const W: bool>(
     rstd: f32,
 ) -> (f32, f32, f32) {
     acc_bwd_sum::<LN, W>(&mut a, x, g, w, mean, rstd);
-    let sum = |lane: [f32; 16]| lane.into_iter().sum();
+    let sum = |lane: [f32; 16]| lane.into_iter().fold(0.0f32, |acc, v| acc + v);
     (if LN { sum(a[0]) } else { 0.0 }, sum(a[1]), if LN { sum(a[2]) } else { 0.0 })
 }
 
