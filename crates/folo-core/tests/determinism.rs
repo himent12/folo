@@ -234,7 +234,7 @@ fn elementwise_activations_binary_where_and_pooling_are_bitwise_reproducible() -
     let cond_u = cond_f.to_dtype(DType::U8)?;
     assert_reproducible("elementwise_activations_binary_where", &|| {
         let (y_lr, y_hs, y_cl, y_rs) = (x.leaky_relu(0.1)?, x.hardswish()?, x.clamp(-1.5, 1.5)?, xp.rsqrt()?);
-        Ok(vec![
+        let mut out = vec![
             x.relu()?,
             y_lr.clone(),
             y_hs.clone(),
@@ -247,11 +247,11 @@ fn elementwise_activations_binary_where_and_pooling_are_bitwise_reproducible() -
             x.minimum(&b)?,
             cond_f.where_cond(&x, &b)?,
             cond_u.where_cond(&x, &b)?,
-            bwd1(&y_hs, &g, &x)?,
-            bwd1(&y_lr, &g, &x)?,
-            bwd1(&y_cl, &g, &x)?,
-            bwd1(&y_rs, &g, &xp)?,
-        ])
+        ];
+        for (y, src) in [(&y_hs, &x), (&y_lr, &x), (&y_cl, &x), (&y_rs, &xp)] {
+            out.push(bwd1(y, &g, src)?);
+        }
+        Ok(out)
     });
 
     let mut r = Rng::seed(22);
@@ -264,19 +264,11 @@ fn elementwise_activations_binary_where_and_pooling_are_bitwise_reproducible() -
         })?;
         let (m5, m2, a3) = (x.max_pool2d(5, 1, 2)?, x.max_pool2d(2, 2, 0)?, x.avg_pool2d(3, 1, 1)?);
         let (gap, ad) = (x.adaptive_avg_pool2d([1, 1])?, x.adaptive_avg_pool2d([5, 7])?);
-        Ok(vec![
-            mv5,
-            mv2,
-            m5.clone(),
-            m2.clone(),
-            gap.clone(),
-            ad.clone(),
-            bwd1(&m5, &g_s1, &x)?,
-            bwd1(&m2, &g_s2, &x)?,
-            bwd1(&a3, &g_s1, &x)?,
-            bwd1(&gap, &g_gap, &x)?,
-            bwd1(&ad, &g_ad, &x)?,
-        ])
+        let mut out = vec![mv5, mv2, m5.clone(), m2.clone(), gap.clone(), ad.clone()];
+        for (y, gy) in [(&m5, &g_s1), (&m2, &g_s2), (&a3, &g_s1), (&gap, &g_gap), (&ad, &g_ad)] {
+            out.push(bwd1(y, gy, &x)?);
+        }
+        Ok(out)
     });
     Ok(())
 }

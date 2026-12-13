@@ -144,21 +144,18 @@ impl Tensor {
         }
         let (need_a, need_b) = (self.requires_grad(), other.requires_grad());
         Ok(match op {
-            BinaryOp::Add => out.maybe_track_none(name, &[self, other], || {
-                let sa = need_a.then(|| self.shape().clone());
-                let sb = need_b.then(|| other.shape().clone());
+            BinaryOp::Add | BinaryOp::Sub => out.maybe_track_none(name, &[self, other], || {
+                let (sa, sb, is_sub) = (
+                    need_a.then(|| self.shape().clone()),
+                    need_b.then(|| other.shape().clone()),
+                    op == BinaryOp::Sub,
+                );
                 move |g| {
                     let ga = sa.as_ref().map(|s| g.sum_to(s)).transpose()?;
-                    let gb = sb.as_ref().map(|s| g.sum_to(s)).transpose()?;
-                    Ok(grads![ga, gb])
-                }
-            }),
-            BinaryOp::Sub => out.maybe_track_none(name, &[self, other], || {
-                let sa = need_a.then(|| self.shape().clone());
-                let sb = need_b.then(|| other.shape().clone());
-                move |g| {
-                    let ga = sa.as_ref().map(|s| g.sum_to(s)).transpose()?;
-                    let gb = sb.as_ref().map(|s| g.neg()?.sum_to(s)).transpose()?;
+                    let gb = sb
+                        .as_ref()
+                        .map(|s| if is_sub { g.neg()?.sum_to(s) } else { g.sum_to(s) })
+                        .transpose()?;
                     Ok(grads![ga, gb])
                 }
             }),

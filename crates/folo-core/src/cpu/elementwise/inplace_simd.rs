@@ -108,49 +108,19 @@ mod avx2 {
 mod wasm {
     use std::arch::wasm32::*;
 
-    use super::super::wasm_simd::run_inplace_chunks;
+    use super::super::wasm_simd::{run_inplace_2_chunks, run_inplace_chunks};
     use super::{InplaceOp, update_slice_vs_scalar, update_slice_vv_scalar};
-
-    #[inline]
-    fn run_vv<'a, 'b>(
-        dst: &'a mut [f32],
-        src: &'b [f32],
-        vop: impl Fn(v128, v128) -> v128,
-    ) -> (&'a mut [f32], &'b [f32]) {
-        let ((dp, dr), (sp, sr)) = (dst.as_chunks_mut::<8>(), src.as_chunks::<8>());
-        for (dc, sc) in dp.iter_mut().zip(sp) {
-            // SAFETY: 8-float chunks.
-            unsafe {
-                let (dptr, sptr) = (dc.as_mut_ptr(), sc.as_ptr());
-                let r0 = vop(v128_load(dptr as *const v128), v128_load(sptr as *const v128));
-                let r1 = vop(v128_load(dptr.add(4) as *const v128), v128_load(sptr.add(4) as *const v128));
-                v128_store(dptr as *mut v128, r0);
-                v128_store(dptr.add(4) as *mut v128, r1);
-            }
-        }
-        let ((d4, dt), (s4, st)) = (dr.as_chunks_mut::<4>(), sr.as_chunks::<4>());
-        for (dc, sc) in d4.iter_mut().zip(s4) {
-            // SAFETY: 4-float chunks.
-            unsafe {
-                v128_store(
-                    dc.as_mut_ptr() as *mut v128,
-                    vop(v128_load(dc.as_ptr() as *const v128), v128_load(sc.as_ptr() as *const v128)),
-                );
-            }
-        }
-        (dt, st)
-    }
 
     pub(super) fn update_vv_wasm(op: InplaceOp, dst: &mut [f32], src: &[f32]) {
         debug_assert_eq!(dst.len(), src.len());
         let (dt, st) = match op {
-            InplaceOp::Add => run_vv(dst, src, |d, s| f32x4_add(d, s)),
-            InplaceOp::Sub => run_vv(dst, src, |d, s| f32x4_sub(d, s)),
-            InplaceOp::Mul => run_vv(dst, src, |d, s| f32x4_mul(d, s)),
-            InplaceOp::Div => run_vv(dst, src, |d, s| f32x4_div(d, s)),
+            InplaceOp::Add => run_inplace_2_chunks(dst, src, |d, s| f32x4_add(d, s)),
+            InplaceOp::Sub => run_inplace_2_chunks(dst, src, |d, s| f32x4_sub(d, s)),
+            InplaceOp::Mul => run_inplace_2_chunks(dst, src, |d, s| f32x4_mul(d, s)),
+            InplaceOp::Div => run_inplace_2_chunks(dst, src, |d, s| f32x4_div(d, s)),
             InplaceOp::AddScaled(alpha) => {
                 let va = f32x4_splat(alpha);
-                run_vv(dst, src, |d, s| f32x4_add(d, f32x4_mul(va, s)))
+                run_inplace_2_chunks(dst, src, |d, s| f32x4_add(d, f32x4_mul(va, s)))
             }
         };
         if !dt.is_empty() {

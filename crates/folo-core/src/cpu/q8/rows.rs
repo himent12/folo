@@ -100,30 +100,17 @@ pub(super) fn image_rows(xs: &[C4<'_>], img: usize, h: usize, w: usize, cv: &QCo
     let (oh, _) = cv.out_hw(h, w);
     let (hq, wq) = ((h + 2 * p).div_ceil(s), (w + 2 * p).div_ceil(s));
     let plane = hq * wq;
-    let (mut slot_stack, mut slot_heap) = ([usize::MAX; 16], Vec::new());
-    let slot: &mut [usize] = if s * s <= 16 {
-        &mut slot_stack[..s * s]
-    } else {
-        slot_heap.resize(s * s, usize::MAX);
-        &mut slot_heap
-    };
-    let (mut phases_stack, mut phases_len, mut phases_heap) = ([0usize; 16], 0usize, Vec::new());
+    let (mut slot, mut phases): (smallvec::SmallVec<[usize; 16]>, smallvec::SmallVec<[usize; 16]>) =
+        (smallvec::smallvec![usize::MAX; s * s], smallvec::SmallVec::new());
     for ky in 0..k {
         for kx in 0..k {
             let ph = (ky % s) * s + kx % s;
             if slot[ph] == usize::MAX {
-                if s * s <= 16 {
-                    slot[ph] = phases_len;
-                    phases_stack[phases_len] = ph;
-                    phases_len += 1;
-                } else {
-                    slot[ph] = phases_heap.len();
-                    phases_heap.push(ph);
-                }
+                slot[ph] = phases.len();
+                phases.push(ph);
             }
         }
     }
-    let phases: &[usize] = if s * s <= 16 { &phases_stack[..phases_len] } else { &phases_heap };
     // Pad each channel group's phase block to a 64-byte cache line (16 `u32` words) to prevent false sharing.
     let per_g = phases
         .len()
@@ -138,24 +125,11 @@ pub(super) fn image_rows(xs: &[C4<'_>], img: usize, h: usize, w: usize, cv: &QCo
         .and_then(|v| v.checked_add(NR + SLACK))
         .expect("q8::conv: padded copy size overflow");
     let mut buf = words(buf_len);
-    const STACK_GROUPS: usize = 128;
-    let (mut srcs_stack, mut srcs_heap) = ([&[][..]; STACK_GROUPS], Vec::new());
-    let srcs: &[&[u32]] = {
-        let mut iter = xs.iter().flat_map(|x| {
-            let base = x.offset + img * x.img_stride;
-            (0..x.c / 4).map(move |g| &x.data[base + g * hw..base + (g + 1) * hw])
-        });
-        if groups <= STACK_GROUPS {
-            for dst in &mut srcs_stack[..groups] {
-                *dst = iter.next().unwrap();
-            }
-            &srcs_stack[..groups]
-        } else {
-            srcs_heap.reserve(groups);
-            srcs_heap.extend(iter);
-            &srcs_heap
-        }
-    };
+    let mut srcs = smallvec::SmallVec::<[&[u32]; 128]>::with_capacity(groups);
+    srcs.extend(xs.iter().flat_map(|x| {
+        let base = x.offset + img * x.img_stride;
+        (0..x.c / 4).map(move |g| &x.data[base + g * hw..base + (g + 1) * hw])
+    }));
     let zero_word = |g: usize| u32::from_le_bytes(cv.zeros[4 * g..4 * g + 4].try_into().unwrap());
     let fill_group = |g: usize, dst: &mut [u32]| {
         let (src, zw) = (srcs[g], zero_word(g));

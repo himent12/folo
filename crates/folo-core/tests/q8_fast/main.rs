@@ -226,28 +226,12 @@ fn per_channel_c4_and_decoupled_concat_tile_f32_are_bit_exact_and_accurate() {
             run_conv_both(4, &[v0, v1], &[&z0, &z1], (n, h, w, o, hw), &cv_dec, Some((vr, &res_g)), &out_g);
         assert_eq!(&out_t1[..n * o / 4 * hw], &out_t4[..n * o / 4 * hw]);
 
-        let (mut dec_p0, mut cpl_p0, mut ref_p0) =
-            (vec![0f32; n * o * hw], vec![0f32; n * o * hw], vec![0f32; n * o * hw]);
-        conv_per_channel(
-            &[v0, v1_zero],
-            &[&z0, &z1],
-            n,
-            h,
-            w,
-            &cv_dec,
-            None,
-            QOut::F32 { data: &mut dec_p0 },
-        );
-        conv_per_channel(
-            &[v0, v1_zero],
-            &[&z0, &z1],
-            n,
-            h,
-            w,
-            &cv_cpl,
-            None,
-            QOut::F32 { data: &mut cpl_p0 },
-        );
+        let run_f32 = |cv: &QConv| {
+            let mut out = vec![0f32; n * o * hw];
+            conv_per_channel(&[v0, v1_zero], &[&z0, &z1], n, h, w, cv, None, QOut::F32 { data: &mut out });
+            out
+        };
+        let (dec_p0, cpl_p0, mut ref_p0) = (run_f32(&cv_dec), run_f32(&cv_cpl), vec![0f32; n * o * hw]);
         for img in 0..n {
             for oc in 0..o {
                 for oy in 0..h {
@@ -311,9 +295,9 @@ fn ref_conv_parts(r: &RefConv<'_>) -> (Vec<u32>, Vec<f32>) {
         r.parts
             .iter()
             .map(|(_, gs)| {
-                let st = ch0;
+                let s = ch0;
                 ch0 += gs.len();
-                (st, gs.to_vec())
+                (s, gs.to_vec())
             })
             .collect()
     } else {

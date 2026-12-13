@@ -451,31 +451,24 @@ impl GroupEpi {
         }
     }
 
-    #[target_feature(enable = "avx2,fma")]
-    #[inline]
-    unsafe fn emit_body<
-        const SILU: bool,
-        const HAS_RES: bool,
-        const OUT_U8: bool,
-        const VECS: usize,
-        const FROM_F32: bool,
-    >(
+    #[inline(always)]
+    pub(super) unsafe fn emit_body_w<const HAS_RES: bool, const OUT_U8: bool, const W: usize>(
         &self,
-        tile_ptr: *const f32,
         (direct, direct_off): (bool, usize),
-        sc: &mut Scratch256,
-        load_res: impl FnOnce(&mut [u32; NR]),
-        store_u8: impl FnOnce(&[u32; NR]),
-        store_f32: impl FnOnce(&[[f32; NR]; MR]),
+        (qw, fv): (&mut [u32; W], &mut [[f32; W]; MR]),
+        apply: impl FnOnce(*const u32, *mut u32, *mut f32, usize),
+        load_res: impl FnOnce(&mut [u32; W]),
+        store_u8: impl FnOnce(&[u32; W]),
+        store_f32: impl FnOnce(&[[f32; W]; MR]),
     ) {
-        let mut resw: [u32; NR];
+        let mut resw: [u32; W];
         // SAFETY: pointer bounds validated by caller.
         unsafe {
             let res_ptr = if HAS_RES {
                 if direct {
                     self.res_plane.add(direct_off)
                 } else {
-                    resw = [0; NR];
+                    resw = [0; W];
                     load_res(&mut resw);
                     resw.as_ptr()
                 }
@@ -483,7 +476,7 @@ impl GroupEpi {
                 std::ptr::null()
             };
             let q_dst = if OUT_U8 {
-                if direct { self.q_plane.add(direct_off) } else { sc.qw.as_mut_ptr() }
+                if direct { self.q_plane.add(direct_off) } else { qw.as_mut_ptr() }
             } else {
                 std::ptr::null_mut()
             };
@@ -491,24 +484,49 @@ impl GroupEpi {
                 if direct {
                     (self.f_base.add(direct_off), self.ohw)
                 } else {
-                    (sc.fv.as_mut_ptr() as *mut f32, NR)
+                    (fv.as_mut_ptr() as *mut f32, W)
                 }
             } else {
                 (std::ptr::null_mut(), 0)
             };
-            apply_epi_256_raw::<SILU, HAS_RES, OUT_U8, VECS, FROM_F32, true>(
-                sc.acc.0.as_ptr() as *const i32,
-                tile_ptr,
-                self,
-                (res_ptr, q_dst, f_dst, f_stride),
-            );
+            apply(res_ptr, q_dst, f_dst, f_stride);
             if !direct {
                 if OUT_U8 {
-                    store_u8(&sc.qw)
+                    store_u8(qw)
                 } else {
-                    store_f32(&sc.fv)
+                    store_f32(fv)
                 };
             }
+        }
+    }
+
+    #[inline(always)]
+    pub(super) unsafe fn emit_contig_w<const HAS_RES: bool, const OUT_U8: bool, const W: usize>(
+        &self,
+        (qw, fv): (&mut [u32; W], &mut [[f32; W]; MR]),
+        off: usize,
+        cols: usize,
+        full_cols: usize,
+        apply: impl FnOnce(*const u32, *mut u32, *mut f32, usize),
+    ) {
+        // SAFETY: caller guarantees `off + cols` is inside planes.
+        unsafe {
+            self.emit_body_w::<HAS_RES, OUT_U8, W>(
+                (cols == full_cols, off),
+                (qw, fv),
+                apply,
+                |resw| std::ptr::copy_nonoverlapping(self.res_plane.add(off), resw.as_mut_ptr(), cols),
+                |q| std::ptr::copy_nonoverlapping(q.as_ptr(), self.q_plane.add(off), cols),
+                |f| {
+                    for (rr, row) in f.iter().enumerate() {
+                        std::ptr::copy_nonoverlapping(
+                            row.as_ptr(),
+                            self.f_base.add(rr * self.ohw + off),
+                            cols,
+                        );
+                    }
+                },
+            );
         }
     }
 
@@ -528,22 +546,21 @@ impl GroupEpi {
         off: usize,
         cols: usize,
     ) {
+        let acc_ptr = sc.acc.0.as_ptr() as *const i32;
         // SAFETY: caller guarantees `off + cols` is inside planes.
         unsafe {
-            self.emit_body::<SILU, HAS_RES, OUT_U8, VECS, FROM_F32>(
-                tile_ptr,
-                (cols == VECS * 8, off),
-                sc,
-                |resw| std::ptr::copy_nonoverlapping(self.res_plane.add(off), resw.as_mut_ptr(), cols),
-                |q| std::ptr::copy_nonoverlapping(q.as_ptr(), self.q_plane.add(off), cols),
-                |f| {
-                    for (rr, row) in f.iter().enumerate() {
-                        std::ptr::copy_nonoverlapping(
-                            row.as_ptr(),
-                            self.f_base.add(rr * self.ohw + off),
-                            cols,
-                        );
-                    }
+            self.emit_contig_w::<HAS_RES, OUT_U8, NR>(
+                (&mut sc.qw, &mut sc.fv),
+                off,
+                cols,
+                VECS * 8,
+                |rp, q_dst, f_dst, f_stride| {
+                    apply_epi_256_raw::<SILU, HAS_RES, OUT_U8, VECS, FROM_F32, true>(
+                        acc_ptr,
+                        tile_ptr,
+                        self,
+                        (rp, q_dst, f_dst, f_stride),
+                    );
                 },
             );
         }
@@ -567,12 +584,20 @@ impl GroupEpi {
         (oh, ow, wq): (usize, usize, usize),
     ) {
         let direct = cols == VECS * 8 && oy0 < oh && ox0 + cols <= ow;
+        let acc_ptr = sc.acc.0.as_ptr() as *const i32;
         // SAFETY: caller validated all tile bounds and disjoint ownership.
         unsafe {
-            self.emit_body::<SILU, HAS_RES, OUT_U8, VECS, FROM_F32>(
-                tile_ptr,
+            self.emit_body_w::<HAS_RES, OUT_U8, NR>(
                 (direct, oy0 * ow + ox0),
-                sc,
+                (&mut sc.qw, &mut sc.fv),
+                |rp, q_dst, f_dst, f_stride| {
+                    apply_epi_256_raw::<SILU, HAS_RES, OUT_U8, VECS, FROM_F32, true>(
+                        acc_ptr,
+                        tile_ptr,
+                        self,
+                        (rp, q_dst, f_dst, f_stride),
+                    );
+                },
                 |resw| {
                     walk_noncontiguous(cols, (oy0, ox0), (oh, ow, wq), |j, px, take| {
                         std::ptr::copy_nonoverlapping(self.res_plane.add(px), resw.as_mut_ptr().add(j), take);

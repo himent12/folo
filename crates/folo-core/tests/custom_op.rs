@@ -35,30 +35,17 @@ fn custom_op_grad_and_semantics() -> Result<()> {
         ],
     )?;
 
-    let x = Tensor::ones([2]).requires_grad_();
-    let out = folo_core::with_no_grad(|| x.mul_scalar(2.0))?;
-    assert!(matches!(
-        Tensor::custom_op("bad", &[&x], out.clone(), |g| Ok(vec![Some(g.clone()), None]))?
-            .sum_all()?
-            .backward(),
-        Err(Error::Autograd(_))
-    ));
-    assert!(
-        Tensor::custom_op("bad_shape", &[&x], out.clone(), |_| Ok(vec![Some(Tensor::ones([3]))]))?
-            .sum_all()?
-            .backward()
-            .is_err()
-    );
+    let (x, out) = (Tensor::ones([2]).requires_grad_(), folo_core::with_no_grad(|| Tensor::full([2], 2.0)));
+    let bad_bwd = |name, f: fn(&Tensor) -> Result<Vec<Option<Tensor>>>| -> Result<Result<folo_core::Grads>> {
+        Ok(Tensor::custom_op(name, &[&x], out.clone(), f)?.sum_all()?.backward())
+    };
+    assert!(matches!(bad_bwd("bad", |g| Ok(vec![Some(g.clone()), None]))?, Err(Error::Autograd(_))));
+    assert!(bad_bwd("bad_shape", |_| Ok(vec![Some(Tensor::ones([3]))]))?.is_err());
     assert!(
         !Tensor::custom_op("const", &[&Tensor::ones([2])], out.clone(), |_| Ok(vec![None]))?.requires_grad()
     );
     assert!(matches!(
-        Tensor::custom_op("u8_grad", &[&x], x.detach(), |_| Ok(vec![Some(Tensor::from_slice(
-            &[1u8, 1],
-            [2]
-        )?)]))?
-        .sum_all()?
-        .backward(),
+        bad_bwd("u8_grad", |_| Ok(vec![Some(Tensor::from_slice(&[1u8, 1], [2])?)]))?,
         Err(Error::Autograd(_))
     ));
 
