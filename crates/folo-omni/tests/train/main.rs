@@ -25,7 +25,9 @@ mod objective_and_losses;
 mod trainer_core;
 
 use std::collections::BTreeMap;
+use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use folo_api::OmniTrainMode;
 use folo_core::rng::Rng;
@@ -37,14 +39,133 @@ use folo_data::world::{
 };
 use folo_data::{BBox, Dataset, Image, ImageFormat, Sample, Split, open};
 use folo_nn::Module;
-use folo_omni::{FoloOmniModel, OmniModelConfig, OmniScale, OmniTrainConfig};
+use folo_omni::{
+    FoloOmniModel, OmniLoss, OmniModelConfig, OmniObjective, OmniTrainConfig, OmniTrainSummary, OmniTrainer,
+};
 use folo_test_support::TestDir;
-use folo_world::{WorldActionConfig, WorldVae, WorldVaeConfig};
+use folo_world::{WorldVae, WorldVaeConfig};
 
-pub use common::{make_arena_world_ds, tiny_arena_model_cfg};
+pub use common::{make_arena_world_ds, tiny_arena_model_cfg, tiny_disc_cfg};
 
 pub fn perturb_zero_inits(model: &FoloOmniModel, seed: u64) {
     common::perturb_zero_inits(model, &mut Rng::seed(seed));
+}
+
+pub fn new_model(cfg: OmniModelConfig, seed: u64) -> FoloOmniModel {
+    FoloOmniModel::new(cfg, &mut Rng::seed(seed)).unwrap()
+}
+
+pub fn mk_box(class_id: u32, cx: f32, cy: f32, w: f32, h: f32) -> FrameBox {
+    FrameBox { class_id, cx, cy, w, h }
+}
+
+pub fn assert_grad_nonzero(grads: &folo_core::Grads, p: &Tensor, min_abs: f32, label: &str) {
+    let g = grads.get(p).unwrap_or_else(|| panic!("missing grad on {label}")).to_vec::<f32>().unwrap();
+    assert!(g.iter().all(|v| v.is_finite()), "non-finite grad on {label}");
+    assert!(g.iter().any(|v| v.abs() > min_abs), "zero grad on {label}");
+}
+
+pub fn run_until_epoch(tr: &mut OmniTrainer, stop_epoch: u32) -> OmniTrainSummary {
+    let stop = Arc::new(AtomicBool::new(false));
+    let sc = stop.clone();
+    let mut cb = move |rep: &folo_omni::OmniEpochReport| {
+        if rep.epoch == stop_epoch {
+            sc.store(true, Ordering::Release);
+        }
+    };
+    tr.run(Some(stop), Some(&mut cb)).unwrap()
+}
+
+pub fn new_world_tr(
+    mcfg: OmniModelConfig,
+    seed: u64,
+    train_ds: Arc<dyn WorldDataset>,
+    val_ds: Option<Arc<dyn WorldDataset>>,
+    tcfg: OmniTrainConfig,
+    run_dir: Option<&TestDir>,
+) -> folo_omni::Result<OmniTrainer> {
+    OmniTrainer::new_world(
+        new_model(mcfg, seed),
+        train_ds,
+        val_ds,
+        tcfg,
+        run_dir.map(|d| d.path().to_path_buf()),
+    )
+}
+
+pub fn new_vision_tr(
+    mcfg: OmniModelConfig,
+    seed: u64,
+    train_ds: Arc<dyn Dataset>,
+    val_ds: Option<Arc<dyn Dataset>>,
+    tcfg: OmniTrainConfig,
+    run_dir: Option<&TestDir>,
+) -> folo_omni::Result<OmniTrainer> {
+    OmniTrainer::new_vision(
+        new_model(mcfg, seed),
+        train_ds,
+        val_ds,
+        tcfg,
+        run_dir.map(|d| d.path().to_path_buf()),
+    )
+}
+
+pub fn resume_vis_cfg(
+    ckpt: impl AsRef<Path>,
+    cfg: OmniTrainConfig,
+    tr: Arc<dyn Dataset>,
+    va: Option<Arc<dyn Dataset>>,
+    dir: Option<&TestDir>,
+) -> OmniTrainer {
+    OmniTrainer::resume_vision_with_config(ckpt, cfg, tr, va, dir.map(|d| d.path().to_path_buf())).unwrap()
+}
+
+pub fn wrap_world(
+    inner: Arc<dyn WorldDataset>,
+    sidecar: Option<WorldBoxSidecar>,
+    episode_ids: Option<Vec<String>>,
+    action_space_override: Option<ActionSpace>,
+) -> Arc<dyn WorldDataset> {
+    Arc::new(WrapWorldDs { inner, episode_ids, sidecar, action_space_override })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn joint_step_opt(
+    obj: &OmniObjective,
+    m: &FoloOmniModel,
+    teacher: Option<&FoloOmniModel>,
+    x1: &Tensor,
+    ctx: &Tensor,
+    act: &Tensor,
+    boxes: Option<&[Vec<FrameBox>]>,
+    mem: Option<&Tensor>,
+    seed: u64,
+) -> folo_omni::Result<OmniLoss> {
+    obj.compute_joint_step(m, teacher, x1, ctx, act, None, None, boxes, boxes, mem, &mut Rng::seed(seed))
+        .map(|(l, _)| l)
+}
+
+fn write_arena(
+    dir: &TestDir,
+    episodes: usize,
+    val_fraction: f32,
+    resolution: [u32; 2],
+    max_steps: u32,
+    include_boxes: bool,
+    seed: u64,
+) -> folo_data::world::LoadedWorldDataset {
+    let synth_cfg = WorldSynthConfig {
+        environment: "arena".into(),
+        episodes,
+        val_fraction,
+        resolution,
+        max_steps,
+        seed,
+        include_boxes,
+        ..WorldSynthConfig::default()
+    };
+    write_world_synth(&synth_cfg, dir.path()).expect("write synthetic arena dataset");
+    open_world(dir.path()).expect("open synthetic arena dataset")
 }
 
 pub fn make_arena_train_val_ds(
@@ -53,18 +174,7 @@ pub fn make_arena_train_val_ds(
     max_steps: u32,
     seed: u64,
 ) -> (Arc<dyn WorldDataset>, Arc<dyn WorldDataset>) {
-    let synth_cfg = WorldSynthConfig {
-        environment: "arena".into(),
-        episodes,
-        val_fraction: 0.5,
-        resolution: [32, 32],
-        max_steps,
-        seed,
-        include_boxes: true,
-        ..WorldSynthConfig::default()
-    };
-    write_world_synth(&synth_cfg, dir.path()).expect("write synthetic arena train+val dataset");
-    let loaded = open_world(dir.path()).expect("open synthetic arena train+val dataset");
+    let loaded = write_arena(dir, episodes, 0.5, [32, 32], max_steps, true, seed);
     assert!(!loaded.train.is_empty() && !loaded.val.is_empty());
     (Arc::new(loaded.train), Arc::new(loaded.val))
 }
@@ -76,37 +186,20 @@ pub fn make_arena_128_ds(
     include_boxes: bool,
     seed: u64,
 ) -> Arc<dyn WorldDataset> {
-    let synth_cfg = WorldSynthConfig {
-        environment: "arena".into(),
-        episodes,
-        val_fraction: 0.0,
-        resolution: [128, 128],
-        max_steps,
-        seed,
-        include_boxes,
-        ..WorldSynthConfig::default()
-    };
-    write_world_synth(&synth_cfg, dir.path()).expect("write synthetic 128x128 arena dataset");
-    Arc::new(open_world(dir.path()).expect("open synthetic 128x128 arena dataset").train)
+    Arc::new(write_arena(dir, episodes, 0.0, [128, 128], max_steps, include_boxes, seed).train)
 }
 
 pub fn tiny_d4_vae(seed: u64) -> WorldVae {
-    let vcfg = WorldVaeConfig::new(4, 4).with_base_channels(8).with_groups(4);
-    WorldVae::new(vcfg, &mut Rng::seed(seed)).expect("tiny d4 WorldVae")
+    WorldVae::new(WorldVaeConfig::new(4, 4).with_base_channels(8).with_groups(4), &mut Rng::seed(seed))
+        .expect("tiny d4 WorldVae")
 }
 
 pub fn tiny_latent_arena_cfg() -> OmniModelConfig {
     let classes = common::arena_classes();
-    OmniModelConfig::new(
-        OmniScale::TinyTest,
-        [128, 128],
-        classes.len(),
-        2,
-        WorldActionConfig::Discrete { num_actions: 9 },
-    )
-    .with_class_names(classes)
-    .with_latent(4, 4)
-    .with_reward_done(true)
+    tiny_disc_cfg([128, 128], classes.len(), 2, 9)
+        .with_class_names(classes)
+        .with_latent(4, 4)
+        .with_reward_done(true)
 }
 
 pub fn make_tiny_vision_ds(
@@ -115,20 +208,12 @@ pub fn make_tiny_vision_ds(
     imgsz: u32,
     seed: u64,
 ) -> (Arc<dyn Dataset>, Arc<dyn Dataset>, OmniModelConfig) {
-    let synth_cfg = SyntheticConfig { images, imgsz, seed, ..Default::default() };
-    write_yolo(&synth_cfg, dir.path(), ImageFormat::Png).unwrap();
+    write_yolo(&SyntheticConfig { images, imgsz, seed, ..Default::default() }, dir.path(), ImageFormat::Png)
+        .unwrap();
     let loaded = open(dir.path()).unwrap();
-    let train_ds: Arc<dyn Dataset> = Arc::new(loaded.split(Split::Train).clone());
-    let val_ds: Arc<dyn Dataset> = Arc::new(loaded.split(Split::Val).clone());
-    let mcfg = OmniModelConfig::new(
-        OmniScale::TinyTest,
-        [imgsz as usize, imgsz as usize],
-        loaded.classes.len(),
-        2,
-        WorldActionConfig::Discrete { num_actions: 4 },
-    )
-    .with_class_names(loaded.classes.clone());
-    (train_ds, val_ds, mcfg)
+    let mcfg = tiny_disc_cfg([imgsz as usize; 2], loaded.classes.len(), 2, 4)
+        .with_class_names(loaded.classes.clone());
+    (Arc::new(loaded.split(Split::Train).clone()), Arc::new(loaded.split(Split::Val).clone()), mcfg)
 }
 
 pub fn joint_cfg(epochs: u32, batch_size: usize, seed: u64) -> OmniTrainConfig {

@@ -5,7 +5,9 @@ use folo_vision::train::{DEFAULT_DFL_OT_WEIGHT, FOLO2_RPIOU_BOX_GAIN};
 use folo_world::FlowObjectiveConfig;
 use serde::{Deserialize, Serialize};
 
-use crate::error::{OmniError, Result, check_nonneg_f32, check_prob_f32, check_unit_open_lo_f32};
+use crate::error::{
+    OmniError, Result, check_nonneg_f32, check_prob_f32, check_unit_open_lo_f32, ensure_omni,
+};
 
 fn default_omni_loss_cfg() -> LossConfig {
     let mut lc = LossConfig::default();
@@ -258,12 +260,11 @@ impl OmniObjectiveConfig {
         ] {
             check_nonneg_f32(C, name, w)?;
         }
-        if self.loss_cfg.reg_max < 2 {
-            return Err(OmniError::Invalid(format!(
-                "loss_cfg.reg_max must be >= 2, got {}",
-                self.loss_cfg.reg_max
-            )));
-        }
+        ensure_omni!(
+            self.loss_cfg.reg_max >= 2,
+            "loss_cfg.reg_max must be >= 2, got {}",
+            self.loss_cfg.reg_max
+        );
         self.loss_cfg.validate_params().map_err(OmniError::Invalid)?;
         Ok(())
     }

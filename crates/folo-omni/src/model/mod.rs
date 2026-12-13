@@ -22,7 +22,7 @@ use folo_vision::nms::{Detection, NmsConfig};
 use folo_world::{VelocityOutput, WorldModel, WorldModelConfig, image_to_neg_one_tensor};
 
 use crate::config::OmniModelConfig;
-use crate::error::{OmniError, Result, omni_to_world_err};
+use crate::error::{OmniError, Result, ensure_omni, omni_to_world_err};
 
 pub(crate) use bridge::PreparedObjectPrior;
 pub use bridge::{FuturePyramid, FuturePyramidAdapter, ObjectPriorInjector, OmniPerceptionContext};
@@ -30,6 +30,7 @@ pub use detect_head::{OmniBoxBranch, OmniClsBranch, OmniDetectHead, OmniHeadLeve
 pub use dynamics::{OmniDynamicsCore, OmniRewardDoneHead};
 pub use encoder::{OmniPerceptionEncoder, OmniSppf, PerceptionPyramid};
 pub use latent::LatentOmniModel;
+pub(crate) use latent::validate_latent_omni_vae_compat;
 pub use neck::{OmniNeck, OmniNeckFeatures, PredictiveFusionGate, PredictiveFusionLevel};
 pub use ops::{ConvGnSilu, GnResBlock};
 
@@ -201,12 +202,11 @@ impl FoloOmniModel {
                 x.dims()
             ))
         })?;
-        if c != self.config.latent_channels {
-            return Err(OmniError::Invalid(format!(
-                "FoloOmniModel::forward_vision: expected {} channels, got {c}",
-                self.config.latent_channels
-            )));
-        }
+        ensure_omni!(
+            c == self.config.latent_channels,
+            "FoloOmniModel::forward_vision: expected {} channels, got {c}",
+            self.config.latent_channels
+        );
         if h < 32 || w < 32 || !h.is_multiple_of(32) || !w.is_multiple_of(32) {
             let space = if self.config.latent_space { " (latent)" } else { "" };
             return Err(OmniError::Invalid(format!(
@@ -291,11 +291,10 @@ impl FoloOmniModel {
 
     fn check_pixel_image_hw(&self, image: &Image) -> Result<[usize; 2]> {
         let (h, w) = (image.height as usize, image.width as usize);
-        if h < 32 || w < 32 || !h.is_multiple_of(32) || !w.is_multiple_of(32) {
-            return Err(OmniError::Invalid(format!(
-                "FoloOmniModel::forward_vision: spatial size {h}x{w} must be >= 32 and divisible by 32"
-            )));
-        }
+        ensure_omni!(
+            h >= 32 && w >= 32 && h.is_multiple_of(32) && w.is_multiple_of(32),
+            "FoloOmniModel::forward_vision: spatial size {h}x{w} must be >= 32 and divisible by 32"
+        );
         Ok([h, w])
     }
 
@@ -306,12 +305,10 @@ impl FoloOmniModel {
         nms: &NmsConfig,
         iou_alpha: f32,
     ) -> Result<Vec<Detection>> {
-        if self.config.latent_space {
-            return Err(OmniError::Invalid(
-                "FoloOmniModel::detect_image: latent-space models must run via LatentOmniModel::detect_image"
-                    .into(),
-            ));
-        }
+        ensure_omni!(
+            !self.config.latent_space,
+            "FoloOmniModel::detect_image: latent-space models must run via LatentOmniModel::detect_image"
+        );
         #[cfg(target_arch = "wasm32")]
         if !self.device().is_cpu() {
             return Err(OmniError::Invalid(
@@ -396,16 +393,14 @@ impl FoloOmniModel {
                 context.dims()
             ))
         })?;
-        if cc != expected_cc {
-            return Err(OmniError::Invalid(format!(
-                "FoloOmniModel::extract_perception_context: context has {cc} channels, expected {expected_cc}"
-            )));
-        }
-        if h < 32 || w < 32 || !h.is_multiple_of(32) || !w.is_multiple_of(32) {
-            return Err(OmniError::Invalid(format!(
-                "FoloOmniModel::extract_perception_context: spatial size {h}x{w} must be >= 32 and divisible by 32"
-            )));
-        }
+        ensure_omni!(
+            cc == expected_cc,
+            "FoloOmniModel::extract_perception_context: context has {cc} channels, expected {expected_cc}"
+        );
+        ensure_omni!(
+            h >= 32 && w >= 32 && h.is_multiple_of(32) && w.is_multiple_of(32),
+            "FoloOmniModel::extract_perception_context: spatial size {h}x{w} must be >= 32 and divisible by 32"
+        );
 
         let ctx_cast = ops::match_dtype(context, self.weight_dtype())?;
         let (neck_last, delta_n3, scene_vec) = if l >= 2 {
@@ -416,13 +411,12 @@ impl FoloOmniModel {
                 let scene_vec = pyr_last.scene_vec;
                 drop((pyr_last.s2, pyr_last.p3, pyr_last.p4, pyr_last.p5));
                 let n3_prev_c = ops::match_dtype(n3_prev, neck_last.n3.dtype())?;
-                if n3_prev_c.dims() != neck_last.n3.dims() {
-                    return Err(OmniError::Invalid(format!(
-                        "FoloOmniModel::extract_perception_context_with_prev_n3: prev_n3 shape {:?} != n3 shape {:?}",
-                        n3_prev_c.dims(),
-                        neck_last.n3.dims()
-                    )));
-                }
+                ensure_omni!(
+                    n3_prev_c.dims() == neck_last.n3.dims(),
+                    "FoloOmniModel::extract_perception_context_with_prev_n3: prev_n3 shape {:?} != n3 shape {:?}",
+                    n3_prev_c.dims(),
+                    neck_last.n3.dims()
+                );
                 let delta_n3 = neck_last.n3.sub(&n3_prev_c)?;
                 (neck_last, delta_n3, scene_vec)
             } else {
@@ -579,11 +573,10 @@ impl FoloOmniModel {
     ) -> Result<(FuturePyramid, Tensor)> {
         let b = x_t.dims4()?.0;
         let k = subset_idx.len();
-        if k == 0 || k > b {
-            return Err(OmniError::Invalid(format!(
-                "predict_future_pyramid_and_subset_velocity: invalid subset len {k} for batch {b}"
-            )));
-        }
+        ensure_omni!(
+            k > 0 && k <= b,
+            "predict_future_pyramid_and_subset_velocity: invalid subset len {k} for batch {b}"
+        );
 
         let ObjectPriorEval { spatial: prior_spatial, cond: prior_cond, .. } =
             self.eval_object_prior(context, cached_ctx, false)?;
@@ -798,25 +791,15 @@ mod tests {
     use folo_core::rng::Rng;
     use folo_core::{Tensor, no_grad};
     use folo_nn::Module;
-    use folo_world::WorldActionConfig;
-
-    use crate::config::{OmniModelConfig, OmniScale};
 
     use super::FoloOmniModel;
+    use crate::test_util::tiny_disc_cfg;
 
     #[test]
     fn predict_future_pyramid_only_matches_full_velocity_pass_bit_identically() {
         for (object_prior, memory_channels) in [(true, 8usize), (false, 0usize)] {
             let mut rng = Rng::seed(101 + memory_channels as u64);
-            let cfg = OmniModelConfig::new(
-                OmniScale::TinyTest,
-                [32, 32],
-                3,
-                2,
-                WorldActionConfig::Discrete { num_actions: 4 },
-            )
-            .with_object_prior(object_prior)
-            .with_memory_channels(memory_channels);
+            let cfg = tiny_disc_cfg(3).with_object_prior(object_prior).with_memory_channels(memory_channels);
             let model = FoloOmniModel::new(cfg, &mut rng).unwrap();
             {
                 let _ng = no_grad();

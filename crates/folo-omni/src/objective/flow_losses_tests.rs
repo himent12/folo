@@ -4,7 +4,6 @@ use folo_core::{DType, Device, Tensor, no_grad};
 use folo_data::world::FrameBox;
 use folo_nn::Module;
 use folo_vision::model::HeadMode;
-use folo_world::WorldActionConfig;
 
 use super::flow_losses::{
     TeacherPerceptionCacheGuard, compute_straight_flow_reference, scale_grad, scale_perception_ctx_grad,
@@ -12,36 +11,17 @@ use super::flow_losses::{
 };
 use super::temporal::extract_perception_and_optional_head;
 use super::{OmniObjective, OmniObjectiveConfig};
-use crate::config::{OmniModelConfig, OmniScale};
 use crate::model::{FoloOmniModel, OmniPerceptionContext};
+use crate::test_util::{max_diff, perturb_zero_inits, tiny_disc_cfg};
 
 fn make_test_model(seed: u64, object_prior: bool, o2o_head: bool) -> FoloOmniModel {
-    let cfg = OmniModelConfig::new(
-        OmniScale::TinyTest,
-        [32, 32],
-        3,
-        2,
-        WorldActionConfig::Discrete { num_actions: 4 },
-    )
-    .with_object_prior(object_prior)
-    .with_predictive_fusion(true)
-    .with_reward_done(false)
-    .with_o2o_head(o2o_head);
+    let cfg = tiny_disc_cfg(3)
+        .with_object_prior(object_prior)
+        .with_predictive_fusion(true)
+        .with_reward_done(false)
+        .with_o2o_head(o2o_head);
     let m = FoloOmniModel::new(cfg, &mut Rng::seed(seed)).unwrap();
-    let mut rng = Rng::seed(seed ^ 0x1357);
-    let _ng = no_grad();
-    for (name, p) in m.named_parameters() {
-        if name.contains("spatial_proj.")
-            || name.contains("cond_fc2.")
-            || name.contains("out_conv.")
-            || name.contains("film.proj.")
-            || name.contains("fuse_out.")
-            || name.ends_with(".gamma")
-            || (o2o_head && name.contains("detect_head.o2o."))
-        {
-            p.copy_from(&Tensor::randn(p.dims(), 0.0, 0.25, &mut rng)).unwrap();
-        }
-    }
+    perturb_zero_inits(&m, 0.25, o2o_head, &mut Rng::seed(seed ^ 0x1357));
     m
 }
 
@@ -49,13 +29,7 @@ fn assert_grads_match(model: &FoloOmniModel, ga: &folo_core::Grads, gb: &folo_co
     for (name, p) in model.named_parameters() {
         match (ga.get(&p), gb.get(&p)) {
             (Some(a), Some(b)) => {
-                let d = a
-                    .to_vec::<f32>()
-                    .unwrap()
-                    .iter()
-                    .zip(b.to_vec::<f32>().unwrap())
-                    .map(|(x, y)| (x - y).abs())
-                    .fold(0.0f32, f32::max);
+                let d = max_diff(a, b);
                 assert!(d < 1e-5, "{label}: grad `{name}` drifted by {d}");
             }
             (None, None) => {}
@@ -85,11 +59,7 @@ fn self_perceptual_grad_check_and_no_grad_scale_short_circuit() {
     )
     .unwrap();
     for scale in [1.0f32, 1e-3, 0.0] {
-        let (l3, l4, l5) = (
-            p3.mul_scalar(scale).unwrap().detach().requires_grad_(),
-            p4.mul_scalar(scale).unwrap().detach().requires_grad_(),
-            p5.mul_scalar(scale).unwrap().detach().requires_grad_(),
-        );
+        let [l3, l4, l5] = [&p3, &p4, &p5].map(|t| t.mul_scalar(scale).unwrap().detach().requires_grad_());
         let loss =
             self_perceptual_feature_loss([&l3, &l4, &l5], [&l3.detach(), &l4.detach(), &l5.detach()], &tw)
                 .unwrap();
@@ -99,11 +69,7 @@ fn self_perceptual_grad_check_and_no_grad_scale_short_circuit() {
             assert!(gs.get(l).unwrap().to_vec::<f32>().unwrap().iter().all(|&v| v == 0.0));
         }
     }
-    let (z3, z4, z5) = (
-        Tensor::zeros([2, 6, 4, 4]).requires_grad_(),
-        Tensor::zeros([2, 8, 2, 2]).requires_grad_(),
-        Tensor::zeros([2, 8, 1, 1]).requires_grad_(),
-    );
+    let [z3, z4, z5] = [[2, 6, 4, 4], [2, 8, 2, 2], [2, 8, 1, 1]].map(|s| Tensor::zeros(s).requires_grad_());
     let zl = self_perceptual_feature_loss([&z3, &z4, &z5], [&q3, &q4, &q5], &tw).unwrap();
     assert!(zl.item::<f32>().unwrap().is_finite() && zl.item::<f32>().unwrap() > 0.0);
     let zgs = zl.backward().unwrap();
@@ -111,7 +77,6 @@ fn self_perceptual_grad_check_and_no_grad_scale_short_circuit() {
         assert!(zgs.get(l).unwrap().to_vec::<f32>().unwrap().iter().all(|v| v.is_finite()));
     }
 
-    // no_grad() short-circuit on scale_grad & scale_perception_ctx_grad.
     let leaf = p3.detach().requires_grad_();
     let ctx_ng = OmniPerceptionContext {
         n3: leaf.clone(),
@@ -146,15 +111,7 @@ fn straight_flow_t_hi_oracle_and_teacher_o2o_safety() {
     }
     assert!((straight_flow_t_hi(1.0) - 0.99).abs() < 1e-6 && (straight_flow_t_hi(-0.2) - 0.25).abs() < 1e-6);
 
-    let mcfg = OmniModelConfig::new(
-        OmniScale::TinyTest,
-        [32, 32],
-        2,
-        2,
-        WorldActionConfig::Discrete { num_actions: 4 },
-    )
-    .with_object_prior(false)
-    .with_reward_done(false);
+    let mcfg = tiny_disc_cfg(2).with_object_prior(false).with_reward_done(false);
     let model = FoloOmniModel::new(mcfg, &mut Rng::seed(2028)).unwrap();
     let t_vals = [0.0f32, 0.50, 0.90, 0.95];
     let (x1, z0, ctx, tau, act) = (
@@ -164,24 +121,27 @@ fn straight_flow_t_hi_oracle_and_teacher_o2o_safety() {
         Tensor::zeros([4]),
         Tensor::from_vec(vec![0u32; 8], [4, 2]).unwrap(),
     );
-    let oracle = compute_straight_flow_reference(
-        &model,
-        None,
-        &x1,
-        &z0,
-        &ctx,
-        &t_vals,
-        &tau,
-        &act,
-        None,
-        4,
-        4,
-        false,
-        Device::Cpu,
-    )
-    .unwrap()
-    .to_vec::<f32>()
-    .unwrap();
+    let sf_ref = |m: &FoloOmniModel| {
+        compute_straight_flow_reference(
+            m,
+            None,
+            &x1,
+            &z0,
+            &ctx,
+            &t_vals,
+            &tau,
+            &act,
+            None,
+            4,
+            4,
+            false,
+            Device::Cpu,
+        )
+        .unwrap()
+        .to_vec::<f32>()
+        .unwrap()
+    };
+    let oracle = sf_ref(&model);
     let stride = 3 * 32 * 32;
     for (bi, &t) in t_vals.iter().enumerate() {
         let xt = (1.0 - t) * (-0.5) + t * 0.5;
@@ -190,29 +150,11 @@ fn straight_flow_t_hi_oracle_and_teacher_o2o_safety() {
         );
     }
 
-    // Perturbed weights evaluate exact t_hi = [0.25, 0.75, 0.95, 0.975].
     let model_p = make_test_model(2029, false, false);
-    let got = compute_straight_flow_reference(
-        &model_p,
-        None,
-        &x1,
-        &z0,
-        &ctx,
-        &t_vals,
-        &tau,
-        &act,
-        None,
-        4,
-        4,
-        false,
-        Device::Cpu,
-    )
-    .unwrap()
-    .to_vec::<f32>()
-    .unwrap();
-    let eval_at = |ts: &[f32]| -> Vec<f32> {
+    let got = sf_ref(&model_p);
+    let want = {
         let _ng = no_grad();
-        let td = Tensor::from_slice(ts, [4]).unwrap();
+        let td = Tensor::from_slice(&[0.25f32, 0.75, 0.95, 0.975], [4]).unwrap();
         let t4 = td.reshape([4, 1, 1, 1]).unwrap();
         let om = t4.rsub_scalar(1.0).unwrap();
         let xh = om.mul(&z0).unwrap().add(&t4.mul(&x1).unwrap()).unwrap();
@@ -225,10 +167,8 @@ fn straight_flow_t_hi_oracle_and_teacher_o2o_safety() {
             .to_vec::<f32>()
             .unwrap()
     };
-    let want = eval_at(&[0.25, 0.75, 0.95, 0.975]);
     assert!(got.iter().zip(&want).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max) < 1e-6);
 
-    // Separate sf_teacher uses its own perception ctx & eval-mode O2O recomputes O2M ctx.
     let (student, teacher) = (make_test_model(8221, true, false), make_test_model(8222, true, false));
     for p in teacher.parameters() {
         p.set_requires_grad(false);
@@ -338,7 +278,6 @@ fn straight_flow_t_hi_oracle_and_teacher_o2o_safety() {
     assert!((ol_ev.straightness - ref_sf(&o2o_m, &o2o_m, &pc_o2o, &pc_o2m, 8230)).abs() < 1e-5);
     assert!((ol_ev.straightness - ref_sf(&o2o_m, &o2o_m, &pc_o2o, &pc_o2o, 8230)).abs() > 1e-5);
 
-    // object_prior=false + prior_grad_scale=0.25 + context_corrupt runs cleanly without 4-D placeholder issues.
     let np_m = make_test_model(8231, false, false);
     let np_obj = OmniObjective::new(OmniObjectiveConfig {
         t_zero_prob: 0.0,
@@ -409,15 +348,16 @@ fn teacher_perception_cache_guard_parity_and_self_distillation_o2o_cleanup() {
             ..OmniObjectiveConfig::default()
         })
         .unwrap();
-        let (u, _) = obj
-            .compute_joint_step(s, t, &x1, &ctx, &act, None, None, cb, None, None, &mut Rng::seed(7104))
-            .unwrap();
+        let run = || {
+            obj.compute_joint_step(s, t, &x1, &ctx, &act, None, None, cb, None, None, &mut Rng::seed(7104))
+                .unwrap()
+                .0
+        };
+        let u = run();
         let gu = u.total.backward().unwrap();
         let c = {
             let _g = TeacherPerceptionCacheGuard::enter();
-            let (out, _) = obj
-                .compute_joint_step(s, t, &x1, &ctx, &act, None, None, cb, None, None, &mut Rng::seed(7104))
-                .unwrap();
+            let out = run();
             assert_eq!(teacher_ctx_cache_debug_state(), (1, false), "{lbl}: stranded cache");
             out
         };

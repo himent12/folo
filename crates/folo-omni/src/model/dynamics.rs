@@ -15,7 +15,7 @@ use ode_hoist::{add_broadcast_cfg, tight_leading_batch};
 
 use super::ops::{match_dtype, run_adagn_res_block, run_attn_block, safe_groups, spatial_max_safe};
 use crate::config::OmniModelConfig;
-use crate::error::{OmniError, Result};
+use crate::error::{OmniError, Result, ensure_omni};
 
 struct DownLevel {
     blocks: Vec<Arc<AdaGnResBlock>>,
@@ -99,11 +99,10 @@ impl OmniRewardDoneHead {
         object_grounded: bool,
         rng: &mut Rng,
     ) -> Result<Self> {
-        if mid_dim == 0 || out_dim == 0 || cond_dim == 0 {
-            return Err(OmniError::Invalid(format!(
-                "OmniRewardDoneHead: mid_dim ({mid_dim}), out_dim ({out_dim}), cond_dim ({cond_dim}) must be > 0"
-            )));
-        }
+        ensure_omni!(
+            mid_dim > 0 && out_dim > 0 && cond_dim > 0,
+            "OmniRewardDoneHead: mid_dim ({mid_dim}), out_dim ({out_dim}), cond_dim ({cond_dim}) must be > 0"
+        );
         let extra_obj = if object_grounded { 2 * num_classes + neck_c3 } else { 0 };
         let in_dim = 2 * mid_dim + 2 * out_dim + cond_dim + extra_obj;
         Ok(Self {
@@ -446,16 +445,11 @@ impl OmniDynamicsCore {
                 x_t.dims()
             ))
         })?;
-        if cx != c_z {
-            return Err(OmniError::Invalid(format!(
-                "OmniDynamicsCore: x_t must have {c_z} channels, got {cx}"
-            )));
-        }
-        if h < 8 || w < 8 || !h.is_multiple_of(8) || !w.is_multiple_of(8) {
-            return Err(OmniError::Invalid(format!(
-                "OmniDynamicsCore: spatial size {h}x{w} must be >= 8 and divisible by 8"
-            )));
-        }
+        ensure_omni!(cx == c_z, "OmniDynamicsCore: x_t must have {c_z} channels, got {cx}");
+        ensure_omni!(
+            h >= 8 && w >= 8 && h.is_multiple_of(8) && w.is_multiple_of(8),
+            "OmniDynamicsCore: spatial size {h}x{w} must be >= 8 and divisible by 8"
+        );
         let expected_cc = c_z * self.context_len;
         let (bc, cc, hc, wc) = context.dims4().map_err(|_| {
             OmniError::Invalid(format!(
@@ -463,27 +457,24 @@ impl OmniDynamicsCore {
                 context.dims()
             ))
         })?;
-        if (bc, cc, hc, wc) != (b, expected_cc, h, w) {
-            return Err(OmniError::Invalid(format!(
-                "OmniDynamicsCore: context shape [{bc}, {cc}, {hc}, {wc}] does not match expected [{b}, {expected_cc}, {h}, {w}]"
-            )));
-        }
-        if self.spatial_memory.is_none() && memory.is_some() {
-            return Err(OmniError::Invalid(
-                "OmniDynamicsCore: received memory tensor for stateless model (memory_channels = 0)".into(),
-            ));
-        }
+        ensure_omni!(
+            (bc, cc, hc, wc) == (b, expected_cc, h, w),
+            "OmniDynamicsCore: context shape [{bc}, {cc}, {hc}, {wc}] does not match expected [{b}, {expected_cc}, {h}, {w}]"
+        );
+        ensure_omni!(
+            self.spatial_memory.is_some() || memory.is_none(),
+            "OmniDynamicsCore: received memory tensor for stateless model (memory_channels = 0)"
+        );
 
         let base_cond = self.cond_embed.forward(t, tau, action, b)?;
         let cond_eff = match prior_cond {
             Some(pc) => {
-                if pc.dims() != base_cond.dims() {
-                    return Err(OmniError::Invalid(format!(
-                        "OmniDynamicsCore: prior_cond shape {:?} does not match conditioning {:?}",
-                        pc.dims(),
-                        base_cond.dims()
-                    )));
-                }
+                ensure_omni!(
+                    pc.dims() == base_cond.dims(),
+                    "OmniDynamicsCore: prior_cond shape {:?} does not match conditioning {:?}",
+                    pc.dims(),
+                    base_cond.dims()
+                );
                 base_cond.add(&match_dtype(pc, base_cond.dtype())?)?
             }
             None => base_cond,
@@ -539,19 +530,17 @@ impl OmniDynamicsCore {
                 let expected = [b, self.memory_channels, h / 8, w / 8];
                 let h_in = match memory {
                     Some(h_prev) => {
-                        if h_prev.dims() != expected {
-                            return Err(OmniError::Invalid(format!(
-                                "OmniDynamicsCore: memory shape {:?} does not match expected {expected:?}",
-                                h_prev.dims()
-                            )));
-                        }
-                        if h_prev.device() != mid1.device() {
-                            return Err(OmniError::Invalid(format!(
-                                "OmniDynamicsCore: memory device {:?} does not match model device {:?}",
-                                h_prev.device(),
-                                mid1.device()
-                            )));
-                        }
+                        ensure_omni!(
+                            h_prev.dims() == expected,
+                            "OmniDynamicsCore: memory shape {:?} does not match expected {expected:?}",
+                            h_prev.dims()
+                        );
+                        ensure_omni!(
+                            h_prev.device() == mid1.device(),
+                            "OmniDynamicsCore: memory device {:?} does not match model device {:?}",
+                            h_prev.device(),
+                            mid1.device()
+                        );
                         h_prev.clone()
                     }
                     None => Tensor::zeros_with(expected, mid1.dtype(), mid1.device())?,
@@ -570,12 +559,11 @@ impl OmniDynamicsCore {
             Some(ps) => {
                 let d = mid1.dims();
                 let expected_ps = [if broadcast_prior_spatial { b / 2 } else { d[0] }, d[1], d[2], d[3]];
-                if ps.dims() != expected_ps {
-                    return Err(OmniError::Invalid(format!(
-                        "OmniDynamicsCore: prior_spatial shape {:?} does not match expected {expected_ps:?}",
-                        ps.dims(),
-                    )));
-                }
+                ensure_omni!(
+                    ps.dims() == expected_ps,
+                    "OmniDynamicsCore: prior_spatial shape {:?} does not match expected {expected_ps:?}",
+                    ps.dims()
+                );
                 add_broadcast_cfg(&mid1, &match_dtype(ps, mid1.dtype())?, broadcast_prior_spatial)?
             }
             None => mid1.clone(),
@@ -736,11 +724,10 @@ impl OmniDynamicsCore {
         return_bottleneck: bool,
     ) -> Result<CfgDynamicsOutput> {
         let b2 = x_2b.dims4()?.0;
-        if cond_batch == 0 || b2 != cond_batch.saturating_mul(2) {
-            return Err(OmniError::Invalid(format!(
-                "OmniDynamicsCore::forward_cfg_batched: x_2b batch {b2} != 2 * cond_batch ({cond_batch})"
-            )));
-        }
+        ensure_omni!(
+            cond_batch > 0 && b2 == cond_batch.saturating_mul(2),
+            "OmniDynamicsCore::forward_cfg_batched: x_2b batch {b2} != 2 * cond_batch ({cond_batch})"
+        );
         let enc = self.forward_encoder_mid(
             x_2b,
             context_2b,

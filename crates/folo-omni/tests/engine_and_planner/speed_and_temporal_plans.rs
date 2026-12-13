@@ -18,8 +18,9 @@ use folo_omni::{
 };
 
 use super::{
-    assert_close, assert_dets_close, boost_cls_bias, clone_eval_on, gpu, gpu_plan_lock, gpu_supports_f16,
-    make_test_image, make_tiny_model, max_and_mean_abs_diff, perturb_zero_inits, tensor_max_abs,
+    assert_close, assert_dets_close, boost_cls_bias, clone_eval_on, disc_acts, gpu, gpu_plan_lock,
+    gpu_supports_f16, make_test_image, make_tiny_model, max_and_mean_abs_diff, perturb_zero_inits,
+    sample_euler, td_pair, tensor_max_abs, tiny_disc_cfg,
 };
 
 #[test]
@@ -116,10 +117,9 @@ fn reflex_runner_class_cutoffs_and_quality_boundaries_gpu() {
 fn broadcast_root_parity_live_context_tamper_and_gpu_f32_f16() {
     const B: usize = 4;
     let base = make_tiny_model(WorldActionConfig::Discrete { num_actions: 4 }, 2, 8, false, 901);
-    let scfg = SampleConfig::new(OdeSolver::Euler, 2).with_deterministic_init(true);
+    let scfg = sample_euler(2, true);
     let frames = [make_test_image(32, 32, 3), make_test_image(32, 32, 7)];
-    let acts0 = [Action::Discrete(0), Action::Discrete(1), Action::Discrete(2), Action::Discrete(3)];
-    let acts1 = [Action::Discrete(3), Action::Discrete(2), Action::Discrete(0), Action::Discrete(1)];
+    let (acts0, acts1) = (disc_acts(&[0, 1, 2, 3]), disc_acts(&[3, 2, 0, 1]));
 
     // 1. CPU broadcast_root vs tiled reset_tensor across steps + restore.
     let mut eb = BatchedOmniRolloutEngine::new(base.clone_weights().unwrap(), scfg, B, 77).unwrap();
@@ -250,13 +250,7 @@ fn temporal_detect_plans_ant_toggle_solvers_weight_inval_and_overflow() {
     base.eval();
     let nms = NmsConfig { conf: 0.25, iou: 0.45, ..NmsConfig::default() };
     let frames: Vec<_> = (0..6).map(|i| make_test_image(32, 32, 20 + i as u8)).collect();
-    let acts = [
-        Action::Discrete(0),
-        Action::Discrete(2),
-        Action::Discrete(1),
-        Action::Discrete(3),
-        Action::Discrete(0),
-    ];
+    let acts = disc_acts(&[0, 2, 1, 3, 0]);
 
     // 1. CPU emit_anticipated=false matches emit_anticipated=true for stateful (fusion T/F) and stateless (None action).
     for (mem_ch, fusion) in [(8usize, true), (8, false), (0, true)] {
@@ -434,23 +428,9 @@ fn temporal_detect_plans_ant_toggle_solvers_weight_inval_and_overflow() {
             continue;
         }
         for (fusion, ant) in [(true, true), (false, true), (true, false)] {
-            let mut p = TemporalDetectEngine::new(
-                clone_eval_on(&base, dev, dt),
-                nms.clone(),
-                DEFAULT_IOU_FUSION_ALPHA,
-            )
-            .unwrap()
-            .with_predictive_fusion(fusion)
-            .with_emit_anticipated(ant);
-            let mut e = TemporalDetectEngine::new(
-                clone_eval_on(&base, dev, dt),
-                nms.clone(),
-                DEFAULT_IOU_FUSION_ALPHA,
-            )
-            .unwrap()
-            .with_predictive_fusion(fusion)
-            .with_emit_anticipated(ant);
-            e.set_plans_enabled(false);
+            let (p, e) = td_pair(&base, dev, dt, None, &nms);
+            let mut p = p.with_predictive_fusion(fusion).with_emit_anticipated(ant);
+            let mut e = e.with_predictive_fusion(fusion).with_emit_anticipated(ant);
             let _ = p.reset(&frames[0], 55).unwrap();
             let _ = e.reset(&frames[0], 55).unwrap();
             for (i, a) in acts.iter().enumerate() {
@@ -473,21 +453,7 @@ fn temporal_detect_plans_ant_toggle_solvers_weight_inval_and_overflow() {
     }
     for solver in [OdeSolver::Midpoint, OdeSolver::Heun] {
         let sc = SampleConfig::new(solver, 1).with_deterministic_init(true);
-        let mut p = TemporalDetectEngine::with_sample_config(
-            clone_eval_on(&base, dev, DType::F32),
-            sc,
-            nms.clone(),
-            DEFAULT_IOU_FUSION_ALPHA,
-        )
-        .unwrap();
-        let mut e = TemporalDetectEngine::with_sample_config(
-            clone_eval_on(&base, dev, DType::F32),
-            sc,
-            nms.clone(),
-            DEFAULT_IOU_FUSION_ALPHA,
-        )
-        .unwrap();
-        e.set_plans_enabled(false);
+        let (mut p, mut e) = td_pair(&base, dev, DType::F32, Some(sc), &nms);
         let _ = p.reset(&frames[0], 42).unwrap();
         let _ = e.reset(&frames[0], 42).unwrap();
         for (i, a) in [None, Some(Action::Discrete(1))].iter().enumerate() {
@@ -508,33 +474,14 @@ fn temporal_detect_plans_ant_toggle_solvers_weight_inval_and_overflow() {
 
     // 6. GPU dual-head candidate overflow (>1024 on 256x256) planned vs eager parity.
     let mut rng = Rng::seed(958);
-    let ov_m = FoloOmniModel::new(
-        OmniModelConfig::new(
-            OmniScale::TinyTest,
-            [256, 256],
-            3,
-            2,
-            WorldActionConfig::Discrete { num_actions: 4 },
-        )
-        .with_memory_channels(4),
-        &mut rng,
-    )
-    .unwrap();
+    let ov_m =
+        FoloOmniModel::new(tiny_disc_cfg([256, 256], 3, 2, 4).with_memory_channels(4), &mut rng).unwrap();
     perturb_zero_inits(&ov_m, &mut rng);
     boost_cls_bias(&ov_m, 2.5);
     ov_m.eval();
     let nms_ov = NmsConfig { conf: 1e-4, iou: 0.45, max_det: 2000, ..NmsConfig::default() };
     let ov_frames: Vec<_> = (1..=4).map(|i| make_test_image(256, 256, i)).collect();
-    let mut op = TemporalDetectEngine::new(
-        clone_eval_on(&ov_m, dev, DType::F32),
-        nms_ov.clone(),
-        DEFAULT_IOU_FUSION_ALPHA,
-    )
-    .unwrap();
-    let mut oe =
-        TemporalDetectEngine::new(clone_eval_on(&ov_m, dev, DType::F32), nms_ov, DEFAULT_IOU_FUSION_ALPHA)
-            .unwrap();
-    oe.set_plans_enabled(false);
+    let (mut op, mut oe) = td_pair(&ov_m, dev, DType::F32, None, &nms_ov);
     let _ = op.reset(&ov_frames[0], 9).unwrap();
     let _ = oe.reset(&ov_frames[0], 9).unwrap();
     for (i, f) in ov_frames.iter().enumerate().skip(1) {

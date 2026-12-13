@@ -8,7 +8,7 @@ use folo_core::{DType, Tensor, no_grad, with_autocast};
 use folo_data::world::FrameBox;
 
 use super::loss_helpers::{detach_f32, to_device_f32};
-use crate::error::{OmniError, Result};
+use crate::error::{OmniError, Result, check_prob_f32, ensure_omni};
 
 /// Deterministically corrupt a random subset of target frames `x1` (`[B, C, H, W]`).
 pub fn corrupt_target_frames(x1: &Tensor, prob: f32, rng: &mut Rng) -> Result<(Tensor, bool)> {
@@ -76,18 +76,13 @@ fn validate_corrupt_common(
     let (b, _, h, w) = x1.dims4().map_err(|_| {
         OmniError::Invalid(format!("corrupt_target_frames: expected 4-D [B, C, H, W], got {:?}", x1.dims()))
     })?;
-    if !small_entity_knockout_prob.is_finite() || !(0.0..=1.0).contains(&small_entity_knockout_prob) {
-        return Err(OmniError::Invalid(format!(
-            "{caller}: small_entity_knockout_prob must be finite and in [0.0, 1.0], got {small_entity_knockout_prob}"
-        )));
-    }
-    if let Some(bs) = boxes
-        && bs.len() != b
-    {
-        return Err(OmniError::Invalid(format!(
+    check_prob_f32(caller, "small_entity_knockout_prob", small_entity_knockout_prob)?;
+    if let Some(bs) = boxes {
+        ensure_omni!(
+            bs.len() == b,
             "corrupt_target_frames_with_boxes: boxes len ({}) != batch size ({b})",
             bs.len()
-        )));
+        );
     }
     Ok((b, h, w))
 }
@@ -100,11 +95,7 @@ pub(crate) fn corrupt_target_frames_with_boxes_in_space_mask_opts(
     pixel_space: bool,
     rng: &mut Rng,
 ) -> Result<(Tensor, Vec<bool>)> {
-    if !prob.is_finite() || !(0.0..=1.0).contains(&prob) {
-        return Err(OmniError::Invalid(format!(
-            "corrupt_target_frames: prob must be finite and in [0.0, 1.0], got {prob}"
-        )));
-    }
+    check_prob_f32("corrupt_target_frames", "prob", prob)?;
     let (b, h, w) = validate_corrupt_common(x1, boxes, small_entity_knockout_prob, "corrupt_target_frames")?;
     if prob == 0.0 || b == 0 || h == 0 || w == 0 {
         return Ok((x1.clone(), vec![false; b]));
@@ -122,12 +113,11 @@ pub(super) fn corrupt_frames_selected_in_space_mask_opts(
 ) -> Result<(Tensor, Vec<bool>)> {
     let (b, h, w) =
         validate_corrupt_common(x1, boxes, small_entity_knockout_prob, "corrupt_frames_selected_in_space")?;
-    if selected.len() != b {
-        return Err(OmniError::Invalid(format!(
-            "corrupt_frames_selected_in_space: selected len ({}) != batch size ({b})",
-            selected.len()
-        )));
-    }
+    ensure_omni!(
+        selected.len() == b,
+        "corrupt_frames_selected_in_space: selected len ({}) != batch size ({b})",
+        selected.len()
+    );
     if b == 0 || h == 0 || w == 0 || !selected.iter().any(|&s| s) {
         return Ok((x1.clone(), vec![false; b]));
     }

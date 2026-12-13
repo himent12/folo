@@ -12,29 +12,71 @@ mod regressions;
 mod sota_trainer_and_convergence;
 
 pub use common::{
-    assert_close, gpu, make_arena_world_ds, make_test_image, map_err, perturb_zero_inits,
-    tiny_arena_model_cfg,
+    assert_close, cont_space, disc_space, gpu, make_arena_world_ds, make_test_image, map_err,
+    perturb_zero_inits, small_ac_cfg, small_sota_ac_cfg, tiny_arena_model_cfg, tiny_disc_cfg,
+    with_named_params,
 };
 
+use folo_api::OmniPlanObjective;
 use folo_core::rng::Rng;
 use folo_core::{Tensor, no_grad};
-use folo_data::world::DoneFlag;
+use folo_data::world::{DoneFlag, LoadedWorldDataset, WorldSynthConfig, open_world, write_world_synth};
 use folo_nn::Module;
-use folo_world::{OdeSolver, SampleConfig, WorldActionConfig, symlog_f32};
+use folo_test_support::TestDir;
+use folo_world::{SampleConfig, WorldActionConfig, symlog_f32};
 
-use folo_omni::{FoloOmniModel, OmniPerceptionContext, OmniRlEpisode};
+use folo_omni::{
+    FoloOmniModel, OmniActorCritic, OmniActorCriticConfig, OmniPerceptionContext, OmniRlEpisode,
+};
 
 pub fn make_tiny_model(action: WorldActionConfig, ctx_len: usize, mem_ch: usize, seed: u64) -> FoloOmniModel {
     common::make_tiny_model(action, ctx_len, mem_ch, false, seed)
 }
 
 pub fn sample_1_det() -> SampleConfig {
-    SampleConfig {
-        solver: OdeSolver::Euler,
-        num_steps: 1,
-        cfg_scale: 1.0,
-        deterministic_init: true,
-        ..SampleConfig::default()
+    common::sample_euler(1, true)
+}
+
+pub fn neural_obj() -> Vec<OmniPlanObjective> {
+    vec![OmniPlanObjective::NeuralReward { weight: 1.0 }]
+}
+
+pub fn new_ac(cfg: OmniActorCriticConfig, seed: u64) -> OmniActorCritic {
+    OmniActorCritic::new(cfg, &mut Rng::seed(seed)).unwrap()
+}
+
+pub fn make_drive_ds(dir: &TestDir, seed: u64) -> LoadedWorldDataset {
+    write_world_synth(
+        &WorldSynthConfig {
+            environment: "drive".into(),
+            episodes: 2,
+            val_fraction: 0.0,
+            resolution: [32, 32],
+            max_steps: 6,
+            seed,
+            include_boxes: false,
+            ..Default::default()
+        },
+        dir.path(),
+    )
+    .unwrap();
+    open_world(dir.path()).unwrap()
+}
+
+pub fn set_critic_bias_ends(m: &dyn Module, bins: usize, val: f32, split_first_lo: bool) {
+    let _ng = no_grad();
+    for nt in m.named_tensors() {
+        if nt.name.ends_with(".out.bias") {
+            let mut b = vec![0.0f32; nt.tensor.numel()];
+            for ch in b.chunks_mut(bins) {
+                if split_first_lo && nt.name.starts_with('1') {
+                    ch[0] = val;
+                } else {
+                    *ch.last_mut().unwrap() = val;
+                }
+            }
+            nt.tensor.copy_from(&Tensor::from_vec(b, nt.tensor.dims()).unwrap()).unwrap();
+        }
     }
 }
 

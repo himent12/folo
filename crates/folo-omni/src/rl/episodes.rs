@@ -9,7 +9,7 @@ use folo_vision::nms::NmsConfig;
 use folo_world::{SpatialCodec, WorldActionConfig, compute_lambda_returns};
 
 use crate::engine::OmniModel;
-use crate::error::{OmniError, Result};
+use crate::error::{OmniError, Result, bail_omni, ensure_omni};
 use crate::model::FoloOmniModel;
 use crate::planner::ObjectAwareBranchScorer;
 
@@ -60,79 +60,60 @@ pub struct OmniRlEpisode {
 impl OmniRlEpisode {
     /// Validate shapes, action alignment, and finiteness against `action_cfg`.
     pub fn validate(&self, action_cfg: &WorldActionConfig) -> Result<()> {
-        if self.num_frames < 2 {
-            return Err(OmniError::Invalid(format!(
-                "OmniRlEpisode: num_frames must be >= 2, got {}",
-                self.num_frames
-            )));
-        }
+        ensure_omni!(self.num_frames >= 2, "OmniRlEpisode: num_frames must be >= 2, got {}", self.num_frames);
         let [c, h, w] = self.frame_shape;
-        if c == 0 || h == 0 || w == 0 {
-            return Err(OmniError::Invalid(format!(
-                "OmniRlEpisode: frame_shape {:?} must be non-zero",
-                self.frame_shape
-            )));
-        }
+        ensure_omni!(
+            c > 0 && h > 0 && w > 0,
+            "OmniRlEpisode: frame_shape {:?} must be non-zero",
+            self.frame_shape
+        );
         let expected_elems = self
             .num_frames
             .checked_mul(c)
             .and_then(|v| v.checked_mul(h))
             .and_then(|v| v.checked_mul(w))
             .ok_or_else(|| OmniError::Invalid("OmniRlEpisode: frame buffer size overflow".into()))?;
-        if self.frames.len() != expected_elems {
-            return Err(OmniError::Invalid(format!(
-                "OmniRlEpisode: frames len {} != expected {expected_elems}",
-                self.frames.len()
-            )));
-        }
+        ensure_omni!(
+            self.frames.len() == expected_elems,
+            "OmniRlEpisode: frames len {} != expected {expected_elems}",
+            self.frames.len()
+        );
         let t_len = self.num_frames - 1;
-        if self.dones.len() != t_len {
-            return Err(OmniError::Invalid(format!(
-                "OmniRlEpisode: dones len ({}) != num_frames - 1 ({t_len})",
-                self.dones.len()
-            )));
-        }
+        ensure_omni!(
+            self.dones.len() == t_len,
+            "OmniRlEpisode: dones len ({}) != num_frames - 1 ({t_len})",
+            self.dones.len()
+        );
         match action_cfg {
             WorldActionConfig::Discrete { num_actions } => {
-                if self.actions_discrete.len() != t_len {
-                    return Err(OmniError::Invalid(format!(
-                        "OmniRlEpisode: actions_discrete len ({}) != {t_len}",
-                        self.actions_discrete.len()
-                    )));
-                }
+                ensure_omni!(
+                    self.actions_discrete.len() == t_len,
+                    "OmniRlEpisode: actions_discrete len ({}) != {t_len}",
+                    self.actions_discrete.len()
+                );
                 if let Some((i, &a)) =
                     self.actions_discrete.iter().enumerate().find(|&(_, &a)| (a as usize) >= *num_actions)
                 {
-                    return Err(OmniError::Invalid(format!(
-                        "OmniRlEpisode: actions_discrete[{i}] = {a} >= num_actions ({num_actions})"
-                    )));
+                    bail_omni!("OmniRlEpisode: actions_discrete[{i}] = {a} >= num_actions ({num_actions})");
                 }
             }
             WorldActionConfig::Continuous { dim } => {
-                if self.actions_continuous.len() != t_len * dim {
-                    return Err(OmniError::Invalid(format!(
-                        "OmniRlEpisode: actions_continuous len ({}) != {t_len} * {dim}",
-                        self.actions_continuous.len()
-                    )));
-                }
+                ensure_omni!(
+                    self.actions_continuous.len() == t_len * dim,
+                    "OmniRlEpisode: actions_continuous len ({}) != {t_len} * {dim}",
+                    self.actions_continuous.len()
+                );
                 if let Some((i, &v)) =
                     self.actions_continuous.iter().enumerate().find(|&(_, &v)| !v.is_finite())
                 {
-                    return Err(OmniError::Invalid(format!(
-                        "OmniRlEpisode: actions_continuous[{i}] is non-finite ({v})"
-                    )));
+                    bail_omni!("OmniRlEpisode: actions_continuous[{i}] is non-finite ({v})");
                 }
             }
         }
         if let Some(ref rews) = self.rewards {
-            if rews.len() != t_len {
-                return Err(OmniError::Invalid(format!(
-                    "OmniRlEpisode: rewards len ({}) != {t_len}",
-                    rews.len()
-                )));
-            }
+            ensure_omni!(rews.len() == t_len, "OmniRlEpisode: rewards len ({}) != {t_len}", rews.len());
             if let Some((i, &r)) = rews.iter().enumerate().find(|&(_, &r)| !r.is_finite()) {
-                return Err(OmniError::Invalid(format!("OmniRlEpisode: rewards[{i}] is non-finite ({r})")));
+                bail_omni!("OmniRlEpisode: rewards[{i}] is non-finite ({r})");
             }
         }
         Ok(())
@@ -143,12 +124,12 @@ impl OmniRlEpisode {
             for t in 0..self.num_frames.saturating_sub(1) {
                 for d in 0..*dim {
                     let v = self.actions_continuous[t * dim + d];
-                    if !v.is_finite() || v < low[d] || v > high[d] {
-                        return Err(OmniError::Invalid(format!(
-                            "OmniRlEpisode: transition {t} continuous action dim {d} value {v} is out of bounds [{}, {}]",
-                            low[d], high[d]
-                        )));
-                    }
+                    ensure_omni!(
+                        v.is_finite() && v >= low[d] && v <= high[d],
+                        "OmniRlEpisode: transition {t} continuous action dim {d} value {v} is out of bounds [{}, {}]",
+                        low[d],
+                        high[d]
+                    );
                 }
             }
         }
@@ -213,12 +194,12 @@ impl CachedRlEpisode {
         dim: usize,
         caller: &str,
     ) -> Result<()> {
-        if self.feature_mode != mode || self.feature_dim != dim {
-            return Err(OmniError::Invalid(format!(
-                "{caller}: episode {ep_idx} cached features ({:?}, dim={}) != expected ({mode:?}, dim={dim})",
-                self.feature_mode, self.feature_dim
-            )));
-        }
+        ensure_omni!(
+            self.feature_mode == mode && self.feature_dim == dim,
+            "{caller}: episode {ep_idx} cached features ({:?}, dim={}) != expected ({mode:?}, dim={dim})",
+            self.feature_mode,
+            self.feature_dim
+        );
         Ok(())
     }
 
@@ -240,9 +221,7 @@ pub(crate) fn encode_world_dataset_episodes<M: OmniModel>(
     model: &M,
     device: Device,
 ) -> Result<Vec<OmniRlEpisode>> {
-    if ds.is_empty() {
-        return Err(OmniError::Invalid("OmniRlTrainer: dataset has zero episodes".into()));
-    }
+    ensure_omni!(!ds.is_empty(), "OmniRlTrainer: dataset has zero episodes");
     let mcfg = model.omni_model().config();
     let codec = model.codec();
     let image_size = [mcfg.image_size[0] as u32, mcfg.image_size[1] as u32];
@@ -254,12 +233,7 @@ pub(crate) fn encode_world_dataset_episodes<M: OmniModel>(
     (0..ds.len())
         .map(|ep| {
             let n = ds.episode_len(ep);
-            if n < 2 {
-                return Err(OmniError::Invalid(format!(
-                    "OmniRlTrainer: episode `{}` has length {n} (< 2)",
-                    ds.episode_id(ep)
-                )));
-            }
+            ensure_omni!(n >= 2, "OmniRlTrainer: episode `{}` has length {n} (< 2)", ds.episode_id(ep));
             let orig_size = ds.episode_resolution(ep);
             let trans = ds.get_transitions(ep)?;
             let dones = trans.dones.unwrap_or_else(|| vec![DoneFlag::Running; n - 1]);
@@ -700,15 +674,12 @@ pub(crate) fn pack_collected_actions(
                 .enumerate()
                 .map(|(i, a)| {
                     let Action::Discrete(idx) = *a else {
-                        return Err(OmniError::Invalid(format!(
-                            "collect_env_episodes: action[{i}] is continuous for discrete model"
-                        )));
+                        bail_omni!("collect_env_episodes: action[{i}] is continuous for discrete model");
                     };
-                    if (idx as usize) >= *num_actions {
-                        return Err(OmniError::Invalid(format!(
-                            "collect_env_episodes: action[{i}] = {idx} >= num_actions ({num_actions})"
-                        )));
-                    }
+                    ensure_omni!(
+                        (idx as usize) < *num_actions,
+                        "collect_env_episodes: action[{i}] = {idx} >= num_actions ({num_actions})"
+                    );
                     Ok(idx)
                 })
                 .collect::<Result<_>>()?;
@@ -718,16 +689,13 @@ pub(crate) fn pack_collected_actions(
             let mut out = Vec::with_capacity(actions.len() * dim);
             for (i, a) in actions.iter().enumerate() {
                 let Action::Continuous(vals) = a else {
-                    return Err(OmniError::Invalid(format!(
-                        "collect_env_episodes: action[{i}] is discrete for continuous model"
-                    )));
+                    bail_omni!("collect_env_episodes: action[{i}] is discrete for continuous model");
                 };
-                if vals.len() != *dim {
-                    return Err(OmniError::Invalid(format!(
-                        "collect_env_episodes: action[{i}] dim {} != {dim}",
-                        vals.len()
-                    )));
-                }
+                ensure_omni!(
+                    vals.len() == *dim,
+                    "collect_env_episodes: action[{i}] dim {} != {dim}",
+                    vals.len()
+                );
                 out.extend_from_slice(vals);
             }
             Ok((Vec::new(), out))

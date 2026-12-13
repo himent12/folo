@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use super::config::OmniTrainConfig;
 use super::trainer::validate_dataset_classes;
 use crate::config::OmniModelConfig;
-use crate::error::{OmniError, Result};
+use crate::error::{Result, bail_omni, ensure_omni};
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub(crate) struct AuxVisionResumeState {
@@ -47,22 +47,20 @@ impl AuxVisionState {
         tcfg: &OmniTrainConfig,
         world_box_classes: Option<&[String]>,
     ) -> Result<Self> {
-        if tcfg.mode == OmniTrainMode::VisionOnly {
-            return Err(OmniError::Invalid(
-                "OmniTrainer::with_aux_vision_dataset is only supported in Joint or WorldSelfSupervised mode (use OmniTrainer::new_vision for VisionOnly)"
-                    .into(),
-            ));
-        }
+        ensure_omni!(
+            tcfg.mode != OmniTrainMode::VisionOnly,
+            "OmniTrainer::with_aux_vision_dataset is only supported in Joint or WorldSelfSupervised mode (use OmniTrainer::new_vision for VisionOnly)"
+        );
         let size = [mcfg.image_size[0] as u32, mcfg.image_size[1] as u32];
         validate_dataset_classes("auxiliary vision dataset", ds.class_names(), mcfg)?;
         if tcfg.mode == OmniTrainMode::Joint
             && let Some(world_classes) = world_box_classes
-            && ds.class_names() != world_classes
         {
-            return Err(OmniError::Invalid(format!(
+            ensure_omni!(
+                ds.class_names() == world_classes,
                 "auxiliary vision dataset class order {:?} does not match Joint training world dataset classes {world_classes:?}",
                 ds.class_names()
-            )));
+            );
         }
         let loader = DataLoader::new_rect(
             ds,
@@ -81,11 +79,10 @@ impl AuxVisionState {
             },
             size,
         )?;
-        if loader.batches_per_epoch() == 0 {
-            return Err(OmniError::Invalid(
-                "OmniTrainer::with_aux_vision_dataset: auxiliary dataset produced zero batches".into(),
-            ));
-        }
+        ensure_omni!(
+            loader.batches_per_epoch() > 0,
+            "OmniTrainer::with_aux_vision_dataset: auxiliary dataset produced zero batches"
+        );
         Ok(Self {
             loader,
             augment,
@@ -127,7 +124,7 @@ impl AuxVisionState {
             self.iter_epoch = self.iter_epoch.wrapping_add(1);
             self.iter_batches_drawn = 0;
         }
-        Err(OmniError::Invalid("OmniTrainer auxiliary vision loader yielded zero non-empty batches".into()))
+        bail_omni!("OmniTrainer auxiliary vision loader yielded zero non-empty batches");
     }
 
     pub(super) fn put_back_pending(&mut self, pending: PendingAuxBatch) {
@@ -157,12 +154,12 @@ impl AuxVisionState {
     }
 
     pub(super) fn restore(&mut self, state: AuxVisionResumeState) -> Result<()> {
-        if self.augment != state.augment {
-            return Err(OmniError::Invalid(format!(
-                "cannot resume auxiliary vision dataset: augment config {:?} does not match checkpoint augment config {:?}",
-                self.augment, state.augment
-            )));
-        }
+        ensure_omni!(
+            self.augment == state.augment,
+            "cannot resume auxiliary vision dataset: augment config {:?} does not match checkpoint augment config {:?}",
+            self.augment,
+            state.augment
+        );
         self.committed_epoch_cursor = state.epoch_cursor;
         self.committed_batches_drawn = state.batches_drawn_in_epoch;
         self.iter_epoch = state.epoch_cursor;
@@ -182,12 +179,12 @@ impl AuxVisionState {
                     }
                 }
             }
-            if skipped < state.batches_drawn_in_epoch {
-                return Err(OmniError::Invalid(format!(
-                    "cannot resume auxiliary vision dataset: checkpoint expects {} batches drawn in aux epoch {}, but dataset yielded only {skipped}",
-                    state.batches_drawn_in_epoch, state.epoch_cursor
-                )));
-            }
+            ensure_omni!(
+                skipped >= state.batches_drawn_in_epoch,
+                "cannot resume auxiliary vision dataset: checkpoint expects {} batches drawn in aux epoch {}, but dataset yielded only {skipped}",
+                state.batches_drawn_in_epoch,
+                state.epoch_cursor
+            );
             self.iter_batches_drawn = skipped;
             self.iter = Some(iter);
         }
@@ -203,10 +200,10 @@ mod tests {
     use folo_data::synthetic::{SyntheticConfig, write_yolo};
     use folo_data::{ImageFormat, Split, open};
     use folo_test_support::TestDir;
-    use folo_world::WorldActionConfig;
 
     use super::{AuxVisionResumeState, AuxVisionState};
-    use crate::config::{OmniModelConfig, OmniScale};
+    use crate::config::OmniModelConfig;
+    use crate::test_util::tiny_disc_cfg;
     use crate::train::config::OmniTrainConfig;
 
     fn make_aux_state(
@@ -223,14 +220,7 @@ mod tests {
         .unwrap();
         let loaded = open(dir.path()).unwrap();
         let ds: Arc<dyn folo_data::Dataset> = Arc::new(loaded.split(Split::Train).clone());
-        let mcfg = OmniModelConfig::new(
-            OmniScale::TinyTest,
-            [32, 32],
-            loaded.classes.len(),
-            2,
-            WorldActionConfig::Discrete { num_actions: 4 },
-        )
-        .with_class_names(loaded.classes.clone());
+        let mcfg = tiny_disc_cfg(loaded.classes.len()).with_class_names(loaded.classes.clone());
         let tcfg = OmniTrainConfig {
             mode: OmniTrainMode::WorldSelfSupervised,
             epochs: 2,

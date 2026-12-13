@@ -13,7 +13,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::{MAX_ACTION_SIZE, OmniModelConfig};
 use crate::error::{
-    OmniError, Result, check_ge1, check_mul_usize, check_range_usize, check_unit_open_hi_f32,
+    Result, builder_setters, check_ge1, check_mul_usize, check_range_usize, check_unit_open_hi_f32,
+    ensure_omni,
 };
 
 /// Maximum hidden MLP depth allowed in [`OmniActorCriticConfig`].
@@ -238,76 +239,34 @@ impl OmniActorCriticConfig {
         }
     }
 
-    /// Override the feature width directly (e.g. for standalone synthetic feature tests).
-    pub fn with_feature_dim(mut self, feature_dim: usize) -> Self {
-        self.feature_dim = feature_dim;
-        self
-    }
-
-    /// Override the [`OmniRlFeatureMode`] (`LegacyPool` or `GeoSpatial`).
-    ///
-    /// Note: when matching a [`crate::FoloOmniModel`], prefer [`Self::for_model_geospatial`] or
-    /// [`Self::for_model_mode`] (or pair this with
-    /// `.with_feature_dim(Self::feature_dim_for_model_mode(model_cfg, mode))`) so `feature_dim`
-    /// matches `mode`.
-    pub fn with_feature_mode(mut self, mode: OmniRlFeatureMode) -> Self {
-        self.feature_mode = mode;
-        self
-    }
-
-    /// Override the MLP hidden dimension.
-    pub fn with_hidden_dim(mut self, hidden_dim: usize) -> Self {
-        self.hidden_dim = hidden_dim;
-        self
-    }
-
-    /// Override the number of hidden LayerNorm + SiLU MLP layers (`1..=8`).
-    pub fn with_num_layers(mut self, num_layers: usize) -> Self {
-        self.num_layers = num_layers;
-        self
-    }
-
-    /// Override the distributional critic ensemble size (`1..=16`).
-    pub fn with_num_critics(mut self, num_critics: usize) -> Self {
-        self.num_critics = num_critics;
-        self
-    }
-
-    /// Override the ensemble critic aggregation rule (`Min` or `Mean`).
-    pub fn with_critic_agg(mut self, critic_agg: OmniCriticAgg) -> Self {
-        self.critic_agg = critic_agg;
-        self
-    }
-
-    /// Override the [`SymlogTwoHot`] distributional codec.
-    pub fn with_twohot(mut self, twohot: SymlogTwoHot) -> Self {
-        self.twohot = twohot;
-        self
-    }
-
-    /// Override the discrete DreamerV3 uniform exploration floor in `[0.0, 1.0)`.
-    pub fn with_unimix(mut self, unimix: f32) -> Self {
-        self.unimix = unimix;
-        self
+    builder_setters! {
+        /// Override the feature width directly (e.g. for standalone synthetic feature tests).
+        with_feature_dim(feature_dim: usize);
+        /// Override the [`OmniRlFeatureMode`] (`LegacyPool` or `GeoSpatial`).
+        with_feature_mode(feature_mode: OmniRlFeatureMode);
+        /// Override the MLP hidden dimension.
+        with_hidden_dim(hidden_dim: usize);
+        /// Override the number of hidden LayerNorm + SiLU MLP layers (`1..=8`).
+        with_num_layers(num_layers: usize);
+        /// Override the distributional critic ensemble size (`1..=16`).
+        with_num_critics(num_critics: usize);
+        /// Override the ensemble critic aggregation rule (`Min` or `Mean`).
+        with_critic_agg(critic_agg: OmniCriticAgg);
+        /// Override the [`SymlogTwoHot`] distributional codec.
+        with_twohot(twohot: SymlogTwoHot);
+        /// Override the discrete DreamerV3 uniform exploration floor in `[0.0, 1.0)`.
+        with_unimix(unimix: f32);
+        /// Override TD-MPC2 SimNorm simplex group count (`0` disables SimNorm; when `> 0`, must divide
+        /// `hidden_dim` with simplex width `hidden_dim / simnorm_groups >= 2`).
+        with_simnorm_groups(simnorm_groups: usize);
+        /// Enable or disable the discrete action-value distributional `Q(s, a)` critic ensemble.
+        with_q_critic(use_q_critic: bool);
     }
 
     /// Override the continuous policy `[log_std_min, log_std_max]` clamp bounds.
     pub fn with_log_std_bounds(mut self, min: f32, max: f32) -> Self {
         self.log_std_min = min;
         self.log_std_max = max;
-        self
-    }
-
-    /// Override TD-MPC2 SimNorm simplex group count (`0` disables SimNorm; when `> 0`, must divide
-    /// `hidden_dim` with simplex width `hidden_dim / simnorm_groups >= 2`).
-    pub fn with_simnorm_groups(mut self, simnorm_groups: usize) -> Self {
-        self.simnorm_groups = simnorm_groups;
-        self
-    }
-
-    /// Enable or disable the discrete action-value distributional `Q(s, a)` critic ensemble.
-    pub fn with_q_critic(mut self, use_q_critic: bool) -> Self {
-        self.use_q_critic = use_q_critic;
         self
     }
 
@@ -341,39 +300,35 @@ impl OmniActorCriticConfig {
         check_range_usize(C, "num_layers", self.num_layers, 1, MAX_RL_LAYERS)?;
         check_range_usize(C, "num_critics", self.num_critics, 1, MAX_RL_CRITICS)?;
         self.action.validate()?;
-        if self.action.size() > MAX_ACTION_SIZE {
-            return Err(OmniError::Invalid(format!(
-                "{C}: action size ({}) exceeds MAX_ACTION_SIZE ({MAX_ACTION_SIZE})",
-                self.action.size()
-            )));
-        }
+        ensure_omni!(
+            self.action.size() <= MAX_ACTION_SIZE,
+            "{C}: action size ({}) exceeds MAX_ACTION_SIZE ({MAX_ACTION_SIZE})",
+            self.action.size()
+        );
         self.twohot.validate()?;
         check_unit_open_hi_f32(C, "unimix", self.unimix)?;
-        if !self.log_std_min.is_finite()
-            || !self.log_std_max.is_finite()
-            || self.log_std_min < -20.0
-            || self.log_std_max > 10.0
-            || self.log_std_min >= self.log_std_max
-        {
-            return Err(OmniError::Invalid(format!(
-                "{C}: log_std bounds [{}, {}] must be finite, within [-20, 10], with min < max",
-                self.log_std_min, self.log_std_max
-            )));
-        }
-        if self.simnorm_groups > 0
-            && (!self.hidden_dim.is_multiple_of(self.simnorm_groups)
-                || self.hidden_dim / self.simnorm_groups < 2)
-        {
-            return Err(OmniError::Invalid(format!(
-                "{C}: hidden_dim ({}) must be divisible by simnorm_groups ({}) with simplex width >= 2",
-                self.hidden_dim, self.simnorm_groups
-            )));
-        }
-        if self.use_q_critic && !matches!(self.action, WorldActionConfig::Discrete { .. }) {
-            return Err(OmniError::Invalid(format!(
-                "{C}: use_q_critic = true requires WorldActionConfig::Discrete"
-            )));
-        }
+        ensure_omni!(
+            self.log_std_min.is_finite()
+                && self.log_std_max.is_finite()
+                && self.log_std_min >= -20.0
+                && self.log_std_max <= 10.0
+                && self.log_std_min < self.log_std_max,
+            "{C}: log_std bounds [{}, {}] must be finite, within [-20, 10], with min < max",
+            self.log_std_min,
+            self.log_std_max
+        );
+        ensure_omni!(
+            self.simnorm_groups == 0
+                || (self.hidden_dim.is_multiple_of(self.simnorm_groups)
+                    && self.hidden_dim / self.simnorm_groups >= 2),
+            "{C}: hidden_dim ({}) must be divisible by simnorm_groups ({}) with simplex width >= 2",
+            self.hidden_dim,
+            self.simnorm_groups
+        );
+        ensure_omni!(
+            !self.use_q_critic || matches!(self.action, WorldActionConfig::Discrete { .. }),
+            "{C}: use_q_critic = true requires WorldActionConfig::Discrete"
+        );
 
         // Checked dimension products so corrupt headers cannot overflow allocation sizes.
         check_mul_usize(C, "input linear weight", self.hidden_dim, self.feature_dim)?;

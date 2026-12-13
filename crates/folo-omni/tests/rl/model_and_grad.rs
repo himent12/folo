@@ -16,17 +16,16 @@ use folo_omni::rl::{
 };
 use folo_omni::{
     BatchedOmniRolloutEngine, FoloOmniModel, FuturePyramid, OMNI_RL_FAMILY, OMNI_RL_TASK, OmniActorCritic,
-    OmniActorCriticConfig, OmniActorCriticMeta, OmniCriticAgg, OmniModelConfig, OmniRolloutEngine, OmniScale,
-    ReturnNormalizer, compute_imagination_lambda_returns, compute_survival_weights,
-    extract_rl_features_from_batched_state, extract_rl_features_from_ctx, extract_rl_features_from_future,
-    extract_rl_features_from_state, inspect_omni_actor_critic_meta, load_omni_actor_critic,
-    load_omni_actor_critic_from_bytes, omni_rl_task_kind, save_omni_actor_critic,
-    write_omni_actor_critic_to_bytes,
+    OmniActorCriticConfig, OmniActorCriticMeta, OmniCriticAgg, OmniRolloutEngine, ReturnNormalizer,
+    compute_imagination_lambda_returns, compute_survival_weights, extract_rl_features_from_batched_state,
+    extract_rl_features_from_ctx, extract_rl_features_from_future, extract_rl_features_from_state,
+    inspect_omni_actor_critic_meta, load_omni_actor_critic, load_omni_actor_critic_from_bytes,
+    omni_rl_task_kind, save_omni_actor_critic, write_omni_actor_critic_to_bytes,
 };
 
 use super::{
-    assert_close, check_param_grads, gpu, make_test_image, make_tiny_model, map_err,
-    perturb_critic_out_weights, sample_1_det, synthetic_ctx,
+    assert_close, check_param_grads, disc_space, gpu, make_test_image, make_tiny_model, map_err,
+    perturb_critic_out_weights, sample_1_det, small_sota_ac_cfg, synthetic_ctx, tiny_disc_cfg,
 };
 
 #[test]
@@ -135,14 +134,7 @@ fn feature_extraction_geospatial_moments_zero_init_and_twohot_parity() {
     );
 
     for (size, nc_c, mem_ch) in [([32, 32], 1usize, 0usize), ([32, 32], 15, 8), ([64, 64], 4, 4)] {
-        let mcfg = OmniModelConfig::new(
-            OmniScale::TinyTest,
-            size,
-            nc_c,
-            2,
-            WorldActionConfig::Discrete { num_actions: 4 },
-        )
-        .with_memory_channels(mem_ch);
+        let mcfg = tiny_disc_cfg(size, nc_c, 2, 4).with_memory_channels(mem_ch);
         let m = FoloOmniModel::new(mcfg.clone(), &mut Rng::seed(17 + nc_c as u64)).unwrap();
         m.eval();
         let ctx_in = Tensor::randn([2, 6, size[1], size[0]], 0.0, 0.5, &mut Rng::seed(21));
@@ -461,11 +453,7 @@ fn gpu_vs_cpu_parity_legacy_and_geospatial_q_critic() {
     let frames = vec![make_test_image(32, 32, 2), make_test_image(32, 32, 5)];
 
     for (act_cfg, space, sota) in [
-        (
-            WorldActionConfig::Discrete { num_actions: 4 },
-            ActionSpace::Discrete { names: vec!["a0".into(), "a1".into(), "a2".into(), "a3".into()] },
-            false,
-        ),
+        (WorldActionConfig::Discrete { num_actions: 4 }, disc_space(4), false),
         (
             WorldActionConfig::Continuous { dim: 2 },
             ActionSpace::Continuous {
@@ -476,22 +464,14 @@ fn gpu_vs_cpu_parity_legacy_and_geospatial_q_critic() {
             },
             false,
         ),
-        (
-            WorldActionConfig::Discrete { num_actions: 4 },
-            ActionSpace::Discrete { names: vec!["a0".into(), "a1".into(), "a2".into(), "a3".into()] },
-            true,
-        ),
+        (WorldActionConfig::Discrete { num_actions: 4 }, disc_space(4), true),
     ] {
         let m_cpu = make_tiny_model(act_cfg, 2, 8, 55);
         let mut m_gpu = m_cpu.clone_weights().unwrap();
         m_gpu.to_device(dev).unwrap();
         m_gpu.eval();
         let ac_cfg = if sota {
-            OmniActorCriticConfig::sota_for_model(m_cpu.config())
-                .with_hidden_dim(32)
-                .with_num_layers(2)
-                .with_num_critics(2)
-                .with_twohot(SymlogTwoHot::new(31, 10.0).unwrap())
+            small_sota_ac_cfg(m_cpu.config(), 32, 2, 2, 31)
         } else {
             OmniActorCriticConfig::for_model(m_cpu.config())
                 .with_hidden_dim(32)
@@ -746,46 +726,23 @@ fn returns_normalizer_and_folo_v1_v2_roundtrip_io() {
             && !v1.use_q_critic
             && v1.validate().is_ok()
     );
-    let sp3 = ActionSpace::Discrete { names: vec!["a0".into(), "a1".into(), "a2".into()] };
-    assert!(
-        OmniActorCriticMeta {
-            family: OMNI_RL_FAMILY.into(),
-            spec: 2,
-            config: v1.clone(),
-            action_space: sp3.clone(),
-            return_normalizer: ReturnNormalizer::default()
-        }
-        .validate()
-        .is_ok()
-    );
+    let sp3 = disc_space(3);
+    let mk_meta = |spec: u32, config: OmniActorCriticConfig| OmniActorCriticMeta {
+        family: OMNI_RL_FAMILY.into(),
+        spec,
+        config,
+        action_space: sp3.clone(),
+        return_normalizer: ReturnNormalizer::default(),
+    };
+    assert!(mk_meta(2, v1.clone()).validate().is_ok());
     for v2_cfg in [
         v1.clone().with_feature_mode(OmniRlFeatureMode::GeoSpatial),
         v1.clone().with_simnorm_groups(4),
         v1.clone().with_q_critic(true),
     ] {
-        assert!(
-            OmniActorCriticMeta {
-                family: OMNI_RL_FAMILY.into(),
-                spec: 1,
-                config: v2_cfg,
-                action_space: sp3.clone(),
-                return_normalizer: ReturnNormalizer::default()
-            }
-            .validate()
-            .is_err()
-        );
+        assert!(mk_meta(1, v2_cfg).validate().is_err());
     }
-    assert!(
-        OmniActorCriticMeta {
-            family: OMNI_RL_FAMILY.into(),
-            spec: 3,
-            config: v1,
-            action_space: sp3,
-            return_normalizer: ReturnNormalizer::default()
-        }
-        .validate()
-        .is_err()
-    );
+    assert!(mk_meta(3, v1).validate().is_err());
 
     let om = make_tiny_model(WorldActionConfig::Discrete { num_actions: 4 }, 1, 0, 5);
     let ometa =

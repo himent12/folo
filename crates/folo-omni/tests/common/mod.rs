@@ -6,12 +6,17 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use folo_core::rng::Rng;
 use folo_core::{DType, Device, Grads, Tensor, no_grad};
 use folo_data::Image;
-use folo_data::world::{WorldDataset, WorldSynthConfig, env_entity_classes, open_world, write_world_synth};
+use folo_data::world::{
+    ActionSpace, WorldDataset, WorldSynthConfig, env_entity_classes, open_world, write_world_synth,
+};
 use folo_nn::{Module, NamedTensor};
 use folo_test_support::TestDir;
-use folo_world::{WorldActionConfig, WorldVae, WorldVaeConfig};
+use folo_world::{OdeSolver, SampleConfig, SymlogTwoHot, WorldActionConfig, WorldVae, WorldVaeConfig};
 
-use folo_omni::{FoloOmniModel, FuturePyramid, LatentOmniModel, OmniError, OmniModelConfig, OmniScale};
+use folo_omni::{
+    FoloOmniModel, FuturePyramid, LatentOmniModel, OmniActorCriticConfig, OmniError, OmniModelConfig,
+    OmniScale,
+};
 
 /// Serialize GPU tests that assert exact `ForwardPlans` replay counts against the process-global
 /// `GpuContext` plan store (`MAX_PLANS = 8`, single active recorder).
@@ -167,13 +172,75 @@ pub fn make_future_pyramid(b: usize, h_px: usize, w_px: usize, std: f32, rng: &m
 }
 
 pub fn tiny_cfg(w: usize, h: usize, nc: usize, ctx_len: usize) -> OmniModelConfig {
-    OmniModelConfig::new(
-        OmniScale::TinyTest,
-        [w, h],
-        nc,
-        ctx_len,
-        WorldActionConfig::Discrete { num_actions: 5 },
-    )
+    tiny_disc_cfg([w, h], nc, ctx_len, 5)
+}
+
+pub fn tiny_disc_cfg(hw: [usize; 2], nc: usize, ctx_len: usize, num_actions: usize) -> OmniModelConfig {
+    OmniModelConfig::new(OmniScale::TinyTest, hw, nc, ctx_len, WorldActionConfig::Discrete { num_actions })
+}
+
+pub fn disc_space(n: usize) -> ActionSpace {
+    ActionSpace::Discrete { names: (0..n).map(|i| format!("a{i}")).collect() }
+}
+
+pub fn cont_space(dim: usize, lo: f32, hi: f32) -> ActionSpace {
+    ActionSpace::Continuous {
+        dim,
+        low: vec![lo; dim],
+        high: vec![hi; dim],
+        names: (0..dim).map(|i| format!("c{i}")).collect(),
+    }
+}
+
+pub fn sample_euler(steps: usize, det: bool) -> SampleConfig {
+    SampleConfig::new(OdeSolver::Euler, steps).with_deterministic_init(det)
+}
+
+pub fn small_ac_cfg(
+    mcfg: &OmniModelConfig,
+    hidden: usize,
+    layers: usize,
+    critics: usize,
+    bins: usize,
+) -> OmniActorCriticConfig {
+    OmniActorCriticConfig::for_model(mcfg)
+        .with_hidden_dim(hidden)
+        .with_num_layers(layers)
+        .with_num_critics(critics)
+        .with_twohot(SymlogTwoHot::new(bins, 10.0).unwrap())
+}
+
+pub fn small_sota_ac_cfg(
+    mcfg: &OmniModelConfig,
+    hidden: usize,
+    layers: usize,
+    critics: usize,
+    bins: usize,
+) -> OmniActorCriticConfig {
+    OmniActorCriticConfig::sota_for_model(mcfg)
+        .with_hidden_dim(hidden)
+        .with_num_layers(layers)
+        .with_num_critics(critics)
+        .with_twohot(SymlogTwoHot::new(bins, 10.0).unwrap())
+}
+
+pub fn clone_eval_on(base: &FoloOmniModel, dev: Device, dt: DType) -> FoloOmniModel {
+    let mut m = base.clone_weights().unwrap();
+    if dt != DType::F32 {
+        m.to_dtype(dt).unwrap();
+    }
+    if !dev.is_cpu() {
+        m.to_device(dev).unwrap();
+    }
+    m.eval();
+    m
+}
+
+pub fn with_named_params(m: &dyn Module, mut f: impl FnMut(&str, &Tensor)) {
+    let _ng = no_grad();
+    for (name, p) in m.named_parameters() {
+        f(&name, &p);
+    }
 }
 
 pub fn make_tiny_model(

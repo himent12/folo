@@ -34,7 +34,7 @@ impl OmniWarmStart {
                     *last = match action_space {
                         ActionSpace::Discrete { .. } => Action::Discrete(0),
                         ActionSpace::Continuous { dim, low, high, .. } => {
-                            Action::Continuous((0..*dim).map(|d| midpoint_f32(low[d], high[d])).collect())
+                            Action::Continuous(midpoint_vec(*dim, low, high))
                         }
                     };
                 }
@@ -53,7 +53,7 @@ impl OmniWarmStart {
             ) if !vecs.is_empty() => {
                 vecs.rotate_left(1);
                 if let Some(last) = vecs.last_mut() {
-                    *last = (0..*dim).map(|d| midpoint_f32(low[d], high[d])).collect();
+                    *last = midpoint_vec(*dim, low, high);
                 }
             }
             _ => {}
@@ -76,6 +76,16 @@ impl OmniWarmStart {
 #[inline]
 pub(crate) fn midpoint_f32(lo: f32, hi: f32) -> f32 {
     (0.5 * (f64::from(lo) + f64::from(hi))) as f32
+}
+
+pub(crate) fn midpoint_vec(dim: usize, low: &[f32], high: &[f32]) -> Vec<f32> {
+    (0..dim).map(|d| midpoint_f32(low[d], high[d])).collect()
+}
+
+fn sort_returns_desc(returns: &[f64]) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..returns.len()).collect();
+    order.sort_by(|&a, &b| cmp_desc_f64(returns[a], returns[b]).then_with(|| a.cmp(&b)));
+    order
 }
 
 #[inline]
@@ -180,7 +190,7 @@ fn init_continuous_means(
         Some(p) if p.len() == horizon && p.iter().all(|m| m.len() == dim) => {
             p.iter().map(|m| (0..dim).map(|d| m[d].clamp(low[d], high[d])).collect()).collect()
         }
-        _ => (0..horizon).map(|_| (0..dim).map(|d| midpoint_f32(low[d], high[d])).collect()).collect(),
+        _ => (0..horizon).map(|_| midpoint_vec(dim, low, high)).collect(),
     }
 }
 
@@ -241,96 +251,98 @@ struct SamplingRun {
     branches_evaluated: usize,
 }
 
-#[allow(clippy::too_many_arguments)]
-fn run_sampling_loop<M: OmniModel, S>(
-    engine: &mut BatchedOmniRolloutEngine<M>,
-    root_state: &BatchedOmniState,
-    action_space: &ActionSpace,
-    config: &OmniPlannerConfig,
-    scorer: &ObjectAwareBranchScorer,
-    value_head: Option<&WorldValueHead>,
-    actor_critic: Option<&OmniActorCritic>,
-    rng: &mut Rng,
-    keep_last: bool,
-    state: &mut S,
-    mut sample_exp: impl FnMut(&S, usize, usize, &mut Rng) -> Vec<Vec<Action>>,
-    mut update_dist: impl FnMut(&mut S, usize, &[Vec<Action>], &[f64]),
-) -> Result<SamplingRun> {
-    let pcfg = &config.planner;
-    let root_cache = if let Some(ac) = actor_critic
-        && config.policy_prior_fraction > 0.0
-        && root_state.broadcast_root
-    {
-        Some(RootPolicyCache::build(engine, root_state, action_space, ac)?)
-    } else {
-        None
-    };
-
-    let mut run = SamplingRun {
-        best_seq: Vec::new(),
-        best_return: f64::NEG_INFINITY,
-        best_survival: 1.0,
-        last_sequences: Vec::new(),
-        last_returns: Vec::new(),
-        last_survivals: Vec::new(),
-        imagined_steps: 0,
-        branches_evaluated: 0,
-    };
-
-    for iter in 0..pcfg.iterations {
-        let n_pol = policy_proposal_count(
-            pcfg.num_samples,
-            config.policy_prior_fraction,
-            iter,
-            actor_critic.is_some(),
-        );
-        let n_exp = pcfg.num_samples.saturating_sub(n_pol);
-        let exp_sequences = sample_exp(state, iter, n_exp, rng);
-
-        let PolicyRolloutOutput { sequences, returns, survivals, imagined_steps: steps } =
-            evaluate_mixed_omni_trajectories(
-                engine,
-                root_state,
-                action_space,
-                config,
-                scorer,
-                value_head,
-                actor_critic,
-                root_cache.as_ref(),
-                n_pol,
-                exp_sequences,
-                rng,
-                iter as u64,
-            )?;
-        run.imagined_steps = run.imagined_steps.saturating_add(steps);
-        run.branches_evaluated = run.branches_evaluated.saturating_add(sequences.len());
-
-        let mut best_iter_idx: Option<usize> = None;
-        for (idx, &ret) in returns.iter().enumerate() {
-            let best_so_far = match best_iter_idx {
-                Some(i) => returns[i],
-                None => run.best_return,
-            };
-            if (run.best_seq.is_empty() && best_iter_idx.is_none()) || ret > best_so_far {
-                best_iter_idx = Some(idx);
-            }
-        }
-        if let Some(idx) = best_iter_idx {
-            run.best_return = returns[idx];
-            run.best_survival = survivals[idx];
-            run.best_seq = sequences[idx].clone();
-        }
-        update_dist(state, iter, &sequences, &returns);
-        if keep_last && iter + 1 == pcfg.iterations {
-            run.last_sequences = sequences;
-            run.last_returns = returns;
-            run.last_survivals = survivals;
-        }
-    }
-    Ok(run)
+struct SamplingCtx<'a, M: OmniModel> {
+    engine: &'a mut BatchedOmniRolloutEngine<M>,
+    root_state: &'a BatchedOmniState,
+    action_space: &'a ActionSpace,
+    config: &'a OmniPlannerConfig,
+    scorer: &'a ObjectAwareBranchScorer,
+    value_head: Option<&'a WorldValueHead>,
+    actor_critic: Option<&'a OmniActorCritic>,
+    rng: &'a mut Rng,
 }
 
-fn finalize_plan(
+impl<M: OmniModel> SamplingCtx<'_, M> {
+    fn run<S>(
+        &mut self,
+        keep_last: bool,
+        state: &mut S,
+        mut sample_exp: impl FnMut(&S, usize, usize, &mut Rng) -> Vec<Vec<Action>>,
+        mut update_dist: impl FnMut(&mut S, usize, &[Vec<Action>], &[f64]),
+    ) -> Result<SamplingRun> {
+        let pcfg = &self.config.planner;
+        let root_cache = if let Some(ac) = self.actor_critic
+            && self.config.policy_prior_fraction > 0.0
+            && self.root_state.broadcast_root
+        {
+            Some(RootPolicyCache::build(self.engine, self.root_state, self.action_space, ac)?)
+        } else {
+            None
+        };
+
+        let mut run = SamplingRun {
+            best_seq: Vec::new(),
+            best_return: f64::NEG_INFINITY,
+            best_survival: 1.0,
+            last_sequences: Vec::new(),
+            last_returns: Vec::new(),
+            last_survivals: Vec::new(),
+            imagined_steps: 0,
+            branches_evaluated: 0,
+        };
+
+        for iter in 0..pcfg.iterations {
+            let n_pol = policy_proposal_count(
+                pcfg.num_samples,
+                self.config.policy_prior_fraction,
+                iter,
+                self.actor_critic.is_some(),
+            );
+            let n_exp = pcfg.num_samples.saturating_sub(n_pol);
+            let exp_sequences = sample_exp(state, iter, n_exp, self.rng);
+
+            let PolicyRolloutOutput { sequences, returns, survivals, imagined_steps: steps } =
+                evaluate_mixed_omni_trajectories(
+                    self.engine,
+                    self.root_state,
+                    self.action_space,
+                    self.config,
+                    self.scorer,
+                    self.value_head,
+                    self.actor_critic,
+                    root_cache.as_ref(),
+                    n_pol,
+                    exp_sequences,
+                    self.rng,
+                    iter as u64,
+                )?;
+            run.imagined_steps = run.imagined_steps.saturating_add(steps);
+            run.branches_evaluated = run.branches_evaluated.saturating_add(sequences.len());
+
+            let mut best_iter_idx: Option<usize> = None;
+            for (idx, &ret) in returns.iter().enumerate() {
+                let best_so_far = best_iter_idx.map_or(run.best_return, |i| returns[i]);
+                if (run.best_seq.is_empty() && best_iter_idx.is_none()) || ret > best_so_far {
+                    best_iter_idx = Some(idx);
+                }
+            }
+            if let Some(idx) = best_iter_idx {
+                run.best_return = returns[idx];
+                run.best_survival = survivals[idx];
+                run.best_seq = sequences[idx].clone();
+            }
+            update_dist(state, iter, &sequences, &returns);
+            if keep_last && iter + 1 == pcfg.iterations {
+                run.last_sequences = sequences;
+                run.last_returns = returns;
+                run.last_survivals = survivals;
+            }
+        }
+        Ok(run)
+    }
+}
+
+pub(crate) fn finalize_plan(
     label: &str,
     action_sequence: Vec<Action>,
     ret: f64,
@@ -366,8 +378,10 @@ pub(crate) fn plan_cem<M: OmniModel>(
 ) -> Result<(PlanResult, OmniWarmStart)> {
     let pcfg = &config.planner;
     let (horizon, num_elites) = (pcfg.horizon, pcfg.num_elites);
+    let mut ctx =
+        SamplingCtx { engine, root_state, action_space, config, scorer, value_head, actor_critic, rng };
 
-    match action_space {
+    let (run, ws) = match action_space {
         ActionSpace::Discrete { names } => {
             let num_actions = names.len();
             let uniform = 1.0 / num_actions as f32;
@@ -376,21 +390,12 @@ pub(crate) fn plan_cem<M: OmniModel>(
                 _ => None,
             };
             let mut probs = init_discrete_probs(prev, horizon, num_actions);
-            let run = run_sampling_loop(
-                engine,
-                root_state,
-                action_space,
-                config,
-                scorer,
-                value_head,
-                actor_critic,
-                rng,
+            let run = ctx.run(
                 false,
                 &mut probs,
                 |probs, _, n_exp, rng| sample_discrete_exp(probs, n_exp, rng),
                 |probs, iter, sequences, returns| {
-                    let mut order: Vec<usize> = (0..sequences.len()).collect();
-                    order.sort_by(|&a, &b| cmp_desc_f64(returns[a], returns[b]).then_with(|| a.cmp(&b)));
+                    let order = sort_returns_desc(returns);
                     let alpha = 1.0 - pcfg.momentum;
                     let inv_elites = 1.0 / num_elites as f32;
                     let floor = if iter + 1 < pcfg.iterations { 0.15 * uniform } else { 1e-4 * uniform };
@@ -408,15 +413,7 @@ pub(crate) fn plan_cem<M: OmniModel>(
                     }
                 },
             )?;
-            let res = finalize_plan(
-                "Cem",
-                run.best_seq,
-                run.best_return,
-                run.best_survival,
-                run.branches_evaluated,
-                run.imagined_steps,
-            )?;
-            Ok((res, OmniWarmStart::CemDiscrete { probs }))
+            (run, OmniWarmStart::CemDiscrete { probs })
         }
         ActionSpace::Continuous { dim, low, high, .. } => {
             let dim = *dim;
@@ -428,23 +425,14 @@ pub(crate) fn plan_cem<M: OmniModel>(
                 init_continuous_means(prev, horizon, dim, low, high),
                 vec![vec![pcfg.init_std; dim]; horizon],
             );
-            let run = run_sampling_loop(
-                engine,
-                root_state,
-                action_space,
-                config,
-                scorer,
-                value_head,
-                actor_critic,
-                rng,
+            let run = ctx.run(
                 false,
                 &mut state,
                 |(means, stds), _, n_exp, rng| {
                     sample_continuous_exp(means, |t, d| stds[t][d], low, high, n_exp, rng)
                 },
                 |(means, stds), _, sequences, returns| {
-                    let mut order: Vec<usize> = (0..sequences.len()).collect();
-                    order.sort_by(|&a, &b| cmp_desc_f64(returns[a], returns[b]).then_with(|| a.cmp(&b)));
+                    let order = sort_returns_desc(returns);
                     let (mom, alpha, inv_elites) =
                         (f64::from(pcfg.momentum), 1.0 - f64::from(pcfg.momentum), 1.0 / num_elites as f64);
                     for t in 0..horizon {
@@ -475,17 +463,18 @@ pub(crate) fn plan_cem<M: OmniModel>(
                     }
                 },
             )?;
-            let res = finalize_plan(
-                "Cem",
-                run.best_seq,
-                run.best_return,
-                run.best_survival,
-                run.branches_evaluated,
-                run.imagined_steps,
-            )?;
-            Ok((res, OmniWarmStart::CemContinuous { means: state.0 }))
+            (run, OmniWarmStart::CemContinuous { means: state.0 })
         }
-    }
+    };
+    let res = finalize_plan(
+        "Cem",
+        run.best_seq,
+        run.best_return,
+        run.best_survival,
+        run.branches_evaluated,
+        run.imagined_steps,
+    )?;
+    Ok((res, ws))
 }
 
 /// Model Predictive Path Integral (MPPI) with numerically stable `f64` softmax importance weighting
@@ -504,6 +493,8 @@ pub(crate) fn plan_mppi<M: OmniModel>(
 ) -> Result<(PlanResult, OmniWarmStart)> {
     let pcfg = &config.planner;
     let horizon = pcfg.horizon;
+    let mut ctx =
+        SamplingCtx { engine, root_state, action_space, config, scorer, value_head, actor_critic, rng };
 
     let (mut run, cand_seq, mut ws) = match action_space {
         ActionSpace::Discrete { names } => {
@@ -514,15 +505,7 @@ pub(crate) fn plan_mppi<M: OmniModel>(
                 _ => None,
             };
             let mut probs = init_discrete_probs(prev, horizon, num_actions);
-            let run = run_sampling_loop(
-                engine,
-                root_state,
-                action_space,
-                config,
-                scorer,
-                value_head,
-                actor_critic,
-                rng,
+            let run = ctx.run(
                 true,
                 &mut probs,
                 |probs, _, n_exp, rng| sample_discrete_exp(probs, n_exp, rng),
@@ -553,15 +536,7 @@ pub(crate) fn plan_mppi<M: OmniModel>(
                 _ => None,
             };
             let mut nominal = init_continuous_means(prev, horizon, dim, low, high);
-            let run = run_sampling_loop(
-                engine,
-                root_state,
-                action_space,
-                config,
-                scorer,
-                value_head,
-                actor_critic,
-                rng,
+            let run = ctx.run(
                 true,
                 &mut nominal,
                 |nominal, iter, n_exp, rng| {
@@ -594,13 +569,13 @@ pub(crate) fn plan_mppi<M: OmniModel>(
         (run.last_returns[pos], run.last_survivals[pos])
     } else {
         let verify = evaluate_omni_trajectories(
-            engine,
-            root_state,
+            ctx.engine,
+            ctx.root_state,
             std::slice::from_ref(&cand_seq),
-            config,
-            scorer,
-            value_head,
-            actor_critic,
+            ctx.config,
+            ctx.scorer,
+            ctx.value_head,
+            ctx.actor_critic,
             pcfg.iterations as u64,
         )?;
         run.imagined_steps = run.imagined_steps.saturating_add(verify.imagined_steps);

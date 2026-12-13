@@ -11,26 +11,18 @@ use folo_omni::objective::{
     corrupt_target_frames_with_small_entity_knockout, laplacian_pyramid_flow_loss, straight_flow_loss,
 };
 use folo_omni::{
-    FoloOmniModel, FuturePyramid, OmniLossValues, OmniModelConfig, OmniNeckFeatures, OmniObjective,
-    OmniObjectiveConfig, OmniScale, OmniTrainConfig, build_motion_salience_map, build_object_weight_map,
-    build_pseudo_saliency_weight_map, combine_frame_boxes, combine_object_and_motion_weight_map,
-    corrupt_target_frames, corrupt_target_frames_with_boxes, corrupt_target_frames_with_boxes_in_space,
-    jepa_future_feat_loss,
+    FuturePyramid, OmniLossValues, OmniNeckFeatures, OmniObjective, OmniObjectiveConfig, OmniTrainConfig,
+    build_motion_salience_map, build_object_weight_map, build_pseudo_saliency_weight_map,
+    combine_frame_boxes, combine_object_and_motion_weight_map, corrupt_target_frames,
+    corrupt_target_frames_with_boxes, corrupt_target_frames_with_boxes_in_space, jepa_future_feat_loss,
 };
-use folo_world::{WorldActionConfig, WorldOptimizerChoice};
+use folo_world::WorldOptimizerChoice;
 
-use crate::common::assert_bits_eq;
-use crate::{find_param, freeze_model, perturb_zero_inits, tiny_arena_model_cfg};
-
-fn mk_box(class_id: u32, cx: f32, cy: f32, w: f32, h: f32) -> FrameBox {
-    FrameBox { class_id, cx, cy, w, h }
-}
-
-fn assert_grad_nonzero(grads: &folo_core::Grads, p: &Tensor, min_abs: f32, label: &str) {
-    let g = grads.get(p).unwrap_or_else(|| panic!("missing grad on {label}")).to_vec::<f32>().unwrap();
-    assert!(g.iter().all(|v| v.is_finite()), "non-finite grad on {label}");
-    assert!(g.iter().any(|v| v.abs() > min_abs), "zero grad on {label}");
-}
+use crate::common::{assert_bits_eq, tiny_disc_cfg};
+use crate::{
+    assert_grad_nonzero, find_param, freeze_model, joint_step_opt, mk_box, new_model, perturb_zero_inits,
+    tiny_arena_model_cfg,
+};
 
 #[test]
 fn flow_motion_laplacian_straight_and_jepa_grad_checks_and_invariants() {
@@ -297,9 +289,8 @@ fn flow_motion_laplacian_straight_and_jepa_grad_checks_and_invariants() {
 #[test]
 fn joint_step_gate_adapter_grad_checks_shortcut_straight_laplacian_and_jepa_ema() {
     let mcfg = tiny_arena_model_cfg(2, 0).with_reward_done(true).with_iou_head(true);
-    let model = FoloOmniModel::new(mcfg.clone(), &mut Rng::seed(11)).unwrap();
+    let (model, teacher) = (new_model(mcfg.clone(), 11), new_model(mcfg, 13));
     perturb_zero_inits(&model, 12);
-    let teacher = FoloOmniModel::new(mcfg, &mut Rng::seed(13)).unwrap();
     perturb_zero_inits(&teacher, 14);
     freeze_model(&teacher);
 
@@ -430,21 +421,7 @@ fn joint_step_gate_adapter_grad_checks_shortcut_straight_laplacian_and_jepa_ema(
     assert!((l_ema.future_feat - l_reuse.future_feat).abs() < 1e-6 && l_reuse.perceptual > 0.0);
 
     let sota = OmniObjective::new(OmniObjectiveConfig::sota()).unwrap();
-    let (jl, _) = sota
-        .compute_joint_step(
-            &model,
-            Some(&teacher),
-            &x1,
-            &ctx,
-            &act,
-            None,
-            None,
-            Some(&boxes),
-            Some(&boxes),
-            None,
-            &mut Rng::seed(78),
-        )
-        .unwrap();
+    let jl = joint_step_opt(&sota, &model, Some(&teacher), &x1, &ctx, &act, Some(&boxes), None, 78).unwrap();
     let (sl, _) = sota
         .compute_world_self_supervised_step(
             &model,
@@ -462,21 +439,7 @@ fn joint_step_gate_adapter_grad_checks_shortcut_straight_laplacian_and_jepa_ema(
 
     // 4. Empty GT boxes zero-NaN safety & combine_frame_boxes.
     let empty: Vec<Vec<FrameBox>> = vec![vec![], vec![]];
-    let (je, _) = obj
-        .compute_joint_step(
-            &model,
-            None,
-            &x1,
-            &ctx,
-            &act,
-            None,
-            None,
-            Some(&empty),
-            Some(&empty),
-            None,
-            &mut Rng::seed(80),
-        )
-        .unwrap();
+    let je = joint_step_opt(&obj, &model, None, &x1, &ctx, &act, Some(&empty), None, 80).unwrap();
     assert!(je.is_finite());
     let _ = je.total.backward().unwrap();
     let ve = obj.compute_vision_only_step(&model, &x1, &[]).unwrap();
@@ -594,18 +557,7 @@ fn corruption_knockout_eps_free_small_box_and_config_validation() {
             && ocfg.loss_cfg.box_loss == BoxLossKind::Rpiou
             && ocfg.loss_cfg.dfl_ot_weight > 0.0
     );
-    let m64 = FoloOmniModel::new(
-        OmniModelConfig::new(
-            OmniScale::TinyTest,
-            [64, 64],
-            3,
-            2,
-            WorldActionConfig::Discrete { num_actions: 4 },
-        )
-        .with_predictive_fusion(true),
-        &mut Rng::seed(91),
-    )
-    .unwrap();
+    let m64 = new_model(tiny_disc_cfg([64, 64], 3, 2, 4).with_predictive_fusion(true), 91);
     let (head, _, _) =
         m64.forward_vision(&Tensor::randn([1, 3, 64, 64], 0.0, 0.3, &mut Rng::seed(92))).unwrap();
     let tiny_gt = vec![ImageTargets { boxes: vec![Xyxy::new(30.0, 30.0, 34.0, 34.0)], labels: vec![0] }];

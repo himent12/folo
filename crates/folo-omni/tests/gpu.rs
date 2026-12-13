@@ -4,8 +4,8 @@
 mod common;
 
 use common::{
-    assert_bits_eq, assert_close, assert_grads_close, gpu, make_future_pyramid, perturb_zero_inits,
-    private_gpu, sq_mean_sum, tiny_cfg,
+    assert_bits_eq, assert_close, assert_grads_close, clone_eval_on, gpu, make_future_pyramid,
+    perturb_zero_inits, private_gpu, sq_mean_sum, tiny_cfg,
 };
 use folo_core::rng::Rng;
 use folo_core::{DType, Device, Tensor, no_grad};
@@ -14,6 +14,16 @@ use folo_nn::Module;
 use folo_world::{OdeSolver, RolloutEngine, SampleConfig};
 
 use folo_omni::{FoloOmniModel, FuturePyramid};
+
+fn dyn_inputs(rng: &mut Rng) -> (Tensor, Tensor, Tensor, Tensor, Tensor) {
+    (
+        Tensor::randn([2, 3, 32, 32], 0.0, 0.5, rng),
+        Tensor::randn([2, 6, 32, 32], 0.0, 0.5, rng),
+        Tensor::from_slice(&[0.25f32, 0.75], [2]).unwrap(),
+        Tensor::from_slice(&[0.05f32, 0.2], [2]).unwrap(),
+        Tensor::from_slice(&[1u32, 4], [2]).unwrap(),
+    )
+}
 
 #[test]
 fn gpu_omni_vision_and_prior_fusion_parity() {
@@ -33,32 +43,22 @@ fn gpu_omni_vision_and_prior_fusion_parity() {
     let dtypes: &[DType] =
         if folo_core::backend::computes_f16(dev) { &[DType::F32, DType::F16] } else { &[DType::F32] };
     for &dt in dtypes {
-        let mut gpu_model = cpu_model.clone_weights().unwrap();
-        if dt != DType::F32 {
-            gpu_model.to_dtype(dt).unwrap();
-        }
-        gpu_model.to_device(dev).unwrap();
-        gpu_model.eval();
-        let x_g = x_cpu.to_device(dev).unwrap().to_dtype(dt).unwrap();
-        let prior_g = FuturePyramid {
-            f3: prior_cpu.f3.to_device(dev).unwrap().to_dtype(dt).unwrap(),
-            f4: prior_cpu.f4.to_device(dev).unwrap().to_dtype(dt).unwrap(),
-            f5: prior_cpu.f5.to_device(dev).unwrap().to_dtype(dt).unwrap(),
-        };
+        let gpu_model = clone_eval_on(&cpu_model, dev, dt);
+        let mv = |t: &Tensor| t.to_device(dev).unwrap().to_dtype(dt).unwrap();
+        let x_g = mv(&x_cpu);
+        let prior_g = FuturePyramid { f3: mv(&prior_cpu.f3), f4: mv(&prior_cpu.f4), f5: mv(&prior_cpu.f5) };
         let (hv_g, _, _) = gpu_model.forward_vision(&x_g).unwrap();
         let (hp_g, _, _) = gpu_model.forward_vision_with_prior(&x_g, &prior_g).unwrap();
         let (atol, rtol) = if dt == DType::F16 { (8e-2, 5e-2) } else { (3e-3, 3e-3) };
-        assert_close(&hv_g.box_raw, &hv_cpu.box_raw, atol, rtol, &format!("vision box {dt}"));
-        assert_close(&hv_g.cls_raw, &hv_cpu.cls_raw, atol, rtol, &format!("vision cls {dt}"));
-        assert_close(
-            hv_g.iou_raw.as_ref().unwrap(),
-            hv_cpu.iou_raw.as_ref().unwrap(),
-            atol,
-            rtol,
-            &format!("vision iou {dt}"),
-        );
-        assert_close(&hp_g.box_raw, &hp_cpu.box_raw, atol, rtol, &format!("prior box {dt}"));
-        assert_close(&hp_g.cls_raw, &hp_cpu.cls_raw, atol, rtol, &format!("prior cls {dt}"));
+        for (g, c, lbl) in [
+            (&hv_g.box_raw, &hv_cpu.box_raw, "vision box"),
+            (&hv_g.cls_raw, &hv_cpu.cls_raw, "vision cls"),
+            (hv_g.iou_raw.as_ref().unwrap(), hv_cpu.iou_raw.as_ref().unwrap(), "vision iou"),
+            (&hp_g.box_raw, &hp_cpu.box_raw, "prior box"),
+            (&hp_g.cls_raw, &hp_cpu.cls_raw, "prior cls"),
+        ] {
+            assert_close(g, c, atol, rtol, &format!("{lbl} {dt}"));
+        }
     }
 }
 
@@ -72,13 +72,8 @@ fn gpu_omni_dynamics_memory_future_and_rollout_plans() {
     let mut gpu_model = cpu_model.clone_weights().unwrap();
     gpu_model.to_device(dev).unwrap();
 
-    let x_cpu = Tensor::randn([2, 3, 32, 32], 0.0, 0.5, &mut rng).requires_grad_();
-    let ctx_cpu = Tensor::randn([2, 6, 32, 32], 0.0, 0.5, &mut rng);
-    let (t_cpu, tau_cpu, act_cpu) = (
-        Tensor::from_slice(&[0.25f32, 0.75], [2]).unwrap(),
-        Tensor::from_slice(&[0.05f32, 0.2], [2]).unwrap(),
-        Tensor::from_slice(&[1u32, 4], [2]).unwrap(),
-    );
+    let (x_base, ctx_cpu, t_cpu, tau_cpu, act_cpu) = dyn_inputs(&mut rng);
+    let x_cpu = x_base.requires_grad_();
     let x_gpu = x_cpu.detach().to_device(dev).unwrap().requires_grad_();
     let (ctx_gpu, t_gpu, tau_gpu, act_gpu) = (
         ctx_cpu.to_device(dev).unwrap(),
@@ -119,10 +114,7 @@ fn gpu_omni_dynamics_memory_future_and_rollout_plans() {
     assert_grads_close(&gpu_model, &g_gpu, &cpu_model, &g_cpu, 8e-3, 8e-3, "gpu");
 
     if folo_core::backend::computes_f16(dev) {
-        let mut f16_model = cpu_model.clone_weights().unwrap();
-        f16_model.to_dtype(DType::F16).unwrap();
-        f16_model.to_device(dev).unwrap();
-        f16_model.eval();
+        let f16_model = clone_eval_on(&cpu_model, dev, DType::F16);
         let _g = no_grad();
         let to16 = |t: &Tensor| t.detach().to_device(dev).unwrap().to_dtype(DType::F16).unwrap();
         let y_f16 = f16_model
@@ -181,14 +173,13 @@ fn gpu_omni_up2x_add_cat_dispatch_trace_and_checkpoint_shapes() {
     );
 
     model.to_device(dev).unwrap();
-    let (x, ctx_t) = (
-        Tensor::randn([2, 3, 32, 32], 0.0, 0.5, &mut rng).to_device(dev).unwrap(),
-        Tensor::randn([2, 6, 32, 32], 0.0, 0.5, &mut rng).to_device(dev).unwrap(),
-    );
-    let (t, tau, act) = (
-        Tensor::from_slice(&[0.25f32, 0.75], [2]).unwrap().to_device(dev).unwrap(),
-        Tensor::from_slice(&[0.05f32, 0.2], [2]).unwrap().to_device(dev).unwrap(),
-        Tensor::from_slice(&[1u32, 4], [2]).unwrap().to_device(dev).unwrap(),
+    let (x, ctx_t, t, tau, act) = dyn_inputs(&mut rng);
+    let (x, ctx_t, t, tau, act) = (
+        x.to_device(dev).unwrap(),
+        ctx_t.to_device(dev).unwrap(),
+        t.to_device(dev).unwrap(),
+        tau.to_device(dev).unwrap(),
+        act.to_device(dev).unwrap(),
     );
     {
         let _ng = no_grad();
@@ -240,15 +231,7 @@ fn omni_backward_consuming_bit_exact_parity_cpu_and_gpu() {
     let cpu_model =
         FoloOmniModel::new(tiny_cfg(32, 32, 3, 2).with_memory_channels(8), &mut Rng::seed(921)).unwrap();
     perturb_zero_inits(&cpu_model, &mut rng);
-    let (x_c, ctx_c) = (
-        Tensor::randn([2, 3, 32, 32], 0.0, 0.5, &mut rng),
-        Tensor::randn([2, 6, 32, 32], 0.0, 0.5, &mut rng),
-    );
-    let (t_c, tau_c, act_c) = (
-        Tensor::from_slice(&[0.25f32, 0.75], [2]).unwrap(),
-        Tensor::from_slice(&[0.05f32, 0.2], [2]).unwrap(),
-        Tensor::from_slice(&[1u32, 4], [2]).unwrap(),
-    );
+    let (x_c, ctx_c, t_c, tau_c, act_c) = dyn_inputs(&mut rng);
 
     let check = |m: &FoloOmniModel, dev: Device, amp: bool, label: &str| {
         let eval = || {

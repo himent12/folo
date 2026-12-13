@@ -6,7 +6,7 @@
 use folo_api::OmniPlanObjective;
 use folo_core::rng::Rng;
 use folo_core::{DType, Tensor, no_grad};
-use folo_data::world::{Action, ActionSpace};
+use folo_data::world::Action;
 use folo_nn::Module;
 use folo_vision::model::v2::DEFAULT_IOU_FUSION_ALPHA;
 use folo_vision::nms::NmsConfig;
@@ -14,24 +14,24 @@ use folo_world::{BatchedNoiseMode, OdeSolver, PlannerConfig, PlannerKind, Sample
 
 use folo_omni::engine::BatchedPriorMode;
 use folo_omni::{
-    BatchedOmniRolloutEngine, FoloOmniModel, ObjectAwareBranchScorer, OmniModelConfig, OmniPlanner,
-    OmniPlannerConfig, OmniRolloutEngine, OmniScale, TemporalDetectEngine,
-    extract_rl_features_from_batched_state, extract_rl_features_from_future, extract_rl_features_from_state,
+    BatchedOmniRolloutEngine, FoloOmniModel, ObjectAwareBranchScorer, OmniPlanner, OmniPlannerConfig,
+    OmniRolloutEngine, TemporalDetectEngine, extract_rl_features_from_batched_state,
+    extract_rl_features_from_future, extract_rl_features_from_state,
 };
 
 use super::{
-    assert_all_finite, assert_close, assert_dets_close, boost_cls_bias, clone_eval_on, gpu, gpu_plan_lock,
-    gpu_supports_f16, make_perturbed_actor_critic, make_test_image, make_tiny_model, perturb_zero_inits,
-    tensor_max_abs,
+    assert_all_finite, assert_close, assert_dets_close, boost_cls_bias, clone_eval_on, cont_space, disc_acts,
+    disc_space, gpu, gpu_plan_lock, gpu_supports_f16, make_perturbed_actor_critic, make_test_image,
+    make_tiny_model, neural_obj, perturb_zero_inits, sample_euler, tensor_max_abs, tiny_disc_cfg,
 };
 
 #[test]
 fn unified_mixed_policy_mpc_parity_chunks_fast_rl_and_gpu_replays() {
     let model = make_tiny_model(WorldActionConfig::Discrete { num_actions: 4 }, 2, 8, false, 1021);
     let ac = make_perturbed_actor_critic(&model, 1022, 2.5);
-    let space = ActionSpace::Discrete { names: vec!["a0".into(), "a1".into(), "a2".into(), "a3".into()] };
+    let space = disc_space(4);
     let frames = [make_test_image(32, 32, 1), make_test_image(32, 32, 5)];
-    let sample_cfg = SampleConfig::new(OdeSolver::Euler, 1).with_deterministic_init(true);
+    let sample_cfg = sample_euler(1, true);
     let nms = NmsConfig { conf: 0.05, iou: 0.45, ..NmsConfig::default() };
     let objectives = vec![
         OmniPlanObjective::NeuralReward { weight: 1.0 },
@@ -153,12 +153,7 @@ fn unified_mixed_policy_mpc_parity_chunks_fast_rl_and_gpu_replays() {
     // 4. Continuous BeamSearch in-place vs chunked with fast_future_rl_features + unconditional prior_mode sync.
     let cont_m = make_tiny_model(WorldActionConfig::Continuous { dim: 2 }, 2, 4, false, 1025);
     let cont_ac = make_perturbed_actor_critic(&cont_m, 1026, 2.5);
-    let cont_space = ActionSpace::Continuous {
-        dim: 2,
-        low: vec![-1.0, -1.0],
-        high: vec![1.0, 1.0],
-        names: vec!["x".into(), "y".into()],
-    };
+    let cont_space = cont_space(2, -1.0, 1.0);
     let beam_cfg = OmniPlannerConfig::new(
         PlannerConfig {
             kind: PlannerKind::BeamSearch,
@@ -175,22 +170,17 @@ fn unified_mixed_policy_mpc_parity_chunks_fast_rl_and_gpu_replays() {
     .with_policy_prior_weight(0.25)
     .with_value_weight(1.0)
     .with_fast_future_rl_features(true);
-    let mut pl_in = OmniPlanner::from_engine(
-        BatchedOmniRolloutEngine::new(cont_m.clone_weights().unwrap(), sample_cfg, 6, 55).unwrap(),
-        cont_space.clone(),
-        beam_cfg.clone(),
-    )
-    .unwrap()
-    .with_actor_critic(cont_ac.clone_weights().unwrap())
-    .unwrap();
-    let mut pl_ch = OmniPlanner::from_engine(
-        BatchedOmniRolloutEngine::new(cont_m, sample_cfg, 2, 55).unwrap(),
-        cont_space,
-        beam_cfg,
-    )
-    .unwrap()
-    .with_actor_critic(cont_ac)
-    .unwrap();
+    let mk_cont = |bs: usize| {
+        OmniPlanner::from_engine(
+            BatchedOmniRolloutEngine::new(cont_m.clone_weights().unwrap(), sample_cfg, bs, 55).unwrap(),
+            cont_space.clone(),
+            beam_cfg.clone(),
+        )
+        .unwrap()
+        .with_actor_critic(cont_ac.clone_weights().unwrap())
+        .unwrap()
+    };
+    let (mut pl_in, mut pl_ch) = (mk_cont(6), mk_cont(2));
     let (ri, rc) =
         (pl_in.plan_from_context_frames(&frames).unwrap(), pl_ch.plan_from_context_frames(&frames).unwrap());
     assert!(
@@ -203,16 +193,10 @@ fn unified_mixed_policy_mpc_parity_chunks_fast_rl_and_gpu_replays() {
     // 5. object_prior=false, context_len=2: fast_future_rl_features=true matches false across CEM/MPPI/Beam.
     let mut rng = Rng::seed(2301);
     let np_m = FoloOmniModel::new(
-        OmniModelConfig::new(
-            OmniScale::TinyTest,
-            [32, 32],
-            3,
-            2,
-            WorldActionConfig::Discrete { num_actions: 4 },
-        )
-        .with_class_names(vec!["actor".into(), "target".into(), "hazard".into()])
-        .with_memory_channels(8)
-        .with_object_prior(false),
+        tiny_disc_cfg([32, 32], 3, 2, 4)
+            .with_class_names(vec!["actor".into(), "target".into(), "hazard".into()])
+            .with_memory_channels(8)
+            .with_object_prior(false),
         &mut rng,
     )
     .unwrap();
@@ -234,7 +218,7 @@ fn unified_mixed_policy_mpc_parity_chunks_fast_rl_and_gpu_replays() {
             2,
         ),
     ] {
-        let ce = OmniPlannerConfig::new(pbase, vec![OmniPlanObjective::NeuralReward { weight: 1.0 }])
+        let ce = OmniPlannerConfig::new(pbase, neural_obj())
             .with_policy_prior_fraction(0.5)
             .with_policy_prior_weight(0.25)
             .with_value_weight(1.0);
@@ -298,13 +282,9 @@ fn unified_mixed_policy_mpc_parity_chunks_fast_rl_and_gpu_replays() {
 fn future_pyramid_reuse_prev_n3_separation_tag_auth_and_gpu_replays() {
     const B: usize = 4;
     let model = make_tiny_model(WorldActionConfig::Discrete { num_actions: 4 }, 2, 8, false, 2101);
-    let scfg = SampleConfig::new(OdeSolver::Euler, 1).with_deterministic_init(true);
+    let scfg = sample_euler(1, true);
     let frames = [make_test_image(32, 32, 5), make_test_image(32, 32, 17)];
-    let acts = [
-        [Action::Discrete(0), Action::Discrete(1), Action::Discrete(2), Action::Discrete(3)],
-        [Action::Discrete(3), Action::Discrete(2), Action::Discrete(1), Action::Discrete(0)],
-        [Action::Discrete(1), Action::Discrete(3), Action::Discrete(0), Action::Discrete(2)],
-    ];
+    let acts = [disc_acts(&[0, 1, 2, 3]), disc_acts(&[3, 2, 1, 0]), disc_acts(&[1, 3, 0, 2])];
 
     // 1. Step 0 matches FullEncode; switching FuturePyramidReuse -> FullEncode at h=2 matches clean FullEncode;
     //    exact RL features after FuturePyramidReuse never read approximate f3.
@@ -521,13 +501,7 @@ fn temporal_detect_emit_reward_done_false_parity_and_gpu_f32_f16_replays() {
 
     let Some(dev) = gpu() else { return };
     let _gpu_guard = gpu_plan_lock();
-    let known = [
-        Action::Discrete(0),
-        Action::Discrete(2),
-        Action::Discrete(1),
-        Action::Discrete(3),
-        Action::Discrete(0),
-    ];
+    let known = disc_acts(&[0, 2, 1, 3, 0]);
     for (dt, stol, btol) in [(DType::F32, 1e-4f32, 1e-3f32), (DType::F16, 1e-2, 5e-2)] {
         if dt == DType::F16 && !gpu_supports_f16(dev) {
             continue;

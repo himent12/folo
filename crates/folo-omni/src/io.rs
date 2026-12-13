@@ -12,7 +12,7 @@ use folo_world::{OdeSolver, WorldActionConfig};
 use serde::{Deserialize, Serialize};
 
 use crate::config::OmniModelConfig;
-use crate::error::{OmniError, Result};
+use crate::error::{OmniError, Result, ensure_omni};
 use crate::model::FoloOmniModel;
 
 /// Canonical `folo.task` string for unified Vision-World `.folo` containers.
@@ -75,31 +75,26 @@ impl OmniWeightsMeta {
 
     /// Validate family, spec version, model config, default sampling settings, and optional action space.
     pub fn validate(&self) -> Result<()> {
-        if self.family != OMNI_FAMILY {
-            return Err(OmniError::Invalid(format!(
-                "unsupported omni model family `{}` (expected `{OMNI_FAMILY}`)",
-                self.family
-            )));
-        }
-        if self.spec != OMNI_FORMAT_SPEC {
-            return Err(OmniError::Invalid(format!(
-                "unsupported omni format spec {} (this build supports spec {OMNI_FORMAT_SPEC})",
-                self.spec
-            )));
-        }
-        if self.default_denoise_steps == 0 {
-            return Err(OmniError::Invalid("OmniWeightsMeta: default_denoise_steps must be >= 1".into()));
-        }
+        ensure_omni!(
+            self.family == OMNI_FAMILY,
+            "unsupported omni model family `{}` (expected `{OMNI_FAMILY}`)",
+            self.family
+        );
+        ensure_omni!(
+            self.spec == OMNI_FORMAT_SPEC,
+            "unsupported omni format spec {} (this build supports spec {OMNI_FORMAT_SPEC})",
+            self.spec
+        );
+        ensure_omni!(self.default_denoise_steps >= 1, "OmniWeightsMeta: default_denoise_steps must be >= 1");
         self.model.validate()?;
         if let Some(ref space) = self.action_space {
             space.validate()?;
             let space_cfg = WorldActionConfig::from_action_space(space)?;
-            if space_cfg != self.model.action {
-                return Err(OmniError::Invalid(format!(
-                    "OmniWeightsMeta: action_space ({space_cfg:?}) does not match model.action ({:?})",
-                    self.model.action
-                )));
-            }
+            ensure_omni!(
+                space_cfg == self.model.action,
+                "OmniWeightsMeta: action_space ({space_cfg:?}) does not match model.action ({:?})",
+                self.model.action
+            );
         }
         Ok(())
     }
@@ -119,13 +114,12 @@ impl OmniWeightsMeta {
 
 fn check_meta_matches_model(model: &FoloOmniModel, meta: &OmniWeightsMeta) -> Result<()> {
     meta.validate()?;
-    if !meta.model.same_architecture(model.config()) {
-        return Err(OmniError::Invalid(format!(
-            "OmniWeightsMeta model config {:?} does not match actual model config {:?}",
-            meta.model,
-            model.config()
-        )));
-    }
+    ensure_omni!(
+        meta.model.same_architecture(model.config()),
+        "OmniWeightsMeta model config {:?} does not match actual model config {:?}",
+        meta.model,
+        model.config()
+    );
     Ok(())
 }
 
@@ -151,12 +145,11 @@ pub fn load_omni_weights_from_bytes(bytes: Vec<u8>) -> Result<(FoloOmniModel, Om
 }
 
 fn parse_meta_from_file(file: &FoloFile) -> Result<OmniWeightsMeta> {
-    if file.task() != omni_task_kind() {
-        return Err(OmniError::Invalid(format!(
-            "expected folo.task = `{OMNI_TASK}`, found `{}`",
-            file.task()
-        )));
-    }
+    ensure_omni!(
+        file.task() == omni_task_kind(),
+        "expected folo.task = `{OMNI_TASK}`, found `{}`",
+        file.task()
+    );
     let cm = file
         .as_custom_metadata()
         .ok_or_else(|| OmniError::Invalid("omni .folo file is missing CustomMetadata".into()))?;

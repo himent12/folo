@@ -9,8 +9,10 @@ use folo_data::world::{Action, ActionSpace};
 use folo_world::{BatchedNoiseMode, WorldValueHead};
 
 use crate::engine::helpers::perception_weights_sig;
-use crate::engine::{BatchedOmniRolloutEngine, BatchedOmniState, OmniModel, OmniRolloutState};
-use crate::error::{OmniError, Result};
+use crate::engine::{
+    BatchedOmniRolloutEngine, BatchedOmniState, OmniModel, OmniRolloutState, map_future_pyramid,
+};
+use crate::error::{OmniError, Result, ensure_omni};
 use crate::model::{FoloOmniModel, FuturePyramid};
 use crate::rl::features::{extract_rl_features_for_batched_slots, extract_rl_features_from_states};
 use crate::rl::{
@@ -198,17 +200,13 @@ pub(crate) fn extract_batched_rl_features(
                 let fp_in = if active == b {
                     fp.clone()
                 } else {
-                    FuturePyramid {
-                        f3: fp.f3.narrow(0, 0, active)?,
-                        f4: fp.f4.narrow(0, 0, active)?,
-                        f5: fp.f5.narrow(0, 0, active)?,
-                    }
+                    map_future_pyramid(fp, |t| Ok(t.narrow(0, 0, active)?))?
                 };
-                let mem_in = match &state.memory {
-                    Some(m) if active == b => Some(m.clone()),
-                    Some(m) => Some(m.narrow(0, 0, active)?),
-                    None => None,
-                };
+                let mem_in = state
+                    .memory
+                    .as_ref()
+                    .map(|m| if active == b { Ok(m.clone()) } else { m.narrow(0, 0, active) })
+                    .transpose()?;
                 let prev_in = valid_prev
                     .map(|p| if active == b { Ok(p.clone()) } else { p.narrow(0, 0, active) })
                     .transpose()?;
@@ -235,9 +233,7 @@ pub(crate) fn extract_batched_slots_rl_features(
     fast_future: bool,
     mode: OmniRlFeatureMode,
 ) -> Result<OmniRlFeatures> {
-    if slots.is_empty() {
-        return Err(OmniError::Invalid("extract_batched_slots_rl_features: slots cannot be empty".into()));
-    }
+    ensure_omni!(!slots.is_empty(), "extract_batched_slots_rl_features: slots cannot be empty");
     if slots.iter().enumerate().all(|(i, &s)| s == i) {
         return extract_batched_rl_features(omni, state, None, slots.len(), fast_future, mode);
     }
@@ -256,11 +252,7 @@ pub(crate) fn extract_batched_slots_rl_features(
             if !dev.is_cpu() {
                 idx = idx.to_device(dev)?;
             }
-            let fp_sel = FuturePyramid {
-                f3: fp.f3.index_select(0, &idx)?,
-                f4: fp.f4.index_select(0, &idx)?,
-                f5: fp.f5.index_select(0, &idx)?,
-            };
+            let fp_sel = map_future_pyramid(fp, |t| Ok(t.index_select(0, &idx)?))?;
             let mem_sel = state.memory.as_ref().map(|m| m.index_select(0, &idx)).transpose()?;
             let prev_sel = valid_prev.map(|p| p.index_select(0, &idx)).transpose()?;
             return extract_rl_features_from_future_mode(
@@ -490,72 +482,27 @@ pub(crate) fn evaluate_mixed_omni_trajectories<M: OmniModel>(
 mod tests {
     use folo_core::rng::Rng;
     use folo_core::{Tensor, no_grad};
-    use folo_data::Image;
     use folo_data::world::Action;
     use folo_nn::Module;
-    use folo_world::{OdeSolver, SampleConfig, WorldActionConfig};
+    use folo_world::{OdeSolver, SampleConfig};
 
     use super::{extract_batched_rl_features, extract_batched_slots_rl_features, extract_states_rl_features};
-    use crate::config::{OmniModelConfig, OmniScale};
     use crate::engine::{BatchedOmniRolloutEngine, BatchedPriorMode};
     use crate::model::{FoloOmniModel, FuturePyramid};
     use crate::rl::features::{extract_rl_features_for_batched_slots, extract_rl_features_from_states};
     use crate::rl::{
         OmniRlFeatureMode, extract_rl_features_from_batched_state_mode, extract_rl_features_from_future_mode,
     };
-
-    fn make_img(phase: u8) -> Image {
-        let mut data = Vec::with_capacity(32 * 32 * 3);
-        for y in 0..32u32 {
-            for x in 0..32u32 {
-                data.extend_from_slice(&[
-                    ((x * 7 + phase as u32 * 19) & 0xFF) as u8,
-                    ((y * 11 + phase as u32 * 31) & 0xFF) as u8,
-                    (((x + y) * 5 + phase as u32 * 13) & 0xFF) as u8,
-                ]);
-            }
-        }
-        Image { width: 32, height: 32, data }
-    }
+    use crate::test_util::{make_img, max_diff, perturb_zero_inits, tiny_disc_cfg};
 
     fn make_model(object_prior: bool, seed: u64) -> FoloOmniModel {
         let mut rng = Rng::seed(seed);
-        let cfg = OmniModelConfig::new(
-            OmniScale::TinyTest,
-            [32, 32],
-            3,
-            2,
-            WorldActionConfig::Discrete { num_actions: 4 },
-        )
-        .with_memory_channels(8)
-        .with_reward_done(true)
-        .with_object_prior(object_prior);
+        let cfg =
+            tiny_disc_cfg(3).with_memory_channels(8).with_reward_done(true).with_object_prior(object_prior);
         let m = FoloOmniModel::new(cfg, &mut rng).unwrap();
-        {
-            let _ng = no_grad();
-            for (n, p) in m.named_parameters() {
-                if n.contains("spatial_proj.")
-                    || n.contains("cond_fc2.")
-                    || n.contains("out_conv.")
-                    || n.contains("film.proj.")
-                    || n.contains("fuse_out.")
-                    || n.ends_with(".gamma")
-                {
-                    p.copy_from(&Tensor::randn(p.dims(), 0.0, 0.15, &mut rng)).unwrap();
-                }
-            }
-        }
+        perturb_zero_inits(&m, 0.15, false, &mut rng);
         m.eval();
         m
-    }
-
-    fn max_diff(a: &Tensor, b: &Tensor) -> f32 {
-        a.to_vec::<f32>()
-            .unwrap()
-            .iter()
-            .zip(b.to_vec::<f32>().unwrap())
-            .map(|(x, y)| (x - y).abs())
-            .fold(0.0f32, f32::max)
     }
 
     #[test]
@@ -591,19 +538,12 @@ mod tests {
                         .as_tensor()
                 ) < 1e-6
             );
-            let (b0, b2, b3) = (
-                e_np.state().branch_state(0).unwrap(),
-                e_np.state().branch_state(2).unwrap(),
-                e_np.state().branch_state(3).unwrap(),
-            );
+            let bs: Vec<_> = [0, 2, 3].map(|i| e_np.state().branch_state(i).unwrap()).into();
+            let refs: Vec<_> = bs.iter().collect();
             assert!(
                 max_diff(
-                    extract_states_rl_features(e_np.omni_model(), &[&b0, &b2, &b3], true, mode)
-                        .unwrap()
-                        .as_tensor(),
-                    extract_rl_features_from_states(e_np.omni_model(), &[&b0, &b2, &b3], mode)
-                        .unwrap()
-                        .as_tensor()
+                    extract_states_rl_features(e_np.omni_model(), &refs, true, mode).unwrap().as_tensor(),
+                    extract_rl_features_from_states(e_np.omni_model(), &refs, mode).unwrap().as_tensor()
                 ) < 1e-6
             );
 
@@ -612,15 +552,10 @@ mod tests {
                 .with_prior_mode(BatchedPriorMode::FuturePyramidReuse);
             e_fp.reset_broadcast(&frames, &[], Some(7)).unwrap();
             let _ = e_fp.step_batch_latents(&acts).unwrap();
-            let (s0b, s1b, s3b) = (
-                e_fp.state().branch_state(0).unwrap(),
-                e_fp.state().branch_state(1).unwrap(),
-                e_fp.state().branch_state(3).unwrap(),
-            );
+            let bs2: Vec<_> = [0, 1, 3].map(|i| e_fp.state().branch_state(i).unwrap()).into();
+            let refs2: Vec<_> = bs2.iter().collect();
             assert_eq!(
-                extract_states_rl_features(e_fp.omni_model(), &[&s0b, &s1b, &s3b], true, mode)
-                    .unwrap()
-                    .batch_size(),
+                extract_states_rl_features(e_fp.omni_model(), &refs2, true, mode).unwrap().batch_size(),
                 3
             );
             let st1 = e_fp.step_batch_latents(&acts).unwrap();

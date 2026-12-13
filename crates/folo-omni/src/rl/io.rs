@@ -14,7 +14,7 @@ use folo_nn::io::{CustomMetadata, FileKind, FileMetadata, FoloFile, TaskKind, wr
 use folo_world::WorldActionConfig;
 use serde::{Deserialize, Serialize};
 
-use crate::error::{OmniError, Result};
+use crate::error::{OmniError, Result, ensure_omni};
 
 use super::config::{OmniActorCriticConfig, OmniRlFeatureMode};
 use super::model::{OmniActorCritic, validate_action_space_compat};
@@ -83,24 +83,20 @@ impl OmniActorCriticMeta {
     /// Validate family, spec version (`1` or `2`), actor-critic config, action space compatibility,
     /// and normalizer.
     pub fn validate(&self) -> Result<()> {
-        if self.family != OMNI_RL_FAMILY {
-            return Err(OmniError::Invalid(format!(
-                "unsupported omni-rl family `{}` (expected `{OMNI_RL_FAMILY}`)",
-                self.family
-            )));
-        }
-        if self.spec != OMNI_RL_FORMAT_SPEC_V1 && self.spec != OMNI_RL_FORMAT_SPEC {
-            return Err(OmniError::Invalid(format!(
-                "unsupported omni-rl format spec {} (expected {OMNI_RL_FORMAT_SPEC_V1} or {OMNI_RL_FORMAT_SPEC})",
-                self.spec
-            )));
-        }
-        if self.spec == OMNI_RL_FORMAT_SPEC_V1 && requires_v2_spec(&self.config) {
-            return Err(OmniError::Invalid(
-                "omni-rl format spec 1 cannot enable v2 fields (feature_mode != legacy_pool, simnorm_groups > 0, or use_q_critic); use spec 2"
-                    .into(),
-            ));
-        }
+        ensure_omni!(
+            self.family == OMNI_RL_FAMILY,
+            "unsupported omni-rl family `{}` (expected `{OMNI_RL_FAMILY}`)",
+            self.family
+        );
+        ensure_omni!(
+            self.spec == OMNI_RL_FORMAT_SPEC_V1 || self.spec == OMNI_RL_FORMAT_SPEC,
+            "unsupported omni-rl format spec {} (expected {OMNI_RL_FORMAT_SPEC_V1} or {OMNI_RL_FORMAT_SPEC})",
+            self.spec
+        );
+        ensure_omni!(
+            self.spec != OMNI_RL_FORMAT_SPEC_V1 || !requires_v2_spec(&self.config),
+            "omni-rl format spec 1 cannot enable v2 fields (feature_mode != legacy_pool, simnorm_groups > 0, or use_q_critic); use spec 2"
+        );
         self.config.validate()?;
         validate_action_space_compat(&self.config.action, &self.action_space, "OmniActorCriticMeta")?;
         self.return_normalizer.validate()?;
@@ -147,12 +143,11 @@ pub fn load_omni_actor_critic_from_bytes(
 }
 
 fn parse_meta_from_file(file: &FoloFile) -> Result<OmniActorCriticMeta> {
-    if file.task() != omni_rl_task_kind() {
-        return Err(OmniError::Invalid(format!(
-            "expected folo.task = `{OMNI_RL_TASK}`, found `{}`",
-            file.task()
-        )));
-    }
+    ensure_omni!(
+        file.task() == omni_rl_task_kind(),
+        "expected folo.task = `{OMNI_RL_TASK}`, found `{}`",
+        file.task()
+    );
     let cm = file
         .as_custom_metadata()
         .ok_or_else(|| OmniError::Invalid("omni-rl .folo file is missing CustomMetadata".into()))?;

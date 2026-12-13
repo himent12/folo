@@ -14,17 +14,21 @@ mod sampler_and_hoist;
 mod speed_and_temporal_plans;
 
 pub use common::{
-    assert_bits_eq, assert_close, gpu, gpu_plan_lock, make_test_image, make_tiny_latent_model,
-    make_tiny_model, max_abs_diff, perturb_zero_inits, to_cpu_f32,
+    assert_bits_eq, assert_close, clone_eval_on, cont_space, disc_space, gpu, gpu_plan_lock, make_test_image,
+    make_tiny_latent_model, make_tiny_model, max_abs_diff, perturb_zero_inits, sample_euler, small_ac_cfg,
+    tiny_disc_cfg, to_cpu_f32, with_named_params,
 };
 
+use folo_api::OmniPlanObjective;
 use folo_core::rng::Rng;
 use folo_core::{DType, Device, Tensor, no_grad};
+use folo_data::world::Action;
 use folo_nn::Module;
-use folo_vision::nms::Detection;
-use folo_world::SymlogTwoHot;
+use folo_vision::model::v2::DEFAULT_IOU_FUSION_ALPHA;
+use folo_vision::nms::{Detection, NmsConfig};
+use folo_world::SampleConfig;
 
-use folo_omni::{FoloOmniModel, OmniActorCritic, OmniActorCriticConfig};
+use folo_omni::{FoloOmniModel, OmniActorCritic, TemporalDetectEngine};
 
 pub fn gpu_supports_f16(dev: Device) -> bool {
     folo_gpu::context_for(dev).is_some_and(|ctx| ctx.caps().shader_f16)
@@ -59,34 +63,46 @@ pub fn tensor_max_abs(a: &Tensor, b: &Tensor) -> f32 {
     max_abs_diff(&to_cpu_f32(a), &to_cpu_f32(b))
 }
 
-pub fn clone_eval_on(base: &FoloOmniModel, dev: Device, dt: DType) -> FoloOmniModel {
-    let mut m = base.clone_weights().unwrap();
-    if dt != DType::F32 {
-        m.to_dtype(dt).unwrap();
-    }
-    if !dev.is_cpu() {
-        m.to_device(dev).unwrap();
-    }
-    m.eval();
-    m
+pub fn disc_acts(ids: &[u32]) -> Vec<Action> {
+    ids.iter().copied().map(Action::Discrete).collect()
+}
+
+pub fn neural_obj() -> Vec<OmniPlanObjective> {
+    vec![OmniPlanObjective::NeuralReward { weight: 1.0 }]
+}
+
+pub fn td_pair(
+    base: &FoloOmniModel,
+    dev: Device,
+    dt: DType,
+    scfg: Option<SampleConfig>,
+    nms: &NmsConfig,
+) -> (TemporalDetectEngine<FoloOmniModel>, TemporalDetectEngine<FoloOmniModel>) {
+    let mk = || {
+        let m = clone_eval_on(base, dev, dt);
+        match scfg {
+            Some(sc) => {
+                TemporalDetectEngine::with_sample_config(m, sc, nms.clone(), DEFAULT_IOU_FUSION_ALPHA)
+            }
+            None => TemporalDetectEngine::new(m, nms.clone(), DEFAULT_IOU_FUSION_ALPHA),
+        }
+        .unwrap()
+    };
+    let (p, e) = (mk(), mk());
+    e.set_plans_enabled(false);
+    (p, e)
 }
 
 pub fn boost_cls_bias(model: &FoloOmniModel, val: f32) {
-    let _ng = no_grad();
-    for (name, p) in model.named_parameters() {
+    with_named_params(model, |name, p| {
         if name.contains("detect_head.cls.") && name.ends_with(".out.bias") {
-            folo_nn::init::constant_(&p, val).unwrap();
+            folo_nn::init::constant_(p, val).unwrap();
         }
-    }
+    });
 }
 
 pub fn make_perturbed_actor_critic(model: &FoloOmniModel, seed: u64, bias_val: f32) -> OmniActorCritic {
-    let ac_cfg = OmniActorCriticConfig::for_model(model.config())
-        .with_hidden_dim(24)
-        .with_num_layers(1)
-        .with_num_critics(2)
-        .with_twohot(SymlogTwoHot::new(21, 10.0).unwrap());
-    let ac = OmniActorCritic::new(ac_cfg, &mut Rng::seed(seed)).unwrap();
+    let ac = OmniActorCritic::new(small_ac_cfg(model.config(), 24, 1, 2, 21), &mut Rng::seed(seed)).unwrap();
     {
         let _ng = no_grad();
         for nt in ac.critics.named_tensors() {

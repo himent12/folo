@@ -17,7 +17,7 @@ use folo_vision::model::HeadMode;
 use folo_vision::model::v2::{HeadOutputV2, iou_quality_loss};
 
 use super::loss_helpers::match_dtype;
-use crate::error::{OmniError, Result};
+use crate::error::{Result, ensure_omni};
 
 fn to_gpu_loss_settings(cfg: &LossConfig) -> folo_gpu::detect::LossSettings {
     let t = &cfg.tal;
@@ -292,22 +292,22 @@ pub(super) fn compute_heads_detection_losses_batched(
         return Ok(Vec::new());
     }
     for (i, (_, targets)) in heads.iter().enumerate() {
-        if targets.is_empty() {
-            return Err(OmniError::Invalid(format!(
-                "compute_heads_detection_losses_batched: empty targets for head {i}"
-            )));
-        }
+        ensure_omni!(
+            !targets.is_empty(),
+            "compute_heads_detection_losses_batched: empty targets for head {i}"
+        );
     }
 
     let gpu_ctx = heads
         .iter()
         .find_map(|(h, _)| folo_gpu::context_for(h.box_raw.device()).map(|c| (h.box_raw.device(), c)));
     let Some((gpu_dev, ctx)) = gpu_ctx else {
-        let mut out = Vec::with_capacity(heads.len());
-        for &(head, targets) in heads {
-            out.push(compute_head_detection_loss_host(head, targets, loss_cfg, iou_loss_weight, o2m_w)?);
-        }
-        return Ok(out);
+        return heads
+            .iter()
+            .map(|&(head, targets)| {
+                compute_head_detection_loss_host(head, targets, loss_cfg, iou_loss_weight, o2m_w)
+            })
+            .collect();
     };
 
     let caps = ctx.caps();
@@ -450,12 +450,8 @@ pub(super) fn compute_heads_detection_losses_batched(
                     None
                 };
 
-                let o2m_ok = o2m_stats[6] == 0.0
-                    && o2m_stats[0].is_finite()
-                    && o2m_stats[1].is_finite()
-                    && o2m_stats[2].is_finite()
-                    && o2m_stats[3].is_finite();
-                if !o2m_ok {
+                let stats_ok = |st: &[f32]| st[6] == 0.0 && st[..4].iter().all(|v| v.is_finite());
+                if !stats_ok(&o2m_stats) {
                     results[p.slot] = Some(HeadDetLoss {
                         tensor: Tensor::scalar(f32::NAN).to_device(gpu_dev)?,
                         known_finite: false,
@@ -464,13 +460,7 @@ pub(super) fn compute_heads_detection_losses_batched(
                 }
 
                 let mut total = if let Some(o2o) = p.o2o_loss {
-                    let st = o2o_stats.expect("o2o stats");
-                    let o2o_ok = st[6] == 0.0
-                        && st[0].is_finite()
-                        && st[1].is_finite()
-                        && st[2].is_finite()
-                        && st[3].is_finite();
-                    if !o2o_ok {
+                    if !stats_ok(&o2o_stats.expect("o2o stats")) {
                         results[p.slot] = Some(HeadDetLoss {
                             tensor: Tensor::scalar(f32::NAN).to_device(gpu_dev)?,
                             known_finite: false,
@@ -544,9 +534,7 @@ fn compute_head_detection_loss_host(
     o2m_w: f32,
 ) -> Result<HeadDetLoss> {
     let b = targets.len();
-    if b == 0 {
-        return Err(OmniError::Invalid("compute_head_detection_loss: empty batch".into()));
-    }
+    ensure_omni!(b > 0, "compute_head_detection_loss: empty batch");
     let eff_cfg = LossConfig { reg_max: head.reg_max, ..*loss_cfg };
     let primary_cfg =
         if head.mode == HeadMode::O2o && head.o2o.is_none() { eff_cfg.o2o_branch(true) } else { eff_cfg };
@@ -691,34 +679,20 @@ mod tests {
         );
         let caps = ctx.caps();
         let max_sb = caps.max_buffer_size.min(caps.max_storage_buffer_binding_size);
-        assert!(head_gpu_fused_supported(
-            &h0_g,
-            &targets,
-            &lcfg,
-            gpu_dev,
-            caps.max_workgroups_per_dim,
-            caps.max_workgroup_storage,
-            max_sb
-        ));
-        assert!(!head_gpu_fused_supported(
-            &h1_g,
-            &targets,
-            &lcfg,
-            gpu_dev,
-            caps.max_workgroups_per_dim,
-            caps.max_workgroup_storage,
-            max_sb
-        ));
+        let gpu_ok = |h: &HeadOutputV2| {
+            head_gpu_fused_supported(
+                h,
+                &targets,
+                &lcfg,
+                gpu_dev,
+                caps.max_workgroups_per_dim,
+                caps.max_workgroup_storage,
+                max_sb,
+            )
+        };
+        assert!(gpu_ok(&h0_g) && !gpu_ok(&h1_g));
         let h0_bad_o2o = mk(h0_g.box_raw.clone(), h0_g.cls_raw.clone(), 16, 4, Some((b0, c0)));
-        assert!(!head_gpu_fused_supported(
-            &h0_bad_o2o,
-            &targets,
-            &lcfg,
-            gpu_dev,
-            caps.max_workgroups_per_dim,
-            caps.max_workgroup_storage,
-            max_sb
-        ));
+        assert!(!gpu_ok(&h0_bad_o2o));
 
         let c_res =
             compute_heads_detection_losses_batched(&[(&h0_c, &targets), (&h1_c, &targets)], &lcfg, 0.0, 0.5)

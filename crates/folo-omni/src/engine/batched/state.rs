@@ -7,7 +7,7 @@ use folo_data::world::DoneFlag;
 use folo_world::codec::{neg_one_tensor_to_image_checked, tensor_all_finite};
 use folo_world::neg_one_tensor_to_image;
 
-use crate::error::{OmniError, Result};
+use crate::error::{OmniError, Result, ensure_omni};
 use crate::model::{FoloOmniModel, FuturePyramid};
 
 use super::super::helpers::{
@@ -232,19 +232,17 @@ impl BatchedOmniState {
     /// [`OmniRolloutState`].
     pub fn branch_state(&self, branch: usize) -> Result<OmniRolloutState> {
         let ctx_b = self.context.dims().first().copied().unwrap_or(0);
-        if self.batch_size == 0 || ctx_b != self.batch_size {
-            return Err(OmniError::Invalid(format!(
-                "BatchedOmniState::branch_state: inconsistent batch_size {} vs context dims {:?}",
-                self.batch_size,
-                self.context.dims()
-            )));
-        }
-        if branch >= self.batch_size {
-            return Err(OmniError::Invalid(format!(
-                "BatchedOmniState::branch_state: branch {branch} out of range 0..{}",
-                self.batch_size
-            )));
-        }
+        ensure_omni!(
+            self.batch_size > 0 && ctx_b == self.batch_size,
+            "BatchedOmniState::branch_state: inconsistent batch_size {} vs context dims {:?}",
+            self.batch_size,
+            self.context.dims()
+        );
+        ensure_omni!(
+            branch < self.batch_size,
+            "BatchedOmniState::branch_state: branch {branch} out of range 0..{}",
+            self.batch_size
+        );
         let _ng = no_grad();
         let slice = |t: &Tensor| ensure_tight_dense(&t.narrow(0, branch, 1)?);
         Ok(OmniRolloutState {
@@ -301,12 +299,11 @@ impl BatchedOmniStep {
         };
         check_wasm_gpu_readback(t.device(), "BatchedOmniStep::rewards")?;
         let b = self.batch_size();
-        if b == 0 || (t.dims() != [b, 1] && t.dims() != [b]) {
-            return Err(OmniError::Invalid(format!(
-                "BatchedOmniStep::rewards: expected shape [{b}, 1] or [{b}], got {:?}",
-                t.dims()
-            )));
-        }
+        ensure_omni!(
+            b > 0 && (t.dims() == [b, 1] || t.dims() == [b]),
+            "BatchedOmniStep::rewards: expected shape [{b}, 1] or [{b}], got {:?}",
+            t.dims()
+        );
         let vals = t.to_dtype(DType::F32)?.to_device(Device::Cpu)?.to_vec::<f32>()?;
         Ok(Some(decode_symlog_rewards(&vals, "BatchedOmniStep::rewards")?))
     }
@@ -335,11 +332,10 @@ impl BatchedOmniStep {
             .iter()
             .enumerate()
             .map(|(branch, &[l0, l1])| {
-                if !l0.is_finite() || !l1.is_finite() {
-                    return Err(OmniError::Invalid(format!(
-                        "BatchedOmniStep::dones: branch {branch} contains non-finite logits ({l0}, {l1})"
-                    )));
-                }
+                ensure_omni!(
+                    l0.is_finite() && l1.is_finite(),
+                    "BatchedOmniStep::dones: branch {branch} contains non-finite logits ({l0}, {l1})"
+                );
                 Ok(if l1 > l0 { DoneFlag::Terminated } else { DoneFlag::Running })
             })
             .collect::<Result<Vec<_>>>()
@@ -378,11 +374,10 @@ impl BatchedOmniStep {
                 frames.dims()
             ))
         })?;
-        if b == 0 || c != 3 || h == 0 || w == 0 {
-            return Err(OmniError::Invalid(format!(
-                "BatchedOmniStep::frame_images: invalid shape [{b}, {c}, {h}, {w}]"
-            )));
-        }
+        ensure_omni!(
+            b > 0 && c == 3 && h > 0 && w > 0,
+            "BatchedOmniStep::frame_images: invalid shape [{b}, {c}, {h}, {w}]"
+        );
         let vals = frames.to_dtype(DType::F32)?.to_device(Device::Cpu)?.to_vec::<f32>()?;
         let plane = h * w;
         let stride = 3 * plane;
@@ -412,11 +407,10 @@ impl BatchedOmniStep {
         decode_rewards: bool,
     ) -> Result<ActiveBatchScores> {
         let b = self.batch_size();
-        if active_branches > b {
-            return Err(OmniError::Invalid(format!(
-                "BatchedOmniStep::extract_active_scores: active_branches ({active_branches}) > batch_size ({b})"
-            )));
-        }
+        ensure_omni!(
+            active_branches <= b,
+            "BatchedOmniStep::extract_active_scores: active_branches ({active_branches}) > batch_size ({b})"
+        );
         if active_branches == 0 {
             return Ok(ActiveBatchScores {
                 rewards: Vec::new(),
@@ -486,12 +480,11 @@ impl BatchedOmniStep {
         };
         check_wasm_gpu_readback(t.device(), &format!("BatchedOmniStep::{caller}"))?;
         let b = self.batch_size();
-        if b == 0 || t.dims() != [b, 2] {
-            return Err(OmniError::Invalid(format!(
-                "BatchedOmniStep::{caller}: expected done_logits shape [{b}, 2], got {:?}",
-                t.dims()
-            )));
-        }
+        ensure_omni!(
+            b > 0 && t.dims() == [b, 2],
+            "BatchedOmniStep::{caller}: expected done_logits shape [{b}, 2], got {:?}",
+            t.dims()
+        );
         Ok(Some(t.to_dtype(DType::F32)?.to_device(Device::Cpu)?.to_vec::<f32>()?))
     }
 
@@ -507,16 +500,8 @@ impl BatchedOmniStep {
                 frames.dims()
             ))
         })?;
-        if c != 3 {
-            return Err(OmniError::Invalid(format!(
-                "BatchedOmniStep::{caller}: expected 3 channels, got {c}"
-            )));
-        }
-        if branch >= b {
-            return Err(OmniError::Invalid(format!(
-                "BatchedOmniStep::{caller}: branch {branch} out of range 0..{b}"
-            )));
-        }
+        ensure_omni!(c == 3, "BatchedOmniStep::{caller}: expected 3 channels, got {c}");
+        ensure_omni!(branch < b, "BatchedOmniStep::{caller}: branch {branch} out of range 0..{b}");
         Ok(frames)
     }
 }

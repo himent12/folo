@@ -9,7 +9,7 @@ use folo_world::BottleneckAttnBlock;
 
 use super::ops::{ConvGnSilu, GnResBlock, run_attn_block, run_gn_res_block, spatial_max_safe};
 use crate::config::OmniModelConfig;
-use crate::error::{OmniError, Result};
+use crate::error::{OmniError, Result, ensure_omni};
 
 /// Compact feature pyramid containing only the levels consumed by [`super::neck::OmniNeck`]
 /// (`s2, p3, p4, p5`) plus `scene_vec`, dropping full-res `s0` and half-res `s1` immediately
@@ -151,23 +151,15 @@ impl OmniPerceptionEncoder {
         let down2 = ConvGnSilu::new(c1, c2, 3, 2, 1, groups, rng)?;
         let stage2 = Arc::new(GnResBlock::new(c2, c2, groups, rng)?);
 
+        let mk_stage = |c: usize, rng: &mut Rng| -> Result<Vec<Arc<GnResBlock>>> {
+            (0..n_blk).map(|_| Ok(Arc::new(GnResBlock::new(c, c, groups, rng)?))).collect()
+        };
         let down3 = ConvGnSilu::new(c2, c3, 3, 2, 1, groups, rng)?;
-        let mut stage3 = Vec::with_capacity(n_blk);
-        for _ in 0..n_blk {
-            stage3.push(Arc::new(GnResBlock::new(c3, c3, groups, rng)?));
-        }
-
+        let stage3 = mk_stage(c3, rng)?;
         let down4 = ConvGnSilu::new(c3, c4, 3, 2, 1, groups, rng)?;
-        let mut stage4 = Vec::with_capacity(n_blk);
-        for _ in 0..n_blk {
-            stage4.push(Arc::new(GnResBlock::new(c4, c4, groups, rng)?));
-        }
-
+        let stage4 = mk_stage(c4, rng)?;
         let down5 = ConvGnSilu::new(c4, c5, 3, 2, 1, groups, rng)?;
-        let mut stage5 = Vec::with_capacity(n_blk);
-        for _ in 0..n_blk {
-            stage5.push(Arc::new(GnResBlock::new(c5, c5, groups, rng)?));
-        }
+        let stage5 = mk_stage(c5, rng)?;
 
         let sppf = OmniSppf::new(c5, groups, rng)?;
         let head_dim = c5 / spec.attn_heads;
@@ -208,17 +200,15 @@ impl OmniPerceptionEncoder {
                 x.dims()
             ))
         })?;
-        if c != self.in_channels {
-            return Err(OmniError::Invalid(format!(
-                "OmniPerceptionEncoder: expected {} input channels, got {c}",
-                self.in_channels
-            )));
-        }
-        if h < 32 || w < 32 || !h.is_multiple_of(32) || !w.is_multiple_of(32) {
-            return Err(OmniError::Invalid(format!(
-                "OmniPerceptionEncoder: spatial size {h}x{w} must be >= 32 and divisible by 32"
-            )));
-        }
+        ensure_omni!(
+            c == self.in_channels,
+            "OmniPerceptionEncoder: expected {} input channels, got {c}",
+            self.in_channels
+        );
+        ensure_omni!(
+            h >= 32 && w >= 32 && h.is_multiple_of(32) && w.is_multiple_of(32),
+            "OmniPerceptionEncoder: spatial size {h}x{w} must be >= 32 and divisible by 32"
+        );
         Ok(())
     }
 
@@ -330,10 +320,11 @@ impl Module for OmniPerceptionEncoder {
 #[cfg(test)]
 mod tests {
     use folo_core::rng::Rng;
-    use folo_core::{DType, Device, Tensor, no_grad, with_autocast};
+    use folo_core::{DType, Tensor, no_grad, with_autocast};
     use folo_nn::{Forward, Module};
 
     use super::OmniSppf;
+    use crate::test_util::{gpu, max_diff, to_cpu_f32};
 
     #[test]
     fn omni_sppf_conv2d_act_cat_parity_cpu_and_gpu_amp() {
@@ -359,16 +350,10 @@ mod tests {
             yr.mul(&w).unwrap().mean_all().unwrap().backward().unwrap(),
         );
         for (_, p) in sppf.named_parameters() {
-            let a = gg.get(&p).unwrap().to_vec::<f32>().unwrap();
-            let b = gr.get(&p).unwrap().to_vec::<f32>().unwrap();
-            assert!(a.iter().zip(&b).all(|(x, y)| (x - y).abs() < 1e-5));
+            assert!(max_diff(gg.get(&p).unwrap(), gr.get(&p).unwrap()) < 1e-5);
         }
 
-        let Ok(ctx) = folo_gpu::GpuContext::shared() else { return };
-        if ctx.summary().device_type == "Cpu" && std::env::var("FOLO_GPU_TEST_SOFTWARE").is_err() {
-            return;
-        }
-        let Ok(dev) = folo_gpu::init() else { return };
+        let Some(dev) = gpu() else { return };
         let mut sg = OmniSppf::new(16, 4, &mut Rng::seed(1101)).unwrap();
         sg.to_device(dev).unwrap();
         let xg = x.to_device(dev).unwrap();
@@ -376,15 +361,7 @@ mod tests {
             let _ng = no_grad();
             sg.forward(&xg).unwrap()
         };
-        assert!(
-            yge.to_device(Device::Cpu)
-                .unwrap()
-                .to_vec::<f32>()
-                .unwrap()
-                .iter()
-                .zip(yr.to_vec::<f32>().unwrap())
-                .all(|(a, b)| (a - b).abs() < 3e-4)
-        );
+        assert!(max_diff(&yge, &yr) < 3e-4);
         if folo_core::backend::computes_f16(dev) {
             let xa = xg.to_dtype(DType::F16).unwrap().detach().requires_grad_();
             let ya = with_autocast(true, || sg.forward(&xa).unwrap());
@@ -402,15 +379,7 @@ mod tests {
                 .unwrap();
             for (_, p) in sg.named_parameters() {
                 let g = ga.get(&p).unwrap();
-                assert!(
-                    g.dtype() == DType::F32
-                        && g.to_device(Device::Cpu)
-                            .unwrap()
-                            .to_vec::<f32>()
-                            .unwrap()
-                            .iter()
-                            .all(|v| v.is_finite())
-                );
+                assert!(g.dtype() == DType::F32 && to_cpu_f32(g).iter().all(|v| v.is_finite()));
             }
         }
     }

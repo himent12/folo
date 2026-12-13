@@ -10,7 +10,7 @@ use folo_world::BatchedNoiseMode;
 
 use crate::engine::helpers::{future_pyramid_pixel_hw, init_memory};
 use crate::engine::{BatchedOmniRolloutEngine, BatchedOmniState, OmniModel, OmniRolloutState};
-use crate::error::{OmniError, Result};
+use crate::error::{OmniError, Result, ensure_omni};
 use crate::model::fast_infer::host_tensor_to_f32_vec;
 use crate::model::ops::match_dtype;
 use crate::planner::OmniPlanner;
@@ -254,19 +254,16 @@ impl<M: OmniModel> OmniRlTrainer<M> {
 
         let mut to_download: Vec<&Tensor> = Vec::with_capacity(4);
         let rew_dl_idx = rew_cat_opt.as_ref().map(|t| {
-            let idx = to_download.len();
             to_download.push(t);
-            idx
+            to_download.len() - 1
         });
         let done_dl_idx = done_cat_opt.as_ref().map(|t| {
-            let idx = to_download.len();
             to_download.push(t);
-            idx
+            to_download.len() - 1
         });
         let cur_dl_idx = curiosity_dev_opt.as_ref().map(|(_, t)| {
-            let idx = to_download.len();
             to_download.push(t);
-            idx
+            to_download.len() - 1
         });
         let v_dl_idx = to_download.len();
         to_download.push(&v_packed_dev);
@@ -298,11 +295,10 @@ impl<M: OmniModel> OmniRlTrainer<M> {
                     let mut out = Vec::with_capacity(b);
                     for bi in 0..b {
                         let (l0, l1) = (slice[2 * bi] as f64, slice[2 * bi + 1] as f64);
-                        if !l0.is_finite() || !l1.is_finite() {
-                            return Err(OmniError::Invalid(format!(
-                                "done logits must be finite at lane {bi}: [{l0}, {l1}]"
-                            )));
-                        }
+                        ensure_omni!(
+                            l0.is_finite() && l1.is_finite(),
+                            "done logits must be finite at lane {bi}: [{l0}, {l1}]"
+                        );
                         let diff = l1 - l0;
                         let p_alive = if diff >= 0.0 {
                             let e = (-diff).exp();

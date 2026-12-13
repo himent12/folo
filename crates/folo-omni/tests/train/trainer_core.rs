@@ -2,7 +2,6 @@
 //! `sota_v2`, adaptive balance, perceptual, VisionOnly), and GPU F16 AMP smoke tests.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 
 use folo_api::OmniTrainMode;
 use folo_core::rng::Rng;
@@ -23,8 +22,8 @@ use folo_vision::loss::{ImageTargets, LossConfig, detection_loss};
 use folo_world::{OdeSolver, SampleConfig, WorldActionConfig, WorldOptimizerChoice};
 
 use crate::{
-    assert_models_bit_identical, common, joint_cfg, make_arena_world_ds, make_tiny_vision_ds,
-    tiny_arena_model_cfg, vision_cfg,
+    assert_models_bit_identical, common, joint_cfg, make_arena_world_ds, make_tiny_vision_ds, new_model,
+    new_vision_tr, new_world_tr, resume_vis_cfg, run_until_epoch, tiny_arena_model_cfg, vision_cfg,
 };
 
 #[test]
@@ -107,8 +106,9 @@ fn convergence_joint_sota_v2_vision_only_self_supervised_and_occlusion_recovery(
         objective: sota_obj,
         ..joint_cfg(24, 8, 8804)
     };
-    let mut sota_tr = OmniTrainer::new_world(
-        FoloOmniModel::new(mcfg.clone().with_reward_done(false), &mut Rng::seed(8803)).unwrap(),
+    let mut sota_tr = new_world_tr(
+        mcfg.clone().with_reward_done(false),
+        8803,
         train_ds.clone(),
         Some(train_ds),
         sota_cfg,
@@ -150,14 +150,8 @@ fn convergence_joint_sota_v2_vision_only_self_supervised_and_occlusion_recovery(
         },
         ..joint_cfg(18, 4, 19)
     };
-    let mut occ_tr = OmniTrainer::new_world(
-        FoloOmniModel::new(mcfg.clone().with_reward_done(false), &mut Rng::seed(5)).unwrap(),
-        occ_ds.clone(),
-        None,
-        occ_cfg,
-        None,
-    )
-    .unwrap();
+    let mut occ_tr =
+        new_world_tr(mcfg.clone().with_reward_done(false), 5, occ_ds.clone(), None, occ_cfg, None).unwrap();
     occ_tr.run(None, None).unwrap();
     let trained = occ_tr.into_model();
     trained.eval();
@@ -249,8 +243,9 @@ fn convergence_joint_sota_v2_vision_only_self_supervised_and_occlusion_recovery(
     let vdir = TestDir::new("omni-visonly-ds");
     let vrun = TestDir::new("omni-visonly-run");
     let (vtrain, vval, vmcfg) = make_tiny_vision_ds(&vdir, 10, 32, 31);
-    let mut vtr = OmniTrainer::new_vision(
-        FoloOmniModel::new(vmcfg.clone(), &mut Rng::seed(2)).unwrap(),
+    let mut vtr = new_vision_tr(
+        vmcfg.clone(),
+        2,
         vtrain.clone(),
         Some(vval),
         OmniTrainConfig {
@@ -266,7 +261,7 @@ fn convergence_joint_sota_v2_vision_only_self_supervised_and_occlusion_recovery(
             },
             ..vision_cfg(10, 4, 21)
         },
-        Some(vrun.path().to_path_buf()),
+        Some(&vrun),
     )
     .unwrap();
     let vsum = vtr.run(None, None).unwrap();
@@ -281,22 +276,14 @@ fn convergence_joint_sota_v2_vision_only_self_supervised_and_occlusion_recovery(
     let ss_dir = TestDir::new("omni-selfsup-ds");
     let ss_ds = make_arena_world_ds(&ss_dir, 2, 6, false, 88);
     // Joint rejects unboxed world dataset & swapped class order; VisionOnly rejects swapped class order.
-    assert!(
-        OmniTrainer::new_world(
-            FoloOmniModel::new(mcfg.clone(), &mut Rng::seed(1)).unwrap(),
-            ss_ds.clone(),
-            None,
-            joint_cfg(1, 2, 1),
-            None
-        )
-        .is_err()
-    );
+    assert!(new_world_tr(mcfg.clone(), 1, ss_ds.clone(), None, joint_cfg(1, 2, 1), None).is_err());
     let mut sw = mcfg.class_names.clone();
     sw.swap(0, 1);
     let sw_dir = TestDir::new("omni-sw");
     assert!(
-        OmniTrainer::new_world(
-            FoloOmniModel::new(mcfg.clone().with_class_names(sw), &mut Rng::seed(2)).unwrap(),
+        new_world_tr(
+            mcfg.clone().with_class_names(sw),
+            2,
             make_arena_world_ds(&sw_dir, 2, 4, true, 62),
             None,
             joint_cfg(1, 2, 1),
@@ -306,19 +293,11 @@ fn convergence_joint_sota_v2_vision_only_self_supervised_and_occlusion_recovery(
     );
     let mut vsw = vmcfg.class_names.clone();
     vsw.swap(0, 1);
-    assert!(
-        OmniTrainer::new_vision(
-            FoloOmniModel::new(vmcfg.with_class_names(vsw), &mut Rng::seed(3)).unwrap(),
-            vtrain,
-            None,
-            vision_cfg(1, 2, 1),
-            None
-        )
-        .is_err()
-    );
+    assert!(new_vision_tr(vmcfg.with_class_names(vsw), 3, vtrain, None, vision_cfg(1, 2, 1), None).is_err());
 
-    let mut ss_tr = OmniTrainer::new_world(
-        FoloOmniModel::new(mcfg, &mut Rng::seed(3)).unwrap(),
+    let mut ss_tr = new_world_tr(
+        mcfg,
+        3,
         ss_ds,
         None,
         OmniTrainConfig {
@@ -422,32 +401,13 @@ fn bit_exact_cpu_resume_optimizers_sota_v2_perceptual_and_vision_only() {
             objective: objective.clone(),
             ..joint_cfg(4, 4, 77)
         };
-        let mut ta = OmniTrainer::new_world(
-            FoloOmniModel::new(mcfg.clone(), &mut Rng::seed(999)).unwrap(),
-            train_ds.clone(),
-            None,
-            make_cfg(),
-            Some(run_a.path().to_path_buf()),
-        )
-        .unwrap();
+        let mut ta =
+            new_world_tr(mcfg.clone(), 999, train_ds.clone(), None, make_cfg(), Some(&run_a)).unwrap();
         let sum_a = ta.run(None, None).unwrap();
 
-        let mut tb1 = OmniTrainer::new_world(
-            FoloOmniModel::new(mcfg.clone(), &mut Rng::seed(999)).unwrap(),
-            train_ds.clone(),
-            None,
-            make_cfg(),
-            Some(run_b.path().to_path_buf()),
-        )
-        .unwrap();
-        let stop2 = Arc::new(AtomicBool::new(false));
-        let sc = stop2.clone();
-        let mut cb = move |rep: &folo_omni::OmniEpochReport| {
-            if rep.epoch == 2 {
-                sc.store(true, Ordering::Release);
-            }
-        };
-        let sum_b1 = tb1.run(Some(stop2), Some(&mut cb)).unwrap();
+        let mut tb1 =
+            new_world_tr(mcfg.clone(), 999, train_ds.clone(), None, make_cfg(), Some(&run_b)).unwrap();
+        let sum_b1 = run_until_epoch(&mut tb1, 2);
         assert!(sum_b1.stopped && sum_b1.epochs_completed == 2);
         drop(tb1);
 
@@ -490,32 +450,17 @@ fn bit_exact_cpu_resume_optimizers_sota_v2_perceptual_and_vision_only() {
         use_ema: true,
         ..vision_cfg(2, 4, 83)
     };
-    let mut vt1 = OmniTrainer::new_vision(
-        FoloOmniModel::new(vmcfg, &mut Rng::seed(82)).unwrap(),
-        vtrain.clone(),
-        Some(vval.clone()),
-        base_cfg.clone(),
-        Some(vrun.path().to_path_buf()),
-    )
-    .unwrap();
-    let stop1 = Arc::new(AtomicBool::new(false));
-    let sc1 = stop1.clone();
-    let mut cb1 = move |rep: &folo_omni::OmniEpochReport| {
-        if rep.epoch == 1 {
-            sc1.store(true, Ordering::Release);
-        }
-    };
-    let s1 = vt1.run(Some(stop1), Some(&mut cb1)).unwrap();
-    let ep1_vdet = s1.best_val_det_loss.unwrap();
+    let mut vt1 =
+        new_vision_tr(vmcfg, 82, vtrain.clone(), Some(vval.clone()), base_cfg.clone(), Some(&vrun)).unwrap();
+    let ep1_vdet = run_until_epoch(&mut vt1, 1).best_val_det_loss.unwrap();
     drop(vt1);
-    let mut vt2 = OmniTrainer::resume_vision_with_config(
+    let mut vt2 = resume_vis_cfg(
         vrun.path().join("weights/last.folo"),
         OmniTrainConfig { epochs: 3, val_every: 0, ..base_cfg },
         vtrain,
         Some(vval),
-        Some(vrun.path().to_path_buf()),
-    )
-    .unwrap();
+        Some(&vrun),
+    );
     let s2 = vt2.run(None, None).unwrap();
     assert_eq!(s2.best_val_det_loss.map(f32::to_bits), Some(ep1_vdet.to_bits()));
 }
@@ -530,7 +475,7 @@ fn gpu_f16_amp_sota_v2_perceptual_bptt_and_gate_smoke() {
     let train_ds = make_arena_world_ds(&ds_dir, 2, 6, true, 8701);
     let val_ds = make_arena_world_ds(&val_dir, 1, 6, true, 8702);
     let mcfg = tiny_arena_model_cfg(2, 8).with_iou_head(true).with_predictive_fusion(true);
-    let model = FoloOmniModel::new(mcfg, &mut Rng::seed(8703)).unwrap();
+    let model = new_model(mcfg, 8703);
     let ema_check =
         ModelEma::with_power(model.clone_weights().unwrap(), &model, EmaPowerConfig::new(0.0)).unwrap();
     assert!(!ema_check.module().encoder.parameters().iter().any(Tensor::requires_grad));

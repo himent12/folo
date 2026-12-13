@@ -17,8 +17,9 @@ use folo_omni::{
 };
 
 use super::{
-    assert_all_finite, assert_bits_eq, assert_close, assert_max_abs, clone_eval_on, gpu, gpu_plan_lock,
-    gpu_supports_f16, make_test_image, make_tiny_model, max_and_mean_abs_diff, tensor_max_abs,
+    assert_all_finite, assert_bits_eq, assert_close, assert_max_abs, clone_eval_on, disc_acts, gpu,
+    gpu_plan_lock, gpu_supports_f16, make_test_image, make_tiny_model, max_and_mean_abs_diff, tensor_max_abs,
+    tiny_disc_cfg,
 };
 
 fn make_calibrated_model(
@@ -215,18 +216,9 @@ fn ode_hoist_cfg_solvers_actions_zero_std_and_gpu_f32_f16_amp_parity() {
     }
 
     // 3. Zero-std constant-velocity cfg_rescale (0.7 & 1.0) on CPU & GPU F32/F16.
-    let zero_m = FoloOmniModel::new(
-        OmniModelConfig::new(
-            OmniScale::TinyTest,
-            [32, 32],
-            3,
-            2,
-            WorldActionConfig::Discrete { num_actions: 4 },
-        )
-        .with_memory_channels(8),
-        &mut Rng::seed(2050),
-    )
-    .unwrap();
+    let zero_m =
+        FoloOmniModel::new(tiny_disc_cfg([32, 32], 3, 2, 4).with_memory_channels(8), &mut Rng::seed(2050))
+            .unwrap();
     zero_m.eval();
     let (z_ctx, z_z0, z_mem) = (
         Tensor::zeros([2, 6, 32, 32]),
@@ -283,7 +275,7 @@ fn ode_hoist_cfg_solvers_actions_zero_std_and_gpu_f32_f16_amp_parity() {
     // GPU ForwardPlans replays for single-stream & batched CFG + spatial memory (F32 & F16).
     let base = make_tiny_model(WorldActionConfig::Discrete { num_actions: 4 }, 2, 8, false, 2030);
     let frames = [make_test_image(32, 32, 3), make_test_image(32, 32, 11)];
-    let batch_acts = [Action::Discrete(0), Action::Discrete(1), Action::Discrete(2), Action::Discrete(3)];
+    let batch_acts = disc_acts(&[0, 1, 2, 3]);
     for (dt_lbl, dt, tol) in [("F32", DType::F32, 5e-4f32), ("F16", DType::F16, 3e-2f32)] {
         if dt == DType::F16 && !gpu_supports_f16(dev) {
             continue;
@@ -348,6 +340,12 @@ fn multi_step_calibrated_future_pyramid_and_gpu_replays() {
     let pctx = model.extract_perception_context(&ctx).unwrap();
     let tau = Tensor::zeros([1]);
 
+    let pv = |x: &Tensor, t: f32, emit: bool| {
+        model
+            .predict_velocity_omni(x, &ctx, &Tensor::full([1], t), &tau, &act, Some(&mem), Some(&pctx), emit)
+            .unwrap()
+    };
+
     // 1. Euler(4/8, Uniform/Cosine/Shifted(3.0)) emits FuturePyramid bit-identical to t<=0.5 step, NOT last OOD step.
     for (cfg, target_step, label) in [
         (SampleConfig::new(OdeSolver::Euler, 4), 2usize, "euler4"),
@@ -364,18 +362,7 @@ fn multi_step_calibrated_future_pyramid_and_gpu_replays() {
             let (mut x, mut w, mut o) = (z0.clone(), None, None);
             for s in 0..cfg.num_steps {
                 let (t0, t1) = (cfg.schedule.t_at(s, cfg.num_steps), cfg.schedule.t_at(s + 1, cfg.num_steps));
-                let out = model
-                    .predict_velocity_omni(
-                        &x,
-                        &ctx,
-                        &Tensor::full([1], t0),
-                        &tau,
-                        &act,
-                        Some(&mem),
-                        Some(&pctx),
-                        s == target_step || s + 1 == cfg.num_steps,
-                    )
-                    .unwrap();
+                let out = pv(&x, t0, s == target_step || s + 1 == cfg.num_steps);
                 if s == target_step {
                     w = out.future_pyramid.clone();
                 }
@@ -406,55 +393,11 @@ fn multi_step_calibrated_future_pyramid_and_gpu_replays() {
     .unwrap();
     let (mp_want, mp_ood) = {
         let _ng = no_grad();
-        let o1 = model
-            .predict_velocity_omni(
-                &z0,
-                &ctx,
-                &Tensor::full([1], 0.0f32),
-                &tau,
-                &act,
-                Some(&mem),
-                Some(&pctx),
-                false,
-            )
-            .unwrap();
-        let o2 = model
-            .predict_velocity_omni(
-                &z0.add(&o1.velocity.mul_scalar(0.25).unwrap()).unwrap(),
-                &ctx,
-                &Tensor::full([1], 0.25f32),
-                &tau,
-                &act,
-                Some(&mem),
-                Some(&pctx),
-                false,
-            )
-            .unwrap();
+        let o1 = pv(&z0, 0.0, false);
+        let o2 = pv(&z0.add(&o1.velocity.mul_scalar(0.25).unwrap()).unwrap(), 0.25, false);
         let x1 = z0.add(&o2.velocity.mul_scalar(0.5).unwrap()).unwrap();
-        let o3 = model
-            .predict_velocity_omni(
-                &x1,
-                &ctx,
-                &Tensor::full([1], 0.5f32),
-                &tau,
-                &act,
-                Some(&mem),
-                Some(&pctx),
-                true,
-            )
-            .unwrap();
-        let o4 = model
-            .predict_velocity_omni(
-                &x1.add(&o3.velocity.mul_scalar(0.25).unwrap()).unwrap(),
-                &ctx,
-                &Tensor::full([1], 0.75f32),
-                &tau,
-                &act,
-                Some(&mem),
-                Some(&pctx),
-                true,
-            )
-            .unwrap();
+        let o3 = pv(&x1, 0.5, true);
+        let o4 = pv(&x1.add(&o3.velocity.mul_scalar(0.25).unwrap()).unwrap(), 0.75, true);
         (o3.future_pyramid.unwrap(), o4.future_pyramid.unwrap())
     };
     assert_bits_eq(&mp_out.future_pyramid.as_ref().unwrap().f3, &mp_want.f3, "midpoint-2");
@@ -476,18 +419,7 @@ fn multi_step_calibrated_future_pyramid_and_gpu_replays() {
         let (mut x, mut w, mut o) = (z0.clone(), None, None);
         for s in 0..4usize {
             let (t0, t1) = (s as f32 / 4.0, (s + 1) as f32 / 4.0);
-            let o1 = model
-                .predict_velocity_omni(
-                    &x,
-                    &ctx,
-                    &Tensor::full([1], t0),
-                    &tau,
-                    &act,
-                    Some(&mem),
-                    Some(&pctx),
-                    s >= 2,
-                )
-                .unwrap();
+            let o1 = pv(&x, t0, s >= 2);
             if s == 2 {
                 w = o1.future_pyramid;
             } else if s == 3 {
@@ -495,18 +427,7 @@ fn multi_step_calibrated_future_pyramid_and_gpu_replays() {
             }
             let xp = x.add(&o1.velocity.mul_scalar(t1 - t0).unwrap()).unwrap();
             x = if s < 3 {
-                let o2 = model
-                    .predict_velocity_omni(
-                        &xp,
-                        &ctx,
-                        &Tensor::full([1], t1),
-                        &tau,
-                        &act,
-                        Some(&mem),
-                        Some(&pctx),
-                        false,
-                    )
-                    .unwrap();
+                let o2 = pv(&xp, t1, false);
                 x.add(&o1.velocity.add(&o2.velocity).unwrap().mul_scalar(0.5 * (t1 - t0)).unwrap()).unwrap()
             } else {
                 xp

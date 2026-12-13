@@ -54,7 +54,7 @@ use temporal::{
     merge_future_pyramids,
 };
 
-use crate::error::{OmniError, Result};
+use crate::error::{OmniError, Result, ensure_omni};
 use crate::model::{FoloOmniModel, OmniNeckFeatures, OmniVelocityOpts};
 
 fn parse_vision_targets(
@@ -78,17 +78,15 @@ fn validate_teacher_arch(
     device: Device,
     label: &str,
 ) -> Result<()> {
-    if teacher.device() != device {
-        return Err(OmniError::Invalid(format!(
-            "OmniObjective: {label} teacher device ({:?}) != input device ({device:?})",
-            teacher.device()
-        )));
-    }
-    if !teacher.config().same_architecture(student.config()) {
-        return Err(OmniError::Invalid(format!(
-            "OmniObjective: {label} teacher architecture does not match student model"
-        )));
-    }
+    ensure_omni!(
+        teacher.device() == device,
+        "OmniObjective: {label} teacher device ({:?}) != input device ({device:?})",
+        teacher.device()
+    );
+    ensure_omni!(
+        teacher.config().same_architecture(student.config()),
+        "OmniObjective: {label} teacher architecture does not match student model"
+    );
     Ok(())
 }
 
@@ -332,11 +330,7 @@ impl OmniObjective {
                 x1.dims()
             ))
         })?;
-        if c != expected_c {
-            return Err(OmniError::Invalid(format!(
-                "OmniObjective: x1 must have {expected_c} channels, got {c}"
-            )));
-        }
+        ensure_omni!(c == expected_c, "OmniObjective: x1 must have {expected_c} channels, got {c}");
         let device = x1.device();
         let cfg = &self.config;
         let ds = mcfg.effective_downsample();
@@ -517,25 +511,21 @@ impl OmniObjective {
         // 7c. Optional Self-Perceptual multi-scale (P3 + P4 + P5) feature extraction.
         let perceptual_pyrs = perceptual_teacher
             .map(|p_teacher| {
-                if p_teacher.device() != device {
-                    return Err(OmniError::Invalid(format!(
-                        "OmniObjective: perceptual teacher device ({:?}) != input device ({device:?})",
-                        p_teacher.device()
-                    )));
-                }
-                if p_teacher.config().latent_channels != mcfg.latent_channels {
-                    return Err(OmniError::Invalid(format!(
-                        "OmniObjective: perceptual teacher latent_channels ({}) != model latent_channels ({})",
-                        p_teacher.config().latent_channels,
-                        mcfg.latent_channels
-                    )));
-                }
-                if p_teacher.encoder.parameters().iter().any(Tensor::requires_grad) {
-                    return Err(OmniError::Invalid(
-                        "OmniObjective: perceptual teacher encoder parameters must be frozen (`requires_grad = false`, e.g. via `ModelEma`) so backward never computes gradients for teacher weights"
-                            .into(),
-                    ));
-                }
+                ensure_omni!(
+                    p_teacher.device() == device,
+                    "OmniObjective: perceptual teacher device ({:?}) != input device ({device:?})",
+                    p_teacher.device()
+                );
+                ensure_omni!(
+                    p_teacher.config().latent_channels == mcfg.latent_channels,
+                    "OmniObjective: perceptual teacher latent_channels ({}) != model latent_channels ({})",
+                    p_teacher.config().latent_channels,
+                    mcfg.latent_channels
+                );
+                ensure_omni!(
+                    !p_teacher.encoder.parameters().iter().any(Tensor::requires_grad),
+                    "OmniObjective: perceptual teacher encoder parameters must be frozen (`requires_grad = false`, e.g. via `ModelEma`) so backward never computes gradients for teacher weights"
+                );
                 let x1_pred_enc =
                     match_dtype(x1_pred_f32_opt.as_ref().expect("computed for perceptual"), p_teacher.weight_dtype())?;
                 let pred_pyr = p_teacher.encoder.forward_neck_inputs_opt(&x1_pred_enc, false)?;

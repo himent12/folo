@@ -5,7 +5,7 @@ use folo_gpu::ForwardPlans;
 use folo_vision::nms::{Detection, NmsConfig};
 use folo_world::SampleConfig;
 
-use crate::error::{OmniError, Result};
+use crate::error::{OmniError, Result, ensure_omni};
 use crate::model::{FoloOmniModel, FuturePyramid, PreparedObjectPrior};
 
 use super::super::helpers::{
@@ -97,12 +97,11 @@ pub(super) fn validate_and_clone_batched_state<M: OmniModel>(
     future_weights_sig: Option<u64>,
     caller: &str,
 ) -> Result<BatchedOmniState> {
-    if state.batch_size != batch_size {
-        return Err(OmniError::Invalid(format!(
-            "{caller}: state batch_size {} != engine batch_size {batch_size}",
-            state.batch_size
-        )));
-    }
+    ensure_omni!(
+        state.batch_size == batch_size,
+        "{caller}: state batch_size {} != engine batch_size {batch_size}",
+        state.batch_size
+    );
     let (h, w) = validate_state_common(
         model,
         &state.context,
@@ -340,17 +339,15 @@ pub(super) fn decode_batched_latents<M: OmniModel>(
             latents.dims()
         ))
     })?;
-    if n == 0 || c != c_z || h == 0 || w == 0 {
-        return Err(OmniError::Invalid(format!(
-            "BatchedOmniRolloutEngine::decode_latents: invalid shape [{n}, {c}, {h}, {w}]"
-        )));
-    }
-    if latents.device() != device {
-        return Err(OmniError::Invalid(format!(
-            "BatchedOmniRolloutEngine::decode_latents: device {:?} != engine device {device:?}",
-            latents.device()
-        )));
-    }
+    ensure_omni!(
+        n > 0 && c == c_z && h > 0 && w > 0,
+        "BatchedOmniRolloutEngine::decode_latents: invalid shape [{n}, {c}, {h}, {w}]"
+    );
+    ensure_omni!(
+        latents.device() == device,
+        "BatchedOmniRolloutEngine::decode_latents: device {:?} != engine device {device:?}",
+        latents.device()
+    );
     let _ng = no_grad();
     with_autocast(false, || -> Result<Tensor> {
         let z = cast_dtype(ensure_tight_dense(latents)?, dtype)?;
@@ -379,11 +376,10 @@ pub(super) fn decode_active_branch_detections_inner(
             step_future.f3.dims()
         ))
     })?;
-    if active_branches > b {
-        return Err(OmniError::Invalid(format!(
-            "BatchedOmniRolloutEngine::decode_branch_detections: active_branches ({active_branches}) > batch ({b})"
-        )));
-    }
+    ensure_omni!(
+        active_branches <= b,
+        "BatchedOmniRolloutEngine::decode_branch_detections: active_branches ({active_branches}) > batch ({b})"
+    );
     if active_branches == 0 {
         return Ok(Vec::new());
     }

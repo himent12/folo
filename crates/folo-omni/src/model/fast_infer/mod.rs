@@ -13,7 +13,7 @@ use folo_vision::model::HeadMode;
 use folo_vision::model::v2::HeadOutputV2;
 use folo_vision::nms::{Detection, NmsConfig};
 
-use crate::error::{OmniError, Result};
+use crate::error::{OmniError, Result, ensure_omni};
 use crate::model::dynamics::ObjGrounding;
 use crate::model::ops::{match_dtype, spatial_max_safe};
 use crate::model::{
@@ -22,8 +22,8 @@ use crate::model::{
 };
 
 pub(crate) use candidates::{
-    OMNI_CANDIDATE_READBACK, can_use_gpu_candidate_decode, decode_one_image_records,
-    finish_gpu_candidate_tensors, gpu_detect_candidates_in_plan, host_tensor_to_f32_vec,
+    can_use_gpu_candidate_decode, decode_cands_with_tail, finish_gpu_candidate_tensors,
+    gpu_detect_candidates_in_plan, host_tensor_to_f32_vec, slice_candidate_prefix,
 };
 
 const OMNI_ANCHORS_NS: u8 = 11;
@@ -105,25 +105,21 @@ fn pack_head_tensors(head: HeadOutputV2) -> Vec<Tensor> {
 /// Validate `pixel_hw` and `strides` (`> 0`, divides `H` & `W`, checked anchor count arithmetic).
 pub(crate) fn validated_total_anchors_for_hw(pixel_hw: [usize; 2], strides: [u32; 3]) -> Result<usize> {
     let [px_h, px_w] = pixel_hw;
-    if px_h == 0 || px_w == 0 {
-        return Err(OmniError::Invalid(format!(
-            "OmniDetectHead: pixel_hw must be positive in both dimensions, got {pixel_hw:?}"
-        )));
-    }
+    ensure_omni!(
+        px_h > 0 && px_w > 0,
+        "OmniDetectHead: pixel_hw must be positive in both dimensions, got {pixel_hw:?}"
+    );
     let ih_u32 = u32::try_from(px_h)
         .map_err(|_| OmniError::Invalid(format!("OmniDetectHead: height {px_h} exceeds u32::MAX")))?;
     let iw_u32 = u32::try_from(px_w)
         .map_err(|_| OmniError::Invalid(format!("OmniDetectHead: width {px_w} exceeds u32::MAX")))?;
     let mut total: usize = 0;
     for (i, &s) in strides.iter().enumerate() {
-        if s == 0 {
-            return Err(OmniError::Invalid(format!("OmniDetectHead: level {i} has zero stride")));
-        }
-        if !ih_u32.is_multiple_of(s) || !iw_u32.is_multiple_of(s) {
-            return Err(OmniError::Invalid(format!(
-                "OmniDetectHead: pixel_hw {pixel_hw:?} is not divisible by level {i} stride {s}"
-            )));
-        }
+        ensure_omni!(s > 0, "OmniDetectHead: level {i} has zero stride");
+        ensure_omni!(
+            ih_u32.is_multiple_of(s) && iw_u32.is_multiple_of(s),
+            "OmniDetectHead: pixel_hw {pixel_hw:?} is not divisible by level {i} stride {s}"
+        );
         let (h, w) = ((ih_u32 / s) as usize, (iw_u32 / s) as usize);
         let hw = h.checked_mul(w).ok_or_else(|| {
             OmniError::Invalid(format!("OmniDetectHead: level {i} anchor count {h} * {w} overflows usize"))
@@ -151,14 +147,11 @@ pub(crate) fn upload_rgb8_image_gpu(img: &Image, device: Device) -> Result<Optio
         .checked_mul(h)
         .and_then(|p| p.checked_mul(3))
         .ok_or_else(|| OmniError::Invalid(format!("image dimensions {w}x{h} overflow")))?;
-    if img.data.len() != expected {
-        return Err(OmniError::Invalid(format!(
-            "image buffer length {} does not match {}x{}x3",
-            img.data.len(),
-            w,
-            h
-        )));
-    }
+    ensure_omni!(
+        img.data.len() == expected,
+        "image buffer length {} does not match {w}x{h}x3",
+        img.data.len()
+    );
     if expected == 0 {
         return Ok(None);
     }
@@ -181,9 +174,7 @@ pub(crate) fn rgb8_u8_to_neg_one_gpu(u8_img: &Tensor, device: Device, dtype: DTy
     let (h, w, c) = u8_img.dims3().map_err(|_| {
         OmniError::Invalid(format!("rgb8_u8_to_neg_one_gpu: expected [H, W, 3], got {:?}", u8_img.dims()))
     })?;
-    if c != 3 {
-        return Err(OmniError::Invalid(format!("rgb8_u8_to_neg_one_gpu: expected 3 channels, got {c}")));
-    }
+    ensure_omni!(c == 3, "rgb8_u8_to_neg_one_gpu: expected 3 channels, got {c}");
     let ctx = folo_gpu::context_for(device).ok_or_else(|| {
         OmniError::Invalid(format!("rgb8_u8_to_neg_one_gpu: missing GpuContext for {device:?}"))
     })?;
@@ -258,38 +249,36 @@ impl FoloOmniModel {
         prev_n3: Option<&Tensor>,
     ) -> Result<OmniPerceptionContext> {
         let spec = self.config.scale.spec();
-        if spec.neck[2] != spec.encoder[5] {
-            return Err(OmniError::Invalid(format!(
-                "extract_perception_context_from_future: neck_c5 ({}) != enc_c5 ({})",
-                spec.neck[2], spec.encoder[5]
-            )));
-        }
+        ensure_omni!(
+            spec.neck[2] == spec.encoder[5],
+            "extract_perception_context_from_future: neck_c5 ({}) != enc_c5 ({})",
+            spec.neck[2],
+            spec.encoder[5]
+        );
         let wdt = self.weight_dtype();
         let (f3, f4, f5) =
             (match_dtype(&future.f3, wdt)?, match_dtype(&future.f4, wdt)?, match_dtype(&future.f5, wdt)?);
         let (b, c3, h3, w3) = f3.dims4()?;
         let ((b4, c4, _, _), (b5, c5, _, _)) = (f4.dims4()?, f5.dims4()?);
-        if c3 != spec.neck[0] || b4 != b || c4 != spec.neck[1] || b5 != b || c5 != spec.neck[2] {
-            return Err(OmniError::Invalid(format!(
-                "extract_perception_context_from_future: mismatched FuturePyramid shapes (f3={:?}, f4={:?}, f5={:?}; expected neck={:?})",
-                f3.dims(),
-                f4.dims(),
-                f5.dims(),
-                spec.neck
-            )));
-        }
+        ensure_omni!(
+            c3 == spec.neck[0] && b4 == b && c4 == spec.neck[1] && b5 == b && c5 == spec.neck[2],
+            "extract_perception_context_from_future: mismatched FuturePyramid shapes (f3={:?}, f4={:?}, f5={:?}; expected neck={:?})",
+            f3.dims(),
+            f4.dims(),
+            f5.dims(),
+            spec.neck
+        );
         let neck_view = OmniNeckFeatures { n3: f3.clone(), n4: f4.clone(), n5: f5.clone() };
         let [cls3, cls4, cls5] = self.detect_head.forward_cls_maps_only(&neck_view)?;
         let delta_n3 = if self.config.context_len >= 2
             && let Some(p) = prev_n3
         {
             let p_cast = match_dtype(p, f3.dtype())?;
-            if p_cast.dims() != [b, c3, h3, w3] {
-                return Err(OmniError::Invalid(format!(
-                    "extract_perception_context_from_future: prev_n3 shape {:?} != f3 shape [{b}, {c3}, {h3}, {w3}]",
-                    p_cast.dims()
-                )));
-            }
+            ensure_omni!(
+                p_cast.dims() == [b, c3, h3, w3],
+                "extract_perception_context_from_future: prev_n3 shape {:?} != f3 shape [{b}, {c3}, {h3}, {w3}]",
+                p_cast.dims()
+            );
             f3.sub(&p_cast)?
         } else {
             Tensor::zeros_with([b, c3, h3, w3], f3.dtype(), f3.device())?
@@ -543,14 +532,19 @@ impl FoloOmniModel {
         self.unpack_head_output(outs, pixel_hw, "FoloOmniModel::forward_vision_eval_u8_planned")
     }
 
-    pub(crate) fn detect_image_gpu_planned(
+    #[allow(clippy::too_many_arguments)]
+    fn run_gpu_cands_plan(
         &self,
-        u8_img: &Tensor,
+        plans: &ForwardPlans,
+        dev: Device,
+        dtype: DType,
         pixel_hw: [usize; 2],
         nms: &NmsConfig,
         iou_alpha: f32,
-    ) -> Result<Option<Vec<Detection>>> {
-        let dev = u8_img.device();
+        inputs: &[&Tensor],
+        include_backbone_ext: bool,
+        run_head: impl Fn(&[&Tensor]) -> Result<HeadOutputV2>,
+    ) -> Result<Option<Vec<Vec<Detection>>>> {
         if !can_use_gpu_candidate_decode(dev, nms, iou_alpha, &self.detect_head) {
             return Ok(None);
         }
@@ -564,7 +558,7 @@ impl FoloOmniModel {
         let plan_key = cands_plan_key(
             mode == HeadMode::O2o,
             use_iou,
-            self.weight_dtype(),
+            dtype,
             pixel_hw,
             floor,
             eff_iou_alpha,
@@ -572,13 +566,15 @@ impl FoloOmniModel {
             self.detect_head.num_classes,
         );
         let list_ext = |f: &mut dyn FnMut(&Tensor)| {
-            each_module_tensor(&self.encoder, f);
-            each_module_tensor(&self.neck, f);
+            if include_backbone_ext {
+                each_module_tensor(&self.encoder, f);
+                each_module_tensor(&self.neck, f);
+            }
             each_module_tensor(&self.detect_head, f);
             f(&anchors_t);
         };
-        let mut outs = self.vision_plans.run_many::<OmniError>(&plan_key, &[u8_img], &list_ext, |ins| {
-            let head = self.forward_u8_head_eval(ins[0], dev, pixel_hw)?;
+        let mut outs = plans.run_many::<OmniError>(&plan_key, inputs, &list_ext, |ins| {
+            let head = run_head(ins)?;
             let Some(cands) = gpu_detect_candidates_in_plan(
                 &head.box_raw,
                 &head.cls_raw,
@@ -594,10 +590,29 @@ impl FoloOmniModel {
             };
             Ok(vec![cands])
         })?;
-        let Some(cands) = outs.pop() else {
-            return Ok(None);
-        };
-        Ok(Some(finish_gpu_candidate_tensors(&cands, num_anchors, mode, nms)?.pop().unwrap_or_default()))
+        outs.pop().map(|cands| finish_gpu_candidate_tensors(&cands, num_anchors, mode, nms)).transpose()
+    }
+
+    pub(crate) fn detect_image_gpu_planned(
+        &self,
+        u8_img: &Tensor,
+        pixel_hw: [usize; 2],
+        nms: &NmsConfig,
+        iou_alpha: f32,
+    ) -> Result<Option<Vec<Detection>>> {
+        let dev = u8_img.device();
+        let dets = self.run_gpu_cands_plan(
+            &self.vision_plans,
+            dev,
+            self.weight_dtype(),
+            pixel_hw,
+            nms,
+            iou_alpha,
+            &[u8_img],
+            true,
+            |ins| self.forward_u8_head_eval(ins[0], dev, pixel_hw),
+        )?;
+        Ok(dets.map(|mut b| b.pop().unwrap_or_default()))
     }
 
     pub(crate) fn decode_future_detections_planned(
@@ -613,58 +628,33 @@ impl FoloOmniModel {
             return Ok(self.decode_future_head_eval(future, input_hw)?.detections(nms, iou_alpha)?);
         }
         let strides = self.detect_head.strides;
-        let num_anchors = validated_total_anchors_for_hw(input_hw, strides)?;
+        let _ = validated_total_anchors_for_hw(input_hw, strides)?;
         let plans = plans_override.unwrap_or(&self.future_head_plans);
-        let mode = self.detect_head.head_mode();
-        let has_iou = self.detect_head.has_iou_head;
         let inputs = [&future.f3, &future.f4, &future.f5];
         let run_future_head = |ins: &[&Tensor]| -> Result<HeadOutputV2> {
             let fp = FuturePyramid { f3: ins[0].clone(), f4: ins[1].clone(), f5: ins[2].clone() };
             Ok(self.detect_head.forward_with_cls_maps_mode(&fp.as_neck_features(), input_hw, true)?.0)
         };
-
-        if can_use_gpu_candidate_decode(dev, nms, iou_alpha, &self.detect_head) {
-            let use_iou = has_iou && iou_alpha > 0.0;
-            let eff_iou_alpha = if use_iou { iou_alpha } else { 0.0 };
-            let anchors_t = cached_omni_anchors_tensor(dev, input_hw, strides)?;
-            let floor = nms.candidate_conf_for(mode);
-            let plan_key = cands_plan_key(
-                mode == HeadMode::O2o,
-                use_iou,
-                future.f3.dtype(),
-                input_hw,
-                floor,
-                eff_iou_alpha,
-                strides,
-                self.detect_head.num_classes,
-            );
-            let list_ext = |f: &mut dyn FnMut(&Tensor)| {
-                each_module_tensor(&self.detect_head, f);
-                f(&anchors_t);
-            };
-            let mut outs = plans.run_many::<OmniError>(&plan_key, &inputs, &list_ext, |ins| {
-                let head = run_future_head(ins)?;
-                let Some(cands) = gpu_detect_candidates_in_plan(
-                    &head.box_raw,
-                    &head.cls_raw,
-                    head.iou_raw.as_ref(),
-                    &anchors_t,
-                    self.detect_head.reg_max,
-                    self.detect_head.num_classes,
-                    floor,
-                    eff_iou_alpha,
-                )?
-                else {
-                    return Ok(Vec::new());
-                };
-                Ok(vec![cands])
-            })?;
-            if let Some(cands) = outs.pop() {
-                return finish_gpu_candidate_tensors(&cands, num_anchors, mode, nms);
-            }
+        if let Some(dets) = self.run_gpu_cands_plan(
+            plans,
+            dev,
+            future.f3.dtype(),
+            input_hw,
+            nms,
+            iou_alpha,
+            &inputs,
+            false,
+            run_future_head,
+        )? {
+            return Ok(dets);
         }
-
-        let plan_key = head_plan_key(mode == HeadMode::O2o, has_iou, future.f3.dtype(), input_hw, strides);
+        let plan_key = head_plan_key(
+            self.detect_head.head_mode() == HeadMode::O2o,
+            self.detect_head.has_iou_head,
+            future.f3.dtype(),
+            input_hw,
+            strides,
+        );
         let list_ext = |f: &mut dyn FnMut(&Tensor)| each_module_tensor(&self.detect_head, f);
         let outs = plans.run_many::<OmniError>(&plan_key, &inputs, &list_ext, |ins| {
             Ok(pack_head_tensors(run_future_head(ins)?))

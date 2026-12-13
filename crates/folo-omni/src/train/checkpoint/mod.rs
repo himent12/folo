@@ -28,7 +28,7 @@ use super::latent::vae_fingerprint;
 use super::trainer::{BestWeights, OmniTrainer, TaskBalanceState};
 use super::vision_transfer::{commit_staged_tensors, transfer_from_vision_detector};
 use crate::config::OmniModelConfig;
-use crate::error::{OmniError, Result};
+use crate::error::{OmniError, Result, bail_omni, ensure_omni};
 use crate::io::{OMNI_TASK, OmniWeightsMeta, omni_task_kind, save_omni_weights_with_extra};
 use crate::model::FoloOmniModel;
 
@@ -123,11 +123,10 @@ fn save_omni_checkpoint_with_extra(
     extra: OmniCheckpointExtra<'_>,
 ) -> Result<()> {
     parts.meta.validate()?;
-    if !parts.meta.model.same_architecture(parts.model.config()) {
-        return Err(OmniError::Invalid(
-            "save_omni_checkpoint: OmniWeightsMeta model config does not match actual FoloOmniModel".into(),
-        ));
-    }
+    ensure_omni!(
+        parts.meta.model.same_architecture(parts.model.config()),
+        "save_omni_checkpoint: OmniWeightsMeta model config does not match actual FoloOmniModel"
+    );
     let mut cm = parts.meta.to_custom_metadata(FileKind::Checkpoint, parts.metrics.clone())?;
     if let Some(scaler) = parts.scaler {
         cm.extra.insert("folo.amp".into(), scaler.to_json());
@@ -173,12 +172,11 @@ fn save_omni_checkpoint_with_extra(
 
 fn open_omni_ckpt_header(path: impl AsRef<Path>) -> Result<(FoloFile, OmniWeightsMeta)> {
     let file = FoloFile::open(path)?;
-    if file.task() != omni_task_kind() {
-        return Err(OmniError::Invalid(format!(
-            "expected omni checkpoint (folo.task = `{OMNI_TASK}`), found `{}`",
-            file.task()
-        )));
-    }
+    ensure_omni!(
+        file.task() == omni_task_kind(),
+        "expected omni checkpoint (folo.task = `{OMNI_TASK}`), found `{}`",
+        file.task()
+    );
     let cm = file
         .as_custom_metadata()
         .ok_or_else(|| OmniError::Invalid("omni checkpoint is missing CustomMetadata".into()))?;
@@ -193,24 +191,19 @@ pub(super) fn validate_resume_vae_meta(
     saved_scale: Option<f32>,
 ) -> Result<()> {
     let Some(saved_fp) = saved_fp else {
-        return Err(OmniError::Invalid(
-            "cannot resume_latent: checkpoint is missing folo.omni.vae_fingerprint metadata".into(),
-        ));
+        bail_omni!("cannot resume_latent: checkpoint is missing folo.omni.vae_fingerprint metadata");
     };
-    if let Some(scale) = saved_scale
-        && vae.config().latent_scale.to_bits() != scale.to_bits()
-    {
-        return Err(OmniError::Invalid(format!(
+    if let Some(scale) = saved_scale {
+        ensure_omni!(
+            vae.config().latent_scale.to_bits() == scale.to_bits(),
             "cannot resume_latent: WorldVae latent_scale {} does not match checkpoint latent_scale {scale}",
             vae.config().latent_scale
-        )));
+        );
     }
-    if vae_fingerprint(vae)? != saved_fp {
-        return Err(OmniError::Invalid(
-            "cannot resume_latent: WorldVae config (including latent_scale) or weights do not match checkpoint"
-                .into(),
-        ));
-    }
+    ensure_omni!(
+        vae_fingerprint(vae)? == saved_fp,
+        "cannot resume_latent: WorldVae config (including latent_scale) or weights do not match checkpoint"
+    );
     Ok(())
 }
 
@@ -276,13 +269,12 @@ pub fn resume_omni_checkpoint(
 ) -> Result<OmniResumed> {
     let (file, meta) = open_omni_ckpt_header(path)?;
     let cm = file.as_custom_metadata().expect("checked");
-    if !meta.model.same_architecture(model.config()) {
-        return Err(OmniError::Invalid(format!(
-            "checkpoint model config {:?} does not match target model config {:?}",
-            meta.model,
-            model.config()
-        )));
-    }
+    ensure_omni!(
+        meta.model.same_architecture(model.config()),
+        "checkpoint model config {:?} does not match target model config {:?}",
+        meta.model,
+        model.config()
+    );
     let scaler = cm.extra.get("folo.amp").map(|s| GradScaler::from_json(s)).transpose()?;
     let best_from_val = match cm.extra.get("folo.omni.best_from_val").map(String::as_str) {
         Some("true") => Some(true),
@@ -440,11 +432,10 @@ pub fn transfer_from_world_or_vision(
         }
     }
 
-    if staged.is_empty() {
-        return Err(OmniError::Invalid(format!(
-            "transfer_from_world_or_vision: zero compatible tensors matched from `.folo` file (source task `{source_task}`)"
-        )));
-    }
+    ensure_omni!(
+        !staged.is_empty(),
+        "transfer_from_world_or_vision: zero compatible tensors matched from `.folo` file (source task `{source_task}`)"
+    );
 
     let loaded_names = commit_staged_tensors(staged)?;
     Ok(super::vision_transfer::build_transfer_report(source_task, loaded_names, skipped_names))
@@ -474,12 +465,10 @@ impl OmniTrainer {
         run_dir: Option<PathBuf>,
     ) -> Result<Self> {
         let (ckpt_meta, _saved_cfg) = inspect_omni_checkpoint(&checkpoint_path)?;
-        if ckpt_meta.model.latent_space {
-            return Err(OmniError::Invalid(
-                "checkpoint is a latent-space omni model; use OmniTrainer::resume_latent with a WorldVae"
-                    .into(),
-            ));
-        }
+        ensure_omni!(
+            !ckpt_meta.model.latent_space,
+            "checkpoint is a latent-space omni model; use OmniTrainer::resume_latent with a WorldVae"
+        );
         let model = FoloOmniModel::new(ckpt_meta.model.clone(), &mut Rng::seed(0))?;
         let train_space = train_ds.action_space().clone();
         let mut trainer = Self::new_world(model, train_ds, val_ds, cfg, run_dir)?;
@@ -509,12 +498,10 @@ impl OmniTrainer {
         run_dir: Option<PathBuf>,
     ) -> Result<Self> {
         let (ckpt_meta, _saved_cfg) = inspect_omni_checkpoint(&checkpoint_path)?;
-        if ckpt_meta.model.latent_space {
-            return Err(OmniError::Invalid(
-                "checkpoint is a latent-space omni model; use OmniTrainer::resume_latent with a WorldVae"
-                    .into(),
-            ));
-        }
+        ensure_omni!(
+            !ckpt_meta.model.latent_space,
+            "checkpoint is a latent-space omni model; use OmniTrainer::resume_latent with a WorldVae"
+        );
         let model = FoloOmniModel::new(ckpt_meta.model.clone(), &mut Rng::seed(0))?;
         let mut trainer = Self::new_vision(model, train_ds, val_ds, cfg, run_dir)?;
         trainer.restore_from_checkpoint(&checkpoint_path, None)?;
@@ -538,58 +525,50 @@ impl OmniTrainer {
 
         if let Some(ref vae) = self.vae {
             validate_resume_vae_meta(vae, resumed.vae_fingerprint, resumed.vae_latent_scale)?;
-        } else if resumed.vae_fingerprint.is_some() || resumed.vae_latent_scale.is_some() {
-            return Err(OmniError::Invalid(
+        } else {
+            ensure_omni!(
+                resumed.vae_fingerprint.is_none() && resumed.vae_latent_scale.is_none(),
                 "checkpoint was trained in latent space with a WorldVae; use OmniTrainer::resume_latent"
-                    .into(),
-            ));
+            );
         }
-
-        if let (Some(saved_space), Some(cur_space)) = (&resumed.meta.action_space, train_space)
-            && saved_space != cur_space
-        {
-            return Err(OmniError::Invalid(format!(
+        if let (Some(saved_space), Some(cur_space)) = (&resumed.meta.action_space, train_space) {
+            ensure_omni!(
+                saved_space == cur_space,
                 "cannot resume: dataset action space {cur_space:?} does not match checkpoint action space {saved_space:?}"
-            )));
+            );
         }
-
         let want_sched = self.schedule.contract();
         let got_sched = resumed.resumed.schedule.contract();
-        if want_sched.steps_per_epoch != got_sched.steps_per_epoch || want_sched.kind != got_sched.kind {
-            return Err(OmniError::Invalid(format!(
-                "cannot resume: checkpoint schedule ({} epochs x {} steps, {:?}) does not match dataset/config ({} epochs x {} steps, {:?})",
-                got_sched.epochs,
-                got_sched.steps_per_epoch,
-                got_sched.kind,
-                want_sched.epochs,
-                want_sched.steps_per_epoch,
-                want_sched.kind
-            )));
-        }
-        if want_sched.epochs < got_sched.epochs {
-            return Err(OmniError::Invalid(format!(
-                "cannot resume: requested epochs ({}) < checkpoint epochs ({})",
-                want_sched.epochs, got_sched.epochs
-            )));
-        }
-
-        match (self.cfg.amp, resumed.scaler) {
-            (true, Some(sc)) => self.scaler = Some(sc),
+        ensure_omni!(
+            want_sched.steps_per_epoch == got_sched.steps_per_epoch && want_sched.kind == got_sched.kind,
+            "cannot resume: checkpoint schedule ({} epochs x {} steps, {:?}) does not match dataset/config ({} epochs x {} steps, {:?})",
+            got_sched.epochs,
+            got_sched.steps_per_epoch,
+            got_sched.kind,
+            want_sched.epochs,
+            want_sched.steps_per_epoch,
+            want_sched.kind
+        );
+        ensure_omni!(
+            want_sched.epochs >= got_sched.epochs,
+            "cannot resume: requested epochs ({}) < checkpoint epochs ({})",
+            want_sched.epochs,
+            got_sched.epochs
+        );
+        self.scaler = match (self.cfg.amp, resumed.scaler) {
+            (true, Some(sc)) => Some(sc),
             (true, None) => {
-                return Err(OmniError::Invalid(
-                    "checkpoint was saved with amp=true but is missing folo.amp scaler state".into(),
-                ));
+                bail_omni!("checkpoint was saved with amp=true but is missing folo.amp scaler state")
             }
             (false, Some(_)) => {
-                return Err(OmniError::Invalid(
-                    "checkpoint contains folo.amp scaler state and cannot be resumed with amp=false".into(),
-                ));
+                bail_omni!("checkpoint contains folo.amp scaler state and cannot be resumed with amp=false")
             }
-            (false, None) => self.scaler = None,
-        }
-        if !resumed.resumed.rng.streams.contains_key("omni") {
-            return Err(OmniError::Invalid("checkpoint folo.rng is missing required `omni` stream".into()));
-        }
+            (false, None) => None,
+        };
+        ensure_omni!(
+            resumed.resumed.rng.streams.contains_key("omni"),
+            "checkpoint folo.rng is missing required `omni` stream"
+        );
 
         self.schedule = if want_sched.epochs > got_sched.epochs {
             let mut extended = got_sched.clone();

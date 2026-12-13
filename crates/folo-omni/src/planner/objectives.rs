@@ -5,7 +5,7 @@
 use folo_api::{OmniAxis, OmniPlanObjective};
 use folo_vision::nms::Detection;
 
-use crate::error::{OmniError, Result};
+use crate::error::{OmniError, Result, bail_omni, ensure_omni};
 use crate::model::FoloOmniModel;
 
 #[derive(Debug, Clone)]
@@ -50,27 +50,24 @@ impl ObjectAwareBranchScorer {
         class_names: &[String],
         num_classes: usize,
     ) -> Result<Self> {
-        if num_classes == 0 {
-            return Err(OmniError::Invalid("ObjectAwareBranchScorer: num_classes must be >= 1".into()));
-        }
-        if !class_names.is_empty() && class_names.len() != num_classes {
-            return Err(OmniError::Invalid(format!(
-                "ObjectAwareBranchScorer: class_names len ({}) != num_classes ({num_classes})",
-                class_names.len()
-            )));
-        }
+        ensure_omni!(num_classes > 0, "ObjectAwareBranchScorer: num_classes must be >= 1");
+        ensure_omni!(
+            class_names.is_empty() || class_names.len() == num_classes,
+            "ObjectAwareBranchScorer: class_names len ({}) != num_classes ({num_classes})",
+            class_names.len()
+        );
 
         let mut compiled = Vec::with_capacity(objectives.len());
-        let mut needs_detections = false;
-        let mut uses_neural_reward = false;
-
+        let (mut needs_detections, mut uses_neural_reward) = (false, false);
         let check_finite = |idx: usize, label: &str, v: f32| -> Result<f64> {
-            if !v.is_finite() {
-                return Err(OmniError::Invalid(format!(
-                    "ObjectAwareBranchScorer: objectives[{idx}] {label} ({v}) must be finite"
-                )));
-            }
+            ensure_omni!(
+                v.is_finite(),
+                "ObjectAwareBranchScorer: objectives[{idx}] {label} ({v}) must be finite"
+            );
             Ok(f64::from(v))
+        };
+        let res = |name: &str, idx: usize, field: &str| {
+            resolve_class_id(name, class_names, num_classes, idx, field)
         };
 
         for (idx, obj) in objectives.iter().enumerate() {
@@ -82,48 +79,42 @@ impl ObjectAwareBranchScorer {
                     });
                 }
                 OmniPlanObjective::Approach { actor_class, target_class, weight } => {
-                    let weight = check_finite(idx, "Approach weight", *weight)?;
-                    let actor_id =
-                        resolve_class_id(actor_class, class_names, num_classes, idx, "actor_class")?;
-                    let target_id =
-                        resolve_class_id(target_class, class_names, num_classes, idx, "target_class")?;
                     needs_detections = true;
-                    compiled.push(CompiledObjective::Approach { actor_id, target_id, weight });
+                    compiled.push(CompiledObjective::Approach {
+                        actor_id: res(actor_class, idx, "actor_class")?,
+                        target_id: res(target_class, idx, "target_class")?,
+                        weight: check_finite(idx, "Approach weight", *weight)?,
+                    });
                 }
                 OmniPlanObjective::Avoid { actor_class, hazard_class, min_dist_norm, penalty } => {
                     let min_dist_norm = check_finite(idx, "Avoid min_dist_norm", *min_dist_norm)?;
-                    if min_dist_norm <= 0.0 {
-                        return Err(OmniError::Invalid(format!(
-                            "ObjectAwareBranchScorer: objectives[{idx}] Avoid min_dist_norm ({min_dist_norm}) must be > 0.0"
-                        )));
-                    }
-                    let penalty_abs = check_finite(idx, "Avoid penalty", *penalty)?.abs();
-                    let actor_id =
-                        resolve_class_id(actor_class, class_names, num_classes, idx, "actor_class")?;
-                    let hazard_id =
-                        resolve_class_id(hazard_class, class_names, num_classes, idx, "hazard_class")?;
+                    ensure_omni!(
+                        min_dist_norm > 0.0,
+                        "ObjectAwareBranchScorer: objectives[{idx}] Avoid min_dist_norm ({min_dist_norm}) must be > 0.0"
+                    );
                     needs_detections = true;
                     compiled.push(CompiledObjective::Avoid {
-                        actor_id,
-                        hazard_id,
+                        actor_id: res(actor_class, idx, "actor_class")?,
+                        hazard_id: res(hazard_class, idx, "hazard_class")?,
                         min_dist_norm,
-                        penalty_abs,
+                        penalty_abs: check_finite(idx, "Avoid penalty", *penalty)?.abs(),
                     });
                 }
                 OmniPlanObjective::AlignAxis { actor_class, target_class, axis, weight } => {
-                    let weight = check_finite(idx, "AlignAxis weight", *weight)?;
-                    let actor_id =
-                        resolve_class_id(actor_class, class_names, num_classes, idx, "actor_class")?;
-                    let target_id =
-                        resolve_class_id(target_class, class_names, num_classes, idx, "target_class")?;
                     needs_detections = true;
-                    compiled.push(CompiledObjective::AlignAxis { actor_id, target_id, axis: *axis, weight });
+                    compiled.push(CompiledObjective::AlignAxis {
+                        actor_id: res(actor_class, idx, "actor_class")?,
+                        target_id: res(target_class, idx, "target_class")?,
+                        axis: *axis,
+                        weight: check_finite(idx, "AlignAxis weight", *weight)?,
+                    });
                 }
                 OmniPlanObjective::KeepVisible { class_name, bonus } => {
-                    let bonus = check_finite(idx, "KeepVisible bonus", *bonus)?;
-                    let class_id = resolve_class_id(class_name, class_names, num_classes, idx, "class_name")?;
                     needs_detections = true;
-                    compiled.push(CompiledObjective::KeepVisible { class_id, bonus });
+                    compiled.push(CompiledObjective::KeepVisible {
+                        class_id: res(class_name, idx, "class_name")?,
+                        bonus: check_finite(idx, "KeepVisible bonus", *bonus)?,
+                    });
                 }
             }
         }
@@ -160,11 +151,10 @@ impl ObjectAwareBranchScorer {
     /// Score a single branch's `(detections, image_hw = [height_px, width_px], reward)` in `f64`.
     pub fn score_branch(&self, detections: &[Detection], image_hw: [usize; 2], reward: f32) -> Result<f64> {
         let [img_h, img_w] = image_hw;
-        if self.needs_detections && (img_h == 0 || img_w == 0) {
-            return Err(OmniError::Invalid(format!(
-                "ObjectAwareBranchScorer::score_branch: image_hw must be positive, got {image_hw:?}"
-            )));
-        }
+        ensure_omni!(
+            !self.needs_detections || (img_h > 0 && img_w > 0),
+            "ObjectAwareBranchScorer::score_branch: image_hw must be positive, got {image_hw:?}"
+        );
         let inv_w = if img_w > 0 { 1.0 / (img_w as f64) } else { 0.0 };
         let inv_h = if img_h > 0 { 1.0 / (img_h as f64) } else { 0.0 };
 
@@ -172,11 +162,10 @@ impl ObjectAwareBranchScorer {
         for obj in &self.compiled {
             match *obj {
                 CompiledObjective::NeuralReward { weight } => {
-                    if !reward.is_finite() {
-                        return Err(OmniError::Invalid(format!(
-                            "ObjectAwareBranchScorer::score_branch: non-finite neural reward ({reward})"
-                        )));
-                    }
+                    ensure_omni!(
+                        reward.is_finite(),
+                        "ObjectAwareBranchScorer::score_branch: non-finite neural reward ({reward})"
+                    );
                     total += weight * f64::from(reward);
                 }
                 CompiledObjective::Approach { actor_id, target_id, weight } => {
@@ -239,11 +228,10 @@ impl ObjectAwareBranchScorer {
             }
         }
 
-        if !total.is_finite() {
-            return Err(OmniError::Invalid(format!(
-                "ObjectAwareBranchScorer::score_branch: total score ({total}) overflowed to non-finite"
-            )));
-        }
+        ensure_omni!(
+            total.is_finite(),
+            "ObjectAwareBranchScorer::score_branch: total score ({total}) overflowed to non-finite"
+        );
         Ok(total)
     }
 
@@ -262,23 +250,14 @@ impl ObjectAwareBranchScorer {
                         .into(),
                 )
             })?;
-            if dets.len() != b {
-                return Err(OmniError::Invalid(format!(
-                    "ObjectAwareBranchScorer::score_batch: branch_detections len ({}) != rewards len ({b})",
-                    dets.len()
-                )));
-            }
-            let mut out = Vec::with_capacity(b);
-            for i in 0..b {
-                out.push(self.score_branch(&dets[i], image_hw, rewards[i])?);
-            }
-            Ok(out)
+            ensure_omni!(
+                dets.len() == b,
+                "ObjectAwareBranchScorer::score_batch: branch_detections len ({}) != rewards len ({b})",
+                dets.len()
+            );
+            (0..b).map(|i| self.score_branch(&dets[i], image_hw, rewards[i])).collect()
         } else {
-            let mut out = Vec::with_capacity(b);
-            for &r in rewards {
-                out.push(self.score_branch(&[], image_hw, r)?);
-            }
-            Ok(out)
+            rewards.iter().map(|&r| self.score_branch(&[], image_hw, r)).collect()
         }
     }
 }
@@ -290,28 +269,26 @@ fn resolve_class_id(
     obj_idx: usize,
     field: &str,
 ) -> Result<u32> {
-    if name.trim().is_empty() {
-        return Err(OmniError::Invalid(format!(
-            "ObjectAwareBranchScorer: objectives[{obj_idx}].{field} cannot be empty"
-        )));
-    }
+    ensure_omni!(
+        !name.trim().is_empty(),
+        "ObjectAwareBranchScorer: objectives[{obj_idx}].{field} cannot be empty"
+    );
     if !class_names.is_empty() {
-        if let Some(pos) = class_names.iter().position(|n| n == name) {
-            return Ok(pos as u32);
-        }
-        return Err(OmniError::Invalid(format!(
-            "ObjectAwareBranchScorer: objectives[{obj_idx}].{field} `{name}` not found in class_names {class_names:?}"
-        )));
+        return class_names.iter().position(|n| n == name).map(|pos| pos as u32).ok_or_else(|| {
+            OmniError::Invalid(format!(
+                "ObjectAwareBranchScorer: objectives[{obj_idx}].{field} `{name}` not found in class_names {class_names:?}"
+            ))
+        });
     }
     if let Ok(id) = name.parse::<usize>()
         && id < num_classes
     {
         return Ok(id as u32);
     }
-    Err(OmniError::Invalid(format!(
+    bail_omni!(
         "ObjectAwareBranchScorer: objectives[{obj_idx}].{field} `{name}` is invalid (model has empty class_names and num_classes={num_classes}; pass numeric index \"0\"..\"{}\", or configure OmniModelConfig::with_class_names)",
         num_classes - 1
-    )))
+    );
 }
 
 #[inline]

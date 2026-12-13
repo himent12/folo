@@ -10,7 +10,7 @@ use folo_core::{DType, Device, Tensor, no_grad, with_autocast};
 
 use crate::engine::helpers::{PrevN3Tag, perception_weights_sig};
 use crate::engine::{BatchedOmniState, OmniRolloutState};
-use crate::error::{OmniError, Result};
+use crate::error::{OmniError, Result, bail_omni, ensure_omni};
 use crate::model::ops::{match_dtype, spatial_max_safe};
 use crate::model::{FoloOmniModel, FuturePyramid, OmniPerceptionContext};
 
@@ -79,9 +79,7 @@ impl OmniRlFeatures {
         let (b, f) = tensor.dims2().map_err(|_| {
             OmniError::Invalid(format!("OmniRlFeatures: expected [B, feature_dim], got {:?}", tensor.dims()))
         })?;
-        if b == 0 || f == 0 {
-            return Err(OmniError::Invalid(format!("OmniRlFeatures: dims must be non-zero, got [{b}, {f}]")));
-        }
+        ensure_omni!(b > 0 && f > 0, "OmniRlFeatures: dims must be non-zero, got [{b}, {f}]");
         Ok(Self { tensor })
     }
 
@@ -306,40 +304,37 @@ pub fn extract_rl_features_from_ctx_mode(
     memory: Option<&Tensor>,
     mode: OmniRlFeatureMode,
 ) -> Result<OmniRlFeatures> {
-    const CALLER: &str = "extract_rl_features_from_ctx";
-    let (b, cn3, h3, w3) = dims4_labeled(&ctx.n3, "n3", CALLER)?;
-    let (bs3, nc, hs3, ws3) = dims4_labeled(&ctx.s3, "s3", CALLER)?;
-    let (bd3, cd3, hd3, wd3) = dims4_labeled(&ctx.delta_n3, "delta_n3", CALLER)?;
-    let (bn5, cn5, h5, w5) = dims4_labeled(&ctx.n5, "n5", CALLER)?;
-    if b == 0
-        || cn3 == 0
-        || h3 == 0
-        || w3 == 0
-        || bs3 != b
-        || nc == 0
-        || (hs3, ws3) != (h3, w3)
-        || (bd3, cd3, hd3, wd3) != (b, cn3, h3, w3)
-        || bn5 != b
-        || cn5 == 0
-        || h5 == 0
-        || w5 == 0
-    {
-        return Err(OmniError::Invalid(format!(
-            "{CALLER}: mismatched shapes (n3={:?}, s3={:?}, delta_n3={:?}, n5={:?})",
-            ctx.n3.dims(),
-            ctx.s3.dims(),
-            ctx.delta_n3.dims(),
-            ctx.n5.dims()
-        )));
-    }
+    const C: &str = "extract_rl_features_from_ctx";
+    let (b, cn3, h3, w3) = dims4_labeled(&ctx.n3, "n3", C)?;
+    let (bs3, nc, hs3, ws3) = dims4_labeled(&ctx.s3, "s3", C)?;
+    let (bd3, cd3, hd3, wd3) = dims4_labeled(&ctx.delta_n3, "delta_n3", C)?;
+    let (bn5, cn5, h5, w5) = dims4_labeled(&ctx.n5, "n5", C)?;
+    ensure_omni!(
+        b > 0
+            && cn3 > 0
+            && h3 > 0
+            && w3 > 0
+            && bs3 == b
+            && nc > 0
+            && (hs3, ws3) == (h3, w3)
+            && (bd3, cd3, hd3, wd3) == (b, cn3, h3, w3)
+            && bn5 == b
+            && cn5 > 0
+            && h5 > 0
+            && w5 > 0,
+        "{C}: mismatched shapes (n3={:?}, s3={:?}, delta_n3={:?}, n5={:?})",
+        ctx.n3.dims(),
+        ctx.s3.dims(),
+        ctx.delta_n3.dims(),
+        ctx.n5.dims()
+    );
     if let Some(mem) = memory {
-        let (bm, cm, hm, wm) = dims4_labeled(mem, "memory", CALLER)?;
-        if bm != b || cm == 0 || hm == 0 || wm == 0 {
-            return Err(OmniError::Invalid(format!(
-                "{CALLER}: memory shape {:?} incompatible with batch {b}",
-                mem.dims()
-            )));
-        }
+        let (bm, cm, hm, wm) = dims4_labeled(mem, "memory", C)?;
+        ensure_omni!(
+            bm == b && cm > 0 && hm > 0 && wm > 0,
+            "{C}: memory shape {:?} incompatible with batch {b}",
+            mem.dims()
+        );
     }
     pool_rl_features(&ctx.n3, &ctx.s3, &ctx.delta_n3, &ctx.n5, memory, mode)
 }
@@ -355,18 +350,17 @@ fn validate_memory_for_model(
         (false, None) => Ok(()),
         (true, Some(mem)) => {
             let (bm, cm, _, _) = dims4_labeled(mem, "memory", caller)?;
-            if bm != expected_b || cm != want_ch {
-                return Err(OmniError::Invalid(format!(
-                    "{caller}: memory shape {:?} incompatible with batch {expected_b} and memory_channels {want_ch}",
-                    mem.dims()
-                )));
-            }
+            ensure_omni!(
+                bm == expected_b && cm == want_ch,
+                "{caller}: memory shape {:?} incompatible with batch {expected_b} and memory_channels {want_ch}",
+                mem.dims()
+            );
             Ok(())
         }
-        _ => Err(OmniError::Invalid(format!(
+        _ => bail_omni!(
             "{caller}: memory presence ({}) != model memory_channels ({want_ch})",
             memory.is_some()
-        ))),
+        ),
     }
 }
 
@@ -442,9 +436,7 @@ pub fn extract_rl_features_from_batched_state_mode(
     let (b, _, _, _) = dims4_labeled(&state.context, "context", CALLER)?;
     validate_memory_for_model(omni, state.memory.as_ref(), b, CALLER)?;
     let active = active_branches.unwrap_or(b);
-    if active == 0 || active > b {
-        return Err(OmniError::Invalid(format!("{CALLER}: active_branches ({active}) out of range 1..={b}")));
-    }
+    ensure_omni!(active > 0 && active <= b, "{CALLER}: active_branches ({active}) out of range 1..={b}");
     let slice =
         |t: &Tensor| -> Result<Tensor> { Ok(if active == b { t.clone() } else { t.narrow(0, 0, active)? }) };
     let ctx_in = slice(&state.context)?;
@@ -461,9 +453,7 @@ pub(crate) fn extract_rl_features_for_batched_slots(
     mode: OmniRlFeatureMode,
 ) -> Result<OmniRlFeatures> {
     const CALLER: &str = "extract_rl_features_for_batched_slots";
-    if slots.is_empty() {
-        return Err(OmniError::Invalid(format!("{CALLER}: slots cannot be empty")));
-    }
+    ensure_omni!(!slots.is_empty(), "{CALLER}: slots cannot be empty");
     if slots.iter().enumerate().all(|(i, &s)| s == i) {
         return extract_rl_features_from_batched_state_mode(omni, state, Some(slots.len()), mode);
     }
@@ -472,11 +462,8 @@ pub(crate) fn extract_rl_features_for_batched_slots(
     let ids: Vec<u32> = slots
         .iter()
         .map(|&s| {
-            if s >= b {
-                Err(OmniError::Invalid(format!("{CALLER}: slot {s} out of range 0..{b}")))
-            } else {
-                Ok(s as u32)
-            }
+            ensure_omni!(s < b, "{CALLER}: slot {s} out of range 0..{b}");
+            Ok(s as u32)
         })
         .collect::<Result<_>>()?;
     let dev = state.context.device();
@@ -496,9 +483,7 @@ pub(crate) fn extract_rl_features_from_states(
     mode: OmniRlFeatureMode,
 ) -> Result<OmniRlFeatures> {
     const CALLER: &str = "extract_rl_features_from_states";
-    if states.is_empty() {
-        return Err(OmniError::Invalid(format!("{CALLER}: states cannot be empty")));
-    }
+    ensure_omni!(!states.is_empty(), "{CALLER}: states cannot be empty");
     if states.len() == 1 {
         return extract_rl_features_from_state_mode(omni, states[0], mode);
     }
@@ -553,20 +538,18 @@ pub fn extract_rl_features_from_future_mode(
     let f5 = match_dtype(&future.f5, omni.weight_dtype())?;
     let (b, cn3, h3, w3) = dims4_labeled(&f3, "f3", CALLER)?;
     let (b5, c5, h5, w5) = dims4_labeled(&f5, "f5", CALLER)?;
-    if b == 0 || h3 == 0 || w3 == 0 || cn3 != spec.neck[0] {
-        return Err(OmniError::Invalid(format!(
-            "{CALLER}: f3 shape {:?} incompatible with model neck[0] ({})",
-            f3.dims(),
-            spec.neck[0]
-        )));
-    }
-    if b5 != b || h5 == 0 || w5 == 0 || c5 != spec.neck[2] {
-        return Err(OmniError::Invalid(format!(
-            "{CALLER}: f5 shape {:?} incompatible with batch {b} and neck[2] ({})",
-            f5.dims(),
-            spec.neck[2]
-        )));
-    }
+    ensure_omni!(
+        b > 0 && h3 > 0 && w3 > 0 && cn3 == spec.neck[0],
+        "{CALLER}: f3 shape {:?} incompatible with model neck[0] ({})",
+        f3.dims(),
+        spec.neck[0]
+    );
+    ensure_omni!(
+        b5 == b && h5 > 0 && w5 > 0 && c5 == spec.neck[2],
+        "{CALLER}: f5 shape {:?} incompatible with batch {b} and neck[2] ({})",
+        f5.dims(),
+        spec.neck[2]
+    );
     validate_memory_for_model(omni, memory, b, CALLER)?;
 
     let s3 = omni.detect_head.forward_p3_cls_map(&f3)?.sigmoid()?;
@@ -574,12 +557,11 @@ pub fn extract_rl_features_from_future_mode(
         && let Some(p) = prev_n3
     {
         let p_cast = match_dtype(p, f3.dtype())?;
-        if p_cast.dims() != [b, cn3, h3, w3] {
-            return Err(OmniError::Invalid(format!(
-                "{CALLER}: prev_n3 shape {:?} != f3 shape [{b}, {cn3}, {h3}, {w3}]",
-                p_cast.dims()
-            )));
-        }
+        ensure_omni!(
+            p_cast.dims() == [b, cn3, h3, w3],
+            "{CALLER}: prev_n3 shape {:?} != f3 shape [{b}, {cn3}, {h3}, {w3}]",
+            p_cast.dims()
+        );
         f3.sub(&p_cast)?
     } else {
         Tensor::zeros_with([b, cn3, h3, w3], f3.dtype(), f3.device())?

@@ -10,12 +10,11 @@ use folo_omni::{
     OmniRlTrainConfig, OmniRlTrainReport, OmniRlTrainer,
 };
 use folo_test_support::TestDir;
-use folo_world::{
-    OdeSolver, PlannerConfig, PlannerKind, SampleConfig, SymlogTwoHot, WorldValueHead, WorldValueHeadConfig,
-};
+use folo_world::{PlannerConfig, PlannerKind, SymlogTwoHot, WorldValueHead, WorldValueHeadConfig};
 
 use super::common::{
     arena_classes, assert_named_tensors_close, gpu, make_arena_world_ds, make_tiny_arena_model, max_abs_diff,
+    sample_euler,
 };
 
 fn assert_rl_reports_close(a: &OmniRlTrainReport, b: &OmniRlTrainReport, tol: f32, label: &str) {
@@ -29,6 +28,7 @@ fn assert_rl_reports_close(a: &OmniRlTrainReport, b: &OmniRlTrainReport, tol: f3
 fn omni_rl_trainer_and_planner_deferred_readback_parity() {
     let dir = TestDir::new("omni-w4-rl-planner-parity");
     let ds = make_arena_world_ds(&dir, 3, 10, true, 4501);
+    let sample_cfg = sample_euler(1, true);
 
     let mk_rl = |device: Device,
                  use_q: bool,
@@ -55,13 +55,7 @@ fn omni_rl_trainer_and_planner_deferred_readback_parity() {
             .with_curiosity_beta(0.15)
             .with_prioritized_replay_alpha(0.6)
             .with_objectives(objs)
-            .with_sample(SampleConfig {
-                solver: OdeSolver::Euler,
-                num_steps: 1,
-                cfg_scale: 1.0,
-                deterministic_init: true,
-                ..SampleConfig::default()
-            })
+            .with_sample(sample_cfg)
             .with_seed(4503)
             .with_device(device);
         OmniRlTrainer::new(model, ac_cfg, rl_cfg, ds.as_ref()).unwrap()
@@ -113,7 +107,6 @@ fn omni_rl_trainer_and_planner_deferred_readback_parity() {
     }
 
     // Planner deferred horizon scoring parity (CEM/BeamSearch, VH/AC, partial chunks, repeat=2, vw=0, F16 B=1 H=3).
-    let sample_cfg = SampleConfig::new(OdeSolver::Euler, 1).with_deterministic_init(true);
     let init_frames = [ds.get_frame(0, 0).unwrap(), ds.get_frame(0, 1).unwrap()];
     let action_space = ds.action_space().clone();
 

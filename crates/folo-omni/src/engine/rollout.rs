@@ -17,7 +17,7 @@ use folo_vision::nms::{Detection, NmsConfig};
 use folo_world::codec::{neg_one_tensor_to_image_checked, tensor_all_finite};
 use folo_world::{SampleConfig, WorldActionConfig, neg_one_tensor_to_image, symexp_f32};
 
-use crate::error::{OmniError, Result};
+use crate::error::{OmniError, Result, ensure_omni};
 use crate::model::{FoloOmniModel, FuturePyramid};
 
 use super::helpers::{
@@ -29,7 +29,8 @@ use super::helpers::{
 use super::sampler::sample_next_frame_omni_cached;
 use super::{
     OmniModel, cast_dtype, cast_dtype_device, download_reward_and_done_scalar, map_future_pyramid,
-    push_opt_input, validate_context_shape, validate_state_common,
+    push_opt_input, resolve_slot_mask, take_future_pyramid, take_slot, validate_context_shape,
+    validate_state_common,
 };
 
 /// Immutable device-resident snapshot of an [`OmniRolloutEngine`]'s context ring, action history
@@ -113,11 +114,10 @@ impl OmniRolloutStep {
         let Some([running, done]) = self.done_logit_pair()? else {
             return Ok(None);
         };
-        if !running.is_finite() || !done.is_finite() {
-            return Err(OmniError::Invalid(format!(
-                "OmniRolloutStep::done: non-finite done_logits ({running}, {done})"
-            )));
-        }
+        ensure_omni!(
+            running.is_finite() && done.is_finite(),
+            "OmniRolloutStep::done: non-finite done_logits ({running}, {done})"
+        );
         Ok(Some(if done > running { DoneFlag::Terminated } else { DoneFlag::Running }))
     }
 
@@ -174,9 +174,7 @@ impl OmniRolloutStep {
         };
         check_wasm_gpu_readback(t.device(), "OmniRolloutStep::done_logits")?;
         let v = t.to_dtype(DType::F32)?.to_device(Device::Cpu)?.to_vec::<f32>()?;
-        if v.len() != 2 {
-            return Err(OmniError::Invalid(format!("done_logits expected 2 values, got {}", v.len())));
-        }
+        ensure_omni!(v.len() == 2, "done_logits expected 2 values, got {}", v.len());
         Ok(Some([v[0], v[1]]))
     }
 }
@@ -317,14 +315,13 @@ impl<M: OmniModel> OmniRolloutEngine<M> {
         context_actions: &[Action],
         seed: Option<u64>,
     ) -> Result<()> {
-        if context_actions.len() > frames.len().saturating_sub(1) {
-            return Err(OmniError::Invalid(format!(
-                "OmniRolloutEngine::reset_frames_with_actions: got {} context_actions for {} frames (at most {} transitions)",
-                context_actions.len(),
-                frames.len(),
-                frames.len().saturating_sub(1)
-            )));
-        }
+        ensure_omni!(
+            context_actions.len() <= frames.len().saturating_sub(1),
+            "OmniRolloutEngine::reset_frames_with_actions: got {} context_actions for {} frames (at most {} transitions)",
+            context_actions.len(),
+            frames.len(),
+            frames.len().saturating_sub(1)
+        );
         let cfg = self.model.config();
         let ctx = encode_context_frames(&self.model, frames, self.device, self.dtype)?;
         let action_history =
@@ -472,12 +469,11 @@ impl<M: OmniModel> OmniRolloutEngine<M> {
             let action_tensor = self.prepare_action_tensor(action, use_history)?;
             let expected_mem_shape = self.model.memory_shape(1, [h, w]);
             let has_memory = expected_mem_shape.is_some();
-            if has_memory != self.state.memory.is_some() {
-                return Err(OmniError::Invalid(format!(
-                    "OmniRolloutEngine::step: state memory presence ({}) disagrees with model memory_shape ({expected_mem_shape:?})",
-                    self.state.memory.is_some()
-                )));
-            }
+            ensure_omni!(
+                has_memory == self.state.memory.is_some(),
+                "OmniRolloutEngine::step: state memory presence ({}) disagrees with model memory_shape ({expected_mem_shape:?})",
+                self.state.memory.is_some()
+            );
 
             let engine_device = self.device;
             let engine_dtype = self.dtype;
@@ -614,44 +610,24 @@ impl<M: OmniModel> OmniRolloutEngine<M> {
                 Ok(out)
             })?;
 
-            let slot_mask = match recorded_mask.get() {
-                Some(m) => {
-                    self.slot_masks.insert(slot_key, m);
-                    m
-                }
-                None => self.slot_masks.get(&slot_key).copied().ok_or_else(|| {
-                    OmniError::Invalid(
-                        "OmniRolloutEngine: missing cached output slot mask for replayed plan".into(),
-                    )
-                })?,
-            };
-
+            let slot_mask =
+                resolve_slot_mask(recorded_mask.get(), &mut self.slot_masks, slot_key, "OmniRolloutEngine")?;
             let mut iter = outs.into_iter();
-            let take = |bit: u16, it: &mut std::vec::IntoIter<Tensor>| {
-                ((slot_mask & bit) != 0).then(|| it.next().expect("slot"))
-            };
             let frame = iter.next().expect("frame output");
-            let next_context = take(SLOT_NEXT_CTX, &mut iter).unwrap_or_else(|| frame.clone());
-            let raw_latent = take(SLOT_RAW_LATENT, &mut iter)
+            let next_context =
+                take_slot(slot_mask, SLOT_NEXT_CTX, &mut iter).unwrap_or_else(|| frame.clone());
+            let raw_latent = take_slot(slot_mask, SLOT_RAW_LATENT, &mut iter)
                 .unwrap_or_else(|| if !is_pixel_identity { next_context.clone() } else { frame.clone() });
-            let reward_tensor = take(SLOT_REWARD, &mut iter);
-            let done_logits = take(SLOT_DONE, &mut iter);
-            if let Some(ah) = take(SLOT_NEXT_ACT_HIST, &mut iter) {
+            let reward_tensor = take_slot(slot_mask, SLOT_REWARD, &mut iter);
+            let done_logits = take_slot(slot_mask, SLOT_DONE, &mut iter);
+            if let Some(ah) = take_slot(slot_mask, SLOT_NEXT_ACT_HIST, &mut iter) {
                 self.state.action_history = ah;
             }
-            if let Some(mem) = take(SLOT_NEXT_MEMORY, &mut iter) {
+            if let Some(mem) = take_slot(slot_mask, SLOT_NEXT_MEMORY, &mut iter) {
                 self.state.memory = Some(mem);
             }
-            let future_pyramid = if (slot_mask & SLOT_FUTURE_PYRAMID) != 0 {
-                Some(FuturePyramid {
-                    f3: iter.next().expect("future f3"),
-                    f4: iter.next().expect("future f4"),
-                    f5: iter.next().expect("future f5"),
-                })
-            } else {
-                None
-            };
-            self.state.prev_n3 = match take(SLOT_NEXT_PREV_N3, &mut iter) {
+            let future_pyramid = take_future_pyramid(slot_mask, SLOT_FUTURE_PYRAMID, &mut iter);
+            self.state.prev_n3 = match take_slot(slot_mask, SLOT_NEXT_PREV_N3, &mut iter) {
                 Some(pn3) => Some(if has_prev_n3 { pn3 } else { ensure_tight_dense(&pn3)? }),
                 None => None,
             };
@@ -686,23 +662,19 @@ impl<M: OmniModel> OmniRolloutEngine<M> {
         match (&self.model.config().action, action) {
             (WorldActionConfig::Discrete { num_actions }, Action::Discrete(idx)) => {
                 let i = *idx as usize;
-                if i >= *num_actions {
-                    return Err(OmniError::Invalid(format!(
-                        "discrete action {i} out of range 0..{num_actions}"
-                    )));
-                }
+                ensure_omni!(i < *num_actions, "discrete action {i} out of range 0..{num_actions}");
                 Ok(self.discrete_actions[i].clone())
             }
             (WorldActionConfig::Continuous { dim }, Action::Continuous(vals)) => {
-                if vals.len() != *dim {
-                    return Err(OmniError::Invalid(format!(
-                        "continuous action length {} != expected dim {dim}",
-                        vals.len()
-                    )));
-                }
-                if vals.iter().any(|v| !v.is_finite()) {
-                    return Err(OmniError::Invalid("continuous action contains non-finite value".into()));
-                }
+                ensure_omni!(
+                    vals.len() == *dim,
+                    "continuous action length {} != expected dim {dim}",
+                    vals.len()
+                );
+                ensure_omni!(
+                    vals.iter().all(|v| v.is_finite()),
+                    "continuous action contains non-finite value"
+                );
                 let t = if use_history {
                     let mut with_flag = Vec::with_capacity(*dim + 1);
                     with_flag.extend_from_slice(vals);

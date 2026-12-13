@@ -9,7 +9,7 @@ use folo_core::{DType, Device, Tensor, with_autocast};
 use folo_nn::{Forward, LayerNorm, Linear, Module};
 use folo_world::WorldActionConfig;
 
-use crate::error::{OmniError, Result};
+use crate::error::{OmniError, Result, ensure_omni};
 use crate::model::ops::match_dtype;
 
 use super::super::config::OmniActorCriticConfig;
@@ -32,25 +32,14 @@ pub fn simnorm(x: &Tensor, groups: usize) -> Result<Tensor> {
     let (b, d) = x.dims2().map_err(|_| {
         OmniError::Invalid(format!("simnorm: expected 2-D [B, D] tensor, got {:?}", x.dims()))
     })?;
-    if b == 0 || d == 0 {
-        return Err(OmniError::Invalid(format!(
-            "simnorm: batch and feature dims must be >= 1, got [{b}, {d}]"
-        )));
-    }
-    if !x.dtype().is_float() {
-        return Err(OmniError::Invalid(format!("simnorm: input must be floating-point, got {}", x.dtype())));
-    }
-    if !d.is_multiple_of(groups) {
-        return Err(OmniError::Invalid(format!(
-            "simnorm: feature width ({d}) must be divisible by groups ({groups})"
-        )));
-    }
+    ensure_omni!(b > 0 && d > 0, "simnorm: batch and feature dims must be >= 1, got [{b}, {d}]");
+    ensure_omni!(x.dtype().is_float(), "simnorm: input must be floating-point, got {}", x.dtype());
+    ensure_omni!(
+        d.is_multiple_of(groups),
+        "simnorm: feature width ({d}) must be divisible by groups ({groups})"
+    );
     let v = d / groups;
-    if v < 2 {
-        return Err(OmniError::Invalid(format!(
-            "simnorm: simplex width d / groups ({d} / {groups} = {v}) must be >= 2"
-        )));
-    }
+    ensure_omni!(v >= 2, "simnorm: simplex width d / groups ({d} / {groups} = {v}) must be >= 2");
     let orig_dt = x.dtype();
     let out_f32 = with_autocast(false, || -> Result<Tensor> {
         let xf = match_dtype(x, DType::F32)?;
@@ -308,19 +297,13 @@ impl OmniCriticEnsemble {
 
     /// Forward every critic in the ensemble, returning `num_critics` `[B, num_bins]` logit tensors.
     pub fn forward_logits(&self, features: &Tensor, feature_dim: usize) -> Result<Vec<Tensor>> {
-        if self.nets.is_empty() {
-            return Err(OmniError::Invalid(
-                "OmniCriticEnsemble::forward_logits: ensemble is empty (use q_critics when use_q_critic = true)"
-                    .into(),
-            ));
-        }
+        ensure_omni!(
+            !self.nets.is_empty(),
+            "OmniCriticEnsemble::forward_logits: ensemble is empty (use q_critics when use_q_critic = true)"
+        );
         validate_feature_input(features, feature_dim, self.device(), "OmniCriticEnsemble::forward_logits")?;
         let x = match_dtype(features, self.weight_dtype())?;
-        let mut out = Vec::with_capacity(self.nets.len());
-        for net in &self.nets {
-            out.push(net.forward_logits(&x)?);
-        }
-        Ok(out)
+        self.nets.iter().map(|net| net.forward_logits(&x)).collect()
     }
 }
 
@@ -439,11 +422,7 @@ impl OmniQCriticEnsemble {
             "OmniQCriticEnsemble::forward_q_logits",
         )?;
         let x = match_dtype(features, self.weight_dtype())?;
-        let mut out = Vec::with_capacity(self.nets.len());
-        for net in &self.nets {
-            out.push(net.forward_q_logits(&x)?);
-        }
-        Ok(out)
+        self.nets.iter().map(|net| net.forward_q_logits(&x)).collect()
     }
 }
 

@@ -7,11 +7,12 @@ use folo_data::world::SequenceBatch;
 use folo_world::apply_context_noise;
 
 use super::{
-    PrevN3Cache, UnpackedOmniStep, extract_step_boxes, interior_ep_start_slots, pack_action_window,
-    push_context_frames,
+    PrevN3Cache, UnpackedOmniStep, extract_step_boxes, interior_ep_start_slots, merge_rows_at_lanes,
+    pack_action_window, push_context_frames, u32_idx_on,
 };
 use crate::config::OmniModelConfig;
-use crate::error::{OmniError, Result};
+use crate::error::{Result, ensure_omni};
+use crate::model::ops::match_dtype;
 use crate::model::{FoloOmniModel, OmniPerceptionContext, OmniVelocityOpts};
 use crate::objective::{OmniLossTensors, OmniObjective, StepPerceptionReuse};
 
@@ -42,15 +43,12 @@ fn unpack_bptt_step(
     let [b, t, c, h, w] = batch.shape;
     let l = cfg.context_len;
     let c_z = cfg.latent_channels;
-    if c != c_z || t < l + step_offset + 1 {
-        return Err(OmniError::Invalid(format!(
-            "SequenceBatch shape {:?} incompatible with latent_channels={c_z}, context_len={l}, step_offset={step_offset}",
-            batch.shape
-        )));
-    }
-    if batch.frames.is_empty() {
-        return Err(OmniError::Invalid("OmniTrainer requires float frames (`u8_frames = false`)".into()));
-    }
+    ensure_omni!(
+        c == c_z && t > l + step_offset,
+        "SequenceBatch shape {:?} incompatible with latent_channels={c_z}, context_len={l}, step_offset={step_offset}",
+        batch.shape
+    );
+    ensure_omni!(!batch.frames.is_empty(), "OmniTrainer requires float frames (`u8_frames = false`)");
 
     let frame_elems = c_z * h * w;
     let ctx_elems = l * frame_elems;
@@ -127,12 +125,11 @@ pub(in crate::train) fn compute_omni_bptt_microbatch(
     let mcfg = model.config();
     let [b, t, _, _, _] = batch.shape;
     let need_t = mcfg.context_len + bptt_steps;
-    if t < need_t {
-        return Err(OmniError::Invalid(format!(
-            "SequenceBatch temporal length {t} < context_len ({}) + bptt_steps ({bptt_steps}) = {need_t}",
-            mcfg.context_len
-        )));
-    }
+    ensure_omni!(
+        t >= need_t,
+        "SequenceBatch temporal length {t} < context_len ({}) + bptt_steps ({bptt_steps}) = {need_t}",
+        mcfg.context_len
+    );
 
     let steps = t - 1;
     let sf_active = opts.self_forcing_prob > 0.0;
@@ -394,8 +391,7 @@ fn select_pctx_no_grad(
     if lanes.len() == batch && lanes.iter().enumerate().all(|(i, &l)| l as usize == i) {
         return Ok(ctx.clone());
     }
-    let idx_cpu = Tensor::from_slice(lanes, [lanes.len()])?;
-    let idx = if device.is_cpu() { idx_cpu } else { idx_cpu.to_device(device)? };
+    let idx = u32_idx_on(lanes, device)?;
     Ok(OmniPerceptionContext {
         n3: ctx.n3.index_select(0, &idx)?,
         n4: ctx.n4.index_select(0, &idx)?,
@@ -462,8 +458,7 @@ fn resolve_bptt_sf_perception(
         }
         if !clean_lanes.is_empty() {
             let clean_pctx = select_pctx_no_grad(reuse_ctx, &clean_lanes, batch, device)?;
-            let d_cpu = Tensor::from_slice(&dirty_pos, [dirty_pos.len()])?;
-            let d_idx = if device.is_cpu() { d_cpu } else { d_cpu.to_device(device)? };
+            let d_idx = u32_idx_on(&dirty_pos, device)?;
             let dirty_in_ctx = in_ctx.index_select(0, &d_idx)?;
             let dirty_prev_n3 = if l >= 2 {
                 prev_sf_n3.map(|c| c.gather_for_lanes(&dirty_lanes, device)).transpose()?.flatten()
@@ -473,22 +468,23 @@ fn resolve_bptt_sf_perception(
             let dirty_pctx =
                 model.extract_perception_context_with_prev_n3(&dirty_in_ctx, dirty_prev_n3.as_ref())?;
 
-            let n_clean = clean_lanes.len();
-            let mut merge = Vec::with_capacity(selected_lanes.len());
-            let mut c_i = 0u32;
-            let mut d_i = 0u32;
-            for &lane in selected_lanes {
-                if reuse.clean_lanes.get(lane as usize).copied().unwrap_or(false) {
-                    merge.push(c_i);
-                    c_i += 1;
-                } else {
-                    merge.push(n_clean as u32 + d_i);
-                    d_i += 1;
-                }
-            }
-            let m_cpu = Tensor::from_slice(&merge, [merge.len()])?;
-            let m_idx = if device.is_cpu() { m_cpu } else { m_cpu.to_device(device)? };
-            return merge_pctx_no_grad(&clean_pctx, &dirty_pctx, &m_idx);
+            let n_clean = clean_lanes.len() as u32;
+            let (mut c_i, mut d_i) = (0u32, 0u32);
+            let merge: Vec<u32> = selected_lanes
+                .iter()
+                .map(|&lane| {
+                    if reuse.clean_lanes.get(lane as usize).copied().unwrap_or(false) {
+                        let out = c_i;
+                        c_i += 1;
+                        out
+                    } else {
+                        let out = n_clean + d_i;
+                        d_i += 1;
+                        out
+                    }
+                })
+                .collect();
+            return merge_pctx_no_grad(&clean_pctx, &dirty_pctx, &u32_idx_on(&merge, device)?);
         }
     }
 
@@ -524,18 +520,15 @@ fn apply_bptt_self_forcing(
 
     let _ng = no_grad();
     let (next_last, next_n3_cache) = if k_sel == 0 {
-        let gt_last = with_autocast(false, || -> Result<Tensor> {
-            let gt_last = gt_ctx.narrow(1, c_z * (l - 1), c_z)?;
-            Ok(if gt_last.dtype() == DType::F32 { gt_last } else { gt_last.to_dtype(DType::F32)? })
-        })?;
+        let gt_last =
+            with_autocast(false, || match_dtype(&gt_ctx.narrow(1, c_z * (l - 1), c_z)?, DType::F32))?;
         (gt_last, None)
     } else {
         let all_selected = k_sel == b;
         let (in_ctx, in_act, in_h) = if all_selected {
             (prev_ctx.clone(), prev_act.clone(), prev_h_in.cloned())
         } else {
-            let sel_cpu = Tensor::from_slice(selected_lanes, [k_sel])?;
-            let sel_idx = if device.is_cpu() { sel_cpu } else { sel_cpu.to_device(device)? };
+            let sel_idx = u32_idx_on(selected_lanes, device)?;
             (
                 prev_ctx.index_select(0, &sel_idx)?,
                 prev_act.index_select(0, &sel_idx)?,
@@ -577,26 +570,13 @@ fn apply_bptt_self_forcing(
         };
 
         let frame = with_autocast(false, || -> Result<Tensor> {
-            let v_f32 = if pred.velocity.dtype() == DType::F32 {
-                pred.velocity
-            } else {
-                pred.velocity.to_dtype(DType::F32)?
-            };
+            let v_f32 = match_dtype(&pred.velocity, DType::F32)?;
             let x_self = if cfg.latent_space { z0.add(&v_f32)? } else { z0.add(&v_f32)?.clamp(-1.0, 1.0)? };
-
             if all_selected {
                 Ok(x_self)
             } else {
-                let gt_last = gt_ctx.narrow(1, c_z * (l - 1), c_z)?;
-                let gt_last_f32 =
-                    if gt_last.dtype() == DType::F32 { gt_last } else { gt_last.to_dtype(DType::F32)? };
-                let mut merge: Vec<u32> = (0..b as u32).collect();
-                for (pos, &lane) in selected_lanes.iter().enumerate() {
-                    merge[lane as usize] = (b + pos) as u32;
-                }
-                let merge_cpu = Tensor::from_slice(&merge, [b])?;
-                let merge_idx = if device.is_cpu() { merge_cpu } else { merge_cpu.to_device(device)? };
-                Ok(Tensor::cat(&[gt_last_f32, x_self], 0)?.index_select(0, &merge_idx)?)
+                let gt_last_f32 = match_dtype(&gt_ctx.narrow(1, c_z * (l - 1), c_z)?, DType::F32)?;
+                merge_rows_at_lanes(gt_last_f32, x_self, selected_lanes, b, device)
             }
         })?;
         (frame, next_cache)
@@ -606,31 +586,17 @@ fn apply_bptt_self_forcing(
         if l == 1 {
             return Ok(next_last);
         }
-        // Carry forward the previous step's mixed context (shifting out slot 0 and appending the
-        // new frame) so consecutive self-forced steps truly chain, while restoring clean ground-truth
-        // context on episode boundaries (`dones != 0` or `step_mask == 0`).
-        let prev_tail = prev_ctx.narrow(1, c_z, c_z * (l - 1))?;
-        let prev_tail_f32 =
-            if prev_tail.dtype() == DType::F32 { prev_tail } else { prev_tail.to_dtype(DType::F32)? };
+        let prev_tail_f32 = match_dtype(&prev_ctx.narrow(1, c_z, c_z * (l - 1))?, DType::F32)?;
         let shifted = Tensor::cat(&[prev_tail_f32, next_last], 1)?;
 
         if boundary_lanes.is_empty() {
             Ok(shifted)
         } else if boundary_lanes.len() == b {
-            Ok(if gt_ctx.dtype() == DType::F32 { gt_ctx.clone() } else { gt_ctx.to_dtype(DType::F32)? })
+            match_dtype(gt_ctx, DType::F32)
         } else {
-            let gt_f32 =
-                if gt_ctx.dtype() == DType::F32 { gt_ctx.clone() } else { gt_ctx.to_dtype(DType::F32)? };
-            let bnd_cpu = Tensor::from_slice(boundary_lanes, [boundary_lanes.len()])?;
-            let bnd_idx = if device.is_cpu() { bnd_cpu } else { bnd_cpu.to_device(device)? };
-            let bnd_gt = gt_f32.index_select(0, &bnd_idx)?;
-            let mut merge: Vec<u32> = (0..b as u32).collect();
-            for (pos, &lane) in boundary_lanes.iter().enumerate() {
-                merge[lane as usize] = (b + pos) as u32;
-            }
-            let merge_cpu = Tensor::from_slice(&merge, [b])?;
-            let merge_idx = if device.is_cpu() { merge_cpu } else { merge_cpu.to_device(device)? };
-            Ok(Tensor::cat(&[shifted, bnd_gt], 0)?.index_select(0, &merge_idx)?)
+            let bnd_gt =
+                match_dtype(gt_ctx, DType::F32)?.index_select(0, &u32_idx_on(boundary_lanes, device)?)?;
+            merge_rows_at_lanes(shifted, bnd_gt, boundary_lanes, b, device)
         }
     })?;
     Ok((out_ctx, next_n3_cache))
@@ -675,25 +641,15 @@ fn mask_boundary_lanes(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::OmniScale;
     use crate::objective::OmniObjectiveConfig;
+    use crate::test_util::tiny_disc_cfg;
     use folo_data::world::FrameBox;
     use folo_nn::Module;
     use folo_vision::model::HeadMode;
-    use folo_world::WorldActionConfig;
 
     #[test]
     fn bptt_self_forcing_boundary_and_o2o_eval_perception_reuse() {
-        let mcfg = OmniModelConfig::new(
-            OmniScale::TinyTest,
-            [32, 32],
-            2,
-            2,
-            WorldActionConfig::Discrete { num_actions: 4 },
-        )
-        .with_o2o_head(true)
-        .with_object_prior(true)
-        .with_reward_done(false);
+        let mcfg = tiny_disc_cfg(2).with_o2o_head(true).with_object_prior(true).with_reward_done(false);
         let model = FoloOmniModel::new(mcfg, &mut Rng::seed(731)).unwrap();
         {
             let _ng = no_grad();
@@ -705,7 +661,6 @@ mod tests {
             }
         }
 
-        // 1. Non-boundary lane carries prev_ctx slot 1 -> slot 0; boundary lane restores gt_ctx.
         let prev_ctx =
             Tensor::cat(&[Tensor::full([2, 3, 32, 32], 0.1), Tensor::full([2, 3, 32, 32], 0.75)], 1).unwrap();
         let gt_ctx =
@@ -726,38 +681,19 @@ mod tests {
             &mut Rng::seed(9),
         )
         .unwrap();
-        assert!(
-            out.narrow(0, 0, 1)
-                .unwrap()
-                .narrow(1, 0, 3)
-                .unwrap()
-                .to_vec::<f32>()
-                .unwrap()
-                .iter()
-                .all(|&v| (v - 0.75).abs() < 1e-6)
-        );
-        assert!(
-            out.narrow(0, 1, 1)
-                .unwrap()
-                .narrow(1, 0, 3)
-                .unwrap()
-                .to_vec::<f32>()
-                .unwrap()
-                .iter()
-                .all(|&v| (v + 0.5).abs() < 1e-6)
-        );
-        assert!(
-            out.narrow(0, 1, 1)
-                .unwrap()
-                .narrow(1, 3, 3)
-                .unwrap()
-                .to_vec::<f32>()
-                .unwrap()
-                .iter()
-                .all(|&v| (v + 0.25).abs() < 1e-6)
-        );
+        for (bi, ch, want) in [(0, 0, 0.75f32), (1, 0, -0.5), (1, 3, -0.25)] {
+            assert!(
+                out.narrow(0, bi, 1)
+                    .unwrap()
+                    .narrow(1, ch, 3)
+                    .unwrap()
+                    .to_vec::<f32>()
+                    .unwrap()
+                    .iter()
+                    .all(|&v| (v - want).abs() < 1e-6)
+            );
+        }
 
-        // 2. Eval-mode O2O omits cached ctx (recomputes O2M saliency) while keeping live_n3; train-mode caches O2M ctx.
         let mut drng = Rng::seed(733);
         let (x1, ctx) = (
             Tensor::randn([2, 3, 32, 32], 0.0, 0.5, &mut drng),
@@ -778,11 +714,8 @@ mod tests {
         })
         .unwrap();
         let bits = |t: &Tensor| t.to_vec::<f32>().unwrap().into_iter().map(f32::to_bits).collect::<Vec<_>>();
-
-        model.eval();
-        assert_eq!(model.detect_head.head_mode(), HeadMode::O2o);
-        let reuse_ev = obj
-            .compute_joint_step_tensors_with_reuse(
+        let step_reuse = || {
+            obj.compute_joint_step_tensors_with_reuse(
                 &model,
                 None,
                 &x1,
@@ -801,7 +734,12 @@ mod tests {
             )
             .unwrap()
             .2
-            .unwrap();
+            .unwrap()
+        };
+
+        model.eval();
+        assert_eq!(model.detect_head.head_mode(), HeadMode::O2o);
+        let reuse_ev = step_reuse();
         assert!(reuse_ev.ctx.is_none());
         assert_eq!(
             bits(&reuse_ev.live_n3),
@@ -818,27 +756,7 @@ mod tests {
         );
 
         model.train();
-        let reuse_tr = obj
-            .compute_joint_step_tensors_with_reuse(
-                &model,
-                None,
-                &x1,
-                &ctx,
-                &act,
-                None,
-                None,
-                Some(&boxes),
-                None,
-                None,
-                0.5,
-                1.0,
-                None,
-                true,
-                &mut Rng::seed(734),
-            )
-            .unwrap()
-            .2
-            .unwrap();
+        let reuse_tr = step_reuse();
         assert!(reuse_tr.ctx.is_some());
         assert_eq!(
             bits(

@@ -6,7 +6,7 @@ use folo_data::world::FrameBox;
 use rayon::prelude::*;
 
 use super::loss_helpers::detach_f32;
-use crate::error::{OmniError, Result};
+use crate::error::{OmniError, Result, ensure_omni};
 
 /// Combine per-sample current-frame and target-frame [`FrameBox`] slices into a single unified list
 /// per batch sample so moving objects receive spatial boost at both their `t` and `t+1` positions.
@@ -16,13 +16,8 @@ pub fn combine_frame_boxes(
     batch: usize,
 ) -> Result<Vec<Vec<FrameBox>>> {
     for (name, boxes) in [("cur_boxes", cur_boxes), ("next_boxes", next_boxes)] {
-        if let Some(bs) = boxes
-            && bs.len() != batch
-        {
-            return Err(OmniError::Invalid(format!(
-                "{name} length {} does not match batch size {batch}",
-                bs.len()
-            )));
+        if let Some(bs) = boxes {
+            ensure_omni!(bs.len() == batch, "{name} length {} does not match batch size {batch}", bs.len());
         }
     }
     Ok((0..batch)
@@ -125,10 +120,16 @@ fn rasterize_sample_weights_roi(
 }
 
 fn check_nonneg_finite(val: f32, name: &str, caller: &str) -> Result<()> {
-    if !val.is_finite() || val < 0.0 {
-        return Err(OmniError::Invalid(format!("{caller}: {name} must be finite and >= 0.0, got {val}")));
-    }
+    ensure_omni!(val.is_finite() && val >= 0.0, "{caller}: {name} must be finite and >= 0.0, got {val}");
     Ok(())
+}
+
+fn dims4_pos(t: &Tensor, label: &str, caller: &str) -> Result<(usize, usize, usize, usize)> {
+    let (b, c, h, w) = t
+        .dims4()
+        .map_err(|_| OmniError::Invalid(format!("{caller}: expected 4-D {label}, got {:?}", t.dims())))?;
+    ensure_omni!(b > 0 && c > 0 && h > 0 && w > 0, "{caller}: non-positive dimensions {:?}", t.dims());
+    Ok((b, c, h, w))
 }
 
 /// Build a batch-mean-normalized `[B, 1, H, W]` `F32` spatial importance weight map from per-sample
@@ -141,25 +142,22 @@ pub fn build_object_weight_map(
     obj_flow_weight: f32,
     device: Device,
 ) -> Result<Tensor> {
+    const C: &str = "build_object_weight_map";
     let b = boxes_per_sample.len();
-    if b == 0 || h == 0 || w == 0 {
-        return Err(OmniError::Invalid(format!(
-            "build_object_weight_map: batch ({b}), height ({h}), and width ({w}) must be > 0"
-        )));
-    }
-    check_nonneg_finite(obj_flow_weight, "obj_flow_weight", "build_object_weight_map")?;
-    check_nonneg_finite(feather_px, "feather_px", "build_object_weight_map")?;
+    ensure_omni!(b > 0 && h > 0 && w > 0, "{C}: batch ({b}), height ({h}), and width ({w}) must be > 0");
+    check_nonneg_finite(obj_flow_weight, "obj_flow_weight", C)?;
+    check_nonneg_finite(feather_px, "feather_px", C)?;
 
     if obj_flow_weight == 0.0 || !boxes_per_sample.iter().any(|v| !v.is_empty()) {
         return Ok(Tensor::full_with([b, 1, h, w], 1.0, DType::F32, device)?);
     }
 
-    let plane = h.checked_mul(w).ok_or_else(|| {
-        OmniError::Invalid(format!("build_object_weight_map: spatial size {h}x{w} overflows usize"))
-    })?;
-    let total = b.checked_mul(plane).ok_or_else(|| {
-        OmniError::Invalid(format!("build_object_weight_map: batch size {b} * {plane} overflows usize"))
-    })?;
+    let plane = h
+        .checked_mul(w)
+        .ok_or_else(|| OmniError::Invalid(format!("{C}: spatial size {h}x{w} overflows usize")))?;
+    let total = b
+        .checked_mul(plane)
+        .ok_or_else(|| OmniError::Invalid(format!("{C}: batch size {b} * {plane} overflows usize")))?;
 
     let feather = feather_px.max(0.0);
     let mut weights = vec![1.0f32; total];
@@ -218,20 +216,15 @@ pub fn build_pseudo_saliency_weight_map(
     target_hw: [usize; 2],
     obj_flow_weight: f32,
 ) -> Result<Tensor> {
-    let (b, c, h3, w3) = s3_detached.dims4().map_err(|_| {
-        OmniError::Invalid(format!(
-            "build_pseudo_saliency_weight_map: expected 4-D [B, C, H3, W3], got {:?}",
-            s3_detached.dims()
-        ))
-    })?;
+    const C: &str = "build_pseudo_saliency_weight_map";
+    let (b, c, h3, w3) = dims4_pos(s3_detached, "[B, C, H3, W3]", C)?;
     let [th, tw] = target_hw;
-    if b == 0 || c == 0 || h3 == 0 || w3 == 0 || th == 0 || tw == 0 {
-        return Err(OmniError::Invalid(format!(
-            "build_pseudo_saliency_weight_map: non-positive dimensions s3={:?}, target_hw={target_hw:?}",
-            s3_detached.dims()
-        )));
-    }
-    check_nonneg_finite(obj_flow_weight, "obj_flow_weight", "build_pseudo_saliency_weight_map")?;
+    ensure_omni!(
+        th > 0 && tw > 0,
+        "{C}: non-positive dimensions s3={:?}, target_hw={target_hw:?}",
+        s3_detached.dims()
+    );
+    check_nonneg_finite(obj_flow_weight, "obj_flow_weight", C)?;
 
     let device = s3_detached.device();
     if obj_flow_weight == 0.0 {
@@ -259,31 +252,12 @@ pub fn build_pseudo_saliency_weight_map(
 /// Build an on-device, detached, per-sample normalized `[B, 1, H, W]` `F32` motion salience map in
 /// `[0.0, 1.0]` from consecutive clean frames `x1` and `c_last` (`[B, C, H, W]`).
 pub fn build_motion_salience_map(x1: &Tensor, c_last: &Tensor) -> Result<Tensor> {
-    let (b, c, h, w) = x1.dims4().map_err(|_| {
-        OmniError::Invalid(format!(
-            "build_motion_salience_map: expected 4-D x1 [B, C, H, W], got {:?}",
-            x1.dims()
-        ))
-    })?;
+    const C: &str = "build_motion_salience_map";
+    let (b, c, h, w) = dims4_pos(x1, "x1 [B, C, H, W]", C)?;
     let c_dims = c_last.dims4().map_err(|_| {
-        OmniError::Invalid(format!(
-            "build_motion_salience_map: expected 4-D c_last [B, C, H, W], got {:?}",
-            c_last.dims()
-        ))
+        OmniError::Invalid(format!("{C}: expected 4-D c_last [B, C, H, W], got {:?}", c_last.dims()))
     })?;
-    if c_dims != (b, c, h, w) {
-        return Err(OmniError::Invalid(format!(
-            "build_motion_salience_map: x1 shape {:?} != c_last shape {:?}",
-            x1.dims(),
-            c_last.dims()
-        )));
-    }
-    if b == 0 || c == 0 || h == 0 || w == 0 {
-        return Err(OmniError::Invalid(format!(
-            "build_motion_salience_map: non-positive dimensions {:?}",
-            x1.dims()
-        )));
-    }
+    ensure_omni!(c_dims == (b, c, h, w), "{C}: x1 shape {:?} != c_last shape {:?}", x1.dims(), c_last.dims());
     let _ng = no_grad();
     with_autocast(false, || -> Result<Tensor> {
         let abs_diff = detach_f32(x1)?.sub(&detach_f32(c_last)?)?.abs()?;
@@ -300,26 +274,15 @@ pub fn combine_object_and_motion_weight_map(
     motion_sal: &Tensor,
     motion_flow_weight: f32,
 ) -> Result<Tensor> {
-    check_nonneg_finite(motion_flow_weight, "motion_flow_weight", "combine_object_and_motion_weight_map")?;
-    let (b, c, h, w) = base_weight_map.dims4().map_err(|_| {
-        OmniError::Invalid(format!(
-            "combine_object_and_motion_weight_map: expected 4-D base_weight_map, got {:?}",
-            base_weight_map.dims()
-        ))
-    })?;
-    if motion_sal.dims() != base_weight_map.dims() {
-        return Err(OmniError::Invalid(format!(
-            "combine_object_and_motion_weight_map: expected matching 4-D shapes, got {:?} vs {:?}",
-            base_weight_map.dims(),
-            motion_sal.dims()
-        )));
-    }
-    if b == 0 || c == 0 || h == 0 || w == 0 {
-        return Err(OmniError::Invalid(format!(
-            "combine_object_and_motion_weight_map: non-positive dimensions {:?}",
-            base_weight_map.dims()
-        )));
-    }
+    const C: &str = "combine_object_and_motion_weight_map";
+    check_nonneg_finite(motion_flow_weight, "motion_flow_weight", C)?;
+    let _ = dims4_pos(base_weight_map, "base_weight_map", C)?;
+    ensure_omni!(
+        motion_sal.dims() == base_weight_map.dims(),
+        "{C}: expected matching 4-D shapes, got {:?} vs {:?}",
+        base_weight_map.dims(),
+        motion_sal.dims()
+    );
     let _ng = no_grad();
     with_autocast(false, || -> Result<Tensor> {
         let base_f32 = detach_f32(base_weight_map)?;

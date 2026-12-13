@@ -7,13 +7,12 @@ use folo_core::rng::Rng;
 use folo_core::{DType, Tensor, no_grad, with_autocast};
 use folo_data::Image;
 use folo_vision::model::HeadMode;
-use folo_vision::nms::{Detection, NmsConfig};
 use folo_world::symexp_f32;
 
-use crate::error::{OmniError, Result};
+use crate::error::{OmniError, Result, ensure_omni};
 use crate::model::fast_infer::{
-    OMNI_CANDIDATE_READBACK, cached_omni_anchors_tensor, decode_one_image_records,
-    gpu_detect_candidates_in_plan, host_tensor_to_f32_vec, rgb8_u8_to_neg_one_gpu, upload_rgb8_image_gpu,
+    cached_omni_anchors_tensor, decode_cands_with_tail, gpu_detect_candidates_in_plan,
+    host_tensor_to_f32_vec, rgb8_u8_to_neg_one_gpu, slice_candidate_prefix, upload_rgb8_image_gpu,
     validated_total_anchors_for_hw,
 };
 use crate::model::{FuturePyramid, PreparedObjectPrior};
@@ -22,7 +21,10 @@ use super::super::helpers::{
     canonical_f32_bits, done_prob_from_logits, encode_single_frame, ensure_tight_dense,
 };
 use super::super::rollout::OmniRolloutState;
-use super::super::{OmniModel, cast_dtype, push_opt_input, validate_memory_out};
+use super::super::{
+    OmniModel, cast_dtype, push_opt_input, resolve_slot_mask, take_future_pyramid, take_slot,
+    validate_memory_out,
+};
 use super::{
     TemporalDetectEngine, TemporalDetectOutput, build_prepared_prior_from_neck, encode_neck_and_scene,
     eval_prior_step,
@@ -40,25 +42,6 @@ const SLOT_NEXT_FUTURE: u16 = 1 << 7;
 const SLOT_NEXT_NULL_MEM: u16 = 1 << 8;
 const SLOT_ANT_CANDS: u16 = 1 << 9;
 const SLOT_REWARD_DONE: u16 = 1 << 11;
-
-fn decode_cands_with_tail(
-    head: &[u32],
-    tail: Option<Vec<u32>>,
-    n: usize,
-    cap: usize,
-    head_mode: HeadMode,
-    nms: &NmsConfig,
-) -> Vec<Detection> {
-    const W: usize = DETECT_RECORD_WORDS;
-    if let Some(tail) = tail {
-        let mut full = Vec::with_capacity(W * n);
-        full.extend_from_slice(&head[1..1 + W * cap]);
-        full.extend_from_slice(&tail);
-        decode_one_image_records(&full, head_mode, nms)
-    } else {
-        decode_one_image_records(&head[1..1 + W * n], head_mode, nms)
-    }
-}
 
 impl<M: OmniModel> TemporalDetectEngine<M> {
     pub(super) fn detect_next_gpu_planned(
@@ -446,64 +429,42 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
                 return Ok(None);
             }
 
-            let slot_mask = match recorded_mask.get() {
-                Some(m) => {
-                    self.slot_masks.insert(slot_key, m);
-                    m
-                }
-                None => self.slot_masks.get(&slot_key).copied().ok_or_else(|| {
-                    OmniError::Invalid(
-                        "TemporalDetectEngine: missing cached output slot mask for replayed plan".into(),
-                    )
-                })?,
-            };
-
+            let slot_mask = resolve_slot_mask(
+                recorded_mask.get(),
+                &mut self.slot_masks,
+                slot_key,
+                "TemporalDetectEngine",
+            )?;
             let mut iter = outs.into_iter();
-            let take = |bit: u16, it: &mut std::vec::IntoIter<Tensor>| {
-                ((slot_mask & bit) != 0).then(|| it.next().expect("slot"))
-            };
             let det_cands = iter.next().expect("det_cands");
-            let next_context = match take(SLOT_NEXT_CTX, &mut iter) {
+            let next_context = match take_slot(slot_mask, SLOT_NEXT_CTX, &mut iter) {
                 Some(c) => c,
                 None => ensure_tight_dense(&frame_input)?,
             };
-            let next_action_history =
-                take(SLOT_NEXT_ACT_HIST, &mut iter).unwrap_or_else(|| prev_state.action_history.clone());
-            let next_live_memory = take(SLOT_NEXT_LIVE_MEM, &mut iter)
+            let next_action_history = take_slot(slot_mask, SLOT_NEXT_ACT_HIST, &mut iter)
+                .unwrap_or_else(|| prev_state.action_history.clone());
+            let next_live_memory = take_slot(slot_mask, SLOT_NEXT_LIVE_MEM, &mut iter)
                 .or_else(|| if has_memory { self.pending_null_memory.clone() } else { None });
-            let next_prev_n3 = take(SLOT_NEXT_PREV_N3, &mut iter);
-            let next_prepared_prior =
-                if (slot_mask & SLOT_NEXT_PRIOR_SPATIAL) != 0 && (slot_mask & SLOT_NEXT_PRIOR_COND) != 0 {
-                    Some(PreparedObjectPrior {
-                        spatial: iter.next().expect("next_prior_spatial"),
-                        cond: iter.next().expect("next_prior_cond"),
-                        grounding: None,
-                    })
-                } else {
-                    None
-                };
-            let next_future = if (slot_mask & SLOT_NEXT_FUTURE) != 0 {
-                Some(FuturePyramid {
-                    f3: iter.next().expect("next f3"),
-                    f4: iter.next().expect("next f4"),
-                    f5: iter.next().expect("next f5"),
-                })
-            } else {
-                None
-            };
-            let next_null_memory = take(SLOT_NEXT_NULL_MEM, &mut iter);
-            let ant_cands = take(SLOT_ANT_CANDS, &mut iter);
-            let reward_done_f32 = take(SLOT_REWARD_DONE, &mut iter);
+            let next_prev_n3 = take_slot(slot_mask, SLOT_NEXT_PREV_N3, &mut iter);
+            let next_prepared_prior = ((slot_mask & SLOT_NEXT_PRIOR_SPATIAL) != 0
+                && (slot_mask & SLOT_NEXT_PRIOR_COND) != 0)
+                .then(|| PreparedObjectPrior {
+                    spatial: iter.next().expect("next_prior_spatial"),
+                    cond: iter.next().expect("next_prior_cond"),
+                    grounding: None,
+                });
+            let next_future = take_future_pyramid(slot_mask, SLOT_NEXT_FUTURE, &mut iter);
+            let next_null_memory = take_slot(slot_mask, SLOT_NEXT_NULL_MEM, &mut iter);
+            let ant_cands = take_slot(slot_mask, SLOT_ANT_CANDS, &mut iter);
+            let reward_done_f32 = take_slot(slot_mask, SLOT_REWARD_DONE, &mut iter);
 
             // ONE single GPU->CPU submission downloading ALL host-needed tensors together.
             const W: usize = DETECT_RECORD_WORDS;
-            let cap = OMNI_CANDIDATE_READBACK.min(num_anchors);
-            let row_words = 1 + W * cap;
-            let slice_prefix = |t: &Tensor| -> Result<Tensor> {
-                Ok(if t.dims()[1] == row_words { t.clone() } else { t.narrow(1, 0, row_words)? })
-            };
-            let det_cands_slice = slice_prefix(&det_cands)?;
-            let ant_cands_slice = ant_cands.as_ref().map(slice_prefix).transpose()?;
+            let (det_cands_slice, cap, row_words) = slice_candidate_prefix(&det_cands, num_anchors)?;
+            let ant_cands_slice = ant_cands
+                .as_ref()
+                .map(|t| Ok::<_, OmniError>(slice_candidate_prefix(t, num_anchors)?.0))
+                .transpose()?;
 
             let mut dl: Vec<&Tensor> = Vec::with_capacity(3);
             dl.push(&det_cands_slice);
@@ -525,22 +486,19 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
                 .transpose()?;
 
             let det_n = det_cands_h[0] as usize;
-            if det_n > num_anchors {
-                return Err(OmniError::Invalid(format!(
-                    "detect_candidates: {det_n} candidates for {num_anchors} anchors"
-                )));
-            }
+            ensure_omni!(
+                det_n <= num_anchors,
+                "detect_candidates: {det_n} candidates for {num_anchors} anchors"
+            );
             let ant_n = ant_cands_h
                 .as_ref()
                 .map(|v| {
                     let n = v[0] as usize;
-                    if n > num_anchors {
-                        Err(OmniError::Invalid(format!(
-                            "detect_candidates: {n} anticipated candidates for {num_anchors} anchors"
-                        )))
-                    } else {
-                        Ok(n)
-                    }
+                    ensure_omni!(
+                        n <= num_anchors,
+                        "detect_candidates: {n} anticipated candidates for {num_anchors} anchors"
+                    );
+                    Ok(n)
                 })
                 .transpose()?;
 
@@ -568,21 +526,20 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
             };
 
             let detections =
-                decode_cands_with_tail(&det_cands_h, det_tail_h, det_n, cap, head_mode, &self.nms);
+                decode_cands_with_tail(&det_cands_h, det_tail_h.as_deref(), det_n, cap, head_mode, &self.nms);
             let anticipated_detections = match (&ant_cands_h, ant_n) {
                 (Some(ac_h), Some(n)) => {
-                    decode_cands_with_tail(ac_h, ant_tail_h, n, cap, head_mode, &self.nms)
+                    decode_cands_with_tail(ac_h, ant_tail_h.as_deref(), n, cap, head_mode, &self.nms)
                 }
                 _ => Vec::new(),
             };
             let (reward, done_prob) = match rd_h {
                 Some(v) => {
-                    if v.len() != 3 {
-                        return Err(OmniError::Invalid(format!(
-                            "TemporalDetectEngine: packed reward/done expected 3 values, got {}",
-                            v.len()
-                        )));
-                    }
+                    ensure_omni!(
+                        v.len() == 3,
+                        "TemporalDetectEngine: packed reward/done expected 3 values, got {}",
+                        v.len()
+                    );
                     (Some(symexp_f32(v[0])), Some(done_prob_from_logits(v[1], v[2])?))
                 }
                 None => (None, None),

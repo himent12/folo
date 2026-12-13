@@ -29,7 +29,7 @@ use super::co_train::{AuxVisionResumeState, AuxVisionState};
 use super::config::{OmniTrainConfig, is_augment_active, validate_dataset_action_compat};
 use super::latent::OmniLatentSequenceLoader;
 use crate::config::OmniModelConfig;
-use crate::error::{OmniError, Result};
+use crate::error::{OmniError, Result, ensure_omni};
 use crate::io::OmniWeightsMeta;
 use crate::model::FoloOmniModel;
 use crate::objective::OmniObjective;
@@ -86,12 +86,12 @@ impl TrainDataSource {
 }
 
 fn check_pixel_rgb_model(mcfg: &OmniModelConfig, caller: &str) -> Result<()> {
-    if mcfg.latent_space || mcfg.latent_channels != 3 {
-        return Err(OmniError::Invalid(format!(
-            "{caller} trains pixel-space RGB models only (got latent_space={}, latent_channels={})",
-            mcfg.latent_space, mcfg.latent_channels
-        )));
-    }
+    ensure_omni!(
+        !mcfg.latent_space && mcfg.latent_channels == 3,
+        "{caller} trains pixel-space RGB models only (got latent_space={}, latent_channels={})",
+        mcfg.latent_space,
+        mcfg.latent_channels
+    );
     Ok(())
 }
 
@@ -134,12 +134,11 @@ impl OmniTrainer {
         cfg: OmniTrainConfig,
         run_dir: Option<PathBuf>,
     ) -> Result<Self> {
-        if !matches!(cfg.mode, OmniTrainMode::Joint | OmniTrainMode::WorldSelfSupervised) {
-            return Err(OmniError::Invalid(format!(
-                "OmniTrainer::new_world requires Joint or WorldSelfSupervised mode, got {:?} (use OmniTrainer::new_vision for VisionOnly)",
-                cfg.mode
-            )));
-        }
+        ensure_omni!(
+            matches!(cfg.mode, OmniTrainMode::Joint | OmniTrainMode::WorldSelfSupervised),
+            "OmniTrainer::new_world requires Joint or WorldSelfSupervised mode, got {:?} (use OmniTrainer::new_vision for VisionOnly)",
+            cfg.mode
+        );
         let mcfg = model.config().clone();
         cfg.validate(&mcfg)?;
         check_pixel_rgb_model(&mcfg, "OmniTrainer::new_world")?;
@@ -147,13 +146,12 @@ impl OmniTrainer {
         cfg.augment.validate(train_ds.action_space())?;
         if let Some(ref vds) = val_ds {
             validate_dataset_action_compat(&mcfg.action, vds.action_space())?;
-            if vds.action_space() != train_ds.action_space() {
-                return Err(OmniError::Invalid(format!(
-                    "validation action space {:?} does not match training action space {:?}",
-                    vds.action_space(),
-                    train_ds.action_space()
-                )));
-            }
+            ensure_omni!(
+                vds.action_space() == train_ds.action_space(),
+                "validation action space {:?} does not match training action space {:?}",
+                vds.action_space(),
+                train_ds.action_space()
+            );
         }
 
         let (has_rewards, has_dones, action_space) =
@@ -212,22 +210,20 @@ impl OmniTrainer {
             {
                 val_sidecar.validate()?;
                 validate_dataset_classes("validation world dataset", &val_sidecar.classes, &mcfg)?;
-                if val_sidecar.classes.as_slice() != train_classes {
-                    return Err(OmniError::Invalid(format!(
-                        "validation world dataset classes {:?} do not match training world dataset classes {train_classes:?}",
-                        val_sidecar.classes
-                    )));
-                }
+                ensure_omni!(
+                    val_sidecar.classes.as_slice() == train_classes,
+                    "validation world dataset classes {:?} do not match training world dataset classes {train_classes:?}",
+                    val_sidecar.classes
+                );
                 for ep in 0..vds.len() {
                     let ep_id = vds.episode_id(ep);
                     if let Some(frames) = val_sidecar.episodes.get(ep_id) {
                         let ep_len = vds.episode_len(ep);
-                        if frames.len() != ep_len {
-                            return Err(OmniError::Invalid(format!(
-                                "validation world box sidecar for episode {ep_id:?} has {} frames, expected {ep_len}",
-                                frames.len()
-                            )));
-                        }
+                        ensure_omni!(
+                            frames.len() == ep_len,
+                            "validation world box sidecar for episode {ep_id:?} has {} frames, expected {ep_len}",
+                            frames.len()
+                        );
                     }
                 }
                 val_boxes = Some(val_sidecar);
@@ -252,12 +248,11 @@ impl OmniTrainer {
         cfg: OmniTrainConfig,
         run_dir: Option<PathBuf>,
     ) -> Result<Self> {
-        if cfg.mode != OmniTrainMode::VisionOnly {
-            return Err(OmniError::Invalid(format!(
-                "OmniTrainer::new_vision requires OmniTrainMode::VisionOnly, got {:?}",
-                cfg.mode
-            )));
-        }
+        ensure_omni!(
+            cfg.mode == OmniTrainMode::VisionOnly,
+            "OmniTrainer::new_vision requires OmniTrainMode::VisionOnly, got {:?}",
+            cfg.mode
+        );
         let mcfg = model.config().clone();
         cfg.validate(&mcfg)?;
         check_pixel_rgb_model(&mcfg, "OmniTrainer::new_vision")?;
@@ -268,11 +263,10 @@ impl OmniTrainer {
         if let Some(ref vds) = val_ds {
             let val_classes = vds.class_names();
             validate_dataset_classes("validation vision dataset", val_classes, &mcfg)?;
-            if val_classes != train_classes {
-                return Err(OmniError::Invalid(format!(
-                    "validation vision dataset classes {val_classes:?} do not match training vision dataset classes {train_classes:?}"
-                )));
-            }
+            ensure_omni!(
+                val_classes == train_classes,
+                "validation vision dataset classes {val_classes:?} do not match training vision dataset classes {train_classes:?}"
+            );
         }
         let loader = DataLoader::new_rect(
             train_ds,
