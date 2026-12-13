@@ -182,6 +182,12 @@ server, copy `folo serve` to run it in a terminal. During a disconnect or a sile
 marks the last known progress and withholds the ETA. Before measurements arrive, the plots explain when
 to expect data. Try `--scenario overview+empty`, `overview+error`, `overview+lost` and `run-cloud+silent`.
 
+Use **So far** on Overview to follow the epochs with measurements, or **All** to see the full schedule.
+`src/screens/overview/live.rs` shares the chart range control with the run dashboard. The activity list in
+`activity.rs` links to running labeling jobs, benchmarks and loops. It also flags cloud instances that might
+still be billing. For two to four runs, **Compare** puts the baseline first. The CSV and Markdown actions
+in `src/screens/runs/compare_report.rs` export the scores and training settings in that order.
+
 In **Settings**, use **Jump to** to reach Connection, Appearance or Shortcuts by keyboard or mouse. Cloud and
 Throughput appear when the server supports them. In **New run**, Model scale and Batch size have separate
 controls. The summary stays visible as you scroll. To check provider setup, use `--scenario cloud-connect+remote`
@@ -462,6 +468,9 @@ status, and since when in the Cloud panel), and when a released run's instance i
 "Termination not confirmed: the instance may still be billed.", with Releasing still the current step and the
 instance's own cost so far. `src/cloud.rs` holds the state and the rules those surfaces share; the demo's
 `run-cloud+silent` and `run-cloud+trouble` scenarios show both.
+
+Servers with `cloud_spot_resume` let you set the retry budget for a provisioned run in **New run**. Choose
+**Off** to disable retries, or set the maximum to any value from 1 to 20. Local runs omit this field.
 
 ## Design tokens
 
