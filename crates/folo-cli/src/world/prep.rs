@@ -20,7 +20,10 @@ use crate::cli::{
 use crate::output::{CliError, Out};
 
 use super::synth::ensure_empty_output;
-use super::{invalid_config, open_world_dataset, parse_size, world_data_error};
+use super::{
+    check_bound_f64, check_bound_u64, check_non_empty_path, check_unit_f32, invalid_config,
+    open_world_dataset, parse_size, world_data_error,
+};
 
 const VIDEO_EXTENSIONS: &[&str] =
     &["mp4", "mkv", "webm", "avi", "mov", "m4v", "flv", "ts", "mpg", "mpeg", "ogv"];
@@ -28,13 +31,10 @@ const VIDEO_EXTENSIONS: &[&str] =
 // ---- pack --------------------------------------------------------------------------------------------------------
 
 pub(super) fn pack(args: WorldPackArgs, out: Out) -> Result<(), CliError> {
-    if args.out.as_os_str().is_empty() {
-        return Err(usage_err("--out directory path must not be empty")
-            .hint("pass a target folder path, e.g. `folo world pack --data ./frames_ds --out ./packed_ds`"));
-    }
-    if !bounds::JPEG_QUALITY.contains_u64(u64::from(args.jpeg_quality)) {
-        return Err(invalid_config(format!("--jpeg-quality must be in 1..=100, got {}", args.jpeg_quality)));
-    }
+    check_non_empty_path("--out directory", &args.out).map_err(|e| {
+        e.hint("pass a target folder path, e.g. `folo world pack --data ./frames_ds --out ./packed_ds`")
+    })?;
+    check_bound_u64("--jpeg-quality", u64::from(args.jpeg_quality), bounds::JPEG_QUALITY, "in 1..=100")?;
     if !args.data.exists() {
         return Err(not_found_err(
             "world_dataset_not_found",
@@ -87,22 +87,11 @@ pub(super) fn pack(args: WorldPackArgs, out: Out) -> Result<(), CliError> {
 // ---- split -------------------------------------------------------------------------------------------------------
 
 pub(super) fn split(args: WorldSplitArgs, out: Out) -> Result<(), CliError> {
-    if args.out.as_os_str().is_empty() {
-        return Err(usage_err("--out directory path must not be empty")
-            .hint("pass a target folder path, e.g. `folo world split --data ./ds --out ./ds_split`"));
-    }
-    if !bounds::UNIT_INTERVAL.contains_f64(f64::from(args.val_fraction)) {
-        return Err(invalid_config(format!(
-            "--val-fraction must be finite in 0..=1, got {}",
-            args.val_fraction
-        )));
-    }
-    if !bounds::UNIT_INTERVAL.contains_f64(f64::from(args.test_fraction)) {
-        return Err(invalid_config(format!(
-            "--test-fraction must be finite in 0..=1, got {}",
-            args.test_fraction
-        )));
-    }
+    check_non_empty_path("--out directory", &args.out).map_err(|e| {
+        e.hint("pass a target folder path, e.g. `folo world split --data ./ds --out ./ds_split`")
+    })?;
+    check_unit_f32("--val-fraction", args.val_fraction)?;
+    check_unit_f32("--test-fraction", args.test_fraction)?;
     if args.val_fraction + args.test_fraction > 1.0 + 1e-5 {
         return Err(invalid_config(format!(
             "--val-fraction ({}) + --test-fraction ({}) must be <= 1.0",
@@ -186,23 +175,12 @@ impl ResolvedImportMode {
 }
 
 pub(super) fn import(args: WorldImportArgs, out: Out) -> Result<(), CliError> {
-    if args.out.as_os_str().is_empty() {
-        return Err(usage_err("--out directory path must not be empty")
-            .hint("pass a target folder path, e.g. `folo world import --src ./rec --out ./ds`"));
-    }
-    if !bounds::POSITIVE_FLOAT.contains_f64(f64::from(args.fps)) {
-        return Err(invalid_config(format!("--fps must be finite and > 0, got {}", args.fps)));
-    }
-    if !bounds::UNIT_INTERVAL.contains_f64(f64::from(args.val_fraction)) {
-        return Err(invalid_config(format!(
-            "--val-fraction must be finite in 0..=1, got {}",
-            args.val_fraction
-        )));
-    }
-    if let Some(len) = args.episode_len
-        && !bounds::WORLD_EPISODE_LEN.contains_u64(len as u64)
-    {
-        return Err(invalid_config(format!("--episode-len must be >= 2, got {len}")));
+    check_non_empty_path("--out directory", &args.out)
+        .map_err(|e| e.hint("pass a target folder path, e.g. `folo world import --src ./rec --out ./ds`"))?;
+    check_bound_f64("--fps", f64::from(args.fps), bounds::POSITIVE_FLOAT, "and > 0")?;
+    check_unit_f32("--val-fraction", args.val_fraction)?;
+    if let Some(len) = args.episode_len {
+        check_bound_u64("--episode-len", len as u64, bounds::WORLD_EPISODE_LEN, ">= 2")?;
     }
     let target_size = args.size.as_deref().map(|s| parse_size(s, 8, 4096, 1)).transpose()?;
     if !args.src.exists() {

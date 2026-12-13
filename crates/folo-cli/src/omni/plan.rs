@@ -6,19 +6,20 @@ use std::time::Instant;
 use folo_api::{OmniAxis, OmniPlanObjective, json};
 use folo_data::Image;
 use folo_data::mix_seed;
-use folo_data::world::{Action, ActionSpace, DoneFlag, EnvConfig, create_env};
+use folo_data::world::{Action, ActionSpace, DoneFlag, EnvConfig, Environment, create_env};
 use folo_omni::{OmniPlanner, OmniPlannerConfig, OmniRolloutEngine};
 use folo_vision::model::v2::DEFAULT_IOU_FUSION_ALPHA;
 use folo_vision::nms::NmsConfig;
-use folo_world::{PlannerConfig, PlannerKind, SampleConfig, WorldActionConfig};
+use folo_world::{PlannerConfig, SampleConfig, WorldActionConfig};
 use serde_json::{Value, json};
 
-use crate::bench::usage_err;
 use crate::cli::{OmniPlanArgs, OmniStrategyArg, bounds};
 use crate::output::{CliError, Out};
+use crate::world::plan::build_planner_config_common;
 use crate::world::rollout::fit_frame;
 use crate::world::{
-    describe_action_space, device_label, invalid_config, resolve_world_device, solver_name, validate_env_name,
+    check_non_empty_path, check_non_neg_f32, check_pos, check_unit_f32, describe_action_space, device_label,
+    invalid_config, probe_env_action_space, resolve_world_device, solver_name, validate_env_name,
 };
 
 use super::{
@@ -34,6 +35,19 @@ pub(super) struct ParsedObjectives {
     pub(super) wire_specs: Vec<Value>,
 }
 
+enum OmniPlanEnv {
+    Env {
+        env: Box<dyn Environment>,
+        ctx_frames: Vec<Image>,
+        ctx_actions: Vec<Action>,
+        ctx_len: usize,
+        target_size: [u32; 2],
+    },
+    Image {
+        engine: Box<OmniRolloutEngine<SharedOmniModel>>,
+    },
+}
+
 pub(super) fn plan(args: OmniPlanArgs, out: Out) -> Result<(), CliError> {
     validate_plan_args(&args)?;
 
@@ -43,27 +57,22 @@ pub(super) fn plan(args: OmniPlanArgs, out: Out) -> Result<(), CliError> {
     }
     let device = resolve_world_device("omni plan", &args.device)?;
     let (model, meta) = load_omni_model(&args.model, device)?;
-    let target_size = model_size_u32(&meta);
-    let ctx_len = meta.model.context_len;
+    let (target_size, ctx_len) = (model_size_u32(&meta), meta.model.context_len);
     let solver = args.solver.map_or(meta.default_solver, |s| s.to_solver());
     let denoise_steps = args.denoise_steps.unwrap_or(meta.default_denoise_steps);
     let sample = SampleConfig::new(solver, denoise_steps);
 
     let loaded_policy = match &args.policy {
-        Some(policy_path) => Some((policy_path.as_path(), load_omni_policy(policy_path, device)?)),
+        Some(p) => Some((p.as_path(), load_omni_policy(p, device)?)),
         None => None,
     };
 
     let (action_space, source_kind) = if let Some(ref env_id) = env_name {
-        let probe_cfg = EnvConfig {
-            resolution: [target_size[0].max(32), target_size[1].max(32)],
-            fps: 15.0,
-            max_steps: 32,
-            continuous: Some(meta.model.action.is_continuous()),
-        };
-        let probe_env = create_env(env_id, probe_cfg).map_err(|e| invalid_config(e.to_string()))?;
-        let space = probe_env.action_space();
-        drop(probe_env);
+        let space = probe_env_action_space(
+            env_id,
+            [target_size[0].max(32), target_size[1].max(32)],
+            meta.model.action.is_continuous(),
+        )?;
         check_omni_action_space_compat(&meta, &space, &format!("environment `{env_id}`"))?;
         if let Some((policy_path, (_, ref ac_meta))) = loaded_policy
             && ac_meta.action_space != space
@@ -128,15 +137,7 @@ pub(super) fn plan(args: OmniPlanArgs, out: Out) -> Result<(), CliError> {
     };
 
     let t_all = Instant::now();
-    let mut total_planning_ms = 0.0f64;
-    let mut total_return = 0.0f64;
-    let mut total_expected_return = 0.0f64;
-    let mut total_survival_prob = 0.0f64;
-    let mut total_branches = 0usize;
-    let mut total_imagined_steps = 0usize;
-    let mut decisions = Vec::with_capacity(args.steps);
-
-    if let Some(ref env_id) = env_name {
+    let mut plan_env = if let Some(ref env_id) = env_name {
         let env_cfg = EnvConfig {
             resolution: [target_size[0].max(32), target_size[1].max(32)],
             fps: 15.0,
@@ -145,108 +146,92 @@ pub(super) fn plan(args: OmniPlanArgs, out: Out) -> Result<(), CliError> {
         };
         let mut env = create_env(env_id, env_cfg).map_err(|e| invalid_config(e.to_string()))?;
         let init = env.reset(args.seed);
-        let mut ctx_frames: Vec<Image> = vec![fit_frame(init.frame, target_size)];
-        let mut ctx_actions: Vec<Action> = Vec::new();
-
-        for step_idx in 0..args.steps {
-            let t0 = Instant::now();
-            let res = planner
-                .plan_from_context_frames_with_actions(&ctx_frames, &ctx_actions)
-                .map_err(|e| omni_error("omni plan", e))?;
-            let plan_ms = t0.elapsed().as_secs_f64() * 1000.0;
-            let st = env.step(&res.best_action);
-            let env_reward = f64::from(st.reward);
-            total_return += env_reward;
-            total_planning_ms += plan_ms;
-            total_expected_return += f64::from(res.expected_return);
-            total_survival_prob += f64::from(res.survival_prob);
-            total_branches = total_branches.saturating_add(res.branches_evaluated);
-            total_imagined_steps = total_imagined_steps.saturating_add(res.imagined_steps);
-
-            let action_desc = describe_action(&res.best_action, Some(&action_space));
-            let mut dec = json!({
-                "event": "decision",
-                "step": step_idx,
-                "best_action": res.best_action,
-                "action_desc": action_desc,
-                "expected_return": res.expected_return,
-                "survival_prob": res.survival_prob,
-                "env_reward": env_reward,
-                "branches_evaluated": res.branches_evaluated,
-                "imagined_steps": res.imagined_steps,
-                "plan_ms": plan_ms,
-            });
-            folo_api::json::clean_floats(&mut dec);
-            out.record(&dec);
-            out.human(format!(
-                "  step {:>3}  action={action_desc}  expected={:+.3}  env_rew={env_reward:+.3}  branches={}  {plan_ms:.2} ms",
-                step_idx, res.expected_return, res.branches_evaluated
-            ));
-            decisions.push(dec);
-
-            ctx_frames.push(fit_frame(st.frame, target_size));
-            ctx_actions.push(res.best_action);
-            while ctx_frames.len() > ctx_len {
-                ctx_frames.remove(0);
-            }
-            while ctx_actions.len() > ctx_frames.len().saturating_sub(1) {
-                ctx_actions.remove(0);
-            }
-            if st.done.is_done() {
-                break;
-            }
+        OmniPlanEnv::Env {
+            env,
+            ctx_frames: vec![fit_frame(init.frame, target_size)],
+            ctx_actions: Vec::new(),
+            ctx_len,
+            target_size,
         }
     } else {
-        let img_path = args.image.as_deref().expect("clap group requires --env or --image");
-        let seed_frame = fit_frame(load_rgb_image(img_path)?, target_size);
-        let mut rollout_engine =
+        let seed_frame = fit_frame(load_rgb_image(args.image.as_deref().expect("clap group"))?, target_size);
+        let mut engine =
             OmniRolloutEngine::new(shared, sample, args.seed).map_err(|e| omni_error("omni plan", e))?;
-        rollout_engine
+        engine
             .reset_frames(&[seed_frame], Some(mix_seed(&[args.seed, 0x0A11_504C])))
             .map_err(|e| omni_error("omni plan", e))?;
+        OmniPlanEnv::Image { engine: Box::new(engine) }
+    };
 
-        for step_idx in 0..args.steps {
-            let t0 = Instant::now();
-            let res =
-                planner.plan_from_state(rollout_engine.state()).map_err(|e| omni_error("omni plan", e))?;
-            let plan_ms = t0.elapsed().as_secs_f64() * 1000.0;
-            total_planning_ms += plan_ms;
-            total_expected_return += f64::from(res.expected_return);
-            total_survival_prob += f64::from(res.survival_prob);
-            total_branches = total_branches.saturating_add(res.branches_evaluated);
-            total_imagined_steps = total_imagined_steps.saturating_add(res.imagined_steps);
+    let (mut total_planning_ms, mut total_return, mut total_expected_return, mut total_survival_prob) =
+        (0.0f64, 0.0f64, 0.0f64, 0.0f64);
+    let (mut total_branches, mut total_imagined_steps) = (0usize, 0usize);
+    let mut decisions = Vec::with_capacity(args.steps);
 
-            let st = rollout_engine.step(&res.best_action).map_err(|e| omni_error("omni plan", e))?;
-            let imagined_reward = st.reward().map_err(|e| omni_error("omni plan", e))?;
-            total_return += f64::from(imagined_reward.unwrap_or(0.0));
-            let terminated = matches!(
-                st.done().map_err(|e| omni_error("omni plan", e))?,
-                Some(DoneFlag::Terminated | DoneFlag::Truncated)
-            );
-
-            let action_desc = describe_action(&res.best_action, Some(&action_space));
-            let mut dec = json!({
-                "event": "decision",
-                "step": step_idx,
-                "best_action": res.best_action,
-                "action_desc": action_desc,
-                "expected_return": res.expected_return,
-                "survival_prob": res.survival_prob,
-                "imagined_reward": imagined_reward,
-                "branches_evaluated": res.branches_evaluated,
-                "imagined_steps": res.imagined_steps,
-                "plan_ms": plan_ms,
-            });
-            folo_api::json::clean_floats(&mut dec);
-            out.record(&dec);
-            out.human(format!(
-                "  step {:>3}  action={action_desc}  expected={:+.3}  branches={}  {plan_ms:.2} ms",
-                step_idx, res.expected_return, res.branches_evaluated
-            ));
-            decisions.push(dec);
-            if terminated {
-                break;
+    for step_idx in 0..args.steps {
+        let t0 = Instant::now();
+        let res = match &plan_env {
+            OmniPlanEnv::Env { ctx_frames, ctx_actions, .. } => {
+                planner.plan_from_context_frames_with_actions(ctx_frames, ctx_actions)
             }
+            OmniPlanEnv::Image { engine } => planner.plan_from_state(engine.state()),
+        }
+        .map_err(|e| omni_error("omni plan", e))?;
+        let plan_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        total_planning_ms += plan_ms;
+        total_expected_return += f64::from(res.expected_return);
+        total_survival_prob += f64::from(res.survival_prob);
+        total_branches = total_branches.saturating_add(res.branches_evaluated);
+        total_imagined_steps = total_imagined_steps.saturating_add(res.imagined_steps);
+
+        let action_desc = describe_action(&res.best_action, Some(&action_space));
+        let (reward_field, reward_val, terminated, human_rew) = match &mut plan_env {
+            OmniPlanEnv::Env { env, ctx_frames, ctx_actions, ctx_len, target_size } => {
+                let st = env.step(&res.best_action);
+                let env_reward = f64::from(st.reward);
+                total_return += env_reward;
+                ctx_frames.push(fit_frame(st.frame, *target_size));
+                ctx_actions.push(res.best_action.clone());
+                while ctx_frames.len() > *ctx_len {
+                    ctx_frames.remove(0);
+                }
+                while ctx_actions.len() > ctx_frames.len().saturating_sub(1) {
+                    ctx_actions.remove(0);
+                }
+                ("env_reward", json!(env_reward), st.done.is_done(), format!("  env_rew={env_reward:+.3}"))
+            }
+            OmniPlanEnv::Image { engine } => {
+                let st = engine.step(&res.best_action).map_err(|e| omni_error("omni plan", e))?;
+                let imagined_reward = st.reward().map_err(|e| omni_error("omni plan", e))?;
+                total_return += f64::from(imagined_reward.unwrap_or(0.0));
+                let term = matches!(
+                    st.done().map_err(|e| omni_error("omni plan", e))?,
+                    Some(DoneFlag::Terminated | DoneFlag::Truncated)
+                );
+                ("imagined_reward", json!(imagined_reward), term, String::new())
+            }
+        };
+
+        let mut dec = json!({
+            "event": "decision",
+            "step": step_idx,
+            "best_action": res.best_action,
+            "action_desc": action_desc,
+            "expected_return": res.expected_return,
+            "survival_prob": res.survival_prob,
+            "branches_evaluated": res.branches_evaluated,
+            "imagined_steps": res.imagined_steps,
+            "plan_ms": plan_ms,
+        });
+        dec[reward_field] = reward_val;
+        out.record(&dec);
+        out.human(format!(
+            "  step {:>3}  action={action_desc}  expected={:+.3}{human_rew}  branches={}  {plan_ms:.2} ms",
+            step_idx, res.expected_return, res.branches_evaluated
+        ));
+        decisions.push(dec);
+        if terminated {
+            break;
         }
     }
 
@@ -257,7 +242,7 @@ pub(super) fn plan(args: OmniPlanArgs, out: Out) -> Result<(), CliError> {
     let best_action = decisions.first().and_then(|d| d.get("best_action")).cloned();
     let best_action_desc = decisions.first().and_then(|d| d.get("action_desc")).cloned();
 
-    let mut rec = json!({
+    out.record(&json!({
         "event": "done",
         "model": json::path(&args.model),
         "scale": meta.model.scale.as_str(),
@@ -288,9 +273,7 @@ pub(super) fn plan(args: OmniPlanArgs, out: Out) -> Result<(), CliError> {
         "mean_planning_ms": mean_plan_ms,
         "plan_hz": plan_hz,
         "seconds": secs,
-    });
-    folo_api::json::clean_floats(&mut rec);
-    out.record(&rec);
+    }));
     out.human(format!(
         "omni plan ({}, {source_kind}, horizon={}, policy={})  {} decision(s)  mean_plan={mean_plan_ms:.2} ms ({plan_hz:.1} Hz) in {secs:.2}s",
         strategy_arg.as_str(),
@@ -302,33 +285,21 @@ pub(super) fn plan(args: OmniPlanArgs, out: Out) -> Result<(), CliError> {
 }
 
 fn validate_plan_args(args: &OmniPlanArgs) -> Result<(), CliError> {
-    if let Some(ref policy) = args.policy
-        && policy.as_os_str().is_empty()
-    {
-        return Err(usage_err("--policy path must not be empty"));
+    if let Some(ref policy) = args.policy {
+        check_non_empty_path("--policy", policy)?;
     }
-    let check_pos = |name: &str, v: usize| -> Result<(), CliError> {
-        if !bounds::POSITIVE_INT.contains_u64(v as u64) {
-            return Err(invalid_config(format!("{name} must be at least 1, got {v}")));
+    check_pos("--horizon", args.horizon as u64)?;
+    check_pos("--steps", args.steps as u64)?;
+    for (flag, opt) in [
+        ("--samples", args.samples),
+        ("--beam-width", args.beam_width),
+        ("--iterations", args.iterations),
+        ("--elites", args.elites),
+        ("--denoise-steps", args.denoise_steps),
+    ] {
+        if let Some(v) = opt {
+            check_pos(flag, v as u64)?;
         }
-        Ok(())
-    };
-    check_pos("--horizon", args.horizon)?;
-    if let Some(s) = args.samples {
-        check_pos("--samples", s)?;
-    }
-    if let Some(k) = args.beam_width {
-        check_pos("--beam-width", k)?;
-    }
-    if let Some(i) = args.iterations {
-        check_pos("--iterations", i)?;
-    }
-    if let Some(e) = args.elites {
-        check_pos("--elites", e)?;
-    }
-    check_pos("--steps", args.steps)?;
-    if let Some(d) = args.denoise_steps {
-        check_pos("--denoise-steps", d)?;
     }
     if !bounds::WORLD_DISCOUNT.contains_f64(args.discount)
         || (args.discount as f32) <= 0.0
@@ -347,24 +318,10 @@ fn validate_plan_args(args: &OmniPlanArgs) -> Result<(), CliError> {
             args.terminal_penalty
         )));
     }
-    if !bounds::UNIT_INTERVAL.contains_f64(f64::from(args.policy_prior_fraction)) {
-        return Err(invalid_config(format!(
-            "--policy-prior-fraction must be finite in 0..=1, got {}",
-            args.policy_prior_fraction
-        )));
-    }
-    if !bounds::NON_NEGATIVE_FLOAT.contains_f64(f64::from(args.policy_prior_weight)) {
-        return Err(invalid_config(format!(
-            "--policy-prior-weight must be finite and >= 0, got {}",
-            args.policy_prior_weight
-        )));
-    }
-    if !bounds::UNIT_INTERVAL.contains_f64(f64::from(args.conf)) {
-        return Err(invalid_config(format!("--conf must be finite in 0..=1, got {}", args.conf)));
-    }
-    if !bounds::UNIT_INTERVAL.contains_f64(f64::from(args.iou)) {
-        return Err(invalid_config(format!("--iou must be finite in 0..=1, got {}", args.iou)));
-    }
+    check_unit_f32("--policy-prior-fraction", args.policy_prior_fraction)?;
+    check_non_neg_f32("--policy-prior-weight", args.policy_prior_weight)?;
+    check_unit_f32("--conf", args.conf)?;
+    check_unit_f32("--iou", args.iou)?;
     Ok(())
 }
 
@@ -377,62 +334,24 @@ fn build_planner_config(
         ActionSpace::Discrete { .. } => OmniStrategyArg::Beam,
         ActionSpace::Continuous { .. } => OmniStrategyArg::Cem,
     });
-    let kind = strategy_arg.to_planner_kind();
-    let defaults = PlannerConfig::default();
-
-    let max_branches = match (kind, args.samples) {
-        (PlannerKind::Exhaustive, Some(n)) => n,
-        _ => defaults.max_branches,
-    };
-    let num_samples = match (kind, args.samples) {
-        (PlannerKind::Cem | PlannerKind::Mppi, Some(n)) => n,
-        _ => defaults.num_samples,
-    };
-    let num_elites = match args.elites {
-        Some(e) => e,
-        None => (num_samples / 4).clamp(1, 8).min(num_samples),
-    };
-    let iterations = match args.iterations {
-        Some(i) => i,
-        None => match kind {
-            PlannerKind::Mppi => 1,
-            PlannerKind::Cem => defaults.iterations,
-            PlannerKind::Exhaustive | PlannerKind::BeamSearch => 1,
-        },
-    };
-    let continuous_branch_factor = match (kind, args.samples) {
-        (PlannerKind::BeamSearch, Some(n)) if matches!(action_space, ActionSpace::Continuous { .. }) => n,
-        _ => defaults.continuous_branch_factor,
-    };
-    let beam_width = match args.beam_width {
-        Some(k) => k,
-        None => match (kind, args.samples, action_space) {
-            (PlannerKind::BeamSearch, Some(n), ActionSpace::Discrete { names }) => {
-                (n / names.len().max(1)).max(1)
-            }
-            _ => 4,
-        },
-    };
     let terminal_penalty = args.terminal_penalty + extra_terminal_penalty;
     if !(terminal_penalty as f32).is_finite() || terminal_penalty < 0.0 {
         return Err(invalid_config(format!("effective terminal penalty `{terminal_penalty}` is invalid")));
     }
-
-    let cfg = PlannerConfig {
-        kind,
-        horizon: args.horizon,
-        discount: args.discount as f32,
-        terminal_penalty: terminal_penalty as f32,
-        survival_weighting: true,
-        seed: args.seed,
-        max_branches,
-        beam_width,
-        continuous_branch_factor,
-        num_samples,
-        num_elites,
-        iterations,
-        ..defaults
-    };
+    let mut cfg = build_planner_config_common(
+        strategy_arg.to_planner_kind(),
+        action_space,
+        args.horizon,
+        args.samples,
+        args.beam_width,
+        4,
+        args.iterations,
+        args.elites,
+        args.discount,
+        terminal_penalty,
+        args.seed,
+    );
+    cfg.survival_weighting = true;
     cfg.validate(action_space).map_err(|e| omni_error("omni plan", e.into()))?;
     Ok((strategy_arg, cfg))
 }
@@ -450,10 +369,8 @@ pub(super) fn parse_objectives(specs: &[String]) -> Result<ParsedObjectives, Cli
         });
     }
 
-    let mut planner_objectives = Vec::new();
-    let mut wire_specs = Vec::new();
-    let mut extra_terminal_penalty = 0.0f64;
-    let mut has_survive = false;
+    let (mut planner_objectives, mut wire_specs) = (Vec::new(), Vec::new());
+    let (mut extra_terminal_penalty, mut has_survive) = (0.0f64, false);
 
     for raw in specs {
         let trimmed = raw.trim();
@@ -462,37 +379,26 @@ pub(super) fn parse_objectives(specs: &[String]) -> Result<ParsedObjectives, Cli
         }
         let parts: Vec<&str> = trimmed.split(':').map(str::trim).collect();
         let kind = parts[0].to_ascii_lowercase().replace('_', "-");
-
-        match kind.as_str() {
-            "neural-reward" => {
-                let weight = match parts.as_slice() {
+        let obj = match kind.as_str() {
+            "neural-reward" => OmniPlanObjective::NeuralReward {
+                weight: match parts.as_slice() {
                     [_] => 1.0f32,
                     [_, w] => parse_finite_f32(w, raw, "weight")?,
                     _ => return Err(bad_objective(raw, "expected `neural-reward[:weight]`")),
-                };
-                let obj = OmniPlanObjective::NeuralReward { weight };
-                wire_specs.push(serde_json::to_value(&obj).expect("serializes"));
-                planner_objectives.push(obj);
-            }
+                },
+            },
             "approach" => {
                 let (actor, target, weight) = match parts.as_slice() {
                     [_, a, t] => (*a, *t, 1.0f32),
                     [_, a, t, w] => (*a, *t, parse_finite_f32(w, raw, "weight")?),
                     _ => return Err(bad_objective(raw, "expected `approach:<actor>:<target>[:weight]`")),
                 };
-                let obj = OmniPlanObjective::Approach {
-                    actor_class: actor.to_string(),
-                    target_class: target.to_string(),
-                    weight,
-                };
-                wire_specs.push(serde_json::to_value(&obj).expect("serializes"));
-                planner_objectives.push(obj);
+                OmniPlanObjective::Approach { actor_class: actor.into(), target_class: target.into(), weight }
             }
             "avoid" => {
-                const DEFAULT_MIN_DIST: f32 = 0.25;
                 let (actor, hazard, min_dist_norm, penalty) = match parts.as_slice() {
-                    [_, a, h] => (*a, *h, DEFAULT_MIN_DIST, 1.0f32),
-                    [_, a, h, w] => (*a, *h, DEFAULT_MIN_DIST, parse_finite_f32(w, raw, "weight")?),
+                    [_, a, h] => (*a, *h, 0.25f32, 1.0f32),
+                    [_, a, h, w] => (*a, *h, 0.25f32, parse_finite_f32(w, raw, "weight")?),
                     [_, a, h, d, p] => {
                         let dist = parse_finite_f32(d, raw, "min_dist_norm")?;
                         if dist <= 0.0 || dist > 1.5 {
@@ -507,14 +413,12 @@ pub(super) fn parse_objectives(specs: &[String]) -> Result<ParsedObjectives, Cli
                         ));
                     }
                 };
-                let obj = OmniPlanObjective::Avoid {
-                    actor_class: actor.to_string(),
-                    hazard_class: hazard.to_string(),
+                OmniPlanObjective::Avoid {
+                    actor_class: actor.into(),
+                    hazard_class: hazard.into(),
                     min_dist_norm,
                     penalty,
-                };
-                wire_specs.push(serde_json::to_value(&obj).expect("serializes"));
-                planner_objectives.push(obj);
+                }
             }
             "align-axis" | "align-x" | "align-y" => {
                 let (actor, target, axis, weight) = if kind == "align-axis" {
@@ -538,14 +442,12 @@ pub(super) fn parse_objectives(specs: &[String]) -> Result<ParsedObjectives, Cli
                         _ => return Err(bad_objective(raw, "expected `align-x:<actor>:<target>[:weight]`")),
                     }
                 };
-                let obj = OmniPlanObjective::AlignAxis {
-                    actor_class: actor.to_string(),
-                    target_class: target.to_string(),
+                OmniPlanObjective::AlignAxis {
+                    actor_class: actor.into(),
+                    target_class: target.into(),
                     axis,
                     weight,
-                };
-                wire_specs.push(serde_json::to_value(&obj).expect("serializes"));
-                planner_objectives.push(obj);
+                }
             }
             "keep-visible" => {
                 let (class_name, bonus) = match parts.as_slice() {
@@ -553,9 +455,7 @@ pub(super) fn parse_objectives(specs: &[String]) -> Result<ParsedObjectives, Cli
                     [_, c, b] => (*c, parse_finite_f32(b, raw, "bonus")?),
                     _ => return Err(bad_objective(raw, "expected `keep-visible:<class>[:bonus]`")),
                 };
-                let obj = OmniPlanObjective::KeepVisible { class_name: class_name.to_string(), bonus };
-                wire_specs.push(serde_json::to_value(&obj).expect("serializes"));
-                planner_objectives.push(obj);
+                OmniPlanObjective::KeepVisible { class_name: class_name.into(), bonus }
             }
             "survive" => {
                 let weight = match parts.as_slice() {
@@ -569,6 +469,7 @@ pub(super) fn parse_objectives(specs: &[String]) -> Result<ParsedObjectives, Cli
                 has_survive = true;
                 extra_terminal_penalty += f64::from(weight);
                 wire_specs.push(json!({ "kind": "survive", "weight": weight }));
+                continue;
             }
             _ => {
                 return Err(bad_objective(
@@ -576,7 +477,9 @@ pub(super) fn parse_objectives(specs: &[String]) -> Result<ParsedObjectives, Cli
                     "supported objectives: `neural-reward`, `approach:<actor>:<target>[:weight]`, `avoid:<actor>:<target>[:weight]`, `align-axis:<actor>:<target>:<x|y>[:weight]`, `keep-visible:<class>[:bonus]`, `survive[:weight]`",
                 ));
             }
-        }
+        };
+        wire_specs.push(serde_json::to_value(&obj).expect("serializes"));
+        planner_objectives.push(obj);
     }
 
     Ok(ParsedObjectives { planner_objectives, extra_terminal_penalty, has_survive, wire_specs })
@@ -612,9 +515,8 @@ mod tests {
             "keep-visible:ball:0.5".into(),
             "survive:4.0".into(),
         ])
-        .expect("valid specs parse");
-        assert_eq!(parsed.planner_objectives.len(), 5);
-        assert_eq!(parsed.wire_specs.len(), 6);
+        .unwrap();
+        assert_eq!((parsed.planner_objectives.len(), parsed.wire_specs.len()), (5, 6));
         assert!((parsed.extra_terminal_penalty - 4.0).abs() < 1e-6);
 
         for bad in [
@@ -626,8 +528,7 @@ mod tests {
             "survive:-1.0",
             "neural-reward:nan",
         ] {
-            let err = parse_objectives(&[bad.into()]).expect_err(&format!("expected failure for `{bad}`"));
-            assert_eq!(err.code, "invalid_config", "{bad}: {err:?}");
+            assert_eq!(parse_objectives(&[bad.into()]).unwrap_err().code, "invalid_config", "{bad}");
         }
     }
 }

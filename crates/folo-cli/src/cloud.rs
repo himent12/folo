@@ -54,7 +54,7 @@ fn open(dir: &CloudDirArgs) -> Result<Cloud, CliError> {
     Ok(Cloud::open(&crate::data_dir(dir.data_dir.clone())?))
 }
 
-fn api_error(e: folo_server::error::Error) -> CliError {
+pub(crate) fn api_error(e: folo_server::error::Error) -> CliError {
     let err = CliError::new(ExitCode::of(&e.body.code), &e.body.code, e.body.message);
     match e.body.hint {
         Some(h) => err.hint(h),
@@ -63,7 +63,7 @@ fn api_error(e: folo_server::error::Error) -> CliError {
 }
 
 fn usage(message: impl Into<String>) -> CliError {
-    CliError::new(ExitCode::Usage, "usage", message).hint("see `folo cloud connect --help`")
+    crate::bench::usage_err(message).hint("see `folo cloud connect --help`")
 }
 
 fn pair<'a>(flag: &str, s: &'a str) -> Result<(&'a str, &'a str), CliError> {

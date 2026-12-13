@@ -13,24 +13,23 @@ use folo_vision::model::v2::DEFAULT_IOU_FUSION_ALPHA;
 use folo_vision::nms::NmsConfig;
 use serde_json::json;
 
-use crate::bench::{not_found_err, rt_err};
-use crate::cli::{OmniDetectArgs, SplitArg, bounds};
+use crate::bench::rt_err;
+use crate::cli::{OmniDetectArgs, SplitArg};
 use crate::output::{CliError, Out};
 use crate::world::rollout::{fit_frame, parse_actions};
 use crate::world::{
-    device_label, invalid_config, open_world_dataset, resolve_world_device, world_data_error,
+    check_pos, check_unit_f32, device_label, extract_transition_action, invalid_config, list_frame_files,
+    open_world_dataset, open_world_episode, resolve_world_device, world_data_error,
 };
 
 use super::{
-    check_omni_action_space_compat, default_action, detections_to_scored_boxes, list_frame_files,
-    load_omni_model, load_rgb_image, model_size_u32, omni_error, resolve_omni_action_space,
+    check_omni_action_space_compat, default_action, detections_to_scored_boxes, load_omni_model,
+    load_rgb_image, model_size_u32, omni_error, resolve_omni_action_space,
 };
 
 pub(super) fn detect(args: OmniDetectArgs, out: Out) -> Result<(), CliError> {
-    if let Some(mf) = args.max_frames
-        && !bounds::POSITIVE_INT.contains_u64(mf as u64)
-    {
-        return Err(invalid_config("--max-frames must be at least 1"));
+    if let Some(mf) = args.max_frames {
+        check_pos("--max-frames", mf as u64)?;
     }
     if args.no_anticipate && args.anticipate > 0 {
         return Err(invalid_config(format!(
@@ -38,15 +37,9 @@ pub(super) fn detect(args: OmniDetectArgs, out: Out) -> Result<(), CliError> {
             args.anticipate
         )));
     }
-    if !bounds::UNIT_INTERVAL.contains_f64(f64::from(args.conf)) {
-        return Err(invalid_config(format!("--conf must be finite in 0..=1, got {}", args.conf)));
-    }
-    if !bounds::UNIT_INTERVAL.contains_f64(f64::from(args.iou)) {
-        return Err(invalid_config(format!("--iou must be finite in 0..=1, got {}", args.iou)));
-    }
-    if !bounds::POSITIVE_INT.contains_u64(args.max_det as u64) {
-        return Err(invalid_config("--max-det must be at least 1"));
-    }
+    check_unit_f32("--conf", args.conf)?;
+    check_unit_f32("--iou", args.iou)?;
+    check_pos("--max-det", args.max_det as u64)?;
 
     if args.tensor_cores {
         folo_gpu::context::request_tensor_cores();
@@ -78,7 +71,7 @@ pub(super) fn detect(args: OmniDetectArgs, out: Out) -> Result<(), CliError> {
         let boxes = detections_to_scored_boxes(&dets, &class_names, target_size, [orig_w, orig_h]);
         let secs = t0.elapsed().as_secs_f64();
 
-        let mut frame_rec = json!({
+        out.record(&json!({
             "event": "frame",
             "frame_index": 0,
             "file": json::path(img_path),
@@ -86,10 +79,8 @@ pub(super) fn detect(args: OmniDetectArgs, out: Out) -> Result<(), CliError> {
             "used_prior": false,
             "detections": boxes,
             "step_ms": step_ms,
-        });
-        folo_api::json::clean_floats(&mut frame_rec);
-        out.record(&frame_rec);
-        let mut done_rec = json!({
+        }));
+        out.record(&json!({
             "event": "done",
             "mode": "single",
             "model": json::path(&args.model),
@@ -106,9 +97,7 @@ pub(super) fn detect(args: OmniDetectArgs, out: Out) -> Result<(), CliError> {
             "detections": boxes,
             "anticipated": Vec::<OmniForecastStep>::new(),
             "seconds": secs,
-        });
-        folo_api::json::clean_floats(&mut done_rec);
-        out.record(&done_rec);
+        }));
         out.human(format!(
             "omni detect (single)  {}  {} box(es)  {step_ms:.2} ms",
             json::path(img_path),
@@ -122,34 +111,15 @@ pub(super) fn detect(args: OmniDetectArgs, out: Out) -> Result<(), CliError> {
     let (mut stream, tail_actions, source_kind) = if let Some(ref img_path) = args.image {
         (FrameStream::SingleImage { path: img_path.clone(), yielded: false }, Vec::new(), "image")
     } else if let Some(ref dir) = args.frames {
-        let paths = list_frame_files(dir)?;
+        let paths = list_frame_files(dir, "add at least one PNG/JPEG frame to the directory")?;
         let limit = args.max_frames.unwrap_or(paths.len()).min(paths.len());
         (FrameStream::FramesDir { paths, limit, idx: 0 }, Vec::new(), "frames")
     } else {
         let data_path = args.dataset.as_deref().expect("clap group requires input");
         let loaded = open_world_dataset(data_path)?;
-        let split_arg = args.split.unwrap_or(SplitArg::Val);
-        let split: Split = split_arg.into();
+        let split: Split = args.split.unwrap_or(SplitArg::Val).into();
         let (ep_idx, ep_len, limit, trans, ds_space) = {
-            let split_ds = loaded.split(split);
-            if split_ds.is_empty() {
-                return Err(rt_err(
-                    "invalid_dataset",
-                    format!("split `{split}` in {} has no episodes", json::path(data_path)),
-                )
-                .hint("pass `--split train` or generate a dataset with a non-empty validation split"));
-            }
-            let ep_idx = args.episode.unwrap_or(0);
-            if ep_idx >= split_ds.len() {
-                return Err(not_found_err(
-                    "world_episode_not_found",
-                    format!(
-                        "episode index {ep_idx} is out of range for split `{split}` (has {} episode(s))",
-                        split_ds.len()
-                    ),
-                )
-                .hint(format!("pass `--episode` in 0..{}", split_ds.len())));
-            }
+            let (split_ds, ep_idx) = open_world_episode(&loaded, data_path, split, args.episode)?;
             check_omni_action_space_compat(&meta, split_ds.action_space(), "dataset")?;
             let ep_len = split_ds.episode_len(ep_idx);
             if ep_len == 0 {
@@ -157,8 +127,7 @@ pub(super) fn detect(args: OmniDetectArgs, out: Out) -> Result<(), CliError> {
             }
             let limit = args.max_frames.unwrap_or(ep_len).min(ep_len);
             let trans = split_ds.get_transitions(ep_idx).map_err(|e| world_data_error(e, data_path))?;
-            let ds_space = split_ds.action_space().clone();
-            (ep_idx, ep_len, limit, trans, ds_space)
+            (ep_idx, ep_len, limit, trans, split_ds.action_space().clone())
         };
         let mut tail = Vec::new();
         for k in limit..ep_len {
@@ -222,7 +191,7 @@ pub(super) fn detect(args: OmniDetectArgs, out: Out) -> Result<(), CliError> {
         total_detections += boxes.len();
         last_detections = boxes.clone();
 
-        let mut frame_rec = json!({
+        out.record(&json!({
             "event": "frame",
             "frame_index": step_out.frame_index,
             "image": [orig_w, orig_h],
@@ -232,9 +201,7 @@ pub(super) fn detect(args: OmniDetectArgs, out: Out) -> Result<(), CliError> {
             "reward": step_out.reward,
             "done_prob": step_out.done_prob,
             "step_ms": step_ms,
-        });
-        folo_api::json::clean_floats(&mut frame_rec);
-        out.record(&frame_rec);
+        }));
         out.human(format!(
             "  frame {:>4}  dets={:<3}  next_dets={:<3}  prior={}  {step_ms:.2} ms",
             step_out.frame_index,
@@ -269,16 +236,14 @@ pub(super) fn detect(args: OmniDetectArgs, out: Out) -> Result<(), CliError> {
                 reward: step.reward,
                 done_prob: step.done_prob,
             };
-            let mut ant_rec = json!({
+            out.record(&json!({
                 "event": "anticipate",
                 "horizon": wire.horizon,
                 "image": [last_w, last_h],
                 "detections": wire.detections,
                 "reward": wire.reward,
                 "done_prob": wire.done_prob,
-            });
-            folo_api::json::clean_floats(&mut ant_rec);
-            out.record(&ant_rec);
+            }));
             out.human(format!("  anticipate +{:<2}  dets={:<3}", wire.horizon, wire.detections.len()));
             anticipated_steps.push(wire);
         }
@@ -286,7 +251,7 @@ pub(super) fn detect(args: OmniDetectArgs, out: Out) -> Result<(), CliError> {
 
     let mean_ms = total_ms / frames_processed.max(1) as f64;
     let secs = t0.elapsed().as_secs_f64();
-    let mut done_rec = json!({
+    out.record(&json!({
         "event": "done",
         "mode": "temporal",
         "source": source_kind,
@@ -304,9 +269,7 @@ pub(super) fn detect(args: OmniDetectArgs, out: Out) -> Result<(), CliError> {
         "detections": last_detections,
         "anticipated": anticipated_steps,
         "seconds": secs,
-    });
-    folo_api::json::clean_floats(&mut done_rec);
-    out.record(&done_rec);
+    }));
     out.human(format!(
         "omni detect (temporal, {source_kind}, fusion={})  {} frame(s), {} total box(es), {mean_ms:.2} ms/frame in {secs:.2}s",
         if args.predictive_fusion.is_on() { "on" } else { "off" },
@@ -377,21 +340,6 @@ impl FrameStream {
                     if k == 0 { None } else { extract_transition_action(&ds.ds_space, &ds.trans, k - 1) };
                 Ok(Some(StreamedFrame { resized: fit_frame(f, target_size), orig_size, prev_action }))
             }
-        }
-    }
-}
-
-fn extract_transition_action(
-    space: &ActionSpace,
-    trans: &folo_data::world::EpisodeTransitions,
-    idx: usize,
-) -> Option<Action> {
-    match space {
-        ActionSpace::Discrete { .. } => trans.actions_discrete.get(idx).copied().map(Action::Discrete),
-        ActionSpace::Continuous { dim, .. } => {
-            let start = idx.checked_mul(*dim)?;
-            let end = start.checked_add(*dim)?;
-            trans.actions_continuous.get(start..end).map(|s| Action::Continuous(s.to_vec()))
         }
     }
 }

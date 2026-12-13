@@ -5,7 +5,7 @@ use std::time::Instant;
 
 use folo_api::json;
 use folo_nn::Module;
-use folo_nn::io::{FileKind, FileMetadata, FloatDType, FoloFile, Namespace, write_export_any};
+use folo_nn::io::{FileKind, FileMetadata, FloatDType, FoloFile, write_export_any};
 use folo_omni::{inspect_omni_meta, load_omni_weights, omni_task_kind};
 use serde_json::json;
 
@@ -13,15 +13,16 @@ use crate::bench::{not_found_err, rt_err, usage_err};
 use crate::cli::{OmniExportArgs, OmniExportDtypeArg};
 use crate::output::{CliError, Out};
 use crate::output_file::OutputFile;
-use crate::world::{describe_action_space, format_bytes, solver_name};
+use crate::world::{
+    check_non_empty_path, count_model_params, describe_action_space, ensure_parent_dir, format_bytes,
+    solver_name,
+};
 
 use super::{omni_error, omni_weights_error};
 
 pub(super) fn export(args: OmniExportArgs, out: Out) -> Result<(), CliError> {
-    if let Some(ref output) = args.output
-        && output.as_os_str().is_empty()
-    {
-        return Err(usage_err("--output path must not be empty"));
+    if let Some(ref output) = args.output {
+        check_non_empty_path("--output", output)?;
     }
     if !args.model.exists() {
         return Err(not_found_err("model_not_found", format!("{} does not exist", json::path(&args.model)))
@@ -76,10 +77,7 @@ pub(super) fn export(args: OmniExportArgs, out: Out) -> Result<(), CliError> {
     let params = model.param_count();
     let tensors: Vec<_> = model.named_tensors().into_iter().map(|nt| (nt.name, nt.tensor)).collect();
 
-    if let Some(parent) = out_path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        std::fs::create_dir_all(parent)
-            .map_err(|e| crate::bench::io_err(format!("cannot create {}: {e}", json::path(parent))))?;
-    }
+    ensure_parent_dir(&out_path)?;
     let mut output = OutputFile::new("omni export", &args.model, Some(out_path), "", "folo")?;
     output.write_with(|w| {
         write_export_any(w, &fm, tensors, dtype, false)
@@ -186,11 +184,7 @@ fn inspect_only(args: &OmniExportArgs, out: Out) -> Result<(), CliError> {
 /// sinusoidal time-embedding frequencies, and BatchNorm running stats) so `export --info` matches
 /// `FoloOmniModel::param_count()` emitted by `export`.
 fn count_learnable_params_from_header(file: &FoloFile) -> u64 {
-    file.tensor_infos()
-        .iter()
-        .filter(|t| Namespace::of(&t.name) == Namespace::Model && !is_non_param_buffer(&t.name))
-        .map(|t| t.shape.iter().fold(1u64, |acc, &d| acc.saturating_mul(d as u64)))
-        .sum()
+    count_model_params(file, is_non_param_buffer)
 }
 
 fn is_non_param_buffer(name: &str) -> bool {

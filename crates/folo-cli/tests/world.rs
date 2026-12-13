@@ -3,10 +3,9 @@
 
 mod common;
 
+use common::{assert_describe_has, assert_match, cmd_err, cmd_json, cmd_ok, s, save_tiny_model, varr, vs};
 use folo_test_support::TestDir;
-use serde_json::Value;
-
-use common::{cmd_err, cmd_json, cmd_ok, s, save_tiny_model, varr, vs};
+use serde_json::json;
 
 #[test]
 fn world_envs_and_describe() {
@@ -15,107 +14,78 @@ fn world_envs_and_describe() {
     let ids: Vec<&str> = list.iter().map(|e| vs(&e["id"])).collect();
     assert_eq!(ids, folo_data::world::ALL_ENV_NAMES);
     for e in list {
-        assert!(!vs(&e["description"]).is_empty());
-        assert_eq!(e["default_resolution"], 64);
-        assert_eq!(e["default_steps"], 32);
-        assert!(e["fps"].as_f64().unwrap() > 0.0);
-        assert!(e["action_space"]["kind"].is_string());
+        assert_match(e, json!({"default_resolution": 64, "default_steps": 32}));
+        assert!(
+            !vs(&e["description"]).is_empty()
+                && e["fps"].as_f64().unwrap() > 0.0
+                && e["action_space"]["kind"].is_string()
+        );
     }
 
-    let desc = cmd_ok(&["describe", "world"], "");
-    let subs: Vec<&str> = varr(&desc["subcommands"]).iter().map(|c| vs(&c["name"])).collect();
-    for want in ["envs", "synth", "stats", "check", "train", "eval", "bench", "rollout", "export", "inspect"]
-    {
-        assert!(subs.contains(&want), "missing `folo world {want}` in {subs:?}");
-    }
-
-    let train_desc = cmd_ok(&["describe", "world", "train"], "");
-    let train_args: Vec<&str> = varr(&train_desc["args"]).iter().map(|a| vs(&a["name"])).collect();
-    for want in [
-        "self_forcing_steps",
-        "self_forcing_ramp_epochs",
-        "shortcut_weight",
-        "shortcut_dt",
-        "shortcut_fraction",
-        "context_noise",
-        "context_noise_prob",
-        "schedule",
-        "cfg",
-        "cfg_rescale",
-    ] {
-        assert!(train_args.contains(&want), "missing `folo world train` arg `{want}` in {train_args:?}");
-    }
-
-    let eval_desc = cmd_ok(&["describe", "world", "eval"], "");
-    let eval_args: Vec<&str> = varr(&eval_desc["args"]).iter().map(|a| vs(&a["name"])).collect();
-    for want in ["eval_batch_size", "schedule", "cfg_rescale"] {
-        assert!(eval_args.contains(&want), "missing `folo world eval` arg `{want}` in {eval_args:?}");
-    }
-
-    let roll_desc = cmd_ok(&["describe", "world", "rollout"], "");
-    let roll_args: Vec<&str> = varr(&roll_desc["args"]).iter().map(|a| vs(&a["name"])).collect();
-    for want in ["schedule", "cfg_rescale"] {
-        assert!(roll_args.contains(&want), "missing `folo world rollout` arg `{want}` in {roll_args:?}");
-    }
+    assert_describe_has(
+        &["world"],
+        "subcommands",
+        &["envs", "synth", "stats", "check", "train", "eval", "bench", "rollout", "export", "inspect"],
+    );
+    assert_describe_has(
+        &["world", "train"],
+        "args",
+        &[
+            "self_forcing_steps",
+            "self_forcing_ramp_epochs",
+            "shortcut_weight",
+            "shortcut_dt",
+            "shortcut_fraction",
+            "context_noise",
+            "context_noise_prob",
+            "schedule",
+            "cfg",
+            "cfg_rescale",
+        ],
+    );
+    assert_describe_has(&["world", "eval"], "args", &["eval_batch_size", "schedule", "cfg_rescale"]);
+    assert_describe_has(&["world", "rollout"], "args", &["schedule", "cfg_rescale"]);
 }
 
 #[test]
 fn world_synth_stats_check_packed_and_frames() {
     let dir = TestDir::new("cli-world-synth");
 
-    // 1. Packed (.fep) dataset.
-    let packed = dir.join("arena_packed");
-    let done = cmd_ok(
-        &["world", "synth", "--env", "arena", "--out", s(&packed)],
-        "--episodes 4 --steps 8 --size 32 --format packed --policy mixed --val-fraction 0.25 --seed 7",
-    );
-    assert_eq!(done["event"], "done");
-    assert_eq!(done["format"], "packed");
-    assert_eq!(done["environment"], "arena");
-    assert_eq!(done["episodes"]["train"], 3);
-    assert_eq!(done["episodes"]["val"], 1);
-    assert!(packed.join("world.yaml").is_file());
+    for (name, env, fmt, policy, seed) in [
+        ("arena_packed", "arena", "packed", "mixed", 7),
+        ("breakout_frames", "breakout", "frames", "explore", 9),
+    ] {
+        let out = dir.join(name);
+        let done = cmd_ok(
+            &["world", "synth", "--env", env, "--out", s(&out)],
+            &format!(
+                "--episodes 4 --steps 8 --size 32 --format {fmt} --policy {policy} --val-fraction 0.25 --seed {seed}"
+            ),
+        );
+        assert_match(
+            &done,
+            json!({"event": "done", "format": fmt, "environment": env, "episodes": {"train": 3, "val": 1}}),
+        );
+        assert!(out.join("world.yaml").is_file());
 
-    let st = cmd_ok(&["world", "stats", s(&packed)], "");
-    assert_eq!(st["storage"], "packed");
-    assert_eq!(st["splits"]["train"], 3);
-    assert_eq!(st["splits"]["val"], 1);
-    assert_eq!(st["stats"]["total_episodes"], 4);
-    assert!(st["stats"]["total_frames"].as_u64().unwrap() >= 8);
-    assert_eq!(st["action_space"]["kind"], "discrete");
+        let st = cmd_ok(&["world", "stats", s(&out)], "");
+        assert_match(
+            &st,
+            json!({"storage": fmt, "splits": {"train": 3, "val": 1}, "stats": {"total_episodes": 4}, "action_space": {"kind": "discrete"}}),
+        );
+        assert!(st["stats"]["total_frames"].as_u64().unwrap() >= 8);
 
-    let chk = cmd_ok(&["world", "check", s(&packed)], "");
-    assert_eq!(chk["ok"], true);
-    assert_eq!(chk["counts"]["error"], 0);
-    assert_eq!(chk["episodes_checked"], 4);
+        let chk = cmd_ok(&["world", "check", s(&out)], "");
+        assert_match(&chk, json!({"ok": true, "counts": {"error": 0}, "episodes_checked": 4}));
+    }
 
-    // Non-empty output dir is refused with output_exists (exit 1).
     cmd_err(
-        &["world", "synth", "--env", "arena", "--out", s(&packed)],
+        &["world", "synth", "--env", "arena", "--out", s(&dir.join("arena_packed"))],
         "--episodes 2 --steps 4 --size 32",
         1,
         "output_exists",
     );
 
-    // 2. Loose `frames` dataset.
-    let frames = dir.join("breakout_frames");
-    let done_f = cmd_ok(
-        &["world", "synth", "--env", "breakout", "--out", s(&frames)],
-        "--episodes 4 --steps 8 --size 32 --format frames --policy explore --val-fraction 0.25 --seed 9",
-    );
-    assert_eq!(done_f["format"], "frames");
-    assert_eq!(done_f["episodes"]["train"], 3);
-    assert_eq!(done_f["episodes"]["val"], 1);
-
-    let st_f = cmd_ok(&["world", "stats", s(&frames)], "");
-    assert_eq!(st_f["storage"], "frames");
-    assert_eq!(st_f["stats"]["total_episodes"], 4);
-
-    let chk_f = cmd_ok(&["world", "check", s(&frames)], "");
-    assert_eq!(chk_f["ok"], true);
-    assert_eq!(chk_f["counts"]["error"], 0);
-
-    // 3. Corrupt dataset fails `world check` with exit 1 (`dataset_issues`).
     let broken = dir.join("broken_ds");
     std::fs::create_dir_all(&broken).unwrap();
     std::fs::write(broken.join("world.yaml"), "not_valid_world_manifest: true\n").unwrap();
@@ -125,209 +95,147 @@ fn world_synth_stats_check_packed_and_frames() {
 #[test]
 fn world_train_inspect_eval_bench_rollout_export_end_to_end() {
     let dir = TestDir::new("cli-world-e2e");
-    let ds = dir.join("arena_ds");
-    let run_dir = dir.join("run");
-
-    // Generate compact 32x32 dataset.
+    let (ds, run_dir) = (dir.join("arena_ds"), dir.join("run"));
     cmd_ok(
         &["world", "synth", "--env", "arena", "--out", s(&ds)],
         "--episodes 4 --steps 8 --size 32 --format packed --policy random --val-fraction 0.25 --seed 3",
     );
 
-    // Train 1 epoch of `tiny` on CPU, streaming step + epoch + done NDJSON events.
     let (code, lines, stderr) = cmd_json(
         &["world", "train", "--data", s(&ds), "--out", s(&run_dir)],
         "--scale tiny --epochs 1 --batch 8 --size 32 --context 2 --eval-every 1 --eval-episodes 1 --eval-horizon 2 --denoise-steps 2 --device cpu --seed 5",
     );
-    assert_eq!(code, 0, "world train failed: {stderr}");
-    assert!(lines.iter().any(|v| v["event"] == "step"), "expected step event in {lines:?}");
-    assert!(lines.iter().any(|v| v["event"] == "epoch"), "expected epoch event in {lines:?}");
-    let done = lines.last().unwrap();
-    assert_eq!(done["event"], "done");
-    assert_eq!(done["status"], "completed");
-    assert_eq!(done["epochs_completed"], 1);
-    assert_eq!(done["scale"], "folo-world-tiny");
+    assert_eq!(code, 0, "{stderr}");
+    assert!(lines.iter().any(|v| v["event"] == "step") && lines.iter().any(|v| v["event"] == "epoch"));
+    assert_match(
+        lines.last().unwrap(),
+        json!({"event": "done", "status": "completed", "epochs_completed": 1, "scale": "folo-world-tiny"}),
+    );
+    let (last_ckpt, best_wt) = (run_dir.join("weights/last.folo"), run_dir.join("weights/best.folo"));
+    assert!(last_ckpt.is_file() && best_wt.is_file());
 
-    let last_ckpt = run_dir.join("weights").join("last.folo");
-    let best_wt = run_dir.join("weights").join("best.folo");
-    assert!(last_ckpt.is_file(), "missing last.folo");
-    assert!(best_wt.is_file(), "missing best.folo");
-
-    // Resume to epoch 2.
     let resumed = cmd_ok(
         &["world", "train", "--data", s(&ds), "--resume", s(&last_ckpt), "--out", s(&run_dir)],
         "--epochs 2 --device cpu",
     );
-    assert_eq!(resumed["event"], "done");
-    assert_eq!(resumed["epochs_completed"], 2);
+    assert_match(&resumed, json!({"event": "done", "epochs_completed": 2}));
 
-    // Inspect best weights.
     let insp = cmd_ok(&["world", "inspect", s(&best_wt)], "");
-    assert_eq!(insp["task"], "world");
-    assert_eq!(insp["kind"], "weights");
-    assert_eq!(insp["scale"], "folo-world-tiny");
-    assert_eq!(insp["image_size"], serde_json::json!([32, 32]));
-    assert_eq!(insp["context_len"], 2);
-    assert_eq!(insp["precision"], "f32");
-    assert!(insp["params"].as_u64().unwrap() > 0);
-    assert!(insp["bytes"].as_u64().unwrap() > 0);
+    assert_match(
+        &insp,
+        json!({"task": "world", "kind": "weights", "scale": "folo-world-tiny", "image_size": [32, 32], "context_len": 2, "precision": "f32"}),
+    );
+    assert!(insp["params"].as_u64().unwrap() > 0 && insp["bytes"].as_u64().unwrap() > 0);
 
-    // Eval on dataset split (request more episodes than available to verify `episodes` reports actual count).
     let ev_ds = cmd_ok(
         &["world", "eval", "--model", s(&best_wt), "--data", s(&ds)],
         "--split val --horizon 2 --episodes 99 --denoise-steps 2 --device cpu --seed 42",
     );
-    assert_eq!(ev_ds["source"], "dataset");
-    assert_eq!(ev_ds["split"], "val");
-    assert_eq!(ev_ds["episodes"], 1);
-    assert_eq!(varr(&ev_ds["report"]["rollout"]).len(), 2);
-    assert!(ev_ds["report"]["psnr_1step"].as_f64().is_some());
+    assert_match(&ev_ds, json!({"source": "dataset", "split": "val", "episodes": 1}));
+    assert!(varr(&ev_ds["report"]["rollout"]).len() == 2 && ev_ds["report"]["psnr_1step"].is_f64());
 
-    // Eval on built-in env.
     let ev_env = cmd_ok(
         &["world", "eval", "--model", s(&best_wt)],
         "--env arena --horizon 2 --episodes 1 --denoise-steps 2 --device cpu --seed 42",
     );
-    assert_eq!(ev_env["source"], "env");
-    assert_eq!(ev_env["env"], "arena");
-    assert_eq!(ev_env["episodes"], 1);
-    assert_eq!(varr(&ev_env["report"]["rollout"]).len(), 2);
-    assert!(ev_env["entity_presence_recall"].as_f64().is_some());
+    assert_match(&ev_env, json!({"source": "env", "env": "arena", "episodes": 1}));
+    assert!(varr(&ev_env["report"]["rollout"]).len() == 2 && ev_env["entity_presence_recall"].is_f64());
 
-    // 4-axis bench suite.
     let bench = cmd_ok(
         &["world", "bench", "--model", s(&best_wt)],
         "--envs arena --horizon 2 --episodes 1 --denoise-steps 2 --device cpu --seed 42",
     );
-    let score = bench["composite_score"].as_f64().unwrap();
-    assert!((0.0..=100.0).contains(&score), "unexpected composite_score {score}");
-    assert_eq!(varr(&bench["report"]["envs"]).len(), 1);
-    assert!(bench["step_ms"].as_f64().unwrap() > 0.0);
-    assert!(bench["fps"].as_f64().unwrap() > 0.0);
-    assert_eq!(vs(&bench["fingerprint"]).len(), 32);
+    assert!(
+        (0.0..=100.0).contains(&bench["composite_score"].as_f64().unwrap())
+            && varr(&bench["report"]["envs"]).len() == 1
+            && bench["step_ms"].as_f64().unwrap() > 0.0
+            && bench["fps"].as_f64().unwrap() > 0.0
+            && vs(&bench["fingerprint"]).len() == 32
+    );
 
-    // Autoregressive rollout from env with named actions + PNG filmstrip (GT top + pred bottom).
     let filmstrip = dir.join("rollout_strip.png");
     let (rc, rlines, rerr) = cmd_json(
         &["world", "rollout", "--model", s(&best_wt), "--out", s(&filmstrip)],
         "--env arena --actions up,right,down --denoise-steps 2 --device cpu --seed 1",
     );
-    assert_eq!(rc, 0, "world rollout failed: {rerr}");
-    let step_events: Vec<&Value> = rlines.iter().filter(|v| v["event"] == "step").collect();
-    assert_eq!(step_events.len(), 3);
-    let rdone = rlines.last().unwrap();
-    assert_eq!(rdone["event"], "done");
-    assert_eq!(rdone["steps"], 3);
-    assert_eq!(rdone["has_ground_truth"], true);
-    assert_eq!(rdone["filmstrip_size"], serde_json::json!([96, 64]));
-    let img = image::open(&filmstrip).expect("valid PNG filmstrip");
+    assert_eq!(rc, 0, "{rerr}");
+    assert_eq!(rlines.iter().filter(|v| v["event"] == "step").count(), 3);
+    assert_match(
+        rlines.last().unwrap(),
+        json!({"event": "done", "steps": 3, "has_ground_truth": true, "filmstrip_size": [96, 64]}),
+    );
+    let img = image::open(&filmstrip).unwrap();
     assert_eq!((img.width(), img.height()), (96, 64));
 
-    // Autoregressive rollout from dataset episode.
     let r_ds = cmd_ok(
         &["world", "rollout", "--model", s(&best_wt), "--data", s(&ds)],
         "--split val --episode 0 --steps 2 --denoise-steps 2 --device cpu",
     );
-    assert_eq!(r_ds["event"], "done");
-    assert_eq!(r_ds["source"], "dataset");
-    assert_eq!(r_ds["steps"], 2);
+    assert_match(&r_ds, json!({"event": "done", "source": "dataset", "steps": 2}));
 
-    // Export to f16 and inspect.
-    let f16_path = dir.join("exported-f16.folo");
-    let exp = cmd_ok(&["world", "export", "--model", s(&last_ckpt), "--output", s(&f16_path)], "--dtype f16");
-    assert_eq!(exp["format"], "folo-f16");
-    assert_eq!(exp["dtype"], "f16");
-    assert!(exp["bytes"].as_u64().unwrap() > 0);
-    assert!(f16_path.is_file());
-
-    let insp_f16 = cmd_ok(&["world", "inspect", s(&f16_path)], "");
-    assert_eq!(insp_f16["precision"], "f16");
-    assert_eq!(insp_f16["kind"], "weights");
-    assert_eq!(insp_f16["scale"], "folo-world-tiny");
-
-    // Export f16 -> f32 round-trip.
-    let f32_path = dir.join("exported-f32.folo");
-    let exp_f32 =
-        cmd_ok(&["world", "export", "--model", s(&f16_path), "--output", s(&f32_path)], "--dtype f32");
-    assert_eq!(exp_f32["format"], "folo-f32");
-    assert_eq!(exp_f32["dtype"], "f32");
-    let insp_f32 = cmd_ok(&["world", "inspect", s(&f32_path)], "");
-    assert_eq!(insp_f32["precision"], "f32");
+    // Export f16 then round-trip to f32.
+    let (f16_path, f32_path) = (dir.join("exported-f16.folo"), dir.join("exported-f32.folo"));
+    for (src, dst, dt, fmt) in
+        [(&last_ckpt, &f16_path, "f16", "folo-f16"), (&f16_path, &f32_path, "f32", "folo-f32")]
+    {
+        let exp =
+            cmd_ok(&["world", "export", "--model", s(src), "--output", s(dst)], &format!("--dtype {dt}"));
+        assert_match(&exp, json!({"format": fmt, "dtype": dt}));
+        assert!(exp["bytes"].as_u64().unwrap() > 0 && dst.is_file());
+        let insp_e = cmd_ok(&["world", "inspect", s(dst)], "");
+        assert_match(&insp_e, json!({"precision": dt, "kind": "weights", "scale": "folo-world-tiny"}));
+    }
 }
 
 #[test]
 fn world_error_paths_and_exit_codes() {
     let dir = TestDir::new("cli-world-errors");
-    let missing_model = dir.join("nope.folo");
-    let missing_data = dir.join("no_ds");
-
-    // Bad env name -> exit 3 (world_env_not_found).
-    cmd_err(
-        &["world", "synth", "--env", "bogus", "--out", s(&dir.join("x"))],
-        "--episodes 2 --steps 4 --size 32",
-        3,
-        "world_env_not_found",
-    );
-    cmd_err(
-        &["world", "eval", "--model", s(&missing_model), "--env", "bogus"],
-        "--device cpu",
-        3,
-        "world_env_not_found",
-    );
-    cmd_err(
-        &["world", "bench", "--model", s(&missing_model)],
-        "--envs bogus --device cpu",
-        3,
-        "world_env_not_found",
-    );
-    cmd_err(
-        &["world", "rollout", "--model", s(&missing_model), "--env", "bogus"],
-        "--device cpu",
-        3,
-        "world_env_not_found",
-    );
-
-    // Missing model -> exit 3 (world_model_not_found).
-    cmd_err(&["world", "inspect", s(&missing_model)], "", 3, "world_model_not_found");
-    cmd_err(&["world", "export", "--model", s(&missing_model)], "--dtype f16", 3, "world_model_not_found");
-    cmd_err(
-        &["world", "eval", "--model", s(&missing_model), "--env", "arena"],
-        "--device cpu",
-        3,
-        "world_model_not_found",
-    );
-
-    // Missing dataset -> exit 3 (world_dataset_not_found).
-    cmd_err(&["world", "stats", s(&missing_data)], "", 3, "world_dataset_not_found");
-    cmd_err(&["world", "check", s(&missing_data)], "", 3, "world_dataset_not_found");
-
-    // Detection `.folo` model passed to `world inspect` and `world export` -> exit 1 (invalid_weights).
-    let det_model = dir.join("detect.folo");
+    let (missing_model, missing_data, det_model, non_world) =
+        (dir.join("nope.folo"), dir.join("no_ds"), dir.join("detect.folo"), dir.join("not_a_world_ds"));
     save_tiny_model(&det_model, &["circle", "square"], Some(64), 0);
-    cmd_err(&["world", "inspect", s(&det_model)], "", 1, "invalid_weights");
-    cmd_err(&["world", "export", "--model", s(&det_model)], "--dtype f16", 1, "invalid_weights");
+    std::fs::create_dir_all(&non_world).unwrap();
 
-    // Invalid flag bounds -> exit 2 (invalid_config / usage).
-    cmd_err(
-        &["world", "synth", "--env", "arena", "--out", s(&dir.join("bad_ep"))],
-        "--episodes 0 --steps 4 --size 32",
-        2,
-        "invalid_config",
-    );
-    cmd_err(
-        &["world", "synth", "--env", "arena", "--out", s(&dir.join("bad_vf"))],
-        "--episodes 2 --steps 4 --size 32 --val-fraction 1.5",
-        2,
-        "invalid_config",
-    );
-    cmd_err(&["world", "train", "--data", s(&missing_data)], "--size 17 --device cpu", 2, "invalid_config");
-    cmd_err(&["world", "train", "--data", s(&missing_data)], "--amp --device cpu", 4, "not_supported");
-    // Missing required `--data` or `--env` on `eval` -> clap usage error (exit 2).
-    cmd_err(&["world", "eval", "--model", s(&missing_model)], "", 2, "usage");
+    let xdir_p = dir.join("x");
+    let (mm, md, dm, nw, xdir) =
+        (s(&missing_model), s(&missing_data), s(&det_model), s(&non_world), s(&xdir_p));
+    for (prefix, flags, exit, code) in [
+        (
+            &["world", "synth", "--env", "bogus", "--out", xdir][..],
+            "--episodes 2 --steps 4 --size 32",
+            3,
+            "world_env_not_found",
+        ),
+        (&["world", "eval", "--model", mm, "--env", "bogus"], "--device cpu", 3, "world_env_not_found"),
+        (&["world", "bench", "--model", mm], "--envs bogus --device cpu", 3, "world_env_not_found"),
+        (&["world", "rollout", "--model", mm, "--env", "bogus"], "--device cpu", 3, "world_env_not_found"),
+        (&["world", "inspect", mm], "", 3, "world_model_not_found"),
+        (&["world", "export", "--model", mm], "--dtype f16", 3, "world_model_not_found"),
+        (&["world", "eval", "--model", mm, "--env", "arena"], "--device cpu", 3, "world_model_not_found"),
+        (&["world", "stats", md], "", 3, "world_dataset_not_found"),
+        (&["world", "check", md], "", 3, "world_dataset_not_found"),
+        (&["world", "inspect", dm], "", 1, "invalid_weights"),
+        (&["world", "export", "--model", dm], "--dtype f16", 1, "invalid_weights"),
+        (
+            &["world", "synth", "--env", "arena", "--out", xdir],
+            "--episodes 0 --steps 4 --size 32",
+            2,
+            "invalid_config",
+        ),
+        (
+            &["world", "synth", "--env", "arena", "--out", xdir],
+            "--episodes 2 --steps 4 --size 32 --val-fraction 1.5",
+            2,
+            "invalid_config",
+        ),
+        (&["world", "train", "--data", md], "--size 17 --device cpu", 2, "invalid_config"),
+        (&["world", "train", "--data", md], "--amp --device cpu", 4, "not_supported"),
+        (&["world", "eval", "--model", mm], "", 2, "usage"),
+        (&["world", "stats", nw], "", 1, "unknown_format"),
+    ] {
+        cmd_err(prefix, flags, exit, code);
+    }
 
-    // Out-of-range discrete action on rollout -> exit 2 (invalid_action).
-    let ds = dir.join("act_ds");
-    let run_dir = dir.join("act_run");
+    let (ds, run_dir) = (dir.join("act_ds"), dir.join("act_run"));
     cmd_ok(
         &["world", "synth", "--env", "arena", "--out", s(&ds)],
         "--episodes 2 --steps 6 --size 32 --policy random --val-fraction 0.0 --seed 1",
@@ -336,36 +244,25 @@ fn world_error_paths_and_exit_codes() {
         &["world", "train", "--data", s(&ds), "--out", s(&run_dir)],
         "--scale tiny --epochs 1 --batch 4 --size 32 --context 2 --no-val --denoise-steps 1 --device cpu",
     );
-    let model = run_dir.join("weights").join("best.folo");
+    let (model, ckpt) = (run_dir.join("weights/best.folo"), run_dir.join("weights/last.folo"));
     cmd_err(
         &["world", "rollout", "--model", s(&model)],
         "--env arena --actions 99 --device cpu",
         2,
         "invalid_action",
     );
-
-    // Non-world folder passed to `stats` returns `unknown_format` (not `invalid_dataset`).
-    let non_world = dir.join("not_a_world_ds");
-    std::fs::create_dir_all(&non_world).unwrap();
-    cmd_err(&["world", "stats", s(&non_world)], "", 1, "unknown_format");
-
-    // Fresh `world train --out` must refuse overwriting an existing non-empty run directory.
     cmd_err(
         &["world", "train", "--data", s(&ds), "--out", s(&run_dir)],
         "--scale tiny --epochs 1 --batch 4 --size 32 --context 2 --no-val --denoise-steps 1 --device cpu",
         1,
         "output_exists",
     );
-
-    // Passing only `--reward` or only `--done` is rejected (shared head requires both or neither).
     cmd_err(
         &["world", "train", "--data", s(&ds)],
         "--scale tiny --epochs 1 --batch 4 --size 32 --context 2 --no-val --reward --device cpu",
         2,
         "invalid_config",
     );
-    // Resuming a no-reward/done checkpoint with explicit `--reward --done` fails with `invalid_config`.
-    let ckpt = run_dir.join("weights").join("last.folo");
     cmd_err(
         &["world", "train", "--data", s(&ds), "--resume", s(&ckpt)],
         "--epochs 2 --reward --done --device cpu",
@@ -373,7 +270,6 @@ fn world_error_paths_and_exit_codes() {
         "invalid_config",
     );
 
-    // Short auto-detected validation split fails upfront before burning an epoch (exit 2).
     let short_ds = dir.join("short_val_ds");
     cmd_ok(
         &["world", "synth", "--env", "arena", "--out", s(&short_ds)],
@@ -386,7 +282,7 @@ fn world_error_paths_and_exit_codes() {
         "invalid_config",
     );
 
-    // Existing empty folder already claimed by another writer must NOT be wiped by a losing synth!
+    // Existing empty folder claimed by another writer must NOT be wiped by a losing synth.
     let claimed = dir.join("claimed_empty");
     let _winner = folo_data::unfinished::claim(&claimed).unwrap();
     let winner_file = claimed.join("world.yaml");
@@ -397,16 +293,10 @@ fn world_error_paths_and_exit_codes() {
         1,
         "output_exists",
     );
-    assert!(claimed.join(folo_data::unfinished::MARKER).is_file(), "winner marker must survive");
-    assert!(winner_file.is_file(), "winner files must survive");
+    assert!(claimed.join(folo_data::unfinished::MARKER).is_file() && winner_file.is_file());
 
-    // Continuous drive model:
-    // 1. Auto-inferred `world bench` must only run `drive` (NOT `arena`, despite both being continuous(2)).
-    // 2. Explicit `--envs arena` must fail with `invalid_config`.
-    // 3. Negative comma-separated `--actions -0.5,0.2` must parse cleanly (`allow_hyphen_values`).
-    // 4. Out-of-bounds continuous `--actions [[2.0,0.0]]` must fail with `invalid_action`.
-    let drive_ds = dir.join("drive_cont_ds");
-    let drive_run = dir.join("drive_cont_run");
+    // Continuous drive model: auto-bench, negative actions, out-of-bounds actions.
+    let (drive_ds, drive_run) = (dir.join("drive_cont_ds"), dir.join("drive_cont_run"));
     cmd_ok(
         &["world", "synth", "--env", "drive", "--out", s(&drive_ds)],
         "--episodes 2 --steps 6 --size 32 --continuous --val-fraction 0.0 --seed 2",
@@ -415,126 +305,126 @@ fn world_error_paths_and_exit_codes() {
         &["world", "train", "--data", s(&drive_ds), "--out", s(&drive_run)],
         "--scale tiny --epochs 1 --batch 4 --size 32 --context 2 --no-val --denoise-steps 1 --device cpu",
     );
-    let drive_model = drive_run.join("weights").join("best.folo");
-    let drive_bench = cmd_ok(
-        &["world", "bench", "--model", s(&drive_model)],
+    let dm_cont = drive_run.join("weights/best.folo");
+    let db = cmd_ok(
+        &["world", "bench", "--model", s(&dm_cont)],
         "--horizon 1 --episodes 1 --denoise-steps 1 --device cpu",
     );
-    let benched_envs: Vec<&str> =
-        varr(&drive_bench["report"]["envs"]).iter().map(|e| vs(&e["env"])).collect();
-    assert_eq!(benched_envs, ["drive"], "continuous drive model must only auto-bench drive");
+    let benched: Vec<&str> = varr(&db["report"]["envs"]).iter().map(|e| vs(&e["env"])).collect();
+    assert_eq!(benched, ["drive"]);
     cmd_err(
-        &["world", "bench", "--model", s(&drive_model)],
+        &["world", "bench", "--model", s(&dm_cont)],
         "--envs arena --horizon 1 --episodes 1 --denoise-steps 1 --device cpu",
         2,
         "invalid_config",
     );
-    let neg_roll = cmd_ok(
-        &["world", "rollout", "--model", s(&drive_model)],
-        "--env drive --actions -0.5,0.2 --steps 2 --denoise-steps 1 --device cpu",
+    assert_eq!(
+        cmd_ok(
+            &["world", "rollout", "--model", s(&dm_cont)],
+            "--env drive --actions -0.5,0.2 --steps 2 --denoise-steps 1 --device cpu",
+        )["steps"],
+        2
     );
-    assert_eq!(neg_roll["steps"], 2);
     cmd_err(
-        &["world", "rollout", "--model", s(&drive_model)],
+        &["world", "rollout", "--model", s(&dm_cont)],
         "--env drive --actions [[2.0,0.0]] --denoise-steps 1 --device cpu",
         2,
         "invalid_action",
     );
 
-    // Repeating `--reward --done` when resuming a spec-1 checkpoint trained with legacy 0.5/0.5
-    // reward/done weights must preserve the saved weights and succeed.
-    let v1_ckpt = dir.join("v1_reward_done_last.folo");
-    let v1_out = dir.join("v1_resume_out");
-    {
-        let loaded = folo_data::world::open_world(&ds).unwrap();
-        let train_ds: std::sync::Arc<dyn folo_data::world::WorldDataset> = std::sync::Arc::new(loaded.train);
-        let model_cfg = folo_world::WorldModelConfig::new(
-            folo_world::WorldScale::TinyTest,
-            [32, 32],
-            2,
-            folo_world::WorldActionConfig::Discrete { num_actions: 9 },
-        )
-        .with_reward_done(true);
-        let legacy_flow: folo_world::FlowObjectiveConfig =
-            serde_json::from_str(r#"{"reward_loss_weight":0.5,"done_loss_weight":0.5}"#).unwrap();
-        let train_cfg = folo_world::WorldTrainConfig {
-            model: model_cfg.clone(),
-            flow: legacy_flow,
-            epochs: 1,
-            batch_size: 4,
-            lr0: 1e-3,
-            use_ema: true,
-            amp: false,
-            seed: 42,
-            device: folo_core::Device::Cpu,
-            eval_every: 0,
-            terminal_oversample: 1,
-            self_forcing_prob: 0.0,
-            ..folo_world::WorldTrainConfig::default()
-        };
-        let mut init_rng = folo_core::rng::Rng::seed(folo_data::mix_seed(&[42, 0x1717_0001]));
-        let v1_model = folo_world::FlowWorldModel::new_for_spec(
-            model_cfg.clone(),
-            folo_world::WORLD_FORMAT_SPEC_V1,
-            &mut init_rng,
-        )
-        .unwrap();
-        let ema_shadow = v1_model.clone_structure(43).unwrap();
-        let ema = folo_nn::ModelEma::with_power(ema_shadow, &v1_model, train_cfg.ema_power).unwrap();
-        let opt = train_cfg.build_optimizer(&v1_model).unwrap();
-        let loader = folo_data::world::SequenceLoader::new(
-            train_ds.clone(),
-            folo_data::world::SequenceLoaderConfig {
-                batch_size: train_cfg.batch_size,
-                context_len: model_cfg.context_len,
-                rollout_len: 1,
-                size: model_cfg.image_size,
-                u8_frames: false,
-                normalize: folo_data::world::FrameNormalize::NegOneToOne,
-                workers: 0,
-                ..Default::default()
-            },
-        )
-        .unwrap();
-        let sched = train_cfg.build_schedule(loader.batches_per_epoch() as u64).unwrap();
-        let meta = folo_world::WorldWeightsMeta::new_with_spec(
-            model_cfg,
-            folo_world::WORLD_FORMAT_SPEC_V1,
-            train_cfg.sample.solver,
-            train_cfg.sample.num_steps,
-            Some(train_ds.action_space().clone()),
-        )
-        .unwrap();
-        let rng_state = folo_nn::io::RngState {
-            seed: 42,
-            streams: std::collections::BTreeMap::from([(
-                "flow".to_string(),
-                folo_core::rng::Rng::seed(folo_data::mix_seed(&[42, 0xF100_0001])),
-            )]),
-        };
-        let train_json = serde_json::to_value(&train_cfg).unwrap();
-        folo_world::save_world_checkpoint(
-            &v1_ckpt,
-            &folo_world::WorldCheckpointParts {
-                model: &v1_model,
-                meta: &meta,
-                ema: Some(&ema),
-                optimizer: opt.as_ref(),
-                schedule: &sched,
-                scaler: None,
-                rng: &rng_state,
-                epoch: 1,
-                best: folo_nn::io::BestState::default(),
-                best_from_val: false,
-                train_config: &train_json,
-                metrics: None,
-            },
-        )
-        .unwrap();
-    }
-    let resumed_cli = cmd_ok(
+    // Repeating `--reward --done` when resuming a spec-1 checkpoint with legacy 0.5/0.5 weights succeeds.
+    let (v1_ckpt, v1_out) = (dir.join("v1_reward_done_last.folo"), dir.join("v1_resume_out"));
+    write_v1_reward_done_ckpt(&ds, &v1_ckpt);
+    let res = cmd_ok(
         &["world", "train", "--data", s(&ds), "--resume", s(&v1_ckpt), "--out", s(&v1_out)],
         "--epochs 2 --reward --done --no-val --denoise-steps 1 --device cpu",
     );
-    assert_eq!(resumed_cli["epochs_completed"], 2);
+    assert_eq!(res["epochs_completed"], 2);
+}
+
+fn write_v1_reward_done_ckpt(ds: &std::path::Path, ckpt: &std::path::Path) {
+    use folo_data::world::{FrameNormalize, SequenceLoader, SequenceLoaderConfig, WorldDataset, open_world};
+    use folo_world::{
+        FlowObjectiveConfig, FlowWorldModel, WORLD_FORMAT_SPEC_V1, WorldActionConfig, WorldCheckpointParts,
+        WorldModelConfig, WorldScale, WorldTrainConfig, WorldWeightsMeta, save_world_checkpoint,
+    };
+    let train_ds: std::sync::Arc<dyn WorldDataset> = std::sync::Arc::new(open_world(ds).unwrap().train);
+    let mcfg = WorldModelConfig::new(
+        WorldScale::TinyTest,
+        [32, 32],
+        2,
+        WorldActionConfig::Discrete { num_actions: 9 },
+    )
+    .with_reward_done(true);
+    let legacy_flow: FlowObjectiveConfig =
+        serde_json::from_str(r#"{"reward_loss_weight":0.5,"done_loss_weight":0.5}"#).unwrap();
+    let tcfg = WorldTrainConfig {
+        model: mcfg.clone(),
+        flow: legacy_flow,
+        epochs: 1,
+        batch_size: 4,
+        lr0: 1e-3,
+        use_ema: true,
+        amp: false,
+        seed: 42,
+        device: folo_core::Device::Cpu,
+        eval_every: 0,
+        terminal_oversample: 1,
+        self_forcing_prob: 0.0,
+        ..Default::default()
+    };
+    let mut init_rng = folo_core::rng::Rng::seed(folo_data::mix_seed(&[42, 0x1717_0001]));
+    let v1_model = FlowWorldModel::new_for_spec(mcfg.clone(), WORLD_FORMAT_SPEC_V1, &mut init_rng).unwrap();
+    let ema = folo_nn::ModelEma::with_power(v1_model.clone_structure(43).unwrap(), &v1_model, tcfg.ema_power)
+        .unwrap();
+    let opt = tcfg.build_optimizer(&v1_model).unwrap();
+    let loader = SequenceLoader::new(
+        train_ds.clone(),
+        SequenceLoaderConfig {
+            batch_size: tcfg.batch_size,
+            context_len: mcfg.context_len,
+            rollout_len: 1,
+            size: mcfg.image_size,
+            u8_frames: false,
+            normalize: FrameNormalize::NegOneToOne,
+            workers: 0,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let sched = tcfg.build_schedule(loader.batches_per_epoch() as u64).unwrap();
+    let meta = WorldWeightsMeta::new_with_spec(
+        mcfg,
+        WORLD_FORMAT_SPEC_V1,
+        tcfg.sample.solver,
+        tcfg.sample.num_steps,
+        Some(train_ds.action_space().clone()),
+    )
+    .unwrap();
+    let rng = folo_nn::io::RngState {
+        seed: 42,
+        streams: std::collections::BTreeMap::from([(
+            "flow".into(),
+            folo_core::rng::Rng::seed(folo_data::mix_seed(&[42, 0xF100_0001])),
+        )]),
+    };
+    let train_json = serde_json::to_value(&tcfg).unwrap();
+    save_world_checkpoint(
+        ckpt,
+        &WorldCheckpointParts {
+            model: &v1_model,
+            meta: &meta,
+            ema: Some(&ema),
+            optimizer: opt.as_ref(),
+            schedule: &sched,
+            scaler: None,
+            rng: &rng,
+            epoch: 1,
+            best: Default::default(),
+            best_from_val: false,
+            train_config: &train_json,
+            metrics: None,
+        },
+    )
+    .unwrap();
 }

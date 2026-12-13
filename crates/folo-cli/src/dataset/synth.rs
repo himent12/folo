@@ -61,7 +61,11 @@ struct SynthStage {
 }
 
 impl SynthStage {
-    fn new(raw_target: &Path) -> Result<Self, CliError> {
+    fn new(
+        raw_target: &Path,
+        prefix: &str,
+        map_err: &dyn Fn(DataError, &Path) -> CliError,
+    ) -> Result<Self, CliError> {
         let parent = raw_target.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
         let name =
             raw_target.file_name().ok_or_else(|| usage_err("output directory path must name a folder"))?;
@@ -70,12 +74,12 @@ impl SynthStage {
         } else {
             PathBuf::from(name)
         };
-        let created_parents = create_parents_tracked(parent, &target)?;
+        let created_parents = create_parents_tracked(parent, &target, map_err)?;
         let target_name = name.to_string_lossy().to_lowercase();
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let stage = loop {
             let n = NEXT.fetch_add(1, Ordering::Relaxed);
-            let candidate_name = format!(".folo-synth-{}-{n}.tmp", std::process::id());
+            let candidate_name = format!("{prefix}-{}-{n}.tmp", std::process::id());
             if candidate_name.to_lowercase() == target_name {
                 continue;
             }
@@ -85,17 +89,14 @@ impl SynthStage {
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
                 Err(e) => {
                     remove_empty_parents(&created_parents);
-                    return Err(output_data_error(
-                        DataError::Io { path: target.clone(), source: e },
-                        &target,
-                    ));
+                    return Err(map_err(DataError::Io { path: target.clone(), source: e }, &target));
                 }
             }
         };
         Ok(SynthStage { target, stage, created_parents, published: false })
     }
 
-    fn publish(mut self) -> Result<PathBuf, CliError> {
+    fn publish(mut self, map_err: &dyn Fn(DataError, &Path) -> CliError) -> Result<PathBuf, CliError> {
         let exists_err =
             || output_exists(&self.target, self.target.join(folo_data::unfinished::MARKER).exists());
         if std::fs::symlink_metadata(&self.target).is_ok() {
@@ -131,9 +132,7 @@ impl SynthStage {
             {
                 Err(exists_err())
             }
-            Err(e) => {
-                Err(output_data_error(DataError::Io { path: self.target.clone(), source: e }, &self.target))
-            }
+            Err(e) => Err(map_err(DataError::Io { path: self.target.clone(), source: e }, &self.target)),
         }
     }
 }
@@ -205,25 +204,32 @@ pub(crate) fn rename_dir_noreplace(from: &Path, to: &Path) -> std::io::Result<()
 }
 
 /// Cleans up partial output in a pre-existing empty dir on failure (construct ONLY after `claim` succeeds).
-struct CleanEmptyDirGuard {
+struct CleanEmptyDirGuard<'a> {
     dir: PathBuf,
+    subdirs: &'a [&'a str],
+    files: &'a [&'a str],
     finished: bool,
 }
 
-impl Drop for CleanEmptyDirGuard {
+impl Drop for CleanEmptyDirGuard<'_> {
     fn drop(&mut self) {
         if !self.finished {
-            for sub in ["images", "labels"] {
+            for sub in self.subdirs {
                 let _ = std::fs::remove_dir_all(self.dir.join(sub));
             }
-            for file in ["data.yaml", folo_data::unfinished::MARKER] {
+            for file in self.files {
                 let _ = std::fs::remove_file(self.dir.join(file));
             }
+            let _ = std::fs::remove_file(self.dir.join(folo_data::unfinished::MARKER));
         }
     }
 }
 
-fn create_parents_tracked(parent: &Path, target: &Path) -> Result<Vec<PathBuf>, CliError> {
+fn create_parents_tracked(
+    parent: &Path,
+    target: &Path,
+    map_err: &dyn Fn(DataError, &Path) -> CliError,
+) -> Result<Vec<PathBuf>, CliError> {
     if parent.is_dir() {
         return Ok(Vec::new());
     }
@@ -242,10 +248,7 @@ fn create_parents_tracked(parent: &Path, target: &Path) -> Result<Vec<PathBuf>, 
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && dir.is_dir() => {}
             Err(e) => {
                 remove_empty_parents(&created);
-                return Err(output_data_error(
-                    DataError::Io { path: target.to_path_buf(), source: e },
-                    target,
-                ));
+                return Err(map_err(DataError::Io { path: target.to_path_buf(), source: e }, target));
             }
         }
     }
@@ -272,10 +275,16 @@ fn remap_stage_error(e: DataError, stage: &Path, out_dir: &Path) -> DataError {
     }
 }
 
-fn run_synth_into(
+/// Runs `writer` inside an atomically staged sibling directory (or directly in a pre-existing empty
+/// directory with rollback on error), returning `(result, Some(published_root))` when staged.
+pub(crate) fn run_staged_dir<T>(
     out_dir: &Path,
-    writer: impl FnOnce(folo_data::unfinished::Claim) -> Result<WrittenDataset, DataError>,
-) -> Result<WrittenDataset, CliError> {
+    stage_prefix: &str,
+    cleanup_subdirs: &[&str],
+    cleanup_files: &[&str],
+    map_err: fn(DataError, &Path) -> CliError,
+    writer: impl FnOnce(folo_data::unfinished::Claim) -> Result<T, DataError>,
+) -> Result<(T, Option<PathBuf>), CliError> {
     let can_stage = !out_dir.is_dir()
         && out_dir.file_name().is_some()
         && !matches!(
@@ -283,22 +292,44 @@ fn run_synth_into(
             Some(Component::CurDir | Component::ParentDir | Component::RootDir)
         );
     if can_stage {
-        let stage = SynthStage::new(out_dir)?;
+        let stage = SynthStage::new(out_dir, stage_prefix, &map_err)?;
         let stage_path = stage.stage.clone();
-        let map_err = |e| output_data_error(remap_stage_error(e, &stage_path, out_dir), out_dir);
-        let claim = folo_data::unfinished::claim(&stage_path).map_err(map_err)?;
-        let mut written = writer(claim).map_err(map_err)?;
-        let final_root = stage.publish()?;
+        let on_err = |e| map_err(remap_stage_error(e, &stage_path, out_dir), out_dir);
+        let claim = folo_data::unfinished::claim(&stage_path).map_err(on_err)?;
+        let written = writer(claim).map_err(on_err)?;
+        let final_root = stage.publish(&map_err)?;
+        Ok((written, Some(final_root)))
+    } else {
+        let claim = folo_data::unfinished::claim(out_dir).map_err(|e| map_err(e, out_dir))?;
+        let mut guard = CleanEmptyDirGuard {
+            dir: out_dir.to_path_buf(),
+            subdirs: cleanup_subdirs,
+            files: cleanup_files,
+            finished: false,
+        };
+        let written = writer(claim).map_err(|e| map_err(e, out_dir))?;
+        guard.finished = true;
+        Ok((written, None))
+    }
+}
+
+fn run_synth_into(
+    out_dir: &Path,
+    writer: impl FnOnce(folo_data::unfinished::Claim) -> Result<WrittenDataset, DataError>,
+) -> Result<WrittenDataset, CliError> {
+    let (mut written, staged) = run_staged_dir(
+        out_dir,
+        ".folo-synth",
+        &["images", "labels"],
+        &["data.yaml"],
+        output_data_error,
+        writer,
+    )?;
+    if let Some(final_root) = staged {
         written.yaml = final_root.join("data.yaml");
         written.root = final_root;
-        Ok(written)
-    } else {
-        let claim = folo_data::unfinished::claim(out_dir).map_err(|e| output_data_error(e, out_dir))?;
-        let mut guard = CleanEmptyDirGuard { dir: out_dir.to_path_buf(), finished: false };
-        let written = writer(claim).map_err(|e| output_data_error(e, out_dir))?;
-        guard.finished = true;
-        Ok(written)
     }
+    Ok(written)
 }
 
 pub(super) fn synth(args: SynthArgs, out: Out) -> Result<(), CliError> {
@@ -441,16 +472,16 @@ mod tests {
     fn concurrent_target_creation_refuses_publish_and_cleans_stage() {
         let root = TestDir::new("cli-synth-race");
         let target = root.join("raced");
-        let stage = SynthStage::new(&target).unwrap();
+        let stage = SynthStage::new(&target, ".folo-synth", &output_data_error).unwrap();
         std::fs::write(stage.stage.join("data.yaml"), "ok").unwrap();
         std::fs::create_dir(&target).unwrap();
         std::fs::write(target.join("keep.txt"), b"mine").unwrap();
-        assert_eq!(stage.publish().unwrap_err().code, "output_exists");
+        assert_eq!(stage.publish(&output_data_error).unwrap_err().code, "output_exists");
         assert_eq!(std::fs::read(target.join("keep.txt")).unwrap(), b"mine");
         assert_eq!(dir_entries(root.path()), ["raced"]);
 
         let empty_target = root.join("raced_empty");
-        let stage2 = SynthStage::new(&empty_target).unwrap();
+        let stage2 = SynthStage::new(&empty_target, ".folo-synth", &output_data_error).unwrap();
         std::fs::write(stage2.stage.join("data.yaml"), "ok").unwrap();
         std::fs::create_dir(&empty_target).unwrap();
         let rename_err = rename_dir_noreplace(&stage2.stage, &empty_target).unwrap_err();

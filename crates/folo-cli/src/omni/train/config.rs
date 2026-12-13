@@ -15,10 +15,13 @@ use folo_omni::{
     inspect_omni_checkpoint,
 };
 
-use crate::bench::{not_found_err, usage_err};
+use crate::bench::not_found_err;
 use crate::cli::{OmniTrainArgs, bounds};
 use crate::output::CliError;
-use crate::world::{invalid_config, parse_size};
+use crate::world::{
+    check_bound_f64, check_bound_u64, check_non_empty_path, check_non_neg_f32, check_pos, check_unit_f32,
+    invalid_config, parse_size,
+};
 
 use super::super::omni_weights_error;
 
@@ -26,111 +29,60 @@ pub(super) const DEFAULT_EPOCHS: u32 = 50;
 pub(super) const DEFAULT_AUX_VISION_EVERY: usize = 4;
 
 pub(super) fn validate_train_args(args: &OmniTrainArgs) -> Result<(), CliError> {
-    if args.dataset.as_os_str().is_empty() {
-        return Err(usage_err("--dataset path must not be empty"));
-    }
-    if let Some(ref out_dir) = args.output
-        && out_dir.as_os_str().is_empty()
+    check_non_empty_path("--dataset", &args.dataset)?;
+    for (flag, opt) in [("--output", &args.output), ("--aux-vision", &args.aux_vision), ("--vae", &args.vae)]
     {
-        return Err(usage_err("--output path must not be empty"));
+        if let Some(p) = opt {
+            check_non_empty_path(flag, p)?;
+        }
     }
-    if let Some(ref aux) = args.aux_vision
-        && aux.as_os_str().is_empty()
-    {
-        return Err(usage_err("--aux-vision path must not be empty"));
+    if let Some(ep) = args.epochs {
+        check_bound_u64("--epochs", u64::from(ep), bounds::TRAIN_EPOCHS, "in 1..=10000")?;
     }
-    if let Some(ref vae) = args.vae
-        && vae.as_os_str().is_empty()
-    {
-        return Err(usage_err("--vae path must not be empty"));
+    if let Some(st) = args.steps {
+        check_pos("--steps", st)?;
     }
-    if let Some(ep) = args.epochs
-        && !bounds::TRAIN_EPOCHS.contains_u64(u64::from(ep))
-    {
-        return Err(invalid_config(format!("--epochs must be in 1..=10000, got {ep}")));
+    check_pos("--batch", args.batch as u64)?;
+    check_bound_f64("--lr", args.lr, bounds::TRAIN_LR0, "in (0, 10)")?;
+    check_bound_u64("--context", args.context as u64, bounds::OMNI_CONTEXT_LEN, "in 1..=64")?;
+    check_bound_u64(
+        "--memory-channels",
+        args.memory_channels as u64,
+        bounds::WORLD_MEMORY_CHANNELS,
+        "0 or in 4..=512",
+    )?;
+    check_bound_u64(
+        "--rare-class-oversample",
+        args.rare_class_oversample as u64,
+        bounds::OMNI_RARE_CLASS_OVERSAMPLE,
+        "in 1..=16",
+    )?;
+    for (flag, opt) in [
+        ("--motion-flow-weight", args.motion_flow_weight),
+        ("--laplacian-flow-weight", args.laplacian_flow_weight),
+        ("--flow-straightness-weight", args.flow_straightness_weight),
+        ("--jepa-cosine-weight", args.jepa_cosine_weight),
+    ] {
+        if let Some(w) = opt {
+            check_non_neg_f32(flag, w)?;
+        }
     }
-    if let Some(st) = args.steps
-        && !bounds::POSITIVE_INT.contains_u64(st)
-    {
-        return Err(invalid_config("--steps must be at least 1"));
+    for (flag, opt) in [
+        ("--prior-grad-scale", args.prior_grad_scale),
+        ("--small-entity-knockout-prob", args.small_entity_knockout_prob),
+        ("--context-corrupt-prob", args.context_corrupt_prob),
+    ] {
+        if let Some(v) = opt {
+            check_unit_f32(flag, v)?;
+        }
     }
-    if !bounds::POSITIVE_INT.contains_u64(args.batch as u64) {
-        return Err(invalid_config("--batch must be at least 1"));
+    check_bound_f64("--encoder-lr-scale", args.encoder_lr_scale, bounds::POSITIVE_FLOAT, "and > 0")?;
+    check_bound_f64("--dynamics-lr-scale", args.dynamics_lr_scale, bounds::POSITIVE_FLOAT, "and > 0")?;
+    if let Some(n) = args.aux_vision_every {
+        check_pos("--aux-vision-every", n as u64)?;
     }
-    if !bounds::TRAIN_LR0.contains_f64(args.lr) {
-        return Err(invalid_config(format!("--lr must be finite in (0, 10), got {}", args.lr)));
-    }
-    if !bounds::OMNI_CONTEXT_LEN.contains_u64(args.context as u64) {
-        return Err(invalid_config(format!("--context must be in 1..=64, got {}", args.context)));
-    }
-    if !bounds::WORLD_MEMORY_CHANNELS.contains_u64(args.memory_channels as u64) {
-        return Err(invalid_config(format!(
-            "--memory-channels must be 0 or in 4..=512, got {}",
-            args.memory_channels
-        )));
-    }
-    if !bounds::OMNI_RARE_CLASS_OVERSAMPLE.contains_u64(args.rare_class_oversample as u64) {
-        return Err(invalid_config(format!(
-            "--rare-class-oversample must be in 1..=16, got {}",
-            args.rare_class_oversample
-        )));
-    }
-    if let Some(w) = args.motion_flow_weight
-        && !bounds::NON_NEGATIVE_FLOAT.contains_f64(f64::from(w))
-    {
-        return Err(invalid_config(format!("--motion-flow-weight must be finite and >= 0, got {w}")));
-    }
-    if let Some(w) = args.laplacian_flow_weight
-        && !bounds::NON_NEGATIVE_FLOAT.contains_f64(f64::from(w))
-    {
-        return Err(invalid_config(format!("--laplacian-flow-weight must be finite and >= 0, got {w}")));
-    }
-    if let Some(w) = args.flow_straightness_weight
-        && !bounds::NON_NEGATIVE_FLOAT.contains_f64(f64::from(w))
-    {
-        return Err(invalid_config(format!("--flow-straightness-weight must be finite and >= 0, got {w}")));
-    }
-    if let Some(s) = args.prior_grad_scale
-        && !bounds::UNIT_INTERVAL.contains_f64(f64::from(s))
-    {
-        return Err(invalid_config(format!("--prior-grad-scale must be finite in 0..=1, got {s}")));
-    }
-    if let Some(p) = args.small_entity_knockout_prob
-        && !bounds::UNIT_INTERVAL.contains_f64(f64::from(p))
-    {
-        return Err(invalid_config(format!("--small-entity-knockout-prob must be finite in 0..=1, got {p}")));
-    }
-    if let Some(w) = args.jepa_cosine_weight
-        && !bounds::NON_NEGATIVE_FLOAT.contains_f64(f64::from(w))
-    {
-        return Err(invalid_config(format!("--jepa-cosine-weight must be finite and >= 0, got {w}")));
-    }
-    if let Some(p) = args.context_corrupt_prob
-        && !bounds::UNIT_INTERVAL.contains_f64(f64::from(p))
-    {
-        return Err(invalid_config(format!("--context-corrupt-prob must be finite in 0..=1, got {p}")));
-    }
-    if !bounds::POSITIVE_FLOAT.contains_f64(args.encoder_lr_scale) {
-        return Err(invalid_config(format!(
-            "--encoder-lr-scale must be finite and > 0, got {}",
-            args.encoder_lr_scale
-        )));
-    }
-    if !bounds::POSITIVE_FLOAT.contains_f64(args.dynamics_lr_scale) {
-        return Err(invalid_config(format!(
-            "--dynamics-lr-scale must be finite and > 0, got {}",
-            args.dynamics_lr_scale
-        )));
-    }
-    if let Some(n) = args.aux_vision_every
-        && !bounds::POSITIVE_INT.contains_u64(n as u64)
-    {
-        return Err(invalid_config("--aux-vision-every must be at least 1"));
-    }
-    if let Some(w) = args.aux_vision_weight
-        && !bounds::POSITIVE_FLOAT.contains_f64(f64::from(w))
-    {
-        return Err(invalid_config(format!("--aux-vision-weight must be finite and > 0, got {w}")));
+    if let Some(w) = args.aux_vision_weight {
+        check_bound_f64("--aux-vision-weight", f64::from(w), bounds::POSITIVE_FLOAT, "and > 0")?;
     }
     if let Some(ref sz) = args.size {
         let _ = parse_size(sz, 32, 1024, 32)?;
@@ -190,6 +142,35 @@ pub(super) fn is_sota_v2_objective(obj: &OmniObjectiveConfig) -> bool {
             || obj.small_entity_knockout_prob > 0.0)
 }
 
+fn apply_objective_overrides(args: &OmniTrainArgs, obj: &mut OmniObjectiveConfig) {
+    if let Some(w) = args.motion_flow_weight {
+        obj.motion_flow_weight = w;
+    }
+    if let Some(w) = args.laplacian_flow_weight {
+        obj.laplacian_flow_weight = w;
+    }
+    if let Some(w) = args.flow_straightness_weight {
+        obj.flow_straightness_weight = w;
+    }
+    if let Some(s) = args.prior_grad_scale {
+        obj.prior_grad_scale = s;
+    }
+    if let Some(p) = args.small_entity_knockout_prob {
+        obj.small_entity_knockout_prob = p;
+    }
+    if let Some(w) = args.jepa_cosine_weight {
+        obj.jepa_cosine_weight = w;
+    }
+    if args.jepa_use_ema_target {
+        obj.jepa_use_ema_target = true;
+    } else if args.no_jepa_use_ema_target {
+        obj.jepa_use_ema_target = false;
+    }
+    if let Some(p) = args.context_corrupt_prob {
+        obj.context_corrupt_prob = p;
+    }
+}
+
 pub(super) fn build_fresh_train_config(
     args: &OmniTrainArgs,
     mode: OmniTrainMode,
@@ -204,32 +185,7 @@ pub(super) fn build_fresh_train_config(
     } else {
         OmniObjectiveConfig::default()
     };
-    if let Some(w) = args.motion_flow_weight {
-        objective.motion_flow_weight = w;
-    }
-    if let Some(w) = args.laplacian_flow_weight {
-        objective.laplacian_flow_weight = w;
-    }
-    if let Some(w) = args.flow_straightness_weight {
-        objective.flow_straightness_weight = w;
-    }
-    if let Some(s) = args.prior_grad_scale {
-        objective.prior_grad_scale = s;
-    }
-    if let Some(p) = args.small_entity_knockout_prob {
-        objective.small_entity_knockout_prob = p;
-    }
-    if let Some(w) = args.jepa_cosine_weight {
-        objective.jepa_cosine_weight = w;
-    }
-    if args.jepa_use_ema_target {
-        objective.jepa_use_ema_target = true;
-    } else if args.no_jepa_use_ema_target {
-        objective.jepa_use_ema_target = false;
-    }
-    if let Some(p) = args.context_corrupt_prob {
-        objective.context_corrupt_prob = p;
-    }
+    apply_objective_overrides(args, &mut objective);
     let aux_vision_every =
         if args.aux_vision.is_some() { args.aux_vision_every.unwrap_or(DEFAULT_AUX_VISION_EVERY) } else { 0 };
     let aux_vision_weight = args.aux_vision_weight.unwrap_or(1.0);
@@ -264,82 +220,94 @@ pub(super) fn apply_resume_overrides(
     device: Device,
 ) -> Result<OmniTrainConfig, CliError> {
     let is_explicit = |id: &str| args.explicit.iter().any(|k| k == id);
+    let reject = |flag: &str, got: String, ctx: String| {
+        Err(invalid_config(format!("cannot change `{flag}` ({got}) when resuming a {ctx}")))
+    };
     if is_explicit("scale") && args.scale.to_omni_scale() != saved_model.scale {
-        return Err(invalid_config(format!(
-            "cannot change `--scale` ({}) when resuming a `{}` checkpoint",
-            args.scale.to_omni_scale().as_str(),
-            saved_model.scale.as_str(),
-        )));
+        return reject(
+            "--scale",
+            args.scale.to_omni_scale().as_str().into(),
+            format!("`{}` checkpoint", saved_model.scale.as_str()),
+        );
     }
     if is_explicit("size")
         && let Some(ref sz) = args.size
     {
-        let parsed = parse_size(sz, 32, 1024, 32)?;
-        if [parsed[0] as usize, parsed[1] as usize] != saved_model.image_size {
-            return Err(invalid_config(format!(
-                "cannot change `--size` ({}x{}) when resuming a {}x{} checkpoint",
-                parsed[0], parsed[1], saved_model.image_size[0], saved_model.image_size[1]
-            )));
+        let p = parse_size(sz, 32, 1024, 32)?;
+        if [p[0] as usize, p[1] as usize] != saved_model.image_size {
+            return reject(
+                "--size",
+                format!("{}x{}", p[0], p[1]),
+                format!("{}x{} checkpoint", saved_model.image_size[0], saved_model.image_size[1]),
+            );
         }
     }
     if is_explicit("context") && args.context != saved_model.context_len {
-        return Err(invalid_config(format!(
-            "cannot change `--context` ({}) when resuming a checkpoint with context_len={}",
-            args.context, saved_model.context_len
-        )));
+        return reject(
+            "--context",
+            args.context.to_string(),
+            format!("checkpoint with context_len={}", saved_model.context_len),
+        );
     }
     if is_explicit("memory_channels") && args.memory_channels != saved_model.memory_channels {
-        return Err(invalid_config(format!(
-            "cannot change `--memory-channels` ({}) when resuming a checkpoint with memory_channels={}",
-            args.memory_channels, saved_model.memory_channels
-        )));
+        return reject(
+            "--memory-channels",
+            args.memory_channels.to_string(),
+            format!("checkpoint with memory_channels={}", saved_model.memory_channels),
+        );
     }
     if is_explicit("rare_class_oversample") && args.rare_class_oversample != saved.rare_class_oversample {
-        return Err(invalid_config(format!(
-            "cannot change `--rare-class-oversample` ({}) when resuming a checkpoint trained with rare_class_oversample={}",
-            args.rare_class_oversample, saved.rare_class_oversample
-        )));
+        return reject(
+            "--rare-class-oversample",
+            args.rare_class_oversample.to_string(),
+            format!("checkpoint trained with rare_class_oversample={}", saved.rare_class_oversample),
+        );
     }
     if is_explicit("freeze_encoder_epochs") && args.freeze_encoder_epochs != saved.freeze_encoder_epochs {
-        return Err(invalid_config(format!(
-            "cannot change `--freeze-encoder-epochs` ({}) when resuming a checkpoint trained with freeze_encoder_epochs={}",
-            args.freeze_encoder_epochs, saved.freeze_encoder_epochs
-        )));
+        return reject(
+            "--freeze-encoder-epochs",
+            args.freeze_encoder_epochs.to_string(),
+            format!("checkpoint trained with freeze_encoder_epochs={}", saved.freeze_encoder_epochs),
+        );
     }
     if is_explicit("encoder_lr_scale") && args.encoder_lr_scale != saved.encoder_lr_scale {
-        return Err(invalid_config(format!(
-            "cannot change `--encoder-lr-scale` ({}) when resuming a checkpoint trained with encoder_lr_scale={}",
-            args.encoder_lr_scale, saved.encoder_lr_scale
-        )));
+        return reject(
+            "--encoder-lr-scale",
+            args.encoder_lr_scale.to_string(),
+            format!("checkpoint trained with encoder_lr_scale={}", saved.encoder_lr_scale),
+        );
     }
     if is_explicit("dynamics_lr_scale") && args.dynamics_lr_scale != saved.dynamics_lr_scale {
-        return Err(invalid_config(format!(
-            "cannot change `--dynamics-lr-scale` ({}) when resuming a checkpoint trained with dynamics_lr_scale={}",
-            args.dynamics_lr_scale, saved.dynamics_lr_scale
-        )));
+        return reject(
+            "--dynamics-lr-scale",
+            args.dynamics_lr_scale.to_string(),
+            format!("checkpoint trained with dynamics_lr_scale={}", saved.dynamics_lr_scale),
+        );
     }
     if is_explicit("best_metric") && args.best_metric.to_omni_best_metric() != saved.best_metric {
-        return Err(invalid_config(format!(
-            "cannot change `--best-metric` ({}) when resuming a checkpoint trained with best_metric={:?}",
-            args.best_metric.as_str(),
-            saved.best_metric
-        )));
+        return reject(
+            "--best-metric",
+            args.best_metric.as_str().into(),
+            format!("checkpoint trained with best_metric={:?}", saved.best_metric),
+        );
     }
     if let Some(n) = args.aux_vision_every
         && n != saved.aux_vision_every
     {
-        return Err(invalid_config(format!(
-            "cannot change `--aux-vision-every` ({n}) when resuming a checkpoint trained with aux_vision_every={}",
-            saved.aux_vision_every
-        )));
+        return reject(
+            "--aux-vision-every",
+            n.to_string(),
+            format!("checkpoint trained with aux_vision_every={}", saved.aux_vision_every),
+        );
     }
     if let Some(w) = args.aux_vision_weight
         && w.to_bits() != saved.aux_vision_weight.to_bits()
     {
-        return Err(invalid_config(format!(
-            "cannot change `--aux-vision-weight` ({w}) when resuming a checkpoint trained with aux_vision_weight={}",
-            saved.aux_vision_weight
-        )));
+        return reject(
+            "--aux-vision-weight",
+            w.to_string(),
+            format!("checkpoint trained with aux_vision_weight={}", saved.aux_vision_weight),
+        );
     }
     if is_explicit("sota_v2") {
         saved.objective = OmniObjectiveConfig::sota_v2();
@@ -349,32 +317,7 @@ pub(super) fn apply_resume_overrides(
     if is_explicit("adaptive_task_balance") {
         saved.adaptive_task_balance = args.adaptive_task_balance;
     }
-    if let Some(w) = args.motion_flow_weight {
-        saved.objective.motion_flow_weight = w;
-    }
-    if let Some(w) = args.laplacian_flow_weight {
-        saved.objective.laplacian_flow_weight = w;
-    }
-    if let Some(w) = args.flow_straightness_weight {
-        saved.objective.flow_straightness_weight = w;
-    }
-    if let Some(s) = args.prior_grad_scale {
-        saved.objective.prior_grad_scale = s;
-    }
-    if let Some(p) = args.small_entity_knockout_prob {
-        saved.objective.small_entity_knockout_prob = p;
-    }
-    if let Some(w) = args.jepa_cosine_weight {
-        saved.objective.jepa_cosine_weight = w;
-    }
-    if args.jepa_use_ema_target {
-        saved.objective.jepa_use_ema_target = true;
-    } else if args.no_jepa_use_ema_target {
-        saved.objective.jepa_use_ema_target = false;
-    }
-    if let Some(p) = args.context_corrupt_prob {
-        saved.objective.context_corrupt_prob = p;
-    }
+    apply_objective_overrides(args, &mut saved.objective);
     if let Some(ep) = args.epochs {
         saved.epochs = ep;
     }

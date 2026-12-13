@@ -1,9 +1,8 @@
 //! `folo world synth`: atomic synthetic world episode dataset generation in `packed` (`.fep`) or `frames` layout.
 
 use std::io::Write;
-use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, Instant};
+use std::path::Path;
+use std::time::Instant;
 
 use folo_api::json;
 use folo_data::world::{
@@ -14,66 +13,85 @@ use folo_data::world::{
 use folo_data::{DataError, Rng, mix_seed, unfinished::Claim};
 use serde_json::json;
 
-use crate::bench::{rt_err, usage_err};
-use crate::cli::{WorldFormatArg, WorldSynthArgs, bounds};
+use crate::cli::{WorldFormatArg, WorldPolicyArg, WorldSynthArgs};
+use crate::dataset::synth::run_staged_dir;
 use crate::output::{CliError, Out};
 
-use super::{invalid_config, parse_size, validate_env_name, world_data_error};
+pub(crate) use crate::dataset::ensure_empty_output;
+
+use super::{
+    check_non_empty_path, check_pos, check_unit_f32, invalid_config, parse_size, probe_env_action_space,
+    validate_env_name, world_data_error,
+};
+
+/// Shared validation & [`WorldSynthConfig`] construction for `folo world synth` and `folo omni synth`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn prepare_world_synth_config(
+    env: &str,
+    out_dir: &Path,
+    episodes: usize,
+    steps: u32,
+    val_fraction: f32,
+    size: &str,
+    continuous: bool,
+    policy: WorldPolicyArg,
+    codec: FrameCodec,
+    seed: u64,
+    include_boxes: bool,
+    out_hint: &str,
+) -> Result<(String, WorldSynthConfig), CliError> {
+    let env_name = validate_env_name(env)?;
+    check_non_empty_path("--out directory", out_dir).map_err(|e| e.hint(out_hint))?;
+    check_pos("--episodes", episodes as u64)?;
+    check_pos("--steps", u64::from(steps))?;
+    check_unit_f32("--val-fraction", val_fraction)?;
+    let resolution = parse_size(size, 32, 1024, 1)?;
+    if continuous && !probe_env_action_space(&env_name, [32, 32], true)?.is_continuous() {
+        return Err(invalid_config(format!(
+            "environment `{env_name}` only supports discrete actions and does not support `--continuous`"
+        ))
+        .hint(
+            "omit `--continuous`, or use a continuous-capable environment (`arena`, `breakout`, `drive`, `pong`, `fps3d`, `flight3d`, `racer3d`)",
+        ));
+    }
+    ensure_empty_output(out_dir)?;
+    let cfg = WorldSynthConfig {
+        environment: env_name.clone(),
+        episodes,
+        val_fraction,
+        resolution,
+        fps: 15.0,
+        max_steps: steps,
+        continuous: continuous.then_some(true),
+        policy: policy.to_policy_kind(),
+        codec,
+        seed,
+        include_boxes,
+        ..WorldSynthConfig::default()
+    };
+    cfg.validate().map_err(|e| world_data_error(e, out_dir))?;
+    Ok((env_name, cfg))
+}
 
 pub(super) fn synth(args: WorldSynthArgs, out: Out) -> Result<(), CliError> {
-    let env_name = validate_env_name(&args.env)?;
-    if args.out.as_os_str().is_empty() {
-        return Err(usage_err("--out directory path must not be empty")
-            .hint("pass a target folder path, e.g. `folo world synth --env arena --out ./arena_ds`"));
-    }
-    if !bounds::POSITIVE_INT.contains_u64(args.episodes as u64) {
-        return Err(invalid_config("--episodes must be at least 1"));
-    }
-    if !bounds::POSITIVE_INT.contains_u64(u64::from(args.steps)) {
-        return Err(invalid_config("--steps must be at least 1"));
-    }
-    if !bounds::UNIT_INTERVAL.contains_f64(f64::from(args.val_fraction)) {
-        return Err(invalid_config(format!(
-            "--val-fraction must be finite in 0..=1, got {}",
-            args.val_fraction
-        )));
-    }
-    let resolution = parse_size(&args.size, 32, 1024, 1)?;
-    if args.continuous {
-        let probe = create_env(
-            &env_name,
-            EnvConfig { resolution: [32, 32], max_steps: 1, continuous: Some(true), ..EnvConfig::default() },
-        )
-        .map_err(|e| invalid_config(e.to_string()))?;
-        if !probe.action_space().is_continuous() {
-            return Err(invalid_config(format!(
-                "environment `{env_name}` only supports discrete actions and does not support `--continuous`"
-            ))
-            .hint(
-                "omit `--continuous`, or use a continuous-capable environment (`arena`, `breakout`, `drive`, `pong`, `fps3d`, `flight3d`, `racer3d`)",
-            ));
-        }
-    }
-    ensure_empty_output(&args.out)?;
-
     let codec = match args.format {
         WorldFormatArg::Packed => FrameCodec::RawRgb24,
         WorldFormatArg::Frames => FrameCodec::Png,
     };
-    let cfg = WorldSynthConfig {
-        environment: env_name.clone(),
-        episodes: args.episodes,
-        val_fraction: args.val_fraction,
-        resolution,
-        fps: 15.0,
-        max_steps: args.steps,
-        continuous: args.continuous.then_some(true),
-        policy: args.policy.to_policy_kind(),
+    let (env_name, cfg) = prepare_world_synth_config(
+        &args.env,
+        &args.out,
+        args.episodes,
+        args.steps,
+        args.val_fraction,
+        &args.size,
+        args.continuous,
+        args.policy,
         codec,
-        seed: args.seed,
-        ..WorldSynthConfig::default()
-    };
-    cfg.validate().map_err(|e| world_data_error(e, &args.out))?;
+        args.seed,
+        false,
+        "pass a target folder path, e.g. `folo world synth --env arena --out ./arena_ds`",
+    )?;
 
     let t0 = Instant::now();
     let written = run_staged(&args.out, |claim| match args.format {
@@ -144,10 +162,11 @@ fn generate_frame_episode(cfg: &WorldSynthConfig, ep_idx: usize) -> Result<Frame
     let mut frames_png = Vec::with_capacity(cfg.max_steps as usize + 1);
     frames_png.push(encode_frame(&first.frame, FrameCodec::Png, 90)?);
 
-    let mut actions = Vec::with_capacity(cfg.max_steps as usize);
-    let mut rewards = Vec::with_capacity(cfg.max_steps as usize);
-    let mut dones = Vec::with_capacity(cfg.max_steps as usize);
-
+    let (mut actions, mut rewards, mut dones) = (
+        Vec::with_capacity(cfg.max_steps as usize),
+        Vec::with_capacity(cfg.max_steps as usize),
+        Vec::with_capacity(cfg.max_steps as usize),
+    );
     let mut info = first.info;
     for _ in 0..cfg.max_steps {
         let act = policy.act(env.name(), &space, &info, &mut rng);
@@ -186,17 +205,14 @@ fn write_world_synth_frames(cfg: &WorldSynthConfig, claim: Claim) -> Result<Writ
         continuous: cfg.continuous,
     };
     let proto = create_env(&cfg.environment, env_cfg)?;
-    let action_space = proto.action_space();
-    let resolution = proto.resolution();
-    let fps = proto.fps();
-
+    let (action_space, resolution, fps) = (proto.action_space(), proto.resolution(), proto.fps());
     let episodes: Vec<FrameEpisode> =
         (0..cfg.episodes).map(|i| generate_frame_episode(cfg, i)).collect::<Result<Vec<_>, _>>()?;
 
     let n_train = cfg.train_count();
     let mut splits = WorldSplits::default();
-    let mut ep_counts = [0usize; 2];
-    let mut frame_counts = [0usize; 2];
+    let (mut ep_counts, mut frame_counts) = ([0usize; 2], [0usize; 2]);
+    let data_io = |p: &Path, source| DataError::Io { path: p.to_path_buf(), source };
 
     for (si, (split_name, slice)) in
         [("train", &episodes[..n_train]), ("val", &episodes[n_train..])].into_iter().enumerate()
@@ -207,10 +223,10 @@ fn write_world_synth_frames(cfg: &WorldSynthConfig, claim: Claim) -> Result<Writ
         ep_counts[si] = slice.len();
         let rel_split = format!("episodes/{split_name}");
         if si == 0 {
-            splits.train.push(rel_split.clone());
+            splits.train.push(rel_split.clone())
         } else {
-            splits.val.push(rel_split.clone());
-        }
+            splits.val.push(rel_split.clone())
+        };
         let split_dir = claim.dir().join(&rel_split);
         std::fs::create_dir_all(&split_dir).map_err(|e| data_io(&split_dir, e))?;
 
@@ -263,212 +279,21 @@ fn write_world_synth_frames(cfg: &WorldSynthConfig, claim: Claim) -> Result<Writ
     })
 }
 
-// ---- atomic sibling staging --------------------------------------------------------------------------------------
-
-fn data_io(path: &Path, source: std::io::Error) -> DataError {
-    DataError::Io { path: path.to_path_buf(), source }
-}
-
-pub(crate) fn ensure_empty_output(dir: &Path) -> Result<(), CliError> {
-    let busy = if dir.is_dir() {
-        std::fs::read_dir(dir).map(|mut rd| rd.next().is_some()).unwrap_or(true)
-    } else {
-        dir.exists() || std::fs::symlink_metadata(dir).is_ok()
-    };
-    if busy {
-        return Err(output_exists(dir, dir.join(folo_data::unfinished::MARKER).exists()));
-    }
-    Ok(())
-}
-
-fn output_exists(dir: &Path, unfinished: bool) -> CliError {
-    rt_err("output_exists", format!("{} exists and is not an empty folder", json::path(dir))).hint(
-        if unfinished { folo_data::unfinished::HINT } else { "pick a new folder, or delete this one first" },
-    )
-}
-
-struct WorldSynthStage {
-    target: PathBuf,
-    stage: PathBuf,
-    created_parents: Vec<PathBuf>,
-    published: bool,
-}
-
-impl WorldSynthStage {
-    fn new(raw_target: &Path) -> Result<Self, CliError> {
-        let parent = raw_target.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
-        let name =
-            raw_target.file_name().ok_or_else(|| usage_err("output directory path must name a folder"))?;
-        let target = if raw_target.parent().is_some_and(|p| !p.as_os_str().is_empty()) {
-            parent.join(name)
-        } else {
-            PathBuf::from(name)
-        };
-        let created_parents = create_parents_tracked(parent, &target)?;
-        let target_name = name.to_string_lossy().to_lowercase();
-        static NEXT: AtomicU64 = AtomicU64::new(0);
-        let stage = loop {
-            let n = NEXT.fetch_add(1, Ordering::Relaxed);
-            let candidate_name = format!(".folo-world-synth-{}-{n}.tmp", std::process::id());
-            if candidate_name.to_lowercase() == target_name {
-                continue;
-            }
-            let candidate = parent.join(&candidate_name);
-            match std::fs::create_dir(&candidate) {
-                Ok(()) => break candidate,
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                Err(e) => {
-                    remove_empty_parents(&created_parents);
-                    return Err(world_data_error(DataError::Io { path: target.clone(), source: e }, &target));
-                }
-            }
-        };
-        Ok(Self { target, stage, created_parents, published: false })
-    }
-
-    fn publish(mut self) -> Result<PathBuf, CliError> {
-        if std::fs::symlink_metadata(&self.target).is_ok() {
-            return Err(output_exists(
-                &self.target,
-                self.target.join(folo_data::unfinished::MARKER).exists(),
-            ));
-        }
-        let mut tries = 0;
-        let res = loop {
-            match crate::dataset::synth::rename_dir_noreplace(&self.stage, &self.target) {
-                Ok(()) => break Ok(()),
-                Err(e)
-                    if tries < 10
-                        && std::fs::symlink_metadata(&self.target).is_err()
-                        && (e.kind() == std::io::ErrorKind::PermissionDenied
-                            || (cfg!(windows) && e.raw_os_error() == Some(32))) =>
-                {
-                    tries += 1;
-                    std::thread::sleep(Duration::from_millis(50));
-                }
-                Err(e) => break Err(e),
-            }
-        };
-        match res {
-            Ok(()) => {
-                self.published = true;
-                Ok(self.target.clone())
-            }
-            Err(e)
-                if std::fs::symlink_metadata(&self.target).is_ok()
-                    || matches!(
-                        e.kind(),
-                        std::io::ErrorKind::AlreadyExists | std::io::ErrorKind::DirectoryNotEmpty
-                    ) =>
-            {
-                Err(output_exists(&self.target, self.target.join(folo_data::unfinished::MARKER).exists()))
-            }
-            Err(e) => {
-                Err(world_data_error(DataError::Io { path: self.target.clone(), source: e }, &self.target))
-            }
-        }
-    }
-}
-
-impl Drop for WorldSynthStage {
-    fn drop(&mut self) {
-        if !self.published {
-            let _ = std::fs::remove_dir_all(&self.stage);
-            remove_empty_parents(&self.created_parents);
-        }
-    }
-}
-
-fn create_parents_tracked(parent: &Path, target: &Path) -> Result<Vec<PathBuf>, CliError> {
-    if parent.is_dir() {
-        return Ok(Vec::new());
-    }
-    let (mut missing, mut cur) = (Vec::new(), parent);
-    while !cur.as_os_str().is_empty() && !cur.exists() {
-        missing.push(cur.to_path_buf());
-        match cur.parent() {
-            Some(p) if p != cur => cur = p,
-            _ => break,
-        }
-    }
-    let mut created = Vec::new();
-    for dir in missing.into_iter().rev() {
-        match std::fs::create_dir(&dir) {
-            Ok(()) => created.push(dir),
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && dir.is_dir() => {}
-            Err(e) => {
-                remove_empty_parents(&created);
-                return Err(world_data_error(
-                    DataError::Io { path: target.to_path_buf(), source: e },
-                    target,
-                ));
-            }
-        }
-    }
-    Ok(created)
-}
-
-fn remove_empty_parents(created: &[PathBuf]) {
-    for dir in created.iter().rev() {
-        let _ = std::fs::remove_dir(dir);
-    }
-}
-
-struct CleanEmptyGuard {
-    dir: PathBuf,
-    finished: bool,
-}
-
-impl Drop for CleanEmptyGuard {
-    fn drop(&mut self) {
-        if !self.finished {
-            for sub in ["shards", "episodes"] {
-                let _ = std::fs::remove_dir_all(self.dir.join(sub));
-            }
-            for file in [WORLD_MANIFEST_FILE, folo_data::unfinished::MARKER] {
-                let _ = std::fs::remove_file(self.dir.join(file));
-            }
-        }
-    }
-}
-
-fn remap_stage_error(err: DataError, stage: &Path, target: &Path) -> DataError {
-    match err {
-        DataError::Io { path, source } => {
-            let mapped = path.strip_prefix(stage).map(|rel| target.join(rel)).unwrap_or(path);
-            DataError::Io { path: mapped, source }
-        }
-        other => other,
-    }
-}
-
 pub(crate) fn run_staged(
     out_dir: &Path,
     writer: impl FnOnce(Claim) -> Result<WrittenWorldDataset, DataError>,
 ) -> Result<WrittenWorldDataset, CliError> {
-    let can_stage = !out_dir.is_dir()
-        && out_dir.file_name().is_some()
-        && !matches!(
-            out_dir.components().next_back(),
-            Some(Component::CurDir | Component::ParentDir | Component::RootDir)
-        );
-    if can_stage {
-        let stage = WorldSynthStage::new(out_dir)?;
-        let stage_path = stage.stage.clone();
-        let map_err = |e| world_data_error(remap_stage_error(e, &stage_path, out_dir), out_dir);
-        let claim = folo_data::unfinished::claim(&stage_path).map_err(map_err)?;
-        let mut written = writer(claim).map_err(map_err)?;
-        let final_root = stage.publish()?;
+    let (mut written, staged) = run_staged_dir(
+        out_dir,
+        ".folo-world-synth",
+        &["shards", "episodes"],
+        &[WORLD_MANIFEST_FILE],
+        world_data_error,
+        writer,
+    )?;
+    if let Some(final_root) = staged {
         written.manifest_path = final_root.join(WORLD_MANIFEST_FILE);
         written.root = final_root;
-        Ok(written)
-    } else {
-        // Acquire the directory claim BEFORE arming CleanEmptyGuard so a losing writer never
-        // deletes another writer's marker or dataset files.
-        let claim = folo_data::unfinished::claim(out_dir).map_err(|e| world_data_error(e, out_dir))?;
-        let mut guard = CleanEmptyGuard { dir: out_dir.to_path_buf(), finished: false };
-        let written = writer(claim).map_err(|e| world_data_error(e, out_dir))?;
-        guard.finished = true;
-        Ok(written)
     }
+    Ok(written)
 }
