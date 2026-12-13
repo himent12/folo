@@ -42,7 +42,7 @@ fn env_name(value: WorldRlEnvironment) -> &'static str {
 
 impl FoloApp {
     pub(super) fn rl_tab(&mut self, t: &Theme, w: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        self.ensure_rl(cx);
+        self.ensure_rl_lab(cx);
         let mut body = vstack(16.).child(self.rl_setup(t, w, cx));
         let lab = &self.world.rl;
         if let Some(error) = &lab.error {

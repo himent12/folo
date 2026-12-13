@@ -223,7 +223,7 @@ impl FoloApp {
         self.store.features.iter().any(|f| f == FEATURE_WORLD_RL)
     }
 
-    pub(crate) fn ensure_rl(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn ensure_rl_lab(&mut self, cx: &mut Context<Self>) {
         if self.world.rl.seed.is_none() {
             let input = text_input("Seed", "42", cx);
             self.world.rl.seed_listener =
