@@ -7,8 +7,7 @@ import X from '$icons/x';
 import { bindable, computed, createUniqueId, css, effect, Index, MediaQuery, signal, untrack } from 'fw';
 import { hub } from '$lib/api/index';
 import type { Dataset, LabelJob } from '$lib/api/types';
-import { media } from '$lib/design/tokens';
-import { classColor } from '$lib/design/tokens';
+import { classColor, media } from '$lib/design/tokens';
 import { count, num } from '$lib/format';
 import { CLASSES_MAX, classChangeError, classesError, folderPath, folderPathError, INSTRUCTIONS_MAX, JOB_NAME_MAX } from '$lib/label';
 import { router } from '$lib/router';
@@ -30,40 +29,39 @@ import { NAME_RE, suggestName, uniqueName } from '../datasets/AddDatasetDialog';
 import { whyNothingAdded, type Uploads } from './UploadStatus';
 import { images, leftOutText } from './words';
 
-// ---------- AddImagesDialog ----------
-export interface AddImagesDialogProps {
-  open?: boolean;
-  tab?: 'upload' | 'folder';
-  uploads: Uploads;
-  onbrowse: () => void;
+function GatedFooter(p: {
+  whyHint?: string | null; oncancel: () => void; submit?: { form: string; reason: string | null; loading: boolean; icon?: Parameters<typeof Button>[0]['icon']; label: string } | null;
+}) {
+  return (
+    <>
+      {p.whyHint ? <p class="why" data-gate-why>{p.whyHint}</p> : null}
+      <Button variant="ghost" onclick={p.oncancel}>Cancel</Button>
+      {p.submit ? (
+        <Gate reason={p.submit.reason}>
+          {(why) => <Button variant="primary" type="submit" form={p.submit!.form} icon={p.submit!.icon} loading={p.submit!.loading} disabled={!!why()} aria-describedby={why()}>{p.submit!.label}</Button>}
+        </Gate>
+      ) : null}
+    </>
+  );
 }
 
-export function AddImagesDialog(props: AddImagesDialogProps) {
-  const open = bindable(props, 'open', false);
-  const tab = bindable(props, 'tab', 'upload' as 'upload' | 'folder');
-  const uid = createUniqueId();
-  const touch = new MediaQuery(TOUCH_ONLY, false);
-  const phone = new MediaQuery(media.phone, false);
+// ---------- AddImagesDialog ----------
+export function AddImagesDialog(props: { open?: boolean; tab?: 'upload' | 'folder'; uploads: Uploads; onbrowse: () => void }) {
+  const open = bindable(props, 'open', false), tab = bindable(props, 'tab', 'upload' as 'upload' | 'folder'), uid = createUniqueId();
+  const touch = new MediaQuery(TOUCH_ONLY, false), phone = new MediaQuery(media.phone, false);
   const path = signal(''), folder = computed(() => folderPath(path.get()));
   const tried = signal(false), pathError = computed(() => (tried.get() ? folderPathError(folder.get()) : null));
   const busy = signal(false), error = signal<unknown>(undefined), nothing = signal<string | null>(null), dragging = signal(false);
 
-  effect(() => {
-    if (open.get()) return;
-    error.set(undefined); nothing.set(null); tried.set(false); busy.set(false); dragging.set(false);
-  });
+  effect(() => { if (!open.get()) { error.set(undefined); nothing.set(null); tried.set(false); busy.set(false); dragging.set(false); } });
 
   function drop(e: DragEvent) {
     e.preventDefault(); dragging.set(false);
     const files = [...(e.dataTransfer?.files ?? [])];
-    if (!files.length) return;
-    open.set(false);
-    void props.uploads.files(files);
+    if (files.length) { open.set(false); void props.uploads.files(files); }
   }
-
   async function submit(e: SubmitEvent) {
-    e.preventDefault();
-    tried.set(true);
+    e.preventDefault(); tried.set(true);
     if (!folder.peek() || pathError.peek() || busy.peek()) return;
     busy.set(true); error.set(undefined); nothing.set(null);
     try {
@@ -76,34 +74,22 @@ export function AddImagesDialog(props: AddImagesDialogProps) {
 
   return (
     <Dialog
-      bind:open={open} title="Add images"
-      description="They join the job as images to label. Duplicates and files that are not images are skipped."
+      bind:open={open} title="Add images" description="They join the job as images to label. Duplicates and files that are not images are skipped."
       footer={() => (
-        <>
-          {tab.get() === 'folder' && !folder.get() ? <p class="why" data-gate-why>Enter a folder path</p> : null}
-          <Button variant="ghost" onclick={() => open.set(false)}>Cancel</Button>
-          {tab.get() === 'folder' ? (
-            <Gate reason={folder.get() ? null : 'Enter a folder path'}>
-              {(why) => <Button variant="primary" type="submit" form={`${uid}-form`} icon={FolderOpen} loading={busy.get()} disabled={!!why()} aria-describedby={why()}>Add folder</Button>}
-            </Gate>
-          ) : null}
-        </>
+        <GatedFooter
+          whyHint={tab.get() === 'folder' && !folder.get() ? 'Enter a folder path' : null} oncancel={() => open.set(false)}
+          submit={tab.get() === 'folder' ? { form: `${uid}-form`, reason: folder.get() ? null : 'Enter a folder path', loading: busy.get(), icon: FolderOpen, label: 'Add folder' } : null}
+        />
       )}
     >
-      <div class="tabs">
-        <Tabs label="Where the images are" idPrefix={`${uid}-src`} tabs={[{ value: 'upload', label: 'Upload' }, { value: 'folder', label: 'Server folder' }]} bind:value={tab} />
-      </div>
+      <div class="tabs"><Tabs label="Where the images are" idPrefix={`${uid}-src`} tabs={[{ value: 'upload', label: 'Upload' }, { value: 'folder', label: 'Server folder' }]} bind:value={tab} /></div>
       <div id={`${uid}-src-panel`} class="panel" role="tabpanel" aria-labelledby={`${uid}-src-${tab.get()}`}>
         {tab.get() === 'upload' ? (
           <div class="drop" class:dragging={dragging.get()} ondragover={(e) => (e.preventDefault(), dragging.set(true))} ondragleave={() => dragging.set(false)} ondrop={drop}>
             <Viewfinder
               dragging={dragging.get()} title={touch.current || phone.current ? 'Choose images from this device' : 'Drop images here'}
               description={() => <>JPEG, PNG, BMP or WebP; large sets go up in parts.</>}
-              actions={() => (
-                <Button variant="primary" icon={Upload} onclick={() => (open.set(false), props.onbrowse())}>
-                  {touch.current || phone.current ? 'Choose images' : 'Browse files'}
-                </Button>
-              )}
+              actions={() => <Button variant="primary" icon={Upload} onclick={() => (open.set(false), props.onbrowse())}>{touch.current || phone.current ? 'Choose images' : 'Browse files'}</Button>}
             />
           </div>
         ) : (
@@ -121,13 +107,11 @@ export function AddImagesDialog(props: AddImagesDialogProps) {
 }
 
 // ---------- DatasetDialog ----------
-export interface DatasetDialogProps { open?: boolean; job: LabelJob; oncreated: (ds: Dataset) => void; }
+export interface DatasetDialogProps { open?: boolean; job: LabelJob; oncreated: (ds: Dataset) => void }
 const VAL_SHARES = [{ value: '0.1', label: '10%' }, { value: '0.2', label: '20%' }, { value: '0.3', label: '30%' }] as const;
 
 export function DatasetDialog(props: DatasetDialogProps) {
-  const open = bindable(props, 'open', false);
-  const uid = createUniqueId();
-  const status = new DialogStatus();
+  const open = bindable(props, 'open', false), uid = createUniqueId(), status = new DialogStatus();
   const name = signal(''), val = signal<'0.1' | '0.2' | '0.3'>('0.2');
   const busy = signal(false), touched = signal(false), taken = signal<ReadonlySet<string>>(new Set());
   let opening = 0, edited = false, lookup: Promise<void> = Promise.resolve();
@@ -153,8 +137,7 @@ export function DatasetDialog(props: DatasetDialogProps) {
   const exists = computed(() => { const n = name.get().trim(); return n && taken.get().has(n.toLowerCase()) ? n : null; });
   const nameError = computed(() => { const n = name.get(); return !n.trim() ? 'Required.' : NAME_RE.test(n.trim()) ? null : 'Letters, digits, ".", "_" and "-" only (max 64).'; });
   const fixed = computed(() => (nameError.get() && name.get().trim() ? suggestName(name.get()) : null));
-  const labeled = computed(() => props.job.counts.labeled);
-  const left = computed(() => props.job.counts.pending + props.job.counts.failed);
+  const labeled = computed(() => props.job.counts.labeled), left = computed(() => props.job.counts.pending + props.job.counts.failed);
   const valImages = computed(() => Math.min(Math.max(0, labeled.get() - 1), Math.round(labeled.get() * Number(val.get()))));
   const reason = computed(() => (!name.get().trim() ? 'Enter a name' : touched.get() && nameError.get() ? 'Fix the name first' : null));
 
@@ -170,8 +153,7 @@ export function DatasetDialog(props: DatasetDialogProps) {
     if (nameError.peek()) return void busy.set(false);
     try {
       const ds = await hub.api.createLabelDataset(props.job.id, { name: name.peek().trim(), val_fraction: Number(val.peek()) });
-      open.set(false);
-      props.oncreated(ds);
+      open.set(false); props.oncreated(ds);
     } catch (err) { status.error(err, 'Could not create the dataset'); }
     finally { busy.set(false); }
   }
@@ -181,22 +163,17 @@ export function DatasetDialog(props: DatasetDialogProps) {
       bind:open={open} title="Create dataset" status={status}
       description="The labeled images become a YOLO dataset you can train on. The job stays, so you can keep labeling."
       footer={() => (
-        <>
-          {!name.get().trim() ? <p class="why" data-gate-why>Enter a name</p> : null}
-          <Button variant="ghost" onclick={() => open.set(false)}>Cancel</Button>
-          <Gate reason={reason.get()}>
-            {(why) => <Button variant="primary" type="submit" form={`${uid}-form`} icon={Database} loading={busy.get()} disabled={!!why()} aria-describedby={why()}>Create dataset</Button>}
-          </Gate>
-        </>
+        <GatedFooter
+          whyHint={!name.get().trim() ? 'Enter a name' : null} oncancel={() => open.set(false)}
+          submit={{ form: `${uid}-form`, reason: reason.get(), loading: busy.get(), icon: Database, label: 'Create dataset' }}
+        />
       )}
     >
       <form id={`${uid}-form`} class="form" onsubmit={submit} novalidate>
         <Field label="Name" for={`${uid}-name`} error={touched.get() ? nameError.get() : null} fix={touched.get() && fixed.get() ? { label: `Try ${fixed.get()}`, apply: () => ((edited = true), name.set(fixed.peek()!)) } : null}>
           <Input id={`${uid}-name`} bind:value={name} oninput={() => (edited = true)} autocomplete="off" spellcheck={false} invalid={touched.get() && !!nameError.get()} />
         </Field>
-        {exists.get() ? (
-          <p class="facts" role="status">A dataset named {exists.get()} exists. This makes another one beside it; that one, and the runs trained on it, stay as they are.</p>
-        ) : null}
+        {exists.get() ? <p class="facts" role="status">A dataset named {exists.get()} exists. This makes another one beside it; that one, and the runs trained on it, stay as they are.</p> : null}
         <Field label="Validation share" hint={`About ${images(labeled.get() - valImages.get())} to train on and ${images(valImages.get())} to check the model with.`}>
           <Segmented label="Validation share" bind:value={val} options={[...VAL_SHARES]} />
         </Field>
@@ -210,25 +187,18 @@ export function DatasetDialog(props: DatasetDialogProps) {
 }
 
 // ---------- JobDialog ----------
-export interface JobDialogProps {
-  open?: boolean; job?: LabelJob; hasBoxes?: boolean;
-  onsave?: (change: { name: string; classes: string[] }) => Promise<unknown>;
-}
+export interface JobDialogProps { open?: boolean; job?: LabelJob; hasBoxes?: boolean; onsave?: (change: { name: string; classes: string[] }) => Promise<unknown> }
 const FIX: Record<string, string> = { name: 'Fix the name first', classes: 'Fix the classes first', instructions: 'Shorten the instructions first' };
 const sameList = (a: readonly string[], b: readonly string[]) => a.length === b.length && a.every((x, i) => x === b[i]);
 
 export function JobDialog(props: JobDialogProps) {
-  const open = bindable(props, 'open', false);
-  const uid = createUniqueId();
-  const editing = computed(() => !!props.job);
-  const hasBoxes = () => props.hasBoxes ?? false;
-  const busy = signal(false), error = signal<unknown>(undefined), touched = signal(false);
+  const open = bindable(props, 'open', false), uid = createUniqueId();
+  const editing = computed(() => !!props.job), hasBoxes = () => props.hasBoxes ?? false;
+  const busy = signal(false), error = signal<unknown>(undefined), touched = signal(false), elsewhere = signal(false);
   const name = signal(''), classes = signal<string[]>([]), draft = signal(''), leftOut = signal<string[]>([]), instructions = signal('');
-  let taken = { name: '', classes: [] as string[] };
-  const elsewhere = signal(false);
+  let taken = { name: '', classes: [] as string[] }, created = true;
 
   const jobId = computed(() => props.job?.id);
-  let created = true;
   effect(() => {
     if (!open.get()) return;
     void jobId.get();
@@ -236,8 +206,7 @@ export function JobDialog(props: JobDialogProps) {
       const job = props.job;
       if (!job) requestAnimationFrame(() => document.getElementById(`${uid}-name`)?.focus());
       if (!job && !created) { error.set(undefined); busy.set(false); return; }
-      created = !!job;
-      taken = { name: job?.name ?? '', classes: job ? [...job.classes] : [] };
+      created = !!job; taken = { name: job?.name ?? '', classes: job ? [...job.classes] : [] };
       elsewhere.set(false); name.set(job?.name ?? ''); classes.set(job ? [...job.classes] : []);
       draft.set(''); leftOut.set([]); instructions.set(''); error.set(undefined); touched.set(false); busy.set(false);
     });
@@ -260,7 +229,7 @@ export function JobDialog(props: JobDialogProps) {
     return {
       name: !n.trim() ? 'Required.' : n.trim().length > JOB_NAME_MAX ? `At most ${JOB_NAME_MAX} characters.` : null,
       classes: classesError(all.get()) ?? (job ? classChangeError(job.classes, all.get(), hasBoxes()) : null),
-      instructions: ins.length > INSTRUCTIONS_MAX ? `At most ${INSTRUCTIONS_MAX.toLocaleString('en-US')} characters (now ${ins.length.toLocaleString('en-US')}).` : null,
+      instructions: ins.length > INSTRUCTIONS_MAX ? `At most ${num(INSTRUCTIONS_MAX)} characters (now ${num(ins.length)}).` : null,
     };
   });
   const show = (e: string | null) => (touched.get() ? e : null);
@@ -270,11 +239,9 @@ export function JobDialog(props: JobDialogProps) {
   const reason = computed(() => (connecting.get() ? 'Connecting to server' : (missing.get() ?? (shownError.get() ? FIX[shownError.get()!] : null))));
 
   async function submit(e: SubmitEvent) {
-    e.preventDefault();
-    touched.set(true); error.set(undefined);
+    e.preventDefault(); touched.set(true); error.set(undefined);
     if (Object.values(errs.peek()).some(Boolean) || busy.peek() || connecting.peek()) return;
-    const epoch = hub.epoch;
-    busy.set(true);
+    const epoch = hub.epoch; busy.set(true);
     try {
       if (props.job) {
         await props.onsave?.({ name: name.peek().trim(), classes: all.peek() });
@@ -283,15 +250,12 @@ export function JobDialog(props: JobDialogProps) {
       } else {
         const made = await hub.api.createLabelJob({ name: name.peek().trim(), classes: all.peek(), instructions: instructions.peek().trim() });
         if (hub.epoch !== epoch || connecting.peek()) return;
-        created = true;
-        open.set(false);
+        created = true; open.set(false);
         toast.success('Labeling job created', `${made.name} · ${count(made.classes.length, 'class')}`);
         router.go(`/datasets/label/${made.id}`);
       }
-    } catch (err) {
-      if (hub.epoch !== epoch || connecting.peek()) return;
-      error.set(err);
-    } finally { busy.set(false); }
+    } catch (err) { if (hub.epoch === epoch && !connecting.peek()) error.set(err); }
+    finally { busy.set(false); }
   }
 
   const classAt = (i: number) => ({ get: () => classes.get()[i] ?? '', set: (v: string) => classes.set(classes.peek().map((c, k) => (k === i ? v : c))) });
@@ -301,17 +265,10 @@ export function JobDialog(props: JobDialogProps) {
       bind:open={open} title={editing.get() ? 'Edit job' : 'New labeling job'}
       description={editing.get() ? undefined : 'Name the job and list the classes to find. You’ll add images and choose an agent next.'}
       footer={() => (
-        <>
-          {missing.get() ? <p class="why" data-gate-why>{missing.get()}</p> : null}
-          <Button variant="ghost" onclick={() => open.set(false)}>Cancel</Button>
-          <Gate reason={reason.get()}>
-            {(why) => (
-              <Button variant="primary" type="submit" form={`${uid}-form`} loading={busy.get()} disabled={!!why()} aria-describedby={why()} icon={editing.get() ? undefined : Plus}>
-                {editing.get() ? 'Save' : 'Create job'}
-              </Button>
-            )}
-          </Gate>
-        </>
+        <GatedFooter
+          whyHint={missing.get()} oncancel={() => open.set(false)}
+          submit={{ form: `${uid}-form`, reason: reason.get() ?? null, loading: busy.get(), icon: editing.get() ? undefined : Plus, label: editing.get() ? 'Save' : 'Create job' }}
+        />
       )}
     >
       <form id={`${uid}-form`} class="form" onsubmit={submit} novalidate>
@@ -345,11 +302,7 @@ export function JobDialog(props: JobDialogProps) {
             </Field>
           </>
         )}
-        {editing.get() && elsewhere.get() ? (
-          <p class="elsewhere" role="status">
-            Changed elsewhere while you edited: the job was saved from another tab or window. The fields you left show its new values; Save replaces the ones you changed.
-          </p>
-        ) : null}
+        {editing.get() && elsewhere.get() ? <p class="elsewhere" role="status">Changed elsewhere while you edited: the job was saved from another tab or window. The fields you left show its new values; Save replaces the ones you changed.</p> : null}
         {error.get() ? <ErrorState error={error.get()} title={editing.get() ? 'Could not save the job' : 'Could not create the job'} compact /> : null}
       </form>
     </Dialog>
@@ -369,11 +322,11 @@ css`
   .nothing { padding: var(--space-3) var(--space-4); border-radius: var(--radius-md); background: var(--bg-inset); font-size: var(--type-sm-size); line-height: var(--type-sm-line); color: var(--text-secondary); overflow-wrap: anywhere; }
   .nothing .title { font-weight: var(--weight-medium); color: var(--text-primary); }
   .facts { color: var(--text-secondary); }
-  .elsewhere { font-size: var(--type-sm-size); color: var(--text-secondary); }
+  .elsewhere, .why { font-size: var(--type-sm-size); color: var(--text-secondary); }
   .rows { display: grid; gap: var(--space-2); }
   .rows li { display: grid; grid-template-columns: 8px minmax(0, 1fr) auto; align-items: center; gap: var(--space-2); }
   .sw { width: 8px; height: 8px; border-radius: 2px; }
   .add { justify-self: start; margin-top: var(--space-1); }
-  .why { margin-right: auto; align-self: center; font-size: var(--type-sm-size); color: var(--text-secondary); }
+  .why { margin-right: auto; align-self: center; }
   @media (max-width: 767px) { .why { flex-basis: 100%; } }
 `;

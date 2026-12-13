@@ -1,13 +1,15 @@
 // Per-class confidence threshold helpers for Playground: normalization, class-name remapping, and JSON import/export.
 export type PerClassConfMap = Record<number, number>;
-export interface ThresholdCalibrationExport { schema: 'folo.thresholds.v1'; global: { best_conf: number }; per_class: { class: number; name?: string; best_conf: number }[] }
-export type ParseThresholdsResult =
+interface ThresholdCalibrationExport { schema: 'folo.thresholds.v1'; global: { best_conf: number }; per_class: { class: number; name?: string; best_conf: number }[] }
+type ParseThresholdsResult =
   | { ok: true; globalConf: number | null; perClassConf: PerClassConfMap; confInclusive: boolean; appliedCount: number; warnings: string[] }
   | { ok: false; error: string };
 
 const CANONICAL_INT = /^(?:0|[1-9]\d*)$/;
 const isPlainObject = (v: unknown): v is Record<string, unknown> => !!v && typeof v === 'object' && !Array.isArray(v);
 const fail = (error: string): ParseThresholdsResult => ({ ok: false, error });
+const ok = (globalConf: number | null, perClassConf: PerClassConfMap, warnings: string[]): ParseThresholdsResult =>
+  ({ ok: true, globalConf, perClassConf, confInclusive: true, appliedCount: Object.keys(perClassConf).length, warnings });
 
 export function parseClassId(raw: string): number | null {
   if (!CANONICAL_INT.test(raw)) return null;
@@ -26,14 +28,12 @@ export function formatConfThreshold(v: number): string {
 
 export function normalizePerClassConf(map: Readonly<Record<number, number>> | null | undefined): PerClassConfMap {
   const out: PerClassConfMap = {};
-  if (!map) return out;
-  for (const [k, v] of Object.entries(map)) { const id = parseClassId(k); if (id !== null && isFiniteUnit(v)) out[id] = roundConf(v); }
+  if (map) for (const [k, v] of Object.entries(map)) { const id = parseClassId(k); if (id !== null && isFiniteUnit(v)) out[id] = roundConf(v); }
   return out;
 }
 
 export const perClassConfCount = (map: Readonly<Record<number, number>> | null | undefined): number => (map ? Object.keys(map).length : 0);
 export const hasPerClassConf = (map: Readonly<Record<number, number>> | null | undefined): boolean => perClassConfCount(map) > 0;
-
 export const perClassConfKey = (map: Readonly<Record<number, number>> | null | undefined): string =>
   !map ? '' : Object.entries(map).map(([k, v]) => [Number(k), v] as const).filter(([k, v]) => Number.isInteger(k) && k >= 0 && Number.isFinite(v)).sort((a, b) => a[0] - b[0]).map(([k, v]) => `${k}:${v}`).join(',');
 
@@ -54,15 +54,13 @@ export function mapPerClassConfToClasses(map: Readonly<Record<number, number>> |
 
 export function perClassConfForExport(map: Readonly<Record<number, number>> | null | undefined): Record<string, number> | undefined {
   const norm = normalizePerClassConf(map), keys = sortedClassIds(norm);
-  if (!keys.length) return undefined;
-  return Object.fromEntries(keys.map((id) => [String(id), norm[id]!]));
+  return keys.length ? Object.fromEntries(keys.map((id) => [String(id), norm[id]!])) : undefined;
 }
 
 export function exportThresholdsJson(globalConf: number, perClassConf: Readonly<Record<number, number>>, classes: readonly string[]): ThresholdCalibrationExport {
   const norm = normalizePerClassConf(perClassConf);
   return {
-    schema: 'folo.thresholds.v1',
-    global: { best_conf: roundConf(globalConf) },
+    schema: 'folo.thresholds.v1', global: { best_conf: roundConf(globalConf) },
     per_class: sortedClassIds(norm).map((id) => ({ class: id, ...(classes[id] !== undefined ? { name: classes[id] } : {}), best_conf: norm[id]! })),
   };
 }
@@ -99,7 +97,7 @@ export function parseThresholdsJson(raw: string, classes: readonly string[]): Pa
     if (!isFiniteUnit(root.best_f1_conf)) return fail(`best_f1_conf must be a finite number in [0, 1], got ${String(root.best_f1_conf)}.`);
     if (root.precision === 0 && root.recall === 0) return fail('Validation found no useful confidence threshold. Your current settings are unchanged.');
     warnings.push('No per-class best_conf entries found; applied global best_f1_conf only.');
-    return { ok: true, globalConf: roundConf(root.best_f1_conf), perClassConf: {}, confInclusive: true, appliedCount: 0, warnings };
+    return ok(roundConf(root.best_f1_conf), {}, warnings);
   }
 
   if ('per_class' in root || isPlainObject(root.global)) {
@@ -119,9 +117,7 @@ export function parseThresholdsJson(raw: string, classes: readonly string[]): Pa
     // Desktop v1 manual exports fill the measurement fields with zeros for CLI compatibility.
     const manual = root.schema === 'folo.thresholds.v1' && isPlainObject(root.global) && root.global.best_f1 === 0 &&
       Array.isArray(root.per_class) && root.per_class.every((c) => isPlainObject(c) && c.truths === 0 && c.preds === 0);
-    if (!manual && isPlainObject(root.global) && root.global.best_f1 === 0) {
-      return fail('Validation found no useful confidence threshold. Your current settings are unchanged.');
-    }
+    if (!manual && isPlainObject(root.global) && root.global.best_f1 === 0) return fail('Validation found no useful confidence threshold. Your current settings are unchanged.');
     const perClassConf: PerClassConfMap = {}, seen = new Set<number>();
     let tied = 0;
     if (root.per_class != null) {
@@ -148,7 +144,7 @@ export function parseThresholdsJson(raw: string, classes: readonly string[]): Pa
       }
     }
     if (tied) warnings.push(`${tied} ${tied === 1 ? 'class uses' : 'classes use'} the global threshold because validation found no correct detections.`);
-    return { ok: true, globalConf, perClassConf, confInclusive: true, appliedCount: Object.keys(perClassConf).length, warnings };
+    return ok(globalConf, perClassConf, warnings);
   }
 
   const perClassConf: PerClassConfMap = {}, seen = new Set<number>(), unknown: string[] = [];
@@ -164,5 +160,5 @@ export function parseThresholdsJson(raw: string, classes: readonly string[]): Pa
   }
   if (unknown.length && !Object.keys(perClassConf).length) return fail(`No matching classes found in this model (unknown: ${unknown.slice(0, 4).join(', ')}).`);
   if (unknown.length) warnings.push(`Skipped unknown ${unknown.length === 1 ? 'class' : 'classes'}: ${unknown.slice(0, 4).join(', ')}${unknown.length > 4 ? '…' : ''}.`);
-  return { ok: true, globalConf: null, perClassConf, confInclusive: true, appliedCount: Object.keys(perClassConf).length, warnings };
+  return ok(null, perClassConf, warnings);
 }

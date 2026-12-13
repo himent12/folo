@@ -3,10 +3,7 @@ import { computed, effect, signal, untrack, type Signal } from 'fw';
 import type { Model, Prediction } from '$lib/api/types';
 import { filterDetections } from '$lib/detect/nms';
 import { ms } from '$lib/format';
-import {
-  DEFAULT_INFERENCE_CONFIG, inferenceConfigKey, inferenceMetaKey,
-  type BrowserEngine, type BrowserPrecision, type InferenceConfig,
-} from '$lib/inference/browser';
+import { DEFAULT_INFERENCE_CONFIG, inferenceConfigKey, inferenceMetaKey, type BrowserEngine, type BrowserPrecision, type InferenceConfig } from '$lib/inference/browser';
 import type { ModelChoice } from '$lib/scoreSummary';
 import { mapPerClassConfToClasses, type PerClassConfMap } from './perClassConf';
 import { classCounts, detectionIndex, exportFilterJson, predictionJson, visibleClasses, visibleRows } from './playgroundState';
@@ -15,12 +12,11 @@ import { createZoomState, resetZoomState } from './ZoomStage';
 
 export type CompareViewMode = 'side-by-side' | 'split';
 export type CompareClassPresence = 'both' | 'only-a' | 'only-b';
-export interface CompareClassDiff { both: string[]; onlyA: string[]; onlyB: string[] }
-export interface CompareClassRow { name: string; colorClass: number; countA: number | null; countB: number | null; delta: number | null; presence: CompareClassPresence | null }
+interface CompareClassRow { name: string; colorClass: number; countA: number | null; countB: number | null; delta: number | null; presence: CompareClassPresence | null }
 export interface CompareSummary {
   countA: number | null; countB: number | null; countDelta: number | null;
   latencyA: number | null; latencyB: number | null; latencyDeltaMs: number | null; speedupRatio: number | null;
-  classes: CompareClassRow[]; classDiff: CompareClassDiff | null;
+  classes: CompareClassRow[]; classDiff: { both: string[]; onlyA: string[]; onlyB: string[] } | null;
 }
 
 export function pickDefaultModelB(modelA: Model | null, ranked: readonly Model[]): Model | null {
@@ -30,8 +26,8 @@ export function pickDefaultModelB(modelA: Model | null, ranked: readonly Model[]
   return ranked.find((m) => m.id !== modelA.id && m.classes.join('|') === key) ?? ranked.find((m) => m.id !== modelA.id) ?? modelA;
 }
 
-export function summarizeComparison(opts: { boxesA: readonly Det[]; boxesB: readonly Det[]; predA: Prediction | null; predB: Prediction | null }): CompareSummary {
-  const { boxesA, boxesB, predA, predB } = opts, hasA = predA !== null, hasB = predB !== null;
+export function summarizeComparison({ boxesA, boxesB, predA, predB }: { boxesA: readonly Det[]; boxesB: readonly Det[]; predA: Prediction | null; predB: Prediction | null }): CompareSummary {
+  const hasA = predA !== null, hasB = predB !== null;
   const byName = new Map<string, { name: string; colorClass: number; a: number; b: number }>();
   const tally = (boxes: readonly Det[], side: 'a' | 'b') => {
     for (const b of boxes) {
@@ -63,22 +59,17 @@ export function summarizeComparison(opts: { boxesA: readonly Det[]; boxesB: read
 
 export const formatSignedDelta = (delta: number | null): string => (delta === null ? '—' : delta > 0 ? `+${delta}` : String(delta));
 
-export function formatLatencyComparison(summary: Pick<CompareSummary, 'latencyA' | 'latencyB' | 'latencyDeltaMs' | 'speedupRatio'>): string {
-  const { latencyDeltaMs, speedupRatio } = summary;
+export function formatLatencyComparison({ latencyDeltaMs, speedupRatio }: Pick<CompareSummary, 'latencyA' | 'latencyB' | 'latencyDeltaMs' | 'speedupRatio'>): string {
   if (latencyDeltaMs === null) return '—';
   if (Math.abs(latencyDeltaMs) < 0.05) return 'Same latency';
   const diff = `${latencyDeltaMs > 0 ? '+' : '-'}${ms(Math.abs(latencyDeltaMs))}`;
-  if (speedupRatio !== null) {
-    if (speedupRatio >= 1.15) return `${diff} · B ${speedupRatio.toFixed(1)}× faster`;
-    if (speedupRatio <= 1 / 1.15) return `${diff} · A ${(1 / speedupRatio).toFixed(1)}× faster`;
-  }
+  if (speedupRatio !== null && speedupRatio >= 1.15) return `${diff} · B ${speedupRatio.toFixed(1)}× faster`;
+  if (speedupRatio !== null && speedupRatio <= 1 / 1.15) return `${diff} · A ${(1 / speedupRatio).toFixed(1)}× faster`;
   return diff;
 }
 
-export function formatCompareTimingMeta(predA: Prediction | null, predB: Prediction | null): string | null {
-  const parts = [...(predA ? [`A ${ms(predA.timing.total_ms)}`] : []), ...(predB ? [`B ${ms(predB.timing.total_ms)}`] : [])];
-  return parts.length ? parts.join(' · ') : null;
-}
+export const formatCompareTimingMeta = (predA: Prediction | null, predB: Prediction | null): string | null =>
+  [...(predA ? [`A ${ms(predA.timing.total_ms)}`] : []), ...(predB ? [`B ${ms(predB.timing.total_ms)}`] : [])].join(' · ') || null;
 
 export function comparePredictionJson(opts: {
   view: CompareViewMode; predA: Prediction | null; predB: Prediction | null; hasResultA: boolean; hasResultB: boolean;
@@ -91,14 +82,15 @@ export function comparePredictionJson(opts: {
   const a = predictionJson(opts.predA, opts.hasResultA, opts.boxesA, { ...baseFilter, o2o: opts.o2oA, perClassConf: opts.filter.perClassConf });
   const b = predictionJson(opts.predB, opts.hasResultB, opts.boxesB, { ...baseFilter, o2o: opts.o2oB, perClassConf: opts.filter.perClassConfB ?? opts.filter.perClassConf });
   if (!a && !b) return null;
+  const s = opts.summary;
   return {
     mode: 'compare' as const, view: opts.view, image: opts.predA?.image ?? opts.predB?.image ?? null,
     filter: exportFilterJson({ ...baseFilter, o2o: opts.o2oA && opts.o2oB, perClassConf: opts.filter.perClassConf }),
     comparison: {
-      count_a: opts.summary.countA, count_b: opts.summary.countB, count_delta: opts.summary.countDelta,
-      latency_a_ms: opts.summary.latencyA, latency_b_ms: opts.summary.latencyB, latency_delta_ms: opts.summary.latencyDeltaMs, speedup_ratio: opts.summary.speedupRatio,
-      class_diff: opts.summary.classDiff ? { both: [...opts.summary.classDiff.both], only_a: [...opts.summary.classDiff.onlyA], only_b: [...opts.summary.classDiff.onlyB] } : null,
-      classes: opts.summary.classes.map((c) => ({ name: c.name, count_a: c.countA, count_b: c.countB, delta: c.delta, presence: c.presence })),
+      count_a: s.countA, count_b: s.countB, count_delta: s.countDelta,
+      latency_a_ms: s.latencyA, latency_b_ms: s.latencyB, latency_delta_ms: s.latencyDeltaMs, speedup_ratio: s.speedupRatio,
+      class_diff: s.classDiff ? { both: [...s.classDiff.both], only_a: [...s.classDiff.onlyA], only_b: [...s.classDiff.onlyB] } : null,
+      classes: s.classes.map((c) => ({ name: c.name, count_a: c.countA, count_b: c.countB, delta: c.delta, presence: c.presence })),
     },
     a: a ? { ...a, model_name: opts.modelAName, run_on: opts.runOnA } : null,
     b: b ? { ...b, model_name: opts.modelBName, run_on: opts.runOnB } : null,

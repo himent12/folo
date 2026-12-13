@@ -1,7 +1,4 @@
-/**
- * Prediction timing breakdown (`TimingBar`) and Playground timing section (`PlaygroundTiming`: single-model bar with
- * re-filter time, or stacked Model A + B comparison timing cards).
- */
+// Prediction timing breakdown (`TimingBar`) and Playground timing section (`PlaygroundTiming`).
 import { computed, css, For } from 'fw';
 import type { Model, Prediction, Timing } from '$lib/api/types';
 import { ms, num } from '$lib/format';
@@ -9,30 +6,16 @@ import { detectorInfoBadge, inferenceMetaLabel, type BrowserEngine, type Detecto
 import Skeleton from '$lib/ui/Skeleton';
 import { deviceLabel } from './playgroundState';
 
-export interface TimingBarProps {
+const matchedEngineInfo = (pred: Prediction | null, engine: BrowserEngine | null | undefined, fallback: DetectorInfo | null | undefined): DetectorInfo | null =>
+  !pred?.backend ? null : (engine?.infoFor(pred) ?? (fallback && fallback.backend === pred.backend && (!fallback.modelId || fallback.modelId === pred.model_id) ? fallback : null));
+
+const browserBadgeFor = (pred: Prediction | null, info: DetectorInfo | null, model: Model | null): string | null =>
+  !pred?.backend ? null : info ? detectorInfoBadge(info) : model ? [model.arch, ...(model.arch.startsWith('folo2-') ? ['FOLO v2'] : []), ...(model.head ? [model.head] : [])].join(' · ') : null;
+
+export default function TimingBar(props: {
   timing: Timing; device: string; cold?: boolean; mode?: string | null; engineBadge?: string | null;
   precision?: WasmPrecision | null; precisionFallback?: string | null;
-}
-export interface PlaygroundTimingProps {
-  compare: boolean; narrow: boolean; modelA: Model | null; modelB: Model | null; predA: Prediction | null; predB: Prediction | null;
-  predictingA: boolean; predictingB: boolean; resultMsA: number | null; adapter?: string | null; engine?: BrowserEngine | null; engineInfo?: DetectorInfo | null;
-}
-
-function matchedEngineInfo(pred: Prediction | null, engine: BrowserEngine | null | undefined, fallback: DetectorInfo | null | undefined): DetectorInfo | null {
-  if (!pred?.backend) return null;
-  const bound = engine?.infoFor(pred);
-  if (bound) return bound;
-  return fallback && fallback.backend === pred.backend && (!fallback.modelId || fallback.modelId === pred.model_id) ? fallback : null;
-}
-
-function browserBadgeFor(pred: Prediction | null, info: DetectorInfo | null, model: Model | null): string | null {
-  if (!pred?.backend) return null;
-  if (info) return detectorInfoBadge(info);
-  if (!model) return null;
-  return [model.arch, ...(model.arch.startsWith('folo2-') ? ['FOLO v2'] : []), ...(model.head ? [model.head] : [])].join(' · ');
-}
-
-export default function TimingBar(props: TimingBarProps) {
+}) {
   const displayEngineBadge = computed(() => (!props.engineBadge ? null : props.precision === 'int8' ? props.engineBadge.replace(/\s*·\s*INT8$/, '') : props.engineBadge));
   const parts = computed(() => [
     { key: 'pre', label: 'Preprocess', what: 'decode, resize', v: props.timing.preprocess_ms, color: 'var(--text-tertiary)' },
@@ -78,7 +61,10 @@ export default function TimingBar(props: TimingBarProps) {
   );
 }
 
-export function PlaygroundTiming(props: PlaygroundTimingProps) {
+export function PlaygroundTiming(props: {
+  compare: boolean; narrow: boolean; modelA: Model | null; modelB: Model | null; predA: Prediction | null; predB: Prediction | null;
+  predictingA: boolean; predictingB: boolean; resultMsA: number | null; adapter?: string | null; engine?: BrowserEngine | null; engineInfo?: DetectorInfo | null;
+}) {
   const infoA = () => matchedEngineInfo(props.predA, props.engine, props.engineInfo);
   const infoB = () => matchedEngineInfo(props.predB, props.engine, props.engineInfo);
   const bar = (pred: () => Prediction, model: () => Model | null, info: () => DetectorInfo | null) => (
@@ -108,8 +94,9 @@ export function PlaygroundTiming(props: PlaygroundTimingProps) {
 }
 
 css`
-  .timing { display: grid; gap: var(--space-3); }
-  .cold { margin-top: calc(-1 * var(--space-2)); color: var(--text-tertiary); font-size: var(--type-sm-size); }
+  .timing, .t-sk { display: grid; gap: var(--space-3); }
+  .cold, .refilter, .hint { color: var(--text-tertiary); font-size: var(--type-sm-size); }
+  .cold { margin-top: calc(-1 * var(--space-2)); }
   .head { display: flex; align-items: baseline; justify-content: space-between; }
   .total { font-size: var(--type-2xl-size); line-height: var(--type-2xl-line); letter-spacing: var(--type-2xl-tracking); font-weight: var(--weight-semibold); }
   .unit { margin-left: 4px; font-size: var(--type-sm-size); font-weight: var(--weight-regular); color: var(--text-tertiary); letter-spacing: 0; }
@@ -127,9 +114,7 @@ css`
   .engine-val { display: inline-flex; align-items: center; gap: var(--space-2); min-width: 0; }
   .prec-pill { padding: 0 var(--space-2); border-radius: var(--radius-sm); background: var(--accent-muted); color: var(--accent-text); font-size: var(--type-sm-size); font-weight: var(--weight-medium); white-space: nowrap; }
   .prec-fallback { margin-top: calc(-1 * var(--space-2)); font-size: var(--type-sm-size); line-height: var(--type-sm-line); color: var(--warning-text); }
-  .refilter { margin-top: var(--space-3); font-size: var(--type-sm-size); color: var(--text-tertiary); }
-  .hint { color: var(--text-tertiary); font-size: var(--type-sm-size); }
-  .t-sk { display: grid; gap: var(--space-3); }
+  .refilter { margin-top: var(--space-3); }
   .ab-timing { display: grid; gap: var(--space-4); }
   .ab-t-block { display: grid; gap: var(--space-2); }
   .ab-t-block + .ab-t-block { padding-top: var(--space-3); border-top: 1px solid var(--line-subtle); }

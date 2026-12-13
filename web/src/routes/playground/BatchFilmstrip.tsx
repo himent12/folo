@@ -1,7 +1,4 @@
-/**
- * Compact multi-image batch filmstrip & toolbar under Playground's stage when 2+ image files are loaded:
- * Previous/Next stepping, keyboard nav, QA filtering, live detection badges, sequential Run All, and Batch exports.
- */
+// Multi-image batch filmstrip & toolbar under Playground's stage when 2+ image files are loaded.
 import Check from '$icons/check';
 import ChevronLeft from '$icons/chevron-left';
 import ChevronRight from '$icons/chevron-right';
@@ -63,21 +60,21 @@ export default function BatchFilmstrip(props: { batch: BatchSession; hasModel: b
   });
   const selectedClassValue = computed(() => { const qa = b.qaFilter.get(); return qa.kind === 'class' ? String(qa.classId) : 'all'; });
 
-  function onClassFilterChange(val: string) {
+  const onClassFilterChange = (val: string) => {
     if (val === 'all') return b.setQaFilter({ kind: 'all' });
     const id = Number(val);
     if (Number.isInteger(id) && id >= 0) b.setQaFilter({ kind: 'class', classId: id });
-  }
+  };
 
   function exportTooltip(kind: 'JSON' | 'CSV' | 'summary CSV') {
     const isSummary = kind === 'summary CSV', ready = isSummary ? b.summaryExportableCount.get() : b.exportableCount.get();
     const can = isSummary ? b.canExportSummary.get() : b.canExport.get(), filt = isFiltered.get();
     if (ready === 0) {
-      if (filt && can) return isSummary ? 'Refresh lower-threshold candidates and export matching per-image summary as CSV' : `Refresh lower-threshold candidates and export matching detections as ${kind}`;
-      return filt ? (isSummary ? 'No matching images to summarize' : 'No matching completed images to export') : 'Run inference on at least one image first';
+      if (filt && can) return `Refresh lower-threshold candidates and export matching ${isSummary ? 'per-image summary as CSV' : `detections as ${kind}`}`;
+      return filt ? `No matching ${isSummary ? 'images to summarize' : 'completed images to export'}` : 'Run inference on at least one image first';
     }
     const scope = filt ? `matching (${ready})` : isSummary ? 'batch' : 'all completed', model = props.compare ? ' Model A' : '';
-    return isSummary ? `Export ${scope}${model} per-image summary as CSV` : `Export ${scope}${model} batch detections as ${kind}`;
+    return `Export ${scope}${model} ${isSummary ? 'per-image summary as CSV' : `batch detections as ${kind}`}`;
   }
 
   function resetFilterAndFocus() {
@@ -173,8 +170,7 @@ export default function BatchFilmstrip(props: { batch: BatchSession; hasModel: b
         <div class="strip" role="listbox" aria-label="Batch images" data-batch-filmstrip data-scrolls ref={stripEl} use:fadeScroll onkeydown={onStripKey}>
           <For each={b.visibleEntries.get()} key={(entry) => entry.item.id}>
             {(entry) => {
-              const item = () => entry().item, origIdx = () => entry().index, selected = () => b.activeIndex.get() === origIdx();
-              const info = () => b.detectionCountFor(item());
+              const item = () => entry().item, origIdx = () => entry().index, selected = () => b.activeIndex.get() === origIdx(), info = () => b.detectionCountFor(item());
               const badgeText = () => { const st = item().status; if (st === 'running') return '…'; if (st === 'error') return '!'; const c = info(); return c !== null ? `${c.count}${c.cut ? '+' : ''}` : '—'; };
               const statusDesc = () => { const st = item().status; if (st === 'running') return 'running inference'; if (st === 'error') return `failed: ${item().error ?? 'error'}`; const c = info(); return c !== null ? `${c.count}${c.cut ? '+' : ''} ${c.count === 1 && !c.cut ? 'detection' : 'detections'}` : 'not run'; };
               const tabbable = () => selected() || (visiblePos.get() < 0 && entry().index === b.visibleEntries.get()[0]?.index);
@@ -195,44 +191,27 @@ export default function BatchFilmstrip(props: { batch: BatchSession; hasModel: b
 
 css`
   .batch-bar { display: grid; gap: var(--space-2); padding: var(--space-2) var(--space-3); border-top: 1px solid var(--line-subtle); background: var(--bg-panel); }
-  .batch-row { display: flex; align-items: center; flex-wrap: wrap; gap: var(--space-2) var(--space-3); }
-  .nav, .actions { display: flex; align-items: center; flex-wrap: wrap; gap: var(--space-1); }
+  .batch-row, .qa-row { display: flex; align-items: center; flex-wrap: wrap; gap: var(--space-2) var(--space-3); }
+  .qa-row { gap: var(--space-2); }
+  .nav, .actions, .qa-pills { display: flex; align-items: center; flex-wrap: wrap; gap: var(--space-1); }
   .actions { margin-left: auto; }
-  .pos { font-size: var(--type-sm-size); line-height: var(--type-sm-line); color: var(--text-primary); font-weight: var(--weight-medium); min-width: 40px; text-align: center; white-space: nowrap; }
-  .meta { font-size: var(--type-sm-size); line-height: var(--type-sm-line); color: var(--text-secondary); white-space: nowrap; }
-  .qa-row { display: flex; align-items: center; flex-wrap: wrap; gap: var(--space-2); }
-  .qa-pills { display: flex; align-items: center; flex-wrap: wrap; gap: var(--space-1); }
-  .qa-pill {
-    display: inline-flex; align-items: center; gap: 6px; height: var(--control-sm); padding: 0 var(--space-2);
-    border-radius: var(--radius-sm); border: 1px solid var(--line-subtle); background: var(--bg-app);
-    color: var(--text-secondary); font-size: var(--type-sm-size); line-height: var(--type-sm-line); white-space: nowrap;
-    transition: border-color var(--dur-fast) var(--ease-standard), background-color var(--dur-fast) var(--ease-standard), color var(--dur-fast) var(--ease-standard);
-  }
-  @media (hover: hover) {
-    .qa-pill:hover:not(.active) { border-color: var(--line-strong); background: var(--bg-hover); color: var(--text-primary); }
-  }
+  .pos, .meta, .qa-match { font-size: var(--type-sm-size); line-height: var(--type-sm-line); white-space: nowrap; }
+  .pos { color: var(--text-primary); font-weight: var(--weight-medium); min-width: 40px; text-align: center; }
+  .meta { color: var(--text-secondary); }
+  .qa-pill { display: inline-flex; align-items: center; gap: 6px; height: var(--control-sm); padding: 0 var(--space-2); border-radius: var(--radius-sm); border: 1px solid var(--line-subtle); background: var(--bg-app); color: var(--text-secondary); font-size: var(--type-sm-size); line-height: var(--type-sm-line); white-space: nowrap; transition: border-color var(--dur-fast) var(--ease-standard), background-color var(--dur-fast) var(--ease-standard), color var(--dur-fast) var(--ease-standard); }
+  @media (hover: hover) { .qa-pill:hover:not(.active) { border-color: var(--line-strong); background: var(--bg-hover); color: var(--text-primary); } }
   .qa-pill.active { border-color: var(--text-tertiary); background: var(--bg-active); color: var(--text-primary); font-weight: var(--weight-medium); }
   .qa-count { color: var(--text-tertiary); font-weight: var(--weight-regular); }
   .qa-pill.active .qa-count { color: var(--text-secondary); }
   .qa-class { min-width: 128px; max-width: 200px; }
-  .qa-match { margin-left: auto; font-size: var(--type-sm-size); line-height: var(--type-sm-line); color: var(--text-tertiary); white-space: nowrap; }
-  .qa-empty {
-    display: flex; align-items: center; justify-content: space-between; gap: var(--space-2); min-height: 60px; padding: 0 var(--space-3);
-    border-radius: var(--radius-sm); border: 1px dashed var(--line-default); background: var(--bg-inset);
-    font-size: var(--type-sm-size); line-height: var(--type-sm-line); color: var(--text-secondary);
-  }
-  @media (pointer: coarse) {
-    .qa-pill { min-height: 44px; }
-  }
+  .qa-match { margin-left: auto; color: var(--text-tertiary); }
+  .qa-empty { display: flex; align-items: center; justify-content: space-between; gap: var(--space-2); min-height: 60px; padding: 0 var(--space-3); border-radius: var(--radius-sm); border: 1px dashed var(--line-default); background: var(--bg-inset); font-size: var(--type-sm-size); line-height: var(--type-sm-line); color: var(--text-secondary); }
+  @media (pointer: coarse) { .qa-pill { min-height: 44px; } }
   .strip { display: flex; align-items: center; gap: var(--space-2); overflow-x: auto; padding: 2px; scrollbar-width: thin; }
   .strip:global([data-fade='end']) { mask-image: linear-gradient(90deg, #000 calc(100% - 36px), transparent); }
   .strip:global([data-fade='start']) { mask-image: linear-gradient(90deg, transparent, #000 36px); }
   .strip:global([data-fade='both']) { mask-image: linear-gradient(90deg, transparent, #000 36px, #000 calc(100% - 36px), transparent); }
-  .thumb {
-    position: relative; flex: 0 0 84px; height: 60px; border-radius: var(--radius-sm); overflow: hidden;
-    background: var(--bg-inset); box-shadow: 0 0 0 1px var(--line-default);
-    transition: box-shadow var(--dur-fast) var(--ease-standard), transform var(--dur-fast) var(--ease-standard);
-  }
+  .thumb { position: relative; flex: 0 0 84px; height: 60px; border-radius: var(--radius-sm); overflow: hidden; background: var(--bg-inset); box-shadow: 0 0 0 1px var(--line-default); transition: box-shadow var(--dur-fast) var(--ease-standard), transform var(--dur-fast) var(--ease-standard); }
   .thumb:hover { box-shadow: 0 0 0 1px var(--text-tertiary); }
   .thumb.active { box-shadow: 0 0 0 2px var(--accent-line); }
   .thumb.err { box-shadow: 0 0 0 1px var(--danger-line); }
@@ -256,8 +235,5 @@ css`
     text-align: left;
   }
   .thumb.active .name { color: var(--text-primary); }
-  @media (max-width: 767px) {
-    .batch-bar { padding: var(--space-2) var(--space-4); }
-    .actions { margin-left: 0; }
-  }
+  @media (max-width: 767px) { .batch-bar { padding: var(--space-2) var(--space-4); } .actions { margin-left: 0; } }
 `;

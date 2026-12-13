@@ -1,7 +1,4 @@
-/**
- * Collapsible Inference Options controller & UI for Playground: Standard, SAHI tiled inference, TTA, and browser
- * precision (`auto`/`f32`/`f16`/`int8`) with honest capability & fallback reporting.
- */
+// Collapsible Inference Options controller & UI for Playground (Standard, SAHI, TTA, browser precision).
 import ChevronRight from '$icons/chevron-right';
 import { computed, createUniqueId, css, signal, type Signal } from 'fw';
 import { hub } from '$lib/api/index';
@@ -16,8 +13,8 @@ import Segmented from '$lib/ui/Segmented';
 import Switch from '$lib/ui/Switch';
 import type { RunOn } from './predict';
 
-export interface InferenceAvailability { sahi: boolean; tta: boolean; sahiReason: string | null; ttaReason: string | null; note: string | null }
-export interface UseInferenceOptionsInput {
+interface InferenceAvailability { sahi: boolean; tta: boolean; sahiReason: string | null; ttaReason: string | null; note: string | null }
+interface UseInferenceOptionsInput {
   runOn: Signal<RunOn>; compareRunOn?: () => RunOn | null; activePredictions?: () => (Prediction | null)[];
   engine: BrowserEngine; browserOff: () => string | null; serverPredictOptions: () => boolean;
 }
@@ -122,7 +119,7 @@ export function useInferenceOptions(input: UseInferenceOptionsInput) {
   };
 }
 
-export type InferenceOptionsController = ReturnType<typeof useInferenceOptions>;
+type InferenceOptionsController = ReturnType<typeof useInferenceOptions>;
 
 const TILE_SIZE_SEG = TILE_SIZE_OPTIONS.map((px) => ({ value: String(px), label: `${px}` }));
 const OVERLAP_SEG = TILE_OVERLAP_OPTIONS.map((v) => ({ value: String(v), label: `${Math.round(v * 100)}%` }));
@@ -159,10 +156,7 @@ export default function InferenceOptions(props: { ctrl: InferenceOptionsControll
       </button>
       {open.get() ? (
         <div class="inf-body">
-          <div class="inf-row">
-            <span class="inf-label">Mode</span>
-            <Segmented label="Inference mode" size="sm" describedby={availNote.get() ? noteId : undefined} bind:value={modeValue} options={modeOptions.get()} />
-          </div>
+          <div class="inf-row"><span class="inf-label">Mode</span><Segmented label="Inference mode" size="sm" describedby={availNote.get() ? noteId : undefined} bind:value={modeValue} options={modeOptions.get()} /></div>
           {props.ctrl.hasBrowserBackend.get() ? (
             <div class="inf-row" data-browser-precision-control>
               <span class="inf-label">Browser precision</span>
@@ -193,7 +187,6 @@ css`
   .inf-opt { display: grid; gap: var(--space-2); min-width: 0; }
   .inf-opt.inline { margin-top: var(--space-3); padding-top: var(--space-3); border-top: 1px solid var(--line-subtle); }
   .inf-toggle { display: flex; align-items: center; gap: var(--space-2); width: 100%; min-height: var(--control-sm); padding: 0; color: var(--text-primary); text-align: left; }
-  .inf-toggle:hover .inf-title { color: var(--text-primary); }
   .inf-toggle :global(svg.chev) { flex-shrink: 0; color: var(--text-tertiary); transition: transform var(--dur-fast) var(--ease-standard); }
   .inf-toggle :global(svg.chev.open) { transform: rotate(90deg); }
   .inf-title { font-size: var(--type-base-size); line-height: var(--type-base-line); font-weight: var(--weight-medium); color: var(--text-primary); }

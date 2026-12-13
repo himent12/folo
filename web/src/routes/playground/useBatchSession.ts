@@ -17,15 +17,12 @@ import {
   sourceImageKey, type Det, type RunOn, type Source,
 } from './predict';
 
-export type BatchItemStatus = 'idle' | 'running' | 'done' | 'error';
+type BatchItemStatus = 'idle' | 'running' | 'done' | 'error';
 export interface BatchItem { id: string; file: Blob; name: string; url: string; width: number; height: number; pred: Prediction | null; predKey: string | null; status: BatchItemStatus; error: string | null }
 export interface BatchFilter { conf: number; iou: number; maxDet: number; o2o: boolean; perClassConf?: PerClassConfMap }
-export interface BatchSummary { total: number; done: number; running: number; failed: number; pending: number; totalDetections: number; truncated: number }
 export type BatchQaFilter = { kind: 'all' } | { kind: 'with-detections' } | { kind: 'empty' } | { kind: 'class'; classId: number };
-export interface BatchQaClassCount { classId: number; name: string; imageCount: number; boxCount: number }
-export interface BatchQaCounts { all: number; withDetections: number; empty: number; byClass: BatchQaClassCount[] }
-export interface BatchEntry { item: BatchItem; index: number }
-export interface BatchExportInput {
+interface BatchQaClassCount { classId: number; name: string; imageCount: number; boxCount: number }
+interface BatchExportInput {
   items: readonly BatchItem[]; modelId: string | null; modelName: string | null; runOn: RunOn; inference?: InferenceMeta;
   filter: BatchFilter; hidden: ReadonlySet<number>; classes: readonly string[]; qaFilter?: BatchQaFilter; provisionalFilter?: boolean;
 }
@@ -39,12 +36,11 @@ const plural = (n: number, one: string, many = `${one}s`) => `${n} ${n === 1 ? o
 const errorText = (e: unknown) => (e instanceof Error && e.message ? e.message : 'Prediction failed');
 let nextBatchId = 0;
 
-export function batchPredKey(modelId: string, runOn: RunOn, inferenceKey = 'standard', precision?: BrowserPrecision): string {
+export const batchPredKey = (modelId: string, runOn: RunOn, inferenceKey = 'standard', precision?: BrowserPrecision): string => {
   const base = inferenceKey === 'standard' ? `${modelId}|${runOn}` : `${modelId}|${runOn}|${inferenceKey}`;
   return runOn !== 'server' && precision && precision !== 'auto' ? `${base}|prec:${precision}` : base;
-}
-
-export const batchItemSource = (item: BatchItem): Extract<Source, { kind: 'file' }> => ({
+};
+const batchItemSource = (item: BatchItem): Extract<Source, { kind: 'file' }> => ({
   kind: 'file', file: item.file, name: item.name, url: item.url, width: item.width, height: item.height, sharedUrl: true,
 });
 
@@ -54,7 +50,7 @@ export function filterBatchBoxes(pred: Prediction | null, filter: BatchFilter, h
   return hidden.size ? kept.filter((b) => !hidden.has(b.class)) : kept;
 }
 
-export function summarizeBatch(items: readonly BatchItem[], filter: BatchFilter, hidden: ReadonlySet<number>): BatchSummary {
+export function summarizeBatch(items: readonly BatchItem[], filter: BatchFilter, hidden: ReadonlySet<number>) {
   let done = 0, running = 0, failed = 0, totalDetections = 0, truncated = 0;
   for (const item of items) {
     if (item.status === 'done' && item.pred) {
@@ -73,13 +69,10 @@ export function matchesBatchQaFilter(item: BatchItem, qa: BatchQaFilter, filter:
   return qa.kind === 'with-detections' ? boxes.length > 0 : qa.kind === 'empty' ? boxes.length === 0 : boxes.some((b) => b.class === qa.classId);
 }
 
-export function filterBatchItems(items: readonly BatchItem[], qa: BatchQaFilter, filter: BatchFilter, hidden: ReadonlySet<number>): BatchEntry[] {
-  const out: BatchEntry[] = [];
-  items.forEach((item, index) => { if (matchesBatchQaFilter(item, qa, filter, hidden)) out.push({ item, index }); });
-  return out;
-}
+export const filterBatchItems = (items: readonly BatchItem[], qa: BatchQaFilter, filter: BatchFilter, hidden: ReadonlySet<number>) =>
+  items.reduce<{ item: BatchItem; index: number }[]>((out, item, index) => (matchesBatchQaFilter(item, qa, filter, hidden) && out.push({ item, index }), out), []);
 
-export function batchQaCounts(items: readonly BatchItem[], filter: BatchFilter, hidden: ReadonlySet<number>, classes: readonly string[]): BatchQaCounts {
+export function batchQaCounts(items: readonly BatchItem[], filter: BatchFilter, hidden: ReadonlySet<number>, classes: readonly string[]) {
   let withDetections = 0, empty = 0;
   const classMap = new Map<number, BatchQaClassCount>();
   for (const item of items) {
@@ -98,11 +91,11 @@ export function batchQaCounts(items: readonly BatchItem[], filter: BatchFilter, 
   return { all: items.length, withDetections, empty, byClass: [...classMap.values()].sort((a, b) => b.imageCount - a.imageCount || b.boxCount - a.boxCount || a.classId - b.classId) };
 }
 
-function batchFilenameBase(input: BatchExportInput, suffix = ''): string {
+const batchFilenameBase = (input: BatchExportInput, suffix = '') => {
   const qa = input.qaFilter;
   const slug = !qa || qa.kind === 'all' ? '' : qa.kind === 'with-detections' ? '-detected' : qa.kind === 'empty' ? '-empty' : `-${input.classes[qa.classId] ?? `class-${qa.classId}`}`;
   return `playground-batch-${input.modelName || 'detections'}${slug}${suffix}-${input.items.length}img`;
-}
+};
 
 export function buildBatchJson(input: BatchExportInput) {
   const summary = summarizeBatch(input.items, input.filter, input.hidden);
@@ -151,19 +144,20 @@ export function buildBatchSummaryCsvRows(input: Pick<BatchExportInput, 'items' |
 }
 
 const finishExport = (ok: boolean, title: string, detail: string) => (ok && toast.success(title, detail, undefined, { key: EXPORT_KEY }), ok);
+const detExportDetail = (n: number, done: number, trunc: number) => `${plural(n, 'detection')} across ${plural(done, 'image')}${trunc ? ` (${trunc} capped at the candidate limit)` : ''}.`;
 
 export function exportBatchJson(input: BatchExportInput): boolean {
   const s = summarizeBatch(input.items, input.filter, input.hidden);
   if (!s.done) return false;
-  const payload = buildBatchJson(input), trunc = payload.summary.truncated_images ?? 0;
-  return finishExport(exportTableJson(batchFilenameBase(input), payload, EXPORT_KEY), 'Batch JSON exported', `${plural(s.totalDetections, 'detection')} across ${plural(s.done, 'image')}${trunc ? ` (${trunc} capped at the candidate limit)` : ''}.`);
+  const payload = buildBatchJson(input);
+  return finishExport(exportTableJson(batchFilenameBase(input), payload, EXPORT_KEY), 'Batch JSON exported', detExportDetail(s.totalDetections, s.done, payload.summary.truncated_images ?? 0));
 }
 
 export function exportBatchCsv(input: BatchExportInput): boolean {
   const s = summarizeBatch(input.items, input.filter, input.hidden);
   if (!s.done) return false;
   const rows = buildBatchCsvRows(input);
-  return finishExport(exportTableCsv(batchFilenameBase(input), BATCH_CSV_HEADERS, rows, EXPORT_KEY), 'Batch CSV exported', `${plural(rows.length, 'detection')} across ${plural(s.done, 'image')}${s.truncated ? ` (${s.truncated} capped at the candidate limit)` : ''}.`);
+  return finishExport(exportTableCsv(batchFilenameBase(input), BATCH_CSV_HEADERS, rows, EXPORT_KEY), 'Batch CSV exported', detExportDetail(rows.length, s.done, s.truncated));
 }
 
 export function exportBatchSummaryCsv(input: BatchExportInput): boolean {
@@ -280,7 +274,7 @@ export function useBatchSession(o: UseBatchSessionInput) {
     const vis = visibleEntries.peek();
     if (!vis.length) return;
     const pos = vis.findIndex((e) => e.index === activeIndex.peek());
-    if (pos < 0) return selectIndex(delta > 0 ? vis[0]!.index : vis[vis.length - 1]!.index);
+    if (pos < 0) return selectIndex(delta > 0 ? vis[0]!.index : vis.at(-1)!.index);
     const nextPos = Math.max(0, Math.min(vis.length - 1, pos + delta));
     if (nextPos !== pos) selectIndex(vis[nextPos]!.index);
   }
@@ -297,7 +291,7 @@ export function useBatchSession(o: UseBatchSessionInput) {
     }
     if (destroyed || !isCurrent()) return revokeAll(decoded);
     if (!decoded.length) return void toast.error(new Error(failed[0] ?? 'None of the selected files could be opened as images.'), 'Unsupported image', { key: 'image' });
-    if (failed.length) toast.info(`Skipped ${failed.length} unsupported ${failed.length === 1 ? 'file' : 'files'}`, failed[0]!);
+    if (failed.length) toast.info(`Skipped ${plural(failed.length, 'unsupported file')}`, failed[0]!);
     if (decoded.length === 1) { const { file, name, url, width, height } = decoded[0]!; clear(); return o.onSingleFile({ kind: 'file', file, name, url, width, height }); }
     stopRunAll(false); stoppedKey = null; qaFilter.set({ kind: 'all' });
     const prev = items.peek();

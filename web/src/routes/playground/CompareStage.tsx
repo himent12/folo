@@ -1,7 +1,4 @@
-/**
- * Visual A/B comparison viewport (`CompareStage`: Side-by-side & interactive Split-overlay curtain sharing one
- * synchronized image-space `ZoomState`) and `CompareSummaryPanel` (deltas, class-diff filters, and A/B export).
- */
+// Visual A/B comparison viewport (`CompareStage`) and `CompareSummaryPanel`.
 import ArrowLeftRight from '$icons/arrow-left-right';
 import Download from '$icons/download';
 import FileJson from '$icons/file-json';
@@ -22,13 +19,12 @@ import { Swatch } from './Rail';
 import { formatLatencyComparison, formatSignedDelta, type CompareClassPresence, type CompareSummary, type CompareViewMode } from './useCompare';
 import ZoomStage, { panWithKeys, splitGeometry, visibleLabelSlice, ZoomHud, type ZoomState } from './ZoomStage';
 
-export interface ComparePaneData {
+interface ComparePaneData {
   model: Model | null; pred: Prediction | null; kept: Det[]; visibleCount: number; classes: string[];
   only: Set<number> | null; activeIdx: number | null; selectedIdx: number | null; predicting: boolean;
   error: unknown; onHover: (b: Det | null) => void; onSelect: (i: number) => void;
 }
-
-export interface CompareStageProps {
+interface CompareStageProps {
   source: Source; src: string | null; dims: { width: number; height: number }; sourceName: string;
   onImageLoad?: (ok: boolean) => void; view: CompareViewMode; splitPct?: number; zoom: ZoomState;
   zoomResetKey?: string; keepPrevious?: boolean; labels: boolean; scores: boolean;
@@ -62,10 +58,7 @@ export default function CompareStage(props: CompareStageProps) {
     if (e.button !== 0 || dragPointer !== null) return;
     e.preventDefault(); e.stopPropagation();
     dragPointer = e.pointerId; dragTarget = e.currentTarget as HTMLElement | null; draggingSplit.set(true);
-    // The grip stays inset at each extreme. Anchor the drag where it was
-    // grabbed, then map each remaining distance to the corresponding edge.
-    const start = splitPct.peek(), x = e.clientX, bounds = splitRoot.peek()?.getBoundingClientRect();
-    const { left, right } = split.peek();
+    const start = splitPct.peek(), x = e.clientX, bounds = splitRoot.peek()?.getBoundingClientRect(), { left, right } = split.peek();
     dragTarget?.focus({ preventScroll: true });
     try { dragTarget?.setPointerCapture?.(e.pointerId); } catch {}
     const onMove = (ev: PointerEvent) => {
@@ -82,8 +75,7 @@ export default function CompareStage(props: CompareStageProps) {
   function onDividerKey(e: KeyboardEvent) {
     const step = e.shiftKey ? 10 : 2;
     const next = e.key === 'ArrowLeft' || e.key === 'ArrowDown' ? splitPct.peek() - step : e.key === 'ArrowRight' || e.key === 'ArrowUp' ? splitPct.peek() + step : e.key === 'PageDown' ? splitPct.peek() - 10 : e.key === 'PageUp' ? splitPct.peek() + 10 : e.key === 'Home' ? 0 : e.key === 'End' ? 100 : null;
-    if (next === null) return;
-    e.preventDefault(); splitPct.set(clampPct(next));
+    if (next !== null) { e.preventDefault(); splitPct.set(clampPct(next)); }
   }
 
   const resetKey = () => props.zoomResetKey ?? sourceImageKey(props.source);
@@ -294,21 +286,11 @@ css`
   .compare-grid, .split-root { position: relative; display: grid; width: 100%; height: 100%; background: var(--bg-inset); }
   .compare-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); grid-template-rows: minmax(0, 1fr) auto; gap: 1px; background: var(--line-default); }
   .compare-pane { position: relative; display: grid; grid-template-rows: auto minmax(0, 1fr); min-width: 0; min-height: 0; background: var(--bg-inset); overflow: hidden; }
-  .pane-badge {
-    display: flex; align-items: center; gap: 6px; min-width: 0; min-height: 32px;
-    padding: var(--space-1) var(--space-2); background: var(--bg-panel); border-bottom: 1px solid var(--line-subtle);
-    font-size: var(--type-sm-size); line-height: var(--type-sm-line); color: var(--text-primary);
-  }
-  .compare-tools {
-    grid-column: 1 / -1; display: flex; align-items: center; justify-content: space-between; gap: var(--space-2);
-    padding: var(--space-1) var(--space-2); background: var(--bg-panel); border-top: 1px solid var(--line-subtle);
-  }
-  .zoom-label { color: var(--text-secondary); font-size: var(--type-sm-size); }
+  .pane-badge { display: flex; align-items: center; gap: 6px; min-width: 0; min-height: 32px; padding: var(--space-1) var(--space-2); background: var(--bg-panel); border-bottom: 1px solid var(--line-subtle); font-size: var(--type-sm-size); line-height: var(--type-sm-line); color: var(--text-primary); }
+  .compare-tools { grid-column: 1 / -1; display: flex; align-items: center; justify-content: space-between; gap: var(--space-2); padding: var(--space-1) var(--space-2); background: var(--bg-panel); border-top: 1px solid var(--line-subtle); }
+  .zoom-label, .k-sub { color: var(--text-secondary); font-size: var(--type-sm-size); }
   .compare-tools :global(.zoom-hud) { position: static; box-shadow: none; }
-  .side-dot {
-    display: inline-grid; place-items: center; width: 18px; height: 18px; border-radius: var(--radius-xs);
-    background: var(--accent-solid); color: var(--accent-on); font-weight: var(--weight-semibold); flex-shrink: 0;
-  }
+  .side-dot { display: inline-grid; place-items: center; width: 18px; height: 18px; border-radius: var(--radius-xs); background: var(--accent-solid); color: var(--accent-on); font-weight: var(--weight-semibold); flex-shrink: 0; }
   .side-dot.b { background: var(--info-muted); color: var(--info-text); }
   .pane-model { min-width: 0; font-weight: var(--weight-medium); }
   .pane-stat { margin-left: auto; color: var(--text-secondary); white-space: nowrap; flex-shrink: 0; }
@@ -339,38 +321,26 @@ css`
   .kpis { display: grid; gap: var(--space-2); }
   .kpi { display: grid; gap: 2px; padding: var(--space-2) var(--space-3); border-radius: var(--radius-md); background: var(--bg-inset); border: 1px solid var(--line-subtle); }
   .k-vals { display: flex; align-items: baseline; flex-wrap: wrap; gap: var(--space-2); font-size: var(--type-sm-size); color: var(--text-secondary); }
-  .k-vals b { color: var(--text-primary); font-weight: var(--weight-semibold); }
-  .k-sub { color: var(--text-secondary); font-size: var(--type-sm-size); }
+  .k-vals b, .diff-pill b { color: var(--text-primary); font-weight: var(--weight-semibold); }
   .vs { color: var(--text-tertiary); }
   .tag-a, .tag-b { display: inline-block; font-weight: var(--weight-semibold); margin-right: 2px; }
-  .tag-a { color: var(--accent-text); }
-  .tag-b { color: var(--info-text); }
+  .tag-a, .diff-pill.only-a b, .only-tag.only-a { color: var(--accent-text); }
+  .tag-b, .diff-pill.only-b b, .only-tag.only-b { color: var(--info-text); }
   .delta { margin-left: auto; padding: 0 6px; border-radius: var(--radius-xs); font-weight: var(--weight-medium); background: var(--bg-raised); color: var(--text-secondary); }
   .d-cell { color: var(--text-primary); }
   .delta.zero, .d-cell.zero { color: var(--text-tertiary); }
   .cls-wrap { margin: 0 calc(-1 * var(--space-2)); max-height: 200px; overflow-y: auto; }
   .cls-table .cls { display: flex; align-items: center; gap: var(--space-2); max-width: 140px; }
   .diff-strip { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: var(--space-1); }
-  .diff-pill {
-    display: inline-flex; align-items: center; justify-content: space-between; gap: var(--space-1); min-height: 28px;
-    padding: 0 var(--space-2); border-radius: var(--radius-sm); border: 1px solid var(--line-subtle); background: var(--bg-inset);
-    color: var(--text-secondary); font-size: var(--type-sm-size); cursor: pointer;
-    transition: border-color var(--dur-fast) var(--ease-standard), background-color var(--dur-fast) var(--ease-standard);
-  }
+  .diff-pill { display: inline-flex; align-items: center; justify-content: space-between; gap: var(--space-1); min-height: 28px; padding: 0 var(--space-2); border-radius: var(--radius-sm); border: 1px solid var(--line-subtle); background: var(--bg-inset); color: var(--text-secondary); font-size: var(--type-sm-size); cursor: pointer; transition: border-color var(--dur-fast) var(--ease-standard), background-color var(--dur-fast) var(--ease-standard); }
   .diff-pill:hover:not(:disabled) { border-color: var(--line-strong); color: var(--text-primary); }
   .diff-pill.on { border-color: var(--line-strong); background: var(--bg-raised); color: var(--text-primary); }
   .diff-pill:disabled { opacity: 0.5; cursor: default; }
-  .diff-pill b { font-weight: var(--weight-semibold); color: var(--text-primary); }
-  .diff-pill.only-a b, .only-tag.only-a { color: var(--accent-text); }
-  .diff-pill.only-b b, .only-tag.only-b { color: var(--info-text); }
   .only-tag { flex-shrink: 0; padding: 0 4px; border-radius: var(--radius-xs); font-size: var(--type-sm-size); font-weight: var(--weight-semibold); background: var(--bg-raised); }
   .exp-row { display: flex; flex-wrap: wrap; gap: var(--space-2); }
   .inspect-row { display: flex; align-items: center; justify-content: space-between; gap: var(--space-2); padding-top: var(--space-2); border-top: 1px solid var(--line-subtle); }
-  @media (pointer: coarse) {
-    .diff-pill, .b-veil-actions :global(.btn), .exp-row :global(.btn) { min-height: 44px; }
-  }
+  @media (pointer: coarse) { .diff-pill, .b-veil-actions :global(.btn), .exp-row :global(.btn) { min-height: 44px; } }
   @media (max-width: 767px) {
-    /* Keep the drag affordance clear of the centre of the sample and its labels. */
     .split-handle { top: max(0px, 50% - 28px); }
     .compare-grid { grid-template-columns: minmax(0, 1fr); grid-template-rows: repeat(2, minmax(0, 1fr)) auto; }
     .split-captions .pane-badge { display: grid; grid-template-columns: auto minmax(0, 1fr); row-gap: 0; }

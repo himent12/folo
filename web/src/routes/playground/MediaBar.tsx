@@ -1,6 +1,4 @@
-/**
- * Inline video/webcam transport & ByteTrack status bar (`MediaBar`) and real-time canvas renderer (`LiveMediaCanvas`).
- */
+// Inline video/webcam transport & ByteTrack status bar (`MediaBar`) and real-time canvas renderer (`LiveMediaCanvas`).
 import ChevronLeft from '$icons/chevron-left';
 import ChevronRight from '$icons/chevron-right';
 import CircleStop from '$icons/circle-stop';
@@ -101,8 +99,7 @@ function TrackControl(props: { tracking: TrackingController; uid: string }) {
 
 function TrackSummaryBar(props: { tracking: TrackingController }) {
   const tr = props.tracking, s = () => tr.summary.get(), topClasses = () => s().by_class.slice(0, 4);
-  const extraClasses = () => Math.max(0, s().by_class.length - 4);
-  const hasObs = () => s().observations_recorded > 0;
+  const extraClasses = () => Math.max(0, s().by_class.length - 4), hasObs = () => s().observations_recorded > 0;
   const canClear = () => hasObs() || s().active_tracks > 0 || s().frames_recorded > 0;
 
   return (
@@ -188,6 +185,8 @@ export default function MediaBar(props: { media: MediaSession; predicting: boole
     });
   }
 
+  const trackSummary = () => (props.tracking?.enabled.get() ? <TrackSummaryBar tracking={props.tracking} /> : null);
+
   return (
     <>
       {m.mode.get() === 'video' ? (
@@ -209,7 +208,7 @@ export default function MediaBar(props: { media: MediaSession; predicting: boole
               <Button size="sm" variant="ghost" icon={Scan} data-video-action="detect" disabled={!m.videoReady.get() || m.seeking.get() || props.predicting} onblur={(e) => { if (pendingFocus?.action === 'detect' && !(e.currentTarget as HTMLButtonElement).disabled) cancelPendingFocus(); }} onclick={onDetectClick}>Detect frame</Button>
             </div>
           </div>
-          {props.tracking && props.tracking.enabled.get() ? <TrackSummaryBar tracking={props.tracking} /> : null}
+          {trackSummary()}
           {m.duration.get() > 0 ? (
             <div class="scrubber">
               <Slider inline label="Timeline" value={m.currentTime.get()} min={0} max={m.duration.get()} step={Math.max(0.001, Math.round(m.frameStep.get() * 10000) / 10000)} format={formatMediaTime} oninput={(v) => m.seekTo(v, false)} />
@@ -230,7 +229,7 @@ export default function MediaBar(props: { media: MediaSession; predicting: boole
               <Button size="sm" variant="destructive" icon={CircleStop} onclick={() => m.stopWebcam()}>Stop camera</Button>
             </div>
           </div>
-          {props.tracking && props.tracking.enabled.get() ? <TrackSummaryBar tracking={props.tracking} /> : null}
+          {trackSummary()}
         </div>
       ) : null}
     </>
@@ -240,32 +239,25 @@ export default function MediaBar(props: { media: MediaSession; predicting: boole
 css`
   .live-wrap { position: relative; width: 100%; height: 100%; display: grid; place-items: center; background: var(--bg-inset); overflow: hidden; }
   .live-canvas { width: 100%; height: 100%; object-fit: contain; display: block; }
-  .live-hud {
-    position: absolute; top: var(--space-3); left: var(--space-3); z-index: 2;
-    display: inline-flex; align-items: center; gap: var(--space-2); padding: 4px var(--space-2);
-    border-radius: var(--radius-sm); background: color-mix(in srgb, var(--bg-overlay) 88%, transparent);
-    border: 1px solid var(--line-default); box-shadow: var(--shadow-sm);
-    font-size: var(--type-sm-size); line-height: var(--type-sm-line); color: var(--text-primary); pointer-events: none;
-  }
-  .live-hud .dot { width: 8px; height: 8px; border-radius: var(--radius-full); background: var(--danger-solid); }
-  .live-hud .dot.paused { background: var(--warning-solid); }
+  .live-hud { position: absolute; top: var(--space-3); left: var(--space-3); z-index: 2; display: inline-flex; align-items: center; gap: var(--space-2); padding: 4px var(--space-2); border-radius: var(--radius-sm); background: color-mix(in srgb, var(--bg-overlay) 88%, transparent); border: 1px solid var(--line-default); box-shadow: var(--shadow-sm); font-size: var(--type-sm-size); line-height: var(--type-sm-line); color: var(--text-primary); pointer-events: none; }
+  .live-hud .dot, .cam-state .dot { width: 8px; height: 8px; border-radius: var(--radius-full); }
+  .live-hud .dot, .cam-state .dot.on { background: var(--danger-solid); }
+  .cam-state .dot { background: var(--text-tertiary); }
+  .live-hud .dot.paused, .cam-state .dot.paused { background: var(--warning-solid); }
   .badge-label { font-weight: var(--weight-semibold); letter-spacing: 0.04em; }
-  .metric { color: var(--text-secondary); }
+  .metric, .err-msg { color: var(--text-secondary); }
   .live-status, .live-error { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: var(--space-2); max-width: 420px; padding: var(--space-6); text-align: center; color: var(--text-secondary); font-size: var(--type-sm-size); line-height: var(--type-sm-line); }
   .live-error { color: var(--text-primary); }
   .live-error :global(svg) { color: var(--danger-text); }
   .err-title { font-size: var(--type-base-size); font-weight: var(--weight-medium); }
-  .err-msg { color: var(--text-secondary); }
   .err-actions { display: flex; flex-wrap: wrap; justify-content: center; gap: var(--space-2); margin-top: var(--space-2); }
   .media-bar { display: grid; gap: var(--space-2); padding: var(--space-2) var(--space-3); border-top: 1px solid var(--line-subtle); background: var(--bg-panel); }
   .media-row { display: flex; align-items: center; flex-wrap: wrap; gap: var(--space-2) var(--space-3); }
-  .transport, .media-right { display: flex; align-items: center; flex-wrap: wrap; gap: var(--space-1); }
-  .media-right { margin-left: auto; gap: var(--space-2); }
+  .transport, .media-right, .track-actions { display: flex; align-items: center; flex-wrap: wrap; gap: var(--space-1); }
+  .media-right, .track-actions { margin-left: auto; }
+  .media-right { gap: var(--space-2); }
   .readout, .cam-state, .live-stat { display: inline-flex; align-items: center; gap: 6px; font-size: var(--type-sm-size); line-height: var(--type-sm-line); color: var(--text-secondary); white-space: nowrap; }
   .faint { color: var(--text-tertiary); }
-  .cam-state .dot { width: 8px; height: 8px; border-radius: var(--radius-full); background: var(--text-tertiary); }
-  .cam-state .dot.on { background: var(--danger-solid); }
-  .cam-state .dot.paused { background: var(--warning-solid); }
   .auto-wrap { display: inline-flex; align-items: center; gap: 6px; font-size: var(--type-sm-size); color: var(--text-secondary); cursor: pointer; user-select: none; }
   .track-wrap.disabled { cursor: not-allowed; }
   .track-strip { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: var(--space-2) var(--space-3); padding-top: var(--space-2); border-top: 1px solid var(--line-subtle); }
@@ -274,11 +266,7 @@ css`
   .track-classes { display: inline-flex; align-items: center; flex-wrap: wrap; gap: 4px; min-width: 0; }
   .track-pill { display: inline-flex; align-items: center; gap: 4px; max-width: 140px; padding: 0 6px; border-radius: var(--radius-xs); border: 1px solid var(--line-subtle); background: var(--bg-app); color: var(--text-secondary); font-size: var(--type-sm-size); line-height: var(--type-sm-line); white-space: nowrap; }
   .track-pill b { color: var(--text-primary); font-weight: var(--weight-medium); }
-  .track-actions { display: flex; align-items: center; flex-wrap: wrap; gap: var(--space-1); margin-left: auto; }
   .scrubber :global(.slider.inline) { grid-template-columns: 64px minmax(0, 1fr) 48px; }
   .scrubber :global(output.val) { font-family: var(--font-sans); font-variant-numeric: tabular-nums; }
-  @media (max-width: 767px) {
-    .media-bar { padding: var(--space-2) var(--space-4); }
-    .media-right, .track-actions { margin-left: 0; }
-  }
+  @media (max-width: 767px) { .media-bar { padding: var(--space-2) var(--space-4); } .media-right, .track-actions { margin-left: 0; } }
 `;

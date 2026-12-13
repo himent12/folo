@@ -1,6 +1,4 @@
-/**
- * Playground image panel (`ImagePanel`), empty-state drop zone (`DropZone`), and dataset image picker (`DatasetPicker`).
- */
+// Playground image panel (`ImagePanel`), empty-state drop zone (`DropZone`), and dataset image picker (`DatasetPicker`).
 import ChevronDown from '$icons/chevron-down';
 import ChevronLeft from '$icons/chevron-left';
 import ChevronRight from '$icons/chevron-right';
@@ -62,22 +60,14 @@ function DropZone(props: {
         <Viewfinder
           dragging={p.dragging}
           title={touch() ? 'Choose an image to detect objects' : p.dragging ? 'Release to detect' : 'Drop an image to detect objects'}
-          description={() => (
-            <>
-              {touch() ? `${FORMATS} (other images are converted), from your photos, camera or files.` : (
-                <>{FORMATS} (other images are converted). You can also paste from the clipboard with <span class="nowrap"><Kbd keys="Mod+V" />.</span></>
-              )}
-            </>
-          )}
+          description={() => <>{touch() ? <>{FORMATS} (other images are converted), from your photos, camera or files.</> : <>{FORMATS} (other images are converted). You can also paste from the clipboard with <span class="nowrap"><Kbd keys="Mod+V" />.</span></>}</>}
           actions={() => (
-            <>
-              <div class="sources">
-                <Button size="lg" variant="primary" icon={Upload} onclick={p.onbrowse}>{touch() ? 'Choose an image' : 'Browse files'}</Button>
-                <Button size="lg" icon={Images} onclick={p.onpick}>Pick from a dataset</Button>
-                {p.onvideo ? <Button size="lg" icon={Play} onclick={p.onvideo}>Open video</Button> : null}
-                {p.oncamera ? <Button size="lg" icon={Scan} onclick={p.oncamera}>Live camera</Button> : null}
-              </div>
-            </>
+            <div class="sources">
+              <Button size="lg" variant="primary" icon={Upload} onclick={p.onbrowse}>{touch() ? 'Choose an image' : 'Browse files'}</Button>
+              <Button size="lg" icon={Images} onclick={p.onpick}>Pick from a dataset</Button>
+              {p.onvideo ? <Button size="lg" icon={Play} onclick={p.onvideo}>Open video</Button> : null}
+              {p.oncamera ? <Button size="lg" icon={Scan} onclick={p.oncamera}>Live camera</Button> : null}
+            </div>
           )}
         />
       </div>
@@ -118,7 +108,7 @@ export function DatasetPicker(props: { open?: boolean; onpick: (d: Dataset, img:
   const images = new Resource((s) => { const id = dsId.get(), sp = split.get(), off = offset.get(); return id && open.get() ? hub.api.datasetImages(id, { split: sp, offset: off, limit: PAGE }, s) : Promise.resolve(null); });
   const splits = computed(() => { const d = ds.get(); return SPLITS.filter((s) => !d || d.splits[s] > 0).map((s) => ({ value: s, label: s, meta: d ? num(d.splits[s]) : undefined })); });
 
-  function pick(img: Img) { const d = ds.peek(); if (!d) return; p.onpick(d, img, offset.peek() + Math.max(0, images.data?.images.indexOf(img) ?? 0)); open.set(false); }
+  const pick = (img: Img) => { const d = ds.peek(); if (!d) return; p.onpick(d, img, offset.peek() + Math.max(0, images.data?.images.indexOf(img) ?? 0)); open.set(false); };
 
   return (
     <Dialog
@@ -159,7 +149,7 @@ export function DatasetPicker(props: { open?: boolean; onpick: (d: Dataset, img:
   );
 }
 
-export interface ImagePanelProps {
+interface ImagePanelProps {
   notice: 'file' | 'error' | null; noticeEl?: HTMLElement | undefined; badFile: { name: string; why: string | null } | null;
   model: Model | null; chooseWeights: () => void; browse: () => void; runOn?: 'server' | Backend; error: unknown; retryTick?: number;
   oom: boolean; browserOff: string | null; smaller: Model | null; localBackend: Backend; chooseModel: (id: string) => void;
@@ -183,24 +173,17 @@ export interface ImagePanelProps {
 
 export default function ImagePanel(props: ImagePanelProps) {
   const singleZoom = createZoomState();
-  effect(() => {
-    if (!props.source || !props.dims || props.imageError || props.compareStage) {
-      resetZoomState(singleZoom, false);
-      singleZoom.clipping.set(false);
-    }
-  });
+  effect(() => { if (!props.source || !props.dims || props.imageError || props.compareStage) { resetZoomState(singleZoom, false); singleZoom.clipping.set(false); } });
   const noticeEl = bindable(props, 'noticeEl') as Signal<HTMLElement | undefined>, runOn = bindable(props, 'runOn', 'server');
   const retryTick = bindable(props, 'retryTick', 0), seg = bindable(props, 'seg', 'file'), pickerOpen = bindable(props, 'pickerOpen', false);
   const hover = bindable(props, 'hover', null), conf = bindable(props, 'conf', DEFAULTS.conf), iou = bindable(props, 'iou', DEFAULTS.iou);
   const moreBtn = bindable(props, 'moreBtn') as Signal<HTMLElement | undefined>, moreOpen = bindable(props, 'moreOpen', false);
   const sheetEl = bindable(props, 'sheetEl') as Signal<HTMLElement | undefined>;
 
-  const sel = () => props.compareStage ? props.compareFacts?.selected : props.selectedIdx !== null ? props.kept[props.selectedIdx] : undefined;
+  const sel = () => (props.compareStage ? props.compareFacts?.selected : props.selectedIdx !== null ? props.kept[props.selectedIdx] : undefined);
   const hasStageContent = () => !!props.source || !!props.mediaActive;
   let viewer: HTMLDivElement | undefined;
-  // Replacing a tall sample picker can leave the new image above the phone viewport.
-  // Follow a new still once, never a stream, a threshold update or a background prediction.
-  const still = computed(() => props.source && !props.mediaActive && props.dims ? sourceImageKey(props.source) : null);
+  const still = computed(() => (props.source && !props.mediaActive && props.dims ? sourceImageKey(props.source) : null));
   let lastImage = still.peek();
   effect(() => {
     const next = still.get();
@@ -344,8 +327,8 @@ export default function ImagePanel(props: ImagePanelProps) {
             </>
           ) : null}
         </div>
-        {props.mediaBar ? props.mediaBar() : null}
-        {props.batchBar ? props.batchBar() : null}
+        {props.mediaBar?.()}
+        {props.batchBar?.()}
 
         {props.source ? (
           <div class="qconf" class:covered={props.sheetShown && !props.tablet} class:single={props.tablet && !!props.o2o}>
@@ -418,30 +401,23 @@ css`
   .zone { display: flex; flex-direction: column; align-items: center; gap: var(--space-4); height: 100%; padding: var(--space-4) var(--space-4) var(--space-8); background: var(--bg-inset); transition: background-color var(--dur-fast) var(--ease-standard); }
   .finder { display: grid; width: 100%; flex: none; min-height: clamp(280px, calc(100dvh - 420px), 480px); --vf-pad: var(--space-6); container-type: inline-size; }
   .sources { display: flex; align-items: center; justify-content: center; gap: var(--space-2); flex-wrap: wrap; }
-  @container (max-width: 639px) {
-    .sources { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); width: min(100%, 360px); }
-    .sources :global(.btn) { padding-inline: var(--space-2); }
-  }
-  @container (max-width: 359px) {
-    .sources { grid-template-columns: 1fr; width: min(100%, 240px); }
-  }
+  @container (max-width: 639px) { .sources { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); width: min(100%, 360px); } .sources :global(.btn) { padding-inline: var(--space-2); } }
+  @container (max-width: 359px) { .sources { grid-template-columns: 1fr; width: min(100%, 240px); } }
   .zone.dragging { background: color-mix(in srgb, var(--bg-inset), var(--accent-solid) 6%); }
   .samples { display: grid; justify-items: center; gap: var(--space-3); width: 100%; max-width: 600px; }
   .samples .overline { display: flex; align-items: center; gap: var(--space-3); width: 100%; color: var(--text-secondary); font-weight: var(--weight-medium); }
   .samples .overline::before, .samples .overline::after { content: ''; flex: 1; border-top: 1px solid var(--line-default); }
-  .samples ul { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: var(--space-2); width: 100%; }
-  .samples li { aspect-ratio: 1; }
+  .samples ul, .grid { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: var(--space-2); }
+  .samples ul { width: 100%; }
+  .samples li, .grid :global(.thumb-sk) { aspect-ratio: 1; }
   .sample { position: relative; width: 100%; height: 100%; border-radius: var(--radius-md); overflow: hidden; box-shadow: 0 0 0 1px var(--line-default); transition: box-shadow var(--dur-fast) var(--ease-standard), transform var(--dur-fast) var(--ease-standard); }
   .sample:hover { box-shadow: 0 0 0 2px var(--accent-line); transform: translateY(-2px); }
-  .sample:focus-visible { outline-offset: 2px; }
+  .sample:focus-visible, .thumb:focus-visible { outline-offset: 2px; }
   .tag { position: absolute; left: 4px; bottom: 4px; max-width: calc(100% - 8px); overflow: hidden; white-space: nowrap; text-overflow: ellipsis; padding: 0 4px; border-radius: var(--radius-xs); background: var(--bg-overlay); color: var(--text-secondary); font-size: var(--type-sm-size); line-height: 16px; }
   .bar { display: flex; align-items: center; justify-content: space-between; gap: var(--space-3); margin-bottom: var(--space-3); flex-wrap: wrap; }
   .ds-select { width: 220px; }
-  .grid { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: var(--space-2); }
-  .grid :global(.thumb-sk) { aspect-ratio: 1; }
   .thumb { position: relative; aspect-ratio: 1; border-radius: var(--radius-sm); overflow: hidden; box-shadow: 0 0 0 1px var(--line-subtle); transition: box-shadow var(--dur-fast) var(--ease-standard); }
   .thumb:hover { box-shadow: 0 0 0 1px var(--text-tertiary); }
-  .thumb:focus-visible { outline-offset: 2px; }
   .bare { position: absolute; left: 4px; bottom: 4px; padding: 0 var(--space-1); border-radius: var(--radius-xs); background: var(--bg-scrim); color: var(--text-primary); font-size: var(--type-sm-size); line-height: 18px; pointer-events: none; }
   :global([data-theme='light']) .bare { background: color-mix(in srgb, var(--bg-overlay) 88%, transparent); }
   .range { margin-right: auto; align-self: center; font-size: var(--type-sm-size); color: var(--text-tertiary); }
@@ -450,10 +426,7 @@ css`
   .vb-facts.gives { flex-shrink: 1; min-width: 0; }
   .vb-facts .truncate, .vfoot .truncate { min-width: 0; }
   .vb-facts b, .vfoot b { color: var(--text-primary); font-weight: var(--weight-medium); }
-  @media (min-width: 1024px) and (max-width: 1279px) {
-    .vb-facts .cand, .vbar :global(.replace .label) { display: none; }
-    .vbar :global(.replace) { width: var(--control-sm); padding: 0; }
-  }
+  @media (min-width: 1024px) and (max-width: 1279px) { .vb-facts .cand, .vbar :global(.replace .label) { display: none; } .vbar :global(.replace) { width: var(--control-sm); padding: 0; } }
   .seg { flex-shrink: 0; display: flex; }
   .src-name { min-width: 0; color: var(--text-secondary); font-size: var(--type-sm-size); }
   .src-dims { color: var(--text-tertiary); font-size: var(--type-sm-size); flex-shrink: 0; }
@@ -465,7 +438,7 @@ css`
   .need-file.bad > :global(svg) { color: var(--danger-text); }
   .nf-body { display: grid; gap: 2px; min-width: 0; }
   .n-title { font-weight: var(--weight-medium); }
-  .n-title:focus, .notice :global(.title:focus) { outline: none; }
+  .n-title:focus, .notice :global(.title:focus), .sheet:focus { outline: none; }
   .nf-text { color: var(--text-secondary); }
   .nf-actions { display: flex; flex-wrap: wrap; gap: var(--space-2); margin-top: var(--space-2); }
   .stage { position: relative; height: var(--stage-h); background: var(--bg-inset); }
@@ -473,9 +446,7 @@ css`
   .scan { position: absolute; inset: 0; overflow: hidden; pointer-events: none; }
   .scan span { position: absolute; left: 0; right: 0; height: 2px; background: var(--accent-line); box-shadow: 0 0 12px var(--accent-line); opacity: 0.7; animation: scan 1.2s var(--ease-standard) infinite alternate; }
   @keyframes scan { from { top: 0; } to { top: calc(100% - 2px); } }
-  @media (prefers-reduced-motion: reduce) {
-    .scan span { display: none; }
-  }
+  @media (prefers-reduced-motion: reduce) { .scan span { display: none; } }
   .busy { position: absolute; top: var(--space-3); left: var(--space-3); padding: 2px 8px; border-radius: var(--radius-sm); background: var(--bg-overlay); box-shadow: var(--shadow-md); font-size: var(--type-sm-size); color: var(--text-secondary); }
   .image-failed { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: var(--space-2); padding: var(--space-4); background: var(--bg-inset); color: var(--text-tertiary); font-size: var(--type-sm-size); text-align: center; }
   .failed-veil { position: absolute; inset: 0; display: grid; place-items: center; padding: var(--space-4); background: color-mix(in srgb, var(--bg-inset) 72%, transparent); pointer-events: none; }
@@ -486,13 +457,7 @@ css`
   .qconf, .tap, .pick-line { display: none; }
   .qconf :global(.slider) { flex: 1; min-width: 0; }
   .qconf :global(output.val) { font-family: var(--font-sans); font-variant-numeric: tabular-nums; }
-  .sheet {
-    position: fixed; left: 0; right: 0; bottom: calc(var(--tabbar-h) + env(safe-area-inset-bottom)); z-index: var(--z-overlay);
-    display: flex; flex-direction: column; max-height: 45dvh; background: var(--bg-overlay); border-top: 1px solid var(--line-default);
-    border-radius: var(--radius-xl) var(--radius-xl) 0 0; box-shadow: var(--shadow-lg);
-    animation: sheet-in var(--dur-slow) var(--ease-out); transition: transform var(--dur-fast) var(--ease-standard);
-  }
-  .sheet:focus { outline: none; }
+  .sheet { position: fixed; left: 0; right: 0; bottom: calc(var(--tabbar-h) + env(safe-area-inset-bottom)); z-index: var(--z-overlay); display: flex; flex-direction: column; max-height: 45dvh; background: var(--bg-overlay); border-top: 1px solid var(--line-default); border-radius: var(--radius-xl) var(--radius-xl) 0 0; box-shadow: var(--shadow-lg); animation: sheet-in var(--dur-slow) var(--ease-out); transition: transform var(--dur-fast) var(--ease-standard); }
   @keyframes sheet-in { from { transform: translateY(100%); } }
   .sheet-head { position: relative; display: flex; align-items: center; gap: var(--space-1); min-height: 48px; padding: var(--space-2) var(--space-2) 0 var(--space-4); touch-action: none; }
   .sheet-head h2 { flex: 1; font-size: var(--type-md-size); line-height: var(--type-md-line); letter-spacing: var(--type-md-tracking); font-weight: var(--weight-medium); }
@@ -500,30 +465,18 @@ css`
   .more-btn { display: none; flex-shrink: 0; }
   .more-btn :global(svg) { transition: transform var(--dur-fast) var(--ease-standard); }
   .more-btn :global([aria-expanded='true'] svg) { transform: rotate(180deg); }
-  @media (pointer: coarse) {
-    .vfoot { height: auto; min-height: 48px; }
-    .more-btn :global(.btn) { min-height: 44px; }
-  }
-  @media (max-width: 1023px) {
-    :global(.layout.fit) .stage { height: auto; aspect-ratio: var(--ar); max-height: var(--stage-h); padding: var(--space-1); }
-    .stage.empty { height: auto; min-height: 0; }
-    .viewer { order: 1; }
-  }
+  @media (pointer: coarse) { .vfoot { height: auto; min-height: 48px; } .more-btn :global(.btn) { min-height: 44px; } }
+  @media (max-width: 1023px) { :global(.layout.fit) .stage { height: auto; aspect-ratio: var(--ar); max-height: var(--stage-h); padding: var(--space-1); } .stage.empty { height: auto; min-height: 0; } .viewer { order: 1; } }
   @media (min-width: 768px) and (max-width: 1023px) {
     .zone { padding-bottom: var(--space-4); }
     .finder { min-height: 0; --vf-pad: var(--space-6); }
     .qconf { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--space-6); align-items: center; min-height: 48px; padding: 0 var(--space-4); border-top: 1px solid var(--line-subtle); }
     .qconf.single { grid-template-columns: minmax(0, 1fr); }
     .qconf :global(.slider.inline) { grid-template-columns: auto minmax(0, 1fr) 48px; }
-    .qconf :global(output.val) { font-family: var(--font-sans); font-variant-numeric: tabular-nums; }
     .more-btn { display: inline-flex; }
     .vfoot .wide { display: none; }
     .viewer { position: relative; }
-    .pop {
-      position: absolute; top: calc(100% + 6px); right: var(--space-2); z-index: var(--z-overlay); width: 360px;
-      background: var(--bg-overlay); border: 1px solid var(--line-default); border-radius: var(--radius-lg); box-shadow: var(--shadow-lg);
-      color: var(--text-primary); font-size: var(--type-base-size); white-space: normal; animation: pop-in var(--dur-fast) var(--ease-out);
-    }
+    .pop { position: absolute; top: calc(100% + 6px); right: var(--space-2); z-index: var(--z-overlay); width: 360px; background: var(--bg-overlay); border: 1px solid var(--line-default); border-radius: var(--radius-lg); box-shadow: var(--shadow-lg); color: var(--text-primary); font-size: var(--type-base-size); white-space: normal; animation: pop-in var(--dur-fast) var(--ease-out); }
     .pop:focus { outline: none; }
     .pop-head { display: flex; align-items: center; gap: var(--space-1); min-height: 40px; padding: var(--space-1) var(--space-2) 0 var(--space-4); }
     .pop-head h2 { flex: 1; font-size: var(--type-md-size); line-height: var(--type-md-line); font-weight: var(--weight-medium); }
@@ -539,7 +492,7 @@ css`
     .viewer.loaded .vbar, .viewer.loaded .vfoot, .viewer.loaded .notice, .viewer.loaded .pick-line, .viewer.loaded .qconf { padding-left: var(--space-4); padding-right: var(--space-4); }
     .viewer.loaded .vbar { padding-right: var(--space-2); gap: var(--space-2); }
     .viewer.loaded .vfoot { height: auto; min-height: 40px; flex-wrap: wrap; row-gap: var(--space-1); padding-top: var(--space-1); padding-bottom: var(--space-1); padding-right: var(--space-2); }
-    .vfoot .grow, .vbar .src-dims, .vbar-gap, .vfoot .wide { display: none; }
+    .vfoot .grow, .vbar .src-dims, .vbar-gap, .vfoot .wide, .vfoot .faint { display: none; }
     .vfoot .more-btn { margin-left: auto; }
     .more-btn { display: inline-flex; }
     .vbar .src-name { display: block; flex: 1; }
@@ -554,19 +507,11 @@ css`
     .qconf.covered { visibility: hidden; }
     .qconf { display: flex; align-items: center; gap: var(--space-3); min-height: 48px; padding: 0 var(--space-3); border-top: 1px solid var(--line-subtle); }
     .stage, :global(.layout.fit) .stage { height: auto; aspect-ratio: var(--ar, 4 / 3); max-height: 70vh; }
-    /* The split view leaves space for the divider, model picker and phone dock. */
-    .stage.compare:not(.empty), :global(.layout.fit) .stage.compare:not(.empty) {
-      aspect-ratio: auto; max-height: none; height: clamp(360px, min(62dvh, 100dvh - 308px - env(safe-area-inset-bottom)), 608px);
-    }
-    /* In stacked view the two images share the available height. Keep
-       both images and linked controls in view when scrolled to the stage. */
-    .stage.compare:not(.empty):has(:global(.compare-grid)), :global(.layout.fit) .stage.compare:not(.empty):has(:global(.compare-grid)) {
-      height: clamp(400px, 100dvh - 144px - env(safe-area-inset-bottom), 760px);
-    }
+    .stage.compare:not(.empty), :global(.layout.fit) .stage.compare:not(.empty) { aspect-ratio: auto; max-height: none; height: clamp(360px, min(62dvh, 100dvh - 308px - env(safe-area-inset-bottom)), 608px); }
+    .stage.compare:not(.empty):has(:global(.compare-grid)), :global(.layout.fit) .stage.compare:not(.empty):has(:global(.compare-grid)) { height: clamp(400px, 100dvh - 144px - env(safe-area-inset-bottom), 760px); }
     .stage.single-view, :global(.layout.fit) .stage.single-view { aspect-ratio: auto; max-height: none; }
     .stage.single-view :global(.zoom-stage) { aspect-ratio: var(--ar); height: auto; max-height: 65dvh; }
     .stage:not(.empty) { padding: var(--space-1); }
     .stage.empty { aspect-ratio: auto; max-height: none; min-height: 0; }
-    .vfoot .faint { display: none; }
   }
 `;

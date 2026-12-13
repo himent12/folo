@@ -62,15 +62,10 @@ export class Instructions {
   async #save(): Promise<boolean> {
     const job = this.job(), text = this.#text.peek();
     if (!job || isActive(job) || text === this.#taken) return true;
-    if (text.length > INSTRUCTIONS_MAX) {
-      this.error = `At most ${num(INSTRUCTIONS_MAX)} characters (now ${num(text.length)}).`;
-      return false;
-    }
+    if (text.length > INSTRUCTIONS_MAX) { this.error = `At most ${num(INSTRUCTIONS_MAX)} characters (now ${num(text.length)}).`; return false; }
     try {
       await this.send(job.id, text);
-      this.#taken = text;
-      this.error = null;
-      this.#saved.set(this.#text.peek() === text);
+      this.#taken = text; this.error = null; this.#saved.set(this.#text.peek() === text);
       return true;
     } catch (e) {
       this.error = `Not saved: ${e instanceof Error ? e.message : String(e)}`;

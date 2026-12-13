@@ -13,10 +13,10 @@ type VideoWithFrameCallback = HTMLVideoElement & {
 };
 
 export type MediaMode = 'none' | 'video' | 'webcam';
-export interface MediaFramePayload { blob: Blob; name: string; width: number; height: number }
-export interface UseMediaSessionInput {
-  onFrame: (frame: MediaFramePayload) => void; isPredicting: () => boolean; isInferenceBlocked: () => boolean;
-  hasValidResult: () => boolean; lastLatencyMs: () => number | null; onStopped?: () => void; onTrackReset?: () => void;
+interface UseMediaSessionInput {
+  onFrame: (frame: { blob: Blob; name: string; width: number; height: number }) => void; isPredicting: () => boolean;
+  isInferenceBlocked: () => boolean; hasValidResult: () => boolean; lastLatencyMs: () => number | null;
+  onStopped?: () => void; onTrackReset?: () => void;
 }
 
 export function useMediaSession(input: UseMediaSessionInput) {
@@ -101,8 +101,7 @@ export function useMediaSession(input: UseMediaSessionInput) {
       return true;
     } catch (e) {
       scrubThrottle.endFlight();
-      if (!alive || seq !== captureSeq) return false;
-      if (!live) (m === 'video' ? videoErr : camErr).set(e instanceof Error ? e.message : 'Could not read video frame.');
+      if (alive && seq === captureSeq && !live) (m === 'video' ? videoErr : camErr).set(e instanceof Error ? e.message : 'Could not read video frame.');
       return false;
     }
   }
@@ -152,10 +151,9 @@ export function useMediaSession(input: UseMediaSessionInput) {
 
   function stopCameraTracksOnly() {
     camSeq++;
-    for (const off of streamTrackCleanups) off();
-    streamTrackCleanups = []; stopMediaStream(stream); stream = null;
     const el = videoEl.peek();
-    if (el?.srcObject) { el.pause(); el.srcObject = null; }
+    if (stream) releaseOwnedStream(stream, streamTrackCleanups, el);
+    else { for (const off of streamTrackCleanups) off(); streamTrackCleanups = []; if (el?.srcObject) { el.pause(); el.srcObject = null; } }
     camActive.set(false); camStarting.set(false); camPaused.set(false); camDims.set(null);
   }
 
@@ -163,9 +161,8 @@ export function useMediaSession(input: UseMediaSessionInput) {
     videoSeq++; cancelFrameObserver();
     containerStepKnown = initialVideoCaptured = false;
     lastFrameMediaTime = lastEmittedVideoTime = null; lastPresentedFrames = -1; rVfcDeltas = [];
-    const el = videoEl.peek();
+    const el = videoEl.peek(), old = videoUrl.peek();
     if (el && mode.peek() === 'video') { el.pause(); el.removeAttribute('src'); el.load(); }
-    const old = videoUrl.peek();
     if (old) URL.revokeObjectURL(old);
     videoUrl.set(null); videoName.set(''); duration.set(0); currentTime.set(0); frameStep.set(DEFAULT_FRAME_STEP_SEC);
     playing.set(false); videoReady.set(false); seeking.set(false); awaitingCapture.set(false); videoErr.set(null); videoDims.set(null); frameSynced.set(false);
@@ -282,32 +279,30 @@ export function useMediaSession(input: UseMediaSessionInput) {
     else if (!autoDetect.peek()) frameSynced.set(false);
   };
 
+  type VidEv = Event & { currentTarget: HTMLVideoElement };
   const videoEvents = {
-    onloadedmetadata: (e: Event & { currentTarget: HTMLVideoElement }) => {
-      const v = e.currentTarget;
+    onloadedmetadata: ({ currentTarget: v }: VidEv) => {
       if (mode.peek() === 'webcam') return syncDims(v, camDims);
       duration.set(Number.isFinite(v.duration) ? v.duration : 0); syncDims(v, videoDims); markVideoReady(v, false, false); videoErr.set(null);
     },
-    onloadeddata: (e: Event & { currentTarget: HTMLVideoElement }) => {
-      const v = e.currentTarget;
+    onloadeddata: ({ currentTarget: v }: VidEv) => {
       if (mode.peek() === 'webcam') return syncDims(v, camDims);
       syncDims(v, videoDims); previewTick.set((t) => t + 1); markVideoReady(v, true, true);
     },
-    oncanplay: (e: Event & { currentTarget: HTMLVideoElement }) => { if (mode.peek() === 'video') markVideoReady(e.currentTarget, true, false); },
+    oncanplay: ({ currentTarget: v }: VidEv) => { if (mode.peek() === 'video') markVideoReady(v, true, false); },
     onseeking: () => { if (mode.peek() === 'video') { captureSeq++; seeking.set(true); awaitingCapture.set(true); } },
-    onseeked: (e: Event & { currentTarget: HTMLVideoElement }) => {
+    onseeked: ({ currentTarget: v }: VidEv) => {
       if (mode.peek() !== 'video') return;
-      const v = e.currentTarget, wasForward = pendingForwardStep;
-      pendingForwardStep = false;
+      const wasForward = pendingForwardStep; pendingForwardStep = false;
       if (!wasForward) resetVideoTrackState();
       seeking.set(false); currentTime.set(v.currentTime); videoReady.set(v.videoWidth > 0 && v.readyState >= 2); previewTick.set((t) => t + 1);
       if (autoDetect.peek() && !playing.peek()) scrubThrottle.schedule(false);
       else if (!autoDetect.peek()) frameSynced.set(false);
     },
-    ontimeupdate: (e: Event & { currentTarget: HTMLVideoElement }) => { if (mode.peek() === 'video') currentTime.set(e.currentTarget.currentTime); },
-    onplay: (e: Event & { currentTarget: HTMLVideoElement }) => {
+    ontimeupdate: ({ currentTarget: v }: VidEv) => { if (mode.peek() === 'video') currentTime.set(v.currentTime); },
+    onplay: ({ currentTarget: v }: VidEv) => {
       if (mode.peek() !== 'video') return;
-      ensureFrameObserver(e.currentTarget, videoSeq); playing.set(true);
+      ensureFrameObserver(v, videoSeq); playing.set(true);
       if (autoDetect.peek()) scheduleNextLiveTick(); else { captureSeq++; frameSynced.set(false); }
     },
     onpause: onVideoStop,

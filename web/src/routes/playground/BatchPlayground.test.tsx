@@ -1,6 +1,5 @@
 // @vitest-environment happy-dom
-// Playground multi-image batch filmstrip, sequential Run All, abort/cleanup, Compare integration,
-// QA filtering (All / With detections / Empty / Specific class), and Batch JSON / CSV / Summary CSV exports.
+// Playground multi-image batch filmstrip, sequential Run All, abort/cleanup, Compare integration, QA filtering, and exports.
 import { flush as flushSync } from 'fw';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { Api } from '$lib/api/client';
@@ -8,47 +7,28 @@ import type { Prediction } from '$lib/api/types';
 import { parse, router } from '$lib/router';
 import Playground from '../Playground';
 import {
-  btn,
-  cleanupPlayground,
-  click,
-  makeAbortablePredict,
-  makeBox,
-  makeDenseBoxes,
-  makeImageFile,
-  makePred,
-  mockDownloads,
-  mountPlaygroundView,
-  onTestCleanup,
-  PNG_HEAD,
-  q,
-  qa,
-  selectFiles,
-  setInput,
-  sleep,
-  until,
+  btn, cleanupPlayground, click, makeAbortablePredict, makeBox, makeDenseBoxes, makeImageFile, makePred,
+  mockDownloads, mountPlaygroundView, onTestCleanup, PNG_HEAD, q, qa, selectFiles, setInput, sleep, until,
 } from './testHelpers';
 
 const pg = () => <Playground />;
 const fakeBatchPred = (modelId: string, count: number): Prediction =>
-  makePred(
-    Array.from({ length: count }, (_, i) =>
-      makeBox(i % 2, i % 2 === 0 ? 'circle' : 'square', Number((0.95 - i * 0.1).toFixed(2)), 10 + i * 20, 10, 40 + i * 20, 40),
-    ),
-    { model_id: modelId, image: { width: 320, height: 240 }, device: 'cpu' },
-  );
+  makePred(Array.from({ length: count }, (_, i) => makeBox(i % 2, i % 2 === 0 ? 'circle' : 'square', Number((0.95 - i * 0.1).toFixed(2)), 10 + i * 20, 10, 40 + i * 20, 40)), { model_id: modelId, image: { width: 320, height: 240 }, device: 'cpu' });
 
 async function setupBatch(predictImpl?: Api['predict']) {
   vi.stubGlobal('createImageBitmap', async () => ({ width: 320, height: 240, close: () => {} }));
   const dl = mockDownloads('blob:batch-');
   const res = mountPlaygroundView(pg, { path: '#/playground?model=m_hard_s', predict: predictImpl });
   await until(() => res.target.querySelector('.model-pick'), 'model picker');
-  const pickFiles = (files: File[]) => selectFiles(q<HTMLInputElement>(res.target, 'input[type="file"][multiple]'), files);
-  const badge = (idx: number) => res.target.querySelector(`[data-batch-idx="${idx}"] [data-batch-badge]`)?.textContent;
-  const pos = () => res.target.querySelector('[data-batch-pos]')?.textContent?.trim();
-  const nextBtn = () => q<HTMLButtonElement>(res.target, 'button[aria-label="Next image"]');
-  const prevBtn = () => q<HTMLButtonElement>(res.target, 'button[aria-label="Previous image"]');
-  const runAll = () => btn(res.target, 'Run all', '[data-batch-bar] button');
-  return { ...res, dl, pickFiles, badge, pos, nextBtn, prevBtn, runAll };
+  return {
+    ...res, dl,
+    pickFiles: (files: File[]) => selectFiles(q<HTMLInputElement>(res.target, 'input[type="file"][multiple]'), files),
+    badge: (idx: number) => res.target.querySelector(`[data-batch-idx="${idx}"] [data-batch-badge]`)?.textContent,
+    pos: () => res.target.querySelector('[data-batch-pos]')?.textContent?.trim(),
+    nextBtn: () => q<HTMLButtonElement>(res.target, 'button[aria-label="Next image"]'),
+    prevBtn: () => q<HTMLButtonElement>(res.target, 'button[aria-label="Previous image"]'),
+    runAll: () => btn(res.target, 'Run all', '[data-batch-bar] button'),
+  };
 }
 
 afterEach(cleanupPlayground);
@@ -57,9 +37,7 @@ describe('Playground multi-image batch filmstrip', () => {
   it('loads multiple images, runs Run All, steps with buttons/keyboard, exports JSON/CSV, and supports Compare A/B', async () => {
     const files = [makeImageFile('img-1.png'), makeImageFile('img-22.png'), makeImageFile('img-333.png')];
     const countsBySize = new Map([[files[0]!.size, 1], [files[1]!.size, 3], [files[2]!.size, 2]]);
-    const predictSpy = vi.fn<Api['predict']>(async (input, opts) =>
-      fakeBatchPred(opts.model_id, countsBySize.get(input.kind === 'file' ? input.file.size : 0) ?? 1),
-    );
+    const predictSpy = vi.fn<Api['predict']>(async (input, opts) => fakeBatchPred(opts.model_id, countsBySize.get(input.kind === 'file' ? input.file.size : 0) ?? 1));
     const { target, dl, pickFiles, badge, pos, nextBtn, runAll } = await setupBatch(predictSpy);
     pickFiles(files);
 
@@ -69,21 +47,17 @@ describe('Playground multi-image batch filmstrip', () => {
 
     runAll().click();
     await until(() => badge(2) === '2', 'third image badge');
-    expect([badge(1), predictSpy.mock.calls.length]).toEqual(['3', 3]);
-    expect(target.querySelector('[data-batch-summary]')?.textContent).toContain('3/3 run');
+    expect([badge(1), predictSpy.mock.calls.length, target.querySelector('[data-batch-summary]')?.textContent]).toEqual(['3', 3, expect.stringContaining('3/3 run')]);
     expect(target.querySelector('[data-batch-summary]')?.textContent).toContain('6 dets');
 
     click(nextBtn());
     expect([pos(), target.querySelector('.src-name')?.textContent]).toEqual(['2 / 3', 'img-22.png']);
-    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true }));
-    flushSync();
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true })); flushSync();
     expect([pos(), target.querySelector('.src-name')?.textContent]).toEqual(['3 / 3', 'img-333.png']);
-    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowLeft', bubbles: true }));
-    flushSync();
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowLeft', bubbles: true })); flushSync();
     expect([pos(), predictSpy.mock.calls.length]).toEqual(['2 / 3', 3]);
 
-    const jsonBtn = q<HTMLButtonElement>(target, 'button[aria-label="Export batch JSON"]');
-    const csvBtn = q<HTMLButtonElement>(target, 'button[aria-label="Export batch CSV"]');
+    const jsonBtn = q<HTMLButtonElement>(target, 'button[aria-label="Export batch JSON"]'), csvBtn = q<HTMLButtonElement>(target, 'button[aria-label="Export batch CSV"]');
     expect([jsonBtn.disabled, csvBtn.disabled]).toEqual([false, false]);
     jsonBtn.click(); csvBtn.click();
     expect(dl.clickSpy).toHaveBeenCalledTimes(2);
@@ -97,13 +71,11 @@ describe('Playground multi-image batch filmstrip', () => {
   });
 
   it('aborts Run All on Stop, unmount, Compare toggle, and threshold change; revokes URLs and handles partial decode & stale decode races', async () => {
-    const ab1 = makeAbortablePredict();
-    const s1 = await setupBatch(ab1.predictSpy);
+    const ab1 = makeAbortablePredict(), s1 = await setupBatch(ab1.predictSpy);
     s1.pickFiles([makeImageFile('a.png'), makeImageFile('bb.png'), makeImageFile('ccc.png')]);
     await until(() => ab1.calls.length === 1, 'initial predict');
     ab1.calls[0]!.resolve(fakeBatchPred('m_hard_s', 2));
     await until(() => s1.badge(0) === '2', 'img 0 done');
-
     s1.runAll().click();
     await until(() => ab1.calls.length === 2, 'img 1 in flight');
     click(btn(s1.target, 'Stop', '[data-batch-bar] button'));
@@ -113,8 +85,7 @@ describe('Playground multi-image batch filmstrip', () => {
     for (const u of s1.dl.createdUrls) expect(s1.dl.revokedUrls).toContain(u);
     cleanupPlayground();
 
-    const ab2 = makeAbortablePredict();
-    const s2 = await setupBatch(ab2.predictSpy);
+    const ab2 = makeAbortablePredict(), s2 = await setupBatch(ab2.predictSpy);
     s2.pickFiles([makeImageFile('x.png'), makeImageFile('yy.png')]);
     await until(() => qa(s2.target, '[data-batch-filmstrip] [role="option"]').length === 2, '2 thumbs');
     s2.runAll().click();
@@ -124,8 +95,7 @@ describe('Playground multi-image batch filmstrip', () => {
     for (const u of s2.dl.createdUrls) expect(s2.dl.revokedUrls).toContain(u);
     cleanupPlayground();
 
-    const ab3 = makeAbortablePredict();
-    const s3 = await setupBatch(ab3.predictSpy);
+    const ab3 = makeAbortablePredict(), s3 = await setupBatch(ab3.predictSpy);
     s3.pickFiles([makeImageFile('p1.png'), makeImageFile('p22.png'), makeImageFile('p333.png')]);
     await until(() => ab3.calls.length === 1, 'initial single predict');
     click(s3.runAll());
@@ -134,17 +104,13 @@ describe('Playground multi-image batch filmstrip', () => {
     ab3.calls[1]!.resolve(fakeBatchPred('m_hard_s', 2));
     await until(() => ab3.calls.length === 3, 'batch runAll item 1');
     expect(s3.target.querySelector('.stage .busy')).toBeNull();
-    click(s3.nextBtn());
-    expect(s3.target.querySelector('.stage .busy')).not.toBeNull();
-    click(s3.prevBtn());
-    expect(s3.target.querySelector('.stage .busy')).toBeNull();
+    click(s3.nextBtn()); expect(s3.target.querySelector('.stage .busy')).not.toBeNull();
+    click(s3.prevBtn()); expect(s3.target.querySelector('.stage .busy')).toBeNull();
     click(btn(s3.target, 'Compare A/B'));
-    expect(ab3.calls[2]!.signal?.aborted).toBe(true);
-    expect(qa(s3.target, '[data-batch-bar] button').some((b) => b.textContent?.includes('Stop'))).toBe(false);
+    expect([ab3.calls[2]!.signal?.aborted, qa(s3.target, '[data-batch-bar] button').some((b) => b.textContent?.includes('Stop'))]).toEqual([true, false]);
     cleanupPlayground();
 
-    const ab4 = makeAbortablePredict();
-    const s4 = await setupBatch(ab4.predictSpy);
+    const ab4 = makeAbortablePredict(), s4 = await setupBatch(ab4.predictSpy);
     s4.pickFiles([makeImageFile('t1.png'), makeImageFile('t22.png')]);
     await until(() => ab4.calls.length === 1, 'item 0 started');
     ab4.calls[0]!.resolve(fakeBatchPred('m_hard_s', 2));
@@ -162,8 +128,7 @@ describe('Playground multi-image batch filmstrip', () => {
     await until(() => s4.target.querySelector('.src-name')?.textContent === 'good.png', 'single valid image');
     expect(s4.target.querySelector('[data-batch-bar]')).toBeNull();
 
-    let resolveSecond!: (bmp: { width: number; height: number; close(): void }) => void;
-    let calls = 0;
+    let resolveSecond!: (bmp: { width: number; height: number; close(): void }) => void, calls = 0;
     vi.stubGlobal('createImageBitmap', () => (++calls === 2 ? new Promise((r) => (resolveSecond = r)) : Promise.resolve({ width: 100, height: 100, close: () => {} })));
     const beforeUrls = s4.dl.createdUrls.length;
     s4.pickFiles([makeImageFile('slow-a.png'), makeImageFile('slow-b.png')]);
@@ -184,8 +149,7 @@ describe('Playground multi-image batch filmstrip', () => {
     const s1 = await setupBatch(predictSpy);
     s1.pickFiles([makeImageFile('e1.png'), makeImageFile('e22.png')]);
     await until(() => s1.badge(0) === '1', 'img 0 ok');
-    failNow = true;
-    s1.nextBtn().click();
+    failNow = true; s1.nextBtn().click();
     await until(() => s1.badge(1) === '!', 'img 1 failed');
     const callsBefore = predictSpy.mock.calls.length;
     s1.runAll().click();
@@ -194,8 +158,7 @@ describe('Playground multi-image batch filmstrip', () => {
     expect([predictSpy.mock.calls.length, !!s1.target.querySelector('.notice')]).toEqual([callsBefore + 1, true]);
     cleanupPlayground();
 
-    const ab = makeAbortablePredict();
-    const s2 = await setupBatch(ab.predictSpy);
+    const ab = makeAbortablePredict(), s2 = await setupBatch(ab.predictSpy);
     s2.pickFiles([makeImageFile('cmp1.png'), makeImageFile('cmp22.png')]);
     await until(() => ab.calls.length === 1, 'initial predict');
     s2.runAll().click();
@@ -248,12 +211,10 @@ describe('Playground multi-image batch filmstrip', () => {
     await until(() => s4.target.querySelector('[data-batch-summary]')?.textContent?.includes('2/2 run'), 'both dense completed');
     expect(denseSpy.mock.calls.filter((c) => c[1].max_det === 30_000).length).toBeGreaterThanOrEqual(2);
 
-    q<HTMLInputElement>(s4.target, 'input[type="range"]').dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true }));
-    flushSync();
+    q<HTMLInputElement>(s4.target, 'input[type="range"]').dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true })); flushSync();
     expect(s4.pos()).toBe('1 / 2');
     const altEv = new KeyboardEvent('keydown', { key: 'ArrowRight', altKey: true, bubbles: true, cancelable: true });
-    q(s4.target, '[data-batch-filmstrip]').dispatchEvent(altEv);
-    flushSync();
+    q(s4.target, '[data-batch-filmstrip]').dispatchEvent(altEv); flushSync();
     expect([altEv.defaultPrevented, s4.pos()]).toEqual([false, '1 / 2']);
     s4.pickFiles([new File([PNG_HEAD, 'a'], 'no-mime-a.png', { type: '' }), new File([PNG_HEAD, 'bb'], 'no-mime-b.png', { type: '' }), new File(['ftyp'], 'clip.mp4', { type: 'video/mp4' })]);
     await until(() => qa(s4.target, '[data-batch-filmstrip] [role="option"]').length === 2, '2 empty-MIME images');
@@ -265,8 +226,7 @@ describe('Playground multi-image batch filmstrip', () => {
     Element.prototype.scrollIntoView = scrollIntoViewSpy;
     onTestCleanup(() => (Element.prototype.scrollIntoView = origScroll));
 
-    const ab = makeAbortablePredict();
-    const { target, pickFiles, badge, nextBtn } = await setupBatch(ab.predictSpy);
+    const ab = makeAbortablePredict(), { target, pickFiles, badge, nextBtn } = await setupBatch(ab.predictSpy);
     pickFiles([makeImageFile('f1.png'), makeImageFile('f22.png')]);
     await until(() => qa(target, '[data-batch-filmstrip] [role="option"]').length === 2, '2 thumbnails');
     expect(scrollIntoViewSpy).not.toHaveBeenCalled();
@@ -281,21 +241,15 @@ describe('Playground multi-image batch filmstrip', () => {
     ab.calls[0]!.resolve(fakeBatchPred('m_hard_s', 2));
     await until(() => badge(0) === '2', 'item 0 done');
 
-    const cmpBtn = btn(target, 'Compare A/B');
-    click(cmpBtn);
-    const runBtn = q<HTMLButtonElement>(target, 'button[data-batch-run]');
-    const jsonBtn = q<HTMLButtonElement>(target, 'button[data-batch-export="json"]');
-    const csvBtn = q<HTMLButtonElement>(target, 'button[data-batch-export="csv"]');
+    const cmpBtn = btn(target, 'Compare A/B'); click(cmpBtn);
+    const runBtn = q<HTMLButtonElement>(target, 'button[data-batch-run]'), jsonBtn = q<HTMLButtonElement>(target, 'button[data-batch-export="json"]'), csvBtn = q<HTMLButtonElement>(target, 'button[data-batch-export="csv"]');
     expect(target.querySelector('[data-batch-summary]')?.textContent).toContain('Model A ·');
     expect([runBtn.textContent?.trim(), jsonBtn.textContent?.trim(), csvBtn.textContent?.trim()]).toEqual(['Run all A', 'A JSON', 'A CSV']);
-    expect([runBtn.getAttribute('aria-label'), jsonBtn.getAttribute('aria-label'), csvBtn.getAttribute('aria-label')]).toEqual([
-      expect.stringContaining('Run all A'), expect.stringContaining('A JSON'), expect.stringContaining('A CSV'),
-    ]);
+    expect([runBtn.getAttribute('aria-label'), jsonBtn.getAttribute('aria-label'), csvBtn.getAttribute('aria-label')]).toEqual([expect.stringContaining('Run all A'), expect.stringContaining('A JSON'), expect.stringContaining('A CSV')]);
     click(cmpBtn);
 
     runBtn.focus(); click(runBtn);
-    expect(runBtn.textContent?.trim()).toBe('Stop');
-    expect(document.activeElement).toBe(runBtn);
+    expect([runBtn.textContent?.trim(), document.activeElement === runBtn]).toEqual(['Stop', true]);
     vi.spyOn(q<HTMLButtonElement>(strip, 'button[data-batch-idx="0"]'), 'getBoundingClientRect').mockReturnValue(rect(-80, 4, 84));
     strip.scrollLeft = 60;
     ab.calls.at(-1)!.resolve(fakeBatchPred('m_hard_s', 1));
@@ -314,12 +268,9 @@ describe('Playground multi-image batch filmstrip', () => {
     ab.calls.at(-1)!.resolve(fakeBatchPred('m_hard_s', 1));
     await until(() => badge(0) === '1', 'second batch item 0 done');
     const runBtn2 = q<HTMLButtonElement>(target, 'button[data-batch-run]');
-    runBtn2.focus();
-    const beforeRun = ab.calls.length;
-    click(runBtn2);
+    runBtn2.focus(); const beforeRun = ab.calls.length; click(runBtn2);
     expect(runBtn2.textContent?.trim()).toBe('Stop');
-    runBtn2.blur();
-    expect(document.activeElement).toBe(document.body);
+    runBtn2.blur(); expect(document.activeElement).toBe(document.body);
     await until(() => ab.calls.length > beforeRun, 'second batch item 1');
     ab.calls.at(-1)!.resolve(fakeBatchPred('m_hard_s', 1));
     await until(() => runBtn2.disabled, 'second batch completed');
@@ -331,15 +282,9 @@ describe('Playground multi-image batch filmstrip', () => {
 describe('Playground batch QA filter and summary export', () => {
   it('filters filmstrip by With detections / Empty / Specific class with live counts, keyboard navigation, and filtered/all-failed/capped exports', async () => {
     const f1 = makeImageFile('a.png'), f2 = makeImageFile('bb.png'), f3 = makeImageFile('ccc.png');
-    const bySize = new Map([
-      [f1.size, [makeBox(0, 'circle', 0.92)]], [f2.size, []],
-      [f3.size, [makeBox(1, 'square', 0.88, 20, 20, 70, 70), makeBox(0, 'circle', 0.55, 80, 20, 120, 60)]],
-    ]);
+    const bySize = new Map([[f1.size, [makeBox(0, 'circle', 0.92)]], [f2.size, []], [f3.size, [makeBox(1, 'square', 0.88, 20, 20, 70, 70), makeBox(0, 'circle', 0.55, 80, 20, 120, 60)]]]);
     const { target, dl, pickFiles, badge, pos, nextBtn, prevBtn } = await setupBatch(async (input, opts) =>
-      makePred(bySize.get(input.kind === 'file' ? input.file.size : 0) ?? [], {
-        model_id: opts.model_id, image: { width: 320, height: 240 },
-        timing: { preprocess_ms: 1, inference_ms: 5, postprocess_ms: 1, total_ms: 7 }, device: 'cpu',
-      }),
+      makePred(bySize.get(input.kind === 'file' ? input.file.size : 0) ?? [], { model_id: opts.model_id, image: { width: 320, height: 240 }, timing: { preprocess_ms: 1, inference_ms: 5, postprocess_ms: 1, total_ms: 7 }, device: 'cpu' }),
     );
     pickFiles([f1, f2, f3]);
     await until(() => badge(0) === '1', 'img 0 done');
@@ -348,8 +293,7 @@ describe('Playground batch QA filter and summary export', () => {
     expect(['all', 'with-detections', 'empty'].map((k) => target.querySelector(`[data-qa-filter="${k}"] .qa-count`)?.textContent?.trim())).toEqual(['3', '2', '1']);
 
     click(q<HTMLButtonElement>(target, '[data-qa-filter="empty"]'));
-    expect([qa(target, '[data-batch-filmstrip] [role="option"]').length, target.querySelector('.src-name')?.textContent, pos()]).toEqual([1, 'bb.png', '1 / 1']);
-    expect(target.querySelector('[data-batch-match-count]')?.textContent).toContain('1 of 3');
+    expect([qa(target, '[data-batch-filmstrip] [role="option"]').length, target.querySelector('.src-name')?.textContent, pos(), target.querySelector('[data-batch-match-count]')?.textContent]).toEqual([1, 'bb.png', '1 / 1', expect.stringContaining('1 of 3')]);
 
     const summaryBtn = q<HTMLButtonElement>(target, 'button[data-batch-export="summary-csv"]');
     expect(summaryBtn.disabled).toBe(false);
@@ -362,25 +306,14 @@ describe('Playground batch QA filter and summary export', () => {
     click(q<HTMLButtonElement>(target, '[data-qa-filter="with-detections"]'));
     expect(qa(target, '[data-batch-filmstrip] [role="option"]').map((e) => e.getAttribute('data-batch-idx'))).toEqual(['0', '2']);
     nextBtn().focus(); nextBtn().click();
-    await vi.waitFor(() => {
-      expect(nextBtn().disabled).toBe(true);
-      const thumb2 = target.querySelector('[data-batch-idx="2"]');
-      expect(thumb2).not.toBeNull();
-      expect(document.activeElement).toBe(thumb2);
-    });
+    await vi.waitFor(() => { expect([nextBtn().disabled, document.activeElement === target.querySelector('[data-batch-idx="2"]')]).toEqual([true, true]); });
     expect(target.querySelector('.src-name')?.textContent).toBe('ccc.png');
     prevBtn().focus(); prevBtn().click();
-    await vi.waitFor(() => {
-      expect(prevBtn().disabled).toBe(true);
-      const thumb0 = target.querySelector('[data-batch-idx="0"]');
-      expect(thumb0).not.toBeNull();
-      expect(document.activeElement).toBe(thumb0);
-    });
+    await vi.waitFor(() => { expect([prevBtn().disabled, document.activeElement === target.querySelector('[data-batch-idx="0"]')]).toEqual([true, true]); });
 
     const strip = q(target, '[data-batch-filmstrip]');
     for (const [key, expectedName] of [['End', 'ccc.png'], ['Home', 'a.png'], ['ArrowRight', 'ccc.png']] as const) {
-      strip.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true }));
-      flushSync();
+      strip.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true })); flushSync();
       expect(target.querySelector('.src-name')?.textContent).toBe(expectedName);
     }
 
@@ -389,12 +322,8 @@ describe('Playground batch QA filter and summary export', () => {
     setInput(q<HTMLInputElement>(target, 'input[type="range"]'), '0.91');
     expect([!!target.querySelector('[data-batch-empty]'), q<HTMLButtonElement>(target, 'button[data-batch-export="json"]').disabled, summaryBtn.disabled]).toEqual([true, true, true]);
     const showAllBtn = q<HTMLButtonElement>(target, '[data-batch-empty] button');
-    showAllBtn.focus(); click(showAllBtn);
-    await Promise.resolve();
-    expect(qa(target, '[data-batch-filmstrip] [role="option"]')).toHaveLength(3);
-    const allFilter = target.querySelector('[data-qa-filter="all"]');
-    expect(allFilter).not.toBeNull();
-    expect(document.activeElement).toBe(allFilter);
+    showAllBtn.focus(); click(showAllBtn); await Promise.resolve();
+    expect([qa(target, '[data-batch-filmstrip] [role="option"]').length, document.activeElement === target.querySelector('[data-qa-filter="all"]')]).toEqual([3, true]);
     cleanupPlayground();
 
     const sFail = await setupBatch(async () => { throw new Error('GPU timeout'); });
@@ -415,10 +344,7 @@ describe('Playground batch QA filter and summary export', () => {
       if (sz === fSquare.size) return Promise.resolve(pred([makeBox(1, 'square', 0.85)]));
       if (opts.max_det === 30_000) {
         if (++allAttempts === 1) return Promise.reject(new Error('transient ALL failure'));
-        if (allAttempts === 2) {
-          deferredSig = signal; exportStarted = true;
-          return new Promise<Prediction>((_res, rej) => signal?.addEventListener('abort', () => rej(new DOMException('Aborted', 'AbortError')), { once: true }));
-        }
+        if (allAttempts === 2) { deferredSig = signal; exportStarted = true; return new Promise<Prediction>((_res, rej) => signal?.addEventListener('abort', () => rej(new DOMException('Aborted', 'AbortError')), { once: true })); }
         return Promise.resolve(pred(fullWithSquare));
       }
       return Promise.resolve(pred(dense1000));
@@ -439,10 +365,8 @@ describe('Playground batch QA filter and summary export', () => {
     await Promise.resolve();
     expect(sCap.dl.clickSpy).toHaveBeenCalledTimes(0);
 
-    setInput(classSelect, '1', 'change');
-    jsonBtn.click();
+    setInput(classSelect, '1', 'change'); jsonBtn.click();
     await until(() => sCap.dl.clickSpy.mock.calls.length === 1, 'filtered JSON exported');
-    const payload = JSON.parse(await sCap.dl.blobs.at(-1)!.text()) as { images: { filename: string }[] };
-    expect(payload.images.map((im) => im.filename)).toEqual(['dense-cap.png', 'plain-square.png']);
+    expect((JSON.parse(await sCap.dl.blobs.at(-1)!.text()) as { images: { filename: string }[] }).images.map((im) => im.filename)).toEqual(['dense-cap.png', 'plain-square.png']);
   });
 });

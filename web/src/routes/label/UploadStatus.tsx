@@ -30,11 +30,11 @@ export class Uploads {
   #error = signal<unknown>(undefined);
   constructor(readonly jobId: () => string, readonly live: LiveLabelJob) {}
 
-  get progress(): UploadProgress | null { return this.#progress.get(); }
+  get progress() { return this.#progress.get(); }
   set progress(v: UploadProgress | null) { this.#progress.set(v); }
-  get result(): LabelImagesAdded | null { return this.#result.get(); }
+  get result() { return this.#result.get(); }
   set result(v: LabelImagesAdded | null) { this.#result.set(v); }
-  get error(): unknown { return this.#error.get(); }
+  get error() { return this.#error.get(); }
   set error(v: unknown) { this.#error.set(v); }
 
   async files(files: File[]) {
@@ -64,15 +64,13 @@ export class Uploads {
       return answer.job;
     });
     if (!answer) return;
-    this.live.put(answer.added, mark);
-    this.result = answer;
+    this.live.put(answer.added, mark); this.result = answer;
     if (incomplete) throw incomplete;
   }
 }
 
 export default function UploadStatus(props: { uploads: Uploads }) {
-  const uid = createUniqueId();
-  const open = signal(false);
+  const uid = createUniqueId(), open = signal(false);
   const result = computed(() => props.uploads.result);
   const incomplete = computed(() => (props.uploads.error instanceof UploadIncomplete ? props.uploads.error : null));
   effect(() => { void result.get(); open.set(false); });
@@ -91,20 +89,11 @@ export default function UploadStatus(props: { uploads: Uploads }) {
         <>
           <div class="status" role="status">
             <div class="head">
-              <p class="line num">
-                <Meta>
-                  <span>{num(result.get()!.added.length)} added</span>
-                  {result.get()!.skipped.length ? <span>{num(result.get()!.skipped.length)} skipped</span> : null}
-                </Meta>
-              </p>
+              <p class="line num"><Meta><span>{num(result.get()!.added.length)} added</span>{result.get()!.skipped.length ? <span>{num(result.get()!.skipped.length)} skipped</span> : null}</Meta></p>
               {result.get()!.skipped.length ? (
-                <button type="button" class="more" aria-expanded={open.get()} aria-controls={`${uid}-skipped`} onclick={() => open.set(!open.get())}>
-                  {open.get() ? 'Hide skipped' : 'Show skipped'}
-                </button>
+                <button type="button" class="more" aria-expanded={open.get()} aria-controls={`${uid}-skipped`} onclick={() => open.set(!open.get())}>{open.get() ? 'Hide skipped' : 'Show skipped'}</button>
               ) : null}
-              {!incomplete.get() ? (
-                <span class="close"><Button variant="ghost" size="sm" icon={X} aria-label="Dismiss" onclick={() => props.uploads.dismiss()} /></span>
-              ) : null}
+              {!incomplete.get() ? <span class="close"><Button variant="ghost" size="sm" icon={X} aria-label="Dismiss" onclick={() => props.uploads.dismiss()} /></span> : null}
             </div>
             {result.get()!.skipped.length ? (
               <ul class="skipped scroll-shade" id={`${uid}-skipped`} hidden={!open.get()}>
@@ -112,9 +101,7 @@ export default function UploadStatus(props: { uploads: Uploads }) {
               </ul>
             ) : null}
           </div>
-          {incomplete.get() ? (
-            <ErrorState error={incomplete.get()!.cause} title={`${num(incomplete.get()!.unsent)} ${incomplete.get()!.unsent === 1 ? 'file was' : 'files were'} not sent`} compact actions={dismiss} />
-          ) : null}
+          {incomplete.get() ? <ErrorState error={incomplete.get()!.cause} title={`${num(incomplete.get()!.unsent)} ${incomplete.get()!.unsent === 1 ? 'file was' : 'files were'} not sent`} compact actions={dismiss} /> : null}
         </>
       ) : null}
     </>
