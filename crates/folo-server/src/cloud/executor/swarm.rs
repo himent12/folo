@@ -15,6 +15,15 @@ use crate::swarm::{Assignment, Peer};
 
 type Probe = mpsc::Receiver<folo_cloud::Result<Option<String>>>;
 
+// After the final reduction, the local trainer can finish validation and
+// publish its checkpoints while the watcher is stopping the rental.
+fn hybrid_outcome(result: Result<Outcome, Halt>, halt: Option<Halt>) -> Result<Outcome, Halt> {
+    if result.as_ref().is_ok_and(|outcome| outcome.status == folo_api::RunStatus::Completed) {
+        return result;
+    }
+    halt.map_or(result, Err)
+}
+
 /// Periodic supervision is independent of the foreground worker and checkpoint polls.
 struct Supervision {
     next: Instant,
@@ -473,13 +482,10 @@ impl Exec {
             drop(completion);
             (result, watcher.join().expect("hybrid supervisor"))
         });
-        if let Some(reason) = halt {
-            return Err(reason);
-        }
-        if result.is_err() && self.training_monitor().follower_lost()? {
+        if halt.is_none() && result.is_err() && self.training_monitor().follower_lost()? {
             return Err(Halt::Preempted("the Colab follower disappeared".into()));
         }
-        result
+        hybrid_outcome(result, halt)
     }
 
     /// Only replace a failed group when Colab confirms a peer disappeared. Configuration
@@ -522,5 +528,29 @@ impl Exec {
             }
         }
         Ok(false)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use folo_api::RunStatus;
+
+    #[test]
+    fn only_a_completed_hybrid_run_overrides_a_late_halt() {
+        for reason in [
+            Halt::Stopped("deadline".into()),
+            Halt::Preempted("follower lost".into()),
+            failed("cloud_refused", "balance exhausted"),
+            Halt::LetGo,
+        ] {
+            let done = Ok(Outcome::plain(RunStatus::Completed));
+            assert!(
+                hybrid_outcome(done, Some(reason.clone()))
+                    .is_ok_and(|outcome| outcome.status == RunStatus::Completed)
+            );
+            let stopped = Ok(Outcome::plain(RunStatus::Stopped));
+            assert!(hybrid_outcome(stopped, Some(reason)).is_err());
+        }
     }
 }

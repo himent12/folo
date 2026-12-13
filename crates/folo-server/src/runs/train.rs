@@ -178,6 +178,11 @@ pub(crate) fn hybrid_trainer(
         stop,
         Some(digest),
     )
+    .inspect_err(|_| {
+        if let Ok(gpu) = engine::resolve(device) {
+            engine::release_gpu_memory(gpu);
+        }
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
