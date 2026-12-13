@@ -451,8 +451,7 @@ impl GroupEpi {
         }
     }
 
-    #[target_feature(enable = "avx2,fma")]
-    #[inline]
+    #[inline(always)]
     pub(super) unsafe fn emit_body_w<const HAS_RES: bool, const OUT_U8: bool, const W: usize>(
         &self,
         (direct, direct_off): (bool, usize),
@@ -501,8 +500,7 @@ impl GroupEpi {
         }
     }
 
-    #[target_feature(enable = "avx2,fma")]
-    #[inline]
+    #[inline(always)]
     pub(super) unsafe fn emit_contig_w<const HAS_RES: bool, const OUT_U8: bool, const W: usize>(
         &self,
         (qw, fv): (&mut [u32; W], &mut [[f32; W]; MR]),

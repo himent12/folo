@@ -125,13 +125,11 @@ pub(super) fn image_rows(xs: &[C4<'_>], img: usize, h: usize, w: usize, cv: &QCo
         .and_then(|v| v.checked_add(NR + SLACK))
         .expect("q8::conv: padded copy size overflow");
     let mut buf = words(buf_len);
-    let srcs: smallvec::SmallVec<[&[u32]; 128]> = xs
-        .iter()
-        .flat_map(|x| {
-            let base = x.offset + img * x.img_stride;
-            (0..x.c / 4).map(move |g| &x.data[base + g * hw..base + (g + 1) * hw])
-        })
-        .collect();
+    let mut srcs = smallvec::SmallVec::<[&[u32]; 128]>::with_capacity(groups);
+    srcs.extend(xs.iter().flat_map(|x| {
+        let base = x.offset + img * x.img_stride;
+        (0..x.c / 4).map(move |g| &x.data[base + g * hw..base + (g + 1) * hw])
+    }));
     let zero_word = |g: usize| u32::from_le_bytes(cv.zeros[4 * g..4 * g + 4].try_into().unwrap());
     let fill_group = |g: usize, dst: &mut [u32]| {
         let (src, zw) = (srcs[g], zero_word(g));

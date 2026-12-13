@@ -240,7 +240,7 @@ macro_rules! define_packed_1x1_isa {
             }
 
             macro_rules! drive_packed {
-                ($tc:expr, $total_ks:expr, $hw:expr, $parts_iter:expr, $run_tile:ident) => {{
+                ($tc:expr, $total_ks:expr, $hw:expr, $parts_iter:expr, $prep_g:ident, $run_tile:ident) => {{
                     let cb_pack = (PACK_WORDS / ($total_ks * NR)).clamp(1, 16);
                     let mut packed = PackedB::uninit();
                     let full_end = ($tc.r_n / NR).min($tc.cb_end);
@@ -250,8 +250,16 @@ macro_rules! define_packed_1x1_isa {
                         let count = c1 - c0;
                         pack_chunks_24($parts_iter, $total_ks, $hw, c0 * NR, count, packed.as_mut_ptr());
                         for g in $tc.ob_start..$tc.ob_end {
+                            let grp = $prep_g!(g);
                             for i in 0..count {
-                                $run_tile!(3, g, packed.as_ptr().add(i * $total_ks * NR), (c0 + i) * NR, NR);
+                                $run_tile!(
+                                    3,
+                                    g,
+                                    &grp,
+                                    packed.as_ptr().add(i * $total_ks * NR),
+                                    (c0 + i) * NR,
+                                    NR
+                                );
                             }
                         }
                         c0 = c1;
@@ -263,7 +271,8 @@ macro_rules! define_packed_1x1_isa {
                             ($v:literal) => {{
                                 pack_tail_vecs::<$v>($parts_iter, $hw, col, packed.as_mut_ptr());
                                 for g in $tc.ob_start..$tc.ob_end {
-                                    $run_tile!($v, g, packed.as_ptr(), col, cols);
+                                    let grp = $prep_g!(g);
+                                    $run_tile!($v, g, &grp, packed.as_ptr(), col, cols);
                                 }
                             }};
                         }
@@ -284,10 +293,15 @@ macro_rules! define_packed_1x1_isa {
                 let mut slot = [(std::ptr::null(), 0); 1];
                 let (parts, hw) = bmode_parts(t.b_mode, ks, &mut slot);
                 let mut sc = Scratch256::new();
+                macro_rules! prep_single {
+                    ($g:expr) => {
+                        (GroupEpi::single::<HAS_RES, OUT_U8>(t, $g), t.a.as_ptr().add($g * ks * MR))
+                    };
+                }
                 macro_rules! run_single_tile {
-                    ($v:literal, $g:expr, $bptr:expr, $col:expr, $cols:expr) => {{
-                        let ge = GroupEpi::single::<HAS_RES, OUT_U8>(t, $g);
-                        k_loop_packed::<$v>(ks, t.a.as_ptr().add($g * ks * MR), $bptr, &mut sc.acc);
+                    ($v:literal, $_g:expr, $grp:expr, $bptr:expr, $col:expr, $cols:expr) => {{
+                        let (ge, a_panel) = $grp;
+                        k_loop_packed::<$v>(ks, *a_panel, $bptr, &mut sc.acc);
                         ge.emit_contig::<SILU, HAS_RES, OUT_U8, $v, false>(
                             std::ptr::null(),
                             &mut sc,
@@ -297,7 +311,7 @@ macro_rules! define_packed_1x1_isa {
                     }};
                 }
                 // SAFETY: caller validated all buffer bounds, disjoint task ranges, and `should_pack_1x1(t)`.
-                unsafe { drive_packed!(tc, ks, hw, parts.iter().copied(), run_single_tile) };
+                unsafe { drive_packed!(tc, ks, hw, parts.iter().copied(), prep_single, run_single_tile) };
             }
 
             #[target_feature(enable = $feat)]
@@ -311,10 +325,14 @@ macro_rules! define_packed_1x1_isa {
                 let tc = &t.c;
                 let total_ks: usize = t.parts.iter().map(|p| p.ks).sum();
                 let (mut sc, mut tile_f32) = (Scratch256::new(), AlignedTileF32([[0.0; NR]; MR]));
+                macro_rules! prep_multi {
+                    ($g:expr) => {
+                        GroupEpi::multi::<HAS_RES, OUT_U8>(tc, $g)
+                    };
+                }
                 macro_rules! run_multi_tile {
-                    ($v:literal, $g:expr, $bptr:expr, $col:expr, $cols:expr) => {{
-                        let (ge, bptr, mut p_off) =
-                            (GroupEpi::multi::<HAS_RES, OUT_U8>(tc, $g), $bptr, 0usize);
+                    ($v:literal, $g:expr, $ge:expr, $bptr:expr, $col:expr, $cols:expr) => {{
+                        let (bptr, mut p_off) = ($bptr, 0usize);
                         for (pi, part) in t.parts.iter().enumerate() {
                             k_loop_packed::<$v>(
                                 part.ks,
@@ -325,7 +343,7 @@ macro_rules! define_packed_1x1_isa {
                             p_off += part.ks;
                             accum_part_f32_256::<$v>(&sc.acc, part, $g, pi, &mut tile_f32);
                         }
-                        ge.emit_contig::<SILU, HAS_RES, OUT_U8, $v, true>(
+                        $ge.emit_contig::<SILU, HAS_RES, OUT_U8, $v, true>(
                             tile_f32.0.as_ptr() as *const f32,
                             &mut sc,
                             $col,
@@ -340,6 +358,7 @@ macro_rules! define_packed_1x1_isa {
                         total_ks,
                         t.pointwise_hw,
                         t.parts.iter().map(|p| (p.b_base, p.ks)),
+                        prep_multi,
                         run_multi_tile
                     )
                 };

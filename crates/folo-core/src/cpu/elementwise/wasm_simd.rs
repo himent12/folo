@@ -163,8 +163,9 @@ fn run_2_chunks<'a, 'b, 'c>(
 
 #[inline]
 pub(super) fn run_inplace_chunks(v: &mut [f32], op: impl Fn(v128) -> v128) -> &mut [f32] {
+    let n = v.len();
     let dp = v.as_mut_ptr();
-    let i = wasm_step8_4!(v.len(), dp, |off| op(v128_load(dp.add(off) as *const v128)));
+    let i = wasm_step8_4!(n, dp, |off| op(v128_load(dp.add(off) as *const v128)));
     &mut v[i..]
 }
 
@@ -174,9 +175,10 @@ pub(super) fn run_inplace_2_chunks<'a, 'b>(
     src: &'b [f32],
     op: impl Fn(v128, v128) -> v128,
 ) -> (&'a mut [f32], &'b [f32]) {
-    assert_eq!(dst.len(), src.len());
+    let n = dst.len();
+    assert_eq!(n, src.len());
     let (dp, sp) = (dst.as_mut_ptr(), src.as_ptr());
-    let i = wasm_step8_4!(dst.len(), dp, |off| {
+    let i = wasm_step8_4!(n, dp, |off| {
         op(v128_load(dp.add(off) as *const v128), v128_load(sp.add(off) as *const v128))
     });
     (&mut dst[i..], &src[i..])
@@ -188,7 +190,10 @@ fn pad_tail_1(src: &[f32], dst: &mut [f32], op: impl Fn(v128) -> v128) {
         let (mut pad, n) = ([0f32; 4], src.len());
         pad[..n].copy_from_slice(src);
         // SAFETY: 4-float stack pad.
-        unsafe { v128_store(pad.as_mut_ptr() as *mut v128, op(v128_load(pad.as_ptr() as *const v128))) };
+        unsafe {
+            let v = op(v128_load(pad.as_ptr() as *const v128));
+            v128_store(pad.as_mut_ptr() as *mut v128, v);
+        }
         dst.copy_from_slice(&pad[..n]);
     }
 }
@@ -208,10 +213,8 @@ fn run_bwd_slice(x: &[f32], g: &[f32], out: &mut [f32], op: impl Fn(v128, v128) 
         gp[..gt.len()].copy_from_slice(gt);
         // SAFETY: 4-float stack pads.
         unsafe {
-            v128_store(
-                xp.as_mut_ptr() as *mut v128,
-                op(v128_load(xp.as_ptr() as *const v128), v128_load(gp.as_ptr() as *const v128)),
-            );
+            let v = op(v128_load(xp.as_ptr() as *const v128), v128_load(gp.as_ptr() as *const v128));
+            v128_store(xp.as_mut_ptr() as *mut v128, v);
         }
         ot.copy_from_slice(&xp[..xt.len()]);
     }
@@ -226,7 +229,10 @@ fn run_bias_inplace(v: &mut [f32], bias: f32, op: impl Fn(v128) -> v128) {
         let (mut pad, n) = ([0f32; 4], tail.len());
         pad[..n].copy_from_slice(tail);
         // SAFETY: 4-float stack pad.
-        unsafe { v128_store(pad.as_mut_ptr() as *mut v128, f(v128_load(pad.as_ptr() as *const v128))) };
+        unsafe {
+            let v = f(v128_load(pad.as_ptr() as *const v128));
+            v128_store(pad.as_mut_ptr() as *mut v128, v);
+        }
         tail.copy_from_slice(&pad[..n]);
     }
 }

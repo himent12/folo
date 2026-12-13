@@ -82,9 +82,10 @@ pub(super) use avx2_step16_8;
 macro_rules! avx2_loop_1 {
     ($src:expr, $dst:expr, $vx:ident => $vexpr:expr) => {{
         let (src, dst) = ($src, $dst);
-        assert_eq!(src.len(), dst.len());
+        let n = dst.len();
+        assert_eq!(src.len(), n);
         let (sp, dp) = (src.as_ptr(), dst.as_mut_ptr());
-        let i = crate::cpu::elementwise::simd::avx2_step16_8!(dst.len(), dp, |off| {
+        let i = crate::cpu::elementwise::simd::avx2_step16_8!(n, dp, |off| {
             let $vx = std::arch::x86_64::_mm256_loadu_ps(sp.add(off));
             $vexpr
         });
@@ -98,9 +99,10 @@ pub(super) use avx2_loop_1;
 macro_rules! avx2_loop_2 {
     ($a:expr, $b:expr, $dst:expr, $va:ident, $vb:ident => $vexpr:expr) => {{
         let (a, b, dst) = ($a, $b, $dst);
-        assert!(a.len() == b.len() && a.len() == dst.len());
+        let n = dst.len();
+        assert!(a.len() == b.len() && a.len() == n);
         let (ap, bp, dp) = (a.as_ptr(), b.as_ptr(), dst.as_mut_ptr());
-        let i = crate::cpu::elementwise::simd::avx2_step16_8!(dst.len(), dp, |off| {
+        let i = crate::cpu::elementwise::simd::avx2_step16_8!(n, dp, |off| {
             let ($va, $vb) = (
                 std::arch::x86_64::_mm256_loadu_ps(ap.add(off)),
                 std::arch::x86_64::_mm256_loadu_ps(bp.add(off)),
@@ -117,8 +119,9 @@ pub(super) use avx2_loop_2;
 macro_rules! avx2_loop_inplace {
     ($dst:expr, $vd:ident => $vexpr:expr) => {{
         let dst = $dst;
+        let n = dst.len();
         let dp = dst.as_mut_ptr();
-        let i = crate::cpu::elementwise::simd::avx2_step16_8!(dst.len(), dp, |off| {
+        let i = crate::cpu::elementwise::simd::avx2_step16_8!(n, dp, |off| {
             let $vd = std::arch::x86_64::_mm256_loadu_ps(dp.add(off));
             $vexpr
         });
@@ -132,9 +135,10 @@ pub(super) use avx2_loop_inplace;
 macro_rules! avx2_loop_inplace_2 {
     ($dst:expr, $src:expr, $vd:ident, $vs:ident => $vexpr:expr) => {{
         let (dst, src) = ($dst, $src);
-        assert_eq!(dst.len(), src.len());
+        let n = dst.len();
+        assert_eq!(n, src.len());
         let (dp, sp) = (dst.as_mut_ptr(), src.as_ptr());
-        let i = crate::cpu::elementwise::simd::avx2_step16_8!(dst.len(), dp, |off| {
+        let i = crate::cpu::elementwise::simd::avx2_step16_8!(n, dp, |off| {
             let ($vd, $vs) = (
                 std::arch::x86_64::_mm256_loadu_ps(dp.add(off)),
                 std::arch::x86_64::_mm256_loadu_ps(sp.add(off)),

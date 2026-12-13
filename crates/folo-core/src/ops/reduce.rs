@@ -84,14 +84,21 @@ impl Tensor {
         t.reshape(Shape::from(nd))
     }
 
-    fn sum_impl(&self, op: &'static str, dims: impl Dims, keepdim: bool, out_dtype: DType) -> Result<Tensor> {
+    fn sum_impl(
+        &self,
+        op: &'static str,
+        dims: impl Dims,
+        keepdim: bool,
+        out_dtype: DType,
+        cast_grad: bool,
+    ) -> Result<Tensor> {
         let dims = dims.to_indices(self.rank(), op)?;
         let kept = self.reduce_keepdim_as(ReduceOp::Sum, &dims, out_dtype, op)?;
         let keep_shape = kept.shape().clone();
         Ok(Self::finish_reduce(kept, &dims, keepdim)?.maybe_track_none(op, &[self], || {
             let (in_shape, in_dt) = (self.shape().clone(), self.dtype());
             move |g| {
-                let g_in = if g.dtype() == in_dt { g.clone() } else { g.to_dtype(in_dt)? };
+                let g_in = if cast_grad && g.dtype() != in_dt { g.to_dtype(in_dt)? } else { g.clone() };
                 Ok(grads![Some(g_in.reshape(&keep_shape)?.broadcast_to(&in_shape)?)])
             }
         }))
@@ -99,7 +106,7 @@ impl Tensor {
 
     /// Sum over `dims` (a dim, list of dims, or [`AllDims`]).
     pub fn sum(&self, dims: impl Dims, keepdim: bool) -> Result<Tensor> {
-        self.sum_impl("sum", dims, keepdim, self.dtype())
+        self.sum_impl("sum", dims, keepdim, self.dtype(), false)
     }
 
     /// Sum over `dims`, storing the result as `out_dtype` (`F32` or `F16` on `F16` backends).
@@ -114,7 +121,7 @@ impl Tensor {
             DType::F16 if crate::backend::computes_f16(self.device()) => {}
             got => return Err(Error::DTypeMismatch { op: OP, expected: DType::F32, got }),
         }
-        self.sum_impl(OP, dims, keepdim, out_dtype)
+        self.sum_impl(OP, dims, keepdim, out_dtype, true)
     }
 
     /// Mean over `dims` (`F16` inputs are averaged in `F32` and rounded back).
