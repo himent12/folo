@@ -41,7 +41,9 @@ fn polynomial_schedule_identities_monotonicity_and_serde() {
         assert_eq!(s.lf(0), 1.0);
         assert!((s.lf(50) - (lrf + (1.0 - lrf) * 0.5f64.powf(p))).abs() < 1e-15, "p={p} midpoint");
         assert!((s.lf(100) - lrf).abs() < 1e-15 && s.lf(101) == lrf, "p={p} end");
-        assert!((1..=101).all(|t| s.lf(t) <= s.lf(t - 1) + 1e-15));
+        for t in 1..=101 {
+            assert!(s.lf(t) <= s.lf(t - 1) + 1e-15, "p={p} t={t} non-monotone");
+        }
     }
 
     let s_lo = sched(DecayKind::Polynomial, 101, lrf, 0.8).with_poly_power(0.5).unwrap();
@@ -116,7 +118,12 @@ fn one_cycle_schedule_phases_inverse_momentum_and_serde() {
         assert!(s.clone().with_one_cycle(pct, div).is_err());
     }
     assert!(s.with_poly_power(2.0).is_err());
-    assert!(sched(DecayKind::Cosine, 10, 0.01, 0.8).with_one_cycle(0.3, 25.0).is_err());
+    assert!(
+        LrSchedule::new(DecayKind::Cosine, 10, 5, 0.01, 0.0, 0.0, 0.8)
+            .unwrap()
+            .with_one_cycle(0.3, 25.0)
+            .is_err()
+    );
 }
 
 #[test]

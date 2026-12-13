@@ -101,9 +101,12 @@ impl GradAccumulator {
         par: bool,
         init: A,
         f: impl Fn(&Tensor) -> Result<T> + Sync,
-        fold: impl FnMut(A, T) -> A,
+        mut fold: impl FnMut(A, T) -> A,
     ) -> Result<A> {
-        fold_tensors(&self.valid_bufs_vec(), par, init, f, fold)
+        if !par {
+            return self.valid_bufs().try_fold(init, |acc, t| Ok(fold(acc, f(t)?)));
+        }
+        fold_tensors(&self.valid_bufs_vec(), true, init, f, fold)
     }
 
     /// Add the gradients of one backward pass, copying into private accumulation buffers.
@@ -181,19 +184,21 @@ impl GradAccumulator {
     }
 
     fn add_valid_pairs(&mut self, pairs: &[(usize, &Tensor)]) -> Result<Vec<Option<Tensor>>> {
+        let has_empty = pairs.iter().any(|&(i, _)| !self.slots[i].valid);
         let mut all_keys = HashSet::new();
         let mut valid_keys = HashSet::new();
-        let (mut valid_count, mut has_empty) = (0usize, false);
+        let mut valid_count = 0usize;
         for &(i, _) in pairs {
             if let Some(b) = &self.slots[i].buf {
                 let k = storage_key(b);
-                all_keys.insert(k);
+                if has_empty {
+                    all_keys.insert(k);
+                }
                 if self.slots[i].valid {
                     valid_keys.insert(k);
                     valid_count += 1;
                 }
             }
-            has_empty |= !self.slots[i].valid;
         }
         let mut empty_snaps = Vec::new();
         if has_empty && !all_keys.is_empty() {
@@ -237,20 +242,31 @@ impl GradAccumulator {
             idxs.into_iter().for_each(|pos| done[pos] = true);
         }
         if valid_keys.len() == valid_count {
-            let (mut fast, mut total) = (Vec::new(), 0usize);
-            for (pos, &(i, _)) in pairs.iter().enumerate() {
-                if !done[pos] && self.slots[i].valid {
-                    let (buf, g) = (self.slots[i].buf.as_ref().expect("valid"), grad_at(pos));
-                    if is_cpu_fast_pair(buf, g) {
-                        total += buf.numel();
-                        fast.push((pos, buf, g));
+            let total: usize = pairs
+                .iter()
+                .enumerate()
+                .filter_map(|(pos, &(i, _))| {
+                    if !done[pos] && self.slots[i].valid {
+                        let (buf, g) = (self.slots[i].buf.as_ref().expect("valid"), grad_at(pos));
+                        is_cpu_fast_pair(buf, g).then(|| buf.numel())
+                    } else {
+                        None
+                    }
+                })
+                .sum();
+            if total >= PAR_THRESHOLD {
+                let mut fast = Vec::new();
+                for (pos, &(i, _)) in pairs.iter().enumerate() {
+                    if !done[pos] && self.slots[i].valid {
+                        let (buf, g) = (self.slots[i].buf.as_ref().expect("valid"), grad_at(pos));
+                        if is_cpu_fast_pair(buf, g) {
+                            done[pos] = true;
+                            fast.push((buf, g));
+                        }
                     }
                 }
-            }
-            if total >= PAR_THRESHOLD {
-                fast.iter().for_each(|&(pos, _, _)| done[pos] = true);
                 folo_core::cpu::in_pool(|| {
-                    fast.par_iter().try_for_each(|&(_, buf, g)| -> Result<()> {
+                    fast.par_iter().try_for_each(|&(buf, g)| -> Result<()> {
                         let _g = no_grad();
                         g.with_f32_slice(|gs| buf.update_f32(|bs| axpby_slice(bs, gs, 1.0, 1.0)))??;
                         Ok(())

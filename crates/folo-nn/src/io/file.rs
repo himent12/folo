@@ -374,8 +374,8 @@ impl FoloFile {
                 // Non-floating buffers (e.g. U32/I64 index buffers) are not tracked by ModelEma;
                 // carry them from the live model namespace for inference and export.
                 for n in self.names(Namespace::Model) {
-                    if !self.index.contains_key(&format!("ema.{n}"))
-                        && self.info(n).is_some_and(|i| !i.dtype.to_core().is_some_and(DType::is_float))
+                    if self.info(n).is_some_and(|i| !i.dtype.to_core().is_some_and(DType::is_float))
+                        && !self.index.contains_key(&format!("ema.{n}"))
                     {
                         ema_entries.push((n.to_string(), n));
                     }
@@ -420,19 +420,12 @@ impl FoloFile {
         };
 
         let targets = model.named_tensors();
-        let (mut model_names, mut plan, mut skipped, mut missing, mut absent, mut problems) = (
-            HashSet::with_capacity(targets.len()),
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
-        );
+        let (mut model_names, mut plan, mut skipped, mut absent, mut problems) =
+            (HashSet::with_capacity(targets.len()), Vec::new(), Vec::new(), Vec::new(), Vec::new());
         for t in &targets {
             model_names.insert(t.name.as_str());
             let Some(&fname) = by_name.get(t.name.as_str()) else {
                 absent.push(t.name.clone());
-                missing.push(t.name.clone());
                 continue;
             };
             let info = self.info(fname).expect("indexed");
@@ -453,7 +446,6 @@ impl FoloFile {
                     if opts.strict {
                         problems.push(describe(&t.name, &r));
                     }
-                    missing.push(t.name.clone());
                     skipped.push(Skipped { name: t.name.clone(), reason: r });
                 }
             }
@@ -477,6 +469,9 @@ impl FoloFile {
             loaded.push(name.to_string());
         }
         skipped.sort_by(|a, b| a.name.cmp(&b.name));
+        let done: HashSet<&str> = loaded.iter().map(String::as_str).collect();
+        let missing =
+            targets.iter().filter(|t| !done.contains(t.name.as_str())).map(|t| t.name.clone()).collect();
         Ok(LoadReport { source, loaded, skipped, missing })
     }
 }

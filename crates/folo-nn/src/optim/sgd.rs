@@ -250,11 +250,14 @@ impl Optimizer for Sgd {
         let _g = folo_core::no_grad();
         for (gi, pi, _, t) in loaded {
             let p = &self.groups[gi].params[pi].1;
-            let b = match &self.bufs[gi][pi] {
-                Some(b) => b,
-                None => self.bufs[gi][pi].insert(Tensor::zeros_with(p.shape(), DType::F32, p.device())?),
-            };
-            b.copy_from(&t.to_device(p.device())?)?;
+            let src = t.to_device(p.device())?;
+            if let Some(b) = &self.bufs[gi][pi] {
+                b.copy_from(&src)?;
+            } else {
+                let b = Tensor::zeros_with(p.shape(), DType::F32, p.device())?;
+                b.copy_from(&src)?;
+                self.bufs[gi][pi] = Some(b);
+            }
         }
         self.step = step;
         Ok(())
