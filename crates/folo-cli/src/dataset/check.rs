@@ -108,6 +108,10 @@ pub(super) fn check(args: CheckArgs, out: Out) -> Result<(), CliError> {
     .hint(hint))
 }
 
+fn issue(kind: CheckKind, file: PathBuf, message: String, fix: Option<&str>) -> CheckIssue {
+    CheckIssue { kind, file, line: None, message, fix: fix.map(str::to_string) }
+}
+
 /// Runs 64-bit `dHash` perceptual near-duplicate detection, appending `DuplicateImage` warnings to `report`.
 fn append_perceptual_audit(path: &Path, report: &mut CheckReport, threshold: u32) -> Value {
     let Ok(ds) = folo_data::open_with(path, &OpenOptions { format: report.format, verify_images: false })
@@ -116,16 +120,13 @@ fn append_perceptual_audit(path: &Path, report: &mut CheckReport, threshold: u32
     };
     let audit = ds.audit_with(&AuditOptions::perceptual(threshold));
     let leak_hashes: HashSet<&str> = audit.near_duplicate_leakage.iter().map(|g| g.dhash.as_str()).collect();
-    let push_dups =
-        |issues: &mut Vec<CheckIssue>, imgs: &[PerceptualImageRef], message: String, fix: &str| {
-            issues.extend(imgs.iter().skip(1).map(|img| CheckIssue {
-                kind: CheckKind::DuplicateImage,
-                file: img.path.clone(),
-                line: None,
-                message: message.clone(),
-                fix: Some(fix.into()),
-            }));
-        };
+    let push_dups = |issues: &mut Vec<CheckIssue>, imgs: &[PerceptualImageRef], msg: String, fix: &str| {
+        issues.extend(
+            imgs.iter()
+                .skip(1)
+                .map(|i| issue(CheckKind::DuplicateImage, i.path.clone(), msg.clone(), Some(fix))),
+        );
+    };
     for g in &audit.near_duplicate_leakage {
         let Some(first) = g.images.first() else { continue };
         let splits: Vec<_> = g.splits.iter().map(|s| s.as_str()).collect();
@@ -181,26 +182,24 @@ fn reconcile_coco_size_mismatches(path: &Path, report: &mut CheckReport) {
         return;
     };
     let mut extras: HashMap<PathBuf, Vec<CheckIssue>> = HashMap::new();
-    for issue in
+    for i in
         ds.report.issues.iter().filter(|i| i.kind == IssueKind::LabelWarning && mismatched.contains(&i.path))
     {
-        extras.entry(issue.path.clone()).or_default().push(CheckIssue {
-            kind: CheckKind::ZeroSizeBox,
-            file: issue.path.clone(),
-            line: None,
-            message: issue.message.clone(),
-            fix: Some("remove the degenerate annotation".into()),
-        });
+        extras.entry(i.path.clone()).or_default().push(issue(
+            CheckKind::ZeroSizeBox,
+            i.path.clone(),
+            i.message.clone(),
+            Some("remove the degenerate annotation"),
+        ));
     }
     for entry in Split::ALL.iter().flat_map(|&s| ds.split(s).entries()) {
         if mismatched.contains(&entry.image) && entry.boxes.is_empty() {
-            extras.entry(entry.image.clone()).or_default().push(CheckIssue {
-                kind: CheckKind::EmptyImage,
-                file: entry.image.clone(),
-                line: None,
-                message: "no annotations (background image)".into(),
-                fix: None,
-            });
+            extras.entry(entry.image.clone()).or_default().push(issue(
+                CheckKind::EmptyImage,
+                entry.image.clone(),
+                "no annotations (background image)".into(),
+                None,
+            ));
         }
     }
     let mut out = Vec::with_capacity(report.issues.len());
@@ -221,17 +220,12 @@ fn reconcile_coco_size_mismatches(path: &Path, report: &mut CheckReport) {
 }
 
 fn severity_allows(min: SeverityArg, actual: Severity) -> bool {
-    let rank = match actual {
-        Severity::Error => 0,
-        Severity::Warning => 1,
-        Severity::Info => 2,
-    };
-    let cutoff = match min {
-        SeverityArg::Error => 0,
-        SeverityArg::Warning => 1,
-        SeverityArg::Info => 2,
-    };
-    rank <= cutoff
+    matches!(
+        (min, actual),
+        (SeverityArg::Info, _)
+            | (SeverityArg::Warning, Severity::Error | Severity::Warning)
+            | (SeverityArg::Error, Severity::Error)
+    )
 }
 
 fn severity_arg_name(s: SeverityArg) -> &'static str {
@@ -320,14 +314,8 @@ mod tests {
 
     #[test]
     fn severity_filter_orders_error_warning_info() {
-        assert_eq!(
-            (
-                severity_arg_name(SeverityArg::Error),
-                severity_arg_name(SeverityArg::Warning),
-                severity_arg_name(SeverityArg::Info)
-            ),
-            ("error", "warning", "info")
-        );
+        let args = [SeverityArg::Error, SeverityArg::Warning, SeverityArg::Info];
+        assert_eq!(args.map(severity_arg_name), ["error", "warning", "info"]);
         for (min, sevs) in [
             (SeverityArg::Error, [true, false, false]),
             (SeverityArg::Warning, [true, true, false]),

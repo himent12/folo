@@ -28,7 +28,6 @@ use crate::output::{CliError, ExitCode, Out};
 use config::{apply_sets, config_of};
 use progress::{finish, progress_sink};
 use resume::resume;
-use stop::watch_ctrl_c;
 
 pub use stop::request_stop;
 pub(crate) use stop::{RUN_LOCK, RUN_MARKER, RunClaim, watch_interrupt, watch_stop_file};
@@ -69,7 +68,7 @@ pub fn train(args: TrainArgs, out: Out) -> Result<(), CliError> {
     }
     crate::engine::init_device(&args.device);
     let stop = Arc::new(AtomicBool::new(false));
-    watch_ctrl_c(stop.clone());
+    watch_interrupt(stop.clone(), "stopping after the current batch (interrupt again to abort)…");
     let nb = Arc::new(AtomicU64::new(0));
     let fresh = args.resume.is_none();
     // `claim` is held until this returns: `folo stop` asks this process only while it is.

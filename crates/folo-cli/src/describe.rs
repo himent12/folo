@@ -66,23 +66,22 @@ fn visible_arg<'a>(cmd: &'a Command, id: &clap::Id) -> Option<&'a Arg> {
 fn arg_conflicts(cmd: &Command, arg: &Arg) -> Vec<String> {
     let mut out = BTreeSet::new();
     let self_id = arg.get_id();
-    for other in cmd.get_arg_conflicts_with(arg) {
+    let mut add = |other: &Arg| {
         if !other.is_hide_set() && other.get_id() != self_id {
             out.insert(arg_label(other));
         }
-    }
-    for other in cmd.get_arguments().filter(|a| !a.is_hide_set() && a.get_id() != self_id) {
+    };
+    cmd.get_arg_conflicts_with(arg).into_iter().for_each(&mut add);
+    for other in cmd.get_arguments() {
         if cmd.get_arg_conflicts_with(other).iter().any(|c| c.get_id() == self_id) {
-            out.insert(arg_label(other));
+            add(other);
         }
     }
-    for group in cmd.get_groups().filter(|g| !(*g).clone().is_multiple()) {
-        if group.get_args().any(|id| id == self_id) {
-            for id in group.get_args().filter(|id| *id != self_id) {
-                if let Some(other) = visible_arg(cmd, id) {
-                    out.insert(arg_label(other));
-                }
-            }
+    for group in
+        cmd.get_groups().filter(|g| !(*g).clone().is_multiple() && g.get_args().any(|id| id == self_id))
+    {
+        for other in group.get_args().filter_map(|id| visible_arg(cmd, id)) {
+            add(other);
         }
     }
     out.into_iter().collect()

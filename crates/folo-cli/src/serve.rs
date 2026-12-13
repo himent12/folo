@@ -217,18 +217,10 @@ impl ListenUrls {
         Self { url, bind: addr.to_string(), show_bind, tls }
     }
 
-    #[cfg(test)]
-    fn from_addr(addr: std::net::SocketAddr, tls: bool) -> Self {
-        Self::from_bind(&addr.ip().to_string(), addr, tls)
-    }
-
     fn banner_line(&self, mock: bool) -> String {
         let mode = if mock { "mock data" } else { "the real store" };
-        if self.show_bind {
-            format!("FOLO {VERSION} serving {mode} on {} (bound to {})", self.url, self.bind)
-        } else {
-            format!("FOLO {VERSION} serving {mode} on {}", self.url)
-        }
+        let tail = if self.show_bind { format!(" (bound to {})", self.bind) } else { String::new() };
+        format!("FOLO {VERSION} serving {mode} on {}{tail}", self.url)
     }
 
     fn listening_record(
@@ -343,12 +335,7 @@ mod tests {
         for (err, must, forbid) in cases {
             assert_eq!(err.code, "bind_failed");
             let h = err.hint.as_deref().unwrap();
-            for s in *must {
-                assert!(h.contains(s), "missing {s:?} in {h}");
-            }
-            for s in *forbid {
-                assert!(!h.contains(s), "unexpected {s:?} in {h}");
-            }
+            assert!(must.iter().all(|s| h.contains(s)) && forbid.iter().all(|s| !h.contains(s)), "{h}");
         }
     }
 
@@ -379,12 +366,8 @@ mod tests {
                 "{host} {addr}"
             );
             let mode = if mock { "mock data" } else { "the real store" };
-            let want_banner = if show_bind {
-                format!("FOLO {VERSION} serving {mode} on {want_url} (bound to {want_bind})")
-            } else {
-                format!("FOLO {VERSION} serving {mode} on {want_url}")
-            };
-            assert_eq!(l.banner_line(mock), want_banner);
+            let tail = if show_bind { format!(" (bound to {want_bind})") } else { String::new() };
+            assert_eq!(l.banner_line(mock), format!("FOLO {VERSION} serving {mode} on {want_url}{tail}"));
             let rec = l.listening_record(mock, None, true, data, tls);
             assert_eq!(
                 (&rec["url"], &rec["api"], &rec["bind"], &rec["tls"]),
@@ -394,7 +377,7 @@ mod tests {
 
         let scoped =
             std::net::SocketAddr::V6(std::net::SocketAddrV6::new("fe80::1234".parse().unwrap(), 7878, 0, 7));
-        let l = ListenUrls::from_addr(scoped, false);
+        let l = ListenUrls::from_bind(&scoped.ip().to_string(), scoped, false);
         assert_eq!(
             (l.show_bind, l.url.as_str(), l.bind.as_str()),
             (false, "http://[fe80::1234%7]:7878", "[fe80::1234%7]:7878")

@@ -7,7 +7,7 @@ use folo_test_support::TestDir;
 use serde_json::{Value, json};
 
 use super::common::{argv, assert_match, s, varr, vs};
-use super::{folo_with, tiny_run};
+use super::{folo_with, run_err_in, run_ok_in, tiny_run};
 
 fn tiny_train(
     cache: &Path,
@@ -26,20 +26,9 @@ fn weights_names_export_and_coco_val() {
     let tiny = tiny_run();
     let (data, root) = (&tiny.data, TestDir::new("cli-pretrained"));
     let (cache, project) = (root.join("cache"), root.join("runs"));
-    let ok = |prefix: &[&str], flags: &str| {
-        let mut a = argv(prefix, flags);
-        a.push("--json");
-        let (code, lines, stderr) = folo_with(&a, Some(&cache));
-        assert_eq!(code, 0, "{a:?}: {stderr}");
-        lines
-    };
+    let ok = |prefix: &[&str], flags: &str| run_ok_in(prefix, flags, Some(&cache));
     let err = |prefix: &[&str], flags: &str, exit: i32, want: &str| {
-        let mut a = argv(prefix, flags);
-        a.push("--json");
-        let (code, lines, _) = folo_with(&a, Some(&cache));
-        let e = lines.last().unwrap()["error"].clone();
-        assert_eq!((code, e["code"].as_str()), (exit, Some(want)), "{a:?}: {e}");
-        e
+        run_err_in(prefix, flags, exit, want, Some(&cache))
     };
 
     let lines = ok(&["weights", "list"], "");

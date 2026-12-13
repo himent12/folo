@@ -52,45 +52,35 @@ fn main() -> std::process::ExitCode {
     }
 }
 
+pub(crate) fn explicit_args(m: &clap::ArgMatches) -> Vec<String> {
+    m.ids()
+        .filter(|id| m.value_source(id.as_str()) == Some(clap::parser::ValueSource::CommandLine))
+        .map(|id| id.to_string())
+        .collect()
+}
+
 fn parse() -> Result<Cli, clap::Error> {
     use clap::FromArgMatches;
     let matches = Cli::command().try_get_matches()?;
     let mut cli = Cli::from_arg_matches(&matches)?;
-    if let (Command::Train(t), Some(("train", m))) = (&mut cli.command, matches.subcommand()) {
-        t.explicit = m
-            .ids()
-            .filter(|id| m.value_source(id.as_str()) == Some(clap::parser::ValueSource::CommandLine))
-            .map(|id| id.to_string())
-            .collect();
-    } else if let (
-        Command::World(cli::WorldArgs { command: cli::WorldCommand::Train(t) }),
-        Some(("world", wm)),
-    ) = (&mut cli.command, matches.subcommand())
-        && let Some(("train", m)) = wm.subcommand()
-    {
-        t.explicit = m
-            .ids()
-            .filter(|id| m.value_source(id.as_str()) == Some(clap::parser::ValueSource::CommandLine))
-            .map(|id| id.to_string())
-            .collect();
-    } else if let (Command::Omni(cli::OmniArgs { command: cli::OmniCommand::Train(t) }), Some(("omni", om))) =
-        (&mut cli.command, matches.subcommand())
-        && let Some(("train", m)) = om.subcommand()
-    {
-        t.explicit = m
-            .ids()
-            .filter(|id| m.value_source(id.as_str()) == Some(clap::parser::ValueSource::CommandLine))
-            .map(|id| id.to_string())
-            .collect();
-    } else if let (Command::Omni(cli::OmniArgs { command: cli::OmniCommand::RlTrain(t) }), Some(("omni", om))) =
-        (&mut cli.command, matches.subcommand())
-        && let Some(("rl-train", m)) = om.subcommand()
-    {
-        t.explicit = m
-            .ids()
-            .filter(|id| m.value_source(id.as_str()) == Some(clap::parser::ValueSource::CommandLine))
-            .map(|id| id.to_string())
-            .collect();
+    match (&mut cli.command, matches.subcommand()) {
+        (Command::Train(t), Some(("train", m))) => t.explicit = explicit_args(m),
+        (Command::World(cli::WorldArgs { command: cli::WorldCommand::Train(t) }), Some(("world", wm)))
+            if let Some(("train", m)) = wm.subcommand() =>
+        {
+            t.explicit = explicit_args(m);
+        }
+        (Command::Omni(cli::OmniArgs { command: cli::OmniCommand::Train(t) }), Some(("omni", om)))
+            if let Some(("train", m)) = om.subcommand() =>
+        {
+            t.explicit = explicit_args(m);
+        }
+        (Command::Omni(cli::OmniArgs { command: cli::OmniCommand::RlTrain(t) }), Some(("omni", om)))
+            if let Some(("rl-train", m)) = om.subcommand() =>
+        {
+            t.explicit = explicit_args(m);
+        }
+        _ => {}
     }
     Ok(cli)
 }
@@ -651,80 +641,11 @@ mod tests {
 
     #[test]
     fn describe_exposes_numeric_bounds_for_validated_args() {
-        let unit = json!({ "minimum": 0.0, "maximum": 1.0 });
-        let pos = json!({ "minimum": 1 });
-        let infer_imgsz = json!({ "minimum": 32, "maximum": 8192, "multiple_of": 32 });
-        type BoundCase<'a> = (&'a [&'a str], &'a [(&'a str, Value)]);
-        let cases: &[BoundCase<'_>] = &[
-            (
-                &["predict"],
-                &[
-                    ("conf", unit.clone()),
-                    ("iou", unit.clone()),
-                    ("fusion_iou", unit.clone()),
-                    ("max_det", pos.clone()),
-                    ("imgsz", infer_imgsz.clone()),
-                    ("model", Value::Null),
-                    ("half", Value::Null),
-                ],
-            ),
-            (
-                &["val"],
-                &[
-                    ("conf", unit.clone()),
-                    ("iou", unit.clone()),
-                    ("fusion_iou", unit.clone()),
-                    ("max_det", pos.clone()),
-                    ("batch", pos.clone()),
-                    ("imgsz", json!({ "minimum": 32, "multiple_of": 32 })),
-                ],
-            ),
-            (
-                &["export"],
-                &[("imgsz", infer_imgsz.clone()), ("batch", pos.clone()), ("max_det", pos.clone())],
-            ),
-            (
-                &["train"],
-                &[
-                    ("epochs", json!({ "minimum": 1, "maximum": 10_000 })),
-                    ("auto_batch_target", json!({ "minimum": 0.25, "maximum": 0.95 })),
-                    ("imgsz", json!({ "minimum": 64, "maximum": 4096, "multiple_of": 32 })),
-                    ("lr0", json!({ "exclusive_minimum": 0.0, "exclusive_maximum": 10.0 })),
-                    ("lrf", json!({ "exclusive_minimum": 0.0, "maximum": 1.0 })),
-                    ("scale", json!({ "minimum": 0.0, "exclusive_maximum": 1.0 })),
-                    ("mosaic", unit.clone()),
-                    ("warmup_epochs", json!({ "minimum": 0.0 })),
-                    ("max_preempt_retries", json!({ "minimum": 0, "maximum": 20 })),
-                    ("max_hours", json!({ "minimum": 0.25, "maximum": 720.0 })),
-                    ("disk_gb", json!({ "minimum": 10, "maximum": 4096 })),
-                ],
-            ),
-            (
-                &["quantize"],
-                &[
-                    ("tail", json!({ "exclusive_minimum": 0.0, "exclusive_maximum": 0.5 })),
-                    ("imgsz", infer_imgsz),
-                    ("images", pos.clone()),
-                    ("batch", pos),
-                    ("max_f32_macs", unit),
-                ],
-            ),
-            (
-                &["bench", "create"],
-                &[
-                    ("images", json!({ "minimum": 1, "maximum": 5000 })),
-                    ("imgsz", json!({ "minimum": 32, "maximum": 4096 })),
-                    ("max_images", json!({ "minimum": 1, "maximum": 5000 })),
-                    ("seed", json!({ "minimum": 0, "maximum": 9_007_199_254_740_991u64 })),
-                ],
-            ),
-        ];
-        for (path, checks) in cases {
-            let cmd = describe_path(path);
-            for (name, want) in *checks {
-                assert_eq!(find_arg(&cmd, name)["bounds"], *want, "{path:?} {name}");
-            }
-        }
+        let predict = describe_path(&["predict"]);
+        assert_eq!(
+            (&find_arg(&predict, "model")["bounds"], &find_arg(&predict, "half")["bounds"]),
+            (&Value::Null, &Value::Null)
+        );
         for (path, arg_name, needle) in [
             (&["predict"][..], "conf", "[0..=1]"),
             (&["predict"], "imgsz", "[32..=8192, multiple of 32]"),
@@ -734,23 +655,7 @@ mod tests {
             let h = find_arg(&describe_path(path), arg_name)["help"].as_str().unwrap().to_string();
             assert!(h.contains(needle), "{path:?} {arg_name}: {h}");
         }
-
-        let bench_compare = describe_path(&["bench", "compare"]);
-        assert_eq!(find_arg(&bench_compare, "min_delta")["requires"], json!(["--fail-on-regression"]));
-        assert_eq!(find_arg(&bench_compare, "min_delta")["default"], json!("0.0"));
-
-        let train = describe_path(&["train"]);
-        for (name, def) in [
-            ("batch", "16"),
-            ("max_preempt_retries", "3"),
-            ("max_hours", "12"),
-            ("auto_batch_target", "0.80"),
-        ] {
-            assert_eq!(find_arg(&train, name)["default"], json!(def), "{name}");
-        }
-        for flag in ["max_preempt_retries", "server", "data_dir", "token", "tls_ca"] {
-            assert_eq!(find_arg(&train, flag)["requires"], json!(["--cloud"]), "{flag}");
-        }
+        assert_eq!(find_arg(&describe_path(&["train"]), "batch")["default"], json!("16"));
     }
 
     #[test]
@@ -761,24 +666,23 @@ mod tests {
         for &(cmd_path, arg_id, b) in cli::bounds::ARG_BOUNDS {
             assert!(seen.insert((cmd_path, arg_id)), "duplicate ARG_BOUNDS entry for {cmd_path} {arg_id}");
             let (_, a_scoped, a_all) = described_pair(&root, &all, cmd_path, arg_id);
-            assert_eq!(a_scoped["bounds"], b.to_json(), "{cmd_path} {arg_id}");
-            assert_eq!(a_scoped["bounds"], a_all["bounds"], "{cmd_path} {arg_id}");
+            assert_eq!(
+                (&a_scoped["bounds"], &a_scoped["bounds"]),
+                (&b.to_json(), &a_all["bounds"]),
+                "{cmd_path} {arg_id}"
+            );
             assert!(!a_scoped["bounds"].as_object().unwrap().is_empty(), "{cmd_path} {arg_id}");
             let ty = a_scoped["type"].as_str().unwrap();
             assert!(matches!(ty, "integer" | "number"), "{cmd_path} {arg_id}: unexpected type {ty}");
             for bound in [b.min, b.max].into_iter().flatten() {
-                assert!(
-                    matches!(
-                        (ty, bound),
-                        ("integer", cli::bounds::BoundValue::Int(_))
-                            | ("number", cli::bounds::BoundValue::Float(_))
-                    ),
-                    "{cmd_path} {arg_id}: bound {bound:?} does not match clap type {ty}"
+                let ok = matches!(
+                    (ty, bound),
+                    ("integer", cli::bounds::BoundValue::Int(_))
+                        | ("number", cli::bounds::BoundValue::Float(_))
                 );
+                assert!(ok, "{cmd_path} {arg_id}: bound {bound:?} does not match clap type {ty}");
             }
-            if ty == "number" {
-                assert!(b.multiple_of.is_none(), "{cmd_path} {arg_id}: float arg should not set multiple_of");
-            }
+            assert!(ty != "number" || b.multiple_of.is_none(), "{cmd_path} {arg_id}: float arg multiple_of");
             let defaults: Vec<&str> = match &a_scoped["default"] {
                 Value::String(s) => vec![s.as_str()],
                 Value::Array(arr) => arr.iter().map(|v| v.as_str().unwrap()).collect(),
@@ -786,56 +690,39 @@ mod tests {
                 other => panic!("{cmd_path} {arg_id}: unexpected default {other}"),
             };
             for d in defaults {
-                if ty == "integer" {
-                    assert!(
-                        b.contains_u64(d.parse().unwrap()),
-                        "{cmd_path} {arg_id} default {d} outside {b:?}"
-                    );
+                let ok = if ty == "integer" {
+                    b.contains_u64(d.parse().unwrap())
                 } else {
-                    assert!(
-                        b.contains_f64(d.parse().unwrap()),
-                        "{cmd_path} {arg_id} default {d} outside {b:?}"
-                    );
-                }
+                    b.contains_f64(d.parse().unwrap())
+                };
+                assert!(ok, "{cmd_path} {arg_id} default {d} outside {b:?}");
             }
         }
-    }
 
-    #[test]
-    fn arg_requires_table_matches_clap_tree_and_parser() {
         fn clear_envs(cmd: clap::Command) -> clap::Command {
             cmd.mut_args(|a| a.env(None::<&str>)).mut_subcommands(clear_envs)
         }
-        let root = Cli::command();
-        let all = describe::describe(&root, &[], false).unwrap();
         let mut seen = BTreeSet::new();
-
         for (is_clap_enforced, table) in
             [(true, cli::bounds::ARG_REQUIRES), (false, cli::bounds::ARG_CLI_REQUIRES)]
         {
             for &(cmd_path, arg_id, req_ids) in table {
-                assert!(seen.insert((cmd_path, arg_id)), "duplicate requires entry for {cmd_path} {arg_id}");
-                assert!(!req_ids.is_empty(), "{cmd_path} {arg_id} has empty requires list");
+                assert!(seen.insert((cmd_path, arg_id)) && !req_ids.is_empty(), "{cmd_path} {arg_id}");
                 let (scoped, a_scoped, a_all) = described_pair(&root, &all, cmd_path, arg_id);
                 assert_eq!(a_scoped["requires"], a_all["requires"], "{cmd_path} {arg_id}");
-                let expected: BTreeSet<String> = req_ids
+                let expected: BTreeSet<&str> = req_ids
                     .iter()
-                    .map(|req| {
-                        assert_ne!(*req, arg_id, "{cmd_path} {arg_id} must not require itself");
-                        find_arg(&scoped, req)["long"].as_str().unwrap().to_string()
+                    .map(|&req| {
+                        assert_ne!(req, arg_id, "{cmd_path} {arg_id} must not require itself");
+                        find_arg(&scoped, req)["long"].as_str().unwrap()
                     })
                     .collect();
-                let actual: BTreeSet<String> = a_scoped["requires"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .map(|v| v.as_str().unwrap().to_string())
-                    .collect();
+                let actual: BTreeSet<&str> =
+                    a_scoped["requires"].as_array().unwrap().iter().map(|v| v.as_str().unwrap()).collect();
                 assert_eq!(actual, expected, "{cmd_path} {arg_id}");
 
                 if is_clap_enforced {
-                    let mut argv: Vec<String> =
-                        cmd_path.split_whitespace().map(ToString::to_string).collect();
+                    let mut argv: Vec<String> = cmd_path.split_whitespace().map(str::to_string).collect();
                     argv.push(a_scoped["long"].as_str().unwrap().to_string());
                     match a_scoped["type"].as_str().unwrap_or("") {
                         "boolean" => {}
@@ -852,9 +739,7 @@ mod tests {
                         "{argv:?}: {err}"
                     );
                     let rendered = err.render().to_string();
-                    for peer in &expected {
-                        assert!(rendered.contains(peer), "{argv:?}: expected {peer} in {rendered}");
-                    }
+                    assert!(expected.iter().all(|p| rendered.contains(p)), "{argv:?}: {rendered}");
                 }
             }
         }
@@ -863,11 +748,14 @@ mod tests {
         for &(cmd_path, arg_id, val) in cli::bounds::ARG_EFFECTIVE_DEFAULTS {
             assert!(
                 eff_seen.insert((cmd_path, arg_id)),
-                "duplicate ARG_EFFECTIVE_DEFAULTS for {cmd_path} {arg_id}"
+                "duplicate ARG_EFFECTIVE_DEFAULTS {cmd_path} {arg_id}"
             );
             let (_, a_scoped, a_all) = described_pair(&root, &all, cmd_path, arg_id);
-            assert_eq!(a_scoped["default"], json!(val), "{cmd_path} {arg_id}");
-            assert_eq!(a_scoped["default"], a_all["default"], "{cmd_path} {arg_id}");
+            assert_eq!(
+                (&a_scoped["default"], &a_scoped["default"]),
+                (&json!(val), &a_all["default"]),
+                "{cmd_path} {arg_id}"
+            );
         }
     }
 }

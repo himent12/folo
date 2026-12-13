@@ -27,11 +27,7 @@ pub(super) fn parse_train(argv: &[&str]) -> TrainArgs {
     if let Ok(matches) = Cli::command().try_get_matches_from(argv)
         && let Some(("train", m)) = matches.subcommand()
     {
-        args.explicit = m
-            .ids()
-            .filter(|id| m.value_source(id.as_str()) == Some(clap::parser::ValueSource::CommandLine))
-            .map(|id| id.to_string())
-            .collect();
+        args.explicit = crate::explicit_args(m);
     }
     args
 }
@@ -168,12 +164,18 @@ fn teacher_flag_and_distill_keys() {
             && c.bn_freeze_close_mosaic
             && (c.cls_lr_close_scale - 0.333).abs() < 1e-9
     );
-    assert_eq!(
-        (c.loss.mal_gamma, c.loss.nwd_weight, c.loss.tal.nwd_weight, c.loss.tal.eps_free),
-        (1.5, 0.5, 0.5, true)
-    );
     let d = c.distill.unwrap();
-    assert_eq!((d.bckd_gamma, d.gt_verify), (1.5, true));
+    assert_eq!(
+        (
+            c.loss.mal_gamma,
+            c.loss.nwd_weight,
+            c.loss.tal.nwd_weight,
+            c.loss.tal.eps_free,
+            d.bckd_gamma,
+            d.gt_verify
+        ),
+        (1.5, 0.5, 0.5, true, 1.5, true)
+    );
     assert_eq!(apply(TrainConfig::default(), &["distill.cls_gain=1"]).unwrap_err().code, "invalid_config");
 
     let w = apply(
@@ -187,10 +189,15 @@ fn teacher_flag_and_distill_keys() {
         ],
     )
     .unwrap();
-    assert_eq!(w.musgd.ortho, folo_nn::optim::MuonOrtho::Polar3Cs9);
     assert_eq!(
-        (w.ema_mode, w.loss.box_loss, w.loss.dfl_crps_weight, w.loss.cls_loss),
-        (folo_nn::EmaMode::Power, BoxLossKind::Saeiou, 0.25, ClsLossKind::Vfl)
+        (w.musgd.ortho, w.ema_mode, w.loss.box_loss, w.loss.dfl_crps_weight, w.loss.cls_loss),
+        (
+            folo_nn::optim::MuonOrtho::Polar3Cs9,
+            folo_nn::EmaMode::Power,
+            BoxLossKind::Saeiou,
+            0.25,
+            ClsLossKind::Vfl
+        )
     );
     assert!(w.loss.validate_params().is_ok());
     assert_eq!(
@@ -205,9 +212,7 @@ fn resume_overrides_the_teacher() {
     wr(dir.join("t.folo"), b"x");
     let file = folo_api::json::path(dir.join("t.folo"));
     let args = |extra: &[&str]| {
-        let mut argv = vec!["folo", "train", "--resume", "r/weights/last.folo"];
-        argv.extend_from_slice(extra);
-        parse_train(&argv)
+        parse_train(&[&["folo", "train", "--resume", "r/weights/last.folo"][..], extra].concat())
     };
     let plain = TrainConfig::default();
     let mut tuned = folo_vision::DistillConfig::new("folo-s-coco");
@@ -224,19 +229,14 @@ fn resume_overrides_the_teacher() {
     assert_eq!((d.teacher.as_str(), d.cls_gain, d.temperature), (file.as_str(), 0.25, 3.0));
     let d = resume_distill(&args(&["--set", "distill.dfl_gain=0"]), &distilled).unwrap().unwrap();
     assert_eq!((d.teacher.as_str(), d.dfl_gain), ("folo-s-coco", 0.0));
-    assert!(
-        resume_distill(&args(&["--set", "distill.dfl_gain=1"]), &plain)
-            .unwrap_err()
-            .message
-            .contains("--teacher")
-    );
-    assert!(
-        resume_distill(&args(&["--teacher", &file, "--set", "distill.temperature=0"]), &plain)
-            .unwrap_err()
-            .message
-            .contains("distill.temperature")
-    );
-    assert!(resume_distill(&args(&["--teacher", "no/such/teacher.folo"]), &plain).is_err());
+    for (extra, cfg, needle) in [
+        (&["--set", "distill.dfl_gain=1"][..], &plain, "--teacher"),
+        (&["--teacher", &file, "--set", "distill.temperature=0"], &plain, "distill.temperature"),
+        (&["--teacher", "no/such/teacher.folo"], &plain, ""),
+    ] {
+        let msg = resume_distill(&args(extra), cfg).unwrap_err().message;
+        assert!(msg.contains(needle), "{extra:?}: {msg}");
+    }
 }
 
 #[test]
@@ -273,16 +273,16 @@ const COMPLETED: &str = "{\"event\":\"status\",\"status\":\"completed\",\"error\
 
 #[test]
 fn stop_and_claim_lifecycle_and_safety() {
-    // Refuses folders folo train did not make.
+    let stop = |p: &std::path::Path| p.join("stop");
     let root = TestDir::new("stop-lifecycle");
     let other = root.join("other");
     std::fs::create_dir_all(other.join("weights")).unwrap();
     wr(other.join("config.json"), r#"{"app":"unrelated settings"}"#);
     wr(other.join("metrics.jsonl"), "{\"step\":1,\"loss\":0.5}\n");
-    wr(other.join("stop"), b"keep these bytes");
+    wr(stop(&other), b"keep these bytes");
     assert_eq!(stop_code(&other).as_deref(), Some("run_not_found"));
-    assert_eq!(std::fs::read(other.join("stop")).unwrap(), b"keep these bytes");
-    std::fs::remove_file(other.join("stop")).unwrap();
+    assert_eq!(std::fs::read(stop(&other)).unwrap(), b"keep these bytes");
+    std::fs::remove_file(stop(&other)).unwrap();
     assert_eq!(stop_code(&other).as_deref(), Some("run_not_found"));
     assert_eq!(std::fs::read_dir(&other).unwrap().count(), 3);
 
@@ -294,8 +294,7 @@ fn stop_and_claim_lifecycle_and_safety() {
     {
         let (dir, claim) = run_folder(&root, name, &log);
         drop(claim);
-        assert_eq!(stop_code(&dir).as_deref(), Some("run_not_active"), "{name}");
-        assert!(!dir.join("stop").exists(), "{name}");
+        assert!(stop_code(&dir).as_deref() == Some("run_not_active") && !stop(&dir).exists(), "{name}");
     }
     #[cfg(windows)]
     {
@@ -304,42 +303,34 @@ fn stop_and_claim_lifecycle_and_safety() {
         drop(claim);
         let _held =
             std::fs::OpenOptions::new().read(true).share_mode(0).open(dir.join("metrics.jsonl")).unwrap();
-        assert_eq!(stop_code(&dir).as_deref(), Some("run_not_active"));
-        assert!(!dir.join("stop").exists());
+        assert!(stop_code(&dir).as_deref() == Some("run_not_active") && !stop(&dir).exists());
     }
 
     // Follows trainer process lifetime and idempotent double-stop.
     let (dir, claim) = super::reserve_dir(&root, "setup").unwrap();
-    assert_eq!(stop_code(&dir), None);
-    assert!(dir.join("stop").is_file() && RunClaim::take(&dir).unwrap().is_none());
-    wr(dir.join("stop"), b"pending");
-    assert_eq!(stop_code(&dir), None);
-    assert_eq!(std::fs::read(dir.join("stop")).unwrap(), b"pending");
+    assert!(stop_code(&dir).is_none() && stop(&dir).is_file() && RunClaim::take(&dir).unwrap().is_none());
+    wr(stop(&dir), b"pending");
+    assert!(stop_code(&dir).is_none() && std::fs::read(stop(&dir)).unwrap() == b"pending");
     drop(claim);
-    assert!(
-        !dir.join("stop").exists()
-            && stop_code(&dir).as_deref() == Some("run_not_active")
-            && !dir.join("stop").exists()
-    );
-    wr(dir.join("stop"), b"stop\n");
-    assert_eq!(stop_code(&dir).as_deref(), Some("run_not_active"));
-    assert!(!dir.join("stop").exists());
-    wr(dir.join("stop"), b"stop\n");
+    assert!(!stop(&dir).exists() && stop_code(&dir).as_deref() == Some("run_not_active"));
+    assert!(!stop(&dir).exists());
+    wr(stop(&dir), b"stop\n");
+    assert!(stop_code(&dir).as_deref() == Some("run_not_active") && !stop(&dir).exists());
+    wr(stop(&dir), b"stop\n");
     let resumed = RunClaim::take(&dir).unwrap().expect("free");
-    assert!(!dir.join("stop").exists() && stop_code(&dir).is_none());
+    assert!(!stop(&dir).exists() && stop_code(&dir).is_none());
     drop(resumed);
 
     // Late confirm_request retracts stale stop file; active claim keeps it.
     let (late, claim) = run_folder(&root, "late", STEP);
     drop(claim);
     super::stop::write_request(&late).unwrap();
-    assert!(late.join("stop").is_file());
-    assert_eq!(super::stop::confirm_request(&late, Out { json: false }).unwrap_err().code, "run_not_active");
-    assert!(!late.join("stop").exists());
+    assert!(stop(&late).is_file());
+    let confirm = || super::stop::confirm_request(&late, Out { json: false });
+    assert!(confirm().unwrap_err().code == "run_not_active" && !stop(&late).exists());
     let claim = RunClaim::take(&late).unwrap().expect("free");
     super::stop::write_request(&late).unwrap();
-    super::stop::confirm_request(&late, Out { json: false }).unwrap();
-    assert!(late.join("stop").is_file());
+    assert!(confirm().is_ok() && stop(&late).is_file());
     drop(claim);
 }
 
@@ -451,17 +442,24 @@ fn server_cli_commands_train_the_servers_config() {
     }
 }
 
+fn to_cfg_args(args: TrainArgs) -> TrainConfig {
+    apply_sets(
+        config_of(&args, "r".into(), "d".into(), args.model.clone(), folo_vision::model::HeadMode::O2m),
+        &args.set,
+    )
+    .unwrap()
+}
+
+fn to_cfg(cmd: &str) -> TrainConfig {
+    to_cfg_args(parse_train_cmd(cmd))
+}
+
 #[test]
 fn folo2_cli_recipe_defaults_and_set_overrides() {
     use folo_nn::optim::MuonGeoMode;
     use folo_vision::loss::BoxLossKind;
-    use folo_vision::model::HeadMode;
 
-    let to_cfg = |args: TrainArgs| {
-        apply_sets(config_of(&args, "r".into(), "d".into(), args.model.clone(), HeadMode::O2m), &args.set)
-            .unwrap()
-    };
-    let v2 = |extra: &str| to_cfg(parse_train_cmd(&format!("folo train --data d --model folo2-n {extra}")));
+    let v2 = |extra: &str| to_cfg(&format!("folo train --data d --model folo2-n {extra}"));
 
     let def = v2("");
     assert_eq!(
@@ -489,11 +487,9 @@ fn folo2_cli_recipe_defaults_and_set_overrides() {
     let tiny = "--device cpu --epochs 1 --batch 2 --imgsz 64 --workers 1";
     let set_adam = v2(&format!("{tiny} --set optimizer=adamw"));
     assert!(!set_adam.decoupled_wd && !set_adam.cautious_wd && set_adam.weight_decay == 0.0005);
-
     let set_adam_wd = v2("--set optimizer=adamw --set weight_decay=0.001");
     assert!(!set_adam_wd.decoupled_wd && !set_adam_wd.cautious_wd && set_adam_wd.weight_decay == 0.001);
     assert!(v2("--set optimizer=adamw --set cautious_wd=true").cautious_wd);
-
     let set_musgd = v2("--optimizer adamw --set optimizer=musgd");
     assert!(
         set_musgd.decoupled_wd
@@ -516,7 +512,14 @@ fn folo2_cli_recipe_defaults_and_set_overrides() {
     let val_ds: std::sync::Arc<dyn folo_data::Dataset> = std::sync::Arc::new(
         folo_data::synthetic::SyntheticDataset::new(synth, folo_data::Split::Val).unwrap(),
     );
-    for cfg in [set_adam, set_r3] {
+    let v1_set_adam =
+        to_cfg("folo train --data d --model folo-n --imgsz 64 --batch 2 --epochs 1 --set optimizer=adamw");
+    assert!(
+        !v1_set_adam.decoupled_wd
+            && !v1_set_adam.cautious_wd
+            && (v1_set_adam.weight_decay - 0.0005).abs() < 1e-12
+    );
+    for cfg in [set_adam, set_r3, v1_set_adam] {
         let data = folo_vision::TrainData {
             train: train_ds.clone(),
             val: val_ds.clone(),
@@ -525,6 +528,8 @@ fn folo2_cli_recipe_defaults_and_set_overrides() {
         let trainer = folo_vision::Trainer::new(cfg, data, folo_vision::TrainOptions::default()).unwrap();
         assert_eq!(trainer.optimizer().kind, folo_nn::optim::OptimKind::AdamW);
     }
+    let v1_set_musgd = to_cfg("folo train --data d --model folo-n --optimizer adamw --set optimizer=musgd");
+    assert!(v1_set_musgd.decoupled_wd && v1_set_musgd.cautious_wd);
 
     let dir = TestDir::new("cli-v2-wd-eff");
     let mut rec = TrainConfig::for_arch("folo2-n");
@@ -537,53 +542,9 @@ fn folo2_cli_recipe_defaults_and_set_overrides() {
     );
     let cmd = folo_server::cli::with_recorded_v2_recipe(cmd, &api, Some("folo2-n"), &dir);
     let argv: Vec<&str> = cmd.argv.iter().map(String::as_str).collect();
-    let replayed = to_cfg(parse_train(&argv));
+    let replayed = to_cfg_args(parse_train(&argv));
     assert_eq!(replayed.wd_eff, Some(0.006), "{}", cmd.cli);
     assert!((replayed.effective_wd(replayed.accumulate()) - 0.006).abs() < 1e-12, "{}", cmd.cli);
-
-    // Switching optimizer via `--set optimizer=...` aligns cautious weight-decay defaults on v1 (`folo-n`) too.
-    let v1_set_adam = to_cfg(parse_train(&[
-        "folo",
-        "train",
-        "--data",
-        "d",
-        "--model",
-        "folo-n",
-        "--imgsz",
-        "64",
-        "--batch",
-        "2",
-        "--epochs",
-        "1",
-        "--set",
-        "optimizer=adamw",
-    ]));
-    assert!(
-        !v1_set_adam.decoupled_wd
-            && !v1_set_adam.cautious_wd
-            && (v1_set_adam.weight_decay - 0.0005).abs() < 1e-12
-    );
-    let v1_data = folo_vision::TrainData {
-        train: train_ds,
-        val: val_ds,
-        classes: vec!["circle".into(), "square".into()],
-    };
-    let v1_trainer =
-        folo_vision::Trainer::new(v1_set_adam, v1_data, folo_vision::TrainOptions::default()).unwrap();
-    assert_eq!(v1_trainer.optimizer().kind, folo_nn::optim::OptimKind::AdamW);
-    let v1_set_musgd = to_cfg(parse_train(&[
-        "folo",
-        "train",
-        "--data",
-        "d",
-        "--model",
-        "folo-n",
-        "--optimizer",
-        "adamw",
-        "--set",
-        "optimizer=musgd",
-    ]));
-    assert!(v1_set_musgd.decoupled_wd && v1_set_musgd.cautious_wd);
 }
 
 #[test]
@@ -606,14 +567,8 @@ fn check_run_name_blocks_traversal_and_blank_names() {
         );
     }
     for bad in ["", "   ", ".", "..", "../escape", "sub/run", "a\nb", "a\0b"] {
-        assert_eq!(
-            (
-                super::check_run_name(bad).unwrap_err().exit,
-                super::check_run_name(bad).unwrap_err().code.as_str()
-            ),
-            (ExitCode::Usage, "invalid_config"),
-            "{bad:?}"
-        );
+        let err = super::check_run_name(bad).unwrap_err();
+        assert_eq!((err.exit, err.code.as_str()), (ExitCode::Usage, "invalid_config"), "{bad:?}");
     }
     #[cfg(windows)]
     for bad in [r"sub\run", "a:stream", "baseline:aug2", "baseline ", "bad<name>", "trailing.", "NUL"] {
@@ -624,14 +579,7 @@ fn check_run_name_blocks_traversal_and_blank_names() {
 
 #[test]
 fn lr_schedule_flag_and_train_recipe_set_keys() {
-    use folo_vision::model::HeadMode;
     use folo_vision::train::{LrScheduleKind, WsdTailKind};
-
-    let to_cfg = |cmd: &str| {
-        let args = parse_train_cmd(cmd);
-        apply_sets(config_of(&args, "r".into(), "d".into(), args.model.clone(), HeadMode::O2m), &args.set)
-            .unwrap()
-    };
 
     for (flag, want) in [
         ("linear", LrScheduleKind::Linear),
@@ -642,57 +590,45 @@ fn lr_schedule_flag_and_train_recipe_set_keys() {
         ("cosine_restarts", LrScheduleKind::CosineRestarts),
         ("cosine-restarts", LrScheduleKind::CosineRestarts),
     ] {
-        let c = to_cfg(&format!("folo train --data d --lr-schedule {flag}"));
-        assert_eq!(c.effective_lr_schedule(), want, "{flag}");
+        assert_eq!(
+            to_cfg(&format!("folo train --data d --lr-schedule {flag}")).effective_lr_schedule(),
+            want,
+            "{flag}"
+        );
     }
-
-    // `--lr-schedule` conflicts with `--cos-lr`.
     assert!(
         Cli::try_parse_from(["folo", "train", "--data", "d", "--cos-lr", "--lr-schedule", "wsd"]).is_err()
     );
-
-    // `--cos-lr --set lr_schedule=linear` clears `cos_lr` so linear takes effect.
     let reset = to_cfg("folo train --data d --cos-lr --set lr_schedule=linear");
     assert_eq!((reset.cos_lr, reset.effective_lr_schedule()), (false, LrScheduleKind::Linear));
 
-    // All new recipe keys work via `--set`.
     let c = to_cfg(
         "folo train --data d --model folo2-n \
-         --set lr_schedule=wsd --set wsd_decay_fraction=0.25 --set wsd_tail=sqrt \
-         --set restarts_cycles=3 --set v2_plus=true --set v2_iou_head=true \
-         --set v2_spd_stem=false --set v2_fullpad=false --set iou_loss_gain=1.25 \
-         --set transfer_load_ema=true --set transfer_bias_lr_cap=0.01 \
-         --set ema_bn_recalibrate_batches=32",
+             --set lr_schedule=wsd --set wsd_decay_fraction=0.25 --set wsd_tail=sqrt \
+             --set restarts_cycles=3 --set v2_plus=true --set v2_iou_head=true \
+             --set v2_spd_stem=false --set v2_fullpad=false --set iou_loss_gain=1.25 \
+             --set transfer_load_ema=true --set transfer_bias_lr_cap=0.01 \
+             --set ema_bn_recalibrate_batches=32",
     );
-    assert_eq!(c.lr_schedule, LrScheduleKind::Wsd);
-    assert!((c.wsd_decay_fraction - 0.25).abs() < 1e-6);
-    assert_eq!((c.wsd_tail, c.restarts_cycles), (WsdTailKind::Sqrt, 3));
+    assert_eq!((c.lr_schedule, c.wsd_tail, c.restarts_cycles), (LrScheduleKind::Wsd, WsdTailKind::Sqrt, 3));
+    assert!((c.wsd_decay_fraction - 0.25).abs() < 1e-6 && (c.iou_loss_gain - 1.25).abs() < 1e-6);
     assert_eq!(
         (c.v2_plus, c.v2_iou_head, c.v2_spd_stem, c.v2_fullpad),
         (Some(true), Some(true), Some(false), Some(false))
     );
-    assert!((c.iou_loss_gain - 1.25).abs() < 1e-6);
-    assert!(c.transfer_load_ema);
-    assert_eq!(c.transfer_bias_lr_cap, Some(0.01));
-    assert_eq!(c.ema_bn_recalibrate_batches, 32);
+    assert_eq!(
+        (c.transfer_load_ema, c.transfer_bias_lr_cap, c.ema_bn_recalibrate_batches),
+        (true, Some(0.01), 32)
+    );
     c.validate().unwrap();
 
-    // Resume flag checking validates `--lr-schedule`.
     let stored_wsd = TrainConfig { lr_schedule: LrScheduleKind::Wsd, ..TrainConfig::default() };
-    assert!(
+    let chk = |s: &str| {
         check_resume_flags(
-            &parse_train_cmd("folo train --resume r/weights/last.folo --lr-schedule wsd"),
+            &parse_train_cmd(&format!("folo train --resume r/weights/last.folo --lr-schedule {s}")),
             &stored_wsd,
         )
-        .is_ok()
-    );
-    assert_eq!(
-        check_resume_flags(
-            &parse_train_cmd("folo train --resume r/weights/last.folo --lr-schedule cosine"),
-            &stored_wsd,
-        )
-        .unwrap_err()
-        .code,
-        "invalid_config"
-    );
+    };
+    assert!(chk("wsd").is_ok());
+    assert_eq!(chk("cosine").unwrap_err().code, "invalid_config");
 }

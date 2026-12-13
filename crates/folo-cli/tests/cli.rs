@@ -145,8 +145,29 @@ fn doctor_reports_folo_wasm_in_the_web_dir() {
 }
 
 #[test]
-fn a_command_group_without_its_command_is_usage() {
+fn usage_errors_hints_and_help() {
     assert!(vs(&folo_err(&["bench", "--json"], 2, "usage")["message"]).contains("run, status"));
+    folo_err(&["no-such-command", "--json"], 2, "usage");
+    assert_eq!((folo(&["serve", "--port", "nope"]).0, folo(&["train"]).0), (2, 2));
+    let (code, stdout, _) = folo(&["--help"]);
+    assert!(code == 0 && stdout.contains("serve"));
+
+    for flags in [
+        "val --model none.folo --data none --fusion dfl --fusion-iou NaN",
+        "val --model none.folo --data none --fusion-iou 1.5",
+        "predict --model none.folo a.jpg --fusion vote --fusion-iou=-0.1",
+    ] {
+        assert!(vs(&cmd_err(&[], flags, 2, "usage")["message"]).contains("--fusion-iou"));
+    }
+    for (flags, want) in [("dataset stats", "<PATH>"), ("train", "--data"), ("predict a.jpg", "--model")] {
+        let e = cmd_err(&[], flags, 2, "usage");
+        let msg = vs(&e["message"]);
+        assert!(msg.contains(want) && !msg.contains('\n') && !msg.contains("Usage:"), "{flags}: {msg}");
+    }
+    let e = cmd_err(&[], "train --batc 2", 2, "usage");
+    let hint = vs(&e["hint"]);
+    assert!(hint.contains("`--batch`") && hint.contains("`folo train --help`"));
+    assert!(hint.contains("`folo describe train --json`"));
 }
 
 #[test]
@@ -163,34 +184,6 @@ fn missing_files_exit_3() {
         let (exit, stdout, stderr) = run.join().unwrap();
         let got = json_lines(&stdout).last().unwrap()["error"]["code"].clone();
         assert_eq!((exit, got), (3, json!(code)), "{args:?}: {stderr}");
-    }
-}
-
-#[test]
-fn usage_errors_exit_2() {
-    folo_err(&["no-such-command", "--json"], 2, "usage");
-    assert_eq!((folo(&["serve", "--port", "nope"]).0, folo(&["train"]).0), (2, 2));
-    let (code, stdout, _) = folo(&["--help"]);
-    assert!(code == 0 && stdout.contains("serve"));
-}
-
-#[test]
-fn fusion_iou_out_of_range_is_a_usage_error() {
-    for flags in [
-        "val --model none.folo --data none --fusion dfl --fusion-iou NaN",
-        "val --model none.folo --data none --fusion-iou 1.5",
-        "predict --model none.folo a.jpg --fusion vote --fusion-iou=-0.1",
-    ] {
-        assert!(vs(&cmd_err(&[], flags, 2, "usage")["message"]).contains("--fusion-iou"));
-    }
-}
-
-#[test]
-fn usage_errors_name_the_missing_argument() {
-    for (flags, want) in [("dataset stats", "<PATH>"), ("train", "--data"), ("predict a.jpg", "--model")] {
-        let e = cmd_err(&[], flags, 2, "usage");
-        let msg = vs(&e["message"]);
-        assert!(msg.contains(want) && !msg.contains('\n') && !msg.contains("Usage:"), "{flags}: {msg}");
     }
 }
 
@@ -367,14 +360,6 @@ fn serve_refuses_foreign_hosts_on_loopback() {
     drop(served);
     let (code, stdout, _) = folo(&["describe", "serve", "--json"]);
     assert!(code == 0 && (stdout.contains("\"allow-host\"") || stdout.contains("--allow-host")));
-}
-
-#[test]
-fn usage_json_errors_preserve_suggestions_and_scoped_help() {
-    let e = cmd_err(&[], "train --batc 2", 2, "usage");
-    let hint = vs(&e["hint"]);
-    assert!(hint.contains("`--batch`") && hint.contains("`folo train --help`"));
-    assert!(hint.contains("`folo describe train --json`"));
 }
 
 #[test]

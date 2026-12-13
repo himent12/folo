@@ -102,15 +102,6 @@ fn match_label(m: BenchConditionMatch) -> &'static str {
     }
 }
 
-fn pair_status<T>(a: Option<T>, b: Option<T>) -> &'static str {
-    match (a.is_some(), b.is_some()) {
-        (true, true) => "shared",
-        (true, false) => "baseline_only",
-        (false, true) => "candidate_only",
-        (false, false) => "unmeasured",
-    }
-}
-
 fn render_table(r: &BenchCompareResult) -> String {
     let (b, c, a) = (&r.baseline, &r.candidate, &r.accuracy);
     let mut s = String::new();
@@ -331,6 +322,20 @@ impl Csv {
     fn vals(&mut self, sec: &str, m: &str, st: &str, v: [Option<f32>; 3], u: &str, n: &str) {
         self.row([sec, m, st, &f4(v[0]), &f4(v[1]), &f4(v[2]), u, n]);
     }
+
+    fn vals3(&mut self, sec: &str, m: &str, v: [f32; 3], u: &str, n: &str) {
+        self.vals(sec, m, "shared", v.map(Some), u, n);
+    }
+
+    fn pair(&mut self, sec: &str, m: &str, v: [Option<f32>; 3], u: &str, n: &str) {
+        let st = match (v[0].is_some(), v[1].is_some()) {
+            (true, true) => "shared",
+            (true, false) => "baseline_only",
+            (false, true) => "candidate_only",
+            (false, false) => "unmeasured",
+        };
+        self.vals(sec, m, st, v, u, n);
+    }
 }
 
 fn render_csv(r: &BenchCompareResult) -> String {
@@ -340,20 +345,12 @@ fn render_csv(r: &BenchCompareResult) -> String {
     let (bn, cn) = (format!("{} ({})", b.name, b.entry_id), format!("{} ({})", c.name, c.entry_id));
     csv.row(["meta", "entry", "shared", &bn, &cn, "", "", "baseline vs candidate"]);
     let vs = format!("{} vs {}", b.entry_id, c.entry_id);
-    csv.vals(
-        "overall",
-        "score",
-        "shared",
-        [Some(b.score), Some(c.score), Some(r.score_delta)],
-        "points",
-        &vs,
-    );
+    csv.vals3("overall", "score", [b.score, c.score, r.score_delta], "points", &vs);
     let ci = if a.ci_overlap { "ci_overlap=true" } else { "ci_overlap=false" };
-    csv.vals(
+    csv.vals3(
         "accuracy",
         "map50_95",
-        "shared",
-        [Some(a.baseline_map50_95), Some(a.candidate_map50_95), Some(a.map50_95_delta)],
+        [a.baseline_map50_95, a.candidate_map50_95, a.map50_95_delta],
         "ratio",
         ci,
     );
@@ -375,36 +372,17 @@ fn render_csv(r: &BenchCompareResult) -> String {
     if let Some(sp) = &r.speed {
         let st = if sp.delta_ms_per_image.is_some() { "shared" } else { "partial" };
         let note = sp.speedup.map_or_else(String::new, |x| format!("speedup={x:.3}x"));
-        csv.vals(
-            "speed",
-            "ms_per_image",
-            st,
-            [sp.baseline_ms_per_image, sp.candidate_ms_per_image, sp.delta_ms_per_image],
-            "ms",
-            &note,
-        );
+        let v = [sp.baseline_ms_per_image, sp.candidate_ms_per_image, sp.delta_ms_per_image];
+        csv.vals("speed", "ms_per_image", st, v, "ms", &note);
     }
     for ax in &r.axes {
         let w = format!("weight={:.2}", ax.weight);
-        csv.vals(
-            "axis",
-            ax.axis.as_str(),
-            pair_status(ax.baseline, ax.candidate),
-            [ax.baseline, ax.candidate, ax.delta],
-            "ratio",
-            &w,
-        );
+        csv.pair("axis", ax.axis.as_str(), [ax.baseline, ax.candidate, ax.delta], "ratio", &w);
     }
     for x in &r.conditions {
-        let w = format!("weight={:.2}", x.weight);
-        csv.vals(
-            "condition",
-            &x.condition,
-            match_label(x.match_kind),
-            [x.baseline_retention, x.candidate_retention, x.retention_delta],
-            "retention",
-            &w,
-        );
+        let (w, st) = (format!("weight={:.2}", x.weight), match_label(x.match_kind));
+        let v = [x.baseline_retention, x.candidate_retention, x.retention_delta];
+        csv.vals("condition", &x.condition, st, v, "retention", &w);
         for sv in &x.severities {
             let metric = format!("{}@s{}", x.condition, sv.severity);
             let note = format!(
@@ -413,14 +391,8 @@ fn render_csv(r: &BenchCompareResult) -> String {
                 f4(sv.candidate_map50_95),
                 f4(sv.map50_95_delta)
             );
-            csv.vals(
-                "condition_severity",
-                &metric,
-                pair_status(sv.baseline_retention, sv.candidate_retention),
-                [sv.baseline_retention, sv.candidate_retention, sv.retention_delta],
-                "retention",
-                &note,
-            );
+            let v = [sv.baseline_retention, sv.candidate_retention, sv.retention_delta];
+            csv.pair("condition_severity", &metric, v, "retention", &note);
         }
     }
     for w in &r.warnings {

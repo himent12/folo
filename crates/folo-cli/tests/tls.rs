@@ -35,6 +35,10 @@ fn write_cert(dir: &Path, stem: &str, sans: &[&str]) -> (PathBuf, PathBuf, Strin
     (cp, kp, cert_pem)
 }
 
+fn run_raw(args: &[&str]) -> (i32, String, String) {
+    run_cmd(tls_cmd().args(args).stdin(Stdio::null()))
+}
+
 fn run_json(args: &[&str], env: &[(&str, &str)]) -> (i32, Value) {
     let (code, stdout, stderr) = run_cmd(tls_cmd().args(args).envs(env.iter().copied()).stdin(Stdio::null()));
     let last = stdout
@@ -117,9 +121,7 @@ fn serve_tls_rejects_unpaired_missing_malformed_and_mismatched_files_upfront() {
     }
 
     for (ca, want) in [(ms, 3), (bs, 2)] {
-        let mut c = tls_cmd();
-        c.args(["mcp", "--server", "https://127.0.0.1:1", "--tls-ca", ca]).stdin(Stdio::null());
-        let (code, stdout, _) = run_cmd(&mut c);
+        let (code, stdout, _) = run_raw(&["mcp", "--server", "https://127.0.0.1:1", "--tls-ca", ca]);
         assert!(code == want && stdout.is_empty());
     }
 
@@ -135,18 +137,15 @@ fn serve_tls_rejects_unpaired_missing_malformed_and_mismatched_files_upfront() {
     let (sentinel, mangled) = ("CLISECRETKEYBYTES987654321", dir.join("mangled-key.pem"));
     std::fs::write(&mangled, format!("-----BEGIN PRIVATE KEY-----{sentinel}-----END PRIVATE KEY-----"))
         .unwrap();
-    let mut c = tls_cmd();
-    c.args(["serve", "--mock", "--json", "--port", "0", "--tls-cert", cs, "--tls-key", s(&mangled)]);
-    let (code, stdout, stderr) = run_cmd(c.stdin(Stdio::null()));
+    let (code, stdout, stderr) =
+        run_raw(&["serve", "--mock", "--json", "--port", "0", "--tls-cert", cs, "--tls-key", s(&mangled)]);
     assert!(code == 1 && !stdout.contains(sentinel) && !stderr.contains(sentinel));
     assert!(!stdout.contains("67, 76, 73, 83") && !stderr.contains("67, 76, 73, 83"));
 
     let (bad_ca_der, fresh) = (dir.join("bad-ca-der.pem"), dir.join("fresh-mcp-data"));
     std::fs::write(&bad_ca_der, "-----BEGIN CERTIFICATE-----\nAA==\n-----END CERTIFICATE-----\n").unwrap();
     for bad_ca in [bs, s(&bad_ca_der)] {
-        let mut c = tls_cmd();
-        c.args(["mcp", "--data-dir", s(&fresh), "--tls-ca", bad_ca]).stdin(Stdio::null());
-        let (code, stdout, _) = run_cmd(&mut c);
+        let (code, stdout, _) = run_raw(&["mcp", "--data-dir", s(&fresh), "--tls-ca", bad_ca]);
         assert!(code == 2 && stdout.is_empty() && !fresh.join("serve.lock").exists());
     }
 }
@@ -176,9 +175,7 @@ fn serve_tls_preserves_dns_host_for_dns_only_cert_and_mcp_auto_proxy() {
 
     let bad_ca = dir.join("not-a-ca.pem");
     std::fs::write(&bad_ca, "not pem").unwrap();
-    let mut c = tls_cmd();
-    c.args(["mcp", "--data-dir", s(&data), "--tls-ca", s(&bad_ca)]).stdin(Stdio::null());
-    let (code, stdout, _) = run_cmd(&mut c);
+    let (code, stdout, _) = run_raw(&["mcp", "--data-dir", s(&data), "--tls-ca", s(&bad_ca)]);
     assert!(code == 2 && stdout.is_empty());
 
     let bind_url = format!("url=https://{}", vs(&served.listening["bind"]));

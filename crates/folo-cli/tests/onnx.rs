@@ -148,8 +148,7 @@ struct JoinAll<T>(Vec<JoinHandle<T>>);
 
 impl<T> JoinAll<T> {
     fn finish(mut self) -> Vec<T> {
-        let mut out = Vec::with_capacity(self.0.len());
-        let mut panic = None;
+        let (mut out, mut panic) = (Vec::with_capacity(self.0.len()), None);
         for h in self.0.drain(..) {
             match h.join() {
                 Ok(v) => out.push(v),
@@ -167,9 +166,9 @@ impl<T> JoinAll<T> {
 
 impl<T> Drop for JoinAll<T> {
     fn drop(&mut self) {
-        for h in self.0.drain(..) {
+        self.0.drain(..).for_each(|h| {
             let _ = h.join();
-        }
+        });
     }
 }
 

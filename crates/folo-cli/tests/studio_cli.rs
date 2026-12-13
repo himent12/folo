@@ -17,34 +17,27 @@ fn is_quote(c: char) -> bool {
 /// A command line as PowerShell splits it, for the words Studio writes: bare words and single-quoted ones, where a
 /// doubled quote stands for one (`'O''Brien'`).
 fn split(line: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut word = String::new();
-    let mut in_word = false;
-    let mut chars = line.chars().peekable();
+    let (mut out, mut word, mut in_word, mut chars) =
+        (Vec::new(), String::new(), false, line.chars().peekable());
     while let Some(c) = chars.next() {
-        match c {
-            c if is_quote(c) => {
-                in_word = true;
-                while let Some(q) = chars.next() {
-                    if !is_quote(q) {
-                        word.push(q);
-                    } else if let Some(n) = chars.next_if(|&n| is_quote(n)) {
-                        word.push(n);
-                    } else {
-                        break;
-                    }
+        if is_quote(c) {
+            in_word = true;
+            while let Some(q) = chars.next() {
+                if !is_quote(q) {
+                    word.push(q);
+                } else if let Some(n) = chars.next_if(|&n| is_quote(n)) {
+                    word.push(n);
+                } else {
+                    break;
                 }
             }
-            c if c.is_whitespace() => {
-                if in_word {
-                    out.push(std::mem::take(&mut word));
-                    in_word = false;
-                }
+        } else if c.is_whitespace() {
+            if std::mem::take(&mut in_word) {
+                out.push(std::mem::take(&mut word));
             }
-            c => {
-                in_word = true;
-                word.push(c);
-            }
+        } else {
+            in_word = true;
+            word.push(c);
         }
     }
     if in_word {

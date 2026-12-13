@@ -199,7 +199,7 @@ fn val_coco_subset_categories_and_fail_fast_validation() {
         run_ok(&["dataset", "convert", s(&tiny.data), s(&p)], "--to coco");
         p
     };
-    let edit_val = |dir: &Path, f: &dyn Fn(&mut Value)| {
+    let edit_val = |dir: &Path, f: &mut dyn FnMut(&mut Value)| {
         let p = dir.join("annotations/instances_val.json");
         let mut doc: Value = serde_json::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
         f(&mut doc);
@@ -207,16 +207,13 @@ fn val_coco_subset_categories_and_fail_fast_validation() {
     };
 
     let (coco, subset) = (make_coco("coco"), make_coco("coco_subset"));
-    let square_id = {
-        let p = subset.join("annotations/instances_val.json");
-        let mut doc: Value = serde_json::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
-        let id =
+    let mut square_id = 0;
+    edit_val(&subset, &mut |doc| {
+        square_id =
             varr(&doc["categories"]).iter().find(|c| c["name"] == "square").unwrap()["id"].as_u64().unwrap();
-        doc["categories"].as_array_mut().unwrap().retain(|c| c["id"].as_u64() == Some(id));
-        doc["annotations"].as_array_mut().unwrap().retain(|a| a["category_id"].as_u64() == Some(id));
-        std::fs::write(&p, doc.to_string()).unwrap();
-        id
-    };
+        doc["categories"].as_array_mut().unwrap().retain(|c| c["id"].as_u64() == Some(square_id));
+        doc["annotations"].as_array_mut().unwrap().retain(|a| a["category_id"].as_u64() == Some(square_id));
+    });
 
     let dets_out = root.join("subset_eval/dets.json");
     let r = run_ok(
@@ -232,13 +229,13 @@ fn val_coco_subset_categories_and_fail_fast_validation() {
     insert_meta_keys(&swapped, &[("folo.classes", r#"["square","circle"]"#)]);
 
     let bad_empty = make_coco("coco_empty_cats");
-    edit_val(&bad_empty, &|d| {
+    edit_val(&bad_empty, &mut |d| {
         d["categories"] = json!([]);
         d["annotations"] = json!([]);
     });
 
     let bad_undecl = make_coco("coco_undeclared_cat");
-    edit_val(&bad_undecl, &|d| {
+    edit_val(&bad_undecl, &mut |d| {
         d["categories"].as_array_mut().unwrap().retain(|c| c["id"].as_u64() == Some(square_id));
         let img_id = d["images"][0]["id"].as_u64().unwrap();
         let a = json!({"id": 9999, "image_id": img_id, "category_id": 999, "bbox": [4, 4, 10, 10], "area": 100.0, "iscrowd": 0});

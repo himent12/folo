@@ -273,25 +273,20 @@ mod tests {
     }
 
     #[test]
-    fn an_output_name_as_long_as_the_file_system_allows_is_written() {
-        let (dir, model) = fixture("cli-output-long");
-        let out = dir.join(format!("{}.onnx", "q".repeat(250)));
-        let mut file = OutputFile::new("export", &model, Some(out.clone()), "", "onnx").unwrap();
-        file.write_bytes(b"done").unwrap();
-        assert_eq!(file.publish().unwrap(), out);
-        assert_eq!(std::fs::read(&out).unwrap(), b"done");
-    }
+    fn long_and_temp_colliding_output_names_succeed() {
+        let (dir, model) = fixture("cli-output-names");
+        let long = dir.join(format!("{}.onnx", "q".repeat(250)));
+        let mut f = OutputFile::new("export", &model, Some(long.clone()), "", "onnx").unwrap();
+        f.write_bytes(b"done").unwrap();
+        assert_eq!((f.publish().unwrap(), std::fs::read(&long).unwrap()), (long, b"done".to_vec()));
 
-    #[test]
-    fn an_output_named_like_the_next_temporary_file_is_not_written_through_it() {
-        let (dir, model) = fixture("cli-output-tmp-name");
-        let out = dir.join(format!(".folo-{}-{}.tmp", std::process::id(), NEXT_TEMP.load(Ordering::Relaxed)));
-        let mut file = OutputFile::new("export", &model, Some(out.clone()), "", "onnx").unwrap();
-        assert_ne!(file.tmp(), out);
-        file.write_bytes(b"done").unwrap();
-        assert_eq!(file.publish().unwrap(), out);
-        assert_eq!(std::fs::read(&out).unwrap(), b"done");
-        assert_eq!(names(&dir).len(), 2, "{:?}", names(&dir));
+        let tmp_name =
+            dir.join(format!(".folo-{}-{}.tmp", std::process::id(), NEXT_TEMP.load(Ordering::Relaxed)));
+        let mut f = OutputFile::new("export", &model, Some(tmp_name.clone()), "", "onnx").unwrap();
+        assert_ne!(f.tmp(), tmp_name);
+        f.write_bytes(b"done").unwrap();
+        assert_eq!(f.publish().unwrap(), tmp_name);
+        assert_eq!((std::fs::read(&tmp_name).unwrap(), names(&dir).len()), (b"done".to_vec(), 3));
     }
 
     #[test]

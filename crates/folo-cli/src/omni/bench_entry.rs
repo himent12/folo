@@ -40,6 +40,10 @@ pub(super) struct FoloOmniBenchEntry {
     seed: u64,
 }
 
+fn entry_err(e: impl std::fmt::Display) -> OmniBenchError {
+    OmniBenchError::Entry(e.to_string())
+}
+
 impl FoloOmniBenchEntry {
     /// Construct a benchmark entry sharing `model` across stateless detection, autoregressive
     /// rollouts, streaming temporal detection, and optional closed-loop MPC planning.
@@ -59,28 +63,29 @@ impl FoloOmniBenchEntry {
         let shared = SharedOmniModel::new(model);
         let rollout = OmniRolloutEngine::new(shared.clone(), sample_cfg, seed)?;
         let temporal = TemporalDetectEngine::new(shared.clone(), nms.clone(), DEFAULT_IOU_FUSION_ALPHA)?;
-        let planner = if enable_mpc {
-            let kind = match action_space {
-                ActionSpace::Discrete { .. } => PlannerKind::BeamSearch,
-                ActionSpace::Continuous { .. } => PlannerKind::Cem,
-            };
-            let pcfg = PlannerConfig {
-                kind,
-                horizon: 3,
-                beam_width: 3,
-                num_samples: 8,
-                num_elites: 2,
-                iterations: 2,
-                seed,
-                ..PlannerConfig::default()
-            };
-            let ocfg = OmniPlannerConfig::new(pcfg, vec![OmniPlanObjective::NeuralReward { weight: 1.0 }])
-                .with_nms(nms.clone())
-                .with_iou_alpha(DEFAULT_IOU_FUSION_ALPHA);
-            Some(OmniPlanner::new(shared.clone(), sample_cfg, action_space.clone(), ocfg)?)
-        } else {
-            None
-        };
+        let planner = enable_mpc
+            .then(|| {
+                let kind = match action_space {
+                    ActionSpace::Discrete { .. } => PlannerKind::BeamSearch,
+                    ActionSpace::Continuous { .. } => PlannerKind::Cem,
+                };
+                let pcfg = PlannerConfig {
+                    kind,
+                    horizon: 3,
+                    beam_width: 3,
+                    num_samples: 8,
+                    num_elites: 2,
+                    iterations: 2,
+                    seed,
+                    ..PlannerConfig::default()
+                };
+                let ocfg =
+                    OmniPlannerConfig::new(pcfg, vec![OmniPlanObjective::NeuralReward { weight: 1.0 }])
+                        .with_nms(nms.clone())
+                        .with_iou_alpha(DEFAULT_IOU_FUSION_ALPHA);
+                OmniPlanner::new(shared.clone(), sample_cfg, action_space.clone(), ocfg)
+            })
+            .transpose()?;
         Ok(Self {
             name,
             model: shared,
@@ -99,6 +104,14 @@ impl FoloOmniBenchEntry {
         })
     }
 
+    fn fit(&self, frame: &Image) -> Image {
+        fit_frame(frame.clone(), self.target_size)
+    }
+
+    fn fit_all(&self, frames: &[Image]) -> Vec<Image> {
+        frames.iter().map(|f| self.fit(f)).collect()
+    }
+
     fn remap_detections(&self, dets: &mut [Detection]) {
         if let Some(ref map) = self.class_remap {
             for d in dets {
@@ -113,21 +126,19 @@ impl FoloOmniBenchEntry {
         if self.temporal_primed {
             return Ok(());
         }
-        let ctx = self.last_ctx.as_ref().ok_or_else(|| {
-            OmniBenchError::Entry("FoloOmniBenchEntry::step_observe called before reset()".into())
-        })?;
-        if ctx.context_frames.is_empty() {
-            return Err(OmniBenchError::Entry("WorldRolloutContext has no context frames".into()));
-        }
-        let first = fit_frame(ctx.context_frames[0].clone(), self.target_size);
-        let _ = self
-            .temporal
-            .reset(&first, self.seed ^ ctx.episode_seed)
-            .map_err(|e| OmniBenchError::Entry(e.to_string()))?;
-        for i in 1..ctx.context_frames.len() {
-            let f = fit_frame(ctx.context_frames[i].clone(), self.target_size);
-            let act = ctx.context_actions.get(i - 1);
-            let _ = self.temporal.detect_next(&f, act).map_err(|e| OmniBenchError::Entry(e.to_string()))?;
+        let ctx = self
+            .last_ctx
+            .as_ref()
+            .ok_or_else(|| entry_err("FoloOmniBenchEntry::step_observe called before reset()"))?;
+        let Some(first) = ctx.context_frames.first() else {
+            return Err(entry_err("WorldRolloutContext has no context frames"));
+        };
+        let _ = self.temporal.reset(&self.fit(first), self.seed ^ ctx.episode_seed).map_err(entry_err)?;
+        for (i, frame) in ctx.context_frames.iter().enumerate().skip(1) {
+            let _ = self
+                .temporal
+                .detect_next(&self.fit(frame), ctx.context_actions.get(i - 1))
+                .map_err(entry_err)?;
         }
         self.temporal_primed = true;
         Ok(())
@@ -140,24 +151,20 @@ impl OmniEntry for FoloOmniBenchEntry {
     }
 
     fn detect_static(&mut self, frame: &Image) -> BenchResult<(Vec<Detection>, f64)> {
-        let fitted = fit_frame(frame.clone(), self.target_size);
+        let fitted = self.fit(frame);
         let t0 = Instant::now();
-        let mut dets = self
-            .model
-            .omni_model()
-            .detect_image(&fitted, &self.nms, self.iou_alpha)
-            .map_err(|e| OmniBenchError::Entry(e.to_string()))?;
+        let mut dets =
+            self.model.omni_model().detect_image(&fitted, &self.nms, self.iou_alpha).map_err(entry_err)?;
         let ms = t0.elapsed().as_secs_f64() * 1000.0;
         self.remap_detections(&mut dets);
         Ok((dets, ms))
     }
 
     fn reset(&mut self, ctx: &WorldRolloutContext) -> BenchResult<()> {
-        let frames: Vec<Image> =
-            ctx.context_frames.iter().map(|f| fit_frame(f.clone(), self.target_size)).collect();
+        let frames = self.fit_all(&ctx.context_frames);
         self.rollout
             .reset_frames_with_actions(&frames, &ctx.context_actions, Some(self.seed ^ ctx.episode_seed))
-            .map_err(|e| OmniBenchError::Entry(e.to_string()))?;
+            .map_err(entry_err)?;
         self.last_ctx = Some(ctx.clone());
         self.temporal_primed = false;
         Ok(())
@@ -169,25 +176,21 @@ impl OmniEntry for FoloOmniBenchEntry {
         prev_action: Option<&Action>,
     ) -> BenchResult<Vec<Detection>> {
         self.prime_temporal_if_needed()?;
-        let fitted = fit_frame(observed_frame.clone(), self.target_size);
-        let mut out = self
-            .temporal
-            .detect_next(&fitted, prev_action)
-            .map_err(|e| OmniBenchError::Entry(e.to_string()))?;
+        let fitted = self.fit(observed_frame);
+        let mut out = self.temporal.detect_next(&fitted, prev_action).map_err(entry_err)?;
         self.remap_detections(&mut out.detections);
         Ok(out.detections)
     }
 
     fn step_rollout(&mut self, action: &Action) -> BenchResult<OmniStepOut> {
         let t0 = Instant::now();
-        let step = self.rollout.step(action).map_err(|e| OmniBenchError::Entry(e.to_string()))?;
-        let frame = step.frame_image().map_err(|e| OmniBenchError::Entry(e.to_string()))?;
+        let step = self.rollout.step(action).map_err(entry_err)?;
+        let frame = step.frame_image().map_err(entry_err)?;
         let mut anticipated_detections = step
             .anticipated_detections(self.model.omni_model(), &self.nms, self.iou_alpha)
-            .map_err(|e| OmniBenchError::Entry(e.to_string()))?;
+            .map_err(entry_err)?;
         self.remap_detections(&mut anticipated_detections);
-        let reward = step.reward().map_err(|e| OmniBenchError::Entry(e.to_string()))?;
-        let done = step.done().map_err(|e| OmniBenchError::Entry(e.to_string()))?;
+        let (reward, done) = (step.reward().map_err(entry_err)?, step.done().map_err(entry_err)?);
         let step_ms = t0.elapsed().as_secs_f64() * 1000.0;
         Ok(OmniStepOut {
             frame: Some(frame),
@@ -227,9 +230,7 @@ impl OmniEntry for FoloOmniBenchEntry {
         ctx: &WorldRolloutContext,
         _env_name: &str,
     ) -> BenchResult<Option<(Action, f64)>> {
-        let Some(ref mut planner) = self.planner else {
-            return Ok(None);
-        };
+        let Some(ref mut planner) = self.planner else { return Ok(None) };
         let cur_prefix_len = ctx.prefix_actions.len();
         if let Some((prev_seed, prev_prefix_len)) = self.last_mpc_ep
             && (ctx.episode_seed != prev_seed || cur_prefix_len <= prev_prefix_len)
@@ -237,14 +238,13 @@ impl OmniEntry for FoloOmniBenchEntry {
             planner.reset_warm_start();
         }
         self.last_mpc_ep = Some((ctx.episode_seed, cur_prefix_len));
-        let frames: Vec<Image> =
-            ctx.context_frames.iter().map(|f| fit_frame(f.clone(), self.target_size)).collect();
+        let frames =
+            ctx.context_frames.iter().map(|f| fit_frame(f.clone(), self.target_size)).collect::<Vec<_>>();
         let t0 = Instant::now();
         let res = planner
             .plan_from_context_frames_with_actions(&frames, &ctx.context_actions)
-            .map_err(|e| OmniBenchError::Entry(e.to_string()))?;
-        let ms = t0.elapsed().as_secs_f64() * 1000.0;
-        Ok(Some((res.best_action, ms)))
+            .map_err(entry_err)?;
+        Ok(Some((res.best_action, t0.elapsed().as_secs_f64() * 1000.0)))
     }
 }
 
@@ -257,37 +257,40 @@ mod tests {
 
     use super::*;
 
+    fn arena_cfg(continuous: bool) -> EnvConfig {
+        EnvConfig {
+            resolution: [32, 32],
+            max_steps: 16,
+            continuous: Some(continuous),
+            ..EnvConfig::default()
+        }
+    }
+
     fn make_entry(
         continuous: bool,
         class_remap: Option<Vec<u32>>,
         enable_mpc: bool,
     ) -> (FoloOmniBenchEntry, ActionSpace) {
-        let env_cfg = EnvConfig {
-            resolution: [32, 32],
-            max_steps: 16,
-            continuous: Some(continuous),
-            ..EnvConfig::default()
-        };
-        let env = create_env("arena", env_cfg).expect("arena env");
-        let space = env.action_space();
-        let act_cfg = WorldActionConfig::from_action_space(&space).expect("action cfg");
+        let space = create_env("arena", arena_cfg(continuous)).unwrap().action_space();
+        let act_cfg = WorldActionConfig::from_action_space(&space).unwrap();
         let classes: Vec<String> =
-            env_entity_classes("arena").expect("arena classes").iter().map(|s| (*s).to_string()).collect();
+            env_entity_classes("arena").unwrap().iter().map(|s| (*s).to_string()).collect();
         let cfg = OmniModelConfig::new(OmniScale::TinyTest, [32, 32], classes.len(), 2, act_cfg)
             .with_class_names(classes)
             .with_reward_done(true);
-        let model = FoloOmniModel::new(cfg, &mut Rng::seed(7)).expect("model");
+        let model = FoloOmniModel::new(cfg, &mut Rng::seed(7)).unwrap();
+        let nms = NmsConfig { conf: 0.001, iou: 0.7, ..NmsConfig::default() };
         let entry = FoloOmniBenchEntry::new(
             "test-omni".into(),
             model,
             SampleConfig::new(OdeSolver::Euler, 1),
-            NmsConfig { conf: 0.001, iou: 0.7, ..NmsConfig::default() },
+            nms,
             &space,
             class_remap,
             enable_mpc,
             11,
         )
-        .expect("entry");
+        .unwrap();
         (entry, space)
     }
 
@@ -300,49 +303,34 @@ mod tests {
         let frame = Image::new(32, 32, color);
         WorldRolloutContext {
             env_name: "arena".into(),
-            env_config: EnvConfig {
-                resolution: [32, 32],
-                max_steps: 16,
-                continuous: Some(space.is_continuous()),
-                ..EnvConfig::default()
-            },
+            env_config: arena_cfg(space.is_continuous()),
             action_space: space.clone(),
             episode_seed,
-            prefix_actions: prefix_actions.clone(),
+            context_actions: prefix_actions.iter().take(1).cloned().collect(),
+            prefix_actions,
             context_frames: vec![frame.clone(), frame],
-            context_actions: prefix_actions.into_iter().take(1).collect(),
         }
     }
 
     #[test]
     fn mpc_plan_action_resets_warm_start_across_independent_episodes() {
-        // Continuous CEM maintains a warm-start Gaussian distribution across calls.
-        let (mut clean_entry, space) = make_entry(true, None, true);
-        let (mut dirty_entry, _) = make_entry(true, None, true);
+        let (mut clean, space) = make_entry(true, None, true);
+        let (mut dirty, _) = make_entry(true, None, true);
+        let act = |v: [f32; 2]| Action::Continuous(v.into());
+        let ep_a0 = make_ctx(&space, 101, vec![act([0.8, -0.4])], [20, 40, 60]);
+        let ep_a1 = make_ctx(&space, 101, vec![act([0.8, -0.4]), act([-0.3, 0.9])], [30, 50, 70]);
+        let ep_b0 = make_ctx(&space, 202, vec![act([0.1, 0.2])], [90, 110, 130]);
 
-        let ep_a_step0 = make_ctx(&space, 101, vec![Action::Continuous(vec![0.8, -0.4])], [20, 40, 60]);
-        let ep_a_step1 = make_ctx(
-            &space,
-            101,
-            vec![Action::Continuous(vec![0.8, -0.4]), Action::Continuous(vec![-0.3, 0.9])],
-            [30, 50, 70],
-        );
-        let ep_b_step0 = make_ctx(&space, 202, vec![Action::Continuous(vec![0.1, 0.2])], [90, 110, 130]);
-
-        // Warm up dirty_entry on an unrelated episode A before planning episode B.
-        let _ = dirty_entry.plan_action(&ep_a_step0, "arena").unwrap().expect("action");
-        let _ = dirty_entry.plan_action(&ep_a_step1, "arena").unwrap().expect("action");
-
-        let (clean_act, _) = clean_entry.plan_action(&ep_b_step0, "arena").unwrap().expect("action");
-        let (dirty_act, _) = dirty_entry.plan_action(&ep_b_step0, "arena").unwrap().expect("action");
+        for ctx in [&ep_a0, &ep_a1] {
+            dirty.plan_action(ctx, "arena").unwrap().expect("action");
+        }
+        let (clean_act, _) = clean.plan_action(&ep_b0, "arena").unwrap().expect("action");
+        let (dirty_act, _) = dirty.plan_action(&ep_b0, "arena").unwrap().expect("action");
         assert_eq!(
             clean_act, dirty_act,
             "prior episode warm-start must not leak into an independent episode"
         );
-
-        // Re-running an earlier prefix of the same episode seed also resets warm-start cleanly.
-        let (dirty_retry, _) = dirty_entry.plan_action(&ep_b_step0, "arena").unwrap().expect("action");
-        assert_eq!(clean_act, dirty_retry);
+        assert_eq!(clean_act, dirty.plan_action(&ep_b0, "arena").unwrap().expect("action").0);
     }
 
     #[test]
@@ -350,13 +338,9 @@ mod tests {
         let (mut id_entry, _) = make_entry(false, None, false);
         let (mut remap_entry, _) = make_entry(false, Some(vec![3, 2, 1, 0]), false);
         let frame = Image::new(32, 32, [120, 80, 40]);
-
         let (id_dets, _) = id_entry.detect_static(&frame).unwrap();
-        let (remapped_dets, _) = remap_entry.detect_static(&frame).unwrap();
-        assert!(!id_dets.is_empty(), "low conf threshold should emit detections on tiny random weights");
-        assert_eq!(id_dets.len(), remapped_dets.len());
-        for (orig, mapped) in id_dets.iter().zip(&remapped_dets) {
-            assert_eq!(mapped.class, 3 - orig.class);
-        }
+        let (remapped, _) = remap_entry.detect_static(&frame).unwrap();
+        assert!(!id_dets.is_empty() && id_dets.len() == remapped.len());
+        assert!(id_dets.iter().zip(&remapped).all(|(a, b)| b.class == 3 - a.class));
     }
 }

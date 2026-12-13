@@ -180,42 +180,20 @@ fn a_public_release_downloads_over_https_with_its_redirect() {
 }
 
 #[test]
-fn a_checksum_mismatch_installs_nothing() {
-    let (bytes, _) = model();
+fn pull_failure_modes_install_nothing() {
+    let (bytes, sha) = model();
+    let root = TestDir::new("weights-failures");
+    let cache = root.join("cache");
+
+    // Checksum mismatch.
     let wrong = "ab".repeat(32);
-    let server = Server::start(|_| {
+    let srv = Server::start(|_| {
         vec![(SUMS.into(), sums_of(&wrong)), (ASSET.into(), Answer::Ok(Arc::clone(bytes)))]
     });
-    let root = TestDir::new("weights-mismatch");
-    let cache = root.join("cache");
-    let e = failed(&cache, pull(&cache, &server.base, NO_GH, &[]), "checksum_mismatch");
+    let e = failed(&cache, pull(&cache, &srv.base, NO_GH, &[]), "checksum_mismatch");
     assert!(vs(&e["message"]).contains(&wrong) && vs(&e["hint"]).contains("nothing was installed"), "{e}");
-}
 
-#[test]
-fn a_refused_download_falls_back_to_gh_and_says_both_when_it_fails() {
-    let server = Server::start(|_| Vec::new());
-    let root = TestDir::new("weights-refused");
-    let cache = root.join("cache");
-
-    let e = failed(&cache, pull(&cache, &server.base, NO_GH, &[]), "gh_failed");
-    let (msg, hint) = (vs(&e["message"]), vs(&e["hint"]));
-    assert!(msg.contains(&format!("{}{SUMS} answered 404", server.base)) && msg.contains("not public"));
-    assert!(msg.contains(&format!("`{NO_GH}` could not run")) && server.paths() == [SUMS]);
-    assert!(hint.contains("gh auth login") && hint.contains("https://cli.github.com"), "{e}");
-
-    let res = pull(&cache, &server.base, env!("CARGO_BIN_EXE_folo"), &["--repo", "someone/else"]);
-    let e = failed(&cache, res, "gh_failed");
-    assert!(vs(&e["message"]).contains("answered 404") && vs(&e["hint"]).contains("gh auth status"));
-    assert!(vs(&e["message"]).contains("`gh release download weights-v2 --repo someone/else` failed"));
-}
-
-#[test]
-fn a_cut_body_a_server_error_or_no_answer_is_a_download_error() {
-    let (bytes, sha) = model();
-    let root = TestDir::new("weights-broken");
-    let cache = root.join("cache");
-
+    // Cut body, 503 retry exhaustion, and closed connection.
     let cut =
         Server::start(|_| vec![(SUMS.into(), sums_of(sha)), (ASSET.into(), Answer::Cut(Arc::clone(bytes)))]);
     let e = failed(&cache, pull(&cache, &cut.base, NO_GH, &[]), "download_failed");
@@ -234,6 +212,37 @@ fn a_cut_body_a_server_error_or_no_answer_is_a_download_error() {
     assert!(
         vs(&failed(&cache, pull(&cache, &base, NO_GH, &[]), "download_failed")["hint"]).contains("network")
     );
+
+    // Non-retryable 400 and malformed mirror URL fail without retries.
+    let bad400 = Server::start(|_| vec![(SUMS.into(), Answer::Status(400))]);
+    let e = failed(&cache, pull(&cache, &bad400.base, NO_GH, &[]), "download_failed");
+    assert!(vs(&e["message"]).ends_with("answered 400") && bad400.paths() == [SUMS], "{e}");
+
+    let mut c = weights_cmd(&cache, "http://127.0.0.1/bad mirror", NO_GH);
+    let (code, stdout, stderr) = run_cmd(c.args(["weights", "pull", NAME]));
+    assert!(code == 1 && stdout.contains("downloading") && cached(&cache).is_empty());
+    assert!(!stdout.contains("retrying") && !stderr.contains("retrying"));
+    let res = pull(&cache, "http://127.0.0.1/bad mirror", NO_GH, &[]);
+    assert!(!res.2.contains("retrying"), "{}", res.2);
+    failed(&cache, res, "download_failed");
+}
+
+#[test]
+fn a_refused_download_falls_back_to_gh_and_says_both_when_it_fails() {
+    let server = Server::start(|_| Vec::new());
+    let root = TestDir::new("weights-refused");
+    let cache = root.join("cache");
+
+    let e = failed(&cache, pull(&cache, &server.base, NO_GH, &[]), "gh_failed");
+    let (msg, hint) = (vs(&e["message"]), vs(&e["hint"]));
+    assert!(msg.contains(&format!("{}{SUMS} answered 404", server.base)) && msg.contains("not public"));
+    assert!(msg.contains(&format!("`{NO_GH}` could not run")) && server.paths() == [SUMS]);
+    assert!(hint.contains("gh auth login") && hint.contains("https://cli.github.com"), "{e}");
+
+    let res = pull(&cache, &server.base, env!("CARGO_BIN_EXE_folo"), &["--repo", "someone/else"]);
+    let e = failed(&cache, res, "gh_failed");
+    assert!(vs(&e["message"]).contains("answered 404") && vs(&e["hint"]).contains("gh auth status"));
+    assert!(vs(&e["message"]).contains("`gh release download weights-v2 --repo someone/else` failed"));
 }
 
 #[test]
@@ -256,29 +265,6 @@ fn transient_errors_and_cut_bodies_recover_on_retry() {
     assert_match(lines.last().unwrap(), exp);
     assert_installed(&cache, bytes);
     assert_eq!(server.paths(), [SUMS, SUMS, SUMS, ASSET, ASSET, ASSET]);
-}
-
-#[test]
-fn non_retryable_client_error_fails_immediately_without_retries() {
-    let server = Server::start(|_| vec![(SUMS.into(), Answer::Status(400))]);
-    let root = TestDir::new("weights-400");
-    let cache = root.join("cache");
-    let e = failed(&cache, pull(&cache, &server.base, NO_GH, &[]), "download_failed");
-    assert!(vs(&e["message"]).ends_with("answered 400") && server.paths() == [SUMS], "{e}");
-}
-
-#[test]
-fn malformed_mirror_url_fails_immediately_without_retries() {
-    let root = TestDir::new("weights-bad-url");
-    let cache = root.join("cache");
-    let mut c = weights_cmd(&cache, "http://127.0.0.1/bad mirror", NO_GH);
-    let (code, stdout, stderr) = run_cmd(c.args(["weights", "pull", NAME]));
-    assert!(code == 1 && stdout.contains("downloading") && cached(&cache).is_empty());
-    assert!(!stdout.contains("retrying") && !stderr.contains("retrying"));
-
-    let res = pull(&cache, "http://127.0.0.1/bad mirror", NO_GH, &[]);
-    assert!(!res.2.contains("retrying"), "{}", res.2);
-    failed(&cache, res, "download_failed");
 }
 
 #[test]
