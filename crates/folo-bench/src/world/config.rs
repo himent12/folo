@@ -188,7 +188,7 @@ pub(crate) fn validate_frame_budget_counts(
 pub(crate) fn policy_is_finite(policy: &PolicyKind) -> bool {
     match policy {
         PolicyKind::Random { sticky_prob } => sticky_prob.is_finite(),
-        PolicyKind::Expert => true,
+        PolicyKind::Expert | PolicyKind::Paired => true,
         PolicyKind::Mixed { expert_prob, sticky_prob, edge_probe_prob } => {
             expert_prob.is_finite() && sticky_prob.is_finite() && edge_probe_prob.is_finite()
         }
@@ -205,7 +205,7 @@ pub(crate) fn validate_policy(policy: &PolicyKind) -> std::result::Result<(), St
     };
     match policy {
         PolicyKind::Random { sticky_prob } => check("sticky_prob", *sticky_prob),
-        PolicyKind::Expert => Ok(()),
+        PolicyKind::Expert | PolicyKind::Paired => Ok(()),
         PolicyKind::Mixed { expert_prob, sticky_prob, edge_probe_prob } => {
             check("expert_prob", *expert_prob)?;
             check("sticky_prob", *sticky_prob)?;

@@ -561,6 +561,7 @@ impl Digest128 {
                 self.write_f32(*sticky_prob);
             }
             PolicyKind::Expert => self.write_u8(1),
+            PolicyKind::Paired => self.write_u8(3),
             PolicyKind::Mixed { expert_prob, sticky_prob, edge_probe_prob } => {
                 self.write_u8(2);
                 self.write_f32(*expert_prob);

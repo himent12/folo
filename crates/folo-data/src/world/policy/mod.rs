@@ -1,4 +1,4 @@
-//! Deterministic scripted policies (`Random`, `Expert`, `Mixed`) for synthetic world environments.
+//! Deterministic scripted policies (`Random`, `Expert`, `Mixed`, `Paired`) for synthetic world environments.
 //!
 //! Zero `libm` calls: uses only IEEE basic ops (`+ - * / sqrt`) and [`Rng`].
 
@@ -81,6 +81,9 @@ pub enum PolicyKind {
         /// Probability in `[0, 1]` of repeating the previous action.
         sticky_prob: f32,
     },
+    /// Continuous controls explore around one random command per episode. Opposite
+    /// perturbations cancel in each two-step pair. Discrete actions repeat twice.
+    Paired,
     /// Deterministic closed-loop expert tailored to each built-in environment (`arena`, `breakout`, `drive`,
     /// `pong`, `snake`, `shooter`, `pacman`, `fps3d`, `flight3d`, `racer3d`).
     Expert,
@@ -115,6 +118,7 @@ pub trait Policy: Send {
 pub struct ScriptedPolicy {
     kind: PolicyKind,
     last_action: Option<Action>,
+    paired_center: Vec<f32>,
     probe_remaining: u8,
     probe_action: Option<Action>,
     snake_step_hint: [Option<f32>; 2],
@@ -126,10 +130,44 @@ impl ScriptedPolicy {
         ScriptedPolicy {
             kind,
             last_action: None,
+            paired_center: Vec::new(),
             probe_remaining: 0,
             probe_action: None,
             snake_step_hint: [None, None],
         }
+    }
+
+    // Return one action now and keep its partner until the next step. Each
+    // complete pair has the same mean for the episode, even near a bound.
+    fn paired_action(&mut self, space: &ActionSpace, rng: &mut Rng) -> Action {
+        if let Some(partner) = self.last_action.take() {
+            return partner;
+        }
+        let ActionSpace::Continuous { dim, low, high, .. } = space else {
+            let action = sample_random_action(space, rng);
+            self.last_action = Some(action.clone());
+            return action;
+        };
+        if self.paired_center.is_empty() {
+            self.paired_center.extend((0..*dim).map(|_| {
+                let u = rng.uniform(-1., 1.);
+                u.signum() * (0.25 + 0.75 * u.abs())
+            }));
+        }
+        let mut first = Vec::with_capacity(*dim);
+        let mut second = Vec::with_capacity(*dim);
+        for ((&b, &lo), &hi) in self.paired_center.iter().zip(low).zip(high) {
+            let delta = rng.uniform(-0.5, 0.5) * (1. - b.abs());
+            let scale = |u: f32| {
+                // The difference between two finite f32 bounds can overflow in f32.
+                let t = 0.5 + 0.5 * f64::from(u);
+                (f64::from(lo) * (1. - t) + f64::from(hi) * t) as f32
+            };
+            first.push(scale(b + delta));
+            second.push(scale(b - delta));
+        }
+        self.last_action = Some(Action::Continuous(second));
+        Action::Continuous(first)
     }
 
     /// The policy's configuration.
@@ -163,6 +201,7 @@ impl ScriptedPolicy {
 impl Policy for ScriptedPolicy {
     fn reset(&mut self) {
         self.last_action = None;
+        self.paired_center.clear();
         self.probe_remaining = 0;
         self.probe_action = None;
         self.snake_step_hint = [None, None];
@@ -192,6 +231,7 @@ impl Policy for ScriptedPolicy {
                     sample_random_action(space, rng)
                 }
             }
+            PolicyKind::Paired => return self.paired_action(space, rng),
             PolicyKind::Expert => pick_expert(self.snake_step_hint),
             PolicyKind::Mixed { expert_prob, sticky_prob, edge_probe_prob } => {
                 if self.probe_remaining > 0 {
