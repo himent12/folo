@@ -291,6 +291,11 @@ impl FoloApp {
         )
     }
 
+    pub(crate) fn prediction_truncated(&self, is_b: bool) -> bool {
+        let meta = if is_b { &self.play_compare.pred_b_meta } else { &self.play_compare.pred_a_meta };
+        meta.as_ref().is_some_and(|m| m.truncated(self.play_conf)) && self.pred_is_fresh(is_b)
+    }
+
     fn compare_side_export<'a>(
         &'a self,
         is_b: bool,
@@ -302,6 +307,7 @@ impl FoloApp {
     ) -> Option<CompareSideExport<'a>> {
         let model_id = if is_b { self.play_compare.model_b.as_deref() } else { self.play_model.as_deref() };
         pred.zip(boxes).map(|(pred, boxes)| CompareSideExport {
+            truncated: self.prediction_truncated(is_b),
             model,
             model_id: model_id.unwrap_or(""),
             iou: (!e2e).then_some(self.play_iou),
@@ -324,6 +330,7 @@ impl FoloApp {
             let vis = self.filter_boxes_a(&pred_a?.boxes);
             let json = crate::screens::playground::detections_json(
                 self.play_inference.active(),
+                self.prediction_truncated(false),
                 model_a_name,
                 image_name,
                 self.play_conf,

@@ -250,6 +250,9 @@ folo serve                      # http://127.0.0.1:7878
   in large images or **TTA** to combine predictions from several scales or mirrored views. Both can take
   longer than **Standard**. Start with the same image and confidence so you can compare the boxes.
   Both apps merge the views before applying the overlap slider. The default view keeps at most 300 detections.
+  At the 30,000-candidate limit, lower-confidence detections can be missing. Desktop warns when this
+  affects the current thresholds. JSON marks each affected prediction with `truncated: true`, and a batch
+  summary CSV marks the image as `truncated`. Use higher thresholds or a smaller region to check it.
   On Desktop the method applies to both models in A/B and to the batch. After changing it, choose **Run All**
   to refresh all images. On older servers, choose a local device to use the extra methods.
 - **World Models.** With an empty workspace, open **World Models** in Studio and choose **Generate dataset**.

@@ -120,7 +120,7 @@ impl FoloApp {
     fn run_on(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         use crate::local::Target;
         let t = theme(cx);
-        if !self.store.api.local_inference() {
+        if self.simulated_predictions() {
             return muted_wrap(&t, "Demo predictions · Connect to run locally").w_full().into_any_element();
         }
         let gpu_why = match &self.local_gpu {
@@ -181,19 +181,33 @@ impl FoloApp {
         let model = self.play_shown_model().cloned();
         let e2e = model.as_ref().is_some_and(|m| self.model_e2e(m));
         let best_conf = model.as_ref().and_then(|m| m.metrics.as_ref()).and_then(offered_conf);
-        let simulated = self.play_target.is_none() && !self.store.api.local_inference();
+        let simulated = self.play_target.is_none() && self.simulated_predictions();
         let empty_lbl = if self.store.models.error().is_some() { "Models didn't load" } else { "No models" };
 
         // Keep display options and both ends of the comparison rail one click
         // away, even when per-class settings or a long results list are open.
         let qa_zero_match = self.play_batch_qa_zero_match();
         let stage_excluded = qa_zero_match || self.play_stage_excluded_by_qa();
-        let pin_single =
-            comparison.is_none() && self.play_inference.expanded && matches!(self.play_pred, Load::Ready(_));
+        // Changing a method should not move the controls out from under the pointer.
+        let pin_single = comparison.is_none() && self.play_inference.expanded;
         let tools = ((comparison.is_some() || pin_single) && self.play_image.is_some() && !stage_excluded)
             .then(|| {
                 let options = self.play_overlay_chips(&t, false, window, cx);
                 let mut jump = |k: &'static str, lbl: &'static str, to_bottom: bool, focus: &'static str| {
+                    if to_bottom && pin_single && self.play_pred.ready().is_none() {
+                        return self
+                            .button_disabled(
+                                k,
+                                lbl,
+                                Btn::Secondary,
+                                None,
+                                "Results appear after the prediction finishes.",
+                                window,
+                                cx,
+                            )
+                            .px(px(6.))
+                            .h(px(24.));
+                    }
                     self.button(
                         k,
                         lbl,
@@ -239,7 +253,7 @@ impl FoloApp {
         let iou = self.slider("play-iou", self.play_iou, 0.3, 0.95, 0.01, window, cx);
         let conf_help = self.help_icon(
             "help-conf",
-            "Hide detections scoring below this. Filtering is instant; it doesn't rerun the model.",
+            "Hide lower scores. With class overrides, changing confidence can rerun inference.",
             window,
             cx,
         );
@@ -331,6 +345,16 @@ impl FoloApp {
                 };
                 d.child(run_on)
                     .child(self.play_inference_controls(window, cx))
+                    .when(
+                        self.prediction_truncated(false)
+                            || (self.play_compare_on() && self.prediction_truncated(true)),
+                        |d| {
+                            d.child(muted_wrap(
+                                &t,
+                                "Candidate limit reached. Some detections may be missing.",
+                            ))
+                        },
+                    )
                     .child(field("Confidence", fmt_conf(self.play_conf), conf.into_any_element(), conf_help))
                     .child(between(6.).h(px(22.)).children(per_class_toggle).children(best_el))
                     .children(per_class_drawer)

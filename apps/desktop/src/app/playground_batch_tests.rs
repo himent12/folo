@@ -179,6 +179,7 @@ fn playground_batch_corrupt_basename_iou_hash_and_playtest_r13_compare_guards() 
             iou_bits: t.play_iou.to_bits(),
             target: t.play_target,
             floor: PLAY_CONF_FLOOR,
+            candidate_cutoff: None,
             per_class_conf: Default::default(),
         };
         let pred_a = fake_batch_result(&model_id, t.play_iou, PLAY_CONF_FLOOR, 3).pred;

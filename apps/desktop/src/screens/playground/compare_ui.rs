@@ -175,7 +175,7 @@ impl FoloApp {
         let file = super::batch::batch_tile_label(name.as_ref()).to_string();
 
         let (active_a, active_b) = (self.play_active(window, cx), self.play_active_b(window, cx));
-        let sim = self.play_target.is_none() && !self.store.api.local_inference();
+        let sim = self.play_target.is_none() && self.simulated_predictions();
         let mname = |m: Option<&Model>, id: &Option<String>, def: &str| {
             m.map(|x| x.name.clone()).or_else(|| id.clone()).unwrap_or_else(|| def.into())
         };
@@ -445,7 +445,7 @@ impl FoloApp {
         let (has_img, has_json) = (self.play_image.is_some(), self.has_play_export_json());
         let (json_lbl, json_tip, copy_lbl, copy_tip) = if self.play_compare_on() {
             (
-                "Export A/B JSON",
+                "A/B JSON",
                 "Save A/B comparison, per-class diff (Both / Only A / Only B), and detections as JSON",
                 "Copy A/B JSON",
                 "Copy A/B comparison and per-class diff as JSON",

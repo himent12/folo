@@ -524,6 +524,7 @@ impl FoloApp {
                     iou_bits: meta.iou_bits,
                     target: meta.target,
                     floor: meta.floor,
+                    candidate_cutoff: meta.candidate_cutoff,
                     per_class_conf: meta.per_class_conf.clone(),
                     content_hash,
                 });
@@ -590,11 +591,13 @@ impl FoloApp {
             move |api| {
                 let (input, dims, content_hash) = prepare_batch_input(api, source, name, target.is_some())?;
                 let req = PredictRequest { input, ..req_template };
-                let mut pred = execute_predict(api, &req, filter, target, local_gen, &ticket)?;
+                let (mut pred, candidate_cutoff) =
+                    execute_predict(api, &req, filter, target, local_gen, &ticket)?;
                 normalize_box_names(&mut pred);
                 let (width, height) = dims.unwrap_or((pred.image.width, pred.image.height));
                 Ok(BatchItemResult {
                     pred,
+                    candidate_cutoff,
                     width,
                     height,
                     model_id: req.model_id,

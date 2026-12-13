@@ -59,10 +59,16 @@ pub struct PlayPredMeta {
     pub iou_bits: u32,
     pub target: Option<crate::local::Target>,
     pub floor: f32,
+    /// Lowest score before display filtering when the enhanced candidate pool was full.
+    pub candidate_cutoff: Option<f32>,
     pub per_class_conf: BTreeMap<u32, f32>,
 }
 
 impl PlayPredMeta {
+    pub(crate) fn truncated(&self, conf: f32) -> bool {
+        super::inference::possibly_truncated(self.candidate_cutoff, conf, &self.per_class_conf)
+    }
+
     /// True when this completed prediction is still valid for the current Playground parameters.
     #[allow(clippy::too_many_arguments)]
     pub fn matches_current(
@@ -373,6 +379,7 @@ pub fn compare_pane_caption_parts(
 
 /// Side payload for structured Compare JSON export.
 pub struct CompareSideExport<'a> {
+    pub truncated: bool,
     pub model: &'a str,
     pub model_id: &'a str,
     pub iou: Option<f32>,
@@ -424,6 +431,8 @@ pub fn compare_detections_json(
         device: &'a str,
         cold: bool,
         timing: &'a Timing,
+        #[serde(skip_serializing_if = "std::ops::Not::not")]
+        truncated: bool,
         detections: &'a [&'a ScoredBox],
     }
     #[derive(serde::Serialize)]
@@ -453,6 +462,7 @@ pub fn compare_detections_json(
             device: &s.pred.device,
             cold: s.pred.cold,
             timing: &s.pred.timing,
+            truncated: s.truncated,
             detections: s.boxes,
         }
     }
@@ -544,6 +554,7 @@ mod tests {
         );
 
         let mk = |model, model_id, iou, pred, boxes| CompareSideExport {
+            truncated: false,
             model,
             model_id,
             iou,
@@ -647,6 +658,7 @@ mod tests {
                     iou_bits,
                     target,
                     floor,
+                    candidate_cutoff: None,
                     per_class_conf: BTreeMap::new(),
                 })
             };

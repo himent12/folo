@@ -108,6 +108,7 @@ pub(super) fn batch_item_meta(
         iou_bits: res.iou_bits,
         target: res.target,
         floor: res.floor,
+        candidate_cutoff: res.candidate_cutoff,
         per_class_conf: res.per_class_conf.clone(),
     }
 }
@@ -120,15 +121,13 @@ pub(super) fn execute_predict(
     target: Option<crate::local::Target>,
     generation: crate::local::Generation,
     ticket: &crate::local::Ticket,
-) -> ApiResult<PredictResponse> {
+) -> ApiResult<(PredictResponse, Option<f32>)> {
     let mut result = match target {
         Some(t) => crate::local::predict(api, req, t, generation, ticket),
         None => api.predict(req),
     }?;
-    if let Some(filter) = filter {
-        filter.apply(&mut result.boxes);
-    }
-    Ok(result)
+    let cutoff = filter.and_then(|f| f.apply(&mut result.boxes));
+    Ok((result, cutoff))
 }
 
 fn engine_reads(head: &[u8]) -> bool {
@@ -284,7 +283,8 @@ impl FoloApp {
         };
         let (req, floor, filter) = self.build_predict_request(model.clone(), input, &per_class);
         let key = (self.play_image_gen, model.clone());
-        let meta = PlayPredMeta {
+        let mut meta = PlayPredMeta {
+            candidate_cutoff: None,
             image_gen: self.play_image_gen,
             model_id: model,
             iou_bits: self.play_iou.to_bits(),
@@ -298,7 +298,11 @@ impl FoloApp {
             cx,
             move |api| execute_predict(api, &req, filter, target, generation, &ticket),
             move |this, r, cx| {
-                this.finish_stage_predict(is_b, seq, key_cb, Some(meta), r);
+                let pred = r.map(|(pred, cutoff)| {
+                    meta.candidate_cutoff = cutoff;
+                    pred
+                });
+                this.finish_stage_predict(is_b, seq, key_cb, Some(meta), pred);
                 if !is_b {
                     this.reconcile_play_batch_active(cx);
                 }

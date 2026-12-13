@@ -116,10 +116,11 @@ impl FoloApp {
             self.fetch(
                 cx,
                 |api| api.health(),
-                |this, r, _| {
+                |this, r, cx| {
                     this.reached |= r.is_ok();
                     if this.store.health.is_loading() {
                         this.store.health = r.into();
+                        this.reconcile_play_capabilities(cx);
                     }
                 },
             );
@@ -174,15 +175,10 @@ impl FoloApp {
                         this.store.capabilities = s.capabilities;
                         this.store.data_dir = s.data_dir;
                         this.store.features = s.features;
-                        if this.play_inference.active().is_some()
-                            && this.play_inference_unavailable().is_some()
-                        {
-                            this.play_inference.standard();
-                            this.refresh_play_inference(cx);
-                        }
                         s.system
                     })
                     .into();
+                this.reconcile_play_capabilities(cx);
                 this.probe_missing_model_archs(cx);
                 this.probe_missing_run_archs(cx);
             },

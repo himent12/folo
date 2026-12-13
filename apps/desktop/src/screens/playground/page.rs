@@ -55,6 +55,7 @@ pub(crate) fn filter_detections(boxes: &[ScoredBox], conf: f32, class: Option<u3
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn detections_json(
     inference: Option<super::inference::Enhancement>,
+    truncated: bool,
     model: &str,
     image: &str,
     conf: f32,
@@ -67,6 +68,8 @@ pub(crate) fn detections_json(
     struct Export<'a> {
         #[serde(skip_serializing_if = "Option::is_none")]
         inference: Option<super::inference::Enhancement>,
+        #[serde(skip_serializing_if = "std::ops::Not::not")]
+        truncated: bool,
         model: &'a str,
         image: &'a str,
         conf: f32,
@@ -80,6 +83,7 @@ pub(crate) fn detections_json(
     }
     Ok(serde_json::to_string_pretty(&Export {
         inference,
+        truncated,
         model,
         image,
         conf,

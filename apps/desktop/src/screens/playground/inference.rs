@@ -41,7 +41,9 @@ impl EnhancedFilter {
 
     /// The server and the local engine return boxes in descending confidence order.
     /// Filter on the worker thread and retain only the displayed candidate budget.
-    pub(crate) fn apply(&self, boxes: &mut Vec<ScoredBox>) {
+    pub(crate) fn apply(&self, boxes: &mut Vec<ScoredBox>) -> Option<f32> {
+        let cutoff = (boxes.len() >= CANDIDATES as usize)
+            .then(|| boxes.iter().map(|b| b.score).fold(f32::INFINITY, f32::min));
         let coords = |b: &ScoredBox| (b.x1, b.y1, b.x2, b.y2);
         let mut kept: Vec<ScoredBox> = Vec::with_capacity(DISPLAY_LIMIT.min(boxes.len()));
         for b in boxes.drain(..) {
@@ -64,7 +66,13 @@ impl EnhancedFilter {
             }
         }
         *boxes = kept;
+        cutoff
     }
+}
+
+/// As in Studio, an exhausted candidate pool only affects thresholds at or below its lowest score.
+pub(super) fn possibly_truncated(cutoff: Option<f32>, conf: f32, classes: &BTreeMap<u32, f32>) -> bool {
+    cutoff.is_some_and(|floor| classes.values().copied().fold(conf, f32::min) <= floor)
 }
 
 const SIZES: [u32; 4] = [320, 512, 640, 1024];
@@ -114,7 +122,7 @@ pub(crate) enum Enhancement {
 }
 
 impl Enhancement {
-    fn label(self) -> String {
+    pub(super) fn label(self) -> String {
         match self {
             Self::Sahi { tile_size, .. } => format!("SAHI {tile_size}px"),
             Self::Tta { hflip, scales } => {
@@ -168,15 +176,47 @@ impl PlayInference {
 }
 
 impl FoloApp {
+    pub(super) fn simulated_predictions(&self) -> bool {
+        !self.store.api.local_inference() || self.store.health.ready().is_some_and(|h| h.mock)
+    }
+
     pub(crate) fn play_inference_unavailable(&self) -> Option<&'static str> {
-        if !self.store.api.local_inference() {
+        if self.simulated_predictions() {
             Some("Demo uses single-pass detections. Connect to a live server for SAHI and TTA.")
-        } else if self.play_target.is_none() && !self.store.supports_predict_options() {
+        } else if self.play_target.is_some() {
+            None
+        } else if self.store.health.ready().is_none() {
+            Some(if self.store.health.error().is_some() {
+                "Cannot confirm server support for SAHI or TTA. Check the connection."
+            } else {
+                "Checking server support for SAHI and TTA…"
+            })
+        } else if self.store.supports_predict_options() {
+            None
+        } else if self.store.system.needs_fetch() || self.store.system.is_loading() {
+            Some("Checking server support for SAHI and TTA…")
+        } else {
             Some(
                 "This server does not advertise SAHI or TTA. Choose Local CPU or GPU, or upgrade folo serve.",
             )
-        } else {
-            None
+        }
+    }
+
+    /// A reconnect can point to a mock or older server. Discard results from the former method.
+    pub(crate) fn reconcile_play_capabilities(&mut self, cx: &mut Context<Self>) {
+        if self.simulated_predictions() && self.play_target.take().is_some() {
+            self.play_inference.standard();
+            self.refresh_play_inference(cx);
+            return;
+        }
+        if self.play_inference.active().is_some()
+            && (self.simulated_predictions()
+                || (self.play_target.is_none()
+                    && self.store.system.ready().is_some()
+                    && !self.store.supports_predict_options()))
+        {
+            self.play_inference.standard();
+            self.refresh_play_inference(cx);
         }
     }
 
@@ -375,6 +415,57 @@ mod tests {
         let mut dense = vec![det(0, 0.8); 400];
         EnhancedFilter::new(1., 0.25, &BTreeMap::new()).apply(&mut dense);
         assert_eq!(dense.len(), 300);
+        let mut raw = vec![det(0, 0.42); CANDIDATES as usize];
+        raw.last_mut().unwrap().score = 0.22;
+        let cutoff = all.apply(&mut raw);
+        assert_eq!(cutoff, Some(0.22));
+        assert!(!possibly_truncated(cutoff, 0.25, &BTreeMap::new()));
+        assert!(possibly_truncated(cutoff, 0.25, &BTreeMap::from([(1, 0.22)])));
+    }
+
+    #[test]
+    fn server_health_can_enable_options_early_but_mock_and_capability_changes_clear_results() {
+        use crate::api::http::HttpBackend;
+        use crate::store::Load;
+        use std::sync::Arc;
+
+        let mut h = AppHarness::open();
+        h.settle();
+        h.upd_cx(|app, cx| {
+            // Exercise the HTTP capabilities without starting a server or making predictions.
+            let original = app.store.api.clone();
+            let mut health = app.store.health.ready().unwrap().clone();
+            let system = app.store.system.ready().unwrap().clone();
+            app.store.api = Arc::new(HttpBackend::new("http://127.0.0.1:1"));
+            app.store.features.clear();
+            app.store.health = Load::Loading;
+            app.store.system = Load::Loading;
+            assert!(app.play_inference_unavailable().unwrap().contains("Checking"));
+            health.mock = false;
+            health.features = vec!["predict_options".into()];
+            app.store.health = Load::Ready(health.clone());
+            assert!(app.play_inference_unavailable().is_none());
+            app.play_inference.mode = Mode::Tta;
+            app.store.system = Load::Ready(system);
+            let before = app.play_compare.pred_b_seq;
+            app.reconcile_play_capabilities(cx);
+            assert!(app.play_inference.active().is_none());
+            assert!(app.play_compare.pred_b_seq > before);
+            assert!(app.play_inference_unavailable().unwrap().contains("Local CPU"));
+            app.play_target = Some(crate::local::Target::Cpu);
+            assert!(app.play_inference_unavailable().is_none());
+            app.play_inference.mode = Mode::Sahi;
+            app.set_play_target(None, cx);
+            assert!(app.play_inference.active().is_none());
+            app.store.features.push("predict_options".into());
+            app.play_inference.mode = Mode::Tta;
+            health.mock = true;
+            app.store.health = Load::Ready(health);
+            app.reconcile_play_capabilities(cx);
+            assert!(app.play_inference_unavailable().unwrap().contains("Demo"));
+            assert!(app.play_inference.active().is_none());
+            app.store.api = original;
+        });
     }
 
     #[test]
