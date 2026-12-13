@@ -692,16 +692,16 @@ at 64 × 64, with context four, batch 16 and 800 attempted joint training steps.
 
 | Updates | No guidance | Mean action effect | With the learned cue |
 | ---: | ---: | ---: | ---: |
-| 30 | −0.963 | −0.203 | **0.573** |
-| 200 | −0.855 | −0.306 | **3.011** |
+| 30 | −0.963 | −0.203 | **0.641** |
+| 200 | −0.855 | −0.306 | **2.940** |
 
 The fit selected head-to-body direction as a cue for how each action moves the head relative
-to the apple. At 200 updates, 953 of 1,024 evaluations had positive return, up from 360 with
+to the apple. At 200 updates, 943 of 1,024 evaluations had positive return, up from 360 with
 the mean effect alone. The policy sees only the detector features at evaluation.
 Run `cargo bench -p folo-omni --bench omni_rl -- snake ./snake-nano.folo --sparse 241` for a
 paired comparison with guidance off and on. The middle column used the earlier trainer with
-only the mean effects. In the Arena, Breakout and Pong runs above, no cue met the threshold
-and all evaluation scores stayed the same.
+only the mean effects. On a repeat of seed 241 in Arena, Breakout and Pong, all 1,536
+individual scores at 30 and 200 updates matched those of the earlier guide.
 
 ## CLI quickstart (`folo omni`)
 
