@@ -36,6 +36,7 @@ function validSnapshot(r: WorldRlExperiment): boolean {
     || !Number.isInteger(config.seed) || config.seed < 0 || config.seed > 0xffff_ffff
     || !Number.isInteger(config.iterations) || config.iterations < 1 || config.iterations > 32
     || typeof r.id !== 'string' || !r.id || !Number.isFinite(r.progress) || r.progress < 0 || r.progress > 1
+    || (r.phase === 'failed' ? typeof r.error !== 'string' : r.error != null)
     || !Array.isArray(r.world_losses) || r.world_losses.length > 128 || !r.world_losses.every(Number.isFinite)
     || !Array.isArray(r.curve) || r.curve.length > config.iterations
     || !r.curve.every((p, i) => p?.iteration === i + 1 && [p.actor_loss, p.critic_loss, p.entropy, p.imagined_return].every(Number.isFinite))) return false;
@@ -57,6 +58,7 @@ export class RlSession {
   readonly seed = signal(String(DEFAULT_RL.seed));
   readonly iterations = signal(DEFAULT_RL.iterations);
   #alive = false;
+  #interrupted = false;
   #timer?: ReturnType<typeof setTimeout>;
   #read?: AbortController;
   #api: RlApi;
@@ -67,7 +69,7 @@ export class RlSession {
 
   resume() {
     this.#alive = true;
-    if (!this.error.peek()) void this.refresh();
+    if (this.#interrupted || !this.error.peek()) void this.refresh();
   }
 
   #pauseRead() {
@@ -87,9 +89,21 @@ export class RlSession {
     if (r.config.seed !== config.seed || r.config.environment !== config.environment || r.config.iterations !== config.iterations) {
       throw new Error('The server returned different experiment settings.');
     }
+    this.#interrupted = false;
     this.data.set(r);
     if (this.#alive && !finished(r.phase)) {
       this.#timer = setTimeout(() => { void this.refresh(); }, 500);
+    }
+  }
+
+  #readFailed(e: unknown) {
+    if (e instanceof ApiError && e.status === 404) this.data.set(null);
+    this.#interrupted = e instanceof ApiError && e.code === 'network';
+    this.error.set(this.#interrupted ? 'Updates paused. Retrying automatically.' : words(e));
+    // The connection monitor can miss a brief outage. Retry only the read for a
+    // known experiment, never a start or stop whose response was lost.
+    if (this.#alive && this.#interrupted && this.running) {
+      this.#timer = setTimeout(() => { void this.refresh(); }, 3000);
     }
   }
 
@@ -99,22 +113,23 @@ export class RlSession {
     this.#pauseRead();
     const read = new AbortController();
     this.#read = read;
-    this.error.set(null);
+    if (!this.#interrupted) this.error.set(null);
     try {
       const next = await this.#api.worldRl(r.id, read.signal);
       if (read.signal.aborted) return;
       if (next.id !== r.id) throw new Error('The server returned a different experiment.');
       this.#accept(next, r.config);
+      this.error.set(null);
     } catch (e) {
       if (read.signal.aborted) return;
-      if (e instanceof ApiError && e.status === 404) this.data.set(null);
-      this.error.set(words(e));
+      this.#readFailed(e);
     }
   }
 
   async start() {
     if (this.running || this.pending.peek() || !validSeed(this.seed.peek())) return;
     this.#pauseRead();
+    this.#interrupted = false;
     this.pending.set('start');
     this.error.set(null);
     try {
@@ -138,8 +153,7 @@ export class RlSession {
       if (next.id !== r.id) throw new Error('The server returned a different experiment.');
       this.#accept(next, r.config);
     } catch (e) {
-      if (e instanceof ApiError && e.status === 404) this.data.set(null);
-      this.error.set(words(e));
+      this.#readFailed(e);
     } finally {
       this.pending.set(null);
     }

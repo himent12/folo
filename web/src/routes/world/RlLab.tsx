@@ -38,6 +38,7 @@ export default function RlLab(props: { system?: SystemInfo }) {
 
   effect(() => {
     const session = s();
+    void hub.back;
     if (!available.get()) return;
     untrack(() => session.resume());
     onCleanup(() => session.pause());

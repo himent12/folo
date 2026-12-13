@@ -270,6 +270,44 @@ fn rl_lab_example_has_keyboard_replay_and_never_trains_on_demo() {
 }
 
 #[test]
+fn rl_lab_preserves_busy_setup_and_recovers_only_disconnected_experiments() {
+    let mut h = open_world(960., 620.);
+    h.act_settle(|t, cx| {
+        t.store.features.push(FEATURE_WORLD_RL.into());
+        t.world_set_tab(WorldTab::Rl, cx);
+    });
+    h.assert_mounted(&["rl-start", "rl-env", "rl-budget"]);
+    h.mutate_settle(|t| {
+        let lab = &mut t.world.rl;
+        let mut run = lab.current.as_ref().unwrap().as_ref().clone();
+        run.phase = WorldRlPhase::WorldTraining;
+        run.report = None;
+        run.curve.clear();
+        lab.current = Some(std::sync::Arc::new(run));
+        lab.example = false;
+        lab.error = Some(ApiError::new("server_unreachable", "Offline"));
+    });
+    h.assert_mounted(&["rl-stop", "rl-env", "rl-budget", "rl-retry", "rl-metric"]);
+    h.frame();
+    assert_sprites_unclipped(sprites_in(h.scene(), |_| true), Some(960.), "RL Lab during world training");
+    let budget = h.read(|t| t.world.rl.budget);
+    h.focus("rl-budget");
+    h.press_settle("end");
+    h.check_eq(|t| t.world.rl.budget, budget);
+    h.activate_settle("rl-metric");
+    h.press_settle("home");
+    h.check_eq(|t| t.menu_hl, 4);
+    h.press_settle("escape");
+    h.act_settle(|t, cx| t.forget_unreachable_world(cx));
+    h.check(|t| t.world.rl.running() && t.world.rl.error.is_none());
+    h.act_settle(|t, cx| {
+        t.world.rl.error = Some(ApiError::new("invalid_response", "Invalid experiment"));
+        t.forget_unreachable_world(cx);
+    });
+    h.check(|t| t.world.rl.error.as_ref().is_some_and(|e| e.code == "invalid_response"));
+}
+
+#[test]
 fn rl_lab_seed_matches_the_unsigned_api_range() {
     let mut h = open_world(1120., 800.);
     h.drive_settle(|t, _, cx| t.world_set_tab(WorldTab::Rl, cx));
@@ -312,6 +350,9 @@ fn real_server_rl_lab_round_trip() {
     h.assert_mounted(&["rl-start"]);
     assert!(h.read(|t| t.world.rl.example && t.rl_available()));
     h.capture_live("rl-example");
+    h.resize(960., 620.);
+    h.capture_live("rl-compact");
+    h.resize(1440., 1000.);
     for stop in [true, false] {
         h.mutate_settle(|t| {
             t.world.rl.budget = if stop { 3 } else { 0 };
@@ -321,6 +362,7 @@ fn real_server_rl_lab_round_trip() {
         h.assert_mounted(&["rl-stop"]);
         assert!(h.read(|t| t.world.rl.running() && !t.world.rl.example));
         if stop {
+            h.capture_live("rl-running");
             h.activate_settle("rl-stop");
         }
         let deadline = Instant::now() + Duration::from_secs(180);

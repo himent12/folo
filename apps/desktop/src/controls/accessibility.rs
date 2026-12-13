@@ -41,6 +41,7 @@ pub(super) fn dropdown(
         "samples-epoch" => "Sample epoch",
         "label-class-picker" => "Annotation class",
         "world-ep-select" => "Select episode",
+        "rl-metric" => "Learning curve metric",
         _ => return None,
     };
     // The detail is derived from public numeric fields and fixed presets, never the label.
@@ -119,6 +120,7 @@ impl FoloApp {
                     dataset.classes.len()
                 )
             }
+            "rl-metric" => (*crate::world::rl::METRICS.get(i)?).to_owned(),
             "world-ep-select" => {
                 let state = &self.world.inspector;
                 let ep = state.page.ready()?.episodes.get(i)?;

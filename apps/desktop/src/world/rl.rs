@@ -12,6 +12,8 @@ use crate::store::world_frame_image;
 
 use super::WorldTab;
 
+pub(crate) const METRICS: [&str; 5] =
+    ["Imagined return", "Actor loss", "Critic loss", "Entropy", "World loss"];
 pub(crate) const BUDGETS: [u32; 4] = [4, 8, 16, 32];
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -33,7 +35,7 @@ pub(crate) struct Lab {
     pub index: usize,
     pub playing: bool,
     pub metric: usize,
-    pub error: Option<String>,
+    pub error: Option<ApiError>,
     sequence: u64,
     pending: Option<Pending>,
 }
@@ -128,8 +130,14 @@ fn invalid() -> ApiError {
 impl Snapshot {
     // Decode once per completed experiment, off the render thread for server responses.
     fn decode(run: WorldRlExperiment) -> ApiResult<Self> {
-        if run.phase == WorldRlPhase::Unknown
-            || run.id.is_empty()
+        if run.phase == WorldRlPhase::Unknown {
+            return Err(ApiError::new(
+                "invalid_response",
+                "This server uses a newer RL Lab protocol. Update Desktop.",
+            ));
+        }
+        if run.id.is_empty()
+            || (run.phase == WorldRlPhase::Failed) != run.error.is_some()
             || (run.phase == WorldRlPhase::Completed) != run.report.is_some()
             || !(0.0..=1.0).contains(&run.progress)
             || !(1..=folo_api::WORLD_RL_MAX_ITERATIONS).contains(&run.config.iterations)
@@ -284,7 +292,7 @@ impl FoloApp {
                         if e.status == Some(404) && !matches!(kind, Pending::Start(_)) {
                             lab.current = None;
                         }
-                        lab.error = Some(e.message);
+                        lab.error = Some(e);
                     }
                 }
             },
@@ -299,7 +307,13 @@ impl FoloApp {
             self.world.rl.playing = false;
             return false;
         }
-        if tick.is_multiple_of(5) && self.world.rl.error.is_none() {
+        // A lost read (or lost cancellation response) must not stall the session if
+        // the network recovers between connection probes. Only repeat a GET.
+        let due = match &self.world.rl.error {
+            None => tick.is_multiple_of(5),
+            Some(e) => e.code == "server_unreachable" && tick.is_multiple_of(30) && !self.store.unreachable(),
+        };
+        if due {
             self.rl_poll(cx);
         }
         let lab = &mut self.world.rl;
@@ -330,6 +344,9 @@ mod tests {
             serde_json::from_str::<WorldRlExperiment>(include_str!("../../../../design/rl-example.json"))
                 .unwrap()
         };
+        let mut run = recorded();
+        run.error = Some("stale error".into());
+        assert!(Snapshot::decode(run).is_err());
         let mut run = recorded();
         run.report = None;
         assert!(Snapshot::decode(run).is_err());

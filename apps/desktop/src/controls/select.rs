@@ -239,7 +239,7 @@ impl FoloApp {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn select_full(
+    pub(crate) fn select_full(
         &self,
         key: &'static str,
         current: SharedString,

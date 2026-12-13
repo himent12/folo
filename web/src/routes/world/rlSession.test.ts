@@ -71,7 +71,7 @@ describe('RL Lab session', () => {
     const client = api(), s = new RlSession(client);
     s.resume();
     await s.start();
-    for (const invalid of [run('completed'), { ...run('actor_training'), world_losses: [NaN] }, { ...run('evaluating'), progress: 2 }]) {
+    for (const invalid of [run('completed'), { ...run('actor_training'), error: 'stale failure' }, { ...run('actor_training'), world_losses: [NaN] }, { ...run('evaluating'), progress: 2 }]) {
       client.worldRl.mockResolvedValueOnce(invalid);
       await s.refresh();
       expect(s.error.get()).toContain('invalid RL Lab experiment');
@@ -98,6 +98,34 @@ describe('RL Lab session', () => {
     expect(session.error.get()).toContain('different experiment settings');
     expect(session.data.get()?.phase).toBe('collecting');
     session.pause();
+  });
+
+  it('resumes reads after an outage without duplicating a start or a lost stop', async () => {
+    vi.useFakeTimers();
+    const client = api(), s = new RlSession(client);
+    const offline = new ApiError(0, 'network', 'Disconnected');
+    s.resume();
+    await s.start();
+    client.worldRl.mockRejectedValueOnce(offline);
+    await vi.advanceTimersByTimeAsync(500);
+    expect(s.error.get()).toContain('Retrying automatically');
+    s.pause();
+    await vi.advanceTimersByTimeAsync(10000);
+    expect(client.worldRl).toHaveBeenCalledTimes(1);
+    s.resume();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(s.data.get()?.phase).toBe('actor_training');
+    expect(s.error.get()).toBeNull();
+    client.cancelWorldRl.mockRejectedValueOnce(offline);
+    await s.cancel();
+    client.worldRl.mockResolvedValueOnce(run('cancelled'));
+    await vi.advanceTimersByTimeAsync(3500);
+    expect(s.data.get()?.phase).toBe('cancelled');
+    expect(s.error.get()).toBeNull();
+    expect(client.cancelWorldRl).toHaveBeenCalledTimes(1);
+    expect(client.startWorldRl).toHaveBeenCalledTimes(1);
+    expect(client.worldRl).toHaveBeenCalledTimes(3);
+    s.pause();
   });
 
   it('retains input on rejection, retries a lost read and clears an expired run', async () => {

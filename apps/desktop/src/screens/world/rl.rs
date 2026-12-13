@@ -16,8 +16,7 @@ use crate::screens::kit::*;
 use crate::theme::{Theme, radius, size as tsize, ty};
 use crate::ui::*;
 use crate::viz::Fit;
-
-const METRICS: [&str; 5] = ["Imagined return", "Actor loss", "Critic loss", "Entropy", "World loss"];
+use crate::world::rl::METRICS;
 
 fn phase_label(phase: WorldRlPhase) -> &'static str {
     match phase {
@@ -49,7 +48,12 @@ impl FoloApp {
         if let Some(error) = &lab.error {
             let retry =
                 lab.running().then(|| self.kit(w, cx).retry("rl-retry", |app, _, cx| app.rl_poll(cx)));
-            body = body.child(hwrap(8.).child(sm(t.danger_text, error.clone())).children(retry));
+            let message = if lab.running() && error.code == "server_unreachable" {
+                "Updates paused. Retrying automatically.".to_owned()
+            } else {
+                error.message.clone()
+            };
+            body = body.child(hwrap(8.).child(sm(t.danger_text, message)).children(retry));
         }
         let Some(run) = lab.current.clone() else {
             return body.into_any_element();
@@ -118,53 +122,75 @@ impl FoloApp {
                 .into_any_element();
         }
         let lab = &self.world.rl;
-        let mut row = hstack(16.).p(px(16.));
         let setup = panel_col(t)
             .child(panel_header(t, "Train a policy").child(sm(t.text_secondary, "Omni · Server CPU")));
-        if lab.busy() {
-            let button = if lab.running() {
-                self.kit(w, cx).opt(
-                    "rl-stop",
-                    if lab.stopping() { "Stopping…" } else { "Stop experiment" },
-                    Btn::Secondary,
-                    Some("icons/square.svg"),
-                    lab.stopping().then_some("Waiting for the worker to stop"),
-                    |app, _, cx| app.rl_cancel(cx),
-                )
-            } else {
-                self.kit(w, cx).dis("rl-starting", "Starting…", Btn::Primary, None, "Creating the experiment")
-            };
-            return setup
-                .child(
-                    row.justify_between()
-                        .child(sm(t.text_secondary, "The experiment runs on the server while you work."))
-                        .child(button),
-                )
-                .into_any_element();
-        }
         let seed = lab.seed.clone().expect("RL Lab initializes the seed input on entry");
         let invalid = lab.seed_value(cx).is_none();
-        let input = text_box(t, self, seed, false, tsize::CONTROL_LG, w, cx).w(px(124.));
+        let busy = lab.busy();
+        let input = if busy {
+            hstack(0.)
+                .h(px(tsize::CONTROL_LG))
+                .px(px(10.))
+                .rounded(px(radius::MD))
+                .border_1()
+                .border_color(t.line_control)
+                .bg(t.bg_inset)
+                .child(sm_tnum(t.text_secondary, seed.read(cx).text().to_owned()))
+        } else {
+            text_box(t, self, seed, false, tsize::CONTROL_LG, w, cx)
+        }
+        .w(px(124.));
         let breakout = lab.environment == WorldRlEnvironment::Breakout;
-        let mut ui = self.kit(w, cx);
-        let env = ui.seg("rl-env", &["Arena", "Breakout"], usize::from(breakout), |app, i, cx| {
-            app.world.rl.environment =
-                if i == 0 { WorldRlEnvironment::Arena } else { WorldRlEnvironment::Breakout };
-            cx.notify();
-        });
-        let iterations = ui.seg("rl-budget", &["4", "8", "16", "32"], lab.budget, |app, i, cx| {
-            app.world.rl.budget = i;
-            cx.notify();
-        });
-        let run = ui.opt(
-            "rl-start",
-            "Start experiment",
-            Btn::Primary,
-            Some("icons/play.svg"),
-            invalid.then_some("Enter a seed from 0 to 4294967295"),
-            |app, _, cx| app.rl_start(cx),
+        let disabled = [(); 4].map(|_| busy.then(|| "Wait for this experiment to finish".into()));
+        let env = self.segmented_with(
+            "rl-env",
+            &["Arena", "Breakout"],
+            usize::from(breakout),
+            &disabled[..2],
+            w,
+            cx,
+            Rc::new(|app, i, _, cx| {
+                app.world.rl.environment =
+                    if i == 0 { WorldRlEnvironment::Arena } else { WorldRlEnvironment::Breakout };
+                cx.notify();
+            }),
         );
-        row = row
+        let iterations = self.segmented_with(
+            "rl-budget",
+            &["4", "8", "16", "32"],
+            lab.budget,
+            &disabled,
+            w,
+            cx,
+            Rc::new(|app, i, _, cx| {
+                app.world.rl.budget = i;
+                cx.notify();
+            }),
+        );
+        let mut ui = self.kit(w, cx);
+        let run = if lab.running() {
+            ui.opt(
+                "rl-stop",
+                if lab.stopping() { "Stopping…" } else { "Stop experiment" },
+                Btn::Secondary,
+                Some("icons/square.svg"),
+                lab.stopping().then_some("Waiting for the worker to stop"),
+                |app, _, cx| app.rl_cancel(cx),
+            )
+        } else if busy {
+            ui.dis("rl-starting", "Starting…", Btn::Primary, None, "Creating the experiment")
+        } else {
+            ui.opt(
+                "rl-start",
+                "Start experiment",
+                Btn::Primary,
+                Some("icons/play.svg"),
+                invalid.then_some("Enter a seed from 0 to 4294967295"),
+                |app, _, cx| app.rl_start(cx),
+            )
+        };
+        let row = hwrap(16.)
+            .p(px(16.))
             .items_end()
             .child(world_field(t, "Environment", env))
             .child(world_field(t, "Iterations", iterations))
@@ -204,7 +230,20 @@ impl FoloApp {
             return panel
                 .child(div().p(px(16.)).child(sm(t.text_secondary, "No replay frames were recorded.")));
         };
-        let stage = image_canvas(t, Some(image.clone()), (32., 32.), vec![], Fit::Contain, false, false);
+        let size = image.size(0);
+        let mut action = frame.action.replace('_', " ");
+        if let Some(first) = action.get_mut(..1) {
+            first.make_ascii_uppercase();
+        }
+        let stage = image_canvas(
+            t,
+            Some(image.clone()),
+            (size.width.0 as f32, size.height.0 as f32),
+            vec![],
+            Fit::Contain,
+            false,
+            false,
+        );
         let slider = self.slider("rl-step", (index + 1) as f32, 1., count as f32, 1., w, cx);
         let mut ui = self.kit(w, cx);
         let previous = ui.opt(
@@ -303,7 +342,7 @@ impl FoloApp {
                 hstack(12.)
                     .p(px(16.))
                     .justify_between()
-                    .child(readout("Action", frame.action.replace('_', " ")))
+                    .child(readout("Action", action))
                     .child(readout("Reward", signed(frame.reward)))
                     .child(readout("Total", signed(report.replay[..=index].iter().map(|f| f.reward).sum())))
                     .child(readout("Done", if frame.done { "Yes" } else { "No" }.to_string())),
@@ -332,11 +371,18 @@ impl FoloApp {
                 })
                 .collect()
         };
-        let picker = self.compact_select(
+        let disabled = METRICS.map(|name| {
+            (name != METRICS[4] && run.curve.is_empty())
+                .then(|| "Available after the first policy update".into())
+        });
+        let picker = self.select_full(
             "rl-metric",
             label.into(),
             METRICS.iter().map(|&name| (name.into(), None)).collect(),
             metric,
+            &disabled,
+            &[],
+            true,
             w,
             cx,
             Rc::new(|app, i, _, cx| {
@@ -413,7 +459,7 @@ fn returns(t: &Theme, r: &WorldRlReport) -> Div {
     let zero = scale(0.);
     let bars = rows.into_iter().enumerate().map(|(i, (name, value))| {
         let ink = if i == 0 { t.text_primary } else { t.text_secondary };
-        let fill = if i == 0 { t.accent_line } else { t.text_tertiary };
+        let fill = if i == 0 { t.chart_series[0] } else { t.text_tertiary };
         hstack(8.)
             .child(w_fix(104.).child(text(ty::BASE, ink).child(name)))
             .child(

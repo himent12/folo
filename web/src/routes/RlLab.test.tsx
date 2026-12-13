@@ -1,4 +1,5 @@
 // @vitest-environment happy-dom
+import { signal } from 'fw';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { Api } from '$lib/api/client';
 import { MockApi } from '$lib/api/mock';
@@ -6,6 +7,7 @@ import { FEATURE_WORLD_MODELS, FEATURE_WORLD_RL, type WorldRlExperiment } from '
 import recording from '../../../design/rl-example.json';
 import { btn, click, openRoute, q, teardownRoute, textOf, typeIn, until } from './routeTestHarness.testing';
 import World from './World';
+import RlResults from './world/RlResults';
 import { DEFAULT_RL, signed } from './world/rlSession';
 
 afterEach(teardownRoute);
@@ -55,6 +57,21 @@ describe('RL Lab', () => {
     const next = frames.findIndex((f, i) => i > gap && f.reward !== 0);
     expect(image().alt).toContain(`step ${next + 1},`);
     expect(start).not.toHaveBeenCalled();
+  });
+
+  it('stops playback and returns to the first frame when a report is replaced directly', async () => {
+    const data = signal(recording.report);
+    const { target } = openRoute('/world?tab=rl', () =>
+      <RlResults run={recording as WorldRlExperiment} report={data.get()} />);
+    const slider = () => q<HTMLInputElement>('input[type="range"]', target);
+    await until(slider, 'replay controls');
+    typeIn(slider()!, 3);
+    click(btn(target, 'Play'));
+    expect(textOf(target)).toContain('Pause');
+    data.set({ ...recording.report, replay: recording.report.replay.slice(0, 2) });
+    await until(() => slider()?.value === '1', 'new replay');
+    expect(textOf(target)).not.toContain('Pause');
+    expect(q<HTMLImageElement>('img', target)?.alt).toContain('step 1,');
   });
 
   it('validates the seed and starts and stops the right server experiment', async () => {

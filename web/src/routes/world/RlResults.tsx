@@ -3,7 +3,7 @@ import ChevronLeft from '$icons/chevron-left';
 import ChevronRight from '$icons/chevron-right';
 import Play from '$icons/play';
 import Pause from '$icons/pause';
-import { computed, css, effect, For, onCleanup, signal } from 'fw';
+import { computed, css, effect, For, Key, onCleanup, signal } from 'fw';
 import type { WorldRlExperiment, WorldRlFrame, WorldRlPoint, WorldRlReport } from '$lib/api/types';
 import LineChart from '$lib/charts/LineChart';
 import Badge from '$lib/ui/Badge';
@@ -57,7 +57,7 @@ function Replay(props: { frames: WorldRlFrame[] }) {
     onCleanup(() => clearInterval(timer));
   });
   return (
-    <Panel title="Policy replay" meta={moves.get() === 1 ? 'Episode 1 · One move only' : `Episode 1 · ${moves.get()} unique moves`} pad="none">
+    <Panel title="Policy replay" meta={moves.get() === 0 ? 'Episode 1' : moves.get() === 1 ? 'Episode 1 · One move only' : `Episode 1 · ${moves.get()} unique moves`} pad="none">
       {current.get() ? (
         <>
           <div class="stage">
@@ -156,7 +156,7 @@ export function LearningCurve(props: { run: WorldRlExperiment }) {
 export default function RlResults(props: { run: WorldRlExperiment; report: WorldRlReport }) {
   return (
     <div class="results" data-rl-report>
-      <Replay frames={props.report.replay} />
+      <Key when={props.report}><Replay frames={props.report.replay} /></Key>
       <div class="analysis">
         <Returns report={props.report} />
         <LearningCurve run={props.run} />
@@ -169,7 +169,7 @@ css`
   .results { display: grid; grid-template-columns: minmax(280px, 2fr) minmax(0, 3fr); gap: var(--space-4); align-items: start; }
   .analysis, .returns, .transport { min-width: 0; display: grid; gap: var(--space-4); }
   .returns, .transport { gap: var(--space-3); }
-  .stage { display: grid; place-items: center; min-height: 224px; padding: var(--space-4); background: var(--bg-app); border-block-end: 1px solid var(--line-subtle); }
+  .stage { display: grid; place-items: center; min-height: 224px; padding: var(--space-4); background: var(--bg-inset); border-block-end: 1px solid var(--line-subtle); }
   .stage img { width: min(100%, 248px); aspect-ratio: 1; image-rendering: pixelated; }
   .transport { padding: var(--space-4); }
   .reward-track { display: flex; align-items: center; gap: var(--space-3); }
@@ -189,7 +189,7 @@ css`
   .track { position: relative; height: 8px; background: var(--bg-active); border-radius: var(--radius-sm); }
   .track i { position: absolute; width: 1px; inset-block: -2px; background: var(--line-strong); }
   .bar { position: absolute; height: 100%; background: var(--text-tertiary); border-radius: var(--radius-sm); }
-  .trained .bar { background: var(--accent-line); }
+  .trained .bar { background: var(--chart-1); }
   .footnote { margin-top: var(--space-2); display: flex; flex-wrap: wrap; gap: var(--space-1) var(--space-4); justify-content: space-between; }
   .missing { padding: var(--space-4); }
   @media (max-width: 767px) {
