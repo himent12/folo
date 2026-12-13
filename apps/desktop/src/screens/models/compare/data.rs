@@ -25,7 +25,7 @@ pub(super) const SUMMARY_METRICS: [SummaryMetric; 5] = [
     (
         "Best F1 conf",
         |m| m.metrics.as_ref().and_then(|x| crate::ui::operating_conf(x.best_f1_conf, x.precision, x.recall)),
-        2,
+        3,
         false,
         false,
     ),

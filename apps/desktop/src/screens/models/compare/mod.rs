@@ -65,6 +65,16 @@ fn delta_span(t: &Theme, d: f32, decimals: usize, dir: bool) -> Div {
     text(ty::XS, ink).tnum().child(if decimals == 2 { fmt_signed_delta2(d) } else { fmt_signed_delta(d) })
 }
 
+// Keep enough room for the score and signed difference on a four-model laptop view.
+fn score_bar(t: &Theme, slot: usize, value: Option<f32>, count: usize, lead: f32) -> Option<Div> {
+    let width = match (count, lead < 150.) {
+        (2, _) => 96.,
+        (3, false) => 54.,
+        _ => return None,
+    };
+    Some(div().w_fix(width).child(progress(t, value?, t.chart_series[slot], 4.)))
+}
+
 fn compare_table_head(
     t: &Theme,
     lead_w: f32,
@@ -275,7 +285,7 @@ impl FoloApp {
         let header = page_header(
             &t,
             "Compare models",
-            format!("{} · baseline: {}", plural(chosen.len(), "model"), chosen[0].name),
+            format!("{} of {MODEL_COMPARE_MAX} selected · B to cycle baseline", chosen.len()),
             actions,
         );
 
@@ -283,7 +293,7 @@ impl FoloApp {
         let archs: Vec<ModelArch> = chosen.iter().map(|m| self.store.model_arch(m)).collect();
         let comparison = Comparison::new(&self.store, &self.model_compare, &refs);
         let lead_w = if self.content_width(window) < 880. { 130. } else { 164. };
-        let summary_panel = self.model_compare_summary(&t, &chosen, &archs, &comparison, lead_w);
+        let (summary_panel, details) = self.model_compare_summary(&t, &chosen, &archs, &comparison, lead_w);
         let per_class_panel = self.model_compare_per_class(&t, &chosen, &comparison, lead_w, window, cx);
         let chips = self.model_compare_chips(&t, &chosen, &archs, window, cx);
 
@@ -297,7 +307,7 @@ impl FoloApp {
         self.page_frame(
             &t,
             header,
-            col(16.).child(chips).children(caveat).child(summary_panel).child(per_class_panel),
+            col(16.).child(chips).children(caveat).child(summary_panel).child(per_class_panel).child(details),
             cx,
         )
     }
@@ -383,7 +393,7 @@ impl FoloApp {
                 );
                 let base_btn = (!is_base).then(|| {
                     let mid_base = m.id.clone();
-                    u.sec(&format!("model-cmp-base-{}", m.id), "Baseline", None, move |t, w, cx| {
+                    u.sec(&format!("model-cmp-base-{}", m.id), "Set baseline", None, move |t, w, cx| {
                         t.model_compare_make_baseline(&mid_base, cx);
                         w.focus(&t.fh(format!("model-cmp-open-{mid_base}"), cx));
                     })
@@ -415,7 +425,7 @@ impl FoloApp {
                     .surface_box(t.bg_raised, if is_base { t.accent_line } else { t.line_subtle }, radius::MD)
                     .child(picker)
                     .child(arch_badge(t, arch))
-                    .when(is_base, |d| d.child(badge(t, "baseline", Tone::Accent)))
+                    .when(is_base, |d| d.child(badge(t, "Baseline", Tone::Accent)))
                     .children(base_btn)
                     .child(open_btn)
                     .children(rm_btn),
@@ -456,7 +466,7 @@ impl FoloApp {
         archs: &[ModelArch],
         comparison: &Comparison,
         lead_w: f32,
-    ) -> AnyElement {
+    ) -> (AnyElement, AnyElement) {
         let same_set = comparison.warnings.is_empty();
         let row_frame = |label: &'static str, cells: Vec<AnyElement>| {
             let mut r = row_rule(t, 12.)
@@ -495,7 +505,11 @@ impl FoloApp {
                         .then(|| val.zip(base))
                         .flatten()
                         .map(|(v, b)| delta_span(t, v - b, d, dir && same_set));
-                    div().flex().items_baseline().gap(px(6.)).child(main).children(delta).into_any_element()
+                    row(8.)
+                        .children(score_bar(t, i, val, chosen.len(), lead_w))
+                        .child(main)
+                        .children(delta)
+                        .into_any_element()
                 })
                 .collect()
         };
@@ -504,6 +518,22 @@ impl FoloApp {
             .overflow_hidden()
             .child(panel_header(t, "Saved metrics"))
             .child(compare_table_head(t, lead_w, "Metric", true, chosen))
+            .child(row_frame(
+                "Score source",
+                comparison
+                    .saved
+                    .iter()
+                    .map(|label| sm_wrap(t.text_secondary, label.clone()).into_any_element())
+                    .collect(),
+            ));
+        for (label, extract, d, hi, dir) in data::SUMMARY_METRICS {
+            p = p.child(row_frame(label, metric_cells(extract, d, hi, dir)));
+        }
+        let summary = p.into_any_element();
+        let mut p = panel_col(t)
+            .overflow_hidden()
+            .child(panel_header(t, "Model details"))
+            .child(compare_table_head(t, lead_w, "Detail", false, chosen))
             .child(row_frame(
                 "Architecture",
                 archs
@@ -514,14 +544,6 @@ impl FoloApp {
                             .when(ma.is_v2(), |d| d.child(badge(t, "v2", Tone::Accent)))
                             .into_any_element()
                     })
-                    .collect(),
-            ))
-            .child(row_frame(
-                "Score source",
-                comparison
-                    .saved
-                    .iter()
-                    .map(|label| sm_wrap(t.text_secondary, label.clone()).into_any_element())
                     .collect(),
             ))
             .child(tnum_row("Input size", |m| format!("{} px", m.imgsz)))
@@ -542,10 +564,7 @@ impl FoloApp {
         ] {
             p = p.child(tnum_row(label, f));
         }
-        for (label, extract, d, hi, dir) in data::SUMMARY_METRICS {
-            p = p.child(row_frame(label, metric_cells(extract, d, hi, dir)));
-        }
-        p.into_any_element()
+        (summary, p.into_any_element())
     }
 
     fn model_compare_per_class(
@@ -627,9 +646,10 @@ impl FoloApp {
                     div()
                         .grow_min0()
                         .flex()
-                        .items_baseline()
+                        .items_center()
                         .justify_end()
-                        .gap(px(6.))
+                        .gap(px(8.))
+                        .children(score_bar(t, i, score, chosen.len(), lead_w))
                         .child(main)
                         .children(delta),
                 );
