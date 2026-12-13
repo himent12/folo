@@ -14,7 +14,7 @@ import Ident from '$lib/ui/Ident';
 import Panel from '$lib/ui/Panel';
 import Segmented from '$lib/ui/Segmented';
 import { toast } from '$lib/ui/toast';
-import { isHubConnecting, watchHubReset } from './hubReset';
+import { isHubConnecting, watchHubReset } from '../routeUi';
 
 type Row = TrainThroughput | InferThroughput;
 type View = 'training' | 'inference';

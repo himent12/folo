@@ -34,7 +34,7 @@ import Stat from '$lib/ui/Stat';
 import StatusBadge, { statusWord, type OwnStatus } from '$lib/ui/StatusBadge';
 import type { IconType } from '$lib/ui/types';
 import { loopStatus, progressFacts } from '../bench/words';
-import ChartRange from '../run/ChartRange';
+import { ChartRange } from '../run/RunCharts';
 import { RunModel } from '../run/runModel';
 import { runGpu, starting, STARTING } from './newDatasets';
 

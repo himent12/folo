@@ -15,7 +15,7 @@ import Dialog from '$lib/ui/Dialog';
 import { DialogStatus } from '$lib/ui/feedback';
 import { toast } from '$lib/ui/toast';
 import type { IconType } from '$lib/ui/types';
-import { REMOVE_LABEL, removedToast, removeDescription, removeQueued, removeTitle } from './queueActions';
+import { REMOVE_LABEL, removedToast, removeDescription, removeQueued, removeTitle } from './queueState';
 
 /** Stop confirmation description for run `r` with `done` finished epochs. */
 export function stopDescription(r: Pick<Run, 'status' | 'cloud'>, done: number): string {

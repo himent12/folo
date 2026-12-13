@@ -29,7 +29,7 @@ import CompareStage, { CompareSummaryPanel } from './playground/CompareStage';
 import { usePlaygroundExport } from './playground/export';
 import ImagePanel, { DatasetPicker } from './playground/ImagePanel';
 import InferenceOptions, { useInferenceOptions } from './playground/InferenceOptions';
-import { PLAYGROUND_ACCEPT, VIDEO_ACCEPT } from './playground/media';
+import { PLAYGROUND_ACCEPT, useMediaSession, VIDEO_ACCEPT } from './playground/media';
 import MediaBar, { LiveMediaCanvas } from './playground/MediaBar';
 import { hasPerClassConf, mapPerClassConfToClasses, normalizePerClassConf, type PerClassConfMap } from './playground/perClassConf';
 import PerClassThresholds from './playground/PerClassThresholds';
@@ -46,8 +46,7 @@ import { keepSession, playgroundPath } from './playground/session';
 import { PlaygroundTiming } from './playground/TimingBar';
 import { useBatchSession } from './playground/useBatchSession';
 import { createCompareController, formatCompareTimingMeta, formatSignedDelta } from './playground/useCompare';
-import { useMediaSession } from './playground/useMediaSession';
-import { useTracking, type TrackingController } from './playground/useTracking';
+import { useTracking, type TrackingController } from './playground/tracking';
 
 export default function Playground() {
   setCrumbs({ label: 'Playground' });

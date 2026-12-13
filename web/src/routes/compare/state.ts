@@ -12,7 +12,7 @@ import { media } from '$lib/design/tokens';
 import { origin } from '$lib/lineage';
 import { router } from '$lib/router';
 import { watched } from '$lib/shell/runList';
-import { epochsDone } from '../run/readings';
+import { epochsDone } from '../run/runModel';
 
 /** Polling cadence (ms) while any compared run is active or catching up. */
 export const COMPARE_POLL_MS = 3000;

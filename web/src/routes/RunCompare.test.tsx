@@ -12,7 +12,7 @@ import {
   btn, chooseOpt, click, deferred, hostEl, openRoute, pressKey, q, qa, resetSubcase,
   setupHub, setViewportWidth, stubDescriptor, stubDialogEnv, teardownRoute, tickFake, until,
 } from './routeTestHarness.testing';
-import { emaSetting } from './run/resolved';
+import { emaSetting } from './run/runModel';
 import RunCompare, { COMPARE_POLL_MS } from './RunCompare';
 
 let api: MockApi;

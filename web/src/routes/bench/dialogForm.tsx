@@ -19,7 +19,7 @@ import { DialogStatus } from '$lib/ui/feedback';
 import Gate from '$lib/ui/Gate';
 import Panel from '$lib/ui/Panel';
 import { toast } from '$lib/ui/toast';
-import { labelUnavailable } from '../label/support';
+import { labelUnavailable } from '../label/Dialogs';
 import { isEscapeBlocked, useAnnounce } from '../routeUi';
 import type { EntryKind } from './AddEntryDialog';
 import { along } from './charts';

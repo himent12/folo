@@ -1,8 +1,10 @@
-// Run side-rail panels: `ConfigPanel` (requested/resolved settings, train CLI, Checkpoint CLI) and `PerClass` (per-class AP table).
+// Run side-rail panels: `ConfigPanel` (requested/resolved settings, train CLI, Checkpoint CLI), `CheckpointCli`, and `PerClass`.
+import Check from '$icons/check';
+import ChevronRight from '$icons/chevron-right';
 import Copy from '$icons/copy';
 import Download from '$icons/download';
 import FileJson from '$icons/file-json';
-import { computed, css, For, Index, MediaQuery } from 'fw';
+import { computed, css, For, Index, MediaQuery, signal } from 'fw';
 import type { Epoch, ResolvedTrain, TrainConfig } from '$lib/api/types';
 import { stepDecimals, unitTop } from '$lib/charts/domain';
 import { classInk } from '$lib/design/classInk';
@@ -18,13 +20,13 @@ import Lineage from '$lib/ui/Lineage';
 import Menu, { type MenuItem } from '$lib/ui/Menu';
 import Note from '$lib/ui/Note';
 import Panel from '$lib/ui/Panel';
+import Segmented from '$lib/ui/Segmented';
 import Skeleton from '$lib/ui/Skeleton';
-import { toast } from '$lib/ui/toast';
+import { copyWithToast } from '../routeUi';
 import { tooltip } from '$lib/ui/tooltip';
 import type { IconType } from '$lib/ui/types';
-import CheckpointCli from './CheckpointCli';
-import { batchSetting, closeMosaicSetting, effectiveBatchSetting, headSetting, lrSetting, optimizerSetting, precisionSetting, resolvedRows, type Setting } from './resolved';
-import { buildLatestPerClass, type CheckpointCliBundle } from './runExport';
+import { buildLatestPerClass, type CheckpointCliBundle, type CheckpointCliMode } from './runExport';
+import { batchSetting, closeMosaicSetting, effectiveBatchSetting, headSetting, lrSetting, optimizerSetting, precisionSetting, resolvedRows, type Setting } from './runModel';
 
 export interface ConfigPanelProps {
   config: TrainConfig; resolved?: ResolvedTrain | null; datasetName?: string; compact?: boolean; essential?: boolean;
@@ -67,15 +69,11 @@ export default function ConfigPanel(props: ConfigPanelProps) {
     ];
   });
 
-  async function copyClip(text: string, title: string, detail: string) {
-    try { await navigator.clipboard.writeText(text); toast.success(title, detail); }
-    catch (e) { toast.error(e, 'Could not copy'); }
-  }
-  const copy = () => copyClip(
-    JSON.stringify(withoutInexactSeed(props.config), null, 2), 'Config copied',
+  const copy = () => void copyWithToast(
+    JSON.stringify(withoutInexactSeed(props.config), null, 2), 'Config copied', 'Could not copy',
     `The request as POST /api/runs and MCP train take it.${exactSeed(props.config.seed) ? '' : ` ${SEED_LEFT_OUT}`}`,
   );
-  const copyCli = () => copyClip(props.cli ?? '', `${SHELL} command copied`, "The run's folo train command, for the server's machine.");
+  const copyCli = () => void copyWithToast(props.cli ?? '', `${SHELL} command copied`, 'Could not copy', "The run's folo train command, for the server's machine.");
 
   const list = (heading: string | null, items: () => Row[]) => (
     <dl>
@@ -223,6 +221,45 @@ export function PerClass(props: PerClassProps) {
   );
 }
 
+const CKPT_MODES: { value: CheckpointCliMode; label: string }[] = [{ value: 'val', label: 'Validate' }, { value: 'predict', label: 'Predict' }];
+
+/** Collapsible Checkpoint CLI quick-copy block (`folo val` / `folo predict` with optional calibrated-thresholds toggle). */
+export function CheckpointCli(props: { bundle: CheckpointCliBundle }) {
+  const open = signal(false), mode = signal<CheckpointCliMode>('val'), calibrated = signal(false);
+  const isVal = () => mode.get() === 'val';
+  const command = computed(() => (isVal() ? (calibrated.get() ? props.bundle.valThresholds : props.bundle.val) : (calibrated.get() ? props.bundle.predictThresholds : props.bundle.predict)));
+  const copied = computed(() =>
+    isVal()
+      ? (calibrated.get() ? 'Run this command to evaluate the checkpoint and write calibrated thresholds JSON.' : 'Run this command in a terminal to evaluate the run checkpoint.')
+      : (calibrated.get() ? 'Run this command to predict with calibrated per-class thresholds.' : 'Run this command in a terminal to predict with the run checkpoint.'),
+  );
+  const placeholders = computed(() => [
+    ...(props.bundle.modelPlaceholder ? [`<path to ${props.bundle.modelPlaceholder}>`] : []),
+    ...(isVal() && props.bundle.dataPlaceholder ? [`<path to ${props.bundle.dataPlaceholder}>`] : []),
+    ...(!isVal() ? ['<images>'] : []),
+  ]);
+  return (
+    <div class="ckpt-cli" data-checkpoint-cli>
+      <button type="button" class="ckpt-toggle" aria-expanded={open.get()} onclick={() => open.set(!open.peek())}>
+        <ChevronRight size={14} class={open.get() ? 'chev open' : 'chev'} aria-hidden="true" />
+        <span class="ckpt-title">Checkpoint CLI</span><span class="ckpt-meta">val &amp; predict</span>
+      </button>
+      {open.get() ? (
+        <div class="ckpt-body">
+          <div class="ckpt-head"><span class="ckpt-shell">In {SHELL}:</span><Segmented label="Checkpoint CLI command" size="sm" bind:value={mode} options={CKPT_MODES} /></div>
+          <label class="ckpt-check">
+            <input type="checkbox" bind:checked={calibrated} />
+            <span class="cbox" aria-hidden="true"><Check size={11} strokeWidth={2.5} /></span>
+            <span>{isVal() ? <>Save calibrated thresholds (<span class="mono">--save-thresholds</span>)</> : <>Use calibrated thresholds (<span class="mono">--thresholds</span>)</>}</span>
+          </label>
+          <CommandLine command={command.get()} label={isVal() ? 'Validate checkpoint CLI command' : 'Predict checkpoint CLI command'} copied={copied.get()} />
+          {placeholders.get().length > 0 ? <p class="ckpt-hint">Replace {placeholders.get().map((ph, i) => <>{i > 0 ? ' and ' : null}<span class="mono">{ph}</span></>)} with local paths{!isVal() && !props.bundle.modelPlaceholder ? ' (an image file or folder)' : ' on the server'}.</p> : null}
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
 css`
   :global(.ident.run-id) { font-size: var(--type-sm-size); color: var(--text-tertiary); }
   .act-tip { display: inline-flex; }
@@ -262,4 +299,20 @@ css`
   th.delta-h { white-space: nowrap; }
   .bar span { display: block; height: 100%; border-radius: 2px; background: var(--text-tertiary); transition: width var(--dur-chart) var(--ease-standard), background-color var(--dur-fast) var(--ease-standard); }
   @media (hover: hover) { tr:hover .bar span { background: var(--text-primary); } }
+  .ckpt-cli { margin-top: var(--space-3); padding-top: var(--space-3); border-top: 1px solid var(--line-subtle); display: grid; gap: var(--space-2); min-width: 0; }
+  .ckpt-toggle { display: flex; align-items: center; gap: var(--space-2); width: 100%; min-height: var(--control-sm); padding: 0; color: var(--text-primary); text-align: left; }
+  .ckpt-toggle :global(svg.chev) { flex-shrink: 0; color: var(--text-tertiary); transition: transform var(--dur-fast) var(--ease-standard); }
+  .ckpt-toggle :global(svg.chev.open) { transform: rotate(90deg); }
+  .ckpt-title { font-size: var(--type-sm-size); font-weight: var(--weight-medium); color: var(--text-secondary); }
+  .ckpt-meta { margin-left: auto; font-size: var(--type-sm-size); color: var(--text-tertiary); }
+  .ckpt-body { display: grid; gap: var(--space-2); padding-top: var(--space-1); min-width: 0; }
+  .ckpt-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--space-2); }
+  .ckpt-shell, .ckpt-hint { font-size: var(--type-sm-size); line-height: var(--type-sm-line); color: var(--text-tertiary); }
+  .ckpt-check { position: relative; display: inline-flex; align-items: center; gap: var(--space-2); font-size: var(--type-sm-size); line-height: var(--type-sm-line); color: var(--text-secondary); cursor: pointer; width: fit-content; }
+  .ckpt-check input { position: absolute; opacity: 0; width: 1px; height: 1px; }
+  .cbox { display: grid; place-items: center; width: 14px; height: 14px; border-radius: var(--radius-xs); border: 1px solid var(--line-control); background: var(--bg-inset); color: transparent; flex-shrink: 0; }
+  .ckpt-check input:checked + .cbox { border-color: var(--text-primary); background: var(--text-primary); color: var(--bg-panel); }
+  .ckpt-check input:focus-visible + .cbox { outline: var(--size-focus-ring) solid var(--focus); outline-offset: 2px; }
+  .ckpt-hint .mono, .ckpt-check .mono { color: var(--text-secondary); }
+  @media (pointer: coarse) { .ckpt-toggle { min-height: 44px; } }
 `;

@@ -38,7 +38,7 @@ import { capabilityRows, deviceSummary, driverReport, isSystemInfo, type CapStat
 import Cloud from './settings/Cloud';
 import ConnectionPanel, { Row } from './settings/ConnectionPanel';
 import DiagnosticsPanel from './settings/DiagnosticsPanel';
-import { isHubConnecting, watchHubReset } from './settings/hubReset';
+import { isHubConnecting, watchHubReset } from './routeUi';
 import Throughput from './settings/Throughput';
 
 const capMarks: Record<CapState, IconType> = { on: CircleCheck, off: CircleMinus, none: CircleSlash };

@@ -1,43 +1,32 @@
 // Benchmarks list URL query state (source/status filter, sort, search) and return-query restoration.
+import { cleanQuery, copyParams, createReturnMemory, emptySummaryText, readEnum } from '../routeUi';
+
 export type BenchFilter = 'all' | 'dataset' | 'label_job' | 'generated' | 'active';
 export type BenchSortKey = 'name' | 'source' | 'images' | 'classes' | 'conditions' | 'entries' | 'leader' | 'created';
 export type Dir = 'asc' | 'desc';
-export interface BenchListState { filter: BenchFilter; sort: BenchSortKey; dir: Dir; q: string; }
+export interface BenchListState extends Record<string, unknown> { filter: BenchFilter; sort: BenchSortKey; dir: Dir; q: string; }
 
 const FILTERS: readonly BenchFilter[] = ['all', 'dataset', 'label_job', 'generated', 'active'];
 const SORTS: readonly BenchSortKey[] = ['name', 'source', 'images', 'classes', 'conditions', 'entries', 'leader', 'created'];
 const TEXT_SORTS = new Set<BenchSortKey>(['name', 'source']);
 const FILTER_LABELS: Record<Exclude<BenchFilter, 'all'>, string> = { dataset: 'dataset', label_job: 'labeling-job', generated: 'generated', active: 'running' };
-const OWN_KEYS = new Set(['source', 'sort', 'dir', 'q']);
-
 export const DEFAULT_STATE: BenchListState = { filter: 'all', sort: 'created', dir: 'desc', q: '' };
 
 export function readState(query: URLSearchParams): BenchListState {
-  const rawFilter = query.get('source'), rawSort = query.get('sort'), rawDir = query.get('dir');
-  const sort: BenchSortKey = rawSort && SORTS.includes(rawSort as BenchSortKey) ? (rawSort as BenchSortKey) : 'created';
-  return {
-    filter: rawFilter && FILTERS.includes(rawFilter as BenchFilter) ? (rawFilter as BenchFilter) : 'all',
-    sort,
-    dir: rawDir === 'asc' || rawDir === 'desc' ? rawDir : TEXT_SORTS.has(sort) ? 'asc' : 'desc',
-    q: (query.get('q') ?? '').replace(/[\r\n]+/g, ''),
-  };
+  const sort = readEnum(query.get('sort'), SORTS, 'created');
+  return { filter: readEnum(query.get('source'), FILTERS, 'all'), sort, dir: readEnum(query.get('dir'), ['asc', 'desc'] as const, TEXT_SORTS.has(sort) ? 'asc' : 'desc'), q: cleanQuery(query) };
 }
 
 export function writeState(s: BenchListState, preserve?: URLSearchParams): string {
-  const q = new URLSearchParams();
-  if (preserve) for (const [k, v] of preserve.entries()) if (!OWN_KEYS.has(k)) q.append(k, v);
+  const q = copyParams(preserve, ['source', 'sort', 'dir', 'q']);
   if (s.filter !== 'all') q.set('source', s.filter);
   if (s.q) q.set('q', s.q);
   if (s.sort !== 'created' || s.dir !== 'desc') (q.set('sort', s.sort), q.set('dir', s.dir));
   return q.toString();
 }
 
-export function emptyFilterSummary(s: Pick<BenchListState, 'filter' | 'q'>): string {
-  const term = s.q.trim(), kind = s.filter === 'all' ? null : FILTER_LABELS[s.filter];
-  return kind && term ? `No ${kind} benchmarks match "${term}".` : kind ? `No ${kind} benchmarks right now.` : term ? `No benchmarks match "${term}".` : 'Try another source or search term.';
-}
+export const emptyFilterSummary = (s: Pick<BenchListState, 'filter' | 'q'>): string =>
+  emptySummaryText(s.filter === 'all' ? null : FILTER_LABELS[s.filter], s.q.trim(), 'benchmarks', 'right now.', 'Try another source or search term.');
 
-import { createReturnMemory } from '../routeUi';
 const mem = createReturnMemory();
-export const leftForBench = mem.leave;
-export const returnQuery = mem.restore;
+export const leftForBench = mem.leave, returnQuery = mem.restore;

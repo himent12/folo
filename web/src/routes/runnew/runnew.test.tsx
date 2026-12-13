@@ -20,7 +20,6 @@ import {
   btn, chooseOpt, click, deferred, hostEl, mountRoot, mountView, openRunNew, pressKey, q, qa, resetSubcase,
   saveRouteState, setViewportWidth, stubClipboard, stubDescriptor, submitForm, teardownRoute, textOf, typeIn, until,
 } from '../routeTestHarness.testing';
-import CliCommand from './CliCommand';
 import {
   canonicalDevice, clipName, DEFAULT_AUGMENT, DRAFT_DEBOUNCE_MS, DRAFT_KEY, errorCount, FIELD, firstError, formErrors,
   isDraft, jumpTarget, missingDevice, nameHint, nameLength, noValNote, parseInitialQuery, parseQueryInt, readDraft,
@@ -32,7 +31,7 @@ import {
 } from './estimate';
 import ModelSection, { DatasetSection } from './ModelSection';
 import { runNewState, CloudPick } from './state';
-import { EstimateFigures, WhyLine } from './SummaryRail';
+import { CliCommand, EstimateFigures, WhyLine } from './SummaryRail';
 
 beforeEach(saveRouteState);
 afterEach(teardownRoute);

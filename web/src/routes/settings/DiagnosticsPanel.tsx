@@ -16,7 +16,7 @@ import {
   resolveDeviceLabel, safePingError, sanitizeServerUrl, serverSummary, type DiagnosticsSnapshot,
 } from './capabilities';
 import { Row } from './ConnectionPanel';
-import { isHubConnecting, watchHubReset } from './hubReset';
+import { isHubConnecting, watchHubReset } from '../routeUi';
 
 interface ManualPing { seq: number; epoch: number; ms: number | null; error: string | null; errorSafe: string | null; system?: SystemInfo; }
 const errorMessage = (e: unknown): string => (e instanceof Error && e.message.trim() ? e.message.trim() : 'Request failed');

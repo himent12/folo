@@ -33,7 +33,7 @@ import AddDatasetDialog from './datasets/AddDatasetDialog';
 import DatasetCard, { cardFacts, DatasetCardSkeleton } from './datasets/DatasetCard';
 import { datasetChanges, generationEnded, landed, pendingGeneration } from './datasets/changes';
 import { datasetProblem, missingError, PROBLEM_LABEL, readDataset, type ListedDataset } from './datasets/problem';
-import { createReturnMemory, focusInput, useAnnounce, useListUrlSync } from './routeUi';
+import { cleanQuery, copyParams, createReturnMemory, emptySummaryText, focusInput, readEnum, useAnnounce, useFilterStatus, useListUrlSync } from './routeUi';
 
 export type Format = 'all' | 'yolo' | 'coco';
 export type SortKey = 'name' | 'images' | 'boxes' | 'classes';
@@ -44,21 +44,15 @@ const SORTS: readonly SortKey[] = ['name', 'images', 'boxes', 'classes'];
 const FORMAT_LABELS: Record<Format, string> = { all: 'All', yolo: 'YOLO', coco: 'COCO' };
 export const DEFAULT_STATE: DatasetListState = { format: 'all', sort: 'name', q: '' };
 
-/** Reads view state from URL query params; unknown values fall back to defaults. */
-export function readState(query: URLSearchParams): DatasetListState {
-  const f = query.get('format'), s = query.get('sort');
-  return {
-    ...(query.get('view') === 'list' ? { view: 'list' as const } : {}),
-    format: f && FORMATS.includes(f as Format) ? (f as Format) : 'all',
-    sort: s && SORTS.includes(s as SortKey) ? (s as SortKey) : 'name',
-    q: (query.get('q') ?? '').replace(/[\r\n]+/g, ''),
-  };
-}
+export const readState = (query: URLSearchParams): DatasetListState => ({
+  ...(query.get('view') === 'list' ? { view: 'list' as const } : {}),
+  format: readEnum(query.get('format'), FORMATS, 'all'),
+  sort: readEnum(query.get('sort'), SORTS, 'name'),
+  q: cleanQuery(query),
+});
 
-/** Serializes list view state to a query string with defaults omitted, preserving unrelated params. */
 export function writeState(s: DatasetListState, preserve?: URLSearchParams): string {
-  const q = new URLSearchParams();
-  if (preserve) for (const [k, v] of preserve.entries()) if (k !== 'format' && k !== 'sort' && k !== 'q' && k !== 'view') q.append(k, v);
+  const q = copyParams(preserve, ['format', 'sort', 'q', 'view']);
   if (s.format !== 'all') q.set('format', s.format);
   if (s.sort !== 'name') q.set('sort', s.sort);
   if (s.q) q.set('q', s.q);
@@ -66,14 +60,8 @@ export function writeState(s: DatasetListState, preserve?: URLSearchParams): str
   return q.toString();
 }
 
-/** Describes active filters when zero datasets match. */
-export function emptyFilterSummary(s: Pick<DatasetListState, 'format' | 'q'>): string {
-  const term = s.q.trim(), fmt = s.format === 'all' ? null : FORMAT_LABELS[s.format];
-  if (fmt && term) return `No ${fmt} datasets match "${term}".`;
-  if (fmt) return `No ${fmt} datasets found.`;
-  if (term) return `No datasets match "${term}".`;
-  return 'Try another format or search term.';
-}
+export const emptyFilterSummary = (s: Pick<DatasetListState, 'format' | 'q'>): string =>
+  emptySummaryText(s.format === 'all' ? null : FORMAT_LABELS[s.format], s.q.trim(), 'datasets', 'found.', 'Try another format or search term.');
 
 const dsMem = createReturnMemory();
 export const leftForDataset = dsMem.leave;
@@ -237,9 +225,8 @@ export default function Datasets() {
     },
   });
 
-  const searchEl = signal<HTMLInputElement | undefined>(undefined), hasFiltered = signal(false);
+  const searchEl = signal<HTMLInputElement | undefined>(undefined);
   const { liveNote, announce, isAlive } = useAnnounce();
-  effect(() => { if ((format.get() !== 'all' || query.get().trim().length > 0) && !hasFiltered.peek()) hasFiltered.set(true); });
   function clearFilters() { query.set(''); format.set('all'); announce('Cleared dataset filters.'); focusInput(searchEl, isAlive); }
 
   const formatCounts = computed(() => {
@@ -267,11 +254,9 @@ export default function Datasets() {
     return [count(list.length, 'dataset'), count(images, 'image'), boxes ? count(boxes, 'box') : ''].filter(Boolean);
   });
   const emptySummary = computed(() => emptyFilterSummary({ format: format.get(), q: query.get() }));
-  const filterStatus = computed(() => {
-    const all = listed.data;
-    if (!all?.length || !hasFiltered.get()) return '';
-    const n = shown.get().length;
-    return n < all.length ? `Showing ${n} of ${count(all.length, 'dataset')}.` : `Showing all ${count(all.length, 'dataset')}.`;
+  const filterStatus = useFilterStatus({
+    isFiltered: () => format.get() !== 'all' || query.get().trim().length > 0,
+    total: () => listed.data?.length, shown: () => shown.get().length, one: 'dataset', many: 'datasets', requireNonEmpty: true,
   });
 
   const offline = computed(() => !listed.data && isDisconnected(listed.error));

@@ -38,7 +38,7 @@ import FirstStepAction, { noDatasetsYet, refreshOnDatasetChange } from './firstS
 import { isLast } from './model/helpers';
 import { emptyFilterSummary, leftForModel, modelsExport, readState, returnQuery, writeState, type ModelSortKey as Key } from './models/state';
 import Versus from './models/Versus';
-import { focusInput, useAnnounce, useListUrlSync } from './routeUi';
+import { finite, focusInput, sortByKey, useAnnounce, useFilterStatus, useSyncedList } from './routeUi';
 
 interface Col { key: Key; label: string; num?: boolean; get: (m: Model) => number | string | null; hide?: 'md' | 'lg'; w?: string; }
 interface EvalSet { key: string; label: string; filter: string; ctx: ScoreContext; ranked: boolean; }
@@ -53,7 +53,6 @@ const groupOrder = (a: { key: string; ctx: ScoreContext }, b: { key: string; ctx
   otherRank(a.key) - otherRank(b.key) || (a.ctx.datasetName ?? '').localeCompare(b.ctx.datasetName ?? '') || splitRank(a.ctx.split) - splitRank(b.ctx.split);
 const hideCls = (c: Col) => (c.hide ? `hide-${c.hide}` : '');
 const benchUnlike = versusYolo26n.filter((v) => unlike[v.metric]).length;
-const finite = (v: number | null | undefined): number | null => (typeof v === 'number' && Number.isFinite(v) ? v : null);
 const range = (n: number) => Array.from({ length: n }, (_, i) => i);
 
 export default function Models() {
@@ -100,24 +99,14 @@ export default function Models() {
     { key: 'created', label: 'Created', num: true, get: (m) => finite(Date.parse(m.created)), w: '112px' },
   ]);
 
-  const { sortKey, sortDir, query, dsFilter } = useListUrlSync({
-    routeName: 'models', path: '/models', childRoute: 'model',
-    read: readState, write: writeState, leave: leftForModel, restore: returnQuery,
-    init: (s) => {
-      const sortKey = signal<Key>(s.sort), sortDir = signal<'asc' | 'desc'>(s.dir), query = signal(s.q), dsFilter = signal(s.group);
-      return {
-        sortKey, sortDir, query, dsFilter,
-        readState: () => ({ group: dsFilter.get(), sort: sortKey.get(), dir: sortDir.get(), q: query.get() }),
-        peekState: () => ({ group: dsFilter.peek(), sort: sortKey.peek(), dir: sortDir.peek(), q: query.peek() }),
-        applyState: (st) => { dsFilter.set(st.group); sortKey.set(st.sort); sortDir.set(st.dir); query.set(st.q); },
-      };
-    },
+  const { sort: sortKey, dir: sortDir, q: query, group: dsFilter } = useSyncedList({
+    routeName: 'models', path: '/models', childRoute: 'model', read: readState, write: writeState, leave: leftForModel, restore: returnQuery,
   });
 
   const sortBy = (c: Col) => (sortKey.peek() === c.key ? sortDir.set(sortDir.peek() === 'asc' ? 'desc' : 'asc') : (sortKey.set(c.key), sortDir.set(c.num ? 'desc' : 'asc')));
   const matches = (m: Model, q: string) => !q || `${m.name} ${m.arch} ${m.id} ${sourceName(m)} ${evalSet(m).ctx.datasetName ?? ''}`.toLowerCase().includes(q);
   const groups = computed(() => {
-    const [q, all, sign, filter, by] = [query.get().trim().toLowerCase(), cols.get(), sortDir.get() === 'asc' ? 1 : -1, dsFilter.get(), new Map<string, Group>()];
+    const [q, all, filter, by] = [query.get().trim().toLowerCase(), cols.get(), dsFilter.get(), new Map<string, Group>()];
     const col = all.find((c) => c.key === sortKey.get()) ?? all[0]!;
     for (const m of models.data ?? []) {
       const e = evalSet(m);
@@ -125,14 +114,8 @@ export default function Models() {
       if (!by.has(e.key)) by.set(e.key, { ...e, rows: [] });
       by.get(e.key)!.rows.push(m);
     }
-    const out = [...by.values()].sort(groupOrder);
-    for (const g of out) {
-      g.rows.sort((a, b) => {
-        const [x, y] = [col.get(a), col.get(b)];
-        if (x === null || y === null) return x === y ? a.name.localeCompare(b.name) : x === null ? 1 : -1;
-        return (typeof x === 'number' && typeof y === 'number' ? x - y : String(x).localeCompare(String(y))) * sign || a.name.localeCompare(b.name);
-      });
-    }
+    const out = [...by.values()].sort(groupOrder), dir = sortDir.get();
+    for (const g of out) g.rows = sortByKey(g.rows, col.get, dir, (a, b) => a.name.localeCompare(b.name));
     return out;
   });
   const shownCount = computed(() => groups.get().reduce((a, g) => a + g.rows.length, 0));
@@ -190,14 +173,12 @@ export default function Models() {
     best.get().marks.has(m().id) ? <span class="best" title={sameAsBest(m()) ? 'Best and last are the same epoch: the same weights' : undefined}>{best.get().marks.get(m().id)}</span> : null;
 
   const canExport = computed(() => !!models.data && shownCount.get() > 0);
-  const searchEl = signal<HTMLInputElement | undefined>(undefined), hasFiltered = signal(false);
+  const searchEl = signal<HTMLInputElement | undefined>(undefined);
   const { liveNote, announce, isAlive } = useAnnounce();
-  effect(() => { if ((dsFilter.get() !== 'all' || query.get().trim().length > 0) && !hasFiltered.peek()) hasFiltered.set(true); });
-  const filterStatus = computed(() => {
-    const all = models.data;
-    if (!all?.length || !hasFiltered.get() || groupPending.get()) return '';
-    const [n, w] = [shownCount.get(), all.length === 1 ? 'model' : 'models'];
-    return n < all.length ? `Showing ${n} of ${all.length} ${w}.` : `Showing all ${all.length} ${w}.`;
+  const filterStatus = useFilterStatus({
+    isFiltered: () => dsFilter.get() !== 'all' || query.get().trim().length > 0,
+    total: () => models.data?.length, shown: () => shownCount.get(), one: 'model', many: 'models',
+    skip: () => groupPending.get(), requireNonEmpty: true,
   });
 
   function exportList(format: 'csv' | 'json') {

@@ -15,7 +15,7 @@ import Benchmarks from '../Benchmarks';
 import Models from '../Models';
 import { hostEl, setViewportWidth, until } from '../routeTestHarness.testing';
 import { diffAsPrinted, dotOffsets } from './charts';
-import { buildBenchCompareCli, parseMinDelta } from './compare/cli';
+import { buildBenchCompareCli, parseMinDelta } from './compare/CompareCli';
 import { entryLabels } from './compare/state';
 import { compareExport, compareMarkdown, leaderboardExport } from './export';
 import {

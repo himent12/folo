@@ -26,11 +26,10 @@ import Segmented from '$lib/ui/Segmented';
 import Skeleton from '$lib/ui/Skeleton';
 import StatusBadge from '$lib/ui/StatusBadge';
 import TableState from '$lib/ui/TableState';
-import { JobDialog } from './label/Dialogs';
+import { JobDialog, labelUnavailable, Unsupported } from './label/Dialogs';
 import { emptyFilterSummary, leftForLabelJob, readState, returnQuery, writeState, type LabelFilter as Filter } from './label/listState';
-import { labelUnavailable, Unsupported } from './label/support';
 import { jobStatus, runAgent } from './label/words';
-import { focusInput, useListUrlSync, useNewQuery } from './routeUi';
+import { focusInput, useNewQuery, useSyncedList } from './routeUi';
 
 const COLS = 7;
 const STATUS_FILTERS: readonly [Filter, string][] = [['all', 'All'], ['active', 'Labeling'], ['failed', 'Failed'], ['idle', 'Idle']];
@@ -68,18 +67,8 @@ export default function LabelJobs() {
   const creating = signal(false);
   useNewQuery('label-jobs', '/datasets/label', unsupported, creating);
 
-  const { query, filter } = useListUrlSync({
-    routeName: 'label-jobs', path: '/datasets/label', childRoute: 'label-job',
-    read: readState, write: writeState, leave: leftForLabelJob, restore: returnQuery,
-    init: (s) => {
-      const query = signal(s.q), filter = signal<Filter>(s.filter);
-      return {
-        query, filter,
-        readState: () => ({ filter: filter.get(), q: query.get() }),
-        peekState: () => ({ filter: filter.peek(), q: query.peek() }),
-        applyState: (st) => { filter.set(st.filter); query.set(st.q); },
-      };
-    },
+  const { q: query, filter } = useSyncedList({
+    routeName: 'label-jobs', path: '/datasets/label', childRoute: 'label-job', read: readState, write: writeState, leave: leftForLabelJob, restore: returnQuery,
   });
 
   const emptySummary = computed(() => emptyFilterSummary({ filter: filter.get(), q: query.get() }));

@@ -20,7 +20,7 @@ import Button from '$lib/ui/Button';
 import Ident from '$lib/ui/Ident';
 import Meta from '$lib/ui/Meta';
 import type { IconType } from '$lib/ui/types';
-import { failedEpoch, failedTitle, failureSummary } from './readings';
+import { failedEpoch, failedTitle, failureSummary } from './runModel';
 import { LEARNED_MAP, plain, scheduleTitle, shortCause, suggestedEpochs } from './warnings';
 
 type Tone = 'success' | 'warning' | 'danger' | 'neutral';

@@ -16,9 +16,13 @@ import Segmented from '$lib/ui/Segmented';
 import Skeleton from '$lib/ui/Skeleton';
 import Stat from '$lib/ui/Stat';
 import { tooltip } from '$lib/ui/tooltip';
-import ChartRange from './ChartRange';
-import { failedEpoch, LOSS_TERMS, scoreDelta } from './readings';
+import { failedEpoch, LOSS_TERMS, scoreDelta } from './runModel';
 import type { RunModel } from './runModel';
+
+/** Toggle the live epoch axis between the measured range and the full training schedule. */
+export function ChartRange(props: { model: RunModel }) {
+  return <Segmented size="sm" label="Chart range" bind:value={props.model.horizon} options={[{ value: 'observed', label: 'So far' }, { value: 'full', label: `All ${props.model.run().epochs}` }]} />;
+}
 
 const TALL = 266, PHONE = 226;
 export const SHORT = 186;

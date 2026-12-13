@@ -1,36 +1,24 @@
 // URL query-param state sync (`?status=&q=`) and return-query restoration for the Labeling jobs list.
+import { cleanQuery, copyParams, createReturnMemory, emptySummaryText, readEnum } from '../routeUi';
+
 export type LabelFilter = 'all' | 'active' | 'failed' | 'idle';
-export interface LabelListState { filter: LabelFilter; q: string; }
+export interface LabelListState extends Record<string, unknown> { filter: LabelFilter; q: string; }
 
 const FILTERS: readonly LabelFilter[] = ['all', 'active', 'failed', 'idle'];
 const FILTER_LABELS: Record<Exclude<LabelFilter, 'all'>, string> = { active: 'labeling', failed: 'failed', idle: 'idle' };
 export const DEFAULT_STATE: LabelListState = { filter: 'all', q: '' };
 
-export function readState(query: URLSearchParams): LabelListState {
-  const raw = query.get('status');
-  return {
-    filter: raw && FILTERS.includes(raw as LabelFilter) ? (raw as LabelFilter) : 'all',
-    q: (query.get('q') ?? '').replace(/[\r\n]+/g, ''),
-  };
-}
+export const readState = (query: URLSearchParams): LabelListState => ({ filter: readEnum(query.get('status'), FILTERS, 'all'), q: cleanQuery(query) });
 
 export function writeState(s: LabelListState, preserve?: URLSearchParams): string {
-  const q = new URLSearchParams();
-  if (preserve) for (const [k, v] of preserve.entries()) if (k !== 'status' && k !== 'q') q.append(k, v);
+  const q = copyParams(preserve, ['status', 'q']);
   if (s.filter !== 'all') q.set('status', s.filter);
   if (s.q) q.set('q', s.q);
   return q.toString();
 }
 
-export function emptyFilterSummary(s: Pick<LabelListState, 'filter' | 'q'>): string {
-  const term = s.q.trim(), status = s.filter === 'all' ? null : FILTER_LABELS[s.filter];
-  if (status && term) return `No ${status} labeling jobs match "${term}".`;
-  if (status) return `No ${status} labeling jobs right now.`;
-  if (term) return `No labeling jobs match "${term}".`;
-  return 'Try another status or search term.';
-}
+export const emptyFilterSummary = (s: Pick<LabelListState, 'filter' | 'q'>): string =>
+  emptySummaryText(s.filter === 'all' ? null : FILTER_LABELS[s.filter], s.q.trim(), 'labeling jobs', 'right now.', 'Try another status or search term.');
 
-import { createReturnMemory } from '../routeUi';
 const mem = createReturnMemory();
-export const leftForLabelJob = mem.leave;
-export const returnQuery = mem.restore;
+export const leftForLabelJob = mem.leave, returnQuery = mem.restore;

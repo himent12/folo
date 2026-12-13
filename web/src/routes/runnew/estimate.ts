@@ -16,7 +16,7 @@ import { modelChoices, scoreContext, scoreMeta, type ModelChoice, type ScoreCont
 import { withoutInexactSeed } from '$lib/seed';
 import { basisLine, confidenceLine, referenceBasis, updatedWords } from '$lib/throughput';
 import { quote } from '$lib/trainCli';
-import { HEAD_LABEL, optimizerLabel } from '../run/resolved';
+import { HEAD_LABEL, optimizerLabel } from '../run/runModel';
 import type { FormErrors, Jump } from './draft';
 import type { CloudPick } from './state';
 

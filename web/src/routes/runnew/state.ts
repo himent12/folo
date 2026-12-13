@@ -20,7 +20,7 @@ import { watched } from '$lib/shell/runList';
 import { hasFeature } from '$lib/throughput';
 import { cliServerUrl, serverCommand, splitCliFlags, trainCommand } from '$lib/trainCli';
 import { errorDetail, toast } from '$lib/ui/toast';
-import { queueToastKey } from '../run/queueActions';
+import { queueToastKey } from '../run/queueState';
 import {
   ampBlockOf, canonicalDevice, clipName, copiedSeed, DEFAULT_AUGMENT, deviceLabelOf, deviceMessage, errorCount,
   firstError, formErrors, initialDraftState, isInt, landOn, MAX_RUN_NAME, missingDevice, parseInitialQuery,

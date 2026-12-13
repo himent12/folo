@@ -54,7 +54,7 @@ import NewLoopDialog from './bench/NewLoopDialog';
 import PlanTab, { DesignDialog } from './bench/PlanTab';
 import { classesText, entriesText, FINGERPRINT_HELP, FROZEN, imagesText, loopStatus, scoreText, shortFingerprint, sourceKind, sourcePath, VERDICT } from './bench/words';
 import { AgentChoice } from './label/agentChoice';
-import { tickingNow } from './runs/when';
+import { tickingNow } from './routeUi';
 
 type Tab = 'leaderboard' | 'conditions' | 'loops';
 

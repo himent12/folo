@@ -7,7 +7,16 @@ import { href, router, type RouteName } from '$lib/router';
 import { entryState } from '$lib/shell/entryMemory';
 import Button from '$lib/ui/Button';
 import { datasetChanges } from './datasets/changes';
-import { SCROLL_KEYS, sectionAt } from './settings/spy';
+
+/** Last section whose top has reached `line`, else the first section (never snaps to the last on bottom-out). */
+export function sectionAt(tops: readonly { id: string; top: number }[], line: number): string | undefined {
+  let id = tops[0]?.id;
+  for (const t of tops) if (t.top <= line) id = t.id;
+  return id;
+}
+
+/** Keys that scroll the page, releasing a section pinned by click or URL. */
+export const SCROLL_KEYS = new Set(['ArrowUp', 'ArrowDown', 'PageUp', 'PageDown', 'Home', 'End', ' ']);
 
 /** The server answered with no dataset (still loading or failed: not known, so New run as before). */
 export const noDatasetsYet = (datasets: readonly Dataset[] | undefined): boolean => datasets?.length === 0;

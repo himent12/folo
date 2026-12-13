@@ -36,7 +36,7 @@ import Segmented from '$lib/ui/Segmented';
 import Skeleton from '$lib/ui/Skeleton';
 import { toast } from '$lib/ui/toast';
 import Callout from '../run/Callout';
-import { isHubConnecting, watchHubReset } from './hubReset';
+import { isHubConnecting, watchHubReset } from '../routeUi';
 
 const TWO = [0, 1];
 const lowerLabel = (label: string) => (/^[A-Z]{2}/.test(label) ? label : label.charAt(0).toLowerCase() + label.slice(1));

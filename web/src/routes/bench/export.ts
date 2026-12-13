@@ -3,6 +3,7 @@ import type { Bench, BenchEntry, BenchResult, LabelAgent } from '$lib/api/types'
 import { AXES } from '$lib/bench/rules';
 import { exportTableCsv, exportTableJson, type CsvCell } from '$lib/tableExport';
 import { toast } from '$lib/ui/toast';
+import { escMd, finite } from '../routeUi';
 import { ranks, stale } from './charts';
 import type { Row } from './compare/state';
 import { contestantFacts, imagesText, keptText, sourceKind } from './words';
@@ -11,8 +12,6 @@ interface CompareConditionRow { key: string; name: string; values: (number | nul
 interface TableExportPayload { filenameBase: string; headers: string[]; rows: CsvCell[][]; json: unknown; }
 
 const BENCH_HEADERS = ['id', 'name', 'source', 'source_kind', 'images', 'classes', 'conditions', 'entries', 'active', 'leader_name', 'leader_score', 'leader_partial', 'created'] as const;
-const escMd = (s: string) => s.replace(/[\r\n]+/g, ' ').replace(/[\\|`*_~[\]<>&]/g, '\\$&');
-const finite = (v: number | null): v is number => v !== null && Number.isFinite(v);
 const mdRow = (cells: string[]) => `| ${cells.join(' | ')} |`;
 
 /** Builds CSV/JSON export payload for the benchmarks list table. */
@@ -58,8 +57,9 @@ function compareCols(shown: readonly BenchEntry[], first: string, nameOf: (e: Be
 }
 
 function deltaInfo(v: number | null, base: number | null, d: number, comparable: boolean, pp = false): { delta: number | null; printed: string | null } {
-  if (!comparable || !finite(v) || !finite(base)) return { delta: null, printed: null };
-  const scale = pp ? 100 : 10 ** d, diff = Math.round(v * scale) - Math.round(base * scale), raw = diff / scale;
+  const fv = finite(v), fb = finite(base);
+  if (!comparable || fv === null || fb === null) return { delta: null, printed: null };
+  const scale = pp ? 100 : 10 ** d, diff = Math.round(fv * scale) - Math.round(fb * scale), raw = diff / scale;
   return {
     delta: diff === 0 ? 0 : raw,
     printed: diff === 0 ? (pp ? '±0 pp' : '±0') : `${diff > 0 ? '+' : '−'}${pp ? `${Math.abs(diff)} pp` : Math.abs(raw).toFixed(d)}`,
@@ -126,8 +126,8 @@ export function compareMarkdown(
   const pushGrid = (label: string, values: (number | null)[], fmt: (v: number) => string, d: number, winners: Set<number> | null, pp = false) => {
     const baseVal = values[0] ?? null, cells = [escMd(label)];
     shown.forEach((_, i) => {
-      const v = values[i] ?? null;
-      cells.push(!finite(v) ? '—' : winners?.has(i) ? `**${escMd(fmt(v))}**` : escMd(fmt(v)));
+      const v = finite(values[i]);
+      cells.push(v === null ? '—' : winners?.has(i) ? `**${escMd(fmt(v))}**` : escMd(fmt(v)));
       if (i > 0) { const { printed } = deltaInfo(v, baseVal, d, !old[i] && !old[0], pp); cells.push(printed ? escMd(printed) : '—'); }
     });
     lines.push(mdRow(cells));
