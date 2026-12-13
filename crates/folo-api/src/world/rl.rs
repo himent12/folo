@@ -35,6 +35,13 @@ api_enums! {
 
 enum_str!(WorldRlEnvironment [ALL, parse] { Arena => "arena", Breakout => "breakout" });
 
+// Serde also accepts externally tagged unit variants as objects. The wire
+// contract accepts just the simulator name.
+fn environment_name<'de, D: serde::Deserializer<'de>>(d: D) -> Result<WorldRlEnvironment, D::Error> {
+    let name = String::deserialize(d)?;
+    WorldRlEnvironment::parse(&name).ok_or_else(|| serde::de::Error::custom("unknown RL environment"))
+}
+
 impl WorldRlPhase {
     /// The worker has finished and its snapshot will no longer change.
     pub fn is_terminal(self) -> bool {
@@ -47,6 +54,7 @@ api_structs! {
     #[serde(deny_unknown_fields)]
     [Copy, Eq]
     WorldRlConfig {
+        #[serde(deserialize_with = "environment_name")]
         pub environment: WorldRlEnvironment => "Discrete simulator.",
         pub seed: u32 => "Master seed for collection, training and held-out simulation.",
         #[cfg_attr(feature = "schema", schemars(range(min = 1, max = 32)))]
