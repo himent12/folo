@@ -457,7 +457,7 @@ pub const ARG_BOUNDS: &[(&str, &str, NumericBounds)] = cmd_table! {
     "folo omni rl-train" => {
         ["iterations", "batch_size", "horizon", "steps", "hidden_dim"]: POSITIVE_INT,
         ["gamma", "lambda"]: UNIT_INTERVAL, ["actor_lr", "critic_lr"]: TRAIN_LR0,
-        ["offline_critic_weight", "bc_weight"]: NON_NEGATIVE_FLOAT,
+        ["offline_critic_weight", "bc_weight", "relation_weight"]: NON_NEGATIVE_FLOAT,
         ["critics"]: OMNI_RL_CRITICS, ["simnorm_groups"]: NON_NEGATIVE_INT,
     },
     "folo omni detect" => { ["max_frames", "max_det"]: POSITIVE_INT, ["anticipate"]: NON_NEGATIVE_INT, ["conf", "iou"]: UNIT_INTERVAL },
