@@ -736,6 +736,27 @@ paired comparison with guidance off and on. The middle column used the earlier t
 only the mean effects. On a repeat of seed 241 in Arena, Breakout and Pong, all 1,536
 individual scores at 30 and 200 updates matched those of the earlier guide.
 
+**Continuous random replay.** The same `--sparse SEED` comparison accepts a continuous world.
+Each game used one frozen 64 × 64 Nano model trained separately for 800 attempted joint updates
+on 200 box-labeled episodes. The policies used 200 new episodes of random actions and recorded
+rewards per seed, without boxes or demonstrations. Each evaluation used 256 starts with three
+unscored warmup moves and up to 48 scored decisions. The table gives mean returns across seeds
+`241`, `382`, `709`, `886`, `9029` and `10319`. I reserved the last two seeds until after choosing
+the two-direction condition.
+
+| Game | 30 updates | 30 with guidance enabled | 200 updates | 200 with guidance enabled | Active fits |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Arena | 0.379 | **4.132** | 0.322 | **3.894** | 6/6 |
+| Pong | −1.520 | **1.983** | −1.531 | **1.984** | 6/6 |
+| Breakout | 1.051 | 1.051 | 1.051 | 1.051 | 0/6 |
+| Drive | −1.534 | −1.533 | 0.145 | 0.149 | 0/6 |
+
+All twelve active fits improved the 200-update mean. Breakout and Drive did not support
+a sufficiently strong signal in both directions. Both Breakout arms matched on every
+start for every seed. The small Drive difference is run-to-run variation with guidance
+inactive. In development, dropping the two-direction check hurt both of those games.
+These results cover one world per game and reuse the evaluation starts across training seeds.
+
 ## CLI quickstart (`folo omni`)
 
 Every `folo omni` subcommand supports `--json` (NDJSON stdout, progress on stderr) and is self-described via
