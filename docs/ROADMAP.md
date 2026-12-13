@@ -41,6 +41,8 @@ are the order the project was built in; what is open is marked `[ ]` or `[~]`, m
 
 ## M4 — real use
 - [x] real datasets from disk (YOLO, COCO), export folo-f16
+- [x] FOLO and FOLO2 can initialize box distances from training labels for objects smaller than a grid cell
+  (`--set tiny_box_prior=true` on a new run from scratch, [MODEL.md](MODEL.md) §6.5)
 - [x] server runs real training + inference (#42); `folo mcp` (#36) driving real training (#49); agent cookbook
 - [x] in-browser inference (wasm + WebGPU, ~14 ms folo-n @640 in Chrome) (#51), in Studio's Playground (#57, #70), shipped in release builds (#78)
 - [x] release pipeline: tagged binaries with embedded Studio, install scripts (#22); self-hosted runners (#104); v0.1.0 CHANGELOG, draft-by-dispatch, wasm and install-script assets (#145). GitHub's "latest" release has to be a FOLO version for `releases/latest/download/...` and the install scripts to find binaries, so weights releases are created with `--latest=false` (docs/RELEASE.md, Weights releases)

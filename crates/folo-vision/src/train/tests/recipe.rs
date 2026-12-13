@@ -25,6 +25,56 @@ fn tiny_v2_cfg() -> TrainConfig {
 }
 
 #[test]
+fn tiny_box_prior_matches_letterboxed_targets_in_all_box_heads_and_ema() {
+    use folo_data::{BBox, Image, InMemoryDataset, Sample, Split};
+    use std::sync::Arc;
+
+    // At 64 px the non-square source becomes 64 x 32. An 8 x 2 label
+    // has equivalent side 4 px. Adding a 12 x 12 box brings the mean
+    // area above a cell even though the geometric mean stays below it.
+    let split = |split, boxes| {
+        Arc::new(InMemoryDataset {
+            samples: vec![Sample { image: Image::new(128, 64, [0; 3]), boxes }],
+            classes: vec!["target".into()],
+            split,
+        })
+    };
+    for (arch, tiny) in [("folo-n", true), ("folo2-n", true), ("folo-n", false)] {
+        let mut boxes = vec![BBox::new(0, 0.25, 0.5, 0.125, 0.0625)];
+        if !tiny {
+            boxes.push(BBox::new(0, 0.75, 0.5, 0.1875, 0.375));
+        }
+        let data = TrainData {
+            train: split(Split::Train, boxes),
+            val: split(Split::Val, vec![BBox::new(0, 0.5, 0.5, 1.0, 1.0)]),
+            classes: vec!["target".into()],
+        };
+        let cfg = TrainConfig {
+            arch: arch.into(),
+            head: crate::model::HeadMode::O2o,
+            tiny_box_prior: true,
+            ..small_cfg(OptimizerChoice::Sgd)
+        };
+        let trainer = Trainer::new(cfg, data, TrainOptions::default()).unwrap();
+        let target = if tiny { (0.25_f32 / 4.0 + 1.0 / 12.0).sqrt() } else { 7.5 };
+        for det in [trainer.detector(), trainer.ema_detector().unwrap()] {
+            let mut checked = 0;
+            for (name, tensor) in det.named_parameters() {
+                if name.contains(".box.") && name.ends_with(".out.bias") {
+                    for bins in tensor.to_vec::<f32>().unwrap().chunks_exact(det.reg_max()) {
+                        let sum: f32 = bins.iter().map(|v| v.exp()).sum();
+                        let mean: f32 = bins.iter().enumerate().map(|(i, v)| i as f32 * v.exp() / sum).sum();
+                        assert!((mean - target).abs() < 1e-5, "{arch} {name}: {mean} vs {target}");
+                    }
+                    checked += 1;
+                }
+            }
+            assert_eq!(checked, if det.is_v2() { 3 } else { 6 });
+        }
+    }
+}
+
+#[test]
 fn wsd_onecycle_and_cosine_restarts_build_and_resume_bit_exact() {
     let data = synthetic_data(6, &["circle", "square"], 23, 0.34);
     type SchedCheck = fn(&folo_nn::SchedContract);
