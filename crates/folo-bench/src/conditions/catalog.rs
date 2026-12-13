@@ -128,12 +128,8 @@ impl Condition {
 
     /// The condition as the catalog lists it.
     pub fn info(self) -> BenchCondition {
-        BenchCondition {
-            id: self.id().to_string(),
-            name: self.name().to_string(),
-            group: self.group(),
-            description: self.description().to_string(),
-        }
+        let (id, name, group, description) = self.meta();
+        BenchCondition { id: id.into(), name: name.into(), group, description: description.into() }
     }
 
     /// Whether the condition moves the true boxes (only [`Condition::Distance`] does).

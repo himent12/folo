@@ -162,14 +162,7 @@ const MIN_PAR_ROWS: usize = 4;
 
 /// Calls `f(y, row)` for every row of `buf` (rows of `row_len` values), in parallel for large images.
 pub(crate) fn for_rows<T: Send>(buf: &mut [T], row_len: usize, f: impl Fn(usize, &mut [T]) + Sync) {
-    if row_len == 0 {
-        return;
-    }
-    if buf.len() / 3 >= PAR_PIXELS {
-        buf.par_chunks_mut(row_len).with_min_len(MIN_PAR_ROWS).enumerate().for_each(|(y, r)| f(y, r));
-    } else {
-        buf.chunks_mut(row_len).enumerate().for_each(|(y, r)| f(y, r));
-    }
+    for_rows_with(buf, row_len, || (), |_, y, r| f(y, r));
 }
 
 /// [`for_rows`] with a scratch value per task, made by `init`.

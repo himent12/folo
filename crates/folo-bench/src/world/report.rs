@@ -40,16 +40,22 @@ pub struct HorizonStepMetrics {
 }
 
 impl HorizonStepMetrics {
+    fn as_f64s(&self) -> [f64; 8] {
+        [
+            self.psnr,
+            self.ssim,
+            self.l1,
+            self.mse,
+            self.motion_delta_l1,
+            self.motion_delta_error,
+            self.copy_last_psnr,
+            self.copy_last_delta_psnr,
+        ]
+    }
+
     /// Returns `true` if every floating-point field is finite.
     pub fn is_finite(&self) -> bool {
-        self.psnr.is_finite()
-            && self.ssim.is_finite()
-            && self.l1.is_finite()
-            && self.mse.is_finite()
-            && self.motion_delta_l1.is_finite()
-            && self.motion_delta_error.is_finite()
-            && self.copy_last_psnr.is_finite()
-            && self.copy_last_delta_psnr.is_finite()
+        self.as_f64s().into_iter().all(f64::is_finite)
     }
 }
 
@@ -79,33 +85,41 @@ pub struct HorizonMetrics {
 }
 
 impl HorizonMetrics {
+    fn means(&self) -> [f64; 8] {
+        [
+            self.mean_psnr,
+            self.mean_ssim,
+            self.mean_l1,
+            self.mean_mse,
+            self.mean_motion_delta_l1,
+            self.mean_motion_delta_error,
+            self.mean_copy_last_psnr,
+            self.mean_copy_last_delta_psnr,
+        ]
+    }
+
     /// Builds [`HorizonMetrics`] from a non-empty list of per-step metrics in step order `1..=H`.
     pub(crate) fn from_steps(steps: Vec<HorizonStepMetrics>) -> Self {
         let n = steps.len().max(1) as f64;
         let anchors = steps.iter().filter(|s| HORIZON_ANCHORS.contains(&s.step)).cloned().collect();
-        let (mut psnr, mut ssim, mut l1, mut mse) = (0.0, 0.0, 0.0, 0.0);
-        let (mut m_l1, mut m_err, mut cl_psnr, mut cl_delta) = (0.0, 0.0, 0.0, 0.0);
+        let mut sums = [0.0f64; 8];
         for s in &steps {
-            psnr += s.psnr;
-            ssim += s.ssim;
-            l1 += s.l1;
-            mse += s.mse;
-            m_l1 += s.motion_delta_l1;
-            m_err += s.motion_delta_error;
-            cl_psnr += s.copy_last_psnr;
-            cl_delta += s.copy_last_delta_psnr;
+            for (acc, v) in sums.iter_mut().zip(s.as_f64s()) {
+                *acc += v;
+            }
         }
+        let m = sums.map(|v| clean_f64(v / n));
         Self {
             steps,
             anchors,
-            mean_psnr: clean_f64(psnr / n),
-            mean_ssim: clean_f64(ssim / n),
-            mean_l1: clean_f64(l1 / n),
-            mean_mse: clean_f64(mse / n),
-            mean_motion_delta_l1: clean_f64(m_l1 / n),
-            mean_motion_delta_error: clean_f64(m_err / n),
-            mean_copy_last_psnr: clean_f64(cl_psnr / n),
-            mean_copy_last_delta_psnr: clean_f64(cl_delta / n),
+            mean_psnr: m[0],
+            mean_ssim: m[1],
+            mean_l1: m[2],
+            mean_mse: m[3],
+            mean_motion_delta_l1: m[4],
+            mean_motion_delta_error: m[5],
+            mean_copy_last_psnr: m[6],
+            mean_copy_last_delta_psnr: m[7],
         }
     }
 
@@ -113,14 +127,7 @@ impl HorizonMetrics {
     pub fn is_finite(&self) -> bool {
         self.steps.iter().all(HorizonStepMetrics::is_finite)
             && self.anchors.iter().all(HorizonStepMetrics::is_finite)
-            && self.mean_psnr.is_finite()
-            && self.mean_ssim.is_finite()
-            && self.mean_l1.is_finite()
-            && self.mean_mse.is_finite()
-            && self.mean_motion_delta_l1.is_finite()
-            && self.mean_motion_delta_error.is_finite()
-            && self.mean_copy_last_psnr.is_finite()
-            && self.mean_copy_last_delta_psnr.is_finite()
+            && self.means().into_iter().all(f64::is_finite)
     }
 }
 
@@ -322,28 +329,8 @@ impl WorldBenchSummary {
     pub(crate) fn from_envs(envs: &[WorldEnvReport]) -> Self {
         let n = envs.len().max(1) as f64;
         let avg = |f: fn(&WorldEnvReport) -> f64| clean_f64(envs.iter().map(f).sum::<f64>() / n);
-        let avg_env_opt = |f: fn(&WorldEnvReport) -> Option<f64>| -> Option<f64> {
-            let mut sum = 0.0;
-            let mut count = 0u64;
-            for r in envs {
-                if let Some(v) = f(r) {
-                    sum += v;
-                    count += 1;
-                }
-            }
-            (count > 0).then(|| clean_f64(sum / count as f64))
-        };
-        let avg_rd_opt = |f: fn(&RewardDoneMetrics) -> Option<f64>| -> Option<f64> {
-            let mut sum = 0.0;
-            let mut count = 0u64;
-            for r in envs {
-                if let Some(rd) = &r.reward_done
-                    && let Some(v) = f(rd)
-                {
-                    sum += v;
-                    count += 1;
-                }
-            }
+        let avg_opt = |f: fn(&WorldEnvReport) -> Option<f64>| -> Option<f64> {
+            let (sum, count) = envs.iter().filter_map(f).fold((0.0, 0u64), |(s, c), v| (s + v, c + 1));
             (count > 0).then(|| clean_f64(sum / count as f64))
         };
 
@@ -361,39 +348,45 @@ impl WorldBenchSummary {
             mean_motion_delta_error: avg(|e| e.horizon.mean_motion_delta_error),
             mean_copy_last_psnr: avg(|e| e.horizon.mean_copy_last_psnr),
             mean_copy_last_delta_psnr: avg(|e| e.horizon.mean_copy_last_delta_psnr),
-            acs_accuracy: avg_env_opt(|e| e.counterfactual.acs_accuracy),
+            acs_accuracy: avg_opt(|e| e.counterfactual.acs_accuracy),
             acs_divergence,
             gt_divergence,
             divergence_ratio,
-            mean_centroid_err_px: avg_env_opt(|e| e.entity_tracking.mean_centroid_err_px),
+            mean_centroid_err_px: avg_opt(|e| e.entity_tracking.mean_centroid_err_px),
             presence_accuracy: avg(|e| e.entity_tracking.presence_accuracy),
             tracked_samples: envs.iter().map(|e| e.entity_tracking.tracked_samples).sum(),
-            reward_mae: avg_rd_opt(|rd| rd.reward_mae),
-            reward_rmse: avg_rd_opt(|rd| rd.reward_rmse),
-            nonzero_reward_sign_acc: avg_rd_opt(|rd| rd.nonzero_reward_sign_acc),
-            done_precision: avg_rd_opt(|rd| rd.done_precision),
-            done_recall: avg_rd_opt(|rd| rd.done_recall),
-            done_f1: avg_rd_opt(|rd| rd.done_f1),
+            reward_mae: avg_opt(|e| e.reward_done.as_ref().and_then(|rd| rd.reward_mae)),
+            reward_rmse: avg_opt(|e| e.reward_done.as_ref().and_then(|rd| rd.reward_rmse)),
+            nonzero_reward_sign_acc: avg_opt(|e| {
+                e.reward_done.as_ref().and_then(|rd| rd.nonzero_reward_sign_acc)
+            }),
+            done_precision: avg_opt(|e| e.reward_done.as_ref().and_then(|rd| rd.done_precision)),
+            done_recall: avg_opt(|e| e.reward_done.as_ref().and_then(|rd| rd.done_recall)),
+            done_f1: avg_opt(|e| e.reward_done.as_ref().and_then(|rd| rd.done_f1)),
         }
     }
 
     /// Returns `true` if every floating-point field is finite.
     pub fn is_finite(&self) -> bool {
-        self.mean_psnr.is_finite()
-            && self.mean_ssim.is_finite()
-            && self.mean_l1.is_finite()
-            && self.mean_mse.is_finite()
-            && self.mean_motion_delta_l1.is_finite()
-            && self.mean_motion_delta_error.is_finite()
-            && self.mean_copy_last_psnr.is_finite()
-            && self.mean_copy_last_delta_psnr.is_finite()
-            && self.acs_accuracy.is_none_or(f64::is_finite)
-            && self.acs_divergence.is_finite()
-            && self.gt_divergence.is_finite()
-            && self.divergence_ratio.is_finite()
-            && self.mean_centroid_err_px.is_none_or(f64::is_finite)
-            && self.presence_accuracy.is_finite()
+        [
+            self.mean_psnr,
+            self.mean_ssim,
+            self.mean_l1,
+            self.mean_mse,
+            self.mean_motion_delta_l1,
+            self.mean_motion_delta_error,
+            self.mean_copy_last_psnr,
+            self.mean_copy_last_delta_psnr,
+            self.acs_divergence,
+            self.gt_divergence,
+            self.divergence_ratio,
+            self.presence_accuracy,
+        ]
+        .into_iter()
+        .all(f64::is_finite)
             && [
+                self.acs_accuracy,
+                self.mean_centroid_err_px,
                 self.reward_mae,
                 self.reward_rmse,
                 self.nonzero_reward_sign_acc,
@@ -482,13 +475,13 @@ impl WorldBenchReport {
 }
 
 /// Deterministic two-lane 128-bit FNV-1a + SplitMix64 digest with zero external dependencies.
-struct Digest128 {
+pub(crate) struct Digest128 {
     hi: u64,
     lo: u64,
 }
 
 impl Digest128 {
-    fn new(domain: u64) -> Self {
+    pub(crate) fn new(domain: u64) -> Self {
         let mut d = Self { hi: 0xCBF2_9CE4_8422_2325 ^ domain, lo: 0xAF63_DC4C_8601_EC8C ^ !domain };
         d.write_u64(domain);
         d
@@ -501,29 +494,46 @@ impl Digest128 {
         }
     }
 
-    fn write_u8(&mut self, v: u8) {
+    pub(crate) fn write_u8(&mut self, v: u8) {
         self.write_bytes(&[v]);
     }
 
-    fn write_u32(&mut self, v: u32) {
+    pub(crate) fn write_u32(&mut self, v: u32) {
         self.write_bytes(&v.to_le_bytes());
     }
 
-    fn write_u64(&mut self, v: u64) {
+    pub(crate) fn write_u32s(&mut self, vs: &[u32]) {
+        for &v in vs {
+            self.write_u32(v);
+        }
+    }
+
+    pub(crate) fn write_u64(&mut self, v: u64) {
         self.write_bytes(&v.to_le_bytes());
     }
 
-    fn write_f32(&mut self, v: f32) {
+    pub(crate) fn write_u64s(&mut self, vs: &[u64]) {
+        for &v in vs {
+            self.write_u64(v);
+        }
+    }
+
+    pub(crate) fn write_f32(&mut self, v: f32) {
         let canonical = if v == 0.0 { 0.0f32 } else { v };
         self.write_bytes(&canonical.to_bits().to_le_bytes());
     }
 
-    fn write_f64(&mut self, v: f64) {
-        let canonical = clean_f64(v);
-        self.write_bytes(&canonical.to_bits().to_le_bytes());
+    pub(crate) fn write_f64(&mut self, v: f64) {
+        self.write_bytes(&clean_f64(v).to_bits().to_le_bytes());
     }
 
-    fn write_opt_f64(&mut self, v: Option<f64>) {
+    pub(crate) fn write_f64s(&mut self, vs: &[f64]) {
+        for &v in vs {
+            self.write_f64(v);
+        }
+    }
+
+    pub(crate) fn write_opt_f64(&mut self, v: Option<f64>) {
         match v {
             Some(x) => {
                 self.write_u8(1);
@@ -533,23 +543,38 @@ impl Digest128 {
         }
     }
 
-    fn write_str(&mut self, s: &str) {
+    pub(crate) fn write_opt_f64s(&mut self, vs: &[Option<f64>]) {
+        for &v in vs {
+            self.write_opt_f64(v);
+        }
+    }
+
+    pub(crate) fn write_str(&mut self, s: &str) {
         self.write_u64(s.len() as u64);
         self.write_bytes(s.as_bytes());
     }
 
-    fn finish_hex(self) -> String {
-        let hi = mix64(self.hi ^ self.lo.rotate_left(17));
-        let lo = mix64(self.lo ^ hi.rotate_left(31));
+    pub(crate) fn write_policy(&mut self, policy: &PolicyKind) {
+        match policy {
+            PolicyKind::Random { sticky_prob } => {
+                self.write_u8(0);
+                self.write_f32(*sticky_prob);
+            }
+            PolicyKind::Expert => self.write_u8(1),
+            PolicyKind::Mixed { expert_prob, sticky_prob, edge_probe_prob } => {
+                self.write_u8(2);
+                self.write_f32(*expert_prob);
+                self.write_f32(*sticky_prob);
+                self.write_f32(*edge_probe_prob);
+            }
+        }
+    }
+
+    pub(crate) fn finish_hex(self) -> String {
+        let hi = crate::pixels::fmix(self.hi ^ self.lo.rotate_left(17));
+        let lo = crate::pixels::fmix(self.lo ^ hi.rotate_left(31));
         format!("{hi:016x}{lo:016x}")
     }
-}
-
-#[inline]
-fn mix64(mut z: u64) -> u64 {
-    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-    z ^ (z >> 31)
 }
 
 fn hash_config(h: &mut Digest128, cfg: &WorldBenchConfig) {
@@ -557,122 +582,91 @@ fn hash_config(h: &mut Digest128, cfg: &WorldBenchConfig) {
     for env in &cfg.envs {
         h.write_str(env);
     }
-    h.write_u32(cfg.resolution[0]);
-    h.write_u32(cfg.resolution[1]);
-    h.write_u32(cfg.context_len);
-    h.write_u32(cfg.horizon);
-    h.write_u32(cfg.episodes_per_env);
-    h.write_u32(cfg.counterfactual_pairs);
-    h.write_u32(cfg.counterfactual_horizon);
+    h.write_u32s(&[
+        cfg.resolution[0],
+        cfg.resolution[1],
+        cfg.context_len,
+        cfg.horizon,
+        cfg.episodes_per_env,
+        cfg.counterfactual_pairs,
+        cfg.counterfactual_horizon,
+    ]);
     h.write_u64(cfg.seed);
-    match &cfg.policy {
-        PolicyKind::Random { sticky_prob } => {
-            h.write_u8(0);
-            h.write_f32(*sticky_prob);
-        }
-        PolicyKind::Expert => h.write_u8(1),
-        PolicyKind::Mixed { expert_prob, sticky_prob, edge_probe_prob } => {
-            h.write_u8(2);
-            h.write_f32(*expert_prob);
-            h.write_f32(*sticky_prob);
-            h.write_f32(*edge_probe_prob);
-        }
-    }
+    h.write_policy(&cfg.policy);
     h.write_u8(cfg.entity_color_tol);
-    match cfg.continuous {
-        None => h.write_u8(0),
-        Some(false) => h.write_u8(1),
-        Some(true) => h.write_u8(2),
-    }
+    h.write_u8(match cfg.continuous {
+        None => 0,
+        Some(false) => 1,
+        Some(true) => 2,
+    });
 }
 
 fn hash_step(h: &mut Digest128, s: &HorizonStepMetrics) {
     h.write_u32(s.step);
-    h.write_f64(s.psnr);
-    h.write_f64(s.ssim);
-    h.write_f64(s.l1);
-    h.write_f64(s.mse);
-    h.write_f64(s.motion_delta_l1);
-    h.write_f64(s.motion_delta_error);
-    h.write_f64(s.copy_last_psnr);
-    h.write_f64(s.copy_last_delta_psnr);
+    h.write_f64s(&s.as_f64s());
 }
 
 fn hash_env_report(h: &mut Digest128, env: &WorldEnvReport) {
     h.write_str(&env.env);
     h.write_str(&env.entry_name);
-    h.write_u32(env.resolution[0]);
-    h.write_u32(env.resolution[1]);
-    h.write_u32(env.episodes);
-    h.write_u64(env.horizon.steps.len() as u64);
-    for s in &env.horizon.steps {
-        hash_step(h, s);
+    h.write_u32s(&[env.resolution[0], env.resolution[1], env.episodes]);
+    for list in [&env.horizon.steps, &env.horizon.anchors] {
+        h.write_u64(list.len() as u64);
+        for s in list {
+            hash_step(h, s);
+        }
     }
-    h.write_u64(env.horizon.anchors.len() as u64);
-    for a in &env.horizon.anchors {
-        hash_step(h, a);
-    }
-    h.write_f64(env.horizon.mean_psnr);
-    h.write_f64(env.horizon.mean_ssim);
-    h.write_f64(env.horizon.mean_l1);
-    h.write_f64(env.horizon.mean_mse);
-    h.write_f64(env.horizon.mean_motion_delta_l1);
-    h.write_f64(env.horizon.mean_motion_delta_error);
-    h.write_f64(env.horizon.mean_copy_last_psnr);
-    h.write_f64(env.horizon.mean_copy_last_delta_psnr);
+    h.write_f64s(&env.horizon.means());
 
-    h.write_u32(env.counterfactual.pairs);
-    h.write_u32(env.counterfactual.eligible_pairs);
-    h.write_u32(env.counterfactual.horizon);
-    h.write_opt_f64(env.counterfactual.acs_accuracy);
-    h.write_f64(env.counterfactual.acs_divergence);
-    h.write_f64(env.counterfactual.gt_divergence);
-    h.write_f64(env.counterfactual.divergence_ratio);
+    let cf = &env.counterfactual;
+    h.write_u32s(&[cf.pairs, cf.eligible_pairs, cf.horizon]);
+    h.write_opt_f64(cf.acs_accuracy);
+    h.write_f64s(&[cf.acs_divergence, cf.gt_divergence, cf.divergence_ratio]);
 
-    h.write_opt_f64(env.entity_tracking.mean_centroid_err_px);
-    h.write_f64(env.entity_tracking.presence_precision);
-    h.write_f64(env.entity_tracking.presence_recall);
-    h.write_f64(env.entity_tracking.presence_accuracy);
-    h.write_u64(env.entity_tracking.tracked_samples);
-    h.write_u64(env.entity_tracking.matched_samples);
+    let et = &env.entity_tracking;
+    h.write_opt_f64(et.mean_centroid_err_px);
+    h.write_f64s(&[et.presence_precision, et.presence_recall, et.presence_accuracy]);
+    h.write_u64s(&[et.tracked_samples, et.matched_samples]);
 
     match &env.reward_done {
         None => h.write_u8(0),
         Some(rd) => {
             h.write_u8(1);
-            h.write_u64(rd.reward_samples);
-            h.write_u64(rd.nonzero_reward_samples);
-            h.write_u64(rd.done_samples);
-            h.write_opt_f64(rd.reward_mae);
-            h.write_opt_f64(rd.reward_rmse);
-            h.write_opt_f64(rd.nonzero_reward_sign_acc);
-            h.write_opt_f64(rd.done_precision);
-            h.write_opt_f64(rd.done_recall);
-            h.write_opt_f64(rd.done_f1);
+            h.write_u64s(&[rd.reward_samples, rd.nonzero_reward_samples, rd.done_samples]);
+            h.write_opt_f64s(&[
+                rd.reward_mae,
+                rd.reward_rmse,
+                rd.nonzero_reward_sign_acc,
+                rd.done_precision,
+                rd.done_recall,
+                rd.done_f1,
+            ]);
         }
     }
 }
 
 fn hash_summary(h: &mut Digest128, s: &WorldBenchSummary) {
-    h.write_f64(s.mean_psnr);
-    h.write_f64(s.mean_ssim);
-    h.write_f64(s.mean_l1);
-    h.write_f64(s.mean_mse);
-    h.write_f64(s.mean_motion_delta_l1);
-    h.write_f64(s.mean_motion_delta_error);
-    h.write_f64(s.mean_copy_last_psnr);
-    h.write_f64(s.mean_copy_last_delta_psnr);
+    h.write_f64s(&[
+        s.mean_psnr,
+        s.mean_ssim,
+        s.mean_l1,
+        s.mean_mse,
+        s.mean_motion_delta_l1,
+        s.mean_motion_delta_error,
+        s.mean_copy_last_psnr,
+        s.mean_copy_last_delta_psnr,
+    ]);
     h.write_opt_f64(s.acs_accuracy);
-    h.write_f64(s.acs_divergence);
-    h.write_f64(s.gt_divergence);
-    h.write_f64(s.divergence_ratio);
+    h.write_f64s(&[s.acs_divergence, s.gt_divergence, s.divergence_ratio]);
     h.write_opt_f64(s.mean_centroid_err_px);
     h.write_f64(s.presence_accuracy);
     h.write_u64(s.tracked_samples);
-    h.write_opt_f64(s.reward_mae);
-    h.write_opt_f64(s.reward_rmse);
-    h.write_opt_f64(s.nonzero_reward_sign_acc);
-    h.write_opt_f64(s.done_precision);
-    h.write_opt_f64(s.done_recall);
-    h.write_opt_f64(s.done_f1);
+    h.write_opt_f64s(&[
+        s.reward_mae,
+        s.reward_rmse,
+        s.nonzero_reward_sign_acc,
+        s.done_precision,
+        s.done_recall,
+        s.done_f1,
+    ]);
 }

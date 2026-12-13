@@ -5,7 +5,8 @@ use serde::{Deserialize, Serialize};
 
 use super::stress::validate_stress_condition;
 use super::{OmniBenchError, Result};
-use crate::world::{MAX_BENCH_FRAME_BYTES, MAX_WORLD_RESOLUTION, MIN_WORLD_RESOLUTION};
+use crate::world::MIN_WORLD_RESOLUTION;
+use crate::world::config::{validate_frame_budget_counts, validate_policy, validate_resolution};
 
 /// Engine version of the 6-axis unified Vision-World benchmark suite.
 ///
@@ -89,15 +90,11 @@ impl OmniBenchConfig {
                 )));
             }
         }
-        validate_resolution(self.resolution)?;
-        if self.episodes == 0 {
-            return Err(OmniBenchError::Config("episodes must be at least 1".into()));
-        }
-        if self.context_len == 0 {
-            return Err(OmniBenchError::Config("context_len must be at least 1".into()));
-        }
-        if self.horizon == 0 {
-            return Err(OmniBenchError::Config("horizon must be at least 1".into()));
+        validate_resolution(self.resolution).map_err(OmniBenchError::Config)?;
+        if self.episodes == 0 || self.context_len == 0 || self.horizon == 0 {
+            return Err(OmniBenchError::Config(
+                "episodes, context_len, and horizon must each be at least 1".into(),
+            ));
         }
         let ctx_u32 = u32::try_from(self.context_len)
             .map_err(|_| OmniBenchError::Config("context_len exceeds u32::MAX".into()))?;
@@ -106,19 +103,24 @@ impl OmniBenchConfig {
         if (ctx_u32 - 1).checked_add(hor_u32).and_then(|s| s.checked_add(64)).is_none() {
             return Err(OmniBenchError::Config("context_len + horizon overflows u32".into()));
         }
-        for &h in &self.forecast_horizons {
-            if h == 0 {
-                return Err(OmniBenchError::Config(
-                    "forecast_horizons must contain only 1-based horizons (>= 1)".into(),
-                ));
-            }
+        if self.forecast_horizons.contains(&0) {
+            return Err(OmniBenchError::Config(
+                "forecast_horizons must contain only 1-based horizons (>= 1)".into(),
+            ));
         }
         for (name, severity) in &self.stress_conditions {
             let _ = validate_stress_condition(name, *severity)?;
         }
-        validate_policy(&self.policy)?;
-        validate_frame_budget(self)?;
-        Ok(())
+        validate_policy(&self.policy).map_err(OmniBenchError::Config)?;
+        validate_frame_budget_counts(
+            self.resolution,
+            self.context_len as u64,
+            self.horizon as u64,
+            self.episodes as u64,
+            self.counterfactual_pairs as u64,
+            self.horizon.clamp(1, 8) as u64,
+        )
+        .map_err(OmniBenchError::Config)
     }
 
     /// Returns the trimmed lower-case canonical environment name if supported by [`ALL_ENV_NAMES`].
@@ -142,68 +144,5 @@ impl OmniBenchConfig {
         hs.sort_unstable();
         hs.dedup();
         hs
-    }
-}
-
-fn validate_resolution(res: [u32; 2]) -> Result<()> {
-    let [w, h] = res;
-    if !(MIN_WORLD_RESOLUTION..=MAX_WORLD_RESOLUTION).contains(&w)
-        || !(MIN_WORLD_RESOLUTION..=MAX_WORLD_RESOLUTION).contains(&h)
-    {
-        return Err(OmniBenchError::Config(format!(
-            "resolution must be in {MIN_WORLD_RESOLUTION}..={MAX_WORLD_RESOLUTION} per side, got {res:?}"
-        )));
-    }
-    if (w as usize).checked_mul(h as usize).and_then(|n| n.checked_mul(3)).is_none() {
-        return Err(OmniBenchError::Config(format!("resolution {res:?} overflows RGB buffer length")));
-    }
-    Ok(())
-}
-
-fn validate_frame_budget(cfg: &OmniBenchConfig) -> Result<()> {
-    let frame_bytes = (cfg.resolution[0] as u64) * (cfg.resolution[1] as u64) * 3;
-    let ep_frames = (cfg.context_len as u64)
-        .checked_add(cfg.horizon as u64)
-        .and_then(|per_ep| (cfg.episodes as u64).checked_mul(per_ep))
-        .and_then(|gt| gt.checked_add(cfg.horizon as u64));
-    let cf_horizon = cfg.horizon.clamp(1, 8) as u64;
-    let cf_frames = if cfg.counterfactual_pairs == 0 {
-        Some(0u64)
-    } else {
-        let two_cf_h = cf_horizon.checked_mul(2);
-        let per_pair =
-            two_cf_h.and_then(|tw| (cfg.context_len as u64).checked_add(6).and_then(|c| c.checked_add(tw)));
-        per_pair
-            .and_then(|pp| (cfg.counterfactual_pairs as u64).checked_mul(pp))
-            .and_then(|gt| two_cf_h.and_then(|tw| gt.checked_add(tw)))
-    };
-    let peak_bytes =
-        ep_frames.zip(cf_frames).map(|(e, c)| e.max(c)).and_then(|frames| frames.checked_mul(frame_bytes));
-    match peak_bytes {
-        Some(bytes) if bytes <= MAX_BENCH_FRAME_BYTES => Ok(()),
-        _ => Err(OmniBenchError::Config(format!(
-            "configured peak frame working set exceeds {MAX_BENCH_FRAME_BYTES} byte cap"
-        ))),
-    }
-}
-
-fn validate_prob(name: &str, p: f32) -> Result<()> {
-    if !p.is_finite() || !(0.0..=1.0).contains(&p) {
-        return Err(OmniBenchError::Config(format!(
-            "policy probability {name} must be finite and in [0.0, 1.0], got {p}"
-        )));
-    }
-    Ok(())
-}
-
-fn validate_policy(policy: &PolicyKind) -> Result<()> {
-    match policy {
-        PolicyKind::Random { sticky_prob } => validate_prob("sticky_prob", *sticky_prob),
-        PolicyKind::Expert => Ok(()),
-        PolicyKind::Mixed { expert_prob, sticky_prob, edge_probe_prob } => {
-            validate_prob("expert_prob", *expert_prob)?;
-            validate_prob("sticky_prob", *sticky_prob)?;
-            validate_prob("edge_probe_prob", *edge_probe_prob)
-        }
     }
 }

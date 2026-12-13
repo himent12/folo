@@ -1,13 +1,15 @@
 //! Axis 2 counterfactual action-sensitivity case generation, rollout, and scoring.
 
-use folo_data::world::{Action, ActionSpace, EnvConfig, Policy, ScriptedPolicy, create_env, l1};
-use folo_data::{Image, Rng, mix_seed};
+use folo_data::world::{
+    Action, ActionSpace, EnvConfig, Environment, Policy, PolicyKind, ScriptedPolicy, create_env, l1,
+};
+use folo_data::{DataError, Image, Rng, mix_seed};
 use rayon::prelude::*;
 
 use super::{env_err, validate_prediction};
 use crate::world::config::WorldBenchConfig;
 use crate::world::report::{CounterfactualMetrics, clean_f64};
-use crate::world::{Result, WorldBenchError, WorldEntry, WorldRolloutContext};
+use crate::world::{Result, WorldEntry, WorldRolloutContext};
 
 struct CounterfactualCase {
     ctx: WorldRolloutContext,
@@ -17,11 +19,11 @@ struct CounterfactualCase {
     gt_2: Vec<Image>,
 }
 
-struct PairEval {
-    eligible: bool,
-    matched: bool,
-    acs_div: f64,
-    gt_div: f64,
+pub(crate) struct PairEval {
+    pub(crate) eligible: bool,
+    pub(crate) matched: bool,
+    pub(crate) acs_div: f64,
+    pub(crate) gt_div: f64,
 }
 
 pub(super) fn evaluate_counterfactuals<E: WorldEntry + ?Sized>(
@@ -67,7 +69,9 @@ pub(super) fn evaluate_counterfactuals<E: WorldEntry + ?Sized>(
             let p2 = rollout_entry_frames(entry, &case.action_2, cf_horizon, cfg.resolution)?;
             (p1, p2)
         };
-        let ev = score_counterfactual_pair(&pred_1, &pred_2, &case.gt_1, &case.gt_2)?;
+        let p1_refs: Vec<&Image> = pred_1.iter().collect();
+        let p2_refs: Vec<&Image> = pred_2.iter().collect();
+        let ev = score_pixel_cf_frames(&p1_refs, &p2_refs, &case.gt_1, &case.gt_2).map_err(env_err)?;
         if ev.eligible {
             eligible_count += 1;
             if ev.matched {
@@ -95,30 +99,44 @@ pub(super) fn evaluate_counterfactuals<E: WorldEntry + ?Sized>(
     })
 }
 
-fn generate_counterfactual_case(
-    env_name: &str,
-    env_tag: u64,
-    pair_idx: u32,
-    cfg: &WorldBenchConfig,
-) -> Result<CounterfactualCase> {
-    let min_warmup = cfg.context_len - 1;
-    let extra_warmup = (pair_idx % 4) * 2;
+pub(crate) struct CfPrefix {
+    pub(crate) ctx: WorldRolloutContext,
+    pub(crate) env: Box<dyn Environment>,
+    pub(crate) action_1: Action,
+    pub(crate) action_2: Action,
+}
+
+pub(crate) struct CfPrefixSpec<'a> {
+    pub(crate) env_name: &'a str,
+    pub(crate) env_tag: u64,
+    pub(crate) pair_idx: usize,
+    pub(crate) context_len: usize,
+    pub(crate) cf_horizon: usize,
+    pub(crate) resolution: [u32; 2],
+    pub(crate) seed: u64,
+    pub(crate) policy: &'a PolicyKind,
+    pub(crate) continuous: Option<bool>,
+}
+
+pub(crate) fn build_cf_prefix(spec: &CfPrefixSpec<'_>) -> std::result::Result<CfPrefix, DataError> {
+    let min_warmup = spec.context_len - 1;
+    let extra_warmup = (spec.pair_idx % 4) * 2;
     let env_cfg = EnvConfig {
-        resolution: cfg.resolution,
+        resolution: spec.resolution,
         fps: 15.0,
-        max_steps: min_warmup + extra_warmup + cfg.counterfactual_horizon + 32,
-        continuous: cfg.continuous,
+        max_steps: (min_warmup + extra_warmup + spec.cf_horizon + 32) as u32,
+        continuous: spec.continuous,
     };
-    let mut env = create_env(env_name, env_cfg.clone()).map_err(|e| WorldBenchError::Env(e.to_string()))?;
+    let mut env = create_env(spec.env_name, env_cfg.clone())?;
     let action_space = env.action_space();
-    let episode_seed = mix_seed(&[cfg.seed, env_tag, 0xCF01_0001, pair_idx as u64]);
-    let mut policy_rng = Rng::derive(&[cfg.seed, env_tag, 0xCF02_0001, pair_idx as u64]);
-    let mut policy = ScriptedPolicy::new(cfg.policy.clone());
+    let episode_seed = mix_seed(&[spec.seed, spec.env_tag, 0xCF01_0001, spec.pair_idx as u64]);
+    let mut policy_rng = Rng::derive(&[spec.seed, spec.env_tag, 0xCF02_0001, spec.pair_idx as u64]);
+    let mut policy = ScriptedPolicy::new(spec.policy.clone());
     policy.reset();
 
     let init = env.reset(episode_seed);
-    let mut all_frames = Vec::with_capacity((min_warmup + extra_warmup + 1) as usize);
-    let mut prefix_actions = Vec::with_capacity((min_warmup + extra_warmup) as usize);
+    let mut all_frames = Vec::with_capacity(min_warmup + extra_warmup + 1);
+    let mut prefix_actions = Vec::with_capacity(min_warmup + extra_warmup);
     all_frames.push(init.frame);
     let mut cur_info = init.info;
     let mut cur_done = init.done;
@@ -127,7 +145,7 @@ fn generate_counterfactual_case(
         if step >= min_warmup && cur_done.is_done() {
             break;
         }
-        let action = policy.act(env_name, &action_space, &cur_info, &mut policy_rng);
+        let action = policy.act(spec.env_name, &action_space, &cur_info, &mut policy_rng);
         let out = env.step(&action);
         prefix_actions.push(action);
         all_frames.push(out.frame);
@@ -135,32 +153,46 @@ fn generate_counterfactual_case(
         cur_done = out.done;
     }
 
-    let ctx_len = cfg.context_len as usize;
-    let frame_start = all_frames.len().saturating_sub(ctx_len);
-    let context_frames = all_frames[frame_start..].to_vec();
-    let act_start = prefix_actions.len().saturating_sub(ctx_len - 1);
-    let context_actions = prefix_actions[act_start..].to_vec();
+    let frame_start = all_frames.len().saturating_sub(spec.context_len);
+    let act_start = prefix_actions.len().saturating_sub(spec.context_len - 1);
+    let (action_1, action_2) = contrasting_action_pair(spec.env_name, &action_space, spec.pair_idx);
+    let ctx = WorldRolloutContext {
+        env_name: spec.env_name.to_string(),
+        env_config: env_cfg,
+        action_space,
+        episode_seed,
+        context_frames: all_frames[frame_start..].to_vec(),
+        context_actions: prefix_actions[act_start..].to_vec(),
+        prefix_actions,
+    };
+    Ok(CfPrefix { ctx, env, action_1, action_2 })
+}
 
-    let (action_1, action_2) = contrasting_action_pair(env_name, &action_space, pair_idx);
-    let mut gt_env_1 = env.clone_box();
-    let mut gt_env_2 = env.clone_box();
+fn generate_counterfactual_case(
+    env_name: &str,
+    env_tag: u64,
+    pair_idx: u32,
+    cfg: &WorldBenchConfig,
+) -> Result<CounterfactualCase> {
     let cf_horizon = cfg.counterfactual_horizon as usize;
-    let mut gt_1 = Vec::with_capacity(cf_horizon);
-    let mut gt_2 = Vec::with_capacity(cf_horizon);
+    let CfPrefix { ctx, env, action_1, action_2 } = build_cf_prefix(&CfPrefixSpec {
+        env_name,
+        env_tag,
+        pair_idx: pair_idx as usize,
+        context_len: cfg.context_len as usize,
+        cf_horizon,
+        resolution: cfg.resolution,
+        seed: cfg.seed,
+        policy: &cfg.policy,
+        continuous: cfg.continuous,
+    })
+    .map_err(env_err)?;
+    let (mut gt_env_1, mut gt_env_2) = (env.clone_box(), env);
+    let (mut gt_1, mut gt_2) = (Vec::with_capacity(cf_horizon), Vec::with_capacity(cf_horizon));
     for _ in 0..cf_horizon {
         gt_1.push(gt_env_1.step(&action_1).frame);
         gt_2.push(gt_env_2.step(&action_2).frame);
     }
-
-    let ctx = WorldRolloutContext {
-        env_name: env_name.to_string(),
-        env_config: env_cfg,
-        action_space,
-        episode_seed,
-        prefix_actions,
-        context_frames,
-        context_actions,
-    };
     Ok(CounterfactualCase { ctx, action_1, action_2, gt_1, gt_2 })
 }
 
@@ -179,49 +211,44 @@ fn rollout_entry_frames<E: WorldEntry + ?Sized>(
     Ok(out)
 }
 
-fn score_counterfactual_pair(
-    pred_1: &[Image],
-    pred_2: &[Image],
+pub(crate) fn score_pixel_cf_frames(
+    pred_1: &[&Image],
+    pred_2: &[&Image],
     gt_1: &[Image],
     gt_2: &[Image],
-) -> Result<PairEval> {
+) -> std::result::Result<PairEval, DataError> {
     let n = gt_1.len().max(1) as f64;
     let per_step: Vec<[f64; 6]> = (0..gt_1.len())
         .into_par_iter()
         .map(|t| {
             Ok([
-                l1(&pred_1[t], &gt_1[t]).map_err(env_err)?,
-                l1(&pred_2[t], &gt_2[t]).map_err(env_err)?,
-                l1(&pred_1[t], &gt_2[t]).map_err(env_err)?,
-                l1(&pred_2[t], &gt_1[t]).map_err(env_err)?,
-                l1(&pred_1[t], &pred_2[t]).map_err(env_err)?,
-                l1(&gt_1[t], &gt_2[t]).map_err(env_err)?,
+                l1(pred_1[t], &gt_1[t])?,
+                l1(pred_2[t], &gt_2[t])?,
+                l1(pred_1[t], &gt_2[t])?,
+                l1(pred_2[t], &gt_1[t])?,
+                l1(pred_1[t], pred_2[t])?,
+                l1(&gt_1[t], &gt_2[t])?,
             ])
         })
-        .collect::<Result<Vec<_>>>()?;
-    let (mut l1_11, mut l1_22, mut l1_12, mut l1_21) = (0.0, 0.0, 0.0, 0.0);
-    let (mut acs_div, mut gt_div) = (0.0, 0.0);
+        .collect::<std::result::Result<Vec<_>, DataError>>()?;
+    let mut sums = [0.0f64; 6];
     for s in per_step {
-        l1_11 += s[0];
-        l1_22 += s[1];
-        l1_12 += s[2];
-        l1_21 += s[3];
-        acs_div += s[4];
-        gt_div += s[5];
+        for (acc, v) in sums.iter_mut().zip(s) {
+            *acc += v;
+        }
     }
-    let gt_div_mean = gt_div / n;
+    let gt_div_mean = sums[5] / n;
     let eligible = gt_div_mean > 0.0;
     Ok(PairEval {
         eligible,
-        matched: eligible && (l1_11 + l1_22) < (l1_12 + l1_21),
-        acs_div: acs_div / n,
+        matched: eligible && (sums[0] + sums[1]) < (sums[2] + sums[3]),
+        acs_div: sums[4] / n,
         gt_div: gt_div_mean,
     })
 }
 
 /// Selects deterministic contrasting action pairs `(a_1, a_2)` guaranteed to produce diverging trajectories.
-fn contrasting_action_pair(env_name: &str, space: &ActionSpace, pair_idx: u32) -> (Action, Action) {
-    let idx = pair_idx as usize;
+fn contrasting_action_pair(env_name: &str, space: &ActionSpace, idx: usize) -> (Action, Action) {
     match (env_name, space) {
         ("arena", ActionSpace::Discrete { .. }) => {
             const PAIRS: [(u32, u32); 4] = [(1, 2), (3, 4), (5, 8), (6, 7)];

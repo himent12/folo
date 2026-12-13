@@ -121,12 +121,17 @@ pub trait WorldEntry {
     }
 }
 
+/// Creates an environment matching `ctx`, resets with `ctx.episode_seed`, and replays `ctx.prefix_actions`.
+pub(crate) fn replay_env(ctx: &WorldRolloutContext) -> std::result::Result<Box<dyn Environment>, String> {
+    let mut env = create_env(&ctx.env_name, ctx.env_config.clone()).map_err(|e| e.to_string())?;
+    env.reset(ctx.episode_seed);
+    for action in &ctx.prefix_actions {
+        env.step(action);
+    }
+    Ok(env)
+}
+
 /// Built-in reference entry backed by the exact ground-truth simulator.
-///
-/// Replays `(episode_seed, prefix_actions)` on [`WorldEntry::reset`] and steps the simulator directly on
-/// [`WorldEntry::step`], serving as the upper-bound sanity oracle (PSNR = `MAX_PSNR_DB`, SSIM = `1.0`,
-/// L1 = `0.0`, ACS accuracy = `Some(1.0)` on eligible pairs, entity error = `Some(0.0)`, reward MAE =
-/// `Some(0.0)`, and `done_f1 = Some(1.0)` whenever natural terminations occur).
 pub struct OracleEnvEntry {
     name: String,
     env: Option<Box<dyn Environment>>,
@@ -141,7 +146,7 @@ impl Default for OracleEnvEntry {
 impl OracleEnvEntry {
     /// Creates an oracle entry named `"oracle"`.
     pub fn new() -> Self {
-        Self { name: "oracle".into(), env: None }
+        Self::named("oracle")
     }
 
     /// Creates an oracle entry with a custom display name.
@@ -156,13 +161,7 @@ impl WorldEntry for OracleEnvEntry {
     }
 
     fn reset(&mut self, ctx: &WorldRolloutContext) -> Result<()> {
-        let mut env = create_env(&ctx.env_name, ctx.env_config.clone())
-            .map_err(|e| WorldBenchError::Env(e.to_string()))?;
-        env.reset(ctx.episode_seed);
-        for action in &ctx.prefix_actions {
-            env.step(action);
-        }
-        self.env = Some(env);
+        self.env = Some(replay_env(ctx).map_err(WorldBenchError::Env)?);
         Ok(())
     }
 
@@ -183,10 +182,6 @@ impl WorldEntry for OracleEnvEntry {
 }
 
 /// Naive copy-last-frame baseline entry.
-///
-/// Always repeats the final context frame verbatim, emits `reward = Some(0.0)`, and emits
-/// `done = Some(DoneFlag::Running)`. Guarantees `copy_last_delta_psnr == 0.0`, `acs_divergence == 0.0`,
-/// and `acs_accuracy == Some(0.0)` on eligible pairs.
 #[derive(Clone, Debug)]
 pub struct CopyLastEntry {
     name: String,
@@ -202,7 +197,7 @@ impl Default for CopyLastEntry {
 impl CopyLastEntry {
     /// Creates a copy-last baseline entry named `"copy-last"`.
     pub fn new() -> Self {
-        Self { name: "copy-last".into(), last_frame: None }
+        Self::named("copy-last")
     }
 
     /// Creates a copy-last baseline entry with a custom display name.
@@ -217,10 +212,9 @@ impl WorldEntry for CopyLastEntry {
     }
 
     fn reset(&mut self, ctx: &WorldRolloutContext) -> Result<()> {
-        let frame = ctx.context_frames.last().cloned().ok_or_else(|| {
+        self.last_frame = Some(ctx.context_frames.last().cloned().ok_or_else(|| {
             WorldBenchError::Entry("CopyLastEntry::reset received empty context_frames".into())
-        })?;
-        self.last_frame = Some(frame);
+        })?);
         Ok(())
     }
 
@@ -239,9 +233,6 @@ impl WorldEntry for CopyLastEntry {
 
 /// Diagnostic baseline that simulates real physics but ignores incoming actions (always applies the action
 /// space's default no-op action).
-///
-/// Useful for verifying that Axis 2 (`acs_accuracy == Some(0.0)` on eligible pairs, `acs_divergence == 0.0`)
-/// catches action-blind video generators even when their single-frame visual quality is sharp.
 pub struct ConstantActionEntry {
     name: String,
     env: Option<Box<dyn Environment>>,
@@ -267,14 +258,8 @@ impl WorldEntry for ConstantActionEntry {
     }
 
     fn reset(&mut self, ctx: &WorldRolloutContext) -> Result<()> {
-        let mut env = create_env(&ctx.env_name, ctx.env_config.clone())
-            .map_err(|e| WorldBenchError::Env(e.to_string()))?;
-        env.reset(ctx.episode_seed);
-        for action in &ctx.prefix_actions {
-            env.step(action);
-        }
+        self.env = Some(replay_env(ctx).map_err(WorldBenchError::Env)?);
         self.fixed_action = Some(ctx.action_space.default_action());
-        self.env = Some(env);
         Ok(())
     }
 
@@ -304,8 +289,6 @@ impl WorldEntry for ConstantActionEntry {
 
 /// Configurable perturbed oracle entry that adds deterministic integer RGB noise `[-pixel_noise, +pixel_noise]`
 /// to each oracle frame (and optionally suppresses reward/done outputs).
-///
-/// Zero `libm` calls: uses [`folo_data::Rng`] derived from `(seed, episode_seed, prefix_len)`.
 pub struct NoisyOracleEntry {
     name: String,
     seed: u64,
@@ -344,13 +327,7 @@ impl WorldEntry for NoisyOracleEntry {
     }
 
     fn reset(&mut self, ctx: &WorldRolloutContext) -> Result<()> {
-        let mut env = create_env(&ctx.env_name, ctx.env_config.clone())
-            .map_err(|e| WorldBenchError::Env(e.to_string()))?;
-        env.reset(ctx.episode_seed);
-        for action in &ctx.prefix_actions {
-            env.step(action);
-        }
-        self.env = Some(env);
+        self.env = Some(replay_env(ctx).map_err(WorldBenchError::Env)?);
         self.rng = Rng::derive(&[self.seed, ctx.episode_seed, ctx.prefix_actions.len() as u64]);
         Ok(())
     }

@@ -1,14 +1,16 @@
 //! Counterfactual Pixel ACS and Object-Level ACS (class-0 actor centroid sensitivity) for Axis 4.
 
-use folo_data::world::{Action, ActionSpace, EnvConfig, FrameBox, Policy, ScriptedPolicy, create_env, l1};
-use folo_data::{Image, Rng, mix_seed};
+use folo_data::Image;
+use folo_data::world::{Action, FrameBox};
 use folo_vision::Detection;
 use rayon::prelude::*;
 
-use super::{clean_f64, env_err, sanitize_detection, validate_step_out};
+use super::{env_err, sanitize_detection, validate_step_out};
 use crate::omni::config::OmniBenchConfig;
 use crate::omni::{OmniBenchError, OmniEntry, OmniStepOut, Result};
 use crate::world::WorldRolloutContext;
+use crate::world::eval::{CfPrefix, CfPrefixSpec, build_cf_prefix, score_pixel_cf_frames};
+use crate::world::report::clean_f64;
 
 pub(super) struct CounterfactualSummary {
     pub(super) acs_accuracy: Option<f64>,
@@ -48,13 +50,9 @@ pub(super) fn evaluate_counterfactuals<E: OmniEntry + ?Sized>(
         .map(|pair_idx| generate_counterfactual_case(env_name, env_tag, pair_idx, cf_horizon, cfg))
         .collect::<Result<Vec<_>>>()?;
 
-    let mut pixel_eligible = 0u64;
-    let mut pixel_matched = 0u64;
+    let (mut pixel_eligible, mut pixel_matched, mut pixel_pairs_scored) = (0u64, 0u64, 0u64);
     let mut acs_div_sum = 0.0f64;
-    let mut pixel_pairs_scored = 0u64;
-
-    let mut obj_eligible = 0u64;
-    let mut obj_matched = 0u64;
+    let (mut obj_eligible, mut obj_matched) = (0u64, 0u64);
 
     for case in &cases {
         entry.reset(&case.ctx)?;
@@ -69,32 +67,28 @@ pub(super) fn evaluate_counterfactuals<E: OmniEntry + ?Sized>(
             (p1, p2)
         };
 
-        let has_frames_1 = pred_1.iter().all(|p| p.frame.is_some());
-        let has_frames_2 = pred_2.iter().all(|p| p.frame.is_some());
-        let no_frames_1 = pred_1.iter().all(|p| p.frame.is_none());
-        let no_frames_2 = pred_2.iter().all(|p| p.frame.is_none());
-        if !(has_frames_1 && has_frames_2) && !(no_frames_1 && no_frames_2) {
+        let all_some = pred_1.iter().chain(&pred_2).all(|p| p.frame.is_some());
+        let all_none = pred_1.iter().chain(&pred_2).all(|p| p.frame.is_none());
+        if !all_some && !all_none {
             return Err(OmniBenchError::Entry(
                 "inconsistent frame output during counterfactual rollout".into(),
             ));
         }
-        if has_frames_1 != expected_frames {
+        if all_some != expected_frames {
             return Err(OmniBenchError::Entry(
                 "inconsistent frame output: counterfactual step_rollout frame presence must match rollout"
                     .into(),
             ));
         }
-        if has_frames_1 {
+        if all_some {
             pixel_pairs_scored += 1;
-            let (elig, matched, div) =
-                score_pixel_cf_pair(&pred_1, &pred_2, &case.gt_1_frames, &case.gt_2_frames)?;
-            if elig {
-                pixel_eligible += 1;
-                if matched {
-                    pixel_matched += 1;
-                }
-            }
-            acs_div_sum += div;
+            let p1_refs: Vec<&Image> = pred_1.iter().map(|p| p.frame.as_ref().unwrap()).collect();
+            let p2_refs: Vec<&Image> = pred_2.iter().map(|p| p.frame.as_ref().unwrap()).collect();
+            let ev = score_pixel_cf_frames(&p1_refs, &p2_refs, &case.gt_1_frames, &case.gt_2_frames)
+                .map_err(env_err)?;
+            pixel_eligible += u64::from(ev.eligible);
+            pixel_matched += u64::from(ev.matched);
+            acs_div_sum += ev.acs_div;
         }
 
         let (o_elig, o_matched) = score_object_cf_pair(
@@ -105,20 +99,19 @@ pub(super) fn evaluate_counterfactuals<E: OmniEntry + ?Sized>(
             cfg.resolution,
             num_classes,
         );
-        if o_elig {
-            obj_eligible += 1;
-            if o_matched {
-                obj_matched += 1;
-            }
-        }
+        obj_eligible += u64::from(o_elig);
+        obj_matched += u64::from(o_matched);
     }
 
-    let acs_accuracy = (pixel_eligible > 0).then(|| clean_f64(pixel_matched as f64 / pixel_eligible as f64));
-    let acs_divergence =
-        if pixel_pairs_scored > 0 { clean_f64(acs_div_sum / pixel_pairs_scored as f64) } else { 0.0 };
-    let object_acs_accuracy = (obj_eligible > 0).then(|| clean_f64(obj_matched as f64 / obj_eligible as f64));
-
-    Ok(CounterfactualSummary { acs_accuracy, acs_divergence, object_acs_accuracy })
+    Ok(CounterfactualSummary {
+        acs_accuracy: (pixel_eligible > 0).then(|| clean_f64(pixel_matched as f64 / pixel_eligible as f64)),
+        acs_divergence: if pixel_pairs_scored > 0 {
+            clean_f64(acs_div_sum / pixel_pairs_scored as f64)
+        } else {
+            0.0
+        },
+        object_acs_accuracy: (obj_eligible > 0).then(|| clean_f64(obj_matched as f64 / obj_eligible as f64)),
+    })
 }
 
 fn generate_counterfactual_case(
@@ -128,68 +121,28 @@ fn generate_counterfactual_case(
     cf_horizon: usize,
     cfg: &OmniBenchConfig,
 ) -> Result<CounterfactualCase> {
-    let min_warmup = cfg.context_len - 1;
-    let extra_warmup = (pair_idx % 4) * 2;
-    let env_cfg = EnvConfig {
+    let CfPrefix { ctx, env, action_1, action_2 } = build_cf_prefix(&CfPrefixSpec {
+        env_name,
+        env_tag,
+        pair_idx,
+        context_len: cfg.context_len,
+        cf_horizon,
         resolution: cfg.resolution,
-        fps: 15.0,
-        max_steps: (min_warmup + extra_warmup + cf_horizon + 32) as u32,
+        seed: cfg.seed,
+        policy: &cfg.policy,
         continuous: cfg.continuous.then_some(true),
-    };
-    let mut env = create_env(env_name, env_cfg.clone()).map_err(env_err)?;
-    let action_space = env.action_space();
-    let episode_seed = mix_seed(&[cfg.seed, env_tag, 0xCF01_0001, pair_idx as u64]);
-    let mut policy_rng = Rng::derive(&[cfg.seed, env_tag, 0xCF02_0001, pair_idx as u64]);
-    let mut policy = ScriptedPolicy::new(cfg.policy.clone());
-    policy.reset();
+    })
+    .map_err(env_err)?;
 
-    let init = env.reset(episode_seed);
-    let mut all_frames = Vec::with_capacity(min_warmup + extra_warmup + 1);
-    let mut prefix_actions = Vec::with_capacity(min_warmup + extra_warmup);
-    all_frames.push(init.frame);
-    let mut cur_info = init.info;
-    let mut cur_done = init.done;
-
-    for step in 0..(min_warmup + extra_warmup) {
-        if step >= min_warmup && cur_done.is_done() {
-            break;
-        }
-        let action = policy.act(env_name, &action_space, &cur_info, &mut policy_rng);
-        let out = env.step(&action);
-        prefix_actions.push(action);
-        all_frames.push(out.frame);
-        cur_info = out.info;
-        cur_done = out.done;
-    }
-
-    let frame_start = all_frames.len().saturating_sub(cfg.context_len);
-    let context_frames = all_frames[frame_start..].to_vec();
-    let act_start = prefix_actions.len().saturating_sub(cfg.context_len - 1);
-    let context_actions = prefix_actions[act_start..].to_vec();
-
-    let (action_1, action_2) = contrasting_action_pair(env_name, &action_space, pair_idx);
-    let mut gt_env_1 = env.clone_box();
-    let mut gt_env_2 = env.clone_box();
-    let mut gt_1_frames = Vec::with_capacity(cf_horizon);
-    let mut gt_2_frames = Vec::with_capacity(cf_horizon);
-    let mut gt_1_boxes = Vec::with_capacity(cf_horizon);
-    let mut gt_2_boxes = Vec::with_capacity(cf_horizon);
+    let (mut gt_env_1, mut gt_env_2) = (env.clone_box(), env);
+    let (mut gt_1_frames, mut gt_2_frames) = (Vec::with_capacity(cf_horizon), Vec::with_capacity(cf_horizon));
+    let (mut gt_1_boxes, mut gt_2_boxes) = (Vec::with_capacity(cf_horizon), Vec::with_capacity(cf_horizon));
     for _ in 0..cf_horizon {
         gt_1_frames.push(gt_env_1.step(&action_1).frame);
         gt_1_boxes.push(gt_env_1.render_boxes());
         gt_2_frames.push(gt_env_2.step(&action_2).frame);
         gt_2_boxes.push(gt_env_2.render_boxes());
     }
-
-    let ctx = WorldRolloutContext {
-        env_name: env_name.to_string(),
-        env_config: env_cfg,
-        action_space,
-        episode_seed,
-        prefix_actions,
-        context_frames,
-        context_actions,
-    };
     Ok(CounterfactualCase { ctx, action_1, action_2, gt_1_frames, gt_2_frames, gt_1_boxes, gt_2_boxes })
 }
 
@@ -208,44 +161,6 @@ fn rollout_cf_branch<E: OmniEntry + ?Sized>(
     Ok(out)
 }
 
-fn score_pixel_cf_pair(
-    pred_1: &[OmniStepOut],
-    pred_2: &[OmniStepOut],
-    gt_1: &[Image],
-    gt_2: &[Image],
-) -> Result<(bool, bool, f64)> {
-    let n = gt_1.len().max(1) as f64;
-    let per_step: Vec<[f64; 6]> = (0..gt_1.len())
-        .into_par_iter()
-        .map(|t| {
-            let p1 = pred_1[t].frame.as_ref().expect("frame presence validated");
-            let p2 = pred_2[t].frame.as_ref().expect("frame presence validated");
-            Ok([
-                l1(p1, &gt_1[t]).map_err(env_err)?,
-                l1(p2, &gt_2[t]).map_err(env_err)?,
-                l1(p1, &gt_2[t]).map_err(env_err)?,
-                l1(p2, &gt_1[t]).map_err(env_err)?,
-                l1(p1, p2).map_err(env_err)?,
-                l1(&gt_1[t], &gt_2[t]).map_err(env_err)?,
-            ])
-        })
-        .collect::<Result<Vec<_>>>()?;
-
-    let (mut l1_11, mut l1_22, mut l1_12, mut l1_21, mut acs_div, mut gt_div) =
-        (0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
-    for s in per_step {
-        l1_11 += s[0];
-        l1_22 += s[1];
-        l1_12 += s[2];
-        l1_21 += s[3];
-        acs_div += s[4];
-        gt_div += s[5];
-    }
-    let eligible = (gt_div / n) > 0.0;
-    let matched = eligible && (l1_11 + l1_22) < (l1_12 + l1_21);
-    Ok((eligible, matched, acs_div / n))
-}
-
 fn score_object_cf_pair(
     pred_1: &[OmniStepOut],
     pred_2: &[OmniStepOut],
@@ -255,25 +170,19 @@ fn score_object_cf_pair(
     num_classes: usize,
 ) -> (bool, bool) {
     const GT_DIV_EPS: f64 = 1e-6;
-    let mut diverging_steps = 0u64;
-    let mut missing_pred = false;
-    let mut sum_d11 = 0.0f64;
-    let mut sum_d22 = 0.0f64;
-    let mut sum_d12 = 0.0f64;
-    let mut sum_d21 = 0.0f64;
+    let (mut diverging_steps, mut missing_pred) = (0u64, false);
+    let (mut sum_d11, mut sum_d22, mut sum_d12, mut sum_d21) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
 
     for t in 0..gt_1_boxes.len() {
-        let Some((g1x, g1y)) = gt_actor_centroid(&gt_1_boxes[t]) else {
-            continue;
-        };
-        let Some((g2x, g2y)) = gt_actor_centroid(&gt_2_boxes[t]) else {
+        let (Some((g1x, g1y)), Some((g2x, g2y))) =
+            (gt_actor_centroid(&gt_1_boxes[t]), gt_actor_centroid(&gt_2_boxes[t]))
+        else {
             continue;
         };
         if dist2d(g1x, g1y, g2x, g2y) <= GT_DIV_EPS {
             continue;
         }
         diverging_steps += 1;
-
         let p1 = best_pred_actor_centroid(&pred_1[t].anticipated_detections, num_classes, resolution);
         let p2 = best_pred_actor_centroid(&pred_2[t].anticipated_detections, num_classes, resolution);
         match (p1, p2) {
@@ -283,24 +192,17 @@ fn score_object_cf_pair(
                 sum_d12 += dist2d(p1x, p1y, g2x, g2y);
                 sum_d21 += dist2d(p2x, p2y, g1x, g1y);
             }
-            _ => {
-                // Missing predicted actor on any diverging counterfactual step fails the pair so an entry
-                // cannot suppress detections on hard steps to let one easy step win Object ACS.
-                missing_pred = true;
-            }
+            _ => missing_pred = true,
         }
     }
 
     let eligible = diverging_steps > 0;
-    let matched = eligible && !missing_pred && (sum_d11 + sum_d22) < (sum_d12 + sum_d21);
-    (eligible, matched)
+    (eligible, eligible && !missing_pred && (sum_d11 + sum_d22) < (sum_d12 + sum_d21))
 }
 
 #[inline]
 fn dist2d(ax: f64, ay: f64, bx: f64, by: f64) -> f64 {
-    let dx = ax - bx;
-    let dy = ay - by;
-    (dx * dx + dy * dy).sqrt()
+    ((ax - bx).powi(2) + (ay - by).powi(2)).sqrt()
 }
 
 fn gt_actor_centroid(boxes: &[FrameBox]) -> Option<(f64, f64)> {
@@ -308,10 +210,7 @@ fn gt_actor_centroid(boxes: &[FrameBox]) -> Option<(f64, f64)> {
         .iter()
         .find(|b| {
             b.class_id == 0
-                && b.cx.is_finite()
-                && b.cy.is_finite()
-                && b.w.is_finite()
-                && b.h.is_finite()
+                && [b.cx, b.cy, b.w, b.h].into_iter().all(f32::is_finite)
                 && b.w > 0.0
                 && b.h > 0.0
         })
@@ -323,8 +222,7 @@ fn best_pred_actor_centroid(
     num_classes: usize,
     resolution: [u32; 2],
 ) -> Option<(f64, f64)> {
-    let wf = resolution[0] as f64;
-    let hf = resolution[1] as f64;
+    let (wf, hf) = (resolution[0] as f64, resolution[1] as f64);
     if wf <= 0.0 || hf <= 0.0 {
         return None;
     }
@@ -340,76 +238,8 @@ fn best_pred_actor_centroid(
                 .then_with(|| b.bbox.x2.total_cmp(&a.bbox.x2))
                 .then_with(|| b.bbox.y2.total_cmp(&a.bbox.y2))
         })?;
-    let cx = ((best.bbox.x1 as f64 + best.bbox.x2 as f64) * 0.5) / wf;
-    let cy = ((best.bbox.y1 as f64 + best.bbox.y2 as f64) * 0.5) / hf;
-    Some((cx, cy))
-}
-
-fn contrasting_action_pair(env_name: &str, space: &ActionSpace, pair_idx: usize) -> (Action, Action) {
-    match (env_name, space) {
-        ("arena", ActionSpace::Discrete { .. }) => {
-            const PAIRS: [(u32, u32); 4] = [(1, 2), (3, 4), (5, 8), (6, 7)];
-            let (a, b) = PAIRS[pair_idx % PAIRS.len()];
-            (Action::Discrete(a), Action::Discrete(b))
-        }
-        ("arena", ActionSpace::Continuous { .. }) => {
-            const D: f32 = std::f32::consts::FRAC_1_SQRT_2;
-            const PAIRS: [([f32; 2], [f32; 2]); 4] = [
-                ([1.0, 0.0], [-1.0, 0.0]),
-                ([0.0, 1.0], [0.0, -1.0]),
-                ([D, D], [-D, -D]),
-                ([D, -D], [-D, D]),
-            ];
-            let (a, b) = PAIRS[pair_idx % PAIRS.len()];
-            (Action::Continuous(a.to_vec()), Action::Continuous(b.to_vec()))
-        }
-        ("breakout", ActionSpace::Discrete { .. }) => {
-            if pair_idx.is_multiple_of(2) {
-                (Action::Discrete(1), Action::Discrete(2))
-            } else {
-                (Action::Discrete(2), Action::Discrete(1))
-            }
-        }
-        ("breakout", ActionSpace::Continuous { .. }) => {
-            if pair_idx.is_multiple_of(2) {
-                (Action::Continuous(vec![-1.0]), Action::Continuous(vec![1.0]))
-            } else {
-                (Action::Continuous(vec![1.0]), Action::Continuous(vec![-1.0]))
-            }
-        }
-        ("drive", ActionSpace::Continuous { .. }) => {
-            const PAIRS: [([f32; 2], [f32; 2]); 4] = [
-                ([-1.0, 0.9], [1.0, 0.9]),
-                ([0.0, 1.0], [0.0, -1.0]),
-                ([-0.85, 0.75], [0.85, -0.4]),
-                ([0.85, 0.75], [-0.85, -0.4]),
-            ];
-            let (a, b) = PAIRS[pair_idx % PAIRS.len()];
-            (Action::Continuous(a.to_vec()), Action::Continuous(b.to_vec()))
-        }
-        ("drive", ActionSpace::Discrete { .. }) => {
-            const PAIRS: [(u32, u32); 2] = [(3, 4), (1, 2)];
-            let (a, b) = PAIRS[pair_idx % PAIRS.len()];
-            (Action::Discrete(a), Action::Discrete(b))
-        }
-        (_, ActionSpace::Discrete { names }) => {
-            if names.len() >= 3 {
-                let a = 1 + (pair_idx % (names.len() - 1));
-                let b = 1 + ((pair_idx + 1) % (names.len() - 1));
-                (Action::Discrete(a as u32), Action::Discrete(b as u32))
-            } else if names.len() == 2 {
-                (Action::Discrete(0), Action::Discrete(1))
-            } else {
-                (Action::Discrete(0), Action::Discrete(0))
-            }
-        }
-        (_, ActionSpace::Continuous { dim, low, high, .. }) => {
-            let mut a = vec![0.0f32; *dim];
-            let mut b = vec![0.0f32; *dim];
-            let d = pair_idx % (*dim).max(1);
-            a[d] = low[d];
-            b[d] = high[d];
-            (Action::Continuous(a), Action::Continuous(b))
-        }
-    }
+    Some((
+        ((best.bbox.x1 as f64 + best.bbox.x2 as f64) * 0.5) / wf,
+        ((best.bbox.y1 as f64 + best.bbox.y2 as f64) * 0.5) / hf,
+    ))
 }

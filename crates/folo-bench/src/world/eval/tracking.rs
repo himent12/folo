@@ -16,15 +16,15 @@ const DRIVE_GATE_ACTIVE_RGB: [u8; 3] = [35, 225, 235];
 const DRIVE_HAZARD_RGB: [u8; 3] = [245, 215, 35];
 
 #[derive(Default)]
-pub(super) struct EntityStepCounts {
-    pub(super) tp: u64,
-    pub(super) fp: u64,
-    pub(super) fn_count: u64,
-    pub(super) centroid_err_sum: f64,
+pub(crate) struct EntityStepCounts {
+    pub(crate) tp: u64,
+    pub(crate) fp: u64,
+    pub(crate) fn_count: u64,
+    pub(crate) centroid_err_sum: f64,
 }
 
 impl EntityStepCounts {
-    pub(super) fn add_assign(&mut self, other: Self) {
+    pub(crate) fn add_assign(&mut self, other: Self) {
         self.tp += other.tp;
         self.fp += other.fp;
         self.fn_count += other.fn_count;
@@ -38,7 +38,19 @@ pub(super) fn score_step_entities(
     gt: &StepOut,
     color_tol: u8,
 ) -> EntityStepCounts {
+    score_step_entities_impl(env_name, pred_frame, gt, color_tol, false)
+}
+
+pub(crate) fn score_step_entities_impl(
+    env_name: &str,
+    pred_frame: &Image,
+    gt: &StepOut,
+    color_tol: u8,
+    normalize: bool,
+) -> EntityStepCounts {
     let mut probe_entities = canonical_probe_entities(env_name, &gt.info.entities);
+    let (wf, hf) =
+        if normalize { (gt.frame.width.max(1) as f64, gt.frame.height.max(1) as f64) } else { (1.0, 1.0) };
     let (gt_tracks, pred_tracks) = if env_name == "arena" {
         let top_y = arena_hud_height(gt.frame.width, gt.frame.height);
         for e in &mut probe_entities {
@@ -65,8 +77,8 @@ pub(super) fn score_step_entities(
                 if let (Some(gx), Some(gy), Some(px), Some(py)) =
                     (gt_t.pred_x, gt_t.pred_y, pr_t.pred_x, pr_t.pred_y)
                 {
-                    let dx = px as f64 - gx as f64;
-                    let dy = py as f64 - gy as f64;
+                    let dx = (px as f64 - gx as f64) / wf;
+                    let dy = (py as f64 - gy as f64) / hf;
                     counts.centroid_err_sum += (dx * dx + dy * dy).sqrt();
                 }
             }
@@ -78,7 +90,7 @@ pub(super) fn score_step_entities(
     counts
 }
 
-pub(super) fn finalize_entity_tracking(counts: EntityStepCounts) -> EntityTrackingMetrics {
+pub(crate) fn finalize_entity_tracking(counts: EntityStepCounts) -> EntityTrackingMetrics {
     let EntityStepCounts { tp, fp, fn_count, centroid_err_sum: err_sum } = counts;
     let precision = if tp + fp > 0 {
         tp as f64 / (tp + fp) as f64

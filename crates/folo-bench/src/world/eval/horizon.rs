@@ -2,16 +2,16 @@
 
 use folo_data::world::{
     Action, DoneFlag, EnvConfig, Policy, ScriptedPolicy, StepOut, create_env, l1, motion_delta_error,
-    motion_delta_l1, mse, psnr, ssim,
+    motion_delta_l1, mse, ssim,
 };
 use folo_data::{Image, Rng, mix_seed};
 use rayon::prelude::*;
 
 use super::tracking::{EntityStepCounts, score_step_entities};
-use super::{env_err, validate_prediction};
+use super::{env_err, finite_psnr, validate_prediction};
 use crate::world::config::WorldBenchConfig;
 use crate::world::report::{HorizonMetrics, HorizonStepMetrics, RewardDoneMetrics, clean_f64};
-use crate::world::{MAX_PSNR_DB, Result, WorldBenchError, WorldEntry, WorldRolloutContext};
+use crate::world::{Result, WorldBenchError, WorldEntry, WorldRolloutContext};
 
 struct GroundTruthEpisode {
     ctx: WorldRolloutContext,
@@ -22,16 +22,116 @@ struct GroundTruthEpisode {
     prefix_terminated: bool,
 }
 
-struct StepEval {
-    psnr: f64,
-    ssim: f64,
-    l1: f64,
-    mse: f64,
-    motion_delta_l1: f64,
-    motion_delta_error: f64,
-    copy_last_psnr: f64,
-    copy_last_delta_psnr: f64,
-    entities: EntityStepCounts,
+#[derive(Default)]
+pub(crate) struct RewardDoneAccum {
+    pub(crate) reward_samples: u64,
+    pub(crate) reward_abs_sum: f64,
+    pub(crate) reward_sq_sum: f64,
+    pub(crate) nonzero_reward_samples: u64,
+    pub(crate) nonzero_reward_sign_hits: u64,
+    pub(crate) seen_reward_some: bool,
+    pub(crate) seen_reward_none: bool,
+    pub(crate) done_samples: u64,
+    pub(crate) done_tp: u64,
+    pub(crate) done_fp: u64,
+    pub(crate) done_fn: u64,
+    pub(crate) seen_done_some: bool,
+    pub(crate) seen_done_none: bool,
+}
+
+impl RewardDoneAccum {
+    pub(crate) fn record_step(
+        &mut self,
+        pred_reward: Option<f32>,
+        pred_done: Option<DoneFlag>,
+        gt: &StepOut,
+        gt_already_terminated: &mut bool,
+    ) {
+        if let Some(pr) = pred_reward {
+            self.seen_reward_some = true;
+            let err = pr as f64 - gt.reward as f64;
+            self.reward_samples += 1;
+            self.reward_abs_sum += err.abs();
+            self.reward_sq_sum += err * err;
+            if gt.reward != 0.0 {
+                self.nonzero_reward_samples += 1;
+                if (pr > 0.0 && gt.reward > 0.0) || (pr < 0.0 && gt.reward < 0.0) {
+                    self.nonzero_reward_sign_hits += 1;
+                }
+            }
+        } else {
+            self.seen_reward_none = true;
+        }
+        let gt_term = matches!(gt.done, DoneFlag::Terminated);
+        if let Some(pd) = pred_done {
+            self.seen_done_some = true;
+            if !*gt_already_terminated {
+                self.done_samples += 1;
+                match (gt_term, matches!(pd, DoneFlag::Terminated)) {
+                    (true, true) => self.done_tp += 1,
+                    (false, true) => self.done_fp += 1,
+                    (true, false) => self.done_fn += 1,
+                    (false, false) => {}
+                }
+            }
+        } else {
+            self.seen_done_none = true;
+        }
+        if gt_term {
+            *gt_already_terminated = true;
+        }
+    }
+
+    pub(crate) fn check_consistent(&self) -> std::result::Result<(), String> {
+        if self.seen_reward_some && self.seen_reward_none {
+            return Err("inconsistent reward head: entry must emit Some(reward) or None consistently".into());
+        }
+        if self.seen_done_some && self.seen_done_none {
+            return Err("inconsistent done head: entry must emit Some(done) or None consistently".into());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn finalize(&self) -> Option<RewardDoneMetrics> {
+        if self.reward_samples == 0 && self.done_samples == 0 {
+            return None;
+        }
+        let (reward_mae, reward_rmse, nonzero_reward_sign_acc) = if self.reward_samples > 0 {
+            let n = self.reward_samples as f64;
+            (
+                Some(clean_f64(self.reward_abs_sum / n)),
+                Some(clean_f64((self.reward_sq_sum / n).sqrt())),
+                (self.nonzero_reward_samples > 0).then(|| {
+                    clean_f64(self.nonzero_reward_sign_hits as f64 / self.nonzero_reward_samples as f64)
+                }),
+            )
+        } else {
+            (None, None, None)
+        };
+        let (tp, fp, fn_c) = (self.done_tp, self.done_fp, self.done_fn);
+        let (done_precision, done_recall, done_f1) =
+            if self.done_samples == 0 || (tp == 0 && fp == 0 && fn_c == 0) {
+                (None, None, None)
+            } else if tp == 0 && fn_c == 0 {
+                (Some(0.0), None, Some(0.0))
+            } else {
+                let p = if tp + fp > 0 { tp as f64 / (tp + fp) as f64 } else { 0.0 };
+                let r = tp as f64 / (tp + fn_c) as f64;
+                let f1 = (2 * tp) as f64 / (2 * tp + fp + fn_c) as f64;
+                (Some(clean_f64(p)), Some(clean_f64(r)), Some(clean_f64(f1)))
+            };
+        Some(RewardDoneMetrics {
+            reward_samples: self.reward_samples,
+            nonzero_reward_samples: self.nonzero_reward_samples,
+            done_samples: self.done_samples,
+            reward_mae,
+            reward_rmse,
+            nonzero_reward_sign_acc,
+            done_precision,
+            done_recall,
+            done_f1,
+        })
+    }
 }
 
 pub(super) struct HorizonRolloutOutput {
@@ -48,39 +148,15 @@ pub(super) fn evaluate_horizon_episodes<E: WorldEntry + ?Sized>(
     cfg: &WorldBenchConfig,
     entry: &mut E,
 ) -> Result<HorizonRolloutOutput> {
-    // 1. Pre-generate ground-truth episodes in parallel (independent seeded streams, collected in index order).
     let gt_episodes: Vec<GroundTruthEpisode> = (0..cfg.episodes_per_env)
         .into_par_iter()
         .map(|ep_idx| generate_gt_episode(env_name, env_tag, ep_idx, cfg))
         .collect::<Result<Vec<_>>>()?;
 
-    // 2. Roll out the entry sequentially across episodes, scoring each episode's horizon steps in parallel.
     let horizon = cfg.horizon as usize;
-    let mut step_psnr = vec![0.0f64; horizon];
-    let mut step_ssim = vec![0.0f64; horizon];
-    let mut step_l1 = vec![0.0f64; horizon];
-    let mut step_mse = vec![0.0f64; horizon];
-    let mut step_m_l1 = vec![0.0f64; horizon];
-    let mut step_m_err = vec![0.0f64; horizon];
-    let mut step_cl_psnr = vec![0.0f64; horizon];
-    let mut step_cl_delta = vec![0.0f64; horizon];
-
+    let mut step_sums = vec![[0.0f64; 8]; horizon];
     let mut entity_counts = EntityStepCounts::default();
-
-    let mut reward_samples = 0u64;
-    let mut reward_abs_sum = 0.0f64;
-    let mut reward_sq_sum = 0.0f64;
-    let mut nonzero_reward_samples = 0u64;
-    let mut nonzero_reward_sign_hits = 0u64;
-    let mut seen_reward_some = false;
-    let mut seen_reward_none = false;
-
-    let mut done_samples = 0u64;
-    let mut done_tp = 0u64;
-    let mut done_fp = 0u64;
-    let mut done_fn = 0u64;
-    let mut seen_done_some = false;
-    let mut seen_done_none = false;
+    let mut rd = RewardDoneAccum::default();
 
     for ep in &gt_episodes {
         entry.reset(&ep.ctx)?;
@@ -91,66 +167,18 @@ pub(super) fn evaluate_horizon_episodes<E: WorldEntry + ?Sized>(
             preds.push(pred);
         }
 
-        // Accumulate Axis 4 (Reward & Done calibration) in exact episode/step order.
         let mut gt_already_terminated = ep.prefix_terminated;
         for (pred, gt) in preds.iter().zip(&ep.steps) {
-            if let Some(pr) = pred.reward {
-                seen_reward_some = true;
-                let err = pr as f64 - gt.reward as f64;
-                reward_samples += 1;
-                reward_abs_sum += err.abs();
-                reward_sq_sum += err * err;
-                if gt.reward != 0.0 {
-                    nonzero_reward_samples += 1;
-                    let same_sign = (pr > 0.0 && gt.reward > 0.0) || (pr < 0.0 && gt.reward < 0.0);
-                    if same_sign {
-                        nonzero_reward_sign_hits += 1;
-                    }
-                }
-            } else {
-                seen_reward_none = true;
-            }
-            let gt_term = matches!(gt.done, DoneFlag::Terminated);
-            if let Some(pd) = pred.done {
-                seen_done_some = true;
-                // Score natural termination up through the first `Terminated` transition and exclude frozen
-                // post-terminal repeats so late predictions cannot accumulate repeated true positives.
-                if !gt_already_terminated {
-                    done_samples += 1;
-                    match (gt_term, matches!(pd, DoneFlag::Terminated)) {
-                        (true, true) => done_tp += 1,
-                        (false, true) => done_fp += 1,
-                        (true, false) => done_fn += 1,
-                        (false, false) => {}
-                    }
-                }
-            } else {
-                seen_done_none = true;
-            }
-            if gt_term {
-                gt_already_terminated = true;
-            }
+            rd.record_step(pred.reward, pred.done, gt, &mut gt_already_terminated);
         }
-        if seen_reward_some && seen_reward_none {
-            return Err(WorldBenchError::Entry(
-                "inconsistent reward head: entry must emit Some(reward) on every step or None on every step"
-                    .into(),
-            ));
-        }
-        if seen_done_some && seen_done_none {
-            return Err(WorldBenchError::Entry(
-                "inconsistent done head: entry must emit Some(done) on every step or None on every step"
-                    .into(),
-            ));
-        }
+        rd.check_consistent().map_err(WorldBenchError::Entry)?;
 
-        // Score Axes 1 & 3 per rollout step in parallel, collected in exact step order `0..horizon`.
         let ctx_last = ep
             .ctx
             .context_frames
             .last()
             .ok_or_else(|| WorldBenchError::Config("context_frames cannot be empty".into()))?;
-        let step_evals: Vec<StepEval> = (0..horizon)
+        let step_evals: Vec<([f64; 8], EntityStepCounts)> = (0..horizon)
             .into_par_iter()
             .map(|h| {
                 let pred_prev = if h == 0 { ctx_last } else { &preds[h - 1].frame };
@@ -167,53 +195,40 @@ pub(super) fn evaluate_horizon_episodes<E: WorldEntry + ?Sized>(
             })
             .collect::<Result<Vec<_>>>()?;
 
-        for (h, ev) in step_evals.into_iter().enumerate() {
-            step_psnr[h] += ev.psnr;
-            step_ssim[h] += ev.ssim;
-            step_l1[h] += ev.l1;
-            step_mse[h] += ev.mse;
-            step_m_l1[h] += ev.motion_delta_l1;
-            step_m_err[h] += ev.motion_delta_error;
-            step_cl_psnr[h] += ev.copy_last_psnr;
-            step_cl_delta[h] += ev.copy_last_delta_psnr;
-            entity_counts.add_assign(ev.entities);
+        for (h, (vals, ent)) in step_evals.into_iter().enumerate() {
+            for (acc, v) in step_sums[h].iter_mut().zip(vals) {
+                *acc += v;
+            }
+            entity_counts.add_assign(ent);
         }
     }
 
     let ep_n = cfg.episodes_per_env as f64;
-    let steps: Vec<HorizonStepMetrics> = (0..horizon)
-        .map(|h| HorizonStepMetrics {
-            step: (h + 1) as u32,
-            psnr: clean_f64(step_psnr[h] / ep_n),
-            ssim: clean_f64(step_ssim[h] / ep_n),
-            l1: clean_f64(step_l1[h] / ep_n),
-            mse: clean_f64(step_mse[h] / ep_n),
-            motion_delta_l1: clean_f64(step_m_l1[h] / ep_n),
-            motion_delta_error: clean_f64(step_m_err[h] / ep_n),
-            copy_last_psnr: clean_f64(step_cl_psnr[h] / ep_n),
-            copy_last_delta_psnr: clean_f64(step_cl_delta[h] / ep_n),
+    let steps: Vec<HorizonStepMetrics> = step_sums
+        .into_iter()
+        .enumerate()
+        .map(|(h, s)| {
+            let m = s.map(|v| clean_f64(v / ep_n));
+            HorizonStepMetrics {
+                step: (h + 1) as u32,
+                psnr: m[0],
+                ssim: m[1],
+                l1: m[2],
+                mse: m[3],
+                motion_delta_l1: m[4],
+                motion_delta_error: m[5],
+                copy_last_psnr: m[6],
+                copy_last_delta_psnr: m[7],
+            }
         })
         .collect();
-    let horizon_metrics = HorizonMetrics::from_steps(steps);
-
-    let reward_done = finalize_reward_done(
-        reward_samples,
-        reward_abs_sum,
-        reward_sq_sum,
-        nonzero_reward_samples,
-        nonzero_reward_sign_hits,
-        done_samples,
-        done_tp,
-        done_fp,
-        done_fn,
-    );
 
     Ok(HorizonRolloutOutput {
-        horizon: horizon_metrics,
+        horizon: HorizonMetrics::from_steps(steps),
         entity_counts,
-        reward_done,
-        seen_reward_some,
-        seen_done_some,
+        reward_done: rd.finalize(),
+        seen_reward_some: rd.seen_reward_some,
+        seen_done_some: rd.seen_done_some,
     })
 }
 
@@ -227,12 +242,10 @@ fn generate_gt_episode(
     let env_cfg = EnvConfig {
         resolution: cfg.resolution,
         fps: 15.0,
-        // Extra headroom prevents artificial harness `DoneFlag::Truncated` signals inside the rollout window
-        // so Axis 4 scores only genuine physical `DoneFlag::Terminated` events.
         max_steps: warmup + cfg.horizon + 64,
         continuous: cfg.continuous,
     };
-    let mut env = create_env(env_name, env_cfg.clone()).map_err(|e| WorldBenchError::Env(e.to_string()))?;
+    let mut env = create_env(env_name, env_cfg.clone()).map_err(env_err)?;
     let action_space = env.action_space();
     let episode_seed = mix_seed(&[cfg.seed, env_tag, 0xE915_0DE0, ep_idx as u64]);
     let mut policy_rng = Rng::derive(&[cfg.seed, env_tag, 0x901C_0001, ep_idx as u64]);
@@ -289,86 +302,17 @@ fn score_horizon_step(
     gt_prev: &Image,
     gt: &StepOut,
     color_tol: u8,
-) -> Result<StepEval> {
+) -> Result<([f64; 8], EntityStepCounts)> {
     let step_mse = mse(pred_frame, &gt.frame).map_err(env_err)?;
     let step_l1 = l1(pred_frame, &gt.frame).map_err(env_err)?;
-    let step_psnr = finite_psnr(pred_frame, &gt.frame)?;
+    let step_psnr = finite_psnr(pred_frame, &gt.frame).map_err(env_err)?;
     let step_ssim = if step_mse == 0.0 { 1.0 } else { ssim(pred_frame, &gt.frame).map_err(env_err)? };
     let step_m_l1 = motion_delta_l1(pred_prev, pred_frame).map_err(env_err)?;
     let step_m_err = motion_delta_error(pred_prev, pred_frame, gt_prev, &gt.frame).map_err(env_err)?;
-    let cl_psnr = finite_psnr(ctx_last, &gt.frame)?;
-    let cl_delta = step_psnr - cl_psnr;
+    let cl_psnr = finite_psnr(ctx_last, &gt.frame).map_err(env_err)?;
     let entities = score_step_entities(env_name, pred_frame, gt, color_tol);
-
-    Ok(StepEval {
-        psnr: step_psnr,
-        ssim: step_ssim,
-        l1: step_l1,
-        mse: step_mse,
-        motion_delta_l1: step_m_l1,
-        motion_delta_error: step_m_err,
-        copy_last_psnr: cl_psnr,
-        copy_last_delta_psnr: cl_delta,
+    Ok((
+        [step_psnr, step_ssim, step_l1, step_mse, step_m_l1, step_m_err, cl_psnr, step_psnr - cl_psnr],
         entities,
-    })
-}
-
-fn finite_psnr(a: &Image, b: &Image) -> Result<f64> {
-    let raw = psnr(a, b).map_err(env_err)?;
-    Ok(if raw.is_finite() { clean_f64(raw.clamp(0.0, MAX_PSNR_DB)) } else { MAX_PSNR_DB })
-}
-
-#[allow(clippy::too_many_arguments)]
-fn finalize_reward_done(
-    reward_samples: u64,
-    reward_abs_sum: f64,
-    reward_sq_sum: f64,
-    nonzero_reward_samples: u64,
-    nonzero_reward_sign_hits: u64,
-    done_samples: u64,
-    done_tp: u64,
-    done_fp: u64,
-    done_fn: u64,
-) -> Option<RewardDoneMetrics> {
-    if reward_samples == 0 && done_samples == 0 {
-        return None;
-    }
-    let (reward_mae, reward_rmse, nonzero_reward_sign_acc) = if reward_samples > 0 {
-        let n = reward_samples as f64;
-        let mae = clean_f64(reward_abs_sum / n);
-        let rmse = clean_f64((reward_sq_sum / n).sqrt());
-        let sign = (nonzero_reward_samples > 0)
-            .then(|| clean_f64(nonzero_reward_sign_hits as f64 / nonzero_reward_samples as f64));
-        (Some(mae), Some(rmse), sign)
-    } else {
-        (None, None, None)
-    };
-
-    let (done_precision, done_recall, done_f1) = if done_samples > 0 {
-        if done_tp == 0 && done_fp == 0 && done_fn == 0 {
-            (None, None, None)
-        } else if done_tp == 0 && done_fn == 0 {
-            // No natural terminations occurred in ground truth, yet the entry hallucinated `Terminated`.
-            (Some(0.0), None, Some(0.0))
-        } else {
-            let p = if done_tp + done_fp > 0 { done_tp as f64 / (done_tp + done_fp) as f64 } else { 0.0 };
-            let r = done_tp as f64 / (done_tp + done_fn) as f64;
-            let f1 = (2 * done_tp) as f64 / (2 * done_tp + done_fp + done_fn) as f64;
-            (Some(clean_f64(p)), Some(clean_f64(r)), Some(clean_f64(f1)))
-        }
-    } else {
-        (None, None, None)
-    };
-
-    Some(RewardDoneMetrics {
-        reward_samples,
-        nonzero_reward_samples,
-        done_samples,
-        reward_mae,
-        reward_rmse,
-        nonzero_reward_sign_acc,
-        done_precision,
-        done_recall,
-        done_f1,
-    })
+    ))
 }

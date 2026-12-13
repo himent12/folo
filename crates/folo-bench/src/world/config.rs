@@ -104,15 +104,11 @@ impl WorldBenchConfig {
     }
 
     fn validate_common(&self) -> Result<()> {
-        validate_resolution(self.resolution)?;
-        if self.context_len == 0 {
-            return Err(WorldBenchError::Config("context_len must be at least 1".into()));
-        }
-        if self.horizon == 0 {
-            return Err(WorldBenchError::Config("horizon must be at least 1".into()));
-        }
-        if self.episodes_per_env == 0 {
-            return Err(WorldBenchError::Config("episodes_per_env must be at least 1".into()));
+        validate_resolution(self.resolution).map_err(WorldBenchError::Config)?;
+        if self.context_len == 0 || self.horizon == 0 || self.episodes_per_env == 0 {
+            return Err(WorldBenchError::Config(
+                "context_len, horizon, and episodes_per_env must each be at least 1".into(),
+            ));
         }
         if self.counterfactual_pairs > 0 && self.counterfactual_horizon == 0 {
             return Err(WorldBenchError::Config(
@@ -130,54 +126,61 @@ impl WorldBenchConfig {
         {
             return Err(WorldBenchError::Config("context_len + counterfactual_horizon overflows u32".into()));
         }
-        validate_frame_budget(self)?;
-        validate_policy(&self.policy)?;
-        Ok(())
+        validate_frame_budget_counts(
+            self.resolution,
+            self.context_len as u64,
+            self.horizon as u64,
+            self.episodes_per_env as u64,
+            self.counterfactual_pairs as u64,
+            self.counterfactual_horizon as u64,
+        )
+        .map_err(WorldBenchError::Config)?;
+        validate_policy(&self.policy).map_err(WorldBenchError::Config)
     }
 }
 
-fn validate_resolution(res: [u32; 2]) -> Result<()> {
+pub(crate) fn validate_resolution(res: [u32; 2]) -> std::result::Result<(), String> {
     let [w, h] = res;
     if !(MIN_WORLD_RESOLUTION..=MAX_WORLD_RESOLUTION).contains(&w)
         || !(MIN_WORLD_RESOLUTION..=MAX_WORLD_RESOLUTION).contains(&h)
     {
-        return Err(WorldBenchError::Config(format!(
+        return Err(format!(
             "resolution must be in {MIN_WORLD_RESOLUTION}..={MAX_WORLD_RESOLUTION} per side, got {res:?}"
-        )));
+        ));
     }
     if (w as usize).checked_mul(h as usize).and_then(|n| n.checked_mul(3)).is_none() {
-        return Err(WorldBenchError::Config(format!("resolution {res:?} overflows RGB buffer length")));
+        return Err(format!("resolution {res:?} overflows RGB buffer length"));
     }
     Ok(())
 }
 
-fn validate_frame_budget(cfg: &WorldBenchConfig) -> Result<()> {
-    let frame_bytes = (cfg.resolution[0] as u64) * (cfg.resolution[1] as u64) * 3;
-    // Phase 1 (episode rollouts): all GT episodes (`episodes_per_env * (context_len + horizon)`)
-    // plus one active episode's retained predictions (`horizon`).
-    let ep_frames = (cfg.context_len as u64)
-        .checked_add(cfg.horizon as u64)
-        .and_then(|per_ep| (cfg.episodes_per_env as u64).checked_mul(per_ep))
-        .and_then(|gt| gt.checked_add(cfg.horizon as u64));
-    // Phase 2 (counterfactuals, after GT episodes are dropped): all GT counterfactual cases
-    // (`pairs * (context_len + 6 + 2 * cf_horizon)`) plus the active pair's predictions (`2 * cf_horizon`).
-    let cf_frames = if cfg.counterfactual_pairs == 0 {
+pub(crate) fn validate_frame_budget_counts(
+    resolution: [u32; 2],
+    context_len: u64,
+    horizon: u64,
+    episodes: u64,
+    cf_pairs: u64,
+    cf_horizon: u64,
+) -> std::result::Result<(), String> {
+    let frame_bytes = (resolution[0] as u64) * (resolution[1] as u64) * 3;
+    let ep_frames = context_len
+        .checked_add(horizon)
+        .and_then(|per_ep| episodes.checked_mul(per_ep))
+        .and_then(|gt| gt.checked_add(horizon));
+    let cf_frames = if cf_pairs == 0 {
         Some(0u64)
     } else {
-        let two_cf_h = (cfg.counterfactual_horizon as u64).checked_mul(2);
-        let per_pair =
-            two_cf_h.and_then(|tw| (cfg.context_len as u64).checked_add(6).and_then(|c| c.checked_add(tw)));
+        let two_cf_h = cf_horizon.checked_mul(2);
+        let per_pair = two_cf_h.and_then(|tw| context_len.checked_add(6).and_then(|c| c.checked_add(tw)));
         per_pair
-            .and_then(|pp| (cfg.counterfactual_pairs as u64).checked_mul(pp))
+            .and_then(|pp| cf_pairs.checked_mul(pp))
             .and_then(|gt| two_cf_h.and_then(|tw| gt.checked_add(tw)))
     };
     let peak_bytes =
         ep_frames.zip(cf_frames).map(|(e, c)| e.max(c)).and_then(|frames| frames.checked_mul(frame_bytes));
     match peak_bytes {
         Some(bytes) if bytes <= MAX_BENCH_FRAME_BYTES => Ok(()),
-        _ => Err(WorldBenchError::Config(format!(
-            "configured per-environment peak frame working set exceeds {MAX_BENCH_FRAME_BYTES} byte cap"
-        ))),
+        _ => Err(format!("configured peak frame working set exceeds {MAX_BENCH_FRAME_BYTES} byte cap")),
     }
 }
 
@@ -192,23 +195,21 @@ pub(crate) fn policy_is_finite(policy: &PolicyKind) -> bool {
     }
 }
 
-fn validate_prob(name: &str, p: f32) -> Result<()> {
-    if !p.is_finite() || !(0.0..=1.0).contains(&p) {
-        return Err(WorldBenchError::Config(format!(
-            "policy probability {name} must be finite and in [0.0, 1.0], got {p}"
-        )));
-    }
-    Ok(())
-}
-
-fn validate_policy(policy: &PolicyKind) -> Result<()> {
+pub(crate) fn validate_policy(policy: &PolicyKind) -> std::result::Result<(), String> {
+    let check = |name: &str, p: f32| {
+        if !p.is_finite() || !(0.0..=1.0).contains(&p) {
+            Err(format!("policy probability {name} must be finite and in [0.0, 1.0], got {p}"))
+        } else {
+            Ok(())
+        }
+    };
     match policy {
-        PolicyKind::Random { sticky_prob } => validate_prob("sticky_prob", *sticky_prob),
+        PolicyKind::Random { sticky_prob } => check("sticky_prob", *sticky_prob),
         PolicyKind::Expert => Ok(()),
         PolicyKind::Mixed { expert_prob, sticky_prob, edge_probe_prob } => {
-            validate_prob("expert_prob", *expert_prob)?;
-            validate_prob("sticky_prob", *sticky_prob)?;
-            validate_prob("edge_probe_prob", *edge_probe_prob)
+            check("expert_prob", *expert_prob)?;
+            check("sticky_prob", *sticky_prob)?;
+            check("edge_probe_prob", *edge_probe_prob)
         }
     }
 }
