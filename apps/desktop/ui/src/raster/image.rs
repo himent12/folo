@@ -36,14 +36,14 @@ impl ImageCopy {
 
     pub fn new(image: &RenderImage, frame: usize, grayscale: bool, w: i32, h: i32, dst: [f32; 4]) -> Self {
         let (w, h) = (w.max(0) as usize, h.max(0) as usize);
-        let size = image.size(frame);
-        let (iw, ih) = (size.width.0.max(0) as usize, size.height.0.max(0) as usize);
-        let Some(bytes) = image
-            .as_bytes(frame)
-            .filter(|b| iw > 0 && ih > 0 && b.len() >= iw.saturating_mul(ih).saturating_mul(4))
-        else {
+        let Some(bytes) = image.as_bytes(frame) else {
             return Self { w, px: vec![0; w * h], opaque: false };
         };
+        let size = image.size(frame);
+        let (iw, ih) = (size.width.0.max(0) as usize, size.height.0.max(0) as usize);
+        if iw == 0 || ih == 0 || bytes.len() < iw.saturating_mul(ih).saturating_mul(4) {
+            return Self { w, px: vec![0; w * h], opaque: false };
+        }
         if !grayscale
             && w == iw
             && h == ih

@@ -115,7 +115,11 @@ pub(crate) fn fill_span(span: &mut [u32], src: &Src) {
 
 /// Fills rectangle `r` in `t` with `src`.
 pub(crate) fn fill_rect(t: &mut Target, src: &Src, r: IRect) {
-    if !src.is_noop() {
+    if src.inv == 0 {
+        for y in r.y0..r.y1 {
+            t.row(y, r.x0, r.x1).fill(src.packed);
+        }
+    } else if !src.is_noop() {
         for y in r.y0..r.y1 {
             fill_span(t.row(y, r.x0, r.x1), src);
         }
