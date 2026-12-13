@@ -225,6 +225,7 @@ struct CountingRlBackend {
     metrics_fetches: AtomicUsize,
     last_amp: std::sync::Mutex<Option<bool>>,
     metrics_override: std::sync::Mutex<Option<RlRunMetrics>>,
+    metrics_entered: std::sync::Mutex<Option<std::sync::mpsc::Sender<()>>>,
     metrics_gate: std::sync::Mutex<Option<std::sync::mpsc::Receiver<()>>>,
     next_events: std::sync::Mutex<Option<RlSubscription>>,
 }
@@ -239,6 +240,7 @@ impl CountingRlBackend {
             metrics_fetches: AtomicUsize::new(0),
             last_amp: std::sync::Mutex::new(None),
             metrics_override: std::sync::Mutex::new(None),
+            metrics_entered: std::sync::Mutex::new(None),
             metrics_gate: std::sync::Mutex::new(None),
             next_events: std::sync::Mutex::new(None),
         })
@@ -351,6 +353,9 @@ impl Backend for CountingRlBackend {
     }
     fn rl_run_metrics(&self, id: &str) -> ApiResult<RlRunMetrics> {
         self.metrics_fetches.fetch_add(1, Ordering::SeqCst);
+        if let Some(tx) = self.metrics_entered.lock().unwrap().take() {
+            let _ = tx.send(());
+        }
         let gate = self.metrics_gate.lock().unwrap().take();
         if let Some(rx) = gate {
             let _ = rx.recv();
@@ -520,6 +525,8 @@ fn rl_sse_disconnect_and_reconnect_reconcile_missed_iterations_without_losing_li
         iterations: vec![make_iter(1, 4.0), make_iter(2, 7.5), make_iter(3, 10.0)],
         env_scores: Vec::new(),
     });
+    let (entered_tx, entered_rx) = channel();
+    *api.metrics_entered.lock().unwrap() = Some(entered_tx);
     let (gate_tx, gate_rx) = channel();
     *api.metrics_gate.lock().unwrap() = Some(gate_rx);
 
@@ -527,6 +534,11 @@ fn rl_sse_disconnect_and_reconnect_reconcile_missed_iterations_without_losing_li
         app.frozen = false;
         app.rl_pump(20, cx);
     });
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while entered_rx.try_recv().is_err() {
+        assert!(std::time::Instant::now() < deadline, "timed out waiting for reconnect metrics fetch");
+        h.app.pump_progress(std::time::Duration::from_millis(5));
+    }
     h.settle_held(1);
     assert_eq!(api.metrics_fetches.load(Ordering::SeqCst), 1, "reconnect must fetch rl_run_metrics");
     assert_eq!(api.runs_fetches.load(Ordering::SeqCst), 1, "reconnect must refresh rl_runs");
