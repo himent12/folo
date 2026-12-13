@@ -50,7 +50,7 @@ pub struct ThresholdCalibration {
     pub macro_f1: f32,
 }
 
-fn check_conf(what: &str, v: f32) -> Result<()> {
+fn check_conf(what: impl std::fmt::Display, v: f32) -> Result<()> {
     if (0.0..=1.0).contains(&v) {
         Ok(())
     } else {
@@ -86,7 +86,7 @@ impl ThresholdCalibration {
                     c.class
                 )));
             }
-            check_conf(&format!("calibrated per-class best_conf for class {}", c.class), c.best_conf)?;
+            check_conf(format_args!("calibrated per-class best_conf for class {}", c.class), c.best_conf)?;
         }
         Ok(())
     }
@@ -95,7 +95,7 @@ impl ThresholdCalibration {
 /// Validate a per-class confidence threshold map: every threshold must be finite and in `0.0..=1.0`.
 pub fn validate_per_class_conf(map: &BTreeMap<u32, f32>) -> Result<()> {
     for (&class, &conf) in map {
-        check_conf(&format!("per_class_conf for class {class}"), conf)?;
+        check_conf(format_args!("per_class_conf for class {class}"), conf)?;
     }
     Ok(())
 }

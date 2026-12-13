@@ -47,9 +47,10 @@ fn main() {
                             synchronize(dev).expect("sync");
                             call.push(ms(t.elapsed()));
                         }
+                        let pipe = gpu_throughput(dev, 0, 30, forward);
                         res[m][0].push(median(&mut enc));
                         res[m][1].push(median(&mut call));
-                        res[m][2].push(gpu_throughput(dev, 0, 30, forward));
+                        res[m][2].push(pipe);
                     }
                     let mode =
                         |m: usize| format!("{:.3} {:.3} {:.3}", res[m][0][r], res[m][1][r], res[m][2][r]);

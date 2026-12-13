@@ -163,13 +163,26 @@ pub fn quantile_usize(v: &mut [usize], q: f64) -> usize {
 }
 
 pub fn range_summary(v: &[f64]) -> String {
+    if v.is_empty() {
+        return "NaN (inf-0.000)".into();
+    }
     let mut s = v.to_vec();
     s.sort_by(f64::total_cmp);
     format!("{:.3} ({:.3}-{:.3})", s[s.len() / 2], s[0], s[s.len() - 1])
 }
 
-pub fn time_ms<T>(warm: usize, iters: usize, f: impl FnMut() -> T) -> Stats {
-    time_ms_last(warm, iters, f).0
+pub fn time_ms<T>(warm: usize, iters: usize, mut f: impl FnMut() -> T) -> Stats {
+    for _ in 0..warm {
+        black_box(f());
+    }
+    let mut times = Vec::with_capacity(iters);
+    for _ in 0..iters {
+        let t0 = Instant::now();
+        let r = black_box(f());
+        times.push(ms(t0.elapsed()));
+        drop(r);
+    }
+    stats_f64(&mut times)
 }
 
 pub fn time_ms_last<T>(warm: usize, iters: usize, mut f: impl FnMut() -> T) -> (Stats, T) {
@@ -179,9 +192,11 @@ pub fn time_ms_last<T>(warm: usize, iters: usize, mut f: impl FnMut() -> T) -> (
     let mut times = Vec::with_capacity(iters);
     let mut last = None;
     for _ in 0..iters {
+        drop(last.take());
         let t0 = Instant::now();
-        last = Some(black_box(f()));
+        let r = black_box(f());
         times.push(ms(t0.elapsed()));
+        last = Some(r);
     }
     (stats_f64(&mut times), last.expect("iters >= 1"))
 }
@@ -285,14 +300,14 @@ pub fn gpu_warmup(dev: Device, n: usize, mut f: impl FnMut()) {
 }
 
 pub fn gpu_timed_call(dev: Device, ctx: &GpuContext, mut f: impl FnMut()) -> (f64, f64, f64) {
-    let t = Instant::now();
+    let t0 = Instant::now();
     f();
-    let e = ms(t.elapsed());
+    let t1 = Instant::now();
     ctx.flush();
-    let s = ms(t.elapsed());
+    let t2 = Instant::now();
     synchronize(dev).expect("sync");
-    let w = ms(t.elapsed());
-    (e, s - e, w - s)
+    let t3 = Instant::now();
+    (ms(t1 - t0), ms(t2 - t1), ms(t3 - t2))
 }
 
 pub fn gpu_calls(dev: Device, warm: usize, iters: usize, mut f: impl FnMut()) -> Vec<f64> {

@@ -7,15 +7,18 @@ mod common;
 
 use std::time::Instant;
 
-use common::{env, env_list, env_weights_images, load_images, median, ms};
+use common::{env, env_list, load_images, median, ms};
 use folo_core::Device;
 use folo_vision::model::{FoloModel, HeadMode};
 use folo_vision::predict::{PredictConfig, Predictor};
 
 fn main() {
-    let Some((weights, dir)) = env_weights_images(
-        "set FOLO_BENCH_WEIGHTS (an o2o .folo) and FOLO_BENCH_IMAGES (a folder of images); skipping",
-    ) else {
+    let (Some(weights), Some(dir)) =
+        (std::env::var_os("FOLO_BENCH_WEIGHTS"), std::env::var_os("FOLO_BENCH_IMAGES"))
+    else {
+        println!(
+            "set FOLO_BENCH_WEIGHTS (an o2o .folo) and FOLO_BENCH_IMAGES (a folder of images); skipping"
+        );
         return;
     };
     let imgsz: u32 = env("FOLO_BENCH_IMGSZ", 640);

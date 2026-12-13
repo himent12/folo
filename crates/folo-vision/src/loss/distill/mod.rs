@@ -77,15 +77,18 @@ impl DistillConfig {
         if self.teacher.trim().is_empty() {
             return Err("distill.teacher must name a .folo weights file or published weights".into());
         }
-        for (name, v, lo, hi) in [
-            ("distill.cls_gain", self.cls_gain, 0.0, MAX_GAIN),
-            ("distill.dfl_gain", self.dfl_gain, 0.0, MAX_GAIN),
-            ("distill.cross_kd_gain", self.cross_kd_gain, 0.0, MAX_GAIN),
-            ("distill.temperature", self.temperature, *TEMPERATURE.start(), *TEMPERATURE.end()),
-            ("distill.bckd_gamma", self.bckd_gamma, 0.0, 5.0),
+        for (name, v, lo, hi, fmt_range) in [
+            ("distill.cls_gain", self.cls_gain, 0.0, MAX_GAIN, None),
+            ("distill.dfl_gain", self.dfl_gain, 0.0, MAX_GAIN, None),
+            ("distill.cross_kd_gain", self.cross_kd_gain, 0.0, MAX_GAIN, None),
+            ("distill.temperature", self.temperature, *TEMPERATURE.start(), *TEMPERATURE.end(), None),
+            ("distill.bckd_gamma", self.bckd_gamma, 0.0, 5.0, Some("in 0..=5")),
         ] {
             if !(lo..=hi).contains(&v) {
-                return Err(format!("{name} must be a number from {lo} to {hi}, got {v}"));
+                return Err(match fmt_range {
+                    Some(r) => format!("{name} must be {r}, got {v}"),
+                    None => format!("{name} must be a number from {lo} to {hi}, got {v}"),
+                });
             }
         }
         Ok(())
