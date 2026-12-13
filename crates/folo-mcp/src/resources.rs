@@ -403,7 +403,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn uris_roundtrip() {
+    fn uris_and_docs_allowlist_roundtrip_and_reject_invalid() {
         for u in [
             FoloUri::Dataset("ds_1".into()),
             FoloUri::Image("ds_1".into(), "train/0 1".into(), ImageSize::default()),
@@ -435,56 +435,31 @@ mod tests {
         assert_eq!(img(""), Some(FoloUri::Image("d".into(), "i".into(), ImageSize::Max(512))));
         assert_eq!(img("?size=9999"), Some(FoloUri::Image("d".into(), "i".into(), ImageSize::Max(2048))));
         assert_eq!(img("?size=original"), Some(FoloUri::Image("d".into(), "i".into(), ImageSize::Original)));
-        for bad in ["?size=", "?size=big", "?thumb=64", "?size=64&x=1", "?"] {
-            assert_eq!(img(bad), None, "{bad}");
-        }
         assert_eq!(
             FoloUri::parse("folo://runs/r/samples/2?tile=8"),
             Some(FoloUri::Samples("r".into(), 2, 64))
         );
-        for bad in
-            ["folo://runs/x/samples/nope", "folo://runs/r?tile=8", "folo://nothing", "file:///etc/passwd"]
-        {
-            assert_eq!(FoloUri::parse(bad), None, "{bad}");
-        }
-        assert!(doc("MCP").unwrap().contains("folo mcp"));
-
-        let est = |q: &str| FoloUri::parse(&format!("folo://estimate/ds_1{q}"));
         assert_eq!(
-            est("?epochs=50&device=gpu%3A0"),
+            FoloUri::parse("folo://estimate/ds_1?epochs=50&device=gpu%3A0"),
             Some(FoloUri::Estimate(
                 "ds_1".into(),
                 vec![("epochs".into(), "50".into()), ("device".into(), "gpu:0".into())]
             ))
         );
-        for bad in ["?lr0=0.1", "?epochs=1&epochs=2", "?epochs", "?arch="] {
-            assert_eq!(est(bad), None, "{bad}");
-        }
-        let c =
-            estimate_config("ds_1", &[("epochs".into(), "5".into()), ("amp".into(), "true".into())]).unwrap();
-        assert_eq!((c.dataset_id.as_str(), c.epochs, c.amp, c.batch), ("ds_1", 5, true, 16));
-        assert!(estimate_config("ds_1", &[("epochs".into(), "many".into())]).is_err());
-        assert!(estimate_config("ds_1", &[("arch".into(), "folo-q".into())]).is_err());
-    }
-
-    #[test]
-    fn docs_resource_serves_allowlist_syncs_template_and_rejects_traversal() {
-        let desc = templates()
-            .into_iter()
-            .find(|t| t.uri_template == "folo://docs/{name}")
-            .expect("docs template")
-            .description
-            .unwrap_or_default();
-        for name in doc_names() {
-            assert!(doc(name).is_some_and(|text| !text.is_empty()));
-            assert_eq!(FoloUri::parse(&format!("folo://docs/{name}")), Some(FoloUri::Doc(name.into())));
-            assert!(desc.contains(name), "{desc}");
-        }
-        assert!(doc("AGENT_COOKBOOK").is_some());
-        assert_eq!(FoloUri::parse("folo://docs/NO_SUCH_DOC"), Some(FoloUri::Doc("NO_SUCH_DOC".into())));
-        assert_eq!(doc("NO_SUCH_DOC"), None);
-
-        for bad_uri in [
+        for bad in [
+            "folo://datasets/d/images/i?size=",
+            "folo://datasets/d/images/i?size=big",
+            "folo://datasets/d/images/i?thumb=64",
+            "folo://datasets/d/images/i?size=64&x=1",
+            "folo://datasets/d/images/i?",
+            "folo://runs/x/samples/nope",
+            "folo://runs/r?tile=8",
+            "folo://nothing",
+            "file:///etc/passwd",
+            "folo://estimate/ds_1?lr0=0.1",
+            "folo://estimate/ds_1?epochs=1&epochs=2",
+            "folo://estimate/ds_1?epochs",
+            "folo://estimate/ds_1?arch=",
             "folo://docs/..",
             "folo://docs/.",
             "folo://docs/..%2FAGENTS",
@@ -496,10 +471,30 @@ mod tests {
             "folo://docs/API.md",
             "folo://docs/API?raw=1",
         ] {
-            assert_eq!(FoloUri::parse(bad_uri), None, "{bad_uri}");
+            assert_eq!(FoloUri::parse(bad), None, "{bad}");
         }
-        for bad_name in ["..", ".", "../Cargo.toml", "..\\Cargo.toml", "API.md", "API\0", "a/b", ""] {
-            assert_eq!(doc(bad_name), None, "{bad_name:?}");
+
+        let c =
+            estimate_config("ds_1", &[("epochs".into(), "5".into()), ("amp".into(), "true".into())]).unwrap();
+        assert_eq!((c.dataset_id.as_str(), c.epochs, c.amp, c.batch), ("ds_1", 5, true, 16));
+        assert!(estimate_config("ds_1", &[("epochs".into(), "many".into())]).is_err());
+        assert!(estimate_config("ds_1", &[("arch".into(), "folo-q".into())]).is_err());
+
+        let desc = templates()
+            .into_iter()
+            .find(|t| t.uri_template == "folo://docs/{name}")
+            .unwrap()
+            .description
+            .unwrap_or_default();
+        for name in doc_names() {
+            assert!(doc(name).is_some_and(|t| !t.is_empty()) && desc.contains(name), "{name}");
+            assert_eq!(FoloUri::parse(&format!("folo://docs/{name}")), Some(FoloUri::Doc(name.into())));
+        }
+        assert!(doc("MCP").unwrap().contains("folo mcp") && doc("AGENT_COOKBOOK").is_some());
+        assert_eq!(FoloUri::parse("folo://docs/NO_SUCH_DOC"), Some(FoloUri::Doc("NO_SUCH_DOC".into())));
+        for bad in ["NO_SUCH_DOC", "..", ".", "../Cargo.toml", "..\\Cargo.toml", "API.md", "API\0", "a/b", ""]
+        {
+            assert_eq!(doc(bad), None, "{bad:?}");
         }
     }
 }

@@ -214,111 +214,76 @@ args_structs! {
 dto_structs! {
     /// `world_synth` result.
     WorldSynthResult {
-        pub id: String,
-        pub name: String,
-        pub path: String,
-        pub format: WorldDatasetFormat,
+        pub id: String, pub name: String, pub path: String, pub format: WorldDatasetFormat,
         #[serde(skip_serializing_if = "Option::is_none")] pub env: Option<String>,
-        pub resolution: u32,
-        pub fps: f32,
+        pub resolution: u32, pub fps: f32,
         #[schemars(with = "Map<String, Value>")] pub action_space: WorldActionSpace,
-        pub episodes: u64,
-        pub frames: u64,
-        pub splits: WorldSplits,
-        pub has_rewards: bool,
-        pub has_dones: bool,
-        pub created: String,
+        pub episodes: u64, pub frames: u64, pub splits: WorldSplits,
+        pub has_rewards: bool, pub has_dones: bool, pub created: String,
         #[serde(skip_serializing_if = "Option::is_none")]
         #[schemars(with = "Option<Map<String, Value>>")] pub stats: Option<WorldDatasetStats>,
     }
     /// `world_datasets` result.
+    #[derive(Default)]
     WorldDatasetsResult {
-        #[serde(skip_serializing_if = "Option::is_none")]
-        #[schemars(with = "Option<Vec<Map<String, Value>>>")] pub envs: Option<Vec<WorldEnvInfo>>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        #[schemars(with = "Option<Vec<Map<String, Value>>>")] pub datasets: Option<Vec<WorldDataset>>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        #[schemars(with = "Option<Map<String, Value>>")] pub dataset: Option<WorldDataset>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        #[schemars(with = "Option<Vec<Map<String, Value>>>")] pub episodes: Option<Vec<WorldEpisodeSummary>>,
+        #[serde(skip_serializing_if = "Option::is_none")] #[schemars(with = "Option<Vec<Map<String, Value>>>")] pub envs: Option<Vec<WorldEnvInfo>>,
+        #[serde(skip_serializing_if = "Option::is_none")] #[schemars(with = "Option<Vec<Map<String, Value>>>")] pub datasets: Option<Vec<WorldDataset>>,
+        #[serde(skip_serializing_if = "Option::is_none")] #[schemars(with = "Option<Map<String, Value>>")] pub dataset: Option<WorldDataset>,
+        #[serde(skip_serializing_if = "Option::is_none")] #[schemars(with = "Option<Vec<Map<String, Value>>>")] pub episodes: Option<Vec<WorldEpisodeSummary>>,
         #[serde(skip_serializing_if = "Option::is_none")] pub total: Option<u64>,
     }
     /// `world_train` result.
     WorldTrainResult {
-        pub run_id: String,
-        pub name: String,
-        pub status: RunStatus,
-        pub epoch: u32,
-        pub epochs: u32,
-        pub step: u64,
-        pub steps_per_epoch: u64,
+        pub run_id: String, pub name: String, pub status: RunStatus, pub epoch: u32, pub epochs: u32,
+        pub step: u64, pub steps_per_epoch: u64,
         #[serde(skip_serializing_if = "Option::is_none")] pub model_id: Option<String>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        #[schemars(with = "Option<Map<String, Value>>")] pub best: Option<WorldBestEpoch>,
+        #[serde(skip_serializing_if = "Option::is_none")] #[schemars(with = "Option<Map<String, Value>>")] pub best: Option<WorldBestEpoch>,
         #[serde(skip_serializing_if = "Option::is_none")] pub error: Option<String>,
         pub details_uri: String,
     }
     /// `world_runs` result.
+    #[derive(Default)]
     WorldRunsResult {
-        #[serde(skip_serializing_if = "Option::is_none")]
-        #[schemars(with = "Option<Vec<Map<String, Value>>>")] pub runs: Option<Vec<WorldRun>>,
+        #[serde(skip_serializing_if = "Option::is_none")] #[schemars(with = "Option<Vec<Map<String, Value>>>")] pub runs: Option<Vec<WorldRun>>,
         #[serde(skip_serializing_if = "Option::is_none")] pub total: Option<u64>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        #[schemars(with = "Option<Map<String, Value>>")] pub run: Option<WorldRun>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        #[schemars(with = "Option<Map<String, Value>>")] pub last_step: Option<WorldStep>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        #[schemars(with = "Option<Vec<Map<String, Value>>>")] pub epochs: Option<Vec<WorldEpoch>>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        #[schemars(with = "Option<Map<String, Value>>")] pub samples: Option<WorldRunSamples>,
+        #[serde(skip_serializing_if = "Option::is_none")] #[schemars(with = "Option<Map<String, Value>>")] pub run: Option<WorldRun>,
+        #[serde(skip_serializing_if = "Option::is_none")] #[schemars(with = "Option<Map<String, Value>>")] pub last_step: Option<WorldStep>,
+        #[serde(skip_serializing_if = "Option::is_none")] #[schemars(with = "Option<Vec<Map<String, Value>>>")] pub epochs: Option<Vec<WorldEpoch>>,
+        #[serde(skip_serializing_if = "Option::is_none")] #[schemars(with = "Option<Map<String, Value>>")] pub samples: Option<WorldRunSamples>,
         #[serde(skip_serializing_if = "Option::is_none")] pub details_uri: Option<String>,
     }
     /// `world_eval` result.
     WorldEvalToolResult {
-        pub model_id: String,
-        pub psnr_1step: Option<f32>,
-        pub ssim_1step: f32,
-        pub copy_last_delta_psnr: Option<f32>,
-        pub acs_acc: f32,
-        pub acs_div: f32,
+        pub model_id: String, pub psnr_1step: Option<f32>, pub ssim_1step: f32,
+        pub copy_last_delta_psnr: Option<f32>, pub acs_acc: f32, pub acs_div: f32,
         #[schemars(with = "Vec<Map<String, Value>>")] pub rollout: Vec<WorldHorizonMetric>,
-        pub step_ms: f64,
-        pub fps: f64,
-        pub reward_mae: Option<f32>,
-        pub done_f1: Option<f32>,
+        pub step_ms: f64, pub fps: f64, pub reward_mae: Option<f32>, pub done_f1: Option<f32>,
     }
     /// `world_models` result.
+    #[derive(Default)]
     WorldModelsResult {
-        #[serde(skip_serializing_if = "Option::is_none")]
-        #[schemars(with = "Option<Vec<Map<String, Value>>>")] pub models: Option<Vec<WorldModel>>,
+        #[serde(skip_serializing_if = "Option::is_none")] #[schemars(with = "Option<Vec<Map<String, Value>>>")] pub models: Option<Vec<WorldModel>>,
         #[serde(skip_serializing_if = "Option::is_none")] pub total: Option<u64>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        #[schemars(with = "Option<Map<String, Value>>")] pub model: Option<WorldModel>,
+        #[serde(skip_serializing_if = "Option::is_none")] #[schemars(with = "Option<Map<String, Value>>")] pub model: Option<WorldModel>,
     }
     /// `world_session_open` result.
+    #[derive(Default)]
     WorldSessionOpenResult {
         pub session_id: String,
         #[serde(skip_serializing_if = "Option::is_none")] pub closed: Option<bool>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        #[schemars(with = "Option<Map<String, Value>>")] pub session: Option<WorldSession>,
+        #[serde(skip_serializing_if = "Option::is_none")] #[schemars(with = "Option<Map<String, Value>>")] pub session: Option<WorldSession>,
         #[serde(skip_serializing_if = "Option::is_none")] pub frame_uri: Option<String>,
     }
     /// `world_step` result.
     WorldStepToolResult {
-        pub session_id: String,
-        pub step: u64,
+        pub session_id: String, pub step: u64,
         #[schemars(with = "Map<String, Value>")] pub frame: WorldStepFrame,
         #[serde(skip_serializing_if = "Option::is_none")] pub frame_uri: Option<String>,
-        pub reward: Option<f32>,
-        pub done: Option<bool>,
-        pub latency_ms: f64,
+        pub reward: Option<f32>, pub done: Option<bool>, pub latency_ms: f64,
     }
     /// One counterfactual branch summary in `world_rollout`.
     WorldRolloutBranchSummary {
-        pub index: u32,
-        pub steps: usize,
-        pub total_reward: Option<f32>,
-        pub terminal_step: Option<u64>,
+        pub index: u32, pub steps: usize, pub total_reward: Option<f32>, pub terminal_step: Option<u64>,
         #[serde(skip_serializing_if = "Option::is_none")] pub rewards: Option<Vec<f32>>,
         #[serde(skip_serializing_if = "Option::is_none")] pub dones: Option<Vec<bool>>,
         #[serde(skip_serializing_if = "Vec::is_empty")] pub frame_uris: Vec<String>,
@@ -326,11 +291,8 @@ dto_structs! {
     }
     /// `world_rollout` result: per-branch predictions plus `best_branch` index by cumulative reward.
     WorldRolloutToolResult {
-        pub session_id: String,
-        pub start_step: u64,
-        pub best_branch: Option<u32>,
-        pub branches: Vec<WorldRolloutBranchSummary>,
-        pub latency_ms: f64,
+        pub session_id: String, pub start_step: u64, pub best_branch: Option<u32>,
+        pub branches: Vec<WorldRolloutBranchSummary>, pub latency_ms: f64,
     }
 }
 

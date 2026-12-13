@@ -701,7 +701,7 @@ fn plan_rows(plan: &BenchPlan) -> Vec<BenchPlanRow> {
         .collect()
 }
 
-fn summary(b: Bench) -> BenchSummary {
+pub(crate) fn summary(b: Bench) -> BenchSummary {
     BenchSummary {
         id: b.id,
         name: b.name,

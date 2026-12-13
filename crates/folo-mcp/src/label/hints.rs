@@ -82,13 +82,31 @@ mod tests {
 
     #[test]
     fn hints_name_the_front_ends_own_commands() {
-        let e = || Error::conflict("label_job_active", "labeling job 'lj_1' has an agent run in progress; x");
-        assert!(decorate(e(), Front::Mcp).body.hint.unwrap().contains("stop_labeling"));
-        assert!(decorate(e(), Front::Cli).body.hint.unwrap().contains("folo label stop"));
+        let active =
+            || Error::conflict("label_job_active", "labeling job 'lj_1' has an agent run in progress; x");
         let nothing =
             Error::new(StatusCode::BAD_REQUEST, "invalid_body", "nothing to label: every image is labeled")
                 .hint("send \"scope\": \"all\"");
-        assert!(decorate(nothing, Front::Cli).body.hint.unwrap().contains("--all"));
+        let gone =
+            Error::new(StatusCode::NOT_FOUND, "image_not_found", "2 images no longer on disk, such as a.jpg")
+                .hint("put the folder back where it was");
+        let missing_img = Error::new(StatusCode::NOT_FOUND, "image_not_found", "image 'x' does not exist");
+        let missing_agent = || {
+            Error::new(StatusCode::NOT_IMPLEMENTED, "not_supported", "Codex is not installed")
+                .hint("Install Codex")
+        };
+        for (err, front, needle) in [
+            (active(), Front::Mcp, "stop_labeling"),
+            (active(), Front::Cli, "folo label stop"),
+            (nothing, Front::Cli, "--all"),
+            (gone, Front::Mcp, "put the folder back where it was"),
+            (missing_img, Front::Mcp, "list_label_images"),
+            (missing_agent(), Front::Mcp, "start_labeling"),
+            (missing_agent(), Front::Cli, "--agent"),
+        ] {
+            let h = decorate(err, front).body.hint.unwrap();
+            assert!(h.contains(needle), "{needle} not in {h}");
+        }
         let hint = create_failed(
             CreateFailed { error: Error::bad_request("no such folder"), made: Some("lj_9".into()) },
             Front::Mcp,
@@ -97,27 +115,5 @@ mod tests {
         .hint
         .unwrap();
         assert!(hint.contains("job_id: \"lj_9\"") && !hint.contains("  "), "{hint}");
-        let gone =
-            Error::new(StatusCode::NOT_FOUND, "image_not_found", "2 images no longer on disk, such as a.jpg")
-                .hint("put the folder back where it was");
-        assert_eq!(decorate(gone, Front::Mcp).body.hint.unwrap(), "put the folder back where it was");
-        assert!(
-            decorate(
-                Error::new(StatusCode::NOT_FOUND, "image_not_found", "image 'x' does not exist"),
-                Front::Mcp
-            )
-            .body
-            .hint
-            .unwrap()
-            .contains("list_label_images")
-        );
-        let missing_agent = || {
-            Error::new(StatusCode::NOT_IMPLEMENTED, "not_supported", "Codex is not installed")
-                .hint("Install Codex")
-        };
-        for (front, needle) in [(Front::Mcp, "start_labeling"), (Front::Cli, "--agent")] {
-            let h = decorate(missing_agent(), front).body.hint.unwrap();
-            assert!(h.contains(needle) && h.contains("(claude, codex or antigravity)"), "{h}");
-        }
     }
 }

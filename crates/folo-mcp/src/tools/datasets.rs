@@ -126,6 +126,57 @@ fn short_issue(mut i: folo_api::DatasetIssue) -> folo_api::DatasetIssue {
 }
 
 impl Inner {
+    /// Under `--confine` in proxy mode, verifies a local `folo serve` writes `kind` under `subdir` inside `--data-dir`.
+    pub(super) async fn check_confined_proxy_subdir(
+        &self,
+        tool: &'static str,
+        subdir: &'static [&'static str],
+        kind: &'static str,
+        rewrite_outside: bool,
+    ) -> Result<(), Error> {
+        if !self.confinement.active() {
+            return Ok(());
+        }
+        let Some(proxy) = self.proxy.clone() else { return Ok(()) };
+        let paths = self.paths.clone();
+        tokio::task::spawn_blocking(move || -> Result<(), Error> {
+            if proxy.is_mock() {
+                return Ok(());
+            }
+            if !crate::confine::is_local_url(proxy.base()) {
+                return Err(confined_remote_err(tool, proxy.base()));
+            }
+            let Some(remote_dir) = proxy.system()?.data_dir else {
+                return Err(Error::new(
+                    http::StatusCode::FORBIDDEN,
+                    "path_outside_data_dir",
+                    format!(
+                        "the proxied folo serve at {} did not report its data_dir, so --confine cannot verify where {kind} are written",
+                        proxy.base()
+                    ),
+                )
+                .hint("update folo serve, run `folo mcp --confine` without --server, or restart without --confine"));
+            };
+            let target = subdir.iter().fold(std::path::PathBuf::from(&remote_dir), |p, s| p.join(s));
+            paths.check_dir_inside(&target).map_err(|mut e| {
+                if rewrite_outside && e.body.code == "path_outside_data_dir" {
+                    e.body.message = format!(
+                        "the proxied folo serve writes {kind} under {}, which is outside --data-dir {}",
+                        folo_api::json::path(&target),
+                        folo_api::json::path(&paths.data_dir)
+                    );
+                    e.body.hint = Some(
+                        "pass the server's --data-dir to `folo mcp --confine --server ...`, run `folo mcp --confine` without --server, or restart without --confine"
+                            .into(),
+                    );
+                }
+                e
+            })
+        })
+        .await
+        .map_err(super::join)?
+    }
+
     pub(super) async fn list_datasets(&self, a: PageArgs) -> Result<Output, Error> {
         let (offset, limit) = page_window(a.cursor.as_deref(), a.limit)?;
         let c = self.confinement.clone();
@@ -304,54 +355,13 @@ impl Inner {
         if a.classes.len() > 80 || a.classes.iter().any(|c| c.chars().count() > 64) {
             return Err(invalid_arguments("classes must hold at most 80 names of at most 64 characters"));
         }
-        // In proxy mode with --confine, `folo serve` writes synthetic datasets under its own `<data_dir>/datasets`:
-        // allow mock servers (procedural `mock://` datasets), refuse non-loopback servers whose filesystem cannot be
-        // checked locally, and verify loopback real servers report a `data_dir` whose `datasets/` lies inside this
-        // MCP process's --data-dir before generating anything.
-        if self.confinement.active()
-            && let Some(proxy) = &self.proxy
-        {
-            let proxy = proxy.clone();
-            let paths = self.paths.clone();
-            tokio::task::spawn_blocking(move || -> Result<(), Error> {
-                if proxy.is_mock() {
-                    return Ok(());
-                }
-                if !crate::confine::is_local_url(proxy.base()) {
-                    return Err(confined_remote_err("create_synthetic_dataset", proxy.base()));
-                }
-                let sys = proxy.system()?;
-                let Some(remote_dir) = sys.data_dir else {
-                    return Err(Error::new(
-                        http::StatusCode::FORBIDDEN,
-                        "path_outside_data_dir",
-                        format!(
-                            "the proxied folo serve at {} did not report its data_dir, so --confine cannot verify where synthetic datasets are written",
-                            proxy.base()
-                        ),
-                    )
-                    .hint("update folo serve, run `folo mcp --confine` without --server, or restart without --confine"));
-                };
-                let target = std::path::Path::new(&remote_dir).join("datasets");
-                paths.check_dir_inside(&target).map_err(|mut e| {
-                    if e.body.code == "path_outside_data_dir" {
-                        e.body.message = format!(
-                            "the proxied folo serve writes synthetic datasets under {}, which is outside --data-dir {}",
-                            folo_api::json::path(&target),
-                            folo_api::json::path(&paths.data_dir)
-                        );
-                        e.body.hint = Some(
-                            "pass the server's --data-dir to `folo mcp --confine --server ...`, run `folo mcp --confine` without --server, or restart without --confine"
-                                .into(),
-                        );
-                    }
-                    e
-                })?;
-                Ok(())
-            })
-            .await
-            .map_err(super::join)??;
-        }
+        self.check_confined_proxy_subdir(
+            "create_synthetic_dataset",
+            &["datasets"],
+            "synthetic datasets",
+            true,
+        )
+        .await?;
         let total = a.images as f64;
         progress.report(0.0, Some(total), false).await;
         let req = SyntheticDataset {
@@ -396,11 +406,11 @@ mod tests {
     use crate::proxy::HttpStore;
     use crate::server::FoloMcp;
     use crate::tools::tests::harness::{
-        CountingListener, LoopbackServer, call_code, call_ok, mock_mcp, opts, proxy_mcp, proxy_mcp_with,
-        spawn_canned_http, synth_dataset, write_rgb,
+        LoopbackServer, call_code, call_ok, opts, proxy_mcp, proxy_mcp_with, spawn_canned_http,
+        synth_dataset, write_rgb,
     };
 
-    fn make_issue(kind: &str, severity: IssueSeverity) -> DatasetIssue {
+    fn mk_issue(kind: &str, severity: IssueSeverity) -> DatasetIssue {
         DatasetIssue {
             kind: kind.into(),
             severity,
@@ -410,39 +420,26 @@ mod tests {
             fix: None,
         }
     }
-
-    fn repeat_issues(n: usize, kind: &str, severity: IssueSeverity) -> Vec<DatasetIssue> {
-        (0..n).map(|_| make_issue(kind, severity)).collect()
+    fn rep(n: usize, kind: &str, sev: IssueSeverity) -> Vec<DatasetIssue> {
+        (0..n).map(|_| mk_issue(kind, sev)).collect()
     }
 
     #[test]
-    fn collect_dataset_issues_short_circuits_clean_and_empty_buckets() {
-        let run = |items: &[DatasetIssue]| {
-            let calls = RefCell::new(Vec::new());
-            let (issues, counts) = collect_dataset_issues(|q| {
-                calls.borrow_mut().push(q.clone());
-                Ok(q.page(items.iter()))
-            })
-            .unwrap();
-            (issues, counts, calls.into_inner())
-        };
-
-        let infos = repeat_issues(5, "empty_image", IssueSeverity::Info);
-        let errs = [
-            make_issue("class_overflow", IssueSeverity::Error),
-            make_issue("empty_image", IssueSeverity::Info),
-        ];
+    fn collect_dataset_issues_short_circuits_and_handles_older_servers() {
+        let infos = rep(5, "empty_image", IssueSeverity::Info);
+        let errs =
+            [mk_issue("class_overflow", IssueSeverity::Error), mk_issue("empty_image", IssueSeverity::Info)];
         let warns = [
-            make_issue("clipped_box", IssueSeverity::Warning),
-            make_issue("duplicate_box", IssueSeverity::Warning),
-            make_issue("empty_image", IssueSeverity::Info),
+            mk_issue("clipped_box", IssueSeverity::Warning),
+            mk_issue("duplicate_box", IssueSeverity::Warning),
+            mk_issue("empty_image", IssueSeverity::Info),
         ];
-        let mut many = repeat_issues(60, "class_overflow", IssueSeverity::Error);
-        many.extend(repeat_issues(5, "clipped_box", IssueSeverity::Warning));
+        let mut many = rep(60, "class_overflow", IssueSeverity::Error);
+        many.extend(rep(5, "clipped_box", IssueSeverity::Warning));
         let mixed = [
-            make_issue("empty_image", IssueSeverity::Info),
-            make_issue("clipped_box", IssueSeverity::Warning),
-            make_issue("class_overflow", IssueSeverity::Error),
+            mk_issue("empty_image", IssueSeverity::Info),
+            mk_issue("clipped_box", IssueSeverity::Warning),
+            mk_issue("class_overflow", IssueSeverity::Error),
         ];
 
         for (items, want_len, want_counts, want_calls, want_sevs) in [
@@ -453,22 +450,25 @@ mod tests {
             (&many, MAX_ISSUES, (60, 5, 0), 1, vec![IssueSeverity::Error; MAX_ISSUES]),
             (&mixed, 2, (1, 1, 1), 2, vec![IssueSeverity::Error, IssueSeverity::Warning]),
         ] {
-            let (issues, counts, calls) = run(items);
-            assert_eq!((issues.len(), calls.len()), (want_len, want_calls));
-            assert_eq!((counts.error, counts.warning, counts.info), want_counts);
+            let calls = RefCell::new(Vec::new());
+            let (issues, counts) = collect_dataset_issues(|q| {
+                calls.borrow_mut().push(q.clone());
+                Ok(q.page(items.iter()))
+            })
+            .unwrap();
+            let calls = calls.into_inner();
+            assert_eq!(
+                (issues.len(), calls.len(), counts.error, counts.warning, counts.info),
+                (want_len, want_calls, want_counts.0, want_counts.1, want_counts.2)
+            );
             assert_eq!(calls[0].severity, Some(IssueSeverity::Error));
-            if want_calls == 2 {
-                assert_eq!(calls[1].severity, Some(IssueSeverity::Warning));
-            }
+            assert!(want_calls < 2 || calls[1].severity == Some(IssueSeverity::Warning));
             assert_eq!(issues.iter().map(|i| i.severity).collect::<Vec<_>>(), want_sevs);
         }
-    }
 
-    #[test]
-    fn collect_dataset_issues_handles_older_server_across_pages() {
-        let mut all = repeat_issues(1050, "empty_image", IssueSeverity::Info);
-        all.extend(repeat_issues(30, "clipped_box", IssueSeverity::Warning));
-        all.extend(repeat_issues(30, "class_overflow", IssueSeverity::Error));
+        let mut all = rep(1050, "empty_image", IssueSeverity::Info);
+        all.extend(rep(30, "clipped_box", IssueSeverity::Warning));
+        all.extend(rep(30, "class_overflow", IssueSeverity::Error));
         let offsets = RefCell::new(Vec::new());
         let (issues, counts) = collect_dataset_issues(|q| {
             offsets.borrow_mut().push(q.offset);
@@ -476,96 +476,36 @@ mod tests {
             Ok(IssuePage { total: all.len() as u64, issues: page, counts: IssueCounts::default() })
         })
         .unwrap();
-        assert_eq!(*offsets.borrow(), vec![0, 50, 1050]);
-        assert_eq!(issues.len(), MAX_ISSUES);
-        assert!(issues[..30].iter().all(|i| i.severity == IssueSeverity::Error));
-        assert!(issues[30..].iter().all(|i| i.severity == IssueSeverity::Warning));
-        assert_eq!((counts.error, counts.warning, counts.info), (30, 30, 1050));
-    }
-
-    #[tokio::test]
-    async fn list_datasets_validates_paging_before_store_access() {
-        let listener = CountingListener::start().await;
-        let home = folo_test_support::TestDir::new("mcp-list-datasets-paging");
-        let server = proxy_mcp(&listener.url, home.path(), false);
-        for args in [
-            json!({ "limit": 0 }),
-            json!({ "limit": MAX_LIMIT + 1 }),
-            json!({ "cursor": "bogus" }),
-            json!({ "limit": 10, "cursor": "o-1" }),
-            json!({ "cursor": "o18446744073709551616" }),
-        ] {
-            assert_eq!(call_code(&server, "list_datasets", args).await, "invalid_arguments");
-        }
-        assert_eq!(listener.hits(), 0, "invalid paging must not hit the store or proxy server");
-        listener.stop().await;
-
-        let args = json!({ "limit": 10, "cursor": format!("o{}", u64::MAX) });
-        let out = call_ok(&mock_mcp(home.path(), false), "list_datasets", args).await;
-        assert_eq!((out["items"].as_array().unwrap().len(), out["next_cursor"].is_null()), (0, true));
-    }
-
-    #[test]
-    fn loopback_url_detection_covers_local_and_remote_hosts() {
-        assert!(crate::confine::is_local_url("http://127.0.0.1:7878"));
-        assert!(crate::confine::is_local_url("http://localhost:7878/api"));
-        assert!(crate::confine::is_local_url("https://[::1]:7878"));
-        assert!(!crate::confine::is_local_url("http://192.168.1.5:7878"));
-        assert!(!crate::confine::is_local_url("https://gpu.example.com:7878"));
-    }
-
-    #[tokio::test]
-    async fn confined_remote_proxy_allows_remote_datasets_and_refuses_remote_register() {
-        let root = folo_test_support::TestDir::new("mcp-confine-remote-datasets");
-        let (remote_dir, local_dir) = (root.join("remote_server"), root.join("local_client"));
-        std::fs::create_dir_all(&remote_dir).unwrap();
-        std::fs::create_dir_all(&local_dir).unwrap();
-        std::fs::write(root.join("outside.jpg"), b"not-allowed").unwrap();
-
-        let remote_store = Arc::new(folo_server::RealStore::open(remote_dir.clone()).device("cpu"));
-        let ds = synth_dataset(&remote_store, "remote_shapes", 4, &["circle"], 1);
-
-        let remote_proxy = Arc::new(
-            HttpStore::new("https://gpu.example.com:7878", None)
-                .assume_data_dir(Some("/nonexistent/remote-gpu-server/folo".into())),
+        assert_eq!(
+            (offsets.borrow().as_slice(), issues.len(), counts.error, counts.warning, counts.info),
+            (&[0, 50, 1050][..], MAX_ISSUES, 30, 30, 1050)
         );
-        let server = FoloMcp::new(remote_store.clone(), Some(remote_proxy), opts(&local_dir, true));
-
-        assert_eq!(call_ok(&server, "list_datasets", json!({})).await["total"], 1);
-        assert_eq!(call_ok(&server, "get_dataset", json!({ "dataset_id": ds.id })).await["id"], ds.id);
-        assert_eq!(call_ok(&server, "list_dataset_images", json!({ "dataset_id": ds.id })).await["total"], 4);
-        assert_eq!(call_code(&server, "register_dataset", json!({ "path": "." })).await, "not_supported");
-        let pred = json!({ "model_id": "m_1", "image_path": "../outside.jpg" });
-        assert_eq!(call_code(&server, "predict", pred).await, "path_outside_data_dir");
-
-        let lan_proxy = Arc::new(
-            HttpStore::new("http://192.168.1.5:7878", None)
-                .assume_data_dir(Some(folo_api::json::path(&remote_dir))),
+        assert!(
+            issues[..30].iter().all(|i| i.severity == IssueSeverity::Error)
+                && issues[30..].iter().all(|i| i.severity == IssueSeverity::Warning)
         );
-        let lan_server = FoloMcp::new(remote_store.clone(), Some(lan_proxy), opts(&local_dir, true));
-        assert_eq!(call_ok(&lan_server, "list_datasets", json!({})).await["total"], 0);
-        let got = call_code(&lan_server, "get_dataset", json!({ "dataset_id": ds.id })).await;
-        assert_eq!(got, "path_outside_data_dir");
-        remote_store.shutdown();
     }
 
     #[tokio::test]
-    async fn confined_local_proxy_enforces_shared_fs_and_safe_register_rollback() {
-        let root = folo_test_support::TestDir::new("mcp-confine-local-proxy-rollback");
+    async fn confined_proxy_handles_remote_local_rollback_and_missing_data_dir() {
+        let root = folo_test_support::TestDir::new("mcp-confine-proxy-ds");
         let (server_dir, other_dir, outside_ds) =
             (root.join("server"), root.join("other"), root.join("outside_ds"));
-        std::fs::create_dir_all(outside_ds.join("images/train")).unwrap();
-        std::fs::create_dir_all(outside_ds.join("labels/train")).unwrap();
+        for d in [
+            outside_ds.join("images/train"),
+            outside_ds.join("labels/train"),
+            server_dir.join("sneaky"),
+            other_dir.clone(),
+        ] {
+            std::fs::create_dir_all(&d).unwrap();
+        }
         write_rgb(&outside_ds.join("images/train/a.png"), 16, 16, [1, 2, 3]);
         std::fs::write(outside_ds.join("labels/train/a.txt"), "0 0.5 0.5 0.4 0.4\n").unwrap();
         std::fs::write(outside_ds.join("data.yaml"), "train: images/train\nnames: [box]\n").unwrap();
-
-        let sneaky = server_dir.join("sneaky");
-        std::fs::create_dir_all(&sneaky).unwrap();
+        std::fs::write(root.join("outside.jpg"), b"not-allowed").unwrap();
         let outside_yaml =
             format!("path: {}\ntrain: images/train\nnames: [box]\n", folo_api::json::path(&outside_ds));
-        std::fs::write(sneaky.join("data.yaml"), &outside_yaml).unwrap();
-        std::fs::create_dir_all(&other_dir).unwrap();
+        std::fs::write(server_dir.join("sneaky/data.yaml"), &outside_yaml).unwrap();
 
         let store = Arc::new(folo_server::RealStore::open(server_dir.clone()).device("cpu"));
         let preexisting = store
@@ -575,61 +515,85 @@ mod tests {
                 format: Default::default(),
             })
             .unwrap();
-        let inside_synth = synth_dataset(&store, "inside", 4, &["circle"], 2);
+        let inside = synth_dataset(&store, "inside", 4, &["circle"], 2);
 
+        // Verified remote proxy allows remote datasets, refuses remote register & local outside image.
+        let remote_proxy = Arc::new(
+            HttpStore::new("https://gpu.example.com:7878", None)
+                .assume_data_dir(Some("/nonexistent/remote-gpu-server/folo".into())),
+        );
+        let remote = FoloMcp::new(store.clone(), Some(remote_proxy), opts(&other_dir, true));
+        assert_eq!(call_ok(&remote, "list_datasets", json!({})).await["total"], 2);
+        assert_eq!(
+            call_ok(&remote, "get_dataset", json!({ "dataset_id": inside.id })).await["id"],
+            inside.id
+        );
+        assert_eq!(
+            call_ok(&remote, "list_dataset_images", json!({ "dataset_id": inside.id })).await["total"],
+            4
+        );
+        assert_eq!(call_code(&remote, "register_dataset", json!({ "path": "." })).await, "not_supported");
+        assert_eq!(
+            call_code(&remote, "predict", json!({ "model_id": "m_1", "image_path": "../outside.jpg" })).await,
+            "path_outside_data_dir"
+        );
+
+        // LAN proxy sharing host filesystem hides datasets outside --data-dir.
+        let lan_proxy = Arc::new(
+            HttpStore::new("http://192.168.1.5:7878", None)
+                .assume_data_dir(Some(folo_api::json::path(&server_dir))),
+        );
+        let lan = FoloMcp::new(store.clone(), Some(lan_proxy), opts(&other_dir, true));
+        assert_eq!(call_ok(&lan, "list_datasets", json!({})).await["total"], 0);
+        assert_eq!(
+            call_code(&lan, "get_dataset", json!({ "dataset_id": inside.id })).await,
+            "path_outside_data_dir"
+        );
+
+        // Local loopback proxy enforces shared-fs confinement, safe register rollback, and live manifest edits.
         let srv = LoopbackServer::start(store.clone()).await;
         let http = Arc::new(HttpStore::new(&srv.url, None));
-
         let same_dir = proxy_mcp_with(http.clone(), &server_dir, true);
         let listed = call_ok(&same_dir, "list_datasets", json!({})).await;
-        assert_eq!((&listed["total"], &listed["items"][0]["id"]), (&json!(1), &json!(inside_synth.id)));
-
+        assert_eq!((&listed["total"], &listed["items"][0]["id"]), (&json!(1), &json!(inside.id)));
         assert_eq!(
             call_code(&same_dir, "register_dataset", json!({ "path": "sneaky" })).await,
             "path_outside_data_dir"
         );
-        let on_server: Vec<String> = store.list_datasets().unwrap().into_iter().map(|d| d.id).collect();
-        assert!(on_server.len() == 2 && on_server.contains(&preexisting.id), "{on_server:?}");
-        assert_eq!(std::fs::read_dir(server_dir.join("cache").join("datasets")).unwrap().count(), 2);
+        let on_server: Vec<_> = store.list_datasets().unwrap().into_iter().map(|d| d.id).collect();
+        assert!(
+            on_server.len() == 2
+                && on_server.contains(&preexisting.id)
+                && std::fs::read_dir(server_dir.join("cache/datasets")).unwrap().count() == 2
+        );
 
-        // Manifest edited mid-session invalidates cached verdict immediately inside recheck window.
-        std::fs::write(std::path::Path::new(&inside_synth.path).join("data.yaml"), &outside_yaml).unwrap();
-        let ds_arg = json!({ "dataset_id": inside_synth.id });
+        std::fs::write(std::path::Path::new(&inside.path).join("data.yaml"), &outside_yaml).unwrap();
+        let ds_arg = json!({ "dataset_id": inside.id });
         assert_eq!(call_code(&same_dir, "get_dataset", ds_arg.clone()).await, "path_outside_data_dir");
-        let train_arg = json!({ "dataset_id": inside_synth.id, "epochs": 1 });
-        assert_eq!(call_code(&same_dir, "train", train_arg).await, "path_outside_data_dir");
+        assert_eq!(
+            call_code(&same_dir, "train", json!({ "dataset_id": inside.id, "epochs": 1 })).await,
+            "path_outside_data_dir"
+        );
 
         let other_mcp = proxy_mcp_with(http, &other_dir, true);
         assert_eq!(call_ok(&other_mcp, "list_datasets", json!({})).await["total"], 0);
         assert_eq!(call_code(&other_mcp, "get_dataset", ds_arg).await, "path_outside_data_dir");
-
         srv.shutdown().await;
         store.shutdown();
-    }
 
-    #[tokio::test]
-    async fn confined_proxy_rejects_remote_host_and_missing_data_dir() {
-        let home = folo_test_support::TestDir::new("mcp-confine-remote-or-legacy");
-        let sys_body = serde_json::to_string(&folo_api::SystemResponse {
-            system: folo_api::SystemInfo {
-                cpu: folo_api::CpuInfo { name: "c".into(), threads: 1, util: 0.0 },
-                memory: folo_api::MemoryInfo { used_bytes: 1, total_bytes: 2 },
-                gpus: vec![],
-            },
-            data_dir: None,
-            features: vec![],
-            capabilities: None,
-            gpu_pool: None,
-        })
-        .unwrap();
-        let srv = spawn_canned_http(vec![
+        // Missing data_dir on proxied server refuses confined create_synthetic_dataset.
+        let sys_body = json!({
+            "cpu": { "name": "c", "threads": 1, "util": 0.0 }, "memory": { "used_bytes": 1, "total_bytes": 2 },
+            "gpus": [], "data_dir": null, "features": [], "capabilities": null, "gpu_pool": null
+        }).to_string();
+        let canned = spawn_canned_http(vec![
             ("200 OK", r#"{"status":"ok","version":"0.1.0","mock":false,"features":[]}"#.into()),
             ("200 OK", sys_body),
         ]);
-        let server = proxy_mcp(&srv.url, home.path(), true);
+        let server = proxy_mcp(&canned.url, root.path(), true);
         let args = json!({ "name": "s", "images": 4, "classes": ["circle"], "imgsz": 64 });
         assert_eq!(call_code(&server, "create_synthetic_dataset", args).await, "path_outside_data_dir");
-        let reqs = srv.finish();
+        let reqs = canned.finish();
         assert!(reqs[0].starts_with("GET /api/health") && reqs[1].starts_with("GET /api/system"));
     }
 }

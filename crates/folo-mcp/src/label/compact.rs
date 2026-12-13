@@ -231,25 +231,6 @@ fn class_line(classes: &[String], budget: usize) -> String {
 mod tests {
     use super::*;
 
-    #[test]
-    fn frames_scale_the_long_side_and_never_upscale() {
-        assert_eq!(frame(1920, 1080, 1024), [1024, 576]);
-        assert_eq!(frame(1080, 1920, 1024), [576, 1024]);
-        assert_eq!(frame(640, 480, 1024), [640, 480]);
-        assert_eq!(frame(5000, 3, 1024), [1024, 1]);
-    }
-
-    #[test]
-    fn boxes_round_trip_through_view_pixels() {
-        let (size, f) = ((1920, 1080), frame(1920, 1080, 1024));
-        let p = to_view(&BBox { class: 2, x1: 192.0, y1: 54.0, x2: 1919.4, y2: 1080.0 }, size, f);
-        assert_eq!(p, [2, 102, 29, 1024, 576]);
-        let back = from_view(&p, size, f);
-        assert_eq!((back.class, back.x1, back.y1, back.x2, back.y2), (2, 191.25, 54.375, 1920.0, 1080.0));
-        let out = to_view(&BBox { class: 0, x1: -5.0, y1: 0.0, x2: 5000.0, y2: 1.0 }, (100, 100), [100, 100]);
-        assert_eq!(out, [0, 0, 0, 100, 1]);
-    }
-
     fn view(num_boxes: u32, from: u32) -> LabelImageView {
         LabelImageView {
             id: "7".into(),
@@ -267,7 +248,21 @@ mod tests {
     }
 
     #[test]
-    fn view_text_keeps_the_paging_line_and_the_classes_within_its_budget() {
+    fn frame_boxes_and_view_text_formatting() {
+        assert_eq!(
+            (frame(1920, 1080, 1024), frame(1080, 1920, 1024), frame(640, 480, 1024), frame(5000, 3, 1024)),
+            ([1024, 576], [576, 1024], [640, 480], [1024, 1])
+        );
+        let (size, f) = ((1920, 1080), frame(1920, 1080, 1024));
+        let p = to_view(&BBox { class: 2, x1: 192.0, y1: 54.0, x2: 1919.4, y2: 1080.0 }, size, f);
+        assert_eq!(p, [2, 102, 29, 1024, 576]);
+        let back = from_view(&p, size, f);
+        assert_eq!((back.class, back.x1, back.y1, back.x2, back.y2), (2, 191.25, 54.375, 1920.0, 1080.0));
+        assert_eq!(
+            to_view(&BBox { class: 0, x1: -5.0, y1: 0.0, x2: 5000.0, y2: 1.0 }, (100, 100), [100, 100]),
+            [0, 0, 0, 100, 1]
+        );
+
         let classes: Vec<String> = (0..500).map(|i| format!("a-rather-long-class-name-{i}")).collect();
         let t = view_text("lj_1", &view(1000, 1), &classes, 3, 4000);
         assert!(
@@ -284,25 +279,18 @@ mod tests {
             view_text("lj_1", &view(2, 1), &["car".into()], 0, 4000)
                 .ends_with("\n2 car 2,2,12,12\nClasses: 0 car")
         );
-    }
 
-    #[test]
-    fn a_view_past_the_last_box_says_to_start_again() {
-        let t = view_text("lj_1", &view(5, 9), &["car".into()], 0, 16_000);
+        let past = view_text("lj_1", &view(5, 9), &["car".into()], 0, 16_000);
         assert!(
-            t.contains("No boxes from number 9: the image has 5 now (revision n-x)")
-                && t.contains("view again with from: 1.")
-                && !t.contains("(boxes"),
-            "{t}"
+            past.contains("No boxes from number 9: the image has 5 now (revision n-x)")
+                && past.contains("view again with from: 1.")
+                && !past.contains("(boxes")
         );
         assert!(
             view_text("lj_1", &view(0, 301), &["car".into()], 0, 16_000)
                 .contains("No boxes from number 301: the image has 0 now")
         );
-    }
 
-    #[test]
-    fn view_text_uses_class_indices_when_a_numeric_class_name_collides() {
         let mut v = view(1, 1);
         v.boxes = vec![[1, 2, 2, 20, 20]];
         assert!(

@@ -121,15 +121,13 @@ mod tests {
         max_chunk: usize,
         yield_next: bool,
     }
-
     impl AsyncWrite for ChunkedSink {
         fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
-            if self.yield_next {
+            if std::mem::replace(&mut self.yield_next, true) {
                 self.yield_next = false;
                 cx.waker().wake_by_ref();
                 return Poll::Pending;
             }
-            self.yield_next = true;
             let n = buf.len().min(self.max_chunk);
             self.bytes.extend_from_slice(&buf[..n]);
             Poll::Ready(Ok(n))
@@ -145,25 +143,30 @@ mod tests {
     #[tokio::test]
     async fn injects_null_id_only_on_idless_jsonrpc_errors() {
         let mut w = ErrorIdWriter::new(ChunkedSink { bytes: Vec::new(), max_chunk: 7, yield_next: true });
-        let idless = "{\"jsonrpc\":\"2.0\",\"error\":{\"code\":-32600,\"message\":\"Invalid request\"}}\n";
-        let with_id = "{\"jsonrpc\":\"2.0\",\"id\":7,\"error\":{\"code\":-32601,\"message\":\"nope\"}}\n";
-        let normal = "{\"jsonrpc\":\"2.0\",\"id\":8,\"result\":{\"ok\":true}}\n";
-        let note = "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\",\"params\":{}}\n";
-        for b in format!("{idless}{with_id}{normal}{note}").as_bytes().chunks(5) {
+        let frames = [
+            "{\"jsonrpc\":\"2.0\",\"error\":{\"code\":-32600,\"message\":\"Invalid request\"}}\n",
+            "{\"jsonrpc\":\"2.0\",\"id\":7,\"error\":{\"code\":-32601,\"message\":\"nope\"}}\n",
+            "{\"jsonrpc\":\"2.0\",\"id\":8,\"result\":{\"ok\":true}}\n",
+            "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\",\"params\":{}}\n",
+        ];
+        for b in frames.concat().as_bytes().chunks(5) {
             w.write_all(b).await.unwrap();
         }
-        w.flush().await.unwrap();
-        w.shutdown().await.unwrap();
-
+        let _ = (w.flush().await.unwrap(), w.shutdown().await.unwrap());
         let text = String::from_utf8(w.inner.bytes).unwrap();
         let lines: Vec<&str> = text.lines().collect();
-        assert_eq!(lines.len(), 4, "{text}");
         let v0: Value = serde_json::from_str(lines[0]).unwrap();
         assert_eq!(
-            (&v0["jsonrpc"], v0.get("id"), &v0["error"]["code"], &v0["error"]["message"]),
-            (&Value::from("2.0"), Some(&Value::Null), &Value::from(-32600), &Value::from("Invalid request"))
+            (lines.len(), &v0["jsonrpc"], v0.get("id"), &v0["error"]["code"], &v0["error"]["message"]),
+            (
+                4,
+                &Value::from("2.0"),
+                Some(&Value::Null),
+                &Value::from(-32600),
+                &Value::from("Invalid request")
+            )
         );
-        assert_eq!(&lines[1..], [with_id.trim_end(), normal.trim_end(), note.trim_end()]);
+        assert_eq!(lines[1..], frames[1..].iter().map(|s| s.trim_end()).collect::<Vec<_>>());
     }
 
     struct TestSession {
@@ -171,7 +174,6 @@ mod tests {
         r: BufReader<DuplexStream>,
         serve: tokio::task::JoinHandle<()>,
     }
-
     impl TestSession {
         fn start(dir: &std::path::Path) -> Self {
             use rmcp::ServiceExt;
@@ -183,24 +185,22 @@ mod tests {
                 published_weights: None,
             };
             let server = crate::FoloMcp::new(std::sync::Arc::new(folo_server::MockStore::new()), None, opts);
-            let (client_w, server_r) = tokio::io::duplex(64 * 1024);
-            let (server_w, client_r) = tokio::io::duplex(64 * 1024);
+            let ((cw, sr), (sw, cr)) = (tokio::io::duplex(64 * 1024), tokio::io::duplex(64 * 1024));
             let serve = tokio::spawn(async move {
-                let running = server.serve((server_r, ErrorIdWriter::new(server_w))).await.unwrap();
-                let _ = running.waiting().await;
+                let _ = server.serve((sr, ErrorIdWriter::new(sw))).await.unwrap().waiting().await;
             });
-            Self { w: client_w, r: BufReader::new(client_r), serve }
+            Self { w: cw, r: BufReader::new(cr), serve }
         }
-
         async fn rpc(&mut self, msg: &str) -> Value {
-            self.w.write_all(msg.as_bytes()).await.unwrap();
-            self.w.write_all(b"\n").await.unwrap();
-            self.w.flush().await.unwrap();
+            let _ = (
+                self.w.write_all(msg.as_bytes()).await.unwrap(),
+                self.w.write_all(b"\n").await.unwrap(),
+                self.w.flush().await.unwrap(),
+            );
             let mut line = String::new();
             self.r.read_line(&mut line).await.unwrap();
             serde_json::from_str(&line).unwrap()
         }
-
         async fn finish(self) {
             drop(self.w);
             self.serve.await.unwrap();
@@ -211,12 +211,10 @@ mod tests {
     async fn malformed_tool_params_return_invalid_params_over_real_rmcp_session() {
         let home = folo_test_support::TestDir::new("mcp-stdio-invalid-params");
 
-        // 2025-11-25 session
         let mut s = TestSession::start(home.path());
         assert!(s.rpc(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"test","version":"1"}}}"#).await.get("result").is_some());
         s.w.write_all(b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n").await.unwrap();
         s.w.flush().await.unwrap();
-
         for (id, msg, want) in [
             (
                 2,
@@ -237,46 +235,27 @@ mod tests {
         assert!(s.rpc(r#"{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"folo_info","arguments":{}}}"#).await.get("result").is_some());
         s.finish().await;
 
-        // 2026-07-28 inline session
         let mut s = TestSession::start(home.path());
         let meta = r#""_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientInfo":{"name":"test","version":"1"},"io.modelcontextprotocol/clientCapabilities":{}}"#;
-        assert!(s.rpc(&format!(r#"{{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{{{meta},"name":"folo_info","arguments":{{}}}}}}"#)).await.get("result").is_some());
-        for (msg, want) in [
-            (format!(r#"{{"jsonrpc":"2.0","id":10,"method":"ping","params":{{{meta}}}}}"#), -32601),
-            (
-                format!(
-                    r#"{{"jsonrpc":"2.0","id":11,"method":"resources/subscribe","params":{{{meta},"uri":123}}}}"#
-                ),
-                -32601,
-            ),
-            (
-                format!(
-                    r#"{{"jsonrpc":"2.0","id":12,"method":"tools/call","params":{{{meta},"name":"folo_info","arguments":[]}}}}"#
-                ),
-                -32602,
-            ),
-            (
-                format!(
-                    r#"{{"jsonrpc":"2.0","id":13,"method":"subscriptions/listen","params":{{{meta},"notifications":"bad"}}}}"#
-                ),
-                -32602,
-            ),
-            (
-                format!(
-                    r#"{{"jsonrpc":"2.0","id":15,"method":"resources/read","params":{{{meta},"uri":123}}}}"#
-                ),
-                -32602,
-            ),
-        ] {
-            let r = s.rpc(&msg).await;
-            assert_eq!(r["error"]["code"], want, "{r}");
-        }
+        let call = |id: u32, m: &str, extra: &str| {
+            format!(r#"{{"jsonrpc":"2.0","id":{id},"method":"{m}","params":{{{meta}{extra}}}}}"#)
+        };
         assert!(
-            s.rpc(&format!(r#"{{"jsonrpc":"2.0","id":14,"method":"server/discover","params":{{{meta}}}}}"#))
+            s.rpc(&call(9, "tools/call", r#","name":"folo_info","arguments":{}"#))
                 .await
                 .get("result")
                 .is_some()
         );
+        for (id, m, extra, want) in [
+            (10, "ping", "", -32601),
+            (11, "resources/subscribe", r#","uri":123"#, -32601),
+            (12, "tools/call", r#","name":"folo_info","arguments":[]"#, -32602),
+            (13, "subscriptions/listen", r#","notifications":"bad""#, -32602),
+            (15, "resources/read", r#","uri":123"#, -32602),
+        ] {
+            assert_eq!(s.rpc(&call(id, m, extra)).await["error"]["code"], want);
+        }
+        assert!(s.rpc(&call(14, "server/discover", "")).await.get("result").is_some());
         s.finish().await;
     }
 }

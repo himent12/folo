@@ -416,33 +416,22 @@ pub(crate) fn capped_world_run_resource(
     run: folo_api::WorldRun,
     mut metrics: folo_api::WorldRunMetrics,
 ) -> Value {
-    let steps_total = metrics.steps.len();
-    let epochs_total = metrics.epochs.len();
-    if metrics.steps.len() > WORLD_RUN_RESOURCE_MAX_STEPS {
-        let drop = metrics.steps.len() - WORLD_RUN_RESOURCE_MAX_STEPS;
-        metrics.steps.drain(..drop);
-    }
-    if metrics.epochs.len() > WORLD_RUN_RESOURCE_MAX_EPOCHS {
-        let drop = metrics.epochs.len() - WORLD_RUN_RESOURCE_MAX_EPOCHS;
-        metrics.epochs.drain(..drop);
-    }
+    let (steps_total, epochs_total) = (metrics.steps.len(), metrics.epochs.len());
+    metrics.steps.drain(..steps_total.saturating_sub(WORLD_RUN_RESOURCE_MAX_STEPS));
+    metrics.epochs.drain(..epochs_total.saturating_sub(WORLD_RUN_RESOURCE_MAX_EPOCHS));
     let build = |r: &folo_api::WorldRun, m: &folo_api::WorldRunMetrics| {
-        let truncated = m.steps.len() < steps_total || m.epochs.len() < epochs_total;
         json!({
-            "run": r,
-            "metrics": m,
+            "run": r, "metrics": m,
             "metrics_total": { "steps": steps_total, "epochs": epochs_total },
-            "metrics_truncated": truncated,
+            "metrics_truncated": m.steps.len() < steps_total || m.epochs.len() < epochs_total,
         })
     };
     let mut val = build(&run, &metrics);
     while serde_json::to_vec(&val).map_or(usize::MAX, |b| b.len()) > MAX_WORLD_RUN_RESOURCE_BYTES {
         if metrics.steps.len() > 1 {
-            let cut = (metrics.steps.len() / 2).max(1);
-            metrics.steps.drain(..cut);
+            metrics.steps.drain(..(metrics.steps.len() / 2).max(1));
         } else if metrics.epochs.len() > 1 {
-            let cut = (metrics.epochs.len() / 2).max(1);
-            metrics.epochs.drain(..cut);
+            metrics.epochs.drain(..(metrics.epochs.len() / 2).max(1));
         } else {
             break;
         }
@@ -862,12 +851,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn cancelled_setup_releases_its_event_streams() {
+    async fn watchers_and_cancelled_setup_release_event_streams() {
         let (tx, _) = tokio::sync::broadcast::channel::<folo_api::RunEvent>(4);
         let tx2 = tx.clone();
-        let uris = vec![FoloUri::Run("a".into()), FoloUri::Run("b".into())];
         let setup = tokio::spawn(async move {
-            follow_with(&uris, |id| {
+            follow_with(&[FoloUri::Run("a".into()), FoloUri::Run("b".into())], |id| {
                 let events = tx2.subscribe();
                 async move {
                     if id == "b" {
@@ -886,23 +874,7 @@ mod tests {
         setup.abort();
         assert!(setup.await.is_err_and(|e| e.is_cancelled()));
         wait_until(|| tx.receiver_count() == 0, "the first forwarder leaked").await;
-    }
 
-    #[tokio::test]
-    async fn folo_info_reports_capabilities() {
-        use folo_server::mock::MockTensorCores;
-        for (tc, amp) in [(MockTensorCores::On, true), (MockTensorCores::None, false)] {
-            let store = Arc::new(MockStore::new().with_tensor_cores(tc));
-            let want = store.capabilities();
-            let home = TestDir::new("mcp-info");
-            let info = test_server(store, &home, false).inner.info().await.unwrap();
-            assert_eq!((&info.capabilities, info.capabilities.as_ref().unwrap().amp.available), (&want, amp));
-            assert!(serde_json::to_value(&info).unwrap()["capabilities"]["amp"].get("reason").is_some());
-        }
-    }
-
-    #[tokio::test]
-    async fn dropped_watchers_release_their_event_streams() {
         let (store, home) = (Arc::new(MockStore::new()), TestDir::new("mcp-watch"));
         let server = test_server(store.clone(), &home, false);
         let watch =
@@ -916,29 +888,36 @@ mod tests {
         wait_until(|| store.hub_state("run_3c02").0 == 0, "event streams leaked").await;
     }
 
-    #[test]
-    fn get_info_instructions_only_advertise_available_tools_and_prompts() {
+    #[tokio::test]
+    async fn folo_info_capabilities_and_mode_specific_instructions() {
+        use folo_server::mock::MockTensorCores;
         use std::collections::HashSet;
+        let home = TestDir::new("mcp-info");
+        for (tc, amp) in [(MockTensorCores::On, true), (MockTensorCores::None, false)] {
+            let store = Arc::new(MockStore::new().with_tensor_cores(tc));
+            let want = store.capabilities();
+            let info = test_server(store, &home, false).inner.info().await.unwrap();
+            assert_eq!((&info.capabilities, info.capabilities.as_ref().unwrap().amp.available), (&want, amp));
+            assert!(serde_json::to_value(&info).unwrap()["capabilities"]["amp"].get("reason").is_some());
+        }
         let all_tools: HashSet<&str> = tools::TOOLS.iter().map(|t| t.name).collect();
-        let all_prompts: Vec<String> = prompts::list(false).into_iter().map(|p| p.name).collect();
-        let all_prompts_set: HashSet<&str> = all_prompts.iter().map(String::as_str).collect();
-        let home = TestDir::new("mcp-info-instructions");
+        let all_prompts: HashSet<String> = prompts::list(false).into_iter().map(|p| p.name).collect();
         for read_only in [false, true] {
             let text = test_server(Arc::new(MockStore::new()), &home, read_only)
                 .get_info()
                 .instructions
                 .expect("instructions");
             let listed_tools: HashSet<&str> = tools::listed(read_only).map(|t| t.name).collect();
-            let listed_prompts: Vec<String> = prompts::list(read_only).into_iter().map(|p| p.name).collect();
-            let listed_prompts_set: HashSet<&str> = listed_prompts.iter().map(String::as_str).collect();
+            let listed_prompts: HashSet<String> =
+                prompts::list(read_only).into_iter().map(|p| p.name).collect();
             let (mut n_tools, mut n_prompts) = (0usize, 0usize);
             for tok in text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')) {
                 if all_tools.contains(tok) {
                     assert!(listed_tools.contains(tok));
                     n_tools += 1;
                 }
-                if all_prompts_set.contains(tok) {
-                    assert!(listed_prompts_set.contains(tok));
+                if all_prompts.contains(tok) {
+                    assert!(listed_prompts.contains(tok));
                     n_prompts += 1;
                 }
             }

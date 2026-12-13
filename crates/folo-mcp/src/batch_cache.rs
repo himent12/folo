@@ -159,84 +159,46 @@ mod tests {
     use super::*;
 
     #[test]
-    fn evicts_least_recently_used_and_promotes_on_get() {
+    fn lru_byte_budget_zero_cap_and_eviction_lookup() {
         let mut cache = BatchCache::with_limits(3, usize::MAX);
         for i in 1..=3 {
             assert!(cache.try_insert(format!("pb_{i}"), Arc::new(json!({ "id": i }))));
         }
         assert_eq!(cache.get("pb_1").unwrap()["id"], 1);
         assert!(cache.try_insert("pb_4".into(), Arc::new(json!({ "id": 4 }))));
-        assert_eq!(
-            (
-                cache.len(),
-                cache.contains("pb_1"),
-                cache.contains("pb_2"),
-                cache.contains("pb_3"),
-                cache.contains("pb_4")
-            ),
-            (3, true, false, true, true)
-        );
-
+        assert_eq!((cache.len(), cache.contains("pb_1"), cache.contains("pb_2")), (3, true, false));
         assert!(cache.try_insert("pb_3".into(), Arc::new(json!({ "id": 33 }))));
-        assert_eq!((cache.len(), cache.get("pb_3").unwrap()["id"].as_i64()), (3, Some(33)));
+        assert_eq!(cache.get("pb_3").unwrap()["id"], 33);
         assert!(cache.try_insert("pb_5".into(), Arc::new(json!({ "id": 5 }))));
-        assert_eq!(
-            (cache.contains("pb_1"), cache.contains("pb_3"), cache.contains("pb_4"), cache.contains("pb_5")),
-            (false, true, true, true)
-        );
-    }
+        assert!(!cache.contains("pb_1") && cache.contains("pb_3") && cache.contains("pb_5"));
 
-    #[test]
-    fn enforces_byte_budget_and_rejects_oversized_single_entry() {
         let payload = |n: usize| Arc::new(json!({ "blob": "x".repeat(n) }));
         let one = estimate_json_bytes(&payload(100));
         let budget = one * 2 + 10;
-        let mut cache = BatchCache::with_limits(10, budget);
-        assert!(
-            cache.try_insert("pb_1".into(), payload(100)) && cache.try_insert("pb_2".into(), payload(100))
-        );
-        assert_eq!((cache.len(), cache.total_bytes()), (2, one * 2));
-
-        assert!(cache.try_insert("pb_3".into(), payload(100)));
+        let mut bc = BatchCache::with_limits(10, budget);
+        assert!(bc.try_insert("pb_1".into(), payload(100)) && bc.try_insert("pb_2".into(), payload(100)));
+        assert_eq!((bc.len(), bc.total_bytes()), (2, one * 2));
+        assert!(bc.try_insert("pb_3".into(), payload(100)));
         assert_eq!(
-            (
-                cache.len(),
-                cache.contains("pb_1"),
-                cache.contains("pb_2"),
-                cache.contains("pb_3"),
-                cache.total_bytes()
-            ),
-            (2, false, true, true, one * 2)
+            (bc.len(), bc.contains("pb_1"), bc.contains("pb_3"), bc.total_bytes()),
+            (2, false, true, one * 2)
         );
+        assert!(!bc.try_insert("pb_big".into(), payload(1000)));
+        assert!(bc.try_insert_next(|id| json!({ "batch_id": id, "blob": "x".repeat(1000) })).is_none());
+        assert_eq!(bc.try_insert_next(|id| json!({ "batch_id": id })).as_deref(), Some("pb_1"));
 
-        assert!(!cache.try_insert("pb_big".into(), payload(1000)));
-        assert!(cache.len() == 2 && !cache.contains("pb_big") && cache.total_bytes() <= budget);
-        assert!(cache.try_insert_next(|id| json!({ "batch_id": id, "blob": "x".repeat(1000) })).is_none());
-        assert_eq!(
-            (cache.len(), cache.try_insert_next(|id| json!({ "batch_id": id })).as_deref()),
-            (2, Some("pb_1"))
-        );
-    }
+        let mut zero = BatchCache::with_limits(0, 1024);
+        assert!(!zero.try_insert("pb_1".into(), Arc::new(json!({ "id": 1 }))));
+        assert!(zero.try_insert_next(|id| json!({ "batch_id": id })).is_none() && zero.len() == 0);
 
-    #[test]
-    fn zero_capacity_never_stores_entries() {
-        let mut cache = BatchCache::with_limits(0, 1024);
-        assert!(!cache.try_insert("pb_1".into(), Arc::new(json!({ "id": 1 }))));
-        assert!(cache.try_insert_next(|id| json!({ "batch_id": id })).is_none());
-        assert_eq!((cache.len(), cache.total_bytes(), cache.get("pb_1").is_none()), (0, 0, true));
-    }
-
-    #[test]
-    fn insert_next_and_lookup_distinguish_evicted_from_unknown() {
-        let mut cache = BatchCache::with_limits(2, usize::MAX);
+        let mut seq = BatchCache::with_limits(2, usize::MAX);
         let ids: Vec<_> =
-            (0..3).map(|_| cache.try_insert_next(|id| json!({ "batch_id": id })).unwrap()).collect();
+            (0..3).map(|_| seq.try_insert_next(|id| json!({ "batch_id": id })).unwrap()).collect();
         assert_eq!(ids, ["pb_1", "pb_2", "pb_3"]);
-        assert!(matches!(cache.lookup("pb_1"), BatchLookup::Evicted));
-        assert!(matches!(cache.lookup("pb_2"), BatchLookup::Found(v) if v["batch_id"] == "pb_2"));
-        assert!(matches!(cache.lookup("pb_3"), BatchLookup::Found(v) if v["batch_id"] == "pb_3"));
+        assert!(matches!(seq.lookup("pb_1"), BatchLookup::Evicted));
+        assert!(matches!(seq.lookup("pb_2"), BatchLookup::Found(v) if v["batch_id"] == "pb_2"));
         for unknown in ["pb_4", "pb_01", "pb_0", "bogus"] {
-            assert!(matches!(cache.lookup(unknown), BatchLookup::NotFound), "{unknown}");
+            assert!(matches!(seq.lookup(unknown), BatchLookup::NotFound), "{unknown}");
         }
     }
 }

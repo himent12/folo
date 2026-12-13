@@ -7,13 +7,23 @@ use folo_api::{WorldEvalRequest, WorldRun, WorldTrainConfig};
 use folo_server::Store as _;
 use serde_json::json;
 
-use super::{MAX_WORLD_WAIT_SECONDS, POLL_LOCAL, POLL_PROXY, check_limit, trim_vec_budget};
+use super::{MAX_WORLD_WAIT_SECONDS, POLL_LOCAL, POLL_PROXY, check_limit, slice_page};
 use crate::errors::{Error, invalid_arguments};
 use crate::resources::FoloUri;
 use crate::server::Inner;
 use crate::tools::arguments::check_name_at;
 use crate::tools::results::{MAX_RESULT_BYTES, Output, enum_word, out, short, trim_to_budget};
 use crate::types::*;
+
+macro_rules! world_train_opts {
+    (any $a:expr; direct [$($d:ident),*]; opt [$($o:ident),*]; extra [$($e:ident),*]) => {
+        $($a.$d.is_some() ||)* $($a.$o.is_some() ||)* $($a.$e.is_some() ||)* false
+    };
+    (apply $a:expr => $cfg:expr; direct [$($d:ident),*]; opt [$($o:ident),*]) => {
+        $(if let Some(v) = $a.$d { $cfg.$d = v; })*
+        $(if let Some(v) = $a.$o { $cfg.$o = Some(v); })*
+    };
+}
 
 fn world_train_result(run: WorldRun) -> WorldTrainResult {
     let details_uri = FoloUri::WorldRun(run.id.clone()).to_string();
@@ -43,10 +53,9 @@ fn world_run_summary(r: &WorldTrainResult) -> String {
         r.step
     );
     if let Some(b) = &r.best {
-        if let Some(psnr) = b.val_psnr_1step {
-            s.push_str(&format!(", best PSNR {psnr:.1} dB at ep {}", b.epoch));
-        } else {
-            s.push_str(&format!(", best SSIM {:.3} at ep {}", b.val_ssim_1step, b.epoch));
+        match b.val_psnr_1step {
+            Some(psnr) => s.push_str(&format!(", best PSNR {psnr:.1} dB at ep {}", b.epoch)),
+            None => s.push_str(&format!(", best SSIM {:.3} at ep {}", b.val_ssim_1step, b.epoch)),
         }
     }
     if let Some(m) = &r.model_id {
@@ -79,39 +88,16 @@ impl Inner {
                 Err(invalid_arguments("give `dataset_id` to start a world run, or `stop_run_id` to stop one"))
             }
             (None, Some(run_id)) => {
-                if a.name.is_some()
-                    || a.arch.is_some()
-                    || a.epochs.is_some()
-                    || a.batch.is_some()
-                    || a.imgsz.is_some()
-                    || a.width.is_some()
-                    || a.height.is_some()
-                    || a.context_frames.is_some()
-                    || a.rollout_horizon.is_some()
-                    || a.denoise_steps.is_some()
-                    || a.solver.is_some()
-                    || a.lr0.is_some()
-                    || a.optimizer.is_some()
-                    || a.device.is_some()
-                    || a.amp.is_some()
-                    || a.seed.is_some()
-                    || a.predict_reward.is_some()
-                    || a.predict_done.is_some()
-                    || a.memory_channels.is_some()
-                    || a.bptt_steps.is_some()
-                    || a.self_forcing_prob.is_some()
-                    || a.terminal_oversample.is_some()
-                    || a.cache_ram.is_some()
-                    || a.flip_augment.is_some()
-                    || a.vae_id.is_some()
-                    || a.compute.is_some()
-                    || a.wait.is_some()
-                    || a.wait_seconds.is_some()
-                {
+                if world_train_opts!(any a;
+                    direct [name, arch, epochs, batch, imgsz, context_frames, rollout_horizon, denoise_steps,
+                            solver, lr0, optimizer, device, amp, seed, predict_reward, predict_done,
+                            memory_channels, bptt_steps, cache_ram, flip_augment];
+                    opt [width, height, self_forcing_prob, terminal_oversample, vae_id, compute];
+                    extra [wait, wait_seconds]
+                ) {
                     return Err(invalid_arguments("training options cannot be passed with `stop_run_id`"));
                 }
-                let run = self.blocking(move |s| s.worlds()?.stop_run(&run_id)).await?;
-                let res = world_train_result(run);
+                let res = world_train_result(self.blocking(move |s| s.worlds()?.stop_run(&run_id)).await?);
                 let summary = world_run_summary(&res);
                 out(&res, summary)
             }
@@ -133,101 +119,26 @@ impl Inner {
                 let mut cfg: WorldTrainConfig =
                     serde_json::from_value(json!({ "dataset_id": dataset_id }))
                         .map_err(|e| Error::internal(format!("default WorldTrainConfig: {e}")))?;
-                if let Some(v) = a.name {
-                    cfg.name = v;
-                }
-                if let Some(v) = a.arch {
-                    cfg.arch = v;
-                }
-                if let Some(v) = a.epochs {
-                    cfg.epochs = v;
-                }
-                if let Some(v) = a.batch {
-                    cfg.batch = v;
-                }
-                if let Some(v) = a.imgsz {
-                    cfg.imgsz = v;
-                }
-                if let Some(v) = a.width {
-                    cfg.width = Some(v);
-                }
-                if let Some(v) = a.height {
-                    cfg.height = Some(v);
-                }
-                if let Some(v) = a.context_frames {
-                    cfg.context_frames = v;
-                }
-                if let Some(v) = a.rollout_horizon {
-                    cfg.rollout_horizon = v;
-                }
-                if let Some(v) = a.denoise_steps {
-                    cfg.denoise_steps = v;
-                }
-                if let Some(v) = a.solver {
-                    cfg.solver = v;
-                }
-                if let Some(v) = a.lr0 {
-                    cfg.lr0 = v;
-                }
-                if let Some(v) = a.optimizer {
-                    cfg.optimizer = v;
-                }
-                if let Some(v) = a.device {
-                    cfg.device = v;
-                }
-                if let Some(v) = a.amp {
-                    cfg.amp = v;
-                }
-                if let Some(v) = a.seed {
-                    cfg.seed = v;
-                }
-                if let Some(v) = a.predict_reward {
-                    cfg.predict_reward = v;
-                }
-                if let Some(v) = a.predict_done {
-                    cfg.predict_done = v;
-                }
-                if let Some(v) = a.memory_channels {
-                    cfg.memory_channels = v;
-                }
-                if let Some(v) = a.bptt_steps {
-                    cfg.bptt_steps = v;
-                }
-                if let Some(v) = a.self_forcing_prob {
-                    cfg.self_forcing_prob = Some(v);
-                }
-                if let Some(v) = a.terminal_oversample {
-                    cfg.terminal_oversample = Some(v);
-                }
-                if let Some(v) = a.cache_ram {
-                    cfg.cache_ram = v;
-                }
-                if let Some(v) = a.flip_augment {
-                    cfg.flip_augment = v;
-                }
-                if let Some(v) = a.vae_id {
-                    cfg.vae_id = Some(v);
-                }
                 let is_cloud = a.compute.is_some();
-                if let Some(v) = a.compute {
-                    cfg.compute = Some(v);
-                }
+                world_train_opts!(apply a => cfg;
+                    direct [name, arch, epochs, batch, imgsz, context_frames, rollout_horizon, denoise_steps,
+                            solver, lr0, optimizer, device, amp, seed, predict_reward, predict_done,
+                            memory_channels, bptt_steps, cache_ram, flip_augment];
+                    opt [width, height, self_forcing_prob, terminal_oversample, vae_id, compute]
+                );
                 let mut run = self.blocking(move |s| s.worlds()?.create_run(cfg)).await?;
                 if !is_cloud {
                     self.track_world_run(&run.id);
                 }
 
-                let should_wait = a.wait.unwrap_or(false) || a.wait_seconds.is_some();
-                if should_wait && run.status.is_active() {
-                    let wait_s = a.wait_seconds.unwrap_or(MAX_WORLD_WAIT_SECONDS);
-                    let deadline = Instant::now() + Duration::from_secs(wait_s as u64);
-                    let tokio_deadline = tokio::time::Instant::from_std(deadline);
+                if (a.wait.unwrap_or(false) || a.wait_seconds.is_some()) && run.status.is_active() {
+                    let deadline = Instant::now()
+                        + Duration::from_secs(a.wait_seconds.unwrap_or(MAX_WORLD_WAIT_SECONDS) as u64);
+                    let tokio_dl = tokio::time::Instant::from_std(deadline);
                     let poll = if self.proxy.is_some() { POLL_PROXY } else { POLL_LOCAL };
                     let id = run.id.clone();
                     while run.status.is_active() {
-                        let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
-                            break;
-                        };
+                        let Some(rem) = deadline.checked_duration_since(Instant::now()) else { break };
                         tokio::time::sleep(poll.min(rem)).await;
                         if Instant::now() >= deadline {
                             break;
@@ -235,7 +146,7 @@ impl Inner {
                         let rid = id.clone();
                         let polled = if let Some(proxy) = self.proxy.clone() {
                             let bounded = proxy.until(deadline);
-                            tokio::time::timeout_at(tokio_deadline, async move {
+                            tokio::time::timeout_at(tokio_dl, async move {
                                 tokio::task::spawn_blocking(move || bounded.worlds()?.get_run(&rid))
                                     .await
                                     .map_err(crate::tools::join)?
@@ -243,7 +154,7 @@ impl Inner {
                             .await
                         } else {
                             tokio::time::timeout_at(
-                                tokio_deadline,
+                                tokio_dl,
                                 self.blocking(move |s| s.worlds()?.get_run(&rid)),
                             )
                             .await
@@ -252,7 +163,7 @@ impl Inner {
                             Ok(Ok(next)) => run = next,
                             Ok(Err(e)) if is_wait_deadline_timeout(&e, deadline) => break,
                             Ok(Err(e)) => return Err(e),
-                            Err(_elapsed) => break,
+                            Err(_) => break,
                         }
                     }
                 }
@@ -274,14 +185,13 @@ impl Inner {
                 return Err(invalid_arguments("`epoch` requires `include_samples: true`"));
             }
             let (inc_metrics, inc_samples, ep) = (a.include_metrics, a.include_samples, a.epoch);
-            let rid = id.clone();
             let (run, metrics, samples) = self
                 .blocking(move |s| {
                     let w = s.worlds()?;
-                    let run = w.get_run(&rid)?;
-                    let metrics = if inc_metrics { Some(w.run_metrics(&rid)?) } else { None };
+                    let run = w.get_run(&id)?;
+                    let metrics = inc_metrics.then(|| w.run_metrics(&id)).transpose()?;
                     let samples = if inc_samples {
-                        match w.run_samples(&rid, ep) {
+                        match w.run_samples(&id, ep) {
                             Ok(s) => Some(s),
                             Err(e) if ep.is_none() && e.body.code == "epoch_not_available" => None,
                             Err(e) => return Err(e),
@@ -297,25 +207,17 @@ impl Inner {
                 None => (None, None),
             };
             let mut res = WorldRunsResult {
-                runs: None,
-                total: None,
                 details_uri: Some(FoloUri::WorldRun(run.id.clone()).to_string()),
                 run: Some(run),
                 last_step,
                 epochs,
                 samples,
+                ..Default::default()
             };
             trim_to_budget(&mut res, MAX_RESULT_BYTES, |r| {
-                if let Some(eps) = r.epochs.as_mut()
-                    && eps.len() > 1
-                {
-                    eps.remove(0);
-                    return true;
-                }
-                false
+                r.epochs.as_mut().filter(|eps| eps.len() > 1).map(|eps| eps.remove(0)).is_some()
             });
-            let r = res.run.as_ref().unwrap();
-            let summary = world_run_summary(&world_train_result(r.clone()));
+            let summary = world_run_summary(&world_train_result(res.run.as_ref().unwrap().clone()));
             return out(&res, summary);
         }
         if a.include_metrics || a.include_samples || a.epoch.is_some() {
@@ -327,23 +229,9 @@ impl Inner {
         if let Some(st) = a.status {
             all.retain(|r| r.status == st);
         }
-        let total = all.len() as u64;
-        let skip = usize::try_from(offset).unwrap_or(usize::MAX);
-        let mut items: Vec<WorldRun> = all.into_iter().skip(skip).take(limit as usize).collect();
-        trim_vec_budget(&mut items);
+        let (items, total) = slice_page(all, offset, limit);
         let summary = format!("{} of {total} world run(s)", items.len());
-        out(
-            &WorldRunsResult {
-                runs: Some(items),
-                total: Some(total),
-                run: None,
-                last_step: None,
-                epochs: None,
-                samples: None,
-                details_uri: None,
-            },
-            summary,
-        )
+        out(&WorldRunsResult { runs: Some(items), total: Some(total), ..Default::default() }, summary)
     }
 
     pub(crate) async fn world_eval(&self, a: WorldEvalArgs) -> Result<Output, Error> {
@@ -394,14 +282,10 @@ impl Inner {
                     model.denoise_steps
                 )
             };
-            return out(&WorldModelsResult { models: None, total: None, model: Some(model) }, summary);
+            return out(&WorldModelsResult { model: Some(model), ..Default::default() }, summary);
         }
-        let all = self.blocking(|s| s.worlds()?.list_models()).await?;
-        let total = all.len() as u64;
-        let skip = usize::try_from(offset).unwrap_or(usize::MAX);
-        let mut items: Vec<folo_api::WorldModel> = all.into_iter().skip(skip).take(limit as usize).collect();
-        trim_vec_budget(&mut items);
+        let (items, total) = slice_page(self.blocking(|s| s.worlds()?.list_models()).await?, offset, limit);
         let summary = format!("{} of {total} world model(s)", items.len());
-        out(&WorldModelsResult { models: Some(items), total: Some(total), model: None }, summary)
+        out(&WorldModelsResult { models: Some(items), total: Some(total), ..Default::default() }, summary)
     }
 }

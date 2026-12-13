@@ -18,6 +18,7 @@ use folo_server::bench::{Benches, CreateGeneratedBench};
 use folo_server::store::{FEATURE_BENCH_GENERATED_SOURCE, FEATURE_BENCH_UPLOAD_SAFE};
 use http::StatusCode;
 
+pub(crate) use ops::summary;
 pub use ops::{Contestant, MAX_PART_BOXES, read_predictions};
 
 use crate::errors::Error;

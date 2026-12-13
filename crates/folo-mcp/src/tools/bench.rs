@@ -34,24 +34,23 @@ const FIT: usize = MAX_RESULT_BYTES - 1024;
 const GRACE: Duration = Duration::from_secs(5);
 /// Ends the summary of an entry whose text was cut: where the whole text is.
 const ENTRY_CUT: &str = " (long text cut; GET /api/bench/benchmarks/{id}/entries/{entry_id} has it whole)";
-/// The tools `--confine` refuses: all of them, see [`refuse_confined`].
-const BENCH_TOOLS: [&str; 9] = [
-    "bench_catalog",
-    "list_benchmarks",
-    "get_benchmark",
-    "create_benchmark",
-    "delete_benchmark",
-    "start_bench_entry",
-    "bench_entry",
-    "stop_bench_entry",
-    "compare_bench_entries",
-];
-
 /// With `--confine`, refuses a benchmark tool. A benchmark's files (its frozen images, its entries, the weights a
 /// model entry loads) are read, written and deleted by the store without the confinement's checks, and through a
 /// server they are out of its reach, so the one rule that holds in both modes is not to offer them.
 pub(super) fn refuse_confined(tool: &str, confine: bool) -> Result<(), Error> {
-    if !confine || !BENCH_TOOLS.contains(&tool) {
+    let is_bench = matches!(
+        tool,
+        "bench_catalog"
+            | "list_benchmarks"
+            | "get_benchmark"
+            | "create_benchmark"
+            | "delete_benchmark"
+            | "start_bench_entry"
+            | "bench_entry"
+            | "stop_bench_entry"
+            | "compare_bench_entries"
+    );
+    if !confine || !is_bench {
         return Ok(());
     }
     Err(not_supported(
@@ -188,17 +187,7 @@ impl Inner {
             r.plan.conditions.len()
         );
         // The summary of list_benchmarks (get_benchmark has the rest): a small schema for every session to carry.
-        let made = BenchSummary {
-            id: r.id,
-            name: r.name,
-            source_name: r.source_name,
-            images: r.images,
-            num_classes: r.classes.len(),
-            conditions: r.plan.conditions.len(),
-            entries: 0,
-            best: None,
-            active: false,
-        };
+        let made = crate::bench::summary(r);
         out(&made, summary)
     }
 

@@ -17,27 +17,6 @@ struct TestStore {
     get_calls: AtomicUsize,
 }
 
-impl TestStore {
-    fn flaky() -> Self {
-        Self {
-            inner: folo_server::MockStore::new(),
-            override_ds: None,
-            fail_first_get: true,
-            forbid_walk: false,
-            get_calls: AtomicUsize::new(0),
-        }
-    }
-    fn spy(ds: Dataset) -> Self {
-        Self {
-            inner: folo_server::MockStore::new(),
-            override_ds: Some(ds),
-            fail_first_get: false,
-            forbid_walk: true,
-            get_calls: AtomicUsize::new(0),
-        }
-    }
-}
-
 macro_rules! delegate_inner {
     ($($fn:ident($($arg:ident : $ty:ty),*) -> $ret:ty;)*) => {
         $(fn $fn(&self $(, $arg: $ty)*) -> $ret { self.inner.$fn($($arg),*) })*
@@ -52,20 +31,16 @@ impl Store for TestStore {
         if self.override_ds.is_some() { vec![] } else { self.inner.gpus() }
     }
     fn list_datasets(&self) -> Result<Vec<Dataset>, Error> {
-        match &self.override_ds {
-            Some(ds) => Ok(vec![ds.clone()]),
-            None => self.inner.list_datasets(),
-        }
+        self.override_ds.as_ref().map_or_else(|| self.inner.list_datasets(), |ds| Ok(vec![ds.clone()]))
     }
     fn get_dataset(&self, id: &str) -> Result<Dataset, Error> {
-        let n = self.get_calls.fetch_add(1, Ordering::SeqCst);
-        if self.fail_first_get && n == 0 {
+        if self.fail_first_get && self.get_calls.fetch_add(1, Ordering::SeqCst) == 0 {
             return Err(Error::new(StatusCode::BAD_GATEWAY, "server_unreachable", "temporary outage"));
         }
-        match &self.override_ds {
-            Some(ds) => Ok(ds.clone()),
-            None => self.inner.get_dataset(id),
+        if !self.fail_first_get {
+            self.get_calls.fetch_add(1, Ordering::SeqCst);
         }
+        self.override_ds.as_ref().map_or_else(|| self.inner.get_dataset(id), |ds| Ok(ds.clone()))
     }
     fn list_images(&self, id: &str, q: &ImageQuery) -> Result<ImagePage, Error> {
         assert!(!self.forbid_walk, "outside dataset must fail before list_images");
@@ -98,24 +73,21 @@ impl Store for TestStore {
 }
 
 #[test]
-fn labels_follow_yolo_beside_images_and_mirror_rules() {
-    let dir = folo_test_support::TestDir::new("mcp-confine-label-paths");
+fn label_paths_local_urls_push_parent_and_map_denied() {
+    let dir = folo_test_support::TestDir::new("mcp-confine-helpers");
     let ds = dir.join("images").join("birds");
     std::fs::create_dir_all(&ds).unwrap();
     let lp = LabelPaths::new(&ds);
     assert_eq!(lp.of(&ds.join("a.jpg")), ds.join("a.txt"));
-    assert_eq!(
-        lp.of(&ds.join("images").join("train").join("a.jpg")),
-        ds.join("labels").join("train").join("a.txt")
-    );
+    assert_eq!(lp.of(&ds.join("images/train/a.jpg")), ds.join("labels/train/a.txt"));
 
     let mirror = dir.join("labels").join("birds");
     std::fs::create_dir_all(&mirror).unwrap();
     assert_eq!(LabelPaths::new(&ds).of(&ds.join("a.jpg")), mirror.join("a.txt"));
 
-    let nested_images = dir.join("images").join("images");
-    std::fs::create_dir_all(&nested_images).unwrap();
-    let dotdot_root = nested_images.join("..").join("birds");
+    let nested = dir.join("images/images");
+    std::fs::create_dir_all(&nested).unwrap();
+    let dotdot_root = nested.join("..").join("birds");
     assert_eq!(LabelPaths::new(&dotdot_root).of(&dotdot_root.join("a.jpg")), mirror.join("a.txt"));
     std::fs::remove_dir(&mirror).unwrap();
     assert_eq!(LabelPaths::new(&dotdot_root).of(&dotdot_root.join("a.jpg")), ds.join("a.txt"));
@@ -131,16 +103,12 @@ fn labels_follow_yolo_beside_images_and_mirror_rules() {
         let linked_root = dir.join("work/current/../images/birds");
         let linked_img = linked_root.join("a.jpg");
         let canon_img = std::fs::canonicalize(release.join("images/birds")).unwrap().join("a.jpg");
-        let canon_mirror =
-            std::fs::canonicalize(&release).unwrap().join("labels").join("birds").join("a.txt");
+        let canon_mirror = std::fs::canonicalize(&release).unwrap().join("labels/birds/a.txt");
         assert_eq!(LabelPaths::new(&linked_root).of(&linked_img), canon_img.with_extension("txt"));
         std::fs::create_dir_all(release.join("labels/birds")).unwrap();
         assert_eq!(LabelPaths::new(&linked_root).of(&linked_img), canon_mirror);
     }
-}
 
-#[test]
-fn local_url_detection_covers_loopback_unspecified_and_remote_hosts() {
     for local in [
         "http://127.0.0.1:7878",
         "HTTP://127.0.0.1:7878",
@@ -172,49 +140,48 @@ fn local_url_detection_covers_loopback_unspecified_and_remote_hosts() {
     ] {
         assert!(!is_local_url(remote), "expected remote: {remote}");
     }
-}
 
-#[test]
-fn push_parent_preserves_root_and_leading_relative_parents() {
     let root = PathBuf::from(if cfg!(windows) { r"C:\" } else { "/" });
     let mut at_root = root.clone();
     push_parent(&mut at_root);
     assert_eq!(at_root, root);
-
     let mut rel = PathBuf::from("..");
     push_parent(&mut rel);
     assert_eq!(rel, PathBuf::from("../.."));
     rel.push("a");
     assert_eq!(rel, PathBuf::from("../../a"));
-}
 
-#[test]
-fn denied_reads_become_path_outside_data_dir() {
     let e = Error::internal(format!("reading x: x {}", folo_data::guard::DENIED));
-    assert_eq!(map_denied(e).body.code, "path_outside_data_dir");
-    assert_eq!(map_denied(Error::internal("other")).body.code, "internal");
+    assert_eq!(
+        (map_denied(e).body.code.as_str(), map_denied(Error::internal("other")).body.code.as_str()),
+        ("path_outside_data_dir", "internal")
+    );
 }
 
 #[test]
-fn dataset_does_not_cache_transient_store_errors() {
-    let dir = folo_test_support::TestDir::new("mcp-confine-transient");
-    let c = Confinement::new(PathPolicy { data_dir: dir.to_path_buf(), confine: true }, None);
-    let store = TestStore::flaky();
-    let id = store.list_datasets().unwrap().remove(0).id;
-
-    assert_eq!(c.dataset(&store, &id).unwrap_err().body.code, "server_unreachable");
-    assert!(c.dataset(&store, &id).is_ok() && store.get_calls.load(Ordering::SeqCst) == 2);
-    assert!(c.dataset(&store, &id).is_ok() && store.get_calls.load(Ordering::SeqCst) == 2);
-}
-
-#[test]
-fn local_proxy_confinement_validates_before_get_dataset_and_rejects_invalid_local_format() {
-    let root = folo_test_support::TestDir::new("mcp-confine-precheck");
+fn confinement_caching_local_proxy_precheck_and_symlinks() {
+    let root = folo_test_support::TestDir::new("mcp-confine-store");
     let (data_dir, outside) = (root.join("data"), root.join("outside"));
     let (ds_dir, empty_dir) = (data_dir.join("ds"), data_dir.join("not_a_dataset"));
     for d in [outside.join("images/train"), ds_dir.clone(), empty_dir.clone()] {
         std::fs::create_dir_all(&d).unwrap();
     }
+
+    // Transient store errors are not cached.
+    let c_emb = Confinement::new(PathPolicy { data_dir: data_dir.clone(), confine: true }, None);
+    let flaky = TestStore {
+        inner: folo_server::MockStore::new(),
+        override_ds: None,
+        fail_first_get: true,
+        forbid_walk: false,
+        get_calls: AtomicUsize::new(0),
+    };
+    let id = flaky.list_datasets().unwrap().remove(0).id;
+    assert_eq!(c_emb.dataset(&flaky, &id).unwrap_err().body.code, "server_unreachable");
+    assert!(c_emb.dataset(&flaky, &id).is_ok() && flaky.get_calls.load(Ordering::SeqCst) == 2);
+    assert!(c_emb.dataset(&flaky, &id).is_ok() && flaky.get_calls.load(Ordering::SeqCst) == 2);
+
+    // Local proxy validates before get_dataset and rejects invalid local format.
     image::RgbImage::from_pixel(8, 8, image::Rgb([1, 2, 3]))
         .save(outside.join("images/train/a.png"))
         .unwrap();
@@ -223,55 +190,54 @@ fn local_proxy_confinement_validates_before_get_dataset_and_rejects_invalid_loca
         format!("path: {}\ntrain: images/train\nnames: [box]\n", folo_api::json::path(&outside)),
     )
     .unwrap();
-
     let proxy = Arc::new(HttpStore::new("http://127.0.0.1:9", None));
-    let c = Confinement::new(PathPolicy { data_dir, confine: true }, Some(proxy));
+    let c = Confinement::new(PathPolicy { data_dir: data_dir.clone(), confine: true }, Some(proxy));
     assert_eq!(
         c.pre_register_local(&empty_dir, DatasetFormat::Auto).unwrap_err().body.code,
         "unknown_format"
     );
 
-    let spy = TestStore::spy(Dataset {
-        id: "ds_evil".into(),
-        name: "evil".into(),
-        path: folo_api::json::path(&ds_dir),
-        format: DatasetFormat::Yolo,
-        classes: vec!["box".into()],
-        splits: Splits { train: 1, val: 0, test: 0 },
-        created: "2026-01-01T00:00:00Z".into(),
-        stats: None,
-        revision: None,
-    });
+    let spy = TestStore {
+        inner: folo_server::MockStore::new(),
+        override_ds: Some(Dataset {
+            id: "ds_evil".into(),
+            name: "evil".into(),
+            path: folo_api::json::path(&ds_dir),
+            format: DatasetFormat::Yolo,
+            classes: vec!["box".into()],
+            splits: Splits { train: 1, val: 0, test: 0 },
+            created: "2026-01-01T00:00:00Z".into(),
+            stats: None,
+            revision: None,
+        }),
+        fail_first_get: false,
+        forbid_walk: true,
+        get_calls: AtomicUsize::new(0),
+    };
     assert_eq!(c.dataset(&spy, "ds_evil").unwrap_err().body.code, "path_outside_data_dir");
     assert_eq!(spy.get_calls.load(Ordering::SeqCst), 0);
-}
 
-#[cfg(unix)]
-#[test]
-fn discovery_candidates_and_canonical_signature_catch_symlinks_escaping_data_dir() {
-    let root = folo_test_support::TestDir::new("mcp-confine-symlinks");
-    let (data_dir, outside) = (root.join("data"), root.join("outside"));
-    let ds = data_dir.join("decoy");
-    for d in [ds.join("images/train"), ds.join("labels/train"), outside.clone()] {
-        std::fs::create_dir_all(&d).unwrap();
+    #[cfg(unix)]
+    {
+        let decoy = data_dir.join("decoy");
+        for d in [decoy.join("images/train"), decoy.join("labels/train")] {
+            std::fs::create_dir_all(&d).unwrap();
+        }
+        image::RgbImage::from_pixel(8, 8, image::Rgb([1, 2, 3]))
+            .save(decoy.join("images/train/a.png"))
+            .unwrap();
+        std::fs::write(decoy.join("labels/train/a.txt"), "0 0.5 0.5 0.4 0.4\n").unwrap();
+        std::fs::write(outside.join("secret.yaml"), "names: [leaked]\n").unwrap();
+        std::os::unix::fs::symlink(outside.join("secret.yaml"), decoy.join("custom.yaml")).unwrap();
+        assert_eq!(
+            c.pre_register_local(&decoy, DatasetFormat::Auto).unwrap_err().body.code,
+            "path_outside_data_dir"
+        );
+        std::fs::remove_file(decoy.join("custom.yaml")).unwrap();
+        assert!(c.canonical_signature(std::slice::from_ref(&decoy)).is_some());
+        let moved = outside.join("train_copy");
+        std::fs::rename(decoy.join("images/train"), &moved).unwrap();
+        std::os::unix::fs::symlink(&moved, decoy.join("images/train")).unwrap();
+        assert!(c.canonical_signature(&[decoy]).is_none());
     }
-    image::RgbImage::from_pixel(8, 8, image::Rgb([1, 2, 3])).save(ds.join("images/train/a.png")).unwrap();
-    std::fs::write(ds.join("labels/train/a.txt"), "0 0.5 0.5 0.4 0.4\n").unwrap();
-    std::fs::write(outside.join("secret.yaml"), "names: [leaked]\n").unwrap();
-
-    let proxy = Arc::new(HttpStore::new("http://127.0.0.1:9", None));
-    let c = Confinement::new(PathPolicy { data_dir, confine: true }, Some(proxy));
-
-    std::os::unix::fs::symlink(outside.join("secret.yaml"), ds.join("custom.yaml")).unwrap();
-    assert_eq!(
-        c.pre_register_local(&ds, DatasetFormat::Auto).unwrap_err().body.code,
-        "path_outside_data_dir"
-    );
-    std::fs::remove_file(ds.join("custom.yaml")).unwrap();
-
-    assert!(c.canonical_signature(std::slice::from_ref(&ds)).is_some());
-    let moved = outside.join("train_copy");
-    std::fs::rename(ds.join("images/train"), &moved).unwrap();
-    std::os::unix::fs::symlink(&moved, ds.join("images/train")).unwrap();
-    assert!(c.canonical_signature(&[ds]).is_none());
 }

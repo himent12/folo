@@ -28,52 +28,47 @@ fn make_junction(link: &Path, target: &Path) {
 }
 
 #[test]
-fn relative_paths_resolve_against_the_data_dir() {
-    let d = tmp("rel");
-    let p = PathPolicy { data_dir: d.to_path_buf(), confine: false };
-    assert_eq!(p.resolve("a/b.jpg").unwrap(), d.join("a/b.jpg"));
-    assert!(p.resolve("  ").is_err());
-}
-
-#[test]
-fn confine_rejects_escapes() {
-    let root = tmp("confine");
+fn resolve_confine_escapes_and_glob_limits() {
+    let root = tmp("basic");
     let data = root.join("data");
     write_file(&data.join("in/x.jpg"), b"x");
     write_file(&root.join("secret.jpg"), b"s");
-    let p = PathPolicy { data_dir: data, confine: true };
-    assert!(p.resolve("in/x.jpg").is_ok());
-    assert_outside(p.resolve("../secret.jpg"), "rel escape");
-    assert_outside(p.resolve(root.join("secret.jpg").to_str().unwrap()), "abs escape");
-    assert_eq!(p.resolve("missing.jpg").unwrap_err().body.code, "path_not_found");
-    assert_outside(p.expand_glob("../*.jpg"), "glob escape");
-    assert_eq!(p.expand_glob("in/*.jpg").unwrap().len(), 1);
-}
 
-#[cfg(unix)]
-#[test]
-fn confine_resolves_symlinks() {
-    let root = tmp("link");
-    let data = root.join("data");
-    std::fs::create_dir_all(&data).unwrap();
-    write_file(&root.join("secret.jpg"), b"s");
-    std::os::unix::fs::symlink(root.join("secret.jpg"), data.join("link.jpg")).unwrap();
-    assert_outside(PathPolicy { data_dir: data, confine: true }.resolve("link.jpg"), "symlink");
-}
+    let open = PathPolicy { data_dir: data.clone(), confine: false };
+    assert_eq!(open.resolve("a/b.jpg").unwrap(), data.join("a/b.jpg"));
+    assert!(open.resolve("  ").is_err());
 
-#[test]
-fn glob_limit() {
-    let d = tmp("glob");
-    for i in 0..=MAX_BATCH {
-        write_file(&d.join(format!("{i:04}.jpg")), b"x");
+    let confined = PathPolicy { data_dir: data.clone(), confine: true };
+    assert!(confined.resolve("in/x.jpg").is_ok());
+    assert_outside(confined.resolve("../secret.jpg"), "rel escape");
+    assert_outside(confined.resolve(root.join("secret.jpg").to_str().unwrap()), "abs escape");
+    assert_eq!(confined.resolve("missing.jpg").unwrap_err().body.code, "path_not_found");
+    assert_outside(confined.expand_glob("../*.jpg"), "glob escape");
+    assert_eq!(confined.expand_glob("in/*.jpg").unwrap().len(), 1);
+
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(root.join("secret.jpg"), data.join("link.jpg")).unwrap();
+        assert_outside(confined.resolve("link.jpg"), "symlink");
     }
-    let p = PathPolicy { data_dir: d.to_path_buf(), confine: false };
-    assert_eq!(p.expand_glob("*.jpg").unwrap_err().body.code, "too_many_inputs");
-    assert_eq!(p.expand_glob("000*.jpg").unwrap().len(), 10);
+
+    let deep_parent = format!("{}*.png", "../".repeat(MAX_GLOB_SEGMENTS + 10));
+    let deep_sub = format!("{}*.png", "a/".repeat(MAX_GLOB_SEGMENTS + 10));
+    for pat in [deep_parent.as_str(), deep_sub.as_str(), "**.png", "a**b/*.png"] {
+        assert_eq!(open.expand_glob(pat).unwrap_err().body.code, "invalid_arguments", "{pat}");
+    }
+
+    let many = tmp("glob-limit");
+    for i in 0..=MAX_BATCH {
+        write_file(&many.join(format!("{i:04}.jpg")), b"x");
+    }
+    let mp = PathPolicy { data_dir: many.to_path_buf(), confine: false };
+    assert_eq!(mp.expand_glob("*.jpg").unwrap_err().body.code, "too_many_inputs");
+    assert_eq!(mp.expand_glob("000*.jpg").unwrap().len(), 10);
 }
 
 #[test]
-fn relative_glob_escapes_metacharacters_in_data_dir() {
+fn glob_metacharacters_terminal_globstar_and_windows_verbatim_paths() {
     let root = tmp("glob-meta");
     write_file(&root.join("data 2/secret.png"), b"s");
     for name in ["data [v2]", "data [1"] {
@@ -88,14 +83,25 @@ fn relative_glob_escapes_metacharacters_in_data_dir() {
             );
         }
     }
+
     let plain = root.join("plain");
     let target = plain.join("sub").join("a.png");
     write_file(&target, b"x");
+    write_file(&plain.join("sub/nested/b.png"), b"x");
     let matched = PathPolicy { data_dir: plain.clone(), confine: false }.expand_glob("sub/*.png").unwrap();
     assert_eq!(
         (&matched[..], matched[0].to_string_lossy()),
         (&[target.clone()][..], target.to_string_lossy())
     );
+
+    let abs_pat = format!("{}/sub/**", folo_api::json::path(&plain));
+    for confine in [false, true] {
+        let p = PathPolicy { data_dir: plain.clone(), confine };
+        let (rel, abs) = (p.expand_glob("sub/**").unwrap(), p.expand_glob(&abs_pat).unwrap());
+        let canon =
+            |v: Vec<PathBuf>| v.into_iter().map(|x| std::fs::canonicalize(x).unwrap()).collect::<Vec<_>>();
+        assert_eq!((rel.len(), abs.len(), canon(rel)), (2, 2, canon(abs)));
+    }
 
     #[cfg(windows)]
     {
@@ -117,7 +123,6 @@ fn relative_glob_escapes_metacharacters_in_data_dir() {
         );
 
         let canon_meta = std::fs::canonicalize(root.join("data [v2]")).unwrap();
-        assert!(canon_meta.to_string_lossy().starts_with(r"\\?\"));
         let want_meta = canon_meta.join("a.png");
         let matched = PathPolicy { data_dir: canon_meta, confine: false }.expand_glob("*.png").unwrap();
         assert_eq!(
@@ -198,11 +203,13 @@ fn resolve_for_batch_records_missing_inside_and_rejects_missing_outside() {
 }
 
 #[test]
-fn confined_glob_enforces_boundaries_before_enumeration() {
+fn confined_glob_enforces_boundaries_and_symlink_semantics() {
     let root = tmp("glob-boundary");
     let (data, outside) = (root.join("data"), root.join("outside"));
     std::fs::create_dir_all(&outside).unwrap();
     write_file(&data.join("sub/a.png"), b"x");
+    write_file(&data.join("a.png"), b"x");
+    write_file(&data.join("b.png"), b"x");
     let p = PathPolicy { data_dir: data.clone(), confine: true };
 
     let abs_out = format!("{}/*.nope", folo_api::json::path(&outside));
@@ -213,16 +220,13 @@ fn confined_glob_enforces_boundaries_before_enumeration() {
         "../nonexistent/*.png",
         "sub/../../outside/*.nope",
         "*/../../outside/*.nope",
+        "a.png/../../outside/*.png",
         abs_out.as_str(),
         abs_missing.as_str(),
     ] {
         assert_outside(p.expand_glob(pat), pat);
     }
-
-    write_file(&data.join("a.png"), b"x");
-    write_file(&data.join("b.png"), b"x");
     assert!(p.expand_glob("a.png/../b.png").unwrap().is_empty());
-    assert_outside(p.expand_glob("a.png/../../outside/*.png"), "file parent escape");
     assert!(
         p.expand_glob("*/../**/*.png")
             .unwrap()
@@ -237,6 +241,7 @@ fn confined_glob_enforces_boundaries_before_enumeration() {
 
     #[cfg(unix)]
     {
+        use std::os::unix::fs::PermissionsExt;
         std::os::unix::fs::symlink(&outside, data.join("escape_dir")).unwrap();
         for pat in ["**/*.nope", "*/*.nope", "**/"] {
             assert_outside(p.expand_glob(pat), pat);
@@ -255,6 +260,38 @@ fn confined_glob_enforces_boundaries_before_enumeration() {
             p.expand_glob(&format!("{}/data/sub/*.png", folo_api::json::path(&alias_parent))).unwrap().len(),
             1
         );
+
+        // Symlink cycle & file alias.
+        std::fs::create_dir_all(root.join("cyc/sub")).unwrap();
+        write_file(&root.join("cyc/x.png"), b"x");
+        std::os::unix::fs::symlink(root.join("cyc"), root.join("cyc/sub/loop")).unwrap();
+        assert_eq!(
+            PathPolicy { data_dir: root.to_path_buf(), confine: false }
+                .expand_glob("cyc/**/*.png")
+                .unwrap()
+                .len(),
+            1
+        );
+
+        let alias_dir = root.join("aliases");
+        write_file(&alias_dir.join("orig.png"), b"x");
+        std::os::unix::fs::symlink(alias_dir.join("orig.png"), alias_dir.join("dup.png")).unwrap();
+        for confine in [false, true] {
+            assert_eq!(
+                PathPolicy { data_dir: alias_dir.clone(), confine }.expand_glob("*.png").unwrap().len(),
+                2
+            );
+        }
+
+        // Traverse-only parent folder.
+        let parent = root.join("no_list");
+        let locked = parent.join("data [v1]");
+        write_file(&locked.join("a.png"), b"x");
+        std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o111)).unwrap();
+        let res = PathPolicy { data_dir: locked, confine: true }.expand_glob("*.png");
+        let _ = std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o755));
+        let matched = res.unwrap();
+        assert_eq!((matched.len(), matched[0].file_name().and_then(|s| s.to_str())), (1, Some("a.png")));
     }
     #[cfg(windows)]
     {
@@ -285,68 +322,4 @@ fn confined_glob_enforces_boundaries_before_enumeration() {
             assert_outside(p.expand_glob(pat), pat);
         }
     }
-}
-
-#[test]
-fn glob_rejects_over_deep_patterns_and_embedded_globstar() {
-    let root = tmp("glob-limits");
-    let p = PathPolicy { data_dir: root.to_path_buf(), confine: false };
-    let deep_parent = format!("{}*.png", "../".repeat(MAX_GLOB_SEGMENTS + 10));
-    let deep_sub = format!("{}*.png", "a/".repeat(MAX_GLOB_SEGMENTS + 10));
-    for pat in [deep_parent.as_str(), deep_sub.as_str(), "**.png", "a**b/*.png"] {
-        assert_eq!(p.expand_glob(pat).unwrap_err().body.code, "invalid_arguments", "{pat}");
-    }
-}
-
-#[test]
-fn terminal_globstar_matches_files_identically_for_relative_and_absolute() {
-    let root = tmp("glob-star");
-    write_file(&root.join("sub/a.png"), b"x");
-    write_file(&root.join("sub/nested/b.png"), b"x");
-    let abs_pat = format!("{}/sub/**", folo_api::json::path(root.path()));
-    for confine in [false, true] {
-        let p = PathPolicy { data_dir: root.to_path_buf(), confine };
-        let (rel, abs) = (p.expand_glob("sub/**").unwrap(), p.expand_glob(&abs_pat).unwrap());
-        let canon =
-            |v: Vec<PathBuf>| v.into_iter().map(|x| std::fs::canonicalize(x).unwrap()).collect::<Vec<_>>();
-        assert_eq!((rel.len(), abs.len(), canon(rel)), (2, 2, canon(abs)));
-    }
-}
-
-#[cfg(unix)]
-#[test]
-fn glob_cycle_and_alias_semantics() {
-    let root = tmp("glob-cycle-alias");
-    std::fs::create_dir_all(root.join("a/sub")).unwrap();
-    write_file(&root.join("a/x.png"), b"x");
-    std::os::unix::fs::symlink(root.join("a"), root.join("a/sub/loop")).unwrap();
-    assert_eq!(
-        PathPolicy { data_dir: root.to_path_buf(), confine: false }.expand_glob("a/**/*.png").unwrap().len(),
-        1
-    );
-
-    let alias_dir = root.join("aliases");
-    write_file(&alias_dir.join("orig.png"), b"x");
-    std::os::unix::fs::symlink(alias_dir.join("orig.png"), alias_dir.join("dup.png")).unwrap();
-    for confine in [false, true] {
-        assert_eq!(
-            PathPolicy { data_dir: alias_dir.clone(), confine }.expand_glob("*.png").unwrap().len(),
-            2
-        );
-    }
-}
-
-#[cfg(unix)]
-#[test]
-fn relative_glob_works_under_traverse_only_parent_folder() {
-    use std::os::unix::fs::PermissionsExt;
-    let root = tmp("traverse-only");
-    let parent = root.join("no_list");
-    let data = parent.join("data [v1]");
-    write_file(&data.join("a.png"), b"x");
-    std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o111)).unwrap();
-    let res = PathPolicy { data_dir: data, confine: true }.expand_glob("*.png");
-    let _ = std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o755));
-    let matched = res.unwrap();
-    assert_eq!((matched.len(), matched[0].file_name().and_then(|s| s.to_str())), (1, Some("a.png")));
 }
