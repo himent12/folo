@@ -424,7 +424,7 @@ impl FoloApp {
         }
     }
 
-    fn save_run_export_file(
+    pub(super) fn save_run_export_file(
         &mut self,
         suggested: String,
         content: String,

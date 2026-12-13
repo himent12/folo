@@ -12,8 +12,8 @@ use folo_ui::{
 
 use super::compare_data::{
     CompareMapMetric, CompareXAxis, HyperparamRow, LossSeriesCacheKey, RUN_COMPARE_MAX, best_map_winners,
-    build_loss_points, build_map_points, default_compare_runs, hyperparam_rows_with_arch,
-    reconcile_compare_runs, same_dataset, shared_x_max,
+    build_loss_points, build_map_points, default_compare_runs, reconcile_compare_runs, same_dataset,
+    shared_x_max,
 };
 use super::{
     LOSS_EMA, RunDivExt, apply_loss_y, chart_card, delta_color, dot_px, duration_of, ell_sm, epoch_tick,
@@ -178,8 +178,24 @@ impl FoloApp {
                 if same_ds { "same dataset" } else { "different datasets" }
             )
         };
+        let mut actions = vec![back];
+        if chosen.len() >= 2 {
+            let mut ui = self.ui_ctx(window, cx);
+            actions.push(
+                ui.sec("run-cmp-save-csv", "Save CSV", Some("icons/download.svg"), |this, _, cx| {
+                    this.export_run_comparison(false, cx)
+                })
+                .into_any_element(),
+            );
+            actions.push(
+                ui.sec("run-cmp-copy-md", "Copy Markdown", Some("icons/copy.svg"), |this, _, cx| {
+                    this.export_run_comparison(true, cx)
+                })
+                .into_any_element(),
+            );
+        }
         let header =
-            detail_header(&t, text(ty::X2XL, t.text_primary).child("Compare runs"), subtitle, vec![back]);
+            detail_header(&t, text(ty::X2XL, t.text_primary).child("Compare runs"), subtitle, actions);
         let chips_bar = self.run_compare_chips(&t, &chosen, &candidates, window, cx);
         if chosen.len() < 2 {
             let back_btn = self.ui_ctx(window, cx).sec(
@@ -713,9 +729,7 @@ impl FoloApp {
             }
         });
         let pr_cells = map_cells(&|_, r| {
-            let v = r.best.as_ref().and_then(|b| {
-                self.ready_run_data(&r.id)?.metrics.epochs.iter().find(|e| e.epoch == b.epoch).map(|e| &e.val)
-            });
+            let v = self.comparison_best_val(r);
             v.map_or_else(dash, |v| {
                 tnum_sm(t.text_primary, format!("{} · {}", f3(v.precision), f3(v.recall))).into_any_element()
             })
@@ -735,12 +749,7 @@ impl FoloApp {
             .into_any_element()
         });
 
-        let all_hp = hyperparam_rows_with_arch(
-            chosen,
-            |r| self.store.run_dataset_name(r),
-            |w| self.model_name_or_id(w),
-            |r| self.store.run_arch(r),
-        );
+        let all_hp = self.comparison_settings(chosen);
         let (diff_rows, same_rows): (Vec<_>, Vec<_>) = all_hp.iter().partition(|r| r.differs);
         let show_same = self.run_compare.show_identical;
 

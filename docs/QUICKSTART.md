@@ -239,6 +239,9 @@ folo serve                      # http://127.0.0.1:7878
 - **Train and inspect.** Open a dataset and choose **Train on this dataset**. Follow validation scores on Overview.
   **So far** focuses on measured epochs. **All** shows the planned run. Open the run for validation samples,
   per-class mAP and logs, then try a saved model on a new image in the Playground.
+- **Compare runs.** Select two to four runs and choose a baseline. Export a CSV or copy the comparison
+  as Markdown to share the results and training settings. The first column is the baseline. A blank
+  metric means the value is unavailable. Compare scores only within the same dataset.
 - **Continue from Overview.** Select a labeling job, benchmark or loop below the chart to open it.
   On larger screens, **Open image** takes a local image into the Playground. It uses the current
   inference settings, so a server model receives the selected image.

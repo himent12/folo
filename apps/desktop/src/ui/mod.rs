@@ -18,11 +18,12 @@ pub use elements::{
     status_cell, status_dot, status_label, status_mark, swatch, text, vline,
 };
 pub use format::{
-    bytes, cloud_wait_title, count_si, counted, device_label, display_path, f3, fmt_aug, fmt_conf, fmt_cost,
-    fmt_cost_range, fmt_ema_window, fmt_hours, fmt_lr, fmt_price, fmt_scale, fmt_score, fmt_score_on,
-    fmt_transfer, gpu_label, hours_value, int, latency_text, lr_sci, may_overflow, model_storage, offer_line,
-    offer_summary, operating_conf, plural, pr_caption, push_csv_safe_text, queue_text, queue_wait_text, sci,
-    score_delta, share_spare, short_gpu, split_label, transfer_frac, waiting_text,
+    bytes, cloud_wait_title, count_si, counted, device_label, display_path, escape_md_cell, f3, fmt_aug,
+    fmt_conf, fmt_cost, fmt_cost_range, fmt_ema_window, fmt_hours, fmt_lr, fmt_price, fmt_scale, fmt_score,
+    fmt_score_on, fmt_transfer, gpu_label, hours_value, int, latency_text, lr_sci, may_overflow,
+    model_storage, offer_line, offer_summary, operating_conf, plural, pr_caption, push_csv_safe_text,
+    queue_text, queue_wait_text, sci, score_delta, share_spare, short_gpu, split_label, transfer_frac,
+    waiting_text,
 };
 pub use scroll::{ThumbGeo, paint_thumb, scroll_edges};
 

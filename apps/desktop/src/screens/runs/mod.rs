@@ -4,6 +4,7 @@ mod charts;
 mod cloud;
 mod compare;
 pub(crate) mod compare_data;
+mod compare_report;
 mod detail;
 pub(crate) mod export;
 mod list;
