@@ -94,8 +94,10 @@ pub use train::{
     WorldOptimizerChoice, WorldTrainConfig, WorldTrainSummary, WorldTrainer, compute_lambda_returns,
 };
 pub use vae::{
-    VaeLoss, VaeLossConfig, WORLD_VAE_FAMILY, WORLD_VAE_FORMAT_SPEC, WORLD_VAE_TASK, WorldVae,
-    WorldVaeConfig, WorldVaeMeta, load_world_vae_from_bytes, world_vae_task_kind, write_world_vae_to_bytes,
+    VaeAugmentConfig, VaeDomainShiftMetrics, VaeLoss, VaeLossConfig, WORLD_VAE_FAMILY, WORLD_VAE_FORMAT_SPEC,
+    WORLD_VAE_TASK, WorldVae, WorldVaeConfig, WorldVaeMeta, augment_vae_batch, augment_vae_pair,
+    evaluate_vae_domain_shift, evaluate_vae_domain_shift_async, load_world_vae_from_bytes,
+    world_vae_task_kind, write_world_vae_to_bytes,
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use vae::{

@@ -71,7 +71,12 @@ x1_hat = (1 - tau) * c_last + delta,   v_theta = (x1_hat - x_t) / max(1 - t, 0.0
   `laplacian_weight = 0.0`), linear KL warmup (`kl_warmup_epochs = 2`, legacy serde `0`, with fixed-KL
   fallback checkpoint ranking when no validation split is attached), `PC-PEMA` (`use_ema`), optional `f16`
   AMP + `GradScaler` (`amp`), optional RAM episode caching (`cache_ram` via `WorldRamCache`), per-epoch
-  progress callbacks (`WorldVaeEpochEvent`), and deterministic post-training
+  progress callbacks (`WorldVaeEpochEvent`), opt-in deterministic training-only domain-generalization
+  augmentation (`WorldVaeTrainConfig::augment` / `VaeAugmentConfig`: horizontal flip, photometric
+  brightness/contrast/white-balance jitter, and encoder-only denoising sensor noise via
+  `augment_vae_pair` / `augment_vae_batch`, all `0.0` by default; unseen-venue robustness evaluated via
+  `evaluate_vae_domain_shift` on CPU `F32` / native GPU and `evaluate_vae_domain_shift_async` on WebGPU),
+  and deterministic post-training
   `latent_scale = (1.0 / std(mu)).clamp(0.05, 20.0)` calibration (`calibrate_latent_scale`, default `true`)
   so saved `.folo` weights produce unit-std latents matching Rectified Flow's `z0 ~ N(0, I)`. `FlowWorldModel` accepts arbitrary `WorldModelConfig::latent_channels` (default `3`,
   omitted on serialisation when `== 3` for byte-compatibility) and `WorldModelConfig::latent_space` (default

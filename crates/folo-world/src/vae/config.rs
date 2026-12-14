@@ -10,6 +10,8 @@ use folo_nn::{EmaPowerConfig, WsdTail};
 use serde::{Deserialize, Serialize};
 
 #[cfg(not(target_arch = "wasm32"))]
+use super::augment::VaeAugmentConfig;
+#[cfg(not(target_arch = "wasm32"))]
 use super::loss::VaeLossConfig;
 use crate::error::{Result, WorldError, check_range_usize};
 #[cfg(not(target_arch = "wasm32"))]
@@ -198,6 +200,14 @@ pub struct WorldVaeTrainConfig {
     /// a legacy config that omits `loss` preserves `0.0` for both weights.
     #[serde(default = "VaeLossConfig::legacy_default")]
     pub loss: VaeLossConfig,
+    /// Deterministic per-step training-batch augmentation (horizontal flip, photometric
+    /// brightness/contrast/color-temperature jitter, and denoising sensor noise; all `0.0` by
+    /// default so legacy JSON omitting `augment` deserializes with augmentation disabled and
+    /// default training remains bit-identical, while newly serialized configs include `augment`).
+    ///
+    /// Applied strictly to training batches (never validation or `latent_scale` calibration).
+    #[serde(default)]
+    pub augment: VaeAugmentConfig,
     /// Target frame `[width, height]` in pixels (divisible by `vae.downsample`).
     pub image_size: [u32; 2],
     /// Total training epochs (`>= 1`).
@@ -262,6 +272,7 @@ impl Default for WorldVaeTrainConfig {
         Self {
             vae: WorldVaeConfig::default(),
             loss: VaeLossConfig::default(),
+            augment: VaeAugmentConfig::default(),
             image_size: [64, 64],
             epochs: 20,
             batch_size: 16,
@@ -308,6 +319,12 @@ impl WorldVaeTrainConfig {
         self
     }
 
+    /// Set the training-batch domain augmentation configuration.
+    pub fn with_augment(mut self, augment: VaeAugmentConfig) -> Self {
+        self.augment = augment;
+        self
+    }
+
     /// Compute the linearly warmed-up KL weight for 0-based `epoch`.
     ///
     /// When `kl_warmup_epochs == 0` or `loss.kl_weight <= 0.0`, returns `loss.kl_weight` unchanged.
@@ -327,6 +344,7 @@ impl WorldVaeTrainConfig {
     pub fn validate(&self) -> Result<()> {
         self.vae.validate()?;
         self.loss.validate()?;
+        self.augment.validate()?;
         check_divisible_hw(self.image_size, self.vae.downsample, "WorldVaeTrainConfig::image_size")?;
         check_pos_usize(self.epochs as usize, "WorldVaeTrainConfig::epochs")?;
         check_pos_usize(self.batch_size, "WorldVaeTrainConfig::batch_size")?;

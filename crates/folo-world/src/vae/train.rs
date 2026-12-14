@@ -16,6 +16,7 @@ use folo_nn::optim::{AdamW, GradAccumulator, Optimizer, StandardGroups};
 use folo_nn::{LrSchedule, ModelEma, Module};
 use serde::{Deserialize, Serialize};
 
+use super::augment::augment_vae_pair;
 pub use super::config::WorldVaeTrainConfig;
 use super::io::{WorldVaeMeta, load_world_vae, save_world_vae};
 use super::loss::{VaeLoss, VaeLossConfig, mse_to_psnr};
@@ -103,6 +104,7 @@ pub struct WorldVaeTrainer {
     train_frames: Vec<(usize, usize)>,
     val_ds: Option<Arc<dyn WorldDataset>>,
     rng: Rng,
+    aug_rng: Rng,
     stop: Option<Arc<AtomicBool>>,
     on_event: Option<VaeEventCallback>,
 }
@@ -156,6 +158,7 @@ impl WorldVaeTrainer {
         let scaler = cfg.amp.then(GradScaler::new);
         let meta = WorldVaeMeta::from_model(&model)?;
         let rng = Rng::seed(folo_data::mix_seed(&[cfg.seed, 0x5641_4502]));
+        let aug_rng = Rng::seed(folo_data::mix_seed(&[cfg.seed, 0x5641_4505]));
 
         Ok(Self {
             cfg,
@@ -171,6 +174,7 @@ impl WorldVaeTrainer {
             train_frames,
             val_ds,
             rng,
+            aug_rng,
             stop: None,
             on_event: None,
         })
@@ -614,12 +618,17 @@ impl WorldVaeTrainer {
     }
 
     fn step_batch(&mut self, frames: &Tensor, loss_cfg: &VaeLossConfig) -> Result<VaeLoss> {
+        let (enc_input, recon_target) = if self.cfg.augment.is_active() {
+            augment_vae_pair(frames, &self.cfg.augment, &mut self.aug_rng)?
+        } else {
+            (frames.clone(), frames.clone())
+        };
         let loss = {
             let _amp = self.cfg.amp.then(folo_core::autocast);
-            let (mu, logvar) = self.model.encode_dist(frames)?;
+            let (mu, logvar) = self.model.encode_dist(&enc_input)?;
             let z = self.model.reparameterize(&mu, &logvar, &mut self.rng)?;
             let recon = self.model.decode_unscaled(&z)?;
-            VaeLoss::compute(loss_cfg, &recon, frames, &mu, &logvar)?
+            VaeLoss::compute(loss_cfg, &recon, &recon_target, &mu, &logvar)?
         };
         let model = &self.model;
         let ema = &mut self.ema;
