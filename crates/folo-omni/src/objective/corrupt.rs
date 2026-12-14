@@ -136,6 +136,27 @@ fn box_to_padded_rect(fb: &FrameBox, wf: f32, hf: f32, pad: f32) -> Option<Occlu
     (x1_r > x0 && y1_r > y0).then_some((x0, y0, x1_r, y1_r))
 }
 
+/// Convert a normalized [`FrameBox`] (`cx, cy, w, h in [0, 1]`) into a padded spatial grid
+/// occlusion rectangle `[x0, y0, x1, y1]` clamped to `[0..=w] x [0..=h]`.
+///
+/// Returns `None` if `fb` has non-finite or non-positive extent or collapses to zero area.
+pub fn frame_box_to_occlusion_rect(fb: &FrameBox, h: usize, w: usize, pad: f32) -> Option<[usize; 4]> {
+    if !fb.cx.is_finite()
+        || !fb.cy.is_finite()
+        || !fb.w.is_finite()
+        || !fb.h.is_finite()
+        || fb.w <= 0.0
+        || fb.h <= 0.0
+        || !pad.is_finite()
+        || pad < 0.0
+        || h == 0
+        || w == 0
+    {
+        return None;
+    }
+    box_to_padded_rect(fb, w as f32, h as f32, pad).map(|(x0, y0, x1, y1)| [x0, y0, x1, y1])
+}
+
 fn build_small_entity_knockout_rects(
     sample_boxes: &[FrameBox],
     h: usize,
@@ -389,5 +410,105 @@ pub(super) fn corrupt_context_last_frame_selected_opts(
     } else {
         Tensor::cat(&[ctx.narrow(1, 0, c_z * (context_len - 1))?, c_last_corrupt], 1)?
     };
+    Ok((out, true))
+}
+
+/// Deterministically mask fixed per-lane spatial rectangles `[x0, y0, x1, y1]` across arbitrary
+/// frame slots (`c_0..c_{L-1}` or single-frame `x1`) of a `[B, c_z * num_slots, H, W]` tensor.
+///
+/// - `lane_rects[bi]` specifies the optional grid-space rectangle `[x0, y0, x1, y1]` (clamped to
+///   `[0..=W, 0..=H]`) for batch lane `bi`.
+/// - `lane_slot_mask[bi][slot]` selects which frame slots `0..num_slots` of lane `bi` are masked.
+/// - In pixel space (`pixel_space == true`), masked pixels are filled with `pixel_fill` (typically
+///   `-1.0` black or `0.0` mid-gray, clamped to `[-1.0, 1.0]`). In latent space
+///   (`pixel_space == false`), masked entries are always filled with `0.0`.
+///
+/// Runs inside `no_grad()` in `F32`, preserving input dtype and device. Returns `(out, any_masked)`.
+pub fn corrupt_span_with_fixed_rects(
+    frames: &Tensor,
+    c_z: usize,
+    lane_rects: &[Option<[usize; 4]>],
+    lane_slot_mask: &[Vec<bool>],
+    pixel_space: bool,
+    pixel_fill: f32,
+) -> Result<(Tensor, bool)> {
+    let (b, c_total, h, w) = frames.dims4().map_err(|_| {
+        OmniError::Invalid(format!(
+            "corrupt_span_with_fixed_rects: expected 4-D [B, C, H, W], got {:?}",
+            frames.dims()
+        ))
+    })?;
+    ensure_omni!(
+        c_z > 0 && c_total.is_multiple_of(c_z),
+        "corrupt_span_with_fixed_rects: channel dim ({c_total}) must be a positive multiple of c_z ({c_z})"
+    );
+    ensure_omni!(
+        pixel_fill.is_finite(),
+        "corrupt_span_with_fixed_rects: pixel_fill must be finite, got {pixel_fill}"
+    );
+    let num_slots = c_total / c_z;
+    ensure_omni!(
+        lane_rects.len() == b,
+        "corrupt_span_with_fixed_rects: lane_rects len ({}) != batch size ({b})",
+        lane_rects.len()
+    );
+    ensure_omni!(
+        lane_slot_mask.len() == b,
+        "corrupt_span_with_fixed_rects: lane_slot_mask len ({}) != batch size ({b})",
+        lane_slot_mask.len()
+    );
+    for (bi, mask) in lane_slot_mask.iter().enumerate() {
+        ensure_omni!(
+            mask.len() == num_slots,
+            "corrupt_span_with_fixed_rects: lane_slot_mask[{bi}] len ({}) != num_slots ({num_slots})",
+            mask.len()
+        );
+    }
+    if b == 0 || num_slots == 0 || h == 0 || w == 0 {
+        return Ok((frames.clone(), false));
+    }
+
+    let eff_fill = if pixel_space { pixel_fill.clamp(-1.0, 1.0) } else { 0.0f32 };
+    let plane = h * w;
+    let total_planes = b * num_slots;
+    let mut keep_mask = vec![1.0f32; total_planes * plane];
+    let mut fill_buf = vec![0.0f32; total_planes * plane];
+    let mut any_masked = false;
+
+    for bi in 0..b {
+        let Some([rx0, ry0, rx1, ry1]) = lane_rects[bi] else {
+            continue;
+        };
+        let (x0, y0, x1_r, y1_r) = (rx0.min(w), ry0.min(h), rx1.min(w), ry1.min(h));
+        if x1_r <= x0 || y1_r <= y0 {
+            continue;
+        }
+        for (slot, &mask_slot) in lane_slot_mask[bi].iter().enumerate() {
+            if !mask_slot {
+                continue;
+            }
+            any_masked = true;
+            let base = (bi * num_slots + slot) * plane;
+            for py in y0..y1_r {
+                let (start, end) = (base + py * w + x0, base + py * w + x1_r);
+                keep_mask[start..end].fill(0.0);
+                fill_buf[start..end].fill(eff_fill);
+            }
+        }
+    }
+
+    if !any_masked {
+        return Ok((frames.clone(), false));
+    }
+
+    let (device, orig_dt) = (frames.device(), frames.dtype());
+    let _ng = no_grad();
+    let out = with_autocast(false, || -> Result<Tensor> {
+        let y = detach_f32(frames)?.contiguous()?.reshape([total_planes, c_z, h, w])?;
+        let m_t = to_device_f32(&keep_mask, [total_planes, 1, h, w], device)?;
+        let f_t = to_device_f32(&fill_buf, [total_planes, 1, h, w], device)?;
+        let masked = y.mul(&m_t)?.add(&f_t)?.reshape([b, c_total, h, w])?;
+        Ok(if orig_dt == DType::F32 { masked } else { masked.to_dtype(orig_dt)? })
+    })?;
     Ok((out, true))
 }

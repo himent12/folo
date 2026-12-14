@@ -22,6 +22,7 @@ mod co_train_and_rect;
 mod fast_parity_and_rare;
 mod latent_and_transfer;
 mod objective_and_losses;
+mod occlusion_persistence;
 mod trainer_core;
 
 use std::collections::BTreeMap;

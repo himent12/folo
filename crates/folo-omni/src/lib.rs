@@ -52,8 +52,9 @@ pub use model::{
 pub use objective::{
     OmniLoss, OmniLossValues, OmniObjective, OmniObjectiveConfig, apply_current_action_dropout,
     build_motion_salience_map, build_object_weight_map, build_pseudo_saliency_weight_map,
-    combine_frame_boxes, combine_object_and_motion_weight_map, corrupt_target_frames,
-    corrupt_target_frames_with_boxes, corrupt_target_frames_with_boxes_in_space, jepa_future_feat_loss,
+    combine_frame_boxes, combine_object_and_motion_weight_map, corrupt_span_with_fixed_rects,
+    corrupt_target_frames, corrupt_target_frames_with_boxes, corrupt_target_frames_with_boxes_in_space,
+    frame_box_to_occlusion_rect, jepa_future_feat_loss,
 };
 pub use planner::{ObjectAwareBranchScorer, OmniPlanner, OmniPlannerConfig};
 #[cfg(not(target_arch = "wasm32"))]
@@ -75,8 +76,9 @@ pub use rl::{
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use train::{
-    OmniBestMetric, OmniCheckpointParts, OmniEpochReport, OmniResumed, OmniStepBudgetOutcome,
-    OmniTrainConfig, OmniTrainSummary, OmniTrainer, TransferReport, inspect_omni_checkpoint,
+    OcclusionHorizonScore, OcclusionPersistenceConfig, OcclusionPersistenceReport, OmniBestMetric,
+    OmniCheckpointParts, OmniEpochReport, OmniResumed, OmniStepBudgetOutcome, OmniTrainConfig,
+    OmniTrainSummary, OmniTrainer, TransferReport, evaluate_occlusion_persistence, inspect_omni_checkpoint,
     resume_omni_checkpoint, save_omni_checkpoint, transfer_from_world_or_vision, vae_fingerprint,
 };
 
