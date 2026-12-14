@@ -65,6 +65,17 @@ const figures = {
     footer: ["Ratios from the FOLO targets table in docs/BENCHMARKS.md: FOLO's median vs YOLO26's best config per row (measured 2026-11-12/13 and 2026-11-07).", data.warmup],
   }, t),
 
+  'omni-forecast': (t) => linesFigure({
+    title: 'How far ahead can FOLO-Omni locate objects?',
+    subtitle: 'Forecast mAP@0.50 · folo-omni-n · 64×64 · 24 test episodes per environment',
+    desc: `Box predictions at ${data.omni_forecast.horizons.join(', ')} steps ahead. ` +
+      data.omni_forecast.series.map((s) => `${s.label}: ${s.values.map((v) => v.toFixed(4)).join(', ')}.`).join(' '),
+    xTitle: 'Steps ahead', xTicks: data.omni_forecast.horizons, xValues: data.omni_forecast.horizons,
+    yTicks: [0, 0.25, 0.5, 0.75, 1], yFormat: (v, end) => end ? v.toFixed(4) : v.toFixed(2),
+    series: data.omni_forecast.series,
+    footer: ['Given the simulator’s actions, FOLO-Omni predicts boxes at each marked step. Higher is better.'],
+  }, t),
+
   'coco-curves': (t) => linesFigure({
     title: 'COCO from scratch: validation mAP50-95 by epoch', subtitle: "The trainer's own validation after every epoch, 640 px, one GPU",
     desc: 'Line chart of validation mAP50-95 after each epoch for three training runs on COCO from random weights. ' + data.coco_curves.series.map((s) => `${s.label}: ${s.values.at(-1).toFixed(3)} after ${s.values.length} epochs.`).join(' '),

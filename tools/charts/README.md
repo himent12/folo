@@ -11,11 +11,12 @@ rules for changing a number are in [docs/BENCHMARKS.md, Charts](../../docs/BENCH
 | [`render.mjs`](render.mjs) | the chart definitions; writes `docs/img/charts/<name>-light.svg` and `<name>-dark.svg`, or with `--check` compares them |
 | [`grid.mjs`](grid.mjs) | the multi-card dashboard layout used for `speed` and `accuracy` |
 | [`bars.mjs`](bars.mjs) | the horizontal grouped bar layout used for `speed-by-size` |
-| [`lines.mjs`](lines.mjs) | the line chart layout used for `coco-curves` (validation mAP by epoch) |
+| [`lines.mjs`](lines.mjs) | line charts for consecutive epochs (`coco-curves`) and sampled horizons (`omni-forecast`) |
 | [`lib.mjs`](lib.mjs) | shared pieces: the theme read from `design/tokens.json`, SVG primitives, gradients, pills, and text-width estimates |
 
-`render.mjs` draws four charts, each in a light and a dark file: `speed` and `accuracy` (used by the README),
-`speed-by-size` (docs/BENCHMARKS.md, which also shows `accuracy` and `coco-curves`), and `coco-curves` (examples/coco).
+`render.mjs` draws five charts in light and dark themes. The README uses `speed`, `accuracy` and `omni-forecast`.
+The forecast chart uses the two Axis 3 tables in [the Omni benchmarks](../../docs/OMNI.md#verified-rtx-4080-super-benchmarks).
+The detection benchmarks use `speed-by-size`, `accuracy` and `coco-curves`.
 
 ## Changing a number
 

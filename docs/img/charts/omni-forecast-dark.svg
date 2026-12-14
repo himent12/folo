@@ -1,0 +1,52 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 840 446" width="840" height="446" role="img" aria-labelledby="t d" font-family="Geist, system-ui, -apple-system, 'Segoe UI', sans-serif">
+<title id="t">How far ahead can FOLO-Omni locate objects?</title>
+<desc id="d">Box predictions at 1, 2, 4, 8, 16 steps ahead. Arena: 0.9918, 0.9851, 0.9518, 0.7519, 0.4713. Breakout: 0.9377, 0.9235, 0.9400, 0.7157, 0.7105.</desc>
+<defs>
+<linearGradient id="area-lead" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#F2C14E" stop-opacity="0.16"/><stop offset="100%" stop-color="#F2C14E" stop-opacity="0"/></linearGradient>
+</defs>
+<rect x="0.5" y="0.5" width="839" height="445" rx="10" fill="#14171C" stroke="#313338"/>
+<text x="24" y="40" font-size="17" font-weight="600" letter-spacing="-0.015em" fill="#F2F4F7">How far ahead can FOLO-Omni locate objects?</text>
+<text x="24" y="59" font-size="12" fill="#939CAA">Forecast mAP@0.50 · folo-omni-n · 64×64 · 24 test episodes per environment</text>
+<rect x="24" y="74" width="14" height="3" rx="1.5" fill="#5CC8FF"/>
+<text x="44" y="79.5" font-size="12" fill="#B6BDC8">Arena</text>
+<rect x="96.64" y="74" width="14" height="3" rx="1.5" fill="#F2C14E"/>
+<text x="116.64" y="79.5" font-size="12" fill="#B6BDC8">Breakout</text>
+<rect x="24" y="92" width="792" height="312" rx="8" fill="#1C2027" stroke="#25272C"/>
+<path d="M82 350.5L678 350.5" stroke="#42464B" stroke-width="1" fill="none"/>
+<text x="72" y="354.5" font-size="11.5" font-family="'Geist Mono', ui-monospace, 'SF Mono', 'Cascadia Mono', Consolas, monospace" text-anchor="end" fill="#939CAA">0.00</text>
+<path d="M82 290.5L678 290.5" stroke="#2E3138" stroke-width="1" stroke-dasharray="3 3" fill="none"/>
+<text x="72" y="294.5" font-size="11.5" font-family="'Geist Mono', ui-monospace, 'SF Mono', 'Cascadia Mono', Consolas, monospace" text-anchor="end" fill="#939CAA">0.25</text>
+<path d="M82 230.5L678 230.5" stroke="#2E3138" stroke-width="1" stroke-dasharray="3 3" fill="none"/>
+<text x="72" y="234.5" font-size="11.5" font-family="'Geist Mono', ui-monospace, 'SF Mono', 'Cascadia Mono', Consolas, monospace" text-anchor="end" fill="#939CAA">0.50</text>
+<path d="M82 170.5L678 170.5" stroke="#2E3138" stroke-width="1" stroke-dasharray="3 3" fill="none"/>
+<text x="72" y="174.5" font-size="11.5" font-family="'Geist Mono', ui-monospace, 'SF Mono', 'Cascadia Mono', Consolas, monospace" text-anchor="end" fill="#939CAA">0.75</text>
+<path d="M82 110.5L678 110.5" stroke="#2E3138" stroke-width="1" stroke-dasharray="3 3" fill="none"/>
+<text x="72" y="114.5" font-size="11.5" font-family="'Geist Mono', ui-monospace, 'SF Mono', 'Cascadia Mono', Consolas, monospace" text-anchor="end" fill="#939CAA">1.00</text>
+<path d="M119.5 350L119.5 354" stroke="#42464B" stroke-width="1" fill="none"/>
+<text x="119.25" y="368" font-size="11.5" font-family="'Geist Mono', ui-monospace, 'SF Mono', 'Cascadia Mono', Consolas, monospace" text-anchor="middle" fill="#939CAA">1</text>
+<path d="M157.5 350L157.5 354" stroke="#42464B" stroke-width="1" fill="none"/>
+<text x="156.5" y="368" font-size="11.5" font-family="'Geist Mono', ui-monospace, 'SF Mono', 'Cascadia Mono', Consolas, monospace" text-anchor="middle" fill="#939CAA">2</text>
+<path d="M231.5 350L231.5 354" stroke="#42464B" stroke-width="1" fill="none"/>
+<text x="231" y="368" font-size="11.5" font-family="'Geist Mono', ui-monospace, 'SF Mono', 'Cascadia Mono', Consolas, monospace" text-anchor="middle" fill="#939CAA">4</text>
+<path d="M380.5 350L380.5 354" stroke="#42464B" stroke-width="1" fill="none"/>
+<text x="380" y="368" font-size="11.5" font-family="'Geist Mono', ui-monospace, 'SF Mono', 'Cascadia Mono', Consolas, monospace" text-anchor="middle" fill="#939CAA">8</text>
+<path d="M678.5 350L678.5 354" stroke="#42464B" stroke-width="1" fill="none"/>
+<text x="678" y="368" font-size="11.5" font-family="'Geist Mono', ui-monospace, 'SF Mono', 'Cascadia Mono', Consolas, monospace" text-anchor="middle" fill="#939CAA">16</text>
+<text x="380" y="386" font-size="11.5" text-anchor="middle" fill="#939CAA">Steps ahead</text>
+<path d="M119.25 124.95L156.5 128.36L231 124.4L380 178.23L678 179.48L678 350L119.25 350Z" fill="url(#area-lead)"/>
+<path d="M119.25 111.97L156.5 113.58L231 121.57L380 169.54L678 236.89" stroke="#5CC8FF" stroke-width="2.25" fill="none" stroke-linejoin="round" stroke-linecap="round"/>
+<path d="M119.25 124.95L156.5 128.36L231 124.4L380 178.23L678 179.48" stroke="#F2C14E" stroke-width="2.25" fill="none" stroke-linejoin="round" stroke-linecap="round"/>
+<circle cx="119.25" cy="111.97" r="3.5" fill="#5CC8FF" stroke="#1C2027" stroke-width="1.5"/>
+<circle cx="156.5" cy="113.58" r="3.5" fill="#5CC8FF" stroke="#1C2027" stroke-width="1.5"/>
+<circle cx="231" cy="121.57" r="3.5" fill="#5CC8FF" stroke="#1C2027" stroke-width="1.5"/>
+<circle cx="380" cy="169.54" r="3.5" fill="#5CC8FF" stroke="#1C2027" stroke-width="1.5"/>
+<circle cx="678" cy="236.89" r="4.5" fill="#5CC8FF" stroke="#1C2027" stroke-width="2"/>
+<text x="688" y="240.89" font-size="12" xml:space="preserve"><tspan font-family="'Geist Mono', ui-monospace, 'SF Mono', 'Cascadia Mono', Consolas, monospace" font-weight="600" fill="#F2F4F7">0.4713</tspan><tspan fill="#B6BDC8"> Arena</tspan></text>
+<circle cx="119.25" cy="124.95" r="3.5" fill="#F2C14E" stroke="#1C2027" stroke-width="1.5"/>
+<circle cx="156.5" cy="128.36" r="3.5" fill="#F2C14E" stroke="#1C2027" stroke-width="1.5"/>
+<circle cx="231" cy="124.4" r="3.5" fill="#F2C14E" stroke="#1C2027" stroke-width="1.5"/>
+<circle cx="380" cy="178.23" r="3.5" fill="#F2C14E" stroke="#1C2027" stroke-width="1.5"/>
+<circle cx="678" cy="179.48" r="4.5" fill="#F2C14E" stroke="#1C2027" stroke-width="2"/>
+<text x="688" y="183.48" font-size="12" xml:space="preserve"><tspan font-family="'Geist Mono', ui-monospace, 'SF Mono', 'Cascadia Mono', Consolas, monospace" font-weight="600" fill="#F2F4F7">0.7105</tspan><tspan fill="#B6BDC8"> Breakout</tspan></text>
+<text x="24" y="428" font-size="11.5" fill="#939CAA">Given the simulator’s actions, FOLO-Omni predicts boxes at each marked step. Higher is better.</text>
+</svg>

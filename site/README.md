@@ -20,9 +20,11 @@ npm run shoot      # screenshots of the built site into site/shots (installed Ch
 ## What it does
 - **Pages.** Every `docs/*.md` becomes a page at `<name>/` (`docs/AGENT_COOKBOOK.md` → `agent-cookbook/`). The sidebar
   groups and labels are in `scripts/config.ts` (`NAV`); a doc missing from `NAV` fails the build.
-- **Landing page.** Built from `README.md` by heading: the pitch and highlights, "Why FOLO: the numbers" (the headline
-  comparison, whose every number comes from docs/BENCHMARKS.md), "World models", the quickstart, Studio and Desktop
-  with their screenshots, agent setup, the docs index (with the README's docs table as blurbs) and project status.
+- **Landing page.** The generator uses the title, opening paragraph, example paragraph and standalone image in
+  `README.md` for the hero. Keep them in that order. It also uses the highlights,
+  "Why FOLO: the numbers" (from docs/BENCHMARKS.md and docs/OMNI.md), "World models" (docs/WORLD.md),
+  the quickstart, Studio and Desktop with the first screenshot in each section, agent setup, the docs index
+  (with the README's docs table as blurbs) and project status.
   Renaming one of those README headings fails the build rather than silently dropping a section.
 - **Links.** Relative links are written for GitHub (`../docs/CLI.md#onnx-export`). The generator resolves each one
   against the repository: a page becomes its site URL and its `#anchor` is checked against that page's headings
