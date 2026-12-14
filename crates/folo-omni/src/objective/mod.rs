@@ -47,8 +47,9 @@ pub use mask::{
 
 use det_loss::compute_head_detection_loss;
 use flow_losses::{compute_omni_shortcut_predictions, compute_straight_flow_reference};
+pub use loss_helpers::apply_current_action_dropout;
 pub(crate) use loss_helpers::frame_boxes_to_image_targets;
-use loss_helpers::{apply_cfg_dropout, match_dtype, to_device_f32};
+use loss_helpers::{apply_cfg_dropout, extract_past_actions_for_prior, match_dtype, to_device_f32};
 use temporal::{
     build_target_neck_reusing_clean_rows, compute_causal_high_t_future_pyramid,
     compute_temporal_prior_and_high_t_causal, detach_perception_ctx, extract_perception_and_optional_head,
@@ -376,15 +377,25 @@ impl OmniObjective {
             ctx_f32
         };
 
-        // 4. Optional CFG action dropout.
-        let action_in =
+        // 4. Optional CFG action dropout (all slots) + suffix-only current-action dropout (slot L - 1).
+        let action_after_cfg =
             apply_cfg_dropout(action, &mcfg.action, b, mcfg.context_len, cfg.cfg_drop_prob, device, rng)?;
+        let action_in = apply_current_action_dropout(
+            &action_after_cfg,
+            &mcfg.action,
+            b,
+            mcfg.context_len,
+            cfg.current_action_drop_prob,
+            device,
+            rng,
+        )?;
 
         // 5. Extract OmniPerceptionContext and optional current-frame HeadOutputV2 ONCE.
         let need_cur_det = cfg.det_loss_weight > 0.0 && cur_boxes.is_some();
         let has_gt_boxes_for_mask = cur_boxes.is_some() || next_boxes.is_some();
         let need_pseudo_saliency = !has_gt_boxes_for_mask && cfg.obj_flow_weight > 0.0;
-        let need_perception = need_cur_det || mcfg.object_prior || need_pseudo_saliency;
+        let need_action_prior = cfg.action_prior_loss_weight > 0.0 && model.action_prior.is_some();
+        let need_perception = need_cur_det || mcfg.object_prior || need_pseudo_saliency || need_action_prior;
         let need_future_feat = cfg.future_feat_weight > 0.0;
         let need_future_det = cfg.future_det_weight > 0.0 && next_boxes.is_some();
         let need_temporal_det =
@@ -420,6 +431,13 @@ impl OmniObjective {
             (None, None, None)
         };
         let saliency_is_o2m = cur_head_opt.as_ref().is_none_or(|h| h.mode == HeadMode::O2m);
+        let action_prior_pred = need_action_prior
+            .then(|| {
+                let pctx = perception_ctx.as_ref().expect("extracted for action_prior");
+                let past_act = extract_past_actions_for_prior(action, &mcfg.action, mcfg.context_len)?;
+                model.predict_action_prior(pctx, memory, past_act.as_ref())
+            })
+            .transpose()?;
         let prior_perception_ctx = mcfg.object_prior.then_some(perception_ctx.as_ref()).flatten();
         let dyn_perception_ctx =
             prior_perception_ctx.map(|p| scale_perception_ctx_grad(p, cfg.prior_grad_scale)).transpose()?;
@@ -744,6 +762,10 @@ impl OmniObjective {
             reward_target,
             done_logits: pred.done_logits,
             done_target,
+            action_prior_pred: action_prior_pred.as_ref(),
+            raw_action: action,
+            action_cfg: &mcfg.action,
+            context_len: mcfg.context_len,
             temporal_prior_opt,
         })?;
 

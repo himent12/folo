@@ -29,7 +29,9 @@ use super::helpers::{
 use super::preprocess::{OmniResizePolicy, prepare_frame_for_policy, unmap_detections};
 use super::rollout::{OmniRolloutEngine, OmniRolloutState};
 use super::sampler::sample_next_frame_omni_prepared_opts;
-use super::{OmniModel, cast_dtype, download_reward_and_done_scalar, validate_memory_out};
+use super::{
+    AutonomousForecastMode, OmniModel, cast_dtype, download_reward_and_done_scalar, validate_memory_out,
+};
 
 /// Whether the 1-step velocity-skipping prior shortcut (`predict_prior_and_reward_only`) matches
 /// [`sample_next_frame_omni_prepared`] bit-for-bit.
@@ -122,6 +124,7 @@ pub(super) fn eval_prior_step<M: OmniModel>(
             cfg,
             true,
             compute_rd,
+            true,
         )?;
         Ok((sampled.future_pyramid, sampled.memory, sampled.reward, sampled.done_logits))
     }
@@ -725,6 +728,45 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
                 let mut detections =
                     step.anticipated_detections(self.rollout.omni_model(), &self.nms, self.iou_alpha)?;
                 unmap_detections(&mut detections, lb.as_ref());
+                let (reward, done_prob) = step.reward_and_done_prob()?;
+                Ok(AnticipatedStep { horizon: idx + 1, detections, reward, done_prob })
+            })
+            .collect();
+        let _ = self.rollout.restore_state(&saved);
+        res
+    }
+
+    /// Fork live state O(1), roll out `horizon` unconditioned future steps (using the CFG null
+    /// action token), decode [`FuturePyramid`] detections at every horizon `h = 1..=horizon`, and
+    /// restore the live state completely untouched (even on error).
+    pub fn anticipate_unconditioned(&mut self, horizon: usize) -> Result<Vec<AnticipatedStep>> {
+        self.anticipate_autonomous(horizon, AutonomousForecastMode::Unconditioned)
+    }
+
+    /// Fork live state O(1), roll out `horizon` autonomous action-free future steps under `mode`,
+    /// decode [`FuturePyramid`] detections at every horizon `h = 1..=horizon`, and restore the
+    /// live state completely untouched (even on error).
+    pub fn anticipate_autonomous(
+        &mut self,
+        horizon: usize,
+        mode: AutonomousForecastMode,
+    ) -> Result<Vec<AnticipatedStep>> {
+        ensure_omni!(
+            self.initialized,
+            "TemporalDetectEngine::anticipate_autonomous: call reset(initial_frame, seed) first"
+        );
+        check_wasm_gpu_readback(self.rollout.device(), "TemporalDetectEngine::anticipate_autonomous")?;
+        let _ = mode.resolve(
+            self.rollout.omni_model().action_prior.is_some(),
+            "TemporalDetectEngine::anticipate_autonomous",
+        )?;
+
+        let saved = self.rollout.fork_state();
+        let res = (0..horizon)
+            .map(|idx| {
+                let (step, _) = self.rollout.step_autonomous(mode)?;
+                let detections =
+                    step.anticipated_detections(self.rollout.omni_model(), &self.nms, self.iou_alpha)?;
                 let (reward, done_prob) = step.reward_and_done_prob()?;
                 Ok(AnticipatedStep { horizon: idx + 1, detections, reward, done_prob })
             })

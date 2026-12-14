@@ -25,7 +25,7 @@ use folo_world::{WorldModel, symexp_f32};
 
 use crate::error::{OmniError, Result, ensure_omni};
 use crate::model::fast_infer::host_tensor_to_f32_vec;
-use crate::model::{FoloOmniModel, FuturePyramid, LatentOmniModel};
+use crate::model::{ActionForecastSampling, FoloOmniModel, FuturePyramid, LatentOmniModel};
 
 pub use batched::{BatchedOmniRolloutEngine, BatchedOmniState, BatchedOmniStep, BatchedPriorMode};
 pub use preprocess::OmniResizePolicy;
@@ -33,6 +33,56 @@ pub use reflex::{OmniReflexRunner, ReflexOutput};
 pub use rollout::{OmniRolloutEngine, OmniRolloutState, OmniRolloutStep};
 pub use sampler::{OmniSampleOutput, sample_next_frame_omni};
 pub use temporal_detect::{AnticipatedStep, TemporalDetectEngine, TemporalDetectOutput};
+
+/// Forecasting mode for autonomous action-free rollouts and multi-step box anticipation.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub enum AutonomousForecastMode {
+    /// Automatically select [`Self::ActionPriorGreedy`] when the model has an enabled
+    /// [`crate::ActionPriorHead`], otherwise fall back to [`Self::Unconditioned`].
+    #[default]
+    Auto,
+    /// Predict the next action greedily via [`crate::ActionPriorHead`] at every horizon step.
+    ActionPriorGreedy,
+    /// Sample the next action stochastically from [`crate::ActionPriorHead`] with `temperature > 0.0`.
+    ActionPriorSample {
+        /// Positive sampling temperature (`> 0.0`, finite).
+        temperature: f32,
+    },
+    /// Step with the CFG null action token at every horizon step (automatically bypassing 2× CFG batching).
+    Unconditioned,
+}
+
+impl AutonomousForecastMode {
+    /// Resolve `self` against whether the model has an enabled [`crate::ActionPriorHead`],
+    /// returning `Ok(None)` for unconditioned null-action rollouts or `Ok(Some(sampling))` for
+    /// `ActionPriorHead`-driven autonomous rollouts.
+    pub(crate) fn resolve(
+        self,
+        has_action_prior: bool,
+        caller: &str,
+    ) -> Result<Option<ActionForecastSampling>> {
+        match self {
+            Self::Auto => Ok(has_action_prior.then_some(ActionForecastSampling::Greedy)),
+            Self::Unconditioned => Ok(None),
+            Self::ActionPriorGreedy => {
+                ensure_omni!(
+                    has_action_prior,
+                    "{caller}: AutonomousForecastMode::ActionPriorGreedy requires action_prior_head = true"
+                );
+                Ok(Some(ActionForecastSampling::Greedy))
+            }
+            Self::ActionPriorSample { temperature } => {
+                ensure_omni!(
+                    has_action_prior,
+                    "{caller}: AutonomousForecastMode::ActionPriorSample requires action_prior_head = true"
+                );
+                let sampling = ActionForecastSampling::Sample { temperature };
+                sampling.validate(caller)?;
+                Ok(Some(sampling))
+            }
+        }
+    }
+}
 
 /// Unified trait extending [`WorldModel`] with direct access to the underlying [`FoloOmniModel`],
 /// implemented for both pixel-space [`FoloOmniModel`] and VAE latent-space [`LatentOmniModel`].

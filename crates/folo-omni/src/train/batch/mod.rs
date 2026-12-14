@@ -11,6 +11,7 @@ use folo_world::WorldActionConfig;
 use crate::config::OmniModelConfig;
 use crate::error::{OmniError, Result, ensure_omni};
 use crate::model::{FoloOmniModel, OmniVelocityOpts};
+use crate::objective::apply_current_action_dropout;
 
 pub(super) use bptt::{OmniBpttOptions, compute_omni_bptt_microbatch};
 
@@ -398,6 +399,7 @@ pub(super) fn apply_self_forcing(
     model: &FoloOmniModel,
     gt_ctx: &Tensor,
     chain: &SelfForcingChain,
+    sf_action_drop_prob: f32,
     amp: bool,
     rng: &mut Rng,
 ) -> Result<Tensor> {
@@ -414,17 +416,19 @@ pub(super) fn apply_self_forcing(
         let t_zero = Tensor::zeros_with([b], DType::F32, device)?;
         let tau_zero = Tensor::zeros_with([b], DType::F32, device)?;
         let z0 = Tensor::randn_on([b, c_z, h, w], 0.0, 1.0, DType::F32, device, rng)?;
+        let step_act = apply_current_action_dropout(
+            &chain.actions[0],
+            &cfg.action,
+            b,
+            l,
+            sf_action_drop_prob,
+            device,
+            rng,
+        )?;
         let pred = {
             let _amp = amp.then(folo_core::autocast);
             model.predict_velocity_omni_opts(
-                &z0,
-                &cur_ctx,
-                &t_zero,
-                &tau_zero,
-                &chain.actions[0],
-                None,
-                None,
-                no_aux,
+                &z0, &cur_ctx, &t_zero, &tau_zero, &step_act, None, None, no_aux,
             )?
         };
         let x_self = step_x_self(&z0, pred.velocity, cfg.latent_space)?;
@@ -465,6 +469,15 @@ pub(super) fn apply_self_forcing(
             let t_zero = Tensor::zeros_with([k_sel], DType::F32, device)?;
             let tau_zero = Tensor::zeros_with([k_sel], DType::F32, device)?;
             let z0 = Tensor::randn_on([k_sel, c_z, h, w], 0.0, 1.0, DType::F32, device, rng)?;
+            let in_act = apply_current_action_dropout(
+                &in_act,
+                &cfg.action,
+                k_sel,
+                l,
+                sf_action_drop_prob,
+                device,
+                rng,
+            )?;
             let cached_prev_n3 = if use_prior && l >= 2 {
                 prev_n3_cache
                     .as_ref()

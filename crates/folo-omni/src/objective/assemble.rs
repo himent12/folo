@@ -4,7 +4,7 @@ use folo_core::{DType, Device, Tensor, with_autocast};
 use folo_data::world::FrameBox;
 use folo_vision::loss::ImageTargets;
 use folo_vision::model::v2::HeadOutputV2;
-use folo_world::symlog;
+use folo_world::{WorldActionConfig, symlog};
 
 use super::config::OmniObjectiveConfig;
 use super::det_loss::compute_heads_detection_losses_batched;
@@ -13,11 +13,13 @@ use super::flow_losses::{
     self_perceptual_feature_loss, straight_flow_loss, weighted_charbonnier_mean,
     weighted_spatial_gradient_mse,
 };
-use super::loss_helpers::{build_binary_one_hot_weighted, frame_boxes_to_image_targets, match_dtype};
+use super::loss_helpers::{
+    build_binary_one_hot_weighted, compute_action_prior_loss, frame_boxes_to_image_targets, match_dtype,
+};
 use super::loss_types::OmniLossTensors;
 use crate::error::Result;
 use crate::model::encoder::NeckInputs;
-use crate::model::{FuturePyramid, OmniNeckFeatures};
+use crate::model::{ActionPriorOutput, FuturePyramid, OmniNeckFeatures};
 
 pub(super) struct JointLossInputs<'a> {
     pub cfg: &'a OmniObjectiveConfig,
@@ -49,6 +51,10 @@ pub(super) struct JointLossInputs<'a> {
     pub reward_target: Option<&'a Tensor>,
     pub done_logits: Option<Tensor>,
     pub done_target: Option<&'a Tensor>,
+    pub action_prior_pred: Option<&'a ActionPriorOutput>,
+    pub raw_action: &'a Tensor,
+    pub action_cfg: &'a WorldActionConfig,
+    pub context_len: usize,
     pub temporal_prior_opt: Option<FuturePyramid>,
 }
 
@@ -219,6 +225,22 @@ pub(super) fn assemble_joint_losses(inp: JointLossInputs<'_>) -> Result<OmniLoss
             None
         };
 
+        let action_prior = if let Some(ap_pred) = inp.action_prior_pred
+            && cfg.action_prior_loss_weight > 0.0
+        {
+            let ap_loss = compute_action_prior_loss(
+                ap_pred,
+                inp.raw_action,
+                inp.action_cfg,
+                b,
+                inp.context_len,
+                inp.device,
+            )?;
+            Some(add_term(ap_loss, cfg.action_prior_loss_weight)?)
+        } else {
+            None
+        };
+
         Ok(OmniLossTensors {
             total,
             known_finite: det_known_finite,
@@ -232,6 +254,7 @@ pub(super) fn assemble_joint_losses(inp: JointLossInputs<'_>) -> Result<OmniLoss
             shortcut,
             reward,
             done,
+            action_prior,
             temporal_prior: inp.temporal_prior_opt,
         })
     })

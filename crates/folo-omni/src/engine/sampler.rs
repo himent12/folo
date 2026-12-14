@@ -84,6 +84,7 @@ pub fn sample_next_frame_omni<M: OmniModel + ?Sized>(
         emit_future,
         false,
         true,
+        true,
     )?
     .0)
 }
@@ -129,7 +130,7 @@ fn validate_sampler_inputs<M: OmniModel + ?Sized>(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn sample_next_frame_omni_cached<M: OmniModel + ?Sized>(
+pub(crate) fn sample_next_frame_omni_cached_cfg<M: OmniModel + ?Sized>(
     model: &M,
     context: &Tensor,
     action: &Tensor,
@@ -140,6 +141,7 @@ pub(crate) fn sample_next_frame_omni_cached<M: OmniModel + ?Sized>(
     cfg: &SampleConfig,
     emit_future: bool,
     broadcast_root: bool,
+    allow_cfg: bool,
 ) -> Result<(OmniSampleOutput, Option<Tensor>)> {
     sample_next_frame_omni_cached_opts(
         model,
@@ -153,6 +155,7 @@ pub(crate) fn sample_next_frame_omni_cached<M: OmniModel + ?Sized>(
         emit_future,
         broadcast_root,
         true,
+        allow_cfg,
     )
 }
 
@@ -182,6 +185,7 @@ pub(crate) fn sample_next_frame_omni_opts<M: OmniModel + ?Sized>(
         emit_future,
         false,
         compute_reward_done,
+        true,
     )
 }
 
@@ -198,6 +202,7 @@ fn sample_next_frame_omni_cached_opts<M: OmniModel + ?Sized>(
     emit_future: bool,
     broadcast_root: bool,
     compute_reward_done: bool,
+    allow_cfg: bool,
 ) -> Result<(OmniSampleOutput, Option<Tensor>)> {
     let b = validate_sampler_inputs(model, context, z0, cfg)?;
     let omni = model.omni_model();
@@ -248,32 +253,9 @@ fn sample_next_frame_omni_cached_opts<M: OmniModel + ?Sized>(
         cfg,
         emit_future,
         compute_reward_done,
+        allow_cfg,
     )?;
     Ok((sampled, next_prev_n3))
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn sample_next_frame_omni_prepared<M: OmniModel + ?Sized>(
-    model: &M,
-    context: &Tensor,
-    action: &Tensor,
-    z0: &Tensor,
-    memory: Option<&Tensor>,
-    prepared_prior: Option<&PreparedObjectPrior>,
-    cfg: &SampleConfig,
-    emit_future: bool,
-) -> Result<OmniSampleOutput> {
-    sample_next_frame_omni_prepared_opts(
-        model,
-        context,
-        action,
-        z0,
-        memory,
-        prepared_prior,
-        cfg,
-        emit_future,
-        true,
-    )
 }
 
 struct CfgPreparedInputs {
@@ -329,6 +311,7 @@ pub(crate) fn sample_next_frame_omni_prepared_opts<M: OmniModel + ?Sized>(
     cfg: &SampleConfig,
     emit_future: bool,
     compute_reward_done: bool,
+    allow_cfg: bool,
 ) -> Result<OmniSampleOutput> {
     let b = validate_sampler_inputs(model, context, z0, cfg)?;
     let codec = model.codec();
@@ -337,7 +320,7 @@ pub(crate) fn sample_next_frame_omni_prepared_opts<M: OmniModel + ?Sized>(
     let device = z0.device();
     let dtype = z0.dtype();
     let tau_val = if cfg.context_noise_level == 0.0 { 0.0 } else { cfg.context_noise_level };
-    let is_cfg = cfg.uses_cfg();
+    let is_cfg = allow_cfg && cfg.uses_cfg();
     let rescale_consts = (is_cfg && cfg.cfg_rescale > 0.0)
         .then(|| -> Result<CfgRescaleConsts> {
             Ok(CfgRescaleConsts {

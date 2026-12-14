@@ -1,6 +1,7 @@
 //! Unified Vision + World model modules: [`FoloOmniModel`], [`LatentOmniModel`], and their
 //! perception, neck, detection head, bridge, and dynamics sub-modules.
 
+pub mod action_prior;
 pub mod bridge;
 pub mod detect_head;
 pub mod dynamics;
@@ -24,6 +25,7 @@ use folo_world::{VelocityOutput, WorldModel, WorldModelConfig, image_to_neg_one_
 use crate::config::OmniModelConfig;
 use crate::error::{OmniError, Result, ensure_omni, omni_to_world_err};
 
+pub use action_prior::{ActionForecastSampling, ActionPriorHead, ActionPriorOutput};
 pub(crate) use bridge::PreparedObjectPrior;
 pub use bridge::{FuturePyramid, FuturePyramidAdapter, ObjectPriorInjector, OmniPerceptionContext};
 pub use detect_head::{OmniBoxBranch, OmniClsBranch, OmniDetectHead, OmniHeadLevel, OmniO2oLevel};
@@ -85,6 +87,8 @@ pub struct FoloOmniModel {
     pub future_adapter: FuturePyramidAdapter,
     /// 4-level AdaGN + 2-D RoPE Rectified Flow dynamics UNet + optional reward/done head.
     pub dynamics: OmniDynamicsCore,
+    /// Optional causal action-prior head predicting the next action from perception + past history.
+    pub action_prior: Option<ActionPriorHead>,
     /// Cached GPU [`ForwardPlans`] for single-frame eval detection (`detect_image`) & `n3` seeding.
     pub(crate) vision_plans: ForwardPlans,
     /// Cached GPU [`ForwardPlans`] for anticipatory [`FuturePyramid`] detection decoding.
@@ -118,6 +122,8 @@ impl FoloOmniModel {
         let object_prior = config.object_prior.then(|| ObjectPriorInjector::new(&config, rng)).transpose()?;
         let future_adapter = FuturePyramidAdapter::new(&config, rng)?;
         let dynamics = OmniDynamicsCore::new(&config, rng)?;
+        let action_prior =
+            config.action_prior_head.then(|| ActionPriorHead::new(&config, rng)).transpose()?;
 
         Ok(Self {
             config,
@@ -129,6 +135,7 @@ impl FoloOmniModel {
             object_prior,
             future_adapter,
             dynamics,
+            action_prior,
             vision_plans: ForwardPlans::new(),
             future_head_plans: ForwardPlans::new(),
         })
@@ -708,6 +715,23 @@ impl FoloOmniModel {
         self.future_adapter.forward(&d3, &cond_eff)
     }
 
+    /// Predict the causal next-action distribution from shared perception features `ctx`,
+    /// optional spatial `memory`, and optional *past-only* action history (`0..L-1`).
+    pub fn predict_action_prior(
+        &self,
+        ctx: &OmniPerceptionContext,
+        memory: Option<&Tensor>,
+        past_actions: Option<&Tensor>,
+    ) -> Result<ActionPriorOutput> {
+        let head = self.action_prior.as_ref().ok_or_else(|| {
+            OmniError::Invalid(
+                "FoloOmniModel::predict_action_prior: action_prior_head is disabled in OmniModelConfig"
+                    .into(),
+            )
+        })?;
+        head.forward(ctx, memory, past_actions)
+    }
+
     /// Decode a world-predicted [`FuturePyramid`] into anticipatory [`HeadOutputV2`] detections
     /// at pixel resolution `input_hw = [height_px, width_px]`.
     pub fn decode_future_head(&self, future: &FuturePyramid, input_hw: [usize; 2]) -> Result<HeadOutputV2> {
@@ -766,6 +790,9 @@ impl Module for FoloOmniModel {
         }
         f("future_adapter", &self.future_adapter);
         f("dynamics", &self.dynamics);
+        if let Some(ap) = &self.action_prior {
+            f("action_prior", ap);
+        }
     }
 }
 

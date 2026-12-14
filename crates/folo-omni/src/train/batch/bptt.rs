@@ -14,7 +14,7 @@ use crate::config::OmniModelConfig;
 use crate::error::{Result, ensure_omni};
 use crate::model::ops::match_dtype;
 use crate::model::{FoloOmniModel, OmniPerceptionContext, OmniVelocityOpts};
-use crate::objective::{OmniLossTensors, OmniObjective, StepPerceptionReuse};
+use crate::objective::{OmniLossTensors, OmniObjective, StepPerceptionReuse, apply_current_action_dropout};
 
 /// Per-microbatch options for [`compute_omni_bptt_microbatch`].
 #[derive(Debug, Clone, Copy)]
@@ -24,6 +24,7 @@ pub(in crate::train) struct OmniBpttOptions {
     pub has_dones: bool,
     pub use_boxes: bool,
     pub self_forcing_prob: f32,
+    pub self_forcing_action_drop_prob: f32,
     pub context_noise_std: f32,
     pub o2m_w: f32,
     pub det_loss_scale: f32,
@@ -151,6 +152,7 @@ pub(in crate::train) fn compute_omni_bptt_microbatch(
     let mut sum_sc: Option<Tensor> = None;
     let mut sum_rew: Option<Tensor> = None;
     let mut sum_done: Option<Tensor> = None;
+    let mut sum_ap: Option<Tensor> = None;
 
     for k in 0..bptt_steps {
         let mut step_data =
@@ -180,6 +182,7 @@ pub(in crate::train) fn compute_omni_bptt_microbatch(
                         &selected_lanes,
                         &bnd_lanes,
                         k + 1 < bptt_steps,
+                        opts.self_forcing_action_drop_prob,
                         rng,
                     )?;
                     step_data.ctx = next_ctx;
@@ -300,6 +303,7 @@ pub(in crate::train) fn compute_omni_bptt_microbatch(
             acc_opt(&mut sum_sc, lt.shortcut)?;
             acc_opt(&mut sum_rew, lt.reward)?;
             acc_opt(&mut sum_done, lt.done)?;
+            acc_opt(&mut sum_ap, lt.action_prior)?;
             total_tensor = Some(match total_tensor.take() {
                 Some(prev) => prev.add(&lt.total)?,
                 None => lt.total,
@@ -331,6 +335,7 @@ pub(in crate::train) fn compute_omni_bptt_microbatch(
             shortcut: scale(sum_sc)?,
             reward: scale(sum_rew)?,
             done: scale(sum_done)?,
+            action_prior: scale(sum_ap)?,
             temporal_prior: None,
         };
         Ok((avg_tot, packed))
@@ -508,6 +513,7 @@ fn apply_bptt_self_forcing(
     selected_lanes: &[u32],
     boundary_lanes: &[u32],
     want_next_n3: bool,
+    sf_action_drop_prob: f32,
     rng: &mut Rng,
 ) -> Result<(Tensor, Option<PrevN3Cache>)> {
     let (b, cc, h, w) = gt_ctx.dims4()?;
@@ -539,6 +545,8 @@ fn apply_bptt_self_forcing(
         let t_zero = Tensor::zeros_with([k_sel], DType::F32, device)?;
         let tau_zero = Tensor::zeros_with([k_sel], DType::F32, device)?;
         let z0 = Tensor::randn_on([k_sel, c_z, h, w], 0.0, 1.0, DType::F32, device, rng)?;
+        let in_act =
+            apply_current_action_dropout(&in_act, &cfg.action, k_sel, l, sf_action_drop_prob, device, rng)?;
 
         let pctx = if model.object_prior.is_some() {
             Some(resolve_bptt_sf_perception(
@@ -678,6 +686,7 @@ mod tests {
             &[0],
             &[1],
             false,
+            0.0,
             &mut Rng::seed(9),
         )
         .unwrap();

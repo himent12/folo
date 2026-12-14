@@ -9,9 +9,9 @@ use crate::error::OmniError;
 use crate::error::Result;
 use crate::model::{FuturePyramid, OmniPerceptionContext};
 
-/// Number of packed scalar loss components in [`OmniLossValues`] / [`OmniLossTensors::pack_11`].
+/// Number of packed scalar loss components in [`OmniLossValues`] / [`OmniLossTensors::pack_12`].
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-pub(crate) const NUM_LOSS_SLOTS: usize = 11;
+pub(crate) const NUM_LOSS_SLOTS: usize = 12;
 
 /// Pure scalar breakdown of every loss component emitted by [`super::OmniObjective`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
@@ -40,6 +40,9 @@ pub struct OmniLossValues {
     pub reward: f32,
     /// Auxiliary 2-class done cross-entropy.
     pub done: f32,
+    /// Causal [`crate::ActionPriorHead`] supervision loss (`0.0` when disabled).
+    #[serde(default)]
+    pub action_prior: f32,
 }
 
 impl OmniLossValues {
@@ -56,6 +59,7 @@ impl OmniLossValues {
             self.shortcut,
             self.reward,
             self.done,
+            self.action_prior,
         ]
     }
 
@@ -92,6 +96,8 @@ pub struct OmniLoss {
     pub reward: f32,
     /// Auxiliary 2-class done cross-entropy (`0.0` when disabled or absent).
     pub done: f32,
+    /// Causal [`crate::ActionPriorHead`] supervision loss (`0.0` when disabled or absent).
+    pub action_prior: f32,
     /// Detached causal `t = 0` future pyramid fed into `PredictiveFusionGate` during
     /// `TemporalOcclusionTraining` (`None` when temporal occlusion training is inactive).
     pub temporal_prior: Option<FuturePyramid>,
@@ -116,6 +122,7 @@ impl OmniLoss {
             shortcut: v.shortcut,
             reward: v.reward,
             done: v.done,
+            action_prior: v.action_prior,
             temporal_prior,
         }
     }
@@ -134,6 +141,7 @@ impl OmniLoss {
             shortcut: self.shortcut,
             reward: self.reward,
             done: self.done,
+            action_prior: self.action_prior,
         }
     }
 
@@ -165,6 +173,7 @@ pub(crate) struct OmniLossTensors {
     pub(crate) shortcut: Option<Tensor>,
     pub(crate) reward: Option<Tensor>,
     pub(crate) done: Option<Tensor>,
+    pub(crate) action_prior: Option<Tensor>,
     pub(crate) temporal_prior: Option<FuturePyramid>,
 }
 
@@ -179,7 +188,7 @@ pub(super) fn guard_wasm32_gpu_readback(device: Device, fn_name: &str) -> Result
 }
 
 impl OmniLossTensors {
-    pub(crate) fn pack_11(&self, device: Device) -> Result<Tensor> {
+    pub(crate) fn pack_12(&self, device: Device) -> Result<Tensor> {
         with_autocast(false, || -> Result<Tensor> {
             let opt = |t: &Option<Tensor>| -> Result<Tensor> {
                 match t {
@@ -200,6 +209,7 @@ impl OmniLossTensors {
                     opt(&self.shortcut)?,
                     opt(&self.reward)?,
                     opt(&self.done)?,
+                    opt(&self.action_prior)?,
                 ],
                 0,
             )?)
@@ -219,6 +229,7 @@ impl OmniLossTensors {
             shortcut: vals[8],
             reward: vals[9],
             done: vals[10],
+            action_prior: vals[11],
         }
     }
 
@@ -226,7 +237,7 @@ impl OmniLossTensors {
         #[cfg(target_arch = "wasm32")]
         guard_wasm32_gpu_readback(device, "download_values")?;
         let vals = with_autocast(false, || -> Result<Vec<f32>> {
-            Ok(self.pack_11(device)?.to_device(Device::Cpu)?.to_vec::<f32>()?)
+            Ok(self.pack_12(device)?.to_device(Device::Cpu)?.to_vec::<f32>()?)
         })?;
         Ok(Self::values_from_array(&vals.as_chunks::<NUM_LOSS_SLOTS>().0[0]))
     }

@@ -42,6 +42,16 @@ pub struct OmniObjectiveConfig {
     pub max_context_noise: f32,
     /// Probability of replacing the action with the CFG null token during training (`0.0` disables).
     pub cfg_drop_prob: f32,
+    /// Probability in `[0.0, 1.0]` of dropping ONLY the current/future action slot `L - 1` while
+    /// keeping past slots `0..L-1` intact (`0.0` disables; matches `TemporalDetectEngine`'s
+    /// `[a_{t-L+2}, ..., a_t, NULL]` inference distribution).
+    #[serde(default)]
+    pub current_action_drop_prob: f32,
+    /// Weight multiplying the causal [`crate::ActionPriorHead`] supervision loss against the
+    /// un-dropped current action slot `L - 1` (`0.0` disables; active when
+    /// `model.action_prior.is_some()`).
+    #[serde(default)]
+    pub action_prior_loss_weight: f32,
     /// When `true`, weight the velocity residual by `(1 - t)` so flow MSE operates in clean `x1`-space.
     pub x1_loss_weighting: bool,
     /// Weight multiplying the zero-anchored smooth Charbonnier L1 `x1`-space loss (`0.0` disables).
@@ -142,6 +152,8 @@ impl Default for OmniObjectiveConfig {
             context_noise_prob: 0.15,
             max_context_noise: 0.10,
             cfg_drop_prob: 0.10,
+            current_action_drop_prob: 0.0,
+            action_prior_loss_weight: 0.0,
             x1_loss_weighting: true,
             l1_loss_weight: 0.10,
             edge_loss_weight: 0.20,
@@ -237,6 +249,7 @@ impl OmniObjectiveConfig {
         const C: &str = "OmniObjectiveConfig";
         self.to_flow_config().validate()?;
         for (name, p) in [
+            ("current_action_drop_prob", self.current_action_drop_prob),
             ("temporal_corrupt_prob", self.temporal_corrupt_prob),
             ("context_corrupt_prob", self.context_corrupt_prob),
             ("small_entity_knockout_prob", self.small_entity_knockout_prob),
@@ -246,6 +259,7 @@ impl OmniObjectiveConfig {
         }
         check_unit_open_lo_f32(C, "straightness_batch_fraction", self.straightness_batch_fraction)?;
         for (name, w) in [
+            ("action_prior_loss_weight", self.action_prior_loss_weight),
             ("laplacian_flow_weight", self.laplacian_flow_weight),
             ("flow_straightness_weight", self.flow_straightness_weight),
             ("perceptual_loss_weight", self.perceptual_loss_weight),
