@@ -5,6 +5,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
+use folo_api::OmniTrainMode;
 use folo_data::world::{SequenceBatch, SequenceEpochIter};
 use folo_nn::Module;
 use folo_nn::io::BestState;
@@ -102,6 +103,23 @@ impl OmniTrainer {
                 && self.aux_vision.is_none()),
             "resumed checkpoint was co-trained with an auxiliary vision dataset; reattach it via OmniTrainer::with_aux_vision_dataset before running"
         );
+        Ok(())
+    }
+
+    pub(super) fn ensure_teacher_attached(&self) -> Result<()> {
+        ensure_omni!(
+            !(self.cfg.vision_teacher.enabled && self.vision_teacher.is_none()),
+            "OmniTrainer has vision_teacher.enabled = true; attach a FrozenVisionTeacher via OmniTrainer::with_vision_teacher before running"
+        );
+        if self.cfg.mode == OmniTrainMode::Joint
+            && matches!(self.source, TrainDataSource::World { .. })
+            && self.source.world_box_classes().is_none()
+        {
+            ensure_omni!(
+                self.vision_teacher.as_ref().is_some_and(|t| t.config().enabled),
+                "OmniTrainer in Joint mode without ground-truth box sidecars requires an enabled FrozenVisionTeacher via OmniTrainer::with_vision_teacher"
+            );
+        }
         Ok(())
     }
 
@@ -210,6 +228,7 @@ impl OmniTrainer {
         mut on_step: Option<&mut StepCallback<'_>>,
     ) -> Result<EpochBatchStats> {
         self.ensure_aux_reattached()?;
+        self.ensure_teacher_attached()?;
         if stop_flag.is_some_and(|f| f.load(Ordering::Acquire)) {
             return Ok(EpochBatchStats {
                 train_loss: OmniLossValues::default(),
@@ -380,6 +399,7 @@ impl OmniTrainer {
         stop_flag: Option<&AtomicBool>,
     ) -> Result<Option<OmniEpochReport>> {
         self.ensure_aux_reattached()?;
+        self.ensure_teacher_attached()?;
         let epoch_start = Instant::now();
         let stats = self.run_epoch_batches(epoch, None, stop_flag, None)?;
         if stats.stopped {
@@ -477,6 +497,7 @@ impl OmniTrainer {
         mut on_step: Option<&mut StepCallback<'_>>,
     ) -> Result<OmniStepBudgetOutcome> {
         self.ensure_aux_reattached()?;
+        self.ensure_teacher_attached()?;
         let (mut total_steps_taken, mut total_steps_skipped) = (0u64, 0u64);
         let mut final_loss = OmniLossValues::default();
         let mut stopped = false;
@@ -528,6 +549,8 @@ impl OmniTrainer {
         mut on_epoch: Option<&mut (dyn FnMut(&OmniEpochReport) + Send)>,
     ) -> Result<OmniTrainSummary> {
         self.ensure_aux_reattached()?;
+        self.ensure_teacher_attached()?;
+        let start_pseudo_boxes = self.teacher_pseudo_boxes_generated;
         let mut reports = Vec::new();
         let mut final_loss = OmniLossValues::default();
         let mut total_steps_skipped = 0u64;
@@ -559,6 +582,9 @@ impl OmniTrainer {
             epochs_completed: self.start_epoch,
             steps_completed: self.optimizer.step_count(),
             steps_skipped: total_steps_skipped,
+            teacher_pseudo_boxes_generated: self
+                .teacher_pseudo_boxes_generated
+                .saturating_sub(start_pseudo_boxes),
             final_train_loss: final_loss,
             best_val_psnr: self.best_val_psnr,
             best_val_det_loss: self.best_val_det_loss,

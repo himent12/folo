@@ -31,6 +31,9 @@ pub(super) struct JointLossInputs<'a> {
     pub device: Device,
     pub o2m_w: f32,
     pub det_loss_scale: f32,
+    pub cur_is_pseudo: Option<&'a [bool]>,
+    pub next_is_pseudo: Option<&'a [bool]>,
+    pub pseudo_label_weight: f32,
     pub t_4d: &'a Tensor,
     pub one_minus_t: &'a Tensor,
     pub v_pred_f32: &'a Tensor,
@@ -126,7 +129,9 @@ pub(super) fn assemble_joint_losses(inp: JointLossInputs<'_>) -> Result<OmniLoss
             })
             .transpose()?;
 
-        // Batched fused GPU detection losses across current, anticipatory, and temporal heads.
+        // Batched fused GPU detection losses across current, anticipatory, and temporal heads,
+        // supporting exact per-row pseudo-label weighting on mixed GT+pseudo batches while keeping
+        // the logged `det` loss raw/unscaled for `adaptive_task_balance`.
         let cur_targets_opt = match (inp.cur_head_opt, inp.cur_boxes) {
             (Some(_), Some(cb)) => Some(frame_boxes_to_image_targets(
                 cb,
@@ -136,38 +141,161 @@ pub(super) fn assemble_joint_losses(inp: JointLossInputs<'_>) -> Result<OmniLoss
             )?),
             _ => None,
         };
-        fn push_det<'a>(
-            specs: &mut Vec<(&'a HeadOutputV2, &'a [ImageTargets])>,
-            entry: Option<(&'a HeadOutputV2, &'a [ImageTargets])>,
-        ) -> Option<usize> {
-            entry.map(|e| {
-                let idx = specs.len();
-                specs.push(e);
-                idx
-            })
+        enum HeadSlot {
+            Whole { slot: usize, all_pseudo: bool },
+            Split { gt_slot: usize, pseudo_slot: usize, n_gt: usize, n_pseudo: usize },
         }
-        let mut det_specs = Vec::with_capacity(3);
-        let cur_slot = push_det(&mut det_specs, inp.cur_head_opt.zip(cur_targets_opt.as_deref()));
-        let fut_slot = push_det(&mut det_specs, inp.future_det_head.map(|(h, t, _)| (h, t)));
-        let tmp_slot = push_det(
-            &mut det_specs,
+        fn plan_head<'a>(
+            head_opt: Option<(&'a HeadOutputV2, &'a [ImageTargets])>,
+            is_pseudo: Option<&[bool]>,
+            pseudo_label_weight: f32,
+            device: Device,
+            owned: &mut Vec<(HeadOutputV2, Vec<ImageTargets>)>,
+            entries: &mut Vec<DetSpecRef<'a>>,
+        ) -> Result<Option<HeadSlot>> {
+            let Some((head, targets)) = head_opt else { return Ok(None) };
+            let n_total = targets.len();
+            let Some(mask) = is_pseudo.filter(|m| m.len() == n_total && m.iter().any(|&p| p)) else {
+                let slot = entries.len();
+                entries.push(DetSpecRef::Borrowed(head, targets));
+                return Ok(Some(HeadSlot::Whole { slot, all_pseudo: false }));
+            };
+            let n_pseudo = mask.iter().filter(|&&p| p).count();
+            if n_pseudo == n_total || pseudo_label_weight == 1.0 {
+                let slot = entries.len();
+                entries.push(DetSpecRef::Borrowed(head, targets));
+                return Ok(Some(HeadSlot::Whole { slot, all_pseudo: n_pseudo == n_total }));
+            }
+            let mut gt_idx = Vec::with_capacity(n_total - n_pseudo);
+            let mut ps_idx = Vec::with_capacity(n_pseudo);
+            let mut gt_t = Vec::with_capacity(n_total - n_pseudo);
+            let mut ps_t = Vec::with_capacity(n_pseudo);
+            for (i, &is_p) in mask.iter().enumerate() {
+                if is_p {
+                    ps_idx.push(i as u32);
+                    ps_t.push(targets[i].clone());
+                } else {
+                    gt_idx.push(i as u32);
+                    gt_t.push(targets[i].clone());
+                }
+            }
+            let gt_head = slice_head_v2(head, &gt_idx, device)?;
+            let ps_head = slice_head_v2(head, &ps_idx, device)?;
+            let gt_owned = owned.len();
+            owned.push((gt_head, gt_t));
+            let ps_owned = owned.len();
+            owned.push((ps_head, ps_t));
+            let gt_slot = entries.len();
+            entries.push(DetSpecRef::Owned(gt_owned));
+            let pseudo_slot = entries.len();
+            entries.push(DetSpecRef::Owned(ps_owned));
+            Ok(Some(HeadSlot::Split { gt_slot, pseudo_slot, n_gt: n_total - n_pseudo, n_pseudo }))
+        }
+        let mut owned_heads: Vec<(HeadOutputV2, Vec<ImageTargets>)> = Vec::new();
+        let mut raw_entries: Vec<DetSpecRef<'_>> = Vec::with_capacity(6);
+
+        let cur_plan = plan_head(
+            inp.cur_head_opt.zip(cur_targets_opt.as_deref()),
+            inp.cur_is_pseudo,
+            inp.pseudo_label_weight,
+            inp.device,
+            &mut owned_heads,
+            &mut raw_entries,
+        )?;
+        let fut_plan = plan_head(
+            inp.future_det_head.map(|(h, t, _)| (h, t)),
+            inp.next_is_pseudo,
+            inp.pseudo_label_weight,
+            inp.device,
+            &mut owned_heads,
+            &mut raw_entries,
+        )?;
+        let tmp_plan = plan_head(
             inp.temporal_head_opt.map(|h| (h, inp.next_targets_opt.expect("parsed"))),
-        );
+            inp.next_is_pseudo,
+            inp.pseudo_label_weight,
+            inp.device,
+            &mut owned_heads,
+            &mut raw_entries,
+        )?;
+
+        let det_specs: Vec<(&HeadOutputV2, &[ImageTargets])> = raw_entries
+            .iter()
+            .map(|r| match *r {
+                DetSpecRef::Borrowed(h, t) => (h, t),
+                DetSpecRef::Owned(idx) => (&owned_heads[idx].0, owned_heads[idx].1.as_slice()),
+            })
+            .collect();
         let mut det_losses = compute_heads_detection_losses_batched(
             &det_specs,
             &cfg.loss_cfg,
             cfg.iou_loss_weight,
             inp.o2m_w,
         )?;
-        if let Some(i) = cur_slot {
-            let (head, targets) = det_specs[i];
-            super::subcell::add(&mut det_losses[i], head, targets, cfg.subcell_weight)?;
+        match cur_plan {
+            Some(HeadSlot::Whole { slot, .. }) => {
+                let (head, targets) = det_specs[slot];
+                super::subcell::add(&mut det_losses[slot], head, targets, cfg.subcell_weight)?;
+            }
+            Some(HeadSlot::Split { gt_slot, pseudo_slot, .. }) => {
+                let (gh, gt) = det_specs[gt_slot];
+                super::subcell::add(&mut det_losses[gt_slot], gh, gt, cfg.subcell_weight)?;
+                let (ph, pt) = det_specs[pseudo_slot];
+                super::subcell::add(&mut det_losses[pseudo_slot], ph, pt, cfg.subcell_weight)?;
+            }
+            None => {}
         }
         let det_known_finite = det_losses.iter().all(|d| d.known_finite);
+        let det_tensors: Vec<Tensor> = det_losses.into_iter().map(|d| d.tensor).collect();
 
-        let det = cur_slot
-            .map(|idx| add_term(det_losses[idx].tensor.clone(), cfg.det_loss_weight * inp.det_loss_scale))
-            .transpose()?;
+        let pw = inp.pseudo_label_weight;
+        fn finalize_det(
+            det_tensors: &[Tensor],
+            plan: Option<HeadSlot>,
+            base_w: f32,
+            pre_scale: f32,
+            pw: f32,
+            add_term: &mut impl FnMut(Tensor, f32) -> Result<Tensor>,
+        ) -> Result<Option<Tensor>> {
+            let Some(plan) = plan else { return Ok(None) };
+            let maybe_pre = |t: Tensor| -> Result<Tensor> {
+                if pre_scale == 1.0 { Ok(t) } else { Ok(t.mul_scalar(pre_scale)?) }
+            };
+            match plan {
+                HeadSlot::Whole { slot, all_pseudo } => {
+                    let raw = maybe_pre(det_tensors[slot].clone())?;
+                    let eff_w = if all_pseudo { base_w * pw } else { base_w };
+                    if eff_w > 0.0 {
+                        add_term(raw.clone(), eff_w)?;
+                    }
+                    Ok(Some(raw))
+                }
+                HeadSlot::Split { gt_slot, pseudo_slot, n_gt, n_pseudo } => {
+                    let denom = (n_gt + n_pseudo) as f32;
+                    let fg = n_gt as f32 / denom;
+                    let fp = n_pseudo as f32 / denom;
+                    let gt_raw = maybe_pre(det_tensors[gt_slot].clone())?;
+                    let ps_raw = maybe_pre(det_tensors[pseudo_slot].clone())?;
+                    let raw = gt_raw.mul_scalar(fg)?.add(&ps_raw.mul_scalar(fp)?)?;
+                    if base_w > 0.0 {
+                        add_term(gt_raw, base_w * fg)?;
+                        if pw > 0.0 {
+                            add_term(ps_raw, base_w * fp * pw)?;
+                        }
+                    }
+                    Ok(Some(raw))
+                }
+            }
+        }
+
+        let det = finalize_det(
+            &det_tensors,
+            cur_plan,
+            cfg.det_loss_weight * inp.det_loss_scale,
+            1.0,
+            pw,
+            &mut add_term,
+        )?;
         let future_feat = inp
             .future_pyramid
             .zip(inp.target_neck_opt)
@@ -179,15 +307,14 @@ pub(super) fn assemble_joint_losses(inp: JointLossInputs<'_>) -> Result<OmniLoss
                 )
             })
             .transpose()?;
-        let future_det = fut_slot
-            .zip(inp.future_det_head)
-            .map(|(idx, (_, _, fp_scale))| {
-                add_term(det_losses[idx].tensor.mul_scalar(fp_scale)?, cfg.future_det_weight)
-            })
-            .transpose()?;
-        let temporal_det = tmp_slot
-            .map(|idx| add_term(det_losses[idx].tensor.clone(), cfg.temporal_det_weight))
-            .transpose()?;
+        let future_det = match (fut_plan, inp.future_det_head) {
+            (Some(plan), Some((_, _, fp_scale))) => {
+                finalize_det(&det_tensors, Some(plan), cfg.future_det_weight, fp_scale, pw, &mut add_term)?
+            }
+            _ => None,
+        };
+        let temporal_det =
+            finalize_det(&det_tensors, tmp_plan, cfg.temporal_det_weight, 1.0, pw, &mut add_term)?;
         let shortcut = inp
             .shortcut_pair
             .map(|(v_pred_sc, v_target_sc)| {
@@ -257,5 +384,30 @@ pub(super) fn assemble_joint_losses(inp: JointLossInputs<'_>) -> Result<OmniLoss
             action_prior,
             temporal_prior: inp.temporal_prior_opt,
         })
+    })
+}
+
+enum DetSpecRef<'a> {
+    Borrowed(&'a HeadOutputV2, &'a [ImageTargets]),
+    Owned(usize),
+}
+
+fn slice_head_v2(head: &HeadOutputV2, indices: &[u32], device: Device) -> Result<HeadOutputV2> {
+    let idx_cpu = Tensor::from_slice(indices, [indices.len()])?;
+    let idx_t = if device.is_cpu() { idx_cpu } else { idx_cpu.to_device(device)? };
+    let o2o = match &head.o2o {
+        Some((b, c)) => Some((b.index_select(0, &idx_t)?, c.index_select(0, &idx_t)?)),
+        None => None,
+    };
+    let iou_raw = head.iou_raw.as_ref().map(|t| t.index_select(0, &idx_t)).transpose()?;
+    Ok(HeadOutputV2 {
+        box_raw: head.box_raw.index_select(0, &idx_t)?,
+        cls_raw: head.cls_raw.index_select(0, &idx_t)?,
+        iou_raw,
+        mode: head.mode,
+        o2o,
+        anchors: head.anchors.clone(),
+        reg_max: head.reg_max,
+        num_classes: head.num_classes,
     })
 }

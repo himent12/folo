@@ -100,6 +100,8 @@ pub struct OmniResumed {
     pub(super) aux_vision_state: Option<AuxVisionResumeState>,
     /// Optional serialized adaptive flow-vs-det task balance state (`folo.omni.task_balance_state`).
     pub(super) task_balance_state: Option<TaskBalanceState>,
+    /// Optional 64-bit frozen vision teacher fingerprint (`folo.omni.teacher_fingerprint`).
+    pub(super) teacher_fingerprint: Option<u64>,
 }
 
 #[derive(Default)]
@@ -110,6 +112,7 @@ struct OmniCheckpointExtra<'a> {
     vae_latent_scale: Option<f32>,
     aux_vision_state: Option<AuxVisionResumeState>,
     task_balance_state: Option<TaskBalanceState>,
+    teacher_fingerprint: Option<u64>,
 }
 
 /// Write a full resumable `folo.task = "omni"` checkpoint (`folo.kind = "checkpoint"`) atomically.
@@ -155,6 +158,9 @@ fn save_omni_checkpoint_with_extra(
         let json = serde_json::to_string(&tb_state)
             .map_err(|e| OmniError::Invalid(format!("serialising folo.omni.task_balance_state: {e}")))?;
         cm.extra.insert("folo.omni.task_balance_state".into(), json);
+    }
+    if let Some(fp) = extra.teacher_fingerprint {
+        cm.extra.insert("folo.omni.teacher_fingerprint".into(), fp.to_string());
     }
     let nn_parts = CheckpointParts {
         model: parts.model,
@@ -296,6 +302,7 @@ pub fn resume_omni_checkpoint(
     let best_hash = cm.extra.get("folo.omni.best_hash").cloned();
     let vae_fingerprint = parse_opt_u64(&cm.extra, "folo.omni.vae_fingerprint")?;
     let vae_latent_scale = parse_opt_finite_f32(&cm.extra, "folo.omni.vae_latent_scale")?;
+    let teacher_fingerprint = parse_opt_u64(&cm.extra, "folo.omni.teacher_fingerprint")?;
     let aux_vision_state = cm
         .extra
         .get("folo.omni.aux_vision_state")
@@ -335,6 +342,7 @@ pub fn resume_omni_checkpoint(
         vae_latent_scale,
         aux_vision_state,
         task_balance_state,
+        teacher_fingerprint,
     })
 }
 
@@ -583,6 +591,21 @@ impl OmniTrainer {
         self.rng = resumed.resumed.rng;
         self.start_epoch = resumed.resumed.epoch as u32;
         self.pending_aux_resume = resumed.aux_vision_state;
+        self.pending_teacher_resume = self.cfg.vision_teacher.enabled;
+        if self.cfg.vision_teacher.enabled {
+            let Some(saved_fp) = resumed.teacher_fingerprint else {
+                bail_omni!(
+                    "cannot resume: checkpoint has vision_teacher.enabled = true but is missing folo.omni.teacher_fingerprint metadata"
+                );
+            };
+            self.pending_teacher_fingerprint = Some(saved_fp);
+        } else {
+            ensure_omni!(
+                resumed.teacher_fingerprint.is_none(),
+                "cannot resume: checkpoint contains folo.omni.teacher_fingerprint but vision_teacher.enabled = false"
+            );
+            self.pending_teacher_fingerprint = None;
+        }
         // Checkpoints saved via `OmniTrainer::save_checkpoint` persist `folo.omni.task_balance_state`
         // whenever `adaptive_task_balance = true`; `unwrap_or_default()` handles manually-saved
         // (`save_omni_checkpoint`) checkpoints that omit this optional metadata key.
@@ -673,6 +696,15 @@ impl OmniTrainer {
             Some(vae) => (Some(vae_fingerprint(vae)?), Some(vae.config().latent_scale)),
             None => (None, None),
         };
+        let teacher_fingerprint = if self.cfg.vision_teacher.enabled {
+            if let Some(ref vt) = self.vision_teacher {
+                Some(vt.fingerprint()?)
+            } else {
+                self.pending_teacher_fingerprint
+            }
+        } else {
+            None
+        };
         let parts = OmniCheckpointParts {
             model: &self.model,
             meta: &self.meta,
@@ -697,6 +729,7 @@ impl OmniTrainer {
                 vae_latent_scale,
                 aux_vision_state: self.aux_vision_resume_state(),
                 task_balance_state: self.cfg.adaptive_task_balance.then_some(self.task_balance),
+                teacher_fingerprint,
             },
         )
     }

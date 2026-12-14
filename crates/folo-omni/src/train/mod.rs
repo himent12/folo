@@ -10,6 +10,7 @@ pub mod co_train;
 pub mod config;
 pub mod latent;
 pub mod pseudo_label;
+pub mod teacher;
 pub mod trainer;
 mod vision_transfer;
 
@@ -23,6 +24,7 @@ pub use pseudo_label::{
     PseudoLabelConfig, PseudoLabelReport, PseudoLabelTeacher, filter_temporal_boxes, frame_box_iou,
     pseudo_label_world_dataset,
 };
+pub use teacher::{FrozenVisionTeacher, VisionTeacherConfig};
 pub use trainer::{
     OcclusionHorizonScore, OcclusionPersistenceConfig, OcclusionPersistenceReport, OmniStepBudgetOutcome,
     OmniTrainer, evaluate_occlusion_persistence,
