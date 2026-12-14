@@ -6,8 +6,14 @@
 //! fingerprints across Linux/Windows, debug/release builds, and rayon thread counts.
 
 mod autonomous;
+pub mod calibration;
 mod counterfactual;
 mod fingerprint;
+
+pub use calibration::{
+    DEFAULT_CALIBRATION_BINS, OmniCalibrationReport, compute_aurc, compute_auroc, compute_ece_brier,
+    evaluate_omni_calibration,
+};
 
 use folo_api::{
     OmniDetectionAxis, OmniEvalReport, OmniForecastAxis, OmniSpeedAxis, OmniStressDetectionAxis,

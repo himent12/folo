@@ -23,7 +23,8 @@ use crate::rl::{
 use super::OmniPlannerConfig;
 use super::objectives::ObjectAwareBranchScorer;
 use super::scoring::{
-    OmniTrajectoryAccumulator, PolicyRolloutOutput, evaluate_omni_trajectories, should_emit_future,
+    OmniTrajectoryAccumulator, PolicyRolloutOutput, aggregate_replica_outputs, evaluate_omni_trajectories,
+    evaluate_omni_trajectories_single_replica, replica_seed, should_emit_future,
 };
 
 /// Move a small [`OmniPolicyDist`] to CPU in at most ONE `folo_gpu::download_many` submission so
@@ -359,6 +360,8 @@ pub(crate) fn evaluate_mixed_omni_trajectories<M: OmniModel>(
             sequences: Vec::new(),
             returns: Vec::new(),
             survivals: Vec::new(),
+            critic_stds: None,
+            flow_return_stds: None,
             imagined_steps: 0,
         });
     }
@@ -377,6 +380,8 @@ pub(crate) fn evaluate_mixed_omni_trajectories<M: OmniModel>(
             sequences: exp_sequences,
             returns: eval.returns,
             survivals: eval.survivals,
+            critic_stds: eval.critic_stds,
+            flow_return_stds: eval.flow_return_stds,
             imagined_steps: eval.imagined_steps,
         });
     };
@@ -390,8 +395,102 @@ pub(crate) fn evaluate_mixed_omni_trajectories<M: OmniModel>(
     let mut sequences = Vec::with_capacity(total);
     let mut returns = Vec::with_capacity(total);
     let mut survivals = Vec::with_capacity(total);
+    let mut critic_stds_all: Option<Vec<f64>> = None;
     let mut imagined_steps = 0usize;
     let mut step_actions: Vec<Action> = Vec::with_capacity(batch_size);
+
+    let replicas = config.uncertainty_replicas.max(1);
+    if replicas > 1 {
+        ensure_omni!(
+            matches!(engine.noise_mode(), BatchedNoiseMode::Shared),
+            "OmniPlanner: uncertainty_replicas ({replicas}) > 1 requires BatchedNoiseMode::Shared for Common Random Numbers within each replica"
+        );
+        // Generate policy-proposed sequences on a dedicated proposal noise seed first, then score
+        // ALL fixed sequences (policy-proposed and exploration) on `replicas` independent shared
+        // scoring replicas so adaptive policy proposals never inflate replica-0 returns.
+        let mut pol_sequences: Vec<Vec<Action>> = Vec::with_capacity(effective_n_pol);
+        let mut proposal_imagined = 0usize;
+        let mut pol_offset = 0usize;
+        while pol_offset < effective_n_pol {
+            let chunk_n_pol = (effective_n_pol - pol_offset).min(batch_size);
+            let include_greedy = pol_offset == 0;
+            let mut prop_root = root_state.clone();
+            prop_root.seed = mix_seed(&[root_state.seed, iter_tag, pol_offset as u64, 0x504F_4C50]);
+            engine.restore_state(&prop_root)?;
+
+            let mut pol_seqs: Vec<Vec<Action>> =
+                (0..chunk_n_pol).map(|_| Vec::with_capacity(horizon)).collect();
+            for h in 0..horizon {
+                step_actions.clear();
+                let chosen = if h == 0
+                    && let Some(rc) = root_cache
+                {
+                    rc.choose_actions(chunk_n_pol, include_greedy, action_space, rng)?
+                } else {
+                    let _ng = no_grad();
+                    let dist = with_autocast(false, || {
+                        let feats = extract_batched_rl_features(
+                            engine.omni_model(),
+                            engine.state(),
+                            None,
+                            chunk_n_pol,
+                            config.fast_future_rl_features && h > 0,
+                            ac.config().feature_mode,
+                        )?;
+                        ac.forward_actor(feats.as_tensor())
+                    })?;
+                    sample_policy_chunk(&dist, include_greedy, action_space, rng)?
+                };
+                for (slot, act) in chosen.into_iter().enumerate() {
+                    pol_seqs[slot].push(act.clone());
+                    step_actions.push(act);
+                }
+                if h + 1 < horizon {
+                    let pad_action = step_actions[0].clone();
+                    while step_actions.len() < batch_size {
+                        step_actions.push(pad_action.clone());
+                    }
+                    for _ in 0..repeat {
+                        let _ = engine.step_batch_latents_with_options(
+                            &step_actions,
+                            &sample_cfg,
+                            emit_future,
+                        )?;
+                        proposal_imagined = proposal_imagined.saturating_add(chunk_n_pol);
+                    }
+                }
+            }
+            pol_sequences.extend(pol_seqs);
+            pol_offset += chunk_n_pol;
+        }
+        sequences.extend(pol_sequences);
+        sequences.extend(exp_sequences.iter().cloned());
+
+        let mut outputs = Vec::with_capacity(replicas);
+        for rep in 0..replicas {
+            let mut rep_root = root_state.clone();
+            rep_root.seed = replica_seed(root_state.seed, rep);
+            outputs.push(evaluate_omni_trajectories_single_replica(
+                engine,
+                &rep_root,
+                &sequences,
+                config,
+                scorer,
+                value_head,
+                Some(ac),
+                iter_tag,
+            )?);
+        }
+        let agg = aggregate_replica_outputs(&outputs, config.flow_uncertainty_beta);
+        return Ok(PolicyRolloutOutput {
+            sequences,
+            returns: agg.returns,
+            survivals: agg.survivals,
+            critic_stds: agg.critic_stds,
+            flow_return_stds: agg.flow_return_stds,
+            imagined_steps: agg.imagined_steps.saturating_add(proposal_imagined),
+        });
+    }
 
     let mut offset = 0usize;
     let mut chunk_idx = 0usize;
@@ -466,16 +565,26 @@ pub(crate) fn evaluate_mixed_omni_trajectories<M: OmniModel>(
             }
         }
 
-        let (chunk_r, chunk_s) = acc.finish_f64()?;
+        let done = acc.finish_f64()?;
         sequences.extend(pol_seqs);
         sequences.extend(exp_slice.iter().cloned());
-        returns.extend(chunk_r);
-        survivals.extend(chunk_s);
+        returns.extend(done.returns);
+        survivals.extend(done.survivals);
+        if let Some(cs) = done.critic_stds {
+            critic_stds_all.get_or_insert_with(|| Vec::with_capacity(total)).extend(cs);
+        }
         offset += chunk_len;
         chunk_idx += 1;
     }
 
-    Ok(PolicyRolloutOutput { sequences, returns, survivals, imagined_steps })
+    Ok(PolicyRolloutOutput {
+        sequences,
+        returns,
+        survivals,
+        critic_stds: critic_stds_all,
+        flow_return_stds: None,
+        imagined_steps,
+    })
 }
 
 #[cfg(test)]

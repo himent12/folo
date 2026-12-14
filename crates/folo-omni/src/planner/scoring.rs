@@ -51,7 +51,10 @@ pub(crate) fn should_emit_future<M: OmniModel>(
         && actor_critic.is_some()
         && (omni.config().context_len < 2 || omni.object_prior.is_some())
     {
-        let need_terminal_critic = value_head.is_none() && config.value_weight > 0.0;
+        let need_terminal_critic = value_head.is_none()
+            && (config.value_weight > 0.0
+                || config.critic_uncertainty_beta > 0.0
+                || config.max_plan_uncertainty.is_some());
         if need_mid_rl_features || need_terminal_critic {
             return true;
         }
@@ -59,13 +62,10 @@ pub(crate) fn should_emit_future<M: OmniModel>(
     false
 }
 
-/// Narrow a finite `f64` to `f32`, failing if non-finite.
-#[inline]
-pub(crate) fn checked_f64_to_f32(val: f64, label: &str) -> Result<f32> {
-    let f = val as f32;
-    ensure_omni!(f.is_finite(), "{label} ({val}) is non-finite in f32");
-    Ok(f)
-}
+pub(crate) use super::uncertainty::{
+    BatchEvalOutput, PolicyRolloutOutput, aggregate_replica_outputs, checked_f64_to_f32,
+    compute_mean_horizon_reliability, compute_plan_reliable, replica_seed, step_reliability,
+};
 
 /// Validate a [`WorldValueHead`] against the active model and planner config before rolling out.
 pub(crate) fn validate_value_head<M: OmniModel>(
@@ -125,16 +125,25 @@ pub(crate) fn validate_actor_critic<M: OmniModel>(
 }
 
 /// Discounted, optionally survival-weighted `f64` trajectory accumulator with optional terminal
-/// [`WorldValueHead`] or [`OmniActorCritic`] critic bootstrapping.
+/// [`WorldValueHead`] or [`OmniActorCritic`] critic bootstrapping and risk-averse LCB uncertainty
+/// penalties.
 #[derive(Debug, Clone)]
 pub(crate) struct OmniTrajectoryAccumulator {
     returns: Vec<f64>,
     survivals: Vec<f64>,
+    critic_stds: Option<Vec<f64>>,
     discount: f64,
     terminal_penalty: f64,
     survival_weighting: bool,
     terminal_horizon_steps: usize,
     value_weight: f64,
+    critic_uncertainty_beta: f64,
+}
+
+pub(crate) struct TrajectoryFinish {
+    pub returns: Vec<f64>,
+    pub survivals: Vec<f64>,
+    pub critic_stds: Option<Vec<f64>>,
 }
 
 impl OmniTrajectoryAccumulator {
@@ -161,11 +170,13 @@ impl OmniTrajectoryAccumulator {
         Ok(Self {
             returns,
             survivals,
+            critic_stds: None,
             discount: f64::from(config.planner.discount),
             terminal_penalty: f64::from(config.planner.terminal_penalty),
             survival_weighting: config.planner.survival_weighting,
             terminal_horizon_steps,
             value_weight: f64::from(config.value_weight),
+            critic_uncertainty_beta: f64::from(config.critic_uncertainty_beta),
         })
     }
 
@@ -189,42 +200,54 @@ impl OmniTrajectoryAccumulator {
         }
 
         let is_terminal = rollout_step.saturating_add(1) == self.terminal_horizon_steps;
-        let has_terminal_value =
-            is_terminal && self.value_weight > 0.0 && (value_head.is_some() || actor_critic.is_some());
-
-        let (rewards, done_probs_f64, alive_probs_f64, terminal_values) = if has_terminal_value {
-            // Prepare active reward, done_logits, AND terminal value tensors on device first
-            // so all three transfer to host in ONE single `folo_gpu::download_many` submission!
-            let (active_rew, active_done) =
-                extract_step_score_tensors(step, active_branches, scorer.uses_neural_reward())?;
-            let (term_tensor, term_label) = evaluate_terminal_value_opt(
-                engine,
-                step,
-                active_branches,
-                config.fast_future_rl_features,
-                value_head,
-                actor_critic,
-            )?
-            .expect("checked has_terminal_value");
-
-            let [rew_host, done_host, term_host] =
-                download_optional_3([active_rew.as_ref(), active_done.as_ref(), Some(&term_tensor)])?;
-            let rewards = match rew_host {
-                Some(ref t) => decode_symexp_rewards(&host_tensor_to_f32_vec(t)?, active_branches)?,
-                None => vec![0.0f32; active_branches],
-            };
-            let (done_probs_f64, alive_probs_f64) = match done_host {
-                Some(ref t) => decode_done_alive_probs(&host_tensor_to_f32_vec(t)?, active_branches)?,
-                None => (vec![0.0; active_branches], vec![1.0; active_branches]),
-            };
-            let term_vals =
-                decode_f64_values(term_host.as_ref().expect("term"), active_branches, term_label)?;
-            (rewards, done_probs_f64, alive_probs_f64, Some(term_vals))
+        let term_eval = if is_terminal {
+            evaluate_terminal_eval_opt(engine, step, active_branches, config, value_head, actor_critic)?
         } else {
-            let active_scores = step.extract_active_scores(active_branches, scorer.uses_neural_reward())?;
-            (active_scores.rewards, active_scores.done_probs_f64, active_scores.alive_probs_f64, None)
+            None
         };
 
+        let (rewards, done_probs_f64, alive_probs_f64, terminal_values, terminal_critic_stds) =
+            if let Some(te) = term_eval {
+                // Prepare active reward, done_logits, AND terminal value/critic-member tensors on
+                // device first so all transfer to host in ONE single `folo_gpu::download_many`!
+                let (active_rew, active_done) =
+                    extract_step_score_tensors(step, active_branches, scorer.uses_neural_reward())?;
+                let [rew_host, done_host, val_host, mem_host] = download_optional_4([
+                    active_rew.as_ref(),
+                    active_done.as_ref(),
+                    te.value.as_ref().map(|(t, _)| t),
+                    te.critic_members.as_ref().map(|(t, _)| t),
+                ])?;
+                let rewards = match rew_host {
+                    Some(ref t) => decode_symexp_rewards(&host_tensor_to_f32_vec(t)?, active_branches)?,
+                    None => vec![0.0f32; active_branches],
+                };
+                let (done_probs_f64, alive_probs_f64) = match done_host {
+                    Some(ref t) => decode_done_alive_probs(&host_tensor_to_f32_vec(t)?, active_branches)?,
+                    None => (vec![0.0; active_branches], vec![1.0; active_branches]),
+                };
+                let term_vals = match (val_host.as_ref(), te.value.as_ref()) {
+                    (Some(t), Some((_, label))) => Some(decode_f64_values(t, active_branches, label)?),
+                    _ => None,
+                };
+                let term_stds = match (mem_host.as_ref(), te.critic_members.as_ref()) {
+                    (Some(t), Some((_, k))) => Some(decode_critic_member_stds(t, *k, active_branches)?),
+                    _ => None,
+                };
+                (rewards, done_probs_f64, alive_probs_f64, term_vals, term_stds)
+            } else {
+                let active_scores =
+                    step.extract_active_scores(active_branches, scorer.uses_neural_reward())?;
+                (
+                    active_scores.rewards,
+                    active_scores.done_probs_f64,
+                    active_scores.alive_probs_f64,
+                    None,
+                    None,
+                )
+            };
+
+        let reliability = step_reliability(config.horizon_reliability_decay, rollout_step);
         let step_rewards: Vec<f64> = if scorer.needs_detections() {
             let fp = step.future_pyramid.as_ref().ok_or_else(|| {
                 OmniError::Invalid(
@@ -235,7 +258,13 @@ impl OmniTrajectoryAccumulator {
             let image_hw = future_pyramid_pixel_hw(fp, engine.omni_model())?;
             let dets =
                 engine.decode_active_branch_detections(fp, active_branches, &config.nms, config.iou_alpha)?;
-            scorer.score_batch(Some(&dets), image_hw, &rewards)?
+            scorer.score_batch_with_reliability(
+                Some(&dets),
+                image_hw,
+                &rewards,
+                reliability,
+                config.confidence_weighted_objectives,
+            )?
         } else {
             // Fast path: pure `NeuralReward` skips `decode_future_head` completely!
             scorer.score_batch(None, [0, 0], &rewards)?
@@ -247,6 +276,7 @@ impl OmniTrajectoryAccumulator {
             &done_probs_f64,
             &alive_probs_f64,
             terminal_values.as_deref(),
+            terminal_critic_stds.as_deref(),
         )
     }
 
@@ -257,6 +287,7 @@ impl OmniTrajectoryAccumulator {
         done_probs_f64: &[f64],
         alive_probs_f64: &[f64],
         terminal_values: Option<&[f64]>,
+        terminal_critic_stds: Option<&[f64]>,
     ) -> Result<()> {
         let n = self.returns.len();
         let gamma_t = self.discount.powf(rollout_step as f64);
@@ -280,18 +311,18 @@ impl OmniTrajectoryAccumulator {
             } else {
                 r - self.terminal_penalty * d
             };
+            let surv_factor = if self.survival_weighting { next_surv } else { 1.0 };
             let term_val = match terminal_values {
-                Some(vs) => {
-                    let v = vs[b];
-                    if self.survival_weighting {
-                        gamma_term * next_surv * self.value_weight * v
-                    } else {
-                        gamma_term * self.value_weight * v
-                    }
-                }
-                None => 0.0,
+                Some(vs) if self.value_weight > 0.0 => gamma_term * surv_factor * self.value_weight * vs[b],
+                _ => 0.0,
             };
-            let next_ret = self.returns[b] + gamma_t * step_val + term_val;
+            let term_unc_pen = match terminal_critic_stds {
+                Some(stds) if self.critic_uncertainty_beta > 0.0 => {
+                    -gamma_term * surv_factor * self.critic_uncertainty_beta * stds[b]
+                }
+                _ => 0.0,
+            };
+            let next_ret = self.returns[b] + gamma_t * step_val + term_val + term_unc_pen;
             if !next_ret.is_finite() {
                 return Err(OmniError::Invalid(format!(
                     "OmniTrajectoryAccumulator: branch {b} step {rollout_step} return overflowed"
@@ -303,6 +334,9 @@ impl OmniTrajectoryAccumulator {
 
         self.returns = next_returns;
         self.survivals = next_survivals;
+        if let Some(stds) = terminal_critic_stds {
+            self.critic_stds = Some(stds.to_vec());
+        }
         Ok(())
     }
 
@@ -314,7 +348,11 @@ impl OmniTrajectoryAccumulator {
         &self.survivals
     }
 
-    pub(crate) fn finish_f64(self) -> Result<(Vec<f64>, Vec<f64>)> {
+    pub(crate) fn critic_stds_f64(&self) -> Option<&[f64]> {
+        self.critic_stds.as_deref()
+    }
+
+    pub(crate) fn finish_f64(self) -> Result<TrajectoryFinish> {
         for (b, (&r, &s)) in self.returns.iter().zip(&self.survivals).enumerate() {
             if !r.is_finite() || !s.is_finite() {
                 return Err(OmniError::Invalid(format!(
@@ -322,7 +360,19 @@ impl OmniTrajectoryAccumulator {
                 )));
             }
         }
-        Ok((self.returns, self.survivals))
+        if let Some(ref stds) = self.critic_stds {
+            for (b, &sd) in stds.iter().enumerate() {
+                ensure_omni!(
+                    sd.is_finite() && sd >= 0.0,
+                    "OmniTrajectoryAccumulator: branch {b} invalid critic_std ({sd})"
+                );
+            }
+        }
+        Ok(TrajectoryFinish {
+            returns: self.returns,
+            survivals: self.survivals,
+            critic_stds: self.critic_stds,
+        })
     }
 }
 
@@ -397,9 +447,9 @@ pub(crate) fn cat_optional_step_tensors(steps: &[Option<Tensor>]) -> Result<Opti
     Ok(Some(Tensor::cat(&present, 0)?))
 }
 
-fn download_optional_3(slots: [Option<&Tensor>; 3]) -> Result<[Option<Tensor>; 3]> {
-    let mut to_dl: Vec<&Tensor> = Vec::with_capacity(3);
-    let idx: [Option<usize>; 3] = slots.map(|opt| {
+fn download_optional_4(slots: [Option<&Tensor>; 4]) -> Result<[Option<Tensor>; 4]> {
+    let mut to_dl: Vec<&Tensor> = Vec::with_capacity(4);
+    let idx: [Option<usize>; 4] = slots.map(|opt| {
         opt.map(|t| {
             let i = to_dl.len();
             to_dl.push(t);
@@ -410,33 +460,101 @@ fn download_optional_3(slots: [Option<&Tensor>; 3]) -> Result<[Option<Tensor>; 3
     Ok(idx.map(|o| o.map(|i| downloaded[i].clone())))
 }
 
-fn evaluate_terminal_value_opt<M: OmniModel>(
+struct TerminalEvalTensors {
+    value: Option<(Tensor, &'static str)>,
+    critic_members: Option<(Tensor, usize)>,
+}
+
+fn evaluate_terminal_eval_opt<M: OmniModel>(
     engine: &BatchedOmniRolloutEngine<M>,
     step: &BatchedOmniStep,
     active_branches: usize,
-    fast_future_rl_features: bool,
+    config: &OmniPlannerConfig,
     value_head: Option<&WorldValueHead>,
     actor_critic: Option<&OmniActorCritic>,
-) -> Result<Option<(Tensor, &'static str)>> {
+) -> Result<Option<TerminalEvalTensors>> {
+    let need_val = f64::from(config.value_weight) > 0.0;
+    let need_ac_std = actor_critic.is_some()
+        && (f64::from(config.critic_uncertainty_beta) > 0.0 || config.max_plan_uncertainty.is_some());
     if let Some(vh) = value_head {
-        Ok(Some((
-            evaluate_terminal_values_tensor(vh, &engine.state().context, active_branches)?,
-            "value_head",
-        )))
-    } else if let Some(ac) = actor_critic {
-        Ok(Some((
-            evaluate_terminal_critic_values_tensor(
-                engine,
-                step,
-                ac,
+        if !need_val && !need_ac_std {
+            return Ok(None);
+        }
+        let value = if need_val {
+            Some((
+                evaluate_terminal_values_tensor(vh, &engine.state().context, active_branches)?,
+                "value_head",
+            ))
+        } else {
+            None
+        };
+        if !need_ac_std {
+            return Ok(Some(TerminalEvalTensors { value, critic_members: None }));
+        }
+        let ac = actor_critic.expect("checked");
+        check_wasm_gpu_readback(ac.device(), "OmniPlanner::evaluate_terminal_critic_values")?;
+        let _ng = no_grad();
+        let critic_members = with_autocast(false, || -> Result<Option<(Tensor, usize)>> {
+            let feats = extract_batched_rl_features(
+                engine.omni_model(),
+                engine.state(),
+                step.future_pyramid.as_ref(),
                 active_branches,
-                fast_future_rl_features,
-            )?,
-            "actor_critic",
-        )))
-    } else {
-        Ok(None)
+                config.fast_future_rl_features,
+                ac.config().feature_mode,
+            )?;
+            let members = ac.predict_critic_values_per_member(feats.as_tensor())?;
+            let k = members.len();
+            (k > 0).then(|| Ok::<_, OmniError>((Tensor::stack(&members, 0)?.detach(), k))).transpose()
+        })?;
+        return Ok(Some(TerminalEvalTensors { value, critic_members }));
     }
+    let Some(ac) = actor_critic else {
+        return Ok(None);
+    };
+    if !need_val && !need_ac_std {
+        return Ok(None);
+    }
+    check_wasm_gpu_readback(ac.device(), "OmniPlanner::evaluate_terminal_critic_values")?;
+    let _ng = no_grad();
+    with_autocast(false, || -> Result<Option<TerminalEvalTensors>> {
+        let feats = extract_batched_rl_features(
+            engine.omni_model(),
+            engine.state(),
+            step.future_pyramid.as_ref(),
+            active_branches,
+            config.fast_future_rl_features,
+            ac.config().feature_mode,
+        )?;
+        let (members, value) = if ac.config().use_q_critic {
+            // Single forward pass of actor + Q-critics supplies both per-member values and the
+            // exact policy expectation `sum_a pi(a|s) * agg_k(Q_k(s, a))`.
+            let probs = ac.forward_actor(feats.as_tensor())?.discrete_probs()?.detach();
+            let logits_list = ac.forward_q_critic_logits(feats.as_tensor())?;
+            let qs: Vec<Tensor> = logits_list
+                .iter()
+                .map(|logits| ac.decode_q_critic_logits(logits))
+                .collect::<Result<Vec<_>>>()?;
+            let members: Vec<Tensor> =
+                qs.iter().map(|qk| Ok(probs.mul(qk)?.sum(1, false)?)).collect::<Result<Vec<_>>>()?;
+            let value = if need_val {
+                let q_agg = ac.aggregate_values(&qs)?;
+                let v = probs.mul(&q_agg)?.sum(1, false)?;
+                Some((v.detach(), "actor_critic"))
+            } else {
+                None
+            };
+            (members, value)
+        } else {
+            let members = ac.predict_critic_values_per_member(feats.as_tensor())?;
+            let value =
+                if need_val { Some((ac.aggregate_values(&members)?.detach(), "actor_critic")) } else { None };
+            (members, value)
+        };
+        let k = members.len();
+        let critic_members = if k > 0 { Some((Tensor::stack(&members, 0)?.detach(), k)) } else { None };
+        Ok(Some(TerminalEvalTensors { value, critic_members }))
+    })
 }
 
 fn fill_step_actions(step_actions: &mut Vec<Action>, chunk: &[Vec<Action>], h: usize, batch_size: usize) {
@@ -516,29 +634,6 @@ fn evaluate_terminal_values_tensor(
     Ok(with_autocast(false, || value_head.predict_value(&input))?.detach())
 }
 
-fn evaluate_terminal_critic_values_tensor<M: OmniModel>(
-    engine: &BatchedOmniRolloutEngine<M>,
-    step: &BatchedOmniStep,
-    actor_critic: &OmniActorCritic,
-    active_branches: usize,
-    fast_future_rl_features: bool,
-) -> Result<Tensor> {
-    check_wasm_gpu_readback(actor_critic.device(), "OmniPlanner::evaluate_terminal_critic_values")?;
-    let _ng = no_grad();
-    Ok(with_autocast(false, || {
-        let feats = extract_batched_rl_features(
-            engine.omni_model(),
-            engine.state(),
-            step.future_pyramid.as_ref(),
-            active_branches,
-            fast_future_rl_features,
-            actor_critic.config().feature_mode,
-        )?;
-        actor_critic.predict_value(feats.as_tensor())
-    })?
-    .detach())
-}
-
 fn decode_f64_values(v_cpu: &Tensor, active_branches: usize, label: &str) -> Result<Vec<f64>> {
     let vals = host_tensor_to_f32_vec(v_cpu)?;
     if vals.len() != active_branches {
@@ -559,15 +654,43 @@ fn decode_f64_values(v_cpu: &Tensor, active_branches: usize, label: &str) -> Res
     Ok(out)
 }
 
-pub(crate) struct BatchEvalOutput {
-    pub returns: Vec<f64>,
-    pub survivals: Vec<f64>,
-    pub imagined_steps: usize,
+fn decode_critic_member_stds(members_cpu: &Tensor, k: usize, active_branches: usize) -> Result<Vec<f64>> {
+    let flat = host_tensor_to_f32_vec(members_cpu)?;
+    let expected = k.saturating_mul(active_branches);
+    ensure_omni!(
+        flat.len() == expected,
+        "OmniPlanner: critic ensemble returned {} values, expected {expected} ({k}x{active_branches})",
+        flat.len()
+    );
+    let mut out = Vec::with_capacity(active_branches);
+    let inv_k = 1.0 / (k.max(1) as f64);
+    for b in 0..active_branches {
+        if k <= 1 {
+            let v = flat[b];
+            ensure_omni!(v.is_finite(), "OmniPlanner: branch {b} non-finite critic member value ({v})");
+            out.push(0.0);
+            continue;
+        }
+        let mut mean = 0.0f64;
+        for m in 0..k {
+            let v = flat[m * active_branches + b];
+            ensure_omni!(v.is_finite(), "OmniPlanner: branch {b} non-finite critic member value ({v})");
+            mean += f64::from(v);
+        }
+        mean *= inv_k;
+        let mut var = 0.0f64;
+        for m in 0..k {
+            let d = f64::from(flat[m * active_branches + b]) - mean;
+            var += d * d;
+        }
+        out.push((var * inv_k).max(0.0).sqrt());
+    }
+    Ok(out)
 }
 
-/// Evaluate candidate `sequences` in chunks of `engine.batch_size()` starting from `root_state`,
-/// skipping `SpatialCodec::decode` (latent-only lookahead) AND skipping `FuturePyramidAdapter` +
-/// `decode_future_head` completely when `!scorer.needs_detections()`.
+/// Evaluate candidate `sequences` across `config.uncertainty_replicas` independent noise replicas
+/// (Common Random Numbers across candidates within each replica, independent across replicas),
+/// scoring each sequence by LCB `mu_R - flow_uncertainty_beta * sigma_R` when `R > 1`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn evaluate_omni_trajectories<M: OmniModel>(
     engine: &mut BatchedOmniRolloutEngine<M>,
@@ -579,19 +702,78 @@ pub(crate) fn evaluate_omni_trajectories<M: OmniModel>(
     actor_critic: Option<&OmniActorCritic>,
     iter_tag: u64,
 ) -> Result<BatchEvalOutput> {
+    let replicas = config.uncertainty_replicas.max(1);
+    if replicas > 1 {
+        ensure_omni!(
+            matches!(engine.noise_mode(), BatchedNoiseMode::Shared),
+            "OmniPlanner: uncertainty_replicas ({replicas}) > 1 requires BatchedNoiseMode::Shared for Common Random Numbers within each replica"
+        );
+    }
+    if replicas == 1 || sequences.is_empty() {
+        return evaluate_omni_trajectories_single_replica(
+            engine,
+            root_state,
+            sequences,
+            config,
+            scorer,
+            value_head,
+            actor_critic,
+            iter_tag,
+        );
+    }
+    let mut outputs = Vec::with_capacity(replicas);
+    for rep in 0..replicas {
+        let mut rep_root = root_state.clone();
+        rep_root.seed = replica_seed(root_state.seed, rep);
+        outputs.push(evaluate_omni_trajectories_single_replica(
+            engine,
+            &rep_root,
+            sequences,
+            config,
+            scorer,
+            value_head,
+            actor_critic,
+            iter_tag,
+        )?);
+    }
+    Ok(aggregate_replica_outputs(&outputs, config.flow_uncertainty_beta))
+}
+
+/// Single-replica evaluation of candidate `sequences` (of length `eval_horizon <= config.planner.horizon`)
+/// in chunks of `engine.batch_size()`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn evaluate_omni_trajectories_single_replica<M: OmniModel>(
+    engine: &mut BatchedOmniRolloutEngine<M>,
+    root_state: &BatchedOmniState,
+    sequences: &[Vec<Action>],
+    config: &OmniPlannerConfig,
+    scorer: &ObjectAwareBranchScorer,
+    value_head: Option<&WorldValueHead>,
+    actor_critic: Option<&OmniActorCritic>,
+    iter_tag: u64,
+) -> Result<BatchEvalOutput> {
     let total = sequences.len();
     if total == 0 {
-        return Ok(BatchEvalOutput { returns: Vec::new(), survivals: Vec::new(), imagined_steps: 0 });
+        return Ok(BatchEvalOutput {
+            returns: Vec::new(),
+            survivals: Vec::new(),
+            critic_stds: None,
+            flow_return_stds: None,
+            imagined_steps: 0,
+        });
     }
     let batch_size = engine.batch_size();
     let pcfg: &PlannerConfig = &config.planner;
-    let horizon = pcfg.horizon;
+    let horizon = sequences[0].len();
     let repeat = pcfg.action_repeat;
+    let full_total_steps = pcfg.horizon.saturating_mul(repeat);
+    let eval_total_steps = horizon.saturating_mul(repeat);
     let emit_future = should_emit_future(engine, config, scorer, value_head, actor_critic, false);
     let sample_cfg = *engine.sample_config();
 
     let mut returns = Vec::with_capacity(total);
     let mut survivals = Vec::with_capacity(total);
+    let mut critic_stds_all: Option<Vec<f64>> = None;
     let mut imagined_steps = 0usize;
     let mut step_actions: Vec<Action> = Vec::with_capacity(batch_size);
 
@@ -626,14 +808,13 @@ pub(crate) fn evaluate_omni_trajectories<M: OmniModel>(
                 }
             }
         } else {
-            // Fast device-resident path: keep reward, done_logits, and optional terminal values on
-            // GPU across all `horizon * repeat` rollout steps and download them in ONE single
-            // `folo_gpu::download_many` submission per chunk!
-            let total_steps = horizon.saturating_mul(repeat);
+            // Fast device-resident path: keep reward, done_logits, and optional terminal value /
+            // critic-member tensors on GPU across all `horizon * repeat` rollout steps and
+            // download them in ONE single `folo_gpu::download_many` submission per chunk!
             let uses_neural_rew = scorer.uses_neural_reward();
-            let mut deferred_rews: Vec<Option<Tensor>> = Vec::with_capacity(total_steps);
-            let mut deferred_dones: Vec<Option<Tensor>> = Vec::with_capacity(total_steps);
-            let mut term_tensor_opt: Option<(Tensor, &'static str)> = None;
+            let mut deferred_rews: Vec<Option<Tensor>> = Vec::with_capacity(eval_total_steps);
+            let mut deferred_dones: Vec<Option<Tensor>> = Vec::with_capacity(eval_total_steps);
+            let mut term_eval_opt: Option<TerminalEvalTensors> = None;
 
             for h in 0..horizon {
                 fill_step_actions(&mut step_actions, chunk, h, batch_size);
@@ -645,12 +826,12 @@ pub(crate) fn evaluate_omni_trajectories<M: OmniModel>(
                     let (rew_t, done_t) = extract_step_score_tensors(&step, chunk_len, uses_neural_rew)?;
                     deferred_rews.push(rew_t);
                     deferred_dones.push(done_t);
-                    if rollout_step.saturating_add(1) == total_steps && f64::from(config.value_weight) > 0.0 {
-                        term_tensor_opt = evaluate_terminal_value_opt(
+                    if rollout_step.saturating_add(1) == full_total_steps {
+                        term_eval_opt = evaluate_terminal_eval_opt(
                             engine,
                             &step,
                             chunk_len,
-                            config.fast_future_rl_features,
+                            config,
                             value_head,
                             actor_critic,
                         )?;
@@ -662,24 +843,31 @@ pub(crate) fn evaluate_omni_trajectories<M: OmniModel>(
                 let _ng = no_grad();
                 (cat_optional_step_tensors(&deferred_rews)?, cat_optional_step_tensors(&deferred_dones)?)
             };
-            let [rew_host, done_host, term_host] = download_optional_3([
+            let [rew_host, done_host, val_host, mem_host] = download_optional_4([
                 rew_cat_opt.as_ref(),
                 done_cat_opt.as_ref(),
-                term_tensor_opt.as_ref().map(|(t, _)| t),
+                term_eval_opt.as_ref().and_then(|te| te.value.as_ref()).map(|(t, _)| t),
+                term_eval_opt.as_ref().and_then(|te| te.critic_members.as_ref()).map(|(t, _)| t),
             ])?;
             let rew_vals = rew_host.as_ref().map(host_tensor_to_f32_vec).transpose()?;
             let done_vals = done_host.as_ref().map(host_tensor_to_f32_vec).transpose()?;
-            let terminal_values = match (term_host.as_ref(), &term_tensor_opt) {
-                (Some(t), Some((_, label))) => Some(decode_f64_values(t, chunk_len, label)?),
-                _ => None,
-            };
+            let terminal_values =
+                match (val_host.as_ref(), term_eval_opt.as_ref().and_then(|te| te.value.as_ref())) {
+                    (Some(t), Some((_, label))) => Some(decode_f64_values(t, chunk_len, label)?),
+                    _ => None,
+                };
+            let terminal_critic_stds =
+                match (mem_host.as_ref(), term_eval_opt.as_ref().and_then(|te| te.critic_members.as_ref())) {
+                    (Some(t), Some((_, k))) => Some(decode_critic_member_stds(t, *k, chunk_len)?),
+                    _ => None,
+                };
 
             let mut rew_cursor = 0usize;
             let mut done_cursor = 0usize;
             let zero_rewards = vec![0.0f32; chunk_len];
             let zero_dones = vec![0.0f64; chunk_len];
             let one_alives = vec![1.0f64; chunk_len];
-            for rollout_step in 0..total_steps {
+            for rollout_step in 0..eval_total_steps {
                 let rewards = if deferred_rews[rollout_step].is_some() {
                     let slice = &rew_vals.as_ref().expect("rew downloaded")
                         [rew_cursor * chunk_len..(rew_cursor + 1) * chunk_len];
@@ -697,28 +885,31 @@ pub(crate) fn evaluate_omni_trajectories<M: OmniModel>(
                     (zero_dones.clone(), one_alives.clone())
                 };
                 let step_rewards = scorer.score_batch(None, [0, 0], &rewards)?;
-                let is_terminal = rollout_step.saturating_add(1) == total_steps;
+                let is_terminal = rollout_step.saturating_add(1) == full_total_steps;
                 acc.accumulate_decoded_step(
                     rollout_step,
                     &step_rewards,
                     &done_probs,
                     &alive_probs,
                     if is_terminal { terminal_values.as_deref() } else { None },
+                    if is_terminal { terminal_critic_stds.as_deref() } else { None },
                 )?;
             }
         }
 
-        let (chunk_r, chunk_s) = acc.finish_f64()?;
-        returns.extend(chunk_r);
-        survivals.extend(chunk_s);
+        let done = acc.finish_f64()?;
+        returns.extend(done.returns);
+        survivals.extend(done.survivals);
+        if let Some(cs) = done.critic_stds {
+            critic_stds_all.get_or_insert_with(|| Vec::with_capacity(total)).extend(cs);
+        }
     }
 
-    Ok(BatchEvalOutput { returns, survivals, imagined_steps })
-}
-
-pub(crate) struct PolicyRolloutOutput {
-    pub sequences: Vec<Vec<Action>>,
-    pub returns: Vec<f64>,
-    pub survivals: Vec<f64>,
-    pub imagined_steps: usize,
+    Ok(BatchEvalOutput {
+        returns,
+        survivals,
+        critic_stds: critic_stds_all,
+        flow_return_stds: None,
+        imagined_steps,
+    })
 }

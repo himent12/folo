@@ -16,6 +16,7 @@ pub mod objectives;
 mod sampling;
 pub(crate) mod scoring;
 mod tree;
+mod uncertainty;
 
 use folo_api::OmniPlanObjective;
 use folo_core::rng::Rng;
@@ -23,14 +24,18 @@ use folo_data::world::{Action, ActionSpace};
 use folo_data::{Image, mix_seed};
 use folo_vision::model::v2::DEFAULT_IOU_FUSION_ALPHA;
 use folo_vision::nms::NmsConfig;
-use folo_world::{PlanResult, PlannerConfig, PlannerKind, SampleConfig, WorldActionConfig, WorldValueHead};
+use folo_world::{
+    BatchedNoiseMode, PlanResult, PlannerConfig, PlannerKind, SampleConfig, WorldActionConfig, WorldValueHead,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::engine::helpers::check_wasm_gpu_readback;
 use crate::engine::{
     BatchedOmniRolloutEngine, BatchedOmniState, BatchedPriorMode, OmniModel, OmniRolloutState,
 };
-use crate::error::{OmniError, Result, builder_setters, check_nonneg_f32, check_prob_f32};
+use crate::error::{
+    OmniError, Result, builder_setters, check_ge1, check_nonneg_f32, check_prob_f32, ensure_omni,
+};
 use crate::rl::OmniActorCritic;
 
 use self::sampling::{OmniWarmStart, plan_cem, plan_mppi};
@@ -43,9 +48,31 @@ fn prior_mode_for_config(config: &OmniPlannerConfig) -> BatchedPriorMode {
     if config.fast_future_prior { BatchedPriorMode::FuturePyramidReuse } else { BatchedPriorMode::FullEncode }
 }
 
+/// Extended output of one risk-averse [`OmniPlanner`] call, pairing [`PlanResult`] with epistemic
+/// uncertainty diagnostics and reliability gating.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct OmniPlanReport {
+    /// Underlying MPC plan (`best_action`, `action_sequence`, `expected_return`, `survival_prob`,
+    /// `branches_evaluated`, `imagined_steps`).
+    pub plan: PlanResult,
+    /// Epistemic terminal critic ensemble standard deviation `std_k(V_k(s_H))` of the chosen
+    /// trajectory when an [`OmniActorCritic`] ensemble is evaluated (`None` otherwise).
+    pub critic_std: Option<f32>,
+    /// Standard deviation of trajectory returns across `uncertainty_replicas > 1` independent flow
+    /// noise replicas for the chosen trajectory (`None` when `uncertainty_replicas == 1`).
+    pub flow_return_std: Option<f32>,
+    /// Mean per-step horizon reliability `mean_{h=1..=H*R} exp(-horizon_reliability_decay * h)`
+    /// in `(0.0, 1.0]` (`1.0` when `horizon_reliability_decay == 0.0`).
+    pub mean_horizon_reliability: f32,
+    /// `true` unless `max_plan_uncertainty` is `Some(limit)` and either `critic_std` or
+    /// `flow_return_std` exceeds `limit`.
+    pub reliable: bool,
+}
+
 /// Configuration for [`OmniPlanner`]: wraps [`folo_world::PlannerConfig`] with object-aware
 /// [`OmniPlanObjective`]s, detection decoding [`NmsConfig`] + `iou_alpha`, optional terminal
-/// value bootstrapping weight, and TD-MPC2 policy-guided search weights.
+/// value bootstrapping weight, TD-MPC2 policy-guided search weights, and risk-averse uncertainty
+/// controls.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct OmniPlannerConfig {
@@ -81,6 +108,25 @@ pub struct OmniPlannerConfig {
     /// instead of re-encoding imagined frames through `OmniPerceptionEncoder + OmniNeck`
     /// (default `false` for exact backward compatibility).
     pub fast_future_rl_features: bool,
+    /// Terminal LCB epistemic uncertainty penalty weight (`-critic_uncertainty_beta * std_k(V_k(s_H))`)
+    /// applied to attached [`OmniActorCritic`] ensemble disagreement (`>= 0.0`, default `0.0`).
+    pub critic_uncertainty_beta: f32,
+    /// Multi-replica flow rollout LCB penalty weight (`mu_R - flow_uncertainty_beta * sigma_R`)
+    /// when `uncertainty_replicas > 1` (`>= 0.0`, default `0.0`).
+    pub flow_uncertainty_beta: f32,
+    /// Number of independent flow-noise replicas (`>= 1`, default `1`) evaluated per candidate
+    /// action sequence (Common Random Numbers within each replica, independent across replicas).
+    pub uncertainty_replicas: usize,
+    /// Exponential horizon reliability decay rate (`>= 0.0`, default `0.0`) discounting optimistic
+    /// object rewards (`Approach`, `AlignAxis`, `KeepVisible`) by `exp(-lambda * h)` while keeping
+    /// `Avoid` hazard penalties at full conservative strength.
+    pub horizon_reliability_decay: f32,
+    /// When `true`, weights optimistic object rewards (`Approach`, `AlignAxis`, `KeepVisible`) by
+    /// detection confidence (`det.score`) while keeping `Avoid` un-attenuated (default `false`).
+    pub confidence_weighted_objectives: bool,
+    /// Optional uncertainty threshold flagging [`OmniPlanReport::reliable`] as `false` whenever
+    /// `critic_std` or `flow_return_std` exceeds this bound (`>= 0.0`, default `None`).
+    pub max_plan_uncertainty: Option<f32>,
 }
 
 impl Default for OmniPlannerConfig {
@@ -95,6 +141,12 @@ impl Default for OmniPlannerConfig {
             policy_prior_weight: 0.15,
             fast_future_prior: false,
             fast_future_rl_features: false,
+            critic_uncertainty_beta: 0.0,
+            flow_uncertainty_beta: 0.0,
+            uncertainty_replicas: 1,
+            horizon_reliability_decay: 0.0,
+            confidence_weighted_objectives: false,
+            max_plan_uncertainty: None,
         }
     }
 }
@@ -121,9 +173,21 @@ impl OmniPlannerConfig {
         /// Enable or disable direct [`crate::FuturePyramid`] RL feature extraction for Policy-Guided
         /// MPC rollouts (`h >= 1`) and terminal critic bootstrapping.
         with_fast_future_rl_features(fast_future_rl_features: bool);
+        /// Set the terminal critic-ensemble LCB penalty weight (`>= 0.0`).
+        with_critic_uncertainty_beta(critic_uncertainty_beta: f32);
+        /// Set the multi-replica flow rollout LCB penalty weight (`>= 0.0`).
+        with_flow_uncertainty_beta(flow_uncertainty_beta: f32);
+        /// Set the number of independent flow-noise replicas (`>= 1`).
+        with_uncertainty_replicas(uncertainty_replicas: usize);
+        /// Set the exponential horizon reliability decay rate (`>= 0.0`) for optimistic object rewards.
+        with_horizon_reliability_decay(horizon_reliability_decay: f32);
+        /// Enable or disable detection-confidence weighting on optimistic object rewards (`Avoid` stays full strength).
+        with_confidence_weighted_objectives(confidence_weighted_objectives: bool);
+        /// Set the optional uncertainty ceiling above which [`OmniPlanReport::reliable`] becomes `false`.
+        with_max_plan_uncertainty(max_plan_uncertainty: Option<f32>);
     }
 
-    /// Validate planner, NMS/IoU, value/policy weights, and objectives against `(action_space, class_names, num_classes)`.
+    /// Validate planner, NMS/IoU, value/policy/uncertainty weights, and objectives against `(action_space, class_names, num_classes)`.
     pub fn validate(
         &self,
         action_space: &ActionSpace,
@@ -136,6 +200,13 @@ impl OmniPlannerConfig {
         check_nonneg_f32(C, "value_weight", self.value_weight)?;
         check_prob_f32(C, "policy_prior_fraction", self.policy_prior_fraction)?;
         check_nonneg_f32(C, "policy_prior_weight", self.policy_prior_weight)?;
+        check_nonneg_f32(C, "critic_uncertainty_beta", self.critic_uncertainty_beta)?;
+        check_nonneg_f32(C, "flow_uncertainty_beta", self.flow_uncertainty_beta)?;
+        check_ge1(C, "uncertainty_replicas", self.uncertainty_replicas)?;
+        check_nonneg_f32(C, "horizon_reliability_decay", self.horizon_reliability_decay)?;
+        if let Some(max_u) = self.max_plan_uncertainty {
+            check_nonneg_f32(C, "max_plan_uncertainty", max_u)?;
+        }
         ObjectAwareBranchScorer::new(self.objectives.clone(), class_names, num_classes)
     }
 }
@@ -353,6 +424,13 @@ impl<M: OmniModel> OmniPlanner<M> {
     /// Plan from a single-stream [`OmniRolloutState`] (using the attached [`WorldValueHead`] and/or
     /// [`OmniActorCritic`] if set). Transactional on error.
     pub fn plan_from_state(&mut self, state: &OmniRolloutState) -> Result<PlanResult> {
+        self.plan_from_state_report(state).map(|r| r.plan)
+    }
+
+    /// Plan from a single-stream [`OmniRolloutState`], returning [`OmniPlanReport`] with epistemic
+    /// uncertainty diagnostics (`critic_std`, `flow_return_std`, `mean_horizon_reliability`,
+    /// `reliable`). Transactional on error.
+    pub fn plan_from_state_report(&mut self, state: &OmniRolloutState) -> Result<OmniPlanReport> {
         self.plan_from_state_inner(state, None, None)
     }
 
@@ -363,6 +441,16 @@ impl<M: OmniModel> OmniPlanner<M> {
         state: &OmniRolloutState,
         value_head: &WorldValueHead,
     ) -> Result<PlanResult> {
+        self.plan_from_state_with_value_head_report(state, value_head).map(|r| r.plan)
+    }
+
+    /// Plan from a single-stream [`OmniRolloutState`] using an explicit borrowed [`WorldValueHead`],
+    /// returning [`OmniPlanReport`] with uncertainty diagnostics. Transactional on error.
+    pub fn plan_from_state_with_value_head_report(
+        &mut self,
+        state: &OmniRolloutState,
+        value_head: &WorldValueHead,
+    ) -> Result<OmniPlanReport> {
         self.plan_from_state_inner(state, Some(value_head), None)
     }
 
@@ -375,12 +463,28 @@ impl<M: OmniModel> OmniPlanner<M> {
         state: &OmniRolloutState,
         actor_critic: &OmniActorCritic,
     ) -> Result<PlanResult> {
+        self.plan_from_state_with_actor_critic_report(state, actor_critic).map(|r| r.plan)
+    }
+
+    /// Plan from a single-stream [`OmniRolloutState`] using an explicit borrowed [`OmniActorCritic`],
+    /// returning [`OmniPlanReport`] with uncertainty diagnostics. Transactional on error.
+    pub fn plan_from_state_with_actor_critic_report(
+        &mut self,
+        state: &OmniRolloutState,
+        actor_critic: &OmniActorCritic,
+    ) -> Result<OmniPlanReport> {
         self.plan_from_state_inner(state, None, Some(actor_critic))
     }
 
     /// Plan directly from recent RGB context [`Image`]s (oldest to newest, no prior action history).
     pub fn plan_from_context_frames(&mut self, frames: &[Image]) -> Result<PlanResult> {
-        self.plan_from_context_frames_with_actions(frames, &[])
+        self.plan_from_context_frames_report(frames).map(|r| r.plan)
+    }
+
+    /// Plan directly from recent RGB context [`Image`]s (oldest to newest, no prior action history),
+    /// returning [`OmniPlanReport`] with uncertainty diagnostics.
+    pub fn plan_from_context_frames_report(&mut self, frames: &[Image]) -> Result<OmniPlanReport> {
+        self.plan_from_context_frames_with_actions_report(frames, &[])
     }
 
     /// Plan directly from recent RGB context [`Image`]s and chronological `context_actions`.
@@ -389,6 +493,16 @@ impl<M: OmniModel> OmniPlanner<M> {
         frames: &[Image],
         context_actions: &[Action],
     ) -> Result<PlanResult> {
+        self.plan_from_context_frames_with_actions_report(frames, context_actions).map(|r| r.plan)
+    }
+
+    /// Plan directly from recent RGB context [`Image`]s and chronological `context_actions`,
+    /// returning [`OmniPlanReport`] with uncertainty diagnostics.
+    pub fn plan_from_context_frames_with_actions_report(
+        &mut self,
+        frames: &[Image],
+        context_actions: &[Action],
+    ) -> Result<OmniPlanReport> {
         self.plan_from_frames_inner(frames, context_actions, None, None)
     }
 
@@ -400,6 +514,18 @@ impl<M: OmniModel> OmniPlanner<M> {
         context_actions: &[Action],
         value_head: &WorldValueHead,
     ) -> Result<PlanResult> {
+        self.plan_from_context_frames_with_value_head_report(frames, context_actions, value_head)
+            .map(|r| r.plan)
+    }
+
+    /// Plan directly from recent RGB context [`Image`]s and `context_actions` with an explicit
+    /// borrowed [`WorldValueHead`], returning [`OmniPlanReport`] with uncertainty diagnostics.
+    pub fn plan_from_context_frames_with_value_head_report(
+        &mut self,
+        frames: &[Image],
+        context_actions: &[Action],
+        value_head: &WorldValueHead,
+    ) -> Result<OmniPlanReport> {
         self.plan_from_frames_inner(frames, context_actions, Some(value_head), None)
     }
 
@@ -412,6 +538,18 @@ impl<M: OmniModel> OmniPlanner<M> {
         context_actions: &[Action],
         actor_critic: &OmniActorCritic,
     ) -> Result<PlanResult> {
+        self.plan_from_context_frames_with_actor_critic_report(frames, context_actions, actor_critic)
+            .map(|r| r.plan)
+    }
+
+    /// Plan directly from recent RGB context [`Image`]s and `context_actions` with an explicit
+    /// borrowed [`OmniActorCritic`], returning [`OmniPlanReport`] with uncertainty diagnostics.
+    pub fn plan_from_context_frames_with_actor_critic_report(
+        &mut self,
+        frames: &[Image],
+        context_actions: &[Action],
+        actor_critic: &OmniActorCritic,
+    ) -> Result<OmniPlanReport> {
         self.plan_from_frames_inner(frames, context_actions, None, Some(actor_critic))
     }
 
@@ -429,14 +567,14 @@ impl<M: OmniModel> OmniPlanner<M> {
         override_vh: Option<&WorldValueHead>,
         override_ac: Option<&OmniActorCritic>,
         reset: F,
-    ) -> Result<PlanResult>
+    ) -> Result<OmniPlanReport>
     where
         F: FnOnce(&mut BatchedOmniRolloutEngine<M>, u64) -> Result<()>,
     {
         check_wasm_gpu_readback(self.engine.device(), op_name)?;
         let prev_engine = self.engine.fork_state();
         let step_idx = self.effective_plan_step();
-        let res = (|| -> Result<PlanResult> {
+        let res = (|| -> Result<OmniPlanReport> {
             reset(&mut self.engine, step_idx)?;
             let root_state = self.engine.fork_state();
             self.plan_from_batched_root(&root_state, override_vh, override_ac)
@@ -452,7 +590,7 @@ impl<M: OmniModel> OmniPlanner<M> {
         state: &OmniRolloutState,
         override_vh: Option<&WorldValueHead>,
         override_ac: Option<&OmniActorCritic>,
-    ) -> Result<PlanResult> {
+    ) -> Result<OmniPlanReport> {
         self.plan_transactional("OmniPlanner::plan_from_state", override_vh, override_ac, |eng, _| {
             eng.reset_from_rollout_state(state)
         })
@@ -464,7 +602,7 @@ impl<M: OmniModel> OmniPlanner<M> {
         context_actions: &[Action],
         override_vh: Option<&WorldValueHead>,
         override_ac: Option<&OmniActorCritic>,
-    ) -> Result<PlanResult> {
+    ) -> Result<OmniPlanReport> {
         let seed = self.config.planner.seed;
         self.plan_transactional(
             "OmniPlanner::plan_from_context_frames",
@@ -482,7 +620,14 @@ impl<M: OmniModel> OmniPlanner<M> {
         root_state: &BatchedOmniState,
         override_vh: Option<&WorldValueHead>,
         override_ac: Option<&OmniActorCritic>,
-    ) -> Result<PlanResult> {
+    ) -> Result<OmniPlanReport> {
+        if self.config.uncertainty_replicas > 1 {
+            ensure_omni!(
+                matches!(self.engine.noise_mode(), BatchedNoiseMode::Shared),
+                "OmniPlanner: uncertainty_replicas ({}) > 1 requires BatchedNoiseMode::Shared for Common Random Numbers within each replica",
+                self.config.uncertainty_replicas
+            );
+        }
         // Explicit `*_with_actor_critic` gives the supplied Actor-Critic terminal-value precedence
         // over an attached `self.value_head`, while explicit `*_with_value_head` takes precedence
         // over an attached `self.actor_critic`.
@@ -545,7 +690,7 @@ fn dispatch_plan<M: OmniModel>(
     active_ac: Option<&OmniActorCritic>,
     rng: &mut Rng,
     shifted_ws: Option<&OmniWarmStart>,
-) -> Result<(PlanResult, Option<OmniWarmStart>)> {
+) -> Result<(OmniPlanReport, Option<OmniWarmStart>)> {
     match config.planner.kind {
         PlannerKind::Exhaustive => {
             let res =
@@ -629,7 +774,7 @@ pub(crate) fn plan_with_borrowed_engine<M: OmniModel>(
         engine.reset_broadcast(frames, context_actions, Some(rollout_seed))?;
         let root_state = engine.fork_state();
         let mut rng = Rng::seed(mix_seed(&[config.planner.seed, seed, 0x4D50_4352]));
-        let (plan, _) = dispatch_plan(
+        let (report, _) = dispatch_plan(
             engine,
             &root_state,
             action_space,
@@ -640,7 +785,7 @@ pub(crate) fn plan_with_borrowed_engine<M: OmniModel>(
             &mut rng,
             None,
         )?;
-        Ok(plan)
+        Ok(report.plan)
     })();
     engine.set_noise_mode(prev_noise);
     engine.set_prior_mode(prev_prior_mode);
