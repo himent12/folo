@@ -167,6 +167,17 @@ pub(super) fn detect(args: OmniDetectArgs, out: Out) -> Result<(), CliError> {
     let mut last_detections: Vec<ScoredBox> = Vec::new();
     let mut last_orig_size = target_size;
 
+    // A pipe client may read only stdout. Stop producing as soon as its reader closes.
+    let stream_json = out.json && args.stdin_rgb24.is_some();
+    let emit = |value: &serde_json::Value| -> Result<(), CliError> {
+        if stream_json {
+            out.try_record(value).map_err(|e| rt_err("io_error", format!("writing RGB24 output: {e}")))
+        } else {
+            out.record(value);
+            Ok(())
+        }
+    };
+
     for idx in 0..args.max_frames.unwrap_or(usize::MAX) {
         let Some(item) = stream.next_frame(target_size, idx)? else { break };
         let [orig_w, orig_h] = item.orig_size;
@@ -194,7 +205,7 @@ pub(super) fn detect(args: OmniDetectArgs, out: Out) -> Result<(), CliError> {
         );
         total_detections += boxes.len();
 
-        out.record(&json!({
+        emit(&json!({
             "event": "frame",
             "frame_index": idx,
             "image": [orig_w, orig_h],
@@ -204,9 +215,8 @@ pub(super) fn detect(args: OmniDetectArgs, out: Out) -> Result<(), CliError> {
             "reward": step_out.reward,
             "done_prob": step_out.done_prob,
             "step_ms": step_ms,
-        }));
-        // A live JSON client may read only stdout. Avoid filling its stderr pipe.
-        if !out.json || args.stdin_rgb24.is_none() {
+        }))?;
+        if !stream_json {
             out.human(format!(
                 "  frame {idx:>4}  dets={:<3}  next_dets={:<3}  prior={}  {step_ms:.2} ms",
                 boxes.len(),
@@ -242,22 +252,24 @@ pub(super) fn detect(args: OmniDetectArgs, out: Out) -> Result<(), CliError> {
                 reward: step.reward,
                 done_prob: step.done_prob,
             };
-            out.record(&json!({
+            emit(&json!({
                 "event": "anticipate",
                 "horizon": wire.horizon,
                 "image": [last_w, last_h],
                 "detections": wire.detections,
                 "reward": wire.reward,
                 "done_prob": wire.done_prob,
-            }));
-            out.human(format!("  anticipate +{:<2}  dets={:<3}", wire.horizon, wire.detections.len()));
+            }))?;
+            if !stream_json {
+                out.human(format!("  anticipate +{:<2}  dets={:<3}", wire.horizon, wire.detections.len()));
+            }
             anticipated_steps.push(wire);
         }
     }
 
     let mean_ms = total_ms / frames_processed.max(1) as f64;
     let secs = t0.elapsed().as_secs_f64();
-    out.record(&json!({
+    emit(&json!({
         "event": "done",
         "mode": "temporal",
         "source": source_kind,
@@ -275,13 +287,14 @@ pub(super) fn detect(args: OmniDetectArgs, out: Out) -> Result<(), CliError> {
         "detections": last_detections,
         "anticipated": anticipated_steps,
         "seconds": secs,
-    }));
-    out.human(format!(
-        "omni detect (temporal, {source_kind}, fusion={})  {} frame(s), {} total box(es), {mean_ms:.2} ms/frame in {secs:.2}s",
-        if args.predictive_fusion.is_on() { "on" } else { "off" },
-        frames_processed,
-        total_detections,
-    ));
+    }))?;
+    if !stream_json {
+        out.human(format!(
+            "omni detect (temporal, {source_kind}, fusion={})  {frames_processed} frame(s), \
+             {total_detections} total box(es), {mean_ms:.2} ms/frame in {secs:.2}s",
+            if args.predictive_fusion.is_on() { "on" } else { "off" },
+        ));
+    }
     Ok(())
 }
 

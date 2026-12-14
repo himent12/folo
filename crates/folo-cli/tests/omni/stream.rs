@@ -1,6 +1,6 @@
 //! Incremental RGB24 detection on real OS pipes.
 
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::Path;
 use std::process::Stdio;
 use std::sync::mpsc::{self, Receiver};
@@ -24,7 +24,7 @@ impl Stream {
                 .args(flags.split_whitespace())
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
-                .stderr(Stdio::null())
+                .stderr(Stdio::piped())
                 .spawn()
                 .unwrap(),
         );
@@ -52,6 +52,11 @@ impl Stream {
     fn finish(mut self, code: i32) {
         let status = wait_exit_within(&mut self.child, DEFAULT_TIMEOUT).expect("process exit");
         assert_eq!(status.code(), Some(code));
+        let mut logs = String::new();
+        self.child.stderr.take().unwrap().read_to_string(&mut logs).unwrap();
+        if code == 0 {
+            assert!(!logs.contains("  anticipate +") && !logs.contains("  frame "), "{logs}");
+        }
         assert_eq!(self.lines.recv_timeout(DEFAULT_TIMEOUT), Err(mpsc::RecvTimeoutError::Disconnected));
     }
 }
@@ -175,4 +180,34 @@ fn invalid_stream_options_fail_before_opening_the_model() {
     ] {
         cmd_err(&["omni", "detect", "--model", "missing.folo"], flags, 2, "usage");
     }
+}
+
+#[test]
+fn closed_reader_stops_live_detection_before_eof() {
+    let dir = TestDir::new("cli-omni-closed-reader");
+    let model = dir.join("tiny.folo");
+    tiny_omni(&model, "arena", 2);
+    let mut child = ChildGuard::new(
+        folo_cmd()
+            .args([
+                "omni",
+                "detect",
+                "--json",
+                "--model",
+                s(&model),
+                "--device",
+                "cpu",
+                "--stdin-rgb24",
+                "2x1",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    drop(child.stdout.take());
+    child.stdin.as_mut().unwrap().write_all(&[0; 6]).unwrap();
+    let status = wait_exit_within(&mut child, DEFAULT_TIMEOUT).expect("exit while stdin is open");
+    assert_eq!(status.code(), Some(1));
 }

@@ -586,6 +586,8 @@ in top-to-bottom rows of interleaved 8-bit R, G, B with no padding, header or de
 one input buffer, resizes for the model and reports boxes in the original pixel coordinates, as for
 `--frames`. With `--json`, it flushes one `frame` line to stdout per complete frame before waiting
 for the next. A client can write and flush one frame, then read one line while keeping stdin open.
+JSON streams omit human progress lines for frames and forecasts. If a record cannot be written
+or flushed, the producer exits with status 1 instead of continuing to read the camera.
 
 For variable-length clips in one process, add `--reset-tags` and prefix **every** frame with one
 binary byte. Send `0x00` to continue or `0x01` to start a new clip on that frame with the original
