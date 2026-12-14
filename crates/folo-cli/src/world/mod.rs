@@ -244,7 +244,11 @@ fn check(args: WorldCheckArgs, out: Out) -> Result<(), CliError> {
         .hint("pass a world dataset directory or `world.yaml` path"));
     }
     let t0 = Instant::now();
-    let opts = WorldCheckOptions { verify_frames: !args.headers_only, verify_digests: !args.skip_digests };
+    let opts = WorldCheckOptions {
+        verify_frames: !args.headers_only,
+        verify_digests: !args.skip_digests,
+        ..Default::default()
+    };
     let report = check_world(&args.data, &opts).map_err(|e| world_data_error(e, &args.data))?;
     let secs = t0.elapsed().as_secs_f64();
     let errors = report.error_count();
