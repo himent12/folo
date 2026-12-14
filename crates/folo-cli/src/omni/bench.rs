@@ -6,16 +6,21 @@ use std::time::Instant;
 
 use folo_api::json;
 use folo_bench::omni::{
-    OmniBenchConfig, OmniBenchError, SUPPORTED_STRESS_CONDITIONS, evaluate_omni_entry,
-    validate_stress_condition,
+    ALL_STRESS_CONDITIONS, CopyLastOmniEntry, DetectorTrackerOmniEntry, OmniBenchConfig, OmniBenchError,
+    OmniEntry, PredictorFrameDetector, TrackerComparisonReport, evaluate_omni_entry,
+    evaluate_tracker_comparison, validate_stress_condition,
 };
+use folo_core::{DType, Device};
 use folo_data::world::{ALL_ENV_NAMES, EnvConfig, create_env, env_entity_classes};
-use folo_omni::OmniWeightsMeta;
+use folo_nn::io::ModelFile;
+use folo_omni::{OmniTrackConfig, OmniWeightsMeta};
 use folo_vision::nms::NmsConfig;
+use folo_vision::track::TrackConfig;
+use folo_vision::{Detector, PredictConfig, Predictor};
 use folo_world::SampleConfig;
 
 use crate::bench::rt_err;
-use crate::cli::OmniBenchArgs;
+use crate::cli::{OmniBenchArgs, OmniBenchBaselineArg};
 use crate::output::{CliError, Out};
 use crate::output_file::OutputFile;
 use crate::world::{
@@ -34,6 +39,12 @@ pub(super) fn bench(args: OmniBenchArgs, out: Out) -> Result<(), CliError> {
     }
     check_unit_f32("--conf", args.conf)?;
     check_unit_f32("--iou", args.iou)?;
+    if let Some(ref det_path) = args.detector {
+        check_non_empty_path("--detector", det_path)?;
+        if args.baseline != OmniBenchBaselineArg::Tracker {
+            return Err(invalid_config("--detector can only be used with `--baseline tracker`"));
+        }
+    }
     if let Some(ref out_path) = args.out {
         check_non_empty_path("--out", out_path)?;
         if std::fs::symlink_metadata(out_path).is_ok() {
@@ -94,17 +105,173 @@ pub(super) fn bench(args: OmniBenchArgs, out: Out) -> Result<(), CliError> {
     };
 
     let t0 = Instant::now();
-    let report = evaluate_omni_entry(&bench_cfg, &mut entry).map_err(|e| match e {
-        OmniBenchError::Config(m) => invalid_config(m),
-        other => rt_err("internal", other.to_string()),
-    })?;
+    if args.baseline == OmniBenchBaselineArg::None {
+        let report = evaluate_omni_entry(&bench_cfg, &mut entry).map_err(map_bench_err)?;
+        let secs = t0.elapsed().as_secs_f64();
+
+        if let Some(ref out_path) = args.out {
+            write_json_file(out_path, &report)?;
+        }
+
+        out.record(&report);
+        print_single_report(
+            out,
+            &meta,
+            &env_name,
+            device,
+            solver,
+            denoise_steps,
+            secs,
+            &report,
+            args.out.as_deref(),
+        );
+        return Ok(());
+    }
+
+    let comparison = match args.baseline {
+        OmniBenchBaselineArg::None => unreachable!(),
+        OmniBenchBaselineArg::CopyLast => {
+            let mut base = CopyLastOmniEntry::new();
+            evaluate_tracker_comparison(&mut entry, &mut base, &bench_cfg).map_err(map_bench_err)?
+        }
+        OmniBenchBaselineArg::Tracker => {
+            let tcfg = aligned_bench_track_config(args.conf);
+            entry
+                .enable_tracker(OmniTrackConfig { track: tcfg.clone(), ..OmniTrackConfig::default() })
+                .map_err(|e| omni_error("omni bench", e))?;
+            if let Some(ref det_path) = args.detector {
+                let (det_name, det) =
+                    load_external_detector(det_path, &env_name, device, args.conf, args.iou)?;
+                let mut base = DetectorTrackerOmniEntry::new(det_name, det)
+                    .with_track_config(tcfg)
+                    .map_err(map_bench_err)?;
+                evaluate_tracker_comparison(&mut entry, &mut base, &bench_cfg).map_err(map_bench_err)?
+            } else {
+                let det_name = format!("{}+bytetrack", entry.name());
+                let mut base = DetectorTrackerOmniEntry::new(det_name, entry.static_frame_detector())
+                    .with_track_config(tcfg)
+                    .map_err(map_bench_err)?;
+                evaluate_tracker_comparison(&mut entry, &mut base, &bench_cfg).map_err(map_bench_err)?
+            }
+        }
+    };
     let secs = t0.elapsed().as_secs_f64();
 
     if let Some(ref out_path) = args.out {
-        write_report_json(out_path, &report)?;
+        write_json_file(out_path, &comparison)?;
     }
 
-    out.record(&report);
+    out.record(&comparison);
+    print_single_report(
+        out,
+        &meta,
+        &env_name,
+        device,
+        solver,
+        denoise_steps,
+        secs,
+        &comparison.omni.report,
+        args.out.as_deref(),
+    );
+    print_comparison_table(out, &comparison);
+    Ok(())
+}
+
+fn map_bench_err(e: OmniBenchError) -> CliError {
+    match e {
+        OmniBenchError::Config(m) => invalid_config(m),
+        other => rt_err("internal", other.to_string()),
+    }
+}
+
+fn aligned_bench_track_config(conf: f32) -> TrackConfig {
+    let mut tcfg = TrackConfig::default();
+    if conf > tcfg.low_thresh {
+        tcfg.low_thresh = conf;
+        tcfg.high_thresh = tcfg.high_thresh.max(conf);
+        tcfg.new_track_thresh = tcfg.new_track_thresh.max(tcfg.high_thresh);
+    }
+    tcfg
+}
+
+fn load_external_detector(
+    path: &Path,
+    env_name: &str,
+    device: Device,
+    conf: f32,
+    iou: f32,
+) -> Result<(String, PredictorFrameDetector), CliError> {
+    let resolved = crate::weights::resolve(path)?;
+    let file = ModelFile::open(&resolved).map_err(|e| crate::infer::weights_error("omni bench", path, e))?;
+    let det_model = Detector::from_file_for_inference(&file, device, DType::F32)
+        .map_err(|e| crate::engine::engine_error("omni bench", e.into()))?;
+    let remap = build_detector_class_remap(env_name, det_model.classes(), det_model.num_classes())?;
+    let pcfg = PredictConfig { imgsz: det_model.imgsz(), conf, iou, ..PredictConfig::default() };
+    let predictor = Predictor::from_detector(det_model, pcfg)
+        .map_err(|e| crate::engine::engine_error("omni bench", e))?;
+    let mut adapter = PredictorFrameDetector::new(predictor);
+    if let Some(map) = remap {
+        adapter = adapter.with_class_remap(map);
+    }
+    let stem = path.file_stem().map_or_else(|| "detector".into(), |s| s.to_string_lossy().into_owned());
+    Ok((format!("{stem}+bytetrack"), adapter))
+}
+
+fn build_detector_class_remap(
+    env_name: &str,
+    classes: &[String],
+    num_classes: usize,
+) -> Result<Option<Vec<u32>>, CliError> {
+    let env_classes = env_entity_classes(env_name).ok_or_else(|| {
+        invalid_config(format!("environment `{env_name}` has no registered entity classes"))
+    })?;
+    if num_classes != env_classes.len() {
+        return Err(invalid_config(format!(
+            "--detector has num_classes={num_classes}, but environment `{env_name}` has {} ({env_classes:?})",
+            env_classes.len()
+        )));
+    }
+    if classes.is_empty() || classes.iter().map(String::as_str).eq(env_classes.iter().copied()) {
+        return Ok(None);
+    }
+    if classes.len() != env_classes.len() {
+        return Err(invalid_config(format!(
+            "--detector has {} classes ({classes:?}), but environment `{env_name}` has {} ({env_classes:?})",
+            classes.len(),
+            env_classes.len()
+        )));
+    }
+    let mut remap = Vec::with_capacity(env_classes.len());
+    let mut used = vec![false; env_classes.len()];
+    for name in classes {
+        let Some(pos) = env_classes.iter().position(|&c| c == name.as_str()) else {
+            return Err(invalid_config(format!(
+                "--detector classes ({classes:?}) do not match environment `{env_name}` classes ({env_classes:?})"
+            )));
+        };
+        if used[pos] {
+            return Err(invalid_config(format!(
+                "--detector classes ({classes:?}) contain duplicate `{name}`"
+            )));
+        }
+        used[pos] = true;
+        remap.push(pos as u32);
+    }
+    Ok(Some(remap))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn print_single_report(
+    out: Out,
+    meta: &OmniWeightsMeta,
+    env_name: &str,
+    device: Device,
+    solver: folo_world::OdeSolver,
+    denoise_steps: usize,
+    secs: f64,
+    report: &folo_api::OmniEvalReport,
+    out_path: Option<&Path>,
+) {
     out.human(format!(
         "omni bench  {}  env={env_name}  ({}x{}, {}, {} {} steps) in {secs:.2}s",
         meta.model.scale.as_str(),
@@ -188,10 +355,78 @@ pub(super) fn bench(args: OmniBenchArgs, out: Out) -> Result<(), CliError> {
         out.human(format!("  axis 6 mpc       return {ret:.3}"));
     }
     out.human(format!("  fingerprint      {}", report.fingerprint));
-    if let Some(ref out_path) = args.out {
-        out.human(format!("  saved            {}", json::path(out_path)));
+    if let Some(p) = out_path {
+        out.human(format!("  saved            {}", json::path(p)));
     }
-    Ok(())
+}
+
+fn print_comparison_table(out: Out, cmp: &TrackerComparisonReport) {
+    let opt = |v: Option<f64>| v.map_or_else(|| "   n/a".into(), |x| format!("{x:6.3}"));
+    let opt_d = |v: Option<f64>| v.map_or_else(|| "   n/a".into(), |x| format!("{x:+6.3}"));
+    out.human(format!("  head-to-head     {} vs {}", cmp.omni.entry_name, cmp.baseline.entry_name));
+    out.human(format!("  {:<24} {:>8} {:>8} {:>8}", "metric", "omni", "baseline", "delta"));
+    out.human(format!(
+        "  {:<24} {:>8.3} {:>8.3} {:>+8.3}",
+        "clean mAP50", cmp.omni.clean_map50, cmp.baseline.clean_map50, cmp.delta.clean_map50
+    ));
+    out.human(format!(
+        "  {:<24} {:>8.3} {:>8.3} {:>+8.3}",
+        "alt occlusion mAP50",
+        cmp.omni.alternating_occlusion_map50,
+        cmp.baseline.alternating_occlusion_map50,
+        cmp.delta.alternating_occlusion_map50
+    ));
+    out.human(format!(
+        "  {:<24} {:>8.3} {:>8.3} {:>+8.3}",
+        "sust occlusion mAP50",
+        cmp.omni.sustained_occlusion_map50,
+        cmp.baseline.sustained_occlusion_map50,
+        cmp.delta.sustained_occlusion_map50
+    ));
+    out.human(format!(
+        "  {:<24} {:>8.3} {:>8.3} {:>+8.3}",
+        "forecast linear mAP50",
+        cmp.omni.forecast_split.linear_map50,
+        cmp.baseline.forecast_split.linear_map50,
+        cmp.delta.linear_forecast_map50
+    ));
+    out.human(format!(
+        "  {:<24} {:>8.3} {:>8.3} {:>+8.3}",
+        "forecast nonlin mAP50",
+        cmp.omni.forecast_split.nonlinear_map50,
+        cmp.baseline.forecast_split.nonlinear_map50,
+        cmp.delta.nonlinear_forecast_map50
+    ));
+    out.human(format!(
+        "  {:<24} {:>8} {:>8} {:>8}",
+        "object ACS",
+        opt(cmp.omni.object_acs_accuracy),
+        opt(cmp.baseline.object_acs_accuracy),
+        opt_d(cmp.delta.object_acs_accuracy)
+    ));
+    let opt_u64 = |v: Option<u64>| v.map_or_else(|| "   n/a".into(), |x| format!("{x:8}"));
+    let opt_i64 = |v: Option<i64>| v.map_or_else(|| "   n/a".into(), |x| format!("{x:+8}"));
+    out.human(format!(
+        "  {:<24} {:>8} {:>8} {:>8}",
+        "track IDF1",
+        opt(cmp.omni.tracking_identity.as_ref().map(|t| t.idf1)),
+        opt(cmp.baseline.tracking_identity.as_ref().map(|t| t.idf1)),
+        opt_d(cmp.delta.idf1)
+    ));
+    out.human(format!(
+        "  {:<24} {:>8} {:>8} {:>8}",
+        "track ID switches",
+        opt_u64(cmp.omni.tracking_identity.as_ref().map(|t| t.id_switches)),
+        opt_u64(cmp.baseline.tracking_identity.as_ref().map(|t| t.id_switches)),
+        opt_i64(cmp.delta.id_switches)
+    ));
+    out.human(format!(
+        "  {:<24} {:>8} {:>8} {:>8}",
+        "post-occ re-ID",
+        opt(cmp.omni.tracking_identity.as_ref().and_then(|t| t.post_occlusion_reid)),
+        opt(cmp.baseline.tracking_identity.as_ref().and_then(|t| t.post_occlusion_reid)),
+        opt_d(cmp.delta.post_occlusion_reid)
+    ));
 }
 
 pub(super) fn verify_env_compat(
@@ -330,7 +565,7 @@ pub(super) fn parse_stress_specs(specs: &[String]) -> Result<Vec<(String, u8)>, 
         let (cond, valid_sev) = validate_stress_condition(&normalized, sev).map_err(|_| {
             invalid_config(format!(
                 "invalid --stress `{raw}` (supported conditions: {}, severity 1..=5)",
-                SUPPORTED_STRESS_CONDITIONS.join(", ")
+                ALL_STRESS_CONDITIONS.join(", ")
             ))
         })?;
         out.push((cond.as_str().to_string(), valid_sev));
@@ -338,10 +573,10 @@ pub(super) fn parse_stress_specs(specs: &[String]) -> Result<Vec<(String, u8)>, 
     Ok(out)
 }
 
-fn write_report_json(path: &Path, report: &folo_api::OmniEvalReport) -> Result<(), CliError> {
+fn write_json_file<T: serde::Serialize>(path: &Path, report: &T) -> Result<(), CliError> {
     ensure_parent_dir(path)?;
     let bytes = serde_json::to_vec_pretty(report)
-        .map_err(|e| rt_err("internal", format!("failed to serialize OmniEvalReport: {e}")))?;
+        .map_err(|e| rt_err("internal", format!("failed to serialize report JSON: {e}")))?;
     let mut output = OutputFile::new_explicit("omni bench", path.to_path_buf())?;
     output.write_bytes(&bytes)?;
     output.publish()?;

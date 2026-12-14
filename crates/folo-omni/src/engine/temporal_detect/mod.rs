@@ -19,6 +19,7 @@ use folo_data::{Image, Letterbox};
 use folo_gpu::ForwardPlans;
 use folo_vision::model::HeadMode;
 use folo_vision::nms::{Detection, NmsConfig};
+use folo_vision::track::TrackedDetection;
 use folo_world::{OdeSolver, SampleConfig, image_to_neg_one_tensor};
 
 use crate::error::{Result, builder_setters, check_prob_f32, ensure_omni};
@@ -34,6 +35,7 @@ use super::helpers::{
 use super::preprocess::{OmniResizePolicy, prepare_frame_for_policy, unmap_detections};
 use super::rollout::{OmniRolloutEngine, OmniRolloutState};
 use super::sampler::sample_next_frame_omni_prepared_opts;
+use super::tracker::{OmniTrackConfig, OmniTracker};
 
 /// Whether the 1-step velocity-skipping prior shortcut (`predict_prior_and_reward_only`) matches
 /// [`sample_next_frame_omni_prepared`] bit-for-bit.
@@ -158,6 +160,8 @@ pub struct TemporalDetectOutput {
     /// Persistent object slots tracked across visible and occluded frames (empty when temporal
     /// persistence is disabled via [`TemporalDetectEngine::with_persistence`]).
     pub persistent_objects: Vec<PersistentObjectSlot>,
+    /// Persistent world-prior-guided multi-object tracks (empty when tracking is disabled).
+    pub tracks: Vec<TrackedDetection>,
 }
 
 /// One horizon step returned by [`TemporalDetectEngine::anticipate`].
@@ -220,6 +224,7 @@ pub struct TemporalDetectEngine<M: OmniModel> {
     pub(super) prev_prepared_prior: Option<PreparedObjectPrior>,
     pub(super) prev_prepared_prior_tag: Option<PreparedPriorTag>,
     persistence: Option<persistence::PersistentSlotBank>,
+    pub(super) tracker: Option<OmniTracker>,
     pub(super) initialized: bool,
     pub(super) frame_index: u64,
 }
@@ -263,6 +268,7 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
             prev_prepared_prior: None,
             prev_prepared_prior_tag: None,
             persistence: None,
+            tracker: None,
             initialized: false,
             frame_index: 0,
         })
@@ -414,6 +420,44 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
         self.persistence.as_ref().is_some_and(|b| b.config().feedback_fused_neck)
     }
 
+    /// Enable world-prior-guided multi-object tracking ([`OmniTracker`]) on host-decoded detections.
+    pub fn with_tracker(mut self, cfg: OmniTrackConfig) -> Result<Self> {
+        self.tracker = Some(OmniTracker::new(cfg)?);
+        Ok(self)
+    }
+
+    /// Enable, reconfigure, or disable (`None`) the attached [`OmniTracker`].
+    pub fn set_tracker(&mut self, cfg: Option<OmniTrackConfig>) -> Result<()> {
+        self.tracker = cfg.map(OmniTracker::new).transpose()?;
+        Ok(())
+    }
+
+    /// Borrow the attached [`OmniTracker`], if tracking is enabled.
+    pub fn tracker(&self) -> Option<&OmniTracker> {
+        self.tracker.as_ref()
+    }
+
+    pub(super) fn step_tracker(
+        &mut self,
+        reset: bool,
+        prev_action_supplied: bool,
+        detections: &[Detection],
+        anticipated: &[Detection],
+    ) -> Vec<TrackedDetection> {
+        let Some(ref mut trk) = self.tracker else {
+            return Vec::new();
+        };
+        if reset {
+            trk.reset();
+        } else if prev_action_supplied {
+            // `last_anticipated` was computed under the null action on frame `t - 1`; discard it on
+            // action-conditioned steps so Kalman motion is not pulled in a wrong null-action direction.
+            trk.clear_anticipated_prior();
+        }
+        let [w, h] = self.rollout.omni_model().config().image_size;
+        trk.update(detections, anticipated, [w as u32, h as u32])
+    }
+
     /// Enable or disable GPU [`ForwardPlans`] caching for `detect_next` and `anticipate`.
     pub fn set_plans_enabled(&self, on: bool) {
         self.plans_enabled.store(on, Ordering::Relaxed);
@@ -487,6 +531,7 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
         self.frame_index = frame_index;
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn finish_eager_step(
         &mut self,
         neck_raw: &OmniNeckFeatures,
@@ -494,6 +539,7 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
         mut candidate_state: OmniRolloutState,
         detections: Vec<Detection>,
         used_prior: bool,
+        prev_action_supplied: bool,
         frame_index: u64,
     ) -> Result<TemporalDetectOutput> {
         let omni = self.rollout.omni_model();
@@ -537,6 +583,12 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
                 bank.update(&detections, frame_index, [img_h, img_w])
             })
             .unwrap_or_default();
+        let tracks = self.step_tracker(
+            frame_index == 0,
+            prev_action_supplied,
+            &detections,
+            &prior_out.anticipated_detections,
+        );
         Ok(TemporalDetectOutput {
             frame_index,
             detections,
@@ -545,6 +597,7 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
             done_prob: prior_out.done_prob,
             used_prior,
             persistent_objects,
+            tracks,
         })
     }
 
@@ -613,8 +666,15 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
                 .transpose()?;
             let candidate_state =
                 self.rollout.build_reset_state_with_prev_n3(init_ctx, Some(seed), init_prev_n3)?;
-            let mut out =
-                self.finish_eager_step(&neck_raw, prepared_prior, candidate_state, detections, false, 0)?;
+            let mut out = self.finish_eager_step(
+                &neck_raw,
+                prepared_prior,
+                candidate_state,
+                detections,
+                false,
+                false,
+                0,
+            )?;
             self.last_letterbox = lb;
             unmap_detections(&mut out.detections, lb.as_ref());
             unmap_detections(&mut out.anticipated_detections, lb.as_ref());
@@ -808,6 +868,7 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
                 candidate_state,
                 detections,
                 used_prior,
+                prev_action_tensor.is_some(),
                 next_frame_index,
             )
         })

@@ -19,8 +19,12 @@ use super::{OmniBenchError, Result};
 use crate::conditions::{LOW_LIGHT_GAIN, LOW_LIGHT_NOISE, SENSOR_NOISE_SIGMA, low_light, sensor_noise};
 use crate::pixels::{convolve_separable_u8, mix};
 
-/// Canonical stress condition names accepted by [`OmniBenchConfig::stress_conditions`].
+/// Canonical default stress condition names (`SUPPORTED_STRESS_CONDITIONS`, unchanged for golden parity).
 pub const SUPPORTED_STRESS_CONDITIONS: [&str; 4] = ["occlusion", "noise", "low_light", "motion_blur"];
+
+/// All accepted stress condition names, including opt-in `"sustained_occlusion"`.
+pub const ALL_STRESS_CONDITIONS: [&str; 5] =
+    ["occlusion", "sustained_occlusion", "noise", "low_light", "motion_blur"];
 
 /// Relative width fraction for horizontal motion blur half-width per severity `1..=5`.
 const MOTION_BLUR_FRAC: [f32; 5] = [0.02, 0.04, 0.06, 0.09, 0.12];
@@ -35,6 +39,8 @@ const OCCLUSION_BG_STREAM: u64 = 0x0CC1_B6D0;
 pub enum OmniStressCondition {
     /// Deterministic blackout rectangles including targeted entity-occluding patches on alternating frames.
     Occlusion,
+    /// Multi-frame sustained occlusion bursts (3 consecutive occluded frames, 2 visible frames).
+    SustainedOcclusion,
     /// Seeded zero-`libm` additive noise scaled by severity `1..=5`.
     Noise,
     /// Deterministic linear-light exposure attenuation + shot/read sensor noise.
@@ -48,12 +54,13 @@ impl OmniStressCondition {
     pub fn parse(name: &str) -> Result<Self> {
         match name.trim().to_ascii_lowercase().as_str() {
             "occlusion" => Ok(Self::Occlusion),
+            "sustained_occlusion" | "sustained-occlusion" => Ok(Self::SustainedOcclusion),
             "noise" => Ok(Self::Noise),
             "low_light" => Ok(Self::LowLight),
             "motion_blur" => Ok(Self::MotionBlur),
             _ => Err(OmniBenchError::Config(format!(
                 "unknown omni stress condition {name:?}; supported: {}",
-                SUPPORTED_STRESS_CONDITIONS.join(", ")
+                ALL_STRESS_CONDITIONS.join(", ")
             ))),
         }
     }
@@ -62,6 +69,7 @@ impl OmniStressCondition {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Occlusion => "occlusion",
+            Self::SustainedOcclusion => "sustained_occlusion",
             Self::Noise => "noise",
             Self::LowLight => "low_light",
             Self::MotionBlur => "motion_blur",
@@ -72,6 +80,7 @@ impl OmniStressCondition {
     pub(crate) const fn domain_tag(self) -> u64 {
         match self {
             Self::Occlusion => 0x0CC1_0001,
+            Self::SustainedOcclusion => 0x0CC1_0005,
             Self::Noise => 0x0015_E002,
             Self::LowLight => 0x1011_6703,
             Self::MotionBlur => 0xB108_0004,
@@ -125,8 +134,32 @@ pub fn apply_stress(
     }
     let idx = (severity - 1) as usize;
     let data = match condition {
-        OmniStressCondition::Occlusion => {
-            apply_occlusion(&frame.data, w, h, boxes, severity, frame_idx, seed)
+        OmniStressCondition::Occlusion => apply_occlusion(
+            &frame.data,
+            (w, h),
+            boxes,
+            severity,
+            frame_idx,
+            seed,
+            frame_idx.is_multiple_of(2),
+            None,
+        ),
+        OmniStressCondition::SustainedOcclusion => {
+            // 5-frame cycle: frame 0 visible, frames 1..=3 occluded (3-frame burst), frame 4 visible.
+            // Target selection rotates deterministically by burst index (`frame_idx / 5`) so the
+            // exact same subset of entities remains occluded across all 3 frames of each burst.
+            let phase = frame_idx % 5;
+            let burst_occluded = (1..=3).contains(&phase);
+            apply_occlusion(
+                &frame.data,
+                (w, h),
+                boxes,
+                severity,
+                frame_idx,
+                seed,
+                burst_occluded,
+                Some(frame_idx / 5),
+            )
         }
         OmniStressCondition::Noise => sensor_noise(&frame.data, w, SENSOR_NOISE_SIGMA[idx], seed),
         OmniStressCondition::LowLight => {
@@ -137,32 +170,43 @@ pub fn apply_stress(
     Ok(Image { width: frame.width, height: frame.height, data })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn apply_occlusion(
     raw: &[u8],
-    w: usize,
-    h: usize,
+    (w, h): (usize, usize),
     boxes: &[FrameBox],
     severity: u8,
     frame_idx: usize,
     seed: u64,
+    occlude_targets: bool,
+    stable_burst_idx: Option<usize>,
 ) -> Vec<u8> {
     let mut out = raw.to_vec();
     let idx = (severity - 1) as usize;
 
-    // 1. Targeted entity-occluding blackout patches on alternating frames (`frame_idx % 2 == 0`) to test
-    //    object permanence & temporal recovery from clean context / preceding visible frames.
-    if frame_idx.is_multiple_of(2) && !boxes.is_empty() {
+    // 1. Targeted entity-occluding blackout patches on occluded frames to test object permanence
+    //    and temporal recovery from clean context / preceding visible frames.
+    if occlude_targets && !boxes.is_empty() {
         let target_count = (boxes.len() * severity as usize).div_ceil(5).clamp(1, boxes.len());
         let mut actor_indices: Vec<usize> =
             boxes.iter().enumerate().filter(|(_, b)| b.class_id == 0).map(|(i, _)| i).collect();
         let mut other_indices: Vec<usize> =
             boxes.iter().enumerate().filter(|(_, b)| b.class_id != 0).map(|(i, _)| i).collect();
 
-        // Deterministic Fisher-Yates shuffle on non-actor indices so higher severities vary coverage cleanly.
-        let mut rng = Rng::seed(mix(seed ^ OCCLUSION_TARGET_STREAM, frame_idx as u64));
-        for i in (1..other_indices.len()).rev() {
-            let j = rng.below((i + 1) as u64) as usize;
-            other_indices.swap(i, j);
+        if let Some(burst_idx) = stable_burst_idx {
+            // Burst-stable target selection: keep identical non-actor entities occluded across all
+            // frames of a sustained-occlusion burst while rotating coverage across consecutive bursts.
+            if !other_indices.is_empty() {
+                let rot = burst_idx % other_indices.len();
+                other_indices.rotate_left(rot);
+            }
+        } else {
+            // Deterministic Fisher-Yates shuffle on non-actor indices so higher severities vary coverage cleanly.
+            let mut rng = Rng::seed(mix(seed ^ OCCLUSION_TARGET_STREAM, frame_idx as u64));
+            for i in (1..other_indices.len()).rev() {
+                let j = rng.below((i + 1) as u64) as usize;
+                other_indices.swap(i, j);
+            }
         }
         actor_indices.extend(other_indices);
 
@@ -180,17 +224,23 @@ fn apply_occlusion(
         }
     }
 
-    // 2. Deterministic background blackout rectangles scaled by severity `1..=5` on every frame.
-    let mut bg_rng = Rng::seed(mix(seed ^ OCCLUSION_BG_STREAM, frame_idx as u64));
-    let frac = OCCLUSION_RECT_FRAC[idx];
-    for _ in 0..severity {
-        let sx = bg_rng.uniform(0.7, 1.3);
-        let sy = bg_rng.uniform(0.7, 1.3);
-        let rw = ((w as f32 * frac * sx).round() as usize).clamp(2.min(w), w);
-        let rh = ((h as f32 * frac * sy).round() as usize).clamp(2.min(h), h);
-        let x0 = bg_rng.below((w.saturating_sub(rw) + 1) as u64) as usize;
-        let y0 = bg_rng.below((h.saturating_sub(rh) + 1) as u64) as usize;
-        fill_black_rect(&mut out, w, h, x0, y0, x0 + rw, y0 + rh);
+    // 2. Deterministic background blackout rectangles scaled by severity `1..=5`.
+    //    For legacy `Occlusion` (`stable_burst_idx == None`), apply on every frame keyed by
+    //    `frame_idx` (preserving golden digests bit-identically). For `SustainedOcclusion`,
+    //    keep visible cycle frames clean and hold background occluders fixed per burst.
+    if stable_burst_idx.is_none() || occlude_targets {
+        let bg_key = stable_burst_idx.unwrap_or(frame_idx) as u64;
+        let mut bg_rng = Rng::seed(mix(seed ^ OCCLUSION_BG_STREAM, bg_key));
+        let frac = OCCLUSION_RECT_FRAC[idx];
+        for _ in 0..severity {
+            let sx = bg_rng.uniform(0.7, 1.3);
+            let sy = bg_rng.uniform(0.7, 1.3);
+            let rw = ((w as f32 * frac * sx).round() as usize).clamp(2.min(w), w);
+            let rh = ((h as f32 * frac * sy).round() as usize).clamp(2.min(h), h);
+            let x0 = bg_rng.below((w.saturating_sub(rw) + 1) as u64) as usize;
+            let y0 = bg_rng.below((h.saturating_sub(rh) + 1) as u64) as usize;
+            fill_black_rect(&mut out, w, h, x0, y0, x0 + rw, y0 + rh);
+        }
     }
 
     out

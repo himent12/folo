@@ -19,6 +19,7 @@ use folo_data::Image;
 use folo_gpu::ForwardPlans;
 use folo_vision::model::HeadMode;
 use folo_vision::nms::{Detection, NmsConfig};
+use folo_vision::track::TrackedDetection;
 
 use crate::error::{OmniError, Result, check_prob_f32, ensure_omni};
 use crate::model::fast_infer::{
@@ -33,6 +34,7 @@ use crate::rl::{OmniActorCritic, OmniActorCriticConfig, OmniCriticAgg, OmniPolic
 
 use super::helpers::{canonical_f32_bits, check_wasm_gpu_readback, encode_single_frame, ensure_tight_dense};
 use super::preprocess::{OmniResizePolicy, prepare_frame_for_policy, unmap_detections};
+use super::tracker::{OmniTrackConfig, OmniTracker};
 use super::{OmniModel, map_future_pyramid, push_opt_input};
 
 type ReflexPlanKey = [u64; 16];
@@ -56,6 +58,8 @@ pub struct ReflexOutput {
     pub used_prior: bool,
     /// `true` iff this frame executed on the cached GPU [`ForwardPlans`] single-plan path.
     pub used_plan: bool,
+    /// Persistent multi-object tracks (empty when tracking is disabled).
+    pub tracks: Vec<TrackedDetection>,
 }
 
 /// Zero-weight-duplication, single-plan 60+ Hz reflex runner borrowing `&M` and `Option<&OmniActorCritic>`.
@@ -75,6 +79,7 @@ pub struct OmniReflexRunner {
     cached_prior: Option<FuturePyramid>,
     cached_memory: Option<Tensor>,
     zero_memory: Option<Tensor>,
+    tracker: Option<OmniTracker>,
     frame_index: u64,
 }
 
@@ -94,8 +99,34 @@ impl OmniReflexRunner {
             cached_prior: None,
             cached_memory: None,
             zero_memory: None,
+            tracker: None,
             frame_index: 0,
         })
+    }
+
+    /// Enable world-prior-guided multi-object tracking ([`OmniTracker`]) on host-decoded detections.
+    pub fn with_tracker(mut self, cfg: OmniTrackConfig) -> Result<Self> {
+        self.tracker = Some(OmniTracker::new(cfg)?);
+        Ok(self)
+    }
+
+    /// Enable, reconfigure, or disable (`None`) the attached [`OmniTracker`].
+    pub fn set_tracker(&mut self, cfg: Option<OmniTrackConfig>) -> Result<()> {
+        self.tracker = cfg.map(OmniTracker::new).transpose()?;
+        Ok(())
+    }
+
+    /// Borrow the attached [`OmniTracker`], if tracking is enabled.
+    pub fn tracker(&self) -> Option<&OmniTracker> {
+        self.tracker.as_ref()
+    }
+
+    /// Supply anticipated detections from a System-2 pass to guide the attached [`OmniTracker`] on
+    /// the next [`Self::step`] (no-op when tracking is disabled).
+    pub fn set_anticipated_prior(&mut self, anticipated: Vec<Detection>) {
+        if let Some(ref mut trk) = self.tracker {
+            trk.set_anticipated_prior(anticipated);
+        }
     }
 
     /// Use just the actor on each frame. Discrete scores are log probabilities and continuous
@@ -152,11 +183,14 @@ impl OmniReflexRunner {
         self.nms = nms;
     }
 
-    /// Clear temporal `prev_n3`, cached world prior/memory, and reset `frame_index` to `0`.
+    /// Clear temporal `prev_n3`, cached world prior/memory, tracker state, and reset `frame_index` to `0`.
     pub fn reset(&mut self) {
         self.prev_n3 = None;
         self.cached_prior = None;
         self.cached_memory = None;
+        if let Some(ref mut trk) = self.tracker {
+            trk.reset();
+        }
         self.frame_index = 0;
     }
 
@@ -214,6 +248,21 @@ impl OmniReflexRunner {
     /// already processed the current tick in dual-rate hybrid mode).
     pub fn advance_external_frame(&mut self) {
         self.frame_index = self.frame_index.wrapping_add(1);
+    }
+
+    /// Advance `frame_index` by 1 and update the attached [`OmniTracker`] (if any) using detections
+    /// and anticipated priors produced by an external System-2 tick so Kalman coasting ages and
+    /// track IDs stay synchronized with the reflex loop.
+    pub fn advance_external_frame_with_detections(
+        &mut self,
+        detections: &[Detection],
+        next_anticipated: &[Detection],
+        frame_size: [u32; 2],
+    ) -> Vec<TrackedDetection> {
+        self.frame_index = self.frame_index.wrapping_add(1);
+        self.tracker
+            .as_mut()
+            .map_or_else(Vec::new, |trk| trk.update(detections, next_anticipated, frame_size))
     }
 
     /// Execute one zero-dynamics reflex step on `frame` using borrowed `model` and optional `ac`.
@@ -612,9 +661,16 @@ impl OmniReflexRunner {
         };
         let detections =
             decode_cands_with_tail(&det_cands_h, tail_h.as_deref(), det_n, cap, head_mode, &self.nms);
+        // Materialize fallible `next_prev_n3` BEFORE mutating `self.tracker`, `self.prev_n3`, or
+        // `self.frame_index` so an error leaves the runner strictly unchanged (transactional).
+        let next_prev_n3_dense = next_prev_n3.as_ref().map(ensure_tight_dense).transpose()?;
+        let tracks = self
+            .tracker
+            .as_mut()
+            .map_or_else(Vec::new, |trk| trk.update(&detections, &[], [img_w as u32, img_h as u32]));
 
-        if let Some(n3) = next_prev_n3 {
-            self.prev_n3 = Some(ensure_tight_dense(&n3)?);
+        if let Some(n3) = next_prev_n3_dense {
+            self.prev_n3 = Some(n3);
         }
         let frame_index = self.frame_index;
         self.frame_index = self.frame_index.wrapping_add(1);
@@ -628,6 +684,7 @@ impl OmniReflexRunner {
             is_q_values: ac_is_q,
             used_prior,
             used_plan,
+            tracks,
         }))
     }
 
@@ -715,6 +772,10 @@ impl OmniReflexRunner {
             })?;
 
         self.prev_n3 = next_n3;
+        let tracks = self
+            .tracker
+            .as_mut()
+            .map_or_else(Vec::new, |trk| trk.update(&detections, &[], [img_w as u32, img_h as u32]));
         let frame_index = self.frame_index;
         self.frame_index = self.frame_index.wrapping_add(1);
         Ok(ReflexOutput {
@@ -725,6 +786,7 @@ impl OmniReflexRunner {
             is_q_values,
             used_prior,
             used_plan: false,
+            tracks,
         })
     }
 }

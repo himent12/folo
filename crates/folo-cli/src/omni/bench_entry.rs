@@ -6,16 +6,17 @@
 use std::time::Instant;
 
 use folo_api::OmniPlanObjective;
-use folo_bench::omni::{OmniBenchError, OmniEntry, OmniStepOut, Result as BenchResult};
+use folo_bench::omni::{ClosureFrameDetector, OmniBenchError, OmniEntry, OmniStepOut, Result as BenchResult};
 use folo_bench::world::WorldRolloutContext;
 use folo_data::Image;
 use folo_data::world::{Action, ActionSpace};
 use folo_omni::{
     FoloOmniModel, OmniModel, OmniPlanner, OmniPlannerConfig, OmniRolloutEngine, OmniRolloutStep,
-    TemporalDetectEngine,
+    OmniTrackConfig, TemporalDetectEngine,
 };
 use folo_vision::model::v2::DEFAULT_IOU_FUSION_ALPHA;
 use folo_vision::nms::{Detection, NmsConfig};
+use folo_vision::track::TrackedDetection;
 use folo_world::{PlannerConfig, PlannerKind, SampleConfig};
 
 use crate::world::rollout::fit_frame;
@@ -34,6 +35,7 @@ pub(super) struct FoloOmniBenchEntry {
     planner: Option<OmniPlanner<SharedOmniModel>>,
     last_mpc_ep: Option<(u64, usize)>,
     class_remap: Option<Vec<u32>>,
+    track_cfg: Option<OmniTrackConfig>,
     sample_cfg: SampleConfig,
     nms: NmsConfig,
     iou_alpha: f32,
@@ -97,6 +99,7 @@ impl FoloOmniBenchEntry {
             planner,
             last_mpc_ep: None,
             class_remap,
+            track_cfg: None,
             sample_cfg,
             nms,
             iou_alpha: DEFAULT_IOU_FUSION_ALPHA,
@@ -132,6 +135,50 @@ impl FoloOmniBenchEntry {
         for d in dets {
             d.bbox = d.bbox.scale(sx, sy).clip(to_size[0] as f32, to_size[1] as f32);
         }
+    }
+
+    fn remap_tracks(&self, tracks: &mut [TrackedDetection]) {
+        if let Some(ref map) = self.class_remap {
+            for t in tracks {
+                if let Some(&canonical) = map.get(t.class_id as usize) {
+                    t.class_id = canonical;
+                }
+            }
+        }
+    }
+
+    /// Attach world-prior-guided [`folo_omni::OmniTracker`] so head-to-head comparisons score
+    /// Omni's native tracking identity instead of omitting identity metrics.
+    pub(super) fn enable_tracker(&mut self, cfg: OmniTrackConfig) -> folo_omni::Result<()> {
+        self.temporal.set_tracker(Some(cfg.clone()))?;
+        self.track_cfg = Some(cfg);
+        Ok(())
+    }
+
+    /// Share this entry's static single-frame detector for head-to-head `Detector + ByteTracker`
+    /// comparison without duplicating model weights.
+    pub(super) fn static_frame_detector(
+        &self,
+    ) -> ClosureFrameDetector<impl Fn(&Image) -> BenchResult<(Vec<Detection>, f64)> + 'static> {
+        let model = self.model.clone();
+        let nms = self.nms.clone();
+        let iou_alpha = self.iou_alpha;
+        let class_remap = self.class_remap.clone();
+        let target_size = self.target_size;
+        ClosureFrameDetector::new(move |frame: &Image| {
+            let fitted = fit_frame(frame.clone(), target_size);
+            let t0 = Instant::now();
+            let mut dets = model.omni_model().detect_image(&fitted, &nms, iou_alpha).map_err(entry_err)?;
+            let ms = t0.elapsed().as_secs_f64() * 1000.0;
+            if let Some(ref map) = class_remap {
+                for d in &mut dets {
+                    if let Some(&canonical) = map.get(d.class as usize) {
+                        d.class = canonical;
+                    }
+                }
+            }
+            Ok((dets, ms))
+        })
     }
 
     fn prime_temporal_if_needed(&mut self) -> BenchResult<()> {
@@ -217,6 +264,21 @@ impl OmniEntry for FoloOmniBenchEntry {
         Ok(out.detections)
     }
 
+    fn step_observe_tracked(
+        &mut self,
+        observed_frame: &Image,
+        prev_action: Option<&Action>,
+    ) -> BenchResult<Option<Vec<TrackedDetection>>> {
+        if self.temporal.tracker().is_none() {
+            return Ok(None);
+        }
+        self.prime_temporal_if_needed()?;
+        let fitted = self.fit(observed_frame);
+        let mut out = self.temporal.detect_next(&fitted, prev_action).map_err(entry_err)?;
+        self.remap_tracks(&mut out.tracks);
+        Ok(Some(out.tracks))
+    }
+
     fn step_rollout(&mut self, action: &Action) -> BenchResult<OmniStepOut> {
         let t0 = Instant::now();
         let step = self.rollout.step(action).map_err(entry_err)?;
@@ -232,8 +294,11 @@ impl OmniEntry for FoloOmniBenchEntry {
     fn fork(&self) -> Option<Box<dyn OmniEntry>> {
         let mut rollout = OmniRolloutEngine::new(self.model.clone(), self.sample_cfg, self.seed).ok()?;
         rollout.restore_state(&self.rollout.fork_state()).ok()?;
-        let temporal =
+        let mut temporal =
             TemporalDetectEngine::new(self.model.clone(), self.nms.clone(), self.iou_alpha).ok()?;
+        if let Some(ref tcfg) = self.track_cfg {
+            temporal.set_tracker(Some(tcfg.clone())).ok()?;
+        }
         Some(Box::new(Self {
             name: self.name.clone(),
             model: self.model.clone(),
@@ -244,6 +309,7 @@ impl OmniEntry for FoloOmniBenchEntry {
             planner: None,
             last_mpc_ep: None,
             class_remap: self.class_remap.clone(),
+            track_cfg: self.track_cfg.clone(),
             sample_cfg: self.sample_cfg,
             nms: self.nms.clone(),
             iou_alpha: self.iou_alpha,

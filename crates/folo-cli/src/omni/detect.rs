@@ -3,6 +3,7 @@
 //! episodes, with `--predictive-fusion on|off` and optional multi-step `--anticipate <H>`.
 
 use std::borrow::Cow;
+use std::collections::BTreeSet;
 use std::io::{self, Read};
 use std::path::PathBuf;
 use std::time::Instant;
@@ -12,9 +13,10 @@ use folo_data::world::{
     Action, ActionSpace, EpisodeTransitions, LoadedWorldDataset, WorldDataset, resize_frame,
 };
 use folo_data::{Image, Split};
-use folo_omni::TemporalDetectEngine;
+use folo_omni::{OmniTrackConfig, TemporalDetectEngine};
 use folo_vision::model::v2::DEFAULT_IOU_FUSION_ALPHA;
 use folo_vision::nms::NmsConfig;
+use folo_vision::track::{TrackConfig, TrackedDetection};
 use serde_json::json;
 
 use crate::bench::rt_err;
@@ -64,6 +66,7 @@ pub(super) fn detect(args: OmniDetectArgs, out: Out) -> Result<(), CliError> {
     let t0 = Instant::now();
     if let Some(ref img_path) = args.image
         && args.anticipate == 0
+        && !args.track
     {
         let img = load_rgb_image(img_path)?;
         let (orig_w, orig_h) = (img.width, img.height);
@@ -155,16 +158,43 @@ pub(super) fn detect(args: OmniDetectArgs, out: Out) -> Result<(), CliError> {
         )
     };
 
-    let mut engine = TemporalDetectEngine::new(model, nms, iou_alpha)
+    let track_cfg = args.track.then(|| {
+        let mut tcfg = TrackConfig::default();
+        // `folo omni detect --track` uses `--conf` as its single confidence control: align ByteTrack's
+        // stage-1/creation thresholds to `args.conf` while keeping stage-2 recovery below it.
+        tcfg.high_thresh = args.conf;
+        tcfg.new_track_thresh = args.conf;
+        tcfg.low_thresh = (args.conf * 0.4).min(tcfg.low_thresh);
+        if let Some(buf) = args.track_buffer {
+            tcfg.track_buffer = buf;
+        }
+        tcfg
+    });
+    // Keep ByteTrack's low-confidence second-stage recovery candidates reachable even when
+    // `--conf` is higher than `tcfg.low_thresh`; reported `detections` are still filtered at `args.conf`.
+    let engine_nms = if let Some(ref tcfg) = track_cfg {
+        NmsConfig { conf: args.conf.min(tcfg.low_thresh), ..nms.clone() }
+    } else {
+        nms
+    };
+    let mut engine = TemporalDetectEngine::new(model, engine_nms, iou_alpha)
         .map_err(|e| omni_error("omni detect", e))?
         .with_predictive_fusion(args.predictive_fusion.is_on())
         .with_emit_anticipated(!args.no_anticipate)
         .with_emit_reward_done(!args.no_reward_done);
+    if let Some(tcfg) = track_cfg {
+        engine = engine
+            .with_tracker(OmniTrackConfig { track: tcfg, ..OmniTrackConfig::default() })
+            .map_err(|e| omni_error("omni detect", e))?;
+    }
 
     let mut frames_processed = 0usize;
     let mut total_detections = 0usize;
     let mut total_ms = 0.0f64;
     let mut last_detections: Vec<ScoredBox> = Vec::new();
+    let mut last_tracks: Vec<serde_json::Value> = Vec::new();
+    let mut clip_index: u64 = 0;
+    let mut unique_tracks: BTreeSet<(u64, u64)> = BTreeSet::new();
     let mut last_orig_size = target_size;
 
     // A pipe client may read only stdout. Stop producing as soon as its reader closes.
@@ -183,6 +213,9 @@ pub(super) fn detect(args: OmniDetectArgs, out: Out) -> Result<(), CliError> {
         let [orig_w, orig_h] = item.orig_size;
         last_orig_size = item.orig_size;
 
+        if idx > 0 && item.reset {
+            clip_index += 1;
+        }
         let tf = Instant::now();
         let step_out = if idx == 0 || item.reset {
             engine.reset(&item.resized, args.seed).map_err(|e| omni_error("omni detect", e))?
@@ -195,17 +228,24 @@ pub(super) fn detect(args: OmniDetectArgs, out: Out) -> Result<(), CliError> {
         total_ms += step_ms;
         frames_processed += 1;
 
-        let boxes =
-            detections_to_scored_boxes(&step_out.detections, &class_names, target_size, item.orig_size);
-        let anticipated = detections_to_scored_boxes(
-            &step_out.anticipated_detections,
-            &class_names,
-            target_size,
-            item.orig_size,
-        );
+        let filtered_dets: Vec<_> =
+            step_out.detections.iter().filter(|d| d.score >= args.conf).cloned().collect();
+        let filtered_ant: Vec<_> =
+            step_out.anticipated_detections.iter().filter(|d| d.score >= args.conf).cloned().collect();
+        let boxes = detections_to_scored_boxes(&filtered_dets, &class_names, target_size, item.orig_size);
+        let anticipated =
+            detections_to_scored_boxes(&filtered_ant, &class_names, target_size, item.orig_size);
         total_detections += boxes.len();
+        let tracks_json = if args.track {
+            for tr in &step_out.tracks {
+                unique_tracks.insert((clip_index, tr.track_id));
+            }
+            Some(tracks_to_json(&step_out.tracks, &class_names, target_size, item.orig_size))
+        } else {
+            None
+        };
 
-        emit(&json!({
+        let mut frame_rec = json!({
             "event": "frame",
             "frame_index": idx,
             "image": [orig_w, orig_h],
@@ -215,16 +255,26 @@ pub(super) fn detect(args: OmniDetectArgs, out: Out) -> Result<(), CliError> {
             "reward": step_out.reward,
             "done_prob": step_out.done_prob,
             "step_ms": step_ms,
-        }))?;
+        });
+        if let Some(ref trs) = tracks_json {
+            frame_rec["clip_index"] = json!(clip_index);
+            frame_rec["tracks"] = json!(trs);
+        }
+        emit(&frame_rec)?;
         if !stream_json {
+            let track_col =
+                tracks_json.as_ref().map_or(String::new(), |t| format!("  tracks={:<3}", t.len()));
             out.human(format!(
-                "  frame {idx:>4}  dets={:<3}  next_dets={:<3}  prior={}  {step_ms:.2} ms",
+                "  frame {idx:>4}  dets={:<3}  next_dets={:<3}{track_col}  prior={}  {step_ms:.2} ms",
                 boxes.len(),
                 anticipated.len(),
                 if step_out.used_prior { "on" } else { "off" },
             ));
         }
         last_detections = boxes;
+        if let Some(trs) = tracks_json {
+            last_tracks = trs;
+        }
     }
 
     let mut anticipated_steps: Vec<OmniForecastStep> = Vec::new();
@@ -244,8 +294,9 @@ pub(super) fn detect(args: OmniDetectArgs, out: Out) -> Result<(), CliError> {
             .collect();
         let forecast = engine.anticipate(&plan_actions).map_err(|e| omni_error("omni detect", e))?;
         for step in forecast {
-            let boxes =
-                detections_to_scored_boxes(&step.detections, &class_names, target_size, last_orig_size);
+            let filtered_step: Vec<_> =
+                step.detections.iter().filter(|d| d.score >= args.conf).cloned().collect();
+            let boxes = detections_to_scored_boxes(&filtered_step, &class_names, target_size, last_orig_size);
             let wire = OmniForecastStep {
                 horizon: step.horizon as u32,
                 detections: boxes,
@@ -269,7 +320,7 @@ pub(super) fn detect(args: OmniDetectArgs, out: Out) -> Result<(), CliError> {
 
     let mean_ms = total_ms / frames_processed.max(1) as f64;
     let secs = t0.elapsed().as_secs_f64();
-    emit(&json!({
+    let mut done_rec = json!({
         "event": "done",
         "mode": "temporal",
         "source": source_kind,
@@ -287,15 +338,60 @@ pub(super) fn detect(args: OmniDetectArgs, out: Out) -> Result<(), CliError> {
         "detections": last_detections,
         "anticipated": anticipated_steps,
         "seconds": secs,
-    }))?;
+    });
+    if args.track {
+        done_rec["tracked"] = json!(true);
+        done_rec["unique_tracks"] = json!(unique_tracks.len());
+        done_rec["tracks"] = json!(last_tracks);
+    }
+    emit(&done_rec)?;
     if !stream_json {
+        let track_note =
+            if args.track { format!(", {} unique track(s)", unique_tracks.len()) } else { String::new() };
         out.human(format!(
             "omni detect (temporal, {source_kind}, fusion={})  {frames_processed} frame(s), \
-             {total_detections} total box(es), {mean_ms:.2} ms/frame in {secs:.2}s",
+             {total_detections} total box(es){track_note}, {mean_ms:.2} ms/frame in {secs:.2}s",
             if args.predictive_fusion.is_on() { "on" } else { "off" },
         ));
     }
     Ok(())
+}
+
+fn tracks_to_json(
+    tracks: &[TrackedDetection],
+    class_names: &[String],
+    from_size: [u32; 2],
+    to_size: [u32; 2],
+) -> Vec<serde_json::Value> {
+    let sx = to_size[0] as f32 / from_size[0].max(1) as f32;
+    let sy = to_size[1] as f32 / from_size[1].max(1) as f32;
+    let (max_x, max_y) = (to_size[0] as f32, to_size[1] as f32);
+    tracks
+        .iter()
+        .filter_map(|tr| {
+            let (x1, y1) = ((tr.bbox.x1 * sx).clamp(0.0, max_x), (tr.bbox.y1 * sy).clamp(0.0, max_y));
+            let (x2, y2) = ((tr.bbox.x2 * sx).clamp(0.0, max_x), (tr.bbox.y2 * sy).clamp(0.0, max_y));
+            if !(x2 > x1 && y2 > y1) {
+                return None;
+            }
+            let name = class_names
+                .get(tr.class_id as usize)
+                .cloned()
+                .unwrap_or_else(|| format!("class_{}", tr.class_id));
+            Some(json!({
+                "track_id": tr.track_id,
+                "age": tr.age,
+                "hits": tr.hits,
+                "class": tr.class_id,
+                "name": name,
+                "score": tr.score,
+                "x1": x1,
+                "y1": y1,
+                "x2": x2,
+                "y2": y2,
+            }))
+        })
+        .collect()
 }
 
 struct StreamedFrame<'a> {

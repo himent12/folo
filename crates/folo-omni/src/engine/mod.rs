@@ -16,6 +16,7 @@ pub mod reflex;
 pub mod rollout;
 pub mod sampler;
 pub mod temporal_detect;
+pub mod tracker;
 
 use std::collections::HashMap;
 use std::hash::Hash;
@@ -36,6 +37,7 @@ pub use temporal_detect::{
     AnticipatedStep, MAX_PERSISTENCE_OCCLUDED_FRAMES, MAX_PERSISTENCE_SLOTS, PersistentObjectSlot,
     TemporalDetectEngine, TemporalDetectOutput, TemporalPersistenceConfig,
 };
+pub use tracker::{OmniTrackConfig, OmniTracker};
 
 /// Forecasting mode for autonomous action-free rollouts and multi-step box anticipation.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]

@@ -472,7 +472,7 @@ pub const ARG_BOUNDS: &[(&str, &str, NumericBounds)] = cmd_table! {
         ["offline_critic_weight", "bc_weight", "relation_weight"]: NON_NEGATIVE_FLOAT,
         ["critics"]: OMNI_RL_CRITICS, ["simnorm_groups"]: NON_NEGATIVE_INT,
     },
-    "folo omni detect" => { ["max_frames", "max_det"]: POSITIVE_INT, ["anticipate"]: NON_NEGATIVE_INT, ["conf", "iou"]: UNIT_INTERVAL },
+    "folo omni detect" => { ["max_frames", "max_det"]: POSITIVE_INT, ["anticipate", "track_buffer"]: NON_NEGATIVE_INT, ["conf", "iou"]: UNIT_INTERVAL },
     "folo omni rollout" => { ["horizon", "denoise_steps"]: POSITIVE_INT, ["cfg"]: NON_NEGATIVE_FLOAT, ["conf", "iou"]: UNIT_INTERVAL },
     "folo omni plan" => {
         ["horizon", "samples", "beam_width", "iterations", "elites", "steps", "denoise_steps"]: POSITIVE_INT,
@@ -518,7 +518,7 @@ pub const ARG_REQUIRES: &[(&str, &str, &[&str])] = cmd_table! {
     "folo world eval" => { ["split"]: &["data"] },
     "folo world rollout" => { ["split", "episode"]: &["data"], ["policy"]: &["env"] },
     "folo omni train" => { ["aux_vision_every", "aux_vision_weight"]: &["aux_vision"] },
-    "folo omni detect" => { ["split", "episode"]: &["dataset"], ["reset_tags"]: &["stdin_rgb24"] },
+    "folo omni detect" => { ["split", "episode"]: &["dataset"], ["reset_tags"]: &["stdin_rgb24"], ["track_buffer"]: &["track"] },
     "folo omni rollout" => { ["split", "episode"]: &["dataset"], ["policy"]: &["env"] },
     "folo rl train" => { ["agent_model", "effort", "fast", "generate_envs", "goal", "spread"]: &["agent"] },
 };
@@ -537,7 +537,7 @@ pub const ARG_EFFECTIVE_DEFAULTS: &[(&str, &str, &str)] = cmd_table! {
     "folo world rollout" => { ["split"]: "val", ["episode"]: "0", ["policy"]: "mixed" },
     "folo omni train" => { ["aux_vision_every"]: "4", ["aux_vision_weight"]: "1.0" },
     "folo omni rl-train" => { ["hidden_dim"]: "256", ["critics"]: "2" },
-    "folo omni detect" => { ["split"]: "val", ["episode"]: "0" },
+    "folo omni detect" => { ["split"]: "val", ["episode"]: "0", ["track_buffer"]: "30" },
     "folo omni rollout" => { ["split"]: "val", ["episode"]: "0", ["policy"]: "mixed" },
     "folo rl train" => { ["generate_envs"]: "4", ["spread"]: "curriculum" },
 };
