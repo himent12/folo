@@ -11,7 +11,7 @@ use common::{
     assert_describe_has, assert_match, cmd_err, cmd_json, cmd_ok, s, save_tiny_omni, synth_cli, varr, vs,
     write_rgb,
 };
-use folo_api::OmniEvalReport;
+use folo_api::{OmniEvalReport, OmniRealWorldScorecard};
 use folo_core::rng::Rng;
 use folo_data::world::{WorldBoxSidecar, open_world};
 use folo_omni::{FoloOmniModel, OmniModelConfig, OmniScale, OmniTrainConfig, OmniTrainer};
@@ -28,7 +28,23 @@ fn describe_omni_covers_every_subcommand_and_flag() {
     assert_describe_has(
         &["omni"],
         "subcommands",
-        &["synth", "train", "rl-train", "rl-fit", "detect", "rollout", "plan", "bench", "export"],
+        &[
+            "synth",
+            "train",
+            "rl-train",
+            "rl-fit",
+            "detect",
+            "rollout",
+            "plan",
+            "bench",
+            "readiness",
+            "export",
+        ],
+    );
+    assert_describe_has(
+        &["omni", "readiness"],
+        "args",
+        &["baseline", "weights", "env", "episodes", "seed", "conf", "iou", "device", "out"],
     );
     let train = assert_describe_has(
         &["omni", "train"],
@@ -688,6 +704,63 @@ fn omni_bench_continuous_workflow_and_class_remap_validation() {
             "invalid_config",
         );
     }
+}
+
+#[test]
+fn omni_readiness_baselines_and_weights_roundtrip() {
+    let dir = TestDir::new("cli-omni-readiness");
+    let out_json = dir.join("tracker_scorecard.json");
+    let raw = cmd_ok(
+        &["omni", "readiness", "--baseline", "tracker", "--out", s(&out_json)],
+        "--episodes 1 --seed 3",
+    );
+    let card: OmniRealWorldScorecard = serde_json::from_value(raw).unwrap();
+    assert_eq!(card.entry_name, "detector-kalman-tracker");
+    assert_eq!(card.engine_version, folo_api::OMNI_READINESS_ENGINE_VERSION);
+    assert_eq!(card.capabilities.len(), 8);
+    assert_eq!(card.sustained_occlusion_map50.len(), 4);
+    assert_eq!(card.resolution_scaling.len(), 2);
+    assert_eq!(card.vs_tracker_delta_map50, 0.0);
+    assert_eq!(card.fingerprint.len(), 32);
+    assert!(card.is_finite());
+
+    let saved_bytes = std::fs::read(&out_json).unwrap();
+    let saved: OmniRealWorldScorecard = serde_json::from_slice(&saved_bytes).unwrap();
+    assert_eq!(saved.fingerprint, card.fingerprint);
+    assert_eq!(saved.entry_name, card.entry_name);
+    assert_eq!(saved.capabilities.len(), card.capabilities.len());
+
+    // Re-running with an existing `--out` path refuses to overwrite (`output_exists`, exit 1).
+    cmd_err(
+        &["omni", "readiness", "--baseline", "tracker", "--out", s(&out_json)],
+        "--episodes 1 --seed 3",
+        1,
+        "output_exists",
+    );
+    assert_eq!(std::fs::read(&out_json).unwrap(), saved_bytes);
+
+    // Invalid `--device` is rejected even in `--baseline` mode.
+    cmd_err(
+        &["omni", "readiness", "--baseline", "tracker"],
+        "--episodes 1 --device bogus",
+        2,
+        "invalid_config",
+    );
+
+    // Saved `.folo` omni weights run cleanly through `folo omni readiness --weights`.
+    let model = dir.join("tiny_omni.folo");
+    tiny_omni(&model, "arena", 2);
+    let raw_w = cmd_ok(
+        &["omni", "readiness", "--weights", s(&model)],
+        "--env arena --episodes 1 --seed 5 --denoise-steps 1 --device cpu",
+    );
+    let w_card: OmniRealWorldScorecard = serde_json::from_value(raw_w).unwrap();
+    assert_eq!(w_card.entry_name, "tiny_omni");
+    assert_eq!(w_card.capabilities.len(), 8);
+    assert!(w_card.is_finite());
+
+    // Neither `--baseline` nor `--weights` fails with usage error.
+    cmd_err(&["omni", "readiness"], "--episodes 1", 2, "usage");
 }
 
 #[test]

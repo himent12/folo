@@ -149,11 +149,24 @@ impl OracleVisionCore {
         stateless: bool,
         label: &str,
     ) -> Result<Vec<Detection>> {
+        if prev_action.is_none() {
+            let obs_digest = frame_digest_128(observed_frame);
+            if let Some(dets) = self.clean_cache.get(&obs_digest) {
+                let dets = dets.clone();
+                self.last_observed = Some((obs_digest, dets.clone()));
+                return Ok(dets);
+            }
+        }
         let env = self
             .env
             .as_mut()
             .ok_or_else(|| OmniBenchError::Entry(format!("{label}::step_observe called before reset")))?;
-        let clean_frame = if let Some(action) = prev_action { env.step(action).frame } else { env.render() };
+        let clean_frame = if let Some(action) = prev_action {
+            env.step(action).frame
+        } else {
+            let neutral = env.action_space().default_action();
+            env.step(&neutral).frame
+        };
         let dets = frame_boxes_to_detections(&env.render_boxes(), env.resolution());
         self.clean_cache.insert(frame_digest_128(&clean_frame), dets.clone());
         let visible = visible_under_occlusion(observed_frame, &clean_frame, &dets);

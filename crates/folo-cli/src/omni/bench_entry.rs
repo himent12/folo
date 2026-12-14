@@ -122,6 +122,17 @@ impl FoloOmniBenchEntry {
         }
     }
 
+    fn scale_detections_to(&self, dets: &mut [Detection], to_size: [u32; 2]) {
+        if to_size == self.target_size {
+            return;
+        }
+        let sx = to_size[0] as f32 / self.target_size[0].max(1) as f32;
+        let sy = to_size[1] as f32 / self.target_size[1].max(1) as f32;
+        for d in dets {
+            d.bbox = d.bbox.scale(sx, sy).clip(to_size[0] as f32, to_size[1] as f32);
+        }
+    }
+
     fn prime_temporal_if_needed(&mut self) -> BenchResult<()> {
         if self.temporal_primed {
             return Ok(());
@@ -157,6 +168,7 @@ impl OmniEntry for FoloOmniBenchEntry {
             self.model.omni_model().detect_image(&fitted, &self.nms, self.iou_alpha).map_err(entry_err)?;
         let ms = t0.elapsed().as_secs_f64() * 1000.0;
         self.remap_detections(&mut dets);
+        self.scale_detections_to(&mut dets, [frame.width, frame.height]);
         Ok((dets, ms))
     }
 
@@ -179,6 +191,7 @@ impl OmniEntry for FoloOmniBenchEntry {
         let fitted = self.fit(observed_frame);
         let mut out = self.temporal.detect_next(&fitted, prev_action).map_err(entry_err)?;
         self.remap_detections(&mut out.detections);
+        self.scale_detections_to(&mut out.detections, [observed_frame.width, observed_frame.height]);
         Ok(out.detections)
     }
 
@@ -190,6 +203,9 @@ impl OmniEntry for FoloOmniBenchEntry {
             .anticipated_detections(self.model.omni_model(), &self.nms, self.iou_alpha)
             .map_err(entry_err)?;
         self.remap_detections(&mut anticipated_detections);
+        if let Some(ref ctx) = self.last_ctx {
+            self.scale_detections_to(&mut anticipated_detections, ctx.env_config.resolution);
+        }
         let (reward, done) = (step.reward().map_err(entry_err)?, step.done().map_err(entry_err)?);
         let step_ms = t0.elapsed().as_secs_f64() * 1000.0;
         Ok(OmniStepOut {

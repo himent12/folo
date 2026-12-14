@@ -8,7 +8,7 @@ it by path). Field names and enum spellings are the wire format.
 
 ## Where things are
 
-Every module but `codes`, `json`, `omni`, `rl`, `weights` and `world` is private and re-exported at the crate root (`folo_api::Run`; `omni`, `rl` and `world` types are available both under their module path and at the crate root).
+Every module but `codes`, `json`, `omni`, `omni_readiness`, `rl`, `weights` and `world` is private and re-exported at the crate root (`folo_api::Run`; `omni`, `omni_readiness`, `rl` and `world` types are available both under their module path and at the crate root).
 
 | Path | What it holds | docs/API.md section |
 |---|---|---|
@@ -24,6 +24,7 @@ Every module but `codes`, `json`, `omni`, `rl`, `weights` and `world` is private
 | `src/bench/` | Benchmarks (`benchmarks.rs`), `catalog.rs`, `entries.rs`, `results.rs`, `loops.rs`, `events.rs` | Vision benchmarks |
 | `src/world/` | World models (`mod.rs`, `datasets.rs`, `runs.rs`, `events.rs`, `models.rs`, `sessions.rs`): environments, episode datasets, world training runs, `WorldEvent` SSE, evaluation/export, interactive sessions and rollouts, `FEATURE_WORLD_MODELS` / `FEATURE_WORLD_WASM` | World models |
 | `src/omni.rs` | Unified Vision-World (`FoloOmniModel`) scales, training configs, step/forecast inference reports, object-aware MPC planning objectives (`OmniPlanObjective`), and 6-axis evaluation reports (`OmniEvalReport`) | |
+| `src/omni_readiness.rs` | Strictly finite 8-capability real-world readiness scorecard types (`OMNI_READINESS_ENGINE_VERSION`, `ReadinessGrade`, `CapabilityScore`, `OmniRealWorldScorecard`) | |
 | `src/world/rl.rs` | `FEATURE_WORLD_RL`, seeded Omni experiment requests, progress, learning curves, measured simulator returns and replay | World models |
 | `src/rl.rs` | Reinforcement learning and agent-generated RL environments: base model catalog/registration, built-in/agent/custom `RlEnv`, `GenerateRlEnvsRequest`/`Response`, `RlRunConfig`, `RlRun`, `RlEvent` SSE, `RlRunMetrics`, `RlPolicy`, `FEATURE_RL` | Reinforcement learning |
 | `src/cloud.rs` | Providers, connections, offers, instances, a run's `compute` and `cloud`, upload sessions | Cloud compute, Uploads |
@@ -31,7 +32,7 @@ Every module but `codes`, `json`, `omni`, `rl`, `weights` and `world` is private
 | `src/codes.rs` | `CODES` and `Code::find`: every error code with its HTTP status, CLI exit code and meaning | Errors |
 | `src/json.rs` | JSON presentation helpers of the CLI's `--json` records and the MCP results; `cli_command`, a command with paths FOLO prints for the user to paste: it pastes into PowerShell, cmd or a POSIX shell when no path holds `"`, `$`, `` ` ``, `%`, `!`, `\`, a typographic double quote or a control character; for a path that does, it shows the path and leaves the quoting to the person; `quote_path`, the same rule for one path already written (a server's path, verbatim) | |
 | `src/weights.rs` | The published weights `folo weights pull` downloads, their cache folder, `home_dir` | |
-| `src/tests.rs`, `src/bench/tests.rs`, `src/world/tests.rs`, `src/omni.rs`, `src/rl.rs` | Unit tests of defaults, round trips, schemas and compatibility | |
+| `src/tests.rs`, `src/bench/tests.rs`, `src/world/tests.rs`, `src/omni.rs`, `src/omni_readiness.rs`, `src/rl.rs` | Unit tests of defaults, round trips, schemas and compatibility | |
 
 ## Start here
 
@@ -76,8 +77,8 @@ folo-mcp.
 
 ## Tests and benchmarks
 
-- `cargo test -p folo-api`: the unit tests in `src/tests.rs`, `src/bench/tests.rs`, `src/world/tests.rs`, `src/omni.rs`, and `src/rl.rs`.
-- `cargo test -p folo-api --features schema`: also `schema_leaves_unknown_out`, `world_schemas_generate_and_leave_unknown_out`, `omni_schemas_generate`, and `rl_schemas_generate`, which need the feature.
+- `cargo test -p folo-api`: the unit tests in `src/tests.rs`, `src/bench/tests.rs`, `src/world/tests.rs`, `src/omni.rs`, `src/omni_readiness.rs`, and `src/rl.rs`.
+- `cargo test -p folo-api --features schema`: also `schema_leaves_unknown_out`, `world_schemas_generate_and_leave_unknown_out`, `omni_schemas_generate`, `omni_readiness_schemas_generate`, and `rl_schemas_generate`, which need the feature.
 
 No GPU needed, nothing is `#[ignore]`d, and the crate has no benchmarks.
 
