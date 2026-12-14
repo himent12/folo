@@ -69,7 +69,7 @@ fn parse_vision_targets(
             images_neg1_to_1.dims()
         ))
     })?;
-    let ds = model.config().effective_downsample();
+    let ds = model.config().perception_downsample();
     Ok(targets_from_normalized(targets, b, (h * ds) as u32, (w * ds) as u32)?)
 }
 

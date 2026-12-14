@@ -13,7 +13,7 @@ use folo_world::{AdaGnResBlock, BottleneckAttnBlock, CondEmbed, SpatialMemoryCel
 pub(crate) use ode_hoist::PreparedOdeCond;
 use ode_hoist::{add_broadcast_cfg, tight_leading_batch};
 
-use super::ops::{match_dtype, run_adagn_res_block, run_attn_block, safe_groups, spatial_max_safe};
+use super::ops::{match_dtype, run_adagn_res_block, run_attn_block_windowed, safe_groups, spatial_max_safe};
 use crate::config::OmniModelConfig;
 use crate::error::{OmniError, Result, ensure_omni};
 
@@ -237,6 +237,7 @@ pub struct OmniDynamicsCore {
     latent_channels: usize,
     context_len: usize,
     memory_channels: usize,
+    attn_window: usize,
     grad_checkpoint: bool,
     in_conv: Conv2d,
     cond_embed: CondEmbed,
@@ -329,6 +330,7 @@ impl OmniDynamicsCore {
             latent_channels: c_z,
             context_len: config.context_len,
             memory_channels: config.memory_channels,
+            attn_window: config.attn_window,
             grad_checkpoint: config.grad_checkpoint,
             in_conv,
             cond_embed,
@@ -569,8 +571,9 @@ impl OmniDynamicsCore {
             None => mid1.clone(),
         };
 
-        for attn in &self.mid_attn {
-            mid = run_attn_block(attn, &self.rope2d, &mid, ckpt)?;
+        for (layer_idx, attn) in self.mid_attn.iter().enumerate() {
+            let shift = if self.attn_window > 0 && layer_idx % 2 == 1 { self.attn_window / 2 } else { 0 };
+            mid = run_attn_block_windowed(attn, &self.rope2d, &mid, self.attn_window, shift, ckpt)?;
         }
         let d3 = run_adagn_res_block(&self.mid_res2, &mid, &cond_eff, ckpt)?;
         Ok(EncoderMidOutput { d3, cond_eff, mid1, memory_out, skips })

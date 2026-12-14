@@ -343,8 +343,14 @@ impl<M: OmniModel> BatchedOmniRolloutEngine<M> {
         let cfg = self.model.config();
         let b = self.state.batch_size;
         let expected_c = self.model.codec().latent_channels() * cfg.context_len;
-        let (h, w) =
-            validate_context_shape(&context, b, expected_c, "BatchedOmniRolloutEngine::reset_tensor")?;
+        let min_div = if self.model.omni_model().config().pixel_perception { 8 } else { 32 };
+        let (h, w) = validate_context_shape(
+            &context,
+            b,
+            expected_c,
+            min_div,
+            "BatchedOmniRolloutEngine::reset_tensor",
+        )?;
         checked_shape_bytes(&[b, expected_c, h, w], self.dtype, "BatchedOmniRolloutEngine::reset_tensor")?;
         let _ng = no_grad();
         let ctx = cast_dtype_device(ensure_tight_dense(&context)?, self.dtype, self.device)?;
@@ -377,10 +383,12 @@ impl<M: OmniModel> BatchedOmniRolloutEngine<M> {
         let cfg = self.model.config();
         let b = self.state.batch_size;
         let expected_c = self.model.codec().latent_channels() * cfg.context_len;
+        let min_div = if self.model.omni_model().config().pixel_perception { 8 } else { 32 };
         let (h, w) = validate_context_shape(
             &context,
             1,
             expected_c,
+            min_div,
             "BatchedOmniRolloutEngine::reset_tensor_broadcast",
         )?;
         checked_shape_bytes(

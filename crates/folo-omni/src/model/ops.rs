@@ -197,21 +197,34 @@ pub(crate) fn run_adagn_res_block(
     }
 }
 
-/// Run a [`folo_world::BottleneckAttnBlock`], optionally wrapping in [`checkpoint_module`] during training.
-pub(crate) fn run_attn_block(
+/// Run a [`folo_world::BottleneckAttnBlock`] with optional windowed 2-D RoPE attention
+/// (`window == 0` uses global attention) and optional [`checkpoint_module`] during training.
+pub(crate) fn run_attn_block_windowed(
     block: &Arc<BottleneckAttnBlock>,
     rope: &Arc<RoPE2d>,
     x: &Tensor,
+    window: usize,
+    shift: usize,
     ckpt: bool,
 ) -> Result<Tensor> {
+    let eval = move |b: &BottleneckAttnBlock, r: &RoPE2d, inp: &Tensor| -> Result<Tensor> {
+        if window == 0 {
+            Ok(b.forward(inp, r)?)
+        } else {
+            let h = b.norm.forward(inp)?;
+            let out = b.attn.forward_2d_windowed(&h, r, window, shift)?;
+            let x_cast = match_dtype(inp, out.dtype())?;
+            Ok(x_cast.add(&out)?)
+        }
+    };
     if ckpt && is_grad_enabled() {
         let pair = AttnCheckpointPair { block: Arc::clone(block), rope: Arc::clone(rope) };
         let b = Arc::clone(block);
         let r = Arc::clone(rope);
         Ok(checkpoint_module(&pair, &[x], move |xs| {
-            b.forward(&xs[0], r.as_ref()).map_err(|e| omni_to_nn_err(OmniError::World(e)))
+            eval(b.as_ref(), r.as_ref(), &xs[0]).map_err(omni_to_nn_err)
         })?)
     } else {
-        Ok(block.forward(x, rope.as_ref())?)
+        eval(block.as_ref(), rope.as_ref(), x)
     }
 }

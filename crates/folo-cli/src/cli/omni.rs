@@ -232,7 +232,7 @@ define_args! {
         /// Peak learning rate in (0, 10).
         #[arg(long, default_value_t = 3e-4)]
         pub lr: f64,
-        /// Frame resolution as square `N` or `WxH` (`32..=1024`, multiple of 32 per side) [default: dataset resolution, or `64` in `vision-only`].
+        /// Frame resolution as square `N` or `WxH` (`32..=2048`, multiple of 32 per side) [default: dataset resolution, or `64` in `vision-only`].
         #[arg(long, value_name = "WxH")]
         pub size: Option<String>,
         /// Number of past context frames concatenated along channels [1..=64].

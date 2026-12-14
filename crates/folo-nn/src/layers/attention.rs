@@ -447,6 +447,117 @@ impl MultiHeadAttention {
         let out = self.forward_with(&tokens, None, rope2d.map(|r| (r, h, w)), None, None)?;
         Ok(out.transpose(1, 2)?.contiguous()?.reshape([b, c, h, w])?)
     }
+
+    /// Run windowed 2-D spatial self-attention (`O(H * W * window² * C)`) over an `NCHW` feature
+    /// map `[B, C, H, W] -> [B, C, H, W]` with local `[0..window, 0..window]` 2-D RoPE and an
+    /// optional Swin-style cyclic `shift` (`0 <= shift < window`).
+    ///
+    /// - When `h <= window && w <= window`, the entire feature map fits in a single window so this
+    ///   delegates directly to [`Self::forward_2d`], preserving exact parity with global attention.
+    /// - Otherwise pads `(h, w)` on the bottom/right to multiples of `window`, applies cyclic
+    ///   shift along axes with `> 1` window, partitions into `[B * nH * nW, window * window, C]`,
+    ///   runs [`Self::forward_with`] with local `(window, window)` 2-D RoPE (so `rope2d` only needs
+    ///   `max_h, max_w >= window`), unpartitions, reverses the shift, and unpads via `narrow`.
+    /// - Always returns a contiguous NCHW tensor.
+    pub fn forward_2d_windowed(
+        &self,
+        x: &Tensor,
+        rope2d: &RoPE2d,
+        window: usize,
+        shift: usize,
+    ) -> Result<Tensor> {
+        let (b, c, h, w) = x.dims4().map_err(|_| {
+            Error::Invalid(format!(
+                "MultiHeadAttention::forward_2d_windowed: expected NCHW, got {:?}",
+                x.dims()
+            ))
+        })?;
+        if c != self.config.dim {
+            return Err(Error::Invalid(format!(
+                "MultiHeadAttention::forward_2d_windowed: input channels {c} != layer dim {}",
+                self.config.dim
+            )));
+        }
+        if h == 0 || w == 0 {
+            return Err(Error::Invalid(format!(
+                "MultiHeadAttention::forward_2d_windowed: spatial dims {h}x{w} must be >= 1"
+            )));
+        }
+        if window == 0 {
+            return Err(Error::Invalid(
+                "MultiHeadAttention::forward_2d_windowed: window must be >= 1".into(),
+            ));
+        }
+        if shift >= window {
+            return Err(Error::Invalid(format!(
+                "MultiHeadAttention::forward_2d_windowed: shift ({shift}) must be < window ({window})"
+            )));
+        }
+        if h <= window && w <= window {
+            return self.forward_2d(x, Some(rope2d));
+        }
+
+        let pad_h = (window - (h % window)) % window;
+        let pad_w = (window - (w % window)) % window;
+        let hp = h + pad_h;
+        let wp = w + pad_w;
+        let nh = hp / window;
+        let nw = wp / window;
+
+        let mut cur = if pad_h > 0 || pad_w > 0 { x.pad(&[(0, pad_h), (0, pad_w)], 0.0)? } else { x.clone() };
+        let shift_h = if nh > 1 { shift } else { 0 };
+        let shift_w = if nw > 1 { shift } else { 0 };
+        cur = cyclic_roll_neg(&cur, 2, shift_h, hp)?;
+        cur = cyclic_roll_neg(&cur, 3, shift_w, wp)?;
+
+        // Partition [B, C, nh * W, nw * W] -> [B * nh * nw, W * W, C].
+        let n_win = b.checked_mul(nh).and_then(|v| v.checked_mul(nw)).ok_or_else(|| {
+            Error::Invalid("MultiHeadAttention::forward_2d_windowed: window count overflow".into())
+        })?;
+        let win_tokens = window.checked_mul(window).ok_or_else(|| {
+            Error::Invalid("MultiHeadAttention::forward_2d_windowed: window² overflow".into())
+        })?;
+        let tokens = cur
+            .reshape([b, c, nh, window, nw, window])?
+            .permute([0, 2, 4, 3, 5, 1])?
+            .reshape([n_win, win_tokens, c])?;
+
+        let attn_out = self.forward_with(&tokens, None, Some((rope2d, window, window)), None, None)?;
+
+        // Unpartition [B * nh * nw, W * W, C] -> [B, C, hp, wp].
+        let mut out = attn_out
+            .reshape([b, nh, nw, window, window, c])?
+            .permute([0, 5, 1, 3, 2, 4])?
+            .reshape([b, c, hp, wp])?;
+
+        out = cyclic_roll_pos(&out, 2, shift_h, hp)?;
+        out = cyclic_roll_pos(&out, 3, shift_w, wp)?;
+        if pad_h > 0 {
+            out = out.narrow(2, 0, h)?;
+        }
+        if pad_w > 0 {
+            out = out.narrow(3, 0, w)?;
+        }
+        Ok(out.contiguous()?)
+    }
+}
+
+fn cyclic_roll_neg(x: &Tensor, dim: usize, shift: usize, len: usize) -> Result<Tensor> {
+    if shift == 0 {
+        return Ok(x.clone());
+    }
+    let tail = x.narrow(dim, shift, len - shift)?;
+    let head = x.narrow(dim, 0, shift)?;
+    Ok(Tensor::cat(&[tail, head], dim)?)
+}
+
+fn cyclic_roll_pos(x: &Tensor, dim: usize, shift: usize, len: usize) -> Result<Tensor> {
+    if shift == 0 {
+        return Ok(x.clone());
+    }
+    let tail = x.narrow(dim, len - shift, shift)?;
+    let head = x.narrow(dim, 0, len - shift)?;
+    Ok(Tensor::cat(&[tail, head], dim)?)
 }
 
 fn validate_attn_mask(mask: &Tensor, target: [usize; 4]) -> Result<()> {
@@ -508,5 +619,93 @@ impl Module for MultiHeadAttention {
 impl Forward for MultiHeadAttention {
     fn forward(&self, x: &Tensor) -> Result<Tensor> {
         self.forward_with(x, None, None, None, None)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use folo_core::Tensor;
+    use folo_core::rng::Rng;
+    use folo_core::testing::{GradCheck, grad_check_with};
+
+    use super::{MultiHeadAttention, MultiHeadAttentionConfig};
+    use crate::Error;
+    use crate::layers::rope::RoPE2d;
+
+    fn core_err(e: Error) -> folo_core::Error {
+        match e {
+            Error::Core(c) => c,
+            other => folo_core::Error::InvalidArgument { op: "test", msg: other.to_string() },
+        }
+    }
+
+    #[test]
+    fn windowed_2d_attention_matches_global_when_window_covers_grid() {
+        let mut rng = Rng::seed(701);
+        let mha = MultiHeadAttention::new(MultiHeadAttentionConfig::new(8, 2), &mut rng);
+        let rope = RoPE2d::new(4, 8, 8).unwrap();
+        let x = Tensor::randn([2, 8, 4, 6], 0.0, 0.5, &mut rng);
+
+        let global = mha.forward_2d(&x, Some(&rope)).unwrap();
+        for (window, shift) in [(6, 0), (8, 0), (8, 4)] {
+            let win = mha.forward_2d_windowed(&x, &rope, window, shift).unwrap();
+            assert!(win.is_contiguous());
+            assert_eq!(win.dims(), global.dims());
+            let gv = global.to_vec::<f32>().unwrap();
+            let wv = win.to_vec::<f32>().unwrap();
+            assert_eq!(
+                gv.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                wv.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                "window={window}, shift={shift} should match global attention bit-identically"
+            );
+        }
+    }
+
+    #[test]
+    fn windowed_2d_attention_decouples_rope_table_and_validates_args() {
+        let mut rng = Rng::seed(702);
+        let mha = MultiHeadAttention::new(MultiHeadAttentionConfig::new(8, 2), &mut rng);
+        // RoPE2d only sized for window=4, while input grid is 9x11 (> 4)!
+        let rope_w4 = RoPE2d::new(4, 4, 4).unwrap();
+        let x = Tensor::randn([1, 8, 9, 11], 0.0, 0.5, &mut rng);
+
+        let y0 = mha.forward_2d_windowed(&x, &rope_w4, 4, 0).unwrap();
+        let y2 = mha.forward_2d_windowed(&x, &rope_w4, 4, 2).unwrap();
+        assert_eq!(y0.dims(), &[1, 8, 9, 11]);
+        assert_eq!(y2.dims(), &[1, 8, 9, 11]);
+        assert!(y0.is_contiguous() && y2.is_contiguous());
+        assert!(y0.to_vec::<f32>().unwrap().iter().all(|v| v.is_finite()));
+        assert!(y2.to_vec::<f32>().unwrap().iter().all(|v| v.is_finite()));
+        // Shifted window must actually cross-mix windows and differ from unshifted output.
+        let diff: f32 = y0
+            .to_vec::<f32>()
+            .unwrap()
+            .iter()
+            .zip(y2.to_vec::<f32>().unwrap())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0, f32::max);
+        assert!(diff > 1e-4, "shifted windowed attention should differ from unshifted (diff={diff})");
+
+        assert!(mha.forward_2d_windowed(&x, &rope_w4, 0, 0).is_err());
+        assert!(mha.forward_2d_windowed(&x, &rope_w4, 4, 4).is_err());
+        assert!(mha.forward_2d_windowed(&Tensor::zeros([1, 4, 4, 4]), &rope_w4, 4, 0).is_err());
+    }
+
+    #[test]
+    fn windowed_2d_attention_odd_grid_finite_diff_grad_check() {
+        let mut rng = Rng::seed(703);
+        let mha = MultiHeadAttention::new(MultiHeadAttentionConfig::new(8, 2), &mut rng);
+        let rope = RoPE2d::new(4, 4, 4).unwrap();
+        let x = Tensor::randn([1, 8, 5, 7], 0.0, 0.4, &mut rng);
+        let opts = GradCheck { eps: 1e-3, atol: 2e-3, rtol: 2e-2, max_checks: 20, seed: 703 };
+
+        for shift in [0usize, 2] {
+            grad_check_with(
+                |vs| mha.forward_2d_windowed(&vs[0], &rope, 4, shift).map_err(core_err),
+                std::slice::from_ref(&x),
+                &opts,
+            )
+            .unwrap_or_else(|e| panic!("grad_check failed for shift={shift}: {e}"));
+        }
     }
 }

@@ -9,12 +9,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use folo_core::rng::Rng;
 use folo_core::{DType, Device, Tensor, no_grad, with_autocast};
-use folo_data::Image;
 use folo_data::world::Action;
+use folo_data::{Image, Letterbox};
 use folo_gpu::ForwardPlans;
 use folo_vision::model::HeadMode;
 use folo_vision::nms::{Detection, NmsConfig};
-use folo_world::{OdeSolver, SampleConfig};
+use folo_world::{OdeSolver, SampleConfig, image_to_neg_one_tensor};
 
 use crate::error::{Result, builder_setters, check_prob_f32, ensure_omni};
 use crate::model::{
@@ -23,8 +23,10 @@ use crate::model::{
 
 use super::helpers::{
     PreparedPriorTag, PrevN3Tag, check_wasm_gpu_readback, encode_single_frame, ensure_tight_dense,
-    future_pyramid_pixel_hw, make_prepared_prior_tag,
+    extract_perception_context_for_model, frame_for_perception, future_pyramid_pixel_hw,
+    make_prepared_prior_tag,
 };
+use super::preprocess::{OmniResizePolicy, prepare_frame_for_policy, unmap_detections};
 use super::rollout::{OmniRolloutEngine, OmniRolloutState};
 use super::sampler::sample_next_frame_omni_prepared_opts;
 use super::{OmniModel, cast_dtype, download_reward_and_done_scalar, validate_memory_out};
@@ -181,6 +183,8 @@ pub struct TemporalDetectEngine<M: OmniModel> {
     pub(super) use_predictive_fusion: bool,
     pub(super) emit_anticipated: bool,
     pub(super) emit_reward_done: bool,
+    pub(super) resize_policy: OmniResizePolicy,
+    pub(super) last_letterbox: Option<Letterbox>,
     pub(super) detect_plans: ForwardPlans,
     pub(super) plans_enabled: AtomicBool,
     pub(super) slot_masks: HashMap<(gpu_plan::TemporalPlanKey, usize, usize), u16>,
@@ -221,6 +225,8 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
             use_predictive_fusion: true,
             emit_anticipated: true,
             emit_reward_done: true,
+            resize_policy: OmniResizePolicy::Strict,
+            last_letterbox: None,
             detect_plans: ForwardPlans::new(),
             plans_enabled: AtomicBool::new(true),
             slot_masks: HashMap::new(),
@@ -322,6 +328,16 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
         self.emit_reward_done = on;
     }
 
+    /// Active incoming-frame resize policy (default [`OmniResizePolicy::Strict`]).
+    pub fn resize_policy(&self) -> OmniResizePolicy {
+        self.resize_policy
+    }
+
+    /// Update the incoming-frame resize policy for arbitrary-resolution video streams.
+    pub fn set_resize_policy(&mut self, policy: OmniResizePolicy) {
+        self.resize_policy = policy;
+    }
+
     builder_setters! {
         /// Builder-style toggle for `use_predictive_fusion`.
         with_predictive_fusion(use_predictive_fusion: bool);
@@ -329,6 +345,8 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
         with_emit_anticipated(emit_anticipated: bool);
         /// Builder-style toggle for `emit_reward_done`.
         with_emit_reward_done(emit_reward_done: bool);
+        /// Builder-style setter for `resize_policy`.
+        with_resize_policy(resize_policy: OmniResizePolicy);
     }
 
     /// Enable or disable GPU [`ForwardPlans`] caching for `detect_next` and `anticipate`.
@@ -432,9 +450,17 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
         let dtype = self.rollout.dtype();
         check_wasm_gpu_readback(device, "TemporalDetectEngine::reset")?;
 
+        let target_wh = self.rollout.omni_model().config().image_size;
+        let (prepared_frame, lb) = prepare_frame_for_policy(
+            initial_frame,
+            target_wh,
+            self.resize_policy,
+            "TemporalDetectEngine::reset",
+        )?;
+
         let frame_latent = encode_single_frame(
             self.rollout.model(),
-            initial_frame,
+            &prepared_frame,
             device,
             dtype,
             "TemporalDetectEngine::reset",
@@ -446,7 +472,12 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
             let [img_w, img_h] = omni.config().image_size;
             let pixel_hw = [img_h, img_w];
 
-            let (neck_raw, scene_vec) = encode_neck_and_scene(omni, &frame_latent)?;
+            let frame_percept = if omni.config().pixel_perception {
+                image_to_neg_one_tensor(&prepared_frame, device, dtype)?
+            } else {
+                frame_latent.clone()
+            };
+            let (neck_raw, scene_vec) = encode_neck_and_scene(omni, &frame_percept)?;
             let (head, cls_maps_det) =
                 omni.detect_head.forward_with_cls_maps_mode(&neck_raw, pixel_hw, true)?;
             let detections = head.detections(&self.nms, self.iou_alpha)?.pop().unwrap_or_default();
@@ -476,8 +507,11 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
                 .transpose()?;
             let candidate_state =
                 self.rollout.build_reset_state_with_prev_n3(init_ctx, Some(seed), init_prev_n3)?;
-            let out =
+            let mut out =
                 self.finish_eager_step(&neck_raw, prepared_prior, candidate_state, detections, false, 0)?;
+            self.last_letterbox = lb;
+            unmap_detections(&mut out.detections, lb.as_ref());
+            unmap_detections(&mut out.anticipated_detections, lb.as_ref());
             self.initialized = true;
             Ok(out)
         })
@@ -497,19 +531,19 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
         let device = self.rollout.device();
         check_wasm_gpu_readback(device, "TemporalDetectEngine::detect_next")?;
 
-        let [ew, eh] = self.rollout.model().config().image_size;
-        ensure_omni!(
-            frame.width == ew && frame.height == eh,
-            "TemporalDetectEngine::detect_next: frame resolution {}x{} does not match model image_size {ew}x{eh}",
-            frame.width,
-            frame.height
-        );
+        let target_wh = self.rollout.omni_model().config().image_size;
+        let (prepared_frame, lb) = prepare_frame_for_policy(
+            frame,
+            target_wh,
+            self.resize_policy,
+            "TemporalDetectEngine::detect_next",
+        )?;
         let context_len = self.rollout.model().config().context_len;
         let use_history = self.rollout.model().supports_action_history() && context_len > 1;
         let prev_action_tensor =
             prev_action.map(|act| self.rollout.prepare_action_tensor(act, use_history)).transpose()?;
 
-        if !device.is_cpu()
+        let mut out = if !device.is_cpu()
             && self.plans_enabled.load(Ordering::Relaxed)
             && crate::model::fast_infer::can_use_gpu_candidate_decode(
                 device,
@@ -517,12 +551,16 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
                 self.iou_alpha,
                 &self.rollout.omni_model().detect_head,
             )
-            && let Some(out) = self.detect_next_gpu_planned(frame, prev_action_tensor.as_ref())?
+            && let Some(out) = self.detect_next_gpu_planned(&prepared_frame, prev_action_tensor.as_ref())?
         {
-            return Ok(out);
-        }
-
-        self.detect_next_eager(frame, prev_action_tensor.as_ref())
+            out
+        } else {
+            self.detect_next_eager(&prepared_frame, prev_action_tensor.as_ref())?
+        };
+        self.last_letterbox = lb;
+        unmap_detections(&mut out.detections, lb.as_ref());
+        unmap_detections(&mut out.anticipated_detections, lb.as_ref());
+        Ok(out)
     }
 
     fn detect_next_eager(
@@ -548,7 +586,12 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
             let [img_w, img_h] = omni.config().image_size;
             let pixel_hw = [img_h, img_w];
 
-            let (neck_raw, scene_vec) = encode_neck_and_scene(omni, &frame_latent)?;
+            let frame_percept = if omni.config().pixel_perception {
+                image_to_neg_one_tensor(frame, device, dtype)?
+            } else {
+                frame_latent.clone()
+            };
+            let (neck_raw, scene_vec) = encode_neck_and_scene(omni, &frame_percept)?;
             let prev_state = self.rollout.state();
             let next_action_history = if use_history {
                 let step_tok = match prev_action_tensor {
@@ -673,13 +716,15 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
         check_wasm_gpu_readback(self.rollout.device(), "TemporalDetectEngine::anticipate")?;
 
         let saved = self.rollout.fork_state();
+        let lb = self.last_letterbox;
         let res = actions
             .iter()
             .enumerate()
             .map(|(idx, act)| {
                 let step = self.rollout.step(act)?;
-                let detections =
+                let mut detections =
                     step.anticipated_detections(self.rollout.omni_model(), &self.nms, self.iou_alpha)?;
+                unmap_detections(&mut detections, lb.as_ref());
                 let (reward, done_prob) = step.reward_and_done_prob()?;
                 Ok(AnticipatedStep { horizon: idx + 1, detections, reward, done_prob })
             })
@@ -702,7 +747,8 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
         }
         let c_z = self.rollout.model().codec().latent_channels();
         let c_last = prev_context.narrow(1, c_z * (context_len - 1), c_z)?;
-        let n3 = cast_dtype(omni.encode_frame_n3(&c_last)?, self.rollout.dtype())?;
+        let frame_in = frame_for_perception(self.rollout.model(), &c_last)?;
+        let n3 = cast_dtype(omni.encode_frame_n3(&frame_in)?, self.rollout.dtype())?;
         Ok(Some(ensure_tight_dense(&n3)?))
     }
 
@@ -725,7 +771,8 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
             && prev_state.prev_n3_tag == Some(self.rollout.make_prev_n3_tag(prev_context)))
         .then_some(prev_state.prev_n3.as_ref())
         .flatten();
-        let pctx = omni.extract_perception_context_with_prev_n3(prev_context, valid_state_prev_n3)?;
+        let pctx =
+            extract_perception_context_for_model(self.rollout.model(), prev_context, valid_state_prev_n3)?;
         let Some(fresh) = omni.prepare_object_prior(&pctx, false)? else {
             return Ok(None);
         };

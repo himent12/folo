@@ -611,7 +611,11 @@ fn validate_latent_train_common(
         cfg.mode
     );
     cfg.validate(mcfg)?;
-    validate_latent_omni_vae_compat(mcfg, vae, "OmniTrainer::new_latent")?;
+    validate_latent_omni_vae_compat(mcfg, vae, caller)?;
+    ensure_omni!(
+        !(mcfg.pixel_perception && (cfg.mode == OmniTrainMode::Joint || mcfg.object_prior)),
+        "{caller}: pixel_perception=true requires full-res RGB frames for perception/object_prior; pre-encoded latent-only training only supports WorldSelfSupervised with object_prior=false"
+    );
     ensure_omni!(
         !cfg.augment.hsv.iter().any(|&g| g > 0.0),
         "latent pre-encoded training does not support pixel-space HSV augmentation (set augment.hsv = [0.0, 0.0, 0.0])"

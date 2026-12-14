@@ -5,9 +5,10 @@ use std::sync::Arc;
 use folo_core::rng::Rng;
 use folo_core::{NormAct, Tensor};
 use folo_nn::{Forward, MaxPool2d, Module, RoPE2d};
+use folo_vision::model::v2::space_to_depth_2x2;
 use folo_world::BottleneckAttnBlock;
 
-use super::ops::{ConvGnSilu, GnResBlock, run_attn_block, run_gn_res_block, spatial_max_safe};
+use super::ops::{ConvGnSilu, GnResBlock, run_attn_block_windowed, run_gn_res_block, spatial_max_safe};
 use crate::config::OmniModelConfig;
 use crate::error::{OmniError, Result, ensure_omni};
 
@@ -102,12 +103,15 @@ impl Module for OmniSppf {
 pub struct OmniPerceptionEncoder {
     in_channels: usize,
     grad_checkpoint: bool,
-    /// Full-resolution stem conv (`C_in -> c0`, 3×3 s=1).
-    pub stem_conv: ConvGnSilu,
-    /// Full-resolution stem residual block (`c0 -> c0`).
-    pub stem_res: Arc<GnResBlock>,
-    /// Stride-2 downsample to `s1` (`c0 -> c1`).
-    pub down1: ConvGnSilu,
+    attn_window: usize,
+    /// Full-resolution stem conv (`C_in -> c0`, 3×3 s=1) when `spd_stem == false`.
+    pub stem_conv: Option<ConvGnSilu>,
+    /// Full-resolution stem residual block (`c0 -> c0`) when `spd_stem == false`.
+    pub stem_res: Option<Arc<GnResBlock>>,
+    /// Stride-2 downsample to `s1` (`c0 -> c1`) when `spd_stem == false`.
+    pub down1: Option<ConvGnSilu>,
+    /// Lossless 2×2 space-to-depth stem projection (`4 * C_in -> c1`, 1×1) when `spd_stem == true`.
+    pub stem_spd: Option<ConvGnSilu>,
     /// Stage-1 residual block (`c1 -> c1`).
     pub stage1: Arc<GnResBlock>,
     /// Stride-2 downsample to `s2` (`c1 -> c2`).
@@ -142,10 +146,16 @@ impl OmniPerceptionEncoder {
         let groups = spec.groups;
         let n_blk = spec.blocks_per_level;
 
-        let stem_conv = ConvGnSilu::new(config.latent_channels, c0, 3, 1, 1, groups, rng)?;
-        let stem_res = Arc::new(GnResBlock::new(c0, c0, groups, rng)?);
-
-        let down1 = ConvGnSilu::new(c0, c1, 3, 2, 1, groups, rng)?;
+        let in_channels = config.perception_in_channels();
+        let (stem_conv, stem_res, down1, stem_spd) = if config.spd_stem {
+            let spd = ConvGnSilu::new(4 * in_channels, c1, 1, 1, 0, groups, rng)?;
+            (None, None, None, Some(spd))
+        } else {
+            let sc = ConvGnSilu::new(in_channels, c0, 3, 1, 1, groups, rng)?;
+            let sr = Arc::new(GnResBlock::new(c0, c0, groups, rng)?);
+            let d1 = ConvGnSilu::new(c0, c1, 3, 2, 1, groups, rng)?;
+            (Some(sc), Some(sr), Some(d1), None)
+        };
         let stage1 = Arc::new(GnResBlock::new(c1, c1, groups, rng)?);
 
         let down2 = ConvGnSilu::new(c1, c2, 3, 2, 1, groups, rng)?;
@@ -167,11 +177,13 @@ impl OmniPerceptionEncoder {
         let p5_attn = Arc::new(BottleneckAttnBlock::new(c5, spec.attn_heads, groups, rng)?);
 
         Ok(Self {
-            in_channels: config.latent_channels,
+            in_channels,
             grad_checkpoint: config.grad_checkpoint,
+            attn_window: config.attn_window,
             stem_conv,
             stem_res,
             down1,
+            stem_spd,
             stage1,
             down2,
             stage2,
@@ -229,7 +241,7 @@ impl OmniPerceptionEncoder {
             p5 = run_gn_res_block(blk, &p5, ckpt)?;
         }
         p5 = self.sppf.forward(&p5)?;
-        p5 = run_attn_block(&self.p5_attn, &self.p5_rope, &p5, ckpt)?;
+        p5 = run_attn_block_windowed(&self.p5_attn, &self.p5_rope, &p5, self.attn_window, 0, ckpt)?;
 
         let scene_vec = if need_scene_vec {
             let p5_mean = p5.mean([2, 3], false)?;
@@ -248,8 +260,20 @@ impl OmniPerceptionEncoder {
         self.validate_input(x)?;
         let ckpt = self.grad_checkpoint;
 
-        let s0 = run_gn_res_block(&self.stem_res, &self.stem_conv.forward(x)?, ckpt)?;
-        let s1 = run_gn_res_block(&self.stage1, &self.down1.forward(&s0)?, ckpt)?;
+        let (s0, s1) = if let Some(ref spd) = self.stem_spd {
+            let d1 = spd.forward(&space_to_depth_2x2(x)?)?;
+            let s1 = run_gn_res_block(&self.stage1, &d1, ckpt)?;
+            (x.clone(), s1)
+        } else {
+            let s0 = run_gn_res_block(
+                self.stem_res.as_ref().expect("stem_res"),
+                &self.stem_conv.as_ref().expect("stem_conv").forward(x)?,
+                ckpt,
+            )?;
+            let s1 =
+                run_gn_res_block(&self.stage1, &self.down1.as_ref().expect("down1").forward(&s0)?, ckpt)?;
+            (s0, s1)
+        };
         let s2 = run_gn_res_block(&self.stage2, &self.down2.forward(&s1)?, ckpt)?;
         let tail = self.forward_from_s2(s2, true)?;
 
@@ -276,9 +300,16 @@ impl OmniPerceptionEncoder {
         self.validate_input(x)?;
         let ckpt = self.grad_checkpoint;
 
-        let s1 = {
-            let s0 = run_gn_res_block(&self.stem_res, &self.stem_conv.forward(x)?, ckpt)?;
-            let d1 = self.down1.forward(&s0)?;
+        let s1 = if let Some(ref spd) = self.stem_spd {
+            let d1 = spd.forward(&space_to_depth_2x2(x)?)?;
+            run_gn_res_block(&self.stage1, &d1, ckpt)?
+        } else {
+            let s0 = run_gn_res_block(
+                self.stem_res.as_ref().expect("stem_res"),
+                &self.stem_conv.as_ref().expect("stem_conv").forward(x)?,
+                ckpt,
+            )?;
+            let d1 = self.down1.as_ref().expect("down1").forward(&s0)?;
             drop(s0);
             run_gn_res_block(&self.stage1, &d1, ckpt)?
         };
@@ -293,9 +324,18 @@ impl OmniPerceptionEncoder {
 
 impl Module for OmniPerceptionEncoder {
     fn visit_children(&self, f: &mut dyn FnMut(&str, &dyn Module)) {
-        f("stem_conv", &self.stem_conv);
-        f("stem_res", self.stem_res.as_ref());
-        f("down1", &self.down1);
+        if let Some(ref sc) = self.stem_conv {
+            f("stem_conv", sc);
+        }
+        if let Some(ref sr) = self.stem_res {
+            f("stem_res", sr.as_ref());
+        }
+        if let Some(ref d1) = self.down1 {
+            f("down1", d1);
+        }
+        if let Some(ref spd) = self.stem_spd {
+            f("stem_spd", spd);
+        }
         f("stage1", self.stage1.as_ref());
         f("down2", &self.down2);
         f("stage2", self.stage2.as_ref());

@@ -49,6 +49,9 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
         frame: &Image,
         prev_action_tensor: Option<&Tensor>,
     ) -> Result<Option<TemporalDetectOutput>> {
+        if self.rollout.omni_model().config().pixel_perception {
+            return Ok(None);
+        }
         let device = self.rollout.device();
         let dtype = self.rollout.dtype();
         let Some(gpu_ctx) = folo_gpu::context_for(device) else {

@@ -32,6 +32,7 @@ use crate::rl::features::{extract_rl_features_from_parts, geospatial_static_exte
 use crate::rl::{OmniActorCritic, OmniActorCriticConfig, OmniCriticAgg, OmniPolicyDist, OmniRlFeatureMode};
 
 use super::helpers::{canonical_f32_bits, check_wasm_gpu_readback, encode_single_frame, ensure_tight_dense};
+use super::preprocess::{OmniResizePolicy, prepare_frame_for_policy, unmap_detections};
 use super::{OmniModel, map_future_pyramid, push_opt_input};
 
 type ReflexPlanKey = [u64; 16];
@@ -67,6 +68,7 @@ pub struct OmniReflexRunner {
     iou_alpha: f32,
     use_predictive_fusion: bool,
     actor_only: bool,
+    resize_policy: OmniResizePolicy,
     plans: ForwardPlans,
     plans_enabled: AtomicBool,
     prev_n3: Option<Tensor>,
@@ -85,6 +87,7 @@ impl OmniReflexRunner {
             iou_alpha,
             use_predictive_fusion: true,
             actor_only: false,
+            resize_policy: OmniResizePolicy::Strict,
             plans: ForwardPlans::new(),
             plans_enabled: AtomicBool::new(true),
             prev_n3: None,
@@ -121,6 +124,22 @@ impl OmniReflexRunner {
     /// Toggle World -> Vision [`crate::PredictiveFusionGate`] blending of cached priors.
     pub fn set_use_predictive_fusion(&mut self, on: bool) {
         self.use_predictive_fusion = on;
+    }
+
+    /// Active incoming-frame resize policy (default [`OmniResizePolicy::Strict`]).
+    pub fn resize_policy(&self) -> OmniResizePolicy {
+        self.resize_policy
+    }
+
+    /// Update the incoming-frame resize policy for arbitrary-resolution video streams.
+    pub fn set_resize_policy(&mut self, policy: OmniResizePolicy) {
+        self.resize_policy = policy;
+    }
+
+    /// Builder-style setter for the incoming-frame resize policy.
+    pub fn with_resize_policy(mut self, policy: OmniResizePolicy) -> Self {
+        self.resize_policy = policy;
+        self
     }
 
     /// Active NMS configuration.
@@ -164,18 +183,20 @@ impl OmniReflexRunner {
         }
         let device = omni.device();
         let dtype = omni.weight_dtype();
-        let [ew, eh] = omni.config().image_size;
-        ensure_omni!(
-            frame.width as usize == ew && frame.height as usize == eh,
-            "OmniReflexRunner::seed_prev_n3_from_frame: frame {}x{} != {ew}x{eh}",
-            frame.width,
-            frame.height
-        );
-        let frame_latent =
-            encode_single_frame(model, frame, device, dtype, "OmniReflexRunner::seed_prev_n3")?;
+        let (prepared_frame, _) = prepare_frame_for_policy(
+            frame,
+            omni.config().image_size,
+            self.resize_policy,
+            "OmniReflexRunner::seed_prev_n3_from_frame",
+        )?;
+        let frame_in = if omni.config().pixel_perception {
+            folo_world::image_to_neg_one_tensor(&prepared_frame, device, dtype)?
+        } else {
+            encode_single_frame(model, &prepared_frame, device, dtype, "OmniReflexRunner::seed_prev_n3")?
+        };
         let _ng = no_grad();
         let n3 = with_autocast(false, || -> Result<Tensor> {
-            let pyr = omni.encoder.forward_neck_inputs_opt(&frame_latent, false)?;
+            let pyr = omni.encoder.forward_neck_inputs_opt(&frame_in, false)?;
             let neck = omni.neck.forward_from_inputs(&pyr)?;
             ensure_tight_dense(&neck.n3)
         })?;
@@ -206,26 +227,27 @@ impl OmniReflexRunner {
         let device = omni.device();
         check_wasm_gpu_readback(device, "OmniReflexRunner::step")?;
 
-        let [ew, eh] = omni.config().image_size;
-        ensure_omni!(
-            frame.width as usize == ew && frame.height as usize == eh,
-            "OmniReflexRunner::step: frame resolution {}x{} does not match model image_size {ew}x{eh}",
-            frame.width,
-            frame.height
-        );
+        let (prepared_frame, lb) = prepare_frame_for_policy(
+            frame,
+            omni.config().image_size,
+            self.resize_policy,
+            "OmniReflexRunner::step",
+        )?;
         if let Some(actor_critic) = ac {
             validate_ac_compat(omni, actor_critic, device)?;
         }
 
-        if !device.is_cpu()
+        let mut out = if !device.is_cpu()
             && self.plans_enabled.load(Ordering::Relaxed)
             && can_use_gpu_candidate_decode(device, &self.nms, self.iou_alpha, &omni.detect_head)
-            && let Some(out) = self.step_gpu_planned(model, ac, frame)?
+            && let Some(out) = self.step_gpu_planned(model, ac, &prepared_frame)?
         {
-            return Ok(out);
-        }
-
-        self.step_eager(model, ac, frame)
+            out
+        } else {
+            self.step_eager(model, ac, &prepared_frame)?
+        };
+        unmap_detections(&mut out.detections, lb.as_ref());
+        Ok(out)
     }
 
     fn resolve_memory_input(
@@ -331,8 +353,8 @@ impl OmniReflexRunner {
             return Ok(None);
         };
 
-        let is_pixel_identity = model.codec().is_pixel_identity();
-        let frame_input = if is_pixel_identity {
+        let use_rgb_input = model.codec().is_pixel_identity() || omni.config().pixel_perception;
+        let frame_input = if use_rgb_input {
             match upload_rgb8_image_gpu(frame, device)? {
                 Some(u8_t) => u8_t,
                 None => return Ok(None),
@@ -343,9 +365,12 @@ impl OmniReflexRunner {
 
         let [img_w, img_h] = omni.config().image_size;
         let pixel_hw = [img_h, img_w];
-        let ds = omni.config().effective_downsample();
-        let h_op = img_h / ds;
-        let w_op = img_w / ds;
+        let ds_percept = omni.config().perception_downsample();
+        let h_percept = img_h / ds_percept;
+        let w_percept = img_w / ds_percept;
+        let ds_dyn = omni.config().effective_downsample();
+        let h_dyn = img_h / ds_dyn;
+        let w_dyn = img_w / ds_dyn;
         let strides = omni.detect_head.strides;
         let reg_max = omni.detect_head.reg_max;
         let num_classes = omni.detect_head.num_classes;
@@ -356,13 +381,16 @@ impl OmniReflexRunner {
         let eff_iou_alpha = if use_iou { self.iou_alpha } else { 0.0 };
         let anchors_t = cached_omni_anchors_tensor(device, pixel_hw, strides)?;
 
-        let prior_in = self.resolve_prior_input(omni, device, dtype, h_op, w_op)?;
+        let prior_in = self.resolve_prior_input(omni, device, dtype, h_percept, w_percept)?;
         let used_prior = prior_in.is_some();
-        let mem_in = self.resolve_memory_input(omni, ac, device, dtype, h_op, w_op)?;
+        let mem_in = self.resolve_memory_input(omni, ac, device, dtype, h_dyn, w_dyn)?;
         let context_len = omni.config().context_len;
         let has_ac = ac.is_some();
-        let prev_n3_in =
-            if has_ac { self.resolve_prev_n3_input(omni, device, dtype, h_op, w_op)? } else { None };
+        let prev_n3_in = if has_ac {
+            self.resolve_prev_n3_input(omni, device, dtype, h_percept, w_percept)?
+        } else {
+            None
+        };
         let track_prev_n3 = context_len >= 2;
 
         let actor_only = has_ac && self.actor_only;
@@ -371,7 +399,7 @@ impl OmniReflexRunner {
         let ac_is_cont =
             ac.is_some_and(|a| matches!(a.config().action, folo_world::WorldActionConfig::Continuous { .. }));
         let geo_externals = if feature_mode != OmniRlFeatureMode::LegacyPool {
-            geospatial_static_externals(h_op / 8, w_op / 8, num_classes, device, feature_mode)?
+            geospatial_static_externals(h_percept / 8, w_percept / 8, num_classes, device, feature_mode)?
         } else {
             Vec::new()
         };
@@ -388,7 +416,7 @@ impl OmniReflexRunner {
         let prev_n3_idx = push_opt_input(&mut active_inputs, prev_n3_in.as_ref());
         let mem_idx = push_opt_input(&mut active_inputs, mem_in.as_ref());
 
-        let flags: u64 = u64::from(is_pixel_identity)
+        let flags: u64 = u64::from(use_rgb_input)
             | (u64::from(used_prior) << 1)
             | (u64::from(prev_n3_idx.is_some()) << 2)
             | (u64::from(mem_idx.is_some()) << 3)
@@ -429,8 +457,8 @@ impl OmniReflexRunner {
             context_len as u64,
             pixel_hw[0] as u64,
             pixel_hw[1] as u64,
-            h_op as u64,
-            w_op as u64,
+            h_percept as u64,
+            w_percept as u64,
             conf_alpha_bits,
             num_classes as u64,
             reg_max as u64,
@@ -462,7 +490,7 @@ impl OmniReflexRunner {
         let replays_before = self.plans.replays();
         let outs = with_autocast(false, || -> Result<Vec<Tensor>> {
             self.plans.run_many::<OmniError>(&plan_key, &active_inputs, &list_ext, |ins| {
-                let frame_latent = if is_pixel_identity {
+                let frame_latent = if use_rgb_input {
                     rgb8_u8_to_neg_one_gpu(ins[0], device, dtype)?
                 } else {
                     ins[0].clone()
@@ -614,22 +642,32 @@ impl OmniReflexRunner {
         let dtype = omni.weight_dtype();
         let [img_w, img_h] = omni.config().image_size;
         let pixel_hw = [img_h, img_w];
-        let ds = omni.config().effective_downsample();
-        let h_op = img_h / ds;
-        let w_op = img_w / ds;
+        let ds_percept = omni.config().perception_downsample();
+        let h_percept = img_h / ds_percept;
+        let w_percept = img_w / ds_percept;
+        let ds_dyn = omni.config().effective_downsample();
+        let h_dyn = img_h / ds_dyn;
+        let w_dyn = img_w / ds_dyn;
 
-        let frame_latent = encode_single_frame(model, frame, device, dtype, "OmniReflexRunner::step")?;
-        let prior_in = self.resolve_prior_input(omni, device, dtype, h_op, w_op)?;
+        let frame_in = if omni.config().pixel_perception {
+            folo_world::image_to_neg_one_tensor(frame, device, dtype)?
+        } else {
+            encode_single_frame(model, frame, device, dtype, "OmniReflexRunner::step")?
+        };
+        let prior_in = self.resolve_prior_input(omni, device, dtype, h_percept, w_percept)?;
         let used_prior = prior_in.is_some();
-        let mem_in = self.resolve_memory_input(omni, ac, device, dtype, h_op, w_op)?;
-        let prev_n3_in =
-            if ac.is_some() { self.resolve_prev_n3_input(omni, device, dtype, h_op, w_op)? } else { None };
+        let mem_in = self.resolve_memory_input(omni, ac, device, dtype, h_dyn, w_dyn)?;
+        let prev_n3_in = if ac.is_some() {
+            self.resolve_prev_n3_input(omni, device, dtype, h_percept, w_percept)?
+        } else {
+            None
+        };
         let eval_o2o = omni.detect_head.head_mode() == HeadMode::O2o;
 
         let _ng = no_grad();
         let (detections, next_n3, policy_scores, state_value, is_q_values) =
             with_autocast(false, || -> Result<_> {
-                let pyr = omni.encoder.forward_neck_inputs_opt(&frame_latent, false)?;
+                let pyr = omni.encoder.forward_neck_inputs_opt(&frame_in, false)?;
                 let neck_raw = omni.neck.forward_from_inputs(&pyr)?;
                 drop(pyr);
 

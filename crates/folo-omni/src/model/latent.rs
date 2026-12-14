@@ -4,14 +4,15 @@
 use folo_core::{Tensor, no_grad};
 use folo_data::Image;
 use folo_nn::Module;
+use folo_vision::model::v2::HeadOutputV2;
 use folo_vision::nms::{Detection, NmsConfig};
 use folo_world::{
     SpatialCodec, VelocityOutput, WorldModel, WorldModelConfig, WorldVae, image_to_neg_one_tensor,
 };
 
-use super::{FoloOmniModel, FuturePyramid};
+use super::{FoloOmniModel, FuturePyramid, OmniNeckFeatures};
 use crate::config::OmniModelConfig;
-use crate::error::{Result, ensure_omni};
+use crate::error::{Result, ensure_omni, omni_to_world_err};
 
 pub(crate) fn validate_latent_omni_vae_compat(
     mcfg: &OmniModelConfig,
@@ -40,10 +41,21 @@ pub(crate) fn validate_latent_omni_vae_compat(
         "{caller}: image_size [{w}, {h}] must be divisible by WorldVae downsample {ds}"
     );
     let (lw, lh) = (w / ds, h / ds);
-    ensure_omni!(
-        lw >= 32 && lh >= 32 && lw.is_multiple_of(32) && lh.is_multiple_of(32),
-        "{caller}: latent spatial size {lw}x{lh} (from {w}x{h} / {ds}) must be >= 32 and divisible by 32"
-    );
+    if mcfg.pixel_perception {
+        ensure_omni!(
+            ds == 4,
+            "{caller}: pixel_perception requires WorldVae spatial_downsample == 4, got {ds}"
+        );
+        ensure_omni!(
+            lw >= 8 && lh >= 8 && lw.is_multiple_of(8) && lh.is_multiple_of(8),
+            "{caller}: pixel_perception latent spatial size {lw}x{lh} (from {w}x{h} / {ds}) must be >= 8 and divisible by 8"
+        );
+    } else {
+        ensure_omni!(
+            lw >= 32 && lh >= 32 && lw.is_multiple_of(32) && lh.is_multiple_of(32),
+            "{caller}: latent spatial size {lw}x{lh} (from {w}x{h} / {ds}) must be >= 32 and divisible by 32"
+        );
+    }
     Ok(())
 }
 
@@ -91,6 +103,39 @@ impl LatentOmniModel {
         (self.omni, self.vae)
     }
 
+    /// Run single-frame vision detection on RGB `[-1, 1]` pixels (`[B, 3, H, W]`):
+    /// - When `pixel_perception == true`, runs `omni.forward_vision` directly on full-resolution RGB
+    ///   pixels with native `[8, 16, 32]` strides (zero VAE overhead).
+    /// - Otherwise encodes RGB into `WorldVae` latents and runs `omni.forward_vision` in latent space.
+    pub fn forward_vision(
+        &self,
+        rgb_neg1_to_1: &Tensor,
+    ) -> Result<(HeadOutputV2, OmniNeckFeatures, [Tensor; 3])> {
+        if self.omni.config().pixel_perception {
+            self.omni.forward_vision(rgb_neg1_to_1)
+        } else {
+            let unit = rgb_neg1_to_1.add_scalar(1.0)?.mul_scalar(0.5)?;
+            let z = self.vae.encode(&unit)?;
+            self.omni.forward_vision(&z)
+        }
+    }
+
+    /// Like [`Self::forward_vision`], fusing a world-predicted [`FuturePyramid`] via
+    /// [`crate::PredictiveFusionGate`] when enabled.
+    pub fn forward_vision_with_prior(
+        &self,
+        rgb_neg1_to_1: &Tensor,
+        prior: &FuturePyramid,
+    ) -> Result<(HeadOutputV2, OmniNeckFeatures, [Tensor; 3])> {
+        if self.omni.config().pixel_perception {
+            self.omni.forward_vision_with_prior(rgb_neg1_to_1, prior)
+        } else {
+            let unit = rgb_neg1_to_1.add_scalar(1.0)?.mul_scalar(0.5)?;
+            let z = self.vae.encode(&unit)?;
+            self.omni.forward_vision_with_prior(&z, prior)
+        }
+    }
+
     fn detect_image_inner(
         &self,
         image: &Image,
@@ -98,6 +143,9 @@ impl LatentOmniModel {
         nms: &NmsConfig,
         iou_alpha: f32,
     ) -> Result<Vec<Detection>> {
+        if self.omni.config().pixel_perception {
+            return self.omni.detect_image_inner(image, prior, nms, iou_alpha);
+        }
         #[cfg(target_arch = "wasm32")]
         ensure_omni!(
             self.omni.device().is_cpu(),
@@ -120,6 +168,26 @@ impl LatentOmniModel {
     /// `self.omni().forward_vision(&z)`, and download asynchronously instead.
     pub fn detect_image(&self, image: &Image, nms: &NmsConfig, iou_alpha: f32) -> Result<Vec<Detection>> {
         self.detect_image_inner(image, None, nms, iou_alpha)
+    }
+
+    /// Detect objects on an arbitrarily sized RGB [`Image`] by aspect-ratio-preserving letterboxing
+    /// to `self.omni().config().image_size`, running [`Self::detect_image`], and unmapping boxes
+    /// back to original source pixel coordinates via [`folo_data::Letterbox::unmap_xyxy`].
+    pub fn detect_image_letterboxed(
+        &self,
+        image: &Image,
+        nms: &NmsConfig,
+        iou_alpha: f32,
+    ) -> Result<Vec<Detection>> {
+        let (prepared, lb) = crate::engine::preprocess::prepare_frame_for_policy(
+            image,
+            self.omni.config().image_size,
+            crate::engine::OmniResizePolicy::Letterbox,
+            "LatentOmniModel::detect_image_letterboxed",
+        )?;
+        let mut dets = self.detect_image(&prepared, nms, iou_alpha)?;
+        crate::engine::preprocess::unmap_detections(&mut dets, lb.as_ref());
+        Ok(dets)
     }
 
     /// Encode an RGB [`Image`] into VAE latent space and run detection fused with a world-predicted
@@ -171,7 +239,7 @@ impl WorldModel for LatentOmniModel {
         tau: &Tensor,
         action: &Tensor,
     ) -> folo_world::Result<VelocityOutput> {
-        self.omni.predict_velocity(x_t, context, t, tau, action)
+        self.predict_velocity_with_memory(x_t, context, t, tau, action, None)
     }
 
     fn predict_velocity_with_memory(
@@ -183,6 +251,21 @@ impl WorldModel for LatentOmniModel {
         action: &Tensor,
         memory: Option<&Tensor>,
     ) -> folo_world::Result<VelocityOutput> {
-        self.omni.predict_velocity_with_memory(x_t, context, t, tau, action, memory)
+        if self.omni.config().pixel_perception && self.omni.object_prior.is_some() {
+            let pctx = crate::engine::helpers::extract_perception_context_for_model(self, context, None)
+                .map_err(omni_to_world_err)?;
+            let out = self
+                .omni
+                .predict_velocity_omni(x_t, context, t, tau, action, memory, Some(&pctx), false)
+                .map_err(omni_to_world_err)?;
+            Ok(VelocityOutput {
+                velocity: out.velocity,
+                reward: out.reward,
+                done_logits: out.done_logits,
+                memory_out: out.memory_out,
+            })
+        } else {
+            self.omni.predict_velocity_with_memory(x_t, context, t, tau, action, memory)
+        }
     }
 }

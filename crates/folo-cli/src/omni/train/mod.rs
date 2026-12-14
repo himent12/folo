@@ -35,9 +35,9 @@ use crate::world::{
 
 use super::omni_error;
 use config::{
-    ResumeCheckpointInfo, apply_resume_overrides, build_fresh_train_config, check_val_episode_lengths,
-    derive_step_budget_epochs, estimate_world_steps_per_epoch, is_sota_objective, is_sota_v2_objective,
-    read_resume_checkpoint, validate_train_args,
+    MAX_OMNI_TRAIN_SIZE, ResumeCheckpointInfo, apply_resume_overrides, build_fresh_train_config,
+    check_val_episode_lengths, derive_step_budget_epochs, estimate_world_steps_per_epoch, is_sota_objective,
+    is_sota_v2_objective, read_resume_checkpoint, validate_train_args,
 };
 
 pub(super) fn train(args: OmniTrainArgs, out: Out) -> Result<(), CliError> {
@@ -356,7 +356,7 @@ fn build_world_trainer(
     } else {
         let step_mult = vae.as_ref().map_or(32u32, |v| (32 * v.spatial_downsample()) as u32);
         let res = match args.size.as_deref() {
-            Some(sz) => parse_size(sz, step_mult, 1024, step_mult)?,
+            Some(sz) => parse_size(sz, step_mult, MAX_OMNI_TRAIN_SIZE, step_mult)?,
             None => {
                 let [w, h] = loaded.manifest.resolution;
                 if w < step_mult
@@ -510,7 +510,7 @@ fn build_vision_trainer(
     }
 
     let res = match args.size.as_deref() {
-        Some(sz) => parse_size(sz, 32, 1024, 32)?,
+        Some(sz) => parse_size(sz, 32, MAX_OMNI_TRAIN_SIZE, 32)?,
         None => [64, 64],
     };
     let class_names = train_ds.class_names().to_vec();
