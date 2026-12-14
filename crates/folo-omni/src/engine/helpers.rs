@@ -448,6 +448,14 @@ pub(crate) fn future_pyramid_pixel_hw(future: &FuturePyramid, omni: &FoloOmniMod
     Ok([px_h, px_w])
 }
 
+/// Recurrent spatial memory dtype for `model` running under `engine_dtype`:
+/// multi-timescale chrono-initialized memory (`memory_horizon_steps > 0`) carries its state in
+/// strict `F32` even during `F16` inference so small slow-lane gates never quantize to zero.
+#[inline]
+pub(crate) fn memory_dtype<M: OmniModel + ?Sized>(model: &M, engine_dtype: DType) -> DType {
+    if model.omni_model().config().memory_horizon_steps > 0 { DType::F32 } else { engine_dtype }
+}
+
 pub(crate) fn init_memory<M: OmniModel + ?Sized>(
     model: &M,
     batch_size: usize,
@@ -463,8 +471,9 @@ pub(crate) fn init_memory<M: OmniModel + ?Sized>(
         !shape.contains(&0),
         "{caller}: invalid memory_shape {shape:?} for batch_size {batch_size}, latent_hw {latent_hw:?}"
     );
-    checked_shape_bytes(&shape, dtype, caller)?;
-    Ok(Some(Tensor::zeros_with(shape, dtype, device)?))
+    let mem_dt = memory_dtype(model, dtype);
+    checked_shape_bytes(&shape, mem_dt, caller)?;
+    Ok(Some(Tensor::zeros_with(shape, mem_dt, device)?))
 }
 
 /// Pre-cache discrete action tensors `0..num_actions` plus the null token at index `num_actions`
@@ -687,7 +696,8 @@ pub(crate) fn validate_memory<M: OmniModel + ?Sized>(
             "{caller}: invalid memory_shape {exp:?} for batch_size {batch_size}, latent_hw {latent_hw:?}"
         ),
         (Some(exp), Some(mem)) => {
-            check_tensor_spec(mem, &exp, device, dtype, format_args!("{caller}: invalid memory"))
+            let mem_dt = memory_dtype(model, dtype);
+            check_tensor_spec(mem, &exp, device, mem_dt, format_args!("{caller}: invalid memory"))
         }
         (Some(exp), None) => bail_omni!("{caller}: missing recurrent memory tensor (expected {exp:?})"),
         (None, Some(mem)) => {

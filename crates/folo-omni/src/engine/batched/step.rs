@@ -354,7 +354,8 @@ impl<M: OmniModel> BatchedOmniRolloutEngine<M> {
                                 engine_device,
                             )));
                         }
-                        out.push(cast_dtype(next_mem, engine_dtype)?);
+                        let mem_dt = super::super::helpers::memory_dtype(model, engine_dtype);
+                        out.push(cast_dtype(next_mem, mem_dt)?);
                         mask |= SLOT_NEXT_MEMORY;
                     }
                     (Some(exp_shape), None) => {

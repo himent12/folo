@@ -452,3 +452,51 @@ fn weights_io_f16_and_bit_exact_bptt_resume() {
         (sfull.final_train_loss.total.to_bits(), state_bits(full.model()))
     );
 }
+
+#[test]
+fn chrono_horizon_and_write_gate_retention() {
+    let cell_chrono = SpatialMemoryCell::new_with_horizon(16, 16, 900, &mut Rng::seed(5101)).unwrap();
+    let cell_legacy = SpatialMemoryCell::new(16, 16, &mut Rng::seed(5101)).unwrap();
+    assert_eq!((cell_chrono.max_horizon_steps(), cell_legacy.max_horizon_steps()), (900, 0));
+    assert!(SpatialMemoryCell::new_with_horizon(16, 16, 2, &mut Rng::seed(1)).is_err());
+
+    {
+        let _ng = no_grad();
+        for c in [&cell_chrono, &cell_legacy] {
+            if let Some(ref b) = c.proj_in.bias {
+                b.copy_from(&Tensor::zeros(b.dims())).unwrap();
+            }
+            if let Some(ref b) = c.cand_conv.bias {
+                b.copy_from(&Tensor::zeros(b.dims())).unwrap();
+            }
+        }
+    }
+    let mut rng = Rng::seed(5102);
+    let h0 = Tensor::randn([1, 16, 2, 2], 0.0, 1.0, &mut rng);
+    let blank = Tensor::zeros([1, 16, 2, 2]);
+    let gate_05 = Tensor::full_with([1, 1, 2, 2], 0.05, DType::F32, Device::Cpu).unwrap();
+
+    let (mut hl, mut hc, mut hg) = (h0.clone(), h0.clone(), h0.clone());
+    {
+        let _ng = no_grad();
+        for _ in 0..300 {
+            hl = cell_legacy.forward(&blank, &hl).unwrap().1;
+            hc = cell_chrono.forward_gated(&blank, Some(&hc), None).unwrap().1;
+            hg = cell_chrono.forward_gated(&blank, Some(&hg), Some(&gate_05)).unwrap().1;
+        }
+    }
+    let slow = |t: &Tensor| t.narrow(1, 8, 8).unwrap().to_vec::<f32>().unwrap();
+    let cos = |a: &[f32], b: &[f32]| -> f32 {
+        let (dot, na, nb) = a.iter().zip(b).fold((0.0f64, 0.0f64, 0.0f64), |(d, x, y), (&u, &v)| {
+            (d + f64::from(u) * f64::from(v), x + f64::from(u).powi(2), y + f64::from(v).powi(2))
+        });
+        let denom = na.sqrt() * nb.sqrt();
+        if denom == 0.0 { 0.0 } else { (dot / denom) as f32 }
+    };
+    let h0_s = slow(&h0);
+    let leg_ratio =
+        slow(&hl).iter().map(|v| v * v).sum::<f32>().sqrt() / h0_s.iter().map(|v| v * v).sum::<f32>().sqrt();
+    assert!(leg_ratio < 1e-5, "legacy decayed ratio {leg_ratio} >= 1e-5");
+    assert!(cos(&h0_s, &slow(&hc)) > 0.50, "chrono 300-step slow-lane cos <= 0.50");
+    assert!(cos(&h0_s, &slow(&hg)) > 0.90, "chrono + write_gate=0.05 slow-lane cos <= 0.90");
+}

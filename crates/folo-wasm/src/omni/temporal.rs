@@ -255,9 +255,10 @@ pub(super) fn init_gpu_temporal_state(
             Tensor::cat(&parts, 1).map_err(err)?
         };
         let action_history = empty_action_history(&omni.config().action, context_len, dtype, device)?;
+        let mem_dtype = if omni.config().memory_horizon_steps > 0 { DType::F32 } else { dtype };
         let memory = engine
             .memory_shape(1, [h, w])
-            .map(|shape| Tensor::zeros_with(shape, dtype, device).map_err(err))
+            .map(|shape| Tensor::zeros_with(shape, mem_dtype, device).map_err(err))
             .transpose()?;
         let cached_ctx = build_perception_ctx(omni, &neck_raw, &pyr.scene_vec, cls_maps_det, None, false)?;
 
@@ -271,7 +272,7 @@ pub(super) fn init_gpu_temporal_state(
             0,
             &engine.temporal_sample_config(),
         )?;
-        let next_null_mem = cast_memory(sampled.memory, memory.is_some(), dtype, "reset")?;
+        let next_null_mem = cast_memory(sampled.memory, memory.is_some(), mem_dtype, "reset")?;
 
         #[cfg(not(target_arch = "wasm32"))]
         let (init_dets, init_ant, reward, done_prob) = {
@@ -387,6 +388,7 @@ fn gpu_temporal_step(
             prev.action_history.clone()
         };
 
+        let mem_dtype = if omni.config().memory_horizon_steps > 0 { DType::F32 } else { dtype };
         let next_live_memory = if let Some(ref prev_mem) = prev.memory {
             if let Some(ref act_t) = prev_action_t {
                 let full_prev = if use_history { &next_action_history } else { act_t };
@@ -407,7 +409,7 @@ fn gpu_temporal_step(
                         false,
                     )
                     .map_err(err)?;
-                cast_memory(dyn_out.memory_out, true, dtype, "detectNext")?
+                cast_memory(dyn_out.memory_out, true, mem_dtype, "detectNext")?
             } else {
                 Some(
                     prev.pending_null_memory
@@ -429,7 +431,7 @@ fn gpu_temporal_step(
             prev.philox_counter,
             sample_cfg,
         )?;
-        let next_null_mem = cast_memory(sampled.memory, next_live_memory.is_some(), dtype, "detectNext")?;
+        let next_null_mem = cast_memory(sampled.memory, next_live_memory.is_some(), mem_dtype, "detectNext")?;
         let fut_head = sampled
             .future_pyramid
             .as_ref()
@@ -616,8 +618,10 @@ fn encode_action_tensor(
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use folo_core::rng::Rng;
+    use folo_core::{DType, Device};
     use folo_data::Image;
     use folo_data::world::Action;
+    use folo_nn::Module;
     use folo_omni::{FoloOmniModel, LatentOmniModel, OmniModelConfig, OmniScale};
     use folo_world::{OdeSolver, SampleConfig, WorldActionConfig, WorldVae, WorldVaeConfig};
 
@@ -679,5 +683,58 @@ mod tests {
             gpu_temporal_step(&engine, &st0, &f1, Some(&Action::Discrete(1)), true, &scfg).unwrap();
         assert!(used_prior);
         assert_eq!(st1.context.dims(), &[1, 8, 24, 32]);
+    }
+
+    #[test]
+    fn gpu_temporal_preserves_f32_chrono_memory_across_reset_action_and_null_steps() {
+        let cfg = OmniModelConfig::new(
+            OmniScale::TinyTest,
+            [32, 32],
+            3,
+            2,
+            WorldActionConfig::Discrete { num_actions: 4 },
+        )
+        .with_class_names(vec!["a".into(), "b".into(), "c".into()])
+        .with_memory_channels(8)
+        .with_memory_horizon_steps(900)
+        .with_memory_object_gating(true)
+        .with_object_prior(true)
+        .with_predictive_fusion(true);
+        let mut model = FoloOmniModel::new(cfg, &mut Rng::seed(71)).unwrap();
+
+        let gpu_dev: Option<Device> = folo_gpu::GpuContext::shared()
+            .ok()
+            .filter(|ctx| {
+                ctx.summary().device_type != "Cpu" || std::env::var("FOLO_GPU_TEST_SOFTWARE").is_ok()
+            })
+            .and_then(|_| folo_gpu::init().ok())
+            .filter(|&d| folo_core::backend::computes_f16(d));
+
+        if let Some(dev) = gpu_dev {
+            model.to_dtype(DType::F16).unwrap();
+            model.to_device(dev).unwrap();
+        }
+        model.eval();
+
+        let sample_cfg = SampleConfig::new(OdeSolver::Euler, 1).with_deterministic_init(true);
+        let engine = OmniEngine::pixel(SharedModel::new(model), sample_cfg, 17).unwrap();
+        let f0 = test_rgb(32, 32, 1);
+        let f1 = test_rgb(32, 32, 2);
+        let f2 = test_rgb(32, 32, 3);
+
+        let (st0, _, _, _, _) = init_gpu_temporal_state(&engine, &f0, 17).unwrap();
+        assert_eq!(st0.memory.as_ref().unwrap().dtype(), DType::F32);
+        assert_eq!(st0.pending_null_memory.as_ref().unwrap().dtype(), DType::F32);
+
+        // Action-conditioned browser step must keep both live and pending null memory in F32.
+        let (st1, _, _, _, _, _) =
+            gpu_temporal_step(&engine, &st0, &f1, Some(&Action::Discrete(1)), true, &sample_cfg).unwrap();
+        assert_eq!(st1.memory.as_ref().unwrap().dtype(), DType::F32);
+        assert_eq!(st1.pending_null_memory.as_ref().unwrap().dtype(), DType::F32);
+
+        // Null-action browser step must keep both live and pending null memory in F32.
+        let (st2, _, _, _, _, _) = gpu_temporal_step(&engine, &st1, &f2, None, true, &sample_cfg).unwrap();
+        assert_eq!(st2.memory.as_ref().unwrap().dtype(), DType::F32);
+        assert_eq!(st2.pending_null_memory.as_ref().unwrap().dtype(), DType::F32);
     }
 }

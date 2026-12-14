@@ -18,7 +18,7 @@ use crate::model::fast_infer::{
 use crate::model::{FuturePyramid, PreparedObjectPrior};
 
 use super::super::helpers::{
-    canonical_f32_bits, done_prob_from_logits, encode_single_frame, ensure_tight_dense,
+    canonical_f32_bits, done_prob_from_logits, encode_single_frame, ensure_tight_dense, memory_dtype,
 };
 use super::super::rollout::OmniRolloutState;
 use super::super::{
@@ -110,6 +110,10 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
                 (run_action_transition && want_fusion) || (run_null_transition && need_null_prior);
             let use_pending_prior_in = want_fusion && !transition_emit_future && self.pending_prior.is_some();
             let used_prior = transition_emit_future || use_pending_prior_in;
+            let feedback_fused_neck = self.feedback_fused_neck();
+            let feedback_fused = used_prior && feedback_fused_neck;
+            let need_prev_prior_spatial = transition_emit_future || omni.dynamics.has_memory_gate();
+            let mem_dt = memory_dtype(model, dtype);
             let emit_anticipated = self.emit_anticipated;
             let sample_cfg = *self.rollout.sample_config();
             let has_rd = emit_anticipated && self.emit_reward_done && omni.dynamics.has_reward_done();
@@ -152,7 +156,7 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
             );
             let prev_n3_idx = push_opt_input(&mut active_inputs, resolved_prev_n3.as_ref());
             let prev_prior_idxs = resolved_prev_prior.as_ref().map(|pp| {
-                let si = push_opt_input(&mut active_inputs, transition_emit_future.then_some(&pp.spatial));
+                let si = push_opt_input(&mut active_inputs, need_prev_prior_spatial.then_some(&pp.spatial));
                 let ci = push_opt_input(&mut active_inputs, Some(&pp.cond)).expect("cond");
                 (si, ci)
             });
@@ -189,7 +193,10 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
                 | (u64::from(use_history) << 14)
                 | (u64::from(sample_cfg.deterministic_init) << 15)
                 | (u64::from(sample_cfg.clamp_output) << 16)
-                | (u64::from(transition_emit_future) << 17);
+                | (u64::from(transition_emit_future) << 17)
+                | (u64::from(feedback_fused_neck) << 18)
+                | (u64::from(need_prev_prior_spatial) << 19)
+                | (u64::from(mem_dt == DType::F32) << 20);
             let floor = self.nms.candidate_conf_for(head_mode);
             let plan_key: TemporalPlanKey = [
                 flags,
@@ -265,16 +272,24 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
                                 true,
                             )?
                         } else {
+                            let prev_spatial = prev_prior_idxs.and_then(|(si, _)| si.map(|i| ins[i]));
                             let prev_cond = prev_prior_idxs.map(|(_, ci)| ins[ci]);
                             let m = omni.dynamics.forward_memory_only(
-                                &z0, prev_ctx, &t0, &tau, &full_act, prev_mem, prev_cond,
+                                &z0,
+                                prev_ctx,
+                                &t0,
+                                &tau,
+                                &full_act,
+                                prev_mem,
+                                prev_spatial,
+                                prev_cond,
                             )?;
                             (None, m)
                         };
                         let mem_cast = validate_memory_out(
                             has_memory,
                             mem_out,
-                            dtype,
+                            mem_dt,
                             false,
                             "TemporalDetectEngine::detect_next: stateful model omitted memory_out",
                         )?;
@@ -295,7 +310,6 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
                     };
                     let (det_head, cls_maps_det) =
                         omni.detect_head.forward_with_cls_maps_mode(&neck_for_det, pixel_hw, true)?;
-                    drop(neck_for_det);
                     let Some(det_cands) = gpu_detect_candidates_in_plan(
                         &det_head.box_raw,
                         &det_head.cls_raw,
@@ -311,17 +325,18 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
                     };
                     drop(det_head);
 
+                    let neck_for_feedback = if feedback_fused { &neck_for_det } else { &neck_raw };
                     let prepared_prior = build_prepared_prior_from_neck(
                         omni,
-                        &neck_raw,
+                        neck_for_feedback,
                         cls_maps_det,
                         scene_vec,
-                        !used_prior && !eval_o2o,
+                        (feedback_fused || !used_prior) && !eval_o2o,
                         prev_n3_idx.map(|pi| ins[pi]),
                         has_rd,
                     )?;
-                    let next_prev_n3_t =
-                        (omni.object_prior.is_some() && context_len >= 2).then_some(neck_raw.n3);
+                    let next_prev_n3_t = (omni.object_prior.is_some() && context_len >= 2)
+                        .then_some(if feedback_fused { neck_for_det.n3 } else { neck_raw.n3 });
 
                     let next_ctx_emitted = context_len > 1 || is_pixel_identity;
                     let next_context = if context_len > 1 {
@@ -404,7 +419,7 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
                             if let Some(nm) = validate_memory_out(
                                 has_memory,
                                 null_mem_out,
-                                dtype,
+                                mem_dt,
                                 false,
                                 "TemporalDetectEngine: stateful model omitted memory_out during prior step",
                             )? {
@@ -574,6 +589,11 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
                 next_prepared_prior,
                 next_frame_index,
             );
+            let persistent_objects = self
+                .persistence
+                .as_mut()
+                .map(|bank| bank.update(&detections, next_frame_index, pixel_hw))
+                .unwrap_or_default();
             Ok(Some(TemporalDetectOutput {
                 frame_index: next_frame_index,
                 detections,
@@ -581,6 +601,7 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
                 reward,
                 done_prob,
                 used_prior,
+                persistent_objects,
             }))
         })
     }

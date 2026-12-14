@@ -414,6 +414,7 @@ impl FoloOmniModel {
                 tau,
                 action,
                 memory,
+                prepared_prior.map(|p| &p.spatial),
                 prepared_prior.map(|p| &p.cond),
             )?;
             return Ok((None, mem));

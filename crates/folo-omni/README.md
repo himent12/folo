@@ -29,7 +29,8 @@ batched rollouts, and Object-Aware GPU MPC planning inside a single pure GroupNo
       `{ f3, f4, f5 }` consumed by both `OmniDetectHead` (anticipatory future detection) and `PredictiveFusionGate`
       (zero-init gated residual fusion for temporal occlusion/stress recovery).
   - **Dynamics**: 4-level AdaGN + 2-D RoPE Rectified Flow `OmniDynamicsCore` reusing `folo-world`'s `CondEmbed`,
-    `AdaGnResBlock`, `BottleneckAttnBlock`, and optional `SpatialMemoryCell`, plus an object-grounded
+    `AdaGnResBlock`, `BottleneckAttnBlock`, and optional multi-timescale chrono-initialized `SpatialMemoryCell`
+    (with optional object-grounded `MemoryWriteGate` and `F32` slow-lane state carry), plus an object-grounded
     `OmniRewardDoneHead` and optional causal `ActionPriorHead` (`action_prior_head = true`, predicting the next
     discrete or continuous action from pooled perception, optional memory, and *past-only* action history `0..L-1`).
 - **Unified inference runtimes (`OmniModel` for both `FoloOmniModel` & `LatentOmniModel`)**:
@@ -45,10 +46,11 @@ batched rollouts, and Object-Aware GPU MPC planning inside a single pure GroupNo
     `anticipated_detections`).
   - **`TemporalDetectEngine`**: real-time streaming object detector fusing action-conditioned causal world-model
     physics priors via `PredictiveFusionGate` (with `use_predictive_fusion`, `emit_anticipated`, and
-    `emit_reward_done` A/B toggles), decoder-skipping action transitions (and memory-only bottleneck early exit when
-    `use_predictive_fusion = false` or `emit_reward_done = false`), unified single-plan GPU
-    `ForwardPlans::run_many` + single `download_many` execution, and O(1)-forked multi-step `anticipate()`,
-    `anticipate_unconditioned()`, and `anticipate_autonomous()`.
+    `emit_reward_done` A/B toggles), opt-in `TemporalPersistenceConfig` (fused neck feedback into `prev_n3` /
+    `prepared_prior` plus zero-sync host `PersistentObjectSlot` coasting & re-identification across 5–30s occlusions),
+    decoder-skipping action transitions (and memory-only bottleneck early exit when `use_predictive_fusion = false` or
+    `emit_reward_done = false`), unified single-plan GPU `ForwardPlans::run_many` + single `download_many` execution,
+    and O(1)-forked multi-step `anticipate()`, `anticipate_unconditioned()`, and `anticipate_autonomous()`.
   - **`OmniReflexRunner`**: zero-weight-duplication, single-plan 60+ Hz reflex runtime (System-1) compiling
     `u8 RGB -> [-1,1] -> encoder -> neck -> optional cached PredictiveFusionGate -> detect_head + GPU candidates ->
     GeoSpatial RL features -> OmniActorCritic` into one cached `ForwardPlans::run_many` command list and one
@@ -136,7 +138,9 @@ batched rollouts, and Object-Aware GPU MPC planning inside a single pure GroupNo
 | [src/model/detect_head.rs](src/model/detect_head.rs) | `OmniDetectHead` (`HeadOutputV2`, `iou_head`, `PeakSuppress` O2O, zero-redundant `cls_maps`) |
 | [src/model/action_prior.rs](src/model/action_prior.rs) | Optional causal `ActionPriorHead` (`LayerNorm` + `SiLU`, past-only `0..L-1` action history), `ActionPriorOutput`, `ActionForecastSampling` |
 | [src/model/bridge.rs](src/model/bridge.rs) | `OmniPerceptionContext`, `ObjectPriorInjector`, `FuturePyramid`, `FuturePyramidAdapter` |
-| [src/model/dynamics.rs](src/model/dynamics.rs) | `OmniDynamicsCore` (full, decoder-skipping, memory-only, subset-decoded, and velocity-skipping prior passes), `OmniRewardDoneHead` |
+| [src/model/memory_gate.rs](src/model/memory_gate.rs) | `MemoryWriteGate` (zero-init pre-memory semantic residual & per-cell occlusion write gate) |
+| [src/model/dynamics.rs](src/model/dynamics.rs) | `OmniDynamicsCore` (full, decoder-skipping, memory-only, subset-decoded, and velocity-skipping prior passes) |
+| [src/model/dynamics/reward_head.rs](src/model/dynamics/reward_head.rs) | `OmniRewardDoneHead` (object-grounded multi-scale symlog reward & 2-class done head) |
 | [src/model/dynamics/ode_hoist.rs](src/model/dynamics/ode_hoist.rs) | `PreparedOdeCond`, `PreparedOdeOutput`, hoisted `CondEmbed` static branch & `in_conv` context projection, CFG rank-2 broadcast, and scalar `decode_velocity_scalar` |
 | [src/model/fast_infer/mod.rs](src/model/fast_infer/mod.rs) | Packed `u8` GPU RGB upload, validated cached `[3, A]` anchors, `vision_plans`, `future_head_plans`, and fast `PreparedObjectPrior` dynamics helpers |
 | [src/model/fast_infer/candidates.rs](src/model/fast_infer/candidates.rs) | In-plan GPU `Tensor::detect_candidates_with_iou` sparse decode, exact first-class IoU tie-breaking, and tail-only batched overflow readbacks |
@@ -148,7 +152,8 @@ batched rollouts, and Object-Aware GPU MPC planning inside a single pure GroupNo
 | [src/engine/sampler.rs](src/engine/sampler.rs) | `sample_next_frame_omni` (hoisted `PreparedObjectPrior` + last-step reward/done + Euler/Midpoint/Heun + CFG + rescale + calibrated `t <= 0.5` `FuturePyramid`) |
 | [src/engine/reflex.rs](src/engine/reflex.rs) | `OmniReflexRunner`, `ReflexOutput` (zero-dynamics single-plan 60+ Hz System-1 perception + fused `OmniActorCritic` evaluation) |
 | [src/engine/rollout.rs](src/engine/rollout.rs) | `OmniRolloutEngine`, `OmniRolloutState`, `OmniRolloutStep` (`ForwardPlans::run_many` + planned `anticipated_detections` + packed reward/done readback) |
-| [src/engine/temporal_detect/mod.rs](src/engine/temporal_detect/mod.rs) | `TemporalDetectEngine`, `TemporalDetectOutput`, `AnticipatedStep`, `emit_anticipated` & `emit_reward_done` toggles, and eager/CPU execution |
+| [src/engine/temporal_detect/mod.rs](src/engine/temporal_detect/mod.rs) | `TemporalDetectEngine`, `TemporalDetectOutput`, `AnticipatedStep`, `emit_anticipated` / `emit_reward_done` / persistence toggles, and eager/CPU execution |
+| [src/engine/temporal_detect/persistence.rs](src/engine/temporal_detect/persistence.rs) | `TemporalPersistenceConfig`, `PersistentObjectSlot`, and deterministic host-side `PersistentSlotBank` occlusion coasting & re-ID |
 | [src/engine/temporal_detect/gpu_plan.rs](src/engine/temporal_detect/gpu_plan.rs) | Unified single-plan GPU `ForwardPlans::run_many` + single `download_many` execution for `TemporalDetectEngine::detect_next` |
 | [src/engine/batched/mod.rs](src/engine/batched/mod.rs) | `BatchedOmniRolloutEngine` (split `perception_plans` + dynamics `plans` + `future_head_plans`, O(1) epoch-cached `future_weights_sig`, `select_branches`, `step_batch_latents`, `decode_branch_detections`) |
 | [src/engine/batched/step.rs](src/engine/batched/step.rs) | Batched step execution (`step_batch_inner`): Stage-1 `FullEncode` / `FuturePyramidReuse` prior planning and Stage-2 dynamics ODE replay |
@@ -213,6 +218,7 @@ batched rollouts, and Object-Aware GPU MPC planning inside a single pure GroupNo
 | [tests/resolution_scaling.rs](tests/resolution_scaling.rs) | SPD stem + windowed 2-D RoPE attention (`grad_check`, non-square, `.folo` round-trip), decoupled `pixel_perception` `d4` latent dynamics, and `1920×1080` / `1280×720` letterbox/unletterbox streaming tests |
 | [tests/nonsquare_aspect.rs](tests/nonsquare_aspect.rs) | End-to-end non-square landscape (`[96, 64]`, `[128, 64]`, `[256, 128]`) & portrait (`[64, 96]`, `[128, 256]`) tests for `FoloOmniModel`, `LatentOmniModel`, X-vs-Y anchor/box decoding, rollout/batched/temporal/reflex engines, corner-box objective/trainer, `.folo` round-trips, and GPU `ForwardPlans` replay |
 | [tests/causal_autonomous.rs](tests/causal_autonomous.rs) | Causal `ActionPriorHead` finite-diff `grad_check` & zero-leakage, suffix-only dropout, CFG null bypass parity, `.folo` round-trip, `TemporalDetectEngine::anticipate_autonomous` isolation, and deterministic convergence |
+| [tests/temporal_memory.rs](tests/temporal_memory.rs) | `MemoryWriteGate` zero-init & finite-diff `grad_check`, multi-timescale `.folo` backward-compat round-trips, fused neck feedback parity, and 300-frame full-occlusion `PersistentObjectSlot` survival & re-ID |
 | [tests/gpu.rs](tests/gpu.rs) | GPU vs CPU parity (vision, prior fusion, dynamics, F16) and `ForwardPlans::run_many` replay tests |
 | [tests/engine_and_planner/main.rs](tests/engine_and_planner/main.rs) | Integration tests for `OmniRolloutEngine`, `TemporalDetectEngine` (`rollout_and_temporal.rs`), `BatchedOmniRolloutEngine` (`batched.rs`), `ObjectAwareBranchScorer` & `OmniPlanner` (`planner.rs`), fast inference & CFG (`fast_inference_mpc.rs`), ODE hoist & sampler calibration (`sampler_and_hoist.rs`), algebraic neck parity (`neck_algebra_parity.rs`), and GPU speed/plan-replay checks (`speed_and_temporal_plans.rs`) |
 | [tests/rl/main.rs](tests/rl/main.rs) | Integration tests for `folo_omni::rl`: returns/normalizer, `.folo` v1/v2 IO, finite-diff `grad_check`, `GeoSpatial` & `Q`-critic parity (`model_and_grad.rs`), offline action-table distillation (`offline.rs`), SOTA PPO/Expected-Q/curiosity/PER/MPC-distillation & Dyna convergence (`sota_trainer_and_convergence.rs`), Policy-Guided GPU MPC (`imagination_and_mpc.rs`), and regressions (`regressions.rs`, `planner_and_cache_regressions.rs`) |
