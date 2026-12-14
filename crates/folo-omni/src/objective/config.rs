@@ -157,6 +157,12 @@ pub struct OmniObjectiveConfig {
     /// backpropagates into `SpatialMemoryCell`, `OmniDynamicsCore`, and `FuturePyramidAdapter`
     /// (default `false` for bit-identical legacy parity).
     pub temporal_prior_grad: bool,
+    /// Probability in `[0.0, 1.0]` of applying training-time MixStyle channel-statistic jitter to
+    /// `n3`/`n4`/`n5` neck features before detection and prior extraction (`0.0` disables; works
+    /// in both pixel-space and pre-encoded `WorldVae` latent training).
+    pub feature_style_jitter_prob: f32,
+    /// MixStyle interpolation strength `alpha` in `(0.0, 1.0]` (`lam ~ U[1 - alpha, 1]`, default `0.3`).
+    pub feature_style_jitter_alpha: f32,
     /// Detection loss configuration (TAL/MAL, BCE/VFL/QFL, CIoU/R-PIoU, DFL).
     pub loss_cfg: LossConfig,
 }
@@ -205,6 +211,8 @@ impl Default for OmniObjectiveConfig {
             memory_gap_steps_min: 0,
             memory_gap_steps_max: 0,
             temporal_prior_grad: false,
+            feature_style_jitter_prob: 0.0,
+            feature_style_jitter_alpha: 0.3,
             loss_cfg: default_omni_loss_cfg(),
         }
     }
@@ -294,6 +302,7 @@ impl OmniObjectiveConfig {
             ("small_entity_knockout_prob", self.small_entity_knockout_prob),
             ("sustained_occlusion_prob", self.sustained_occlusion_prob),
             ("prior_grad_scale", self.prior_grad_scale),
+            ("feature_style_jitter_prob", self.feature_style_jitter_prob),
         ] {
             check_prob_f32(C, name, p)?;
         }
@@ -309,6 +318,7 @@ impl OmniObjectiveConfig {
             self.memory_gap_steps_max
         );
         check_unit_open_lo_f32(C, "straightness_batch_fraction", self.straightness_batch_fraction)?;
+        check_unit_open_lo_f32(C, "feature_style_jitter_alpha", self.feature_style_jitter_alpha)?;
         for (name, w) in [
             ("action_prior_loss_weight", self.action_prior_loss_weight),
             ("laplacian_flow_weight", self.laplacian_flow_weight),

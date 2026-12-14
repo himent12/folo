@@ -2,14 +2,17 @@
 //! shared across [`super::OmniObjective`] submodules.
 
 use folo_core::rng::Rng;
-use folo_core::{DType, Device, Tensor};
+use folo_core::{DType, Device, Tensor, no_grad};
 use folo_data::world::FrameBox;
 use folo_vision::boxes::Xyxy;
-use folo_vision::loss::ImageTargets;
+use folo_vision::loss::{ImageTargets, targets_from_normalized};
+use folo_vision::model::v2::HeadOutputV2;
 use folo_world::WorldActionConfig;
 
+use super::temporal::index_select_batch_amp_safe;
 use crate::error::{OmniError, Result, bail_omni, ensure_omni};
 use crate::model::action_prior::{ACTION_PRIOR_LOG_STD_MAX, ACTION_PRIOR_LOG_STD_MIN, ActionPriorOutput};
+use crate::model::{FoloOmniModel, OmniNeckFeatures};
 
 const HALF_LN_TWO_PI: f32 = 0.918_938_5;
 
@@ -410,6 +413,72 @@ pub(super) fn build_binary_one_hot_weighted(
     let col0 = is_done.rsub_scalar(1.0)?;
     let col1 = if pos_weight == 1.0 { is_done } else { is_done.mul_scalar(pos_weight)? };
     Ok(Tensor::cat(&[col0, col1], 1)?)
+}
+
+pub(super) fn slice_head_output_v2(
+    head: &HeadOutputV2,
+    lanes: &[u32],
+    device: Device,
+) -> Result<HeadOutputV2> {
+    let idx_cpu = Tensor::from_slice(lanes, [lanes.len()])?;
+    let idx = if device.is_cpu() { idx_cpu } else { idx_cpu.to_device(device)? };
+    let o2o = head
+        .o2o
+        .as_ref()
+        .map(|(box_raw, cls_raw)| -> Result<(Tensor, Tensor)> {
+            Ok((index_select_batch_amp_safe(box_raw, &idx)?, index_select_batch_amp_safe(cls_raw, &idx)?))
+        })
+        .transpose()?;
+    Ok(HeadOutputV2 {
+        box_raw: index_select_batch_amp_safe(&head.box_raw, &idx)?,
+        cls_raw: index_select_batch_amp_safe(&head.cls_raw, &idx)?,
+        iou_raw: head.iou_raw.as_ref().map(|t| index_select_batch_amp_safe(t, &idx)).transpose()?,
+        mode: head.mode,
+        o2o,
+        anchors: head.anchors.clone(),
+        reg_max: head.reg_max,
+        num_classes: head.num_classes,
+    })
+}
+
+pub(super) fn parse_vision_targets(
+    model: &FoloOmniModel,
+    images_neg1_to_1: &Tensor,
+    targets: &[[f32; 6]],
+) -> Result<Vec<ImageTargets>> {
+    let (b, _, h, w) = images_neg1_to_1.dims4().map_err(|_| {
+        OmniError::Invalid(format!(
+            "OmniObjective::compute_vision_only_step: expected 4-D [B, C, H, W], got {:?}",
+            images_neg1_to_1.dims()
+        ))
+    })?;
+    let ds = model.config().perception_downsample();
+    Ok(targets_from_normalized(targets, b, (h * ds) as u32, (w * ds) as u32)?)
+}
+
+pub(super) fn validate_teacher_arch(
+    teacher: &FoloOmniModel,
+    student: &FoloOmniModel,
+    device: Device,
+    label: &str,
+) -> Result<()> {
+    ensure_omni!(
+        teacher.device() == device,
+        "OmniObjective: {label} teacher device ({:?}) != input device ({device:?})",
+        teacher.device()
+    );
+    ensure_omni!(
+        teacher.config().same_architecture(student.config()),
+        "OmniObjective: {label} teacher architecture does not match student model"
+    );
+    Ok(())
+}
+
+pub(super) fn encode_clean_neck(model: &FoloOmniModel, x1_f32: &Tensor) -> Result<OmniNeckFeatures> {
+    let _ng = no_grad();
+    let x1_cast = match_dtype(x1_f32, model.weight_dtype())?;
+    let pyr_next = model.encoder.forward_neck_inputs_opt(&x1_cast, false)?;
+    model.neck.forward_from_inputs(&pyr_next)
 }
 
 #[cfg(test)]

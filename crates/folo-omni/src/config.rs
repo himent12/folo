@@ -273,6 +273,11 @@ pub struct OmniModelConfig {
     pub o2o_head: bool,
     /// Enable Vision → World `ObjectPriorInjector` conditioning into the dynamics core.
     pub object_prior: bool,
+    /// Apply parameter-free RMS normalization (`x / sqrt(mean(x^2, dim=-1) + 1e-6)`) independently
+    /// to `GAP(n4)`, `GAP(n5)`, and `scene_vec` inside `ObjectPriorInjector` before concatenating
+    /// into `cond_fc1`, removing global illumination/energy scale drift with zero new parameters.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub normalize_scene_prior: bool,
     /// Enable World → Vision `PredictiveFusionGate` blending world priors into neck features.
     pub predictive_fusion: bool,
     /// Enable the optional causal `ActionPriorHead` predicting the next action distribution from
@@ -328,6 +333,7 @@ impl Default for OmniModelConfig {
             iou_head: true,
             o2o_head: false,
             object_prior: true,
+            normalize_scene_prior: false,
             predictive_fusion: true,
             action_prior_head: false,
             latent_channels: 3,
@@ -383,6 +389,8 @@ impl OmniModelConfig {
         with_o2o_head(o2o_head: bool);
         /// Enable or disable Vision → World `ObjectPriorInjector`.
         with_object_prior(object_prior: bool);
+        /// Enable or disable parameter-free RMS scene/neck normalization in `ObjectPriorInjector`.
+        with_normalize_scene_prior(normalize_scene_prior: bool);
         /// Enable or disable World → Vision `PredictiveFusionGate`.
         with_predictive_fusion(predictive_fusion: bool);
         /// Enable or disable the optional causal `ActionPriorHead`.
@@ -477,6 +485,7 @@ impl OmniModelConfig {
             && self.iou_head == other.iou_head
             && self.o2o_head == other.o2o_head
             && self.object_prior == other.object_prior
+            && self.normalize_scene_prior == other.normalize_scene_prior
             && self.predictive_fusion == other.predictive_fusion
             && self.action_prior_head == other.action_prior_head
             && self.latent_channels == other.latent_channels

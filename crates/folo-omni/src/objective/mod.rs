@@ -10,6 +10,7 @@ mod flow_losses_tests;
 mod loss_helpers;
 mod loss_types;
 pub mod mask;
+pub mod style_aug;
 mod subcell;
 mod temporal;
 
@@ -17,7 +18,7 @@ use folo_core::rng::Rng;
 use folo_core::{DType, Device, Tensor, no_grad, with_autocast};
 use folo_data::world::FrameBox;
 use folo_nn::Module;
-use folo_vision::loss::{ImageTargets, targets_from_normalized};
+use folo_vision::loss::ImageTargets;
 use folo_vision::model::HeadMode;
 use folo_vision::model::v2::HeadOutputV2;
 
@@ -45,20 +46,25 @@ pub use mask::{
     build_motion_salience_map, build_object_weight_map, build_pseudo_saliency_weight_map,
     combine_frame_boxes, combine_object_and_motion_weight_map,
 };
+pub use style_aug::mix_feature_style;
+use style_aug::mix_neck_features;
 
 use det_loss::compute_head_detection_loss;
 use flow_losses::{compute_omni_shortcut_predictions, compute_straight_flow_reference};
 pub use loss_helpers::apply_current_action_dropout;
 pub(crate) use loss_helpers::frame_boxes_to_image_targets;
-use loss_helpers::{apply_cfg_dropout, extract_past_actions_for_prior, match_dtype, to_device_f32};
+use loss_helpers::{
+    apply_cfg_dropout, encode_clean_neck, extract_past_actions_for_prior, match_dtype, parse_vision_targets,
+    slice_head_output_v2, to_device_f32, validate_teacher_arch,
+};
 use temporal::{
     build_target_neck_reusing_clean_rows, compute_causal_high_t_future_pyramid,
     compute_temporal_prior_and_high_t_causal, detach_perception_ctx, extract_perception_and_optional_head,
-    index_select_batch_amp_safe, merge_future_pyramids,
+    merge_future_pyramids,
 };
 
 use crate::error::{OmniError, Result, ensure_omni};
-use crate::model::{FoloOmniModel, FuturePyramid, OmniNeckFeatures, OmniVelocityOpts};
+use crate::model::{FoloOmniModel, FuturePyramid, OmniVelocityOpts};
 
 /// Per-step fixed-rect `x1` occlusion overlay supplied by BPTT sustained-occlusion spans so
 /// `TemporalOcclusionTraining` masks the exact target entity in `x1_corrupt` while leaving clean
@@ -73,68 +79,6 @@ pub(crate) struct SpanOcclusionOverride<'a> {
     /// Optional per-lane mask indicating which lanes have an unmasked `c_last` eligible for
     /// stateless `cur_det` supervision (`false` excludes span-occluded lanes).
     pub(crate) cur_det_valid_lanes: Option<&'a [bool]>,
-}
-
-fn slice_head_output_v2(head: &HeadOutputV2, lanes: &[u32], device: Device) -> Result<HeadOutputV2> {
-    let idx_cpu = Tensor::from_slice(lanes, [lanes.len()])?;
-    let idx = if device.is_cpu() { idx_cpu } else { idx_cpu.to_device(device)? };
-    let o2o = head
-        .o2o
-        .as_ref()
-        .map(|(box_raw, cls_raw)| -> Result<(Tensor, Tensor)> {
-            Ok((index_select_batch_amp_safe(box_raw, &idx)?, index_select_batch_amp_safe(cls_raw, &idx)?))
-        })
-        .transpose()?;
-    Ok(HeadOutputV2 {
-        box_raw: index_select_batch_amp_safe(&head.box_raw, &idx)?,
-        cls_raw: index_select_batch_amp_safe(&head.cls_raw, &idx)?,
-        iou_raw: head.iou_raw.as_ref().map(|t| index_select_batch_amp_safe(t, &idx)).transpose()?,
-        mode: head.mode,
-        o2o,
-        anchors: head.anchors.clone(),
-        reg_max: head.reg_max,
-        num_classes: head.num_classes,
-    })
-}
-
-fn parse_vision_targets(
-    model: &FoloOmniModel,
-    images_neg1_to_1: &Tensor,
-    targets: &[[f32; 6]],
-) -> Result<Vec<ImageTargets>> {
-    let (b, _, h, w) = images_neg1_to_1.dims4().map_err(|_| {
-        OmniError::Invalid(format!(
-            "OmniObjective::compute_vision_only_step: expected 4-D [B, C, H, W], got {:?}",
-            images_neg1_to_1.dims()
-        ))
-    })?;
-    let ds = model.config().perception_downsample();
-    Ok(targets_from_normalized(targets, b, (h * ds) as u32, (w * ds) as u32)?)
-}
-
-fn validate_teacher_arch(
-    teacher: &FoloOmniModel,
-    student: &FoloOmniModel,
-    device: Device,
-    label: &str,
-) -> Result<()> {
-    ensure_omni!(
-        teacher.device() == device,
-        "OmniObjective: {label} teacher device ({:?}) != input device ({device:?})",
-        teacher.device()
-    );
-    ensure_omni!(
-        teacher.config().same_architecture(student.config()),
-        "OmniObjective: {label} teacher architecture does not match student model"
-    );
-    Ok(())
-}
-
-fn encode_clean_neck(model: &FoloOmniModel, x1_f32: &Tensor) -> Result<OmniNeckFeatures> {
-    let _ng = no_grad();
-    let x1_cast = match_dtype(x1_f32, model.weight_dtype())?;
-    let pyr_next = model.encoder.forward_neck_inputs_opt(&x1_cast, false)?;
-    model.neck.forward_from_inputs(&pyr_next)
 }
 
 /// Multi-task Vision-World training objective for [`FoloOmniModel`].
@@ -213,8 +157,32 @@ impl OmniObjective {
         targets: &[[f32; 6]],
         o2m_w: f32,
     ) -> Result<OmniLoss> {
-        let img_targets = parse_vision_targets(model, images_neg1_to_1, targets)?;
-        self.compute_vision_only_targets(model, images_neg1_to_1, &img_targets, o2m_w)
+        self.compute_vision_only_step_with_rng(model, images_neg1_to_1, targets, o2m_w, None)
+    }
+
+    /// Compute one **Vision-Only** training step with an explicit `o2m` / `o2o` mixing weight and
+    /// optional deterministic [`Rng`] (required to apply training-time MixStyle jitter when
+    /// `feature_style_jitter_prob > 0.0`).
+    pub fn compute_vision_only_step_with_rng(
+        &self,
+        model: &FoloOmniModel,
+        images_neg1_to_1: &Tensor,
+        targets: &[[f32; 6]],
+        o2m_w: f32,
+        rng: Option<&mut Rng>,
+    ) -> Result<OmniLoss> {
+        #[cfg(target_arch = "wasm32")]
+        guard_wasm32_gpu_readback(images_neg1_to_1.device(), "compute_vision_only_step_with_rng")?;
+        let (det_t, _) =
+            self.compute_vision_only_step_tensor(model, images_neg1_to_1, targets, o2m_w, rng)?;
+        let det_val = with_autocast(false, || -> Result<f32> {
+            Ok(det_t.detach().to_device(Device::Cpu)?.item::<f32>()?)
+        })?;
+        Ok(OmniLoss::from_values(
+            det_t,
+            OmniLossValues { total: det_val, det: det_val, ..Default::default() },
+            None,
+        ))
     }
 
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
@@ -224,9 +192,24 @@ impl OmniObjective {
         images_neg1_to_1: &Tensor,
         targets: &[[f32; 6]],
         o2m_w: f32,
+        rng: Option<&mut Rng>,
     ) -> Result<(Tensor, bool)> {
         let img_targets = parse_vision_targets(model, images_neg1_to_1, targets)?;
-        let (head, _, _) = model.forward_vision(images_neg1_to_1)?;
+        let head = if model.is_training()
+            && self.config.feature_style_jitter_prob > 0.0
+            && let Some(r) = rng
+        {
+            let (pixel_hw, neck) = model.encode_neck_raw(images_neg1_to_1)?;
+            let neck = mix_neck_features(
+                &neck,
+                self.config.feature_style_jitter_prob,
+                self.config.feature_style_jitter_alpha,
+                r,
+            )?;
+            model.detect_head.forward_with_cls_maps_mode(&neck, pixel_hw, false)?.0
+        } else {
+            model.forward_vision(images_neg1_to_1)?.0
+        };
         let det = compute_head_detection_loss(&head, &img_targets, &self.config, o2m_w)?;
         Ok((det.tensor, det.known_finite))
     }
@@ -520,8 +503,13 @@ impl OmniObjective {
         });
         let effective_prev_n3 =
             prev_n3_reuse.zip(effective_prev_n3_mask.as_deref()).map(|((t, _), m)| (t, m));
-        let (perception_ctx, cur_head_opt, prev_n3_det) = if need_perception {
-            let (pctx, h_opt, p_det) = extract_perception_and_optional_head(
+        let (perception_ctx, cur_head_opt, prev_n3_det, clean_n3_opt) = if need_perception {
+            let style_aug = (model.is_training() && cfg.feature_style_jitter_prob > 0.0).then_some((
+                cfg.feature_style_jitter_prob,
+                cfg.feature_style_jitter_alpha,
+                &mut *rng,
+            ));
+            let ext = extract_perception_and_optional_head(
                 model,
                 &ctx_noisy,
                 need_cur_det,
@@ -529,10 +517,11 @@ impl OmniObjective {
                 mcfg.object_prior || need_action_prior,
                 pixel_hw,
                 effective_prev_n3,
+                style_aug,
             )?;
-            (Some(pctx), h_opt, p_det)
+            (Some(ext.ctx), ext.head, ext.prev_n3_det, ext.clean_n3)
         } else {
-            (None, None, None)
+            (None, None, None, None)
         };
         let saliency_is_o2m = cur_head_opt.as_ref().is_none_or(|h| h.mode == HeadMode::O2m);
         let action_prior_pred = need_action_prior
@@ -945,8 +934,9 @@ impl OmniObjective {
         let perception_reuse = want_perception_reuse
             .then(|| {
                 perception_ctx.as_ref().map(|pctx| StepPerceptionReuse {
-                    ctx: (mcfg.object_prior && saliency_is_o2m).then(|| detach_perception_ctx(pctx)),
-                    live_n3: pctx.n3.clone(),
+                    ctx: (mcfg.object_prior && saliency_is_o2m && clean_n3_opt.is_none())
+                        .then(|| detach_perception_ctx(pctx)),
+                    live_n3: clean_n3_opt.unwrap_or_else(|| pctx.n3.clone()),
                     clean_lanes: tau_vals.iter().map(|&tv| tv == 0.0).collect(),
                 })
             })

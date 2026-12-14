@@ -27,6 +27,7 @@
 pub mod config;
 pub mod entries;
 pub mod eval;
+pub mod generalization;
 pub mod long_memory;
 pub mod readiness;
 pub mod stress;
@@ -47,6 +48,12 @@ pub use entries::{
 pub use eval::{
     DEFAULT_CALIBRATION_BINS, OmniCalibrationReport, compute_aurc, compute_auroc, compute_ece_brier,
     evaluate_omni_calibration, evaluate_omni_entry,
+};
+pub use generalization::{
+    CameraShift, LightingShift, OMNI_GENERALIZATION_ENGINE_VERSION, OmniGeneralizationConfig,
+    OmniGeneralizationReport, OmniVenueMetrics, OmniVenueSpec, ProceduralCopyLastEntry,
+    ProceduralOracleOmniEntry, apply_camera_shift, apply_lighting_shift as apply_venue_lighting_shift,
+    evaluate_omni_generalization,
 };
 pub use long_memory::{
     DEFAULT_LONG_MEMORY_DURATIONS, LONG_MEMORY_BENCH_VERSION, LongMemoryConfig, LongMemoryEntry,
