@@ -54,7 +54,7 @@ use loss_helpers::{apply_cfg_dropout, extract_past_actions_for_prior, match_dtyp
 use temporal::{
     build_target_neck_reusing_clean_rows, compute_causal_high_t_future_pyramid,
     compute_temporal_prior_and_high_t_causal, detach_perception_ctx, extract_perception_and_optional_head,
-    merge_future_pyramids,
+    index_select_batch_amp_safe, merge_future_pyramids,
 };
 
 use crate::error::{OmniError, Result, ensure_omni};
@@ -67,6 +67,34 @@ use crate::model::{FoloOmniModel, FuturePyramid, OmniNeckFeatures, OmniVelocityO
 pub(crate) struct SpanOcclusionOverride<'a> {
     pub(crate) x1_rects: &'a [Option<[usize; 4]>],
     pub(crate) pixel_fill: f32,
+    /// Compute the returned carried `memory_out` strictly causally from `(z0 = 0, ctx_noisy, t = 0)`
+    /// with ZERO dependence on `x1` so clean target pixels never leak into subsequent occluded steps.
+    pub(crate) causal_memory_carry: bool,
+    /// Optional per-lane mask indicating which lanes have an unmasked `c_last` eligible for
+    /// stateless `cur_det` supervision (`false` excludes span-occluded lanes).
+    pub(crate) cur_det_valid_lanes: Option<&'a [bool]>,
+}
+
+fn slice_head_output_v2(head: &HeadOutputV2, lanes: &[u32], device: Device) -> Result<HeadOutputV2> {
+    let idx_cpu = Tensor::from_slice(lanes, [lanes.len()])?;
+    let idx = if device.is_cpu() { idx_cpu } else { idx_cpu.to_device(device)? };
+    let o2o = head
+        .o2o
+        .as_ref()
+        .map(|(box_raw, cls_raw)| -> Result<(Tensor, Tensor)> {
+            Ok((index_select_batch_amp_safe(box_raw, &idx)?, index_select_batch_amp_safe(cls_raw, &idx)?))
+        })
+        .transpose()?;
+    Ok(HeadOutputV2 {
+        box_raw: index_select_batch_amp_safe(&head.box_raw, &idx)?,
+        cls_raw: index_select_batch_amp_safe(&head.cls_raw, &idx)?,
+        iou_raw: head.iou_raw.as_ref().map(|t| index_select_batch_amp_safe(t, &idx)).transpose()?,
+        mode: head.mode,
+        o2o,
+        anchors: head.anchors.clone(),
+        reg_max: head.reg_max,
+        num_classes: head.num_classes,
+    })
 }
 
 fn parse_vision_targets(
@@ -441,7 +469,14 @@ impl OmniObjective {
         )?;
 
         // 5. Extract OmniPerceptionContext and optional current-frame HeadOutputV2 ONCE.
-        let need_cur_det = cfg.det_loss_weight > 0.0 && cur_boxes.is_some();
+        let cur_det_valid_idx: Option<Vec<u32>> =
+            span_override.and_then(|ov| ov.cur_det_valid_lanes).and_then(|mask| {
+                (!mask.iter().all(|&ok| ok)).then(|| {
+                    mask.iter().enumerate().filter_map(|(bi, &ok)| ok.then_some(bi as u32)).collect()
+                })
+            });
+        let any_valid_cur_det = cur_det_valid_idx.as_ref().is_none_or(|idx| !idx.is_empty());
+        let need_cur_det = cfg.det_loss_weight > 0.0 && cur_boxes.is_some() && any_valid_cur_det;
         let has_gt_boxes_for_mask = cur_boxes.is_some() || next_boxes.is_some();
         let need_pseudo_saliency = !has_gt_boxes_for_mask && cfg.obj_flow_weight > 0.0;
         let need_action_prior = cfg.action_prior_loss_weight > 0.0 && model.action_prior.is_some();
@@ -535,7 +570,30 @@ impl OmniObjective {
             dyn_perception_ctx.as_ref(),
             OmniVelocityOpts { emit_future: emit_future && any_low_t, compute_reward_done: need_reward_done },
         )?;
-        let memory_out = pred.memory_out;
+        // When sustained-occlusion / gap-carry BPTT will carry `memory_out` into step `k + 1`,
+        // compute the carried recurrent state strictly causally from `(z0 = 0, ctx_noisy, t = 0)`
+        // rather than from `x_t` (which contains clean `x1` whenever `t > 0`) so hidden future
+        // target pixels can never leak through `SpatialMemoryCell` into the next occluded step.
+        let memory_out = if span_override.is_some_and(|ov| ov.causal_memory_carry) && mcfg.memory_channels > 0
+        {
+            let z0_zero = Tensor::zeros_with([b, c, h, w], DType::F32, device)?;
+            let t_zero = Tensor::zeros_with([b], DType::F32, device)?;
+            let prior_cond = match (&model.object_prior, dyn_perception_ctx.as_ref()) {
+                (Some(inj), Some(pctx)) => Some(inj.forward(pctx)?.1),
+                _ => None,
+            };
+            model.dynamics.forward_memory_only(
+                &z0_zero,
+                &ctx_noisy,
+                &t_zero,
+                &tau_dev,
+                &action_in,
+                memory,
+                prior_cond.as_ref(),
+            )?
+        } else {
+            pred.memory_out
+        };
         let main_future_pyramid = pred.future_pyramid;
 
         let perceptual_teacher = (cfg.perceptual_loss_weight > 0.0 && !mcfg.latent_space)
@@ -708,7 +766,9 @@ impl OmniObjective {
                         rng,
                     )?,
                 };
-                if let Some(ov) = span_override {
+                if let Some(ov) = span_override
+                    && ov.x1_rects.iter().any(Option::is_some)
+                {
                     let slot_masks: Vec<Vec<bool>> = ov.x1_rects.iter().map(|r| vec![r.is_some()]).collect();
                     let (masked_x1, did_span) = corrupt_span_with_fixed_rects(
                         &x1_corrupt,
@@ -807,6 +867,17 @@ impl OmniObjective {
             .transpose()?;
 
         // 12. Assemble ALL loss reductions strictly in F32 with autocast disabled.
+        let filtered_cur_head_storage: Option<HeadOutputV2>;
+        let filtered_cur_boxes_storage: Option<Vec<Vec<FrameBox>>>;
+        let (eff_cur_head, eff_cur_boxes) = match (&cur_head_opt, cur_boxes, &cur_det_valid_idx) {
+            (Some(head), Some(cb), Some(valid_idx)) if !valid_idx.is_empty() => {
+                filtered_cur_head_storage = Some(slice_head_output_v2(head, valid_idx, device)?);
+                filtered_cur_boxes_storage =
+                    Some(valid_idx.iter().map(|&bi| cb[bi as usize].clone()).collect());
+                (filtered_cur_head_storage.as_ref(), filtered_cur_boxes_storage.as_deref())
+            }
+            _ => (cur_head_opt.as_ref(), cur_boxes),
+        };
         let loss_tensors = assemble_joint_losses(JointLossInputs {
             cfg,
             num_classes: mcfg.num_classes,
@@ -825,8 +896,8 @@ impl OmniObjective {
             weight_map: &weight_map,
             perceptual_pyrs: perceptual_pyrs.as_ref(),
             straightness_ref: straightness_ref.as_ref().map(|(k, r)| (*k, r)),
-            cur_head_opt: cur_head_opt.as_ref(),
-            cur_boxes,
+            cur_head_opt: eff_cur_head,
+            cur_boxes: eff_cur_boxes,
             future_pyramid: future_pyramid.as_ref(),
             target_neck_opt: target_neck_opt.as_ref(),
             future_det_head: future_det_head

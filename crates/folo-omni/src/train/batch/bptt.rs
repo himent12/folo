@@ -237,8 +237,9 @@ pub(in crate::train) fn compute_omni_bptt_microbatch(
             }
         }
 
+        let mut cur_det_valid_holder: Option<Vec<bool>> = None;
         if let Some(ref occ) = occ_state {
-            let (masked_ctx, modified) = occ.mask_step_context(&step_data.ctx, k)?;
+            let (masked_ctx, modified, c_last_masked) = occ.mask_step_context(&step_data.ctx, k)?;
             if modified.iter().any(|&m| m) {
                 step_data.ctx = masked_ctx;
                 if let Some((_, ref mut mask)) = step_prev_n3_holder {
@@ -251,6 +252,9 @@ pub(in crate::train) fn compute_omni_bptt_microbatch(
                 if step_prev_n3_holder.as_ref().is_some_and(|(_, m)| !m.iter().any(|&ok| ok)) {
                     step_prev_n3_holder = None;
                 }
+            }
+            if c_last_masked.iter().any(|&m| m) {
+                cur_det_valid_holder = Some(c_last_masked.iter().map(|&m| !m).collect());
             }
         }
 
@@ -271,13 +275,13 @@ pub(in crate::train) fn compute_omni_bptt_microbatch(
 
         let want_reuse = k + 1 < bptt_steps && opts.context_noise_std == 0.0 && mcfg.object_prior;
         let prev_n3_arg = step_prev_n3_holder.as_ref().map(|(t, m)| (t, m.as_slice()));
-        let span_x1_holder = occ_state.as_ref().and_then(|occ| {
-            let (rects, any) = occ.step_x1_rects(k);
-            any.then_some((rects, occ.pixel_fill()))
+        let span_x1_holder = occ_state.as_ref().map(|occ| (occ.step_x1_rects(k).0, occ.pixel_fill()));
+        let span_override = span_x1_holder.as_ref().map(|(rects, fill)| SpanOcclusionOverride {
+            x1_rects: rects.as_slice(),
+            pixel_fill: *fill,
+            causal_memory_carry: k + 1 < bptt_steps && mcfg.memory_channels > 0,
+            cur_det_valid_lanes: cur_det_valid_holder.as_deref(),
         });
-        let span_override = span_x1_holder
-            .as_ref()
-            .map(|(rects, fill)| SpanOcclusionOverride { x1_rects: rects.as_slice(), pixel_fill: *fill });
         let (lt, h_next, step_reuse) = objective.compute_joint_step_tensors_with_reuse_and_span(
             model,
             teacher,

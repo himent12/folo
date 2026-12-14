@@ -22,6 +22,7 @@ use folo_vision::model::v2::DEFAULT_IOU_FUSION_ALPHA;
 use folo_vision::nms::{Detection, NmsConfig};
 use serde::{Deserialize, Serialize};
 
+use super::super::validate_dataset_classes;
 use super::fit_frame;
 use crate::engine::TemporalDetectEngine;
 use crate::error::{OmniError, Result, ensure_omni};
@@ -182,15 +183,46 @@ fn diff_l2_norm_f64(a: &[f32], b: &[f32]) -> f64 {
         .sqrt()
 }
 
-struct GapFrameStep {
-    occ_img: Image,
+fn box_fully_inside(b: &Xyxy, rect: [usize; 4]) -> bool {
+    let (rx0, ry0, rx1, ry1) = (rect[0] as f32, rect[1] as f32, rect[2] as f32, rect[3] as f32);
+    b.x2 > b.x1 && b.y2 > b.y1 && b.x1 >= rx0 && b.y1 >= ry0 && b.x2 <= rx1 && b.y2 <= ry1
+}
+
+/// Choose a fixed full-height static occluder rectangle independent of per-frame target shape/motion
+/// so a stateless detector cannot cheat by localizing a GT-tracking black box.
+///
+/// Picks the first fixed half-width full-height curtain (`left`, `center`, `right`) that 100%
+/// covers `cue_xyxy`, falling back to full-frame blackout `[0, 0, w, h]` if `cue_xyxy` spans
+/// wider than half the frame.
+fn choose_static_occluder_rect(cue_xyxy: &Xyxy, w: usize, h: usize) -> [usize; 4] {
+    let half = (w / 2).max(1);
+    let q1 = w / 4;
+    let q3 = (q1 + half).min(w);
+    let candidates = [[0, 0, half, h], [q1, 0, q3, h], [w.saturating_sub(half), 0, w, h]];
+    for rect in candidates {
+        if box_fully_inside(cue_xyxy, rect) {
+            return rect;
+        }
+    }
+    [0, 0, w, h]
+}
+
+struct ReappearProbe {
+    img: Image,
     action: Option<Action>,
     gt_xyxy: Xyxy,
     gt_class: u32,
-    reappear_img: Image,
-    reappear_action: Option<Action>,
-    reappear_gt_xyxy: Xyxy,
-    reappear_gt_class: u32,
+}
+
+struct GapFrameStep {
+    occ_img: Image,
+    clean_img: Image,
+    action: Option<Action>,
+    gt_xyxy: Xyxy,
+    gt_class: u32,
+    fully_covered: bool,
+    reappear: Option<ReappearProbe>,
+    next_action: Option<Action>,
 }
 
 /// Evaluate multi-horizon object persistence under sustained occlusion on pixel-space
@@ -232,6 +264,7 @@ pub fn evaluate_occlusion_persistence(
         )
     })?;
     sidecar.validate()?;
+    validate_dataset_classes("evaluate_occlusion_persistence", &sidecar.classes, mcfg)?;
 
     let [target_w_u, target_h_u] = [mcfg.image_size[0] as u32, mcfg.image_size[1] as u32];
     let (target_w, target_h) = (target_w_u as usize, target_h_u as usize);
@@ -251,7 +284,9 @@ pub fn evaluate_occlusion_persistence(
     let has_memory = mcfg.memory_channels > 0;
 
     let mut sum_in_occ = vec![0.0f64; unique_horizons.len()];
+    let mut occ_denom = vec![0usize; unique_horizons.len()];
     let mut sum_reappear = vec![0.0f64; unique_horizons.len()];
+    let mut reappear_denom = vec![0usize; unique_horizons.len()];
     let mut sum_snr = vec![0.0f64; unique_horizons.len()];
     let mut episodes_evaluated = 0usize;
 
@@ -286,70 +321,81 @@ pub fn evaluate_occlusion_persistence(
             .filter(|fb| is_valid_target_box(fb, target_h, target_w, num_classes))
             .collect();
         let target_box = valid_cue_boxes[(ep_rng.next_u64() as usize) % valid_cue_boxes.len()];
-        let cue_rect = frame_box_to_occlusion_rect(&target_box, target_h, target_w, 2.0).expect("validated");
+        let cue_xyxy = box_to_xyxy(&target_box, target_w_u, target_h_u);
+        let static_rect = choose_static_occluder_rect(&cue_xyxy, target_w, target_h);
 
         let trans = episodes.get_transitions(ep)?;
         let action_space = episodes.action_space();
 
         // Decode & resize only the needed real episode frames `[0..min(ep_len, cue_fi + max_gap + 2)]`.
-        let max_real_frames = ep_len.min(cue_fi + max_gap + 2);
+        let max_real_frames = ep_len.min(cue_fi.saturating_add(max_gap).saturating_add(2));
         let mut real_frames: Vec<Image> = Vec::with_capacity(max_real_frames);
         for fi in 0..max_real_frames {
             real_frames.push(fit_frame(episodes.get_frame(ep, fi)?, [target_w_u, target_h_u]));
         }
         let cue_img = real_frames[cue_fi].clone();
-        let cue_xyxy = box_to_xyxy(&target_box, target_w_u, target_h_u);
         let target_cls = target_box.class_id;
 
-        // Precompute per-real-gap-step occluded frames and held tail frame so both branches see
-        // identical occluded inputs without cloning `max_gap` full images into RAM.
+        // Precompute per-real-gap-step occluded frames using ONE fixed static occluder rectangle
+        // (independent of per-frame target size/motion) and score `in_occlusion_recall` strictly
+        // on frames where the tracked target box is 100% covered by `static_rect`.
         let mut cur_tracked = target_box;
-        let mut cur_rect = cue_rect;
         let real_gap_len = max_real_frames.saturating_sub(cue_fi + 1).min(max_gap);
         let mut real_gap_steps: Vec<GapFrameStep> = Vec::with_capacity(real_gap_len);
         for step in 1..=real_gap_len {
             let fi = cue_fi + step;
-            if let Some(next_box) =
-                track_box_on_frame(&cur_tracked, &ep_boxes[fi], target_h, target_w, num_classes)
-            {
+            let tracked_here =
+                track_box_on_frame(&cur_tracked, &ep_boxes[fi], target_h, target_w, num_classes);
+            if let Some(next_box) = tracked_here {
                 cur_tracked = next_box;
-                cur_rect =
-                    frame_box_to_occlusion_rect(&cur_tracked, target_h, target_w, 2.0).unwrap_or(cur_rect);
             }
-            let occ_img = mask_image_rect(&real_frames[fi], cur_rect);
+            let occ_img = mask_image_rect(&real_frames[fi], static_rect);
+            let clean_img = real_frames[fi].clone();
             let action = extract_action(action_space, &trans, fi - 1);
             let gt_xyxy = box_to_xyxy(&cur_tracked, target_w_u, target_h_u);
+            let fully_covered = tracked_here.is_some() && box_fully_inside(&gt_xyxy, static_rect);
+            let next_action =
+                (fi + 1 < max_real_frames).then(|| extract_action(action_space, &trans, fi)).flatten();
 
-            let (reappear_img, reappear_action, reappear_gt_xyxy, reappear_gt_class) = if fi + 1
-                < max_real_frames
-                && let Some(re_box) =
-                    track_box_on_frame(&cur_tracked, &ep_boxes[fi + 1], target_h, target_w, num_classes)
-            {
-                (
-                    real_frames[fi + 1].clone(),
-                    extract_action(action_space, &trans, fi),
-                    box_to_xyxy(&re_box, target_w_u, target_h_u),
-                    re_box.class_id,
+            let reappear = if fi + 1 < max_real_frames {
+                track_box_on_frame(&cur_tracked, &ep_boxes[fi + 1], target_h, target_w, num_classes).map(
+                    |re_box| ReappearProbe {
+                        img: real_frames[fi + 1].clone(),
+                        action: extract_action(action_space, &trans, fi),
+                        gt_xyxy: box_to_xyxy(&re_box, target_w_u, target_h_u),
+                        gt_class: re_box.class_id,
+                    },
                 )
             } else {
-                (cue_img.clone(), None, cue_xyxy, target_cls)
+                // End of real episode: unmask the held current frame itself (not frame 0 / cue_img).
+                tracked_here.map(|_| ReappearProbe {
+                    img: clean_img.clone(),
+                    action: None,
+                    gt_xyxy,
+                    gt_class: cur_tracked.class_id,
+                })
             };
 
             real_gap_steps.push(GapFrameStep {
                 occ_img,
+                clean_img,
                 action,
                 gt_xyxy,
                 gt_class: cur_tracked.class_id,
-                reappear_img,
-                reappear_action,
-                reappear_gt_xyxy,
-                reappear_gt_class,
+                fully_covered,
+                reappear,
+                next_action,
             });
         }
+        // For padded gap steps beyond episode end, hold the last fully-covered occluded frame
+        // (falling back to the statically masked cue frame, which is guaranteed 100% covered) and
+        // unmask that same held frame on reappearance.
+        let last_covered = real_gap_steps.iter().rev().find(|s| s.fully_covered);
         let tail_occ_img =
-            real_gap_steps.last().map_or_else(|| mask_image_rect(&cue_img, cue_rect), |s| s.occ_img.clone());
-        let tail_gt_xyxy = real_gap_steps.last().map_or(cue_xyxy, |s| s.gt_xyxy);
-        let tail_gt_cls = real_gap_steps.last().map_or(target_cls, |s| s.gt_class);
+            last_covered.map_or_else(|| mask_image_rect(&cue_img, static_rect), |s| s.occ_img.clone());
+        let tail_clean_img = last_covered.map_or_else(|| cue_img.clone(), |s| s.clean_img.clone());
+        let tail_gt_xyxy = last_covered.map_or(cue_xyxy, |s| s.gt_xyxy);
+        let tail_gt_cls = last_covered.map_or(target_cls, |s| s.gt_class);
 
         // --- Branch A (`with_obj`): clean visible cue prefix -> occluded gap -> reappearance probes ---
         engine.set_use_predictive_fusion(true);
@@ -367,20 +413,19 @@ pub fn evaluate_occlusion_persistence(
         let mut h_cursor = 0usize;
 
         for step in 1..=max_gap {
-            let (occ_ref, act_ref, gt_xyxy, gt_cls, re_img, re_act, re_xyxy, re_cls) =
+            let (occ_ref, act_ref, gt_xyxy, gt_cls, fully_covered, re_probe_opt, probe_act) =
                 if let Some(rs) = real_gap_steps.get(step - 1) {
                     (
                         &rs.occ_img,
                         rs.action.as_ref(),
                         rs.gt_xyxy,
                         rs.gt_class,
-                        &rs.reappear_img,
-                        rs.reappear_action.as_ref(),
-                        rs.reappear_gt_xyxy,
-                        rs.reappear_gt_class,
+                        rs.fully_covered,
+                        rs.reappear.as_ref(),
+                        rs.reappear.as_ref().map_or(rs.next_action.as_ref(), |r| r.action.as_ref()),
                     )
                 } else {
-                    (&tail_occ_img, None, tail_gt_xyxy, tail_gt_cls, &cue_img, None, cue_xyxy, target_cls)
+                    (&tail_occ_img, None, tail_gt_xyxy, tail_gt_cls, true, None, None)
                 };
 
             let out = engine.detect_next(occ_ref, act_ref)?;
@@ -392,48 +437,84 @@ pub fn evaluate_occlusion_persistence(
             }
 
             if h_cursor < unique_horizons.len() && unique_horizons[h_cursor] == step {
-                if matched_target(&out.detections, gt_cls, &gt_xyxy) {
-                    sum_in_occ[h_cursor] += 1.0;
+                if fully_covered {
+                    occ_denom[h_cursor] += 1;
+                    if matched_target(&out.detections, gt_cls, &gt_xyxy) {
+                        sum_in_occ[h_cursor] += 1.0;
+                    }
+                }
+                // Probe one step inside snapshot/restore so:
+                // 1) `latest_memory()` incorporates the final occluded frame `step == gap_frames`
+                //    (since `detect_next` advances `SpatialMemoryCell` on the preceding context), and
+                // 2) reappearance recall evaluates unmasking without mutating the occluded stream.
+                let snap = engine.snapshot_state();
+                if step <= real_gap_len {
+                    if let Some(rp) = re_probe_opt {
+                        let re_out = engine.detect_next(&rp.img, rp.action.as_ref())?;
+                        reappear_denom[h_cursor] += 1;
+                        if matched_target(&re_out.detections, rp.gt_class, &rp.gt_xyxy) {
+                            sum_reappear[h_cursor] += 1.0;
+                        }
+                    } else if has_memory {
+                        let _ = engine.detect_next(occ_ref, probe_act)?;
+                    }
+                } else {
+                    let re_out = engine.detect_next(&tail_clean_img, None)?;
+                    reappear_denom[h_cursor] += 1;
+                    if matched_target(&re_out.detections, tail_gt_cls, &tail_gt_xyxy) {
+                        sum_reappear[h_cursor] += 1.0;
+                    }
                 }
                 if has_memory && let Some(m) = engine.latest_memory() {
                     h_with_by_horizon[h_cursor] = Some(tensor_to_cpu_f32(m)?);
-                }
-                let snap = engine.snapshot_state();
-                let re_out = engine.detect_next(re_img, re_act)?;
-                if matched_target(&re_out.detections, re_cls, &re_xyxy) {
-                    sum_reappear[h_cursor] += 1.0;
                 }
                 engine.restore_snapshot(snap)?;
                 h_cursor += 1;
             }
         }
 
-        // --- Branch B (`without_obj` counterfactual): target occluded from frame 0 ---
+        // --- Branch B (`without_obj` counterfactual): leave prefix `0..cue_fi` identical and
+        //     occlude from `cue_fi` onward with the same `static_rect` ---
         if has_memory {
             engine.set_use_predictive_fusion(false);
             engine.set_emit_anticipated(false);
             engine.set_emit_reward_done(false);
-            let masked_0 = mask_image_rect(&real_frames[0], cue_rect);
-            engine.reset(&masked_0, stream_seed)?;
+            let frame0 = if cue_fi == 0 {
+                mask_image_rect(&real_frames[0], static_rect)
+            } else {
+                real_frames[0].clone()
+            };
+            engine.reset(&frame0, stream_seed)?;
             for (fi, frame) in real_frames.iter().enumerate().take(cue_fi + 1).skip(1) {
                 let act = extract_action(action_space, &trans, fi - 1);
-                let masked_fi = mask_image_rect(frame, cue_rect);
-                engine.detect_next(&masked_fi, act.as_ref())?;
+                if fi == cue_fi {
+                    let masked_cue = mask_image_rect(frame, static_rect);
+                    engine.detect_next(&masked_cue, act.as_ref())?;
+                } else {
+                    engine.detect_next(frame, act.as_ref())?;
+                }
             }
             let mut b_cursor = 0usize;
             for step in 1..=max_gap {
-                let (occ_ref, act_ref) = if let Some(rs) = real_gap_steps.get(step - 1) {
-                    (&rs.occ_img, rs.action.as_ref())
+                let (occ_ref, act_ref, probe_act) = if let Some(rs) = real_gap_steps.get(step - 1) {
+                    (
+                        &rs.occ_img,
+                        rs.action.as_ref(),
+                        rs.reappear.as_ref().map_or(rs.next_action.as_ref(), |r| r.action.as_ref()),
+                    )
                 } else {
-                    (&tail_occ_img, None)
+                    (&tail_occ_img, None, None)
                 };
                 let _ = engine.detect_next(occ_ref, act_ref)?;
                 if b_cursor < unique_horizons.len() && unique_horizons[b_cursor] == step {
+                    let snap = engine.snapshot_state();
+                    let _ = engine.detect_next(occ_ref, probe_act)?;
                     if let (Some(hw), Some(m_wo)) = (&h_with_by_horizon[b_cursor], engine.latest_memory()) {
                         let h_wo = tensor_to_cpu_f32(m_wo)?;
                         let snr = diff_l2_norm_f64(hw, &h_wo) / (h_0_norm + 1e-8);
                         sum_snr[b_cursor] += snr;
                     }
+                    engine.restore_snapshot(snap)?;
                     b_cursor += 1;
                 }
             }
@@ -453,10 +534,13 @@ pub fn evaluate_occlusion_persistence(
         .iter()
         .map(|&gap_frames| {
             let idx = unique_horizons.binary_search(&gap_frames).expect("present");
+            let in_occ = if occ_denom[idx] > 0 { sum_in_occ[idx] / (occ_denom[idx] as f64) } else { 0.0 };
+            let reapp =
+                if reappear_denom[idx] > 0 { sum_reappear[idx] / (reappear_denom[idx] as f64) } else { 0.0 };
             OcclusionHorizonScore {
                 gap_frames,
-                in_occlusion_recall: sum_in_occ[idx] * inv_ep,
-                reappearance_recall: sum_reappear[idx] * inv_ep,
+                in_occlusion_recall: in_occ,
+                reappearance_recall: reapp,
                 memory_snr: sum_snr[idx] * inv_ep,
             }
         })

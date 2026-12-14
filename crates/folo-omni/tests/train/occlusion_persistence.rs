@@ -306,4 +306,17 @@ fn gap_carry_bptt_and_occlusion_persistence_eval_smoke() {
     .unwrap();
     assert_eq!(rep_stateless.horizons.len(), 1);
     assert_eq!(rep_stateless.horizons[0].memory_snr, 0.0);
+
+    // Mismatched class_names must be rejected via `validate_dataset_classes`.
+    let bad_cls_cfg = tiny_arena_model_cfg(2, 0).with_reward_done(false).with_class_names(vec![
+        "wrong_a".into(),
+        "wrong_b".into(),
+        "wrong_c".into(),
+        "wrong_d".into(),
+    ]);
+    let bad_cls_model = new_model(bad_cls_cfg, 9308);
+    assert!(
+        evaluate_occlusion_persistence(&bad_cls_model, ds.as_ref(), &eval_cfg).is_err(),
+        "mismatched dataset class_names must fail evaluate_occlusion_persistence"
+    );
 }

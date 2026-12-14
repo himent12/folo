@@ -6,6 +6,8 @@ mod reward_head;
 
 use std::sync::Arc;
 
+#[cfg(not(target_arch = "wasm32"))]
+use folo_core::UnaryOp;
 use folo_core::rng::Rng;
 use folo_core::{DType, NormAct, Tensor};
 use folo_nn::{Conv2d, Conv2dConfig, FiLM, Forward, GroupNorm, Module, RoPE2d};
@@ -412,10 +414,56 @@ impl OmniDynamicsCore {
             }
         }
         let mid1 = run_adagn_res_block(&self.mid_res1, &feat, &cond_eff, false)?;
+        // Precompute `feat_proj = proj_in(norm(mid1))` ONCE outside the gap loop and iterate only
+        // the recurrent GRU gates + candidate update (skipping redundant `norm`/`proj_in` and
+        // discarded `out_norm`/`fuse_out` projections on every step).
+        let feat_norm = cell.norm.forward(&mid1)?;
+        let feat_proj = cell.proj_in.forward(&feat_norm)?;
+        let is_gpu = mid1.device().is_gpu();
+        let mem_ch = cell.mem_channels();
+        let gates_p = cell.gates_conv.config().params();
+        let cand_p = cell.cand_conv.config().params();
         let mut h_cur = memory.detach();
         for _ in 0..gap_steps {
-            let (_, h_next) = cell.forward(&mid1, &h_cur)?;
-            h_cur = h_next;
+            let h_in = match_dtype(&h_cur, feat_proj.dtype())?;
+            let (z, h_cand) = if is_gpu {
+                let gates = Tensor::conv2d_act_cat(
+                    &[&feat_proj, &h_in],
+                    &cell.gates_conv.weight,
+                    cell.gates_conv.bias.as_ref(),
+                    &gates_p,
+                    Some(UnaryOp::Sigmoid),
+                )?;
+                let r = gates.narrow(1, 0, mem_ch)?;
+                let z = gates.narrow(1, mem_ch, mem_ch)?;
+                let h_in_r = match_dtype(&h_in, r.dtype())?;
+                let rh = r.mul(&h_in_r)?;
+                let feat_proj_c = match_dtype(&feat_proj, rh.dtype())?;
+                let h_cand = Tensor::conv2d_act_cat(
+                    &[&feat_proj_c, &rh],
+                    &cell.cand_conv.weight,
+                    cell.cand_conv.bias.as_ref(),
+                    &cand_p,
+                    Some(UnaryOp::Tanh),
+                )?;
+                (z, h_cand)
+            } else {
+                let gate_in = Tensor::cat(&[feat_proj.clone(), h_in.clone()], 1)?;
+                let gates = cell.gates_conv.forward(&gate_in)?;
+                let r = gates.narrow(1, 0, mem_ch)?.sigmoid()?;
+                let z = gates.narrow(1, mem_ch, mem_ch)?.sigmoid()?;
+                let rh = r.mul(&match_dtype(&h_in, r.dtype())?)?;
+                let cand_in = Tensor::cat(&[match_dtype(&feat_proj, rh.dtype())?, rh], 1)?;
+                let h_cand = cell.cand_conv.forward(&cand_in)?.tanh()?;
+                (z, h_cand)
+            };
+            let z_c = match_dtype(&z, h_cand.dtype())?;
+            let h_in_c = match_dtype(&h_in, h_cand.dtype())?;
+            h_cur = if is_gpu {
+                h_in_c.add(&z_c.mul(&h_cand.sub(&h_in_c)?)?)?
+            } else {
+                z_c.rsub_scalar(1.0)?.mul(&h_in_c)?.add(&z_c.mul(&h_cand)?)?
+            };
         }
         Ok(h_cur)
     }
