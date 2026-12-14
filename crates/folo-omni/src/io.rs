@@ -179,7 +179,7 @@ fn validate_omni_sentinels<'a>(
         ("dynamics.in_conv.weight", &[spec.dynamics[0], meta.model.dynamics_in_channels(), 3, 3]),
         ("dynamics.out_conv.weight", &[meta.model.latent_channels, spec.dynamics[0], 3, 3]),
     ];
-    let check_sentinel = |name: &str, want_shape: &[usize]| -> Result<()> {
+    let mut check_sentinel = |name: &str, want_shape: &[usize]| -> Result<()> {
         let ema_name = format!("ema.{name}");
         let info = lookup(&ema_name).or_else(|| lookup(name)).ok_or_else(|| {
             OmniError::Invalid(format!(
