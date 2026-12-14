@@ -30,9 +30,10 @@ pub mod train;
 pub use config::{OmniModelConfig, OmniScale, OmniScaleSpec};
 pub use engine::{
     AnticipatedStep, AutonomousForecastMode, BatchedOmniRolloutEngine, BatchedOmniState, BatchedOmniStep,
-    BatchedPriorMode, OmniModel, OmniReflexRunner, OmniResizePolicy, OmniRolloutEngine, OmniRolloutState,
-    OmniRolloutStep, OmniSampleOutput, ReflexOutput, TemporalDetectEngine, TemporalDetectOutput,
-    sample_next_frame_omni,
+    BatchedPriorMode, MAX_PERSISTENCE_OCCLUDED_FRAMES, MAX_PERSISTENCE_SLOTS, OmniModel, OmniReflexRunner,
+    OmniResizePolicy, OmniRolloutEngine, OmniRolloutState, OmniRolloutStep, OmniSampleOutput,
+    PersistentObjectSlot, ReflexOutput, TemporalDetectEngine, TemporalDetectOutput,
+    TemporalPersistenceConfig, sample_next_frame_omni,
 };
 pub use error::{OmniError, Result};
 pub use io::{
@@ -43,8 +44,8 @@ pub use io::{
 pub use io::{export_omni_f16, inspect_omni_meta, load_omni_weights, save_omni_weights};
 pub use model::{
     ActionForecastSampling, ActionPriorHead, ActionPriorOutput, ConvGnSilu, FoloOmniModel, FuturePyramid,
-    FuturePyramidAdapter, GnResBlock, LatentOmniModel, ObjectPriorInjector, OmniBoxBranch, OmniClsBranch,
-    OmniDetectHead, OmniDynamicsCore, OmniHeadLevel, OmniNeck, OmniNeckFeatures, OmniO2oLevel,
+    FuturePyramidAdapter, GnResBlock, LatentOmniModel, MemoryWriteGate, ObjectPriorInjector, OmniBoxBranch,
+    OmniClsBranch, OmniDetectHead, OmniDynamicsCore, OmniHeadLevel, OmniNeck, OmniNeckFeatures, OmniO2oLevel,
     OmniPerceptionContext, OmniPerceptionEncoder, OmniRewardDoneHead, OmniSppf, OmniVelocityOutput,
     PerceptionPyramid, PredictiveFusionGate, PredictiveFusionLevel,
 };

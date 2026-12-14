@@ -2,17 +2,21 @@
 //! object-grounded multi-scale symlog reward & done head ([`OmniRewardDoneHead`]).
 
 mod ode_hoist;
+mod reward_head;
 
 use std::sync::Arc;
 
 use folo_core::rng::Rng;
-use folo_core::{NormAct, Tensor};
-use folo_nn::{Conv2d, Conv2dConfig, FiLM, Forward, GroupNorm, Linear, Module, RoPE2d};
+use folo_core::{DType, NormAct, Tensor};
+use folo_nn::{Conv2d, Conv2dConfig, FiLM, Forward, GroupNorm, Module, RoPE2d};
 use folo_world::{AdaGnResBlock, BottleneckAttnBlock, CondEmbed, SpatialMemoryCell};
 
 pub(crate) use ode_hoist::PreparedOdeCond;
 use ode_hoist::{add_broadcast_cfg, tight_leading_batch};
+pub(crate) use reward_head::ObjGrounding;
+pub use reward_head::OmniRewardDoneHead;
 
+use super::memory_gate::MemoryWriteGate;
 use super::ops::{match_dtype, run_adagn_res_block, run_attn_block_windowed, safe_groups, spatial_max_safe};
 use crate::config::OmniModelConfig;
 use crate::error::{OmniError, Result, ensure_omni};
@@ -66,118 +70,6 @@ impl Module for UpLevel {
         if let Some(us) = &self.upsample {
             f("up", us);
         }
-    }
-}
-
-/// Multi-scale symlog reward and 2-class termination (`done`) head tapping `mid.res1`,
-/// full-resolution decoder output `out_feat`, `cond`, and optional object-grounded
-/// `[GAP(s3), GMP(s3), GAP(|delta_n3|)]` features.
-pub struct OmniRewardDoneHead {
-    /// Hidden fusion projection -> `cond_dim`.
-    pub fc1: Linear,
-    /// Scalar symlog reward projection `Linear(cond_dim -> 1)`.
-    pub reward_out: Linear,
-    /// 2-class termination logits `Linear(cond_dim -> 2)` (`[running, done]`).
-    pub done_out: Linear,
-    object_grounded: bool,
-}
-
-#[derive(Clone, Copy)]
-pub(crate) enum ObjGrounding<'a> {
-    Raw(&'a Tensor, &'a Tensor),
-    Pooled(&'a Tensor),
-}
-
-impl OmniRewardDoneHead {
-    /// Construct an [`OmniRewardDoneHead`].
-    pub fn new(
-        mid_dim: usize,
-        out_dim: usize,
-        cond_dim: usize,
-        num_classes: usize,
-        neck_c3: usize,
-        object_grounded: bool,
-        rng: &mut Rng,
-    ) -> Result<Self> {
-        ensure_omni!(
-            mid_dim > 0 && out_dim > 0 && cond_dim > 0,
-            "OmniRewardDoneHead: mid_dim ({mid_dim}), out_dim ({out_dim}), cond_dim ({cond_dim}) must be > 0"
-        );
-        let extra_obj = if object_grounded { 2 * num_classes + neck_c3 } else { 0 };
-        let in_dim = 2 * mid_dim + 2 * out_dim + cond_dim + extra_obj;
-        Ok(Self {
-            fc1: Linear::new(in_dim, cond_dim, true, rng),
-            reward_out: Linear::new(cond_dim, 1, true, rng),
-            done_out: Linear::new(cond_dim, 2, true, rng),
-            object_grounded,
-        })
-    }
-
-    /// Predict `(reward_symlog [B, 1], done_logits [B, 2])`.
-    pub fn forward(
-        &self,
-        mid_feat: &Tensor,
-        out_feat: &Tensor,
-        cond: &Tensor,
-        obj_grounding: Option<(&Tensor, &Tensor)>,
-    ) -> Result<(Tensor, Tensor)> {
-        self.forward_with_grounding(
-            mid_feat,
-            out_feat,
-            cond,
-            obj_grounding.map(|(s3, dn3)| ObjGrounding::Raw(s3, dn3)),
-        )
-    }
-
-    pub(crate) fn forward_with_grounding(
-        &self,
-        mid_feat: &Tensor,
-        out_feat: &Tensor,
-        cond: &Tensor,
-        obj_grounding: Option<ObjGrounding<'_>>,
-    ) -> Result<(Tensor, Tensor)> {
-        let mid_mean = mid_feat.mean([2, 3], false)?;
-        let dt = mid_mean.dtype();
-        let mid_max = spatial_max_safe(mid_feat, dt)?;
-        let out_mean = match_dtype(&out_feat.mean([2, 3], false)?, dt)?;
-        let out_max = spatial_max_safe(out_feat, dt)?;
-        let cond_t = match_dtype(cond, dt)?;
-        let cat = if self.object_grounded {
-            match obj_grounding.ok_or_else(|| {
-                OmniError::Invalid(
-                    "OmniRewardDoneHead: object-grounded head requires (s3, delta_n3) context".into(),
-                )
-            })? {
-                ObjGrounding::Raw(s3, delta_n3) => Tensor::cat(
-                    &[
-                        mid_mean,
-                        mid_max,
-                        out_mean,
-                        out_max,
-                        cond_t,
-                        match_dtype(&s3.mean([2, 3], false)?, dt)?,
-                        spatial_max_safe(s3, dt)?,
-                        match_dtype(&delta_n3.abs()?.mean([2, 3], false)?, dt)?,
-                    ],
-                    1,
-                )?,
-                ObjGrounding::Pooled(pooled) => {
-                    Tensor::cat(&[mid_mean, mid_max, out_mean, out_max, cond_t, match_dtype(pooled, dt)?], 1)?
-                }
-            }
-        } else {
-            Tensor::cat(&[mid_mean, mid_max, out_mean, out_max, cond_t], 1)?
-        };
-        let h = self.fc1.forward(&cat)?.gelu()?;
-        Ok((self.reward_out.forward(&h)?, self.done_out.forward(&h)?))
-    }
-}
-
-impl Module for OmniRewardDoneHead {
-    fn visit_children(&self, f: &mut dyn FnMut(&str, &dyn Module)) {
-        f("fc1", &self.fc1);
-        f("reward_out", &self.reward_out);
-        f("done_out", &self.done_out);
     }
 }
 
@@ -243,6 +135,7 @@ pub struct OmniDynamicsCore {
     cond_embed: CondEmbed,
     down_levels: Vec<DownLevel>,
     mid_res1: Arc<AdaGnResBlock>,
+    memory_gate: Option<MemoryWriteGate>,
     spatial_memory: Option<SpatialMemoryCell>,
     rope2d: Arc<RoPE2d>,
     mid_attn: Vec<Arc<BottleneckAttnBlock>>,
@@ -281,8 +174,17 @@ impl OmniDynamicsCore {
         let mid_c = ch[3];
         let mid_res1 = Arc::new(AdaGnResBlock::new(mid_c, mid_c, cond_dim, groups, rng)?);
         let spatial_memory = (config.memory_channels > 0)
-            .then(|| SpatialMemoryCell::new(mid_c, config.memory_channels, rng))
+            .then(|| {
+                SpatialMemoryCell::new_with_horizon(
+                    mid_c,
+                    config.memory_channels,
+                    config.memory_horizon_steps,
+                    rng,
+                )
+            })
             .transpose()?;
+        let memory_gate =
+            config.memory_object_gating.then(|| MemoryWriteGate::new(mid_c, groups, rng)).transpose()?;
         let rope2d = Arc::new(RoPE2d::new(mid_c / spec.attn_heads, config.max_grid_hw, config.max_grid_hw)?);
         let mid_attn = (0..spec.attn_layers)
             .map(|_| Ok(Arc::new(BottleneckAttnBlock::new(mid_c, spec.attn_heads, groups, rng)?)))
@@ -336,6 +238,7 @@ impl OmniDynamicsCore {
             cond_embed,
             down_levels,
             mid_res1,
+            memory_gate,
             spatial_memory,
             rope2d,
             mid_attn,
@@ -356,6 +259,11 @@ impl OmniDynamicsCore {
     #[inline]
     pub(crate) fn has_reward_done(&self) -> bool {
         self.reward_done_head.is_some()
+    }
+
+    #[inline]
+    pub(crate) fn has_memory_gate(&self) -> bool {
+        self.memory_gate.is_some()
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -419,10 +327,22 @@ impl OmniDynamicsCore {
         tau: &Tensor,
         action: &Tensor,
         memory: Option<&Tensor>,
+        prior_spatial: Option<&Tensor>,
         prior_cond: Option<&Tensor>,
     ) -> Result<Option<Tensor>> {
         Ok(self
-            .forward_encoder_mid(x_t, context, t, tau, action, memory, None, prior_cond, false, false)?
+            .forward_encoder_mid(
+                x_t,
+                context,
+                t,
+                tau,
+                action,
+                memory,
+                prior_spatial,
+                prior_cond,
+                false,
+                false,
+            )?
             .memory_out)
     }
 
@@ -545,9 +465,33 @@ impl OmniDynamicsCore {
                         );
                         h_prev.clone()
                     }
-                    None => Tensor::zeros_with(expected, mid1.dtype(), mid1.device())?,
+                    None => {
+                        let init_dt = if cell.max_horizon_steps() > 0 { DType::F32 } else { mid1.dtype() };
+                        Tensor::zeros_with(expected, init_dt, mid1.device())?
+                    }
                 };
-                let (fused, h_next) = cell.forward(&mid1, &h_in)?;
+                let (mid1_for_mem, write_gate) = match (&self.memory_gate, prior_spatial) {
+                    (Some(gate), Some(ps)) => {
+                        let d = mid1.dims();
+                        let expected_ps =
+                            [if broadcast_prior_spatial { b / 2 } else { d[0] }, d[1], d[2], d[3]];
+                        ensure_omni!(
+                            ps.dims() == expected_ps,
+                            "OmniDynamicsCore: prior_spatial shape {:?} does not match expected {expected_ps:?}",
+                            ps.dims()
+                        );
+                        let ps_c = match_dtype(ps, mid1.dtype())?;
+                        let ps_full = if broadcast_prior_spatial {
+                            Tensor::cat(&[ps_c.clone(), ps_c], 0)?
+                        } else {
+                            ps_c
+                        };
+                        let (m_in, wg) = gate.forward(&mid1, &ps_full)?;
+                        (m_in, Some(wg))
+                    }
+                    _ => (mid1, None),
+                };
+                let (fused, h_next) = cell.forward_gated(&mid1_for_mem, Some(&h_in), write_gate.as_ref())?;
                 (fused, Some(h_next))
             }
             None => (mid1, None),
@@ -834,6 +778,9 @@ impl Module for OmniDynamicsCore {
             f(&format!("down.{i}"), lvl);
         }
         f("mid.res1", self.mid_res1.as_ref());
+        if let Some(gate) = &self.memory_gate {
+            f("mid.memory_gate", gate);
+        }
         if let Some(mem) = &self.spatial_memory {
             f("mid.memory", mem);
         }

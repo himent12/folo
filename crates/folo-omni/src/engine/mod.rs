@@ -32,7 +32,10 @@ pub use preprocess::OmniResizePolicy;
 pub use reflex::{OmniReflexRunner, ReflexOutput};
 pub use rollout::{OmniRolloutEngine, OmniRolloutState, OmniRolloutStep};
 pub use sampler::{OmniSampleOutput, sample_next_frame_omni};
-pub use temporal_detect::{AnticipatedStep, TemporalDetectEngine, TemporalDetectOutput};
+pub use temporal_detect::{
+    AnticipatedStep, MAX_PERSISTENCE_OCCLUDED_FRAMES, MAX_PERSISTENCE_SLOTS, PersistentObjectSlot,
+    TemporalDetectEngine, TemporalDetectOutput, TemporalPersistenceConfig,
+};
 
 /// Forecasting mode for autonomous action-free rollouts and multi-step box anticipation.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]

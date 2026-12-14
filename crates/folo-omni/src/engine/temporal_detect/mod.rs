@@ -3,6 +3,11 @@
 //! multi-step future box anticipation ([`TemporalDetectEngine::anticipate`]).
 
 mod gpu_plan;
+mod persistence;
+
+pub use persistence::{
+    MAX_PERSISTENCE_OCCLUDED_FRAMES, MAX_PERSISTENCE_SLOTS, PersistentObjectSlot, TemporalPersistenceConfig,
+};
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -24,7 +29,7 @@ use crate::model::{
 use super::helpers::{
     PreparedPriorTag, PrevN3Tag, check_wasm_gpu_readback, encode_single_frame, ensure_tight_dense,
     extract_perception_context_for_model, frame_for_perception, future_pyramid_pixel_hw,
-    make_prepared_prior_tag,
+    make_prepared_prior_tag, memory_dtype,
 };
 use super::preprocess::{OmniResizePolicy, prepare_frame_for_policy, unmap_detections};
 use super::rollout::{OmniRolloutEngine, OmniRolloutState};
@@ -153,6 +158,9 @@ pub struct TemporalDetectOutput {
     pub done_prob: Option<f32>,
     /// `true` iff [`crate::PredictiveFusionGate`] fused a world-model prior into `detections`.
     pub used_prior: bool,
+    /// Persistent object slots tracked across visible and occluded frames (empty when temporal
+    /// persistence is disabled via [`TemporalDetectEngine::with_persistence`]).
+    pub persistent_objects: Vec<PersistentObjectSlot>,
 }
 
 /// One horizon step returned by [`TemporalDetectEngine::anticipate`].
@@ -197,6 +205,7 @@ pub struct TemporalDetectEngine<M: OmniModel> {
     pub(super) prev_n3_tag: Option<PrevN3Tag>,
     pub(super) prev_prepared_prior: Option<PreparedObjectPrior>,
     pub(super) prev_prepared_prior_tag: Option<PreparedPriorTag>,
+    persistence: Option<persistence::PersistentSlotBank>,
     pub(super) initialized: bool,
     pub(super) frame_index: u64,
 }
@@ -239,6 +248,7 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
             prev_n3_tag: None,
             prev_prepared_prior: None,
             prev_prepared_prior_tag: None,
+            persistence: None,
             initialized: false,
             frame_index: 0,
         })
@@ -352,6 +362,33 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
         with_resize_policy(resize_policy: OmniResizePolicy);
     }
 
+    /// Enable opt-in fused neck feedback and persistent object slot tracking across occlusions.
+    pub fn with_persistence(mut self, cfg: TemporalPersistenceConfig) -> Result<Self> {
+        self.persistence = Some(persistence::PersistentSlotBank::new(cfg)?);
+        Ok(self)
+    }
+
+    /// Enable, update, or disable temporal persistence (`None` disables).
+    pub fn set_persistence(&mut self, cfg: Option<TemporalPersistenceConfig>) -> Result<()> {
+        self.persistence = cfg.map(persistence::PersistentSlotBank::new).transpose()?;
+        Ok(())
+    }
+
+    /// Active temporal persistence configuration, if enabled.
+    pub fn persistence_config(&self) -> Option<&TemporalPersistenceConfig> {
+        self.persistence.as_ref().map(persistence::PersistentSlotBank::config)
+    }
+
+    /// Current live persistent object slots (empty when disabled or before [`Self::reset`]).
+    pub fn persistent_objects(&self) -> &[PersistentObjectSlot] {
+        self.persistence.as_ref().map_or(&[], persistence::PersistentSlotBank::slots)
+    }
+
+    #[inline]
+    pub(super) fn feedback_fused_neck(&self) -> bool {
+        self.persistence.as_ref().is_some_and(|b| b.config().feedback_fused_neck)
+    }
+
     /// Enable or disable GPU [`ForwardPlans`] caching for `detect_next` and `anticipate`.
     pub fn set_plans_enabled(&self, on: bool) {
         self.plans_enabled.store(on, Ordering::Relaxed);
@@ -435,6 +472,12 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
             stored_prior,
             frame_index,
         );
+        let [img_w, img_h] = self.rollout.omni_model().config().image_size;
+        let persistent_objects = self
+            .persistence
+            .as_mut()
+            .map(|bank| bank.update(&detections, frame_index, [img_h, img_w]))
+            .unwrap_or_default();
         Ok(TemporalDetectOutput {
             frame_index,
             detections,
@@ -442,6 +485,7 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
             reward: prior_out.reward,
             done_prob: prior_out.done_prob,
             used_prior,
+            persistent_objects,
         })
     }
 
@@ -510,6 +554,9 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
                 .transpose()?;
             let candidate_state =
                 self.rollout.build_reset_state_with_prev_n3(init_ctx, Some(seed), init_prev_n3)?;
+            if let Some(bank) = &mut self.persistence {
+                bank.reset();
+            }
             let mut out =
                 self.finish_eager_step(&neck_raw, prepared_prior, candidate_state, detections, false, 0)?;
             self.last_letterbox = lb;
@@ -664,12 +711,14 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
             let eval_o2o = omni.detect_head.head_mode() == HeadMode::O2o;
             let want_grounding =
                 self.emit_anticipated && self.emit_reward_done && omni.dynamics.has_reward_done();
+            let feedback_fused = used_prior && self.feedback_fused_neck();
+            let neck_for_feedback = if feedback_fused { &neck_for_det } else { &neck_raw };
             let prepared_prior = build_prepared_prior_from_neck(
                 omni,
-                &neck_raw,
+                neck_for_feedback,
                 cls_maps_det,
                 scene_vec,
-                !used_prior && !eval_o2o,
+                (feedback_fused || !used_prior) && !eval_o2o,
                 resolved_prev_n3.as_ref(),
                 want_grounding,
             )?;
@@ -698,7 +747,7 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
             };
             let next_frame_index = self.frame_index + 1;
             self.finish_eager_step(
-                &neck_raw,
+                neck_for_feedback,
                 prepared_prior,
                 candidate_state,
                 detections,
@@ -851,10 +900,11 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
             prev_prepared_prior,
             emit_future,
         )?;
+        let mem_dt = memory_dtype(self.rollout.model(), dtype);
         let next_mem = validate_memory_out(
             prev_memory.is_some(),
             mem_out,
-            dtype,
+            mem_dt,
             true,
             "TemporalDetectEngine::detect_next: stateful model omitted memory_out during memory transition",
         )?;
@@ -900,10 +950,11 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
             dtype,
             device,
         )?;
+        let mem_dt = memory_dtype(self.rollout.model(), dtype);
         let next_memory = validate_memory_out(
             state.memory.is_some(),
             mem_out,
-            dtype,
+            mem_dt,
             true,
             "TemporalDetectEngine: stateful model omitted memory_out during prior step",
         )?;

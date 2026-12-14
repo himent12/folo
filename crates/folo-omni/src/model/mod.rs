@@ -8,6 +8,7 @@ pub mod dynamics;
 pub mod encoder;
 pub(crate) mod fast_infer;
 mod latent;
+pub mod memory_gate;
 pub mod neck;
 pub mod ops;
 
@@ -34,6 +35,7 @@ pub use encoder::{OmniPerceptionEncoder, OmniSppf, PerceptionPyramid};
 pub use latent::LatentOmniModel;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use latent::validate_latent_omni_vae_compat;
+pub use memory_gate::MemoryWriteGate;
 pub use neck::{OmniNeck, OmniNeckFeatures, PredictiveFusionGate, PredictiveFusionLevel};
 pub use ops::{ConvGnSilu, GnResBlock};
 

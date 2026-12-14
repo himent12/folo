@@ -15,6 +15,12 @@ use crate::error::{
 /// Maximum recurrent spatial memory width (`memory_channels`), matching `folo-world`.
 const MAX_MEMORY_CHANNELS: usize = 512;
 
+/// Minimum non-zero multi-timescale chrono horizon (`memory_horizon_steps`).
+pub const MIN_MEMORY_HORIZON_STEPS: usize = 4;
+
+/// Maximum multi-timescale chrono horizon (`memory_horizon_steps`).
+pub const MAX_MEMORY_HORIZON_STEPS: usize = 10_000;
+
 /// Maximum per-frame latent channels (`latent_channels`), matching `folo-world`.
 const MAX_LATENT_CHANNELS: usize = 512;
 
@@ -248,6 +254,14 @@ pub struct OmniModelConfig {
     /// Recurrent spatial bottleneck memory channels (`0` disables `SpatialMemoryCell`).
     #[serde(skip_serializing_if = "is_zero_usize")]
     pub memory_channels: usize,
+    /// Multi-timescale chrono-initialization horizon for `SpatialMemoryCell` (`0` = legacy uniform
+    /// `-1.5` bias; `4..=10_000` enables log-uniform fast/slow lanes and strict `F32` state carry).
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub memory_horizon_steps: usize,
+    /// Enable object-grounded `MemoryWriteGate` before `SpatialMemoryCell` (requires
+    /// `memory_channels > 0 && object_prior`).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub memory_object_gating: bool,
     /// Enable the auxiliary symlog reward and 2-class terminal (`done`) head.
     pub predict_reward_done: bool,
     /// DFL bins per box side (`>= 2`, default `16`).
@@ -307,6 +321,8 @@ impl Default for OmniModelConfig {
             context_len: 4,
             action: WorldActionConfig::Discrete { num_actions: 9 },
             memory_channels: 0,
+            memory_horizon_steps: 0,
+            memory_object_gating: false,
             predict_reward_done: true,
             reg_max: 16,
             iou_head: true,
@@ -353,6 +369,10 @@ impl OmniModelConfig {
         with_class_names(class_names: Vec<String>);
         /// Set recurrent spatial bottleneck memory channels (`0` disables `SpatialMemoryCell`).
         with_memory_channels(memory_channels: usize);
+        /// Set multi-timescale chrono-initialization horizon for `SpatialMemoryCell` (`0` or `4..=10_000`).
+        with_memory_horizon_steps(memory_horizon_steps: usize);
+        /// Enable or disable object-grounded `MemoryWriteGate` before `SpatialMemoryCell`.
+        with_memory_object_gating(memory_object_gating: bool);
         /// Enable or disable the auxiliary symlog reward and 2-class done head.
         with_reward_done(predict_reward_done: bool);
         /// Set DFL bins per side (`reg_max >= 2`).
@@ -450,6 +470,8 @@ impl OmniModelConfig {
             && self.context_len == other.context_len
             && self.action == other.action
             && self.memory_channels == other.memory_channels
+            && self.memory_horizon_steps == other.memory_horizon_steps
+            && self.memory_object_gating == other.memory_object_gating
             && self.predict_reward_done == other.predict_reward_done
             && self.reg_max == other.reg_max
             && self.iou_head == other.iou_head
@@ -636,6 +658,26 @@ impl OmniModelConfig {
                     && self.memory_channels.is_multiple_of(group_align),
                 "{C}: memory_channels must be 0 or a multiple of 4 and {group_align} in 4..={MAX_MEMORY_CHANNELS}, got {}",
                 self.memory_channels
+            );
+        }
+        if self.memory_horizon_steps > 0 {
+            ensure_omni!(
+                self.memory_channels > 0,
+                "{C}: memory_horizon_steps ({}) requires memory_channels > 0",
+                self.memory_horizon_steps
+            );
+            check_range_usize(
+                C,
+                "memory_horizon_steps",
+                self.memory_horizon_steps,
+                MIN_MEMORY_HORIZON_STEPS,
+                MAX_MEMORY_HORIZON_STEPS,
+            )?;
+        }
+        if self.memory_object_gating {
+            ensure_omni!(
+                self.memory_channels > 0 && self.object_prior,
+                "{C}: memory_object_gating requires memory_channels > 0 and object_prior = true"
             );
         }
         Ok(())

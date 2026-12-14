@@ -614,7 +614,7 @@ impl<M: OmniModel> OmniRolloutEngine<M> {
             );
 
             let engine_device = self.device;
-            let engine_dtype = self.dtype;
+            let mem_dtype = super::helpers::memory_dtype(&self.model, self.dtype);
             let has_prev_n3 = self.state.prev_n3.is_some()
                 && self.state.prev_n3_tag == Some(self.make_prev_n3_tag(&self.state.context));
             let (sched_tag, sched_param_bits) = cfg.schedule.plan_key_parts();
@@ -723,7 +723,7 @@ impl<M: OmniModel> OmniRolloutEngine<M> {
                                 engine_device,
                             )));
                         }
-                        out.push(cast_dtype(next_mem, engine_dtype)?);
+                        out.push(cast_dtype(next_mem, mem_dtype)?);
                         mask |= SLOT_NEXT_MEMORY;
                     }
                     (Some(exp_shape), None) => {
