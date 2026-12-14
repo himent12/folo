@@ -67,7 +67,7 @@ cargo bench -p folo-world --bench eval_batched
 
 The runnable `world-arena` and `world-game-player` binaries live in [`himent12/folo-examples`](https://github.com/himent12/folo-examples) (`cargo run --release --bin world-arena`).
 
-`tests/dit/gpu.rs`, `tests/gpu.rs`, `tests/batched_rollout/gpu.rs`, `tests/planner/`, `tests/eval_batched.rs`, `tests/model_and_sampler/schedules_and_sync.rs`, and the GPU test in `tests/vae/` skip cleanly with a note when no hardware GPU adapter is available
+`tests/dit/gpu.rs`, `tests/gpu.rs`, `tests/batched_rollout/gpu.rs`, `tests/planner/`, `tests/eval_batched.rs`, `tests/model_and_sampler/schedules_and_sync.rs`, `tests/vae_generalization.rs`, and the GPU test in `tests/vae/` skip cleanly with a note when no hardware GPU adapter is available
 (`FOLO_GPU_TEST_SOFTWARE=1` runs them on a software adapter). No test in this crate is `#[ignore]`d.
 
 ## Further reading

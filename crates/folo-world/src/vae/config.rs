@@ -202,7 +202,8 @@ pub struct WorldVaeTrainConfig {
     pub loss: VaeLossConfig,
     /// Deterministic per-step training-batch augmentation (horizontal flip, photometric
     /// brightness/contrast/color-temperature jitter, and denoising sensor noise; all `0.0` by
-    /// default so legacy JSON and default training remain bit-identical).
+    /// default so legacy JSON omitting `augment` deserializes with augmentation disabled and
+    /// default training remains bit-identical, while newly serialized configs include `augment`).
     ///
     /// Applied strictly to training batches (never validation or `latent_scale` calibration).
     #[serde(default)]

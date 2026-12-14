@@ -96,7 +96,8 @@ pub use train::{
 pub use vae::{
     VaeAugmentConfig, VaeDomainShiftMetrics, VaeLoss, VaeLossConfig, WORLD_VAE_FAMILY, WORLD_VAE_FORMAT_SPEC,
     WORLD_VAE_TASK, WorldVae, WorldVaeConfig, WorldVaeMeta, augment_vae_batch, augment_vae_pair,
-    evaluate_vae_domain_shift, load_world_vae_from_bytes, world_vae_task_kind, write_world_vae_to_bytes,
+    evaluate_vae_domain_shift, evaluate_vae_domain_shift_async, load_world_vae_from_bytes,
+    world_vae_task_kind, write_world_vae_to_bytes,
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use vae::{

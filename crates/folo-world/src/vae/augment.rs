@@ -3,7 +3,7 @@
 //!
 //! All functions operate on `[B, 3, H, W]` RGB frame tensors in `[0.0, 1.0]` (the canonical pixel
 //! domain of [`super::WorldVae`], [`crate::SpatialCodec`], [`super::VaeLoss`], and
-//! [`super::WorldVaeTrainer`]), run cleanly on CPU, GPU, and `wasm32-unknown-unknown` with zero
+//! `WorldVaeTrainer`), run cleanly on CPU, GPU, and `wasm32-unknown-unknown` with zero
 //! per-pixel host loops, zero `unsafe`, and zero `libm` calls.
 //!
 //! ## Denoising VAE contract
@@ -26,8 +26,8 @@ use crate::codec::{SpatialCodec, to_device_if_needed};
 use crate::error::{Result, WorldError};
 use crate::model::match_dtype;
 
-/// `sqrt(3)` so uniform noise in `[-SQRT_3 * sigma, +SQRT_3 * sigma]` has mean `0` and exact
-/// standard deviation `sigma` with zero `libm` calls.
+/// `sqrt(3)` so continuous uniform noise in `[-SQRT_3 * sigma, +SQRT_3 * sigma]` has nominal
+/// pre-clamp mean `0` and standard deviation `sigma` with zero `libm` calls.
 const SQRT_3: f32 = 1.732_050_8;
 
 /// Maximum PSNR reported in dB when MSE approaches zero.
@@ -53,10 +53,10 @@ const DOMAIN_SHIFT_PRESETS: [(f32, f32, f32); 4] = [
 /// Deterministic photometric, horizontal-flip, and denoising sensor-noise augmentation settings for
 /// [`super::WorldVae`] training batches (`[B, 3, H, W]` RGB frames in `[0.0, 1.0]`).
 ///
-/// All fields default to `0.0` (disabled) so existing [`super::WorldVaeTrainConfig`] JSON and
-/// default training runs remain bit-for-bit identical to un-augmented training. Use
-/// [`Self::domain_generalization`] for unseen-venue lighting, white-balance, orientation, and
-/// sensor-noise robustness.
+/// All fields default to `0.0` (disabled) so legacy `WorldVaeTrainConfig` JSON (which omits
+/// `augment`) deserializes with augmentation disabled and default training runs remain bit-for-bit
+/// identical to un-augmented training. Use [`Self::domain_generalization`] for unseen-venue
+/// lighting, white-balance, orientation, and sensor-noise robustness.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct VaeAugmentConfig {
@@ -72,9 +72,11 @@ pub struct VaeAugmentConfig {
     /// `(1 + dt, 1.0, 1 - dt)` for warm/cool lighting invariance, validated in `[0.0, 0.5]`
     /// (default `0.0`).
     pub color_temp_jitter: f32,
-    /// Standard deviation of zero-`libm` additive uniform sensor noise (mean `0`, exact std
-    /// `noise_std`) applied to encoder inputs only while reconstruction targets remain noise-free,
-    /// validated finite in `[0.0, 0.5]` (default `0.0`).
+    /// Nominal pre-clamp standard deviation of zero-`libm` additive uniform sensor noise drawn on
+    /// the 24-bit half-open Philox grid over `[-sqrt(3) * noise_std, +sqrt(3) * noise_std)` and
+    /// applied to encoder inputs only while reconstruction targets remain noise-free, validated
+    /// finite in `[0.0, 0.5]` (default `0.0`). Clamping to `[0.0, 1.0]` shifts the realized moments
+    /// for pixels near `0.0` or `1.0`.
     pub noise_std: f32,
 }
 
@@ -143,15 +145,19 @@ pub struct VaeDomainShiftMetrics {
     pub shifted_mae: f32,
 }
 
-/// Apply deterministic [`VaeAugmentConfig`] transforms to a `[B, 3, H, W]` RGB batch `x` in
+/// Apply deterministic [`VaeAugmentConfig`] transforms to a finite `[B, 3, H, W]` RGB batch `x` in
 /// `[0.0, 1.0]`, returning `(encoder_input, recon_target)`.
 ///
+/// - **Input precondition:** `x` must contain finite pixel values in `[0.0, 1.0]`. On the active
+///   training hot path no host sync is inserted to scan for `NaN`s, so `Tensor::clamp(0.0, 1.0)`
+///   maps any stray `NaN` to `0.0` when `cfg.is_active()` (whereas `!cfg.is_active()` returns `x`
+///   unchanged).
 /// - When `!cfg.is_active()`, returns `(x.clone(), x.clone())` bit-identically without consuming
 ///   any draws from `rng`.
 /// - Horizontal flips and photometric transforms (`contrast_jitter`, `brightness_jitter`,
 ///   `color_temp_jitter`) apply identically to `encoder_input` and `recon_target`, clamped to
 ///   `[0.0, 1.0]`.
-/// - When `cfg.noise_std > 0.0`, zero-`libm` additive uniform sensor noise (mean `0`, exact std
+/// - When `cfg.noise_std > 0.0`, zero-`libm` additive uniform sensor noise (nominal pre-clamp std
 ///   `noise_std`) is applied to `encoder_input` only (clamped to `[0.0, 1.0]`), leaving
 ///   `recon_target` noise-free for denoising-VAE training.
 /// - Preserves `x`'s [`Device`] and floating [`DType`] (`F32` or `F16`) with zero per-pixel host
@@ -239,9 +245,10 @@ pub fn augment_vae_pair(x: &Tensor, cfg: &VaeAugmentConfig, rng: &mut Rng) -> Re
 }
 
 /// Apply deterministic [`VaeAugmentConfig`] transforms (including optional sensor noise) to a
-/// `[B, 3, H, W]` RGB batch `x` in `[0.0, 1.0]`, returning the augmented batch clamped to
+/// finite `[B, 3, H, W]` RGB batch `x` in `[0.0, 1.0]`, returning the augmented batch clamped to
 /// `[0.0, 1.0]`.
 ///
+/// Callers must supply finite `[0.0, 1.0]` inputs (see [`augment_vae_pair`] for clamping behavior).
 /// When `!cfg.is_active()`, returns `x.clone()` bit-identically without consuming any RNG draws.
 /// For denoising-VAE training where the reconstruction target must remain noise-free, use
 /// [`augment_vae_pair`].
@@ -249,15 +256,59 @@ pub fn augment_vae_batch(x: &Tensor, cfg: &VaeAugmentConfig, rng: &mut Rng) -> R
     augment_vae_pair(x, cfg, rng).map(|(input, _target)| input)
 }
 
-/// Evaluate a trained [`WorldVae`] on unmodified `clean_frames` (`[B, 3, H, W]` in `[0.0, 1.0]`)
-/// versus 4 deterministic unseen-venue domain shifts (warm white balance, cool white balance,
-/// low-contrast dim, high-contrast bright).
+/// Evaluate a trained [`WorldVae`] on unmodified finite `clean_frames` (`[B, 3, H, W]` in
+/// `[0.0, 1.0]`) versus 4 deterministic unseen-venue domain shifts (warm white balance, cool white
+/// balance, low-contrast dim, high-contrast bright).
 ///
-/// Runs deterministically under `no_grad` with `F32` metric accumulation and zero-`libm` IEEE
-/// logarithm PSNR, returning strictly finite [`VaeDomainShiftMetrics`] (or an error if the model
-/// or input yields non-finite values).
+/// Runs deterministically under `no_grad` with `F32` metric accumulation, one batched readback, and
+/// zero-`libm` IEEE logarithm PSNR, returning strictly finite [`VaeDomainShiftMetrics`] (or an
+/// error if inputs lie outside finite `[0.0, 1.0]` or the model yields non-finite values).
+///
+/// - **CPU weight dtype:** CPU evaluation requires `F32` VAE weights (`F16` frames are cast to
+///   `F32` automatically; cast CPU `F16` weights via `vae.to_dtype(DType::F32)` or run on GPU).
+/// - **Browser WebGPU (`wasm32`):** synchronous GPU readback is unsupported on `wasm32`; call
+///   [`evaluate_vae_domain_shift_async`] for WebGPU VAEs or evaluate on CPU.
 pub fn evaluate_vae_domain_shift(vae: &WorldVae, clean_frames: &Tensor) -> Result<VaeDomainShiftMetrics> {
-    let (b, h, w) = validate_rgb_batch(clean_frames, "evaluate_vae_domain_shift")?;
+    #[cfg(target_arch = "wasm32")]
+    if vae.device().is_gpu() {
+        return Err(WorldError::Invalid(
+            "evaluate_vae_domain_shift: synchronous GPU readback is unsupported on wasm32; \
+             call evaluate_vae_domain_shift_async or evaluate on CPU"
+                .into(),
+        ));
+    }
+    let stats = build_domain_shift_stats_tensor(vae, clean_frames)?;
+    let vals = stats.to_device(Device::Cpu)?.to_vec::<f32>()?;
+    finish_domain_shift_metrics(&vals)
+}
+
+/// Non-blocking async variant of [`evaluate_vae_domain_shift`] supporting browser WebGPU as well as
+/// native GPU and CPU [`WorldVae`] instances via a single [`folo_gpu::download_async`] readback.
+///
+/// Enforces the same finite `[0.0, 1.0]` frame contract and CPU `F32` VAE weight requirement as
+/// [`evaluate_vae_domain_shift`].
+pub async fn evaluate_vae_domain_shift_async(
+    vae: &WorldVae,
+    clean_frames: &Tensor,
+) -> Result<VaeDomainShiftMetrics> {
+    let stats = build_domain_shift_stats_tensor(vae, clean_frames)?;
+    let cpu_stats = if stats.device().is_gpu() {
+        let ctx = folo_gpu::context_for(stats.device()).ok_or_else(|| {
+            WorldError::Invalid(format!(
+                "evaluate_vae_domain_shift_async: no registered GPU context for {:?}",
+                stats.device()
+            ))
+        })?;
+        folo_gpu::download_async(&ctx, &stats).await?
+    } else {
+        stats
+    };
+    let vals = cpu_stats.to_vec::<f32>()?;
+    finish_domain_shift_metrics(&vals)
+}
+
+fn build_domain_shift_stats_tensor(vae: &WorldVae, clean_frames: &Tensor) -> Result<Tensor> {
+    let (_b, h, w) = validate_rgb_batch(clean_frames, "evaluate_vae_domain_shift")?;
     let ds = vae.spatial_downsample();
     if h < ds || w < ds || !h.is_multiple_of(ds) || !w.is_multiple_of(ds) {
         return Err(WorldError::Invalid(format!(
@@ -266,69 +317,111 @@ pub fn evaluate_vae_domain_shift(vae: &WorldVae, clean_frames: &Tensor) -> Resul
     }
 
     let device = vae.device();
+    if device.is_cpu() && vae.weight_dtype() != DType::F32 {
+        return Err(WorldError::Invalid(format!(
+            "evaluate_vae_domain_shift: CPU evaluation requires F32 WorldVae weights, got {:?} \
+             (convert via `vae.to_dtype(DType::F32)` or move to GPU)",
+            vae.weight_dtype()
+        )));
+    }
+
     let _ng = no_grad();
-    with_autocast(false, || -> Result<VaeDomainShiftMetrics> {
+    with_autocast(false, || -> Result<Tensor> {
         let clean_f32 = to_device_if_needed(match_dtype(clean_frames, DType::F32)?, device)?;
-        let (clean_psnr, clean_mae) = eval_recon_psnr_mae(vae, &clean_f32, "clean")?;
+        let mut scalars = Vec::with_capacity(3 + 2 * (1 + DOMAIN_SHIFT_PRESETS.len()));
+        // Pack clean_f32 range & finiteness checks into the same single readback (zero extra syncs).
+        scalars.push(clean_f32.min_all()?.reshape([1])?);
+        scalars.push(clean_f32.max_all()?.reshape([1])?);
+        scalars.push(clean_f32.sum_all()?.reshape([1])?);
 
-        let mut shift_psnr_sum = 0.0f64;
-        let mut shift_mae_sum = 0.0f64;
-        for (idx, &(c_gain, b_shift, dt)) in DOMAIN_SHIFT_PRESETS.iter().enumerate() {
-            let mut scales = Vec::with_capacity(b * 3);
-            let mut biases = Vec::with_capacity(b * 3);
-            for _ in 0..b {
-                push_affine_rgb_01(c_gain, b_shift, dt, &mut scales, &mut biases);
-            }
-            let shifted = apply_affine_rgb_01(&clean_f32, scales, biases, b, device)?;
-            let label = match idx {
-                0 => "warm",
-                1 => "cool",
-                2 => "low_contrast",
-                _ => "high_contrast",
-            };
-            let (p, m) = eval_recon_psnr_mae(vae, &shifted, label)?;
-            shift_psnr_sum += p;
-            shift_mae_sum += m;
+        let (clean_mse_t, clean_mae_t) = recon_mse_mae_tensors(vae, &clean_f32)?;
+        scalars.push(clean_mse_t);
+        scalars.push(clean_mae_t);
+
+        for &(c_gain, b_shift, dt) in &DOMAIN_SHIFT_PRESETS {
+            let mut scales = Vec::with_capacity(3);
+            let mut biases = Vec::with_capacity(3);
+            push_affine_rgb_01(c_gain, b_shift, dt, &mut scales, &mut biases);
+            let shifted = apply_affine_rgb_01(&clean_f32, scales, biases, 1, device)?;
+            let (mse_t, mae_t) = recon_mse_mae_tensors(vae, &shifted)?;
+            scalars.push(mse_t);
+            scalars.push(mae_t);
         }
 
-        let n_shifts = DOMAIN_SHIFT_PRESETS.len() as f64;
-        let shifted_psnr = shift_psnr_sum / n_shifts;
-        let shifted_mae = shift_mae_sum / n_shifts;
-        let psnr_retention = if clean_psnr > 1e-6 {
-            shifted_psnr / clean_psnr
-        } else if shifted_psnr >= clean_psnr {
-            1.0
-        } else {
-            0.0
-        };
-
-        let metrics = VaeDomainShiftMetrics {
-            clean_psnr: clean_psnr as f32,
-            shifted_psnr: shifted_psnr as f32,
-            psnr_retention: psnr_retention as f32,
-            clean_mae: clean_mae as f32,
-            shifted_mae: shifted_mae as f32,
-        };
-        if !metrics.clean_psnr.is_finite()
-            || !metrics.shifted_psnr.is_finite()
-            || !metrics.psnr_retention.is_finite()
-            || !metrics.clean_mae.is_finite()
-            || !metrics.shifted_mae.is_finite()
-        {
-            return Err(WorldError::Invalid("evaluate_vae_domain_shift: produced non-finite metrics".into()));
-        }
-        Ok(metrics)
+        Ok(Tensor::cat(&scalars, 0)?)
     })
 }
 
-fn eval_recon_psnr_mae(vae: &WorldVae, frames_f32: &Tensor, label: &str) -> Result<(f64, f64)> {
+fn recon_mse_mae_tensors(vae: &WorldVae, frames_f32: &Tensor) -> Result<(Tensor, Tensor)> {
     let z = vae.encode(frames_f32)?;
     let recon = match_dtype(&vae.decode(&z)?, DType::F32)?;
     let diff = recon.sub(frames_f32)?;
     let mse_t = diff.square()?.mean_all()?.reshape([1])?;
     let mae_t = diff.abs()?.mean_all()?.reshape([1])?;
-    let vals = Tensor::cat(&[mse_t, mae_t], 0)?.to_device(Device::Cpu)?.to_vec::<f32>()?;
-    let (mse, mae) = (vals[0] as f64, vals[1] as f64);
+    Ok((mse_t, mae_t))
+}
+
+fn finish_domain_shift_metrics(vals: &[f32]) -> Result<VaeDomainShiftMetrics> {
+    let expected = 3 + 2 * (1 + DOMAIN_SHIFT_PRESETS.len());
+    if vals.len() != expected {
+        return Err(WorldError::Invalid(format!(
+            "evaluate_vae_domain_shift: expected {expected} metric scalars, got {}",
+            vals.len()
+        )));
+    }
+    let (in_min, in_max, in_sum) = (vals[0] as f64, vals[1] as f64, vals[2] as f64);
+    if !in_min.is_finite() || !in_max.is_finite() || !in_sum.is_finite() || in_min < 0.0 || in_max > 1.0 {
+        return Err(WorldError::Invalid(format!(
+            "evaluate_vae_domain_shift: clean_frames must contain finite values in [0.0, 1.0] \
+             (got min={in_min}, max={in_max}, sum={in_sum})"
+        )));
+    }
+
+    let (clean_psnr, clean_mae) = parse_psnr_mae(vals[3] as f64, vals[4] as f64, "clean")?;
+    let mut shift_psnr_sum = 0.0f64;
+    let mut shift_mae_sum = 0.0f64;
+    for (idx, label) in ["warm", "cool", "low_contrast", "high_contrast"].iter().enumerate() {
+        let base = 5 + 2 * idx;
+        let (p, m) = parse_psnr_mae(vals[base] as f64, vals[base + 1] as f64, label)?;
+        shift_psnr_sum += p;
+        shift_mae_sum += m;
+    }
+
+    let n_shifts = DOMAIN_SHIFT_PRESETS.len() as f64;
+    let shifted_psnr = shift_psnr_sum / n_shifts;
+    let shifted_mae = shift_mae_sum / n_shifts;
+    let psnr_retention = psnr_retention_ratio(clean_psnr, shifted_psnr);
+
+    let metrics = VaeDomainShiftMetrics {
+        clean_psnr: clean_psnr as f32,
+        shifted_psnr: shifted_psnr as f32,
+        psnr_retention: psnr_retention as f32,
+        clean_mae: clean_mae as f32,
+        shifted_mae: shifted_mae as f32,
+    };
+    if !metrics.clean_psnr.is_finite()
+        || !metrics.shifted_psnr.is_finite()
+        || !metrics.psnr_retention.is_finite()
+        || !metrics.clean_mae.is_finite()
+        || !metrics.shifted_mae.is_finite()
+    {
+        return Err(WorldError::Invalid("evaluate_vae_domain_shift: produced non-finite metrics".into()));
+    }
+    Ok(metrics)
+}
+
+#[inline]
+fn psnr_retention_ratio(clean_psnr: f64, shifted_psnr: f64) -> f64 {
+    if clean_psnr > 1e-6 {
+        shifted_psnr / clean_psnr
+    } else if shifted_psnr >= clean_psnr {
+        1.0
+    } else {
+        0.0
+    }
+}
+
+fn parse_psnr_mae(mse: f64, mae: f64, label: &str) -> Result<(f64, f64)> {
     if !mse.is_finite() || !mae.is_finite() || mse < 0.0 || mae < 0.0 {
         return Err(WorldError::Invalid(format!(
             "evaluate_vae_domain_shift ({label}): non-finite or negative reconstruction error (mse={mse}, mae={mae})"
@@ -424,4 +517,49 @@ fn ieee_ln(x: f64) -> f64 {
     }
     let k = exp as f64;
     k * LN2_HI + (2.0 * sum + k * LN2_LO)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ieee_ln_and_mse_to_psnr_match_reference_across_orders_of_magnitude() {
+        for &mse in &[1e-10, 1e-8, 1e-6, 1e-4, 1e-3, 0.0625, 0.25, 1.0] {
+            let got_ln = ieee_ln(mse);
+            let want_ln = mse.ln();
+            assert!((got_ln - want_ln).abs() < 1e-13, "ieee_ln({mse}): got={got_ln}, want={want_ln}");
+            let got_psnr = mse_to_psnr_ieee(mse);
+            let want_psnr = if mse <= 1e-10 {
+                MAX_SHIFT_PSNR_DB
+            } else {
+                (-10.0 * mse.log10()).clamp(0.0, MAX_SHIFT_PSNR_DB)
+            };
+            assert!(
+                (got_psnr - want_psnr).abs() < 1e-11,
+                "mse_to_psnr_ieee({mse}): got={got_psnr}, want={want_psnr}"
+            );
+        }
+        assert_eq!(mse_to_psnr_ieee(0.0), MAX_SHIFT_PSNR_DB);
+        assert_eq!(mse_to_psnr_ieee(1e-12), MAX_SHIFT_PSNR_DB);
+        assert!((mse_to_psnr_ieee(0.0625) - 12.041_199_826_559_248).abs() < 1e-11);
+    }
+
+    #[test]
+    fn push_affine_rgb_01_and_psnr_retention_fallback_match_exact_formulas() {
+        let (c_gain, b_shift, dt) = (1.25f32, -0.1f32, 0.2f32);
+        let (mut scales, mut biases) = (Vec::new(), Vec::new());
+        push_affine_rgb_01(c_gain, b_shift, dt, &mut scales, &mut biases);
+        let x = [0.2f32, 0.5, 0.8];
+        let wb = [1.0 + dt, 1.0, 1.0 - dt];
+        for c in 0..3 {
+            let got = x[c] * scales[c] + biases[c];
+            let want = wb[c] * (0.5 + c_gain * (x[c] - 0.5) + b_shift);
+            assert!((got - want).abs() < 1e-6, "ch={c}: got={got}, want={want}");
+        }
+        assert_eq!(psnr_retention_ratio(0.0, 0.0), 1.0);
+        assert_eq!(psnr_retention_ratio(1e-7, 2.0), 1.0);
+        assert_eq!(psnr_retention_ratio(1e-7, 0.0), 0.0);
+        assert!((psnr_retention_ratio(20.0, 15.0) - 0.75).abs() < 1e-12);
+    }
 }
