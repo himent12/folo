@@ -583,6 +583,7 @@ impl OmniTrainer {
         self.rng = resumed.resumed.rng;
         self.start_epoch = resumed.resumed.epoch as u32;
         self.pending_aux_resume = resumed.aux_vision_state;
+        self.pending_teacher_resume = self.cfg.vision_teacher.enabled;
         // Checkpoints saved via `OmniTrainer::save_checkpoint` persist `folo.omni.task_balance_state`
         // whenever `adaptive_task_balance = true`; `unwrap_or_default()` handles manually-saved
         // (`save_omni_checkpoint`) checkpoints that omit this optional metadata key.

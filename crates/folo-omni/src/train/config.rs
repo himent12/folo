@@ -10,6 +10,7 @@ use folo_nn::{DecayKind, EmaPowerConfig, LrSchedule, WsdTail};
 use folo_world::{SampleConfig, WorldActionConfig, WorldOptimizerChoice};
 use serde::{Deserialize, Serialize};
 
+use super::teacher::VisionTeacherConfig;
 use crate::config::OmniModelConfig;
 use crate::error::{
     Result, bail_omni, check_ge1, check_nonneg_f32, check_nonneg_f64, check_pos_f32, check_pos_f64,
@@ -217,6 +218,9 @@ pub struct OmniTrainConfig {
     pub vision_augment: Option<AugmentConfig>,
     /// Multi-task Vision-World objective settings.
     pub objective: OmniObjectiveConfig,
+    /// Frozen vision teacher pseudo-labeling settings for unlabeled or partially-labeled video
+    /// datasets (default disabled — exact legacy behavior).
+    pub vision_teacher: VisionTeacherConfig,
     /// Default ODE sampling config used for validation rollouts and saved in `.folo` metadata.
     pub sample: SampleConfig,
     /// Run validation every `val_every` epochs (`0` disables in-loop validation).
@@ -273,6 +277,7 @@ impl Default for OmniTrainConfig {
             augment: SequenceAugmentConfig::default(),
             vision_augment: None,
             objective: OmniObjectiveConfig::default(),
+            vision_teacher: VisionTeacherConfig::default(),
             sample: SampleConfig::default(),
             val_every: 5,
             val_episodes: 2,
@@ -290,8 +295,21 @@ impl OmniTrainConfig {
         const C: &str = "OmniTrainConfig";
         model_cfg.validate()?;
         self.objective.validate()?;
+        self.vision_teacher.validate()?;
         self.sample.validate()?;
         self.best_metric.validate()?;
+        if self.vision_teacher.enabled {
+            ensure_omni!(
+                self.mode != OmniTrainMode::VisionOnly,
+                "{C}: vision_teacher.enabled = true is only supported for pixel-space world training (Joint / WorldSelfSupervised), not VisionOnly"
+            );
+            ensure_omni!(
+                !model_cfg.latent_space && model_cfg.latent_channels == 3,
+                "{C}: vision_teacher.enabled = true requires pixel-space 3-channel RGB frames (got latent_space={}, latent_channels={})",
+                model_cfg.latent_space,
+                model_cfg.latent_channels
+            );
+        }
         ensure_omni!(!matches!(self.mode, OmniTrainMode::Unknown), "{C}: unsupported OmniTrainMode::Unknown");
         ensure_omni!(
             !(self.mode == OmniTrainMode::VisionOnly
@@ -538,6 +556,10 @@ pub struct OmniTrainSummary {
     /// Total optimizer step windows skipped across this `run` invocation due to non-finite loss or gradient overflow.
     #[serde(default)]
     pub steps_skipped: u64,
+    /// Total teacher pseudo-label boxes generated across this `run` invocation (`0` when no
+    /// vision teacher is active).
+    #[serde(default)]
+    pub teacher_pseudo_boxes_generated: u64,
     /// Mean training loss breakdown of the final completed epoch.
     pub final_train_loss: OmniLossValues,
     /// Best 1-step validation PSNR observed, if world validation ran.
@@ -670,6 +692,10 @@ pub(super) fn validate_resume_config_compat(saved: &OmniTrainConfig, cur: &OmniT
     ensure_omni!(
         saved.objective == cur.objective,
         "cannot resume: OmniObjectiveConfig does not match saved checkpoint"
+    );
+    ensure_omni!(
+        saved.vision_teacher.eq_exact(&cur.vision_teacher),
+        "cannot resume: VisionTeacherConfig does not match saved checkpoint"
     );
     ensure_omni!(
         saved.augment == cur.augment && saved.vision_augment == cur.vision_augment,

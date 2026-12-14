@@ -28,6 +28,7 @@ use folo_world::WorldVae;
 use super::co_train::{AuxVisionResumeState, AuxVisionState};
 use super::config::{OmniTrainConfig, is_augment_active, validate_dataset_action_compat};
 use super::latent::OmniLatentSequenceLoader;
+use super::teacher::FrozenVisionTeacher;
 use crate::config::OmniModelConfig;
 use crate::error::{OmniError, Result, ensure_omni};
 use crate::io::OmniWeightsMeta;
@@ -115,6 +116,9 @@ pub struct OmniTrainer {
     pub(super) source: TrainDataSource,
     pub(super) aux_vision: Option<AuxVisionState>,
     pub(super) pending_aux_resume: Option<AuxVisionResumeState>,
+    pub(super) vision_teacher: Option<FrozenVisionTeacher>,
+    pub(super) pending_teacher_resume: bool,
+    pub(super) teacher_pseudo_boxes_generated: u64,
     pub(super) task_balance: TaskBalanceState,
     pub(super) run_dir: Option<PathBuf>,
     pub(super) rng: RngState,
@@ -202,23 +206,27 @@ impl OmniTrainer {
         )?;
         let mut val_boxes = None;
         if cfg.mode == OmniTrainMode::Joint {
-            let Some(train_classes) = loader.box_classes() else {
+            let train_classes = loader.box_classes();
+            if let Some(train_classes) = train_classes {
+                validate_dataset_classes("training world dataset", train_classes, &mcfg)?;
+            } else if !cfg.vision_teacher.enabled {
                 return Err(OmniError::Invalid(
                     "OmniTrainer::new_world in Joint mode requires a bounding-box sidecar (`*_boxes.json`); use WorldSelfSupervised for unboxed datasets"
                         .into(),
                 ));
-            };
-            validate_dataset_classes("training world dataset", train_classes, &mcfg)?;
+            }
             if let Some(ref vds) = val_ds
                 && let Some(val_sidecar) = vds.load_boxes()?
             {
                 val_sidecar.validate()?;
                 validate_dataset_classes("validation world dataset", &val_sidecar.classes, &mcfg)?;
-                ensure_omni!(
-                    val_sidecar.classes.as_slice() == train_classes,
-                    "validation world dataset classes {:?} do not match training world dataset classes {train_classes:?}",
-                    val_sidecar.classes
-                );
+                if let Some(train_classes) = train_classes {
+                    ensure_omni!(
+                        val_sidecar.classes.as_slice() == train_classes,
+                        "validation world dataset classes {:?} do not match training world dataset classes {train_classes:?}",
+                        val_sidecar.classes
+                    );
+                }
                 for ep in 0..vds.len() {
                     let ep_id = vds.episode_id(ep);
                     if let Some(frames) = val_sidecar.episodes.get(ep_id) {
@@ -330,6 +338,59 @@ impl OmniTrainer {
         Ok(self)
     }
 
+    /// Attach a strictly frozen [`FrozenVisionTeacher`] (`FoloV2Model`) for zero-manual-label
+    /// pseudo-labeling during pixel-space world training (`Joint` or `WorldSelfSupervised`).
+    ///
+    /// Rejects latent pre-encoded training sources (where RGB frames are unavailable), `VisionOnly`
+    /// trainers, device mismatches, and incompatible class counts/names.
+    pub fn with_vision_teacher(mut self, teacher: FrozenVisionTeacher) -> Result<Self> {
+        match &self.source {
+            TrainDataSource::World { .. } => {}
+            TrainDataSource::LatentWorld { .. } => {
+                return Err(OmniError::Invalid(
+                    "OmniTrainer::with_vision_teacher is incompatible with latent pre-encoded batches (RGB pixel frames are not available for the vision teacher)"
+                        .into(),
+                ));
+            }
+            TrainDataSource::Vision { .. } => {
+                return Err(OmniError::Invalid(
+                    "OmniTrainer::with_vision_teacher is only supported for pixel-space world training (Joint / WorldSelfSupervised), not VisionOnly"
+                        .into(),
+                ));
+            }
+        }
+        teacher.validate_for_student(self.model.config())?;
+        ensure_omni!(
+            teacher.device() == self.cfg.device,
+            "OmniTrainer::with_vision_teacher: teacher device ({:?}) does not match trainer device ({:?})",
+            teacher.device(),
+            self.cfg.device
+        );
+        if self.pending_teacher_resume {
+            ensure_omni!(
+                self.cfg.vision_teacher.eq_exact(teacher.config()),
+                "OmniTrainer::with_vision_teacher: resumed teacher config does not match checkpoint vision_teacher config"
+            );
+            self.pending_teacher_resume = false;
+        } else {
+            if self.cfg.vision_teacher.enabled {
+                ensure_omni!(
+                    teacher.config().enabled,
+                    "OmniTrainer::with_vision_teacher: trainer config has vision_teacher.enabled = true, but attached teacher has enabled = false"
+                );
+            }
+            if self.cfg.mode == OmniTrainMode::Joint && self.source.world_box_classes().is_none() {
+                ensure_omni!(
+                    teacher.config().enabled,
+                    "OmniTrainer::with_vision_teacher: Joint training on a box-free dataset requires VisionTeacherConfig::enabled = true"
+                );
+            }
+            self.cfg.vision_teacher = teacher.config().clone();
+        }
+        self.vision_teacher = Some(teacher);
+        Ok(self)
+    }
+
     pub(super) fn aux_vision_resume_state(&self) -> Option<AuxVisionResumeState> {
         self.aux_vision.as_ref().map(AuxVisionState::resume_state).or(self.pending_aux_resume)
     }
@@ -387,6 +448,9 @@ impl OmniTrainer {
             source,
             aux_vision: None,
             pending_aux_resume: None,
+            vision_teacher: None,
+            pending_teacher_resume: false,
+            teacher_pseudo_boxes_generated: 0,
             task_balance: TaskBalanceState::default(),
             run_dir,
             rng,
@@ -445,6 +509,16 @@ impl OmniTrainer {
     /// Active adaptive detection loss weight multiplier (`1.0` when disabled; clamped to `[0.5, 2.5]`).
     pub fn task_balance_det_scale(&self) -> f32 {
         if self.cfg.adaptive_task_balance { self.task_balance.det_scale } else { 1.0 }
+    }
+
+    /// Borrow the attached frozen vision teacher, if any.
+    pub fn vision_teacher(&self) -> Option<&FrozenVisionTeacher> {
+        self.vision_teacher.as_ref()
+    }
+
+    /// Cumulative number of teacher pseudo-label bounding boxes generated by this trainer so far.
+    pub fn teacher_pseudo_boxes_generated(&self) -> u64 {
+        self.teacher_pseudo_boxes_generated
     }
 
     /// Consume the trainer and return the live training model.

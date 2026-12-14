@@ -88,6 +88,7 @@ impl OmniTrainer {
     /// configured `aux_vision_every` co-training cadence when an auxiliary vision dataset is attached.
     pub fn step_world_batch(&mut self, batch: &SequenceBatch) -> Result<OmniLossValues> {
         self.ensure_aux_reattached()?;
+        self.ensure_teacher_attached()?;
         let _freeze_guard = RestoreGrad::freeze_for_step(
             &self.model,
             self.cfg.adapt_scope,
@@ -229,7 +230,8 @@ impl OmniTrainer {
 
         let use_teacher_cache = self.cfg.objective.shortcut_consistency_weight > 0.0
             && self.cfg.objective.flow_straightness_weight > 0.0;
-        let (total, tensors) = if self.cfg.bptt_steps > 1 {
+        let vision_teacher = self.vision_teacher.as_ref();
+        let (total, tensors, step_pseudo_boxes) = if self.cfg.bptt_steps > 1 {
             let bptt_owned;
             let bptt_batch = if batch.frames.is_empty() && !batch.frames_u8.is_empty() {
                 let mcfg = self.model.config();
@@ -263,6 +265,7 @@ impl OmniTrainer {
                 &self.objective,
                 &self.model,
                 teacher,
+                vision_teacher,
                 bptt_batch,
                 OmniBpttOptions {
                     bptt_steps: self.cfg.bptt_steps,
@@ -290,6 +293,29 @@ impl OmniTrainer {
                 do_sf,
                 self.cfg.device,
             )?;
+            let (cur_det_scale, next_det_scale, pseudo_gen) = if let Some(vt) = vision_teacher
+                && vt.config().enabled
+            {
+                let mcfg = self.model.config();
+                let c_last_clean = unpacked.ctx.narrow(1, 3 * (mcfg.context_len - 1), 3)?;
+                let resolved = vt.resolve_step_boxes(
+                    &c_last_clean,
+                    &unpacked.x1,
+                    unpacked.cur_boxes.take(),
+                    unpacked.next_boxes.take(),
+                    mcfg.num_classes,
+                )?;
+                unpacked.cur_boxes = resolved.cur_boxes;
+                unpacked.next_boxes = resolved.next_boxes;
+                let pw = vt.config().pseudo_label_weight;
+                (
+                    if resolved.cur_used_pseudo { det_loss_scale * pw } else { det_loss_scale },
+                    if resolved.next_used_pseudo { pw } else { 1.0 },
+                    resolved.pseudo_boxes_generated,
+                )
+            } else {
+                (det_loss_scale, 1.0, 0)
+            };
             if let Some(ref chain) = sf_chain {
                 unpacked.ctx = apply_self_forcing(
                     &self.model,
@@ -325,12 +351,17 @@ impl OmniTrainer {
                     unpacked.next_boxes.as_deref(),
                     None,
                     o2m_w,
-                    det_loss_scale,
+                    cur_det_scale,
+                    next_det_scale,
                     rng,
                 )?
             };
-            (tensors.total.clone(), tensors)
+            (tensors.total.clone(), tensors, pseudo_gen)
         };
+        if step_pseudo_boxes > 0 {
+            self.teacher_pseudo_boxes_generated =
+                self.teacher_pseudo_boxes_generated.saturating_add(step_pseudo_boxes);
+        }
 
         if self.cfg.device.is_cpu() {
             let vals = tensors.download_values(Device::Cpu)?;

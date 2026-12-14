@@ -31,6 +31,7 @@ pub(super) struct JointLossInputs<'a> {
     pub device: Device,
     pub o2m_w: f32,
     pub det_loss_scale: f32,
+    pub next_det_scale: f32,
     pub t_4d: &'a Tensor,
     pub one_minus_t: &'a Tensor,
     pub v_pred_f32: &'a Tensor,
@@ -179,15 +180,24 @@ pub(super) fn assemble_joint_losses(inp: JointLossInputs<'_>) -> Result<OmniLoss
                 )
             })
             .transpose()?;
+        let future_det_w = if inp.next_det_scale == 1.0 {
+            cfg.future_det_weight
+        } else {
+            cfg.future_det_weight * inp.next_det_scale
+        };
+        let temporal_det_w = if inp.next_det_scale == 1.0 {
+            cfg.temporal_det_weight
+        } else {
+            cfg.temporal_det_weight * inp.next_det_scale
+        };
         let future_det = fut_slot
             .zip(inp.future_det_head)
             .map(|(idx, (_, _, fp_scale))| {
-                add_term(det_losses[idx].tensor.mul_scalar(fp_scale)?, cfg.future_det_weight)
+                add_term(det_losses[idx].tensor.mul_scalar(fp_scale)?, future_det_w)
             })
             .transpose()?;
-        let temporal_det = tmp_slot
-            .map(|idx| add_term(det_losses[idx].tensor.clone(), cfg.temporal_det_weight))
-            .transpose()?;
+        let temporal_det =
+            tmp_slot.map(|idx| add_term(det_losses[idx].tensor.clone(), temporal_det_w)).transpose()?;
         let shortcut = inp
             .shortcut_pair
             .map(|(v_pred_sc, v_target_sc)| {

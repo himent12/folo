@@ -187,6 +187,7 @@ impl OmniObjective {
             memory,
             0.5,
             1.0,
+            1.0,
             rng,
         )?;
         Ok((tensors.into_omni_loss(device)?, mem_out))
@@ -308,6 +309,7 @@ impl OmniObjective {
         memory: Option<&Tensor>,
         o2m_w: f32,
         det_loss_scale: f32,
+        next_det_scale: f32,
         rng: &mut Rng,
     ) -> Result<(OmniLossTensors, Option<Tensor>)> {
         let (lt, mem, _) = self.compute_joint_step_tensors_with_reuse(
@@ -323,6 +325,7 @@ impl OmniObjective {
             memory,
             o2m_w,
             det_loss_scale,
+            next_det_scale,
             None,
             false,
             rng,
@@ -345,6 +348,7 @@ impl OmniObjective {
         memory: Option<&Tensor>,
         o2m_w: f32,
         det_loss_scale: f32,
+        next_det_scale: f32,
         prev_n3_reuse: Option<(&Tensor, &[bool])>,
         want_perception_reuse: bool,
         rng: &mut Rng,
@@ -892,6 +896,7 @@ impl OmniObjective {
             device,
             o2m_w,
             det_loss_scale,
+            next_det_scale,
             t_4d: &t_4d,
             one_minus_t: &one_minus_t,
             v_pred_f32: &v_pred_f32,
