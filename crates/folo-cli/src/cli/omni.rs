@@ -34,7 +34,7 @@ pub enum OmniCommand {
     /// Fit a greedy actor from recorded rewards, actions and detected object motion in replay.
     #[command(name = "rl-fit")]
     RlFit(OmniRlFitArgs),
-    /// Run single-image detection (`--image`) or streaming temporal predictive detection (`--frames` / `--dataset`)
+    /// Detect objects in an image, frame directory, RGB24 stdin stream or dataset episode,
     /// with optional multi-step box anticipation (`--anticipate`).
     Detect(OmniDetectArgs),
     /// Run an action-conditioned unified rollout via `OmniRolloutEngine` from an image, built-in environment,
@@ -460,10 +460,18 @@ define_args! {
     }
 }
 
+// Bound the reusable RGB24 buffer before allocation, including on 32-bit targets.
+fn rgb24_size(spec: &str) -> Result<[u32; 2], &'static str> {
+    const USAGE: &str = "expected WxH with each side in 1..=8192 (e.g. 1920x1080)";
+    let (w, h) = spec.split_once(['x', 'X']).ok_or(USAGE)?;
+    let side = |s: &str| s.parse::<u32>().ok().filter(|n| (1..=8192).contains(n)).ok_or(USAGE);
+    Ok([side(w)?, side(h)?])
+}
+
 define_args! {
     /// `folo omni detect`.
     #[command(allow_negative_numbers = true)]
-    #[command(group(clap::ArgGroup::new("input").required(true).args(["image", "frames", "dataset"])))]
+    #[command(group(clap::ArgGroup::new("input").required(true).args(["image", "frames", "stdin_rgb24", "dataset"])))]
     pub struct OmniDetectArgs {
         @omni_model,
         /// Single RGB image file (`.png`, `.jpg`, `.jpeg`, `.bmp`, `.webp`) for single-image detection.
@@ -472,16 +480,23 @@ define_args! {
         /// Directory of ordered RGB image frames for streaming temporal detection via `TemporalDetectEngine`.
         #[arg(long, value_name = "DIR")]
         pub frames: Option<PathBuf>,
+        /// Read tightly packed RGB24 frames from stdin until EOF (1..=8192 per side).
+        /// With `--json`, flush one frame record per input.
+        #[arg(long, value_name = "WxH", value_parser = rgb24_size)]
+        pub stdin_rgb24: Option<[u32; 2]>,
+        /// With `--stdin-rgb24`, prefix each frame with a byte (0 = continue, 1 = reset before this frame).
+        #[arg(long, requires = "stdin_rgb24", conflicts_with_all = ["image", "frames", "dataset"])]
+        pub reset_tags: bool,
         /// World dataset folder or `world.yaml` path to stream an episode through `TemporalDetectEngine`.
         #[arg(long, visible_alias = "data", value_name = "DIR")]
         pub dataset: Option<PathBuf>,
         /// With `--dataset`: dataset split to read the episode from (`val`, `train`, or `test`) [default: val].
-        #[arg(long, value_enum, requires = "dataset", conflicts_with_all = ["image", "frames"])]
+        #[arg(long, value_enum, requires = "dataset", conflicts_with_all = ["image", "frames", "stdin_rgb24"])]
         pub split: Option<SplitArg>,
         /// With `--dataset`: 0-based episode index inside the chosen split [default: 0].
-        #[arg(long, requires = "dataset", conflicts_with_all = ["image", "frames"])]
+        #[arg(long, requires = "dataset", conflicts_with_all = ["image", "frames", "stdin_rgb24"])]
         pub episode: Option<usize>,
-        /// Maximum number of frames to process from `--frames` or `--dataset` [>= 1].
+        /// Maximum number of frames to process from `--frames`, `--stdin-rgb24` or `--dataset` [>= 1].
         #[arg(long, value_name = "N")]
         pub max_frames: Option<usize>,
         /// Toggle World → Vision `PredictiveFusionGate` temporal fusion (`on` or `off`).

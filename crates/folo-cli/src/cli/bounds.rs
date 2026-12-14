@@ -515,7 +515,7 @@ pub const ARG_REQUIRES: &[(&str, &str, &[&str])] = cmd_table! {
     "folo world eval" => { ["split"]: &["data"] },
     "folo world rollout" => { ["split", "episode"]: &["data"], ["policy"]: &["env"] },
     "folo omni train" => { ["aux_vision_every", "aux_vision_weight"]: &["aux_vision"] },
-    "folo omni detect" => { ["split", "episode"]: &["dataset"] },
+    "folo omni detect" => { ["split", "episode"]: &["dataset"], ["reset_tags"]: &["stdin_rgb24"] },
     "folo omni rollout" => { ["split", "episode"]: &["dataset"], ["policy"]: &["env"] },
     "folo rl train" => { ["agent_model", "effort", "fast", "generate_envs", "goal", "spread"]: &["agent"] },
 };

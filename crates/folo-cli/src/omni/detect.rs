@@ -1,12 +1,16 @@
 //! `folo omni detect`: single-image detection (`FoloOmniModel::detect_image`) or streaming
-//! temporal predictive detection (`TemporalDetectEngine`) over frame sequences or world dataset
+//! temporal predictive detection (`TemporalDetectEngine`) over RGB24 stdin, frame sequences or world dataset
 //! episodes, with `--predictive-fusion on|off` and optional multi-step `--anticipate <H>`.
 
+use std::borrow::Cow;
+use std::io::{self, Read};
 use std::path::PathBuf;
 use std::time::Instant;
 
 use folo_api::{OmniForecastStep, ScoredBox, json};
-use folo_data::world::{Action, ActionSpace, EpisodeTransitions, LoadedWorldDataset, WorldDataset};
+use folo_data::world::{
+    Action, ActionSpace, EpisodeTransitions, LoadedWorldDataset, WorldDataset, resize_frame,
+};
 use folo_data::{Image, Split};
 use folo_omni::TemporalDetectEngine;
 use folo_vision::model::v2::DEFAULT_IOU_FUSION_ALPHA;
@@ -106,14 +110,15 @@ pub(super) fn detect(args: OmniDetectArgs, out: Out) -> Result<(), CliError> {
         return Ok(());
     }
 
-    // Temporal mode: stream frames one-at-a-time from `--image` (+ `--anticipate`), `--frames DIR`,
-    // or `--dataset DIR`, keeping each frame's original `[orig_w, orig_h]` for box coordinate scaling.
+    // Keep each temporal frame's original dimensions for box coordinate scaling.
     let (mut stream, tail_actions, source_kind) = if let Some(ref img_path) = args.image {
-        (FrameStream::SingleImage { path: img_path.clone(), yielded: false }, Vec::new(), "image")
+        (FrameStream::Files(vec![img_path.clone()]), Vec::new(), "image")
     } else if let Some(ref dir) = args.frames {
         let paths = list_frame_files(dir, "add at least one PNG/JPEG frame to the directory")?;
-        let limit = args.max_frames.unwrap_or(paths.len()).min(paths.len());
-        (FrameStream::FramesDir { paths, limit, idx: 0 }, Vec::new(), "frames")
+        (FrameStream::Files(paths), Vec::new(), "frames")
+    } else if let Some([width, height]) = args.stdin_rgb24 {
+        let image = Image::new(width, height, [0; 3]);
+        (FrameStream::Stdin { image, tagged: args.reset_tags }, Vec::new(), "stdin")
     } else {
         let data_path = args.dataset.as_deref().expect("clap group requires input");
         let loaded = open_world_dataset(data_path)?;
@@ -142,7 +147,6 @@ pub(super) fn detect(args: OmniDetectArgs, out: Out) -> Result<(), CliError> {
                 split,
                 ep_idx,
                 limit,
-                idx: 0,
                 trans,
                 ds_space,
             })),
@@ -163,13 +167,13 @@ pub(super) fn detect(args: OmniDetectArgs, out: Out) -> Result<(), CliError> {
     let mut last_detections: Vec<ScoredBox> = Vec::new();
     let mut last_orig_size = target_size;
 
-    while let Some(item) = stream.next_frame(target_size)? {
-        let idx = frames_processed;
+    for idx in 0..args.max_frames.unwrap_or(usize::MAX) {
+        let Some(item) = stream.next_frame(target_size, idx)? else { break };
         let [orig_w, orig_h] = item.orig_size;
         last_orig_size = item.orig_size;
 
         let tf = Instant::now();
-        let step_out = if idx == 0 {
+        let step_out = if idx == 0 || item.reset {
             engine.reset(&item.resized, args.seed).map_err(|e| omni_error("omni detect", e))?
         } else {
             engine
@@ -189,11 +193,10 @@ pub(super) fn detect(args: OmniDetectArgs, out: Out) -> Result<(), CliError> {
             item.orig_size,
         );
         total_detections += boxes.len();
-        last_detections = boxes.clone();
 
         out.record(&json!({
             "event": "frame",
-            "frame_index": step_out.frame_index,
+            "frame_index": idx,
             "image": [orig_w, orig_h],
             "used_prior": step_out.used_prior,
             "detections": boxes,
@@ -202,17 +205,20 @@ pub(super) fn detect(args: OmniDetectArgs, out: Out) -> Result<(), CliError> {
             "done_prob": step_out.done_prob,
             "step_ms": step_ms,
         }));
-        out.human(format!(
-            "  frame {:>4}  dets={:<3}  next_dets={:<3}  prior={}  {step_ms:.2} ms",
-            step_out.frame_index,
-            boxes.len(),
-            anticipated.len(),
-            if step_out.used_prior { "on" } else { "off" },
-        ));
+        // A live JSON client may read only stdout. Avoid filling its stderr pipe.
+        if !out.json || args.stdin_rgb24.is_none() {
+            out.human(format!(
+                "  frame {idx:>4}  dets={:<3}  next_dets={:<3}  prior={}  {step_ms:.2} ms",
+                boxes.len(),
+                anticipated.len(),
+                if step_out.used_prior { "on" } else { "off" },
+            ));
+        }
+        last_detections = boxes;
     }
 
     let mut anticipated_steps: Vec<OmniForecastStep> = Vec::new();
-    if args.anticipate > 0 {
+    if args.anticipate > 0 && frames_processed > 0 {
         let [last_w, last_h] = last_orig_size;
         let def_act = default_action(&meta.model.action);
         let plan_actions: Vec<Action> = (0..args.anticipate)
@@ -264,7 +270,7 @@ pub(super) fn detect(args: OmniDetectArgs, out: Out) -> Result<(), CliError> {
         "tensor_cores": args.tensor_cores,
         "frames": frames_processed,
         "total_detections": total_detections,
-        "anticipate_horizon": args.anticipate,
+        "anticipate_horizon": anticipated_steps.len(),
         "mean_ms": mean_ms,
         "detections": last_detections,
         "anticipated": anticipated_steps,
@@ -279,10 +285,11 @@ pub(super) fn detect(args: OmniDetectArgs, out: Out) -> Result<(), CliError> {
     Ok(())
 }
 
-struct StreamedFrame {
-    resized: Image,
+struct StreamedFrame<'a> {
+    resized: Cow<'a, Image>,
     orig_size: [u32; 2],
     prev_action: Option<Action>,
+    reset: bool,
 }
 
 struct DatasetFrameStream {
@@ -291,55 +298,94 @@ struct DatasetFrameStream {
     split: Split,
     ep_idx: usize,
     limit: usize,
-    idx: usize,
     trans: EpisodeTransitions,
     ds_space: ActionSpace,
 }
 
 enum FrameStream {
-    SingleImage { path: PathBuf, yielded: bool },
-    FramesDir { paths: Vec<PathBuf>, limit: usize, idx: usize },
+    Files(Vec<PathBuf>),
+    Stdin { image: Image, tagged: bool },
     Dataset(Box<DatasetFrameStream>),
 }
 
 impl FrameStream {
-    fn next_frame(&mut self, target_size: [u32; 2]) -> Result<Option<StreamedFrame>, CliError> {
-        match self {
-            Self::SingleImage { path, yielded } => {
-                if *yielded {
-                    return Ok(None);
-                }
-                *yielded = true;
-                let img = load_rgb_image(path)?;
-                let orig_size = [img.width, img.height];
-                Ok(Some(StreamedFrame { resized: fit_frame(img, target_size), orig_size, prev_action: None }))
+    fn next_frame(
+        &mut self,
+        target_size: [u32; 2],
+        idx: usize,
+    ) -> Result<Option<StreamedFrame<'_>>, CliError> {
+        let (image, prev_action, reset) = match self {
+            Self::Files(paths) => {
+                let Some(path) = paths.get(idx) else { return Ok(None) };
+                (Cow::Owned(load_rgb_image(path)?), None, false)
             }
-            Self::FramesDir { paths, limit, idx } => {
-                if *idx >= *limit {
+            Self::Stdin { image, tagged } => {
+                let Some(reset) = read_rgb24(&mut io::stdin().lock(), &mut image.data, *tagged, idx)? else {
                     return Ok(None);
-                }
-                let p = &paths[*idx];
-                *idx += 1;
-                let img = load_rgb_image(p)?;
-                let orig_size = [img.width, img.height];
-                Ok(Some(StreamedFrame { resized: fit_frame(img, target_size), orig_size, prev_action: None }))
+                };
+                (Cow::Borrowed(&*image), None, reset)
             }
             Self::Dataset(ds) => {
-                if ds.idx >= ds.limit {
+                if idx >= ds.limit {
                     return Ok(None);
                 }
-                let k = ds.idx;
-                ds.idx += 1;
                 let f = ds
                     .loaded
                     .split(ds.split)
-                    .get_frame(ds.ep_idx, k)
+                    .get_frame(ds.ep_idx, idx)
                     .map_err(|e| world_data_error(e, &ds.data_path))?;
-                let orig_size = [f.width, f.height];
                 let prev_action =
-                    if k == 0 { None } else { extract_transition_action(&ds.ds_space, &ds.trans, k - 1) };
-                Ok(Some(StreamedFrame { resized: fit_frame(f, target_size), orig_size, prev_action }))
+                    idx.checked_sub(1).and_then(|k| extract_transition_action(&ds.ds_space, &ds.trans, k));
+                (Cow::Owned(f), prev_action, false)
             }
+        };
+        let orig_size = [image.width, image.height];
+        let resized = if orig_size == target_size {
+            image
+        } else {
+            Cow::Owned(resize_frame(&image, target_size, Default::default()))
+        };
+        Ok(Some(StreamedFrame { resized, orig_size, prev_action, reset }))
+    }
+}
+
+/// Read one record into the reusable pixel buffer. Only EOF before the record is clean.
+/// The returned bit requests a temporal reset on this frame.
+fn read_rgb24(
+    input: &mut impl Read,
+    pixels: &mut [u8],
+    tagged: bool,
+    idx: usize,
+) -> Result<Option<bool>, CliError> {
+    let read_error = |e| rt_err("io_error", format!("reading RGB24 frame {idx} from stdin: {e}"));
+    let mut tag = [0];
+    if tagged {
+        match input.read_exact(&mut tag) {
+            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
+            Err(e) => return Err(read_error(e)),
+            Ok(()) if tag[0] > 1 => {
+                return Err(rt_err(
+                    "image_decode_failed",
+                    format!("invalid reset tag {} for RGB24 frame {idx}, expected 0 or 1", tag[0]),
+                ));
+            }
+            Ok(()) => {}
         }
     }
+    let mut filled = 0;
+    while filled < pixels.len() {
+        match input.read(&mut pixels[filled..]) {
+            Ok(0) if filled == 0 && !tagged => return Ok(None),
+            Ok(0) => {
+                return Err(rt_err(
+                    "image_decode_failed",
+                    format!("truncated RGB24 frame {idx} on stdin: got {filled} of {} bytes", pixels.len()),
+                ));
+            }
+            Ok(n) => filled += n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(read_error(e)),
+        }
+    }
+    Ok(Some(tag[0] == 1))
 }
