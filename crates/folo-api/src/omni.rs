@@ -6,6 +6,22 @@ use serde::{Deserialize, Serialize};
 
 use crate::ScoredBox;
 
+/// Serialize a required `f64` metric, rejecting any non-finite value (`±inf`, `NaN`) instead of
+/// silently emitting JSON `null` that would fail round-trip deserialization.
+fn serialize_finite_f64<S: serde::Serializer>(value: &f64, s: S) -> Result<S::Ok, S::Error> {
+    if value.is_finite() {
+        s.serialize_f64(*value)
+    } else {
+        Err(serde::ser::Error::custom(format!("expected finite f64, got {value}")))
+    }
+}
+
+/// Deserialize a required `f64` metric, rejecting non-finite values.
+fn deserialize_finite_f64<'de, D: serde::Deserializer<'de>>(d: D) -> Result<f64, D::Error> {
+    let v = f64::deserialize(d)?;
+    if v.is_finite() { Ok(v) } else { Err(serde::de::Error::custom(format!("expected finite f64, got {v}"))) }
+}
+
 /// Serialize an optional `f64` metric, collapsing any non-finite value (`±inf`, `NaN`) to `null`.
 fn serialize_finite_opt_f64<S: serde::Serializer>(value: &Option<f64>, s: S) -> Result<S::Ok, S::Error> {
     match value.filter(|v| v.is_finite()) {
@@ -203,6 +219,33 @@ api_structs! {
         #[serde(default)] pub done_f1: Option<f64> =>
             "F1 score of terminal (`done`) predictions, or `null` when unavailable.",
     }
+    /// Unprivileged action-free autonomous world-model fidelity, optional action forecast accuracy,
+    /// and oracle-action vs autonomous forecast mAP gap (Axis 3b of [`OmniEvalReport`]).
+    [Copy, Default]
+    OmniAutonomousWorldAxis {
+        #[serde(default, serialize_with = "serialize_finite_opt_f64", deserialize_with = "deserialize_finite_opt_f64")]
+        pub psnr_1: Option<f64> => "1-step autonomous predicted frame PSNR (dB), or `null` when non-finite / unavailable.",
+        #[serde(default, serialize_with = "serialize_finite_opt_f64", deserialize_with = "deserialize_finite_opt_f64")]
+        pub psnr_mean: Option<f64> => "Mean autonomous PSNR (dB) across the evaluated rollout horizon, or `null` when non-finite / unavailable.",
+        #[serde(default, serialize_with = "serialize_finite_f64", deserialize_with = "deserialize_finite_f64")]
+        pub ssim_1: f64 => "1-step autonomous predicted frame SSIM.",
+        #[serde(default, serialize_with = "serialize_finite_f64", deserialize_with = "deserialize_finite_f64")]
+        pub ssim_mean: f64 => "Mean autonomous SSIM across the evaluated rollout horizon.",
+        #[serde(default, serialize_with = "serialize_finite_opt_f64", deserialize_with = "deserialize_finite_opt_f64")]
+        pub copy_last_delta_psnr: Option<f64> => "Autonomous PSNR gain (dB) over copying the last context frame, or `null` when undefined / non-finite.",
+        #[serde(default, serialize_with = "serialize_finite_opt_f64", deserialize_with = "deserialize_finite_opt_f64")]
+        pub entity_centroid_err: Option<f64> => "Mean normalized centroid error of tracked entities across autonomous rollouts, when available.",
+        #[serde(default, serialize_with = "serialize_finite_opt_f64", deserialize_with = "deserialize_finite_opt_f64")]
+        pub entity_f1: Option<f64> => "Entity detection F1 across autonomous rolled-out frames, when available.",
+        #[serde(default, serialize_with = "serialize_finite_opt_f64", deserialize_with = "deserialize_finite_opt_f64")]
+        pub action_forecast_accuracy: Option<f64> => "Exact-match accuracy of self-predicted discrete actions against ground-truth future actions, when available.",
+        #[serde(default, serialize_with = "serialize_finite_opt_f64", deserialize_with = "deserialize_finite_opt_f64")]
+        pub action_forecast_mae: Option<f64> => "Mean absolute error of self-predicted continuous actions against ground-truth future actions, when available.",
+        #[serde(default, serialize_with = "serialize_finite_opt_f64", deserialize_with = "deserialize_finite_opt_f64")]
+        pub oracle_gap_map50_h1: Option<f64> => "Oracle-action minus autonomous forecast mAP@0.50 at horizon +1, when horizon +1 is evaluated.",
+        #[serde(default, serialize_with = "serialize_finite_opt_f64", deserialize_with = "deserialize_finite_opt_f64")]
+        pub oracle_gap_map50_mean: Option<f64> => "Mean oracle-action minus autonomous forecast mAP@0.50 across active horizons, when evaluated.",
+    }
     /// Axis 5 of [`OmniEvalReport`]: detection, rollout, and MPC planning throughput and latency.
     [Copy, Default]
     OmniSpeedAxis {
@@ -228,6 +271,12 @@ api_structs! {
         pub speed: OmniSpeedAxis => "Axis 5: detection, rollout, and planning latency/throughput.",
         #[serde(default)] pub mpc_episode_return: Option<f64> =>
             "Axis 6: mean closed-loop MPC episode return, or `null` when planning was not run.",
+        #[serde(default, skip_serializing_if = "Vec::is_empty")] pub autonomous_forecast: Vec<OmniForecastAxis> =>
+            "Axis 3b: unprivileged action-free anticipatory detection accuracy across future horizons (omitted when not evaluated).",
+        #[serde(default, skip_serializing_if = "Option::is_none")] pub autonomous_world: Option<OmniAutonomousWorldAxis> =>
+            "Axis 3b: unprivileged action-free autonomous world fidelity, optional action forecast metrics, and oracle gap (omitted when not evaluated).",
+        #[serde(default, skip_serializing_if = "Vec::is_empty")] pub passive_stress_detection: Vec<OmniStressDetectionAxis> =>
+            "Axis 2b: passive (action-free, `prev_action = None`) stress detection recovery (omitted when not evaluated).",
     }
 }
 
@@ -392,6 +441,53 @@ mod tests {
         };
         let back: OmniWorldAxis = serde_json::from_str(&serde_json::to_string(&nf).unwrap()).unwrap();
         assert_eq!((back.psnr_1, back.psnr_mean, back.copy_last_delta_psnr), (None, None, None));
+
+        let aw_nf = OmniAutonomousWorldAxis {
+            psnr_1: Some(f64::INFINITY),
+            psnr_mean: Some(f64::NEG_INFINITY),
+            copy_last_delta_psnr: Some(f64::NAN),
+            entity_centroid_err: Some(f64::INFINITY),
+            entity_f1: Some(f64::NAN),
+            action_forecast_accuracy: Some(f64::INFINITY),
+            action_forecast_mae: Some(f64::NEG_INFINITY),
+            oracle_gap_map50_h1: Some(f64::NAN),
+            oracle_gap_map50_mean: Some(f64::INFINITY),
+            ..Default::default()
+        };
+        let aw_back: OmniAutonomousWorldAxis =
+            serde_json::from_str(&serde_json::to_string(&aw_nf).unwrap()).unwrap();
+        assert_eq!(aw_back, OmniAutonomousWorldAxis::default());
+
+        for bad in [
+            OmniAutonomousWorldAxis { ssim_1: f64::NAN, ..Default::default() },
+            OmniAutonomousWorldAxis { ssim_1: f64::INFINITY, ..Default::default() },
+            OmniAutonomousWorldAxis { ssim_mean: f64::NAN, ..Default::default() },
+            OmniAutonomousWorldAxis { ssim_mean: f64::NEG_INFINITY, ..Default::default() },
+        ] {
+            assert!(serde_json::to_string(&bad).is_err(), "non-finite ssim must fail serialization");
+        }
+
+        let rep_min = OmniEvalReport {
+            entry_name: "e".into(),
+            env_name: "arena".into(),
+            engine_version: 1,
+            fingerprint: "0".repeat(32),
+            detection: OmniDetectionAxis::default(),
+            stress_detection: vec![],
+            forecast: vec![],
+            world: OmniWorldAxis::default(),
+            speed: OmniSpeedAxis::default(),
+            mpc_episode_return: None,
+            autonomous_forecast: vec![],
+            autonomous_world: None,
+            passive_stress_detection: vec![],
+        };
+        let rep_v = serde_json::to_value(&rep_min).unwrap();
+        let obj = rep_v.as_object().unwrap();
+        assert!(!obj.contains_key("autonomous_forecast"));
+        assert!(!obj.contains_key("autonomous_world"));
+        assert!(!obj.contains_key("passive_stress_detection"));
+        assert_eq!(serde_json::from_value::<OmniEvalReport>(rep_v).unwrap(), rep_min);
     }
 
     #[cfg(feature = "schema")]
@@ -405,12 +501,20 @@ mod tests {
         assert!(s!(OmniScale).contains("\"tiny\"") && !s!(OmniScale).contains("\"unknown\""));
         assert!(s!(OmniTrainMode).contains("\"joint\"") && !s!(OmniTrainMode).contains("\"unknown\""));
         assert!(s!(OmniAxis).contains("\"x\"") && s!(OmniPlanObjective).contains("\"align_axis\""));
+        assert!(s!(OmniAutonomousWorldAxis).contains("\"oracle_gap_map50_h1\""));
+        let report_schema = s!(OmniEvalReport);
+        assert!(
+            report_schema.contains("\"autonomous_forecast\"")
+                && report_schema.contains("\"autonomous_world\"")
+                && report_schema.contains("\"passive_stress_detection\"")
+        );
         let _ = (
             s!(OmniModelSummary),
             s!(OmniTrainConfig),
             s!(OmniStepReport),
             s!(OmniForecastStep),
-            s!(OmniEvalReport),
+            s!(OmniAutonomousWorldAxis),
+            report_schema,
         );
     }
 }

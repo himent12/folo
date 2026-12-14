@@ -170,7 +170,9 @@ impl OracleVisionCore {
         let dets = frame_boxes_to_detections(&env.render_boxes(), env.resolution());
         self.clean_cache.insert(frame_digest_128(&clean_frame), dets.clone());
         let visible = visible_under_occlusion(observed_frame, &clean_frame, &dets);
-        self.last_observed = Some((frame_digest_128(observed_frame), visible.clone()));
+        if prev_action.is_some() {
+            self.last_observed = Some((frame_digest_128(observed_frame), visible.clone()));
+        }
         Ok(if stateless { visible } else { dets })
     }
 
@@ -241,6 +243,10 @@ impl OmniEntry for OmniOracleEntry {
         self.0.reset(ctx)
     }
 
+    fn supports_passive_stress(&self) -> bool {
+        false
+    }
+
     fn step_observe(
         &mut self,
         observed_frame: &Image,
@@ -257,6 +263,7 @@ impl OmniEntry for OmniOracleEntry {
             anticipated_detections: dets,
             reward: Some(out.reward),
             done: Some(out.done),
+            predicted_action: None,
             step_ms: 0.25,
         })
     }
@@ -334,8 +341,24 @@ impl OmniEntry for CopyLastOmniEntry {
             anticipated_detections: Vec::new(),
             reward: Some(0.0),
             done: Some(DoneFlag::Running),
+            predicted_action: None,
             step_ms: 0.05,
         })
+    }
+
+    fn step_rollout_autonomous(&mut self) -> Result<Option<OmniStepOut>> {
+        let frame = self.last_frame.clone().ok_or_else(|| {
+            OmniBenchError::Entry("CopyLastOmniEntry::step_rollout_autonomous called before reset".into())
+        })?;
+        Ok(Some(OmniStepOut {
+            frame: Some(frame),
+            detections: Vec::new(),
+            anticipated_detections: Vec::new(),
+            reward: Some(0.0),
+            done: Some(DoneFlag::Running),
+            predicted_action: None,
+            step_ms: 0.05,
+        }))
     }
 
     fn fork(&self) -> Option<Box<dyn OmniEntry>> {
@@ -377,6 +400,10 @@ impl OmniEntry for StatelessOracleVisionEntry {
         self.0.reset(ctx)
     }
 
+    fn supports_passive_stress(&self) -> bool {
+        false
+    }
+
     fn step_observe(
         &mut self,
         observed_frame: &Image,
@@ -393,6 +420,7 @@ impl OmniEntry for StatelessOracleVisionEntry {
             anticipated_detections: Vec::new(),
             reward: None,
             done: None,
+            predicted_action: None,
             step_ms: 0.0,
         })
     }

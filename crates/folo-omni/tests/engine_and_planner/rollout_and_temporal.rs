@@ -497,3 +497,68 @@ fn prev_n3_provenance_iou_head_toggle_and_gpu_rollout_replays() {
     let _ = g_eng.step(&Action::Discrete(1)).unwrap();
     assert_eq!(g_eng.plan_replays(), 3);
 }
+
+#[test]
+fn omni_rollout_step_unconditioned_modes_cfg_and_memory() {
+    let frames2 = [make_test_image(32, 32, 3), make_test_image(32, 32, 4)];
+    let frames1 = [make_test_image(32, 32, 3)];
+
+    // 1. Both context_len == 1 and context_len == 2, discrete and continuous, with memory_channels == 8.
+    for (idx, (act_cfg, ctx_len)) in [
+        (WorldActionConfig::Discrete { num_actions: 4 }, 1usize),
+        (WorldActionConfig::Discrete { num_actions: 4 }, 2usize),
+        (WorldActionConfig::Continuous { dim: 2 }, 1usize),
+        (WorldActionConfig::Continuous { dim: 2 }, 2usize),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let model = make_tiny_model(act_cfg.clone(), ctx_len, 8, true, 900 + idx as u64);
+        let cfg_base = SampleConfig::new(OdeSolver::Euler, 2);
+        let cfg_high = cfg_base.with_cfg_scale(2.0).with_cfg_rescale(0.5);
+        let mut eng_a = OmniRolloutEngine::new(model.clone_weights().unwrap(), cfg_base, 42).unwrap();
+        let mut eng_b = OmniRolloutEngine::new(model, cfg_high, 42).unwrap();
+        let f_slice: &[folo_data::Image] = if ctx_len == 1 { &frames1 } else { &frames2 };
+        eng_a.reset_frames(f_slice, Some(42)).unwrap();
+        eng_b.reset_frames(f_slice, Some(42)).unwrap();
+
+        let sa = eng_a.step_unconditioned().unwrap();
+        let sb = eng_b.step_unconditioned().unwrap();
+        // Unconditioned steps ignore cfg_scale and cfg_rescale, so both outputs are bit-identical.
+        assert_close(&sa.frame, &sb.frame, 0.0, 0.0, "uncond cfg invariance");
+        assert!(sa.future_pyramid.is_some());
+        assert!(eng_a.state().memory.is_some());
+
+        // Invalid SampleConfig (NaN cfg_scale) must still be rejected before overriding cfg_scale.
+        let mut bad_cfg = cfg_base;
+        bad_cfg.cfg_scale = f32::NAN;
+        assert!(eng_a.step_unconditioned_with_config(&bad_cfg).is_err());
+
+        // Interleaving conditioned step() and step_unconditioned() shifts a null action token cleanly.
+        let act = match act_cfg {
+            WorldActionConfig::Discrete { .. } => Action::Discrete(1),
+            WorldActionConfig::Continuous { .. } => Action::Continuous(vec![0.5, -0.25]),
+        };
+        let sc = eng_a.step(&act).unwrap();
+        let su = eng_a.step_unconditioned().unwrap();
+        assert_eq!((sc.step, su.step), (2, 3));
+        assert!(su.frame_image_checked().unwrap().is_some());
+        if ctx_len == 2 {
+            // Verify the latest action-history slot is the null token (num_actions for discrete;
+            // trailing mask bit 0.0 for continuous).
+            match act_cfg {
+                WorldActionConfig::Discrete { num_actions } => {
+                    let ah = eng_a.state().action_history.to_vec::<u32>().unwrap();
+                    assert_eq!(ah[1], num_actions as u32, "latest discrete slot must be null token");
+                    assert_eq!(ah[0], 1, "previous discrete slot must retain conditioned action");
+                }
+                WorldActionConfig::Continuous { dim } => {
+                    let ah = eng_a.state().action_history.to_vec::<f32>().unwrap();
+                    let stride = dim + 1;
+                    assert_eq!(ah[stride + dim], 0.0, "latest continuous mask must be 0.0 (null)");
+                    assert_eq!(ah[dim], 1.0, "previous continuous mask must retain 1.0");
+                }
+            }
+        }
+    }
+}

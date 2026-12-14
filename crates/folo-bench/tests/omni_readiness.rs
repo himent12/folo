@@ -276,6 +276,7 @@ fn passive_probe_strips_actions_resolution_is_order_independent_and_tracker_sani
                 anticipated_detections: Vec::new(),
                 reward: None,
                 done: None,
+                predicted_action: None,
                 step_ms: 0.1,
             })
         }

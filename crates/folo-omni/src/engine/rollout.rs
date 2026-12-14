@@ -189,7 +189,7 @@ pub struct OmniRolloutEngine<M: OmniModel> {
     state: OmniRolloutState,
     plans: ForwardPlans,
     plans_enabled: AtomicBool,
-    slot_masks: HashMap<([u64; 15], usize, usize), u16>,
+    slot_masks: HashMap<([u64; 16], usize, usize), u16>,
     externals: Vec<Tensor>,
     discrete_actions: Vec<Tensor>,
     device: Device,
@@ -454,13 +454,16 @@ impl<M: OmniModel> OmniRolloutEngine<M> {
 
     /// Advance the rollout by one unconditioned step using the CFG null action token, automatically
     /// skipping 2× CFG batching even when `sample_config().cfg_scale != 1.0`.
+    ///
+    /// Shifts a null token into the current action slot of `action_history` (retaining earlier
+    /// action tokens from prior steps unless [`Self::reset_frames`] was used to clear history).
     pub fn step_unconditioned(&mut self) -> Result<OmniRolloutStep> {
         let cfg = self.sample_cfg;
         self.step_unconditioned_with_config(&cfg)
     }
 
     /// Advance the rollout by one unconditioned step using an explicit [`SampleConfig`] (skipping
-    /// 2× CFG batching even when `cfg.cfg_scale != 1.0`).
+    /// 2× CFG batching and CFG rescale even when `cfg.cfg_scale != 1.0`).
     pub fn step_unconditioned_with_config(&mut self, cfg: &SampleConfig) -> Result<OmniRolloutStep> {
         let use_history = self.model.supports_action_history() && self.model.config().context_len > 1;
         let null_tensor = self.null_action_step_tensor(use_history)?;
@@ -636,6 +639,7 @@ impl<M: OmniModel> OmniRolloutEngine<M> {
                 u64::from(has_memory),
                 1u64, // emit_future
                 u64::from(has_prev_n3),
+                u64::from(!allow_cfg),
             ];
             let slot_key = (plan_key, h, w);
             let externals = &self.externals;

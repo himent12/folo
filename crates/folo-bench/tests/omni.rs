@@ -31,6 +31,8 @@ fn fast_config(env_name: &str) -> OmniBenchConfig {
         seed: 7,
         eval_mpc_episodes: 0,
         continuous: false,
+        eval_autonomous_forecast: false,
+        eval_passive_stress: false,
     }
 }
 
@@ -48,6 +50,8 @@ fn tiny_config(env_name: &str) -> OmniBenchConfig {
         seed: 5,
         eval_mpc_episodes: 0,
         continuous: false,
+        eval_autonomous_forecast: false,
+        eval_passive_stress: false,
     }
 }
 

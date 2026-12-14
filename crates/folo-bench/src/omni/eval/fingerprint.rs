@@ -44,7 +44,31 @@ pub(super) fn check_report_finite(r: &OmniEvalReport) -> Result<()> {
             [s.temporal_map50, s.temporal_map50_95, s.recall].into_iter().all(f64::is_finite)
                 && [s.stateless_map50, s.recovery_delta_map50].into_iter().flatten().all(f64::is_finite)
         })
-        && r.forecast.iter().all(|f| [f.map50, f.map50_95, f.recall].into_iter().all(f64::is_finite));
+        && r.forecast.iter().all(|f| [f.map50, f.map50_95, f.recall].into_iter().all(f64::is_finite))
+        && r.autonomous_forecast
+            .iter()
+            .all(|f| [f.map50, f.map50_95, f.recall].into_iter().all(f64::is_finite))
+        && r.autonomous_world.iter().all(|aw| {
+            [aw.ssim_1, aw.ssim_mean].into_iter().all(f64::is_finite)
+                && [
+                    aw.psnr_1,
+                    aw.psnr_mean,
+                    aw.copy_last_delta_psnr,
+                    aw.entity_centroid_err,
+                    aw.entity_f1,
+                    aw.action_forecast_accuracy,
+                    aw.action_forecast_mae,
+                    aw.oracle_gap_map50_h1,
+                    aw.oracle_gap_map50_mean,
+                ]
+                .into_iter()
+                .flatten()
+                .all(f64::is_finite)
+        })
+        && r.passive_stress_detection.iter().all(|s| {
+            [s.temporal_map50, s.temporal_map50_95, s.recall].into_iter().all(f64::is_finite)
+                && [s.stateless_map50, s.recovery_delta_map50].into_iter().flatten().all(f64::is_finite)
+        });
 
     if !ok {
         return Err(OmniBenchError::Entry(
@@ -111,5 +135,41 @@ pub(super) fn compute_omni_fingerprint(
     h.write_f64(w.acs_divergence);
     h.write_opt_f64s(&[w.object_acs_accuracy, w.entity_centroid_err, w.entity_f1, w.reward_mae, w.done_f1]);
     h.write_opt_f64(report.mpc_episode_return);
+    if cfg.eval_autonomous_forecast {
+        h.write_u8(0xA3);
+        h.write_u64(report.autonomous_forecast.len() as u64);
+        for f in &report.autonomous_forecast {
+            h.write_u32(f.horizon);
+            h.write_f64s(&[f.map50, f.map50_95, f.recall]);
+        }
+        match &report.autonomous_world {
+            Some(aw) => {
+                h.write_u8(1);
+                h.write_opt_f64s(&[aw.psnr_1, aw.psnr_mean]);
+                h.write_f64s(&[aw.ssim_1, aw.ssim_mean]);
+                h.write_opt_f64s(&[
+                    aw.copy_last_delta_psnr,
+                    aw.entity_centroid_err,
+                    aw.entity_f1,
+                    aw.action_forecast_accuracy,
+                    aw.action_forecast_mae,
+                    aw.oracle_gap_map50_h1,
+                    aw.oracle_gap_map50_mean,
+                ]);
+            }
+            None => h.write_u8(0),
+        }
+    }
+    if cfg.eval_passive_stress {
+        h.write_u8(0xA2);
+        h.write_u64(report.passive_stress_detection.len() as u64);
+        for s in &report.passive_stress_detection {
+            h.write_str(&s.condition);
+            h.write_u8(s.severity);
+            h.write_opt_f64(s.stateless_map50);
+            h.write_f64s(&[s.temporal_map50, s.temporal_map50_95, s.recall]);
+            h.write_opt_f64(s.recovery_delta_map50);
+        }
+    }
     h.finish_hex()
 }

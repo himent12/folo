@@ -48,6 +48,15 @@ pub struct OmniBenchConfig {
     /// `false`, preserving each environment's default action space).
     #[serde(default, skip_serializing_if = "is_false")]
     pub continuous: bool,
+    /// Evaluate unprivileged action-free autonomous rollouts (`Axis 3b`) using
+    /// [`crate::omni::OmniEntry::reset_passive`] and [`crate::omni::OmniEntry::step_rollout_autonomous`]
+    /// (default `false`).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub eval_autonomous_forecast: bool,
+    /// Evaluate passive (action-free) stress detection (`Axis 2b`), passing `prev_action = None`
+    /// into [`crate::omni::OmniEntry::step_observe`] (default `false`).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub eval_passive_stress: bool,
 }
 
 impl Default for OmniBenchConfig {
@@ -65,6 +74,8 @@ impl Default for OmniBenchConfig {
             seed: 0,
             eval_mpc_episodes: 0,
             continuous: false,
+            eval_autonomous_forecast: false,
+            eval_passive_stress: false,
         }
     }
 }

@@ -5,6 +5,7 @@
 //! vectors and accumulates sequentially in `f64`, guaranteeing bit-identical metrics and 128-bit FNV-1a
 //! fingerprints across Linux/Windows, debug/release builds, and rayon thread counts.
 
+mod autonomous;
 mod counterfactual;
 mod fingerprint;
 
@@ -20,6 +21,7 @@ use folo_data::{Rng, mix_seed};
 use folo_vision::{Detection, Evaluator, Xyxy};
 use rayon::prelude::*;
 
+use self::autonomous::{evaluate_autonomous_rollouts, populate_autonomous_oracle_gap};
 use self::counterfactual::evaluate_counterfactuals;
 use self::fingerprint::{check_report_finite, compute_omni_fingerprint};
 use super::config::{OMNI_BENCH_ENGINE_VERSION, OmniBenchConfig};
@@ -33,13 +35,23 @@ use crate::world::eval::{
 use crate::world::report::clean_f64;
 use crate::world::{DEFAULT_ENTITY_COLOR_TOL, WorldRolloutContext};
 
-struct GroundTruthEpisode {
-    ctx: WorldRolloutContext,
-    context_boxes: Vec<Vec<FrameBox>>,
-    actions: Vec<Action>,
-    steps: Vec<StepOut>,
-    step_boxes: Vec<Vec<FrameBox>>,
-    prefix_terminated: bool,
+pub(super) struct GroundTruthEpisode {
+    pub(super) ctx: WorldRolloutContext,
+    pub(super) context_boxes: Vec<Vec<FrameBox>>,
+    pub(super) actions: Vec<Action>,
+    pub(super) steps: Vec<StepOut>,
+    pub(super) step_boxes: Vec<Vec<FrameBox>>,
+    pub(super) prefix_terminated: bool,
+}
+
+pub(super) struct FrameRolloutMetrics {
+    pub(super) psnr_1: Option<f64>,
+    pub(super) psnr_mean: Option<f64>,
+    pub(super) ssim_1: f64,
+    pub(super) ssim_mean: f64,
+    pub(super) copy_last_delta_psnr: Option<f64>,
+    pub(super) entity_centroid_err: Option<f64>,
+    pub(super) entity_f1: Option<f64>,
 }
 
 struct RolloutSummary {
@@ -82,10 +94,34 @@ pub fn evaluate_omni_entry<E: OmniEntry + ?Sized>(
         .map(|ep_idx| generate_gt_episode(&env_name, env_tag, ep_idx, cfg))
         .collect::<Result<Vec<_>>>()?;
 
+    // Run unprivileged passive axes BEFORE any privileged axis so entries cannot cache episode
+    // actions, simulator seeds, or clean future frames from privileged passes and replay them.
+    let (autonomous_forecast, mut autonomous_world) =
+        evaluate_autonomous_rollouts(&env_name, cfg, num_classes, &active_horizons, &gt_episodes, entry)?;
+    let passive_stress_temporal = if cfg.eval_passive_stress && entry.supports_passive_stress() {
+        evaluate_passive_stress_temporal(env_tag, cfg, num_classes, &stress_specs, &gt_episodes, entry)?
+    } else {
+        Vec::new()
+    };
+
     let rollout = evaluate_rollouts(&env_name, cfg, num_classes, &active_horizons, &gt_episodes, entry)?;
     let (detection, detect_ms) = evaluate_clean_detection(cfg, num_classes, &gt_episodes, entry)?;
     let stress_detection =
         evaluate_stress_detection(env_tag, cfg, num_classes, &stress_specs, &gt_episodes, entry)?;
+
+    if let Some(ref mut aw) = autonomous_world {
+        populate_autonomous_oracle_gap(aw, &rollout.forecast, &autonomous_forecast);
+    }
+    let passive_stress_detection = passive_stress_temporal
+        .into_iter()
+        .zip(&stress_detection)
+        .map(|(mut passive_axis, actioned_axis)| {
+            passive_axis.stateless_map50 = actioned_axis.stateless_map50;
+            passive_axis.recovery_delta_map50 =
+                actioned_axis.stateless_map50.map(|s| clean_f64(passive_axis.temporal_map50 - s));
+            passive_axis
+        })
+        .collect();
     drop(gt_episodes);
 
     let cf = evaluate_counterfactuals(&env_name, env_tag, cfg, num_classes, rollout.emits_frames, entry)?;
@@ -120,6 +156,9 @@ pub fn evaluate_omni_entry<E: OmniEntry + ?Sized>(
             plan_hz,
         },
         mpc_episode_return,
+        autonomous_forecast,
+        autonomous_world,
+        passive_stress_detection,
     };
     report.fingerprint = compute_omni_fingerprint(cfg, &active_horizons, &stress_specs, &report);
     check_report_finite(&report)?;
@@ -215,7 +254,7 @@ fn evaluate_rollouts<E: OmniEntry + ?Sized>(
         let mut preds = Vec::with_capacity(horizon);
         for action in &ep.actions {
             let out = entry.step_rollout(action)?;
-            validate_step_out(&out, cfg.resolution)?;
+            validate_step_out("step_rollout", &out, cfg.resolution)?;
             rollout_ms_sum += out.step_ms;
             rollout_steps_total += 1;
             if out.frame.is_some() {
@@ -242,67 +281,18 @@ fn evaluate_rollouts<E: OmniEntry + ?Sized>(
         rd.check_consistent().map_err(OmniBenchError::Entry)?;
 
         if seen_frame_some {
-            let ctx_last = ep
-                .ctx
-                .context_frames
-                .last()
-                .ok_or_else(|| OmniBenchError::Config("context_frames cannot be empty".into()))?;
-            let step_metrics: Vec<([f64; 3], EntityStepCounts)> = (0..horizon)
-                .into_par_iter()
-                .map(|h| {
-                    let pred_frame = preds[h].frame.as_ref().expect("frame presence validated");
-                    let gt = &ep.steps[h];
-                    let s_mse = mse(pred_frame, &gt.frame).map_err(env_err)?;
-                    let s_psnr = finite_psnr(pred_frame, &gt.frame).map_err(env_err)?;
-                    let s_ssim =
-                        if s_mse == 0.0 { 1.0 } else { ssim(pred_frame, &gt.frame).map_err(env_err)? };
-                    let cl_psnr = finite_psnr(ctx_last, &gt.frame).map_err(env_err)?;
-                    let ent =
-                        score_step_entities_impl(env_name, pred_frame, gt, DEFAULT_ENTITY_COLOR_TOL, true);
-                    Ok(([s_psnr, s_ssim, s_psnr - cl_psnr], ent))
-                })
-                .collect::<Result<Vec<_>>>()?;
-
-            for (h, (vals, ent)) in step_metrics.into_iter().enumerate() {
-                for (acc, v) in step_sums[h].iter_mut().zip(vals) {
-                    *acc += v;
-                }
-                entity_counts.add_assign(ent);
-            }
+            accumulate_rollout_frame_metrics(env_name, ep, &preds, &mut step_sums, &mut entity_counts)?;
         }
     }
 
-    let forecast = active_horizons
-        .iter()
-        .zip(&forecast_evals)
-        .map(|(&horizon, ev)| {
-            let r = ev.compute();
-            OmniForecastAxis {
-                horizon,
-                map50: clean_f64(r.map50 as f64),
-                map50_95: clean_f64(r.map50_95 as f64),
-                recall: clean_f64(r.recall as f64),
-            }
-        })
-        .collect();
-
-    let ep_n = gt_episodes.len().max(1) as f64;
-    let total_steps = (gt_episodes.len() * horizon).max(1) as f64;
-    let (psnr_1, psnr_mean, ssim_1, ssim_mean, copy_last_delta_psnr, entity_centroid_err, entity_f1) =
-        if seen_frame_some {
-            let et = finalize_entity_tracking(entity_counts);
-            (
-                Some(clean_f64(step_sums[0][0] / ep_n)),
-                Some(clean_f64(step_sums.iter().map(|s| s[0]).sum::<f64>() / total_steps)),
-                clean_f64(step_sums[0][1] / ep_n),
-                clean_f64(step_sums.iter().map(|s| s[1]).sum::<f64>() / total_steps),
-                Some(clean_f64(step_sums.iter().map(|s| s[2]).sum::<f64>() / total_steps)),
-                et.mean_centroid_err_px,
-                Some(et.presence_accuracy),
-            )
-        } else {
-            (None, None, 0.0, 0.0, None, None, None)
-        };
+    let forecast = finalize_forecast_axes(active_horizons, &forecast_evals);
+    let fm = finalize_rollout_frame_metrics(
+        seen_frame_some,
+        gt_episodes.len(),
+        horizon,
+        &step_sums,
+        entity_counts,
+    );
 
     let rd_out = rd.finalize();
     let rollout_step_ms =
@@ -312,18 +302,105 @@ fn evaluate_rollouts<E: OmniEntry + ?Sized>(
     Ok(RolloutSummary {
         forecast,
         emits_frames: seen_frame_some,
-        psnr_1,
-        psnr_mean,
-        ssim_1,
-        ssim_mean,
-        copy_last_delta_psnr,
-        entity_centroid_err,
-        entity_f1,
+        psnr_1: fm.psnr_1,
+        psnr_mean: fm.psnr_mean,
+        ssim_1: fm.ssim_1,
+        ssim_mean: fm.ssim_mean,
+        copy_last_delta_psnr: fm.copy_last_delta_psnr,
+        entity_centroid_err: fm.entity_centroid_err,
+        entity_f1: fm.entity_f1,
         reward_mae: rd_out.as_ref().and_then(|r| r.reward_mae),
         done_f1: rd_out.as_ref().and_then(|r| r.done_f1),
         rollout_step_ms,
         rollout_fps,
     })
+}
+
+pub(super) fn accumulate_rollout_frame_metrics(
+    env_name: &str,
+    ep: &GroundTruthEpisode,
+    preds: &[OmniStepOut],
+    step_sums: &mut [[f64; 3]],
+    entity_counts: &mut EntityStepCounts,
+) -> Result<()> {
+    let horizon = preds.len();
+    let ctx_last = ep
+        .ctx
+        .context_frames
+        .last()
+        .ok_or_else(|| OmniBenchError::Config("context_frames cannot be empty".into()))?;
+    let step_metrics: Vec<([f64; 3], EntityStepCounts)> = (0..horizon)
+        .into_par_iter()
+        .map(|h| {
+            let pred_frame = preds[h].frame.as_ref().expect("frame presence validated");
+            let gt = &ep.steps[h];
+            let s_mse = mse(pred_frame, &gt.frame).map_err(env_err)?;
+            let s_psnr = finite_psnr(pred_frame, &gt.frame).map_err(env_err)?;
+            let s_ssim = if s_mse == 0.0 { 1.0 } else { ssim(pred_frame, &gt.frame).map_err(env_err)? };
+            let cl_psnr = finite_psnr(ctx_last, &gt.frame).map_err(env_err)?;
+            let ent = score_step_entities_impl(env_name, pred_frame, gt, DEFAULT_ENTITY_COLOR_TOL, true);
+            Ok(([s_psnr, s_ssim, s_psnr - cl_psnr], ent))
+        })
+        .collect::<Result<Vec<_>>>()?;
+
+    for (h, (vals, ent)) in step_metrics.into_iter().enumerate() {
+        for (acc, v) in step_sums[h].iter_mut().zip(vals) {
+            *acc += v;
+        }
+        entity_counts.add_assign(ent);
+    }
+    Ok(())
+}
+
+pub(super) fn finalize_forecast_axes(
+    active_horizons: &[u32],
+    forecast_evals: &[Evaluator],
+) -> Vec<OmniForecastAxis> {
+    active_horizons
+        .iter()
+        .zip(forecast_evals)
+        .map(|(&horizon, ev)| {
+            let r = ev.compute();
+            OmniForecastAxis {
+                horizon,
+                map50: clean_f64(r.map50 as f64),
+                map50_95: clean_f64(r.map50_95 as f64),
+                recall: clean_f64(r.recall as f64),
+            }
+        })
+        .collect()
+}
+
+pub(super) fn finalize_rollout_frame_metrics(
+    seen_frame_some: bool,
+    episodes: usize,
+    horizon: usize,
+    step_sums: &[[f64; 3]],
+    entity_counts: EntityStepCounts,
+) -> FrameRolloutMetrics {
+    if !seen_frame_some {
+        return FrameRolloutMetrics {
+            psnr_1: None,
+            psnr_mean: None,
+            ssim_1: 0.0,
+            ssim_mean: 0.0,
+            copy_last_delta_psnr: None,
+            entity_centroid_err: None,
+            entity_f1: None,
+        };
+    }
+    let ep_n = episodes.max(1) as f64;
+    let total_steps = (episodes * horizon).max(1) as f64;
+    let et = finalize_entity_tracking(entity_counts);
+    FrameRolloutMetrics {
+        psnr_1: Some(clean_f64(step_sums[0][0] / ep_n)),
+        psnr_mean: Some(clean_f64(step_sums.iter().map(|s| s[0]).sum::<f64>() / total_steps)),
+        ssim_1: clean_f64(step_sums[0][1] / ep_n),
+        ssim_mean: clean_f64(step_sums.iter().map(|s| s[1]).sum::<f64>() / total_steps),
+        copy_last_delta_psnr: Some(clean_f64(step_sums.iter().map(|s| s[2]).sum::<f64>() / total_steps)),
+        entity_centroid_err: et.mean_centroid_err_px,
+        entity_f1: Some(et.presence_accuracy),
+    }
 }
 
 fn evaluate_clean_detection<E: OmniEntry + ?Sized>(
@@ -367,6 +444,62 @@ fn evaluate_clean_detection<E: OmniEntry + ?Sized>(
         },
         detect_ms,
     ))
+}
+
+/// Builds an unprivileged frames-only [`WorldRolloutContext`] for passive evaluation by stripping
+/// both `context_actions` and `prefix_actions` and salting `episode_seed` so simulator-backed
+/// entries cannot reconstruct ground-truth trajectories.
+pub(super) fn passive_context(ctx: &WorldRolloutContext) -> WorldRolloutContext {
+    let mut passive = ctx.clone();
+    passive.context_actions.clear();
+    passive.prefix_actions.clear();
+    passive.episode_seed = mix_seed(&[ctx.episode_seed, 0x5041_5353_4956_4501]);
+    passive
+}
+
+fn evaluate_passive_stress_temporal<E: OmniEntry + ?Sized>(
+    env_tag: u64,
+    cfg: &OmniBenchConfig,
+    num_classes: usize,
+    stress_specs: &[(OmniStressCondition, u8)],
+    gt_episodes: &[GroundTruthEpisode],
+    entry: &mut E,
+) -> Result<Vec<OmniStressDetectionAxis>> {
+    let mut out = Vec::with_capacity(stress_specs.len());
+    for &(cond, severity) in stress_specs {
+        let mut temporal_eval = Evaluator::new(num_classes);
+        for (ep_idx, ep) in gt_episodes.iter().enumerate() {
+            let pctx = passive_context(&ep.ctx);
+            entry.reset_passive(&pctx)?;
+            for (t, (step, boxes)) in ep.steps.iter().zip(&ep.step_boxes).enumerate() {
+                let seed = mix_seed(&[
+                    cfg.seed,
+                    env_tag,
+                    0x57E5_5001,
+                    cond.domain_tag(),
+                    severity as u64,
+                    ep_idx as u64,
+                    t as u64,
+                ]);
+                let corrupted = apply_stress(&step.frame, boxes, cond, severity, t, seed)?;
+                let temporal_dets = entry.step_observe(&corrupted, None)?;
+                let truths = frame_boxes_to_truths(boxes, cfg.resolution);
+                temporal_eval
+                    .add_image(&sanitize_detections(&temporal_dets, num_classes, cfg.resolution), &truths);
+            }
+        }
+        let t_rep = temporal_eval.compute();
+        out.push(OmniStressDetectionAxis {
+            condition: cond.as_str().to_string(),
+            severity,
+            stateless_map50: None,
+            temporal_map50: clean_f64(t_rep.map50 as f64),
+            temporal_map50_95: clean_f64(t_rep.map50_95 as f64),
+            recall: clean_f64(t_rep.recall as f64),
+            recovery_delta_map50: None,
+        });
+    }
+    Ok(out)
 }
 
 fn evaluate_stress_detection<E: OmniEntry + ?Sized>(
@@ -549,12 +682,16 @@ pub(super) fn sanitize_detection(
     None
 }
 
-fn sanitize_detections(dets: &[Detection], num_classes: usize, resolution: [u32; 2]) -> Vec<Detection> {
+pub(super) fn sanitize_detections(
+    dets: &[Detection],
+    num_classes: usize,
+    resolution: [u32; 2],
+) -> Vec<Detection> {
     dets.iter().filter_map(|d| sanitize_detection(d, num_classes, resolution)).collect()
 }
 
-pub(super) fn validate_step_out(step: &OmniStepOut, resolution: [u32; 2]) -> Result<()> {
-    validate_latency("step_rollout", step.step_ms)?;
+pub(super) fn validate_step_out(op: &str, step: &OmniStepOut, resolution: [u32; 2]) -> Result<()> {
+    validate_latency(op, step.step_ms)?;
     validate_frame_and_reward(step.frame.as_ref(), step.reward, resolution).map_err(OmniBenchError::Entry)
 }
 

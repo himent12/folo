@@ -405,6 +405,7 @@ impl OmniEntry for DetectorKalmanTrackerEntry {
             anticipated_detections: anticipated,
             reward: None,
             done: None,
+            predicted_action: None,
             step_ms: 0.05,
         })
     }
