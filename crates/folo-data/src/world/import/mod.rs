@@ -10,11 +10,12 @@ pub mod writer;
 pub use episodes::import_episodes_jsonl;
 pub use flip::infer_flip_action_map;
 pub use log::{ActionLogMapping, TimestampAlignMode, TimestampUnit};
-pub use video::{VideoImportConfig, chunk_episode_ranges, import_video_with_log};
+pub use video::{VideoImportConfig, chunk_episode_ranges, import_video_passive, import_video_with_log};
 
 use crate::error::{DataError, Result};
 use crate::image::is_image_path;
 use crate::world::augment::{FlipActionMap, ResizeMode};
+use crate::world::dataset::EpisodeTransitions;
 use crate::world::import::align::{align_records_to_frames, resolve_action_space_and_transitions};
 use crate::world::import::log::{LogRecord, parse_action_log};
 use crate::world::import::writer::{StagedEpisode, sanitize_episode_id, write_world_dataset_into};
@@ -432,4 +433,197 @@ pub fn import_frames_with_log(
         .map(|(i, d)| load_single_episode_dir(d, cfg, i))
         .collect::<Result<Vec<_>>>()?;
     finalize_raw_episodes(raws, out_dir, cfg)
+}
+
+/// Canonical single-action discrete space synthesized by passive (action-free) importers.
+pub(crate) fn passive_action_space() -> ActionSpace {
+    ActionSpace::Discrete { names: vec!["noop".into()] }
+}
+
+/// Passive transitions (`n - 1` `noop` actions, no rewards, no dones) for an `n`-frame episode.
+pub(crate) fn passive_transitions(num_frames: usize) -> EpisodeTransitions {
+    EpisodeTransitions {
+        actions_discrete: vec![0u32; num_frames.saturating_sub(1)],
+        actions_continuous: Vec::new(),
+        rewards: None,
+        dones: None,
+    }
+}
+
+fn load_single_passive_episode_dir(ep_dir: &Path, fallback_idx: usize) -> Result<StagedEpisode> {
+    crate::guard::check(ep_dir).map_err(|e| DataError::io(ep_dir, e))?;
+    let frames = find_frames_dir_or_self(ep_dir)?.ok_or_else(|| {
+        DataError::Format(format!(
+            "no image frames found in episode directory {}",
+            crate::paths::shown(ep_dir)
+        ))
+    })?;
+    if frames.len() < 2 {
+        return Err(DataError::Format(format!(
+            "episode directory {} has {} frame(s) (need at least 2)",
+            crate::paths::shown(ep_dir),
+            frames.len()
+        )));
+    }
+    let raw_id = ep_dir.file_name().and_then(|s| s.to_str()).unwrap_or("");
+    let id = sanitize_episode_id(raw_id, fallback_idx);
+    let meta_path = ep_dir.join("meta.json");
+    let meta_json = if crate::guard::check(&meta_path).is_ok() && meta_path.is_file() {
+        Some(std::fs::read_to_string(&meta_path).map_err(|e| DataError::io(&meta_path, e))?)
+    } else {
+        None
+    };
+    let transitions = passive_transitions(frames.len());
+    Ok(StagedEpisode { id, frame_paths: frames, transitions, meta_json })
+}
+
+/// Imports an unlabeled frame folder (or parent directory of episode frame folders) without an action log.
+///
+/// Synthesizes canonical passive `ActionSpace::Discrete { names: vec!["noop".into()] }` transitions with
+/// `actions_discrete = vec![0; n - 1]`, `has_rewards = false`, and `has_dones = false`, enabling direct
+/// `WorldSelfSupervised` / pseudo-labeled `Joint` training and automatic 2× horizontal-flip symmetry.
+pub fn import_frames_passive(
+    src_dir: &Path,
+    out_dir: &Path,
+    cfg: &WorldImportConfig,
+) -> Result<WorldImportReport> {
+    cfg.validate()?;
+    crate::guard::check(src_dir).map_err(|e| DataError::io(src_dir, e))?;
+    if !src_dir.is_dir() {
+        return Err(DataError::io(
+            src_dir,
+            std::io::Error::new(std::io::ErrorKind::NotFound, "source directory does not exist"),
+        ));
+    }
+
+    let staged = if find_frames_dir_or_self(src_dir)?.is_some() {
+        vec![load_single_passive_episode_dir(src_dir, 0)?]
+    } else {
+        let collect_passive_eps = |dir: &Path| -> Result<Vec<PathBuf>> {
+            let mut out = Vec::new();
+            for d in list_sorted_subdirs(dir)? {
+                if find_frames_dir_or_self(&d)?.is_some() {
+                    out.push(d);
+                }
+            }
+            Ok(out)
+        };
+        let mut ep_dirs = collect_passive_eps(src_dir)?;
+        let episodes_sub = src_dir.join("episodes");
+        if ep_dirs.is_empty() && crate::guard::check(&episodes_sub).is_ok() && episodes_sub.is_dir() {
+            ep_dirs = collect_passive_eps(&episodes_sub)?;
+        }
+        if ep_dirs.is_empty() {
+            return Err(DataError::Format(format!(
+                "no image frame directories found in {}",
+                crate::paths::shown(src_dir)
+            )));
+        }
+        ep_dirs
+            .iter()
+            .enumerate()
+            .map(|(i, d)| load_single_passive_episode_dir(d, i))
+            .collect::<Result<Vec<_>>>()?
+    };
+
+    let claim = crate::unfinished::claim(out_dir)?;
+    let report = write_world_dataset_into(&staged, passive_action_space(), false, false, cfg, claim.dir())?;
+    claim.finish()?;
+    Ok(report)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::image::{Image, ImageFormat, write_image};
+    use crate::world::augment::SequenceAugmentConfig;
+    use crate::world::dataset::{WorldDataset, open_world};
+    use crate::world::loader::{SequenceLoader, SequenceLoaderConfig};
+    use std::sync::Arc;
+
+    fn write_test_frame(path: &Path, seed: u8) {
+        let mut data = Vec::with_capacity(32 * 32 * 3);
+        for y in 0..32u8 {
+            for x in 0..32u8 {
+                data.push(x.wrapping_mul(7).wrapping_add(seed));
+                data.push(y.wrapping_mul(11).wrapping_add(seed));
+                data.push(x.wrapping_add(y).wrapping_mul(5));
+            }
+        }
+        let img = Image { width: 32, height: 32, data };
+        write_image(&img, path, ImageFormat::Png).unwrap();
+    }
+
+    #[test]
+    fn infer_flip_action_map_supports_passive_noop_variants() {
+        for name in ["noop", "NOOP", "passive", "Passive", "none", " none "] {
+            let space = ActionSpace::Discrete { names: vec![name.into()] };
+            assert_eq!(
+                infer_flip_action_map(&space),
+                Some(FlipActionMap::Discrete { perm: vec![0] }),
+                "expected identity flip map for passive action {name:?}"
+            );
+        }
+        // Single non-passive discrete action must NOT assume horizontal flip symmetry.
+        let non_passive = ActionSpace::Discrete { names: vec!["steer_left".into()] };
+        assert_eq!(infer_flip_action_map(&non_passive), None);
+    }
+
+    #[test]
+    fn import_frames_passive_round_trips_into_sequence_loader_with_flip_symmetry() {
+        let src = folo_test_support::TestDir::new("passive-frames-src");
+        let out = folo_test_support::TestDir::new("passive-frames-out");
+
+        for ep in 0..2 {
+            let ep_dir = src.path().join(format!("clip_{ep}"));
+            std::fs::create_dir_all(&ep_dir).unwrap();
+            for fi in 0..5u8 {
+                write_test_frame(&ep_dir.join(format!("frame_{fi:03}.png")), ep as u8 * 37 + fi * 13);
+            }
+        }
+
+        let cfg = WorldImportConfig {
+            val_fraction: 0.0,
+            test_fraction: 0.0,
+            fps: 10.0,
+            ..WorldImportConfig::default()
+        };
+        let report = import_frames_passive(src.path(), out.path(), &cfg).unwrap();
+        assert_eq!(report.episodes, [2, 0, 0]);
+        assert_eq!(report.frames, [10, 0, 0]);
+        assert_eq!(report.transitions, [8, 0, 0]);
+        assert_eq!(report.manifest.action_space, ActionSpace::Discrete { names: vec!["noop".into()] });
+        assert!(!report.manifest.has_rewards);
+        assert!(!report.manifest.has_dones);
+        assert_eq!(report.inferred_flip_action_map, Some(FlipActionMap::Discrete { perm: vec![0] }));
+
+        let loaded = open_world(out.path()).unwrap();
+        assert_eq!(loaded.train.len(), 2);
+        let tr0 = loaded.train.get_transitions(0).unwrap();
+        assert_eq!(tr0.actions_discrete, vec![0u32; 4]);
+        assert!(tr0.rewards.is_none());
+        assert!(tr0.dones.is_none());
+
+        let loader = SequenceLoader::new(
+            Arc::new(loaded.train),
+            SequenceLoaderConfig {
+                batch_size: 2,
+                context_len: 2,
+                rollout_len: 1,
+                size: [32, 32],
+                workers: 0,
+                augment: Some(SequenceAugmentConfig {
+                    hsv: [0.0; 3],
+                    flip_lr: 0.5,
+                    flip_action_map: report.inferred_flip_action_map,
+                    ..SequenceAugmentConfig::default()
+                }),
+                ..SequenceLoaderConfig::default()
+            },
+        )
+        .unwrap();
+        let batches: Vec<_> = loader.epoch(0).collect::<Result<Vec<_>>>().unwrap();
+        assert!(!batches.is_empty());
+        assert!(batches.iter().all(|b| b.actions_discrete.iter().all(|&a| a == 0)));
+    }
 }

@@ -15,6 +15,7 @@ use super::super::batch::{
     OmniBpttOptions, U8_TO_NEG_ONE_LUT, apply_self_forcing, compute_omni_bptt_microbatch,
     effective_self_forcing_prob, unpack_omni_batch,
 };
+use super::super::config::OmniAdaptScope;
 use super::super::latent::auto_latent_encode_batch;
 use super::{OmniTrainer, TrainDataSource};
 use crate::config::OmniModelConfig;
@@ -23,20 +24,30 @@ use crate::model::FoloOmniModel;
 use crate::objective::flow_losses::TeacherPerceptionCacheGuard;
 use crate::objective::{NUM_LOSS_SLOTS, OmniLossTensors, OmniLossValues};
 
-/// RAII guard restoring `requires_grad` on frozen `encoder.*` and `neck.*` parameters when an
-/// epoch completes, stops early, or returns an error.
+/// RAII guard restoring `requires_grad` on parameters frozen by [`OmniAdaptScope`] and/or
+/// `freeze_encoder_epochs` when a step/epoch completes, stops early, or returns an error.
 pub(super) struct RestoreGrad(Vec<(Tensor, bool)>);
 
 impl RestoreGrad {
-    /// Freeze every parameter in `model.encoder` and `model.neck` (`set_requires_grad(false)`) so
-    /// backward skips computing their gradients and `AdamW` / `MuSgd` leave their weights bitwise
-    /// unchanged while preserving exact optimizer parameter group layouts for resume compatibility.
-    pub(super) fn freeze_encoder_and_neck(model: &FoloOmniModel) -> Self {
+    /// Freeze every parameter excluded by `scope` and (when `freeze_encoder` is true) every
+    /// `encoder.*` and `neck.*` parameter, restoring original `requires_grad` flags on drop.
+    pub(super) fn freeze_for_step(
+        model: &FoloOmniModel,
+        scope: OmniAdaptScope,
+        freeze_encoder: bool,
+    ) -> Self {
+        if scope == OmniAdaptScope::Full && !freeze_encoder {
+            return Self(Vec::new());
+        }
         let mut saved = Vec::new();
-        for p in model.encoder.parameters().into_iter().chain(model.neck.parameters()) {
-            let prev = p.requires_grad();
-            p.set_requires_grad(false);
-            saved.push((p, prev));
+        for (name, p) in model.named_parameters() {
+            let outside_scope = !scope.trains_param(&name);
+            let enc_frozen = freeze_encoder && (name.starts_with("encoder.") || name.starts_with("neck."));
+            if outside_scope || enc_frozen {
+                let prev = p.requires_grad();
+                p.set_requires_grad(false);
+                saved.push((p, prev));
+            }
         }
         Self(saved)
     }
@@ -77,8 +88,11 @@ impl OmniTrainer {
     /// configured `aux_vision_every` co-training cadence when an auxiliary vision dataset is attached.
     pub fn step_world_batch(&mut self, batch: &SequenceBatch) -> Result<OmniLossValues> {
         self.ensure_aux_reattached()?;
-        let _freeze_guard = (self.start_epoch < self.cfg.freeze_encoder_epochs)
-            .then(|| RestoreGrad::freeze_encoder_and_neck(&self.model));
+        let _freeze_guard = RestoreGrad::freeze_for_step(
+            &self.model,
+            self.cfg.adapt_scope,
+            self.start_epoch < self.cfg.freeze_encoder_epochs,
+        );
         let n = batch.len().max(1);
         let steps_per_epoch =
             self.source.batches_per_epoch().div_ceil(self.cfg.grad_accum_steps).max(1) as u64;
@@ -154,8 +168,11 @@ impl OmniTrainer {
     /// Enforces auxiliary vision reattachment on resumed co-training checkpoints.
     pub fn step_vision_batch(&mut self, batch: &Batch) -> Result<OmniLossValues> {
         self.ensure_aux_reattached()?;
-        let _freeze_guard = (self.start_epoch < self.cfg.freeze_encoder_epochs)
-            .then(|| RestoreGrad::freeze_encoder_and_neck(&self.model));
+        let _freeze_guard = RestoreGrad::freeze_for_step(
+            &self.model,
+            self.cfg.adapt_scope,
+            self.start_epoch < self.cfg.freeze_encoder_epochs,
+        );
         let n = batch.len().max(1);
         let o2m_w = o2m_weight(self.start_epoch, self.cfg.epochs);
         let pending = self.forward_backward_vision_microbatch(batch, n as f32, o2m_w)?;

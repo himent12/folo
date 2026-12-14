@@ -157,7 +157,12 @@ fn is_horizontal_continuous_dim(raw: &str) -> bool {
 pub fn infer_flip_action_map(space: &ActionSpace) -> Option<FlipActionMap> {
     match space {
         ActionSpace::Discrete { names } => {
-            if names.len() < 2 {
+            if names.len() == 1 {
+                let norm = tokenize_name(&names[0]).join("_");
+                return matches!(norm.as_str(), "noop" | "passive" | "none")
+                    .then(|| FlipActionMap::Discrete { perm: vec![0] });
+            }
+            if names.is_empty() {
                 return None;
             }
             let tokenized: Vec<Vec<String>> = names.iter().map(|n| tokenize_name(n)).collect();

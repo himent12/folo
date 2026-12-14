@@ -44,3 +44,7 @@ harness = false
 [[bench]]
 name = "detector_control"
 harness = false
+
+[[bench]]
+name = "sample_efficiency"
+harness = false
