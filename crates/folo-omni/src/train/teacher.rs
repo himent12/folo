@@ -8,10 +8,12 @@
 //! or tiny boxes, and emits deterministic `Vec<Vec<FrameBox>>` ordered by descending score with
 //! canonical tie-breaking.
 
+use folo_core::rng::Rng;
 use folo_core::{DType, Device, Tensor, no_grad, with_autocast};
 use folo_data::world::FrameBox;
 use folo_nn::Module;
-use folo_vision::model::v2::FoloV2Model;
+use folo_vision::model::HeadMode;
+use folo_vision::model::v2::{FoloV2Config, FoloV2Model};
 use folo_vision::nms::{Detection, NmsConfig};
 use serde::{Deserialize, Serialize};
 
@@ -30,7 +32,9 @@ pub struct VisionTeacherConfig {
     pub enabled: bool,
     /// Confidence threshold in `(0.0, 1.0)` for keeping teacher detections (default `0.35`).
     pub conf_threshold: f32,
-    /// NMS IoU threshold in `(0.0, 1.0]` for teacher post-processing (default `0.55`).
+    /// NMS IoU threshold in `(0.0, 1.0]` for one-to-many (`HeadMode::O2m`) teacher post-processing
+    /// (default `0.55`). Has no effect when the teacher uses its one-to-one (`HeadMode::O2o`) head,
+    /// which selects top-k detections without NMS.
     pub nms_iou: f32,
     /// Maximum pseudo-label detections kept per frame (`>= 1`, default `64`).
     pub max_detections: usize,
@@ -84,6 +88,10 @@ impl VisionTeacherConfig {
         check_nonneg_f32(C, "pseudo_label_weight", self.pseudo_label_weight)?;
         if let Some(ref map) = self.class_map {
             ensure_omni!(!map.is_empty(), "{C}: class_map must not be empty");
+            ensure_omni!(
+                map.iter().any(Option::is_some),
+                "{C}: class_map must map at least one teacher class to a student class (all entries are None)"
+            );
         }
         Ok(())
     }
@@ -102,12 +110,14 @@ impl VisionTeacherConfig {
     }
 }
 
-/// Resolved per-step bounding boxes and pseudo-label accounting for one world training step.
+/// Resolved per-step bounding boxes and per-row pseudo-label provenance for one world training step.
 pub(crate) struct ResolvedStepBoxes {
     pub cur_boxes: Option<Vec<Vec<FrameBox>>>,
     pub next_boxes: Option<Vec<Vec<FrameBox>>>,
-    pub cur_used_pseudo: bool,
-    pub next_used_pseudo: bool,
+    /// Per-row `true` iff row `i` in `cur_boxes` was supplied by the vision teacher (even if 0 boxes).
+    pub cur_is_pseudo: Option<Vec<bool>>,
+    /// Per-row `true` iff row `i` in `next_boxes` was supplied by the vision teacher (even if 0 boxes).
+    pub next_is_pseudo: Option<Vec<bool>>,
     pub pseudo_boxes_generated: u64,
 }
 
@@ -122,9 +132,13 @@ pub struct FrozenVisionTeacher {
 }
 
 impl FrozenVisionTeacher {
-    /// Wrap and strictly freeze `model` (setting `.eval()` and `requires_grad(false)` on every
-    /// parameter) after validating device/dtype consistency, RGB input channels, config bounds,
-    /// and teacher → student class alignment.
+    /// Wrap and strictly freeze `model` (cloning its weights/buffers into independent eval-mode
+    /// storage with `requires_grad(false)` on every parameter) after validating device/dtype
+    /// consistency, F16 backend capability, RGB input channels, config bounds, and teacher →
+    /// student class alignment.
+    ///
+    /// When `teacher_classes` is empty and `model.classes()` is non-empty, the detector's stored
+    /// class metadata is used automatically.
     pub fn new(
         model: FoloV2Model,
         teacher_classes: Vec<String>,
@@ -147,24 +161,38 @@ impl FrozenVisionTeacher {
             matches!(dt, DType::F32 | DType::F16),
             "FrozenVisionTeacher: FoloV2Model dtype must be F32 or F16, got {dt:?}"
         );
-        for (name, p) in model.named_parameters() {
+        ensure_omni!(
+            dt == DType::F32 || folo_core::backend::computes_f16(dev),
+            "FrozenVisionTeacher: F16 teacher weights are unsupported on device {dev:?}; convert the teacher to F32 or run on an F16-capable GPU"
+        );
+        for nt in model.named_tensors() {
             ensure_omni!(
-                p.device() == dev,
-                "FrozenVisionTeacher: parameter `{name}` device ({:?}) != model device ({dev:?})",
-                p.device()
+                nt.tensor.device() == dev,
+                "FrozenVisionTeacher: tensor `{}` device ({:?}) != model device ({dev:?})",
+                nt.name,
+                nt.tensor.device()
             );
-            ensure_omni!(
-                p.dtype() == dt,
-                "FrozenVisionTeacher: parameter `{name}` dtype ({:?}) != model dtype ({dt:?})",
-                p.dtype()
-            );
+            if nt.tensor.dtype().is_float() {
+                ensure_omni!(
+                    nt.tensor.dtype() == dt,
+                    "FrozenVisionTeacher: float tensor `{}` dtype ({:?}) != model dtype ({dt:?})",
+                    nt.name,
+                    nt.tensor.dtype()
+                );
+            }
         }
 
-        if !teacher_classes.is_empty() {
+        let effective_teacher_classes = if teacher_classes.is_empty() && !model.classes().is_empty() {
+            model.classes().to_vec()
+        } else {
+            teacher_classes
+        };
+
+        if !effective_teacher_classes.is_empty() {
             ensure_omni!(
-                teacher_classes.len() == teacher_nc,
+                effective_teacher_classes.len() == teacher_nc,
                 "FrozenVisionTeacher: teacher_classes len {} != FoloV2Model num_classes {teacher_nc}",
-                teacher_classes.len()
+                effective_teacher_classes.len()
             );
         }
 
@@ -193,33 +221,133 @@ impl FrozenVisionTeacher {
                     "FrozenVisionTeacher: teacher num_classes ({teacher_nc}) != student_classes len ({}); provide explicit VisionTeacherConfig::class_map to remap",
                     student_classes.len()
                 );
-                if !teacher_classes.is_empty() {
+                if !effective_teacher_classes.is_empty() {
                     ensure_omni!(
-                        teacher_classes.as_slice() == student_classes,
-                        "FrozenVisionTeacher: teacher_classes {teacher_classes:?} do not match student_classes {student_classes:?}; provide explicit VisionTeacherConfig::class_map to remap"
+                        effective_teacher_classes.as_slice() == student_classes,
+                        "FrozenVisionTeacher: teacher_classes {effective_teacher_classes:?} do not match student_classes {student_classes:?}; provide explicit VisionTeacherConfig::class_map to remap"
                     );
                 }
             }
             (0..teacher_nc as u32).map(Some).collect()
         };
 
-        model.eval();
-        for p in model.parameters() {
-            p.set_requires_grad(false);
-        }
+        let frozen_model = clone_isolated_frozen_v2(&model, dev, dt)?;
 
         Ok(Self {
-            model,
-            teacher_classes,
+            model: frozen_model,
+            teacher_classes: effective_teacher_classes,
             student_classes: student_classes.to_vec(),
             resolved_class_map,
             config: cfg,
         })
     }
 
-    /// Borrow the underlying frozen [`FoloV2Model`].
-    pub fn model(&self) -> &FoloV2Model {
-        &self.model
+    /// Read-only architecture configuration of the frozen [`FoloV2Model`].
+    pub fn model_config(&self) -> &FoloV2Config {
+        self.model.config()
+    }
+
+    /// Active evaluation head mode (`O2m` or `O2o`) of the frozen teacher.
+    pub fn head_mode(&self) -> HeadMode {
+        self.model.head_mode()
+    }
+
+    /// Whether the frozen teacher has fused Conv+BN / `WS-QARepConv3x3` layers.
+    pub fn is_fused(&self) -> bool {
+        self.model.is_fused()
+    }
+
+    /// Whether the internal frozen teacher is in training mode (always `false`).
+    pub fn is_training(&self) -> bool {
+        self.model.is_training()
+    }
+
+    /// Whether any internal teacher parameter has `requires_grad == true` (always `false`).
+    pub fn any_requires_grad(&self) -> bool {
+        self.model.parameters().iter().any(Tensor::requires_grad)
+    }
+
+    /// Deterministic 64-bit FNV-1a fingerprint covering the teacher's architecture config,
+    /// active head mode, fused state, dtype, class order/mapping, and every parameter & buffer
+    /// tensor value (used to enforce bit-exact teacher identity on checkpoint resume).
+    pub fn fingerprint(&self) -> Result<u64> {
+        let mut h = 0xcbf2_9ce4_8422_2325u64;
+        let mix = |h: &mut u64, bytes: &[u8]| {
+            for &b in bytes {
+                *h ^= u64::from(b);
+                *h = h.wrapping_mul(0x1000_0000_01b3);
+            }
+        };
+        let cfg_json = serde_json::to_string(self.model.config())
+            .map_err(|e| OmniError::Invalid(format!("serialising FoloV2Config: {e}")))?;
+        mix(&mut h, cfg_json.as_bytes());
+        mix(
+            &mut h,
+            &[match self.model.head_mode() {
+                HeadMode::O2m => 1,
+                HeadMode::O2o => 2,
+            }],
+        );
+        mix(&mut h, &[u8::from(self.model.is_fused())]);
+        mix(
+            &mut h,
+            &[match self.model.dtype() {
+                DType::F32 => 1,
+                DType::F16 => 2,
+                _ => 0,
+            }],
+        );
+        for list in [&self.teacher_classes, &self.student_classes] {
+            mix(&mut h, &(list.len() as u64).to_le_bytes());
+            for name in list {
+                mix(&mut h, &(name.len() as u64).to_le_bytes());
+                mix(&mut h, name.as_bytes());
+            }
+        }
+        mix(&mut h, &(self.resolved_class_map.len() as u64).to_le_bytes());
+        for slot in &self.resolved_class_map {
+            match slot {
+                Some(id) => {
+                    mix(&mut h, &[1]);
+                    mix(&mut h, &id.to_le_bytes());
+                }
+                None => mix(&mut h, &[0]),
+            }
+        }
+        let _ng = no_grad();
+        with_autocast(false, || -> Result<()> {
+            for nt in self.model.named_tensors() {
+                mix(&mut h, &(nt.name.len() as u64).to_le_bytes());
+                mix(&mut h, nt.name.as_bytes());
+                mix(&mut h, &(nt.tensor.dims().len() as u64).to_le_bytes());
+                for &d in nt.tensor.dims() {
+                    mix(&mut h, &(d as u64).to_le_bytes());
+                }
+                let cpu = if nt.tensor.device().is_cpu() {
+                    nt.tensor.detach()
+                } else {
+                    nt.tensor.detach().to_device(Device::Cpu)?
+                };
+                if cpu.dtype().is_float() {
+                    let f32_t = if cpu.dtype() == DType::F32 { cpu } else { cpu.to_dtype(DType::F32)? };
+                    for v in f32_t.to_vec::<f32>()? {
+                        mix(&mut h, &v.to_bits().to_le_bytes());
+                    }
+                } else if cpu.dtype() == DType::I64 {
+                    for v in cpu.to_vec::<i64>()? {
+                        mix(&mut h, &v.to_le_bytes());
+                    }
+                } else if cpu.dtype() == DType::U32 {
+                    for v in cpu.to_vec::<u32>()? {
+                        mix(&mut h, &v.to_le_bytes());
+                    }
+                } else if cpu.dtype() == DType::U8 {
+                    mix(&mut h, &cpu.to_vec::<u8>()?);
+                }
+            }
+            Ok(())
+        })?;
+        Ok(h)
     }
 
     /// Borrow the teacher's [`VisionTeacherConfig`].
@@ -254,6 +382,17 @@ impl FrozenVisionTeacher {
 
     /// Validate that this teacher's class mapping and class names are compatible with `student_cfg`.
     pub fn validate_for_student(&self, student_cfg: &OmniModelConfig) -> Result<()> {
+        self.validate_for_student_classes(student_cfg, None)
+    }
+
+    /// Validate that this teacher's class mapping and class names match both `student_cfg` and any
+    /// available dataset sidecar class order (`dataset_classes`, used even when
+    /// `student_cfg.class_names` is empty so inverted class orders are never silently mixed).
+    pub fn validate_for_student_classes(
+        &self,
+        student_cfg: &OmniModelConfig,
+        dataset_classes: Option<&[String]>,
+    ) -> Result<()> {
         ensure_omni!(
             !student_cfg.latent_space && student_cfg.latent_channels == 3,
             "FrozenVisionTeacher requires pixel-space 3-channel RGB student frames (got latent_space={}, latent_channels={})",
@@ -261,20 +400,38 @@ impl FrozenVisionTeacher {
             student_cfg.latent_channels
         );
         self.validate_student_nc(student_cfg.num_classes)?;
-        if !student_cfg.class_names.is_empty() {
+        let effective_classes: Option<&[String]> = if !student_cfg.class_names.is_empty() {
+            if let Some(ds_cls) = dataset_classes
+                && !ds_cls.is_empty()
+            {
+                ensure_omni!(
+                    student_cfg.class_names.as_slice() == ds_cls,
+                    "FrozenVisionTeacher: student model class_names {:?} do not match dataset box classes {ds_cls:?}",
+                    student_cfg.class_names
+                );
+            }
+            Some(student_cfg.class_names.as_slice())
+        } else {
+            dataset_classes.filter(|ds| !ds.is_empty())
+        };
+        if let Some(expected_classes) = effective_classes {
+            ensure_omni!(
+                expected_classes.len() == student_cfg.num_classes,
+                "FrozenVisionTeacher: effective student classes len {} != student num_classes {}",
+                expected_classes.len(),
+                student_cfg.num_classes
+            );
             if !self.student_classes.is_empty() {
                 ensure_omni!(
-                    self.student_classes.as_slice() == student_cfg.class_names.as_slice(),
-                    "FrozenVisionTeacher: teacher student_classes {:?} do not match student model class_names {:?}",
-                    self.student_classes,
-                    student_cfg.class_names
+                    self.student_classes.as_slice() == expected_classes,
+                    "FrozenVisionTeacher: teacher student_classes {:?} do not match effective student classes {expected_classes:?}",
+                    self.student_classes
                 );
             } else if self.config.class_map.is_none() && !self.teacher_classes.is_empty() {
                 ensure_omni!(
-                    self.teacher_classes.as_slice() == student_cfg.class_names.as_slice(),
-                    "FrozenVisionTeacher: teacher_classes {:?} do not match student model class_names {:?}; provide explicit VisionTeacherConfig::class_map to remap",
-                    self.teacher_classes,
-                    student_cfg.class_names
+                    self.teacher_classes.as_slice() == expected_classes,
+                    "FrozenVisionTeacher: teacher_classes {:?} do not match effective student classes {expected_classes:?}; provide explicit VisionTeacherConfig::class_map to remap",
+                    self.teacher_classes
                 );
             }
         }
@@ -319,6 +476,11 @@ impl FrozenVisionTeacher {
             ))
         })?;
         ensure_omni!(c == 3, "FrozenVisionTeacher::pseudo_label_batch: expected 3 RGB channels, got {c}");
+        ensure_omni!(
+            frames_neg1.dtype().is_float(),
+            "FrozenVisionTeacher::pseudo_label_batch: expected floating-point [-1, 1] RGB tensor, got {:?}",
+            frames_neg1.dtype()
+        );
         let max_stride = self.model.strides()[2] as usize;
         ensure_omni!(
             b > 0 && h > 0 && w > 0 && h.is_multiple_of(max_stride) && w.is_multiple_of(max_stride),
@@ -344,10 +506,26 @@ impl FrozenVisionTeacher {
             let teacher_in =
                 if self.model.dtype() == DType::F32 { rgb01 } else { rgb01.to_dtype(self.model.dtype())? };
             let head = self.model.forward(&teacher_in)?;
+            let kept_classes: Vec<u32> = self
+                .resolved_class_map
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, slot)| slot.map(|_| idx as u32))
+                .collect();
+            let class_filter = (kept_classes.len() < self.resolved_class_map.len()).then_some(kept_classes);
+            // Oversample candidates before `min_box_side_norm` filtering so tiny boxes cannot starve
+            // valid boxes when `max_detections` is small; final canonical truncation enforces
+            // `self.config.max_detections` strictly after filtering.
+            let pre_filter_max_det = if self.config.min_box_side_norm > 0.0 {
+                self.config.max_detections.saturating_mul(4).max(300)
+            } else {
+                self.config.max_detections
+            };
             let nms = NmsConfig {
                 conf: self.config.conf_threshold,
                 iou: self.config.nms_iou,
-                max_det: self.config.max_detections,
+                max_det: pre_filter_max_det,
+                classes: class_filter,
                 ..NmsConfig::default()
             };
             let iou_alpha = if self.model.config().iou_head { self.config.iou_alpha } else { 0.0 };
@@ -370,8 +548,8 @@ impl FrozenVisionTeacher {
     }
 
     /// Resolve `(cur_boxes, next_boxes)` for one pixel-space world training step, preserving real
-    /// GT boxes unless `override_ground_truth == true` and batching all missing `(c_last, x1)`
-    /// frames into a single frozen teacher forward pass.
+    /// GT boxes unless `override_ground_truth == true`, recording exact per-row teacher provenance,
+    /// and batching all missing `(c_last, x1)` frames into a single frozen teacher forward pass.
     pub(crate) fn resolve_step_boxes(
         &self,
         c_last_clean: &Tensor,
@@ -384,25 +562,25 @@ impl FrozenVisionTeacher {
             return Ok(ResolvedStepBoxes {
                 cur_boxes: gt_cur,
                 next_boxes: gt_next,
-                cur_used_pseudo: false,
-                next_used_pseudo: false,
+                cur_is_pseudo: None,
+                next_is_pseudo: None,
                 pseudo_boxes_generated: 0,
             });
         }
         let b = x1_clean.dims4()?.0;
         let device = x1_clean.device();
 
-        let (mut cur_out, cur_missing, cur_all_pseudo) =
+        let (mut cur_out, cur_missing, cur_pseudo_mask) =
             plan_slot_pseudo(gt_cur, b, self.config.override_ground_truth)?;
-        let (mut next_out, next_missing, next_all_pseudo) =
+        let (mut next_out, next_missing, next_pseudo_mask) =
             plan_slot_pseudo(gt_next, b, self.config.override_ground_truth)?;
 
         if cur_missing.is_empty() && next_missing.is_empty() {
             return Ok(ResolvedStepBoxes {
                 cur_boxes: Some(cur_out),
                 next_boxes: Some(next_out),
-                cur_used_pseudo: false,
-                next_used_pseudo: false,
+                cur_is_pseudo: None,
+                next_is_pseudo: None,
                 pseudo_boxes_generated: 0,
             });
         }
@@ -448,20 +626,105 @@ impl FrozenVisionTeacher {
         Ok(ResolvedStepBoxes {
             cur_boxes: Some(cur_out),
             next_boxes: Some(next_out),
-            cur_used_pseudo: cur_all_pseudo || cur_gen > 0,
-            next_used_pseudo: next_all_pseudo || next_gen > 0,
+            cur_is_pseudo: (!cur_missing.is_empty()).then_some(cur_pseudo_mask),
+            next_is_pseudo: (!next_missing.is_empty()).then_some(next_pseudo_mask),
             pseudo_boxes_generated: cur_gen + next_gen,
         })
     }
+
+    /// Resolve a single frame slot (`x1`) when `cur_boxes` is already carried forward from the
+    /// previous BPTT step's `next_boxes`, avoiding duplicate teacher inference on interior frames.
+    pub(crate) fn resolve_single_slot_boxes(
+        &self,
+        frames_clean: &Tensor,
+        gt_slot: Option<BatchFrameBoxes>,
+        student_nc: usize,
+    ) -> Result<(Option<BatchFrameBoxes>, Option<Vec<bool>>, u64)> {
+        if !self.config.enabled {
+            return Ok((gt_slot, None, 0));
+        }
+        let b = frames_clean.dims4()?.0;
+        let device = frames_clean.device();
+        let (mut out, missing, pseudo_mask) =
+            plan_slot_pseudo(gt_slot, b, self.config.override_ground_truth)?;
+        if missing.is_empty() {
+            return Ok((Some(out), None, 0));
+        }
+        let pseudo = {
+            let _ng = no_grad();
+            with_autocast(false, || -> Result<Vec<Vec<FrameBox>>> {
+                let subset = if missing.len() == b {
+                    frames_clean.clone()
+                } else {
+                    let idx_t = Tensor::from_slice(&missing, [missing.len()])?;
+                    let idx_dev = if device.is_cpu() { idx_t } else { idx_t.to_device(device)? };
+                    frames_clean.index_select(0, &idx_dev)?
+                };
+                self.pseudo_label_batch(&subset, student_nc)
+            })?
+        };
+        let mut generated = 0u64;
+        for (&bi, boxes) in missing.iter().zip(pseudo) {
+            generated += boxes.len() as u64;
+            out[bi as usize] = boxes;
+        }
+        Ok((Some(out), Some(pseudo_mask), generated))
+    }
 }
 
+fn clone_isolated_frozen_v2(src: &FoloV2Model, dev: Device, dt: DType) -> Result<FoloV2Model> {
+    let mut dst = FoloV2Model::with_rng(src.config().clone(), &mut Rng::seed(0))?;
+    dst.set_classes(src.classes().to_vec())?;
+    dst.set_imgsz(src.imgsz());
+    dst.set_head_mode(src.head_mode())?;
+    if src.is_fused() {
+        dst.fuse()?;
+    }
+    if dev != dst.device() {
+        dst.to_device(dev)?;
+    }
+    if dt != dst.dtype() {
+        dst.to_dtype(dt)?;
+    }
+    {
+        let _ng = no_grad();
+        let src_ts = src.named_tensors();
+        let dst_ts = dst.named_tensors();
+        ensure_omni!(
+            src_ts.len() == dst_ts.len(),
+            "FrozenVisionTeacher: cloned tensor count mismatch ({} vs {})",
+            src_ts.len(),
+            dst_ts.len()
+        );
+        for (s, d) in src_ts.iter().zip(&dst_ts) {
+            ensure_omni!(
+                s.name == d.name,
+                "FrozenVisionTeacher: cloned tensor name mismatch (`{}` vs `{}`)",
+                s.name,
+                d.name
+            );
+            d.tensor.copy_from(&s.tensor)?;
+        }
+    }
+    if let Some(cal) = src.int8() {
+        dst.set_int8(Some(cal.clone()))?;
+    }
+    dst.eval();
+    for p in dst.parameters() {
+        p.set_requires_grad(false);
+    }
+    Ok(dst)
+}
+
+type BatchFrameBoxes = Vec<Vec<FrameBox>>;
+
 fn plan_slot_pseudo(
-    gt: Option<Vec<Vec<FrameBox>>>,
+    gt: Option<BatchFrameBoxes>,
     batch: usize,
     override_gt: bool,
-) -> Result<(Vec<Vec<FrameBox>>, Vec<u32>, bool)> {
+) -> Result<(BatchFrameBoxes, Vec<u32>, Vec<bool>)> {
     match gt {
-        None => Ok((vec![Vec::new(); batch], (0..batch as u32).collect(), true)),
+        None => Ok((vec![Vec::new(); batch], (0..batch as u32).collect(), vec![true; batch])),
         Some(existing) => {
             ensure_omni!(
                 existing.len() == batch,
@@ -469,14 +732,17 @@ fn plan_slot_pseudo(
                 existing.len()
             );
             if override_gt {
-                Ok((vec![Vec::new(); batch], (0..batch as u32).collect(), true))
+                Ok((vec![Vec::new(); batch], (0..batch as u32).collect(), vec![true; batch]))
             } else {
-                let missing: Vec<u32> = existing
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(i, boxes)| boxes.is_empty().then_some(i as u32))
-                    .collect();
-                Ok((existing, missing, false))
+                let mut missing = Vec::new();
+                let mut mask = vec![false; batch];
+                for (i, boxes) in existing.iter().enumerate() {
+                    if boxes.is_empty() {
+                        missing.push(i as u32);
+                        mask[i] = true;
+                    }
+                }
+                Ok((existing, missing, mask))
             }
         }
     }

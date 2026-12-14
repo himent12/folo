@@ -217,7 +217,7 @@ zero duplicate encoder/neck passes:
 
 | mode | dataset type | active losses |
 |---|---|---|
-| `Joint` (default) | Box-annotated `.fep` world dataset (`WorldSynthConfig { include_boxes: true }`) | Object-Aware Flow + optional perceptual + current detection + calibrated JEPA `future_feat` + `future_det` + `TemporalOcclusionTraining` + reward/done + optional shortcut |
+| `Joint` (default) | Box-annotated `.fep` world dataset (`WorldSynthConfig { include_boxes: true }`), or box-free / partially-labeled pixel `.fep` video paired with an attached `FrozenVisionTeacher` (`OmniTrainConfig::vision_teacher.enabled = true`) | Object-Aware Flow + optional perceptual + current detection + calibrated JEPA `future_feat` + `future_det` + `TemporalOcclusionTraining` + reward/done + optional shortcut |
 | `VisionOnly` | Any standard YOLO / COCO / synthetic `folo_data::Dataset` | Shared encoder/neck/head detection (`R-PIoU` + `OT-DFL` + `NWD` + optional `iou_head`/`o2o_head`) |
 | `WorldSelfSupervised` | Unlabeled `.fep` world dataset (no bounding boxes) | Pseudo-saliency-weighted Object-Aware Flow + optional perceptual + `ObjectPriorInjector` + self-supervised calibrated JEPA `future_feat` + reward/done + optional shortcut |
 
@@ -242,6 +242,13 @@ Training recipe highlights:
   - `OmniTrainer::with_aux_vision_dataset(ds, augment)` interleaves full YOLO-augmented static-image vision batches
     every `aux_vision_every` world optimizer steps (scaled by `aux_vision_weight`) in `Joint` or `WorldSelfSupervised`
     mode, strengthening shared `encoder + neck + detect_head` generalization on rare classes.
+  - `OmniTrainer::with_vision_teacher(teacher)` attaches a strictly frozen `FrozenVisionTeacher` (isolated copy of a
+    `FoloV2Model` with `VisionTeacherConfig`) during pixel-space `Joint` training to auto-label unlabeled or
+    partially-labeled `.fep` video on clean frames before Self-Forcing/Diffusion Forcing. Real human annotations are
+    preserved unless `override_ground_truth = true`, mixed batches apply `pseudo_label_weight` strictly per pseudo row
+    while keeping `adaptive_task_balance` on the raw unscaled loss, and checkpoints persist
+    `folo.omni.teacher_fingerprint` so resuming enforces reattaching the exact same teacher weights, head mode, class
+    order, and config.
   - `OmniTrainer::new_latent` / `new_latent_from_cache` / `resume_latent` / `into_best_latent_model` train
     `LatentOmniModel` (`latent_space = true` paired with a frozen `WorldVae`) in both `Joint` (with synchronized
     `WorldBoxSidecar` boxes and `flip_lr` mirroring) and `WorldSelfSupervised` modes over `folo_world::LatentEpisodeCache`.

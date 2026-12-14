@@ -293,7 +293,7 @@ impl OmniTrainer {
                 do_sf,
                 self.cfg.device,
             )?;
-            let (cur_det_scale, next_det_scale, pseudo_gen) = if let Some(vt) = vision_teacher
+            let (cur_is_pseudo, next_is_pseudo, pseudo_weight, pseudo_gen) = if let Some(vt) = vision_teacher
                 && vt.config().enabled
             {
                 let mcfg = self.model.config();
@@ -307,14 +307,14 @@ impl OmniTrainer {
                 )?;
                 unpacked.cur_boxes = resolved.cur_boxes;
                 unpacked.next_boxes = resolved.next_boxes;
-                let pw = vt.config().pseudo_label_weight;
                 (
-                    if resolved.cur_used_pseudo { det_loss_scale * pw } else { det_loss_scale },
-                    if resolved.next_used_pseudo { pw } else { 1.0 },
+                    resolved.cur_is_pseudo,
+                    resolved.next_is_pseudo,
+                    vt.config().pseudo_label_weight,
                     resolved.pseudo_boxes_generated,
                 )
             } else {
-                (det_loss_scale, 1.0, 0)
+                (None, None, 1.0, 0)
             };
             if let Some(ref chain) = sf_chain {
                 unpacked.ctx = apply_self_forcing(
@@ -351,8 +351,10 @@ impl OmniTrainer {
                     unpacked.next_boxes.as_deref(),
                     None,
                     o2m_w,
-                    cur_det_scale,
-                    next_det_scale,
+                    det_loss_scale,
+                    cur_is_pseudo.as_deref(),
+                    next_is_pseudo.as_deref(),
+                    pseudo_weight,
                     rng,
                 )?
             };

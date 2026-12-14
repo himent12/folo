@@ -161,31 +161,47 @@ pub(in crate::train) fn compute_omni_bptt_microbatch(
     let mut sum_done: Option<Tensor> = None;
     let mut sum_ap: Option<Tensor> = None;
     let mut pseudo_boxes_generated = 0u64;
+    // Reuse step `k`'s resolved `(next_boxes, next_is_pseudo)` as step `k + 1`'s `(cur_boxes, cur_is_pseudo)`
+    // because slot `l - 1` of step `k + 1`'s clean context is identical to step `k`'s clean `x1`.
+    type CarrySlotBoxes = (Option<Vec<Vec<folo_data::world::FrameBox>>>, Option<Vec<bool>>);
+    let mut prev_next_boxes: Option<CarrySlotBoxes> = None;
 
     for k in 0..bptt_steps {
         let mut step_data =
             unpack_bptt_step(batch, k, mcfg, opts.has_rewards, opts.has_dones, opts.use_boxes, device)?;
-        let (step_cur_det_scale, step_next_det_scale) = if let Some(vt) = vision_teacher
+        let (step_cur_is_pseudo, step_next_is_pseudo, step_pseudo_weight) = if let Some(vt) = vision_teacher
             && vt.config().enabled
         {
-            let c_last_clean = step_data.ctx.narrow(1, 3 * (mcfg.context_len - 1), 3)?;
-            let resolved = vt.resolve_step_boxes(
-                &c_last_clean,
-                &step_data.x1,
-                step_data.cur_boxes.take(),
-                step_data.next_boxes.take(),
-                mcfg.num_classes,
-            )?;
-            step_data.cur_boxes = resolved.cur_boxes;
-            step_data.next_boxes = resolved.next_boxes;
-            pseudo_boxes_generated = pseudo_boxes_generated.saturating_add(resolved.pseudo_boxes_generated);
-            let pw = vt.config().pseudo_label_weight;
-            (
-                if resolved.cur_used_pseudo { opts.det_loss_scale * pw } else { opts.det_loss_scale },
-                if resolved.next_used_pseudo { pw } else { 1.0 },
-            )
+            let (cur_pseudo, next_pseudo, gen_count) =
+                if let Some((cached_cur, cached_cur_pseudo)) = prev_next_boxes.take() {
+                    step_data.cur_boxes = cached_cur;
+                    let (next_boxes, next_pseudo, next_gen) = vt.resolve_single_slot_boxes(
+                        &step_data.x1,
+                        step_data.next_boxes.take(),
+                        mcfg.num_classes,
+                    )?;
+                    step_data.next_boxes = next_boxes;
+                    (cached_cur_pseudo, next_pseudo, next_gen)
+                } else {
+                    let c_last_clean = step_data.ctx.narrow(1, 3 * (mcfg.context_len - 1), 3)?;
+                    let resolved = vt.resolve_step_boxes(
+                        &c_last_clean,
+                        &step_data.x1,
+                        step_data.cur_boxes.take(),
+                        step_data.next_boxes.take(),
+                        mcfg.num_classes,
+                    )?;
+                    step_data.cur_boxes = resolved.cur_boxes;
+                    step_data.next_boxes = resolved.next_boxes;
+                    (resolved.cur_is_pseudo, resolved.next_is_pseudo, resolved.pseudo_boxes_generated)
+                };
+            pseudo_boxes_generated = pseudo_boxes_generated.saturating_add(gen_count);
+            if k + 1 < bptt_steps {
+                prev_next_boxes = Some((step_data.next_boxes.clone(), next_pseudo.clone()));
+            }
+            (cur_pseudo, next_pseudo, vt.config().pseudo_label_weight)
         } else {
-            (opts.det_loss_scale, 1.0)
+            (None, None, 1.0)
         };
 
         let mut step_prev_n3_holder: Option<(Tensor, Vec<bool>)> = None;
@@ -319,8 +335,10 @@ pub(in crate::train) fn compute_omni_bptt_microbatch(
             step_data.next_boxes.as_deref(),
             h.as_ref(),
             opts.o2m_w,
-            step_cur_det_scale,
-            step_next_det_scale,
+            opts.det_loss_scale,
+            step_cur_is_pseudo.as_deref(),
+            step_next_is_pseudo.as_deref(),
+            step_pseudo_weight,
             prev_n3_arg,
             want_reuse,
             span_override.as_ref(),
@@ -832,6 +850,8 @@ mod tests {
                 None,
                 0.5,
                 1.0,
+                None,
+                None,
                 1.0,
                 None,
                 true,

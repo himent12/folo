@@ -88,6 +88,15 @@ impl TrainDataSource {
             Self::Vision { .. } => None,
         }
     }
+
+    pub(super) fn world_val_box_classes(&self) -> Option<&[String]> {
+        match self {
+            Self::World { val_boxes, .. } | Self::LatentWorld { val_boxes, .. } => {
+                val_boxes.as_ref().map(|v| v.classes.as_slice())
+            }
+            Self::Vision { .. } => None,
+        }
+    }
 }
 
 fn check_pixel_rgb_model(mcfg: &OmniModelConfig, caller: &str) -> Result<()> {
@@ -118,6 +127,7 @@ pub struct OmniTrainer {
     pub(super) pending_aux_resume: Option<AuxVisionResumeState>,
     pub(super) vision_teacher: Option<FrozenVisionTeacher>,
     pub(super) pending_teacher_resume: bool,
+    pub(super) pending_teacher_fingerprint: Option<u64>,
     pub(super) teacher_pseudo_boxes_generated: u64,
     pub(super) task_balance: TaskBalanceState,
     pub(super) run_dir: Option<PathBuf>,
@@ -339,10 +349,14 @@ impl OmniTrainer {
     }
 
     /// Attach a strictly frozen [`FrozenVisionTeacher`] (`FoloV2Model`) for zero-manual-label
-    /// pseudo-labeling during pixel-space world training (`Joint` or `WorldSelfSupervised`).
+    /// pseudo-labeling during pixel-space `Joint` world training (supports both box-free and
+    /// partially-labeled `.fep` datasets).
     ///
-    /// Rejects latent pre-encoded training sources (where RGB frames are unavailable), `VisionOnly`
-    /// trainers, device mismatches, and incompatible class counts/names.
+    /// Rejects latent pre-encoded training sources (where RGB frames are unavailable),
+    /// `VisionOnly` / `WorldSelfSupervised` trainers when enabled, device mismatches, config
+    /// mismatches against an explicit enabled `OmniTrainConfig::vision_teacher`, incompatible
+    /// class orders (against both `model.class_names` and dataset box sidecars), and teacher
+    /// fingerprint mismatches on checkpoint resume.
     pub fn with_vision_teacher(mut self, teacher: FrozenVisionTeacher) -> Result<Self> {
         match &self.source {
             TrainDataSource::World { .. } => {}
@@ -354,12 +368,20 @@ impl OmniTrainer {
             }
             TrainDataSource::Vision { .. } => {
                 return Err(OmniError::Invalid(
-                    "OmniTrainer::with_vision_teacher is only supported for pixel-space world training (Joint / WorldSelfSupervised), not VisionOnly"
+                    "OmniTrainer::with_vision_teacher is only supported for pixel-space Joint world training, not VisionOnly"
                         .into(),
                 ));
             }
         }
-        teacher.validate_for_student(self.model.config())?;
+        if teacher.config().enabled {
+            ensure_omni!(
+                self.cfg.mode == OmniTrainMode::Joint,
+                "OmniTrainer::with_vision_teacher: enabled vision teacher requires OmniTrainMode::Joint (got {:?})",
+                self.cfg.mode
+            );
+        }
+        let ds_classes = self.source.world_box_classes().or_else(|| self.source.world_val_box_classes());
+        teacher.validate_for_student_classes(self.model.config(), ds_classes)?;
         ensure_omni!(
             teacher.device() == self.cfg.device,
             "OmniTrainer::with_vision_teacher: teacher device ({:?}) does not match trainer device ({:?})",
@@ -371,12 +393,24 @@ impl OmniTrainer {
                 self.cfg.vision_teacher.eq_exact(teacher.config()),
                 "OmniTrainer::with_vision_teacher: resumed teacher config does not match checkpoint vision_teacher config"
             );
+            let saved_fp = self.pending_teacher_fingerprint.ok_or_else(|| {
+                OmniError::Invalid(
+                    "OmniTrainer::with_vision_teacher: missing checkpoint folo.omni.teacher_fingerprint"
+                        .into(),
+                )
+            })?;
+            let got_fp = teacher.fingerprint()?;
+            ensure_omni!(
+                got_fp == saved_fp,
+                "OmniTrainer::with_vision_teacher: resumed teacher fingerprint ({got_fp:#018x}) does not match checkpoint teacher fingerprint ({saved_fp:#018x}); attach the exact same frozen detector weights, head mode, and class order"
+            );
             self.pending_teacher_resume = false;
+            self.pending_teacher_fingerprint = None;
         } else {
             if self.cfg.vision_teacher.enabled {
                 ensure_omni!(
-                    teacher.config().enabled,
-                    "OmniTrainer::with_vision_teacher: trainer config has vision_teacher.enabled = true, but attached teacher has enabled = false"
+                    self.cfg.vision_teacher.eq_exact(teacher.config()),
+                    "OmniTrainer::with_vision_teacher: attached teacher config does not match already-enabled OmniTrainConfig::vision_teacher"
                 );
             }
             if self.cfg.mode == OmniTrainMode::Joint && self.source.world_box_classes().is_none() {
@@ -450,6 +484,7 @@ impl OmniTrainer {
             pending_aux_resume: None,
             vision_teacher: None,
             pending_teacher_resume: false,
+            pending_teacher_fingerprint: None,
             teacher_pseudo_boxes_generated: 0,
             task_balance: TaskBalanceState::default(),
             run_dir,

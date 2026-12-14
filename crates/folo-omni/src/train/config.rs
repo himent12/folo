@@ -300,8 +300,9 @@ impl OmniTrainConfig {
         self.best_metric.validate()?;
         if self.vision_teacher.enabled {
             ensure_omni!(
-                self.mode != OmniTrainMode::VisionOnly,
-                "{C}: vision_teacher.enabled = true is only supported for pixel-space world training (Joint / WorldSelfSupervised), not VisionOnly"
+                self.mode == OmniTrainMode::Joint,
+                "{C}: vision_teacher.enabled = true requires OmniTrainMode::Joint (which supports box-free and partially-labeled datasets with full detection head LR, validation, and task balancing), got {:?}",
+                self.mode
             );
             ensure_omni!(
                 !model_cfg.latent_space && model_cfg.latent_channels == 3,

@@ -1,7 +1,10 @@
 //! Integration tests for frozen [`folo_vision::FoloV2Model`] vision-teacher pseudo-labeling and
 //! distillation into [`folo_omni::OmniTrainer`].
 
-mod common;
+#[path = "../common/mod.rs"]
+pub mod common;
+
+mod resume_and_mixed;
 
 use folo_api::OmniTrainMode;
 use folo_core::rng::Rng;
@@ -18,9 +21,9 @@ use folo_vision::model::v2::{FoloV2Config, FoloV2Model};
 use folo_vision::nms::NmsConfig;
 use folo_world::{WorldActionConfig, WorldVae, WorldVaeConfig};
 
-use common::{arena_classes, assert_bits_eq, make_arena_world_ds, tiny_arena_model_cfg, to_cpu_f32};
+use common::{arena_classes, make_arena_world_ds, tiny_arena_model_cfg, to_cpu_f32};
 
-fn snapshot_named_bits(m: &dyn Module) -> Vec<(String, Vec<u32>)> {
+pub(crate) fn snapshot_named_bits(m: &dyn Module) -> Vec<(String, Vec<u32>)> {
     let _ng = no_grad();
     m.named_tensors()
         .into_iter()
@@ -28,7 +31,7 @@ fn snapshot_named_bits(m: &dyn Module) -> Vec<(String, Vec<u32>)> {
         .collect()
 }
 
-fn assert_named_bits_eq(a: &[(String, Vec<u32>)], b: &[(String, Vec<u32>)], label: &str) {
+pub(crate) fn assert_named_bits_eq(a: &[(String, Vec<u32>)], b: &[(String, Vec<u32>)], label: &str) {
     assert_eq!(a.len(), b.len(), "{label}: tensor count mismatch");
     for ((na, va), (nb, vb)) in a.iter().zip(b) {
         assert_eq!(na, nb, "{label}: tensor name mismatch");
@@ -36,7 +39,11 @@ fn assert_named_bits_eq(a: &[(String, Vec<u32>)], b: &[(String, Vec<u32>)], labe
     }
 }
 
-fn max_param_diff_prefix(before: &[(String, Vec<u32>)], after: &[(String, Vec<u32>)], prefix: &str) -> f32 {
+pub(crate) fn max_param_diff_prefix(
+    before: &[(String, Vec<u32>)],
+    after: &[(String, Vec<u32>)],
+    prefix: &str,
+) -> f32 {
     let mut max_d = 0.0f32;
     let mut matched = 0usize;
     for ((na, va), (nb, vb)) in before.iter().zip(after) {
@@ -57,7 +64,7 @@ fn max_param_diff_prefix(before: &[(String, Vec<u32>)], after: &[(String, Vec<u3
 
 /// Build a compact deterministic `FoloV2Model` whose classification biases are explicitly configured
 /// so selected classes fire reliably above `conf_threshold` with localized boxes on 32×32 RGB inputs.
-fn make_biased_v2_teacher(num_classes: usize, cls_biases: &[f32], seed: u64) -> FoloV2Model {
+pub(crate) fn make_biased_v2_teacher(num_classes: usize, cls_biases: &[f32], seed: u64) -> FoloV2Model {
     assert_eq!(cls_biases.len(), num_classes);
     let cfg = FoloV2Config::new("n", num_classes).unwrap().with_iou_head(true);
     let reg_max = cfg.reg_max;
@@ -91,7 +98,12 @@ fn make_biased_v2_teacher(num_classes: usize, cls_biases: &[f32], seed: u64) -> 
     model
 }
 
-fn fast_joint_cfg(epochs: u32, batch_size: usize, seed: u64, vt: VisionTeacherConfig) -> OmniTrainConfig {
+pub(crate) fn fast_joint_cfg(
+    epochs: u32,
+    batch_size: usize,
+    seed: u64,
+    vt: VisionTeacherConfig,
+) -> OmniTrainConfig {
     OmniTrainConfig {
         mode: OmniTrainMode::Joint,
         epochs,
@@ -166,6 +178,7 @@ fn config_validation_serde_defaults_class_mismatch_and_remapping() {
         assert!(VisionTeacherConfig { pseudo_label_weight: bad, ..def.clone() }.validate().is_err());
     }
     assert!(VisionTeacherConfig { class_map: Some(Vec::new()), ..def.clone() }.validate().is_err());
+    assert!(VisionTeacherConfig { class_map: Some(vec![None, None]), ..def.clone() }.validate().is_err());
 
     // Boundary values that must pass validation.
     VisionTeacherConfig {
@@ -259,6 +272,60 @@ fn config_validation_serde_defaults_class_mismatch_and_remapping() {
         0,
         "teacher class 0 mapped to None must be dropped"
     );
+
+    // High-scoring ignored class 0 on P3 must NOT starve kept class 2 on P4/P5 when max_detections == 1.
+    let starve_model = make_biased_v2_teacher(3, &[-6.0, -6.0, 2.5], 14);
+    {
+        let _ng = no_grad();
+        let (_, p3_bias) =
+            starve_model.named_parameters().into_iter().find(|(n, _)| n == "head.cls.p3.out.bias").unwrap();
+        p3_bias.copy_from(&Tensor::from_slice(&[6.0f32, -6.0, -6.0], [3]).unwrap()).unwrap();
+    }
+    let teacher_starve = FrozenVisionTeacher::new(
+        starve_model,
+        vec!["ignore_me".into(), "target".into(), "actor".into()],
+        &student_classes,
+        VisionTeacherConfig {
+            enabled: true,
+            conf_threshold: 0.35,
+            max_detections: 1,
+            class_map: Some(vec![None, Some(1), Some(0)]),
+            ..VisionTeacherConfig::default()
+        },
+    )
+    .unwrap();
+    let kept_one = teacher_starve.pseudo_label_batch(&frames, 2).unwrap();
+    assert!(
+        kept_one.iter().all(|fb| fb.len() == 1 && fb[0].class_id == 0),
+        "ignored class must not consume max_detections=1 before remapping: got {kept_one:?}"
+    );
+
+    // Non-float (U8) frame tensor rejected; CPU F16 teacher weights rejected; stored detector classes honored.
+    let u8_frames = Tensor::from_vec(vec![128u8; 3 * 32 * 32], [1, 3, 32, 32]).unwrap();
+    assert!(teacher_keep.pseudo_label_batch(&u8_frames, 2).is_err());
+    let mut f16_cpu = make_biased_v2_teacher(2, &[2.0, -4.0], 19);
+    f16_cpu.to_dtype(DType::F16).unwrap();
+    assert!(
+        FrozenVisionTeacher::new(
+            f16_cpu,
+            student_classes.clone(),
+            &student_classes,
+            VisionTeacherConfig { enabled: true, ..VisionTeacherConfig::default() },
+        )
+        .is_err()
+    );
+    let mut stored_cls_v2 = make_biased_v2_teacher(2, &[2.0, -4.0], 20);
+    stored_cls_v2.set_classes(vec!["target".into(), "actor".into()]).unwrap();
+    assert!(
+        FrozenVisionTeacher::new(
+            stored_cls_v2,
+            Vec::new(),
+            &student_classes,
+            VisionTeacherConfig { enabled: true, ..VisionTeacherConfig::default() },
+        )
+        .is_err(),
+        "stored detector class order mismatch must be rejected even when teacher_classes arg is empty"
+    );
 }
 
 #[test]
@@ -277,10 +344,17 @@ fn pseudo_label_batch_determinism_normalization_filtering_and_frozen_weights() {
         min_box_side_norm: 0.01,
         ..VisionTeacherConfig::default()
     };
+    // Mutating a parameter handle retained before construction must NOT affect the isolated teacher.
+    let retained_w = raw_v2.backbone.stem.conv.conv.weight.clone();
     let teacher = FrozenVisionTeacher::new(raw_v2, classes.clone(), &classes, cfg.clone()).unwrap();
-    assert!(!teacher.model().is_training());
-    assert!(teacher.model().parameters().iter().all(|p| !p.requires_grad()));
-    let teacher_snap_before = snapshot_named_bits(teacher.model());
+    assert!(!teacher.is_training());
+    assert!(!teacher.any_requires_grad());
+    let teacher_fp_before = teacher.fingerprint().unwrap();
+    {
+        let _ng = no_grad();
+        retained_w.copy_from(&Tensor::zeros(retained_w.shape().clone())).unwrap();
+    }
+    assert_eq!(teacher.fingerprint().unwrap(), teacher_fp_before, "teacher must own isolated storage");
 
     // Build [-1, 1] frames (even with requires_grad=true to verify no_grad isolation).
     let mut rng = Rng::seed(22);
@@ -364,11 +438,10 @@ fn pseudo_label_batch_determinism_normalization_filtering_and_frozen_weights() {
     );
 
     // Teacher weights and BN buffers remain bit-identical after inference.
-    let teacher_snap_after = snapshot_named_bits(teacher.model());
-    assert_named_bits_eq(
-        &teacher_snap_before,
-        &teacher_snap_after,
-        "frozen teacher after pseudo_label_batch",
+    assert_eq!(
+        teacher_fp_before,
+        teacher.fingerprint().unwrap(),
+        "frozen teacher fingerprint must stay identical after pseudo_label_batch"
     );
 }
 
@@ -475,7 +548,7 @@ fn end_to_end_box_free_world_training_with_vision_teacher() {
             vt_cfg.clone(),
         )
         .unwrap();
-        let before_teacher = snapshot_named_bits(teacher.model());
+        let before_teacher = teacher.fingerprint().unwrap();
         let mut trainer = OmniTrainer::new_world(
             model,
             raw_ds.clone(),
@@ -488,8 +561,11 @@ fn end_to_end_box_free_world_training_with_vision_teacher() {
         .unwrap();
         let summary = trainer.run(None, None).unwrap();
         let after_student = snapshot_named_bits(trainer.model());
-        let after_teacher = snapshot_named_bits(trainer.vision_teacher().unwrap().model());
-        assert_named_bits_eq(&before_teacher, &after_teacher, "frozen teacher after optimizer steps");
+        assert_eq!(
+            before_teacher,
+            trainer.vision_teacher().unwrap().fingerprint().unwrap(),
+            "frozen teacher fingerprint must stay identical after optimizer steps"
+        );
         (before_student, after_student, summary, trainer.teacher_pseudo_boxes_generated())
     };
 
@@ -530,7 +606,7 @@ fn end_to_end_box_free_world_training_with_vision_teacher() {
         vt_cfg,
     )
     .unwrap();
-    let bptt_teacher_before = snapshot_named_bits(bptt_teacher.model());
+    let bptt_teacher_before = bptt_teacher.fingerprint().unwrap();
     let mut bptt_tr = OmniTrainer::new_world(
         FoloOmniModel::new(mcfg, &mut Rng::seed(315)).unwrap(),
         raw_ds,
@@ -543,10 +619,10 @@ fn end_to_end_box_free_world_training_with_vision_teacher() {
     .unwrap();
     let bptt_sum = bptt_tr.run(None, None).unwrap();
     assert!(bptt_sum.final_train_loss.is_finite() && bptt_sum.teacher_pseudo_boxes_generated > 0);
-    assert_named_bits_eq(
-        &bptt_teacher_before,
-        &snapshot_named_bits(bptt_tr.vision_teacher().unwrap().model()),
-        "frozen teacher after BPTT steps",
+    assert_eq!(
+        bptt_teacher_before,
+        bptt_tr.vision_teacher().unwrap().fingerprint().unwrap(),
+        "frozen teacher fingerprint must stay identical after BPTT steps"
     );
 }
 
@@ -705,8 +781,5 @@ fn override_ground_truth_false_preserves_gt_and_disabled_is_bit_identical() {
         sum_override.final_train_loss.total.to_bits(),
         "override_ground_truth = true should diverge from GT-only baseline"
     );
-    // Keep `assert_bits_eq` used/verified via direct tensor check on teacher weights dtype.
     assert_eq!(tr_override.vision_teacher().unwrap().dtype(), DType::F32);
-    let p0 = &tr_override.vision_teacher().unwrap().model().backbone.stem.conv.conv.weight;
-    assert_bits_eq(p0, p0, "self-check");
 }
