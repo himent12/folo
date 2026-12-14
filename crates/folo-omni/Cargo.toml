@@ -48,3 +48,7 @@ harness = false
 [[bench]]
 name = "sample_efficiency"
 harness = false
+
+[[bench]]
+name = "omni_res_scaling"
+harness = false

@@ -1,4 +1,18 @@
-//! Unified single-plan GPU execution path for [`TemporalDetectEngine::detect_next`].
+//! Split-stage GPU [`folo_gpu::ForwardPlans`] execution path for [`TemporalDetectEngine::detect_next`].
+//!
+//! Splits GPU plan recording into compact per-stage command lists so high-resolution streams
+//! (e.g. `512x288`, `640x384`) stay well under `MAX_PLAN_BYTES_EACH` (256 MiB) and reuse plans
+//! across cold starts, `prev_action = None / Some(...)`, and interleaved `anticipate()` calls:
+//! - Stage 1 (`dynamics_plans`, `STAGE_TRANSITION`): optional action/null dynamics transition
+//!   (`predict_future_and_memory_only` / `forward_memory_only`).
+//! - Stage 2 (`detect_plans`): current-frame perception encoder + neck + optional
+//!   `PredictiveFusionGate` + current-frame `OmniDetectHead` + GPU candidates + `ObjectPriorInjector`
+//!   + context roll.
+//! - Stage 3 (`dynamics_plans`, `STAGE_ANTICIPATE`): optional speculative next-frame dynamics prior
+//!   + anticipated `OmniDetectHead` + GPU candidates + packed reward/done.
+//!
+//! All host-needed outputs (`det_cands`, optional `ant_cands`, optional `reward_done`) are still
+//! transferred in ONE single `folo_gpu::download_many` submission.
 
 use std::cell::Cell;
 
@@ -77,19 +91,27 @@ pub(super) fn eval_prior_step<M: OmniModel>(
     }
 }
 
-pub(super) type TemporalPlanKey = [u64; 20];
+pub(super) type TransitionPlanKey = [u64; 7];
+pub(super) type DetectPlanKey = [u64; 11];
+pub(super) type AnticipatePlanKey = [u64; 18];
 
-const SLOT_NEXT_CTX: u16 = 1 << 1;
-const SLOT_NEXT_ACT_HIST: u16 = 1 << 2;
-const SLOT_NEXT_LIVE_MEM: u16 = 1 << 3;
-const SLOT_NEXT_PREV_N3: u16 = 1 << 4;
-const SLOT_NEXT_PRIOR_SPATIAL: u16 = 1 << 5;
-const SLOT_NEXT_PRIOR_COND: u16 = 1 << 6;
-const SLOT_NEXT_FUTURE: u16 = 1 << 7;
-const SLOT_NEXT_NULL_MEM: u16 = 1 << 8;
-const SLOT_ANT_CANDS: u16 = 1 << 9;
-const SLOT_REWARD_DONE: u16 = 1 << 11;
-const SLOT_TELEMETRY: u16 = 1 << 12;
+const STAGE_TRANSITION: u64 = 0;
+const STAGE_ANTICIPATE: u64 = 1;
+
+const SLOT_TRANS_FUTURE: u16 = 1 << 0;
+const SLOT_TRANS_LIVE_MEM: u16 = 1 << 1;
+
+const SLOT_DET_NEXT_CTX: u16 = 1 << 1;
+const SLOT_DET_NEXT_PREV_N3: u16 = 1 << 2;
+const SLOT_DET_PRIOR_SPATIAL: u16 = 1 << 3;
+const SLOT_DET_PRIOR_COND: u16 = 1 << 4;
+const SLOT_DET_PRIOR_GROUNDING: u16 = 1 << 5;
+const SLOT_DET_TELEMETRY: u16 = 1 << 6;
+
+const SLOT_ANT_FUTURE: u16 = 1 << 0;
+const SLOT_ANT_NULL_MEM: u16 = 1 << 1;
+const SLOT_ANT_CANDS: u16 = 1 << 2;
+const SLOT_ANT_REWARD_DONE: u16 = 1 << 3;
 
 impl<M: OmniModel> TemporalDetectEngine<M> {
     pub(super) fn detect_next_gpu_planned(
@@ -141,6 +163,7 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
             let head_mode = if eval_o2o { HeadMode::O2o } else { HeadMode::O2m };
             let use_iou = omni.detect_head.has_iou_head && self.iou_alpha > 0.0;
             let eff_iou_alpha = if use_iou { self.iou_alpha } else { 0.0 };
+            let floor = self.nms.candidate_conf_for(head_mode);
             let anchors_t = cached_omni_anchors_tensor(device, pixel_hw, strides)?;
 
             let prev_state = self.rollout.state();
@@ -200,112 +223,63 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
                 None
             };
 
-            let mut active_inputs: Vec<&Tensor> = Vec::with_capacity(15);
-            active_inputs.extend([&frame_input, &prev_state.context]);
-            let hist_idx =
-                push_opt_input(&mut active_inputs, use_history.then_some(&prev_state.action_history));
-            let prev_act_idx = push_opt_input(&mut active_inputs, prev_action_tensor);
-            let null_step_idx = push_opt_input(&mut active_inputs, null_step_tensor.as_ref());
-            let prev_mem_idx = push_opt_input(
-                &mut active_inputs,
-                run_transition.then_some(prev_state.memory.as_ref()).flatten(),
-            );
-            let prev_n3_idx = push_opt_input(&mut active_inputs, resolved_prev_n3.as_ref());
-            let prev_prior_idxs = resolved_prev_prior.as_ref().map(|pp| {
-                let si = push_opt_input(&mut active_inputs, need_prev_prior_spatial.then_some(&pp.spatial));
-                let ci = push_opt_input(&mut active_inputs, Some(&pp.cond)).expect("cond");
-                (si, ci)
-            });
-            let pending_prior_idxs = if use_pending_prior_in && let Some(ref pp) = self.pending_prior {
-                Some((
-                    push_opt_input(&mut active_inputs, Some(&pp.f3)).expect("f3"),
-                    push_opt_input(&mut active_inputs, Some(&pp.f4)).expect("f4"),
-                    push_opt_input(&mut active_inputs, Some(&pp.f5)).expect("f5"),
-                ))
+            let next_action_history = if use_history {
+                let step_tok = prev_action_tensor.or(null_step_tensor.as_ref()).expect("step_tok");
+                let tail = prev_state.action_history.narrow(1, 1, context_len - 1)?;
+                ensure_tight_dense(&Tensor::cat(&[tail, step_tok.clone()], 1)?)?
             } else {
-                None
+                prev_state.action_history.clone()
             };
-            let pending_null_mem_idx = push_opt_input(
-                &mut active_inputs,
-                (!run_transition && emit_anticipated).then_some(self.pending_null_memory.as_ref()).flatten(),
-            );
-            let stoch_z0_idx = push_opt_input(&mut active_inputs, stochastic_z0.as_ref());
-            let rel_params_idx = push_opt_input(&mut active_inputs, rel_params.as_ref());
-
             let emit_no_prior_obs = self.reliability_policy.enabled && !use_reliability_gate;
-            let (sched_tag, sched_param_bits) = sample_cfg.schedule.plan_key_parts();
-            let flags: u64 = (u64::from(is_pixel_identity))
-                | (u64::from(want_fusion) << 1)
-                | (u64::from(has_prev_action) << 2)
-                | (u64::from(run_action_transition) << 3)
-                | (u64::from(run_null_transition) << 4)
-                | (u64::from(use_pending_prior_in) << 5)
-                | (u64::from(has_memory) << 6)
-                | (u64::from(has_pending_null_mem) << 7)
-                | (u64::from(prev_n3_idx.is_some()) << 8)
-                | (u64::from(prev_prior_idxs.is_some()) << 9)
-                | (u64::from(emit_anticipated) << 10)
-                | (u64::from(eval_o2o) << 11)
-                | (u64::from(use_iou) << 12)
-                | (u64::from(has_rd) << 13)
-                | (u64::from(use_history) << 14)
-                | (u64::from(sample_cfg.deterministic_init) << 15)
-                | (u64::from(sample_cfg.clamp_output) << 16)
-                | (u64::from(transition_emit_future) << 17)
-                | (u64::from(feedback_fused_neck) << 18)
-                | (u64::from(need_prev_prior_spatial) << 19)
-                | (u64::from(mem_dt == DType::F32) << 20)
-                | (u64::from(use_reliability_gate) << 21)
-                | (u64::from(emit_no_prior_obs) << 22);
-            let floor = self.nms.candidate_conf_for(head_mode);
-            let plan_key: TemporalPlanKey = [
-                flags,
-                u64::from(dtype == DType::F16),
-                context_len as u64,
-                pixel_hw[0] as u64,
-                pixel_hw[1] as u64,
-                (floor.to_bits() as u64) | ((canonical_f32_bits(eff_iou_alpha) as u64) << 32),
-                sample_cfg.solver.plan_tag(),
-                sample_cfg.num_steps as u64,
-                canonical_f32_bits(sample_cfg.cfg_scale) as u64,
-                canonical_f32_bits(sample_cfg.context_noise_level) as u64,
-                canonical_f32_bits(sample_cfg.cfg_rescale) as u64,
-                sched_tag,
-                sched_param_bits,
-                u64::from(pending_null_mem_idx.is_some()),
-                u64::from(stoch_z0_idx.is_some()),
-                u64::from(omni.object_prior.is_some()),
-                u64::from(omni.predictive_gate.is_some()),
-                num_classes as u64,
-                (strides[0] as u64) | ((strides[1] as u64) << 32),
-                strides[2] as u64,
-            ];
-            let slot_key = (plan_key, h_op, w_op);
+
             let externals = self.rollout.externals();
-            let list_ext = |f: &mut dyn FnMut(&Tensor)| {
+            let list_model_ext = |f: &mut dyn FnMut(&Tensor)| {
+                externals.iter().for_each(&mut *f);
+            };
+            let list_det_ext = |f: &mut dyn FnMut(&Tensor)| {
                 externals.iter().for_each(&mut *f);
                 f(&anchors_t);
             };
 
-            let recorded_mask = Cell::new(None::<u16>);
-            let outs =
-                self.detect_plans.run_many::<OmniError>(&plan_key, &active_inputs, &list_ext, |ins| {
-                    let frame_latent = if is_pixel_identity {
-                        rgb8_u8_to_neg_one_gpu(ins[0], device, dtype)?
-                    } else {
-                        ins[0].clone()
-                    };
-                    let prev_ctx = ins[1];
-                    let (neck_raw, scene_vec) = encode_neck_and_scene(omni, &frame_latent)?;
-
-                    let step_tok =
-                        || ins[prev_act_idx.unwrap_or_else(|| null_step_idx.expect("null_step"))].clone();
-                    let next_act_hist = hist_idx
-                        .map(|hi| Tensor::cat(&[ins[hi].narrow(1, 1, context_len - 1)?, step_tok()], 1))
-                        .transpose()?;
-
-                    let (action_prior, computed_live_mem) = if run_transition {
-                        let full_act = next_act_hist.clone().unwrap_or_else(step_tok);
+            // Stage 1: Optional action/null dynamics transition in `self.dynamics_plans`.
+            let (action_prior, computed_live_mem) = if run_transition {
+                let full_prev_action = if use_history {
+                    &next_action_history
+                } else {
+                    prev_action_tensor.or(null_step_tensor.as_ref()).expect("step_tok")
+                };
+                let mut t_inputs: Vec<&Tensor> = Vec::with_capacity(5);
+                t_inputs.extend([&prev_state.context, full_prev_action]);
+                let prev_mem_idx = push_opt_input(&mut t_inputs, prev_state.memory.as_ref());
+                let prev_prior_idxs = resolved_prev_prior.as_ref().map(|pp| {
+                    let si = push_opt_input(&mut t_inputs, need_prev_prior_spatial.then_some(&pp.spatial));
+                    let ci = push_opt_input(&mut t_inputs, Some(&pp.cond)).expect("cond");
+                    (si, ci)
+                });
+                let trans_flags: u64 = (u64::from(transition_emit_future))
+                    | (u64::from(has_memory) << 1)
+                    | (u64::from(use_history) << 2)
+                    | (u64::from(prev_prior_idxs.is_some()) << 3)
+                    | (u64::from(dtype == DType::F16) << 4)
+                    | (u64::from(need_prev_prior_spatial) << 5)
+                    | (u64::from(mem_dt == DType::F32) << 6);
+                let trans_key: TransitionPlanKey = [
+                    STAGE_TRANSITION,
+                    trans_flags,
+                    context_len as u64,
+                    canonical_f32_bits(sample_cfg.context_noise_level) as u64,
+                    u64::from(omni.object_prior.is_some()),
+                    h_op as u64,
+                    w_op as u64,
+                ];
+                let recorded_mask = Cell::new(None::<u16>);
+                let t_outs = self.dynamics_plans.run_many::<OmniError>(
+                    &trans_key,
+                    &t_inputs,
+                    &list_model_ext,
+                    |ins| {
+                        let prev_ctx = ins[0];
+                        let full_act = ins[1];
                         let z0 = Tensor::zeros_with([1, c_z, h_op, w_op], dtype, device)?;
                         let t0 = Tensor::zeros_with([1], dtype, device)?;
                         let tau_v = if sample_cfg.context_noise_level == 0.0 {
@@ -326,7 +300,7 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
                                 prev_ctx,
                                 &t0,
                                 &tau,
-                                &full_act,
+                                full_act,
                                 prev_mem,
                                 prev_pp.as_ref(),
                                 true,
@@ -339,7 +313,7 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
                                 prev_ctx,
                                 &t0,
                                 &tau,
-                                &full_act,
+                                full_act,
                                 prev_mem,
                                 prev_spatial,
                                 prev_cond,
@@ -353,19 +327,92 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
                             false,
                             "TemporalDetectEngine::detect_next: stateful model omitted memory_out",
                         )?;
-                        (fp, mem_cast)
-                    } else {
-                        (None, None)
-                    };
+                        let mut mask = 0u16;
+                        let mut out = Vec::with_capacity(4);
+                        if let Some(fp) = fp {
+                            out.extend([fp.f3, fp.f4, fp.f5]);
+                            mask |= SLOT_TRANS_FUTURE;
+                        }
+                        if let Some(m) = mem_cast {
+                            out.push(m);
+                            mask |= SLOT_TRANS_LIVE_MEM;
+                        }
+                        recorded_mask.set(Some(mask));
+                        Ok(out)
+                    },
+                )?;
+                let t_mask = resolve_slot_mask(
+                    recorded_mask.get(),
+                    &mut self.transition_slot_masks,
+                    trans_key,
+                    "TemporalDetectEngine::transition",
+                )?;
+                let mut iter = t_outs.into_iter();
+                let fp = take_future_pyramid(t_mask, SLOT_TRANS_FUTURE, &mut iter);
+                let mem = take_slot(t_mask, SLOT_TRANS_LIVE_MEM, &mut iter);
+                (fp, mem)
+            } else {
+                (None, None)
+            };
 
-                    let pending_fp = pending_prior_idxs.map(|(i3, i4, i5)| FuturePyramid {
+            // Stage 2: Perception + PredictiveFusionGate + DetectHead + ObjectPrior + context roll
+            // in `self.detect_plans` (reused identically across `prev_action = None / Some(...)`).
+            let active_prior_ref = action_prior
+                .as_ref()
+                .or_else(|| use_pending_prior_in.then_some(self.pending_prior.as_ref()).flatten());
+            let mut d_inputs: Vec<&Tensor> = Vec::with_capacity(7);
+            d_inputs.extend([&frame_input, &prev_state.context]);
+            let active_prior_idxs = active_prior_ref.map(|pp| {
+                (
+                    push_opt_input(&mut d_inputs, Some(&pp.f3)).expect("f3"),
+                    push_opt_input(&mut d_inputs, Some(&pp.f4)).expect("f4"),
+                    push_opt_input(&mut d_inputs, Some(&pp.f5)).expect("f5"),
+                )
+            });
+            let prev_n3_idx = push_opt_input(&mut d_inputs, resolved_prev_n3.as_ref());
+            let rel_params_idx = push_opt_input(&mut d_inputs, rel_params.as_ref());
+
+            let detect_flags: u64 = (u64::from(is_pixel_identity))
+                | (u64::from(used_prior) << 1)
+                | (u64::from(prev_n3_idx.is_some()) << 2)
+                | (u64::from(eval_o2o) << 3)
+                | (u64::from(use_iou) << 4)
+                | (u64::from(has_rd) << 5)
+                | (u64::from(omni.object_prior.is_some()) << 6)
+                | (u64::from(omni.predictive_gate.is_some()) << 7)
+                | (u64::from(feedback_fused_neck) << 8)
+                | (u64::from(use_reliability_gate) << 9)
+                | (u64::from(emit_no_prior_obs) << 10);
+            let detect_key: DetectPlanKey = [
+                detect_flags,
+                u64::from(dtype == DType::F16),
+                context_len as u64,
+                pixel_hw[0] as u64,
+                pixel_hw[1] as u64,
+                (floor.to_bits() as u64) | ((canonical_f32_bits(eff_iou_alpha) as u64) << 32),
+                num_classes as u64,
+                (strides[0] as u64) | ((strides[1] as u64) << 32),
+                strides[2] as u64,
+                h_op as u64,
+                w_op as u64,
+            ];
+            let recorded_det_mask = Cell::new(None::<u16>);
+            let d_outs =
+                self.detect_plans.run_many::<OmniError>(&detect_key, &d_inputs, &list_det_ext, |ins| {
+                    let frame_latent = if is_pixel_identity {
+                        rgb8_u8_to_neg_one_gpu(ins[0], device, dtype)?
+                    } else {
+                        ins[0].clone()
+                    };
+                    let prev_ctx = ins[1];
+                    let (neck_raw, scene_vec) = encode_neck_and_scene(omni, &frame_latent)?;
+                    let prior_fp = active_prior_idxs.map(|(i3, i4, i5)| FuturePyramid {
                         f3: ins[i3].clone(),
                         f4: ins[i4].clone(),
                         f5: ins[i5].clone(),
                     });
-                    let active_prior = action_prior.as_ref().or(pending_fp.as_ref());
                     let (neck_for_det, telemetry_t) =
-                        match (want_fusion, &omni.predictive_gate, active_prior, rel_params_idx) {
+                        match (want_fusion, &omni.predictive_gate, prior_fp.as_ref(), rel_params_idx) {
                             (true, Some(gate), Some(prior), Some(rpi)) => {
                                 let (fused, tele) =
                                     gate.forward_gated_with_telemetry(&neck_raw, prior, ins[rpi])?;
@@ -410,7 +457,6 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
                     )?;
                     let next_prev_n3_t = (omni.object_prior.is_some() && context_len >= 2)
                         .then_some(if feedback_fused { neck_for_det.n3 } else { neck_raw.n3 });
-
                     let next_ctx_emitted = context_len > 1 || is_pixel_identity;
                     let next_context = if context_len > 1 {
                         Tensor::cat(&[prev_ctx.narrow(1, c_z, c_z * (context_len - 1))?, frame_latent], 1)?
@@ -419,54 +465,143 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
                     };
 
                     let mut mask = 0u16;
-                    let mut out = Vec::with_capacity(12);
+                    let mut out = Vec::with_capacity(7);
                     out.push(det_cands);
                     if next_ctx_emitted {
-                        out.push(next_context.clone());
-                        mask |= SLOT_NEXT_CTX;
-                    }
-                    if let Some(ref ah) = next_act_hist {
-                        out.push(ah.clone());
-                        mask |= SLOT_NEXT_ACT_HIST;
-                    }
-                    if let Some(ref lm) = computed_live_mem {
-                        out.push(lm.clone());
-                        mask |= SLOT_NEXT_LIVE_MEM;
+                        out.push(next_context);
+                        mask |= SLOT_DET_NEXT_CTX;
                     }
                     if let Some(pn3) = next_prev_n3_t {
                         out.push(pn3);
-                        mask |= SLOT_NEXT_PREV_N3;
+                        mask |= SLOT_DET_NEXT_PREV_N3;
                     }
-                    if let Some(ref pp) = prepared_prior {
-                        out.extend([pp.spatial.clone(), pp.cond.clone()]);
-                        mask |= SLOT_NEXT_PRIOR_SPATIAL | SLOT_NEXT_PRIOR_COND;
+                    if let Some(pp) = prepared_prior {
+                        out.extend([pp.spatial, pp.cond]);
+                        mask |= SLOT_DET_PRIOR_SPATIAL | SLOT_DET_PRIOR_COND;
+                        if let Some(g) = pp.grounding {
+                            out.push(g);
+                            mask |= SLOT_DET_PRIOR_GROUNDING;
+                        }
                     }
+                    if let Some(tele) = telemetry_t {
+                        out.push(tele);
+                        mask |= SLOT_DET_TELEMETRY;
+                    }
+                    recorded_det_mask.set(Some(mask));
+                    Ok(out)
+                })?;
 
-                    if emit_anticipated {
-                        let null_step = ins[null_step_idx.expect("null_step")].clone();
-                        let full_null_act = if let Some(ref ah) = next_act_hist {
-                            Tensor::cat(&[ah.narrow(1, 1, context_len - 1)?, null_step], 1)?
+            if d_outs.is_empty() {
+                return Ok(None);
+            }
+
+            let d_mask = resolve_slot_mask(
+                recorded_det_mask.get(),
+                &mut self.detect_slot_masks,
+                detect_key,
+                "TemporalDetectEngine::detect",
+            )?;
+            let mut d_iter = d_outs.into_iter();
+            let det_cands = d_iter.next().expect("det_cands");
+            let next_context = match take_slot(d_mask, SLOT_DET_NEXT_CTX, &mut d_iter) {
+                Some(c) => c,
+                None => ensure_tight_dense(&frame_input)?,
+            };
+            let next_prev_n3 = take_slot(d_mask, SLOT_DET_NEXT_PREV_N3, &mut d_iter);
+            let next_prepared_prior_full = ((d_mask & SLOT_DET_PRIOR_SPATIAL) != 0
+                && (d_mask & SLOT_DET_PRIOR_COND) != 0)
+                .then(|| PreparedObjectPrior {
+                    spatial: d_iter.next().expect("next_prior_spatial"),
+                    cond: d_iter.next().expect("next_prior_cond"),
+                    grounding: take_slot(d_mask, SLOT_DET_PRIOR_GROUNDING, &mut d_iter),
+                });
+            let telemetry_t = take_slot(d_mask, SLOT_DET_TELEMETRY, &mut d_iter);
+            let next_live_memory = computed_live_mem
+                .or_else(|| if has_memory { self.pending_null_memory.clone() } else { None });
+
+            // Stage 3: Optional speculative next-frame dynamics + anticipated DetectHead in
+            // `self.dynamics_plans`.
+            let (next_future, next_null_memory, ant_cands, reward_done_f32) = if emit_anticipated {
+                let null_step = null_step_tensor.as_ref().expect("null_step");
+                let mut a_inputs: Vec<&Tensor> = Vec::with_capacity(8);
+                a_inputs.extend([&next_context, null_step]);
+                let hist_idx = push_opt_input(&mut a_inputs, use_history.then_some(&next_action_history));
+                let mem_idx = push_opt_input(&mut a_inputs, next_live_memory.as_ref());
+                let pp_idxs = next_prepared_prior_full.as_ref().map(|pp| {
+                    (
+                        push_opt_input(&mut a_inputs, Some(&pp.spatial)).expect("spatial"),
+                        push_opt_input(&mut a_inputs, Some(&pp.cond)).expect("cond"),
+                        push_opt_input(&mut a_inputs, pp.grounding.as_ref()),
+                    )
+                });
+                let stoch_z0_idx = push_opt_input(&mut a_inputs, stochastic_z0.as_ref());
+                let (sched_tag, sched_param_bits) = sample_cfg.schedule.plan_key_parts();
+                let ant_flags: u64 = (u64::from(has_memory))
+                    | (u64::from(use_history) << 1)
+                    | (u64::from(pp_idxs.is_some()) << 2)
+                    | (u64::from(pp_idxs.is_some_and(|(_, _, gi)| gi.is_some())) << 3)
+                    | (u64::from(stoch_z0_idx.is_some()) << 4)
+                    | (u64::from(eval_o2o) << 5)
+                    | (u64::from(use_iou) << 6)
+                    | (u64::from(has_rd) << 7)
+                    | (u64::from(sample_cfg.deterministic_init) << 8)
+                    | (u64::from(sample_cfg.clamp_output) << 9)
+                    | (u64::from(dtype == DType::F16) << 10)
+                    | (u64::from(mem_dt == DType::F32) << 11);
+                let ant_key: AnticipatePlanKey = [
+                    STAGE_ANTICIPATE,
+                    ant_flags,
+                    context_len as u64,
+                    pixel_hw[0] as u64,
+                    pixel_hw[1] as u64,
+                    (floor.to_bits() as u64) | ((canonical_f32_bits(eff_iou_alpha) as u64) << 32),
+                    sample_cfg.solver.plan_tag(),
+                    sample_cfg.num_steps as u64,
+                    canonical_f32_bits(sample_cfg.cfg_scale) as u64,
+                    canonical_f32_bits(sample_cfg.context_noise_level) as u64,
+                    canonical_f32_bits(sample_cfg.cfg_rescale) as u64,
+                    sched_tag,
+                    sched_param_bits,
+                    num_classes as u64,
+                    (strides[0] as u64) | ((strides[1] as u64) << 32),
+                    strides[2] as u64,
+                    h_op as u64,
+                    w_op as u64,
+                ];
+                let recorded_ant_mask = Cell::new(None::<u16>);
+                let a_outs =
+                    self.dynamics_plans.run_many::<OmniError>(&ant_key, &a_inputs, &list_det_ext, |ins| {
+                        let ctx_in = ins[0];
+                        let null_tok = ins[1].clone();
+                        let full_null_act = if let Some(hi) = hist_idx {
+                            Tensor::cat(&[ins[hi].narrow(1, 1, context_len - 1)?, null_tok], 1)?
                         } else {
-                            null_step
+                            null_tok
                         };
                         let z0_prior = match stoch_z0_idx {
                             Some(zi) => ins[zi].clone(),
                             None => Tensor::zeros_with([1, c_z, h_op, w_op], dtype, device)?,
                         };
-                        let mem_for_prior =
-                            computed_live_mem.as_ref().or_else(|| pending_null_mem_idx.map(|mi| ins[mi]));
+                        let mem_in = mem_idx.map(|mi| ins[mi]);
+                        let pp_in = pp_idxs.map(|(si, ci, gi)| PreparedObjectPrior {
+                            spatial: ins[si].clone(),
+                            cond: ins[ci].clone(),
+                            grounding: gi.map(|i| ins[i].clone()),
+                        });
                         let (fp_opt, null_mem_out, rew_t, done_t) = eval_prior_step(
                             model,
-                            &next_context,
+                            ctx_in,
                             &full_null_act,
                             &z0_prior,
-                            mem_for_prior,
-                            prepared_prior.as_ref(),
+                            mem_in,
+                            pp_in.as_ref(),
                             &sample_cfg,
                             has_rd,
                             dtype,
                             device,
                         )?;
+                        let mut mask = 0u16;
+                        let mut out = Vec::with_capacity(6);
                         if let Some(fp) = fp_opt {
                             let (ant_head, _) = omni.detect_head.forward_with_cls_maps_mode(
                                 &fp.as_neck_features(),
@@ -488,7 +623,7 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
                             };
                             drop(ant_head);
                             out.extend([fp.f3, fp.f4, fp.f5]);
-                            mask |= SLOT_NEXT_FUTURE;
+                            mask |= SLOT_ANT_FUTURE;
                             if let Some(nm) = validate_memory_out(
                                 has_memory,
                                 null_mem_out,
@@ -497,7 +632,7 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
                                 "TemporalDetectEngine: stateful model omitted memory_out during prior step",
                             )? {
                                 out.push(nm);
-                                mask |= SLOT_NEXT_NULL_MEM;
+                                mask |= SLOT_ANT_NULL_MEM;
                             }
                             out.push(ant_cands);
                             mask |= SLOT_ANT_CANDS;
@@ -511,50 +646,30 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
                                 Tensor::cat(&[rf.reshape([1])?, df.reshape([2])?], 0)?
                             };
                             out.push(packed);
-                            mask |= SLOT_REWARD_DONE;
+                            mask |= SLOT_ANT_REWARD_DONE;
                         }
-                    }
-                    if let Some(tele) = telemetry_t {
-                        out.push(tele);
-                        mask |= SLOT_TELEMETRY;
-                    }
-                    recorded_mask.set(Some(mask));
-                    Ok(out)
-                })?;
-
-            if outs.is_empty() {
-                return Ok(None);
-            }
-
-            let slot_mask = resolve_slot_mask(
-                recorded_mask.get(),
-                &mut self.slot_masks,
-                slot_key,
-                "TemporalDetectEngine",
-            )?;
-            let mut iter = outs.into_iter();
-            let det_cands = iter.next().expect("det_cands");
-            let next_context = match take_slot(slot_mask, SLOT_NEXT_CTX, &mut iter) {
-                Some(c) => c,
-                None => ensure_tight_dense(&frame_input)?,
+                        recorded_ant_mask.set(Some(mask));
+                        Ok(out)
+                    })?;
+                if a_outs.is_empty() {
+                    return Ok(None);
+                }
+                let a_mask = resolve_slot_mask(
+                    recorded_ant_mask.get(),
+                    &mut self.anticipate_slot_masks,
+                    ant_key,
+                    "TemporalDetectEngine::anticipate",
+                )?;
+                let mut a_iter = a_outs.into_iter();
+                (
+                    take_future_pyramid(a_mask, SLOT_ANT_FUTURE, &mut a_iter),
+                    take_slot(a_mask, SLOT_ANT_NULL_MEM, &mut a_iter),
+                    take_slot(a_mask, SLOT_ANT_CANDS, &mut a_iter),
+                    take_slot(a_mask, SLOT_ANT_REWARD_DONE, &mut a_iter),
+                )
+            } else {
+                (None, None, None, None)
             };
-            let next_action_history = take_slot(slot_mask, SLOT_NEXT_ACT_HIST, &mut iter)
-                .unwrap_or_else(|| prev_state.action_history.clone());
-            let next_live_memory = take_slot(slot_mask, SLOT_NEXT_LIVE_MEM, &mut iter)
-                .or_else(|| if has_memory { self.pending_null_memory.clone() } else { None });
-            let next_prev_n3 = take_slot(slot_mask, SLOT_NEXT_PREV_N3, &mut iter);
-            let next_prepared_prior = ((slot_mask & SLOT_NEXT_PRIOR_SPATIAL) != 0
-                && (slot_mask & SLOT_NEXT_PRIOR_COND) != 0)
-                .then(|| PreparedObjectPrior {
-                    spatial: iter.next().expect("next_prior_spatial"),
-                    cond: iter.next().expect("next_prior_cond"),
-                    grounding: None,
-                });
-            let next_future = take_future_pyramid(slot_mask, SLOT_NEXT_FUTURE, &mut iter);
-            let next_null_memory = take_slot(slot_mask, SLOT_NEXT_NULL_MEM, &mut iter);
-            let ant_cands = take_slot(slot_mask, SLOT_ANT_CANDS, &mut iter);
-            let reward_done_f32 = take_slot(slot_mask, SLOT_REWARD_DONE, &mut iter);
-            let telemetry_t = take_slot(slot_mask, SLOT_TELEMETRY, &mut iter);
 
             // ONE single GPU->CPU submission downloading ALL host-needed tensors together.
             const W: usize = DETECT_RECORD_WORDS;
@@ -650,6 +765,11 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
                 None => (None, None),
             };
 
+            let next_prepared_prior = next_prepared_prior_full.map(|pp| PreparedObjectPrior {
+                spatial: pp.spatial,
+                cond: pp.cond,
+                grounding: None,
+            });
             let state_prev_n3 =
                 if omni.object_prior.is_some() && context_len >= 2 { resolved_prev_n3 } else { None };
             let state_prev_n3_tag =

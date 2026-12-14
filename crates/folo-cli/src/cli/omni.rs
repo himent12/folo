@@ -489,6 +489,7 @@ define_args! {
     #[command(group(clap::ArgGroup::new("input").required(true).args(["image", "frames", "stdin_rgb24", "dataset"])))]
     pub struct OmniDetectArgs {
         @omni_model,
+        @omni_vae,
         /// Single RGB image file (`.png`, `.jpg`, `.jpeg`, `.bmp`, `.webp`) for single-image detection.
         #[arg(long, value_name = "PATH")]
         pub image: Option<PathBuf>,
@@ -560,6 +561,7 @@ define_args! {
     #[command(group(clap::ArgGroup::new("source").required(true).args(["env", "image", "dataset"])))]
     pub struct OmniRolloutArgs {
         @omni_model,
+        @omni_vae,
         /// Built-in environment name to reset and warm up the context window.
         #[arg(long, value_name = "ENV")]
         pub env: Option<String>,
@@ -612,6 +614,7 @@ define_args! {
     #[command(group(clap::ArgGroup::new("source").required(true).args(["env", "image"])))]
     pub struct OmniPlanArgs {
         @omni_model,
+        @omni_vae,
         /// Built-in environment name for closed-loop object-aware MPC.
         #[arg(long, value_name = "ENV")]
         pub env: Option<String>,
@@ -683,6 +686,7 @@ define_args! {
     /// `folo omni bench`.
     pub struct OmniBenchArgs {
         @omni_model,
+        @omni_vae,
         /// Built-in environment name to benchmark on [default: inferred from the model's classes and action space].
         #[arg(long, value_name = "ENV")]
         pub env: Option<String>,

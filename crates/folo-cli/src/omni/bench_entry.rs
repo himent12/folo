@@ -1,5 +1,6 @@
 //! `FoloOmniBenchEntry`: clean adapter implementing [`folo_bench::omni::OmniEntry`] for any loaded
-//! [`folo_omni::FoloOmniModel`] across all 6 evaluation axes (clean detection, temporal stress
+//! [`folo_omni::OmniModel`] (pixel-space [`folo_omni::FoloOmniModel`] or VAE latent-space
+//! [`folo_omni::LatentOmniModel`]) across all 6 evaluation axes (clean detection, temporal stress
 //! recovery, anticipatory forecast, world fidelity + pixel/object ACS + reward/done, speed, and
 //! optional closed-loop MPC planning).
 
@@ -11,28 +12,27 @@ use folo_bench::world::WorldRolloutContext;
 use folo_data::Image;
 use folo_data::world::{Action, ActionSpace};
 use folo_omni::{
-    FoloOmniModel, OmniModel, OmniPlanner, OmniPlannerConfig, OmniRolloutEngine, OmniRolloutStep,
-    OmniTrackConfig, TemporalDetectEngine,
+    OmniModel, OmniPlanner, OmniPlannerConfig, OmniRolloutEngine, OmniRolloutStep, OmniTrackConfig,
+    TemporalDetectEngine,
 };
 use folo_vision::model::v2::DEFAULT_IOU_FUSION_ALPHA;
 use folo_vision::nms::{Detection, NmsConfig};
 use folo_vision::track::TrackedDetection;
 use folo_world::{PlannerConfig, PlannerKind, SampleConfig};
 
+use crate::world::plan::SharedWorldModel;
 use crate::world::rollout::fit_frame;
 
-use super::SharedOmniModel;
-
-/// Adapter bridging a loaded [`FoloOmniModel`] (shared via [`SharedOmniModel`]) to
+/// Adapter bridging any loaded [`OmniModel`] (shared via [`SharedWorldModel`]) to
 /// [`folo_bench::omni::OmniEntry`].
-pub(super) struct FoloOmniBenchEntry {
+pub(super) struct FoloOmniBenchEntry<M: OmniModel + 'static> {
     name: String,
-    model: SharedOmniModel,
-    rollout: OmniRolloutEngine<SharedOmniModel>,
-    temporal: TemporalDetectEngine<SharedOmniModel>,
+    model: SharedWorldModel<M>,
+    rollout: OmniRolloutEngine<SharedWorldModel<M>>,
+    temporal: TemporalDetectEngine<SharedWorldModel<M>>,
     temporal_primed: bool,
     last_ctx: Option<WorldRolloutContext>,
-    planner: Option<OmniPlanner<SharedOmniModel>>,
+    planner: Option<OmniPlanner<SharedWorldModel<M>>>,
     last_mpc_ep: Option<(u64, usize)>,
     class_remap: Option<Vec<u32>>,
     track_cfg: Option<OmniTrackConfig>,
@@ -47,13 +47,13 @@ fn entry_err(e: impl std::fmt::Display) -> OmniBenchError {
     OmniBenchError::Entry(e.to_string())
 }
 
-impl FoloOmniBenchEntry {
+impl<M: OmniModel + 'static> FoloOmniBenchEntry<M> {
     /// Construct a benchmark entry sharing `model` across stateless detection, autoregressive
     /// rollouts, streaming temporal detection, and optional closed-loop MPC planning.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn new(
         name: String,
-        model: FoloOmniModel,
+        model: M,
         sample_cfg: SampleConfig,
         nms: NmsConfig,
         action_space: &ActionSpace,
@@ -61,9 +61,9 @@ impl FoloOmniBenchEntry {
         enable_mpc: bool,
         seed: u64,
     ) -> folo_omni::Result<Self> {
-        let [w, h] = model.config().image_size;
+        let [w, h] = model.omni_model().config().image_size;
         let target_size = [w as u32, h as u32];
-        let shared = SharedOmniModel::new(model);
+        let shared = SharedWorldModel::new(model);
         let rollout = OmniRolloutEngine::new(shared.clone(), sample_cfg, seed)?;
         let temporal = TemporalDetectEngine::new(shared.clone(), nms.clone(), DEFAULT_IOU_FUSION_ALPHA)?;
         let planner = enable_mpc
@@ -225,7 +225,7 @@ impl FoloOmniBenchEntry {
     }
 }
 
-impl OmniEntry for FoloOmniBenchEntry {
+impl<M: OmniModel + 'static> OmniEntry for FoloOmniBenchEntry<M> {
     fn name(&self) -> &str {
         &self.name
     }
@@ -233,8 +233,7 @@ impl OmniEntry for FoloOmniBenchEntry {
     fn detect_static(&mut self, frame: &Image) -> BenchResult<(Vec<Detection>, f64)> {
         let fitted = self.fit(frame);
         let t0 = Instant::now();
-        let mut dets =
-            self.model.omni_model().detect_image(&fitted, &self.nms, self.iou_alpha).map_err(entry_err)?;
+        let mut dets = self.model.detect_image(&fitted, &self.nms, self.iou_alpha).map_err(entry_err)?;
         let ms = t0.elapsed().as_secs_f64() * 1000.0;
         self.remap_detections(&mut dets);
         self.scale_detections_to(&mut dets, [frame.width, frame.height]);
@@ -345,7 +344,7 @@ impl OmniEntry for FoloOmniBenchEntry {
 mod tests {
     use folo_core::rng::Rng;
     use folo_data::world::{EnvConfig, create_env, env_entity_classes};
-    use folo_omni::{OmniModelConfig, OmniScale};
+    use folo_omni::{FoloOmniModel, OmniModelConfig, OmniScale};
     use folo_world::{OdeSolver, WorldActionConfig};
 
     use super::*;
@@ -363,7 +362,7 @@ mod tests {
         continuous: bool,
         class_remap: Option<Vec<u32>>,
         enable_mpc: bool,
-    ) -> (FoloOmniBenchEntry, ActionSpace) {
+    ) -> (FoloOmniBenchEntry<FoloOmniModel>, ActionSpace) {
         let space = create_env("arena", arena_cfg(continuous)).unwrap().action_space();
         let act_cfg = WorldActionConfig::from_action_space(&space).unwrap();
         let classes: Vec<String> =

@@ -324,10 +324,14 @@ Run `cargo bench -p folo-omni --bench omni_speed -- --reflex-thresholds`
 to compare planned and eager execution.
 
 ### `TemporalDetectEngine` (streaming predictive detection & anticipation)
-Streams live frames through `FoloOmniModel` or `LatentOmniModel`, compiling hot streaming steps into a single cached
-`folo_gpu::ForwardPlans::run_many` command list (with in-plan `Tensor::detect_candidates`, decoder-skipping action
-transitions, velocity-skipping 1-step prior evaluation, and one batched `folo_gpu::download_many` readback). Maintains a
-fast 1-step deterministic (`t = 0, z0 = 0`) action-conditioned world prior fused via `PredictiveFusionGate`. Exposes
+Streams live frames through `FoloOmniModel` or `LatentOmniModel`, compiling hot streaming steps into split-stage
+cached `folo_gpu::ForwardPlans::run_many` command lists (`detect_plans` for Stage 2 perception + predictive fusion +
+in-plan `Tensor::detect_candidates`, plus `dynamics_plans` for Stage 1 action-transition prior and Stage 3 speculative
+null-action anticipation, with decoder-skipping action transitions, velocity-skipping 1-step prior evaluation, and
+batched `folo_gpu::download_many` readbacks). Splitting detection and dynamics plans eliminates plan-cache eviction when
+interleaving `detect_next(Some)`, `detect_next(None)`, and `anticipate(&actions)` (monitored via `plan_replays()` /
+`plan_refusal()` and `dynamics_plan_replays()` / `dynamics_plan_refusal()`). Maintains a fast 1-step deterministic
+(`t = 0, z0 = 0`) action-conditioned world prior fused via `PredictiveFusionGate`. Exposes
 `set_use_predictive_fusion(bool)` (and builder `with_predictive_fusion(bool)`) for clean A/B benchmarking,
 `set_emit_reward_done(bool)` / `with_emit_reward_done(false)` (CLI `--no-reward-done`) to skip unused reward/done head
 projection (**319.3 FPS** F16 with `fusion=ON, ant=ON`), `set_emit_anticipated(bool)` (CLI `--no-anticipate`) to skip
@@ -1173,20 +1177,22 @@ folo omni rl-train --weights ./runs/arena-omni/weights/best.folo --dataset ./are
   --output ./runs/arena-omni/policy.folo --sota --objective neural-reward:1.0 --objective approach:player:star:0.5 \
   --iterations 200 --tensor-cores
 
-# 4. Run streaming temporal predictive detection + 4-step anticipation (add --no-reward-done / --no-anticipate for max FPS)
+# 4. Run streaming temporal predictive detection + 4-step anticipation (add --vae <WorldVae> for latent checkpoints;
+#    add --no-reward-done / --no-anticipate for max FPS)
 folo omni detect --model ./runs/arena-omni/weights/best.folo --dataset ./arena-omni \
   --predictive-fusion on --anticipate 4 --no-reward-done --tensor-cores
 
-# 5. Roll out action-conditioned futures with anticipated boxes and PNG frames
+# 5. Roll out action-conditioned futures with anticipated boxes and PNG frames (add --vae <WorldVae> for latent checkpoints)
 folo omni rollout --model ./runs/arena-omni/weights/best.folo --env arena --actions up,right,down \
   --horizon 8 --out-dir ./rollout-frames --tensor-cores
 
-# 6. Run Fast Object-Aware + Policy-Guided MPC planning over zero-shot object objectives
+# 6. Run Fast Object-Aware + Policy-Guided MPC planning over zero-shot object objectives (add --vae <WorldVae> for latent checkpoints)
 folo omni plan --model ./runs/arena-omni/weights/best.folo --policy ./runs/arena-omni/policy.folo \
   --env arena --strategy beam --horizon 4 --fast-future-prior --fast-future-rl --tensor-cores \
   --objective approach:player:star:2.0 --objective avoid:player:obstacle:1.5
 
-# 7. Grade on the deterministic 6-axis folo-bench::omni suite (pass --mpc-episodes > 0 for Axis 6 closed-loop MPC)
+# 7. Grade on the deterministic 6-axis folo-bench::omni suite (add --vae <WorldVae> for latent checkpoints;
+#    pass --mpc-episodes > 0 for Axis 6 closed-loop MPC)
 folo omni bench --model ./runs/arena-omni/weights/best.folo --env arena --episodes 4 --horizon 8 --mpc-episodes 4 --out ./omni-report.json
 
 # 8. Export unfused F16 inference weights (or pass --info to inspect metadata)
@@ -1222,6 +1228,9 @@ Reproducible commands:
 # GPU inference & MPC speed microbenchmarks (detect_image, OmniRolloutEngine, TemporalDetectEngine,
 # BatchedOmniRolloutEngine, OmniPlanner vs standalone folo2-n and folo-world-n)
 cargo bench -p folo-omni --bench omni_speed -- --tensor-cores
+
+# GPU resolution-scaling latency & isolated VRAM microbenchmark (pixel vs latent-d4 vs latent-d8 across 256×256..640×384)
+cargo bench -p folo-omni --bench omni_res_scaling -- --tensor-cores
 
 # GPU training & in-loop validation throughput microbenchmarks (Joint F32/AMP, sota(), sota_v2(), BPTT, Self-Forcing)
 cargo bench -p folo-omni --bench omni_train_speed -- --tensor-cores

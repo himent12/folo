@@ -9,20 +9,17 @@ use std::time::Instant;
 use folo_api::json;
 use folo_data::world::{LoadedWorldDataset, WorldDataset};
 use folo_nn::Module;
-use folo_nn::io::FoloFile;
 use folo_omni::{
-    FoloOmniModel, LatentOmniModel, OmniActorCritic, OmniActorCriticConfig, OmniModel, OmniRlFeatureMode,
-    OmniRlTrainConfig, OmniRlTrainReport, OmniRlTrainer, OmniWeightsMeta, save_omni_actor_critic,
-    vae_fingerprint,
+    FoloOmniModel, OmniActorCritic, OmniActorCriticConfig, OmniModel, OmniRlFeatureMode, OmniRlTrainConfig,
+    OmniRlTrainReport, OmniRlTrainer, OmniWeightsMeta, save_omni_actor_critic,
 };
-use folo_world::{SampleConfig, WorldVae};
+use folo_world::SampleConfig;
 use serde_json::json;
 
 use crate::bench::usage_err;
 use crate::cli::{OmniRlFitArgs, OmniRlTrainArgs, bounds};
 use crate::dataset::canonical_target;
 use crate::output::{CliError, Out};
-use crate::world::vae::load_world_vae_model;
 use crate::world::{
     check_bound_f64, check_bound_u64, check_non_empty_path, check_non_neg_f32, check_pos, check_unit_f32,
     describe_action_space, device_label, ensure_parent_dir, invalid_config, open_world_dataset,
@@ -30,7 +27,10 @@ use crate::world::{
 };
 
 use super::plan::parse_objectives;
-use super::{check_omni_action_space_compat, load_omni_model_any, load_omni_policy, omni_error};
+use super::{
+    attach_omni_vae, check_omni_action_space_compat, check_omni_vae_presence, load_omni_model_any_with_extra,
+    load_omni_policy, omni_error,
+};
 
 pub(super) fn rl_fit(args: OmniRlFitArgs, out: Out) -> Result<(), CliError> {
     const CMD: &str = "omni rl-fit";
@@ -40,7 +40,7 @@ pub(super) fn rl_fit(args: OmniRlFitArgs, out: Out) -> Result<(), CliError> {
         folo_gpu::context::request_tensor_cores();
     }
     let device = resolve_world_device(CMD, &args.device)?;
-    let (model, meta) = load_rl_world(&args.weights, args.vae.as_deref(), device)?;
+    let (model, meta, extra) = load_rl_world(&args.weights, args.vae.as_deref(), device)?;
     let data = open_world_dataset(&args.dataset)?;
     require_non_empty_train(&data, &args.dataset, "supply recorded episodes with rewards and actions")?;
     let train = &data.train;
@@ -49,7 +49,7 @@ pub(super) fn rl_fit(args: OmniRlFitArgs, out: Out) -> Result<(), CliError> {
     check_dataset()?;
     let start = Instant::now();
     let policy = if let Some(vae) = &args.vae {
-        let latent = with_vae(model, &args.weights, vae, CMD)?;
+        let latent = attach_omni_vae(model, &args.weights, &extra, vae, CMD)?;
         OmniActorCritic::fit_from_motion(&latent, train)
     } else {
         OmniActorCritic::fit_from_motion(&model, train)
@@ -110,7 +110,7 @@ pub(super) fn rl_train(args: OmniRlTrainArgs, out: Out) -> Result<(), CliError> 
             .map_err(|e| crate::engine::engine_error("omni rl-train", e))?;
     }
 
-    let (model, meta) = load_rl_world(&args.weights, args.vae.as_deref(), device)?;
+    let (model, meta, extra) = load_rl_world(&args.weights, args.vae.as_deref(), device)?;
     let loaded = open_world_dataset(&args.dataset)?;
     require_non_empty_train(
         &loaded,
@@ -292,7 +292,7 @@ pub(super) fn rl_train(args: OmniRlTrainArgs, out: Out) -> Result<(), CliError> 
     let critic_lr = train_cfg.critic_lr;
     let t0 = Instant::now();
     let (trained_ac, report) = if let Some(ref vae_path) = args.vae {
-        let latent_model = with_vae(model, &args.weights, vae_path, "omni rl-train")?;
+        let latent_model = attach_omni_vae(model, &args.weights, &extra, vae_path, "omni rl-train")?;
         run_rl_trainer(latent_model, ac_cfg.clone(), resume_policy, &action_space, train_cfg, &train_ds)?
     } else {
         run_rl_trainer(model, ac_cfg.clone(), resume_policy, &action_space, train_cfg, &train_ds)?
@@ -366,39 +366,10 @@ fn load_rl_world(
     weights: &Path,
     vae: Option<&Path>,
     device: folo_core::Device,
-) -> Result<(FoloOmniModel, OmniWeightsMeta), CliError> {
-    let (model, meta) = load_omni_model_any(weights, device)?;
-    if meta.model.latent_space && vae.is_none() {
-        return Err(invalid_config(format!(
-            "{} is a latent-space omni model (latent_channels={}); pass `--vae <PATH>` with the matching WorldVae",
-            json::path(weights),
-            meta.model.latent_channels,
-        ))
-        .hint("pass `--vae <PATH>` pointing to the `.folo` WorldVae used to train this model"));
-    }
-    if !meta.model.latent_space && vae.is_some() {
-        return Err(invalid_config(format!(
-            "{} is a pixel-space omni model; omit `--vae` when training an RL policy on it",
-            json::path(weights),
-        )));
-    }
-    Ok((model, meta))
-}
-
-fn with_vae(
-    model: FoloOmniModel,
-    weights: &Path,
-    vae_path: &Path,
-    command: &str,
-) -> Result<LatentOmniModel, CliError> {
-    let (mut vae, _vae_meta) = load_world_vae_model(vae_path, model.device())?;
-    validate_latent_vae_against_weights(weights, &vae, command)?;
-    let model_dtype = model.weight_dtype();
-    if vae.weight_dtype() != model_dtype {
-        vae.to_dtype(model_dtype).map_err(|e| omni_error(command, e.into()))?;
-    }
-    vae.eval();
-    LatentOmniModel::new(model, vae).map_err(|e| omni_error(command, e))
+) -> Result<(FoloOmniModel, OmniWeightsMeta, std::collections::BTreeMap<String, String>), CliError> {
+    let (model, meta, extra) = load_omni_model_any_with_extra(weights, device)?;
+    check_omni_vae_presence(weights, &meta, vae)?;
+    Ok((model, meta, extra))
 }
 
 fn run_rl_trainer<M: OmniModel>(
@@ -452,50 +423,6 @@ fn validate_rl_train_args(args: &OmniRlTrainArgs) -> Result<(), CliError> {
     check_non_neg_f32("--offline-critic-weight", args.offline_critic_weight)?;
     check_non_neg_f32("--bc-weight", args.bc_weight)?;
     check_non_neg_f32("--relation-weight", args.relation_weight)?;
-    Ok(())
-}
-
-/// When `--weights` carries latent training checkpoint metadata (`folo.omni.vae_latent_scale`
-/// and/or `folo.omni.vae_fingerprint`), verify the loaded [`WorldVae`] matches before RL training.
-fn validate_latent_vae_against_weights(
-    weights_path: &Path,
-    vae: &WorldVae,
-    command: &str,
-) -> Result<(), CliError> {
-    let file = FoloFile::open(weights_path).map_err(|e| omni_error(command, e.into()))?;
-    let Some(cm) = file.as_custom_metadata() else {
-        return Ok(());
-    };
-    if let Some(raw_scale) = cm.extra.get("folo.omni.vae_latent_scale") {
-        let saved_scale = raw_scale.parse::<f32>().ok().filter(|v| v.is_finite()).ok_or_else(|| {
-            invalid_config(format!(
-                "{} has invalid `folo.omni.vae_latent_scale` metadata {raw_scale:?}",
-                json::path(weights_path)
-            ))
-        })?;
-        if vae.config().latent_scale.to_bits() != saved_scale.to_bits() {
-            return Err(invalid_config(format!(
-                "--vae latent_scale {} does not match {} latent_scale {saved_scale}",
-                vae.config().latent_scale,
-                json::path(weights_path)
-            )));
-        }
-    }
-    if let Some(raw_fp) = cm.extra.get("folo.omni.vae_fingerprint") {
-        let saved_fp = raw_fp.parse::<u64>().map_err(|_| {
-            invalid_config(format!(
-                "{} has invalid `folo.omni.vae_fingerprint` metadata {raw_fp:?}",
-                json::path(weights_path)
-            ))
-        })?;
-        let cur_fp = vae_fingerprint(vae).map_err(|e| omni_error(command, e))?;
-        if cur_fp != saved_fp {
-            return Err(invalid_config(format!(
-                "--vae config or weights do not match {} (WorldVae fingerprint mismatch)",
-                json::path(weights_path)
-            )));
-        }
-    }
     Ok(())
 }
 

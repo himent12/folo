@@ -10,11 +10,11 @@ use folo_data::world::Action;
 use folo_nn::Module;
 use folo_vision::model::v2::DEFAULT_IOU_FUSION_ALPHA;
 use folo_vision::nms::{NmsConfig, NmsKind};
-use folo_world::{OdeSolver, SampleConfig, WorldActionConfig};
+use folo_world::{OdeSolver, SampleConfig, WorldActionConfig, WorldVae, WorldVaeConfig};
 
 use folo_omni::{
-    BatchedOmniRolloutEngine, FoloOmniModel, OmniError, OmniModelConfig, OmniReflexRunner, OmniRolloutEngine,
-    OmniScale, TemporalDetectEngine, sample_next_frame_omni,
+    BatchedOmniRolloutEngine, FoloOmniModel, LatentOmniModel, OmniError, OmniModel, OmniModelConfig,
+    OmniReflexRunner, OmniRolloutEngine, OmniScale, TemporalDetectEngine, sample_next_frame_omni,
 };
 
 use super::{
@@ -552,4 +552,223 @@ fn temporal_detect_plans_ant_toggle_solvers_weight_inval_and_overflow() {
     for b in 0..16 {
         assert_dets_close(&dp[b], &de[b], 1e-4, 1e-3, "nano b16");
     }
+}
+
+#[test]
+fn temporal_detect_split_plans_interleaved_anticipate_and_mode_switch_no_eviction() {
+    let base = make_tiny_model(WorldActionConfig::Discrete { num_actions: 4 }, 2, 8, false, 971);
+    boost_cls_bias(&base, 1.2);
+    base.eval();
+    let nms = NmsConfig { conf: 0.25, iou: 0.45, ..NmsConfig::default() };
+    let frames: Vec<_> = (0..10).map(|i| make_test_image(32, 32, 30 + i as u8)).collect();
+    let act_a = Action::Discrete(1);
+    let act_b = Action::Discrete(2);
+    let ant_acts = [Action::Discrete(0), Action::Discrete(3)];
+
+    // 1. CPU parity: interleaving `detect_next(Some)`, `detect_next(None)`, and `anticipate` leaves
+    //    live state untouched and matches across fresh/reused engines.
+    let mut cpu_a =
+        TemporalDetectEngine::new(base.clone_weights().unwrap(), nms.clone(), DEFAULT_IOU_FUSION_ALPHA)
+            .unwrap();
+    let mut cpu_b =
+        TemporalDetectEngine::new(base.clone_weights().unwrap(), nms.clone(), DEFAULT_IOU_FUSION_ALPHA)
+            .unwrap();
+    let _ = cpu_a.reset(&frames[0], 11).unwrap();
+    let _ = cpu_b.reset(&frames[0], 11).unwrap();
+    for step in 0..4 {
+        let act = if step % 2 == 0 { Some(&act_a) } else { None };
+        let oa = cpu_a.detect_next(&frames[step + 1], act).unwrap();
+        let ob = cpu_b.detect_next(&frames[step + 1], act).unwrap();
+        assert_dets_close(&oa.detections, &ob.detections, 0.0, 0.0, "cpu split dets");
+        assert_dets_close(&oa.anticipated_detections, &ob.anticipated_detections, 0.0, 0.0, "cpu split ant");
+        // Interleave anticipate on `cpu_a` only — must not perturb subsequent `detect_next`.
+        let fc = cpu_a.anticipate(&ant_acts).unwrap();
+        assert_eq!(fc.len(), 2);
+    }
+    assert_eq!((cpu_a.plan_replays(), cpu_a.dynamics_plan_replays()), (0, 0));
+
+    let Some(dev) = gpu() else { return };
+    let _gpu_guard = gpu_plan_lock();
+
+    // 2. GPU split plans: warm up `detect_next(Some)`, `detect_next(None)`, and `anticipate`,
+    //    then interleave all three and verify zero eviction thrashing (100% replays on every call)
+    //    and exact parity against eager execution.
+    let (mut planned, mut eager) = td_pair(&base, dev, DType::F32, None, &nms);
+    let _ = planned.reset(&frames[0], 11).unwrap();
+    let _ = eager.reset(&frames[0], 11).unwrap();
+
+    // Warm up Stage 1 (transition), Stage 2 (detect), Stage 3 (speculative anticipate), and `anticipate()`.
+    for i in 0..3 {
+        let act = Some(if i % 2 == 0 { &act_a } else { &act_b });
+        let (op, oe) = (
+            planned.detect_next(&frames[i + 1], act).unwrap(),
+            eager.detect_next(&frames[i + 1], act).unwrap(),
+        );
+        assert_dets_close(&op.detections, &oe.detections, 1e-4, 1e-3, "warmup det");
+        assert_dets_close(&op.anticipated_detections, &oe.anticipated_detections, 1e-4, 1e-3, "warmup ant");
+    }
+    for _ in 0..3 {
+        let _ = planned.anticipate(&ant_acts).unwrap();
+        let _ = eager.anticipate(&ant_acts).unwrap();
+    }
+
+    // Interleave `detect_next(Some)`, `anticipate()`, and `detect_next(None)` repeatedly:
+    // Stage 2 (`detect_plans`) must replay on EVERY single frame (even when toggling Some/None),
+    // Stage 1/3 (`dynamics_plans`) must replay without eviction, and `rollout_engine` plans must replay too.
+    let (det_r0, dyn_r0, roll_r0) =
+        (planned.plan_replays(), planned.dynamics_plan_replays(), planned.rollout_engine().plan_replays());
+    for (idx, act) in [Some(&act_a), None, Some(&act_b), None].into_iter().enumerate() {
+        let (op, oe) = (
+            planned.detect_next(&frames[4 + idx], act).unwrap(),
+            eager.detect_next(&frames[4 + idx], act).unwrap(),
+        );
+        assert_eq!(op.used_prior, oe.used_prior);
+        assert_dets_close(&op.detections, &oe.detections, 1e-4, 1e-3, "interleave det");
+        assert_dets_close(
+            &op.anticipated_detections,
+            &oe.anticipated_detections,
+            1e-4,
+            1e-3,
+            "interleave ant",
+        );
+
+        let (fp, fe) = (planned.anticipate(&ant_acts).unwrap(), eager.anticipate(&ant_acts).unwrap());
+        for (sp, se) in fp.iter().zip(&fe) {
+            assert_dets_close(&sp.detections, &se.detections, 1e-4, 1e-3, "interleave forecast");
+        }
+    }
+    let det_replays = planned.plan_replays() - det_r0;
+    let dyn_replays = planned.dynamics_plan_replays() - dyn_r0;
+    let roll_replays = planned.rollout_engine().plan_replays() - roll_r0;
+    assert_eq!(
+        det_replays,
+        4,
+        "detect_plans must replay every frame across Some/None/anticipate (refusal={:?})",
+        planned.plan_refusal()
+    );
+    assert_eq!(
+        dyn_replays,
+        6,
+        "dynamics_plans must replay 2 transitions + 4 anticipations without eviction (refusal={:?})",
+        planned.dynamics_plan_refusal()
+    );
+    assert_eq!(
+        roll_replays, 8,
+        "rollout plans inside anticipate() must replay all 4x2 steps without eviction"
+    );
+    assert_eq!(planned.plan_refusal(), None);
+    assert_eq!(planned.dynamics_plan_refusal(), None);
+    assert_eq!(eager.plan_replays(), 0);
+    assert_eq!(eager.dynamics_plan_replays(), 0);
+}
+
+#[test]
+fn temporal_detect_latent_d4_context1_gpu_split_plans_parity_and_rollback() {
+    let Some(dev) = gpu() else { return };
+    let _gpu_guard = gpu_plan_lock();
+
+    let cfg = OmniModelConfig::new(
+        OmniScale::TinyTest,
+        [128, 128],
+        3,
+        1,
+        WorldActionConfig::Discrete { num_actions: 4 },
+    )
+    .with_latent(4, 4)
+    .with_memory_channels(8)
+    .with_reward_done(true)
+    .with_object_prior(true)
+    .with_predictive_fusion(true);
+    let omni_base = FoloOmniModel::new(cfg, &mut Rng::seed(981)).unwrap();
+    boost_cls_bias(&omni_base, 1.2);
+    omni_base.eval();
+
+    let vae_cfg = WorldVaeConfig::new(4, 4).with_base_channels(8).with_groups(4).with_latent_scale(0.5);
+    let vae_base = WorldVae::new(vae_cfg, &mut Rng::seed(982)).unwrap();
+    vae_base.eval();
+
+    let make_lat = || {
+        let mut o = omni_base.clone_weights().unwrap();
+        o.to_device(dev).unwrap();
+        o.eval();
+        let mut v = vae_base.clone_weights().unwrap();
+        v.to_device(dev).unwrap();
+        v.eval();
+        LatentOmniModel::new(o, v).unwrap()
+    };
+
+    let nms = NmsConfig { conf: 0.25, iou: 0.45, ..NmsConfig::default() };
+    let mut planned = TemporalDetectEngine::new(make_lat(), nms.clone(), DEFAULT_IOU_FUSION_ALPHA).unwrap();
+    let mut eager = TemporalDetectEngine::new(make_lat(), nms, DEFAULT_IOU_FUSION_ALPHA).unwrap();
+    eager.set_plans_enabled(false);
+
+    let frames: Vec<_> = (0..7).map(|i| make_test_image(128, 128, 40 + i as u8 * 7)).collect();
+    let _ = planned.reset(&frames[0], 19).unwrap();
+    let _ = eager.reset(&frames[0], 19).unwrap();
+
+    for i in 0..3 {
+        let act = Action::Discrete((i % 4) as u32);
+        let op = planned.detect_next(&frames[i + 1], Some(&act)).unwrap();
+        let oe = eager.detect_next(&frames[i + 1], Some(&act)).unwrap();
+        assert_dets_close(&op.detections, &oe.detections, 1e-4, 1e-3, "latent d4 warmup det");
+        assert_dets_close(
+            &op.anticipated_detections,
+            &oe.anticipated_detections,
+            1e-4,
+            1e-3,
+            "latent d4 warmup ant",
+        );
+    }
+
+    let (det_r0, dyn_r0) = (planned.plan_replays(), planned.dynamics_plan_replays());
+    for i in 3..6 {
+        let act = Action::Discrete((i % 4) as u32);
+        let op = planned.detect_next(&frames[i + 1], Some(&act)).unwrap();
+        let oe = eager.detect_next(&frames[i + 1], Some(&act)).unwrap();
+        assert_eq!(op.used_prior, oe.used_prior);
+        assert_dets_close(&op.detections, &oe.detections, 1e-4, 1e-3, "latent d4 replay det");
+        assert_dets_close(
+            &op.anticipated_detections,
+            &oe.anticipated_detections,
+            1e-4,
+            1e-3,
+            "latent d4 replay ant",
+        );
+        assert!((op.reward.unwrap() - oe.reward.unwrap()).abs() < 1e-3);
+        assert!((op.done_prob.unwrap() - oe.done_prob.unwrap()).abs() < 1e-3);
+    }
+    assert_eq!(planned.plan_replays() - det_r0, 3, "Stage 2 detect_plans must replay for latent d4 ctx=1");
+    assert_eq!(
+        planned.dynamics_plan_replays() - dyn_r0,
+        6,
+        "Stage 1 + Stage 3 dynamics_plans must replay for latent d4 ctx=1"
+    );
+    assert_eq!(planned.plan_refusal(), None);
+    assert_eq!(planned.dynamics_plan_refusal(), None);
+    let p_mem = planned.latest_memory().unwrap().to_device(Device::Cpu).unwrap().to_vec::<f32>().unwrap();
+    let e_mem = eager.latest_memory().unwrap().to_device(Device::Cpu).unwrap().to_vec::<f32>().unwrap();
+    assert_eq!(p_mem.len(), e_mem.len());
+    for (a, b) in p_mem.iter().zip(&e_mem) {
+        assert!((a - b).abs() < 1e-3, "live memory mismatch: {a} vs {b}");
+    }
+
+    // Late readback error rollback: inject NaN into done_out bias -> detect_next fails and leaves
+    // rollout step counter and live memory completely intact.
+    let saved_step = planned.rollout_state().step;
+    let saved_mem = p_mem;
+    {
+        let _ng = no_grad();
+        let mut found = false;
+        for (name, p) in planned.model().omni_model().named_parameters() {
+            if name.contains("reward_done_head.done_out") && name.ends_with(".bias") {
+                p.copy_from(&Tensor::full(p.dims(), f32::NAN).to_device(dev).unwrap()).unwrap();
+                found = true;
+            }
+        }
+        assert!(found, "expected reward_done_head.done_out bias parameter");
+    }
+    assert!(planned.detect_next(&frames[0], Some(&Action::Discrete(0))).is_err());
+    assert_eq!(planned.rollout_state().step, saved_step, "late failure must not advance rollout step");
+    let after_mem = planned.latest_memory().unwrap().to_device(Device::Cpu).unwrap().to_vec::<f32>().unwrap();
+    assert_eq!(after_mem, saved_mem, "late failure must not mutate live memory");
 }

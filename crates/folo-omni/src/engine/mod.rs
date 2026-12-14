@@ -22,7 +22,9 @@ pub mod tracker;
 use std::collections::HashMap;
 use std::hash::Hash;
 
-use folo_core::{DType, Device, Tensor};
+use folo_core::{DType, Device, Tensor, no_grad};
+use folo_data::Image;
+use folo_vision::nms::{Detection, NmsConfig};
 use folo_world::{WorldModel, symexp_f32};
 
 use crate::error::{OmniError, Result, ensure_omni};
@@ -106,6 +108,30 @@ pub trait OmniModel: WorldModel {
     /// Borrow the underlying [`FoloOmniModel`] (perception encoder, neck, detect head, bridges,
     /// and dynamics core).
     fn omni_model(&self) -> &FoloOmniModel;
+
+    /// Run single-frame detection on an RGB [`Image`] (encoding through the spatial codec when
+    /// running in latent space), using inference head semantics.
+    ///
+    /// Note: this default implementation encodes via `encode_single_frame` and therefore requires
+    /// `image` to match `self.omni_model().config().image_size`. Concrete [`FoloOmniModel`] and
+    /// [`LatentOmniModel`] implementations override this method to accept any valid resolution
+    /// whose latent grid is `>= 32` and divisible by `32`.
+    fn detect_image(&self, image: &Image, nms: &NmsConfig, iou_alpha: f32) -> Result<Vec<Detection>> {
+        if self.codec().is_pixel_identity() {
+            return self.omni_model().detect_image(image, nms, iou_alpha);
+        }
+        helpers::check_wasm_gpu_readback(self.omni_model().device(), "OmniModel::detect_image")?;
+        let _g = no_grad();
+        let z = helpers::encode_single_frame(
+            self,
+            image,
+            self.omni_model().device(),
+            self.omni_model().weight_dtype(),
+            "OmniModel::detect_image",
+        )?;
+        let (head, _, _) = self.omni_model().forward_vision_inner(&z, None, true)?;
+        Ok(head.detections(nms, iou_alpha)?.pop().unwrap_or_default())
+    }
 }
 
 impl OmniModel for FoloOmniModel {
@@ -113,12 +139,22 @@ impl OmniModel for FoloOmniModel {
     fn omni_model(&self) -> &FoloOmniModel {
         self
     }
+
+    #[inline]
+    fn detect_image(&self, image: &Image, nms: &NmsConfig, iou_alpha: f32) -> Result<Vec<Detection>> {
+        FoloOmniModel::detect_image(self, image, nms, iou_alpha)
+    }
 }
 
 impl OmniModel for LatentOmniModel {
     #[inline]
     fn omni_model(&self) -> &FoloOmniModel {
         self.omni()
+    }
+
+    #[inline]
+    fn detect_image(&self, image: &Image, nms: &NmsConfig, iou_alpha: f32) -> Result<Vec<Detection>> {
+        LatentOmniModel::detect_image(self, image, nms, iou_alpha)
     }
 }
 
