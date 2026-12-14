@@ -401,7 +401,13 @@ impl OmniTrainer {
         };
         let (det_t, det_known_finite) = {
             let _amp = self.cfg.amp.then(folo_core::autocast);
-            self.objective.compute_vision_only_step_tensor(&self.model, &model_in, &batch.targets, o2m_w)?
+            self.objective.compute_vision_only_step_tensor(
+                &self.model,
+                &model_in,
+                &batch.targets,
+                o2m_w,
+                self.rng.streams.get_mut("omni"),
+            )?
         };
         drop(model_in);
         if self.cfg.device.is_cpu() {

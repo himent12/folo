@@ -24,7 +24,8 @@ batched rollouts, and Object-Aware GPU MPC planning inside a single pure GroupNo
   - **Bidirectional Vision ↔ World bridges**:
     - *Vision → World*: `ObjectPriorInjector` injects spatial `[n3, s3, delta_n3]` priors into the `H/8` dynamics
       bottleneck and global `[GAP(n4), GAP(s4), GAP(n5), GAP(s5), scene_vec]` modulation into `cond` (strictly
-      zero-initialised so initial trajectories preserve `x1_hat == (1 - tau) * c_last`).
+      zero-initialised so initial trajectories preserve `x1_hat == (1 - tau) * c_last`, with opt-in parameter-free
+      RMS appearance normalization via `normalize_scene_prior`).
     - *World → Vision*: `FuturePyramidAdapter` projects the dynamics bottleneck `d3` into a 3-scale `FuturePyramid`
       `{ f3, f4, f5 }` consumed by both `OmniDetectHead` (anticipatory future detection) and `PredictiveFusionGate`
       (zero-init gated residual fusion for temporal occlusion/stress recovery).
@@ -145,7 +146,7 @@ batched rollouts, and Object-Aware GPU MPC planning inside a single pure GroupNo
 | [src/model/neck.rs](src/model/neck.rs) | `OmniNeck` (folded `SPD -> Conv2x2` `p2_proj` & `Conv1x1` up-split), `OmniNeckFeatures`, `PredictiveFusionGate` |
 | [src/model/detect_head.rs](src/model/detect_head.rs) | `OmniDetectHead` (`HeadOutputV2`, `iou_head`, `PeakSuppress` O2O, zero-redundant `cls_maps`) |
 | [src/model/action_prior.rs](src/model/action_prior.rs) | Optional causal `ActionPriorHead` (`LayerNorm` + `SiLU`, past-only `0..L-1` action history), `ActionPriorOutput`, `ActionForecastSampling` |
-| [src/model/bridge.rs](src/model/bridge.rs) | `OmniPerceptionContext`, `ObjectPriorInjector`, `FuturePyramid`, `FuturePyramidAdapter` |
+| [src/model/bridge.rs](src/model/bridge.rs) | `OmniPerceptionContext`, `ObjectPriorInjector` (with opt-in RMS `normalize_scene_prior`), `FuturePyramid`, `FuturePyramidAdapter` |
 | [src/model/memory_gate.rs](src/model/memory_gate.rs) | `MemoryWriteGate` (zero-init pre-memory semantic residual & per-cell occlusion write gate) |
 | [src/model/dynamics.rs](src/model/dynamics.rs) | `OmniDynamicsCore` (full, decoder-skipping, memory-only, subset-decoded, and velocity-skipping prior passes) |
 | [src/model/dynamics/reward_head.rs](src/model/dynamics/reward_head.rs) | `OmniRewardDoneHead` (object-grounded multi-scale symlog reward & 2-class done head) |
@@ -204,6 +205,7 @@ batched rollouts, and Object-Aware GPU MPC planning inside a single pure GroupNo
 | [src/objective/flow_losses.rs](src/objective/flow_losses.rs), [src/objective/flow_losses_tests.rs](src/objective/flow_losses_tests.rs) | 2-octave spectral Laplacian pyramid flow loss, two-point Straight-Flow trajectory rectification, Vision → World `scale_grad` soft prior gradient scaling, and unit tests |
 | [src/objective/temporal.rs](src/objective/temporal.rs) | Zero-leakage causal `TemporalOcclusionTraining` (optional differentiable `temporal_prior_grad`), small/minority entity knockout, and causal high-`t` `FuturePyramid` calibration |
 | [src/objective/mask.rs](src/objective/mask.rs) | Tight-ROI + rayon `build_object_weight_map`, `combine_frame_boxes`, `build_pseudo_saliency_weight_map`, `build_motion_salience_map`, and `combine_object_and_motion_weight_map` |
+| [src/objective/style_aug.rs](src/objective/style_aug.rs) | Training-only `mix_feature_style` (`MixStyle`) channel-statistic jitter on neck features for pixel and VAE latent models |
 | [src/objective/corrupt.rs](src/objective/corrupt.rs) | Deterministic on-device `corrupt_target_frames*`, `corrupt_span_with_fixed_rects`, small-entity knockout masks, and multi-frame `c_last` context corruption (`TemporalOcclusionTraining`) |
 | [src/objective/det_loss.rs](src/objective/det_loss.rs) | Batched fused GPU (`folo_gpu::detect`) & host detection + IoU quality loss across active heads with per-head dispatch/binding fallback |
 | [src/objective/loss_helpers.rs](src/objective/loss_helpers.rs) | Shared perception extraction (split-neck & live BPTT `prev_n3` reuse), weighted flow terms, self-perceptual `P3..P5` loss, V-JEPA Pseudo-Huber + cosine loss, clean-row `target_neck` reuse, shortcut distillation, CFG dropout |
@@ -234,6 +236,7 @@ batched rollouts, and Object-Aware GPU MPC planning inside a single pure GroupNo
 | [tests/nonsquare_aspect.rs](tests/nonsquare_aspect.rs) | End-to-end non-square landscape (`[96, 64]`, `[128, 64]`, `[256, 128]`) & portrait (`[64, 96]`, `[128, 256]`) tests for `FoloOmniModel`, `LatentOmniModel`, X-vs-Y anchor/box decoding, rollout/batched/temporal/reflex engines, corner-box objective/trainer, `.folo` round-trips, and GPU `ForwardPlans` replay |
 | [tests/causal_autonomous.rs](tests/causal_autonomous.rs) | Causal `ActionPriorHead` finite-diff `grad_check` & zero-leakage, suffix-only dropout, CFG null bypass parity, `.folo` round-trip, `TemporalDetectEngine::anticipate_autonomous` isolation, and deterministic convergence |
 | [tests/temporal_memory.rs](tests/temporal_memory.rs) | `MemoryWriteGate` zero-init & finite-diff `grad_check`, multi-timescale `.folo` backward-compat round-trips, fused neck feedback parity, and 300-frame full-occlusion `PersistentObjectSlot` survival & re-ID |
+| [tests/generalization_invariance.rs](tests/generalization_invariance.rs) | Appearance-normalized `ObjectPriorInjector` `.folo` spec-1 round-trip and training-only `MixStyle` pixel/latent `OmniObjective` wiring tests |
 | [tests/gpu.rs](tests/gpu.rs) | GPU vs CPU parity (vision, prior fusion, dynamics, F16) and `ForwardPlans::run_many` replay tests |
 | [tests/engine_and_planner/main.rs](tests/engine_and_planner/main.rs) | Integration tests for `OmniRolloutEngine`, `TemporalDetectEngine` (`rollout_and_temporal.rs`), `BatchedOmniRolloutEngine` (`batched.rs`), `ObjectAwareBranchScorer` & `OmniPlanner` (`planner.rs`), fast inference & CFG (`fast_inference_mpc.rs`), ODE hoist & sampler calibration (`sampler_and_hoist.rs`), algebraic neck parity (`neck_algebra_parity.rs`), and GPU speed/plan-replay checks (`speed_and_temporal_plans.rs`) |
 | [tests/risk_averse_planner.rs](tests/risk_averse_planner.rs) | Deterministic tests for risk-averse `OmniPlanner`: 2-critic ensemble disagreement LCB & reliability gating, conservative `Avoid` vs attenuated `Approach`/`AlignAxis`/`KeepVisible` safety asymmetry, multi-replica flow uncertainty LCB, and legacy serde defaults |

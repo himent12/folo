@@ -4,7 +4,7 @@
 //! - [`FuturePyramid`] & [`FuturePyramidAdapter`]: World → Vision future multi-scale feature pyramid.
 
 use folo_core::rng::Rng;
-use folo_core::{DType, NormAct, Tensor};
+use folo_core::{DType, NormAct, Tensor, with_autocast};
 use folo_nn::{Conv2d, Conv2dConfig, FiLM, Forward, GroupNorm, Linear, Module};
 
 use super::neck::OmniNeckFeatures;
@@ -90,6 +90,19 @@ pub(crate) fn pool_object_grounding(s3: &Tensor, delta_n3: &Tensor) -> Result<Te
     Ok(Tensor::cat(&[s3_mean, s3_max, dn3_abs_mean], 1)?)
 }
 
+/// Parameter-free RMS normalization along the last dimension of a 2-D `[B, D]` vector:
+/// `x / sqrt(mean(x^2, dim=-1) + 1e-6)`, computed in `F32` with autocast disabled so `F16` AMP
+/// neither overflows `x^2` nor underflows `1e-6`, then cast to `target_dt`.
+fn rms_normalize_2d(x: &Tensor, target_dt: DType) -> Result<Tensor> {
+    const RMS_EPS: f32 = 1e-6;
+    let normed = with_autocast(false, || -> Result<Tensor> {
+        let xf = match_dtype(x, DType::F32)?;
+        let rms = xf.square()?.mean([1], true)?.add_scalar(RMS_EPS)?.sqrt()?;
+        Ok(xf.div(&rms)?)
+    })?;
+    match_dtype(&normed, target_dt)
+}
+
 /// Vision → World bridge injecting spatial object/motion priors into `OmniDynamicsCore`'s `H/8`
 /// bottleneck and global scene/saliency modulation into the AdaGN conditioning vector `cond`.
 ///
@@ -111,6 +124,7 @@ pub struct ObjectPriorInjector {
     neck_c5: usize,
     num_classes: usize,
     scene_dim: usize,
+    normalize_scene_prior: bool,
 }
 
 impl ObjectPriorInjector {
@@ -156,7 +170,13 @@ impl ObjectPriorInjector {
             neck_c5,
             num_classes: nc,
             scene_dim,
+            normalize_scene_prior: config.normalize_scene_prior,
         })
+    }
+
+    /// Whether global `GAP(n4)`, `GAP(n5)`, and `scene_vec` inputs are RMS-normalized before `cond_fc1`.
+    pub const fn normalize_scene_prior(&self) -> bool {
+        self.normalize_scene_prior
     }
 
     /// Compute `(spatial_delta [B, c_mid, H/8, W/8], cond_delta [B, cond_dim])` from `ctx`.
@@ -217,11 +237,23 @@ impl ObjectPriorInjector {
 
         let fc_w_dt = self.cond_fc1.weight.dtype();
         let fc_dt = if fc_w_dt == DType::F16 || amp_f16 { DType::F16 } else { fc_w_dt };
-        let gap_n4 = match_dtype(&ctx.n4.mean([2, 3], false)?, fc_dt)?;
+        let gap_n4_raw = ctx.n4.mean([2, 3], false)?;
+        let gap_n5_raw = ctx.n5.mean([2, 3], false)?;
+        let (gap_n4, gap_n5, sv) = if self.normalize_scene_prior {
+            (
+                rms_normalize_2d(&gap_n4_raw, fc_dt)?,
+                rms_normalize_2d(&gap_n5_raw, fc_dt)?,
+                rms_normalize_2d(&ctx.scene_vec, fc_dt)?,
+            )
+        } else {
+            (
+                match_dtype(&gap_n4_raw, fc_dt)?,
+                match_dtype(&gap_n5_raw, fc_dt)?,
+                match_dtype(&ctx.scene_vec, fc_dt)?,
+            )
+        };
         let gap_s4 = match_dtype(&ctx.s4.mean([2, 3], false)?, fc_dt)?;
-        let gap_n5 = match_dtype(&ctx.n5.mean([2, 3], false)?, fc_dt)?;
         let gap_s5 = match_dtype(&ctx.s5.mean([2, 3], false)?, fc_dt)?;
-        let sv = match_dtype(&ctx.scene_vec, fc_dt)?;
         let g_cat = Tensor::cat(&[gap_n4, gap_s4, gap_n5, gap_s5, sv], 1)?;
         let g_hid = self.cond_fc1.forward(&g_cat)?.silu()?;
         let cond_delta = self.cond_fc2.forward(&g_hid)?;
@@ -511,5 +543,108 @@ mod tests {
         assert_eq!((sp_f16.dtype(), cd_f16.dtype()), (DType::F16, DType::F16));
         check_close(&sp_f16, &sp_c, 3e-2, "gpu f16 sp");
         check_close(&cd_f16, &cd_c, 3e-2, "gpu f16 cd");
+    }
+
+    #[test]
+    fn object_prior_injector_normalize_scene_prior_scale_invariance_and_grads() {
+        let base_cfg = tiny_disc_cfg(3);
+        let norm_cfg = base_cfg.clone().with_normalize_scene_prior(true);
+        assert!(!base_cfg.same_architecture(&norm_cfg));
+
+        let inj_raw = ObjectPriorInjector::new(&base_cfg, &mut Rng::seed(1501)).unwrap();
+        let inj_norm = ObjectPriorInjector::new(&norm_cfg, &mut Rng::seed(1501)).unwrap();
+        assert!(!inj_raw.normalize_scene_prior() && inj_norm.normalize_scene_prior());
+        // Zero new parameters.
+        assert_eq!(inj_raw.num_parameters(), inj_norm.num_parameters());
+
+        // Step-0 zero-init invariant preserved when normalize_scene_prior = true.
+        let mut rng = Rng::seed(1502);
+        let spec = norm_cfg.scale.spec();
+        let ctx_1x = OmniPerceptionContext {
+            n3: Tensor::randn([2, spec.neck[0], 4, 4], 0.0, 0.5, &mut rng),
+            n4: Tensor::randn([2, spec.neck[1], 2, 2], 0.0, 0.8, &mut rng),
+            n5: Tensor::randn([2, spec.neck[2], 1, 1], 0.0, 0.8, &mut rng),
+            s3: Tensor::rand_uniform([2, 3, 4, 4], 0.1, 0.9, &mut rng),
+            s4: Tensor::rand_uniform([2, 3, 2, 2], 0.1, 0.9, &mut rng),
+            s5: Tensor::rand_uniform([2, 3, 1, 1], 0.1, 0.9, &mut rng),
+            delta_n3: Tensor::randn([2, spec.neck[0], 4, 4], 0.0, 0.4, &mut rng),
+            scene_vec: Tensor::randn([2, 2 * spec.encoder[5]], 0.0, 0.8, &mut rng),
+        };
+        let (sp0, cd0) = inj_norm.forward(&ctx_1x).unwrap();
+        assert!(to_cpu_f32(&sp0).iter().all(|&v| v == 0.0));
+        assert!(to_cpu_f32(&cd0).iter().all(|&v| v == 0.0));
+
+        // Perturb zero-inits identically on both injectors so cond_delta is non-trivial.
+        {
+            let _ng = no_grad();
+            for ((n, pa), (_, pb)) in inj_raw.named_parameters().into_iter().zip(inj_norm.named_parameters())
+            {
+                if n.contains("spatial_proj.") || n.contains("cond_fc2.") {
+                    let w = Tensor::randn(pa.dims(), 0.0, 0.3, &mut rng);
+                    pa.copy_from(&w).unwrap();
+                    pb.copy_from(&w).unwrap();
+                }
+            }
+        }
+
+        // 2x positive scaling of n4, n5, scene_vec.
+        let ctx_2x = OmniPerceptionContext {
+            n3: ctx_1x.n3.clone(),
+            n4: ctx_1x.n4.mul_scalar(2.0).unwrap(),
+            n5: ctx_1x.n5.mul_scalar(2.0).unwrap(),
+            s3: ctx_1x.s3.clone(),
+            s4: ctx_1x.s4.clone(),
+            s5: ctx_1x.s5.clone(),
+            delta_n3: ctx_1x.delta_n3.clone(),
+            scene_vec: ctx_1x.scene_vec.mul_scalar(2.0).unwrap(),
+        };
+
+        let (_, cd_raw_1x) = inj_raw.forward(&ctx_1x).unwrap();
+        let (_, cd_raw_2x) = inj_raw.forward(&ctx_2x).unwrap();
+        let raw_diff = crate::test_util::max_diff(&cd_raw_1x, &cd_raw_2x);
+        assert!(raw_diff > 1e-2, "unnormalized injector should drift under 2x scale, got {raw_diff}");
+
+        let (_, cd_norm_1x) = inj_norm.forward(&ctx_1x).unwrap();
+        let (_, cd_norm_2x) = inj_norm.forward(&ctx_2x).unwrap();
+        let norm_diff = crate::test_util::max_diff(&cd_norm_1x, &cd_norm_2x);
+        assert!(
+            norm_diff < 1e-5,
+            "normalize_scene_prior=true must be scale-invariant (<1e-5), got {norm_diff}"
+        );
+
+        // Finite gradients on both parameters and inputs (including exact-zero scene_vec).
+        let ctx_grad = ctx_1x.try_map(|t| Ok(t.detach().requires_grad_())).unwrap();
+        let (sp_g, cd_g) = inj_norm.forward(&ctx_grad).unwrap();
+        let loss = sp_g
+            .square()
+            .unwrap()
+            .mean_all()
+            .unwrap()
+            .add(&cd_g.square().unwrap().mean_all().unwrap())
+            .unwrap();
+        let grads = loss.backward().unwrap();
+        for (name, p) in inj_norm.named_parameters() {
+            let g = to_cpu_f32(grads.get(&p).unwrap());
+            assert!(g.iter().all(|v| v.is_finite()), "non-finite param grad for {name}");
+        }
+        for (name, t) in [("n4", &ctx_grad.n4), ("n5", &ctx_grad.n5), ("scene_vec", &ctx_grad.scene_vec)] {
+            let g = to_cpu_f32(grads.get(t).unwrap());
+            assert!(
+                g.iter().all(|v| v.is_finite()) && g.iter().any(|v| v.abs() > 0.0),
+                "expected finite non-zero input grad for {name}"
+            );
+        }
+
+        // Exact-zero inputs remain finite in forward and backward.
+        let ctx_zero = OmniPerceptionContext {
+            n4: Tensor::zeros(ctx_1x.n4.dims()).requires_grad_(),
+            n5: Tensor::zeros(ctx_1x.n5.dims()).requires_grad_(),
+            scene_vec: Tensor::zeros(ctx_1x.scene_vec.dims()).requires_grad_(),
+            ..ctx_1x.clone()
+        };
+        let (_, cd_z) = inj_norm.forward(&ctx_zero).unwrap();
+        assert!(to_cpu_f32(&cd_z).iter().all(|v| v.is_finite()));
+        let gz = cd_z.square().unwrap().mean_all().unwrap().backward().unwrap();
+        assert!(to_cpu_f32(gz.get(&ctx_zero.scene_vec).unwrap()).iter().all(|v| v.is_finite()));
     }
 }

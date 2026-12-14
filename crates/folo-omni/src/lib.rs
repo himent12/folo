@@ -54,7 +54,7 @@ pub use objective::{
     build_motion_salience_map, build_object_weight_map, build_pseudo_saliency_weight_map,
     combine_frame_boxes, combine_object_and_motion_weight_map, corrupt_span_with_fixed_rects,
     corrupt_target_frames, corrupt_target_frames_with_boxes, corrupt_target_frames_with_boxes_in_space,
-    frame_box_to_occlusion_rect, jepa_future_feat_loss,
+    frame_box_to_occlusion_rect, jepa_future_feat_loss, mix_feature_style,
 };
 pub use planner::{ObjectAwareBranchScorer, OmniPlanReport, OmniPlanner, OmniPlannerConfig};
 #[cfg(not(target_arch = "wasm32"))]

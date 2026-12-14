@@ -234,7 +234,7 @@ impl FoloOmniModel {
         Ok([px_h, px_w])
     }
 
-    fn encode_neck_raw(&self, image_neg1_to_1: &Tensor) -> Result<([usize; 2], OmniNeckFeatures)> {
+    pub(crate) fn encode_neck_raw(&self, image_neg1_to_1: &Tensor) -> Result<([usize; 2], OmniNeckFeatures)> {
         let pixel_hw = self.check_vision_input(image_neg1_to_1)?;
         let x = ops::match_dtype(image_neg1_to_1, self.weight_dtype())?;
         let pyr = self.encoder.forward_neck_inputs_opt(&x, false)?;

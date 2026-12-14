@@ -1,11 +1,13 @@
 //! Perception extraction, subset context-corruption perception reuse, fused causal temporal prior
 //! + high-`t` decoding, and clean-row JEPA target-neck reuse for [`super::OmniObjective`].
 
+use folo_core::rng::Rng;
 use folo_core::{DType, Device, Tensor, no_grad, with_autocast};
 use folo_vision::model::v2::HeadOutputV2;
 
 use super::flow_losses::scale_perception_ctx_grad;
 use super::loss_helpers::{match_dtype, to_device_f32};
+use super::style_aug::mix_neck_features;
 use crate::error::Result;
 use crate::model::encoder::NeckInputs;
 use crate::model::{
@@ -121,6 +123,14 @@ fn merge_perception_ctx_live(
     clean_full.try_zip_map(corrupt_sub, |clean, corr| merge_amp_safe(clean, corr, &m_idx, device))
 }
 
+/// Output of [`extract_perception_and_optional_head`].
+pub(super) struct ExtractedPerception {
+    pub ctx: OmniPerceptionContext,
+    pub head: Option<HeadOutputV2>,
+    pub prev_n3_det: Option<Tensor>,
+    pub clean_n3: Option<Tensor>,
+}
+
 /// Extract [`OmniPerceptionContext`], optional current-frame [`HeadOutputV2`], and optional
 /// detached `n3_prev` (`[B, neck_c3, H/8, W/8]` when `context_len >= 2` and requested) in a single
 /// batched pass through `OmniPerceptionEncoder::forward_neck_inputs_opt` + `OmniNeck` +
@@ -129,6 +139,7 @@ fn merge_perception_ctx_live(
 /// Drops full-resolution `s0` and half-resolution `s1` immediately after `down1`/`down2` (reducing
 /// peak GPU buffer residency) and skips unused `scene_vec` (`GAP+GMP+cat`) whenever `need_scene_vec`
 /// is `false`.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn extract_perception_and_optional_head(
     model: &FoloOmniModel,
     context: &Tensor,
@@ -137,7 +148,8 @@ pub(super) fn extract_perception_and_optional_head(
     need_scene_vec: bool,
     pixel_hw: [usize; 2],
     prev_n3_reuse: Option<(&Tensor, &[bool])>,
-) -> Result<(OmniPerceptionContext, Option<HeadOutputV2>, Option<Tensor>)> {
+    style_aug: Option<(f32, f32, &mut Rng)>,
+) -> Result<ExtractedPerception> {
     let cfg = model.config();
     let c_z = cfg.latent_channels;
     let l = cfg.context_len;
@@ -207,6 +219,15 @@ pub(super) fn extract_perception_and_optional_head(
         (neck, delta_n3, scene_vec, None)
     };
 
+    let (neck_last, clean_n3_opt) = match style_aug {
+        Some((prob, alpha, rng)) if prob > 0.0 => {
+            let clean_n3 = neck_last.n3.clone();
+            let mixed = mix_neck_features(&neck_last, prob, alpha, rng)?;
+            (mixed, Some(clean_n3))
+        }
+        _ => (neck_last, None),
+    };
+
     let (head_opt, [cls3, cls4, cls5]) = if need_det_head {
         let (head, cls_maps) = model.detect_head.forward_with_cls_maps(&neck_last, pixel_hw)?;
         (Some(head), cls_maps)
@@ -228,7 +249,7 @@ pub(super) fn extract_perception_and_optional_head(
         delta_n3,
         scene_vec,
     };
-    Ok((ctx, head_opt, prev_n3_det))
+    Ok(ExtractedPerception { ctx, head: head_opt, prev_n3_det, clean_n3: clean_n3_opt })
 }
 
 /// Build the strictly causal `t = 0, z0 = 0` temporal [`FuturePyramid`] AND (whenever
