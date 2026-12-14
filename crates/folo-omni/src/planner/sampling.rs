@@ -11,10 +11,13 @@ use crate::engine::{BatchedOmniRolloutEngine, BatchedOmniState, OmniModel};
 use crate::error::Result;
 use crate::rl::OmniActorCritic;
 
-use super::OmniPlannerConfig;
 use super::mixed::{RootPolicyCache, evaluate_mixed_omni_trajectories};
 use super::objectives::ObjectAwareBranchScorer;
-use super::scoring::{PolicyRolloutOutput, checked_f64_to_f32, evaluate_omni_trajectories};
+use super::scoring::{
+    PolicyRolloutOutput, checked_f64_to_f32, compute_mean_horizon_reliability, compute_plan_reliable,
+    evaluate_omni_trajectories,
+};
+use super::{OmniPlanReport, OmniPlannerConfig};
 
 #[derive(Debug, Clone)]
 pub(crate) enum OmniWarmStart {
@@ -244,9 +247,13 @@ struct SamplingRun {
     best_seq: Vec<Action>,
     best_return: f64,
     best_survival: f64,
+    best_critic_std: Option<f64>,
+    best_flow_return_std: Option<f64>,
     last_sequences: Vec<Vec<Action>>,
     last_returns: Vec<f64>,
     last_survivals: Vec<f64>,
+    last_critic_stds: Option<Vec<f64>>,
+    last_flow_return_stds: Option<Vec<f64>>,
     imagined_steps: usize,
     branches_evaluated: usize,
 }
@@ -284,9 +291,13 @@ impl<M: OmniModel> SamplingCtx<'_, M> {
             best_seq: Vec::new(),
             best_return: f64::NEG_INFINITY,
             best_survival: 1.0,
+            best_critic_std: None,
+            best_flow_return_std: None,
             last_sequences: Vec::new(),
             last_returns: Vec::new(),
             last_survivals: Vec::new(),
+            last_critic_stds: None,
+            last_flow_return_stds: None,
             imagined_steps: 0,
             branches_evaluated: 0,
         };
@@ -301,21 +312,27 @@ impl<M: OmniModel> SamplingCtx<'_, M> {
             let n_exp = pcfg.num_samples.saturating_sub(n_pol);
             let exp_sequences = sample_exp(state, iter, n_exp, self.rng);
 
-            let PolicyRolloutOutput { sequences, returns, survivals, imagined_steps: steps } =
-                evaluate_mixed_omni_trajectories(
-                    self.engine,
-                    self.root_state,
-                    self.action_space,
-                    self.config,
-                    self.scorer,
-                    self.value_head,
-                    self.actor_critic,
-                    root_cache.as_ref(),
-                    n_pol,
-                    exp_sequences,
-                    self.rng,
-                    iter as u64,
-                )?;
+            let PolicyRolloutOutput {
+                sequences,
+                returns,
+                survivals,
+                critic_stds,
+                flow_return_stds,
+                imagined_steps: steps,
+            } = evaluate_mixed_omni_trajectories(
+                self.engine,
+                self.root_state,
+                self.action_space,
+                self.config,
+                self.scorer,
+                self.value_head,
+                self.actor_critic,
+                root_cache.as_ref(),
+                n_pol,
+                exp_sequences,
+                self.rng,
+                iter as u64,
+            )?;
             run.imagined_steps = run.imagined_steps.saturating_add(steps);
             run.branches_evaluated = run.branches_evaluated.saturating_add(sequences.len());
 
@@ -329,6 +346,8 @@ impl<M: OmniModel> SamplingCtx<'_, M> {
             if let Some(idx) = best_iter_idx {
                 run.best_return = returns[idx];
                 run.best_survival = survivals[idx];
+                run.best_critic_std = critic_stds.as_ref().map(|v| v[idx]);
+                run.best_flow_return_std = flow_return_stds.as_ref().map(|v| v[idx]);
                 run.best_seq = sequences[idx].clone();
             }
             update_dist(state, iter, &sequences, &returns);
@@ -336,6 +355,8 @@ impl<M: OmniModel> SamplingCtx<'_, M> {
                 run.last_sequences = sequences;
                 run.last_returns = returns;
                 run.last_survivals = survivals;
+                run.last_critic_stds = critic_stds;
+                run.last_flow_return_stds = flow_return_stds;
             }
         }
         Ok(run)
@@ -362,6 +383,29 @@ pub(crate) fn finalize_plan(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn finalize_plan_report(
+    label: &str,
+    action_sequence: Vec<Action>,
+    ret: f64,
+    surv: f64,
+    critic_std: Option<f64>,
+    flow_return_std: Option<f64>,
+    branches_evaluated: usize,
+    imagined_steps: usize,
+    config: &OmniPlannerConfig,
+) -> Result<OmniPlanReport> {
+    let plan = finalize_plan(label, action_sequence, ret, surv, branches_evaluated, imagined_steps)?;
+    let critic_std =
+        critic_std.map(|v| checked_f64_to_f32(v.max(0.0), &format!("{label} critic_std"))).transpose()?;
+    let flow_return_std = flow_return_std
+        .map(|v| checked_f64_to_f32(v.max(0.0), &format!("{label} flow_return_std")))
+        .transpose()?;
+    let mean_horizon_reliability = compute_mean_horizon_reliability(config);
+    let reliable = compute_plan_reliable(config, critic_std, flow_return_std);
+    Ok(OmniPlanReport { plan, critic_std, flow_return_std, mean_horizon_reliability, reliable })
+}
+
 /// Cross-Entropy Method (CEM) for discrete categorical or bounded continuous action spaces,
 /// supporting TD-MPC2 policy-guided candidate proposals when `actor_critic` is attached.
 #[allow(clippy::too_many_arguments)]
@@ -375,7 +419,7 @@ pub(crate) fn plan_cem<M: OmniModel>(
     actor_critic: Option<&OmniActorCritic>,
     rng: &mut Rng,
     warm_start: Option<&OmniWarmStart>,
-) -> Result<(PlanResult, OmniWarmStart)> {
+) -> Result<(OmniPlanReport, OmniWarmStart)> {
     let pcfg = &config.planner;
     let (horizon, num_elites) = (pcfg.horizon, pcfg.num_elites);
     let mut ctx =
@@ -466,13 +510,16 @@ pub(crate) fn plan_cem<M: OmniModel>(
             (run, OmniWarmStart::CemContinuous { means: state.0 })
         }
     };
-    let res = finalize_plan(
+    let res = finalize_plan_report(
         "Cem",
         run.best_seq,
         run.best_return,
         run.best_survival,
+        run.best_critic_std,
+        run.best_flow_return_std,
         run.branches_evaluated,
         run.imagined_steps,
+        config,
     )?;
     Ok((res, ws))
 }
@@ -490,7 +537,7 @@ pub(crate) fn plan_mppi<M: OmniModel>(
     actor_critic: Option<&OmniActorCritic>,
     rng: &mut Rng,
     warm_start: Option<&OmniWarmStart>,
-) -> Result<(PlanResult, OmniWarmStart)> {
+) -> Result<(OmniPlanReport, OmniWarmStart)> {
     let pcfg = &config.planner;
     let horizon = pcfg.horizon;
     let mut ctx =
@@ -565,47 +612,62 @@ pub(crate) fn plan_mppi<M: OmniModel>(
         }
     };
 
-    let (cand_ret, cand_surv) = if let Some(pos) = run.last_sequences.iter().position(|s| *s == cand_seq) {
-        (run.last_returns[pos], run.last_survivals[pos])
-    } else {
-        let verify = evaluate_omni_trajectories(
-            ctx.engine,
-            ctx.root_state,
-            std::slice::from_ref(&cand_seq),
-            ctx.config,
-            ctx.scorer,
-            ctx.value_head,
-            ctx.actor_critic,
-            pcfg.iterations as u64,
-        )?;
-        run.imagined_steps = run.imagined_steps.saturating_add(verify.imagined_steps);
-        run.branches_evaluated = run.branches_evaluated.saturating_add(1);
-        (verify.returns[0], verify.survivals[0])
-    };
+    let (cand_ret, cand_surv, cand_critic_std, cand_flow_std) =
+        if let Some(pos) = run.last_sequences.iter().position(|s| *s == cand_seq) {
+            (
+                run.last_returns[pos],
+                run.last_survivals[pos],
+                run.last_critic_stds.as_ref().map(|v| v[pos]),
+                run.last_flow_return_stds.as_ref().map(|v| v[pos]),
+            )
+        } else {
+            let verify = evaluate_omni_trajectories(
+                ctx.engine,
+                ctx.root_state,
+                std::slice::from_ref(&cand_seq),
+                ctx.config,
+                ctx.scorer,
+                ctx.value_head,
+                ctx.actor_critic,
+                pcfg.iterations as u64,
+            )?;
+            run.imagined_steps = run.imagined_steps.saturating_add(verify.imagined_steps);
+            run.branches_evaluated = run.branches_evaluated.saturating_add(1);
+            (
+                verify.returns[0],
+                verify.survivals[0],
+                verify.critic_stds.as_ref().map(|v| v[0]),
+                verify.flow_return_stds.as_ref().map(|v| v[0]),
+            )
+        };
 
-    let (action_sequence, final_ret, final_surv) = if cand_ret >= run.best_return {
-        (cand_seq, cand_ret, cand_surv)
-    } else {
-        if let OmniWarmStart::MppiContinuous { nominal } = &mut ws {
-            let dim = nominal.first().map_or(0, Vec::len);
-            *nominal = run
-                .best_seq
-                .iter()
-                .map(|a| match a {
-                    Action::Continuous(v) => v.clone(),
-                    Action::Discrete(_) => vec![0.0; dim],
-                })
-                .collect();
-        }
-        (run.best_seq, run.best_return, run.best_survival)
-    };
-    let res = finalize_plan(
+    let (action_sequence, final_ret, final_surv, final_critic_std, final_flow_std) =
+        if cand_ret >= run.best_return {
+            (cand_seq, cand_ret, cand_surv, cand_critic_std, cand_flow_std)
+        } else {
+            if let OmniWarmStart::MppiContinuous { nominal } = &mut ws {
+                let dim = nominal.first().map_or(0, Vec::len);
+                *nominal = run
+                    .best_seq
+                    .iter()
+                    .map(|a| match a {
+                        Action::Continuous(v) => v.clone(),
+                        Action::Discrete(_) => vec![0.0; dim],
+                    })
+                    .collect();
+            }
+            (run.best_seq, run.best_return, run.best_survival, run.best_critic_std, run.best_flow_return_std)
+        };
+    let res = finalize_plan_report(
         "Mppi",
         action_sequence,
         final_ret,
         final_surv,
+        final_critic_std,
+        final_flow_std,
         run.branches_evaluated,
         run.imagined_steps,
+        config,
     )?;
     Ok((res, ws))
 }

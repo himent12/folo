@@ -150,6 +150,27 @@ impl ObjectAwareBranchScorer {
 
     /// Score a single branch's `(detections, image_hw = [height_px, width_px], reward)` in `f64`.
     pub fn score_branch(&self, detections: &[Detection], image_hw: [usize; 2], reward: f32) -> Result<f64> {
+        self.score_branch_with_reliability(detections, image_hw, reward, 1.0, false)
+    }
+
+    /// Score a single branch with risk-averse horizon reliability attenuation (`reliability` in
+    /// `[0.0, 1.0]`) and optional detection-confidence weighting (`confidence_weighted`).
+    ///
+    /// Optimistic object rewards (`Approach`, `AlignAxis`, `KeepVisible`) are scaled by
+    /// `reliability` (and by detection confidence when `confidence_weighted` is `true`), while
+    /// `Avoid` hazard penalties and `NeuralReward` remain at full conservative strength.
+    pub fn score_branch_with_reliability(
+        &self,
+        detections: &[Detection],
+        image_hw: [usize; 2],
+        reward: f32,
+        reliability: f64,
+        confidence_weighted: bool,
+    ) -> Result<f64> {
+        ensure_omni!(
+            reliability.is_finite() && (0.0..=1.0).contains(&reliability),
+            "ObjectAwareBranchScorer::score_branch_with_reliability: reliability ({reliability}) must be finite and in [0.0, 1.0]"
+        );
         let [img_h, img_w] = image_hw;
         ensure_omni!(
             !self.needs_detections || (img_h > 0 && img_w > 0),
@@ -169,20 +190,27 @@ impl ObjectAwareBranchScorer {
                     total += weight * f64::from(reward);
                 }
                 CompiledObjective::Approach { actor_id, target_id, weight } => {
-                    let Some((actor_idx, ax, ay)) = best_actor_center(detections, actor_id, inv_w, inv_h)
+                    let Some((actor_idx, ax, ay, actor_conf)) =
+                        best_actor_center(detections, actor_id, inv_w, inv_h)
                     else {
                         continue;
                     };
-                    let Some((_tx, _ty, dist)) = nearest_class_center(
+                    let Some((_tx, _ty, dist, target_conf)) = nearest_class_center(
                         detections, target_id, actor_idx, actor_id, ax, ay, inv_w, inv_h,
                     ) else {
                         continue;
                     };
                     let closeness = (1.0 - dist / std::f64::consts::SQRT_2).clamp(0.0, 1.0);
-                    total += weight * closeness;
+                    let scale = if confidence_weighted {
+                        reliability * actor_conf * target_conf
+                    } else {
+                        reliability
+                    };
+                    total += if scale == 1.0 { weight * closeness } else { weight * closeness * scale };
                 }
                 CompiledObjective::Avoid { actor_id, hazard_id, min_dist_norm, penalty_abs } => {
-                    let Some((actor_idx, ax, ay)) = best_actor_center(detections, actor_id, inv_w, inv_h)
+                    let Some((actor_idx, ax, ay, _actor_conf)) =
+                        best_actor_center(detections, actor_id, inv_w, inv_h)
                     else {
                         continue;
                     };
@@ -202,11 +230,12 @@ impl ObjectAwareBranchScorer {
                     }
                 }
                 CompiledObjective::AlignAxis { actor_id, target_id, axis, weight } => {
-                    let Some((actor_idx, ax, ay)) = best_actor_center(detections, actor_id, inv_w, inv_h)
+                    let Some((actor_idx, ax, ay, actor_conf)) =
+                        best_actor_center(detections, actor_id, inv_w, inv_h)
                     else {
                         continue;
                     };
-                    let Some((tx, ty, _dist)) = nearest_class_center(
+                    let Some((tx, ty, _dist, target_conf)) = nearest_class_center(
                         detections, target_id, actor_idx, actor_id, ax, ay, inv_w, inv_h,
                     ) else {
                         continue;
@@ -215,14 +244,23 @@ impl ObjectAwareBranchScorer {
                         OmniAxis::X => (ax - tx).abs(),
                         OmniAxis::Y => (ay - ty).abs(),
                     };
-                    total += weight * (1.0 - delta).clamp(0.0, 1.0);
+                    let align = (1.0 - delta).clamp(0.0, 1.0);
+                    let scale = if confidence_weighted {
+                        reliability * actor_conf * target_conf
+                    } else {
+                        reliability
+                    };
+                    total += if scale == 1.0 { weight * align } else { weight * align * scale };
                 }
                 CompiledObjective::KeepVisible { class_id, bonus } => {
-                    let visible = detections
+                    let best_conf = detections
                         .iter()
-                        .any(|d| d.class == class_id && d.score.is_finite() && bbox_is_finite(&d.bbox));
-                    if visible {
-                        total += bonus;
+                        .filter(|d| d.class == class_id && d.score.is_finite() && bbox_is_finite(&d.bbox))
+                        .map(|d| f64::from(d.score).clamp(0.0, 1.0))
+                        .fold(None, |acc: Option<f64>, s| Some(acc.map_or(s, |a| a.max(s))));
+                    if let Some(conf) = best_conf {
+                        let scale = if confidence_weighted { reliability * conf } else { reliability };
+                        total += if scale == 1.0 { bonus } else { bonus * scale };
                     }
                 }
             }
@@ -242,6 +280,19 @@ impl ObjectAwareBranchScorer {
         image_hw: [usize; 2],
         rewards: &[f32],
     ) -> Result<Vec<f64>> {
+        self.score_batch_with_reliability(branch_detections, image_hw, rewards, 1.0, false)
+    }
+
+    /// Score all `B` branches in a batch in `f64` with explicit horizon `reliability` attenuation
+    /// and optional detection-confidence weighting (`confidence_weighted`).
+    pub fn score_batch_with_reliability(
+        &self,
+        branch_detections: Option<&[Vec<Detection>]>,
+        image_hw: [usize; 2],
+        rewards: &[f32],
+        reliability: f64,
+        confidence_weighted: bool,
+    ) -> Result<Vec<f64>> {
         let b = rewards.len();
         if self.needs_detections {
             let dets = branch_detections.ok_or_else(|| {
@@ -255,9 +306,24 @@ impl ObjectAwareBranchScorer {
                 "ObjectAwareBranchScorer::score_batch: branch_detections len ({}) != rewards len ({b})",
                 dets.len()
             );
-            (0..b).map(|i| self.score_branch(&dets[i], image_hw, rewards[i])).collect()
+            (0..b)
+                .map(|i| {
+                    self.score_branch_with_reliability(
+                        &dets[i],
+                        image_hw,
+                        rewards[i],
+                        reliability,
+                        confidence_weighted,
+                    )
+                })
+                .collect()
         } else {
-            rewards.iter().map(|&r| self.score_branch(&[], image_hw, r)).collect()
+            rewards
+                .iter()
+                .map(|&r| {
+                    self.score_branch_with_reliability(&[], image_hw, r, reliability, confidence_weighted)
+                })
+                .collect()
         }
     }
 }
@@ -311,7 +377,7 @@ fn best_actor_center(
     actor_id: u32,
     inv_w: f64,
     inv_h: f64,
-) -> Option<(usize, f64, f64)> {
+) -> Option<(usize, f64, f64, f64)> {
     let mut best: Option<(usize, f32, f64, f64)> = None;
     for (idx, det) in detections.iter().enumerate() {
         if det.class != actor_id {
@@ -325,7 +391,7 @@ fn best_actor_center(
             _ => best = Some((idx, det.score, cx, cy)),
         }
     }
-    best.map(|(idx, _, cx, cy)| (idx, cx, cy))
+    best.map(|(idx, score, cx, cy)| (idx, cx, cy, f64::from(score).clamp(0.0, 1.0)))
 }
 
 /// Find the nearest detection of `target_id` to `(ax, ay)` by Euclidean distance in normalized
@@ -340,8 +406,8 @@ fn nearest_class_center(
     ay: f64,
     inv_w: f64,
     inv_h: f64,
-) -> Option<(f64, f64, f64)> {
-    let mut nearest: Option<(f64, f64, f64)> = None;
+) -> Option<(f64, f64, f64, f64)> {
+    let mut nearest: Option<(f64, f64, f64, f64)> = None;
     for (idx, det) in detections.iter().enumerate() {
         if det.class != target_id || (target_id == actor_id && idx == actor_idx) {
             continue;
@@ -353,8 +419,8 @@ fn nearest_class_center(
         let dy = ay - ty;
         let dist = (dx * dx + dy * dy).sqrt();
         match nearest {
-            Some((_, _, best_d)) if dist >= best_d => {}
-            _ => nearest = Some((tx, ty, dist)),
+            Some((_, _, best_d, _)) if dist >= best_d => {}
+            _ => nearest = Some((tx, ty, dist, f64::from(det.score).clamp(0.0, 1.0))),
         }
     }
     nearest

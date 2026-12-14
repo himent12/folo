@@ -23,7 +23,8 @@ use crate::rl::{
 use super::OmniPlannerConfig;
 use super::objectives::ObjectAwareBranchScorer;
 use super::scoring::{
-    OmniTrajectoryAccumulator, PolicyRolloutOutput, evaluate_omni_trajectories, should_emit_future,
+    BatchEvalOutput, OmniTrajectoryAccumulator, PolicyRolloutOutput, aggregate_replica_outputs,
+    evaluate_omni_trajectories, evaluate_omni_trajectories_single_replica, replica_seed, should_emit_future,
 };
 
 /// Move a small [`OmniPolicyDist`] to CPU in at most ONE `folo_gpu::download_many` submission so
@@ -359,6 +360,8 @@ pub(crate) fn evaluate_mixed_omni_trajectories<M: OmniModel>(
             sequences: Vec::new(),
             returns: Vec::new(),
             survivals: Vec::new(),
+            critic_stds: None,
+            flow_return_stds: None,
             imagined_steps: 0,
         });
     }
@@ -377,6 +380,8 @@ pub(crate) fn evaluate_mixed_omni_trajectories<M: OmniModel>(
             sequences: exp_sequences,
             returns: eval.returns,
             survivals: eval.survivals,
+            critic_stds: eval.critic_stds,
+            flow_return_stds: eval.flow_return_stds,
             imagined_steps: eval.imagined_steps,
         });
     };
@@ -390,6 +395,7 @@ pub(crate) fn evaluate_mixed_omni_trajectories<M: OmniModel>(
     let mut sequences = Vec::with_capacity(total);
     let mut returns = Vec::with_capacity(total);
     let mut survivals = Vec::with_capacity(total);
+    let mut critic_stds_all: Option<Vec<f64>> = None;
     let mut imagined_steps = 0usize;
     let mut step_actions: Vec<Action> = Vec::with_capacity(batch_size);
 
@@ -466,16 +472,61 @@ pub(crate) fn evaluate_mixed_omni_trajectories<M: OmniModel>(
             }
         }
 
-        let (chunk_r, chunk_s) = acc.finish_f64()?;
+        let done = acc.finish_f64()?;
         sequences.extend(pol_seqs);
         sequences.extend(exp_slice.iter().cloned());
-        returns.extend(chunk_r);
-        survivals.extend(chunk_s);
+        returns.extend(done.returns);
+        survivals.extend(done.survivals);
+        if let Some(cs) = done.critic_stds {
+            critic_stds_all.get_or_insert_with(|| Vec::with_capacity(total)).extend(cs);
+        }
         offset += chunk_len;
         chunk_idx += 1;
     }
 
-    Ok(PolicyRolloutOutput { sequences, returns, survivals, imagined_steps })
+    let replicas = config.uncertainty_replicas.max(1);
+    if replicas > 1 {
+        let mut outputs = Vec::with_capacity(replicas);
+        outputs.push(BatchEvalOutput {
+            returns,
+            survivals,
+            critic_stds: critic_stds_all,
+            flow_return_stds: None,
+            imagined_steps,
+        });
+        for rep in 1..replicas {
+            let mut rep_root = root_state.clone();
+            rep_root.seed = replica_seed(root_state.seed, iter_tag, rep);
+            outputs.push(evaluate_omni_trajectories_single_replica(
+                engine,
+                &rep_root,
+                &sequences,
+                config,
+                scorer,
+                value_head,
+                Some(ac),
+                iter_tag,
+            )?);
+        }
+        let agg = aggregate_replica_outputs(&outputs, config.flow_uncertainty_beta);
+        return Ok(PolicyRolloutOutput {
+            sequences,
+            returns: agg.returns,
+            survivals: agg.survivals,
+            critic_stds: agg.critic_stds,
+            flow_return_stds: agg.flow_return_stds,
+            imagined_steps: agg.imagined_steps,
+        });
+    }
+
+    Ok(PolicyRolloutOutput {
+        sequences,
+        returns,
+        survivals,
+        critic_stds: critic_stds_all,
+        flow_return_stds: None,
+        imagined_steps,
+    })
 }
 
 #[cfg(test)]

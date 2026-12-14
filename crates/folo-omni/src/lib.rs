@@ -56,7 +56,7 @@ pub use objective::{
     corrupt_target_frames, corrupt_target_frames_with_boxes, corrupt_target_frames_with_boxes_in_space,
     frame_box_to_occlusion_rect, jepa_future_feat_loss,
 };
-pub use planner::{ObjectAwareBranchScorer, OmniPlanner, OmniPlannerConfig};
+pub use planner::{ObjectAwareBranchScorer, OmniPlanReport, OmniPlanner, OmniPlannerConfig};
 #[cfg(not(target_arch = "wasm32"))]
 pub use rl::{
     DetectorMotionPolicy, OmniCollectReport, OmniRlEpisode, OmniRlTrainConfig, OmniRlTrainReport,

@@ -42,7 +42,10 @@ pub use entries::{
     CopyLastOmniEntry, OmniOracleEntry, StatelessOracleVisionEntry, frame_box_to_xyxy,
     frame_boxes_to_detections, frame_boxes_to_truths,
 };
-pub use eval::evaluate_omni_entry;
+pub use eval::{
+    DEFAULT_CALIBRATION_BINS, OmniCalibrationReport, compute_aurc, compute_auroc, compute_ece_brier,
+    evaluate_omni_calibration, evaluate_omni_entry,
+};
 pub use long_memory::{
     DEFAULT_LONG_MEMORY_DURATIONS, LONG_MEMORY_BENCH_VERSION, LongMemoryConfig, LongMemoryEntry,
     LongMemoryEpisode, LongMemoryFrame, LongMemoryHorizonScore, LongMemoryOccluder, LongMemoryRegime,
@@ -182,5 +185,13 @@ pub trait OmniEntry {
     /// Optional closed-loop MPC action selection returning `Ok(Some((action, plan_ms)))` for Axis 6.
     fn plan_action(&mut self, _ctx: &WorldRolloutContext, _env_name: &str) -> Result<Option<(Action, f64)>> {
         Ok(None)
+    }
+
+    /// Optional scalar epistemic/OOD uncertainty estimate (finite, larger = more uncertain)
+    /// emitted by the entry after its most recent observation or rollout step.
+    ///
+    /// Returning `None` (default) preserves full backward compatibility for existing implementors.
+    fn last_uncertainty(&self) -> Option<f64> {
+        None
     }
 }
