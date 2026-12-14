@@ -22,9 +22,9 @@ use serde::{Deserialize, Serialize};
 
 pub use procedural::{
     ContinuousControlMode, ProceduralActionBinding, ProceduralBackdrop, ProceduralContactEffect,
-    ProceduralContactRule, ProceduralEntitySpec, ProceduralEnv, ProceduralEnvSpec, ProceduralMotion,
-    ProceduralPlayerSpec, ProceduralRole, ProceduralRules, ProceduralShape, ProceduralSpawnRegion,
-    ProceduralTheme, ProceduralWall,
+    ProceduralContactRule, ProceduralDomainRandConfig, ProceduralEntitySpec, ProceduralEnv,
+    ProceduralEnvSpec, ProceduralMotion, ProceduralPlayerSpec, ProceduralRole, ProceduralRules,
+    ProceduralShape, ProceduralSpawnRegion, ProceduralTheme, ProceduralWall,
 };
 
 /// Core benchmark built-in synthetic world environment names.

@@ -9,6 +9,7 @@ pub mod import;
 pub mod loader;
 pub mod manifest;
 pub mod metrics;
+pub mod multi;
 pub mod pack;
 pub mod policy;
 pub mod ram_cache;
@@ -32,9 +33,9 @@ pub use dataset::{
 pub use env::{
     ALL_ENV_NAMES, ARCADE_ENV_NAMES, ContinuousControlMode, ENV_NAMES, EnvConfig, Environment,
     GAME_3D_ENV_NAMES, ProceduralActionBinding, ProceduralBackdrop, ProceduralContactEffect,
-    ProceduralContactRule, ProceduralEntitySpec, ProceduralEnv, ProceduralEnvSpec, ProceduralMotion,
-    ProceduralPlayerSpec, ProceduralRole, ProceduralRules, ProceduralShape, ProceduralSpawnRegion,
-    ProceduralTheme, ProceduralWall, create_env,
+    ProceduralContactRule, ProceduralDomainRandConfig, ProceduralEntitySpec, ProceduralEnv,
+    ProceduralEnvSpec, ProceduralMotion, ProceduralPlayerSpec, ProceduralRole, ProceduralRules,
+    ProceduralShape, ProceduralSpawnRegion, ProceduralTheme, ProceduralWall, create_env,
 };
 pub use import::{
     ActionLogMapping, TimestampAlignMode, TimestampUnit, VideoImportConfig, WorldImportConfig,
@@ -53,6 +54,7 @@ pub use metrics::{
     EntityTrack, l1, mean_tracking_error, motion_delta_error, motion_delta_l1, mse, psnr, ssim,
     track_entities_by_color, visibility_recall,
 };
+pub use multi::{DomainBalanceMode, MultiWorldDataset, merge_box_sidecars};
 pub use pack::{pack_frames_to_fep, pack_world, packed_world_len};
 pub use policy::{Policy, PolicyKind, ScriptedPolicy, expert_action};
 pub use ram_cache::{WorldRamCache, world_ram_cache_bytes, world_ram_cache_frame_bytes};

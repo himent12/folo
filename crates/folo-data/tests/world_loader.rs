@@ -84,6 +84,7 @@ fn deterministic_bit_exact_across_worker_counts() {
         hsv: [0.05, 0.3, 0.3],
         flip_lr: 0.5,
         flip_action_map: Some(FlipActionMap::Discrete { perm: vec![0, 2, 1] }),
+        ..SequenceAugmentConfig::default()
     };
     for (u8_frames, normalize) in [
         (false, FrameNormalize::ZeroToOne),
@@ -166,9 +167,9 @@ fn stride_padding_continuous_flip_center_crop_and_drop_last() {
         size: [16, 16],
         resize_mode: ResizeMode::CenterCrop,
         augment: Some(SequenceAugmentConfig {
-            hsv: [0.0; 3],
             flip_lr: 1.0,
             flip_action_map: Some(FlipActionMap::ContinuousNegate { dims: vec![0] }),
+            ..SequenceAugmentConfig::default()
         }),
         workers: 0,
         shuffle: false,

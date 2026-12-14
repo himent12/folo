@@ -251,21 +251,13 @@ impl WorldTrainConfig {
     }
 }
 
-/// True if `aug` enables any HSV jitter or horizontal flip augmentation.
+/// True if `aug` enables any pixel-space or horizontal flip augmentation.
 pub(super) fn is_augment_active(aug: &SequenceAugmentConfig) -> bool {
-    aug.hsv.iter().any(|&g| g > 0.0) || aug.flip_lr > 0.0
+    aug.is_active()
 }
 
 fn validate_augment_for_action(aug: &SequenceAugmentConfig, action: &WorldActionConfig) -> Result<()> {
-    for (name, g) in
-        [("augment hsv[0]", aug.hsv[0]), ("augment hsv[1]", aug.hsv[1]), ("augment hsv[2]", aug.hsv[2])]
-    {
-        check_finite_nonneg_f32(g, name)?;
-    }
-    check_unit_f32(aug.flip_lr, "augment flip_lr")?;
-    if aug.flip_lr > 0.0 && aug.flip_action_map.is_none() {
-        return Err(WorldError::Invalid("augment flip_lr > 0 requires an explicit flip_action_map".into()));
-    }
+    aug.validate_params().map_err(|e| WorldError::Invalid(e.to_string()))?;
     if let Some(map) = &aug.flip_action_map {
         match (action, map) {
             (WorldActionConfig::Discrete { num_actions }, FlipActionMap::Discrete { perm }) => {

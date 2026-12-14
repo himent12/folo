@@ -235,10 +235,13 @@ with `FrameNormalize::NegOneToOne` for pixel-space runs, or `LatentEpisodeCache`
   `cache_ram = true` decodes and resizes training episodes once into host RAM under FOLO's process-wide 80% memory
   budget (`world_ram_cache_bytes`), eliminating per-epoch PNG/JPEG decode overhead on disk-backed datasets.
 - **Temporally consistent sequence augmentation (`SequenceAugmentConfig`, `infer_flip_action_map`):**
-  `WorldTrainConfig::augment` applies consistent per-window HSV color jitter and action-mapped horizontal flips
-  (`FlipActionMap`, automatically inferred from discrete action names or continuous steering axes via
-  `folo_data::world::import::infer_flip_action_map`) to training windows only (never validation). Latent-space
-  pre-encoded training supports `flip_lr` with `flip_action_map` and rejects pixel-only HSV jitter.
+  `WorldTrainConfig::augment` applies consistent per-window HSV color jitter, brightness/contrast & white-balance
+  color-temperature LUTs, grayscale, 3×3 blur, Irwin-Hall sensor noise, pre-resize zoom/crop, constant-padded
+  translation (with exact `FrameBox` remapping/clipping), and action-mapped horizontal flips (`FlipActionMap`,
+  automatically inferred from discrete action names or continuous steering axes via
+  `folo_data::world::import::infer_flip_action_map`) to training windows only (never validation).
+  `SequenceAugmentConfig::domain_generalization()` provides a non-destructive unseen-venue preset. Latent-space
+  pre-encoded training supports `flip_lr` with `flip_action_map` and rejects pixel-space augmentations.
 - **Custom dataset importers (`folo_data::world::import`):** Real-world and custom RL/robotics recordings can be
   imported into packed `.fep` shards or loose `frames/` datasets via `import_frames_with_log` (single or multi-episode
   `frames/` + CSV/JSONL action logs with timestamp alignment), `import_video_with_log` (MP4/MKV/WebM/AVI via system

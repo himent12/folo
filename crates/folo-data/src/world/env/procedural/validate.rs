@@ -78,7 +78,11 @@ impl ProceduralEnvSpec {
         for (i, e) in self.entities.iter().enumerate() {
             validate_entity(i, e)?;
         }
-        validate_rules(&self.rules)
+        validate_rules(&self.rules)?;
+        if let Some(ref dr) = self.domain_rand {
+            dr.validate()?;
+        }
+        Ok(())
     }
 
     /// Returns the deterministic deduplicated ordered semantic class list:
@@ -287,6 +291,7 @@ impl ProceduralEnvSpec {
             walls: Vec::new(),
             entities,
             rules,
+            domain_rand: None,
         }
     }
 }

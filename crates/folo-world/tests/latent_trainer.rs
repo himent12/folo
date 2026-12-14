@@ -216,7 +216,7 @@ fn latent_world_trainer_converges_validates_and_resumes_bit_exactly() {
         WorldTrainer::new_latent(
             WorldTrainConfig {
                 model: pmodel.with_latent_channels(4),
-                augment: SequenceAugmentConfig { hsv: [0.05, 0.0, 0.0], flip_lr: 0.0, flip_action_map: None },
+                augment: SequenceAugmentConfig { hsv: [0.05, 0.0, 0.0], ..SequenceAugmentConfig::default() },
                 ..Default::default()
             },
             rvae,
@@ -240,15 +240,16 @@ fn cache_ram_augment_flip_action_map_and_vae_fingerprint_guards() {
         hsv: [0.05, 0.1, 0.1],
         flip_lr: 0.5,
         flip_action_map: Some(FlipActionMap::Discrete { perm: flip_perm.clone() }),
+        ..SequenceAugmentConfig::default()
     };
     let base_model = tiny_cfg(32, 2, 9);
     for bad_aug in [
-        SequenceAugmentConfig { hsv: [0.0; 3], flip_lr: 0.5, flip_action_map: None },
-        SequenceAugmentConfig { hsv: [-0.1, 0.0, 0.0], flip_lr: 0.0, flip_action_map: None },
+        SequenceAugmentConfig { flip_lr: 0.5, flip_action_map: None, ..SequenceAugmentConfig::default() },
+        SequenceAugmentConfig { hsv: [-0.1, 0.0, 0.0], ..SequenceAugmentConfig::default() },
         SequenceAugmentConfig {
-            hsv: [0.0; 3],
             flip_lr: 0.5,
             flip_action_map: Some(FlipActionMap::Discrete { perm: vec![0, 1] }),
+            ..SequenceAugmentConfig::default()
         },
     ] {
         assert!(
@@ -341,9 +342,9 @@ fn cache_ram_augment_flip_action_map_and_vae_fingerprint_guards() {
             seed: 51,
             save_dir: Some(dir.join("fp")),
             augment: SequenceAugmentConfig {
-                hsv: [0.0; 3],
                 flip_lr: 0.5,
                 flip_action_map: Some(FlipActionMap::Discrete { perm: flip_perm }),
+                ..SequenceAugmentConfig::default()
             },
             ..tiny_train_cfg(32, 2, 9, 1)
         },

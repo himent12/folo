@@ -671,9 +671,9 @@ fn synth_loader_padding_flip_cache_varying_dims_and_custom_validation() {
         SequenceLoaderConfig {
             load_boxes: true,
             augment: Some(SequenceAugmentConfig {
-                hsv: [0.0; 3],
                 flip_lr: 1.0,
                 flip_action_map: Some(FlipActionMap::Discrete { perm: vec![0, 1, 2, 4, 3, 6, 5, 8, 7] }),
+                ..SequenceAugmentConfig::default()
             }),
             ..base.clone()
         },

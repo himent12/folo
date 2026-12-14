@@ -343,9 +343,9 @@ mod tests {
             WorldVae::new(WorldVaeConfig::new(4, 4).with_base_channels(8).with_groups(4), &mut rng).unwrap();
         let cache = Arc::new(LatentEpisodeCache::build_with_flip(&ds, &vae, [32, 32], 4, true).unwrap());
         let aug = SequenceAugmentConfig {
-            hsv: [0.0; 3],
             flip_lr: 1.0,
             flip_action_map: Some(FlipActionMap::ContinuousNegate { dims: vec![0] }),
+            ..SequenceAugmentConfig::default()
         };
         let loader = LatentSequenceLoader::new(cache.clone(), 2, 2, 1, 1, aug, 123).unwrap();
         let batch = loader.epoch(0).next().unwrap().unwrap();

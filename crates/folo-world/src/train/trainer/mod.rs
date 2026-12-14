@@ -154,9 +154,9 @@ impl WorldTrainer {
     ) -> Result<()> {
         cfg.validate()?;
         validate_latent_vae_compat(&cfg.model, vae)?;
-        if cfg.augment.hsv.iter().any(|&g| g > 0.0) {
+        if cfg.augment.has_pixel_augment() {
             return Err(WorldError::Invalid(
-                "latent pre-encoded training does not support pixel-space HSV augmentation (set augment.hsv = [0.0, 0.0, 0.0])"
+                "latent pre-encoded training does not support pixel-space augmentation (disable hsv, photometric, noise, crop, and translate)"
                     .into(),
             ));
         }

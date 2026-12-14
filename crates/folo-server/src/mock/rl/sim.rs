@@ -217,6 +217,7 @@ pub(super) fn build_mock_generated_spec(
             ],
             goal_score: None,
         },
+        domain_rand: None,
     };
     let rationale = format!(
         "Targets {tier_label}-tier spatial perception and evasion under {} motion dynamics.",

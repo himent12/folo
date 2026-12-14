@@ -105,7 +105,11 @@ impl WorldRuns {
                     "flip_augment: horizontal flip augmentation could not be inferred for this dataset's action space",
                 )
             })?;
-            SequenceAugmentConfig { hsv: [0.0; 3], flip_lr: 0.5, flip_action_map: Some(map) }
+            SequenceAugmentConfig {
+                flip_lr: 0.5,
+                flip_action_map: Some(map),
+                ..SequenceAugmentConfig::default()
+            }
         } else {
             SequenceAugmentConfig::default()
         };

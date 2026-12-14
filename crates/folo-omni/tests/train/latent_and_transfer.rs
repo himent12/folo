@@ -212,9 +212,9 @@ fn latent_trainer_joint_self_supervised_flip_lr_val_and_resume() {
             mode: OmniTrainMode::WorldSelfSupervised,
             lr0: 2e-3,
             augment: SequenceAugmentConfig {
-                hsv: [0.0; 3],
                 flip_lr: 0.5,
                 flip_action_map: Some(FlipActionMap::Discrete { perm: vec![0, 1, 2, 4, 3, 6, 5, 8, 7] }),
+                ..SequenceAugmentConfig::default()
             },
             objective: OmniObjectiveConfig {
                 t_zero_prob: 1.0,
