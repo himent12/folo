@@ -27,6 +27,7 @@
 pub mod config;
 pub mod entries;
 pub mod eval;
+pub mod long_memory;
 pub mod readiness;
 pub mod stress;
 
@@ -42,6 +43,13 @@ pub use entries::{
     frame_boxes_to_detections, frame_boxes_to_truths,
 };
 pub use eval::evaluate_omni_entry;
+pub use long_memory::{
+    DEFAULT_LONG_MEMORY_DURATIONS, LONG_MEMORY_BENCH_VERSION, LongMemoryConfig, LongMemoryEntry,
+    LongMemoryEpisode, LongMemoryFrame, LongMemoryHorizonScore, LongMemoryOccluder, LongMemoryRegime,
+    LongMemoryReport, LongMemoryTarget, MAX_LONG_MEMORY_OBJECTS, OmniEntryLongMemoryAdapter,
+    PersistentSlotOracleBaseline, ShortBufferMemoryBaseline, StatelessMemoryBaseline, evaluate_long_memory,
+    generate_long_memory_episode,
+};
 pub use readiness::{
     DEFAULT_OCCLUSION_GAPS, DEFAULT_READINESS_RESOLUTIONS, DetectorKalmanTrackerEntry, KalmanTrackerConfig,
     OMNI_READINESS_ENGINE_VERSION, OmniReadinessConfig, apply_lighting_shift, evaluate_omni_readiness,
