@@ -13,6 +13,7 @@ use super::super::helpers::{
     check_wasm_gpu_readback, ensure_tight_dense, extract_perception_context_for_model, frame_for_perception,
     future_pyramid_pixel_hw, make_prepared_prior_tag, memory_dtype,
 };
+use super::super::multimodal::{MultiFutureForecast, MultiFutureForecaster};
 use super::super::preprocess::unmap_detections;
 use super::super::rollout::OmniRolloutState;
 use super::super::{
@@ -82,6 +83,25 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
             .collect();
         let _ = self.rollout.restore_state(&saved);
         res
+    }
+
+    /// Fork the live streaming state into an external [`MultiFutureForecaster`] (zero weight
+    /// cloning, zero mutation of `self`) and produce a clustered multimodal [`MultiFutureForecast`]
+    /// over `actions`.
+    pub fn anticipate_multimodal_with_engine(
+        &self,
+        forecaster: &mut MultiFutureForecaster<M>,
+        actions: &[Action],
+    ) -> Result<MultiFutureForecast> {
+        ensure_omni!(
+            self.initialized,
+            "TemporalDetectEngine::anticipate_multimodal_with_engine: call reset(initial_frame, seed) first"
+        );
+        check_wasm_gpu_readback(
+            self.rollout.device(),
+            "TemporalDetectEngine::anticipate_multimodal_with_engine",
+        )?;
+        forecaster.forecast_from_rollout_state(self.rollout.state(), actions)
     }
 
     /// Fork live state O(1), roll out `horizon` unconditioned future steps (using the CFG null

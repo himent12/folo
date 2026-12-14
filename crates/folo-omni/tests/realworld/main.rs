@@ -5,6 +5,7 @@ mod common;
 
 mod causal_autonomous;
 mod generalization_invariance;
+mod multi_future;
 mod nonsquare_aspect;
 mod omni_tracker;
 mod resolution_scaling;

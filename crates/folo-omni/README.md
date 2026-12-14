@@ -51,7 +51,13 @@ batched rollouts, and Object-Aware GPU MPC planning inside a single pure GroupNo
     `prepared_prior` plus zero-sync host `PersistentObjectSlot` coasting & re-identification across 5–30s occlusions),
     decoder-skipping action transitions (and memory-only bottleneck early exit when `use_predictive_fusion = false` or
     `emit_reward_done = false`), unified single-plan GPU `ForwardPlans::run_many` + single `download_many` execution,
-    and O(1)-forked multi-step `anticipate()`, `anticipate_unconditioned()`, and `anticipate_autonomous()`.
+    O(1)-forked multi-step `anticipate()`, `anticipate_unconditioned()`, `anticipate_autonomous()`, and zero-mutation
+    multimodal forecasting via `anticipate_multimodal_with_engine()`.
+  - **`MultiFutureForecaster`**: first-class stochastic multimodal future forecasting engine over any `OmniModel`
+    supporting antithetic `(z0, -z0)` noise pairing (`FutureNoiseStrategy::Antithetic`) reusing cached GPU
+    `ForwardPlans`, committed `x_1` (`c_last`) batched detection decoding (`FutureDecodeSource::ResolvedFrame`,
+    eliminating `t <= 0.5` half-commitment blur), strict anti-collapse config validation, deterministic zero-`libm`
+    medoid trajectory clustering (`OutcomeMode`), and per-horizon ensemble consensus (`HorizonConsensus`).
   - **`OmniReflexRunner`**: zero-weight-duplication, single-plan 60+ Hz reflex runtime (System-1) compiling
     `u8 RGB -> [-1,1] -> encoder -> neck -> optional cached PredictiveFusionGate -> detect_head + GPU candidates ->
     GeoSpatial RL features -> OmniActorCritic` into one cached `ForwardPlans::run_many` command list and one
@@ -133,7 +139,8 @@ batched rollouts, and Object-Aware GPU MPC planning inside a single pure GroupNo
     `temporal_prior_grad` through `PredictiveFusionGate`), suffix-only current-action dropout
     (`current_action_drop_prob`), causal `ActionPriorHead` supervision (`action_prior_loss_weight`), optional **shortcut
     self-consistency**, and **auxiliary symlog reward & done** losses (plus curated `OmniObjectiveConfig::sota()`,
-    `sota_v2()`, and `long_horizon_memory()` presets).
+    `sota_v2()`, `long_horizon_memory()`, and multimodal-preserving `multimodal()` presets, and multi-step stochastic
+    Self-Forcing via `self_forcing_ode_steps`).
   - **`OmniTrainer`** supporting pixel-space (`new_world`, `new_vision`) and first-class latent-space (`new_latent`,
     `new_latent_from_cache`, `resume_latent`, `into_best_latent_model` over `folo_world::LatentEpisodeCache` +
     synchronized `WorldBoxSidecar` boxes) in `Joint`, `VisionOnly`, and `WorldSelfSupervised` modes with WSD schedule,
@@ -177,7 +184,7 @@ batched rollouts, and Object-Aware GPU MPC planning inside a single pure GroupNo
 | [src/engine/reflex/gpu_plan.rs](src/engine/reflex/gpu_plan.rs) | Single-plan GPU `ForwardPlans::run_many` + single `download_many` execution (including zero-extra-sync surprise telemetry) for `OmniReflexRunner::step` |
 | [src/engine/rollout.rs](src/engine/rollout.rs) | `OmniRolloutEngine`, `OmniRolloutState`, `OmniRolloutStep` (`ForwardPlans::run_many` + planned `anticipated_detections` + packed reward/done readback) |
 | [src/engine/temporal_detect/mod.rs](src/engine/temporal_detect/mod.rs) | `TemporalDetectEngine`, `TemporalDetectOutput`, `AnticipatedStep`, optional `OmniTracker` tracking, reliability gating, `emit_anticipated` / `emit_reward_done` / persistence toggles, and eager/CPU execution |
-| [src/engine/temporal_detect/anticipate.rs](src/engine/temporal_detect/anticipate.rs) | Multi-step O(1)-forked anticipation (`anticipate`, `anticipate_unconditioned`, `anticipate_autonomous`, `anticipate_calibrated`) and eager prior/memory transition helpers |
+| [src/engine/temporal_detect/anticipate.rs](src/engine/temporal_detect/anticipate.rs) | Multi-step O(1)-forked anticipation (`anticipate`, `anticipate_unconditioned`, `anticipate_autonomous`, `anticipate_calibrated`, `anticipate_multimodal_with_engine`) and eager prior/memory transition helpers |
 | [src/engine/temporal_detect/persistence.rs](src/engine/temporal_detect/persistence.rs) | `TemporalPersistenceConfig`, `PersistentObjectSlot`, and deterministic host-side `PersistentSlotBank` occlusion coasting & re-ID |
 | [src/engine/temporal_detect/gpu_plan.rs](src/engine/temporal_detect/gpu_plan.rs) | Unified single-plan GPU `ForwardPlans::run_many` + single `download_many` execution (including zero-extra-sync surprise telemetry) for `TemporalDetectEngine::detect_next` |
 | [src/engine/tracker.rs](src/engine/tracker.rs) | `OmniTrackConfig`, `OmniTracker`: world-prior-guided multi-object tracker linking `ByteTracker` with `FuturePyramid` anticipated detections across nonlinear turns and occlusions |
@@ -185,6 +192,8 @@ batched rollouts, and Object-Aware GPU MPC planning inside a single pure GroupNo
 | [src/engine/batched/step.rs](src/engine/batched/step.rs) | Batched step execution (`step_batch_inner`): Stage-1 `FullEncode` / `FuturePyramidReuse` prior planning and Stage-2 dynamics ODE replay |
 | [src/engine/batched/helpers.rs](src/engine/batched/helpers.rs) | Context shape, state validation/broadcast helpers, and `broadcast_root` / `FuturePyramidReuse` `perception_plans` runners |
 | [src/engine/batched/state.rs](src/engine/batched/state.rs) | `BatchedPriorMode`, `BatchedOmniState`, `BatchedOmniStep`, and tamper-proof `FuturePyramidTag` / `PrevFutureF3Tag` provenance tags |
+| [src/engine/multimodal/mod.rs](src/engine/multimodal/mod.rs) | `MultiFutureForecaster`, `MultiFutureConfig`, `MultiFutureForecast`, `FutureNoiseStrategy` (`Independent`/`Antithetic`), `FutureDecodeSource` (`ResolvedFrame`/`FuturePyramid`), and `sample_initial_noise` |
+| [src/engine/multimodal/cluster.rs](src/engine/multimodal/cluster.rs) | Zero-`libm`, `wasm32`-clean `trajectory_distance`, deterministic medoid `cluster_trajectories` (`OutcomeMode`), `compute_horizon_consensus` (`HorizonConsensus`), and `compute_latent_spread` |
 | [src/planner/mod.rs](src/planner/mod.rs) | `OmniPlannerConfig` (`fast_future_prior`, `fast_future_rl_features`, risk-averse uncertainty & reliability knobs), `OmniPlanReport`, and `OmniPlanner` with zero-shot objective switching, `OmniActorCritic` policy guidance, and warm-start shifting |
 | [src/planner/mixed.rs](src/planner/mixed.rs) | Unified single-batch mixed Policy + Exploratory rollout evaluator (`evaluate_mixed_omni_trajectories`) with multi-replica LCB aggregation, `B = 1` `RootPolicyCache`, and mode-aware `FuturePyramid` RL feature extractors |
 | [src/planner/objectives.rs](src/planner/objectives.rs) | `ObjectAwareBranchScorer` validating and scoring `folo_api::OmniPlanObjective` in `f64`, including `score_branch_with_reliability` (conservative `Avoid` asymmetry) |
@@ -218,7 +227,7 @@ batched rollouts, and Object-Aware GPU MPC planning inside a single pure GroupNo
 | [src/uncertainty/surprise.rs](src/uncertainty/surprise.rs) | Per-level relative surprise, `SurpriseTracker`, blackout vs. prior-mismatch separation, and zero-sync on-device reliability gating |
 | [src/uncertainty/ensemble.rs](src/uncertainty/ensemble.rs) | `sample_next_frame_omni_ensemble`, `OmniEnsembleOutput`, latent/`FuturePyramid` dispersion, reward std, and terminal BALD mutual information |
 | [src/uncertainty/calibration.rs](src/uncertainty/calibration.rs) | `fit_temperature_binary`, `fit_horizon_decay`, `fit_conformal_threshold`, `dfl_box_uncertainty`, and `calibrate_detections` |
-| [src/objective/config.rs](src/objective/config.rs) | `OmniObjectiveConfig`, `OmniObjectiveConfig::sota()`, `sota_v2()`, and `long_horizon_memory()` hyperparameters & validation |
+| [src/objective/config.rs](src/objective/config.rs) | `OmniObjectiveConfig`, `OmniObjectiveConfig::sota()`, `sota_v2()`, `long_horizon_memory()`, and `multimodal()` presets & validation |
 | [src/objective/assemble.rs](src/objective/assemble.rs) | Total loss assembly and packed on-device `OmniLossTensors` aggregation (`det_weight_scale` support for adaptive task balance) |
 | [src/objective/subcell.rs](src/objective/subcell.rs) | Optional bilinear center targets for tiny objects on the current P3 grid |
 | [src/objective/flow_losses.rs](src/objective/flow_losses.rs), [src/objective/flow_losses_tests.rs](src/objective/flow_losses_tests.rs) | 2-octave spectral Laplacian pyramid flow loss, two-point Straight-Flow trajectory rectification, Vision → World `scale_grad` soft prior gradient scaling, and unit tests |
@@ -259,6 +268,7 @@ batched rollouts, and Object-Aware GPU MPC planning inside a single pure GroupNo
 | [tests/realworld/main.rs](tests/realworld/main.rs) | Real-world Omni tests in one binary. Run a single topic with `cargo test -p folo-omni --test realworld teacher_distill::`. |
 | [tests/realworld/causal_autonomous.rs](tests/realworld/causal_autonomous.rs) | Causal `ActionPriorHead` finite-diff `grad_check` & zero-leakage, suffix-only dropout, CFG null bypass parity, `.folo` round-trip, `TemporalDetectEngine::anticipate_autonomous` isolation, and deterministic convergence |
 | [tests/realworld/generalization_invariance.rs](tests/realworld/generalization_invariance.rs) | Appearance-normalized `ObjectPriorInjector` `.folo` spec-1 round-trip and training-only `MixStyle` pixel/latent `OmniObjective` wiring tests |
+| [tests/realworld/multi_future.rs](tests/realworld/multi_future.rs) | Integration tests for `MultiFutureForecaster` config validation, antithetic `(z0, -z0)` symmetry & GPU `ForwardPlans` replay, synthetic bimodal 50/50 mode clustering & consensus, `TemporalDetectEngine::anticipate_multimodal_with_engine` state immutability, `OmniObjectiveConfig::multimodal()`, and `self_forcing_ode_steps` |
 | [tests/realworld/nonsquare_aspect.rs](tests/realworld/nonsquare_aspect.rs) | End-to-end non-square landscape (`[96, 64]`, `[128, 64]`, `[256, 128]`) & portrait (`[64, 96]`, `[128, 256]`) tests for `FoloOmniModel`, `LatentOmniModel`, X-vs-Y anchor/box decoding, rollout/batched/temporal/reflex engines, corner-box objective/trainer, `.folo` round-trips, and GPU `ForwardPlans` replay |
 | [tests/realworld/omni_tracker.rs](tests/realworld/omni_tracker.rs) | World-prior-guided `OmniTracker` nonlinear bounce-behind-occluder re-ID proof, empty-prior bit-identical `ByteTracker` parity, and `TemporalDetectEngine`/`OmniReflexRunner` stable track-ID wiring |
 | [tests/realworld/resolution_scaling.rs](tests/realworld/resolution_scaling.rs) | SPD stem + windowed 2-D RoPE attention (`grad_check`, non-square, `.folo` round-trip), decoupled `pixel_perception` `d4` latent dynamics, and `1920×1080` / `1280×720` letterbox/unletterbox streaming tests |

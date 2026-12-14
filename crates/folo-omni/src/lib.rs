@@ -31,10 +31,13 @@ pub mod uncertainty;
 pub use config::{OmniModelConfig, OmniScale, OmniScaleSpec};
 pub use engine::{
     AnticipatedStep, AutonomousForecastMode, BatchedOmniRolloutEngine, BatchedOmniState, BatchedOmniStep,
-    BatchedPriorMode, MAX_PERSISTENCE_OCCLUDED_FRAMES, MAX_PERSISTENCE_SLOTS, OmniModel, OmniReflexRunner,
+    BatchedPriorMode, ClassHorizonConsensus, FutureBranch, FutureDecodeSource, FutureNoiseStrategy,
+    FutureStepSample, HorizonConsensus, MAX_PERSISTENCE_OCCLUDED_FRAMES, MAX_PERSISTENCE_SLOTS,
+    MultiFutureConfig, MultiFutureForecast, MultiFutureForecaster, OmniModel, OmniReflexRunner,
     OmniResizePolicy, OmniRolloutEngine, OmniRolloutState, OmniRolloutStep, OmniSampleOutput,
-    OmniTrackConfig, OmniTracker, PersistentObjectSlot, ReflexOutput, TemporalDetectEngine,
-    TemporalDetectOutput, TemporalPersistenceConfig, sample_next_frame_omni,
+    OmniTrackConfig, OmniTracker, OutcomeMode, PersistentObjectSlot, ReflexOutput, TemporalDetectEngine,
+    TemporalDetectOutput, TemporalPersistenceConfig, cluster_trajectories, compute_horizon_consensus,
+    compute_latent_spread, sample_initial_noise, sample_next_frame_omni, trajectory_distance,
 };
 pub use error::{OmniError, Result};
 pub use io::{

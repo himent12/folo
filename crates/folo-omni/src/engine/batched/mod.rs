@@ -180,6 +180,11 @@ impl<M: OmniModel> BatchedOmniRolloutEngine<M> {
         Ok(())
     }
 
+    /// Update the base Philox seed on the current batched state.
+    pub(crate) fn set_seed(&mut self, seed: u64) {
+        self.state.seed = seed;
+    }
+
     /// Active noise sharing strategy (`Shared` CRN by default).
     pub fn noise_mode(&self) -> BatchedNoiseMode {
         self.noise_mode
@@ -577,7 +582,7 @@ impl<M: OmniModel> BatchedOmniRolloutEngine<M> {
         actions: &[Action],
         cfg: &SampleConfig,
     ) -> Result<BatchedOmniStep> {
-        self.step_batch_inner(actions, cfg, true, true)
+        self.step_batch_inner(actions, cfg, true, true, None)
     }
 
     /// Advance all `B` trajectories in latent space **without** calling `SpatialCodec::decode`
@@ -593,7 +598,7 @@ impl<M: OmniModel> BatchedOmniRolloutEngine<M> {
         actions: &[Action],
         cfg: &SampleConfig,
     ) -> Result<BatchedOmniStep> {
-        self.step_batch_inner(actions, cfg, false, true)
+        self.step_batch_inner(actions, cfg, false, true, None)
     }
 
     /// Advance all `B` trajectories in latent space with explicit `emit_future` control (skipping
@@ -604,7 +609,7 @@ impl<M: OmniModel> BatchedOmniRolloutEngine<M> {
         cfg: &SampleConfig,
         emit_future: bool,
     ) -> Result<BatchedOmniStep> {
-        self.step_batch_inner(actions, cfg, false, emit_future)
+        self.step_batch_inner(actions, cfg, false, emit_future, None)
     }
 
     /// Roll out a horizon of batched action slices, decoding RGB frames at every step.
@@ -635,7 +640,7 @@ impl<M: OmniModel> BatchedOmniRolloutEngine<M> {
     pub fn step_batch_unconditioned_with_config(&mut self, cfg: &SampleConfig) -> Result<BatchedOmniStep> {
         let use_history = self.model.supports_action_history() && self.model.config().context_len > 1;
         let null_tensor = self.null_action_batch_tensor(self.state.batch_size, use_history)?;
-        self.step_batch_tensor_inner(null_tensor, cfg, true, true, false)
+        self.step_batch_tensor_inner(null_tensor, cfg, true, true, false, None)
     }
 
     /// Advance all `B` parallel trajectories by one unconditioned step in latent space without
@@ -644,7 +649,7 @@ impl<M: OmniModel> BatchedOmniRolloutEngine<M> {
         let cfg = self.sample_cfg;
         let use_history = self.model.supports_action_history() && self.model.config().context_len > 1;
         let null_tensor = self.null_action_batch_tensor(self.state.batch_size, use_history)?;
-        self.step_batch_tensor_inner(null_tensor, &cfg, false, true, false)
+        self.step_batch_tensor_inner(null_tensor, &cfg, false, true, false, None)
     }
 
     /// Advance all `B` parallel trajectories by one autonomous action-free step under `mode`
@@ -659,7 +664,7 @@ impl<M: OmniModel> BatchedOmniRolloutEngine<M> {
         };
         let cfg = self.sample_cfg;
         let action_tensor = self.predict_batch_autonomous_action_tensor(sampling)?;
-        self.step_batch_tensor_inner(action_tensor, &cfg, true, true, true)
+        self.step_batch_tensor_inner(action_tensor, &cfg, true, true, true, None)
     }
 
     /// Roll out `horizon` autonomous action-free batched steps under `mode`.

@@ -8,13 +8,13 @@ use folo_world::apply_context_noise;
 
 use super::occlusion::SustainedOcclusionState;
 use super::{
-    PrevN3Cache, UnpackedOmniStep, extract_step_boxes, interior_ep_start_slots, merge_rows_at_lanes,
-    pack_action_window, push_context_frames, u32_idx_on,
+    PrevN3Cache, UnpackedOmniStep, extract_step_boxes, integrate_self_forcing_euler, interior_ep_start_slots,
+    merge_rows_at_lanes, pack_action_window, push_context_frames, u32_idx_on,
 };
 use crate::config::OmniModelConfig;
 use crate::error::{Result, ensure_omni};
 use crate::model::ops::match_dtype;
-use crate::model::{FoloOmniModel, OmniPerceptionContext, OmniVelocityOpts};
+use crate::model::{FoloOmniModel, OmniPerceptionContext};
 use crate::objective::{
     OmniLossTensors, OmniObjective, SpanOcclusionOverride, StepPerceptionReuse, apply_current_action_dropout,
 };
@@ -29,9 +29,11 @@ pub(in crate::train) struct OmniBpttOptions {
     pub use_boxes: bool,
     pub self_forcing_prob: f32,
     pub self_forcing_action_drop_prob: f32,
+    pub self_forcing_ode_steps: usize,
     pub context_noise_std: f32,
     pub o2m_w: f32,
     pub det_loss_scale: f32,
+    pub amp: bool,
     pub device: Device,
 }
 
@@ -230,6 +232,8 @@ pub(in crate::train) fn compute_omni_bptt_microbatch(
                         &bnd_lanes,
                         k + 1 < bptt_steps,
                         opts.self_forcing_action_drop_prob,
+                        opts.self_forcing_ode_steps,
+                        opts.amp,
                         rng,
                     )?;
                     step_data.ctx = next_ctx;
@@ -620,6 +624,8 @@ fn apply_bptt_self_forcing(
     boundary_lanes: &[u32],
     want_next_n3: bool,
     sf_action_drop_prob: f32,
+    ode_steps: usize,
+    amp: bool,
     rng: &mut Rng,
 ) -> Result<(Tensor, Option<PrevN3Cache>, Tensor)> {
     let (b, cc, h, w) = gt_ctx.dims4()?;
@@ -648,8 +654,6 @@ fn apply_bptt_self_forcing(
             )
         };
 
-        let t_zero = Tensor::zeros_with([k_sel], DType::F32, device)?;
-        let tau_zero = Tensor::zeros_with([k_sel], DType::F32, device)?;
         let z0 = Tensor::randn_on([k_sel, c_z, h, w], 0.0, 1.0, DType::F32, device, rng)?;
         let in_act =
             apply_current_action_dropout(&in_act, &cfg.action, k_sel, l, sf_action_drop_prob, device, rng)?;
@@ -667,15 +671,16 @@ fn apply_bptt_self_forcing(
         } else {
             None
         };
-        let pred = model.predict_velocity_omni_opts(
+        let x_self = integrate_self_forcing_euler(
+            model,
             &z0,
             &in_ctx,
-            &t_zero,
-            &tau_zero,
             &in_act,
             in_h.as_ref(),
             pctx.as_ref(),
-            OmniVelocityOpts { emit_future: false, compute_reward_done: false },
+            ode_steps,
+            cfg.latent_space,
+            amp,
         )?;
         let next_cache = if want_next_n3 && l >= 2 {
             pctx.map(|c| PrevN3Cache::from_selected(c.n3, selected_lanes, boundary_lanes, b))
@@ -684,8 +689,6 @@ fn apply_bptt_self_forcing(
         };
 
         let frame = with_autocast(false, || -> Result<Tensor> {
-            let v_f32 = match_dtype(&pred.velocity, DType::F32)?;
-            let x_self = if cfg.latent_space { z0.add(&v_f32)? } else { z0.add(&v_f32)?.clamp(-1.0, 1.0)? };
             if all_selected {
                 Ok(x_self)
             } else {
@@ -803,6 +806,8 @@ mod tests {
             &[1],
             false,
             0.0,
+            1,
+            false,
             &mut Rng::seed(9),
         )
         .unwrap();
@@ -921,6 +926,8 @@ mod tests {
             &[1],
             false,
             1.0,
+            1,
+            false,
             &mut Rng::seed(745),
         )
         .unwrap();
@@ -954,6 +961,8 @@ mod tests {
             &[],
             false,
             1.0,
+            1,
+            false,
             &mut Rng::seed(746),
         )
         .unwrap();
