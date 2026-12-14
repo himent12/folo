@@ -639,7 +639,7 @@ impl<M: OmniModel> OmniRolloutEngine<M> {
                 u64::from(has_memory),
                 1u64, // emit_future
                 u64::from(has_prev_n3),
-                u64::from(action.is_none()),
+                u64::from(!allow_cfg),
             ];
             let slot_key = (plan_key, h, w);
             let externals = &self.externals;
