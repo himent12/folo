@@ -257,6 +257,7 @@ impl OmniEntry for OmniOracleEntry {
             anticipated_detections: dets,
             reward: Some(out.reward),
             done: Some(out.done),
+            predicted_action: None,
             step_ms: 0.25,
         })
     }
@@ -334,8 +335,24 @@ impl OmniEntry for CopyLastOmniEntry {
             anticipated_detections: Vec::new(),
             reward: Some(0.0),
             done: Some(DoneFlag::Running),
+            predicted_action: None,
             step_ms: 0.05,
         })
+    }
+
+    fn step_rollout_autonomous(&mut self) -> Result<Option<OmniStepOut>> {
+        let frame = self.last_frame.clone().ok_or_else(|| {
+            OmniBenchError::Entry("CopyLastOmniEntry::step_rollout_autonomous called before reset".into())
+        })?;
+        Ok(Some(OmniStepOut {
+            frame: Some(frame),
+            detections: Vec::new(),
+            anticipated_detections: Vec::new(),
+            reward: Some(0.0),
+            done: Some(DoneFlag::Running),
+            predicted_action: None,
+            step_ms: 0.05,
+        }))
     }
 
     fn fork(&self) -> Option<Box<dyn OmniEntry>> {
@@ -393,6 +410,7 @@ impl OmniEntry for StatelessOracleVisionEntry {
             anticipated_detections: Vec::new(),
             reward: None,
             done: None,
+            predicted_action: None,
             step_ms: 0.0,
         })
     }

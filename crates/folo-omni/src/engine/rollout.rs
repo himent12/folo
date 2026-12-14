@@ -189,7 +189,7 @@ pub struct OmniRolloutEngine<M: OmniModel> {
     state: OmniRolloutState,
     plans: ForwardPlans,
     plans_enabled: AtomicBool,
-    slot_masks: HashMap<([u64; 15], usize, usize), u16>,
+    slot_masks: HashMap<([u64; 16], usize, usize), u16>,
     externals: Vec<Tensor>,
     discrete_actions: Vec<Tensor>,
     device: Device,
@@ -636,6 +636,7 @@ impl<M: OmniModel> OmniRolloutEngine<M> {
                 u64::from(has_memory),
                 1u64, // emit_future
                 u64::from(has_prev_n3),
+                u64::from(action.is_none()),
             ];
             let slot_key = (plan_key, h, w);
             let externals = &self.externals;

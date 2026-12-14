@@ -88,6 +88,8 @@ pub(super) fn bench(args: OmniBenchArgs, out: Out) -> Result<(), CliError> {
         seed: args.seed,
         eval_mpc_episodes: args.mpc_episodes,
         continuous,
+        eval_autonomous_forecast: args.eval_autonomous,
+        eval_passive_stress: args.eval_passive_stress,
         ..OmniBenchConfig::default()
     };
 
@@ -128,11 +130,48 @@ pub(super) fn bench(args: OmniBenchArgs, out: Out) -> Result<(), CliError> {
             st.condition, st.severity, st.temporal_map50, st.recall
         ));
     }
+    for st in &report.passive_stress_detection {
+        let delta = st.recovery_delta_map50.map_or_else(|| "n/a".into(), |d| format!("{d:+.3}"));
+        out.human(format!(
+            "  axis 2b passive  {}:{}  temporal mAP50 {:.3}  delta {delta}  R {:.3}",
+            st.condition, st.severity, st.temporal_map50, st.recall
+        ));
+    }
     for fc in &report.forecast {
         out.human(format!(
             "  axis 3 forecast  +{}  mAP50 {:.3}  mAP50-95 {:.3}  R {:.3}",
             fc.horizon, fc.map50, fc.map50_95, fc.recall
         ));
+    }
+    if !report.autonomous_forecast.is_empty() || report.autonomous_world.is_some() {
+        out.human("  axis 3 vs 3b     Oracle Actions vs Action-Free Autonomous Forecast");
+        for afc in &report.autonomous_forecast {
+            let oracle_gap = report
+                .forecast
+                .iter()
+                .find(|f| f.horizon == afc.horizon)
+                .map(|o| format!("  oracle {:.3}  gap {:+.3}", o.map50, o.map50 - afc.map50))
+                .unwrap_or_default();
+            out.human(format!(
+                "  axis 3b auto     +{}  mAP50 {:.3}  mAP50-95 {:.3}  R {:.3}{oracle_gap}",
+                afc.horizon, afc.map50, afc.map50_95, afc.recall
+            ));
+        }
+        if let Some(ref aw) = report.autonomous_world {
+            let psnr1 = aw.psnr_1.map_or_else(|| "n/a".into(), |v| format!("{v:.2} dB"));
+            let cl_delta = aw.copy_last_delta_psnr.map_or_else(|| "n/a".into(), |v| format!("{v:+.2} dB"));
+            let gap_h1 = aw.oracle_gap_map50_h1.map_or_else(|| "n/a".into(), |v| format!("{v:+.3}"));
+            let gap_mean = aw.oracle_gap_map50_mean.map_or_else(|| "n/a".into(), |v| format!("{v:+.3}"));
+            let act_str = match (aw.action_forecast_accuracy, aw.action_forecast_mae) {
+                (Some(acc), _) => format!("  ActAcc {acc:.3}"),
+                (None, Some(mae)) => format!("  ActMAE {mae:.3}"),
+                (None, None) => String::new(),
+            };
+            out.human(format!(
+                "  axis 3b world    PSNR1 {psnr1}  dCopyLast {cl_delta}  SSIM1 {:.3}  OracleGap(h1 {gap_h1}, mean {gap_mean}){act_str}",
+                aw.ssim_1
+            ));
+        }
     }
     let psnr1 = report.world.psnr_1.map_or_else(|| "n/a".into(), |v| format!("{v:.2} dB"));
     let acs = report.world.acs_accuracy.map_or_else(|| "n/a".into(), |v| format!("{v:.3}"));

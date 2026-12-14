@@ -11,7 +11,8 @@ use folo_bench::world::WorldRolloutContext;
 use folo_data::Image;
 use folo_data::world::{Action, ActionSpace};
 use folo_omni::{
-    FoloOmniModel, OmniModel, OmniPlanner, OmniPlannerConfig, OmniRolloutEngine, TemporalDetectEngine,
+    FoloOmniModel, OmniModel, OmniPlanner, OmniPlannerConfig, OmniRolloutEngine, OmniRolloutStep,
+    TemporalDetectEngine,
 };
 use folo_vision::model::v2::DEFAULT_IOU_FUSION_ALPHA;
 use folo_vision::nms::{Detection, NmsConfig};
@@ -154,6 +155,27 @@ impl FoloOmniBenchEntry {
         self.temporal_primed = true;
         Ok(())
     }
+    fn finish_rollout_step(&self, step: OmniRolloutStep, t0: Instant) -> BenchResult<OmniStepOut> {
+        let frame = step.frame_image().map_err(entry_err)?;
+        let mut anticipated_detections = step
+            .anticipated_detections(self.model.omni_model(), &self.nms, self.iou_alpha)
+            .map_err(entry_err)?;
+        self.remap_detections(&mut anticipated_detections);
+        if let Some(ref ctx) = self.last_ctx {
+            self.scale_detections_to(&mut anticipated_detections, ctx.env_config.resolution);
+        }
+        let (reward, done) = (step.reward().map_err(entry_err)?, step.done().map_err(entry_err)?);
+        let step_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        Ok(OmniStepOut {
+            frame: Some(frame),
+            detections: Vec::new(),
+            anticipated_detections,
+            reward,
+            done,
+            predicted_action: None,
+            step_ms,
+        })
+    }
 }
 
 impl OmniEntry for FoloOmniBenchEntry {
@@ -198,24 +220,13 @@ impl OmniEntry for FoloOmniBenchEntry {
     fn step_rollout(&mut self, action: &Action) -> BenchResult<OmniStepOut> {
         let t0 = Instant::now();
         let step = self.rollout.step(action).map_err(entry_err)?;
-        let frame = step.frame_image().map_err(entry_err)?;
-        let mut anticipated_detections = step
-            .anticipated_detections(self.model.omni_model(), &self.nms, self.iou_alpha)
-            .map_err(entry_err)?;
-        self.remap_detections(&mut anticipated_detections);
-        if let Some(ref ctx) = self.last_ctx {
-            self.scale_detections_to(&mut anticipated_detections, ctx.env_config.resolution);
-        }
-        let (reward, done) = (step.reward().map_err(entry_err)?, step.done().map_err(entry_err)?);
-        let step_ms = t0.elapsed().as_secs_f64() * 1000.0;
-        Ok(OmniStepOut {
-            frame: Some(frame),
-            detections: Vec::new(),
-            anticipated_detections,
-            reward,
-            done,
-            step_ms,
-        })
+        self.finish_rollout_step(step, t0)
+    }
+
+    fn step_rollout_autonomous(&mut self) -> BenchResult<Option<OmniStepOut>> {
+        let t0 = Instant::now();
+        let step = self.rollout.step_unconditioned().map_err(entry_err)?;
+        Ok(Some(self.finish_rollout_step(step, t0)?))
     }
 
     fn fork(&self) -> Option<Box<dyn OmniEntry>> {
@@ -358,5 +369,19 @@ mod tests {
         let (remapped, _) = remap_entry.detect_static(&frame).unwrap();
         assert!(!id_dets.is_empty() && id_dets.len() == remapped.len());
         assert!(id_dets.iter().zip(&remapped).all(|(a, b)| b.class == 3 - a.class));
+    }
+
+    #[test]
+    fn autonomous_rollout_steps_discrete_and_continuous_models_passively() {
+        for continuous in [false, true] {
+            let (mut entry, space) = make_entry(continuous, None, false);
+            let ctx = make_ctx(&space, 42, vec![space.default_action()], [40, 80, 120]);
+            entry.reset_passive(&ctx).unwrap();
+            let out = entry.step_rollout_autonomous().unwrap().expect("autonomous step");
+            let frame = out.frame.expect("imagined frame");
+            assert_eq!((frame.width, frame.height), (32, 32));
+            assert!(out.step_ms.is_finite() && out.step_ms >= 0.0);
+            assert!(out.predicted_action.is_none());
+        }
     }
 }

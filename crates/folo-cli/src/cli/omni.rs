@@ -683,6 +683,12 @@ define_args! {
         /// Optional closed-loop MPC evaluation episodes for Axis 6 (`0` skips Axis 6).
         #[arg(long, default_value_t = 0)]
         pub mpc_episodes: usize,
+        /// Evaluate unprivileged action-free autonomous rollouts (`Axis 3b`) without future ground-truth actions.
+        #[arg(long)]
+        pub eval_autonomous: bool,
+        /// Evaluate passive (action-free) stress detection (`Axis 2b`), passing `prev_action = None` to temporal detection.
+        #[arg(long)]
+        pub eval_passive_stress: bool,
         @omni_ode,
         /// Detection confidence threshold for mAP scoring [0..=1].
         #[arg(long, default_value_t = 0.001)]

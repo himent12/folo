@@ -149,6 +149,7 @@ fn describe_omni_covers_every_subcommand_and_flag() {
         ],
     );
     let bench = cmd_ok(&["describe", "omni", "bench"], "");
+    assert_describe_has(&["omni", "bench"], "args", &["eval_autonomous", "eval_passive_stress"]);
     let arg = |d: &serde_json::Value, n: &str| {
         varr(&d["args"]).iter().find(|a| vs(&a["name"]) == n).unwrap().clone()
     };
@@ -603,7 +604,14 @@ fn omni_bench_and_export() {
         &["omni", "bench", "--model", s(&model), "--out", s(&report_path)],
         "--env breakout --episodes 1 --horizon 2 --stress occlusion:2 --counterfactual-pairs 1 --denoise-steps 1 --device cpu --seed 5",
     );
-    let report: OmniEvalReport = serde_json::from_value(raw).unwrap();
+    let report: OmniEvalReport = serde_json::from_value(raw.clone()).unwrap();
+    let raw_obj = raw.as_object().unwrap();
+    assert!(
+        !raw_obj.contains_key("autonomous_forecast")
+            && !raw_obj.contains_key("autonomous_world")
+            && !raw_obj.contains_key("passive_stress_detection"),
+        "default omni bench JSON must omit optional autonomous/passive fields"
+    );
     assert!(
         report.env_name == "breakout"
             && !report.fingerprint.is_empty()
@@ -618,6 +626,26 @@ fn omni_bench_and_export() {
     let saved: OmniEvalReport =
         serde_json::from_str(&std::fs::read_to_string(&report_path).unwrap()).unwrap();
     assert_eq!(saved.fingerprint, report.fingerprint);
+
+    let (auto_code, auto_lines, auto_stderr) = cmd_json(
+        &["omni", "bench", "--model", s(&model)],
+        "--env breakout --episodes 1 --horizon 2 --stress occlusion:2 --counterfactual-pairs 0 --denoise-steps 1 --device cpu --seed 5 --eval-autonomous --eval-passive-stress",
+    );
+    assert_eq!(auto_code, 0, "{auto_stderr}");
+    assert!(auto_stderr.contains("axis 3 vs 3b") && auto_stderr.contains("axis 2b passive"));
+    let auto_rep: OmniEvalReport = serde_json::from_value(auto_lines.last().unwrap().clone()).unwrap();
+    assert_eq!(auto_rep.autonomous_forecast.len(), auto_rep.forecast.len());
+    let aw = auto_rep.autonomous_world.expect("autonomous_world present");
+    assert!(
+        aw.psnr_1.is_some_and(f64::is_finite)
+            && aw.psnr_mean.is_some_and(f64::is_finite)
+            && aw.copy_last_delta_psnr.is_some_and(f64::is_finite)
+            && aw.oracle_gap_map50_h1.is_some_and(f64::is_finite)
+            && aw.oracle_gap_map50_mean.is_some_and(f64::is_finite)
+    );
+    assert_eq!(auto_rep.passive_stress_detection.len(), 1);
+    assert_eq!(auto_rep.passive_stress_detection[0].condition, "occlusion");
+    assert_ne!(auto_rep.fingerprint, report.fingerprint);
 
     let info1 = cmd_ok(&["omni", "export", "--model", s(&model), "--info"], "");
     assert_match(

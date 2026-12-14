@@ -95,6 +95,9 @@ pub struct OmniStepOut {
     pub reward: Option<f32>,
     /// Optional predicted termination flag for this transition.
     pub done: Option<DoneFlag>,
+    /// Optional self-predicted action for this transition (scored against ground-truth future actions
+    /// during autonomous rollouts when present).
+    pub predicted_action: Option<Action>,
     /// Wall-clock step latency in milliseconds (`>= 0.0`, finite; excluded from deterministic fingerprint).
     pub step_ms: f64,
 }
@@ -129,6 +132,16 @@ pub trait OmniEntry {
     /// Resets temporal and world-model state from a ground-truth rollout prefix.
     fn reset(&mut self, ctx: &WorldRolloutContext) -> Result<()>;
 
+    /// Resets temporal and world-model state from a passive (action-free) rollout prefix.
+    ///
+    /// Clears `context_actions` before delegating to [`Self::reset`] so entries receive zero action
+    /// history when evaluated on unprivileged autonomous forecasting or passive stress streams.
+    fn reset_passive(&mut self, ctx: &WorldRolloutContext) -> Result<()> {
+        let mut passive = ctx.clone();
+        passive.context_actions.clear();
+        self.reset(&passive)
+    }
+
     /// Temporal detection on a live observed (possibly stress-corrupted) frame, returning rescued detections.
     fn step_observe(
         &mut self,
@@ -138,6 +151,14 @@ pub trait OmniEntry {
 
     /// Imagines the next world step (optional frame, anticipated detections, reward, done, and `step_ms`).
     fn step_rollout(&mut self, action: &Action) -> Result<OmniStepOut>;
+
+    /// Imagines the next world step without access to any future ground-truth action.
+    ///
+    /// Returning `Ok(None)` (default) indicates this entry does not support unprivileged action-free
+    /// autonomous rollouts (e.g. simulator oracles that require ground-truth actions).
+    fn step_rollout_autonomous(&mut self) -> Result<Option<OmniStepOut>> {
+        Ok(None)
+    }
 
     /// Optional O(1) state fork for counterfactual branching from the current state.
     ///
