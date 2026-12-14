@@ -1,5 +1,5 @@
 //! `folo omni` subcommands and value enums (`synth`, `train`, `rl-train`, `detect`, `rollout`,
-//! `plan`, `bench`, `export`).
+//! `plan`, `bench`, `readiness`, `export`).
 
 use std::path::PathBuf;
 
@@ -45,6 +45,8 @@ pub enum OmniCommand {
     Plan(OmniPlanArgs),
     /// Evaluate a `.folo` omni checkpoint across the 6-axis `folo-bench::omni` benchmark suite.
     Bench(OmniBenchArgs),
+    /// Grade a `.folo` omni checkpoint or built-in baseline across the 8-capability real-world readiness suite.
+    Readiness(OmniReadinessArgs),
     /// Export `.folo` omni weights to `f16` or `f32`, or inspect `.folo` header metadata (`--info` / no `--output`).
     Export(OmniExportArgs),
 }
@@ -695,6 +697,55 @@ define_args! {
         /// Deterministic benchmark seed.
         #[arg(long, default_value_t = 0)]
         pub seed: u64,
+    }
+}
+
+/// Built-in reference baseline evaluated by `folo omni readiness --baseline`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub enum OmniReadinessBaselineArg {
+    /// Exact ground-truth simulator upper-bound oracle (`OmniOracleEntry`).
+    Oracle,
+    /// Naive copy-last-frame lower-bound baseline (`CopyLastOmniEntry`).
+    #[value(name = "copy-last", alias = "copy_last")]
+    CopyLast,
+    /// Single-frame stateless oracle detector (`StatelessOracleVisionEntry`).
+    #[value(name = "stateless", alias = "stateless-vision", alias = "stateless_vision")]
+    Stateless,
+    /// Constant-velocity Kalman + greedy IoU detector+tracker baseline (`DetectorKalmanTrackerEntry`).
+    #[value(name = "tracker", alias = "tracker-baseline", alias = "tracker_baseline")]
+    Tracker,
+}
+
+define_args! {
+    /// `folo omni readiness`.
+    #[command(group(clap::ArgGroup::new("contestant").required(true).args(["baseline", "weights"])))]
+    pub struct OmniReadinessArgs {
+        /// Built-in reference baseline to grade (`oracle`, `copy-last`, `stateless`, or `tracker`).
+        #[arg(long, value_enum)]
+        pub baseline: Option<OmniReadinessBaselineArg>,
+        /// Path to a saved `.folo` (`folo.task = "omni"`) weights or checkpoint file to grade.
+        #[arg(long, visible_alias = "model", value_name = "PATH")]
+        pub weights: Option<PathBuf>,
+        /// Built-in environment name [default: `arena` for baselines, or inferred from `--weights`].
+        #[arg(long, value_name = "ENV")]
+        pub env: Option<String>,
+        /// Number of unseen evaluation episodes per readiness probe [>= 1].
+        #[arg(long, default_value_t = 2)]
+        pub episodes: usize,
+        /// Deterministic master RNG seed.
+        #[arg(long, default_value_t = 0)]
+        pub seed: u64,
+        @omni_ode,
+        /// Detection confidence threshold for `--weights` mAP scoring [0..=1].
+        #[arg(long, default_value_t = 0.001)]
+        pub conf: f32,
+        /// NMS IoU threshold for `--weights` detection decoding [0..=1].
+        #[arg(long, default_value_t = 0.7)]
+        pub iou: f32,
+        @device,
+        /// Optional JSON file path to save the structured `OmniRealWorldScorecard` atomically (must not already exist).
+        #[arg(long, visible_alias = "output", value_name = "PATH")]
+        pub out: Option<PathBuf>,
     }
 }
 

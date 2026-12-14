@@ -7,6 +7,7 @@ mod bench_entry;
 mod detect;
 mod export;
 mod plan;
+mod readiness;
 mod rl;
 mod rollout;
 mod synth;
@@ -47,6 +48,7 @@ pub fn run(cmd: OmniCommand, out: Out) -> Result<(), CliError> {
         OmniCommand::Rollout(a) => rollout::rollout(a, out),
         OmniCommand::Plan(a) => plan::plan(a, out),
         OmniCommand::Bench(a) => bench::bench(a, out),
+        OmniCommand::Readiness(a) => readiness::readiness(a, out),
         OmniCommand::Export(a) => export::export(a, out),
     }
 }

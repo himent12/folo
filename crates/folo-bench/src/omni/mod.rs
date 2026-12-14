@@ -27,6 +27,7 @@
 pub mod config;
 pub mod entries;
 pub mod eval;
+pub mod readiness;
 pub mod stress;
 
 use folo_data::Image;
@@ -41,6 +42,10 @@ pub use entries::{
     frame_boxes_to_detections, frame_boxes_to_truths,
 };
 pub use eval::evaluate_omni_entry;
+pub use readiness::{
+    DEFAULT_OCCLUSION_GAPS, DEFAULT_READINESS_RESOLUTIONS, DetectorKalmanTrackerEntry, KalmanTrackerConfig,
+    OMNI_READINESS_ENGINE_VERSION, OmniReadinessConfig, apply_lighting_shift, evaluate_omni_readiness,
+};
 pub use stress::{OmniStressCondition, SUPPORTED_STRESS_CONDITIONS, apply_stress, validate_stress_condition};
 
 /// Errors returned by the 6-axis unified Vision-World benchmark suite.

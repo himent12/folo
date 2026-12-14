@@ -483,6 +483,9 @@ pub const ARG_BOUNDS: &[(&str, &str, NumericBounds)] = cmd_table! {
         ["episodes", "horizon", "denoise_steps"]: POSITIVE_INT,
         ["counterfactual_pairs", "mpc_episodes"]: NON_NEGATIVE_INT, ["conf", "iou"]: UNIT_INTERVAL,
     },
+    "folo omni readiness" => {
+        ["episodes", "denoise_steps"]: POSITIVE_INT, ["conf", "iou"]: UNIT_INTERVAL,
+    },
     "folo rl generate" => { ["count"]: RL_ENV_COUNT },
     "folo rl train" => {
         ["generate_envs"]: RL_ENV_COUNT,

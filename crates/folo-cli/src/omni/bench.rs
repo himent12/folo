@@ -155,7 +155,7 @@ pub(super) fn bench(args: OmniBenchArgs, out: Out) -> Result<(), CliError> {
     Ok(())
 }
 
-fn verify_env_compat(
+pub(super) fn verify_env_compat(
     env_name: &str,
     meta: &OmniWeightsMeta,
 ) -> Result<(folo_data::world::ActionSpace, Option<Vec<u32>>), CliError> {
@@ -220,7 +220,7 @@ fn build_class_remap(
     Ok(Some(remap))
 }
 
-fn infer_compatible_env(
+pub(super) fn infer_compatible_env(
     meta: &OmniWeightsMeta,
 ) -> Result<(String, folo_data::world::ActionSpace, Option<Vec<u32>>), CliError> {
     let want_continuous = meta.model.action.is_continuous();
