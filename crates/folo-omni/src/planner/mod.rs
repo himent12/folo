@@ -16,6 +16,7 @@ pub mod objectives;
 mod sampling;
 pub(crate) mod scoring;
 mod tree;
+mod uncertainty;
 
 use folo_api::OmniPlanObjective;
 use folo_core::rng::Rng;
@@ -23,14 +24,18 @@ use folo_data::world::{Action, ActionSpace};
 use folo_data::{Image, mix_seed};
 use folo_vision::model::v2::DEFAULT_IOU_FUSION_ALPHA;
 use folo_vision::nms::NmsConfig;
-use folo_world::{PlanResult, PlannerConfig, PlannerKind, SampleConfig, WorldActionConfig, WorldValueHead};
+use folo_world::{
+    BatchedNoiseMode, PlanResult, PlannerConfig, PlannerKind, SampleConfig, WorldActionConfig, WorldValueHead,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::engine::helpers::check_wasm_gpu_readback;
 use crate::engine::{
     BatchedOmniRolloutEngine, BatchedOmniState, BatchedPriorMode, OmniModel, OmniRolloutState,
 };
-use crate::error::{OmniError, Result, builder_setters, check_ge1, check_nonneg_f32, check_prob_f32};
+use crate::error::{
+    OmniError, Result, builder_setters, check_ge1, check_nonneg_f32, check_prob_f32, ensure_omni,
+};
 use crate::rl::OmniActorCritic;
 
 use self::sampling::{OmniWarmStart, plan_cem, plan_mppi};
@@ -436,7 +441,17 @@ impl<M: OmniModel> OmniPlanner<M> {
         state: &OmniRolloutState,
         value_head: &WorldValueHead,
     ) -> Result<PlanResult> {
-        self.plan_from_state_inner(state, Some(value_head), None).map(|r| r.plan)
+        self.plan_from_state_with_value_head_report(state, value_head).map(|r| r.plan)
+    }
+
+    /// Plan from a single-stream [`OmniRolloutState`] using an explicit borrowed [`WorldValueHead`],
+    /// returning [`OmniPlanReport`] with uncertainty diagnostics. Transactional on error.
+    pub fn plan_from_state_with_value_head_report(
+        &mut self,
+        state: &OmniRolloutState,
+        value_head: &WorldValueHead,
+    ) -> Result<OmniPlanReport> {
+        self.plan_from_state_inner(state, Some(value_head), None)
     }
 
     /// Plan from a single-stream [`OmniRolloutState`] using an explicit borrowed [`OmniActorCritic`]
@@ -499,7 +514,19 @@ impl<M: OmniModel> OmniPlanner<M> {
         context_actions: &[Action],
         value_head: &WorldValueHead,
     ) -> Result<PlanResult> {
-        self.plan_from_frames_inner(frames, context_actions, Some(value_head), None).map(|r| r.plan)
+        self.plan_from_context_frames_with_value_head_report(frames, context_actions, value_head)
+            .map(|r| r.plan)
+    }
+
+    /// Plan directly from recent RGB context [`Image`]s and `context_actions` with an explicit
+    /// borrowed [`WorldValueHead`], returning [`OmniPlanReport`] with uncertainty diagnostics.
+    pub fn plan_from_context_frames_with_value_head_report(
+        &mut self,
+        frames: &[Image],
+        context_actions: &[Action],
+        value_head: &WorldValueHead,
+    ) -> Result<OmniPlanReport> {
+        self.plan_from_frames_inner(frames, context_actions, Some(value_head), None)
     }
 
     /// Plan directly from recent RGB context [`Image`]s and `context_actions` with an explicit
@@ -594,6 +621,13 @@ impl<M: OmniModel> OmniPlanner<M> {
         override_vh: Option<&WorldValueHead>,
         override_ac: Option<&OmniActorCritic>,
     ) -> Result<OmniPlanReport> {
+        if self.config.uncertainty_replicas > 1 {
+            ensure_omni!(
+                matches!(self.engine.noise_mode(), BatchedNoiseMode::Shared),
+                "OmniPlanner: uncertainty_replicas ({}) > 1 requires BatchedNoiseMode::Shared for Common Random Numbers within each replica",
+                self.config.uncertainty_replicas
+            );
+        }
         // Explicit `*_with_actor_critic` gives the supplied Actor-Critic terminal-value precedence
         // over an attached `self.value_head`, while explicit `*_with_value_head` takes precedence
         // over an attached `self.actor_critic`.

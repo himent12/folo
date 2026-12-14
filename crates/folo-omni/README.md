@@ -170,6 +170,7 @@ batched rollouts, and Object-Aware GPU MPC planning inside a single pure GroupNo
 | [src/planner/mixed.rs](src/planner/mixed.rs) | Unified single-batch mixed Policy + Exploratory rollout evaluator (`evaluate_mixed_omni_trajectories`) with multi-replica LCB aggregation, `B = 1` `RootPolicyCache`, and mode-aware `FuturePyramid` RL feature extractors |
 | [src/planner/objectives.rs](src/planner/objectives.rs) | `ObjectAwareBranchScorer` validating and scoring `folo_api::OmniPlanObjective` in `f64`, including `score_branch_with_reliability` (conservative `Avoid` asymmetry) |
 | [src/planner/scoring.rs](src/planner/scoring.rs) | Discounted survival-weighted accumulator, `NeuralReward` fast path, `WorldValueHead` / `OmniActorCritic` (`V` & `Q`) terminal bootstrapping, critic-ensemble disagreement LCB, multi-replica flow LCB, and policy validation |
+| [src/planner/uncertainty.rs](src/planner/uncertainty.rs) | Shared planner uncertainty helpers: deterministic replica seeding, shifted multi-replica LCB aggregation, and horizon reliability decay |
 | [src/planner/tree.rs](src/planner/tree.rs) | `Exhaustive` and policy-guided `BeamSearch` (in-place `select_branches` + chunked) tree-search planners |
 | [src/planner/sampling.rs](src/planner/sampling.rs) | TD-MPC2 policy-guided `Cem` and `Mppi` sampling-based trajectory optimization planners and warm-start shifting |
 | [src/rl/mod.rs](src/rl/mod.rs) | Native DreamerV3 / TD-MPC2 / PPO / Expected-Q Imagination Actor-Critic module exports |

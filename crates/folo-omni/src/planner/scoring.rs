@@ -62,48 +62,10 @@ pub(crate) fn should_emit_future<M: OmniModel>(
     false
 }
 
-/// Per-step horizon reliability factor `exp(-decay * (rollout_step + 1))` in `(0.0, 1.0]`
-/// (`1.0` when `decay == 0.0`).
-#[inline]
-pub(crate) fn step_reliability(decay: f32, rollout_step: usize) -> f64 {
-    if decay == 0.0 { 1.0 } else { (-f64::from(decay) * ((rollout_step + 1) as f64)).exp() }
-}
-
-/// Mean horizon reliability across all `horizon * action_repeat` imagined steps.
-pub(crate) fn compute_mean_horizon_reliability(config: &OmniPlannerConfig) -> f32 {
-    let total_steps = config.planner.horizon.saturating_mul(config.planner.action_repeat);
-    if total_steps == 0 || config.horizon_reliability_decay == 0.0 {
-        return 1.0;
-    }
-    let sum: f64 = (0..total_steps).map(|s| step_reliability(config.horizon_reliability_decay, s)).sum();
-    (sum / total_steps as f64) as f32
-}
-
-/// Check whether observed plan uncertainties stay within `config.max_plan_uncertainty`.
-pub(crate) fn compute_plan_reliable(
-    config: &OmniPlannerConfig,
-    critic_std: Option<f32>,
-    flow_return_std: Option<f32>,
-) -> bool {
-    let Some(limit) = config.max_plan_uncertainty else {
-        return true;
-    };
-    critic_std.is_none_or(|s| s <= limit) && flow_return_std.is_none_or(|s| s <= limit)
-}
-
-/// Deterministic flow-replica seed (`replica == 0` preserves `base_seed` for exact `replicas = 1` parity).
-#[inline]
-pub(crate) fn replica_seed(base_seed: u64, iter_tag: u64, replica: usize) -> u64 {
-    if replica == 0 { base_seed } else { mix_seed(&[base_seed, iter_tag, replica as u64, 0x464C_4F57]) }
-}
-
-/// Narrow a finite `f64` to `f32`, failing if non-finite.
-#[inline]
-pub(crate) fn checked_f64_to_f32(val: f64, label: &str) -> Result<f32> {
-    let f = val as f32;
-    ensure_omni!(f.is_finite(), "{label} ({val}) is non-finite in f32");
-    Ok(f)
-}
+pub(crate) use super::uncertainty::{
+    BatchEvalOutput, PolicyRolloutOutput, aggregate_replica_outputs, checked_f64_to_f32,
+    compute_mean_horizon_reliability, compute_plan_reliable, replica_seed, step_reliability,
+};
 
 /// Validate a [`WorldValueHead`] against the active model and planner config before rolling out.
 pub(crate) fn validate_value_head<M: OmniModel>(
@@ -512,19 +474,45 @@ fn evaluate_terminal_eval_opt<M: OmniModel>(
     actor_critic: Option<&OmniActorCritic>,
 ) -> Result<Option<TerminalEvalTensors>> {
     let need_val = f64::from(config.value_weight) > 0.0;
+    let need_ac_std = actor_critic.is_some()
+        && (f64::from(config.critic_uncertainty_beta) > 0.0 || config.max_plan_uncertainty.is_some());
     if let Some(vh) = value_head {
-        if !need_val {
+        if !need_val && !need_ac_std {
             return Ok(None);
         }
-        let val = evaluate_terminal_values_tensor(vh, &engine.state().context, active_branches)?;
-        return Ok(Some(TerminalEvalTensors { value: Some((val, "value_head")), critic_members: None }));
+        let value = if need_val {
+            Some((
+                evaluate_terminal_values_tensor(vh, &engine.state().context, active_branches)?,
+                "value_head",
+            ))
+        } else {
+            None
+        };
+        if !need_ac_std {
+            return Ok(Some(TerminalEvalTensors { value, critic_members: None }));
+        }
+        let ac = actor_critic.expect("checked");
+        check_wasm_gpu_readback(ac.device(), "OmniPlanner::evaluate_terminal_critic_values")?;
+        let _ng = no_grad();
+        let critic_members = with_autocast(false, || -> Result<Option<(Tensor, usize)>> {
+            let feats = extract_batched_rl_features(
+                engine.omni_model(),
+                engine.state(),
+                step.future_pyramid.as_ref(),
+                active_branches,
+                config.fast_future_rl_features,
+                ac.config().feature_mode,
+            )?;
+            let members = ac.predict_critic_values_per_member(feats.as_tensor())?;
+            let k = members.len();
+            (k > 0).then(|| Ok::<_, OmniError>((Tensor::stack(&members, 0)?.detach(), k))).transpose()
+        })?;
+        return Ok(Some(TerminalEvalTensors { value, critic_members }));
     }
     let Some(ac) = actor_critic else {
         return Ok(None);
     };
-    let need_std =
-        need_val || f64::from(config.critic_uncertainty_beta) > 0.0 || config.max_plan_uncertainty.is_some();
-    if !need_val && !need_std {
+    if !need_val && !need_ac_std {
         return Ok(None);
     }
     check_wasm_gpu_readback(ac.device(), "OmniPlanner::evaluate_terminal_critic_values")?;
@@ -538,18 +526,32 @@ fn evaluate_terminal_eval_opt<M: OmniModel>(
             config.fast_future_rl_features,
             ac.config().feature_mode,
         )?;
-        let members = ac.predict_critic_values_per_member(feats.as_tensor())?;
-        let k = members.len();
-        let value = if need_val {
-            let v = if ac.config().use_q_critic {
-                ac.predict_value(feats.as_tensor())?
+        let (members, value) = if ac.config().use_q_critic {
+            // Single forward pass of actor + Q-critics supplies both per-member values and the
+            // exact policy expectation `sum_a pi(a|s) * agg_k(Q_k(s, a))`.
+            let probs = ac.forward_actor(feats.as_tensor())?.discrete_probs()?.detach();
+            let logits_list = ac.forward_q_critic_logits(feats.as_tensor())?;
+            let qs: Vec<Tensor> = logits_list
+                .iter()
+                .map(|logits| ac.decode_q_critic_logits(logits))
+                .collect::<Result<Vec<_>>>()?;
+            let members: Vec<Tensor> =
+                qs.iter().map(|qk| Ok(probs.mul(qk)?.sum(1, false)?)).collect::<Result<Vec<_>>>()?;
+            let value = if need_val {
+                let q_agg = ac.aggregate_values(&qs)?;
+                let v = probs.mul(&q_agg)?.sum(1, false)?;
+                Some((v.detach(), "actor_critic"))
             } else {
-                ac.aggregate_values(&members)?
+                None
             };
-            Some((v.detach(), "actor_critic"))
+            (members, value)
         } else {
-            None
+            let members = ac.predict_critic_values_per_member(feats.as_tensor())?;
+            let value =
+                if need_val { Some((ac.aggregate_values(&members)?.detach(), "actor_critic")) } else { None };
+            (members, value)
         };
+        let k = members.len();
         let critic_members = if k > 0 { Some((Tensor::stack(&members, 0)?.detach(), k)) } else { None };
         Ok(Some(TerminalEvalTensors { value, critic_members }))
     })
@@ -686,52 +688,6 @@ fn decode_critic_member_stds(members_cpu: &Tensor, k: usize, active_branches: us
     Ok(out)
 }
 
-pub(crate) struct BatchEvalOutput {
-    pub returns: Vec<f64>,
-    pub survivals: Vec<f64>,
-    pub critic_stds: Option<Vec<f64>>,
-    pub flow_return_stds: Option<Vec<f64>>,
-    pub imagined_steps: usize,
-}
-
-/// Combine `R >= 2` independent flow-noise replica evaluations into LCB returns
-/// (`mu_R - flow_beta * sigma_R`), mean survivals, mean critic stds, and per-candidate `sigma_R`.
-pub(crate) fn aggregate_replica_outputs(replicas: &[BatchEvalOutput], flow_beta: f32) -> BatchEvalOutput {
-    let r = replicas.len();
-    let n = replicas.first().map_or(0, |o| o.returns.len());
-    let inv_r = 1.0 / (r.max(1) as f64);
-    let beta = f64::from(flow_beta);
-    let has_critic = !replicas.is_empty() && replicas.iter().all(|o| o.critic_stds.is_some());
-
-    let mut returns = Vec::with_capacity(n);
-    let mut survivals = Vec::with_capacity(n);
-    let mut flow_stds = Vec::with_capacity(n);
-    let mut critic_stds = has_critic.then(|| Vec::with_capacity(n));
-
-    for i in 0..n {
-        let mean_r = replicas.iter().map(|o| o.returns[i]).sum::<f64>() * inv_r;
-        let var_r = replicas
-            .iter()
-            .map(|o| {
-                let d = o.returns[i] - mean_r;
-                d * d
-            })
-            .sum::<f64>()
-            * inv_r;
-        let std_r = var_r.max(0.0).sqrt();
-        returns.push(mean_r - beta * std_r);
-        flow_stds.push(std_r);
-        survivals.push(replicas.iter().map(|o| o.survivals[i]).sum::<f64>() * inv_r);
-        if let Some(ref mut cs) = critic_stds {
-            let mean_cs =
-                replicas.iter().map(|o| o.critic_stds.as_ref().expect("checked")[i]).sum::<f64>() * inv_r;
-            cs.push(mean_cs);
-        }
-    }
-    let imagined_steps = replicas.iter().fold(0usize, |acc, o| acc.saturating_add(o.imagined_steps));
-    BatchEvalOutput { returns, survivals, critic_stds, flow_return_stds: Some(flow_stds), imagined_steps }
-}
-
 /// Evaluate candidate `sequences` across `config.uncertainty_replicas` independent noise replicas
 /// (Common Random Numbers across candidates within each replica, independent across replicas),
 /// scoring each sequence by LCB `mu_R - flow_uncertainty_beta * sigma_R` when `R > 1`.
@@ -747,6 +703,12 @@ pub(crate) fn evaluate_omni_trajectories<M: OmniModel>(
     iter_tag: u64,
 ) -> Result<BatchEvalOutput> {
     let replicas = config.uncertainty_replicas.max(1);
+    if replicas > 1 {
+        ensure_omni!(
+            matches!(engine.noise_mode(), BatchedNoiseMode::Shared),
+            "OmniPlanner: uncertainty_replicas ({replicas}) > 1 requires BatchedNoiseMode::Shared for Common Random Numbers within each replica"
+        );
+    }
     if replicas == 1 || sequences.is_empty() {
         return evaluate_omni_trajectories_single_replica(
             engine,
@@ -762,7 +724,7 @@ pub(crate) fn evaluate_omni_trajectories<M: OmniModel>(
     let mut outputs = Vec::with_capacity(replicas);
     for rep in 0..replicas {
         let mut rep_root = root_state.clone();
-        rep_root.seed = replica_seed(root_state.seed, iter_tag, rep);
+        rep_root.seed = replica_seed(root_state.seed, rep);
         outputs.push(evaluate_omni_trajectories_single_replica(
             engine,
             &rep_root,
@@ -777,7 +739,8 @@ pub(crate) fn evaluate_omni_trajectories<M: OmniModel>(
     Ok(aggregate_replica_outputs(&outputs, config.flow_uncertainty_beta))
 }
 
-/// Single-replica evaluation of candidate `sequences` in chunks of `engine.batch_size()`.
+/// Single-replica evaluation of candidate `sequences` (of length `eval_horizon <= config.planner.horizon`)
+/// in chunks of `engine.batch_size()`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn evaluate_omni_trajectories_single_replica<M: OmniModel>(
     engine: &mut BatchedOmniRolloutEngine<M>,
@@ -801,8 +764,10 @@ pub(crate) fn evaluate_omni_trajectories_single_replica<M: OmniModel>(
     }
     let batch_size = engine.batch_size();
     let pcfg: &PlannerConfig = &config.planner;
-    let horizon = pcfg.horizon;
+    let horizon = sequences[0].len();
     let repeat = pcfg.action_repeat;
+    let full_total_steps = pcfg.horizon.saturating_mul(repeat);
+    let eval_total_steps = horizon.saturating_mul(repeat);
     let emit_future = should_emit_future(engine, config, scorer, value_head, actor_critic, false);
     let sample_cfg = *engine.sample_config();
 
@@ -846,10 +811,9 @@ pub(crate) fn evaluate_omni_trajectories_single_replica<M: OmniModel>(
             // Fast device-resident path: keep reward, done_logits, and optional terminal value /
             // critic-member tensors on GPU across all `horizon * repeat` rollout steps and
             // download them in ONE single `folo_gpu::download_many` submission per chunk!
-            let total_steps = horizon.saturating_mul(repeat);
             let uses_neural_rew = scorer.uses_neural_reward();
-            let mut deferred_rews: Vec<Option<Tensor>> = Vec::with_capacity(total_steps);
-            let mut deferred_dones: Vec<Option<Tensor>> = Vec::with_capacity(total_steps);
+            let mut deferred_rews: Vec<Option<Tensor>> = Vec::with_capacity(eval_total_steps);
+            let mut deferred_dones: Vec<Option<Tensor>> = Vec::with_capacity(eval_total_steps);
             let mut term_eval_opt: Option<TerminalEvalTensors> = None;
 
             for h in 0..horizon {
@@ -862,7 +826,7 @@ pub(crate) fn evaluate_omni_trajectories_single_replica<M: OmniModel>(
                     let (rew_t, done_t) = extract_step_score_tensors(&step, chunk_len, uses_neural_rew)?;
                     deferred_rews.push(rew_t);
                     deferred_dones.push(done_t);
-                    if rollout_step.saturating_add(1) == total_steps {
+                    if rollout_step.saturating_add(1) == full_total_steps {
                         term_eval_opt = evaluate_terminal_eval_opt(
                             engine,
                             &step,
@@ -903,7 +867,7 @@ pub(crate) fn evaluate_omni_trajectories_single_replica<M: OmniModel>(
             let zero_rewards = vec![0.0f32; chunk_len];
             let zero_dones = vec![0.0f64; chunk_len];
             let one_alives = vec![1.0f64; chunk_len];
-            for rollout_step in 0..total_steps {
+            for rollout_step in 0..eval_total_steps {
                 let rewards = if deferred_rews[rollout_step].is_some() {
                     let slice = &rew_vals.as_ref().expect("rew downloaded")
                         [rew_cursor * chunk_len..(rew_cursor + 1) * chunk_len];
@@ -921,7 +885,7 @@ pub(crate) fn evaluate_omni_trajectories_single_replica<M: OmniModel>(
                     (zero_dones.clone(), one_alives.clone())
                 };
                 let step_rewards = scorer.score_batch(None, [0, 0], &rewards)?;
-                let is_terminal = rollout_step.saturating_add(1) == total_steps;
+                let is_terminal = rollout_step.saturating_add(1) == full_total_steps;
                 acc.accumulate_decoded_step(
                     rollout_step,
                     &step_rewards,
@@ -948,13 +912,4 @@ pub(crate) fn evaluate_omni_trajectories_single_replica<M: OmniModel>(
         flow_return_stds: None,
         imagined_steps,
     })
-}
-
-pub(crate) struct PolicyRolloutOutput {
-    pub sequences: Vec<Vec<Action>>,
-    pub returns: Vec<f64>,
-    pub survivals: Vec<f64>,
-    pub critic_stds: Option<Vec<f64>>,
-    pub flow_return_stds: Option<Vec<f64>>,
-    pub imagined_steps: usize,
 }

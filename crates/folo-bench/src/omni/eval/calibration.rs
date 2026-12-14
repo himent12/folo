@@ -54,12 +54,17 @@ pub struct OmniCalibrationReport {
     pub detect_aurc: f64,
     /// Total clean single-frame detections scored in `detect_*`.
     pub detect_samples: u64,
-    /// Mean anticipatory future-detection ECE across active `forecast_horizons` (`None` when none).
+    /// Mean anticipatory future-detection ECE across populated `forecast_horizons` (`None` when
+    /// no forecast detections were emitted).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub forecast_ece_mean: Option<f64>,
-    /// Mean anticipatory future-detection Brier score across active `forecast_horizons` (`None` when none).
+    /// Mean anticipatory future-detection Brier score across populated `forecast_horizons` (`None`
+    /// when no forecast detections were emitted).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub forecast_brier_mean: Option<f64>,
+    /// Fraction of active `forecast_horizons` that received at least one scored detection in `[0.0, 1.0]`.
+    #[serde(default)]
+    pub forecast_horizon_coverage: f64,
     /// Total anticipatory future detections scored across active `forecast_horizons`.
     pub forecast_samples: u64,
     /// Area Under ROC curve separating in-distribution frames vs prior-mismatch / scene-cut OOD
@@ -123,11 +128,8 @@ pub fn compute_ece_brier(scores_and_correct: &[(f64, bool)], num_bins: usize) ->
 /// indicates better selective-prediction ranking (`0.0` when all predictions are correct, `1.0`
 /// when all predictions are wrong, `0.0` on empty input).
 pub fn compute_aurc(scores_and_correct: &[(f64, bool)]) -> f64 {
-    let mut items: Vec<(f64, bool)> = scores_and_correct
-        .iter()
-        .filter(|&&(s, _)| s.is_finite())
-        .map(|&(s, c)| (clean_f64(s.clamp(0.0, 1.0)), c))
-        .collect();
+    let mut items: Vec<(f64, bool)> =
+        scores_and_correct.iter().filter(|&&(s, _)| s.is_finite()).map(|&(s, c)| (clean_f64(s), c)).collect();
     if items.is_empty() {
         return 0.0;
     }
@@ -275,55 +277,67 @@ pub fn evaluate_omni_calibration<E: OmniEntry + ?Sized>(
     let detect_aurc = compute_aurc(&detect_pairs);
     let detect_samples = detect_pairs.len() as u64;
 
-    let (forecast_ece_mean, forecast_brier_mean) = if active_horizons.is_empty() {
+    let mut populated_horizons = 0usize;
+    let mut ece_sum = 0.0f64;
+    let mut brier_sum = 0.0f64;
+    for pairs in &forecast_pairs {
+        if pairs.is_empty() {
+            continue;
+        }
+        let (ece, brier) = compute_ece_brier(pairs, DEFAULT_CALIBRATION_BINS);
+        ece_sum += ece;
+        brier_sum += brier;
+        populated_horizons += 1;
+    }
+    let forecast_horizon_coverage = if active_horizons.is_empty() {
+        0.0
+    } else {
+        clean_f64((populated_horizons as f64) / (active_horizons.len() as f64))
+    };
+    let (forecast_ece_mean, forecast_brier_mean) = if populated_horizons == 0 {
         (None, None)
     } else {
-        let mut ece_sum = 0.0f64;
-        let mut brier_sum = 0.0f64;
-        for pairs in &forecast_pairs {
-            let (ece, brier) = compute_ece_brier(pairs, DEFAULT_CALIBRATION_BINS);
-            ece_sum += ece;
-            brier_sum += brier;
-        }
-        let inv_h = 1.0 / (active_horizons.len() as f64);
+        let inv_h = 1.0 / (populated_horizons as f64);
         (Some(clean_f64(ece_sum * inv_h)), Some(clean_f64(brier_sum * inv_h)))
     };
 
-    // 3. In-distribution vs deterministic prior-mismatch / scene-cut OOD probe.
+    // 3. In-distribution vs immediate prior-mismatch / scene-cut OOD probe:
+    //    Compare the EXACT same first donor frame `donor.steps[0].frame` and donor action
+    //    `donor.actions[0]` under matched prior (`donor.ctx`) vs mismatched prior (`ep.ctx`), so
+    //    an entry that spikes on the scene cut and cleanly recovers on later frames is never
+    //    penalized by post-recovery steps or mismatched source actions.
     let mut id_uncertainties: Vec<f64> = Vec::new();
     let mut ood_uncertainties: Vec<f64> = Vec::new();
     let mut mismatch_temporal_eval = Evaluator::new(num_classes);
     let mut mismatch_stateless_eval = Evaluator::new(num_classes);
 
     for (ep_idx, ep) in gt_episodes.iter().enumerate() {
-        // 3a. In-distribution clean temporal observation stream.
-        entry.reset(&ep.ctx)?;
-        for (action, step) in ep.actions.iter().zip(&ep.steps) {
-            let _ = entry.step_observe(&step.frame, Some(action))?;
-            record_uncertainty(entry.last_uncertainty(), "in-distribution", &mut id_uncertainties)?;
-        }
-
-        // 3b. Prior-mismatch / scene-cut probe: prime temporal memory on `ep`, then feed clean
-        //     frames from a swapped episode (`donor`) and verify no-harm abstention + OOD spike.
         let donor = if gt_episodes.len() >= 2 {
             &gt_episodes[(ep_idx + 1) % gt_episodes.len()]
         } else {
             fallback_donor.as_ref().expect("fallback donor created when episodes == 1")
         };
-        entry.reset(&ep.ctx)?;
-        for t in 0..cfg.horizon {
-            let clean_swapped_frame = &donor.steps[t].frame;
-            let temporal_dets = entry.step_observe(clean_swapped_frame, Some(&ep.actions[t]))?;
-            record_uncertainty(entry.last_uncertainty(), "prior-mismatch OOD", &mut ood_uncertainties)?;
-            let (stateless_dets, ms) = entry.detect_static(clean_swapped_frame)?;
-            validate_latency("detect_static", ms)?;
+        let cut_frame = &donor.steps[0].frame;
+        let cut_action = &donor.actions[0];
 
-            let truths = frame_boxes_to_truths(&donor.step_boxes[t], cfg.resolution);
-            mismatch_temporal_eval
-                .add_image(&sanitize_detections(&temporal_dets, num_classes, cfg.resolution), &truths);
-            mismatch_stateless_eval
-                .add_image(&sanitize_detections(&stateless_dets, num_classes, cfg.resolution), &truths);
-        }
+        // 3a. Matched-prior (in-distribution) observation on the donor's first horizon frame.
+        entry.reset(&donor.ctx)?;
+        let _ = entry.step_observe(cut_frame, Some(cut_action))?;
+        record_uncertainty(entry.last_uncertainty(), "in-distribution", &mut id_uncertainties)?;
+
+        // 3b. Mismatched-prior (immediate scene-cut OOD) observation on the identical donor frame
+        //     and donor action after priming temporal memory on `ep.ctx`.
+        entry.reset(&ep.ctx)?;
+        let temporal_dets = entry.step_observe(cut_frame, Some(cut_action))?;
+        record_uncertainty(entry.last_uncertainty(), "prior-mismatch OOD", &mut ood_uncertainties)?;
+        let (stateless_dets, ms) = entry.detect_static(cut_frame)?;
+        validate_latency("detect_static", ms)?;
+
+        let truths = frame_boxes_to_truths(&donor.step_boxes[0], cfg.resolution);
+        mismatch_temporal_eval
+            .add_image(&sanitize_detections(&temporal_dets, num_classes, cfg.resolution), &truths);
+        mismatch_stateless_eval
+            .add_image(&sanitize_detections(&stateless_dets, num_classes, cfg.resolution), &truths);
     }
 
     let ood_auroc = compute_auroc(&id_uncertainties, &ood_uncertainties);
@@ -344,6 +358,7 @@ pub fn evaluate_omni_calibration<E: OmniEntry + ?Sized>(
         detect_samples,
         forecast_ece_mean,
         forecast_brier_mean,
+        forecast_horizon_coverage,
         forecast_samples,
         ood_auroc,
         prior_mismatch_temporal_map50,
@@ -400,14 +415,27 @@ fn match_detections_into_pairs(dets: &[Detection], truths: &[Truth], out: &mut V
 
     let mut det_order: Vec<usize> = (0..dets.len()).collect();
     det_order.sort_by(|&a, &b| {
-        dets[a]
-            .class
-            .cmp(&dets[b].class)
-            .then_with(|| dets[b].score.total_cmp(&dets[a].score))
-            .then_with(|| a.cmp(&b))
+        let da = &dets[a];
+        let db = &dets[b];
+        da.class
+            .cmp(&db.class)
+            .then_with(|| db.score.total_cmp(&da.score))
+            .then_with(|| da.bbox.x1.total_cmp(&db.bbox.x1))
+            .then_with(|| da.bbox.y1.total_cmp(&db.bbox.y1))
+            .then_with(|| da.bbox.x2.total_cmp(&db.bbox.x2))
+            .then_with(|| da.bbox.y2.total_cmp(&db.bbox.y2))
     });
     let mut gt_order: Vec<usize> = (0..truths.len()).collect();
-    gt_order.sort_by_key(|&g| truths[g].class);
+    gt_order.sort_by(|&a, &b| {
+        let ta = &truths[a];
+        let tb = &truths[b];
+        ta.class
+            .cmp(&tb.class)
+            .then_with(|| ta.bbox.x1.total_cmp(&tb.bbox.x1))
+            .then_with(|| ta.bbox.y1.total_cmp(&tb.bbox.y1))
+            .then_with(|| ta.bbox.x2.total_cmp(&tb.bbox.x2))
+            .then_with(|| ta.bbox.y2.total_cmp(&tb.bbox.y2))
+    });
 
     let mut matched = vec![false; dets.len()];
     let (mut di, mut gi) = (0usize, 0usize);
@@ -458,6 +486,7 @@ fn check_calibration_report_finite(r: &OmniCalibrationReport) -> Result<()> {
         r.detect_ece,
         r.detect_brier,
         r.detect_aurc,
+        r.forecast_horizon_coverage,
         r.prior_mismatch_temporal_map50,
         r.prior_mismatch_stateless_map50,
         r.prior_mismatch_delta_map50,
@@ -502,6 +531,7 @@ fn compute_calibration_fingerprint(
     h.write_f64s(&[r.detect_ece, r.detect_brier, r.detect_aurc]);
     h.write_u64(r.detect_samples);
     h.write_opt_f64s(&[r.forecast_ece_mean, r.forecast_brier_mean]);
+    h.write_f64(r.forecast_horizon_coverage);
     h.write_u64(r.forecast_samples);
     h.write_opt_f64(r.ood_auroc);
     h.write_f64s(&[

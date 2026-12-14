@@ -244,13 +244,17 @@ impl<M: OmniModel> BeamCtx<'_, M> {
 
     fn plan_in_place(&mut self) -> Result<(OmniPlanReport, OmniWarmStart)> {
         self.engine.restore_state(self.root_state)?;
+        let replicas = self.config.uncertainty_replicas.max(1);
         let mut beams = vec![FastBeam {
             slot: 0,
             actions: Vec::with_capacity(self.setup.horizon),
+            rep0_ret: 0.0,
+            rep0_surv: 1.0,
             ret: 0.0,
             prior_score: 0.0,
             surv: 1.0,
             critic_std: None,
+            flow_std: None,
         }];
         let (mut branches_evaluated, mut imagined_steps) = (0usize, 0usize);
         let mut gather_indices = Vec::with_capacity(self.setup.batch_size);
@@ -292,9 +296,9 @@ impl<M: OmniModel> BeamCtx<'_, M> {
                     beam.actions.last(),
                     self.rng,
                 ) {
-                    cand_returns.push(beam.ret);
+                    cand_returns.push(beam.rep0_ret);
                     cand_priors.push(beam.prior_score);
-                    cand_survivals.push(beam.surv);
+                    cand_survivals.push(beam.rep0_surv);
                     cand_actions.push(act.clone());
                     step_actions.push(act);
                 }
@@ -323,10 +327,55 @@ impl<M: OmniModel> BeamCtx<'_, M> {
                 cand_survivals,
                 &mut imagined_steps,
             )?;
-            let (rets, survs, cstds) = (acc.returns_f64(), acc.survivals_f64(), acc.critic_stds_f64());
+            let rep0_rets = acc.returns_f64().to_vec();
+            let rep0_survs = acc.survivals_f64().to_vec();
+            let rep0_cstds = acc.critic_stds_f64().map(|v| v.to_vec());
+
+            let (rank_rets, rank_survs, rank_cstds, rank_fstds) = if replicas > 1 {
+                let saved_rep0 = (h + 1 < self.setup.horizon).then(|| self.engine.fork_state());
+                let cand_seqs: Vec<Vec<Action>> = (0..num_candidates)
+                    .map(|cand_idx| {
+                        let mut seq = beams[cand_idx / self.k].actions.clone();
+                        seq.push(cand_actions[cand_idx].clone());
+                        seq
+                    })
+                    .collect();
+                let mut outputs = Vec::with_capacity(replicas);
+                outputs.push(BatchEvalOutput {
+                    returns: rep0_rets.clone(),
+                    survivals: rep0_survs.clone(),
+                    critic_stds: rep0_cstds.clone(),
+                    flow_return_stds: None,
+                    imagined_steps: 0,
+                });
+                for rep in 1..replicas {
+                    let mut rep_root = self.root_state.clone();
+                    rep_root.seed = replica_seed(self.root_state.seed, rep);
+                    outputs.push(evaluate_omni_trajectories_single_replica(
+                        self.engine,
+                        &rep_root,
+                        &cand_seqs,
+                        self.config,
+                        self.scorer,
+                        self.value_head,
+                        self.actor_critic,
+                        0,
+                    )?);
+                }
+                if let Some(ref st) = saved_rep0 {
+                    self.engine.restore_state(st)?;
+                }
+                let agg = aggregate_replica_outputs(&outputs, self.config.flow_uncertainty_beta);
+                imagined_steps = imagined_steps.saturating_add(agg.imagined_steps);
+                (agg.returns, agg.survivals, agg.critic_stds, agg.flow_return_stds)
+            } else {
+                (rep0_rets.clone(), rep0_survs.clone(), rep0_cstds.clone(), None)
+            };
+
             let mut order: Vec<usize> = (0..num_candidates).collect();
             order.sort_by(|&a, &b| {
-                cmp_desc_f64(rets[a] + cand_priors[a], rets[b] + cand_priors[b]).then_with(|| a.cmp(&b))
+                cmp_desc_f64(rank_rets[a] + cand_priors[a], rank_rets[b] + cand_priors[b])
+                    .then_with(|| a.cmp(&b))
             });
 
             let keep = num_candidates.min(self.config.planner.beam_width);
@@ -338,36 +387,45 @@ impl<M: OmniModel> BeamCtx<'_, M> {
                     FastBeam {
                         slot: cand_idx,
                         actions: seq,
-                        ret: rets[cand_idx],
+                        rep0_ret: rep0_rets[cand_idx],
+                        rep0_surv: rep0_survs[cand_idx],
+                        ret: rank_rets[cand_idx],
                         prior_score: cand_priors[cand_idx],
-                        surv: survs[cand_idx],
-                        critic_std: cstds.map(|v| v[cand_idx]),
+                        surv: rank_survs[cand_idx],
+                        critic_std: rank_cstds.as_ref().map(|v| v[cand_idx]),
+                        flow_std: rank_fstds.as_ref().map(|v| v[cand_idx]),
                     }
                 })
                 .collect();
         }
 
-        let summary: Vec<BeamCandidate> = beams
-            .into_iter()
-            .map(|b| BeamCandidate {
-                actions: b.actions,
-                ret: b.ret,
-                prior_score: b.prior_score,
-                surv: b.surv,
-                critic_std: b.critic_std,
-            })
-            .collect();
-        self.finalize_beams(summary, branches_evaluated, imagined_steps)
+        let best = &beams[0];
+        let res = finalize_plan_report(
+            "BeamSearch",
+            best.actions.clone(),
+            best.ret,
+            best.surv,
+            best.critic_std,
+            best.flow_std,
+            branches_evaluated,
+            imagined_steps,
+            self.config,
+        )?;
+        Ok((res, OmniWarmStart::Beam { nominal: best.actions.clone() }))
     }
 
     fn plan_chunked(&mut self) -> Result<(OmniPlanReport, OmniWarmStart)> {
+        let replicas = self.config.uncertainty_replicas.max(1);
         let mut beams = vec![ChunkedBeam {
             state: self.root_state.branch_state(0)?,
             actions: Vec::with_capacity(self.setup.horizon),
+            rep0_ret: 0.0,
+            rep0_surv: 1.0,
             ret: 0.0,
             prior_score: 0.0,
             surv: 1.0,
             critic_std: None,
+            flow_std: None,
         }];
         let (mut branches_evaluated, mut imagined_steps) = (0usize, 0usize);
         let mut step_actions = Vec::with_capacity(self.setup.batch_size);
@@ -375,6 +433,8 @@ impl<M: OmniModel> BeamCtx<'_, M> {
         for h in 0..self.setup.horizon {
             let mut top_beams: Vec<(usize, ChunkedBeam)> =
                 Vec::with_capacity(self.config.planner.beam_width + 1);
+            let mut multi_rep_cands: Vec<ChunkedBeam> =
+                if replicas > 1 { Vec::with_capacity(beams.len() * self.k) } else { Vec::new() };
             let mut cand_order_idx = 0usize;
             let need_child_states = h + 1 < self.setup.horizon;
             let gamma_h = self.setup.discount.powf((h * self.setup.repeat) as f64);
@@ -425,7 +485,7 @@ impl<M: OmniModel> BeamCtx<'_, M> {
             }
 
             for (p_idx, (beam, children)) in beams.iter().zip(all_children.iter()).enumerate() {
-                let surv_w = if self.config.planner.survival_weighting { beam.surv } else { 1.0 };
+                let surv_w = if self.config.planner.survival_weighting { beam.rep0_surv } else { 1.0 };
                 for (chunk_idx, act_chunk) in children.chunks(self.setup.batch_size).enumerate() {
                     let chunk_len = act_chunk.len();
                     let chunk_base = chunk_idx * self.setup.batch_size;
@@ -449,8 +509,8 @@ impl<M: OmniModel> BeamCtx<'_, M> {
                         &mut step_actions,
                         chunk_len,
                         h,
-                        vec![beam.ret; chunk_len],
-                        vec![beam.surv; chunk_len],
+                        vec![beam.rep0_ret; chunk_len],
+                        vec![beam.rep0_surv; chunk_len],
                         &mut imagined_steps,
                     )?;
                     let (rets, survs, cstds) =
@@ -466,6 +526,27 @@ impl<M: OmniModel> BeamCtx<'_, M> {
                                     * self.setup.prior_weight
                                     * v[p_idx * self.k + chunk_base + slot]
                             });
+                        if replicas > 1 {
+                            let state = if need_child_states {
+                                self.engine.state().branch_state(slot)?
+                            } else {
+                                beam.state.clone()
+                            };
+                            let mut seq = beam.actions.clone();
+                            seq.push(act_chunk[slot].clone());
+                            multi_rep_cands.push(ChunkedBeam {
+                                state,
+                                actions: seq,
+                                rep0_ret: ret,
+                                rep0_surv: survs[slot],
+                                ret,
+                                prior_score,
+                                surv: survs[slot],
+                                critic_std: cstds.map(|v| v[slot]),
+                                flow_std: None,
+                            });
+                            continue;
+                        }
                         let rank_score = ret + prior_score;
                         let better_than = |(o_idx, o_beam): &(usize, ChunkedBeam)| {
                             cmp_desc_f64(rank_score, o_beam.ret + o_beam.prior_score)
@@ -485,10 +566,13 @@ impl<M: OmniModel> BeamCtx<'_, M> {
                             let cand = ChunkedBeam {
                                 state,
                                 actions: seq,
+                                rep0_ret: ret,
+                                rep0_surv: survs[slot],
                                 ret,
                                 prior_score,
                                 surv: survs[slot],
                                 critic_std: cstds.map(|v| v[slot]),
+                                flow_std: None,
                             };
                             let pos = top_beams.iter().position(better_than).unwrap_or(top_beams.len());
                             top_beams.insert(pos, (order_idx, cand));
@@ -499,121 +583,96 @@ impl<M: OmniModel> BeamCtx<'_, M> {
                     }
                 }
             }
-            beams = top_beams.into_iter().map(|(_, b)| b).collect();
-        }
-
-        let summary: Vec<BeamCandidate> = beams
-            .into_iter()
-            .map(|b| BeamCandidate {
-                actions: b.actions,
-                ret: b.ret,
-                prior_score: b.prior_score,
-                surv: b.surv,
-                critic_std: b.critic_std,
-            })
-            .collect();
-        self.finalize_beams(summary, branches_evaluated, imagined_steps)
-    }
-
-    fn finalize_beams(
-        &mut self,
-        beams: Vec<BeamCandidate>,
-        branches_evaluated: usize,
-        mut imagined_steps: usize,
-    ) -> Result<(OmniPlanReport, OmniWarmStart)> {
-        let replicas = self.config.uncertainty_replicas.max(1);
-        if replicas <= 1 {
-            let best = &beams[0];
-            let res = finalize_plan_report(
-                "BeamSearch",
-                best.actions.clone(),
-                best.ret,
-                best.surv,
-                best.critic_std,
-                None,
-                branches_evaluated,
-                imagined_steps,
-                self.config,
-            )?;
-            return Ok((res, OmniWarmStart::Beam { nominal: best.actions.clone() }));
-        }
-        let sequences: Vec<Vec<Action>> = beams.iter().map(|b| b.actions.clone()).collect();
-        let has_critic = beams.iter().all(|b| b.critic_std.is_some());
-        let mut outputs = Vec::with_capacity(replicas);
-        outputs.push(BatchEvalOutput {
-            returns: beams.iter().map(|b| b.ret).collect(),
-            survivals: beams.iter().map(|b| b.surv).collect(),
-            critic_stds: has_critic.then(|| beams.iter().map(|b| b.critic_std.expect("checked")).collect()),
-            flow_return_stds: None,
-            imagined_steps: 0,
-        });
-        for rep in 1..replicas {
-            let mut rep_root = self.root_state.clone();
-            rep_root.seed = replica_seed(self.root_state.seed, 0, rep);
-            outputs.push(evaluate_omni_trajectories_single_replica(
-                self.engine,
-                &rep_root,
-                &sequences,
-                self.config,
-                self.scorer,
-                self.value_head,
-                self.actor_critic,
-                0,
-            )?);
-        }
-        let agg = aggregate_replica_outputs(&outputs, self.config.flow_uncertainty_beta);
-        imagined_steps = imagined_steps.saturating_add(agg.imagined_steps);
-        let mut best_idx = 0usize;
-        let mut best_rank = agg.returns[0] + beams[0].prior_score;
-        for (i, beam) in beams.iter().enumerate().skip(1) {
-            let rank = agg.returns[i] + beam.prior_score;
-            if rank > best_rank {
-                best_rank = rank;
-                best_idx = i;
+            if replicas > 1 {
+                let cand_seqs: Vec<Vec<Action>> = multi_rep_cands.iter().map(|c| c.actions.clone()).collect();
+                let has_critic = multi_rep_cands.iter().all(|c| c.critic_std.is_some());
+                let mut outputs = Vec::with_capacity(replicas);
+                outputs.push(BatchEvalOutput {
+                    returns: multi_rep_cands.iter().map(|c| c.rep0_ret).collect(),
+                    survivals: multi_rep_cands.iter().map(|c| c.rep0_surv).collect(),
+                    critic_stds: has_critic
+                        .then(|| multi_rep_cands.iter().map(|c| c.critic_std.expect("checked")).collect()),
+                    flow_return_stds: None,
+                    imagined_steps: 0,
+                });
+                for rep in 1..replicas {
+                    let mut rep_root = self.root_state.clone();
+                    rep_root.seed = replica_seed(self.root_state.seed, rep);
+                    outputs.push(evaluate_omni_trajectories_single_replica(
+                        self.engine,
+                        &rep_root,
+                        &cand_seqs,
+                        self.config,
+                        self.scorer,
+                        self.value_head,
+                        self.actor_critic,
+                        0,
+                    )?);
+                }
+                let agg = aggregate_replica_outputs(&outputs, self.config.flow_uncertainty_beta);
+                imagined_steps = imagined_steps.saturating_add(agg.imagined_steps);
+                for (i, c) in multi_rep_cands.iter_mut().enumerate() {
+                    c.ret = agg.returns[i];
+                    c.surv = agg.survivals[i];
+                    c.critic_std = agg.critic_stds.as_ref().map(|v| v[i]);
+                    c.flow_std = agg.flow_return_stds.as_ref().map(|v| v[i]);
+                }
+                let mut order: Vec<usize> = (0..multi_rep_cands.len()).collect();
+                order.sort_by(|&a, &b| {
+                    cmp_desc_f64(
+                        multi_rep_cands[a].ret + multi_rep_cands[a].prior_score,
+                        multi_rep_cands[b].ret + multi_rep_cands[b].prior_score,
+                    )
+                    .then_with(|| a.cmp(&b))
+                });
+                let keep = multi_rep_cands.len().min(self.config.planner.beam_width);
+                let mut slots: Vec<Option<ChunkedBeam>> = multi_rep_cands.into_iter().map(Some).collect();
+                beams = order[..keep].iter().map(|&idx| slots[idx].take().expect("unique")).collect();
+            } else {
+                beams = top_beams.into_iter().map(|(_, b)| b).collect();
             }
         }
-        let best_seq = sequences[best_idx].clone();
+
+        let best = &beams[0];
         let res = finalize_plan_report(
             "BeamSearch",
-            best_seq.clone(),
-            agg.returns[best_idx],
-            agg.survivals[best_idx],
-            agg.critic_stds.as_ref().map(|v| v[best_idx]),
-            agg.flow_return_stds.as_ref().map(|v| v[best_idx]),
+            best.actions.clone(),
+            best.ret,
+            best.surv,
+            best.critic_std,
+            best.flow_std,
             branches_evaluated,
             imagined_steps,
             self.config,
         )?;
-        Ok((res, OmniWarmStart::Beam { nominal: best_seq }))
+        Ok((res, OmniWarmStart::Beam { nominal: best.actions.clone() }))
     }
-}
-
-struct BeamCandidate {
-    actions: Vec<Action>,
-    ret: f64,
-    prior_score: f64,
-    surv: f64,
-    critic_std: Option<f64>,
 }
 
 #[derive(Clone)]
 struct FastBeam {
     slot: usize,
     actions: Vec<Action>,
+    rep0_ret: f64,
+    rep0_surv: f64,
     ret: f64,
     prior_score: f64,
     surv: f64,
     critic_std: Option<f64>,
+    flow_std: Option<f64>,
 }
 
 #[derive(Clone)]
 struct ChunkedBeam {
     state: OmniRolloutState,
     actions: Vec<Action>,
+    rep0_ret: f64,
+    rep0_surv: f64,
     ret: f64,
     prior_score: f64,
     surv: f64,
     critic_std: Option<f64>,
+    flow_std: Option<f64>,
 }
 
 /// Batched Beam Search using on-device [`BatchedOmniRolloutEngine::select_branches`] pruning

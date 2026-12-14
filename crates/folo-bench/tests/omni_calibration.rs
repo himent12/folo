@@ -120,6 +120,24 @@ fn evaluate_omni_calibration_determinism_threads_and_serde() {
     let copy_4 = in_pool(4, &|| evaluate_omni_calibration(&cfg, &mut CopyLastOmniEntry::new()).unwrap());
     assert_eq!(copy_1, copy_4);
     assert_eq!((copy_1.detect_samples, copy_1.forecast_samples, copy_1.ood_auroc), (0, 0, None));
+    assert_eq!((copy_1.forecast_ece_mean, copy_1.forecast_brier_mean), (None, None));
+    assert_eq!(copy_1.forecast_horizon_coverage, 0.0);
+
+    // Unbounded rank-order scores in compute_aurc must NOT be clamped to [0, 1].
+    let unbounded_good = [(10.0, true), (5.0, true), (-2.0, false), (-8.0, false)];
+    let unbounded_bad = [(10.0, false), (5.0, false), (-2.0, true), (-8.0, true)];
+    assert!(compute_aurc(&unbounded_good) < compute_aurc(&unbounded_bad));
+
+    // Single-episode fallback donor and empty forecast_horizons work cleanly.
+    let mut cfg_1ep = fast_cal_config("arena");
+    cfg_1ep.episodes = 1;
+    cfg_1ep.forecast_horizons = Vec::new();
+    let rep_1ep = evaluate_omni_calibration(&cfg_1ep, &mut OmniOracleEntry::new()).unwrap();
+    assert_eq!(
+        (rep_1ep.forecast_ece_mean, rep_1ep.forecast_brier_mean, rep_1ep.forecast_samples),
+        (None, None, 0)
+    );
+    assert_eq!(rep_1ep.forecast_horizon_coverage, 0.0);
 }
 
 /// Test wrapper over `OmniOracleEntry` that simulates either:
@@ -226,4 +244,146 @@ fn prior_mismatch_ood_probe_abstention_and_validation() {
     let mut bad_unc = UncertaintyProbeEntry::new(true);
     bad_unc.emit_nan_uncertainty = true;
     assert!(matches!(evaluate_omni_calibration(&cfg, &mut bad_unc), Err(OmniBenchError::Entry(_))));
+
+    // 4. Entry that spikes uncertainty ONLY on the immediate scene-cut frame (step 0) and
+    //    recovers to low ID uncertainty on subsequent frames must still achieve ood_auroc == 1.0.
+    struct OneFrameRecoveryEntry {
+        oracle: OmniOracleEntry,
+        steps_since_reset: usize,
+        last_unc: Option<f64>,
+    }
+    impl OmniEntry for OneFrameRecoveryEntry {
+        fn name(&self) -> &str {
+            "one-frame-recovery"
+        }
+        fn detect_static(&mut self, frame: &Image) -> folo_bench::omni::Result<(Vec<Detection>, f64)> {
+            self.oracle.detect_static(frame)
+        }
+        fn reset(&mut self, ctx: &WorldRolloutContext) -> folo_bench::omni::Result<()> {
+            self.steps_since_reset = 0;
+            self.last_unc = None;
+            self.oracle.reset(ctx)
+        }
+        fn step_observe(
+            &mut self,
+            observed_frame: &Image,
+            prev_action: Option<&Action>,
+        ) -> folo_bench::omni::Result<Vec<Detection>> {
+            let prior_dets = self.oracle.step_observe(observed_frame, prev_action)?;
+            let (stateless_dets, _) = self.oracle.detect_static(observed_frame)?;
+            let mismatch = prior_dets != stateless_dets;
+            self.last_unc = Some(if self.steps_since_reset == 0 && mismatch { 0.95 } else { 0.05 });
+            self.steps_since_reset += 1;
+            Ok(stateless_dets)
+        }
+        fn step_rollout(&mut self, action: &Action) -> folo_bench::omni::Result<OmniStepOut> {
+            self.oracle.step_rollout(action)
+        }
+        fn last_uncertainty(&self) -> Option<f64> {
+            self.last_unc
+        }
+    }
+    let mut rec =
+        OneFrameRecoveryEntry { oracle: OmniOracleEntry::new(), steps_since_reset: 0, last_unc: None };
+    let rep_rec = evaluate_omni_calibration(&cfg, &mut rec).unwrap();
+    assert_eq!(rep_rec.ood_auroc, Some(1.0), "1-frame scene-cut recovery must score AUROC == 1.0");
+
+    // 5. Partial forecast horizon emissions (e.g. only h=1 populated, h=2,4 empty) must average
+    //    only populated horizons and report forecast_horizon_coverage == 1/3.
+    struct SparseForecastEntry {
+        oracle: OmniOracleEntry,
+        h: usize,
+    }
+    impl OmniEntry for SparseForecastEntry {
+        fn name(&self) -> &str {
+            "sparse-forecast"
+        }
+        fn detect_static(&mut self, frame: &Image) -> folo_bench::omni::Result<(Vec<Detection>, f64)> {
+            self.oracle.detect_static(frame)
+        }
+        fn reset(&mut self, ctx: &WorldRolloutContext) -> folo_bench::omni::Result<()> {
+            self.h = 0;
+            self.oracle.reset(ctx)
+        }
+        fn step_observe(
+            &mut self,
+            frame: &Image,
+            prev_action: Option<&Action>,
+        ) -> folo_bench::omni::Result<Vec<Detection>> {
+            self.oracle.step_observe(frame, prev_action)
+        }
+        fn step_rollout(&mut self, action: &Action) -> folo_bench::omni::Result<OmniStepOut> {
+            self.h += 1;
+            let mut out = self.oracle.step_rollout(action)?;
+            if self.h == 1 {
+                // Inject single false positive with conf 0.6 alongside exact GT to get nonzero ECE.
+                out.anticipated_detections =
+                    vec![Detection { bbox: Xyxy::new(0.0, 0.0, 1.0, 1.0), score: 0.6, class: 0 }];
+            } else {
+                out.anticipated_detections.clear();
+            }
+            Ok(out)
+        }
+    }
+    let mut sparse = SparseForecastEntry { oracle: OmniOracleEntry::new(), h: 0 };
+    let rep_sparse = evaluate_omni_calibration(&cfg, &mut sparse).unwrap();
+    assert!((rep_sparse.forecast_horizon_coverage - 1.0 / 3.0).abs() < 1e-12);
+    assert!(
+        (rep_sparse.forecast_ece_mean.unwrap() - f64::from(0.6f32)).abs() < 1e-6,
+        "empty horizons must not dilute forecast_ece_mean, got {:?}",
+        rep_sparse.forecast_ece_mean
+    );
+
+    // 6. Tied equal-confidence detections in reversed order must yield identical ECE/Brier/AURC.
+    struct PermutedTiedEntry {
+        oracle: OmniOracleEntry,
+        reverse: bool,
+    }
+    impl OmniEntry for PermutedTiedEntry {
+        fn name(&self) -> &str {
+            "permuted-tied"
+        }
+        fn detect_static(&mut self, frame: &Image) -> folo_bench::omni::Result<(Vec<Detection>, f64)> {
+            let (base, ms) = self.oracle.detect_static(frame)?;
+            let mut dets = Vec::new();
+            if let Some(d0) = base.first() {
+                dets.push(Detection { bbox: d0.bbox, score: 0.7, class: d0.class });
+                let shifted = Xyxy::new(
+                    (d0.bbox.x1 + 1.0).min(62.0),
+                    d0.bbox.y1,
+                    (d0.bbox.x2 + 1.0).min(64.0),
+                    d0.bbox.y2,
+                );
+                dets.push(Detection { bbox: shifted, score: 0.7, class: d0.class });
+            }
+            if self.reverse {
+                dets.reverse();
+            }
+            Ok((dets, ms))
+        }
+        fn reset(&mut self, ctx: &WorldRolloutContext) -> folo_bench::omni::Result<()> {
+            self.oracle.reset(ctx)
+        }
+        fn step_observe(
+            &mut self,
+            frame: &Image,
+            prev_action: Option<&Action>,
+        ) -> folo_bench::omni::Result<Vec<Detection>> {
+            self.oracle.step_observe(frame, prev_action)
+        }
+        fn step_rollout(&mut self, action: &Action) -> folo_bench::omni::Result<OmniStepOut> {
+            self.oracle.step_rollout(action)
+        }
+    }
+    let r_fwd = evaluate_omni_calibration(
+        &cfg,
+        &mut PermutedTiedEntry { oracle: OmniOracleEntry::new(), reverse: false },
+    )
+    .unwrap();
+    let r_rev = evaluate_omni_calibration(
+        &cfg,
+        &mut PermutedTiedEntry { oracle: OmniOracleEntry::new(), reverse: true },
+    )
+    .unwrap();
+    assert_eq!(r_fwd, r_rev, "equal-confidence detection permutation must not alter calibration metrics");
 }

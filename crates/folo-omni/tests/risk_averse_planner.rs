@@ -383,10 +383,128 @@ fn multi_replica_flow_uncertainty_lcb_and_deterministic_parity() {
     let rb2 = pb2.plan_from_context_frames_report(&frames).unwrap();
     let s0 = rb0.flow_return_std.expect("flow_return_std");
     let s2 = rb2.flow_return_std.expect("flow_return_std");
-    assert!(s0.is_finite() && s0 >= 0.0 && s2.is_finite() && s2 >= 0.0);
-    assert!(rb2.plan.expected_return <= rb0.plan.expected_return + 1e-5);
-    if s2 > 0.0 {
-        assert!(!rb2.reliable, "flow_return_std ({s2}) > 0.0 must flip reliable=false");
+    assert!(
+        s0.is_finite() && s0 > 0.0 && s2.is_finite() && s2 > 0.0,
+        "stochastic replicas must vary: s0={s0}, s2={s2}"
+    );
+    assert!(
+        rb2.plan.expected_return < rb0.plan.expected_return,
+        "positive flow_uncertainty_beta must strictly lower LCB expected_return: {} vs {}",
+        rb2.plan.expected_return,
+        rb0.plan.expected_return
+    );
+    assert!(!rb2.reliable, "flow_return_std ({s2}) > 0.0 must flip reliable=false");
+
+    // 3. uncertainty_replicas > 1 must reject BatchedNoiseMode::Independent (which breaks CRN).
+    let mut p_indep = OmniPlanner::new(
+        make_tiny_model(3, 4301),
+        stoch_sample,
+        ActionSpace::Discrete { names: vec!["a0".into(), "a1".into(), "a2".into()] },
+        OmniPlannerConfig::new(
+            PlannerConfig::exhaustive(1).with_seed(29),
+            vec![OmniPlanObjective::NeuralReward { weight: 1.0 }],
+        )
+        .with_uncertainty_replicas(2),
+    )
+    .unwrap();
+    p_indep.engine_mut().set_noise_mode(folo_world::BatchedNoiseMode::Independent);
+    assert!(
+        p_indep.plan_from_context_frames_report(&frames).is_err(),
+        "uncertainty_replicas > 1 must reject BatchedNoiseMode::Independent"
+    );
+
+    // 4. BeamSearch (both in-place AND chunked with beam_width=1) applies flow LCB BEFORE pruning,
+    //    matching exhaustive search at horizon=1 on the same stochastic replicas!
+    let space3 = ActionSpace::Discrete { names: vec!["a0".into(), "a1".into(), "a2".into()] };
+    let obj_rew = vec![OmniPlanObjective::NeuralReward { weight: 1.0 }];
+    let m_beam = make_tiny_model(3, 4301);
+    {
+        let mut rng = Rng::seed(4302);
+        let _ng = no_grad();
+        for (name, p) in m_beam.named_parameters() {
+            if name.contains("reward_done_head.") && name.ends_with(".weight") {
+                p.copy_from(&Tensor::randn(p.dims(), 0.0, 0.25, &mut rng)).unwrap();
+            }
+        }
+    }
+    let exh_cfg = OmniPlannerConfig::new(
+        PlannerConfig::exhaustive(1).with_seed(77).with_survival_weighting(false),
+        obj_rew.clone(),
+    )
+    .with_uncertainty_replicas(3)
+    .with_flow_uncertainty_beta(4.0);
+    let beam_cfg = OmniPlannerConfig::new(
+        PlannerConfig::beam_search(1, 1).with_seed(77).with_survival_weighting(false),
+        obj_rew.clone(),
+    )
+    .with_uncertainty_replicas(3)
+    .with_flow_uncertainty_beta(4.0);
+
+    let mut p_exh =
+        OmniPlanner::new(m_beam.clone_weights().unwrap(), stoch_sample, space3.clone(), exh_cfg).unwrap();
+    let eng_bip =
+        folo_omni::BatchedOmniRolloutEngine::new(m_beam.clone_weights().unwrap(), stoch_sample, 4, 77)
+            .unwrap();
+    let mut p_bip = OmniPlanner::from_engine(eng_bip, space3.clone(), beam_cfg.clone()).unwrap();
+    let eng_bch =
+        folo_omni::BatchedOmniRolloutEngine::new(m_beam.clone_weights().unwrap(), stoch_sample, 2, 77)
+            .unwrap();
+    let mut p_bch = OmniPlanner::from_engine(eng_bch, space3.clone(), beam_cfg).unwrap();
+    let r_exh = p_exh.plan_from_context_frames_report(&frames).unwrap();
+    let r_bip = p_bip.plan_from_context_frames_report(&frames).unwrap();
+    let r_bch = p_bch.plan_from_context_frames_report(&frames).unwrap();
+    assert_eq!(
+        r_bip.plan.action_sequence, r_exh.plan.action_sequence,
+        "in-place beam must match exhaustive LCB"
+    );
+    assert_eq!(
+        r_bch.plan.action_sequence, r_exh.plan.action_sequence,
+        "chunked beam must match exhaustive LCB"
+    );
+    assert!((r_bip.plan.expected_return - r_exh.plan.expected_return).abs() < 1e-5);
+    assert!((r_bch.plan.expected_return - r_exh.plan.expected_return).abs() < 1e-5);
+
+    // 5. Constant returns across 49 replicas must yield exact 0.0 variance and remain reliable with limit 0.0!
+    let cfg_49 = OmniPlannerConfig::new(
+        PlannerConfig::exhaustive(1).with_seed(5).with_survival_weighting(false),
+        obj_rew.clone(),
+    )
+    .with_uncertainty_replicas(49)
+    .with_max_plan_uncertainty(Some(0.0));
+    let mut p_49 =
+        OmniPlanner::new(m_beam.clone_weights().unwrap(), det_sample, space3.clone(), cfg_49).unwrap();
+    let r_49 = p_49.plan_from_context_frames_report(&frames).unwrap();
+    assert_eq!(
+        r_49.flow_return_std,
+        Some(0.0),
+        "49 identical deterministic replicas must have exact 0.0 std"
+    );
+    assert!(r_49.reliable, "exact 0.0 std with max_plan_uncertainty=Some(0.0) must remain reliable");
+
+    // 6. Mixed Actor-Critic + multi-replica CEM & MPPI (2 iterations) with use_q_critic=true and value_weight=0.0.
+    let ac_q = OmniActorCritic::new(
+        OmniActorCriticConfig::sota_for_model(m_beam.config())
+            .with_hidden_dim(16)
+            .with_num_layers(1)
+            .with_num_critics(3),
+        &mut Rng::seed(4399),
+    )
+    .unwrap();
+    for pcfg in [
+        PlannerConfig::cem(2, 4, 2, 2).with_seed(19),
+        PlannerConfig::mppi(2, 4, 1.0).with_iterations(2).with_seed(19),
+    ] {
+        let mcfg = OmniPlannerConfig::new(pcfg, obj_rew.clone())
+            .with_uncertainty_replicas(2)
+            .with_flow_uncertainty_beta(1.0)
+            .with_critic_uncertainty_beta(1.0)
+            .with_value_weight(0.0);
+        let mut mp =
+            OmniPlanner::new(m_beam.clone_weights().unwrap(), stoch_sample, space3.clone(), mcfg).unwrap();
+        let rep = mp.plan_from_context_frames_with_actor_critic_report(&frames, &[], &ac_q).unwrap();
+        assert!(rep.plan.expected_return.is_finite());
+        assert!(rep.flow_return_std.is_some_and(|v| v.is_finite() && v >= 0.0));
+        assert!(rep.critic_std.is_some_and(|v| v.is_finite() && v >= 0.0));
     }
 }
 
