@@ -622,8 +622,8 @@ fn validate_latent_train_common(
         "{caller}: pixel_perception=true requires full-res RGB frames for perception/object_prior/pseudo-saliency/JEPA/perceptual losses; pre-encoded latent-only training only supports WorldSelfSupervised with object_prior=false, obj_flow_weight=0, future_feat_weight=0, and perceptual_loss_weight=0"
     );
     ensure_omni!(
-        !cfg.augment.hsv.iter().any(|&g| g > 0.0),
-        "latent pre-encoded training does not support pixel-space HSV augmentation (set augment.hsv = [0.0, 0.0, 0.0])"
+        !cfg.augment.has_pixel_augment(),
+        "latent pre-encoded training does not support pixel-space augmentation (disable hsv, photometric, noise, crop, and translate)"
     );
     validate_dataset_action_compat(&mcfg.action, train_space)?;
     cfg.augment.validate(train_space)?;

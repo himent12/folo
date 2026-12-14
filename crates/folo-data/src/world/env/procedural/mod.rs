@@ -6,6 +6,7 @@
 //! a zero-`libm`, SplitMix64-seeded [`Environment`] with exact screen-space [`FrameBox`] output matching
 //! [`ProceduralEnv::class_names`].
 
+pub mod domain_rand;
 pub mod physics;
 pub mod render;
 pub mod sim;
@@ -15,6 +16,7 @@ mod validate;
 #[cfg(test)]
 mod tests;
 
+pub use domain_rand::ProceduralDomainRandConfig;
 pub use spec::{
     ContinuousControlMode, MAX_PROCEDURAL_DIM, MAX_PROCEDURAL_ENTITIES, MAX_PROCEDURAL_STEPS,
     MAX_PROCEDURAL_WALLS, MIN_PROCEDURAL_DIM, MIN_PROCEDURAL_STEPS, ProceduralActionBinding,
@@ -29,6 +31,7 @@ use crate::synthetic::raster::Canvas;
 use crate::world::boxes::FrameBox;
 use crate::world::env::{Environment, entity, push_box};
 use crate::world::types::{Action, ActionSpace, DoneFlag, StepInfo, StepOut};
+use domain_rand::EpisodeDomainRand;
 use sim::SimState;
 use std::sync::Arc;
 
@@ -40,6 +43,7 @@ pub struct ProceduralEnv {
     class_names: Vec<String>,
     state: SimState,
     bg_cache: Arc<Canvas>,
+    episode_rand: Option<EpisodeDomainRand>,
 }
 
 impl ProceduralEnv {
@@ -48,14 +52,27 @@ impl ProceduralEnv {
         spec.validate()?;
         let bindings = spec.effective_bindings();
         let class_names = spec.class_names();
-        let bg_cache = Arc::new(render::build_bg_cache(&spec));
-        let state = SimState::new(&spec);
-        Ok(Self { spec, bindings, class_names, state, bg_cache })
+        let (episode_rand, bg_cache, state) = if let Some(ref dr_cfg) = spec.domain_rand {
+            let ep_rand = domain_rand::sample_episode_rand(&spec, dr_cfg, 0);
+            let bg_cache = Arc::new(render::build_bg_cache(&ep_rand.spec));
+            let state = SimState::new(&ep_rand.spec);
+            (Some(ep_rand), bg_cache, state)
+        } else {
+            let bg_cache = Arc::new(render::build_bg_cache(&spec));
+            let state = SimState::new(&spec);
+            (None, bg_cache, state)
+        };
+        Ok(Self { spec, bindings, class_names, state, bg_cache, episode_rand })
     }
 
-    /// Returns the validated [`ProceduralEnvSpec`] backing this environment.
+    /// Returns the validated base [`ProceduralEnvSpec`] backing this environment.
     pub fn spec(&self) -> &ProceduralEnvSpec {
         &self.spec
+    }
+
+    /// Returns the active per-episode [`ProceduralEnvSpec`] (reflecting domain randomization when enabled).
+    pub fn active_spec(&self) -> &ProceduralEnvSpec {
+        self.episode_rand.as_ref().map_or(&self.spec, |ep| &ep.spec)
     }
 
     /// Returns the deterministic deduplicated semantic class list (`FrameBox::class_id` indexes into this slice).
@@ -171,36 +188,48 @@ impl Environment for ProceduralEnv {
     }
 
     fn reset(&mut self, seed: u64) -> StepOut {
-        self.state.reset(&self.spec, seed);
+        if let Some(ref dr_cfg) = self.spec.domain_rand {
+            let ep_rand = domain_rand::sample_episode_rand(&self.spec, dr_cfg, seed);
+            self.bg_cache = Arc::new(render::build_bg_cache(&ep_rand.spec));
+            self.state.reset(&ep_rand.spec, seed);
+            self.episode_rand = Some(ep_rand);
+        } else {
+            self.episode_rand = None;
+            self.state.reset(&self.spec, seed);
+        }
         StepOut { frame: self.render(), reward: 0.0, done: DoneFlag::Running, info: self.state_info() }
     }
 
     fn step(&mut self, action: &Action) -> StepOut {
-        let reward = self.state.step(&self.spec, &self.bindings, action);
+        let active = self.episode_rand.as_ref().map_or(&self.spec, |ep| &ep.spec);
+        let reward = self.state.step(active, &self.bindings, action);
         StepOut { frame: self.render(), reward, done: self.state.done, info: self.state_info() }
     }
 
     fn render(&self) -> Image {
-        render::render_frame(&self.spec, &self.state, &self.bg_cache)
+        let active = self.active_spec();
+        let lut = self.episode_rand.as_ref().and_then(|ep| ep.lighting_lut.as_ref());
+        render::render_frame(active, &self.state, &self.bg_cache, lut)
     }
 
     fn state_info(&self) -> StepInfo {
-        let (wf, hf) = (self.spec.resolution[0] as f32, self.spec.resolution[1] as f32);
+        let active = self.active_spec();
+        let (wf, hf) = (active.resolution[0] as f32, active.resolution[1] as f32);
         let scale = wf.min(hf);
         let mut entities = Vec::with_capacity(1 + self.state.entities.len() + self.state.projectiles.len());
 
         entities.push(entity(
             0,
-            &self.spec.player.class_name,
+            &active.player.class_name,
             [self.state.player_x * wf, self.state.player_y * hf],
             [self.state.player_vx * wf, self.state.player_vy * hf],
-            self.spec.player.radius * scale,
-            self.spec.player.color,
+            active.player.radius * scale,
+            active.player.color,
             true,
         ));
 
         for e in &self.state.entities {
-            let ent_spec = &self.spec.entities[e.spec_idx];
+            let ent_spec = &active.entities[e.spec_idx];
             entities.push(entity(
                 e.id,
                 &ent_spec.class_name,
@@ -233,7 +262,8 @@ impl Environment for ProceduralEnv {
     }
 
     fn render_boxes(&self) -> Vec<FrameBox> {
-        let res = self.spec.resolution;
+        let active = self.active_spec();
+        let res = active.resolution;
         if res[0] == 0 || res[1] == 0 || self.class_names.is_empty() {
             return Vec::new();
         }
@@ -241,19 +271,19 @@ impl Environment for ProceduralEnv {
         let mut boxes = Vec::with_capacity(1 + self.state.entities.len() + self.state.projectiles.len());
 
         let player_rect = render::shape_pixel_bounds(
-            self.spec.player.shape,
+            active.player.shape,
             self.state.player_x,
             self.state.player_y,
-            self.spec.player.radius,
+            active.player.radius,
             render::PLAYER_MIN_RENDER_RADIUS,
             self.state.player_facing,
             true,
             res,
         );
-        push_box(&mut boxes, &class_refs, &self.spec.player.class_name, player_rect, res);
+        push_box(&mut boxes, &class_refs, &active.player.class_name, player_rect, res);
 
         for e in self.state.entities.iter().filter(|e| e.active) {
-            let ent_spec = &self.spec.entities[e.spec_idx];
+            let ent_spec = &active.entities[e.spec_idx];
             let rect = render::shape_pixel_bounds(
                 ent_spec.shape,
                 e.x,

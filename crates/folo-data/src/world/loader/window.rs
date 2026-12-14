@@ -5,9 +5,9 @@ use super::{FrameNormalize, Shared, StartPadding};
 use crate::error::Result;
 use crate::rng::Rng;
 use crate::simd::PlanarRow;
-use crate::simd::hsv::{HsvTables, hsv_row_inplace_scalar, rgb_row_to_planar_fused};
+use crate::simd::hsv::rgb_row_to_planar_fused;
 use crate::simd::planar::{rgb_to_planar_f32_div255, rgb_to_planar_u8};
-use crate::world::augment::{WindowAugmentPlan, resize_frame};
+use crate::world::augment::{WindowAugmentPlan, apply_hsv_row, crop_rgb_slice, resize_frame, resolve_crop};
 use crate::world::boxes::FrameBox;
 use crate::world::dataset::EpisodeTransitions;
 use crate::world::ram_cache::CachedEpisode;
@@ -99,6 +99,7 @@ impl Shared {
 
         let mut repeat_u8: Option<(Vec<u8>, [u32; 2])> = None;
         let mut repeat_f32: Option<(Vec<f32>, [u32; 2])> = None;
+        let mut rgb_scratch = if plan.needs_rgb_buffer() { vec![0u8; frame_elems] } else { Vec::new() };
         let mut slot_src_sizes = vec![orig_size; t_len];
         for (k, &maybe_idx) in slot_indices.iter().enumerate() {
             let dst_rng = k * frame_elems..(k + 1) * frame_elems;
@@ -111,8 +112,14 @@ impl Shared {
                                 Some(v) => v,
                                 None => {
                                     let mut b = vec![0u8; frame_elems];
-                                    let s =
-                                        self.write_frame_u8(spec.ep, 0, cached.as_deref(), &plan, &mut b)?;
+                                    let s = self.write_frame_u8(
+                                        spec.ep,
+                                        0,
+                                        cached.as_deref(),
+                                        &plan,
+                                        &mut rgb_scratch,
+                                        &mut b,
+                                    )?;
                                     repeat_u8.insert((b, s))
                                 }
                             };
@@ -123,8 +130,14 @@ impl Shared {
                                 Some(v) => v,
                                 None => {
                                     let mut b = vec![0.0f32; frame_elems];
-                                    let s =
-                                        self.write_frame_f32(spec.ep, 0, cached.as_deref(), &plan, &mut b)?;
+                                    let s = self.write_frame_f32(
+                                        spec.ep,
+                                        0,
+                                        cached.as_deref(),
+                                        &plan,
+                                        &mut rgb_scratch,
+                                        &mut b,
+                                    )?;
                                     repeat_f32.insert((b, s))
                                 }
                             };
@@ -136,13 +149,21 @@ impl Shared {
                 },
                 Some(idx) => {
                     slot_src_sizes[k] = if self.cfg.u8_frames {
-                        self.write_frame_u8(spec.ep, idx, cached.as_deref(), &plan, &mut frames_u8[dst_rng])?
+                        self.write_frame_u8(
+                            spec.ep,
+                            idx,
+                            cached.as_deref(),
+                            &plan,
+                            &mut rgb_scratch,
+                            &mut frames_u8[dst_rng],
+                        )?
                     } else {
                         self.write_frame_f32(
                             spec.ep,
                             idx,
                             cached.as_deref(),
                             &plan,
+                            &mut rgb_scratch,
                             &mut frames_f32[dst_rng],
                         )?
                     };
@@ -185,10 +206,7 @@ impl Shared {
             let mut win_boxes = Vec::with_capacity(t_len);
             let transform_slot = |src: &[FrameBox], src_size: [u32; 2]| -> Vec<FrameBox> {
                 src.iter()
-                    .filter_map(|b| {
-                        let mapped = b.map_resize(src_size, self.cfg.size, self.cfg.resize_mode)?;
-                        Some(if plan.flip_lr { mapped.flip_horizontal() } else { mapped })
-                    })
+                    .filter_map(|b| plan.map_box(b, src_size, self.cfg.size, self.cfg.resize_mode))
                     .collect()
             };
             let mut repeat_zero_boxes: Option<Vec<FrameBox>> = None;
@@ -259,12 +277,60 @@ impl Shared {
         Ok(dims)
     }
 
+    fn fill_augmented_rgb(
+        &self,
+        ep: usize,
+        frame_idx: usize,
+        cached: Option<&CachedEpisode>,
+        plan: &WindowAugmentPlan,
+        rgb_scratch: &mut Vec<u8>,
+    ) -> Result<[u32; 2]> {
+        let [w, h] = self.cfg.size;
+        let (wu, hu) = (w as usize, h as usize);
+        let plane = wu * hu;
+        let dims = if let Some(crop) = plan.crop {
+            if let Some(c) = cached
+                && c.frame_orig_sizes[frame_idx] == self.cfg.size
+            {
+                let (rect, _) = resolve_crop(crop, self.cfg.size);
+                let cropped = crop_rgb_slice(c.frame_slice(frame_idx), self.cfg.size, rect);
+                let resized = resize_frame(&cropped, self.cfg.size, self.cfg.resize_mode);
+                rgb_scratch.copy_from_slice(&resized.data);
+                self.cfg.size
+            } else if self.ds.episode_resolution(ep) == self.cfg.size
+                && let Some(raw) = self.ds.get_raw_rgb24(ep, frame_idx)
+                && raw.len() == plane * 3
+            {
+                let (rect, _) = resolve_crop(crop, self.cfg.size);
+                let cropped = crop_rgb_slice(raw, self.cfg.size, rect);
+                let resized = resize_frame(&cropped, self.cfg.size, self.cfg.resize_mode);
+                rgb_scratch.copy_from_slice(&resized.data);
+                self.cfg.size
+            } else {
+                let img = self.ds.get_frame(ep, frame_idx)?;
+                let src_dims = [img.width, img.height];
+                let (rect, _) = resolve_crop(crop, src_dims);
+                let cropped = crop_rgb_slice(&img.data, src_dims, rect);
+                let resized = resize_frame(&cropped, self.cfg.size, self.cfg.resize_mode);
+                rgb_scratch.copy_from_slice(&resized.data);
+                src_dims
+            }
+        } else {
+            self.with_resized_rgb(ep, frame_idx, cached, |rgb| {
+                rgb_scratch.copy_from_slice(rgb);
+            })?
+        };
+        plan.apply_rgb_inplace(rgb_scratch, wu, hu);
+        Ok(dims)
+    }
+
     fn write_frame_u8(
         &self,
         ep: usize,
         frame_idx: usize,
         cached: Option<&CachedEpisode>,
         plan: &WindowAugmentPlan,
+        rgb_scratch: &mut Vec<u8>,
         dst: &mut [u8],
     ) -> Result<[u32; 2]> {
         let (wu, hu) = (self.cfg.size[0] as usize, self.cfg.size[1] as usize);
@@ -272,6 +338,21 @@ impl Shared {
         let (r, rest) = dst.split_at_mut(plane);
         let (g, b) = rest.split_at_mut(plane);
         let stride = wu * 3;
+        if plan.needs_rgb_buffer() {
+            let dims = self.fill_augmented_rgb(ep, frame_idx, cached, plan, rgb_scratch)?;
+            for y in 0..hu {
+                let src_row = &rgb_scratch[y * stride..(y + 1) * stride];
+                let rng = y * wu..(y + 1) * wu;
+                rgb_to_planar_u8(
+                    src_row,
+                    &mut r[rng.clone()],
+                    &mut g[rng.clone()],
+                    &mut b[rng],
+                    plan.flip_lr,
+                );
+            }
+            return Ok(dims);
+        }
         self.with_resized_rgb(ep, frame_idx, cached, |rgb| {
             for y in 0..hu {
                 let src_row = &rgb[y * stride..(y + 1) * stride];
@@ -299,6 +380,7 @@ impl Shared {
         frame_idx: usize,
         cached: Option<&CachedEpisode>,
         plan: &WindowAugmentPlan,
+        rgb_scratch: &mut Vec<u8>,
         dst: &mut [f32],
     ) -> Result<[u32; 2]> {
         let (wu, hu) = (self.cfg.size[0] as usize, self.cfg.size[1] as usize);
@@ -306,6 +388,34 @@ impl Shared {
         let (r, rest) = dst.split_at_mut(plane);
         let (g, b) = rest.split_at_mut(plane);
         let stride = wu * 3;
+        if plan.needs_rgb_buffer() {
+            let dims = self.fill_augmented_rgb(ep, frame_idx, cached, plan, rgb_scratch)?;
+            for y in 0..hu {
+                let src_row = &rgb_scratch[y * stride..(y + 1) * stride];
+                let rng = y * wu..(y + 1) * wu;
+                match self.cfg.normalize {
+                    FrameNormalize::ZeroToOne => {
+                        rgb_to_planar_f32_div255(
+                            src_row,
+                            &mut r[rng.clone()],
+                            &mut g[rng.clone()],
+                            &mut b[rng],
+                            plan.flip_lr,
+                        );
+                    }
+                    FrameNormalize::NegOneToOne => {
+                        let (rr, gg, bb) = (&mut r[rng.clone()], &mut g[rng.clone()], &mut b[rng]);
+                        for (x, px) in src_row.as_chunks::<3>().0.iter().enumerate() {
+                            let d = if plan.flip_lr { wu - 1 - x } else { x };
+                            rr[d] = NEG_ONE_TO_ONE_LUT[px[0] as usize];
+                            gg[d] = NEG_ONE_TO_ONE_LUT[px[1] as usize];
+                            bb[d] = NEG_ONE_TO_ONE_LUT[px[2] as usize];
+                        }
+                    }
+                }
+            }
+            return Ok(dims);
+        }
         let mut tmp_row = if self.cfg.normalize == FrameNormalize::NegOneToOne && plan.hsv.is_some() {
             vec![0u8; stride]
         } else {
@@ -354,14 +464,4 @@ impl Shared {
             }
         })
     }
-}
-
-#[inline]
-fn apply_hsv_row(row: &mut [u8], t: &HsvTables) {
-    #[cfg(target_arch = "x86_64")]
-    if crate::simd::has_avx2() {
-        crate::simd::hsv::hsv_row_inplace(row, t);
-        return;
-    }
-    hsv_row_inplace_scalar(row, t);
 }

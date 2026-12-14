@@ -1,5 +1,6 @@
 //! JSON-serializable specification types for [`super::ProceduralEnv`].
 
+use super::domain_rand::ProceduralDomainRandConfig;
 use crate::world::types::ActionSpace;
 use serde::{Deserialize, Serialize};
 
@@ -410,6 +411,9 @@ pub struct ProceduralEnvSpec {
     pub entities: Vec<ProceduralEntitySpec>,
     /// Reward shaping and contact rules.
     pub rules: ProceduralRules,
+    /// Optional per-reset visual and geometric domain randomization configuration.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub domain_rand: Option<ProceduralDomainRandConfig>,
 }
 
 impl Default for ProceduralEnvSpec {
@@ -430,6 +434,7 @@ impl Default for ProceduralEnvSpec {
             walls: Vec::new(),
             entities: vec![ProceduralEntitySpec::default()],
             rules: ProceduralRules::default(),
+            domain_rand: None,
         }
     }
 }

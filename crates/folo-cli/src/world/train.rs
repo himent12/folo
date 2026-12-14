@@ -357,7 +357,7 @@ fn build_flip_augment(train_ds: &dyn WorldDataset) -> Result<SequenceAugmentConf
         ))
         .hint("omit `--flip-augment` for action spaces without left/right symmetry")
     })?;
-    Ok(SequenceAugmentConfig { hsv: [0.0; 3], flip_lr: 0.5, flip_action_map: Some(map) })
+    Ok(SequenceAugmentConfig { flip_lr: 0.5, flip_action_map: Some(map), ..SequenceAugmentConfig::default() })
 }
 
 fn build_train_config(

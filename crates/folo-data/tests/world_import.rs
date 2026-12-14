@@ -377,9 +377,13 @@ fn infer_flip_action_map_and_import_validation_regressions() {
             .action_space();
         let got = infer_flip_action_map(&sp).unwrap();
         assert_eq!(got, want);
-        SequenceAugmentConfig { hsv: [0.0; 3], flip_lr: 0.5, flip_action_map: Some(got) }
-            .validate(&sp)
-            .unwrap();
+        SequenceAugmentConfig {
+            flip_lr: 0.5,
+            flip_action_map: Some(got),
+            ..SequenceAugmentConfig::default()
+        }
+        .validate(&sp)
+        .unwrap();
     }
     let cd = ActionSpace::Discrete {
         names: [

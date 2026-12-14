@@ -176,8 +176,13 @@ fn draw_border_frame(canvas: &mut Canvas, color: [f32; 3]) {
     fill_canvas_rect(canvas, w - 1, 0, w, h, color);
 }
 
-/// Renders the live simulation state onto a copy of `bg_cache`.
-pub(crate) fn render_frame(spec: &ProceduralEnvSpec, state: &SimState, bg_cache: &Canvas) -> Image {
+/// Renders the live simulation state onto a copy of `bg_cache`, applying an optional precomputed RGB lighting LUT.
+pub(crate) fn render_frame(
+    spec: &ProceduralEnvSpec,
+    state: &SimState,
+    bg_cache: &Canvas,
+    lighting_lut: Option<&[[u8; 256]; 3]>,
+) -> Image {
     let mut canvas = Canvas::new(0, 0);
     canvas.copy_from(bg_cache);
 
@@ -229,7 +234,15 @@ pub(crate) fn render_frame(spec: &ProceduralEnvSpec, state: &SimState, bg_cache:
         draw_hud_bar(&mut canvas, [x0, y0, bar_w, bar_h], frac, [0.12, 0.14, 0.18], fg);
     }
 
-    canvas.to_image_clean()
+    let mut img = canvas.to_image_clean();
+    if let Some(lut) = lighting_lut {
+        for px in img.data.as_chunks_mut::<3>().0 {
+            px[0] = lut[0][px[0] as usize];
+            px[1] = lut[1][px[1] as usize];
+            px[2] = lut[2][px[2] as usize];
+        }
+    }
+    img
 }
 
 #[inline]
