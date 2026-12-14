@@ -20,10 +20,10 @@ use folo_data::{Split, mix_seed};
 use folo_nn::Module;
 use folo_nn::io::FoloFile;
 use folo_omni::{
-    FoloOmniModel, LatentOmniModel, OmniActorCritic, OmniActorCriticConfig, OmniError, OmniModel,
-    OmniModelConfig, OmniObjectiveConfig, OmniRlTrainConfig, OmniRlTrainer, OmniScale, OmniTrainConfig,
-    OmniTrainer, OmniWeightsMeta, load_omni_actor_critic, load_omni_weights, save_omni_actor_critic,
-    transfer_from_world_or_vision,
+    FoloOmniModel, LatentOmniModel, OmniActorCritic, OmniActorCriticConfig, OmniAdaptScope, OmniError,
+    OmniModel, OmniModelConfig, OmniObjectiveConfig, OmniRlTrainConfig, OmniRlTrainer, OmniScale,
+    OmniTrainConfig, OmniTrainer, OmniWeightsMeta, load_omni_actor_critic, load_omni_weights,
+    save_omni_actor_critic, transfer_from_world_or_vision,
 };
 use folo_world::{
     OdeSolver, SampleConfig, WorldActionConfig, WorldScale, inspect_world_meta, load_world_vae,
@@ -172,7 +172,12 @@ pub(super) fn execute_rl_run(
                     Some(format!("Adapting world dynamics for {} epoch(s)", cfg.adapt_epochs)),
                     None,
                 );
-                let Some(adapted) = adapt_dynamics(entry, model, &dataset, &cfg, device)? else {
+                let adapt_scope = if base.model.kind == RlBaseModelKind::Detect {
+                    OmniAdaptScope::DynamicsAndBridgesOnly
+                } else {
+                    OmniAdaptScope::Full
+                };
+                let Some(adapted) = adapt_dynamics(entry, model, &dataset, &cfg, adapt_scope, device)? else {
                     return Ok(None);
                 };
                 model = adapted;
@@ -240,7 +245,15 @@ fn omni_scale_for_world(scale: WorldScale) -> OmniScale {
 
 fn omni_scale_for_detect(arch: &str) -> OmniScale {
     let lower = arch.trim().to_ascii_lowercase();
-    if lower.ends_with("-s") { OmniScale::Nano } else { OmniScale::TinyTest }
+    if lower.ends_with("-m") || lower.ends_with("-l") || lower.ends_with("-x") {
+        OmniScale::Medium
+    } else if lower.ends_with("-s") {
+        OmniScale::Small
+    } else if lower.ends_with("-n") {
+        OmniScale::Nano
+    } else {
+        OmniScale::TinyTest
+    }
 }
 
 fn prepare_base_model(
@@ -562,12 +575,14 @@ fn adapt_dynamics(
     model: FoloOmniModel,
     dataset: &InMemoryWorldDataset,
     cfg: &RlRunConfig,
+    adapt_scope: OmniAdaptScope,
     device: Device,
 ) -> Result<Option<FoloOmniModel>> {
     let adapt_cfg = OmniTrainConfig {
         mode: OmniTrainMode::WorldSelfSupervised,
         epochs: cfg.adapt_epochs,
         batch_size: (cfg.batch_size as usize).clamp(1, 16),
+        adapt_scope,
         warmup_epochs: 0.0,
         use_ema: false,
         amp: cfg.amp,
@@ -854,4 +869,20 @@ fn resolve_objectives(
 
 fn finite_or_zero(v: f32) -> f32 {
     if v.is_finite() { v } else { 0.0 }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn omni_scale_for_detect_preserves_model_capacity_tiers() {
+        assert_eq!(omni_scale_for_detect("folo2-n"), OmniScale::Nano);
+        assert_eq!(omni_scale_for_detect("folo-n"), OmniScale::Nano);
+        assert_eq!(omni_scale_for_detect("folo2-s"), OmniScale::Small);
+        assert_eq!(omni_scale_for_detect("folo2-m"), OmniScale::Medium);
+        assert_eq!(omni_scale_for_detect("folo2-l"), OmniScale::Medium);
+        assert_eq!(omni_scale_for_detect("folo2-x"), OmniScale::Medium);
+        assert_eq!(omni_scale_for_detect("custom"), OmniScale::TinyTest);
+    }
 }

@@ -526,20 +526,21 @@ fn transfer_from_omni_world_folo_v1_v2_ema_atomic_rollback_and_low_coverage() {
     );
     assert!(
         ru.source_task == "detect"
-            && ru.loaded >= 10
+            && ru.loaded >= 8
             && ru.loaded_names == rf.loaded_names
             && r16.loaded_names == rf.loaded_names
     );
     let (rw, bg, rv) = (
-        tensor_f32(&v1_u, "backbone.stem.conv.weight"),
-        tensor_f32(&v1_u, "backbone.stem.bn.weight"),
-        tensor_f32(&v1_u, "backbone.stem.bn.running_var"),
+        tensor_f32(&v1_u, "backbone.stage5.block0.block0.cv1.conv.weight"),
+        tensor_f32(&v1_u, "backbone.stage5.block0.block0.cv1.bn.weight"),
+        tensor_f32(&v1_u, "backbone.stage5.block0.block0.cv1.bn.running_var"),
     );
     let (gu, gf, g16) = (
-        tensor_f32(&o_u, "encoder.stem_conv.conv.weight"),
-        tensor_f32(&o_f, "encoder.stem_conv.conv.weight"),
-        tensor_f32(&o_16, "encoder.stem_conv.conv.weight"),
+        tensor_f32(&o_u, "encoder.stage5.0.conv1.weight"),
+        tensor_f32(&o_f, "encoder.stage5.0.conv1.weight"),
+        tensor_f32(&o_16, "encoder.stage5.0.conv1.weight"),
     );
+    assert!(!ru.loaded_names.iter().any(|n| n == "encoder.stem_conv.conv.weight"));
     let pch = rw.len() / bg.len();
     for (c, (&g, &v)) in bg.iter().zip(&rv).enumerate() {
         let k = g / (v + 1e-2f32).sqrt();
@@ -554,7 +555,9 @@ fn transfer_from_omni_world_folo_v1_v2_ema_atomic_rollback_and_low_coverage() {
     }
     let after = tensor_bits_map(&o_u);
     for (n, bv) in &before {
-        if n.contains(".norm")
+        if n.ends_with(".norm.weight")
+            || n.ends_with(".norm1.weight")
+            || n.ends_with(".norm2.weight")
             || n.starts_with("detect_head.")
             || n.starts_with("dynamics.")
             || n.starts_with("predictive_gate.")
@@ -604,8 +607,11 @@ fn transfer_from_omni_world_folo_v1_v2_ema_atomic_rollback_and_low_coverage() {
     .unwrap();
     let o_ema = FoloOmniModel::new(tiny_arena_model_cfg(2, 0), &mut Rng::seed(32)).unwrap();
     transfer_from_world_or_vision(&o_ema, &cp).unwrap();
-    let got_e = tensor_f32(&o_ema, "encoder.stem_conv.conv.weight");
-    let want_e = tensor_f32(&ema.module().fused_eval_clone().unwrap(), "backbone.stem.conv.weight");
+    let got_e = tensor_f32(&o_ema, "encoder.stage5.0.conv1.weight");
+    let want_e = tensor_f32(
+        &ema.module().fused_eval_clone().unwrap(),
+        "backbone.stage5.block0.block0.cv1.conv.weight",
+    );
     assert!(got_e.iter().zip(&want_e).all(|(a, b)| (a - b).abs() < 1e-5));
 
     // Low-coverage warning triggers < 25% (folo-n -> Nano) and stays None on >= 25% (full omni -> Nano).
@@ -684,9 +690,10 @@ fn transfer_from_omni_world_folo_v1_v2_ema_atomic_rollback_and_low_coverage() {
     let at_before = tensor_bits_map(&o_at);
     assert!(transfer_from_world_or_vision(&o_at, &zm_p).is_err() && tensor_bits_map(&o_at) == at_before);
 
-    for (tag, tname, bad_val) in
-        [("neg_rv", "neck.down3.bn.running_var", -1.0f32), ("nan_b", "backbone.stem.bn.bias", f32::NAN)]
-    {
+    for (tag, tname, bad_val) in [
+        ("neg_rv", "backbone.stage5.block0.block0.cv1.bn.running_var", -1.0f32),
+        ("nan_b", "neck.out5.block0.block0.cv1.bn.bias", f32::NAN),
+    ] {
         let bv = FoloModel::with_rng(ModelConfig::new("n", 4).unwrap(), &mut Rng::seed(52)).unwrap();
         {
             let _ng = no_grad();
@@ -762,19 +769,14 @@ fn transfer_from_omni_world_folo_v1_v2_ema_atomic_rollback_and_low_coverage() {
         );
     }
 
-    let v1_s_p = dir.path().join("v1_s.folo");
-    FoloModel::with_rng(ModelConfig::new("s", 80).unwrap(), &mut Rng::seed(57))
-        .unwrap()
-        .save(&v1_s_p)
-        .unwrap();
     let d4_shape = o_nano.neck.down4.conv.weight.shape().clone();
     o_nano.neck.down4.conv.weight = Tensor::ones([1, 1, 1, 1]).broadcast_to(&d4_shape).unwrap();
-    let stem_b2 = tensor_bits_map(&o_nano)["encoder.stem_conv.conv.weight"].clone();
+    let d4_b2 = tensor_bits_map(&o_nano)["neck.down4.norm.bias"].clone();
     assert!(
-        transfer_from_world_or_vision(&o_nano, &v1_s_p)
+        transfer_from_world_or_vision(&o_nano, &v1_up)
             .unwrap_err()
             .to_string()
             .contains("broadcast/overlapping view")
     );
-    assert_eq!(tensor_bits_map(&o_nano)["encoder.stem_conv.conv.weight"], stem_b2);
+    assert_eq!(tensor_bits_map(&o_nano)["neck.down4.norm.bias"], d4_b2);
 }

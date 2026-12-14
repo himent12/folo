@@ -63,6 +63,64 @@ impl OmniBestMetric {
     }
 }
 
+/// Parameter subset updated during [`super::OmniTrainer`] optimization steps.
+///
+/// Frozen parameters are held bitwise constant via `set_requires_grad(false)` during each step while
+/// preserving exact optimizer parameter group layouts for 100% checkpoint resume compatibility.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OmniAdaptScope {
+    /// Train every parameter of `FoloOmniModel` (default; still honors `freeze_encoder_epochs`).
+    #[default]
+    Full,
+    /// Freeze perception (`encoder.*`, `neck.*`, `detect_head.*`) and train only `dynamics.*` and
+    /// bidirectional bridges (`object_prior.*`, `future_adapter.*`, `predictive_gate.*`).
+    DynamicsAndBridgesOnly,
+    /// Freeze `encoder.*`, `neck.*`, and `dynamics.*`; train only bidirectional bridges
+    /// (`object_prior.*`, `future_adapter.*`, `predictive_gate.*`) and `detect_head.*`.
+    BridgesAndHeadOnly,
+    /// Parameter-efficient few-shot adaptation (~10–15% of params): freeze perception and heavy
+    /// dynamics spatial convolutions/attention, training only bridges (`object_prior.*`,
+    /// `future_adapter.*`, `predictive_gate.*`), conditioning (`dynamics.cond_embed.*`,
+    /// `dynamics.*.film.*`, `dynamics.out_film.*`), dynamics normalization (`dynamics.*.norm*`,
+    /// `dynamics.out_norm.*`), stems (`dynamics.in_conv.*`, `dynamics.out_conv.*`), and
+    /// `dynamics.reward_done_head.*`.
+    DynamicsNormAndBridges,
+}
+
+impl OmniAdaptScope {
+    /// Returns `true` if the named parameter `name` is trainable under this adaptation scope.
+    pub fn trains_param(self, name: &str) -> bool {
+        match self {
+            Self::Full => true,
+            Self::DynamicsAndBridgesOnly => {
+                name.starts_with("dynamics.")
+                    || name.starts_with("object_prior.")
+                    || name.starts_with("future_adapter.")
+                    || name.starts_with("predictive_gate.")
+            }
+            Self::BridgesAndHeadOnly => {
+                name.starts_with("detect_head.")
+                    || name.starts_with("object_prior.")
+                    || name.starts_with("future_adapter.")
+                    || name.starts_with("predictive_gate.")
+            }
+            Self::DynamicsNormAndBridges => {
+                name.starts_with("object_prior.")
+                    || name.starts_with("future_adapter.")
+                    || name.starts_with("predictive_gate.")
+                    || name.starts_with("dynamics.cond_embed.")
+                    || name.starts_with("dynamics.in_conv.")
+                    || name.starts_with("dynamics.out_conv.")
+                    || name.starts_with("dynamics.out_norm.")
+                    || name.starts_with("dynamics.out_film.")
+                    || name.starts_with("dynamics.reward_done_head.")
+                    || (name.starts_with("dynamics.") && (name.contains(".film.") || name.contains(".norm")))
+            }
+        }
+    }
+}
+
 /// Complete training hyperparameters for [`super::OmniTrainer`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -91,6 +149,10 @@ pub struct OmniTrainConfig {
     /// parameters are frozen (bitwise unchanged, zero optimizer updates) while detection heads,
     /// bridges, and dynamics warm up (`0` disables).
     pub freeze_encoder_epochs: u32,
+    /// Parameter subset trained during each optimization step (`Full` by default; narrow scopes
+    /// freeze excluded parameters bitwise for few-shot / transferred adaptation).
+    #[serde(default)]
+    pub adapt_scope: OmniAdaptScope,
     /// Weight decay applied to the `decay` parameter group (default `1e-2`).
     pub weight_decay: f64,
     /// Linear warmup duration in epochs (`>= 0.0`, converted to `round(warmup_epochs * steps_per_epoch)`).
@@ -184,6 +246,7 @@ impl Default for OmniTrainConfig {
             encoder_lr_scale: 1.0,
             dynamics_lr_scale: 1.0,
             freeze_encoder_epochs: 0,
+            adapt_scope: OmniAdaptScope::Full,
             weight_decay: 1e-2,
             warmup_epochs: 3.0,
             lr_min_ratio: 0.05,
@@ -230,6 +293,15 @@ impl OmniTrainConfig {
         self.sample.validate()?;
         self.best_metric.validate()?;
         ensure_omni!(!matches!(self.mode, OmniTrainMode::Unknown), "{C}: unsupported OmniTrainMode::Unknown");
+        ensure_omni!(
+            !(self.mode == OmniTrainMode::VisionOnly
+                && matches!(
+                    self.adapt_scope,
+                    OmniAdaptScope::DynamicsAndBridgesOnly | OmniAdaptScope::DynamicsNormAndBridges
+                )),
+            "{C}: adapt_scope {:?} freezes all VisionOnly parameters (use Full or BridgesAndHeadOnly)",
+            self.adapt_scope
+        );
         for (name, v) in [
             ("epochs", self.epochs as usize),
             ("batch_size", self.batch_size),
@@ -550,6 +622,7 @@ pub(super) fn validate_resume_config_compat(saved: &OmniTrainConfig, cur: &OmniT
             && saved.encoder_lr_scale == cur.encoder_lr_scale
             && saved.dynamics_lr_scale == cur.dynamics_lr_scale
             && saved.freeze_encoder_epochs == cur.freeze_encoder_epochs
+            && saved.adapt_scope == cur.adapt_scope
             && saved.lr_min_ratio == cur.lr_min_ratio
             && saved.weight_decay == cur.weight_decay
             && saved.warmup_epochs.to_bits() == cur.warmup_epochs.to_bits()

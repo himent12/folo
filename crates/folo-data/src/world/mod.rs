@@ -39,8 +39,8 @@ pub use env::{
 };
 pub use import::{
     ActionLogMapping, TimestampAlignMode, TimestampUnit, VideoImportConfig, WorldImportConfig,
-    WorldImportReport, chunk_episode_ranges, import_episodes_jsonl, import_frames_with_log,
-    import_video_with_log, infer_flip_action_map,
+    WorldImportReport, chunk_episode_ranges, import_episodes_jsonl, import_frames_passive,
+    import_frames_with_log, import_video_passive, import_video_with_log, infer_flip_action_map,
 };
 pub use loader::{
     FrameNormalize, SequenceBatch, SequenceEpochIter, SequenceLoader, SequenceLoaderConfig, StartPadding,

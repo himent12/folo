@@ -5,7 +5,9 @@ use crate::world::dataset::EpisodeTransitions;
 use crate::world::import::align::{align_records_to_frames, resolve_action_space_and_transitions};
 use crate::world::import::log::parse_action_log;
 use crate::world::import::writer::{StagedEpisode, sanitize_episode_id, write_world_dataset_into};
-use crate::world::import::{WorldImportConfig, WorldImportReport, collect_image_files};
+use crate::world::import::{
+    WorldImportConfig, WorldImportReport, collect_image_files, passive_action_space, passive_transitions,
+};
 use serde::{Deserialize, Serialize};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -324,6 +326,84 @@ pub fn import_video_with_log(
         claim.dir(),
     )?;
     // Remove extracted scratch frames before removing `.folo-unfinished`.
+    scratch.finish()?;
+    claim.finish()?;
+    Ok(report)
+}
+
+/// Imports an unlabeled video recording (MP4, MKV, WebM, AVI, ...) without an action log into a
+/// passive FOLO world dataset.
+///
+/// Frames are extracted at `cfg.import.fps` using external `ffmpeg`, optionally resized and split
+/// into fixed-length chunks (`cfg.episode_len`), and written with canonical passive
+/// `ActionSpace::Discrete { names: vec!["noop".into()] }` transitions (`actions_discrete = 0`,
+/// `has_rewards = false`, `has_dones = false`) plus automatic horizontal-flip action symmetry.
+pub fn import_video_passive(
+    video_path: &Path,
+    out_dir: &Path,
+    cfg: &VideoImportConfig,
+) -> Result<WorldImportReport> {
+    cfg.validate()?;
+    crate::guard::check(video_path).map_err(|e| DataError::io(video_path, e))?;
+    if !video_path.is_file() {
+        return Err(DataError::io(
+            video_path,
+            std::io::Error::new(ErrorKind::NotFound, "video file does not exist"),
+        ));
+    }
+    let ffmpeg_bin = cfg.ffmpeg_bin.as_deref().unwrap_or_else(|| Path::new("ffmpeg"));
+    probe_ffmpeg(ffmpeg_bin)?;
+
+    let claim = crate::unfinished::claim(out_dir)?;
+    let scratch = ScratchDirGuard::create(claim.dir().join(".folo-ffmpeg-frames"))?;
+
+    run_ffmpeg_extract(ffmpeg_bin, video_path, scratch.path(), cfg.import.fps)?;
+
+    let frame_paths = collect_image_files(scratch.path())?;
+    if frame_paths.len() < 2 {
+        return Err(DataError::Format(format!(
+            "ffmpeg extracted {} frames from {} (need at least 2)",
+            frame_paths.len(),
+            crate::paths::shown(video_path)
+        )));
+    }
+
+    let prefix_raw = cfg
+        .episode_prefix
+        .as_deref()
+        .or_else(|| video_path.file_stem().and_then(|s| s.to_str()))
+        .unwrap_or("video");
+    let prefix = sanitize_episode_id(prefix_raw, 0);
+
+    let ranges = match cfg.episode_len {
+        Some(len) => chunk_episode_ranges(frame_paths.len(), len, cfg.chunk_overlap)?,
+        None => vec![(0, frame_paths.len())],
+    };
+
+    let multi = ranges.len() > 1;
+    let source_name = video_path.file_name().and_then(|s| s.to_str()).unwrap_or("video");
+    let mut staged = Vec::with_capacity(ranges.len());
+    for (ci, &(start, end)) in ranges.iter().enumerate() {
+        let id = if multi { format!("{prefix}_{ci:04}") } else { prefix.clone() };
+        let meta = serde_json::json!({
+            "source_video": source_name,
+            "chunk_index": ci,
+            "start_frame": start,
+            "end_frame": end,
+            "fps": cfg.import.fps,
+            "passive": true,
+        })
+        .to_string();
+        staged.push(StagedEpisode {
+            id,
+            frame_paths: frame_paths[start..end].to_vec(),
+            transitions: passive_transitions(end - start),
+            meta_json: Some(meta),
+        });
+    }
+
+    let report =
+        write_world_dataset_into(&staged, passive_action_space(), false, false, &cfg.import, claim.dir())?;
     scratch.finish()?;
     claim.finish()?;
     Ok(report)

@@ -221,8 +221,11 @@ impl OmniTrainer {
             });
         }
         self.model.train();
-        let _freeze_guard = (epoch < self.cfg.freeze_encoder_epochs)
-            .then(|| RestoreGrad::freeze_encoder_and_neck(&self.model));
+        let _freeze_guard = RestoreGrad::freeze_for_step(
+            &self.model,
+            self.cfg.adapt_scope,
+            epoch < self.cfg.freeze_encoder_epochs,
+        );
 
         let batches_per_epoch = self.source.batches_per_epoch();
         let steps_per_epoch = batches_per_epoch.div_ceil(self.cfg.grad_accum_steps).max(1) as u64;

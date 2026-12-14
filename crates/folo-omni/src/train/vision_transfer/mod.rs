@@ -1,17 +1,25 @@
 //! Warm-start perception transfer from standalone `folo-vision` (`folo.task = "detect"`)
 //! checkpoints/weights (`FoloModel` v1 and `FoloV2Model` v2, both unfused BatchNorm and
-//! already-fused `Conv2d`) into [`FoloOmniModel`]'s `encoder.*` and `neck.*` convolutions.
+//! already-fused `Conv2d`) into [`FoloOmniModel`]'s `encoder.*`, `neck.*`, and (for v2
+//! `LazyAlignHead`) `detect_head.*` convolutions.
 //!
 //! - Prefers `ema.*` tensors when present in a checkpoint (never mixing EMA conv weights with
 //!   live BatchNorm buffers).
 //! - Folds every `BatchNorm2d` `(weight, bias, running_mean, running_var)` (and unfused v2
 //!   `WsQARepConv3x3` multi-branch kernels) in `F32` using the source file's `bn_eps`.
-//! - Maps shape-compatible `Conv2d` weights (and paired `GnResBlock` biases) 1-to-1 strictly
-//!   within matching subsystems (`backbone.* -> encoder.*`, `neck.* -> neck.*`), leaving all
-//!   `GroupNorm` (`gamma = 1, beta = 0`), attention/RoPE, head, bridge, and dynamics tensors
-//!   untouched.
+//! - Maps shape-compatible `Conv2d` weights 1-to-1 strictly within matching subsystems AND
+//!   matching pyramid stages/strides (`backbone.* -> encoder.*`, `neck.* -> neck.*`), never
+//!   copying stride-2 `backbone.stem` into stride-1 `encoder.stem_conv` or cross-stage blocks
+//!   into different strides.
+//! - Transfers shape-compatible `FoloV2Model::LazyAlignHead` (`head.*`) convolutions and output
+//!   projections into `OmniDetectHead` (`detect_head.*`) via [`head`].
+//! - Preserves folded BatchNorm biases on `bias = false` `ConvGnSilu` blocks by transferring the
+//!   folded bias vector into the paired `GroupNorm` `bias` (beta) instead of dropping it, while
+//!   leaving `GroupNorm` `weight` (gamma), attention/RoPE, bridge, and dynamics tensors untouched.
 //! - Stages and validates every tensor for finiteness BEFORE mutating `model`, returning
 //!   [`OmniError::Invalid`] on zero matches or corrupt/non-finite weights (zero partial updates).
+
+mod head;
 
 use std::collections::HashMap;
 
@@ -24,13 +32,32 @@ use crate::error::{OmniError, Result, ensure_omni};
 use crate::model::FoloOmniModel;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum Subsystem {
+pub(super) enum Subsystem {
     Backbone,
     Neck,
+    Head,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum PyramidStage {
+    /// Stride 1 (`encoder.stem_conv`, `encoder.stem_res`).
+    S1,
+    /// Stride 2 (`backbone.stem`, `encoder.down1`, `encoder.stage1`).
+    S2,
+    /// Stride 4 (`backbone.down2/stage2`, `encoder.down2/stage2`).
+    S4,
+    /// Stride 8 (`backbone.down3/stage3`, `encoder.down3/stage3`, `neck.p2_proj`, `neck.out3*`).
+    S8,
+    /// Stride 16 (`backbone.down4/stage4`, `encoder.down4/stage4`, `neck.td4*`, `neck.down3`, `neck.out4*`).
+    S16,
+    /// Stride 32 (`backbone.down5/stage5/sppf`, `encoder.down5/stage5/sppf`, `neck.down4`, `neck.out5*`).
+    S32,
+    /// Unclassified stage (never matched in Pass 2/3).
+    Unknown,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ConvRole {
+pub(super) enum ConvRole {
     Stem,
     Down,
     SppfCv1,
@@ -41,8 +68,8 @@ enum ConvRole {
     Other,
 }
 
-enum SrcConvKind {
-    /// Fused or bias-only `Conv2d` (`*.conv.weight` + optional `*.conv.bias`).
+pub(super) enum SrcConvKind {
+    /// Fused or bias-only `Conv2d` (`*.conv.weight` or `*.weight` + optional bias).
     Conv { conv_w: String, conv_b: Option<String> },
     /// Unfused `ConvBnAct` (`*.conv.weight`, optional `*.conv.bias`, and `*.bn.{weight,bias,running_mean,running_var}`).
     ConvBn {
@@ -67,27 +94,30 @@ enum SrcConvKind {
     },
 }
 
-struct SrcConvMeta {
-    subsystem: Subsystem,
-    module_prefix: String,
-    shape: [usize; 4],
-    role: ConvRole,
-    kind: SrcConvKind,
+pub(super) struct SrcConvMeta {
+    pub(super) subsystem: Subsystem,
+    pub(super) stage: PyramidStage,
+    pub(super) module_prefix: String,
+    pub(super) shape: [usize; 4],
+    pub(super) role: ConvRole,
+    pub(super) kind: SrcConvKind,
 }
 
-struct DstConv {
-    subsystem: Subsystem,
-    block_prefix: String,
-    weight_name: String,
-    bias_name: Option<String>,
-    shape: [usize; 4],
-    role: ConvRole,
-    weight_dtype: DType,
-    bias_dtype: Option<DType>,
+pub(super) struct DstConv {
+    pub(super) subsystem: Subsystem,
+    pub(super) stage: PyramidStage,
+    pub(super) block_prefix: String,
+    pub(super) weight_name: String,
+    pub(super) bias_name: Option<String>,
+    pub(super) shape: [usize; 4],
+    pub(super) role: ConvRole,
+    pub(super) weight_dtype: DType,
+    pub(super) bias_dtype: Option<DType>,
 }
 
-/// Transfer shape-compatible `Conv2d` weights from a standalone `folo-vision` (`folo.task = "detect"`)
-/// `.folo` file into `model.encoder.*` and `model.neck.*` atomically.
+/// Transfer shape-compatible `Conv2d` weights (and folded BN biases) from a standalone `folo-vision`
+/// (`folo.task = "detect"`) `.folo` file into `model.encoder.*`, `model.neck.*`, and (for v2
+/// `LazyAlignHead`) `model.detect_head.*` atomically.
 pub(super) fn transfer_from_vision_detector(
     model: &FoloOmniModel,
     file: &FoloFile,
@@ -96,20 +126,33 @@ pub(super) fn transfer_from_vision_detector(
     let detect_meta = file.as_detect_metadata();
     let bn_eps = detect_meta.map_or(BN_EPS, |m| m.config.bn_eps);
     let is_fused = detect_meta.map(|m| m.fused);
+    let is_v2 = detect_meta.is_some_and(|m| m.config.is_v2());
     ensure_omni!(
         bn_eps.is_finite() && bn_eps > 0.0,
         "transfer_from_world_or_vision: invalid folo-vision bn_eps {bn_eps}"
     );
 
     let by_logical = collect_source_namespace(file);
-    let src_convs = discover_source_convs(file, &by_logical, is_fused)?;
+    let mut src_convs = discover_source_convs(file, &by_logical, is_fused)?;
 
     let all_tensors = model.named_tensors();
     let tensor_by_name: HashMap<String, Tensor> =
         all_tensors.iter().map(|nt| (nt.name.clone(), nt.tensor.clone())).collect();
-    let dst_convs = discover_dst_convs(&all_tensors, &tensor_by_name)?;
+    let mut dst_convs = discover_dst_convs(&all_tensors, &tensor_by_name)?;
 
-    let matches = match_convs(&dst_convs, &src_convs);
+    let mut matches = match_convs(&dst_convs, &src_convs);
+
+    if is_v2 {
+        let src_offset = src_convs.len();
+        let dst_offset = dst_convs.len();
+        let head_srcs = head::discover_head_source_convs(file, &by_logical, is_fused)?;
+        let head_dsts = head::discover_head_dst_convs(&all_tensors, &tensor_by_name);
+        let head_matches = head::match_head_convs(&head_dsts, &head_srcs);
+        src_convs.extend(head_srcs);
+        dst_convs.extend(head_dsts);
+        matches.extend(head_matches.into_iter().map(|(di, si)| (dst_offset + di, src_offset + si)));
+    }
+
     ensure_omni!(
         !matches.is_empty(),
         "transfer_from_world_or_vision: zero compatible Conv2d tensors matched from folo-vision `.folo` file (source task `{source_task}`)"
@@ -306,7 +349,7 @@ fn is_excluded_vision_prefix(prefix: &str) -> bool {
         || prefix.starts_with("neck.pad_")
 }
 
-fn strip_unfused_vision_suffix(logical: &str) -> Option<&str> {
+pub(super) fn strip_unfused_vision_suffix(logical: &str) -> Option<&str> {
     for suffix in [
         ".w3x3",
         ".w1x3",
@@ -325,7 +368,7 @@ fn strip_unfused_vision_suffix(logical: &str) -> Option<&str> {
     None
 }
 
-fn parse_4d_shape(file: &FoloFile, key: &str) -> Option<[usize; 4]> {
+pub(super) fn parse_4d_shape(file: &FoloFile, key: &str) -> Option<[usize; 4]> {
     let info = file.info(key)?;
     if info.shape.len() == 4 {
         Some([info.shape[0], info.shape[1], info.shape[2], info.shape[3]])
@@ -334,11 +377,11 @@ fn parse_4d_shape(file: &FoloFile, key: &str) -> Option<[usize; 4]> {
     }
 }
 
-fn verify_1d_shape(file: &FoloFile, key: &str, want: usize, what: &str) -> Result<()> {
+pub(super) fn verify_1d_shape(file: &FoloFile, key: &str, want: usize, what: &str) -> Result<()> {
     verify_exact_shape(file, key, &[want], what)
 }
 
-fn verify_exact_shape(file: &FoloFile, key: &str, want: &[usize], what: &str) -> Result<()> {
+pub(super) fn verify_exact_shape(file: &FoloFile, key: &str, want: &[usize], what: &str) -> Result<()> {
     let info = file.info(key).ok_or_else(|| {
         OmniError::Invalid(format!("transfer_from_world_or_vision: missing {what} tensor `{key}`"))
     })?;
@@ -350,7 +393,144 @@ fn verify_exact_shape(file: &FoloFile, key: &str, want: &[usize], what: &str) ->
     Ok(())
 }
 
-fn shape_fallback_role(shape: [usize; 4]) -> ConvRole {
+/// Resolve the destination bias target for a conv at `conv_prefix` / `block_prefix`:
+/// - Direct `Conv2d` bias (`{conv_prefix}.bias`) when present (e.g. `GnResBlock` or head `out`/`iou_out`).
+/// - Paired `GroupNorm` beta (`{block_prefix}.norm.bias`) when `conv_prefix` ends with `.conv`
+///   (i.e. a `bias = false` [`crate::model::ConvGnSilu`]), preserving folded BN biases cleanly.
+pub(super) fn resolve_dst_bias(
+    conv_prefix: &str,
+    block_prefix: &str,
+    cout: usize,
+    tensor_by_name: &HashMap<String, Tensor>,
+) -> (Option<String>, Option<DType>) {
+    let direct = format!("{conv_prefix}.bias");
+    if let Some(bt) = tensor_by_name.get(&direct)
+        && bt.dims() == [cout]
+    {
+        return (Some(direct), Some(bt.dtype()));
+    }
+    if conv_prefix.ends_with(".conv") {
+        let gn_beta = format!("{block_prefix}.norm.bias");
+        if let Some(bt) = tensor_by_name.get(&gn_beta)
+            && bt.dims() == [cout]
+        {
+            return (Some(gn_beta), Some(bt.dtype()));
+        }
+    }
+    (None, None)
+}
+
+pub(super) fn parse_conv_bn_kind(
+    file: &FoloFile,
+    by_logical: &HashMap<String, String>,
+    module_prefix: &str,
+    conv_w: &str,
+    cout: usize,
+    is_fused: Option<bool>,
+) -> Result<SrcConvKind> {
+    let conv_b = by_logical.get(&format!("{module_prefix}.conv.bias")).cloned();
+    if let Some(ref bk) = conv_b {
+        verify_1d_shape(file, bk, cout, "conv bias")?;
+    }
+    let bn_keys = [
+        by_logical.get(&format!("{module_prefix}.bn.weight")).cloned(),
+        by_logical.get(&format!("{module_prefix}.bn.bias")).cloned(),
+        by_logical.get(&format!("{module_prefix}.bn.running_mean")).cloned(),
+        by_logical.get(&format!("{module_prefix}.bn.running_var")).cloned(),
+    ];
+    let bn_present = bn_keys.iter().filter(|k| k.is_some()).count();
+    match bn_present {
+        0 => {
+            if is_fused == Some(false) {
+                return Err(OmniError::Invalid(format!(
+                    "transfer_from_world_or_vision: unfused folo-vision layer `{module_prefix}` is missing BatchNorm tensors (found 0 of 4)"
+                )));
+            }
+            Ok(SrcConvKind::Conv { conv_w: conv_w.to_string(), conv_b })
+        }
+        4 => {
+            let [Some(bn_w), Some(bn_b), Some(bn_rm), Some(bn_rv)] = bn_keys else {
+                unreachable!("checked count == 4");
+            };
+            verify_1d_shape(file, &bn_w, cout, "bn.weight")?;
+            verify_1d_shape(file, &bn_b, cout, "bn.bias")?;
+            verify_1d_shape(file, &bn_rm, cout, "bn.running_mean")?;
+            verify_1d_shape(file, &bn_rv, cout, "bn.running_var")?;
+            Ok(SrcConvKind::ConvBn { conv_w: conv_w.to_string(), conv_b, bn_w, bn_b, bn_rm, bn_rv })
+        }
+        _ => Err(OmniError::Invalid(format!(
+            "transfer_from_world_or_vision: incomplete BatchNorm tensors for `{module_prefix}` (found {bn_present} of 4)"
+        ))),
+    }
+}
+
+pub(super) fn parse_ws_qarep_kind(
+    file: &FoloFile,
+    by_logical: &HashMap<String, String>,
+    module_prefix: &str,
+    w3x3: &str,
+) -> Result<([usize; 4], SrcConvKind)> {
+    let Some(shape) = parse_4d_shape(file, w3x3) else {
+        let got = file.info(w3x3).map(|i| i.shape.clone()).unwrap_or_default();
+        return Err(OmniError::Invalid(format!(
+            "transfer_from_world_or_vision: WsQARepConv3x3 `{module_prefix}.w3x3` has shape {got:?}, expected rank-4 [Cout, Cin, 3, 3]"
+        )));
+    };
+    let [cout, cin, kh, kw] = shape;
+    if kh != 3 || kw != 3 {
+        return Err(OmniError::Invalid(format!(
+            "transfer_from_world_or_vision: WsQARepConv3x3 `{module_prefix}.w3x3` has spatial dims ({kh}, {kw}), expected (3, 3)"
+        )));
+    }
+    let get_req = |suffix: &str| -> Result<String> {
+        by_logical.get(&format!("{module_prefix}.{suffix}")).cloned().ok_or_else(|| {
+            OmniError::Invalid(format!(
+                "transfer_from_world_or_vision: WsQARepConv3x3 `{module_prefix}` is missing `{suffix}`"
+            ))
+        })
+    };
+    let w1x3 = get_req("w1x3")?;
+    let w3x1 = get_req("w3x1")?;
+    let w1x1 = get_req("w1x1")?;
+    let bn_w = get_req("bn.weight")?;
+    let bn_b = get_req("bn.bias")?;
+    let bn_rm = get_req("bn.running_mean")?;
+    let bn_rv = get_req("bn.running_var")?;
+    verify_exact_shape(file, &w1x3, &[cout, cin, 1, 3], "w1x3")?;
+    verify_exact_shape(file, &w3x1, &[cout, cin, 3, 1], "w3x1")?;
+    verify_exact_shape(file, &w1x1, &[cout, cin, 1, 1], "w1x1")?;
+    verify_1d_shape(file, &bn_w, cout, "bn.weight")?;
+    verify_1d_shape(file, &bn_b, cout, "bn.bias")?;
+    verify_1d_shape(file, &bn_rm, cout, "bn.running_mean")?;
+    verify_1d_shape(file, &bn_rv, cout, "bn.running_var")?;
+    let gamma_id = if cin == cout {
+        let gk = get_req("gamma_id")?;
+        verify_1d_shape(file, &gk, cout, "gamma_id")?;
+        Some(gk)
+    } else if by_logical.contains_key(&format!("{module_prefix}.gamma_id")) {
+        return Err(OmniError::Invalid(format!(
+            "transfer_from_world_or_vision: WsQARepConv3x3 `{module_prefix}` has gamma_id with cin ({cin}) != cout ({cout})"
+        )));
+    } else {
+        None
+    };
+    Ok((
+        shape,
+        SrcConvKind::WsQARepBn {
+            w3x3: w3x3.to_string(),
+            w1x3,
+            w3x1,
+            w1x1,
+            gamma_id,
+            bn_w,
+            bn_b,
+            bn_rm,
+            bn_rv,
+        },
+    ))
+}
+
+pub(super) fn shape_fallback_role(shape: [usize; 4]) -> ConvRole {
     match (shape[2], shape[3]) {
         (3, 3) => ConvRole::Spatial3x3,
         (1, 1) => ConvRole::Pointwise1x1,
@@ -372,11 +552,66 @@ fn classify_src_role(subsystem: Subsystem, prefix: &str, shape: [usize; 4]) -> C
     }
 }
 
+fn classify_src_stage(subsystem: Subsystem, prefix: &str) -> PyramidStage {
+    match subsystem {
+        Subsystem::Backbone => {
+            let seg = prefix.strip_prefix("backbone.").unwrap_or(prefix).split('.').next().unwrap_or("");
+            match seg {
+                // FOLO v1/v2 stems are stride-2 (`H/2`), never stride-1.
+                "stem" => PyramidStage::S2,
+                "down2" | "stage2" => PyramidStage::S4,
+                "down3" | "stage3" => PyramidStage::S8,
+                "down4" | "stage4" => PyramidStage::S16,
+                "down5" | "stage5" | "sppf" => PyramidStage::S32,
+                _ => PyramidStage::Unknown,
+            }
+        }
+        Subsystem::Neck => {
+            let seg = prefix.strip_prefix("neck.").unwrap_or(prefix).split('.').next().unwrap_or("");
+            match seg {
+                "p2_proj" | "out3" => PyramidStage::S8,
+                "td4" | "down3" | "out4" => PyramidStage::S16,
+                "down4" | "out5" => PyramidStage::S32,
+                _ => PyramidStage::Unknown,
+            }
+        }
+        Subsystem::Head => PyramidStage::Unknown,
+    }
+}
+
+fn classify_dst_stage(subsystem: Subsystem, block_prefix: &str) -> PyramidStage {
+    match subsystem {
+        Subsystem::Backbone => {
+            let seg =
+                block_prefix.strip_prefix("encoder.").unwrap_or(block_prefix).split('.').next().unwrap_or("");
+            match seg {
+                "stem_conv" | "stem_res" => PyramidStage::S1,
+                "down1" | "stage1" => PyramidStage::S2,
+                "down2" | "stage2" => PyramidStage::S4,
+                "down3" | "stage3" => PyramidStage::S8,
+                "down4" | "stage4" => PyramidStage::S16,
+                "down5" | "stage5" | "sppf" => PyramidStage::S32,
+                _ => PyramidStage::Unknown,
+            }
+        }
+        Subsystem::Neck => {
+            let seg =
+                block_prefix.strip_prefix("neck.").unwrap_or(block_prefix).split('.').next().unwrap_or("");
+            match seg {
+                "p2_proj" | "out3_proj" | "out3_res" => PyramidStage::S8,
+                "td4_proj" | "td4_res" | "down3" | "out4_proj" | "out4_res" => PyramidStage::S16,
+                "down4" | "out5_proj" | "out5_res" => PyramidStage::S32,
+                _ => PyramidStage::Unknown,
+            }
+        }
+        Subsystem::Head => PyramidStage::Unknown,
+    }
+}
+
 fn src_stage_order(subsystem: Subsystem, prefix: &str) -> u8 {
     match subsystem {
         Subsystem::Backbone => {
-            let rest = prefix.strip_prefix("backbone.").unwrap_or(prefix);
-            let seg = rest.split('.').next().unwrap_or("");
+            let seg = prefix.strip_prefix("backbone.").unwrap_or(prefix).split('.').next().unwrap_or("");
             match seg {
                 "stem" => 0,
                 "down2" => 1,
@@ -392,8 +627,7 @@ fn src_stage_order(subsystem: Subsystem, prefix: &str) -> u8 {
             }
         }
         Subsystem::Neck => {
-            let rest = prefix.strip_prefix("neck.").unwrap_or(prefix);
-            let seg = rest.split('.').next().unwrap_or("");
+            let seg = prefix.strip_prefix("neck.").unwrap_or(prefix).split('.').next().unwrap_or("");
             match seg {
                 "td4" => 0,
                 "p2_proj" => 1,
@@ -405,6 +639,7 @@ fn src_stage_order(subsystem: Subsystem, prefix: &str) -> u8 {
                 _ => 7,
             }
         }
+        Subsystem::Head => 0,
     }
 }
 
@@ -443,51 +678,13 @@ fn discover_source_convs(
             let Some(shape) = parse_4d_shape(file, conv_w) else {
                 continue;
             };
-            let cout = shape[0];
-            let conv_b = by_logical.get(&format!("{module_prefix}.conv.bias")).cloned();
-            if let Some(ref bk) = conv_b {
-                verify_1d_shape(file, bk, cout, "conv bias")?;
-            }
-
-            let bn_keys = [
-                by_logical.get(&format!("{module_prefix}.bn.weight")).cloned(),
-                by_logical.get(&format!("{module_prefix}.bn.bias")).cloned(),
-                by_logical.get(&format!("{module_prefix}.bn.running_mean")).cloned(),
-                by_logical.get(&format!("{module_prefix}.bn.running_var")).cloned(),
-            ];
-            let bn_present = bn_keys.iter().filter(|k| k.is_some()).count();
-            let kind = match bn_present {
-                0 => {
-                    if is_fused == Some(false) {
-                        return Err(OmniError::Invalid(format!(
-                            "transfer_from_world_or_vision: unfused folo-vision layer `{module_prefix}` is missing BatchNorm tensors (found 0 of 4)"
-                        )));
-                    }
-                    SrcConvKind::Conv { conv_w: conv_w.clone(), conv_b }
-                }
-                4 => {
-                    let [Some(bn_w), Some(bn_b), Some(bn_rm), Some(bn_rv)] = bn_keys else {
-                        unreachable!("checked count == 4");
-                    };
-                    verify_1d_shape(file, &bn_w, cout, "bn.weight")?;
-                    verify_1d_shape(file, &bn_b, cout, "bn.bias")?;
-                    verify_1d_shape(file, &bn_rm, cout, "bn.running_mean")?;
-                    verify_1d_shape(file, &bn_rv, cout, "bn.running_var")?;
-                    SrcConvKind::ConvBn { conv_w: conv_w.clone(), conv_b, bn_w, bn_b, bn_rm, bn_rv }
-                }
-                _ => {
-                    return Err(OmniError::Invalid(format!(
-                        "transfer_from_world_or_vision: incomplete BatchNorm tensors for `{module_prefix}` (found {bn_present} of 4)"
-                    )));
-                }
-            };
-
-            let role = classify_src_role(subsystem, module_prefix, shape);
+            let kind = parse_conv_bn_kind(file, by_logical, module_prefix, conv_w, shape[0], is_fused)?;
             convs.push(SrcConvMeta {
                 subsystem,
+                stage: classify_src_stage(subsystem, module_prefix),
                 module_prefix: module_prefix.to_string(),
                 shape,
-                role,
+                role: classify_src_role(subsystem, module_prefix, shape),
                 kind,
             });
         } else if let Some(module_prefix) = logical.strip_suffix(".w3x3") {
@@ -495,67 +692,14 @@ fn discover_source_convs(
                 continue;
             }
             let w3x3 = &by_logical[logical];
-            let Some(shape) = parse_4d_shape(file, w3x3) else {
-                let got = file.info(w3x3).map(|i| i.shape.clone()).unwrap_or_default();
-                return Err(OmniError::Invalid(format!(
-                    "transfer_from_world_or_vision: WsQARepConv3x3 `{module_prefix}.w3x3` has shape {got:?}, expected rank-4 [Cout, Cin, 3, 3]"
-                )));
-            };
-            let [cout, cin, kh, kw] = shape;
-            if kh != 3 || kw != 3 {
-                return Err(OmniError::Invalid(format!(
-                    "transfer_from_world_or_vision: WsQARepConv3x3 `{module_prefix}.w3x3` has spatial dims ({kh}, {kw}), expected (3, 3)"
-                )));
-            }
-            let get_req = |suffix: &str| -> Result<String> {
-                by_logical.get(&format!("{module_prefix}.{suffix}")).cloned().ok_or_else(|| {
-                    OmniError::Invalid(format!(
-                        "transfer_from_world_or_vision: WsQARepConv3x3 `{module_prefix}` is missing `{suffix}`"
-                    ))
-                })
-            };
-            let w1x3 = get_req("w1x3")?;
-            let w3x1 = get_req("w3x1")?;
-            let w1x1 = get_req("w1x1")?;
-            let bn_w = get_req("bn.weight")?;
-            let bn_b = get_req("bn.bias")?;
-            let bn_rm = get_req("bn.running_mean")?;
-            let bn_rv = get_req("bn.running_var")?;
-            verify_exact_shape(file, &w1x3, &[cout, cin, 1, 3], "w1x3")?;
-            verify_exact_shape(file, &w3x1, &[cout, cin, 3, 1], "w3x1")?;
-            verify_exact_shape(file, &w1x1, &[cout, cin, 1, 1], "w1x1")?;
-            verify_1d_shape(file, &bn_w, cout, "bn.weight")?;
-            verify_1d_shape(file, &bn_b, cout, "bn.bias")?;
-            verify_1d_shape(file, &bn_rm, cout, "bn.running_mean")?;
-            verify_1d_shape(file, &bn_rv, cout, "bn.running_var")?;
-            let gamma_id = if cin == cout {
-                let gk = get_req("gamma_id")?;
-                verify_1d_shape(file, &gk, cout, "gamma_id")?;
-                Some(gk)
-            } else if by_logical.contains_key(&format!("{module_prefix}.gamma_id")) {
-                return Err(OmniError::Invalid(format!(
-                    "transfer_from_world_or_vision: WsQARepConv3x3 `{module_prefix}` has gamma_id with cin ({cin}) != cout ({cout})"
-                )));
-            } else {
-                None
-            };
-            let role = classify_src_role(subsystem, module_prefix, shape);
+            let (shape, kind) = parse_ws_qarep_kind(file, by_logical, module_prefix, w3x3)?;
             convs.push(SrcConvMeta {
                 subsystem,
+                stage: classify_src_stage(subsystem, module_prefix),
                 module_prefix: module_prefix.to_string(),
                 shape,
-                role,
-                kind: SrcConvKind::WsQARepBn {
-                    w3x3: w3x3.clone(),
-                    w1x3,
-                    w3x1,
-                    w1x1,
-                    gamma_id,
-                    bn_w,
-                    bn_b,
-                    bn_rm,
-                    bn_rv,
-                },
+                role: classify_src_role(subsystem, module_prefix, shape),
+                kind,
             });
         }
     }
@@ -610,14 +754,12 @@ fn discover_dst_convs(
         }
         let shape = [dims[0], dims[1], dims[2], dims[3]];
         let block_prefix = conv_prefix.strip_suffix(".conv").unwrap_or(conv_prefix).to_string();
-        let candidate_bias = format!("{conv_prefix}.bias");
-        let (bias_name, bias_dtype) = match tensor_by_name.get(&candidate_bias) {
-            Some(bt) if bt.dims() == [shape[0]] => (Some(candidate_bias), Some(bt.dtype())),
-            _ => (None, None),
-        };
+        let (bias_name, bias_dtype) = resolve_dst_bias(conv_prefix, &block_prefix, shape[0], tensor_by_name);
+        let stage = classify_dst_stage(subsystem, &block_prefix);
         let role = classify_dst_role(subsystem, &block_prefix, shape);
         dst_convs.push(DstConv {
             subsystem,
+            stage,
             block_prefix,
             weight_name: nt.name.clone(),
             bias_name,
@@ -631,8 +773,9 @@ fn discover_dst_convs(
 }
 
 fn exact_semantic_sources(dst_block_prefix: &str) -> &'static [&'static str] {
+    // Note: `encoder.stem_conv` is stride 1 (`S1`) while `backbone.stem` is stride 2 (`S2`),
+    // so they are intentionally NOT paired.
     match dst_block_prefix {
-        "encoder.stem_conv" => &["backbone.stem", "backbone.stem.conv"],
         "encoder.down2" => &["backbone.down2"],
         "encoder.down3" => &["backbone.down3"],
         "encoder.down4" => &["backbone.down4"],
@@ -653,12 +796,14 @@ fn exact_semantic_sources(dst_block_prefix: &str) -> &'static [&'static str] {
 fn match_convs(dst_convs: &[DstConv], src_convs: &[SrcConvMeta]) -> Vec<(usize, usize)> {
     let mut dst_assigned: Vec<Option<usize>> = vec![None; dst_convs.len()];
     let mut src_used: Vec<bool> = vec![false; src_convs.len()];
-    // Pass 1: exact semantic counterpart (ordered by target priority).
+    // Pass 1: exact semantic counterpart (same subsystem + same pyramid stage + exact shape).
     for (di, dst) in dst_convs.iter().enumerate() {
         'cand: for &want in exact_semantic_sources(&dst.block_prefix) {
             if let Some(si) = src_convs.iter().enumerate().find_map(|(si, src)| {
                 (!src_used[si]
                     && src.subsystem == dst.subsystem
+                    && src.stage == dst.stage
+                    && src.stage != PyramidStage::Unknown
                     && src.module_prefix == want
                     && src.shape == dst.shape)
                     .then_some(si)
@@ -671,22 +816,29 @@ fn match_convs(dst_convs: &[DstConv], src_convs: &[SrcConvMeta]) -> Vec<(usize, 
     }
     let mut assign_pass = |pred: &dyn Fn(&DstConv, &SrcConvMeta) -> bool| {
         for (di, dst) in dst_convs.iter().enumerate() {
-            if dst_assigned[di].is_some() {
+            if dst_assigned[di].is_some() || dst.stage == PyramidStage::Unknown {
                 continue;
             }
             if let Some(si) = src_convs.iter().enumerate().find_map(|(si, src)| {
-                (!src_used[si] && src.subsystem == dst.subsystem && src.shape == dst.shape && pred(dst, src))
-                    .then_some(si)
+                (!src_used[si]
+                    && src.subsystem == dst.subsystem
+                    && src.stage == dst.stage
+                    && src.shape == dst.shape
+                    && pred(dst, src))
+                .then_some(si)
             }) {
                 dst_assigned[di] = Some(si);
                 src_used[si] = true;
             }
         }
     };
-    // Pass 2: same subsystem + same role + exact 4-D shape.
+    // Pass 2: same subsystem + same pyramid stage + same role + exact 4-D shape.
     assign_pass(&|d, s| s.role == d.role);
-    // Pass 3: same subsystem + exact 4-D shape (excluding stem).
-    assign_pass(&|d, s| d.role != ConvRole::Stem && s.role != ConvRole::Stem);
+    // Pass 3: same subsystem + same pyramid stage + exact 4-D shape (excluding stem & stride-2 downsamples).
+    assign_pass(&|d, s| {
+        !matches!(d.role, ConvRole::Stem | ConvRole::Down)
+            && !matches!(s.role, ConvRole::Stem | ConvRole::Down)
+    });
     dst_assigned.into_iter().enumerate().filter_map(|(di, si)| si.map(|s| (di, s))).collect()
 }
 
