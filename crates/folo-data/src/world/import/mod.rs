@@ -616,6 +616,7 @@ mod tests {
                     hsv: [0.0; 3],
                     flip_lr: 0.5,
                     flip_action_map: report.inferred_flip_action_map,
+                    ..SequenceAugmentConfig::default()
                 }),
                 ..SequenceLoaderConfig::default()
             },

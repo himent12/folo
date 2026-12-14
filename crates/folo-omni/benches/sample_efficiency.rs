@@ -123,6 +123,7 @@ fn run_point(
             hsv: [0.015, 0.25, 0.25],
             flip_lr: if flip_map.is_some() { 0.5 } else { 0.0 },
             flip_action_map: flip_map,
+            ..SequenceAugmentConfig::default()
         }
     } else {
         SequenceAugmentConfig::default()
