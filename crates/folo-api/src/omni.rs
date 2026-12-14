@@ -6,6 +6,22 @@ use serde::{Deserialize, Serialize};
 
 use crate::ScoredBox;
 
+/// Serialize a required `f64` metric, rejecting any non-finite value (`±inf`, `NaN`) instead of
+/// silently emitting JSON `null` that would fail round-trip deserialization.
+fn serialize_finite_f64<S: serde::Serializer>(value: &f64, s: S) -> Result<S::Ok, S::Error> {
+    if value.is_finite() {
+        s.serialize_f64(*value)
+    } else {
+        Err(serde::ser::Error::custom(format!("expected finite f64, got {value}")))
+    }
+}
+
+/// Deserialize a required `f64` metric, rejecting non-finite values.
+fn deserialize_finite_f64<'de, D: serde::Deserializer<'de>>(d: D) -> Result<f64, D::Error> {
+    let v = f64::deserialize(d)?;
+    if v.is_finite() { Ok(v) } else { Err(serde::de::Error::custom(format!("expected finite f64, got {v}"))) }
+}
+
 /// Serialize an optional `f64` metric, collapsing any non-finite value (`±inf`, `NaN`) to `null`.
 fn serialize_finite_opt_f64<S: serde::Serializer>(value: &Option<f64>, s: S) -> Result<S::Ok, S::Error> {
     match value.filter(|v| v.is_finite()) {
@@ -211,12 +227,14 @@ api_structs! {
         pub psnr_1: Option<f64> => "1-step autonomous predicted frame PSNR (dB), or `null` when non-finite / unavailable.",
         #[serde(default, serialize_with = "serialize_finite_opt_f64", deserialize_with = "deserialize_finite_opt_f64")]
         pub psnr_mean: Option<f64> => "Mean autonomous PSNR (dB) across the evaluated rollout horizon, or `null` when non-finite / unavailable.",
+        #[serde(default, serialize_with = "serialize_finite_f64", deserialize_with = "deserialize_finite_f64")]
         pub ssim_1: f64 => "1-step autonomous predicted frame SSIM.",
+        #[serde(default, serialize_with = "serialize_finite_f64", deserialize_with = "deserialize_finite_f64")]
         pub ssim_mean: f64 => "Mean autonomous SSIM across the evaluated rollout horizon.",
         #[serde(default, serialize_with = "serialize_finite_opt_f64", deserialize_with = "deserialize_finite_opt_f64")]
         pub copy_last_delta_psnr: Option<f64> => "Autonomous PSNR gain (dB) over copying the last context frame, or `null` when undefined / non-finite.",
         #[serde(default, serialize_with = "serialize_finite_opt_f64", deserialize_with = "deserialize_finite_opt_f64")]
-        pub entity_centroid_err: Option<f64> => "Mean centroid error of tracked entities across autonomous rollouts, when available.",
+        pub entity_centroid_err: Option<f64> => "Mean normalized centroid error of tracked entities across autonomous rollouts, when available.",
         #[serde(default, serialize_with = "serialize_finite_opt_f64", deserialize_with = "deserialize_finite_opt_f64")]
         pub entity_f1: Option<f64> => "Entity detection F1 across autonomous rolled-out frames, when available.",
         #[serde(default, serialize_with = "serialize_finite_opt_f64", deserialize_with = "deserialize_finite_opt_f64")]
@@ -439,6 +457,15 @@ mod tests {
         let aw_back: OmniAutonomousWorldAxis =
             serde_json::from_str(&serde_json::to_string(&aw_nf).unwrap()).unwrap();
         assert_eq!(aw_back, OmniAutonomousWorldAxis::default());
+
+        for bad in [
+            OmniAutonomousWorldAxis { ssim_1: f64::NAN, ..Default::default() },
+            OmniAutonomousWorldAxis { ssim_1: f64::INFINITY, ..Default::default() },
+            OmniAutonomousWorldAxis { ssim_mean: f64::NAN, ..Default::default() },
+            OmniAutonomousWorldAxis { ssim_mean: f64::NEG_INFINITY, ..Default::default() },
+        ] {
+            assert!(serde_json::to_string(&bad).is_err(), "non-finite ssim must fail serialization");
+        }
 
         let rep_min = OmniEvalReport {
             entry_name: "e".into(),

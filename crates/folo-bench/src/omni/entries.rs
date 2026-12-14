@@ -170,7 +170,9 @@ impl OracleVisionCore {
         let dets = frame_boxes_to_detections(&env.render_boxes(), env.resolution());
         self.clean_cache.insert(frame_digest_128(&clean_frame), dets.clone());
         let visible = visible_under_occlusion(observed_frame, &clean_frame, &dets);
-        self.last_observed = Some((frame_digest_128(observed_frame), visible.clone()));
+        if prev_action.is_some() {
+            self.last_observed = Some((frame_digest_128(observed_frame), visible.clone()));
+        }
         Ok(if stateless { visible } else { dets })
     }
 
@@ -239,6 +241,10 @@ impl OmniEntry for OmniOracleEntry {
 
     fn reset(&mut self, ctx: &WorldRolloutContext) -> Result<()> {
         self.0.reset(ctx)
+    }
+
+    fn supports_passive_stress(&self) -> bool {
+        false
     }
 
     fn step_observe(
@@ -392,6 +398,10 @@ impl OmniEntry for StatelessOracleVisionEntry {
 
     fn reset(&mut self, ctx: &WorldRolloutContext) -> Result<()> {
         self.0.reset(ctx)
+    }
+
+    fn supports_passive_stress(&self) -> bool {
+        false
     }
 
     fn step_observe(

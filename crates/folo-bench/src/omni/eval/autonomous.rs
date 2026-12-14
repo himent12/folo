@@ -12,7 +12,7 @@ use folo_vision::Evaluator;
 
 use super::{
     GroundTruthEpisode, accumulate_rollout_frame_metrics, finalize_forecast_axes,
-    finalize_rollout_frame_metrics, sanitize_detections, validate_step_out,
+    finalize_rollout_frame_metrics, passive_context, sanitize_detections, validate_step_out,
 };
 use crate::omni::config::OmniBenchConfig;
 use crate::omni::entries::frame_boxes_to_truths;
@@ -99,7 +99,6 @@ pub(super) fn evaluate_autonomous_rollouts<E: OmniEntry + ?Sized>(
     num_classes: usize,
     active_horizons: &[u32],
     gt_episodes: &[GroundTruthEpisode],
-    oracle_forecast: &[OmniForecastAxis],
     entry: &mut E,
 ) -> Result<(Vec<OmniForecastAxis>, Option<OmniAutonomousWorldAxis>)> {
     if !cfg.eval_autonomous_forecast {
@@ -115,9 +114,10 @@ pub(super) fn evaluate_autonomous_rollouts<E: OmniEntry + ?Sized>(
     let (mut seen_any_step, mut seen_frame_some, mut seen_frame_none) = (false, false, false);
 
     for ep in gt_episodes {
-        entry.reset_passive(&ep.ctx)?;
+        let pctx = passive_context(&ep.ctx);
+        entry.reset_passive(&pctx)?;
         let mut preds = Vec::with_capacity(horizon);
-        for h in 0..horizon {
+        for gt_action in &ep.actions {
             let Some(out) = entry.step_rollout_autonomous()? else {
                 if seen_any_step {
                     return Err(OmniBenchError::Entry(
@@ -128,13 +128,13 @@ pub(super) fn evaluate_autonomous_rollouts<E: OmniEntry + ?Sized>(
                 return Ok((Vec::new(), None));
             };
             seen_any_step = true;
-            validate_step_out(&out, cfg.resolution)?;
+            validate_step_out("step_rollout_autonomous", &out, cfg.resolution)?;
             if out.frame.is_some() {
                 seen_frame_some = true;
             } else {
                 seen_frame_none = true;
             }
-            action_acc.record(&ep.ctx.action_space, &ep.actions[h], out.predicted_action.as_ref())?;
+            action_acc.record(&ep.ctx.action_space, gt_action, out.predicted_action.as_ref())?;
             preds.push(out);
         }
         if seen_frame_some && seen_frame_none {
@@ -167,18 +167,6 @@ pub(super) fn evaluate_autonomous_rollouts<E: OmniEntry + ?Sized>(
     );
     let (action_forecast_accuracy, action_forecast_mae) = action_acc.finalize();
 
-    let oracle_gap_map50_h1 = oracle_forecast
-        .iter()
-        .find(|f| f.horizon == 1)
-        .zip(autonomous_forecast.iter().find(|f| f.horizon == 1))
-        .map(|(o, a)| clean_f64(o.map50 - a.map50));
-    let oracle_gap_map50_mean = (!autonomous_forecast.is_empty()
-        && oracle_forecast.len() == autonomous_forecast.len())
-    .then(|| {
-        let sum: f64 = oracle_forecast.iter().zip(&autonomous_forecast).map(|(o, a)| o.map50 - a.map50).sum();
-        clean_f64(sum / autonomous_forecast.len() as f64)
-    });
-
     let autonomous_world = OmniAutonomousWorldAxis {
         psnr_1: fm.psnr_1,
         psnr_mean: fm.psnr_mean,
@@ -189,8 +177,26 @@ pub(super) fn evaluate_autonomous_rollouts<E: OmniEntry + ?Sized>(
         entity_f1: fm.entity_f1,
         action_forecast_accuracy,
         action_forecast_mae,
-        oracle_gap_map50_h1,
-        oracle_gap_map50_mean,
+        oracle_gap_map50_h1: None,
+        oracle_gap_map50_mean: None,
     };
     Ok((autonomous_forecast, Some(autonomous_world)))
+}
+
+pub(super) fn populate_autonomous_oracle_gap(
+    aw: &mut OmniAutonomousWorldAxis,
+    oracle_forecast: &[OmniForecastAxis],
+    autonomous_forecast: &[OmniForecastAxis],
+) {
+    aw.oracle_gap_map50_h1 = oracle_forecast
+        .iter()
+        .find(|f| f.horizon == 1)
+        .zip(autonomous_forecast.iter().find(|f| f.horizon == 1))
+        .map(|(o, a)| clean_f64(o.map50 - a.map50));
+    aw.oracle_gap_map50_mean = (!autonomous_forecast.is_empty()
+        && oracle_forecast.len() == autonomous_forecast.len())
+    .then(|| {
+        let sum: f64 = oracle_forecast.iter().zip(autonomous_forecast).map(|(o, a)| o.map50 - a.map50).sum();
+        clean_f64(sum / autonomous_forecast.len() as f64)
+    });
 }

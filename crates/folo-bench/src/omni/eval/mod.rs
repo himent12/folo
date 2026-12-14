@@ -21,7 +21,7 @@ use folo_data::{Rng, mix_seed};
 use folo_vision::{Detection, Evaluator, Xyxy};
 use rayon::prelude::*;
 
-use self::autonomous::evaluate_autonomous_rollouts;
+use self::autonomous::{evaluate_autonomous_rollouts, populate_autonomous_oracle_gap};
 use self::counterfactual::evaluate_counterfactuals;
 use self::fingerprint::{check_report_finite, compute_omni_fingerprint};
 use super::config::{OMNI_BENCH_ENGINE_VERSION, OmniBenchConfig};
@@ -94,24 +94,34 @@ pub fn evaluate_omni_entry<E: OmniEntry + ?Sized>(
         .map(|ep_idx| generate_gt_episode(&env_name, env_tag, ep_idx, cfg))
         .collect::<Result<Vec<_>>>()?;
 
-    let rollout = evaluate_rollouts(&env_name, cfg, num_classes, &active_horizons, &gt_episodes, entry)?;
-    let (detection, detect_ms) = evaluate_clean_detection(cfg, num_classes, &gt_episodes, entry)?;
-    let stress_detection =
-        evaluate_stress_detection(env_tag, cfg, num_classes, &stress_specs, &gt_episodes, false, entry)?;
-    let (autonomous_forecast, autonomous_world) = evaluate_autonomous_rollouts(
-        &env_name,
-        cfg,
-        num_classes,
-        &active_horizons,
-        &gt_episodes,
-        &rollout.forecast,
-        entry,
-    )?;
-    let passive_stress_detection = if cfg.eval_passive_stress {
-        evaluate_stress_detection(env_tag, cfg, num_classes, &stress_specs, &gt_episodes, true, entry)?
+    // Run unprivileged passive axes BEFORE any privileged axis so entries cannot cache episode
+    // actions, simulator seeds, or clean future frames from privileged passes and replay them.
+    let (autonomous_forecast, mut autonomous_world) =
+        evaluate_autonomous_rollouts(&env_name, cfg, num_classes, &active_horizons, &gt_episodes, entry)?;
+    let passive_stress_temporal = if cfg.eval_passive_stress && entry.supports_passive_stress() {
+        evaluate_passive_stress_temporal(env_tag, cfg, num_classes, &stress_specs, &gt_episodes, entry)?
     } else {
         Vec::new()
     };
+
+    let rollout = evaluate_rollouts(&env_name, cfg, num_classes, &active_horizons, &gt_episodes, entry)?;
+    let (detection, detect_ms) = evaluate_clean_detection(cfg, num_classes, &gt_episodes, entry)?;
+    let stress_detection =
+        evaluate_stress_detection(env_tag, cfg, num_classes, &stress_specs, &gt_episodes, entry)?;
+
+    if let Some(ref mut aw) = autonomous_world {
+        populate_autonomous_oracle_gap(aw, &rollout.forecast, &autonomous_forecast);
+    }
+    let passive_stress_detection = passive_stress_temporal
+        .into_iter()
+        .zip(&stress_detection)
+        .map(|(mut passive_axis, actioned_axis)| {
+            passive_axis.stateless_map50 = actioned_axis.stateless_map50;
+            passive_axis.recovery_delta_map50 =
+                actioned_axis.stateless_map50.map(|s| clean_f64(passive_axis.temporal_map50 - s));
+            passive_axis
+        })
+        .collect();
     drop(gt_episodes);
 
     let cf = evaluate_counterfactuals(&env_name, env_tag, cfg, num_classes, rollout.emits_frames, entry)?;
@@ -244,7 +254,7 @@ fn evaluate_rollouts<E: OmniEntry + ?Sized>(
         let mut preds = Vec::with_capacity(horizon);
         for action in &ep.actions {
             let out = entry.step_rollout(action)?;
-            validate_step_out(&out, cfg.resolution)?;
+            validate_step_out("step_rollout", &out, cfg.resolution)?;
             rollout_ms_sum += out.step_ms;
             rollout_steps_total += 1;
             if out.frame.is_some() {
@@ -436,13 +446,68 @@ fn evaluate_clean_detection<E: OmniEntry + ?Sized>(
     ))
 }
 
+/// Builds an unprivileged frames-only [`WorldRolloutContext`] for passive evaluation by stripping
+/// both `context_actions` and `prefix_actions` and salting `episode_seed` so simulator-backed
+/// entries cannot reconstruct ground-truth trajectories.
+pub(super) fn passive_context(ctx: &WorldRolloutContext) -> WorldRolloutContext {
+    let mut passive = ctx.clone();
+    passive.context_actions.clear();
+    passive.prefix_actions.clear();
+    passive.episode_seed = mix_seed(&[ctx.episode_seed, 0x5041_5353_4956_4501]);
+    passive
+}
+
+fn evaluate_passive_stress_temporal<E: OmniEntry + ?Sized>(
+    env_tag: u64,
+    cfg: &OmniBenchConfig,
+    num_classes: usize,
+    stress_specs: &[(OmniStressCondition, u8)],
+    gt_episodes: &[GroundTruthEpisode],
+    entry: &mut E,
+) -> Result<Vec<OmniStressDetectionAxis>> {
+    let mut out = Vec::with_capacity(stress_specs.len());
+    for &(cond, severity) in stress_specs {
+        let mut temporal_eval = Evaluator::new(num_classes);
+        for (ep_idx, ep) in gt_episodes.iter().enumerate() {
+            let pctx = passive_context(&ep.ctx);
+            entry.reset_passive(&pctx)?;
+            for (t, (step, boxes)) in ep.steps.iter().zip(&ep.step_boxes).enumerate() {
+                let seed = mix_seed(&[
+                    cfg.seed,
+                    env_tag,
+                    0x57E5_5001,
+                    cond.domain_tag(),
+                    severity as u64,
+                    ep_idx as u64,
+                    t as u64,
+                ]);
+                let corrupted = apply_stress(&step.frame, boxes, cond, severity, t, seed)?;
+                let temporal_dets = entry.step_observe(&corrupted, None)?;
+                let truths = frame_boxes_to_truths(boxes, cfg.resolution);
+                temporal_eval
+                    .add_image(&sanitize_detections(&temporal_dets, num_classes, cfg.resolution), &truths);
+            }
+        }
+        let t_rep = temporal_eval.compute();
+        out.push(OmniStressDetectionAxis {
+            condition: cond.as_str().to_string(),
+            severity,
+            stateless_map50: None,
+            temporal_map50: clean_f64(t_rep.map50 as f64),
+            temporal_map50_95: clean_f64(t_rep.map50_95 as f64),
+            recall: clean_f64(t_rep.recall as f64),
+            recovery_delta_map50: None,
+        });
+    }
+    Ok(out)
+}
+
 fn evaluate_stress_detection<E: OmniEntry + ?Sized>(
     env_tag: u64,
     cfg: &OmniBenchConfig,
     num_classes: usize,
     stress_specs: &[(OmniStressCondition, u8)],
     gt_episodes: &[GroundTruthEpisode],
-    passive: bool,
     entry: &mut E,
 ) -> Result<Vec<OmniStressDetectionAxis>> {
     let mut out = Vec::with_capacity(stress_specs.len());
@@ -451,11 +516,7 @@ fn evaluate_stress_detection<E: OmniEntry + ?Sized>(
             (Evaluator::new(num_classes), Evaluator::new(num_classes));
 
         for (ep_idx, ep) in gt_episodes.iter().enumerate() {
-            if passive {
-                entry.reset_passive(&ep.ctx)?;
-            } else {
-                entry.reset(&ep.ctx)?;
-            }
+            entry.reset(&ep.ctx)?;
             for (t, ((action, step), boxes)) in
                 ep.actions.iter().zip(&ep.steps).zip(&ep.step_boxes).enumerate()
             {
@@ -469,7 +530,7 @@ fn evaluate_stress_detection<E: OmniEntry + ?Sized>(
                     t as u64,
                 ]);
                 let corrupted = apply_stress(&step.frame, boxes, cond, severity, t, seed)?;
-                let temporal_dets = entry.step_observe(&corrupted, (!passive).then_some(action))?;
+                let temporal_dets = entry.step_observe(&corrupted, Some(action))?;
                 let (stateless_dets, ms) = entry.detect_static(&corrupted)?;
                 validate_latency("detect_static", ms)?;
 
@@ -629,8 +690,8 @@ pub(super) fn sanitize_detections(
     dets.iter().filter_map(|d| sanitize_detection(d, num_classes, resolution)).collect()
 }
 
-pub(super) fn validate_step_out(step: &OmniStepOut, resolution: [u32; 2]) -> Result<()> {
-    validate_latency("step_rollout", step.step_ms)?;
+pub(super) fn validate_step_out(op: &str, step: &OmniStepOut, resolution: [u32; 2]) -> Result<()> {
+    validate_latency(op, step.step_ms)?;
     validate_frame_and_reward(step.frame.as_ref(), step.reward, resolution).map_err(OmniBenchError::Entry)
 }
 

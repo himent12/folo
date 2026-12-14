@@ -155,7 +155,7 @@ fn rollout_cf_branch<E: OmniEntry + ?Sized>(
     let mut out = Vec::with_capacity(steps);
     for _ in 0..steps {
         let step = entry.step_rollout(action)?;
-        validate_step_out(&step, resolution)?;
+        validate_step_out("step_rollout", &step, resolution)?;
         out.push(step);
     }
     Ok(out)

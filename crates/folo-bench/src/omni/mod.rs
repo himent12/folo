@@ -134,12 +134,24 @@ pub trait OmniEntry {
 
     /// Resets temporal and world-model state from a passive (action-free) rollout prefix.
     ///
-    /// Clears `context_actions` before delegating to [`Self::reset`] so entries receive zero action
-    /// history when evaluated on unprivileged autonomous forecasting or passive stress streams.
+    /// Clears both `context_actions` and `prefix_actions` before delegating to [`Self::reset`] so
+    /// entries receive zero action history when evaluated on unprivileged autonomous forecasting or
+    /// passive stress streams. The harness additionally passes a sanitized frames-only context with
+    /// an opaque non-simulator `episode_seed`.
     fn reset_passive(&mut self, ctx: &WorldRolloutContext) -> Result<()> {
         let mut passive = ctx.clone();
         passive.context_actions.clear();
+        passive.prefix_actions.clear();
         self.reset(&passive)
+    }
+
+    /// Whether this entry supports unprivileged passive stress evaluation (`reset_passive` +
+    /// `step_observe(..., None)` using observations alone without ground-truth actions or simulator
+    /// replay).
+    ///
+    /// Defaults to `true`; simulator-backed oracles override to `false` to decline Axis 2b cleanly.
+    fn supports_passive_stress(&self) -> bool {
+        true
     }
 
     /// Temporal detection on a live observed (possibly stress-corrupted) frame, returning rescued detections.

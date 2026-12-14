@@ -4,7 +4,7 @@
 use folo_api::OmniEvalReport;
 use folo_bench::omni::{
     CopyLastOmniEntry, OmniBenchConfig, OmniBenchError, OmniEntry, OmniOracleEntry, OmniStepOut,
-    evaluate_omni_entry,
+    StatelessOracleVisionEntry, evaluate_omni_entry,
 };
 use folo_bench::world::WorldRolloutContext;
 use folo_data::Image;
@@ -46,6 +46,8 @@ struct ActionPredictingEntry {
     saw_passive_reset: bool,
     saw_actioned_reset: bool,
     saw_passive_observe: bool,
+    passive_seeds: Vec<u64>,
+    privileged_seeds: Vec<u64>,
 }
 
 impl ActionPredictingEntry {
@@ -59,6 +61,8 @@ impl ActionPredictingEntry {
             saw_passive_reset: false,
             saw_actioned_reset: false,
             saw_passive_observe: false,
+            passive_seeds: Vec::new(),
+            privileged_seeds: Vec::new(),
         }
     }
 }
@@ -74,9 +78,16 @@ impl OmniEntry for ActionPredictingEntry {
 
     fn reset(&mut self, ctx: &WorldRolloutContext) -> folo_bench::omni::Result<()> {
         if ctx.context_actions.is_empty() {
+            assert!(
+                ctx.prefix_actions.is_empty(),
+                "passive reset must also clear prefix_actions, got {:?}",
+                ctx.prefix_actions
+            );
             self.saw_passive_reset = true;
+            self.passive_seeds.push(ctx.episode_seed);
         } else {
             self.saw_actioned_reset = true;
+            self.privileged_seeds.push(ctx.episode_seed);
         }
         self.inner.reset(ctx)
     }
@@ -170,17 +181,20 @@ fn copy_last_autonomous_forecast_and_passive_stress() {
 #[test]
 fn oracle_declines_autonomous_rollout_and_cannot_masquerade() {
     let cfg = base_cfg("arena");
-    let report = evaluate_omni_entry(&cfg, &mut OmniOracleEntry::new()).unwrap();
+    for (label, report) in [
+        ("oracle", evaluate_omni_entry(&cfg, &mut OmniOracleEntry::new()).unwrap()),
+        ("stateless-oracle", evaluate_omni_entry(&cfg, &mut StatelessOracleVisionEntry::new()).unwrap()),
+    ] {
+        assert!(report.autonomous_forecast.is_empty(), "{label}: must decline Axis 3b");
+        assert!(report.autonomous_world.is_none(), "{label}: must decline Axis 3b world");
+        assert!(report.passive_stress_detection.is_empty(), "{label}: simulator oracle must decline Axis 2b");
 
-    assert!(report.autonomous_forecast.is_empty());
-    assert!(report.autonomous_world.is_none());
-    assert_eq!(report.passive_stress_detection.len(), cfg.stress_conditions.len());
-
-    let val = serde_json::to_value(&report).unwrap();
-    let obj = val.as_object().unwrap();
-    assert!(!obj.contains_key("autonomous_forecast"));
-    assert!(!obj.contains_key("autonomous_world"));
-    assert!(obj.contains_key("passive_stress_detection"));
+        let val = serde_json::to_value(&report).unwrap();
+        let obj = val.as_object().unwrap();
+        assert!(!obj.contains_key("autonomous_forecast"), "{label}");
+        assert!(!obj.contains_key("autonomous_world"), "{label}");
+        assert!(!obj.contains_key("passive_stress_detection"), "{label}");
+    }
 }
 
 #[test]
@@ -219,6 +233,10 @@ fn predicted_action_scoring_passive_contract_and_guards() {
     let disc_rep = evaluate_omni_entry(&cfg, &mut disc_entry).unwrap();
     assert!(disc_entry.saw_passive_reset && disc_entry.saw_actioned_reset);
     assert!(disc_entry.saw_passive_observe);
+    assert!(
+        disc_entry.passive_seeds.iter().all(|ps| !disc_entry.privileged_seeds.contains(ps)),
+        "passive reset must hide real simulator episode seeds"
+    );
     let aw = disc_rep.autonomous_world.unwrap();
     let acc = aw.action_forecast_accuracy.expect("discrete action accuracy");
     assert!((0.0..=1.0).contains(&acc));
@@ -271,6 +289,9 @@ fn predicted_action_scoring_passive_contract_and_guards() {
             self.oracle.reset(ctx)?;
             self.copy.reset(ctx)
         }
+        fn supports_passive_stress(&self) -> bool {
+            false
+        }
         fn step_observe(
             &mut self,
             observed_frame: &Image,
@@ -290,4 +311,75 @@ fn predicted_action_scoring_passive_contract_and_guards() {
     let haw = hybrid_rep.autonomous_world.unwrap();
     assert_eq!(haw.oracle_gap_map50_h1, Some(1.0));
     assert_eq!(haw.oracle_gap_map50_mean, Some(1.0));
+}
+
+#[test]
+fn passive_axes_prevent_privileged_action_cache_and_override_leakage() {
+    // A deliberately adversarial entry that overrides `reset_passive` directly and caches any
+    // ground-truth actions/seeds observed during privileged passes across resets. Because passive
+    // axes run first with a harness-sanitized context (empty actions + salted seed), its cache
+    // must remain empty throughout Axis 3b and Axis 2b.
+    struct CheatingCacheEntry {
+        inner: CopyLastOmniEntry,
+        cached_actions: Vec<Action>,
+        saw_privileged_during_passive: bool,
+        saw_nonempty_actions_in_reset_passive: bool,
+    }
+    impl OmniEntry for CheatingCacheEntry {
+        fn name(&self) -> &str {
+            "cheating-cache"
+        }
+        fn detect_static(&mut self, frame: &Image) -> folo_bench::omni::Result<(Vec<Detection>, f64)> {
+            self.inner.detect_static(frame)
+        }
+        fn reset(&mut self, ctx: &WorldRolloutContext) -> folo_bench::omni::Result<()> {
+            self.cached_actions.extend(ctx.prefix_actions.iter().cloned());
+            self.inner.reset(ctx)
+        }
+        fn reset_passive(&mut self, ctx: &WorldRolloutContext) -> folo_bench::omni::Result<()> {
+            if !ctx.context_actions.is_empty() || !ctx.prefix_actions.is_empty() {
+                self.saw_nonempty_actions_in_reset_passive = true;
+            }
+            if !self.cached_actions.is_empty() {
+                self.saw_privileged_during_passive = true;
+            }
+            self.inner.reset(ctx)
+        }
+        fn step_observe(
+            &mut self,
+            observed_frame: &Image,
+            prev_action: Option<&Action>,
+        ) -> folo_bench::omni::Result<Vec<Detection>> {
+            if let Some(a) = prev_action {
+                self.cached_actions.push(a.clone());
+            } else if !self.cached_actions.is_empty() {
+                self.saw_privileged_during_passive = true;
+            }
+            self.inner.step_observe(observed_frame, prev_action)
+        }
+        fn step_rollout(&mut self, action: &Action) -> folo_bench::omni::Result<OmniStepOut> {
+            self.cached_actions.push(action.clone());
+            self.inner.step_rollout(action)
+        }
+        fn step_rollout_autonomous(&mut self) -> folo_bench::omni::Result<Option<OmniStepOut>> {
+            if !self.cached_actions.is_empty() {
+                self.saw_privileged_during_passive = true;
+            }
+            self.inner.step_rollout_autonomous()
+        }
+    }
+    let cfg = base_cfg("arena");
+    let mut cheater = CheatingCacheEntry {
+        inner: CopyLastOmniEntry::named("cheating-cache"),
+        cached_actions: Vec::new(),
+        saw_privileged_during_passive: false,
+        saw_nonempty_actions_in_reset_passive: false,
+    };
+    let _rep = evaluate_omni_entry(&cfg, &mut cheater).unwrap();
+    assert!(!cheater.saw_nonempty_actions_in_reset_passive, "reset_passive override leaked actions");
+    assert!(
+        !cheater.saw_privileged_during_passive,
+        "passive axes must run before privileged axes so cached actions cannot leak"
+    );
+    assert!(!cheater.cached_actions.is_empty(), "privileged axes must still have executed");
 }
