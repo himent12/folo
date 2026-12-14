@@ -12,6 +12,7 @@ pub mod metrics;
 pub mod pack;
 pub mod policy;
 pub mod ram_cache;
+pub mod scene_cut;
 pub mod shard;
 pub mod split;
 pub mod stats;
@@ -55,6 +56,10 @@ pub use metrics::{
 pub use pack::{pack_frames_to_fep, pack_world, packed_world_len};
 pub use policy::{Policy, PolicyKind, ScriptedPolicy, expert_action};
 pub use ram_cache::{WorldRamCache, world_ram_cache_bytes, world_ram_cache_frame_bytes};
+pub use scene_cut::{
+    SceneCut, SceneCutConfig, SceneCutDetector, ShotSpan, detect_dataset_scene_cuts, detect_scene_cuts,
+    frame_hist_delta, frame_l1_delta, split_into_shots,
+};
 pub use shard::{
     EpisodeIndexEntry, EpisodeWrite, FEP_HEADER_SIZE, FEP_INDEX_ENTRY_SIZE, FEP_MAGIC, FEP_VERSION,
     FepHeader, FepShard, FepWriter, ParsedEpisodeBlock, decode_frame_bytes, encode_frame,

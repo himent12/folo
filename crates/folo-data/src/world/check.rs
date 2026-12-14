@@ -5,7 +5,8 @@ use crate::dataset::Split;
 use crate::error::Result;
 use crate::image::is_image_path;
 use crate::world::dataset::parse_steps_jsonl;
-use crate::world::manifest::{WORLD_MANIFEST_FILE, WorldManifest, WorldStorage};
+use crate::world::manifest::{FrameCodec, WORLD_MANIFEST_FILE, WorldManifest, WorldStorage};
+use crate::world::scene_cut::{SceneCutConfig, SceneCutDetector};
 use crate::world::shard::{FepShard, fnv1a_update};
 use crate::world::types::ActionSpace;
 use serde::{Deserialize, Serialize};
@@ -44,6 +45,8 @@ pub enum WorldCheckKind {
     CrossSplitLeakage,
     /// A split's actions are degenerate (all identical / zero variance).
     DegenerateActions,
+    /// An episode contains one or more suspected hard scene cuts (camera/shot switches).
+    SceneCut,
     /// A referenced shard or split directory is missing.
     MissingFile,
     /// Other diagnostic issue.
@@ -57,6 +60,7 @@ impl WorldCheckKind {
             WorldCheckKind::DuplicateEpisodeId
             | WorldCheckKind::CrossSplitLeakage
             | WorldCheckKind::DegenerateActions
+            | WorldCheckKind::SceneCut
             | WorldCheckKind::Other => Severity::Warning,
             _ => Severity::Error,
         }
@@ -107,17 +111,21 @@ impl WorldCheckIssue {
 }
 
 /// Options controlling [`check_world`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct WorldCheckOptions {
     /// Fully decode every frame to verify image integrity (default `true`).
     pub verify_frames: bool,
     /// Verify the 64-bit FNV-1a payload digest of every `.fep` shard (default `true`).
     pub verify_digests: bool,
+    /// Optional shot-boundary / scene-cut check streamed per episode (default `None`).
+    #[serde(default)]
+    pub check_scene_cuts: Option<SceneCutConfig>,
 }
 
 impl Default for WorldCheckOptions {
     fn default() -> Self {
-        WorldCheckOptions { verify_frames: true, verify_digests: true }
+        WorldCheckOptions { verify_frames: true, verify_digests: true, check_scene_cuts: None }
     }
 }
 
@@ -158,6 +166,7 @@ impl WorldCheckReport {
 struct CheckCtx<'a> {
     manifest: &'a WorldManifest,
     opts: &'a WorldCheckOptions,
+    cut_detector: Option<SceneCutDetector>,
     report: WorldCheckReport,
     id_splits: HashMap<String, Split>,
     hash_splits: HashMap<u64, (Split, String)>,
@@ -179,6 +188,24 @@ impl<'a> CheckCtx<'a> {
         fix: Option<&str>,
     ) {
         self.report.issues.push(WorldCheckIssue::new(kind, Some(self.split), ep, file, msg, fix));
+    }
+
+    fn report_scene_cuts(&mut self, ep_id: &str, file: &Path, cut_frames: &[usize]) {
+        if cut_frames.is_empty() {
+            return;
+        }
+        let list = cut_frames.iter().map(usize::to_string).collect::<Vec<_>>().join(", ");
+        let plural = if cut_frames.len() == 1 { "" } else { "s" };
+        self.push(
+            WorldCheckKind::SceneCut,
+            Some(ep_id),
+            file,
+            format!(
+                "episode `{ep_id}` contains {} suspected scene cut{plural} at frame{plural} [{list}]",
+                cut_frames.len()
+            ),
+            Some("split the episode at scene boundaries before training"),
+        );
     }
 
     fn record_id_dupes(&mut self, ep_id: &str, file: &Path) {
@@ -343,33 +370,67 @@ impl<'a> CheckCtx<'a> {
             self.report.episodes_checked += 1;
             self.record_id_dupes(&ep_id, path);
 
+            let mut cut_ok = self.cut_detector.is_some();
+            if let Some(det) = self.cut_detector.as_mut() {
+                det.reset();
+            }
+            let mut ep_cuts = Vec::new();
             let mut content_hash = 0xcbf2_9ce4_8422_2325u64;
             for f in 0..block.num_frames {
                 self.report.frames_checked += 1;
                 match block.frame_bytes(f) {
                     Ok(raw) => {
                         content_hash = fnv1a_update(content_hash, raw);
-                        if self.opts.verify_frames
-                            && let Err(e) = shard.decode_frame(ep, f)
-                        {
-                            self.push(
-                                WorldCheckKind::CorruptFrame,
-                                Some(&ep_id),
-                                path,
-                                format!("episode `{ep_id}` frame {f}: {e}"),
-                                None,
-                            );
+                        let need_cut = cut_ok && self.cut_detector.is_some();
+                        if self.opts.verify_frames || need_cut {
+                            if !self.opts.verify_frames && shard.header().codec == FrameCodec::RawRgb24 {
+                                if let Some(det) = self.cut_detector.as_mut() {
+                                    match det.push_rgb24(block.width, block.height, raw) {
+                                        Ok(Some(cut)) => ep_cuts.push(cut.frame_index),
+                                        Ok(None) => {}
+                                        Err(_) => cut_ok = false,
+                                    }
+                                }
+                            } else {
+                                match shard.decode_frame(ep, f) {
+                                    Ok(img) => {
+                                        if need_cut && let Some(det) = self.cut_detector.as_mut() {
+                                            match det.push(&img) {
+                                                Ok(Some(cut)) => ep_cuts.push(cut.frame_index),
+                                                Ok(None) => {}
+                                                Err(_) => cut_ok = false,
+                                            }
+                                        }
+                                    }
+                                    Err(e) => {
+                                        cut_ok = false;
+                                        if self.opts.verify_frames {
+                                            self.push(
+                                                WorldCheckKind::CorruptFrame,
+                                                Some(&ep_id),
+                                                path,
+                                                format!("episode `{ep_id}` frame {f}: {e}"),
+                                                None,
+                                            );
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
-                    Err(e) => self.push(
-                        WorldCheckKind::CorruptFrame,
-                        Some(&ep_id),
-                        path,
-                        format!("episode `{ep_id}` frame {f}: {e}"),
-                        None,
-                    ),
+                    Err(e) => {
+                        cut_ok = false;
+                        self.push(
+                            WorldCheckKind::CorruptFrame,
+                            Some(&ep_id),
+                            path,
+                            format!("episode `{ep_id}` frame {f}: {e}"),
+                            None,
+                        );
+                    }
                 }
             }
+            self.report_scene_cuts(&ep_id, path, &ep_cuts);
 
             let disc = block.discrete_actions().unwrap_or_else(|e| {
                 self.push(
@@ -497,25 +558,56 @@ impl<'a> CheckCtx<'a> {
                 );
                 continue;
             }
+            let mut cut_ok = self.cut_detector.is_some();
+            if let Some(det) = self.cut_detector.as_mut() {
+                det.reset();
+            }
+            let mut ep_cuts = Vec::new();
             let mut content_hash = 0xcbf2_9ce4_8422_2325u64;
             for f in &frames {
                 self.report.frames_checked += 1;
                 if let Err(e) = crate::guard::check(f) {
+                    cut_ok = false;
                     self.push(WorldCheckKind::CorruptFrame, Some(&ep_id), f, e.to_string(), None);
                     continue;
                 }
                 match std::fs::read(f) {
                     Ok(raw) => {
                         content_hash = fnv1a_update(content_hash, &raw);
-                        if self.opts.verify_frames
-                            && let Err(e) = crate::image::decode(&raw)
-                        {
-                            self.push(WorldCheckKind::CorruptFrame, Some(&ep_id), f, e.to_string(), None);
+                        let need_cut = cut_ok && self.cut_detector.is_some();
+                        if self.opts.verify_frames || need_cut {
+                            match crate::image::decode(&raw) {
+                                Ok(img) => {
+                                    if need_cut && let Some(det) = self.cut_detector.as_mut() {
+                                        match det.push(&img) {
+                                            Ok(Some(cut)) => ep_cuts.push(cut.frame_index),
+                                            Ok(None) => {}
+                                            Err(_) => cut_ok = false,
+                                        }
+                                    }
+                                }
+                                Err(e) => {
+                                    cut_ok = false;
+                                    if self.opts.verify_frames {
+                                        self.push(
+                                            WorldCheckKind::CorruptFrame,
+                                            Some(&ep_id),
+                                            f,
+                                            e.to_string(),
+                                            None,
+                                        );
+                                    }
+                                }
+                            }
                         }
                     }
-                    Err(e) => self.push(WorldCheckKind::CorruptFrame, Some(&ep_id), f, e.to_string(), None),
+                    Err(e) => {
+                        cut_ok = false;
+                        self.push(WorldCheckKind::CorruptFrame, Some(&ep_id), f, e.to_string(), None);
+                    }
                 }
             }
+            self.report_scene_cuts(&ep_id, &ep_dir, &ep_cuts);
             let steps_path = ep_dir.join("steps.jsonl");
             match parse_steps_jsonl(
                 &steps_path,
@@ -554,6 +646,7 @@ impl<'a> CheckCtx<'a> {
 /// Unlike [`crate::world::dataset::open_world`], this inspects every shard, episode, transition, action range,
 /// reward finiteness, duplicate ID, cross-split leakage, and action degeneracy without mutating any files.
 pub fn check_world(path: &Path, opts: &WorldCheckOptions) -> Result<WorldCheckReport> {
+    let cut_detector = opts.check_scene_cuts.map(SceneCutDetector::new).transpose()?;
     let (root, manifest_path) = if path.is_file() {
         (path.parent().unwrap_or_else(|| Path::new(".")).to_path_buf(), path.to_path_buf())
     } else {
@@ -617,6 +710,7 @@ pub fn check_world(path: &Path, opts: &WorldCheckOptions) -> Result<WorldCheckRe
     let mut ctx = CheckCtx {
         manifest: &manifest,
         opts,
+        cut_detector,
         report,
         id_splits: HashMap::new(),
         hash_splits: HashMap::new(),
