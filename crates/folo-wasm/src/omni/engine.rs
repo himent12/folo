@@ -143,6 +143,9 @@ impl OmniEngine {
     pub(crate) fn temporal_sample_config(&self) -> SampleConfig {
         dispatch_pl!(self, p => *p.temporal.sample_config())
     }
+    pub(crate) fn temporal_rollout_state(&self) -> &OmniRolloutState {
+        dispatch_pl!(self, p => p.temporal.rollout_state())
+    }
 
     /// Encode a single RGB [`Image`] into the perception encoder's input space:
     /// full-resolution `[-1, 1]` RGB when `pixel_perception == true`, otherwise dynamics latent space.

@@ -212,6 +212,9 @@ pub(crate) fn reject_omitted_js_field(
     if parent_path.is_empty() && name == "perClassConf" && !prop_is_undefined {
         return Err("invalid options: perClassConf must be an object mapping class IDs to thresholds".into());
     }
+    if parent_path.is_empty() && name == "fitMode" && !prop_is_undefined {
+        return Err("invalid options: fitMode must be \"stretch\" or \"letterbox\"".into());
+    }
     Ok(())
 }
 

@@ -15,8 +15,9 @@ use crate::js_util::{
     validate_world_load_option_ranges, validate_world_plan_option_ranges, validate_world_step_option_ranges,
 };
 use crate::omni::{
-    MAX_OMNI_SNAPSHOTS_CAP, OmniLoadOptions, OmniPlanOptions, OmniPolicyInfo, OmniResetOutput, OmniRuntime,
-    OmniStepOptions, OmniStepOutput, OmniTemporalOptions,
+    MAX_OMNI_ANTICIPATE_HORIZON, MAX_OMNI_SNAPSHOTS_CAP, OmniAnticipateOptions, OmniLoadOptions,
+    OmniPlanOptions, OmniPolicyInfo, OmniResetOutput, OmniRuntime, OmniStepOptions, OmniStepOutput,
+    OmniTemporalOptions,
 };
 use crate::world::WorldActionValue;
 
@@ -145,6 +146,27 @@ impl FoloOmni {
         })
     }
 
+    /// Passively forecast `horizon` (`1..=64`) future steps without actions or mutating live state.
+    /// (TypeScript: declared in `TS_TYPES`.)
+    #[wasm_bindgen(js_name = anticipatePassive, skip_typescript)]
+    pub fn anticipate_passive(&self, horizon: JsValue, options_: Option<JsValue>) -> Promise {
+        let (entry_gen, inner) = (self.inner.generation(), self.inner.clone());
+        let prepared = (|| -> Result<_, JsValue> {
+            let h = parse_horizon(&horizon, "anticipatePassive")?;
+            let opts: OmniAnticipateOptions = parse_options_with_policy(
+                options_.as_ref(),
+                validate_omni_step_ranges,
+                reject_omitted_js_field,
+            )?;
+            opts.resolve_nms().map_err(js_err)?;
+            Ok((h, opts))
+        })();
+        wasm_bindgen_futures::future_to_promise(async move {
+            let (h, opts) = prepared?;
+            to_js(&inner.anticipate_passive_at(h, opts, Some(entry_gen)).await.map_err(js_err)?)
+        })
+    }
+
     /// Snapshot the current rollout state in O(1), returning a handle for `restore` and `dropSnapshot`.
     pub fn fork(&self) -> Result<u32, JsValue> {
         self.inner.fork_snapshot().map_err(js_err)
@@ -240,6 +262,18 @@ fn prepare_rgba_input(
 ) -> Result<(Vec<u8>, u32, u32), JsValue> {
     let (data, w, h, expected) = extract_rgba_source(image, width, height, op)?;
     Ok((copy_exact_rgba(&data, expected, w, h, op)?, w, h))
+}
+
+fn parse_horizon(v: &JsValue, op: &str) -> Result<usize, JsValue> {
+    let Some(f) = v.as_f64() else {
+        return Err(js_err(format!("{op}: horizon must be an integer in 1..={MAX_OMNI_ANTICIPATE_HORIZON}")));
+    };
+    if !f.is_finite() || f < 1.0 || f > MAX_OMNI_ANTICIPATE_HORIZON as f64 || f.fract() != 0.0 {
+        return Err(js_err(format!(
+            "{op}: horizon must be an integer in 1..={MAX_OMNI_ANTICIPATE_HORIZON}, got {f}"
+        )));
+    }
+    Ok(f as usize)
 }
 
 fn validate_omni_load_ranges(map: &Map<String, Value>) -> Result<(), String> {

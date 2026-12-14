@@ -245,7 +245,17 @@ pub(super) fn download_reward_and_done_scalar(
         helpers::check_wasm_gpu_readback(t.device(), caller)?;
     }
     let (rv, dv) = download_pair_f32(reward_t, done_t)?;
-    let reward = rv.map(|v| symexp_f32(v.first().copied().unwrap_or(0.0)));
+    let reward = match rv {
+        Some(v) => {
+            ensure_omni!(v.len() == 1, "{caller}: reward expected 1 value, got {}", v.len());
+            let raw = v[0];
+            ensure_omni!(raw.is_finite(), "{caller}: non-finite symlog reward ({raw})");
+            let decoded = symexp_f32(raw);
+            ensure_omni!(decoded.is_finite(), "{caller}: symexp({raw}) reward overflowed");
+            Some(decoded)
+        }
+        None => None,
+    };
     let done_prob = match dv {
         Some(v) => {
             ensure_omni!(v.len() == 2, "{caller}: done_logits expected 2 values, got {}", v.len());

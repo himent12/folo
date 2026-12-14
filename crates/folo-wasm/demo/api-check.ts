@@ -10,6 +10,10 @@ import init, {
   type FoloBackend,
   type FoloDetectResult,
   type FoloDetectorInfo,
+  type FoloFrameFitMode,
+  type FoloOmniAnticipateOptions,
+  type FoloOmniAnticipateResult,
+  type FoloOmniAnticipatedStep,
   type FoloOmniDetectResult,
   type FoloOmniInfo,
   type FoloOmniLoadOptions,
@@ -195,14 +199,18 @@ export async function check(bytes: Uint8Array, buffer: ArrayBuffer, img: ImageDa
   const omniBackend: FoloBackend = omni.backend();
   const omniInfo: FoloOmniInfo = omni.info();
   const omniSupportsPlanning: boolean = omniInfo.supportsPlanning;
-  const omniDet: FoloOmniDetectResult = await omni.detect(img, undefined, undefined, { conf: 0.25 });
+  const fitMode: FoloFrameFitMode = "letterbox";
+  const omniDet: FoloOmniDetectResult = await omni.detect(img, undefined, undefined, { conf: 0.25, fitMode });
   const omniInit: FoloOmniResetResult = omni.resetEnv("arena", 42);
   const omniResetImg: FoloOmniResetResult = omni.resetRgba(rgba, 64, 48, 7);
   const omniStepOpts: FoloOmniStepOptions = { solver: "euler", denoiseSteps: 1, conf: 0.25, decodeAnticipated: true };
   const omniSnap: number = omni.fork();
   const omniStep: FoloOmniStepResult = await omni.step(1, omniStepOpts);
-  const omniTempOpts: FoloOmniTemporalOptions = { conf: 0.25, usePredictiveFusion: true };
+  const omniTempOpts: FoloOmniTemporalOptions = { conf: 0.25, usePredictiveFusion: true, fitMode };
   const omniTemp: FoloOmniTemporalResult = await omni.detectNext(rgba, 64, 48, 1, omniTempOpts);
+  const omniPassiveOpts: FoloOmniAnticipateOptions = { conf: 0.25, solver: "euler", denoiseSteps: 1 };
+  const omniPassive: FoloOmniAnticipateResult = await omni.anticipatePassive(3, omniPassiveOpts);
+  const omniPassiveStep: FoloOmniAnticipatedStep | undefined = omniPassive.steps[0];
   const omniObjectives: FoloOmniPlanObjective[] = [
     { kind: "neural_reward", weight: 1.0 },
     { kind: "neuralReward", weight: 0.5 },
@@ -263,7 +271,8 @@ export async function check(bytes: Uint8Array, buffer: ArrayBuffer, img: ImageDa
     + (typeof planAct === "number" ? planAct : planAct.length) + planStep.plan.planningMs
     + planStep.step.rgba.length + omniBackend.length + omniInfo.params + (omniSupportsPlanning ? 1 : 0)
     + omniDet.boxes.length + omniInit.rgba.length + omniResetImg.rgba.length
-    + omniStep.anticipatedDetections.length + omniTemp.detections.length + omniPlanStep.plan.planningMs
+    + omniStep.anticipatedDetections.length + omniTemp.detections.length
+    + (omniPassiveStep?.detections.length ?? 0) + omniPlanStep.plan.planningMs
     + omniPolicyInfo.twohotBins + omniPolicyMode.length + (omniHasPolicy ? 1 : 0) + Number(omniUsesRelations)
     + (typeof omniPolicyAct1 === "number" ? omniPolicyAct1 : omniPolicyAct1.length)
     + (typeof omniPolicyAct2 === "number" ? omniPolicyAct2 : omniPolicyAct2.length)

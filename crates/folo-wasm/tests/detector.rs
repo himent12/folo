@@ -116,7 +116,7 @@ fn rgba(w: u32, h: u32) -> Vec<u8> {
 }
 
 fn default_opts() -> DetectOptions {
-    DetectOptions { conf: 0.3, iou: 0.7, max_det: 40, per_class_conf: None, conf_inclusive: false }
+    DetectOptions { conf: 0.3, iou: 0.7, max_det: 40, ..Default::default() }
 }
 
 fn load_det(
@@ -402,6 +402,7 @@ fn check_folo2_and_thresholds(backend: BackendChoice) {
                 max_det: 40,
                 per_class_conf: Some(pc.clone()),
                 conf_inclusive,
+                ..Default::default()
             };
             let p = make_predictor(bytes.clone(), is_gpu, false, 128, &co);
             pair.push(
@@ -424,15 +425,14 @@ fn check_folo2_and_thresholds(backend: BackendChoice) {
         assert!(!has_box_exact(&pair[0], boundary) && has_box_exact(&pair[1], boundary), "{label}: boundary");
 
         let zero =
-            DetectOptions { conf: 0.0, iou: 0.7, max_det: 15, per_class_conf: None, conf_inclusive: true };
+            DetectOptions { conf: 0.0, iou: 0.7, max_det: 15, conf_inclusive: true, ..Default::default() };
         let pz = make_predictor(bytes, is_gpu, false, 128, &zero);
         assert_eq!(
             pollster::block_on(det.detect(&img, w, h, zero)).unwrap().response.boxes,
             pz.predict(&rgb).unwrap().scored_boxes(pz.classes())
         );
 
-        let base =
-            DetectOptions { conf: 0.55, iou: 0.7, max_det: 40, per_class_conf: None, conf_inclusive: false };
+        let base = DetectOptions { conf: 0.55, iou: 0.7, max_det: 40, ..Default::default() };
         assert_eq!(
             pollster::block_on(det.detect(
                 &img,

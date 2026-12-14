@@ -45,6 +45,42 @@ impl fmt::Display for Precision {
     }
 }
 
+/// How an arbitrary-aspect RGBA input frame is fitted into a fixed-size model's `[width, height]`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum FrameFitMode {
+    /// Stretch width and height independently to `[model_w, model_h]` (default for backward compatibility).
+    #[default]
+    Stretch,
+    /// Preserve aspect ratio via centered grey-padded [`folo_data::Letterbox`] and unmap predicted boxes
+    /// back into original pixel coordinates with [`folo_data::Letterbox::unmap_xyxy`].
+    Letterbox,
+}
+
+impl FrameFitMode {
+    /// `"stretch"` or `"letterbox"`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            FrameFitMode::Stretch => "stretch",
+            FrameFitMode::Letterbox => "letterbox",
+        }
+    }
+}
+
+impl fmt::Display for FrameFitMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Deserialize [`FrameFitMode`], accepting `null` as [`FrameFitMode::Stretch`].
+pub(crate) fn deserialize_fit_mode<'de, D>(deserializer: D) -> Result<FrameFitMode, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Ok(Option::<FrameFitMode>::deserialize(deserializer)?.unwrap_or_default())
+}
+
 /// Parse a canonical base-10 non-negative `u32` class ID string (`"0"` or `[1-9][0-9]*` fitting in `u32`).
 /// Rejects signs (`"+0"`, `"-1"`), leading zeros (`"00"`, `"01"`), whitespace, decimals, and overflows.
 pub(crate) fn parse_class_id_key(key: &str) -> Option<u32> {
@@ -197,11 +233,24 @@ pub struct DetectOptions {
     /// Use inclusive (`score >= conf`) thresholding matching `folo val`'s calibrated F1 operating points
     /// (default `false`: strict `score > conf`).
     pub conf_inclusive: bool,
+    /// How non-matching RGBA frames are fitted to the model's `[width, height]` in
+    /// [`crate::omni::OmniRuntime::detect_rgba`] (`"stretch"` default, or `"letterbox"` for
+    /// aspect-preserving webcam/video inputs). Ignored by [`super::Detector`], which always uses native
+    /// stride-32 letterboxing.
+    #[serde(default, deserialize_with = "deserialize_fit_mode")]
+    pub fit_mode: FrameFitMode,
 }
 
 impl Default for DetectOptions {
     fn default() -> Self {
-        DetectOptions { conf: 0.25, iou: 0.7, max_det: 300, per_class_conf: None, conf_inclusive: false }
+        DetectOptions {
+            conf: 0.25,
+            iou: 0.7,
+            max_det: 300,
+            per_class_conf: None,
+            conf_inclusive: false,
+            fit_mode: FrameFitMode::Stretch,
+        }
     }
 }
 
