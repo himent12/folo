@@ -27,7 +27,7 @@ left out).
 | [folo-client](folo-client/README.md) | A blocking HTTP client of docs/API.md, for `folo mcp --server` and cloud workers | api |
 | [folo-cloud](folo-cloud/README.md) | Cloud compute providers behind one trait: RunPod and remote FOLO servers (docs/CLOUD.md) | client, api |
 | [folo-server](folo-server/README.md) | `folo serve`: the axum HTTP + SSE API behind Studio and Desktop; serves the built Studio | core, nn, gpu, data, vision, world, omni, bench, cloud, client, api |
-| [folo-mcp](folo-mcp/README.md) | `folo mcp`: the MCP server (stdio) over folo-server's Store, in process or proxying `folo serve` | server, data, client, api |
+| [folo-mcp](folo-mcp/README.md) | `folo mcp`: the MCP server (stdio) over folo-server's Store, in process or proxying `folo serve` | server, data, nn, world, omni, client, api |
 | [folo-cli](folo-cli/README.md) | The `folo` binary: every command, `--json` output, exit codes | server, mcp, vision, nn, gpu, data, client, api |
 | [folo-test-support](folo-test-support/README.md) | Test helpers: `TestDir`, `TestFile`, `ChildGuard`, `FOLO_TEST_TMP` | none (a dev-dependency only) |
 

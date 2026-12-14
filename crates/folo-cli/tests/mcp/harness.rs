@@ -21,7 +21,7 @@ pub(super) const NEW: &str = "2026-07-28";
 pub(super) const OLD: &str = "2025-11-25";
 
 const EXIT_DEADLINE: Duration = Duration::from_secs(300);
-const TOTAL_BYTES: usize = 132 * 1024;
+const TOTAL_BYTES: usize = 136 * 1024;
 const BENCH_BYTES: usize = 13 * 1024;
 const WORLD_BYTES: usize = 19 * 1024;
 
@@ -365,7 +365,7 @@ pub(super) fn tmp_dir(name: &str) -> TestDir {
 }
 
 #[rustfmt::skip]
-pub(super) const ALL_TOOLS: [&str; 54] = [
+pub(super) const ALL_TOOLS: [&str; 56] = [
     "folo_info", "list_datasets", "get_dataset", "list_dataset_issues", "list_dataset_images",
     "register_dataset", "create_synthetic_dataset", "audit_dataset", "merge_datasets", "filter_dataset",
     "dataset_export", "list_models", "train", "run_status", "list_runs", "stop_run", "reorder_run", "val",
@@ -376,6 +376,7 @@ pub(super) const ALL_TOOLS: [&str; 54] = [
     "create_benchmark", "delete_benchmark", "start_bench_entry", "bench_entry", "stop_bench_entry",
     "compare_bench_entries", "world_synth", "world_datasets", "world_train", "world_runs", "world_eval",
     "world_models", "world_session_open", "world_step", "world_rollout",
+    "inspect_omni_model", "check_omni_dataset_compat",
 ];
 
 pub(super) fn yolo_files(dir: &Path) {

@@ -866,6 +866,8 @@ dependencies = [
  "folo-client",
  "folo-core",
  "folo-data",
+ "folo-nn",
+ "folo-omni",
  "folo-server",
  "folo-test-support",
  "folo-world",

@@ -64,7 +64,7 @@ Common `args` recipes:
 | Mock dry-run | `["mcp", "--mock"]` | deterministic demo datasets and simulated runs, no GPU or disk writes needed |
 
 ## Status
-Implemented: both protocol revisions, all 54 tools with generated input and output schemas, every resource and
+Implemented: both protocol revisions, all 56 tools with generated input and output schemas, every resource and
 both subscription flows, the three prompts, paging and size limits, `--read-only`, `--confine`, and proxy mode. Every
 tool goes through the [`Store`](../crates/folo-server/src/store.rs) behind the server, so what works depends on
 it:
@@ -86,6 +86,7 @@ it:
 | labeling (`*_label_*`, `start_labeling`, `stop_labeling`, `label_status`) | the data dir's labeling jobs; runs call the `claude` / `codex` / `agy` CLI of this machine (docs/LABELING.md) | `not_implemented` (the mock has no labeler) | `/api/label/...` |
 | benchmarks (`bench_*`, `*_benchmark*`, `*_bench_entry`, `compare_bench_entries`) | the data dir's benchmarks; a model entry runs in this process on `--device` and stops with the session | `not_implemented` (the mock has no benchmarks) | `/api/bench/...` (a server that lists `vision_bench`, else `not_implemented`); entries run in the server and outlive the session |
 | world models (`world_*`, `folo://world/*`) | `<data_dir>/world/` datasets, FIFO training runs (stopped on exit), trained models, eval, interactive sessions (closed on exit) and non-mutating MPC lookahead | 3 seeded datasets (`arena`, `breakout`, `drive`), completed runs, models, and live env-backed sessions + MPC rollouts | `/api/world/...` (a server that lists `world_models`, else `not_implemented`); sessions opened by this MCP connection are closed on exit |
+| FOLO-Omni inspection (`inspect_omni_model`, `check_omni_dataset_compat`) | local `.folo` header-only inspection (no GPU init) and local world-dataset pre-flight compatibility check, subject to `--confine` | same local file/dataset inspection on this MCP process | same local file/dataset inspection on this MCP process |
 
 `get_dataset`'s `issues` and `list_dataset_issues` come from `Store::list_issues` (`/api/datasets/{id}/issues`
 in proxy mode). Real mode has no `not_implemented` tool left. `export` takes the ONNX switches `half`, `dynamic` and
@@ -128,7 +129,7 @@ in proxy mode). Real mode has no `not_implemented` tool left. `export` takes the
 Every tool declares an `inputSchema` and an `outputSchema`. The schemas are generated from the same Rust types as the
 HTTP API (`schemars`), so `folo describe --json` prints identical schemas, and docs/API.md is the source of field
 meanings. Each tool's compacted input and output schemas are generated once and memoized in `OnceLock` (`Arc<JsonObject>`),
-so `tools/list` and validation reuse them without rebuilding. They are compacted for `tools/list` (under 132 KiB for all 54 tools: under 14 KiB for the ten labeling
+so `tools/list` and validation reuse them without rebuilding. They are compacted for `tools/list` (under 136 KiB for all 56 tools: under 14 KiB for the ten labeling
 tools, under 13 KiB for the nine benchmark tools, and under 19 KiB for the nine world-model tools): no `$schema`,
 no numeric `format` annotations, no `minimum: 0` of unsigned types (also optional ones), defaults without f32 noise
 (`0.01`, not `0.009999999776482582`); output schemas also leave out defaults and the field descriptions of the shared
@@ -326,10 +327,19 @@ tool call. Their schemas use `terse_input` / `terse_output` so all nine stay com
 | `world_step` | `{ session_id, action (discrete u32 or continuous f32[]), steps?: 1 (1–64), denoise_steps?, solver?, include_image?: false }` | `{ session_id, step, frame, frame_uri?, reward, done, latency_ms }`, plus an inline `image/png` content block when `include_image: true` (up to 512 KiB raw PNG; larger or unavailable frames are omitted with a summary note without failing the committed step) |
 | `world_rollout` | `{ session_id, branches: WorldAction[][] (1–16 branches, <=64 steps each, <=256 total), denoise_steps?, solver?, seed?, include_images?: false }` | `{ session_id, start_step, best_branch, branches: [{ index, steps, total_reward, terminal_step, rewards?, dones?, frame_uris, final_frame_uri? }], latency_ms }`, plus inline `image/png` blocks for each branch's final frame when `include_images: true` (512 KiB per frame / 1 MiB aggregate raw PNG budget). **Non-mutating** (read-only): branches counterfactual trajectories from the session's current state without advancing it, returning `best_branch` by cumulative finite predicted reward for single-call MPC planning (in `--read-only` mode, uses non-cached frame output so the session's shared frame cache and `frame_seq` stay completely untouched) |
 
+### FOLO-Omni inspection
+Two read-only, zero-GPU-init tools let agents inspect a local FOLO-Omni (`.folo`, `folo.task = "omni"`) checkpoint and verify world-dataset compatibility before launching a training or evaluation run. Both resolve local paths relative to `--data-dir` and enforce `--confine`.
+
+| tool | input | output (`structuredContent`) |
+|---|---|---|
+| `inspect_omni_model` | `{ path }` (local `.folo` FOLO-Omni weights or checkpoint path) | `{ path, file_kind, dtype, scale, image_size, operating_size, num_classes, class_names, context_len, latent_space, latent_channels, effective_downsample, memory_channels, has_object_prior, has_predictive_fusion, has_reward_done, has_iou_head, has_o2o, action_space, default_solver, default_denoise_steps, format_spec, tensor_count, model_tensor_count, approx_weight_bytes, estimated_weights_bytes, estimated_context_bytes, file_bytes, vae_fingerprint?, capabilities: { temporal_memory, occlusion_recovery, object_conditioned_dynamics, latent_space, reward_done_prediction, iou_quality_head, nms_free_o2o, action_conditioned, action_kind, has_named_classes, has_named_actions, has_ema_weights }, readiness_warnings }` — reads only the `.folo` header (no tensor decode or GPU init) and surfaces real-world limits (`memory_channels == 0` 5–30s occlusion limit, pixel-space high-res `>= 256×256` attention/VRAM scaling vs VAE latent mode, disabled `predictive_fusion`/`object_prior`, passive single-action space, omitted `class_names` or `vae_fingerprint`) |
+| `check_omni_dataset_compat` | `{ model_path, dataset_path }` (local Omni `.folo` weights/checkpoint and local world dataset directory or `world.yaml`) | `{ compatible, model_path, dataset_path, model, dataset: { environment?, storage, resolution, fps, action_space, has_rewards, has_dones, episodes: { train, val, test, total }, box_sidecars: { train, val, test }, box_classes }, checks: { action_space_ok, class_names_ok, rewards_dones_ok, episodes_ok, resolution_ok }, error_count, warning_count, issues: [{ severity: "error"\|"warning"\|"info", category, message, fix_hint }] }` — validates action space kind/cardinality/names, `<split>_boxes.json` class alignment and ordering, `has_rewards`/`has_dones`, train/val episode counts and `context_len + 1` length bounds, and resolution with actionable fix hints |
+
 Read-only mode (`--read-only`) exposes only `folo_info`, `list_*`,
 `get_dataset`, `run_status`, `val`, `predict`, `predict_batch`, `compare_runs`, `cloud_connections`, `cloud_offers`,
 `cloud_instances`, `label_status`, `view_label_image`, `bench_catalog`, `get_benchmark`, `bench_entry`,
-`compare_bench_entries`, `world_datasets`, `world_runs`, `world_models` and `world_rollout` (`list_*`
+`compare_bench_entries`, `world_datasets`, `world_runs`, `world_models`, `world_rollout`,
+`inspect_omni_model` and `check_omni_dataset_compat` (`list_*`
 includes `list_label_jobs`, `list_label_images` and `list_benchmarks`). Mutating tools (including `world_synth`,
 `world_train`, `world_eval`, `world_session_open` and `world_step`) are not listed, and they are **also rejected at dispatch** (`read_only` tool
 error) if called anyway.
@@ -421,7 +431,7 @@ In read-only mode, `train_on_folder` and `label_folder` are not listed.
   prediction dumps) go to new, collision-free paths under `--data-dir` (`<name>`, then `<name>-2`, ... if taken).
   Writes go to a temp file first and are then renamed into place.
 - Input paths (`register_dataset.path`, `predict.image_path`, `predict.thresholds_path`, `predict_batch.paths/glob/thresholds_path`, the `paths` of
-  `create_label_job`, `start_bench_entry.predictions_file`) may be absolute or relative
+  `create_label_job`, `start_bench_entry.predictions_file`, `inspect_omni_model.path`, `check_omni_dataset_compat.model_path/dataset_path`) may be absolute or relative
   to `--data-dir`, and are resolved on the machine running `folo mcp` (in proxy mode the label paths are the
   server's: an absolute path, of the server's OS, is passed on as given, and a relative one is
   `invalid_arguments`). `--data-dir` is where FOLO **writes**; it is not

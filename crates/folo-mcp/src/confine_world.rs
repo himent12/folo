@@ -60,6 +60,15 @@ impl Confinement {
         check_world_dir_confined(&self.policy, path, true)
     }
 
+    /// Validates a local world dataset directory/manifest and any optional `<split>_boxes.json` sidecars
+    /// under `--confine` when inspecting a dataset directly from this MCP process. Blocking.
+    pub fn check_world_path_local(&self, path: &Path) -> Result<(), Error> {
+        if !self.policy.confine {
+            return Ok(());
+        }
+        check_world_dir_confined(&self.policy, path, true)
+    }
+
     /// Verifies that `world_eval` will not read any world dataset outside `--data-dir` — whether
     /// `dataset_id` is explicit, inherited from `model.dataset_id`, or resolved by action-space fallback. Blocking.
     pub fn check_world_eval_target(
@@ -130,6 +139,9 @@ fn check_world_dir_confined(
         {
             check_world_tree_inside(policy, &candidate, 0, &mut visited)?;
         }
+    }
+    for split_name in ["train", "val", "test"] {
+        policy.check_path_if_present(&loc.root.join(format!("{split_name}_boxes.json")))?;
     }
     Ok(())
 }

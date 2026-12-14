@@ -11,6 +11,7 @@ mod dispatch;
 mod info;
 mod label;
 mod models;
+mod omni;
 mod results;
 mod runs;
 mod schemas;
@@ -85,7 +86,7 @@ macro_rules! tool_table {
 /// Every tool, in the order of docs/MCP.md.
 pub static TOOLS: &[ToolDef] = &TOOL_TABLE;
 
-static TOOL_TABLE: [ToolDef; 54] = tool_table! {
+static TOOL_TABLE: [ToolDef; 56] = tool_table! {
     "folo_info" [ro] input::<NoArgs> => output::<FoloInfo> =>
         "FOLO version, compute devices (CPU, GPUs), data dir, read-only flag and the model scales \
          (params / GFLOPs). Call this first to pick a device, scale and image size.";
@@ -231,6 +232,13 @@ static TOOL_TABLE: [ToolDef; 54] = tool_table! {
     "world_rollout" [ro] terse_input::<WorldRolloutArgs> => terse_output::<WorldRolloutToolResult> =>
         "Non-mutating counterfactual MPC lookahead: branches candidate action sequences from a \
          session's current state and returns per-branch cumulative reward, terminal step, and `best_branch`.";
+    "inspect_omni_model" [ro] terse_input::<InspectOmniModelArgs> => terse_output::<InspectOmniModelResult> =>
+        "Inspects a local FOLO-Omni `.folo` weights or checkpoint file without GPU init: returns \
+         architecture summary, memory footprint estimates, capability flags, and real-world readiness warnings.";
+    "check_omni_dataset_compat" [ro] terse_input::<CheckOmniDatasetCompatArgs> => terse_output::<CheckOmniDatasetCompatResult> =>
+        "Validates compatibility between a local FOLO-Omni `.folo` checkpoint and a world dataset \
+         before training or evaluation: checks action space, box sidecar class order, rewards/dones, \
+         episode counts, context length, and resolution with actionable fix hints.";
 };
 
 impl ToolDef {
@@ -299,6 +307,8 @@ pub fn describe() -> Value {
 mod bench_tests;
 #[cfg(test)]
 mod label_tests;
+#[cfg(test)]
+mod omni_tests;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
