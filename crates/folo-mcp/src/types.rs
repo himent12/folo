@@ -126,10 +126,12 @@ macro_rules! predict_args_struct {
 pub mod bench;
 pub mod curate;
 pub mod label;
+pub mod omni;
 pub mod world;
 pub use bench::*;
 pub use curate::*;
 pub use label::*;
+pub use omni::*;
 pub use world::*;
 
 /// Default page size of list tools.

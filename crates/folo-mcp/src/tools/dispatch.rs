@@ -157,6 +157,7 @@ impl Inner {
                 create_benchmark, delete_benchmark, start_bench_entry, bench_entry,
                 stop_bench_entry, compare_bench_entries, world_synth, world_datasets, world_train,
                 world_runs, world_eval, world_models, world_session_open, world_step, world_rollout,
+                inspect_omni_model, check_omni_dataset_compat,
             }
             progress { "create_synthetic_dataset" => create_synthetic, "val" => val, "predict_batch" => predict_batch }
             raw { "train" => train }

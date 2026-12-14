@@ -15,6 +15,9 @@ workspace = true
 folo-api = { workspace = true, features = ["schema"] }
 folo-server.workspace = true
 folo-data.workspace = true
+folo-nn.workspace = true
+folo-world.workspace = true
+folo-omni.workspace = true
 rmcp.workspace = true
 schemars.workspace = true
 serde.workspace = true
@@ -30,5 +33,4 @@ folo-client.workspace = true
 [dev-dependencies]
 folo-core.workspace = true
 folo-test-support.workspace = true
-folo-world.workspace = true
 jsonschema.workspace = true

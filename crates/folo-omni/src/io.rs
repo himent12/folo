@@ -7,6 +7,7 @@
 use folo_core::rng::Rng;
 use folo_data::world::ActionSpace;
 use folo_nn::Module;
+use folo_nn::io::safetensors::{Container, TensorInfo};
 use folo_nn::io::{CustomMetadata, FileKind, FileMetadata, FoloFile, TaskKind, write_weights_any};
 use folo_world::{OdeSolver, WorldActionConfig};
 use serde::{Deserialize, Serialize};
@@ -158,8 +159,10 @@ fn parse_meta_from_file(file: &FoloFile) -> Result<OmniWeightsMeta> {
     Ok(meta)
 }
 
-fn load_from_opened_file(file: &FoloFile) -> Result<(FoloOmniModel, OmniWeightsMeta)> {
-    let meta = parse_meta_from_file(file)?;
+fn validate_omni_sentinels<'a>(
+    meta: &OmniWeightsMeta,
+    mut lookup: impl FnMut(&str) -> Option<&'a TensorInfo>,
+) -> Result<()> {
     let spec = meta.model.scale.spec();
     let p5_rope_cols = (spec.encoder[5] / spec.attn_heads) / 4;
     let enc_in_ch = meta.model.perception_in_channels();
@@ -176,9 +179,9 @@ fn load_from_opened_file(file: &FoloFile) -> Result<(FoloOmniModel, OmniWeightsM
         ("dynamics.in_conv.weight", &[spec.dynamics[0], meta.model.dynamics_in_channels(), 3, 3]),
         ("dynamics.out_conv.weight", &[meta.model.latent_channels, spec.dynamics[0], 3, 3]),
     ];
-    let check_sentinel = |name: &str, want_shape: &[usize]| -> Result<()> {
+    let mut check_sentinel = |name: &str, want_shape: &[usize]| -> Result<()> {
         let ema_name = format!("ema.{name}");
-        let info = file.info(&ema_name).or_else(|| file.info(name)).ok_or_else(|| {
+        let info = lookup(&ema_name).or_else(|| lookup(name)).ok_or_else(|| {
             OmniError::Invalid(format!(
                 "omni .folo file is missing required sentinel tensor `{name}` (expected shape {want_shape:?})"
             ))
@@ -205,6 +208,19 @@ fn load_from_opened_file(file: &FoloFile) -> Result<(FoloOmniModel, OmniWeightsM
             }
         }
     }
+    Ok(())
+}
+
+/// Validate that a parsed safetensors header contains the required FOLO-Omni sentinel tensors with
+/// shapes matching `meta.model` (header-only, zero tensor allocation).
+pub fn validate_omni_header_tensors(container: &Container, meta: &OmniWeightsMeta) -> Result<()> {
+    meta.validate()?;
+    validate_omni_sentinels(meta, |name| container.tensors.iter().find(|t| t.name == name))
+}
+
+fn load_from_opened_file(file: &FoloFile) -> Result<(FoloOmniModel, OmniWeightsMeta)> {
+    let meta = parse_meta_from_file(file)?;
+    validate_omni_sentinels(&meta, |name| file.info(name))?;
 
     let model = FoloOmniModel::new(meta.model.clone(), &mut Rng::seed(0))?;
     file.load_for_inference(&model)?;

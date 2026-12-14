@@ -10,7 +10,7 @@
 > (README, Install); prebuilt Windows and Linux installers apply once a tagged binary release is published.
 
 Fastest path for an agent:
-- **MCP:** `folo mcp` (stdio; `--data-dir DIR`, default `~/.folo`). It has 54 tools: folo_info, list_datasets, get_dataset,
+- **MCP:** `folo mcp` (stdio; `--data-dir DIR`, default `~/.folo`). It has 56 tools: folo_info, list_datasets, get_dataset,
   list_dataset_issues, list_dataset_images, register_dataset, create_synthetic_dataset, audit_dataset,
   merge_datasets, filter_dataset, dataset_export, list_models, train,
   run_status, list_runs, stop_run, reorder_run, val, predict, predict_batch, export, compare_runs,
@@ -22,7 +22,8 @@ Fastest path for an agent:
   model, or a file of predictions made elsewhere), bench_entry (progress, or the five-axis score; wait follows it),
   stop_bench_entry and compare_bench_entries (head-to-head score, axis, accuracy, speed, and condition deltas), and
   for world models world_synth, world_datasets, world_train, world_runs, world_eval, world_models,
-  world_session_open, world_step and world_rollout (non-mutating counterfactual MPC lookahead).
+  world_session_open, world_step and world_rollout (non-mutating counterfactual MPC lookahead), and for FOLO-Omni
+  real-world inspection inspect_omni_model and check_omni_dataset_compat.
 - **CLI:** `folo <command> --json`. stdout is then JSON Lines only (except `folo mcp`, which reserves stdout for MCP,
   and `--help` / `--version`, which stay plain text). Errors end with
   `{"error":{"code","message","hint"}}`. Exit codes: 0 ok, 1 runtime, 2 usage, 3 not found, 4 not implemented or
