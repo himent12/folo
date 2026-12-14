@@ -9,7 +9,7 @@ use crate::error::{OmniError, Result, ensure_omni};
 use crate::model::dynamics::PreparedOdeCond;
 use crate::model::{FuturePyramid, OmniPerceptionContext, OmniVelocityOutput, PreparedObjectPrior};
 
-use super::helpers::tile_batch;
+use super::helpers::{extract_perception_context_for_model, tile_batch};
 use super::{OmniModel, cast_dtype};
 
 const FUTURE_PYRAMID_MAX_T: f32 = 0.5;
@@ -213,7 +213,7 @@ fn sample_next_frame_omni_cached_opts<M: OmniModel + ?Sized>(
             None if broadcast_root && b > 1 => {
                 let ctx_1 = context.narrow(0, 0, 1)?;
                 let pn3_1 = prev_n3.map(|p| p.narrow(0, 0, 1)).transpose()?;
-                let pctx_1 = omni.extract_perception_context_with_prev_n3(&ctx_1, pn3_1.as_ref())?;
+                let pctx_1 = extract_perception_context_for_model(model, &ctx_1, pn3_1.as_ref())?;
                 let prior_1 = omni.prepare_object_prior(&pctx_1, want_grounding)?;
                 let np3 = (world_cfg.context_len >= 2).then(|| tile_batch(&pctx_1.n3, b)).transpose()?;
                 drop(pctx_1);
@@ -229,7 +229,7 @@ fn sample_next_frame_omni_cached_opts<M: OmniModel + ?Sized>(
                 (tiled_prior, np3)
             }
             None => {
-                let pctx = omni.extract_perception_context_with_prev_n3(context, prev_n3)?;
+                let pctx = extract_perception_context_for_model(model, context, prev_n3)?;
                 let prior = omni.prepare_object_prior(&pctx, want_grounding)?;
                 (prior, (world_cfg.context_len >= 2).then_some(pctx.n3))
             }

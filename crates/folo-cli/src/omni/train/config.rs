@@ -27,6 +27,7 @@ use super::super::omni_weights_error;
 
 pub(super) const DEFAULT_EPOCHS: u32 = 50;
 pub(super) const DEFAULT_AUX_VISION_EVERY: usize = 4;
+pub(super) const MAX_OMNI_TRAIN_SIZE: u32 = 2048;
 
 pub(super) fn validate_train_args(args: &OmniTrainArgs) -> Result<(), CliError> {
     check_non_empty_path("--dataset", &args.dataset)?;
@@ -86,7 +87,7 @@ pub(super) fn validate_train_args(args: &OmniTrainArgs) -> Result<(), CliError> 
         check_bound_f64("--aux-vision-weight", f64::from(w), bounds::POSITIVE_FLOAT, "and > 0")?;
     }
     if let Some(ref sz) = args.size {
-        let _ = parse_size(sz, 32, 1024, 32)?;
+        let _ = parse_size(sz, 32, MAX_OMNI_TRAIN_SIZE, 32)?;
     }
     Ok(())
 }
@@ -237,7 +238,7 @@ pub(super) fn apply_resume_overrides(
     if is_explicit("size")
         && let Some(ref sz) = args.size
     {
-        let p = parse_size(sz, 32, 1024, 32)?;
+        let p = parse_size(sz, 32, MAX_OMNI_TRAIN_SIZE, 32)?;
         if [p[0] as usize, p[1] as usize] != saved_model.image_size {
             return reject(
                 "--size",

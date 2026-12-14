@@ -487,7 +487,12 @@ fn reusable_prev_n3<'a>(
     {
         return None;
     }
-    let exp_dims = [b, omni.config().scale.spec().neck[0], h / 8, w / 8];
+    let ds = omni.config().effective_downsample();
+    let exp_dims = if omni.config().pixel_perception {
+        [b, omni.config().scale.spec().neck[0], (h * ds) / 8, (w * ds) / 8]
+    } else {
+        [b, omni.config().scale.spec().neck[0], h / 8, w / 8]
+    };
     (p.device() == context.device() && p.dims() == exp_dims).then_some(p)
 }
 
@@ -498,6 +503,10 @@ fn extract_from_context_and_mem(
     memory: Option<&Tensor>,
     mode: OmniRlFeatureMode,
 ) -> Result<OmniRlFeatures> {
+    ensure_omni!(
+        !omni.config().pixel_perception,
+        "folo_omni::rl: extracting RL features directly from latent rollout context is unsupported when pixel_perception=true; pass a precomputed OmniPerceptionContext via extract_rl_features_from_ctx_mode"
+    );
     let ctx = omni.extract_perception_context_with_prev_n3(context, prev_n3)?;
     extract_rl_features_from_ctx_mode(&ctx, memory, mode)
 }

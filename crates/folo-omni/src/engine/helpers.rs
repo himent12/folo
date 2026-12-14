@@ -10,7 +10,7 @@ use folo_nn::Module;
 use folo_world::{WorldActionConfig, image_to_neg_one_tensor, images_to_context_tensor};
 
 use crate::error::{OmniError, Result, bail_omni, ensure_omni};
-use crate::model::{FoloOmniModel, FuturePyramid};
+use crate::model::{FoloOmniModel, FuturePyramid, OmniPerceptionContext};
 
 use super::{OmniModel, cast_dtype_device, check_tensor_spec};
 
@@ -213,10 +213,53 @@ pub(crate) fn validate_prev_n3(
         ),
         (true, Some(p)) => {
             let [h, w] = latent_hw;
-            let exp_dims = [expected_b, omni.config().scale.spec().neck[0], h / 8, w / 8];
+            let (ph, pw) = if omni.config().pixel_perception {
+                let ds = omni.config().latent_downsample;
+                (h * ds, w * ds)
+            } else {
+                (h, w)
+            };
+            let exp_dims = [expected_b, omni.config().scale.spec().neck[0], ph / 8, pw / 8];
             check_tensor_spec(p, &exp_dims, device, dtype, format_args!("{caller}: invalid prev_n3"))
         }
     }
+}
+
+/// Convert a dynamics-space frame `[B, C_z, H_op, W_op]` into perception-space input (`[-1, 1]`
+/// RGB via `model.codec().decode` when `pixel_perception == true`, else identity).
+pub(crate) fn frame_for_perception<M: OmniModel + ?Sized>(
+    model: &M,
+    frame_latent: &Tensor,
+) -> Result<Tensor> {
+    if !model.omni_model().config().pixel_perception {
+        return Ok(frame_latent.clone());
+    }
+    let decoded_01 = model.codec().decode(frame_latent)?;
+    Ok(decoded_01.mul_scalar(2.0)?.sub_scalar(1.0)?)
+}
+
+/// Extract [`OmniPerceptionContext`] from a dynamics-space `context` tensor (`[B, C_z * L, H_op, W_op]`),
+/// decoding tail latent frame(s) through `model.codec()` when `pixel_perception == true`.
+pub(crate) fn extract_perception_context_for_model<M: OmniModel + ?Sized>(
+    model: &M,
+    context: &Tensor,
+    prev_n3: Option<&Tensor>,
+) -> Result<OmniPerceptionContext> {
+    let omni = model.omni_model();
+    if !omni.config().pixel_perception {
+        return omni.extract_perception_context_with_prev_n3(context, prev_n3);
+    }
+    let c_z = model.codec().latent_channels();
+    let l = omni.config().context_len;
+    let last_lat = if l >= 2 { context.narrow(1, c_z * (l - 1), c_z)? } else { context.clone() };
+    let last_rgb = frame_for_perception(model, &last_lat)?;
+    let prev_rgb = if l >= 2 && prev_n3.is_none() {
+        let prev_lat = context.narrow(1, c_z * (l - 2), c_z)?;
+        Some(frame_for_perception(model, &prev_lat)?)
+    } else {
+        None
+    };
+    omni.extract_perception_context_from_frames(&last_rgb, prev_rgb.as_ref(), prev_n3)
 }
 
 /// Compute tight, dense `prev_n3 = n3(c_prev)` from `context` (`[B, C_z * L, H_op, W_op]`) inside
@@ -235,7 +278,8 @@ pub(crate) fn encode_prev_n3_from_context<M: OmniModel + ?Sized>(
     let _ng = no_grad();
     with_autocast(false, || -> Result<Option<Tensor>> {
         let c_prev = context.narrow(1, c_z * (l - 2), c_z)?;
-        let mut n3 = omni.encode_frame_n3(&c_prev)?;
+        let frame_in = frame_for_perception(model, &c_prev)?;
+        let mut n3 = omni.encode_frame_n3(&frame_in)?;
         if n3.dtype() != dtype {
             n3 = n3.to_dtype(dtype)?;
         }
@@ -375,9 +419,13 @@ pub(crate) fn validate_omni_model_codec<M: OmniModel + ?Sized>(
         "{caller}: image_size [{w}, {h}] must be divisible by codec spatial_downsample {ds}"
     );
     let (latent_h, latent_w) = ((h as usize) / ds, (w as usize) / ds);
+    let min_div = if model.omni_model().config().pixel_perception { 8 } else { 32 };
     ensure_omni!(
-        latent_h >= 32 && latent_w >= 32 && latent_h.is_multiple_of(32) && latent_w.is_multiple_of(32),
-        "{caller}: operating latent size {latent_h}x{latent_w} must be >= 32 and divisible by 32"
+        latent_h >= min_div
+            && latent_w >= min_div
+            && latent_h.is_multiple_of(min_div)
+            && latent_w.is_multiple_of(min_div),
+        "{caller}: operating latent size {latent_h}x{latent_w} must be >= {min_div} and divisible by {min_div}"
     );
     Ok((c_z, ds, latent_h, latent_w))
 }
@@ -662,10 +710,16 @@ pub(crate) fn validate_future_pyramid(
     };
     let [nc3, nc4, nc5] = omni.config().scale.spec().neck;
     let [h, w] = latent_hw;
+    let (ph, pw) = if omni.config().pixel_perception {
+        let ds = omni.config().latent_downsample;
+        (h * ds, w * ds)
+    } else {
+        (h, w)
+    };
     for (name, t, exp) in [
-        ("f3", &fp.f3, [batch_size, nc3, h / 8, w / 8]),
-        ("f4", &fp.f4, [batch_size, nc4, h / 16, w / 16]),
-        ("f5", &fp.f5, [batch_size, nc5, h / 32, w / 32]),
+        ("f3", &fp.f3, [batch_size, nc3, ph / 8, pw / 8]),
+        ("f4", &fp.f4, [batch_size, nc4, ph / 16, pw / 16]),
+        ("f5", &fp.f5, [batch_size, nc5, ph / 32, pw / 32]),
     ] {
         check_tensor_spec(t, &exp, device, dtype, format_args!("{caller}: invalid last_future.{name}"))?;
     }

@@ -196,25 +196,22 @@ impl FoloOmniModel {
     }
 
     fn check_vision_input(&self, x: &Tensor) -> Result<[usize; 2]> {
+        let in_ch = self.config.perception_in_channels();
         let (_, c, h, w) = x.dims4().map_err(|_| {
             OmniError::Invalid(format!(
-                "FoloOmniModel::forward_vision: expected [B, {}, H, W], got {:?}",
-                self.config.latent_channels,
+                "FoloOmniModel::forward_vision: expected [B, {in_ch}, H, W], got {:?}",
                 x.dims()
             ))
         })?;
-        ensure_omni!(
-            c == self.config.latent_channels,
-            "FoloOmniModel::forward_vision: expected {} channels, got {c}",
-            self.config.latent_channels
-        );
+        ensure_omni!(c == in_ch, "FoloOmniModel::forward_vision: expected {in_ch} channels, got {c}");
         if h < 32 || w < 32 || !h.is_multiple_of(32) || !w.is_multiple_of(32) {
-            let space = if self.config.latent_space { " (latent)" } else { "" };
+            let space =
+                if self.config.latent_space && !self.config.pixel_perception { " (latent)" } else { "" };
             return Err(OmniError::Invalid(format!(
                 "FoloOmniModel::forward_vision{space}: spatial size {h}x{w} must be >= 32 and divisible by 32"
             )));
         }
-        let ds = self.config.effective_downsample();
+        let ds = self.config.perception_downsample();
         let px_h = h.checked_mul(ds).ok_or_else(|| {
             OmniError::Invalid(format!(
                 "FoloOmniModel::forward_vision: pixel height {h} * {ds} overflows usize"
@@ -299,7 +296,7 @@ impl FoloOmniModel {
         Ok([h, w])
     }
 
-    fn detect_image_inner(
+    pub(super) fn detect_image_inner(
         &self,
         image: &Image,
         prior: Option<&FuturePyramid>,
@@ -307,7 +304,7 @@ impl FoloOmniModel {
         iou_alpha: f32,
     ) -> Result<Vec<Detection>> {
         ensure_omni!(
-            !self.config.latent_space,
+            !self.config.latent_space || self.config.pixel_perception,
             "FoloOmniModel::detect_image: latent-space models must run via LatentOmniModel::detect_image"
         );
         #[cfg(target_arch = "wasm32")]
@@ -345,6 +342,26 @@ impl FoloOmniModel {
     /// async readback instead.
     pub fn detect_image(&self, image: &Image, nms: &NmsConfig, iou_alpha: f32) -> Result<Vec<Detection>> {
         self.detect_image_inner(image, None, nms, iou_alpha)
+    }
+
+    /// Detect objects on an arbitrarily sized RGB [`Image`] by aspect-ratio-preserving letterboxing
+    /// to `self.config().image_size`, running [`Self::detect_image`], and unmapping boxes back to
+    /// original source pixel coordinates via [`folo_data::Letterbox::unmap_xyxy`].
+    pub fn detect_image_letterboxed(
+        &self,
+        image: &Image,
+        nms: &NmsConfig,
+        iou_alpha: f32,
+    ) -> Result<Vec<Detection>> {
+        let (prepared, lb) = crate::engine::preprocess::prepare_frame_for_policy(
+            image,
+            self.config.image_size,
+            crate::engine::OmniResizePolicy::Letterbox,
+            "FoloOmniModel::detect_image_letterboxed",
+        )?;
+        let mut dets = self.detect_image(&prepared, nms, iou_alpha)?;
+        crate::engine::preprocess::unmap_detections(&mut dets, lb.as_ref());
+        Ok(dets)
     }
 
     /// Detect objects on an RGB [`Image`] while fusing a world-predicted [`FuturePyramid`] via
@@ -385,9 +402,9 @@ impl FoloOmniModel {
         context: &Tensor,
         prev_n3: Option<&Tensor>,
     ) -> Result<OmniPerceptionContext> {
-        let c_z = self.config.latent_channels;
+        let c_in = self.config.perception_in_channels();
         let l = self.config.context_len;
-        let expected_cc = c_z * l;
+        let expected_cc = c_in * l;
         let (b, cc, h, w) = context.dims4().map_err(|_| {
             OmniError::Invalid(format!(
                 "FoloOmniModel::extract_perception_context: expected [B, {expected_cc}, H, W], got {:?}",
@@ -404,34 +421,52 @@ impl FoloOmniModel {
         );
 
         let ctx_cast = ops::match_dtype(context, self.weight_dtype())?;
-        let (neck_last, delta_n3, scene_vec) = if l >= 2 {
-            let c_last = ctx_cast.narrow(1, c_z * (l - 1), c_z)?;
-            if let Some(n3_prev) = prev_n3 {
-                let pyr_last = self.encoder.forward_neck_inputs(&c_last)?;
-                let neck_last = self.neck.forward_from_inputs(&pyr_last)?;
-                let scene_vec = pyr_last.scene_vec;
-                drop((pyr_last.s2, pyr_last.p3, pyr_last.p4, pyr_last.p5));
-                let n3_prev_c = ops::match_dtype(n3_prev, neck_last.n3.dtype())?;
-                ensure_omni!(
-                    n3_prev_c.dims() == neck_last.n3.dims(),
-                    "FoloOmniModel::extract_perception_context_with_prev_n3: prev_n3 shape {:?} != n3 shape {:?}",
-                    n3_prev_c.dims(),
-                    neck_last.n3.dims()
-                );
-                let delta_n3 = neck_last.n3.sub(&n3_prev_c)?;
-                (neck_last, delta_n3, scene_vec)
-            } else {
-                let c_prev = ctx_cast.narrow(1, c_z * (l - 2), c_z)?;
-                let pair = Tensor::cat(&[c_prev, c_last], 0)?;
-                let pyr_pair = self.encoder.forward_neck_inputs(&pair)?;
-                let (neck_last, n3_prev) = self.neck.forward_pair_inputs_last_with_prev_n3(&pyr_pair, b)?;
-                let scene_vec = pyr_pair.scene_vec.narrow(0, b, b)?;
-                drop(pyr_pair);
-                let delta_n3 = neck_last.n3.sub(&n3_prev)?;
-                (neck_last, delta_n3, scene_vec)
-            }
+        let c_last = if l >= 2 { ctx_cast.narrow(1, c_in * (l - 1), c_in)? } else { ctx_cast.clone() };
+        let eff_prev_n3 = if l >= 2 { prev_n3 } else { None };
+        let c_prev = if l >= 2 && eff_prev_n3.is_none() {
+            Some(ctx_cast.narrow(1, c_in * (l - 2), c_in)?)
         } else {
-            let pyr = self.encoder.forward_neck_inputs(&ctx_cast)?;
+            None
+        };
+        let _ = b;
+        self.extract_perception_context_from_frames(&c_last, c_prev.as_ref(), eff_prev_n3)
+    }
+
+    /// Extract [`OmniPerceptionContext`] directly from perception-space `c_last` (`[B, C_in, H, W]`)
+    /// and optional `c_prev` or cached `prev_n3`.
+    pub(crate) fn extract_perception_context_from_frames(
+        &self,
+        c_last: &Tensor,
+        c_prev: Option<&Tensor>,
+        prev_n3: Option<&Tensor>,
+    ) -> Result<OmniPerceptionContext> {
+        let (b, _, _, _) = c_last.dims4()?;
+        let last_cast = ops::match_dtype(c_last, self.weight_dtype())?;
+        let (neck_last, delta_n3, scene_vec) = if let Some(n3_prev) = prev_n3 {
+            let pyr_last = self.encoder.forward_neck_inputs(&last_cast)?;
+            let neck_last = self.neck.forward_from_inputs(&pyr_last)?;
+            let scene_vec = pyr_last.scene_vec;
+            drop((pyr_last.s2, pyr_last.p3, pyr_last.p4, pyr_last.p5));
+            let n3_prev_c = ops::match_dtype(n3_prev, neck_last.n3.dtype())?;
+            ensure_omni!(
+                n3_prev_c.dims() == neck_last.n3.dims(),
+                "FoloOmniModel::extract_perception_context_with_prev_n3: prev_n3 shape {:?} != n3 shape {:?}",
+                n3_prev_c.dims(),
+                neck_last.n3.dims()
+            );
+            let delta_n3 = neck_last.n3.sub(&n3_prev_c)?;
+            (neck_last, delta_n3, scene_vec)
+        } else if let Some(prev_f) = c_prev {
+            let prev_cast = ops::match_dtype(prev_f, self.weight_dtype())?;
+            let pair = Tensor::cat(&[prev_cast, last_cast], 0)?;
+            let pyr_pair = self.encoder.forward_neck_inputs(&pair)?;
+            let (neck_last, n3_prev) = self.neck.forward_pair_inputs_last_with_prev_n3(&pyr_pair, b)?;
+            let scene_vec = pyr_pair.scene_vec.narrow(0, b, b)?;
+            drop(pyr_pair);
+            let delta_n3 = neck_last.n3.sub(&n3_prev)?;
+            (neck_last, delta_n3, scene_vec)
+        } else {
+            let pyr = self.encoder.forward_neck_inputs(&last_cast)?;
             let neck = self.neck.forward_from_inputs(&pyr)?;
             let scene_vec = pyr.scene_vec;
             drop((pyr.s2, pyr.p3, pyr.p4, pyr.p5));
@@ -504,6 +539,10 @@ impl FoloOmniModel {
         let ctx = match cached_ctx {
             Some(c) => c,
             None => {
+                ensure_omni!(
+                    !self.config.pixel_perception,
+                    "FoloOmniModel::eval_object_prior: pixel_perception=true requires precomputed cached_ctx from full-resolution RGB frames (or calling through LatentOmniModel)"
+                );
                 owned = self.extract_perception_context(context)?;
                 &owned
             }

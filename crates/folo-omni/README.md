@@ -7,9 +7,20 @@ batched rollouts, and Object-Aware GPU MPC planning inside a single pure GroupNo
 ## Highlights
 
 - **Single unified entity (`FoloOmniModel`)**:
-  - **Perception**: `OmniPerceptionEncoder` (GroupNorm + SiLU pyramid `s0..p5` + SPPF + 2-D RoPE global attention)
-    → `OmniNeck` (PAN-FPN with lossless `SPD-P2 -> P3` injection) → `OmniDetectHead` (decoupled anchor-free head
-    emitting `folo_vision::model::v2::HeadOutputV2`, with optional `iou_head` and `PeakSuppress` O2O branch).
+  - **Perception**: `OmniPerceptionEncoder` (GroupNorm + SiLU pyramid `s0..p5` + SPPF + 2-D RoPE global/windowed
+    attention, with optional lossless 2×2 space-to-depth `spd_stem`) → `OmniNeck` (PAN-FPN with lossless
+    `SPD-P2 -> P3` injection) → `OmniDetectHead` (decoupled anchor-free head emitting
+    `folo_vision::model::v2::HeadOutputV2`, with optional `iou_head` and `PeakSuppress` O2O branch).
+  - **Practical high-resolution scaling (`spd_stem`, `attn_window`, `pixel_perception`, `OmniResizePolicy`)**:
+    - `spd_stem = true` replaces stride-1 `stem_conv + stem_res + down1` with lossless `space_to_depth_2x2` +
+      `ConvGnSilu(4*in_ch -> c1, k=1)`.
+    - `attn_window > 0` runs shifted windowed 2-D RoPE attention (`O(N * W² * C)`) in `OmniDynamicsCore` and
+      `encoder.p5_attn`, decoupling `max_grid_hw` from image resolution.
+    - `pixel_perception = true` (paired with `WorldVae(d4)`) runs full-resolution RGB perception with native
+      `[8, 16, 32]` detection strides while running `OmniDynamicsCore` on 4×-downsampled latents, relaxing
+      `LatentOmniModel` pixel divisibility from `% 128` to `% 32` (`512×288`, `640×384`, `1280×736`).
+    - `OmniResizePolicy::{Strict, Letterbox, Stretch}` and `detect_image_letterboxed` accept arbitrary
+      `1280×720` / `1920×1080` frames and unmap detections + anticipated boxes back to original source pixels.
   - **Bidirectional Vision ↔ World bridges**:
     - *Vision → World*: `ObjectPriorInjector` injects spatial `[n3, s3, delta_n3]` priors into the `H/8` dynamics
       bottleneck and global `[GAP(n4), GAP(s4), GAP(n5), GAP(s5), scene_vec]` modulation into `cond` (strictly
@@ -125,6 +136,7 @@ batched rollouts, and Object-Aware GPU MPC planning inside a single pure GroupNo
 | [src/model/mod.rs](src/model/mod.rs) | `FoloOmniModel`, `OmniVelocityOutput`, `Module` & `WorldModel` impls |
 | [src/engine/mod.rs](src/engine/mod.rs) | `OmniModel` trait (`FoloOmniModel` & `LatentOmniModel`) and engine re-exports |
 | [src/engine/helpers.rs](src/engine/helpers.rs) | Shared tensor tiling, action-history, codec, `wasm32` guard, and state-validation helpers |
+| [src/engine/preprocess.rs](src/engine/preprocess.rs) | `OmniResizePolicy` (`Strict` / `Letterbox` / `Stretch`) arbitrary-resolution frame preprocessing and `Letterbox::unmap_xyxy` box unmapping |
 | [src/engine/sampler.rs](src/engine/sampler.rs) | `sample_next_frame_omni` (hoisted `PreparedObjectPrior` + last-step reward/done + Euler/Midpoint/Heun + CFG + rescale + calibrated `t <= 0.5` `FuturePyramid`) |
 | [src/engine/reflex.rs](src/engine/reflex.rs) | `OmniReflexRunner`, `ReflexOutput` (zero-dynamics single-plan 60+ Hz System-1 perception + fused `OmniActorCritic` evaluation) |
 | [src/engine/rollout.rs](src/engine/rollout.rs) | `OmniRolloutEngine`, `OmniRolloutState`, `OmniRolloutStep` (`ForwardPlans::run_many` + planned `anticipated_detections` + packed reward/done readback) |
@@ -190,6 +202,7 @@ batched rollouts, and Object-Aware GPU MPC planning inside a single pure GroupNo
 | [src/train/mod.rs](src/train/mod.rs) | Native-only training module exports |
 | [tests/common/mod.rs](tests/common/mod.rs) | Shared compact model, action-space, dataset, episode, and tensor-assertion test fixtures |
 | [tests/model.rs](tests/model.rs) | Config, scales, rectangular shapes, zero-init invariants, finite-diff `grad_check`, checkpointing, `RolloutEngine`, `LatentOmniModel`, and `.folo` IO tests |
+| [tests/resolution_scaling.rs](tests/resolution_scaling.rs) | SPD stem + windowed 2-D RoPE attention (`grad_check`, non-square, `.folo` round-trip), decoupled `pixel_perception` `d4` latent dynamics, and `1920×1080` / `1280×720` letterbox/unletterbox streaming tests |
 | [tests/gpu.rs](tests/gpu.rs) | GPU vs CPU parity (vision, prior fusion, dynamics, F16) and `ForwardPlans::run_many` replay tests |
 | [tests/engine_and_planner/main.rs](tests/engine_and_planner/main.rs) | Integration tests for `OmniRolloutEngine`, `TemporalDetectEngine` (`rollout_and_temporal.rs`), `BatchedOmniRolloutEngine` (`batched.rs`), `ObjectAwareBranchScorer` & `OmniPlanner` (`planner.rs`), fast inference & CFG (`fast_inference_mpc.rs`), ODE hoist & sampler calibration (`sampler_and_hoist.rs`), algebraic neck parity (`neck_algebra_parity.rs`), and GPU speed/plan-replay checks (`speed_and_temporal_plans.rs`) |
 | [tests/rl/main.rs](tests/rl/main.rs) | Integration tests for `folo_omni::rl`: returns/normalizer, `.folo` v1/v2 IO, finite-diff `grad_check`, `GeoSpatial` & `Q`-critic parity (`model_and_grad.rs`), offline action-table distillation (`offline.rs`), SOTA PPO/Expected-Q/curiosity/PER/MPC-distillation & Dyna convergence (`sota_trainer_and_convergence.rs`), Policy-Guided GPU MPC (`imagination_and_mpc.rs`), and regressions (`regressions.rs`, `planner_and_cache_regressions.rs`) |

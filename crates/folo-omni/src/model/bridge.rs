@@ -98,7 +98,9 @@ pub(crate) fn pool_object_grounding(s3: &Tensor, delta_n3: &Tensor) -> Result<Te
 pub struct ObjectPriorInjector {
     /// Spatial pre-norm over `cat[n3, s3, delta_n3]` (`2 * neck_c3 + num_classes`).
     pub spatial_norm: GroupNorm,
-    /// Zero-initialised `Conv1x1(2 * neck_c3 + num_classes -> c_mid)` residual into bottleneck `H/8`.
+    /// Optional 4× strided spatial downsampler (`H/8 -> H/16 -> H/32`) when `pixel_perception == true`.
+    pub spatial_down: Option<(ConvGnSilu, ConvGnSilu)>,
+    /// Zero-initialised `Conv1x1` residual into bottleneck (`H/8` or `H/32` when `pixel_perception`).
     pub spatial_proj: Conv2d,
     /// Global scene/saliency MLP hidden layer (`neck_c4 + nc + neck_c5 + nc + 2 * enc_c5 -> cond_dim`).
     pub cond_fc1: Linear,
@@ -123,9 +125,16 @@ impl ObjectPriorInjector {
 
         let spatial_in_ch = 2 * neck_c3 + nc;
         let spatial_norm = GroupNorm::new(safe_groups(spec.groups, spatial_in_ch), spatial_in_ch)?;
+        let (spatial_down, proj_in_ch) = if config.pixel_perception {
+            let d1 = ConvGnSilu::new(spatial_in_ch, c_mid, 3, 2, 1, spec.groups, rng)?;
+            let d2 = ConvGnSilu::new(c_mid, c_mid, 3, 2, 1, spec.groups, rng)?;
+            (Some((d1, d2)), c_mid)
+        } else {
+            (None, spatial_in_ch)
+        };
         let spatial_proj = Conv2d::from_tensors(
-            Conv2dConfig::new(spatial_in_ch, c_mid, 1).padding(0),
-            Tensor::zeros([c_mid, spatial_in_ch, 1, 1]).requires_grad_(),
+            Conv2dConfig::new(proj_in_ch, c_mid, 1).padding(0),
+            Tensor::zeros([c_mid, proj_in_ch, 1, 1]).requires_grad_(),
             Some(Tensor::zeros([c_mid]).requires_grad_()),
         )?;
 
@@ -138,6 +147,7 @@ impl ObjectPriorInjector {
 
         Ok(Self {
             spatial_norm,
+            spatial_down,
             spatial_proj,
             cond_fc1,
             cond_fc2,
@@ -199,7 +209,11 @@ impl ObjectPriorInjector {
             1,
         )?;
         let sp_act = self.spatial_norm.forward_act(&sp_cat, NormAct::Silu)?;
-        let spatial_delta = self.spatial_proj.forward(&sp_act)?;
+        let sp_feat = match &self.spatial_down {
+            Some((d1, d2)) => d2.forward(&d1.forward(&sp_act)?)?,
+            None => sp_act,
+        };
+        let spatial_delta = self.spatial_proj.forward(&sp_feat)?;
 
         let fc_w_dt = self.cond_fc1.weight.dtype();
         let fc_dt = if fc_w_dt == DType::F16 || amp_f16 { DType::F16 } else { fc_w_dt };
@@ -233,6 +247,10 @@ impl ObjectPriorInjector {
 impl Module for ObjectPriorInjector {
     fn visit_children(&self, f: &mut dyn FnMut(&str, &dyn Module)) {
         f("spatial_norm", &self.spatial_norm);
+        if let Some((d1, d2)) = &self.spatial_down {
+            f("spatial_down1", d1);
+            f("spatial_down2", d2);
+        }
         f("spatial_proj", &self.spatial_proj);
         f("cond_fc1", &self.cond_fc1);
         f("cond_fc2", &self.cond_fc2);
@@ -261,19 +279,28 @@ impl FuturePyramid {
     }
 }
 
-/// World → Vision adapter projecting `OmniDynamicsCore`'s post-`mid_res2` feature `d3` (`H/8`)
-/// modulated by `cond` into a 3-scale [`FuturePyramid`] `{ f3, f4, f5 }`.
+/// World → Vision adapter projecting `OmniDynamicsCore`'s post-`mid_res2` feature `d3`
+/// modulated by `cond` into a 3-scale [`FuturePyramid`] `{ f3, f4, f5 }`:
+/// - Standard mode (`pixel_perception == false`): `d3 (H_op/8) -> proj3 (f3) -> down4 (f4) -> down5 (f5)`.
+/// - Decoupled pixel-perception mode (`pixel_perception == true`, `d4` latents):
+///   `d3 (H/32) -> proj5 (f5) -> up2x + up4 (f4, H/16) -> up2x + up3 (f3, H/8)`.
 pub struct FuturePyramidAdapter {
     /// Pre-FiLM GroupNorm on `d3` (`c_mid`).
     pub norm: GroupNorm,
     /// Action/time conditioning FiLM modulation on `d3`.
     pub film: FiLM,
-    /// 1×1 projection `c_mid -> neck_c3` at `H/8`.
-    pub proj3: ConvGnSilu,
-    /// Stride-2 `Conv3x3 + GroupNorm + SiLU` (`neck_c3 -> neck_c4`) producing `f4` at `H/16`.
-    pub down4: ConvGnSilu,
-    /// Stride-2 `Conv3x3 + GroupNorm + SiLU` (`neck_c4 -> neck_c5`) producing `f5` at `H/32`.
-    pub down5: ConvGnSilu,
+    /// 1×1 projection `c_mid -> neck_c3` at `H_op/8` (`pixel_perception == false`).
+    pub proj3: Option<ConvGnSilu>,
+    /// Stride-2 `Conv3x3 + GroupNorm + SiLU` (`neck_c3 -> neck_c4`) producing `f4` (`pixel_perception == false`).
+    pub down4: Option<ConvGnSilu>,
+    /// Stride-2 `Conv3x3 + GroupNorm + SiLU` (`neck_c4 -> neck_c5`) producing `f5` (`pixel_perception == false`).
+    pub down5: Option<ConvGnSilu>,
+    /// 1×1 projection `c_mid -> neck_c5` at `H/32` (`pixel_perception == true`).
+    pub proj5: Option<ConvGnSilu>,
+    /// 2× upsample refinement `Conv3x3 + GroupNorm + SiLU` (`neck_c5 -> neck_c4`) producing `f4` (`pixel_perception == true`).
+    pub up4: Option<ConvGnSilu>,
+    /// 2× upsample refinement `Conv3x3 + GroupNorm + SiLU` (`neck_c4 -> neck_c3`) producing `f3` (`pixel_perception == true`).
+    pub up3: Option<ConvGnSilu>,
     c_mid: usize,
 }
 
@@ -287,17 +314,44 @@ impl FuturePyramidAdapter {
 
         let norm = GroupNorm::new(safe_groups(groups, c_mid), c_mid)?;
         let film = FiLM::new(spec.cond_dim, c_mid)?;
-        let proj3 = ConvGnSilu::new(c_mid, nc3, 1, 1, 0, groups, rng)?;
-        let down4 = ConvGnSilu::new(nc3, nc4, 3, 2, 1, groups, rng)?;
-        let down5 = ConvGnSilu::new(nc4, nc5, 3, 2, 1, groups, rng)?;
-        Ok(Self { norm, film, proj3, down4, down5, c_mid })
+        if config.pixel_perception {
+            let proj5 = ConvGnSilu::new(c_mid, nc5, 1, 1, 0, groups, rng)?;
+            let up4 = ConvGnSilu::new(nc5, nc4, 3, 1, 1, groups, rng)?;
+            let up3 = ConvGnSilu::new(nc4, nc3, 3, 1, 1, groups, rng)?;
+            Ok(Self {
+                norm,
+                film,
+                proj3: None,
+                down4: None,
+                down5: None,
+                proj5: Some(proj5),
+                up4: Some(up4),
+                up3: Some(up3),
+                c_mid,
+            })
+        } else {
+            let proj3 = ConvGnSilu::new(c_mid, nc3, 1, 1, 0, groups, rng)?;
+            let down4 = ConvGnSilu::new(nc3, nc4, 3, 2, 1, groups, rng)?;
+            let down5 = ConvGnSilu::new(nc4, nc5, 3, 2, 1, groups, rng)?;
+            Ok(Self {
+                norm,
+                film,
+                proj3: Some(proj3),
+                down4: Some(down4),
+                down5: Some(down5),
+                proj5: None,
+                up4: None,
+                up3: None,
+                c_mid,
+            })
+        }
     }
 
-    /// Project dynamics bottleneck `d3 [B, c_mid, H/8, W/8]` and `cond [B, cond_dim]` into [`FuturePyramid`].
+    /// Project dynamics bottleneck `d3 [B, c_mid, H_mid, W_mid]` and `cond [B, cond_dim]` into [`FuturePyramid`].
     pub fn forward(&self, d3: &Tensor, cond: &Tensor) -> Result<FuturePyramid> {
         let (_, c, _, _) = d3.dims4().map_err(|_| {
             OmniError::Invalid(format!(
-                "FuturePyramidAdapter: expected [B, {}, H/8, W/8], got {:?}",
+                "FuturePyramidAdapter: expected [B, {}, H_mid, W_mid], got {:?}",
                 self.c_mid,
                 d3.dims()
             ))
@@ -305,10 +359,17 @@ impl FuturePyramidAdapter {
         ensure_omni!(c == self.c_mid, "FuturePyramidAdapter: d3 channels {c} != expected {}", self.c_mid);
         let (scale, shift) = self.film.project(cond)?;
         let h = self.norm.forward_film_act(d3, Some(&scale), Some(&shift), NormAct::Silu)?;
-        let f3 = self.proj3.forward(&h)?;
-        let f4 = self.down4.forward(&f3)?;
-        let f5 = self.down5.forward(&f4)?;
-        Ok(FuturePyramid { f3, f4, f5 })
+        if let Some(ref proj5) = self.proj5 {
+            let f5 = proj5.forward(&h)?;
+            let f4 = self.up4.as_ref().expect("up4").forward(&f5.upsample_nearest2d(2)?)?;
+            let f3 = self.up3.as_ref().expect("up3").forward(&f4.upsample_nearest2d(2)?)?;
+            Ok(FuturePyramid { f3, f4, f5 })
+        } else {
+            let f3 = self.proj3.as_ref().expect("proj3").forward(&h)?;
+            let f4 = self.down4.as_ref().expect("down4").forward(&f3)?;
+            let f5 = self.down5.as_ref().expect("down5").forward(&f4)?;
+            Ok(FuturePyramid { f3, f4, f5 })
+        }
     }
 }
 
@@ -316,9 +377,24 @@ impl Module for FuturePyramidAdapter {
     fn visit_children(&self, f: &mut dyn FnMut(&str, &dyn Module)) {
         f("norm", &self.norm);
         f("film", &self.film);
-        f("proj3", &self.proj3);
-        f("down4", &self.down4);
-        f("down5", &self.down5);
+        if let Some(ref p3) = self.proj3 {
+            f("proj3", p3);
+        }
+        if let Some(ref d4) = self.down4 {
+            f("down4", d4);
+        }
+        if let Some(ref d5) = self.down5 {
+            f("down5", d5);
+        }
+        if let Some(ref p5) = self.proj5 {
+            f("proj5", p5);
+        }
+        if let Some(ref u4) = self.up4 {
+            f("up4", u4);
+        }
+        if let Some(ref u3) = self.up3 {
+            f("up3", u3);
+        }
     }
 }
 

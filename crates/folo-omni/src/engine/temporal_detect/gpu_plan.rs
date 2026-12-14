@@ -49,6 +49,11 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
         frame: &Image,
         prev_action_tensor: Option<&Tensor>,
     ) -> Result<Option<TemporalDetectOutput>> {
+        // `pixel_perception` takes both full-res RGB and VAE latents; route through the eager
+        // codec-aware path (plan caching for dual RGB+latent inputs is left as a follow-up).
+        if self.rollout.omni_model().config().pixel_perception {
+            return Ok(None);
+        }
         let device = self.rollout.device();
         let dtype = self.rollout.dtype();
         let Some(gpu_ctx) = folo_gpu::context_for(device) else {

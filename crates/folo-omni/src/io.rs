@@ -162,8 +162,14 @@ fn load_from_opened_file(file: &FoloFile) -> Result<(FoloOmniModel, OmniWeightsM
     let meta = parse_meta_from_file(file)?;
     let spec = meta.model.scale.spec();
     let p5_rope_cols = (spec.encoder[5] / spec.attn_heads) / 4;
+    let enc_in_ch = meta.model.perception_in_channels();
+    let (stem_name, stem_shape): (&str, [usize; 4]) = if meta.model.spd_stem {
+        ("encoder.stem_spd.conv.weight", [spec.encoder[1], 4 * enc_in_ch, 1, 1])
+    } else {
+        ("encoder.stem_conv.conv.weight", [spec.encoder[0], enc_in_ch, 3, 3])
+    };
     let sentinels: [(&str, &[usize]); 6] = [
-        ("encoder.stem_conv.conv.weight", &[spec.encoder[0], meta.model.latent_channels, 3, 3]),
+        (stem_name, &stem_shape),
         ("encoder.p5_rope.cos_h", &[meta.model.max_grid_hw, p5_rope_cols]),
         ("detect_head.cls.p3.out.weight", &[meta.model.num_classes, spec.c_cls, 1, 1]),
         ("detect_head.box.p3.out.weight", &[4 * meta.model.reg_max, spec.c_box, 1, 1]),

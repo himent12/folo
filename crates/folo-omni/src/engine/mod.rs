@@ -11,6 +11,7 @@
 
 pub mod batched;
 pub(crate) mod helpers;
+pub mod preprocess;
 pub mod reflex;
 pub mod rollout;
 pub mod sampler;
@@ -27,6 +28,7 @@ use crate::model::fast_infer::host_tensor_to_f32_vec;
 use crate::model::{FoloOmniModel, FuturePyramid, LatentOmniModel};
 
 pub use batched::{BatchedOmniRolloutEngine, BatchedOmniState, BatchedOmniStep, BatchedPriorMode};
+pub use preprocess::OmniResizePolicy;
 pub use reflex::{OmniReflexRunner, ReflexOutput};
 pub use rollout::{OmniRolloutEngine, OmniRolloutState, OmniRolloutStep};
 pub use sampler::{OmniSampleOutput, sample_next_frame_omni};
@@ -137,12 +139,13 @@ pub(super) fn check_tensor_spec(
     Ok(())
 }
 
-/// Validate that `context` has 4-D NCHW shape `[expected_b, expected_c, H, W]` with `H, W >= 32`
-/// divisible by 32, returning `(H, W)`.
+/// Validate that `context` has 4-D NCHW shape `[expected_b, expected_c, H, W]` with `H, W >= min_div`
+/// divisible by `min_div` (`8` for `pixel_perception` latent dynamics, `32` otherwise), returning `(H, W)`.
 pub(super) fn validate_context_shape(
     context: &Tensor,
     expected_b: usize,
     expected_c: usize,
+    min_div: usize,
     caller: &str,
 ) -> Result<(usize, usize)> {
     let (cb, c, h, w) = context.dims4().map_err(|_| {
@@ -154,11 +157,11 @@ pub(super) fn validate_context_shape(
     ensure_omni!(
         cb == expected_b
             && c == expected_c
-            && h >= 32
-            && w >= 32
-            && h.is_multiple_of(32)
-            && w.is_multiple_of(32),
-        "{caller}: invalid context shape [{cb}, {c}, {h}, {w}] (expected [{expected_b}, {expected_c}, H>=32 (%32), W>=32 (%32)])"
+            && h >= min_div
+            && w >= min_div
+            && h.is_multiple_of(min_div)
+            && w.is_multiple_of(min_div),
+        "{caller}: invalid context shape [{cb}, {c}, {h}, {w}] (expected [{expected_b}, {expected_c}, H>={min_div} (%{min_div}), W>={min_div} (%{min_div})])"
     );
     Ok((h, w))
 }
@@ -179,7 +182,8 @@ pub(super) fn validate_state_common<M: OmniModel>(
 ) -> Result<(usize, usize)> {
     let cfg = model.config();
     let expected_c = model.codec().latent_channels() * cfg.context_len;
-    let (h, w) = validate_context_shape(context, batch_size, expected_c, caller)?;
+    let min_div = if model.omni_model().config().pixel_perception { 8 } else { 32 };
+    let (h, w) = validate_context_shape(context, batch_size, expected_c, min_div, caller)?;
     ensure_omni!(
         context.device() == device && context.dtype() == dtype,
         "{caller}: state ({:?}, {}) != engine ({device:?}, {dtype})",

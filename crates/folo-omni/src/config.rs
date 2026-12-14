@@ -270,6 +270,20 @@ pub struct OmniModelConfig {
     /// Spatial downsampling factor of the paired [`folo_world::SpatialCodec`] (`1` in pixel mode; e.g. `4` or `8` in latent mode).
     #[serde(skip_serializing_if = "is_default_latent_downsample")]
     pub latent_downsample: usize,
+    /// Replace stride-1 `stem_conv + stem_res + down1` in [`crate::OmniPerceptionEncoder`] with
+    /// lossless 2×2 space-to-depth + `ConvGnSilu(4 * in_ch -> c1, k=1)` (default `false`).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub spd_stem: bool,
+    /// Window size for 2-D RoPE attention in `OmniDynamicsCore` and `encoder.p5_attn`
+    /// (`0` = global attention, default `0`).
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub attn_window: usize,
+    /// Decoupled pixel-perception / latent-dynamics mode (`false` by default): runs
+    /// `OmniPerceptionEncoder + OmniNeck + OmniDetectHead` on full-res RGB `[B, 3, H, W]` with
+    /// native `[8, 16, 32]` strides while `OmniDynamicsCore` runs on `WorldVae(d4)` latents
+    /// `[B, C_z, H/4, W/4]`. Requires `latent_space = true` and `latent_downsample == 4`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub pixel_perception: bool,
     /// Maximum context noise level `tau_max` in `[0.0, 1.0]` used during training.
     pub max_context_noise: f32,
     /// Enable activation checkpointing across residual and attention blocks during training.
@@ -298,6 +312,9 @@ impl Default for OmniModelConfig {
             latent_channels: 3,
             latent_space: false,
             latent_downsample: 1,
+            spd_stem: false,
+            attn_window: 0,
+            pixel_perception: false,
             max_context_noise: 0.15,
             grad_checkpoint: false,
             max_grid_hw: 64,
@@ -349,6 +366,12 @@ impl OmniModelConfig {
         with_grad_checkpoint(grad_checkpoint: bool);
         /// Set maximum precomputed 2-D RoPE bottleneck grid side.
         with_max_grid_hw(max_grid_hw: usize);
+        /// Enable or disable the lossless 2×2 space-to-depth perception stem (`spd_stem`).
+        with_spd_stem(spd_stem: bool);
+        /// Set 2-D RoPE attention window size (`0` = global attention).
+        with_attn_window(attn_window: usize);
+        /// Enable or disable decoupled full-resolution pixel perception with d4 latent dynamics.
+        with_pixel_perception(pixel_perception: bool);
     }
 
     /// Configure latent-space operation paired with a [`folo_world::SpatialCodec`] of
@@ -360,12 +383,25 @@ impl OmniModelConfig {
         self
     }
 
-    /// Effective spatial downsampling factor (`1` in pixel mode, `latent_downsample` in latent mode).
+    /// Effective spatial downsampling factor of the dynamics core (`1` in pixel mode,
+    /// `latent_downsample` in latent mode).
     pub const fn effective_downsample(&self) -> usize {
         if self.latent_space { self.latent_downsample } else { 1 }
     }
 
-    /// Operating spatial resolution `[width, height]` fed into the encoder and dynamics core
+    /// Input channels fed into [`crate::OmniPerceptionEncoder`] (`3` in pixel mode or when
+    /// `pixel_perception == true`, else `latent_channels`).
+    pub const fn perception_in_channels(&self) -> usize {
+        if !self.latent_space || self.pixel_perception { 3 } else { self.latent_channels }
+    }
+
+    /// Spatial downsampling factor of [`crate::OmniPerceptionEncoder`] relative to input pixels
+    /// (`1` in pixel mode or when `pixel_perception == true`, else `latent_downsample`).
+    pub const fn perception_downsample(&self) -> usize {
+        if self.latent_space && !self.pixel_perception { self.latent_downsample } else { 1 }
+    }
+
+    /// Operating spatial resolution `[width, height]` fed into the dynamics core
     /// (`image_size` in pixel mode; `[w / latent_downsample, h / latent_downsample]` in latent mode).
     pub const fn operating_size(&self) -> [usize; 2] {
         let ds = self.effective_downsample();
@@ -380,9 +416,10 @@ impl OmniModelConfig {
         [w, h]
     }
 
-    /// Effective detection head strides in input pixels (`[8 * ds, 16 * ds, 32 * ds]`).
+    /// Effective detection head strides in input pixels (`[8, 16, 32]` in pixel or `pixel_perception`
+    /// mode, `[8 * ds, 16 * ds, 32 * ds]` in coupled latent mode).
     pub const fn detection_strides(&self) -> [u32; 3] {
-        let ds = self.effective_downsample() as u32;
+        let ds = self.perception_downsample() as u32;
         [8 * ds, 16 * ds, 32 * ds]
     }
 
@@ -415,6 +452,9 @@ impl OmniModelConfig {
             && self.latent_channels == other.latent_channels
             && self.latent_space == other.latent_space
             && self.latent_downsample == other.latent_downsample
+            && self.spd_stem == other.spd_stem
+            && self.attn_window == other.attn_window
+            && self.pixel_perception == other.pixel_perception
             && self.max_context_noise.to_bits() == other.max_context_noise.to_bits()
             && self.max_grid_hw == other.max_grid_hw
     }
@@ -472,12 +512,32 @@ impl OmniModelConfig {
                 self.latent_downsample
             );
         }
-        let [op_w, op_h] = self.operating_size();
+        if self.pixel_perception {
+            ensure_omni!(
+                self.latent_space && self.latent_downsample == 4,
+                "{C}: pixel_perception=true requires latent_space=true and latent_downsample=4 (got latent_space={}, latent_downsample={})",
+                self.latent_space,
+                self.latent_downsample
+            );
+        }
         ensure_omni!(
-            op_w >= 32 && op_h >= 32 && op_w.is_multiple_of(32) && op_h.is_multiple_of(32),
-            "{C}: operating size {op_w}x{op_h} (from {w}x{h} / {}) must be >= 32 and divisible by 32",
-            self.effective_downsample()
+            self.attn_window <= MAX_GRID_HW,
+            "{C}: attn_window ({}) exceeds MAX_GRID_HW ({MAX_GRID_HW})",
+            self.attn_window
         );
+        let [op_w, op_h] = self.operating_size();
+        if self.pixel_perception {
+            ensure_omni!(
+                w >= 32 && h >= 32 && w.is_multiple_of(32) && h.is_multiple_of(32),
+                "{C}: pixel_perception image_size {w}x{h} must be >= 32 and divisible by 32 (latent {op_w}x{op_h} >= 8 and divisible by 8)"
+            );
+        } else {
+            ensure_omni!(
+                op_w >= 32 && op_h >= 32 && op_w.is_multiple_of(32) && op_h.is_multiple_of(32),
+                "{C}: operating size {op_w}x{op_h} (from {w}x{h} / {}) must be >= 32 and divisible by 32",
+                self.effective_downsample()
+            );
+        }
 
         self.action.validate()?;
         ensure_omni!(
@@ -487,10 +547,10 @@ impl OmniModelConfig {
         );
         check_prob_f32(C, "max_context_noise", self.max_context_noise)?;
         check_range_usize(C, "max_grid_hw", self.max_grid_hw, 1, MAX_GRID_HW)?;
-        let need_grid = op_w.max(op_h) / 8;
+        let need_grid = if self.attn_window > 0 { self.attn_window } else { op_w.max(op_h) / 8 };
         ensure_omni!(
             self.max_grid_hw >= need_grid,
-            "{C}: max_grid_hw ({}) must be >= max(op_W, op_H) / 8 ({need_grid})",
+            "{C}: max_grid_hw ({}) must be >= {need_grid}",
             self.max_grid_hw
         );
 
