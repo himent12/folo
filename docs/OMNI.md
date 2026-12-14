@@ -1403,6 +1403,121 @@ Full hill-climb breakdown (Tensor-Core F16 `256×256` detection at **862.6 FPS**
 at **2.21× lower latency** and doubling `breakout` reflex Actor return to **+1.000** at **232.3 Hz**):
 [examples/omni-arena/README.md](https://github.com/himent12/folo-examples/blob/main/omni-arena/README.md).
 
+## Real-world readiness & operational limits
+
+The benchmarks above measure controlled 2-D simulators and single-domain video. Deploying `FoloOmniModel` or
+`LatentOmniModel` on real cameras, robotics, or open-world video involves eight concrete engineering tradeoffs and
+current limits:
+
+### 1. Unseen environments & domain generalization
+
+- **What helps today:** Pure **GroupNorm** across `OmniPerceptionEncoder`, `OmniNeck`, and `OmniDynamicsCore` avoids
+  BatchNorm running-stat drift at `B = 1` streaming and under sudden exposure changes. Training can combine
+  `with_aux_vision_dataset` (full YOLO geometric/photometric augmentations), `TemporalOcclusionTraining` (occlusion,
+  Gaussian noise, blur, and low-light dimming), and multi-domain `.fep` mixes.
+- **Current limit:** GroupNorm does **not** grant zero-shot generalization to unseen camera intrinsics, novel scenes,
+  new weather/lighting regimes, or unseen object classes. A model trained on one camera mount or synthetic domain will
+  lose both detection recall and dynamics accuracy out-of-distribution unless trained with domain randomization,
+  multi-domain video, explicit illumination normalization in preprocessing, or domain-specific fine-tuning.
+
+### 2. Long-horizon temporal memory
+
+- **Context ring vs ConvGRU half-life:** Exact frame-level memory spans only the `context_len` ring buffer (e.g. `4`
+  frames ≈ `0.13 s` at 30 FPS). Longer persistence relies on the optional `SpatialMemoryCell` ConvGRU
+  (`memory_channels > 0`) on the `H/8` bottleneck grid, trained with truncated BPTT (`bptt_steps`).
+- **Current limit:** Truncated BPTT (`bptt_steps`) limits gradient history during training rather than establishing an
+  analytical bound on ConvGRU inference half-life, but empirically a single recurrent spatial grid tends to fade or
+  drift over multi-second occlusions when objects remain hidden for tens of frames or leave the field of view.
+  FOLO-Omni does not yet ship multi-timescale recurrent banks or explicit object-slot / ReID tracklet memory. For
+  multi-second or minute-scale identity persistence, pair FOLO-Omni with an external tracker or slot store.
+
+### 3. Causal action-free prediction
+
+- **Action-conditioned vs passive forecasting:** `FoloOmniModel` is designed for action-conditioned dynamics, with
+  classifier-free guidance dropout (`cfg_drop_prob = 0.10` by default) training an unconditional null-action branch.
+  Passing `None` to `TemporalDetectEngine::detect_next(frame, None)` evaluates that null-action branch for passive
+  forecasting.
+- **Current limit:** Checkpoints trained with `cfg_drop_prob = 0.0` (or heavily dominated by ego-actions) degrade
+  sharply when run action-free because unobserved camera or ego-motion acts as unmodeled noise. For passive camera
+  feeds (fixed CCTV, dashcam without CAN-bus steering/speed), train with higher `cfg_drop_prob` (or a single-action
+  dummy discrete space `num_actions = 1`), and expect unobserved ego-motion to remain a hard ceiling unless odometry,
+  IMU, or control signals are supplied as continuous actions.
+
+### 4. Predictive uncertainty & abstention
+
+- **What exists today:** `PredictiveFusionGate` computes the residual fusion `neck + gamma * sigmoid(gate) * (prior - neck)`
+  between observed neck features and the `FuturePyramid` prior (where `sigmoid(gate)` is bounded in `(0, 1)`, while
+  the learned scalar `gamma` is unconstrained and can make the effective blend weight negative or exceed `1`), and
+  `NmsConfig::with_per_class_conf` lets operators tune per-class detection cutoffs on held-out validation data.
+- **Current limit:** FOLO-Omni does **not** ship a built-in calibrated uncertainty head, automatic scene-cut detector,
+  or abstention gate. Because `TemporalDetectEngine::detect_next` shifts the `context_len` frame ring and carries
+  recurrent `memory` forward across frames, pre-cut state can continue influencing detections for multiple frames
+  after a hard camera cut, sudden teleport, or severe out-of-distribution shock unless the operator explicitly calls
+  `TemporalDetectEngine::reset` to flush both `context` and `memory`.
+- **Practical mitigations:** Monitor frame-to-frame surprise telemetry (for example, pixel/SSIM jump or feature
+  disagreement between current `n3` and prior `f3`) to call `TemporalDetectEngine::reset` or temporarily disable fusion
+  (`set_use_predictive_fusion(false)`) on scene cuts; for offline/slower safety-critical queries, run multi-seed
+  ensembles via `BatchedOmniRolloutEngine` with `BatchedNoiseMode::Independent` to measure predictive spread.
+
+### 5. Multiple possible futures
+
+- **Default deterministic single-pass prior (`t = 0, z0 = 0`):** By default `TemporalDetectEngine` (configured via
+  `SampleConfig::new(OdeSolver::Euler, 1).with_deterministic_init(true)`, though callers can supply other solvers or
+  step counts via `with_sample_config` / `set_sample_config`) and `TemporalOcclusionTraining` run a single
+  deterministic `t = 0, z0 = 0` Rectified Flow evaluation. This yields a deterministic learned prior with no analytical
+  conditional-mean guarantee; empirically, under genuine multimodality (a vehicle approaching an intersection that may
+  turn left or right, or an occluded pedestrian who may stop or step out), single-pass predictions tend to hedge or
+  blur across competing outcomes.
+- **Stochastic multi-step sampling:** Empirically, sharper and more distinct mode samples generally require multi-step
+  stochastic integration (`SampleConfig::with_deterministic_init(false)` with `2..8` Euler/Midpoint/Heun steps across
+  `B` branches using `BatchedOmniRolloutEngine` and `BatchedNoiseMode::Independent`), multiplying dynamics cost by
+  `num_steps × B` and trading away single-pass streaming latency.
+
+### 6. Practical video resolution scaling & non-square aspect ratios
+
+- **Native non-square support:** Both `FoloOmniModel` and `LatentOmniModel` support arbitrary rectangular aspect
+  ratios (`image_size = [width, height]`, e.g. widescreen 16:9 `512×288`, 5:3 `640×384` / `1280×768`, 4:3 `128×96`, or
+  portrait `96×160`; note `folo omni train --size` currently caps at `1024` unless driven through the Rust API or a
+  dataset manifest), provided operating dimensions `[W / ds, H / ds]` are `>= 32`, divisible by `32`, and fit within
+  `max_grid_hw >= max(op_W, op_H) / 8`. Anchor grids, 2-D RoPE frequencies, box decoding, object weight maps,
+  corruption masks, and GPU `ForwardPlans` keys all track `[H, W]` independently without squaring or transposing.
+- **Pixel-space vs VAE-latent compute & VRAM tradeoffs:** Convolutions scale as `O(H · W)`, while the `H/8 × W/8`
+  dynamics bottleneck self-attention scales quadratically in token count as `O((H · W)^2 / 4096)`:
+  - **Pixel-space (`FoloOmniModel`):** sharpest fine-detail and tiny-object localization (`strides = [8, 16, 32]`),
+    well-suited up to roughly `128×128`–`256×160` (`256`–`640` bottleneck tokens). At `512×288` or `640×384`, full
+    pixel-space dynamics (`2,304`–`3,840` bottleneck tokens) becomes heavy in VRAM and latency (whereas `VisionOnly`
+    detection skips dynamics and runs attention only at `P5`, e.g. `16×9 = 144` tokens at `512×288`).
+  - **Latent-space (`LatentOmniModel` + `WorldVae`):** compresses dynamics by `d4` (`4×`, requiring `image_size`
+    divisible by `128`) or `d8` (`8×`, requiring `image_size` divisible by `256`) per axis (e.g. 4:3 `512×384` with
+    `d4` → `128×96` latent / `192` bottleneck tokens `16×12`; 5:3 `640×384` with `d4` → `160×96` latent / `240`
+    bottleneck tokens `20×12`; 5:3 `1280×768` with `d8` → `160×96` latent / `240` bottleneck tokens). Tradeoff: VAE
+    reconstruction caps crispness on fine text or 1–2 px edges, and effective
+    detection strides grow to `[8 * ds, 16 * ds, 32 * ds]` (`[32, 64, 128]` for `d4`; `[64, 128, 256]` for `d8`),
+    reducing recall on very small objects compared to a pixel-space detector.
+
+### 7. Sample efficiency
+
+- **Joint training cost:** Learning both perception and transition dynamics from scratch on real video needs far more
+  diverse trajectory footage than training a static 2-D object detector.
+- **Practical data-efficiency recipe:**
+  1. **Transfer warm-start:** initialize perception or dynamics via `transfer_from_world_or_vision` from a pretrained
+     `folo-omni`, `folo-world`, or `folo-vision` checkpoint (pay attention to `TransferReport::low_coverage_warning`
+     when transferring BatchNorm `folo-vision` weights into pure-GroupNorm `FoloOmniModel`).
+  2. **Unlabeled passive video (`WorldSelfSupervised`):** pretrain or adapt dynamics and V-JEPA `future_feat` on
+     abundant unlabeled `.fep` video using detached P3 saliency and `motion_flow_weight`, with zero bounding boxes.
+  3. **Co-training & pseudo-labeling:** pair sparse boxed or pseudo-labeled video sequences (labeled offline by a
+     larger detector) with `with_aux_vision_dataset` static image batches and `freeze_encoder_epochs` to adapt dynamics
+     without eroding detection quality on rare classes.
+
+### 8. Practical value vs standalone detector + tracker
+
+| scenario | recommended stack | why |
+|---|---|---|
+| Clean, well-lit, high-FPS video with mostly linear motion, high-res (`720p`–`4K`) small objects, or multi-minute track IDs | **Standalone `folo-vision` (`FoloV2Model`) + classical tracker (Kalman / SORT / ByteTrack)** | Faster single-frame latency (`1,154` vs `863` FPS F16 at `256×256` for Nano), zero dynamics VRAM/training data overhead, finer pixel-level small-object recall, and explicit track ID assignment (which FOLO-Omni does not emit). |
+| Short-horizon severe occlusion, motion blur, transient blackout, or low-light dropout | **`FoloOmniModel` (`TemporalDetectEngine`, `fusion = ON`)** | `PredictiveFusionGate` recovers occluded/degraded detections from scene-consistent learned dynamics (`+0.2209` mAP@0.50 on Severity-3 occlusion in `arena`) rather than blind box-only extrapolation. |
+| Nonlinear or interaction-driven dynamics (bounces, collisions, braking/steering) | **`FoloOmniModel` / `LatentOmniModel`** | Learned visual physics models sudden velocity/heading changes that break linear constant-velocity Kalman trackers. |
+| Anticipatory `t + 1..H` box forecasting or closed-loop action-conditioned planning / RL | **`FoloOmniModel` (`OmniRolloutEngine`, `OmniPlanner`, `OmniRlTrainer`)** | Decodes future boxes directly from `FuturePyramid` with zero pixel re-encoding and evaluates counterfactual action branches on the shared backbone. |
+
 ## Related docs
 
 - [crates/folo-omni/README.md](../crates/folo-omni/README.md): crate module map and test suites.
