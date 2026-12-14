@@ -131,13 +131,19 @@ impl Out {
 
     /// Emits one compact JSON line on stdout in `--json` mode (with clean floats).
     pub fn record<T: Serialize>(&self, value: &T) {
+        let _ = self.try_record(value);
+    }
+
+    /// Write and flush a record, allowing streaming producers to notice a closed reader.
+    pub(crate) fn try_record<T: Serialize>(&self, value: &T) -> std::io::Result<()> {
         if self.json {
-            let Ok(value) = folo_api::json::to_value(value) else { return };
+            let value = folo_api::json::to_value(value)?;
             let mut stdout = std::io::stdout().lock();
-            let _ = serde_json::to_writer(&mut stdout, &value);
-            let _ = writeln!(stdout);
-            let _ = stdout.flush();
+            serde_json::to_writer(&mut stdout, &value)?;
+            writeln!(stdout)?;
+            stdout.flush()?;
         }
+        Ok(())
     }
 
     /// Reports an error: JSON envelope on stdout in `--json` mode, human text on stderr always.

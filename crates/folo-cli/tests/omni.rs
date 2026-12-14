@@ -2,6 +2,8 @@
 //! `bench`, `export`) and `folo describe omni` on deterministic CPU (`tiny-test`, `32x32`) fixtures.
 
 mod common;
+#[path = "omni/stream.rs"]
+mod stream;
 
 use std::path::Path;
 
@@ -68,6 +70,8 @@ fn describe_omni_covers_every_subcommand_and_flag() {
             "model",
             "image",
             "frames",
+            "stdin_rgb24",
+            "reset_tags",
             "dataset",
             "predictive_fusion",
             "anticipate",
@@ -133,6 +137,7 @@ fn describe_omni_covers_every_subcommand_and_flag() {
         varr(&d["args"]).iter().find(|a| vs(&a["name"]) == n).unwrap().clone()
     };
     assert_match(&arg(&train, "rare_class_oversample"), json!({"bounds": {"minimum": 1, "maximum": 16}}));
+    assert_match(&arg(&detect, "reset_tags"), json!({"requires": ["--stdin-rgb24"]}));
     for (desc, name) in [
         (&train, "val_every"),
         (&detect, "anticipate"),
