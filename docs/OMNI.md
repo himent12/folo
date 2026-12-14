@@ -1403,6 +1403,16 @@ Full hill-climb breakdown (Tensor-Core F16 `256×256` detection at **862.6 FPS**
 at **2.21× lower latency** and doubling `breakout` reflex Actor return to **+1.000** at **232.3 Hz**):
 [examples/omni-arena/README.md](https://github.com/himent12/folo-examples/blob/main/omni-arena/README.md).
 
+### Long-horizon occlusion memory benchmark (`folo_bench::omni::long_memory`)
+
+To evaluate multi-second object permanence beyond short context windows (`1, 5, 10, and 30 seconds` at 30 FPS: default
+horizons `[30, 150, 300, 900]` frames), use `folo_bench::omni::evaluate_long_memory` with `LongMemoryConfig` and either
+a direct `LongMemoryEntry` implementation or `OmniEntryLongMemoryAdapter` (which wraps any `OmniEntry` with
+`ByteTracker`; note that `ByteTracker::update` emits only active tracks matched on the current frame, so entries that
+emit coasted hidden-object tracks should implement `LongMemoryEntry` directly). See
+[BENCH.md](BENCH.md#long-horizon-occlusion-memory-benchmark-folo_benchomnilong_memory) for metric definitions,
+anti-shortcut guarantees, and held-out seed guidance.
+
 ## Real-world readiness & operational limits
 
 The benchmarks above measure controlled 2-D simulators and single-domain video. Deploying `FoloOmniModel` or

@@ -339,6 +339,33 @@ carries its own `WORLD_BENCH_ENGINE_VERSION` (independent from detection `ENGINE
 JSON safety (including `config.policy`), and computes a bit-exact 128-bit `fingerprint()` pinned across Linux, Windows,
 and rayon thread counts in `crates/folo-bench/tests/world_bench.rs`.
 
+### Long-horizon occlusion memory benchmark (`folo_bench::omni::long_memory`)
+For multi-second object permanence (1, 5, 10, and 30 seconds at 30 FPS: default horizons `[30, 150, 300, 900]` frames),
+`folo_bench::omni::evaluate_long_memory` grades any stateful [`LongMemoryEntry`](../crates/folo-bench/src/omni/long_memory/mod.rs)
+(or any `OmniEntry` wrapped with `OmniEntryLongMemoryAdapter`) across paired-layout episodes under target-independent
+static occluders (`FixedCurtain` covering `[W/4, 3W/4)` or `FullBlackout` covering `[0, W)`) and two continuous regimes
+(`StationaryHidden` and `MovingBehindOccluder`, both using shared-class `class_id = 0` instances and a post-occlusion
+distractor so single-frame class or rank-order shortcuts cannot game re-ID):
+
+- **`in_occlusion_recall_iou50`** (denominator: `occluded_target_samples` — fully-occluded target-frame observations
+  100% inside `occluder_rect`): requires matching each hidden target at IoU >= 0.50 **with its exact pre-occlusion
+  native `track_id`**, capping predictions to `MAX_LONG_MEMORY_PREDS_PER_FRAME = 100` and rejecting zero-score boxes.
+- **`in_occlusion_map50`**: `folo_vision::Evaluator` `mAP@0.50` across all occluded frames, penalizing false-positive
+  box spam during invisibility.
+- **`reappearance_reid_rate`** (denominator: `reappear_target_samples` — persistent pre-occlusion targets across
+  reappearance frames): fraction retaining their exact pre-occlusion native `track_id` upon reappearance.
+- **`reappearance_map50`**: `mAP@0.50` across all visible targets on reappearance frames (including newly appearing
+  distractors).
+- **`mean_occlusion_center_err_norm`**: conditional normalized centroid drift over identity-matched occluded detections
+  (`None` when no occluded targets match).
+- **`half_life_frames`**: linearly interpolated duration where `reappearance_reid_rate` first falls below `0.50`
+  starting from `>= 0.50` at the shortest horizon (`None` when always `>= 0.50` or already `< 0.50`).
+
+Three reference baselines anchor the curve (`StatelessMemoryBaseline`, `ShortBufferMemoryBaseline` with default
+`max_age = 30`, and `PersistentSlotOracleBaseline`). Because `generate_long_memory_episode` is exported for reproducible
+public-seed testing, held-out evaluations against external models should supply evaluator-owned `LongMemoryConfig::seed`
+values.
+
 ## Limits
 - Detection benchmarks in Studio / Desktop / `/api/bench` cover boxes only: no masks, keypoints or classification benchmarks yet (world-model rollouts are graded via `folo_bench::world`).
 - Up to 5000 images and 80 classes per benchmark.
