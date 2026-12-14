@@ -3,11 +3,12 @@ mod common;
 use common::{fep_header, world_manifest};
 use folo_data::Image;
 use folo_data::check::Severity;
+use folo_data::dataset::Split;
 use folo_data::world::{
-    DoneFlag, EpisodeWrite, FepWriter, FrameCodec, SceneCut, SceneCutConfig, SceneCutDetector, ShotSpan,
-    WORLD_MANIFEST_FILE, WorldCheckKind, WorldCheckOptions, WorldSplits, WorldStorage, check_world,
-    detect_dataset_scene_cuts, detect_scene_cuts, encode_frame, frame_hist_delta, frame_l1_delta, open_world,
-    split_into_shots,
+    ActionSpace, DoneFlag, EpisodeTransitions, EpisodeWrite, FepWriter, FrameCodec, InMemoryEpisode,
+    InMemoryWorldDataset, SceneCut, SceneCutConfig, SceneCutDetector, ShotSpan, WORLD_MANIFEST_FILE,
+    WorldCheckKind, WorldCheckOptions, WorldSplits, WorldStorage, check_world, detect_dataset_scene_cuts,
+    detect_scene_cuts, encode_frame, frame_hist_delta, frame_l1_delta, open_world, split_into_shots,
 };
 use folo_test_support::TestDir;
 
@@ -185,8 +186,19 @@ fn adaptive_ratio_suppresses_high_motion_false_cuts_while_catching_hard_cuts() {
 fn split_into_shots_preserves_boundaries_and_drops_tiny_fragments() {
     let mk = |idx: usize| SceneCut { frame_index: idx, l1_delta: 0.7, hist_delta: 0.8, score: 0.75 };
 
-    // Empty sequence -> empty spans.
+    // Empty sequence -> empty spans; single frame & `min_frames == 0` handled cleanly.
     assert!(split_into_shots(0, &[], 1).is_empty());
+    assert!(split_into_shots(0, &[], 0).is_empty());
+    assert_eq!(split_into_shots(1, &[], 1), vec![ShotSpan { start_frame: 0, end_frame_exclusive: 1 }]);
+    assert_eq!(split_into_shots(1, &[], 0), vec![ShotSpan { start_frame: 0, end_frame_exclusive: 1 }]);
+    assert!(split_into_shots(1, &[], 2).is_empty());
+    assert_eq!(
+        split_into_shots(5, &[mk(2)], 0),
+        vec![
+            ShotSpan { start_frame: 0, end_frame_exclusive: 2 },
+            ShotSpan { start_frame: 2, end_frame_exclusive: 5 },
+        ]
+    );
 
     // No cuts -> single span if >= min_frames.
     assert_eq!(split_into_shots(10, &[], 4), vec![ShotSpan { start_frame: 0, end_frame_exclusive: 10 }]);
@@ -408,4 +420,172 @@ fn check_world_scene_cuts_work_on_loose_frames_and_headers_only_mode() {
     assert_eq!(rep.issues[0].kind, WorldCheckKind::SceneCut);
     assert_eq!(rep.issues[0].episode_id.as_deref(), Some("ep_loose_cut"));
     assert!(rep.issues[0].message.contains("[4]"), "{}", rep.issues[0].message);
+}
+
+#[test]
+fn check_world_scene_cut_resumes_after_size_change_and_corrupt_frames() {
+    let dir = TestDir::new("world-scene-cut-resume");
+
+    // Episode A: size change at frame 1 (24x24 black -> 32x32 black -> 32x32 white).
+    // Checker must warn about incomplete coverage, reseed on frame 1, and detect cut at frame [2].
+    let ep_a = dir.join("episodes/train/ep_size_change");
+    let fa = ep_a.join("frames");
+    std::fs::create_dir_all(&fa).unwrap();
+    folo_data::write_image(&Image::new(24, 24, [0, 0, 0]), &fa.join("0000.png"), folo_data::ImageFormat::Png)
+        .unwrap();
+    folo_data::write_image(&Image::new(32, 32, [0, 0, 0]), &fa.join("0001.png"), folo_data::ImageFormat::Png)
+        .unwrap();
+    folo_data::write_image(
+        &Image::new(32, 32, [255, 255, 255]),
+        &fa.join("0002.png"),
+        folo_data::ImageFormat::Png,
+    )
+    .unwrap();
+    std::fs::write(
+        ep_a.join("steps.jsonl"),
+        "{\"action\":0,\"reward\":0.0,\"done\":0}\n{\"action\":1,\"reward\":0.0,\"done\":0}\n",
+    )
+    .unwrap();
+
+    // Episode B: corrupt PNG at frame 1, followed by black -> white cut at frame [3].
+    let ep_b = dir.join("episodes/train/ep_corrupt_mid");
+    let fb = ep_b.join("frames");
+    std::fs::create_dir_all(&fb).unwrap();
+    folo_data::write_image(&Image::new(24, 24, [0, 0, 0]), &fb.join("0000.png"), folo_data::ImageFormat::Png)
+        .unwrap();
+    std::fs::write(fb.join("0001.png"), b"not-a-valid-png").unwrap();
+    folo_data::write_image(&Image::new(24, 24, [0, 0, 0]), &fb.join("0002.png"), folo_data::ImageFormat::Png)
+        .unwrap();
+    folo_data::write_image(
+        &Image::new(24, 24, [255, 255, 255]),
+        &fb.join("0003.png"),
+        folo_data::ImageFormat::Png,
+    )
+    .unwrap();
+    std::fs::write(
+        ep_b.join("steps.jsonl"),
+        "{\"action\":0,\"reward\":0.0,\"done\":0}\n{\"action\":1,\"reward\":0.0,\"done\":0}\n{\"action\":0,\"reward\":0.0,\"done\":0}\n",
+    )
+    .unwrap();
+
+    world_manifest(
+        WorldStorage::Frames,
+        FrameCodec::Png,
+        [24, 24],
+        &["left", "right"],
+        true,
+        WorldSplits { train: vec!["episodes/train".into()], val: Vec::new(), test: Vec::new() },
+    )
+    .write_to(&dir.join(WORLD_MANIFEST_FILE))
+    .unwrap();
+
+    // With `verify_frames: false`, neither size change nor unreadable frame may stay silent,
+    // and cuts after reseeding must preserve original episode indices ([2] and [3]).
+    let opts_no_verify = WorldCheckOptions {
+        verify_frames: false,
+        verify_digests: false,
+        check_scene_cuts: Some(SceneCutConfig::default()),
+    };
+    let rep = check_world(dir.path(), &opts_no_verify).unwrap();
+    assert!(!rep.is_clean(), "incomplete coverage and cuts must be reported");
+    assert!(
+        rep.issues.iter().any(|i| i.episode_id.as_deref() == Some("ep_size_change")
+            && i.kind == WorldCheckKind::Other
+            && i.message.contains("frame 1")),
+        "expected size-change warning for ep_size_change: {:?}",
+        rep.issues
+    );
+    assert!(
+        rep.issues.iter().any(|i| i.episode_id.as_deref() == Some("ep_size_change")
+            && i.kind == WorldCheckKind::SceneCut
+            && i.message.contains("[2]")),
+        "expected cut at original frame [2] after size-change reseed: {:?}",
+        rep.issues
+    );
+    assert!(
+        rep.issues.iter().any(|i| i.episode_id.as_deref() == Some("ep_corrupt_mid")
+            && i.kind == WorldCheckKind::Other
+            && i.message.contains("frame 1")),
+        "expected unreadable-frame warning for ep_corrupt_mid: {:?}",
+        rep.issues
+    );
+    assert!(
+        rep.issues.iter().any(|i| i.episode_id.as_deref() == Some("ep_corrupt_mid")
+            && i.kind == WorldCheckKind::SceneCut
+            && i.message.contains("[3]")),
+        "expected cut at original frame [3] after corrupt-frame reseed: {:?}",
+        rep.issues
+    );
+}
+
+#[test]
+fn detect_dataset_scene_cuts_handles_empty_episode_and_png_fallback() {
+    // 1. Empty 0-frame episode in InMemoryWorldDataset must not panic.
+    let space = ActionSpace::Discrete { names: vec!["a".into(), "b".into()] };
+    let mem = InMemoryWorldDataset {
+        split: Split::Train,
+        action_space: space,
+        fps: 30.0,
+        resolution: [24, 24],
+        has_rewards: false,
+        has_dones: false,
+        episodes: vec![InMemoryEpisode {
+            id: "ep_empty".into(),
+            frames: Vec::new(),
+            transitions: EpisodeTransitions {
+                actions_discrete: Vec::new(),
+                actions_continuous: Vec::new(),
+                rewards: None,
+                dones: None,
+            },
+            meta_json: None,
+        }],
+    };
+    let empty_cuts = detect_dataset_scene_cuts(&mem, &SceneCutConfig::default()).unwrap();
+    assert_eq!(empty_cuts, vec![("ep_empty".to_string(), Vec::new())]);
+
+    // 2. Non-RawRgb24 packed shard (PNG) exercises `get_frame` decode fallback cleanly.
+    let dir = TestDir::new("world-scene-cut-png-fep");
+    std::fs::create_dir_all(dir.join("shards")).unwrap();
+    let mut imgs: Vec<Image> = (0..4).map(|t| venue_cool(24, 24, 2 + t, 8)).collect();
+    imgs.extend((0..4).map(|t| venue_warm(24, 24, 2 + t, 10)));
+    let encoded: Vec<Vec<u8>> =
+        imgs.iter().map(|img| encode_frame(img, FrameCodec::Png, 90).unwrap()).collect();
+    let actions: Vec<u32> = (0..7).map(|i| (i % 2) as u32).collect();
+    let rewards = vec![0.0f32; 7];
+    let dones = vec![DoneFlag::Running; 7];
+
+    let shard_path = dir.join("shards/train-0000.fep");
+    {
+        let mut w = FepWriter::create(&shard_path, fep_header(FrameCodec::Png, false, 2, 24, 24)).unwrap();
+        w.write_episode(&EpisodeWrite {
+            id: "ep_png",
+            width: 24,
+            height: 24,
+            frames: &encoded,
+            actions_discrete: &actions,
+            actions_continuous: &[],
+            rewards: Some(&rewards),
+            dones: Some(&dones),
+            meta_json: None,
+        })
+        .unwrap();
+        w.finish().unwrap();
+    }
+    world_manifest(
+        WorldStorage::Packed,
+        FrameCodec::Png,
+        [24, 24],
+        &["left", "right"],
+        true,
+        WorldSplits { train: vec!["shards/train-0000.fep".into()], val: Vec::new(), test: Vec::new() },
+    )
+    .write_to(&dir.join(WORLD_MANIFEST_FILE))
+    .unwrap();
+    let loaded = open_world(dir.path()).unwrap();
+    let cuts = detect_dataset_scene_cuts(&loaded.train, &SceneCutConfig::default()).unwrap();
+    assert_eq!(cuts.len(), 1);
+    assert_eq!(cuts[0].0, "ep_png");
+    assert_eq!(cuts[0].1.len(), 1);
+    assert_eq!(cuts[0].1[0].frame_index, 4);
 }

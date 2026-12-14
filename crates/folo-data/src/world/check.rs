@@ -45,12 +45,12 @@ pub enum WorldCheckKind {
     CrossSplitLeakage,
     /// A split's actions are degenerate (all identical / zero variance).
     DegenerateActions,
-    /// An episode contains one or more suspected hard scene cuts (camera/shot switches).
-    SceneCut,
     /// A referenced shard or split directory is missing.
     MissingFile,
     /// Other diagnostic issue.
     Other,
+    /// An episode contains one or more suspected hard scene cuts (camera/shot switches).
+    SceneCut,
 }
 
 impl WorldCheckKind {
@@ -119,7 +119,6 @@ pub struct WorldCheckOptions {
     /// Verify the 64-bit FNV-1a payload digest of every `.fep` shard (default `true`).
     pub verify_digests: bool,
     /// Optional shot-boundary / scene-cut check streamed per episode (default `None`).
-    #[serde(default)]
     pub check_scene_cuts: Option<SceneCutConfig>,
 }
 
@@ -370,10 +369,10 @@ impl<'a> CheckCtx<'a> {
             self.report.episodes_checked += 1;
             self.record_id_dupes(&ep_id, path);
 
-            let mut cut_ok = self.cut_detector.is_some();
             if let Some(det) = self.cut_detector.as_mut() {
                 det.reset();
             }
+            let codec = shard.header().codec;
             let mut ep_cuts = Vec::new();
             let mut content_hash = 0xcbf2_9ce4_8422_2325u64;
             for f in 0..block.num_frames {
@@ -381,29 +380,110 @@ impl<'a> CheckCtx<'a> {
                 match block.frame_bytes(f) {
                     Ok(raw) => {
                         content_hash = fnv1a_update(content_hash, raw);
-                        let need_cut = cut_ok && self.cut_detector.is_some();
+                        let need_cut = self.cut_detector.is_some();
                         if self.opts.verify_frames || need_cut {
-                            if !self.opts.verify_frames && shard.header().codec == FrameCodec::RawRgb24 {
-                                if let Some(det) = self.cut_detector.as_mut() {
-                                    match det.push_rgb24(block.width, block.height, raw) {
-                                        Ok(Some(cut)) => ep_cuts.push(cut.frame_index),
-                                        Ok(None) => {}
-                                        Err(_) => cut_ok = false,
+                            if codec == FrameCodec::RawRgb24 {
+                                let expected = (block.width as usize)
+                                    .checked_mul(block.height as usize)
+                                    .and_then(|n| n.checked_mul(3));
+                                let raw_err = match expected {
+                                    None => Some("raw frame dimensions overflow".to_string()),
+                                    Some(exp) if raw.len() != exp => Some(format!(
+                                        "raw rgb24 frame has {} bytes, expected {exp} ({}x{}x3)",
+                                        raw.len(),
+                                        block.width,
+                                        block.height
+                                    )),
+                                    Some(_) => None,
+                                };
+                                if let Some(err_msg) = raw_err {
+                                    if self.opts.verify_frames {
+                                        self.push(
+                                            WorldCheckKind::CorruptFrame,
+                                            Some(&ep_id),
+                                            path,
+                                            format!("episode `{ep_id}` frame {f}: {err_msg}"),
+                                            None,
+                                        );
+                                    }
+                                    if let Some(det) = self.cut_detector.as_mut() {
+                                        det.reset();
+                                        self.push(
+                                            WorldCheckKind::Other,
+                                            Some(&ep_id),
+                                            path,
+                                            format!(
+                                                "episode `{ep_id}` frame {f}: scene-cut check skipped malformed frame ({err_msg})"
+                                            ),
+                                            None,
+                                        );
+                                    }
+                                } else {
+                                    let cut_err = if let Some(det) = self.cut_detector.as_mut() {
+                                        match det.push_rgb24(block.width, block.height, raw) {
+                                            Ok(Some(_)) => {
+                                                ep_cuts.push(f);
+                                                None
+                                            }
+                                            Ok(None) => None,
+                                            Err(e) => {
+                                                det.reset();
+                                                let _ = det.push_rgb24(block.width, block.height, raw);
+                                                Some(e.to_string())
+                                            }
+                                        }
+                                    } else {
+                                        None
+                                    };
+                                    if let Some(err_msg) = cut_err {
+                                        self.push(
+                                            WorldCheckKind::Other,
+                                            Some(&ep_id),
+                                            path,
+                                            format!(
+                                                "episode `{ep_id}` frame {f}: scene-cut check reset ({err_msg})"
+                                            ),
+                                            None,
+                                        );
                                     }
                                 }
                             } else {
-                                match shard.decode_frame(ep, f) {
+                                match crate::world::shard::decode_frame_bytes(
+                                    raw,
+                                    codec,
+                                    block.width,
+                                    block.height,
+                                ) {
                                     Ok(img) => {
-                                        if need_cut && let Some(det) = self.cut_detector.as_mut() {
+                                        let cut_err = if let Some(det) = self.cut_detector.as_mut() {
                                             match det.push(&img) {
-                                                Ok(Some(cut)) => ep_cuts.push(cut.frame_index),
-                                                Ok(None) => {}
-                                                Err(_) => cut_ok = false,
+                                                Ok(Some(_)) => {
+                                                    ep_cuts.push(f);
+                                                    None
+                                                }
+                                                Ok(None) => None,
+                                                Err(e) => {
+                                                    det.reset();
+                                                    let _ = det.push(&img);
+                                                    Some(e.to_string())
+                                                }
                                             }
+                                        } else {
+                                            None
+                                        };
+                                        if let Some(err_msg) = cut_err {
+                                            self.push(
+                                                WorldCheckKind::Other,
+                                                Some(&ep_id),
+                                                path,
+                                                format!(
+                                                    "episode `{ep_id}` frame {f}: scene-cut check reset ({err_msg})"
+                                                ),
+                                                None,
+                                            );
                                         }
                                     }
                                     Err(e) => {
-                                        cut_ok = false;
                                         if self.opts.verify_frames {
                                             self.push(
                                                 WorldCheckKind::CorruptFrame,
@@ -413,13 +493,24 @@ impl<'a> CheckCtx<'a> {
                                                 None,
                                             );
                                         }
+                                        if let Some(det) = self.cut_detector.as_mut() {
+                                            det.reset();
+                                            self.push(
+                                                WorldCheckKind::Other,
+                                                Some(&ep_id),
+                                                path,
+                                                format!(
+                                                    "episode `{ep_id}` frame {f}: scene-cut check skipped unreadable frame ({e})"
+                                                ),
+                                                None,
+                                            );
+                                        }
                                     }
                                 }
                             }
                         }
                     }
                     Err(e) => {
-                        cut_ok = false;
                         self.push(
                             WorldCheckKind::CorruptFrame,
                             Some(&ep_id),
@@ -427,6 +518,18 @@ impl<'a> CheckCtx<'a> {
                             format!("episode `{ep_id}` frame {f}: {e}"),
                             None,
                         );
+                        if let Some(det) = self.cut_detector.as_mut() {
+                            det.reset();
+                            self.push(
+                                WorldCheckKind::Other,
+                                Some(&ep_id),
+                                path,
+                                format!(
+                                    "episode `{ep_id}` frame {f}: scene-cut check skipped unreadable frame ({e})"
+                                ),
+                                None,
+                            );
+                        }
                     }
                 }
             }
@@ -558,36 +661,65 @@ impl<'a> CheckCtx<'a> {
                 );
                 continue;
             }
-            let mut cut_ok = self.cut_detector.is_some();
             if let Some(det) = self.cut_detector.as_mut() {
                 det.reset();
             }
             let mut ep_cuts = Vec::new();
             let mut content_hash = 0xcbf2_9ce4_8422_2325u64;
-            for f in &frames {
+            for (frame_idx, f) in frames.iter().enumerate() {
                 self.report.frames_checked += 1;
                 if let Err(e) = crate::guard::check(f) {
-                    cut_ok = false;
                     self.push(WorldCheckKind::CorruptFrame, Some(&ep_id), f, e.to_string(), None);
+                    if let Some(det) = self.cut_detector.as_mut() {
+                        det.reset();
+                        self.push(
+                            WorldCheckKind::Other,
+                            Some(&ep_id),
+                            f,
+                            format!(
+                                "episode `{ep_id}` frame {frame_idx}: scene-cut check skipped unreadable frame ({e})"
+                            ),
+                            None,
+                        );
+                    }
                     continue;
                 }
                 match std::fs::read(f) {
                     Ok(raw) => {
                         content_hash = fnv1a_update(content_hash, &raw);
-                        let need_cut = cut_ok && self.cut_detector.is_some();
+                        let need_cut = self.cut_detector.is_some();
                         if self.opts.verify_frames || need_cut {
                             match crate::image::decode(&raw) {
                                 Ok(img) => {
-                                    if need_cut && let Some(det) = self.cut_detector.as_mut() {
+                                    let cut_err = if let Some(det) = self.cut_detector.as_mut() {
                                         match det.push(&img) {
-                                            Ok(Some(cut)) => ep_cuts.push(cut.frame_index),
-                                            Ok(None) => {}
-                                            Err(_) => cut_ok = false,
+                                            Ok(Some(_)) => {
+                                                ep_cuts.push(frame_idx);
+                                                None
+                                            }
+                                            Ok(None) => None,
+                                            Err(e) => {
+                                                det.reset();
+                                                let _ = det.push(&img);
+                                                Some(e.to_string())
+                                            }
                                         }
+                                    } else {
+                                        None
+                                    };
+                                    if let Some(err_msg) = cut_err {
+                                        self.push(
+                                            WorldCheckKind::Other,
+                                            Some(&ep_id),
+                                            f,
+                                            format!(
+                                                "episode `{ep_id}` frame {frame_idx}: scene-cut check reset ({err_msg})"
+                                            ),
+                                            None,
+                                        );
                                     }
                                 }
                                 Err(e) => {
-                                    cut_ok = false;
                                     if self.opts.verify_frames {
                                         self.push(
                                             WorldCheckKind::CorruptFrame,
@@ -597,13 +729,36 @@ impl<'a> CheckCtx<'a> {
                                             None,
                                         );
                                     }
+                                    if let Some(det) = self.cut_detector.as_mut() {
+                                        det.reset();
+                                        self.push(
+                                            WorldCheckKind::Other,
+                                            Some(&ep_id),
+                                            f,
+                                            format!(
+                                                "episode `{ep_id}` frame {frame_idx}: scene-cut check skipped unreadable frame ({e})"
+                                            ),
+                                            None,
+                                        );
+                                    }
                                 }
                             }
                         }
                     }
                     Err(e) => {
-                        cut_ok = false;
                         self.push(WorldCheckKind::CorruptFrame, Some(&ep_id), f, e.to_string(), None);
+                        if let Some(det) = self.cut_detector.as_mut() {
+                            det.reset();
+                            self.push(
+                                WorldCheckKind::Other,
+                                Some(&ep_id),
+                                f,
+                                format!(
+                                    "episode `{ep_id}` frame {frame_idx}: scene-cut check skipped unreadable frame ({e})"
+                                ),
+                                None,
+                            );
+                        }
                     }
                 }
             }

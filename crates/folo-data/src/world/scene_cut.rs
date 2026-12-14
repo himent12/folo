@@ -38,7 +38,8 @@ pub struct SceneCutConfig {
     /// Minimum ratio against the recent local median frame delta, finite `>= 1.0` (default `2.5`).
     ///
     /// Suppresses false cuts in sustained high-motion footage when enough recent history exists,
-    /// while absolute hard cuts above `max(l1_threshold, 0.55)` still trigger unconditionally.
+    /// while absolute hard cuts above `max(l1_threshold, 0.55)` bypass only this adaptive ratio
+    /// gate (they still require `hist_threshold` and the `min_shot_len` cooldown).
     pub adaptive_ratio: f32,
     /// Minimum number of frames between consecutive detected cuts, `>= 1` (default `4`).
     ///
@@ -127,6 +128,11 @@ fn validate_rgb24(width: u32, height: u32, data: &[u8]) -> Result<usize> {
     let need = pixels
         .checked_mul(3)
         .ok_or_else(|| DataError::Config(format!("scene cut image byte size overflows: {width}x{height}")))?;
+    if (need as u64) > u64::MAX / 255 {
+        return Err(DataError::Config(format!(
+            "scene cut image byte size {need} exceeds 64-bit L1 accumulator bound"
+        )));
+    }
     if data.len() != need {
         return Err(DataError::Config(format!(
             "scene cut image buffer has {} bytes, expected {width}x{height}x3 ({need})",
@@ -373,6 +379,10 @@ pub fn detect_dataset_scene_cuts(
     for ep in 0..ds.len() {
         detector.reset();
         let n = ds.episode_len(ep);
+        if n == 0 {
+            out.push((ds.episode_id(ep).to_string(), Vec::new()));
+            continue;
+        }
         let [w, h] = ds.episode_resolution(ep);
         let expected_bytes = (w as usize).checked_mul(h as usize).and_then(|p| p.checked_mul(3));
         let mut ep_cuts = Vec::new();
