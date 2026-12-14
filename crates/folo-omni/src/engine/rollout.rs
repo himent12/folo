@@ -483,15 +483,43 @@ impl<M: OmniModel> OmniRolloutEngine<M> {
         &mut self,
         mode: AutonomousForecastMode,
     ) -> Result<(OmniRolloutStep, Option<Action>)> {
-        let Some(sampling) = mode
+        if mode
             .resolve(self.model.omni_model().action_prior.is_some(), "OmniRolloutEngine::step_autonomous")?
+            .is_none()
+        {
+            return Ok((self.step_unconditioned()?, None));
+        }
+        let (step, action_tensor) = self.step_autonomous_on_device(mode)?;
+        let predicted_action = action_tensor
+            .map(|t| {
+                decode_action_step_tensor(
+                    &t,
+                    &self.model.config().action,
+                    "OmniRolloutEngine::step_autonomous",
+                )
+                .map(|mut v| v.pop().expect("single action"))
+            })
+            .transpose()?;
+        Ok((step, predicted_action))
+    }
+
+    /// Device-resident autonomous step returning `(OmniRolloutStep, Option<Tensor>)` with zero
+    /// synchronous GPU→CPU readbacks (`wasm32` WebGPU safe).
+    pub fn step_autonomous_on_device(
+        &mut self,
+        mode: AutonomousForecastMode,
+    ) -> Result<(OmniRolloutStep, Option<Tensor>)> {
+        let Some(sampling) = mode.resolve(
+            self.model.omni_model().action_prior.is_some(),
+            "OmniRolloutEngine::step_autonomous_on_device",
+        )?
         else {
             return Ok((self.step_unconditioned()?, None));
         };
         let cfg = self.sample_cfg;
-        let (action_tensor, predicted_action) = {
+        let action_tensor = {
             let _ng = no_grad();
-            with_autocast(false, || -> Result<(Tensor, Action)> {
+            with_autocast(false, || -> Result<Tensor> {
                 let omni = self.model.omni_model();
                 let model_cfg = self.model.config();
                 let context_len = model_cfg.context_len;
@@ -516,18 +544,24 @@ impl<M: OmniModel> OmniRolloutEngine<M> {
                 ]));
                 let action_tensor =
                     prior_out.to_action_step_tensor(sampling, use_history, self.dtype, Some(&mut act_rng))?;
-                let action = decode_action_step_tensor(
-                    &action_tensor,
-                    &model_cfg.action,
-                    "OmniRolloutEngine::step_autonomous",
-                )?
-                .pop()
-                .expect("single action");
-                Ok((ensure_tight_dense(&action_tensor)?, action))
+                ensure_tight_dense(&action_tensor)
             })?
         };
-        let step = self.step_tensor_with_config(action_tensor, &cfg, true)?;
-        Ok((step, Some(predicted_action)))
+        let step = self.step_tensor_with_config(action_tensor.clone(), &cfg, true)?;
+        Ok((step, Some(action_tensor)))
+    }
+
+    /// Roll out `horizon` autonomous action-free steps strictly on-device (zero GPU→CPU readbacks).
+    pub fn rollout_autonomous_on_device(
+        &mut self,
+        horizon: usize,
+        mode: AutonomousForecastMode,
+    ) -> Result<Vec<(OmniRolloutStep, Option<Tensor>)>> {
+        let _ = mode.resolve(
+            self.model.omni_model().action_prior.is_some(),
+            "OmniRolloutEngine::rollout_autonomous_on_device",
+        )?;
+        (0..horizon).map(|_| self.step_autonomous_on_device(mode)).collect()
     }
 
     /// Roll out `horizon` autonomous action-free steps under `mode`.

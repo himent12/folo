@@ -423,6 +423,7 @@ impl OmniObjective {
                 &ctx_noisy,
                 need_cur_det,
                 need_prev_n3_det,
+                mcfg.object_prior || need_action_prior,
                 pixel_hw,
                 effective_prev_n3,
             )?;

@@ -38,12 +38,17 @@ pub enum ActionForecastSampling {
 }
 
 impl ActionForecastSampling {
-    /// Validate that any sampling temperature is finite and strictly positive.
+    /// Validate that any sampling temperature is finite, strictly positive, and safely bounded
+    /// against float overflow in both discrete and continuous sampling.
     pub fn validate(self, caller: &str) -> Result<()> {
         if let Self::Sample { temperature } = self {
             ensure_omni!(
-                temperature.is_finite() && temperature > 0.0,
-                "{caller}: temperature must be finite and > 0.0, got {temperature}"
+                temperature.is_finite()
+                    && temperature > 0.0
+                    && (1.0 / temperature).is_finite()
+                    && (temperature * ACTION_PRIOR_LOG_STD_MAX.exp()).is_finite()
+                    && temperature <= 1e6,
+                "{caller}: temperature must be finite, positive, and in supported range (<= 1e6), got {temperature}"
             );
         }
         Ok(())
@@ -110,14 +115,16 @@ impl ActionPriorOutput {
                     ActionForecastSampling::Sample { temperature } => {
                         let r = rng
                             .ok_or_else(|| OmniError::Invalid(format!("{C}: Sample mode requires an Rng")))?;
-                        let scaled = if (temperature - 1.0).abs() > 1e-7 {
-                            logits.mul_scalar(1.0 / temperature)?
-                        } else {
-                            logits.clone()
-                        };
-                        let u = Tensor::rand_uniform_on(scaled.dims(), 1e-6, 1.0 - 1e-6, DType::F32, dev, r)?;
+                        let u = Tensor::rand_uniform_on(logits.dims(), 1e-6, 1.0 - 1e-6, DType::F32, dev, r)?;
                         let gumbel = u.log()?.neg()?.log()?.neg()?;
-                        scaled.add(&gumbel)?
+                        // `argmax(logits + T * g)` is mathematically identical to `argmax(logits / T + g)`
+                        // for all `T > 0` while avoiding `1.0 / T` overflow at tiny temperatures.
+                        let noise = if (temperature - 1.0).abs() > 1e-7 {
+                            gumbel.mul_scalar(temperature)?
+                        } else {
+                            gumbel
+                        };
+                        logits.add(&noise)?
                     }
                 };
                 Ok(scores.argmax(1, use_history)?.to_dtype(DType::U32)?)
@@ -190,7 +197,18 @@ pub(crate) fn decode_action_step_tensor(
             };
             let ids = match cpu.dtype() {
                 DType::U32 => cpu.to_vec::<u32>()?,
-                DType::I64 => cpu.to_vec::<i64>()?.into_iter().map(|v| v as u32).collect(),
+                DType::I64 => cpu
+                    .to_vec::<i64>()?
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, v)| {
+                        u32::try_from(v).map_err(|_| {
+                            OmniError::Invalid(format!(
+                                "{caller}: decoded discrete action[{i}] = {v} out of range 0..{num_actions}"
+                            ))
+                        })
+                    })
+                    .collect::<Result<Vec<u32>>>()?,
                 dt => bail_omni!("{caller}: unexpected discrete action tensor dtype {dt}"),
             };
             for (i, &id) in ids.iter().enumerate() {
@@ -556,6 +574,62 @@ impl Module for ActionPriorHead {
                 f("mean_out", mean_out);
                 f("log_std_out", log_std_out);
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sampling_temperature_extremes_and_i64_decode_range_checks() {
+        for bad_t in [0.0f32, -0.5, f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 1e7] {
+            assert!(
+                ActionForecastSampling::Sample { temperature: bad_t }.validate("test").is_err(),
+                "temperature {bad_t} must be rejected"
+            );
+        }
+
+        // Tiny positive temperature (1e-20) must not overflow `1.0 / T` and must stay finite.
+        let logits = Tensor::from_slice(&[0.2f32, 1.5, -0.3, 0.1, 0.9, -0.2], [2, 3]).unwrap();
+        let disc_out = ActionPriorOutput::Discrete { logits };
+        let step_d = disc_out
+            .to_action_step_tensor(
+                ActionForecastSampling::Sample { temperature: 1e-20 },
+                false,
+                DType::F32,
+                Some(&mut Rng::seed(7)),
+            )
+            .unwrap();
+        assert_eq!(step_d.to_vec::<u32>().unwrap(), vec![1, 1]);
+
+        let mean = Tensor::from_slice(&[0.25f32, -0.5], [1, 2]).unwrap();
+        let log_std = Tensor::from_slice(&[0.0f32, 0.0], [1, 2]).unwrap();
+        let cont_out = ActionPriorOutput::Continuous { mean, log_std };
+        let step_c = cont_out
+            .to_action_step_tensor(
+                ActionForecastSampling::Sample { temperature: 1e-20 },
+                false,
+                DType::F32,
+                Some(&mut Rng::seed(8)),
+            )
+            .unwrap();
+        assert!(step_c.to_vec::<f32>().unwrap().iter().all(|v| v.is_finite()));
+
+        // `decode_action_step_tensor` must validate `I64` range strictly (no silent wraparound).
+        let disc_cfg = WorldActionConfig::Discrete { num_actions: 4 };
+        let ok_i64 = Tensor::from_vec(vec![0i64, 3i64], [2]).unwrap();
+        assert_eq!(
+            decode_action_step_tensor(&ok_i64, &disc_cfg, "test").unwrap(),
+            vec![Action::Discrete(0), Action::Discrete(3)]
+        );
+        for bad in [vec![-1i64, 0], vec![0, 4], vec![i64::MAX, 0], vec![i64::MIN, 0]] {
+            let t = Tensor::from_vec(bad.clone(), [2]).unwrap();
+            assert!(
+                decode_action_step_tensor(&t, &disc_cfg, "test").is_err(),
+                "out-of-range I64 {bad:?} must fail"
+            );
         }
     }
 }

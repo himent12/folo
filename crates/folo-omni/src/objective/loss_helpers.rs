@@ -8,7 +8,7 @@ use folo_vision::boxes::Xyxy;
 use folo_vision::loss::ImageTargets;
 use folo_world::WorldActionConfig;
 
-use crate::error::{OmniError, Result, bail_omni};
+use crate::error::{OmniError, Result, bail_omni, ensure_omni};
 use crate::model::action_prior::{ACTION_PRIOR_LOG_STD_MAX, ACTION_PRIOR_LOG_STD_MIN, ActionPriorOutput};
 
 const HALF_LN_TWO_PI: f32 = 0.918_938_5;
@@ -84,6 +84,7 @@ pub(super) fn apply_cfg_dropout(
     device: Device,
     rng: &mut Rng,
 ) -> Result<Tensor> {
+    ensure_omni!(context_len >= 1, "apply_current_action_dropout: context_len must be >= 1");
     if drop_prob <= 0.0 {
         return Ok(if action.device() == device { action.clone() } else { action.to_device(device)? });
     }
@@ -162,6 +163,7 @@ pub fn apply_current_action_dropout(
     device: Device,
     rng: &mut Rng,
 ) -> Result<Tensor> {
+    ensure_omni!(context_len >= 1, "apply_current_action_dropout: context_len must be >= 1");
     if drop_prob <= 0.0 {
         return Ok(if action.device() == device { action.clone() } else { action.to_device(device)? });
     }
@@ -188,7 +190,7 @@ pub fn apply_current_action_dropout(
                         Tensor::full_with([batch], num_actions as f64, action_dev.dtype(), device)?;
                     Ok(Tensor::stack(&[action_dev, null_act], 0)?.gather(0, &drop_idx)?.squeeze(0)?)
                 }
-                [b, l] if *b == batch && (*l == context_len || *l == 1) => {
+                [b, l] if *b == batch && *l >= 1 && (*l == context_len || *l == 1) => {
                     let drop_idx = to_dev(Tensor::from_vec(drop_u32, [1, batch, 1])?)?;
                     let last = action_dev.narrow(1, l - 1, 1)?;
                     let null_last =
@@ -207,23 +209,40 @@ pub fn apply_current_action_dropout(
             }
         }
         WorldActionConfig::Continuous { dim } => {
-            let keep: Vec<f32> = dropped.iter().map(|&d| if d { 0.0 } else { 1.0 }).collect();
             let dt = action_dev.dtype();
+            let drop_u32: Vec<u32> = dropped.iter().map(|&d| u32::from(d)).collect();
+            let to_dev_u32 =
+                |t: Tensor| -> Result<Tensor> { Ok(if device.is_cpu() { t } else { t.to_device(device)? }) };
             match *action_dev.dims() {
                 [b, d] if b == batch && (d == dim || d == dim + 1) => {
-                    let mask = match_dtype(&to_device_f32(&keep, [batch, 1], device)?, dt)?;
-                    let masked = action_dev.mul(&mask)?;
-                    Ok(if d == dim { Tensor::cat(&[masked, mask], 1)? } else { masked })
+                    let full = if d == dim {
+                        let ones = Tensor::full_with([batch, 1], 1.0, dt, device)?;
+                        Tensor::cat(&[action_dev, ones], 1)?
+                    } else {
+                        action_dev
+                    };
+                    let zeros = Tensor::zeros_with([batch, dim + 1], dt, device)?;
+                    let drop_idx = to_dev_u32(Tensor::from_vec(drop_u32, [1, batch, 1])?)?.broadcast_to([
+                        1,
+                        batch,
+                        dim + 1,
+                    ])?;
+                    Ok(Tensor::stack(&[full, zeros], 0)?.gather(0, &drop_idx)?.squeeze(0)?)
                 }
-                [b, l, d] if b == batch && (l == context_len || l == 1) && (d == dim || d == dim + 1) => {
+                [b, l, d]
+                    if b == batch && l >= 1 && (l == context_len || l == 1) && (d == dim || d == dim + 1) =>
+                {
                     let full = if d == dim {
                         let ones = Tensor::full_with([batch, l, 1], 1.0, dt, device)?;
                         Tensor::cat(&[action_dev, ones], 2)?
                     } else {
                         action_dev
                     };
-                    let mask = match_dtype(&to_device_f32(&keep, [batch, 1, 1], device)?, dt)?;
-                    let masked_last = full.narrow(1, l - 1, 1)?.mul(&mask)?;
+                    let last = full.narrow(1, l - 1, 1)?;
+                    let zeros = Tensor::zeros_with([batch, 1, dim + 1], dt, device)?;
+                    let drop_idx = to_dev_u32(Tensor::from_vec(drop_u32, [1, batch, 1, 1])?)?
+                        .broadcast_to([1, batch, 1, dim + 1])?;
+                    let masked_last = Tensor::stack(&[last, zeros], 0)?.gather(0, &drop_idx)?.squeeze(0)?;
                     if l == 1 {
                         Ok(masked_last)
                     } else {
@@ -298,8 +317,9 @@ pub(super) fn compute_action_prior_loss(
                 ),
             };
             let cur_f32 = cur.to_dtype(DType::F32)?;
-            let valid_f =
-                cur_f32.lt(&Tensor::full_with([batch], *num_actions as f64, DType::F32, device)?)?;
+            let ge_zero = cur_f32.ge(&Tensor::zeros_with([batch], DType::F32, device)?)?;
+            let lt_num = cur_f32.lt(&Tensor::full_with([batch], *num_actions as f64, DType::F32, device)?)?;
+            let valid_f = ge_zero.mul(&lt_num)?;
             let safe_idx = cur_f32
                 .clamp(0.0, num_actions.saturating_sub(1) as f32)?
                 .to_dtype(DType::U32)?
@@ -337,7 +357,19 @@ pub(super) fn compute_action_prior_loss(
             let log_std_c = match_dtype(log_std, DType::F32)?
                 .clamp(ACTION_PRIOR_LOG_STD_MIN, ACTION_PRIOR_LOG_STD_MAX)?;
             let inv_std = log_std_c.neg()?.exp()?;
-            let z = target.sub(&mean_f32)?.mul(&inv_std)?;
+            // Replace masked rows (`flag <= 0`) with detached `mean_f32` BEFORE residual subtraction
+            // so non-finite or overflow-prone masked payloads can never poison loss or gradients.
+            let safe_target = match &valid_opt {
+                Some(valid_f) => {
+                    let sel = valid_f
+                        .to_dtype(DType::U32)?
+                        .reshape([1, batch, 1])?
+                        .broadcast_to([1, batch, *dim])?;
+                    Tensor::stack(&[mean_f32.detach(), target], 0)?.gather(0, &sel)?.squeeze(0)?
+                }
+                None => target,
+            };
+            let z = safe_target.sub(&mean_f32)?.mul(&inv_std)?;
             let per_dim_nll = z.square()?.mul_scalar(0.5)?.add(&log_std_c)?.add_scalar(HALF_LN_TWO_PI)?;
             let per_sample = per_dim_nll.mean([1], false)?;
             match valid_opt {
@@ -378,4 +410,90 @@ pub(super) fn build_binary_one_hot_weighted(
     let col0 = is_done.rsub_scalar(1.0)?;
     let col1 = if pos_weight == 1.0 { is_done } else { is_done.mul_scalar(pos_weight)? };
     Ok(Tensor::cat(&[col0, col1], 1)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use folo_core::testing::{GradCheck, grad_check_with};
+
+    #[test]
+    fn action_prior_loss_discrete_masked_negative_and_all_null_hand_checked() {
+        let cfg = WorldActionConfig::Discrete { num_actions: 3 };
+        let logits = Tensor::from_slice(&[1.0f32, 2.0, 0.0, 3.0, -1.0, 0.5, 0.2, 0.4, 0.6], [3, 3]).unwrap();
+        // Row 0: valid (1), Row 1: negative I64 (-1 -> masked), Row 2: null token (3 -> masked).
+        let act_i64 = Tensor::from_vec(vec![1i64, -1i64, 3i64], [3]).unwrap();
+        let pred = ActionPriorOutput::Discrete { logits: logits.clone() };
+        let loss = compute_action_prior_loss(&pred, &act_i64, &cfg, 3, 1, Device::Cpu).unwrap();
+        let got = loss.to_vec::<f32>().unwrap()[0];
+        let lse = (1.0f32.exp() + 2.0f32.exp() + 0.0f32.exp()).ln();
+        let want = lse - 2.0;
+        assert!((got - want).abs() < 1e-5, "discrete masked loss: got {got}, want {want}");
+
+        // All-null batch must yield exact finite 0.0 (zero NaN).
+        let all_null = Tensor::from_vec(vec![-2i64, 3i64, 99i64], [3]).unwrap();
+        let zero_loss = compute_action_prior_loss(&pred, &all_null, &cfg, 3, 1, Device::Cpu).unwrap();
+        assert_eq!(zero_loss.to_vec::<f32>().unwrap()[0], 0.0);
+
+        // Gradient check verifies masked rows have exact zero gradient while valid row matches finite diff.
+        let logits_rg = logits.requires_grad_();
+        let gc = GradCheck { eps: 5e-3, rtol: 2e-2, atol: 2e-3, max_checks: 9, seed: 8801 };
+        grad_check_with(
+            |ins| {
+                let p = ActionPriorOutput::Discrete { logits: ins[0].clone() };
+                Ok(compute_action_prior_loss(&p, &act_i64, &cfg, 3, 1, Device::Cpu).unwrap())
+            },
+            &[logits_rg],
+            &gc,
+        )
+        .expect("discrete masked action_prior loss grad_check");
+    }
+
+    #[test]
+    fn action_prior_loss_continuous_masked_nan_and_huge_payload_safe_and_hand_checked() {
+        let cfg = WorldActionConfig::Continuous { dim: 2 };
+        let mean = Tensor::from_slice(&[0.5f32, -0.25, 0.1, 0.2, -0.3, 0.4], [3, 2]).unwrap();
+        let log_std = Tensor::from_slice(&[0.0f32, 0.0, 0.2, -0.1, 0.3, -0.4], [3, 2]).unwrap();
+        // Row 0 valid (flag=1.0), Row 1 masked with NaN payload (flag=0.0), Row 2 masked with 1e30 payload (flag=0.0).
+        let act =
+            Tensor::from_slice(&[1.5f32, 0.75, 1.0, f32::NAN, f32::INFINITY, 0.0, 1e30, -1e30, 0.0], [3, 3])
+                .unwrap();
+        let pred = ActionPriorOutput::Continuous { mean: mean.clone(), log_std: log_std.clone() };
+        let loss = compute_action_prior_loss(&pred, &act, &cfg, 3, 1, Device::Cpu).unwrap();
+        let got = loss.to_vec::<f32>().unwrap()[0];
+        // Row 0: z = [(1.5 - 0.5)/1, (0.75 - (-0.25))/1] = [1.0, 1.0]; per_dim = 0.5 + 0 + HALF_LN_TWO_PI.
+        let want = 0.5 + HALF_LN_TWO_PI;
+        assert!(got.is_finite() && (got - want).abs() < 1e-5, "cont masked loss: got {got}, want {want}");
+
+        // Backward through masked NaN/1e30 rows must produce finite zero grads on rows 1 & 2 and exact grads on row 0.
+        let mean_rg = mean.clone().requires_grad_();
+        let ls_rg = log_std.clone().requires_grad_();
+        let p_rg = ActionPriorOutput::Continuous { mean: mean_rg.clone(), log_std: ls_rg.clone() };
+        let l_rg = compute_action_prior_loss(&p_rg, &act, &cfg, 3, 1, Device::Cpu).unwrap();
+        let grads = l_rg.backward().unwrap();
+        let gm = grads.get(&mean_rg).unwrap().to_vec::<f32>().unwrap();
+        let gl = grads.get(&ls_rg).unwrap().to_vec::<f32>().unwrap();
+        assert!(gm.iter().all(|v| v.is_finite()), "mean grad has non-finite: {gm:?}");
+        assert!(gl.iter().all(|v| v.is_finite()), "log_std grad has non-finite: {gl:?}");
+        assert!((gm[0] - (-0.5)).abs() < 1e-5 && (gm[1] - (-0.5)).abs() < 1e-5);
+        assert!(gm[2..].iter().all(|&v| v == 0.0), "masked mean grads must be zero: {gm:?}");
+        assert!(gl[2..].iter().all(|&v| v == 0.0), "masked log_std grads must be zero: {gl:?}");
+
+        // All-null continuous batch with NaN/Inf payloads must yield exact finite 0.0.
+        let all_null =
+            Tensor::from_slice(&[f32::NAN, 1e30, 0.0, f32::NEG_INFINITY, -1e30, 0.0, 0.0, 0.0, 0.0], [3, 3])
+                .unwrap();
+        let zero_loss = compute_action_prior_loss(&pred, &all_null, &cfg, 3, 1, Device::Cpu).unwrap();
+        assert_eq!(zero_loss.to_vec::<f32>().unwrap()[0], 0.0);
+    }
+
+    #[test]
+    fn current_action_dropout_rejects_zero_context_len() {
+        let cfg = WorldActionConfig::Discrete { num_actions: 4 };
+        let act = Tensor::from_vec(vec![0u32, 1], [2]).unwrap();
+        assert!(
+            apply_current_action_dropout(&act, &cfg, 2, 0, 0.0, Device::Cpu, &mut Rng::seed(1)).is_err(),
+            "context_len == 0 must fail even when drop_prob == 0.0"
+        );
+    }
 }

@@ -764,7 +764,7 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
         let saved = self.rollout.fork_state();
         let res = (0..horizon)
             .map(|idx| {
-                let (step, _) = self.rollout.step_autonomous(mode)?;
+                let (step, _) = self.rollout.step_autonomous_on_device(mode)?;
                 let detections =
                     step.anticipated_detections(self.rollout.omni_model(), &self.nms, self.iou_alpha)?;
                 let (reward, done_prob) = step.reward_and_done_prob()?;

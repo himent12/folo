@@ -443,6 +443,7 @@ pub(super) fn apply_self_forcing(
     }
 
     let mut prev_n3_cache: Option<PrevN3Cache> = None;
+    let mut cur_act_window: Option<Tensor> = None;
     let use_prior = model.object_prior.is_some();
 
     for step in 0..k_steps {
@@ -454,17 +455,18 @@ pub(super) fn apply_self_forcing(
             .filter_map(|(bi, &m)| (m > 0.0).then_some(bi as u32))
             .collect();
         let rst = &chain.reset_lanes[step];
+        let step_act_full = cur_act_window.as_ref().unwrap_or(&chain.actions[step]);
 
-        let (next_frame, next_n3_cache) = if selected_lanes.is_empty() {
-            (gt_f32, None)
+        let (next_frame, next_n3_cache, used_act_full) = if selected_lanes.is_empty() {
+            (gt_f32, None, step_act_full.clone())
         } else {
             let k_sel = selected_lanes.len();
             let all_selected = k_sel == b;
             let (in_ctx, in_act) = if all_selected {
-                (cur_ctx.clone(), chain.actions[step].clone())
+                (cur_ctx.clone(), step_act_full.clone())
             } else {
                 let sel_idx = move_to(Tensor::from_slice(&selected_lanes, [k_sel])?, device)?;
-                (cur_ctx.index_select(0, &sel_idx)?, chain.actions[step].index_select(0, &sel_idx)?)
+                (cur_ctx.index_select(0, &sel_idx)?, step_act_full.index_select(0, &sel_idx)?)
             };
             let t_zero = Tensor::zeros_with([k_sel], DType::F32, device)?;
             let tau_zero = Tensor::zeros_with([k_sel], DType::F32, device)?;
@@ -513,8 +515,30 @@ pub(super) fn apply_self_forcing(
             } else {
                 merge_rows_at_lanes(gt_f32, x_self, &selected_lanes, b, device)?
             };
-            (frame, next_cache)
+            let used_full = if step + 1 < k_steps && sf_action_drop_prob > 0.0 && l >= 2 {
+                if all_selected {
+                    in_act
+                } else {
+                    let base = align_action_flag_width(step_act_full, &in_act, &cfg.action, device)?;
+                    merge_rows_at_lanes(base, in_act, &selected_lanes, b, device)?
+                }
+            } else {
+                step_act_full.clone()
+            };
+            (frame, next_cache, used_full)
         };
+
+        if step + 1 < k_steps && sf_action_drop_prob > 0.0 && l >= 2 {
+            cur_act_window = Some(advance_carried_action_window(
+                &used_act_full,
+                &chain.actions[step + 1],
+                rst,
+                &cfg.action,
+                b,
+                l,
+                device,
+            )?);
+        }
 
         prev_n3_cache = next_n3_cache;
         let shifted = Tensor::cat(&[cur_ctx.narrow(1, c_z, c_z * (l - 1))?, next_frame.clone()], 1)?;
@@ -530,6 +554,57 @@ pub(super) fn apply_self_forcing(
     }
 
     Ok(cur_ctx)
+}
+
+pub(super) fn align_action_flag_width(
+    tensor: &Tensor,
+    reference: &Tensor,
+    action_cfg: &WorldActionConfig,
+    device: Device,
+) -> Result<Tensor> {
+    if let WorldActionConfig::Continuous { dim } = *action_cfg
+        && let (&[b, l, d], &[_, _, ref_d]) = (tensor.dims(), reference.dims())
+        && d == dim
+        && ref_d == dim + 1
+    {
+        let ones = Tensor::full_with([b, l, 1], 1.0, tensor.dtype(), device)?;
+        return Ok(Tensor::cat(&[tensor.clone(), ones], 2)?);
+    }
+    Ok(tensor.clone())
+}
+
+/// Shift the carried action window forward by one step per lane, carrying the actual (possibly
+/// dropped) actions supplied to the previous generated step into slots `0..L-1`, preserving
+/// `next_gt`'s recorded current action in slot `L-1`, and resetting `reset_lanes` to `next_gt`.
+pub(super) fn advance_carried_action_window(
+    prev_used: &Tensor,
+    next_gt: &Tensor,
+    reset_lanes: &[u32],
+    action_cfg: &WorldActionConfig,
+    b: usize,
+    l: usize,
+    device: Device,
+) -> Result<Tensor> {
+    if l <= 1 {
+        return Ok(next_gt.clone());
+    }
+    let prev_dev =
+        if prev_used.device() == device { prev_used.clone() } else { prev_used.to_device(device)? };
+    let next_dev = if next_gt.device() == device { next_gt.clone() } else { next_gt.to_device(device)? };
+    let prev_aligned = align_action_flag_width(&prev_dev, &next_dev, action_cfg, device)?;
+    let next_aligned = align_action_flag_width(&next_dev, &prev_aligned, action_cfg, device)?;
+    let past = prev_aligned.narrow(1, 1, l - 1)?;
+    let cur = next_aligned.narrow(1, l - 1, 1)?;
+    let shifted = Tensor::cat(&[past, cur], 1)?;
+    if reset_lanes.is_empty() {
+        Ok(shifted)
+    } else if reset_lanes.len() == b {
+        Ok(next_aligned)
+    } else {
+        let rst_idx = move_to(Tensor::from_slice(reset_lanes, [reset_lanes.len()])?, device)?;
+        let rst_rows = next_aligned.index_select(0, &rst_idx)?;
+        merge_rows_at_lanes(shifted, rst_rows, reset_lanes, b, device)
+    }
 }
 
 pub(super) fn interior_ep_start_slots(
