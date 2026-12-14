@@ -1425,11 +1425,11 @@ current limits:
 - **Context ring vs ConvGRU half-life:** Exact frame-level memory spans only the `context_len` ring buffer (e.g. `4`
   frames ≈ `0.13 s` at 30 FPS). Longer persistence relies on the optional `SpatialMemoryCell` ConvGRU
   (`memory_channels > 0`) on the `H/8` bottleneck grid, trained with truncated BPTT (`bptt_steps`).
-- **Current limit:** A single recurrent spatial grid has an effective exponential half-life bounded by training
-  `bptt_steps` and gradient attenuation. Objects hidden behind an occluder for tens of frames or leaving the field of
-  view for several seconds will fade or drift; FOLO-Omni does not yet ship multi-timescale recurrent banks or
-  explicit object-slot / ReID tracklet memory. For multi-second or minute-scale identity persistence, pair FOLO-Omni
-  with an external tracker or slot store.
+- **Current limit:** Truncated BPTT (`bptt_steps`) limits gradient history during training rather than establishing an
+  analytical bound on ConvGRU inference half-life, but empirically a single recurrent spatial grid tends to fade or
+  drift over multi-second occlusions when objects remain hidden for tens of frames or leave the field of view.
+  FOLO-Omni does not yet ship multi-timescale recurrent banks or explicit object-slot / ReID tracklet memory. For
+  multi-second or minute-scale identity persistence, pair FOLO-Omni with an external tracker or slot store.
 
 ### 3. Causal action-free prediction
 
@@ -1445,12 +1445,15 @@ current limits:
 
 ### 4. Predictive uncertainty & abstention
 
-- **What exists today:** `PredictiveFusionGate` learns a bounded `[0, 1]` residual blend between observed neck features
-  and the `FuturePyramid` prior, and `NmsConfig::with_per_class_conf` lets operators tune per-class detection cutoffs
-  on held-out validation data.
+- **What exists today:** `PredictiveFusionGate` computes the residual fusion `neck + gamma * sigmoid(gate) * (prior - neck)`
+  between observed neck features and the `FuturePyramid` prior (where `sigmoid(gate)` is bounded in `(0, 1)`, while
+  the learned scalar `gamma` is unconstrained and can make the effective blend weight negative or exceed `1`), and
+  `NmsConfig::with_per_class_conf` lets operators tune per-class detection cutoffs on held-out validation data.
 - **Current limit:** FOLO-Omni does **not** ship a built-in calibrated uncertainty head, automatic scene-cut detector,
-  or abstention gate. Across hard camera cuts, sudden teleports, or severe out-of-distribution shocks, a stale
-  `FuturePyramid` prior can inject ghost activations until the next frame flushes `context` and `memory`.
+  or abstention gate. Because `TemporalDetectEngine::detect_next` shifts the `context_len` frame ring and carries
+  recurrent `memory` forward across frames, pre-cut state can continue influencing detections for multiple frames
+  after a hard camera cut, sudden teleport, or severe out-of-distribution shock unless the operator explicitly calls
+  `TemporalDetectEngine::reset` to flush both `context` and `memory`.
 - **Practical mitigations:** Monitor frame-to-frame surprise telemetry (for example, pixel/SSIM jump or feature
   disagreement between current `n3` and prior `f3`) to call `TemporalDetectEngine::reset` or temporarily disable fusion
   (`set_use_predictive_fusion(false)`) on scene cuts; for offline/slower safety-critical queries, run multi-seed
@@ -1458,20 +1461,24 @@ current limits:
 
 ### 5. Multiple possible futures
 
-- **Deterministic conditional expectation (`t = 0, z0 = 0`):** `TemporalDetectEngine` and `TemporalOcclusionTraining`
-  run a single deterministic `t = 0, z0 = 0` Rectified Flow evaluation, which approximates the conditional mean
-  `E[x1 | context, action]`. Under genuine multimodality (a vehicle approaching an intersection that may turn left or
-  right, or an occluded pedestrian who may stop or step out), the conditional expectation blurs or splits across modes.
-- **Stochastic multi-step sampling:** Sharp, distinct futures require multi-step stochastic integration
-  (`SampleConfig::with_deterministic_init(false)` with `2..8` Euler/Midpoint/Heun steps across `B` branches using
-  `BatchedOmniRolloutEngine` and `BatchedNoiseMode::Independent`), multiplying dynamics cost by `num_steps × B` and
-  trading away single-pass streaming latency.
+- **Default deterministic single-pass prior (`t = 0, z0 = 0`):** By default `TemporalDetectEngine` (configured via
+  `SampleConfig::new(OdeSolver::Euler, 1).with_deterministic_init(true)`, though callers can supply other solvers or
+  step counts via `with_sample_config` / `set_sample_config`) and `TemporalOcclusionTraining` run a single
+  deterministic `t = 0, z0 = 0` Rectified Flow evaluation. This yields a deterministic learned prior with no analytical
+  conditional-mean guarantee; empirically, under genuine multimodality (a vehicle approaching an intersection that may
+  turn left or right, or an occluded pedestrian who may stop or step out), single-pass predictions tend to hedge or
+  blur across competing outcomes.
+- **Stochastic multi-step sampling:** Empirically, sharper and more distinct mode samples generally require multi-step
+  stochastic integration (`SampleConfig::with_deterministic_init(false)` with `2..8` Euler/Midpoint/Heun steps across
+  `B` branches using `BatchedOmniRolloutEngine` and `BatchedNoiseMode::Independent`), multiplying dynamics cost by
+  `num_steps × B` and trading away single-pass streaming latency.
 
 ### 6. Practical video resolution scaling & non-square aspect ratios
 
 - **Native non-square support:** Both `FoloOmniModel` and `LatentOmniModel` support arbitrary rectangular aspect
-  ratios (`image_size = [width, height]`, e.g. 16:9 `512×288`, `640×384`, `1280×768`, 4:3 `128×96`, or portrait
-  `96×160`), provided operating dimensions `[W / ds, H / ds]` are `>= 32`, divisible by `32`, and fit within
+  ratios (`image_size = [width, height]`, e.g. widescreen 16:9 `512×288`, 5:3 `640×384` / `1280×768`, 4:3 `128×96`, or
+  portrait `96×160`; note `folo omni train --size` currently caps at `1024` unless driven through the Rust API or a
+  dataset manifest), provided operating dimensions `[W / ds, H / ds]` are `>= 32`, divisible by `32`, and fit within
   `max_grid_hw >= max(op_W, op_H) / 8`. Anchor grids, 2-D RoPE frequencies, box decoding, object weight maps,
   corruption masks, and GPU `ForwardPlans` keys all track `[H, W]` independently without squaring or transposing.
 - **Pixel-space vs VAE-latent compute & VRAM tradeoffs:** Convolutions scale as `O(H · W)`, while the `H/8 × W/8`
@@ -1480,9 +1487,11 @@ current limits:
     well-suited up to roughly `128×128`–`256×160` (`256`–`640` bottleneck tokens). At `512×288` or `640×384`, full
     pixel-space dynamics (`2,304`–`3,840` bottleneck tokens) becomes heavy in VRAM and latency (whereas `VisionOnly`
     detection skips dynamics and runs attention only at `P5`, e.g. `16×9 = 144` tokens at `512×288`).
-  - **Latent-space (`LatentOmniModel` + `WorldVae`):** compresses dynamics by `d4` (`4×`) or `d8` (`8×`) per axis
-    (e.g. `512×288` with `d4` → `128×72` latent / `144` bottleneck tokens; `1280×768` with `d8` → `160×96` latent /
-    `240` bottleneck tokens). Tradeoff: VAE reconstruction caps crispness on fine text or 1–2 px edges, and effective
+  - **Latent-space (`LatentOmniModel` + `WorldVae`):** compresses dynamics by `d4` (`4×`, requiring `image_size`
+    divisible by `128`) or `d8` (`8×`, requiring `image_size` divisible by `256`) per axis (e.g. 4:3 `512×384` with
+    `d4` → `128×96` latent / `192` bottleneck tokens `16×12`; 5:3 `640×384` with `d4` → `160×96` latent / `240`
+    bottleneck tokens `20×12`; 5:3 `1280×768` with `d8` → `160×96` latent / `240` bottleneck tokens). Tradeoff: VAE
+    reconstruction caps crispness on fine text or 1–2 px edges, and effective
     detection strides grow to `[8 * ds, 16 * ds, 32 * ds]` (`[32, 64, 128]` for `d4`; `[64, 128, 256]` for `d8`),
     reducing recall on very small objects compared to a pixel-space detector.
 

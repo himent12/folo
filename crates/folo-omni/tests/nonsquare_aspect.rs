@@ -20,7 +20,7 @@ use folo_core::{DType, Device, Tensor, no_grad};
 use folo_data::world::{
     Action, FrameBox, WorldDataset, WorldSynthConfig, env_entity_classes, open_world, write_world_synth,
 };
-use folo_nn::Module;
+use folo_nn::{Module, MultiHeadAttention, MultiHeadAttentionConfig, RoPE2d};
 use folo_test_support::TestDir;
 use folo_vision::boxes::Xyxy;
 use folo_vision::model::v2::DEFAULT_IOU_FUSION_ALPHA;
@@ -211,9 +211,9 @@ fn nonsquare_engines_box_axes_and_reflex_runner() {
         let model = build_perturbed_model(cfg.clone(), 2100 + idx as u64);
         model.eval();
 
-        // 1. Explicit X-vs-Y anchor grid & box decoding check:
-        //    Activate ONLY the extreme far-right top P3 cell on landscape (96x64 -> x=11, y=0)
-        //    or far-bottom left P3 cell on portrait (64x96 -> x=0, y=11).
+        // 1. Explicit X-vs-Y anchor grid & asymmetric 4-side DFL box decoding check:
+        //    Activate ONLY an interior-margin extreme P3 cell with 4 distinct DFL side distances
+        //    (left=1, top=2, right=3, bottom=0 cells) so swapping any axis or side pair fails!
         {
             let _ng = no_grad();
             let x = Tensor::zeros([1, 3, h, w]);
@@ -221,12 +221,19 @@ fn nonsquare_engines_box_axes_and_reflex_runner() {
             let (p3_h, p3_w) = (h / 8, w / 8);
             let total_a = head.anchors.len();
             let mut cls_vals = vec![-12.0f32; 3 * total_a];
-            let (target_x, target_y) = if w > h { (p3_w - 1, 0usize) } else { (0usize, p3_h - 1) };
+            let (target_x, target_y) = if w > h { (p3_w - 2, 2usize) } else { (2usize, p3_h - 2) };
             let target_idx = target_y * p3_w + target_x;
             cls_vals[target_idx] = 8.0; // class 0 strongly active at single anchor
             head.cls_raw = Tensor::from_vec(cls_vals, [1, 3, total_a]).unwrap();
-            // Zero DFL logits -> uniform distribution -> expected distance = (reg_max - 1) / 2 cells.
-            head.box_raw = Tensor::zeros([1, 4 * cfg.reg_max, total_a]);
+            // Distinct sharp DFL peaks for [left=1, top=2, right=3, bottom=0] cells (stride 8).
+            let rm = cfg.reg_max;
+            let mut box_vals = vec![-30.0f32; 4 * rm * total_a];
+            let side_bins = [1usize, 2, 3, 0];
+            for (side, &bin) in side_bins.iter().enumerate() {
+                let ch = side * rm + bin;
+                box_vals[ch * total_a + target_idx] = 30.0;
+            }
+            head.box_raw = Tensor::from_vec(box_vals, [1, 4 * rm, total_a]).unwrap();
             head.iou_raw = None;
             let dets = head
                 .detections(&NmsConfig { conf: 0.5, ..NmsConfig::default() }, 0.0)
@@ -235,18 +242,18 @@ fn nonsquare_engines_box_axes_and_reflex_runner() {
                 .unwrap();
             assert_eq!(dets.len(), 1, "expected 1 box at extreme anchor for {w}x{h}");
             let b = dets[0].bbox;
-            let cx = 0.5 * (b.x1 + b.x2);
-            let cy = 0.5 * (b.y1 + b.y2);
-            let want_cx = (target_x as f32 + 0.5) * 8.0;
-            let want_cy = (target_y as f32 + 0.5) * 8.0;
-            assert!((cx - want_cx).abs() < 1e-3, "{w}x{h}: box cx={cx}, expected {want_cx}");
-            assert!((cy - want_cy).abs() < 1e-3, "{w}x{h}: box cy={cy}, expected {want_cy}");
+            let ax = (target_x as f32 + 0.5) * 8.0;
+            let ay = (target_y as f32 + 0.5) * 8.0;
+            let (want_x1, want_y1) = (ax - 8.0, ay - 16.0);
+            let (want_x2, want_y2) = (ax + 24.0, ay);
+            assert!((b.x1 - want_x1).abs() < 1e-2, "{w}x{h}: x1={}, want {want_x1}", b.x1);
+            assert!((b.y1 - want_y1).abs() < 1e-2, "{w}x{h}: y1={}, want {want_y1}", b.y1);
+            assert!((b.x2 - want_x2).abs() < 1e-2, "{w}x{h}: x2={}, want {want_x2}", b.x2);
+            assert!((b.y2 - want_y2).abs() < 1e-2, "{w}x{h}: y2={}, want {want_y2}", b.y2);
             if w > h {
-                assert!(cx > h as f32, "landscape far-right cx ({cx}) must exceed height ({h})");
-                assert!(cy < 8.0, "landscape top cy ({cy}) must stay near top edge");
+                assert!(b.x2 > h as f32, "landscape far-right x2 ({}) must exceed height ({h})", b.x2);
             } else {
-                assert!(cy > w as f32, "portrait far-bottom cy ({cy}) must exceed width ({w})");
-                assert!(cx < 8.0, "portrait left cx ({cx}) must stay near left edge");
+                assert!(b.y2 > w as f32, "portrait far-bottom y2 ({}) must exceed width ({w})", b.y2);
             }
         }
 
@@ -376,6 +383,31 @@ fn nonsquare_engines_box_axes_and_reflex_runner() {
         let sx = scorer_x.score_branch(&dets_align, [h, w], 0.0).unwrap();
         assert!((sx - 0.5).abs() < 1e-5, "{w}x{h}: AlignAxis::X score={sx}, expected 0.5");
 
+        let scorer_y = ObjectAwareBranchScorer::for_model(
+            vec![OmniPlanObjective::AlignAxis {
+                actor_class: "cls0".into(),
+                target_class: "cls1".into(),
+                axis: OmniAxis::Y,
+                weight: 1.0,
+            }],
+            &model,
+        )
+        .unwrap();
+        let dets_align_y = vec![
+            Detection {
+                bbox: Xyxy::new(0.25 * wf - 2.0, 0.20 * hf - 2.0, 0.25 * wf + 2.0, 0.20 * hf + 2.0),
+                score: 0.95,
+                class: 0,
+            },
+            Detection {
+                bbox: Xyxy::new(0.25 * wf - 2.0, 0.70 * hf - 2.0, 0.25 * wf + 2.0, 0.70 * hf + 2.0),
+                score: 0.95,
+                class: 1,
+            },
+        ];
+        let sy = scorer_y.score_branch(&dets_align_y, [h, w], 0.0).unwrap();
+        assert!((sy - 0.5).abs() < 1e-5, "{w}x{h}: AlignAxis::Y score={sy}, expected 0.5");
+
         let spec = OmniScale::TinyTest.spec();
         let (h3, w3) = (h / 8, w / 8);
         let mut s3_buf = vec![0.0f32; 3 * h3 * w3];
@@ -398,6 +430,53 @@ fn nonsquare_engines_box_axes_and_reflex_runner() {
         let g = 1.0f32 / 1.1;
         assert!((rf[0] - g).abs() < 1e-3, "{w}x{h}: expected mu_x*g={g}, got {}", rf[0]);
         assert!((rf[3] + g).abs() < 1e-3, "{w}x{h}: expected mu_y*g=-{g}, got {}", rf[3]);
+
+        // Also check GeoSpatial RL features distinguish +x / -y on the same rectangular grid.
+        let geo_feat =
+            extract_rl_features_from_ctx_mode(&fake_ctx, None, OmniRlFeatureMode::GeoSpatial).unwrap();
+        let gf = to_cpu_f32(geo_feat.as_tensor());
+        assert!(gf.iter().all(|v| v.is_finite()));
+        assert!(gf.iter().any(|&v| v > 0.5) && gf.iter().any(|&v| v < -0.5));
+    }
+
+    // 7. Rectangular 2-D RoPE attention axis check: forward_2d([1, 8, 4, 6]) must match explicit
+    //    (h=4, w=6) RoPE indexing and differ strictly from transposed (h=6, w=4).
+    {
+        let _ng = no_grad();
+        let mut rng = Rng::seed(2999);
+        let rope = RoPE2d::new(4, 8, 8).unwrap();
+        let attn = MultiHeadAttention::new(MultiHeadAttentionConfig::new(8, 2), &mut rng);
+        let x_hw = Tensor::randn([1, 8, 4, 6], 0.0, 0.5, &mut rng);
+        let y_2d = attn.forward_2d(&x_hw, Some(&rope)).unwrap();
+        let toks = x_hw.reshape([1, 8, 24]).unwrap().transpose(1, 2).unwrap();
+        let y_ref = attn
+            .forward_with(&toks, None, Some((&rope, 4, 6)), None, None)
+            .unwrap()
+            .transpose(1, 2)
+            .unwrap()
+            .contiguous()
+            .unwrap()
+            .reshape([1, 8, 4, 6])
+            .unwrap();
+        let y_swapped = attn
+            .forward_with(&toks, None, Some((&rope, 6, 4)), None, None)
+            .unwrap()
+            .transpose(1, 2)
+            .unwrap()
+            .contiguous()
+            .unwrap()
+            .reshape([1, 8, 4, 6])
+            .unwrap();
+        assert_close(&y_2d, &y_ref, 1e-5, 1e-5, "forward_2d rectangular RoPE (4, 6) reference");
+        let max_swap_diff = to_cpu_f32(&y_2d)
+            .iter()
+            .zip(to_cpu_f32(&y_swapped))
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_swap_diff > 1e-2,
+            "swapping (h, w) in RoPE2d must change attention output (got max_diff={max_swap_diff})"
+        );
     }
 }
 
@@ -583,6 +662,39 @@ fn nonsquare_objective_corner_boxes_and_trainer() {
             "{w}x{h}: expected gradients from joint objective"
         );
 
+        // 3b. Direct pixel-space detection target orientation check via input gradients:
+        //     On a single-box vision step with asymmetric `corner_box`, TAL assigns positives to
+        //     the true corner rather than the transposed corner, concentrating |d(loss)/dx| there.
+        {
+            let x_var = Tensor::zeros([1, 3, h, w]).requires_grad_();
+            let target =
+                [[0.0, corner_box.class_id as f32, corner_box.cx, corner_box.cy, corner_box.w, corner_box.h]];
+            let v_loss = obj.compute_vision_only_step(&model, &x_var, &target).unwrap();
+            let v_grads = v_loss.total.backward().unwrap();
+            let gx = to_cpu_f32(v_grads.get(&x_var).expect("input grad"));
+            let patch_energy = |cy_px: usize, cx_px: usize| -> f32 {
+                let y0 = cy_px.saturating_sub(8);
+                let y1 = (cy_px + 9).min(h);
+                let x0 = cx_px.saturating_sub(8);
+                let x1 = (cx_px + 9).min(w);
+                let mut sum = 0.0f32;
+                for c in 0..3 {
+                    for y in y0..y1 {
+                        for x in x0..x1 {
+                            sum += gx[(c * h + y) * w + x].abs();
+                        }
+                    }
+                }
+                sum
+            };
+            let true_e = patch_energy(true_py, true_px);
+            let swap_e = patch_energy(swap_py, swap_px);
+            assert!(
+                true_e > swap_e * 2.0,
+                "{w}x{h}: expected pixel-space det grad at true corner ({true_py},{true_px})={true_e} >> transposed ({swap_py},{swap_px})={swap_e}"
+            );
+        }
+
         // 4. OmniTrainer::new_world + run(1 epoch with validation) on synthetic non-square arena dataset.
         let ds_dir = TestDir::new(&format!("omni-ns-ds-{w}x{h}"));
         let run_dir = TestDir::new(&format!("omni-ns-run-{w}x{h}"));
@@ -697,19 +809,41 @@ fn gpu_nonsquare_96x64_parity_and_forward_plans() {
         );
     }
 
-    // 2. GPU ForwardPlans replay verification on non-square [96, 64] across all 4 inference runtimes.
+    // 2. GPU ForwardPlans replay verification on non-square [96, 64] across all 5 inference runtimes,
+    //    with raised P3 cls bias so GPU vs CPU and eager vs replay checks verify non-empty boxes.
     let [w, h] = [96usize, 64usize];
     let cfg = nonsquare_model_cfg(w, h, 3, 2, 4).with_o2o_head(false);
     let base_cpu = build_perturbed_model(cfg.clone(), 5200);
+    base_cpu.eval();
+    for (name, p) in base_cpu.named_parameters() {
+        if name.contains("detect_head.cls.p3.out.bias") {
+            let _ng = no_grad();
+            p.copy_from(&Tensor::full(p.shape().clone(), 0.8)).unwrap();
+        }
+    }
     let gpu_model = clone_eval_on(&base_cpu, dev, DType::F32);
     let frames: Vec<_> = (0..5u8).map(|p| make_test_image(w as u32, h as u32, p)).collect();
     let nms = NmsConfig { conf: 0.25, ..NmsConfig::default() };
 
+    let mut saw_right_half_box = false;
     for f in &frames[..3] {
         let gpu_dets = gpu_model.detect_image(f, &nms, DEFAULT_IOU_FUSION_ALPHA).unwrap();
         let cpu_dets = base_cpu.detect_image(f, &nms, DEFAULT_IOU_FUSION_ALPHA).unwrap();
+        assert!(!gpu_dets.is_empty(), "expected non-empty detections on 96x64");
         assert_eq!(gpu_dets.len(), cpu_dets.len(), "GPU vs CPU detection count mismatch on 96x64");
+        for (gd, cd) in gpu_dets.iter().zip(&cpu_dets) {
+            assert_eq!(gd.class, cd.class, "GPU vs CPU class mismatch on 96x64");
+            assert!((gd.score - cd.score).abs() < 2e-2, "score mismatch: {gd:?} vs {cd:?}");
+            assert!((gd.bbox.x1 - cd.bbox.x1).abs() < 0.5, "x1 mismatch: {gd:?} vs {cd:?}");
+            assert!((gd.bbox.y1 - cd.bbox.y1).abs() < 0.5, "y1 mismatch: {gd:?} vs {cd:?}");
+            assert!((gd.bbox.x2 - cd.bbox.x2).abs() < 0.5, "x2 mismatch: {gd:?} vs {cd:?}");
+            assert!((gd.bbox.y2 - cd.bbox.y2).abs() < 0.5, "y2 mismatch: {gd:?} vs {cd:?}");
+            if 0.5 * (gd.bbox.x1 + gd.bbox.x2) > h as f32 {
+                saw_right_half_box = true;
+            }
+        }
     }
+    assert!(saw_right_half_box, "GPU sparse-candidate decode on 96x64 must emit boxes with cx > H");
     assert!(
         gpu_model.vision_plan_replays() >= 1,
         "expected >= 1 vision ForwardPlans replay on 96x64 (refusal={:?})",
@@ -738,6 +872,21 @@ fn gpu_nonsquare_96x64_parity_and_forward_plans() {
         assert_eq!(st.frame.dims(), &[1, 3, h, w]);
     }
     assert!(rollout.plan_replays() >= 1, "expected >= 1 OmniRolloutEngine plan replay on 96x64");
+
+    // BatchedOmniRolloutEngine GPU ForwardPlans replay on portrait [64, 96].
+    let [pw, ph] = [64usize, 96usize];
+    let p_cpu = build_perturbed_model(nonsquare_model_cfg(pw, ph, 3, 2, 4).with_o2o_head(false), 5202);
+    p_cpu.eval();
+    let p_frames: Vec<_> = (0..3u8).map(|p| make_test_image(pw as u32, ph as u32, p)).collect();
+    let mut batched =
+        BatchedOmniRolloutEngine::new(clone_eval_on(&p_cpu, dev, DType::F32), sample_euler(1, true), 2, 603)
+            .unwrap();
+    batched.reset_broadcast(&p_frames[..2], &[Action::Discrete(0)], Some(603)).unwrap();
+    for _ in 0..3 {
+        let bst = batched.step_batch(&[Action::Discrete(0), Action::Discrete(1)]).unwrap();
+        assert_eq!(bst.frames.as_ref().unwrap().dims(), &[2, 3, ph, pw]);
+    }
+    assert!(batched.plan_replays() >= 1, "expected >= 1 BatchedOmniRolloutEngine plan replay on 64x96");
 
     let mut temporal = TemporalDetectEngine::new(
         clone_eval_on(&base_cpu, dev, DType::F32),
