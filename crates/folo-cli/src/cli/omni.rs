@@ -180,6 +180,19 @@ pub enum OmniExportDtypeArg {
     F32,
 }
 
+/// Baseline comparator for `folo omni bench`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum)]
+pub enum OmniBenchBaselineArg {
+    /// Evaluate only the omni model (default).
+    #[default]
+    None,
+    /// Compare head-to-head against a Detector + ByteTracker baseline (`DetectorTrackerOmniEntry`).
+    Tracker,
+    /// Compare head-to-head against a naive copy-last-frame baseline (`CopyLastOmniEntry`).
+    #[value(name = "copy-last", alias = "copy_last")]
+    CopyLast,
+}
+
 define_args! {
     /// `folo omni synth`.
     pub struct OmniSynthArgs {
@@ -528,6 +541,12 @@ define_args! {
         /// Maximum detections kept per frame [>= 1].
         #[arg(long, default_value_t = 300)]
         pub max_det: usize,
+        /// Enable world-prior-guided multi-object tracking (`OmniTracker`) on streaming inputs (`--frames`, `--stdin-rgb24`, `--dataset`).
+        #[arg(long)]
+        pub track: bool,
+        /// With `--track`: maximum consecutive missed frames a coasting track stays in the recovery buffer [default: 30].
+        #[arg(long, requires = "track", value_name = "N")]
+        pub track_buffer: Option<u32>,
         @device,
         @omni_tc,
         /// Deterministic RNG seed for temporal priors and anticipation.
@@ -674,9 +693,15 @@ define_args! {
         #[arg(long, default_value_t = 8)]
         pub horizon: usize,
         /// Stress conditions evaluated on Axis 2 (repeatable or comma-separated `name[:severity]`, e.g.
-        /// `occlusion:3,noise:3,low_light:3`, `motion_blur:2`, or `none`) [default: `occlusion:3,noise:3,low_light:3`].
+        /// `occlusion:3,sustained_occlusion:3,noise:3,low_light:3`, `motion_blur:2`, or `none`) [default: `occlusion:3,noise:3,low_light:3`].
         #[arg(long, value_name = "SPEC", value_delimiter = ',')]
         pub stress: Vec<String>,
+        /// Head-to-head baseline comparison mode (`none`, `tracker`, or `copy-last`).
+        #[arg(long, value_enum, default_value_t = OmniBenchBaselineArg::None)]
+        pub baseline: OmniBenchBaselineArg,
+        /// Optional standalone vision `.folo` detector for `--baseline tracker` [default: the omni model's own static detector].
+        #[arg(long, value_name = "PATH")]
+        pub detector: Option<PathBuf>,
         /// Number of counterfactual ACS branch pairs (`0` skips ACS) [default: min(episodes, 4)].
         #[arg(long, value_name = "N")]
         pub counterfactual_pairs: Option<usize>,

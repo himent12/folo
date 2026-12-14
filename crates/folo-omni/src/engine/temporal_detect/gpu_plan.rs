@@ -594,6 +594,8 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
                 .as_mut()
                 .map(|bank| bank.update(&detections, next_frame_index, pixel_hw))
                 .unwrap_or_default();
+            let tracks =
+                self.step_tracker(false, prev_action_tensor.is_some(), &detections, &anticipated_detections);
             Ok(Some(TemporalDetectOutput {
                 frame_index: next_frame_index,
                 detections,
@@ -602,6 +604,7 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
                 done_prob,
                 used_prior,
                 persistent_objects,
+                tracks,
             }))
         })
     }

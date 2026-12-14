@@ -118,6 +118,27 @@ pub struct TrackedDetection {
     pub bbox: Xyxy,
 }
 
+/// A currently coasting (temporarily unmatched/occluded) confirmed track held in [`ByteTracker`]'s
+/// recovery buffer.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CoastingTrack {
+    /// Latest Kalman-predicted track state.
+    pub track: TrackedDetection,
+    /// Consecutive missed frames since the last matched detection (`>= 1`).
+    pub time_since_update: u32,
+}
+
+/// External motion or world-model prior box for a specific existing track on the current frame.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TrackPriorBox {
+    /// Existing track ID (`TrackedDetection::track_id`) to steer before Hungarian association.
+    pub track_id: u64,
+    /// Predicted bounding box for the current frame in image pixel coordinates.
+    pub predicted_bbox: Xyxy,
+    /// Blend weight in `[0.0, 1.0]` (`0.0` ignores the prior; `1.0` uses it directly).
+    pub trust: f32,
+}
+
 /// Tracked output of one frame from [`Predictor::predict_sequence`].
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct SequenceFrame {
@@ -226,6 +247,41 @@ impl ByteTracker {
         self.lost.len()
     }
 
+    /// Snapshot of currently active confirmed tracks sorted by ascending `track_id`.
+    pub fn active_tracks(&self) -> Vec<TrackedDetection> {
+        self.tracked.iter().map(Track::to_detection).collect()
+    }
+
+    /// Snapshot of currently coasting (occluded/unmatched) confirmed tracks sorted by ascending `track_id`.
+    pub fn coasting_tracks(&self) -> Vec<CoastingTrack> {
+        self.lost
+            .iter()
+            .map(|t| CoastingTrack { track: t.to_detection(), time_since_update: t.time_since_update })
+            .collect()
+    }
+
+    /// Current Kalman center velocity `(vx, vy)` in pixels per frame for an active or coasting track.
+    pub fn track_velocity(&self, track_id: u64) -> Option<(f32, f32)> {
+        self.tracked.iter().chain(&self.lost).find(|t| t.id == track_id).map(|t| t.kalman.velocity())
+    }
+
+    /// Non-mutating `steps`-ahead constant-velocity forecast for all active tracks (and optionally
+    /// coasting lost tracks), sorted by ascending `track_id`.
+    pub fn forecast(&self, steps: u32, include_lost: bool) -> Vec<TrackedDetection> {
+        let cap = self.tracked.len() + if include_lost { self.lost.len() } else { 0 };
+        let mut out = Vec::with_capacity(cap);
+        for t in &self.tracked {
+            out.push(TrackedDetection { bbox: t.kalman.forecast_bbox(steps, false), ..t.to_detection() });
+        }
+        if include_lost {
+            for t in &self.lost {
+                out.push(TrackedDetection { bbox: t.kalman.forecast_bbox(steps, true), ..t.to_detection() });
+            }
+            out.sort_unstable_by_key(|t| t.track_id);
+        }
+        out
+    }
+
     /// Clear all active, tentative, and lost tracks and reset frame and track ID counters.
     pub fn reset(&mut self) {
         (self.frame_id, self.next_id) = (0, 1);
@@ -236,6 +292,19 @@ impl ByteTracker {
 
     /// Process one frame's detections and return active confirmed [`TrackedDetection`]s sorted by ascending `track_id`.
     pub fn update(&mut self, detections: &[Detection]) -> Vec<TrackedDetection> {
+        self.update_with_priors(detections, &[])
+    }
+
+    /// Process one frame's detections with optional external per-track prior boxes (`priors`).
+    ///
+    /// Runs `kalman.predict(coasting)` as usual, then blends any matching track's predicted box and
+    /// velocity toward its [`TrackPriorBox`] by `trust` before Stage 1/2/3 Hungarian association.
+    /// Calling with an empty `priors` slice is bit-identical to [`ByteTracker::update`].
+    pub fn update_with_priors(
+        &mut self,
+        detections: &[Detection],
+        priors: &[TrackPriorBox],
+    ) -> Vec<TrackedDetection> {
         self.frame_id += 1;
 
         let mut valid: Vec<Detection> = detections
@@ -259,8 +328,14 @@ impl ByteTracker {
             [(&mut self.tracked, false), (&mut self.tentative, false), (&mut self.lost, true)]
         {
             for t in list.iter_mut() {
+                let prev_center = (!priors.is_empty()).then(|| t.kalman.center());
                 t.age += 1;
                 t.kalman.predict(coasting);
+                if let Some(prev) = prev_center
+                    && let Some(prior) = priors.iter().rfind(|p| p.track_id == t.id)
+                {
+                    t.kalman.blend_with_prior(prior.predicted_bbox, prev, prior.trust);
+                }
             }
         }
 
@@ -555,5 +630,64 @@ mod tests {
         assert_eq!(sequence_det_conf(0.25, 0.0, ScoreRule::None, HeadMode::O2m), 0.0);
         assert!((0.0..0.1).contains(&sequence_det_conf(0.25, 0.1, ScoreRule::None, HeadMode::O2o)));
         assert!((0.0..0.05).contains(&sequence_det_conf(0.25, 0.1, ScoreRule::Elc, HeadMode::O2m)));
+    }
+
+    #[test]
+    fn coasting_tracks_non_mutating_forecast_and_empty_prior_bit_parity() {
+        let cfg = TrackConfig { track_buffer: 6, ..Default::default() };
+        let mut trk_ref = ByteTracker::new(cfg.clone()).unwrap();
+        let mut trk_priors = ByteTracker::new(cfg).unwrap();
+
+        for f in 0..5 {
+            let x = 40.0 + f as f32 * 10.0;
+            let frame = [
+                det(x, 50.0, x + 30.0, 90.0, 0.92, 0),
+                det(200.0 - x * 0.5, 120.0, 230.0 - x * 0.5, 160.0, 0.88, 1),
+            ];
+            let a = trk_ref.update(&frame);
+            let b = trk_priors.update_with_priors(&frame, &[]);
+            assert_eq!(a, b);
+            assert_eq!(trk_ref.active_tracks(), a);
+            assert!(trk_ref.coasting_tracks().is_empty());
+        }
+
+        // Verify non-mutating forecast(h) matches exact cloned multi-step Kalman rollout.
+        let before_active = trk_ref.active_tracks();
+        let before_vel = trk_ref.track_velocity(1).unwrap();
+        assert!(before_vel.0 > 7.0 && before_vel.1.abs() < 1e-3);
+        let f0 = trk_ref.forecast(0, true);
+        assert_eq!(f0, before_active);
+        let f3 = trk_ref.forecast(3, false);
+        assert_eq!(trk_ref.active_tracks(), before_active, "forecast must not mutate tracker state");
+        assert_eq!(trk_ref.frame_id(), 5);
+        assert_eq!(f3.len(), 2);
+        assert!(f3[0].bbox.x1 > before_active[0].bbox.x1 + 20.0);
+        assert!(f3[1].bbox.x1 < before_active[1].bbox.x1 - 10.0);
+
+        // Drop track 1 while keeping track 2 visible -> track 1 enters coasting_tracks().
+        let only_two = [det(200.0 - 5.0 * 5.0, 120.0, 230.0 - 5.0 * 5.0, 160.0, 0.88, 1)];
+        let a = trk_ref.update(&only_two);
+        let b = trk_priors.update_with_priors(&only_two, &[]);
+        assert_eq!(a, b);
+        assert_eq!(a.len(), 1);
+        let coast = trk_ref.coasting_tracks();
+        assert_eq!(coast.len(), 1);
+        assert_eq!((coast[0].track.track_id, coast[0].time_since_update), (1, 1));
+        assert_eq!(trk_ref.forecast(2, false).len(), 1);
+        let with_lost = trk_ref.forecast(2, true);
+        assert_eq!(with_lost.len(), 2);
+        assert_eq!(with_lost[0].track_id, 1);
+
+        // External prior steers association across a sudden jump that linear Kalman misses.
+        let jump_box = Xyxy::new(10.0, 50.0, 40.0, 90.0);
+        let jump_det = det(10.0, 50.0, 40.0, 90.0, 0.90, 0);
+        let ref_after = trk_ref.update(&[jump_det]);
+        assert_ne!(ref_after[0].track_id, 1, "linear Kalman should spawn a new ID on large jump");
+        let guided_after = trk_priors.update_with_priors(
+            &[jump_det],
+            &[TrackPriorBox { track_id: 1, predicted_bbox: jump_box, trust: 0.9 }],
+        );
+        assert_eq!(guided_after.len(), 1);
+        assert_eq!(guided_after[0].track_id, 1, "prior-guided tracker must preserve track_id 1");
     }
 }

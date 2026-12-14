@@ -32,8 +32,8 @@ pub use engine::{
     AnticipatedStep, AutonomousForecastMode, BatchedOmniRolloutEngine, BatchedOmniState, BatchedOmniStep,
     BatchedPriorMode, MAX_PERSISTENCE_OCCLUDED_FRAMES, MAX_PERSISTENCE_SLOTS, OmniModel, OmniReflexRunner,
     OmniResizePolicy, OmniRolloutEngine, OmniRolloutState, OmniRolloutStep, OmniSampleOutput,
-    PersistentObjectSlot, ReflexOutput, TemporalDetectEngine, TemporalDetectOutput,
-    TemporalPersistenceConfig, sample_next_frame_omni,
+    OmniTrackConfig, OmniTracker, PersistentObjectSlot, ReflexOutput, TemporalDetectEngine,
+    TemporalDetectOutput, TemporalPersistenceConfig, sample_next_frame_omni,
 };
 pub use error::{OmniError, Result};
 pub use io::{

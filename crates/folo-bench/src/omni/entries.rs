@@ -7,6 +7,7 @@ use folo_data::Image;
 use folo_data::world::{
     Action, DoneFlag, Environment, FrameBox, StepOut, create_env, env_entity_classes, expert_action,
 };
+use folo_vision::track::TrackedDetection;
 use folo_vision::{Detection, Truth, Xyxy};
 
 use super::{OmniBenchError, OmniEntry, OmniStepOut, Result};
@@ -97,17 +98,29 @@ pub(crate) fn visible_under_occlusion(observed: &Image, clean: &Image, dets: &[D
     kept
 }
 
-/// Shared simulator-backed detection cache used by [`OmniOracleEntry`] and [`StatelessOracleVisionEntry`].
-struct OracleVisionCore {
-    name: String,
+/// Shared simulator-backed detection cache used by [`OmniOracleEntry`], [`StatelessOracleVisionEntry`],
+/// and [`super::OracleDetectorTrackerEntry`].
+pub(super) struct OracleVisionCore {
+    pub(super) name: String,
     env: Option<Box<dyn Environment>>,
+    env_name: String,
     clean_cache: HashMap<(u64, u64), Vec<Detection>>,
     last_observed: Option<((u64, u64), Vec<Detection>)>,
+    prev_unmatched_gt: Vec<(u64, u32, Xyxy)>,
+    next_synth_gt_id: u64,
 }
 
 impl OracleVisionCore {
-    fn new(name: impl Into<String>) -> Self {
-        Self { name: name.into(), env: None, clean_cache: HashMap::new(), last_observed: None }
+    pub(super) fn new(name: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            env: None,
+            env_name: String::new(),
+            clean_cache: HashMap::new(),
+            last_observed: None,
+            prev_unmatched_gt: Vec::new(),
+            next_synth_gt_id: 1_000_000,
+        }
     }
 
     fn cache_current(&mut self, env: &dyn Environment, frame: &Image) {
@@ -115,7 +128,7 @@ impl OracleVisionCore {
         self.clean_cache.insert(frame_digest_128(frame), dets);
     }
 
-    fn detect_static(&self, frame: &Image) -> Result<(Vec<Detection>, f64)> {
+    pub(super) fn detect_static(&self, frame: &Image) -> Result<(Vec<Detection>, f64)> {
         let digest = frame_digest_128(frame);
         if let Some(dets) = self.clean_cache.get(&digest) {
             return Ok((dets.clone(), 0.1));
@@ -128,7 +141,7 @@ impl OracleVisionCore {
         Ok((Vec::new(), 0.1))
     }
 
-    fn reset(&mut self, ctx: &WorldRolloutContext) -> Result<()> {
+    pub(super) fn reset(&mut self, ctx: &WorldRolloutContext) -> Result<()> {
         let mut env = create_env(&ctx.env_name, ctx.env_config.clone())
             .map_err(|e| OmniBenchError::Env(e.to_string()))?;
         let init = env.reset(ctx.episode_seed);
@@ -138,11 +151,14 @@ impl OracleVisionCore {
             self.cache_current(env.as_ref(), &out.frame);
         }
         self.env = Some(env);
+        self.env_name = ctx.env_name.clone();
         self.last_observed = None;
+        self.prev_unmatched_gt.clear();
+        self.next_synth_gt_id = 1_000_000;
         Ok(())
     }
 
-    fn observe(
+    pub(super) fn observe(
         &mut self,
         observed_frame: &Image,
         prev_action: Option<&Action>,
@@ -176,7 +192,50 @@ impl OracleVisionCore {
         Ok(if stateless { visible } else { dets })
     }
 
-    fn step_sim(
+    pub(super) fn observe_tracked(
+        &mut self,
+        observed_frame: &Image,
+        prev_action: Option<&Action>,
+        label: &str,
+    ) -> Result<Vec<TrackedDetection>> {
+        let env = self.env.as_mut().ok_or_else(|| {
+            OmniBenchError::Entry(format!("{label}::step_observe_tracked called before reset"))
+        })?;
+        let (clean_frame, info) = if let Some(action) = prev_action {
+            let out = env.step(action);
+            (out.frame, out.info)
+        } else {
+            (env.render(), env.state_info())
+        };
+        let boxes = env.render_boxes();
+        let res = env.resolution();
+        let dets = frame_boxes_to_detections(&boxes, res);
+        self.clean_cache.insert(frame_digest_128(&clean_frame), dets.clone());
+        let visible = visible_under_occlusion(observed_frame, &clean_frame, &dets);
+        self.last_observed = Some((frame_digest_128(observed_frame), visible));
+        let classes = env_entity_classes(&self.env_name).unwrap_or(&[]);
+        let gt_tracked = super::tracker_entry::assign_gt_ids(
+            &boxes,
+            &info.entities,
+            classes,
+            res,
+            &mut self.prev_unmatched_gt,
+            &mut self.next_synth_gt_id,
+        );
+        Ok(gt_tracked
+            .into_iter()
+            .map(|(track_id, class_id, bbox)| TrackedDetection {
+                track_id,
+                age: 1,
+                hits: 1,
+                class_id,
+                score: 1.0,
+                bbox,
+            })
+            .collect())
+    }
+
+    pub(super) fn step_sim(
         &mut self,
         action: &Action,
         label: &str,
@@ -199,12 +258,15 @@ impl OracleVisionCore {
         Ok((out, returned))
     }
 
-    fn fork_core(&self) -> Option<Self> {
+    pub(super) fn fork_core(&self) -> Option<Self> {
         self.env.as_ref().map(|env| Self {
             name: self.name.clone(),
             env: Some(env.clone_box()),
+            env_name: self.env_name.clone(),
             clean_cache: self.clean_cache.clone(),
             last_observed: self.last_observed.clone(),
+            prev_unmatched_gt: self.prev_unmatched_gt.clone(),
+            next_synth_gt_id: self.next_synth_gt_id,
         })
     }
 }
@@ -253,6 +315,14 @@ impl OmniEntry for OmniOracleEntry {
         prev_action: Option<&Action>,
     ) -> Result<Vec<Detection>> {
         self.0.observe(observed_frame, prev_action, false, "OmniOracleEntry")
+    }
+
+    fn step_observe_tracked(
+        &mut self,
+        observed_frame: &Image,
+        prev_action: Option<&Action>,
+    ) -> Result<Option<Vec<TrackedDetection>>> {
+        self.0.observe_tracked(observed_frame, prev_action, "OmniOracleEntry").map(Some)
     }
 
     fn step_rollout(&mut self, action: &Action) -> Result<OmniStepOut> {

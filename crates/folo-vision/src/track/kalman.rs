@@ -105,6 +105,57 @@ impl KalmanBox {
             (self.cy.pos + 0.5 * h) as f32,
         )
     }
+
+    #[inline]
+    pub(crate) fn center(&self) -> (f64, f64) {
+        (self.cx.pos, self.cy.pos)
+    }
+
+    /// Current linear center velocity `(vx, vy)` in pixels per frame.
+    #[inline]
+    pub(crate) fn velocity(&self) -> (f32, f32) {
+        (self.cx.vel as f32, self.cy.vel as f32)
+    }
+
+    /// Non-mutating `steps`-ahead constant-velocity forecast box.
+    pub(crate) fn forecast_bbox(&self, steps: u32, coasting: bool) -> Xyxy {
+        let mut copy = *self;
+        for _ in 0..steps {
+            copy.predict(coasting);
+        }
+        copy.bbox()
+    }
+
+    /// Smoothly blend the post-predict state toward an external prior box by `trust` in `(0, 1]`.
+    ///
+    /// Blends `(cx, cy, a, h)` toward `prior` and shifts `(vx, vy)` toward the implied step
+    /// displacement `prior_center - prev_center` so nonlinear turns/bounces steer both association
+    /// and subsequent coasting frames.
+    pub(crate) fn blend_with_prior(&mut self, prior: Xyxy, prev_center: (f64, f64), trust: f32) {
+        if !trust.is_finite()
+            || trust <= 0.0
+            || !prior.is_finite()
+            || prior.x2 <= prior.x1
+            || prior.y2 <= prior.y1
+            || !prev_center.0.is_finite()
+            || !prev_center.1.is_finite()
+        {
+            return;
+        }
+        let alpha = (trust.clamp(0.0, 1.0)) as f64;
+        let inv = 1.0 - alpha;
+        let [pcx, pcy, pa, ph] = bbox_to_xyah(prior);
+        self.cx.pos = inv * self.cx.pos + alpha * pcx;
+        self.cy.pos = inv * self.cy.pos + alpha * pcy;
+        self.a.pos = (inv * self.a.pos + alpha * pa).max(1e-3);
+        self.h.pos = (inv * self.h.pos + alpha * ph).max(1e-3);
+        let implied_vx = pcx - prev_center.0;
+        let implied_vy = pcy - prev_center.1;
+        if implied_vx.is_finite() && implied_vy.is_finite() {
+            self.cx.vel = inv * self.cx.vel + alpha * implied_vx;
+            self.cy.vel = inv * self.cy.vel + alpha * implied_vy;
+        }
+    }
 }
 
 #[cfg(test)]
@@ -227,5 +278,39 @@ mod tests {
                 && (fast.cx.vel - ref8.x[4]).abs() < 1e-10
                 && (fast.cx.p11 - ref8.p[4][4]).abs() < 1e-10
         );
+    }
+
+    #[test]
+    fn blend_with_prior_guards_nan_inf_degenerate_and_trust_bounds() {
+        let mut kb = KalmanBox::from_bbox(Xyxy::new(10.0, 10.0, 30.0, 30.0));
+        kb.predict(false);
+        let orig = kb;
+        let valid_prior = Xyxy::new(20.0, 15.0, 40.0, 35.0);
+        let prev_center = (20.0f64, 20.0f64);
+
+        // Non-finite / non-positive trust, non-finite prior, degenerate prior, and non-finite
+        // prev_center must leave Kalman state completely unchanged.
+        for (prior, pc, trust) in [
+            (valid_prior, prev_center, 0.0),
+            (valid_prior, prev_center, -0.5),
+            (valid_prior, prev_center, f32::NAN),
+            (valid_prior, prev_center, f32::INFINITY),
+            (Xyxy::new(f32::NAN, 10.0, 30.0, 30.0), prev_center, 0.75),
+            (Xyxy::new(10.0, f32::INFINITY, 30.0, 30.0), prev_center, 0.75),
+            (Xyxy::new(30.0, 10.0, 30.0, 30.0), prev_center, 0.75), // zero width
+            (Xyxy::new(10.0, 35.0, 30.0, 30.0), prev_center, 0.75), // inverted y
+            (valid_prior, (f64::NAN, 20.0), 0.75),
+        ] {
+            let mut k = orig;
+            k.blend_with_prior(prior, pc, trust);
+            assert_eq!(k.bbox(), orig.bbox(), "invalid input must be no-op");
+            assert_eq!(k.velocity(), orig.velocity());
+        }
+
+        // Valid trust > 1.0 clamps cleanly to 1.0 (full adoption of prior center & implied velocity).
+        let mut full = orig;
+        full.blend_with_prior(valid_prior, prev_center, 2.5);
+        assert!((full.center().0 - 30.0).abs() < 1e-4 && (full.center().1 - 25.0).abs() < 1e-4);
+        assert!((full.velocity().0 - 10.0).abs() < 1e-4 && (full.velocity().1 - 5.0).abs() < 1e-4);
     }
 }

@@ -30,10 +30,12 @@ pub mod eval;
 pub mod long_memory;
 pub mod readiness;
 pub mod stress;
+pub mod tracker_entry;
 
 use folo_data::Image;
 use folo_data::world::{Action, DoneFlag};
 use folo_vision::Detection;
+use folo_vision::track::TrackedDetection;
 
 use crate::world::WorldRolloutContext;
 
@@ -57,7 +59,16 @@ pub use readiness::{
     DEFAULT_OCCLUSION_GAPS, DEFAULT_READINESS_RESOLUTIONS, DetectorKalmanTrackerEntry, KalmanTrackerConfig,
     OMNI_READINESS_ENGINE_VERSION, OmniReadinessConfig, apply_lighting_shift, evaluate_omni_readiness,
 };
-pub use stress::{OmniStressCondition, SUPPORTED_STRESS_CONDITIONS, apply_stress, validate_stress_condition};
+pub use stress::{
+    ALL_STRESS_CONDITIONS, OmniStressCondition, SUPPORTED_STRESS_CONDITIONS, apply_stress,
+    validate_stress_condition,
+};
+pub use tracker_entry::{
+    ClosureFrameDetector, DEFAULT_TRACKER_COAST_MAX_AGE, DetectorTrackerOmniEntry, ForecastSplitMetrics,
+    NONLINEAR_EVENT_MASK, OracleDetectorTrackerEntry, PredictorFrameDetector, StaticFrameDetector,
+    TrackerComparisonDelta, TrackerComparisonReport, TrackerComparisonSide, TrackingIdentityMetrics,
+    evaluate_tracker_comparison,
+};
 
 /// Errors returned by the 6-axis unified Vision-World benchmark suite.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -163,6 +174,20 @@ pub trait OmniEntry {
         observed_frame: &Image,
         prev_action: Option<&Action>,
     ) -> Result<Vec<Detection>>;
+
+    /// Optional native tracked observation returning persistent [`TrackedDetection`]s with the
+    /// contestant's own `track_id`s for head-to-head tracking identity metrics (`IDF1`, `ID
+    /// switches`, `post-occlusion re-ID`).
+    ///
+    /// Returning `Ok(None)` (default) marks this entry as box-only so identity metrics are
+    /// reported as unavailable (`None`) rather than synthesized by an external box linker.
+    fn step_observe_tracked(
+        &mut self,
+        _observed_frame: &Image,
+        _prev_action: Option<&Action>,
+    ) -> Result<Option<Vec<TrackedDetection>>> {
+        Ok(None)
+    }
 
     /// Imagines the next world step (optional frame, anticipated detections, reward, done, and `step_ms`).
     fn step_rollout(&mut self, action: &Action) -> Result<OmniStepOut>;

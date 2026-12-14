@@ -67,7 +67,7 @@ pub use model::{Detector, DetectorOutput, FoloModel, HeadOutput, ModelConfig};
 pub use nms::{Detection, NmsConfig, NmsKind};
 pub use predict::{Precision, PredictConfig, Prediction, Predictor, PreparedBatch, Timing};
 pub use tile::{TileConfig, TileMergeMetric, TileRect};
-pub use track::{ByteTracker, SequenceFrame, TrackConfig, TrackedDetection};
+pub use track::{ByteTracker, CoastingTrack, SequenceFrame, TrackConfig, TrackPriorBox, TrackedDetection};
 pub use train::{
     AutoBatchPlan, AutoBatchRequest, BatchLimitFactor, TrainConfig, TrainData, TrainOptions, Trainer,
     auto_batch_plan, probe_batch_size,

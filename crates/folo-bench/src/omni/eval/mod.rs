@@ -171,7 +171,7 @@ pub fn evaluate_omni_entry<E: OmniEntry + ?Sized>(
     Ok(report)
 }
 
-fn generate_gt_episode(
+pub(super) fn generate_gt_episode(
     env_name: &str,
     env_tag: u64,
     ep_idx: usize,
