@@ -130,11 +130,169 @@ fn tracker_beats_stateless_and_oracle_sets_upper_bound() {
         stateless.vs_tracker_delta_map50
     );
 
+    // Every capability score with both baseline_metric and delta must satisfy `delta == primary - baseline`.
+    for sc in [&oracle, &tracker, &stateless, &copy] {
+        for cap in &sc.capabilities {
+            if let (Some(base), Some(delta)) = (cap.baseline_metric, cap.delta) {
+                assert!(
+                    (delta - (cap.primary_metric - base)).abs() < 1e-12,
+                    "{} / {}: delta={delta} != primary({}) - baseline({base})",
+                    sc.entry_name,
+                    cap.capability,
+                    cap.primary_metric
+                );
+            }
+        }
+    }
+
+    // Stateless detector cannot suffer scene-cut drift and sees clean passive frames cleanly.
+    assert_eq!(stateless.scene_cut_drop_map50, 0.0, "stateless detector must have 0.0 scene-cut drop");
+    assert_eq!(
+        stateless.capabilities.iter().find(|c| c.capability == "passive_observation").unwrap().primary_metric,
+        1.0,
+        "stateless detector must score 1.0 on passive observation"
+    );
+
     // Copy-last lower bound.
     assert_eq!(copy.unseen_lighting_retention, 0.0);
     assert!(copy.sustained_occlusion_map50.iter().all(|&(_, m)| m == 0.0));
     assert_eq!(copy.passive_action_free_map50, 0.0);
     assert!(copy.vs_tracker_delta_map50 < 0.0);
+    assert_eq!(
+        copy.capabilities.iter().find(|c| c.capability == "vs_detector_tracker").unwrap().grade,
+        ReadinessGrade::Weak
+    );
+}
+
+#[test]
+fn passive_probe_strips_actions_resolution_is_order_independent_and_tracker_sanitizes_malformed_boxes() {
+    // 1. Recording entry verifies passive resets receive empty `context_actions` and `prefix_actions`.
+    struct RecordingEntry {
+        inner: StatelessOracleVisionEntry,
+        passive_resets_with_actions: usize,
+        saw_passive_reset: bool,
+        last_was_empty_actions: bool,
+    }
+    impl OmniEntry for RecordingEntry {
+        fn name(&self) -> &str {
+            "recording"
+        }
+        fn detect_static(&mut self, frame: &Image) -> folo_bench::omni::Result<(Vec<Detection>, f64)> {
+            self.inner.detect_static(frame)
+        }
+        fn reset(&mut self, ctx: &WorldRolloutContext) -> folo_bench::omni::Result<()> {
+            self.last_was_empty_actions = ctx.context_actions.is_empty() && ctx.prefix_actions.is_empty();
+            if self.last_was_empty_actions {
+                self.saw_passive_reset = true;
+            }
+            self.inner.reset(ctx)
+        }
+        fn step_observe(
+            &mut self,
+            observed_frame: &Image,
+            prev_action: Option<&Action>,
+        ) -> folo_bench::omni::Result<Vec<Detection>> {
+            if prev_action.is_none() && !self.last_was_empty_actions {
+                // Scene-cut uses Some(action) warmup then None on the cut frame; passive observation
+                // must have received empty actions on reset.
+            }
+            self.inner.step_observe(observed_frame, prev_action)
+        }
+        fn step_rollout(&mut self, action: &Action) -> folo_bench::omni::Result<OmniStepOut> {
+            if !self.last_was_empty_actions {
+                self.passive_resets_with_actions += 1;
+            }
+            self.inner.step_rollout(action)
+        }
+    }
+    let cfg = fast_cfg("arena");
+    let mut rec = RecordingEntry {
+        inner: StatelessOracleVisionEntry::new(),
+        passive_resets_with_actions: 0,
+        saw_passive_reset: false,
+        last_was_empty_actions: false,
+    };
+    let _ = evaluate_omni_readiness(&cfg, &mut rec).unwrap();
+    assert!(rec.saw_passive_reset, "passive probe must invoke reset with empty action histories");
+    assert_eq!(
+        rec.passive_resets_with_actions, 0,
+        "passive forecast must never see privileged context_actions or prefix_actions"
+    );
+
+    // 2. Paired resolution sweep is order-independent, and a 1-resolution sweep grades NotEvaluated.
+    let mut rev_cfg = fast_cfg("arena");
+    rev_cfg.resolutions.reverse();
+    let fwd = evaluate_omni_readiness(&cfg, &mut StatelessOracleVisionEntry::new()).unwrap();
+    let rev = evaluate_omni_readiness(&rev_cfg, &mut StatelessOracleVisionEntry::new()).unwrap();
+    assert_eq!(fwd.resolution_scaling[0].0, rev.resolution_scaling[1].0);
+    assert_eq!(fwd.resolution_scaling[0].1, rev.resolution_scaling[1].1);
+    assert_eq!(fwd.resolution_scaling[1].0, rev.resolution_scaling[0].0);
+    assert_eq!(fwd.resolution_scaling[1].1, rev.resolution_scaling[0].1);
+
+    let single_res_cfg = OmniReadinessConfig { resolutions: vec![[64, 64]], ..fast_cfg("arena") };
+    let single = evaluate_omni_readiness(&single_res_cfg, &mut StatelessOracleVisionEntry::new()).unwrap();
+    assert_eq!(
+        single.capabilities.iter().find(|c| c.capability == "resolution_scaling").unwrap().grade,
+        ReadinessGrade::NotEvaluated
+    );
+
+    // 3. DetectorKalmanTrackerEntry survives NaN / Inf / inverted detections and invalid config without panic.
+    struct MalformedDetector(usize);
+    impl OmniEntry for MalformedDetector {
+        fn name(&self) -> &str {
+            "malformed"
+        }
+        fn detect_static(&mut self, _frame: &Image) -> folo_bench::omni::Result<(Vec<Detection>, f64)> {
+            Ok((
+                vec![Detection { bbox: folo_vision::Xyxy::new(5.0, 5.0, 25.0, 25.0), score: 0.9, class: 0 }],
+                0.1,
+            ))
+        }
+        fn reset(&mut self, _ctx: &WorldRolloutContext) -> folo_bench::omni::Result<()> {
+            self.0 = 0;
+            Ok(())
+        }
+        fn step_observe(
+            &mut self,
+            _observed_frame: &Image,
+            _prev_action: Option<&Action>,
+        ) -> folo_bench::omni::Result<Vec<Detection>> {
+            self.0 += 1;
+            Ok(vec![
+                Detection { bbox: folo_vision::Xyxy::new(f32::NAN, 10.0, 20.0, 20.0), score: 0.95, class: 0 },
+                Detection {
+                    bbox: folo_vision::Xyxy::new(5.0, 5.0, f32::INFINITY, 25.0),
+                    score: 0.9,
+                    class: 0,
+                },
+                Detection { bbox: folo_vision::Xyxy::new(5.0, 5.0, 25.0, 25.0), score: f32::NAN, class: 0 },
+                Detection { bbox: folo_vision::Xyxy::new(30.0, 30.0, 10.0, 10.0), score: 0.8, class: 0 },
+            ])
+        }
+        fn step_rollout(&mut self, _action: &Action) -> folo_bench::omni::Result<OmniStepOut> {
+            Ok(OmniStepOut {
+                frame: None,
+                detections: Vec::new(),
+                anticipated_detections: Vec::new(),
+                reward: None,
+                done: None,
+                step_ms: 0.1,
+            })
+        }
+    }
+    let bad_kcfg = folo_bench::omni::KalmanTrackerConfig {
+        iou_threshold: f32::NAN,
+        max_age: 5,
+        score_decay: -2.0,
+        size_vel_damping: 2.5,
+        pos_q: -1.0,
+        vel_q: f64::INFINITY,
+        meas_r: 0.0,
+    };
+    let mut tracker = DetectorKalmanTrackerEntry::wrapping("sanitized", Box::new(MalformedDetector(0)))
+        .with_config(bad_kcfg);
+    let rep = evaluate_omni_readiness(&fast_cfg("arena"), &mut tracker).unwrap();
+    assert!(rep.is_finite());
 }
 
 #[test]

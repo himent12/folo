@@ -45,6 +45,30 @@ impl Default for KalmanTrackerConfig {
     }
 }
 
+impl KalmanTrackerConfig {
+    /// Returns a validated/sanitized copy so non-finite or out-of-range hyperparameters can never
+    /// produce NaN states or negative variances.
+    pub fn sanitized(self) -> Self {
+        let d = Self::default();
+        let finite_clamp = |v: f32, lo: f32, hi: f32, fallback: f32| {
+            if v.is_finite() { v.clamp(lo, hi) } else { fallback }
+        };
+        let finite_clamp_f64 = |v: f64, lo: f64, hi: f64, fallback: f64| {
+            if v.is_finite() { v.clamp(lo, hi) } else { fallback }
+        };
+        let finite_min = |v: f64, lo: f64, fallback: f64| if v.is_finite() { v.max(lo) } else { fallback };
+        Self {
+            iou_threshold: finite_clamp(self.iou_threshold, 0.0, 1.0, d.iou_threshold),
+            max_age: self.max_age,
+            score_decay: finite_clamp(self.score_decay, 0.0, 1.0, d.score_decay),
+            size_vel_damping: finite_clamp_f64(self.size_vel_damping, 0.0, 1.0, d.size_vel_damping),
+            pos_q: finite_min(self.pos_q, 0.0, d.pos_q),
+            vel_q: finite_min(self.vel_q, 0.0, d.vel_q),
+            meas_r: finite_min(self.meas_r, 1e-9, d.meas_r),
+        }
+    }
+}
+
 /// 1D constant-velocity Kalman filter state `(pos, vel)` with symmetric 2x2 covariance `[[p00, p01], [p01, p11]]`.
 #[derive(Clone, Copy, Debug)]
 struct KalmanAxis {
@@ -63,11 +87,13 @@ impl KalmanAxis {
 
     #[inline]
     fn predict(&mut self, vel_damping: f64, pos_q: f64, vel_q: f64) {
-        self.v *= vel_damping;
+        let d = vel_damping;
+        self.v *= d;
         self.x += self.v;
-        let p00 = self.p00 + 2.0 * self.p01 + self.p11 + pos_q;
-        let p01 = self.p01 + self.p11;
-        let p11 = self.p11 + vel_q;
+        // Exact damped transition `F = [[1, d], [0, d]]`: `F P F^T + Q`.
+        let p00 = self.p00 + 2.0 * d * self.p01 + d * d * self.p11 + pos_q;
+        let p01 = d * self.p01 + d * d * self.p11;
+        let p11 = d * d * self.p11 + vel_q;
         self.p00 = p00;
         self.p01 = p01;
         self.p11 = p11;
@@ -122,16 +148,22 @@ impl KalmanTrack {
         self.w.predict(cfg.size_vel_damping, cfg.pos_q * 0.25, cfg.vel_q * 0.25);
         self.h.predict(cfg.size_vel_damping, cfg.pos_q * 0.25, cfg.vel_q * 0.25);
         let (wf, hf) = (frame_size[0] as f64, frame_size[1] as f64);
-        self.w.x = self.w.x.clamp(1.0, wf.max(1.0));
-        self.h.x = self.h.x.clamp(1.0, hf.max(1.0));
+        let max_w = wf.max(1.0);
+        let max_h = hf.max(1.0);
+        self.w.x = if self.w.x.is_finite() { self.w.x.clamp(1.0, max_w) } else { 1.0 };
+        self.h.x = if self.h.x.is_finite() { self.h.x.clamp(1.0, max_h) } else { 1.0 };
         // Keep predicted centers within frame boundaries while coasting.
         let half_w = self.w.x * 0.5;
         let half_h = self.h.x * 0.5;
-        if wf > 0.0 {
-            self.cx.x = self.cx.x.clamp(half_w.min(wf), (wf - half_w).max(0.0));
+        if wf > 0.0 && self.cx.x.is_finite() {
+            let lo = half_w.min(wf);
+            let hi = (wf - half_w).max(0.0);
+            self.cx.x = if lo <= hi { self.cx.x.clamp(lo, hi) } else { wf * 0.5 };
         }
-        if hf > 0.0 {
-            self.cy.x = self.cy.x.clamp(half_h.min(hf), (hf - half_h).max(0.0));
+        if hf > 0.0 && self.cy.x.is_finite() {
+            let lo = half_h.min(hf);
+            let hi = (hf - half_h).max(0.0);
+            self.cy.x = if lo <= hi { self.cy.x.clamp(lo, hi) } else { hf * 0.5 };
         }
         self.time_since_update = self.time_since_update.saturating_add(1);
     }
@@ -149,7 +181,7 @@ impl KalmanTrack {
     fn to_detection(&self, frame_size: [u32; 2], score_decay: f32) -> Option<Detection> {
         let (wf, hf) = (frame_size[0] as f32, frame_size[1] as f32);
         let (cx, cy, w, h) = (self.cx.x as f32, self.cy.x as f32, self.w.x as f32, self.h.x as f32);
-        if !(cx.is_finite() && cy.is_finite() && w.is_finite() && h.is_finite()) {
+        if !(cx.is_finite() && cy.is_finite() && w.is_finite() && h.is_finite() && self.score.is_finite()) {
             return None;
         }
         let x1 = (cx - w * 0.5).clamp(0.0, wf);
@@ -168,7 +200,15 @@ impl KalmanTrack {
 }
 
 #[inline]
+fn box_is_finite(b: Xyxy) -> bool {
+    b.x1.is_finite() && b.y1.is_finite() && b.x2.is_finite() && b.y2.is_finite()
+}
+
+#[inline]
 fn box_iou(a: Xyxy, b: Xyxy) -> f32 {
+    if !(box_is_finite(a) && box_is_finite(b)) {
+        return 0.0;
+    }
     let ix1 = a.x1.max(b.x1);
     let iy1 = a.y1.max(b.y1);
     let ix2 = a.x2.min(b.x2);
@@ -227,14 +267,26 @@ impl DetectorKalmanTrackerEntry {
         }
     }
 
-    /// Replaces the tracker hyperparameters.
+    /// Replaces the tracker hyperparameters (sanitizing non-finite or out-of-range fields).
     pub fn with_config(mut self, config: KalmanTrackerConfig) -> Self {
-        self.config = config;
+        self.config = config.sanitized();
         self
+    }
+
+    fn sanitize_input(det: &Detection, frame_size: [u32; 2]) -> Option<Detection> {
+        if !(box_is_finite(det.bbox) && det.score.is_finite()) {
+            return None;
+        }
+        let bbox = det.bbox.clip(frame_size[0] as f32, frame_size[1] as f32);
+        if !(box_is_finite(bbox) && bbox.x2 > bbox.x1 && bbox.y2 > bbox.y1) {
+            return None;
+        }
+        Some(Detection { bbox, score: det.score.clamp(0.0, 1.0), class: det.class })
     }
 
     fn step_tracks(&mut self, dets: &[Detection]) -> Vec<Detection> {
         let frame_size = self.frame_size;
+        let dets: Vec<Detection> = dets.iter().filter_map(|d| Self::sanitize_input(d, frame_size)).collect();
         for track in &mut self.tracks {
             track.predict(&self.config, frame_size);
         }
@@ -368,5 +420,46 @@ impl OmniEntry for DetectorKalmanTrackerEntry {
                 frame_size: self.frame_size,
             }) as Box<dyn OmniEntry>
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn kalman_axis_predict_propagates_damped_covariance_exactly() {
+        let mut ax = KalmanAxis { x: 10.0, v: 4.0, p00: 2.0, p01: 0.5, p11: 3.0 };
+        let (d, q0, q1) = (0.75, 0.25, 0.10);
+        ax.predict(d, q0, q1);
+        assert!((ax.v - 3.0).abs() < 1e-12);
+        assert!((ax.x - 13.0).abs() < 1e-12);
+        let exp_p00 = 2.0 + 2.0 * d * 0.5 + d * d * 3.0 + q0;
+        let exp_p01 = d * 0.5 + d * d * 3.0;
+        let exp_p11 = d * d * 3.0 + q1;
+        assert!((ax.p00 - exp_p00).abs() < 1e-12);
+        assert!((ax.p01 - exp_p01).abs() < 1e-12);
+        assert!((ax.p11 - exp_p11).abs() < 1e-12);
+    }
+
+    #[test]
+    fn box_iou_and_sanitizer_reject_non_finite_and_inverted_boxes() {
+        let ok = Xyxy::new(5.0, 5.0, 25.0, 25.0);
+        assert_eq!(box_iou(ok, Xyxy::new(f32::NAN, 10.0, 20.0, 20.0)), 0.0);
+        assert_eq!(box_iou(ok, Xyxy::new(5.0, 5.0, f32::INFINITY, 25.0)), 0.0);
+        assert!(
+            DetectorKalmanTrackerEntry::sanitize_input(
+                &Detection { bbox: ok, score: f32::NAN, class: 0 },
+                [64, 64],
+            )
+            .is_none()
+        );
+        assert!(
+            DetectorKalmanTrackerEntry::sanitize_input(
+                &Detection { bbox: Xyxy::new(20.0, 20.0, 10.0, 10.0), score: 0.9, class: 0 },
+                [64, 64],
+            )
+            .is_none()
+        );
     }
 }

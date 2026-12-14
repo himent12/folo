@@ -724,11 +724,28 @@ fn omni_readiness_baselines_and_weights_roundtrip() {
     assert_eq!(card.fingerprint.len(), 32);
     assert!(card.is_finite());
 
-    let saved: OmniRealWorldScorecard =
-        serde_json::from_str(&std::fs::read_to_string(&out_json).unwrap()).unwrap();
+    let saved_bytes = std::fs::read(&out_json).unwrap();
+    let saved: OmniRealWorldScorecard = serde_json::from_slice(&saved_bytes).unwrap();
     assert_eq!(saved.fingerprint, card.fingerprint);
     assert_eq!(saved.entry_name, card.entry_name);
     assert_eq!(saved.capabilities.len(), card.capabilities.len());
+
+    // Re-running with an existing `--out` path refuses to overwrite (`output_exists`, exit 1).
+    cmd_err(
+        &["omni", "readiness", "--baseline", "tracker", "--out", s(&out_json)],
+        "--episodes 1 --seed 3",
+        1,
+        "output_exists",
+    );
+    assert_eq!(std::fs::read(&out_json).unwrap(), saved_bytes);
+
+    // Invalid `--device` is rejected even in `--baseline` mode.
+    cmd_err(
+        &["omni", "readiness", "--baseline", "tracker"],
+        "--episodes 1 --device bogus",
+        2,
+        "invalid_config",
+    );
 
     // Saved `.folo` omni weights run cleanly through `folo omni readiness --weights`.
     let model = dir.join("tiny_omni.folo");

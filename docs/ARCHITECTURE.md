@@ -380,7 +380,10 @@ builds on.
   `OmniEntry`, `OmniBenchConfig`, `OmniStressCondition`, `apply_stress`, `evaluate_omni_entry`, `OmniOracleEntry`,
   `CopyLastOmniEntry`, `StatelessOracleVisionEntry`), producing fingerprinted `folo_api::OmniEvalReport`s across clean
   detection, temporal stress/occlusion recovery, anticipatory future forecasting, world fidelity + Pixel/Object ACS +
-  entity tracking + reward/done, speed, and optional closed-loop MPC.
+  entity tracking + reward/done, speed, and optional closed-loop MPC, plus `omni::readiness`
+  (`OMNI_READINESS_ENGINE_VERSION`, `OmniReadinessConfig`, `DetectorKalmanTrackerEntry`, `evaluate_omni_readiness`,
+  `folo_api::OmniRealWorldScorecard`) probing lighting shifts, sustained blackouts, frames-only passive streams,
+  scene cuts, paired multi-resolution scaling, and head-to-head comparison against a Kalman detector+tracker.
 
 ### folo-wasm
 FOLO in the browser ([WASM.md](WASM.md): JS API, build and limits). `crates/folo-wasm` (wasm-bindgen) loads `.folo`
@@ -435,7 +438,7 @@ trait as the HTTP handlers: the embedded `RealStore` / `MockStore`, or `proxy::H
 
 ### folo-cli
 The `folo` binary ([CLI.md](CLI.md)): `serve`, `describe`, `doctor`, `train`, `stop`, `val`, `predict`, `export`,
-`quantize`, `bench`, `dataset check|stats|synth|convert`, `weights`, `cloud`, `label`, `world` (`envs|synth|stats|check|train|eval|bench|rollout|plan|export|inspect`), `omni` (`synth|train|detect|rollout|plan|bench|export`) and `mcp` (Model Context Protocol server over
+`quantize`, `bench`, `dataset check|stats|synth|convert`, `weights`, `cloud`, `label`, `world` (`envs|synth|stats|check|train|eval|bench|rollout|plan|export|inspect`), `omni` (`synth|train|detect|rollout|plan|bench|readiness|export`) and `mcp` (Model Context Protocol server over
 stdio so agents can train and run models); `bench` and `label` run folo-mcp's benchmark and labeling operations. Every
 command takes
 `--json` (one JSON object per line on stdout, human text on stderr; `folo mcp` keeps stdout for the protocol, also

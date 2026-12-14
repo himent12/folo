@@ -42,6 +42,7 @@ pub(super) fn readiness(args: OmniReadinessArgs, out: Out) -> Result<(), CliErro
     }
 
     let explicit_env = args.env.as_deref().map(validate_env_name).transpose()?;
+    let device = resolve_world_device("omni readiness", &args.device)?;
     let t0 = Instant::now();
     let (env_name, scorecard) = if let Some(baseline) = args.baseline {
         let env_name = explicit_env.unwrap_or_else(|| "arena".to_string());
@@ -64,7 +65,6 @@ pub(super) fn readiness(args: OmniReadinessArgs, out: Out) -> Result<(), CliErro
             .weights
             .as_ref()
             .ok_or_else(|| invalid_config("pass either `--baseline <name>` or `--weights <path>`"))?;
-        let device = resolve_world_device("omni readiness", &args.device)?;
         let (model, meta) = load_omni_model(weights_path, device)?;
         let (env_name, action_space, class_remap) = match explicit_env {
             Some(env_id) => {

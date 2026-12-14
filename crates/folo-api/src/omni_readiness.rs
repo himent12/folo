@@ -122,11 +122,11 @@ api_enums! {
     #[serde(rename_all = "snake_case")]
     [Default, Hash]
     ReadinessGrade {
-        Ready => "Meets the real-world deployment bar for this capability.",
-        Partial => "Shows usable signal but falls short of the full deployment bar.",
-        Weak => "Fails the capability probe or underperforms the reference baseline.",
+        Ready => "Meets the configured synthetic probe threshold for this capability.",
+        Partial => "Shows usable signal on the synthetic probe but falls short of the Ready threshold.",
+        Weak => "Fails the synthetic capability probe or underperforms the reference baseline.",
         #[default]
-        NotEvaluated => "Capability was skipped or had insufficient samples to grade.",
+        NotEvaluated => "Capability was skipped or had insufficient samples/resolutions to grade.",
     }
 }
 
@@ -302,12 +302,29 @@ mod tests {
             assert!(serde_json::to_string(&sc).is_err());
         }
 
-        // Canonicalizes -0.0 cleanly to +0.0 on round-trip.
+        // Canonicalizes literal `-0.0` in deserialized JSON cleanly to `+0.0`.
         let mut neg_zero = sample_scorecard();
         neg_zero.vs_tracker_delta_map50 = -0.0;
         let back: OmniRealWorldScorecard =
             serde_json::from_str(&serde_json::to_string(&neg_zero).unwrap()).unwrap();
         assert_eq!(back.vs_tracker_delta_map50.to_bits(), 0.0f64.to_bits());
+
+        let lit_json = serde_json::to_string(&sample_scorecard())
+            .unwrap()
+            .replace("\"vs_tracker_delta_map50\":0.0", "\"vs_tracker_delta_map50\":-0.0")
+            .replace("\"baseline_metric\":0.0", "\"baseline_metric\":-0.0");
+        let parsed_neg: OmniRealWorldScorecard = serde_json::from_str(&lit_json).unwrap();
+        assert_eq!(parsed_neg.vs_tracker_delta_map50.to_bits(), 0.0f64.to_bits());
+        assert_eq!(parsed_neg.capabilities[0].baseline_metric.unwrap().to_bits(), 0.0f64.to_bits());
+
+        // Rejects invalid / non-numeric scalar and tuple metrics on deserialization.
+        let bad_scalar = serde_json::to_string(&sample_scorecard())
+            .unwrap()
+            .replace("\"unseen_lighting_retention\":1.0", "\"unseen_lighting_retention\":\"NaN\"");
+        assert!(serde_json::from_str::<OmniRealWorldScorecard>(&bad_scalar).is_err());
+        let bad_tuple =
+            serde_json::to_string(&sample_scorecard()).unwrap().replace("[1,0.95]", "[1,\"inf\"]");
+        assert!(serde_json::from_str::<OmniRealWorldScorecard>(&bad_tuple).is_err());
     }
 
     #[cfg(feature = "schema")]

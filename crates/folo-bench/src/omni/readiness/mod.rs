@@ -12,7 +12,12 @@
 //! 6. **Scene-Cut / Prior-Mismatch Robustness** — single-frame post-cut recovery vs ghost hallucination.
 //! 7. **Resolution Scaling** — multi-resolution detection accuracy (`[64, 64]`, `[128, 128]`).
 //! 8. **Practical Value vs Detector+Tracker** — head-to-head sustained-occlusion delta against
-//!    [`DetectorKalmanTrackerEntry`].
+//!    [`DetectorKalmanTrackerEntry`] (seeded with simulator truth on visible frames).
+//!
+//! Note: uncertainty calibration, multi-future diversity, and sample efficiency are not measured by
+//! this synthetic probe suite (treat them as `NotEvaluated` here; use dedicated calibration,
+//! multimodal, and learning-curve evaluators for those dimensions). Grades reflect the configured
+//! synthetic probe thresholds rather than a blanket real-world deployment verdict.
 
 pub mod eval;
 pub mod tracker;
