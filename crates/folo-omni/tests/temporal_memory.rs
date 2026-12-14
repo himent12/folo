@@ -388,7 +388,47 @@ fn temporal_detect_300_frame_occlusion_persistence_and_fused_feedback() {
             "expected GPU plan replay on frame 3, refusal={:?}",
             gp.plan_refusal()
         );
+
+        // Toggling feedback_fused_neck mid-stream preserves existing slot IDs and isolates GPU plan keys.
+        let before_ids: Vec<u64> = gp.persistent_objects().iter().map(|s| s.slot_id).collect();
+        gp.set_persistence(Some(TemporalPersistenceConfig::default().with_feedback_fused_neck(false)))
+            .unwrap();
+        assert_eq!(
+            gp.persistent_objects().iter().map(|s| s.slot_id).collect::<Vec<_>>(),
+            before_ids,
+            "set_persistence must preserve live slots and ID counter when persistence remains enabled"
+        );
+        let _ = gp.detect_next(&img2, None).unwrap();
+
+        // GPU F16 weights + strict F32 recurrent memory carry under ForwardPlans replay.
+        if folo_core::backend::computes_f16(dev) {
+            let mut gm_f16 = model.clone_weights().unwrap();
+            gm_f16.to_dtype(DType::F16).unwrap();
+            gm_f16.to_device(dev).unwrap();
+            gm_f16.eval();
+            let mut gp_f16 = TemporalDetectEngine::new(gm_f16, nms.clone(), 0.0)
+                .unwrap()
+                .with_persistence(TemporalPersistenceConfig::default().with_feedback_fused_neck(true))
+                .unwrap();
+            gp_f16.reset(&img0, 7).unwrap();
+            for f in [&img1, &img2, &img1] {
+                let _ = gp_f16.detect_next(f, None).unwrap();
+                assert_eq!(
+                    gp_f16.latest_memory().unwrap().dtype(),
+                    DType::F32,
+                    "GPU F16 chrono TemporalDetectEngine must preserve F32 recurrent memory across replays"
+                );
+            }
+            assert!(
+                gp_f16.plan_replays() >= 1,
+                "expected GPU F16 plan replay on frame 3, refusal={:?}",
+                gp_f16.plan_refusal()
+            );
+        }
     }
+
+    // MemoryWriteGate must reject oversized c_mid that would overflow c_mid * c_mid on wasm32.
+    assert!(folo_omni::MemoryWriteGate::new(65_536, 8, &mut Rng::seed(1)).is_err());
 
     // 3. 300-frame full-occlusion sequence: visible frames 0..4, occluded 4..304, reappears at 304.
     let vis_img = make_target_frame(12, 12, 4);

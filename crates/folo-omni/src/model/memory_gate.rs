@@ -18,10 +18,14 @@ use folo_nn::{Conv2d, Conv2dConfig, Forward, GroupNorm, Module};
 use super::ops::{match_dtype, safe_groups};
 use crate::error::{OmniError, Result, ensure_omni};
 
+/// Maximum projection elements (`c_mid * c_mid`) allowed by [`MemoryWriteGate::new`] to guard
+/// against `usize` overflow on `wasm32` and runaway single-layer weight allocations.
+const MAX_GATE_PROJ_ELEMS: usize = 64 * 1024 * 1024;
+
 /// Object-grounded pre-memory semantic injector and per-cell occlusion write gate.
 ///
 /// Both `prior_proj` and `gate_conv` are zero-initialised so at step 0:
-/// - `mid1_in == mid1` bit-identically (preserving exact zero-init model parity), and
+/// - `mid1_in == mid1` numerically for all finite inputs (`mid1 + 0.0 == mid1`), and
 /// - `write_gate == 0.5` uniformly (maximum sigmoid gradient for immediate learning).
 pub struct MemoryWriteGate {
     /// Pre-activation GroupNorm on incoming `prior_spatial` (`c_mid`).
@@ -43,6 +47,16 @@ impl MemoryWriteGate {
         let two_mid = c_mid
             .checked_mul(2)
             .ok_or_else(|| OmniError::Invalid("MemoryWriteGate: 2 * c_mid overflow".into()))?;
+        let proj_elems = c_mid
+            .checked_mul(c_mid)
+            .ok_or_else(|| OmniError::Invalid("MemoryWriteGate: c_mid * c_mid overflow".into()))?;
+        let proj_bytes = proj_elems
+            .checked_mul(std::mem::size_of::<f32>())
+            .ok_or_else(|| OmniError::Invalid("MemoryWriteGate: projection byte count overflow".into()))?;
+        ensure_omni!(
+            proj_elems <= MAX_GATE_PROJ_ELEMS && proj_bytes <= isize::MAX as usize,
+            "MemoryWriteGate: c_mid={c_mid} projection ({proj_elems} elems) exceeds limit {MAX_GATE_PROJ_ELEMS}"
+        );
         let prior_norm = GroupNorm::new(safe_groups(groups, c_mid), c_mid)?;
         let prior_proj = Conv2d::from_tensors(
             Conv2dConfig::new(c_mid, c_mid, 1).padding(0),

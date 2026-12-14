@@ -369,8 +369,19 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
     }
 
     /// Enable, update, or disable temporal persistence (`None` disables).
+    ///
+    /// Updating an already-enabled persistence configuration preserves live slots and the
+    /// monotonic `slot_id` counter (for example when toggling `feedback_fused_neck` mid-stream).
     pub fn set_persistence(&mut self, cfg: Option<TemporalPersistenceConfig>) -> Result<()> {
-        self.persistence = cfg.map(persistence::PersistentSlotBank::new).transpose()?;
+        match (self.persistence.as_mut(), cfg) {
+            (Some(bank), Some(new_cfg)) => bank.set_config(new_cfg)?,
+            (None, Some(new_cfg)) => {
+                self.persistence = Some(persistence::PersistentSlotBank::new(new_cfg)?);
+            }
+            (_, None) => {
+                self.persistence = None;
+            }
+        }
         Ok(())
     }
 
@@ -476,7 +487,12 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
         let persistent_objects = self
             .persistence
             .as_mut()
-            .map(|bank| bank.update(&detections, frame_index, [img_h, img_w]))
+            .map(|bank| {
+                if frame_index == 0 {
+                    bank.reset();
+                }
+                bank.update(&detections, frame_index, [img_h, img_w])
+            })
             .unwrap_or_default();
         Ok(TemporalDetectOutput {
             frame_index,
@@ -554,9 +570,6 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
                 .transpose()?;
             let candidate_state =
                 self.rollout.build_reset_state_with_prev_n3(init_ctx, Some(seed), init_prev_n3)?;
-            if let Some(bank) = &mut self.persistence {
-                bank.reset();
-            }
             let mut out =
                 self.finish_eager_step(&neck_raw, prepared_prior, candidate_state, detections, false, 0)?;
             self.last_letterbox = lb;

@@ -17,7 +17,7 @@ pub(crate) use reward_head::ObjGrounding;
 pub use reward_head::OmniRewardDoneHead;
 
 use super::memory_gate::MemoryWriteGate;
-use super::ops::{match_dtype, run_adagn_res_block, run_attn_block_windowed, safe_groups, spatial_max_safe};
+use super::ops::{match_dtype, run_adagn_res_block, run_attn_block_windowed, safe_groups};
 use crate::config::OmniModelConfig;
 use crate::error::{OmniError, Result, ensure_omni};
 

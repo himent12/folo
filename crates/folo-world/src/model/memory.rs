@@ -289,45 +289,77 @@ impl SpatialMemoryCell {
         // Gate zero-copy `conv2d_act_cat` + fused activation on GPU: on CPU, `conv2d_act_cat`
         // dispatches Winograd / fused epilogue only under `no_grad()`, breaking bit-exact parity
         // with grad-enabled CPU passes across CPU ISAs.
-        let (z, h_cand) = if is_gpu {
+        let (z_f32_opt, z_raw_opt, h_cand) = if is_gpu {
             let gates_p = self.gates_conv.config().params();
-            let gates = Tensor::conv2d_act_cat(
-                &[&feat_proj, &h_in],
-                &self.gates_conv.weight,
-                self.gates_conv.bias.as_ref(),
-                &gates_p,
-                Some(UnaryOp::Sigmoid),
-            )?;
-            let r = gates.narrow(1, 0, self.mem_channels)?;
-            let z = gates.narrow(1, self.mem_channels, self.mem_channels)?;
-            let h_in_r = match_dtype(&h_in, r.dtype())?;
-            let rh = r.mul(&h_in_r)?;
-            let feat_proj_c = match_dtype(&feat_proj, rh.dtype())?;
-            let cand_p = self.cand_conv.config().params();
-            let h_cand = Tensor::conv2d_act_cat(
-                &[&feat_proj_c, &rh],
-                &self.cand_conv.weight,
-                self.cand_conv.bias.as_ref(),
-                &cand_p,
-                Some(UnaryOp::Tanh),
-            )?;
-            (z, h_cand)
+            if self.max_horizon_steps > 0 {
+                // Keep update-gate logits in F32 before sigmoid so tiny slow-lane rates
+                // (e.g. logit <= -20 or huge chrono horizons) never underflow to exact 0.0 in F16.
+                let gates = Tensor::conv2d_act_cat(
+                    &[&feat_proj, &h_in],
+                    &self.gates_conv.weight,
+                    self.gates_conv.bias.as_ref(),
+                    &gates_p,
+                    None,
+                )?;
+                let r = gates.narrow(1, 0, self.mem_channels)?.sigmoid()?;
+                let z_f32 = match_dtype(&gates.narrow(1, self.mem_channels, self.mem_channels)?, DType::F32)?
+                    .sigmoid()?;
+                let h_in_r = match_dtype(&h_in, r.dtype())?;
+                let rh = r.mul(&h_in_r)?;
+                let feat_proj_c = match_dtype(&feat_proj, rh.dtype())?;
+                let cand_p = self.cand_conv.config().params();
+                let h_cand = Tensor::conv2d_act_cat(
+                    &[&feat_proj_c, &rh],
+                    &self.cand_conv.weight,
+                    self.cand_conv.bias.as_ref(),
+                    &cand_p,
+                    Some(UnaryOp::Tanh),
+                )?;
+                (Some(z_f32), None, h_cand)
+            } else {
+                let gates = Tensor::conv2d_act_cat(
+                    &[&feat_proj, &h_in],
+                    &self.gates_conv.weight,
+                    self.gates_conv.bias.as_ref(),
+                    &gates_p,
+                    Some(UnaryOp::Sigmoid),
+                )?;
+                let r = gates.narrow(1, 0, self.mem_channels)?;
+                let z = gates.narrow(1, self.mem_channels, self.mem_channels)?;
+                let h_in_r = match_dtype(&h_in, r.dtype())?;
+                let rh = r.mul(&h_in_r)?;
+                let feat_proj_c = match_dtype(&feat_proj, rh.dtype())?;
+                let cand_p = self.cand_conv.config().params();
+                let h_cand = Tensor::conv2d_act_cat(
+                    &[&feat_proj_c, &rh],
+                    &self.cand_conv.weight,
+                    self.cand_conv.bias.as_ref(),
+                    &cand_p,
+                    Some(UnaryOp::Tanh),
+                )?;
+                (None, Some(z), h_cand)
+            }
         } else {
             let gate_in = Tensor::cat(&[feat_proj.clone(), h_in.clone()], 1)?;
             let gates = self.gates_conv.forward(&gate_in)?;
             let r = gates.narrow(1, 0, self.mem_channels)?.sigmoid()?;
-            let z = gates.narrow(1, self.mem_channels, self.mem_channels)?.sigmoid()?;
+            let z_logits = gates.narrow(1, self.mem_channels, self.mem_channels)?;
+            let (z_f32_opt, z_raw_opt) = if self.max_horizon_steps > 0 {
+                (Some(match_dtype(&z_logits, DType::F32)?.sigmoid()?), None)
+            } else {
+                (None, Some(z_logits.sigmoid()?))
+            };
             let rh = r.mul(&match_dtype(&h_in, r.dtype())?)?;
             let cand_in = Tensor::cat(&[match_dtype(&feat_proj, rh.dtype())?, rh], 1)?;
             let h_cand = self.cand_conv.forward(&cand_in)?.tanh()?;
-            (z, h_cand)
+            (z_f32_opt, z_raw_opt, h_cand)
         };
 
         // Algebraically identical to `(1 - z_eff) * h_prev + z_eff * h_cand`: during GPU `no_grad`
         // inference use `h_prev + z_eff * (h_cand - h_prev)` to eliminate the `1 - z_eff` dispatch,
         // while keeping the exact grad-invariant formula on CPU and when autograd is enabled.
         let (h_next, h_for_norm) = if self.max_horizon_steps > 0 {
-            let z_f32 = match_dtype(&z, DType::F32)?;
+            let z_f32 = z_f32_opt.expect("chrono z_f32");
             let z_eff = match write_gate {
                 Some(wg) => z_f32.mul(&match_dtype(wg, DType::F32)?)?,
                 None => z_f32,
@@ -342,6 +374,7 @@ impl SpatialMemoryCell {
             let h_for_norm = match_dtype(&h_next, comp_dt)?;
             (h_next, h_for_norm)
         } else {
+            let z = z_raw_opt.expect("legacy z");
             let z_c = match_dtype(&z, h_cand.dtype())?;
             let z_eff = match write_gate {
                 Some(wg) => z_c.mul(&match_dtype(wg, h_cand.dtype())?)?,
@@ -766,19 +799,47 @@ mod tests {
         let mut cell_f16 = SpatialMemoryCell::new_with_horizon(8, 4, 300, &mut Rng::seed(0)).unwrap();
         copy_module_weights(&cell_f16, &cell_g).unwrap();
         move_module_to(&mut cell_f16, DType::F16, dev).unwrap();
+        // Exercise B = 2 (non-contiguous narrow view in F16 -> F32 cast and [B, 1, H, W] broadcast).
+        let feat_b2 = Tensor::cat(&[feat.detach(), feat.detach().mul_scalar(-0.5).unwrap()], 0).unwrap();
+        let h_in_b2 = Tensor::cat(&[h_in.detach(), h_in.detach().mul_scalar(0.25).unwrap()], 0).unwrap();
+        let wg_b2 = Tensor::cat(&[wg.detach(), wg.detach().mul_scalar(0.5).unwrap()], 0).unwrap();
         let (y_ref, h_ref) = {
             let _ng = no_grad();
-            cell_g.forward_gated(&feat.detach(), Some(&h_in.detach()), Some(&wg.detach())).unwrap()
+            cell_g.forward_gated(&feat_b2, Some(&h_in_b2), Some(&wg_b2)).unwrap()
         };
         {
             let _ng = no_grad();
-            let f16 = feat.detach().to_device(dev).unwrap().to_dtype(DType::F16).unwrap();
-            let h32 = h_in.detach().to_device(dev).unwrap();
-            let wg16 = wg.detach().to_device(dev).unwrap().to_dtype(DType::F16).unwrap();
+            let f16 = feat_b2.to_device(dev).unwrap().to_dtype(DType::F16).unwrap();
+            let h32 = h_in_b2.to_device(dev).unwrap();
+            let wg16 = wg_b2.to_device(dev).unwrap().to_dtype(DType::F16).unwrap();
             let (yf, hf) = cell_f16.forward_gated(&f16, Some(&h32), Some(&wg16)).unwrap();
             assert_eq!((yf.dtype(), hf.dtype()), (DType::F16, DType::F32));
-            assert_close(&yf, &y_ref, 3e-2, "gpu f16 chrono y");
-            assert_close(&hf, &h_ref, 3e-2, "gpu f16 chrono h_f32");
+            assert_close(&yf, &y_ref, 3e-2, "gpu f16 chrono y (B=2)");
+            assert_close(&hf, &h_ref, 3e-2, "gpu f16 chrono h_f32 (B=2)");
+        }
+        // Extreme slow-lane update (logit -20, sigmoid ~2e-9 < F16 min subnormal 6e-8) from zero
+        // previous state with nonzero candidate must NOT underflow to exact 0.0 under F16!
+        {
+            let _ng = no_grad();
+            let mut slow = SpatialMemoryCell::new_with_horizon(4, 2, 100_000_000, &mut Rng::seed(7)).unwrap();
+            slow.gates_conv.weight.copy_from(&Tensor::zeros(slow.gates_conv.weight.dims())).unwrap();
+            if let Some(b) = slow.gates_conv.bias.as_ref() {
+                b.copy_from(&Tensor::from_vec(vec![0.0f32, 0.0, -20.0, -20.0], [4]).unwrap()).unwrap();
+            }
+            slow.cand_conv.weight.copy_from(&Tensor::zeros(slow.cand_conv.weight.dims())).unwrap();
+            if let Some(b) = slow.cand_conv.bias.as_ref() {
+                b.copy_from(&Tensor::from_vec(vec![1.0f32, 1.0], [2]).unwrap()).unwrap();
+            }
+            move_module_to(&mut slow, DType::F16, dev).unwrap();
+            let f16 = Tensor::ones([1, 4, 2, 2]).to_dtype(DType::F16).unwrap().to_device(dev).unwrap();
+            let h0 = Tensor::zeros_with([1, 2, 2, 2], DType::F32, dev).unwrap();
+            let (_, h1) = slow.forward_gated(&f16, Some(&h0), None).unwrap();
+            assert_eq!(h1.dtype(), DType::F32);
+            let h1_vals = tensor_to_cpu_f32(&h1).unwrap();
+            assert!(
+                h1_vals.iter().all(|&v| v > 1e-10 && v.is_finite()),
+                "F16 chrono update gate with logit -20 must preserve nonzero F32 update, got {h1_vals:?}"
+            );
         }
         let mut cell_amp = SpatialMemoryCell::new_with_horizon(8, 4, 300, &mut Rng::seed(0)).unwrap();
         copy_module_weights(&cell_amp, &cell_g).unwrap();
