@@ -1,9 +1,12 @@
-//! `FoloV2Model::LazyAlignHead` (`head.*`) → `OmniDetectHead` (`detect_head.*`) warm-start transfer.
+//! `FoloV2Model::LazyAlignHead` (`head.*`, `o2m` branch) → `OmniDetectHead` (`detect_head.*`)
+//! warm-start transfer.
 //!
 //! Transfers shape-compatible `box.{p3,p4,p5}.{conv0, conv1, out, iou_out}` and
 //! `cls.{p3,p4,p5}.{conv0/conv1, out}` layers from both unfused (`WsQARepConv3x3 + BN`) and fused
-//! (`Conv2d`) FOLO v2 checkpoints, staging folded BN biases into paired `ConvGnSilu` `norm.bias`
-//! (beta) and direct `Conv2d` `.bias` on `out` / `iou_out`.
+//! (`Conv2d`) FOLO v2 checkpoints (direct `Conv2d` biases on `out` / `iou_out`; `GroupNorm` params
+//! untouched). Caller-supplied semantic guards skip `box.*.out` when `dfl_margin != 0` and skip
+//! `cls.*.out` when source and destination declare different ordered class names. The `o2o`
+//! auxiliary head branch is intentionally left untouched.
 
 use std::collections::HashMap;
 
@@ -191,7 +194,12 @@ pub(super) fn discover_head_dst_convs(
 /// whereas `OmniClsBranch` has `conv0 (in_ch -> c_cls, 3x3) -> conv1 (c_cls -> c_cls, 3x3) -> out`,
 /// `detect_head.cls.{lvl}.conv1` is matched first against `head.cls.{lvl}.conv1` and then against
 /// `head.cls.{lvl}.conv0` so the pre-`out` `c_cls -> c_cls` spatial conv transfers directly.
-pub(super) fn match_head_convs(dst_convs: &[DstConv], src_convs: &[SrcConvMeta]) -> Vec<(usize, usize)> {
+pub(super) fn match_head_convs(
+    dst_convs: &[DstConv],
+    src_convs: &[SrcConvMeta],
+    allow_box_out: bool,
+    allow_cls_out: bool,
+) -> Vec<(usize, usize)> {
     let mut dst_assigned: Vec<Option<usize>> = vec![None; dst_convs.len()];
     let mut src_used: Vec<bool> = vec![false; src_convs.len()];
 
@@ -229,11 +237,18 @@ pub(super) fn match_head_convs(dst_convs: &[DstConv], src_convs: &[SrcConvMeta])
         }
     }
 
-    // Priority 2: exact 1-to-1 counterpart `detect_head.<rest> <- head.<rest>` for all remaining slots.
+    // Priority 2: exact 1-to-1 counterpart `detect_head.<rest> <- head.<rest>` for all remaining slots,
+    // respecting `allow_box_out` (`dfl_margin == 0`) and `allow_cls_out` (matching ordered class names).
     for (di, dst) in dst_convs.iter().enumerate() {
         let Some(rest) = dst.block_prefix.strip_prefix("detect_head.") else {
             continue;
         };
+        if rest.starts_with("box.") && rest.ends_with(".out") && !allow_box_out {
+            continue;
+        }
+        if rest.starts_with("cls.") && rest.ends_with(".out") && !allow_cls_out {
+            continue;
+        }
         let cands = [format!("head.{rest}")];
         try_assign(di, dst, &cands, &mut dst_assigned, &mut src_used);
     }

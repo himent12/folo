@@ -2,7 +2,8 @@ use folo_data::world::{
     ActionLogMapping, ActionSpace, DoneFlag, EnvConfig, FlipActionMap, FrameCodec, ResizeMode,
     SequenceAugmentConfig, TimestampAlignMode, TimestampUnit, VideoImportConfig, WorldCheckOptions,
     WorldDataset, WorldImportConfig, WorldStorage, check_world, chunk_episode_ranges, create_env,
-    import_episodes_jsonl, import_frames_with_log, import_video_with_log, infer_flip_action_map, open_world,
+    import_episodes_jsonl, import_frames_with_log, import_video_passive, import_video_with_log,
+    infer_flip_action_map, open_world,
 };
 use folo_data::{DataError, Image, ImageFormat, write_image};
 use folo_test_support::TestDir;
@@ -356,6 +357,41 @@ fn multi_episode_split_episodes_jsonl_lerobot_and_video_import() {
     );
     assert!(!ov.join(".folo-ffmpeg-frames").exists());
     assert_clean(&ov);
+
+    // Passive video import (zero action log) synthesizes canonical single-action "noop" dataset
+    // with automatic flip symmetry, chunked episodes, `"passive": true` metadata, and scratch cleanup.
+    let ov_passive = tmp.join("ov_passive");
+    let stub_p = create_ffmpeg_stub(&tmp, &pre);
+    let rp = import_video_passive(
+        &vid,
+        &ov_passive,
+        &VideoImportConfig {
+            import: WorldImportConfig {
+                fps: 10.0,
+                target_size: Some([16, 16]),
+                val_fraction: 0.34,
+                seed: 7,
+                ..Default::default()
+            },
+            ffmpeg_bin: Some(stub_p),
+            episode_len: Some(4),
+            chunk_overlap: 0,
+            episode_prefix: Some("passive_rec".into()),
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        (rp.episodes, rp.frames.iter().sum::<usize>(), rp.transitions.iter().sum::<usize>()),
+        ([2, 1, 0], 10, 7)
+    );
+    assert_eq!(rp.inferred_flip_action_map, Some(FlipActionMap::Discrete { perm: vec![0] }));
+    assert!(!ov_passive.join(".folo-ffmpeg-frames").exists());
+    assert_clean(&ov_passive);
+    let dp = open_world(&ov_passive).unwrap();
+    assert_eq!(dp.manifest.action_space, ActionSpace::Discrete { names: vec!["noop".into()] });
+    assert!(!dp.train.has_rewards() && !dp.train.has_dones());
+    let ep_meta = dp.train.get_meta_json(0).unwrap().expect("passive episode metadata");
+    assert!(ep_meta.contains("\"passive\":true"));
 }
 
 #[test]

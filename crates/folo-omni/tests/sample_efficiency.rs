@@ -28,7 +28,7 @@ use folo_omni::{
 use folo_test_support::TestDir;
 use folo_vision::model::FoloModel;
 use folo_vision::model::v2::{FoloV2Config, FoloV2Model};
-use folo_world::{OdeSolver, SampleConfig, WorldActionConfig};
+use folo_world::{OdeSolver, SampleConfig, WorldActionConfig, WorldOptimizerChoice};
 
 fn tensor_bits_map(m: &dyn Module) -> BTreeMap<String, Vec<u32>> {
     m.named_parameters()
@@ -281,7 +281,8 @@ fn vision_transfer_is_stage_safe_transfers_lazy_align_head_and_preserves_bn_bias
 
     // 2. FoloV2Model (folo2-n, iou_head=true) -> Omni Nano (same nc=4, iou_head=true):
     //    verifies stage safety, LazyAlignHead -> OmniDetectHead transfer, unfused==fused parity,
-    //    and folded BN bias preserved in paired GroupNorm `norm.bias` (while `norm.weight` stays 1.0).
+    //    direct Conv2d bias transfer on out/iou_out, and GroupNorm `{weight, bias}` left untouched
+    //    (preventing folded BN bias from double-subtracting BN running_mean after GroupNorm).
     let v2_cfg = FoloV2Config::new("n", 4).unwrap().with_iou_head(true).with_spd_stem(false);
     let v2_u = FoloV2Model::with_rng(v2_cfg, &mut Rng::seed(804)).unwrap();
     perturb_bn_and_gamma(&v2_u, 805);
@@ -294,15 +295,15 @@ fn vision_transfer_is_stage_safe_transfers_lazy_align_head_and_preserves_bn_bias
         OmniModelConfig::new(OmniScale::Nano, [64, 64], 4, 2, WorldActionConfig::Discrete { num_actions: 4 })
             .with_iou_head(true);
     let o_u = FoloOmniModel::new(nano_cfg.clone(), &mut Rng::seed(806)).unwrap();
-    let o_f = FoloOmniModel::new(nano_cfg, &mut Rng::seed(806)).unwrap();
+    let o_f = FoloOmniModel::new(nano_cfg.clone(), &mut Rng::seed(806)).unwrap();
     let nano_before = tensor_bits_map(&o_u);
 
     let rep_u = transfer_from_world_or_vision(&o_u, &v2_up).unwrap();
     let rep_f = transfer_from_world_or_vision(&o_f, &v2_fp).unwrap();
     assert_eq!(rep_u.loaded_names, rep_f.loaded_names);
     assert!(
-        rep_u.loaded >= 34,
-        "expected LazyAlignHead + BN-bias transfer to match >= 34 tensors on folo2-n -> Nano, got {}",
+        rep_u.loaded >= 24,
+        "expected LazyAlignHead + backbone/neck transfer to match >= 24 tensors on folo2-n -> Nano, got {}",
         rep_u.loaded
     );
 
@@ -317,23 +318,18 @@ fn vision_transfer_is_stage_safe_transfers_lazy_align_head_and_preserves_bn_bias
         assert_eq!(tensor_bits_map(&o_u)[forbidden], nano_before[forbidden]);
     }
 
-    // LazyAlignHead -> OmniDetectHead transferred weights + output projections + IoU heads.
+    // LazyAlignHead -> OmniDetectHead transferred weights + direct Conv2d output biases + IoU heads.
     for expected in [
         "encoder.down5.conv.weight",
-        "encoder.down5.norm.bias",
         "neck.td4_proj.conv.weight",
-        "neck.td4_proj.norm.bias",
         "detect_head.box.p3.conv1.conv.weight",
-        "detect_head.box.p3.conv1.norm.bias",
         "detect_head.box.p3.out.weight",
         "detect_head.box.p3.out.bias",
         "detect_head.box.p3.iou_out.weight",
         "detect_head.box.p3.iou_out.bias",
         "detect_head.box.p4.conv0.conv.weight",
-        "detect_head.box.p4.conv0.norm.bias",
         "detect_head.box.p5.conv0.conv.weight",
         "detect_head.cls.p3.conv1.conv.weight",
-        "detect_head.cls.p3.conv1.norm.bias",
         "detect_head.cls.p3.out.weight",
         "detect_head.cls.p3.out.bias",
         "detect_head.cls.p4.conv1.conv.weight",
@@ -345,7 +341,7 @@ fn vision_transfer_is_stage_safe_transfers_lazy_align_head_and_preserves_bn_bias
         );
     }
 
-    // Unfused vs fused transfer matches elementwise within 1e-4, and folded BN bias lands accurately in GroupNorm beta.
+    // Unfused vs fused transfer matches elementwise within 1e-4, and direct head output biases match.
     for name in &rep_u.loaded_names {
         let vu = tensor_f32(&o_u, name);
         let vf = tensor_f32(&o_f, name);
@@ -354,20 +350,117 @@ fn vision_transfer_is_stage_safe_transfers_lazy_align_head_and_preserves_bn_bias
             "unfused vs fused transfer mismatch on `{name}`"
         );
     }
-    let want_down5_bias = tensor_f32(&v2_f, "backbone.down5.conv.bias");
-    let got_down5_beta = tensor_f32(&o_u, "encoder.down5.norm.bias");
-    assert!(want_down5_bias.iter().any(|&v| v.abs() > 1e-3));
-    assert!(want_down5_bias.iter().zip(&got_down5_beta).all(|(a, b)| (a - b).abs() < 1e-4));
+    let want_cls_out_bias = tensor_f32(&v2_f, "head.cls.p3.out.bias");
+    let got_cls_out_bias = tensor_f32(&o_u, "detect_head.cls.p3.out.bias");
+    assert!(want_cls_out_bias.iter().zip(&got_cls_out_bias).all(|(a, b)| (a - b).abs() < 1e-4));
 
-    let want_cls_bias = tensor_f32(&v2_f, "head.cls.p4.conv0.conv.bias");
-    let got_cls_beta = tensor_f32(&o_u, "detect_head.cls.p4.conv1.norm.bias");
-    assert!(want_cls_bias.iter().zip(&got_cls_beta).all(|(a, b)| (a - b).abs() < 1e-4));
-
-    // GroupNorm gammas (`*.norm.weight`) must remain untouched at init (1.0).
+    // GroupNorm gammas AND betas (`*.norm.weight`, `*.norm.bias`) must remain untouched at init.
     for (n, bv) in &nano_before {
-        if n.ends_with(".norm.weight") || n.ends_with(".norm1.weight") || n.ends_with(".norm2.weight") {
-            assert_eq!(&tensor_bits_map(&o_u)[n], bv, "GroupNorm gamma `{n}` must stay untouched");
+        if n.ends_with(".norm.weight")
+            || n.ends_with(".norm.bias")
+            || n.ends_with(".norm1.weight")
+            || n.ends_with(".norm1.bias")
+            || n.ends_with(".norm2.weight")
+            || n.ends_with(".norm2.bias")
+        {
+            assert_eq!(&tensor_bits_map(&o_u)[n], bv, "GroupNorm param `{n}` must stay untouched");
         }
+    }
+
+    // 3. Strongly non-zero BN running_mean (+2.0, var=0.04, beta=0.0 -> folded bias ~ -10.0) must
+    //    NOT double-subtract into ConvGnSilu GroupNorm beta and saturate SiLU to dead ~0 outputs.
+    {
+        let _ng = no_grad();
+        let mut bn_shifted = FoloV2Model::with_rng(
+            FoloV2Config::new("n", 4).unwrap().with_iou_head(true).with_spd_stem(false),
+            &mut Rng::seed(807),
+        )
+        .unwrap();
+        for nt in bn_shifted.named_tensors() {
+            if nt.name == "backbone.down5.bn.running_mean" {
+                nt.tensor
+                    .copy_from(&Tensor::from_vec(vec![2.0f32; nt.tensor.numel()], nt.tensor.dims()).unwrap())
+                    .unwrap();
+            } else if nt.name == "backbone.down5.bn.running_var" {
+                nt.tensor
+                    .copy_from(&Tensor::from_vec(vec![0.04f32; nt.tensor.numel()], nt.tensor.dims()).unwrap())
+                    .unwrap();
+            } else if nt.name == "backbone.down5.bn.bias" {
+                nt.tensor
+                    .copy_from(&Tensor::from_vec(vec![0.0f32; nt.tensor.numel()], nt.tensor.dims()).unwrap())
+                    .unwrap();
+            }
+        }
+        let shifted_p = dir.path().join("v2_bn_shifted.folo");
+        bn_shifted.save(&shifted_p).unwrap();
+        let o_s = FoloOmniModel::new(nano_cfg.clone(), &mut Rng::seed(808)).unwrap();
+        let _ = transfer_from_world_or_vision(&o_s, &shifted_p).unwrap();
+        // Run encoder forward on unit positive input; down5 (p5) must stay healthy (not collapsed near 0).
+        let x = Tensor::randn([1, 3, 64, 64], 0.5, 0.5, &mut Rng::seed(809));
+        let pyr = o_s.encoder.forward(&x).unwrap();
+        let p5_vals = pyr.p5.to_vec::<f32>().unwrap();
+        let max_pos = p5_vals.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        assert!(
+            max_pos > 0.25,
+            "ConvGnSilu p5 activations collapsed after BN transfer (max={max_pos}); GroupNorm beta must not receive folded -k*mu"
+        );
+        let _ = &mut bn_shifted;
+    }
+
+    // 4. Semantic head guards:
+    //    (a) Different ordered class_names skips `cls.*.out` while still transferring `box.*` & `iou_out`.
+    //    (b) Latent-space model (`effective_downsample > 1`) skips all `detect_head.*` transfers.
+    let v2_named_p = dir.path().join("v2_named.folo");
+    let v2_named = FoloV2Model::with_rng(
+        FoloV2Config::new("n", 2).unwrap().with_iou_head(true).with_spd_stem(false),
+        &mut Rng::seed(810),
+    )
+    .unwrap();
+    let v2_named_meta = folo_nn::io::Metadata::new(
+        folo_nn::io::FileKind::Weights,
+        v2_named.config().to_model_config().unwrap(),
+        vec!["player".into(), "wall".into()],
+        64,
+    )
+    .unwrap();
+    folo_nn::io::save_weights(&v2_named_p, &v2_named_meta, &v2_named).unwrap();
+    let o_swapped = FoloOmniModel::new(
+        OmniModelConfig::new(OmniScale::Nano, [64, 64], 2, 2, WorldActionConfig::Discrete { num_actions: 4 })
+            .with_iou_head(true)
+            .with_class_names(vec!["wall".into(), "player".into()]),
+        &mut Rng::seed(811),
+    )
+    .unwrap();
+    let rep_swapped = transfer_from_world_or_vision(&o_swapped, &v2_named_p).unwrap();
+    assert!(
+        !rep_swapped.loaded_names.iter().any(|n| n.starts_with("detect_head.cls.") && n.contains(".out.")),
+        "mismatched class order must skip cls.*.out, got {:?}",
+        rep_swapped.loaded_names
+    );
+    assert!(
+        rep_swapped.loaded_names.iter().any(|n| n == "detect_head.box.p3.out.weight"),
+        "box.*.out must still transfer when class order differs"
+    );
+
+    let o_latent = FoloOmniModel::new(
+        OmniModelConfig::new(
+            OmniScale::Nano,
+            [128, 128],
+            4,
+            2,
+            WorldActionConfig::Discrete { num_actions: 4 },
+        )
+        .with_latent(4, 4)
+        .with_iou_head(true),
+        &mut Rng::seed(812),
+    )
+    .unwrap();
+    if let Ok(rep_lat) = transfer_from_world_or_vision(&o_latent, &v2_up) {
+        assert!(
+            !rep_lat.loaded_names.iter().any(|n| n.starts_with("detect_head.")),
+            "latent-space model with stride mismatch must skip detect_head.* transfer, got {:?}",
+            rep_lat.loaded_names
+        );
     }
 }
 
@@ -421,14 +514,20 @@ fn adapt_scope_bitwise_freezes_excluded_params_and_resumes_bit_exactly() {
         frac * 100.0
     );
 
-    // Bitwise-freeze verification for DynamicsNormAndBridges and DynamicsAndBridgesOnly.
-    for scope in [OmniAdaptScope::DynamicsNormAndBridges, OmniAdaptScope::DynamicsAndBridgesOnly] {
+    // Bitwise-freeze verification for DynamicsNormAndBridges, DynamicsAndBridgesOnly, and
+    // BridgesAndHeadOnly (also covering MuSgd optimizer on BridgesAndHeadOnly).
+    for (scope, opt) in [
+        (OmniAdaptScope::DynamicsNormAndBridges, WorldOptimizerChoice::AdamW),
+        (OmniAdaptScope::DynamicsAndBridgesOnly, WorldOptimizerChoice::AdamW),
+        (OmniAdaptScope::BridgesAndHeadOnly, WorldOptimizerChoice::MuSgd),
+    ] {
         let model = FoloOmniModel::new(mcfg.clone(), &mut Rng::seed(903)).unwrap();
         let before = tensor_bits_map(&model);
         let tcfg = OmniTrainConfig {
             mode: OmniTrainMode::Joint,
             epochs: 2,
             batch_size: 2,
+            optimizer: opt,
             lr0: 2e-3,
             warmup_epochs: 0.0,
             adapt_scope: scope,
@@ -517,4 +616,30 @@ fn adapt_scope_bitwise_freezes_excluded_params_and_resumes_bit_exactly() {
     resumed.run(None, None).unwrap();
     let res_bits = tensor_bits_map(&resumed.into_model());
     assert_eq!(res_bits, ref_bits, "resumed DynamicsNormAndBridges run must be bit-exact");
+
+    // Config guards: reject aux_vision co-training with frozen perception scopes, and reject
+    // WorldSelfSupervised + BridgesAndHeadOnly when no bridge loss path is active.
+    let no_prior_cfg = OmniModelConfig::new(
+        OmniScale::TinyTest,
+        [32, 32],
+        4,
+        2,
+        WorldActionConfig::Discrete { num_actions: 9 },
+    )
+    .with_object_prior(false);
+    let mut bad_ws = OmniTrainConfig {
+        mode: OmniTrainMode::WorldSelfSupervised,
+        adapt_scope: OmniAdaptScope::BridgesAndHeadOnly,
+        ..OmniTrainConfig::default()
+    };
+    bad_ws.objective.future_feat_weight = 0.0;
+    assert!(bad_ws.validate(&no_prior_cfg).is_err());
+
+    let bad_aux = OmniTrainConfig {
+        mode: OmniTrainMode::Joint,
+        adapt_scope: OmniAdaptScope::DynamicsAndBridgesOnly,
+        aux_vision_every: 1,
+        ..OmniTrainConfig::default()
+    };
+    assert!(bad_aux.validate(&no_prior_cfg).is_err());
 }

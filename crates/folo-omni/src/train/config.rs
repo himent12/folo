@@ -302,6 +302,23 @@ impl OmniTrainConfig {
             "{C}: adapt_scope {:?} freezes all VisionOnly parameters (use Full or BridgesAndHeadOnly)",
             self.adapt_scope
         );
+        ensure_omni!(
+            !(self.aux_vision_every > 0
+                && matches!(
+                    self.adapt_scope,
+                    OmniAdaptScope::DynamicsAndBridgesOnly | OmniAdaptScope::DynamicsNormAndBridges
+                )),
+            "{C}: aux_vision_every ({}) cannot be combined with adapt_scope {:?} because all encoder/neck/detect_head parameters are frozen",
+            self.aux_vision_every,
+            self.adapt_scope
+        );
+        ensure_omni!(
+            !(self.mode == OmniTrainMode::WorldSelfSupervised
+                && self.adapt_scope == OmniAdaptScope::BridgesAndHeadOnly
+                && !model_cfg.object_prior
+                && self.objective.future_feat_weight <= 0.0),
+            "{C}: WorldSelfSupervised with adapt_scope BridgesAndHeadOnly has zero trainable parameters on the active loss graph when object_prior=false and future_feat_weight=0"
+        );
         for (name, v) in [
             ("epochs", self.epochs as usize),
             ("batch_size", self.batch_size),
@@ -629,7 +646,7 @@ pub(super) fn validate_resume_config_compat(saved: &OmniTrainConfig, cur: &OmniT
             && saved.wsd_decay_fraction == cur.wsd_decay_fraction
             && saved.wsd_tail == cur.wsd_tail
             && saved.grad_clip.to_bits() == cur.grad_clip.to_bits(),
-        "cannot resume: optimizer, LR schedule, differential LR scales, freeze_encoder_epochs, or grad_clip does not match saved checkpoint"
+        "cannot resume: optimizer, LR schedule, differential LR scales, freeze_encoder_epochs, adapt_scope, or grad_clip does not match saved checkpoint"
     );
     ensure_omni!(
         saved.best_metric == cur.best_metric,

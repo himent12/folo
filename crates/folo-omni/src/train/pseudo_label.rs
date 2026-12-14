@@ -113,7 +113,17 @@ pub struct PseudoLabelReport {
 }
 
 /// Axis-aligned Intersection-over-Union between two normalized [`FrameBox`]es in `[0.0, 1.0]`.
+///
+/// Returns `0.0` if either box has non-finite coordinates or non-positive width/height.
 pub fn frame_box_iou(a: &FrameBox, b: &FrameBox) -> f32 {
+    if ![a.cx, a.cy, a.w, a.h, b.cx, b.cy, b.w, b.h].into_iter().all(f32::is_finite)
+        || a.w <= 0.0
+        || a.h <= 0.0
+        || b.w <= 0.0
+        || b.h <= 0.0
+    {
+        return 0.0;
+    }
     let (ax0, ax1) = (a.cx - a.w * 0.5, a.cx + a.w * 0.5);
     let (ay0, ay1) = (a.cy - a.h * 0.5, a.cy + a.h * 0.5);
     let (bx0, bx1) = (b.cx - b.w * 0.5, b.cx + b.w * 0.5);
@@ -122,20 +132,20 @@ pub fn frame_box_iou(a: &FrameBox, b: &FrameBox) -> f32 {
     let ih = (ay1.min(by1) - ay0.max(by0)).max(0.0);
     let inter = iw * ih;
     let union = (a.w * a.h).max(0.0) + (b.w * b.h).max(0.0) - inter;
-    if union > 0.0 { (inter / union).clamp(0.0, 1.0) } else { 0.0 }
+    if union > 0.0 && union.is_finite() { (inter / union).clamp(0.0, 1.0) } else { 0.0 }
 }
 
 /// Filters per-frame boxes across an episode by requiring at least one same-class box in a
 /// neighbor frame within `±window` (excluding the same frame) with `IoU >= min_iou`.
 ///
-/// Returns `(filtered_frames, dropped_count)`. When `min_iou <= 0.0` or `frames.len() <= 1`,
-/// every input box is retained untouched.
+/// Returns `(filtered_frames, dropped_count)`. When `!min_iou.is_finite() || min_iou <= 0.0`,
+/// `window == 0`, or `frames.len() <= 1`, every input box is retained untouched.
 pub fn filter_temporal_boxes(
     frames: &[Vec<FrameBox>],
     min_iou: f32,
     window: usize,
 ) -> (Vec<Vec<FrameBox>>, usize) {
-    if min_iou <= 0.0 || window == 0 || frames.len() <= 1 {
+    if !min_iou.is_finite() || min_iou <= 0.0 || window == 0 || frames.len() <= 1 {
         return (frames.to_vec(), 0);
     }
     let n = frames.len();
@@ -143,7 +153,7 @@ pub fn filter_temporal_boxes(
     let mut dropped = 0usize;
     for (t, cur) in frames.iter().enumerate() {
         let lo = t.saturating_sub(window);
-        let hi = (t + window).min(n - 1);
+        let hi = t.saturating_add(window).min(n - 1);
         let mut kept = Vec::with_capacity(cur.len());
         for b in cur {
             let confirmed = (lo..=hi).filter(|&s| s != t).any(|s| {
@@ -202,6 +212,17 @@ enum PreparedTeacher {
     Omni { model: Box<FoloOmniModel>, nms: NmsConfig, num_classes: usize },
 }
 
+fn validate_unique_classes(classes: &[String]) -> Result<()> {
+    let mut seen = std::collections::HashSet::with_capacity(classes.len());
+    for c in classes {
+        ensure_omni!(
+            seen.insert(c.as_str()),
+            "pseudo_label_world_dataset: teacher declares duplicate class name `{c}`"
+        );
+    }
+    Ok(())
+}
+
 impl PreparedTeacher {
     fn prepare(
         teacher: PseudoLabelTeacher,
@@ -219,6 +240,7 @@ impl PreparedTeacher {
                 } else {
                     (0..num_classes).map(|i| format!("class{i}")).collect()
                 };
+                validate_unique_classes(&classes)?;
                 if det.device() != cfg.device {
                     det.to_device(cfg.device)?;
                 }
@@ -253,6 +275,7 @@ impl PreparedTeacher {
                 } else {
                     (0..num_classes).map(|i| format!("class{i}")).collect()
                 };
+                validate_unique_classes(&classes)?;
                 if model.device() != cfg.device {
                     model.to_device(cfg.device)?;
                 }
@@ -336,6 +359,9 @@ pub fn pseudo_label_world_dataset(
     let mut kept_boxes = 0usize;
     let mut temporal_filtered_boxes = 0usize;
 
+    // Stage and validate EVERY non-empty split before publishing ANY `<split>_boxes.json` so a
+    // late failure on `val`/`test` cannot leave `train_boxes.json` replaced with mismatched classes.
+    let mut staged_splits: Vec<(&str, WorldBoxSidecar)> = Vec::new();
     for (split_name, ds) in splits {
         if ds.is_empty() {
             continue;
@@ -365,8 +391,13 @@ pub fn pseudo_label_world_dataset(
             episodes_processed += 1;
         }
         let sidecar = WorldBoxSidecar { classes: classes.clone(), episodes };
-        save_world_boxes(&loaded.root, split_name, &sidecar)?;
-        splits_written.push(split_name.to_string());
+        sidecar.validate()?;
+        staged_splits.push((split_name, sidecar));
+    }
+
+    for (split_name, sidecar) in &staged_splits {
+        save_world_boxes(&loaded.root, split_name, sidecar)?;
+        splits_written.push((*split_name).to_string());
     }
 
     Ok(PseudoLabelReport {
@@ -379,4 +410,44 @@ pub fn pseudo_label_world_dataset(
         kept_boxes,
         temporal_filtered_boxes,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fb(class_id: u32, cx: f32, cy: f32, w: f32, h: f32) -> FrameBox {
+        FrameBox { class_id, cx, cy, w, h }
+    }
+
+    #[test]
+    fn frame_box_iou_and_temporal_filter_handle_nan_inf_negative_and_huge_window() {
+        let valid = fb(0, 0.5, 0.5, 0.2, 0.2);
+        let nan_box = fb(0, f32::NAN, f32::NAN, 0.2, 0.2);
+        let inf_box = fb(0, f32::INFINITY, 0.5, 0.2, 0.2);
+        let neg_box = fb(0, 0.5, 0.5, -0.2, 0.2);
+        let zero_box = fb(0, 0.5, 0.5, 0.0, 0.2);
+        for bad in [nan_box, inf_box, neg_box, zero_box] {
+            assert_eq!(frame_box_iou(&bad, &valid), 0.0);
+            assert_eq!(frame_box_iou(&valid, &bad), 0.0);
+            assert_eq!(frame_box_iou(&bad, &bad), 0.0);
+        }
+        assert!((frame_box_iou(&valid, &valid) - 1.0).abs() < 1e-6);
+
+        // NaN box cannot falsely confirm a valid neighbor, and NaN min_iou retains frames untouched.
+        let frames_nan = vec![vec![nan_box], vec![valid]];
+        let (kept_strict, dropped_strict) = filter_temporal_boxes(&frames_nan, 0.5, 1);
+        assert_eq!((kept_strict[0].len(), kept_strict[1].len(), dropped_strict), (0, 0, 2));
+        let (kept_nan_thresh, dropped_nan_thresh) = filter_temporal_boxes(&frames_nan, f32::NAN, 1);
+        assert_eq!((kept_nan_thresh[0].len(), kept_nan_thresh[1].len(), dropped_nan_thresh), (1, 1, 0));
+
+        // `temporal_window = usize::MAX` must saturate cleanly (never panic or wrap) and exact
+        // `IoU == min_iou` ties must pass.
+        let frames_wide = vec![vec![valid], vec![], vec![], vec![valid]];
+        let (kept_wide, dropped_wide) = filter_temporal_boxes(&frames_wide, 1.0, usize::MAX);
+        assert_eq!((kept_wide[0].len(), kept_wide[3].len(), dropped_wide), (1, 1, 0));
+
+        let empty: Vec<Vec<FrameBox>> = Vec::new();
+        assert_eq!(filter_temporal_boxes(&empty, 0.5, 1), (Vec::new(), 0));
+    }
 }

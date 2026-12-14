@@ -51,6 +51,15 @@ impl AuxVisionState {
             tcfg.mode != OmniTrainMode::VisionOnly,
             "OmniTrainer::with_aux_vision_dataset is only supported in Joint or WorldSelfSupervised mode (use OmniTrainer::new_vision for VisionOnly)"
         );
+        ensure_omni!(
+            !matches!(
+                tcfg.adapt_scope,
+                super::config::OmniAdaptScope::DynamicsAndBridgesOnly
+                    | super::config::OmniAdaptScope::DynamicsNormAndBridges
+            ),
+            "OmniTrainer::with_aux_vision_dataset cannot be combined with adapt_scope {:?} because encoder/neck/detect_head are frozen",
+            tcfg.adapt_scope
+        );
         let size = [mcfg.image_size[0] as u32, mcfg.image_size[1] as u32];
         validate_dataset_classes("auxiliary vision dataset", ds.class_names(), mcfg)?;
         if tcfg.mode == OmniTrainMode::Joint

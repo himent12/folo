@@ -78,10 +78,10 @@ pub use rl::{
 pub use train::{
     OcclusionHorizonScore, OcclusionPersistenceConfig, OcclusionPersistenceReport, OmniAdaptScope,
     OmniBestMetric, OmniCheckpointParts, OmniEpochReport, OmniResumed, OmniStepBudgetOutcome,
-    OmniTrainConfig, OmniTrainSummary, OmniTrainer, PseudoLabelConfig, PseudoLabelReport,
-    PseudoLabelTeacher, TransferReport, evaluate_occlusion_persistence, filter_temporal_boxes,
-    frame_box_iou, inspect_omni_checkpoint, pseudo_label_world_dataset, resume_omni_checkpoint,
-    save_omni_checkpoint, transfer_from_world_or_vision, vae_fingerprint,
+    OmniTrainConfig, OmniTrainSummary, OmniTrainer, PseudoLabelConfig, PseudoLabelReport, PseudoLabelTeacher,
+    TransferReport, evaluate_occlusion_persistence, filter_temporal_boxes, frame_box_iou,
+    inspect_omni_checkpoint, pseudo_label_world_dataset, resume_omni_checkpoint, save_omni_checkpoint,
+    transfer_from_world_or_vision, vae_fingerprint,
 };
 
 #[cfg(test)]

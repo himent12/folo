@@ -52,6 +52,7 @@ enum PreparedOmni {
         resumed_ac: Option<Box<OmniActorCritic>>,
         parent_omni_path: Option<PathBuf>,
         needs_adapt: bool,
+        adapt_scope: OmniAdaptScope,
     },
     Latent {
         model: Box<LatentOmniModel>,
@@ -164,7 +165,7 @@ pub(super) fn execute_rl_run(
 
     // Phase 3 (optional): Adapt world dynamics for Detect/World transfers, then run RL + Evaluation.
     let result = match prepared {
-        PreparedOmni::Pixel { model, resumed_ac, parent_omni_path, needs_adapt } => {
+        PreparedOmni::Pixel { model, resumed_ac, parent_omni_path, needs_adapt, adapt_scope } => {
             let mut model = *model;
             if needs_adapt && cfg.adapt_epochs > 0 {
                 entry.set_phase(
@@ -172,11 +173,6 @@ pub(super) fn execute_rl_run(
                     Some(format!("Adapting world dynamics for {} epoch(s)", cfg.adapt_epochs)),
                     None,
                 );
-                let adapt_scope = if base.model.kind == RlBaseModelKind::Detect {
-                    OmniAdaptScope::DynamicsAndBridgesOnly
-                } else {
-                    OmniAdaptScope::Full
-                };
                 let Some(adapted) = adapt_dynamics(entry, model, &dataset, &cfg, adapt_scope, device)? else {
                     return Ok(None);
                 };
@@ -245,14 +241,48 @@ fn omni_scale_for_world(scale: WorldScale) -> OmniScale {
 
 fn omni_scale_for_detect(arch: &str) -> OmniScale {
     let lower = arch.trim().to_ascii_lowercase();
-    if lower.ends_with("-m") || lower.ends_with("-l") || lower.ends_with("-x") {
-        OmniScale::Medium
-    } else if lower.ends_with("-s") {
-        OmniScale::Small
-    } else if lower.ends_with("-n") {
-        OmniScale::Nano
+    let tokens: Vec<&str> = lower.split(['-', '_']).filter(|t| !t.is_empty()).collect();
+    // Parse the scale token immediately following a `folo`/`folo2` family prefix (e.g.
+    // `folo2-n-plus` -> `n`), falling back to scanning standalone scale tokens.
+    let scale_tok = tokens
+        .iter()
+        .position(|t| *t == "folo" || *t == "folo2")
+        .and_then(|idx| tokens.get(idx + 1).copied())
+        .or_else(|| tokens.iter().rev().copied().find(|t| matches!(*t, "n" | "s" | "m" | "l" | "x")));
+    match scale_tok {
+        Some("m" | "l" | "x") => OmniScale::Medium,
+        Some("s") => OmniScale::Small,
+        Some("n") => OmniScale::Nano,
+        _ => OmniScale::TinyTest,
+    }
+}
+
+/// Choose `DynamicsAndBridgesOnly` for Detect-to-Omni adaptation only when a meaningful majority of
+/// perception conv weights actually transferred (at least 50% of 4-D perception convs); otherwise
+/// retain `Full` adaptation so unmatched or freshly initialized perception layers are not frozen.
+fn detect_transfer_adapt_scope(omni: &FoloOmniModel, loaded_names: &[String]) -> OmniAdaptScope {
+    let total_perc_convs = omni
+        .named_tensors()
+        .iter()
+        .filter(|nt| {
+            nt.name.ends_with(".weight")
+                && nt.tensor.dims().len() == 4
+                && (nt.name.starts_with("encoder.")
+                    || nt.name.starts_with("neck.")
+                    || nt.name.starts_with("detect_head."))
+        })
+        .count();
+    let loaded_perc_convs = loaded_names
+        .iter()
+        .filter(|n| {
+            n.ends_with(".weight")
+                && (n.starts_with("encoder.") || n.starts_with("neck.") || n.starts_with("detect_head."))
+        })
+        .count();
+    if loaded_perc_convs > 0 && loaded_perc_convs * 2 >= total_perc_convs.max(1) {
+        OmniAdaptScope::DynamicsAndBridgesOnly
     } else {
-        OmniScale::TinyTest
+        OmniAdaptScope::Full
     }
 }
 
@@ -310,6 +340,7 @@ fn prepare_base_model(
                         resumed_ac: None,
                         parent_omni_path: Some(base.path.clone()),
                         needs_adapt: false,
+                        adapt_scope: OmniAdaptScope::Full,
                     },
                     summary,
                 ))
@@ -361,6 +392,7 @@ fn prepare_base_model(
                     resumed_ac: None,
                     parent_omni_path: None,
                     needs_adapt: true,
+                    adapt_scope: OmniAdaptScope::Full,
                 },
                 summary,
             ))
@@ -374,21 +406,28 @@ fn prepare_base_model(
             let omni = FoloOmniModel::new(mcfg, &mut Rng::seed(mix_seed(&[seed, 0x4445_5445])))
                 .map_err(omni_error)?;
             let total = omni.named_tensors().len() as u64;
-            let summary = match transfer_from_world_or_vision(&omni, &base.path) {
-                Ok(rep) => RlTransferSummary {
-                    source_task: rep.source_task,
-                    loaded_tensors: rep.loaded as u64,
-                    total_tensors: total,
-                    note: rep.low_coverage_warning.or_else(|| {
-                        Some(format!("Transferred {}/{} vision perception tensors", rep.loaded, total))
-                    }),
-                },
-                Err(OmniError::Invalid(ref msg)) if msg.contains("zero compatible") => RlTransferSummary {
-                    source_task: "detect".into(),
-                    loaded_tensors: 0,
-                    total_tensors: total,
-                    note: Some(format!("Initialized fresh Omni weights (0 tensors matched: {msg})")),
-                },
+            let (summary, adapt_scope) = match transfer_from_world_or_vision(&omni, &base.path) {
+                Ok(rep) => {
+                    let scope = detect_transfer_adapt_scope(&omni, &rep.loaded_names);
+                    let sum = RlTransferSummary {
+                        source_task: rep.source_task,
+                        loaded_tensors: rep.loaded as u64,
+                        total_tensors: total,
+                        note: rep.low_coverage_warning.or_else(|| {
+                            Some(format!("Transferred {}/{} vision perception tensors", rep.loaded, total))
+                        }),
+                    };
+                    (sum, scope)
+                }
+                Err(OmniError::Invalid(ref msg)) if msg.contains("zero compatible") => (
+                    RlTransferSummary {
+                        source_task: "detect".into(),
+                        loaded_tensors: 0,
+                        total_tensors: total,
+                        note: Some(format!("Initialized fresh Omni weights (0 tensors matched: {msg})")),
+                    },
+                    OmniAdaptScope::Full,
+                ),
                 Err(err) => return Err(omni_error(err)),
             };
             Ok((
@@ -397,6 +436,7 @@ fn prepare_base_model(
                     resumed_ac: None,
                     parent_omni_path: None,
                     needs_adapt: true,
+                    adapt_scope,
                 },
                 summary,
             ))
@@ -469,6 +509,7 @@ fn prepare_base_model(
                         resumed_ac: Some(Box::new(ac)),
                         parent_omni_path: Some(pp.clone()),
                         needs_adapt: false,
+                        adapt_scope: OmniAdaptScope::Full,
                     },
                     summary,
                 ))
@@ -878,11 +919,48 @@ mod tests {
     #[test]
     fn omni_scale_for_detect_preserves_model_capacity_tiers() {
         assert_eq!(omni_scale_for_detect("folo2-n"), OmniScale::Nano);
+        assert_eq!(omni_scale_for_detect("folo2-n-plus"), OmniScale::Nano);
         assert_eq!(omni_scale_for_detect("folo-n"), OmniScale::Nano);
         assert_eq!(omni_scale_for_detect("folo2-s"), OmniScale::Small);
+        assert_eq!(omni_scale_for_detect("folo2-s-plus"), OmniScale::Small);
         assert_eq!(omni_scale_for_detect("folo2-m"), OmniScale::Medium);
         assert_eq!(omni_scale_for_detect("folo2-l"), OmniScale::Medium);
         assert_eq!(omni_scale_for_detect("folo2-x"), OmniScale::Medium);
         assert_eq!(omni_scale_for_detect("custom"), OmniScale::TinyTest);
+
+        // Zero-match or sparse transfer must keep `OmniAdaptScope::Full` instead of freezing
+        // randomly initialized perception weights.
+        let omni = FoloOmniModel::new(
+            OmniModelConfig::new(
+                OmniScale::TinyTest,
+                [32, 32],
+                2,
+                2,
+                WorldActionConfig::Discrete { num_actions: 4 },
+            ),
+            &mut Rng::seed(1),
+        )
+        .unwrap();
+        assert_eq!(detect_transfer_adapt_scope(&omni, &[]), OmniAdaptScope::Full);
+        assert_eq!(
+            detect_transfer_adapt_scope(&omni, &["encoder.down5.conv.weight".into()]),
+            OmniAdaptScope::Full
+        );
+        let all_perc_weights: Vec<String> = omni
+            .named_tensors()
+            .into_iter()
+            .filter(|nt| {
+                nt.name.ends_with(".weight")
+                    && nt.tensor.dims().len() == 4
+                    && (nt.name.starts_with("encoder.")
+                        || nt.name.starts_with("neck.")
+                        || nt.name.starts_with("detect_head."))
+            })
+            .map(|nt| nt.name)
+            .collect();
+        assert_eq!(
+            detect_transfer_adapt_scope(&omni, &all_perc_weights),
+            OmniAdaptScope::DynamicsAndBridgesOnly
+        );
     }
 }

@@ -218,7 +218,7 @@ fn main() {
         ));
         rows.push(run_point(
             eps,
-            "peft_norm_bridges_aug",
+            "peft_norm_bridges_aug_frozen_init_map",
             OmniAdaptScope::DynamicsNormAndBridges,
             "dynamics_norm_and_bridges",
             true,

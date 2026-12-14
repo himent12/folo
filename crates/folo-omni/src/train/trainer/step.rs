@@ -29,13 +29,6 @@ use crate::objective::{NUM_LOSS_SLOTS, OmniLossTensors, OmniLossValues};
 pub(super) struct RestoreGrad(Vec<(Tensor, bool)>);
 
 impl RestoreGrad {
-    /// Freeze every parameter outside `scope` (`set_requires_grad(false)`), keeping optimizer
-    /// parameter group layouts unchanged for bit-exact resume compatibility.
-    #[allow(dead_code)]
-    pub(super) fn freeze_outside_scope(model: &FoloOmniModel, scope: OmniAdaptScope) -> Self {
-        Self::freeze_for_step(model, scope, false)
-    }
-
     /// Freeze every parameter excluded by `scope` and (when `freeze_encoder` is true) every
     /// `encoder.*` and `neck.*` parameter, restoring original `requires_grad` flags on drop.
     pub(super) fn freeze_for_step(
