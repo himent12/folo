@@ -1,8 +1,11 @@
 //! Native integration tests for `folo-wasm`'s [`OmniRuntime`]: pixel-space & paired `WorldVae`
 //! loading (including F16 exports), `detect_rgba`, `reset_env` / `reset_rgba` + `step_async` +
-//! O(1) snapshots, streaming `detect_next_rgba` (`use_predictive_fusion`), Object-Aware MPC
-//! `plan_and_step` across all objectives, GPU async parity, and v1/v2 `omni-rl` policy loading,
-//! error isolation, hot-swap/detach, and continuous custom bounds preservation.
+//! O(1) snapshots, streaming `detect_next_rgba` (`use_predictive_fusion`), aspect-preserving
+//! `FrameFitMode::Letterbox`, action-free passive `anticipate_passive_async`, Object-Aware MPC
+//! `plan_and_step` across all objectives, GPU async parity, and v1/v2 `omni-rl` policy lifecycle.
+
+mod letterbox_passive;
+mod policy;
 
 use std::sync::OnceLock;
 
@@ -11,9 +14,9 @@ use folo_core::{Tensor, no_grad, rng::Rng};
 use folo_data::world::{Action, ActionSpace, EnvConfig, create_env};
 use folo_nn::Module;
 use folo_omni::{
-    FoloOmniModel, OmniActorCritic, OmniActorCriticConfig, OmniModelConfig, OmniRlFeatureMode,
-    OmniRolloutEngine, OmniScale, OmniWeightsMeta, TemporalDetectEngine, export_omni_f16,
-    load_omni_weights_from_bytes, write_omni_actor_critic_to_bytes, write_omni_weights_to_bytes,
+    FoloOmniModel, OmniActorCritic, OmniActorCriticConfig, OmniModelConfig, OmniRolloutEngine, OmniScale,
+    OmniWeightsMeta, TemporalDetectEngine, export_omni_f16, load_omni_weights_from_bytes,
+    write_omni_actor_critic_to_bytes, write_omni_weights_to_bytes,
 };
 use folo_test_support::TestDir;
 use folo_vision::model::v2::DEFAULT_IOU_FUSION_ALPHA;
@@ -21,20 +24,20 @@ use folo_vision::nms::NmsConfig;
 use folo_vision::{FoloModel, ModelConfig};
 use folo_wasm::detector::rgba_to_image;
 use folo_wasm::{
-    Backend, BackendChoice, DetectOptions, MAX_OMNI_SNAPSHOTS, OmniLoadOptions, OmniPlanOptions,
-    OmniPolicyInfo, OmniRuntime, OmniStepOptions, OmniTemporalOptions, WorldActionValue, WorldPlanOptions,
-    WorldPlanStrategy, WorldPrecision, WorldPrecisionChoice,
+    Backend, BackendChoice, DetectOptions, MAX_OMNI_SNAPSHOTS, OmniLoadOptions, OmniPlanOptions, OmniRuntime,
+    OmniStepOptions, OmniTemporalOptions, WorldActionValue, WorldPlanOptions, WorldPlanStrategy,
+    WorldPrecision, WorldPrecisionChoice,
 };
 use folo_world::{
     OdeSolver, SampleConfig, WorldActionConfig, WorldVae, WorldVaeConfig, WorldVaeMeta,
     write_world_vae_to_bytes,
 };
 
-fn class_names() -> Vec<String> {
+pub(crate) fn class_names() -> Vec<String> {
     vec!["player".into(), "goal".into(), "hazard".into()]
 }
 
-fn perturb_zero_inits(model: &FoloOmniModel, seed: u64) {
+pub(crate) fn perturb_zero_inits(model: &FoloOmniModel, seed: u64) {
     let mut rng = Rng::seed(seed);
     let _g = no_grad();
     for (name, p) in model.named_parameters() {
@@ -51,13 +54,13 @@ fn perturb_zero_inits(model: &FoloOmniModel, seed: u64) {
     }
 }
 
-fn arena_space() -> ActionSpace {
+pub(crate) fn arena_space() -> ActionSpace {
     create_env("arena", EnvConfig { resolution: [32, 32], continuous: Some(false), ..Default::default() })
         .unwrap()
         .action_space()
 }
 
-fn arena_cfg(num_actions: usize) -> OmniModelConfig {
+pub(crate) fn arena_cfg(num_actions: usize) -> OmniModelConfig {
     OmniModelConfig::new(OmniScale::TinyTest, [32, 32], 3, 2, WorldActionConfig::Discrete { num_actions })
         .with_class_names(class_names())
         .with_memory_channels(8)
@@ -68,7 +71,7 @@ fn arena_cfg(num_actions: usize) -> OmniModelConfig {
         .with_predictive_fusion(true)
 }
 
-fn arena_omni_bytes() -> Vec<u8> {
+pub(crate) fn arena_omni_bytes() -> Vec<u8> {
     static B: OnceLock<Vec<u8>> = OnceLock::new();
     B.get_or_init(|| {
         let space = arena_space();
@@ -85,7 +88,7 @@ fn arena_omni_bytes() -> Vec<u8> {
     .clone()
 }
 
-fn latent_omni_and_vae_bytes() -> (Vec<u8>, Vec<u8>) {
+pub(crate) fn latent_omni_and_vae_bytes() -> (Vec<u8>, Vec<u8>) {
     static P: OnceLock<(Vec<u8>, Vec<u8>)> = OnceLock::new();
     P.get_or_init(|| {
         let space = create_env(
@@ -124,7 +127,7 @@ fn latent_omni_and_vae_bytes() -> (Vec<u8>, Vec<u8>) {
     .clone()
 }
 
-fn detector_only_bytes() -> Vec<u8> {
+pub(crate) fn detector_only_bytes() -> Vec<u8> {
     static B: OnceLock<Vec<u8>> = OnceLock::new();
     B.get_or_init(|| {
         let mut m = FoloModel::with_rng(ModelConfig::new("n", 2).unwrap(), &mut Rng::seed(3)).unwrap();
@@ -137,7 +140,7 @@ fn detector_only_bytes() -> Vec<u8> {
     .clone()
 }
 
-fn pattern_rgba(w: u32, h: u32, offset: u32) -> Vec<u8> {
+pub(crate) fn pattern_rgba(w: u32, h: u32, offset: u32) -> Vec<u8> {
     (0..h)
         .flat_map(|y| {
             (0..w).flat_map(move |x| {
@@ -152,15 +155,20 @@ fn pattern_rgba(w: u32, h: u32, offset: u32) -> Vec<u8> {
         .collect()
 }
 
-fn load_omni(bytes: &[u8], opts: OmniLoadOptions) -> OmniRuntime {
+pub(crate) fn load_omni(bytes: &[u8], opts: OmniLoadOptions) -> OmniRuntime {
     pollster::block_on(OmniRuntime::load_from_bytes(bytes, opts)).unwrap()
 }
 
-fn load_cpu(bytes: &[u8]) -> OmniRuntime {
+pub(crate) fn load_cpu(bytes: &[u8]) -> OmniRuntime {
     load_omni(bytes, OmniLoadOptions { backend: BackendChoice::Cpu, ..Default::default() })
 }
 
-fn build_policy_bytes(mcfg: &OmniModelConfig, space: &ActionSpace, sota: bool, seed: u64) -> Vec<u8> {
+pub(crate) fn build_policy_bytes(
+    mcfg: &OmniModelConfig,
+    space: &ActionSpace,
+    sota: bool,
+    seed: u64,
+) -> Vec<u8> {
     let ac_cfg = if sota {
         OmniActorCriticConfig::sota_for_model(mcfg)
     } else {
@@ -172,11 +180,11 @@ fn build_policy_bytes(mcfg: &OmniModelConfig, space: &ActionSpace, sota: bool, s
     write_omni_actor_critic_to_bytes(&ac, space, None).unwrap()
 }
 
-fn has_gpu() -> bool {
+pub(crate) fn has_gpu() -> bool {
     matches!(folo_gpu::GpuContext::shared(), Ok(ctx) if ctx.summary().device_type != "Cpu" || std::env::var("FOLO_GPU_TEST_SOFTWARE").is_ok())
 }
 
-fn cem_plan_opts(policy_guided: bool) -> OmniPlanOptions {
+pub(crate) fn cem_plan_opts(policy_guided: bool) -> OmniPlanOptions {
     OmniPlanOptions {
         world: WorldPlanOptions {
             strategy: Some(WorldPlanStrategy::Cem),
@@ -779,153 +787,4 @@ fn omni_objectives_continuous_and_gpu_parity() {
         .len(),
         32 * 32 * 4
     );
-}
-
-#[test]
-fn omni_v1_v2_policy_lifecycle_isolation_and_continuous_bounds() {
-    let bytes = arena_omni_bytes();
-    let space = arena_space();
-    let mcfg = arena_cfg(space.size());
-    let v1_bytes = build_policy_bytes(&mcfg, &space, false, 901);
-    let v2_bytes = build_policy_bytes(&mcfg, &space, true, 902);
-
-    let rt = load_cpu(&bytes);
-    rt.reset_env("arena", 42).unwrap();
-    assert!(rt.select_policy_action(true, 7).unwrap_err().contains("no omni-rl policy"));
-
-    // Prime cached planner before policy attach, then attach v1, verify JSON + plan_and_step, hot-swap v2, detach.
-    assert!(
-        matches!(pollster::block_on(rt.plan(cem_plan_opts(true))).unwrap().best_action(), Action::Discrete(i) if (i as usize) < space.size())
-    );
-    let m1 = rt.load_policy_from_bytes(&v1_bytes).unwrap();
-    assert_eq!(
-        (m1.spec, m1.config.feature_mode, m1.config.use_q_critic, m1.config.twohot.num_bins),
-        (1, OmniRlFeatureMode::LegacyPool, false, 255)
-    );
-    let j1 = serde_json::to_value(OmniPolicyInfo::from(&m1)).unwrap();
-    assert_eq!(
-        (&j1["family"], &j1["featureMode"], &j1["useQCritic"], &j1["twohotBins"]),
-        (
-            &serde_json::json!("folo-omni-rl"),
-            &serde_json::json!("legacy_pool"),
-            &serde_json::json!(false),
-            &serde_json::json!(255)
-        )
-    );
-    assert!(
-        matches!(rt.select_policy_action(true, 7).unwrap(), Action::Discrete(i) if (i as usize) < space.size())
-    );
-    assert!(
-        matches!(rt.select_policy_action(false, 13).unwrap(), Action::Discrete(i) if (i as usize) < space.size())
-    );
-    assert_eq!(pollster::block_on(rt.plan_and_step(cem_plan_opts(true))).unwrap().step.step, 1);
-
-    let m2 = rt.load_policy_from_bytes(&v2_bytes).unwrap();
-    assert_eq!(
-        (m2.config.feature_mode, m2.config.simnorm_groups, m2.config.use_q_critic, m2.config.twohot.num_bins),
-        (OmniRlFeatureMode::GeoSpatial, 8, true, 65)
-    );
-    let baseline_act = rt.select_policy_action(true, 7).unwrap();
-
-    // Policy load errors never clobber active policy.
-    let mut wrong_feat_cfg = mcfg.clone();
-    wrong_feat_cfg.memory_channels = 0;
-    let renamed = ActionSpace::Discrete { names: (0..space.size()).map(|i| format!("r{i}")).collect() };
-    let wrong_cnt_space = ActionSpace::Discrete { names: vec!["x0".into(), "x1".into()] };
-    for bad in [
-        Vec::new(),
-        b"not a folo file".to_vec(),
-        v2_bytes[..32.min(v2_bytes.len())].to_vec(),
-        detector_only_bytes(),
-        bytes,
-        build_policy_bytes(&wrong_feat_cfg, &space, true, 903),
-        build_policy_bytes(&mcfg, &renamed, true, 904),
-        build_policy_bytes(&arena_cfg(2), &wrong_cnt_space, true, 905),
-    ] {
-        assert!(rt.load_policy_from_bytes(&bad).is_err());
-        assert!(rt.has_policy() && rt.select_policy_action(true, 7).unwrap() == baseline_act);
-    }
-
-    assert!(
-        matches!(pollster::block_on(rt.plan(cem_plan_opts(true))).unwrap().best_action(), Action::Discrete(i) if (i as usize) < space.size())
-    );
-    rt.clear_policy();
-    assert!(!rt.has_policy() && rt.select_policy_action(true, 7).is_err());
-    assert!(
-        matches!(pollster::block_on(rt.plan(cem_plan_opts(true))).unwrap().best_action(), Action::Discrete(i) if (i as usize) < space.size())
-    );
-
-    // Continuous custom bounds preservation when model omits action_space, rejection when named mismatches,
-    // and atomic snapshot restore rejection on shadow_env conflict.
-    let cmcfg =
-        OmniModelConfig::new(OmniScale::TinyTest, [32, 32], 3, 2, WorldActionConfig::Continuous { dim: 2 })
-            .with_class_names(class_names())
-            .with_reward_done(true)
-            .with_object_prior(true);
-    let cmodel = FoloOmniModel::new(cmcfg.clone(), &mut Rng::seed(920)).unwrap();
-    perturb_zero_inits(&cmodel, 921);
-    let unnamed_bytes = write_omni_weights_to_bytes(
-        &cmodel,
-        &OmniWeightsMeta::new(cmcfg.clone(), OdeSolver::Euler, 1, None).unwrap(),
-        None,
-    )
-    .unwrap();
-    let custom_space = ActionSpace::Continuous {
-        dim: 2,
-        names: vec!["steer".into(), "throttle".into()],
-        low: vec![2.0, -5.0],
-        high: vec![4.0, -2.0],
-    };
-    let policy_bytes = build_policy_bytes(&cmcfg, &custom_space, true, 922);
-
-    let crt = load_cpu(&unnamed_bytes);
-    crt.reset_rgba(&pattern_rgba(32, 32, 3), 32, 32, 11).unwrap();
-    assert!(
-        matches!(pollster::block_on(crt.plan(cem_plan_opts(false))).unwrap().best_action(), Action::Continuous(v) if v.iter().all(|x| (-1.0..=1.0).contains(x)))
-    );
-    crt.load_policy_from_bytes(&policy_bytes).unwrap();
-    assert_eq!(crt.info().action_space, custom_space);
-    let in_custom = |a: Action| matches!(a, Action::Continuous(v) if (2.0..=4.0).contains(&v[0]) && (-5.0..=-2.0).contains(&v[1]));
-    assert!(
-        in_custom(crt.select_policy_action(true, 7).unwrap())
-            && in_custom(crt.select_policy_action(false, 19).unwrap())
-    );
-    assert!(in_custom(pollster::block_on(crt.plan(cem_plan_opts(true))).unwrap().best_action()));
-    crt.clear_policy();
-    assert!(
-        matches!(pollster::block_on(crt.plan(cem_plan_opts(false))).unwrap().best_action(), Action::Continuous(v) if v.iter().all(|x| (-1.0..=1.0).contains(x)))
-    );
-
-    let unit_space = ActionSpace::Continuous {
-        dim: 2,
-        names: vec!["steer".into(), "throttle".into()],
-        low: vec![-1.0, -1.0],
-        high: vec![1.0, 1.0],
-    };
-    let named_rt = load_cpu(
-        &write_omni_weights_to_bytes(
-            &cmodel,
-            &OmniWeightsMeta::new(cmcfg, OdeSolver::Euler, 1, Some(unit_space)).unwrap(),
-            None,
-        )
-        .unwrap(),
-    );
-    assert!(
-        named_rt.load_policy_from_bytes(&policy_bytes).unwrap_err().contains("action space")
-            && !named_rt.has_policy()
-    );
-
-    crt.reset_env("drive", 7).unwrap();
-    let drive_snap = crt.fork_snapshot().unwrap();
-    crt.reset_rgba(&vec![96u8; 32 * 32 * 4], 32, 32, 9).unwrap();
-    crt.load_policy_from_bytes(&policy_bytes).unwrap();
-    assert!(crt.restore_snapshot(drive_snap).unwrap_err().contains("action space"));
-    assert!(
-        crt.info().shadow_env.is_none()
-            && crt.has_policy()
-            && in_custom(crt.select_policy_action(true, 11).unwrap())
-    );
-    crt.clear_policy();
-    crt.restore_snapshot(drive_snap).unwrap();
-    assert_eq!(crt.info().shadow_env.as_deref(), Some("drive"));
 }

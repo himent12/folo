@@ -8,7 +8,7 @@ use folo_vision::nms::NmsConfig;
 use folo_world::{OdeSolver, SampleConfig};
 use serde::{Deserialize, Deserializer, Serialize};
 
-use crate::detector::{Backend, BackendChoice, validate_detect_params};
+use crate::detector::{Backend, BackendChoice, FrameFitMode, deserialize_fit_mode, validate_detect_params};
 use crate::world::{
     WorldPlanOptions, WorldPlanResult, WorldPrecision, WorldPrecisionChoice, WorldStepOptions,
 };
@@ -17,6 +17,9 @@ use super::MAX_OMNI_SNAPSHOTS;
 
 /// Maximum user-configurable snapshot table capacity (`<= 1024`) to bound browser GPU/WASM memory.
 pub const MAX_OMNI_SNAPSHOTS_CAP: usize = 1024;
+
+/// Maximum passive multi-step anticipation horizon (`<= 64`) to bound browser GPU/WASM work.
+pub const MAX_OMNI_ANTICIPATE_HORIZON: usize = 64;
 
 /// Options of [`super::OmniRuntime::load`] and [`super::OmniRuntime::load_from_bytes`]
 /// (JS: `FoloOmniLoadOptions`; camelCase, unknown fields ignored).
@@ -262,6 +265,10 @@ pub struct OmniTemporalOptions {
     pub solver: Option<OdeSolver>,
     /// Optional ODE denoising step count override (`>= 1`) for the temporal prior step.
     pub denoise_steps: Option<u32>,
+    /// How non-matching RGBA frames are fitted to the model's `[width, height]` (`"stretch"` default,
+    /// or `"letterbox"` for aspect-preserving webcam/video streams).
+    #[serde(default, deserialize_with = "deserialize_fit_mode")]
+    pub fit_mode: FrameFitMode,
 }
 
 impl OmniTemporalOptions {
@@ -303,6 +310,65 @@ pub struct OmniTemporalOutput {
     pub done_prob: Option<f32>,
     /// `true` iff `PredictiveFusionGate` fused a world-model prior into `detections`.
     pub used_prior: bool,
+    /// End-to-end wall time in milliseconds.
+    pub timing_ms: f64,
+}
+
+/// Options for action-free passive multi-step anticipation
+/// ([`super::OmniRuntime::anticipate_passive_async`]; JS: `FoloOmniAnticipateOptions`).
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct OmniAnticipateOptions {
+    /// Confidence threshold in `[0, 1]` for decoding anticipated detections (default `0.25`).
+    pub conf: Option<f32>,
+    /// NMS IoU threshold in `[0, 1]` for decoding anticipated detections (default `0.7`).
+    pub iou: Option<f32>,
+    /// Maximum anticipated detections kept per horizon step (`>= 1`, default `300`).
+    pub max_det: Option<usize>,
+    /// Optional ODE solver override (`"euler"`, `"midpoint"`, or `"heun"`).
+    pub solver: Option<OdeSolver>,
+    /// Optional ODE denoising step count override (`>= 1`).
+    pub denoise_steps: Option<u32>,
+}
+
+impl OmniAnticipateOptions {
+    /// Validate and build [`NmsConfig`] for decoding anticipated future detections.
+    pub fn resolve_nms(&self) -> Result<NmsConfig, String> {
+        resolve_simple_nms(self.conf, self.iou, self.max_det)
+    }
+
+    /// Resolve optional ODE sampling override against `base`.
+    pub fn resolve_sample_config(&self, base: &SampleConfig) -> Result<SampleConfig, String> {
+        let ws = WorldStepOptions { solver: self.solver, denoise_steps: self.denoise_steps, cfg_scale: None };
+        ws.apply_to(base)
+    }
+}
+
+/// One future horizon step returned by [`super::OmniRuntime::anticipate_passive_async`]
+/// (JS: `FoloOmniAnticipatedStep`).
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OmniAnticipatedStep {
+    /// 1-based future horizon offset (`1..=horizon`).
+    pub horizon: usize,
+    /// Anticipated object detections at this horizon in `[0..width, 0..height]` model pixel coordinates.
+    pub detections: Vec<ScoredBox>,
+    /// Predicted scalar reward at this horizon (inverted from symlog), if enabled.
+    pub reward: Option<f32>,
+    /// Predicted termination probability `P(terminated)` in `[0, 1]` at this horizon, if enabled.
+    pub done_prob: Option<f32>,
+}
+
+/// Output of [`super::OmniRuntime::anticipate_passive_async`] (JS: `FoloOmniAnticipateResult`).
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OmniAnticipateOutput {
+    /// Nominal model frame width in pixels for the returned anticipated detections.
+    pub width: u32,
+    /// Nominal model frame height in pixels for the returned anticipated detections.
+    pub height: u32,
+    /// Passive forecast steps for `horizon = 1..=H`.
+    pub steps: Vec<OmniAnticipatedStep>,
     /// End-to-end wall time in milliseconds.
     pub timing_ms: f64,
 }

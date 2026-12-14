@@ -44,7 +44,7 @@ use js_sys::Promise;
 use wasm_bindgen::prelude::*;
 
 pub use detector::{
-    Backend, BackendChoice, DetectOptions, DetectResult, Detector, DetectorInfo, LoadOptions,
+    Backend, BackendChoice, DetectOptions, DetectResult, Detector, DetectorInfo, FrameFitMode, LoadOptions,
     MAX_BROWSER_TILES, Precision, TileDetectOptions, TtaDetectOptions,
 };
 use js_util::{
@@ -52,7 +52,8 @@ use js_util::{
     to_js,
 };
 pub use omni::{
-    MAX_OMNI_SNAPSHOTS, MAX_OMNI_SNAPSHOTS_CAP, OmniDetectOutput, OmniInfo, OmniLoadOptions,
+    MAX_OMNI_ANTICIPATE_HORIZON, MAX_OMNI_SNAPSHOTS, MAX_OMNI_SNAPSHOTS_CAP, OmniAnticipateOptions,
+    OmniAnticipateOutput, OmniAnticipatedStep, OmniDetectOutput, OmniInfo, OmniLoadOptions,
     OmniPlanAndStepOutput, OmniPlanOptions, OmniPolicyInfo, OmniResetOutput, OmniRuntime, OmniStepOptions,
     OmniStepOutput, OmniTemporalOptions, OmniTemporalOutput,
 };
@@ -77,13 +78,18 @@ export interface FoloLoadOptions {
   precision?: "f32" | "f16" | "int8";
 }
 
-/** Options of `FoloDetector.detect`, with /api/predict's defaults. */
+/** How an arbitrary-aspect RGBA frame is fitted into a fixed-size `FoloOmni` model input. */
+export type FoloFrameFitMode = "stretch" | "letterbox";
+
+/** Options of `FoloDetector.detect` and `FoloOmni.detect`, with /api/predict's defaults. */
 export interface FoloDetectOptions {
   conf?: number;
   iou?: number;
   maxDet?: number;
   perClassConf?: Record<number, number>;
   confInclusive?: boolean;
+  /** Frame fitting mode for `FoloOmni.detect`: `"stretch"` (default) or `"letterbox"` (aspect-preserving). */
+  fitMode?: FoloFrameFitMode;
 }
 
 export type FoloTileMergeMetric = "ios" | "iou";
@@ -472,6 +478,8 @@ export interface FoloOmniTemporalOptions {
   usePredictiveFusion?: boolean;
   solver?: WorldOdeSolver;
   denoiseSteps?: number;
+  /** Frame fitting mode: `"stretch"` (default) or `"letterbox"` (aspect-preserving). */
+  fitMode?: FoloFrameFitMode;
 }
 
 /** Resolved output of `FoloOmni.detectNext`. */
@@ -484,6 +492,31 @@ export interface FoloOmniTemporalResult {
   reward: number | null;
   doneProb: number | null;
   usedPrior: boolean;
+  timingMs: number;
+}
+
+/** Options of `FoloOmni.anticipatePassive`. */
+export interface FoloOmniAnticipateOptions {
+  conf?: number;
+  iou?: number;
+  maxDet?: number;
+  solver?: WorldOdeSolver;
+  denoiseSteps?: number;
+}
+
+/** One future horizon step returned by `FoloOmni.anticipatePassive`. */
+export interface FoloOmniAnticipatedStep {
+  horizon: number;
+  detections: FoloBox[];
+  reward: number | null;
+  doneProb: number | null;
+}
+
+/** Resolved output of `FoloOmni.anticipatePassive`. */
+export interface FoloOmniAnticipateResult {
+  width: number;
+  height: number;
+  steps: FoloOmniAnticipatedStep[];
   timingMs: number;
 }
 
@@ -548,6 +581,7 @@ export interface FoloOmni {
     prevAction?: number | number[] | Float32Array | null,
     options?: FoloOmniTemporalOptions,
   ): Promise<FoloOmniTemporalResult>;
+  anticipatePassive(horizon: number, options?: FoloOmniAnticipateOptions): Promise<FoloOmniAnticipateResult>;
   restore(id: number): void;
   dropSnapshot(id: number): void;
   planAndStep(options?: FoloOmniPlanOptions): Promise<FoloOmniPlanAndStepResult>;

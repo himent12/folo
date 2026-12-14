@@ -1,6 +1,7 @@
 //! Pure-Rust in-browser FOLO-Omni unified Vision + World runtime behind `FoloOmni`, free of
 //! `wasm-bindgen` types so native tests can verify CPU and GPU parity directly.
 
+mod anticipate;
 mod engine;
 mod load;
 mod options;
@@ -26,13 +27,14 @@ use self::temporal::{GpuTemporalState, init_gpu_temporal_state};
 use crate::detector::{Backend, Instant, err, ms, rgba_to_image};
 use crate::runtime::{
     HasInFlightGen, SnapshotTable, available_threads, create_validated_shadow_env, fit_frame,
-    gpu_adapter_name,
+    gpu_adapter_name, validate_finite_opt_f32, validate_finite_opt_prob,
 };
 use crate::world::{WorldPrecision, WorldStepOptions, rgb_image_to_rgba};
 
 pub use options::{
-    MAX_OMNI_SNAPSHOTS_CAP, OmniDetectOutput, OmniInfo, OmniLoadOptions, OmniPlanAndStepOutput,
-    OmniPlanOptions, OmniPolicyInfo, OmniResetOutput, OmniStepOptions, OmniStepOutput, OmniTemporalOptions,
+    MAX_OMNI_ANTICIPATE_HORIZON, MAX_OMNI_SNAPSHOTS_CAP, OmniAnticipateOptions, OmniAnticipateOutput,
+    OmniAnticipatedStep, OmniDetectOutput, OmniInfo, OmniLoadOptions, OmniPlanAndStepOutput, OmniPlanOptions,
+    OmniPolicyInfo, OmniResetOutput, OmniStepOptions, OmniStepOutput, OmniTemporalOptions,
     OmniTemporalOutput,
 };
 
@@ -59,6 +61,7 @@ pub(crate) struct OmniInner {
     planner: Option<CachedOmniPlanner>,
     planner_reset_epoch: u64,
     gpu_temporal: Option<GpuTemporalState>,
+    temporal_initialized: bool,
     shadow_env: Option<Box<dyn Environment>>,
     shadow_env_id: Option<String>,
     snapshots: SnapshotTable<OmniSnapshot>,
@@ -131,6 +134,7 @@ impl OmniRuntime {
                 planner: None,
                 planner_reset_epoch: 0,
                 gpu_temporal: None,
+                temporal_initialized: false,
                 shadow_env: None,
                 shadow_env_id: None,
                 snapshots: SnapshotTable::new(max_snapshots),
@@ -397,19 +401,21 @@ impl OmniRuntime {
                 )
             })
         } else {
-            inner.engine.reset_temporal_cpu(fitted, seed).map_err(err).map(|t| {
-                (
+            inner.engine.reset_temporal_cpu(fitted, seed).map_err(err).and_then(|t| {
+                let reward = validate_finite_opt_f32(t.reward, "reward")?;
+                let done_prob = validate_finite_opt_prob(t.done_prob, "done_prob")?;
+                Ok((
                     ResetInitData {
                         detections: detections_to_scored_boxes(&t.detections, &class_names),
                         anticipated_detections: detections_to_scored_boxes(
                             &t.anticipated_detections,
                             &class_names,
                         ),
-                        reward: t.reward,
-                        done_prob: t.done_prob,
+                        reward,
+                        done_prob,
                     },
                     None,
-                )
+                ))
             })
         };
         let (init_data, new_gpu_temporal) = match res {
@@ -421,6 +427,7 @@ impl OmniRuntime {
         };
 
         inner.gpu_temporal = new_gpu_temporal;
+        inner.temporal_initialized = true;
         inner.finish_state_transition(shadow);
         Ok(init_data)
     }

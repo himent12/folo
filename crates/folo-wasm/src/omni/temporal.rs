@@ -17,25 +17,26 @@ use folo_world::WorldActionConfig;
 use super::OmniRuntime;
 use super::engine::OmniEngine;
 use super::options::{OmniTemporalOptions, OmniTemporalOutput};
-use super::step::{PreparedHead, detections_to_scored_boxes, scale_boxes_if_resized};
+use super::step::{PreparedHead, detections_to_scored_boxes};
 use crate::detector::{Instant, err, ms, rgba_to_image};
 use crate::runtime::{
-    TensorDownloadBatch, TxnGuard, decode_done_host, decode_reward_host, ensure_f32, fit_frame,
+    FrameFit, TensorDownloadBatch, TxnGuard, decode_done_host, decode_omni_reward_host, ensure_f32,
+    fit_frame_with_mode, validate_finite_opt_f32, validate_finite_opt_prob,
 };
 use crate::world::WorldActionValue;
 
 /// GPU-resident streaming temporal state mirroring [`folo_omni::TemporalDetectEngine`].
 #[derive(Clone)]
 pub(super) struct GpuTemporalState {
-    context: Tensor,
-    action_history: Tensor,
-    memory: Option<Tensor>,
+    pub(super) context: Tensor,
+    pub(super) action_history: Tensor,
+    pub(super) memory: Option<Tensor>,
     pending_prior: Option<FuturePyramid>,
     pending_null_memory: Option<Tensor>,
     prev_n3: Option<Tensor>,
     prev_perception_ctx: Option<OmniPerceptionContext>,
-    seed: u64,
-    philox_counter: u64,
+    pub(super) seed: u64,
+    pub(super) philox_counter: u64,
     frame_index: u64,
 }
 
@@ -77,30 +78,32 @@ impl OmniRuntime {
                 return Err("detectNext: another async operation is already in flight".into());
             }
             let model_size = inner.engine.world_config().image_size;
-            let fitted = fit_frame(rgb, model_size);
+            let (fitted, frame_fit) = fit_frame_with_mode(rgb, model_size, opts.fit_mode);
             let sc = opts.resolve_sample_config(&inner.engine.temporal_sample_config())?;
             let class_names = inner.engine.omni_config().class_names.clone();
             let tout = inner
                 .engine
                 .detect_next_temporal_cpu(&fitted, prev_action.as_ref(), nms, use_fusion, sc)
                 .map_err(err)?;
+            let reward = validate_finite_opt_f32(tout.reward, "reward")?;
+            let done_prob = validate_finite_opt_prob(tout.done_prob, "done_prob")?;
             return Ok(build_temporal_output(
                 tout.frame_index,
                 width,
                 height,
-                model_size,
+                frame_fit,
                 &tout.detections,
                 &tout.anticipated_detections,
                 &class_names,
-                tout.reward,
-                tout.done_prob,
+                reward,
+                done_prob,
                 tout.used_prior,
                 ms(t0),
             ));
         }
 
         let ctx = self.gpu.as_ref().expect("gpu context present");
-        let (step_gen, model_size, class_names, next_state, used_prior, cur_head, fut_head, reward_t, done_t) = {
+        let (step_gen, frame_fit, class_names, next_state, used_prior, cur_head, fut_head, reward_t, done_t) = {
             let mut inner = self.inner.borrow_mut();
             if let Some(eg) = expected_gen
                 && inner.generation != eg
@@ -114,7 +117,7 @@ impl OmniRuntime {
                 "detect_next_rgba: call reset_env or reset_rgba before calling detect_next_rgba".to_string()
             })?;
             let model_size = inner.engine.world_config().image_size;
-            let fitted = fit_frame(rgb, model_size);
+            let (fitted, frame_fit) = fit_frame_with_mode(rgb, model_size, opts.fit_mode);
             let sc = opts.resolve_sample_config(&inner.engine.temporal_sample_config())?;
             let class_names = inner.engine.omni_config().class_names.clone();
 
@@ -128,7 +131,7 @@ impl OmniRuntime {
             )?;
             let step_gen = inner.generation;
             inner.in_flight_gen = Some(step_gen);
-            (step_gen, model_size, class_names, next_state, used_prior, cur_head, fut_head, reward_t, done_t)
+            (step_gen, frame_fit, class_names, next_state, used_prior, cur_head, fut_head, reward_t, done_t)
         };
         let txn = TxnGuard::new(&self.inner, step_gen);
 
@@ -144,7 +147,7 @@ impl OmniRuntime {
             (Some(h), Some((fdi, fii))) => h.decode_host(&dl[fdi], fii.map(|i| &dl[i]), &nms)?,
             _ => Vec::new(),
         };
-        let reward = decode_reward_host(ri.map(|i| &dl[i]))?;
+        let reward = decode_omni_reward_host(ri.map(|i| &dl[i]))?;
         let (done_prob, _) = decode_done_host(di.map(|i| &dl[i]))?;
 
         let frame_index = next_state.frame_index;
@@ -162,7 +165,7 @@ impl OmniRuntime {
             frame_index,
             width,
             height,
-            model_size,
+            frame_fit,
             &cur_dets,
             &fut_dets,
             &class_names,
@@ -179,7 +182,7 @@ fn build_temporal_output(
     frame_index: u64,
     width: u32,
     height: u32,
-    model_size: [u32; 2],
+    frame_fit: FrameFit,
     cur_dets: &[Detection],
     fut_dets: &[Detection],
     class_names: &[String],
@@ -190,8 +193,8 @@ fn build_temporal_output(
 ) -> OmniTemporalOutput {
     let mut detections = detections_to_scored_boxes(cur_dets, class_names);
     let mut anticipated_detections = detections_to_scored_boxes(fut_dets, class_names);
-    scale_boxes_if_resized(&mut detections, model_size, [width, height]);
-    scale_boxes_if_resized(&mut anticipated_detections, model_size, [width, height]);
+    frame_fit.unmap_boxes(&mut detections);
+    frame_fit.unmap_boxes(&mut anticipated_detections);
     OmniTemporalOutput {
         frame_index,
         width,
@@ -205,7 +208,7 @@ fn build_temporal_output(
     }
 }
 
-fn cast_memory(
+pub(super) fn cast_memory(
     mem: Option<Tensor>,
     expected: bool,
     dtype: DType,
@@ -293,7 +296,7 @@ pub(super) fn init_gpu_temporal_state(
                 .as_ref()
                 .map(|t| ensure_f32(t)?.to_device(Device::Cpu).map_err(err))
                 .transpose()?;
-            (d, a, decode_reward_host(r.as_ref())?, decode_done_host(dp.as_ref())?.0)
+            (d, a, decode_omni_reward_host(r.as_ref())?, decode_done_host(dp.as_ref())?.0)
         };
         #[cfg(target_arch = "wasm32")]
         let (init_dets, init_ant, reward, done_prob) = (Vec::new(), Vec::new(), None, None);
@@ -540,7 +543,7 @@ fn empty_action_history(
     }
 }
 
-fn null_action_step_tensor(
+pub(super) fn null_action_step_tensor(
     cfg: &WorldActionConfig,
     use_history: bool,
     dtype: DType,

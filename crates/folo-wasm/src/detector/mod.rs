@@ -48,10 +48,10 @@ use crate::runtime::{available_threads, gpu_adapter_name};
 use crate::simd::{RgbaScratch, letterbox_rgba_planar_f32_with_scratch, rgba_to_rgb};
 
 pub use options::{
-    Backend, BackendChoice, DetectOptions, DetectResult, DetectorInfo, LoadOptions, Precision,
+    Backend, BackendChoice, DetectOptions, DetectResult, DetectorInfo, FrameFitMode, LoadOptions, Precision,
     TileDetectOptions, TtaDetectOptions,
 };
-pub(crate) use options::{nms_config, parse_class_id_key};
+pub(crate) use options::{deserialize_fit_mode, nms_config, parse_class_id_key};
 pub use tiled::MAX_BROWSER_TILES;
 
 /// `u8` pixel → network input (`folo_vision::predict::INV_255`).

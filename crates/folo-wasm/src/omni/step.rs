@@ -6,7 +6,6 @@ use folo_core::{Tensor, no_grad};
 use folo_data::world::Action;
 use folo_gpu::GpuContext;
 use folo_omni::OmniRolloutStep;
-use folo_vision::boxes::Xyxy;
 use folo_vision::eval::validate_per_class_conf;
 use folo_vision::model::v2::{DEFAULT_IOU_FUSION_ALPHA, HeadOutputV2, fuse_cls_iou_scores};
 use folo_vision::model::{HeadMode, HeadOutput};
@@ -16,8 +15,8 @@ use super::OmniRuntime;
 use super::options::{OmniDetectOutput, OmniStepOptions, OmniStepOutput};
 use crate::detector::{DetectOptions, Instant, err, ms, rgba_to_image, validate_detect_params};
 use crate::runtime::{
-    TensorDownloadBatch, TxnGuard, decode_done_host, decode_reward_host, ensure_f32, fit_frame,
-    step_shadow_env, validate_step_action,
+    TensorDownloadBatch, TxnGuard, decode_done_host, decode_omni_reward_host, ensure_f32,
+    fit_frame_with_mode, is_finite_scored_box, step_shadow_env, validate_step_action,
 };
 use crate::world::{WorldActionValue, neg_one_planar_to_rgba};
 
@@ -95,21 +94,21 @@ impl OmniRuntime {
         let nms = nms_from_detect_options(&opts)?;
         let rgb = rgba_to_image(rgba, width, height)?;
 
-        let (model_size, class_names, device_str, cpu_dets, gpu_head) = {
+        let (frame_fit, class_names, device_str, cpu_dets, gpu_head) = {
             let inner = self.inner.borrow();
             let model_size = inner.engine.world_config().image_size;
-            let fitted = fit_frame(rgb, model_size);
+            let (fitted, frame_fit) = fit_frame_with_mode(rgb, model_size, opts.fit_mode);
             let class_names = inner.engine.omni_config().class_names.clone();
             let device_str = inner.engine.device().to_string();
             let _ng = no_grad();
             let x = inner.engine.encode_perception_frame(&fitted)?;
             let (head, _, _) = inner.engine.omni_model().forward_vision(&x).map_err(err)?;
             if self.gpu.is_some() {
-                (model_size, class_names, device_str, None, Some(PreparedHead::from_head_v2(head)?))
+                (frame_fit, class_names, device_str, None, Some(PreparedHead::from_head_v2(head)?))
             } else {
                 let dets =
                     head.detections(&nms, DEFAULT_IOU_FUSION_ALPHA).map_err(err)?.pop().unwrap_or_default();
-                (model_size, class_names, device_str, Some(dets), None)
+                (frame_fit, class_names, device_str, Some(dets), None)
             }
         };
 
@@ -125,7 +124,7 @@ impl OmniRuntime {
         };
 
         let mut boxes = detections_to_scored_boxes(&dets, &class_names);
-        scale_boxes_if_resized(&mut boxes, model_size, [width, height]);
+        frame_fit.unmap_boxes(&mut boxes);
         Ok(OmniDetectOutput {
             width,
             height,
@@ -249,7 +248,7 @@ impl OmniRuntime {
         };
 
         let rgba = neg_one_planar_to_rgba(&frame_host.to_vec::<f32>().map_err(err)?, width, height)?;
-        let reward = decode_reward_host(reward_host.as_ref())?;
+        let reward = decode_omni_reward_host(reward_host.as_ref())?;
         let (done_prob, done) = decode_done_host(done_host.as_ref())?;
         let anticipated_detections = detections_to_scored_boxes(&anticipated_dets, &class_names);
 
@@ -329,22 +328,29 @@ pub(super) fn detections_to_scored_boxes(dets: &[Detection], class_names: &[Stri
             x2: d.bbox.x2,
             y2: d.bbox.y2,
         })
+        .filter(is_finite_scored_box)
         .collect()
 }
 
-pub(super) fn scale_boxes_if_resized(boxes: &mut [ScoredBox], from_wh: [u32; 2], to_wh: [u32; 2]) {
-    if from_wh == to_wh || from_wh[0] == 0 || from_wh[1] == 0 {
-        return;
-    }
-    let (sx, sy) = (to_wh[0] as f32 / from_wh[0] as f32, to_wh[1] as f32 / from_wh[1] as f32);
-    let (max_x, max_y) = (to_wh[0] as f32, to_wh[1] as f32);
-    for b in boxes {
-        let c = Xyxy::new(
-            (b.x1 * sx).clamp(0.0, max_x),
-            (b.y1 * sy).clamp(0.0, max_y),
-            (b.x2 * sx).clamp(0.0, max_x),
-            (b.y2 * sy).clamp(0.0, max_y),
-        );
-        (b.x1, b.y1, b.x2, b.y2) = (c.x1, c.y1, c.x2, c.y2);
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use folo_vision::boxes::Xyxy;
+
+    #[test]
+    fn detections_to_scored_boxes_drops_non_finite_entries() {
+        let dets = vec![
+            Detection { bbox: Xyxy { x1: 1.0, y1: 2.0, x2: 10.0, y2: 20.0 }, score: 0.9, class: 0 },
+            Detection { bbox: Xyxy { x1: f32::NAN, y1: 2.0, x2: 10.0, y2: 20.0 }, score: 0.8, class: 0 },
+            Detection { bbox: Xyxy { x1: 1.0, y1: 2.0, x2: f32::INFINITY, y2: 20.0 }, score: 0.7, class: 0 },
+            Detection {
+                bbox: Xyxy { x1: 1.0, y1: 2.0, x2: 10.0, y2: 20.0 },
+                score: f32::NEG_INFINITY,
+                class: 0,
+            },
+        ];
+        let boxes = detections_to_scored_boxes(&dets, &["player".into()]);
+        assert_eq!(boxes.len(), 1);
+        assert_eq!((boxes[0].name.as_str(), boxes[0].score), ("player", 0.9));
     }
 }

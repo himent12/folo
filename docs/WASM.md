@@ -308,7 +308,12 @@ omni.backend();                                        // "webgpu" | "cpu"
 const info = omni.info();                              // arch, scale, classNames, supportsPlanning, ...
 
 // 1. Single-frame object detection (ImageData, { data, width, height }, or raw RGBA + width, height):
-const det = await omni.detect(imageData, undefined, undefined, { conf: 0.25, iou: 0.7, maxDet: 300 });
+const det = await omni.detect(imageData, undefined, undefined, {
+  conf: 0.25,
+  iou: 0.7,
+  maxDet: 300,
+  fitMode: "letterbox", // "stretch" (default) | "letterbox" (aspect-preserving for webcams/video)
+});
 
 // 2. Seed rollout & temporal engines from a built-in environment ("arena" | "breakout" | "drive") or RGBA pixels:
 const initOut = omni.resetEnv("arena", 42);            // { width, height, rgba, detections, anticipatedDetections, ... }
@@ -325,11 +330,15 @@ ctx.putImageData(
 omni.restore(snapId);
 omni.dropSnapshot(snapId);
 
-// 4. Streaming temporal detection with optional previous action and PredictiveFusionGate toggle:
+// 4. Streaming temporal detection with optional previous action, fitMode, and PredictiveFusionGate toggle:
 const tempOut = await omni.detectNext(imageData, undefined, undefined, 1, {
   conf: 0.25,
   usePredictiveFusion: true,
+  fitMode: "letterbox",
 });
+
+// 4b. Action-free passive multi-step anticipation (1..=64 steps) without mutating live temporal or rollout state:
+const forecast = await omni.anticipatePassive(3, { conf: 0.25 }); // { width, height, steps, timingMs }
 
 // 5. Optional v1/v2 OmniActorCritic policy (`folo.task = "omni-rl"`) + Policy-Guided Object-Aware MPC
 //    (requires `{ backend: "cpu" }` on wasm32; inspect `omni.info().supportsPlanning`):
@@ -384,9 +393,11 @@ Options (`FoloOmniLoadOptions`, all optional; unknown fields are ignored):
 #### Methods on `FoloOmni`
 - `omni.detect(image, width?, height?, options?) → Promise<FoloOmniDetectResult>`: runs single-frame object detection on
   an `ImageData`, `{ data, width, height }`, or raw RGBA bytes with `width` and `height` (accepting `FoloDetectOptions`:
-  `conf`, `iou`, `maxDet`, `perClassConf`, `confInclusive`). On WebGPU, decodes on device and awaits one batched
-  `folo_gpu::download_many_async` readback without blocking the page thread. Resolves to
-  `{ width, height, boxes, timingMs, backend, device }` with `boxes` scaled back to caller image coordinates.
+  `conf`, `iou`, `maxDet`, `perClassConf`, `confInclusive`, `fitMode`). Set `fitMode: "letterbox"` for aspect-preserving
+  letterboxing of arbitrary webcam/video aspect ratios (default `"stretch"` preserves legacy linear scaling). On WebGPU,
+  decodes on device and awaits one batched `folo_gpu::download_many_async` readback without blocking the page thread.
+  Resolves to `{ width, height, boxes, timingMs, backend, device }` with finite `boxes` unmapped back to caller image
+  coordinates.
 - `omni.resetEnv(envName, seed?) → FoloOmniResetResult`: synchronously resets both the rollout engine and the streaming
   temporal engine from a built-in pure-Rust environment (`"arena"`, `"breakout"`, or `"drive"`), retaining a shadow
   environment for Real vs Model split-screen. Returns
@@ -409,10 +420,18 @@ Options (`FoloOmniLoadOptions`, all optional; unknown fields are ignored):
 - `omni.detectNext(image, width?, height?, prevAction?, options?) → Promise<FoloOmniTemporalResult>`: processes the next
   observed RGBA frame in the streaming temporal detector after `resetEnv` or `resetRgba`, with an optional `prevAction`
   (`number | number[] | Float32Array | null`) and `FoloOmniTemporalOptions`
-  (`{ conf?, iou?, maxDet?, usePredictiveFusion?, solver?, denoiseSteps? }`; per-frame `solver`/`denoiseSteps` overrides
-  never persist to subsequent frames). On WebGPU, executes the encoder, neck, `PredictiveFusionGate`, and world prior on
-  device and downloads all outputs in one `folo_gpu::download_many_async` call. Resolves to
+  (`{ conf?, iou?, maxDet?, usePredictiveFusion?, solver?, denoiseSteps?, fitMode? }`; per-frame `solver`/`denoiseSteps`
+  overrides never persist to subsequent frames, and `fitMode: "letterbox"` unmaps both `detections` and
+  `anticipatedDetections` back into caller `(width, height)` coordinates). On WebGPU, executes the encoder, neck,
+  `PredictiveFusionGate`, and world prior on device and downloads all outputs in one `folo_gpu::download_many_async`
+  call. Resolves to
   `{ frameIndex, width, height, detections, anticipatedDetections, reward, doneProb, usedPrior, timingMs }`.
+- `omni.anticipatePassive(horizon, options?) → Promise<FoloOmniAnticipateResult>`: runs action-free passive multi-step
+  anticipation for `horizon` (`1..=64`) future steps from a cloned snapshot of the live temporal state using null action
+  tokens, without mutating live temporal or rollout state (even on error). Accepts `FoloOmniAnticipateOptions`
+  (`{ conf?, iou?, maxDet?, solver?, denoiseSteps? }`). On WebGPU, batches all `horizon` steps into one non-blocking
+  `folo_gpu::download_many_async` readback. Resolves to
+  `{ width, height, steps: [{ horizon, detections, reward, doneProb }, ...], timingMs }` with finite-validated outputs.
 - `omni.planAndStep(options?) → Promise<FoloOmniPlanAndStepResult>`: runs Object-Aware MPC planning (`OmniPlanner`, also
   callable as `OmniRuntime::plan` / `OmniRuntime::plan_and_step` in Rust) from the current rollout state and immediately
   executes the selected action via `step`. Accepts `FoloOmniPlanOptions` (extending `WorldPlanOptions` with `objectives`,
@@ -456,16 +475,17 @@ Options (`FoloOmniLoadOptions`, all optional; unknown fields are ignored):
 - `hasWebGpu()`: whether `navigator.gpu` exists. A `true` does not guarantee a usable device; `auto` checks that.
 - `version()`: the crate version.
 
-`folo_wasm.d.ts` types all of the above (`FoloBackend`, `FoloLoadOptions`, `FoloDetectOptions`, `FoloTileDetectOptions`,
-`FoloTtaDetectOptions`, `FoloTileMergeMetric`, `FoloBoxFusion`, `FoloDetectResult`, `FoloBox`,
+`folo_wasm.d.ts` types all of the above (`FoloBackend`, `FoloFrameFitMode`, `FoloLoadOptions`, `FoloDetectOptions`,
+`FoloTileDetectOptions`, `FoloTtaDetectOptions`, `FoloTileMergeMetric`, `FoloBoxFusion`, `FoloDetectResult`, `FoloBox`,
 `FoloDetectorInfo`, `FoloImage`, `FoloTracker`, `FoloTrackOptions`, `FoloTrackConfig`, `FoloTrackInputBox`,
 `FoloTrackState`, `FoloTrackedBox`, `FoloTrackerInfo`, `FoloWorld`, `WorldOdeSolver`, `WorldPrecisionChoice`,
 `WorldPrecision`, `WorldActionSpace`, `WorldLoadOptions`, `WorldStepOptions`, `WorldInfo`, `WorldStepJsResult`,
 `WorldPlanStrategy`, `WorldNoiseMode`, `WorldActionValue`, `WorldPlanOptions`, `WorldPlanResult`,
 `WorldPlanAndStepJsResult`, `FoloOmni`, `FoloOmniLoadOptions`, `FoloOmniInfo`, `FoloOmniDetectResult`,
 `FoloOmniResetResult`, `FoloOmniStepOptions`, `FoloOmniStepResult`, `FoloOmniTemporalOptions`,
-`FoloOmniTemporalResult`, `FoloOmniPlanObjective`, `FoloOmniPlanOptions`, `FoloOmniPlanAndStepResult`,
-`FoloOmniRlFeatureMode`, `FoloOmniPolicyInfo`).
+`FoloOmniTemporalResult`, `FoloOmniAnticipateOptions`, `FoloOmniAnticipatedStep`, `FoloOmniAnticipateResult`,
+`FoloOmniPlanObjective`, `FoloOmniPlanOptions`, `FoloOmniPlanAndStepResult`, `FoloOmniRlFeatureMode`,
+`FoloOmniPolicyInfo`).
 wasm-bindgen's class declaration uses `Symbol.dispose`, so a strict type check of
 it needs the `esnext.disposable` lib (or `skipLibCheck`, as Studio has). `crates/folo-wasm/demo/api-check.ts`
 exercises the documented calls; CI runs `tsc -p crates/folo-wasm/demo/tsconfig.json` on it.

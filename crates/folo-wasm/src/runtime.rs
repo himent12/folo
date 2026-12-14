@@ -7,18 +7,20 @@ use std::collections::VecDeque;
 use std::future::Future;
 use std::sync::Arc;
 
+use folo_api::ScoredBox;
 use folo_core::{DType, Device, Tensor, no_grad};
-use folo_data::Image;
 use folo_data::world::{Action, ActionSpace, EnvConfig, Environment, ResizeMode, create_env, resize_frame};
+use folo_data::{Image, Letterbox, LetterboxOptions, letterbox};
 use folo_gpu::GpuContext;
 use folo_nn::Module;
 use folo_omni::{FoloOmniModel, OmniModel};
+use folo_vision::boxes::Xyxy;
 use folo_world::{
     OdeSolver, SampleConfig, SpatialCodec, VelocityOutput, WorldActionConfig, WorldModel, WorldModelConfig,
     symexp_f32,
 };
 
-use crate::detector::{BackendChoice, err};
+use crate::detector::{BackendChoice, FrameFitMode, err};
 use crate::world::{WorldPrecision, WorldPrecisionChoice, rgb_image_to_rgba};
 
 /// Dispatch identical method calls across a two-variant `Pixel` / `Latent` enum.
@@ -228,6 +230,79 @@ pub(crate) fn fit_frame(img: Image, target_size: [u32; 2]) -> Image {
     }
 }
 
+/// Geometry of how an input RGBA frame was fitted into a model's `[width, height]`, enabling exact
+/// box coordinate unmapping back to the caller's original `(width, height)`.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum FrameFit {
+    Stretch { from: [u32; 2], to: [u32; 2] },
+    Letterbox(Letterbox),
+}
+
+impl FrameFit {
+    /// Unmap model-space boxes back to caller image coordinates, clamping to `[0..width, 0..height]`
+    /// and dropping any box with non-finite coordinates or score.
+    pub(crate) fn unmap_boxes(&self, boxes: &mut Vec<ScoredBox>) {
+        boxes.retain(is_finite_scored_box);
+        match *self {
+            Self::Stretch { from, to } => {
+                if from == to || from[0] == 0 || from[1] == 0 {
+                    return;
+                }
+                let (sx, sy) = (to[0] as f32 / from[0] as f32, to[1] as f32 / from[1] as f32);
+                let (max_x, max_y) = (to[0] as f32, to[1] as f32);
+                for b in boxes.iter_mut() {
+                    let c = Xyxy::new(
+                        (b.x1 * sx).clamp(0.0, max_x),
+                        (b.y1 * sy).clamp(0.0, max_y),
+                        (b.x2 * sx).clamp(0.0, max_x),
+                        (b.y2 * sy).clamp(0.0, max_y),
+                    );
+                    (b.x1, b.y1, b.x2, b.y2) = (c.x1, c.y1, c.x2, c.y2);
+                }
+            }
+            Self::Letterbox(lb) => {
+                for b in boxes.iter_mut() {
+                    let [x1, y1, x2, y2] = lb.unmap_xyxy([b.x1, b.y1, b.x2, b.y2]);
+                    let c = Xyxy::new(x1, y1, x2, y2);
+                    (b.x1, b.y1, b.x2, b.y2) = (c.x1, c.y1, c.x2, c.y2);
+                }
+            }
+        }
+        boxes.retain(is_finite_scored_box);
+    }
+}
+
+/// Fit an RGB [`Image`] into `target_size` using [`FrameFitMode::Stretch`] or aspect-preserving
+/// [`FrameFitMode::Letterbox`], returning the fitted image and the inverse [`FrameFit`] mapping.
+pub(crate) fn fit_frame_with_mode(
+    img: Image,
+    target_size: [u32; 2],
+    mode: FrameFitMode,
+) -> (Image, FrameFit) {
+    let orig = [img.width, img.height];
+    match mode {
+        FrameFitMode::Stretch => {
+            let fitted = fit_frame(img, target_size);
+            (fitted, FrameFit::Stretch { from: target_size, to: orig })
+        }
+        FrameFitMode::Letterbox => {
+            if orig == target_size {
+                (img, FrameFit::Letterbox(Letterbox::identity(orig[0], orig[1])))
+            } else {
+                let (fitted, lb) =
+                    letterbox(&img, target_size[0], target_size[1], &LetterboxOptions::default());
+                (fitted, FrameFit::Letterbox(lb))
+            }
+        }
+    }
+}
+
+/// Returns `true` iff every floating-point field of `b` is finite (`!NaN` and `!Infinity`).
+#[inline]
+pub(crate) fn is_finite_scored_box(b: &ScoredBox) -> bool {
+    b.score.is_finite() && b.x1.is_finite() && b.y1.is_finite() && b.x2.is_finite() && b.y2.is_finite()
+}
+
 pub(crate) fn resolve_action_space(
     explicit: Option<&ActionSpace>,
     model_act: &WorldActionConfig,
@@ -408,6 +483,38 @@ pub(crate) fn decode_reward_host(t: Option<&Tensor>) -> Result<Option<f32>, Stri
     Ok(Some(symexp_f32(v.first().copied().unwrap_or(0.0))))
 }
 
+/// Strict Omni reward decoder inverting symlog and rejecting non-finite raw or inverted values.
+pub(crate) fn decode_omni_reward_host(t: Option<&Tensor>) -> Result<Option<f32>, String> {
+    let Some(t) = t else { return Ok(None) };
+    let v = t.to_vec::<f32>().map_err(err)?;
+    let raw = v.first().copied().unwrap_or(0.0);
+    if !raw.is_finite() {
+        return Err(format!("reward contains non-finite symlog value ({raw})"));
+    }
+    let reward = symexp_f32(raw);
+    validate_finite_opt_f32(Some(reward), "reward")
+}
+
+/// Validate an optional scalar float emitted by Omni is finite (`!NaN` and `!Infinity`).
+pub(crate) fn validate_finite_opt_f32(v: Option<f32>, field: &str) -> Result<Option<f32>, String> {
+    if let Some(x) = v
+        && !x.is_finite()
+    {
+        return Err(format!("{field} contains non-finite value ({x})"));
+    }
+    Ok(v)
+}
+
+/// Validate an optional probability scalar emitted by Omni is finite and in `[0.0, 1.0]`.
+pub(crate) fn validate_finite_opt_prob(v: Option<f32>, field: &str) -> Result<Option<f32>, String> {
+    if let Some(x) = v
+        && (!x.is_finite() || !(0.0..=1.0).contains(&x))
+    {
+        return Err(format!("{field} must be finite and in [0, 1], got {x}"));
+    }
+    Ok(v)
+}
+
 fn decode_done_logits_host(t: Option<&Tensor>) -> Result<Option<(f32, f32)>, String> {
     let Some(t) = t else { return Ok(None) };
     let v = t.to_vec::<f32>().map_err(err)?;
@@ -429,6 +536,7 @@ pub(crate) fn decode_done_host(t: Option<&Tensor>) -> Result<(Option<f32>, Optio
         return Err(format!("done_logits contains non-finite values ({running}, {done_logit})"));
     }
     let prob = folo_omni::OmniRolloutStep::done_prob_from_logits(running, done_logit).map_err(err)?;
+    validate_finite_opt_prob(Some(prob), "done_prob")?;
     Ok((Some(prob), Some(done_logit > running)))
 }
 
@@ -455,5 +563,46 @@ mod tests {
         let t = Tensor::from_slice(&[0.0f32, f32::INFINITY], [1, 2]).unwrap();
         assert_eq!(decode_done_flag_host(Some(&t)).unwrap(), Some(true));
         assert!(decode_done_host(Some(&t)).is_err());
+    }
+
+    #[test]
+    fn strict_omni_reward_and_box_guards_reject_or_drop_non_finite() {
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 100.0] {
+            let t = Tensor::from_slice(&[bad], [1, 1]).unwrap();
+            assert!(decode_omni_reward_host(Some(&t)).is_err(), "expected err for {bad}");
+        }
+        let ok_t = Tensor::from_slice(&[0.5f32], [1, 1]).unwrap();
+        assert!(decode_omni_reward_host(Some(&ok_t)).unwrap().unwrap().is_finite());
+        assert!(validate_finite_opt_f32(Some(f32::NAN), "reward").is_err());
+        assert!(validate_finite_opt_prob(Some(f32::INFINITY), "done_prob").is_err());
+        assert!(validate_finite_opt_prob(Some(1.5), "done_prob").is_err());
+        assert_eq!(validate_finite_opt_prob(Some(0.25), "done_prob").unwrap(), Some(0.25));
+
+        let lb = Letterbox::compute(64, 32, 32, 32, &LetterboxOptions::default());
+        let fit = FrameFit::Letterbox(lb);
+        let mut boxes = vec![
+            ScoredBox { class: 0, name: "a".into(), score: 0.9, x1: 8.0, y1: 12.0, x2: 16.0, y2: 20.0 },
+            ScoredBox {
+                class: 0,
+                name: "nan".into(),
+                score: f32::NAN,
+                x1: 8.0,
+                y1: 12.0,
+                x2: 16.0,
+                y2: 20.0,
+            },
+            ScoredBox {
+                class: 0,
+                name: "inf".into(),
+                score: 0.8,
+                x1: f32::INFINITY,
+                y1: 12.0,
+                x2: 16.0,
+                y2: 20.0,
+            },
+        ];
+        fit.unmap_boxes(&mut boxes);
+        assert_eq!(boxes.len(), 1);
+        assert_eq!((boxes[0].x1, boxes[0].y1, boxes[0].x2, boxes[0].y2), (16.0, 8.0, 32.0, 24.0));
     }
 }
