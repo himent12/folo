@@ -139,8 +139,18 @@ pub(crate) fn sample_episode_rand(
     }
 
     if cfg.entity_scale_jitter > 0.0 {
+        let base_pr = base.player.radius;
+        let base_px = base.player.start_pos[0].clamp(base_pr, 1.0 - base_pr);
+        let base_py = base.player.start_pos[1].clamp(base_pr, 1.0 - base_pr);
         let p_scale = 1.0 + rng.uniform(-cfg.entity_scale_jitter, cfg.entity_scale_jitter);
-        spec.player.radius = (spec.player.radius * p_scale).clamp(0.02, 0.20);
+        let cand_pr = (base_pr * p_scale).clamp(0.02, 0.20);
+        let cand_px = spec.player.start_pos[0].clamp(cand_pr, 1.0 - cand_pr);
+        let cand_py = spec.player.start_pos[1].clamp(cand_pr, 1.0 - cand_pr);
+        let base_clear = !base.walls.iter().any(|w| circle_hits_wall(base_px, base_py, base_pr, w));
+        let cand_hits_base_wall = base.walls.iter().any(|w| circle_hits_wall(cand_px, cand_py, cand_pr, w));
+        if !base_clear || !cand_hits_base_wall {
+            spec.player.radius = cand_pr;
+        }
         for ent in &mut spec.entities {
             let s = 1.0 + rng.uniform(-cfg.entity_scale_jitter, cfg.entity_scale_jitter);
             ent.radius = (ent.radius * s).clamp(0.015, 0.20);
@@ -156,14 +166,13 @@ pub(crate) fn sample_episode_rand(
             let max_x = (1.0 - w.w).max(0.0);
             let max_y = (1.0 - w.h).max(0.0);
             let orig = w.clone();
-            let orig_blocked = circle_hits_wall(px, py, safe_r, &orig);
             for _ in 0..16 {
                 let dx = rng.uniform(-cfg.wall_pos_jitter, cfg.wall_pos_jitter);
                 let dy = rng.uniform(-cfg.wall_pos_jitter, cfg.wall_pos_jitter);
                 let mut cand = orig.clone();
                 cand.x = (orig.x + dx).clamp(0.0, max_x);
                 cand.y = (orig.y + dy).clamp(0.0, max_y);
-                if orig_blocked || !circle_hits_wall(px, py, safe_r, &cand) {
+                if !circle_hits_wall(px, py, safe_r, &cand) {
                     *w = cand;
                     break;
                 }

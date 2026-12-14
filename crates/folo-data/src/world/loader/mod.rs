@@ -236,7 +236,12 @@ impl SequenceLoader {
             };
         let num_box_classes = box_classes.as_deref().map_or(0, <[String]>::len);
         let idx = build_window_index(ds.as_ref(), &cfg, layout, episode_boxes.as_deref(), num_box_classes)?;
+        let needs_source_res_cache =
+            cfg.augment.as_ref().is_some_and(|a| a.crop_scale[0] < 1.0 || a.crop_scale[1] < 1.0);
         let ram = match cfg.cache {
+            CacheMode::Ram if needs_source_res_cache => {
+                Some(WorldRamCache::new_source_res(ds.clone(), cfg.size, cfg.resize_mode)?)
+            }
             CacheMode::Ram => Some(WorldRamCache::new(ds.clone(), cfg.size, cfg.resize_mode)?),
             CacheMode::None => None,
         };

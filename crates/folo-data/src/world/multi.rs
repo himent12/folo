@@ -72,8 +72,8 @@ pub struct MultiWorldDataset {
 impl MultiWorldDataset {
     /// Combines `sources` into a single [`MultiWorldDataset`] under `mode`.
     ///
-    /// Validates that `sources` is non-empty, every source has at least one episode, all sources share an
-    /// identical [`ActionSpace`], and all sources agree on `has_rewards` and `has_dones`.
+    /// Validates that `sources` is non-empty, every source has at least one episode, all sources share the same
+    /// [`Split`] and identical [`ActionSpace`], and all sources agree on `has_rewards` and `has_dones`.
     pub fn new(sources: Vec<Arc<dyn WorldDataset>>, mode: DomainBalanceMode) -> Result<Self> {
         if sources.is_empty() {
             return Err(DataError::Config("MultiWorldDataset requires at least one source dataset".into()));
@@ -85,6 +85,13 @@ impl MultiWorldDataset {
                 return Err(DataError::Config(format!("MultiWorldDataset source {i} has 0 episodes")));
             }
             if i > 0 {
+                if src.split() != first.split() {
+                    return Err(DataError::Config(format!(
+                        "MultiWorldDataset source {i} split {:?} != source 0 split {:?}",
+                        src.split(),
+                        first.split()
+                    )));
+                }
                 if src.action_space() != first.action_space() {
                     return Err(DataError::Config(format!(
                         "MultiWorldDataset source {i} action_space {:?} != source 0 {:?}",
@@ -140,7 +147,7 @@ impl MultiWorldDataset {
                 let id = if rep == 0 {
                     format!("{domain_idx}:{base_id}")
                 } else {
-                    format!("{domain_idx}:{base_id}#r{rep}")
+                    format!("{domain_idx}#{rep}:{base_id}")
                 };
                 if !seen_ids.insert(id.clone()) {
                     return Err(DataError::Format(format!(

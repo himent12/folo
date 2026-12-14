@@ -99,7 +99,8 @@ impl Shared {
 
         let mut repeat_u8: Option<(Vec<u8>, [u32; 2])> = None;
         let mut repeat_f32: Option<(Vec<f32>, [u32; 2])> = None;
-        let mut rgb_scratch = if plan.needs_rgb_buffer() { vec![0u8; frame_elems] } else { Vec::new() };
+        let mut rgb_scratch =
+            if plan.needs_rgb_buffer() && plan.crop.is_none() { vec![0u8; frame_elems] } else { Vec::new() };
         let mut slot_src_sizes = vec![orig_size; t_len];
         for (k, &maybe_idx) in slot_indices.iter().enumerate() {
             let dst_rng = k * frame_elems..(k + 1) * frame_elems;
@@ -260,6 +261,17 @@ impl Shared {
         let [w, h] = self.cfg.size;
         let plane = w as usize * h as usize;
         if let Some(c) = cached {
+            if let Some((src_rgb, src_dims)) = c.source_frame(frame_idx) {
+                if src_dims == self.cfg.size {
+                    f(src_rgb);
+                } else {
+                    let src_img =
+                        crate::Image { width: src_dims[0], height: src_dims[1], data: src_rgb.to_vec() };
+                    let resized = resize_frame(&src_img, self.cfg.size, self.cfg.resize_mode);
+                    f(&resized.data);
+                }
+                return Ok(src_dims);
+            }
             f(c.frame_slice(frame_idx));
             return Ok(c.frame_orig_sizes[frame_idx]);
         }
@@ -290,12 +302,20 @@ impl Shared {
         let plane = wu * hu;
         let dims = if let Some(crop) = plan.crop {
             if let Some(c) = cached
+                && let Some((src_rgb, src_dims)) = c.source_frame(frame_idx)
+            {
+                let (rect, _) = resolve_crop(crop, src_dims);
+                let cropped = crop_rgb_slice(src_rgb, src_dims, rect);
+                let resized = resize_frame(&cropped, self.cfg.size, self.cfg.resize_mode);
+                *rgb_scratch = resized.data;
+                src_dims
+            } else if let Some(c) = cached
                 && c.frame_orig_sizes[frame_idx] == self.cfg.size
             {
                 let (rect, _) = resolve_crop(crop, self.cfg.size);
                 let cropped = crop_rgb_slice(c.frame_slice(frame_idx), self.cfg.size, rect);
                 let resized = resize_frame(&cropped, self.cfg.size, self.cfg.resize_mode);
-                rgb_scratch.copy_from_slice(&resized.data);
+                *rgb_scratch = resized.data;
                 self.cfg.size
             } else if self.ds.episode_resolution(ep) == self.cfg.size
                 && let Some(raw) = self.ds.get_raw_rgb24(ep, frame_idx)
@@ -304,7 +324,7 @@ impl Shared {
                 let (rect, _) = resolve_crop(crop, self.cfg.size);
                 let cropped = crop_rgb_slice(raw, self.cfg.size, rect);
                 let resized = resize_frame(&cropped, self.cfg.size, self.cfg.resize_mode);
-                rgb_scratch.copy_from_slice(&resized.data);
+                *rgb_scratch = resized.data;
                 self.cfg.size
             } else {
                 let img = self.ds.get_frame(ep, frame_idx)?;
@@ -312,7 +332,7 @@ impl Shared {
                 let (rect, _) = resolve_crop(crop, src_dims);
                 let cropped = crop_rgb_slice(&img.data, src_dims, rect);
                 let resized = resize_frame(&cropped, self.cfg.size, self.cfg.resize_mode);
-                rgb_scratch.copy_from_slice(&resized.data);
+                *rgb_scratch = resized.data;
                 src_dims
             }
         } else {

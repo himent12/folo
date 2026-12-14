@@ -9,12 +9,15 @@ use crate::world::dataset::{EpisodeTransitions, WorldDataset};
 use rayon::prelude::*;
 use std::sync::{Arc, Mutex};
 
-/// One episode cached as a single contiguous resized RGB24 buffer (`N * target_w * target_h * 3` bytes).
+/// One episode cached as a single contiguous RGB24 buffer (either resized to `target_w * target_h`, or at each
+/// frame's native source resolution when crop-before-resize caching is enabled).
 pub(crate) struct CachedEpisode {
-    /// Contiguous `[N, target_h, target_w, 3]` RGB24 pixels.
+    /// Contiguous RGB24 pixels across all `N` frames.
     pub(crate) rgb24: Vec<u8>,
-    /// Bytes per frame (`target_w * target_h * 3`).
+    /// Bytes per frame when uniform resized (`target_w * target_h * 3`), or `0` when variable source-res (`source_frames.is_some()`).
     pub(crate) frame_bytes: usize,
+    /// Per-frame `(byte_offset, byte_len)` when cached at native source resolution for pre-resize cropping.
+    pub(crate) source_frames: Option<Vec<(usize, usize)>>,
     /// Original episode `[width, height]` before resizing.
     pub(crate) orig_size: [u32; 2],
     /// Exact original `[width, height]` of each frame before resizing (for loose episodes with varying sizes).
@@ -24,11 +27,22 @@ pub(crate) struct CachedEpisode {
 }
 
 impl CachedEpisode {
-    /// Contiguous RGB24 slice for frame `frame_idx`.
+    /// Contiguous RGB24 slice for frame `frame_idx` when cached at uniform target resolution.
     #[inline]
     pub(crate) fn frame_slice(&self, frame_idx: usize) -> &[u8] {
         let off = frame_idx * self.frame_bytes;
         &self.rgb24[off..off + self.frame_bytes]
+    }
+
+    /// Native source-resolution RGB24 slice and `[width, height]` when cached for pre-resize cropping.
+    #[inline]
+    pub(crate) fn source_frame(&self, frame_idx: usize) -> Option<(&[u8], [u32; 2])> {
+        if let Some(ref spans) = self.source_frames {
+            let (off, len) = spans[frame_idx];
+            Some((&self.rgb24[off..off + len], self.frame_orig_sizes[frame_idx]))
+        } else {
+            None
+        }
     }
 }
 
@@ -37,8 +51,13 @@ const EPISODE_OVERHEAD: u64 = (size_of::<Mutex<Option<Arc<CachedEpisode>>>>()
     + size_of::<CachedEpisode>()
     + 2 * size_of::<std::sync::atomic::AtomicUsize>()) as u64;
 
-fn cache_bytes(ds: &dyn WorldDataset, size: [u32; 2], include_transitions: bool) -> u64 {
-    let per_frame = (size[0] as u64)
+fn cache_bytes_with_mode(
+    ds: &dyn WorldDataset,
+    size: [u32; 2],
+    include_transitions: bool,
+    preserve_source_res: bool,
+) -> u64 {
+    let uniform_per_frame = (size[0] as u64)
         .saturating_mul(size[1] as u64)
         .saturating_mul(3)
         .saturating_add(size_of::<[u32; 2]>() as u64);
@@ -58,11 +77,25 @@ fn cache_bytes(ds: &dyn WorldDataset, size: [u32; 2], include_transitions: bool)
     (0..ds.len())
         .map(|ep| {
             let n = ds.episode_len(ep) as u64;
+            let per_frame = if preserve_source_res {
+                let res = ds.episode_resolution(ep);
+                let sz = if res[0] > 0 && res[1] > 0 { res } else { size };
+                (sz[0] as u64)
+                    .saturating_mul(sz[1] as u64)
+                    .saturating_mul(3)
+                    .saturating_add((size_of::<[u32; 2]>() + size_of::<(usize, usize)>()) as u64)
+            } else {
+                uniform_per_frame
+            };
             n.saturating_mul(per_frame)
                 .saturating_add(n.saturating_sub(1).saturating_mul(step_bytes))
                 .saturating_add(EPISODE_OVERHEAD)
         })
         .fold(0u64, u64::saturating_add)
+}
+
+fn cache_bytes(ds: &dyn WorldDataset, size: [u32; 2], include_transitions: bool) -> u64 {
+    cache_bytes_with_mode(ds, size, include_transitions, false)
 }
 
 /// Computes the exact RAM reservation needed to cache every episode (frames + transitions) at `size`.
@@ -82,6 +115,7 @@ pub struct WorldRamCache {
     size: [u32; 2],
     resize_mode: ResizeMode,
     cache_transitions: bool,
+    preserve_source_res: bool,
     slots: Vec<Mutex<Option<Arc<CachedEpisode>>>>,
     _reserved: Reservation,
 }
@@ -90,13 +124,23 @@ impl WorldRamCache {
     /// Creates a cache for `ds` at `size` (frames + transitions), reserving its bytes against the
     /// shared process-wide RAM budget.
     pub fn new(ds: Arc<dyn WorldDataset>, size: [u32; 2], resize_mode: ResizeMode) -> Result<Self> {
-        Self::build(ds, size, resize_mode, true)
+        Self::build(ds, size, resize_mode, true, false)
+    }
+
+    /// Creates a cache for `ds` preserving native source-resolution RGB24 frames (for pre-resize crop
+    /// augmentation), charged against the shared process-wide RAM budget.
+    pub(crate) fn new_source_res(
+        ds: Arc<dyn WorldDataset>,
+        size: [u32; 2],
+        resize_mode: ResizeMode,
+    ) -> Result<Self> {
+        Self::build(ds, size, resize_mode, true, true)
     }
 
     /// Creates a frame-only cache for `ds` at `size` that never reads episode transitions, reserving
     /// its bytes against the shared process-wide RAM budget.
     pub fn new_frames(ds: Arc<dyn WorldDataset>, size: [u32; 2], resize_mode: ResizeMode) -> Result<Self> {
-        Self::build(ds, size, resize_mode, false)
+        Self::build(ds, size, resize_mode, false, false)
     }
 
     fn build(
@@ -104,6 +148,7 @@ impl WorldRamCache {
         size: [u32; 2],
         resize_mode: ResizeMode,
         cache_transitions: bool,
+        preserve_source_res: bool,
     ) -> Result<Self> {
         if size[0] == 0 || size[1] == 0 {
             return Err(DataError::Config(format!(
@@ -111,11 +156,7 @@ impl WorldRamCache {
                 size[0], size[1]
             )));
         }
-        let need = if cache_transitions {
-            world_ram_cache_bytes(ds.as_ref(), size)
-        } else {
-            world_ram_cache_frame_bytes(ds.as_ref(), size)
-        };
+        let need = cache_bytes_with_mode(ds.as_ref(), size, cache_transitions, preserve_source_res);
         let free = available_memory();
         let reserved = Reservation::take(&RESERVED, need, free).map_err(|others| {
             let held = if others > 0 {
@@ -145,6 +186,7 @@ impl WorldRamCache {
             size,
             resize_mode,
             cache_transitions,
+            preserve_source_res,
             slots: (0..n_eps).map(|_| Mutex::new(None)).collect(),
             _reserved: reserved,
         })
@@ -230,6 +272,7 @@ impl WorldRamCache {
             self.size,
             self.resize_mode,
             self.cache_transitions,
+            self.preserve_source_res,
         )?);
         *guard = Some(built.clone());
         Ok(built)
@@ -242,9 +285,57 @@ fn build_cached_episode(
     size: [u32; 2],
     mode: ResizeMode,
     cache_transitions: bool,
+    preserve_source_res: bool,
 ) -> Result<CachedEpisode> {
     let n = ds.episode_len(ep);
     let orig_size = ds.episode_resolution(ep);
+    if preserve_source_res {
+        let est_frame = (orig_size[0] as usize)
+            .checked_mul(orig_size[1] as usize)
+            .and_then(|p| p.checked_mul(3))
+            .unwrap_or(0);
+        let mut rgb24 = Vec::with_capacity(n.saturating_mul(est_frame));
+        let mut frame_orig_sizes = Vec::with_capacity(n);
+        let mut spans = Vec::with_capacity(n);
+        for f in 0..n {
+            let off = rgb24.len();
+            if orig_size[0] > 0
+                && orig_size[1] > 0
+                && let Some(raw) = ds.get_raw_rgb24(ep, f)
+                && raw.len() == est_frame
+            {
+                rgb24.extend_from_slice(raw);
+                frame_orig_sizes.push(orig_size);
+                spans.push((off, raw.len()));
+                continue;
+            }
+            let img = ds.get_frame(ep, f)?;
+            let dims = [img.width, img.height];
+            let expected = (img.width as usize)
+                .checked_mul(img.height as usize)
+                .and_then(|p| p.checked_mul(3))
+                .ok_or_else(|| DataError::Config("cached source frame size overflow".into()))?;
+            if img.data.len() != expected {
+                return Err(DataError::Format(format!(
+                    "world RAM cache source frame ({ep}, {f}) RGB buffer length {} != expected {expected}",
+                    img.data.len()
+                )));
+            }
+            rgb24.extend_from_slice(&img.data);
+            frame_orig_sizes.push(dims);
+            spans.push((off, expected));
+        }
+        rgb24.shrink_to_fit();
+        let transitions = if cache_transitions { Some(ds.get_transitions(ep)?) } else { None };
+        return Ok(CachedEpisode {
+            rgb24,
+            frame_bytes: 0,
+            source_frames: Some(spans),
+            orig_size,
+            frame_orig_sizes,
+            transitions,
+        });
+    }
     let frame_bytes = (size[0] as usize)
         .checked_mul(size[1] as usize)
         .and_then(|p| p.checked_mul(3))
@@ -276,7 +367,7 @@ fn build_cached_episode(
     }
     rgb24.shrink_to_fit();
     let transitions = if cache_transitions { Some(ds.get_transitions(ep)?) } else { None };
-    Ok(CachedEpisode { rgb24, frame_bytes, orig_size, frame_orig_sizes, transitions })
+    Ok(CachedEpisode { rgb24, frame_bytes, source_frames: None, orig_size, frame_orig_sizes, transitions })
 }
 
 #[cfg(test)]

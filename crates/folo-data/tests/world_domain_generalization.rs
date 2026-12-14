@@ -600,8 +600,8 @@ fn multi_world_dataset_merges_three_procedural_rooms_equal_per_domain_with_boxes
     }
     assert_eq!(per_domain, [3, 3, 3]);
     assert_eq!(balanced.episode_id(0), "0:ep-00");
-    assert_eq!(balanced.episode_id(1), "0:ep-00#r1");
-    assert_eq!(balanced.episode_id(2), "0:ep-00#r2");
+    assert_eq!(balanced.episode_id(1), "0#1:ep-00");
+    assert_eq!(balanced.episode_id(2), "0#2:ep-00");
     assert_eq!(balanced.get_frame(0, 0).unwrap().data, balanced.get_frame(1, 0).unwrap().data);
 
     // SequenceLoader with load_boxes + domain_generalization augmentation iterates cleanly across all 3 rooms.
@@ -628,7 +628,7 @@ fn multi_world_dataset_merges_three_procedural_rooms_equal_per_domain_with_boxes
         let fb = b.frame_boxes.as_ref().unwrap();
         assert_eq!(fb.len(), b.len());
         for m in &b.meta {
-            let prefix = m.episode_id.split(':').next().unwrap().to_string();
+            let prefix = m.episode_id.split([':', '#']).next().unwrap().to_string();
             domains_seen.insert(prefix);
         }
     }
@@ -653,10 +653,237 @@ fn multi_world_dataset_merges_three_procedural_rooms_equal_per_domain_with_boxes
         MultiWorldDataset::new(vec![r0.clone(), Arc::new(diff_done)], DomainBalanceMode::Concat).is_err()
     );
 
+    // Mixed splits (Train + Val) must be rejected so held-out episodes cannot leak into training.
+    let mut diff_split = (*r0).clone();
+    diff_split.split = Split::Val;
+    assert!(
+        MultiWorldDataset::new(vec![r0.clone(), Arc::new(diff_split)], DomainBalanceMode::Concat).is_err()
+    );
+
+    // Repeat IDs never collide even when a source literally contains both "ep" and "ep#r1".
+    let mut tricky_a = (*r0).clone();
+    tricky_a.episodes[0].id = "ep".into();
+    let mut dup_ep = tricky_a.episodes[0].clone();
+    dup_ep.id = "ep#r1".into();
+    tricky_a.episodes.push(dup_ep);
+    let balanced_tricky = MultiWorldDataset::new(
+        vec![Arc::new(tricky_a) as Arc<dyn WorldDataset>, r1.clone()],
+        DomainBalanceMode::EqualPerDomain,
+    )
+    .unwrap();
+    assert_eq!(balanced_tricky.len(), 6);
+    assert_eq!(balanced_tricky.episode_id(0), "0:ep");
+    assert_eq!(balanced_tricky.episode_id(1), "0:ep#r1");
+    assert_eq!(balanced_tricky.episode_id(2), "0#1:ep");
+
     let mut bad_classes = b1.clone();
     bad_classes.classes = vec!["other_player".into(), "target".into()];
     assert!(merge_box_sidecars(&[b0.clone(), bad_classes.clone()]).is_err());
     assert!(concat.merge_box_sidecars(&[b0, bad_classes, b2]).is_err());
+}
+
+#[test]
+fn review_regressions_spawn_clearance_edge_translate_zero_shift_lut_and_crop_ram_cache() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    // 1. Wall jitter must never move a nearby wall onto the player spawn circle (even when inside pr + 0.03).
+    let near_wall_spec = ProceduralEnvSpec {
+        player: folo_data::world::ProceduralPlayerSpec {
+            start_pos: [0.05, 0.5],
+            radius: 0.055,
+            ..Default::default()
+        },
+        walls: vec![ProceduralWall { x: 0.125, y: 0.0, w: 0.08, h: 1.0, solid: true, deadly: true }],
+        domain_rand: Some(ProceduralDomainRandConfig {
+            wall_pos_jitter: 0.1,
+            entity_scale_jitter: 0.35,
+            lighting_gain: [0.2, 0.2],
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let mut env = ProceduralEnv::new(near_wall_spec).unwrap();
+    for seed in 0..16u64 {
+        let out = env.reset(seed);
+        // Player must not spawn overlapping the deadly wall and must survive a noop step.
+        let step1 = env.step(&Action::Discrete(0));
+        assert_eq!(step1.done, DoneFlag::Running, "seed {seed} trapped/killed player at spawn");
+        // Lighting LUT (gain 0.2) must also apply to state_info() signature RGBs so color tracking matches pixels.
+        let player_sig = out.info.entities[0].color_rgb;
+        assert!(
+            player_sig.iter().all(|&c| c <= 55),
+            "expected LUT-darkened signature color <= 55, got {player_sig:?}"
+        );
+    }
+
+    // 2. Translating an object touching the left/top border uses constant gray padding (no smeared pixels outside box).
+    let (ds_edge, sidecar_edge) = make_static_box_dataset(64, 64, 1, 4);
+    let edge_wrapped = Arc::new(
+        MultiWorldDataset::new(vec![ds_edge], DomainBalanceMode::Concat)
+            .unwrap()
+            .with_box_sidecars(&[sidecar_edge])
+            .unwrap(),
+    );
+    let edge_loader = SequenceLoader::new(
+        edge_wrapped,
+        SequenceLoaderConfig {
+            batch_size: 4,
+            context_len: 1,
+            rollout_len: 2,
+            size: [64, 64],
+            augment: Some(SequenceAugmentConfig { translate_frac: 0.15, ..Default::default() }),
+            u8_frames: true,
+            load_boxes: true,
+            workers: 0,
+            shuffle: false,
+            seed: 99,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    for batch in collect_epoch(&edge_loader, 0) {
+        let [bs, t_len, _, h, w] = batch.shape;
+        let plane = w * h;
+        let fb = batch.frame_boxes.as_ref().unwrap();
+        for (bi, win_boxes) in fb.iter().enumerate().take(bs) {
+            if let Some(blue_box) = win_boxes[0].iter().find(|b| b.class_id == 1) {
+                let off = (bi * t_len) * 3 * plane;
+                let (r_ch, g_ch, b_ch) = (
+                    &batch.frames_u8[off..off + plane],
+                    &batch.frames_u8[off + plane..off + 2 * plane],
+                    &batch.frames_u8[off + 2 * plane..off + 3 * plane],
+                );
+                let (mut min_x, mut max_x) = (w, 0usize);
+                for y in 0..h {
+                    for x in 0..w {
+                        let i = y * w + x;
+                        if b_ch[i] > 180 && r_ch[i] < 80 && g_ch[i] < 80 {
+                            min_x = min_x.min(x);
+                            max_x = max_x.max(x + 1);
+                        }
+                    }
+                }
+                assert!(max_x > min_x);
+                let px_x0 = min_x as f32 / w as f32;
+                let px_x1 = max_x as f32 / w as f32;
+                let bx0 = blue_box.cx - blue_box.w * 0.5;
+                let bx1 = blue_box.cx + blue_box.w * 0.5;
+                assert!(
+                    (px_x0 - bx0).abs() < 0.03 && (px_x1 - bx1).abs() < 0.03,
+                    "border object smeared outside box: px=[{px_x0}, {px_x1}] vs box=[{bx0}, {bx1}]"
+                );
+            }
+        }
+    }
+
+    // 3. A tiny translate_frac that rounds to (0, 0) pixels must NOT drop valid 1-pixel boxes.
+    let (ds_tiny, mut sc_tiny) = make_static_box_dataset(64, 64, 1, 4);
+    for frames in sc_tiny.episodes.values_mut() {
+        for fboxes in frames {
+            fboxes.push(FrameBox { class_id: 1, cx: 0.25, cy: 0.25, w: 1.0 / 64.0, h: 1.0 / 64.0 });
+        }
+    }
+    let tiny_wrapped = Arc::new(
+        MultiWorldDataset::new(vec![ds_tiny], DomainBalanceMode::Concat)
+            .unwrap()
+            .with_box_sidecars(&[sc_tiny])
+            .unwrap(),
+    );
+    let tiny_loader = SequenceLoader::new(
+        tiny_wrapped,
+        SequenceLoaderConfig {
+            batch_size: 2,
+            context_len: 1,
+            rollout_len: 2,
+            size: [64, 64],
+            augment: Some(SequenceAugmentConfig { translate_frac: 0.001, ..Default::default() }),
+            u8_frames: true,
+            load_boxes: true,
+            workers: 0,
+            shuffle: false,
+            seed: 7,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let tiny_batches = collect_epoch(&tiny_loader, 0);
+    assert_eq!(tiny_batches[0].frame_boxes.as_ref().unwrap()[0][0].len(), 3, "zero-shift must keep 1px box");
+
+    // 4. Counting dataset verifies RAM cache caches source-resolution frames once even when crop_scale is active and orig != target.
+    struct CountingWorldDataset {
+        inner: Arc<InMemoryWorldDataset>,
+        get_frame_calls: AtomicUsize,
+    }
+    impl WorldDataset for CountingWorldDataset {
+        fn len(&self) -> usize {
+            self.inner.len()
+        }
+        fn split(&self) -> Split {
+            self.inner.split()
+        }
+        fn action_space(&self) -> &ActionSpace {
+            self.inner.action_space()
+        }
+        fn fps(&self) -> f32 {
+            self.inner.fps()
+        }
+        fn resolution(&self) -> [u32; 2] {
+            self.inner.resolution()
+        }
+        fn has_rewards(&self) -> bool {
+            self.inner.has_rewards()
+        }
+        fn has_dones(&self) -> bool {
+            self.inner.has_dones()
+        }
+        fn episode_id(&self, ep: usize) -> &str {
+            self.inner.episode_id(ep)
+        }
+        fn episode_len(&self, ep: usize) -> usize {
+            self.inner.episode_len(ep)
+        }
+        fn episode_resolution(&self, ep: usize) -> [u32; 2] {
+            self.inner.episode_resolution(ep)
+        }
+        fn get_frame(&self, ep: usize, frame_idx: usize) -> folo_data::Result<Image> {
+            self.get_frame_calls.fetch_add(1, Ordering::Relaxed);
+            self.inner.get_frame(ep, frame_idx)
+        }
+        fn get_transitions(&self, ep: usize) -> folo_data::Result<EpisodeTransitions> {
+            self.inner.get_transitions(ep)
+        }
+        fn load_boxes(&self) -> folo_data::Result<Option<WorldBoxSidecar>> {
+            self.inner.load_boxes()
+        }
+        fn get_meta_json(&self, ep: usize) -> folo_data::Result<Option<String>> {
+            self.inner.get_meta_json(ep)
+        }
+    }
+    let (raw_64, _) = make_static_box_dataset(64, 64, 1, 5);
+    let counting = Arc::new(CountingWorldDataset { inner: raw_64, get_frame_calls: AtomicUsize::new(0) });
+    let crop_ram_loader = SequenceLoader::new(
+        counting.clone(),
+        SequenceLoaderConfig {
+            batch_size: 2,
+            context_len: 2,
+            rollout_len: 2,
+            size: [32, 32],
+            cache: CacheMode::Ram,
+            augment: Some(SequenceAugmentConfig { crop_scale: [0.7, 0.9], ..Default::default() }),
+            u8_frames: true,
+            workers: 0,
+            seed: 123,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let _ = collect_epoch(&crop_ram_loader, 0);
+    let _ = collect_epoch(&crop_ram_loader, 1);
+    assert_eq!(
+        counting.get_frame_calls.load(Ordering::Relaxed),
+        5,
+        "source-res RAM cache must decode each of the 5 frames only once across multiple cropped epochs"
+    );
 }
 
 #[test]

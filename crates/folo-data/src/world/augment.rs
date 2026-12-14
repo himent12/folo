@@ -310,7 +310,12 @@ pub(crate) fn crop_rgb_slice(src: &[u8], src_size: [u32; 2], rect: [u32; 4]) -> 
     Image { width: cw, height: ch, data }
 }
 
-/// Shifts a tightly packed RGB24 image buffer `[w, h]` in place by `(dx_px, dy_px)` using replicate-edge padding.
+/// Neutral constant pad value (`114` gray, matching letterbox padding) used for exposed borders on translation
+/// so foreground pixels touching an image edge are never smeared outside their ground-truth bounding boxes.
+const TRANSLATE_PAD_RGB: u8 = 114;
+
+/// Shifts a tightly packed RGB24 image buffer `[w, h]` in place by `(dx_px, dy_px)` using constant neutral gray
+/// padding (`114`) on newly exposed borders so object edges are never smeared outside their labels.
 pub(crate) fn translate_rgb_inplace(buf: &mut [u8], w: usize, h: usize, dx_px: i32, dy_px: i32) {
     if w == 0 || h == 0 || (dx_px == 0 && dy_px == 0) {
         return;
@@ -320,65 +325,46 @@ pub(crate) fn translate_rgb_inplace(buf: &mut [u8], w: usize, h: usize, dx_px: i
     if dy_px > 0 {
         let dy = (dy_px as usize).min(h);
         if dy >= h {
-            let (first, rest) = buf.split_at_mut(stride);
-            for row in rest.chunks_exact_mut(stride) {
-                row.copy_from_slice(first);
-            }
-        } else {
-            for y in (dy..h).rev() {
-                let src = (y - dy) * stride;
-                let dst = y * stride;
-                buf.copy_within(src..src + stride, dst);
-            }
-            let (first, rest) = buf.split_at_mut(stride);
-            for y in 1..dy {
-                rest[(y - 1) * stride..y * stride].copy_from_slice(first);
-            }
+            buf.fill(TRANSLATE_PAD_RGB);
+            return;
         }
+        for y in (dy..h).rev() {
+            let src = (y - dy) * stride;
+            let dst = y * stride;
+            buf.copy_within(src..src + stride, dst);
+        }
+        buf[..dy * stride].fill(TRANSLATE_PAD_RGB);
     } else if dy_px < 0 {
         let dy = (dy_px.unsigned_abs() as usize).min(h);
         if dy >= h {
-            let (head, last) = buf.split_at_mut((h - 1) * stride);
-            for row in head.chunks_exact_mut(stride) {
-                row.copy_from_slice(last);
-            }
-        } else {
-            let keep = h - dy;
-            for y in 0..keep {
-                let src = (y + dy) * stride;
-                let dst = y * stride;
-                buf.copy_within(src..src + stride, dst);
-            }
-            let (head, tail) = buf.split_at_mut((h - 1) * stride);
-            for y in keep..h - 1 {
-                head[y * stride..(y + 1) * stride].copy_from_slice(tail);
-            }
+            buf.fill(TRANSLATE_PAD_RGB);
+            return;
         }
+        let keep = h - dy;
+        for y in 0..keep {
+            let src = (y + dy) * stride;
+            let dst = y * stride;
+            buf.copy_within(src..src + stride, dst);
+        }
+        buf[keep * stride..h * stride].fill(TRANSLATE_PAD_RGB);
     }
     // 2. Horizontal shift in place, row by row.
     if dx_px > 0 {
         let dx = (dx_px as usize).min(w);
         for row in buf.chunks_exact_mut(stride) {
-            let edge = [row[0], row[1], row[2]];
             if dx < w {
                 row.copy_within(0..(w - dx) * 3, dx * 3);
             }
-            for px in row[..dx * 3].as_chunks_mut::<3>().0 {
-                *px = edge;
-            }
+            row[..dx * 3].fill(TRANSLATE_PAD_RGB);
         }
     } else if dx_px < 0 {
         let dx = (dx_px.unsigned_abs() as usize).min(w);
         for row in buf.chunks_exact_mut(stride) {
-            let last_off = (w - 1) * 3;
-            let edge = [row[last_off], row[last_off + 1], row[last_off + 2]];
             let keep = w - dx;
             if keep > 0 {
                 row.copy_within(dx * 3..stride, 0);
             }
-            for px in row[keep * 3..].as_chunks_mut::<3>().0 {
-                *px = edge;
-            }
+            row[keep * 3..stride].fill(TRANSLATE_PAD_RGB);
         }
     }
 }
@@ -608,42 +594,44 @@ impl WindowAugmentPlan {
         }
 
         if let Some((tx, ty)) = self.translate {
-            geom_clipped = true;
             if target_size[0] == 0 || target_size[1] == 0 {
                 return None;
             }
             let (dx_px, dy_px) = resolve_translate(tx, ty, target_size);
-            let shift_x = dx_px as f32 / target_size[0] as f32;
-            let shift_y = dy_px as f32 / target_size[1] as f32;
-            let bx0 = cur.cx - cur.w * 0.5;
-            let bx1 = cur.cx + cur.w * 0.5;
-            let by0 = cur.cy - cur.h * 0.5;
-            let by1 = cur.cy + cur.h * 0.5;
-            let pre_area = (bx1 - bx0).max(0.0) * (by1 - by0).max(0.0);
-            if pre_area <= 0.0 {
-                return None;
+            if dx_px != 0 || dy_px != 0 {
+                geom_clipped = true;
+                let shift_x = dx_px as f32 / target_size[0] as f32;
+                let shift_y = dy_px as f32 / target_size[1] as f32;
+                let bx0 = cur.cx - cur.w * 0.5;
+                let bx1 = cur.cx + cur.w * 0.5;
+                let by0 = cur.cy - cur.h * 0.5;
+                let by1 = cur.cy + cur.h * 0.5;
+                let pre_area = (bx1 - bx0).max(0.0) * (by1 - by0).max(0.0);
+                if pre_area <= 0.0 {
+                    return None;
+                }
+                let nx0 = (bx0 + shift_x).clamp(0.0, 1.0);
+                let nx1 = (bx1 + shift_x).clamp(0.0, 1.0);
+                let ny0 = (by0 + shift_y).clamp(0.0, 1.0);
+                let ny1 = (by1 + shift_y).clamp(0.0, 1.0);
+                let post_area = (nx1 - nx0).max(0.0) * (ny1 - ny0).max(0.0);
+                surviving_area_ratio *= post_area / pre_area;
+                if surviving_area_ratio < MIN_CROP_AREA_RATIO - 1e-5 {
+                    return None;
+                }
+                let nw = nx1 - nx0;
+                let nh = ny1 - ny0;
+                if nw <= 0.0 || nh <= 0.0 {
+                    return None;
+                }
+                cur = FrameBox {
+                    class_id: cur.class_id,
+                    cx: (nx0 + nx1) * 0.5,
+                    cy: (ny0 + ny1) * 0.5,
+                    w: nw,
+                    h: nh,
+                };
             }
-            let nx0 = (bx0 + shift_x).clamp(0.0, 1.0);
-            let nx1 = (bx1 + shift_x).clamp(0.0, 1.0);
-            let ny0 = (by0 + shift_y).clamp(0.0, 1.0);
-            let ny1 = (by1 + shift_y).clamp(0.0, 1.0);
-            let post_area = (nx1 - nx0).max(0.0) * (ny1 - ny0).max(0.0);
-            surviving_area_ratio *= post_area / pre_area;
-            if surviving_area_ratio < MIN_CROP_AREA_RATIO - 1e-5 {
-                return None;
-            }
-            let nw = nx1 - nx0;
-            let nh = ny1 - ny0;
-            if nw <= 0.0 || nh <= 0.0 {
-                return None;
-            }
-            cur = FrameBox {
-                class_id: cur.class_id,
-                cx: (nx0 + nx1) * 0.5,
-                cy: (ny0 + ny1) * 0.5,
-                w: nw,
-                h: nh,
-            };
         }
 
         if geom_clipped

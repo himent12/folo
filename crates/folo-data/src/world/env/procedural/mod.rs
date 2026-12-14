@@ -214,6 +214,13 @@ impl Environment for ProceduralEnv {
 
     fn state_info(&self) -> StepInfo {
         let active = self.active_spec();
+        let lut = self.episode_rand.as_ref().and_then(|ep| ep.lighting_lut.as_ref());
+        let map_rgb = |c: [u8; 3]| -> [u8; 3] {
+            match lut {
+                Some(l) => [l[0][c[0] as usize], l[1][c[1] as usize], l[2][c[2] as usize]],
+                None => c,
+            }
+        };
         let (wf, hf) = (active.resolution[0] as f32, active.resolution[1] as f32);
         let scale = wf.min(hf);
         let mut entities = Vec::with_capacity(1 + self.state.entities.len() + self.state.projectiles.len());
@@ -224,7 +231,7 @@ impl Environment for ProceduralEnv {
             [self.state.player_x * wf, self.state.player_y * hf],
             [self.state.player_vx * wf, self.state.player_vy * hf],
             active.player.radius * scale,
-            active.player.color,
+            map_rgb(active.player.color),
             true,
         ));
 
@@ -236,7 +243,7 @@ impl Environment for ProceduralEnv {
                 [e.x * wf, e.y * hf],
                 [e.vx * wf, e.vy * hf],
                 ent_spec.radius * scale,
-                ent_spec.color,
+                map_rgb(ent_spec.color),
                 e.active,
             ));
         }
@@ -248,7 +255,7 @@ impl Environment for ProceduralEnv {
                 [p.x * wf, p.y * hf],
                 [p.vx * wf, p.vy * hf],
                 p.r * scale,
-                [245, 240, 95],
+                map_rgb([245, 240, 95]),
                 true,
             ));
         }
