@@ -457,12 +457,14 @@ impl OmniDynamicsCore {
                 let h_cand = cell.cand_conv.forward(&cand_in)?.tanh()?;
                 (z, h_cand)
             };
-            let z_c = match_dtype(&z, h_cand.dtype())?;
-            let h_in_c = match_dtype(&h_in, h_cand.dtype())?;
+            let carry_dt = if cell.max_horizon_steps() > 0 { DType::F32 } else { h_cand.dtype() };
+            let z_c = match_dtype(&z, carry_dt)?;
+            let h_in_c = match_dtype(&h_cur, carry_dt)?;
+            let h_cand_c = match_dtype(&h_cand, carry_dt)?;
             h_cur = if is_gpu {
-                h_in_c.add(&z_c.mul(&h_cand.sub(&h_in_c)?)?)?
+                h_in_c.add(&z_c.mul(&h_cand_c.sub(&h_in_c)?)?)?
             } else {
-                z_c.rsub_scalar(1.0)?.mul(&h_in_c)?.add(&z_c.mul(&h_cand)?)?
+                z_c.rsub_scalar(1.0)?.mul(&h_in_c)?.add(&z_c.mul(&h_cand_c)?)?
             };
         }
         Ok(h_cur)

@@ -578,9 +578,12 @@ impl OmniObjective {
         {
             let z0_zero = Tensor::zeros_with([b, c, h, w], DType::F32, device)?;
             let t_zero = Tensor::zeros_with([b], DType::F32, device)?;
-            let prior_cond = match (&model.object_prior, dyn_perception_ctx.as_ref()) {
-                (Some(inj), Some(pctx)) => Some(inj.forward(pctx)?.1),
-                _ => None,
+            let (prior_spatial, prior_cond) = match (&model.object_prior, dyn_perception_ctx.as_ref()) {
+                (Some(inj), Some(pctx)) => {
+                    let (ps, pc) = inj.forward(pctx)?;
+                    (Some(ps), Some(pc))
+                }
+                _ => (None, None),
             };
             model.dynamics.forward_memory_only(
                 &z0_zero,
@@ -589,6 +592,7 @@ impl OmniObjective {
                 &tau_dev,
                 &action_in,
                 memory,
+                prior_spatial.as_ref(),
                 prior_cond.as_ref(),
             )?
         } else {
