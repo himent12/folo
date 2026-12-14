@@ -270,8 +270,16 @@ fn straight_flow_t_hi_oracle_and_teacher_o2o_safety() {
         .unwrap();
     let (pc_o2o, pc_o2m) = {
         let _ng = no_grad();
-        let (p, h, _) =
-            extract_perception_and_optional_head(&o2o_m, &ctx_2, true, false, false, [32, 32], None).unwrap();
+        let (p, h, _) = extract_perception_and_optional_head(
+            &o2o_m,
+            &ctx_2,
+            true,
+            false,
+            o2o_m.config().object_prior,
+            [32, 32],
+            None,
+        )
+        .unwrap();
         assert_eq!(h.unwrap().mode, HeadMode::O2o);
         (p, o2o_m.extract_perception_context(&ctx_2).unwrap())
     };

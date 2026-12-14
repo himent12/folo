@@ -31,8 +31,8 @@ pub use config::{OmniModelConfig, OmniScale, OmniScaleSpec};
 pub use engine::{
     AnticipatedStep, AutonomousForecastMode, BatchedOmniRolloutEngine, BatchedOmniState, BatchedOmniStep,
     BatchedPriorMode, OmniModel, OmniReflexRunner, OmniResizePolicy, OmniRolloutEngine, OmniRolloutState,
-    OmniRolloutStep,
-    OmniSampleOutput, ReflexOutput, TemporalDetectEngine, TemporalDetectOutput, sample_next_frame_omni,
+    OmniRolloutStep, OmniSampleOutput, ReflexOutput, TemporalDetectEngine, TemporalDetectOutput,
+    sample_next_frame_omni,
 };
 pub use error::{OmniError, Result};
 pub use io::{
