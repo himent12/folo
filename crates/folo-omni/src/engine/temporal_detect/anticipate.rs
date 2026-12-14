@@ -7,6 +7,7 @@ use folo_data::world::Action;
 
 use crate::error::{Result, ensure_omni};
 use crate::model::{FuturePyramid, PreparedObjectPrior};
+use crate::uncertainty::calibration::calibrate_rollout_step;
 
 use super::super::helpers::{
     check_wasm_gpu_readback, ensure_tight_dense, extract_perception_context_for_model, frame_for_perception,
@@ -41,7 +42,42 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
                     step.anticipated_detections(self.rollout.omni_model(), &self.nms, self.iou_alpha)?;
                 unmap_detections(&mut detections, lb.as_ref());
                 let (reward, done_prob) = step.reward_and_done_prob()?;
-                Ok(AnticipatedStep { horizon: idx + 1, detections, reward, done_prob })
+                Ok(AnticipatedStep { horizon: idx + 1, detections, reward, done_prob, uncertainty: None })
+            })
+            .collect();
+        let _ = self.rollout.restore_state(&saved);
+        res
+    }
+
+    /// Like [`Self::anticipate`], applying [`Self::calibration`] temperature scaling (`cls_temperature`,
+    /// `done_temperature`) and exponential horizon reliability decay `exp(-lambda * (h - 1))` while
+    /// populating [`AnticipatedStep::uncertainty`].
+    pub fn anticipate_calibrated(&mut self, actions: &[Action]) -> Result<Vec<AnticipatedStep>> {
+        ensure_omni!(
+            self.initialized,
+            "TemporalDetectEngine::anticipate_calibrated: call reset(initial_frame, seed) first"
+        );
+        self.calibration.validate()?;
+        check_wasm_gpu_readback(self.rollout.device(), "TemporalDetectEngine::anticipate_calibrated")?;
+
+        let cal = self.calibration;
+        let saved = self.rollout.fork_state();
+        let lb = self.last_letterbox;
+        let res = actions
+            .iter()
+            .enumerate()
+            .map(|(idx, act)| {
+                let step = self.rollout.step(act)?;
+                let mut out = calibrate_rollout_step(
+                    &step,
+                    self.rollout.omni_model(),
+                    &self.nms,
+                    self.iou_alpha,
+                    &cal,
+                    idx + 1,
+                )?;
+                unmap_detections(&mut out.detections, lb.as_ref());
+                Ok(out)
             })
             .collect();
         let _ = self.rollout.restore_state(&saved);
@@ -80,7 +116,7 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
                 let detections =
                     step.anticipated_detections(self.rollout.omni_model(), &self.nms, self.iou_alpha)?;
                 let (reward, done_prob) = step.reward_and_done_prob()?;
-                Ok(AnticipatedStep { horizon: idx + 1, detections, reward, done_prob })
+                Ok(AnticipatedStep { horizon: idx + 1, detections, reward, done_prob, uncertainty: None })
             })
             .collect();
         let _ = self.rollout.restore_state(&saved);

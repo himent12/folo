@@ -26,6 +26,10 @@ use crate::error::{Result, builder_setters, check_prob_f32, ensure_omni};
 use crate::model::{
     FoloOmniModel, FuturePyramid, OmniNeckFeatures, OmniPerceptionContext, PreparedObjectPrior,
 };
+use crate::uncertainty::surprise::{
+    SurpriseTracker, fuse_neck_with_reliability_eager, image_frame_energy, seed_reset_uncertainty,
+};
+use crate::uncertainty::{FusionReliabilityPolicy, OmniCalibration, PredictiveUncertainty};
 
 use super::OmniModel;
 use super::helpers::{
@@ -162,6 +166,9 @@ pub struct TemporalDetectOutput {
     pub persistent_objects: Vec<PersistentObjectSlot>,
     /// Persistent world-prior-guided multi-object tracks (empty when tracking is disabled).
     pub tracks: Vec<TrackedDetection>,
+    /// Optional predictive uncertainty, surprise telemetry, and reliability-gating status
+    /// (`None` when [`FusionReliabilityPolicy::enabled`] is `false`).
+    pub uncertainty: Option<PredictiveUncertainty>,
 }
 
 /// One horizon step returned by [`TemporalDetectEngine::anticipate`].
@@ -175,6 +182,8 @@ pub struct AnticipatedStep {
     pub reward: Option<f32>,
     /// Predicted termination probability `P(terminated)` in `[0.0, 1.0]` at this horizon (if enabled).
     pub done_prob: Option<f32>,
+    /// Optional horizon reliability and uncertainty summary (populated by [`TemporalDetectEngine::anticipate_calibrated`]).
+    pub uncertainty: Option<PredictiveUncertainty>,
 }
 
 #[derive(Default)]
@@ -225,6 +234,9 @@ pub struct TemporalDetectEngine<M: OmniModel> {
     pub(super) prev_prepared_prior_tag: Option<PreparedPriorTag>,
     persistence: Option<persistence::PersistentSlotBank>,
     pub(super) tracker: Option<OmniTracker>,
+    pub(super) reliability_policy: FusionReliabilityPolicy,
+    pub(super) calibration: OmniCalibration,
+    pub(super) surprise_tracker: SurpriseTracker,
     pub(super) initialized: bool,
     pub(super) frame_index: u64,
 }
@@ -269,6 +281,9 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
             prev_prepared_prior_tag: None,
             persistence: None,
             tracker: None,
+            reliability_policy: FusionReliabilityPolicy::default(),
+            calibration: OmniCalibration::default(),
+            surprise_tracker: SurpriseTracker::new(),
             initialized: false,
             frame_index: 0,
         })
@@ -380,6 +395,39 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
         with_emit_reward_done(emit_reward_done: bool);
         /// Builder-style setter for `resize_policy`.
         with_resize_policy(resize_policy: OmniResizePolicy);
+        /// Builder-style setter for predictive fusion reliability gating policy.
+        with_reliability_policy(reliability_policy: FusionReliabilityPolicy);
+        /// Builder-style setter for post-hoc confidence and horizon calibration.
+        with_calibration(calibration: OmniCalibration);
+    }
+
+    /// Active predictive fusion reliability gating policy.
+    pub fn reliability_policy(&self) -> &FusionReliabilityPolicy {
+        &self.reliability_policy
+    }
+
+    /// Update and validate the active predictive fusion reliability gating policy.
+    pub fn set_reliability_policy(&mut self, policy: FusionReliabilityPolicy) -> Result<()> {
+        policy.validate()?;
+        self.reliability_policy = policy;
+        Ok(())
+    }
+
+    /// Active post-hoc confidence and horizon calibration parameters.
+    pub fn calibration(&self) -> &OmniCalibration {
+        &self.calibration
+    }
+
+    /// Update and validate the active post-hoc calibration parameters.
+    pub fn set_calibration(&mut self, calibration: OmniCalibration) -> Result<()> {
+        calibration.validate()?;
+        self.calibration = calibration;
+        Ok(())
+    }
+
+    /// Replace or clear the pending [`FuturePyramid`] waiting to fuse into the next observed frame.
+    pub fn set_pending_prior(&mut self, prior: Option<FuturePyramid>) {
+        self.pending_prior = prior;
     }
 
     /// Enable opt-in fused neck feedback and persistent object slot tracking across occlusions.
@@ -540,6 +588,7 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
         detections: Vec<Detection>,
         used_prior: bool,
         prev_action_supplied: bool,
+        uncertainty: Option<PredictiveUncertainty>,
         frame_index: u64,
     ) -> Result<TemporalDetectOutput> {
         let omni = self.rollout.omni_model();
@@ -598,6 +647,7 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
             used_prior,
             persistent_objects,
             tracks,
+            uncertainty,
         })
     }
 
@@ -666,6 +716,12 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
                 .transpose()?;
             let candidate_state =
                 self.rollout.build_reset_state_with_prev_n3(init_ctx, Some(seed), init_prev_n3)?;
+            let uncertainty = seed_reset_uncertainty(
+                &self.reliability_policy,
+                &mut self.surprise_tracker,
+                &neck_raw,
+                &prepared_frame,
+            )?;
             let mut out = self.finish_eager_step(
                 &neck_raw,
                 prepared_prior,
@@ -673,6 +729,7 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
                 detections,
                 false,
                 false,
+                uncertainty,
                 0,
             )?;
             self.last_letterbox = lb;
@@ -815,10 +872,16 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
             };
 
             let active_prior = action_prior.as_ref().or(self.pending_prior.as_ref());
-            let (neck_for_det, used_prior) = match (want_fusion, &omni.predictive_gate, active_prior) {
-                (true, Some(gate), Some(prior)) => (gate.forward(&neck_raw, prior)?, true),
-                _ => (neck_raw.clone(), false),
-            };
+            let fe = self.reliability_policy.enabled.then(|| image_frame_energy(frame));
+            let (neck_for_det, used_prior, uncertainty) = fuse_neck_with_reliability_eager(
+                want_fusion.then_some(omni.predictive_gate.as_ref()).flatten(),
+                &neck_raw,
+                active_prior,
+                &self.reliability_policy,
+                &mut self.surprise_tracker,
+                fe,
+                false,
+            )?;
             let (head, cls_maps_det) =
                 omni.detect_head.forward_with_cls_maps_mode(&neck_for_det, pixel_hw, true)?;
             let detections = head.detections(&self.nms, self.iou_alpha)?.pop().unwrap_or_default();
@@ -869,6 +932,7 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
                 detections,
                 used_prior,
                 prev_action_tensor.is_some(),
+                uncertainty,
                 next_frame_index,
             )
         })

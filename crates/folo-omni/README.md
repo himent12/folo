@@ -101,7 +101,21 @@ batched rollouts, and Object-Aware GPU MPC planning inside a single pure GroupNo
     save/load/inspect preserving live Actor, live `V`/`Q` Critics, slow-EMA target Critics, `ActionSpace`, and
     `ReturnNormalizer` state with full v1 backward compatibility.
 - **Unified `.folo` container (`folo.task = "omni"`)**: `wasm32`-clean byte serialization plus native atomic save,
-  load, inspect, F16 export, and full resumable checkpoints (`weights/last.folo`, `weights/best.folo`).
+  load, inspect, F16 export, optional post-hoc [`OmniCalibration`](src/uncertainty/mod.rs) metadata, and full resumable
+  checkpoints (`weights/last.folo`, `weights/best.folo`).
+- **Predictive uncertainty, surprise telemetry, flow dispersion & reliability gating (`uncertainty/`)**:
+  - **Blackout vs. prior-mismatch separation**: `PredictiveFusionGate::forward_with_telemetry` and `SurpriseTracker`
+    track per-level relative surprise (`|f_l - n_l| / (|n_l| + eps)`) and running observation energy ratio, keeping
+    predictive fusion open during camera blackouts/low-light while abstaining or soft-attenuating on clean scene cuts
+    and mismatched priors (packed into the existing single GPU `download_many` batch with zero extra syncs; automatic
+    stale-prior abstention in `OmniReflexRunner` after `max_prior_age` frames).
+  - **Batched flow ensemble dispersion**: `sample_next_frame_omni_ensemble` reuses `extract_perception_context` once
+    and evaluates `K` independent `z0 ~ N(0, I)` trajectories in one `[B * K, ...]` pass to report latent dispersion,
+    `FuturePyramid` feature dispersion, reward std, predictive terminal entropy, and BALD mutual information.
+  - **Post-hoc calibration & DFL box uncertainty**: `wasm32`-clean binary temperature scaling (`fit_temperature_binary`),
+    exponential horizon reliability decay (`fit_horizon_decay`, `TemporalDetectEngine::anticipate_calibrated`),
+    finite-sample split-conformal quantiles (`fit_conformal_threshold`), and 4-side DFL bin entropy & pixel std
+    (`dfl_box_uncertainty`).
 - **Multi-task joint objective & trainer (`objective/`, `train/`)**:
   - **Object- + Motion-Aware Rectified Flow** (`x1`-MSE + Charbonnier L1 + spatial-gradient edge MSE + 2-octave
     spectral Laplacian pyramid detail loss + two-point Straight-Flow trajectory rectification, weighted by feathered
@@ -143,7 +157,7 @@ batched rollouts, and Object-Aware GPU MPC planning inside a single pure GroupNo
 | [src/config.rs](src/config.rs) | `OmniScale` (`TinyTest`/`Nano`/`Small`/`Medium`), `OmniScaleSpec`, `OmniModelConfig`, `to_world_model_config`, `to_api_summary` |
 | [src/model/ops.rs](src/model/ops.rs) | Shared `ConvGnSilu`, `GnResBlock`, dtype alignment, AMP-safe spatial max, checkpoint helpers |
 | [src/model/encoder.rs](src/model/encoder.rs) | `OmniPerceptionEncoder`, `OmniSppf`, `PerceptionPyramid` |
-| [src/model/neck.rs](src/model/neck.rs) | `OmniNeck` (folded `SPD -> Conv2x2` `p2_proj` & `Conv1x1` up-split), `OmniNeckFeatures`, `PredictiveFusionGate` |
+| [src/model/neck.rs](src/model/neck.rs) | `OmniNeck` (folded `SPD -> Conv2x2` `p2_proj` & `Conv1x1` up-split), `OmniNeckFeatures`, `PredictiveFusionGate` (`forward_with_telemetry` & on-device reliability gating) |
 | [src/model/detect_head.rs](src/model/detect_head.rs) | `OmniDetectHead` (`HeadOutputV2`, `iou_head`, `PeakSuppress` O2O, zero-redundant `cls_maps`) |
 | [src/model/action_prior.rs](src/model/action_prior.rs) | Optional causal `ActionPriorHead` (`LayerNorm` + `SiLU`, past-only `0..L-1` action history), `ActionPriorOutput`, `ActionForecastSampling` |
 | [src/model/bridge.rs](src/model/bridge.rs) | `OmniPerceptionContext`, `ObjectPriorInjector` (with opt-in RMS `normalize_scene_prior`), `FuturePyramid`, `FuturePyramidAdapter` |
@@ -159,12 +173,13 @@ batched rollouts, and Object-Aware GPU MPC planning inside a single pure GroupNo
 | [src/engine/helpers.rs](src/engine/helpers.rs) | Shared tensor tiling, action-history, codec, `wasm32` guard, and state-validation helpers |
 | [src/engine/preprocess.rs](src/engine/preprocess.rs) | `OmniResizePolicy` (`Strict` / `Letterbox` / `Stretch`) arbitrary-resolution frame preprocessing and `Letterbox::unmap_xyxy` box unmapping |
 | [src/engine/sampler.rs](src/engine/sampler.rs) | `sample_next_frame_omni` (hoisted `PreparedObjectPrior` + last-step reward/done + Euler/Midpoint/Heun + CFG + rescale + calibrated `t <= 0.5` `FuturePyramid`) |
-| [src/engine/reflex.rs](src/engine/reflex.rs) | `OmniReflexRunner`, `ReflexOutput` (zero-dynamics single-plan 60+ Hz System-1 perception, optional `OmniTracker` tracking, and fused `OmniActorCritic` evaluation) |
+| [src/engine/reflex/mod.rs](src/engine/reflex/mod.rs) | `OmniReflexRunner`, `ReflexOutput` (zero-dynamics 60+ Hz System-1 perception, stale-prior & surprise reliability gating, optional `OmniTracker` tracking, and fused `OmniActorCritic` evaluation) |
+| [src/engine/reflex/gpu_plan.rs](src/engine/reflex/gpu_plan.rs) | Single-plan GPU `ForwardPlans::run_many` + single `download_many` execution (including zero-extra-sync surprise telemetry) for `OmniReflexRunner::step` |
 | [src/engine/rollout.rs](src/engine/rollout.rs) | `OmniRolloutEngine`, `OmniRolloutState`, `OmniRolloutStep` (`ForwardPlans::run_many` + planned `anticipated_detections` + packed reward/done readback) |
-| [src/engine/temporal_detect/mod.rs](src/engine/temporal_detect/mod.rs) | `TemporalDetectEngine`, `TemporalDetectOutput`, `AnticipatedStep`, optional `OmniTracker` tracking, `emit_anticipated` / `emit_reward_done` / persistence toggles, and eager/CPU execution |
-| [src/engine/temporal_detect/anticipate.rs](src/engine/temporal_detect/anticipate.rs) | Multi-step O(1)-forked anticipation (`anticipate`, `anticipate_unconditioned`, `anticipate_autonomous`) and eager prior/memory transition helpers |
+| [src/engine/temporal_detect/mod.rs](src/engine/temporal_detect/mod.rs) | `TemporalDetectEngine`, `TemporalDetectOutput`, `AnticipatedStep`, optional `OmniTracker` tracking, reliability gating, `emit_anticipated` / `emit_reward_done` / persistence toggles, and eager/CPU execution |
+| [src/engine/temporal_detect/anticipate.rs](src/engine/temporal_detect/anticipate.rs) | Multi-step O(1)-forked anticipation (`anticipate`, `anticipate_unconditioned`, `anticipate_autonomous`, `anticipate_calibrated`) and eager prior/memory transition helpers |
 | [src/engine/temporal_detect/persistence.rs](src/engine/temporal_detect/persistence.rs) | `TemporalPersistenceConfig`, `PersistentObjectSlot`, and deterministic host-side `PersistentSlotBank` occlusion coasting & re-ID |
-| [src/engine/temporal_detect/gpu_plan.rs](src/engine/temporal_detect/gpu_plan.rs) | Unified single-plan GPU `ForwardPlans::run_many` + single `download_many` execution for `TemporalDetectEngine::detect_next` |
+| [src/engine/temporal_detect/gpu_plan.rs](src/engine/temporal_detect/gpu_plan.rs) | Unified single-plan GPU `ForwardPlans::run_many` + single `download_many` execution (including zero-extra-sync surprise telemetry) for `TemporalDetectEngine::detect_next` |
 | [src/engine/tracker.rs](src/engine/tracker.rs) | `OmniTrackConfig`, `OmniTracker`: world-prior-guided multi-object tracker linking `ByteTracker` with `FuturePyramid` anticipated detections across nonlinear turns and occlusions |
 | [src/engine/batched/mod.rs](src/engine/batched/mod.rs) | `BatchedOmniRolloutEngine` (split `perception_plans` + dynamics `plans` + `future_head_plans`, O(1) epoch-cached `future_weights_sig`, `select_branches`, `step_batch_latents`, `decode_branch_detections`) |
 | [src/engine/batched/step.rs](src/engine/batched/step.rs) | Batched step execution (`step_batch_inner`): Stage-1 `FullEncode` / `FuturePyramidReuse` prior planning and Stage-2 dynamics ODE replay |
@@ -198,7 +213,11 @@ batched rollouts, and Object-Aware GPU MPC planning inside a single pure GroupNo
 | [src/rl/trainer/relations/interaction.rs](src/rl/trainer/relations/interaction.rs) | Estimate how relative positions change the effect of a command, discounting drift shared by all commands |
 | [src/rl/trainer/relations/actor.rs](src/rl/trainer/relations/actor.rs) | Encode a fully supported replay guide in an ordinary greedy actor without running the optimizer |
 | [src/rl/trainer/mod.rs](src/rl/trainer/mod.rs), [src/rl/trainer/imagination.rs](src/rl/trainer/imagination.rs), [src/rl/trainer/updates.rs](src/rl/trainer/updates.rs) | Native `OmniRlTrainer` (imagination rollouts, `FuturePyramid` features, TD(λ) V/Q critics, PPO / Expected-Q, curiosity, PER, MPC distillation, offline grounding, BC, Dyna `collect_env_episodes`) |
-| [src/io.rs](src/io.rs) | `.folo` (`folo.task = "omni"`) weights, byte IO, inspect, and F16 export |
+| [src/io.rs](src/io.rs) | `.folo` (`folo.task = "omni"`) weights, optional `OmniCalibration` metadata, byte IO, inspect, and F16 export |
+| [src/uncertainty/mod.rs](src/uncertainty/mod.rs) | `PredictiveUncertainty`, `CalibratedDetection`, `FusionReliabilityPolicy`, and `OmniCalibration` (`wasm32`-clean) |
+| [src/uncertainty/surprise.rs](src/uncertainty/surprise.rs) | Per-level relative surprise, `SurpriseTracker`, blackout vs. prior-mismatch separation, and zero-sync on-device reliability gating |
+| [src/uncertainty/ensemble.rs](src/uncertainty/ensemble.rs) | `sample_next_frame_omni_ensemble`, `OmniEnsembleOutput`, latent/`FuturePyramid` dispersion, reward std, and terminal BALD mutual information |
+| [src/uncertainty/calibration.rs](src/uncertainty/calibration.rs) | `fit_temperature_binary`, `fit_horizon_decay`, `fit_conformal_threshold`, `dfl_box_uncertainty`, and `calibrate_detections` |
 | [src/objective/config.rs](src/objective/config.rs) | `OmniObjectiveConfig`, `OmniObjectiveConfig::sota()`, `sota_v2()`, and `long_horizon_memory()` hyperparameters & validation |
 | [src/objective/assemble.rs](src/objective/assemble.rs) | Total loss assembly and packed on-device `OmniLossTensors` aggregation (`det_weight_scale` support for adaptive task balance) |
 | [src/objective/subcell.rs](src/objective/subcell.rs) | Optional bilinear center targets for tiny objects on the current P3 grid |
@@ -237,6 +256,7 @@ batched rollouts, and Object-Aware GPU MPC planning inside a single pure GroupNo
 | [tests/causal_autonomous.rs](tests/causal_autonomous.rs) | Causal `ActionPriorHead` finite-diff `grad_check` & zero-leakage, suffix-only dropout, CFG null bypass parity, `.folo` round-trip, `TemporalDetectEngine::anticipate_autonomous` isolation, and deterministic convergence |
 | [tests/temporal_memory.rs](tests/temporal_memory.rs) | `MemoryWriteGate` zero-init & finite-diff `grad_check`, multi-timescale `.folo` backward-compat round-trips, fused neck feedback parity, and 300-frame full-occlusion `PersistentObjectSlot` survival & re-ID |
 | [tests/generalization_invariance.rs](tests/generalization_invariance.rs) | Appearance-normalized `ObjectPriorInjector` `.folo` spec-1 round-trip and training-only `MixStyle` pixel/latent `OmniObjective` wiring tests |
+| [tests/uncertainty.rs](tests/uncertainty.rs) | Default bit-identical parity, blackout vs. prior-mismatch separation, stale-prior abstention in `OmniReflexRunner`, flow ensemble dispersion & BALD MI, temperature/conformal/DFL/horizon calibration, and `.folo` calibration round-trips |
 | [tests/gpu.rs](tests/gpu.rs) | GPU vs CPU parity (vision, prior fusion, dynamics, F16) and `ForwardPlans::run_many` replay tests |
 | [tests/engine_and_planner/main.rs](tests/engine_and_planner/main.rs) | Integration tests for `OmniRolloutEngine`, `TemporalDetectEngine` (`rollout_and_temporal.rs`), `BatchedOmniRolloutEngine` (`batched.rs`), `ObjectAwareBranchScorer` & `OmniPlanner` (`planner.rs`), fast inference & CFG (`fast_inference_mpc.rs`), ODE hoist & sampler calibration (`sampler_and_hoist.rs`), algebraic neck parity (`neck_algebra_parity.rs`), and GPU speed/plan-replay checks (`speed_and_temporal_plans.rs`) |
 | [tests/risk_averse_planner.rs](tests/risk_averse_planner.rs) | Deterministic tests for risk-averse `OmniPlanner`: 2-critic ensemble disagreement LCB & reliability gating, conservative `Avoid` vs attenuated `Approach`/`AlignAxis`/`KeepVisible` safety asymmetry, multi-replica flow uncertainty LCB, and legacy serde defaults |

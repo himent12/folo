@@ -4,10 +4,10 @@ use std::cell::Cell;
 
 use folo_core::backend::DETECT_RECORD_WORDS;
 use folo_core::rng::Rng;
-use folo_core::{DType, Tensor, no_grad, with_autocast};
+use folo_core::{DType, Device, Tensor, no_grad, with_autocast};
 use folo_data::Image;
 use folo_vision::model::HeadMode;
-use folo_world::symexp_f32;
+use folo_world::{SampleConfig, symexp_f32};
 
 use crate::error::{OmniError, Result, ensure_omni};
 use crate::model::fast_infer::{
@@ -16,19 +16,66 @@ use crate::model::fast_infer::{
     validated_total_anchors_for_hw,
 };
 use crate::model::{FuturePyramid, PreparedObjectPrior};
+use crate::uncertainty::surprise::{prepare_planned_reliability, resolve_planned_telemetry};
 
 use super::super::helpers::{
     canonical_f32_bits, done_prob_from_logits, encode_single_frame, ensure_tight_dense, memory_dtype,
 };
 use super::super::rollout::OmniRolloutState;
+use super::super::sampler::sample_next_frame_omni_prepared_opts;
 use super::super::{
     OmniModel, cast_dtype, push_opt_input, resolve_slot_mask, take_future_pyramid, take_slot,
     validate_memory_out,
 };
 use super::{
-    TemporalDetectEngine, TemporalDetectOutput, build_prepared_prior_from_neck, encode_neck_and_scene,
-    eval_prior_step,
+    PriorEvalTuple, TemporalDetectEngine, TemporalDetectOutput, build_prepared_prior_from_neck,
+    can_use_one_step_prior_shortcut, encode_neck_and_scene,
 };
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn eval_prior_step<M: OmniModel>(
+    model: &M,
+    context: &Tensor,
+    full_action: &Tensor,
+    z0: &Tensor,
+    memory: Option<&Tensor>,
+    prepared_prior: Option<&PreparedObjectPrior>,
+    cfg: &SampleConfig,
+    compute_rd: bool,
+    dtype: DType,
+    device: Device,
+) -> Result<PriorEvalTuple> {
+    if can_use_one_step_prior_shortcut(cfg) {
+        let t0 = Tensor::zeros_with([1], dtype, device)?;
+        let tau_v = if cfg.context_noise_level == 0.0 { 0.0 } else { cfg.context_noise_level };
+        let tau = Tensor::full_with([1], tau_v as f64, dtype, device)?;
+        let po = model.omni_model().predict_prior_and_reward_only(
+            z0,
+            context,
+            &t0,
+            &tau,
+            full_action,
+            memory,
+            prepared_prior,
+            compute_rd,
+        )?;
+        Ok((Some(po.future_pyramid), po.memory_out, po.reward, po.done_logits))
+    } else {
+        let sampled = sample_next_frame_omni_prepared_opts(
+            model,
+            context,
+            full_action,
+            z0,
+            memory,
+            prepared_prior,
+            cfg,
+            true,
+            compute_rd,
+            true,
+        )?;
+        Ok((sampled.future_pyramid, sampled.memory, sampled.reward, sampled.done_logits))
+    }
+}
 
 pub(super) type TemporalPlanKey = [u64; 20];
 
@@ -42,6 +89,7 @@ const SLOT_NEXT_FUTURE: u16 = 1 << 7;
 const SLOT_NEXT_NULL_MEM: u16 = 1 << 8;
 const SLOT_ANT_CANDS: u16 = 1 << 9;
 const SLOT_REWARD_DONE: u16 = 1 << 11;
+const SLOT_TELEMETRY: u16 = 1 << 12;
 
 impl<M: OmniModel> TemporalDetectEngine<M> {
     pub(super) fn detect_next_gpu_planned(
@@ -114,6 +162,14 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
             let feedback_fused = used_prior && feedback_fused_neck;
             let need_prev_prior_spatial = transition_emit_future || omni.dynamics.has_memory_gate();
             let mem_dt = memory_dtype(model, dtype);
+            let (frame_energy, rel_params) = prepare_planned_reliability(
+                &self.reliability_policy,
+                &self.surprise_tracker,
+                frame,
+                used_prior,
+                device,
+            )?;
+            let use_reliability_gate = rel_params.is_some();
             let emit_anticipated = self.emit_anticipated;
             let sample_cfg = *self.rollout.sample_config();
             let has_rd = emit_anticipated && self.emit_reward_done && omni.dynamics.has_reward_done();
@@ -144,7 +200,7 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
                 None
             };
 
-            let mut active_inputs: Vec<&Tensor> = Vec::with_capacity(14);
+            let mut active_inputs: Vec<&Tensor> = Vec::with_capacity(15);
             active_inputs.extend([&frame_input, &prev_state.context]);
             let hist_idx =
                 push_opt_input(&mut active_inputs, use_history.then_some(&prev_state.action_history));
@@ -174,7 +230,9 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
                 (!run_transition && emit_anticipated).then_some(self.pending_null_memory.as_ref()).flatten(),
             );
             let stoch_z0_idx = push_opt_input(&mut active_inputs, stochastic_z0.as_ref());
+            let rel_params_idx = push_opt_input(&mut active_inputs, rel_params.as_ref());
 
+            let emit_no_prior_obs = self.reliability_policy.enabled && !use_reliability_gate;
             let (sched_tag, sched_param_bits) = sample_cfg.schedule.plan_key_parts();
             let flags: u64 = (u64::from(is_pixel_identity))
                 | (u64::from(want_fusion) << 1)
@@ -196,7 +254,9 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
                 | (u64::from(transition_emit_future) << 17)
                 | (u64::from(feedback_fused_neck) << 18)
                 | (u64::from(need_prev_prior_spatial) << 19)
-                | (u64::from(mem_dt == DType::F32) << 20);
+                | (u64::from(mem_dt == DType::F32) << 20)
+                | (u64::from(use_reliability_gate) << 21)
+                | (u64::from(emit_no_prior_obs) << 22);
             let floor = self.nms.candidate_conf_for(head_mode);
             let plan_key: TemporalPlanKey = [
                 flags,
@@ -304,10 +364,23 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
                         f5: ins[i5].clone(),
                     });
                     let active_prior = action_prior.as_ref().or(pending_fp.as_ref());
-                    let neck_for_det = match (want_fusion, &omni.predictive_gate, active_prior) {
-                        (true, Some(gate), Some(prior)) => gate.forward(&neck_raw, prior)?,
-                        _ => neck_raw.clone(),
-                    };
+                    let (neck_for_det, telemetry_t) =
+                        match (want_fusion, &omni.predictive_gate, active_prior, rel_params_idx) {
+                            (true, Some(gate), Some(prior), Some(rpi)) => {
+                                let (fused, tele) =
+                                    gate.forward_gated_with_telemetry(&neck_raw, prior, ins[rpi])?;
+                                (fused, Some(tele))
+                            }
+                            (true, Some(gate), Some(prior), None) => (gate.forward(&neck_raw, prior)?, None),
+                            _ => {
+                                let obs_t = if emit_no_prior_obs {
+                                    Some(crate::uncertainty::surprise::neck_obs_l1_device(&neck_raw)?)
+                                } else {
+                                    None
+                                };
+                                (neck_raw.clone(), obs_t)
+                            }
+                        };
                     let (det_head, cls_maps_det) =
                         omni.detect_head.forward_with_cls_maps_mode(&neck_for_det, pixel_hw, true)?;
                     let Some(det_cands) = gpu_detect_candidates_in_plan(
@@ -441,6 +514,10 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
                             mask |= SLOT_REWARD_DONE;
                         }
                     }
+                    if let Some(tele) = telemetry_t {
+                        out.push(tele);
+                        mask |= SLOT_TELEMETRY;
+                    }
                     recorded_mask.set(Some(mask));
                     Ok(out)
                 })?;
@@ -477,6 +554,7 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
             let next_null_memory = take_slot(slot_mask, SLOT_NEXT_NULL_MEM, &mut iter);
             let ant_cands = take_slot(slot_mask, SLOT_ANT_CANDS, &mut iter);
             let reward_done_f32 = take_slot(slot_mask, SLOT_REWARD_DONE, &mut iter);
+            let telemetry_t = take_slot(slot_mask, SLOT_TELEMETRY, &mut iter);
 
             // ONE single GPU->CPU submission downloading ALL host-needed tensors together.
             const W: usize = DETECT_RECORD_WORDS;
@@ -486,12 +564,15 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
                 .map(|t| Ok::<_, OmniError>(slice_candidate_prefix(t, num_anchors)?.0))
                 .transpose()?;
 
-            let mut dl: Vec<&Tensor> = Vec::with_capacity(3);
+            let mut dl: Vec<&Tensor> = Vec::with_capacity(4);
             dl.push(&det_cands_slice);
             if let Some(ref t) = ant_cands_slice {
                 dl.push(t);
             }
             if let Some(ref t) = reward_done_f32 {
+                dl.push(t);
+            }
+            if let Some(ref t) = telemetry_t {
                 dl.push(t);
             }
             let mut host = folo_gpu::download_many(&gpu_ctx, &dl)?.into_iter();
@@ -503,6 +584,10 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
             let rd_h = reward_done_f32
                 .as_ref()
                 .map(|_| host_tensor_to_f32_vec(&host.next().expect("rd host")))
+                .transpose()?;
+            let tele_h = telemetry_t
+                .as_ref()
+                .map(|_| host_tensor_to_f32_vec(&host.next().expect("telemetry host")))
                 .transpose()?;
 
             let det_n = det_cands_h[0] as usize;
@@ -581,6 +666,14 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
                 philox_counter: prev_state.philox_counter + u64::from(emit_anticipated),
             };
             let next_frame_index = self.frame_index + 1;
+            let (uncertainty, final_used_prior) = resolve_planned_telemetry(
+                tele_h,
+                used_prior,
+                false,
+                &self.reliability_policy,
+                &mut self.surprise_tracker,
+                frame_energy,
+            )?;
             self.commit_frame_state(
                 candidate_state,
                 next_future,
@@ -602,9 +695,10 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
                 anticipated_detections,
                 reward,
                 done_prob,
-                used_prior,
+                used_prior: final_used_prior,
                 persistent_objects,
                 tracks,
+                uncertainty,
             }))
         })
     }

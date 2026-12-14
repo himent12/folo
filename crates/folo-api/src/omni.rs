@@ -140,6 +140,30 @@ api_structs! {
             "Probability in `[0, 1]` of applying temporal frame corruption during training to encourage predictive recovery.",
         pub seed: u64 => "Deterministic master RNG seed.",
     }
+    /// Compact predictive uncertainty, surprise, and reliability-gating summary for one omni step
+    /// or forecast horizon.
+    [Copy, Default]
+    OmniUncertaintySummary {
+        pub surprise_l1: f32 => "Mean absolute prediction-vs-observation neck surprise across pyramid levels.",
+        pub surprise_rel: f32 => "Mean relative surprise `mean_l(mean(|f_l - n_l|) / (mean(|n_l|) + eps))` across pyramid levels.",
+        pub obs_energy_ratio: f32 =>
+            "Ratio of current observation energy to its running EMA baseline (drops under blackout/low-light).",
+        pub reliability: f32 => "Scalar reliability score in `[0.0, 1.0]`.",
+        pub abstained_prior: bool =>
+            "True when predictive prior fusion was abstained due to OOD mismatch or prior staleness.",
+        pub ood_flagged: bool =>
+            "True when observation surprise exceeded the reliability threshold on a healthy-energy frame.",
+        #[serde(default, skip_serializing_if = "Option::is_none")] pub flow_dispersion: Option<f32> =>
+            "Optional multi-sample flow latent dispersion across ensemble trajectories.",
+        #[serde(default, skip_serializing_if = "Option::is_none")] pub future_feat_dispersion: Option<f32> =>
+            "Optional multi-sample FuturePyramid feature dispersion across ensemble trajectories.",
+        #[serde(default, skip_serializing_if = "Option::is_none")] pub reward_std: Option<f32> =>
+            "Optional standard deviation of predicted scalar rewards across ensemble trajectories.",
+        #[serde(default, skip_serializing_if = "Option::is_none")] pub done_entropy: Option<f32> =>
+            "Optional predictive Shannon entropy of terminal (`done`) probabilities in nats.",
+        #[serde(default, skip_serializing_if = "Option::is_none")] pub done_bald_mi: Option<f32> =>
+            "Optional BALD mutual information of terminal (`done`) probabilities across ensemble trajectories in nats.",
+    }
     /// One unified perception-and-world step report, including current and anticipated detections.
     OmniStepReport {
         pub step: u64 => "0-based step index within the episode or rollout.",
@@ -154,6 +178,8 @@ api_structs! {
         #[serde(default)] pub done: Option<bool> =>
             "Thresholded terminal (`done`) prediction, or `null` when unavailable.",
         pub step_ms: f64 => "Wall-clock latency for this unified step in milliseconds.",
+        #[serde(default, skip_serializing_if = "Option::is_none")] pub uncertainty: Option<OmniUncertaintySummary> =>
+            "Optional predictive uncertainty, surprise, and reliability-gating telemetry.",
     }
     /// Predicted detections and auxiliary scalars at a single future rollout horizon.
     OmniForecastStep {
@@ -163,6 +189,8 @@ api_structs! {
             "Predicted scalar reward at this horizon, or `null` when unavailable.",
         #[serde(default)] pub done_prob: Option<f32> =>
             "Predicted terminal (`done`) probability in `0..=1`, or `null` when unavailable.",
+        #[serde(default, skip_serializing_if = "Option::is_none")] pub uncertainty: Option<OmniUncertaintySummary> =>
+            "Optional predictive uncertainty, horizon reliability, and ensemble dispersion telemetry.",
     }
     /// Axis 1 of [`OmniEvalReport`]: clean single-frame and temporal detection accuracy.
     [Copy, Default]
@@ -511,6 +539,7 @@ mod tests {
         let _ = (
             s!(OmniModelSummary),
             s!(OmniTrainConfig),
+            s!(OmniUncertaintySummary),
             s!(OmniStepReport),
             s!(OmniForecastStep),
             s!(OmniAutonomousWorldAxis),

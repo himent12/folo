@@ -187,6 +187,10 @@ pub(super) fn detect(args: OmniDetectArgs, out: Out) -> Result<(), CliError> {
             .with_tracker(OmniTrackConfig { track: tcfg, ..OmniTrackConfig::default() })
             .map_err(|e| omni_error("omni detect", e))?;
     }
+    let has_calibration = meta.calibration.is_some();
+    if let Some(cal) = meta.calibration {
+        engine = engine.with_calibration(cal);
+    }
 
     let mut frames_processed = 0usize;
     let mut total_detections = 0usize;
@@ -292,7 +296,12 @@ pub(super) fn detect(args: OmniDetectArgs, out: Out) -> Result<(), CliError> {
                 }
             })
             .collect();
-        let forecast = engine.anticipate(&plan_actions).map_err(|e| omni_error("omni detect", e))?;
+        let forecast = if has_calibration {
+            engine.anticipate_calibrated(&plan_actions)
+        } else {
+            engine.anticipate(&plan_actions)
+        }
+        .map_err(|e| omni_error("omni detect", e))?;
         for step in forecast {
             let filtered_step: Vec<_> =
                 step.detections.iter().filter(|d| d.score >= args.conf).cloned().collect();
@@ -302,15 +311,20 @@ pub(super) fn detect(args: OmniDetectArgs, out: Out) -> Result<(), CliError> {
                 detections: boxes,
                 reward: step.reward,
                 done_prob: step.done_prob,
+                uncertainty: step.uncertainty.as_ref().map(|u| u.to_api_summary()),
             };
-            emit(&json!({
+            let mut rec = json!({
                 "event": "anticipate",
                 "horizon": wire.horizon,
                 "image": [last_w, last_h],
                 "detections": wire.detections,
                 "reward": wire.reward,
                 "done_prob": wire.done_prob,
-            }))?;
+            });
+            if let Some(ref unc) = wire.uncertainty {
+                rec["uncertainty"] = json!(unc);
+            }
+            emit(&rec)?;
             if !stream_json {
                 out.human(format!("  anticipate +{:<2}  dets={:<3}", wire.horizon, wire.detections.len()));
             }

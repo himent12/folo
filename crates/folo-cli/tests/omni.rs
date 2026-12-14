@@ -496,6 +496,43 @@ fn omni_detect_single_temporal_and_anticipate() {
         scaled_beyond_32 |= x2 > 32.0 || y2 > 32.0;
     }
     assert!(scaled_beyond_32);
+
+    // Calibrated `.folo` weights wire `meta.calibration` through `anticipate_calibrated`, populating
+    // `uncertainty` on both NDJSON `anticipate` events and `done.anticipated[*]`, while uncalibrated
+    // weights omit it cleanly.
+    assert!(ta.get("uncertainty").is_none(), "uncalibrated weights must omit anticipate.uncertainty");
+    let (cal_model_p, _space) = {
+        let p = dir.join("tiny_omni_calibrated.folo");
+        let (cfg, space) = save_tiny_omni(&p, "arena", 2, false, true, false, None, 7);
+        let m = FoloOmniModel::new(cfg.clone(), &mut Rng::seed(7)).unwrap();
+        let cal = folo_omni::OmniCalibration {
+            cls_temperature: 1.5,
+            horizon_decay_lambda: 0.25,
+            ..folo_omni::OmniCalibration::default()
+        };
+        let meta = folo_omni::OmniWeightsMeta::new(cfg, folo_world::OdeSolver::Euler, 1, Some(space.clone()))
+            .unwrap()
+            .with_calibration(cal)
+            .unwrap();
+        folo_omni::save_omni_weights(&p, &m, &meta, None).unwrap();
+        (p, space)
+    };
+    let (cc, cl, ce) = cmd_json(
+        &["omni", "detect", "--model", s(&cal_model_p), "--image", s(&img)],
+        "--anticipate 2 --conf 0.001 --iou 0.7 --device cpu",
+    );
+    assert_eq!(cc, 0, "{ce}");
+    let ant_evs: Vec<_> = cl.iter().filter(|v| v["event"] == "anticipate").collect();
+    assert_eq!(ant_evs.len(), 2);
+    let r1 = ant_evs[0]["uncertainty"]["reliability"].as_f64().expect("h=1 anticipate uncertainty");
+    let r2 = ant_evs[1]["uncertainty"]["reliability"].as_f64().expect("h=2 anticipate uncertainty");
+    assert!((r1 - 1.0).abs() < 1e-4, "expected h=1 reliability ~1.0, got {r1}");
+    assert!((r2 - (-0.25f64).exp()).abs() < 1e-4, "expected h=2 reliability ~exp(-0.25), got {r2}");
+    let cal_done = cl.last().unwrap();
+    let cal_ant = varr(&cal_done["anticipated"]);
+    assert_eq!(cal_ant.len(), 2);
+    assert!((cal_ant[0]["uncertainty"]["reliability"].as_f64().unwrap() - r1).abs() < 1e-6);
+    assert!((cal_ant[1]["uncertainty"]["reliability"].as_f64().unwrap() - r2).abs() < 1e-6);
 }
 
 #[test]

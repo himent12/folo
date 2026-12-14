@@ -11,9 +11,10 @@
 //!   [`FuturePyramid`] and recurrent spatial `memory` via [`super::TemporalDetectEngine`] and pushes
 //!   the new tensor handles into [`OmniReflexRunner::set_world_prior`] with zero copies.
 
+mod gpu_plan;
+
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use folo_core::backend::DETECT_RECORD_WORDS;
 use folo_core::{DType, Device, Tensor, no_grad, with_autocast};
 use folo_data::Image;
 use folo_gpu::ForwardPlans;
@@ -21,23 +22,19 @@ use folo_vision::model::HeadMode;
 use folo_vision::nms::{Detection, NmsConfig};
 use folo_vision::track::TrackedDetection;
 
-use crate::error::{OmniError, Result, check_prob_f32, ensure_omni};
-use crate::model::fast_infer::{
-    cached_omni_anchors_tensor, can_use_gpu_candidate_decode, decode_cands_with_tail,
-    gpu_detect_candidates_in_plan, host_tensor_to_f32_vec, rgb8_u8_to_neg_one_gpu, slice_candidate_prefix,
-    upload_rgb8_image_gpu, validated_total_anchors_for_hw,
-};
+use crate::error::{Result, check_prob_f32, ensure_omni};
+use crate::model::fast_infer::can_use_gpu_candidate_decode;
 use crate::model::ops::match_dtype;
-use crate::model::{FoloOmniModel, FuturePyramid, OmniNeckFeatures, each_module_tensor};
-use crate::rl::features::{extract_rl_features_from_parts, geospatial_static_externals, policy_class_map};
-use crate::rl::{OmniActorCritic, OmniActorCriticConfig, OmniCriticAgg, OmniPolicyDist, OmniRlFeatureMode};
+use crate::model::{FoloOmniModel, FuturePyramid, OmniNeckFeatures};
+use crate::rl::features::{extract_rl_features_from_parts, policy_class_map};
+use crate::rl::{OmniActorCritic, OmniActorCriticConfig, OmniPolicyDist};
+use crate::uncertainty::surprise::{SurpriseTracker, fuse_neck_with_reliability_eager, image_frame_energy};
+use crate::uncertainty::{FusionReliabilityPolicy, PredictiveUncertainty};
 
-use super::helpers::{canonical_f32_bits, check_wasm_gpu_readback, encode_single_frame, ensure_tight_dense};
+use super::helpers::{check_wasm_gpu_readback, encode_single_frame, ensure_tight_dense};
 use super::preprocess::{OmniResizePolicy, prepare_frame_for_policy, unmap_detections};
 use super::tracker::{OmniTrackConfig, OmniTracker};
-use super::{OmniModel, map_future_pyramid, push_opt_input};
-
-type ReflexPlanKey = [u64; 16];
+use super::{OmniModel, download_pair_f32, map_future_pyramid};
 
 /// Output of one zero-dynamics single-pass reflex step from [`OmniReflexRunner::step`].
 #[derive(Debug, Clone)]
@@ -60,6 +57,9 @@ pub struct ReflexOutput {
     pub used_plan: bool,
     /// Persistent multi-object tracks (empty when tracking is disabled).
     pub tracks: Vec<TrackedDetection>,
+    /// Optional predictive uncertainty, surprise telemetry, and reliability-gating status
+    /// (`None` when [`FusionReliabilityPolicy::enabled`] is `false`).
+    pub uncertainty: Option<PredictiveUncertainty>,
 }
 
 /// Zero-weight-duplication, single-plan 60+ Hz reflex runner borrowing `&M` and `Option<&OmniActorCritic>`.
@@ -68,18 +68,21 @@ pub struct ReflexOutput {
 /// across [`super::TemporalDetectEngine`] (System 2) and [`OmniReflexRunner`] (System 1) with zero
 /// extra weight VRAM.
 pub struct OmniReflexRunner {
-    nms: NmsConfig,
-    iou_alpha: f32,
-    use_predictive_fusion: bool,
-    actor_only: bool,
+    pub(super) nms: NmsConfig,
+    pub(super) iou_alpha: f32,
+    pub(super) use_predictive_fusion: bool,
+    pub(super) actor_only: bool,
     resize_policy: OmniResizePolicy,
-    plans: ForwardPlans,
+    pub(super) plans: ForwardPlans,
     plans_enabled: AtomicBool,
-    prev_n3: Option<Tensor>,
+    pub(super) prev_n3: Option<Tensor>,
     cached_prior: Option<FuturePyramid>,
     cached_memory: Option<Tensor>,
     zero_memory: Option<Tensor>,
-    tracker: Option<OmniTracker>,
+    pub(super) tracker: Option<OmniTracker>,
+    pub(super) reliability_policy: FusionReliabilityPolicy,
+    pub(super) surprise_tracker: SurpriseTracker,
+    prior_age_frames: u64,
     frame_index: u64,
 }
 
@@ -100,6 +103,9 @@ impl OmniReflexRunner {
             cached_memory: None,
             zero_memory: None,
             tracker: None,
+            reliability_policy: FusionReliabilityPolicy::default(),
+            surprise_tracker: SurpriseTracker::new(),
+            prior_age_frames: 0,
             frame_index: 0,
         })
     }
@@ -173,6 +179,29 @@ impl OmniReflexRunner {
         self
     }
 
+    /// Active predictive fusion reliability gating policy.
+    pub fn reliability_policy(&self) -> &FusionReliabilityPolicy {
+        &self.reliability_policy
+    }
+
+    /// Update and validate the active predictive fusion reliability gating policy.
+    pub fn set_reliability_policy(&mut self, policy: FusionReliabilityPolicy) -> Result<()> {
+        policy.validate()?;
+        self.reliability_policy = policy;
+        Ok(())
+    }
+
+    /// Builder-style setter for the predictive fusion reliability gating policy.
+    pub fn with_reliability_policy(mut self, policy: FusionReliabilityPolicy) -> Self {
+        self.reliability_policy = policy;
+        self
+    }
+
+    /// Number of frames elapsed since the last [`Self::set_world_prior`] refresh.
+    pub fn prior_age_frames(&self) -> u64 {
+        self.prior_age_frames
+    }
+
     /// Active NMS configuration.
     pub fn nms_config(&self) -> &NmsConfig {
         &self.nms
@@ -191,6 +220,8 @@ impl OmniReflexRunner {
         if let Some(ref mut trk) = self.tracker {
             trk.reset();
         }
+        self.prior_age_frames = 0;
+        self.surprise_tracker.reset();
         self.frame_index = 0;
     }
 
@@ -199,6 +230,7 @@ impl OmniReflexRunner {
     pub fn set_world_prior(&mut self, future_pyramid: Option<FuturePyramid>, memory: Option<Tensor>) {
         self.cached_prior = future_pyramid;
         self.cached_memory = memory;
+        self.prior_age_frames = 0;
     }
 
     /// Seed or replace the cached stride-8 `prev_n3` feature map (e.g., right after a System-2
@@ -248,6 +280,28 @@ impl OmniReflexRunner {
     /// already processed the current tick in dual-rate hybrid mode).
     pub fn advance_external_frame(&mut self) {
         self.frame_index = self.frame_index.wrapping_add(1);
+        if self.cached_prior.is_some() {
+            self.prior_age_frames = self.prior_age_frames.saturating_add(1);
+        }
+    }
+
+    #[inline]
+    pub(super) fn finish_frame_counters(&mut self) -> u64 {
+        if self.cached_prior.is_some() {
+            self.prior_age_frames = self.prior_age_frames.saturating_add(1);
+        }
+        let idx = self.frame_index;
+        self.frame_index = self.frame_index.wrapping_add(1);
+        idx
+    }
+
+    #[inline]
+    pub(super) fn is_prior_stale(&self, omni: &FoloOmniModel) -> bool {
+        self.reliability_policy.enabled
+            && self.use_predictive_fusion
+            && omni.predictive_gate.is_some()
+            && self.cached_prior.is_some()
+            && self.prior_age_frames > self.reliability_policy.max_prior_age
     }
 
     /// Advance `frame_index` by 1 and update the attached [`OmniTracker`] (if any) using detections
@@ -259,7 +313,7 @@ impl OmniReflexRunner {
         next_anticipated: &[Detection],
         frame_size: [u32; 2],
     ) -> Vec<TrackedDetection> {
-        self.frame_index = self.frame_index.wrapping_add(1);
+        self.advance_external_frame();
         self.tracker
             .as_mut()
             .map_or_else(Vec::new, |trk| trk.update(detections, next_anticipated, frame_size))
@@ -299,7 +353,7 @@ impl OmniReflexRunner {
         Ok(out)
     }
 
-    fn resolve_memory_input(
+    pub(super) fn resolve_memory_input(
         &mut self,
         omni: &FoloOmniModel,
         ac: Option<&OmniActorCritic>,
@@ -335,7 +389,7 @@ impl OmniReflexRunner {
         Ok(self.zero_memory.clone())
     }
 
-    fn resolve_prior_input(
+    pub(super) fn resolve_prior_input(
         &self,
         omni: &FoloOmniModel,
         device: Device,
@@ -368,7 +422,7 @@ impl OmniReflexRunner {
         Ok(Some(map_future_pyramid(p, |t| ensure_tight_dense(&match_dtype(t, dtype)?))?))
     }
 
-    fn resolve_prev_n3_input(
+    pub(super) fn resolve_prev_n3_input(
         &self,
         omni: &FoloOmniModel,
         device: Device,
@@ -387,305 +441,6 @@ impl OmniReflexRunner {
             return Ok(None);
         }
         Ok(Some(ensure_tight_dense(&match_dtype(pn3, dtype)?)?))
-    }
-
-    fn step_gpu_planned<M: OmniModel>(
-        &mut self,
-        model: &M,
-        ac: Option<&OmniActorCritic>,
-        frame: &Image,
-    ) -> Result<Option<ReflexOutput>> {
-        let omni = model.omni_model();
-        let device = omni.device();
-        let dtype = omni.weight_dtype();
-        let Some(gpu_ctx) = folo_gpu::context_for(device) else {
-            return Ok(None);
-        };
-
-        let use_rgb_input = model.codec().is_pixel_identity() || omni.config().pixel_perception;
-        let frame_input = if use_rgb_input {
-            match upload_rgb8_image_gpu(frame, device)? {
-                Some(u8_t) => u8_t,
-                None => return Ok(None),
-            }
-        } else {
-            encode_single_frame(model, frame, device, dtype, "OmniReflexRunner::step")?
-        };
-
-        let [img_w, img_h] = omni.config().image_size;
-        let pixel_hw = [img_h, img_w];
-        let ds_percept = omni.config().perception_downsample();
-        let h_percept = img_h / ds_percept;
-        let w_percept = img_w / ds_percept;
-        let ds_dyn = omni.config().effective_downsample();
-        let h_dyn = img_h / ds_dyn;
-        let w_dyn = img_w / ds_dyn;
-        let strides = omni.detect_head.strides;
-        let reg_max = omni.detect_head.reg_max;
-        let num_classes = omni.detect_head.num_classes;
-        let num_anchors = validated_total_anchors_for_hw(pixel_hw, strides)?;
-        let eval_o2o = omni.detect_head.head_mode() == HeadMode::O2o;
-        let head_mode = if eval_o2o { HeadMode::O2o } else { HeadMode::O2m };
-        let use_iou = omni.detect_head.has_iou_head && self.iou_alpha > 0.0;
-        let eff_iou_alpha = if use_iou { self.iou_alpha } else { 0.0 };
-        let anchors_t = cached_omni_anchors_tensor(device, pixel_hw, strides)?;
-
-        let prior_in = self.resolve_prior_input(omni, device, dtype, h_percept, w_percept)?;
-        let used_prior = prior_in.is_some();
-        let mem_in = self.resolve_memory_input(omni, ac, device, dtype, h_dyn, w_dyn)?;
-        let context_len = omni.config().context_len;
-        let has_ac = ac.is_some();
-        let prev_n3_in = if has_ac {
-            self.resolve_prev_n3_input(omni, device, dtype, h_percept, w_percept)?
-        } else {
-            None
-        };
-        let track_prev_n3 = context_len >= 2;
-
-        let actor_only = has_ac && self.actor_only;
-        let ac_is_q = !actor_only && ac.is_some_and(|a| a.config().use_q_critic);
-        let feature_mode = ac.map(|a| a.config().feature_mode).unwrap_or_default();
-        let ac_is_cont =
-            ac.is_some_and(|a| matches!(a.config().action, folo_world::WorldActionConfig::Continuous { .. }));
-        let geo_externals = if feature_mode != OmniRlFeatureMode::LegacyPool {
-            geospatial_static_externals(h_percept / 8, w_percept / 8, num_classes, device, feature_mode)?
-        } else {
-            Vec::new()
-        };
-
-        let mut active_inputs: Vec<&Tensor> = Vec::with_capacity(6);
-        active_inputs.push(&frame_input);
-        let prior_idxs = prior_in.as_ref().map(|p| {
-            (
-                push_opt_input(&mut active_inputs, Some(&p.f3)).unwrap(),
-                push_opt_input(&mut active_inputs, Some(&p.f4)).unwrap(),
-                push_opt_input(&mut active_inputs, Some(&p.f5)).unwrap(),
-            )
-        });
-        let prev_n3_idx = push_opt_input(&mut active_inputs, prev_n3_in.as_ref());
-        let mem_idx = push_opt_input(&mut active_inputs, mem_in.as_ref());
-
-        let flags: u64 = u64::from(use_rgb_input)
-            | (u64::from(used_prior) << 1)
-            | (u64::from(prev_n3_idx.is_some()) << 2)
-            | (u64::from(mem_idx.is_some()) << 3)
-            | (u64::from(has_ac) << 4)
-            | (u64::from(ac_is_q) << 5)
-            | (u64::from(feature_mode == OmniRlFeatureMode::GeoSpatial) << 6)
-            | (u64::from(eval_o2o) << 7)
-            | (u64::from(use_iou) << 8)
-            | (u64::from(track_prev_n3) << 9)
-            | (u64::from(ac_is_cont) << 10)
-            | (u64::from(feature_mode == OmniRlFeatureMode::ObjectRelations) << 11)
-            | (u64::from(actor_only) << 12);
-        let dt_tag = match dtype {
-            DType::F16 => 1u64,
-            _ => 0u64,
-        };
-        let ac_dt_tag = match ac.map(OmniActorCritic::weight_dtype) {
-            Some(DType::F16) => 1u64,
-            Some(_) => 2u64,
-            None => 0u64,
-        };
-        let floor = self.nms.candidate_conf_for(head_mode);
-        let conf_alpha_bits = (floor.to_bits() as u64) | ((canonical_f32_bits(eff_iou_alpha) as u64) << 32);
-        let strides_01 = (strides[0] as u64) | ((strides[1] as u64) << 32);
-        let ac_meta_a =
-            ac.map_or(0u64, |a| (a.config().feature_dim as u64) | ((a.config().action.size() as u64) << 32));
-        let ac_meta_b = ac.map_or(0u64, |a| {
-            let agg_bit = match a.config().critic_agg {
-                OmniCriticAgg::Min => 0u64,
-                OmniCriticAgg::Mean => 1u64,
-            };
-            (a.config().num_critics as u64) | ((a.config().twohot.num_bins as u64) << 16) | (agg_bit << 48)
-        });
-        let plan_key: ReflexPlanKey = [
-            flags,
-            dt_tag,
-            ac_dt_tag,
-            context_len as u64,
-            pixel_hw[0] as u64,
-            pixel_hw[1] as u64,
-            h_percept as u64,
-            w_percept as u64,
-            conf_alpha_bits,
-            num_classes as u64,
-            reg_max as u64,
-            strides_01,
-            strides[2] as u64,
-            omni.config().memory_channels as u64,
-            ac_meta_a,
-            ac_meta_b,
-        ];
-
-        let list_ext = |f: &mut dyn FnMut(&Tensor)| {
-            each_module_tensor(&omni.encoder, f);
-            each_module_tensor(&omni.neck, f);
-            each_module_tensor(&omni.detect_head, f);
-            if used_prior && let Some(ref gate) = omni.predictive_gate {
-                each_module_tensor(gate, f);
-            }
-            f(&anchors_t);
-            if let Some(actor_critic) = ac {
-                each_module_tensor(actor_critic, f);
-                f(actor_critic.bins_f32());
-            }
-            for t in &geo_externals {
-                f(t);
-            }
-        };
-
-        let _ng = no_grad();
-        let replays_before = self.plans.replays();
-        let outs = with_autocast(false, || -> Result<Vec<Tensor>> {
-            self.plans.run_many::<OmniError>(&plan_key, &active_inputs, &list_ext, |ins| {
-                let frame_latent = if use_rgb_input {
-                    rgb8_u8_to_neg_one_gpu(ins[0], device, dtype)?
-                } else {
-                    ins[0].clone()
-                };
-
-                // 1. Single-pass perception (zero dynamics UNet!).
-                let pyr = omni.encoder.forward_neck_inputs_opt(&frame_latent, false)?;
-                let neck_raw = omni.neck.forward_from_inputs(&pyr)?;
-                drop(pyr);
-
-                let neck_for_det =
-                    if let (Some((i3, i4, i5)), Some(gate)) = (prior_idxs, &omni.predictive_gate) {
-                        let prior_view =
-                            FuturePyramid { f3: ins[i3].clone(), f4: ins[i4].clone(), f5: ins[i5].clone() };
-                        gate.forward(&neck_raw, &prior_view)?
-                    } else {
-                        neck_raw.clone()
-                    };
-
-                // 2. Detection head + in-plan GPU candidate extraction.
-                let (head, cls_maps_det) =
-                    omni.detect_head.forward_with_cls_maps_mode(&neck_for_det, pixel_hw, true)?;
-                let Some(det_cands) = gpu_detect_candidates_in_plan(
-                    &head.box_raw,
-                    &head.cls_raw,
-                    head.iou_raw.as_ref(),
-                    &anchors_t,
-                    reg_max,
-                    num_classes,
-                    floor,
-                    eff_iou_alpha,
-                )?
-                else {
-                    return Ok(Vec::new());
-                };
-                drop(head);
-
-                let mut out: Vec<Tensor> = Vec::with_capacity(4);
-                out.push(det_cands);
-                if track_prev_n3 {
-                    out.push(neck_raw.n3.clone());
-                }
-
-                // 3. Optional fused OmniActorCritic policy/Q evaluation in the EXACT same command list.
-                if let Some(actor_critic) = ac {
-                    let (scores_f32, val_opt_f32) = eval_reflex_ac(
-                        omni,
-                        actor_critic,
-                        &neck_raw,
-                        (!used_prior && !eval_o2o).then_some(&cls_maps_det),
-                        prev_n3_idx.map(|pi| ins[pi]),
-                        mem_idx.map(|mi| ins[mi]),
-                        actor_only,
-                    )?;
-                    out.push(scores_f32);
-                    if let Some(vf) = val_opt_f32 {
-                        out.push(vf);
-                    }
-                }
-                Ok(out)
-            })
-        })?;
-
-        if outs.is_empty() {
-            return Ok(None);
-        }
-
-        let mut iter = outs.into_iter();
-        let det_cands = iter.next().expect("det_cands");
-        let next_prev_n3 = track_prev_n3.then(|| iter.next().expect("next_prev_n3"));
-        let scores_t = has_ac.then(|| iter.next().expect("policy_scores"));
-        let val_t = (has_ac && !actor_only && !ac_is_q).then(|| iter.next().expect("state_value"));
-
-        // ONE single GPU->CPU batched readback for detections + policy/Q scores + optional value!
-        const W: usize = DETECT_RECORD_WORDS;
-        let (det_cands_slice, cap, row_words) = slice_candidate_prefix(&det_cands, num_anchors)?;
-
-        let mut dl: Vec<&Tensor> = Vec::with_capacity(3);
-        dl.push(&det_cands_slice);
-        if let Some(ref st) = scores_t {
-            dl.push(st);
-        }
-        if let Some(ref vt) = val_t {
-            dl.push(vt);
-        }
-
-        let mut host = folo_gpu::download_many(&gpu_ctx, &dl)?.into_iter();
-        let det_cands_h = host.next().expect("det_cands host").to_vec::<u32>()?;
-        let policy_scores = scores_t
-            .as_ref()
-            .map(|_| host_tensor_to_f32_vec(&host.next().expect("scores host")))
-            .transpose()?;
-        let state_value = val_t
-            .as_ref()
-            .map(|_| -> Result<f32> {
-                Ok(host_tensor_to_f32_vec(&host.next().expect("val host"))?
-                    .first()
-                    .copied()
-                    .unwrap_or(f32::NAN))
-            })
-            .transpose()?;
-
-        let det_n = det_cands_h[0] as usize;
-        ensure_omni!(
-            det_n <= num_anchors,
-            "OmniReflexRunner: detect_candidates reported {det_n} candidates for {num_anchors} anchors"
-        );
-        let tail_h = if det_n > cap {
-            let tail_t = det_cands.narrow(1, row_words, W * (det_n - cap))?;
-            Some(
-                folo_gpu::download_many(&gpu_ctx, &[&tail_t])?
-                    .into_iter()
-                    .next()
-                    .expect("det tail")
-                    .to_vec::<u32>()?,
-            )
-        } else {
-            None
-        };
-        let detections =
-            decode_cands_with_tail(&det_cands_h, tail_h.as_deref(), det_n, cap, head_mode, &self.nms);
-        // Materialize fallible `next_prev_n3` BEFORE mutating `self.tracker`, `self.prev_n3`, or
-        // `self.frame_index` so an error leaves the runner strictly unchanged (transactional).
-        let next_prev_n3_dense = next_prev_n3.as_ref().map(ensure_tight_dense).transpose()?;
-        let tracks = self
-            .tracker
-            .as_mut()
-            .map_or_else(Vec::new, |trk| trk.update(&detections, &[], [img_w as u32, img_h as u32]));
-
-        if let Some(n3) = next_prev_n3_dense {
-            self.prev_n3 = Some(n3);
-        }
-        let frame_index = self.frame_index;
-        self.frame_index = self.frame_index.wrapping_add(1);
-        let used_plan = self.plans.replays() > replays_before;
-
-        Ok(Some(ReflexOutput {
-            frame_index,
-            detections,
-            policy_scores,
-            state_value,
-            is_q_values: ac_is_q,
-            used_prior,
-            used_plan,
-            tracks,
-        }))
     }
 
     fn step_eager<M: OmniModel>(
@@ -711,8 +466,13 @@ impl OmniReflexRunner {
         } else {
             encode_single_frame(model, frame, device, dtype, "OmniReflexRunner::step")?
         };
-        let prior_in = self.resolve_prior_input(omni, device, dtype, h_percept, w_percept)?;
-        let used_prior = prior_in.is_some();
+        let stale_prior = self.is_prior_stale(omni);
+        let prior_in = if stale_prior {
+            None
+        } else {
+            self.resolve_prior_input(omni, device, dtype, h_percept, w_percept)?
+        };
+        let fe = self.reliability_policy.enabled.then(|| image_frame_energy(frame));
         let mem_in = self.resolve_memory_input(omni, ac, device, dtype, h_dyn, w_dyn)?;
         let prev_n3_in = if ac.is_some() {
             self.resolve_prev_n3_input(omni, device, dtype, h_percept, w_percept)?
@@ -722,16 +482,21 @@ impl OmniReflexRunner {
         let eval_o2o = omni.detect_head.head_mode() == HeadMode::O2o;
 
         let _ng = no_grad();
-        let (detections, next_n3, policy_scores, state_value, is_q_values) =
+        let (detections, next_n3, policy_scores, state_value, is_q_values, used_prior, uncertainty) =
             with_autocast(false, || -> Result<_> {
                 let pyr = omni.encoder.forward_neck_inputs_opt(&frame_in, false)?;
                 let neck_raw = omni.neck.forward_from_inputs(&pyr)?;
                 drop(pyr);
 
-                let neck_for_det: OmniNeckFeatures = match (&prior_in, &omni.predictive_gate) {
-                    (Some(p), Some(gate)) => gate.forward(&neck_raw, p)?,
-                    _ => neck_raw.clone(),
-                };
+                let (neck_for_det, used_prior, uncertainty) = fuse_neck_with_reliability_eager(
+                    omni.predictive_gate.as_ref(),
+                    &neck_raw,
+                    prior_in.as_ref(),
+                    &self.reliability_policy,
+                    &mut self.surprise_tracker,
+                    fe,
+                    stale_prior,
+                )?;
 
                 let (head, cls_maps_det) =
                     omni.detect_head.forward_with_cls_maps_mode(&neck_for_det, pixel_hw, true)?;
@@ -747,28 +512,16 @@ impl OmniReflexRunner {
                         mem_in.as_ref(),
                         self.actor_only,
                     )?;
-                    let scores_vec = scores_t.to_device(Device::Cpu)?.to_vec::<f32>()?;
-                    let val_scalar = val_t
-                        .map(|vt| -> Result<f32> {
-                            Ok(vt
-                                .to_device(Device::Cpu)?
-                                .to_vec::<f32>()?
-                                .first()
-                                .copied()
-                                .unwrap_or(f32::NAN))
-                        })
-                        .transpose()?;
-                    (Some(scores_vec), val_scalar, !self.actor_only && actor_critic.config().use_q_critic)
+                    let (scores_vec, val_vec) = download_pair_f32(Some(&scores_t), val_t.as_ref())?;
+                    let val_scalar = val_vec.map(|v| v.first().copied().unwrap_or(f32::NAN));
+                    (scores_vec, val_scalar, !self.actor_only && actor_critic.config().use_q_critic)
                 } else {
                     (None, None, false)
                 };
 
-                let next_n3 = if omni.config().context_len >= 2 {
-                    Some(ensure_tight_dense(&neck_raw.n3)?)
-                } else {
-                    None
-                };
-                Ok((detections, next_n3, scores_opt, val_opt, is_q))
+                let next_n3 =
+                    (omni.config().context_len >= 2).then(|| ensure_tight_dense(&neck_raw.n3)).transpose()?;
+                Ok((detections, next_n3, scores_opt, val_opt, is_q, used_prior, uncertainty))
             })?;
 
         self.prev_n3 = next_n3;
@@ -776,8 +529,7 @@ impl OmniReflexRunner {
             .tracker
             .as_mut()
             .map_or_else(Vec::new, |trk| trk.update(&detections, &[], [img_w as u32, img_h as u32]));
-        let frame_index = self.frame_index;
-        self.frame_index = self.frame_index.wrapping_add(1);
+        let frame_index = self.finish_frame_counters();
         Ok(ReflexOutput {
             frame_index,
             detections,
@@ -787,6 +539,7 @@ impl OmniReflexRunner {
             used_prior,
             used_plan: false,
             tracks,
+            uncertainty,
         })
     }
 }
@@ -806,7 +559,7 @@ fn validate_ac_compat(omni: &FoloOmniModel, ac: &OmniActorCritic, device: Device
     Ok(())
 }
 
-fn eval_reflex_ac(
+pub(super) fn eval_reflex_ac(
     omni: &FoloOmniModel,
     ac: &OmniActorCritic,
     neck_raw: &OmniNeckFeatures,
