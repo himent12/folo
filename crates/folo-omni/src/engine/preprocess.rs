@@ -71,6 +71,14 @@ pub(crate) fn prepare_frame_for_policy<'a>(
     let th = u32::try_from(th_usize)
         .map_err(|_| OmniError::Invalid(format!("{caller}: target height {th_usize} exceeds u32::MAX")))?;
     ensure_omni!(tw > 0 && th > 0, "{caller}: target size {tw}x{th} must be positive");
+    let target_bytes = (tw as usize)
+        .checked_mul(th as usize)
+        .and_then(|p| p.checked_mul(3))
+        .filter(|&bytes| bytes <= isize::MAX as usize)
+        .ok_or_else(|| {
+            OmniError::Invalid(format!("{caller}: target size {tw}x{th}x3 exceeds addressable memory"))
+        })?;
+    let _ = target_bytes;
     validate_rgb_image(frame, caller)?;
 
     if frame.width == tw && frame.height == th {

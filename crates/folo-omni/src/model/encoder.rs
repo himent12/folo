@@ -28,7 +28,8 @@ pub(crate) struct NeckInputs {
 /// Multi-scale feature pyramid emitted by [`OmniPerceptionEncoder`].
 #[derive(Debug, Clone)]
 pub struct PerceptionPyramid {
-    /// Full-resolution stem features `[B, c0, H, W]` (stride 1).
+    /// Full-resolution stem features `[B, c0, H, W]` (stride 1), or the raw input `[B, C_in, H, W]`
+    /// when `spd_stem == true` (which bypasses the stride-1 stem via lossless `2x2` space-to-depth).
     pub s0: Tensor,
     /// Half-resolution stage-1 features `[B, c1, H/2, W/2]` (stride 2).
     pub s1: Tensor,

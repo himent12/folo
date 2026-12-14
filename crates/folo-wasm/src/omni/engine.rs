@@ -144,17 +144,27 @@ impl OmniEngine {
         dispatch_pl!(self, p => *p.temporal.sample_config())
     }
 
-    /// Encode a single RGB [`Image`] (matching `model.config().image_size`) into `[1, C_z, H_op, W_op]`
-    /// on the model's `(device, dtype)`.
-    pub(crate) fn encode_single_frame(&self, frame: &Image) -> Result<Tensor, String> {
+    /// Encode a single RGB [`Image`] into the perception encoder's input space:
+    /// full-resolution `[-1, 1]` RGB when `pixel_perception == true`, otherwise dynamics latent space.
+    pub(crate) fn encode_perception_frame(&self, frame: &Image) -> Result<Tensor, String> {
+        if self.omni_config().pixel_perception {
+            image_to_neg_one_tensor(frame, self.device(), self.dtype()).map_err(err)
+        } else {
+            self.encode_single_frame(frame)
+        }
+    }
+
+    /// Encode a single RGB [`Image`] into `(dynamics_latent, perception_input)` without duplicating
+    /// host-to-device RGB upload when `pixel_perception == true`.
+    pub(crate) fn encode_frame_pair(&self, frame: &Image) -> Result<(Tensor, Tensor), String> {
         let (device, dtype) = (self.device(), self.dtype());
         let neg1 = image_to_neg_one_tensor(frame, device, dtype).map_err(err)?;
         let codec = self.codec();
         if codec.is_pixel_identity() {
-            return Ok(neg1);
+            return Ok((neg1.clone(), neg1));
         }
         let _ng = no_grad();
-        with_autocast(false, || -> Result<Tensor, String> {
+        let lat = with_autocast(false, || -> Result<Tensor, String> {
             let pixels_01 = neg1.add_scalar(1.0).and_then(|t| t.mul_scalar(0.5)).map_err(err)?;
             let mut lat = codec.encode(&pixels_01).map_err(err)?;
             if lat.dtype() != dtype {
@@ -164,7 +174,14 @@ impl OmniEngine {
                 lat = lat.to_device(device).map_err(err)?;
             }
             Ok(lat)
-        })
+        })?;
+        if self.omni_config().pixel_perception { Ok((lat, neg1)) } else { Ok((lat.clone(), lat)) }
+    }
+
+    /// Encode a single RGB [`Image`] (matching `model.config().image_size`) into `[1, C_z, H_op, W_op]`
+    /// on the model's `(device, dtype)`.
+    pub(crate) fn encode_single_frame(&self, frame: &Image) -> Result<Tensor, String> {
+        Ok(self.encode_frame_pair(frame)?.0)
     }
 
     /// Run `sample_next_frame_omni` on the underlying pixel or latent model (used by the non-blocking

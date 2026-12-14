@@ -142,7 +142,7 @@ impl<M: OmniModel> BatchedOmniRolloutEngine<M> {
                     )?
                 } else {
                     run_batched_perception_planned(
-                        omni,
+                        &self.model,
                         &self.perception_plans,
                         &self.externals,
                         &self.state.context,

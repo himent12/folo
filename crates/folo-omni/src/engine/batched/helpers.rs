@@ -9,8 +9,9 @@ use crate::error::{OmniError, Result, ensure_omni};
 use crate::model::{FoloOmniModel, FuturePyramid, PreparedObjectPrior};
 
 use super::super::helpers::{
-    check_wasm_gpu_readback, encode_prev_n3_from_context, ensure_tight_dense, future_pyramid_pixel_hw,
-    make_prev_n3_tag, resolve_restored_prev_n3, tile_batch, validate_prev_n3,
+    check_wasm_gpu_readback, encode_prev_n3_from_context, ensure_tight_dense,
+    extract_perception_context_for_model, future_pyramid_pixel_hw, make_prev_n3_tag,
+    resolve_restored_prev_n3, tile_batch, validate_prev_n3,
 };
 use super::super::rollout::OmniRolloutState;
 use super::super::{OmniModel, cast_dtype, map_future_pyramid, validate_state_common};
@@ -208,8 +209,8 @@ fn unpack_prior_outputs(
 /// Run batched perception + [`crate::ObjectPriorInjector`] + optional pooled object grounding inside
 /// its own cached [`ForwardPlans`] (`perception_plans`).
 #[allow(clippy::too_many_arguments)]
-pub(super) fn run_batched_perception_planned(
-    omni: &FoloOmniModel,
+pub(super) fn run_batched_perception_planned<M: OmniModel>(
+    model: &M,
     perception_plans: &ForwardPlans,
     externals: &[Tensor],
     context: &Tensor,
@@ -218,6 +219,7 @@ pub(super) fn run_batched_perception_planned(
     use_broadcast_root: bool,
     want_grounding: bool,
 ) -> Result<(Option<PreparedObjectPrior>, Option<Tensor>)> {
+    let omni = model.omni_model();
     if omni.object_prior.is_none() {
         return Ok((None, None));
     }
@@ -244,7 +246,7 @@ pub(super) fn run_batched_perception_planned(
         let (prior, next_n3) = if use_broadcast_root && batch_size > 1 {
             let ctx_1 = ins[0].narrow(0, 0, 1)?;
             let pn3_1 = prev_in.map(|p| p.narrow(0, 0, 1)).transpose()?;
-            let pctx_1 = omni.extract_perception_context_with_prev_n3(&ctx_1, pn3_1.as_ref())?;
+            let pctx_1 = extract_perception_context_for_model(model, &ctx_1, pn3_1.as_ref())?;
             let prior_1 = omni
                 .prepare_object_prior(&pctx_1, want_grounding)?
                 .ok_or_else(|| OmniError::Invalid("missing object_prior".into()))?;
@@ -257,7 +259,7 @@ pub(super) fn run_batched_perception_planned(
             };
             (tiled, np3)
         } else {
-            let pctx = omni.extract_perception_context_with_prev_n3(ins[0], prev_in)?;
+            let pctx = extract_perception_context_for_model(model, ins[0], prev_in)?;
             let prior = omni
                 .prepare_object_prior(&pctx, want_grounding)?
                 .ok_or_else(|| OmniError::Invalid("missing object_prior".into()))?;

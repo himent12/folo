@@ -20,11 +20,12 @@ use folo_data::world::Action;
 use folo_data::{Image, Letterbox, LetterboxOptions, letterbox};
 use folo_nn::Module;
 use folo_omni::{
-    FoloOmniModel, LatentOmniModel, OmniModelConfig, OmniReflexRunner, OmniResizePolicy, OmniScale,
-    OmniWeightsMeta, TemporalDetectEngine, load_omni_weights_from_bytes, write_omni_weights_to_bytes,
+    BatchedOmniRolloutEngine, FoloOmniModel, LatentOmniModel, OmniModelConfig, OmniReflexRunner,
+    OmniResizePolicy, OmniRolloutEngine, OmniScale, OmniTrainConfig, OmniTrainer, OmniWeightsMeta,
+    TemporalDetectEngine, load_omni_weights_from_bytes, write_omni_weights_to_bytes,
 };
 use folo_vision::nms::{Detection, NmsConfig};
-use folo_world::{OdeSolver, WorldActionConfig, WorldModel, WorldVae, WorldVaeConfig};
+use folo_world::{OdeSolver, SampleConfig, WorldActionConfig, WorldModel, WorldVae, WorldVaeConfig};
 
 fn make_rgb_image(w: u32, h: u32, phase: u32) -> Image {
     let mut data = Vec::with_capacity((w as usize) * (h as usize) * 3);
@@ -158,6 +159,31 @@ fn spd_stem_and_windowed_attn_grad_check_roundtrip_and_non_square() {
         &opts,
     )
     .unwrap();
+
+    // 5b. Finite-difference gradient check on `predict_velocity_omni` for 64x32 (`attn_window=4`,
+    //     dynamics mid grid is 4x8 -> 2 horizontal windows with both unshifted and shifted layers!).
+    let x_t_gc = Tensor::randn([1, 3, 32, 64], 0.0, 0.3, &mut rng);
+    let ctx_gc = Tensor::randn([1, 3, 32, 64], 0.0, 0.3, &mut rng);
+    let t_gc = Tensor::from_slice(&[0.35f32], [1]).unwrap();
+    let tau_gc = Tensor::from_slice(&[0.0f32], [1]).unwrap();
+    let act_gc = Tensor::from_slice(&[1u32], [1]).unwrap();
+    grad_check_with(
+        |vs| {
+            let out = gc_model
+                .predict_velocity_omni(&vs[0], &ctx_gc, &t_gc, &tau_gc, &act_gc, None, None, true)
+                .map_err(|e| map_err("predict_velocity_omni", e))?;
+            let fp = out.future_pyramid.as_ref().expect("emit_future");
+            out.velocity.square()?.mean_all()?.add(&fp.f3.square()?.mean_all()?)
+        },
+        std::slice::from_ref(&x_t_gc),
+        &opts,
+    )
+    .unwrap();
+
+    // 5c. `context_len == 1` ignores a caller-supplied `prev_n3` (zero `delta_n3`, matching legacy).
+    let bogus_prev = Tensor::ones([1, 1, 1, 1]);
+    let pctx_c1 = gc_model.extract_perception_context_with_prev_n3(&ctx_gc, Some(&bogus_prev)).unwrap();
+    assert!(pctx_c1.delta_n3.to_vec::<f32>().unwrap().iter().all(|&v| v == 0.0));
 }
 
 #[test]
@@ -265,17 +291,148 @@ fn latent_d4_pixel_perception_validation_zero_init_detect_and_roundtrip() {
     };
     assert_bits_eq(&oh.cls_raw, &rh.cls_raw, "pixel_perception roundtrip cls_raw");
 
-    // 6. TemporalDetectEngine + OmniReflexRunner over decoupled LatentOmniModel.
+    // 6. Engines over decoupled `pixel_perception = true` `LatentOmniModel`:
+    //    `detect_image_letterboxed`, `OmniReflexRunner`, `OmniRolloutEngine::step`,
+    //    `BatchedOmniRolloutEngine::step_batch` (both broadcast_root and non-broadcast paths!),
+    //    and `TemporalDetectEngine` (`reset`, `detect_next`, `anticipate`).
+    let img_1080 = make_rgb_image(320, 180, 5);
+    let _ = latent_model.detect_image_letterboxed(&img_1080, &nms, 0.25).unwrap();
+
+    // Direct `FoloOmniModel::predict_velocity_omni(..., cached_ctx=None)` must fail with a clear guard.
+    assert!(
+        latent_model.omni().predict_velocity_omni(&z_t, &z_ctx, &t, &tau, &act, None, None, false).is_err()
+    );
+
     let mut reflex = OmniReflexRunner::new(nms.clone(), 0.25).unwrap();
     let rout = reflex.step(&latent_model, None, &img).unwrap();
     assert_eq!(rout.frame_index, 0);
 
+    let scfg = SampleConfig::new(OdeSolver::Euler, 1).with_deterministic_init(true);
+    let img2 = make_rgb_image(128, 96, 3);
+    let mut r_eng = OmniRolloutEngine::new(
+        LatentOmniModel::new(
+            latent_model.omni().clone_weights().unwrap(),
+            WorldVae::new(
+                WorldVaeConfig::new(4, 4).with_base_channels(16).with_groups(8),
+                &mut Rng::seed(912),
+            )
+            .unwrap(),
+        )
+        .unwrap(),
+        scfg,
+        42,
+    )
+    .unwrap();
+    r_eng.reset_frames(&[img.clone(), img2.clone()], Some(42)).unwrap();
+    let r_step = r_eng.step(&Action::Discrete(1)).unwrap();
+    assert_eq!(r_step.frame.dims(), &[1, 3, 96, 128]);
+    assert!(r_step.future_pyramid.is_some());
+
+    // Batched rollout: both `broadcast_root` (step 0) and non-broadcast (step 1) must decode
+    // perception through RGB (`extract_perception_context_for_model`) without channel mismatch!
+    let mut b_eng = BatchedOmniRolloutEngine::new(
+        LatentOmniModel::new(
+            latent_model.omni().clone_weights().unwrap(),
+            WorldVae::new(
+                WorldVaeConfig::new(4, 4).with_base_channels(16).with_groups(8),
+                &mut Rng::seed(912),
+            )
+            .unwrap(),
+        )
+        .unwrap(),
+        scfg,
+        2,
+        42,
+    )
+    .unwrap();
+    b_eng.reset_from_rollout_state(r_eng.state()).unwrap();
+    let bs0 = b_eng.step_batch(&[Action::Discrete(0), Action::Discrete(1)]).unwrap();
+    assert_eq!(bs0.step, 2);
+    let bs1 = b_eng.step_batch(&[Action::Discrete(1), Action::Discrete(0)]).unwrap();
+    assert_eq!(bs1.step, 3);
+
     let mut tde = TemporalDetectEngine::new(latent_model, nms, 0.25).unwrap();
     let out0 = tde.reset(&img, 42).unwrap();
     assert_eq!(out0.frame_index, 0);
-    let out1 = tde.detect_next(&make_rgb_image(128, 96, 3), Some(&Action::Discrete(1))).unwrap();
+    let out1 = tde.detect_next(&img2, Some(&Action::Discrete(1))).unwrap();
     assert_eq!(out1.frame_index, 1);
     assert!(out1.used_prior);
+    let ant = tde.anticipate(&[Action::Discrete(0), Action::Discrete(1)]).unwrap();
+    assert_eq!(ant.len(), 2);
+
+    // 7. Latent trainer guards for `pixel_perception = true`: rejects `obj_flow_weight > 0` /
+    //    `future_feat_weight > 0` and succeeds cleanly for `WorldSelfSupervised` with
+    //    `object_prior = false, obj_flow_weight = 0, future_feat_weight = 0`.
+    let ds_dir = folo_test_support::TestDir::new("res-scaling-latent-pp");
+    folo_data::world::write_world_synth(
+        &folo_data::world::WorldSynthConfig {
+            environment: "arena".into(),
+            episodes: 1,
+            val_fraction: 0.0,
+            resolution: [128, 96],
+            max_steps: 3,
+            seed: 915,
+            include_boxes: false,
+            ..folo_data::world::WorldSynthConfig::default()
+        },
+        ds_dir.path(),
+    )
+    .unwrap();
+    let train_ds: std::sync::Arc<dyn folo_data::world::WorldDataset> =
+        std::sync::Arc::new(folo_data::world::open_world(ds_dir.path()).unwrap().train);
+    let pp_ws_cfg = OmniModelConfig::new(
+        OmniScale::TinyTest,
+        [128, 96],
+        4,
+        2,
+        WorldActionConfig::Discrete { num_actions: 9 },
+    )
+    .with_latent(4, 4)
+    .with_pixel_perception(true)
+    .with_object_prior(false)
+    .with_spd_stem(true)
+    .with_attn_window(4)
+    .with_max_grid_hw(4);
+    let vae_cfg = WorldVaeConfig::new(4, 4).with_base_channels(16).with_groups(8);
+    let vae_tr = WorldVae::new(vae_cfg.clone(), &mut Rng::seed(916)).unwrap();
+    let bad_tcfg = OmniTrainConfig {
+        mode: folo_api::OmniTrainMode::WorldSelfSupervised,
+        epochs: 1,
+        batch_size: 1,
+        use_ema: false,
+        val_every: 0,
+        terminal_oversample: 1,
+        sample: scfg,
+        ..OmniTrainConfig::default()
+    };
+    // Default objective has obj_flow_weight > 0 and future_feat_weight > 0 -> must reject cleanly.
+    assert!(
+        OmniTrainer::new_latent(
+            FoloOmniModel::new(pp_ws_cfg.clone(), &mut Rng::seed(917)).unwrap(),
+            WorldVae::new(vae_cfg, &mut Rng::seed(916)).unwrap(),
+            train_ds.clone(),
+            None,
+            bad_tcfg.clone(),
+            None,
+        )
+        .is_err()
+    );
+    let mut ok_tcfg = bad_tcfg;
+    ok_tcfg.objective.obj_flow_weight = 0.0;
+    ok_tcfg.objective.future_feat_weight = 0.0;
+    ok_tcfg.objective.perceptual_loss_weight = 0.0;
+    let mut tr = OmniTrainer::new_latent(
+        FoloOmniModel::new(pp_ws_cfg, &mut Rng::seed(917)).unwrap(),
+        vae_tr,
+        train_ds,
+        None,
+        ok_tcfg,
+        None,
+    )
+    .unwrap();
+    let step_sum = tr.run_steps(1, None, None).unwrap();
+    assert_eq!(step_sum.steps_completed, 1);
+    assert!(step_sum.final_train_loss.total.is_finite());
 }
 
 #[test]
@@ -319,13 +476,15 @@ fn letterbox_unletterbox_streaming_1080p_and_720p_coordinate_roundtrip() {
     let mut reflex_stretch =
         OmniReflexRunner::new(nms.clone(), 0.25).unwrap().with_resize_policy(OmniResizePolicy::Stretch);
     let r_str = reflex_stretch.step(&model, None, &img_720).unwrap();
-    assert!(!r_str.detections.is_empty());
-    assert!(
-        r_str
-            .detections
-            .iter()
-            .all(|d| d.bbox.x1 >= 0.0 && d.bbox.y1 >= 0.0 && d.bbox.x2 <= 1280.0 && d.bbox.y2 <= 720.0)
-    );
+    let raw_str_720 = model.detect_image(&folo_data::resize::resize(&img_720, 128, 96), &nms, 0.25).unwrap();
+    let lb_str_720 = Letterbox {
+        orig: [1280, 720],
+        resized: [128, 96],
+        out: [128, 96],
+        ratio: [128.0 / 1280.0, 96.0 / 720.0],
+        pad: [0.0, 0.0],
+    };
+    assert_dets_match_unmapped(&r_str.detections, &raw_str_720, &lb_str_720, "reflex stretch 720p exact");
 
     // 3. TemporalDetectEngine: Strict rejects 1080p; Letterbox accepts 1080p + 720p and unmaps
     // BOTH `detections` and `anticipated_detections` (plus `anticipate()`) exactly!
@@ -361,4 +520,16 @@ fn letterbox_unletterbox_streaming_1080p_and_720p_coordinate_roundtrip() {
 
     let lb_ant = tde_lb.anticipate(&[Action::Discrete(2)]).unwrap();
     assert_dets_match_unmapped(&lb_ant[0].detections, &raw_ant[0].detections, &lb_720, "tde anticipate 720p");
+
+    // Mid-stream transition back to native model resolution (128x96) must clear `last_letterbox` (`None`).
+    let native_img = make_rgb_image(128, 96, 9);
+    let raw_t2 = tde_raw.detect_next(&native_img, Some(&Action::Discrete(0))).unwrap();
+    let lb_t2 = tde_lb.detect_next(&native_img, Some(&Action::Discrete(0))).unwrap();
+    assert_eq!(lb_t2.detections.len(), raw_t2.detections.len());
+    for (g, r) in lb_t2.detections.iter().zip(&raw_t2.detections) {
+        assert!((g.bbox.x1 - r.bbox.x1).abs() < 1e-4 && (g.bbox.y2 - r.bbox.y2).abs() < 1e-4);
+    }
+    let raw_ant2 = tde_raw.anticipate(&[Action::Discrete(1)]).unwrap();
+    let lb_ant2 = tde_lb.anticipate(&[Action::Discrete(1)]).unwrap();
+    assert_eq!(lb_ant2[0].detections.len(), raw_ant2[0].detections.len());
 }

@@ -454,13 +454,14 @@ impl OmniTrainer {
         let mut sum_det = 0.0f64;
         let mut total_n = 0u64;
 
+        let encode_for_vision = vae.filter(|_| !mcfg.pixel_perception);
         for chunk in selected.chunks(chunk_size) {
             let b_n = chunk.len();
             let mut planar = Vec::with_capacity(b_n * 3 * (target_w as usize) * (target_h as usize));
             let mut chunk_targets = Vec::with_capacity(b_n);
             for (ep, fi, tgt) in chunk {
                 let img = fit_frame(vds.get_frame(*ep, *fi)?, target_size);
-                if vae.is_some() {
+                if encode_for_vision.is_some() {
                     append_image_planar_lut(&img, &U8_TO_ZERO_ONE, &mut planar)?;
                 } else {
                     append_image_planar_lut(&img, &U8_TO_NEG_ONE_ONE, &mut planar)?;
@@ -471,7 +472,7 @@ impl OmniTrainer {
             if !self.cfg.device.is_cpu() {
                 imgs = imgs.to_device(self.cfg.device)?;
             }
-            let model_in = if let Some(v) = vae { v.encode(&imgs)? } else { imgs };
+            let model_in = if let Some(v) = encode_for_vision { v.encode(&imgs)? } else { imgs };
             let (loss, head) = self.objective.compute_vision_only_targets_with_head(
                 eval_model,
                 &model_in,

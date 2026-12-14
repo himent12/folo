@@ -389,6 +389,12 @@ impl OmniObjective {
         let need_future_det = cfg.future_det_weight > 0.0 && next_boxes.is_some();
         let need_temporal_det =
             cfg.temporal_det_weight > 0.0 && next_boxes.is_some() && mcfg.predictive_fusion;
+        let need_perceptual = cfg.perceptual_loss_weight > 0.0 && teacher.is_some();
+        ensure_omni!(
+            !(mcfg.pixel_perception
+                && (need_perception || need_future_feat || need_temporal_det || need_perceptual)),
+            "OmniObjective: pixel_perception=true expects full-resolution RGB inputs for encoder/neck perception; latent-only objective steps require object_prior=false, obj_flow_weight=0, future_feat_weight=0, perceptual_loss_weight=0, and no box/temporal-detection terms"
+        );
         let need_prev_n3_det = need_temporal_det
             && cfg.context_corrupt_prob > 0.0
             && cfg.temporal_corrupt_prob > 0.0

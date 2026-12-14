@@ -332,7 +332,9 @@ impl OmniTrainer {
         loss_scale_factor: f32,
         o2m_w: f32,
     ) -> Result<PendingMicrobatchLoss> {
-        let model_in = if let Some(ref vae) = self.vae {
+        let model_in = if let Some(ref vae) = self.vae
+            && !self.model.config().pixel_perception
+        {
             let [_, _, h, w] = batch.shape;
             let max_enc = auto_latent_encode_batch(vae, [w as u32, h as u32]);
             encode_vision_batch_chunked(vae, batch, self.cfg.device, max_enc)?

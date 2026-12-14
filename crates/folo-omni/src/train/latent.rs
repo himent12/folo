@@ -613,8 +613,13 @@ fn validate_latent_train_common(
     cfg.validate(mcfg)?;
     validate_latent_omni_vae_compat(mcfg, vae, caller)?;
     ensure_omni!(
-        !(mcfg.pixel_perception && (cfg.mode == OmniTrainMode::Joint || mcfg.object_prior)),
-        "{caller}: pixel_perception=true requires full-res RGB frames for perception/object_prior; pre-encoded latent-only training only supports WorldSelfSupervised with object_prior=false"
+        !(mcfg.pixel_perception
+            && (cfg.mode == OmniTrainMode::Joint
+                || mcfg.object_prior
+                || cfg.objective.obj_flow_weight > 0.0
+                || cfg.objective.future_feat_weight > 0.0
+                || cfg.objective.perceptual_loss_weight > 0.0)),
+        "{caller}: pixel_perception=true requires full-res RGB frames for perception/object_prior/pseudo-saliency/JEPA/perceptual losses; pre-encoded latent-only training only supports WorldSelfSupervised with object_prior=false, obj_flow_weight=0, future_feat_weight=0, and perceptual_loss_weight=0"
     );
     ensure_omni!(
         !cfg.augment.hsv.iter().any(|&g| g > 0.0),

@@ -230,9 +230,9 @@ pub(super) fn init_gpu_temporal_state(
         #[cfg(not(target_arch = "wasm32"))]
         let pixel_hw = [omni.config().image_size[1], omni.config().image_size[0]];
 
-        let frame_latent = engine.encode_single_frame(frame)?;
+        let (frame_latent, perception_in) = engine.encode_frame_pair(frame)?;
         let (_, _, h, w) = frame_latent.dims4().map_err(err)?;
-        let pyr = omni.encoder.forward(&frame_latent).map_err(err)?;
+        let pyr = omni.encoder.forward(&perception_in).map_err(err)?;
         let neck_raw = omni.neck.forward(&pyr).map_err(err)?;
         #[cfg(not(target_arch = "wasm32"))]
         let (cur_head, cls_maps_det) = {
@@ -339,12 +339,12 @@ fn gpu_temporal_step(
         let context_len = omni.config().context_len;
         let use_history = engine.supports_action_history() && context_len > 1;
 
-        let frame_latent = engine.encode_single_frame(frame)?;
+        let (frame_latent, perception_in) = engine.encode_frame_pair(frame)?;
         let prev_action_t = prev_action
             .map(|act| encode_action_tensor(&omni.config().action, act, use_history, dtype, device))
             .transpose()?;
 
-        let pyr = omni.encoder.forward(&frame_latent).map_err(err)?;
+        let pyr = omni.encoder.forward(&perception_in).map_err(err)?;
         let neck_raw = omni.neck.forward(&pyr).map_err(err)?;
         let (neck_for_det, used_prior) =
             match (use_predictive_fusion, &omni.predictive_gate, &prev.pending_prior) {
@@ -605,5 +605,74 @@ fn encode_action_tensor(
             Ok(t)
         }
         _ => Err(format!("action {action:?} does not match model action config {cfg:?}")),
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use folo_core::rng::Rng;
+    use folo_data::Image;
+    use folo_data::world::Action;
+    use folo_omni::{FoloOmniModel, LatentOmniModel, OmniModelConfig, OmniScale};
+    use folo_world::{OdeSolver, SampleConfig, WorldActionConfig, WorldVae, WorldVaeConfig};
+
+    use super::{OmniEngine, gpu_temporal_step, init_gpu_temporal_state};
+    use crate::runtime::SharedModel;
+
+    fn test_rgb(w: u32, h: u32, phase: u32) -> Image {
+        let mut data = Vec::with_capacity((w as usize) * (h as usize) * 3);
+        for y in 0..h {
+            for x in 0..w {
+                data.push(((x * 5 + phase * 17) & 0xFF) as u8);
+                data.push(((y * 7 + phase * 23) & 0xFF) as u8);
+                data.push((((x + y) * 3 + phase * 11) & 0xFF) as u8);
+            }
+        }
+        Image { width: w, height: h, data }
+    }
+
+    #[test]
+    fn pixel_perception_latent_model_runs_perception_and_temporal_steps_in_wasm_engine() {
+        let cfg = OmniModelConfig::new(
+            OmniScale::TinyTest,
+            [128, 96],
+            3,
+            2,
+            WorldActionConfig::Discrete { num_actions: 4 },
+        )
+        .with_class_names(vec!["a".into(), "b".into(), "c".into()])
+        .with_latent(4, 4)
+        .with_pixel_perception(true)
+        .with_spd_stem(true)
+        .with_attn_window(4)
+        .with_max_grid_hw(4)
+        .with_object_prior(true)
+        .with_predictive_fusion(true);
+        let omni = FoloOmniModel::new(cfg, &mut Rng::seed(951)).unwrap();
+        let vae = WorldVae::new(
+            WorldVaeConfig::new(4, 4).with_base_channels(16).with_groups(8),
+            &mut Rng::seed(952),
+        )
+        .unwrap();
+        let latent = LatentOmniModel::new(omni, vae).unwrap();
+        let scfg = SampleConfig::new(OdeSolver::Euler, 1).with_deterministic_init(true);
+        let engine = OmniEngine::latent(SharedModel::new(latent), scfg, 19).unwrap();
+
+        let f0 = test_rgb(128, 96, 1);
+        let f1 = test_rgb(128, 96, 2);
+
+        // Single-frame perception path (`detect_rgba`) uses RGB input, NOT 4-channel VAE latents.
+        let px = engine.encode_perception_frame(&f0).unwrap();
+        assert_eq!(px.dims(), &[1, 3, 96, 128]);
+        let (head, _, _) = engine.omni_model().forward_vision(&px).unwrap();
+        assert_eq!(head.box_raw.dims()[2], 12 * 16 + 6 * 8 + 3 * 4);
+
+        // WebGPU temporal reset and step paths feed RGB to encoder and d4 latents to dynamics.
+        let (st0, _, _, _, _) = init_gpu_temporal_state(&engine, &f0, 19).unwrap();
+        assert_eq!(st0.context.dims(), &[1, 8, 24, 32]);
+        let (st1, used_prior, _, _, _, _) =
+            gpu_temporal_step(&engine, &st0, &f1, Some(&Action::Discrete(1)), true, &scfg).unwrap();
+        assert!(used_prior);
+        assert_eq!(st1.context.dims(), &[1, 8, 24, 32]);
     }
 }

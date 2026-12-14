@@ -422,10 +422,14 @@ impl FoloOmniModel {
 
         let ctx_cast = ops::match_dtype(context, self.weight_dtype())?;
         let c_last = if l >= 2 { ctx_cast.narrow(1, c_in * (l - 1), c_in)? } else { ctx_cast.clone() };
-        let c_prev =
-            if l >= 2 && prev_n3.is_none() { Some(ctx_cast.narrow(1, c_in * (l - 2), c_in)?) } else { None };
+        let eff_prev_n3 = if l >= 2 { prev_n3 } else { None };
+        let c_prev = if l >= 2 && eff_prev_n3.is_none() {
+            Some(ctx_cast.narrow(1, c_in * (l - 2), c_in)?)
+        } else {
+            None
+        };
         let _ = b;
-        self.extract_perception_context_from_frames(&c_last, c_prev.as_ref(), prev_n3)
+        self.extract_perception_context_from_frames(&c_last, c_prev.as_ref(), eff_prev_n3)
     }
 
     /// Extract [`OmniPerceptionContext`] directly from perception-space `c_last` (`[B, C_in, H, W]`)
@@ -535,6 +539,10 @@ impl FoloOmniModel {
         let ctx = match cached_ctx {
             Some(c) => c,
             None => {
+                ensure_omni!(
+                    !self.config.pixel_perception,
+                    "FoloOmniModel::eval_object_prior: pixel_perception=true requires precomputed cached_ctx from full-resolution RGB frames (or calling through LatentOmniModel)"
+                );
                 owned = self.extract_perception_context(context)?;
                 &owned
             }

@@ -102,7 +102,7 @@ impl OmniRuntime {
             let class_names = inner.engine.omni_config().class_names.clone();
             let device_str = inner.engine.device().to_string();
             let _ng = no_grad();
-            let x = inner.engine.encode_single_frame(&fitted)?;
+            let x = inner.engine.encode_perception_frame(&fitted)?;
             let (head, _, _) = inner.engine.omni_model().forward_vision(&x).map_err(err)?;
             if self.gpu.is_some() {
                 (model_size, class_names, device_str, None, Some(PreparedHead::from_head_v2(head)?))
