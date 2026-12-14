@@ -28,8 +28,9 @@ use corrupt::{
     corrupt_target_frames_with_boxes_in_space_mask_opts,
 };
 pub use corrupt::{
-    corrupt_target_frames, corrupt_target_frames_with_boxes, corrupt_target_frames_with_boxes_in_space,
-    corrupt_target_frames_with_small_entity_knockout,
+    corrupt_span_with_fixed_rects, corrupt_target_frames, corrupt_target_frames_with_boxes,
+    corrupt_target_frames_with_boxes_in_space, corrupt_target_frames_with_small_entity_knockout,
+    frame_box_to_occlusion_rect,
 };
 pub use flow_losses::{
     jepa_future_feat_loss, laplacian_pyramid_flow_loss, scale_grad, scale_perception_ctx_grad,
@@ -57,7 +58,16 @@ use temporal::{
 };
 
 use crate::error::{OmniError, Result, ensure_omni};
-use crate::model::{FoloOmniModel, OmniNeckFeatures, OmniVelocityOpts};
+use crate::model::{FoloOmniModel, FuturePyramid, OmniNeckFeatures, OmniVelocityOpts};
+
+/// Per-step fixed-rect `x1` occlusion overlay supplied by BPTT sustained-occlusion spans so
+/// `TemporalOcclusionTraining` masks the exact target entity in `x1_corrupt` while leaving clean
+/// `x1` untouched for Rectified Flow, Self-Perceptual, and JEPA targets.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+pub(crate) struct SpanOcclusionOverride<'a> {
+    pub(crate) x1_rects: &'a [Option<[usize; 4]>],
+    pub(crate) pixel_fill: f32,
+}
 
 fn parse_vision_targets(
     model: &FoloOmniModel,
@@ -309,6 +319,46 @@ impl OmniObjective {
         det_loss_scale: f32,
         prev_n3_reuse: Option<(&Tensor, &[bool])>,
         want_perception_reuse: bool,
+        rng: &mut Rng,
+    ) -> Result<(OmniLossTensors, Option<Tensor>, Option<StepPerceptionReuse>)> {
+        self.compute_joint_step_tensors_with_reuse_and_span(
+            model,
+            teacher,
+            x1,
+            context,
+            action,
+            reward_target,
+            done_target,
+            cur_boxes,
+            next_boxes,
+            memory,
+            o2m_w,
+            det_loss_scale,
+            prev_n3_reuse,
+            want_perception_reuse,
+            None,
+            rng,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn compute_joint_step_tensors_with_reuse_and_span(
+        &self,
+        model: &FoloOmniModel,
+        teacher: Option<&FoloOmniModel>,
+        x1: &Tensor,
+        context: &Tensor,
+        action: &Tensor,
+        reward_target: Option<&Tensor>,
+        done_target: Option<&Tensor>,
+        cur_boxes: Option<&[Vec<FrameBox>]>,
+        next_boxes: Option<&[Vec<FrameBox>]>,
+        memory: Option<&Tensor>,
+        o2m_w: f32,
+        det_loss_scale: f32,
+        prev_n3_reuse: Option<(&Tensor, &[bool])>,
+        want_perception_reuse: bool,
+        span_override: Option<&SpanOcclusionOverride<'_>>,
         rng: &mut Rng,
     ) -> Result<(OmniLossTensors, Option<Tensor>, Option<StepPerceptionReuse>)> {
         let mcfg = model.config();
@@ -619,7 +669,7 @@ impl OmniObjective {
                     (None, None, ctx_noisy.clone(), false)
                 };
 
-                let (detached_prior, causal_x1_hat_hi) = compute_temporal_prior_and_high_t_causal(
+                let (temporal_prior, causal_x1_hat_hi) = compute_temporal_prior_and_high_t_causal(
                     model,
                     &ctx_noisy,
                     &ctx_for_temporal,
@@ -630,6 +680,8 @@ impl OmniObjective {
                     &tau_dev,
                     &action_in,
                     memory,
+                    cfg.temporal_prior_grad,
+                    cfg.prior_grad_scale,
                     emit_future,
                     &high_t_idx,
                     b,
@@ -638,7 +690,7 @@ impl OmniObjective {
                     w,
                     device,
                 )?;
-                let (x1_corrupt, corrupted_mask) = match x1_sel_opt {
+                let (mut x1_corrupt, mut corrupted_mask) = match x1_sel_opt {
                     Some(ref x1_sel) => corrupt_frames_selected_in_space_mask_opts(
                         &x1_f32,
                         next_boxes,
@@ -656,9 +708,33 @@ impl OmniObjective {
                         rng,
                     )?,
                 };
+                if let Some(ov) = span_override {
+                    let slot_masks: Vec<Vec<bool>> = ov.x1_rects.iter().map(|r| vec![r.is_some()]).collect();
+                    let (masked_x1, did_span) = corrupt_span_with_fixed_rects(
+                        &x1_corrupt,
+                        c,
+                        ov.x1_rects,
+                        &slot_masks,
+                        !mcfg.latent_space,
+                        ov.pixel_fill,
+                    )?;
+                    if did_span {
+                        x1_corrupt = masked_x1;
+                        for (bi, r) in ov.x1_rects.iter().enumerate() {
+                            if r.is_some() {
+                                corrupted_mask[bi] = true;
+                            }
+                        }
+                    }
+                }
                 let (head, neck_raw) =
-                    model.forward_vision_with_prior_raw_neck(&x1_corrupt, &detached_prior)?;
-                (Some(head), Some(detached_prior), causal_x1_hat_hi, Some((neck_raw, corrupted_mask)))
+                    model.forward_vision_with_prior_raw_neck(&x1_corrupt, &temporal_prior)?;
+                let temporal_prior_det = FuturePyramid {
+                    f3: temporal_prior.f3.detach(),
+                    f4: temporal_prior.f4.detach(),
+                    f5: temporal_prior.f5.detach(),
+                };
+                (Some(head), Some(temporal_prior_det), causal_x1_hat_hi, Some((neck_raw, corrupted_mask)))
             } else {
                 (None, None, None, None)
             };

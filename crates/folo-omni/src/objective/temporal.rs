@@ -4,6 +4,7 @@
 use folo_core::{DType, Device, Tensor, no_grad, with_autocast};
 use folo_vision::model::v2::HeadOutputV2;
 
+use super::flow_losses::scale_perception_ctx_grad;
 use super::loss_helpers::{match_dtype, to_device_f32};
 use crate::error::Result;
 use crate::model::encoder::NeckInputs;
@@ -107,6 +108,17 @@ fn merge_perception_ctx_no_grad(
         let c1 = match_dtype(&corr.detach(), c0.dtype())?;
         Ok(Tensor::cat(&[c0, c1], 0)?.index_select(0, &m_idx)?)
     })
+}
+
+fn merge_perception_ctx_live(
+    clean_full: &OmniPerceptionContext,
+    corrupt_sub: &OmniPerceptionContext,
+    corrupt_lanes: &[u32],
+    batch: usize,
+    device: Device,
+) -> Result<OmniPerceptionContext> {
+    let m_idx = override_merge_idx(corrupt_lanes, batch, device)?;
+    clean_full.try_zip_map(corrupt_sub, |clean, corr| merge_amp_safe(clean, corr, &m_idx, device))
 }
 
 /// Extract [`OmniPerceptionContext`], optional current-frame [`HeadOutputV2`], and optional
@@ -219,12 +231,20 @@ pub(super) fn extract_perception_and_optional_head(
     Ok((ctx, head_opt, prev_n3_det))
 }
 
-/// Build the strictly causal `no_grad` `t = 0, z0 = 0` temporal [`FuturePyramid`] AND (whenever
+/// Build the strictly causal `t = 0, z0 = 0` temporal [`FuturePyramid`] AND (whenever
 /// `emit_future && !high_t_idx.is_empty()`) fuse causal high-`t` velocity decoding:
 ///
+/// - When `temporal_prior_grad == false`, executes completely under `no_grad()` and returns a
+///   detached [`FuturePyramid`] (legacy bit-identical parity).
+/// - When `temporal_prior_grad == true`, removes the `no_grad()` wall on the causal `t = 0, z0 = 0`
+///   temporal prior pass (scaling Vision → World perception gradients via
+///   [`scale_perception_ctx_grad`] by `prior_grad_scale`, still guaranteeing strictly ZERO `x1`
+///   leakage) so `temporal_det_loss` backpropagates directly into `SpatialMemoryCell`,
+///   `OmniDynamicsCore`, and `FuturePyramidAdapter` (while `causal_x1_hat_hi` remains strictly
+///   detached).
 /// - **Subset-only context-corruption perception**: when `ctx_corrupted` is true, runs
 ///   `extract_perception_context_with_prev_n3` ONLY on the `K_ctx` corrupted lanes (reusing
-///   detached `prev_n3_det` so `c_prev` is never re-encoded) and merges with detached clean
+///   detached `prev_n3_det` so `c_prev` is never re-encoded) and merges with clean
 ///   `perception_ctx` on the remaining `B - K_ctx` lanes.
 /// - **Clean/corrupt `high_t` split**: runs the fused `predict_future_pyramid_and_subset_velocity`
 ///   pass for all `clean_high_t` lanes (`!ctx_sel[i]`) inside the temporal pass with zero extra
@@ -241,6 +261,8 @@ pub(super) fn compute_temporal_prior_and_high_t_causal(
     tau_dev: &Tensor,
     action_in: &Tensor,
     memory: Option<&Tensor>,
+    temporal_prior_grad: bool,
+    prior_grad_scale: f32,
     emit_future: bool,
     high_t_idx: &[u32],
     batch: usize,
@@ -250,31 +272,54 @@ pub(super) fn compute_temporal_prior_and_high_t_causal(
     device: Device,
 ) -> Result<(FuturePyramid, Option<Tensor>)> {
     let mcfg = model.config();
-    let _ng = no_grad();
+    let _ng_opt = (!temporal_prior_grad).then(no_grad);
     let z0_det = Tensor::zeros_with([batch, channels, h, w], DType::F32, device)?;
     let t_zero = Tensor::zeros_with([batch], DType::F32, device)?;
-    let mem_det = memory.map(Tensor::detach);
+    let mem_det_holder = (!temporal_prior_grad).then(|| memory.map(Tensor::detach)).flatten();
+    let mem_in = if temporal_prior_grad { memory } else { mem_det_holder.as_ref() };
 
-    // 1. Resolve detached perception context for `ctx_for_temporal` (corrupted subset only!).
-    let pctx_det = if !mcfg.object_prior {
+    // 1. Resolve perception context for `ctx_for_temporal` (corrupted subset only!).
+    let pctx_in = if !mcfg.object_prior {
         None
+    } else if !temporal_prior_grad || prior_grad_scale == 0.0 {
+        let _ng = no_grad();
+        if ctx_corrupted {
+            let sel_mask = ctx_sel.expect("ctx_corrupted implies ctx_sel");
+            let corr_lanes: Vec<u32> =
+                sel_mask.iter().enumerate().filter_map(|(bi, &s)| s.then_some(bi as u32)).collect();
+            let k_ctx = corr_lanes.len();
+            if k_ctx == batch {
+                Some(model.extract_perception_context_with_prev_n3(ctx_for_temporal, prev_n3_det)?)
+            } else {
+                let idx_dev = u32_idx_on(&corr_lanes, device)?;
+                let ctx_sub = ctx_for_temporal.index_select(0, &idx_dev)?;
+                let prev_n3_sub = prev_n3_det.map(|p| p.index_select(0, &idx_dev)).transpose()?;
+                let corr_pctx =
+                    model.extract_perception_context_with_prev_n3(&ctx_sub, prev_n3_sub.as_ref())?;
+                let clean_full = perception_ctx.expect("perception_ctx extracted when object_prior");
+                Some(merge_perception_ctx_no_grad(clean_full, &corr_pctx, &corr_lanes, batch, device)?)
+            }
+        } else {
+            perception_ctx.map(detach_perception_ctx)
+        }
     } else if ctx_corrupted {
         let sel_mask = ctx_sel.expect("ctx_corrupted implies ctx_sel");
         let corr_lanes: Vec<u32> =
             sel_mask.iter().enumerate().filter_map(|(bi, &s)| s.then_some(bi as u32)).collect();
         let k_ctx = corr_lanes.len();
-        if k_ctx == batch {
-            Some(model.extract_perception_context_with_prev_n3(ctx_for_temporal, prev_n3_det)?)
+        let raw_pctx = if k_ctx == batch {
+            model.extract_perception_context_with_prev_n3(ctx_for_temporal, prev_n3_det)?
         } else {
             let idx_dev = u32_idx_on(&corr_lanes, device)?;
             let ctx_sub = ctx_for_temporal.index_select(0, &idx_dev)?;
             let prev_n3_sub = prev_n3_det.map(|p| p.index_select(0, &idx_dev)).transpose()?;
             let corr_pctx = model.extract_perception_context_with_prev_n3(&ctx_sub, prev_n3_sub.as_ref())?;
             let clean_full = perception_ctx.expect("perception_ctx extracted when object_prior");
-            Some(merge_perception_ctx_no_grad(clean_full, &corr_pctx, &corr_lanes, batch, device)?)
-        }
+            merge_perception_ctx_live(clean_full, &corr_pctx, &corr_lanes, batch, device)?
+        };
+        Some(scale_perception_ctx_grad(&raw_pctx, prior_grad_scale)?)
     } else {
-        perception_ctx.map(detach_perception_ctx)
+        perception_ctx.map(|p| scale_perception_ctx_grad(p, prior_grad_scale)).transpose()?
     };
 
     // 2. Partition `high_t_idx` into clean vs context-corrupted lanes for zero-waste decoding.
@@ -293,10 +338,10 @@ pub(super) fn compute_temporal_prior_and_high_t_causal(
             &t_zero,
             tau_dev,
             action_in,
-            mem_det.as_ref(),
-            pctx_det.as_ref(),
+            mem_in,
+            pctx_in.as_ref(),
         )?;
-        return Ok((detach_fp(fp), None));
+        return Ok((if temporal_prior_grad { fp } else { detach_fp(fp) }, None));
     }
 
     let (fp, vel_clean_hi) = model.predict_future_pyramid_and_subset_velocity(
@@ -305,72 +350,75 @@ pub(super) fn compute_temporal_prior_and_high_t_causal(
         &t_zero,
         tau_dev,
         action_in,
-        mem_det.as_ref(),
-        pctx_det.as_ref(),
+        mem_in,
+        pctx_in.as_ref(),
         &clean_high_t,
     )?;
-    let clamp_vel = |vel: &Tensor| -> Result<Tensor> {
-        with_autocast(false, || -> Result<Tensor> {
-            let v = match_dtype(vel, DType::F32)?;
-            Ok(if mcfg.latent_space { v } else { v.clamp(-1.0, 1.0)? }.detach())
-        })
-    };
-    let x1_hat_clean = clamp_vel(&vel_clean_hi)?;
-
-    let causal_x1_hat_hi = if corrupt_high_t.is_empty() {
-        x1_hat_clean
-    } else {
-        let k_ch = corrupt_high_t.len();
-        let ch_idx = u32_idx_on(&corrupt_high_t, device)?;
-        let z0_ch = Tensor::zeros_with([k_ch, channels, h, w], DType::F32, device)?;
-        let t_zero_ch = Tensor::zeros_with([k_ch], DType::F32, device)?;
-        let ctx_ch = ctx_noisy.index_select(0, &ch_idx)?;
-        let tau_ch = tau_dev.index_select(0, &ch_idx)?;
-        let act_ch = action_in.index_select(0, &ch_idx)?;
-        let mem_ch = mem_det.as_ref().map(|m| m.index_select(0, &ch_idx)).transpose()?;
-        let pctx_ch = if mcfg.object_prior {
-            perception_ctx.map(|p| select_perception_ctx_no_grad(p, &ch_idx, k_ch, batch)).transpose()?
-        } else {
-            None
-        };
-        let vel_corr = model
-            .predict_velocity_omni_opts(
-                &z0_ch,
-                &ctx_ch,
-                &t_zero_ch,
-                &tau_ch,
-                &act_ch,
-                mem_ch.as_ref(),
-                pctx_ch.as_ref(),
-                OmniVelocityOpts { emit_future: false, compute_reward_done: false },
-            )?
-            .velocity;
-        let x1_hat_corr = clamp_vel(&vel_corr)?;
-
-        let sel_mask = ctx_sel.expect("ctx_corrupted implies ctx_sel");
-        let n_clean = clean_high_t.len() as u32;
-        let (mut ci, mut di) = (0u32, 0u32);
-        let order: Vec<u32> = high_t_idx
-            .iter()
-            .map(|&lane| {
-                if !sel_mask[lane as usize] {
-                    let o = ci;
-                    ci += 1;
-                    o
-                } else {
-                    let o = n_clean + di;
-                    di += 1;
-                    o
-                }
+    let causal_x1_hat_hi = {
+        let _ng_hi = no_grad();
+        let clamp_vel = |vel: &Tensor| -> Result<Tensor> {
+            with_autocast(false, || -> Result<Tensor> {
+                let v = match_dtype(vel, DType::F32)?;
+                Ok(if mcfg.latent_space { v } else { v.clamp(-1.0, 1.0)? }.detach())
             })
-            .collect();
-        let ord_idx = u32_idx_on(&order, device)?;
-        with_autocast(false, || -> Result<Tensor> {
-            Ok(Tensor::cat(&[x1_hat_clean, x1_hat_corr], 0)?.index_select(0, &ord_idx)?.detach())
-        })?
+        };
+        let x1_hat_clean = clamp_vel(&vel_clean_hi)?;
+
+        if corrupt_high_t.is_empty() {
+            x1_hat_clean
+        } else {
+            let k_ch = corrupt_high_t.len();
+            let ch_idx = u32_idx_on(&corrupt_high_t, device)?;
+            let z0_ch = Tensor::zeros_with([k_ch, channels, h, w], DType::F32, device)?;
+            let t_zero_ch = Tensor::zeros_with([k_ch], DType::F32, device)?;
+            let ctx_ch = ctx_noisy.index_select(0, &ch_idx)?;
+            let tau_ch = tau_dev.index_select(0, &ch_idx)?;
+            let act_ch = action_in.index_select(0, &ch_idx)?;
+            let mem_det_ch = memory.map(|m| m.detach().index_select(0, &ch_idx)).transpose()?;
+            let pctx_ch = if mcfg.object_prior {
+                perception_ctx.map(|p| select_perception_ctx_no_grad(p, &ch_idx, k_ch, batch)).transpose()?
+            } else {
+                None
+            };
+            let vel_corr = model
+                .predict_velocity_omni_opts(
+                    &z0_ch,
+                    &ctx_ch,
+                    &t_zero_ch,
+                    &tau_ch,
+                    &act_ch,
+                    mem_det_ch.as_ref(),
+                    pctx_ch.as_ref(),
+                    OmniVelocityOpts { emit_future: false, compute_reward_done: false },
+                )?
+                .velocity;
+            let x1_hat_corr = clamp_vel(&vel_corr)?;
+
+            let sel_mask = ctx_sel.expect("ctx_corrupted implies ctx_sel");
+            let n_clean = clean_high_t.len() as u32;
+            let (mut ci, mut di) = (0u32, 0u32);
+            let order: Vec<u32> = high_t_idx
+                .iter()
+                .map(|&lane| {
+                    if !sel_mask[lane as usize] {
+                        let o = ci;
+                        ci += 1;
+                        o
+                    } else {
+                        let o = n_clean + di;
+                        di += 1;
+                        o
+                    }
+                })
+                .collect();
+            let ord_idx = u32_idx_on(&order, device)?;
+            with_autocast(false, || -> Result<Tensor> {
+                Ok(Tensor::cat(&[x1_hat_clean, x1_hat_corr], 0)?.index_select(0, &ord_idx)?.detach())
+            })?
+        }
     };
 
-    Ok((detach_fp(fp), Some(causal_x1_hat_hi)))
+    Ok((if temporal_prior_grad { fp } else { detach_fp(fp) }, Some(causal_x1_hat_hi)))
 }
 
 /// Replace `high_indices` rows of `base` with `high`, keeping native `F16`/`F32` on GPU (where

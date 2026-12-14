@@ -278,6 +278,17 @@ impl OmniTrainConfig {
         check_prob_f32(C, "self_forcing_prob", self.self_forcing_prob)?;
         check_prob_f32(C, "self_forcing_action_drop_prob", self.self_forcing_action_drop_prob)?;
         check_range_usize(C, "self_forcing_steps", self.self_forcing_steps, 1, model_cfg.context_len)?;
+        if self.objective.sustained_occlusion_prob > 0.0 || self.objective.memory_gap_steps_max > 0 {
+            ensure_omni!(
+                self.bptt_steps >= 2,
+                "{C}: sustained_occlusion_prob > 0 or memory_gap_steps_max > 0 requires bptt_steps >= 2 (got {}); bptt_steps == 1 drops recurrent memory between steps",
+                self.bptt_steps
+            );
+            ensure_omni!(
+                model_cfg.memory_channels > 0,
+                "{C}: sustained_occlusion_prob > 0 or memory_gap_steps_max > 0 requires model memory_channels > 0 (got 0)"
+            );
+        }
         if self.mode != OmniTrainMode::VisionOnly {
             validate_augment_for_action(&self.augment, &model_cfg.action)?;
         }

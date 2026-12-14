@@ -185,6 +185,23 @@ pub(super) struct PriorStepOut {
     pub done_prob: Option<f32>,
 }
 
+/// O(1) internal snapshot of [`TemporalDetectEngine`]'s live streaming state used by
+/// [`crate::train::evaluate_occlusion_persistence`] to probe reappearance frames without mutating
+/// the ongoing occlusion stream.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone)]
+pub(crate) struct TemporalDetectSnapshot {
+    rollout_state: OmniRolloutState,
+    pending_prior: Option<FuturePyramid>,
+    pending_null_memory: Option<Tensor>,
+    prev_n3: Option<Tensor>,
+    prev_n3_tag: Option<PrevN3Tag>,
+    prev_prepared_prior: Option<PreparedObjectPrior>,
+    prev_prepared_prior_tag: Option<PreparedPriorTag>,
+    initialized: bool,
+    frame_index: u64,
+}
+
 /// Real-time streaming object detector augmented by world-model physics priors and multi-step
 /// future box anticipation over any [`OmniModel`].
 pub struct TemporalDetectEngine<M: OmniModel> {
@@ -420,6 +437,35 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
     /// Most recently predicted [`FuturePyramid`] waiting to fuse into the next observed frame.
     pub fn pending_prior(&self) -> Option<&FuturePyramid> {
         self.pending_prior.as_ref()
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn snapshot_state(&self) -> TemporalDetectSnapshot {
+        TemporalDetectSnapshot {
+            rollout_state: self.rollout.fork_state(),
+            pending_prior: self.pending_prior.clone(),
+            pending_null_memory: self.pending_null_memory.clone(),
+            prev_n3: self.prev_n3.clone(),
+            prev_n3_tag: self.prev_n3_tag,
+            prev_prepared_prior: self.prev_prepared_prior.clone(),
+            prev_prepared_prior_tag: self.prev_prepared_prior_tag,
+            initialized: self.initialized,
+            frame_index: self.frame_index,
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn restore_snapshot(&mut self, snap: TemporalDetectSnapshot) -> Result<()> {
+        self.rollout.restore_state(&snap.rollout_state)?;
+        self.pending_prior = snap.pending_prior;
+        self.pending_null_memory = snap.pending_null_memory;
+        self.prev_n3 = snap.prev_n3;
+        self.prev_n3_tag = snap.prev_n3_tag;
+        self.prev_prepared_prior = snap.prev_prepared_prior;
+        self.prev_prepared_prior_tag = snap.prev_prepared_prior_tag;
+        self.initialized = snap.initialized;
+        self.frame_index = snap.frame_index;
+        Ok(())
     }
 
     pub(super) fn commit_frame_state(

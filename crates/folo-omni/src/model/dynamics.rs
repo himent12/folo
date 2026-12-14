@@ -346,6 +346,80 @@ impl OmniDynamicsCore {
             .memory_out)
     }
 
+    /// Roll [`SpatialMemoryCell`] forward `gap_steps` consecutive occluded/background steps under
+    /// `no_grad()` in O(1) autograd VRAM, computing the UNet encoder + `mid_res1` bottleneck ONCE
+    /// for the fixed occluded context and iterating `SpatialMemoryCell::forward` `gap_steps` times.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn roll_memory_gap_no_grad(
+        &self,
+        x_t: &Tensor,
+        context: &Tensor,
+        t: &Tensor,
+        tau: &Tensor,
+        action: &Tensor,
+        memory: &Tensor,
+        prior_cond: Option<&Tensor>,
+        gap_steps: usize,
+    ) -> Result<Tensor> {
+        let Some(cell) = &self.spatial_memory else {
+            return Ok(memory.detach());
+        };
+        if gap_steps == 0 {
+            return Ok(memory.detach());
+        }
+        let _ng = folo_core::no_grad();
+        let c_z = self.latent_channels;
+        let (b, cx, h, w) = x_t.dims4().map_err(|_| {
+            OmniError::Invalid(format!(
+                "OmniDynamicsCore::roll_memory_gap_no_grad: x_t must be [B, {c_z}, H, W], got {:?}",
+                x_t.dims()
+            ))
+        })?;
+        ensure_omni!(
+            cx == c_z,
+            "OmniDynamicsCore::roll_memory_gap_no_grad: x_t must have {c_z} channels, got {cx}"
+        );
+        ensure_omni!(
+            h >= 8 && w >= 8 && h.is_multiple_of(8) && w.is_multiple_of(8),
+            "OmniDynamicsCore::roll_memory_gap_no_grad: spatial size {h}x{w} must be >= 8 and divisible by 8"
+        );
+        let expected_cc = c_z * self.context_len;
+        ensure_omni!(
+            context.dims() == [b, expected_cc, h, w],
+            "OmniDynamicsCore::roll_memory_gap_no_grad: context shape {:?} != [{b}, {expected_cc}, {h}, {w}]",
+            context.dims()
+        );
+        let expected_mem = [b, self.memory_channels, h / 8, w / 8];
+        ensure_omni!(
+            memory.dims() == expected_mem,
+            "OmniDynamicsCore::roll_memory_gap_no_grad: memory shape {:?} != {expected_mem:?}",
+            memory.dims()
+        );
+        let base_cond = self.cond_embed.forward(t, tau, action, b)?;
+        let cond_eff = match prior_cond {
+            Some(pc) => base_cond.add(&match_dtype(pc, base_cond.dtype())?)?,
+            None => base_cond,
+        };
+        let inp = Tensor::cat(&[x_t.detach(), match_dtype(&context.detach(), x_t.dtype())?], 1)?;
+        let mut feat = self.in_conv.forward(&inp)?;
+        for lvl in &self.down_levels {
+            for blk in &lvl.blocks {
+                feat = run_adagn_res_block(blk, &feat, &cond_eff, false)?;
+            }
+            if let Some(ds) = &lvl.downsample {
+                feat = ds.forward(&feat)?;
+            }
+        }
+        let mid1 = run_adagn_res_block(&self.mid_res1, &feat, &cond_eff, false)?;
+        let mut h_cur = memory.detach();
+        for _ in 0..gap_steps {
+            let (_, h_next) = cell.forward(&mid1, &h_cur)?;
+            h_cur = h_next;
+        }
+        Ok(h_cur)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn forward_encoder_mid(
         &self,

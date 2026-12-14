@@ -2,6 +2,7 @@
 //! autoregressive Self-Forcing context substitution, and truncated BPTT unrolling.
 
 mod bptt;
+mod occlusion;
 
 use folo_core::rng::Rng;
 use folo_core::{DType, Device, Tensor, no_grad, with_autocast};

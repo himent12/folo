@@ -643,46 +643,53 @@ impl FoloOmniModel {
         )?;
         let fp = self.future_adapter.forward(&enc.d3, &enc.cond_eff)?;
 
-        let c_z = self.config.latent_channels;
-        let c_last_full = context.narrow(1, c_z * (self.config.context_len - 1), c_z)?;
-        let vel_sub = if k == b && subset_idx.iter().enumerate().all(|(i, &v)| v as usize == i) {
-            self.dynamics
-                .decode_velocity(
-                    &enc.d3,
-                    &enc.cond_eff,
-                    enc.skips,
-                    None,
-                    x_t,
-                    &c_last_full,
-                    t,
-                    tau,
-                    None,
-                    false,
-                )?
-                .0
-        } else {
-            let dev = x_t.device();
-            let idx_cpu = Tensor::from_slice(subset_idx, [k])?;
-            let idx_dev = if dev.is_cpu() { idx_cpu } else { idx_cpu.to_device(dev)? };
-            let skips_sub = enc
-                .skips
-                .into_iter()
-                .map(|sk| sk.index_select(0, &idx_dev))
-                .collect::<folo_core::Result<Vec<_>>>()?;
-            self.dynamics
-                .decode_velocity(
-                    &enc.d3.index_select(0, &idx_dev)?,
-                    &enc.cond_eff.index_select(0, &idx_dev)?,
-                    skips_sub,
-                    None,
-                    &x_t.index_select(0, &idx_dev)?,
-                    &c_last_full.index_select(0, &idx_dev)?,
-                    &t.index_select(0, &idx_dev)?,
-                    &tau.index_select(0, &idx_dev)?,
-                    None,
-                    false,
-                )?
-                .0
+        // `vel_sub` is only consumed as a detached causal high-`t` reference; run the UNet decoder
+        // under `no_grad()` so `temporal_prior_grad = true` never retains unused decoder activations.
+        let vel_sub = {
+            let _ng = no_grad();
+            let d3_det = enc.d3.detach();
+            let cond_det = enc.cond_eff.detach();
+            let skips_det: Vec<Tensor> = enc.skips.into_iter().map(|sk| sk.detach()).collect();
+            let c_z = self.config.latent_channels;
+            let c_last_full = context.narrow(1, c_z * (self.config.context_len - 1), c_z)?;
+            if k == b && subset_idx.iter().enumerate().all(|(i, &v)| v as usize == i) {
+                self.dynamics
+                    .decode_velocity(
+                        &d3_det,
+                        &cond_det,
+                        skips_det,
+                        None,
+                        x_t,
+                        &c_last_full,
+                        t,
+                        tau,
+                        None,
+                        false,
+                    )?
+                    .0
+            } else {
+                let dev = x_t.device();
+                let idx_cpu = Tensor::from_slice(subset_idx, [k])?;
+                let idx_dev = if dev.is_cpu() { idx_cpu } else { idx_cpu.to_device(dev)? };
+                let skips_sub = skips_det
+                    .into_iter()
+                    .map(|sk| sk.index_select(0, &idx_dev))
+                    .collect::<folo_core::Result<Vec<_>>>()?;
+                self.dynamics
+                    .decode_velocity(
+                        &d3_det.index_select(0, &idx_dev)?,
+                        &cond_det.index_select(0, &idx_dev)?,
+                        skips_sub,
+                        None,
+                        &x_t.index_select(0, &idx_dev)?,
+                        &c_last_full.index_select(0, &idx_dev)?,
+                        &t.index_select(0, &idx_dev)?,
+                        &tau.index_select(0, &idx_dev)?,
+                        None,
+                        false,
+                    )?
+                    .0
+            }
         };
         Ok((fp, vel_sub))
     }

@@ -139,6 +139,24 @@ pub struct OmniObjectiveConfig {
     pub small_entity_knockout_prob: f32,
     /// Weight multiplying the temporal occlusion/recovery detection loss through `PredictiveFusionGate`.
     pub temporal_det_weight: f32,
+    /// Probability in `[0.0, 1.0]` during BPTT (`bptt_steps >= 2`) of selecting batch lanes for a
+    /// consistent multi-frame entity occlusion span masking a target GT object across consecutive
+    /// BPTT steps and their rolling context slots (`0.0` disables).
+    pub sustained_occlusion_prob: f32,
+    /// Minimum number of detached O(1)-VRAM `SpatialMemoryCell` gap-carry steps rolled forward
+    /// after the visible cue step during BPTT (`0` disables; validated
+    /// `memory_gap_steps_min <= memory_gap_steps_max <= 512`).
+    pub memory_gap_steps_min: usize,
+    /// Maximum number of detached O(1)-VRAM `SpatialMemoryCell` gap-carry steps rolled forward
+    /// after the visible cue step during BPTT (`0` disables; validated
+    /// `memory_gap_steps_min <= memory_gap_steps_max <= 512`).
+    pub memory_gap_steps_max: usize,
+    /// When `true`, removes the `no_grad()` wall on the causal `t = 0, z0 = 0` temporal prior pass
+    /// in `TemporalOcclusionTraining` (scaling Vision → World perception gradients via `scale_grad`
+    /// by `prior_grad_scale` while guaranteeing zero `x1` leakage) so `temporal_det_loss` directly
+    /// backpropagates into `SpatialMemoryCell`, `OmniDynamicsCore`, and `FuturePyramidAdapter`
+    /// (default `false` for bit-identical legacy parity).
+    pub temporal_prior_grad: bool,
     /// Detection loss configuration (TAL/MAL, BCE/VFL/QFL, CIoU/R-PIoU, DFL).
     pub loss_cfg: LossConfig,
 }
@@ -183,6 +201,10 @@ impl Default for OmniObjectiveConfig {
             context_corrupt_prob: 0.0,
             small_entity_knockout_prob: 0.0,
             temporal_det_weight: 0.05,
+            sustained_occlusion_prob: 0.0,
+            memory_gap_steps_min: 0,
+            memory_gap_steps_max: 0,
+            temporal_prior_grad: false,
             loss_cfg: default_omni_loss_cfg(),
         }
     }
@@ -222,6 +244,23 @@ impl OmniObjectiveConfig {
         }
     }
 
+    /// Curated long-horizon temporal memory preset extending [`Self::sota_v2`] with:
+    /// - Multi-frame entity occlusion spans during BPTT (`sustained_occlusion_prob = 0.50`),
+    /// - O(1)-VRAM detached `SpatialMemoryCell` gap-carry roll-forwards
+    ///   (`memory_gap_steps_min = 16`, `memory_gap_steps_max = 64`), and
+    /// - Differentiable causal temporal prior supervision (`temporal_prior_grad = true`) so
+    ///   `temporal_det_loss` directly trains `SpatialMemoryCell`, `OmniDynamicsCore`, and
+    ///   `FuturePyramidAdapter` with strictly zero `x1` leakage.
+    pub fn long_horizon_memory() -> Self {
+        Self {
+            sustained_occlusion_prob: 0.50,
+            memory_gap_steps_min: 16,
+            memory_gap_steps_max: 64,
+            temporal_prior_grad: true,
+            ..Self::sota_v2()
+        }
+    }
+
     /// Convert the Rectified Flow subset of this config into a [`FlowObjectiveConfig`].
     pub fn to_flow_config(&self) -> FlowObjectiveConfig {
         FlowObjectiveConfig {
@@ -253,10 +292,22 @@ impl OmniObjectiveConfig {
             ("temporal_corrupt_prob", self.temporal_corrupt_prob),
             ("context_corrupt_prob", self.context_corrupt_prob),
             ("small_entity_knockout_prob", self.small_entity_knockout_prob),
+            ("sustained_occlusion_prob", self.sustained_occlusion_prob),
             ("prior_grad_scale", self.prior_grad_scale),
         ] {
             check_prob_f32(C, name, p)?;
         }
+        ensure_omni!(
+            self.memory_gap_steps_min <= self.memory_gap_steps_max,
+            "{C}: memory_gap_steps_min ({}) must be <= memory_gap_steps_max ({})",
+            self.memory_gap_steps_min,
+            self.memory_gap_steps_max
+        );
+        ensure_omni!(
+            self.memory_gap_steps_max <= 512,
+            "{C}: memory_gap_steps_max ({}) must be <= 512",
+            self.memory_gap_steps_max
+        );
         check_unit_open_lo_f32(C, "straightness_batch_fraction", self.straightness_batch_fraction)?;
         for (name, w) in [
             ("action_prior_loss_weight", self.action_prior_loss_weight),

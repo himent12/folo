@@ -18,4 +18,7 @@ pub use checkpoint::{
 };
 pub use config::{OmniBestMetric, OmniEpochReport, OmniTrainConfig, OmniTrainSummary};
 pub use latent::vae_fingerprint;
-pub use trainer::{OmniStepBudgetOutcome, OmniTrainer};
+pub use trainer::{
+    OcclusionHorizonScore, OcclusionPersistenceConfig, OcclusionPersistenceReport, OmniStepBudgetOutcome,
+    OmniTrainer, evaluate_occlusion_persistence,
+};

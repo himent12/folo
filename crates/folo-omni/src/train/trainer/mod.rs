@@ -37,6 +37,10 @@ use crate::objective::OmniObjective;
 pub(super) use balance::TaskBalanceState;
 pub use loop_exec::OmniStepBudgetOutcome;
 pub(crate) use step::{restore_model_from_cpu_snapshot, snapshot_model_cpu, validate_dataset_classes};
+pub use val::{
+    OcclusionHorizonScore, OcclusionPersistenceConfig, OcclusionPersistenceReport,
+    evaluate_occlusion_persistence,
+};
 
 pub(super) enum BestWeights {
     None,

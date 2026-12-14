@@ -2,7 +2,13 @@
 //! `val_map50`) and best-checkpoint fitness evaluation (`OmniBestMetric`) for pixel-space,
 //! vision-only, and latent-space [`super::OmniTrainer`] runs.
 
+pub mod occlusion_eval;
 mod psnr_1step;
+
+pub use occlusion_eval::{
+    OcclusionHorizonScore, OcclusionPersistenceConfig, OcclusionPersistenceReport,
+    evaluate_occlusion_persistence,
+};
 
 use folo_api::OmniTrainMode;
 use folo_core::{Tensor, no_grad};

@@ -6,6 +6,7 @@ use folo_core::{DType, Device, Tensor, no_grad, with_autocast};
 use folo_data::world::SequenceBatch;
 use folo_world::apply_context_noise;
 
+use super::occlusion::SustainedOcclusionState;
 use super::{
     PrevN3Cache, UnpackedOmniStep, extract_step_boxes, interior_ep_start_slots, merge_rows_at_lanes,
     pack_action_window, push_context_frames, u32_idx_on,
@@ -14,7 +15,9 @@ use crate::config::OmniModelConfig;
 use crate::error::{Result, ensure_omni};
 use crate::model::ops::match_dtype;
 use crate::model::{FoloOmniModel, OmniPerceptionContext, OmniVelocityOpts};
-use crate::objective::{OmniLossTensors, OmniObjective, StepPerceptionReuse, apply_current_action_dropout};
+use crate::objective::{
+    OmniLossTensors, OmniObjective, SpanOcclusionOverride, StepPerceptionReuse, apply_current_action_dropout,
+};
 
 /// Per-microbatch options for [`compute_omni_bptt_microbatch`].
 #[derive(Debug, Clone, Copy)]
@@ -134,6 +137,8 @@ pub(in crate::train) fn compute_omni_bptt_microbatch(
 
     let steps = t - 1;
     let sf_active = opts.self_forcing_prob > 0.0;
+    let mut occ_state =
+        SustainedOcclusionState::sample(batch, mcfg, objective.config(), bptt_steps, opts.use_boxes, rng);
     let mut h: Option<Tensor> = None;
     let mut prev_step: Option<PrevBpttStep> = None;
     let mut prev_live_reuse: Option<StepPerceptionReuse> = None;
@@ -210,6 +215,11 @@ pub(in crate::train) fn compute_omni_bptt_microbatch(
             } else {
                 collect_bptt_boundary_lanes(batch, b, steps, prev_act_step)
             };
+            if let Some(ref mut occ) = occ_state
+                && !boundary_lanes.is_empty()
+            {
+                occ.on_boundaries(&boundary_lanes);
+            }
 
             if let Some(prev_r) = prev_live_reuse.take()
                 && opts.context_noise_std == 0.0
@@ -223,6 +233,23 @@ pub(in crate::train) fn compute_omni_bptt_microbatch(
                 }
                 if mask.iter().any(|&ok| ok) {
                     step_prev_n3_holder = Some((prev_r.live_n3, mask));
+                }
+            }
+        }
+
+        if let Some(ref occ) = occ_state {
+            let (masked_ctx, modified) = occ.mask_step_context(&step_data.ctx, k)?;
+            if modified.iter().any(|&m| m) {
+                step_data.ctx = masked_ctx;
+                if let Some((_, ref mut mask)) = step_prev_n3_holder {
+                    for (bi, &m) in modified.iter().enumerate() {
+                        if m {
+                            mask[bi] = false;
+                        }
+                    }
+                }
+                if step_prev_n3_holder.as_ref().is_some_and(|(_, m)| !m.iter().any(|&ok| ok)) {
+                    step_prev_n3_holder = None;
                 }
             }
         }
@@ -244,7 +271,14 @@ pub(in crate::train) fn compute_omni_bptt_microbatch(
 
         let want_reuse = k + 1 < bptt_steps && opts.context_noise_std == 0.0 && mcfg.object_prior;
         let prev_n3_arg = step_prev_n3_holder.as_ref().map(|(t, m)| (t, m.as_slice()));
-        let (lt, h_next, step_reuse) = objective.compute_joint_step_tensors_with_reuse(
+        let span_x1_holder = occ_state.as_ref().and_then(|occ| {
+            let (rects, any) = occ.step_x1_rects(k);
+            any.then_some((rects, occ.pixel_fill()))
+        });
+        let span_override = span_x1_holder
+            .as_ref()
+            .map(|(rects, fill)| SpanOcclusionOverride { x1_rects: rects.as_slice(), pixel_fill: *fill });
+        let (lt, h_next, step_reuse) = objective.compute_joint_step_tensors_with_reuse_and_span(
             model,
             teacher,
             &step_data.x1,
@@ -259,9 +293,11 @@ pub(in crate::train) fn compute_omni_bptt_microbatch(
             opts.det_loss_scale,
             prev_n3_arg,
             want_reuse,
+            span_override.as_ref(),
             rng,
         )?;
 
+        let cue_ctx_for_gap = (k == 0 && occ_state.is_some()).then(|| step_data.ctx.clone());
         if k + 1 < bptt_steps {
             if sf_active {
                 let live_copy = step_reuse.as_ref().map(|r| StepPerceptionReuse {
@@ -284,7 +320,15 @@ pub(in crate::train) fn compute_omni_bptt_microbatch(
         h = if k + 1 < bptt_steps {
             match h_next {
                 Some(h_cur) => {
-                    Some(mask_boundary_lanes(h_cur, batch, b, steps, k + mcfg.context_len - 1, device)?)
+                    let act_step = k + mcfg.context_len - 1;
+                    let mut h_masked = mask_boundary_lanes(h_cur, batch, b, steps, act_step, device)?;
+                    if k == 0
+                        && let (Some(occ), Some(cue_ctx)) = (&occ_state, &cue_ctx_for_gap)
+                    {
+                        let bnd = collect_bptt_boundary_lanes(batch, b, steps, act_step);
+                        h_masked = occ.apply_detached_gap_carry(model, cue_ctx, h_masked, &bnd, device)?;
+                    }
+                    Some(h_masked)
                 }
                 None => None,
             }
