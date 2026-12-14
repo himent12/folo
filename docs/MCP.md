@@ -65,9 +65,10 @@ Common `args` recipes:
 
 ## Status
 Implemented: both protocol revisions, all 56 tools with generated input and output schemas, every resource and
-both subscription flows, the three prompts, paging and size limits, `--read-only`, `--confine`, and proxy mode. Every
-tool goes through the [`Store`](../crates/folo-server/src/store.rs) behind the server, so what works depends on
-it:
+both subscription flows, the three prompts, paging and size limits, `--read-only`, `--confine`, and proxy mode. Most
+tools go through the [`Store`](../crates/folo-server/src/store.rs) behind the server (while the local FOLO-Omni
+inspection tools `inspect_omni_model` and `check_omni_dataset_compat` inspect local files directly on the MCP host
+subject to `--confine`), so what works depends on it:
 
 | | embedded real store (default) | `--mock` | proxy (`--server`) |
 |---|---|---|---|

@@ -220,7 +220,8 @@ impl EpisodeIndexEntry {
         buf
     }
 
-    fn from_bytes(buf: &[u8]) -> Result<Self> {
+    /// Parses one 32-byte trailing [`EpisodeIndexEntry`] from little-endian bytes.
+    pub fn from_bytes(buf: &[u8]) -> Result<Self> {
         Ok(EpisodeIndexEntry {
             offset: read_u64(buf, 0)?,
             length: read_u64(buf, 8)?,

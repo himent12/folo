@@ -27,6 +27,14 @@ pub enum BatchPath {
     Missing(Error),
 }
 
+/// Outcome of opening an input path under [`PathPolicy::open_confined_file`].
+pub enum ConfinedFile {
+    /// Opened regular file handle and its verified canonical/resolved path.
+    File(std::fs::File, PathBuf),
+    /// Confined path exists, but is a directory or other non-regular file.
+    NotRegularFile(PathBuf),
+}
+
 /// How input paths are resolved and checked.
 #[derive(Clone, Debug)]
 pub struct PathPolicy {
@@ -43,6 +51,72 @@ impl PathPolicy {
         }
         let p = Path::new(input);
         Ok(if p.is_absolute() { p.to_path_buf() } else { self.data_dir.join(p) })
+    }
+
+    /// Joins `input` against `data_dir` without touching the filesystem (for atomic open inside `run_blocking`).
+    pub fn join_path(&self, input: &str) -> Result<PathBuf, Error> {
+        self.join_input(input)
+    }
+
+    /// Opens a regular file at `path` while verifying confinement inside `--data-dir` (when `confine` is set)
+    /// and optional `extra_root` directly against the opened [`std::fs::File`] handle, avoiding pathname re-opens.
+    pub fn open_confined_file(&self, path: &Path, extra_root: Option<&Path>) -> Result<ConfinedFile, Error> {
+        let data_root = if self.confine { Some(self.canonical_root()?) } else { None };
+        let extra_canon = match extra_root {
+            Some(r) => Some(std::fs::canonicalize(r).map_err(|_| missing_path_err(r))?),
+            None => None,
+        };
+        let open_path = if let Some(ref root) = data_root {
+            match check_confined(root, path)? {
+                Some(canon) => canon,
+                None => return Err(missing_path_err(path)),
+            }
+        } else {
+            path.to_path_buf()
+        };
+        if let Some(ref eroot) = extra_canon {
+            let canon = std::fs::canonicalize(&open_path).map_err(|e| {
+                if e.kind() == std::io::ErrorKind::NotFound {
+                    missing_path_err(path)
+                } else {
+                    path_outside_error(eroot, path)
+                }
+            })?;
+            if !canon.starts_with(eroot) || canon == *eroot {
+                return Err(path_outside_error(eroot, &canon));
+            }
+        }
+        if std::fs::metadata(&open_path).is_ok_and(|m| m.is_dir()) {
+            return Ok(ConfinedFile::NotRegularFile(open_path));
+        }
+        let file = std::fs::File::open(&open_path).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                missing_path_err(path)
+            } else {
+                Error::new(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "io_error",
+                    format!("cannot open {}: {e}", folo_api::json::path(path)),
+                )
+            }
+        })?;
+        let md = file.metadata().map_err(|e| {
+            Error::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "io_error",
+                format!("cannot stat {}: {e}", folo_api::json::path(path)),
+            )
+        })?;
+        if !md.is_file() {
+            return Ok(ConfinedFile::NotRegularFile(open_path));
+        }
+        if let Some(ref root) = data_root {
+            verify_opened_handle_inside(root, &file, &open_path, &md)?;
+        }
+        if let Some(ref eroot) = extra_canon {
+            verify_opened_handle_inside(eroot, &file, &open_path, &md)?;
+        }
+        Ok(ConfinedFile::File(file, open_path))
     }
 
     /// Resolves `input` for reading: relative to `data_dir`, canonicalized and confined when `confine` is set.
@@ -161,6 +235,50 @@ impl PathPolicy {
         walker.run(base.dir, wild_segs)?;
         walker.out.sort();
         Ok(walker.out)
+    }
+}
+
+fn verify_opened_handle_inside(
+    root: &Path,
+    file: &std::fs::File,
+    opened_path: &Path,
+    md: &std::fs::Metadata,
+) -> Result<(), Error> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::io::AsRawFd;
+        let _ = md;
+        let fd_path = PathBuf::from(format!("/proc/self/fd/{}", file.as_raw_fd()));
+        let fd_canon = std::fs::canonicalize(&fd_path).map_err(|_| path_outside_error(root, opened_path))?;
+        outside_error(root, &fd_canon)?;
+        Ok(())
+    }
+    #[cfg(all(unix, not(target_os = "linux")))]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let _ = file;
+        let canon_after =
+            std::fs::canonicalize(opened_path).map_err(|_| path_outside_error(root, opened_path))?;
+        outside_error(root, &canon_after)?;
+        let lstat =
+            std::fs::symlink_metadata(&canon_after).map_err(|_| path_outside_error(root, opened_path))?;
+        if lstat.file_type().is_symlink() || lstat.dev() != md.dev() || lstat.ino() != md.ino() {
+            return Err(path_outside_error(root, opened_path));
+        }
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (file, md);
+        let canon_after =
+            std::fs::canonicalize(opened_path).map_err(|_| path_outside_error(root, opened_path))?;
+        outside_error(root, &canon_after)?;
+        let lstat =
+            std::fs::symlink_metadata(&canon_after).map_err(|_| path_outside_error(root, opened_path))?;
+        if lstat.file_type().is_symlink() {
+            return Err(path_outside_error(root, opened_path));
+        }
+        Ok(())
     }
 }
 

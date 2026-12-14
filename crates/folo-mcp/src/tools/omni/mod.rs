@@ -1,38 +1,48 @@
 //! Agent-first FOLO-Omni real-world inspection & dataset compatibility tools:
 //! - `mod.rs`: `inspect_omni_model` (header-only `.folo` architecture & real-world readiness diagnostics, zero GPU init)
 //! - `compat.rs`: `check_omni_dataset_compat` (pre-flight model/world-dataset compatibility validation & fix hints)
+//! - `world_inspect.rs`: bounded, handle-confined world-dataset & sidecar metadata reader (zero full-shard RAM loads)
 
 mod compat;
+mod world_inspect;
 
 use std::collections::{BTreeMap, HashSet};
 use std::io::ErrorKind;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use folo_data::world::ActionSpace;
 use folo_nn::io::safetensors::Container;
 use folo_nn::io::{FileKind, FileMetadata, FloatDType, Namespace};
-use folo_omni::{OMNI_TASK, OmniModelConfig, OmniWeightsMeta, omni_task_kind};
+use folo_omni::{OMNI_TASK, OmniModelConfig, OmniWeightsMeta, omni_task_kind, validate_omni_header_tensors};
 use folo_world::{OdeSolver, WorldActionConfig};
 use http::StatusCode;
 
 use super::dispatch::run_blocking;
 use super::results::{Output, out, summary_classes};
 use crate::errors::Error;
+use crate::paths::{ConfinedFile, PathPolicy};
 use crate::server::Inner;
 use crate::types::*;
 
 /// Pixel area threshold (`256 * 256`) above which pixel-space bottleneck attention warns on compute/VRAM scaling.
 const HIGH_RES_PIXEL_AREA: u64 = 256 * 256;
+/// Native runtime tensor element size (`F32` = 4 bytes) used by `FoloFile::load_for_inference` and `OmniRolloutEngine`.
+const NATIVE_RUNTIME_ELEM_BYTES: u64 = 4;
 
 /// Parsed header-only summary of a FOLO-Omni `.folo` file (zero tensor payload decode, zero GPU init).
 pub(super) struct OmniHeaderInfo {
+    pub(super) resolved_path: PathBuf,
     pub(super) file_kind: FileKind,
     pub(super) dtype: FloatDType,
     pub(super) meta: OmniWeightsMeta,
     pub(super) tensor_count: u64,
     pub(super) model_tensor_count: u64,
     pub(super) has_ema: bool,
+    /// Stored byte size of active model/EMA tensor payloads in the `.folo` file's storage dtype.
     pub(super) approx_weight_bytes: u64,
+    /// Estimated runtime byte size of active weights when loaded into native F32 tensors.
+    pub(super) estimated_weights_bytes: u64,
+    /// Estimated runtime byte size of the temporal context ring + recurrent memory buffer in native F32 precision.
     pub(super) estimated_context_bytes: u64,
     pub(super) file_bytes: u64,
     pub(super) vae_fingerprint: Option<String>,
@@ -40,8 +50,13 @@ pub(super) struct OmniHeaderInfo {
 
 impl Inner {
     pub(super) async fn inspect_omni_model(&self, a: InspectOmniModelArgs) -> Result<Output, Error> {
-        let path = self.resolve(a.path).await?;
-        let res = run_blocking(move || build_inspect_result(&path)).await?;
+        let policy = self.paths.clone();
+        let raw_path = a.path;
+        let res = run_blocking(move || {
+            let joined = policy.join_path(&raw_path)?;
+            build_inspect_result(&policy, &joined)
+        })
+        .await?;
         let warn_str = match res.readiness_warnings.len() {
             0 => "no warnings".to_string(),
             1 => "1 warning".to_string(),
@@ -65,12 +80,13 @@ impl Inner {
         &self,
         a: CheckOmniDatasetCompatArgs,
     ) -> Result<Output, Error> {
-        let model_path = self.resolve(a.model_path).await?;
-        let dataset_path = self.resolve(a.dataset_path).await?;
-        let confinement = self.confinement.clone();
+        let policy = self.paths.clone();
+        let raw_model = a.model_path;
+        let raw_dataset = a.dataset_path;
         let res = run_blocking(move || {
-            confinement.check_world_path_local(&dataset_path)?;
-            compat::build_compat_result(&model_path, &dataset_path)
+            let model_path = policy.join_path(&raw_model)?;
+            let dataset_path = policy.join_path(&raw_dataset)?;
+            compat::build_compat_result(&policy, &model_path, &dataset_path)
         })
         .await?;
         let verdict = if res.compatible { "compatible" } else { "incompatible" };
@@ -112,35 +128,37 @@ fn map_nn_err(path: &Path, err: folo_nn::Error) -> Error {
     }
 }
 
-pub(super) fn read_omni_header(path: &Path) -> Result<OmniHeaderInfo, Error> {
-    let md = std::fs::metadata(path).map_err(|e| {
-        if e.kind() == ErrorKind::NotFound {
-            missing_file_err(path)
-        } else {
+pub(super) fn read_omni_header(policy: &PathPolicy, path: &Path) -> Result<OmniHeaderInfo, Error> {
+    let (file, resolved_path) = match policy.open_confined_file(path, None)? {
+        ConfinedFile::File(f, p) => (f, p),
+        ConfinedFile::NotRegularFile(p) => {
+            return Err(invalid_weights(
+                format!("{} is not a regular file", folo_api::json::path(&p)),
+                "pass a .folo FOLO-Omni weights or checkpoint file",
+            ));
+        }
+    };
+    let file_bytes = file
+        .metadata()
+        .map_err(|e| {
             Error::new(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "io_error",
-                format!("cannot stat {}: {e}", folo_api::json::path(path)),
+                format!("cannot stat {}: {e}", folo_api::json::path(&resolved_path)),
             )
-        }
-    })?;
-    if !md.is_file() {
-        return Err(invalid_weights(
-            format!("{} is not a regular file", folo_api::json::path(path)),
-            "pass a .folo FOLO-Omni weights or checkpoint file",
-        ));
-    }
-    let file_bytes = md.len();
-    let container = Container::read_header(path).map_err(|e| map_nn_err(path, e))?;
+        })?
+        .len();
+    let container =
+        Container::read_header_from_file(file, &resolved_path).map_err(|e| map_nn_err(&resolved_path, e))?;
     let empty = BTreeMap::new();
     let raw = container.metadata.as_ref().unwrap_or(&empty);
-    let file_meta = FileMetadata::from_map(raw).map_err(|e| map_nn_err(path, e))?;
+    let file_meta = FileMetadata::from_map(raw).map_err(|e| map_nn_err(&resolved_path, e))?;
 
     if file_meta.task() != omni_task_kind() {
         return Err(invalid_weights(
             format!(
                 "{} has folo.task = `{}`, expected `{OMNI_TASK}`",
-                folo_api::json::path(path),
+                folo_api::json::path(&resolved_path),
                 file_meta.task()
             ),
             "inspect_omni_model and check_omni_dataset_compat only accept FOLO-Omni (.folo, task=omni) files",
@@ -148,17 +166,66 @@ pub(super) fn read_omni_header(path: &Path) -> Result<OmniHeaderInfo, Error> {
     }
     let cm = file_meta.as_custom().ok_or_else(|| {
         invalid_weights(
-            format!("{} is missing CustomMetadata", folo_api::json::path(path)),
+            format!("{} is missing CustomMetadata", folo_api::json::path(&resolved_path)),
             "pass a valid FOLO-Omni (.folo, task=omni) file",
         )
     })?;
-    let meta: OmniWeightsMeta = cm.parse_config().map_err(|e| map_nn_err(path, e))?;
+    let meta: OmniWeightsMeta = cm.parse_config().map_err(|e| map_nn_err(&resolved_path, e))?;
     meta.validate().map_err(|e| {
         invalid_weights(
-            format!("{} has invalid Omni metadata: {e}", folo_api::json::path(path)),
+            format!("{} has invalid Omni metadata: {e}", folo_api::json::path(&resolved_path)),
             "re-export or re-save the checkpoint with a compatible FOLO build",
         )
     })?;
+    validate_omni_header_tensors(&container, &meta).map_err(|e| {
+        invalid_weights(
+            format!("{} failed Omni tensor validation: {e}", folo_api::json::path(&resolved_path)),
+            "pass a complete FOLO-Omni (.folo, task=omni) weights or checkpoint file",
+        )
+    })?;
+    if cm.kind == FileKind::Weights
+        && let Some(bad) = container
+            .tensors
+            .iter()
+            .find(|t| !matches!(Namespace::of(&t.name), Namespace::Model | Namespace::Ema))
+    {
+        return Err(invalid_weights(
+            format!(
+                "{} (folo.kind=weights) contains unexpected non-model tensor `{}`",
+                folo_api::json::path(&resolved_path),
+                bad.name
+            ),
+            "re-export clean weights or save as a checkpoint",
+        ));
+    }
+
+    let vae_fingerprint = match cm.extra.get("folo.omni.vae_fingerprint") {
+        Some(raw_fp) => {
+            if raw_fp.parse::<u64>().is_err() {
+                return Err(invalid_weights(
+                    format!(
+                        "{} has invalid `folo.omni.vae_fingerprint` metadata value {raw_fp:?} (expected u64)",
+                        folo_api::json::path(&resolved_path)
+                    ),
+                    "re-save the latent Omni checkpoint with a valid numeric WorldVae fingerprint",
+                ));
+            }
+            Some(raw_fp.clone())
+        }
+        None => None,
+    };
+    if let Some(raw_scale) = cm.extra.get("folo.omni.vae_latent_scale") {
+        let ok = raw_scale.parse::<f32>().is_ok_and(|v| v.is_finite() && v > 0.0);
+        if !ok {
+            return Err(invalid_weights(
+                format!(
+                    "{} has invalid `folo.omni.vae_latent_scale` metadata value {raw_scale:?} (expected positive finite f32)",
+                    folo_api::json::path(&resolved_path)
+                ),
+                "re-save the latent Omni checkpoint with a valid positive WorldVae latent_scale",
+            ));
+        }
+    }
 
     let tensor_count = container.tensors.len() as u64;
     let has_ema =
@@ -173,7 +240,7 @@ pub(super) fn read_omni_header(path: &Path) -> Result<OmniHeaderInfo, Error> {
         HashSet::new()
     };
 
-    let (mut model_tensor_count, mut approx_weight_bytes) = (0u64, 0u64);
+    let (mut model_tensor_count, mut approx_weight_bytes, mut estimated_weights_bytes) = (0u64, 0u64, 0u64);
     for t in &container.tensors {
         let active = if has_ema {
             (t.name.starts_with("ema.") && !t.name.starts_with("ema.__"))
@@ -185,29 +252,32 @@ pub(super) fn read_omni_header(path: &Path) -> Result<OmniHeaderInfo, Error> {
         };
         if active {
             model_tensor_count = model_tensor_count.saturating_add(1);
-            let nbytes = (t.offsets.1.saturating_sub(t.offsets.0)) as u64;
-            approx_weight_bytes = approx_weight_bytes.saturating_add(nbytes);
+            let stored_bytes = (t.offsets.1.saturating_sub(t.offsets.0)) as u64;
+            approx_weight_bytes = approx_weight_bytes.saturating_add(stored_bytes);
+            // Native `FoloFile::load_for_inference` loads floating-point tensors into F32 parameters.
+            let runtime_bytes = if t.dtype.to_core().is_some_and(|d| d.is_float()) {
+                (t.numel() as u64).saturating_mul(NATIVE_RUNTIME_ELEM_BYTES)
+            } else {
+                stored_bytes
+            };
+            estimated_weights_bytes = estimated_weights_bytes.saturating_add(runtime_bytes);
         }
     }
 
-    let elem_bytes: u64 = match cm.dtype {
-        FloatDType::F16 => 2,
-        FloatDType::F32 => 4,
-    };
     let [op_w, op_h] = meta.model.operating_size();
     let frame_ctx = (meta.model.context_len as u64)
         .saturating_mul(meta.model.latent_channels as u64)
         .saturating_mul(op_w as u64)
         .saturating_mul(op_h as u64)
-        .saturating_mul(elem_bytes);
+        .saturating_mul(NATIVE_RUNTIME_ELEM_BYTES);
     let mem_ctx = (meta.model.memory_channels as u64)
         .saturating_mul((op_w / 8) as u64)
         .saturating_mul((op_h / 8) as u64)
-        .saturating_mul(elem_bytes);
+        .saturating_mul(NATIVE_RUNTIME_ELEM_BYTES);
     let estimated_context_bytes = frame_ctx.saturating_add(mem_ctx);
-    let vae_fingerprint = cm.extra.get("folo.omni.vae_fingerprint").cloned();
 
     Ok(OmniHeaderInfo {
+        resolved_path,
         file_kind: cm.kind,
         dtype: cm.dtype,
         meta,
@@ -215,6 +285,7 @@ pub(super) fn read_omni_header(path: &Path) -> Result<OmniHeaderInfo, Error> {
         model_tensor_count,
         has_ema,
         approx_weight_bytes,
+        estimated_weights_bytes,
         estimated_context_bytes,
         file_bytes,
         vae_fingerprint,
@@ -305,7 +376,7 @@ fn build_readiness_diagnostics(
     let mut warnings = Vec::new();
     if model.memory_channels == 0 {
         warnings.push(format!(
-            "SpatialMemoryCell is disabled (memory_channels=0): checkpoint only conditions on the last {} frame(s) and cannot remember occluded objects across 5-30s occlusions",
+            "SpatialMemoryCell is disabled (memory_channels=0): checkpoint only conditions on the last {} frame(s) and cannot retain occluded objects beyond its temporal context window",
             model.context_len
         ));
     }
@@ -320,7 +391,7 @@ fn build_readiness_diagnostics(
     if !model.latent_space && pixel_area >= HIGH_RES_PIXEL_AREA {
         let tokens = ((w / 8) as u64).saturating_mul((h / 8) as u64);
         warnings.push(format!(
-            "pixel-space high-resolution model ({w}x{h}, {tokens} bottleneck tokens): quadratic O(N^2) attention compute and VRAM scale much faster than VAE latent mode (latent_space=true)"
+            "pixel-space high-resolution model ({w}x{h}, {tokens} bottleneck tokens): quadratic O(N^2) attention compute and high-resolution feature-map VRAM scale much faster than VAE latent mode (latent_space=true)"
         ));
     }
     if !model.predictive_fusion {
@@ -363,8 +434,8 @@ fn build_readiness_diagnostics(
     (capabilities, warnings)
 }
 
-fn build_inspect_result(path: &Path) -> Result<InspectOmniModelResult, Error> {
-    let info = read_omni_header(path)?;
+fn build_inspect_result(policy: &PathPolicy, path: &Path) -> Result<InspectOmniModelResult, Error> {
+    let info = read_omni_header(policy, path)?;
     let m = &info.meta.model;
     let [op_w, op_h] = m.operating_size();
     let (capabilities, readiness_warnings) =
@@ -374,7 +445,7 @@ fn build_inspect_result(path: &Path) -> Result<InspectOmniModelResult, Error> {
         FileKind::Checkpoint => "checkpoint",
     };
     Ok(InspectOmniModelResult {
-        path: folo_api::json::path(path),
+        path: folo_api::json::path(&info.resolved_path),
         file_kind: file_kind.into(),
         dtype: info.dtype.as_str().into(),
         scale: m.scale.as_str().into(),
@@ -399,7 +470,7 @@ fn build_inspect_result(path: &Path) -> Result<InspectOmniModelResult, Error> {
         tensor_count: info.tensor_count,
         model_tensor_count: info.model_tensor_count,
         approx_weight_bytes: info.approx_weight_bytes,
-        estimated_weights_bytes: info.approx_weight_bytes,
+        estimated_weights_bytes: info.estimated_weights_bytes,
         estimated_context_bytes: info.estimated_context_bytes,
         file_bytes: info.file_bytes,
         vae_fingerprint: info.vae_fingerprint,

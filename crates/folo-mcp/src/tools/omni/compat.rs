@@ -1,50 +1,18 @@
 //! Pre-flight compatibility checks between a FOLO-Omni `.folo` checkpoint and a local world dataset.
 
-use std::io::ErrorKind;
+use std::collections::HashSet;
 use std::path::Path;
 
-use folo_data::DataError;
-use folo_data::world::{ActionSpace, LoadedWorldDataset, WorldDataset as _, WorldStorage, open_world};
+use folo_data::world::{ActionSpace, WorldStorage};
 use folo_omni::{OmniModelConfig, OmniWeightsMeta};
 use folo_world::WorldActionConfig;
-use http::StatusCode;
 
-use super::{missing_file_err, read_omni_header, summarize_model_action};
+use super::world_inspect::{InspectedSplit, InspectedWorld, inspect_world_confined};
+use super::{read_omni_header, summarize_model_action};
 use crate::errors::Error;
+use crate::paths::PathPolicy;
 use crate::tools::results::{short, summary_classes};
 use crate::types::*;
-
-fn map_world_data_err(path: &Path, err: DataError) -> Error {
-    let shown = folo_api::json::path(path);
-    if err.to_string().contains(folo_data::guard::DENIED) {
-        return Error::new(StatusCode::FORBIDDEN, "path_outside_data_dir", err.to_string())
-            .hint(crate::paths::CONFINE_HINT);
-    }
-    match err {
-        DataError::Io { source, .. } if source.kind() == ErrorKind::NotFound => missing_file_err(path),
-        DataError::Io { source, .. } => Error::new(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "io_error",
-            format!("cannot read world dataset {shown}: {source}"),
-        ),
-        DataError::Format(m) if m.starts_with("UNDETECTED:") => {
-            Error::new(StatusCode::BAD_REQUEST, "unknown_format", m)
-                .hint("pass a world dataset directory containing `world.yaml` or a `world.yaml` file")
-        }
-        DataError::Unfinished(ref p) => Error::new(
-            StatusCode::BAD_REQUEST,
-            "dataset_unfinished",
-            format!("world dataset {} is unfinished ({err})", folo_api::json::path(p)),
-        )
-        .hint("wait for dataset generation to finish or regenerate the folder"),
-        other => Error::new(
-            StatusCode::BAD_REQUEST,
-            "invalid_dataset",
-            format!("invalid world dataset {shown}: {other}"),
-        )
-        .hint("verify `world.yaml`, shard files, and episode folders"),
-    }
-}
 
 fn summarize_dataset_action(space: &ActionSpace) -> OmniActionSummary {
     match space {
@@ -84,9 +52,10 @@ fn push_issue(
 
 fn check_action_compat(
     meta: &OmniWeightsMeta,
-    ds_space: &ActionSpace,
+    ds: &InspectedWorld,
     issues: &mut Vec<OmniCompatIssue>,
 ) -> bool {
+    let ds_space = &ds.manifest.action_space;
     let model_cfg = &meta.model.action;
     let Ok(ds_cfg) = WorldActionConfig::from_action_space(ds_space) else {
         push_issue(
@@ -126,6 +95,23 @@ fn check_action_compat(
         return false;
     }
 
+    let mut ok = true;
+    for (split_name, split) in [("train", &ds.train), ("val", &ds.val), ("test", &ds.test)] {
+        if !split.action_errors.is_empty() {
+            ok = false;
+            let sample = &split.action_errors[0];
+            let extra = split.action_errors.len().saturating_sub(1);
+            let suffix = if extra > 0 { format!(" (+{extra} more)") } else { String::new() };
+            push_issue(
+                issues,
+                CompatSeverity::Error,
+                "action_space",
+                format!("{split_name} split contains invalid recorded action(s): {sample}{suffix}"),
+                "repair or clamp out-of-range/non-finite recorded actions to match `world.yaml` action_space bounds",
+            );
+        }
+    }
+
     if let Some(model_space) = meta.action_space.as_ref() {
         match (model_space, ds_space) {
             (ActionSpace::Discrete { names: mn }, ActionSpace::Discrete { names: dn }) if mn != dn => {
@@ -134,7 +120,7 @@ fn check_action_compat(
                     CompatSeverity::Warning,
                     "action_space",
                     format!(
-                        "discrete action count matches ({}), but action names/order differ: model={mn:?} vs dataset={dn:?}",
+                        "architectural discrete action count matches ({}), but action names/order differ: model={mn:?} vs dataset={dn:?}",
                         mn.len()
                     ),
                     "verify discrete action index mapping so model commands correspond to the same dataset actions",
@@ -149,7 +135,7 @@ fn check_action_compat(
                     CompatSeverity::Warning,
                     "action_space",
                     format!(
-                        "continuous action dimension matches ({}), but names or bounds differ (model names={mn:?} [{ml:?}..{mh:?}], dataset names={dn:?} [{dl:?}..{dh:?}])",
+                        "architectural continuous action dimension matches ({}), but names or bounds differ (model names={mn:?} [{ml:?}..{mh:?}], dataset names={dn:?} [{dl:?}..{dh:?}])",
                         mn.len()
                     ),
                     "rescale or align continuous action bounds and channel ordering before fine-tuning or eval",
@@ -158,12 +144,102 @@ fn check_action_compat(
             _ => {}
         }
     }
-    true
+    ok
+}
+
+fn validate_sidecar_alignment(
+    split_name: &str,
+    split: &InspectedSplit,
+    sidecar: &folo_data::world::boxes::WorldBoxSidecar,
+    require_all_episodes: bool,
+    issues: &mut Vec<OmniCompatIssue>,
+) -> bool {
+    let mut ok = true;
+    let mut seen_ids = HashSet::with_capacity(split.episodes.len());
+    let mut missing_eps = 0usize;
+    let mut first_missing: Option<&str> = None;
+    let mut mismatched_eps = 0usize;
+    let mut first_mismatch: Option<String> = None;
+
+    for ep in &split.episodes {
+        if !seen_ids.insert(ep.id.as_str()) {
+            ok = false;
+            push_issue(
+                issues,
+                CompatSeverity::Error,
+                "box_sidecar",
+                format!("{split_name} split contains duplicate episode id {:?}", ep.id),
+                "ensure every episode in a split has a unique episode id before joint training",
+            );
+            continue;
+        }
+        match sidecar.episodes.get(ep.id.as_str()) {
+            Some(frames) if frames.len() != ep.num_frames => {
+                ok = false;
+                mismatched_eps += 1;
+                if first_mismatch.is_none() {
+                    first_mismatch = Some(format!(
+                        "episode {:?} has {} box frame(s), expected {}",
+                        ep.id,
+                        frames.len(),
+                        ep.num_frames
+                    ));
+                }
+            }
+            Some(_) => {}
+            None => {
+                missing_eps += 1;
+                if first_missing.is_none() {
+                    first_missing = Some(ep.id.as_str());
+                }
+            }
+        }
+    }
+
+    if let Some(detail) = first_mismatch {
+        let extra =
+            if mismatched_eps > 1 { format!(" (+{} more)", mismatched_eps - 1) } else { String::new() };
+        push_issue(
+            issues,
+            CompatSeverity::Error,
+            "box_sidecar",
+            format!("{split_name}_boxes.json frame count mismatch: {detail}{extra}"),
+            format!(
+                "regenerate `{split_name}_boxes.json` so every episode has exactly one box list per frame"
+            ),
+        );
+    }
+    if let Some(ep_id) = first_missing {
+        let extra = if missing_eps > 1 { format!(" (+{} more)", missing_eps - 1) } else { String::new() };
+        if require_all_episodes {
+            ok = false;
+            push_issue(
+                issues,
+                CompatSeverity::Error,
+                "box_sidecar",
+                format!(
+                    "{split_name}_boxes.json is missing episode {ep_id:?}{extra} (joint training requires boxes for every train episode)"
+                ),
+                format!("regenerate `{split_name}_boxes.json` covering all {split_name} episodes"),
+            );
+        } else {
+            push_issue(
+                issues,
+                CompatSeverity::Warning,
+                "box_sidecar",
+                format!("{split_name}_boxes.json is missing episode {ep_id:?}{extra}"),
+                format!(
+                    "regenerate `{split_name}_boxes.json` so all {split_name} episodes have detection labels"
+                ),
+            );
+        }
+    }
+    ok
 }
 
 fn check_boxes_and_classes(
     model: &OmniModelConfig,
-    ds: &LoadedWorldDataset,
+    ds: &InspectedWorld,
     issues: &mut Vec<OmniCompatIssue>,
 ) -> Result<(OmniBoxSidecarPresence, Vec<String>, bool), Error> {
     let mut presence = OmniBoxSidecarPresence { train: false, val: false, test: false };
@@ -171,26 +247,26 @@ fn check_boxes_and_classes(
     let mut ok = true;
 
     for (name, split) in [("train", &ds.train), ("val", &ds.val), ("test", &ds.test)] {
-        match split.load_boxes() {
+        match &split.sidecar {
             Ok(Some(sidecar)) => {
                 match name {
                     "train" => presence.train = true,
                     "val" => presence.val = true,
                     _ => presence.test = true,
                 }
-                loaded.push((name, sidecar.classes));
+                if !validate_sidecar_alignment(name, split, sidecar, name == "train", issues) {
+                    ok = false;
+                }
+                loaded.push((name, sidecar.classes.clone()));
             }
             Ok(None) => {}
-            Err(e) => {
-                if e.to_string().contains(folo_data::guard::DENIED) {
-                    return Err(map_world_data_err(&ds.root, e));
-                }
+            Err(msg) => {
                 ok = false;
                 push_issue(
                     issues,
                     CompatSeverity::Error,
                     "box_sidecar",
-                    format!("failed to load {name}_boxes.json: {e}"),
+                    format!("failed to load {name}_boxes.json: {msg}"),
                     format!(
                         "repair or regenerate `{name}_boxes.json` with valid normalized boxes and class IDs"
                     ),
@@ -210,6 +286,16 @@ fn check_boxes_and_classes(
             );
         }
         return Ok((presence, Vec::new(), ok));
+    }
+
+    if !ds.train.episodes.is_empty() && !presence.train {
+        push_issue(
+            issues,
+            CompatSeverity::Warning,
+            "box_sidecar",
+            "train_boxes.json is missing while val/test box sidecars exist; joint vision+world training requires train boxes",
+            "generate `train_boxes.json` (or train in WorldSelfSupervised mode)",
+        );
     }
 
     let (first_split, first_classes) = &loaded[0];
@@ -344,12 +430,12 @@ fn check_rewards_and_dones(
 
 fn check_episodes_and_context(
     model: &OmniModelConfig,
-    ds: &LoadedWorldDataset,
+    ds: &InspectedWorld,
     issues: &mut Vec<OmniCompatIssue>,
 ) -> (OmniEpisodeCounts, bool) {
-    let train = ds.train.len() as u64;
-    let val = ds.val.len() as u64;
-    let test = ds.test.len() as u64;
+    let train = ds.train.episodes.len() as u64;
+    let val = ds.val.episodes.len() as u64;
+    let test = ds.test.episodes.len() as u64;
     let total = train.saturating_add(val).saturating_add(test);
     let counts = OmniEpisodeCounts { train, val, test, total };
     let mut ok = true;
@@ -397,38 +483,93 @@ fn check_episodes_and_context(
         );
     }
 
-    let min_frames = model.context_len.saturating_add(1);
-    let (mut short_eps, mut total_checked) = (0u64, 0u64);
-    for split in [&ds.train, &ds.val, &ds.test] {
-        for i in 0..split.len() {
-            total_checked = total_checked.saturating_add(1);
-            if split.episode_len(i) < min_frames {
-                short_eps = short_eps.saturating_add(1);
-            }
-        }
-    }
-    if short_eps > 0 && short_eps == total_checked {
+    // Training uses `StartPadding::RepeatFirst`, so any episode with `>= 2` frames yields `len - 1`
+    // 1-step training windows. Validation requires unpadded `context_len + horizon` (`>= context_len + 1`) frames.
+    let min_val_frames = model.context_len.saturating_add(1);
+    let train_windows: u64 =
+        ds.train.episodes.iter().filter(|e| e.num_frames >= 2).map(|e| (e.num_frames - 1) as u64).sum();
+    let train_unpadded = ds.train.episodes.iter().filter(|e| e.num_frames >= min_val_frames).count() as u64;
+    if train > 0 && train_windows == 0 {
         ok = false;
         push_issue(
             issues,
             CompatSeverity::Error,
             "context",
             format!(
-                "all {total_checked} episode(s) have fewer than context_len + 1 ({min_frames}) frames; no valid transition window can be formed"
+                "all {train} train episode(s) have fewer than 2 frames; 0 training windows can be formed"
             ),
-            format!(
-                "record episodes with at least {min_frames} frames or use a model with smaller context_len"
-            ),
+            "record train episodes with at least 2 frames",
         );
-    } else if short_eps > 0 {
+    } else if train > 0 && train_unpadded == 0 {
         push_issue(
             issues,
             CompatSeverity::Warning,
             "context",
             format!(
-                "{short_eps} of {total_checked} episode(s) have fewer than context_len + 1 ({min_frames}) frames and will be skipped"
+                "all {train} train episode(s) have fewer than context_len + 1 ({min_val_frames}) frames; training remains usable ({train_windows} 1-step window(s)) via start-frame padding, but unpadded full-context windows are unavailable"
             ),
-            format!("filter out episodes shorter than {min_frames} frames to avoid wasted data"),
+            format!(
+                "record longer episodes (>= {min_val_frames} frames) to avoid relying solely on StartPadding::RepeatFirst"
+            ),
+        );
+    } else if train > 0 && train_unpadded < train {
+        let short = train - train_unpadded;
+        push_issue(
+            issues,
+            CompatSeverity::Info,
+            "context",
+            format!(
+                "{short} of {train} train episode(s) are shorter than context_len + 1 ({min_val_frames}) frames and will use start-frame padding ({train_windows} total 1-step train window(s))"
+            ),
+            "record episodes of at least context_len + 1 frames when full unpadded temporal context is desired",
+        );
+    }
+
+    let val_usable = ds.val.episodes.iter().filter(|e| e.num_frames >= min_val_frames).count() as u64;
+    let val_windows: u64 = ds
+        .val
+        .episodes
+        .iter()
+        .filter(|e| e.num_frames >= min_val_frames)
+        .map(|e| (e.num_frames + 1 - min_val_frames) as u64)
+        .sum();
+    if val > 0 && val_usable == 0 {
+        ok = false;
+        push_issue(
+            issues,
+            CompatSeverity::Error,
+            "context",
+            format!(
+                "all {val} val episode(s) have fewer than context_len + 1 ({min_val_frames}) frames (validation requires context_len + horizon frames; 0 usable val windows, {train_windows} padded 1-step train window(s))"
+            ),
+            format!(
+                "record validation episodes with at least {min_val_frames} frames or use a model with smaller context_len"
+            ),
+        );
+    } else if val > 0 && val_usable < val {
+        let short = val - val_usable;
+        push_issue(
+            issues,
+            CompatSeverity::Warning,
+            "context",
+            format!(
+                "{short} of {val} val episode(s) have fewer than context_len + 1 ({min_val_frames}) frames and will be skipped during validation ({val_windows} usable 1-step val window(s))"
+            ),
+            format!("record or filter validation episodes to at least {min_val_frames} frames"),
+        );
+    }
+
+    let test_usable = ds.test.episodes.iter().filter(|e| e.num_frames >= min_val_frames).count() as u64;
+    if test > 0 && test_usable < test {
+        let short = test - test_usable;
+        push_issue(
+            issues,
+            CompatSeverity::Warning,
+            "context",
+            format!(
+                "{short} of {test} test episode(s) have fewer than context_len + 1 ({min_val_frames}) frames (unpadded evaluation requires context_len + horizon frames)"
+            ),
+            format!("record or filter test episodes to at least {min_val_frames} frames"),
         );
     }
 
@@ -436,28 +577,18 @@ fn check_episodes_and_context(
 }
 
 pub(super) fn build_compat_result(
+    policy: &PathPolicy,
     model_path: &Path,
     dataset_path: &Path,
 ) -> Result<CheckOmniDatasetCompatResult, Error> {
-    let header = read_omni_header(model_path)?;
-    std::fs::metadata(dataset_path).map_err(|e| {
-        if e.kind() == ErrorKind::NotFound {
-            missing_file_err(dataset_path)
-        } else {
-            Error::new(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "io_error",
-                format!("cannot stat {}: {e}", folo_api::json::path(dataset_path)),
-            )
-        }
-    })?;
-    let ds = open_world(dataset_path).map_err(|e| map_world_data_err(dataset_path, e))?;
+    let header = read_omni_header(policy, model_path)?;
+    let ds = inspect_world_confined(policy, dataset_path)?;
 
     let m = &header.meta.model;
     let [op_w, op_h] = m.operating_size();
     let mut issues = Vec::new();
 
-    let action_space_ok = check_action_compat(&header.meta, &ds.manifest.action_space, &mut issues);
+    let action_space_ok = check_action_compat(&header.meta, &ds, &mut issues);
     let (box_sidecars, box_classes, class_names_ok) = check_boxes_and_classes(m, &ds, &mut issues)?;
     let rewards_dones_ok =
         check_rewards_and_dones(m, ds.manifest.has_rewards, ds.manifest.has_dones, &mut issues);
@@ -491,7 +622,7 @@ pub(super) fn build_compat_result(
 
     Ok(CheckOmniDatasetCompatResult {
         compatible: error_count == 0,
-        model_path: folo_api::json::path(model_path),
+        model_path: folo_api::json::path(&header.resolved_path),
         dataset_path: folo_api::json::path(&ds.root),
         model: OmniCompatModelSummary {
             scale: m.scale.as_str().into(),

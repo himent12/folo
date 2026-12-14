@@ -60,15 +60,6 @@ impl Confinement {
         check_world_dir_confined(&self.policy, path, true)
     }
 
-    /// Validates a local world dataset directory/manifest and any optional `<split>_boxes.json` sidecars
-    /// under `--confine` when inspecting a dataset directly from this MCP process. Blocking.
-    pub fn check_world_path_local(&self, path: &Path) -> Result<(), Error> {
-        if !self.policy.confine {
-            return Ok(());
-        }
-        check_world_dir_confined(&self.policy, path, true)
-    }
-
     /// Verifies that `world_eval` will not read any world dataset outside `--data-dir` — whether
     /// `dataset_id` is explicit, inherited from `model.dataset_id`, or resolved by action-space fallback. Blocking.
     pub fn check_world_eval_target(
@@ -117,6 +108,7 @@ fn check_world_dir_confined(
         policy.check_existing_inside(path.parent().unwrap_or(path))?;
     } else {
         policy.check_path_if_present(&path.join(WORLD_MANIFEST_FILE))?;
+        policy.check_path_if_present(&path.join("world.yml"))?;
     }
     let loc = locate_world(path).map_err(|e| map_world_open_err(e, path, preserve_format_err))?;
     policy.check_existing_inside(&loc.root)?;
@@ -133,11 +125,27 @@ fn check_world_dir_confined(
                 forbidden("world.yaml split entry must not be empty")
             });
         }
-        let candidate = resolve_under(&loc.root, trimmed);
-        policy.check_dir_inside(&candidate)?;
-        if std::fs::symlink_metadata(&candidate).is_ok() && policy.check_existing_inside(&candidate)?.is_dir()
-        {
-            check_world_tree_inside(policy, &candidate, 0, &mut visited)?;
+        // Check both the exact entry passed to `open_world` (`raw`) and the trimmed form so
+        // whitespace-padded split paths can never bypass confinement on Unix or Windows.
+        for entry in [raw.as_str(), trimmed] {
+            let candidate = resolve_under(&loc.root, entry);
+            policy.check_dir_inside(&candidate)?;
+            if std::fs::symlink_metadata(&candidate).is_ok()
+                && policy.check_existing_inside(&candidate)?.is_dir()
+            {
+                check_world_tree_inside(policy, &candidate, 0, &mut visited)?;
+            }
+        }
+        if raw != trimmed {
+            return Err(if preserve_format_err {
+                folo_server::world::err_invalid_dataset(format!(
+                    "world.yaml split entry `{raw}` must not have leading or trailing whitespace"
+                ))
+            } else {
+                forbidden(format!(
+                    "world.yaml split entry `{raw}` must not have leading or trailing whitespace"
+                ))
+            });
         }
     }
     for split_name in ["train", "val", "test"] {
@@ -184,6 +192,9 @@ fn map_world_open_err(e: folo_data::DataError, path: &Path, preserve_format_err:
             }
             folo_data::DataError::Format(_) | folo_data::DataError::Unfinished(_) => {
                 return folo_server::data_error(e, &path.to_string_lossy());
+            }
+            folo_data::DataError::Config(m) => {
+                return folo_server::world::err_invalid_dataset(m.clone());
             }
             _ => {}
         }

@@ -38,7 +38,7 @@ pub use engine::{
 pub use error::{OmniError, Result};
 pub use io::{
     OMNI_FAMILY, OMNI_FORMAT_SPEC, OMNI_TASK, OmniWeightsMeta, load_omni_weights_from_bytes, omni_task_kind,
-    write_omni_weights_to_bytes,
+    validate_omni_header_tensors, write_omni_weights_to_bytes,
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use io::{export_omni_f16, inspect_omni_meta, load_omni_weights, save_omni_weights};

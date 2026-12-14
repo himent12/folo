@@ -3,7 +3,7 @@
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashSet};
 use std::fmt::Write as _;
-use std::io::{Read, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use folo_core::{DType, Tensor};
@@ -111,6 +111,13 @@ impl Container {
     /// Read and validate only the header of `path` (`8 + N` bytes) without reading tensor payloads.
     pub fn read_header(path: &Path) -> Result<Self> {
         let f = std::fs::File::open(path).map_err(|e| Error::io(path, e))?;
+        Self::read_header_from_file(f, path)
+    }
+
+    /// Read and validate only the header (`8 + N` bytes) from an already-opened [`std::fs::File`],
+    /// avoiding pathname re-opens after caller-side confinement checks.
+    pub fn read_header_from_file(mut f: std::fs::File, path: &Path) -> Result<Self> {
+        f.seek(SeekFrom::Start(0)).map_err(|e| Error::io(path, e))?;
         let file_len = f.metadata().map_err(|e| Error::io(path, e))?.len();
         let (mut prefix, mut f) = (Vec::with_capacity(8), f.take(8));
         f.read_to_end(&mut prefix).map_err(|e| Error::io(path, e))?;
