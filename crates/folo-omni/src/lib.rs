@@ -29,9 +29,10 @@ pub mod train;
 
 pub use config::{OmniModelConfig, OmniScale, OmniScaleSpec};
 pub use engine::{
-    AnticipatedStep, BatchedOmniRolloutEngine, BatchedOmniState, BatchedOmniStep, BatchedPriorMode,
-    OmniModel, OmniReflexRunner, OmniResizePolicy, OmniRolloutEngine, OmniRolloutState, OmniRolloutStep,
-    OmniSampleOutput, ReflexOutput, TemporalDetectEngine, TemporalDetectOutput, sample_next_frame_omni,
+    AnticipatedStep, AutonomousForecastMode, BatchedOmniRolloutEngine, BatchedOmniState, BatchedOmniStep,
+    BatchedPriorMode, OmniModel, OmniReflexRunner, OmniResizePolicy, OmniRolloutEngine, OmniRolloutState,
+    OmniRolloutStep, OmniSampleOutput, ReflexOutput, TemporalDetectEngine, TemporalDetectOutput,
+    sample_next_frame_omni,
 };
 pub use error::{OmniError, Result};
 pub use io::{
@@ -41,17 +42,17 @@ pub use io::{
 #[cfg(not(target_arch = "wasm32"))]
 pub use io::{export_omni_f16, inspect_omni_meta, load_omni_weights, save_omni_weights};
 pub use model::{
-    ConvGnSilu, FoloOmniModel, FuturePyramid, FuturePyramidAdapter, GnResBlock, LatentOmniModel,
-    ObjectPriorInjector, OmniBoxBranch, OmniClsBranch, OmniDetectHead, OmniDynamicsCore, OmniHeadLevel,
-    OmniNeck, OmniNeckFeatures, OmniO2oLevel, OmniPerceptionContext, OmniPerceptionEncoder,
-    OmniRewardDoneHead, OmniSppf, OmniVelocityOutput, PerceptionPyramid, PredictiveFusionGate,
-    PredictiveFusionLevel,
+    ActionForecastSampling, ActionPriorHead, ActionPriorOutput, ConvGnSilu, FoloOmniModel, FuturePyramid,
+    FuturePyramidAdapter, GnResBlock, LatentOmniModel, ObjectPriorInjector, OmniBoxBranch, OmniClsBranch,
+    OmniDetectHead, OmniDynamicsCore, OmniHeadLevel, OmniNeck, OmniNeckFeatures, OmniO2oLevel,
+    OmniPerceptionContext, OmniPerceptionEncoder, OmniRewardDoneHead, OmniSppf, OmniVelocityOutput,
+    PerceptionPyramid, PredictiveFusionGate, PredictiveFusionLevel,
 };
 pub use objective::{
-    OmniLoss, OmniLossValues, OmniObjective, OmniObjectiveConfig, build_motion_salience_map,
-    build_object_weight_map, build_pseudo_saliency_weight_map, combine_frame_boxes,
-    combine_object_and_motion_weight_map, corrupt_target_frames, corrupt_target_frames_with_boxes,
-    corrupt_target_frames_with_boxes_in_space, jepa_future_feat_loss,
+    OmniLoss, OmniLossValues, OmniObjective, OmniObjectiveConfig, apply_current_action_dropout,
+    build_motion_salience_map, build_object_weight_map, build_pseudo_saliency_weight_map,
+    combine_frame_boxes, combine_object_and_motion_weight_map, corrupt_target_frames,
+    corrupt_target_frames_with_boxes, corrupt_target_frames_with_boxes_in_space, jepa_future_feat_loss,
 };
 pub use planner::{ObjectAwareBranchScorer, OmniPlanner, OmniPlannerConfig};
 #[cfg(not(target_arch = "wasm32"))]

@@ -115,20 +115,20 @@ fn merge_perception_ctx_no_grad(
 /// `OmniDetectHead`.
 ///
 /// Drops full-resolution `s0` and half-resolution `s1` immediately after `down1`/`down2` (reducing
-/// peak GPU buffer residency) and skips unused `scene_vec` (`GAP+GMP+cat`) whenever
-/// `model.config().object_prior == false`.
+/// peak GPU buffer residency) and skips unused `scene_vec` (`GAP+GMP+cat`) whenever `need_scene_vec`
+/// is `false`.
 pub(super) fn extract_perception_and_optional_head(
     model: &FoloOmniModel,
     context: &Tensor,
     need_det_head: bool,
     need_prev_n3_det: bool,
+    need_scene_vec: bool,
     pixel_hw: [usize; 2],
     prev_n3_reuse: Option<(&Tensor, &[bool])>,
 ) -> Result<(OmniPerceptionContext, Option<HeadOutputV2>, Option<Tensor>)> {
     let cfg = model.config();
     let c_z = cfg.latent_channels;
     let l = cfg.context_len;
-    let need_scene_vec = cfg.object_prior;
     let (b, _, _, _) = context.dims4()?;
     let ctx_cast = match_dtype(context, model.weight_dtype())?;
 

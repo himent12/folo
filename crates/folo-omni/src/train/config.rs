@@ -122,6 +122,11 @@ pub struct OmniTrainConfig {
     /// Linear ramp duration in epochs over which effective Self-Forcing probability ramps from `0.0`
     /// at warmup end to `self_forcing_prob` (`0` switches immediately).
     pub self_forcing_ramp_epochs: u32,
+    /// Probability in `[0.0, 1.0]` of dropping the current action slot `L - 1` to the null token
+    /// during Self-Forcing unrolls so multi-step autonomous rollouts stay in-distribution
+    /// (`0.0` disables for bit-identical legacy parity).
+    #[serde(default)]
+    pub self_forcing_action_drop_prob: f32,
     /// Diffusion Forcing independent per-context-frame Gaussian noise std (`0.0` disables).
     pub context_noise_std: f32,
     /// Repeat factor (`1..=64`, default `4`) applied to terminal (`done == 1`) transitions.
@@ -193,6 +198,7 @@ impl Default for OmniTrainConfig {
             self_forcing_prob: 0.2,
             self_forcing_steps: 1,
             self_forcing_ramp_epochs: 0,
+            self_forcing_action_drop_prob: 0.0,
             context_noise_std: 0.0,
             terminal_oversample: 4,
             rare_class_oversample: 1,
@@ -270,6 +276,7 @@ impl OmniTrainConfig {
         check_range_usize(C, "terminal_oversample", self.terminal_oversample, 1, 64)?;
         check_range_usize(C, "rare_class_oversample", self.rare_class_oversample, 1, 16)?;
         check_prob_f32(C, "self_forcing_prob", self.self_forcing_prob)?;
+        check_prob_f32(C, "self_forcing_action_drop_prob", self.self_forcing_action_drop_prob)?;
         check_range_usize(C, "self_forcing_steps", self.self_forcing_steps, 1, model_cfg.context_len)?;
         if self.mode != OmniTrainMode::VisionOnly {
             validate_augment_for_action(&self.augment, &model_cfg.action)?;
@@ -573,6 +580,7 @@ pub(super) fn validate_resume_config_compat(saved: &OmniTrainConfig, cur: &OmniT
             && saved.self_forcing_prob.to_bits() == cur.self_forcing_prob.to_bits()
             && saved.self_forcing_ramp_epochs == cur.self_forcing_ramp_epochs
             && saved.self_forcing_steps == cur.self_forcing_steps
+            && saved.self_forcing_action_drop_prob.to_bits() == cur.self_forcing_action_drop_prob.to_bits()
             && saved.context_noise_std.to_bits() == cur.context_noise_std.to_bits(),
         "cannot resume: terminal_oversample, rare_class_oversample, self_forcing, or context_noise_std does not match saved checkpoint"
     );

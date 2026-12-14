@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::OmniModelConfig;
 use crate::error::{OmniError, Result, ensure_omni};
-use crate::model::FoloOmniModel;
+use crate::model::{ActionPriorHead, FoloOmniModel};
 
 /// Canonical `folo.task` string for unified Vision-World `.folo` containers.
 pub const OMNI_TASK: &str = "omni";
@@ -176,7 +176,7 @@ fn load_from_opened_file(file: &FoloFile) -> Result<(FoloOmniModel, OmniWeightsM
         ("dynamics.in_conv.weight", &[spec.dynamics[0], meta.model.dynamics_in_channels(), 3, 3]),
         ("dynamics.out_conv.weight", &[meta.model.latent_channels, spec.dynamics[0], 3, 3]),
     ];
-    for (name, want_shape) in sentinels {
+    let check_sentinel = |name: &str, want_shape: &[usize]| -> Result<()> {
         let ema_name = format!("ema.{name}");
         let info = file.info(&ema_name).or_else(|| file.info(name)).ok_or_else(|| {
             OmniError::Invalid(format!(
@@ -188,6 +188,21 @@ fn load_from_opened_file(file: &FoloFile) -> Result<(FoloOmniModel, OmniWeightsM
                 "omni tensor `{name}` has shape {:?}, expected {want_shape:?} for {:?}",
                 info.shape, meta.model
             )));
+        }
+        Ok(())
+    };
+    for (name, want_shape) in sentinels {
+        check_sentinel(name, want_shape)?;
+    }
+    if meta.model.action_prior_head {
+        check_sentinel("action_prior.fc1.weight", &[spec.cond_dim, ActionPriorHead::input_dim(&meta.model)])?;
+        match meta.model.action {
+            WorldActionConfig::Discrete { num_actions } => {
+                check_sentinel("action_prior.logits_out.weight", &[num_actions, spec.cond_dim])?;
+            }
+            WorldActionConfig::Continuous { dim } => {
+                check_sentinel("action_prior.mean_out.weight", &[dim, spec.cond_dim])?;
+            }
         }
     }
 

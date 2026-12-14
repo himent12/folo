@@ -7,15 +7,17 @@
 use std::cell::Cell;
 
 use folo_core::rng::Rng;
-use folo_core::{Tensor, no_grad, with_autocast};
+use folo_core::{DType, Tensor, no_grad, with_autocast};
 use folo_data::world::Action;
-use folo_world::{BatchedNoiseMode, SampleConfig};
+use folo_world::{BatchedNoiseMode, SampleConfig, WorldActionConfig};
 
 use crate::error::{OmniError, Result, ensure_omni};
-use crate::model::PreparedObjectPrior;
+use crate::model::{ActionForecastSampling, PreparedObjectPrior};
 
-use super::super::helpers::{canonical_f32_bits, make_prev_n3_tag, prepare_action_batch_tensor, tile_batch};
-use super::super::sampler::sample_next_frame_omni_prepared;
+use super::super::helpers::{
+    canonical_f32_bits, ensure_tight_dense, make_prev_n3_tag, prepare_action_batch_tensor, tile_batch,
+};
+use super::super::sampler::sample_next_frame_omni_prepared_opts;
 use super::super::{
     OmniModel, cast_dtype, push_opt_input, resolve_slot_mask, take_future_pyramid, take_slot,
 };
@@ -26,12 +28,83 @@ use super::helpers::{
 use super::state::{BatchedOmniStep, BatchedPriorMode, FuturePyramidTag, PrevFutureF3Tag};
 
 impl<M: OmniModel> BatchedOmniRolloutEngine<M> {
+    pub(super) fn null_action_batch_tensor(&self, batch_size: usize, use_history: bool) -> Result<Tensor> {
+        match &self.model.config().action {
+            WorldActionConfig::Discrete { num_actions } => {
+                if use_history {
+                    Ok(Tensor::full_with([batch_size, 1], *num_actions as f64, DType::U32, self.device)?)
+                } else {
+                    Ok(Tensor::full_with([batch_size], *num_actions as f64, DType::U32, self.device)?)
+                }
+            }
+            WorldActionConfig::Continuous { dim } => {
+                if use_history {
+                    Ok(Tensor::zeros_with([batch_size, 1, *dim + 1], self.dtype, self.device)?)
+                } else {
+                    Ok(Tensor::zeros_with([batch_size, *dim + 1], self.dtype, self.device)?)
+                }
+            }
+        }
+    }
+
+    pub(super) fn predict_batch_autonomous_action_tensor(
+        &self,
+        sampling: ActionForecastSampling,
+    ) -> Result<Tensor> {
+        let _ng = no_grad();
+        with_autocast(false, || -> Result<Tensor> {
+            let omni = self.model.omni_model();
+            let model_cfg = self.model.config();
+            let context_len = model_cfg.context_len;
+            let use_history = self.model.supports_action_history() && context_len > 1;
+            let prev_n3_valid = self.state.prev_n3.is_some()
+                && self.state.prev_n3_tag
+                    == Some(make_prev_n3_tag(self.engine_id, &self.state.context, omni));
+            let active_prev_n3 = if prev_n3_valid { self.state.prev_n3.as_ref() } else { None };
+            let pctx = omni.extract_perception_context_with_prev_n3(&self.state.context, active_prev_n3)?;
+            let past_actions = if context_len > 1 {
+                Some(self.state.action_history.narrow(1, 1, context_len - 1)?)
+            } else {
+                None
+            };
+            let prior_out =
+                omni.predict_action_prior(&pctx, self.state.memory.as_ref(), past_actions.as_ref())?;
+            let mut act_rng =
+                Rng::seed(folo_data::mix_seed(&[self.state.seed, self.state.philox_counter, 0x4241_4354]));
+            let step_t =
+                prior_out.to_action_step_tensor(sampling, use_history, self.dtype, Some(&mut act_rng))?;
+            ensure_tight_dense(&step_t)
+        })
+    }
+
     pub(super) fn step_batch_inner(
         &mut self,
         actions: &[Action],
         cfg: &SampleConfig,
         decode_frames: bool,
         emit_future: bool,
+    ) -> Result<BatchedOmniStep> {
+        let model_cfg = self.model.config();
+        let use_history = self.model.supports_action_history() && model_cfg.context_len > 1;
+        let action_tensor = prepare_action_batch_tensor(
+            &model_cfg.action,
+            actions,
+            self.state.batch_size,
+            use_history,
+            self.dtype,
+            self.device,
+            "BatchedOmniRolloutEngine::step_batch",
+        )?;
+        self.step_batch_tensor_inner(action_tensor, cfg, decode_frames, emit_future, true)
+    }
+
+    pub(super) fn step_batch_tensor_inner(
+        &mut self,
+        action_tensor: Tensor,
+        cfg: &SampleConfig,
+        decode_frames: bool,
+        emit_future: bool,
+        allow_cfg: bool,
     ) -> Result<BatchedOmniStep> {
         cfg.validate()?;
         let _ng = no_grad();
@@ -48,15 +121,6 @@ impl<M: OmniModel> BatchedOmniRolloutEngine<M> {
             let model_cfg = self.model.config();
             let context_len = model_cfg.context_len;
             let use_history = self.model.supports_action_history() && context_len > 1;
-            let action_tensor = prepare_action_batch_tensor(
-                &model_cfg.action,
-                actions,
-                batch_size,
-                use_history,
-                self.dtype,
-                self.device,
-                "BatchedOmniRolloutEngine::step_batch",
-            )?;
 
             let tile_z0 = !cfg.deterministic_init
                 && matches!(self.noise_mode, BatchedNoiseMode::Shared)
@@ -156,15 +220,17 @@ impl<M: OmniModel> BatchedOmniRolloutEngine<M> {
             let has_prior = prepared_prior.is_some();
             let has_grounding = prepared_prior.as_ref().is_some_and(|p| p.grounding.is_some());
             let (sched_tag, sched_param_bits) = cfg.schedule.plan_key_parts();
+            let eff_cfg_scale = if allow_cfg { cfg.cfg_scale } else { 1.0 };
+            let eff_cfg_rescale = if allow_cfg { cfg.cfg_rescale } else { 0.0 };
             let plan_key = [
                 cfg.solver.plan_tag(),
                 cfg.num_steps as u64,
-                canonical_f32_bits(cfg.cfg_scale) as u64,
+                canonical_f32_bits(eff_cfg_scale) as u64,
                 canonical_f32_bits(cfg.context_noise_level) as u64,
                 u64::from(cfg.clamp_output),
                 sched_tag,
                 sched_param_bits,
-                canonical_f32_bits(cfg.cfg_rescale) as u64,
+                canonical_f32_bits(eff_cfg_rescale) as u64,
                 u64::from(cfg.deterministic_init),
                 context_len as u64,
                 u64::from(has_rd),
@@ -222,7 +288,7 @@ impl<M: OmniModel> BatchedOmniRolloutEngine<M> {
                     cond: ins[ci].clone(),
                     grounding: gi.map(|i| ins[i].clone()),
                 });
-                let sampled = sample_next_frame_omni_prepared(
+                let sampled = sample_next_frame_omni_prepared_opts(
                     model,
                     ins[0],
                     &full_action,
@@ -231,6 +297,8 @@ impl<M: OmniModel> BatchedOmniRolloutEngine<M> {
                     prior_in.as_ref(),
                     cfg,
                     emit_future,
+                    true,
+                    allow_cfg,
                 )?;
 
                 let mut mask = 0u16;

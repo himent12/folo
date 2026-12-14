@@ -261,6 +261,10 @@ pub struct OmniModelConfig {
     pub object_prior: bool,
     /// Enable World → Vision `PredictiveFusionGate` blending world priors into neck features.
     pub predictive_fusion: bool,
+    /// Enable the optional causal `ActionPriorHead` predicting the next action distribution from
+    /// shared perception features, optional spatial memory, and past-only action history (`0..L-1`).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub action_prior_head: bool,
     /// Channels per frame in the model's operating space (`3` for RGB pixel mode, `C_z` in latent mode).
     #[serde(skip_serializing_if = "is_default_latent_channels")]
     pub latent_channels: usize,
@@ -309,6 +313,7 @@ impl Default for OmniModelConfig {
             o2o_head: false,
             object_prior: true,
             predictive_fusion: true,
+            action_prior_head: false,
             latent_channels: 3,
             latent_space: false,
             latent_downsample: 1,
@@ -360,6 +365,8 @@ impl OmniModelConfig {
         with_object_prior(object_prior: bool);
         /// Enable or disable World → Vision `PredictiveFusionGate`.
         with_predictive_fusion(predictive_fusion: bool);
+        /// Enable or disable the optional causal `ActionPriorHead`.
+        with_action_prior_head(action_prior_head: bool);
         /// Set maximum training context noise `tau_max` in `[0.0, 1.0]`.
         with_max_context_noise(max_context_noise: f32);
         /// Enable or disable activation checkpointing.
@@ -449,6 +456,7 @@ impl OmniModelConfig {
             && self.o2o_head == other.o2o_head
             && self.object_prior == other.object_prior
             && self.predictive_fusion == other.predictive_fusion
+            && self.action_prior_head == other.action_prior_head
             && self.latent_channels == other.latent_channels
             && self.latent_space == other.latent_space
             && self.latent_downsample == other.latent_downsample
@@ -577,9 +585,25 @@ impl OmniModelConfig {
                 }
             })
             .is_some();
+        let action_prior_ok = if self.action_prior_head {
+            let past_len = self.context_len.saturating_sub(1);
+            let slot_dim = (spec.cond_dim / self.context_len).max(16);
+            let past_out_dim = if past_len > 0 { (spec.cond_dim / 2).max(16) } else { 0 };
+            let past_flat_ok = past_len.checked_mul(slot_dim).is_some();
+            let in_dim_ok = 3usize
+                .checked_mul(spec.neck[0])
+                .and_then(|v| v.checked_add(2usize.checked_mul(self.num_classes)?))
+                .and_then(|v| v.checked_add(2usize.checked_mul(spec.encoder[5])?))
+                .and_then(|v| v.checked_add(self.memory_channels))
+                .and_then(|v| v.checked_add(past_out_dim))
+                .is_some();
+            past_flat_ok && in_dim_ok
+        } else {
+            true
+        };
         ensure_omni!(
-            bridge_spatial_ok && bridge_global_ok && reward_head_ok,
-            "{C}: derived bridge or reward/done channel count overflows usize"
+            bridge_spatial_ok && bridge_global_ok && reward_head_ok && action_prior_ok,
+            "{C}: derived bridge, reward/done, or action_prior channel count overflows usize"
         );
         for &c in spec
             .encoder

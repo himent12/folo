@@ -54,7 +54,7 @@ impl Drop for RestoreGrad {
 /// - On CPU, scalar loss values are read immediately (zero sync overhead) and backward is skipped
 ///   early on non-finite losses.
 /// - On GPU, `backward_and_accumulate` executes immediately without a mid-step host sync barrier
-///   and the packed `[11]` on-device loss tensor is deferred to the end of the accumulation window
+///   and the packed `[12]` on-device loss tensor is deferred to the end of the accumulation window
 ///   for a single batched GPU→CPU readback (fused with `unscale_clip_device_prepare` when no
 ///   auxiliary vision batch is due).
 pub(super) enum PendingMicrobatchLoss {
@@ -253,6 +253,7 @@ impl OmniTrainer {
                     has_dones,
                     use_boxes,
                     self_forcing_prob: bptt_sf_prob,
+                    self_forcing_action_drop_prob: self.cfg.self_forcing_action_drop_prob,
                     context_noise_std: self.cfg.context_noise_std,
                     o2m_w,
                     det_loss_scale,
@@ -273,7 +274,14 @@ impl OmniTrainer {
                 self.cfg.device,
             )?;
             if let Some(ref chain) = sf_chain {
-                unpacked.ctx = apply_self_forcing(&self.model, &unpacked.ctx, chain, self.cfg.amp, rng)?;
+                unpacked.ctx = apply_self_forcing(
+                    &self.model,
+                    &unpacked.ctx,
+                    chain,
+                    self.cfg.self_forcing_action_drop_prob,
+                    self.cfg.amp,
+                    rng,
+                )?;
             }
             if self.cfg.context_noise_std > 0.0 {
                 unpacked.ctx = apply_context_noise(
@@ -316,7 +324,7 @@ impl OmniTrainer {
             }
             Ok(PendingMicrobatchLoss::Immediate(vals, ok))
         } else {
-            let packed = tensors.pack_11(self.cfg.device)?;
+            let packed = tensors.pack_12(self.cfg.device)?;
             let can_backward = tensors.known_finite && total.requires_grad();
             drop(tensors);
             if can_backward {
@@ -360,8 +368,8 @@ impl OmniTrainer {
             let packed = with_autocast(false, || -> Result<Tensor> {
                 let d1 = det_t.detach().reshape([1])?;
                 let z3 = Tensor::zeros_with([3], DType::F32, self.cfg.device)?;
-                let z6 = Tensor::zeros_with([6], DType::F32, self.cfg.device)?;
-                Ok(Tensor::cat(&[d1.clone(), z3, d1, z6], 0)?)
+                let z7 = Tensor::zeros_with([7], DType::F32, self.cfg.device)?;
+                Ok(Tensor::cat(&[d1.clone(), z3, d1, z7], 0)?)
             })?;
             let can_backward = det_known_finite && det_t.requires_grad();
             if can_backward {

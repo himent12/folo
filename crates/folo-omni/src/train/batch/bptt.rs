@@ -14,7 +14,7 @@ use crate::config::OmniModelConfig;
 use crate::error::{Result, ensure_omni};
 use crate::model::ops::match_dtype;
 use crate::model::{FoloOmniModel, OmniPerceptionContext, OmniVelocityOpts};
-use crate::objective::{OmniLossTensors, OmniObjective, StepPerceptionReuse};
+use crate::objective::{OmniLossTensors, OmniObjective, StepPerceptionReuse, apply_current_action_dropout};
 
 /// Per-microbatch options for [`compute_omni_bptt_microbatch`].
 #[derive(Debug, Clone, Copy)]
@@ -24,6 +24,7 @@ pub(in crate::train) struct OmniBpttOptions {
     pub has_dones: bool,
     pub use_boxes: bool,
     pub self_forcing_prob: f32,
+    pub self_forcing_action_drop_prob: f32,
     pub context_noise_std: f32,
     pub o2m_w: f32,
     pub det_loss_scale: f32,
@@ -151,6 +152,7 @@ pub(in crate::train) fn compute_omni_bptt_microbatch(
     let mut sum_sc: Option<Tensor> = None;
     let mut sum_rew: Option<Tensor> = None;
     let mut sum_done: Option<Tensor> = None;
+    let mut sum_ap: Option<Tensor> = None;
 
     for k in 0..bptt_steps {
         let mut step_data =
@@ -169,7 +171,7 @@ pub(in crate::train) fn compute_omni_bptt_microbatch(
                     rng,
                 );
                 if !selected_lanes.is_empty() || prev_has_sf {
-                    let (next_ctx, next_n3) = apply_bptt_self_forcing(
+                    let (next_ctx, next_n3, used_act_full) = apply_bptt_self_forcing(
                         model,
                         &step_data.ctx,
                         &prev.ctx,
@@ -180,9 +182,21 @@ pub(in crate::train) fn compute_omni_bptt_microbatch(
                         &selected_lanes,
                         &bnd_lanes,
                         k + 1 < bptt_steps,
+                        opts.self_forcing_action_drop_prob,
                         rng,
                     )?;
                     step_data.ctx = next_ctx;
+                    if opts.self_forcing_action_drop_prob > 0.0 && mcfg.context_len >= 2 {
+                        step_data.act = super::advance_carried_action_window(
+                            &used_act_full,
+                            &step_data.act,
+                            &bnd_lanes,
+                            &mcfg.action,
+                            b,
+                            mcfg.context_len,
+                            device,
+                        )?;
+                    }
                     prev_sf_n3 = next_n3;
                     if !selected_lanes.is_empty() {
                         prev_has_sf = true;
@@ -300,6 +314,7 @@ pub(in crate::train) fn compute_omni_bptt_microbatch(
             acc_opt(&mut sum_sc, lt.shortcut)?;
             acc_opt(&mut sum_rew, lt.reward)?;
             acc_opt(&mut sum_done, lt.done)?;
+            acc_opt(&mut sum_ap, lt.action_prior)?;
             total_tensor = Some(match total_tensor.take() {
                 Some(prev) => prev.add(&lt.total)?,
                 None => lt.total,
@@ -331,6 +346,7 @@ pub(in crate::train) fn compute_omni_bptt_microbatch(
             shortcut: scale(sum_sc)?,
             reward: scale(sum_rew)?,
             done: scale(sum_done)?,
+            action_prior: scale(sum_ap)?,
             temporal_prior: None,
         };
         Ok((avg_tot, packed))
@@ -508,8 +524,9 @@ fn apply_bptt_self_forcing(
     selected_lanes: &[u32],
     boundary_lanes: &[u32],
     want_next_n3: bool,
+    sf_action_drop_prob: f32,
     rng: &mut Rng,
-) -> Result<(Tensor, Option<PrevN3Cache>)> {
+) -> Result<(Tensor, Option<PrevN3Cache>, Tensor)> {
     let (b, cc, h, w) = gt_ctx.dims4()?;
     let k_sel = selected_lanes.len();
     let cfg = model.config();
@@ -519,10 +536,10 @@ fn apply_bptt_self_forcing(
     let device = gt_ctx.device();
 
     let _ng = no_grad();
-    let (next_last, next_n3_cache) = if k_sel == 0 {
+    let (next_last, next_n3_cache, used_act_full) = if k_sel == 0 {
         let gt_last =
             with_autocast(false, || match_dtype(&gt_ctx.narrow(1, c_z * (l - 1), c_z)?, DType::F32))?;
-        (gt_last, None)
+        (gt_last, None, prev_act.clone())
     } else {
         let all_selected = k_sel == b;
         let (in_ctx, in_act, in_h) = if all_selected {
@@ -539,6 +556,8 @@ fn apply_bptt_self_forcing(
         let t_zero = Tensor::zeros_with([k_sel], DType::F32, device)?;
         let tau_zero = Tensor::zeros_with([k_sel], DType::F32, device)?;
         let z0 = Tensor::randn_on([k_sel, c_z, h, w], 0.0, 1.0, DType::F32, device, rng)?;
+        let in_act =
+            apply_current_action_dropout(&in_act, &cfg.action, k_sel, l, sf_action_drop_prob, device, rng)?;
 
         let pctx = if model.object_prior.is_some() {
             Some(resolve_bptt_sf_perception(
@@ -579,7 +598,17 @@ fn apply_bptt_self_forcing(
                 merge_rows_at_lanes(gt_last_f32, x_self, selected_lanes, b, device)
             }
         })?;
-        (frame, next_cache)
+        let used_full = if sf_action_drop_prob > 0.0 && l >= 2 {
+            if all_selected {
+                in_act
+            } else {
+                let base = super::align_action_flag_width(prev_act, &in_act, &cfg.action, device)?;
+                merge_rows_at_lanes(base, in_act, selected_lanes, b, device)?
+            }
+        } else {
+            prev_act.clone()
+        };
+        (frame, next_cache, used_full)
     };
 
     let out_ctx = with_autocast(false, || -> Result<Tensor> {
@@ -599,7 +628,7 @@ fn apply_bptt_self_forcing(
             merge_rows_at_lanes(shifted, bnd_gt, boundary_lanes, b, device)
         }
     })?;
-    Ok((out_ctx, next_n3_cache))
+    Ok((out_ctx, next_n3_cache, used_act_full))
 }
 
 fn mask_boundary_lanes(
@@ -667,7 +696,7 @@ mod tests {
             Tensor::cat(&[Tensor::full([2, 3, 32, 32], -0.5), Tensor::full([2, 3, 32, 32], -0.25)], 1)
                 .unwrap();
         let act = Tensor::from_vec(vec![0u32, 1, 2, 3], [2, 2]).unwrap();
-        let (out, _) = apply_bptt_self_forcing(
+        let (out, _, _) = apply_bptt_self_forcing(
             &model,
             &gt_ctx,
             &prev_ctx,
@@ -678,6 +707,7 @@ mod tests {
             &[0],
             &[1],
             false,
+            0.0,
             &mut Rng::seed(9),
         )
         .unwrap();
@@ -766,5 +796,69 @@ mod tests {
             ),
             bits(&ref_o2m.s3)
         );
+    }
+
+    #[test]
+    fn bptt_self_forcing_carries_dropped_actions_and_resets_at_boundary() {
+        let mcfg = tiny_disc_cfg(2).with_object_prior(false).with_reward_done(false);
+        let null_id = 4u32; // tiny_disc_cfg has num_actions = 4
+        let model = FoloOmniModel::new(mcfg.clone(), &mut Rng::seed(741)).unwrap();
+
+        let prev_ctx = Tensor::randn([2, 6, 32, 32], 0.0, 0.3, &mut Rng::seed(742));
+        let gt_ctx_1 = Tensor::randn([2, 6, 32, 32], 0.0, 0.3, &mut Rng::seed(743));
+        let gt_ctx_2 = Tensor::randn([2, 6, 32, 32], 0.0, 0.3, &mut Rng::seed(744));
+
+        // Step 0 -> 1: lane 0 selected with drop_prob=1.0, lane 1 crosses episode boundary.
+        let act_0 = Tensor::from_vec(vec![0u32, 1, 2, 3], [2, 2]).unwrap();
+        let gt_act_1 = Tensor::from_vec(vec![1u32, 2, 0, 1], [2, 2]).unwrap();
+        let (ctx_1, _, used_1) = apply_bptt_self_forcing(
+            &model,
+            &gt_ctx_1,
+            &prev_ctx,
+            &act_0,
+            None,
+            None,
+            None,
+            &[0],
+            &[1],
+            false,
+            1.0,
+            &mut Rng::seed(745),
+        )
+        .unwrap();
+        // `used_1` dropped slot L-1 to null on lane 0, kept lane 1's GT action.
+        assert_eq!(used_1.to_vec::<u32>().unwrap(), vec![0, null_id, 2, 3]);
+        let carried_1 = super::super::advance_carried_action_window(
+            &used_1,
+            &gt_act_1,
+            &[1],
+            &mcfg.action,
+            2,
+            2,
+            Device::Cpu,
+        )
+        .unwrap();
+        // Lane 0 carries `[null_id, 2]` (shifted from `used_1` + new current GT action 2);
+        // Lane 1 resets to `[0, 1]` from `gt_act_1` because of boundary.
+        assert_eq!(carried_1.to_vec::<u32>().unwrap(), vec![null_id, 2, 0, 1]);
+
+        // Step 1 -> 2: second consecutive drop on lane 0 produces `[null_id, null_id]` as the
+        // action tensor fed into self-forcing!
+        let (_, _, used_2) = apply_bptt_self_forcing(
+            &model,
+            &gt_ctx_2,
+            &ctx_1,
+            &carried_1,
+            None,
+            None,
+            None,
+            &[0],
+            &[],
+            false,
+            1.0,
+            &mut Rng::seed(746),
+        )
+        .unwrap();
+        assert_eq!(used_2.to_vec::<u32>().unwrap(), vec![null_id, null_id, 0, 1]);
     }
 }

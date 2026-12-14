@@ -27,7 +27,9 @@ use super::helpers::{
     make_prev_n3_tag, next_engine_id, tile_batch, validate_omni_model_codec,
 };
 use super::rollout::OmniRolloutState;
-use super::{OmniModel, cast_dtype_device, map_future_pyramid, validate_context_shape};
+use super::{
+    AutonomousForecastMode, OmniModel, cast_dtype_device, map_future_pyramid, validate_context_shape,
+};
 
 use self::helpers::{
     broadcast_rollout_state, decode_active_branch_detections_inner, decode_batched_latents,
@@ -619,5 +621,57 @@ impl<M: OmniModel> BatchedOmniRolloutEngine<M> {
         actions_per_step: &[impl AsRef<[Action]>],
     ) -> Result<Vec<BatchedOmniStep>> {
         actions_per_step.iter().map(|a| self.step_batch_latents(a.as_ref())).collect()
+    }
+
+    /// Advance all `B` parallel trajectories by one unconditioned step using the CFG null action
+    /// token, automatically skipping 2× CFG batching even when `sample_config().cfg_scale != 1.0`.
+    pub fn step_batch_unconditioned(&mut self) -> Result<BatchedOmniStep> {
+        let cfg = self.sample_cfg;
+        self.step_batch_unconditioned_with_config(&cfg)
+    }
+
+    /// Advance all `B` parallel trajectories by one unconditioned step with an explicit [`SampleConfig`]
+    /// (skipping 2× CFG batching even when `cfg.cfg_scale != 1.0`).
+    pub fn step_batch_unconditioned_with_config(&mut self, cfg: &SampleConfig) -> Result<BatchedOmniStep> {
+        let use_history = self.model.supports_action_history() && self.model.config().context_len > 1;
+        let null_tensor = self.null_action_batch_tensor(self.state.batch_size, use_history)?;
+        self.step_batch_tensor_inner(null_tensor, cfg, true, true, false)
+    }
+
+    /// Advance all `B` parallel trajectories by one unconditioned step in latent space without
+    /// pixel decoding (skipping 2× CFG batching).
+    pub fn step_batch_unconditioned_latents(&mut self) -> Result<BatchedOmniStep> {
+        let cfg = self.sample_cfg;
+        let use_history = self.model.supports_action_history() && self.model.config().context_len > 1;
+        let null_tensor = self.null_action_batch_tensor(self.state.batch_size, use_history)?;
+        self.step_batch_tensor_inner(null_tensor, &cfg, false, true, false)
+    }
+
+    /// Advance all `B` parallel trajectories by one autonomous action-free step under `mode`
+    /// completely on-device (zero GPU→CPU readbacks).
+    pub fn step_batch_autonomous(&mut self, mode: AutonomousForecastMode) -> Result<BatchedOmniStep> {
+        let Some(sampling) = mode.resolve(
+            self.model.omni_model().action_prior.is_some(),
+            "BatchedOmniRolloutEngine::step_batch_autonomous",
+        )?
+        else {
+            return self.step_batch_unconditioned();
+        };
+        let cfg = self.sample_cfg;
+        let action_tensor = self.predict_batch_autonomous_action_tensor(sampling)?;
+        self.step_batch_tensor_inner(action_tensor, &cfg, true, true, true)
+    }
+
+    /// Roll out `horizon` autonomous action-free batched steps under `mode`.
+    pub fn rollout_batch_autonomous(
+        &mut self,
+        horizon: usize,
+        mode: AutonomousForecastMode,
+    ) -> Result<Vec<BatchedOmniStep>> {
+        let _ = mode.resolve(
+            self.model.omni_model().action_prior.is_some(),
+            "BatchedOmniRolloutEngine::rollout_batch_autonomous",
+        )?;
+        (0..horizon).map(|_| self.step_batch_autonomous(mode)).collect()
     }
 }
