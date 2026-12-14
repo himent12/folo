@@ -3,10 +3,14 @@
 //! (`anticipate_passive_async`) non-destructive live-state preservation & bounds tests, and CPU/WebGPU
 //! parity checks for [`folo_wasm::OmniRuntime`].
 
+use std::pin::Pin;
+use std::task::{Context, Poll, Waker};
+
 use folo_api::ScoredBox;
-use folo_core::rng::Rng;
+use folo_core::{Tensor, no_grad, rng::Rng};
 use folo_data::world::{EnvConfig, ResizeMode, create_env, resize_frame};
 use folo_data::{Letterbox, LetterboxOptions, letterbox};
+use folo_nn::Module;
 use folo_omni::{
     FoloOmniModel, OmniModelConfig, OmniScale, OmniWeightsMeta, TemporalDetectEngine,
     load_omni_weights_from_bytes, write_omni_weights_to_bytes,
@@ -16,8 +20,8 @@ use folo_vision::model::v2::DEFAULT_IOU_FUSION_ALPHA;
 use folo_vision::nms::{Detection, NmsConfig};
 use folo_wasm::detector::rgba_to_image;
 use folo_wasm::{
-    BackendChoice, DetectOptions, FrameFitMode, MAX_OMNI_ANTICIPATE_HORIZON, OmniAnticipateOptions,
-    OmniLoadOptions, OmniStepOptions, OmniTemporalOptions, WorldActionValue,
+    BackendChoice, DetectOptions, FrameFitMode, MAX_OMNI_ANTICIPATE_EVALS, MAX_OMNI_ANTICIPATE_HORIZON,
+    OmniAnticipateOptions, OmniLoadOptions, OmniStepOptions, OmniTemporalOptions, WorldActionValue,
 };
 use folo_world::{OdeSolver, WorldActionConfig};
 
@@ -227,6 +231,26 @@ fn omni_letterbox_vs_stretch_on_nonsquare_frames_cpu_and_gpu() {
             (t_gpu.used_prior, t_gpu.detections.len(), t_gpu.anticipated_detections.len()),
             (t_cpu.used_prior, t_cpu.detections.len(), t_cpu.anticipated_detections.len())
         );
+        for (g, c) in t_gpu.detections.iter().zip(&t_cpu.detections) {
+            assert_eq!(g.class, c.class);
+            assert!(
+                (g.score - c.score).abs() < 1e-2
+                    && (g.x1 - c.x1).abs() < 1.5
+                    && (g.y1 - c.y1).abs() < 1.5
+                    && (g.x2 - c.x2).abs() < 1.5
+                    && (g.y2 - c.y2).abs() < 1.5
+            );
+        }
+        for (g, c) in t_gpu.anticipated_detections.iter().zip(&t_cpu.anticipated_detections) {
+            assert_eq!(g.class, c.class);
+            assert!(
+                (g.score - c.score).abs() < 1e-2
+                    && (g.x1 - c.x1).abs() < 1.5
+                    && (g.y1 - c.y1).abs() < 1.5
+                    && (g.x2 - c.x2).abs() < 1.5
+                    && (g.y2 - c.y2).abs() < 1.5
+            );
+        }
     }
 }
 
@@ -242,14 +266,23 @@ fn omni_anticipate_passive_preserves_live_state_and_validates_bounds() {
     rt_a.reset_env("arena", 42).unwrap();
     rt_b.reset_env("arena", 42).unwrap();
 
-    // Horizon bounds and option validation.
+    // Horizon bounds, ODE eval cap, and option validation.
     assert_eq!(MAX_OMNI_ANTICIPATE_HORIZON, 64);
+    assert_eq!(MAX_OMNI_ANTICIPATE_EVALS, 256);
     assert!(pollster::block_on(rt_a.anticipate_passive_async(0, OmniAnticipateOptions::default())).is_err());
     assert!(
         pollster::block_on(
             rt_a.anticipate_passive_async(MAX_OMNI_ANTICIPATE_HORIZON + 1, OmniAnticipateOptions::default())
         )
         .is_err()
+    );
+    assert!(
+        pollster::block_on(rt_a.anticipate_passive_async(
+            16,
+            OmniAnticipateOptions { denoise_steps: Some(17), ..Default::default() }
+        ))
+        .is_err(),
+        "horizon * denoise_steps > MAX_OMNI_ANTICIPATE_EVALS must be rejected"
     );
     for bad_opts in [
         OmniAnticipateOptions { conf: Some(1.5), ..Default::default() },
@@ -423,4 +456,181 @@ fn omni_anticipate_passive_preserves_live_state_and_validates_bounds() {
         (&g_next_a.detections, &g_next_a.anticipated_detections, g_next_a.reward, g_next_a.done_prob),
         (&g_next_b.detections, &g_next_b.anticipated_detections, g_next_b.reward, g_next_b.done_prob)
     );
+}
+
+#[test]
+fn omni_anticipate_passive_preserves_letterbox_geometry_and_concurrency_cpu_and_gpu() {
+    let bytes = arena_omni_bytes();
+    let rt = load_cpu(&bytes);
+    let _r0 = rt.reset_env("arena", 42).unwrap();
+
+    // Asymmetric 64x32 frame letterboxed into 32x32 adds horizontal padding (ratio = 0.5, pad_y = 8).
+    let (w, h) = (64u32, 32u32);
+    let rgba = pattern_rgba(w, h, 17);
+    let rgb = rgba_to_image(&rgba, w, h).unwrap();
+    let (lb_img, lb) = letterbox(&rgb, 32, 32, &LetterboxOptions::default());
+
+    let to = OmniTemporalOptions {
+        conf: Some(0.01),
+        iou: Some(0.7),
+        max_det: Some(100),
+        use_predictive_fusion: Some(true),
+        fit_mode: FrameFitMode::Letterbox,
+        ..Default::default()
+    };
+    let _t1 = pollster::block_on(rt.detect_next_rgba(&rgba, w, h, Some(WorldActionValue::Discrete(1)), to))
+        .unwrap();
+
+    // A failing `detect_next_rgba` must NOT overwrite the stored letterbox fit geometry.
+    assert!(
+        pollster::block_on(rt.detect_next_rgba(
+            &pattern_rgba(32, 32, 5),
+            32,
+            32,
+            Some(WorldActionValue::Discrete(999)),
+            OmniTemporalOptions::default(),
+        ))
+        .is_err()
+    );
+
+    // Passive anticipation inherits the last committed `FrameFit` (64x32 letterboxed) and unmaps every horizon.
+    let p_opts =
+        OmniAnticipateOptions { conf: Some(0.01), iou: Some(0.7), max_det: Some(100), ..Default::default() };
+    let p_lb = pollster::block_on(rt.anticipate_passive_async(2, p_opts.clone())).unwrap();
+    assert_eq!((p_lb.width, p_lb.height, p_lb.steps.len()), (w, h, 2));
+
+    // Compare directly against a fresh CPU runtime running `detect_next_rgba` on the raw 32x32 letterboxed image.
+    let rt_raw = load_cpu(&bytes);
+    rt_raw.reset_env("arena", 42).unwrap();
+    let lb_rgba: Vec<u8> =
+        lb_img.data.as_chunks::<3>().0.iter().flat_map(|p| [p[0], p[1], p[2], 255]).collect();
+    pollster::block_on(rt_raw.detect_next_rgba(
+        &lb_rgba,
+        32,
+        32,
+        Some(WorldActionValue::Discrete(1)),
+        OmniTemporalOptions {
+            conf: Some(0.01),
+            iou: Some(0.7),
+            max_det: Some(100),
+            use_predictive_fusion: Some(true),
+            ..Default::default()
+        },
+    ))
+    .unwrap();
+    let p_raw = pollster::block_on(rt_raw.anticipate_passive_async(2, p_opts.clone())).unwrap();
+    assert_eq!((p_raw.width, p_raw.height), (32, 32));
+    for (got_step, raw_step) in p_lb.steps.iter().zip(&p_raw.steps) {
+        assert_boxes_valid_in_bounds(&got_step.detections, w, h);
+        let raw_dets: Vec<Detection> = raw_step
+            .detections
+            .iter()
+            .map(|b| Detection { bbox: Xyxy::new(b.x1, b.y1, b.x2, b.y2), score: b.score, class: b.class })
+            .collect();
+        assert_matches_unmapped_letterbox(&got_step.detections, &raw_dets, &lb);
+    }
+
+    // `reset_env` clears stored letterbox geometry back to model operating dimensions (32x32).
+    rt.reset_env("arena", 42).unwrap();
+    let p_reset = pollster::block_on(rt.anticipate_passive_async(1, p_opts.clone())).unwrap();
+    assert_eq!((p_reset.width, p_reset.height), (32, 32));
+
+    // Non-finite symlog reward overflow rejects transactionally on reset without committing state.
+    let (overflow_model, overflow_meta) = load_omni_weights_from_bytes(bytes.clone()).unwrap();
+    {
+        let _g = no_grad();
+        let mut found = false;
+        for (name, p) in overflow_model.named_parameters() {
+            if name.contains("reward_done_head.reward_out") && name.ends_with(".bias") {
+                p.copy_from(&Tensor::full(p.dims(), 120.0)).unwrap();
+                found = true;
+            }
+        }
+        assert!(found, "expected reward_done_head.reward_out bias parameter");
+    }
+    let overflow_bytes = write_omni_weights_to_bytes(&overflow_model, &overflow_meta, None).unwrap();
+    let rt_ov = load_cpu(&overflow_bytes);
+    let err = rt_ov.reset_env("arena", 42).unwrap_err();
+    assert!(
+        err.to_string().contains("non-finite") || err.to_string().contains("overflow"),
+        "expected non-finite/overflow reward error, got: {err}"
+    );
+    // Failed overflow reset must not leave temporal state committed for passive anticipation.
+    assert!(
+        pollster::block_on(rt_ov.anticipate_passive_async(1, p_opts.clone())).is_err(),
+        "failed overflow reset must not commit temporal state"
+    );
+
+    if !has_gpu() {
+        return;
+    }
+    let gpu_ov =
+        load_omni(&overflow_bytes, OmniLoadOptions { backend: BackendChoice::Webgpu, ..Default::default() });
+    let gpu_err = gpu_ov.reset_env("arena", 42).unwrap_err();
+    assert!(
+        gpu_err.to_string().contains("non-finite") || gpu_err.to_string().contains("overflow"),
+        "expected WebGPU non-finite/overflow reward error, got: {gpu_err}"
+    );
+    let gpu = load_omni(&bytes, OmniLoadOptions { backend: BackendChoice::Webgpu, ..Default::default() });
+    gpu.reset_env("arena", 42).unwrap();
+    pollster::block_on(gpu.detect_next_rgba(
+        &rgba,
+        w,
+        h,
+        Some(WorldActionValue::Discrete(1)),
+        OmniTemporalOptions {
+            conf: Some(0.01),
+            iou: Some(0.7),
+            max_det: Some(100),
+            use_predictive_fusion: Some(true),
+            fit_mode: FrameFitMode::Letterbox,
+            ..Default::default()
+        },
+    ))
+    .unwrap();
+    let gp_lb = pollster::block_on(gpu.anticipate_passive_async(2, p_opts.clone())).unwrap();
+    assert_eq!((gp_lb.width, gp_lb.height, gp_lb.steps.len()), (w, h, 2));
+    for (g_step, c_step) in gp_lb.steps.iter().zip(&p_lb.steps) {
+        assert_boxes_valid_in_bounds(&g_step.detections, w, h);
+        assert_eq!(g_step.detections.len(), c_step.detections.len());
+        for (g, c) in g_step.detections.iter().zip(&c_step.detections) {
+            assert_eq!(g.class, c.class);
+            assert!(
+                (g.score - c.score).abs() < 2e-2
+                    && (g.x1 - c.x1).abs() < 1.5
+                    && (g.y1 - c.y1).abs() < 1.5
+                    && (g.x2 - c.x2).abs() < 1.5
+                    && (g.y2 - c.y2).abs() < 1.5
+            );
+        }
+    }
+
+    // Passive WebGPU anticipation must not block a concurrent live `detect_next_rgba` if suspended,
+    // and `reset_env` must cancel a suspended passive future cleanly.
+    let waker = Waker::noop();
+    let mut cx = Context::from_waker(waker);
+    let mut fut_live = Box::pin(gpu.anticipate_passive_async(2, p_opts.clone()));
+    let first_poll = Pin::as_mut(&mut fut_live).poll(&mut cx);
+    let live_step = pollster::block_on(gpu.detect_next_rgba(
+        &pattern_rgba(32, 32, 19),
+        32,
+        32,
+        None,
+        OmniTemporalOptions { conf: Some(0.01), ..Default::default() },
+    ))
+    .expect("live detect_next_rgba must not conflict with passive anticipation");
+    assert_eq!(live_step.frame_index, 2);
+    let finished_live = match first_poll {
+        Poll::Ready(res) => res,
+        Poll::Pending => pollster::block_on(fut_live),
+    };
+    let finished_live = finished_live.expect("passive anticipation should still finish after live step");
+    assert_eq!((finished_live.width, finished_live.height), (w, h));
+
+    let mut fut_cancel = Box::pin(gpu.anticipate_passive_async(2, p_opts));
+    if Pin::as_mut(&mut fut_cancel).poll(&mut cx).is_pending() {
+        gpu.reset_env("arena", 42).unwrap();
+        let err = pollster::block_on(fut_cancel).unwrap_err();
+        assert!(err.to_string().contains("reset"), "expected reset cancellation error, got: {err}");
+    }
 }

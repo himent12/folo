@@ -5,15 +5,24 @@
 use folo_core::rng::Rng;
 use folo_core::{Tensor, no_grad, with_autocast};
 use folo_vision::model::v2::DEFAULT_IOU_FUSION_ALPHA;
+use folo_world::OdeSolver;
 
 use super::OmniRuntime;
 use super::options::{
-    MAX_OMNI_ANTICIPATE_HORIZON, OmniAnticipateOptions, OmniAnticipateOutput, OmniAnticipatedStep,
+    MAX_OMNI_ANTICIPATE_EVALS, MAX_OMNI_ANTICIPATE_HORIZON, OmniAnticipateOptions, OmniAnticipateOutput,
+    OmniAnticipatedStep,
 };
 use super::step::{PreparedHead, detections_to_scored_boxes};
 use super::temporal::{cast_memory, null_action_step_tensor};
 use crate::detector::{Instant, err, ms};
-use crate::runtime::{TensorDownloadBatch, TxnGuard, decode_done_host, decode_omni_reward_host, ensure_f32};
+use crate::runtime::{FrameFit, TensorDownloadBatch, decode_done_host, decode_omni_reward_host, ensure_f32};
+
+fn solver_evals_per_step(solver: OdeSolver) -> usize {
+    match solver {
+        OdeSolver::Euler => 1,
+        OdeSolver::Midpoint | OdeSolver::Heun => 2,
+    }
+}
 
 struct GpuPassiveStep {
     horizon: usize,
@@ -48,18 +57,24 @@ impl OmniRuntime {
         }
         let nms = opts.resolve_nms()?;
 
-        let (step_gen, model_size, class_names, cpu_steps, gpu_steps) = {
-            let mut inner = self.inner.borrow_mut();
+        let (step_gen, out_fit, class_names, cpu_steps, gpu_steps) = {
+            let inner = self.inner.borrow();
             if let Some(eg) = expected_gen
                 && inner.generation != eg
             {
                 return Err("anticipatePassive cancelled by concurrent reset or restore".into());
             }
-            if inner.in_flight_gen.is_some() {
-                return Err("anticipatePassive: another async operation is already in flight".into());
-            }
 
             let sample_cfg = opts.resolve_sample_config(&inner.engine.temporal_sample_config())?;
+            let total_evals = horizon
+                .saturating_mul(sample_cfg.num_steps)
+                .saturating_mul(solver_evals_per_step(sample_cfg.solver));
+            if total_evals > MAX_OMNI_ANTICIPATE_EVALS {
+                return Err(format!(
+                    "anticipate_passive_async: total ODE evaluations ({total_evals} = horizon {horizon} * denoise_steps {} * solver evals) exceeds browser cap {MAX_OMNI_ANTICIPATE_EVALS}",
+                    sample_cfg.num_steps
+                ));
+            }
             let (mut context, mut action_history, mut memory, seed, mut counter) = if self.gpu.is_some() {
                 let gs = inner.gpu_temporal.as_ref().ok_or_else(|| {
                     "anticipate_passive_async: call reset_env or reset_rgba before calling anticipate_passive_async"
@@ -78,6 +93,8 @@ impl OmniRuntime {
             };
 
             let model_size = inner.engine.world_config().image_size;
+            let out_fit =
+                inner.last_temporal_fit.unwrap_or(FrameFit::Stretch { from: model_size, to: model_size });
             let pixel_hw = [model_size[1] as usize, model_size[0] as usize];
             let class_names = inner.engine.omni_config().class_names.clone();
             let (device, dtype) = (inner.engine.device(), inner.engine.dtype());
@@ -151,9 +168,11 @@ impl OmniRuntime {
                         };
                         let reward = decode_omni_reward_host(reward_t.as_ref())?;
                         let (done_prob, _) = decode_done_host(done_t.as_ref())?;
+                        let mut detections = detections_to_scored_boxes(&dets, &class_names);
+                        out_fit.unmap_boxes(&mut detections);
                         cpu_steps.push(OmniAnticipatedStep {
                             horizon: idx + 1,
-                            detections: detections_to_scored_boxes(&dets, &class_names),
+                            detections,
                             reward,
                             done_prob,
                         });
@@ -178,20 +197,19 @@ impl OmniRuntime {
             })?;
 
             if self.gpu.is_none() {
+                let [out_w, out_h] = out_fit.output_size();
                 return Ok(OmniAnticipateOutput {
-                    width: model_size[0],
-                    height: model_size[1],
+                    width: out_w,
+                    height: out_h,
                     steps: cpu_steps,
                     timing_ms: ms(t0),
                 });
             }
 
             let step_gen = inner.generation;
-            inner.in_flight_gen = Some(step_gen);
-            (step_gen, model_size, class_names, cpu_steps, gpu_steps)
+            (step_gen, out_fit, class_names, cpu_steps, gpu_steps)
         };
         let _ = cpu_steps;
-        let txn = TxnGuard::new(&self.inner, step_gen);
         let ctx = self.gpu.as_ref().expect("gpu context present");
 
         let mut batch = TensorDownloadBatch::with_capacity(gpu_steps.len() * 4);
@@ -214,23 +232,16 @@ impl OmniRuntime {
             };
             let reward = decode_omni_reward_host(ri.map(|i| &dl[i]))?;
             let (done_prob, _) = decode_done_host(di.map(|i| &dl[i]))?;
-            steps.push(OmniAnticipatedStep {
-                horizon: s.horizon,
-                detections: detections_to_scored_boxes(&dets, &class_names),
-                reward,
-                done_prob,
-            });
+            let mut detections = detections_to_scored_boxes(&dets, &class_names);
+            out_fit.unmap_boxes(&mut detections);
+            steps.push(OmniAnticipatedStep { horizon: s.horizon, detections, reward, done_prob });
         }
 
-        {
-            let mut inner = self.inner.borrow_mut();
-            if inner.generation != step_gen {
-                return Err("anticipatePassive cancelled by concurrent reset or restore".into());
-            }
-            inner.in_flight_gen = None;
+        if self.inner.borrow().generation != step_gen {
+            return Err("anticipatePassive cancelled by concurrent reset or restore".into());
         }
-        drop(txn);
 
-        Ok(OmniAnticipateOutput { width: model_size[0], height: model_size[1], steps, timing_ms: ms(t0) })
+        let [out_w, out_h] = out_fit.output_size();
+        Ok(OmniAnticipateOutput { width: out_w, height: out_h, steps, timing_ms: ms(t0) })
     }
 }

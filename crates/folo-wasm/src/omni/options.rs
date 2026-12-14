@@ -21,6 +21,11 @@ pub const MAX_OMNI_SNAPSHOTS_CAP: usize = 1024;
 /// Maximum passive multi-step anticipation horizon (`<= 64`) to bound browser GPU/WASM work.
 pub const MAX_OMNI_ANTICIPATE_HORIZON: usize = 64;
 
+/// Maximum total ODE velocity evaluations (`horizon * denoise_steps * solver_evals`) permitted in
+/// a single [`super::OmniRuntime::anticipate_passive_async`] call so browser main-thread and
+/// WebGPU work stays bounded even when large `denoise_steps` are requested.
+pub const MAX_OMNI_ANTICIPATE_EVALS: usize = 256;
+
 /// Options of [`super::OmniRuntime::load`] and [`super::OmniRuntime::load_from_bytes`]
 /// (JS: `FoloOmniLoadOptions`; camelCase, unknown fields ignored).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
@@ -351,7 +356,9 @@ impl OmniAnticipateOptions {
 pub struct OmniAnticipatedStep {
     /// 1-based future horizon offset (`1..=horizon`).
     pub horizon: usize,
-    /// Anticipated object detections at this horizon in `[0..width, 0..height]` model pixel coordinates.
+    /// Anticipated object detections at this horizon in `[0..width, 0..height]` coordinates
+    /// (unmapped to the last committed `detect_next_rgba` frame's `(width, height)` and `fit_mode`,
+    /// or `[model_width, model_height]` directly after `reset_env` / `reset_rgba`).
     pub detections: Vec<ScoredBox>,
     /// Predicted scalar reward at this horizon (inverted from symlog), if enabled.
     pub reward: Option<f32>,
@@ -363,9 +370,9 @@ pub struct OmniAnticipatedStep {
 #[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OmniAnticipateOutput {
-    /// Nominal model frame width in pixels for the returned anticipated detections.
+    /// Coordinate-space width in pixels (last committed `detect_next_rgba` frame width, or model width after reset).
     pub width: u32,
-    /// Nominal model frame height in pixels for the returned anticipated detections.
+    /// Coordinate-space height in pixels (last committed `detect_next_rgba` frame height, or model height after reset).
     pub height: u32,
     /// Passive forecast steps for `horizon = 1..=H`.
     pub steps: Vec<OmniAnticipatedStep>,

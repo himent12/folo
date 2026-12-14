@@ -77,6 +77,8 @@ plus optional calibrated-threshold parity options:
 - `confInclusive`: optional boolean (default `false`). When `true`, uses inclusive (`score >= conf`) thresholding
   matching `folo val`'s calibrated F1 operating points (`ThresholdCalibration`); when `false`, uses strict `score > conf`.
   Both `perClassConf` and `confInclusive` are inherited by `detectTiled` and `detectTta` on both CPU and WebGPU paths.
+- `fitMode`: applies only to `FoloOmni.detect` (`"stretch"` | `"letterbox"`) and is ignored by `FoloDetector` (which
+  always uses aspect-preserving letterboxing matching the native predictor).
 The result is `/api/predict`'s response plus `backend`:
 
 ```jsonc
@@ -427,10 +429,13 @@ Options (`FoloOmniLoadOptions`, all optional; unknown fields are ignored):
   call. Resolves to
   `{ frameIndex, width, height, detections, anticipatedDetections, reward, doneProb, usedPrior, timingMs }`.
 - `omni.anticipatePassive(horizon, options?) → Promise<FoloOmniAnticipateResult>`: runs action-free passive multi-step
-  anticipation for `horizon` (`1..=64`) future steps from a cloned snapshot of the live temporal state using null action
-  tokens, without mutating live temporal or rollout state (even on error). Accepts `FoloOmniAnticipateOptions`
-  (`{ conf?, iou?, maxDet?, solver?, denoiseSteps? }`). On WebGPU, batches all `horizon` steps into one non-blocking
-  `folo_gpu::download_many_async` readback. Resolves to
+  anticipation for `horizon` (`1..=64`, total ODE velocity evaluations capped at `256` across
+  `horizon × denoiseSteps × solverEvals`) future steps from a cloned snapshot of the live temporal state using null action
+  tokens, without mutating live temporal/rollout state or blocking concurrent live calls (even on error). Accepts
+  `FoloOmniAnticipateOptions` (`{ conf?, iou?, maxDet?, solver?, denoiseSteps? }`). Detections are automatically unmapped
+  using the last committed `detectNext` frame's `(width, height)` and `fitMode` (including `fitMode: "letterbox"`
+  de-padding), or returned in `[modelWidth, modelHeight]` directly after `resetEnv` / `resetRgba`. On WebGPU, batches all
+  `horizon` steps into one non-blocking `folo_gpu::download_many_async` readback. Resolves to
   `{ width, height, steps: [{ horizon, detections, reward, doneProb }, ...], timingMs }` with finite-validated outputs.
 - `omni.planAndStep(options?) → Promise<FoloOmniPlanAndStepResult>`: runs Object-Aware MPC planning (`OmniPlanner`, also
   callable as `OmniRuntime::plan` / `OmniRuntime::plan_and_step` in Rust) from the current rollout state and immediately

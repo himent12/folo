@@ -239,6 +239,14 @@ pub(crate) enum FrameFit {
 }
 
 impl FrameFit {
+    /// Original caller `[width, height]` corresponding to the unmapped box coordinates.
+    pub(crate) fn output_size(&self) -> [u32; 2] {
+        match *self {
+            Self::Stretch { to, .. } => to,
+            Self::Letterbox(lb) => lb.orig,
+        }
+    }
+
     /// Unmap model-space boxes back to caller image coordinates, clamping to `[0..width, 0..height]`
     /// and dropping any box with non-finite coordinates or score.
     pub(crate) fn unmap_boxes(&self, boxes: &mut Vec<ScoredBox>) {
@@ -248,7 +256,8 @@ impl FrameFit {
                 if from == to || from[0] == 0 || from[1] == 0 {
                     return;
                 }
-                let (sx, sy) = (to[0] as f32 / from[0] as f32, to[1] as f32 / from[1] as f32);
+                let sx = to[0] as f32 / from[0] as f32;
+                let sy = to[1] as f32 / from[1] as f32;
                 let (max_x, max_y) = (to[0] as f32, to[1] as f32);
                 for b in boxes.iter_mut() {
                     let c = Xyxy::new(

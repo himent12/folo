@@ -52,10 +52,10 @@ use js_util::{
     to_js,
 };
 pub use omni::{
-    MAX_OMNI_ANTICIPATE_HORIZON, MAX_OMNI_SNAPSHOTS, MAX_OMNI_SNAPSHOTS_CAP, OmniAnticipateOptions,
-    OmniAnticipateOutput, OmniAnticipatedStep, OmniDetectOutput, OmniInfo, OmniLoadOptions,
-    OmniPlanAndStepOutput, OmniPlanOptions, OmniPolicyInfo, OmniResetOutput, OmniRuntime, OmniStepOptions,
-    OmniStepOutput, OmniTemporalOptions, OmniTemporalOutput,
+    MAX_OMNI_ANTICIPATE_EVALS, MAX_OMNI_ANTICIPATE_HORIZON, MAX_OMNI_SNAPSHOTS, MAX_OMNI_SNAPSHOTS_CAP,
+    OmniAnticipateOptions, OmniAnticipateOutput, OmniAnticipatedStep, OmniDetectOutput, OmniInfo,
+    OmniLoadOptions, OmniPlanAndStepOutput, OmniPlanOptions, OmniPolicyInfo, OmniResetOutput, OmniRuntime,
+    OmniStepOptions, OmniStepOutput, OmniTemporalOptions, OmniTemporalOutput,
 };
 pub use omni_js::FoloOmni;
 pub use tracker::{
@@ -512,7 +512,7 @@ export interface FoloOmniAnticipatedStep {
   doneProb: number | null;
 }
 
-/** Resolved output of `FoloOmni.anticipatePassive`. */
+/** Resolved output of `FoloOmni.anticipatePassive` (coordinates match the last committed `detectNext` frame's `width × height` and `fitMode`, or model dimensions directly after reset). */
 export interface FoloOmniAnticipateResult {
   width: number;
   height: number;

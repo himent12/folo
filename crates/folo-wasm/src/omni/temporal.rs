@@ -87,6 +87,7 @@ impl OmniRuntime {
                 .map_err(err)?;
             let reward = validate_finite_opt_f32(tout.reward, "reward")?;
             let done_prob = validate_finite_opt_prob(tout.done_prob, "done_prob")?;
+            inner.last_temporal_fit = Some(frame_fit);
             return Ok(build_temporal_output(
                 tout.frame_index,
                 width,
@@ -157,6 +158,7 @@ impl OmniRuntime {
                 return Err("detectNext cancelled by concurrent reset or restore".into());
             }
             inner.gpu_temporal = Some(next_state);
+            inner.last_temporal_fit = Some(frame_fit);
             inner.in_flight_gen = None;
         }
         drop(txn);
