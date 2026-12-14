@@ -25,6 +25,7 @@ fn fast_cal_config(env_name: &str) -> OmniBenchConfig {
         seed: 13,
         eval_mpc_episodes: 0,
         continuous: false,
+        ..OmniBenchConfig::default()
     }
 }
 

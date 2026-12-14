@@ -245,7 +245,7 @@ pub fn evaluate_omni_calibration<E: OmniEntry + ?Sized>(
         entry.reset(&ep.ctx)?;
         for (h, (action, gt_boxes)) in ep.actions.iter().zip(&ep.step_boxes).enumerate() {
             let step = entry.step_rollout(action)?;
-            validate_step_out(&step, cfg.resolution)?;
+            validate_step_out("step_rollout", &step, cfg.resolution)?;
             if let Ok(idx) = active_horizons.binary_search(&((h + 1) as u32)) {
                 let clean = sanitize_detections(&step.anticipated_detections, num_classes, cfg.resolution);
                 let truths = frame_boxes_to_truths(gt_boxes, cfg.resolution);
