@@ -77,12 +77,26 @@ impl<M: OmniModel> BatchedOmniRolloutEngine<M> {
         })
     }
 
+    /// Advance all `B` trajectories in latent space using a caller-supplied initial noise tensor
+    /// `z0_override` (`[B, C_z, H_op, W_op]`), reusing `self.plans` (`z0_input` is `ins[1]`) with
+    /// 100% GPU plan replays.
+    pub(crate) fn step_batch_latents_with_z0(
+        &mut self,
+        actions: &[Action],
+        cfg: &SampleConfig,
+        z0_override: &Tensor,
+        emit_future: bool,
+    ) -> Result<BatchedOmniStep> {
+        self.step_batch_inner(actions, cfg, false, emit_future, Some(z0_override))
+    }
+
     pub(super) fn step_batch_inner(
         &mut self,
         actions: &[Action],
         cfg: &SampleConfig,
         decode_frames: bool,
         emit_future: bool,
+        z0_override: Option<&Tensor>,
     ) -> Result<BatchedOmniStep> {
         let model_cfg = self.model.config();
         let use_history = self.model.supports_action_history() && model_cfg.context_len > 1;
@@ -95,7 +109,7 @@ impl<M: OmniModel> BatchedOmniRolloutEngine<M> {
             self.device,
             "BatchedOmniRolloutEngine::step_batch",
         )?;
-        self.step_batch_tensor_inner(action_tensor, cfg, decode_frames, emit_future, true)
+        self.step_batch_tensor_inner(action_tensor, cfg, decode_frames, emit_future, true, z0_override)
     }
 
     pub(super) fn step_batch_tensor_inner(
@@ -105,6 +119,7 @@ impl<M: OmniModel> BatchedOmniRolloutEngine<M> {
         decode_frames: bool,
         emit_future: bool,
         allow_cfg: bool,
+        z0_override: Option<&Tensor>,
     ) -> Result<BatchedOmniStep> {
         cfg.validate()?;
         let _ng = no_grad();
@@ -122,30 +137,51 @@ impl<M: OmniModel> BatchedOmniRolloutEngine<M> {
             let context_len = model_cfg.context_len;
             let use_history = self.model.supports_action_history() && context_len > 1;
 
-            let tile_z0 = !cfg.deterministic_init
-                && matches!(self.noise_mode, BatchedNoiseMode::Shared)
-                && batch_size > 1;
-            let z0_input = if cfg.deterministic_init {
-                Tensor::zeros_with([batch_size, c_z, h, w], self.dtype, self.device)?
+            let (tile_z0, z0_input) = if let Some(z0) = z0_override {
+                ensure_omni!(
+                    z0.dims() == [batch_size, c_z, h, w]
+                        && z0.device() == self.device
+                        && z0.dtype() == self.dtype,
+                    "BatchedOmniRolloutEngine::step_batch_latents_with_z0: z0 ({:?}, {:?}, {}) != expected ([{batch_size}, {c_z}, {h}, {w}], {:?}, {})",
+                    z0.dims(),
+                    z0.device(),
+                    z0.dtype(),
+                    self.device,
+                    self.dtype
+                );
+                (false, ensure_tight_dense(z0)?)
             } else {
-                let mut step_rng = Rng::seed(folo_data::mix_seed(&[
-                    self.state.seed,
-                    self.state.philox_counter,
-                    0x574F_524C,
-                ]));
-                match self.noise_mode {
-                    BatchedNoiseMode::Shared => {
-                        Tensor::randn_on([1, c_z, h, w], 0.0, 1.0, self.dtype, self.device, &mut step_rng)?
+                let tile = !cfg.deterministic_init
+                    && matches!(self.noise_mode, BatchedNoiseMode::Shared)
+                    && batch_size > 1;
+                let z0 = if cfg.deterministic_init {
+                    Tensor::zeros_with([batch_size, c_z, h, w], self.dtype, self.device)?
+                } else {
+                    let mut step_rng = Rng::seed(folo_data::mix_seed(&[
+                        self.state.seed,
+                        self.state.philox_counter,
+                        0x574F_524C,
+                    ]));
+                    match self.noise_mode {
+                        BatchedNoiseMode::Shared => Tensor::randn_on(
+                            [1, c_z, h, w],
+                            0.0,
+                            1.0,
+                            self.dtype,
+                            self.device,
+                            &mut step_rng,
+                        )?,
+                        BatchedNoiseMode::Independent => Tensor::randn_on(
+                            [batch_size, c_z, h, w],
+                            0.0,
+                            1.0,
+                            self.dtype,
+                            self.device,
+                            &mut step_rng,
+                        )?,
                     }
-                    BatchedNoiseMode::Independent => Tensor::randn_on(
-                        [batch_size, c_z, h, w],
-                        0.0,
-                        1.0,
-                        self.dtype,
-                        self.device,
-                        &mut step_rng,
-                    )?,
-                }
+                };
+                (tile, z0)
             };
 
             let has_rd = model_cfg.predict_reward_done;

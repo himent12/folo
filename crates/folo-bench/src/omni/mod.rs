@@ -29,6 +29,7 @@ pub mod entries;
 pub mod eval;
 pub mod generalization;
 pub mod long_memory;
+pub mod multimodal;
 pub mod readiness;
 pub mod stress;
 pub mod tracker_entry;
@@ -61,6 +62,12 @@ pub use long_memory::{
     LongMemoryReport, LongMemoryTarget, MAX_LONG_MEMORY_OBJECTS, MAX_LONG_MEMORY_PREDS_PER_FRAME,
     OmniEntryLongMemoryAdapter, PersistentSlotOracleBaseline, ShortBufferMemoryBaseline,
     StatelessMemoryBaseline, evaluate_long_memory, generate_long_memory_episode,
+};
+pub use multimodal::{
+    AmbiguousPrefixContext, AmbiguousScenario, CopyLastMultimodalEntry, GroundTruthFuture,
+    ModeAverageBaselineEntry, MultimodalFutureBranch, MultimodalOmniEntry, MultimodalPrediction,
+    OMNI_MULTIMODAL_BENCH_VERSION, OmniMultimodalBenchConfig, OmniMultimodalReport, OracleMultimodalEntry,
+    ScenarioMultimodalMetrics, evaluate_omni_multimodal,
 };
 pub use readiness::{
     DEFAULT_OCCLUSION_GAPS, DEFAULT_READINESS_RESOLUTIONS, DetectorKalmanTrackerEntry, KalmanTrackerConfig,

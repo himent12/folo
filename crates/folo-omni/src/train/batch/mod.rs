@@ -11,7 +11,7 @@ use folo_world::WorldActionConfig;
 
 use crate::config::OmniModelConfig;
 use crate::error::{OmniError, Result, ensure_omni};
-use crate::model::{FoloOmniModel, OmniVelocityOpts};
+use crate::model::{FoloOmniModel, OmniPerceptionContext, OmniVelocityOpts};
 use crate::objective::apply_current_action_dropout;
 
 pub(super) use bptt::{OmniBpttOptions, compute_omni_bptt_microbatch};
@@ -67,6 +67,61 @@ fn step_x_self(z0: &Tensor, vel: Tensor, latent_space: bool) -> Result<Tensor> {
     let v_f32 = if vel.dtype() == DType::F32 { vel } else { vel.to_dtype(DType::F32)? };
     let x = z0.add(&v_f32)?;
     Ok(if latent_space { x } else { x.clamp(-1.0, 1.0)? })
+}
+
+/// Integrate `ode_steps >= 1` stochastic Euler steps from `z0 ~ N(0, I)` at `t = 0` to `t = 1`.
+///
+/// When `ode_steps == 1`, executes the exact single `t = 0` step `x_self = z0 + v(z0, 0)` for
+/// bit-identical legacy parity. When `ode_steps >= 2`, hoists perception context extraction once
+/// outside the Euler loop and integrates `dt = 1 / ode_steps` across `t_s = s / ode_steps` so
+/// multimodal branches commit cleanly instead of collapsing to the `t = 0` conditional mean.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn integrate_self_forcing_euler(
+    model: &FoloOmniModel,
+    z0: &Tensor,
+    ctx: &Tensor,
+    action: &Tensor,
+    memory: Option<&Tensor>,
+    pctx: Option<&OmniPerceptionContext>,
+    ode_steps: usize,
+    latent_space: bool,
+    amp: bool,
+) -> Result<Tensor> {
+    let b = z0.dims4()?.0;
+    let device = z0.device();
+    let no_aux = OmniVelocityOpts { emit_future: false, compute_reward_done: false };
+    let tau_zero = Tensor::zeros_with([b], DType::F32, device)?;
+    if ode_steps <= 1 {
+        let t_zero = Tensor::zeros_with([b], DType::F32, device)?;
+        let pred = with_autocast(amp, || {
+            model.predict_velocity_omni_opts(z0, ctx, &t_zero, &tau_zero, action, memory, pctx, no_aux)
+        })?;
+        return with_autocast(false, || step_x_self(z0, pred.velocity, latent_space));
+    }
+    let owned_pctx = if pctx.is_none() && model.object_prior.is_some() {
+        Some(with_autocast(amp, || model.extract_perception_context(ctx))?)
+    } else {
+        None
+    };
+    let active_pctx = pctx.or(owned_pctx.as_ref());
+    let dt = 1.0f32 / (ode_steps as f32);
+    let mut x = z0.clone();
+    for s in 0..ode_steps {
+        let t_val = (s as f64) / (ode_steps as f64);
+        let t_cur = Tensor::full_with([b], t_val, DType::F32, device)?;
+        let pred = with_autocast(amp, || {
+            model.predict_velocity_omni_opts(&x, ctx, &t_cur, &tau_zero, action, memory, active_pctx, no_aux)
+        })?;
+        x = with_autocast(false, || -> Result<Tensor> {
+            let v_f32 = if pred.velocity.dtype() == DType::F32 {
+                pred.velocity
+            } else {
+                pred.velocity.to_dtype(DType::F32)?
+            };
+            Ok(x.add(&v_f32.mul_scalar(dt)?)?)
+        })?;
+    }
+    with_autocast(false, || Ok(if latent_space { x } else { x.clamp(-1.0, 1.0)? }))
 }
 
 pub(super) struct UnpackedOmniStep {
@@ -401,6 +456,7 @@ pub(super) fn apply_self_forcing(
     gt_ctx: &Tensor,
     chain: &SelfForcingChain,
     sf_action_drop_prob: f32,
+    ode_steps: usize,
     amp: bool,
     rng: &mut Rng,
 ) -> Result<Tensor> {
@@ -409,13 +465,10 @@ pub(super) fn apply_self_forcing(
     let (l, c_z, k_steps) = (cfg.context_len, cfg.latent_channels, chain.actions.len());
     debug_assert_eq!(cc, c_z * l);
     let device = gt_ctx.device();
-    let no_aux = OmniVelocityOpts { emit_future: false, compute_reward_done: false };
     let _ng = no_grad();
     let mut cur_ctx = chain.init_ctx.clone();
 
     if k_steps == 1 {
-        let t_zero = Tensor::zeros_with([b], DType::F32, device)?;
-        let tau_zero = Tensor::zeros_with([b], DType::F32, device)?;
         let z0 = Tensor::randn_on([b, c_z, h, w], 0.0, 1.0, DType::F32, device, rng)?;
         let step_act = apply_current_action_dropout(
             &chain.actions[0],
@@ -426,13 +479,17 @@ pub(super) fn apply_self_forcing(
             device,
             rng,
         )?;
-        let pred = {
-            let _amp = amp.then(folo_core::autocast);
-            model.predict_velocity_omni_opts(
-                &z0, &cur_ctx, &t_zero, &tau_zero, &step_act, None, None, no_aux,
-            )?
-        };
-        let x_self = step_x_self(&z0, pred.velocity, cfg.latent_space)?;
+        let x_self = integrate_self_forcing_euler(
+            model,
+            &z0,
+            &cur_ctx,
+            &step_act,
+            None,
+            None,
+            ode_steps,
+            cfg.latent_space,
+            amp,
+        )?;
         let gt_frame = gt_ctx.narrow(1, c_z * (l - 1), c_z)?;
         let mask_4d = move_to(Tensor::from_slice(&chain.masks[0], [b, 1, 1, 1])?, device)?;
         let next_frame = x_self.mul(&mask_4d)?.add(&gt_frame.mul(&mask_4d.rsub_scalar(1.0)?)?)?;
@@ -469,8 +526,6 @@ pub(super) fn apply_self_forcing(
                 let sel_idx = move_to(Tensor::from_slice(&selected_lanes, [k_sel])?, device)?;
                 (cur_ctx.index_select(0, &sel_idx)?, step_act_full.index_select(0, &sel_idx)?)
             };
-            let t_zero = Tensor::zeros_with([k_sel], DType::F32, device)?;
-            let tau_zero = Tensor::zeros_with([k_sel], DType::F32, device)?;
             let z0 = Tensor::randn_on([k_sel, c_z, h, w], 0.0, 1.0, DType::F32, device, rng)?;
             let in_act = apply_current_action_dropout(
                 &in_act,
@@ -490,27 +545,25 @@ pub(super) fn apply_self_forcing(
             } else {
                 None
             };
-            let (pred, next_cache) = {
-                let _amp = amp.then(folo_core::autocast);
-                let pctx = use_prior
+            let pctx = with_autocast(amp, || {
+                use_prior
                     .then(|| model.extract_perception_context_with_prev_n3(&in_ctx, cached_prev_n3.as_ref()))
-                    .transpose()?;
-                let pred = model.predict_velocity_omni_opts(
-                    &z0,
-                    &in_ctx,
-                    &t_zero,
-                    &tau_zero,
-                    &in_act,
-                    None,
-                    pctx.as_ref(),
-                    no_aux,
-                )?;
-                let next_cache = (step + 1 < k_steps && l >= 2)
-                    .then(|| pctx.map(|c| PrevN3Cache::from_selected(c.n3, &selected_lanes, rst, b)))
-                    .flatten();
-                (pred, next_cache)
-            };
-            let x_self = step_x_self(&z0, pred.velocity, cfg.latent_space)?;
+                    .transpose()
+            })?;
+            let x_self = integrate_self_forcing_euler(
+                model,
+                &z0,
+                &in_ctx,
+                &in_act,
+                None,
+                pctx.as_ref(),
+                ode_steps,
+                cfg.latent_space,
+                amp,
+            )?;
+            let next_cache = (step + 1 < k_steps && l >= 2)
+                .then(|| pctx.map(|c| PrevN3Cache::from_selected(c.n3, &selected_lanes, rst, b)))
+                .flatten();
             let frame = if all_selected {
                 x_self
             } else {

@@ -269,6 +269,24 @@ impl OmniObjectiveConfig {
         }
     }
 
+    /// Multimodal-preserving Rectified Flow preset giving full gradient budget to high-`t`
+    /// probability-flow ODE mode disambiguation (pure velocity MSE with centered `logit_mean = 0.0`,
+    /// `t_zero_prob = 0.0`, `x1_loss_weighting = false`, and zero deterministic collapse terms).
+    pub fn multimodal() -> Self {
+        Self {
+            t_zero_prob: 0.0,
+            logit_mean: 0.0,
+            logit_std: 1.0,
+            x1_loss_weighting: false,
+            flow_straightness_weight: 0.0,
+            shortcut_consistency_weight: 0.0,
+            l1_loss_weight: 0.0,
+            edge_loss_weight: 0.0,
+            laplacian_flow_weight: 0.0,
+            ..Self::default()
+        }
+    }
+
     /// Convert the Rectified Flow subset of this config into a [`FlowObjectiveConfig`].
     pub fn to_flow_config(&self) -> FlowObjectiveConfig {
         FlowObjectiveConfig {

@@ -19,6 +19,10 @@ use crate::error::{
 use crate::model::FoloOmniModel;
 use crate::objective::{OmniLossValues, OmniObjectiveConfig};
 
+const fn default_one_usize() -> usize {
+    1
+}
+
 /// Criterion used to select `weights/best.folo` during [`super::OmniTrainer`] validation.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -180,8 +184,13 @@ pub struct OmniTrainConfig {
     pub bptt_steps: usize,
     /// Probability in `[0.0, 1.0]` of Self-Forcing context substitution after warmup.
     pub self_forcing_prob: f32,
-    /// Number of consecutive detached 1-step `t = 0` Self-Forcing rollouts chained when `bptt_steps == 1`.
+    /// Number of consecutive detached Self-Forcing rollouts chained when `bptt_steps == 1`.
     pub self_forcing_steps: usize,
+    /// Number of stochastic Euler ODE steps (`>= 1`, default `1`) integrated from `z0 ~ N(0, I)`
+    /// per Self-Forcing frame. Setting `2` or `4` injects committed multimodal samples instead of
+    /// 1-step `t = 0` conditional-mean blurs while `1` preserves bit-identical legacy parity.
+    #[serde(default = "default_one_usize")]
+    pub self_forcing_ode_steps: usize,
     /// Linear ramp duration in epochs over which effective Self-Forcing probability ramps from `0.0`
     /// at warmup end to `self_forcing_prob` (`0` switches immediately).
     pub self_forcing_ramp_epochs: u32,
@@ -264,6 +273,7 @@ impl Default for OmniTrainConfig {
             bptt_steps: 1,
             self_forcing_prob: 0.2,
             self_forcing_steps: 1,
+            self_forcing_ode_steps: 1,
             self_forcing_ramp_epochs: 0,
             self_forcing_action_drop_prob: 0.0,
             context_noise_std: 0.0,
@@ -397,6 +407,7 @@ impl OmniTrainConfig {
                 "{C}: sustained_occlusion_prob > 0 or memory_gap_steps_max > 0 requires model memory_channels > 0 (got 0)"
             );
         }
+        check_range_usize(C, "self_forcing_ode_steps", self.self_forcing_ode_steps, 1, 64)?;
         if self.mode != OmniTrainMode::VisionOnly {
             validate_augment_for_action(&self.augment, &model_cfg.action)?;
         }
@@ -709,6 +720,7 @@ pub(super) fn validate_resume_config_compat(saved: &OmniTrainConfig, cur: &OmniT
             && saved.self_forcing_ramp_epochs == cur.self_forcing_ramp_epochs
             && saved.self_forcing_steps == cur.self_forcing_steps
             && saved.self_forcing_action_drop_prob.to_bits() == cur.self_forcing_action_drop_prob.to_bits()
+            && saved.self_forcing_ode_steps == cur.self_forcing_ode_steps
             && saved.context_noise_std.to_bits() == cur.context_noise_std.to_bits(),
         "cannot resume: terminal_oversample, rare_class_oversample, self_forcing, or context_noise_std does not match saved checkpoint"
     );

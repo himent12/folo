@@ -11,6 +11,7 @@
 
 pub mod batched;
 pub(crate) mod helpers;
+pub mod multimodal;
 pub mod preprocess;
 pub mod reflex;
 pub mod rollout;
@@ -29,6 +30,12 @@ use crate::model::fast_infer::host_tensor_to_f32_vec;
 use crate::model::{ActionForecastSampling, FoloOmniModel, FuturePyramid, LatentOmniModel};
 
 pub use batched::{BatchedOmniRolloutEngine, BatchedOmniState, BatchedOmniStep, BatchedPriorMode};
+pub use multimodal::{
+    ClassHorizonConsensus, FutureBranch, FutureDecodeSource, FutureNoiseStrategy, FutureStepSample,
+    HorizonConsensus, MultiFutureConfig, MultiFutureForecast, MultiFutureForecaster, OutcomeMode,
+    cluster_trajectories, compute_horizon_consensus, compute_latent_spread, sample_initial_noise,
+    trajectory_distance,
+};
 pub use preprocess::OmniResizePolicy;
 pub use reflex::{OmniReflexRunner, ReflexOutput};
 pub use rollout::{OmniRolloutEngine, OmniRolloutState, OmniRolloutStep};
