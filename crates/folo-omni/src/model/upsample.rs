@@ -4,10 +4,12 @@ use folo_core::{DType, Result, Tensor};
 use folo_nn::Conv2d;
 use rayon::prelude::*;
 
-/// Keep the original graph on GPU (including plan replay), mixed precision and small grids.
+/// Only run without autograd. The regular convolution saves the original weight version for
+/// backward and avoids retaining the nine-plane projection across training steps.
 pub(super) fn coarse_projection(x: &Tensor, conv: &Conv2d) -> Result<Option<Tensor>> {
     let cfg = conv.config();
-    if !x.device().is_cpu()
+    if folo_core::is_grad_enabled()
+        || !x.device().is_cpu()
         || x.dtype() != DType::F32
         || cfg.kernel != 3
         || cfg.stride != 1
@@ -61,30 +63,7 @@ fn project_and_sum(x: &Tensor, weight: &Tensor, bias: Option<&Tensor>) -> Result
             y.chunks_mut(4 * plane).enumerate().for_each(draw);
         }
     })?;
-    let out = Tensor::from_vec(y, [b, o, 2 * h, 2 * w])?;
-    let inputs: &[&Tensor] = match bias {
-        Some(b) => &[&q, b],
-        None => &[&q],
-    };
-    let has_bias = bias.is_some();
-    Tensor::custom_op("omni_spatial_sum", inputs, out, move |g| {
-        // Tap (ky,kx) at (r,s) feeds the 2×2 box starting at (2r+1-ky,2s+1-kx).
-        // Explicit padding makes every box sum include four terms even on a boundary.
-        let sums = g.pad(&[(1, 1), (1, 1)], 0.0)?.avg_pool2d(2, 1, 0)?.mul_scalar(4.0)?;
-        let mut taps = Vec::with_capacity(9);
-        for row in (0..3).rev() {
-            let rows = sums.slice(2, row, row + 2 * h, 2)?;
-            for col in (0..3).rev() {
-                taps.push(rows.slice(3, col, col + 2 * w, 2)?);
-            }
-        }
-        let dq = Tensor::stack(&taps, 2)?.reshape([b, o * 9, h, w])?;
-        let mut grads = vec![Some(dq)];
-        if has_bias {
-            grads.push(Some(g.sum([0, 2, 3], false)?));
-        }
-        Ok(grads)
-    })
+    Tensor::from_vec(y, [b, o, 2 * h, 2 * w])
 }
 
 // In one dimension the two phases read (left[i-1], center[i], right[i]) and
@@ -101,13 +80,15 @@ fn sum_plane(q: &[f32], out: &mut [f32], h: usize, w: usize, bias: f32, zeros: &
             move |x: usize| top[x] + mid[x] + bottom[x]
         };
         let (left, center, right) = (column(0), column(1), column(2));
-        dst[0] = center(0) + bias + right(0);
+        let mut cur = center(0) + bias;
+        dst[0] = cur + right(0);
         for x in 0..w - 1 {
             let edge = left(x) + right(x + 1);
-            dst[2 * x + 1] = center(x) + bias + edge;
-            dst[2 * x + 2] = center(x + 1) + bias + edge;
+            dst[2 * x + 1] = cur + edge;
+            cur = center(x + 1) + bias;
+            dst[2 * x + 2] = cur + edge;
         }
-        dst[2 * w - 1] = center(w - 1) + bias + left(w - 1);
+        dst[2 * w - 1] = cur + left(w - 1);
     }
 }
 
@@ -116,7 +97,6 @@ mod tests {
     use super::*;
     use crate::test_util::assert_close;
     use folo_core::rng::Rng;
-    use folo_core::testing::{GradCheck, grad_check_with};
     use folo_nn::Conv2dConfig;
 
     #[test]
@@ -124,9 +104,21 @@ mod tests {
         let mut rng = Rng::seed(93);
         let conv = Conv2d::new(Conv2dConfig::new(2, 3, 3), &mut rng);
         let grid = Tensor::zeros([1, 2, 8, 8]);
+        assert!(coarse_projection(&grid, &conv)?.is_none());
+        let _guard = folo_core::no_grad();
         assert!(coarse_projection(&grid, &conv)?.is_some());
         assert!(coarse_projection(&Tensor::zeros([4, 2, 7, 9]), &conv)?.is_none());
         assert!(coarse_projection(&grid.to_dtype(DType::F16)?, &conv)?.is_none());
+        assert!(coarse_projection(&Tensor::zeros([0, 2, 8, 8]), &conv)?.is_none());
+        for cfg in [
+            Conv2dConfig::new(2, 4, 1),
+            Conv2dConfig::new(2, 4, 3).stride(2),
+            Conv2dConfig::new(2, 4, 3).padding(0),
+            Conv2dConfig::new(2, 4, 3).dilation(2),
+            Conv2dConfig::new(2, 4, 3).groups(2),
+        ] {
+            assert!(coarse_projection(&grid, &Conv2d::new(cfg, &mut rng))?.is_none());
+        }
         // Each sample would fit separately. The bound applies to the complete batch.
         let large = Tensor::zeros([1, 2, 1, 1]).broadcast_to([3, 2, 512, 512])?;
         assert!(coarse_projection(&large, &conv)?.is_none());
@@ -135,6 +127,7 @@ mod tests {
 
     #[test]
     fn impulses_identify_every_kernel_offset_even_at_cropped_corners() -> Result<()> {
+        let _guard = folo_core::no_grad();
         // Each output channel selects a different tap. Exact integer arithmetic
         // catches swapped phases and out-of-image contributions independently.
         let mut bank = vec![0.0f32; 81];
@@ -149,37 +142,16 @@ mod tests {
     }
 
     #[test]
-    fn matches_resize_conv_and_its_adjoint_on_strided_batches() -> Result<()> {
+    fn matches_resize_conv_on_strided_batches() -> Result<()> {
+        let _guard = folo_core::no_grad();
         let mut rng = Rng::seed(2316);
         for bias in [false, true] {
             let conv = Conv2d::new(Conv2dConfig::new(7, 5, 3).bias(bias), &mut rng);
-            let x = Tensor::randn([2, 7, 17, 11], 0.0, 0.5, &mut rng).slice(2, 0, 17, 2)?.requires_grad_();
+            let x = Tensor::randn([2, 7, 17, 11], 0.0, 0.5, &mut rng).slice(2, 0, 17, 2)?;
             let y = coarse_projection(&x, &conv)?.expect("coarse route");
             let reference = x.conv2d_up2x(&conv.weight, conv.bias.as_ref())?;
             assert_eq!(y.dims(), [2, 5, 18, 22]);
             assert_close(&y, &reference, 2e-6, 2e-6, "forward");
-            let g = Tensor::randn(y.dims(), 0.0, 0.3, &mut rng);
-            let got = y.mul(&g)?.sum_all()?.backward()?;
-            let want = reference.mul(&g)?.sum_all()?.backward()?;
-            for input in [&x, &conv.weight].into_iter().chain(&conv.bias) {
-                assert_close(got.get(input).unwrap(), want.get(input).unwrap(), 2e-5, 2e-5, "backward");
-            }
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn every_tap_and_border_has_the_right_derivative() -> Result<()> {
-        let mut rng = Rng::seed(2317);
-        for (h, w) in [(1, 1), (1, 3), (3, 1), (2, 3)] {
-            let x = Tensor::randn([1, 2, h, w], 0.0, 0.3, &mut rng);
-            let k = Tensor::randn([2, 2, 3, 3], 0.0, 0.3, &mut rng);
-            let b = Tensor::randn([2], 0.0, 0.3, &mut rng);
-            grad_check_with(
-                |t| project_and_sum(&t[0], &t[1], Some(&t[2])),
-                &[x, k, b],
-                &GradCheck { max_checks: 0, atol: 2e-4, rtol: 2e-4, ..Default::default() },
-            )?;
         }
         Ok(())
     }

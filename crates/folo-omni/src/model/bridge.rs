@@ -447,6 +447,32 @@ mod tests {
     use super::{ObjectPriorInjector, OmniPerceptionContext};
     use crate::test_util::{gpu, tiny_disc_cfg, to_cpu_f32};
 
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn both_coarse_refinements_match_explicit_resize_normalization_and_silu() -> super::Result<()> {
+        use crate::test_util::assert_close;
+        use folo_core::NormAct;
+
+        let mut rng = Rng::seed(2316);
+        let mut cfg = tiny_disc_cfg(3).with_latent(4, 4).with_pixel_perception(true);
+        cfg.image_size = [256, 256];
+        let spec = cfg.scale.spec();
+        let adapter = super::FuturePyramidAdapter::new(&cfg, &mut rng)?;
+        let d3 = Tensor::randn([1, spec.dynamics[3], 8, 8], 0., 0.5, &mut rng);
+        let cond = Tensor::randn([1, spec.cond_dim], 0., 0.5, &mut rng);
+        let _guard = no_grad();
+        let got = adapter.forward(&d3, &cond)?;
+        let (scale, shift) = adapter.film.project(&cond)?;
+        let h = adapter.norm.forward_film_act(&d3, Some(&scale), Some(&shift), NormAct::Silu)?;
+        let f5 = adapter.proj5.as_ref().unwrap().forward(&h)?;
+        let f4 = adapter.up4.as_ref().unwrap().forward(&f5.upsample_nearest2d(2)?)?;
+        let f3 = adapter.up3.as_ref().unwrap().forward(&f4.upsample_nearest2d(2)?)?;
+        assert_close(&got.f5, &f5, 0., 0., "f5");
+        assert_close(&got.f4, &f4, 1e-5, 1e-5, "f4");
+        assert_close(&got.f3, &f3, 1e-5, 1e-5, "f3");
+        Ok(())
+    }
+
     #[test]
     fn object_prior_injector_amp_and_f16_dtype_alignment() {
         let cfg = tiny_disc_cfg(3);

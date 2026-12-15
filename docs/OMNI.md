@@ -97,18 +97,19 @@ flowchart LR
 ### Coarse projections for 2× decoder stages
 
 The three dynamics decoder upsampling stages and the two `pixel_perception` future-pyramid refinements
-share a native F32 CPU factorization of nearest-neighbor expansion followed by a padded 3×3 convolution.
+share a native F32 CPU inference path for nearest-neighbor expansion followed by a padded 3×3 convolution.
 At each coarse site `(r,s)`, a single pointwise layer computes all nine channel projections
 `Q[o,i,j,r,s] = sum_c W[o,c,i,j] X[c,r,s]`. Each projection contributes to the 2×2 output box starting
 at `(2r+1-i, 2s+1-j)`, clipped to the fine grid. Adjacent phases share a boundary sum. Bias enters once
-per output, before any normalization or activation. Backpropagation sums each box of output gradients
-and sends the result through the pointwise layer and the inverse weight permutation.
+per output, before any normalization or activation.
 
 This uses 9 channel dot products per output channel per coarse site, down from 36 in the explicit graph.
 It retains the original 3×3 weights, shapes and checkpoint keys. Floating-point addition order changes,
 so results can differ by roundoff. Grids below 64 coarse sites and projections exceeding 64 MiB of
 temporary planes use the original graph, as do GPU, wasm and reduced precision. The cap covers the
-projection tensor alone. Training also needs gradient storage and the autograd tape.
+projection tensor alone. This optimization requires `no_grad`. With gradient recording enabled the
+original convolution checks the original weight version at backward time and avoids holding nine
+extra projection planes on the tape.
 
 For background, see [Colbert et al. on equivalent upsampling operators](https://arxiv.org/abs/2107.07647),
 [Hayami et al. on cascaded 2× video decoding](https://arxiv.org/abs/2609.23555) and
@@ -118,14 +119,15 @@ The nine projections and shared boundary sums here follow directly from Omni's n
 Run `RAYON_NUM_THREADS=8 cargo bench -p folo-omni --bench future_pyramid` to compare the complete Nano
 d4 pixel-perception adapter with explicit resize and convolution. The benchmark uses the same seeded
 weights and synthetic features for both paths, alternates their order and reports medians over 21 pairs
-after three warm-up pairs. One shared i7-14700KF run gave the following F32 inference results.
+after three warm-up pairs. The table reports medians of five such runs on a shared i7-14700KF, with
+speedup computed from the two reported times.
 
 | Pixel size | Batch | Explicit (ms) | Coarse (ms) | Speedup | Max absolute feature error | Relative L2 error |
 |---|---:|---:|---:|---:|---:|---:|
-| 256×256 | 1 | 1.468 | 1.153 | 1.27× | 3.82e-6 | 5.17e-7 |
-| 512×288 | 1 | 2.521 | 1.869 | 1.35× | 3.58e-6 | 5.25e-7 |
-| 640×384 | 1 | 3.774 | 2.420 | 1.56× | 3.10e-6 | 5.12e-7 |
-| 512×288 | 4 | 8.264 | 4.656 | 1.77× | 3.58e-6 | 5.19e-7 |
+| 256×256 | 1 | 1.033 | 0.839 | 1.23× | 3.82e-6 | 5.17e-7 |
+| 512×288 | 1 | 1.674 | 1.299 | 1.29× | 3.58e-6 | 5.25e-7 |
+| 640×384 | 1 | 2.667 | 1.811 | 1.47× | 3.10e-6 | 5.12e-7 |
+| 512×288 | 4 | 6.019 | 3.154 | 1.91× | 3.58e-6 | 5.19e-7 |
 
 Errors cover all three output levels together. Speed depends on grid size, worker count and machine load.
 These timings isolate the adapter. They do not measure training throughput, full rollouts, detection

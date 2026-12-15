@@ -928,3 +928,18 @@ impl Module for OmniDynamicsCore {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn training_checks_the_original_decoder_weight_before_backward() -> Result<()> {
+        let stage = UpStage::new(2, 3, &mut Rng::seed(2316))?;
+        let x = Tensor::ones([1, 2, 8, 8]).requires_grad_();
+        let loss = stage.forward(&x)?.sum_all()?;
+        folo_core::with_no_grad(|| stage.conv.weight.fill_assign(0.0))?;
+        assert!(matches!(loss.backward(), Err(folo_core::Error::ModifiedInPlace { .. })));
+        Ok(())
+    }
+}

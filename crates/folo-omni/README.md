@@ -186,7 +186,7 @@ batched rollouts, and Object-Aware GPU MPC planning inside a single pure GroupNo
 | [src/error.rs](src/error.rs) | `OmniError`, `Result<T>`, and internal error bridges |
 | [src/config.rs](src/config.rs) | `OmniScale` (`TinyTest`/`Nano`/`Small`/`Medium`), `OmniScaleSpec`, `OmniModelConfig`, `to_world_model_config`, `to_api_summary` |
 | [src/model/ops.rs](src/model/ops.rs) | Shared `ConvGnSilu`, `GnResBlock`, dtype alignment, AMP-safe spatial max, checkpoint helpers |
-| [src/model/upsample.rs](src/model/upsample.rs) | Native CPU decoder and future-pyramid coarse projections, spatial sum and its adjoint |
+| [src/model/upsample.rs](src/model/upsample.rs) | Native CPU inference with coarse channel projections and a shared spatial sum in the decoder and future pyramid |
 | [src/model/encoder.rs](src/model/encoder.rs) | `OmniPerceptionEncoder`, `OmniSppf`, `PerceptionPyramid` |
 | [src/model/neck.rs](src/model/neck.rs) | `OmniNeck` (folded `SPD -> Conv2x2` `p2_proj` & `Conv1x1` up-split), `OmniNeckFeatures`, `PredictiveFusionGate` (`forward_with_telemetry` & on-device reliability gating) |
 | [src/model/detect_head.rs](src/model/detect_head.rs) | `OmniDetectHead` (`HeadOutputV2`, `iou_head`, `PeakSuppress` O2O, zero-redundant `cls_maps`) |
