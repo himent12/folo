@@ -413,6 +413,35 @@ signatures — reaching **5,929 br/s** F16 at `B = 16`, **2.80×** over the pre-
 `step_batch_latents()`, and single-pass batched `decode_branch_detections()` directly from `FuturePyramid` (zero pixel
 decode).
 
+### Variance-reduced diverse multi-future sampling (`diverse_rollout`)
+When real-time compute budgets restrict multi-future forecasting to small ensembles (`K = 4` or `K = 8`), i.i.d.
+Gaussian draws (`z_k ~ N(0, I)`) suffer small-sample Monte-Carlo clumping. `sample_diverse_noise` and
+`sample_diverse_futures` (`crates/folo-omni/src/engine/diverse_rollout.rs`, pure IEEE arithmetic with zero `libm` and
+zero `unsafe`; standalone noise generation and CPU rollouts work on `wasm32`, while browser WebGPU rejects synchronous
+readback) inject structured variance-reduced initial noise `[K, C_z, H_op, W_op]` and roll out all `K` trajectories in
+a single batched pass per horizon step on CPU or native GPU with zero model weight changes (note that variance reduction
+depends on the measured functional: antithetic pairing reduces variance for odd, monotonic, and many smooth nonlinear
+functionals, whereas purely even functionals such as `z_0^2` do not benefit):
+
+- **`DiverseNoiseStrategy::Independent`**: standard i.i.d. `N(0, I)` baseline.
+- **`DiverseNoiseStrategy::Antithetic`**: exact negated pairs `(z, -z)` (with an independent final draw when `K` is
+  odd), giving exact zero sample mean across branches for even `K`.
+- **`DiverseNoiseStrategy::Orthogonal`**: two-pass Modified Gram-Schmidt orthonormalization in `f64` across blocks of
+  up to `D = C * H * W` rows, rescaling each orthonormal direction by the original finite Gaussian vector's L2 norm
+  `||g_k||_2` so every branch preserves marginal `N(0, I)` radial statistics in exact arithmetic (subject to float
+  rounding and degenerate-direction fallbacks) while any two branches in the same block satisfy `cos(z_i, z_j) == 0`.
+- **`DiverseNoiseStrategy::AntitheticOrthogonal`** *(default in `DiverseFutureConfig`)*: generates `m = K.div_ceil(2)`
+  blockwise orthogonal Gaussian vectors via `Orthogonal` and pairs each `v_i` with `-v_i` to fill `K` slots — achieving
+  both exact zero sample mean for even `K` and orthogonality across distinct pairs within each block of up to `D` base
+  vectors.
+
+`sample_diverse_futures` works uniformly over both `FoloOmniModel` and `LatentOmniModel`, supports passive unconditioned
+rollouts (`actions = None`, using the model's null action token) and action-conditioned rollouts (`actions = Some(...)`),
+shares `B = 1` root perception on step 0, carries `prev_n3` and optional `SpatialMemoryCell` state across `horizon`,
+decodes all `K` branches' detections from `FuturePyramid` in one batched pass (skipping pixel decode unless
+`decode_frames = true`), and reports `DiverseFutureMetrics` (`mean_pairwise_l2`, `mean_noise_abs_cosine`, and
+`box_centroid_dispersion`).
+
 ### `OmniPlanner` & `ObjectAwareBranchScorer` (Object-Aware & Policy-Guided GPU MPC)
 Layers all four MPC search algorithms (`PlannerKind::{Exhaustive, BeamSearch, Cem, Mppi}`) directly over
 `BatchedOmniRolloutEngine` with discounted survival-weighted accumulation, receding-horizon warm-start shifting,

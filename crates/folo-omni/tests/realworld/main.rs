@@ -5,6 +5,7 @@ mod common;
 
 mod causal_autonomous;
 mod detect_tta;
+mod diverse_futures;
 mod generalization_invariance;
 mod multi_future;
 mod nonsquare_aspect;

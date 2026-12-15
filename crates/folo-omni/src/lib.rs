@@ -34,15 +34,16 @@ pub mod uncertainty;
 pub use config::{OmniModelConfig, OmniScale, OmniScaleSpec};
 pub use engine::{
     AnticipatedStep, AutonomousForecastMode, BatchedOmniRolloutEngine, BatchedOmniState, BatchedOmniStep,
-    BatchedPriorMode, ClassHorizonConsensus, FutureBranch, FutureDecodeSource, FutureNoiseStrategy,
-    FutureStepSample, HorizonConsensus, MAX_PERSISTENCE_OCCLUDED_FRAMES, MAX_PERSISTENCE_SLOTS,
-    MultiFutureConfig, MultiFutureForecast, MultiFutureForecaster, OmniModel, OmniReflexRunner,
-    OmniResizePolicy, OmniRolloutEngine, OmniRolloutState, OmniRolloutStep, OmniSampleOutput, OmniTileConfig,
-    OmniTiledOutput, OmniTrackConfig, OmniTracker, OmniTtaConfig, OmniTtaOutput, OutcomeMode,
-    PersistentObjectSlot, ReflexOutput, TemporalDetectEngine, TemporalDetectOutput,
-    TemporalPersistenceConfig, cluster_trajectories, compute_horizon_consensus, compute_latent_spread,
-    detect_image_tiled, detect_image_tta, sample_initial_noise, sample_next_frame_omni, trajectory_distance,
-    unmap_tile_detections,
+    BatchedPriorMode, ClassHorizonConsensus, DiverseFutureConfig, DiverseFutureMetrics, DiverseFutureResult,
+    DiverseNoiseStrategy, FutureBranch, FutureDecodeSource, FutureNoiseStrategy, FutureStepSample,
+    HorizonConsensus, MAX_PERSISTENCE_OCCLUDED_FRAMES, MAX_PERSISTENCE_SLOTS, MultiFutureConfig,
+    MultiFutureForecast, MultiFutureForecaster, OmniModel, OmniReflexRunner, OmniResizePolicy,
+    OmniRolloutEngine, OmniRolloutState, OmniRolloutStep, OmniSampleOutput, OmniTileConfig, OmniTiledOutput,
+    OmniTrackConfig, OmniTracker, OmniTtaConfig, OmniTtaOutput, OutcomeMode, PersistentObjectSlot,
+    ReflexOutput, TemporalDetectEngine, TemporalDetectOutput, TemporalPersistenceConfig,
+    cluster_trajectories, compute_horizon_consensus, compute_latent_spread, detect_image_tiled,
+    detect_image_tta, sample_diverse_futures, sample_diverse_noise, sample_initial_noise,
+    sample_next_frame_omni, trajectory_distance, unmap_tile_detections,
 };
 pub use error::{OmniError, Result};
 pub use io::{

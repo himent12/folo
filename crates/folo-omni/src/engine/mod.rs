@@ -14,8 +14,12 @@
 //! - [`tta`]: multi-scale centered-crop & horizontal-flip Test-Time Augmentation
 //!   ([`detect_image_tta`], [`OmniTtaConfig`], [`OmniTtaOutput`]) with cross-view Weighted Box
 //!   Fusion.
+//! - [`diverse_rollout`]: variance-reduced multi-future Rectified Flow sampling
+//!   ([`DiverseNoiseStrategy`], [`sample_diverse_noise`], [`sample_diverse_futures`]) using
+//!   antithetic and Gram-Schmidt orthogonalized Gaussian ensembles in a single batched pass.
 
 pub mod batched;
+pub mod diverse_rollout;
 pub(crate) mod helpers;
 pub mod multimodal;
 pub mod preprocess;
@@ -40,6 +44,10 @@ use crate::model::fast_infer::host_tensor_to_f32_vec;
 use crate::model::{ActionForecastSampling, FoloOmniModel, FuturePyramid, LatentOmniModel};
 
 pub use batched::{BatchedOmniRolloutEngine, BatchedOmniState, BatchedOmniStep, BatchedPriorMode};
+pub use diverse_rollout::{
+    DiverseFutureConfig, DiverseFutureMetrics, DiverseFutureResult, DiverseNoiseStrategy,
+    sample_diverse_futures, sample_diverse_noise,
+};
 pub use multimodal::{
     ClassHorizonConsensus, FutureBranch, FutureDecodeSource, FutureNoiseStrategy, FutureStepSample,
     HorizonConsensus, MultiFutureConfig, MultiFutureForecast, MultiFutureForecaster, OutcomeMode,
