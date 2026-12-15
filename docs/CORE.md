@@ -220,6 +220,50 @@ In-place weight updates invalidate the cache. Nonfinite transformed weights
 or nonfinite reconstructed preactivations cause the caller to rerun the
 ordinary convolution.
 
+A finite result can still be unreliable. For example, in F32 a
+unit signal next to `2^26` can disappear in the input difference, even
+if the large neighbor has zero weight in the requested output. At filter
+packing time cache `A[o,c] = max_k |U[o,c,k]|`, with `k` ranging over
+the transform planes. Workers reduce
+`B[c] = max_{k,t} |V[c,k,t]|` over all tiles `t` during the input
+transform. A common maximum across the grid makes the decision
+independent of worker partitioning.
+For each output channel the absolute sum of products in any one of
+these channel dots is bounded by
+
+```text
+sum_c |U[o,c,k] V[c,k,t]| ≤ sum_c A[o,c] B[c] = S[o]
+```
+
+The kernel returns to ordinary convolution if any output channel has
+`2^(-24) S[o] > 0.00003`. This compares one F32 roundoff unit at that
+scale with the absolute part of the benchmark tolerance. It accounts
+for many smaller terms accumulating across channels. The check screens
+out dangerous scales. It cannot certify a worst-case error for every
+operation in two different F32 reduction orders. The transformed filter
+cache has 16 packed weight planes plus one plane of bounds.
+
+The global test can miss a second effect. If channels make similar
+contributions to a shared dot of magnitude `M`, the accumulated prefix
+magnitudes can be much larger than `M`. A linear ramp through `C`
+channels has absolute prefix sum `(C+1) M / 2`. For each 2×2 output
+tile and output channel the kernel inspects the nine products in the
+shared row and column. When any of them gives
+`2^(-24) (C+1) M / 2 > 0.00003`, it recomputes the four results in
+ordinary tap order, including the usual FMA, bias and SiLU.
+This recovery is limited to a single K block and at most one tile in
+256 across the grid. Longer reductions or more hits send the whole
+convolution back to the regular kernel. The prefix model is a screen
+for coherent accumulation. Neither screen guarantees an error bound
+for every possible F32 input. Both decisions are independent of the
+worker partition.
+
+For background on how summation order affects transformed convolutions,
+see [Barabasz et al.](https://arxiv.org/abs/1803.10986). The separation
+between local error sources and accumulated error is also useful in
+[Carson et al.](https://arxiv.org/abs/2610.35420). The thresholds and
+fallback behavior here are specific to this kernel.
+
 The model selects this path for a fused, floating-point FOLO-n v1 in
 CPU inference, with gradient recording off, a single F32 sample, both
 spatial dimensions divisible by four and at least 64 columns. The
@@ -236,66 +280,106 @@ per path following nine warm-ups. Both paths include bias and SiLU.
 
 | Stage at 640×640 | Input | 8 workers, µs before → after | 1 worker | 8 workers | 28 workers |
 |---|---|---:|---:|---:|---:|
-| Down 2 | 16×320×320 | 571.4 → 438.3 | 1.03× | 1.30× | 1.20× |
-| Down 3 | 64×160×160 | 1039.7 → 744.4 | 1.37× | 1.40× | 1.25× |
-| Down 4 | 128×80×80 | 851.1 → 628.2 | 1.28× | 1.35× | 1.33× |
+| Down 2 | 16×320×320 | 454.5 → 413.5 | 0.92× | 1.10× | 1.27× |
+| Down 3 | 64×160×160 | 855.2 → 530.9 | 1.26× | 1.61× | 1.23× |
+| Down 4 | 128×80×80 | 665.7 → 530.6 | 1.21× | 1.25× | 1.21× |
 
-The maximum absolute error across the eight eligible seeded grids, up
-to the feature maps of a 1280×1280 input, was 2.03×10⁻⁶. The trained
-logit check compares tracing with ordinary execution, both of which use
-the new downsampling. It checks the separate feature-pyramid optimization
-for bitwise agreement.
+The largest absolute errors on the eight eligible seeded grids and
+on trained activations were 2.03×10⁻⁶ and 6.11×10⁻⁵ respectively.
+The comparison checks `|new − direct| < 3e-5 + 1e-5 |direct|` at
+each value. With `FOLO_BENCH_WEIGHTS`, `FOLO_BENCH_IMAGES` and
+`FOLO_BENCH_IMAGES_N=16`, the same benchmark checks the original
+convolution on real inputs to each downsampling stage. All three
+stages took the new path for all 16 square images and the first two
+did so at 640×384. The third rectangular grid is below the size gate.
+The trained logit check separately compares tracing with ordinary
+execution, both of which use the new downsampling. It checks the
+feature-pyramid optimization for bitwise agreement.
 
 For whole-predictor timing, `cargo bench -p folo-vision --bench cpu_e2e`
-used the COCO v6 checkpoint, 16 predecoded images, eight Rayon workers
-and 129 timed predictions per row per process. Set `FOLO_BENCH_WEIGHTS`
-and `FOLO_BENCH_IMAGES` to the checkpoint and validation directory,
-`FOLO_BENCH_IMAGES_N=16`, `FOLO_BENCH_ITERS=129`, `FOLO_BENCH_UNTRAINED=0`,
-`FOLO_BENCH_BATCH=0` and `RAYON_NUM_THREADS=8`. The harness is unchanged
-from the reference `aead1dfb3`. Run the two binaries in ABBA order twice
-and take the median of each binary's four medians.
+used FOLO-n COCO v6, 16 predecoded validation images, eight workers and
+129 timed predictions per row per process. The reference is the immediate
+parent `47da69321`. Set `FOLO_BENCH_WEIGHTS` and `FOLO_BENCH_IMAGES` as
+above, `FOLO_BENCH_IMAGES_N=16`, `FOLO_BENCH_ITERS=129`,
+`FOLO_BENCH_UNTRAINED=0`, `FOLO_BENCH_BATCH=0` and `RAYON_NUM_THREADS=8`.
+Run the two binaries in ABBA order twice and take the median of each
+binary's four medians. The pinned measurements use one logical
+processor on each of eight performance cores, mask `0x5555` here.
+Other hardware and thread scheduling can change the outcome.
 
-| Trained batch-one predictor | Reference | With stride-two reuse | Speedup |
-|---|---:|---:|---:|
-| 640×640 | 12.94 ms | 11.94 ms | 1.084× |
-| 1280×720 letterboxed to 640×384 | 9.27 ms | 8.72 ms | 1.063× |
+| Trained predictor | Pinned ms before → after | Speedup | OS placement ms before → after | Speedup |
+|---|---:|---:|---:|---:|
+| 640×640 | 11.885 → 11.185 | 1.063× | 12.710 → 11.770 | 1.080× |
+| 1280×720 letterboxed to 640×384 | 8.240 → 8.225 | 1.002× | 8.965 → 8.470 | 1.058× |
+| Same rectangle, buffer cache cleared | 8.250 → 8.535 | 0.967× | 8.935 → 8.635 | 1.035× |
 
-Both binaries were pinned to the same eight performance cores, one
-logical processor per core (mask `0x5555` on this machine). Thread placement
-matters. In an earlier unpinned run with 81 iterations, the square median
-fell from 16.63 to 13.65 ms while the rectangular median rose from 9.67
-to 10.52 ms. Expect the outcome to depend on the CPU and scheduler.
+The smallest stage was slower with a single worker. We kept the same
+algorithm across worker counts to keep the output reproducible. In a
+second end-to-end run (one ABBA sequence, 65 predictions per process),
+the full 640×640 prediction with one worker pinned to the first core
+went from 47.745 to 45.460 ms. With 28 workers and OS placement it
+went from 13.065 to 12.665 ms. The corresponding warm rectangles
+took 28.700 → 27.905 and 10.805 → 10.780 ms. The pinned eight-worker
+rectangle with the buffer cache cleared was a regression, and the
+pinned warm rectangle was nearly flat.
 
-The CLI comparison used the same COCO v6 checkpoint, with
-the paired-view build at `7b22d7c9f` as the reference. Neither single-view
-path uses paired validation workers. On all 5,000 COCO val2017 images,
-`val --device cpu --batch 1 --imgsz 640 --coco` produced the following AP
-on a 0–100 scale. Rank used `--score dfl-rank --fusion sebf --iou 0.78
---max-det 1000`.
+On all 5,000 COCO val2017 images at batch one, `val --device cpu
+--batch 1 --imgsz 640 --coco` produced the following AP on a 0–100
+scale. DFL-Rank used `--score dfl-rank --fusion sebf --iou 0.78
+--max-det 1000`. For the last two rows add `--paired-imgsz 960`
+or `--paired-imgsz 1280`.
 
 | Score | Reference AP | New AP |
 |---|---:|---:|
-| Default | 38.262935 | 38.262952 |
-| DFL-Rank | 39.382819 | 39.382823 |
+| Default | 38.262935 | 38.262934 |
+| DFL-Rank | 39.382819 | 39.382836 |
+| DFL-Rank with 960 px mirror | 42.693556 | 42.693447 |
+| DFL-Rank with 1280 px mirror | 43.293128 | 43.293703 |
 
-The differences are below 0.00002 AP. The change targets speed. It does
-not establish an accuracy gain. For a separate latency check, pass the first
-256 lexicographically sorted validation JPEGs to `predict --device cpu
---imgsz 640 --json` in one invocation. Run ABBA with eight workers, drop
-the first eight images of each invocation and take the median of the 496
-reported `total_ms` values per build, including preprocessing and decoding.
-The paired row adds `--paired-imgsz 960` to Rank.
+The differences are below 0.001 AP.
+Rounding can change individual decisions. Across all 80 classes and
+four settings, the largest absolute class AP change was +0.0433 for
+elephant at 640 + 1280. The largest loss was 0.0117 for sandwich at
+640 + 960. In table order, the changes in detection counts entering
+COCO evaluation were 0, −3, −2 and +8.
+
+For a separate latency test, pass the first 256 lexicographically
+sorted validation JPEGs to `predict --device cpu --imgsz 640 --json` in
+one invocation. Run ABBA with eight workers, drop the first eight images
+of each invocation and take the median of the 496 reported `total_ms`
+values per build, including preprocessing and decoding. The paired row
+adds `--paired-imgsz 960` to Rank.
 
 | CLI mode | Pinned cores, ms before → after | OS placement, ms before → after |
 |---|---:|---:|
-| Default | 11.97 → 11.65 | 12.75 → 12.86 |
-| DFL-Rank | 11.92 → 11.73 | 13.40 → 12.58 |
-| Paired | 41.18 → 38.40 | 43.67 → 40.44 |
+| Default | 10.15 → 9.77 | 14.94 → 12.07 |
+| DFL-Rank | 10.37 → 10.00 | 19.67 → 15.28 |
+| Paired | 35.73 → 39.47 | 48.76 → 49.66 |
 
 For each mode, the two builds returned the same number of detections and
 class sequence on every image in this timing sample. Maximum absolute
-differences were below 0.0018 pixels in box coordinates and 0.000009 in
+differences were below 0.0013 pixels in box coordinates and 0.000016 in
 score. Different inputs can cross a selection threshold.
+
+The longer CLI runs varied appreciably even on the same binary. For a
+second comparison, split those 256 JPEGs into eight disjoint blocks of 32.
+Warm each process with the preceding eight images, wrapping at the start.
+Use ABBA in blocks 1, 4, 6 and 7, BAAB in the rest and rotate the three
+modes. Within each block and build take a median over 64 timings. Below,
+the times are medians of those eight medians. Speedups are the median of
+the eight within-block ratios, with the number of faster blocks in
+parentheses. They need not equal the ratio of the displayed times.
+
+| CLI mode | Pinned ms before → after | Speedup (wins) | OS placement ms before → after | Speedup (wins) |
+|---|---:|---:|---:|---:|
+| Default | 11.97 → 11.59 | 1.031× (7/8) | 15.17 → 14.92 | 1.022× (7/8) |
+| DFL-Rank | 11.79 → 11.89 | 1.003× (4/8) | 15.43 → 14.65 | 1.042× (7/8) |
+| Paired | 41.98 → 39.81 | 1.040× (7/8) | 46.56 → 43.93 | 1.067× (8/8) |
+
+Default prediction improved in seven of eight blocks for both placements.
+Pinned DFL-Rank was effectively tied. The paired result reversed between
+the two protocols. Pinned paired speedups ranged from 0.794× to 1.123×
+in the short blocks, so the gain is sensitive to scheduling and workload.
 
 ### Concatenated inputs and fused convs
 - `Tensor::conv2d_act_cat` runs a conv (+ optional bias and activation) over the channel concatenation of several

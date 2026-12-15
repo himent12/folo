@@ -75,15 +75,7 @@ fn measure() -> Result<()> {
             0 => x.conv2d_act(&weight, Some(&bias), &p, Some(UnaryOp::Silu)),
             _ => Ok(fast()?.unwrap()),
         };
-        let actual = y.to_vec::<f32>()?;
-        let baseline = run(0)?.to_vec::<f32>()?;
-        assert_eq!(actual.len(), baseline.len());
-        let mut max_error = 0f32;
-        for (&x, &y) in actual.iter().zip(&baseline) {
-            let err = (x - y).abs();
-            assert!(err < 3e-5 + 1e-5 * y.abs());
-            max_error = max_error.max(err);
-        }
+        let max_error = compare_downsampling(&y, &run(0)?)?;
         let [a, b] = compare(run)?;
         println!("stride 2 {c}->{o} at {h}x{w} {a:.2}us -> {b:.2}us {:.3}x max error {max_error:.3e}", a / b);
     }
@@ -110,6 +102,17 @@ fn compare(run: impl Fn(usize) -> Result<Tensor>) -> Result<[f64; 2]> {
     Ok([a, b])
 }
 
+fn compare_downsampling(y: &Tensor, reference: &Tensor) -> Result<f32> {
+    assert_eq!(y.dims(), reference.dims());
+    let mut max_error = 0f32;
+    for (x, y) in y.to_vec::<f32>()?.into_iter().zip(reference.to_vec::<f32>()?) {
+        let err = (x - y).abs();
+        assert!(err < 3e-5 + 1e-5 * y.abs(), "transformed {x}, direct {y}, error {err}");
+        max_error = max_error.max(err);
+    }
+    Ok(max_error)
+}
+
 // Tracing materializes the actual resize and concatenation. Compare both heads
 // before thresholds or NMS can hide a difference.
 fn check_trained() {
@@ -126,11 +129,34 @@ fn check_trained() {
     assert!(!images.is_empty(), "empty image folder");
     for (w, h) in [(640, 640), (640, 384)] {
         let mut count = 0;
+        let mut accepted = [0; 3];
+        let mut layer_errors = [0f32; 3];
         for (i, img) in images.iter().enumerate() {
             let lb = folo_data::Letterbox::compute(img.width, img.height, w, h, &Default::default());
             let x = letterbox_on_host(std::slice::from_ref(img), &[lb]).unwrap();
             let fast = m.forward(&x).unwrap();
-            let reference = m.forward_traced(&x, &mut |_, _| {}).unwrap();
+            let reference = m
+                .forward_traced(&x, &mut |index, activation| {
+                    let conv = match index {
+                        0 => &m.backbone.down2.conv,
+                        2 => &m.backbone.down3.conv,
+                        4 => &m.backbone.down4.conv,
+                        _ => return,
+                    };
+                    let bias = conv.bias.as_ref().expect("fused bias");
+                    let Some(y) =
+                        folo_core::cpu::try_downsample_silu(activation, &conv.weight, bias).unwrap()
+                    else {
+                        return;
+                    };
+                    let p = Conv2dParams { stride: [2; 2], padding: [1; 2], ..Default::default() };
+                    let plain =
+                        activation.conv2d_act(&conv.weight, Some(bias), &p, Some(UnaryOp::Silu)).unwrap();
+                    let err = compare_downsampling(&y, &plain).unwrap();
+                    accepted[index / 2] += 1;
+                    layer_errors[index / 2] = layer_errors[index / 2].max(err);
+                })
+                .unwrap();
             for (head, a, b) in
                 [("boxes", fast.box_raw, reference.box_raw), ("classes", fast.cls_raw, reference.cls_raw)]
             {
@@ -140,6 +166,7 @@ fn check_trained() {
                 assert!(bits(a).eq(bits(b)), "image {i}, {w}x{h}, {head}");
             }
         }
+        println!("Trained {w}x{h} downsampling: accepted {accepted:?}, max errors {layer_errors:?}");
         println!("Trained {w}x{h}: {count} bit-identical logits across {} images", images.len());
     }
 }
