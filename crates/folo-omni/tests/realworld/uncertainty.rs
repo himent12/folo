@@ -6,7 +6,7 @@
 //! - Temperature scaling, horizon reliability decay, split-conformal coverage, DFL box uncertainty,
 //!   `.folo` calibration metadata round-trips, and `folo_api` wire serialization.
 
-mod common;
+use crate::common;
 
 use folo_api::{OmniForecastStep, OmniStepReport};
 use folo_core::rng::Rng;

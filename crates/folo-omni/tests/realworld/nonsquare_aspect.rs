@@ -6,7 +6,7 @@
 //! `BatchedOmniRolloutEngine`, `TemporalDetectEngine`, `OmniReflexRunner`, `OmniObjective`,
 //! `OmniTrainer`, `.folo` save/load round-trips, and GPU `ForwardPlans` replay.
 
-mod common;
+use crate::common;
 
 use std::sync::Arc;
 

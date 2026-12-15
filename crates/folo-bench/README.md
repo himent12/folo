@@ -27,12 +27,13 @@ second implementation). folo-server depends on it: `src/bench/` stores and sched
 | `tests/determinism.rs` | Variants and scores are identical for 1, 2, 3 and 8 rayon threads |
 | `tests/world_bench.rs` | Oracle vs copy-last separation, golden fingerprints across rayon thread counts, config validation & JSON safety, counterfactual fork-vs-reset parity |
 | `tests/omni.rs` | 6-axis unified Vision-World oracle upper bounds, copy-last & stateless-vision separation, occlusion recovery, determinism & 128-bit fingerprint stability, fork parity, MPC, and JSON round-trip |
-| `tests/omni_autonomous.rs` | Unprivileged action-free autonomous forecast (`Axis 3b`) and passive stress detection (`Axis 2b`) separation (`CopyLastOmniEntry` vs `OmniOracleEntry`), optional action forecasting, consistency guards, and 128-bit fingerprint determinism |
-| `tests/omni_calibration.rs` | Analytical zero-`libm` ECE, Brier, AURC, and Mann-Whitney U AUROC checks, thread-independent `evaluate_omni_calibration` determinism, and prior-mismatch OOD / abstention probe tests |
-| `tests/omni_generalization.rs` | Zero-shot unseen-venue generalization oracle/copy-last separation, `LightingShift` & `CameraShift` transforms, box-IoU entity tracking, 128-bit fingerprint stability across rayon threads, and JSON round-trip |
-| `tests/omni_tracker_h2h.rs` | Head-to-head `OmniOracleEntry` vs `OracleDetectorTrackerEntry` vs `StatelessOracleVisionEntry` separation across alternating occlusion, `sustained_occlusion`, linear vs nonlinear event forecasts, Object ACS, and tracking identity |
-| `tests/omni_readiness.rs` | 8-capability Omni real-world readiness determinism across rayon threads & `detect_ms`, Kalman tracker vs stateless occlusion separation, oracle upper bounds, config validation, and `OMNI_BENCH_ENGINE_VERSION == 1` guard |
-| `tests/omni_long_memory.rs` | 1, 5, 10, and 30 second (`[30, 150, 300, 900]` frames @ 30 FPS) long-horizon occlusion memory curves across stateless, short-buffer (30-frame), and persistent-slot baselines, anti-shortcut fixed-occluder & anti-gaming checks, continuous boundary displacement checks, temporal adapter tests, determinism, JSON round-trip, and config validation |
+| [tests/omni_suites/main.rs](tests/omni_suites/main.rs) | Specialized Omni benchmark tests in one binary. Run a single topic with `cargo test -p folo-bench --test omni_suites long_memory::`. |
+| `tests/omni_suites/autonomous.rs` | Unprivileged action-free autonomous forecast (`Axis 3b`) and passive stress detection (`Axis 2b`) separation (`CopyLastOmniEntry` vs `OmniOracleEntry`), optional action forecasting, consistency guards, and 128-bit fingerprint determinism |
+| `tests/omni_suites/calibration.rs` | Analytical zero-`libm` ECE, Brier, AURC, and Mann-Whitney U AUROC checks, thread-independent `evaluate_omni_calibration` determinism, and prior-mismatch OOD / abstention probe tests |
+| `tests/omni_suites/generalization.rs` | Zero-shot unseen-venue generalization oracle/copy-last separation, `LightingShift` & `CameraShift` transforms, box-IoU entity tracking, 128-bit fingerprint stability across rayon threads, and JSON round-trip |
+| `tests/omni_suites/long_memory.rs` | 1, 5, 10, and 30 second (`[30, 150, 300, 900]` frames @ 30 FPS) long-horizon occlusion memory curves across stateless, short-buffer (30-frame), and persistent-slot baselines, anti-shortcut fixed-occluder & anti-gaming checks, continuous boundary displacement checks, temporal adapter tests, determinism, JSON round-trip, and config validation |
+| `tests/omni_suites/readiness.rs` | 8-capability Omni real-world readiness determinism across rayon threads & `detect_ms`, Kalman tracker vs stateless occlusion separation, oracle upper bounds, config validation, and `OMNI_BENCH_ENGINE_VERSION == 1` guard |
+| `tests/omni_suites/tracker_h2h.rs` | Head-to-head `OmniOracleEntry` vs `OracleDetectorTrackerEntry` vs `StatelessOracleVisionEntry` separation across alternating occlusion, `sustained_occlusion`, linear vs nonlinear event forecasts, Object ACS, and tracking identity |
 | `benches/conditions.rs` | Every condition at severity 3 on a 1280 x 720 image (`FOLO_BENCH_IMAGE=<file>` for a real one) |
 | `benches/score.rs` | Scoring 500 images, at about 30 and at 300 detections per image |
 | `examples/contact_sheet.rs` | Contact sheets of every condition at every severity, for looking at a real photo |
@@ -64,7 +65,7 @@ is not intended, the change has a bug.
 | Change what a plan may contain | `check_plan` and its unit tests in `src/plan.rs`; API.md (*Vision benchmarks*) |
 | Change world-model benchmark metrics or probes | `src/world/{config,report,mod}.rs` and `src/world/eval/`; bump `WORLD_BENCH_ENGINE_VERSION` and re-bless `tests/world_bench.rs`; BENCH.md (*World model benchmarks*) |
 | Change unified Vision-World (`omni`) metrics or stress generators | `src/omni/{mod,config,stress,entries}.rs` and `src/omni/eval/`; bump `OMNI_BENCH_ENGINE_VERSION`; update `tests/omni.rs` |
-| Change the 1–30s long-horizon occlusion memory benchmark | `src/omni/long_memory/{mod,scene,baselines}.rs`; bump `LONG_MEMORY_BENCH_VERSION`; update `tests/omni_long_memory.rs`, `docs/BENCH.md`, and `docs/OMNI.md` |
+| Change the 1–30s long-horizon occlusion memory benchmark | `src/omni/long_memory/{mod,scene,baselines}.rs`; bump `LONG_MEMORY_BENCH_VERSION`; update `tests/omni_suites/long_memory.rs`, `docs/BENCH.md`, and `docs/OMNI.md` |
 
 ## Tests and benchmarks
 

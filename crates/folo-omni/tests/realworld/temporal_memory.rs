@@ -2,7 +2,7 @@
 //! `.folo` backward compatibility, fused neck feedback, and 300-frame full-occlusion
 //! `PersistentObjectSlot` survival in `TemporalDetectEngine`.
 
-mod common;
+use crate::common;
 
 use common::{assert_bits_eq, assert_close, gpu, make_test_image, map_err, tiny_cfg, to_cpu_f32};
 use folo_core::rng::Rng;

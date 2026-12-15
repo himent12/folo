@@ -10,7 +10,7 @@
 //!   `FoloOmniModel::detect_image_letterboxed`, `TemporalDetectEngine::with_resize_policy`, and
 //!   `OmniReflexRunner::with_resize_policy`.
 
-mod common;
+use crate::common;
 
 use common::{assert_bits_eq, assert_close, map_err, tiny_cfg};
 use folo_core::rng::Rng;

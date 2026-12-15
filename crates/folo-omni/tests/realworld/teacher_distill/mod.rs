@@ -1,8 +1,7 @@
 //! Integration tests for frozen [`folo_vision::FoloV2Model`] vision-teacher pseudo-labeling and
 //! distillation into [`folo_omni::OmniTrainer`].
 
-#[path = "../common/mod.rs"]
-pub mod common;
+use crate::common;
 
 mod resume_and_mixed;
 
