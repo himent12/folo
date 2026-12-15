@@ -7,9 +7,19 @@ use super::{alloc_uninit, contiguous_f32, pool, recycle};
 use crate::ops::with_views_of;
 use crate::{DType, Result, Tensor, UnaryOp};
 
+// Splitting a parallel GEMM introduces an extra synchronization. Require at
+// least one parallel GEMM's worth of saved work per worker (three copies of
+// the prefix). A serial projection doesn't have this scheduling cost.
+fn worth_splitting(out: usize, n: usize, lo: usize, cin: usize, threads: usize) -> bool {
+    threads == 1
+        || gemm::gemm_flops(out, n, cin) < gemm::PAR_FLOPS
+        || gemm::gemm_flops(out, n / 4, lo).saturating_mul(3) >= gemm::PAR_FLOPS.saturating_mul(threads)
+}
+
 /// Fused batch-one F32 inference on CPU. Returns `None` when the caller should use
 /// `conv2d_act_cat(&[&coarse.upsample_nearest2d(2)?, fine], …)` instead. The kernel is
 /// pointwise, with unit stride and no padding. The bias and activation apply exactly once.
+/// A parallel projection can decline if it saves too little work per worker.
 pub fn try_project_upcat2x(
     coarse: &Tensor,
     fine: &Tensor,
@@ -48,12 +58,15 @@ pub fn try_project_upcat2x(
     {
         return Ok(None);
     }
+    let threads = rayon::current_num_threads();
+    if !worth_splitting(out, n, lo, cin, threads) {
+        return Ok(None);
+    }
     with_views_of(ts, |[x, y, wt, b]| {
         let x = contiguous_f32(&x, "project_upcat2x")?;
         let y = contiguous_f32(&y, "project_upcat2x")?;
         let wt = contiguous_f32(&wt, "project_upcat2x")?;
         let b = contiguous_f32(&b, "project_upcat2x")?;
-        let threads = rayon::current_num_threads();
         let mut prefix = alloc_uninit(out * h * w);
         let a = Strided::lhs(&wt, 0, cin, 1);
         let rhs = Strided::rhs(&x, 0, h * w, 1);
@@ -79,6 +92,19 @@ pub fn try_project_upcat2x(
 mod tests {
     use super::*;
     use crate::{Conv2dParams, no_grad, rng::Rng};
+
+    #[test]
+    fn large_pools_keep_small_parallel_projections_in_one_gemm() {
+        // (output channels, fine-map stride, prefix channels, total channels)
+        for (out, stride, lo, cin) in [(128, 16, 256, 384), (64, 8, 128, 256)] {
+            let sites = |w: usize, h: usize| (w / stride) * (h / stride);
+            assert!(worth_splitting(out, sites(320, 320), lo, cin, 8));
+            assert!(!worth_splitting(out, sites(320, 320), lo, cin, 16));
+            assert!(worth_splitting(out, sites(640, 384), lo, cin, 16));
+            assert!(!worth_splitting(out, sites(640, 384), lo, cin, 28));
+            assert!(worth_splitting(out, sites(640, 640), lo, cin, 28));
+        }
+    }
 
     #[test]
     fn both_prefix_positions_are_bit_exact_including_row_tails_and_strides() -> Result<()> {

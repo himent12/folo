@@ -19,8 +19,9 @@ fn fused_nano_pyramid_matches_explicit_resize_concat_bit_for_bit() {
     // Warm up BatchNorm so the folded convolutions include nonzero biases.
     let m = fused_v1("n", 3, HeadMode::O2m, 2316, true);
     let x = rand_img_tensor(1, 256, 320, 2317);
+    // Both projections clear the dispatch threshold in a four-worker pool.
+    let y = run_cpu_pool(4, || m.forward(&x)).unwrap();
     let _guard = no_grad();
-    let y = m.forward(&x).unwrap();
     // Tracing materializes both upsampled feature maps and both concatenations.
     let mut observed = Vec::new();
     let reference = m

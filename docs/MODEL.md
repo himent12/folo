@@ -304,7 +304,8 @@ The pointwise map commutes with nearest-neighbor expansion, so the entry layer c
 multiply-accumulates at 640×640. The table counts the original graph. Weights and exports are unchanged.
 
 Fused FOLO-n uses this [CPU inference path](CORE.md#concatenated-inputs-and-fused-convs) for eligible
-batch-one F32 inputs with gradient recording disabled. Layer tracing materializes the full graph.
+batch-one F32 inputs with gradient recording disabled. A small map on a large worker pool may use the
+original convolution to avoid an extra synchronization. Layer tracing materializes the full graph.
 Run `RAYON_NUM_THREADS=8 cargo bench -p folo-vision --bench pyramid` for paired timings and a
 bitwise comparison with the explicit resize and concatenated-input convolution. Set `FOLO_BENCH_WEIGHTS`
 to a FOLO-n file and `FOLO_BENCH_IMAGES` to an image folder to check both raw heads against a

@@ -4,7 +4,13 @@
 mod common;
 use folo_core::{Conv2dParams, Result, Tensor, UnaryOp, no_grad, rng::Rng};
 use std::{hint::black_box, time::Instant};
+
 fn main() -> Result<()> {
+    // Match the worker context of the CPU predictor.
+    folo_core::cpu::in_pool(measure)
+}
+
+fn measure() -> Result<()> {
     let _no_grad = no_grad();
     let mut rng = Rng::seed(2316);
     println!("{} Rayon workers, batch 1, F32, SiLU", rayon::current_num_threads());
@@ -21,6 +27,10 @@ fn main() -> Result<()> {
         let weights = Tensor::randn([o, c + h, 1, 1], 0., 0.05, &mut rng);
         let b = Tensor::randn([o], 0., 0.5, &mut rng);
         let act = Some(UnaryOp::Silu);
+        if folo_core::cpu::try_project_upcat2x(&low, &high, &weights, &b, act)?.is_none() {
+            println!("{c}+{h}->{o} at {x}x{y} uses resize + convolution at this worker count");
+            continue;
+        }
         let run = |i: usize| -> Result<Tensor> {
             if i == 0 {
                 Tensor::conv2d_act_cat(
