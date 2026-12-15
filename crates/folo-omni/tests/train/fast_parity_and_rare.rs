@@ -239,6 +239,7 @@ fn check_self_forcing_resume(bptt_steps: usize, sf_steps: usize) {
     let bdir = TestDir::new("omni-bptt-sf-ds");
     let bds = make_arena_world_ds(&bdir, 1, 5, true, 541);
     let rb = TestDir::new("omni-bptt-sf-run");
+    let batch_size = if sf_steps >= 2 { 3 } else { 2 };
     let cfg = OmniTrainConfig {
         weight_decay: 1e-2,
         use_ema: true,
@@ -252,7 +253,7 @@ fn check_self_forcing_resume(bptt_steps: usize, sf_steps: usize) {
             temporal_corrupt_prob: 0.5,
             ..OmniObjectiveConfig::default()
         },
-        ..joint_cfg(2, 2, 542)
+        ..joint_cfg(2, batch_size, 542)
     };
     let sa = new_world_tr(mcfg.clone(), 543, bds.clone(), None, cfg.clone(), None)
         .unwrap()
@@ -261,10 +262,11 @@ fn check_self_forcing_resume(bptt_steps: usize, sf_steps: usize) {
     let mut tb1 = new_world_tr(mcfg, 543, bds.clone(), None, cfg, Some(&rb)).unwrap();
     tb1.train_epoch(0, None).unwrap();
     drop(tb1);
-    let sb2 = OmniTrainer::resume(rb.path().join("weights/last.folo"), bds, None, None)
-        .unwrap()
-        .run(None, None)
-        .unwrap();
+    let sb2 =
+        OmniTrainer::resume(rb.path().join("weights/last.folo"), bds, None, Some(rb.path().to_path_buf()))
+            .unwrap()
+            .run(None, None)
+            .unwrap();
     assert_eq!(sa.final_train_loss.total.to_bits(), sb2.final_train_loss.total.to_bits());
     assert_eq!(sa.final_train_loss.det.to_bits(), sb2.final_train_loss.det.to_bits());
 }
@@ -557,7 +559,7 @@ fn rare_class_oversample_batch_count_and_bit_exact_resume() {
     assert!(
         OmniTrainer::resume_with_config(&ckpt, rare_class_config(1, 2), tds.clone(), None, None).is_err()
     );
-    let mut tr4b2 = OmniTrainer::resume(&ckpt, tds, None, None).unwrap();
+    let mut tr4b2 = OmniTrainer::resume(&ckpt, tds, None, Some(rb.path().to_path_buf())).unwrap();
     let sum_b2 = tr4b2.run(None, None).unwrap();
     assert_eq!(sum_b2.final_train_loss.total.to_bits(), sum_a.final_train_loss.total.to_bits());
     assert_eq!(tensor_bits_map(tr4a.model()), tensor_bits_map(tr4b2.model()));

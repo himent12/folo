@@ -397,9 +397,13 @@ fn best_metric_validation_and_serde() {
 
 #[test]
 fn joint_composite_metrics_are_deterministic_and_survive_resume() {
-    let ds_dir = TestDir::new("omni-val-det-ds");
+    let tr_dir = TestDir::new("omni-val-det-tr");
+    let val_dir = TestDir::new("omni-val-det-va");
     let run_dir = TestDir::new("omni-val-det-run");
-    let (train_ds, val_ds) = make_arena_train_val_ds(&ds_dir, 4, 4, 701);
+    // Short train episodes keep setup fast while 10-frame validation episodes
+    // exceed the 8-frame VAL_DET_MAX_FRAMES_PER_EPISODE subsampling cap.
+    let train_ds = make_arena_world_ds(&tr_dir, 2, 4, true, 701);
+    let val_ds = make_arena_world_ds(&val_dir, 2, 9, true, 703);
     let mcfg = tiny_arena_model_cfg(2, 0);
     let jcfg = OmniTrainConfig { best_metric: OmniBestMetric::joint_balanced(), ..joint_val_cfg(2) };
     let mut tr1 =
@@ -429,7 +433,7 @@ fn joint_composite_metrics_are_deterministic_and_survive_resume() {
         OmniTrainConfig { val_every: 0, ..jcfg },
         train_ds,
         Some(val_ds),
-        None,
+        Some(run_dir.path().to_path_buf()),
     )
     .unwrap();
     let rsum = res.run(None, None).unwrap();

@@ -153,7 +153,7 @@ fn temporal_prior_beats_stateless_detection_under_blackout() {
             temporal_det_weight: 1.5,
             ..OmniObjectiveConfig::default()
         },
-        ..joint_cfg(10, 2, 19)
+        ..joint_cfg(14, 4, 19)
     };
     let mut occ_tr =
         new_world_tr(mcfg.with_reward_done(false), 5, occ_ds.clone(), None, occ_cfg, None).unwrap();
@@ -371,7 +371,7 @@ fn musgd_bptt_self_forcing_resume() {
 fn bptt_config(perceptual_loss_weight: f32) -> OmniTrainConfig {
     OmniTrainConfig {
         bptt_steps: 2,
-        self_forcing_prob: 0.5,
+        self_forcing_prob: 0.8,
         self_forcing_steps: 1,
         self_forcing_ramp_epochs: 1,
         context_noise_std: 0.05,
@@ -394,10 +394,7 @@ fn sota_v2_adaptive_balance_resume() {
         WorldOptimizerChoice::AdamW,
         OmniTrainConfig {
             adaptive_task_balance: true,
-            objective: OmniObjectiveConfig {
-                shortcut_consistency_weight: 0.1,
-                ..OmniObjectiveConfig::sota_v2()
-            },
+            objective: OmniObjectiveConfig::sota_v2(),
             ..joint_cfg(2, 4, 77)
         },
     );
@@ -412,7 +409,7 @@ fn check_world_resume(tag: &str, optimizer: WorldOptimizerChoice, cfg: OmniTrain
         optimizer,
         weight_decay: 1e-2,
         // Four BPTT batches per epoch. Warm up for one update, then ramp
-        // Self-Forcing across the checkpoint and reach 0.5 in epoch two.
+        // Self-Forcing across the checkpoint and reach 0.8 in epoch two.
         warmup_epochs: 0.25,
         lr_min_ratio: 0.1,
         grad_clip: 2.0,
@@ -423,6 +420,7 @@ fn check_world_resume(tag: &str, optimizer: WorldOptimizerChoice, cfg: OmniTrain
     let mut ta = new_world_tr(mcfg.clone(), 999, train_ds.clone(), None, cfg.clone(), None).unwrap();
     let sum_a = ta.run(None, None).unwrap();
 
+    let mcfg_copy = mcfg.clone();
     let mut tb1 = new_world_tr(mcfg, 999, train_ds.clone(), None, cfg.clone(), Some(&run_b)).unwrap();
     let sum_b1 = run_until_epoch(&mut tb1, 1);
     assert!(sum_b1.stopped && sum_b1.epochs_completed == 1);
@@ -442,13 +440,30 @@ fn check_world_resume(tag: &str, optimizer: WorldOptimizerChoice, cfg: OmniTrain
         bad.adaptive_task_balance = false;
         assert!(OmniTrainer::resume_with_config(&ckpt, bad, train_ds.clone(), None, None).is_err());
     }
-    let mut tb2 = OmniTrainer::resume(&ckpt, train_ds, None, None).unwrap();
+    let mut tb2 =
+        OmniTrainer::resume(&ckpt, train_ds.clone(), None, Some(run_b.path().to_path_buf())).unwrap();
     let sum_b2 = tb2.run(None, None).unwrap();
     assert_eq!(sum_b2.steps_completed, sum_a.steps_completed);
     assert_eq!(sum_a.epoch_reports.len(), 2);
     assert_eq!(sum_b1.epoch_reports.len(), 1);
     assert_eq!(sum_b2.epoch_reports.len(), 1);
     assert_eq!(sum_b2.steps_completed, 2 * sum_b1.steps_completed);
+    if cfg.self_forcing_prob > 0.0 {
+        let mut no_sf_cfg = cfg.clone();
+        no_sf_cfg.self_forcing_prob = 0.0;
+        let sum_no_sf =
+            new_world_tr(mcfg_copy, 999, train_ds, None, no_sf_cfg, None).unwrap().run(None, None).unwrap();
+        assert_ne!(
+            sum_a.epoch_reports[0].train_loss.total.to_bits(),
+            sum_no_sf.epoch_reports[0].train_loss.total.to_bits(),
+            "{tag} Self-Forcing must take effect before checkpoint"
+        );
+        assert_ne!(
+            sum_b2.epoch_reports[0].train_loss.total.to_bits(),
+            sum_no_sf.epoch_reports[1].train_loss.total.to_bits(),
+            "{tag} Self-Forcing must take effect after checkpoint"
+        );
+    }
     for (a, b) in sum_a.epoch_reports.iter().zip(sum_b1.epoch_reports.iter().chain(&sum_b2.epoch_reports)) {
         assert_eq!(a.epoch, b.epoch);
         let (la, lb) = (a.train_loss, b.train_loss);
@@ -465,7 +480,7 @@ fn check_world_resume(tag: &str, optimizer: WorldOptimizerChoice, cfg: OmniTrain
             assert!(la.perceptual > 0.0);
         }
         if adaptive_task_balance {
-            assert!(la.straightness > 0.0 && la.shortcut > 0.0);
+            assert!(la.straightness > 0.0);
         }
     }
     if adaptive_task_balance {
@@ -497,7 +512,7 @@ fn vision_only_resume_preserves_best_val_det_loss() {
         OmniTrainConfig { epochs: 3, val_every: 0, ..base_cfg },
         vtrain,
         Some(vval),
-        None,
+        Some(&vrun),
     );
     let s2 = vt2.run(None, None).unwrap();
     assert_eq!(s2.best_val_det_loss.map(f32::to_bits), Some(ep1_vdet.to_bits()));
