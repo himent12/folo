@@ -293,6 +293,22 @@ pub(super) fn check_infer_args(
     Ok(())
 }
 
+fn check_paired_size(command: &str, base: Option<u32>, mirror: Option<u32>) -> Result<(), CliError> {
+    if let Some(side) = mirror {
+        for (flag, size) in [("--paired-imgsz", Some(side)), ("--imgsz", base)] {
+            if let Some(s) = size
+                && !bounds::INFER_IMGSZ.contains_u64(u64::from(s))
+            {
+                return Err(invalid_config(
+                    command,
+                    format!("{flag} for paired views must be a multiple of 32 in 32..=8192, got {s}"),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 pub fn val(args: ValArgs, out: Out) -> Result<(), CliError> {
     let eng = |e| engine_error("val", e);
     check_fusion_iou(args.fusion.fusion_iou)?;
@@ -305,6 +321,7 @@ pub fn val(args: ValArgs, out: Out) -> Result<(), CliError> {
         bounds::VAL_IMGSZ,
         Some(args.batch),
     )?;
+    check_paired_size("val", args.imgsz, args.paired_imgsz)?;
     let diag_settings = diag::check_diag_args(&args)?;
     let (save_th, save_js) = (args.save_thresholds.as_deref(), args.save_json.as_deref());
     thresholds::check_save_thresholds_path(save_th, &args.model, save_js)?;
@@ -377,7 +394,12 @@ pub fn val(args: ValArgs, out: Out) -> Result<(), CliError> {
         thresholds::check_save_thresholds_path(Some(path), &resolved_model, save_js)?;
         thresholds::create_parent(path)?;
     }
-    let r = validate_detector(&model, Arc::new(part.clone()), &cfg).map_err(eng)?;
+    let dataset = Arc::new(part.clone());
+    let r = match args.paired_imgsz {
+        Some(side) => folo_vision::val::validate_paired_detector(&model, dataset, &cfg, side),
+        None => validate_detector(&model, dataset, &cfg),
+    }
+    .map_err(eng)?;
     let (m, cal, names) = (val_metrics(&r.report), r.thresholds(), model.classes());
     if let Some(path) = save_th {
         thresholds::save_thresholds(path, cal, names)?;
@@ -420,6 +442,10 @@ pub fn val(args: ValArgs, out: Out) -> Result<(), CliError> {
         "per_class": per_class, "device": device, "dtype": precision, "head": head,
         "fusion": cfg.nms.fusion.as_str(), "score": cfg.nms.score.as_str(), "seconds": r.seconds, "coco": coco,
     });
+    if let Some(side) = args.paired_imgsz {
+        record["paired_imgsz"] = json!(side);
+        out.human(format!("paired square views at {imgsz}px and {side}px mirrored"));
+    }
     if let Some(path) = save_th {
         record["thresholds_saved"] = json!(record_path(path));
     }

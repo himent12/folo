@@ -225,6 +225,10 @@ pub struct ValArgs {
     /// Square input size in pixels [>= 32, multiple of 32] [default: the model's training size].
     #[arg(long)]
     pub imgsz: Option<u32>,
+    /// Match the square base view with a second, horizontally mirrored square [32..=8192, multiple of 32].
+    /// Both views use the selected head, fusion and scoring rules. Runs inference twice per image.
+    #[arg(long, value_name = "PX")]
+    pub paired_imgsz: Option<u32>,
     /// Confidence threshold [0..=1] (low for mAP).
     #[arg(long, default_value_t = 0.001)]
     pub conf: f32,
@@ -325,6 +329,10 @@ pub struct PredictArgs {
     /// Letterbox size in pixels [32..=8192, multiple of 32] [default: the model's training size].
     #[arg(long)]
     pub imgsz: Option<u32>,
+    /// Match the square base view with a second, horizontally mirrored square [32..=8192, multiple of 32].
+    /// Runs inference twice. Applies the confidence threshold after matching. Conflicts with --tile and --tta.
+    #[arg(long, value_name = "PX", conflicts_with_all = ["tile", "tta"])]
+    pub paired_imgsz: Option<u32>,
     /// Device and precision options.
     #[command(flatten)]
     pub runtime: InferRuntimeArgs,

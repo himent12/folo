@@ -1,5 +1,7 @@
 //! Test-Time Augmentation (TTA) over [`crate::Predictor`].
 
+pub(crate) mod paired;
+
 use std::ops::Range;
 use std::path::Path;
 #[cfg(not(target_arch = "wasm32"))]

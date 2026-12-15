@@ -1603,6 +1603,13 @@ seed 0), `--fusion sebf --score dfl-cgr --iou 0.78 --max-det 1000` achieves:
   **+0.00061 AP** over `dfl + dfl-repulse` (`0.42202`, 95% CI `[+0.00032, +0.00092]`, `P(≤0) = 0.0000`), lifting
   `AP75` by `+0.00166` and `AR100` by `+0.00518`.
 
+**Paired views.** With `--paired-imgsz`, post-process each view independently
+and match the top 128 detections per view in original-image coordinates. The
+two endpoints must select each other in the same class. Geometry is interpolated
+independently by axis, with the larger view favored for short dimensions. The
+[paired-view equations](notes/paired-views.md) define the confidence vote, how
+single-view detections are retained and how the final cutoff is applied.
+
 ### 9.5 Candidate-first evaluation
 Single-label prediction needs a box only for the anchors whose best class scores `> conf` (tens per image at
 `conf = 0.25`; `o2o`: at most `max_det` of them, the best by score then anchor, at any `conf`), and §6.1's box and

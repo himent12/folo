@@ -304,3 +304,29 @@ fn validate_v2_respects_iou_alpha_and_nms_kind() {
     );
     assert!(validate_v2(&model, ds, &ValConfig::new(64, 2).with_iou_alpha(1.0)).is_err());
 }
+
+#[test]
+fn paired_validation_preserves_image_order_and_handles_a_short_final_batch() {
+    let (model, ds) = untrained(Device::Cpu);
+    let model = Detector::from(model);
+    let mut cfg = ValConfig {
+        samples: ds.len(),
+        sample_conf: 0.,
+        keep_detections: true,
+        workers: 1,
+        ..ValConfig::new(64, 4)
+    };
+    cfg.nms.max_det = 12;
+    cfg.nms.conf = 0.;
+    cfg.nms.fusion = BoxFusion::Sebf;
+    cfg.nms.score = crate::fusion::ScoreRule::DflRank;
+    let result = validate_paired_detector(&model, ds.clone(), &cfg, 96).unwrap();
+    assert_eq!(result.report.num_images, ds.len() as u64);
+    assert_eq!(result.detections.len(), ds.len());
+    assert_eq!(result.samples.len(), ds.len());
+    for (i, (sample, (index, dets))) in result.samples.iter().zip(result.detections).enumerate() {
+        assert_eq!((sample.index, index), (i, i));
+        assert!(!dets.is_empty() && dets.len() <= 12);
+        assert_eq!(sample.pred, dets);
+    }
+}

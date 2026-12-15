@@ -21,6 +21,11 @@ use crate::model::v2::{DEFAULT_IOU_FUSION_ALPHA, FoloV2Model, fuse_cls_iou_score
 use crate::model::{Detector, DetectorOutput, DflAux, DflAuxOutputs, FoloModel, HeadMode};
 use crate::nms::{Detection, DflInputs, NmsConfig};
 
+use crate::tta::paired::ViewPair;
+use paired::Predicted;
+
+mod paired;
+
 const MIN_PAIRS: usize = 16 * 1024;
 
 /// Validation settings. [`ValConfig::new`] gives MODEL.md §8.7's.
@@ -218,6 +223,19 @@ pub fn validate_detector(model: &Detector, ds: Arc<dyn Dataset>, cfg: &ValConfig
     validate_counted_inner(ValModel::from_detector(model), ds, cfg).map(|(r, _)| r)
 }
 
+/// Score an ordinary square view and a mirrored square view together.
+/// The dataset must return the same image on both reads of an index.
+/// This uses the same merge as [`crate::Predictor::predict_paired`].
+pub fn validate_paired_detector(
+    model: &Detector,
+    ds: Arc<dyn Dataset>,
+    cfg: &ValConfig,
+    mirrored_imgsz: u32,
+) -> Result<ValResult> {
+    let pair = ViewPair::new(cfg.imgsz, mirrored_imgsz)?;
+    validate_views(ValModel::from_detector(model), ds, cfg, Some(pair)).map(|(r, _)| r)
+}
+
 #[cfg(test)]
 fn validate_counted(model: &FoloModel, ds: Arc<dyn Dataset>, cfg: &ValConfig) -> Result<(ValResult, usize)> {
     validate_counted_inner(ValModel::V1(model), ds, cfg)
@@ -228,8 +246,20 @@ fn validate_counted_inner(
     ds: Arc<dyn Dataset>,
     cfg: &ValConfig,
 ) -> Result<(ValResult, usize)> {
+    validate_views(model, ds, cfg, None)
+}
+
+fn validate_views(
+    model: ValModel<'_>,
+    ds: Arc<dyn Dataset>,
+    cfg: &ValConfig,
+    pair: Option<ViewPair>,
+) -> Result<(ValResult, usize)> {
     let t0 = Instant::now();
     check_config_inner(&model, ds.class_names().len(), cfg)?;
+    let final_nms = &cfg.nms;
+    let views = pair.map(|_| ValConfig { nms: ViewPair::view_nms(final_nms), ..cfg.clone() });
+    let cfg = views.as_ref().unwrap_or(cfg);
     let (head, nc) = (cfg.head.unwrap_or(model.head_mode()), model.num_classes());
     let ev = Evaluator::with_config(nc, cfg.eval.clone());
     if ds.is_empty() {
@@ -240,31 +270,46 @@ fn validate_counted_inner(
         ));
     }
     let device = model.device();
-    let loader = DataLoader::new(
-        ds.clone(),
-        LoaderConfig {
-            workers: cfg.workers,
-            u8_images: !device.is_cpu(),
-            ..LoaderConfig::val(cfg.batch, cfg.imgsz)
-        },
-    )?;
+    let make_loader = |size| {
+        DataLoader::new(
+            ds.clone(),
+            LoaderConfig {
+                workers: cfg.workers,
+                u8_images: !device.is_cpu(),
+                ..LoaderConfig::val(cfg.batch, size)
+            },
+        )
+    };
+    let loader = make_loader(cfg.imgsz)?;
+    let mirrored = pair.map(|p| make_loader(p.mirrored)).transpose()?;
     let (tx, rx) = std::sync::mpsc::sync_channel::<Decoded>(1);
     let (most, gpu_ctx) = (AtomicUsize::new(0), folo_gpu::context_for(device));
     let (ev, samples, kept, from_pairs) = std::thread::scope(|scope| -> Result<_> {
         let tx = tx;
         let post = scope.spawn(|| -> Result<Post> {
             let mut post = Post::new(ev, &most);
+            post.pair = pair.map(|p| (p, final_nms));
             for d in rx {
                 post.add(d, &*ds, cfg)?;
+            }
+            if post.waiting.is_some() {
+                return Err(Error::Dataset("incomplete paired validation batch".into()));
             }
             Ok(post)
         });
         let (mut source, dtype) = (crate::train::feed::batch_source(loader.epoch(0), device)?, model.dtype());
-        for item in source.by_ref() {
-            let (mut batch, staged) = item?;
-            let truths = batch_truths(&batch);
+        let mut second = mirrored
+            .as_ref()
+            .map(|loader| crate::train::feed::batch_source(loader.epoch(0), device))
+            .transpose()?;
+        let send = |mut batch: Batch, staged, reflection: Option<ViewPair>| -> Result<bool> {
+            let truths = if reflection.is_none() { batch_truths(&batch) } else { Vec::new() };
             let x =
                 crate::train::feed::load_batch_tensor(gpu_ctx.as_ref(), device, &mut batch, staged, dtype)?;
+            let x = match reflection {
+                Some(p) => p.reflect_input(x)?,
+                None => x,
+            };
             let det_out = {
                 let _g = folo_core::no_grad();
                 model.forward_head(&x, head)?
@@ -307,14 +352,23 @@ fn validate_counted_inner(
                 Outputs::Device(output.decoded_on_device()?, a)
             };
             drop(det_out);
-            if tx
-                .send(Decoded { images, aux, nc, mode, truths, meta: std::mem::take(&mut batch.meta) })
-                .is_err()
-            {
+            Ok(tx.send(Decoded { images, aux, nc, mode, truths, meta: batch.meta }).is_ok())
+        };
+        for item in source.by_ref() {
+            let (batch, staged) = item?;
+            if !send(batch, staged, None)? {
                 break;
             }
+            if let Some(iter) = second.as_mut() {
+                let (batch, staged) = iter.next().ok_or_else(|| {
+                    Error::Dataset("paired validation ended early on the mirrored view".into())
+                })??;
+                if !send(batch, staged, pair)? {
+                    break;
+                }
+            }
         }
-        drop((source, tx));
+        drop((source, second, tx));
         let post = post.join().unwrap_or_else(|p| std::panic::resume_unwind(p))?;
         Ok((post.ev, post.samples, post.kept, post.from_pairs))
     })?;
@@ -445,11 +499,22 @@ struct Post<'a> {
     index: usize,
     most: &'a AtomicUsize,
     from_pairs: usize,
+    pair: Option<(ViewPair, &'a NmsConfig)>,
+    waiting: Option<Predicted>,
 }
 
 impl<'a> Post<'a> {
     fn new(ev: Evaluator, most: &'a AtomicUsize) -> Self {
-        Post { ev, samples: Vec::new(), kept: Vec::new(), index: 0, most, from_pairs: 0 }
+        Post {
+            ev,
+            samples: Vec::new(),
+            kept: Vec::new(),
+            index: 0,
+            most,
+            from_pairs: 0,
+            pair: None,
+            waiting: None,
+        }
     }
 
     fn add(&mut self, d: Decoded, ds: &dyn Dataset, cfg: &ValConfig) -> Result<()> {
@@ -504,6 +569,15 @@ impl<'a> Post<'a> {
                 })??
             }
         };
+        let mut current = Predicted { dets, meta, truths };
+        if let Some((views, nms)) = self.pair {
+            let Some(first) = self.waiting.take() else {
+                self.waiting = Some(current);
+                return Ok(());
+            };
+            current = first.join(current, views, nms)?;
+        }
+        let Predicted { dets, meta, truths } = current;
         for (i, dets) in dets.into_iter().enumerate() {
             let meta = &meta[i];
             let clipped = clipped_to_image(&dets, meta);
