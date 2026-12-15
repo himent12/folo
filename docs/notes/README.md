@@ -13,6 +13,7 @@ states what was true on its date; where a later one disagrees, the later one and
 | file | what it is |
 |---|---|
 | [PROCESS](PROCESS.md) | How the maintainers' agents work in T3 Code: GPT-6.3 Astra by default, Gemini 4 Neon for extreme performance optimization, and independent Sol + Neon PR reviews |
+| [DFL-Rank](rank-decoder.md) | Training, compressing and evaluating a localization-aware readout of the feedback loop |
 | [Loop decoder](loop-decoder.md) | Four rounds of same-class feedback for image detections, with COCO measurements and a depth comparison |
 | [BOAT](BOAT.md) | The CPU sandboxes those agents may offload work to |
 | [DOGFOOD-1](DOGFOOD-1.md), [-2](DOGFOOD-2.md), [-3](DOGFOOD-3.md) | Reports from agents that used FOLO as a newcomer would (CLI, MCP, Studio, Desktop, the docs), with what got in their way; the fixes are in the [changelog](../../CHANGELOG.md) |

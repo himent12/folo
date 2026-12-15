@@ -143,8 +143,31 @@ fn dense_feedback() {
     bench("DFL-CGR-DIoU 1000 overlapping, 1000 kept, 1 class", 21, || {
         fusion::dfl_cgr_diou_scores(&kept, &boxes, &boxes, &scores, &classes, Some(&owners), 1., None, None)
     });
+    bench("DFL-Rank 1000 overlapping, 1000 kept, 1 class", 21, || {
+        fusion::dfl_rank_scores(
+            &kept,
+            &boxes,
+            &boxes,
+            &scores,
+            &classes,
+            Some(&owners),
+            1.,
+            Some(&|_| 1.),
+            Some(&|_| 8.),
+        )
+    });
     bench("DFL-Loop 1000 overlapping, 1000 kept, 1 class", 21, || {
-        fusion::dfl_loop_scores(&kept, &boxes, &boxes, &scores, &classes, Some(&owners), 1., None, None)
+        fusion::dfl_loop_scores(
+            &kept,
+            &boxes,
+            &boxes,
+            &scores,
+            &classes,
+            Some(&owners),
+            1.,
+            Some(&|_| 1.),
+            Some(&|_| 8.),
+        )
     });
 }
 
@@ -189,6 +212,19 @@ fn clustered_fusion() {
                 None,
             )
         });
+        bench(&format!("DFL-Rank {label}"), 51, || {
+            fusion::dfl_rank_scores(
+                &kept,
+                &boxes,
+                &selected,
+                &scores,
+                &classes,
+                Some(&owners),
+                0.75,
+                Some(&|_| 1.),
+                Some(&|j| if j % 5 == 1 { 16. } else { 8. }),
+            )
+        });
         bench(&format!("DFL-Loop {label}"), 51, || {
             fusion::dfl_loop_scores(
                 &kept,
@@ -198,8 +234,8 @@ fn clustered_fusion() {
                 &classes,
                 Some(&owners),
                 0.75,
-                None,
-                None,
+                Some(&|_| 1.),
+                Some(&|j| if j % 5 == 1 { 16. } else { 8. }),
             )
         });
     }

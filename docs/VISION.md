@@ -17,7 +17,7 @@ loss/              the detection loss: assignment.rs (host assigner), terms/ (BC
                    CIoU/R-PIoU/S-AEIoU/Inner-CIoU/WIoU v3/NWD, DFL/OT-DFL/CRPS-DFL), device.rs (GPU),
                    distill/ (dense/BCKD/GT-verified distillation, §8.9)
 assign.rs          the task-aligned assigner (including eps-free TAL & NWD-IoU) and DFL target encoding
-boxes.rs, decode.rs, nms/{mod.rs, kernel.rs, topk.rs}, fusion/{mod.rs, feedback.rs, prefilter.rs, tests.rs}   boxes and IoU, anchors and DFL decode, NMS (standard/AVX2, DIoU-NMS, Soft-NMS) / o2o top-k, cluster fusion (vote/DFL/SEBF) & ELC/DFL-consensus/DFL-repulse/DFL-CGR/DFL-CGR-DIoU/DFL-Loop
+boxes.rs, decode.rs, nms/{mod.rs, kernel.rs, topk.rs}, fusion/{mod.rs, feedback.rs, prefilter.rs, rank/, tests.rs}   boxes and IoU, anchors and DFL decode, NMS (standard/AVX2, DIoU-NMS, Soft-NMS) / o2o top-k, cluster fusion (vote/DFL/SEBF) & ELC/DFL-consensus/DFL-repulse/DFL-CGR/DFL-CGR-DIoU/DFL-Loop/DFL-Rank
 metrics.rs, eval/, cocoeval.rs           Evaluator (mAP, PR curves, confusion matrix, opt-in per-image ImageDiagnostics), the full COCOeval
 train/             Trainer: config/, setup (new / resume), auto_batch (GPU VRAM-budget prober), run (epochs), epoch,
                    feed (GPU staging), device, teacher (distillation), gauge (Floor Conv+BN Gauge Normalization),
@@ -199,6 +199,9 @@ Opt-in post-processing on `o2m` NMS clusters (MODEL.md §9.4, configured via `Nm
   repulsion `γ = 2.5`), and `DflCgr` (Confidence-Gated Repulsion: `p_m^0.25` suppressor confidence gating with
   `γ = 3.0`, best paired with `Sebf`). `DflCgrDiou` uses positive DIoU. `DflLoop` uses the same initial logits
   and [four rounds of feedback](notes/loop-decoder.md) between nearby same-class boxes.
+  `DflRank` reads those scores, cluster geometry and up to 24 senders across classes
+  with a [frozen COCO-trained readout](notes/rank-decoder.md). Missing entropy or
+  stride data leaves the DFL-Loop scores unchanged.
   Single-label calibrated rules lower pre-NMS candidate extraction to
   `CALIBRATED_PRE_CONF = 0.10` when `conf > 0.10` and post-filter at `conf`.
 

@@ -718,7 +718,7 @@ CLI's exit code; a test keeps the sources in line with it). Messages that wrap a
 ## Inference
 - `POST /api/predict` — `multipart/form-data` with `image` (file), `model_id`, optional `conf` (0.25), `iou` (0.7),
   `max_det` (300), `fusion` (`none` | `vote` | `dfl` | `sebf`), `fusion_iou` (0.75), `score` (`none` | `consensus` |
-  `elc` | `dfl-consensus` | `dfl-repulse` | `dfl-cgr` | `dfl-cgr-diou` | `dfl-loop`), `nms_kind` (`standard` | `diou` |
+  `elc` | `dfl-consensus` | `dfl-repulse` | `dfl-cgr` | `dfl-cgr-diou` | `dfl-loop` | `dfl-rank`), `nms_kind` (`standard` | `diou` |
   `soft_linear` | `soft_gaussian` | `matrix_linear` | `matrix_gaussian`), `iou_alpha` (0.5, for `folo2` `iou_head`
   models), `tile` / `tta` (JSON strings), `per_class_conf` (JSON object mapping class id to threshold in
   `0..=1`), and `conf_inclusive` (`true` / `false`) (instead of `image`, the form may name `dataset_id` + `image_id`);

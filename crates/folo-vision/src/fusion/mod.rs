@@ -82,6 +82,9 @@ pub enum ScoreRule {
     /// Four synchronous rounds of support and duplicate competition ([`dfl_loop_scores`]).
     #[serde(rename = "dfl-loop")]
     DflLoop,
+    /// Learned, class-independent localization readout of the feedback loop ([`dfl_rank_scores`]).
+    #[serde(rename = "dfl-rank")]
+    DflRank,
 }
 
 impl ScoreRule {
@@ -96,6 +99,7 @@ impl ScoreRule {
             ScoreRule::DflCgr => "dfl-cgr",
             ScoreRule::DflCgrDiou => "dfl-cgr-diou",
             ScoreRule::DflLoop => "dfl-loop",
+            ScoreRule::DflRank => "dfl-rank",
         }
     }
 
@@ -110,6 +114,7 @@ impl ScoreRule {
                 | ScoreRule::DflCgr
                 | ScoreRule::DflCgrDiou
                 | ScoreRule::DflLoop
+                | ScoreRule::DflRank
         )
     }
 
@@ -122,7 +127,14 @@ impl ScoreRule {
     /// Whether this rule uses per-anchor mean 4-side DFL Shannon entropy.
     #[inline]
     pub fn wants_dfl_entropy(self) -> bool {
-        matches!(self, ScoreRule::DflRepulse | ScoreRule::DflCgr | ScoreRule::DflCgrDiou | ScoreRule::DflLoop)
+        matches!(
+            self,
+            ScoreRule::DflRepulse
+                | ScoreRule::DflCgr
+                | ScoreRule::DflCgrDiou
+                | ScoreRule::DflLoop
+                | ScoreRule::DflRank
+        )
     }
 
     /// Whether this rule uses per-anchor stride for cross-scale consensus.
@@ -134,6 +146,7 @@ impl ScoreRule {
 
 mod feedback;
 mod prefilter;
+mod rank;
 use prefilter::{Bands, Buckets, Members};
 
 #[inline]
@@ -368,6 +381,9 @@ def_repulse_scores! {
     /// Recurrent score decoder. Each retained hypothesis exchanges support and inhibition with up to
     /// eight same-class neighbors on the final boxes. Ownership and DFL calibration use the original boxes.
     pub fn dfl_loop_scores => DflLoop;
+    /// Refine the frozen feedback scores with DFL, localization and scene evidence.
+    /// With no entropy or stride metadata this returns [`dfl_loop_scores`] unchanged.
+    pub fn dfl_rank_scores => DflRank;
 }
 
 type RepulseArgs<'a> = (
@@ -443,7 +459,7 @@ fn dfl_repulse_scores_impl(
                 continue;
             }
             match rule {
-                ScoreRule::DflLoop => feedback.update(grp, repulse_boxes, &mut z),
+                ScoreRule::DflLoop | ScoreRule::DflRank => feedback.update(grp, repulse_boxes, &mut z),
                 ScoreRule::DflRepulse => {
                     repulse_group(grp, repulse_boxes, &mut z, DFL_REPULSE_GAMMA, 0.0, false)
                 }
@@ -460,9 +476,25 @@ fn dfl_repulse_scores_impl(
         }
     }
 
-    (0..n_kept)
+    let mut probabilities: Vec<_> = (0..n_kept)
         .map(|kp| if valid[kp] { branch_safe_sigmoid(z[kp]) as f32 } else { scores[kept[kp]] })
-        .collect()
+        .collect();
+    if rule == ScoreRule::DflRank
+        && let (Some(entropy), Some(stride)) = (entropy, stride)
+    {
+        rank::RankInput {
+            kept,
+            boxes,
+            fused: repulse_boxes,
+            scores,
+            classes,
+            members: &grouped,
+            entropy,
+            stride,
+        }
+        .refine(&mut probabilities);
+    }
+    probabilities
 }
 
 /// Greedy repulsion visits one winner at a time. A block keeps its best
