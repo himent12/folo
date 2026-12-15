@@ -27,6 +27,7 @@ are the order the project was built in; what is open is marked `[ ]` or `[~]`, m
 - [x] GPU training end to end with the loss and assigner on the device: 219 img/s vs yolo26n 202 (#46, #67)
 - [x] [FOLO-n image decoder](notes/loop-decoder.md) with four rounds of feedback between retained detections. Opt in with `--score dfl-loop`.
 - [x] inference round 2: pack-free CPU conv, GPU letterbox and candidate decode (#55)
+- [x] [FOLO-n CPU feature pyramid](CORE.md#concatenated-inputs-and-fused-convs) reuses coarse channel products in both top-down projections, saving 78.6 million multiply-accumulates per 640×640 image.
 - [x] f16 whole-model inference (#80); tensor-core f16 GEMM/conv, opt-in (#89)
 - [x] AMP training on tensor cores: folo-n 307 img/s vs yolo26n AMP 252 (#101); /api/system capabilities (#108)
 - [x] NMS-free one-to-one head, `--head o2o` (#109)

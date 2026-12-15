@@ -1,0 +1,92 @@
+//! Paired CPU benchmark for the entry projections of the two FOLO-n top-down neck blocks.
+//! RAYON_NUM_THREADS=8 cargo bench -p folo-vision --bench pyramid
+//! Set FOLO_BENCH_WEIGHTS and FOLO_BENCH_IMAGES for a trained FOLO-n parity check.
+mod common;
+use folo_core::{Conv2dParams, Result, Tensor, UnaryOp, no_grad, rng::Rng};
+use std::{hint::black_box, time::Instant};
+fn main() -> Result<()> {
+    let _no_grad = no_grad();
+    let mut rng = Rng::seed(2316);
+    println!("{} Rayon workers, batch 1, F32, SiLU", rayon::current_num_threads());
+    for (c, h, o, x, y) in [
+        (256, 128, 128, 20, 20),
+        (128, 128, 64, 40, 40),
+        (256, 128, 128, 12, 20),
+        (128, 128, 64, 24, 40),
+        (256, 128, 128, 10, 10),
+        (128, 128, 64, 20, 20),
+    ] {
+        let low = Tensor::randn([1, c, x, y], 0., 0.4, &mut rng);
+        let high = Tensor::randn([1, h, x * 2, y * 2], 0., 0.4, &mut rng);
+        let weights = Tensor::randn([o, c + h, 1, 1], 0., 0.05, &mut rng);
+        let b = Tensor::randn([o], 0., 0.5, &mut rng);
+        let act = Some(UnaryOp::Silu);
+        let run = |i: usize| -> Result<Tensor> {
+            if i == 0 {
+                Tensor::conv2d_act_cat(
+                    &[&low.upsample_nearest2d(2)?, &high],
+                    &weights,
+                    Some(&b),
+                    &Conv2dParams::default(),
+                    act,
+                )
+            } else {
+                Ok(folo_core::cpu::try_project_upcat2x(&low, &high, &weights, &b, act)?.unwrap())
+            }
+        };
+        let (ref0, ref1) = (run(0)?.to_vec::<f32>()?, run(1)?.to_vec::<f32>()?);
+        let neq = ref0.iter().zip(&ref1).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
+        assert_eq!(neq, 0, "{c}+{h}->{o} at {x}x{y}");
+        let mut timings = [vec![], vec![]];
+        for r in 0..110 {
+            for i in [r % 2, 1 - r % 2] {
+                let t = Instant::now();
+                black_box(run(i)?);
+                if r >= 9 {
+                    timings[i].push(t.elapsed().as_secs_f64() * 1e6);
+                }
+            }
+        }
+        let [a, b] = timings.map(|mut ts| {
+            ts.sort_by(f64::total_cmp);
+            ts[ts.len() / 2]
+        });
+        println!("{c}+{h}->{o} at {x}x{y} {a:.2}us -> {b:.2}us {:.3}x", a / b);
+    }
+    check_trained();
+    Ok(())
+}
+
+// Tracing materializes the actual resize and concatenation. Compare both heads
+// before thresholds or NMS can hide a difference.
+fn check_trained() {
+    use folo_vision::predict::{PredictConfig, Predictor, letterbox_on_host};
+    let Some((weights, dir)) = common::env_weights_images(
+        "Trained check skipped. Set FOLO_BENCH_WEIGHTS and FOLO_BENCH_IMAGES to include it.",
+    ) else {
+        return;
+    };
+    let pred = Predictor::open(&weights, PredictConfig::default()).expect("FOLO-n weights");
+    let m = pred.model();
+    assert_eq!(m.config().scale, "n", "trained check needs FOLO-n");
+    let images = common::load_images(dir, common::env("FOLO_BENCH_IMAGES_N", 16));
+    assert!(!images.is_empty(), "empty image folder");
+    for (w, h) in [(640, 640), (640, 384)] {
+        let mut count = 0;
+        for (i, img) in images.iter().enumerate() {
+            let lb = folo_data::Letterbox::compute(img.width, img.height, w, h, &Default::default());
+            let x = letterbox_on_host(std::slice::from_ref(img), &[lb]).unwrap();
+            let fast = m.forward(&x).unwrap();
+            let reference = m.forward_traced(&x, &mut |_, _| {}).unwrap();
+            for (head, a, b) in
+                [("boxes", fast.box_raw, reference.box_raw), ("classes", fast.cls_raw, reference.cls_raw)]
+            {
+                assert_eq!(a.dims(), b.dims());
+                let bits = |v: Tensor| v.to_vec::<f32>().unwrap().into_iter().map(f32::to_bits);
+                count += a.numel();
+                assert!(bits(a).eq(bits(b)), "image {i}, {w}x{h}, {head}");
+            }
+        }
+        println!("Trained {w}x{h}: {count} bit-identical logits across {} images", images.len());
+    }
+}

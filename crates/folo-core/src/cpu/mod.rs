@@ -15,6 +15,7 @@ mod index;
 mod norm;
 mod pool;
 mod pool_alloc;
+mod pyramid;
 pub mod q8;
 pub(crate) mod reduce;
 #[cfg(test)]
@@ -26,6 +27,7 @@ mod winograd_tests;
 pub use elementwise::{SILU_MAX_REL_ERR, fast_exp, silu, silu_backward};
 pub(crate) use pool_alloc::{alloc_filled, alloc_uninit, alloc_zeroed, recycle};
 pub use pool_alloc::{buffer_cache_bytes, clear_buffer_cache, poison_uninit, set_buffer_cache_limit};
+pub use pyramid::try_project_upcat2x;
 
 /// Run an optional SIMD fast path (`x86_64` or `wasm32 +simd128`) and return elements processed (`0` otherwise).
 macro_rules! simd_done {

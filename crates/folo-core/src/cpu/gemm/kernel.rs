@@ -59,12 +59,19 @@ macro_rules! avx2_microkernel_body {
             $c1 = std::arch::x86_64::_mm256_fmadd_ps(av, b1, $c1);
         })+
     }};
-    (@tile $kc:expr, $c:expr, $ldc:expr, $mr:expr, $nr:expr, $acc:expr, $epi:expr,
+    (@tile $kc:expr, $c:expr, $ldc:expr, $mr:expr, $nr:expr, $acc:expr, $epi:expr, $seed:expr,
      load_b: |$pb:ident, $kb:ident| $load_b:expr,
      load_a: |$pa:ident, $ka:ident, $ra:ident| $load_a:expr,
      adv4: $adv4:block, adv1: $adv1:block,
      rows: [$(($c0:ident, $c1:ident, $ri:literal)),+]) => {{
-        $(let (mut $c0, mut $c1) = (std::arch::x86_64::_mm256_setzero_ps(), std::arch::x86_64::_mm256_setzero_ps());)+
+        $(let (mut $c0, mut $c1) = if $seed && $ri < $mr {
+            // A seeded tile continues a dot product. Read only real rows, even for the 2/4-row tails.
+            assert_eq!($nr, $crate::cpu::gemm::NR);
+            let row = $c.add($ri * $ldc);
+            (std::arch::x86_64::_mm256_loadu_ps(row), std::arch::x86_64::_mm256_loadu_ps(row.add(8)))
+        } else {
+            (std::arch::x86_64::_mm256_setzero_ps(), std::arch::x86_64::_mm256_setzero_ps())
+        };)+
         let (k4, mut p) = ($kc / 4 * 4, 0usize);
         while p < k4 {
             $crate::cpu::gemm::kernel::avx2_microkernel_body!(@step p, 0, |$pb, $kb| $load_b, |$pa, $ka, $ra| $load_a, [$(($c0, $c1, $ri)),+]);
@@ -82,18 +89,20 @@ macro_rules! avx2_microkernel_body {
         $crate::cpu::gemm::kernel::store_block_avx2(&[$([$c0, $c1]),+], $c, $ldc, $mr, $nr, $acc, $epi);
     }};
     ($kc:expr, $c:expr, $ldc:expr, $mr:expr, $nr:expr, $acc:expr, $epi:expr,
+     $(seed: $seed:expr,)?
      load_b: |$pb:ident, $kb:ident| $load_b:expr,
      load_a: |$pa:ident, $ka:ident, $ra:ident| $load_a:expr,
      adv4: $adv4:block, adv1: $adv1:block) => {{
         if $mr == 0 || $nr == 0 {
             return;
         }
+        let seed = false $(|| $seed)?;
         if $mr <= 2 {
-            $crate::cpu::gemm::kernel::avx2_microkernel_body!(@tile $kc, $c, $ldc, $mr, $nr, $acc, $epi, load_b: |$pb, $kb| $load_b, load_a: |$pa, $ka, $ra| $load_a, adv4: $adv4, adv1: $adv1, rows: [(c00, c01, 0), (c10, c11, 1)]);
+            $crate::cpu::gemm::kernel::avx2_microkernel_body!(@tile $kc, $c, $ldc, $mr, $nr, $acc, $epi, seed, load_b: |$pb, $kb| $load_b, load_a: |$pa, $ka, $ra| $load_a, adv4: $adv4, adv1: $adv1, rows: [(c00, c01, 0), (c10, c11, 1)]);
         } else if $mr <= 4 {
-            $crate::cpu::gemm::kernel::avx2_microkernel_body!(@tile $kc, $c, $ldc, $mr, $nr, $acc, $epi, load_b: |$pb, $kb| $load_b, load_a: |$pa, $ka, $ra| $load_a, adv4: $adv4, adv1: $adv1, rows: [(c00, c01, 0), (c10, c11, 1), (c20, c21, 2), (c30, c31, 3)]);
+            $crate::cpu::gemm::kernel::avx2_microkernel_body!(@tile $kc, $c, $ldc, $mr, $nr, $acc, $epi, seed, load_b: |$pb, $kb| $load_b, load_a: |$pa, $ka, $ra| $load_a, adv4: $adv4, adv1: $adv1, rows: [(c00, c01, 0), (c10, c11, 1), (c20, c21, 2), (c30, c31, 3)]);
         } else {
-            $crate::cpu::gemm::kernel::avx2_microkernel_body!(@tile $kc, $c, $ldc, $mr, $nr, $acc, $epi, load_b: |$pb, $kb| $load_b, load_a: |$pa, $ka, $ra| $load_a, adv4: $adv4, adv1: $adv1, rows: [(c00, c01, 0), (c10, c11, 1), (c20, c21, 2), (c30, c31, 3), (c40, c41, 4), (c50, c51, 5)]);
+            $crate::cpu::gemm::kernel::avx2_microkernel_body!(@tile $kc, $c, $ldc, $mr, $nr, $acc, $epi, seed, load_b: |$pb, $kb| $load_b, load_a: |$pa, $ka, $ra| $load_a, adv4: $adv4, adv1: $adv1, rows: [(c00, c01, 0), (c10, c11, 1), (c20, c21, 2), (c30, c31, 3), (c40, c41, 4), (c50, c51, 5)]);
         }
     }};
 }
