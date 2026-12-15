@@ -467,6 +467,35 @@ re-encoding for both `LegacyPool` and `GeoSpatial` policies), optional terminal 
 candidate proposals (`policy_prior_fraction`, default `0.25` when an `OmniActorCritic` is attached), and policy-prior
 `BeamSearch` guidance (`policy_prior_weight * log_pi(a | s)`, default `0.15`).
 
+### Unsupervised test-time venue adaptation (`venue_adapt`)
+Because `FoloOmniModel`, `LatentOmniModel`, and `WorldVae` use pure `GroupNorm` (zero `BatchNorm2d` layers), adapting
+to unseen lighting, camera white balance, exposure, or visual domain shift with **zero labeled frames** uses two
+GroupNorm-native, `wasm32`-clean utilities in `crates/folo-omni/src/engine/venue_adapt/`:
+
+- **Zero-backprop photometric calibration (`VenueColorProfile`, `VenueColorCalibrator`):**
+  `VenueColorProfile::from_frames(&frames)` computes exact per-channel RGB `(mean, std)` in `[0.0, 1.0]` using a
+  256-bin integer histogram and two-pass `f64` statistics (pure IEEE arithmetic + `f64::sqrt`, zero `libm`).
+  `VenueColorCalibrator::fit(source, target_frames, blend_alpha, max_gain)` aligns target venue frames toward `source`
+  with Bayesian shrinkage `blend_alpha in (0.0, 1.0]`, gain clamping to `[1.0 / max_gain, max_gain]`, and safe unit-gain
+  handling on flat channels (`std < 1e-3`). `apply()` / `apply_all()` run a precomputed `3 × 256` `u8` LUT in
+  `O(pixels)` with zero weight mutation and zero GPU syncs.
+- **GroupNorm-affine entropy adaptation (`VenueAdaptConfig`, `NormAffineSnapshot`, `VenueAdaptReport`, `adapt_group_norm_affine`):**
+  takes `&mut M` (preventing concurrent inference/adaptation races) and adapts **only** targeted `GroupNorm` affine
+  `.weight` and `.bias` parameters (`encoder.*` and `neck.*` by default, or also reachable encoder/bottleneck
+  `dynamics.down.*` and `dynamics.mid.*` layers when `adapt_dynamics = true`, excluding decoder `dynamics.up.*` and
+  `dynamics.out_norm`; `< 0.5%` of weights, 100% `.folo` spec-1 compatible) over unlabeled frames via clipped F32 SGD
+  (`with_grad` + `with_autocast(false)`, maintaining F32 master copies for F16 weights). The objective minimizes
+  confidence-weighted binary Shannon entropy `-p ln(p) - (1 - p) ln(1 - p)` (`p = sigmoid(cls_logits)` clamped to
+  `[1e-6, 1 - 1e-6]` with explicit non-finite logit guarding and batch-size-invariant dataset entropy reporting,
+  weighted by `clamp(p_det / min_conf_margin, 0, 1)` when `min_conf_margin > 0`) plus an EATA-style L2 anchor term
+  `anchor_l2 * sum ||theta - theta_0||^2` toward the source `GroupNorm` weights. All non-target parameters (every
+  `Conv2d`, `Linear`, `detect_head`, bridge, dynamics decoder, and `WorldVae` in latent mode, where frames are encoded
+  once under `no_grad()`) remain bit-identical. `NormAffineSnapshot::capture` / `restore` snapshot and restore targeted
+  `GroupNorm` affine tensors directly on device with zero host readback and pre-write writability checks; any error or
+  non-finite loss/gradient/parameter rolls back weights, `requires_grad` flags, and `train`/`eval` mode transactionally.
+  On `wasm32-unknown-unknown`, `adapt_group_norm_affine` runs directly on CPU models and rejects WebGPU models (which
+  do not support synchronous scalar readbacks).
+
 ### Native DreamerV3 / TD-MPC2 Imagination Actor-Critic RL (`folo_omni::rl`)
 `crates/folo-omni/src/rl/` trains an object- and memory-aware Actor-Critic (`OmniActorCritic`) directly inside
 `FoloOmniModel` / `LatentOmniModel` imagination rollouts (`BatchedOmniRolloutEngine`) with zero duplicate CNN pixel

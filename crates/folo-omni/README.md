@@ -87,6 +87,12 @@ batched rollouts, and Object-Aware GPU MPC planning inside a single pure GroupNo
     orthogonalized and antithetic Gaussian noise ensembles with zero `libm` and zero `unsafe`; standalone
     `sample_diverse_noise` and CPU rollouts work on `wasm32`, while browser WebGPU rejects synchronous readback) for
     broader angular mode coverage and lower Monte-Carlo variance on linear/monotonic/smooth functionals at small `K`.
+  - **Unsupervised test-time venue adaptation (`venue_adapt`)**: `VenueColorProfile` + `VenueColorCalibrator`
+    (zero-backprop Bayesian-shrunk per-channel RGB mean/std calibration compiled into a deterministic `3×256` `u8` LUT)
+    and Tent/EATA-style `adapt_group_norm_affine` (adapts only targeted `GroupNorm` affine `.weight`/`.bias` tensors
+    via confidence-weighted detection entropy minimization + source-weight L2 anchor regularization with transactional
+    `NormAffineSnapshot` capture, rollback on error, and bit-identical restore across `FoloOmniModel` and
+    `LatentOmniModel`).
 - **Object-Aware & Policy-Guided GPU MPC planner (`OmniPlanner` & `ObjectAwareBranchScorer`)**:
   - Supports all four MPC strategies (`Exhaustive`, `BeamSearch` with on-device `select_branches`, `Cem`, `Mppi`),
     deterministic `f64` scoring over all five `folo_api::OmniPlanObjective` variants (`NeuralReward`, `Approach`,
@@ -208,6 +214,7 @@ batched rollouts, and Object-Aware GPU MPC planning inside a single pure GroupNo
 | [src/engine/tiled.rs](src/engine/tiled.rs) | `OmniTileConfig`, `OmniTiledOutput`, `detect_image_tiled`, and `unmap_tile_detections` (SAHI-style tiled high-resolution detection over `FoloOmniModel` & `LatentOmniModel`) |
 | [src/engine/tracker.rs](src/engine/tracker.rs) | `OmniTrackConfig`, `OmniTracker`: world-prior-guided multi-object tracker linking `ByteTracker` with `FuturePyramid` anticipated detections across nonlinear turns and occlusions |
 | [src/engine/tta.rs](src/engine/tta.rs) | Multi-scale centered-crop & horizontal-flip Test-Time Augmentation (`detect_image_tta`, `OmniTtaConfig`, `OmniTtaOutput`, deterministic class-aware WBF) |
+| [src/engine/venue_adapt/mod.rs](src/engine/venue_adapt/mod.rs), [photometric.rs](src/engine/venue_adapt/photometric.rs) | Unsupervised test-time venue adaptation: `VenueColorProfile`, `VenueColorCalibrator` (`3×256` `u8` LUT), `VenueAdaptConfig`, `NormAffineSnapshot`, `VenueAdaptReport`, and `adapt_group_norm_affine` |
 | [src/engine/batched/mod.rs](src/engine/batched/mod.rs) | `BatchedOmniRolloutEngine` (split `perception_plans` + dynamics `plans` + `future_head_plans`, O(1) epoch-cached `future_weights_sig`, `select_branches`, `step_batch_latents`, `decode_branch_detections`) |
 | [src/engine/batched/step.rs](src/engine/batched/step.rs) | Batched step execution (`step_batch_inner`): Stage-1 `FullEncode` / `FuturePyramidReuse` prior planning and Stage-2 dynamics ODE replay |
 | [src/engine/batched/helpers.rs](src/engine/batched/helpers.rs) | Context shape, state validation/broadcast helpers, and `broadcast_root` / `FuturePyramidReuse` `perception_plans` runners |
@@ -302,6 +309,7 @@ batched rollouts, and Object-Aware GPU MPC planning inside a single pure GroupNo
 | [tests/realworld/temporal_memory.rs](tests/realworld/temporal_memory.rs) | `MemoryWriteGate` zero-init & finite-diff `grad_check`, multi-timescale `.folo` backward-compat round-trips, fused neck feedback parity, and 300-frame full-occlusion `PersistentObjectSlot` survival & re-ID |
 | [tests/realworld/tiled_detect.rs](tests/realworld/tiled_detect.rs) | SAHI tiled high-resolution detection tests: landscape/portrait tile coverage & unmapping, small-image fast path, batched vs unbatched parity, `FoloOmniModel` & `LatentOmniModel` e2e, IoS/IoU merging, validation, determinism, and GPU parity |
 | [tests/realworld/uncertainty.rs](tests/realworld/uncertainty.rs) | Default bit-identical parity, blackout vs. prior-mismatch separation, stale-prior abstention in `OmniReflexRunner`, flow ensemble dispersion & BALD MI, temperature/conformal/DFL/horizon calibration, and `.folo` calibration round-trips |
+| [tests/realworld/venue_adapt.rs](tests/realworld/venue_adapt.rs) | Unsupervised test-time venue adaptation tests (`VenueColorProfile`, `VenueColorCalibrator`, `VenueAdaptConfig`, `NormAffineSnapshot`, `adapt_group_norm_affine` on pixel, latent, and GPU models) |
 | [benches/omni_speed.rs](benches/omni_speed.rs) | GPU/CPU inference microbenchmarks (`detect_image`, `OmniRolloutEngine`, `TemporalDetectEngine`, `BatchedOmniRolloutEngine`, `OmniPlanner`) vs standalone `folo-vision` & `folo-world` baselines |
 | [benches/omni_res_scaling.rs](benches/omni_res_scaling.rs) | Resolution-scaling benchmark comparing pixel vs latent (`d4`/`d8`) `TemporalDetectEngine::detect_next` and `OmniRolloutEngine::step` across `64x64`, `256x256`, `512x256`, `512x288`, and `640x384` |
 | [benches/omni_rl.rs](benches/omni_rl.rs) | Matched actor training, direct replay fits and real-environment returns from saved policies |
