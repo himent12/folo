@@ -14,6 +14,7 @@ fn main() {
     let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
     println!("folo-vision post bench, {threads} threads available");
     clustered_fusion();
+    dense_feedback();
     let mut rng = Rng::new(0xBE7C);
     let (nc, reg_max) = (80usize, 16usize);
     let anchors = make_anchors(640, 640, &[8, 16, 32], 0.5);
@@ -124,6 +125,27 @@ fn main() {
     bench("cocoeval compute (5000 images)", 10, || cev.compute());
     let cs = cev.compute();
     println!("  coco ap {:.4}  ap50 {:.4}  ar100 {:.4}", cs.ap, cs.ap50, cs.ar100);
+}
+
+fn dense_feedback() {
+    // With NMS at 1.0 all 1,000 single-class boxes survive. Every pair
+    // is eligible, even though each receiver keeps only eight neighbors.
+    let boxes: Vec<_> = (0..1000)
+        .map(|i| {
+            let x = i as f32 * 0.01;
+            Xyxy::new(x, 0., x + 100., 100.)
+        })
+        .collect();
+    let scores: Vec<_> = (0..1000).map(|i| 0.95 - i as f32 * 0.0005).collect();
+    let classes = vec![0; boxes.len()];
+    let (kept, owners) = folo_vision::nms::nms_sorted_with_owner(&boxes, 1., 1000);
+    assert_eq!(kept.len(), boxes.len());
+    bench("DFL-CGR-DIoU 1000 overlapping, 1000 kept, 1 class", 21, || {
+        fusion::dfl_cgr_diou_scores(&kept, &boxes, &boxes, &scores, &classes, Some(&owners), 1., None, None)
+    });
+    bench("DFL-Loop 1000 overlapping, 1000 kept, 1 class", 21, || {
+        fusion::dfl_loop_scores(&kept, &boxes, &boxes, &scores, &classes, Some(&owners), 1., None, None)
+    });
 }
 
 fn clustered_fusion() {

@@ -243,6 +243,30 @@ mod tests {
     }
 
     #[test]
+    fn sebf_can_connect_two_previously_isolated_detections() {
+        // The last proposal is suppressed by the first. SEBF moves the first
+        // toward the second just enough to cross the graph's DIoU cutoff.
+        let run = |fusion, other_class| {
+            let proposal =
+                |x, score, class| Detection { bbox: Xyxy::new(x, 0., x + 100., 100.), score, class };
+            let dets = [proposal(0., 0.9, 0), proposal(40.5, 0.7, other_class), proposal(4., 0.65, 0)];
+            let cfg =
+                NmsConfig { conf: 0., iou: 0.78, fusion, score: ScoreRule::DflLoop, ..NmsConfig::default() };
+            let kept = nms_detections(&dets, &cfg);
+            assert_eq!(kept.len(), 2);
+            kept
+        };
+        let isolated = run(BoxFusion::None, 1);
+        let raw = run(BoxFusion::None, 0);
+        let fused = run(BoxFusion::Sebf, 0);
+        let d = |v: &[Detection]| diou_pos(&v[0].bbox, v[0].bbox.area(), &v[1].bbox);
+        assert!(d(&raw) < MIN_DIOU && d(&fused) > MIN_DIOU);
+        assert_eq!(raw[0].score, isolated[0].score);
+        assert_eq!(raw[1].score, isolated[1].score);
+        assert!(fused[0].score > raw[0].score && fused[1].score < raw[1].score);
+    }
+
+    #[test]
     fn near_zero_donors_use_logit_differences_without_nan() {
         let b = Xyxy::new(0., 0., 1., 1.);
         let boxes = [b; 3];
