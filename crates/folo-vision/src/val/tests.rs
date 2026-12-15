@@ -307,7 +307,13 @@ fn validate_v2_respects_iou_alpha_and_nms_kind() {
 
 #[test]
 fn paired_validation_preserves_image_order_and_handles_a_short_final_batch() {
-    let (model, ds) = untrained(Device::Cpu);
+    for device in std::iter::once(Device::Cpu).chain(gpu()) {
+        check_paired_loader_order(device);
+    }
+}
+
+fn check_paired_loader_order(device: Device) {
+    let (model, ds) = untrained(device);
     let model = Detector::from(model);
     let mut cfg = ValConfig {
         samples: ds.len(),
@@ -321,6 +327,11 @@ fn paired_validation_preserves_image_order_and_handles_a_short_final_batch() {
     cfg.nms.fusion = BoxFusion::Sebf;
     cfg.nms.score = crate::fusion::ScoreRule::DflRank;
     let result = validate_paired_detector(&model, ds.clone(), &cfg, 96).unwrap();
+    for workers in [0, 3] {
+        cfg.workers = workers;
+        let other = validate_paired_detector(&model, ds.clone(), &cfg, 96).unwrap();
+        assert_eq!(result.detections, other.detections);
+    }
     assert_eq!(result.report.num_images, ds.len() as u64);
     assert_eq!(result.detections.len(), ds.len());
     assert_eq!(result.samples.len(), ds.len());

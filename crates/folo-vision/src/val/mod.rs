@@ -270,18 +270,17 @@ fn validate_views(
         ));
     }
     let device = model.device();
-    let make_loader = |size| {
+    // Share the requested decoder budget. With one worker the base view
+    // decodes inline and the mirrored view can prefetch in parallel.
+    let second_workers = if pair.is_some() { cfg.workers.div_ceil(2) } else { 0 };
+    let make_loader = |size, workers| {
         DataLoader::new(
             ds.clone(),
-            LoaderConfig {
-                workers: cfg.workers,
-                u8_images: !device.is_cpu(),
-                ..LoaderConfig::val(cfg.batch, size)
-            },
+            LoaderConfig { workers, u8_images: !device.is_cpu(), ..LoaderConfig::val(cfg.batch, size) },
         )
     };
-    let loader = make_loader(cfg.imgsz)?;
-    let mirrored = pair.map(|p| make_loader(p.mirrored)).transpose()?;
+    let loader = make_loader(cfg.imgsz, cfg.workers - second_workers)?;
+    let mirrored = pair.map(|p| make_loader(p.mirrored, second_workers)).transpose()?;
     let (tx, rx) = std::sync::mpsc::sync_channel::<Decoded>(1);
     let (most, gpu_ctx) = (AtomicUsize::new(0), folo_gpu::context_for(device));
     let (ev, samples, kept, from_pairs) = std::thread::scope(|scope| -> Result<_> {

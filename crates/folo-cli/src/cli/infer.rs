@@ -330,8 +330,9 @@ pub struct PredictArgs {
     #[arg(long)]
     pub imgsz: Option<u32>,
     /// Match the square base view with a second, horizontally mirrored square [32..=8192, multiple of 32].
-    /// Runs inference twice. Applies the confidence threshold after matching. Conflicts with --tile and --tta.
-    #[arg(long, value_name = "PX", conflicts_with_all = ["tile", "tta"])]
+    /// Runs inference twice. Each view collects candidates down to min(--conf, 0.10), then the matched
+    /// results are filtered at --conf. Conflicts with --tile and --tta.
+    #[arg(long, value_name = "PX", conflicts_with_all = TILE_ARGS.into_iter().chain(TTA_ARGS))]
     pub paired_imgsz: Option<u32>,
     /// Device and precision options.
     #[command(flatten)]

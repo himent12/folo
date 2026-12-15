@@ -82,4 +82,18 @@ fn paired_views_on_val_and_predict() {
     }
     super::run_err(&val, "--paired-imgsz 79", 2, "invalid_config");
     super::run_err(&pred, "--paired-imgsz 8224", 2, "invalid_config");
+    // A conflict with a parent flag alone can silence clap's requires check
+    // for the parent's sub-options. None may silently change meaning here.
+    for conflict in [
+        "--tile 512",
+        "--tile-overlap 0.2",
+        "--no-tile-full-image",
+        "--tile-batch 2",
+        "--tile-merge iou",
+        "--tta",
+        "--tta-scales 1.0",
+        "--no-tta-hflip",
+    ] {
+        super::run_err(&pred, &format!("--paired-imgsz 96 {conflict}"), 2, "usage");
+    }
 }

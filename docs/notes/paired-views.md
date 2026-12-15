@@ -24,14 +24,17 @@ Both sides must be multiples of 32 in 32..=8192. Equal sizes give an
 ordinary and a mirrored view at one scale. A smaller second size reverses
 the scale preference. The option uses square letterboxes even for a single
 landscape image. It is mutually exclusive with tiled prediction and
-`--tta`. Its two square passes can cost substantially more than ordinary
+`--tta`, including all options specific to either mode. Its two square passes can cost substantially more than ordinary
 rectangular prediction. Lower the batch size if the larger view exceeds
 the device memory budget.
 
 In Rust use `Predictor::predict_paired`, `Predictor::predict_batch_paired`
 and `folo_vision::val::validate_paired_detector`. Pass the second side in
 pixels. Validation reads the dataset twice in the same order and requires
-a stable dataset. The postprocessor pairs by batch position and checks
+a stable dataset. The loaders split the `--workers` budget. The mirrored
+view gets the extra worker when the count is odd. Each loader prefetches
+separately, and a loader with zero workers decodes on its consumer thread.
+The postprocessor pairs by batch position and checks
 the dataset indices and original sizes. It retains only one batch of
 first-view detections while waiting for the other view. Metrics, samples,
 diagnostics, saved boxes and threshold estimation use the merged detections.

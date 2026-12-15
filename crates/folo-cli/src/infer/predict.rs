@@ -350,7 +350,11 @@ pub fn predict(args: PredictArgs, out: Out) -> Result<(), CliError> {
         .transpose()?;
     check_save_dir(args.save.as_deref())?;
     check_save_outside(args.save.as_deref(), &args.sources)?;
-    let shape = format!("imgsz {:?} head {:?} tile {:?} tta {}", args.imgsz, args.head, args.tile, args.tta);
+    let mut shape =
+        format!("imgsz {:?} head {:?} tile {:?} tta {}", args.imgsz, args.head, args.tile, args.tta);
+    if let Some(side) = args.paired_imgsz {
+        shape.push_str(&format!(" paired {side}"));
+    }
     let model = open_model("predict", &args.model, &args.runtime, &shape)?;
     if let Some((path, c)) = &cal {
         super::thresholds::check_thresholds_for_model(path, c, model.classes().len())?;

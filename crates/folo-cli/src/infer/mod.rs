@@ -329,7 +329,10 @@ pub fn val(args: ValArgs, out: Out) -> Result<(), CliError> {
     if resolved_model != args.model {
         thresholds::check_save_thresholds_path(save_th, &resolved_model, save_js)?;
     }
-    let shape = format!("imgsz {:?} batch {} head {:?}", args.imgsz, args.batch, args.head);
+    let mut shape = format!("imgsz {:?} batch {} head {:?}", args.imgsz, args.batch, args.head);
+    if let Some(side) = args.paired_imgsz {
+        shape.push_str(&format!(" paired {side}"));
+    }
     let model = open_model("val", &resolved_model, &args.runtime, &shape)?;
     let split: Split = args.split.into();
     let (ds, _) = open_dataset_splits(&args.data, folo_data::Format::Auto, &[split])?;
