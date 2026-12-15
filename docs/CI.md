@@ -6,16 +6,35 @@ a filter that misses a dependency shows up there.
 
 | workflow | runs for | what it does |
 |---|---|---|
-| `ci.yml` | everything except `web/`, `site/`, `design/`, `apps/desktop/`, `docs/img/` and the other workflows (plus the few files in those folders that a Rust test reads: the package versions and Studio's command-line fixtures) | `rust (linux)`: `cargo fmt --check`, `cargo clippy -D warnings`, `cargo test --workspace` with the ONNX parity test required. `rust (windows)`: clippy and the tests on the runner with a GPU, so the GPU tests run there |
+| `ci.yml` | everything except `web/`, `site/`, `design/`, `apps/desktop/`, `docs/img/` and the other workflows (plus the few files in those folders that a Rust test reads: the package versions and Studio's command-line fixtures) | Three Rust shards on each of Linux and Windows (`check`, `engine`, `apps`). Linux also checks formatting and requires ONNX parity. |
 | `web.yml` | `web/`, `design/`, `tools/ci-retry*.sh` and `.github/workflows/web.yml` | `check`: `npm ci`, `tools/ci-retry-test.sh`, `npm run check`, `npm test`. `qa (1/3)` to `qa (3/3)`: `npm run qa`, the layout checks on the production build (blank sections, overflow, covered controls and cut selects at tablet and phone sizes, and Overview at 1280 px, web/DESIGN_DIRECTION.md §6; the runner's Chrome, else Playwright's headless Chromium), a third of the states each (`FOLO_QA_SHARD`); the first shard also runs `scripts/load-faults.mjs` (Studio recovers from a stylesheet or the mock module that failed to load) |
 | `site.yml` | every pull request (the Markdown links to files all over the repo; about 20 s) | `bash tools/file-size.sh` (no source file of 1000 lines or more, AGENTS.md), `node tools/charts/render.mjs --check` (the committed charts match their data, docs/BENCHMARKS.md, Charts), then the docs site: `npm ci && npm run check && npm run build` in `site/`, which fails on a broken link, anchor or image in the Markdown (site/README.md) |
 | `wasm.yml` | `crates/folo-wasm/` and the crates it depends on, `Cargo.toml`, `Cargo.lock`, `.cargo/**`, `rust-toolchain.toml`, `scripts/build-wasm.sh` and `.github/workflows/wasm.yml` | the browser build: `cargo clippy --target wasm32-unknown-unknown -p folo-wasm -- -D warnings`, `scripts/build-wasm.sh` with the wasm-bindgen CLI matching `Cargo.lock` (docs/WASM.md), and `tsc -p crates/folo-wasm/demo/tsconfig.json` (Node 22) to type-check the documented JS API against the generated declarations |
 | `desktop.yml` | `apps/desktop/` (the app and folo-ui), `design/`, the crates the app builds, root `Cargo.toml`, `.cargo/**`, `tools/ci-retry.sh`, `tools/test-tmp.sh` and `.github/workflows/desktop.yml` | FOLO Desktop and folo-ui (below). `desktop (windows)`: fmt, clippy and the tests of both, again for folo-ui with its portable-text and winit features, and the temp-dir hygiene test. `desktop (linux)`: clippy and the tests, a headless screenshot, and folo-ui type-checked for macOS |
 
-ONNX export parity (docs/CLI.md, ONNX export) is part of `cargo test --workspace`: `crates/folo-cli/tests/onnx.rs`
-runs the exported graphs in onnxruntime and skips without a Python. `rust (linux)` gives it one (a Python 3.12 venv
-with pinned `onnx`, `onnxruntime` and `numpy`, kept between runs on a self-hosted runner) and sets
-`FOLO_ONNX_REQUIRED=1`, so there the test fails instead of skipping when the venv is broken.
+## Rust workspace
+`ci.yml` runs three shards in parallel on each OS.
+
+- **`check`** runs `cargo clippy --workspace --all-targets -- -D warnings`. On Linux it first runs
+  `cargo fmt --all -- --check`.
+- **`engine`** runs `cargo test` for `folo-core`, `folo-gpu`, `folo-nn`, `folo-data`, `folo-vision`, `folo-world`
+  and `folo-omni`.
+- **`apps`** runs `cargo test --workspace` with `--exclude` for exactly those seven crates. Together the test
+  shards cover the whole workspace on each OS. New crates under `crates/*` automatically run in `apps`.
+
+`rust (linux, engine)` and `rust (linux, apps)` require ONNX export parity (docs/CLI.md, ONNX export):
+`crates/folo-vision/tests/model/onnx.rs` (in `engine`) and `crates/folo-cli/tests/onnx.rs` (in `apps`) run the
+exported graphs in onnxruntime. Both Linux test shards provide a Python 3.12 venv with pinned `onnx`,
+`onnxruntime` and `numpy` (kept between runs on a self-hosted runner) and set `FOLO_ONNX_REQUIRED=1` so a missing
+or broken venv fails the test.
+
+On GitHub-hosted runners, each shard sets `CARGO_BUILD_JOBS=$(nproc)` to match the available CPUs and uses its
+own `Swatinem/rust-cache` key. The default `jobs = 8` in `.cargo/config.toml` would schedule twice as many build
+jobs as a 4-vCPU runner has CPUs.
+
+On Windows, `ci.yml` sets `CARGO_PROFILE_DEV_DEBUG=0` and adds `-C link-arg=/DEBUG:NONE` to `RUSTFLAGS` so
+rust-lld skips merging and writing a PDB for each test binary. Failures still report the test name and panic
+location (`file:line`). Local builds keep `debug = "line-tables-only"` for backtraces.
 
 ## FOLO Desktop
 `desktop.yml` checks the desktop workspace (`apps/desktop`: the app and `ui/`, folo-ui) with `--workspace`, since a
@@ -45,9 +64,9 @@ bare `cargo test` there builds only the app.
   for a few steps; several tests that need the same run or server share it. Aim for under a second per test.
   `#[ignore]` is for tests that need what CI does not have (network, credentials, a download) and for a documented
   manual acceptance run (docs/MODEL.md §10.4, the overfit test), not for slow ones.
-- **The dev profile** (root `Cargo.toml`) builds folo-core, folo-nn, folo-data and folo-vision at `opt-level = 3`
-  like the dependencies, because tests train and predict with them, and keeps only line tables as debug info
-  (file and line in backtraces): less to generate and to link into each of the test binaries. FOLO Desktop's dev
+- **The dev profile** (root `Cargo.toml`) builds folo-core, folo-nn, folo-data, folo-vision, folo-world and
+  folo-omni at `opt-level = 3` because tests train and predict with them. By default it keeps only line tables
+  for backtraces, reducing the debug info that each test binary needs to link. FOLO Desktop's dev
   profile (`apps/desktop/Cargo.toml`) also keeps `opt-level = 1` with `debug = "line-tables-only"` for its workspace
   crates and builds its dependencies at `opt-level = 2`. On Windows, every build links with rust-lld, which ships with the toolchain (`linker` in
   `.cargo/config.toml`), instead of link.exe; it needs no extra install on a runner (apps/desktop/README.md has
@@ -97,7 +116,7 @@ WSL2 distribution (Self-hosted runners, below). Set a variable with
 
 Hosted jobs cache their build with `Swatinem/rust-cache` and the npm cache of `actions/setup-node`. Self-hosted jobs
 keep a persistent `CARGO_TARGET_DIR` outside the checkout, so incremental builds stay warm. That folder only grows, so
-on a self-hosted Linux runner `rust (linux)` and `desktop (linux)` start from an empty one when the runner has under
+on a self-hosted Linux runner each Rust shard and `desktop (linux)` start from an empty one when the runner has under
 20 GB free.
 
 The same variables drive every workflow, `release.yml` included (its Linux and Windows jobs, including the CLI
