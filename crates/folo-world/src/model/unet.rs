@@ -69,14 +69,20 @@ impl Module for UpLevel {
     }
 }
 
-fn run_res_block(block: &Arc<AdaGnResBlock>, x: &Tensor, cond: &Tensor, ckpt: bool) -> Result<Tensor> {
+fn run_res_block(
+    req: &mut VelocityRequest<'_>,
+    block: &Arc<AdaGnResBlock>,
+    x: &Tensor,
+    cond: &Tensor,
+    ckpt: bool,
+) -> Result<Tensor> {
     if ckpt && is_grad_enabled() {
         let b = Arc::clone(block);
         Ok(checkpoint_module(block.as_ref(), &[x, cond], move |xs| {
             b.forward(&xs[0], &xs[1]).map_err(world_to_nn_err)
         })?)
     } else {
-        block.forward(x, cond)
+        block.forward_with_film(x, || req.film(&block.film, cond))
     }
 }
 
@@ -106,7 +112,7 @@ pub struct FlowWorldModel {
     config: WorldModelConfig,
     format_spec: u32,
     in_conv: Conv2d,
-    cond_embed: CondEmbed,
+    pub(super) cond_embed: CondEmbed,
     down_levels: Vec<DownLevel>,
     mid_res1: Arc<AdaGnResBlock>,
     spatial_memory: Option<SpatialMemoryCell>,
@@ -338,12 +344,13 @@ impl FlowWorldModel {
         let ckpt = self.config.grad_checkpoint;
         let cond = req.condition(&self.cond_embed, b)?;
 
-        let mut feat = req.stem(&self.in_conv, Ok)?;
+        let stem = req.stem(&self.in_conv, Ok)?;
+        let mut feat = req.expand(stem)?;
 
         let mut skips = Vec::with_capacity(4);
         for lvl in &self.down_levels {
             for blk in &lvl.blocks {
-                feat = run_res_block(blk, &feat, &cond, ckpt)?;
+                feat = run_res_block(&mut req, blk, &feat, &cond, ckpt)?;
             }
             skips.push(feat.clone());
             if let Some(ds) = &lvl.downsample {
@@ -351,7 +358,7 @@ impl FlowWorldModel {
             }
         }
 
-        let mid1 = run_res_block(&self.mid_res1, &feat, &cond, ckpt)?;
+        let mid1 = run_res_block(&mut req, &self.mid_res1, &feat, &cond, ckpt)?;
         let (mid1, memory_out) = match &self.spatial_memory {
             Some(cell) => {
                 let h_in = prepare_spatial_memory_input(
@@ -361,7 +368,7 @@ impl FlowWorldModel {
                     mid1.device(),
                     "FlowWorldModel",
                 )?;
-                let (fused, h_next) = cell.forward(&mid1, &h_in)?;
+                let (fused, h_next) = req.memory_step(cell, &mid1, &h_in)?;
                 (fused, Some(h_next))
             }
             None => (mid1, None),
@@ -371,31 +378,45 @@ impl FlowWorldModel {
         for attn in &self.mid_attn {
             feat = run_attn_block(attn, &self.rope2d, &feat, ckpt)?;
         }
-        feat = run_res_block(&self.mid_res2, &feat, &cond, ckpt)?;
+        feat = run_res_block(&mut req, &self.mid_res2, &feat, &cond, ckpt)?;
 
         for lvl in &self.up_levels {
             let skip = skips.pop().expect("balanced encoder/decoder skip stack");
             let skip_cast = match_dtype(&skip, feat.dtype())?;
             feat = Tensor::cat(&[feat, skip_cast], 1)?;
             for blk in &lvl.blocks {
-                feat = run_res_block(blk, &feat, &cond, ckpt)?;
+                feat = run_res_block(&mut req, blk, &feat, &cond, ckpt)?;
             }
             if let Some(us) = &lvl.upsample {
                 feat = us.forward(&feat)?;
             }
         }
 
-        let (scale, shift) = self.out_film.project(&cond)?;
+        let (scale, shift) = req.film(&self.out_film, &cond)?;
         let feat = self.out_norm.forward_film_act(&feat, Some(&scale), Some(&shift), NormAct::Gelu)?;
         let (reward, done_logits) = match self.reward_done_head.as_ref().filter(|_| req.need_heads) {
             Some(head) => {
-                let out_tap = (self.format_spec >= crate::io::WORLD_FORMAT_SPEC).then_some(&feat);
-                let (r, d) = head.forward(&mid1, out_tap, &cond)?;
+                let out_tap = (self.format_spec >= crate::io::WORLD_FORMAT_SPEC)
+                    .then(|| feat.narrow(0, 0, b))
+                    .transpose()?;
+                let (r, d) =
+                    head.forward(&mid1.narrow(0, 0, b)?, out_tap.as_ref(), &cond.narrow(0, 0, b)?)?;
                 (Some(r), Some(d))
             }
             None => (None, None),
         };
-        let delta = self.out_conv.forward(&feat)?;
+        // The narrow output convolution also changes split-K reduction order at B=2.
+        let delta = if req.paired() {
+            Tensor::cat(
+                &[
+                    self.out_conv.forward(&feat.narrow(0, 0, 1)?)?,
+                    self.out_conv.forward(&feat.narrow(0, 1, 1)?)?,
+                ],
+                0,
+            )?
+        } else {
+            self.out_conv.forward(&feat)?
+        };
         let velocity = req.velocity(&delta, self.config.context_len)?;
         Ok(VelocityOutput { velocity, reward, done_logits, memory_out })
     }

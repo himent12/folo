@@ -327,8 +327,8 @@ with `FrameNormalize::NegOneToOne` for pixel-space runs, or `LatentEpisodeCache`
   `sample_next_frame*` and yielding seed-independent deterministic ODE trajectories in `RolloutEngine` and
   `BatchedRolloutEngine`, while caller-supplied `sample_next_frame_from_noise*` always honors `z0`).
 - **Factored velocity evaluation.** In a no-grad solve with repeated forwards, the UNet, DiT and
-  their latent wrappers share work at two scopes. For `K` evaluations and `G` branches per evaluation
-  (`1` normally, `2` with CFG), they still run the action-conditioned backbone `K × G` times.
+  their latent wrappers keep all `K` evaluations and `G` branches per evaluation (`1` normally,
+  `2` with CFG). Only the frame trajectory depends on the preceding velocity.
   - Across the solve, encode the context noise level `U(tau)` once and each action history `A(a)`
     once, keeping separate real and null entries. Compute the residual base `(1 - tau) * c_last`
     once in the output dtype. Predict reward and done only on the last conditioned forward.
@@ -336,10 +336,21 @@ with `FrameNormalize::NegOneToOne` for pixel-space runs, or `LatentEpisodeCache`
     `T(t) + U(tau)` and `max(1 - t, 0.05)` once per pair. Each branch still runs the fusion MLP on
     `(T(t) + U(tau)) + A(a)`, preserving floating-point addition order. Heun can visit the same time
     with a different state, so every new evaluation gets a fresh stem.
+  - For eligible single-stream GPU solves of up to eight steps, form a row for each time and branch,
+    `C[i,g] = MLP((T(t_i) + U(tau)) + A(a_g))`. Each block projects the whole table once.
+    At stage `i`, a view selects the corresponding FiLM scales and shifts or the six AdaLN-Zero
+    parameters. Euler and Heun need `N` times for `N` steps, including Heun's final Euler step.
+    A Heun corrector and the next predictor read the same row. Midpoint interleaves each start
+    time and its midpoint for `2N` times. No future frame or memory state is predicted ahead.
+  - With CFG, use the table and a two-lane batch together on the 64×64 Nano UNet (spec 2 or 3)
+    and DiT grids up to 256 tokens, width 512 and patch size 4. Both lanes start from the same
+    stem. The conditioned lane comes first and alone supplies the heads and next memory.
+    Run the recurrent cell and the UNet output convolution separately per lane because increasing
+    the batch can change how the GPU splits and sums the convolution. Other guided geometries,
+    longer solves, CPU and multi-stream batches retain serial branch evaluation with shared terms.
   - [Scratch tensors](../crates/folo-world/src/model/sampling.rs) live inside a single sampler call.
-    CFG retains one stem until the null branch consumes it. For DiT, this includes the token layout
-    conversion after patch embedding. No model parameters or checkpoint
-    fields change. Training, differentiable solves and single-forward sampling use the ordinary path.
+    No model parameters or checkpoint fields change. Training, differentiable solves and single-forward
+    sampling use the ordinary path.
     A solve selects one `WorldModel::native_sampler` before it creates its caches. The CLI planner and
     browser rollout wrappers delegate to their single native model. Custom models keep full forwards by
     default. A router that can select a different backbone for each branch must keep that default.
@@ -543,6 +554,7 @@ nonzero decoder and modulation projections, 64×64 pixels, batch 1, four context
 memory. Euler takes four steps with CFG disabled. Midpoint takes two steps with CFG scale 1.8 and
 `tau = 0.12`. The Heads column indicates whether the model predicts reward and termination.
 
+These measurements predate the batched conditioning and guidance changes below.
 On a shared Windows RTX 4080 SUPER (Vulkan, Rust 1.100.0), each time is the median of seven rounds
 of 16 plan replays, alternating which graph runs first. All 112 timed calls per graph replayed.
 GPU operations count dispatches, copies and clears from a separate eager trace. Times exclude
@@ -567,6 +579,86 @@ The maximum absolute difference was zero for raw and clamped frames and all enab
 These measurements test numerical agreement and sampler latency on fixed inputs. They do not
 measure trained rollout quality. Effects vary with GPU load and the fraction of time spent in
 the backbone. A single unguided Euler step has no repeated work to remove.
+
+### Batched conditioning and guidance in a recurrent rollout
+
+Run [the whole-step benchmark](../crates/folo-world/benches/guided.rs) with
+`cargo bench -p folo-world --bench guided`. Its default Nano models have seeded weights and nonzero
+modulation, decoder and memory projections. To exercise trained discrete-action pixel models, set
+`FOLO_BENCH_UNET` and/or `FOLO_BENCH_DIT` to local weights files. The DiT loader reads the
+`dit` configuration from the file and loads it directly into `DiTWorldModel`.
+
+The table compares release builds of the same workload on `aead1dfb3` (already using factored
+sampling) and with the batched projections and guidance above. Both used trained 64×64 Nano
+weights, two context frames, 24 memory channels, reward and done heads, and two solver steps.
+The UNet used Pong weights and the DiT used Shooter weights with patch size 4. Both start from
+seeded synthetic context, cycle through the action IDs and draw fresh Philox noise on each step.
+Midpoint uses `tau = 0.12`, Euler uses zero. CFG 1 disables guidance.
+
+Each time is the median of seven synchronized rounds of 16 consecutive `RolloutEngine::step`
+calls on a shared RTX 4080 SUPER (Windows, Vulkan, Rust 1.100.0). All 112 timed calls per case
+replayed the plan. Timing includes noise, action and frame history updates, both heads and memory.
+It excludes reset, warmup and downloads. Operation counts come from a separate eager trace.
+
+| Model | Precision | Solver | CFG | Previous ms | Batched ms | Speedup | GPU operations |
+|---|---|---|---:|---:|---:|---:|---:|
+| UNet | F32 | Euler | 1 | 2.726 | 2.489 | 1.095× | 381 → 343 |
+| UNet | F32 | Euler | 1.8 | 4.887 | 3.342 | 1.462× | 691 → 397 |
+| UNet | F32 | Midpoint | 1.8 | 9.753 | 6.195 | 1.574× | 1337 → 707 |
+| DiT | F32 | Euler | 1 | 3.175 | 2.899 | 1.095× | 340 → 310 |
+| DiT | F32 | Euler | 1.8 | 5.680 | 3.483 | 1.631× | 612 → 358 |
+| DiT | F32 | Midpoint | 1.8 | 11.387 | 6.441 | 1.768× | 1184 → 642 |
+| UNet | F16 | Euler | 1 | 2.978 | 2.581 | 1.154× | 392 → 351 |
+| UNet | F16 | Euler | 1.8 | 4.906 | 3.290 | 1.491× | 702 → 405 |
+| UNet | F16 | Midpoint | 1.8 | 9.769 | 6.169 | 1.584× | 1354 → 715 |
+| DiT | F16 | Euler | 1 | 3.188 | 2.905 | 1.097× | 350 → 317 |
+| DiT | F16 | Euler | 1.8 | 5.825 | 3.580 | 1.627× | 622 → 365 |
+| DiT | F16 | Midpoint | 1.8 | 11.310 | 6.411 | 1.764× | 1200 → 649 |
+
+All 12 cases matched their baseline's 64-bit fingerprint of the raw and clamped frames, reward,
+done logits and recurrent state over a separate 16-step rollout. This checks numerical agreement
+on these trajectories. It does not measure game accuracy or guarantee identical rounding on
+other devices. Timings vary with GPU load.
+
+#### Starting from game frames
+
+Set `FOLO_BENCH_GAMES=1` with a discrete Pong UNet checkpoint and a discrete Shooter DiT
+checkpoint to replace the synthetic context with built-in simulator frames. To compare an
+earlier checkout, copy `benches/guided.rs` and the corresponding `[[bench]]` entry into
+its `folo-world` crate. Each game starts at seed 2316. The two-frame context contains the
+initial state and one transition with action 0. The model receives that action history.
+The next 16 actions cycle through the game's discrete IDs starting from zero. The simulator
+and model get the same actions. Only the model's own predictions feed back into its context.
+
+PSNR here is `10 log10(4 / MSE)` over all 16 clamped RGB frames in [−1, 1], compared with
+the simulator. Rendering and scoring occur outside the timed region. The table gives the
+median of four process medians per revision in A-B-B-A-A-B-B-A order on the same GPU,
+with the same weights and solver settings as above. A is `aead1dfb3`, B uses batched
+conditioning. Each median covers seven rounds of 16 steps. The reported PSNR agreed to
+five decimal places between revisions on all 12 trajectories.
+
+| Game | Precision | Solver | CFG | Previous ms | Batched ms | PSNR (dB) |
+|---|---|---|---:|---:|---:|---:|
+| Pong | F32 | Euler | 1 | 2.671 | 2.497 | 22.948 |
+| Pong | F32 | Euler | 1.8 | 4.997 | 3.452 | 22.909 |
+| Pong | F32 | Midpoint | 1.8 | 9.888 | 6.409 | 21.137 |
+| Shooter | F32 | Euler | 1 | 3.165 | 2.945 | 21.284 |
+| Shooter | F32 | Euler | 1.8 | 5.993 | 3.638 | 22.007 |
+| Shooter | F32 | Midpoint | 1.8 | 11.880 | 6.786 | 20.633 |
+| Pong | F16 | Euler | 1 | 2.723 | 2.516 | 22.949 |
+| Pong | F16 | Euler | 1.8 | 5.034 | 3.397 | 22.896 |
+| Pong | F16 | Midpoint | 1.8 | 9.871 | 6.397 | 21.156 |
+| Shooter | F16 | Euler | 1 | 3.178 | 2.918 | 21.284 |
+| Shooter | F16 | Euler | 1.8 | 5.827 | 3.597 | 22.039 |
+| Shooter | F16 | Midpoint | 1.8 | 11.494 | 6.544 | 20.635 |
+
+The F32 Shooter Midpoint fingerprint varied across runs on **both** revisions. A separate
+diagnostic replayed that trajectory 96 times in each of two processes per revision and
+compared the unrounded frame, raw output, heads and memory with the first rollout in each
+process. The first dumps matched across all four processes. The largest absolute difference
+from the first rollout was 1.26e-4 on both revisions. Treat the fingerprints as a diagnostic.
+A single game seed cannot establish average prediction
+quality or planning performance.
 
 ### Head-to-head SOTA comparison (`arena64` & `breakout64`, RTX 4080 SUPER)
 

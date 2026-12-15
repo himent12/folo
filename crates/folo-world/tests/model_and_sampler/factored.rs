@@ -72,6 +72,95 @@ fn dit_continuous_history_and_memory_match_full_forwards() {
     check(model, Tensor::randn([2, 2, 2], 0.0, 0.4, &mut Rng::seed(63)));
 }
 
+fn check_gpu_grid(
+    mut model: impl WorldModel,
+    dev: folo_core::Device,
+    actions: [Tensor; 2],
+    cfg: SampleConfig,
+) {
+    use folo_core::DType;
+    use folo_gpu::ForwardPlans;
+    use folo_world::WorldError;
+
+    let _guard = no_grad();
+    randomize_zero_init_layers(&model, 72, 0.02);
+    model.to_device(dev).unwrap();
+    model.eval();
+    let [w, h] = model.config().image_size.map(|n| n as usize);
+    let mut rng = Rng::seed(481);
+    let mut rand = |dims| Tensor::randn_on(dims, 0., 0.4, DType::F32, dev, &mut rng).unwrap();
+    let ctx = rand([1, 6, h, w]);
+    let z0 = rand([1, 3, h, w]);
+    let mem = rand(model.memory_shape(1, [h, w]).unwrap());
+    let params = model.named_tensors();
+    let list = |visit: &mut dyn FnMut(&Tensor)| {
+        for nt in &params {
+            visit(&nt.tensor);
+        }
+    };
+    let reference = FullForward(model);
+    let sample = |m: &dyn WorldModel, xs: &[&Tensor]| {
+        let out = sample_next_frame_from_noise_with_memory(m, xs[0], xs[1], xs[2], Some(xs[3]), &cfg)?;
+        Ok::<_, WorldError>(vec![
+            out.raw_frame,
+            out.reward.unwrap(),
+            out.done_logits.unwrap(),
+            out.memory.unwrap(),
+        ])
+    };
+    let plans = ForwardPlans::new();
+    // First sighting warms the plan, second records, third replays a different input.
+    let first = actions[0].to_device(dev).unwrap();
+    plans.run_many(&[], &[&ctx, &first, &z0, &mem], &list, |xs| sample(&reference.0, xs)).unwrap();
+    for action in actions {
+        let action = action.to_device(dev).unwrap();
+        let inputs = [&ctx, &action, &z0, &mem];
+        let expected = sample(&reference, &inputs).unwrap();
+        let got = plans.run_many(&[], &inputs, &list, |xs| sample(&reference.0, xs)).unwrap();
+        for (a, b) in got.iter().zip(expected) {
+            crate::common::assert_close(a, &b, 2e-5, 2e-5, "packed vs independent GPU evaluations");
+        }
+    }
+    assert!(plans.replays() > 0, "{:?}", plans.refusal());
+}
+
+#[test]
+fn gpu_paired_unet_replays_changed_action_and_midpoint_rows() {
+    let Some(dev) = crate::common::gpu() else { return };
+    let mut cfg = tiny_cfg(64, 2, 5).with_memory_channels(24).with_reward_done(true);
+    cfg.scale = folo_world::WorldScale::Nano;
+    let model = FlowWorldModel::new(cfg, &mut Rng::seed(23)).unwrap();
+    let actions = [[0u32, 3], [1, 2]].map(|a| Tensor::from_slice(&a, [1, 2]).unwrap());
+    check_gpu_grid(
+        model,
+        dev,
+        actions,
+        SampleConfig::new(OdeSolver::Midpoint, 2)
+            .with_schedule(TimeSchedule::Cosine)
+            .with_cfg_scale(1.8)
+            .with_context_noise_level(0.12),
+    );
+}
+
+#[test]
+fn gpu_paired_dit_reuses_heun_rows_with_implicit_action_flags() {
+    let Some(dev) = crate::common::gpu() else { return };
+    let mut cfg = tiny_dit_cfg(8, 2, 5).with_memory_channels(4).with_reward_done(true);
+    cfg.base.action = WorldActionConfig::Continuous { dim: 2 };
+    let model = DiTWorldModel::new(cfg, &mut Rng::seed(24)).unwrap();
+    let mut rng = Rng::seed(41);
+    let actions = std::array::from_fn(|_| Tensor::randn([1, 2, 2], 0., 0.4, &mut rng));
+    check_gpu_grid(
+        model,
+        dev,
+        actions,
+        SampleConfig::new(OdeSolver::Heun, 3)
+            .with_schedule(TimeSchedule::Shifted(1.7))
+            .with_cfg_scale(1.5)
+            .with_cfg_rescale(0.4),
+    );
+}
+
 #[test]
 fn latent_wrappers_select_their_single_native_backbone() -> folo_world::Result<()> {
     use crate::common::tiny_vae;

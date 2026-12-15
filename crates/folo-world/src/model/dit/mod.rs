@@ -42,9 +42,9 @@ fn run_dit_block(
     rope: &Arc<RoPE2d>,
     x: &Tensor,
     cond: &Tensor,
-    grid_h: usize,
-    grid_w: usize,
+    [grid_h, grid_w]: [usize; 2],
     ckpt: bool,
+    req: &mut VelocityRequest<'_>,
 ) -> Result<Tensor> {
     if ckpt && is_grad_enabled() {
         let pair = BlockRopePair { block: Arc::clone(block), rope: Arc::clone(rope) };
@@ -54,7 +54,7 @@ fn run_dit_block(
             b.forward(&xs[0], &xs[1], r.as_ref(), grid_h, grid_w).map_err(world_to_nn_err)
         })?)
     } else {
-        block.forward(x, cond, rope.as_ref(), grid_h, grid_w)
+        block.forward_projected(x, req.norm(&block.adaln, cond)?, rope, grid_h, grid_w)
     }
 }
 
@@ -100,7 +100,7 @@ fn validate_scalar_cond(name: &str, t: &Tensor, batch: usize) -> Result<()> {
 pub struct DiTWorldModel {
     config: DiTWorldConfig,
     patch_embed: Conv2d,
-    cond_embed: CondEmbed,
+    pub(super) cond_embed: CondEmbed,
     rope2d: Arc<RoPE2d>,
     blocks: Vec<Arc<DiTBlock>>,
     spatial_memory: Option<SpatialMemoryCell>,
@@ -286,7 +286,7 @@ impl DiTWorldModel {
         let n_tokens = h_p
             .checked_mul(w_p)
             .ok_or_else(|| WorldError::Invalid("DiTWorldModel: token count overflows usize".into()))?;
-        validate_attention_score_budget(b, self.config.num_heads, n_tokens)?;
+        validate_attention_score_budget(if req.paired() { 2 } else { b }, self.config.num_heads, n_tokens)?;
         validate_scalar_cond("t", t, b)?;
         validate_scalar_cond("tau", tau, b)?;
 
@@ -294,13 +294,15 @@ impl DiTWorldModel {
         let cond = req.condition(&self.cond_embed, b)?;
 
         // Patchify `[B, C_z * (1 + L), H, W] -> [B, D, H_p, W_p] -> [B, N, D]`.
-        let mut tokens = req.stem(&self.patch_embed, |grid| {
+        let stem = req.stem(&self.patch_embed, |grid| {
             Ok(grid.reshape([b, d, n_tokens])?.transpose(1, 2)?.contiguous()?)
         })?;
+        let mut tokens = req.expand(stem)?;
+        let lanes = tokens.dims()[0];
 
         let mid_idx = self.blocks.len().div_ceil(2);
         for blk in &self.blocks[..mid_idx] {
-            tokens = run_dit_block(blk, &self.rope2d, &tokens, &cond, h_p, w_p, ckpt)?;
+            tokens = run_dit_block(blk, &self.rope2d, &tokens, &cond, [h_p, w_p], ckpt, &mut req)?;
         }
 
         let memory_out = match &self.spatial_memory {
@@ -312,30 +314,30 @@ impl DiTWorldModel {
                     tokens.device(),
                     "DiTWorldModel",
                 )?;
-                let feat_grid = tokens.transpose(1, 2)?.contiguous()?.reshape([b, d, h_p, w_p])?;
-                let (fused, h_next) = cell.forward(&feat_grid, &h_in)?;
-                tokens = fused.reshape([b, d, n_tokens])?.transpose(1, 2)?.contiguous()?;
+                let feat_grid = tokens.transpose(1, 2)?.contiguous()?.reshape([lanes, d, h_p, w_p])?;
+                let (fused, h_next) = req.memory_step(cell, &feat_grid, &h_in)?;
+                tokens = fused.reshape([lanes, d, n_tokens])?.transpose(1, 2)?.contiguous()?;
                 Some(h_next)
             }
             None => None,
         };
 
         for blk in &self.blocks[mid_idx..] {
-            tokens = run_dit_block(blk, &self.rope2d, &tokens, &cond, h_p, w_p, ckpt)?;
+            tokens = run_dit_block(blk, &self.rope2d, &tokens, &cond, [h_p, w_p], ckpt, &mut req)?;
         }
 
         // Final AdaLN + optional reward/done head + zero-init unpatchify projection.
-        let (final_scale, final_shift) = self.final_film.project(&cond)?;
+        let (final_scale, final_shift) = req.film(&self.final_film, &cond)?;
         let h_final = self.final_norm.forward_adaln(&tokens, Some(&final_scale), Some(&final_shift))?;
         let (reward, done_logits) = match self.reward_done_head.as_ref().filter(|_| req.need_heads) {
             Some(head) => {
-                let (r, d_out) = head.forward(&h_final, &cond)?;
+                let (r, d_out) = head.forward(&h_final.narrow(0, 0, b)?, &cond.narrow(0, 0, b)?)?;
                 (Some(r), Some(d_out))
             }
             None => (None, None),
         };
         let patches = self.final_proj.forward(&h_final)?;
-        let delta = unpatchify(&patches, b, c_z, h_p, w_p, p)?;
+        let delta = unpatchify(&patches, lanes, c_z, h_p, w_p, p)?;
         let velocity = req.velocity(&delta, self.config.base.context_len)?;
         Ok(VelocityOutput { velocity, reward, done_logits, memory_out })
     }
