@@ -255,18 +255,19 @@ fn check_self_forcing_resume(bptt_steps: usize, sf_steps: usize) {
         },
         ..joint_cfg(2, batch_size, 542)
     };
-    let sa = new_world_tr(mcfg.clone(), 543, bds.clone(), None, cfg.clone(), None)
-        .unwrap()
-        .run(None, None)
-        .unwrap();
+    let mut ta = new_world_tr(mcfg.clone(), 543, bds.clone(), None, cfg.clone(), None).unwrap();
+    let sa = ta.run(None, None).unwrap();
     let mut tb1 = new_world_tr(mcfg, 543, bds.clone(), None, cfg, Some(&rb)).unwrap();
     tb1.train_epoch(0, None).unwrap();
+    let tb1_sf = tb1.self_forcing_replacements();
+    assert!(tb1_sf > 0);
     drop(tb1);
-    let sb2 =
+    let mut tb2 =
         OmniTrainer::resume(rb.path().join("weights/last.folo"), bds, None, Some(rb.path().to_path_buf()))
-            .unwrap()
-            .run(None, None)
             .unwrap();
+    let sb2 = tb2.run(None, None).unwrap();
+    assert!(tb2.self_forcing_replacements() > 0);
+    assert_eq!(ta.self_forcing_replacements(), tb1_sf + tb2.self_forcing_replacements());
     assert_eq!(sa.final_train_loss.total.to_bits(), sb2.final_train_loss.total.to_bits());
     assert_eq!(sa.final_train_loss.det.to_bits(), sb2.final_train_loss.det.to_bits());
 }

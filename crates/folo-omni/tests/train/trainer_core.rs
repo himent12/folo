@@ -420,7 +420,6 @@ fn check_world_resume(tag: &str, optimizer: WorldOptimizerChoice, cfg: OmniTrain
     let mut ta = new_world_tr(mcfg.clone(), 999, train_ds.clone(), None, cfg.clone(), None).unwrap();
     let sum_a = ta.run(None, None).unwrap();
 
-    let mcfg_copy = mcfg.clone();
     let mut tb1 = new_world_tr(mcfg, 999, train_ds.clone(), None, cfg.clone(), Some(&run_b)).unwrap();
     let sum_b1 = run_until_epoch(&mut tb1, 1);
     assert!(sum_b1.stopped && sum_b1.epochs_completed == 1);
@@ -432,6 +431,12 @@ fn check_world_resume(tag: &str, optimizer: WorldOptimizerChoice, cfg: OmniTrain
     if adaptive_task_balance {
         assert_ne!(tb1.task_balance_det_scale(), 1.0);
     }
+    let tb1_sf = tb1.self_forcing_replacements();
+    if cfg.self_forcing_prob > 0.0 {
+        assert!(tb1_sf > 0, "{tag} Self-Forcing must replace at least one context frame before checkpoint");
+    } else {
+        assert_eq!(tb1_sf, 0);
+    }
     drop(tb1);
 
     let ckpt = run_b.path().join("weights/last.folo");
@@ -440,29 +445,20 @@ fn check_world_resume(tag: &str, optimizer: WorldOptimizerChoice, cfg: OmniTrain
         bad.adaptive_task_balance = false;
         assert!(OmniTrainer::resume_with_config(&ckpt, bad, train_ds.clone(), None, None).is_err());
     }
-    let mut tb2 =
-        OmniTrainer::resume(&ckpt, train_ds.clone(), None, Some(run_b.path().to_path_buf())).unwrap();
+    let mut tb2 = OmniTrainer::resume(&ckpt, train_ds, None, Some(run_b.path().to_path_buf())).unwrap();
     let sum_b2 = tb2.run(None, None).unwrap();
     assert_eq!(sum_b2.steps_completed, sum_a.steps_completed);
     assert_eq!(sum_a.epoch_reports.len(), 2);
     assert_eq!(sum_b1.epoch_reports.len(), 1);
     assert_eq!(sum_b2.epoch_reports.len(), 1);
     assert_eq!(sum_b2.steps_completed, 2 * sum_b1.steps_completed);
+    let tb2_sf = tb2.self_forcing_replacements();
     if cfg.self_forcing_prob > 0.0 {
-        let mut no_sf_cfg = cfg.clone();
-        no_sf_cfg.self_forcing_prob = 0.0;
-        let sum_no_sf =
-            new_world_tr(mcfg_copy, 999, train_ds, None, no_sf_cfg, None).unwrap().run(None, None).unwrap();
-        assert_ne!(
-            sum_a.epoch_reports[0].train_loss.total.to_bits(),
-            sum_no_sf.epoch_reports[0].train_loss.total.to_bits(),
-            "{tag} Self-Forcing must take effect before checkpoint"
-        );
-        assert_ne!(
-            sum_b2.epoch_reports[0].train_loss.total.to_bits(),
-            sum_no_sf.epoch_reports[1].train_loss.total.to_bits(),
-            "{tag} Self-Forcing must take effect after checkpoint"
-        );
+        assert!(tb2_sf > 0, "{tag} Self-Forcing must replace at least one context frame after checkpoint");
+        assert_eq!(ta.self_forcing_replacements(), tb1_sf + tb2_sf);
+    } else {
+        assert_eq!(tb2_sf, 0);
+        assert_eq!(ta.self_forcing_replacements(), 0);
     }
     for (a, b) in sum_a.epoch_reports.iter().zip(sum_b1.epoch_reports.iter().chain(&sum_b2.epoch_reports)) {
         assert_eq!(a.epoch, b.epoch);

@@ -125,7 +125,7 @@ pub(in crate::train) fn compute_omni_bptt_microbatch(
     batch: &SequenceBatch,
     opts: OmniBpttOptions,
     rng: &mut Rng,
-) -> Result<(Tensor, OmniLossTensors, u64)> {
+) -> Result<(Tensor, OmniLossTensors, u64, u64)> {
     let bptt_steps = opts.bptt_steps;
     let device = opts.device;
     let mcfg = model.config();
@@ -161,6 +161,7 @@ pub(in crate::train) fn compute_omni_bptt_microbatch(
     let mut sum_done: Option<Tensor> = None;
     let mut sum_ap: Option<Tensor> = None;
     let mut pseudo_boxes_generated = 0u64;
+    let mut self_forcing_replacements = 0u64;
     // Reuse step `k`'s resolved `(next_boxes, next_is_pseudo)` as step `k + 1`'s `(cur_boxes, cur_is_pseudo)`
     // because slot `l - 1` of step `k + 1`'s clean context is identical to step `k`'s clean `x1`.
     type CarrySlotBoxes = (Option<Vec<Vec<folo_data::world::FrameBox>>>, Option<Vec<bool>>);
@@ -245,6 +246,8 @@ pub(in crate::train) fn compute_omni_bptt_microbatch(
                     }
                     prev_sf_n3 = next_n3;
                     if !selected_lanes.is_empty() {
+                        self_forcing_replacements =
+                            self_forcing_replacements.saturating_add(selected_lanes.len() as u64);
                         prev_has_sf = true;
                     } else if bnd_lanes.len() == b {
                         prev_has_sf = false;
@@ -416,7 +419,7 @@ pub(in crate::train) fn compute_omni_bptt_microbatch(
     }
 
     let inv_k = 1.0f32 / (bptt_steps as f32);
-    with_autocast(false, || -> Result<(Tensor, OmniLossTensors, u64)> {
+    with_autocast(false, || -> Result<(Tensor, OmniLossTensors, u64, u64)> {
         let scale = |t: Option<Tensor>| -> Result<Option<Tensor>> {
             match t {
                 Some(v) if bptt_steps > 1 => Ok(Some(v.mul_scalar(inv_k)?)),
@@ -441,7 +444,7 @@ pub(in crate::train) fn compute_omni_bptt_microbatch(
             action_prior: scale(sum_ap)?,
             temporal_prior: None,
         };
-        Ok((avg_tot, packed, pseudo_boxes_generated))
+        Ok((avg_tot, packed, pseudo_boxes_generated, self_forcing_replacements))
     })
 }
 
