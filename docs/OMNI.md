@@ -403,6 +403,20 @@ projection (**319.3 FPS** F16 with `fusion=ON, ant=ON`), `set_emit_anticipated(b
 speculative null-action next-frame decoding (**464.4 FPS** F16 with `rd=OFF`), plus O(1)-forked multi-step
 `anticipate(&actions)` returning `Vec<AnticipatedStep>` without mutating live stream state.
 
+Both `TemporalDetectEngine` and `OmniReflexRunner` also support an opt-in streaming scene-cut auto-reset guard via
+`with_scene_cut_guard(SceneCutGuardConfig::recommended())` / `set_scene_cut_guard(...)` (disabled by default, skipping
+pixel reads and heap allocations for bit-identical outputs). Powered by `StreamCutGuard`
+(`crates/folo-omni/src/engine/cut_guard.rs`), it scores consecutive RGB24 frames directly on CPU (normalised L1 delta,
+3×16-bin RGB marginal histogram total-variation distance, deterministic 8-frame rolling median adaptive ratio,
+`min_shot_len` flash cooldown, and optional `reset_on_resolution_change`) with zero GPU syncs and transactional
+`evaluate`/`commit` safety. When a hard cut triggers, temporal state (`context`, `memory`, `pending_prior`, `prev_n3`,
+cached reflex priors) is cleared before the post-cut frame executes (taking the shared eager cold-start path on the cut
+frame on `TemporalDetectEngine`, while subsequent frames resume GPU `ForwardPlans` replays) so its output matches a
+freshly `reset()` engine bit-for-bit; `OmniReflexRunner` also supports switching to a matching-resolution model across
+resolution boundaries (whereas `TemporalDetectEngine` rejects frames whose resolution differs from its bound model) and
+provides `observe_external_frame(&frame)` for dual-rate System-2 → System-1 handoffs without spurious cuts on the next
+reflex tick. Inspect events via `last_scene_cut()` and `scene_cut_count()`.
+
 ### `BatchedOmniRolloutEngine` (parallel counterfactual branches)
 Evaluates `B` counterfactual action trajectories in a single batched GPU pass with `ForwardPlans::run_many`, Common
 Random Numbers (`BatchedNoiseMode::Shared`, default) or independent noise, cached `prev_n3` propagated across both

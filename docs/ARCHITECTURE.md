@@ -340,8 +340,9 @@ the reverse direction, `FuturePyramidAdapter` projects the dynamics bottleneck i
 by `OmniDetectHead` or blended into current neck features through the zero-init `PredictiveFusionGate`. Implements
 `folo_world::WorldModel` for drop-in `RolloutEngine` interop and serialises to unified `.folo` (`folo.task = "omni"`)
 containers. On top of the models, `engine/` provides `OmniRolloutEngine` (once-per-step perception extraction compiled
-into cached `folo_gpu::ForwardPlans::run_many` plans), `TemporalDetectEngine` (GPU-plan-compiled streaming prior-fused
-detection with `set_emit_anticipated(false)` fast path and O(1)-forked `anticipate`), and `BatchedOmniRolloutEngine`
+into cached `folo_gpu::ForwardPlans::run_many` plans), `TemporalDetectEngine` (GPU-plan-compiled streaming prior-fused detection with `set_emit_anticipated(false)` fast path,
+O(1)-forked `anticipate`, and opt-in `cut_guard` auto-reset via `StreamCutGuard`), `OmniReflexRunner` (zero-dynamics
+60+ Hz System-1 reflex runner with opt-in `StreamCutGuard` and `observe_external_frame`), and `BatchedOmniRolloutEngine`
 (`B`-branch counterfactual rollouts with on-device `select_branches`, 100% plan replays, and single-pass batched
 `FuturePyramid` detection decoding), `detect_image_tta` (multi-scale centered-crop & horizontal-flip Test-Time
 Augmentation with crop-visibility-aware Weighted Box Fusion), and `diverse_rollout` (`sample_diverse_noise`,

@@ -49,6 +49,7 @@ batched rollouts, and Object-Aware GPU MPC planning inside a single pure GroupNo
     physics priors via `PredictiveFusionGate` (with `use_predictive_fusion`, `emit_anticipated`, and
     `emit_reward_done` A/B toggles), opt-in `TemporalPersistenceConfig` (fused neck feedback into `prev_n3` /
     `prepared_prior` plus zero-sync host `PersistentObjectSlot` coasting & re-identification across 5–30s occlusions),
+    opt-in CPU RGB24 scene-cut auto-reset (`with_scene_cut_guard` / `SceneCutGuardConfig::recommended()`),
     decoder-skipping action transitions (and memory-only bottleneck early exit when `use_predictive_fusion = false` or
     `emit_reward_done = false`), split-stage GPU `ForwardPlans::run_many` (`detect_plans` + `dynamics_plans`) + single
     `download_many` execution avoiding 256 MiB plan refusals and eviction thrashing at high resolutions, O(1)-forked
@@ -62,7 +63,8 @@ batched rollouts, and Object-Aware GPU MPC planning inside a single pure GroupNo
   - **`OmniReflexRunner`**: zero-weight-duplication, single-plan 60+ Hz reflex runtime (System-1) compiling
     `u8 RGB -> [-1,1] -> encoder -> neck -> optional cached PredictiveFusionGate -> detect_head + GPU candidates ->
     GeoSpatial RL features -> OmniActorCritic` into one cached `ForwardPlans::run_many` command list and one
-    `download_many` readback with zero dynamics UNet compute and zero duplicate encoder passes.
+    `download_many` readback with zero dynamics UNet compute, zero duplicate encoder passes, and opt-in
+    `with_scene_cut_guard` auto-reset on scene cuts or resolution switches.
   - **`BatchedOmniRolloutEngine`**: evaluates `B` parallel counterfactual trajectories in split cached GPU
     `ForwardPlans` (`perception_plans` + dynamics `plans` + `future_head_plans` so F32 `B = 16` stays well under the
     256 MiB plan cap with 100% replays), sharing `B = 1` root-step perception across all `B` branches after broadcast
@@ -192,6 +194,7 @@ batched rollouts, and Object-Aware GPU MPC planning inside a single pure GroupNo
 | [src/model/latent.rs](src/model/latent.rs) | `LatentOmniModel` (`FoloOmniModel` + `WorldVae` `SpatialCodec`) |
 | [src/model/mod.rs](src/model/mod.rs) | `FoloOmniModel`, `OmniVelocityOutput`, `Module` & `WorldModel` impls |
 | [src/engine/mod.rs](src/engine/mod.rs) | `OmniModel` trait (`FoloOmniModel` & `LatentOmniModel`) and engine re-exports |
+| [src/engine/cut_guard.rs](src/engine/cut_guard.rs) | Opt-in `wasm32`-clean CPU RGB24 scene-cut detector (`SceneCutGuardConfig`, `SceneCutEvent`, `CutEvaluation`, `StreamCutGuard`) with transactional `evaluate`/`commit` and resolution-change reset |
 | [src/engine/helpers.rs](src/engine/helpers.rs) | Shared tensor tiling, action-history, codec, `wasm32` guard, and state-validation helpers |
 | [src/engine/preprocess.rs](src/engine/preprocess.rs) | `OmniResizePolicy` (`Strict` / `Letterbox` / `Stretch`) arbitrary-resolution frame preprocessing and `Letterbox::unmap_xyxy` box unmapping |
 | [src/engine/sampler.rs](src/engine/sampler.rs) | `sample_next_frame_omni` (hoisted `PreparedObjectPrior` + last-step reward/done + Euler/Midpoint/Heun + CFG + rescale + calibrated `t <= 0.5` `FuturePyramid`) |
@@ -294,6 +297,7 @@ batched rollouts, and Object-Aware GPU MPC planning inside a single pure GroupNo
 | [tests/realworld/resolution_scaling.rs](tests/realworld/resolution_scaling.rs) | SPD stem + windowed 2-D RoPE attention (`grad_check`, non-square, `.folo` round-trip), decoupled `pixel_perception` `d4` latent dynamics, and `1920×1080` / `1280×720` letterbox/unletterbox streaming tests |
 | [tests/realworld/risk_averse_planner.rs](tests/realworld/risk_averse_planner.rs) | Deterministic tests for risk-averse `OmniPlanner`: 2-critic ensemble disagreement LCB & reliability gating, conservative `Avoid` vs attenuated `Approach`/`AlignAxis`/`KeepVisible` safety asymmetry, multi-replica flow uncertainty LCB, and legacy serde defaults |
 | [tests/realworld/sample_efficiency.rs](tests/realworld/sample_efficiency.rs) | End-to-end passive import + detector pseudo-labeling (`FoloV2Model` & `FoloOmniModel` teachers, temporal IoU filter, `Joint` smoke), stage-safe `vision_transfer` + `LazyAlignHead` + BN-bias preservation, and `OmniAdaptScope` bitwise freeze & resume tests |
+| [tests/realworld/scene_cut_guard.rs](tests/realworld/scene_cut_guard.rs) | Integration tests for `StreamCutGuard`, `SceneCutGuardConfig`, and opt-in streaming auto-reset across `TemporalDetectEngine` and `OmniReflexRunner` (pixel, latent, CPU, GPU plans, cooldown, resolution changes, transactional error safety) |
 | [tests/realworld/teacher_distill/mod.rs](tests/realworld/teacher_distill/mod.rs), [resume_and_mixed.rs](tests/realworld/teacher_distill/resume_and_mixed.rs) | Integration tests for `VisionTeacherConfig`, `FrozenVisionTeacher` (`pseudo_label_batch` normalization, remapping, filtering, isolation, determinism), zero-manual-label `OmniTrainer` training + BPTT, `override_ground_truth` GT preservation, teacher checkpoint fingerprint resume, mixed-batch per-row weighting, Self-Forcing, and GPU F16 AMP |
 | [tests/realworld/temporal_memory.rs](tests/realworld/temporal_memory.rs) | `MemoryWriteGate` zero-init & finite-diff `grad_check`, multi-timescale `.folo` backward-compat round-trips, fused neck feedback parity, and 300-frame full-occlusion `PersistentObjectSlot` survival & re-ID |
 | [tests/realworld/tiled_detect.rs](tests/realworld/tiled_detect.rs) | SAHI tiled high-resolution detection tests: landscape/portrait tile coverage & unmapping, small-image fast path, batched vs unbatched parity, `FoloOmniModel` & `LatentOmniModel` e2e, IoS/IoU merging, validation, determinism, and GPU parity |

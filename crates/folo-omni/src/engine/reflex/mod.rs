@@ -31,6 +31,7 @@ use crate::rl::{OmniActorCritic, OmniActorCriticConfig, OmniPolicyDist};
 use crate::uncertainty::surprise::{SurpriseTracker, fuse_neck_with_reliability_eager, image_frame_energy};
 use crate::uncertainty::{FusionReliabilityPolicy, PredictiveUncertainty};
 
+use super::cut_guard::{SceneCutEvent, SceneCutGuardConfig, StreamCutGuard};
 use super::helpers::{check_wasm_gpu_readback, encode_single_frame, ensure_tight_dense};
 use super::preprocess::{OmniResizePolicy, prepare_frame_for_policy, unmap_detections};
 use super::tracker::{OmniTrackConfig, OmniTracker};
@@ -76,14 +77,15 @@ pub struct OmniReflexRunner {
     pub(super) plans: ForwardPlans,
     plans_enabled: AtomicBool,
     pub(super) prev_n3: Option<Tensor>,
-    cached_prior: Option<FuturePyramid>,
-    cached_memory: Option<Tensor>,
+    pub(super) cached_prior: Option<FuturePyramid>,
+    pub(super) cached_memory: Option<Tensor>,
     zero_memory: Option<Tensor>,
     pub(super) tracker: Option<OmniTracker>,
     pub(super) reliability_policy: FusionReliabilityPolicy,
     pub(super) surprise_tracker: SurpriseTracker,
-    prior_age_frames: u64,
+    pub(super) prior_age_frames: u64,
     frame_index: u64,
+    cut_guard: StreamCutGuard,
 }
 
 impl OmniReflexRunner {
@@ -107,6 +109,7 @@ impl OmniReflexRunner {
             surprise_tracker: SurpriseTracker::new(),
             prior_age_frames: 0,
             frame_index: 0,
+            cut_guard: StreamCutGuard::disabled(),
         })
     }
 
@@ -212,7 +215,34 @@ impl OmniReflexRunner {
         self.nms = nms;
     }
 
-    /// Clear temporal `prev_n3`, cached world prior/memory, tracker state, and reset `frame_index` to `0`.
+    /// Builder-style setter validating and enabling/configuring the opt-in streaming scene-cut guard.
+    pub fn with_scene_cut_guard(mut self, cfg: SceneCutGuardConfig) -> Result<Self> {
+        self.set_scene_cut_guard(cfg)?;
+        Ok(self)
+    }
+
+    /// Validate and update the active [`SceneCutGuardConfig`].
+    pub fn set_scene_cut_guard(&mut self, cfg: SceneCutGuardConfig) -> Result<()> {
+        self.cut_guard.set_config(cfg)
+    }
+
+    /// Active [`SceneCutGuardConfig`].
+    pub fn scene_cut_guard_config(&self) -> &SceneCutGuardConfig {
+        self.cut_guard.config()
+    }
+
+    /// Scene-cut event triggered on the most recent committed step, if any.
+    pub fn last_scene_cut(&self) -> Option<SceneCutEvent> {
+        self.cut_guard.last_cut()
+    }
+
+    /// Total automatic scene-cut resets triggered since creation or the last manual [`Self::reset`].
+    pub fn scene_cut_count(&self) -> usize {
+        self.cut_guard.cut_count()
+    }
+
+    /// Clear temporal `prev_n3`, cached world prior/memory, tracker state, scene-cut history/counters,
+    /// and reset `frame_index` to `0`.
     pub fn reset(&mut self) {
         self.prev_n3 = None;
         self.cached_prior = None;
@@ -223,6 +253,7 @@ impl OmniReflexRunner {
         self.prior_age_frames = 0;
         self.surprise_tracker.reset();
         self.frame_index = 0;
+        self.cut_guard.reset();
     }
 
     /// Push refreshed System-2 [`FuturePyramid`] and recurrent spatial `memory` handles into the
@@ -319,6 +350,27 @@ impl OmniReflexRunner {
             .map_or_else(Vec::new, |trk| trk.update(detections, next_anticipated, frame_size))
     }
 
+    /// Frame-aware System-2 → System-1 handoff: advances the scene-cut guard and `frame_index` on
+    /// an externally processed `frame` (clearing stale cached `prev_n3`/`cached_prior`/`cached_memory`
+    /// if a cut occurred) BEFORE the caller installs the fresh System-2 prior and `prev_n3`.
+    pub fn observe_external_frame(&mut self, frame: &Image) -> Result<Option<SceneCutEvent>> {
+        let eval = self.cut_guard.evaluate_at(frame, self.frame_index)?;
+        let ev = eval.event();
+        if ev.is_some() {
+            self.prev_n3 = None;
+            self.cached_prior = None;
+            self.cached_memory = None;
+            self.prior_age_frames = 0;
+            self.surprise_tracker.reset();
+            if let Some(ref mut trk) = self.tracker {
+                trk.reset();
+            }
+        }
+        self.cut_guard.commit(frame, eval);
+        self.advance_external_frame();
+        Ok(ev)
+    }
+
     /// Execute one zero-dynamics reflex step on `frame` using borrowed `model` and optional `ac`.
     pub fn step<M: OmniModel>(
         &mut self,
@@ -340,19 +392,24 @@ impl OmniReflexRunner {
             validate_ac_compat(omni, actor_critic, device)?;
         }
 
+        let cut_eval = self.cut_guard.evaluate_at(frame, self.frame_index)?;
+        let clear_temporal = cut_eval.is_cut();
+
         let mut out = if !device.is_cpu()
             && self.plans_enabled.load(Ordering::Relaxed)
             && can_use_gpu_candidate_decode(device, &self.nms, self.iou_alpha, &omni.detect_head)
-            && let Some(out) = self.step_gpu_planned(model, ac, &prepared_frame)?
+            && let Some(out) = self.step_gpu_planned(model, ac, &prepared_frame, clear_temporal)?
         {
             out
         } else {
-            self.step_eager(model, ac, &prepared_frame)?
+            self.step_eager(model, ac, &prepared_frame, clear_temporal)?
         };
         unmap_detections(&mut out.detections, lb.as_ref());
+        self.cut_guard.commit(frame, cut_eval);
         Ok(out)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn resolve_memory_input(
         &mut self,
         omni: &FoloOmniModel,
@@ -361,6 +418,7 @@ impl OmniReflexRunner {
         dtype: DType,
         h_op: usize,
         w_op: usize,
+        ignore_cached: bool,
     ) -> Result<Option<Tensor>> {
         let mem_ch = omni.config().memory_channels;
         if ac.is_none() || mem_ch == 0 {
@@ -369,7 +427,7 @@ impl OmniReflexRunner {
         let h_mem = (h_op / 8).max(1);
         let w_mem = (w_op / 8).max(1);
         let exp_dims = [1, mem_ch, h_mem, w_mem];
-        if let Some(ref mem) = self.cached_memory {
+        if !ignore_cached && let Some(ref mem) = self.cached_memory {
             ensure_omni!(
                 mem.device() == device && mem.dims() == exp_dims,
                 "OmniReflexRunner: cached memory ({:?}, {:?}) incompatible with expected ({exp_dims:?}, {device:?})",
@@ -448,6 +506,7 @@ impl OmniReflexRunner {
         model: &M,
         ac: Option<&OmniActorCritic>,
         frame: &Image,
+        clear_temporal: bool,
     ) -> Result<ReflexOutput> {
         let omni = model.omni_model();
         let device = omni.device();
@@ -466,15 +525,15 @@ impl OmniReflexRunner {
         } else {
             encode_single_frame(model, frame, device, dtype, "OmniReflexRunner::step")?
         };
-        let stale_prior = self.is_prior_stale(omni);
-        let prior_in = if stale_prior {
+        let stale_prior = !clear_temporal && self.is_prior_stale(omni);
+        let prior_in = if clear_temporal || stale_prior {
             None
         } else {
             self.resolve_prior_input(omni, device, dtype, h_percept, w_percept)?
         };
         let fe = self.reliability_policy.enabled.then(|| image_frame_energy(frame));
-        let mem_in = self.resolve_memory_input(omni, ac, device, dtype, h_dyn, w_dyn)?;
-        let prev_n3_in = if ac.is_some() {
+        let mem_in = self.resolve_memory_input(omni, ac, device, dtype, h_dyn, w_dyn, clear_temporal)?;
+        let prev_n3_in = if ac.is_some() && !clear_temporal {
             self.resolve_prev_n3_input(omni, device, dtype, h_percept, w_percept)?
         } else {
             None
@@ -524,6 +583,15 @@ impl OmniReflexRunner {
                 Ok((detections, next_n3, scores_opt, val_opt, is_q, used_prior, uncertainty))
             })?;
 
+        if clear_temporal {
+            self.cached_prior = None;
+            self.cached_memory = None;
+            self.prior_age_frames = 0;
+            self.surprise_tracker.reset();
+            if let Some(ref mut trk) = self.tracker {
+                trk.reset();
+            }
+        }
         self.prev_n3 = next_n3;
         let tracks = self
             .tracker
