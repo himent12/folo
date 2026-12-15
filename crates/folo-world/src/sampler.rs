@@ -342,12 +342,16 @@ pub fn sample_next_frame_from_noise_with_memory<W: WorldModel + ?Sized>(
 
     // Retain the ordinary path for differentiable solves and single-forward sampling.
     let repeated = cfg.num_steps > 1 || cfg.solver == OdeSolver::Midpoint || null_action.is_some();
-    let mut solve = (repeated && !folo_core::is_grad_enabled()).then(SolveCache::default);
+    let mut solve = if repeated && !folo_core::is_grad_enabled() {
+        model.native_sampler().map(|backbone| (backbone, SolveCache::default()))
+    } else {
+        None
+    };
     let mut eval = |x_t: &Tensor, t: &Tensor, last: bool| -> Result<VelocityOutput> {
         let mut pair = null_action.as_ref().map(|_| EvaluationCache::default());
         let mut predict = |action: &Tensor, null: bool| {
-            if let Some(cache) = &mut solve {
-                model.predict_velocity_for_sampling(VelocityRequest {
+            if let Some((backbone, cache)) = &mut solve {
+                backbone.predict(VelocityRequest {
                     x_t,
                     context,
                     t,

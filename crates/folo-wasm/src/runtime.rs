@@ -84,6 +84,9 @@ impl<W: WorldModel + 'static> WorldModel for SharedModel<W> {
     ) -> folo_world::Result<VelocityOutput> {
         self.0.predict_velocity_with_memory(x_t, context, t, tau, action, memory)
     }
+    fn native_sampler(&self) -> Option<folo_world::NativeSampler<'_>> {
+        self.0.native_sampler()
+    }
     fn supports_action_history(&self) -> bool {
         self.0.supports_action_history()
     }

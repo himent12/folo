@@ -315,13 +315,13 @@ impl WorldModel for FlowWorldModel {
         self.forward_velocity(VelocityRequest::single(x_t, context, t, tau, action, memory))
     }
 
-    fn predict_velocity_for_sampling(&self, req: VelocityRequest<'_>) -> Result<VelocityOutput> {
-        self.forward_velocity(req)
+    fn native_sampler(&self) -> Option<super::NativeSampler<'_>> {
+        Some(super::NativeSampler::Unet(self))
     }
 }
 
 impl FlowWorldModel {
-    fn forward_velocity(&self, mut req: VelocityRequest<'_>) -> Result<VelocityOutput> {
+    pub(super) fn forward_velocity(&self, mut req: VelocityRequest<'_>) -> Result<VelocityOutput> {
         let VelocityRequest { x_t, context, memory, .. } = req;
         let c_z = self.config.latent_channels;
         let (b, h, w) = validate_xt_and_context(
@@ -338,7 +338,7 @@ impl FlowWorldModel {
         let ckpt = self.config.grad_checkpoint;
         let cond = req.condition(&self.cond_embed, b)?;
 
-        let mut feat = req.stem(&self.in_conv)?;
+        let mut feat = req.stem(&self.in_conv, Ok)?;
 
         let mut skips = Vec::with_capacity(4);
         for lvl in &self.down_levels {

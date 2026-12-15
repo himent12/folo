@@ -337,9 +337,12 @@ with `FrameNormalize::NegOneToOne` for pixel-space runs, or `LatentEpisodeCache`
     `(T(t) + U(tau)) + A(a)`, preserving floating-point addition order. Heun can visit the same time
     with a different state, so every new evaluation gets a fresh stem.
   - [Scratch tensors](../crates/folo-world/src/model/sampling.rs) live inside a single sampler call.
-    CFG retains one extra stem activation while evaluating the pair. No model parameters or checkpoint
+    CFG retains one stem until the null branch consumes it. For DiT, this includes the token layout
+    conversion after patch embedding. No model parameters or checkpoint
     fields change. Training, differentiable solves and single-forward sampling use the ordinary path.
-    Custom `WorldModel` implementations inherit a full-forward default for `predict_velocity_for_sampling`.
+    A solve selects one `WorldModel::native_sampler` before it creates its caches. The CLI planner and
+    browser rollout wrappers delegate to their single native model. Custom models keep full forwards by
+    default. A router that can select a different backbone for each branch must keep that default.
 - **Zero-upload GPU execution (discrete actions):** Timesteps `t_k`, context noise `tau`, and CFG null
   actions are created with on-device `Tensor::full_with` / `Tensor::zeros_with`, initial noise `z0` is
   generated on-device via Philox `Tensor::randn_on` (or `Tensor::zeros_with` when `deterministic_init = true`),
@@ -547,21 +550,19 @@ warmup, input generation, readback and environment state updates.
 
 | Model | Precision | Heads | Solver | Full ms | Factored ms | Speedup | GPU operations |
 |---|---|---|---|---:|---:|---:|---:|
-| UNet-N | F32 | No | Euler × 4 | 4.794 | 4.640 | 1.033× | 706 → 658 |
-| DiT-N | F32 | No | Euler × 4 | 5.710 | 5.498 | 1.039× | 618 → 570 |
-| UNet-N | F32 | Yes | Euler × 4 | 5.212 | 4.737 | 1.100× | 778 → 676 |
-| UNet-N | F32 | Yes | Midpoint × 2 | 10.629 | 9.348 | 1.137× | 1555 → 1252 |
-| DiT-N | F32 | Yes | Euler × 4 | 6.367 | 5.655 | 1.126× | 670 → 583 |
-| DiT-N | F32 | Yes | Midpoint × 2 | 12.372 | 10.715 | 1.155× | 1339 → 1071 |
-| UNet-N | F16 | No | Euler × 4 | 4.699 | 4.586 | 1.025× | 730 → 673 |
-| DiT-N | F16 | No | Euler × 4 | 5.726 | 5.499 | 1.041× | 642 → 585 |
-| UNet-N | F16 | Yes | Euler × 4 | 5.071 | 4.658 | 1.089× | 810 → 693 |
-| UNet-N | F16 | Yes | Midpoint × 2 | 10.003 | 8.848 | 1.131× | 1619 → 1269 |
-| DiT-N | F16 | Yes | Euler × 4 | 6.227 | 5.620 | 1.108× | 698 → 599 |
-| DiT-N | F16 | Yes | Midpoint × 2 | 12.594 | 10.663 | 1.181× | 1395 → 1087 |
+| UNet-N | F32 | No | Euler × 4 | 4.813 | 4.650 | 1.035× | 706 → 658 |
+| DiT-N | F32 | No | Euler × 4 | 5.742 | 5.466 | 1.050× | 618 → 570 |
+| UNet-N | F32 | Yes | Euler × 4 | 5.162 | 4.778 | 1.080× | 778 → 676 |
+| UNet-N | F32 | Yes | Midpoint × 2 | 10.512 | 9.245 | 1.137× | 1555 → 1252 |
+| DiT-N | F32 | Yes | Euler × 4 | 6.207 | 5.623 | 1.104× | 670 → 583 |
+| DiT-N | F32 | Yes | Midpoint × 2 | 12.543 | 11.020 | 1.138× | 1339 → 1067 |
+| UNet-N | F16 | No | Euler × 4 | 4.819 | 4.599 | 1.048× | 730 → 673 |
+| DiT-N | F16 | No | Euler × 4 | 5.768 | 5.456 | 1.057× | 642 → 585 |
+| UNet-N | F16 | Yes | Euler × 4 | 5.098 | 4.669 | 1.092× | 810 → 693 |
+| UNet-N | F16 | Yes | Midpoint × 2 | 10.277 | 8.980 | 1.144× | 1619 → 1269 |
+| DiT-N | F16 | Yes | Euler × 4 | 6.398 | 5.670 | 1.128× | 698 → 599 |
+| DiT-N | F16 | Yes | Midpoint × 2 | 12.730 | 10.746 | 1.185× | 1395 → 1083 |
 
-An earlier run of the same graphs gave 1.025–1.035× for Euler without heads, 1.080–1.135× for
-Euler with heads and 1.131–1.204× for guided Midpoint with heads. The traced counts were unchanged.
 The maximum absolute difference was zero for raw and clamped frames and all enabled heads.
 These measurements test numerical agreement and sampler latency on fixed inputs. They do not
 measure trained rollout quality. Effects vary with GPU load and the fraction of time spent in

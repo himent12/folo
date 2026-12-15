@@ -253,13 +253,13 @@ impl WorldModel for DiTWorldModel {
         self.forward_velocity(VelocityRequest::single(x_t, context, t, tau, action, memory))
     }
 
-    fn predict_velocity_for_sampling(&self, req: VelocityRequest<'_>) -> Result<VelocityOutput> {
-        self.forward_velocity(req)
+    fn native_sampler(&self) -> Option<super::NativeSampler<'_>> {
+        Some(super::NativeSampler::Dit(self))
     }
 }
 
 impl DiTWorldModel {
-    fn forward_velocity(&self, mut req: VelocityRequest<'_>) -> Result<VelocityOutput> {
+    pub(super) fn forward_velocity(&self, mut req: VelocityRequest<'_>) -> Result<VelocityOutput> {
         let VelocityRequest { x_t, context, memory, t, tau, .. } = req;
         let c_z = self.config.base.latent_channels;
         let p = self.config.patch_size;
@@ -294,8 +294,9 @@ impl DiTWorldModel {
         let cond = req.condition(&self.cond_embed, b)?;
 
         // Patchify `[B, C_z * (1 + L), H, W] -> [B, D, H_p, W_p] -> [B, N, D]`.
-        let grid = req.stem(&self.patch_embed)?;
-        let mut tokens = grid.reshape([b, d, n_tokens])?.transpose(1, 2)?.contiguous()?;
+        let mut tokens = req.stem(&self.patch_embed, |grid| {
+            Ok(grid.reshape([b, d, n_tokens])?.transpose(1, 2)?.contiguous()?)
+        })?;
 
         let mid_idx = self.blocks.len().div_ceil(2);
         for blk in &self.blocks[..mid_idx] {

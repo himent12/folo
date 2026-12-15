@@ -27,8 +27,8 @@ pub use dit::{
 };
 pub use latent::LatentFlowWorldModel;
 pub use memory::SpatialMemoryCell;
-pub use sampling::VelocityRequest;
-pub(crate) use sampling::{EvaluationCache, SolveCache};
+pub use sampling::NativeSampler;
+pub(crate) use sampling::{EvaluationCache, SolveCache, VelocityRequest};
 pub use unet::FlowWorldModel;
 #[cfg(not(target_arch = "wasm32"))]
 pub use value_head::inspect_world_value_head_meta;
@@ -101,11 +101,11 @@ pub trait WorldModel: Module {
         self.predict_velocity(x_t, context, t, tau, action)
     }
 
-    /// Evaluate one branch of a no-grad ODE solve. The sampler only consumes auxiliary
-    /// predictions from the last conditioned call. Custom models can keep the default
-    /// to run their ordinary forward at every evaluation.
-    fn predict_velocity_for_sampling(&self, req: VelocityRequest<'_>) -> Result<VelocityOutput> {
-        self.predict_velocity_with_memory(req.x_t, req.context, req.t, req.tau, req.action, req.memory)
+    /// Opt into a single native backbone for the entire no-grad solve. Only transparent
+    /// wrappers that always use that backbone should delegate this method. A model that
+    /// routes or changes any request should keep the default full forwards.
+    fn native_sampler(&self) -> Option<NativeSampler<'_>> {
+        None
     }
 
     /// Whether this model accepts `context_len`-step action histories (`[B, L]` discrete or
@@ -379,11 +379,8 @@ macro_rules! impl_latent_world_model {
                 self.$field.predict_velocity_with_memory(x_t, context, t, tau, action, memory)
             }
 
-            fn predict_velocity_for_sampling(
-                &self,
-                req: crate::model::VelocityRequest<'_>,
-            ) -> crate::error::Result<crate::model::VelocityOutput> {
-                self.$field.predict_velocity_for_sampling(req)
+            fn native_sampler(&self) -> Option<crate::model::NativeSampler<'_>> {
+                self.$field.native_sampler()
             }
         }
     };

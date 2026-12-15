@@ -73,10 +73,10 @@ pub use model::inspect_world_value_head_meta;
 pub use model::{
     AdaGnResBlock, BottleneckAttnBlock, CondEmbed, DEFAULT_DIT_MLP_RATIO, DEFAULT_VALUE_MAX_SYMLOG,
     DEFAULT_VALUE_NUM_BINS, DiTBlock, DiTRewardDoneHead, DiTScale, DiTWorldConfig, DiTWorldModel,
-    FlowWorldModel, LatentDiTWorldModel, LatentFlowWorldModel, RewardDoneHead, SpatialMemoryCell, SwiGluFfn,
-    SymlogTwoHot, VelocityOutput, WORLD_VALUE_FAMILY, WORLD_VALUE_FORMAT_SPEC, WORLD_VALUE_TASK, WorldModel,
-    WorldValueHead, WorldValueHeadConfig, WorldValueHeadMeta, symexp, symexp_f32, symlog, symlog_f32,
-    world_value_task_kind,
+    FlowWorldModel, LatentDiTWorldModel, LatentFlowWorldModel, NativeSampler, RewardDoneHead,
+    SpatialMemoryCell, SwiGluFfn, SymlogTwoHot, VelocityOutput, WORLD_VALUE_FAMILY, WORLD_VALUE_FORMAT_SPEC,
+    WORLD_VALUE_TASK, WorldModel, WorldValueHead, WorldValueHeadConfig, WorldValueHeadMeta, symexp,
+    symexp_f32, symlog, symlog_f32, world_value_task_kind,
 };
 pub use planner::{
     BranchScoreContext, BranchScorer, PlanResult, PlannerConfig, PlannerKind, StepScore,

@@ -17,7 +17,9 @@ use crate::common::{bits, f32s, randomize_zero_init_layers, tiny_cfg, tiny_dit_c
 fn check(model: impl WorldModel, action: Tensor) {
     let _guard = no_grad();
     randomize_zero_init_layers(&model, 11, 0.04);
+    assert!(model.native_sampler().is_some());
     let reference = FullForward(model);
+    assert!(reference.native_sampler().is_none());
     let mut rng = Rng::seed(99);
     let ctx = Tensor::randn([2, 6, 8, 8], 0.0, 0.35, &mut rng);
     let z0 = Tensor::randn([2, 3, 8, 8], 0.0, 1.0, &mut rng);
@@ -68,6 +70,79 @@ fn dit_continuous_history_and_memory_match_full_forwards() {
     cfg.base.action = WorldActionConfig::Continuous { dim: 2 };
     let model = DiTWorldModel::new(cfg, &mut Rng::seed(43)).unwrap();
     check(model, Tensor::randn([2, 2, 2], 0.0, 0.4, &mut Rng::seed(63)));
+}
+
+#[test]
+fn latent_wrappers_select_their_single_native_backbone() -> folo_world::Result<()> {
+    use crate::common::tiny_vae;
+    use folo_world::{LatentDiTWorldModel, LatentFlowWorldModel, NativeSampler};
+
+    let mut rng = Rng::seed(120);
+    let unet = FlowWorldModel::new(tiny_cfg(32, 2, 3).with_latent_channels(4), &mut rng)?;
+    let dit =
+        DiTWorldModel::new(tiny_dit_cfg(32, 2, 3).with_patch_size(2).with_latent_channels(4), &mut rng)?;
+    let unet = LatentFlowWorldModel::new(unet, tiny_vae(4, 4, 9))?;
+    let dit = LatentDiTWorldModel::new(dit, tiny_vae(4, 4, 9))?;
+    assert!(matches!(unet.native_sampler(), Some(NativeSampler::Unet(_))));
+    assert!(matches!(dit.native_sampler(), Some(NativeSampler::Dit(_))));
+    Ok(())
+}
+
+#[test]
+fn custom_router_can_use_a_different_backbone_for_the_null_branch() -> folo_world::Result<()> {
+    use folo_world::{VelocityOutput, WorldModelConfig};
+
+    struct Router(FlowWorldModel, FlowWorldModel);
+
+    impl folo_nn::Module for Router {
+        fn visit_children(&self, f: &mut dyn FnMut(&str, &dyn folo_nn::Module)) {
+            f("conditioned", &self.0);
+            f("null", &self.1);
+        }
+    }
+
+    impl WorldModel for Router {
+        fn config(&self) -> &WorldModelConfig {
+            self.0.config()
+        }
+
+        fn predict_velocity(
+            &self,
+            x: &Tensor,
+            context: &Tensor,
+            t: &Tensor,
+            tau: &Tensor,
+            action: &Tensor,
+        ) -> folo_world::Result<VelocityOutput> {
+            let branch = if action.to_vec::<u32>()?[0] == 5 { &self.1 } else { &self.0 };
+            branch.predict_velocity(x, context, t, tau, action)
+        }
+    }
+
+    let _guard = no_grad();
+    let mut rng = Rng::seed(283);
+    let cfg = tiny_cfg(8, 2, 5);
+    let router = Router(FlowWorldModel::new(cfg.clone(), &mut rng)?, FlowWorldModel::new(cfg, &mut rng)?);
+    randomize_zero_init_layers(&router.0, 22, 0.04);
+    randomize_zero_init_layers(&router.1, 24, 0.04);
+    assert!(router.native_sampler().is_none());
+    let action = Tensor::from_slice(&[2u32], [1])?;
+    let null = Tensor::from_slice(&[5u32], [1])?;
+    let ctx = Tensor::randn([1, 6, 8, 8], 0., 0.35, &mut rng);
+    let z0 = Tensor::randn([1, 3, 8, 8], 0., 1., &mut rng);
+    let config = SampleConfig::new(OdeSolver::Euler, 2).with_cfg_scale(1.7).with_context_noise_level(0.2);
+    let sample = sample_next_frame_from_noise_with_memory(&router, &ctx, &action, &z0, None, &config)?;
+    let tau = Tensor::from_slice(&[0.2f32], [1])?;
+    let mut x = z0;
+    for time in [0.0f32, 0.5] {
+        let t = Tensor::from_slice(&[time], [1])?;
+        let c = router.0.predict_velocity(&x, &ctx, &t, &tau, &action)?.velocity;
+        let u = router.1.predict_velocity(&x, &ctx, &t, &tau, &null)?.velocity;
+        assert_ne!(bits(&c), bits(&u));
+        x = x.add(&u.add(&c.sub(&u)?.mul_scalar(1.7)?)?.mul_scalar(0.5)?)?;
+    }
+    assert_eq!(bits(&x), bits(&sample.raw_frame));
+    Ok(())
 }
 
 #[test]
