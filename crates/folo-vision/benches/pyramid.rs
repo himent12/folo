@@ -1,4 +1,4 @@
-//! Paired CPU benchmark for the entry projections of the two FOLO-n top-down neck blocks.
+//! Paired CPU benchmark for FOLO-n downsampling and top-down neck projections.
 //! RAYON_NUM_THREADS=8 cargo bench -p folo-vision --bench pyramid
 //! Set FOLO_BENCH_WEIGHTS and FOLO_BENCH_IMAGES for a trained FOLO-n parity check.
 mod common;
@@ -47,24 +47,67 @@ fn measure() -> Result<()> {
         let (ref0, ref1) = (run(0)?.to_vec::<f32>()?, run(1)?.to_vec::<f32>()?);
         let neq = ref0.iter().zip(&ref1).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
         assert_eq!(neq, 0, "{c}+{h}->{o} at {x}x{y}");
-        let mut timings = [vec![], vec![]];
-        for r in 0..110 {
-            for i in [r % 2, 1 - r % 2] {
-                let t = Instant::now();
-                black_box(run(i)?);
-                if r >= 9 {
-                    timings[i].push(t.elapsed().as_secs_f64() * 1e6);
-                }
-            }
-        }
-        let [a, b] = timings.map(|mut ts| {
-            ts.sort_by(f64::total_cmp);
-            ts[ts.len() / 2]
-        });
+        let [a, b] = compare(run)?;
         println!("{c}+{h}->{o} at {x}x{y} {a:.2}us -> {b:.2}us {:.3}x", a / b);
+    }
+    for (c, o, h, w) in [
+        (16, 32, 320, 320),
+        (64, 64, 160, 160),
+        (128, 128, 80, 80),
+        (16, 32, 192, 320),
+        (64, 64, 96, 160),
+        (128, 128, 48, 80),
+        (64, 64, 80, 80),
+        (16, 32, 640, 640),
+        (64, 64, 320, 320),
+        (128, 128, 160, 160),
+    ] {
+        let x = Tensor::randn([1, c, h, w], 0., 0.5, &mut rng);
+        let weight = Tensor::randn([o, c, 3, 3], 0., 0.04, &mut rng);
+        let bias = Tensor::randn([o], 0., 0.3, &mut rng);
+        let p = Conv2dParams { stride: [2; 2], padding: [1; 2], ..Default::default() };
+        let fast = || folo_core::cpu::try_downsample_silu(&x, &weight, &bias);
+        let Some(y) = fast()? else {
+            println!("stride 2 {c}->{o} at {h}x{w} uses the ordinary convolution");
+            continue;
+        };
+        let run = |i| match i {
+            0 => x.conv2d_act(&weight, Some(&bias), &p, Some(UnaryOp::Silu)),
+            _ => Ok(fast()?.unwrap()),
+        };
+        let actual = y.to_vec::<f32>()?;
+        let baseline = run(0)?.to_vec::<f32>()?;
+        assert_eq!(actual.len(), baseline.len());
+        let mut max_error = 0f32;
+        for (&x, &y) in actual.iter().zip(&baseline) {
+            let err = (x - y).abs();
+            assert!(err < 3e-5 + 1e-5 * y.abs());
+            max_error = max_error.max(err);
+        }
+        let [a, b] = compare(run)?;
+        println!("stride 2 {c}->{o} at {h}x{w} {a:.2}us -> {b:.2}us {:.3}x max error {max_error:.3e}", a / b);
     }
     check_trained();
     Ok(())
+}
+
+fn compare(run: impl Fn(usize) -> Result<Tensor>) -> Result<[f64; 2]> {
+    let mut timings = [vec![], vec![]];
+    for r in 0..110 {
+        for i in [r % 2, 1 - r % 2] {
+            let t = Instant::now();
+            black_box(run(i)?);
+            if r >= 9 {
+                timings[i].push(t.elapsed().as_secs_f64() * 1e6);
+            }
+        }
+    }
+    let [a, b] = timings.map(|mut ts| {
+        ts.sort_by(f64::total_cmp);
+        ts[ts.len() / 2]
+    });
+
+    Ok([a, b])
 }
 
 // Tracing materializes the actual resize and concatenation. Compare both heads

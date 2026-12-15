@@ -29,6 +29,7 @@ are the order the project was built in; what is open is marked `[ ]` or `[~]`, m
 - [x] [DFL-Rank](notes/rank-decoder.md) scores localization quality after feedback. [Paired image views](notes/paired-views.md) match detections across scales with independent horizontal and vertical votes.
 - [x] inference round 2: pack-free CPU conv, GPU letterbox and candidate decode (#55)
 - [x] [FOLO-n CPU feature pyramid](CORE.md#concatenated-inputs-and-fused-convs) reuses coarse channel products in both top-down projections, saving 78.6 million multiply-accumulates per 640×640 image.
+- [x] [FOLO-n stride-two CPU convolutions](CORE.md#stride-two-inference-on-folo-n) share spatial products in three backbone layers, saving 180.2 million multiply-accumulates before transforms at 640×640.
 - [x] f16 whole-model inference (#80); tensor-core f16 GEMM/conv, opt-in (#89)
 - [x] AMP training on tensor cores: folo-n 307 img/s vs yolo26n AMP 252 (#101); /api/system capabilities (#108)
 - [x] NMS-free one-to-one head, `--head o2o` (#109)

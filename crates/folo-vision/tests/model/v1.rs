@@ -15,6 +15,40 @@ use folo_vision::predict::{PredictConfig, Predictor, letterbox_on_host};
 use crate::*;
 
 #[test]
+fn nano_downsampling_uses_the_same_kernel_when_traced() {
+    let m = fused_v1("n", 3, HeadMode::O2m, 2318, true);
+    let x = rand_img_tensor(1, 384, 640, 2319);
+    run_cpu_pool(4, || {
+        let mut stem = None;
+        let mut first = None;
+        let traced = m
+            .forward_traced(&x, &mut |index, y| {
+                if index == 0 {
+                    stem = Some(y.clone())
+                }
+                if index == 1 {
+                    first = Some(y.clone())
+                }
+            })
+            .unwrap();
+        let conv = &m.backbone.down2.conv;
+        let input = stem.unwrap();
+        let out = first.unwrap();
+        if let Some(v) =
+            folo_core::cpu::try_downsample_silu(&input, &conv.weight, conv.bias.as_ref().unwrap()).unwrap()
+        {
+            assert_bits_eq(&out, &v, "stride-two projection");
+        }
+        let direct = m.backbone.down2.forward(&input).unwrap();
+        let values = |t: &Tensor| t.to_vec::<f32>().unwrap();
+        assert!(values(&out).iter().zip(values(&direct)).all(|(x, y)| (x - y).abs() < 2e-4 + 1e-4 * y.abs()));
+        let fast = m.forward(&x).unwrap();
+        assert_bits_eq(&fast.box_raw, &traced.box_raw, "boxes with stride-two projection");
+        assert_bits_eq(&fast.cls_raw, &traced.cls_raw, "classes with stride-two projection");
+    });
+}
+
+#[test]
 fn fused_nano_pyramid_matches_explicit_resize_concat_bit_for_bit() {
     // Warm up BatchNorm so the folded convolutions include nonzero biases.
     let m = fused_v1("n", 3, HeadMode::O2m, 2316, true);

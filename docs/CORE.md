@@ -165,6 +165,138 @@ GEMM driver takes its operands as `&dyn Operand` for the same reason. Keep new k
   is compact `[N, O, cap]` or scattered back into a full map. `detect_class_sites` and `detect_decode_sites`
   (`kernels/detect_sites.rs`) are the head's class pass into such lists and the decode of the boxes computed there.
 
+### Stride-two inference on FOLO-n
+
+`cpu::try_downsample_silu` specializes a single 3×3 convolution with stride
+two, zero padding of one, bias and SiLU. Consider a row of five padded
+samples and three kernel taps. Compute five terms
+
+```text
+V = [d0 − d2, d1, d2, d3, d4 − d2]
+U = [g0, g1, g0 + g2, g1, g2]
+P = U ⊙ V
+y0 = P0 + P1 + P2
+y1 = P2 + P3 + P4
+```
+
+Expanding cancels the repeated center terms. The first result is
+`d0 g0 + d1 g1 + d2 g2` and the second is `d2 g0 + d3 g1 + d4 g2`.
+Applying the same identity along both axes gives a 2×2 output tile.
+Since the final transform is linear, each transformed plane can sum
+over input channels before reconstruction. Apply the bias and SiLU once,
+after reconstruction.
+
+For context, [DWM](https://arxiv.org/abs/2002.00552) shows how strided
+convolutions can be decomposed. FOLO uses a three-tap specialization with
+integer coefficients, a shared set of 16 filter planes and an ordinary
+GEMM for each of the 25 transformed input planes. The tile identity can
+be checked on the 25 input basis vectors times the nine kernel basis
+vectors. Because both sides are bilinear, matching those 225 cases in
+exact arithmetic establishes the identity for arbitrary real tiles.
+This says nothing about bitwise equality after floating-point reduction.
+
+**Why 25 is enough and necessary for one tile.** Fix one input and one
+output channel, a full interior 5×5 patch and an arbitrary 3×3 filter.
+Allow linear transforms before and after multiplying one input form by
+one filter form. For a fixed patch the output is a 4×9 matrix acting on
+the filter. Its entry at output `(i,j)` and tap `(r,s)` is the input
+sample at `(2i+r,2j+s)`. Each of the 25 samples appears, and different
+samples occupy disjoint sets of entries. Varying the patch therefore
+spans a 25-dimensional space of matrices.
+
+Each scalar product in such a bilinear algorithm contributes just one
+fixed matrix (an output vector times a filter form), scaled by a linear
+form of the patch. Fewer than 25 products cannot span that space. The
+construction above attains the bound. The argument excludes reuse across
+adjacent tiles and joint algorithms across channels. It makes no claim
+about elapsed time, additions or memory traffic.
+
+The native x86-64 kernel in `cpu/conv/polyphase.rs` requires AVX2 and FMA.
+Each worker owns a block of 2×2 output tiles with private input and product
+scratch. The planes are separated by an extra cache line to avoid mapping
+all 25 streams to the same cache sets. Weights are transformed in F64, rounded
+once to F32 and cached on the original weight storage with a layout key.
+In-place weight updates invalidate the cache. Nonfinite transformed weights
+or nonfinite reconstructed preactivations cause the caller to rerun the
+ordinary convolution.
+
+The model selects this path for a fused, floating-point FOLO-n v1 in
+CPU inference, with gradient recording off, a single F32 sample, both
+spatial dimensions divisible by four and at least 64 columns. The
+16→32, 64→64 and 128→128 convolutions require at least 49,152, 12,288
+and 6,144 input pixels respectively. Smaller grids stay on the existing
+path because setting up the transforms and dispatching the tile blocks
+can cost more than the work they save. Training, INT8, GPU, WebAssembly
+and other model scales retain their existing implementations.
+
+**Measurements.** On an i7-14700KF (Windows, release, F32), `cargo bench
+-p folo-vision --bench pyramid` alternates the old and new paths within
+the same process. Each number below is the median of 101 observations
+per path following nine warm-ups. Both paths include bias and SiLU.
+
+| Stage at 640×640 | Input | 8 workers, µs before → after | 1 worker | 8 workers | 28 workers |
+|---|---|---:|---:|---:|---:|
+| Down 2 | 16×320×320 | 571.4 → 438.3 | 1.03× | 1.30× | 1.20× |
+| Down 3 | 64×160×160 | 1039.7 → 744.4 | 1.37× | 1.40× | 1.25× |
+| Down 4 | 128×80×80 | 851.1 → 628.2 | 1.28× | 1.35× | 1.33× |
+
+The maximum absolute error across the eight eligible seeded grids, up
+to the feature maps of a 1280×1280 input, was 2.03×10⁻⁶. The trained
+logit check compares tracing with ordinary execution, both of which use
+the new downsampling. It checks the separate feature-pyramid optimization
+for bitwise agreement.
+
+For whole-predictor timing, `cargo bench -p folo-vision --bench cpu_e2e`
+used the COCO v6 checkpoint, 16 predecoded images, eight Rayon workers
+and 129 timed predictions per row per process. Set `FOLO_BENCH_WEIGHTS`
+and `FOLO_BENCH_IMAGES` to the checkpoint and validation directory,
+`FOLO_BENCH_IMAGES_N=16`, `FOLO_BENCH_ITERS=129`, `FOLO_BENCH_UNTRAINED=0`,
+`FOLO_BENCH_BATCH=0` and `RAYON_NUM_THREADS=8`. The harness is unchanged
+from the reference `aead1dfb3`. Run the two binaries in ABBA order twice
+and take the median of each binary's four medians.
+
+| Trained batch-one predictor | Reference | With stride-two reuse | Speedup |
+|---|---:|---:|---:|
+| 640×640 | 12.94 ms | 11.94 ms | 1.084× |
+| 1280×720 letterboxed to 640×384 | 9.27 ms | 8.72 ms | 1.063× |
+
+Both binaries were pinned to the same eight performance cores, one
+logical processor per core (mask `0x5555` on this machine). Thread placement
+matters. In an earlier unpinned run with 81 iterations, the square median
+fell from 16.63 to 13.65 ms while the rectangular median rose from 9.67
+to 10.52 ms. Expect the outcome to depend on the CPU and scheduler.
+
+The CLI comparison used the same COCO v6 checkpoint, with
+the paired-view build at `7b22d7c9f` as the reference. Neither single-view
+path uses paired validation workers. On all 5,000 COCO val2017 images,
+`val --device cpu --batch 1 --imgsz 640 --coco` produced the following AP
+on a 0–100 scale. Rank used `--score dfl-rank --fusion sebf --iou 0.78
+--max-det 1000`.
+
+| Score | Reference AP | New AP |
+|---|---:|---:|
+| Default | 38.262935 | 38.262952 |
+| DFL-Rank | 39.382819 | 39.382823 |
+
+The differences are below 0.00002 AP. The change targets speed. It does
+not establish an accuracy gain. For a separate latency check, pass the first
+256 lexicographically sorted validation JPEGs to `predict --device cpu
+--imgsz 640 --json` in one invocation. Run ABBA with eight workers, drop
+the first eight images of each invocation and take the median of the 496
+reported `total_ms` values per build, including preprocessing and decoding.
+The paired row adds `--paired-imgsz 960` to Rank.
+
+| CLI mode | Pinned cores, ms before → after | OS placement, ms before → after |
+|---|---:|---:|
+| Default | 11.97 → 11.65 | 12.75 → 12.86 |
+| DFL-Rank | 11.92 → 11.73 | 13.40 → 12.58 |
+| Paired | 41.18 → 38.40 | 43.67 → 40.44 |
+
+For each mode, the two builds returned the same number of detections and
+class sequence on every image in this timing sample. Maximum absolute
+differences were below 0.0018 pixels in box coordinates and 0.000009 in
+score. Different inputs can cross a selection threshold.
+
 ### Concatenated inputs and fused convs
 - `Tensor::conv2d_act_cat` runs a conv (+ optional bias and activation) over the channel concatenation of several
   inputs, reading each part (or a channel slice of a tensor) in place so `cat` + conv never writes the concatenation.
