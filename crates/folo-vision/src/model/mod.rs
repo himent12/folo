@@ -519,11 +519,20 @@ impl FoloModel {
         y = t(8, b.stage5.forward(&y)?);
         y = t(9, b.sppf.forward(&y)?);
         let x10 = t(10, b.psa.forward(&y)?);
-        y = t(11, x10.upsample_nearest2d(2)?);
-        let x13 = cat_c3k2(&mut t, 12, &n.td4, &y, &x6)?;
+        drop(y);
+        let reuse =
+            !traced && self.config.scale == "n" && self.fused && x.device().is_cpu() && !self.is_training();
+        let mut upcat = |l, block: &C3k2, low: &Tensor, skip: &Tensor| {
+            if reuse {
+                block.forward_upcat(low, skip)
+            } else {
+                let up = t(l, low.upsample_nearest2d(2)?);
+                cat_c3k2(&mut t, l + 1, block, &up, skip)
+            }
+        };
+        let x13 = upcat(11, &n.td4, &x10, &x6)?;
         drop(x6);
-        y = t(14, x13.upsample_nearest2d(2)?);
-        let x16 = cat_c3k2(&mut t, 15, &n.out3, &y, &x4)?;
+        let x16 = upcat(14, &n.out3, &x13, &x4)?;
         drop(x4);
         y = t(17, n.down3.forward(&x16)?);
         let x19 = cat_c3k2(&mut t, 18, &n.out4, &y, &x13)?;

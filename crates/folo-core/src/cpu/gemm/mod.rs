@@ -19,7 +19,7 @@ mod tests;
 use crate::backend::UnaryOp;
 
 pub(crate) use arows::gemm_arows;
-pub(crate) use blocked::{gemm_ex, with_scratch};
+pub(crate) use blocked::{gemm_continue, gemm_ex, with_scratch};
 #[cfg(target_arch = "x86_64")]
 pub(crate) use kernel::apply_bias_act_avx2;
 pub(crate) use kernel::gemm_packed_a_strided_b_serial;
@@ -36,6 +36,13 @@ pub(crate) const KC: usize = 256;
 const PACK_BUDGET: usize = 1 << 22;
 /// Below this many flops, run on the calling thread.
 pub(crate) const PAR_FLOPS: usize = 1 << 21;
+
+/// Scheduling cost only. A valid output and both inputs can fit in memory
+/// even when their operation count exceeds usize, especially on wasm32.
+#[inline]
+pub(super) fn gemm_flops(m: usize, n: usize, k: usize) -> usize {
+    2usize.saturating_mul(m).saturating_mul(n).saturating_mul(k)
+}
 
 /// One GEMM operand seen as an `outer x K` matrix: for A, `outer` is the row index `i` (`A[i, kk]`); for B,
 /// `outer` is the column index `j` (`B[kk, j]`).

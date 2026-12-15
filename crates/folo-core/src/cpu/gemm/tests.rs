@@ -7,6 +7,19 @@ use super::*;
 const FUSED_ACTS: [Option<UnaryOp>; 5] =
     [None, Some(UnaryOp::Silu), Some(UnaryOp::Relu), Some(UnaryOp::LeakyRelu(0.1)), Some(UnaryOp::Hardswish)];
 
+#[test]
+fn large_work_estimates_still_plan_parallel_tiles() {
+    // A 127-channel suffix on a 128 × 132112 image projection exceeds
+    // 32-bit arithmetic even though its output is only about 65 MiB.
+    let expected = usize::try_from(4_295_225_344u64).unwrap_or(usize::MAX);
+    assert_eq!(gemm_flops(128, 132_112, 127), expected);
+    // Trigger the same overflow on the host without allocating the matrices.
+    let k = usize::MAX / (2 * 256 * 512) + 1;
+    assert_eq!(gemm_flops(256, 512, k), usize::MAX);
+    let (rows, cols) = blocked::plan_tiles(256, 512, k, 4).tiles();
+    assert!(rows * cols > 1);
+}
+
 fn naive(m: usize, n: usize, k: usize, a: &[f32], b: &[f32]) -> Vec<f32> {
     (0..m)
         .flat_map(|i| {

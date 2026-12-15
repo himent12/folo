@@ -266,9 +266,26 @@ impl C3k2 {
     /// `forward(&Tensor::cat(xs, 1))` without writing the concatenation when the convs run fused
     /// ([`ConvBnAct::forward_cat`]).
     pub fn forward_cat(&self, xs: &[&Tensor]) -> Result<Tensor> {
+        self.finish(self.cv1.forward_cat(xs)?)
+    }
+
+    /// Apply the entry projection before expanding the coarse spatial grid, when eligible.
+    pub(super) fn forward_upcat(&self, low: &Tensor, skip: &Tensor) -> Result<Tensor> {
+        let conv = &self.cv1.conv;
+        if self.cv1.is_fused()
+            && conv.config().params() == folo_core::Conv2dParams::default()
+            && let Some(bias) = &conv.bias
+            && let Some(y) =
+                folo_core::cpu::try_project_upcat2x(low, skip, &conv.weight, bias, self.cv1.act.unary_op())?
+        {
+            return self.finish(y);
+        }
+        self.forward_cat(&[&low.upsample_nearest2d(2)?, skip])
+    }
+
+    fn finish(&self, y: Tensor) -> Result<Tensor> {
         // `cat(split(y), b_1, ..)` is `cat(y, b_1, ..)`: cv2 reads y whole, and the chain starts on its
         // second half (a channel slice, read in place by the CPU conv).
-        let y = self.cv1.forward_cat(xs)?;
         let mut outs: Vec<Tensor> = Vec::with_capacity(self.blocks.len());
         for b in self.blocks.iter() {
             let next = match outs.last() {

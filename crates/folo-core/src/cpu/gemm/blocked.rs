@@ -3,7 +3,7 @@
 
 use std::cell::RefCell;
 
-use super::arows::arows_kernel;
+use super::arows::{arows_kernel, continuation_kernel};
 use super::kernel::kernel;
 use super::{ARows, BiasAct, KC, MR, NR, Operand, PACK_BUDGET, PAR_FLOPS};
 use crate::cpu::elementwise::SendPtr;
@@ -82,7 +82,7 @@ const TASK_FLOPS: usize = 1 << 20;
 
 /// Tile sizes for [`gemm_blocked`] and [`super::gemm_rows`]: column tiles first, rows only when needed.
 pub(super) fn plan_tiles(m: usize, n: usize, k: usize, threads: usize) -> Geometry {
-    let flops = 2 * m * n * k;
+    let flops = super::gemm_flops(m, n, k);
     let want = if threads > 1 { (3 * threads).min(flops / TASK_FLOPS).max(1) } else { 1 };
     let panels = n.div_ceil(NR);
     let nc = (panels.div_ceil(want) * NR).min(NC_MAX);
@@ -206,7 +206,7 @@ pub(crate) fn gemm_ex(
         let mut partials = crate::cpu::alloc_uninit(parts * mn);
         run_par_chunks(&mut partials, mn, threads > 1, |p, buf| {
             let k0 = p * step;
-            gemm_blocked(m, n, k0..(k0 + step).min(k), a, b, buf, n, false, 1, None);
+            gemm_blocked(m, n, k0..(k0 + step).min(k), a, b, buf, n, Destination::Overwrite, 1, None);
         });
         let partials_ref = &partials;
         run_par_chunks(
@@ -231,14 +231,35 @@ pub(crate) fn gemm_ex(
         crate::cpu::recycle(partials);
         return;
     }
-    let threads = if 2 * m * n * k < PAR_FLOPS { 1 } else { threads };
-    gemm_blocked(m, n, 0..k, a, b, c, ldc, accumulate, threads, epi);
+    let threads = if super::gemm_flops(m, n, k) < PAR_FLOPS { 1 } else { threads };
+    let dst = if accumulate { Destination::Add } else { Destination::Overwrite };
+    gemm_blocked(m, n, 0..k, a, b, c, ldc, dst, threads, epi);
+}
+
+/// Continue a dot product that stopped inside the first K block. Unlike post-accumulation,
+/// the initial destination values enter the first multiply-add. Full column tiles only.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn gemm_continue(
+    m: usize,
+    n: usize,
+    k: usize,
+    a: &super::Strided<'_>,
+    b: &super::Strided<'_>,
+    c: &mut [f32],
+    threads: usize,
+    epi: BiasAct<'_>,
+) {
+    assert!(m > 0 && n > 0 && n.is_multiple_of(NR) && (1..=KC).contains(&k));
+    assert_eq!(m.checked_mul(n), Some(c.len()));
+    assert!(ARows::of(a, m, k).is_some());
+    let threads = if super::gemm_flops(m, n, k) < PAR_FLOPS { 1 } else { threads };
+    gemm_blocked(m, n, 0..k, a, b, c, n, Destination::Continue, threads, Some(epi));
 }
 
 /// Number of K parts for a GEMM whose C is too small to keep every thread busy with tiles but whose K is long,
 /// or 1. A function of the shape only, for reproducibility.
 pub(super) fn k_split_parts(m: usize, n: usize, k: usize) -> usize {
-    if k < 8 * KC || 2 * m * n * k < PAR_FLOPS {
+    if k < 8 * KC || super::gemm_flops(m, n, k) < PAR_FLOPS {
         return 1;
     }
     let (mut mc, mut nc) = (144usize, 512usize);
@@ -272,6 +293,18 @@ pub(super) fn with_aligned_scratch<R>(len: usize, f: impl FnOnce(&mut [f32]) -> 
     })
 }
 
+/// When the initial contents of C enter the dot product. Only the latter two
+/// modes may read from C on the first K block, and both require it initialized.
+#[derive(Clone, Copy)]
+enum Destination {
+    /// Start from zero and overwrite C.
+    Overwrite,
+    /// Complete a K block, then add C as a separately rounded partial sum.
+    Add,
+    /// Use C as the initial accumulator for a single block of full-width tiles.
+    Continue,
+}
+
 /// The blocked GEMM over `krange`.
 #[allow(clippy::too_many_arguments)]
 fn gemm_blocked(
@@ -282,11 +315,15 @@ fn gemm_blocked(
     b: &dyn Operand,
     c: &mut [f32],
     ldc: usize,
-    accumulate: bool,
+    dst: Destination,
     threads: usize,
     epi: Option<BiasAct<'_>>,
 ) {
-    let (kern, akern) = (kernel(), arows_kernel());
+    let kern = kernel();
+    let akern = match dst {
+        Destination::Continue => continuation_kernel(),
+        Destination::Overwrite | Destination::Add => arows_kernel(),
+    };
     let reg = epi.filter(BiasAct::in_kernel);
     let cptr = SendPtr(c.as_mut_ptr());
     run_lhs_superblocks(m, n, krange, a, threads, |sb, i0, i1, j0, j1| {
@@ -297,18 +334,23 @@ fn gemm_blocked(
             while kb < sb.ksz {
                 let kc = KC.min(sb.ksz - kb);
                 b.pack_panels(j0, j1 - j0, sb.s0 + kb, kc, pb);
-                let acc = accumulate || !sb.first || kb != 0;
+                let acc = matches!(dst, Destination::Add) || !sb.first || kb != 0;
                 let finished = sb.last && kb + kc == sb.ksz;
                 for q in 0..panels {
                     let j = j0 + q * NR;
                     let nr = NR.min(j1 - j);
+                    debug_assert!(
+                        !matches!(dst, Destination::Continue) || (sb.ain.is_some() && !acc && nr == NR)
+                    );
                     let bpanel = &pb[q * NR * kc..(q + 1) * NR * kc];
                     let mut i = i0;
                     while i < i1 {
                         let mr = MR.min(i1 - i);
                         let re = reg.filter(|_| finished).map(|e| e.kernel_rows(i, mr));
                         let cblock = cp.0.wrapping_add(i * ldc + j);
-                        // SAFETY: panels/A rows hold `kc` elements; tile `[i0..i1, j0..j1]` is disjointly owned.
+                        // SAFETY: panels/A rows hold `kc` elements and the tile is disjointly owned.
+                        // Overwrite reads only after a previous K block. Add and Continue take
+                        // initialized C, and gemm_continue requires full NR-wide column tiles.
                         unsafe {
                             if let Some(ar) = sb.ain {
                                 let ap = ar.panel(i, mr, sb.s0 + kb);

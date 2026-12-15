@@ -297,6 +297,20 @@ output layer. Only row 23 (head) differs between class counts. Output shapes are
 | 23 | `head` | 16, 19, 22 | Detect | in 64/128/256, c_box=64, c_cls=80 | 144 × 8400 | 464,896 | 1.869 |
 | | **total** | | | | | **2,624,064** | **6.54** |
 
+**Reusing coarse projections at inference.** At layers 13 and 16 the first 1×1 convolution sees an
+upsampled coarse map `L` and a skip map `H`. Split its weights by input channel into `A` and `B`.
+The pointwise map commutes with nearest-neighbor expansion, so the entry layer can compute
+`SiLU(up(A L) + B H + bias)`. This saves `3 × (20² × 256 × 128 + 40² × 128 × 64) = 78,643,200`
+multiply-accumulates at 640×640. The table counts the original graph. Weights and exports are unchanged.
+
+Fused FOLO-n uses this [CPU inference path](CORE.md#concatenated-inputs-and-fused-convs) for eligible
+batch-one F32 inputs with gradient recording disabled. A small map on a large worker pool may use the
+original convolution to avoid an extra synchronization. Layer tracing materializes the full graph.
+Run `RAYON_NUM_THREADS=8 cargo bench -p folo-vision --bench pyramid` for paired timings and a
+bitwise comparison with the explicit resize and concatenated-input convolution. Set `FOLO_BENCH_WEIGHTS`
+to a FOLO-n file and `FOLO_BENCH_IMAGES` to an image folder to check both raw heads against a
+traced forward at 640×640 and 640×384. `FOLO_BENCH_IMAGES_N` limits the images (default 16).
+
 #### folo-s
 
 | # | name | from | block | arguments | output at 640 | params | GFLOPs |

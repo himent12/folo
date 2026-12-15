@@ -11,35 +11,48 @@ use super::{KC, MR, NR, RegEpi};
 pub(super) type ARowsKernel =
     unsafe fn(usize, &[*const f32; MR], *const f32, *mut f32, usize, usize, usize, bool, Option<&RegEpi>);
 
-define_microkernel!(
-    pub(super) fn arows_kernel() -> ARowsKernel;
-    entry: arows_kernel_avx2_entry, avx2: arows_kernel_avx2, generic: pub(super) arows_kernel_generic;
-    args: (kc: usize, a: &[*const f32; MR], b: *const f32, c: *mut f32, ldc: usize, mr: usize, nr: usize, acc: bool, epi: Option<&RegEpi>);
-    generic_body: {
-        // SAFETY: caller guarantees `kc` floats at every `a[i]`, `kc * NR` at `b`, and owns `mr x nr` at `c`.
-        unsafe {
-            let (b, rows) = (std::slice::from_raw_parts(b, kc * NR), a.map(|p| std::slice::from_raw_parts(p, kc)));
-            run_generic_kernel(kc, c, ldc, mr, nr, acc, epi, |p, tile| {
-                let av = std::array::from_fn(|i| rows[i][p]);
-                rank1_update(tile, &av, b[p * NR..][..NR].try_into().unwrap());
-            });
-        }
-    }
-    avx2_body: {
-        use std::arch::x86_64::*;
-        let (ap, mut bp) = (*a, b);
-        // SAFETY: caller guarantees `kc` floats at every `a[i]`, `kc * NR` at `b`, and owns `mr x nr` at `c`.
-        unsafe {
-            avx2_microkernel_body!(
-                kc, c, ldc, mr, nr, acc, epi,
-                load_b: |_p, k| (_mm256_loadu_ps(bp.add(k * NR)), _mm256_loadu_ps(bp.add(k * NR + 8))),
-                load_a: |p, _k, r| _mm256_broadcast_ss(&*ap[r].add(p)),
-                adv4: { bp = bp.add(4 * NR); },
-                adv1: { bp = bp.add(NR); }
-            );
-        }
-    }
-);
+// Specialize the initial accumulator at compile time. Ordinary GEMMs can write
+// uninitialized output and must never load it when acc is false. Continuations
+// consume a fully initialized tile before the first multiply-add.
+macro_rules! row_kernel {
+    ($getter:ident, $entry:ident, $avx:ident, $generic:ident, $seed:literal) => {
+        define_microkernel!(
+            pub(super) fn $getter() -> ARowsKernel;
+            entry: $entry, avx2: $avx, generic: pub(super) $generic;
+            args: (kc: usize, a: &[*const f32; MR], b: *const f32, c: *mut f32, ldc: usize, mr: usize, nr: usize, acc: bool, epi: Option<&RegEpi>);
+            generic_body: {
+                // SAFETY: caller guarantees `kc` floats at every `a[i]`, `kc * NR` at `b`, and owns `mr x nr` at `c`,
+                // initialized when starting from a previous partial product or accumulating into the output.
+                unsafe {
+                    let (b, rows) = (std::slice::from_raw_parts(b, kc * NR), a.map(|p| std::slice::from_raw_parts(p, kc)));
+                    run_generic_kernel::<$seed>(kc, c, ldc, mr, nr, acc, epi, |p, tile| {
+                        let av = std::array::from_fn(|i| rows[i][p]);
+                        rank1_update(tile, &av, b[p * NR..][..NR].try_into().unwrap());
+                    });
+                }
+            }
+            avx2_body: {
+                use std::arch::x86_64::*;
+                let (ap, mut bp) = (*a, b);
+                // SAFETY: caller guarantees `kc` floats at every `a[i]`, `kc * NR` at `b`, and owns `mr x nr` at `c`,
+                // initialized when starting from a previous partial product or accumulating into the output.
+                unsafe {
+                    avx2_microkernel_body!(
+                        kc, c, ldc, mr, nr, acc, epi,
+                        seed: $seed,
+                        load_b: |_p, k| (_mm256_loadu_ps(bp.add(k * NR)), _mm256_loadu_ps(bp.add(k * NR + 8))),
+                        load_a: |p, _k, r| _mm256_broadcast_ss(&*ap[r].add(p)),
+                        adv4: { bp = bp.add(4 * NR); },
+                        adv1: { bp = bp.add(NR); }
+                    );
+                }
+            }
+        );
+    };
+}
+
+row_kernel!(arows_kernel, arows_kernel_avx2_entry, arows_kernel_avx2, arows_kernel_generic, false);
+row_kernel!(continuation_kernel, continuation_entry, continuation_avx2, continuation_generic, true);
 
 /// `C (+)= A * B` on the calling thread, for an `m x k` A given by row pointers (`a[i] + a_off`) and a `k x n`
 /// B already in packed-panel form (`b[q * b_stride + kk * NR..]`), with `C` row-major (stride `ldc`).
@@ -101,5 +114,51 @@ pub(crate) fn gemm_arows(
             }
         }
         kb += KC;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn continuation_preserves_strided_rows_and_applies_the_epilogue_once() {
+        const LDC: usize = NR + 3;
+        let a = [2.0f32; 5];
+        let rows = [a.as_ptr(); MR];
+        let b = [1.0f32; 5 * NR];
+        let epi = RegEpi { bias: std::array::from_fn(|i| i as f32 + 0.5), act: Some(crate::UnaryOp::Relu) };
+        for kernel in [continuation_generic as ARowsKernel, continuation_kernel()] {
+            for kc in [0, 5] {
+                let mut c: [f32; MR * LDC] = std::array::from_fn(|i| (i % LDC) as f32 - 12.);
+                let original = c;
+                // SAFETY: all MR rows and the packed B panel cover kc <= 5. C includes row padding.
+                unsafe { kernel(kc, &rows, b.as_ptr(), c.as_mut_ptr(), LDC, MR, NR, false, Some(&epi)) };
+                for (i, &v) in c.iter().enumerate() {
+                    let expected = if i % LDC < NR {
+                        (original[i] + 2. * kc as f32 + epi.bias[i / LDC]).max(0.)
+                    } else {
+                        original[i]
+                    };
+                    assert_eq!(v, expected, "kc {kc}, offset {i}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn continuation_starts_from_c_before_the_first_multiply_add() {
+        // The final 1 is lost if we finish the suffix before adding the prefix.
+        let a = [-1e8f32, 1.0];
+        let rows = [a.as_ptr(); MR];
+        let b = [1f32; 2 * NR];
+        for kernel in [continuation_generic as ARowsKernel, continuation_kernel()] {
+            for mr in 1..=MR {
+                let mut c = vec![1e8f32; mr * NR];
+                // SAFETY: every row and the packed panel have K = 2. All mr full rows are initialized.
+                unsafe { kernel(2, &rows, b.as_ptr(), c.as_mut_ptr(), NR, mr, NR, false, None) };
+                assert!(c.iter().all(|&v| v == 1.0));
+            }
+        }
     }
 }

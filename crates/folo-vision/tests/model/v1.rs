@@ -15,6 +15,28 @@ use folo_vision::predict::{PredictConfig, Predictor, letterbox_on_host};
 use crate::*;
 
 #[test]
+fn fused_nano_pyramid_matches_explicit_resize_concat_bit_for_bit() {
+    // Warm up BatchNorm so the folded convolutions include nonzero biases.
+    let m = fused_v1("n", 3, HeadMode::O2m, 2316, true);
+    let x = rand_img_tensor(1, 256, 320, 2317);
+    // Both projections clear the dispatch threshold in a four-worker pool.
+    let y = run_cpu_pool(4, || m.forward(&x)).unwrap();
+    let _guard = no_grad();
+    // Tracing materializes both upsampled feature maps and both concatenations.
+    let mut observed = Vec::new();
+    let reference = m
+        .forward_traced(&x, &mut |l, _| {
+            if [11, 12, 14, 15].contains(&l) {
+                observed.push(l);
+            }
+        })
+        .unwrap();
+    assert_eq!(observed, [11, 12, 14, 15]);
+    assert_bits_eq(&y.box_raw, &reference.box_raw, "box logits");
+    assert_bits_eq(&y.cls_raw, &reference.cls_raw, "class logits");
+}
+
+#[test]
 fn signed_dfl_decodes_a_box_wholly_to_the_right_of_its_anchor() {
     let mut anchors = folo_vision::decode::make_anchors(8, 8, &[8], 0.5);
     anchors.dfl_margin = 4;

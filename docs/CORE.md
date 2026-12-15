@@ -171,6 +171,16 @@ GEMM driver takes its operands as `&dyn Operand` for the same reason. Keep new k
   During training on non-CPU backends, ungrouped `conv2d_act_cat` also stays fused and records per-branch `dx_i` / `dw`
   backward without materialising the concatenated input (CPU training keeps the composite direct-conv fallback for
   bit-exact grad parity against non-Winograd direct conv).
+- `cpu::try_project_upcat2x` runs a batch-one F32 inference projection over two channel groups. It first
+  multiplies the coarse group by its part of the 1×1 weights. Each resulting partial sum initializes four
+  fine positions. At the normal GEMM K block boundary the second dot product is added after accumulation.
+  For a split inside one K block, the partial sum initializes the accumulator **before** the first multiply-add
+  on the fine group. This preserves the rounding order of the concatenated dot product. The second operation
+  applies bias and activation once. The helper declines unsupported shapes and all gradient-enabled calls.
+  Splitting a parallel GEMM adds a synchronization point. The CPU keeps the original operation when
+  the three saved copies of the coarse projection would save less than 2²¹ floating-point operations
+  per worker. On an i7-14700KF, both 640×384 projections benefited with eight workers and slowed
+  down with 28. The 640×640 projections benefited at both worker counts.
 - `Tensor::conv2d_up2x` (`ops/conv_up2x.rs`) computes `Conv3x3(Upsample2x(x), w, bias)` (`stride=1, pad=1, dilation=1,
   groups=1`) via its algebraically exact 4-quadrant `2×2` identity over coarse `x` (2.25× fewer MACs, saving coarse `x`
   on the autograd tape instead of the 4× upsampled tensor, with exact `Backend::conv2d_up2x(_backward_input|_backward_weight_as)` hooks and a composite fallback on backends without them).

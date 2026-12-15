@@ -59,12 +59,18 @@ macro_rules! avx2_microkernel_body {
             $c1 = std::arch::x86_64::_mm256_fmadd_ps(av, b1, $c1);
         })+
     }};
-    (@tile $kc:expr, $c:expr, $ldc:expr, $mr:expr, $nr:expr, $acc:expr, $epi:expr,
+    (@tile $kc:expr, $c:expr, $ldc:expr, $mr:expr, $nr:expr, $acc:expr, $epi:expr, $seed:expr,
      load_b: |$pb:ident, $kb:ident| $load_b:expr,
      load_a: |$pa:ident, $ka:ident, $ra:ident| $load_a:expr,
      adv4: $adv4:block, adv1: $adv1:block,
      rows: [$(($c0:ident, $c1:ident, $ri:literal)),+]) => {{
-        $(let (mut $c0, mut $c1) = (std::arch::x86_64::_mm256_setzero_ps(), std::arch::x86_64::_mm256_setzero_ps());)+
+        $(let (mut $c0, mut $c1) = if $seed && $ri < $mr {
+            // A seeded tile continues a dot product. Read only real rows, even for the 2/4-row tails.
+            let row = $c.add($ri * $ldc);
+            (std::arch::x86_64::_mm256_loadu_ps(row), std::arch::x86_64::_mm256_loadu_ps(row.add(8)))
+        } else {
+            (std::arch::x86_64::_mm256_setzero_ps(), std::arch::x86_64::_mm256_setzero_ps())
+        };)+
         let (k4, mut p) = ($kc / 4 * 4, 0usize);
         while p < k4 {
             $crate::cpu::gemm::kernel::avx2_microkernel_body!(@step p, 0, |$pb, $kb| $load_b, |$pa, $ka, $ra| $load_a, [$(($c0, $c1, $ri)),+]);
@@ -82,18 +88,24 @@ macro_rules! avx2_microkernel_body {
         $crate::cpu::gemm::kernel::store_block_avx2(&[$([$c0, $c1]),+], $c, $ldc, $mr, $nr, $acc, $epi);
     }};
     ($kc:expr, $c:expr, $ldc:expr, $mr:expr, $nr:expr, $acc:expr, $epi:expr,
+     $(seed: $seed:expr,)?
      load_b: |$pb:ident, $kb:ident| $load_b:expr,
      load_a: |$pa:ident, $ka:ident, $ra:ident| $load_a:expr,
      adv4: $adv4:block, adv1: $adv1:block) => {{
         if $mr == 0 || $nr == 0 {
             return;
         }
+        let seed = false $(|| $seed)?;
+        if seed {
+            assert!(!$acc);
+            assert_eq!($nr, $crate::cpu::gemm::NR);
+        }
         if $mr <= 2 {
-            $crate::cpu::gemm::kernel::avx2_microkernel_body!(@tile $kc, $c, $ldc, $mr, $nr, $acc, $epi, load_b: |$pb, $kb| $load_b, load_a: |$pa, $ka, $ra| $load_a, adv4: $adv4, adv1: $adv1, rows: [(c00, c01, 0), (c10, c11, 1)]);
+            $crate::cpu::gemm::kernel::avx2_microkernel_body!(@tile $kc, $c, $ldc, $mr, $nr, $acc, $epi, seed, load_b: |$pb, $kb| $load_b, load_a: |$pa, $ka, $ra| $load_a, adv4: $adv4, adv1: $adv1, rows: [(c00, c01, 0), (c10, c11, 1)]);
         } else if $mr <= 4 {
-            $crate::cpu::gemm::kernel::avx2_microkernel_body!(@tile $kc, $c, $ldc, $mr, $nr, $acc, $epi, load_b: |$pb, $kb| $load_b, load_a: |$pa, $ka, $ra| $load_a, adv4: $adv4, adv1: $adv1, rows: [(c00, c01, 0), (c10, c11, 1), (c20, c21, 2), (c30, c31, 3)]);
+            $crate::cpu::gemm::kernel::avx2_microkernel_body!(@tile $kc, $c, $ldc, $mr, $nr, $acc, $epi, seed, load_b: |$pb, $kb| $load_b, load_a: |$pa, $ka, $ra| $load_a, adv4: $adv4, adv1: $adv1, rows: [(c00, c01, 0), (c10, c11, 1), (c20, c21, 2), (c30, c31, 3)]);
         } else {
-            $crate::cpu::gemm::kernel::avx2_microkernel_body!(@tile $kc, $c, $ldc, $mr, $nr, $acc, $epi, load_b: |$pb, $kb| $load_b, load_a: |$pa, $ka, $ra| $load_a, adv4: $adv4, adv1: $adv1, rows: [(c00, c01, 0), (c10, c11, 1), (c20, c21, 2), (c30, c31, 3), (c40, c41, 4), (c50, c51, 5)]);
+            $crate::cpu::gemm::kernel::avx2_microkernel_body!(@tile $kc, $c, $ldc, $mr, $nr, $acc, $epi, seed, load_b: |$pb, $kb| $load_b, load_a: |$pa, $ka, $ra| $load_a, adv4: $adv4, adv1: $adv1, rows: [(c00, c01, 0), (c10, c11, 1), (c20, c21, 2), (c30, c31, 3), (c40, c41, 4), (c50, c51, 5)]);
         }
     }};
 }
@@ -108,7 +120,7 @@ define_microkernel!(
         // SAFETY: caller guarantees `kc * MR` at `a`, `kc * NR` at `b`, and owns `mr x nr` at `c`.
         unsafe {
             let (a, b) = (std::slice::from_raw_parts(a, kc * MR), std::slice::from_raw_parts(b, kc * NR));
-            run_generic_kernel(kc, c, ldc, mr, nr, acc, epi, |p, tile| {
+            run_generic_kernel::<false>(kc, c, ldc, mr, nr, acc, epi, |p, tile| {
                 rank1_update(tile, a[p * MR..][..MR].try_into().unwrap(), b[p * NR..][..NR].try_into().unwrap());
             });
         }
@@ -150,9 +162,10 @@ pub fn uses_avx2() -> bool {
 ///
 /// # Safety
 /// `c` points to an `mr x nr` block with row stride `ldc` owned exclusively by the caller.
+/// It must be initialized for either `SEED` (start from C) or `acc_c` (add C at the end).
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
-pub(super) unsafe fn run_generic_kernel(
+pub(super) unsafe fn run_generic_kernel<const SEED: bool>(
     kc: usize,
     c: *mut f32,
     ldc: usize,
@@ -163,6 +176,14 @@ pub(super) unsafe fn run_generic_kernel(
     mut step: impl FnMut(usize, &mut [[f32; NR]; MR]),
 ) {
     let mut acc = [[0f32; NR]; MR];
+    if SEED {
+        assert!(!acc_c);
+        assert_eq!(nr, NR);
+        for (i, row) in acc.iter_mut().enumerate().take(mr) {
+            // SAFETY: each full row belongs to the initialized tile. The local accumulator is disjoint.
+            unsafe { std::ptr::copy_nonoverlapping(c.add(i * ldc), row.as_mut_ptr(), NR) };
+        }
+    }
     for p in 0..kc {
         step(p, &mut acc);
     }
@@ -298,7 +319,7 @@ define_microkernel!(
     generic_body: {
         // SAFETY: caller guarantees `kc * MR` at `a`, `NR` at `b + p * ldb` for `p < kc`, and owns `mr x NR` at `c`.
         unsafe {
-            run_generic_kernel(kc, c, ldc, mr, NR, acc, None, |p, tile| {
+            run_generic_kernel::<false>(kc, c, ldc, mr, NR, acc, None, |p, tile| {
                 rank1_update(
                     tile,
                     std::slice::from_raw_parts(a.add(p * MR), MR).try_into().unwrap(),
