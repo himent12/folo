@@ -329,8 +329,9 @@ fn ode_hoist_cfg_solvers_actions_zero_std_and_gpu_f32_f16_amp_parity() {
     }
 }
 
-#[test]
-fn multi_step_calibrated_future_pyramid_and_gpu_replays() {
+// The inference projection changes FP32 reduction order. Keep the oracle in the
+// sampler's gradient mode so the calibrated step can still be checked bit for bit.
+fn check_calibrated_future_pyramid() {
     let model = make_tiny_model(WorldActionConfig::Discrete { num_actions: 4 }, 2, 8, false, 601);
     let mut rng = Rng::seed(602);
     let ctx = Tensor::randn([1, 6, 32, 32], 0.0, 0.5, &mut rng).clamp(-1.0, 1.0).unwrap();
@@ -358,7 +359,6 @@ fn multi_step_calibrated_future_pyramid_and_gpu_replays() {
             .future_pyramid
             .unwrap();
         let (want_fp, ood_fp) = {
-            let _ng = no_grad();
             let (mut x, mut w, mut o) = (z0.clone(), None, None);
             for s in 0..cfg.num_steps {
                 let (t0, t1) = (cfg.schedule.t_at(s, cfg.num_steps), cfg.schedule.t_at(s + 1, cfg.num_steps));
@@ -376,6 +376,18 @@ fn multi_step_calibrated_future_pyramid_and_gpu_replays() {
         assert_bits_eq(&got_fp.f3, &want_fp.f3, label);
         assert_bits_eq(&got_fp.f4, &want_fp.f4, label);
         assert_bits_eq(&got_fp.f5, &want_fp.f5, label);
+        if label == "euler4" && folo_core::is_grad_enabled() {
+            let inferred = folo_core::with_no_grad(|| {
+                sample_next_frame_omni(&model, &ctx, &act, &z0, Some(&mem), Some(&pctx), &cfg, true)
+                    .unwrap()
+                    .future_pyramid
+                    .unwrap()
+            });
+            for (a, b) in [(&got_fp.f3, &inferred.f3), (&got_fp.f4, &inferred.f4), (&got_fp.f5, &inferred.f5)]
+            {
+                assert_close(a, b, 2e-5, 2e-5, "euler4 grad vs inference");
+            }
+        }
         assert!(fp_max_diff(&got_fp, &ood_fp) > 1e-4, "{label}: should differ from OOD last step");
     }
 
@@ -392,7 +404,6 @@ fn multi_step_calibrated_future_pyramid_and_gpu_replays() {
     )
     .unwrap();
     let (mp_want, mp_ood) = {
-        let _ng = no_grad();
         let o1 = pv(&z0, 0.0, false);
         let o2 = pv(&z0.add(&o1.velocity.mul_scalar(0.25).unwrap()).unwrap(), 0.25, false);
         let x1 = z0.add(&o2.velocity.mul_scalar(0.5).unwrap()).unwrap();
@@ -415,7 +426,6 @@ fn multi_step_calibrated_future_pyramid_and_gpu_replays() {
     )
     .unwrap();
     let (h_want, h_ood) = {
-        let _ng = no_grad();
         let (mut x, mut w, mut o) = (z0.clone(), None, None);
         for s in 0..4usize {
             let (t0, t1) = (s as f32 / 4.0, (s + 1) as f32 / 4.0);
@@ -454,6 +464,16 @@ fn multi_step_calibrated_future_pyramid_and_gpu_replays() {
         .f3,
         "cfg4",
     );
+}
+
+#[test]
+fn multi_step_calibrated_future_pyramid_with_gradients() {
+    check_calibrated_future_pyramid();
+}
+
+#[test]
+fn multi_step_calibrated_future_pyramid_and_gpu_replays() {
+    folo_core::with_no_grad(check_calibrated_future_pyramid);
 
     // 3. GPU ForwardPlans replay for 4-step & 8-step calibrated FuturePyramid.
     let Some(dev) = gpu() else { return };
