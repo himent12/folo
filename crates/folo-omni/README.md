@@ -76,6 +76,9 @@ batched rollouts, and Object-Aware GPU MPC planning inside a single pure GroupNo
     letterboxing & exact unmapping into `[0, width] x [0, height]`, batched tile forward passes (`tile_batch`),
     optional full-frame global pass, and IoS/IoU cross-tile box merging across both `FoloOmniModel` and
     `LatentOmniModel`.
+  - **`detect_image_tta` (`OmniTtaConfig`, `OmniTtaOutput`)**: multi-scale centered zoom crops and horizontal-flip
+    Test-Time Augmentation (with optional involutive `flip_class_map` and crop-visibility-aware Weighted Box Fusion)
+    over both `FoloOmniModel` and `LatentOmniModel`.
 - **Object-Aware & Policy-Guided GPU MPC planner (`OmniPlanner` & `ObjectAwareBranchScorer`)**:
   - Supports all four MPC strategies (`Exhaustive`, `BeamSearch` with on-device `select_branches`, `Cem`, `Mppi`),
     deterministic `f64` scoring over all five `folo_api::OmniPlanObjective` variants (`NeuralReward`, `Approach`,
@@ -195,6 +198,7 @@ batched rollouts, and Object-Aware GPU MPC planning inside a single pure GroupNo
 | [src/engine/temporal_detect/gpu_plan.rs](src/engine/temporal_detect/gpu_plan.rs) | Split-stage GPU `ForwardPlans::run_many` (`detect_plans` + `dynamics_plans`) + single `download_many` execution (including zero-extra-sync surprise telemetry) for `TemporalDetectEngine::detect_next` |
 | [src/engine/tiled.rs](src/engine/tiled.rs) | `OmniTileConfig`, `OmniTiledOutput`, `detect_image_tiled`, and `unmap_tile_detections` (SAHI-style tiled high-resolution detection over `FoloOmniModel` & `LatentOmniModel`) |
 | [src/engine/tracker.rs](src/engine/tracker.rs) | `OmniTrackConfig`, `OmniTracker`: world-prior-guided multi-object tracker linking `ByteTracker` with `FuturePyramid` anticipated detections across nonlinear turns and occlusions |
+| [src/engine/tta.rs](src/engine/tta.rs) | Multi-scale centered-crop & horizontal-flip Test-Time Augmentation (`detect_image_tta`, `OmniTtaConfig`, `OmniTtaOutput`, deterministic class-aware WBF) |
 | [src/engine/batched/mod.rs](src/engine/batched/mod.rs) | `BatchedOmniRolloutEngine` (split `perception_plans` + dynamics `plans` + `future_head_plans`, O(1) epoch-cached `future_weights_sig`, `select_branches`, `step_batch_latents`, `decode_branch_detections`) |
 | [src/engine/batched/step.rs](src/engine/batched/step.rs) | Batched step execution (`step_batch_inner`): Stage-1 `FullEncode` / `FuturePyramidReuse` prior planning and Stage-2 dynamics ODE replay |
 | [src/engine/batched/helpers.rs](src/engine/batched/helpers.rs) | Context shape, state validation/broadcast helpers, and `broadcast_root` / `FuturePyramidReuse` `perception_plans` runners |
@@ -274,6 +278,7 @@ batched rollouts, and Object-Aware GPU MPC planning inside a single pure GroupNo
 | [tests/trainer_and_rl_perf/main.rs](tests/trainer_and_rl_perf/main.rs) | Native GPU `F16` `index_select_backward` / `gather_backward` parity & finite-diff checks, `OmniTrainer` `u8` GPU upload / `add_owned` / shortcut+Straight-Flow dedup / isolated private-`GpuContext` `vram_stats()` stability, and `OmniRlTrainer` + `OmniPlanner` batched deferred readback parity (`rl_planner_deferred.rs`, covering partial chunks, `action_repeat = 2`, `value_weight = 0.0`, and `F16` odd-length `B = 1, H = 3` tensors) |
 | [tests/realworld/main.rs](tests/realworld/main.rs) | Real-world Omni tests in one binary. Run a single topic with `cargo test -p folo-omni --test realworld teacher_distill::`. |
 | [tests/realworld/causal_autonomous.rs](tests/realworld/causal_autonomous.rs) | Causal `ActionPriorHead` finite-diff `grad_check` & zero-leakage, suffix-only dropout, CFG null bypass parity, `.folo` round-trip, `TemporalDetectEngine::anticipate_autonomous` isolation, and deterministic convergence |
+| [tests/realworld/detect_tta.rs](tests/realworld/detect_tta.rs) | Multi-scale & horizontal-flip TTA (`detect_image_tta`), flip/crop unmapping, `flip_class_map`, cross-view WBF & `min_view_votes`, `FoloOmniModel` & `LatentOmniModel` integration tests |
 | [tests/realworld/generalization_invariance.rs](tests/realworld/generalization_invariance.rs) | Appearance-normalized `ObjectPriorInjector` `.folo` spec-1 round-trip and training-only `MixStyle` pixel/latent `OmniObjective` wiring tests |
 | [tests/realworld/multi_future.rs](tests/realworld/multi_future.rs) | Integration tests for `MultiFutureForecaster` config validation, antithetic `(z0, -z0)` symmetry & GPU `ForwardPlans` replay, synthetic bimodal 50/50 mode clustering & consensus, `TemporalDetectEngine::anticipate_multimodal_with_engine` state immutability, `OmniObjectiveConfig::multimodal()`, and `self_forcing_ode_steps` |
 | [tests/realworld/nonsquare_aspect.rs](tests/realworld/nonsquare_aspect.rs) | End-to-end non-square landscape (`[96, 64]`, `[128, 64]`, `[256, 128]`) & portrait (`[64, 96]`, `[128, 256]`) tests for `FoloOmniModel`, `LatentOmniModel`, X-vs-Y anchor/box decoding, rollout/batched/temporal/reflex engines, corner-box objective/trainer, `.folo` round-trips, and GPU `ForwardPlans` replay |

@@ -105,6 +105,7 @@ flowchart LR
 | detection strides (pixels) | `[8, 16, 32]` | `[8 * ds, 16 * ds, 32 * ds]` |
 | single-frame `detect_image` | `FoloOmniModel::detect_image` (cached via `vision_plans`) | `LatentOmniModel::detect_image` (encodes via `WorldVae` then runs `forward_vision`) |
 | high-res tiled `detect_image_tiled` | `OmniModel::detect_image_tiled` / `folo_omni::detect_image_tiled` (SAHI overlapping tiles + optional full frame) | `OmniModel::detect_image_tiled` / `folo_omni::detect_image_tiled` (batches `WorldVae::encode` + `forward_vision`) |
+| multi-scale & flip TTA `detect_image_tta` | `folo_omni::detect_image_tta` (centered zoom crops + horizontal flip + crop-aware WBF) | `folo_omni::detect_image_tta` (uniform `OmniModel` dispatch over `WorldVae` + `forward_vision`) |
 
 Both `FoloOmniModel` and `LatentOmniModel` implement the `OmniModel` trait, so `OmniRolloutEngine`,
 `TemporalDetectEngine`, `BatchedOmniRolloutEngine`, and `OmniPlanner` work uniformly over both pixel and VAE latent
@@ -357,6 +358,35 @@ let out = detect_image_tiled(&model, &frame_1080p, &NmsConfig::default(), 0.5, &
   `tiles` grid, `tile_count`, `full_frame_included`, and `image_size`. On `wasm32-unknown-unknown`, CPU-resident models
   run synchronously while GPU (WebGPU) models return `OmniError::Invalid` because synchronous GPU readbacks are
   unsupported.
+
+### Multi-scale & horizontal-flip Test-Time Augmentation (`detect_image_tta`)
+
+To improve recall and box localization on unfamiliar real-world frames without retraining, call
+`folo_omni::detect_image_tta(&model, &image, &nms, iou_alpha, &cfg)` over either `FoloOmniModel` or
+`LatentOmniModel`:
+
+```rust,ignore
+use folo_omni::{OmniTtaConfig, detect_image_tta};
+use folo_vision::nms::NmsConfig;
+
+let cfg = OmniTtaConfig::default() // flip_lr=true, crop_scales=[1.0, 0.85], fusion_iou=0.55
+    .with_min_view_votes(2);
+let out = detect_image_tta(&model, &frame, &NmsConfig::default(), 0.5, &cfg)?;
+```
+
+- **Centered zoom crops & flip views:** Because `FoloOmniModel` operates on a fixed `RoPE2d` grid (`image_size`),
+  multi-scale TTA extracts centered crops (`crop_scales` in `(0.25, 1.0]`), stretch-resizes (`ResizeMode::Stretch`)
+  each view to `model.config().image_size`, and optionally mirrors each view horizontally (`flip_lr`). For directional
+  classes (e.g. `left_arrow` ↔ `right_arrow`), set `flip_class_map` to an involution (`map[map[c]] == c`) so flipped
+  detections, `nms.classes`, and `nms.per_class_conf` remap symmetrically.
+- **Crop-visibility-aware Weighted Box Fusion:** `fuse_tta_views_with_crops` gives each view at most one geometric vote
+  per cluster (its highest-scoring box), normalizes cluster confidence by the effective visible views covering the box
+  (so border detections outside zoomed crops stay calibrated), caps `min_view_votes` per cluster to covering views, and
+  discards interior-crop-edge truncated boxes when a full-frame view is active.
+- **Single-view fast path & `wasm32`:** `OmniTtaConfig::single_view()` matches `detect_image` at native resolution
+  after clipping boxes to `[0, W] x [0, H]` and sorting deterministically (`cmp_detection_desc`). On
+  `wasm32-unknown-unknown`, CPU models are supported synchronously while GPU (WebGPU) models return
+  `OmniError::Invalid`.
 
 ### `TemporalDetectEngine` (streaming predictive detection & anticipation)
 Streams live frames through `FoloOmniModel` or `LatentOmniModel`, compiling hot streaming steps into split-stage
