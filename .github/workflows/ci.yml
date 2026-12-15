@@ -91,19 +91,19 @@ jobs:
         if: runner.environment == 'github-hosted'
         with:
           shared-key: "ci-${{ matrix.shard }}"
-          cache-on-failure: true
       - run: cargo fmt --all -- --check
         if: matrix.os == 'linux' && matrix.shard == 'check'
-      # ONNX export parity (docs/CLI.md, ONNX export): crates/folo-cli/tests/onnx.rs runs the exported graphs in
-      # onnxruntime through bench/parity/onnx_check.py. The test skips without a Python; on Linux this step gives it
-      # one (pinned onnx / onnxruntime / numpy) and FOLO_ONNX_REQUIRED turns a missing or broken one into a failure.
-      # A self-hosted runner keeps the venv next to its target dir, one per set of pins.
+      # ONNX export parity (docs/CLI.md, ONNX export): crates/folo-vision/tests/model/onnx.rs (engine) and
+      # crates/folo-cli/tests/onnx.rs (apps) run exported graphs in onnxruntime through bench/parity/onnx_check.py.
+      # The tests skip without a Python; on Linux both test shards get one (pinned onnx / onnxruntime / numpy) and
+      # FOLO_ONNX_REQUIRED turns a missing or broken one into a failure. A self-hosted runner keeps the venv next to
+      # its target dir, one per set of pins.
       - uses: actions/setup-python@v5
-        if: matrix.os == 'linux' && matrix.shard == 'apps'
+        if: matrix.os == 'linux' && matrix.shard != 'check'
         with:
           python-version: "3.12"
       - name: onnx / onnxruntime / numpy (pinned)
-        if: matrix.os == 'linux' && matrix.shard == 'apps'
+        if: matrix.os == 'linux' && matrix.shard != 'check'
         shell: bash
         env:
           PINS: onnx==1.23.2 onnxruntime==1.31.1 numpy==2.5.4

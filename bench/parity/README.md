@@ -42,8 +42,9 @@ and writes nothing:
 - the test takes it from `FOLO_ONNX_PYTHON`, else from the venv at `FOLO_ONNX_VENV` (default `D:/folo-venvs/onnx`, the
   maintainers' machine);
 - without one it prints why and passes, unless `FOLO_ONNX_REQUIRED` is set (to anything but `0` or empty);
-- CI's `rust (linux)` job in `.github/workflows/ci.yml` installs pinned versions on Python 3.12 (step
-  "onnx / onnxruntime / numpy (pinned)") and sets both variables, so there a missing Python fails the test.
+- CI's `rust (linux, engine)` (`crates/folo-vision/tests/model/onnx.rs`) and `rust (linux, apps)`
+  (`crates/folo-cli/tests/onnx.rs`) jobs in `.github/workflows/ci.yml` install pinned versions on Python 3.12 (step
+  "onnx / onnxruntime / numpy (pinned)") and set both variables, so there a missing Python fails the test.
 
 It also runs by hand on such a directory: `python bench/parity/onnx_check.py MANIFEST.json [--bench N]` (`--bench N`
 also times N onnxruntime runs of each case's first input). The comparison's own tests:

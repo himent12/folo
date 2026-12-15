@@ -22,10 +22,11 @@ a filter that misses a dependency shows up there.
 - **`apps`** runs `cargo test --workspace` with `--exclude` for exactly those seven crates. Together the test
   shards cover the whole workspace on each OS. New crates under `crates/*` automatically run in `apps`.
 
-`rust (linux, apps)` requires ONNX export parity (docs/CLI.md, ONNX export). The CLI test
-`crates/folo-cli/tests/onnx.rs` runs the exported graphs in onnxruntime. This job provides a Python 3.12 venv
-with pinned `onnx`, `onnxruntime` and `numpy` (kept between runs on a self-hosted runner) and sets
-`FOLO_ONNX_REQUIRED=1` so a missing or broken venv fails the test.
+`rust (linux, engine)` and `rust (linux, apps)` require ONNX export parity (docs/CLI.md, ONNX export):
+`crates/folo-vision/tests/model/onnx.rs` (in `engine`) and `crates/folo-cli/tests/onnx.rs` (in `apps`) run the
+exported graphs in onnxruntime. Both Linux test shards provide a Python 3.12 venv with pinned `onnx`,
+`onnxruntime` and `numpy` (kept between runs on a self-hosted runner) and set `FOLO_ONNX_REQUIRED=1` so a missing
+or broken venv fails the test.
 
 On GitHub-hosted runners, each shard sets `CARGO_BUILD_JOBS=$(nproc)` to match the available CPUs and uses its
 own `Swatinem/rust-cache` key. The default `jobs = 8` in `.cargo/config.toml` would schedule twice as many build
