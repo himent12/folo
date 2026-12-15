@@ -11,6 +11,8 @@ mod latent;
 pub mod memory_gate;
 pub mod neck;
 pub mod ops;
+#[cfg(not(target_arch = "wasm32"))]
+mod upsample;
 
 use folo_api::OmniModelSummary;
 use folo_core::rng::Rng;

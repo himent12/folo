@@ -49,6 +49,10 @@ impl UpStage {
     }
 
     fn forward(&self, x: &Tensor) -> Result<Tensor> {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(y) = super::upsample::coarse_projection(x, &self.conv)? {
+            return Ok(y);
+        }
         Ok(x.conv2d_up2x(&self.conv.weight, self.conv.bias.as_ref())?)
     }
 }
@@ -922,5 +926,20 @@ impl Module for OmniDynamicsCore {
         if let Some(head) = &self.reward_done_head {
             f("reward_done_head", head);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn training_checks_the_original_decoder_weight_before_backward() -> Result<()> {
+        let stage = UpStage::new(2, 3, &mut Rng::seed(2316))?;
+        let x = Tensor::ones([1, 2, 8, 8]).requires_grad_();
+        let loss = stage.forward(&x)?.sum_all()?;
+        folo_core::with_no_grad(|| stage.conv.weight.fill_assign(0.0))?;
+        assert!(matches!(loss.backward(), Err(folo_core::Error::ModifiedInPlace { .. })));
+        Ok(())
     }
 }

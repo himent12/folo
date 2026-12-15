@@ -144,6 +144,8 @@ are the order the project was built in; what is open is marked `[ ]` or `[~]`, m
 - [x] **Omni learning from sparse rewards** uses [logged motion and returns](OMNI.md#learning-which-objects-matter-from-replay)
   to guide discrete and continuous actors toward or away from objects, including on random replay without demonstrations.
   It can also infer when the effect of a command depends on the current pose, as in Snake.
+- [x] **Omni decoder reuse** computes [nine coarse projections](OMNI.md#coarse-projections-for-2-decoder-stages)
+  before doubling the grid. The native F32 CPU future-pyramid adapter ran 1.23–1.91× faster in paired Nano tests.
 
 ## M5 — polish
 - [x] Shared Studio and Desktop navigation, SVG artwork, Labeling shortcut, training status and title bar controls (#1107)

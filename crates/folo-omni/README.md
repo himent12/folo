@@ -186,6 +186,7 @@ batched rollouts, and Object-Aware GPU MPC planning inside a single pure GroupNo
 | [src/error.rs](src/error.rs) | `OmniError`, `Result<T>`, and internal error bridges |
 | [src/config.rs](src/config.rs) | `OmniScale` (`TinyTest`/`Nano`/`Small`/`Medium`), `OmniScaleSpec`, `OmniModelConfig`, `to_world_model_config`, `to_api_summary` |
 | [src/model/ops.rs](src/model/ops.rs) | Shared `ConvGnSilu`, `GnResBlock`, dtype alignment, AMP-safe spatial max, checkpoint helpers |
+| [src/model/upsample.rs](src/model/upsample.rs) | Native CPU inference with coarse channel projections and a shared spatial sum in the decoder and future pyramid |
 | [src/model/encoder.rs](src/model/encoder.rs) | `OmniPerceptionEncoder`, `OmniSppf`, `PerceptionPyramid` |
 | [src/model/neck.rs](src/model/neck.rs) | `OmniNeck` (folded `SPD -> Conv2x2` `p2_proj` & `Conv1x1` up-split), `OmniNeckFeatures`, `PredictiveFusionGate` (`forward_with_telemetry` & on-device reliability gating) |
 | [src/model/detect_head.rs](src/model/detect_head.rs) | `OmniDetectHead` (`HeadOutputV2`, `iou_head`, `PeakSuppress` O2O, zero-redundant `cls_maps`) |
@@ -312,6 +313,7 @@ batched rollouts, and Object-Aware GPU MPC planning inside a single pure GroupNo
 | [tests/realworld/venue_adapt.rs](tests/realworld/venue_adapt.rs) | Unsupervised test-time venue adaptation tests (`VenueColorProfile`, `VenueColorCalibrator`, `VenueAdaptConfig`, `NormAffineSnapshot`, `adapt_group_norm_affine` on pixel, latent, and GPU models) |
 | [benches/omni_speed.rs](benches/omni_speed.rs) | GPU/CPU inference microbenchmarks (`detect_image`, `OmniRolloutEngine`, `TemporalDetectEngine`, `BatchedOmniRolloutEngine`, `OmniPlanner`) vs standalone `folo-vision` & `folo-world` baselines |
 | [benches/omni_res_scaling.rs](benches/omni_res_scaling.rs) | Resolution-scaling benchmark comparing pixel vs latent (`d4`/`d8`) `TemporalDetectEngine::detect_next` and `OmniRolloutEngine::step` across `64x64`, `256x256`, `512x256`, `512x288`, and `640x384` |
+| [benches/future_pyramid.rs](benches/future_pyramid.rs) | Paired CPU latency and feature error for the d4 pixel-perception `FuturePyramidAdapter` against explicit nearest-neighbor expansion |
 | [benches/omni_rl.rs](benches/omni_rl.rs) | Matched actor training, direct replay fits and real-environment returns from saved policies |
 | [benches/omni_train_speed.rs](benches/omni_train_speed.rs) | GPU/CPU training throughput & validation microbenchmarks (`Joint` F32 & AMP, `64×64` & `128×128`, `bptt=1/2`, Self-Forcing, perceptual, `grad_accum`, in-loop validation) |
 | [benches/sample_efficiency.rs](benches/sample_efficiency.rs) | Deterministic 5/20/50-episode learning-curve benchmark (`Full` vs `DynamicsNormAndBridges` + augmentation) with `--fast-smoke` mode |

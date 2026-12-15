@@ -94,6 +94,45 @@ flowchart LR
   `OmniModelConfig::grad_checkpoint = true` wraps encoder and dynamics residual/attention blocks in
   `folo_nn::checkpoint_module` during training.
 
+### Coarse projections for 2× decoder stages
+
+The three dynamics decoder upsampling stages and the two `pixel_perception` future-pyramid refinements
+share a native F32 CPU inference path for nearest-neighbor expansion followed by a padded 3×3 convolution.
+At each coarse site `(r,s)`, a single pointwise layer computes all nine channel projections
+`Q[o,i,j,r,s] = sum_c W[o,c,i,j] X[c,r,s]`. Each projection contributes to the 2×2 output box starting
+at `(2r+1-i, 2s+1-j)`, clipped to the fine grid. Adjacent phases share a boundary sum. Bias enters once
+per output, before any normalization or activation.
+
+This uses 9 channel dot products per output channel per coarse site, down from 36 in the explicit graph.
+It retains the original 3×3 weights, shapes and checkpoint keys. Floating-point addition order changes,
+so results can differ by roundoff. Grids below 64 coarse sites and projections exceeding 64 MiB of
+temporary planes use the original graph, as do GPU, wasm and reduced precision. The cap covers the
+projection tensor alone. This optimization requires `no_grad`. With gradient recording enabled the
+original convolution checks the original weight version at backward time and avoids holding nine
+extra projection planes on the tape.
+
+For background, see [Colbert et al. on equivalent upsampling operators](https://arxiv.org/abs/2107.07647),
+[Hayami et al. on cascaded 2× video decoding](https://arxiv.org/abs/2609.23555) and
+[Andersen on measuring arithmetic savings against memory traffic](https://arxiv.org/abs/2612.03052).
+The nine projections and shared boundary sums here follow directly from Omni's nearest-neighbor geometry.
+
+Run `RAYON_NUM_THREADS=8 cargo bench -p folo-omni --bench future_pyramid` to compare the complete Nano
+d4 pixel-perception adapter with explicit resize and convolution. The benchmark uses the same seeded
+weights and synthetic features for both paths, alternates their order and reports medians over 21 pairs
+after three warm-up pairs. The table reports medians of five such runs on a shared i7-14700KF, with
+speedup computed from the two reported times.
+
+| Pixel size | Batch | Explicit (ms) | Coarse (ms) | Speedup | Max absolute feature error | Relative L2 error |
+|---|---:|---:|---:|---:|---:|---:|
+| 256×256 | 1 | 1.033 | 0.839 | 1.23× | 3.82e-6 | 5.17e-7 |
+| 512×288 | 1 | 1.674 | 1.299 | 1.29× | 3.58e-6 | 5.25e-7 |
+| 640×384 | 1 | 2.667 | 1.811 | 1.47× | 3.10e-6 | 5.12e-7 |
+| 512×288 | 4 | 6.019 | 3.154 | 1.91× | 3.58e-6 | 5.19e-7 |
+
+Errors cover all three output levels together. Speed depends on grid size, worker count and machine load.
+These timings isolate the adapter. They do not measure training throughput, full rollouts, detection
+accuracy or the accumulation of rounding error over a long trajectory.
+
 ### Pixel-space (`FoloOmniModel`) vs latent-space (`LatentOmniModel`)
 
 | property | pixel-space `FoloOmniModel` | latent-space `LatentOmniModel` (`WorldVae`) |
