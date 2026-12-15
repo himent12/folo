@@ -1583,6 +1583,13 @@ Developed strictly on the 5,000-image `train2017` `train-dev` split (both `folo-
   penalties with up to eight same-class neighbors on the final geometry. Four synchronous rounds update the logits,
   with the original evidence reintroduced every round. This changes scores and their order, leaving box coordinates
   to the selected fusion rule. See the [equations, depth comparison and COCO measurements](notes/loop-decoder.md).
+- **`--score dfl-rank`** adds a 12-unit SiLU readout and a linear skip to the frozen loop scores.
+  It uses DFL uncertainty, proposal scatter, same-class shape agreement and ambiguity between
+  overlapping labels. Up to 24 senders contribute. Missing DFL entropy or stride data leaves the
+  loop scores unchanged. The weights were fit on COCO train2017 with FOLO-n v6. Use
+  `--fusion sebf --iou 0.78 --max-det 1000` to reproduce 0.39383 COCO val2017 AP at 640.
+  See the [training, equations and validation breakdown](notes/rank-decoder.md) and
+  measure the effect on your own data before selecting a threshold.
 
 On the single locked 5,000-image COCO `val2017` evaluation (pycocotools-exact, 1,000 paired image bootstrap resamples,
 seed 0), `--fusion sebf --score dfl-cgr --iou 0.78 --max-det 1000` achieves:

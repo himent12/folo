@@ -312,7 +312,8 @@ The detector ([VISION.md](VISION.md) for the implementation, [MODEL.md](MODEL.md
 backbone, SPPF, C2PSA, a PAN-FPN neck and an anchor-free decoupled head on strides 8 / 16 / 32, per scale
 `n/s/m/l/x` (plus FOLO v2-Iso in `model/v2/`); `head = "o2o"` adds the NMS-free one-to-one branch. The loss is TAL +
 BCE + CIoU + DFL (plus optional distillation in `loss/distill/`), on folo-core ops on the CPU and as folo-gpu kernels
-on a GPU. Box ops, NMS / box fusion (`nms/`, `fusion/`) and metrics work on plain slices
+on a GPU. Box ops, NMS, box fusion, the optional [DFL-Rank scorer](notes/rank-decoder.md)
+(`nms/`, `fusion/`, `fusion/rank/`) and metrics work on plain slices
 ([METRICS.md](METRICS.md) defines mAP). The `Trainer` runs MODEL.md §8 end to end and reports through docs/API.md's
 event types; the `Predictor` evaluates the head candidate-first on both devices; `export::onnx` writes an opset-17
 graph that mirrors `forward`.

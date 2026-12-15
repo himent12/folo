@@ -160,11 +160,12 @@ fn clipping_pair_capacity_and_config_validation() {
 #[test]
 fn validate_matches_serial_cpu_and_gpu() {
     use crate::fusion::ScoreRule;
-    const CASES: [(BoxFusion, ScoreRule); 4] = [
+    const CASES: [(BoxFusion, ScoreRule); 5] = [
         (BoxFusion::None, ScoreRule::None),
         (BoxFusion::Dfl, ScoreRule::None),
         (BoxFusion::Dfl, ScoreRule::DflRepulse),
         (BoxFusion::Sebf, ScoreRule::DflLoop),
+        (BoxFusion::Sebf, ScoreRule::DflRank),
     ];
     let (model, ds) = untrained(Device::Cpu);
     for (fusion, score) in CASES {

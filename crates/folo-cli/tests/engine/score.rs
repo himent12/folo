@@ -41,17 +41,19 @@ fn score_consensus_on_val_and_predict() {
 fn feedback_on_val_and_predict() {
     let tiny = tiny_run();
     let (data, best) = (&tiny.data, tiny.run.join("weights/best.folo"));
-    let opts = "--fusion sebf --iou 0.78 --max-det 1000 --score dfl-loop";
-    let val = run_ok(&["val", "--model", s(&best), "--data", s(data)], &format!("--workers 1 {opts}"));
-    assert_eq!(val[0]["score"], "dfl-loop");
-    let images = data.join("images/val");
-    let out = run_ok(&["predict", "--model", s(&best), s(&images)], &format!("--conf 0.001 {opts}"));
-    let mut scores = out
-        .iter()
-        .filter(|l| l["event"] == "prediction")
-        .flat_map(|p| p["boxes"].as_array().unwrap())
-        .map(|b| b["score"].as_f64().unwrap())
-        .peekable();
-    assert!(scores.peek().is_some());
-    assert!(scores.all(|p| (0.0..=1.0).contains(&p)));
+    for rule in ["dfl-loop", "dfl-rank"] {
+        let opts = format!("--fusion sebf --iou 0.78 --max-det 1000 --score {rule}");
+        let val = run_ok(&["val", "--model", s(&best), "--data", s(data)], &format!("--workers 1 {opts}"));
+        assert_eq!(val[0]["score"], rule);
+        let images = data.join("images/val");
+        let out = run_ok(&["predict", "--model", s(&best), s(&images)], &format!("--conf 0.001 {opts}"));
+        let mut scores = out
+            .iter()
+            .filter(|l| l["event"] == "prediction")
+            .flat_map(|p| p["boxes"].as_array().unwrap())
+            .map(|b| b["score"].as_f64().unwrap())
+            .peekable();
+        assert!(scores.peek().is_some());
+        assert!(scores.all(|p| (0.0..=1.0).contains(&p)));
+    }
 }

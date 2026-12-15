@@ -59,8 +59,11 @@ pub enum ScoreArg {
     /// Four rounds of support and duplicate competition between overlapping predictions.
     #[value(name = "dfl-loop")]
     DflLoop,
+    /// Refine the four feedback rounds with a frozen COCO-trained scorer for localization and label ambiguity.
+    #[value(name = "dfl-rank")]
+    DflRank,
 }
-impl_enum_from!(ScoreArg => folo_vision::fusion::ScoreRule { None, Consensus, Elc, DflConsensus, DflRepulse, DflCgr, DflCgrDiou, DflLoop });
+impl_enum_from!(ScoreArg => folo_vision::fusion::ScoreRule { None, Consensus, Elc, DflConsensus, DflRepulse, DflCgr, DflCgrDiou, DflLoop, DflRank });
 
 /// Dataset split.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
@@ -239,7 +242,8 @@ pub struct ValArgs {
     /// consensus, DFL Shannon entropy, cross-stride agreement and greedy log-survival soft repulsion (best with
     /// `--fusion dfl --iou 0.75 --max-det 1000`), `dfl-cgr` / `dfl-cgr-diou` gate greedy repulsion by suppressor confidence
     /// `p_m^{0.25}` (`γ = 3.0`, using IoU or `max(0, DIoU)`). `dfl-loop` runs four rounds of support and duplicate
-    /// competition. Try `--fusion sebf --iou 0.78 --max-det 1000` with either confidence gating or the loop.
+    /// competition. `dfl-rank` adds a frozen COCO-trained scorer using DFL uncertainty, support and other boxes.
+    /// Try `--fusion sebf --iou 0.78 --max-det 1000` with confidence gating, the loop or the learned scorer.
     /// `consensus` scales probabilities by cluster mass (changes the score scale). Off by default.
     #[arg(long, value_enum, default_value_t = ScoreArg::None)]
     pub score: ScoreArg,
@@ -306,8 +310,8 @@ pub struct PredictArgs {
     /// Post-NMS box fusion options.
     #[command(flatten)]
     pub fusion: FusionArgs,
-    /// Score of each kept box (docs/MODEL.md §9.4). `elc`, `dfl-consensus`, `dfl-repulse`, `dfl-cgr`, `dfl-cgr-diou` and
-    /// `dfl-loop` (four rounds of feedback) update
+    /// Score of each kept box (docs/MODEL.md §9.4). `elc`, `dfl-consensus`, `dfl-repulse`, `dfl-cgr`, `dfl-cgr-diou`,
+    /// `dfl-loop` (four feedback rounds) and `dfl-rank` (loop plus a COCO-trained scorer) update
     /// log-odds from exclusive suppressor mass (plus DFL precision / entropy and soft repulsion) while preserving
     /// the `[0, 1]` scale; when `--conf > 0.10`, supporting anchors are gathered down to 0.10 before filtering
     /// final scores by `--conf` (for `--conf <= 0.10`, calibrated scores below `--conf` are kept in full).
