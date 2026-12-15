@@ -18,3 +18,4 @@ mod teacher_distill;
 mod temporal_memory;
 mod tiled_detect;
 mod uncertainty;
+mod venue_adapt;

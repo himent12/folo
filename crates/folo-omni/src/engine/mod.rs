@@ -17,6 +17,10 @@
 //! - [`diverse_rollout`]: variance-reduced multi-future Rectified Flow sampling
 //!   ([`DiverseNoiseStrategy`], [`sample_diverse_noise`], [`sample_diverse_futures`]) using
 //!   antithetic and Gram-Schmidt orthogonalized Gaussian ensembles in a single batched pass.
+//! - [`venue_adapt`]: unsupervised test-time venue adaptation via zero-backprop RGB photometric
+//!   calibration ([`VenueColorProfile`], [`VenueColorCalibrator`]) and GroupNorm-affine entropy
+//!   minimization ([`VenueAdaptConfig`], [`NormAffineSnapshot`], [`VenueAdaptReport`],
+//!   [`adapt_group_norm_affine`]).
 
 pub mod batched;
 pub mod cut_guard;
@@ -31,6 +35,7 @@ pub mod temporal_detect;
 pub mod tiled;
 pub mod tracker;
 pub mod tta;
+pub mod venue_adapt;
 
 use std::collections::HashMap;
 use std::hash::Hash;
@@ -67,6 +72,10 @@ pub use temporal_detect::{
 pub use tiled::{OmniTileConfig, OmniTiledOutput, detect_image_tiled, unmap_tile_detections};
 pub use tracker::{OmniTrackConfig, OmniTracker};
 pub use tta::{OmniTtaConfig, OmniTtaOutput, detect_image_tta};
+pub use venue_adapt::{
+    NormAffineSnapshot, VenueAdaptConfig, VenueAdaptReport, VenueColorCalibrator, VenueColorProfile,
+    adapt_group_norm_affine,
+};
 
 /// Forecasting mode for autonomous action-free rollouts and multi-step box anticipation.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
