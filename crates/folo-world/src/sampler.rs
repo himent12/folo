@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::WorldActionConfig;
 use crate::error::{Result, WorldError};
-use crate::model::{VelocityOutput, WorldModel, match_dtype};
+use crate::model::{EvaluationCache, SolveCache, VelocityOutput, VelocityRequest, WorldModel, match_dtype};
 
 /// Explicit ODE solver for integrating `dx/dt = v_theta(x, context, t, tau, action)` from `t = 0` to `1`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -340,19 +340,36 @@ pub fn sample_next_frame_from_noise_with_memory<W: WorldModel + ?Sized>(
     let mut last_done = None;
     let mut last_memory = None;
 
-    let eval = |x_in: &Tensor, t_in: &Tensor| {
-        eval_velocity(
-            model,
-            x_in,
-            context,
-            t_in,
-            &tau,
-            action,
-            null_action.as_ref(),
-            memory,
-            cfg.cfg_scale,
-            cfg.cfg_rescale,
-        )
+    // Retain the ordinary path for differentiable solves and single-forward sampling.
+    let repeated = cfg.num_steps > 1 || cfg.solver == OdeSolver::Midpoint || null_action.is_some();
+    let mut solve = if repeated && !folo_core::is_grad_enabled() {
+        model.native_sampler().map(|backbone| (backbone, SolveCache::default()))
+    } else {
+        None
+    };
+    let mut eval = |x_t: &Tensor, t: &Tensor, last: bool| -> Result<VelocityOutput> {
+        let mut pair = null_action.as_ref().map(|_| EvaluationCache::default());
+        let mut predict = |action: &Tensor, null: bool| {
+            if let Some((backbone, cache)) = &mut solve {
+                backbone.predict(VelocityRequest {
+                    x_t,
+                    context,
+                    t,
+                    tau: &tau,
+                    action,
+                    memory,
+                    need_heads: last && !null,
+                    null,
+                    solve: Some(cache),
+                    pair: pair.as_mut(),
+                })
+            } else {
+                model.predict_velocity_with_memory(x_t, context, t, &tau, action, memory)
+            }
+        };
+        let cond = predict(action, false)?;
+        let uncond = null_action.as_ref().map(|a| predict(a, true)).transpose()?;
+        guide_velocity(x_t, cond, uncond, cfg.cfg_scale, cfg.cfg_rescale)
     };
 
     for step in 0..cfg.num_steps {
@@ -360,27 +377,28 @@ pub fn sample_next_frame_from_noise_with_memory<W: WorldModel + ?Sized>(
         let t1 = cfg.schedule.t_at(step + 1, cfg.num_steps);
         let dt = t1 - t0;
         let t0_tensor = Tensor::full_with([b], t0 as f64, dtype, device)?;
+        let last = step + 1 == cfg.num_steps;
 
         let out = match cfg.solver {
             OdeSolver::Euler => {
-                let out = eval(&x, &t0_tensor)?;
+                let out = eval(&x, &t0_tensor, last)?;
                 x = x.add(&out.velocity.mul_scalar(dt)?)?;
                 out
             }
             OdeSolver::Midpoint => {
-                let out1 = eval(&x, &t0_tensor)?;
+                let out1 = eval(&x, &t0_tensor, false)?;
                 let x_mid = x.add(&out1.velocity.mul_scalar(0.5 * dt)?)?;
                 let t_mid = Tensor::full_with([b], (0.5 * (t0 + t1)) as f64, dtype, device)?;
-                let out2 = eval(&x_mid, &t_mid)?;
+                let out2 = eval(&x_mid, &t_mid, last)?;
                 x = x.add(&out2.velocity.mul_scalar(dt)?)?;
                 out2
             }
             OdeSolver::Heun => {
-                let out1 = eval(&x, &t0_tensor)?;
+                let out1 = eval(&x, &t0_tensor, last)?;
                 let x_pred = x.add(&out1.velocity.mul_scalar(dt)?)?;
-                if step + 1 < cfg.num_steps {
+                if !last {
                     let t1_tensor = Tensor::full_with([b], t1 as f64, dtype, device)?;
-                    let out2 = eval(&x_pred, &t1_tensor)?;
+                    let out2 = eval(&x_pred, &t1_tensor, false)?;
                     let v_avg = out1.velocity.add(&out2.velocity)?.mul_scalar(0.5 * dt)?;
                     x = x.add(&v_avg)?;
                     out2
@@ -441,27 +459,19 @@ pub fn sample_next_frame_with_memory<W: WorldModel + ?Sized>(
     sample_next_frame_from_noise_with_memory(model, context, action, &z0, memory, cfg)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn eval_velocity<W: WorldModel + ?Sized>(
-    model: &W,
+fn guide_velocity(
     x: &Tensor,
-    context: &Tensor,
-    t: &Tensor,
-    tau: &Tensor,
-    action: &Tensor,
-    null_action: Option<&Tensor>,
-    memory: Option<&Tensor>,
+    mut cond: VelocityOutput,
+    uncond: Option<VelocityOutput>,
     cfg_scale: f32,
     cfg_rescale: f32,
 ) -> Result<VelocityOutput> {
-    let mut cond = model.predict_velocity_with_memory(x, context, t, tau, action, memory)?;
-    let Some(null_act) = null_action else {
+    let Some(uncond) = uncond else {
         if cond.velocity.dtype() != x.dtype() {
             cond.velocity = cond.velocity.to_dtype(x.dtype())?;
         }
         return Ok(cond);
     };
-    let uncond = model.predict_velocity_with_memory(x, context, t, tau, null_act, memory)?;
     let velocity = if cfg_rescale > 0.0 {
         // Lin et al. (2024) per-sample CFG variance rescaling in F32 with zero host sync.
         let cond_f32 = match_dtype(&cond.velocity, DType::F32)?;

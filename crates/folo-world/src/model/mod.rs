@@ -6,6 +6,7 @@ mod blocks;
 pub mod dit;
 mod latent;
 mod memory;
+mod sampling;
 mod unet;
 pub mod value_head;
 
@@ -26,6 +27,8 @@ pub use dit::{
 };
 pub use latent::LatentFlowWorldModel;
 pub use memory::SpatialMemoryCell;
+pub use sampling::NativeSampler;
+pub(crate) use sampling::{EvaluationCache, SolveCache, VelocityRequest};
 pub use unet::FlowWorldModel;
 #[cfg(not(target_arch = "wasm32"))]
 pub use value_head::inspect_world_value_head_meta;
@@ -98,6 +101,13 @@ pub trait WorldModel: Module {
         self.predict_velocity(x_t, context, t, tau, action)
     }
 
+    /// Opt into a single native backbone for the entire no-grad solve. Only transparent
+    /// wrappers that always use that backbone should delegate this method. A model that
+    /// routes or changes any request should keep the default full forwards.
+    fn native_sampler(&self) -> Option<NativeSampler<'_>> {
+        None
+    }
+
     /// Whether this model accepts `context_len`-step action histories (`[B, L]` discrete or
     /// `[B, L, A]` / `[B, L, A + 1]` continuous) in [`Self::predict_velocity`].
     ///
@@ -159,28 +169,6 @@ pub(crate) fn world_to_nn_err(e: WorldError) -> folo_nn::Error {
         WorldError::Nn(n) => n,
         other => folo_nn::Error::Invalid(other.to_string()),
     }
-}
-
-/// Rectified-Flow x1-residual parameterization shared by [`FlowWorldModel`] and [`DiTWorldModel`]:
-/// `x1_hat = (1 - tau) * c_last + delta`, `velocity = (x1_hat - x_t) / max(1 - t, 0.05)`.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn x1_residual_velocity(
-    delta: &Tensor,
-    context: &Tensor,
-    x_t: &Tensor,
-    t: &Tensor,
-    tau: &Tensor,
-    b: usize,
-    c_z: usize,
-    context_len: usize,
-) -> Result<Tensor> {
-    let out_dt = delta.dtype();
-    let c_last = match_dtype(&context.narrow(1, c_z * (context_len - 1), c_z)?, out_dt)?;
-    let x_t_c = match_dtype(x_t, out_dt)?;
-    let keep_ctx = match_dtype(&tau.reshape([b, 1, 1, 1])?.rsub_scalar(1.0)?, out_dt)?;
-    let x1_hat = c_last.mul(&keep_ctx)?.add(delta)?;
-    let denom = match_dtype(&t.reshape([b, 1, 1, 1])?.rsub_scalar(1.0)?.maximum_scalar(0.05)?, out_dt)?;
-    Ok(x1_hat.sub(&x_t_c)?.div(&denom)?)
 }
 
 /// Validate or zero-initialize incoming recurrent spatial memory for a stateful backbone.
@@ -389,6 +377,10 @@ macro_rules! impl_latent_world_model {
                 memory: Option<&folo_core::Tensor>,
             ) -> crate::error::Result<crate::model::VelocityOutput> {
                 self.$field.predict_velocity_with_memory(x_t, context, t, tau, action, memory)
+            }
+
+            fn native_sampler(&self) -> Option<crate::model::NativeSampler<'_>> {
+                self.$field.native_sampler()
             }
         }
     };
