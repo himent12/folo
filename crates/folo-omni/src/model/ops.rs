@@ -187,6 +187,10 @@ pub(crate) fn run_adagn_res_block(
     cond: &Tensor,
     ckpt: bool,
 ) -> Result<Tensor> {
+    #[cfg(not(target_arch = "wasm32"))]
+    if super::cpu_adagn::eligible(x) {
+        return super::cpu_adagn::residual(block, x, cond);
+    }
     if ckpt && is_grad_enabled() {
         let b = Arc::clone(block);
         Ok(checkpoint_module(block.as_ref(), &[x, cond], move |xs| {

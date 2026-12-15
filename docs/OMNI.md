@@ -133,6 +133,76 @@ Errors cover all three output levels together. Speed depends on grid size, worke
 These timings isolate the adapter. They do not measure training throughput, full rollouts, detection
 accuracy or the accumulation of rounding error over a long trajectory.
 
+### CPU inference in the flow loop
+
+Each velocity evaluation in Nano passes through ten adaptive GroupNorm residual blocks. The feature maps
+change with every evaluation, while the convolution filters stay fixed. For native F32 CPU inference,
+the blocks use the core inference convolution for 3×3 layers on grids with at least 1,024 sites and
+both sides at least 24. Input width must be 32–1,024 channels and output width 64–1,024 channels.
+This conservative range selects the F(4×4) path, which checks the transformed weights and
+recomputes overflowed tiles directly. Narrow grids keep direct convolution. The core can
+reuse Winograd filter transforms across evaluations and
+frames at the cost of extra memory for cached filters. Each residual sum writes into the fresh
+convolution output so the original skip stays intact.
+
+On tensors with at least 16,384 elements, the blocks and the final decoder normalization also apply
+all channel coefficients in one pass over the freshly normalized planes. Given a standardized element
+`z` in sample `n`, channel `c`, the input to GELU is
+`((z * gamma[c] + beta[c]) * (1 + scale[n,c])) + shift[n,c]`. The first normalization in each block
+uses only the inner affine transform. The loop preserves the order of the individual operations and
+removes three full read/write passes for a modulated plane and one for an unmodulated plane.
+At 320×96 in Nano this saves about 259 MiB of logical reads and writes per velocity evaluation
+across the residual blocks and final normalization. Actual memory traffic depends on caching.
+Winograd changes the summation order, so small differences can accumulate across frames.
+GPU, wasm, reduced precision and gradient recording retain the original graph.
+
+Run `RAYON_NUM_THREADS=8 cargo bench -p folo-omni --bench forecast` for an untrained 320×96 Nano
+with initialization seed 2316 and a three-frame context. Set `OMNI_WEIGHTS` to use a trained
+pixel-space checkpoint. The benchmark runs F32 arithmetic after loading, including when the file
+stores F16 weights. Optionally set `OMNI_RGB` to a file
+containing exactly `context_len` consecutive packed RGB24 frames at model resolution, oldest first.
+Without a file the benchmark generates seeded inputs. Change `OMNI_HORIZON` to vary the number of
+predicted frames (default 3). It starts each forecast from the same
+state, with Gaussian noise seeded at 42, zero actions, and one or four Euler evaluations per frame.
+The timed region includes perception, flow integration, the future feature pyramid, any reward and
+done outputs, and the rolling state update. It excludes loading, reset, validation and box decoding.
+
+To time a revision predating the benchmark, copy only `crates/folo-omni/benches/forecast.rs` to that
+checkout and append a `[[bench]]` table with `name = "forecast"` and `harness = false` to the crate's
+`Cargo.toml`. Use the same build profile, worker count, benchmark source and inputs on both revisions.
+For cross-revision comparisons, set `OMNI_DUMP_DIR` to a fresh empty directory for each checkpoint and
+revision. The warm-up writes `euler-1.f32` and `euler-4.f32` as little-endian floats. Each frame contributes
+the clamped RGB tensor, raw output, F3/F4/F5 and any reward and done logits in that order, followed
+after all frames by any final recurrent memory. The benchmark checks finite values and repeatable
+fingerprints within each run. Keep these outputs local when the inputs are private.
+
+The following CPU measurements used three trained Nano checkpoints and consecutive frames from the
+same local video resized to each checkpoint's resolution. On a shared i7-14700KF with eight Rayon
+workers, the run order was baseline, optimized, optimized, baseline. Both release binaries used the
+same timing loop. The baseline was `aead1dfb3`, including the coarse decoder projection above.
+Each process warmed up once per solver setting and timed three rollouts. Times are the median of
+six rollout averages in milliseconds per forecast frame.
+
+| Resolution | Context | Euler steps | Baseline (ms) | Optimized (ms) | Speedup | Max absolute RGB error | Future relative L2 error |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 320×96 | 3 | 1 | 98.8 | 72.7 | 1.36× | 1.73e-6 | 1.53e-6 |
+| 320×96 | 3 | 4 | 356.0 | 249.8 | 1.43× | 1.67e-6 | 9.59e-7 |
+| 192×192 | 4 | 1 | 143.9 | 104.6 | 1.38× | 0 | 3.87e-6 |
+| 192×192 | 4 | 4 | 495.4 | 388.5 | 1.28× | 0 | 3.42e-6 |
+| 640×192 | 3 | 1 | 619.1 | 462.3 | 1.34× | 1.19e-6 | 1.03e-6 |
+| 640×192 | 3 | 4 | 2428.2 | 1971.4 | 1.23× | 2.62e-6 | 9.58e-7 |
+
+RGB errors cover all three frames in `[-1,1]`. Future errors combine all three levels across the rollout.
+Only the 192×192 checkpoint emitted reward and done outputs. Their maximum absolute error was below
+9e-7. Shared-machine load varied, with baseline 320×96 four-step samples ranging from 331 to 465 ms.
+The source video and checkpoints are local. The seeded fixture exercises the same benchmark independently.
+
+With the three trained models, a separate 24-frame comparison used seeded starting contexts,
+six workers and the same two Euler settings. The maximum absolute RGB differences over all frames
+were 7.06e-4 at 320×96, zero at 192×192 and 7.36e-4 at 640×192. This is up to 0.094 of an
+8-bit intensity step before quantization. These measurements quantify drift from the direct path.
+They do not measure accuracy against future video, establish a bound for other trajectories or measure GPU speed.
+
 ### Pixel-space (`FoloOmniModel`) vs latent-space (`LatentOmniModel`)
 
 | property | pixel-space `FoloOmniModel` | latent-space `LatentOmniModel` (`WorldVae`) |

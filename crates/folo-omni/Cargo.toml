@@ -56,3 +56,7 @@ harness = false
 [[bench]]
 name = "future_pyramid"
 harness = false
+
+[[bench]]
+name = "forecast"
+harness = false
