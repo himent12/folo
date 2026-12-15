@@ -598,7 +598,9 @@ Either pixel or latent models can use it, independently of RGB feedback.
 It cannot recover an object that the future head missed.
 
 In Rust, create one `ForecastBoxFilter::default()` per trajectory and batch
-lane. Pass each vector from `OmniRolloutStep::anticipated_detections` to
+lane. Drop decoded boxes with zero or negative width or height, as the
+CLI and replay benchmark do. Pass each remaining vector from
+`OmniRolloutStep::anticipated_detections` to
 `filter.update(&mut boxes)?`, including empty vectors. Call `filter.reset()`
 when a new observation or a different trajectory starts. The filter validates
 finite coordinates, positive extents and probabilities before advancing.

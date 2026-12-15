@@ -78,7 +78,8 @@ def load(db, args):
         raw = detections(src, args.feedback)
         filtered = detections(dest, args.feedback, args.conf)
         for key, boxes in raw.items():
-            raw[key] = [d for d in boxes if d["score"] > args.conf]
+            raw[key] = [d for d in boxes if d["score"] > args.conf
+                        and d["x1"] < d["x2"] and d["y1"] < d["y2"]]
             if any(d["score"] <= args.conf for d in filtered.get(key, ())):
                 raise ValueError(f"{name}: replay with OMNI_BOX_CONF={args.conf}")
         if raw.keys() != filtered.keys():

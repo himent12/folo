@@ -44,7 +44,7 @@ fn main() {
             assert_eq!(previous, Some((row.seed, row.feedback, row.frame, row.step)));
         }
         previous = Some((row.seed, row.feedback, row.frame + 1, row.step + 1));
-        row.detections.retain(|d| d.score > conf);
+        row.detections.retain(|d| d.score > conf && d.bbox.x1 < d.bbox.x2 && d.bbox.y1 < d.bbox.y2);
         data.push((row.step, row.detections.clone()));
         filter.update(&mut row.detections).unwrap();
         if let Some(out) = &mut out {
