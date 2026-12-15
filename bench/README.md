@@ -27,6 +27,12 @@ the most recent real frame. Moving-pixel PSNR pools squared errors and active ch
 The 95% percentile intervals use 4,000 paired resamples of entire trajectories with seed 2316.
 They describe this sample. Multiple windows from the same video can be correlated.
 
+[`forecast_boxes.py`](forecast_boxes.py) compares the original anticipated detections with
+two simple controls and the [Omni forecast filter](../docs/OMNI.md#forecast-box-refinement)
+on TeamTrack side-view sequences. See the [input recipe](../docs/OMNI.md#reproducing-the-comparison)
+for the video crop, JSON Lines files, Python packages and arguments. It uses the official
+pycocotools evaluator for pooled AP and optional breakdowns by lead time and clip.
+
 ## Folders
 
 | folder | the question it answers | where the results are reported |

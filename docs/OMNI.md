@@ -588,6 +588,197 @@ affect these timings. Compare the two modes within a row.
 | GPU | 320×96 | 5.157 → 5.303 | 2.8% |
 | GPU | 640×192 | 12.832 → 13.239 | 3.2% |
 
+### Forecast box refinement
+
+`folo omni rollout --refine-forecast-boxes` uses the boxes at the preceding
+forecast step to adjust the current ones. This is optional, off by default,
+and works on decoded post-NMS predictions. It leaves frame generation,
+features, rewards, episode endings and the first forecast untouched.
+Either pixel or latent models can use it, independently of RGB feedback.
+It cannot recover an object that the future head missed.
+
+In Rust, create one `ForecastBoxFilter::default()` per trajectory and batch
+lane. Pass each vector from `OmniRolloutStep::anticipated_detections` to
+`filter.update(&mut boxes)?`, including empty vectors. Call `filter.reset()`
+when a new observation or a different trajectory starts. The filter validates
+finite coordinates, positive extents and probabilities before advancing.
+It returns boxes in descending score order. Clip them to the image when
+rendering. The CLI applies `--conf` twice, when decoding inputs and after
+refinement. Lowering the first threshold can introduce additional support
+in the next frame.
+
+The model's class scores can remain high even as localization deteriorates.
+We check earlier predictions for compatible positions and sizes. Recent
+work on [reliability in trajectory forecasts](https://arxiv.org/abs/2608.30899)
+and [localization uncertainty](https://arxiv.org/abs/2610.01409) motivates
+testing these signals separately. The following heuristic uses no additional
+learned weights. It assigns neither track IDs nor statistical coverage levels.
+
+#### Association and state
+
+Each step saves at most 64 boxes, chosen by raw score. Compare each of
+the current top 64 to the previous set, within class. Use center `c`,
+full extent `w` and raw probability `p`. A previous state has center
+`C`, unexpanded extent `W` and local score `P`. The first step saves
+`(c, w, p)`. For each candidate compute
+
+```text
+E = sum over x,y of ((c − C)² + (w − W)² / 4) / ((w + W) / 2)²
+q = √P / (1 + 2E)
+```
+
+The numerator is the mean of the two squared edge displacements on
+that axis. The normalization makes matching invariant to independent
+rescaling of the two coordinate axes. Choose the largest `q`, breaking
+ties in previous input score order. Several boxes may consult the same
+state. With no match take `q = 0` and use the current geometry as the prior.
+Compute the next state before sorting, clipping each axis separately.
+
+```text
+C' = c + q/8 · clamp(C − c, −w/2, w/2)
+W' = clamp(w + 3q/4 · (W − w), 0.8w, 1.25w)
+P' = p · (3 + q) / 4
+```
+
+Sizes usually change more slowly than centers. In one update the center
+can move at most 1/16 of the current extent. Neither the output expansion
+nor the horizon adjustment below feeds into the next state.
+
+#### Readout
+
+```text
+width shown = min(1.5w, W' · (1 + 0.25 √(1 − √(p q))))
+score shown = P' · (24 + a) / (24 + 3a),  a = forecast step − 1
+```
+
+Center the displayed interval on `C'`. The radius has a simple geometric
+interpretation. Suppose the true 1D interval has width `W'` and its center
+could be off by up to `r < W'/2`. The width maximizing worst-case IoU is
+`W' + 2r`. Until that point the worst-case IoU increases as we extend the
+prediction. Once it covers every possible interval, further extension adds
+only union. In two dimensions the product of axis IoUs lower-bounds box
+IoU, since the product of the two union lengths covers the box union.
+Here we choose `r = W' √(1 − √(p q)) / 8` as a heuristic and cap the result.
+If the adjusted corners would overflow or collapse in F32, keep the original
+corners.
+
+The time factor equals `1/3 + (2/3) · 8/(8+a)`. The second term uses the
+mean of `exp(−λa)` when `λ` has an exponential distribution of mean `1/8`.
+The floor lets stationary high-confidence objects survive long forecasts.
+Scores never increase. Boxes after the first 64 keep their coordinates
+and use the same score formula with zero support. Even the smallest
+multiplier in the first 64 equals the tail multiplier, so only the first
+64 need reordering for sorted inputs. There are at most 4,096 pair comparisons
+per frame, plus a linear pass over the input.
+
+Use this readout on raw anticipated detections. Applying
+`OmniCalibration::horizon_reliability` as well would discount time twice.
+
+#### Forecast evaluation
+
+The [same-venue camera protocol](#same-venue-forecast-check) describes
+the two weights, crop, frame extraction and video revision. We used
+those four evaluation clips for development of **this** readout. We then
+froze the formula, coefficients and tests before running six separate
+clips. Each of Q1 and Q4 contributed its side-view videos from 0–30,
+120–150 and 180–210 seconds. They share one camera and venue. They
+cannot establish transfer to unrelated tasks.
+
+We ran both models with zero actions, Gaussian initialization, F32 on
+an RTX 4080 SUPER and the [same object labels](#anticipated-objects).
+Our main result uses one Euler step, with RGB feedback off. Use the
+ordinary future head at confidence 0.001, then apply each method and
+filter again at 0.001. The first step only initializes state. We pool
+steps 2–6 from 108 forecasts (540 frames). All AP values use a 0–100
+scale. The controls are ordinary detections, the existing exponential
+horizon discount with rate 0.08, and the same exponential discount
+plus a fixed 10% increase in each side length around the original
+center. These controls were chosen on development clips.
+
+| Input | Euler | Forecast steps | RGB feedback | Raw AP | Age AP | Fixed AP | Filter AP | Player AP50, raw → filter |
+|---|---:|---:|---|---:|---:|---:|---:|---:|
+| 320×96 | 1 | 2–6 | Off | 4.928 | 6.271 | 7.153 | 7.306 | 32.949 → 43.406 |
+| 640×192 | 1 | 2–6 | Off | 6.198 | 7.974 | 8.761 | 8.739 | 38.608 → 48.607 |
+| 320×96 | 4 | 2–6 | Off | 4.567 | 5.958 | 6.759 | 7.029 | 31.493 → 41.785 |
+| 640×192 | 4 | 2–6 | Off | 5.735 | 7.388 | 8.108 | 8.225 | 36.664 → 46.756 |
+| 320×96 | 1 | 2–6 | On | 4.971 | 6.275 | 7.118 | 7.281 | 33.095 → 43.093 |
+| 640×192 | 1 | 2–6 | On | 6.286 | 8.004 | 8.805 | 8.764 | 38.985 → 48.678 |
+| 320×96 | 1 | 7–24 | Off | 0.478 | 0.644 | 0.787 | 0.786 | 4.103 → 6.088 |
+| 640×192 | 1 | 7–24 | Off | 0.451 | 0.621 | 0.770 | 0.779 | 3.762 → 6.297 |
+
+For the longer comparison we use 33 separate windows from the same clips,
+pooling 594 predictions at steps 7–24. Accuracy was low at those leads
+even after adjustment. The ball head remained ineffective throughout.
+Overall AP averages the two classes equally.
+
+A common time multiplier changes ranking across lead times. To isolate
+effects within one lead, we also scored each of steps 2–6 separately.
+These are equally weighted means of player AP, using one Euler step
+and RGB feedback off. The win columns count leads with higher two-class
+AP for the filter.
+
+| Input | Raw | Fixed | Filter | vs raw | vs fixed |
+|---|---:|---:|---:|---:|---:|
+| 320×96 | 11.182 | 12.811 | 13.264 | 5/5 | 5/5 |
+| 640×192 | 14.436 | 15.894 | 15.815 | 5/5 | 3/5 |
+
+The filter improved AP over the raw head at all ten individual leads,
+and on 11 of the 12 pooled clip/size combinations. A large part of the
+pooled gain came from the horizon discount alone. The simple fixed
+control was competitive, slightly ahead on pooled AP at 640×192 with
+one Euler step. The filter had higher player AP50 in both primary runs.
+The scores are ranking heuristics. Test at the confidence threshold,
+cadence and horizon of the application before adopting them.
+
+#### Confidence and runtime
+
+For the main comparison we also replayed the first six steps with the
+CLI default cutoff of 0.25. We removed boxes at or below the cutoff
+both before the update and on output. The table pools steps 2–6.
+It shows player precision, recall and F1 in percent at IoU 0.50, with
+the same per-frame cap of 100 detections per class. At 640×192 the filter
+found 14 fewer matches than the raw head and emitted 790 fewer player
+boxes.
+
+| Input | Precision, raw → filter | Recall, raw → filter | F1, raw → filter | Fixed F1 |
+|---|---:|---:|---:|---:|
+| 320×96 | 35.33 → 40.15 | 54.22 → 54.85 | 42.78 → 46.36 | 46.14 |
+| 640×192 | 39.16 → 43.07 | 60.56 → 60.30 | 47.56 → 50.25 | 50.28 |
+
+On one performance core of an i7-14700KF the median CPU cost was
+10.02 µs/frame with 300 input boxes per frame.
+At the 0.25 cutoff the median was 1.00 µs/frame with
+16.0 boxes. These are medians of 31-pass medians per file,
+covering both RGB settings in 36 full dumps and 12 short one-step Euler
+dumps respectively. Timings include filter resets, matching and sorting.
+They exclude inference, thresholding, restoring inputs and JSON I/O.
+
+#### Reproducing the comparison
+
+Set `OMNI_BOXES` to a new file for each clip when running the
+[`color_feedback` benchmark](#feedback-in-omni-rollouts) with the same
+model and settings. The file has separate runs with RGB feedback off
+and on. Replay a dump through the CPU filter without a model or GPU.
+
+```sh
+OMNI_BOXES=raw.jsonl OMNI_FILTERED=filtered.jsonl \
+  cargo bench -p folo-omni --bench forecast_boxes
+python bench/forecast_boxes.py --width 320 --annotations boxes.parquet \
+  --clip Q1_side_0-30 raw.jsonl filtered.jsonl --breakdown
+```
+
+Use a new `OMNI_FILTERED` path. Repeat `--clip NAME RAW FILTERED` for
+the other five clips in one scorer invocation. Use Q1 then Q4, in time
+order. Supply the matching width, add `--horizon 24` for longer files
+or `--feedback` to score the trajectories with RGB feedback. The scorer
+recovers the original F32 values before computing IoU, since the two
+JSON writers can print different decimal representations. It requires Python 3.10+, DuckDB, NumPy and pycocotools.
+
+For the operating point comparison, set `OMNI_BOX_CONF=0.25`
+for the replay and add `--conf 0.25` to the scorer. Use the original
+0.001 dump and a new output path. The scorer checks matching frame IDs,
+first-step detections, output threshold and labeled track sets.
+
 ### Class-specific confidence in GPU inference
 
 Use `NmsConfig::with_per_class_conf` to lower the threshold for a hard-to-see class while

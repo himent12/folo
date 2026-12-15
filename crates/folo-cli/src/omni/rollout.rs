@@ -10,7 +10,7 @@ use folo_api::json;
 use folo_core::Device;
 use folo_data::world::{Action, psnr};
 use folo_data::{Image, mix_seed};
-use folo_omni::{OmniModel, OmniRolloutEngine, OmniWeightsMeta};
+use folo_omni::{ForecastBoxFilter, OmniModel, OmniRolloutEngine, OmniWeightsMeta};
 use folo_vision::model::v2::DEFAULT_IOU_FUSION_ALPHA;
 use folo_vision::nms::NmsConfig;
 use folo_world::SampleConfig;
@@ -177,13 +177,18 @@ fn rollout_with_model<M: OmniModel>(
         .map_err(|e| omni_error("omni rollout", e))?;
 
     let (mut total_step_ms, mut saved_frames) = (0.0f64, Vec::new());
+    let mut filter = args.refine_forecast_boxes.then(ForecastBoxFilter::default);
     for (i, act) in inputs.actions.iter().enumerate() {
         let t0 = Instant::now();
         let step = engine.step(act).map_err(|e| omni_error("omni rollout", e))?;
         let frame = step.frame_image().map_err(|e| omni_error("omni rollout", e))?;
-        let anticipated_raw = step
+        let mut anticipated_raw = step
             .anticipated_detections(engine.omni_model(), &nms, DEFAULT_IOU_FUSION_ALPHA)
             .map_err(|e| omni_error("omni rollout", e))?;
+        if let Some(filter) = &mut filter {
+            filter.update(&mut anticipated_raw).map_err(|e| omni_error("omni rollout", e))?;
+            anticipated_raw.retain(|d| d.score > args.conf);
+        }
         let reward = step.reward().map_err(|e| omni_error("omni rollout", e))?;
         let done = step.done().map_err(|e| omni_error("omni rollout", e))?;
         let done_prob = step.done_prob().map_err(|e| omni_error("omni rollout", e))?;
@@ -248,6 +253,7 @@ fn rollout_with_model<M: OmniModel>(
         "solver": solver_name(solver),
         "denoise_steps": denoise_steps,
         "color_feedback": sample.color_feedback,
+        "refine_forecast_boxes": args.refine_forecast_boxes,
         "horizon": inputs.actions.len(),
         "steps": inputs.actions.len(),
         "mean_step_ms": mean_step_ms,

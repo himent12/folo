@@ -6,11 +6,13 @@
 //! - [`ensemble`]: batched K-member Rectified Flow trajectory sampling reusing perception context
 //!   once and computing latent dispersion, [`crate::FuturePyramid`] dispersion, reward standard
 //!   deviation, predictive terminal entropy, and BALD mutual information.
+//! - [`forecast`]: causal box refinement for a sequence of anticipated detections.
 //! - [`calibration`]: pure-Rust temperature scaling, exponential horizon reliability decay fitting,
 //!   finite-sample split-conformal quantiles, and 4-side DFL box uncertainty.
 
 pub mod calibration;
 pub mod ensemble;
+pub mod forecast;
 pub mod surprise;
 
 use folo_api::OmniUncertaintySummary;
@@ -24,6 +26,7 @@ pub use calibration::{
     dfl_box_uncertainty_from_logits, fit_conformal_threshold, fit_horizon_decay, fit_temperature_binary,
 };
 pub use ensemble::{OmniEnsembleOutput, binary_entropy_and_bald_mi, sample_next_frame_omni_ensemble};
+pub use forecast::ForecastBoxFilter;
 pub use surprise::{
     DEFAULT_EMA_ALPHA, SURPRISE_EPS, SurpriseTracker, TELEMETRY_LEN, compute_surprise_and_gating,
     image_frame_energy, no_prior_uncertainty, stale_prior_uncertainty,

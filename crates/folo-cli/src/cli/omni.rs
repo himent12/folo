@@ -597,6 +597,11 @@ define_args! {
         /// Use previous-frame colors to suppress small RGB fluctuations (pixel models only).
         #[arg(long, conflicts_with = "vae")]
         pub color_feedback: bool,
+        /// Use earlier forecasts to smooth sizes, widen uncertain boxes and discount later
+        /// scores. Applies --conf before and after refinement. Only affects anticipated
+        /// detections, starting at the second step.
+        #[arg(long)]
+        pub refine_forecast_boxes: bool,
         /// Confidence threshold for decoding anticipated future detections [0..=1].
         #[arg(long, default_value_t = 0.25)]
         pub conf: f32,
