@@ -343,7 +343,8 @@ containers. On top of the models, `engine/` provides `OmniRolloutEngine` (once-p
 into cached `folo_gpu::ForwardPlans::run_many` plans), `TemporalDetectEngine` (GPU-plan-compiled streaming prior-fused
 detection with `set_emit_anticipated(false)` fast path and O(1)-forked `anticipate`), and `BatchedOmniRolloutEngine`
 (`B`-branch counterfactual rollouts with on-device `select_branches`, 100% plan replays, and single-pass batched
-`FuturePyramid` detection decoding), `planner/` implements `OmniPlanner` and `ObjectAwareBranchScorer` for Object-Aware
+`FuturePyramid` detection decoding), and `detect_image_tta` (multi-scale centered-crop & horizontal-flip Test-Time
+Augmentation with crop-visibility-aware Weighted Box Fusion), `planner/` implements `OmniPlanner` and `ObjectAwareBranchScorer` for Object-Aware
 and TD-MPC2 Policy-Guided GPU MPC (`Exhaustive`, `BeamSearch`, `Cem`, `Mppi`, zero-shot goal switching, and optional
 `WorldValueHead` or `OmniActorCritic` terminal bootstrapping), `rl/` implements native DreamerV3/TD-MPC2 imagination
 Actor-Critic RL (`OmniRlTrainer` and Dyna collection), direct fitting from recorded motion and rewards

@@ -11,6 +11,9 @@
 //! - [`detect_image_tiled`]: SAHI-style tiled high-resolution detection over arbitrary-aspect-ratio
 //!   frames (720p/1080p/4K) with batched tile inference, exact letterbox unmapping, and cross-tile
 //!   IoS/IoU merging.
+//! - [`tta`]: multi-scale centered-crop & horizontal-flip Test-Time Augmentation
+//!   ([`detect_image_tta`], [`OmniTtaConfig`], [`OmniTtaOutput`]) with cross-view Weighted Box
+//!   Fusion.
 
 pub mod batched;
 pub(crate) mod helpers;
@@ -22,6 +25,7 @@ pub mod sampler;
 pub mod temporal_detect;
 pub mod tiled;
 pub mod tracker;
+pub mod tta;
 
 use std::collections::HashMap;
 use std::hash::Hash;
@@ -52,6 +56,7 @@ pub use temporal_detect::{
 };
 pub use tiled::{OmniTileConfig, OmniTiledOutput, detect_image_tiled, unmap_tile_detections};
 pub use tracker::{OmniTrackConfig, OmniTracker};
+pub use tta::{OmniTtaConfig, OmniTtaOutput, detect_image_tta};
 
 /// Forecasting mode for autonomous action-free rollouts and multi-step box anticipation.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
