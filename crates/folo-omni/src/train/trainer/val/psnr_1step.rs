@@ -199,18 +199,25 @@ impl OmniTrainer {
                     false,
                 )?;
 
-                let raw_cpu = if sampled.raw_frame.dtype() == DType::F32 {
-                    sampled.raw_frame.to_device(Device::Cpu)?
-                } else {
-                    sampled.raw_frame.to_dtype(DType::F32)?.to_device(Device::Cpu)?
+                // Check the unmodified endpoint even when conversion to RGB
+                // would hide an infinity. Without feedback the byte converter
+                // already clamps the raw values, so one readback suffices.
+                let read = |t: &Tensor| -> Result<Vec<f32>> {
+                    Ok(t.to_dtype(DType::F32)?.to_device(Device::Cpu)?.to_vec::<f32>()?)
                 };
-                let raw_vals = raw_cpu.to_vec::<f32>()?;
-                if !raw_vals.iter().all(|v| v.is_finite()) {
+                let mut values = read(&sampled.raw_frame)?;
+                if !values.iter().all(|v| v.is_finite()) {
                     return Ok(None);
+                }
+                if self.cfg.sample.color_feedback {
+                    values = read(&sampled.frame)?;
+                    if !values.iter().all(|v| v.is_finite()) {
+                        return Ok(None);
+                    }
                 }
 
                 for (slot_i, gt_img) in gt_frames.iter().enumerate() {
-                    let slice = &raw_vals[slot_i * frame_elems..(slot_i + 1) * frame_elems];
+                    let slice = &values[slot_i * frame_elems..(slot_i + 1) * frame_elems];
                     let (r, rest) = slice.split_at(plane);
                     let (g, b) = rest.split_at(plane);
                     for px in 0..plane {

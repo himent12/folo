@@ -326,6 +326,7 @@ with `FrameNormalize::NegOneToOne` for pixel-space runs, or `LatentEpisodeCache`
   starts the ODE at `z0 = 0` instead of Gaussian noise `N(0, I)` (leaving the RNG stream untouched in
   `sample_next_frame*` and yielding seed-independent deterministic ODE trajectories in `RolloutEngine` and
   `BatchedRolloutEngine`, while caller-supplied `sample_next_frame_from_noise*` always honors `z0`).
+- **[Local RGB feedback](#local-rgb-feedback).** Optionally correct the final frame before inserting it into the next context. This leaves the current solve and its raw endpoint available for diagnostics.
 - **Factored velocity evaluation.** In a no-grad solve with repeated forwards, the UNet, DiT and
   their latent wrappers keep all `K` evaluations and `G` branches per evaluation (`1` normally,
   `2` with CFG). Only the frame trajectory depends on the preceding velocity.
@@ -364,7 +365,7 @@ with `FrameNormalize::NegOneToOne` for pixel-space runs, or `LatentEpisodeCache`
   action-history ring shift (`[act_1..L-1, action]`) when `context_len > 1` and
   `WorldModel::supports_action_history()` is `true`, and the recurrent memory update `h_{t-1} -> h_t` when
   `WorldModel::memory_shape(...)` is `Some(...)` into one cached GPU command list keyed by
-  `(solver, num_steps, cfg_scale, tau, clamp_output, schedule, cfg_rescale, deterministic_init, context_len,
+  `(solver, num_steps, cfg_scale, tau, clamp_output, color_feedback, schedule, cfg_rescale, deterministic_init, context_len,
   has_reward_done, use_history, has_memory)`.
   During multi-step ODE integration (`Euler`, `Midpoint`, `Heun`, with or without CFG), every ODE substep
   reads the **same** incoming `h_{t-1}` and only the final conditioned evaluation's `memory_out` becomes
@@ -438,6 +439,228 @@ with `FrameNormalize::NegOneToOne` for pixel-space runs, or `LatentEpisodeCache`
     or unweighted `gamma^H * value_weight * V(s_H)` when `survival_weighting = false`, preserving
     full `f64` survival probabilities without `f32` cancellation) across `Exhaustive`, `BeamSearch`,
     `Cem`, and `Mppi`.
+
+### Local RGB feedback
+
+`SampleConfig::with_color_feedback(true)` enables a correction at the end
+of each solve. The corrected frame becomes the next observation. This is
+an experiment for clamped RGB pixel models under inference, disabled by
+default. It needs the most recent frame already in the context and
+introduces no additional learned parameters or model evaluations.
+World and Omni reject incompatible training configurations before
+training begins, including latent models with three channels. The
+setting applies to validation rollouts and leaves the training loss
+unchanged.
+
+A design concern is the error caused by reusing old information in a
+moving region. [MotionCache](https://arxiv.org/abs/2605.01725) and
+[WorldCache](https://arxiv.org/abs/2603.22286) study motion when caching
+video model features. FOLO keeps every solver evaluation and uses the
+following rule on the final RGB endpoint. The explicit motion diagnostic
+below checks whether smoothing a static background masks errors elsewhere.
+
+For pixel `i`, let `p` be the final RGB prediction clamped to `[-1,1]`,
+`H` the newest frame of the incoming history and `W` the valid positions
+of a 3×3 window centered at `i`. Include the center once and drop out-of-bounds
+positions. Choose a **single RGB triple** `v = H[j]` minimizing
+`||p[i] − H[j]||²` over `W`. Start at the center and replace it only for a
+strictly smaller distance, scanning in row order. Compute all means over `W`.
+
+```text
+E = mean_j ||p[j] − p[i]||² / 3
+M = mean_j ||p[j] − H[j]||² / 3
+s = p[i] + 0.06² / (0.06² + E) · mean_j (p[j] − p[i])
+u = ||s − v||² / (3 · 0.12²)
+g = 0.05² / (0.05² + M) · max(0, 1 − u)²
+q[i] = clamp(s + g · (v − s), −1, 1)
+```
+
+The first update smooths low-contrast regions. The second favors local
+colors seen in the prior observation. Motion weakens that pull, and a
+color farther than 0.12 RMS from `s` exerts none. All pixels read the
+same two immutable images. Both CPU and [GPU](GPU.md#kernels) use F32
+arithmetic with F32 or F16 storage. The GPU folds the clamp and both
+updates into one dispatch, with a separate plan key for the option.
+
+Both updates solve small least-squares problems with the weights frozen
+at the start of that update. Write `μ` for the window mean. The first
+minimizes `E ‖s − p[i]‖² + 0.06² ‖s − μ‖²`. After selecting the prior
+sample and computing `g`, the second minimizes
+`(1 − g) ‖q − s‖² + g ‖q − v‖²` over the RGB cube. Its unconstrained
+minimizer is the weighted average, so the per-channel clamp is the exact
+constrained solution. Picking one previous RGB triple keeps the channels
+together. The nearest-sample decision can switch abruptly across ties.
+
+**Single-step bound.** For finite inputs in exact arithmetic, measure
+an RGB vector by its root mean square across channels. Cauchy–Schwarz
+bounds the first displacement by `0.06² √E / (0.06² + E) ≤ 0.03`.
+For the second, maximize `0.12 √u (1 − u)²` on `[0,1]`. The maximum
+is `16 · 0.12 / (25 √5)` at `u = 1/5`. Clamping cannot increase the
+distance to `p[i]`. Thus the combined correction is at most 0.06435 RMS,
+or about 8.21 on an 8-bit scale. This bound applies to one correction
+against the same clamped endpoint. It does not control rollout drift
+or the largest individual channel change.
+
+**State and compatibility.** The raw solver output remains available
+for finite checks and diagnostics. Reward, termination, recurrent memory
+and [Omni's anticipated features](OMNI.md#feedback-in-omni-rollouts)
+are computed before this update. They can change on later steps when the
+corrected context reaches the model. Decoding a bare `raw_latents` tensor
+has no access to the prior frame. Read `frames` or the newest context
+channels to recover the corrected RGB, including after a latents-only step.
+The option rejects latent codecs, unclamped solves and gradient recording
+through differentiable inputs. Existing serialized configs omit the
+disabled option and deserialize with it off. Rust callers initializing
+every `SampleConfig` field explicitly must add `color_feedback: false`
+or use a constructor with the builder.
+
+#### Measuring feedback
+
+Use a trained 64×64 discrete-action pixel model. Supply the corresponding
+checkpoint using `FOLO_BENCH_UNET` or `FOLO_BENCH_DIT` and one environment
+at a time. For example, in a POSIX shell
+
+```sh
+FOLO_BENCH_UNET=/path/to/pong.folo FOLO_BENCH_GAME=pong \
+  FOLO_BENCH_SEED=871261 FOLO_BENCH_STEPS=1 \
+  cargo bench -p folo-world --bench feedback > pong.csv
+```
+
+Run `python bench/rollouts.py pong.csv` with NumPy for the paired summary.
+Set `FOLO_BENCH_DATA` to a compatible dataset to sample its validation split
+instead. `FOLO_BENCH_CPU=1` selects CPU. Set `FOLO_BENCH_ZERO_INIT=1`
+to start both solves at zero noise. Omit it for Gaussian initialization,
+which we used for the main measurements. Each CSV row summarizes one
+16-frame rollout. Both modes receive the same context, actions, seed
+and ODE schedule. After reset the model only sees its own predicted frames.
+Timing uses a separate warm-up pair and 21 pairs in alternating order,
+synchronized on the GPU, excluding reset, transfers for scoring and metrics.
+
+PSNR uses range two and is averaged in dB over frames. SSIM uses uniform
+7×7 valid windows on each channel in `[0,1]` with population moments.
+Moving-pixel PSNR pools squared errors over all channels of pixels where
+any target channel changed by more than 0.1 on the `[-1,1]` scale since
+the preceding ground truth. Temporal MAE measures the absolute error in
+frame differences. For reward MAE divide the summed absolute error by
+the count of reward observations, where available.
+
+The `copy_db` column repeats the last real frame for the entire sequence.
+The `corrected_db` column measures what the viewer would see if both modes
+showed corrected frames. On the baseline trajectory the projected frame
+never enters the engine. On the feedback trajectory it is the actual
+engine output and also the next observation. The difference between these
+columns across modes isolates the effect of changing the context.
+
+#### Trained trajectories
+
+We fixed the three scales before the fresh runs. Development used
+Arena and Breakout validation episodes, Pong and Shooter seeds starting
+at `700212`, and an exploratory camera clip. We kept the training
+weights fixed. The SHA-256 prefixes of the local checkpoints are
+`454b28eb68ffed49` (Arena), `bcbffbee5c7efedd` (Breakout),
+`77c30fbdaa672b41` (Pong) and `8d2dab52d848a815` (Shooter).
+The first three use a UNet and Shooter uses a DiT. Reproducing the exact
+numbers requires these weights.
+
+The main test used one Euler step, F32 on an RTX 4080 SUPER and
+48 fresh simulator rollouts per game, starting at seed `871261`.
+The benchmark generates a deterministic discrete action sequence,
+varies the warm-up from 0 to 31 actions and skips episodes ending before
+the complete window. Each run predicts 16 frames after the real context.
+Four Euler steps on separate seeds starting at `895024` give a second
+test. Both modes see identical actions, context and noise in each pair.
+
+The primary measure is the mean of the 16 frame PSNRs. We also checked
+motion, SSIM and errors in frame differences and rewards. Intervals
+are 95% paired percentile intervals over 4,000 resamples of complete
+episodes (NumPy `default_rng(2316)`). All changes are feedback minus
+ordinary prediction. Higher PSNR and SSIM are better, lower MAE is better.
+
+**One Euler step**
+
+| Game | Mean PSNR, dB | Change [95% interval] | ΔSSIM | Moving Δ (dB) | Temporal MAE Δ | Reward MAE Δ |
+|---|---:|---:|---:|---:|---:|---:|
+| Arena | 25.290 → 25.361 | +0.071 [+0.026, +0.116] | +0.00394 | +0.132 | −0.00071 | −0.000048 |
+| Breakout | 34.568 → 34.854 | +0.286 [+0.204, +0.388] | +0.00791 | +0.044 | −0.00068 | +0.000097 |
+| Pong | 28.950 → 29.004 | +0.054 [+0.032, +0.075] | +0.00214 | +0.022 | −0.00266 | +0.000025 |
+| Shooter | 23.326 → 23.409 | +0.083 [+0.064, +0.102] | +0.01493 | +0.013 | −0.00449 | −0.000062 |
+
+**Four Euler steps**
+
+| Game | Mean PSNR, dB | Change [95% interval] | ΔSSIM | Moving Δ (dB) | Temporal MAE Δ | Reward MAE Δ |
+|---|---:|---:|---:|---:|---:|---:|
+| Arena | 23.977 → 23.995 | +0.018 [−0.030, +0.062] | +0.00136 | +0.072 | −0.00030 | +0.000251 |
+| Breakout | 33.799 → 33.978 | +0.179 [+0.050, +0.305] | +0.00569 | −0.004 | −0.00047 | +0.000316 |
+| Pong | 27.411 → 27.398 | −0.014 [−0.135, +0.061] | +0.00043 | −0.014 | −0.00134 | +0.000166 |
+| Shooter | 22.575 → 22.657 | +0.082 [+0.029, +0.134] | +0.00790 | +0.010 | −0.00220 | −0.002484 |
+
+Feedback improved mean PSNR on 157 of 192 one-step rollouts, including
+43 of 48 in Breakout. The four-step result was less consistent. The
+intervals for Arena and Pong crossed zero, and moving pixels lost a
+little PSNR in two games. SSIM rose and temporal error fell in all eight
+comparisons. Reward changes went in both directions. These episodes
+support a modest improvement in visual quality for these models.
+They do not establish an improvement in planning or game score.
+
+**Is it worth feeding the correction back?** Compare with applying it
+only for display. Positive values favor feedback. The last two columns
+show median GPU time per generated frame, in ms, with feedback off → on.
+Each timed mode replayed 336 of 336 steps per game and solver.
+
+| Game | One step, extra dB [95% interval] | Four steps, extra dB [95% interval] | One step, ms | Four steps, ms |
+|---|---:|---:|---:|---:|
+| Arena | +0.035 [−0.010, +0.080] | −0.017 [−0.064, +0.027] | 1.220 → 1.363 | 3.868 → 3.856 |
+| Breakout | +0.177 [+0.098, +0.273] | +0.089 [−0.042, +0.211] | 1.279 → 1.363 | 3.821 → 3.840 |
+| Pong | −0.0003 [−0.023, +0.021] | −0.053 [−0.174, +0.020] | 1.351 → 1.433 | 4.196 → 4.155 |
+| Shooter | +0.025 [+0.008, +0.043] | +0.039 [−0.013, +0.090] | 1.483 → 1.530 | 4.734 → 4.744 |
+
+At one step, Breakout and Shooter showed an advantage over display-only
+correction. The other intervals include zero. Tiny timing differences
+can reflect GPU scheduling and clocks. The extra work is one dispatch
+per frame regardless of the number of solver evaluations.
+
+As a sensitivity check, we repeated the 48 episodes per game at one Euler step
+with zero initial noise (`FOLO_BENCH_ZERO_INIT=1`). The first change
+compares zero to Gaussian initialization with feedback off. The last
+column isolates the feedback effect with zero initialization. All values
+are in dB.
+
+| Game | Zero − Gaussian | Zero, off → on | Feedback change [95% interval] |
+|---|---:|---:|---:|
+| Arena | −0.671 | 24.619 → 24.625 | +0.007 [−0.038, +0.047] |
+| Breakout | +0.501 | 35.069 → 35.371 | +0.301 [+0.206, +0.396] |
+| Pong | −0.569 | 28.381 → 28.517 | +0.136 [+0.102, +0.171] |
+| Shooter | +0.962 | 24.288 → 24.493 | +0.204 [+0.175, +0.234] |
+
+The choice of initialization had a larger effect on mean PSNR than the
+feedback update on these models, and the sign depended on the game.
+The default remains Gaussian.
+
+As a separate check, run `folo world eval --model <unet.folo> --env arena
+--episodes 48 --horizon 16 --eval-batch-size 4 --denoise-steps 1
+--solver euler --seed 938574 --device gpu --json` with and without
+`--color-feedback`. Repeat at four steps and use the corresponding
+checkpoint for `breakout` and `pong`. These runs used the three UNet checkpoints.
+The built-in evaluator chooses its own trajectories and computes entity
+positions on decoded colors.
+
+| Game | Steps | Centroid error, px | Presence recall, % | Motion error |
+|---|---:|---:|---:|---:|
+| Arena | 1 | 1.7241 → 1.7288 | 91.980 → 91.884 | 0.01181 → 0.01149 |
+| Arena | 4 | 2.8127 → 2.8043 | 92.243 → 92.195 | 0.01397 → 0.01369 |
+| Breakout | 1 | 0.2791 → 0.2967 | 99.819 → 99.866 | 0.00254 → 0.00226 |
+| Breakout | 4 | 0.3220 → 0.3269 | 99.965 → 99.965 | 0.00318 → 0.00298 |
+| Pong | 1 | 1.8980 → 1.9183 | 97.352 → 97.266 | 0.00652 → 0.00508 |
+| Pong | 4 | 2.2588 → 2.2347 | 96.832 → 96.745 | 0.00579 → 0.00512 |
+
+Motion error fell in all six runs. Centroid and presence errors were
+mixed, with up to 0.021 px more centroid error and a drop of up to 0.096
+percentage points in recall. Counterfactual action accuracy stayed at
+100% in these six runs, but the mean divergence between actions fell
+by 2–6%. Pong's termination F1 fell from 0.600 to 0.571 with one step
+and from 0.400 to 0.393 with four. The other two games did not report
+termination F1. For goals based on entities, rewards or episode endings,
+check those metrics on the target task before enabling feedback.
 
 ## `.folo` world format (`TaskKind::World`)
 

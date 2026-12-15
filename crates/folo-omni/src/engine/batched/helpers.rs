@@ -332,8 +332,8 @@ pub(super) fn decode_batched_latents<M: OmniModel>(
     latents: &Tensor,
     cfg: &SampleConfig,
 ) -> Result<Tensor> {
-    cfg.validate()?;
     let codec = model.codec();
+    cfg.validate_for_codec(codec)?;
     let c_z = codec.latent_channels();
     let (n, c, h, w) = latents.dims4().map_err(|_| {
         OmniError::Invalid(format!(

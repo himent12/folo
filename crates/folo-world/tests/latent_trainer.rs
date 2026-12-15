@@ -37,6 +37,19 @@ fn image_to_rgb01(img: &folo_data::Image, flip_lr: bool) -> Tensor {
 }
 
 #[test]
+fn latent_training_rejects_color_feedback_even_with_three_channels() {
+    let mut cfg = WorldTrainConfig {
+        model: tiny_cfg(32, 2, 9).with_latent_channels(3),
+        eval_every: 0,
+        ..tiny_train_cfg(32, 2, 9, 6)
+    };
+    cfg.validate().unwrap();
+    cfg.sample = cfg.sample.with_color_feedback(true);
+    let err = cfg.validate().unwrap_err();
+    assert!(err.to_string().contains("RGB pixel model"), "{err}");
+}
+
+#[test]
 fn latent_episode_cache_matches_direct_encode_and_flipped_parity() {
     let ds = record_env_dataset("arena", 32, 2, 5, 101, Split::Train);
     let vae = tiny_vae_eval(4, 4, 0.5, 77);

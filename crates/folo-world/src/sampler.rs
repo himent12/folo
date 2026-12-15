@@ -2,6 +2,8 @@
 //! [`OdeSolver::Heun`]) with optional classifier-free guidance (CFG) and zero host-to-device uploads inside
 //! the ODE loop so multi-step integration compiles into a single [`folo_gpu::ForwardPlans::run_many`] plan.
 
+mod color;
+
 use folo_api::WorldOdeSolver;
 use folo_core::rng::Rng;
 use folo_core::{DType, Device, Tensor};
@@ -138,6 +140,11 @@ pub struct SampleConfig {
     /// Applied only when `model.codec().is_pixel_identity()` is `true`; skipped for non-pixel latent
     /// codecs (such as [`crate::WorldVae`]) whose Gaussian latent codes naturally exceed `[-1.0, 1.0]`.
     pub clamp_output: bool,
+    /// At each pixel, pull small RGB deviations toward the closest color in the
+    /// previous frame's 3×3 neighborhood. Feed the result back on the next step.
+    /// Inference only, for clamped RGB pixel models. Disabled by default.
+    #[serde(skip_serializing_if = "crate::config::is_false")]
+    pub color_feedback: bool,
     /// Flow-time discretization schedule from `t = 0.0` to `t = 1.0` (default [`TimeSchedule::Uniform`]).
     pub schedule: TimeSchedule,
     /// CFG variance-rescaling strength `phi` in `[0.0, 1.0]` (Lin et al., 2024; `0.0` disables
@@ -161,6 +168,7 @@ impl Default for SampleConfig {
             cfg_scale: 1.0,
             context_noise_level: 0.0,
             clamp_output: true,
+            color_feedback: false,
             schedule: TimeSchedule::Uniform,
             cfg_rescale: 0.0,
             deterministic_init: false,
@@ -204,8 +212,17 @@ impl SampleConfig {
         self
     }
 
+    /// Enable or disable bounded local RGB color feedback after the last solver stage.
+    pub fn with_color_feedback(mut self, enabled: bool) -> Self {
+        self.color_feedback = enabled;
+        self
+    }
+
     /// Validate all fields.
     pub fn validate(&self) -> Result<()> {
+        if self.color_feedback && !self.clamp_output {
+            return Err(WorldError::Invalid("color feedback requires clamp_output".into()));
+        }
         if self.num_steps == 0 {
             return Err(WorldError::Invalid("SampleConfig::num_steps must be >= 1".into()));
         }
@@ -242,7 +259,7 @@ impl SampleConfig {
 #[derive(Debug, Clone)]
 pub struct SampleOutput {
     /// Sampled next frame/latent `[B, C_z, H, W]` (clamped to `[-1.0, 1.0]` when `clamp_output` is set
-    /// and the model uses the pixel identity codec).
+    /// and the model uses the pixel identity codec). Includes color feedback when enabled.
     pub frame: Tensor,
     /// Pre-clamp ODE output `[B, C_z, H, W]` preserved so evaluators can detect non-finite rollouts
     /// before clamping maps `±inf` or `NaN` into finite bounds.
@@ -290,7 +307,7 @@ pub fn sample_next_frame_from_noise_with_memory<W: WorldModel + ?Sized>(
     memory: Option<&Tensor>,
     cfg: &SampleConfig,
 ) -> Result<SampleOutput> {
-    cfg.validate()?;
+    cfg.validate_for_codec(model.codec())?;
     let c_z = model.codec().latent_channels();
     if c_z != model.config().latent_channels {
         return Err(WorldError::Invalid(format!(
@@ -447,8 +464,7 @@ pub fn sample_next_frame_from_noise_with_memory<W: WorldModel + ?Sized>(
         last_memory = out.memory_out;
     }
 
-    let should_clamp = cfg.clamp_output && model.codec().is_pixel_identity();
-    let (frame, raw_frame) = if should_clamp { (x.clamp(-1.0, 1.0)?, x) } else { (x.clone(), x) };
+    let (frame, raw_frame) = cfg.finish_frame(x, context, model.codec().is_pixel_identity())?;
     Ok(SampleOutput { frame, raw_frame, reward: last_reward, done_logits: last_done, memory: last_memory })
 }
 
@@ -475,7 +491,7 @@ pub fn sample_next_frame_with_memory<W: WorldModel + ?Sized>(
     cfg: &SampleConfig,
     rng: &mut Rng,
 ) -> Result<SampleOutput> {
-    cfg.validate()?;
+    cfg.validate_for_codec(model.codec())?;
     let c_z = model.codec().latent_channels();
     let (b, _, h, w) = context.dims4().map_err(|_| {
         WorldError::Invalid(format!(

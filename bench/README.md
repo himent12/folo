@@ -13,6 +13,20 @@ Three different things in this repository are called "bench":
 | vision benchmarks, the Studio and API feature (stress conditions, plans, leaderboards) | `crates/folo-bench`, `/api/bench/...` | [docs/BENCH.md](../docs/BENCH.md) |
 | Rust speed benchmarks | `crates/<crate>/benches/*.rs`, run with `cargo bench -p <crate> --bench <name>` | [docs/BENCHMARKS.md](../docs/BENCHMARKS.md) |
 
+## World and Omni rollouts
+
+[`rollouts.py`](rollouts.py) summarizes the paired CSVs from the Rust
+[World](../docs/WORLD.md#measuring-feedback) and [Omni](../docs/OMNI.md#feedback-in-omni-rollouts)
+feedback benchmarks. Run `python bench/rollouts.py pong.csv` using Python 3 and NumPy.
+Pass several files to pool clips from the same experiment. Keep the same horizon, weights,
+solver and resolution across files. Each file has its own seed space. Rows may arrive
+out of order, but both modes must cover every frame or trajectory exactly once.
+
+The summary compares mean PSNR with ordinary inference, display-only correction and copying
+the most recent real frame. Moving-pixel PSNR pools squared errors and active channel counts.
+The 95% percentile intervals use 4,000 paired resamples of entire trajectories with seed 2316.
+They describe this sample. Multiple windows from the same video can be correlated.
+
 ## Folders
 
 | folder | the question it answers | where the results are reported |

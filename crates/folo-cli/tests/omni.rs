@@ -100,7 +100,11 @@ fn describe_omni_covers_every_subcommand_and_flag() {
             "device",
         ],
     );
-    assert_describe_has(&["omni", "rollout"], "args", &["model", "vae", "env", "image", "dataset", "device"]);
+    assert_describe_has(
+        &["omni", "rollout"],
+        "args",
+        &["model", "vae", "env", "image", "dataset", "device", "color_feedback"],
+    );
     assert_describe_has(
         &["omni", "plan"],
         "args",
@@ -571,8 +575,11 @@ fn omni_rollout_env_and_image_with_saved_frames() {
     let (img, out_dir) = (dir.join("seed.png"), dir.join("pred_frames"));
     write_rgb(&img, 32, 32, [20, 60, 100]);
     let img_args = ["omni", "rollout", "--model", s(&model), "--image", s(&img), "--out-dir", s(&out_dir)];
-    let done_img =
-        cmd_ok(&img_args, "--actions 0,1 --horizon 2 --solver euler --denoise-steps 1 --device cpu");
+    let done_img = cmd_ok(
+        &img_args,
+        "--actions 0,1 --horizon 2 --solver euler --denoise-steps 1 --device cpu --color-feedback",
+    );
+    assert_eq!(done_img["color_feedback"], true);
     assert_eq!((&done_img["event"], varr(&done_img["saved_frames"]).len()), (&json!("done"), 2));
     assert!(out_dir.join("step_0001.png").is_file() && out_dir.join("step_0002.png").is_file());
     cmd_err(

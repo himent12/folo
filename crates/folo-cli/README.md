@@ -57,8 +57,8 @@ From the `Command` enum in `src/cli.rs` and the `run` match in `src/main.rs`.
 | `weights list \| pull` | `src/weights/mod.rs`, `src/weights/download.rs` |
 | `cloud providers \| connect \| connections \| check \| disconnect \| offers \| instances \| terminate` | `src/cloud.rs` |
 | `label agents \| jobs \| create \| add \| start \| stop \| status \| images \| view \| set \| review \| export` | `src/label/`, on folo-mcp's `label` module |
-| `world envs \| synth \| stats \| check \| pack \| split \| import \| vae \| train \| eval \| bench \| rollout \| plan \| export \| inspect` | `src/world/`, on [folo-world](../folo-world/README.md), `folo_data::world` and `folo_bench::world` |
-| `omni synth \| train \| rl-train \| rl-fit \| detect \| rollout \| plan \| bench \| readiness \| export` | `src/omni/`, on [folo-omni](../folo-omni/README.md), `folo_data::world` and `folo_bench::omni` |
+| `world envs \| synth \| stats \| check \| pack \| split \| import \| vae \| train \| eval \| bench \| rollout \| plan \| export \| inspect` | `src/world/`, on [folo-world](../folo-world/README.md), `folo_data::world` and `folo_bench::world`. `eval` and `rollout` accept [RGB feedback](../../docs/WORLD.md#local-rgb-feedback). |
+| `omni synth \| train \| rl-train \| rl-fit \| detect \| rollout \| plan \| bench \| readiness \| export` | `src/omni/`, on [folo-omni](../folo-omni/README.md), `folo_data::world` and `folo_bench::omni`. `rollout` accepts [RGB feedback](../../docs/OMNI.md#feedback-in-omni-rollouts). |
 | `rl agents \| base-models \| register \| envs \| generate \| train \| runs \| stop \| policies` | `src/rl/`, on `folo_server::rl` (embedded `RealStore`) or `folo_client::Client` (`/api/rl/*`) |
 | `mcp` | `src/mcp.rs`, on [folo-mcp](../folo-mcp/README.md) |
 

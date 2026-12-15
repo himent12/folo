@@ -306,7 +306,7 @@ impl OmniTrainConfig {
         model_cfg.validate()?;
         self.objective.validate()?;
         self.vision_teacher.validate()?;
-        self.sample.validate()?;
+        self.sample.validate_for_model(&model_cfg.to_world_model_config())?;
         self.best_metric.validate()?;
         if self.vision_teacher.enabled {
             ensure_omni!(

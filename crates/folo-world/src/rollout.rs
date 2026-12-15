@@ -191,7 +191,7 @@ impl<W: WorldModel> RolloutEngine<W> {
     ///
     /// Call [`Self::reset_frames`] or [`Self::reset_tensor`] before stepping.
     pub fn new(model: W, sample_cfg: SampleConfig, seed: u64) -> Result<Self> {
-        sample_cfg.validate()?;
+        sample_cfg.validate_for_codec(model.codec())?;
         model.eval();
         let device = model.device();
         let dtype = model.weight_dtype();
@@ -230,7 +230,7 @@ impl<W: WorldModel> RolloutEngine<W> {
 
     /// Update the active sampling configuration.
     pub fn set_sample_config(&mut self, cfg: SampleConfig) -> Result<()> {
-        cfg.validate()?;
+        cfg.validate_for_codec(self.model.codec())?;
         self.sample_cfg = cfg;
         Ok(())
     }
@@ -366,7 +366,7 @@ impl<W: WorldModel> RolloutEngine<W> {
 
     /// Advance the rollout by one step using `action` and an explicit per-step [`SampleConfig`].
     pub fn step_with_config(&mut self, action: &Action, cfg: &SampleConfig) -> Result<RolloutStep> {
-        cfg.validate()?;
+        cfg.validate_for_codec(self.model.codec())?;
         let _ng = no_grad();
         with_autocast(false, || -> Result<RolloutStep> {
             let (_, _, h, w) = self.state.context.dims4()?;

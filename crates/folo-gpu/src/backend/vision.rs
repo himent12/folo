@@ -19,6 +19,46 @@ fn check_shape_eq(op: &'static str, expected: &[usize], actual: &Shape) -> Resul
     Ok(())
 }
 
+/// Clamp and smooth GPU predictions `[B, 3, H, W]` using local contrast. Pull
+/// colors toward the nearest RGB sample in the last frame of `[B, 3 * L, H, W]`
+/// with motion-dependent strength. F32 and F16 storage, F32 arithmetic.
+/// This inference-only operation rejects differentiable inputs while recording gradients.
+pub fn color_feedback(raw: &folo_core::Tensor, history: &folo_core::Tensor) -> Result<folo_core::Tensor> {
+    const OP: &str = "color_feedback";
+    let unsupported = || Error::NotSupported { op: OP, backend: BACKEND_NAME };
+    let dev = raw.device();
+    let dt = raw.dtype();
+    if history.device() != dev {
+        return Err(Error::DeviceMismatch { op: OP, lhs: dev, rhs: history.device() });
+    }
+    if !matches!(dt, CoreDType::F16 | CoreDType::F32) {
+        return Err(Error::UnsupportedDType { op: OP, dtype: dt });
+    }
+    if history.dtype() != dt {
+        return Err(Error::DTypeMismatch { op: OP, expected: dt, got: history.dtype() });
+    }
+    if folo_core::is_grad_enabled() && (raw.requires_grad() || history.requires_grad()) {
+        return Err(Error::InvalidArgument { op: OP, msg: "inference only".into() });
+    }
+    let (b, cc, h, w) = history.dims4()?;
+    check_shape_eq(OP, &[b, 3, h, w], raw.shape())?;
+    let ctx = super::context_for(dev).ok_or_else(unsupported)?;
+    let x = raw.contiguous()?;
+    let prev = history.contiguous()?;
+    let out = ctx.alloc(kdt(dt).bytes(x.numel())).core()?;
+    vision::color_feedback(
+        &ctx,
+        &super::raw_tensor_buf(&x).ok_or_else(unsupported)?,
+        &super::raw_tensor_buf(&prev).ok_or_else(unsupported)?,
+        out.raw(),
+        [b, cc, h, w],
+        [x.layout().offset(), prev.layout().offset()],
+        kdt(dt),
+    )
+    .core()?;
+    super::tensor_from_buffer(dev, dt, [b, 3, h, w], out)
+}
+
 impl GpuBackend {
     pub(super) fn run_detect_candidates(
         &self,

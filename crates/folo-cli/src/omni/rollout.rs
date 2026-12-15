@@ -30,7 +30,7 @@ use crate::world::{
 };
 
 use super::{
-    LoadedOmniModel, default_action, describe_action, detections_to_scored_boxes, load_omni_model,
+    LoadedOmniModel, default_action, describe_action, detections_to_scored_boxes, load_omni_model_checked,
     load_rgb_image, model_size_u32, omni_error, resolve_omni_action_space,
 };
 
@@ -64,7 +64,13 @@ pub(super) fn rollout(args: OmniRolloutArgs, out: Out) -> Result<(), CliError> {
         folo_gpu::context::request_tensor_cores();
     }
     let device = resolve_world_device("omni rollout", &args.device)?;
-    let (loaded, meta) = load_omni_model(&args.model, args.vae.as_deref(), device, "omni rollout")?;
+    let (loaded, meta) =
+        load_omni_model_checked(&args.model, args.vae.as_deref(), device, "omni rollout", |meta| {
+            if args.color_feedback && (meta.model.latent_space || meta.model.latent_channels != 3) {
+                return Err(crate::world::invalid_config("--color-feedback requires an RGB pixel model"));
+            }
+            Ok(())
+        })?;
     match loaded {
         LoadedOmniModel::Pixel(model) => rollout_with_model(model, meta, args, env_name, device, out),
         LoadedOmniModel::Latent(model) => rollout_with_model(model, meta, args, env_name, device, out),
@@ -83,7 +89,9 @@ fn rollout_with_model<M: OmniModel>(
     let class_names = meta.model.class_names.clone();
     let solver = args.solver.map_or(meta.default_solver, |s| s.to_solver());
     let denoise_steps = args.denoise_steps.unwrap_or(meta.default_denoise_steps);
-    let sample = SampleConfig::new(solver, denoise_steps).with_cfg_scale(normalize_zero(args.cfg));
+    let sample = SampleConfig::new(solver, denoise_steps)
+        .with_color_feedback(args.color_feedback)
+        .with_cfg_scale(normalize_zero(args.cfg));
     let nms = NmsConfig { conf: args.conf, iou: args.iou, ..NmsConfig::default() };
 
     let (inputs, source_kind) = if let Some(ref env_id) = env_name {
@@ -239,6 +247,7 @@ fn rollout_with_model<M: OmniModel>(
         "tensor_cores": args.tensor_cores,
         "solver": solver_name(solver),
         "denoise_steps": denoise_steps,
+        "color_feedback": sample.color_feedback,
         "horizon": inputs.actions.len(),
         "steps": inputs.actions.len(),
         "mean_step_ms": mean_step_ms,

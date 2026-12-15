@@ -49,7 +49,7 @@ impl BatchedRolloutCore {
                 "BatchedRolloutEngine::new: batch_size {batch_size} exceeds u32::MAX"
             )));
         }
-        sample_cfg.validate()?;
+        sample_cfg.validate_for_codec(model.codec())?;
         model.eval();
         let device = model.device();
         let dtype = model.weight_dtype();
@@ -105,8 +105,12 @@ impl BatchedRolloutCore {
         &self.sample_cfg
     }
 
-    pub(crate) fn set_sample_config(&mut self, cfg: SampleConfig) -> Result<()> {
-        cfg.validate()?;
+    pub(crate) fn set_sample_config(
+        &mut self,
+        cfg: SampleConfig,
+        codec: &dyn crate::SpatialCodec,
+    ) -> Result<()> {
+        cfg.validate_for_codec(codec)?;
         self.sample_cfg = cfg;
         Ok(())
     }
@@ -421,8 +425,8 @@ impl BatchedRolloutCore {
         latents: &Tensor,
         cfg: &SampleConfig,
     ) -> Result<Tensor> {
-        cfg.validate()?;
         let codec = model.codec();
+        cfg.validate_for_codec(codec)?;
         let c_z = codec.latent_channels();
         let (n, c, h, w) = latents.dims4().map_err(|_| {
             WorldError::Invalid(format!(
@@ -464,7 +468,7 @@ impl BatchedRolloutCore {
         cfg: &SampleConfig,
         decode_frames: bool,
     ) -> Result<BatchedRolloutStep> {
-        cfg.validate()?;
+        cfg.validate_for_codec(model.codec())?;
         let _ng = no_grad();
         with_autocast(false, || -> Result<BatchedRolloutStep> {
             let (batch_size, _, h, w) = self.state.context.dims4()?;

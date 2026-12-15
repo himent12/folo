@@ -168,15 +168,32 @@ fn split_neck_roi_and_clean_row_reuse_parity() {
 
 #[test]
 fn zero_clone_validation_matches_world_evaluator_with_one_context_frame() {
-    check_zero_clone_validation(1);
+    check_zero_clone_validation(1, SampleConfig::new(OdeSolver::Euler, 2));
 }
 
 #[test]
 fn zero_clone_validation_matches_world_evaluator_with_two_context_frames() {
-    check_zero_clone_validation(2);
+    check_zero_clone_validation(2, SampleConfig::new(OdeSolver::Euler, 2));
 }
 
-fn check_zero_clone_validation(ctx_len: usize) {
+#[test]
+fn zero_clone_validation_scores_corrected_pixels() {
+    let sample =
+        SampleConfig::new(OdeSolver::Euler, 1).with_context_noise_level(0.5).with_color_feedback(true);
+    check_zero_clone_validation(2, sample);
+}
+
+#[test]
+fn latent_training_rejects_color_feedback_even_without_validation() {
+    let mut cfg = joint_cfg(1, 2, 535);
+    let model = crate::tiny_latent_arena_cfg();
+    cfg.validate(&model).unwrap();
+    cfg.sample = cfg.sample.with_color_feedback(true);
+    let err = cfg.validate(&model).unwrap_err();
+    assert!(err.to_string().contains("RGB pixel model"), "{err}");
+}
+
+fn check_zero_clone_validation(ctx_len: usize, sample: SampleConfig) {
     // Three validation episodes exercise the partial last batch. Keep the
     // full three-step reference rollout even with two context frames.
     let vdir = TestDir::new("omni-fast-val-ds");
@@ -186,7 +203,7 @@ fn check_zero_clone_validation(ctx_len: usize) {
         val_every: 1,
         val_episodes: 3,
         val_horizon: 3,
-        sample: SampleConfig::new(OdeSolver::Euler, 2),
+        sample,
         ..joint_cfg(1, 2, 535)
     };
     let mut tr = new_world_tr(

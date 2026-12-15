@@ -594,6 +594,9 @@ define_args! {
         /// Classifier-free guidance scale [>= 0] (`1.0` disables CFG).
         #[arg(long, default_value_t = 1.0)]
         pub cfg: f32,
+        /// Use previous-frame colors to suppress small RGB fluctuations (pixel models only).
+        #[arg(long, conflicts_with = "vae")]
+        pub color_feedback: bool,
         /// Confidence threshold for decoding anticipated future detections [0..=1].
         #[arg(long, default_value_t = 0.25)]
         pub conf: f32,

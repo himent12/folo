@@ -197,4 +197,20 @@ fn gpu_batched_omni_parity_and_plan_replays() {
         "post-select",
     );
     assert_eq!(gpu_eng.plan_replays(), 3);
+    // A latents-only step must still correct the newest RGB context. Raw
+    // endpoint decoding has no history and applies only the pixel clamp.
+    let _ng = folo_core::no_grad();
+    let cfg = sample_cfg.with_color_feedback(true);
+    let before = gpu_eng.plan_replays();
+    for acts in &seq[..3] {
+        let prev = gpu_eng.state().context.clone();
+        let s = gpu_eng.step_batch_latents_with_config(acts, &cfg).unwrap();
+        assert!(s.frames.is_none());
+        let (frame, raw) = cfg.finish_frame(s.raw_latents.clone(), &prev, true).unwrap();
+        let last = gpu_eng.state().context.narrow(1, 3, 3).unwrap();
+        assert_close(&last, &frame, 2e-6, 0., "feedback in branch state");
+        let decoded = gpu_eng.decode_latents_with_config(&raw, &cfg).unwrap();
+        assert_close(&decoded, &raw.clamp(-1., 1.).unwrap(), 0., 0., "decode without history");
+    }
+    assert!(gpu_eng.plan_replays() > before);
 }

@@ -44,7 +44,11 @@ pub(super) fn eval(args: WorldEvalArgs, out: Out) -> Result<(), CliError> {
     let (model, meta) = load_world_model(&args.model, device)?;
     let solver = args.solver.map_or(meta.default_solver, |s| s.to_solver());
     let denoise_steps = args.denoise_steps.unwrap_or(meta.default_denoise_steps);
+    if args.color_feedback && meta.model.latent_space {
+        return Err(crate::world::invalid_config("--color-feedback requires an RGB pixel model"));
+    }
     let sample = SampleConfig::new(solver, denoise_steps)
+        .with_color_feedback(args.color_feedback)
         .with_cfg_scale(normalize_zero(args.cfg))
         .with_schedule(schedule)
         .with_cfg_rescale(normalize_zero(args.cfg_rescale));
@@ -88,6 +92,7 @@ pub(super) fn eval(args: WorldEvalArgs, out: Out) -> Result<(), CliError> {
         "schedule": format_schedule(sample.schedule),
         "cfg": sample.cfg_scale,
         "cfg_rescale": sample.cfg_rescale,
+        "color_feedback": sample.color_feedback,
         "eval_batch_size": eval_cfg.eval_batch_size,
         "horizon": args.horizon,
         "episodes": res.episodes_evaluated,

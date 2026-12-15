@@ -43,8 +43,12 @@ fn world_envs_and_describe() {
             "cfg_rescale",
         ],
     );
-    assert_describe_has(&["world", "eval"], "args", &["eval_batch_size", "schedule", "cfg_rescale"]);
-    assert_describe_has(&["world", "rollout"], "args", &["schedule", "cfg_rescale"]);
+    assert_describe_has(
+        &["world", "eval"],
+        "args",
+        &["eval_batch_size", "schedule", "cfg_rescale", "color_feedback"],
+    );
+    assert_describe_has(&["world", "rollout"], "args", &["schedule", "cfg_rescale", "color_feedback"]);
 }
 
 #[test]
@@ -129,16 +133,16 @@ fn world_train_inspect_eval_bench_rollout_export_end_to_end() {
 
     let ev_ds = cmd_ok(
         &["world", "eval", "--model", s(&best_wt), "--data", s(&ds)],
-        "--split val --horizon 2 --episodes 99 --denoise-steps 2 --device cpu --seed 42",
+        "--split val --horizon 2 --episodes 99 --denoise-steps 2 --device cpu --seed 42 --color-feedback",
     );
-    assert_match(&ev_ds, json!({"source": "dataset", "split": "val", "episodes": 1}));
+    assert_match(&ev_ds, json!({"source": "dataset", "split": "val", "episodes": 1, "color_feedback":true}));
     assert!(varr(&ev_ds["report"]["rollout"]).len() == 2 && ev_ds["report"]["psnr_1step"].is_f64());
 
     let ev_env = cmd_ok(
         &["world", "eval", "--model", s(&best_wt)],
         "--env arena --horizon 2 --episodes 1 --denoise-steps 2 --device cpu --seed 42",
     );
-    assert_match(&ev_env, json!({"source": "env", "env": "arena", "episodes": 1}));
+    assert_match(&ev_env, json!({"source": "env", "env": "arena", "episodes": 1,"color_feedback":false}));
     assert!(varr(&ev_env["report"]["rollout"]).len() == 2 && ev_env["entity_presence_recall"].is_f64());
 
     let bench = cmd_ok(
@@ -169,9 +173,9 @@ fn world_train_inspect_eval_bench_rollout_export_end_to_end() {
 
     let r_ds = cmd_ok(
         &["world", "rollout", "--model", s(&best_wt), "--data", s(&ds)],
-        "--split val --episode 0 --steps 2 --denoise-steps 2 --device cpu",
+        "--split val --episode 0 --steps 2 --denoise-steps 2 --device cpu --color-feedback",
     );
-    assert_match(&r_ds, json!({"event": "done", "source": "dataset", "steps": 2}));
+    assert_match(&r_ds, json!({"event": "done", "source": "dataset", "steps": 2,"color_feedback":true}));
 
     // Export f16 then round-trip to f32.
     let (f16_path, f32_path) = (dir.join("exported-f16.folo"), dir.join("exported-f32.folo"));

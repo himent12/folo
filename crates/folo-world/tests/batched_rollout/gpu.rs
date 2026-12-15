@@ -112,6 +112,22 @@ fn gpu_batched_rollout_parity_and_forward_plans_replay() {
         gpu_eng.step_batch(acts).unwrap();
     }
     assert!(gpu_eng.plan_replays() > r1 && gpu_eng.plan_refusal().is_none());
+    // A latents-only step must still correct the newest RGB context. Raw
+    // endpoint decoding has no history and applies only the pixel clamp.
+    let _ng = folo_core::no_grad();
+    let cfg = sc.with_color_feedback(true);
+    let before = gpu_eng.plan_replays();
+    for acts in &sched[..3] {
+        let prev = gpu_eng.state().context.clone();
+        let s = gpu_eng.step_batch_latents_with_config(acts, &cfg).unwrap();
+        assert!(s.frames.is_none());
+        let (frame, raw) = cfg.finish_frame(s.raw_latents.clone(), &prev, true).unwrap();
+        let last = gpu_eng.state().context.narrow(1, 3, 3).unwrap();
+        assert_close(&last, &frame, 2e-6, 0., "feedback in branch state");
+        let decoded = gpu_eng.decode_latents_with_config(&raw, &cfg).unwrap();
+        assert_close(&decoded, &raw.clamp(-1., 1.).unwrap(), 0., 0., "decode without history");
+    }
+    assert!(gpu_eng.plan_replays() > before);
 }
 
 #[test]

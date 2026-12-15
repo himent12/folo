@@ -136,6 +136,13 @@ fn world_vae_train_inspect_export_and_latent_memory_bptt_pipeline() {
         "invalid_config",
     );
     assert!(vs(&ev_err["message"]).contains("--vae"));
+    let feedback_err = cmd_err(
+        &["world", "eval", "--model", s(&world_best), "--data", s(&ds)],
+        "--device cpu --color-feedback",
+        2,
+        "invalid_config",
+    );
+    assert!(vs(&feedback_err["message"]).contains("--color-feedback"));
     let ev_ok = cmd_ok(
         &["world", "eval", "--model", s(&world_best), "--vae", s(&vae_best), "--data", s(&ds)],
         "--split val --horizon 2 --episodes 1 --denoise-steps 2 --device cpu --seed 42",

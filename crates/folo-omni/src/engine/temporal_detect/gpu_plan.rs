@@ -546,6 +546,7 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
                     | (u64::from(has_rd) << 7)
                     | (u64::from(sample_cfg.deterministic_init) << 8)
                     | (u64::from(sample_cfg.clamp_output) << 9)
+                    | (u64::from(sample_cfg.color_feedback) << 12)
                     | (u64::from(dtype == DType::F16) << 10)
                     | (u64::from(mem_dt == DType::F32) << 11);
                 let ant_key: AnticipatePlanKey = [
