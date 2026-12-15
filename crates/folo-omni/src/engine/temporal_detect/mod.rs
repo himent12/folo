@@ -13,7 +13,7 @@ pub use persistence::{
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use folo_core::{DType, Device, Tensor, no_grad, with_autocast};
+use folo_core::{Tensor, no_grad, with_autocast};
 use folo_data::world::Action;
 use folo_data::{Image, Letterbox};
 use folo_gpu::ForwardPlans;
@@ -38,8 +38,8 @@ use super::helpers::{
 };
 use super::preprocess::{OmniResizePolicy, prepare_frame_for_policy, unmap_detections};
 use super::rollout::{OmniRolloutEngine, OmniRolloutState};
-use super::sampler::sample_next_frame_omni_prepared_opts;
 use super::tracker::{OmniTrackConfig, OmniTracker};
+use gpu_plan::eval_prior_step;
 
 /// Whether the 1-step velocity-skipping prior shortcut (`predict_prior_and_reward_only`) matches
 /// [`sample_next_frame_omni_prepared`] bit-for-bit.
@@ -92,51 +92,6 @@ pub(super) fn build_prepared_prior_from_neck(
 }
 
 pub(super) type PriorEvalTuple = (Option<FuturePyramid>, Option<Tensor>, Option<Tensor>, Option<Tensor>);
-
-#[allow(clippy::too_many_arguments)]
-pub(super) fn eval_prior_step<M: OmniModel>(
-    model: &M,
-    context: &Tensor,
-    full_action: &Tensor,
-    z0: &Tensor,
-    memory: Option<&Tensor>,
-    prepared_prior: Option<&PreparedObjectPrior>,
-    cfg: &SampleConfig,
-    compute_rd: bool,
-    dtype: DType,
-    device: Device,
-) -> Result<PriorEvalTuple> {
-    if can_use_one_step_prior_shortcut(cfg) {
-        let t0 = Tensor::zeros_with([1], dtype, device)?;
-        let tau_v = if cfg.context_noise_level == 0.0 { 0.0 } else { cfg.context_noise_level };
-        let tau = Tensor::full_with([1], tau_v as f64, dtype, device)?;
-        let po = model.omni_model().predict_prior_and_reward_only(
-            z0,
-            context,
-            &t0,
-            &tau,
-            full_action,
-            memory,
-            prepared_prior,
-            compute_rd,
-        )?;
-        Ok((Some(po.future_pyramid), po.memory_out, po.reward, po.done_logits))
-    } else {
-        let sampled = sample_next_frame_omni_prepared_opts(
-            model,
-            context,
-            full_action,
-            z0,
-            memory,
-            prepared_prior,
-            cfg,
-            true,
-            compute_rd,
-            true,
-        )?;
-        Ok((sampled.future_pyramid, sampled.memory, sampled.reward, sampled.done_logits))
-    }
-}
 
 fn validate_iou_alpha(iou_alpha: f32, caller: &str) -> Result<()> {
     check_prob_f32(caller, "iou_alpha", iou_alpha)
@@ -224,8 +179,11 @@ pub struct TemporalDetectEngine<M: OmniModel> {
     pub(super) resize_policy: OmniResizePolicy,
     pub(super) last_letterbox: Option<Letterbox>,
     pub(super) detect_plans: ForwardPlans,
+    pub(super) dynamics_plans: ForwardPlans,
     pub(super) plans_enabled: AtomicBool,
-    pub(super) slot_masks: HashMap<(gpu_plan::TemporalPlanKey, usize, usize), u16>,
+    pub(super) transition_slot_masks: HashMap<gpu_plan::TransitionPlanKey, u16>,
+    pub(super) detect_slot_masks: HashMap<gpu_plan::DetectPlanKey, u16>,
+    pub(super) anticipate_slot_masks: HashMap<gpu_plan::AnticipatePlanKey, u16>,
     pub(super) pending_prior: Option<FuturePyramid>,
     pub(super) pending_null_memory: Option<Tensor>,
     pub(super) prev_n3: Option<Tensor>,
@@ -271,8 +229,11 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
             resize_policy: OmniResizePolicy::Strict,
             last_letterbox: None,
             detect_plans: ForwardPlans::new(),
+            dynamics_plans: ForwardPlans::new(),
             plans_enabled: AtomicBool::new(true),
-            slot_masks: HashMap::new(),
+            transition_slot_masks: HashMap::new(),
+            detect_slot_masks: HashMap::new(),
+            anticipate_slot_masks: HashMap::new(),
             pending_prior: None,
             pending_null_memory: None,
             prev_n3: None,
@@ -506,21 +467,35 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
         trk.update(detections, anticipated, [w as u32, h as u32])
     }
 
-    /// Enable or disable GPU [`ForwardPlans`] caching for `detect_next` and `anticipate`.
+    /// Enable or disable GPU [`ForwardPlans`] caching for `detect_next` (perception + dynamics)
+    /// and `anticipate`.
     pub fn set_plans_enabled(&self, on: bool) {
         self.plans_enabled.store(on, Ordering::Relaxed);
         self.detect_plans.set_enabled(on);
+        self.dynamics_plans.set_enabled(on);
         self.rollout.set_plans_enabled(on);
     }
 
-    /// Number of GPU `detect_next` frames answered from a cached [`ForwardPlans`] replay.
+    /// Number of GPU `detect_next` perception/detection passes answered from a cached
+    /// [`ForwardPlans`] replay (1 per replayed `detect_next` frame).
     pub fn plan_replays(&self) -> u64 {
         self.detect_plans.replays()
     }
 
-    /// Reason the last GPU `detect_next` plan recording was declined, if any.
+    /// Number of GPU `detect_next` dynamics passes (action transitions and speculative anticipation)
+    /// answered from a cached [`ForwardPlans`] replay.
+    pub fn dynamics_plan_replays(&self) -> u64 {
+        self.dynamics_plans.replays()
+    }
+
+    /// Reason the last GPU `detect_next` plan recording was declined (perception or dynamics), if any.
     pub fn plan_refusal(&self) -> Option<String> {
-        self.detect_plans.refusal()
+        self.detect_plans.refusal().or_else(|| self.dynamics_plans.refusal())
+    }
+
+    /// Reason the last GPU `detect_next` dynamics plan recording was declined, if any.
+    pub fn dynamics_plan_refusal(&self) -> Option<String> {
+        self.dynamics_plans.refusal()
     }
 
     /// Most recently predicted [`FuturePyramid`] waiting to fuse into the next observed frame.

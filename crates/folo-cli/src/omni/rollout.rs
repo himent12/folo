@@ -7,9 +7,10 @@ use std::path::Path;
 use std::time::Instant;
 
 use folo_api::json;
+use folo_core::Device;
 use folo_data::world::{Action, psnr};
 use folo_data::{Image, mix_seed};
-use folo_omni::OmniRolloutEngine;
+use folo_omni::{OmniModel, OmniRolloutEngine, OmniWeightsMeta};
 use folo_vision::model::v2::DEFAULT_IOU_FUSION_ALPHA;
 use folo_vision::nms::NmsConfig;
 use folo_world::SampleConfig;
@@ -29,13 +30,16 @@ use crate::world::{
 };
 
 use super::{
-    default_action, describe_action, detections_to_scored_boxes, load_omni_model, load_rgb_image,
-    model_size_u32, omni_error, resolve_omni_action_space,
+    LoadedOmniModel, default_action, describe_action, detections_to_scored_boxes, load_omni_model,
+    load_rgb_image, model_size_u32, omni_error, resolve_omni_action_space,
 };
 
 const DEFAULT_ROLLOUT_HORIZON: usize = 8;
 
 pub(super) fn rollout(args: OmniRolloutArgs, out: Out) -> Result<(), CliError> {
+    if let Some(ref vae) = args.vae {
+        check_non_empty_path("--vae", vae)?;
+    }
     if let Some(h) = args.horizon {
         check_pos("--horizon", h as u64)?;
     }
@@ -60,7 +64,21 @@ pub(super) fn rollout(args: OmniRolloutArgs, out: Out) -> Result<(), CliError> {
         folo_gpu::context::request_tensor_cores();
     }
     let device = resolve_world_device("omni rollout", &args.device)?;
-    let (model, meta) = load_omni_model(&args.model, device)?;
+    let (loaded, meta) = load_omni_model(&args.model, args.vae.as_deref(), device, "omni rollout")?;
+    match loaded {
+        LoadedOmniModel::Pixel(model) => rollout_with_model(model, meta, args, env_name, device, out),
+        LoadedOmniModel::Latent(model) => rollout_with_model(model, meta, args, env_name, device, out),
+    }
+}
+
+fn rollout_with_model<M: OmniModel>(
+    model: M,
+    meta: OmniWeightsMeta,
+    args: OmniRolloutArgs,
+    env_name: Option<String>,
+    device: Device,
+    out: Out,
+) -> Result<(), CliError> {
     let (ctx_len, target_size) = (meta.model.context_len, model_size_u32(&meta));
     let class_names = meta.model.class_names.clone();
     let solver = args.solver.map_or(meta.default_solver, |s| s.to_solver());
@@ -210,6 +228,8 @@ pub(super) fn rollout(args: OmniRolloutArgs, out: Out) -> Result<(), CliError> {
     out.record(&json!({
         "event": "done",
         "model": json::path(&args.model),
+        "vae": args.vae.as_deref().map(json::path),
+        "latent_space": meta.model.latent_space,
         "scale": meta.model.scale.as_str(),
         "source": source_kind,
         "env": env_name,

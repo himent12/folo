@@ -24,7 +24,7 @@ use crate::world::{
 
 use super::bench::{infer_compatible_env, verify_env_compat};
 use super::bench_entry::FoloOmniBenchEntry;
-use super::{load_omni_model, omni_error};
+use super::{LoadedOmniModel, load_omni_model, omni_error};
 
 pub(super) fn readiness(args: OmniReadinessArgs, out: Out) -> Result<(), CliError> {
     check_pos("--episodes", args.episodes as u64)?;
@@ -65,7 +65,7 @@ pub(super) fn readiness(args: OmniReadinessArgs, out: Out) -> Result<(), CliErro
             .weights
             .as_ref()
             .ok_or_else(|| invalid_config("pass either `--baseline <name>` or `--weights <path>`"))?;
-        let (model, meta) = load_omni_model(weights_path, device)?;
+        let (loaded, meta) = load_omni_model(weights_path, None, device, "omni readiness")?;
         let (env_name, action_space, class_remap) = match explicit_env {
             Some(env_id) => {
                 let (space, remap) = verify_env_compat(&env_id, &meta)?;
@@ -80,17 +80,34 @@ pub(super) fn readiness(args: OmniReadinessArgs, out: Out) -> Result<(), CliErro
         let entry_name = weights_path
             .file_stem()
             .map_or_else(|| meta.model.scale.as_str().to_string(), |s| s.to_string_lossy().into_owned());
-        let mut entry = FoloOmniBenchEntry::new(
-            entry_name,
-            model,
-            sample_cfg,
-            nms,
-            &action_space,
-            class_remap,
-            false,
-            args.seed,
-        )
-        .map_err(|e| omni_error("omni readiness", e))?;
+        let mut entry: Box<dyn OmniEntry> = match loaded {
+            LoadedOmniModel::Pixel(model) => Box::new(
+                FoloOmniBenchEntry::new(
+                    entry_name,
+                    model,
+                    sample_cfg,
+                    nms,
+                    &action_space,
+                    class_remap,
+                    false,
+                    args.seed,
+                )
+                .map_err(|e| omni_error("omni readiness", e))?,
+            ),
+            LoadedOmniModel::Latent(model) => Box::new(
+                FoloOmniBenchEntry::new(
+                    entry_name,
+                    model,
+                    sample_cfg,
+                    nms,
+                    &action_space,
+                    class_remap,
+                    false,
+                    args.seed,
+                )
+                .map_err(|e| omni_error("omni readiness", e))?,
+            ),
+        };
         let cfg = OmniReadinessConfig {
             env_name: env_name.clone(),
             context_len: meta.model.context_len,
@@ -99,7 +116,7 @@ pub(super) fn readiness(args: OmniReadinessArgs, out: Out) -> Result<(), CliErro
             continuous: meta.model.action.is_continuous(),
             ..OmniReadinessConfig::default()
         };
-        let card = evaluate_omni_readiness(&cfg, &mut entry).map_err(map_bench_err)?;
+        let card = evaluate_omni_readiness(&cfg, entry.as_mut()).map_err(map_bench_err)?;
         (env_name, card)
     };
     let secs = t0.elapsed().as_secs_f64();

@@ -4,10 +4,11 @@
 use std::time::Instant;
 
 use folo_api::{OmniAxis, OmniPlanObjective, json};
+use folo_core::Device;
 use folo_data::Image;
 use folo_data::mix_seed;
 use folo_data::world::{Action, ActionSpace, DoneFlag, EnvConfig, Environment, create_env};
-use folo_omni::{OmniPlanner, OmniPlannerConfig, OmniRolloutEngine};
+use folo_omni::{OmniModel, OmniPlanner, OmniPlannerConfig, OmniRolloutEngine, OmniWeightsMeta};
 use folo_vision::model::v2::DEFAULT_IOU_FUSION_ALPHA;
 use folo_vision::nms::NmsConfig;
 use folo_world::{PlannerConfig, SampleConfig, WorldActionConfig};
@@ -15,7 +16,7 @@ use serde_json::{Value, json};
 
 use crate::cli::{OmniPlanArgs, OmniStrategyArg, bounds};
 use crate::output::{CliError, Out};
-use crate::world::plan::build_planner_config_common;
+use crate::world::plan::{SharedWorldModel, build_planner_config_common};
 use crate::world::rollout::fit_frame;
 use crate::world::{
     check_non_empty_path, check_non_neg_f32, check_pos, check_unit_f32, describe_action_space, device_label,
@@ -23,7 +24,7 @@ use crate::world::{
 };
 
 use super::{
-    SharedOmniModel, check_omni_action_space_compat, describe_action, load_omni_model, load_omni_policy,
+    LoadedOmniModel, check_omni_action_space_compat, describe_action, load_omni_model, load_omni_policy,
     load_rgb_image, model_size_u32, omni_error, resolve_omni_action_space,
 };
 
@@ -35,7 +36,7 @@ pub(super) struct ParsedObjectives {
     pub(super) wire_specs: Vec<Value>,
 }
 
-enum OmniPlanEnv {
+enum OmniPlanEnv<M: OmniModel + 'static> {
     Env {
         env: Box<dyn Environment>,
         ctx_frames: Vec<Image>,
@@ -44,7 +45,7 @@ enum OmniPlanEnv {
         target_size: [u32; 2],
     },
     Image {
-        engine: Box<OmniRolloutEngine<SharedOmniModel>>,
+        engine: Box<OmniRolloutEngine<SharedWorldModel<M>>>,
     },
 }
 
@@ -56,7 +57,21 @@ pub(super) fn plan(args: OmniPlanArgs, out: Out) -> Result<(), CliError> {
         folo_gpu::context::request_tensor_cores();
     }
     let device = resolve_world_device("omni plan", &args.device)?;
-    let (model, meta) = load_omni_model(&args.model, device)?;
+    let (loaded, meta) = load_omni_model(&args.model, args.vae.as_deref(), device, "omni plan")?;
+    match loaded {
+        LoadedOmniModel::Pixel(model) => plan_with_model(model, meta, args, env_name, device, out),
+        LoadedOmniModel::Latent(model) => plan_with_model(model, meta, args, env_name, device, out),
+    }
+}
+
+fn plan_with_model<M: OmniModel + 'static>(
+    model: M,
+    meta: OmniWeightsMeta,
+    args: OmniPlanArgs,
+    env_name: Option<String>,
+    device: Device,
+    out: Out,
+) -> Result<(), CliError> {
     let (target_size, ctx_len) = (model_size_u32(&meta), meta.model.context_len);
     let solver = args.solver.map_or(meta.default_solver, |s| s.to_solver());
     let denoise_steps = args.denoise_steps.unwrap_or(meta.default_denoise_steps);
@@ -126,7 +141,7 @@ pub(super) fn plan(args: OmniPlanArgs, out: Out) -> Result<(), CliError> {
             .with_fast_future_prior(args.fast_future_prior)
             .with_fast_future_rl_features(args.fast_future_rl);
 
-    let shared = SharedOmniModel::new(model);
+    let shared = SharedWorldModel::new(model);
     let mut planner = OmniPlanner::new(shared.clone(), sample, action_space.clone(), omni_planner_cfg)
         .map_err(|e| omni_error("omni plan", e))?;
     let policy_guided = if let Some((_, (ac, _))) = loaded_policy {
@@ -245,6 +260,8 @@ pub(super) fn plan(args: OmniPlanArgs, out: Out) -> Result<(), CliError> {
     out.record(&json!({
         "event": "done",
         "model": json::path(&args.model),
+        "vae": args.vae.as_deref().map(json::path),
+        "latent_space": meta.model.latent_space,
         "scale": meta.model.scale.as_str(),
         "source": source_kind,
         "env": env_name,
@@ -285,6 +302,9 @@ pub(super) fn plan(args: OmniPlanArgs, out: Out) -> Result<(), CliError> {
 }
 
 fn validate_plan_args(args: &OmniPlanArgs) -> Result<(), CliError> {
+    if let Some(ref vae) = args.vae {
+        check_non_empty_path("--vae", vae)?;
+    }
     if let Some(ref policy) = args.policy {
         check_non_empty_path("--policy", policy)?;
     }

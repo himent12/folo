@@ -2,6 +2,8 @@
 //! `bench`, `export`) and `folo describe omni` on deterministic CPU (`tiny-test`, `32x32`) fixtures.
 
 mod common;
+#[path = "omni/latent.rs"]
+mod latent;
 #[path = "omni/stream.rs"]
 mod stream;
 
@@ -84,6 +86,7 @@ fn describe_omni_covers_every_subcommand_and_flag() {
         "args",
         &[
             "model",
+            "vae",
             "image",
             "frames",
             "stdin_rgb24",
@@ -97,11 +100,13 @@ fn describe_omni_covers_every_subcommand_and_flag() {
             "device",
         ],
     );
+    assert_describe_has(&["omni", "rollout"], "args", &["model", "vae", "env", "image", "dataset", "device"]);
     assert_describe_has(
         &["omni", "plan"],
         "args",
         &[
             "model",
+            "vae",
             "strategy",
             "horizon",
             "samples",
@@ -148,8 +153,11 @@ fn describe_omni_covers_every_subcommand_and_flag() {
             "device",
         ],
     );
-    let bench = cmd_ok(&["describe", "omni", "bench"], "");
-    assert_describe_has(&["omni", "bench"], "args", &["eval_autonomous", "eval_passive_stress"]);
+    let bench = assert_describe_has(
+        &["omni", "bench"],
+        "args",
+        &["model", "vae", "env", "episodes", "horizon", "eval_autonomous", "eval_passive_stress"],
+    );
     let arg = |d: &serde_json::Value, n: &str| {
         varr(&d["args"]).iter().find(|a| vs(&a["name"]) == n).unwrap().clone()
     };

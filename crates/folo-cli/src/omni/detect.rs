@@ -1,6 +1,6 @@
-//! `folo omni detect`: single-image detection (`FoloOmniModel::detect_image`) or streaming
-//! temporal predictive detection (`TemporalDetectEngine`) over RGB24 stdin, frame sequences or world dataset
-//! episodes, with `--predictive-fusion on|off` and optional multi-step `--anticipate <H>`.
+//! `folo omni detect`: single-image detection (`OmniModel::detect_image`, pixel or `--vae` latent)
+//! or streaming temporal predictive detection (`TemporalDetectEngine`) over RGB24 stdin, frame sequences
+//! or world dataset episodes, with `--predictive-fusion on|off` and optional multi-step `--anticipate <H>`.
 
 use std::borrow::Cow;
 use std::collections::BTreeSet;
@@ -9,11 +9,12 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 use folo_api::{OmniForecastStep, ScoredBox, json};
+use folo_core::Device;
 use folo_data::world::{
     Action, ActionSpace, EpisodeTransitions, LoadedWorldDataset, WorldDataset, resize_frame,
 };
 use folo_data::{Image, Split};
-use folo_omni::{OmniTrackConfig, TemporalDetectEngine};
+use folo_omni::{OmniModel, OmniTrackConfig, OmniWeightsMeta, TemporalDetectEngine};
 use folo_vision::model::v2::DEFAULT_IOU_FUSION_ALPHA;
 use folo_vision::nms::NmsConfig;
 use folo_vision::track::{TrackConfig, TrackedDetection};
@@ -24,16 +25,19 @@ use crate::cli::{OmniDetectArgs, SplitArg};
 use crate::output::{CliError, Out};
 use crate::world::rollout::{fit_frame, parse_actions};
 use crate::world::{
-    check_pos, check_unit_f32, device_label, extract_transition_action, invalid_config, list_frame_files,
-    open_world_dataset, open_world_episode, resolve_world_device, world_data_error,
+    check_non_empty_path, check_pos, check_unit_f32, device_label, extract_transition_action, invalid_config,
+    list_frame_files, open_world_dataset, open_world_episode, resolve_world_device, world_data_error,
 };
 
 use super::{
-    check_omni_action_space_compat, default_action, detections_to_scored_boxes, load_omni_model,
-    load_rgb_image, model_size_u32, omni_error, resolve_omni_action_space,
+    LoadedOmniModel, check_omni_action_space_compat, default_action, detections_to_scored_boxes,
+    load_omni_model, load_rgb_image, model_size_u32, omni_error, resolve_omni_action_space,
 };
 
 pub(super) fn detect(args: OmniDetectArgs, out: Out) -> Result<(), CliError> {
+    if let Some(ref vae) = args.vae {
+        check_non_empty_path("--vae", vae)?;
+    }
     if let Some(mf) = args.max_frames {
         check_pos("--max-frames", mf as u64)?;
     }
@@ -51,7 +55,20 @@ pub(super) fn detect(args: OmniDetectArgs, out: Out) -> Result<(), CliError> {
         folo_gpu::context::request_tensor_cores();
     }
     let device = resolve_world_device("omni detect", &args.device)?;
-    let (model, meta) = load_omni_model(&args.model, device)?;
+    let (loaded, meta) = load_omni_model(&args.model, args.vae.as_deref(), device, "omni detect")?;
+    match loaded {
+        LoadedOmniModel::Pixel(model) => detect_with_model(model, meta, args, device, out),
+        LoadedOmniModel::Latent(model) => detect_with_model(model, meta, args, device, out),
+    }
+}
+
+fn detect_with_model<M: OmniModel>(
+    model: M,
+    meta: OmniWeightsMeta,
+    args: OmniDetectArgs,
+    device: Device,
+    out: Out,
+) -> Result<(), CliError> {
     let target_size = model_size_u32(&meta);
     let class_names = meta.model.class_names.clone();
     let nms = NmsConfig { conf: args.conf, iou: args.iou, max_det: args.max_det, ..NmsConfig::default() };
@@ -91,6 +108,8 @@ pub(super) fn detect(args: OmniDetectArgs, out: Out) -> Result<(), CliError> {
             "event": "done",
             "mode": "single",
             "model": json::path(&args.model),
+            "vae": args.vae.as_deref().map(json::path),
+            "latent_space": meta.model.latent_space,
             "scale": meta.model.scale.as_str(),
             "device": device_label(device),
             "predictive_fusion": args.predictive_fusion.is_on(),
@@ -339,6 +358,8 @@ pub(super) fn detect(args: OmniDetectArgs, out: Out) -> Result<(), CliError> {
         "mode": "temporal",
         "source": source_kind,
         "model": json::path(&args.model),
+        "vae": args.vae.as_deref().map(json::path),
+        "latent_space": meta.model.latent_space,
         "scale": meta.model.scale.as_str(),
         "device": device_label(device),
         "predictive_fusion": args.predictive_fusion.is_on(),

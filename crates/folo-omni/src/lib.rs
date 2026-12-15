@@ -45,7 +45,9 @@ pub use io::{
     validate_omni_header_tensors, write_omni_weights_to_bytes,
 };
 #[cfg(not(target_arch = "wasm32"))]
-pub use io::{export_omni_f16, inspect_omni_meta, load_omni_weights, save_omni_weights};
+pub use io::{
+    export_omni_f16, inspect_omni_meta, load_omni_weights, load_omni_weights_with_extra, save_omni_weights,
+};
 pub use model::{
     ActionForecastSampling, ActionPriorHead, ActionPriorOutput, ConvGnSilu, FoloOmniModel, FuturePyramid,
     FuturePyramidAdapter, GnResBlock, LatentOmniModel, MemoryWriteGate, ObjectPriorInjector, OmniBoxBranch,

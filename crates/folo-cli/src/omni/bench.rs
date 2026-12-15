@@ -13,7 +13,7 @@ use folo_bench::omni::{
 use folo_core::{DType, Device};
 use folo_data::world::{ALL_ENV_NAMES, EnvConfig, create_env, env_entity_classes};
 use folo_nn::io::ModelFile;
-use folo_omni::{OmniTrackConfig, OmniWeightsMeta};
+use folo_omni::{OmniModel, OmniTrackConfig, OmniWeightsMeta};
 use folo_vision::nms::NmsConfig;
 use folo_vision::track::TrackConfig;
 use folo_vision::{Detector, PredictConfig, Predictor};
@@ -29,9 +29,12 @@ use crate::world::{
 };
 
 use super::bench_entry::FoloOmniBenchEntry;
-use super::{check_omni_action_space_compat, load_omni_model, model_size_u32, omni_error};
+use super::{LoadedOmniModel, check_omni_action_space_compat, load_omni_model, model_size_u32, omni_error};
 
 pub(super) fn bench(args: OmniBenchArgs, out: Out) -> Result<(), CliError> {
+    if let Some(ref vae) = args.vae {
+        check_non_empty_path("--vae", vae)?;
+    }
     check_pos("--episodes", args.episodes as u64)?;
     check_pos("--horizon", args.horizon as u64)?;
     if let Some(steps) = args.denoise_steps {
@@ -56,8 +59,26 @@ pub(super) fn bench(args: OmniBenchArgs, out: Out) -> Result<(), CliError> {
     let stress_conditions = parse_stress_specs(&args.stress)?;
     let explicit_env = args.env.as_deref().map(validate_env_name).transpose()?;
     let device = resolve_world_device("omni bench", &args.device)?;
-    let (model, meta) = load_omni_model(&args.model, device)?;
+    let (loaded, meta) = load_omni_model(&args.model, args.vae.as_deref(), device, "omni bench")?;
+    match loaded {
+        LoadedOmniModel::Pixel(model) => {
+            bench_with_model(model, meta, args, stress_conditions, explicit_env, device, out)
+        }
+        LoadedOmniModel::Latent(model) => {
+            bench_with_model(model, meta, args, stress_conditions, explicit_env, device, out)
+        }
+    }
+}
 
+fn bench_with_model<M: OmniModel + 'static>(
+    model: M,
+    meta: OmniWeightsMeta,
+    args: OmniBenchArgs,
+    stress_conditions: Vec<(String, u8)>,
+    explicit_env: Option<String>,
+    device: Device,
+    out: Out,
+) -> Result<(), CliError> {
     let (env_name, action_space, class_remap) = match explicit_env {
         Some(env_id) => {
             let (space, remap) = verify_env_compat(&env_id, &meta)?;

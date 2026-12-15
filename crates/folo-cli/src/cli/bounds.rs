@@ -92,6 +92,9 @@ macro_rules! define_args {
     (@munch [$($m:tt)*] $n:ident [$($a:tt)*] @omni_model, $($r:tt)*) => {
         $crate::cli::bounds::define_args!(@munch [$($m)*] $n [$($a)* #[doc = "Path to a `.folo` (`folo.task = \"omni\"`) weights or checkpoint file."] #[arg(long, value_name = "PATH")] pub model: std::path::PathBuf,] $($r)*);
     };
+    (@munch [$($m:tt)*] $n:ident [$($a:tt)*] @omni_vae, $($r:tt)*) => {
+        $crate::cli::bounds::define_args!(@munch [$($m)*] $n [$($a)* #[doc = "Optional frozen `WorldVae` `.folo` file (required when `--model` is a latent-space omni model; rejected for pixel models)."] #[arg(long, value_name = "PATH")] pub vae: Option<std::path::PathBuf>,] $($r)*);
+    };
     (@munch [$($m:tt)*] $n:ident [$($a:tt)*] @omni_ode, $($r:tt)*) => {
         $crate::cli::bounds::define_args!(@munch [$($m)*] $n [$($a)* #[doc = "ODE solver override (`euler`, `midpoint`, or `heun`) [default: the model's stored default solver]."] #[arg(long, value_enum)] pub solver: Option<$crate::cli::WorldSolverArg>, #[doc = "ODE denoising steps per frame override [>= 1] [default: the model's stored default]."] #[arg(long, value_name = "K")] pub denoise_steps: Option<usize>,] $($r)*);
     };

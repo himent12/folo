@@ -284,8 +284,20 @@ mod native {
     /// Open a `.folo` (`folo.task = "omni"`) weights or checkpoint file from disk into an eval-mode
     /// [`FoloOmniModel`].
     pub fn load_omni_weights(path: impl AsRef<Path>) -> Result<(FoloOmniModel, OmniWeightsMeta)> {
+        let (model, meta, _) = load_omni_weights_with_extra(path)?;
+        Ok((model, meta))
+    }
+
+    /// Open a `.folo` (`folo.task = "omni"`) weights or checkpoint file once and return the loaded
+    /// eval-mode [`FoloOmniModel`], parsed [`OmniWeightsMeta`], and raw custom `folo.*` metadata
+    /// entries read from the exact same opened [`FoloFile`] handle (preventing TOCTOU drift).
+    pub fn load_omni_weights_with_extra(
+        path: impl AsRef<Path>,
+    ) -> Result<(FoloOmniModel, OmniWeightsMeta, std::collections::BTreeMap<String, String>)> {
         let file = FoloFile::open(path)?;
-        load_from_opened_file(&file)
+        let extra = file.as_custom_metadata().map(|cm| cm.extra.clone()).unwrap_or_default();
+        let (model, meta) = load_from_opened_file(&file)?;
+        Ok((model, meta, extra))
     }
 
     /// Inspect only the [`OmniWeightsMeta`] of an omni `.folo` file without allocating weights.
@@ -313,4 +325,6 @@ mod native {
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use native::save_omni_weights_with_extra;
 #[cfg(not(target_arch = "wasm32"))]
-pub use native::{export_omni_f16, inspect_omni_meta, load_omni_weights, save_omni_weights};
+pub use native::{
+    export_omni_f16, inspect_omni_meta, load_omni_weights, load_omni_weights_with_extra, save_omni_weights,
+};
