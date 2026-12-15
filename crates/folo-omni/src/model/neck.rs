@@ -395,6 +395,14 @@ pub struct PredictiveFusionLevel {
     channels: usize,
 }
 
+struct PreparedFusionLevel {
+    diff: Tensor,
+    gate: Tensor,
+    diff_l1: Tensor,
+    obs_l1: Tensor,
+    gate_mean: Tensor,
+}
+
 impl PredictiveFusionLevel {
     /// Construct one gated fusion level for `channels` channels.
     pub fn new(channels: usize, rng: &mut Rng) -> Result<Self> {
@@ -457,6 +465,111 @@ impl PredictiveFusionLevel {
         let out = n_c.add(&gamma_c.mul(&gate_c)?.mul(&diff_c)?)?;
         match_dtype(&out, dt)
     }
+
+    fn prepare_telemetry(&self, n: &Tensor, f: &Tensor) -> Result<PreparedFusionLevel> {
+        let (bn, cn, hn, wn) = n.dims4().map_err(|_| {
+            OmniError::Invalid(format!("PredictiveFusionLevel: expected NCHW neck feat, got {:?}", n.dims()))
+        })?;
+        let (bf, cf, hf, wf) = f.dims4().map_err(|_| {
+            OmniError::Invalid(format!(
+                "PredictiveFusionLevel: expected NCHW future feat, got {:?}",
+                f.dims()
+            ))
+        })?;
+        ensure_omni!(
+            cn == self.channels && (bn, cn, hn, wn) == (bf, cf, hf, wf),
+            "PredictiveFusionLevel: neck {:?} and future {:?} must both have {} channels and identical shapes",
+            n.dims(),
+            f.dims(),
+            self.channels
+        );
+        let f_c = match_dtype(f, n.dtype())?;
+        let diff = f_c.sub(n)?;
+        let abs_diff = diff.abs()?;
+        let gate = if n.device().is_gpu() {
+            let gate_p = self.gate_conv.config().params();
+            Tensor::conv2d_act_cat(
+                &[n, &f_c, &abs_diff],
+                &self.gate_conv.weight,
+                self.gate_conv.bias.as_ref(),
+                &gate_p,
+                Some(UnaryOp::Sigmoid),
+            )?
+        } else {
+            let joined = Tensor::cat(&[n, &f_c, &abs_diff], 1)?;
+            self.gate_conv.forward(&joined)?.sigmoid()?
+        };
+
+        // Compute telemetry differences in strict F32 so extreme finite F16 features
+        // (e.g. `40000 - (-40000)`) cannot overflow to Inf before reduction.
+        let n_f32 = match_dtype(n, DType::F32)?;
+        let f_f32 = match_dtype(f, DType::F32)?;
+        let diff_l1 = f_f32.sub(&n_f32)?.abs()?.mean_all()?.reshape([1, 1])?;
+        let obs_l1 = n_f32.abs()?.mean_all()?.reshape([1, 1])?;
+        let gate_mean = match_dtype(&gate, DType::F32)?.mean_all()?.reshape([1, 1])?;
+        Ok(PreparedFusionLevel { diff, gate, diff_l1, obs_l1, gate_mean })
+    }
+
+    fn blend_prepared(
+        &self,
+        n: &Tensor,
+        prep: &PreparedFusionLevel,
+        scale_scalar: Option<f32>,
+        scale_tensor: Option<&Tensor>,
+    ) -> Result<Tensor> {
+        if let Some(s) = scale_scalar {
+            ensure_omni!(
+                s.is_finite() && s >= 0.0,
+                "PredictiveFusionLevel: reliability_scale must be finite and >= 0.0, got {s}"
+            );
+            if s == 0.0 {
+                return Ok(n.clone());
+            }
+        }
+        let dt = prep.gate.dtype();
+        let under_autocast = folo_core::autocast_dtype().is_some();
+        let upcast = (under_autocast && is_grad_enabled()) || self.gamma.dtype() != dt;
+        let target_dt = if upcast { DType::F32 } else { dt };
+
+        let n_c = match_dtype(n, target_dt)?;
+        let gate_c = match_dtype(&prep.gate, target_dt)?;
+        let diff_c = match_dtype(&prep.diff, target_dt)?;
+        let mut gamma_c = match_dtype(&self.gamma, target_dt)?;
+        if let Some(s) = scale_scalar
+            && s != 1.0
+        {
+            gamma_c = gamma_c.mul_scalar(s)?;
+        }
+        if let Some(st) = scale_tensor {
+            gamma_c = gamma_c.mul(&match_dtype(st, target_dt)?)?;
+        }
+        let out = n_c.add(&gamma_c.mul(&gate_c)?.mul(&diff_c)?)?;
+        let out = if let Some(st) = scale_tensor {
+            // Device-side select guarantees exact raw neck `n_c` when `st == 0.0`, preventing
+            // `0.0 * Inf = NaN` from poisoning abstained GPU planned outputs on overflow/NaN priors.
+            st.gt_scalar(0.0)?.where_cond(&out, &n_c)?
+        } else {
+            out
+        };
+        match_dtype(&out, dt)
+    }
+
+    /// Blend current neck feature `n` with world-predicted prior `f` while emitting device-resident
+    /// `F32` `[1, 3]` telemetry `[mean(|f - n|), mean(|n|), mean(gate)]`.
+    ///
+    /// When `reliability_scale` is `None` or `Some(1.0)`, the fused output is bit-identical to
+    /// [`Self::forward`]; when `Some(0.0)`, returns `n` directly.
+    pub fn forward_with_telemetry(
+        &self,
+        n: &Tensor,
+        f: &Tensor,
+        reliability_scale: Option<f32>,
+    ) -> Result<(Tensor, Tensor)> {
+        let prep = self.prepare_telemetry(n, f)?;
+        let fused = self.blend_prepared(n, &prep, reliability_scale, None)?;
+        let telemetry = Tensor::cat(&[prep.diff_l1, prep.obs_l1, prep.gate_mean], 1)?;
+        Ok((fused, telemetry))
+    }
 }
 
 impl Module for PredictiveFusionLevel {
@@ -497,6 +610,83 @@ impl PredictiveFusionGate {
             n4: self.p4.forward(&neck.n4, &prior.f4)?,
             n5: self.p5.forward(&neck.n5, &prior.f5)?,
         })
+    }
+
+    /// Fuse current [`OmniNeckFeatures`] with a world-predicted [`FuturePyramid`] while emitting a
+    /// device-resident `F32` `[1, 9]` telemetry summary tensor:
+    /// `[diff_l1_p3, diff_l1_p4, diff_l1_p5, obs_l1_p3, obs_l1_p4, obs_l1_p5, gate_p3, gate_p4, gate_p5]`.
+    ///
+    /// When `reliability_scale` is `None` or `Some(1.0)`, the fused features are bit-identical to
+    /// [`Self::forward`]; when `Some(0.0)`, returns `neck` directly.
+    pub fn forward_with_telemetry(
+        &self,
+        neck: &OmniNeckFeatures,
+        prior: &FuturePyramid,
+        reliability_scale: Option<f32>,
+    ) -> Result<(OmniNeckFeatures, Tensor)> {
+        let p3 = self.p3.prepare_telemetry(&neck.n3, &prior.f3)?;
+        let p4 = self.p4.prepare_telemetry(&neck.n4, &prior.f4)?;
+        let p5 = self.p5.prepare_telemetry(&neck.n5, &prior.f5)?;
+        let fused = OmniNeckFeatures {
+            n3: self.p3.blend_prepared(&neck.n3, &p3, reliability_scale, None)?,
+            n4: self.p4.blend_prepared(&neck.n4, &p4, reliability_scale, None)?,
+            n5: self.p5.blend_prepared(&neck.n5, &p5, reliability_scale, None)?,
+        };
+        let telemetry = Tensor::cat(
+            &[
+                p3.diff_l1,
+                p4.diff_l1,
+                p5.diff_l1,
+                p3.obs_l1,
+                p4.obs_l1,
+                p5.obs_l1,
+                p3.gate_mean,
+                p4.gate_mean,
+                p5.gate_mean,
+            ],
+            1,
+        )?;
+        Ok((fused, telemetry))
+    }
+
+    /// Fuse current [`OmniNeckFeatures`] with `prior` using zero-sync on-device reliability gating
+    /// computed from `reliability_params` (`[8]` `F32` device tensor), returning
+    /// `(fused, telemetry [1, 10])` where the 10th element carries the applied device scale.
+    pub(crate) fn forward_gated_with_telemetry(
+        &self,
+        neck: &OmniNeckFeatures,
+        prior: &FuturePyramid,
+        reliability_params: &Tensor,
+    ) -> Result<(OmniNeckFeatures, Tensor)> {
+        let p3 = self.p3.prepare_telemetry(&neck.n3, &prior.f3)?;
+        let p4 = self.p4.prepare_telemetry(&neck.n4, &prior.f4)?;
+        let p5 = self.p5.prepare_telemetry(&neck.n5, &prior.f5)?;
+        let scale_t = crate::uncertainty::surprise::compute_device_reliability_scale(
+            [&p3.diff_l1, &p4.diff_l1, &p5.diff_l1],
+            [&p3.obs_l1, &p4.obs_l1, &p5.obs_l1],
+            reliability_params,
+        )?;
+        let fused = OmniNeckFeatures {
+            n3: self.p3.blend_prepared(&neck.n3, &p3, None, Some(&scale_t))?,
+            n4: self.p4.blend_prepared(&neck.n4, &p4, None, Some(&scale_t))?,
+            n5: self.p5.blend_prepared(&neck.n5, &p5, None, Some(&scale_t))?,
+        };
+        let telemetry = Tensor::cat(
+            &[
+                p3.diff_l1,
+                p4.diff_l1,
+                p5.diff_l1,
+                p3.obs_l1,
+                p4.obs_l1,
+                p5.obs_l1,
+                p3.gate_mean,
+                p4.gate_mean,
+                p5.gate_mean,
+                scale_t.reshape([1, 1])?,
+            ],
+            1,
+        )?;
+        Ok((fused, telemetry))
     }
 }
 

@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 use crate::config::OmniModelConfig;
 use crate::error::{OmniError, Result, ensure_omni};
 use crate::model::{ActionPriorHead, FoloOmniModel};
+use crate::uncertainty::OmniCalibration;
 
 /// Canonical `folo.task` string for unified Vision-World `.folo` containers.
 pub const OMNI_TASK: &str = "omni";
@@ -52,6 +53,9 @@ pub struct OmniWeightsMeta {
     /// Optional human-readable action space (discrete names / continuous bounds).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub action_space: Option<ActionSpace>,
+    /// Optional post-hoc confidence, horizon-decay, conformal, and OOD calibration parameters.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub calibration: Option<OmniCalibration>,
 }
 
 impl OmniWeightsMeta {
@@ -69,9 +73,17 @@ impl OmniWeightsMeta {
             default_solver,
             default_denoise_steps,
             action_space,
+            calibration: None,
         };
         meta.validate()?;
         Ok(meta)
+    }
+
+    /// Attach validated post-hoc [`OmniCalibration`] parameters to this weights metadata.
+    pub fn with_calibration(mut self, calibration: OmniCalibration) -> Result<Self> {
+        calibration.validate()?;
+        self.calibration = Some(calibration);
+        Ok(self)
     }
 
     /// Validate family, spec version, model config, default sampling settings, and optional action space.
@@ -96,6 +108,9 @@ impl OmniWeightsMeta {
                 "OmniWeightsMeta: action_space ({space_cfg:?}) does not match model.action ({:?})",
                 self.model.action
             );
+        }
+        if let Some(ref cal) = self.calibration {
+            cal.validate()?;
         }
         Ok(())
     }

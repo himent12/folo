@@ -26,6 +26,7 @@ pub mod planner;
 pub mod rl;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod train;
+pub mod uncertainty;
 
 pub use config::{OmniModelConfig, OmniScale, OmniScaleSpec};
 pub use engine::{
@@ -82,6 +83,14 @@ pub use train::{
     TransferReport, VisionTeacherConfig, evaluate_occlusion_persistence, filter_temporal_boxes,
     frame_box_iou, inspect_omni_checkpoint, pseudo_label_world_dataset, resume_omni_checkpoint,
     save_omni_checkpoint, transfer_from_world_or_vision, vae_fingerprint,
+};
+pub use uncertainty::{
+    CalibratedDetection, DEFAULT_EMA_ALPHA, FusionReliabilityPolicy, OmniCalibration, OmniEnsembleOutput,
+    PredictiveUncertainty, SURPRISE_EPS, SurpriseTracker, TELEMETRY_LEN, binary_entropy_and_bald_mi,
+    binary_nll_at_temperature, calibrate_detections, compute_surprise_and_gating, dfl_box_uncertainty,
+    dfl_box_uncertainty_at, dfl_box_uncertainty_from_logits, fit_conformal_threshold, fit_horizon_decay,
+    fit_temperature_binary, image_frame_energy, no_prior_uncertainty, sample_next_frame_omni_ensemble,
+    stale_prior_uncertainty,
 };
 
 #[cfg(test)]
