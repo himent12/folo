@@ -2,6 +2,7 @@
 
 mod config;
 mod letterbox;
+mod paired;
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -28,6 +29,7 @@ use crate::eval::{ThresholdCalibration, validate_per_class_conf};
 use crate::model::v2::FoloV2Model;
 use crate::model::{Detector, DetectorOutput, FoloModel, HeadOutput};
 use crate::nms::{Detection, NmsConfig, postprocess};
+use crate::tta::paired::ViewPair;
 
 pub(crate) struct ConfOverride {
     pub conf: f32,
@@ -374,38 +376,38 @@ impl Predictor {
         imgsz: u32,
         nms_override: Option<&NmsOverride>,
     ) -> Result<Vec<Prediction>> {
-        const CPU_BATCH_CHUNK: usize = 2;
-        if self.model.device().is_cpu() {
-            folo_core::cpu::in_pool(|| {
-                if imgs.len() > CPU_BATCH_CHUNK {
-                    let parts: Vec<Vec<Prediction>> = imgs
-                        .par_chunks(CPU_BATCH_CHUNK)
-                        .map(|c| self.run_here_with_imgsz(c, rect, imgsz, nms_override))
-                        .collect::<Result<_>>()?;
-                    Ok(parts.into_iter().flatten().collect())
-                } else {
-                    self.run_here_with_imgsz(imgs, rect, imgsz, nms_override)
-                }
-            })
-        } else {
-            self.run_here_with_imgsz(imgs, rect, imgsz, nms_override)
-        }
+        self.run_view(imgs, rect, imgsz, nms_override, None)
     }
 
-    fn run_here_with_imgsz(
+    fn run_view(
         &self,
         imgs: &[&Image],
         rect: bool,
         imgsz: u32,
         nms_override: Option<&NmsOverride>,
+        mirrored: Option<ViewPair>,
     ) -> Result<Vec<Prediction>> {
-        if self.model.has_int8_u8_stem() {
-            return self.run_here_rgb0_u8_with_imgsz(imgs, rect, imgsz, nms_override);
+        const CPU_BATCH_CHUNK: usize = 2;
+        let run = |chunk: &[&Image]| {
+            if self.model.has_int8_u8_stem() {
+                return self.run_here_rgb0_u8_with_imgsz(chunk, rect, imgsz, nms_override, mirrored);
+            }
+            let t0 = Instant::now();
+            let batch = self.prepare_with_imgsz(chunk, rect, imgsz)?;
+            self.run_prepared(batch, t0, nms_override, mirrored)
+        };
+        if self.model.device().is_cpu() {
+            folo_core::cpu::in_pool(|| {
+                if imgs.len() > CPU_BATCH_CHUNK {
+                    let parts: Vec<_> = imgs.par_chunks(CPU_BATCH_CHUNK).map(run).collect::<Result<_>>()?;
+                    Ok(parts.into_iter().flatten().collect())
+                } else {
+                    run(imgs)
+                }
+            })
+        } else {
+            run(imgs)
         }
-        let t0 = Instant::now();
-        let batch = self.prepare_with_imgsz(imgs, rect, imgsz)?;
-        self.wait_for_device()?;
-        self.run_prepared(batch, ms(t0), nms_override)
     }
 
     pub(crate) fn run_uploaded_with_imgsz(
@@ -430,18 +432,29 @@ impl Predictor {
             Some(x) => x,
             None => host_fallback_tensor(imgs, &letterboxes, device, dtype)?,
         };
-        self.wait_for_device()?;
         let sizes = imgs.iter().map(|i| [i.width, i.height]).collect();
-        self.run_prepared(PreparedBatch { input, letterboxes, sizes }, ms(t0), nms_override)
+        self.run_prepared(PreparedBatch { input, letterboxes, sizes }, t0, nms_override, None)
     }
 
     fn run_prepared(
         &self,
-        batch: PreparedBatch,
-        pre: f64,
+        mut batch: PreparedBatch,
+        start: Instant,
         nms_override: Option<&NmsOverride>,
+        mirrored: Option<ViewPair>,
     ) -> Result<Vec<Prediction>> {
+        if let Some(pair) = mirrored {
+            batch.input = pair.reflect_input(batch.input)?;
+        }
+        self.wait_for_device()?;
+        let pre = ms(start);
         let (nms, n) = (self.nms_config(nms_override), batch.len() as f64);
+        let finish = |mut dets: Vec<Vec<Detection>>| {
+            if let Some(pair) = mirrored {
+                pair.reflect_detections(&mut dets);
+            }
+            self.finish_detections(&batch, dets)
+        };
         macro_rules! run_cands {
             ($m:expr) => {{
                 let t1 = Instant::now();
@@ -449,7 +462,7 @@ impl Predictor {
                 let inf = ms(t1);
                 let t2 = Instant::now();
                 let dets = cands.into_par_iter().map(|c| $m.finish_candidates(&c, &nms)).collect();
-                (self.finish_detections(&batch, dets), inf, ms(t2))
+                (finish(dets), inf, ms(t2))
             }};
         }
         let default_iou_alpha =
@@ -468,7 +481,7 @@ impl Predictor {
                 self.wait_for_device()?;
                 let inf = ms(t1);
                 let t2 = Instant::now();
-                let dets = self.finish_detections(&batch, out.detections(&nms, self.cfg.iou_alpha)?);
+                let dets = finish(out.detections(&nms, self.cfg.iou_alpha)?);
                 (dets, inf, ms(t2))
             }
         };
@@ -481,16 +494,20 @@ impl Predictor {
         rect: bool,
         s: u32,
         nms_override: Option<&NmsOverride>,
+        mirrored: Option<ViewPair>,
     ) -> Result<Vec<Prediction>> {
         let t0 = Instant::now();
         let letterboxes = compute_letterboxes(imgs, rect, s)?;
-        let (rgb0, h, w) = letterbox_on_host_rgb0(imgs, &letterboxes)?;
+        let (mut rgb0, h, w) = letterbox_on_host_rgb0(imgs, &letterboxes)?;
         let Some(plan) = self.model.int8_u8_stem_plan() else {
             folo_core::cpu::q8::recycle(rgb0);
             let batch = self.prepare_with_imgsz(imgs, rect, s)?;
-            self.wait_for_device()?;
-            return self.run_prepared(batch, ms(t0), nms_override);
+            return self.run_prepared(batch, t0, nms_override, mirrored);
         };
+        if mirrored.is_some() {
+            // The direct int8 stem consumes one packed u32 per pixel.
+            rgb0[..imgs.len() * h * w].chunks_exact_mut(w).for_each(<[_]>::reverse);
+        }
         let (pre, nms, b) = (ms(t0), self.nms_config(nms_override), imgs.len());
         let default_iou_alpha =
             (self.cfg.iou_alpha - crate::model::v2::DEFAULT_IOU_FUSION_ALPHA).abs() == 0.0;
@@ -515,7 +532,7 @@ impl Predictor {
                 }
             };
         }
-        let (dets, inf, post) = match &self.model {
+        let (mut dets, inf, post) = match &self.model {
             Detector::V1(m) => run_rgb0!(m, true, |o: HeadOutput| o.detections(&nms)),
             Detector::V2(m) => {
                 run_rgb0!(
@@ -527,6 +544,9 @@ impl Predictor {
         };
         folo_core::cpu::q8::recycle(rgb0);
         let t_unmap = Instant::now();
+        if let Some(pair) = mirrored {
+            pair.reflect_detections(&mut dets);
+        }
         let mapped = unmap_detections(dets, &letterboxes);
         let (post, n) = (post + ms(t_unmap), imgs.len() as f64);
         let timing = Timing::new(pre / n, inf / n, post / n);

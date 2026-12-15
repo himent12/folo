@@ -22,10 +22,11 @@ metrics.rs, eval/, cocoeval.rs           Evaluator (mAP, PR curves, confusion ma
 train/             Trainer: config/, setup (new / resume), auto_batch (GPU VRAM-budget prober), run (epochs), epoch,
                    feed (GPU staging), device, teacher (distillation), gauge (Floor Conv+BN Gauge Normalization),
                    checkpoint, events, writer/
-val/               mod.rs (`validate`, `validate_v2`, `validate_detector`, `ValConfig::eval`), tests.rs
-predict/           mod.rs (`Predictor` for `folo-*` and `folo2-*`), letterbox.rs (host/device letterbox batching)
+val/               mod.rs (`validate`, `validate_v2`, `validate_detector`, `ValConfig::eval`), paired.rs (paired validation), tests.rs
+predict/           mod.rs (`Predictor` for `folo-*` and `folo2-*`), letterbox.rs (host/device letterbox batching), paired.rs (paired prediction)
 tile.rs            SAHI tiled inference (TileConfig, compute_tiles, crop_tile, merge_tiled_detections)
 tta.rs             Test-Time Augmentation (TtaConfig, PredictOptions, unflip_xyxy_h, merge_tta_detections)
+tta/paired.rs      Reciprocal matching of a square view and a mirrored square view in original pixels
 track/             ByteTrack multi-object tracking (mod.rs: ByteTracker, TrackConfig, TrackedDetection, Predictor::predict_sequence; kalman.rs; assign.rs)
 export/onnx/       ONNX export: graph.rs, blocks.rs (v1), v2.rs (FOLO v2-Iso), decode.rs, proto.rs
 precompile.rs      GPU pipeline precompile for a run's kernels
@@ -344,6 +345,16 @@ and `HeadOutput::detections`, which reads the head outputs in place and extracts
   tile order, clusters duplicates via `TileMergeMetric::Ios` (default, suppressing truncated tile-edge fragments) or
   `TileMergeMetric::Iou`, and refines agreeing boxes with `BoxFusion::Vote` (default), `BoxFusion::Sebf`, or
   `BoxFusion::None` without letting IoS-suppressed fragments shrink a full box.
+
+### Paired views
+
+`Predictor::predict_paired` and `predict_batch_paired` run two square views and merge
+reciprocal matches according to their size on each canvas. Pass a second size in
+32..=8192 divisible by 32. For the same merge during evaluation, use
+`folo_vision::val::validate_paired_detector`. The validation loader reads each image
+twice. The postprocessor holds one batch of primary detections while processing
+the mirrored view. See [paired views](notes/paired-views.md) for thresholds, math,
+CLI examples and measurements.
 
 ### Test-Time Augmentation (TTA)
 `folo_vision::tta` wires multi-scale and horizontal-flip Test-Time Augmentation into `Predictor::predict_tta`,

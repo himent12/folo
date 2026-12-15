@@ -1,0 +1,296 @@
+//! Match a square view with a second, mirrored square view in original pixels.
+//! See docs/notes/paired-views.md for the geometry and ablations.
+
+use folo_core::Tensor;
+
+use crate::boxes::{Xyxy, box_iou};
+use crate::error::{Error, Result};
+use crate::nms::{Detection, NmsConfig};
+
+const LIMIT: usize = u128::BITS as usize;
+
+#[derive(Clone, Copy)]
+pub(crate) struct ViewPair {
+    pub(crate) mirrored: u32,
+    pivot: f32,
+    separation: f32,
+}
+
+impl ViewPair {
+    pub(crate) fn new(base: u32, mirrored: u32) -> Result<Self> {
+        for side in [base, mirrored] {
+            if !(super::MIN_IMGSZ..=super::MAX_IMGSZ).contains(&side) || !side.is_multiple_of(32) {
+                return Err(Error::Config(format!(
+                    "paired views need sizes that are multiples of 32 in 32..=8192, got {side}"
+                )));
+            }
+        }
+        let (a, b) = (base as f32, mirrored as f32);
+        Ok(Self {
+            mirrored,
+            pivot: 112. / (a * b).sqrt(),
+            separation: (6. * (b - a) / (b + a)).clamp(-1., 1.),
+        })
+    }
+
+    /// Reserve the matching window even with a small final limit. Let a
+    /// lower-scoring second view support an otherwise confident prediction.
+    pub(crate) fn view_nms(nms: &NmsConfig) -> NmsConfig {
+        let mut view = nms.clone();
+        if !view.multi_label {
+            view.conf = view.conf.min(0.10);
+            if let Some(map) = &mut view.per_class_conf {
+                for cutoff in map.values_mut() {
+                    *cutoff = cutoff.min(0.10);
+                }
+            }
+        }
+        view.max_det = nms.max_det.max(LIMIT);
+        view
+    }
+
+    /// Flip *after* letterboxing. With an odd padding difference, flipping the
+    /// original RGB and unflipping the canvas would introduce a one-pixel shift.
+    /// The input is the fresh, private canvas of this view. CPU F32 can
+    /// reverse whole rows in place. GPU and other dtypes stay on device.
+    pub(crate) fn reflect_input(self, x: Tensor) -> Result<Tensor> {
+        let width = self.mirrored;
+        if x.device().is_cpu() && x.dtype() == folo_core::DType::F32 {
+            x.update_f32(|v| v.chunks_exact_mut(width as usize).for_each(<[_]>::reverse))?;
+            return Ok(x);
+        }
+        let idx = Tensor::from_vec((0..width).rev().collect::<Vec<_>>(), [width as usize])?;
+        Ok(x.index_select(3, &idx.to_device(x.device())?)?)
+    }
+
+    /// Invert the reflection before removing this view's padding.
+    pub(crate) fn reflect_box(self, b: Xyxy) -> Xyxy {
+        let w = self.mirrored as f32;
+        Xyxy::new(w - b.x2, b.y1, w - b.x1, b.y2)
+    }
+
+    pub(crate) fn reflect_detections(self, dets: &mut [Vec<Detection>]) {
+        for d in dets.iter_mut().flatten() {
+            d.bbox = self.reflect_box(d.bbox);
+        }
+    }
+
+    /// The two input lists have already undergone per-view NMS and score
+    /// calibration. They are sorted by decreasing score and clipped to the image.
+    pub(crate) fn merge(
+        self,
+        a: &[Detection],
+        b: &[Detection],
+        [width, height]: [u32; 2],
+        nms: &NmsConfig,
+    ) -> Vec<Detection> {
+        let scale = Scale { pivot: self.pivot * width.max(height) as f32, separation: self.separation };
+        let (left, right) = links(a, b);
+        let mut out = Vec::with_capacity(a.len() + b.len());
+        for (i, d) in a.iter().enumerate() {
+            if let Some(j) = reciprocal(&left, &right, i) {
+                out.push(scale.combine(d, &b[j]));
+            } else {
+                out.push(scale.single(d, -1.));
+            }
+        }
+        for (i, d) in b.iter().enumerate() {
+            if reciprocal(&right, &left, i).is_none() {
+                out.push(scale.single(d, 1.));
+            }
+        }
+        // Multi-label validation retains the full calibrated ranking, as it
+        // does for a single view. Prediction applies its cut after the merge.
+        if !nms.multi_label || nms.conf_inclusive {
+            out.retain(|d| nms.score_passes(d.score, nms.conf_for_class(d.class)));
+        }
+        out.sort_by(|a, b| b.score.total_cmp(&a.score));
+        out.truncate(nms.max_det);
+        out
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct Link {
+    index: usize,
+    strength: f32,
+}
+
+impl Link {
+    // Strict comparison gives equal affinities to the earlier candidate.
+    fn offer(&mut self, index: usize, strength: f32) {
+        if strength > self.strength {
+            *self = Self { index, strength };
+        }
+    }
+}
+
+fn reciprocal(a: &[Link], b: &[Link], i: usize) -> Option<usize> {
+    let link = a.get(i)?;
+    (link.strength > 0. && b[link.index].strength > 0. && b[link.index].index == i).then_some(link.index)
+}
+
+// One preferred partner in each direction. Candidates below the first
+// 128 still contribute as singles. Hash collisions only add class checks.
+fn links(a: &[Detection], b: &[Detection]) -> ([Link; LIMIT], [Link; LIMIT]) {
+    let (mut left, mut right) = ([Link::default(); LIMIT], [Link::default(); LIMIT]);
+    let mut bins = [0u128; LIMIT];
+    let mut roots = [0.; LIMIT];
+    for (j, d) in b.iter().take(LIMIT).enumerate() {
+        bins[d.class as usize % LIMIT] |= 1 << j;
+        roots[j] = d.score.sqrt();
+    }
+    for (i, x) in a.iter().take(LIMIT).enumerate() {
+        let mut candidates = bins[x.class as usize % LIMIT];
+        let root = x.score.sqrt();
+        while candidates != 0 {
+            let j = candidates.trailing_zeros() as usize;
+            candidates &= candidates - 1;
+            if x.class != b[j].class {
+                continue;
+            }
+            let iou = box_iou(&x.bbox, &b[j].bbox);
+            if iou >= 0.375 {
+                let square = iou * iou;
+                let k = square * square;
+                left[i].offer(j, k * roots[j]);
+                right[j].offer(i, k * root);
+            }
+        }
+    }
+    (left, right)
+}
+
+struct Scale {
+    pivot: f32,
+    separation: f32,
+}
+
+impl Scale {
+    // Positive favors the mirrored view. Swapping resolutions reverses
+    // the preference. Equal resolutions reduce to a neutral vote.
+    fn preference(&self, length: f32) -> f32 {
+        self.separation * (self.pivot - length) / (self.pivot + length)
+    }
+
+    fn single(&self, d: &Detection, side: f32) -> Detection {
+        let share = 0.5 * (1. + side * self.preference(d.bbox.area().sqrt()));
+        Detection { score: share * d.score, ..*d }
+    }
+
+    fn combine(&self, a: &Detection, b: &Detection) -> Detection {
+        let (x, y) = (&a.bbox, &b.bbox);
+        let (s, t) = (a.score, b.score);
+        // The same convex combination for the two ends of each axis keeps
+        // the corners ordered, even on a long, thin object.
+        let weight = |u: f32, v: f32| {
+            let bias = (1.5 * self.preference(0.5 * (u + v))).clamp(-0.9375, 0.9375);
+            let w = t * (1. + bias);
+            w / (w + s * (1. - bias))
+        };
+        let wx = weight(x.width(), y.width());
+        let wy = weight(x.height(), y.height());
+        let bbox = Xyxy::new(
+            x.x1 + (y.x1 - x.x1) * wx,
+            x.y1 + (y.y1 - x.y1) * wy,
+            x.x2 + (y.x2 - x.x2) * wx,
+            x.y2 + (y.y2 - x.y2) * wy,
+        );
+        let z = self.preference(0.5 * (x.area().sqrt() + y.area().sqrt()));
+        // Rationalize 1 - sqrt((1-s)(1-t)) to avoid cancellation near zero.
+        let neutral = (s + t - s * t) / (1. + ((1. - s) * (1. - t)).max(0.).sqrt());
+        let favored = if z > 0. { t } else { s };
+        let score = (neutral + z.abs() * (favored - neutral)).clamp(s.min(t), s.max(t));
+        Detection { bbox, score, class: a.class }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn d(x: f32, score: f32, class: u32) -> Detection {
+        Detection { bbox: Xyxy::new(x, 0., x + 8., 4.), class, score }
+    }
+
+    #[test]
+    fn ties_class_hash_collisions_and_the_last_mask_bit_preserve_reciprocity() {
+        let mut a = vec![d(0., 0.9, 1); 130];
+        let mut b = vec![d(0., 0.9, 129); 130];
+        for (i, (x, y)) in a.iter_mut().zip(&mut b).enumerate().skip(2) {
+            *x = d(i as f32 * 16., 0.5, 1);
+            *y = d(i as f32 * 16. + 1., 0.5, 1);
+        }
+        b[1].class = 1;
+        let (l, r) = links(&a, &b);
+        assert_eq!(reciprocal(&l, &r, 0), Some(1));
+        assert_eq!(reciprocal(&l, &r, 1), None);
+        assert_eq!(reciprocal(&r, &l, 0), None);
+        for i in 2..128 {
+            assert_eq!(reciprocal(&l, &r, i), Some(i));
+        }
+        assert_eq!(reciprocal(&l, &r, 128), None);
+        let nms = NmsConfig { max_det: 1000, conf: 0., ..NmsConfig::default() };
+        let out = ViewPair::new(64, 64).unwrap().merge(&a, &b, [2100, 8], &nms);
+        assert_eq!(out.len(), 260 - 127);
+        assert_eq!(out.iter().filter(|p| p.score == 0.25).count(), 4);
+    }
+
+    #[test]
+    fn gate_is_inclusive_and_affinity_favors_a_stronger_near_tie() {
+        let x = d(0., 0.6, 2);
+        let mut y = d(0., 0.4, 2);
+        y.bbox.x2 = 3.;
+        let (l, r) = links(&[x], &[y]);
+        assert_eq!(reciprocal(&l, &r, 0), Some(0));
+        y.bbox.x2 = 2.99;
+        let (l, r) = links(&[x], &[y]);
+        assert_eq!(reciprocal(&l, &r, 0), None);
+        let (l, r) = links(&[x], &[d(0.25, 0.8, 2), d(0., 0.1, 2)]);
+        assert_eq!(reciprocal(&l, &r, 0), Some(0));
+    }
+
+    #[test]
+    fn scale_votes_per_axis_and_reverses_when_views_swap() {
+        let a = Detection { bbox: Xyxy::new(0., 0., 20., 400.), ..d(0., 0.6, 1) };
+        let b = Detection { bbox: Xyxy::new(2., 8., 22., 408.), ..a };
+        let nms = NmsConfig::default();
+        let ab = ViewPair::new(640, 960).unwrap().merge(&[a], &[b], [640, 480], &nms);
+        let ba = ViewPair::new(960, 640).unwrap().merge(&[b], &[a], [640, 480], &nms);
+        assert_eq!(ab.len(), 1);
+        assert_eq!(ba.len(), 1);
+        assert!(ab[0].bbox.x1 > 1. && ab[0].bbox.y1 < 4.);
+        for (x, y) in ab[0].bbox.to_array().into_iter().zip(ba[0].bbox.to_array()) {
+            assert!((x - y).abs() < 1e-5);
+        }
+        assert_eq!(ab[0].score, a.score);
+        assert_eq!(ba[0].score, b.score);
+        for invalid in [0, 45, 8192 + 32] {
+            assert!(ViewPair::new(invalid, 640).is_err());
+            assert!(ViewPair::new(640, invalid).is_err());
+        }
+    }
+
+    #[test]
+    fn per_class_threshold_and_limit_apply_after_the_vote() {
+        let pair = ViewPair::new(64, 64).unwrap();
+        let a = [d(0., 0.9, 5), d(10., 0.8, 2), d(22., 0.7, 7)];
+        let b = [d(10., 0.8, 2)];
+        let mut nms = NmsConfig {
+            max_det: 2,
+            conf: 0.45,
+            per_class_conf: Some([(7, 0.35)].into()),
+            ..NmsConfig::default()
+        };
+        assert_eq!(pair.merge(&a, &b, [32, 32], &nms), vec![a[1]]);
+        nms.conf_inclusive = true;
+        let output = pair.merge(&a, &b, [32, 32], &nms);
+        assert_eq!(output, vec![a[1], d(0., 0.45, 5)]);
+        nms.max_det = 3;
+        assert_eq!(pair.merge(&a, &b, [32, 32], &nms)[2].score, 0.35);
+        let view = ViewPair::view_nms(&nms);
+        assert_eq!(view.max_det, LIMIT);
+        assert_eq!(view.conf_for_class(7), 0.10);
+        assert_eq!(nms.conf_for_class(7), 0.35);
+    }
+}

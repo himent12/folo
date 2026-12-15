@@ -57,3 +57,43 @@ fn feedback_on_val_and_predict() {
         assert!(scores.all(|p| (0.0..=1.0).contains(&p)));
     }
 }
+
+#[test]
+fn paired_views_on_val_and_predict() {
+    let tiny = tiny_run();
+    let (data, best) = (&tiny.data, tiny.run.join("weights/best.folo"));
+    let images = data.join("images/val");
+    let val = ["val", "--model", s(&best), "--data", s(data)];
+    let pred = ["predict", "--model", s(&best), s(&images)];
+    let opts = "--paired-imgsz 96 --imgsz 64 --max-det 8 --fusion sebf --score dfl-rank";
+    let result = run_ok(&val, &format!("--workers 1 --batch 3 {opts}"));
+    assert_eq!(result[0]["paired_imgsz"], 96);
+    assert_eq!(result[0]["imgsz"], 64);
+    let records = run_ok(&pred, &format!("--conf 0.001 {opts}"));
+    let done = records.last().unwrap();
+    assert_eq!(done["paired_imgsz"], 96);
+    assert_eq!(done["images"], result[0]["images"]);
+    assert_eq!(done["failed"], 0);
+    assert!(done["boxes"].as_u64().unwrap() > 0);
+    for r in &records[..records.len() - 1] {
+        let boxes = r["boxes"].as_array().unwrap();
+        assert!(boxes.len() <= 8);
+        assert!(boxes.iter().all(|b| b["score"].as_f64().unwrap() > 0.001));
+    }
+    super::run_err(&val, "--paired-imgsz 79", 2, "invalid_config");
+    super::run_err(&pred, "--paired-imgsz 8224", 2, "invalid_config");
+    // A conflict with a parent flag alone can silence clap's requires check
+    // for the parent's sub-options. None may silently change meaning here.
+    for conflict in [
+        "--tile 512",
+        "--tile-overlap 0.2",
+        "--no-tile-full-image",
+        "--tile-batch 2",
+        "--tile-merge iou",
+        "--tta",
+        "--tta-scales 1.0",
+        "--no-tta-hflip",
+    ] {
+        super::run_err(&pred, &format!("--paired-imgsz 96 {conflict}"), 2, "usage");
+    }
+}

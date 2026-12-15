@@ -341,6 +341,7 @@ pub fn predict(args: PredictArgs, out: Out) -> Result<(), CliError> {
     let eng = |e| engine_error("predict", e);
     check_fusion_iou(args.fusion.fusion_iou)?;
     check_infer_args("predict", args.conf, args.iou, args.max_det, args.imgsz, bounds::INFER_IMGSZ, None)?;
+    super::check_paired_size("predict", args.imgsz, args.paired_imgsz)?;
     let (predict_opts, track_cfg) = (build_predict_options(&args)?, build_track_config(&args)?);
     let cal = args
         .thresholds
@@ -349,7 +350,11 @@ pub fn predict(args: PredictArgs, out: Out) -> Result<(), CliError> {
         .transpose()?;
     check_save_dir(args.save.as_deref())?;
     check_save_outside(args.save.as_deref(), &args.sources)?;
-    let shape = format!("imgsz {:?} head {:?} tile {:?} tta {}", args.imgsz, args.head, args.tile, args.tta);
+    let mut shape =
+        format!("imgsz {:?} head {:?} tile {:?} tta {}", args.imgsz, args.head, args.tile, args.tta);
+    if let Some(side) = args.paired_imgsz {
+        shape.push_str(&format!(" paired {side}"));
+    }
     let model = open_model("predict", &args.model, &args.runtime, &shape)?;
     if let Some((path, c)) = &cal {
         super::thresholds::check_thresholds_for_model(path, c, model.classes().len())?;
@@ -408,7 +413,11 @@ pub fn predict(args: PredictArgs, out: Out) -> Result<(), CliError> {
             }
         };
         let decode_ms = t.elapsed().as_secs_f64() * 1e3;
-        let mut p = predictor.predict_with_options(&img, &predict_opts).map_err(eng)?;
+        let mut p = match args.paired_imgsz {
+            Some(side) => predictor.predict_paired(&img, side),
+            None => predictor.predict_with_options(&img, &predict_opts),
+        }
+        .map_err(eng)?;
         p.timing.preprocess_ms += decode_ms;
         p.timing.total_ms += decode_ms;
         let tracks = tracker.as_mut().map(|trk| {
@@ -485,6 +494,10 @@ pub fn predict(args: PredictArgs, out: Out) -> Result<(), CliError> {
         "mean_timing": timing_obj(sum.map(|v| v / n)), "first_timing": first.map(timing_obj),
         "seconds": t_all.elapsed().as_secs_f64(), "saved_to": args.save.as_ref().map(record_path),
     });
+    if let Some(side) = args.paired_imgsz {
+        done_rec["paired_imgsz"] = json!(side);
+        out.human(format!("paired square views at {imgsz}px and {side}px mirrored"));
+    }
     if tracker.is_some() {
         done_rec["tracked"] = json!(true);
         done_rec["unique_tracks"] = json!(unique_tracks.len());
