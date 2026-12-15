@@ -383,9 +383,17 @@ impl AdaGnResBlock {
 
     /// Run forward pass on `x` (`[B, in_ch, H, W]`) conditioned on `cond` (`[B, cond_dim]`).
     pub fn forward(&self, x: &Tensor, cond: &Tensor) -> Result<Tensor> {
+        self.forward_with_film(x, || Ok(self.film.project(cond)?))
+    }
+
+    pub(super) fn forward_with_film(
+        &self,
+        x: &Tensor,
+        project: impl FnOnce() -> Result<(Tensor, Tensor)>,
+    ) -> Result<Tensor> {
         let h = self.norm1.forward_act(x, NormAct::Gelu)?;
         let h = self.conv1.forward(&h)?;
-        let (scale, shift) = self.film.project(cond)?;
+        let (scale, shift) = project()?;
         let h = self.norm2.forward_film_act(&h, Some(&scale), Some(&shift), NormAct::Gelu)?;
         let res = match &self.skip {
             Some(proj) => proj.forward(x)?,

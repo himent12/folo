@@ -125,8 +125,17 @@ impl DiTBlock {
         grid_w: usize,
     ) -> Result<Tensor> {
         validate_tokens_cond(x, cond, "DiTBlock")?;
-        let m = self.adaln.forward(cond)?;
+        self.forward_projected(x, self.adaln.forward(cond)?, rope2d, grid_h, grid_w)
+    }
 
+    pub(super) fn forward_projected(
+        &self,
+        x: &Tensor,
+        m: folo_nn::AdaLNZeroMod,
+        rope2d: &RoPE2d,
+        grid_h: usize,
+        grid_w: usize,
+    ) -> Result<Tensor> {
         let h_msa = self.norm1.forward_adaln(x, Some(&m.scale_msa), Some(&m.shift_msa))?;
         let attn_out = self.attn.forward_with(&h_msa, None, Some((rope2d, grid_h, grid_w)), None, None)?;
         let attn_gated = AdaLNZero::gate(&attn_out, &m.gate_msa)?;

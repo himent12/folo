@@ -347,8 +347,36 @@ pub fn sample_next_frame_from_noise_with_memory<W: WorldModel + ?Sized>(
     } else {
         None
     };
-    let mut eval = |x_t: &Tensor, t: &Tensor, last: bool| -> Result<VelocityOutput> {
-        let mut pair = null_action.as_ref().map(|_| EvaluationCache::default());
+    // A short single-stream solve has very little parallel work per linear
+    // projection. Pack at most 16 times x 2 branches into its leading dimension.
+    let midpoint = cfg.solver == OdeSolver::Midpoint;
+    let mut times = Vec::new();
+    if b == 1
+        && device.is_gpu()
+        && cfg.num_steps <= 8
+        && let Some((backbone, cache)) = &mut solve
+        && (null_action.is_none() || backbone.can_pair(hz, wz))
+    {
+        for i in 0..cfg.num_steps {
+            let t = cfg.schedule.t_at(i, cfg.num_steps);
+            times.push(Tensor::full_with([1], t as f64, dtype, device)?);
+            if midpoint {
+                let mid = 0.5 * (t + cfg.schedule.t_at(i + 1, cfg.num_steps));
+                times.push(Tensor::full_with([1], mid as f64, dtype, device)?);
+            }
+        }
+        backbone.prepare(cache, &times, &tau, action, null_action.as_ref())?;
+    }
+    let paired = !times.is_empty() && null_action.is_some();
+    let mut eval = |x_t: &Tensor, stage: usize, time: f32, last: bool| -> Result<VelocityOutput> {
+        let new_time;
+        let t = if let Some(t) = times.get(stage) {
+            t
+        } else {
+            new_time = Tensor::full_with([b], time as f64, dtype, device)?;
+            &new_time
+        };
+        let mut pair = (null_action.is_some() && !paired).then(EvaluationCache::default);
         let mut predict = |action: &Tensor, null: bool| {
             if let Some((backbone, cache)) = &mut solve {
                 backbone.predict(VelocityRequest {
@@ -357,6 +385,7 @@ pub fn sample_next_frame_from_noise_with_memory<W: WorldModel + ?Sized>(
                     t,
                     tau: &tau,
                     action,
+                    stage,
                     memory,
                     need_heads: last && !null,
                     null,
@@ -367,8 +396,14 @@ pub fn sample_next_frame_from_noise_with_memory<W: WorldModel + ?Sized>(
                 model.predict_velocity_with_memory(x_t, context, t, &tau, action, memory)
             }
         };
-        let cond = predict(action, false)?;
-        let uncond = null_action.as_ref().map(|a| predict(a, true)).transpose()?;
+        let mut cond = predict(action, false)?;
+        let uncond = if paired {
+            let null = cond.velocity.narrow(0, 1, 1)?;
+            cond.velocity = cond.velocity.narrow(0, 0, 1)?;
+            Some(null)
+        } else {
+            null_action.as_ref().map(|a| predict(a, true).map(|o| o.velocity)).transpose()?
+        };
         guide_velocity(x_t, cond, uncond, cfg.cfg_scale, cfg.cfg_rescale)
     };
 
@@ -376,29 +411,27 @@ pub fn sample_next_frame_from_noise_with_memory<W: WorldModel + ?Sized>(
         let t0 = cfg.schedule.t_at(step, cfg.num_steps);
         let t1 = cfg.schedule.t_at(step + 1, cfg.num_steps);
         let dt = t1 - t0;
-        let t0_tensor = Tensor::full_with([b], t0 as f64, dtype, device)?;
+        let stage = if midpoint && !times.is_empty() { 2 * step } else { step };
         let last = step + 1 == cfg.num_steps;
 
         let out = match cfg.solver {
             OdeSolver::Euler => {
-                let out = eval(&x, &t0_tensor, last)?;
+                let out = eval(&x, stage, t0, last)?;
                 x = x.add(&out.velocity.mul_scalar(dt)?)?;
                 out
             }
             OdeSolver::Midpoint => {
-                let out1 = eval(&x, &t0_tensor, false)?;
+                let out1 = eval(&x, stage, t0, false)?;
                 let x_mid = x.add(&out1.velocity.mul_scalar(0.5 * dt)?)?;
-                let t_mid = Tensor::full_with([b], (0.5 * (t0 + t1)) as f64, dtype, device)?;
-                let out2 = eval(&x_mid, &t_mid, last)?;
+                let out2 = eval(&x_mid, stage + 1, 0.5 * (t0 + t1), last)?;
                 x = x.add(&out2.velocity.mul_scalar(dt)?)?;
                 out2
             }
             OdeSolver::Heun => {
-                let out1 = eval(&x, &t0_tensor, last)?;
+                let out1 = eval(&x, stage, t0, last)?;
                 let x_pred = x.add(&out1.velocity.mul_scalar(dt)?)?;
                 if !last {
-                    let t1_tensor = Tensor::full_with([b], t1 as f64, dtype, device)?;
-                    let out2 = eval(&x_pred, &t1_tensor, false)?;
+                    let out2 = eval(&x_pred, stage + 1, t1, false)?;
                     let v_avg = out1.velocity.add(&out2.velocity)?.mul_scalar(0.5 * dt)?;
                     x = x.add(&v_avg)?;
                     out2
@@ -462,7 +495,7 @@ pub fn sample_next_frame_with_memory<W: WorldModel + ?Sized>(
 fn guide_velocity(
     x: &Tensor,
     mut cond: VelocityOutput,
-    uncond: Option<VelocityOutput>,
+    uncond: Option<Tensor>,
     cfg_scale: f32,
     cfg_rescale: f32,
 ) -> Result<VelocityOutput> {
@@ -475,7 +508,7 @@ fn guide_velocity(
     let velocity = if cfg_rescale > 0.0 {
         // Lin et al. (2024) per-sample CFG variance rescaling in F32 with zero host sync.
         let cond_f32 = match_dtype(&cond.velocity, DType::F32)?;
-        let uncond_f32 = match_dtype(&uncond.velocity, DType::F32)?;
+        let uncond_f32 = match_dtype(&uncond, DType::F32)?;
         let guided_f32 = uncond_f32.add(&cond_f32.sub(&uncond_f32)?.mul_scalar(cfg_scale)?)?;
         let anchor_cond = cond_f32.narrow(1, 0, 1)?.narrow(2, 0, 1)?.narrow(3, 0, 1)?;
         let anchor_cfg = guided_f32.narrow(1, 0, 1)?.narrow(2, 0, 1)?.narrow(3, 0, 1)?;
@@ -495,7 +528,7 @@ fn guide_velocity(
         match_dtype(&blended, x.dtype())?
     } else {
         let cond_v = match_dtype(&cond.velocity, x.dtype())?;
-        let uncond_v = match_dtype(&uncond.velocity, x.dtype())?;
+        let uncond_v = match_dtype(&uncond, x.dtype())?;
         uncond_v.add(&cond_v.sub(&uncond_v)?.mul_scalar(cfg_scale)?)?
     };
     Ok(VelocityOutput {
