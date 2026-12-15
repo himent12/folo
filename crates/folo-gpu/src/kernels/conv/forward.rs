@@ -203,7 +203,7 @@ fn conv2d_at(
     }
 
     if d.is_pointwise() {
-        let cfg = plan.tiles.unwrap_or_else(|| gemm::pick_config_conv(ctx, &g));
+        let cfg = plan.tiles.unwrap_or_else(|| gemm::pointwise_config(ctx, &g));
         if let Some(res_buf) = res {
             gemm::gemm_with_config_res(ctx, &g, weight, x, bias, res_buf, y, cfg)?;
         } else {

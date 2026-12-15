@@ -221,6 +221,68 @@ fn conv_reads_a_channel_slice_in_place() {
 }
 
 #[test]
+fn compact_projection_cat_and_plain_match_cpu_at_partial_tiles() {
+    use crate::UnaryOp as Act;
+    use crate::kernels::conv::{Conv2dDesc, conv2d};
+    use crate::kernels::gemm::{pick_config_conv, pointwise_config};
+    use crate::kernels::pooling::Window2d;
+    use crate::tests::{draw, empty, upload_tensor};
+
+    let ctx = gpu!();
+    let mut rng = Rng::new(771);
+    for &dtype in crate::tests::f16_dtypes(&ctx) {
+        // Partial rows and columns, and parts crossing K-tile boundaries.
+        let (m, n, k) = (80, 20 * 13, 128);
+        let d = GemmDesc {
+            dtype,
+            act: Act::Silu,
+            bias: GemmBias::Row,
+            ..GemmDesc::new(m, n, k, false, false, 1)
+        };
+        let ordinary = pick_config_conv(&ctx, &d);
+        assert_eq!(pointwise_config(&ctx, &d), ordinary);
+        let _ng = no_grad();
+        let cfg = pointwise_config(&ctx, &d);
+        if ctx.summary().vendor == 0x10de
+            && ctx.summary().backend == "Vulkan"
+            && ctx.caps().max_workgroup_storage >= 16896
+        {
+            assert_eq!((cfg.bm, cfg.bn, cfg.bk), (32, 32, 32));
+        }
+        let a = draw(&mut rng, m * k, 0.25, dtype);
+        let b = draw(&mut rng, k * n, 0.25, dtype);
+        let bias = draw(&mut rng, m, 0.1, dtype);
+        let want = cpu_gemm(&d, &a, &b, Some(&bias));
+        let up = |data: &[f32]| upload_tensor(&ctx, data, dtype);
+        let (w, x, z, y) = (up(&a), up(&b), up(&bias), empty(&ctx, m * n, dtype));
+        let (atol, rtol) = if dtype == GpuDType::F32 { (2e-5, 1e-5) } else { (6e-4, 1e-3) };
+        let conv = Conv2dDesc {
+            n: 1,
+            c_in: k,
+            h: 20,
+            w: 13,
+            c_out: m,
+            groups: 1,
+            win: Window2d::square(1, 1, 0),
+            act: d.act,
+            dtype,
+        };
+        conv2d(&ctx, &conv, x.raw(), w.raw(), Some(z.raw()), y.raw()).unwrap();
+        assert_close(&y.to_vec().unwrap(), &want, atol, rtol, "pointwise 1×1");
+        let parts = [0, 15, 48, 79, k];
+        let inputs: Vec<_> = parts.windows(2).map(|p| up(&b[p[0] * n..p[1] * n])).collect();
+        let cat: Vec<_> = inputs
+            .iter()
+            .zip(parts.windows(2))
+            .map(|(t, p)| CatPart { buf: t.raw(), rows: p[1] - p[0], offset: 0, outer: 0 })
+            .collect();
+        let out = empty(&ctx, m * n, dtype);
+        gemm_cat(&ctx, &d, w.raw(), &cat, Some(z.raw()), out.raw(), None).unwrap();
+        assert_close(&out.to_vec().unwrap(), &want, atol, rtol, "pointwise 4-part");
+    }
+}
+
+#[test]
 fn gemm_cat_tile_multiples_bias_strides_and_misuse() {
     let (ctx, cfg, mut rng) = (gpu!(), TileConfig::SMALL, Rng::new(9));
     let (m, n, batch, rows) = (cfg.bm as usize, 2 * cfg.bn as usize, 2, [cfg.bk as usize; 2]);

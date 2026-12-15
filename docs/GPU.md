@@ -488,7 +488,8 @@ on the store (the GEMM and conv tiles are f32 in workgroup memory).
   channels: `ROWS32` 32×128×32 (4×4, 256 threads) for `M <= 32` and `ROWS16` 16×128×32 (4×4, 128 threads) for
   `M <= 16`, where a 64-row tile leaves half or three quarters of its rows empty (folo-n's 16- and 32-channel early
   layers at 320 and 160 px: the stem 0.42 → 0.30 ms, 16 → 32 at stride 2 0.44 → 0.29 ms, a 16-channel 3×3 0.38 →
-  0.19 ms at batch 16).
+  0.19 ms at batch 16). Single-image 1×1 projections also check the
+  [compact tile](#smaller-workgroups-for-single-image-projections) described below.
 - `CONV_MODE = 1` turns the same generator into implicit-GEMM conv. The B tile is gathered straight from the NCHW
   image. Each thread keeps one output pixel for the whole K loop, and before the loop it builds that pixel's
   **tap mask** (bit `kh·KW + kw` set when the tap lies inside the image; windows of at most 32 taps) and the
@@ -575,6 +576,87 @@ on the store (the GEMM and conv tiles are f32 in workgroup memory).
   multiply and a shift, a runtime one a dozen instructions. That made the tensor-core weight gradients of a folo-n
   step about 5 ms faster (the AMP step 366 → 449 img/s); the f32 kernels are bound elsewhere and did not change.
   A training run compiles one weight-gradient pipeline per layer shape (a few dozen).
+
+#### Smaller workgroups for single-image projections
+
+A 20×20 map projected to 256 channels gives a 256×400 product. The usual
+64×64 tile schedules 28 workgroups of 256 threads. A 32×32 tile schedules
+104 groups of 64 threads. This lets more parts of a small image run at
+once. Each thread still accumulates 4×4 outputs in increasing channel
+order. Loading 32 channels instead of 16 per tile halves the number of
+barriers for these projections. Including padding, double buffering needs
+16,896 bytes of workgroup storage. Smaller tiles can load the same values
+more often. The [NVIDIA matrix multiplication guide](https://docs.nvidia.com/deeplearning/performance/dl-performance-matrix-multiplication/index.html)
+discusses the balance between reuse and parallelism.
+
+The automatic choice applies to portable 1×1 convolution on NVIDIA Vulkan
+with gradients disabled, including a channel concatenation. It requires
+a single image, row bias and SiLU, enough shared memory, 64–256 output
+channels divisible by 16, 128–512 input channels divisible by 32 and
+128–6400 output sites divisible by four. The old grid estimate
+`ceil(M/64) × ceil(N/64)` must be at most 100. Other models with matching
+shapes can use the same dispatch. Explicit tile choices and cooperative
+matrix dispatch still take priority.
+
+`cargo bench -p folo-gpu --bench pointwise` compares the previous
+`pick_config_conv` with automatic dispatch on the same data. It uses
+nine alternating pairs of 128 calls after eight warm-ups each, with
+device synchronization around each timed group. It disables tensor
+cores and uses F32 accumulation for both storage types.
+
+On an RTX 4080 SUPER with Vulkan, driver 621.01, all 16 storage and geometry combinations
+matched the original output exactly in all three launches. Each cell below is the median of
+three process medians in microseconds per projection. Ratios divide those medians.
+
+| Operation | Grid | Channels | F32 previous | F32 compact | Ratio | F16 previous | F16 compact | Ratio |
+|---|---|---|---:|---:|---:|---:|---:|---:|
+| SPPF | 20×20 | 512→256 | 46.44 | 23.54 | 1.97× | 48.48 | 29.01 | 1.67× |
+| Neck | 20×20 | 384→256 | 35.97 | 17.50 | 2.06× | 35.36 | 22.79 | 1.55× |
+| Neck | 12×20 | 384→256 | 33.73 | 15.60 | 2.16× | 35.34 | 18.25 | 1.94× |
+| Neck | 30×30 | 384→256 | 34.11 | 21.50 | 1.59× | 35.96 | 24.26 | 1.48× |
+| Neck | 40×40 | 384→256 | 41.70 | 29.76 | 1.40× | 40.87 | 28.01 | 1.46× |
+| Projection | 20×20 | 256→128 | 22.41 | 8.85 | 2.53× | 21.30 | 7.94 | 2.68× |
+| Upsample + skip | 40×40 | 384→128 | 34.54 | 20.74 | 1.67× | 32.59 | 18.24 | 1.79× |
+| Upsample + skip | 80×80 | 192→64 | 22.05 | 16.52 | 1.33× | 20.79 | 15.08 | 1.38× |
+
+The end-to-end comparison used a trained FOLO-n COCO v6 detector, Vulkan, one JPEG at a time.
+The checkpoint SHA-256 was `3c2808a427c3ea038470f4a38917307796684fa3f92f40e485c4dc7ef8651a82`.
+Run `folo predict --model folo-n-coco-v6.folo --device gpu:0 --precision f32 --imgsz 640 --json`
+with the first 96 COCO val2017 JPGs in filename order. Repeat with `f16`. Rank adds
+`--score dfl-rank --fusion sebf --iou 0.78 --max-det 1000`. Paired adds `--paired-imgsz 960` to Rank.
+Keep the default confidence of 0.25. Total time includes decoding, preprocessing, inference and
+postprocessing as reported by the CLI. The first eight images count toward the parity check but
+not toward latency. Each number is the median of six process medians in ms. The process order
+within each pair alternated. A win is a lower median total time for the new build.
+
+| Mode | Storage | Previous inference | Compact inference | Previous total | Compact total | Ratio | Wins | Detections |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| Default | F32 | 1.821 | 1.372 | 3.700 | 3.333 | 1.11× | 6/6 | 597 |
+| Default | F16 | 1.792 | 1.343 | 3.655 | 3.307 | 1.11× | 5/6 | 595 |
+| Rank | F32 | 1.894 | 1.448 | 3.810 | 3.368 | 1.13× | 6/6 | 688 |
+| Rank | F16 | 1.851 | 1.426 | 3.745 | 3.438 | 1.09× | 6/6 | 688 |
+| Paired | F32 | 4.194 | 3.770 | 6.519 | 6.140 | 1.06× | 6/6 | 775 |
+| Paired | F16 | 4.100 | 3.736 | 6.451 | 6.048 | 1.07× | 6/6 | 776 |
+
+At each precision all serialized boxes, scores, classes and their order matched the control.
+A separate check at `--conf 0.001` on the first 48 images for Rank and Paired matched all 53,517
+detections across both precisions. These are latency and numerical comparisons on one device.
+Background load varied. One F16 default process was slower and the P90 improvement did not
+repeat in every pair. The compact choice does not apply to batch 16.
+
+The trained benchmark at square resolution (`gpu_trained`, `b1 640`) moved from 2.035 to 1.695 ms
+for F32 and 1.890 to 1.590 ms for F16. All eight pairs improved. The control at batch 16 ran the
+same kernels on both builds. Its square medians were 11.525 and 11.575 ms for F32, 10.320 and
+10.520 ms for F16. The first row of the benchmark, which rotates different aspect ratios, varied
+more from run to run. In one F16 pair it went from 2.70 to 3.24 ms. These figures include the
+other desktop workloads on this GPU.
+
+Use the [trained detector harness](../crates/folo-vision/benches/gpu_trained.rs) with
+`FOLO_BENCH_SCALES=n`, `FOLO_BENCH_PRECISION=f32` or `f16`, `FOLO_BENCH_ITERS=96`,
+`FOLO_BENCH_IMAGES_N=16`, `FOLO_BENCH_IMAGES` set to COCO val2017 and
+`FOLO_BENCH_WEIGHTS` pointing to the same checkpoint. Each number is the median of four
+process medians. The previous GPU code is from the tree of `15a9b0516`. An earlier trial
+while the GPU was saturated was stopped before completing a pair and excluded from these runs.
 
 #### What was tried (RTX 4080 SUPER, Vulkan, square SGEMM, GFLOPS)
 
