@@ -1,8 +1,6 @@
 name: ci
-# The Rust workspace: fmt, clippy and the tests, on Linux and on Windows (the runner with a GPU, so the GPU tests run
-# there). Each other part of the repo has its own workflow that runs only when its files change: web.yml (FOLO
-# Studio), site.yml (the docs site), wasm.yml (the browser build), desktop.yml (FOLO Desktop). A pull request that
-# touches only those parts skips this one; every push to main runs it.
+# The Rust workspace: fmt on Linux, clippy and tests on Linux and Windows. FOLO Studio, the docs site,
+# the browser build and FOLO Desktop have their own workflows. Every push to main runs this one.
 on:
   pull_request:
     # Everything, minus the parts with their own workflow, plus the few files in them that a Rust test reads:
@@ -42,14 +40,16 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
+        os: [linux, windows]
+        shard: [check, engine, apps]
         include:
           - os: linux
             runs-on: ${{ (!github.event.pull_request.head.repo.fork && vars.RUNS_ON_LINUX) || '"ubuntu-latest"' }}
           - os: windows
             runs-on: ${{ (!github.event.pull_request.head.repo.fork && vars.RUNS_ON_WINDOWS) || '"windows-latest"' }}
-    name: rust (${{ matrix.os }})
+    name: rust (${{ matrix.os }}, ${{ matrix.shard }})
     runs-on: ${{ fromJSON(matrix.runs-on) }}
-    # Only frees a hung runner: a passing job takes about 20 minutes on a quiet machine, past 30 on the busy runner PC.
+    # Allow extra time on busy self-hosted runners.
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
@@ -74,20 +74,36 @@ jobs:
         if: runner.environment == 'self-hosted' && runner.os == 'Windows'
         shell: powershell
         run: Add-Content -Path $env:GITHUB_ENV -Value "CARGO_TARGET_DIR=D:\gha\folo-target-$env:RUNNER_NAME"
+      # Skip rust-lld's PDB merge and write for every test binary. Local builds keep
+      # debug = "line-tables-only" in Cargo.toml for developer backtraces.
+      - name: disable Windows PDBs
+        if: matrix.os == 'windows'
+        shell: bash
+        run: |
+          echo "CARGO_PROFILE_DEV_DEBUG=0" >> "$GITHUB_ENV"
+          echo "RUSTFLAGS=-D warnings -C link-arg=/DEBUG:NONE" >> "$GITHUB_ENV"
+      # .cargo/config.toml sets jobs = 8 for high-core machines, twice the capacity of a 4-vCPU hosted runner.
+      - name: match Cargo jobs to hosted runner CPUs
+        if: runner.environment == 'github-hosted'
+        shell: bash
+        run: echo "CARGO_BUILD_JOBS=$(nproc)" >> "$GITHUB_ENV"
       - uses: Swatinem/rust-cache@v2
         if: runner.environment == 'github-hosted'
+        with:
+          shared-key: "ci-${{ matrix.shard }}"
+          cache-on-failure: true
       - run: cargo fmt --all -- --check
-        if: matrix.os == 'linux'
+        if: matrix.os == 'linux' && matrix.shard == 'check'
       # ONNX export parity (docs/CLI.md, ONNX export): crates/folo-cli/tests/onnx.rs runs the exported graphs in
       # onnxruntime through bench/parity/onnx_check.py. The test skips without a Python; on Linux this step gives it
       # one (pinned onnx / onnxruntime / numpy) and FOLO_ONNX_REQUIRED turns a missing or broken one into a failure.
       # A self-hosted runner keeps the venv next to its target dir, one per set of pins.
       - uses: actions/setup-python@v5
-        if: matrix.os == 'linux'
+        if: matrix.os == 'linux' && matrix.shard == 'apps'
         with:
           python-version: "3.12"
       - name: onnx / onnxruntime / numpy (pinned)
-        if: matrix.os == 'linux'
+        if: matrix.os == 'linux' && matrix.shard == 'apps'
         shell: bash
         env:
           PINS: onnx==1.23.2 onnxruntime==1.31.1 numpy==2.5.4
@@ -107,14 +123,29 @@ jobs:
       # (0xc0000005 / 0xc000001d / 0xc0000409); docs/CI.md. tools/ci-retry.sh retries a step once there, and only when
       # its output shows one of those crash codes: compile errors and failing or flaky tests are never retried.
       - name: clippy
+        if: matrix.shard == 'check'
         shell: bash
         env:
           ATTEMPTS: ${{ runner.environment == 'self-hosted' && runner.os == 'Windows' && '2' || '1' }}
         run: bash tools/ci-retry.sh cargo clippy --workspace --all-targets -- -D warnings
       # tools/test-tmp.sh points FOLO_TEST_TMP and the temp dir (TMPDIR / TMP / TEMP) at a fresh folder under
       # $RUNNER_TEMP and fails the step if the tests left a `folo-*` entry there (docs/CI.md, Test temp dirs).
-      - name: test
+      - name: test engine
+        if: matrix.shard == 'engine'
         shell: bash
         env:
           ATTEMPTS: ${{ runner.environment == 'self-hosted' && runner.os == 'Windows' && '2' || '1' }}
-        run: bash tools/ci-retry.sh bash tools/test-tmp.sh cargo test --workspace
+        run: >-
+          bash tools/ci-retry.sh bash tools/test-tmp.sh cargo test
+          -p folo-core -p folo-gpu -p folo-nn -p folo-data -p folo-vision -p folo-world -p folo-omni
+      # Exclude exactly the seven engine crates so the two shards cover --workspace once
+      # and apps automatically tests new crates under crates/*.
+      - name: test apps
+        if: matrix.shard == 'apps'
+        shell: bash
+        env:
+          ATTEMPTS: ${{ runner.environment == 'self-hosted' && runner.os == 'Windows' && '2' || '1' }}
+        run: >-
+          bash tools/ci-retry.sh bash tools/test-tmp.sh cargo test --workspace
+          --exclude folo-core --exclude folo-gpu --exclude folo-nn --exclude folo-data
+          --exclude folo-vision --exclude folo-world --exclude folo-omni
