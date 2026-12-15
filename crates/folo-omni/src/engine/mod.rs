@@ -8,6 +8,9 @@
 //! - [`BatchedOmniRolloutEngine`]: parallel `B`-branch counterfactual rollout engine with Common
 //!   Random Numbers, on-device [`BatchedOmniRolloutEngine::select_branches`], and single-pass
 //!   batched [`crate::FuturePyramid`] detection decoding.
+//! - [`detect_image_tiled`]: SAHI-style tiled high-resolution detection over arbitrary-aspect-ratio
+//!   frames (720p/1080p/4K) with batched tile inference, exact letterbox unmapping, and cross-tile
+//!   IoS/IoU merging.
 
 pub mod batched;
 pub(crate) mod helpers;
@@ -17,6 +20,7 @@ pub mod reflex;
 pub mod rollout;
 pub mod sampler;
 pub mod temporal_detect;
+pub mod tiled;
 pub mod tracker;
 
 use std::collections::HashMap;
@@ -46,6 +50,7 @@ pub use temporal_detect::{
     AnticipatedStep, MAX_PERSISTENCE_OCCLUDED_FRAMES, MAX_PERSISTENCE_SLOTS, PersistentObjectSlot,
     TemporalDetectEngine, TemporalDetectOutput, TemporalPersistenceConfig,
 };
+pub use tiled::{OmniTileConfig, OmniTiledOutput, detect_image_tiled, unmap_tile_detections};
 pub use tracker::{OmniTrackConfig, OmniTracker};
 
 /// Forecasting mode for autonomous action-free rollouts and multi-step box anticipation.

@@ -71,6 +71,11 @@ batched rollouts, and Object-Aware GPU MPC planning inside a single pure GroupNo
     (`BatchedNoiseMode::Shared`), on-device `select_branches()`, latent-only `step_batch_latents()`, unconditioned
     `step_batch_unconditioned()` (with CFG null bypass), action-free `rollout_batch_autonomous()`, packed
     reward/done readback, and planned single-pass batched `decode_branch_detections()` (zero pixel decode).
+  - **Tiled High-Resolution Detection (`detect_image_tiled`)**: SAHI-style sliced inference (`OmniTileConfig`,
+    `OmniTiledOutput`) reusing `folo_vision::tile` for deterministic overlapping tile generation, aspect-preserving
+    letterboxing & exact unmapping into `[0, width] x [0, height]`, batched tile forward passes (`tile_batch`),
+    optional full-frame global pass, and IoS/IoU cross-tile box merging across both `FoloOmniModel` and
+    `LatentOmniModel`.
 - **Object-Aware & Policy-Guided GPU MPC planner (`OmniPlanner` & `ObjectAwareBranchScorer`)**:
   - Supports all four MPC strategies (`Exhaustive`, `BeamSearch` with on-device `select_branches`, `Cem`, `Mppi`),
     deterministic `f64` scoring over all five `folo_api::OmniPlanObjective` variants (`NeuralReward`, `Approach`,
@@ -188,6 +193,7 @@ batched rollouts, and Object-Aware GPU MPC planning inside a single pure GroupNo
 | [src/engine/temporal_detect/anticipate.rs](src/engine/temporal_detect/anticipate.rs) | Multi-step O(1)-forked anticipation (`anticipate`, `anticipate_unconditioned`, `anticipate_autonomous`, `anticipate_calibrated`, `anticipate_multimodal_with_engine`) and eager prior/memory transition helpers |
 | [src/engine/temporal_detect/persistence.rs](src/engine/temporal_detect/persistence.rs) | `TemporalPersistenceConfig`, `PersistentObjectSlot`, and deterministic host-side `PersistentSlotBank` occlusion coasting & re-ID |
 | [src/engine/temporal_detect/gpu_plan.rs](src/engine/temporal_detect/gpu_plan.rs) | Split-stage GPU `ForwardPlans::run_many` (`detect_plans` + `dynamics_plans`) + single `download_many` execution (including zero-extra-sync surprise telemetry) for `TemporalDetectEngine::detect_next` |
+| [src/engine/tiled.rs](src/engine/tiled.rs) | `OmniTileConfig`, `OmniTiledOutput`, `detect_image_tiled`, and `unmap_tile_detections` (SAHI-style tiled high-resolution detection over `FoloOmniModel` & `LatentOmniModel`) |
 | [src/engine/tracker.rs](src/engine/tracker.rs) | `OmniTrackConfig`, `OmniTracker`: world-prior-guided multi-object tracker linking `ByteTracker` with `FuturePyramid` anticipated detections across nonlinear turns and occlusions |
 | [src/engine/batched/mod.rs](src/engine/batched/mod.rs) | `BatchedOmniRolloutEngine` (split `perception_plans` + dynamics `plans` + `future_head_plans`, O(1) epoch-cached `future_weights_sig`, `select_branches`, `step_batch_latents`, `decode_branch_detections`) |
 | [src/engine/batched/step.rs](src/engine/batched/step.rs) | Batched step execution (`step_batch_inner`): Stage-1 `FullEncode` / `FuturePyramidReuse` prior planning and Stage-2 dynamics ODE replay |
@@ -277,6 +283,7 @@ batched rollouts, and Object-Aware GPU MPC planning inside a single pure GroupNo
 | [tests/realworld/sample_efficiency.rs](tests/realworld/sample_efficiency.rs) | End-to-end passive import + detector pseudo-labeling (`FoloV2Model` & `FoloOmniModel` teachers, temporal IoU filter, `Joint` smoke), stage-safe `vision_transfer` + `LazyAlignHead` + BN-bias preservation, and `OmniAdaptScope` bitwise freeze & resume tests |
 | [tests/realworld/teacher_distill/mod.rs](tests/realworld/teacher_distill/mod.rs), [resume_and_mixed.rs](tests/realworld/teacher_distill/resume_and_mixed.rs) | Integration tests for `VisionTeacherConfig`, `FrozenVisionTeacher` (`pseudo_label_batch` normalization, remapping, filtering, isolation, determinism), zero-manual-label `OmniTrainer` training + BPTT, `override_ground_truth` GT preservation, teacher checkpoint fingerprint resume, mixed-batch per-row weighting, Self-Forcing, and GPU F16 AMP |
 | [tests/realworld/temporal_memory.rs](tests/realworld/temporal_memory.rs) | `MemoryWriteGate` zero-init & finite-diff `grad_check`, multi-timescale `.folo` backward-compat round-trips, fused neck feedback parity, and 300-frame full-occlusion `PersistentObjectSlot` survival & re-ID |
+| [tests/realworld/tiled_detect.rs](tests/realworld/tiled_detect.rs) | SAHI tiled high-resolution detection tests: landscape/portrait tile coverage & unmapping, small-image fast path, batched vs unbatched parity, `FoloOmniModel` & `LatentOmniModel` e2e, IoS/IoU merging, validation, determinism, and GPU parity |
 | [tests/realworld/uncertainty.rs](tests/realworld/uncertainty.rs) | Default bit-identical parity, blackout vs. prior-mismatch separation, stale-prior abstention in `OmniReflexRunner`, flow ensemble dispersion & BALD MI, temperature/conformal/DFL/horizon calibration, and `.folo` calibration round-trips |
 | [benches/omni_speed.rs](benches/omni_speed.rs) | GPU/CPU inference microbenchmarks (`detect_image`, `OmniRolloutEngine`, `TemporalDetectEngine`, `BatchedOmniRolloutEngine`, `OmniPlanner`) vs standalone `folo-vision` & `folo-world` baselines |
 | [benches/omni_res_scaling.rs](benches/omni_res_scaling.rs) | Resolution-scaling benchmark comparing pixel vs latent (`d4`/`d8`) `TemporalDetectEngine::detect_next` and `OmniRolloutEngine::step` across `64x64`, `256x256`, `512x256`, `512x288`, and `640x384` |

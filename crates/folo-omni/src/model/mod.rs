@@ -24,6 +24,7 @@ use folo_vision::nms::{Detection, NmsConfig};
 use folo_world::{VelocityOutput, WorldModel, WorldModelConfig, image_to_neg_one_tensor};
 
 use crate::config::OmniModelConfig;
+use crate::engine::tiled::{OmniTileConfig, OmniTiledOutput};
 use crate::error::{OmniError, Result, ensure_omni, omni_to_world_err};
 
 pub use action_prior::{ActionForecastSampling, ActionPriorHead, ActionPriorOutput};
@@ -388,6 +389,20 @@ impl FoloOmniModel {
         iou_alpha: f32,
     ) -> Result<Vec<Detection>> {
         self.detect_image_inner(image, Some(prior), nms, iou_alpha)
+    }
+
+    /// Detect objects on an arbitrary-resolution RGB [`Image`] using SAHI-style tiled inference
+    /// ([`crate::detect_image_tiled`]), preserving small objects in high-resolution frames.
+    ///
+    /// Pixel-space models only; latent-space models must run via [`LatentOmniModel::detect_image_tiled`].
+    pub fn detect_image_tiled(
+        &self,
+        image: &Image,
+        nms: &NmsConfig,
+        iou_alpha: f32,
+        tile_cfg: &OmniTileConfig,
+    ) -> Result<OmniTiledOutput> {
+        crate::engine::tiled::detect_image_tiled(self, image, nms, iou_alpha, tile_cfg)
     }
 
     /// Extract [`OmniPerceptionContext`] ONCE per environment step from stacked `context`

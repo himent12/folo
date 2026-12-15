@@ -8,8 +8,9 @@
 //!   bidirectional Vision ↔ World bridges, and 4-level AdaGN + 2-D RoPE Rectified Flow dynamics.
 //! - [`engine`]: unified [`OmniModel`] trait, [`OmniRolloutEngine`] (once-per-step perception
 //!   context + `ForwardPlans::run_many` replay), [`TemporalDetectEngine`] (streaming predictive
-//!   detection + multi-step box anticipation), and [`BatchedOmniRolloutEngine`] (parallel `B`-branch
-//!   counterfactual rollouts + single-pass batched [`FuturePyramid`] detection decoding).
+//!   detection + multi-step box anticipation), [`BatchedOmniRolloutEngine`] (parallel `B`-branch
+//!   counterfactual rollouts + single-pass batched [`FuturePyramid`] detection decoding), and
+//!   [`detect_image_tiled`] (SAHI-style tiled high-resolution detection).
 //! - [`planner`]: [`ObjectAwareBranchScorer`] and [`OmniPlanner`] (`Exhaustive`, `BeamSearch`,
 //!   `Cem`, `Mppi`) with zero-shot [`folo_api::OmniPlanObjective`] goal switching and optional
 //!   [`folo_world::WorldValueHead`] terminal bootstrapping.
@@ -34,10 +35,11 @@ pub use engine::{
     BatchedPriorMode, ClassHorizonConsensus, FutureBranch, FutureDecodeSource, FutureNoiseStrategy,
     FutureStepSample, HorizonConsensus, MAX_PERSISTENCE_OCCLUDED_FRAMES, MAX_PERSISTENCE_SLOTS,
     MultiFutureConfig, MultiFutureForecast, MultiFutureForecaster, OmniModel, OmniReflexRunner,
-    OmniResizePolicy, OmniRolloutEngine, OmniRolloutState, OmniRolloutStep, OmniSampleOutput,
-    OmniTrackConfig, OmniTracker, OutcomeMode, PersistentObjectSlot, ReflexOutput, TemporalDetectEngine,
-    TemporalDetectOutput, TemporalPersistenceConfig, cluster_trajectories, compute_horizon_consensus,
-    compute_latent_spread, sample_initial_noise, sample_next_frame_omni, trajectory_distance,
+    OmniResizePolicy, OmniRolloutEngine, OmniRolloutState, OmniRolloutStep, OmniSampleOutput, OmniTileConfig,
+    OmniTiledOutput, OmniTrackConfig, OmniTracker, OutcomeMode, PersistentObjectSlot, ReflexOutput,
+    TemporalDetectEngine, TemporalDetectOutput, TemporalPersistenceConfig, cluster_trajectories,
+    compute_horizon_consensus, compute_latent_spread, detect_image_tiled, sample_initial_noise,
+    sample_next_frame_omni, trajectory_distance, unmap_tile_detections,
 };
 pub use error::{OmniError, Result};
 pub use io::{
