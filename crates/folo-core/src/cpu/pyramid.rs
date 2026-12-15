@@ -84,13 +84,15 @@ mod tests {
     fn both_prefix_positions_are_bit_exact_including_row_tails_and_strides() -> Result<()> {
         let _guard = no_grad();
         let mut rng = Rng::seed(2316);
+        #[cfg(not(target_arch = "wasm32"))]
+        let pools = [1, 4].map(|n| rayon::ThreadPoolBuilder::new().num_threads(n).build().unwrap());
         for (lo, hi, out) in [(128, 128, 64), (256, 128, 128), (13, 18, 7), (24, 17, 11)] {
-            let coarse = Tensor::randn([1, lo, 8, 12], 0., 0.45, &mut rng).transpose(2, 3)?;
-            let fine = Tensor::randn([1, hi, 24, 16], 0., 0.45, &mut rng);
+            // Both projections in each detector case exceed the parallel work threshold.
+            let coarse = Tensor::randn([1, lo, 12, 16], 0., 0.45, &mut rng).transpose(2, 3)?;
+            let fine = Tensor::randn([1, hi, 32, 24], 0., 0.45, &mut rng);
             let weight = Tensor::randn([out, lo + hi, 1, 1], 0., 0.15, &mut rng);
             let bias = Tensor::randn([out], 0., 0.25, &mut rng);
-            for act in [None, Some(UnaryOp::Silu)] {
-                let got = try_project_upcat2x(&coarse, &fine, &weight, &bias, act)?.unwrap();
+            for act in [None, Some(UnaryOp::Silu), Some(UnaryOp::Sigmoid)] {
                 let up = coarse.upsample_nearest2d(2)?;
                 let reference = Tensor::conv2d_act_cat(
                     &[&up, &fine],
@@ -99,9 +101,21 @@ mod tests {
                     &Conv2dParams::default(),
                     act,
                 )?;
-                assert_eq!(got.dims(), reference.dims());
-                let bits = |x: &Tensor| x.to_vec::<f32>().unwrap().into_iter().map(f32::to_bits);
-                assert!(bits(&got).eq(bits(&reference)), "{lo}+{hi} → {out}, {act:?}");
+                let check = || -> Result<()> {
+                    // Gradient mode is thread-local, including on pool workers.
+                    let _guard = no_grad();
+                    let got = try_project_upcat2x(&coarse, &fine, &weight, &bias, act)?.unwrap();
+                    assert_eq!(got.dims(), reference.dims());
+                    let bits = |x: &Tensor| x.to_vec::<f32>().unwrap().into_iter().map(f32::to_bits);
+                    assert!(bits(&got).eq(bits(&reference)), "{lo}+{hi} → {out}, {act:?}");
+                    Ok(())
+                };
+                #[cfg(not(target_arch = "wasm32"))]
+                for pool in &pools {
+                    pool.install(check)?;
+                }
+                #[cfg(target_arch = "wasm32")]
+                check()?;
             }
         }
         Ok(())
@@ -116,6 +130,8 @@ mod tests {
         assert!(try_project_upcat2x(&low, &skip, &w, &b, None)?.is_none());
         let _guard = no_grad();
         assert!(try_project_upcat2x(&low, &skip, &w, &b, None)?.is_some());
+        let wide = Tensor::zeros([17, 24, 1, 1]);
+        assert!(try_project_upcat2x(&low, &skip, &wide, &Tensor::zeros([17]), None)?.is_none());
         let large = Tensor::zeros([1, 250, 16, 16]);
         let crossing = Tensor::zeros([7, 266, 1, 1]);
         assert!(try_project_upcat2x(&low, &large, &crossing, &b, None)?.is_none());

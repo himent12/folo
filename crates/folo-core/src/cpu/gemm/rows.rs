@@ -33,7 +33,7 @@ define_microkernel!(
     generic_body: {
         // SAFETY: caller guarantees `kc * MR` at `a`, `kc` row ptrs readable for `j + NR`, and owns `mr x NR` at `c`.
         unsafe {
-            run_generic_kernel(kc, c, ldc, mr, NR, acc, epi, |p, tile| {
+            run_generic_kernel::<false>(kc, c, ldc, mr, NR, acc, epi, |p, tile| {
                 rank1_update(
                     tile,
                     std::slice::from_raw_parts(a.add(p * MR), MR).try_into().unwrap(),
@@ -65,7 +65,7 @@ define_microkernel!(
     generic_body: {
         // SAFETY: caller guarantees `kc` floats at every `a[i]`, `kc` row ptrs readable for `j + NR`, and `c`.
         unsafe {
-            run_generic_kernel(kc, c, ldc, mr, NR, acc, epi, |p, tile| {
+            run_generic_kernel::<false>(kc, c, ldc, mr, NR, acc, epi, |p, tile| {
                 let av = std::array::from_fn(|i| *a[i].add(p));
                 rank1_update(tile, &av, std::slice::from_raw_parts((*rows.add(p)).add(j), NR).try_into().unwrap());
             });
@@ -128,7 +128,7 @@ pub(crate) fn gemm_rows<A: Operand>(
         zero_and_epi(m, ldo, out, ldo, false, epi);
         return;
     }
-    let threads = if 2 * m * n * k < PAR_FLOPS { 1 } else { threads };
+    let threads = if super::gemm_flops(m, n, k) < PAR_FLOPS { 1 } else { threads };
     let (kern, rkern, akern, rakern) = (kernel(), rows_kernel(), arows_kernel(), rows_a_kernel());
     let reg = epi.filter(BiasAct::in_kernel);
     let optr = SendPtr(out.as_mut_ptr());

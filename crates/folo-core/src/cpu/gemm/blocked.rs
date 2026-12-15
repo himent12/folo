@@ -82,7 +82,7 @@ const TASK_FLOPS: usize = 1 << 20;
 
 /// Tile sizes for [`gemm_blocked`] and [`super::gemm_rows`]: column tiles first, rows only when needed.
 pub(super) fn plan_tiles(m: usize, n: usize, k: usize, threads: usize) -> Geometry {
-    let flops = 2 * m * n * k;
+    let flops = super::gemm_flops(m, n, k);
     let want = if threads > 1 { (3 * threads).min(flops / TASK_FLOPS).max(1) } else { 1 };
     let panels = n.div_ceil(NR);
     let nc = (panels.div_ceil(want) * NR).min(NC_MAX);
@@ -231,7 +231,7 @@ pub(crate) fn gemm_ex(
         crate::cpu::recycle(partials);
         return;
     }
-    let threads = if 2 * m * n * k < PAR_FLOPS { 1 } else { threads };
+    let threads = if super::gemm_flops(m, n, k) < PAR_FLOPS { 1 } else { threads };
     let dst = if accumulate { Destination::Add } else { Destination::Overwrite };
     gemm_blocked(m, n, 0..k, a, b, c, ldc, dst, threads, epi);
 }
@@ -252,14 +252,14 @@ pub(crate) fn gemm_continue(
     assert!(m > 0 && n > 0 && n.is_multiple_of(NR) && (1..=KC).contains(&k));
     assert_eq!(m.checked_mul(n), Some(c.len()));
     assert!(ARows::of(a, m, k).is_some());
-    let threads = if 2 * m * n * k < PAR_FLOPS { 1 } else { threads };
+    let threads = if super::gemm_flops(m, n, k) < PAR_FLOPS { 1 } else { threads };
     gemm_blocked(m, n, 0..k, a, b, c, n, Destination::Continue, threads, Some(epi));
 }
 
 /// Number of K parts for a GEMM whose C is too small to keep every thread busy with tiles but whose K is long,
 /// or 1. A function of the shape only, for reproducibility.
 pub(super) fn k_split_parts(m: usize, n: usize, k: usize) -> usize {
-    if k < 8 * KC || 2 * m * n * k < PAR_FLOPS {
+    if k < 8 * KC || super::gemm_flops(m, n, k) < PAR_FLOPS {
         return 1;
     }
     let (mut mc, mut nc) = (144usize, 512usize);
@@ -339,6 +339,9 @@ fn gemm_blocked(
                 for q in 0..panels {
                     let j = j0 + q * NR;
                     let nr = NR.min(j1 - j);
+                    debug_assert!(
+                        !matches!(dst, Destination::Continue) || (sb.ain.is_some() && !acc && nr == NR)
+                    );
                     let bpanel = &pb[q * NR * kc..(q + 1) * NR * kc];
                     let mut i = i0;
                     while i < i1 {

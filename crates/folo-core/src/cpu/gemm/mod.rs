@@ -37,6 +37,13 @@ const PACK_BUDGET: usize = 1 << 22;
 /// Below this many flops, run on the calling thread.
 pub(crate) const PAR_FLOPS: usize = 1 << 21;
 
+/// Scheduling cost only. A valid output and both inputs can fit in memory
+/// even when their operation count exceeds usize, especially on wasm32.
+#[inline]
+fn gemm_flops(m: usize, n: usize, k: usize) -> usize {
+    2usize.saturating_mul(m).saturating_mul(n).saturating_mul(k)
+}
+
 /// One GEMM operand seen as an `outer x K` matrix: for A, `outer` is the row index `i` (`A[i, kk]`); for B,
 /// `outer` is the column index `j` (`B[kk, j]`).
 pub trait Operand: Sync {

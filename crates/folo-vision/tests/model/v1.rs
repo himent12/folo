@@ -16,7 +16,8 @@ use crate::*;
 
 #[test]
 fn fused_nano_pyramid_matches_explicit_resize_concat_bit_for_bit() {
-    let m = fused_v1("n", 3, HeadMode::O2m, 2316, false);
+    // Warm up BatchNorm so the folded convolutions include nonzero biases.
+    let m = fused_v1("n", 3, HeadMode::O2m, 2316, true);
     let x = rand_img_tensor(1, 256, 320, 2317);
     let _guard = no_grad();
     let y = m.forward(&x).unwrap();

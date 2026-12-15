@@ -25,12 +25,7 @@ macro_rules! row_kernel {
                 // initialized when starting from a previous partial product or accumulating into the output.
                 unsafe {
                     let (b, rows) = (std::slice::from_raw_parts(b, kc * NR), a.map(|p| std::slice::from_raw_parts(p, kc)));
-                    run_generic_kernel(kc, c, ldc, mr, nr, acc, epi, |p, tile| {
-                        if $seed && p == 0 {
-                            for (i, row) in tile.iter_mut().enumerate().take(mr) {
-                                row[..nr].copy_from_slice(std::slice::from_raw_parts(c.add(i * ldc), nr));
-                            }
-                        }
+                    run_generic_kernel::<$seed>(kc, c, ldc, mr, nr, acc, epi, |p, tile| {
                         let av = std::array::from_fn(|i| rows[i][p]);
                         rank1_update(tile, &av, b[p * NR..][..NR].try_into().unwrap());
                     });
@@ -125,6 +120,31 @@ pub(crate) fn gemm_arows(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn continuation_preserves_strided_rows_and_applies_the_epilogue_once() {
+        const LDC: usize = NR + 3;
+        let a = [2.0f32; 5];
+        let rows = [a.as_ptr(); MR];
+        let b = [1.0f32; 5 * NR];
+        let epi = RegEpi { bias: std::array::from_fn(|i| i as f32 + 0.5), act: Some(crate::UnaryOp::Relu) };
+        for kernel in [continuation_generic as ARowsKernel, continuation_kernel()] {
+            for kc in [0, 5] {
+                let mut c: [f32; MR * LDC] = std::array::from_fn(|i| (i % LDC) as f32 - 12.);
+                let original = c;
+                // SAFETY: all MR rows and the packed B panel cover kc <= 5. C includes row padding.
+                unsafe { kernel(kc, &rows, b.as_ptr(), c.as_mut_ptr(), LDC, MR, NR, false, Some(&epi)) };
+                for (i, &v) in c.iter().enumerate() {
+                    let expected = if i % LDC < NR {
+                        (original[i] + 2. * kc as f32 + epi.bias[i / LDC]).max(0.)
+                    } else {
+                        original[i]
+                    };
+                    assert_eq!(v, expected, "kc {kc}, offset {i}");
+                }
+            }
+        }
+    }
 
     #[test]
     fn continuation_starts_from_c_before_the_first_multiply_add() {
