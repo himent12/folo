@@ -25,6 +25,7 @@ are the order the project was built in; what is open is marked `[ ]` or `[~]`, m
 - [x] gpu backend implements core Backend (#31); whole models on the GPU, fused Conv+BN+SiLU / BN / optimizer kernels (#38)
 - [x] benchmarks: Ultralytics baselines (#14); folo-n beats yolo26n on GPU fwd b1 (2.99 vs 4.95 ms), GPU e2e b1/b16 and CPU fwd (#55; docs/BENCHMARKS.md)
 - [x] GPU training end to end with the loss and assigner on the device: 219 img/s vs yolo26n 202 (#46, #67)
+- [x] [FOLO-n image decoder](notes/loop-decoder.md) with four rounds of feedback between retained detections. Opt in with `--score dfl-loop`.
 - [x] inference round 2: pack-free CPU conv, GPU letterbox and candidate decode (#55)
 - [x] f16 whole-model inference (#80); tensor-core f16 GEMM/conv, opt-in (#89)
 - [x] AMP training on tensor cores: folo-n 307 img/s vs yolo26n AMP 252 (#101); /api/system capabilities (#108)

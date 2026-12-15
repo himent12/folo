@@ -167,5 +167,18 @@ fn clustered_fusion() {
                 None,
             )
         });
+        bench(&format!("DFL-Loop {label}"), 51, || {
+            fusion::dfl_loop_scores(
+                &kept,
+                &boxes,
+                &selected,
+                &scores,
+                &classes,
+                Some(&owners),
+                0.75,
+                None,
+                None,
+            )
+        });
     }
 }

@@ -1,4 +1,4 @@
-//! `--score consensus` through the CLI: `val` records the rule, `predict` keeps the boxes and only lowers scores.
+//! Opt-in score rules through the `val` and `predict` commands.
 
 use super::common::s;
 use super::{run_ok, tiny_run};
@@ -35,4 +35,23 @@ fn score_consensus_on_val_and_predict() {
         assert!(p.0 == c.0 && c.1 <= p.1, "{c:?} against {p:?}");
     }
     assert!(plain.iter().zip(&consensus).any(|(p, c)| c.1 < p.1));
+}
+
+#[test]
+fn feedback_on_val_and_predict() {
+    let tiny = tiny_run();
+    let (data, best) = (&tiny.data, tiny.run.join("weights/best.folo"));
+    let opts = "--fusion sebf --iou 0.78 --max-det 1000 --score dfl-loop";
+    let val = run_ok(&["val", "--model", s(&best), "--data", s(data)], &format!("--workers 1 {opts}"));
+    assert_eq!(val[0]["score"], "dfl-loop");
+    let images = data.join("images/val");
+    let out = run_ok(&["predict", "--model", s(&best), s(&images)], &format!("--conf 0.001 {opts}"));
+    let mut scores = out
+        .iter()
+        .filter(|l| l["event"] == "prediction")
+        .flat_map(|p| p["boxes"].as_array().unwrap())
+        .map(|b| b["score"].as_f64().unwrap())
+        .peekable();
+    assert!(scores.peek().is_some());
+    assert!(scores.all(|p| (0.0..=1.0).contains(&p)));
 }
