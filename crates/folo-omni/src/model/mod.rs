@@ -3,6 +3,8 @@
 
 pub mod action_prior;
 pub mod bridge;
+#[cfg(not(target_arch = "wasm32"))]
+mod cpu_adagn;
 pub mod detect_head;
 pub mod dynamics;
 pub mod encoder;
