@@ -1,5 +1,6 @@
-//! CPU forecast latency and output fingerprints for a pixel-space checkpoint.
-//! Set OMNI_WEIGHTS and optionally OMNI_RGB (L consecutive RGB24 frames at model resolution).
+//! CPU forecast latency and output fingerprints for a pixel-space model.
+//! Defaults to a seeded Nano. OMNI_WEIGHTS, OMNI_RGB and OMNI_HORIZON override
+//! the model, starting context and number of autoregressive frames.
 
 #[cfg(target_arch = "wasm32")]
 fn main() {}
@@ -8,19 +9,21 @@ fn main() {}
 fn main() {
     use folo_core::{DType, Tensor, rng::Rng};
     use folo_data::world::Action;
-    use folo_omni::{OmniRolloutEngine, load_omni_weights};
+    use folo_omni::{FoloOmniModel, OmniModelConfig, OmniRolloutEngine, load_omni_weights};
     use folo_world::{OdeSolver, SampleConfig, WorldActionConfig};
     use std::io::{BufWriter, Write};
     use std::time::Instant;
 
-    let Some(weights) = std::env::var_os("OMNI_WEIGHTS") else {
-        eprintln!("Set OMNI_WEIGHTS to a pixel-space .folo checkpoint");
-        return;
+    let model = if let Some(weights) = std::env::var_os("OMNI_WEIGHTS") {
+        load_omni_weights(weights).unwrap().0
+    } else {
+        eprintln!("Using an untrained Nano with seed 2316");
+        let cfg = OmniModelConfig { image_size: [320, 96], context_len: 3, ..Default::default() };
+        FoloOmniModel::new(cfg, &mut Rng::seed(2316)).unwrap()
     };
-    let (model, meta) = load_omni_weights(weights).unwrap();
-    let cfg = meta.model;
+    let cfg = model.config();
     assert!(!cfg.latent_space, "expected a pixel-space checkpoint");
-    assert_eq!(model.weight_dtype(), DType::F32, "expected an F32 checkpoint");
+    assert_eq!(model.weight_dtype(), DType::F32, "expected F32 arithmetic after loading");
     let [w, h] = cfg.image_size;
     let l = cfg.context_len;
     let context = if let Some(path) = std::env::var_os("OMNI_RGB") {
@@ -44,7 +47,9 @@ fn main() {
     let mut engine = OmniRolloutEngine::new(model, SampleConfig::new(OdeSolver::Euler, 1), 42).unwrap();
     engine.reset_tensor(context, Some(42)).unwrap();
     let root = engine.fork_state();
-    let actions = vec![action; 3];
+    let horizon = std::env::var("OMNI_HORIZON").map_or(3, |s| s.parse().expect("integer horizon"));
+    assert!(horizon > 0, "OMNI_HORIZON must be positive");
+    let actions = vec![action; horizon];
     for steps in [1, 4] {
         engine.set_sample_config(SampleConfig::new(OdeSolver::Euler, steps)).unwrap();
         let mut times = Vec::new();
@@ -97,7 +102,7 @@ fn main() {
         }
         times.sort_by(f64::total_cmp);
         println!(
-            "{w}x{h} L={l} Euler {steps} median {:.3} ms/frame fingerprint {:016x} samples {times:.2?}",
+            "{w}x{h} L={l} horizon={horizon} Euler {steps} median {:.3} ms/frame fingerprint {:016x} samples {times:.2?}",
             times[1],
             fingerprint.unwrap()
         );

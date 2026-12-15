@@ -137,8 +137,11 @@ accuracy or the accumulation of rounding error over a long trajectory.
 
 Each velocity evaluation in Nano passes through ten adaptive GroupNorm residual blocks. The feature maps
 change with every evaluation, while the convolution filters stay fixed. For native F32 CPU inference,
-the blocks use the core inference convolution for both 3×3 layers on grids with at least 1,024 sites and
-at least 64 output channels. This lets the core reuse Winograd filter transforms across evaluations and
+the blocks use the core inference convolution for 3×3 layers on grids with at least 1,024 sites and
+both sides at least 24. Input width must be 32–1,024 channels and output width 64–1,024 channels.
+This conservative range selects the F(4×4) path, which checks the transformed weights and
+recomputes overflowed tiles directly. Narrow grids keep direct convolution. The core can
+reuse Winograd filter transforms across evaluations and
 frames at the cost of extra memory for cached filters. Each residual sum writes into the fresh
 convolution output so the original skip stays intact.
 
@@ -153,14 +156,20 @@ across the residual blocks and final normalization. Actual memory traffic depend
 Winograd changes the summation order, so small differences can accumulate across frames.
 GPU, wasm, reduced precision and gradient recording retain the original graph.
 
-Set `OMNI_WEIGHTS` to an F32 pixel-space checkpoint and run
-`RAYON_NUM_THREADS=8 cargo bench -p folo-omni --bench forecast`. Optionally set `OMNI_RGB` to a file
+Run `RAYON_NUM_THREADS=8 cargo bench -p folo-omni --bench forecast` for an untrained 320×96 Nano
+with initialization seed 2316 and a three-frame context. Set `OMNI_WEIGHTS` to use a trained
+pixel-space checkpoint. The benchmark runs F32 arithmetic after loading, including when the file
+stores F16 weights. Optionally set `OMNI_RGB` to a file
 containing exactly `context_len` consecutive packed RGB24 frames at model resolution, oldest first.
-Without a file the benchmark generates seeded inputs. It starts each three-frame forecast from the same
+Without a file the benchmark generates seeded inputs. Change `OMNI_HORIZON` to vary the number of
+predicted frames (default 3). It starts each forecast from the same
 state, with Gaussian noise seeded at 42, zero actions, and one or four Euler evaluations per frame.
 The timed region includes perception, flow integration, the future feature pyramid, any reward and
 done outputs, and the rolling state update. It excludes loading, reset, validation and box decoding.
 
+To time a revision predating the benchmark, copy only `crates/folo-omni/benches/forecast.rs` to that
+checkout and append a `[[bench]]` table with `name = "forecast"` and `harness = false` to the crate's
+`Cargo.toml`. Use the same build profile, worker count, benchmark source and inputs on both revisions.
 For cross-revision comparisons, set `OMNI_DUMP_DIR` to a fresh empty directory for each checkpoint and
 revision. The warm-up writes `euler-1.f32` and `euler-4.f32` as little-endian floats. Each frame contributes
 the clamped RGB tensor, raw output, F3/F4/F5 and any reward and done logits in that order, followed
@@ -186,7 +195,13 @@ six rollout averages in milliseconds per forecast frame.
 RGB errors cover all three frames in `[-1,1]`. Future errors combine all three levels across the rollout.
 Only the 192×192 checkpoint emitted reward and done outputs. Their maximum absolute error was below
 9e-7. Shared-machine load varied, with baseline 320×96 four-step samples ranging from 331 to 465 ms.
-These are short-horizon numerical comparisons. They do not measure long-horizon accuracy or GPU speed.
+The source video and checkpoints are local. The seeded fixture exercises the same benchmark independently.
+
+With the three trained models, a separate 24-frame comparison used seeded starting contexts,
+six workers and the same two Euler settings. The maximum absolute RGB differences over all frames
+were 7.06e-4 at 320×96, zero at 192×192 and 7.36e-4 at 640×192. This is up to 0.094 of an
+8-bit intensity step before quantization. These measurements quantify drift from the direct path.
+They do not measure accuracy against future video, establish a bound for other trajectories or measure GPU speed.
 
 ### Pixel-space (`FoloOmniModel`) vs latent-space (`LatentOmniModel`)
 
