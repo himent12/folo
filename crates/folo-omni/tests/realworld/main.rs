@@ -13,4 +13,5 @@ mod risk_averse_planner;
 mod sample_efficiency;
 mod teacher_distill;
 mod temporal_memory;
+mod tiled_detect;
 mod uncertainty;

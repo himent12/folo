@@ -104,6 +104,7 @@ flowchart LR
 | resolution constraints | `W, H >= 32`, divisible by `32` | `W, H` divisible by `ds`; `W/ds, H/ds >= 32` and divisible by `32` (e.g. `256×256` with `d8` → `32×32` latent) |
 | detection strides (pixels) | `[8, 16, 32]` | `[8 * ds, 16 * ds, 32 * ds]` |
 | single-frame `detect_image` | `FoloOmniModel::detect_image` (cached via `vision_plans`) | `LatentOmniModel::detect_image` (encodes via `WorldVae` then runs `forward_vision`) |
+| high-res tiled `detect_image_tiled` | `OmniModel::detect_image_tiled` / `folo_omni::detect_image_tiled` (SAHI overlapping tiles + optional full frame) | `OmniModel::detect_image_tiled` / `folo_omni::detect_image_tiled` (batches `WorldVae::encode` + `forward_vision`) |
 
 Both `FoloOmniModel` and `LatentOmniModel` implement the `OmniModel` trait, so `OmniRolloutEngine`,
 `TemporalDetectEngine`, `BatchedOmniRolloutEngine`, and `OmniPlanner` work uniformly over both pixel and VAE latent
@@ -322,6 +323,40 @@ The exponent is validated even when the model has no IoU head.
 
 Run `cargo bench -p folo-omni --bench omni_speed -- --reflex-thresholds`
 to compare planned and eager execution.
+
+### High-resolution tiled detection (`detect_image_tiled`)
+
+To detect small objects in large frames (720p, 1080p, 4K) without stretching or losing detail to downsampling, call
+`folo_omni::detect_image_tiled(&model, &image, &nms, iou_alpha, &tile_cfg)` (or the convenience method
+`model.detect_image_tiled(&image, &nms, iou_alpha, &tile_cfg)` on either `FoloOmniModel` or `LatentOmniModel`):
+
+```rust,ignore
+use folo_omni::{OmniTileConfig, detect_image_tiled};
+use folo_vision::nms::NmsConfig;
+
+let tile_cfg = OmniTileConfig::for_model(model.config())
+    .with_overlap(0.2, 0.2)
+    .with_full_image(true)
+    .with_batch_tiles(4);
+let out = detect_image_tiled(&model, &frame_1080p, &NmsConfig::default(), 0.5, &tile_cfg)?;
+// `out.detections` are merged and clipped to `[0, frame.width] x [0, frame.height]`.
+```
+
+- **Tile size & config serialization:** `OmniTileConfig` flattens `folo_vision::tile::TileConfig` (`tile_width`,
+  `tile_height`, `overlap_x`, `overlap_y`, `full_image`, `tile_batch`, `merge_metric`, `merge_threshold`,
+  `merge_fusion`, `class_agnostic`, `max_det`) alongside `pad_value` (default `114`). `OmniTileConfig::default()`
+  inherits `TileConfig`'s fixed `640×640` tile size; prefer `OmniTileConfig::for_model(model.config())` so interior
+  tiles match `model.config().image_size` 1:1 with zero resizing loss.
+- **Aspect-preserving letterboxing, padding exclusion, and adaptive GPU batching:** Non-matching tiles and the optional
+  full-frame global pass are letterboxed without distortion; padding-only candidates are excluded before per-view NMS /
+  `max_det`; oversized GPU chunks automatically split in half on GPU OOM or `wgpu` buffer-limit errors; and exact-size
+  single-tile pixel images reuse `FoloOmniModel::detect_image` directly (`vision_plans` cached, `full_frame_included =
+  false`).
+- **Output & `wasm32` support:** `OmniTiledOutput` returns deterministically sorted detections in original-image pixel
+  coordinates `[0, width] x [0, height]` (with `unmap_tile_detections` available as a standalone helper), the evaluated
+  `tiles` grid, `tile_count`, `full_frame_included`, and `image_size`. On `wasm32-unknown-unknown`, CPU-resident models
+  run synchronously while GPU (WebGPU) models return `OmniError::Invalid` because synchronous GPU readbacks are
+  unsupported.
 
 ### `TemporalDetectEngine` (streaming predictive detection & anticipation)
 Streams live frames through `FoloOmniModel` or `LatentOmniModel`, compiling hot streaming steps into split-stage
