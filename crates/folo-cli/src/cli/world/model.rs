@@ -155,6 +155,9 @@ define_args! {
         /// Number of episodes/windows evaluated in parallel via `BatchedRolloutEngine` [>= 1] (`1` uses single-stream `RolloutEngine`).
         #[arg(long, value_name = "N", default_value_t = folo_world::DEFAULT_EVAL_BATCH_SIZE)]
         pub eval_batch_size: usize,
+        /// Use previous-frame colors to suppress small RGB fluctuations (pixel models only).
+        #[arg(long, conflicts_with = "vae")]
+        pub color_feedback: bool,
         @world_ode_full,
         @device,
         /// Deterministic evaluation seed.
@@ -219,6 +222,9 @@ define_args! {
         /// Optional PNG path to write a horizontal rollout filmstrip (ground-truth top row + predicted bottom row when GT is available).
         #[arg(long, value_name = "PATH")]
         pub out: Option<PathBuf>,
+        /// Use previous-frame colors to suppress small RGB fluctuations (pixel models only).
+        #[arg(long, conflicts_with = "vae")]
+        pub color_feedback: bool,
         @world_ode_full,
         @device,
         /// Deterministic rollout seed.

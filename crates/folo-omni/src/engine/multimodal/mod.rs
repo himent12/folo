@@ -566,11 +566,11 @@ impl<M: OmniModel> MultiFutureForecaster<M> {
             let step_cfg = self.cfg.sample;
             let step = self.engine.step_batch_latents_with_z0(&action_batch, &step_cfg, &z0, emit_future)?;
 
+            let latest_frame = || self.engine.state().context.narrow(1, c_z * (context_len - 1), c_z);
             let dets_per_branch: Vec<Vec<Detection>> = match self.cfg.decode_source {
                 FutureDecodeSource::ResolvedFrame => {
                     with_autocast(false, || -> Result<Vec<Vec<Detection>>> {
-                        let ctx = &self.engine.state().context;
-                        let c_last = ensure_tight_dense(&ctx.narrow(1, c_z * (context_len - 1), c_z)?)?;
+                        let c_last = ensure_tight_dense(&latest_frame()?)?;
                         let (head, _, _) =
                             self.engine.omni_model().forward_vision_inner(&c_last, None, true)?;
                         Ok(head.detections(&self.cfg.nms, self.cfg.iou_alpha)?)
@@ -601,7 +601,13 @@ impl<M: OmniModel> MultiFutureForecaster<M> {
             )?;
 
             let decoded_frames = if self.cfg.decode_frames {
-                let frames_t = self.engine.decode_latents_with_config(&step.raw_latents, &step_cfg)?;
+                // The raw endpoint is still needed for spread. The correction
+                // also needs history, so use the frame already fed back.
+                let frames_t = if step_cfg.color_feedback {
+                    latest_frame()?
+                } else {
+                    self.engine.decode_latents_with_config(&step.raw_latents, &step_cfg)?
+                };
                 Some(tensor_neg_one_batch_to_images(&frames_t)?)
             } else {
                 None

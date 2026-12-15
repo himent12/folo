@@ -577,7 +577,7 @@ pub(crate) fn run_planned_rollout_step<W: WorldModel>(
         cfg.num_steps as u64,
         canonical_f32_bits(cfg.cfg_scale) as u64,
         canonical_f32_bits(cfg.context_noise_level) as u64,
-        u64::from(cfg.clamp_output),
+        u64::from(cfg.clamp_output) | (u64::from(cfg.color_feedback) << 1),
         sched_tag,
         sched_param_bits,
         canonical_f32_bits(cfg.cfg_rescale) as u64,

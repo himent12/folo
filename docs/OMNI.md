@@ -412,6 +412,180 @@ training regime with zero extra ODE evaluations), and compiles the full step int
 `fork_state()` and `restore_state()` are O(1) with zero GPU copies, and `OmniRolloutStep::anticipated_detections()`
 decodes next-frame boxes directly from `FuturePyramid` with zero pixel re-encoding.
 
+### Feedback in Omni rollouts
+
+For pixel-space RGB forecasts, `folo omni rollout --color-feedback`
+uses the [same correction as World](WORLD.md#local-rgb-feedback).
+The returned image and the newest context frame include the correction.
+The current reward, termination, recurrent state and anticipated feature
+maps all come from the unmodified solve. Later steps can change as the
+corrected frame moves through the shared context. This option defaults to
+off and cannot be used with a latent model or `--vae`. It does not change
+how a detector scores boxes. A multi-future forecast returns the
+corrected RGB frames with either detection source. Its spread statistic
+still compares raw solver endpoints.
+
+Use a pixel-space checkpoint and tightly packed RGB24 video at its
+native width and height. For example, from a POSIX shell
+
+```sh
+OMNI_WEIGHTS=/path/to/model.folo OMNI_RGB=frames.rgb \
+  OMNI_STEPS=1 OMNI_HORIZON=6 OMNI_TIME_PAIRS=21 \
+  cargo bench -p folo-omni --bench color_feedback > forecasts.csv
+```
+
+Summarize with `python bench/rollouts.py forecasts.csv` using NumPy.
+The benchmark uses F32 inference and a zero action. Set `OMNI_CPU=1`
+for CPU. Set `OMNI_ZERO_INIT=1` to start both solves at zero noise or
+omit it to reproduce the main Gaussian runs. Split the file into consecutive
+windows of context length
+plus horizon, dropping the incomplete tail. Both runs start with the
+same context and seed, `8100 + window index`. The engine never sees
+a target after reset. The CSV also evaluates a copy of the last real frame
+and a display-only control, which applies the correction to each ordinary
+prediction without changing the next input. Optional timing pairs must
+have a positive odd count. The benchmark warms both modes, alternates
+their order, synchronizes the GPU around each rollout and excludes reset,
+scoring and explicit downloads for metrics.
+
+#### Same-venue forecast check
+
+We used the two Nano checkpoints trained with a flow loss, with
+three input frames at 320×96 and 640×192 respectively. Their SHA-256
+prefixes are `ce5f98c4d1e5c7e5` and `145b17e1a2947a8e`.
+The 192×192 detector in [the CPU speed test](#cpu-inference-in-the-flow-loop)
+had no flow objective and is excluded from quality comparisons.
+The local weights are required to reproduce these exact numbers.
+
+Video comes from the side view of [TeamTrack](https://atomscott.github.io/TeamTrack/)
+at [TrackBench revision 284b3fc731](https://huggingface.co/datasets/trackbench/teamtrack/tree/284b3fc7318da887b4eefbeb935c23f2605c4008/videos).
+The model training split used Q2. We froze the rule before evaluating
+`Q1_side_60-90`, `Q1_side_150-180`, `Q4_side_60-90` and
+`Q4_side_150-180`. The exploratory clip `Q4_side_300-330` is excluded.
+The four videos share the court and camera setup, so this comparison
+cannot establish transfer to another venue.
+
+Select every fifth frame starting at frame zero and stop at 180 frames.
+Crop the 3840×2160 video to the same court region as training. For
+the wider checkpoint, change the scale to `640:192`.
+
+```sh
+ffmpeg -i Q1_side_60-90.mp4 -an \
+  -vf "select='not(mod(n,5))',crop=3072:720:384:648,scale=320:96:flags=area" \
+  -frames:v 180 -fps_mode passthrough -pix_fmt rgb24 -f rawvideo frames.rgb
+```
+
+Q1 runs at 23.98 fps and Q4 at 29.97 fps. The files supply 144, 145,
+180 and 180 sampled frames. Pooling complete windows gives 72 six-frame
+rollouts and 22 longer rollouts of 24 predicted frames per checkpoint.
+We also checked Q1 with stride four to match Q4's six samples per second.
+All moving-pixel errors use the [World definition](WORLD.md#measuring-feedback).
+
+The main runs used F32 on an RTX 4080 SUPER. Each row pairs complete
+windows. The interval is a 95% percentile interval from 4,000 paired
+resamples of windows. Windows from one video can be correlated. A win
+is a higher mean PSNR in that window. The last two columns are changes
+in moving-pixel PSNR and in mean PSNR relative to display-only correction.
+
+| Input | Euler steps | Horizon | Mean PSNR, dB | Change [interval] | Wins | Moving Δ | vs display only |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 320×96 | 1 | 6 | 28.780 → 28.895 | +0.115 [+0.106, +0.125] | 72/72 | +0.074 | +0.061 |
+| 320×96 | 1 | 24 | 25.865 → 26.111 | +0.246 [+0.191, +0.298] | 20/22 | +0.092 | +0.203 |
+| 320×96 | 4 | 6 | 28.011 → 28.148 | +0.137 [+0.129, +0.147] | 72/72 | +0.092 | +0.064 |
+| 320×96 | 4 | 24 | 24.991 → 25.250 | +0.259 [+0.211, +0.308] | 22/22 | +0.093 | +0.207 |
+| 640×192 | 1 | 6 | 27.654 → 27.682 | +0.028 [+0.017, +0.039] | 53/72 | +0.017 | +0.007 |
+| 640×192 | 1 | 24 | 24.636 → 24.666 | +0.030 [−0.044, +0.099] | 13/22 | −0.012 | +0.012 |
+| 640×192 | 4 | 6 | 26.777 → 26.854 | +0.077 [+0.066, +0.087] | 68/72 | +0.058 | +0.027 |
+| 640×192 | 4 | 24 | 23.786 → 23.904 | +0.118 [+0.054, +0.180] | 17/22 | +0.047 | +0.086 |
+
+In clip order as listed above, the six-frame changes at one Euler step
+were +0.088, +0.120, +0.127 and +0.122 dB at 320×96 and +0.017, +0.046,
++0.023 and +0.028 dB at 640×192. Each window contributes equally to the pooled mean.
+
+At 320×96, the recurrent update helped beyond the display correction
+in all four settings. At 640×192 the extra benefit was less clear with
+one Euler step. For six predicted frames the interval against display
+only was [−0.001, +0.015] dB. For 24 frames the moving-pixel change
+was −0.012 dB [−0.036, +0.011]. Temporal MAE fell in all eight rows.
+The Q1 stride-four check (40 windows, one Euler step, horizon six)
+gave +0.112 dB and +0.041 dB at the two sizes. In this experiment a
+single Euler step gave higher mean PSNR than four steps in every
+matched row, with or without feedback.
+
+As a sensitivity check, we repeated the 72 six-frame windows with one
+Euler step and zero initial noise (`OMNI_ZERO_INIT=1`). The first change
+compares zero to Gaussian initialization with feedback off. The last
+column isolates the feedback effect with zero initialization. All values
+are in dB.
+
+| Input | Zero − Gaussian | Zero, off → on | Feedback change [95% interval] |
+|---|---:|---:|---:|
+| 320×96 | −0.150 | 28.629 → 28.757 | +0.127 [+0.117, +0.139] |
+| 640×192 | −0.076 | 27.578 → 27.616 | +0.038 [+0.026, +0.049] |
+
+#### Anticipated objects
+
+To measure downstream effects on the two-class future head, set
+`OMNI_BOXES` to a **new** JSON Lines path when running the video benchmark.
+Each row holds the mode, window seed, zero-based input-file frame index,
+one-based prediction step and expected detections in model pixels.
+This diagnostic runs outside the timing loop. It uses `conf=0.001`
+and the same decoding and NMS defaults as Omni rollout (IoU 0.70).
+
+We scored against [the annotations for the same revision](https://huggingface.co/datasets/trackbench/teamtrack/blob/284b3fc7318da887b4eefbeb935c23f2605c4008/annotations/boxes.parquet).
+Match the source frame by multiplying the RGB file index by five.
+Ignore rows marked `ignore`. On these four sequences, tracks 0–9 are
+players and track 10 is the ball. We checked that exactly this last
+track was shorter than 64 pixels in the source frames. Apply the same
+crop and scale to the annotations, clip both sets of boxes to the image
+and discard empty boxes. Evaluate using `pycocotools` bbox AP, all
+areas, at most 100 boxes per class per frame. The two classes receive
+equal weight.
+
+The correction runs after the first raw solve. The main comparison
+pools steps 2–6 from the short windows
+(360 images). The longer check pools steps 7–24 from the 22 long windows
+(396 images). All AP values use a 0–100 scale.
+
+| Input | Euler steps | Forecast steps | AP | AP50 | Player AP50 |
+|---|---:|---:|---:|---:|---:|
+| 320×96 | 1 | 2–6 | 5.594 → 5.616 | 18.389 → 18.552 | 36.777 → 37.104 |
+| 320×96 | 1 | 7–24 | 0.467 → 0.512 | 2.205 → 2.348 | 4.410 → 4.697 |
+| 320×96 | 4 | 2–6 | 5.173 → 5.151 | 17.683 → 17.606 | 35.366 → 35.211 |
+| 320×96 | 4 | 7–24 | 0.397 → 0.434 | 1.838 → 1.937 | 3.675 → 3.874 |
+| 640×192 | 1 | 2–6 | 7.531 → 7.611 | 22.341 → 22.436 | 44.680 → 44.871 |
+| 640×192 | 1 | 7–24 | 0.441 → 0.447 | 2.044 → 1.984 | 4.088 → 3.968 |
+| 640×192 | 4 | 2–6 | 6.694 → 6.747 | 20.582 → 20.743 | 41.164 → 41.486 |
+| 640×192 | 4 | 7–24 | 0.374 → 0.379 | 1.692 → 1.748 | 3.382 → 3.495 |
+
+Ball AP50 stayed below 0.004 points in these rows. Both models struggle
+with the tiny ball and with longer forecasts. The improvement in RGB
+quality did not reliably transfer to predicting object positions.
+
+At the first step of the short windows, AP and AP50 matched to three
+decimals for both sizes and solvers. Individual GPU values can vary.
+Across the 376 first-frame comparisons, 69 were not bit-identical.
+After matching two reordered near-ties, maximum differences were
+6.11×10⁻⁵ px and 8.35×10⁻⁷ in score. Running ordinary inference twice
+on a 36-window subset also changed 19 first frames, with a maximum
+coordinate difference of 6.11×10⁻⁵ px. No windows were dropped for drift.
+
+#### Feedback cost
+
+Median ms per forecast frame, before → after enabling the option. Each
+pair starts from the same window in `Q1_side_60-90`. These are six-frame
+rollouts with one Euler step. The CPU used eight Rayon workers on an
+i7-14700KF and nine timed pairs. The RTX 4080 SUPER used 21 pairs with
+126 of 126 timed steps replaying per mode. Other machine activity can
+affect these timings. Compare the two modes within a row.
+
+| Device | Input | Time, ms | Extra time |
+|---|---:|---:|---:|
+| CPU | 320×96 | 116.147 → 117.909 | 1.5% |
+| CPU | 640×192 | 713.046 → 723.721 | 1.5% |
+| GPU | 320×96 | 5.157 → 5.303 | 2.8% |
+| GPU | 640×192 | 12.832 → 13.239 | 3.2% |
+
 ### Class-specific confidence in GPU inference
 
 Use `NmsConfig::with_per_class_conf` to lower the threshold for a hard-to-see class while

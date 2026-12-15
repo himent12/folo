@@ -74,6 +74,37 @@ fn multi_future_config_validation_rejects_deterministic_collapse() {
 }
 
 #[test]
+fn decoded_forecast_frames_include_feedback_while_spread_uses_raw_endpoints() {
+    let model = make_tiny_model(disc_action_cfg(), 2, 8, false, 2027);
+    let frames = [make_test_image(32, 32, 1), make_test_image(32, 32, 2)];
+    let sample =
+        SampleConfig::new(OdeSolver::Euler, 2).with_deterministic_init(false).with_context_noise_level(0.5);
+    for source in [FutureDecodeSource::ResolvedFrame, FutureDecodeSource::FuturePyramid] {
+        let cfg = MultiFutureConfig::new(2)
+            .with_sample(sample)
+            .with_decode_frames(true)
+            .with_decode_source(source)
+            .with_seed(42);
+        let mut fc = MultiFutureForecaster::new(model.clone_weights().unwrap(), cfg.clone()).unwrap();
+        fc.reset_broadcast(&frames, &[Action::Discrete(0)], Some(42)).unwrap();
+        let actions = [Action::Discrete(1)];
+        let plain = fc.forecast(&actions).unwrap();
+        fc.set_config(cfg.with_sample(sample.with_color_feedback(true))).unwrap();
+        let corrected = fc.forecast(&actions).unwrap();
+        // The same noise and inputs give the same first raw latents. Only
+        // the returned images and the next context receive the correction.
+        assert_eq!(plain.consensus[0].latent_spread, corrected.consensus[0].latent_spread);
+        for (a, b) in plain.branches.iter().zip(&corrected.branches) {
+            let raw = &a.steps[0].frame.as_ref().unwrap().data;
+            let shown = &b.steps[0].frame.as_ref().unwrap().data;
+            assert_ne!(raw, shown);
+            // The 0.06435 RGB RMS bound allows at most 15 byte levels per channel.
+            assert!(raw.iter().zip(shown).all(|(&x, &y)| x.abs_diff(y) <= 15));
+        }
+    }
+}
+
+#[test]
 fn antithetic_noise_symmetry_and_forward_plans_replay() {
     // Verify exact antithetic negation `z[2i + 1] == -z[2i]` for even and odd K.
     let mut rng_even = Rng::seed(2025);

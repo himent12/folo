@@ -21,6 +21,33 @@ use super::{
 };
 
 #[test]
+fn gpu_rollout_replays_color_feedback_and_keeps_the_raw_endpoint() {
+    let Some(dev) = gpu() else { return };
+    let _lock = gpu_plan_lock();
+    let _guard = no_grad();
+    let model = make_tiny_model(WorldActionConfig::Discrete { num_actions: 4 }, 2, 8, false, 476);
+    let base = SampleConfig::new(OdeSolver::Euler, 1);
+    let mut engine = OmniRolloutEngine::new(clone_eval_on(&model, dev, DType::F32), base, 329).unwrap();
+    engine.reset_frames(&[make_test_image(32, 32, 19), make_test_image(32, 32, 20)], Some(329)).unwrap();
+    let mut changed = false;
+    // Keep the solve shape fixed after the initial memory warmup. Alternating
+    // the option must select separate plans for otherwise identical state.
+    for (i, on) in [false, false, true, true, false, true, false, true, false].into_iter().enumerate() {
+        let cfg = base.with_color_feedback(on);
+        let prev = engine.state().context.to_device(folo_core::Device::Cpu).unwrap();
+        let step = engine.step_with_config(&Action::Discrete((i % 4) as u32), &cfg).unwrap();
+        let raw = step.raw_latent.to_device(folo_core::Device::Cpu).unwrap();
+        let expected = cfg.finish_frame(raw.clone(), &prev, true).unwrap().0;
+        assert_close(&step.frame, &expected, 2e-6, 0., "omni RGB feedback");
+        let last = engine.state().context.narrow(1, 3, 3).unwrap();
+        assert_close(&last, &expected, 2e-6, 0., "omni next context");
+        changed |= on && tensor_max_abs(&expected, &raw.clamp(-1., 1.).unwrap()) > 1e-5;
+    }
+    assert!(changed);
+    assert!(engine.plan_replays() >= 2, "{:?}", engine.plan_refusal());
+}
+
+#[test]
 fn omni_rollout_parity_fork_restore_validation_and_latent() {
     let cases = [
         (
@@ -131,6 +158,9 @@ fn omni_rollout_parity_fork_restore_validation_and_latent() {
     let mut lat_eng =
         OmniRolloutEngine::new(make_tiny_latent_model(205), SampleConfig::new(OdeSolver::Euler, 1), 17)
             .unwrap();
+    let unsupported = lat_eng.sample_config().with_color_feedback(true);
+    assert!(lat_eng.set_sample_config(unsupported).is_err());
+    assert!(!lat_eng.sample_config().color_feedback);
     lat_eng.reset_frames(&[make_test_image(128, 128, 1), make_test_image(128, 128, 2)], Some(17)).unwrap();
     let ls = lat_eng.step(&Action::Discrete(2)).unwrap();
     assert!(

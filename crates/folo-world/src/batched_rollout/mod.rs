@@ -82,7 +82,7 @@ impl<W: WorldModel> BatchedRolloutEngine<W> {
 
     /// Update the active sampling configuration.
     pub fn set_sample_config(&mut self, cfg: SampleConfig) -> Result<()> {
-        self.core.set_sample_config(cfg)
+        self.core.set_sample_config(cfg, self.model.codec())
     }
 
     /// Active noise sampling strategy across parallel branches.
@@ -176,6 +176,8 @@ impl<W: WorldModel> BatchedRolloutEngine<W> {
     /// (`clamp_output` setting for pixel-identity codecs).
     ///
     /// To decode using an explicit per-step [`SampleConfig`], call [`Self::decode_latents_with_config`].
+    /// This operation has no frame history. Decoding raw endpoints applies clamping only
+    /// for RGB codecs. Use the sampled frames or the newest context slice for corrected RGB.
     pub fn decode_latents(&self, latents: &Tensor) -> Result<Tensor> {
         let cfg = *self.core.sample_config();
         self.core.decode_latents_with_config(&self.model, latents, &cfg)
@@ -183,6 +185,8 @@ impl<W: WorldModel> BatchedRolloutEngine<W> {
 
     /// Decode a latent tensor `[N, C_z, H_z, W_z]` into RGB frames `[N, 3, H, W]` in `[-1.0, 1.0]`
     /// using [`WorldModel::codec`] and `cfg.clamp_output` (for pixel-identity codecs).
+    /// This operation has no frame history. Decoding raw endpoints applies clamping only
+    /// for RGB codecs. Use the sampled frames or the newest context slice for corrected RGB.
     pub fn decode_latents_with_config(&self, latents: &Tensor, cfg: &SampleConfig) -> Result<Tensor> {
         self.core.decode_latents_with_config(&self.model, latents, cfg)
     }

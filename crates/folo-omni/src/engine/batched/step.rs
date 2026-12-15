@@ -121,7 +121,7 @@ impl<M: OmniModel> BatchedOmniRolloutEngine<M> {
         allow_cfg: bool,
         z0_override: Option<&Tensor>,
     ) -> Result<BatchedOmniStep> {
-        cfg.validate()?;
+        cfg.validate_for_codec(self.model.codec())?;
         let _ng = no_grad();
         with_autocast(false, || -> Result<BatchedOmniStep> {
             let (batch_size, _, h, w) = self.state.context.dims4()?;
@@ -263,7 +263,7 @@ impl<M: OmniModel> BatchedOmniRolloutEngine<M> {
                 cfg.num_steps as u64,
                 canonical_f32_bits(eff_cfg_scale) as u64,
                 canonical_f32_bits(cfg.context_noise_level) as u64,
-                u64::from(cfg.clamp_output),
+                u64::from(cfg.clamp_output) | (u64::from(cfg.color_feedback) << 1),
                 sched_tag,
                 sched_param_bits,
                 canonical_f32_bits(eff_cfg_rescale) as u64,

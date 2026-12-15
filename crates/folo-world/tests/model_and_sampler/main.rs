@@ -281,6 +281,9 @@ fn continuous_cfg_zero_action_done_only_custom_codec_and_non_finite_eval() {
     let mut ceng =
         RolloutEngine::new(CodecCopy(tiny_cfg(16, 2, 2)), SampleConfig::new(OdeSolver::Euler, 1), 3).unwrap();
     let white = Image::new(16, 16, [255, 255, 255]);
+    let unsupported = ceng.sample_config().with_color_feedback(true);
+    assert!(ceng.set_sample_config(unsupported).is_err());
+    assert!(!ceng.sample_config().color_feedback);
     ceng.reset_frames(&[white.clone(), white], Some(3)).unwrap();
     assert!(f32s(&ceng.state().context).iter().all(|&v| (v + 1.0).abs() < 1e-4));
     assert!(ceng.step(&Action::Discrete(0)).unwrap().frame_image().unwrap().data.iter().all(|&b| b == 255));

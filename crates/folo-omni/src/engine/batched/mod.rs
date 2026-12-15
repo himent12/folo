@@ -66,7 +66,7 @@ impl<M: OmniModel> BatchedOmniRolloutEngine<M> {
             "BatchedOmniRolloutEngine::new: batch_size {batch_size} must be in 1..={}",
             u32::MAX
         );
-        sample_cfg.validate()?;
+        sample_cfg.validate_for_codec(model.codec())?;
         model.eval();
         let device = model.device();
         let dtype = model.weight_dtype();
@@ -175,7 +175,7 @@ impl<M: OmniModel> BatchedOmniRolloutEngine<M> {
 
     /// Update the active ODE sampling configuration.
     pub fn set_sample_config(&mut self, cfg: SampleConfig) -> Result<()> {
-        cfg.validate()?;
+        cfg.validate_for_codec(self.model.codec())?;
         self.sample_cfg = cfg;
         Ok(())
     }
@@ -528,12 +528,16 @@ impl<M: OmniModel> BatchedOmniRolloutEngine<M> {
     }
 
     /// Decode a latent tensor `[N, C_z, H_op, W_op]` into RGB frames `[N, 3, H, W]` in `[-1, 1]`.
+    /// This operation has no frame history. Decoding raw endpoints applies clamping only
+    /// for RGB codecs. Use the sampled frames or the newest context slice for corrected RGB.
     pub fn decode_latents(&self, latents: &Tensor) -> Result<Tensor> {
         let cfg = self.sample_cfg;
         self.decode_latents_with_config(latents, &cfg)
     }
 
     /// Decode a latent tensor `[N, C_z, H_op, W_op]` using explicit `cfg.clamp_output`.
+    /// This operation has no frame history. Decoding raw endpoints applies clamping only
+    /// for RGB codecs. Use the sampled frames or the newest context slice for corrected RGB.
     pub fn decode_latents_with_config(&self, latents: &Tensor, cfg: &SampleConfig) -> Result<Tensor> {
         decode_batched_latents(&self.model, self.device, self.dtype, latents, cfg)
     }

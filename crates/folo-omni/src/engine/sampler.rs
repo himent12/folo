@@ -41,7 +41,8 @@ fn select_future_pyramid_eval(cfg: &SampleConfig) -> (usize, EvalStage) {
 #[derive(Debug, Clone)]
 pub struct OmniSampleOutput {
     /// Sampled next frame/latent `[B, C_z, H_op, W_op]` (clamped to `[-1.0, 1.0]` when
-    /// `cfg.clamp_output` is set and the model uses the pixel identity codec).
+    /// `cfg.clamp_output` is set and the model uses the pixel identity codec). Includes
+    /// the local RGB correction when `cfg.color_feedback` is enabled.
     pub frame: Tensor,
     /// Pre-clamp ODE output `[B, C_z, H_op, W_op]` preserving non-finites for divergence checks.
     pub raw_frame: Tensor,
@@ -95,8 +96,8 @@ fn validate_sampler_inputs<M: OmniModel + ?Sized>(
     z0: &Tensor,
     cfg: &SampleConfig,
 ) -> Result<usize> {
-    cfg.validate()?;
     let codec = model.codec();
+    cfg.validate_for_codec(codec)?;
     let c_z = codec.latent_channels();
     let world_cfg = model.config();
     ensure_omni!(
@@ -441,8 +442,7 @@ pub(crate) fn sample_next_frame_omni_prepared_opts<M: OmniModel + ?Sized>(
         }
     }
 
-    let (frame, raw_frame) =
-        if cfg.clamp_output && codec.is_pixel_identity() { (x.clamp(-1.0, 1.0)?, x) } else { (x.clone(), x) };
+    let (frame, raw_frame) = cfg.finish_frame(x, context, codec.is_pixel_identity())?;
     Ok(OmniSampleOutput {
         frame,
         raw_frame,

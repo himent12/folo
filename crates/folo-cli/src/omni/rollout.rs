@@ -83,7 +83,12 @@ fn rollout_with_model<M: OmniModel>(
     let class_names = meta.model.class_names.clone();
     let solver = args.solver.map_or(meta.default_solver, |s| s.to_solver());
     let denoise_steps = args.denoise_steps.unwrap_or(meta.default_denoise_steps);
-    let sample = SampleConfig::new(solver, denoise_steps).with_cfg_scale(normalize_zero(args.cfg));
+    if args.color_feedback && meta.model.latent_space {
+        return Err(crate::world::invalid_config("--color-feedback requires an RGB pixel model"));
+    }
+    let sample = SampleConfig::new(solver, denoise_steps)
+        .with_color_feedback(args.color_feedback)
+        .with_cfg_scale(normalize_zero(args.cfg));
     let nms = NmsConfig { conf: args.conf, iou: args.iou, ..NmsConfig::default() };
 
     let (inputs, source_kind) = if let Some(ref env_id) = env_name {
@@ -239,6 +244,7 @@ fn rollout_with_model<M: OmniModel>(
         "tensor_cores": args.tensor_cores,
         "solver": solver_name(solver),
         "denoise_steps": denoise_steps,
+        "color_feedback": sample.color_feedback,
         "horizon": inputs.actions.len(),
         "steps": inputs.actions.len(),
         "mean_step_ms": mean_step_ms,

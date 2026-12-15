@@ -60,3 +60,7 @@ harness = false
 [[bench]]
 name = "forecast"
 harness = false
+
+[[bench]]
+name = "color_feedback"
+harness = false

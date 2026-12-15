@@ -183,7 +183,11 @@ pub(super) fn rollout(args: WorldRolloutArgs, out: Out) -> Result<(), CliError> 
 
     let solver = args.solver.map_or(meta.default_solver, |s| s.to_solver());
     let denoise_steps = args.denoise_steps.unwrap_or(meta.default_denoise_steps);
+    if args.color_feedback && meta.model.latent_space {
+        return Err(crate::world::invalid_config("--color-feedback requires an RGB pixel model"));
+    }
     let sample = SampleConfig::new(solver, denoise_steps)
+        .with_color_feedback(args.color_feedback)
         .with_cfg_scale(normalize_zero(args.cfg))
         .with_schedule(schedule)
         .with_cfg_rescale(normalize_zero(args.cfg_rescale));
@@ -259,6 +263,7 @@ pub(super) fn rollout(args: WorldRolloutArgs, out: Out) -> Result<(), CliError> 
         "schedule": format_schedule(sample.schedule),
         "cfg": sample.cfg_scale,
         "cfg_rescale": sample.cfg_rescale,
+        "color_feedback": sample.color_feedback,
         "steps": inputs.actions.len(),
         "mean_step_ms": mean_step_ms,
         "fps": fps,

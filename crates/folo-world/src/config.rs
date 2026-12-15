@@ -241,7 +241,7 @@ fn is_default_latent_channels(c: &usize) -> bool {
     *c == 3
 }
 
-fn is_false(b: &bool) -> bool {
+pub(crate) fn is_false(b: &bool) -> bool {
     !*b
 }
 

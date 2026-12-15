@@ -199,7 +199,7 @@ pub struct OmniRolloutEngine<M: OmniModel> {
 impl<M: OmniModel> OmniRolloutEngine<M> {
     /// Create an [`OmniRolloutEngine`] in eval mode with a zero-initialised context buffer.
     pub fn new(model: M, sample_cfg: SampleConfig, seed: u64) -> Result<Self> {
-        sample_cfg.validate()?;
+        sample_cfg.validate_for_codec(model.codec())?;
         model.eval();
         let device = model.device();
         let dtype = model.weight_dtype();
@@ -264,7 +264,7 @@ impl<M: OmniModel> OmniRolloutEngine<M> {
 
     /// Update the active sampling configuration.
     pub fn set_sample_config(&mut self, cfg: SampleConfig) -> Result<()> {
-        cfg.validate()?;
+        cfg.validate_for_codec(self.model.codec())?;
         self.sample_cfg = cfg;
         Ok(())
     }
@@ -586,7 +586,7 @@ impl<M: OmniModel> OmniRolloutEngine<M> {
         cfg: &SampleConfig,
         allow_cfg: bool,
     ) -> Result<OmniRolloutStep> {
-        cfg.validate()?;
+        cfg.validate_for_codec(self.model.codec())?;
         let _ng = no_grad();
         with_autocast(false, || -> Result<OmniRolloutStep> {
             let (_, _, h, w) = self.state.context.dims4()?;
@@ -628,7 +628,7 @@ impl<M: OmniModel> OmniRolloutEngine<M> {
                 cfg.num_steps as u64,
                 canonical_f32_bits(eff_cfg_scale) as u64,
                 canonical_f32_bits(cfg.context_noise_level) as u64,
-                u64::from(cfg.clamp_output),
+                u64::from(cfg.clamp_output) | (u64::from(cfg.color_feedback) << 1),
                 sched_tag,
                 sched_param_bits,
                 canonical_f32_bits(eff_cfg_rescale) as u64,

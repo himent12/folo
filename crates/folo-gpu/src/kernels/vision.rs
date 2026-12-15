@@ -23,6 +23,12 @@ kdef!(
     &[R, RW],
     Source::Static(include_str!("../shaders/letterbox_prefilter.wgsl"))
 );
+kdef!(
+    COLOR_FEEDBACK,
+    "color_feedback",
+    &[R, R, RW],
+    Source::Static(include_str!("../shaders/color_feedback.wgsl"))
+);
 kdef!(LETTERBOX, "letterbox", &[R, R, RW], Source::Generated(gen_letterbox));
 kdef!(
     DETECT,
@@ -139,6 +145,33 @@ fn check_u32_end(off: usize, len: usize, msg: &str) -> Result<usize> {
     off.checked_add(len)
         .filter(|&e| e <= u32::MAX as usize)
         .ok_or_else(|| GpuError::Limit(format!("{msg} exceeds u32")))
+}
+
+/// Clamp a predicted NCHW frame and project nearby colors toward the latest RGB context.
+pub(crate) fn color_feedback(
+    ctx: &GpuContext,
+    raw: &wgpu::Buffer,
+    history: &wgpu::Buffer,
+    out: &wgpu::Buffer,
+    [b, cc, h, w]: [usize; 4],
+    [x_off, hist_off]: [usize; 2],
+    dtype: DType,
+) -> Result<()> {
+    check_dtype(ctx, dtype, "color_feedback")?;
+    if b == 0 || h == 0 || w == 0 || cc < 3 || !cc.is_multiple_of(3) {
+        return Err(shape_err("color_feedback: expected nonempty RGB history"));
+    }
+    let hw = prod(&[h, w])?;
+    let pixels = prod(&[b, hw])?;
+    let n = prod(&[pixels, 3])?;
+    let xe = check_u32_end(x_off, n, "color_feedback: prediction range")?;
+    let he = check_u32_end(hist_off, prod(&[pixels, cc])?, "color_feedback: history range")?;
+    check_buf(raw, xe, dtype, "color_feedback prediction")?;
+    check_buf(history, he, dtype, "color_feedback history")?;
+    check_buf(out, n, dtype, "color_feedback output")?;
+    let k = ctx.kernel(&COLOR_FEEDBACK, Spec::new().f16(dtype == DType::F16))?;
+    let p = Params::new().uz(pixels)?.uz(hw)?.uz(w)?.uz(cc)?.uz(x_off)?.uz(hist_off)?;
+    ctx.dispatch(&k, &[raw, history, out], &p, ctx.grid_1d(pixels as u64, 256)?)
 }
 
 /// One image of [`letterbox_rgb8`]: canvas placement, resize taps, and prefilter factors.
@@ -506,7 +539,7 @@ pub fn upload_rgb8_hwc_to_chw_norm(
 
 /// This module's kernels, for the precompile registry (`kernels::find_def`).
 pub(crate) static DEFS: &[&KernelDef] =
-    &[&LETTERBOX_PREFILTER, &LETTERBOX, &DETECT, &U8_SCALE, &RGB8_CHW_NORM];
+    &[&LETTERBOX_PREFILTER, &LETTERBOX, &DETECT, &U8_SCALE, &RGB8_CHW_NORM, &COLOR_FEEDBACK];
 
 #[cfg(test)]
 mod tests {
