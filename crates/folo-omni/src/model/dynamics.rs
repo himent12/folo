@@ -49,6 +49,10 @@ impl UpStage {
     }
 
     fn forward(&self, x: &Tensor) -> Result<Tensor> {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(y) = super::upsample::coarse_projection(x, &self.conv)? {
+            return Ok(y);
+        }
         Ok(x.conv2d_up2x(&self.conv.weight, self.conv.bias.as_ref())?)
     }
 }
