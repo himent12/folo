@@ -79,10 +79,13 @@ pub enum ScoreRule {
     /// Center-distance-aware Confidence-Gated DFL Repulsion using `max(0, DIoU)` ([`dfl_cgr_diou_scores`]).
     #[serde(rename = "dfl-cgr-diou")]
     DflCgrDiou,
+    /// Four synchronous rounds of support and duplicate competition ([`dfl_loop_scores`]).
+    #[serde(rename = "dfl-loop")]
+    DflLoop,
 }
 
 impl ScoreRule {
-    /// CLI/JSON name (`none`, `consensus`, `elc`, `dfl-consensus`, `dfl-repulse`, `dfl-cgr`, `dfl-cgr-diou`).
+    /// CLI/JSON name of the score rule.
     pub fn as_str(self) -> &'static str {
         match self {
             ScoreRule::None => "none",
@@ -92,6 +95,7 @@ impl ScoreRule {
             ScoreRule::DflRepulse => "dfl-repulse",
             ScoreRule::DflCgr => "dfl-cgr",
             ScoreRule::DflCgrDiou => "dfl-cgr-diou",
+            ScoreRule::DflLoop => "dfl-loop",
         }
     }
 
@@ -105,6 +109,7 @@ impl ScoreRule {
                 | ScoreRule::DflRepulse
                 | ScoreRule::DflCgr
                 | ScoreRule::DflCgrDiou
+                | ScoreRule::DflLoop
         )
     }
 
@@ -117,16 +122,17 @@ impl ScoreRule {
     /// Whether this rule uses per-anchor mean 4-side DFL Shannon entropy.
     #[inline]
     pub fn wants_dfl_entropy(self) -> bool {
-        matches!(self, ScoreRule::DflRepulse | ScoreRule::DflCgr | ScoreRule::DflCgrDiou)
+        matches!(self, ScoreRule::DflRepulse | ScoreRule::DflCgr | ScoreRule::DflCgrDiou | ScoreRule::DflLoop)
     }
 
     /// Whether this rule uses per-anchor stride for cross-scale consensus.
     #[inline]
     pub fn wants_strides(self) -> bool {
-        matches!(self, ScoreRule::DflRepulse | ScoreRule::DflCgr | ScoreRule::DflCgrDiou)
+        self.wants_dfl_entropy()
     }
 }
 
+mod feedback;
 mod prefilter;
 use prefilter::{Bands, Buckets, Members};
 
@@ -326,7 +332,7 @@ pub fn dfl_consensus_scores(
 }
 
 macro_rules! def_repulse_scores {
-    ($($(#[$meta:meta])* pub fn $name:ident => ($gamma:expr, $psi:expr, $diou:expr);)*) => {
+    ($($(#[$meta:meta])* pub fn $name:ident => $rule:ident;)*) => {
         $(
             $(#[$meta])*
             #[allow(clippy::too_many_arguments)]
@@ -343,9 +349,7 @@ macro_rules! def_repulse_scores {
             ) -> Vec<f32> {
                 dfl_repulse_scores_impl(
                     (kept, boxes, repulse_boxes, scores, classes, owner, nms_iou, entropy, stride),
-                    $gamma,
-                    $psi,
-                    $diou,
+                    ScoreRule::$rule,
                 )
             }
         )*
@@ -354,13 +358,16 @@ macro_rules! def_repulse_scores {
 
 def_repulse_scores! {
     /// Power-weighted ELC with DFL Shannon entropy, cross-stride agreement, and log-survival soft repulsion.
-    pub fn dfl_repulse_scores => (DFL_REPULSE_GAMMA, 0.0, false);
+    pub fn dfl_repulse_scores => DflRepulse;
     /// Confidence-Gated DFL Repulsion (`ScoreRule::DflCgr`, docs/MODEL.md §9.4).
-    pub fn dfl_cgr_scores => (DFL_CGR_GAMMA, DFL_CGR_PSI, false);
+    pub fn dfl_cgr_scores => DflCgr;
     /// Center-distance-aware Confidence-Gated DFL Repulsion (`ScoreRule::DflCgrDiou`): identical to
     /// [`dfl_cgr_scores`] for concentric duplicate boxes, while replacing raw `IoU` with `max(0, DIoU)` in the
     /// sequential repulsion term to preserve adjacent overlapping objects in dense same-class clusters.
-    pub fn dfl_cgr_diou_scores => (DFL_CGR_GAMMA, DFL_CGR_PSI, true);
+    pub fn dfl_cgr_diou_scores => DflCgrDiou;
+    /// Recurrent score decoder. Each retained hypothesis exchanges support and inhibition with up to
+    /// eight same-class neighbors on the final boxes. Ownership and DFL calibration use the original boxes.
+    pub fn dfl_loop_scores => DflLoop;
 }
 
 type RepulseArgs<'a> = (
@@ -377,9 +384,7 @@ type RepulseArgs<'a> = (
 
 fn dfl_repulse_scores_impl(
     (kept, boxes, repulse_boxes, scores, classes, owner, nms_iou, entropy, stride): RepulseArgs<'_>,
-    gamma: f64,
-    psi: f64,
-    use_diou: bool,
+    rule: ScoreRule,
 ) -> Vec<f32> {
     assert_eq!(repulse_boxes.len(), kept.len(), "dfl_repulse_scores: repulse_boxes length mismatch");
     assert_eq!(scores.len(), boxes.len(), "dfl_repulse_scores: boxes/scores length mismatch");
@@ -432,9 +437,25 @@ fn dfl_repulse_scores_impl(
         let mut order: Vec<usize> =
             (0..n_kept).filter(|&kp| valid[kp] && repulse_boxes[kp].is_finite()).collect();
         order.sort_by_key(|&kp| classes[kept[kp]]);
+        let mut feedback = feedback::Feedback::default();
         for grp in order.chunk_by(|&a, &b| classes[kept[a]] == classes[kept[b]]) {
-            if grp.len() > 1 {
-                repulse_group(grp, repulse_boxes, &mut z, gamma, psi, use_diou);
+            if grp.len() <= 1 {
+                continue;
+            }
+            match rule {
+                ScoreRule::DflLoop => feedback.update(grp, repulse_boxes, &mut z),
+                ScoreRule::DflRepulse => {
+                    repulse_group(grp, repulse_boxes, &mut z, DFL_REPULSE_GAMMA, 0.0, false)
+                }
+                ScoreRule::DflCgr | ScoreRule::DflCgrDiou => repulse_group(
+                    grp,
+                    repulse_boxes,
+                    &mut z,
+                    DFL_CGR_GAMMA,
+                    DFL_CGR_PSI,
+                    rule == ScoreRule::DflCgrDiou,
+                ),
+                _ => unreachable!("not a DFL repulsion rule"),
             }
         }
     }

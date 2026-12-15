@@ -3,7 +3,7 @@
 use crate::boxes::Xyxy;
 use crate::fusion::{
     BoxFusion, ScoreRule, consensus_scores, dfl_cgr_diou_scores, dfl_cgr_scores, dfl_consensus_scores,
-    dfl_repulse_scores, elc_scores, fuse_boxes, fuse_boxes_sebf,
+    dfl_loop_scores, dfl_repulse_scores, elc_scores, fuse_boxes, fuse_boxes_sebf,
 };
 use crate::model::HeadMode;
 use rayon::prelude::*;
@@ -229,10 +229,11 @@ fn finish(
             let bp = bp.as_ref().map(|f| f as &dyn Fn(usize) -> [f32; 4]);
             dfl_consensus_scores(&kept, &boxes, &scores, &classes, score_owner, cfg.iou, bp)
         }
-        ScoreRule::DflRepulse | ScoreRule::DflCgr | ScoreRule::DflCgrDiou => {
+        ScoreRule::DflRepulse | ScoreRule::DflCgr | ScoreRule::DflCgrDiou | ScoreRule::DflLoop => {
             let repulse: Vec<Xyxy> = dets.iter().map(|d| d.bbox).collect();
             let (ent, st) = (by_cand(dfl.entropy, cs), by_cand(dfl.strides, cs));
             let scorer = match cfg.score {
+                ScoreRule::DflLoop => dfl_loop_scores,
                 ScoreRule::DflCgrDiou => dfl_cgr_diou_scores,
                 ScoreRule::DflCgr => dfl_cgr_scores,
                 _ => dfl_repulse_scores,

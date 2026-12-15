@@ -1565,6 +1565,10 @@ Developed strictly on the 5,000-image `train2017` `train-dev` split (both `folo-
   nearby box centers in dense scenes). Uncertain boxes (`p_m` small) no longer falsely repel nearby true detections in
   crowds, allowing `--iou 0.78` to recover additional crowded true positives while crisp confident boxes strongly
   suppress near-duplicates.
+- **`--score dfl-loop`** starts from the same calibrated logits. Each kept box exchanges support and duplicate
+  penalties with up to eight same-class neighbors on the final geometry. Four synchronous rounds update the logits,
+  with the original evidence reintroduced every round. This changes scores and their order, leaving box coordinates
+  to the selected fusion rule. See the [equations, depth comparison and COCO measurements](notes/loop-decoder.md).
 
 On the single locked 5,000-image COCO `val2017` evaluation (pycocotools-exact, 1,000 paired image bootstrap resamples,
 seed 0), `--fusion sebf --score dfl-cgr --iou 0.78 --max-det 1000` achieves:

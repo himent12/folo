@@ -138,6 +138,7 @@ fn v1_gpu_candidates_first_fusion_dfl_stats_per_class_and_mixed_overflow() {
             (BoxFusion::Dfl, ScoreRule::DflConsensus),
             (BoxFusion::Dfl, ScoreRule::DflRepulse),
             (BoxFusion::Sebf, ScoreRule::DflCgr),
+            (BoxFusion::Sebf, ScoreRule::DflLoop),
         ] {
             assert!(check(&m, &x, &format!("{dt:?} {fusion:?}+{score:?}"), fusion, score) > 0);
         }
