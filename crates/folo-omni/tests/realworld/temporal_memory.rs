@@ -4,7 +4,9 @@
 
 use crate::common;
 
-use common::{assert_bits_eq, assert_close, gpu, make_test_image, map_err, tiny_cfg, to_cpu_f32};
+use common::{
+    assert_bits_eq, assert_close, gpu, gpu_plan_lock, make_test_image, map_err, tiny_cfg, to_cpu_f32,
+};
 use folo_core::rng::Rng;
 use folo_core::testing::{GradCheck, grad_check_with};
 use folo_core::{DType, Device, Tensor, no_grad};
@@ -350,6 +352,7 @@ fn temporal_detect_300_frame_occlusion_persistence_and_fused_feedback() {
 
     // GPU eager vs GPU-planned parity with feedback_fused_neck=true & memory_horizon_steps=900.
     if let Some(dev) = gpu() {
+        let _lock = gpu_plan_lock();
         let mut gm_plan = model.clone_weights().unwrap();
         gm_plan.to_device(dev).unwrap();
         gm_plan.eval();
