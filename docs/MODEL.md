@@ -297,6 +297,15 @@ output layer. Only row 23 (head) differs between class counts. Output shapes are
 | 23 | `head` | 16, 19, 22 | Detect | in 64/128/256, c_box=64, c_cls=80 | 144 × 8400 | 464,896 | 1.869 |
 | | **total** | | | | | **2,624,064** | **6.54** |
 
+**Sharing stride-two products.** In layers 1, 3 and 5, a 2×2 output patch spans a 5×5
+input patch. The [CPU stride-two kernel](CORE.md#stride-two-inference-on-folo-n)
+uses 25 channel dot products for that patch instead of 36. At 640×640,
+using it at all three stages saves
+`11 × (80² × 16 × 32 + 40² × 64 × 64 + 20² × 128 × 128) = 180,224,000`
+multiply-accumulates before transform overhead. Traced and ordinary inference use
+the same downsampling rules. Summation order changes slightly. The benchmark
+below checks these layers with a numerical tolerance and the top-down paths bitwise.
+
 **Reusing coarse projections at inference.** At layers 13 and 16 the first 1×1 convolution sees an
 upsampled coarse map `L` and a skip map `H`. Split its weights by input channel into `A` and `B`.
 The pointwise map commutes with nearest-neighbor expansion, so the entry layer can compute

@@ -29,6 +29,18 @@ pub(crate) use pool_alloc::{alloc_filled, alloc_uninit, alloc_zeroed, recycle};
 pub use pool_alloc::{buffer_cache_bytes, clear_buffer_cache, poison_uninit, set_buffer_cache_limit};
 pub use pyramid::try_project_upcat2x;
 
+#[cfg(target_arch = "x86_64")]
+pub use conv::try_downsample_silu;
+/// The stride-two SiLU fast path requires AVX2 and FMA. Use the ordinary convolution here.
+#[cfg(not(target_arch = "x86_64"))]
+pub fn try_downsample_silu(
+    _: &crate::Tensor,
+    _: &crate::Tensor,
+    _: &crate::Tensor,
+) -> Result<Option<crate::Tensor>> {
+    Ok(None)
+}
+
 /// Run an optional SIMD fast path (`x86_64` or `wasm32 +simd128`) and return elements processed (`0` otherwise).
 macro_rules! simd_done {
     (x86: $xc:expr => $xb:expr, wasm: $wc:expr => $wb:expr $(,)?) => {{
