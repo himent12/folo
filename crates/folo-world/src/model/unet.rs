@@ -9,8 +9,8 @@ use folo_nn::{Conv2d, Conv2dConfig, FiLM, Forward, GroupNorm, Module, RoPE2d, ch
 use super::blocks::{AdaGnResBlock, BottleneckAttnBlock, CondEmbed, RewardDoneHead};
 use super::memory::SpatialMemoryCell;
 use super::{
-    BlockRopePair, VelocityOutput, WorldModel, match_dtype, prepare_spatial_memory_input,
-    validate_xt_and_context, world_to_nn_err, x1_residual_velocity, zero_conv2d,
+    BlockRopePair, VelocityOutput, VelocityRequest, WorldModel, match_dtype, prepare_spatial_memory_input,
+    validate_xt_and_context, world_to_nn_err, zero_conv2d,
 };
 use crate::codec::move_module_to;
 use crate::config::WorldModelConfig;
@@ -312,6 +312,17 @@ impl WorldModel for FlowWorldModel {
         action: &Tensor,
         memory: Option<&Tensor>,
     ) -> Result<VelocityOutput> {
+        self.forward_velocity(VelocityRequest::single(x_t, context, t, tau, action, memory))
+    }
+
+    fn predict_velocity_for_sampling(&self, req: VelocityRequest<'_>) -> Result<VelocityOutput> {
+        self.forward_velocity(req)
+    }
+}
+
+impl FlowWorldModel {
+    fn forward_velocity(&self, mut req: VelocityRequest<'_>) -> Result<VelocityOutput> {
+        let VelocityRequest { x_t, context, memory, .. } = req;
         let c_z = self.config.latent_channels;
         let (b, h, w) = validate_xt_and_context(
             x_t,
@@ -325,11 +336,9 @@ impl WorldModel for FlowWorldModel {
         )?;
 
         let ckpt = self.config.grad_checkpoint;
-        let cond = self.cond_embed.forward(t, tau, action, b)?;
+        let cond = req.condition(&self.cond_embed, b)?;
 
-        let ctx_cast = match_dtype(context, x_t.dtype())?;
-        let inp = Tensor::cat(&[x_t.clone(), ctx_cast], 1)?;
-        let mut feat = self.in_conv.forward(&inp)?;
+        let mut feat = req.stem(&self.in_conv)?;
 
         let mut skips = Vec::with_capacity(4);
         for lvl in &self.down_levels {
@@ -378,7 +387,7 @@ impl WorldModel for FlowWorldModel {
 
         let (scale, shift) = self.out_film.project(&cond)?;
         let feat = self.out_norm.forward_film_act(&feat, Some(&scale), Some(&shift), NormAct::Gelu)?;
-        let (reward, done_logits) = match &self.reward_done_head {
+        let (reward, done_logits) = match self.reward_done_head.as_ref().filter(|_| req.need_heads) {
             Some(head) => {
                 let out_tap = (self.format_spec >= crate::io::WORLD_FORMAT_SPEC).then_some(&feat);
                 let (r, d) = head.forward(&mid1, out_tap, &cond)?;
@@ -387,7 +396,7 @@ impl WorldModel for FlowWorldModel {
             None => (None, None),
         };
         let delta = self.out_conv.forward(&feat)?;
-        let velocity = x1_residual_velocity(&delta, context, x_t, t, tau, b, c_z, self.config.context_len)?;
+        let velocity = req.velocity(&delta, self.config.context_len)?;
         Ok(VelocityOutput { velocity, reward, done_logits, memory_out })
     }
 }

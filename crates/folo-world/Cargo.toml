@@ -48,3 +48,7 @@ harness = false
 [[bench]]
 name = "eval_batched"
 harness = false
+
+[[bench]]
+name = "sampling"
+harness = false

@@ -312,11 +312,22 @@ impl CondEmbed {
 
     /// Encode `(t, tau, action)` into a `[B, cond_dim]` conditioning vector.
     pub fn forward(&self, t: &Tensor, tau: &Tensor, action: &Tensor, batch: usize) -> Result<Tensor> {
-        let ht = encode_scalar_cond(t, &self.time_emb, &self.time_fc1, &self.time_fc2)?;
-        let hu = encode_scalar_cond(tau, &self.tau_emb, &self.tau_fc1, &self.tau_fc2)?;
+        let ht = self.encode_time(t)?;
+        let hu = self.encode_tau(tau)?;
         let ha = self.action.forward(action, batch)?;
-        let target_dt = ht.dtype();
-        let sum = ht.add(&match_dtype(&hu, target_dt)?)?.add(&match_dtype(&ha, target_dt)?)?;
+        self.fuse(&ht.add(&match_dtype(&hu, ht.dtype())?)?, &ha)
+    }
+
+    pub(super) fn encode_time(&self, t: &Tensor) -> Result<Tensor> {
+        encode_scalar_cond(t, &self.time_emb, &self.time_fc1, &self.time_fc2)
+    }
+
+    pub(super) fn encode_tau(&self, tau: &Tensor) -> Result<Tensor> {
+        encode_scalar_cond(tau, &self.tau_emb, &self.tau_fc1, &self.tau_fc2)
+    }
+
+    pub(super) fn fuse(&self, time_noise: &Tensor, action: &Tensor) -> Result<Tensor> {
+        let sum = time_noise.add(&match_dtype(action, time_noise.dtype())?)?;
         let h = self.out_fc1.forward(&sum)?.gelu()?;
         Ok(self.out_fc2.forward(&h)?)
     }

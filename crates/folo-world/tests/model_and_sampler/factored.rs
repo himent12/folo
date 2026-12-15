@@ -1,0 +1,95 @@
+//! Compare native sampling to full, independent forwards over the same weights and inputs.
+
+#[path = "../common/full_forward.rs"]
+mod full_forward;
+
+use folo_core::rng::Rng;
+use folo_core::testing::{GradCheck, grad_check_with};
+use folo_core::{Tensor, no_grad};
+use folo_world::{
+    DiTWorldModel, FlowWorldModel, OdeSolver, SampleConfig, TimeSchedule, WorldActionConfig, WorldModel,
+    sample_next_frame_from_noise_with_memory,
+};
+use full_forward::FullForward;
+
+use crate::common::{bits, f32s, randomize_zero_init_layers, tiny_cfg, tiny_dit_cfg};
+
+fn check(model: impl WorldModel, action: Tensor) {
+    let _guard = no_grad();
+    randomize_zero_init_layers(&model, 11, 0.04);
+    let reference = FullForward(model);
+    let mut rng = Rng::seed(99);
+    let ctx = Tensor::randn([2, 6, 8, 8], 0.0, 0.35, &mut rng);
+    let z0 = Tensor::randn([2, 3, 8, 8], 0.0, 1.0, &mut rng);
+    let mem = Tensor::randn(reference.0.memory_shape(2, [8, 8]).unwrap(), 0.0, 0.2, &mut rng);
+    for cfg in [
+        SampleConfig::new(OdeSolver::Euler, 3),
+        SampleConfig::new(OdeSolver::Midpoint, 1).with_cfg_scale(1.7),
+        // Predictor and corrected state share t but must have different stems.
+        SampleConfig::new(OdeSolver::Heun, 3)
+            .with_schedule(TimeSchedule::Shifted(2.5))
+            .with_cfg_scale(2.0)
+            .with_cfg_rescale(0.45),
+    ] {
+        let cfg = cfg.with_context_noise_level(0.17);
+        let sample = |m: &dyn WorldModel, cfg: &SampleConfig| {
+            sample_next_frame_from_noise_with_memory(m, &ctx, &action, &z0, Some(&mem), cfg).unwrap()
+        };
+        let expected = sample(&reference, &cfg);
+        let got = sample(&reference.0, &cfg);
+        if cfg.uses_cfg() {
+            // A zero-init decoder or ignored actions would make a broken CFG cache invisible.
+            let plain = sample(&reference, &cfg.with_cfg_scale(1.0));
+            assert!(bits(&plain.raw_frame) != bits(&expected.raw_frame));
+        }
+        for (label, a, b) in [
+            ("raw", got.raw_frame, expected.raw_frame),
+            ("frame", got.frame, expected.frame),
+            ("reward", got.reward.unwrap(), expected.reward.unwrap()),
+            ("done", got.done_logits.unwrap(), expected.done_logits.unwrap()),
+            ("memory", got.memory.unwrap(), expected.memory.unwrap()),
+        ] {
+            assert!(f32s(&a).iter().all(|v| v.is_finite()));
+            assert_eq!(bits(&a), bits(&b), "{label} {cfg:?}");
+        }
+    }
+}
+
+#[test]
+fn unet_discrete_history_and_memory_match_full_forwards() {
+    let cfg = tiny_cfg(8, 2, 5).with_memory_channels(4).with_reward_done(true);
+    let model = FlowWorldModel::new(cfg, &mut Rng::seed(31)).unwrap();
+    check(model, Tensor::from_slice(&[0u32, 3, 2, 1], [2, 2]).unwrap());
+}
+
+#[test]
+fn dit_continuous_history_and_memory_match_full_forwards() {
+    let mut cfg = tiny_dit_cfg(8, 2, 5).with_memory_channels(4).with_reward_done(true);
+    cfg.base.action = WorldActionConfig::Continuous { dim: 2 };
+    let model = DiTWorldModel::new(cfg, &mut Rng::seed(43)).unwrap();
+    check(model, Tensor::randn([2, 2, 2], 0.0, 0.4, &mut Rng::seed(63)));
+}
+
+#[test]
+fn differentiable_solve_matches_factored_finite_differences() {
+    let mut config = tiny_dit_cfg(8, 2, 5);
+    config.base.action = WorldActionConfig::Continuous { dim: 1 };
+    let mut rng = Rng::seed(75);
+    let model = DiTWorldModel::new(config, &mut rng).unwrap();
+    randomize_zero_init_layers(&model, 49, 0.025);
+    let ctx = Tensor::randn([1, 6, 8, 8], 0.0, 0.35, &mut rng);
+    let act = Tensor::from_slice(&[0.6f32, -0.2], [1, 2, 1]).unwrap();
+    let z0 = Tensor::randn([1, 3, 8, 8], 0.0, 1.0, &mut rng);
+    let cfg = SampleConfig::new(OdeSolver::Euler, 2).with_cfg_scale(1.5).with_context_noise_level(0.2);
+    // grad_check_with runs the analytic pass with autograd and the probes under no_grad.
+    grad_check_with(
+        |xs| {
+            Ok(folo_world::sample_next_frame_from_noise(&model, &xs[0], &xs[1], &xs[2], &cfg)
+                .unwrap()
+                .raw_frame)
+        },
+        &[ctx, act, z0],
+        &GradCheck { max_checks: 2, ..Default::default() },
+    )
+    .unwrap();
+}

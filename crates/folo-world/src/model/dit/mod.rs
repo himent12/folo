@@ -24,9 +24,9 @@ use folo_nn::{Conv2d, Conv2dConfig, FiLM, Forward, LayerNorm, Linear, Module, Ro
 use super::blocks::CondEmbed;
 use super::memory::SpatialMemoryCell;
 use super::{
-    BlockRopePair, VelocityOutput, WorldModel, impl_latent_world_model, match_dtype,
+    BlockRopePair, VelocityOutput, VelocityRequest, WorldModel, impl_latent_world_model,
     prepare_spatial_memory_input, validate_latent_vae_pair, validate_xt_and_context, world_to_nn_err,
-    x1_residual_velocity, zero_linear,
+    zero_linear,
 };
 use crate::codec::move_module_to;
 use crate::config::WorldModelConfig;
@@ -250,6 +250,17 @@ impl WorldModel for DiTWorldModel {
         action: &Tensor,
         memory: Option<&Tensor>,
     ) -> Result<VelocityOutput> {
+        self.forward_velocity(VelocityRequest::single(x_t, context, t, tau, action, memory))
+    }
+
+    fn predict_velocity_for_sampling(&self, req: VelocityRequest<'_>) -> Result<VelocityOutput> {
+        self.forward_velocity(req)
+    }
+}
+
+impl DiTWorldModel {
+    fn forward_velocity(&self, mut req: VelocityRequest<'_>) -> Result<VelocityOutput> {
+        let VelocityRequest { x_t, context, memory, t, tau, .. } = req;
         let c_z = self.config.base.latent_channels;
         let p = self.config.patch_size;
         let d = self.config.embed_dim;
@@ -280,12 +291,10 @@ impl WorldModel for DiTWorldModel {
         validate_scalar_cond("tau", tau, b)?;
 
         let ckpt = self.config.base.grad_checkpoint;
-        let cond = self.cond_embed.forward(t, tau, action, b)?;
+        let cond = req.condition(&self.cond_embed, b)?;
 
         // Patchify `[B, C_z * (1 + L), H, W] -> [B, D, H_p, W_p] -> [B, N, D]`.
-        let ctx_cast = match_dtype(context, x_t.dtype())?;
-        let inp = Tensor::cat(&[x_t.clone(), ctx_cast], 1)?;
-        let grid = self.patch_embed.forward(&inp)?;
+        let grid = req.stem(&self.patch_embed)?;
         let mut tokens = grid.reshape([b, d, n_tokens])?.transpose(1, 2)?.contiguous()?;
 
         let mid_idx = self.blocks.len().div_ceil(2);
@@ -317,7 +326,7 @@ impl WorldModel for DiTWorldModel {
         // Final AdaLN + optional reward/done head + zero-init unpatchify projection.
         let (final_scale, final_shift) = self.final_film.project(&cond)?;
         let h_final = self.final_norm.forward_adaln(&tokens, Some(&final_scale), Some(&final_shift))?;
-        let (reward, done_logits) = match &self.reward_done_head {
+        let (reward, done_logits) = match self.reward_done_head.as_ref().filter(|_| req.need_heads) {
             Some(head) => {
                 let (r, d_out) = head.forward(&h_final, &cond)?;
                 (Some(r), Some(d_out))
@@ -326,8 +335,7 @@ impl WorldModel for DiTWorldModel {
         };
         let patches = self.final_proj.forward(&h_final)?;
         let delta = unpatchify(&patches, b, c_z, h_p, w_p, p)?;
-        let velocity =
-            x1_residual_velocity(&delta, context, x_t, t, tau, b, c_z, self.config.base.context_len)?;
+        let velocity = req.velocity(&delta, self.config.base.context_len)?;
         Ok(VelocityOutput { velocity, reward, done_logits, memory_out })
     }
 }

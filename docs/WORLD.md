@@ -326,6 +326,20 @@ with `FrameNormalize::NegOneToOne` for pixel-space runs, or `LatentEpisodeCache`
   starts the ODE at `z0 = 0` instead of Gaussian noise `N(0, I)` (leaving the RNG stream untouched in
   `sample_next_frame*` and yielding seed-independent deterministic ODE trajectories in `RolloutEngine` and
   `BatchedRolloutEngine`, while caller-supplied `sample_next_frame_from_noise*` always honors `z0`).
+- **Factored velocity evaluation.** In a no-grad solve with repeated forwards, the UNet, DiT and
+  their latent wrappers share work at two scopes. For `K` evaluations and `G` branches per evaluation
+  (`1` normally, `2` with CFG), they still run the action-conditioned backbone `K × G` times.
+  - Across the solve, encode the context noise level `U(tau)` once and each action history `A(a)`
+    once, keeping separate real and null entries. Compute the residual base `(1 - tau) * c_last`
+    once in the output dtype. Predict reward and done only on the last conditioned forward.
+  - Within a CFG pair, both branches see the same `x_t` and `t`. Compute the input convolution,
+    `T(t) + U(tau)` and `max(1 - t, 0.05)` once per pair. Each branch still runs the fusion MLP on
+    `(T(t) + U(tau)) + A(a)`, preserving floating-point addition order. Heun can visit the same time
+    with a different state, so every new evaluation gets a fresh stem.
+  - [Scratch tensors](../crates/folo-world/src/model/sampling.rs) live inside a single sampler call.
+    CFG retains one extra stem activation while evaluating the pair. No model parameters or checkpoint
+    fields change. Training, differentiable solves and single-forward sampling use the ordinary path.
+    Custom `WorldModel` implementations inherit a full-forward default for `predict_velocity_for_sampling`.
 - **Zero-upload GPU execution (discrete actions):** Timesteps `t_k`, context noise `tau`, and CFG null
   actions are created with on-device `Tensor::full_with` / `Tensor::zeros_with`, initial noise `z0` is
   generated on-device via Philox `Tensor::randn_on` (or `Tensor::zeros_with` when `deterministic_init = true`),
@@ -515,6 +529,43 @@ establish a speedup over the earlier measurements.
 | FP16 1-step Euler | 1.033 | 1.072 | 0.993 | **1.033** | 968.4 |
 | FP16 3-step Euler | 3.084 | 3.272 | 3.124 | **3.124** | 320.1 |
 | FP16 2-step Midpoint | 4.157 | 4.156 | 4.200 | **4.157** | 240.6 |
+
+### Factored ODE sampling
+
+Run [the sampler benchmark](../crates/folo-world/benches/sampling.rs) with
+`cargo bench -p folo-world --bench sampling`. The [reference](../crates/folo-world/tests/common/full_forward.rs)
+calls the full model on every branch. Both graphs use the same model instance, frame history, actions,
+initial noise and schedule. The Nano UNet and Nano DiT (patch size 4) use seeded synthetic weights with
+nonzero decoder and modulation projections, 64×64 pixels, batch 1, four context frames and no recurrent
+memory. Euler takes four steps with CFG disabled. Midpoint takes two steps with CFG scale 1.8 and
+`tau = 0.12`. The Heads column indicates whether the model predicts reward and termination.
+
+On a shared Windows RTX 4080 SUPER (Vulkan, Rust 1.100.0), each time is the median of seven rounds
+of 16 plan replays, alternating which graph runs first. All 112 timed calls per graph replayed.
+GPU operations count dispatches, copies and clears from a separate eager trace. Times exclude
+warmup, input generation, readback and environment state updates.
+
+| Model | Precision | Heads | Solver | Full ms | Factored ms | Speedup | GPU operations |
+|---|---|---|---|---:|---:|---:|---:|
+| UNet-N | F32 | No | Euler × 4 | 4.794 | 4.640 | 1.033× | 706 → 658 |
+| DiT-N | F32 | No | Euler × 4 | 5.710 | 5.498 | 1.039× | 618 → 570 |
+| UNet-N | F32 | Yes | Euler × 4 | 5.212 | 4.737 | 1.100× | 778 → 676 |
+| UNet-N | F32 | Yes | Midpoint × 2 | 10.629 | 9.348 | 1.137× | 1555 → 1252 |
+| DiT-N | F32 | Yes | Euler × 4 | 6.367 | 5.655 | 1.126× | 670 → 583 |
+| DiT-N | F32 | Yes | Midpoint × 2 | 12.372 | 10.715 | 1.155× | 1339 → 1071 |
+| UNet-N | F16 | No | Euler × 4 | 4.699 | 4.586 | 1.025× | 730 → 673 |
+| DiT-N | F16 | No | Euler × 4 | 5.726 | 5.499 | 1.041× | 642 → 585 |
+| UNet-N | F16 | Yes | Euler × 4 | 5.071 | 4.658 | 1.089× | 810 → 693 |
+| UNet-N | F16 | Yes | Midpoint × 2 | 10.003 | 8.848 | 1.131× | 1619 → 1269 |
+| DiT-N | F16 | Yes | Euler × 4 | 6.227 | 5.620 | 1.108× | 698 → 599 |
+| DiT-N | F16 | Yes | Midpoint × 2 | 12.594 | 10.663 | 1.181× | 1395 → 1087 |
+
+An earlier run of the same graphs gave 1.025–1.035× for Euler without heads, 1.080–1.135× for
+Euler with heads and 1.131–1.204× for guided Midpoint with heads. The traced counts were unchanged.
+The maximum absolute difference was zero for raw and clamped frames and all enabled heads.
+These measurements test numerical agreement and sampler latency on fixed inputs. They do not
+measure trained rollout quality. Effects vary with GPU load and the fraction of time spent in
+the backbone. A single unguided Euler step has no repeated work to remove.
 
 ### Head-to-head SOTA comparison (`arena64` & `breakout64`, RTX 4080 SUPER)
 
@@ -728,6 +779,11 @@ probes; 3-run medians), comparing the pre-#977 branch of PR #976 against post-fu
 
 ## Further reading
 
+- Guo and Liu, [Reflex](https://arxiv.org/abs/2607.14695) (2026), examine timestep invariance in flow
+  policies. In FOLO the first convolution already sees the evolving frame, which limits stem reuse to a CFG pair.
+- Gupta and Pow, [Cache or Denoise Less?](https://arxiv.org/abs/2611.19709) (2026), test how schedule and
+  noise affect cross-cycle reuse. FOLO keeps the solver and its noise fixed and drops all cached values at the
+  end of each solve.
 - [crates/folo-world/README.md](../crates/folo-world/README.md): file-by-file module map.
 - [examples/world-arena/README.md](https://github.com/himent12/folo-examples/blob/main/world-arena/README.md): runnable synth → train → rollout → eval walkthrough.
 - [FORMAT.md](FORMAT.md): `.folo` `TaskKind::World` container spec.
