@@ -22,8 +22,7 @@ use crate::{
 };
 
 #[test]
-fn freeze_encoder_differential_lr_co_training_and_rectangular_vision() {
-    // 1. Differential LR groups for AdamW & MuSgd + freeze_encoder_epochs across epochs, resume & standalone steps.
+fn differential_lr_and_encoder_freeze_across_resume_and_standalone_steps() {
     let mcfg = tiny_arena_model_cfg(2, 0).with_predictive_fusion(true).with_reward_done(false);
     let model = new_model(mcfg.clone(), 3401);
     for choice in [WorldOptimizerChoice::AdamW, WorldOptimizerChoice::MuSgd] {
@@ -52,7 +51,7 @@ fn freeze_encoder_differential_lr_co_training_and_rectangular_vision() {
 
     let wdir = TestDir::new("omni-freeze-ds");
     let frun = TestDir::new("omni-freeze-run");
-    let train_ds = make_arena_world_ds(&wdir, 2, 4, true, 3402);
+    let train_ds = make_arena_world_ds(&wdir, 1, 4, true, 3402);
     let init_bits = snapshot_param_bits(&model);
     let fcfg = OmniTrainConfig {
         encoder_lr_scale: 0.5,
@@ -157,9 +156,10 @@ fn freeze_encoder_differential_lr_co_training_and_rectangular_vision() {
             assert_eq!(*a, b, "step_vision_batch mutated frozen `{n}`");
         }
     }
+}
 
-    // 2. Co-training: class mismatch rejection (including empty model.class_names), convergence,
-    //    resume reattach requirement + bit-exact resume + standalone cadence.
+#[test]
+fn auxiliary_vision_class_order_cadence_and_bit_exact_resume() {
     let (ct_wdir, ct_vdir, ct_run) =
         (TestDir::new("omni-cotrain-w"), TestDir::new("omni-cotrain-v"), TestDir::new("omni-cotrain-run"));
     let unboxed_w = make_arena_world_ds(&ct_wdir, 2, 4, false, 6101);
@@ -309,8 +309,10 @@ fn freeze_encoder_differential_lr_co_training_and_rectangular_vision() {
     t_aux.step_world_batch(&wb_u).unwrap();
     t_pl.step_world_batch(&wb_u).unwrap();
     assert_ne!(snapshot_param_bits(t_aux.model()), snapshot_param_bits(t_pl.model()));
+}
 
-    // 3. Rectangular [128, 64] VisionOnly train+val+resume + [64, 32] Joint with aux vision.
+#[test]
+fn rectangular_vision_train_val_and_resume() {
     let mk_rect_ds = |split: Split| -> Arc<dyn Dataset> {
         let mk = |w: u32, h: u32, r: [u32; 4], cls: u32| {
             let mut img = Image::new(w, h, [20, 25, 30]);
@@ -367,15 +369,18 @@ fn freeze_encoder_differential_lr_co_training_and_rectangular_vision() {
         .unwrap();
     assert_eq!(ep2.train_loss.det.to_bits(), ref_s.epoch_reports[1].train_loss.det.to_bits());
     assert_eq!(ep2.val_det_loss.unwrap().to_bits(), ref_s.epoch_reports[1].val_det_loss.unwrap().to_bits());
+}
 
+#[test]
+fn rectangular_joint_with_auxiliary_vision() {
     let aux_dir = TestDir::new("omni-rect-aux");
     write_world_synth(
         &WorldSynthConfig {
             environment: "arena".into(),
-            episodes: 2,
+            episodes: 1,
             val_fraction: 0.0,
             resolution: [64, 32],
-            max_steps: 6,
+            max_steps: 4,
             include_boxes: true,
             seed: 901,
             ..WorldSynthConfig::default()

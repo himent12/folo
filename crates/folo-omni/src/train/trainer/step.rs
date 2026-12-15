@@ -231,7 +231,7 @@ impl OmniTrainer {
         let use_teacher_cache = self.cfg.objective.shortcut_consistency_weight > 0.0
             && self.cfg.objective.flow_straightness_weight > 0.0;
         let vision_teacher = self.vision_teacher.as_ref();
-        let (total, tensors, step_pseudo_boxes) = if self.cfg.bptt_steps > 1 {
+        let (total, tensors, step_pseudo_boxes, step_sf_replacements) = if self.cfg.bptt_steps > 1 {
             let bptt_owned;
             let bptt_batch = if batch.frames.is_empty() && !batch.frames_u8.is_empty() {
                 let mcfg = self.model.config();
@@ -316,7 +316,10 @@ impl OmniTrainer {
             } else {
                 (None, None, 1.0, 0)
             };
+            let mut sf_replacements = 0u64;
             if let Some(ref chain) = sf_chain {
+                sf_replacements =
+                    chain.masks.iter().flat_map(|m| m.iter()).filter(|&&v| v > 0.0).count() as u64;
                 unpacked.ctx = apply_self_forcing(
                     &self.model,
                     &unpacked.ctx,
@@ -358,11 +361,15 @@ impl OmniTrainer {
                     rng,
                 )?
             };
-            (tensors.total.clone(), tensors, pseudo_gen)
+            (tensors.total.clone(), tensors, pseudo_gen, sf_replacements)
         };
         if step_pseudo_boxes > 0 {
             self.teacher_pseudo_boxes_generated =
                 self.teacher_pseudo_boxes_generated.saturating_add(step_pseudo_boxes);
+        }
+        if step_sf_replacements > 0 {
+            self.self_forcing_replacements =
+                self.self_forcing_replacements.saturating_add(step_sf_replacements);
         }
 
         if self.cfg.device.is_cpu() {
