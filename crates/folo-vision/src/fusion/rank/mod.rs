@@ -16,6 +16,7 @@ const SENDERS: usize = 24;
 const FLOOR: f32 = 0.002;
 const FULL: f32 = 0.01;
 const BOUND: f32 = 1.5;
+const FEATURE_CEILING: f32 = 0.999999;
 const FEATURES: usize = 25;
 
 #[derive(Clone, Copy, Default)]
@@ -53,8 +54,8 @@ fn usable(b: &Xyxy) -> bool {
     b.is_finite() && b.width() > 0. && b.height() > 0. && b.area().is_normal()
 }
 
-fn logit(s: f32) -> f32 {
-    let q = s.clamp(1e-8, 0.999999);
+fn feature_logit(s: f32) -> f32 {
+    let q = s.clamp(1e-8, FEATURE_CEILING);
     (q / (1. - q)).ln()
 }
 
@@ -120,9 +121,9 @@ impl RankInput<'_> {
         }
         let (e, cross) = (entropy / mass, other / mass);
         let support = power.min(10.).ln();
-        let prior = logit(s) + 0.7 * (support - 3f32.ln()) - 0.55 * (e - 1.5) + 0.3 * cross;
+        let prior = feature_logit(s) + 0.7 * (support - 3f32.ln()) - 0.55 * (e - 1.5) + 0.3 * cross;
         let (w, ht) = (b.width().max(1.), b.height().max(1.));
-        let z = logit(p);
+        let z = feature_logit(p);
         let mut x = [0.; FEATURES];
         x[..15].copy_from_slice(&[
             s,
@@ -141,11 +142,11 @@ impl RankInput<'_> {
             support - square.ln(),
             1. - overlap(b, area, &self.boxes[k]),
         ]);
-        x[15..].copy_from_slice(&self.neighbors(i, p, senders));
+        x[15..].copy_from_slice(&self.neighbors(i, p, senders)?);
         x.iter().all(|v| v.is_finite()).then_some(x)
     }
 
-    fn neighbors(&self, i: usize, p: f32, senders: &Sources) -> [f32; 10] {
+    fn neighbors(&self, i: usize, p: f32, senders: &Sources) -> Option<[f32; 10]> {
         let b = &self.fused[i];
         let (w, h) = (b.width().max(1.), b.height().max(1.));
         let mut same = SameClass::default();
@@ -167,7 +168,11 @@ impl RankInput<'_> {
                 let separated = q * (shape * (1. - 2. * d).max(0.).sqrt());
                 let vote = (q / p).min(1.);
                 same.similar = same.similar.max(separated);
-                same.local = same.local.max(separated / (1. + dist2 / (8. * (w * h + cw * ch))));
+                let local = separated / (1. + dist2 / (8. * (w * h + cw * ch)));
+                if !local.is_finite() {
+                    return None;
+                }
+                same.local = same.local.max(local);
                 same.overlap = same.overlap.max(d * vote);
                 same.strength = same.strength.max(d * q.sqrt() * vote);
                 same.mass += q * d2;
@@ -180,7 +185,7 @@ impl RankInput<'_> {
                 other.rival = other.rival.max(pressure);
             }
         }
-        [
+        Some([
             same.similar,
             same.overlap,
             same.strength,
@@ -191,7 +196,7 @@ impl RankInput<'_> {
             same.competition.ln_1p(),
             other.rival,
             same.rival,
-        ]
+        ])
     }
 }
 
@@ -231,7 +236,11 @@ fn readout(features: [f32; FEATURES]) -> f32 {
     for (u, w) in hidden.into_iter().zip(OUTPUT) {
         correction += w * u / (1. + (-u).exp());
     }
-    let fade = ((features[1] - FLOOR) / (FULL - FLOOR)).min(1.);
-    let log_odds = features[2] + fade * correction.clamp(-BOUND, BOUND);
-    branch_safe_sigmoid(log_odds as f64) as f32
+    let p = features[1];
+    let fade = ((p - FLOOR) / (FULL - FLOOR)).min(1.);
+    let delta = fade * correction.clamp(-BOUND, BOUND);
+    // Feature clipping must not move the starting probability. Reuse the
+    // feature logit whenever it is exact. Only the upper tail can be clipped.
+    let base = if p > FEATURE_CEILING { (p / (1. - p)).ln() } else { features[2] };
+    branch_safe_sigmoid(f64::from(base + delta)) as f32
 }

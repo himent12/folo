@@ -40,8 +40,10 @@ Missing entropy or stride data leaves the loop scores intact. The readout skips
 invalid clusters and probabilities at or below 0.002. Between 0.002 and 0.01,
 the correction turns on linearly. Inputs are centered, scaled and clipped to
 [−3, 3]. The learned correction is clipped to ±1.5 before the fade and added
-to the loop logit. This is a ranking score. Assess its operating threshold on
-your own data before deploying it.
+to the unclipped loop logit before rounding the output probability to F32.
+The logit features for raw and loop scores use inputs clipped to
+[1e−8, 0.999999]. A loop score equal to one stays unchanged. Assess this
+ranking score's operating threshold on your own data before deploying it.
 
 ## Learning and folding the readout
 
@@ -57,7 +59,8 @@ score order match predictions to unused same-class ground truth independently
 at IoUs 0.50, 0.55, …, 0.95. Each ground-truth instance carries ten occupancy
 bits. For a candidate, walk its possible matches in descending IoU, taking
 only available bits. A crowd region covering at least half the prediction
-excludes an unmatched detection from training. Retain scores ≥0.01. Combining
+excludes a detection from training if it fails to match at IoU 0.50, even
+if a higher threshold yields a match. Retain scores ≥0.01. Combining
 multi-label candidates above 0.001 with single-label candidates above 0.10
 produced 1,176,587 and 238,150 rows respectively.
 

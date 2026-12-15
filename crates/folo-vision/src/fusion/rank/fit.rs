@@ -112,6 +112,8 @@ fn targets(input: &RankInput<'_>, p: &[f32], meta: &ImageMeta, truth: &[Truth]) 
 }
 
 struct Candidate {
+    // candidate_dump writes pairs in (anchor, class) order.
+    order: usize,
     bbox: Xyxy,
     class: u32,
     score: f32,
@@ -124,7 +126,7 @@ fn candidates(anchors: &[u8], pairs: &[u8], single: bool) -> Vec<Candidate> {
     let word = |buf: &[u8], i: usize| u32::from_le_bytes(buf[i * 4..i * 4 + 4].try_into().unwrap());
     let mut rows = Vec::new();
     let mut previous = None;
-    for pair in pairs.as_chunks::<12>().0 {
+    for (order, pair) in pairs.as_chunks::<12>().0.iter().enumerate() {
         let local = word(pair, 0) as usize;
         let a = &anchors[local * 76 * 4..];
         let f = |i| f32::from_bits(word(a, i));
@@ -143,6 +145,7 @@ fn candidates(anchors: &[u8], pairs: &[u8], single: bool) -> Vec<Candidate> {
         };
         let logits: [f32; 64] = std::array::from_fn(|i| f(i + 12));
         rows.push(Candidate {
+            order,
             bbox: Xyxy::from_array(std::array::from_fn(|i| f(i + 4))),
             class: word(pair, 1),
             score,
@@ -151,11 +154,36 @@ fn candidates(anchors: &[u8], pairs: &[u8], single: bool) -> Vec<Candidate> {
             precision: side_precisions(&logits, 16, stride),
         });
     }
-    if rows.len() > 30000 {
-        rows.sort_by(|a, b| b.score.total_cmp(&a.score));
-        rows.truncate(30000);
-    }
+    cap(&mut rows, 30_000);
     rows
+}
+
+// Match nms::cap_candidates, including tie breaking and order after truncation.
+fn cap(rows: &mut Vec<Candidate>, limit: usize) {
+    if rows.len() > limit {
+        rows.select_nth_unstable_by(limit, |a, b| b.score.total_cmp(&a.score).then(a.order.cmp(&b.order)));
+        rows.truncate(limit);
+        rows.sort_unstable_by_key(|r| r.order);
+    }
+}
+
+#[test]
+fn capped_rows_keep_the_earliest_tie_and_restore_anchor_order() {
+    let mut rows: Vec<_> = [0.3, 0.2, 0.3, 0.8]
+        .into_iter()
+        .enumerate()
+        .map(|(order, score)| Candidate {
+            order,
+            score,
+            class: 0,
+            bbox: Xyxy::new(0., 0., 1., 1.),
+            stride: 8.,
+            entropy: 0.,
+            precision: [1.; 4],
+        })
+        .collect();
+    cap(&mut rows, 2);
+    assert_eq!(rows.iter().map(|r| r.order).collect::<Vec<_>>(), [0, 3]);
 }
 
 fn export_image(

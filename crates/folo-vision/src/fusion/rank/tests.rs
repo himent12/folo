@@ -80,11 +80,11 @@ fn ambiguity_and_shape_evidence_read_only_frozen_senders() {
     };
     let p = [0.5, 0.5, 0.7, 0.9];
     let senders = Sources::select(&boxes, &p);
-    let x = input.neighbors(0, p[0], &senders);
+    let x = input.neighbors(0, p[0], &senders).unwrap();
     assert_eq!(x[0], 0.7); // separate same-class shape
     assert_eq!(x[3], 0.5f32.ln_1p()); // one overlapping different-class prediction
     assert_eq!(x[8], 0.5);
-    assert_eq!(input.neighbors(3, p[3], &senders), [0.; 10]);
+    assert_eq!(input.neighbors(3, p[3], &senders), Some([0.; 10]));
     let expected = std::array::from_fn(|i| readout(input.features(i, p[i], &senders).unwrap()));
     let mut refined = p;
     input.refine(&mut refined);
@@ -118,9 +118,44 @@ fn bounded_logit_update_fades_for_weak_detections() {
             assert_eq!(before, after);
         } else {
             let fade = ((before - FLOOR) / (FULL - FLOOR)).min(1.);
+            let logit = |p: f32| (p / (1. - p)).ln();
             assert!((logit(before) - logit(after)).abs() <= BOUND * fade + 1e-5);
         }
     }
+}
+
+#[test]
+fn near_certain_cluster_updates_the_unclipped_loop_logit() {
+    let boxes = [rect(0.); 80];
+    let scores = [1.; 80];
+    let classes = [0; 80];
+    let h: Option<&dyn Fn(usize) -> f32> = Some(&|_| 0.);
+    let st: Option<&dyn Fn(usize) -> f32> = Some(&|_| 8.);
+    let p = dfl_loop_scores(&[0], &boxes, &boxes[..1], &scores, &classes, None, 0.78, h, st)[0];
+    let q = dfl_rank_scores(&[0], &boxes, &boxes[..1], &scores, &classes, None, 0.78, h, st)[0];
+    assert!(p > FEATURE_CEILING && p < 1. && q < p, "{p} -> {q}");
+    let odds = |x: f32| f64::from(x) / (1. - f64::from(x));
+    assert!((odds(q) / odds(p)).ln().abs() <= f64::from(BOUND));
+}
+
+#[test]
+fn overflow_in_relative_distance_preserves_the_loop_score() {
+    let boxes = [Xyxy::new(-1e19, 0., 0., 1e19), Xyxy::new(0., 0., 1e19, 1e19)];
+    let members = Members::new(&[0, 1], &[0, 0], false, &[0, 1]);
+    let input = RankInput {
+        kept: &[0, 1],
+        boxes: &boxes,
+        fused: &boxes,
+        scores: &[0.8, 0.7],
+        classes: &[0, 0],
+        members: &members,
+        entropy: &|_| 0.7,
+        stride: &|_| 8.,
+    };
+    let mut p = [0.8, 0.7];
+    assert!(input.neighbors(0, p[0], &Sources::select(&boxes, &p)).is_none());
+    input.refine(&mut p);
+    assert_eq!(p, [0.8, 0.7]);
 }
 
 #[test]
