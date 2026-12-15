@@ -32,6 +32,7 @@ use crate::uncertainty::surprise::{
 use crate::uncertainty::{FusionReliabilityPolicy, OmniCalibration, PredictiveUncertainty};
 
 use super::OmniModel;
+use super::cut_guard::{SceneCutEvent, SceneCutGuardConfig, StreamCutGuard};
 use super::helpers::{
     PreparedPriorTag, PrevN3Tag, check_wasm_gpu_readback, encode_single_frame, ensure_tight_dense,
     make_prepared_prior_tag,
@@ -197,6 +198,7 @@ pub struct TemporalDetectEngine<M: OmniModel> {
     pub(super) surprise_tracker: SurpriseTracker,
     pub(super) initialized: bool,
     pub(super) frame_index: u64,
+    pub(super) cut_guard: StreamCutGuard,
 }
 
 impl<M: OmniModel> TemporalDetectEngine<M> {
@@ -247,6 +249,7 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
             surprise_tracker: SurpriseTracker::new(),
             initialized: false,
             frame_index: 0,
+            cut_guard: StreamCutGuard::disabled(),
         })
     }
 
@@ -345,6 +348,32 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
     /// Update the incoming-frame resize policy for arbitrary-resolution video streams.
     pub fn set_resize_policy(&mut self, policy: OmniResizePolicy) {
         self.resize_policy = policy;
+    }
+
+    /// Builder-style setter validating and enabling/configuring the opt-in streaming scene-cut guard.
+    pub fn with_scene_cut_guard(mut self, cfg: SceneCutGuardConfig) -> Result<Self> {
+        self.set_scene_cut_guard(cfg)?;
+        Ok(self)
+    }
+
+    /// Validate and update the active [`SceneCutGuardConfig`].
+    pub fn set_scene_cut_guard(&mut self, cfg: SceneCutGuardConfig) -> Result<()> {
+        self.cut_guard.set_config(cfg)
+    }
+
+    /// Active [`SceneCutGuardConfig`].
+    pub fn scene_cut_guard_config(&self) -> &SceneCutGuardConfig {
+        self.cut_guard.config()
+    }
+
+    /// Scene-cut event triggered on the most recent committed step, if any.
+    pub fn last_scene_cut(&self) -> Option<SceneCutEvent> {
+        self.cut_guard.last_cut()
+    }
+
+    /// Total automatic scene-cut resets triggered since creation or the last manual [`Self::reset`].
+    pub fn scene_cut_count(&self) -> usize {
+        self.cut_guard.cut_count()
     }
 
     builder_setters! {
@@ -563,6 +592,7 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
         detections: Vec<Detection>,
         used_prior: bool,
         prev_action_supplied: bool,
+        reset_stream_state: bool,
         uncertainty: Option<PredictiveUncertainty>,
         frame_index: u64,
     ) -> Result<TemporalDetectOutput> {
@@ -601,14 +631,14 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
             .persistence
             .as_mut()
             .map(|bank| {
-                if frame_index == 0 {
+                if reset_stream_state {
                     bank.reset();
                 }
                 bank.update(&detections, frame_index, [img_h, img_w])
             })
             .unwrap_or_default();
         let tracks = self.step_tracker(
-            frame_index == 0,
+            reset_stream_state,
             prev_action_supplied,
             &detections,
             &prior_out.anticipated_detections,
@@ -626,29 +656,16 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
         })
     }
 
-    /// Reset the stream on `initial_frame` (frame 0): detects without a prior, initializes the
-    /// rolling context ring, and (when `emit_anticipated` is `true`) computes the initial
-    /// `pending_prior` and `anticipated_detections`.
-    pub fn reset(&mut self, initial_frame: &Image, seed: u64) -> Result<TemporalDetectOutput> {
+    fn run_cold_start_frame(
+        &mut self,
+        prepared_frame: &Image,
+        seed: u64,
+        frame_index: u64,
+        caller: &str,
+    ) -> Result<TemporalDetectOutput> {
         let device = self.rollout.device();
         let dtype = self.rollout.dtype();
-        check_wasm_gpu_readback(device, "TemporalDetectEngine::reset")?;
-
-        let target_wh = self.rollout.omni_model().config().image_size;
-        let (prepared_frame, lb) = prepare_frame_for_policy(
-            initial_frame,
-            target_wh,
-            self.resize_policy,
-            "TemporalDetectEngine::reset",
-        )?;
-
-        let frame_latent = encode_single_frame(
-            self.rollout.model(),
-            &prepared_frame,
-            device,
-            dtype,
-            "TemporalDetectEngine::reset",
-        )?;
+        let frame_latent = encode_single_frame(self.rollout.model(), prepared_frame, device, dtype, caller)?;
 
         let _ng = no_grad();
         with_autocast(false, || -> Result<TemporalDetectOutput> {
@@ -657,7 +674,7 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
             let pixel_hw = [img_h, img_w];
 
             let frame_percept = if omni.config().pixel_perception {
-                image_to_neg_one_tensor(&prepared_frame, device, dtype)?
+                image_to_neg_one_tensor(prepared_frame, device, dtype)?
             } else {
                 frame_latent.clone()
             };
@@ -695,24 +712,42 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
                 &self.reliability_policy,
                 &mut self.surprise_tracker,
                 &neck_raw,
-                &prepared_frame,
+                prepared_frame,
             )?;
-            let mut out = self.finish_eager_step(
+            self.finish_eager_step(
                 &neck_raw,
                 prepared_prior,
                 candidate_state,
                 detections,
                 false,
                 false,
+                true,
                 uncertainty,
-                0,
-            )?;
-            self.last_letterbox = lb;
-            unmap_detections(&mut out.detections, lb.as_ref());
-            unmap_detections(&mut out.anticipated_detections, lb.as_ref());
-            self.initialized = true;
-            Ok(out)
+                frame_index,
+            )
         })
+    }
+
+    /// Reset the stream on `initial_frame` (frame 0): detects without a prior, initializes the
+    /// rolling context ring, clears any scene-cut history/counters, and (when `emit_anticipated`
+    /// is `true`) computes the initial `pending_prior` and `anticipated_detections`.
+    pub fn reset(&mut self, initial_frame: &Image, seed: u64) -> Result<TemporalDetectOutput> {
+        check_wasm_gpu_readback(self.rollout.device(), "TemporalDetectEngine::reset")?;
+        let target_wh = self.rollout.omni_model().config().image_size;
+        let (prepared_frame, lb) = prepare_frame_for_policy(
+            initial_frame,
+            target_wh,
+            self.resize_policy,
+            "TemporalDetectEngine::reset",
+        )?;
+        let guard_init = self.cut_guard.prepare_reset(initial_frame)?;
+        let mut out = self.run_cold_start_frame(&prepared_frame, seed, 0, "TemporalDetectEngine::reset")?;
+        self.last_letterbox = lb;
+        unmap_detections(&mut out.detections, lb.as_ref());
+        unmap_detections(&mut out.anticipated_detections, lb.as_ref());
+        self.initialized = true;
+        self.cut_guard.commit_reset(initial_frame, guard_init);
+        Ok(out)
     }
 
     /// Process the next real observed `frame` (with optional `prev_action` that led from the
@@ -741,6 +776,23 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
         let prev_action_tensor =
             prev_action.map(|act| self.rollout.prepare_action_tensor(act, use_history)).transpose()?;
 
+        let next_frame_index = self.frame_index + 1;
+        let cut_eval = self.cut_guard.evaluate_at(frame, next_frame_index)?;
+        if cut_eval.is_cut() {
+            let seed = self.rollout.state().seed;
+            let mut out = self.run_cold_start_frame(
+                &prepared_frame,
+                seed,
+                next_frame_index,
+                "TemporalDetectEngine::detect_next",
+            )?;
+            self.last_letterbox = lb;
+            unmap_detections(&mut out.detections, lb.as_ref());
+            unmap_detections(&mut out.anticipated_detections, lb.as_ref());
+            self.cut_guard.commit(frame, cut_eval);
+            return Ok(out);
+        }
+
         let mut out = if !device.is_cpu()
             && self.plans_enabled.load(Ordering::Relaxed)
             && crate::model::fast_infer::can_use_gpu_candidate_decode(
@@ -758,6 +810,7 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
         self.last_letterbox = lb;
         unmap_detections(&mut out.detections, lb.as_ref());
         unmap_detections(&mut out.anticipated_detections, lb.as_ref());
+        self.cut_guard.commit(frame, cut_eval);
         Ok(out)
     }
 
@@ -907,6 +960,7 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
                 detections,
                 used_prior,
                 prev_action_tensor.is_some(),
+                false,
                 uncertainty,
                 next_frame_index,
             )

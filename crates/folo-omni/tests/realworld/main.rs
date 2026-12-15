@@ -13,6 +13,7 @@ mod omni_tracker;
 mod resolution_scaling;
 mod risk_averse_planner;
 mod sample_efficiency;
+mod scene_cut_guard;
 mod teacher_distill;
 mod temporal_memory;
 mod tiled_detect;

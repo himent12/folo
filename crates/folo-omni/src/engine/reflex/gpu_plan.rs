@@ -30,6 +30,7 @@ impl OmniReflexRunner {
         model: &M,
         ac: Option<&OmniActorCritic>,
         frame: &Image,
+        clear_temporal: bool,
     ) -> Result<Option<ReflexOutput>> {
         let omni = model.omni_model();
         let device = omni.device();
@@ -66,8 +67,8 @@ impl OmniReflexRunner {
         let eff_iou_alpha = if use_iou { self.iou_alpha } else { 0.0 };
         let anchors_t = cached_omni_anchors_tensor(device, pixel_hw, strides)?;
 
-        let stale_prior = self.is_prior_stale(omni);
-        let prior_in = if stale_prior {
+        let stale_prior = !clear_temporal && self.is_prior_stale(omni);
+        let prior_in = if clear_temporal || stale_prior {
             None
         } else {
             self.resolve_prior_input(omni, device, dtype, h_percept, w_percept)?
@@ -82,10 +83,10 @@ impl OmniReflexRunner {
         )?;
         let use_reliability_gate = rel_params.is_some();
         let emit_no_prior_obs = self.reliability_policy.enabled && !use_reliability_gate;
-        let mem_in = self.resolve_memory_input(omni, ac, device, dtype, h_dyn, w_dyn)?;
+        let mem_in = self.resolve_memory_input(omni, ac, device, dtype, h_dyn, w_dyn, clear_temporal)?;
         let context_len = omni.config().context_len;
         let has_ac = ac.is_some();
-        let prev_n3_in = if has_ac {
+        let prev_n3_in = if has_ac && !clear_temporal {
             self.resolve_prev_n3_input(omni, device, dtype, h_percept, w_percept)?
         } else {
             None
@@ -347,6 +348,16 @@ impl OmniReflexRunner {
             &mut self.surprise_tracker,
             frame_energy,
         )?;
+        if clear_temporal {
+            self.cached_prior = None;
+            self.cached_memory = None;
+            self.prev_n3 = None;
+            self.prior_age_frames = 0;
+            self.surprise_tracker.reset();
+            if let Some(ref mut trk) = self.tracker {
+                trk.reset();
+            }
+        }
         let tracks = self
             .tracker
             .as_mut()

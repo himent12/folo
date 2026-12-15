@@ -19,6 +19,7 @@
 //!   antithetic and Gram-Schmidt orthogonalized Gaussian ensembles in a single batched pass.
 
 pub mod batched;
+pub mod cut_guard;
 pub mod diverse_rollout;
 pub(crate) mod helpers;
 pub mod multimodal;
@@ -44,6 +45,7 @@ use crate::model::fast_infer::host_tensor_to_f32_vec;
 use crate::model::{ActionForecastSampling, FoloOmniModel, FuturePyramid, LatentOmniModel};
 
 pub use batched::{BatchedOmniRolloutEngine, BatchedOmniState, BatchedOmniStep, BatchedPriorMode};
+pub use cut_guard::{CutEvaluation, SceneCutEvent, SceneCutGuardConfig, StreamCutGuard};
 pub use diverse_rollout::{
     DiverseFutureConfig, DiverseFutureMetrics, DiverseFutureResult, DiverseNoiseStrategy,
     sample_diverse_futures, sample_diverse_noise,
