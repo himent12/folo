@@ -1,0 +1,8 @@
+//! Integration tests for the specialized Omni benchmark suites.
+
+mod autonomous;
+mod calibration;
+mod generalization;
+mod long_memory;
+mod readiness;
+mod tracker_h2h;

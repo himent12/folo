@@ -3,7 +3,7 @@
 //! `BatchedOmniRolloutEngine`, `TemporalDetectEngine`), `.folo` persistence, and deterministic
 //! training convergence.
 
-mod common;
+use crate::common;
 
 use common::{
     assert_bits_eq, assert_close, assert_named_tensors_close, cont_space, disc_space, make_arena_world_ds,

@@ -3,7 +3,7 @@
 //! - Training-only MixStyle feature jitter wiring inside `OmniObjective` (pixel & latent models,
 //!   exact bit-identity when `feature_style_jitter_prob == 0.0`, eval isolation, and finite gradients).
 
-mod common;
+use crate::common;
 
 use common::{assert_bits_eq, perturb_zero_inits, tiny_cfg, to_cpu_f32};
 use folo_core::rng::Rng;

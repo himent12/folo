@@ -1,0 +1,15 @@
+//! Real-world integration tests for FOLO-Omni.
+
+#[path = "../common/mod.rs"]
+mod common;
+
+mod causal_autonomous;
+mod generalization_invariance;
+mod nonsquare_aspect;
+mod omni_tracker;
+mod resolution_scaling;
+mod risk_averse_planner;
+mod sample_efficiency;
+mod teacher_distill;
+mod temporal_memory;
+mod uncertainty;
