@@ -11,7 +11,23 @@ impl SampleConfig {
     /// Validate the solver and ensure any RGB feedback is compatible with this codec.
     pub fn validate_for_codec(&self, codec: &dyn crate::SpatialCodec) -> Result<()> {
         self.validate()?;
-        if self.color_feedback && (!codec.is_pixel_identity() || codec.latent_channels() != 3) {
+        if self.color_feedback {
+            Self::check_rgb(codec.is_pixel_identity(), codec.latent_channels())?;
+        }
+        Ok(())
+    }
+
+    /// Check sampling compatibility before constructing a trainer or loading a codec.
+    pub fn validate_for_model(&self, model: &crate::WorldModelConfig) -> Result<()> {
+        self.validate()?;
+        if self.color_feedback {
+            Self::check_rgb(!model.latent_space, model.latent_channels)?;
+        }
+        Ok(())
+    }
+
+    fn check_rgb(pixel_identity: bool, channels: usize) -> Result<()> {
+        if !pixel_identity || channels != 3 {
             return Err(WorldError::Invalid("color feedback requires an RGB pixel model".into()));
         }
         Ok(())

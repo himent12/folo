@@ -447,6 +447,10 @@ of each solve. The corrected frame becomes the next observation. This is
 an experiment for clamped RGB pixel models under inference, disabled by
 default. It needs the most recent frame already in the context and
 introduces no additional learned parameters or model evaluations.
+World and Omni reject incompatible training configurations before
+training begins, including latent models with three channels. The
+setting applies to validation rollouts and leaves the training loss
+unchanged.
 
 A design concern is the error caused by reusing old information in a
 moving region. [MotionCache](https://arxiv.org/abs/2605.01725) and

@@ -423,7 +423,9 @@ corrected frame moves through the shared context. This option defaults to
 off and cannot be used with a latent model or `--vae`. It does not change
 how a detector scores boxes. A multi-future forecast returns the
 corrected RGB frames with either detection source. Its spread statistic
-still compares raw solver endpoints.
+still compares raw solver endpoints. When enabled in the training
+configuration, one-step pixel validation checks the raw endpoint for
+non-finite values and scores the corrected frame.
 
 Use a pixel-space checkpoint and tightly packed RGB24 video at its
 native width and height. For example, from a POSIX shell

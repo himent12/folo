@@ -217,10 +217,22 @@ pub(super) fn load_omni_model(
     device: Device,
     command: &str,
 ) -> Result<(LoadedOmniModel, OmniWeightsMeta), CliError> {
+    load_omni_model_checked(path, vae, device, command, |_| Ok(()))
+}
+
+/// Run command-specific metadata checks before suggesting a VAE for a latent model.
+fn load_omni_model_checked(
+    path: &Path,
+    vae: Option<&Path>,
+    device: Device,
+    command: &str,
+    check: impl FnOnce(&OmniWeightsMeta) -> Result<(), CliError>,
+) -> Result<(LoadedOmniModel, OmniWeightsMeta), CliError> {
     if let Some(vae_path) = vae {
         check_non_empty_path("--vae", vae_path)?;
     }
     let (model, meta, extra) = load_omni_model_any_with_extra(path, device)?;
+    check(&meta)?;
     check_omni_vae_presence(path, &meta, vae)?;
     let loaded = match vae {
         Some(vae_path) => LoadedOmniModel::Latent(attach_omni_vae(model, path, &extra, vae_path, command)?),

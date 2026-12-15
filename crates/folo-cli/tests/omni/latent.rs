@@ -177,6 +177,17 @@ fn omni_latent_vae_detect_rollout_plan_bench_and_guards() {
         cmd_err(prefix, flags, 2, "invalid_config");
     }
 
+    let err = cmd_err(
+        &["omni", "rollout", "--model", lm, "--image", img_s],
+        "--color-feedback --horizon 1 --device cpu",
+        2,
+        "invalid_config",
+    );
+    assert!(
+        err["message"].as_str().unwrap().contains("--color-feedback requires an RGB pixel model"),
+        "{err}"
+    );
+
     // 6. Passing `--vae` for a pixel checkpoint is rejected with `invalid_config` on all 4 commands.
     for (prefix, flags) in [
         (&["omni", "detect", "--model", pm, "--vae", vs, "--image", img_s][..], "--device cpu"),

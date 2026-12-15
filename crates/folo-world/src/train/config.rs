@@ -203,7 +203,7 @@ impl WorldTrainConfig {
     pub fn validate(&self) -> Result<()> {
         self.model.validate()?;
         self.flow.validate()?;
-        self.sample.validate()?;
+        self.sample.validate_for_model(&self.model)?;
         check_pos_usize(self.epochs as usize, "epochs")?;
         check_pos_usize(self.batch_size, "batch_size")?;
         check_finite_pos_f64(self.lr0, "lr0")?;
