@@ -50,6 +50,8 @@ the reported `imgsz`.
    at IoU of at least 0.375. An exact tie goes to the earlier candidate.
    Keep only positive matches in which the choice is mutual.
 3. Process links from largest to smallest `IoU⁴ × sqrt(score₁ × score₂)`.
+   Compute the affinity and sort it in F64 so that very small scores do
+   not underflow when multiplied, even when the confidence cutoff is zero.
    Break ties by the two endpoint IDs, each ordered by view then rank.
    Merge two groups only when they have no view in common. The strongest
    links get priority when two nearby instances compete. A group can

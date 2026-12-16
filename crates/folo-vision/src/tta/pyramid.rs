@@ -14,7 +14,7 @@ type Group = [u8; VIEWS];
 type Observations<'a> = [&'a [Detection]; VIEWS];
 
 struct Edge {
-    confidence: f32,
+    confidence: f64,
     a: u16,
     b: u16,
 }
@@ -30,8 +30,11 @@ fn edges(views: Observations<'_>) -> Vec<Edge> {
         for b in a + 1..VIEWS {
             for_each_pair(views[a], views[b], |i, j| {
                 let (x, y) = (&views[a][i], &views[b][j]);
+                // A zero cutoff can admit scores whose product underflows in F32.
+                let overlap = f64::from(box_iou(&x.bbox, &y.bbox));
+                let score = (f64::from(x.score) * f64::from(y.score)).sqrt();
                 edges.push(Edge {
-                    confidence: fourth(box_iou(&x.bbox, &y.bbox)) * (x.score * y.score).sqrt(),
+                    confidence: overlap.powi(4) * score,
                     a: (a * LIMIT + i) as u16,
                     b: (b * LIMIT + j) as u16,
                 });
@@ -212,6 +215,24 @@ mod tests {
         f.join(edge(2 * LIMIT, 3 * LIMIT));
         assert_eq!(f.members[5], [5, ABSENT, 0, 0]);
         assert_eq!(f.members[3], [3, 0, ABSENT, ABSENT]);
+    }
+
+    #[test]
+    fn weak_scores_still_resolve_conflicts_in_affinity_order() {
+        let a = [det(0., 16., 1e-25, 0), det(4., 16., 1e-25, 0)];
+        let b = [det(1., 16., 3e-24, 0)];
+        let c = [det(3., 16., 2e-24, 0)];
+        // B and C prefer different boxes in A. Their strongest mutual link
+        // must survive even though multiplying their scores in F32 gives zero.
+        let links = edges([&a, &b, &c, &[]]);
+        assert_eq!(links.len(), 3);
+        assert_eq!((links[0].a, links[0].b), (LIMIT as u16, (2 * LIMIT) as u16));
+        let mut f = Forest::new();
+        for edge in links {
+            f.join(edge);
+        }
+        assert_eq!(f.members[0], [0, 0, 0, ABSENT]);
+        assert_eq!(f.root(1), 1);
     }
 
     #[test]
