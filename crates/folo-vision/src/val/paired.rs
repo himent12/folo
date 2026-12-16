@@ -8,7 +8,7 @@ use super::unmap_box;
 use crate::error::{Error, Result};
 use crate::metrics::Truth;
 use crate::nms::{Detection, NmsConfig};
-use crate::tta::paired::{LIMIT, ViewPair, ViewSet, needs_detail};
+use crate::tta::paired::{LIMIT, ViewPair, ViewSet};
 
 pub(super) struct Predicted {
     pub(super) dets: Vec<Vec<Detection>>,
@@ -28,23 +28,23 @@ impl Predicted {
         });
     }
 
-    // Decide while the third pass runs. Transform only the proposals
-    // needed by the gate, without disturbing the later full unmapping.
-    pub(super) fn select_detail(&self, second: &Self, views: ViewSet) -> Result<Vec<bool>> {
-        let n = self.meta.len();
-        if self.dets.len() != n || second.meta.len() != n || second.dets.len() != n {
-            return Err(Error::Dataset("adaptive pyramid views have different lengths".into()));
+    // Unmap only the candidates used for selection. The original
+    // proposals and truth remain in canvas coordinates until join.
+    pub(super) fn select(prefix: &[Self], views: ViewSet) -> Result<Vec<Option<usize>>> {
+        debug_assert_eq!(Some(prefix.len()), views.decide_after());
+        let n = prefix[0].meta.len();
+        if prefix.iter().any(|p| p.dets.len() != n || p.meta.len() != n) {
+            return Err(Error::Dataset("adaptive views have different lengths".into()));
         }
-        let mirror = views.iter().nth(1).unwrap().1.unwrap();
         Ok((0..n)
             .map(|i| {
-                let candidates = [self, second].into_iter().enumerate().flat_map(|(k, p)| {
+                let candidates = prefix.iter().zip(views.iter()).flat_map(|(p, (_, reflection))| {
                     p.dets[i].iter().take(LIMIT).map(move |d| {
-                        let b = if k == 1 { mirror.reflect_box(d.bbox) } else { d.bbox };
+                        let b = reflection.map_or(d.bbox, |r| r.reflect_box(d.bbox));
                         Detection { bbox: unmap_box(&p.meta[i], &b), ..*d }
                     })
                 });
-                needs_detail(candidates, self.meta[i].orig_size)
+                views.select(candidates, prefix[0].meta[i].orig_size)
             })
             .collect())
     }
@@ -54,21 +54,20 @@ impl Predicted {
         rest: &mut [Self],
         views: ViewSet,
         nms: &NmsConfig,
-        selected: &[bool],
+        selected: &[Option<usize>],
     ) -> Result<Self> {
         let n = self.meta.len();
-        if views.adaptive {
-            let last =
-                rest.get_mut(2).ok_or_else(|| Error::Dataset("missing adaptive pyramid view".into()))?;
-            if selected.len() != n || last.dets.len() != selected.iter().filter(|&&keep| keep).count() {
-                return Err(Error::Dataset("adaptive pyramid output length mismatch".into()));
+        let fixed = views.fixed_count();
+        for (i, p) in rest.iter_mut().enumerate().skip(fixed - 1) {
+            let chosen = Some(i + 1);
+            if selected.len() != n || p.dets.len() != selected.iter().filter(|&&s| s == chosen).count() {
+                return Err(Error::Dataset("adaptive view output length mismatch".into()));
             }
-            // Metadata always covers the full source batch, including
-            // images for which the last model pass was skipped.
-            let mut compact = std::mem::take(&mut last.dets).into_iter();
-            last.dets = selected
+            // Metadata covers the full batch even for a compacted pass.
+            let mut compact = std::mem::take(&mut p.dets).into_iter();
+            p.dets = selected
                 .iter()
-                .map(|&keep| if keep { compact.next().unwrap() } else { Vec::new() })
+                .map(|&s| if s == chosen { compact.next().unwrap() } else { Vec::new() })
                 .collect();
         }
         if rest.len() + 1 != views.count()
@@ -96,8 +95,9 @@ impl Predicted {
             .zip(self.meta.par_iter_mut())
             .zip(self.truths.par_iter_mut())
             .for_each(|(((i, dets), meta), truths)| {
-                let count = rest.len() - usize::from(views.adaptive && !selected[i]);
-                let others = rest[..count].iter().map(|v| v.dets[i].as_slice());
+                let others = |slot: usize| {
+                    (slot < fixed || selected[i] == Some(slot)).then(|| rest[slot - 1].dets[i].as_slice())
+                };
                 *dets = views.merge(dets, others, meta.orig_size, nms);
                 for t in truths {
                     t.bbox = unmap_box(meta, &t.bbox);
@@ -166,8 +166,8 @@ mod tests {
                 .collect();
             Predicted { meta, dets, truths: vec![Vec::new(); 3] }
         };
-        let selected = make(0).select_detail(&make(1), views).unwrap();
-        assert_eq!(selected, [true, false, true]);
+        let selected = Predicted::select(&[make(0), make(1)], views).unwrap();
+        assert_eq!(selected, [Some(3), None, Some(3)]);
         let out = make(0).join(&mut [make(1), make(2), make(3)], views, &nms, &selected).unwrap();
         for (i, ds) in out.dets.iter().enumerate() {
             assert_eq!(ds.len(), 1);
@@ -175,7 +175,19 @@ mod tests {
             assert!((ds[0].bbox.x1 - (40. + 160. * i as f32)).abs() < 2.);
             assert!(ds[0].score > 0.5);
         }
-        for bad in [&[true, false][..], &[true, true, true], &[false; 3]] {
+        let pair = ViewSet::adaptive_pair(sides).unwrap();
+        let mut extra = [make(1), make(2), make(3)];
+        let picks = [Some(2), Some(1), Some(2)];
+        extra[0].dets = vec![extra[0].dets.remove(1)];
+        extra[1].dets.remove(1);
+        extra[2].dets.clear();
+        let paired = make(0).join(&mut extra, pair, &nms, &picks).unwrap();
+        for (i, ds) in paired.dets.iter().enumerate() {
+            assert_eq!(ds.len(), 1);
+            assert_eq!(ds[0].class, i as u32);
+            assert!((ds[0].bbox.x1 - (40. + 160. * i as f32)).abs() < 2.);
+        }
+        for bad in [&[Some(3), None][..], &[Some(3); 3], &[None; 3]] {
             assert!(make(0).join(&mut [make(1), make(2), make(3)], views, &nms, bad).is_err());
         }
     }

@@ -275,6 +275,20 @@ pub fn validate_adaptive_pyramid_detector(
 ) -> Result<(ValResult, usize)> {
     let views = ViewSet::adaptive_pyramid(sides)?;
     let cfg = ValConfig { imgsz: sides[0], ..cfg.clone() };
+    validate_views(ValModel::from_detector(model), ds, &cfg, Some(views)).map(|(r, _, used)| (r, used[2]))
+}
+
+/// Validate with [crate::Predictor::predict_adaptive_pair]. Counts correspond
+/// to the second, third and fourth requested sizes, one selection per image.
+/// The validation loaders prepare all four scales before model dispatch.
+pub fn validate_adaptive_pair_detector(
+    model: &Detector,
+    ds: Arc<dyn Dataset>,
+    cfg: &ValConfig,
+    sides: [u32; 4],
+) -> Result<(ValResult, [usize; 3])> {
+    let views = ViewSet::adaptive_pair(sides)?;
+    let cfg = ValConfig { imgsz: sides[0], ..cfg.clone() };
     validate_views(ValModel::from_detector(model), ds, &cfg, Some(views)).map(|(r, _, used)| (r, used))
 }
 
@@ -296,7 +310,7 @@ fn validate_views(
     ds: Arc<dyn Dataset>,
     cfg: &ValConfig,
     views: Option<ViewSet>,
-) -> Result<(ValResult, usize, usize)> {
+) -> Result<(ValResult, usize, [usize; 3])> {
     let t0 = Instant::now();
     check_config_inner(&model, ds.class_names().len(), cfg)?;
     let final_nms = &cfg.nms;
@@ -309,7 +323,7 @@ fn validate_views(
         return Ok((
             ValResult { report: ev.compute(), samples: Vec::new(), detections: Vec::new(), seconds },
             0,
-            0,
+            [0; 3],
         ));
     }
     let device = model.device();
@@ -335,12 +349,12 @@ fn validate_views(
         .collect::<std::result::Result<Vec<_>, _>>()?;
     let (tx, rx) = std::sync::mpsc::sync_channel::<Decoded>(1);
     let (most, gpu_ctx) = (AtomicUsize::new(0), folo_gpu::context_for(device));
-    let adaptive = views.is_some_and(|v| v.adaptive);
+    let fixed = views.map_or(1, ViewSet::fixed_count);
     let (ev, samples, kept, from_pairs, used) = std::thread::scope(|scope| -> Result<_> {
-        // The post thread returns one mask after view 2. View 3 can run
-        // concurrently. The forward thread consumes it before view 4,
-        // so there is at most one outstanding decision.
-        let (choices, requests) = std::sync::mpsc::channel::<Vec<bool>>();
+        // One reply per adaptive batch. The forward thread reads it
+        // before the first optional pass. With a selective fourth
+        // pass this overlaps the decision with the third forward.
+        let (choices, requests) = std::sync::mpsc::channel::<Vec<Option<usize>>>();
         let tx = tx;
         let post = scope.spawn(|| -> Result<Post> {
             // Own the sender so an early postprocessing error unblocks recv.
@@ -349,11 +363,11 @@ fn validate_views(
             post.views = views.map(|p| (p, final_nms));
             for d in rx {
                 post.add(d, &*ds, cfg)?;
-                if let Some(views) = views.filter(|v| v.adaptive)
-                    && post.waiting.len() == 2
-                {
-                    post.selected = post.waiting[0].select_detail(&post.waiting[1], views)?;
-                    post.used += post.selected.iter().filter(|&&v| v).count();
+                if let Some(views) = views.filter(|v| v.decide_after() == Some(post.waiting.len())) {
+                    post.selected = Predicted::select(&post.waiting, views)?;
+                    for &slot in post.selected.iter().flatten() {
+                        post.used[slot - 1] += 1;
+                    }
                     if choices.send(post.selected.clone()).is_err() {
                         break;
                     }
@@ -469,17 +483,19 @@ fn validate_views(
             if !send(batch, staged, None, true, None)? {
                 break;
             }
+            let mut chosen = Vec::new();
             for (index, (iter, mirror)) in others.iter_mut().enumerate() {
                 let (batch, staged) =
                     iter.next().ok_or_else(|| Error::Dataset("validation view ended early".into()))??;
-                let mask = if adaptive && index == 2 {
-                    let Ok(keep) = requests.recv() else {
+                let slot = index + 1;
+                if slot == fixed {
+                    let Ok(selection) = requests.recv() else {
                         break 'batches;
                     };
-                    Some(keep)
-                } else {
-                    None
-                };
+                    chosen = selection;
+                }
+                let mask =
+                    (slot >= fixed).then(|| chosen.iter().map(|&s| s == Some(slot)).collect::<Vec<_>>());
                 if !send(batch, staged, *mirror, false, mask.as_deref())? {
                     break 'batches;
                 }
@@ -618,8 +634,8 @@ struct Post<'a> {
     from_pairs: usize,
     views: Option<(ViewSet, &'a NmsConfig)>,
     waiting: Vec<Predicted>,
-    selected: Vec<bool>,
-    used: usize,
+    selected: Vec<Option<usize>>,
+    used: [usize; 3],
 }
 
 impl<'a> Post<'a> {
@@ -634,7 +650,7 @@ impl<'a> Post<'a> {
             views: None,
             waiting: Vec::new(),
             selected: Vec::new(),
-            used: 0,
+            used: [0; 3],
         }
     }
 

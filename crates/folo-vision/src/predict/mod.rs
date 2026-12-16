@@ -677,8 +677,12 @@ pub(crate) fn one_canvas(imgs: &[Image], s: u32) -> bool {
 }
 
 #[inline]
-pub(crate) fn add_preds_timing(acc: &mut [f64; 3], preds: &[Prediction], wall_ms: f64) {
-    let (b_pre, b_inf, b_post) = preds.iter().fold((0.0, 0.0, 0.0), |(a, b, c), p| {
+pub(crate) fn add_preds_timing<'a>(
+    acc: &mut [f64; 3],
+    preds: impl IntoIterator<Item = &'a Prediction>,
+    wall_ms: f64,
+) {
+    let (b_pre, b_inf, b_post) = preds.into_iter().fold((0.0, 0.0, 0.0), |(a, b, c), p| {
         (a + p.timing.preprocess_ms, b + p.timing.inference_ms, c + p.timing.postprocess_ms)
     });
     let b_sum = b_pre + b_inf + b_post;

@@ -367,3 +367,169 @@ The slow tail changed little because hard images still run every view.
 Use the full path for the best measured COCO AP. For latency-sensitive use,
 measure your fraction of fourth passes and the tail at your own
 confidence cutoffs. Other checkpoints and domains can change both.
+
+## Choosing the second view
+
+`--adaptive-pair` runs the detector twice per image. The first view uses a
+small canvas. Its detections determine where the second pass can spend
+pixels. A large, confident detection can use the smallest of three extra
+views. Many small boxes justify a larger canvas. An empty or low-confidence
+first pass gets another chance at the largest size.
+
+```sh
+folo predict --model folo-n-coco-v6.folo frame.jpg \
+  --pyramid-sizes 576,640,832,1152 --adaptive-pair \
+  --fusion sebf --score dfl-rank --iou 0.78 --max-det 1000 --json
+
+folo val --model folo-n-coco-v6.folo --data COCO_ROOT \
+  --pyramid-sizes 576,640,832,1152 --adaptive-pair \
+  --fusion sebf --score dfl-rank --iou 0.78 --max-det 1000 \
+  --device gpu:0 --batch 8 --coco --json
+```
+
+Supply four strictly increasing sides A, B, C and D. Always evaluate A.
+Compute the [small-object sum](#selective-fourth-view) using only A's
+first 128 detections in original image coordinates. Only positive-area
+boxes with score above 0.10 count. Use the first matching row.
+
+| Condition | Second pass | Example |
+| --- | --- | --- |
+| No eligible score reaches 0.25, or the sum is non-finite | D, mirrored | 1,152 px |
+| Sum above 2 | D, mirrored | 1,152 px |
+| Sum above 0.25 | C, original | 832 px |
+| Otherwise | B, mirrored | 640 px |
+
+A mirrored view flips the whole letterbox, including any asymmetric
+padding. Only the two evaluated scales contribute to the denominator
+when measuring agreement. A missing match on an evaluated scale still
+counts against agreement. The two views keep their original positions
+in the four-view feature vector. The same learned score and edge
+corrections run with two absent views. No weights were refitted. The
+network saw all four views during fitting, which makes testing on other
+weights or datasets especially important.
+
+The [paired per-view thresholds](pyramid-views.md) apply. Changing the
+confidence threshold can alter the candidates, the chosen view and the
+final detections. `predict` reports `second_imgsz` per image. The JSON
+summary for both commands includes `adaptive_pair` and `refine_pyramid`
+set to true, plus `second_view_images` in B, C, D order. These counts
+sum to the number of successful images. This mode conflicts with
+`--adaptive-pyramid` and includes the refinement step.
+
+The [batch APIs](../VISION.md#four-image-views) group images by the
+selected side for inference and restore input order. Prediction resizes
+only the two selected views. Validation prepares four candidate input
+batches and runs only the selected rows of B, C and D after A returns.
+This needs a synchronization point and can split a large batch into
+three smaller ones. Pixel savings measure input to the model, excluding
+decoding, resizing, transfers and scheduling.
+
+### How the two-pass rule was selected
+
+We compared thresholds on saved detections from the same 5,000-image
+train2017 development list used above. Replaying the rule gave 49.27 AP
+at 1.095 million input pixels per image. Always choosing C gave 48.40 AP
+at 1.024 million pixels, and always choosing D gave 48.83 AP at 1.659
+million pixels. All three used the same four-slot readout. We fixed the
+thresholds before replaying the rule on the 4,096-image training audit
+and val2017. Both sets have been used to measure earlier decoders.
+
+### Does the choice of scale help?
+
+For a control with exactly the same pixel budget, keep the counts for
+B, C and D but randomly assign the slots to images. Replay the same
+cached proposals with the same matching and readout. On each split,
+start with the sorted list of slot indices, B first. Use 16 independent
+NumPy `Generator(PCG64(seed)).permutation` draws with seeds 2,316,000
+to 2,316,015. The range is the minimum and maximum across draws.
+
+| Split | Images | Random AP, mean | Random AP, range | Chosen AP |
+| --- | ---: | ---: | ---: | ---: |
+| Development | 5,000 | 47.882 | 47.637–48.188 | 49.268 |
+| Training audit | 4,096 | 47.659 | 47.494–47.767 | 49.066 |
+| val2017 | 5,000 | 41.652 | 41.496–41.855 | 42.999 |
+
+Small-object AP on val2017 increased from 23.36 on average with random
+allocation to 25.98 with the rule. This control isolates which image
+receives which second view. The live comparison below changes more than
+one thing, including the first scale and the decoder.
+
+### Two passes on the released checkpoint
+
+Compare the [fixed pair](paired-views.md) at 640 and 960 pixels with
+the adaptive pair above. Replace
+`--pyramid-sizes 576,640,832,1152 --adaptive-pair` with `--imgsz 640 --paired-imgsz 960` for the control.
+Both use SEBF and DFL-Rank. The adaptive pair also uses the learned
+correction. All rows use FOLO-n COCO v6 on an RTX 4080 SUPER with
+batch eight and the 0.001 validation cutoff.
+
+| Images | Storage | Second passes B / C / D | AP fixed → adaptive | AP50 | AP75 |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Development | F32 | 1,867 / 1,742 / 1,391 | 48.788 → 49.268 | 65.903 → 66.515 | 53.579 → 54.106 |
+| Training audit | F32 | 1,525 / 1,420 / 1,151 | 48.566 → 49.066 | 65.939 → 66.541 | 53.602 → 54.114 |
+| val2017 | F32 | 1,836 / 1,694 / 1,470 | 42.694 → 42.999 | 59.331 → 59.720 | 46.839 → 46.993 |
+| val2017 | F16 | 1,843 / 1,685 / 1,472 | 42.693 → 42.984 | 59.331 → 59.706 | 46.853 → 46.975 |
+
+F32 val2017 used 1,106,875 input pixels per image on average,
+16.85% below 1,331,200 for the fixed pair. The largest route uses
+1,658,880 pixels, 24.6% more than the fixed pair. Small, medium and
+large AP changed from 25.35 / 45.85 / 57.43 to 25.98 / 45.74 / 58.16.
+AP rose for 51 of 80 classes and fell for 29. The largest observed drop
+was 4.04 points for snowboard. At batch one all three route counts
+matched and overall AP changed by less than 0.0001 point.
+
+The official Python COCO evaluator agreed with the Rust AP, AP50 and
+AP75 to within 3 × 10⁻¹⁶ on the 2,854,834 exported detections. The
+same paired image bootstrap as above, with 1,000 replicates, gave
+a change of +0.305 AP points with a 95% interval of +0.060 to +0.533.
+For AP75, the interval was −0.390 to +0.657, so this test does not
+establish an improvement at the stricter overlap. These intervals
+describe variation over images for this checkpoint and split.
+
+### How latency changes
+
+Use the same weights and flags with `predict`, one JPEG per inference
+and the default 0.25 threshold. Alternate the fixed and adaptive pair
+in six matched rounds. Each process warms up on the first eight
+val2017 filenames in sorted order and times the next disjoint block
+of 64, for 384 timed images per mode. The table shows the medians
+of the six per-run means and 90th percentiles of CLI total time.
+The CPU was an i7-14700KF with eight Rayon workers pinned to eight
+performance cores. The GPU used Vulkan. A separate build was running on
+the efficiency cores. GPU times include preprocessing and postprocessing.
+
+| Device | Fixed mean ms | Adaptive mean ms | Faster rounds | Speedup |
+| --- | ---: | ---: | ---: | ---: |
+| CPU F32 | 41.109 | 33.790 | 6/6 | 1.22× |
+| GPU F32 | 5.697 | 5.554 | 6/6 | 1.03× |
+| GPU F16 | 5.633 | 5.495 | 5/6 | 1.03× |
+
+| Device | Fixed p90 ms | Adaptive p90 ms | Lower p90 | Ratio |
+| --- | ---: | ---: | ---: | ---: |
+| CPU F32 | 43.388 | 49.915 | 0/6 | 0.87× |
+| GPU F32 | 6.507 | 6.482 | 2/6 | 1.00× |
+| GPU F16 | 6.377 | 6.642 | 1/6 | 0.96× |
+
+CPU prediction selected B, C and D on 148, 145 and 91 timed images,
+with mean times of 25.77, 33.07, and 48.77 ms. The selected scenes
+differ in content as well as scale. The CPU mean improved in every
+round, but the 90th percentile increased in every round. GPU mean
+differences were small. Use representative inputs and measure the
+tail when deciding which sizes to supply.
+
+### A smaller maximum canvas
+
+After seeing the slower tail, we changed only D to 960 px. This is a
+follow-up measurement on the same data. The first pass and the choice
+counts stayed fixed. F32 AP reached 48.949 on development and 48.725 on
+the training audit, above the corresponding fixed pair on both.
+On val2017 it reached **42.567**, a difference of −0.127 points from the
+fixed pair with a 95% paired interval of −0.328 to +0.043. This setting
+averaged 987,657 input pixels on val2017. Even the largest path now
+uses 1,253,376 pixels, below the fixed pair's 1,331,200.
+
+Separate alternating runs followed the same timing protocol. On the CPU
+the mean fell from 39.10 to 30.37 ms, and p90 from 41.23 to 37.56 ms.
+Both fell in all six rounds. On the GPU the F32 mean fell from 5.62 to
+5.38 ms and p90 was nearly unchanged at 6.40 versus 6.38 ms. A smaller
+maximum canvas can help the CPU tail at a cost in overall accuracy.

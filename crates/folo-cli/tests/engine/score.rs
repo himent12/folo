@@ -107,6 +107,8 @@ fn pyramid_views_on_val_and_predict() {
         assert_eq!(refine["requires"], serde_json::json!(["--pyramid-sizes"]));
         let adaptive = args.iter().find(|arg| arg["long"] == "--adaptive-pyramid").unwrap();
         assert_eq!(adaptive["requires"], serde_json::json!(["--pyramid-sizes"]));
+        let pair = args.iter().find(|arg| arg["long"] == "--adaptive-pair").unwrap();
+        assert_eq!(pair["requires"], serde_json::json!(["--pyramid-sizes"]));
     }
     let tiny = tiny_run();
     let (data, best) = (&tiny.data, tiny.run.join("weights/best.folo"));
@@ -176,4 +178,40 @@ fn adaptive_pyramid_reports_fourth_passes_and_rejects_ambiguous_sizes() {
         super::run_err(cmd, &format!("{opts} --paired-imgsz 96"), 2, "usage");
     }
     super::run_err(&pred, "--adaptive-pyramid --tile-overlap 0.2", 2, "usage");
+}
+
+#[test]
+fn adaptive_pair_reports_one_choice_per_image_and_requires_ordered_sizes() {
+    let tiny = tiny_run();
+    let (data, best) = (&tiny.data, tiny.run.join("weights/best.folo"));
+    let images = data.join("images/val");
+    let val = ["val", "--model", s(&best), "--data", s(data)];
+    let pred = ["predict", "--model", s(&best), s(&images)];
+    let opts = "--pyramid-sizes 32,64,96,128 --adaptive-pair --max-det 8 --conf 0.001";
+    let v = run_ok(&val, &format!("--workers 1 --batch 3 {opts}"));
+    let p = run_ok(&pred, opts);
+    for record in [&v[0], p.last().unwrap()] {
+        assert_eq!(record["adaptive_pair"], true);
+        assert_eq!(record["refine_pyramid"], true);
+        let counts = record["second_view_images"].as_array().unwrap();
+        assert_eq!(counts.len(), 3);
+        assert_eq!(
+            counts.iter().map(|n| n.as_u64().unwrap()).sum::<u64>(),
+            record["images"].as_u64().unwrap()
+        );
+        assert!(record.get("fourth_view_images").is_none());
+    }
+    let mut total = [0u64; 3];
+    for row in &p[..p.len() - 1] {
+        let i = [64, 96, 128].iter().position(|&s| row["second_imgsz"] == s).unwrap();
+        total[i] += 1;
+    }
+    assert_eq!(p.last().unwrap()["second_view_images"], serde_json::json!(total));
+    for cmd in [&val[..], &pred[..]] {
+        super::run_err(cmd, "--adaptive-pair", 2, "usage");
+        super::run_err(cmd, "--adaptive-pair --pyramid-sizes 32,64,64,128", 2, "invalid_config");
+        super::run_err(cmd, &format!("{opts} --adaptive-pyramid"), 2, "usage");
+        super::run_err(cmd, &format!("{opts} --imgsz 64"), 2, "usage");
+    }
+    super::run_err(&pred, "--adaptive-pair --no-tta-hflip", 2, "usage");
 }

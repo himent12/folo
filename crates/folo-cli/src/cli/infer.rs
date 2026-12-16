@@ -230,10 +230,10 @@ pub struct ValArgs {
     #[arg(long, value_name = "PX")]
     pub paired_imgsz: Option<u32>,
     /// Fuse four square views, for example 576,640,832,1152. Passes two and four are mirrored.
-    /// Each size must be a multiple of 32 in 32..=8192. Replaces --imgsz. Runs four times unless --adaptive-pyramid skips the last view.
+    /// Each size must be a multiple of 32 in 32..=8192. Replaces --imgsz. Runs four times by default.
     #[arg(long,value_delimiter=',',value_name="A,B,C,D",conflicts_with_all=["imgsz","paired_imgsz"])]
     pub pyramid_sizes: Vec<u32>,
-    /// Refine scores and edges after four-view matching. Trained on FOLO-n COCO v6 with
+    /// Refine scores and edges after matching. Trained on FOLO-n COCO v6 with
     /// --pyramid-sizes 576,640,832,1152 --score dfl-rank --fusion sebf --iou 0.78 --max-det 1000.
     /// Other settings use the same readout. No extra model passes.
     #[arg(long,requires="pyramid_sizes",conflicts_with_all=["imgsz","paired_imgsz"])]
@@ -243,6 +243,11 @@ pub struct ValArgs {
     /// Requires --pyramid-sizes with the largest side last. Tuned for 576,640,832,1152.
     #[arg(long,requires="pyramid_sizes",conflicts_with_all=["imgsz","paired_imgsz"])]
     pub adaptive_pyramid: bool,
+    /// Run exactly two views. From four strictly increasing --pyramid-sizes, run the first
+    /// and choose one more from its detections. Positions two and four are mirrored.
+    /// Includes --refine-pyramid. Tuned for 576,640,832,1152 on FOLO-n COCO v6.
+    #[arg(long,requires="pyramid_sizes",conflicts_with_all=["imgsz","paired_imgsz","adaptive_pyramid"])]
+    pub adaptive_pair: bool,
     /// Confidence threshold [0..=1] (low for mAP).
     #[arg(long, default_value_t = 0.001)]
     pub conf: f32,
@@ -349,11 +354,11 @@ pub struct PredictArgs {
     #[arg(long, value_name = "PX", conflicts_with_all = TILE_ARGS.into_iter().chain(TTA_ARGS))]
     pub paired_imgsz: Option<u32>,
     /// Fuse four square views, for example 576,640,832,1152. Passes two and four are mirrored.
-    /// Each size must be a multiple of 32 in 32..=8192. Replaces --imgsz. Runs four times unless --adaptive-pyramid skips the last view.
+    /// Each size must be a multiple of 32 in 32..=8192. Replaces --imgsz. Runs four times by default.
     /// Each pass collects to min(--conf, 0.10), then applies --conf to the merged scores.
     #[arg(long,value_delimiter=',',value_name="A,B,C,D",conflicts_with_all=["imgsz","paired_imgsz"].into_iter().chain(TILE_ARGS).chain(TTA_ARGS))]
     pub pyramid_sizes: Vec<u32>,
-    /// Refine scores and edges after four-view matching. Trained on FOLO-n COCO v6 with
+    /// Refine scores and edges after matching. Trained on FOLO-n COCO v6 with
     /// --pyramid-sizes 576,640,832,1152 --score dfl-rank --fusion sebf --iou 0.78 --max-det 1000.
     /// Other settings use the same readout. No extra model passes.
     #[arg(long,requires="pyramid_sizes",conflicts_with_all=["imgsz","paired_imgsz"].into_iter().chain(TILE_ARGS).chain(TTA_ARGS))]
@@ -363,6 +368,11 @@ pub struct PredictArgs {
     /// Requires --pyramid-sizes with the largest side last. Tuned for 576,640,832,1152.
     #[arg(long,requires="pyramid_sizes",conflicts_with_all=["imgsz","paired_imgsz"].into_iter().chain(TILE_ARGS).chain(TTA_ARGS))]
     pub adaptive_pyramid: bool,
+    /// Run exactly two views. From four strictly increasing --pyramid-sizes, run the first
+    /// and choose one more from its detections. Positions two and four are mirrored.
+    /// Includes --refine-pyramid. Tuned for 576,640,832,1152 on FOLO-n COCO v6.
+    #[arg(long,requires="pyramid_sizes",conflicts_with_all=["imgsz","paired_imgsz","adaptive_pyramid"].into_iter().chain(TILE_ARGS).chain(TTA_ARGS))]
+    pub adaptive_pair: bool,
     /// Device and precision options.
     #[command(flatten)]
     pub runtime: InferRuntimeArgs,

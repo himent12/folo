@@ -387,3 +387,21 @@ fn adaptive_validation_without_confident_candidates_runs_all_views() {
     assert!(reference.detections.iter().any(|(_, ds)| !ds.is_empty()));
     assert_eq!(active.detections, reference.detections);
 }
+
+#[test]
+fn adaptive_pair_uses_one_more_pass_on_each_untrained_image() {
+    let (model, ds) = untrained(Device::Cpu);
+    let model = Detector::from(model);
+    let mut cfg = ValConfig { keep_detections: true, workers: 0, ..ValConfig::new(64, 3) };
+    cfg.nms.conf = 0.001;
+    cfg.nms.max_det = 12;
+    let sides = [32, 64, 96, 128];
+    let (a, choices) = validate_adaptive_pair_detector(&model, ds.clone(), &cfg, sides).unwrap();
+    assert_eq!(choices, [0, 0, ds.len()]);
+    cfg.workers = 2;
+    cfg.batch = 1;
+    let (b, singles) = validate_adaptive_pair_detector(&model, ds, &cfg, sides).unwrap();
+    assert_eq!(choices, singles);
+    assert!(a.detections.iter().any(|(_, ds)| !ds.is_empty()));
+    assert_eq!(a.detections, b.detections);
+}

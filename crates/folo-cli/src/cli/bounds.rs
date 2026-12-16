@@ -509,9 +509,9 @@ pub fn for_arg(cmd_path: &str, arg_id: &str) -> Option<NumericBounds> {
 /// Peer arguments unconditionally required whenever an argument is supplied, keyed by `(command_path, arg_id)`.
 pub const ARG_REQUIRES: &[(&str, &str, &[&str])] = cmd_table! {
     "folo serve" => { ["tls_cert"]: &["tls_key"], ["tls_key"]: &["tls_cert"] },
-    "folo val" => { ["refine_pyramid", "adaptive_pyramid"]: &["pyramid_sizes"] },
+    "folo val" => { ["refine_pyramid", "adaptive_pyramid", "adaptive_pair"]: &["pyramid_sizes"] },
     "folo predict" => {
-        ["refine_pyramid", "adaptive_pyramid"]: &["pyramid_sizes"],
+        ["refine_pyramid", "adaptive_pyramid", "adaptive_pair"]: &["pyramid_sizes"],
         ["tile_overlap", "no_tile_full_image", "tile_batch", "tile_merge"]: &["tile"],
         ["tta_scales", "no_tta_hflip"]: &["tta"],
         ["track_high_thresh", "track_low_thresh", "track_new_thresh", "track_match_iou", "track_buffer", "track_min_hits", "track_class_agnostic"]: &["track"],
