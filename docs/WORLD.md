@@ -359,6 +359,7 @@ with `FrameNormalize::NegOneToOne` for pixel-space runs, or `LatentEpisodeCache`
     each time, but each has its own input projection, solver state and velocity. The last
     evaluation contributes two sets of heads and next memory. Only their mean advances the
     environment. With guidance on, pair the two actions and run the trajectories in sequence.
+    Both paths can [average the outputs on the GPU](notes/opposite-noise.md#averaging-on-the-gpu) in one dispatch per tensor pair.
   - [Scratch tensors](../crates/folo-world/src/model/sampling.rs) live inside a single sampler call.
     No model parameters or checkpoint fields change. Training, differentiable solves and single-forward
     sampling use the ordinary path.

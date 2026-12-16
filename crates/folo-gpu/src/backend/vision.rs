@@ -19,6 +19,46 @@ fn check_shape_eq(op: &'static str, expected: &[usize], actual: &Shape) -> Resul
     Ok(())
 }
 
+/// Average two equal-shaped, contiguous GPU predictions in a single dispatch.
+/// The input views may occupy different offsets in one allocation. Returns
+/// `None` for unsupported layouts, backends, dtypes or gradient recording.
+/// F16 values use F32 arithmetic and a single rounding at the output.
+pub fn try_forecast_midpoint(
+    a: &folo_core::Tensor,
+    b: &folo_core::Tensor,
+) -> Result<Option<folo_core::Tensor>> {
+    let dt = a.dtype();
+    let dev = a.device();
+    if folo_core::is_grad_enabled()
+        || dev.is_cpu()
+        || b.device() != dev
+        || !matches!(dt, CoreDType::F32 | CoreDType::F16)
+        || b.dtype() != dt
+        || a.dims() != b.dims()
+        || a.numel() == 0
+        || !a.is_contiguous()
+        || !b.is_contiguous()
+    {
+        return Ok(None);
+    }
+    let (Some(ctx), Some(lhs), Some(rhs)) =
+        (super::context_for(dev), super::raw_tensor_buf(a), super::raw_tensor_buf(b))
+    else {
+        return Ok(None);
+    };
+    let out = ctx.alloc(kdt(dt).bytes(a.numel())).core()?;
+    vision::forecast_midpoint(
+        &ctx,
+        [&lhs, &rhs],
+        out.raw(),
+        a.numel(),
+        [a.layout().offset(), b.layout().offset()],
+        kdt(dt),
+    )
+    .core()?;
+    super::tensor_from_buffer(dev, dt, a.shape().clone(), out).map(Some)
+}
+
 /// Clamp and smooth GPU predictions `[B, 3, H, W]` using local contrast. Pull
 /// colors toward the nearest RGB sample in the last frame of `[B, 3 * L, H, W]`
 /// with motion-dependent strength. F32 and F16 storage, F32 arithmetic.

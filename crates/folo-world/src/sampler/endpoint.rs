@@ -28,6 +28,11 @@ pub fn trajectory_midpoint(a: &Tensor, b: &Tensor) -> Result<Tensor> {
             "antithetic trajectories disagree on tensor shape, type or device".into(),
         ));
     }
+    if a.device().is_gpu()
+        && let Some(average) = folo_gpu::try_forecast_midpoint(a, b)?
+    {
+        return Ok(average);
+    }
     match a.dtype() {
         DType::F32 => {
             let large = a.abs()?.maximum(&b.abs()?)?.gt_scalar(f32::MAX / 2.)?;

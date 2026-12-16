@@ -34,6 +34,26 @@ kdef!(
     &[R, R, RW],
     Source::Static(include_str!("../shaders/color_feedback.wgsl"))
 );
+kdef!(
+    FORECAST_MIDPOINT,
+    "forecast_midpoint",
+    &[R, R, RW],
+    Source::Generated(|spec| {
+        let expr = if spec.is_f16() {
+            "Y[i] = T((a + b) * 0.5);"
+        } else {
+            // Select the safe scaling before summing. Preserve tiny terms
+            // on hardware with gradual underflow, including two equal minima.
+            r#"let large = max(abs(a), abs(b)) > bitcast<f32>(0x7effffffu);
+  let l = select(a, a * 0.5, large);
+  let r = select(b, b * 0.5, large);
+  let sum = l + r;
+  Y[i] = select(sum * 0.5, sum, large);"#
+        };
+        let body = format!("  let a = f32(A[pu(1u) + i]); let b = f32(B[pu(2u) + i]);\n  {expr}\n");
+        wgsl_256_head(&[("A", "T"), ("B", "T")], "T", "", "pu(0u)", &body)
+    })
+);
 kdef!(MOTION_FEEDBACK, "motion_feedback", &[R, R, RW], Source::Generated(|_| readout::shader()));
 kdef!(LETTERBOX, "letterbox", &[R, R, RW], Source::Generated(gen_letterbox));
 kdef!(
@@ -151,6 +171,26 @@ fn check_u32_end(off: usize, len: usize, msg: &str) -> Result<usize> {
     off.checked_add(len)
         .filter(|&e| e <= u32::MAX as usize)
         .ok_or_else(|| GpuError::Limit(format!("{msg} exceeds u32")))
+}
+
+/// Average contiguous views without materializing either lane.
+pub(crate) fn forecast_midpoint(
+    ctx: &GpuContext,
+    inputs: [&wgpu::Buffer; 2],
+    out: &wgpu::Buffer,
+    n: usize,
+    offsets: [usize; 2],
+    dtype: DType,
+) -> Result<()> {
+    check_dtype(ctx, dtype, FORECAST_MIDPOINT.name)?;
+    for (buf, offset) in inputs.into_iter().zip(offsets) {
+        let end = check_u32_end(offset, n, "forecast midpoint input")?;
+        check_buf(buf, end, dtype, "forecast midpoint input")?;
+    }
+    check_buf(out, n, dtype, "forecast midpoint output")?;
+    let k = ctx.kernel(&FORECAST_MIDPOINT, Spec::new().f16(dtype == DType::F16))?;
+    let p = Params::new().uz(n)?.uz(offsets[0])?.uz(offsets[1])?;
+    ctx.dispatch(&k, &[inputs[0], inputs[1], out], &p, ctx.grid_1d(n as u64, 256)?)
 }
 
 /// Correct one RGB forecast using the most recent NCHW context frames.
@@ -553,6 +593,7 @@ pub(crate) static DEFS: &[&KernelDef] = &[
     &RGB8_CHW_NORM,
     &COLOR_FEEDBACK,
     &MOTION_FEEDBACK,
+    &FORECAST_MIDPOINT,
 ];
 
 #[cfg(test)]

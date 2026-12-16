@@ -174,6 +174,66 @@ Set `FOLO_BENCH_GAME=arena` or `breakout` and supply the corresponding
 UNet for the other games. Omit `FOLO_BENCH_OPPOSITE` for the ordinary
 and guided single-start cases.
 
+### Averaging on the GPU
+
+World and Omni can now average each pair of contiguous output tensors
+in [one GPU dispatch](../GPU.md#forecast-midpoints). This happens after
+both trajectories finish and before any clamp, RGB correction or decode.
+It also works on the outputs of two sequential solves. It leaves the
+number of model evaluations unchanged.
+
+We isolated the change on the RTX 4080 SUPER by repeating the guided
+benchmark command above with opposite starts already batched in both
+builds. Compare to the [batched solver](https://github.com/himent12/folo/pull/1188)
+using the same weights, drivers and arguments. Each entry is a median
+in ms per step with the same alternating order, seven sequences per
+run and 112 timed replays per run as above. A win means a shorter time
+in that pair.
+
+| Game | Storage | Solver | Composite | One dispatch per pair | Ratio | Wins |
+|---|---|---|---:|---:|---:|---:|
+| Pong | F32 | Euler × 1 | 1.7545 | 1.7060 | 1.028× | 5/6 |
+| Pong | F32 | Euler × 2 | 2.9810 | 3.0360 | 0.982× | 3/6 |
+| Pong | F32 | Midpoint × 2 | 5.6395 | 5.4080 | 1.043× | 4/6 |
+| Shooter | F32 | Euler × 1 | 2.0105 | 1.8020 | 1.116× | 6/6 |
+| Shooter | F32 | Euler × 2 | 3.1500 | 3.1900 | 0.987× | 3/6 |
+| Shooter | F32 | Midpoint × 2 | 5.7015 | 5.7365 | 0.994× | 2/6 |
+| Pong | F16 | Euler × 1 | 1.8150 | 1.6740 | 1.084× | 5/6 |
+| Pong | F16 | Euler × 2 | 2.9070 | 2.8555 | 1.018× | 5/6 |
+| Pong | F16 | Midpoint × 2 | 5.3230 | 5.4850 | 0.970× | 3/6 |
+| Shooter | F16 | Euler × 1 | 1.8785 | 1.8270 | 1.028× | 6/6 |
+| Shooter | F16 | Euler × 2 | 3.1710 | 3.0750 | 1.031× | 6/6 |
+| Shooter | F16 | Midpoint × 2 | 5.5325 | 5.8665 | 0.943× | 1/6 |
+
+All 72 rollout fingerprints matched. For one-step Euler, traced operations
+fell from 310 to 266 on Pong and 278 to 234 on Shooter in F32. In F16 they
+fell from 292 to 276 and 258 to 242. One-step latency fell in 22 of 24
+pairs. Additional one-step checks on Arena and Breakout matched all
+eight fingerprints and were faster in all eight runs. The longer solves
+were mixed, including a 5.8665 ms F16 Midpoint result on Shooter versus
+5.5325 ms before. The averaging step is a small part of an entire solve.
+
+For the Omni comparison, run the [camera commands](#reproduce-the-omni-comparison)
+with one Euler step, opposite starts and `OMNI_TIME_PAIRS=15` on each
+of the six clips separately. Alternate build order by clip. Each mode
+gets 90 timed replays per clip. Here both builds use Omni's sequential
+solves. The reference predates the World-only batching change and has
+the same Omni sampler as the control above.
+
+| Camera | Learned motion | Composite ms | Fused ms | Faster clips |
+|---|---|---:|---:|---:|
+| Court | Off | 6.862 | 6.769 | 5/6 |
+| Court | On | 6.836 | 6.774 | 6/6 |
+| Widefit | Off | 17.369 | 17.722 | 2/6 |
+| Widefit | On | 17.777 | 17.219 | 5/6 |
+
+These are medians over different clips. Use `OMNI_MOTION=1` to select
+learned feedback in the second column of each benchmark run. Court's
+recorded frame metrics agreed exactly. Maximum per-frame PSNR change on
+Widefit was 0.000023 dB or less, also seen on a repeat of the reference
+build. The fused operation saves dispatches in each case. End-to-end
+speed depends on the workload.
+
 ## Controlled World rollouts
 
 Use the four trained [game checkpoints](../WORLD.md#cpu-game-rollouts)

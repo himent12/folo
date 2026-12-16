@@ -457,6 +457,7 @@ On `wasm32` the same crate runs on the browser's WebGPU. Nothing may block the p
 | distillation loss | `kernels::distill::*` (`folo_gpu::distill::{distill_loss, distill_loss_with_context}`) | f32 student; f32 or f16 teacher | §8.9: fused class KL (with optional BCKD focal disagreement weighting) and temperature-scaled DFL KL forward + closed-form backward against a frozen teacher (`det_kd_cls_fwd`, `det_kd_cls_bwd`, `det_kd_dfl`, `det_kd_combine`, plus `det_kd_gt_verify` when `distill_loss_with_context` is given a matching GT assignment with `gt_verify = true`); decodes f16 teacher words bit by bit without requiring `shader-f16` |
 | [Local RGB feedback](WORLD.md#local-rgb-feedback) | `kernels::vision::rgb_feedback` | f32, f16 (f32 computation) | One invocation per pixel reads the clamped prediction and the newest context frame in a clipped 3×3 window. It writes the corrected RGB triple without modifying either input. Supports batched histories, offsets and plan replay. |
 | [Learned RGB feedback](notes/motion-feedback.md) | `kernels::vision::rgb_feedback` | f32, f16 (f32 computation) | One invocation per pixel gathers a 3×3 stencil across the forecast and two history frames. A 32 → 16 → 8 readout mixes the RGB directions. The shader generator embeds the CPU weights as literals, so the recorded plan needs no weight upload. |
+| [Forecast midpoints](#forecast-midpoints) | `kernels::vision::forecast_midpoint` | f32, f16 | Average two trajectory outputs before feedback, decoding or activation |
 | letterbox | `kernels::vision::letterbox_rgb8` | u8 → f32, f16 (the f32 value rounded once) | padding grey or resized image sampled with folo-data's `ResizePlan` (integer box prefilter + 11-bit fixed-point bilinear taps uploaded by the host), times `scale`: bit-exact with the CPU letterbox in f32 (within 1 binary16 ULP in f16). When `fx·fy ≥ 4`, `4·rw·rh > pw·ph`, and the compact `pw·ph` packed-`u32` intermediate fits both per-buffer limits and immediately available VRAM headroom (`MemoryBudget::estimate_headroom`), `letterbox_prefilter` reduces each `fx×fy` block once with a streaming word cache into packed `[R,G,B,0]` words, and `letterbox` samples 4 aligned `u32` corners per pixel with coalesced `vec4<T>` stores when `ow % 4 == 0` and `out_offset % 4 == 0` (also used on same-size non-prefiltered frames; row-uniform `wy == 0` skips unused vertical corners). Smaller prefilters (`fx·fy < 4`), tiny resized outputs, or memory-pressured runs fall back cleanly to 1-pass. Prefilter blocks whose sum could overflow u32 are refused (the caller letterboxes on the host) |
 | detection candidates | `kernels::vision::{detect_candidates, detect_candidates_with_iou}` | f32, f16 → u32 (decoded in f32) | one thread per (image, anchor) (`detect.wgsl`, prepending `detect_common.wgsl` for `sigmoid_f`/`fexp`): exploits monotonicity of sigmoid and `clamp(p_cls, 0, 1)^(1 - α) · sigmoid(iou_logit)^α` by scanning raw class logits first (with an explicit `c = 0` NaN bit-test, or bypassing `CLS` directly when `has_iou != 0 && α == 1.0`), evaluating the fused score on the winning logit — and, for an above-threshold winner at `c > 0`, on the previous running maximum to decide whether to rescan `0..best` for an earlier f32 tie; above `conf`, computes the DFL softmax expectation of each side (register-caching `R` logits per side in a single global read when `R ∈ 1..=32`, general two-pass fallback otherwise), the box around the anchor times the stride, and appends a 7-word record `(anchor, class, score, x1, y1, x2, y2)` with an atomic counter per image (5 storage bindings; aliases `cls_raw` on `@binding(5)` when `has_iou == 0`) |
 | PeakSuppress (`o2o` spatial competition) | `kernels::peak_suppress::{peak_suppress_forward, peak_suppress_backward}` | f32, f16 independently per input (f32 math & `d_alpha`) | single-dispatch `16×16` shared-memory tiled forward (`peak_suppress_fwd`, `18×18` `sh_z`) computing `z - ((max_3x3(z) - z) · sigmoid(gate_logit)) · softplus(alpha)` in `F32` registers; atomic-free deterministic backward recomputing `3×3` row-major first-maximum argmax in shared memory (`20×20` `sh_z`, `18×18` `sh_dg`/`sh_idx`) with finite-weight peak cancellation guard (`peak_suppress_bwd_cls[_alpha]`), 1-barrier subgroup / portable tree `F32` `d_alpha` reduction (`peak_suppress_bwd_alpha_{part,reduce}`, skipping the reduce dispatch when `B · tiles_y · tiles_x == 1`), and channel-looping `18×18` tiled `d_gate_logit` (`peak_suppress_bwd_gate`), saving zero pooling index buffers |
@@ -467,6 +468,49 @@ On `wasm32` the same crate runs on the browser's WebGPU. Nothing may block the p
 The f16 kernels need `shader-f16`; without it they return `GpuError::Unsupported`. Everything not listed as f16
 is f32-only. f16 is storage: every f16 kernel widens to f32 on load, computes and accumulates in f32, and rounds once
 on the store (the GEMM and conv tiles are f32 in workgroup memory).
+
+### Forecast midpoints
+
+At the end of an [opposite-noise forecast](notes/opposite-noise.md), World
+and Omni have two tensors for each output. `folo_gpu::try_forecast_midpoint`
+combines each pair in one dispatch. The inputs must be nonempty contiguous
+views on one GPU with identical shapes and floating-point types. They can
+share storage and start at different element offsets. A thread reads one
+element of each view and writes one element of a fresh output. The kernel
+checks the range of each input including its offset. Training with gradients,
+strided views and CPU calls retain the ordinary differentiable operations.
+
+For F16, load both elements into F32, add and halve, then round once. For F32
+halve the operands before addition when either magnitude exceeds half the
+maximum finite value. Otherwise add before halving, preserving small values
+on hardware with gradual underflow. The threshold uses the exact bit pattern
+`0x7effffff`. The same rule applies to frames, feature maps, recurrent state,
+reward and termination logits. This midpoint combines two completed solves.
+The Midpoint ODE solver operates within each solve and is unchanged.
+
+Run `cargo bench -p folo-world --bench endpoint` for the following comparison.
+The benchmark replays **only the output averaging** on independent, seeded
+pairs of tensors. The four-output examples add a 64 × 8 × 8 state and one
+and two head values, or maps of 64 × 12 × 40, 128 × 6 × 20 and 256 × 3 × 10
+elements. The benchmark uses flat arrays of the indicated lengths. The
+table reports microseconds per replay on an RTX 4080 SUPER with Vulkan.
+Take the median of twelve alternating rounds, synchronizing after each
+group of 64 replays. Inputs stay on the GPU. Readback and comparison
+happen outside timing.
+
+| Outputs | F32 ordinary | F32 fused | F16 ordinary | F16 fused |
+|---|---:|---:|---:|---:|
+| 64 × 64 RGB | 16.598 | 2.786 | 7.810 | 2.738 |
+| 320 × 96 RGB | 18.478 | 3.016 | 8.546 | 2.980 |
+| 640 × 192 RGB | 26.824 | 3.831 | 11.620 | 3.593 |
+| 64 × 64 with memory and heads | 72.873 | 7.219 | 26.314 | 6.252 |
+| 320 × 96 with three feature maps | 62.566 | 6.454 | 32.466 | 7.300 |
+
+Each pair needs one dispatch, down from 12 traced operations in F32 and
+five in F16. The outputs matched bit for bit on all ten fixtures. The
+fused means took less time in 119 of 120 paired rounds. The
+[whole-step results](notes/opposite-noise.md#averaging-on-the-gpu) are
+smaller and include regressions.
 
 ### GEMM design
 

@@ -24,7 +24,7 @@ See [docs/WORLD.md](../../docs/WORLD.md) for the normative architecture, Rectifi
 | `src/sampler.rs` | `OdeSolver` (`Euler`, `Midpoint`, `Heun`), `TimeSchedule` (`Uniform`, `Shifted(f32)`, `Cosine`), `SampleConfig` (`cfg_rescale`, `deterministic_init`, `color_feedback`, `motion_feedback`, `antithetic_mean`), zero-upload device-resident `sample_next_frame` / `sample_next_frame_from_noise` (`*_with_memory` variants advancing recurrent memory once per environment step) |
 | `src/sampler/color.rs` | [Local RGB feedback](../../docs/WORLD.md#local-rgb-feedback) shared with Omni. Validates the codec, preserves raw endpoints and dispatches the optional CPU or GPU correction. |
 | `src/sampler/motion/{mod,stencil}.rs` | [Learned motion feedback](../../docs/notes/motion-feedback.md). Builds eight local RGB corrections from the current forecast and two previous frames, then mixes them using fixed weights shared with the GPU kernel. |
-| `src/sampler/endpoint.rs` | [Opposite-noise forecasts](../../docs/notes/opposite-noise.md) and shared raw outputs before clamping, color feedback and decoding. |
+| `src/sampler/endpoint.rs` | [Opposite-noise forecasts](../../docs/notes/opposite-noise.md) and shared raw outputs before clamping, RGB feedback and decoding. |
 | `src/model/sampling.rs` | `NativeSampler` binds one backbone to the solve. Internal requests share conditioning, stem and residual terms, batch the solver's FiLM/AdaLN projections and pair compatible GPU guidance branches or [opposite starts](../../docs/notes/opposite-noise.md#opposite-starts-on-the-gpu) |
 | `src/rollout.rs` | `RolloutState` (including optional device-resident `memory`), `RolloutStep`, `RolloutEngine<W>` with O(1) counterfactual branching and `folo_gpu::ForwardPlans::run_many` replay |
 | `src/batched_rollout/` | `wasm32`-clean `mod.rs` (`BatchedRolloutEngine<W>`, `BatchedNoiseMode`), `core.rs` (model-borrowing `BatchedRolloutCore`), `state.rs` (`BatchedRolloutState`, `BatchedRolloutStep`), and `helpers.rs` for parallel `B`-branch MPC, counterfactual planning, and batched evaluation (`reset_broadcast`, `reset_from_rollout_state`, `select_branches`, `step_batch`, and VAE-skipping `step_batch_latents` + `decode_latents`) |
@@ -53,6 +53,7 @@ See [docs/WORLD.md](../../docs/WORLD.md) for the normative architecture, Rectifi
 | `benches/swiglu.rs` | [DiT feed-forward benchmark](../../docs/WORLD.md#cpu-feed-forward-windows) for native CPU inference. |
 | `benches/feedback.rs` | Paired 16-step RGB rollouts from recorded episodes or a discrete simulator, with motion, reward and timing comparisons. Also compares five [forecast controls](../../docs/notes/opposite-noise.md) and checks [CPU rollout fingerprints](../../docs/WORLD.md#cpu-game-rollouts) across revisions. |
 | `benches/guided.rs` | Single-stream GPU rollout latency, operation counts and 16-step fingerprints with optional trained weights (`FOLO_BENCH_UNET` and `FOLO_BENCH_DIT`). `FOLO_BENCH_GAMES=1` also measures RGB PSNR against the built-in Pong and Shooter simulators. `FOLO_BENCH_OPPOSITE=1` measures two trajectories per forecast. `FOLO_BENCH_GAME` selects a matching UNet game. |
+| `benches/endpoint.rs` | [Forecast midpoint](../../docs/GPU.md#forecast-midpoints) latency and bitwise checks for two completed trajectories |
 | `benches/rollout.rs` | GPU interactive rollout benchmark for `folo-world-n` @ 64×64 (stateless & `memory_channels = 64`; 1-step & 3-step Euler, 2-step Midpoint, eager vs `ForwardPlans::run_many`, F32 & F16) |
 | `benches/latent_rollout.rs` | GPU interactive latent rollout benchmark for `folo-world-n` + `WorldVae` (`d8c8`, `Nearest` & `PixelShuffle`) @ 256×256 (`32×32×8` latent, F32 & F16) + 256×256 VAE decode, train-step, and 16-epoch recon PSNR (F32 & AMP) |
 | `benches/batched_rollout.rs` | GPU batched MPC rollout benchmark comparing `BatchedRolloutEngine` (`B = 16`) vs `16×` sequential `RolloutEngine` (`B = 1`) at 64×64 pixel-space and 256×256 latent-space (decoded & latents-only) |
@@ -68,6 +69,7 @@ cargo check --target wasm32-unknown-unknown -p folo-world
 cargo bench -p folo-world --bench rollout
 cargo bench -p folo-world --bench sampling
 cargo bench -p folo-world --bench guided
+cargo bench -p folo-world --bench endpoint
 cargo bench -p folo-world --bench latent_rollout
 cargo bench -p folo-world --bench batched_rollout
 cargo bench -p folo-world --bench dit_rollout

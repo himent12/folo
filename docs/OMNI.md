@@ -512,7 +512,9 @@ decodes next-frame boxes directly from `FuturePyramid` with zero pixel re-encodi
 [point forecast from two solves](notes/opposite-noise.md). Both trajectories
 share the prepared observation features, action and incoming memory.
 The sampler averages raw endpoints and recurrent outputs before updating
-history and averages the two future pyramids before detection. Usual
+history and averages the two future pyramids before detection. A
+[GPU midpoint kernel](GPU.md#forecast-midpoints) can combine each pair
+of contiguous outputs in a single dispatch. Usual
 clamping and optional RGB feedback run once. This doubles the number of
 dynamics evaluations. `gaussian` remains the default. `zero` runs one
 deterministic solve.

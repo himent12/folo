@@ -125,3 +125,63 @@ fn antithetic_plan_does_not_replay_a_previous_single_trajectory() {
         assert_eq!(planned.plan_replays(), start + 1, "{:?}", planned.plan_refusal());
     }
 }
+
+#[test]
+fn gpu_forecast_midpoint_handles_shared_offsets_tails_and_extremes() {
+    let Some(dev) = common::gpu() else { return };
+    let _guard = no_grad();
+    // The lanes share an allocation, with odd offsets and a partial workgroup.
+    const N: usize = 259;
+    for dt in [DType::F32, DType::F16] {
+        if dt == DType::F16 && !folo_core::backend::computes_f16(dev) {
+            continue;
+        }
+        let mut values = (0..2 * N + 3).map(|i| (i as f32 - 151.) / 25.).collect::<Vec<_>>();
+        let m = if dt == DType::F16 { 65504. } else { f32::MAX };
+        values[1..6].copy_from_slice(&[m, m, -m, 0.5 * m, -m]);
+        values[N + 2..N + 7].copy_from_slice(&[m, -m, -m, 0.5 * m, 0.3 * m]);
+        let host = Tensor::from_vec(values, [2 * N + 3]).unwrap().to_dtype(dt).unwrap();
+        let x = host.to_device(dev).unwrap();
+        let a = x.narrow(0, 1, N).unwrap();
+        let b = x.narrow(0, N + 2, N).unwrap();
+        let out = folo_gpu::try_forecast_midpoint(&a, &b).unwrap().expect("contiguous pair");
+        let expected = folo_world::sampler::trajectory_midpoint(
+            &host.narrow(0, 1, N).unwrap(),
+            &host.narrow(0, N + 2, N).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(out.dtype(), dt);
+        assert_eq!(out.device(), dev);
+        assert_eq!(bits(&out), bits(&expected));
+        folo_core::with_grad(|| {
+            assert!(folo_gpu::try_forecast_midpoint(&a, &b).unwrap().is_none());
+        });
+
+        // Both input offsets are internal views of the same external buffer.
+        // Change that buffer after capture so a stale binding cannot pass.
+        let plans = folo_gpu::ForwardPlans::new();
+        let run = |input: &Tensor| {
+            plans
+                .run::<folo_core::Error>(&[], input, &|_| {}, |s| {
+                    let left = s.narrow(0, 1, N)?;
+                    let right = s.narrow(0, N + 2, N)?;
+                    Ok(vec![folo_gpu::try_forecast_midpoint(&left, &right)?.unwrap()])
+                })
+                .unwrap()
+                .remove(0)
+        };
+        for _ in 0..3 {
+            assert_eq!(bits(&run(&x)), bits(&expected));
+        }
+        let replays = plans.replays();
+        let changed = Tensor::full_with([2 * N + 3], 0.75, dt, dev).unwrap();
+        assert_eq!(bits(&run(&changed)), bits(&changed.narrow(0, 0, N).unwrap()));
+        assert_eq!(plans.replays(), replays + 1, "{:?}", plans.refusal());
+
+        let strided = a.reshape([7, 37]).unwrap().transpose(0, 1).unwrap();
+        assert!(folo_gpu::try_forecast_midpoint(&strided, &strided).unwrap().is_none());
+        assert!(folo_gpu::try_forecast_midpoint(&a, &b.narrow(0, 0, 1).unwrap()).unwrap().is_none());
+        let control = folo_world::sampler::trajectory_midpoint(&strided, &strided).unwrap();
+        assert_eq!(bits(&control), bits(&strided));
+    }
+}
