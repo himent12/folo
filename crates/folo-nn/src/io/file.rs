@@ -171,6 +171,7 @@ impl std::ops::Deref for Bytes {
 pub struct FoloFile {
     bytes: Bytes,
     container: Container,
+    packed: Vec<Option<super::lut::Packed>>,
     meta: FileMetadata,
     index: HashMap<String, usize>,
     warnings: Vec<String>,
@@ -223,7 +224,8 @@ impl FoloFile {
     }
 
     fn from_parts(bytes: Bytes, imported: Option<FileMetadata>, detect_only: bool) -> Result<Self> {
-        let container = Container::parse(&bytes)?;
+        let mut container = Container::parse(&bytes)?;
+        let packed = super::lut::prepare(&mut container, &bytes, imported.is_some())?;
         let meta = match imported {
             Some(m) => m,
             None => {
@@ -268,7 +270,7 @@ impl FoloFile {
             "a weights file holds only the model namespace, but it has {}",
             non_model.join(", ")
         );
-        let mut file = Self { bytes, container, meta, index, warnings, checkpoint: None };
+        let mut file = Self { bytes, container, packed, meta, index, warnings, checkpoint: None };
         if file.meta.kind() == FileKind::Checkpoint {
             file.checkpoint = Some(checkpoint::validate(&file)?);
         }
@@ -316,12 +318,12 @@ impl FoloFile {
         &self.warnings
     }
 
-    /// Every tensor entry, in header order.
+    /// Logical tensors in header order. Packed tensors retain their physical byte offsets.
     pub fn tensor_infos(&self) -> &[TensorInfo] {
         &self.container.tensors
     }
 
-    /// Entry of `name`.
+    /// Logical dtype and shape of `name`, with its physical byte offsets.
     pub fn info(&self, name: &str) -> Option<&TensorInfo> {
         self.index.get(name).map(|&i| &self.container.tensors[i])
     }
@@ -346,8 +348,14 @@ impl FoloFile {
 
     /// Decode a tensor (CPU).
     pub fn tensor(&self, name: &str) -> Result<Tensor> {
-        let info = self.info(name).ok_or_else(|| Error::Load(format!("the file has no tensor `{name}`")))?;
-        decode(info, self.container.data(&self.bytes, info))
+        let &i =
+            self.index.get(name).ok_or_else(|| Error::Load(format!("the file has no tensor `{name}`")))?;
+        let info = &self.container.tensors[i];
+        let data = self.container.data(&self.bytes, info);
+        match self.packed.get(i) {
+            Some(Some(block)) => block.decode(info, data),
+            _ => decode(info, data),
+        }
     }
 
     pub(crate) fn counter(&self, name: &str) -> Result<u64> {
@@ -528,9 +536,9 @@ impl ModelFile {
         pub fn checkpoint(&self) -> Option<&CheckpointMeta>;
         /// Warnings from opening (ignored reserved tensors).
         pub fn warnings(&self) -> &[String];
-        /// Every tensor entry, in header order.
+        /// Logical tensors in header order. Packed tensors retain their physical byte offsets.
         pub fn tensor_infos(&self) -> &[TensorInfo];
-        /// Entry of `name`.
+        /// Logical dtype and shape of `name`, with its physical byte offsets.
         pub fn info(&self, name: &str) -> Option<&TensorInfo>;
         /// Full names in namespace `ns`, sorted.
         pub fn names(&self, ns: Namespace) -> Vec<&str>;

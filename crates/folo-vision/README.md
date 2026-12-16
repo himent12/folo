@@ -40,6 +40,7 @@ and [VISION.md](../../docs/VISION.md) is the tour of the implementation.
 | `tests/` | Four domain integration test binaries (`model/`, `train/`, `detect/`, `gpu/`), listed below; `common/` (shared test helpers), `golden/folo-n-names.txt`, `fixtures/` (`coco/`, `coco_full/`: from `bench/parity/coco_reference.py`; `fusion/`: from `bench/fusion/make_fixture.py`) |
 | `benches/` | Benchmarks, listed below, sharing `benches/common/mod.rs` |
 | `examples/candidate_dump.rs` | Dumps a model's pre-NMS candidates on a COCO split, for `bench/fusion/` |
+| `examples/lut_calibration.rs` | Samples unlabeled input patches for the [LUT1 fitter](../../bench/lut/README.md) |
 | `examples/compact_box.rs` | Fits the [compact FOLO-n box head](../../docs/MODEL.md#compact-nano-box-head) from a frozen detector on training images |
 
 ## From MODEL.md to the code

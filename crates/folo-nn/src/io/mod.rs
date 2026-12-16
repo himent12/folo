@@ -4,6 +4,7 @@
 mod checkpoint;
 mod export;
 mod file;
+mod lut;
 mod meta;
 mod publish;
 mod replace;
