@@ -7,6 +7,8 @@ use rayon::prelude::*;
 use crate::backend::{Backend, BinaryOp, Conv2dParams, Pool2dParams, ReduceOp, UnaryOp, View};
 use crate::{CpuStorage, DType, Device, Element, Error, Layout, Result, Shape, Storage, with_cpu_storage};
 
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) mod attention;
 mod cast;
 mod conv;
 pub(crate) mod elementwise;
@@ -355,6 +357,43 @@ impl Drop for PooledSlice<'_> {
             recycle(std::mem::take(v));
         }
     }
+}
+
+/// Copy CPU inputs while holding one deduplicated set of read locks. A
+/// parallel iterator may run a waiting writer on the lock owner's thread.
+/// Allocate before locking (even a poisoned pool fill can call Rayon), gather
+/// serially and release every guard before handing work to the pool.
+pub(crate) fn snapshots_f32<const N: usize>(
+    tensors: [&crate::Tensor; N],
+    op: &'static str,
+) -> Result<[PooledSlice<'static>; N]> {
+    let mut buffers = tensors.map(|x| alloc_uninit(x.numel()));
+    crate::ops::with_views_of(tensors, |views| -> Result<()> {
+        for (view, out) in views.iter().zip(&mut buffers) {
+            let src = f32s(view, op)?;
+            let l = view.layout;
+            if out.is_empty() {
+                continue;
+            }
+            if let Some(r) = l.contiguous_range() {
+                out.copy_from_slice(&src[r]);
+                continue;
+            }
+            let plan = crate::layout::RowPlan::new(l.dims(), [l.strides()], [l.offset()]);
+            plan.for_rows(0..plan.rows, |i, [offset]| {
+                let row = &mut out[i * plan.len..(i + 1) * plan.len];
+                if plan.inner[0] == 1 {
+                    row.copy_from_slice(&src[offset..offset + plan.len]);
+                } else {
+                    for (j, v) in row.iter_mut().enumerate() {
+                        *v = src[offset + j * plan.inner[0]];
+                    }
+                }
+            });
+        }
+        Ok(())
+    })?;
+    Ok(buffers.map(PooledSlice::Owned))
 }
 
 /// The elements of an `F32` view as a contiguous slice (borrowed when contiguous; pooled & recycled when strided).

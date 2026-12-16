@@ -543,6 +543,52 @@ cache-sized part.
 the global pool) with the caller's grad mode and autocast state. CPU forwards and predictions use it so their many
 parallel kernels start inside a pool instead of each waking one from outside.
 
+### Eight-query self-attention
+
+The native [attention kernel](../crates/folo-core/src/cpu/attention.rs) assigns one query to each of
+eight lanes. For query block `i..i+8`, it transposes just those rows into a `D × 8` panel. For four
+keys `j..j+4`, each feature adds an outer product to the 8 × 4 dot products. Each lane then evaluates
+the usual max-shifted softmax over keys. A second pass takes the outer product of eight probabilities
+with eight value channels at a time. This writes the requested `BHND` or `BNHD` layout directly.
+
+The point of changing axes is to keep the reduction order. Multiplications and additions are separate,
+features and keys are visited in increasing order, and the exponentials and reciprocal are the same
+as in the scalar loop. No probability is dropped. For another use of this axis choice on different
+hardware see [Irabor and Casas, October 2026](https://arxiv.org/abs/2610.29489). FOLO uses a short
+fixed-width tile and stores eight complete score rows, without online rescaling. An active task uses
+`32 N` bytes of score scratch (at most 128 KiB) and up to 4 KiB of packed queries. Tasks own disjoint
+output rows. AVX2 is detected at runtime on x86-64, with the same loop available as portable Rust.
+
+This runs on CPU F32 under `no_grad` for noncausal equal-length attention without saved log sums.
+Lengths must be multiples of eight in 64–4096 and head widths multiples of eight in 16–128. This
+includes the existing F32 computation for promoted CPU F16 inputs. Other shapes, masks, WebAssembly
+and backward use the previous attention kernels. Native packed-QKV inference can split independent
+rows in parallel from 8,192 elements per Q, K or V tensor. It applies optional QK RMS normalization
+and 2-D RoPE. The gradient path still saves both inverse standard deviations when needed.
+
+Both attention and packed preparation take snapshots before they launch parallel work. Each stage
+uses `12 B H N D` bytes for a complete F32 QKV snapshot, or 768 KiB at 1 × 4 × 256 × 64. These
+stages run in sequence. The snapshots give every task stable input even if a different worker
+subsequently updates a tensor. A worker can run a waiting writer while stealing work, so all read
+locks are released before parallel execution. The buffers return to the CPU pool on drop.
+
+Run `RAYON_NUM_THREADS=8 cargo bench -p folo-core --bench attention` and repeat with `1`. These
+are i7-14700KF medians in milliseconds from nine alternating pairs on the performance cores.
+The scalar control leaves recording enabled with no trainable inputs, so it builds no tape.
+The packed columns include splitting QKV, normalization, rotation and attention. Both packed paths
+use the same input snapshots. All output
+bits agreed on every row at both worker counts. The [game benchmark](WORLD.md#cpu-game-rollouts)
+measures how much of this carries through the model.
+
+| B × heads × tokens × width | Attention scalar | Attention 8 workers | Packed scalar | Packed 8 workers | Packed 1-worker speedup |
+|---|---:|---:|---:|---:|---:|
+| 1 × 4 × 64 × 48 | 0.455 | 0.071 | 0.525 | 0.142 | 2.07× |
+| 1 × 4 × 256 × 64 | 7.766 | 0.655 | 8.926 | 0.675 | 3.14× |
+| 4 × 4 × 256 × 64 | 33.698 | 2.241 | 35.011 | 3.016 | 3.28× |
+| 1 × 4 × 480 × 48 | 19.081 | 1.501 | 21.825 | 2.023 | 3.11× |
+| 1 × 8 × 576 × 64 | 80.581 | 4.391 | 84.277 | 6.532 | 3.76× |
+| 1 × 4 × 1024 × 64 | 131.991 | 7.571 | 134.476 | 7.650 | 4.01× |
+
 ## Determinism
 CPU results are bitwise identical from run to run and for every rayon thread count:
 - full and long-row reductions use fixed blocks (8192 elements) combined by a fixed-order pairwise tree;
