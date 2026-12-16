@@ -8,10 +8,22 @@ use super::SampleConfig;
 use crate::error::{Result, WorldError};
 
 impl SampleConfig {
+    pub(super) fn validate_feedback(&self) -> Result<()> {
+        if self.color_feedback && self.motion_feedback {
+            return Err(WorldError::Invalid(
+                "color_feedback and motion_feedback are mutually exclusive".into(),
+            ));
+        }
+        if self.uses_rgb_feedback() && !self.clamp_output {
+            return Err(WorldError::Invalid("RGB feedback requires clamp_output".into()));
+        }
+        Ok(())
+    }
+
     /// Validate the solver and ensure any RGB feedback is compatible with this codec.
     pub fn validate_for_codec(&self, codec: &dyn crate::SpatialCodec) -> Result<()> {
         self.validate()?;
-        if self.color_feedback {
+        if self.uses_rgb_feedback() {
             Self::check_rgb(codec.is_pixel_identity(), codec.latent_channels())?;
         }
         Ok(())
@@ -20,7 +32,7 @@ impl SampleConfig {
     /// Check sampling compatibility before constructing a trainer or loading a codec.
     pub fn validate_for_model(&self, model: &crate::WorldModelConfig) -> Result<()> {
         self.validate()?;
-        if self.color_feedback {
+        if self.uses_rgb_feedback() {
             Self::check_rgb(!model.latent_space, model.latent_channels)?;
         }
         Ok(())
@@ -28,27 +40,28 @@ impl SampleConfig {
 
     fn check_rgb(pixel_identity: bool, channels: usize) -> Result<()> {
         if !pixel_identity || channels != 3 {
-            return Err(WorldError::Invalid("color feedback requires an RGB pixel model".into()));
+            return Err(WorldError::Invalid("RGB feedback requires an RGB pixel model".into()));
         }
         Ok(())
     }
 
     /// Finish a sampled frame, returning `(frame, raw_frame)`. The raw endpoint is
     /// always preserved, even when a non-finite value is hidden by clamping.
-    /// Shared by the World and Omni integrators. Color feedback requires a
-    /// clamped RGB pixel codec, and never differentiates through color selection.
+    /// Shared by the World and Omni integrators. RGB feedback requires a
+    /// clamped RGB pixel codec, and never differentiates through the correction.
     pub fn finish_frame(
         &self,
         raw: Tensor,
         context: &Tensor,
         pixel_identity: bool,
     ) -> Result<(Tensor, Tensor)> {
+        self.validate_feedback()?;
         let clamp = self.clamp_output && pixel_identity;
-        let frame = if self.color_feedback {
+        let frame = if self.uses_rgb_feedback() {
             if !clamp {
-                return Err(WorldError::Invalid("color feedback requires a clamped RGB pixel model".into()));
+                return Err(WorldError::Invalid("RGB feedback requires a clamped RGB pixel model".into()));
             }
-            feedback(&raw, context)?
+            feedback(self.motion_feedback, &raw, context)?
         } else if clamp {
             raw.clamp(-1.0, 1.0)?
         } else {
@@ -58,9 +71,9 @@ impl SampleConfig {
     }
 }
 
-fn feedback(raw: &Tensor, context: &Tensor) -> Result<Tensor> {
+fn feedback(motion: bool, raw: &Tensor, context: &Tensor) -> Result<Tensor> {
     if folo_core::is_grad_enabled() && (raw.requires_grad() || context.requires_grad()) {
-        return Err(WorldError::Invalid("color feedback requires inference without gradients".into()));
+        return Err(WorldError::Invalid("RGB feedback requires inference without gradients".into()));
     }
     let (b, cc, h, w) = context.dims4()?;
     if b == 0
@@ -74,11 +87,18 @@ fn feedback(raw: &Tensor, context: &Tensor) -> Result<Tensor> {
         || context.dtype() != raw.dtype()
     {
         return Err(WorldError::Invalid(
-            "color feedback expects RGB [B, 3, H, W] and history [B, 3 * L, H, W] on the same device and F32 or F16 dtype".into(),
+            "RGB feedback expects RGB [B, 3, H, W] and history [B, 3 * L, H, W] on the same device and F32 or F16 dtype".into(),
         ));
     }
     if !raw.device().is_cpu() {
-        return Ok(folo_gpu::color_feedback(raw, context)?);
+        return Ok(if motion {
+            folo_gpu::motion_feedback(raw, context)?
+        } else {
+            folo_gpu::color_feedback(raw, context)?
+        });
+    }
+    if motion {
+        return super::motion::apply(raw, context, [b, cc, h, w]);
     }
     let prev = context.narrow(1, cc - 3, 3)?.to_dtype(DType::F32)?;
     let mut pred = raw.to_dtype(DType::F32)?.to_vec::<f32>()?;
@@ -174,14 +194,14 @@ mod tests {
             assert!((pair[0] - 0.02).abs() < 1e-6 && (pair[1] - 0.04).abs() < 1e-6);
         }
         // A flat new color is unaffected by a distant prior.
-        assert_eq!(feedback(&gray(&[-0.4]), &gray(&[0.1]))?.to_vec::<f32>()?, [-0.4; 3]);
+        assert_eq!(feedback(false, &gray(&[-0.4]), &gray(&[0.1]))?.to_vec::<f32>()?, [-0.4; 3]);
         Ok(())
     }
 
     #[test]
     fn color_choice_uses_one_rgb_sample_and_preserves_center_ties() -> Result<()> {
         let old = gray(&[0.04, -0.04, 0.04]);
-        let y = feedback(&gray(&[0.; 3]), &old)?.to_vec::<f32>()?;
+        let y = feedback(false, &gray(&[0.; 3]), &old)?.to_vec::<f32>()?;
         let expected = 0.04 * (0.0025 / 0.0041) * (1.0f32 - 0.0016 / 0.0144).powi(2);
         for channel in y.as_chunks::<3>().0 {
             assert!((channel[0] - expected).abs() < 1e-6);
@@ -191,7 +211,7 @@ mod tests {
         // Equal nearby colors differ only in which channel is nonzero.
         // When the center is farther away, the first in row order wins.
         let prev = Tensor::from_vec(vec![0.04, 0.2, 0., 0., 0.2, 0.04, 0., 0.2, 0.], [1, 3, 1, 3])?;
-        let y = feedback(&gray(&[0.; 3]), &prev)?.to_vec::<f32>()?;
+        let y = feedback(false, &gray(&[0.; 3]), &prev)?.to_vec::<f32>()?;
         assert!(y[1] > 0. && y[4] == 0. && y[7] == 0.);
         Ok(())
     }
@@ -201,11 +221,11 @@ mod tests {
         let mut rng = Rng::seed(318);
         let raw = Tensor::randn([2, 3, 7, 12], 0., 0.25, &mut rng).narrow(3, 1, 9)?;
         let prev = Tensor::randn([2, 9, 7, 12], 0., 0.15, &mut rng).narrow(3, 1, 9)?;
-        let out = feedback(&raw, &prev)?;
+        let out = feedback(false, &raw, &prev)?;
         for b in 0..2 {
             let sample = raw.narrow(0, b, 1)?;
             let last = prev.narrow(0, b, 1)?.narrow(1, 6, 3)?;
-            let y = feedback(&sample, &last)?.to_vec::<f32>()?;
+            let y = feedback(false, &sample, &last)?.to_vec::<f32>()?;
             assert_eq!(out.narrow(0, b, 1)?.to_vec::<f32>()?, y);
             let x = sample.clamp(-1., 1.)?.to_vec::<f32>()?;
             let n = 7 * 9;

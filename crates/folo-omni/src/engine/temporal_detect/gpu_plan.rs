@@ -549,7 +549,8 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
                     | (u64::from(dtype == DType::F16) << 10)
                     | (u64::from(mem_dt == DType::F32) << 11)
                     | (u64::from(sample_cfg.color_feedback) << 12)
-                    | (u64::from(sample_cfg.antithetic_mean) << 13);
+                    | (u64::from(sample_cfg.antithetic_mean) << 13)
+                    | (u64::from(sample_cfg.motion_feedback) << 14);
                 let ant_key: AnticipatePlanKey = [
                     STAGE_ANTICIPATE,
                     ant_flags,

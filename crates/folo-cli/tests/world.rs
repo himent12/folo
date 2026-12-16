@@ -46,12 +46,19 @@ fn world_envs_and_describe() {
     assert_describe_has(
         &["world", "eval"],
         "args",
-        &["eval_batch_size", "schedule", "cfg_rescale", "color_feedback", "forecast_noise"],
+        &[
+            "eval_batch_size",
+            "schedule",
+            "cfg_rescale",
+            "color_feedback",
+            "motion_feedback",
+            "forecast_noise",
+        ],
     );
     assert_describe_has(
         &["world", "rollout"],
         "args",
-        &["schedule", "cfg_rescale", "color_feedback", "forecast_noise"],
+        &["schedule", "cfg_rescale", "color_feedback", "motion_feedback", "forecast_noise"],
     );
 }
 
@@ -147,11 +154,11 @@ fn world_train_inspect_eval_bench_rollout_export_end_to_end() {
 
     let ev_env = cmd_ok(
         &["world", "eval", "--model", s(&best_wt)],
-        "--env arena --horizon 2 --episodes 1 --denoise-steps 2 --device cpu --seed 42",
+        "--env arena --horizon 2 --episodes 1 --denoise-steps 2 --device cpu --seed 42 --motion-feedback",
     );
     assert_match(
         &ev_env,
-        json!({"source": "env", "env": "arena", "episodes": 1,"color_feedback":false, "forecast_noise":"gaussian"}),
+        json!({"source": "env", "env": "arena", "episodes": 1,"color_feedback":false,"motion_feedback":true, "forecast_noise":"gaussian"}),
     );
     assert!(varr(&ev_env["report"]["rollout"]).len() == 2 && ev_env["entity_presence_recall"].is_f64());
 

@@ -4,6 +4,7 @@
 
 mod color;
 mod endpoint;
+mod motion;
 
 pub use endpoint::{OdeEndpoint, trajectory_midpoint};
 
@@ -148,6 +149,11 @@ pub struct SampleConfig {
     /// Inference only, for clamped RGB pixel models. Disabled by default.
     #[serde(skip_serializing_if = "crate::config::is_false")]
     pub color_feedback: bool,
+    /// Apply a learned correction from the predicted RGB patch and up to two
+    /// history frames before advancing context. Inference only, off by default.
+    /// Mutually exclusive with analytic color feedback.
+    #[serde(skip_serializing_if = "crate::config::is_false")]
+    pub motion_feedback: bool,
     /// Flow-time discretization schedule from `t = 0.0` to `t = 1.0` (default [`TimeSchedule::Uniform`]).
     pub schedule: TimeSchedule,
     /// CFG variance-rescaling strength `phi` in `[0.0, 1.0]` (Lin et al., 2024; `0.0` disables
@@ -179,6 +185,7 @@ impl Default for SampleConfig {
             context_noise_level: 0.0,
             clamp_output: true,
             color_feedback: false,
+            motion_feedback: false,
             schedule: TimeSchedule::Uniform,
             cfg_rescale: 0.0,
             deterministic_init: false,
@@ -235,6 +242,17 @@ impl SampleConfig {
         self
     }
 
+    /// Enable the local motion correction for clamped RGB pixel models.
+    pub fn with_motion_feedback(mut self, enabled: bool) -> Self {
+        self.motion_feedback = enabled;
+        self
+    }
+
+    /// Whether the state update includes a correction after the ODE solve.
+    pub fn uses_rgb_feedback(&self) -> bool {
+        self.color_feedback || self.motion_feedback
+    }
+
     /// Validate all fields.
     pub fn validate(&self) -> Result<()> {
         if self.antithetic_mean && self.deterministic_init {
@@ -242,9 +260,7 @@ impl SampleConfig {
                 "antithetic_mean and deterministic_init are mutually exclusive".into(),
             ));
         }
-        if self.color_feedback && !self.clamp_output {
-            return Err(WorldError::Invalid("color feedback requires clamp_output".into()));
-        }
+        self.validate_feedback()?;
         if self.num_steps == 0 {
             return Err(WorldError::Invalid("SampleConfig::num_steps must be >= 1".into()));
         }

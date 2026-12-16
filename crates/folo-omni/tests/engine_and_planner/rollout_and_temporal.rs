@@ -32,8 +32,8 @@ fn gpu_rollout_replays_color_feedback_and_keeps_the_raw_endpoint() {
     let mut changed = false;
     // Keep the solve shape fixed after the initial memory warmup. Alternating
     // the option must select separate plans for otherwise identical state.
-    for (i, on) in [false, false, true, true, false, true, false, true, false].into_iter().enumerate() {
-        let cfg = base.with_color_feedback(on);
+    let modes = [base, base.with_color_feedback(true), base.with_motion_feedback(true)];
+    for (i, cfg) in modes.into_iter().cycle().take(13).enumerate() {
         let prev = engine.state().context.to_device(folo_core::Device::Cpu).unwrap();
         let step = engine.step_with_config(&Action::Discrete((i % 4) as u32), &cfg).unwrap();
         let raw = step.raw_latent.to_device(folo_core::Device::Cpu).unwrap();
@@ -41,10 +41,10 @@ fn gpu_rollout_replays_color_feedback_and_keeps_the_raw_endpoint() {
         assert_close(&step.frame, &expected, 2e-6, 0., "omni RGB feedback");
         let last = engine.state().context.narrow(1, 3, 3).unwrap();
         assert_close(&last, &expected, 2e-6, 0., "omni next context");
-        changed |= on && tensor_max_abs(&expected, &raw.clamp(-1., 1.).unwrap()) > 1e-5;
+        changed |= cfg.uses_rgb_feedback() && tensor_max_abs(&expected, &raw.clamp(-1., 1.).unwrap()) > 1e-5;
     }
     assert!(changed);
-    assert!(engine.plan_replays() >= 2, "{:?}", engine.plan_refusal());
+    assert!(engine.plan_replays() >= 6, "{:?}", engine.plan_refusal());
 }
 
 #[test]

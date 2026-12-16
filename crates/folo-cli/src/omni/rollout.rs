@@ -66,8 +66,14 @@ pub(super) fn rollout(args: OmniRolloutArgs, out: Out) -> Result<(), CliError> {
     let device = resolve_world_device("omni rollout", &args.device)?;
     let (loaded, meta) =
         load_omni_model_checked(&args.model, args.vae.as_deref(), device, "omni rollout", |meta| {
-            if args.color_feedback && (meta.model.latent_space || meta.model.latent_channels != 3) {
-                return Err(crate::world::invalid_config("--color-feedback requires an RGB pixel model"));
+            if (args.color_feedback || args.motion_feedback)
+                && (meta.model.latent_space || meta.model.latent_channels != 3)
+            {
+                return Err(crate::world::invalid_config(if args.motion_feedback {
+                    "--motion-feedback requires an RGB pixel model"
+                } else {
+                    "--color-feedback requires an RGB pixel model"
+                }));
             }
             Ok(())
         })?;
@@ -93,6 +99,7 @@ fn rollout_with_model<M: OmniModel>(
         .forecast_noise
         .apply(SampleConfig::new(solver, denoise_steps))
         .with_color_feedback(args.color_feedback)
+        .with_motion_feedback(args.motion_feedback)
         .with_cfg_scale(normalize_zero(args.cfg));
     let nms = NmsConfig { conf: args.conf, iou: args.iou, ..NmsConfig::default() };
 
@@ -254,6 +261,7 @@ fn rollout_with_model<M: OmniModel>(
         "solver": solver_name(solver),
         "denoise_steps": denoise_steps,
         "color_feedback": sample.color_feedback,
+            "motion_feedback": sample.motion_feedback,
         "forecast_noise": args.forecast_noise,
         "refine_forecast_boxes": args.refine_forecast_boxes,
         "horizon": inputs.actions.len(),

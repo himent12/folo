@@ -111,6 +111,7 @@ fn describe_omni_covers_every_subcommand_and_flag() {
             "dataset",
             "device",
             "color_feedback",
+            "motion_feedback",
             "forecast_noise",
             "refine_forecast_boxes",
         ],
@@ -590,6 +591,8 @@ fn omni_rollout_env_and_image_with_saved_frames() {
         "--actions 0,1 --horizon 2 --solver euler --denoise-steps 1 --device cpu --color-feedback --forecast-noise antithetic",
     );
     assert_eq!(done_img["color_feedback"], true);
+    assert_eq!(done_img["motion_feedback"], false);
+    cmd_err(&img_args, "--actions 0 --horizon 1 --motion-feedback --color-feedback", 2, "usage");
     assert_eq!(done_img["forecast_noise"], "antithetic");
     assert_eq!((&done_img["event"], varr(&done_img["saved_frames"]).len()), (&json!("done"), 2));
     assert!(out_dir.join("step_0001.png").is_file() && out_dir.join("step_0002.png").is_file());

@@ -370,7 +370,7 @@ with `FrameNormalize::NegOneToOne` for pixel-space runs, or `LatentEpisodeCache`
   action-history ring shift (`[act_1..L-1, action]`) when `context_len > 1` and
   `WorldModel::supports_action_history()` is `true`, and the recurrent memory update `h_{t-1} -> h_t` when
   `WorldModel::memory_shape(...)` is `Some(...)` into one cached GPU command list keyed by
-  `(solver, num_steps, cfg_scale, tau, clamp_output, color_feedback, schedule, cfg_rescale, deterministic_init, antithetic_mean, context_len,
+  `(solver, num_steps, cfg_scale, tau, clamp_output, color_feedback, motion_feedback, schedule, cfg_rescale, deterministic_init, antithetic_mean, context_len,
   has_reward_done, use_history, has_memory)`.
   During multi-step ODE integration (`Euler`, `Midpoint`, `Heun`, with or without CFG), every ODE substep
   reads the **same** incoming `h_{t-1}` and only the final conditioned evaluation's `memory_out` becomes
@@ -444,6 +444,22 @@ with `FrameNormalize::NegOneToOne` for pixel-space runs, or `LatentEpisodeCache`
     or unweighted `gamma^H * value_weight * V(s_H)` when `survival_weighting = false`, preserving
     full `f64` survival probabilities without `f32` cancellation) across `Exhaustive`, `BeamSearch`,
     `Cem`, and `Mppi`.
+
+### Learned motion feedback
+
+Use `--motion-feedback` on `folo world eval` or `folo world rollout`, or call
+`SampleConfig::with_motion_feedback(true)`. This optional
+[image correction](notes/motion-feedback.md) runs once per output frame,
+after the solver has finished and any opposite-noise trajectories have
+been averaged. At each pixel, a small fixed network mixes eight local
+changes extracted from the forecast and the last two context frames.
+If the context contains one frame, it fills both history positions.
+
+Use either learned motion feedback or analytic color feedback. Both
+require clamped RGB pixel models, preserve the raw solver endpoint and
+feed the corrected frame into the next step. Both default to off.
+Include `motion_feedback: false` in exhaustive Rust struct literals or
+use `..Default::default()`. Serialized configurations can omit the field.
 
 ### Local RGB feedback
 

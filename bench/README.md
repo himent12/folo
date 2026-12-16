@@ -15,6 +15,10 @@ Three different things in this repository are called "bench":
 
 ## World and Omni rollouts
 
+[Motion feedback](motion/README.md) describes the optional learned RGB update,
+how to collect frozen training windows, regenerate the readout and score
+matched forecasts on new sequences.
+
 [`forecast_controls.py`](forecast_controls.py) compares the five initialization
 and solver controls from the [World forecast benchmark](../docs/notes/opposite-noise.md).
 Pass one `--game NAME FILE.csv [FILE.csv ...]` group per simulator. The scorer

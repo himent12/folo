@@ -524,15 +524,17 @@ Diverse rollouts reject it for `Antithetic` and `AntitheticOrthogonal`.
 Independent branches remain available.
 
 ### Feedback in Omni rollouts
-
-For pixel-space RGB forecasts, `folo omni rollout --color-feedback`
+Pixel-space RGB forecasts support two optional corrections. Choose
+`folo omni rollout --color-feedback` for [local color matching](WORLD.md#local-rgb-feedback)
+or `--motion-feedback` for [learned motion and texture correction](notes/motion-feedback.md).
+Both run after any opposite-noise averaging and before updating history.
 uses the [same correction as World](WORLD.md#local-rgb-feedback).
 The returned image and the newest context frame include the correction.
 The current reward, termination, recurrent state and anticipated feature
 maps all come from the unmodified solve. Later steps can change as the
-corrected frame moves through the shared context. This option defaults to
-off and cannot be used with a latent model or `--vae`. It does not change
-how a detector scores boxes. A multi-future forecast returns the
+corrected frame moves through the shared context. Both options default to
+off and require a pixel model without `--vae`. The detector still scores
+boxes in the same way. A multi-future forecast returns the
 corrected RGB frames with either detection source. Its spread statistic
 still compares raw solver endpoints. When enabled in the training
 configuration, one-step pixel validation checks the raw endpoint for

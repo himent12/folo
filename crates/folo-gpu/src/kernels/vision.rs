@@ -1,6 +1,11 @@
 //! Detector pre- and post-processing: letterboxing `u8` RGB images, fused packed-`u32` `u8 -> f32/f16` scaling
 //! and RGB HWC -> CHW normalization, and decoding the detection head into compact above-threshold candidates.
 
+mod readout;
+mod weights;
+
+pub use readout::motion_gains;
+
 use super::detect::{MAX_REG_MAX, common_prelude};
 use super::{WGSL_MAIN_1D, check_buf, check_storage_slots, emit_binds, prod};
 use crate::DType;
@@ -29,6 +34,7 @@ kdef!(
     &[R, R, RW],
     Source::Static(include_str!("../shaders/color_feedback.wgsl"))
 );
+kdef!(MOTION_FEEDBACK, "motion_feedback", &[R, R, RW], Source::Generated(|_| readout::shader()));
 kdef!(LETTERBOX, "letterbox", &[R, R, RW], Source::Generated(gen_letterbox));
 kdef!(
     DETECT,
@@ -147,8 +153,8 @@ fn check_u32_end(off: usize, len: usize, msg: &str) -> Result<usize> {
         .ok_or_else(|| GpuError::Limit(format!("{msg} exceeds u32")))
 }
 
-/// Clamp a predicted NCHW frame and project nearby colors toward the latest RGB context.
-pub(crate) fn color_feedback(
+/// Correct one RGB forecast using the most recent NCHW context frames.
+pub(crate) fn rgb_feedback<const MOTION: bool>(
     ctx: &GpuContext,
     raw: &wgpu::Buffer,
     history: &wgpu::Buffer,
@@ -157,21 +163,22 @@ pub(crate) fn color_feedback(
     [x_off, hist_off]: [usize; 2],
     dtype: DType,
 ) -> Result<()> {
-    check_dtype(ctx, dtype, "color_feedback")?;
+    let def = if MOTION { &MOTION_FEEDBACK } else { &COLOR_FEEDBACK };
+    check_dtype(ctx, dtype, def.name)?;
     if b == 0 || h == 0 || w == 0 || cc < 3 || !cc.is_multiple_of(3) {
-        return Err(shape_err("color_feedback: expected nonempty RGB history"));
+        return Err(shape_err("RGB feedback: expected nonempty RGB history"));
     }
     let hw = prod(&[h, w])?;
     let pixels = prod(&[b, hw])?;
     let n = prod(&[pixels, 3])?;
-    let xe = check_u32_end(x_off, n, "color_feedback: prediction range")?;
-    let he = check_u32_end(hist_off, prod(&[pixels, cc])?, "color_feedback: history range")?;
-    check_buf(raw, xe, dtype, "color_feedback prediction")?;
-    check_buf(history, he, dtype, "color_feedback history")?;
-    check_buf(out, n, dtype, "color_feedback output")?;
-    let k = ctx.kernel(&COLOR_FEEDBACK, Spec::new().f16(dtype == DType::F16))?;
+    let xe = check_u32_end(x_off, n, "RGB feedback: prediction range")?;
+    let he = check_u32_end(hist_off, prod(&[pixels, cc])?, "RGB feedback: history range")?;
+    check_buf(raw, xe, dtype, "RGB feedback prediction")?;
+    check_buf(history, he, dtype, "RGB feedback history")?;
+    check_buf(out, n, dtype, "RGB feedback output")?;
+    let k = ctx.kernel(def, Spec::new().f16(dtype == DType::F16))?;
     let p = Params::new().uz(pixels)?.uz(hw)?.uz(w)?.uz(cc)?.uz(x_off)?.uz(hist_off)?;
-    ctx.dispatch(&k, &[raw, history, out], &p, ctx.grid_1d(pixels as u64, 256)?)
+    ctx.dispatch(&k, &[raw, history, out], &p, ctx.grid_1d(pixels as u64, if MOTION { 64 } else { 256 })?)
 }
 
 /// One image of [`letterbox_rgb8`]: canvas placement, resize taps, and prefilter factors.
@@ -538,8 +545,15 @@ pub fn upload_rgb8_hwc_to_chw_norm(
 }
 
 /// This module's kernels, for the precompile registry (`kernels::find_def`).
-pub(crate) static DEFS: &[&KernelDef] =
-    &[&LETTERBOX_PREFILTER, &LETTERBOX, &DETECT, &U8_SCALE, &RGB8_CHW_NORM, &COLOR_FEEDBACK];
+pub(crate) static DEFS: &[&KernelDef] = &[
+    &LETTERBOX_PREFILTER,
+    &LETTERBOX,
+    &DETECT,
+    &U8_SCALE,
+    &RGB8_CHW_NORM,
+    &COLOR_FEEDBACK,
+    &MOTION_FEEDBACK,
+];
 
 #[cfg(test)]
 mod tests {

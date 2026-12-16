@@ -120,7 +120,7 @@ impl WorldEvaluator {
         env_cfg: EnvConfig,
         cfg: &WorldEvalConfig,
     ) -> Result<WorldEvalResult> {
-        if cfg.sample.color_feedback {
+        if cfg.sample.uses_rgb_feedback() {
             cfg.sample.validate_for_codec(engine.model().codec())?;
         }
         env::evaluate_env(engine, env_name, env_cfg, cfg)
@@ -152,7 +152,7 @@ impl WorldEvaluator {
         ds: &dyn WorldDataset,
         cfg: &WorldEvalConfig,
     ) -> Result<WorldEvalResult> {
-        if cfg.sample.color_feedback {
+        if cfg.sample.uses_rgb_feedback() {
             cfg.sample.validate_for_codec(engine.model().codec())?;
         }
         dataset::evaluate_dataset(engine, ds, cfg)

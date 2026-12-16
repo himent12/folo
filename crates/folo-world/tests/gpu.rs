@@ -39,27 +39,29 @@ fn sq_mean_pair(a: &Tensor, b: &Tensor) -> Tensor {
 fn color_feedback_gpu_matches_cpu_for_offsets_batches_and_both_storage_types() {
     let Some(dev) = gpu() else { return };
     let _guard = no_grad();
-    let cfg = SampleConfig::default().with_color_feedback(true);
+    let base = SampleConfig::default();
     let mut rng = Rng::seed(8001);
     for dt in [DType::F32, DType::F16] {
         if dt == DType::F16 && !folo_core::backend::computes_f16(dev) {
             continue;
         }
-        for (h, w) in [(1, 1), (1, 23), (19, 1), (17, 19)] {
+        for (h, w) in [(1, 1), (1, 23), (19, 1), (17, 19), (33, 35)] {
             let raw = Tensor::randn([3, 3, h, w], 0., 0.05, &mut rng).to_dtype(dt).unwrap();
             let ctx = Tensor::randn([3, 9, h, w], 0., 0.04, &mut rng).to_dtype(dt).unwrap();
-            let sample = |device| {
-                let view = |t: &Tensor| t.to_device(device).unwrap().narrow(0, 1, 2).unwrap();
-                let raw = view(&raw);
-                let history = view(&ctx);
-                let (frame, unclamped) = cfg.finish_frame(raw.clone(), &history, true).unwrap();
-                assert_eq!(frame.dtype(), dt);
-                assert_eq!(frame.device(), device);
-                assert_close(&unclamped, &raw, 0., 0., "raw endpoint");
-                frame
-            };
-            let tol = if dt == DType::F16 { 1.3e-4 } else { 2e-6 };
-            assert_close(&sample(dev), &sample(Device::Cpu), tol, 0., "local color feedback");
+            for cfg in [base.with_color_feedback(true), base.with_motion_feedback(true)] {
+                let sample = |device| {
+                    let view = |t: &Tensor| t.to_device(device).unwrap().narrow(0, 1, 2).unwrap();
+                    let raw = view(&raw);
+                    let history = view(&ctx);
+                    let (frame, unclamped) = cfg.finish_frame(raw.clone(), &history, true).unwrap();
+                    assert_eq!(frame.dtype(), dt);
+                    assert_eq!(frame.device(), device);
+                    assert_close(&unclamped, &raw, 0., 0., "raw endpoint");
+                    frame
+                };
+                let tol = if dt == DType::F16 { 1.3e-4 } else { 2e-6 };
+                assert_close(&sample(dev), &sample(Device::Cpu), tol, 0., "local RGB feedback");
+            }
         }
     }
 }
@@ -76,35 +78,29 @@ fn color_feedback_plans_separate_modes_and_replay_the_latest_context() {
     let base =
         SampleConfig::new(OdeSolver::Euler, 1).with_context_noise_level(0.5).with_deterministic_init(true);
     let mut engine = RolloutEngine::new(model, base, 88).unwrap();
-    let mut changed = false;
+    let mut changed = [false; 2];
+    let options = [base.with_color_feedback(true), base.with_motion_feedback(true)];
     // Each mode needs two sightings to record, then two fresh replays.
-    for (on, v) in [
-        (false, 0.02),
-        (true, 0.02),
-        (true, -0.03),
-        (false, -0.03),
-        (true, 0.015),
-        (false, 0.04),
-        (false, -0.02),
-        (true, -0.04),
-    ] {
-        let ctx = Tensor::full([1, 3, 32, 32], v);
-        engine.reset_tensor(ctx.clone(), Some(88)).unwrap();
-        let cfg = base.with_color_feedback(on);
-        let step = engine.step_with_config(&Action::Discrete(1), &cfg).unwrap();
-        let raw = step.raw_latent.to_device(Device::Cpu).unwrap();
-        assert_close(&raw, &ctx.mul_scalar(0.5).unwrap(), 2e-6, 0., "current raw endpoint");
-        let expected = cfg.finish_frame(raw.clone(), &ctx, true).unwrap().0;
-        assert_close(&step.frame, &expected, 2e-6, 0., "replayed color history");
-        assert_close(&engine.state().context, &expected, 2e-6, 0., "next observation");
-        changed |= on
-            && common::f32s(&raw.clamp(-1., 1.).unwrap())
-                .iter()
-                .zip(common::f32s(&expected))
-                .any(|(a, b)| (a - b).abs() > 1e-4);
+    for v in [0.02, -0.03, 0.015, -0.04] {
+        for (i, cfg) in [options[0], base, options[1]].into_iter().enumerate() {
+            let ctx = Tensor::full([1, 3, 32, 32], v);
+            engine.reset_tensor(ctx.clone(), Some(88)).unwrap();
+            let step = engine.step_with_config(&Action::Discrete(1), &cfg).unwrap();
+            let raw = step.raw_latent.to_device(Device::Cpu).unwrap();
+            assert_close(&raw, &ctx.mul_scalar(0.5).unwrap(), 2e-6, 0., "current raw endpoint");
+            let expected = cfg.finish_frame(raw.clone(), &ctx, true).unwrap().0;
+            assert_close(&step.frame, &expected, 2e-6, 0., "replayed color history");
+            assert_close(&engine.state().context, &expected, 2e-6, 0., "next observation");
+            if i != 1 {
+                changed[i / 2] |= common::f32s(&raw.clamp(-1., 1.).unwrap())
+                    .iter()
+                    .zip(common::f32s(&expected))
+                    .any(|(a, b)| (a - b).abs() > 1e-4);
+            }
+        }
     }
-    assert!(changed);
-    assert_eq!(engine.plan_replays(), 4, "{:?}", engine.plan_refusal());
+    assert_eq!(changed, [true; 2]);
+    assert_eq!(engine.plan_replays(), 6, "{:?}", engine.plan_refusal());
 }
 
 #[test]
