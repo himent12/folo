@@ -427,7 +427,7 @@ On `wasm32` the same crate runs on the browser's WebGPU. Nothing may block the p
 | FlashAttention | `kernels::flash_attn::{flash_attn_forward, flash_attn_backward}` (`flash_attn/{mod,fwd_coop,fwd_scalar,bwd,bwd_coop,bwd_scalar}.rs`) | f32, f16 (online f32 softmax & `[B, H, N_q]` f32 `LSE`) | fused online-softmax FlashAttention-2 forward & atomic-free backward without materialising `[B, H, N_q, N_kv]`: `coop_mat16x16<f16> -> f32` Tensor-Core path (`hd ∈ {16, 32, …, 128}`) with zero shared-memory transposes and per-row `subgroupShuffleXor` dynamic `dS`/`P` scaling (`GradScaler(65536)`-safe), plus portable `vec4` tiled (32-wide subgroup shuffle / shared-memory tree fallback, `≤ 16 KiB` shared memory on `hd ≤ 64`) and general streaming (`hd ≤ 1024`) `f32`/`f16` paths with `Br = 16` small-`N` occupancy |
 | GroupNorm (+ FiLM + GELU/SiLU) | `kernels::group_norm::*` (`group_norm/{mod,shader,split,split_shader}.rs`) | f32, f16 activations; f32 or f16 per-channel & per-`(n, c)` FiLM params; f32 stats & param/FiLM grads | NCHW `[N, C, H, W]`, `HW_VEC4` (`hw % 4 == 0`) and cross-channel `VEC4` (`(c/g · hw) % 4 == 0`) loads/stores, 1-barrier 32-wide subgroup reductions with a portable shared-memory tree fallback, extreme-scale `ldexp` guard, optional zero-copy strided `(offset, row_stride)` FiLM `(1 + scale) * y + shift` and `GELU`/`SiLU` epilogue in one dispatch, recomputing pre-activation `z` in backward registers, coalesced split-K per-channel `(N, H, W)` reduction (`gn_bwd_*` / `gn_act_bwd_*`), and single-read per-`(n, c)` FiLM+param reduction (`gn_film_bwd_nc` + `gn_film_bwd_reduce_{c,nc}`). Small/medium groups (`units ≤ GN_CACHE_MAX`) or wide batches (`N·G ≥ 256`) run 1 workgroup per `(n, g)` with register caching up to 4 units; low-`N·G` large-plane shapes (`N·G < 256`, `units > GN_CACHE_MAX`) automatically dispatch the spatial-split two-pass path (`group_norm_{stats_part,apply_split,bwd_dx_part,bwd_dx_apply}.wgsl`, `S ≤ 32` spatial chunks per group, zero-barrier warp merge in backward `dx`, packing `(mean, rstd_s, scale)` into `PART` so FiLM stays within 8 storage buffers; tested in `tests/group_norm_split.rs`) |
 | GEMM | `kernels::gemm::gemm` | f32, f16 (`OUT_F32` for `f16 → f32`) | `alpha·op(A)·op(B) (+ row/col bias) → act`; A, Aᵀ, B, Bᵀ; two-level batch with arbitrary offsets and strides (stride 0 broadcasts); f16 storage with f32 accumulation; backs `matmul` and `matmul_as` |
-| conv2d | `kernels::conv::conv2d` | f32, f16 | NCHW; stride, padding, dilation, groups; fused bias + activation. Implicit GEMM, a pointwise GEMM fast path for 1×1, and a direct depthwise kernel (4 adjacent outputs of a row per invocation, the window unrolled by the generator, so the input columns they share load once) |
+| conv2d | `kernels::conv::conv2d` | f32, f16 | NCHW; stride, padding, dilation, groups; fused bias + activation. Implicit GEMM, a pointwise GEMM fast path for 1×1, [shared 3×3 rows](#sharing-image-rows-in-flow-models), and a direct depthwise kernel (4 adjacent outputs of a row per invocation, the window unrolled by the generator, so the input columns they share load once) |
 | tensor-core GEMM / conv2d | `kernels::coop::{gemm, conv2d}` | f16 in; f16 or f32 out | cooperative matrices (16×16×16, f32 accumulation), the same GEMM / implicit-GEMM conv contract and fused `alpha` + bias + activation; `gemm::gemm` and `conv::conv2d` route f16 problems here when the context has [tensor cores](#tensor-cores-cooperative-matrices) on, and so do the f16 conv gradients (`CONV_MODE` 2 / 3, split-K, below) |
 | max_pool2d (values only) | `kernels::pooling::max_pool2d` | f32, f16 | kernel / stride / padding / dilation; padding never wins (−∞); floor mode; whole-plane `PLANE_VEC4` (`PLANE_CAP=256/512`) and 32×16 `TILED_VEC4` separable paths for same-padded stride-1 `{3,5,7}` kernels with `w % 4 == 0` (e.g. SPPF 5×5, 3×3), 16×16 scalar tiled fallback for other stride-1 dilation-1 kernels `2..=7`, and `S2_VEC4` for 2×2 stride-2 unpadded even-width planes. Also backs `GpuBackend::max_pool2d_values` during inference (`no_grad`), skipping `i64` index buffer allocation and writes when the window passes the kernel's limits (falling back to indexed `max_pool2d` and discarding indices otherwise) |
 | upsample_nearest2d | `kernels::layout::upsample_nearest2d` | f32, f16 | any output size (`src = dst · in / out`, as in PyTorch `nearest`), with a dedicated `upsample_2x_vec4` fast path for 2×2 upsampling on even input widths (`vec2<T>` load → two `vec4<T>` stores across consecutive rows) |
@@ -802,6 +802,122 @@ The 4,119 detections across the six configurations matched exactly, as did
 all 53,517 detections for Rank and Paired at `--conf 0.001` on the first 48 images.
 Single-view F16 was faster in half of its pairs. The workload
 uses a single model and GPU. Small differences can change sign with load.
+
+#### Sharing image rows in flow models
+
+In the World and Omni U-Nets, adjacent output pixels read most of the
+same 3×3 window. The direct kernel in `kernels/conv/halo.rs` computes
+a 2×32 strip for 32 output channels. It loads four input channels at a
+time. The four rows covering those windows are 34 pixels wide. Round
+each row out to ten aligned `vec4` loads, with the unused lanes of
+the two edge vectors discarded. Shared storage holds
+
+- `4 × 4 × 10 = 160` input vectors, with zero padding at image edges,
+- `32 × 4 × 9 / 4 = 288` weight vectors.
+
+At F32 this uses 7,168 bytes per workgroup for either storage type.
+The 640 input scalars cover 2,304 window entries for 64 pixels. These
+counts describe reuse within one workgroup. Cache hits, other groups
+and the original GEMM tile dimensions also affect memory traffic.
+The [Im2win work by Fu et al.](https://arxiv.org/abs/2608.20725)
+motivated testing how much of a patch to share. This implementation
+stages the rows directly from NCHW in workgroup memory.
+
+Each of the 128 invocations accumulates four adjacent pixels for each
+of four filters. Given three consecutive aligned vectors `L, M, R`,
+the horizontal taps are `[L.w, M.xyz]`, `M` and `[M.yzw, R.x]`.
+Each thread repeats this pattern for three rows and four input
+channels. Issuing the fixed loads explicitly with a common tail for
+32 threads kept the small 64×64 case competitive.
+
+Changing the summation order can affect recurrent predictions.
+Ask the original implicit GEMM planner how it would partition K,
+including the [smaller spatial tile](#fewer-rows-per-spatial-tile) rule.
+For each full K interval the kernel starts from zero and applies
+the same ordered F32 multiply-adds. Assign the first partial to a
+running total, add subsequent partials in order, then add the bias
+and optional residual before the storage cast. This removes the global
+partial buffers and final reduction dispatch for split layers.
+For example, a 64 → 64 convolution at 64×64 has four intervals of 144
+taps. Keeping those four partials local avoids a 4 MiB scratch buffer.
+
+Automatic dispatch requires NVIDIA Vulkan, disabled gradient recording,
+a default convolution plan and a batch of one. F16 cooperative matrices
+retain priority. Only biased, ungrouped, stride-one 3×3 with padding and
+dilation one and identity activation qualifies. Filters may have 64,
+96, 128, 192 or 256 inputs and 64, 96 or 128 outputs. The input offset
+must be four-element aligned. The image has even height ≥ 24, width ≥ 64
+divisible by 32 and 3,840–131,072 pixels. Output aliases and K partitions
+that cannot be covered by equal chunks of complete 36-tap packets keep
+the original dispatch.
+
+Run `cargo bench -p folo-gpu --bench halo` for synchronized microseconds
+per call. A seeded batch runs both the ordinary gradient-enabled forward
+and automatic inference on the same buffers with tensor cores off.
+The benchmark fills the output with NaNs before each accuracy check
+and reports the selected kernel from a dispatch trace. For each side
+of nine alternating pairs it warms up eight times, times 128 calls and
+reports the median. Results below are from one RTX 4080 SUPER on Vulkan.
+The skip column marks a residual add.
+
+| Kernel | Channels | H×W | Skip | F32 old | F32 auto | Ratio | F16 old | F16 auto | Ratio |
+|---|---|---|---|---:|---:|---:|---:|---:|---:|
+| Strip | 64 → 64 | 64×64 | No | 31.11 | 22.29 | 1.40× | 28.61 | 20.53 | 1.39× |
+| Strip | 64 → 64 | 64×64 | Yes | 31.16 | 22.45 | 1.39× | 28.72 | 20.54 | 1.40× |
+| Strip | 128 → 64 | 64×64 | No | 48.73 | 39.09 | 1.25× | 46.47 | 38.04 | 1.22× |
+| Strip | 64 → 64 | 96×320 | Yes | 126.43 | 91.80 | 1.38× | 120.64 | 81.30 | 1.48× |
+| Strip | 128 → 64 | 96×320 | No | 240.81 | 168.69 | 1.43× | 235.64 | 159.45 | 1.48× |
+| Strip | 96 → 96 | 48×160 | Yes | 111.92 | 56.72 | 1.97× | 106.47 | 54.77 | 1.94× |
+| Strip | 192 → 96 | 48×160 | No | 210.54 | 107.93 | 1.95× | 211.71 | 104.96 | 2.02× |
+| Strip | 128 → 128 | 48×160 | Yes | 124.77 | 90.62 | 1.38× | 122.58 | 84.15 | 1.46× |
+| Strip | 256 → 128 | 48×160 | No | 231.82 | 175.30 | 1.32× | 228.66 | 163.68 | 1.40× |
+| Strip | 64 → 64 | 192×640 | Yes | 490.45 | 353.36 | 1.39× | 439.46 | 312.35 | 1.41× |
+| Strip | 128 → 64 | 192×640 | No | 908.01 | 714.95 | 1.27× | 857.73 | 635.78 | 1.35× |
+| Strip | 128 → 128 | 24×160 | Yes | 77.78 | 50.87 | 1.53× | 75.82 | 47.56 | 1.59× |
+| Strip | 256 → 128 | 24×160 | No | 148.34 | 95.43 | 1.55× | 145.02 | 91.97 | 1.58× |
+| Control | 96 → 96 | 32×32 | No | 23.14 | 23.13 | 1.00× | 22.95 | 22.88 | 1.00× |
+| Control | 64 → 64 | 80×80 | No | 36.28 | 36.30 | 1.00× | 35.77 | 35.67 | 1.00× |
+| Control | 64 → 64 | 64×320 | No | 84.64 | 84.23 | 1.00× | 83.61 | 83.47 | 1.00× |
+
+Every result was finite and the maximum absolute difference was zero.
+The three controls respectively have too few pixels, an incomplete
+horizontal strip and a K chunk of 192 that cannot be divided into
+36-tap packets. Summing one call per selected shape gives
+2.782 → 1.989 ms for F32 and 2.648 → 1.815 ms for F16. A full rollout
+has a different mix of layers and includes other operations.
+
+For [Omni](OMNI.md#same-venue-forecast-check) use the Court and Widefit
+checkpoints, `Q1_side_60-90` windows 0, 3, 6, 9, 12 and 15 at stride 5,
+three context frames and six predicted frames per window. With
+`cargo bench -p folo-omni --bench color_feedback`, set `OMNI_STEPS=1`,
+`OMNI_HORIZON=6`, `OMNI_TIME_PAIRS=21`, `OMNI_WEIGHTS` and
+`OMNI_RGB`. Report the feedback-off medians. Both feedback settings
+had byte-identical CSV metrics, with 126 timed plan replays per
+setting per window. Model inputs and weights match across builds.
+
+For [World](WORLD.md#batched-conditioning-and-guidance-in-a-recurrent-rollout)
+use `cargo bench -p folo-world --bench guided` with `FOLO_BENCH_GAMES=1`
+and the trained Pong and Shooter weights. Each process times seven
+16-frame rollouts per configuration. The adjacent builds differ on
+the ordinary inference path only by this kernel. The table reports
+the median of six paired process medians in milliseconds per frame.
+The starting build alternates within the six pairs. The World rows
+use two unguided Euler steps.
+
+| Workload | Ordinary | Shared rows | Ratio | Wins |
+|---|---:|---:|---:|---:|
+| Court F32, 320×96 | 4.727 | 4.271 | 1.11× | 6/6 |
+| Widefit F32, 640×192 | 11.346 | 9.529 | 1.19× | 6/6 |
+| Pong F32 | 2.0145 | 1.9125 | 1.05× | 5/6 |
+| Pong F16 | 1.9775 | 1.9000 | 1.04× | 6/6 |
+
+Pong's recorded operation count fell from 343 to 335 in F32 and from
+351 to 343 in F16. The two-lane guided version and the Shooter DiT
+had unchanged counts, with timing ratios from 0.996× to 1.023× on
+this shared machine. The 72 World comparisons had identical rollout
+fingerprints across both precisions, both games and all three schedules.
+Every timed step used plan replay. These tests address numerical
+agreement on those examples and latency on one GPU.
 
 #### What was tried (RTX 4080 SUPER, Vulkan, square SGEMM, GFLOPS)
 

@@ -3,6 +3,7 @@
 
 mod depthwise;
 mod forward;
+mod halo;
 mod input_grad;
 mod sites;
 pub(crate) mod split;
@@ -34,6 +35,8 @@ pub use weight_grad::{conv2d_backward_weight, conv2d_backward_weight_as};
 pub(crate) static DEFS: &[&crate::pipeline::KernelDef] = &[
     &depthwise::DEPTHWISE,
     &depthwise::DEPTHWISE_GRAD,
+    &halo::HALO,
+    &halo::HALO_RES,
     &input_grad::PHASE_PACK,
     &input_grad::SUBPIXEL_PACK,
     &split::SPLIT_FINISH,

@@ -246,7 +246,13 @@ fn conv2d_at(
         && ctx.summary().backend == "Vulkan"
         && !folo_core::is_grad_enabled()
     {
-        Some(spatial_tile(d, &g, gemm::pick_config_conv(ctx, &g)))
+        let tile = spatial_tile(d, &g, gemm::pick_config_conv(ctx, &g));
+        if let Some(bias) = bias
+            && super::halo::try_dispatch(ctx, d, &g, tile, x, weight, bias, res, y)?
+        {
+            return Ok((oh, ow));
+        }
+        Some(tile)
     } else {
         plan.tiles
     };

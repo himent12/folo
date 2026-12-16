@@ -51,6 +51,10 @@ name = "spatial"
 harness = false
 
 [[bench]]
+name = "halo"
+harness = false
+
+[[bench]]
 name = "elementwise"
 harness = false
 

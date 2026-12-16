@@ -33,6 +33,7 @@ are the order the project was built in; what is open is marked `[ ]` or `[~]`, m
 - [x] [FOLO-n stride-two CPU convolutions](CORE.md#stride-two-inference-on-folo-n) share spatial products in three backbone layers, saving up to 180.2 million multiply-accumulates before transforms and numerical fallbacks at 640×640.
 - [x] [Small 1×1 GPU projections](GPU.md#smaller-workgroups-for-single-image-projections) in FOLO-n use more workgroups on NVIDIA Vulkan for batch-one inference.
 - [x] [Smaller 3×3 convolution tiles](GPU.md#fewer-rows-per-spatial-tile) keep the original reduction order on small NVIDIA Vulkan inference grids.
+- [x] [Shared rows for 3×3 convolution](GPU.md#sharing-image-rows-in-flow-models) let World and Omni reuse image windows and accumulate K partitions inside one Vulkan dispatch.
 - [x] f16 whole-model inference (#80); tensor-core f16 GEMM/conv, opt-in (#89)
 - [x] AMP training on tensor cores: folo-n 307 img/s vs yolo26n AMP 252 (#101); /api/system capabilities (#108)
 - [x] NMS-free one-to-one head, `--head o2o` (#109)
