@@ -160,6 +160,9 @@ define_args! {
         /// Use previous-frame colors to suppress small RGB fluctuations (pixel models only).
         #[arg(long, conflicts_with = "vae")]
         pub color_feedback: bool,
+        /// Correct RGB forecasts from local motion and texture in up to two prior frames (pixel models only).
+        #[arg(long, conflicts_with_all = ["color_feedback", "vae"])]
+        pub motion_feedback: bool,
         /// Flow initialization. Antithetic uses two solves per step for a single averaged forecast.
         #[arg(long, value_enum, default_value = "gaussian")]
         pub forecast_noise: ForecastNoiseArg,
@@ -230,6 +233,9 @@ define_args! {
         /// Use previous-frame colors to suppress small RGB fluctuations (pixel models only).
         #[arg(long, conflicts_with = "vae")]
         pub color_feedback: bool,
+        /// Correct RGB forecasts from local motion and texture in up to two prior frames (pixel models only).
+        #[arg(long, conflicts_with_all = ["color_feedback", "vae"])]
+        pub motion_feedback: bool,
         /// Flow initialization. Antithetic uses two solves per step for a single averaged forecast.
         #[arg(long, value_enum, default_value = "gaussian")]
         pub forecast_noise: ForecastNoiseArg,

@@ -285,6 +285,8 @@ fn continuous_cfg_zero_action_done_only_custom_codec_and_non_finite_eval() {
     let unsupported = ceng.sample_config().with_color_feedback(true);
     assert!(ceng.set_sample_config(unsupported).is_err());
     assert!(!ceng.sample_config().color_feedback);
+    assert!(ceng.set_sample_config(ceng.sample_config().with_motion_feedback(true)).is_err());
+    assert!(!ceng.sample_config().uses_rgb_feedback());
     ceng.reset_frames(&[white.clone(), white], Some(3)).unwrap();
     assert!(f32s(&ceng.state().context).iter().all(|&v| (v + 1.0).abs() < 1e-4));
     assert!(ceng.step(&Action::Discrete(0)).unwrap().frame_image().unwrap().data.iter().all(|&b| b == 255));

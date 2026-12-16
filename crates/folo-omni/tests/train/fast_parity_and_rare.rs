@@ -181,6 +181,7 @@ fn zero_clone_validation_scores_corrected_pixels() {
     let sample =
         SampleConfig::new(OdeSolver::Euler, 1).with_context_noise_level(0.5).with_color_feedback(true);
     check_zero_clone_validation(2, sample);
+    check_zero_clone_validation(2, sample.with_color_feedback(false).with_motion_feedback(true));
 }
 
 #[test]

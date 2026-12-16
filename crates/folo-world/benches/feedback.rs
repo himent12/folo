@@ -3,7 +3,9 @@
 //! episodes) or FOLO_BENCH_GAME (a discrete simulator). Set FOLO_BENCH_CPU_CHECK to a
 //! window count for short CPU timing and a rollout fingerprint. Set FOLO_BENCH_CPU_DUMP
 //! to a new file to compare predicted frames between builds. Set FOLO_BENCH_CONTROLS
-//! for five matched noise and evaluation-budget controls. See docs/WORLD.md.
+//! for matched noise and evaluation-budget controls. FOLO_BENCH_MOTION selects
+//! learned feedback. FOLO_BENCH_MOTION_DUMP exports training pairs to a new
+//! file. See docs/WORLD.md and bench/motion/README.md.
 
 #[cfg(not(target_arch = "wasm32"))]
 mod common;
@@ -272,16 +274,35 @@ mod native {
         println!(
             "mode,seed,step1,psnr,ssim,moving_sse,moving,temporal,reward,n_rewards,n_done,done,hits,positives,brier_sum"
         );
-        for mode in ["raw", "rawmean", "indraw", "zero", "two"] {
+        use std::io::{BufWriter, Write};
+
+        let mut dump = std::env::var_os("FOLO_BENCH_MOTION_DUMP")
+            .map(|path| BufWriter::new(std::fs::File::create_new(path).unwrap()));
+        let settings: &[&str] = if dump.is_some() {
+            assert!(
+                ctx >= 2 && cases.len() == TRIALS,
+                "training export expects two prior frames and 48 windows"
+            );
+            &["raw", "rawmean", "zero", "raw-f", "rawmean-f"]
+        } else if std::env::var_os("FOLO_BENCH_MOTION").is_some() {
+            &["raw", "raw-f", "raw-m", "rawmean", "rawmean-f", "rawmean-m", "zero", "zero-f", "zero-m"]
+        } else {
+            &["raw", "rawmean", "indraw", "zero", "two"]
+        };
+        for &setting in settings {
+            let mode = setting.split_once('-').map_or(setting, |(mode, _)| mode);
             let cfg = SampleConfig::new(OdeSolver::Euler, if mode == "two" { 2 } else { 1 })
                 .with_deterministic_init(mode == "zero")
-                .with_antithetic_mean(mode == "rawmean");
+                .with_antithetic_mean(mode == "rawmean")
+                .with_color_feedback(setting.ends_with("-f"))
+                .with_motion_feedback(setting.ends_with("-m"));
             for t in cases {
                 let frames = t.frames[..ctx].iter().flat_map(pixels).collect();
                 let mut context =
                     Tensor::from_vec(frames, [1, 3 * ctx, SIDE, SIDE]).unwrap().to_device(dev).unwrap();
                 let mut memory = None;
                 let mut prev = pixels(&t.frames[ctx - 1]);
+                let mut older = dump.as_ref().map(|_| pixels(&t.frames[ctx - 2]));
                 let mut prev_gt = prev.clone();
                 let mut s = Summary::default();
                 let (mut decisions, mut done, mut hits, mut positives, mut brier) = (0, 0, 0, 0, 0.);
@@ -339,6 +360,15 @@ mod native {
                     let pred = data(&out.frame);
                     assert!(data(&out.raw_frame).iter().all(|v| v.is_finite()));
                     let gt = pixels(&t.frames[ctx + j]);
+                    if let (Some(w), Some(past)) = (&mut dump, &mut older) {
+                        let original = data(&out.raw_frame.clamp(-1., 1.).unwrap());
+                        for frame in [&*past, &prev, &original, &gt] {
+                            for v in frame {
+                                w.write_all(&v.to_le_bytes()).unwrap();
+                            }
+                        }
+                        past.copy_from_slice(&prev);
+                    }
                     s.observe(&pred, &gt, &prev, &prev_gt, j == 0);
                     if let (Some(r), Some(rs)) = (out.reward.as_ref(), &t.rewards) {
                         let r = data(r)[0];
@@ -369,7 +399,7 @@ mod native {
                 }
                 let n = HORIZON as f64;
                 println!(
-                    "{mode},{},{},{},{},{},{},{},{},{},{decisions},{done},{hits},{positives},{brier}",
+                    "{setting},{},{},{},{},{},{},{},{},{},{decisions},{done},{hits},{positives},{brier}",
                     t.seed,
                     s.first,
                     s.quality / n,
@@ -382,6 +412,9 @@ mod native {
                 );
             }
         }
+        if let Some(mut w) = dump {
+            w.flush().unwrap();
+        }
     }
 
     fn exercise<W: WorldModel>(model: W, dev: Device) {
@@ -392,7 +425,9 @@ mod native {
         let ctx = model.config().context_len;
         let cases = trials(ctx, num_actions);
         let model = prep_eval(model, DType::F32, dev);
-        if std::env::var_os("FOLO_BENCH_CONTROLS").is_some() {
+        if std::env::var_os("FOLO_BENCH_CONTROLS").is_some()
+            || std::env::var_os("FOLO_BENCH_MOTION_DUMP").is_some()
+        {
             controls(&model, &cases, ctx, dev);
             return;
         }
@@ -407,7 +442,11 @@ mod native {
             check_cpu(&mut engine, &cases, ctx, count.parse().unwrap());
             return;
         }
-        let config = |on| base.with_color_feedback(on);
+        let motion = std::env::var_os("FOLO_BENCH_MOTION").is_some();
+        if motion {
+            eprintln!("feedback=true selects the learned motion correction");
+        }
+        let config = |on| if motion { base.with_motion_feedback(on) } else { base.with_color_feedback(on) };
         // No ground-truth frames after the reset enter the model.
         println!(
             "feedback,seed,first_db,mean_db,ssim,moving_sse,moving_channels,temporal_mae,reward_abs,rewards,copy_db,corrected_db"
@@ -417,6 +456,7 @@ mod native {
             for t in &cases {
                 reset(&mut engine, t, ctx);
                 let mut prev = pixels(&t.frames[ctx - 1]);
+                let mut older = pixels(&t.frames[ctx.saturating_sub(2)]);
                 let initial = prev.clone();
                 let mut copy = 0.;
                 let mut corrected = 0.;
@@ -434,7 +474,13 @@ mod native {
                     // disabled, project only the frame shown to the observer.
                     // The engine and its next input receive the original frame.
                     if !on {
-                        let prior = Tensor::from_vec(prev.clone(), [1, 3, SIDE, SIDE])
+                        let history = if motion && ctx > 1 {
+                            [older.as_slice(), prev.as_slice()].concat()
+                        } else {
+                            prev.clone()
+                        };
+                        let channels = history.len() / (SIDE * SIDE);
+                        let prior = Tensor::from_vec(history, [1, channels, SIDE, SIDE])
                             .unwrap()
                             .to_device(dev)
                             .unwrap();
@@ -448,6 +494,7 @@ mod native {
                         s.reward += f64::from((r - rs[j]).abs());
                         s.n_rewards += 1;
                     }
+                    older = prev;
                     prev = pred;
                     prev_gt = gt;
                 }

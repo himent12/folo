@@ -609,7 +609,7 @@ impl<M: OmniModel> MultiFutureForecaster<M> {
             let decoded_frames = if self.cfg.decode_frames {
                 // The raw endpoint is still needed for spread. The correction
                 // also needs history, so use the frame already fed back.
-                let frames_t = if step_cfg.color_feedback {
+                let frames_t = if step_cfg.uses_rgb_feedback() {
                     latest_frame()?
                 } else {
                     self.engine.decode_latents_with_config(&step.raw_latents, &step_cfg)?

@@ -45,7 +45,7 @@ fn select_future_pyramid_eval(cfg: &SampleConfig) -> (usize, EvalStage) {
 pub struct OmniSampleOutput {
     /// Sampled next frame/latent `[B, C_z, H_op, W_op]` (clamped to `[-1.0, 1.0]` when
     /// `cfg.clamp_output` is set and the model uses the pixel identity codec). Includes
-    /// the local RGB correction when `cfg.color_feedback` is enabled.
+    /// the local RGB correction when `cfg.uses_rgb_feedback()` is true.
     pub frame: Tensor,
     /// Pre-clamp ODE output `[B, C_z, H_op, W_op]` preserving non-finites for divergence checks.
     pub raw_frame: Tensor,

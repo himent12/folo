@@ -1017,6 +1017,7 @@ dependencies = [
  "folo-gpu",
  "folo-nn",
  "folo-test-support",
+ "rayon",
  "serde",
  "serde_json",
  "thiserror",

@@ -209,7 +209,7 @@ impl OmniTrainer {
                 if !values.iter().all(|v| v.is_finite()) {
                     return Ok(None);
                 }
-                if self.cfg.sample.color_feedback {
+                if self.cfg.sample.uses_rgb_feedback() {
                     values = read(&sampled.frame)?;
                     if !values.iter().all(|v| v.is_finite()) {
                         return Ok(None);

@@ -1,7 +1,9 @@
 //! Compare RGB feedback on free-running Omni forecasts. Read a pixel-space
 //! checkpoint from OMNI_WEIGHTS and raw RGB24 video from OMNI_RGB. Each
 //! disjoint window contains the context followed by OMNI_HORIZON targets.
-//! Use a zero action throughout. See docs/OMNI.md for the input protocol.
+//! Use a zero action throughout. OMNI_MOTION enables learned feedback.
+//! OMNI_MOTION_DUMP exports the uncorrected training windows to a new file.
+//! See docs/OMNI.md and bench/motion/README.md for the input protocol.
 
 #[cfg(target_arch = "wasm32")]
 fn main() {}
@@ -54,6 +56,23 @@ fn main() {
     );
     let mut boxes = std::env::var_os("OMNI_BOXES")
         .map(|path| BufWriter::new(std::fs::File::create_new(path).expect("choose a new OMNI_BOXES path")));
+    let motion = std::env::var_os("OMNI_MOTION").is_some();
+    if motion {
+        eprintln!("feedback=true selects the learned motion correction");
+    }
+    let config = |on| if motion { base.with_motion_feedback(on) } else { base.with_color_feedback(on) };
+    let mut dump = std::env::var_os("OMNI_MOTION_DUMP").map(|path| {
+        assert!(
+            l >= 2 && horizon == 6 && rgb.len() == 20 * span,
+            "training export expects two prior frames and 20 six-step windows"
+        );
+        BufWriter::new(std::fs::File::create_new(path).unwrap())
+    });
+    fn save(out: &mut impl Write, frame: &[f32]) {
+        for v in frame {
+            out.write_all(&v.to_le_bytes()).unwrap();
+        }
+    }
     let nms = NmsConfig { conf: 0.001, ..NmsConfig::default() };
     let data = |t: &Tensor| t.to_device(Device::Cpu).unwrap().to_vec::<f32>().unwrap();
     let db = |sse: f64| -10. * (sse / (4. * size as f64)).max(1e-12).log10();
@@ -70,9 +89,17 @@ fn main() {
         let seed = 8100 + idx as u64;
         let orig = &frames[l - 1];
         for feedback in [false, true] {
-            engine.set_sample_config(base.with_color_feedback(feedback)).unwrap();
+            if let Some(out) = &mut dump {
+                if feedback {
+                    break;
+                }
+                save(out, &frames[l - 2]);
+                save(out, orig);
+            }
+            engine.set_sample_config(config(feedback)).unwrap();
             engine.reset_frames_with_actions(&imgs[..l], &past, Some(seed)).unwrap();
             let mut prev = orig.clone();
+            let mut older = frames[l.saturating_sub(2)].clone();
             for j in 0..horizon {
                 let next = engine.step(&action).unwrap();
                 assert!(data(&next.raw_latent).iter().all(|x| x.is_finite()));
@@ -88,13 +115,24 @@ fn main() {
                     writeln!(out, "{row}").unwrap();
                 }
                 let pred = data(&next.frame);
+                if let Some(out) = &mut dump {
+                    save(out, &pred);
+                    save(out, &frames[l + j]);
+                    continue;
+                }
                 // Display-only control. Its projection never enters the engine.
                 let shown = if feedback {
                     None
                 } else {
-                    let prior = Tensor::from_vec(prev.clone(), [1, 3, h, w]).unwrap().to_device(dev).unwrap();
-                    let frame =
-                        base.with_color_feedback(true).finish_frame(next.frame, &prior, true).unwrap().0;
+                    let history = if motion && l > 1 {
+                        [older.as_slice(), prev.as_slice()].concat()
+                    } else {
+                        prev.clone()
+                    };
+                    let channels = history.len() / hw;
+                    let prior =
+                        Tensor::from_vec(history, [1, channels, h, w]).unwrap().to_device(dev).unwrap();
+                    let frame = config(true).finish_frame(next.frame, &prior, true).unwrap().0;
                     Some(data(&frame))
                 };
                 let (gt, last) = (&frames[l + j], &frames[l + j - 1]);
@@ -131,6 +169,7 @@ fn main() {
                     temporal / size as f64,
                     db(corrected)
                 );
+                older = prev;
                 prev = pred;
             }
         }
@@ -142,6 +181,10 @@ fn main() {
     );
     if let Some(out) = &mut boxes {
         out.flush().unwrap();
+    }
+    if let Some(mut out) = dump {
+        out.flush().unwrap();
+        return;
     }
     if let Some(pairs) = std::env::var_os("OMNI_TIME_PAIRS") {
         let pairs = pairs.to_str().unwrap().parse::<usize>().unwrap();
@@ -163,7 +206,7 @@ fn main() {
                 .collect();
             for j in 0..2 {
                 let mode = (i + j) % 2;
-                engine.set_sample_config(base.with_color_feedback(mode == 1)).unwrap();
+                engine.set_sample_config(config(mode == 1)).unwrap();
                 engine.reset_frames_with_actions(&imgs, &past, Some(8100 + idx as u64)).unwrap();
                 sync();
                 let before = engine.plan_replays();
