@@ -3,6 +3,9 @@
 //! the ODE loop so multi-step integration compiles into a single [`folo_gpu::ForwardPlans::run_many`] plan.
 
 mod color;
+mod endpoint;
+
+pub use endpoint::{OdeEndpoint, trajectory_midpoint};
 
 use folo_api::WorldOdeSolver;
 use folo_core::rng::Rng;
@@ -158,6 +161,13 @@ pub struct SampleConfig {
     /// `rng_counter` still advances monotonically). Caller-supplied-noise APIs
     /// ([`sample_next_frame_from_noise*`]) always integrate from the caller's `z0`.
     pub deterministic_init: bool,
+    /// Solve from `z0` and `-z0` with the same action, context and incoming memory.
+    /// Average both raw endpoints, conditioned heads and next memory **before**
+    /// clamping, optional RGB feedback or decoding. This costs two trajectories
+    /// per prediction and still consumes one noise draw. Off by default.
+    /// Mutually exclusive with [`Self::deterministic_init`].
+    #[serde(skip_serializing_if = "crate::config::is_false")]
+    pub antithetic_mean: bool,
 }
 
 impl Default for SampleConfig {
@@ -172,6 +182,7 @@ impl Default for SampleConfig {
             schedule: TimeSchedule::Uniform,
             cfg_rescale: 0.0,
             deterministic_init: false,
+            antithetic_mean: false,
         }
     }
 }
@@ -212,6 +223,12 @@ impl SampleConfig {
         self
     }
 
+    /// Average opposite trajectories to make one point forecast per step.
+    pub fn with_antithetic_mean(mut self, enabled: bool) -> Self {
+        self.antithetic_mean = enabled;
+        self
+    }
+
     /// Enable or disable bounded local RGB color feedback after the last solver stage.
     pub fn with_color_feedback(mut self, enabled: bool) -> Self {
         self.color_feedback = enabled;
@@ -220,6 +237,11 @@ impl SampleConfig {
 
     /// Validate all fields.
     pub fn validate(&self) -> Result<()> {
+        if self.antithetic_mean && self.deterministic_init {
+            return Err(WorldError::Invalid(
+                "antithetic_mean and deterministic_init are mutually exclusive".into(),
+            ));
+        }
         if self.color_feedback && !self.clamp_output {
             return Err(WorldError::Invalid("color feedback requires clamp_output".into()));
         }
@@ -255,7 +277,8 @@ impl SampleConfig {
     }
 }
 
-/// Device-resident output of one ODE sampling pass.
+/// Device-resident result for one environment step. With antithetic averaging,
+/// the raw endpoint, heads and next memory are means over both trajectories.
 #[derive(Debug, Clone)]
 pub struct SampleOutput {
     /// Sampled next frame/latent `[B, C_z, H, W]` (clamped to `[-1.0, 1.0]` when `clamp_output` is set
@@ -291,6 +314,10 @@ pub fn sample_next_frame_from_noise<W: WorldModel + ?Sized>(
 /// Integrate the Rectified Flow ODE from `t = 0` to `t = 1` starting from caller-supplied device-resident
 /// Gaussian noise `z0` (`[B, C_z, H_z, W_z]`) and optional incoming recurrent spatial memory `memory`
 /// (`h_{t-1}`).
+///
+/// If `cfg.antithetic_mean` is set, the second trajectory starts at the negative
+/// of the caller's noise. Both use the same schedule, context, action and memory.
+/// Average the raw endpoints before applying any output constraints.
 ///
 /// Every ODE substep reads the same incoming `memory` (`h_{t-1}`), and only the final conditioned
 /// evaluation's [`VelocityOutput::memory_out`] is returned as [`SampleOutput::memory`] (`h_t`), so
@@ -352,13 +379,12 @@ pub fn sample_next_frame_from_noise_with_memory<W: WorldModel + ?Sized>(
         None
     };
 
-    let mut x = z0.clone();
-    let mut last_reward = None;
-    let mut last_done = None;
-    let mut last_memory = None;
-
-    // Retain the ordinary path for differentiable solves and single-forward sampling.
-    let repeated = cfg.num_steps > 1 || cfg.solver == OdeSolver::Midpoint || null_action.is_some();
+    // Only the action, context and time schedule are shared across trajectories.
+    // Each velocity evaluation creates its own CFG pair and its own input stem.
+    let repeated = cfg.antithetic_mean
+        || cfg.num_steps > 1
+        || cfg.solver == OdeSolver::Midpoint
+        || null_action.is_some();
     let mut solve = if repeated && !folo_core::is_grad_enabled() {
         model.native_sampler().map(|backbone| (backbone, SolveCache::default()))
     } else {
@@ -424,11 +450,31 @@ pub fn sample_next_frame_from_noise_with_memory<W: WorldModel + ?Sized>(
         guide_velocity(x_t, cond, uncond, cfg.cfg_scale, cfg.cfg_rescale)
     };
 
+    let interleaved = midpoint && !times.is_empty();
+    let endpoint = integrate(z0, cfg, interleaved, &mut eval)?;
+    let endpoint = if cfg.antithetic_mean {
+        endpoint.midpoint(integrate(&z0.mul_scalar(-1.)?, cfg, interleaved, &mut eval)?)?
+    } else {
+        endpoint
+    };
+    endpoint.finish(cfg, context, model.codec().is_pixel_identity())
+}
+
+fn integrate(
+    z0: &Tensor,
+    cfg: &SampleConfig,
+    interleaved: bool,
+    eval: &mut impl FnMut(&Tensor, usize, f32, bool) -> Result<VelocityOutput>,
+) -> Result<OdeEndpoint> {
+    let mut x = z0.clone();
+    let mut last_reward = None;
+    let mut last_done = None;
+    let mut last_memory = None;
     for step in 0..cfg.num_steps {
         let t0 = cfg.schedule.t_at(step, cfg.num_steps);
         let t1 = cfg.schedule.t_at(step + 1, cfg.num_steps);
         let dt = t1 - t0;
-        let stage = if midpoint && !times.is_empty() { 2 * step } else { step };
+        let stage = if interleaved { 2 * step } else { step };
         let last = step + 1 == cfg.num_steps;
 
         let out = match cfg.solver {
@@ -464,8 +510,7 @@ pub fn sample_next_frame_from_noise_with_memory<W: WorldModel + ?Sized>(
         last_memory = out.memory_out;
     }
 
-    let (frame, raw_frame) = cfg.finish_frame(x, context, model.codec().is_pixel_identity())?;
-    Ok(SampleOutput { frame, raw_frame, reward: last_reward, done_logits: last_done, memory: last_memory })
+    Ok(OdeEndpoint { raw_frame: x, reward: last_reward, done_logits: last_done, memory: last_memory })
 }
 
 /// Sample the next frame using on-device Philox Gaussian noise (`Tensor::randn_on`, or `z0 = 0` when

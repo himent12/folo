@@ -4,7 +4,9 @@ use std::path::PathBuf;
 
 use super::super::SplitArg;
 use super::super::bounds::define_args;
-use super::{WorldOptimizerArg, WorldPlannerArg, WorldPolicyArg, WorldScaleArg, WorldSolverArg};
+use super::{
+    ForecastNoiseArg, WorldOptimizerArg, WorldPlannerArg, WorldPolicyArg, WorldScaleArg, WorldSolverArg,
+};
 
 define_args! {
     /// `folo world train`.
@@ -158,6 +160,9 @@ define_args! {
         /// Use previous-frame colors to suppress small RGB fluctuations (pixel models only).
         #[arg(long, conflicts_with = "vae")]
         pub color_feedback: bool,
+        /// Flow initialization. Antithetic uses two solves per step for a single averaged forecast.
+        #[arg(long, value_enum, default_value = "gaussian")]
+        pub forecast_noise: ForecastNoiseArg,
         @world_ode_full,
         @device,
         /// Deterministic evaluation seed.
@@ -225,6 +230,9 @@ define_args! {
         /// Use previous-frame colors to suppress small RGB fluctuations (pixel models only).
         #[arg(long, conflicts_with = "vae")]
         pub color_feedback: bool,
+        /// Flow initialization. Antithetic uses two solves per step for a single averaged forecast.
+        #[arg(long, value_enum, default_value = "gaussian")]
+        pub forecast_noise: ForecastNoiseArg,
         @world_ode_full,
         @device,
         /// Deterministic rollout seed.

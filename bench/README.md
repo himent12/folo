@@ -15,6 +15,11 @@ Three different things in this repository are called "bench":
 
 ## World and Omni rollouts
 
+[`forecast_controls.py`](forecast_controls.py) compares the five initialization
+and solver controls from the [World forecast benchmark](../docs/notes/opposite-noise.md).
+Pass one `--game NAME FILE.csv [FILE.csv ...]` group per simulator. The scorer
+uses Python 3 and NumPy and matches methods by reset seed before bootstrapping.
+
 [`rollouts.py`](rollouts.py) summarizes the paired CSVs from the Rust
 [World](../docs/WORLD.md#measuring-feedback) and [Omni](../docs/OMNI.md#feedback-in-omni-rollouts)
 feedback benchmarks. Run `python bench/rollouts.py pong.csv` using Python 3 and NumPy.

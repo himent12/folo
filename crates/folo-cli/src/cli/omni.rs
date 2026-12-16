@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use clap::{Args, Subcommand, ValueEnum};
 
 use super::bounds::{define_args, impl_enum_map};
-use super::{SplitArg, WorldPolicyArg, WorldSolverArg};
+use super::{ForecastNoiseArg, SplitArg, WorldPolicyArg, WorldSolverArg};
 
 /// `folo omni`: unified Vision + World Model (`FoloOmniModel`) workflows — box-annotated synthetic
 /// datasets, joint/vision-only/self-supervised training, single-frame & temporal predictive
@@ -597,6 +597,9 @@ define_args! {
         /// Use previous-frame colors to suppress small RGB fluctuations (pixel models only).
         #[arg(long, conflicts_with = "vae")]
         pub color_feedback: bool,
+        /// Flow initialization. Antithetic uses two solves per step for a single averaged forecast.
+        #[arg(long, value_enum, default_value = "gaussian")]
+        pub forecast_noise: ForecastNoiseArg,
         /// Use earlier forecasts to smooth sizes, widen uncertain boxes and discount later
         /// scores. Applies --conf before and after refinement. Only affects anticipated
         /// detections, starting at the second step.

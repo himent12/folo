@@ -508,3 +508,150 @@ fn multi_step_calibrated_future_pyramid_and_gpu_replays() {
         assert!(ge.plan_replays() >= 2, "euler-{num_steps} refusal={:?}", ge.plan_refusal());
     }
 }
+
+#[test]
+fn antithetic_endpoints_average_all_pyramid_levels_before_decoding() {
+    let _guard = no_grad();
+    let model = make_calibrated_model(WorldActionConfig::Discrete { num_actions: 4 }, 2, 8, 519);
+    let mut rng = Rng::seed(39);
+    let ctx = Tensor::randn([1, 6, 32, 32], 0., 0.4, &mut rng).clamp(-1., 1.).unwrap();
+    let pctx = model.extract_perception_context(&ctx).unwrap();
+    let mem = Tensor::randn([1, 8, 4, 4], 0., 0.3, &mut rng);
+    let z = Tensor::randn([1, 3, 32, 32], 0., 1., &mut rng);
+    let act = Tensor::from_vec(vec![1u32, 3], [1, 2]).unwrap();
+    let run = |start: &Tensor, cfg: &SampleConfig, emit: bool| {
+        sample_next_frame_omni(&model, &ctx, &act, start, Some(&mem), Some(&pctx), cfg, emit).unwrap()
+    };
+    let cfg = SampleConfig::new(OdeSolver::Midpoint, 2).with_cfg_scale(1.7).with_cfg_rescale(0.25);
+    let pair = cfg.with_antithetic_mean(true).with_color_feedback(true);
+    let a = run(&z, &cfg, true);
+    let b = run(&z.mul_scalar(-1.).unwrap(), &cfg, true);
+    let m = run(&z, &pair, true);
+    let fp1 = a.future_pyramid.unwrap();
+    let fp2 = b.future_pyramid.unwrap();
+    let fp = m.future_pyramid.unwrap();
+    let expected = pair
+        .finish_frame(a.raw_frame.add(&b.raw_frame).unwrap().mul_scalar(0.5).unwrap(), &ctx, true)
+        .unwrap()
+        .0;
+    assert_bits_eq(&m.frame, &expected, "single feedback");
+    assert!(tensor_max_abs(&fp1.f3, &fp2.f3) > 1e-6);
+    for (x, y, z, name) in [
+        (a.raw_frame, b.raw_frame, m.raw_frame, "raw"),
+        (a.reward.unwrap(), b.reward.unwrap(), m.reward.unwrap(), "reward"),
+        (a.done_logits.unwrap(), b.done_logits.unwrap(), m.done_logits.unwrap(), "done"),
+        (a.memory.unwrap(), b.memory.unwrap(), m.memory.unwrap(), "memory"),
+        (fp1.f3, fp2.f3, fp.f3, "future 3"),
+        (fp1.f4, fp2.f4, fp.f4, "future 4"),
+        (fp1.f5, fp2.f5, fp.f5, "future 5"),
+    ] {
+        assert_close(&z, &x.add(&y).unwrap().mul_scalar(0.5).unwrap(), 1e-6, 1e-6, name);
+    }
+    let off = run(&z, &pair, false);
+    assert!(off.future_pyramid.is_none());
+    assert_bits_eq(&off.frame, &m.frame, "omitting future features");
+}
+
+#[test]
+fn antithetic_omni_plan_changes_on_the_same_engine() {
+    let Some(dev) = gpu() else { return };
+    let _gpu_guard = gpu_plan_lock();
+    let _guard = no_grad();
+    let base = SampleConfig::new(OdeSolver::Euler, 1);
+    let model = make_calibrated_model(WorldActionConfig::Discrete { num_actions: 4 }, 2, 8, 533);
+    let frames = [make_test_image(32, 32, 11), make_test_image(32, 32, 17)];
+    for dt in [DType::F32, DType::F16] {
+        if dt == DType::F16 && !gpu_supports_f16(dev) {
+            continue;
+        }
+        let build = || OmniRolloutEngine::new(clone_eval_on(&model, dev, dt), base, 821).unwrap();
+        let (mut planned, mut eager) = (build(), build());
+        eager.set_plans_enabled(false);
+        planned.reset_frames(&frames, Some(821)).unwrap();
+        eager.reset_frames(&frames, Some(821)).unwrap();
+        let tol = if dt == DType::F32 { 2e-4 } else { 5e-3 };
+        for toggle in [false, true] {
+            let cfg = base.with_antithetic_mean(toggle);
+            planned.set_sample_config(cfg).unwrap();
+            eager.set_sample_config(cfg).unwrap();
+            let start = planned.plan_replays();
+            for action in [1, 0, 2] {
+                let a = Action::Discrete(action);
+                let got = planned.step(&a).unwrap();
+                let want = eager.step(&a).unwrap();
+                assert_close(&got.frame, &want.frame, tol, tol, "paired forecast");
+                assert_close(
+                    &got.future_pyramid.unwrap().f3,
+                    &want.future_pyramid.unwrap().f3,
+                    tol,
+                    tol,
+                    "paired future features",
+                );
+            }
+            assert_eq!(planned.plan_replays(), start + 1, "{:?}", planned.plan_refusal());
+        }
+    }
+}
+
+// Exercise both the eager and recorded one-step prior. The RNG counter is
+// advanced once after the null-action forecast has been saved.
+fn check_temporal_pair(dev: Device, solver: OdeSolver) {
+    use folo_omni::TemporalDetectEngine;
+    use folo_vision::{model::v2::DEFAULT_IOU_FUSION_ALPHA, nms::NmsConfig};
+
+    let _guard = no_grad();
+    let base = SampleConfig::new(solver, 1);
+    let pair = base.with_antithetic_mean(true);
+    let model = make_calibrated_model(WorldActionConfig::Discrete { num_actions: 4 }, 1, 8, 403);
+    let mut td = TemporalDetectEngine::with_sample_config(
+        clone_eval_on(&model, dev, DType::F32),
+        pair,
+        NmsConfig::default(),
+        DEFAULT_IOU_FUSION_ALPHA,
+    )
+    .unwrap();
+    let frame = |i| make_test_image(32, 32, i);
+    td.reset(&frame(3), 18).unwrap();
+    let null = Tensor::from_vec(vec![4u32], [1]).unwrap().to_device(dev).unwrap();
+    for i in [5, 7, 11] {
+        let s = td.rollout_state();
+        let mut rng = Rng::seed(folo_data::mix_seed(&[s.seed, s.philox_counter - 1, 0x5445_4D50]));
+        let z = Tensor::randn_on([1, 3, 32, 32], 0., 1., DType::F32, dev, &mut rng).unwrap();
+        let run = |cfg| {
+            sample_next_frame_omni(td.model(), &s.context, &null, &z, s.memory.as_ref(), None, cfg, true)
+                .unwrap()
+        };
+        let paired = run(&pair);
+        let expect = paired.future_pyramid.unwrap();
+        let single = run(&base).future_pyramid.unwrap();
+        assert!(fp_max_diff(&expect, &single) > 1e-4);
+        let diff = fp_max_diff(s.last_future.as_ref().unwrap(), &expect);
+        assert!(diff < 1e-4, "temporal {solver:?} prior error: {diff}");
+        td.detect_next(&frame(i), None).unwrap();
+        assert_close(
+            td.rollout_state().memory.as_ref().unwrap(),
+            paired.memory.as_ref().unwrap(),
+            1e-5,
+            1e-5,
+            "carried null memory",
+        );
+    }
+    if !dev.is_cpu() {
+        assert!(td.dynamics_plan_replays() > 0, "{:?}", td.dynamics_plan_refusal());
+    }
+}
+
+#[test]
+fn one_step_temporal_priors_use_both_trajectories() {
+    for solver in [OdeSolver::Euler, OdeSolver::Heun] {
+        check_temporal_pair(Device::Cpu, solver);
+    }
+}
+
+#[test]
+fn one_step_temporal_priors_replay_both_trajectories_on_gpu() {
+    let _gpu_guard = gpu_plan_lock();
+    if let Some(dev) = gpu() {
+        check_temporal_pair(dev, OdeSolver::Euler);
+    }
+}

@@ -2,7 +2,8 @@
 //! Set FOLO_BENCH_UNET or FOLO_BENCH_DIT, plus either FOLO_BENCH_DATA (validation
 //! episodes) or FOLO_BENCH_GAME (a discrete simulator). Set FOLO_BENCH_CPU_CHECK to a
 //! window count for short CPU timing and a rollout fingerprint. Set FOLO_BENCH_CPU_DUMP
-//! to a new file to compare predicted frames between builds. See docs/WORLD.md.
+//! to a new file to compare predicted frames between builds. Set FOLO_BENCH_CONTROLS
+//! for five matched noise and evaluation-budget controls. See docs/WORLD.md.
 
 #[cfg(not(target_arch = "wasm32"))]
 mod common;
@@ -37,6 +38,7 @@ mod native {
         frames: Vec<Image>,
         steps: Vec<Action>,
         rewards: Option<Vec<f32>>,
+        terminal: Option<bool>,
     }
 
     fn trials(ctx: usize, nact: usize) -> Vec<Trial> {
@@ -54,6 +56,7 @@ mod native {
                 let tr = split.get_transitions(ep).unwrap();
                 cases.push(Trial {
                     seed: 421 + ep as u64,
+                    terminal: None,
                     frames: (pos..pos + k).map(|i| split.get_frame(ep, i).unwrap()).collect(),
                     steps: tr.actions_discrete[pos..pos + k - 1]
                         .iter()
@@ -78,6 +81,7 @@ mod native {
                 let mut frames = vec![env.reset(seed).frame];
                 let mut steps = Vec::new();
                 let mut rewards = Vec::new();
+                let mut terminal = false;
                 let burn = (i * 7) % 32;
                 for _ in 0..burn + k - 1 {
                     state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
@@ -87,6 +91,7 @@ mod native {
                     frames.push(out.frame);
                     rewards.push(out.reward);
                     if out.done.is_done() {
+                        terminal = true;
                         break;
                     }
                 }
@@ -98,6 +103,7 @@ mod native {
                     frames: frames.split_off(burn),
                     steps: steps.split_off(burn),
                     rewards: Some(rewards.split_off(burn + ctx - 1)),
+                    terminal: Some(terminal),
                 });
                 if cases.len() == TRIALS {
                     break;
@@ -257,6 +263,127 @@ mod native {
         println!("CPU {count} × {HORIZON} steps, hash={hash:016x}, median {:.5} ms/step", ms[ms.len() / 2]);
     }
 
+    // Matched eager controls. Each method receives the same contexts at reset,
+    // then consumes only its own outputs and the recorded action sequence.
+    fn controls<W: WorldModel>(model: &W, cases: &[Trial], ctx: usize, dev: Device) {
+        use folo_world::{sample_next_frame_from_noise_with_memory, sampler::OdeEndpoint};
+        assert!(model.codec().is_pixel_identity());
+        let history = ctx > 1 && model.supports_action_history();
+        println!(
+            "mode,seed,step1,psnr,ssim,moving_sse,moving,temporal,reward,n_rewards,n_done,done,hits,positives,brier_sum"
+        );
+        for mode in ["raw", "rawmean", "indraw", "zero", "two"] {
+            let cfg = SampleConfig::new(OdeSolver::Euler, if mode == "two" { 2 } else { 1 })
+                .with_deterministic_init(mode == "zero")
+                .with_antithetic_mean(mode == "rawmean");
+            for t in cases {
+                let frames = t.frames[..ctx].iter().flat_map(pixels).collect();
+                let mut context =
+                    Tensor::from_vec(frames, [1, 3 * ctx, SIDE, SIDE]).unwrap().to_device(dev).unwrap();
+                let mut memory = None;
+                let mut prev = pixels(&t.frames[ctx - 1]);
+                let mut prev_gt = prev.clone();
+                let mut s = Summary::default();
+                let (mut decisions, mut done, mut hits, mut positives, mut brier) = (0, 0, 0, 0, 0.);
+                for j in 0..HORIZON {
+                    let noise = |seed| {
+                        let mut rng = Rng::seed(folo_data::mix_seed(&[seed, j as u64, 0x574F_524C]));
+                        Tensor::randn_on([1, 3, SIDE, SIDE], 0., 1., DType::F32, dev, &mut rng).unwrap()
+                    };
+                    let n = if history { ctx } else { 1 };
+                    let ids: Vec<_> = t.steps[j + ctx - n..j + ctx]
+                        .iter()
+                        .map(|a| {
+                            let Action::Discrete(id) = a else { panic!("expected discrete actions") };
+                            *id
+                        })
+                        .collect();
+                    let action =
+                        if history { Tensor::from_vec(ids, [1, n]) } else { Tensor::from_vec(ids, [1]) }
+                            .unwrap()
+                            .to_device(dev)
+                            .unwrap();
+                    let z = if cfg.deterministic_init {
+                        Tensor::zeros_with([1, 3, SIDE, SIDE], DType::F32, dev).unwrap()
+                    } else {
+                        noise(t.seed)
+                    };
+                    let solve = |z: &Tensor| {
+                        sample_next_frame_from_noise_with_memory(
+                            model,
+                            &context,
+                            &action,
+                            z,
+                            memory.as_ref(),
+                            &cfg,
+                        )
+                        .unwrap()
+                    };
+                    let first = solve(&z);
+                    let out = if mode == "indraw" {
+                        let endpoint = |v: folo_world::SampleOutput| OdeEndpoint {
+                            raw_frame: v.raw_frame,
+                            reward: v.reward,
+                            done_logits: v.done_logits,
+                            memory: v.memory,
+                        };
+                        let second = solve(&noise(t.seed.wrapping_add(1 << 32)));
+                        endpoint(first)
+                            .midpoint(endpoint(second))
+                            .unwrap()
+                            .finish(&cfg, &context, true)
+                            .unwrap()
+                    } else {
+                        first
+                    };
+                    let pred = data(&out.frame);
+                    assert!(data(&out.raw_frame).iter().all(|v| v.is_finite()));
+                    let gt = pixels(&t.frames[ctx + j]);
+                    s.observe(&pred, &gt, &prev, &prev_gt, j == 0);
+                    if let (Some(r), Some(rs)) = (out.reward.as_ref(), &t.rewards) {
+                        let r = data(r)[0];
+                        let value = r.signum() * r.abs().exp_m1();
+                        s.reward += f64::from((value - rs[j]).abs());
+                        s.n_rewards += 1;
+                    }
+                    if let (Some(d), Some(terminal)) = (out.done_logits.as_ref(), t.terminal) {
+                        let d = data(d);
+                        let (running, end) = (d[0], d[1]);
+                        assert!(running.is_finite() && end.is_finite());
+                        let p = 1. / (1. + (f64::from(running) - f64::from(end)).exp());
+                        let truth = terminal && j + 1 == HORIZON;
+                        decisions += 1;
+                        done += i32::from(end > running);
+                        hits += i32::from(end > running && truth);
+                        positives += i32::from(truth);
+                        brier += (p - f64::from(u8::from(truth))).powi(2);
+                    }
+                    prev = pred;
+                    prev_gt = gt;
+                    memory = out.memory;
+                    context = if ctx == 1 {
+                        out.frame
+                    } else {
+                        Tensor::cat(&[context.narrow(1, 3, 3 * (ctx - 1)).unwrap(), out.frame], 1).unwrap()
+                    };
+                }
+                let n = HORIZON as f64;
+                println!(
+                    "{mode},{},{},{},{},{},{},{},{},{},{decisions},{done},{hits},{positives},{brier}",
+                    t.seed,
+                    s.first,
+                    s.quality / n,
+                    s.similarity / n,
+                    s.moving_error,
+                    s.moving,
+                    s.temporal / n,
+                    s.reward,
+                    s.n_rewards
+                );
+            }
+        }
+    }
+
     fn exercise<W: WorldModel>(model: W, dev: Device) {
         assert_eq!(model.config().image_size, [64, 64]);
         let WorldActionConfig::Discrete { num_actions } = model.config().action else {
@@ -264,11 +391,16 @@ mod native {
         };
         let ctx = model.config().context_len;
         let cases = trials(ctx, num_actions);
-        let mut engine =
-            RolloutEngine::new(prep_eval(model, DType::F32, dev), SampleConfig::default(), 42).unwrap();
+        let model = prep_eval(model, DType::F32, dev);
+        if std::env::var_os("FOLO_BENCH_CONTROLS").is_some() {
+            controls(&model, &cases, ctx, dev);
+            return;
+        }
+        let mut engine = RolloutEngine::new(model, SampleConfig::default(), 42).unwrap();
         let steps = std::env::var("FOLO_BENCH_STEPS").map_or(1, |s| s.parse().unwrap());
         let base = SampleConfig::new(OdeSolver::Euler, steps)
-            .with_deterministic_init(std::env::var_os("FOLO_BENCH_ZERO_INIT").is_some());
+            .with_deterministic_init(std::env::var_os("FOLO_BENCH_ZERO_INIT").is_some())
+            .with_antithetic_mean(std::env::var_os("FOLO_BENCH_ANTITHETIC").is_some());
         if let Ok(count) = std::env::var("FOLO_BENCH_CPU_CHECK") {
             let cfg = std::env::var("FOLO_BENCH_CFG").map_or(1., |s| s.parse().unwrap());
             engine.set_sample_config(base.with_cfg_scale(cfg)).unwrap();

@@ -3,6 +3,7 @@
 //! emitting [`FuturePyramid`] at the last conditioned ODE evaluation with `t <= 0.5`.
 
 use folo_core::{DType, Device, Tensor, is_grad_enabled};
+use folo_world::sampler::{OdeEndpoint, trajectory_midpoint};
 use folo_world::{OdeSolver, SampleConfig, WorldActionConfig};
 
 use crate::error::{OmniError, Result, ensure_omni};
@@ -38,6 +39,8 @@ fn select_future_pyramid_eval(cfg: &SampleConfig) -> (usize, EvalStage) {
 }
 
 /// Device-resident output of one [`sample_next_frame_omni`] ODE integration pass.
+/// In antithetic mode the endpoint, heads, memory and future features
+/// are averaged across two trajectories before the frame is finalized.
 #[derive(Debug, Clone)]
 pub struct OmniSampleOutput {
     /// Sampled next frame/latent `[B, C_z, H_op, W_op]` (clamped to `[-1.0, 1.0]` when
@@ -60,8 +63,10 @@ pub struct OmniSampleOutput {
 
 /// Integrate the Rectified Flow ODE from `t = 0` to `t = 1` starting from device-resident `z0`
 /// (`[B, C_z, H_op, W_op]`), extracting [`OmniPerceptionContext`] **ONCE** outside the ODE loop
-/// (or reusing caller-supplied `cached_ctx`) and emitting [`FuturePyramid`] once on the last
-/// conditioned ODE evaluation with `t <= 0.5` when `emit_future == true` (zero extra ODE evals).
+/// (or reusing caller-supplied `cached_ctx`). Each trajectory emits [`FuturePyramid`] on
+/// its last conditioned evaluation with `t <= 0.5` when `emit_future == true`. Antithetic
+/// trajectories share the prepared perception prior and average their three scales
+/// before the anticipation head is evaluated.
 #[allow(clippy::too_many_arguments)]
 pub fn sample_next_frame_omni<M: OmniModel + ?Sized>(
     model: &M,
@@ -385,12 +390,50 @@ pub(crate) fn sample_next_frame_omni_prepared_opts<M: OmniModel + ?Sized>(
         }
     };
 
+    // The two trajectories see the same prepared context, action, object prior
+    // and incoming memory. Neither can consume the other's updated state.
+    let solve = |start: &Tensor| {
+        integrate(start, cfg, emit_future, compute_reward_done, |x_in, t, emit_f, rd, mem| {
+            eval_velocity_omni(omni, &eval_state, x_in, t, cfg.cfg_scale, cfg.cfg_rescale, emit_f, rd, mem)
+        })
+    };
+    let (mut endpoint, mut future_pyramid) = solve(z0)?;
+    if cfg.antithetic_mean {
+        let (other, pyramid) = solve(&z0.mul_scalar(-1.)?)?;
+        endpoint = endpoint.midpoint(other)?;
+        future_pyramid = match (future_pyramid, pyramid) {
+            (Some(a), Some(b)) => Some(FuturePyramid {
+                f3: trajectory_midpoint(&a.f3, &b.f3)?,
+                f4: trajectory_midpoint(&a.f4, &b.f4)?,
+                f5: trajectory_midpoint(&a.f5, &b.f5)?,
+            }),
+            (None, None) => None,
+            _ => {
+                return Err(OmniError::Invalid("antithetic trajectories disagree on future features".into()));
+            }
+        };
+    }
+    let out = endpoint.finish(cfg, context, codec.is_pixel_identity())?;
+    Ok(OmniSampleOutput {
+        frame: out.frame,
+        raw_frame: out.raw_frame,
+        reward: out.reward,
+        done_logits: out.done_logits,
+        memory: out.memory,
+        future_pyramid,
+    })
+}
+
+fn integrate(
+    z0: &Tensor,
+    cfg: &SampleConfig,
+    emit_future: bool,
+    compute_reward_done: bool,
+    eval: impl Fn(&Tensor, f32, bool, bool, bool) -> Result<OmniVelocityOutput>,
+) -> Result<(OdeEndpoint, Option<FuturePyramid>)> {
     let future_eval = select_future_pyramid_eval(cfg);
     let mut x = z0.clone();
     let (mut last_reward, mut last_done, mut last_memory, mut last_future) = (None, None, None, None);
-    let eval = |x_in: &Tensor, t: f32, emit_f: bool, rd: bool, mem: bool| {
-        eval_velocity_omni(omni, &eval_state, x_in, t, cfg.cfg_scale, cfg.cfg_rescale, emit_f, rd, mem)
-    };
     let step_add = |base: &Tensor, v: &Tensor, scale: f32| -> Result<Tensor> {
         Ok(if scale == 1.0 { base.add(v)? } else { base.add(&v.mul_scalar(scale)?)? })
     };
@@ -442,15 +485,10 @@ pub(crate) fn sample_next_frame_omni_prepared_opts<M: OmniModel + ?Sized>(
         }
     }
 
-    let (frame, raw_frame) = cfg.finish_frame(x, context, codec.is_pixel_identity())?;
-    Ok(OmniSampleOutput {
-        frame,
-        raw_frame,
-        reward: last_reward,
-        done_logits: last_done,
-        memory: last_memory,
-        future_pyramid: last_future,
-    })
+    Ok((
+        OdeEndpoint { raw_frame: x, reward: last_reward, done_logits: last_done, memory: last_memory },
+        last_future,
+    ))
 }
 
 fn apply_cfg_guidance(

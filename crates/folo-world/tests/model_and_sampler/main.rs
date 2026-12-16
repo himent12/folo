@@ -4,6 +4,7 @@
 #[path = "../common/mod.rs"]
 pub(crate) mod common;
 mod factored;
+mod forecast;
 mod schedules_and_sync;
 
 use std::sync::Mutex;
