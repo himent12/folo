@@ -230,6 +230,46 @@ fn run_scale_with_resident_fallback<T, U>(
     run_host()
 }
 
+/// Original RGB images and their optional device copies for a sequence of
+/// scales. Keep the slices together so a retry uses the same image order.
+pub(crate) struct ScaledViews<'a> {
+    model: &'a Predictor,
+    images: &'a [&'a Image],
+    uploaded: Option<Vec<Tensor>>,
+}
+
+impl<'a> ScaledViews<'a> {
+    pub(crate) fn new(model: &'a Predictor, images: &'a [&'a Image], count: usize) -> Result<(Self, f64)> {
+        let (uploaded, ms) = model.upload_tta_views_once(images, count)?;
+        Ok((Self { model, images, uploaded }, ms))
+    }
+
+    pub(crate) fn run(
+        &mut self,
+        rect: bool,
+        size: u32,
+        nms: &NmsOverride,
+        mirror: Option<paired::ViewPair>,
+    ) -> Result<Vec<Prediction>> {
+        let model = self.model;
+        let images = self.images;
+        run_scale_with_resident_fallback(
+            &mut self.uploaded,
+            |dev| {
+                run_range_with_oom_fallback(0..images.len(), &mut |r| {
+                    model.run_uploaded_with_imgsz(&dev[r.clone()], &images[r], rect, size, Some(nms), mirror)
+                })
+            },
+            || model.release_gpu_mem(),
+            || {
+                run_views_with_oom_fallback(images, &mut |chunk| {
+                    model.run_view(chunk, rect, size, Some(nms), mirror)
+                })
+            },
+        )
+    }
+}
+
 impl Predictor {
     fn release_gpu_mem(&self) {
         if let Some(ctx) = folo_gpu::context_for(self.device()) {
@@ -301,27 +341,14 @@ impl Predictor {
         let mut views: Vec<&Image> = Vec::with_capacity(n + flipped.len());
         views.extend(imgs.iter().chain(&flipped));
 
-        let (mut uploaded, up_ms) = self.upload_tta_views_once(&views, imgszs.len())?;
+        let (mut batch, up_ms) = ScaledViews::new(self, &views, imgszs.len())?;
         timing[0] += up_ms * inv_n;
 
         let mut per_img_dets: Vec<Vec<Detection>> = vec![Vec::new(); n];
         for &imgsz in &imgszs {
             let rect = self.config().rect && one_canvas(imgs, imgsz);
             let t_scale = Instant::now();
-            let preds = run_scale_with_resident_fallback(
-                &mut uploaded,
-                |dev| {
-                    run_range_with_oom_fallback(0..views.len(), &mut |r| {
-                        self.run_uploaded_with_imgsz(&dev[r.clone()], &views[r], rect, imgsz, Some(&ov))
-                    })
-                },
-                || self.release_gpu_mem(),
-                || {
-                    run_views_with_oom_fallback(&views, &mut |c| {
-                        self.run_with_imgsz_override(c, rect, imgsz, Some(&ov))
-                    })
-                },
-            )?;
+            let preds = batch.run(rect, imgsz, &ov, None)?;
             add_preds_timing(&mut timing, &preds, ms(t_scale) * inv_n);
 
             let t_collect = Instant::now();
@@ -343,7 +370,7 @@ impl Predictor {
             }
             timing[2] += ms(t_collect) * inv_n;
         }
-        drop(uploaded);
+        drop(batch);
 
         let t_merge = Instant::now();
         let (default_iou, default_max_det) = (self.config().iou, self.config().max_det);

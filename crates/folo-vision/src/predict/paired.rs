@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::tile::check_image;
-use crate::tta::{paired::ViewSet, run_views_with_oom_fallback};
+use crate::tta::{ScaledViews, paired::ViewSet};
 
 impl Predictor {
     /// Predict one image with an extra mirrored view at `mirrored_imgsz`.
@@ -64,16 +64,16 @@ impl Predictor {
         };
         let refs: Vec<_> = imgs.iter().collect();
         let inv_n = 1. / imgs.len() as f64;
-        let mut timing = [0.; 3];
+        let (mut batch, upload_ms) = ScaledViews::new(self, &refs, views.count())?;
+        let mut timing = [upload_ms * inv_n, 0., 0.];
         let mut passes = Vec::with_capacity(views.count());
         for (side, mirror) in views.iter() {
             let start = Instant::now();
-            let results = run_views_with_oom_fallback(&refs, &mut |c| {
-                self.run_view(c, false, side, Some(&ov), mirror)
-            })?;
+            let results = batch.run(false, side, &ov, mirror)?;
             add_preds_timing(&mut timing, &results, ms(start) * inv_n);
             passes.push(results);
         }
+        drop(batch);
         let start = Instant::now();
         let mut passes = passes.into_iter();
         let mut output = passes.next().expect("first view");
@@ -86,5 +86,46 @@ impl Predictor {
             p.timing = Timing::new(timing[0], timing[1], timing[2]);
         }
         Ok(output)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::ModelConfig;
+
+    #[test]
+    fn resident_pair_matches_separate_uploads_with_odd_padding() {
+        let Ok(dev) = folo_gpu::init() else { return };
+        let Some(ctx) = folo_gpu::context_for(dev) else { return };
+        if ctx.summary().device_type == "Cpu" && std::env::var("FOLO_GPU_TEST_SOFTWARE").is_err() {
+            return;
+        }
+        let _guard = folo_core::no_grad();
+        let mut model =
+            FoloModel::new(ModelConfig::new("n", 2).unwrap()).unwrap().fused_eval_clone().unwrap();
+        model.to_device(dev).unwrap();
+        // This confidence and cap are unchanged by view_nms, so the old
+        // path with a separate reflection after each resize is a control.
+        let cfg = PredictConfig { imgsz: 64, conf: 0., max_det: 128, ..Default::default() };
+        let pred = Predictor::new(model, cfg).unwrap();
+        let images = [(53, 96), (83, 41)].map(|(w, h)| {
+            let data = (0..w * h * 3).map(|i| (i * 37 + i / 7) as u8).collect();
+            Image::from_raw(w, h, data).unwrap()
+        });
+        let refs = images.iter().collect::<Vec<_>>();
+        let pair = ViewPair::new(64, 96).unwrap();
+        let left = pred.run_view(&refs, false, 64, None, None).unwrap();
+        let right = pred.run_view(&refs, false, 96, None, Some(pair)).unwrap();
+        let got = pred.predict_batch_paired(&images, 96).unwrap();
+        assert_eq!(got.len(), images.len());
+        for (i, p) in got.iter().enumerate() {
+            let a = &left[i];
+            let b = &right[i];
+            let expected =
+                pair.merge(&a.detections, &b.detections, [a.width, a.height], &pred.nms_config(None));
+            assert!(!expected.is_empty());
+            assert_eq!(p.detections, expected);
+        }
     }
 }

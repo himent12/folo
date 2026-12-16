@@ -1,7 +1,7 @@
 //! End-to-end GPU prediction with trained weights on real images (docs/BENCHMARKS.md).
 //! Run with `cargo bench -p folo-vision --bench gpu_trained` (`FOLO_BENCH_WEIGHTS`, `FOLO_BENCH_IMAGES`,
 //! `FOLO_BENCH_IMAGES_N`, `FOLO_BENCH_SCALES`, `FOLO_BENCH_PRECISION`, `FOLO_BENCH_ITERS`,
-//! `FOLO_BENCH_PLANS=toggle`, `FOLO_BENCH_ROUNDS`).
+//! `FOLO_BENCH_PLANS=toggle`, `FOLO_BENCH_ROUNDS`, `FOLO_BENCH_VIEWS=1`).
 
 mod common;
 
@@ -71,6 +71,75 @@ fn toggle(dev: Device, path: &str, prec: Precision, label: &str, images: &[Image
     }
 }
 
+// Predecode once. Time predict-only wall clock. Hash each image's detections
+// outside the timed interval, with a length prefix to preserve batch boundaries.
+fn views(
+    dev: Device,
+    path: &str,
+    prec: Precision,
+    label: &str,
+    images: &[Image],
+    hd: &[Image],
+    iters: usize,
+) {
+    use folo_vision::fusion::{BoxFusion, ScoreRule};
+    const SIDES: [u32; 4] = [576, 640, 832, 1152];
+    let cfg = PredictConfig {
+        imgsz: 640,
+        conf: 0.25,
+        iou: 0.78,
+        max_det: 1000,
+        fusion: BoxFusion::Sebf,
+        score: ScoreRule::DflRank,
+        ..Default::default()
+    };
+    let pred = Predictor::open_on(path, cfg, dev, prec).expect("predictor");
+    for (data, src) in [("original", images), ("720p", hd)] {
+        for n in [1, 4] {
+            let chunks = src.chunks_exact(n);
+            if chunks.len() == 0 {
+                continue;
+            }
+            for mode in ["pair", "pyramid", "refined"] {
+                let mut wall = Vec::new();
+                let mut pre = Vec::new();
+                let mut hash = 0xcbf29ce484222325u64;
+                let mut boxes = 0usize;
+                for (i, batch) in chunks.clone().cycle().take(8 + iters).enumerate() {
+                    let start = std::time::Instant::now();
+                    let out = match mode {
+                        "pair" => pred.predict_batch_paired(batch, 960),
+                        "pyramid" => pred.predict_batch_pyramid(batch, SIDES),
+                        _ => pred.predict_batch_refined_pyramid(batch, SIDES),
+                    }
+                    .expect("multi-view prediction");
+                    folo_core::backend::synchronize(dev).expect("sync");
+                    let ms = common::ms(start.elapsed()) / n as f64;
+                    assert_eq!(out.len(), n);
+                    if i < 8 {
+                        continue;
+                    }
+                    wall.push(ms);
+                    pre.push(out[0].timing.preprocess_ms);
+                    for p in out {
+                        let bits = common::det_bits(&p.detections);
+                        boxes += bits.len();
+                        for word in std::iter::once(bits.len() as u32).chain(bits.into_iter().flatten()) {
+                            hash = (hash ^ u64::from(word)).wrapping_mul(0x100000001b3);
+                        }
+                    }
+                }
+                let times = common::stats_f64(&mut wall);
+                let prep = common::stats_f64(&mut pre);
+                println!(
+                    "views {label} {data} {mode} {n} {iters} {:.5} {:.5} {:.5} {boxes} {hash:016x}",
+                    times.median, times.p90, prep.median
+                );
+            }
+        }
+    }
+}
+
 fn main() {
     let Some((weights, dir)) = env_weights_images(
         "gpu_trained bench skipped: set FOLO_BENCH_WEIGHTS (with {scale}) and FOLO_BENCH_IMAGES",
@@ -82,6 +151,7 @@ fn main() {
     let images = load_images(&dir, env("FOLO_BENCH_IMAGES_N", 16));
     let (hd, sq) = (resize_all(&images, 1280, 720), resize_all(&images, 640, 640));
     let iters: usize = env("FOLO_BENCH_ITERS", 100);
+    assert!(iters > 0 && !images.is_empty(), "expected positive iteration count and at least one image");
     println!(
         "gpu_trained bench on {} ({}, driver {}): {} images from {dir}",
         s.name,
@@ -98,6 +168,11 @@ fn main() {
                 continue;
             }
             ctx.set_tensor_cores(on);
+            if env("FOLO_BENCH_VIEWS", 0) == 1 {
+                views(dev, &path, prec, &format!("folo-{scale} {p}"), &images, &hd, iters);
+                assert_eq!(ctx.tensor_cores(), on, "folo-{scale} {p}: {}", ctx.tensor_cores_status());
+                continue;
+            }
             if env_opt::<String>("FOLO_BENCH_PLANS").as_deref() == Some("toggle") {
                 toggle(dev, &path, prec, &format!("folo-{scale} {p}"), &images, iters);
                 assert_eq!(ctx.tensor_cores(), on, "folo-{scale} {p}: {}", ctx.tensor_cores_status());

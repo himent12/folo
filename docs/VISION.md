@@ -373,6 +373,22 @@ or `folo_vision::val::validate_refined_pyramid_detector` with the same arguments
 The correction reads the original matched groups and runs on the host
 after all four views have been mapped back to image coordinates.
 
+### One GPU upload for two or four views
+
+For paired and pyramid prediction, the GPU can keep each source image in
+memory while sampling all requested scales. A mirrored view reverses the
+horizontal interpolation table and exchanges the left and right padding.
+This saves a second pass over the finished canvas. For example, a 17-pixel
+row centered in 32 pixels starts after seven pads in the original and
+eight in the mirror. The inverse map still uses seven after unflipping.
+
+A device limit can split each scale into smaller batches. If even a single
+image cannot run with all sources resident, the predictor drops the shared
+uploads, releases cached GPU memory and retries from the host. CPU and
+INT8 prediction keep their original input paths. Validation has a separate
+loader for each resolution. See [measured prediction cost](notes/pyramid-views.md#shared-gpu-upload)
+for end-to-end and preprocessing times.
+
 ### Test-Time Augmentation (TTA)
 `folo_vision::tta` wires multi-scale and horizontal-flip Test-Time Augmentation into `Predictor::predict_tta`,
 `Predictor::predict_batch_tta`, `Predictor::predict_file_tta`, and the unified `PredictOptions` entry points

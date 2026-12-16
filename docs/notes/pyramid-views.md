@@ -225,6 +225,8 @@ the extra passes.
 
 ### Single-image latency
 
+These results predate the [GPU upload change](#shared-gpu-upload).
+
 Run `folo predict` in release mode at confidence 0.25 on an i7-14700KF
 and RTX 4080 SUPER with Vulkan. Use eight Rayon workers pinned as a
 process to one hardware thread on each performance core. For each
@@ -251,3 +253,116 @@ The extra GPU passes cost more than the merge itself. On CPU the
 tight budget, DFL-Rank at 640 keeps one backbone pass. These numbers
 measure the CLI on a shared host. The validation AP table uses
 square inputs, a lower candidate threshold and batched inference.
+
+## Shared GPU upload
+
+The predictor can use one copy of each input image for all four scales.
+This reduces the source traffic for a 1280×720 RGB image from 10.55 MiB to
+2.64 MiB before alignment. Each scale still needs a forward pass. A mirrored
+view at output column `i` reads the original resize coefficients at
+`resized_width − 1 − i`. It keeps the horizontal samples and their weights
+in their original arithmetic order. The padding switches sides, so the GPU
+can write the reflected canvas directly. The cache distinguishes normal
+and reflected tables, even for equal sizes. See [prediction](../VISION.md#one-gpu-upload-for-two-or-four-views)
+for the memory fallback.
+
+### Measuring the change
+
+Use the same harness at both revisions. For the reference, copy only
+`crates/folo-vision/benches/gpu_trained.rs` from the revision with this
+section to `264a570dc` before building. Point the two paths below at the
+FOLO-n COCO v6 checkpoint and the val2017 image directory. Repeat for
+`f16`, with cooperative matrices off in both cases.
+
+```sh
+RAYON_NUM_THREADS=8 FOLO_GPU_BACKEND=vulkan \
+FOLO_BENCH_WEIGHTS=/models/folo-n-coco-v6.folo FOLO_BENCH_IMAGES=/coco/val2017 \
+FOLO_BENCH_SCALES=n FOLO_BENCH_PRECISION=f32 FOLO_BENCH_IMAGES_N=32 \
+FOLO_BENCH_VIEWS=1 FOLO_BENCH_ITERS=32 cargo bench -p folo-vision --bench gpu_trained
+```
+
+Use the first 32 images by sorted name, both as decoded and resized to
+1280×720 before starting the clock. Predict with the pair (640, 960), the
+four scales above, and those same four scales with learned refinement.
+Every run uses DFL-Rank, SEBF, confidence 0.25, IoU 0.78 and a 1,000-box cap.
+Cycle through complete batches. Warm up with eight calls, then time 32 with
+a device synchronization before stopping the clock. This includes upload,
+sampling, the detector, per-view postprocessing and merging. It excludes
+JPEG decoding and the output fingerprint.
+
+The RTX 4080 SUPER used Vulkan, with eight Rayon workers pinned to one
+hardware thread per performance core of an i7-14700KF. Run six pairs of
+processes in alternating order. Report the median across processes of each
+within-process statistic, in milliseconds per image, reference → shared.
+The final column counts pairs where the shared path had lower median
+wall time. Preprocessing is the predictor's own timer, including the upload.
+The 64-bit fingerprints include ordered class IDs, F32 scores, box coordinates
+and detection counts per image. They matched for all 144 pairs.
+
+| GPU | Source | Batch | Views | Median | p90 | Preprocessing | Median ratio | Wins |
+|---|---|---:|---|---:|---:|---:|---:|---:|
+| F32 | Original | 1 | Pair | 3.457 → 3.336 | 3.910 → 3.932 | 0.452 → 0.264 | 1.036× | 5/6 |
+| F32 | Original | 1 | Four | 7.181 → 6.934 | 7.787 → 8.640 | 0.920 → 0.376 | 1.036× | 5/6 |
+| F32 | Original | 1 | Refined | 7.200 → 6.870 | 7.795 → 7.891 | 0.901 → 0.355 | 1.048× | 5/6 |
+| F32 | Original | 4 | Pair | 2.293 → 2.202 | 2.409 → 2.311 | 0.223 → 0.107 | 1.041× | 5/6 |
+| F32 | Original | 4 | Four | 5.076 → 4.723 | 5.331 → 5.026 | 0.469 → 0.120 | 1.075× | 5/6 |
+| F32 | Original | 4 | Refined | 5.059 → 4.645 | 5.188 → 4.796 | 0.457 → 0.117 | 1.089× | 6/6 |
+| F32 | 720p | 1 | Pair | 3.922 → 3.494 | 4.126 → 3.649 | 0.764 → 0.359 | 1.122× | 6/6 |
+| F32 | 720p | 1 | Four | 8.061 → 6.846 | 8.453 → 7.138 | 1.558 → 0.404 | 1.178× | 6/6 |
+| F32 | 720p | 1 | Refined | 8.036 → 6.866 | 8.496 → 7.327 | 1.552 → 0.398 | 1.170× | 6/6 |
+| F32 | 720p | 4 | Pair | 2.677 → 2.319 | 2.723 → 2.379 | 0.592 → 0.286 | 1.154× | 6/6 |
+| F32 | 720p | 4 | Four | 5.835 → 4.820 | 6.006 → 4.927 | 1.187 → 0.299 | 1.211× | 6/6 |
+| F32 | 720p | 4 | Refined | 5.818 → 4.848 | 5.987 → 4.994 | 1.189 → 0.298 | 1.200× | 6/6 |
+| F16 | Original | 1 | Pair | 3.467 → 3.284 | 3.836 → 4.070 | 0.491 → 0.255 | 1.056× | 5/6 |
+| F16 | Original | 1 | Four | 7.218 → 6.778 | 8.066 → 7.651 | 0.916 → 0.350 | 1.065× | 5/6 |
+| F16 | Original | 1 | Refined | 7.180 → 6.891 | 8.039 → 8.378 | 0.899 → 0.357 | 1.042× | 4/6 |
+| F16 | Original | 4 | Pair | 2.227 → 2.234 | 2.374 → 2.561 | 0.221 → 0.118 | 0.997× | 4/6 |
+| F16 | Original | 4 | Four | 4.667 → 4.557 | 4.826 → 5.131 | 0.447 → 0.133 | 1.024× | 5/6 |
+| F16 | Original | 4 | Refined | 4.734 → 4.410 | 4.832 → 4.545 | 0.452 → 0.118 | 1.073× | 6/6 |
+| F16 | 720p | 1 | Pair | 3.823 → 3.408 | 4.013 → 3.584 | 0.771 → 0.362 | 1.122× | 6/6 |
+| F16 | 720p | 1 | Four | 7.949 → 6.713 | 8.334 → 7.124 | 1.541 → 0.390 | 1.184× | 6/6 |
+| F16 | 720p | 1 | Refined | 8.007 → 6.768 | 8.434 → 7.200 | 1.549 → 0.400 | 1.183× | 6/6 |
+| F16 | 720p | 4 | Pair | 2.553 → 2.244 | 2.609 → 2.297 | 0.589 → 0.285 | 1.137× | 6/6 |
+| F16 | 720p | 4 | Four | 5.491 → 4.540 | 5.662 → 4.661 | 1.186 → 0.297 | 1.209× | 6/6 |
+| F16 | 720p | 4 | Refined | 5.490 → 4.550 | 5.626 → 4.683 | 1.184 → 0.297 | 1.207× | 6/6 |
+
+The largest reductions came from reusing larger inputs. The 720p runs
+improved median wall time in all 12 configurations. At the original sizes
+the F16 pair at batch four was essentially tied. Across both source sizes,
+23 of 24 medians improved, as did 17 of 24 p90s. The largest p90 regression
+was the original-size F32 four-view run at batch one, from 7.79 to 8.64 ms.
+Preprocessing improved in all 144 pairs. Timing the full predictor includes
+other work whose variation can exceed the saving on small images.
+
+### Individual JPEGs through the CLI
+
+The same comparison through `folo predict --json` includes JPEG decoding.
+Run six pairs per setting on the same GPU and checkpoint as above. Use
+the first eight name-sorted COCO val2017 images for warm-up in each fresh
+process, then successive disjoint groups of 64. Set `RAYON_NUM_THREADS=8`,
+alternate revision order and rotate the three configurations between pairs.
+Use `--device gpu:0 --precision f32` or `--device gpu:0 --precision f16`
+with the scoring settings above. The pair uses `--imgsz 640 --paired-imgsz 960`.
+The other two runs use `--pyramid-sizes 576,640,832,1152`, adding
+`--refine-pyramid` for the learned correction.
+
+Each time below is the median of six per-process statistics from the
+reported `total_ms`, which excludes startup and printing JSON. The p90
+uses linear interpolation at rank `0.90 × (64 − 1)`. All 36 pairs of
+64-image runs matched exactly on the ordered list of boxes, labels and
+scores, including the learned refinement.
+
+| Storage | Views | Median ms before → after | p90 ms before → after | Median wins |
+|---|---|---:|---:|---:|
+| F32 | Pair | 5.300 → 5.203 | 6.079 → 7.524 | 4/6 |
+| F32 | Four | 8.944 → 8.712 | 10.269 → 10.277 | 5/6 |
+| F32 | Refined | 9.117 → 9.005 | 10.562 → 11.308 | 5/6 |
+| F16 | Pair | 5.053 → 5.078 | 6.080 → 6.902 | 2/6 |
+| F16 | Four | 9.223 → 8.464 | 11.543 → 10.095 | 6/6 |
+| F16 | Refined | 9.181 → 8.678 | 10.921 → 11.795 | 5/6 |
+
+In these runs the four-view medians improved in both precisions. The
+pair was close in either direction. Five of the six p90s rose, with the
+largest increase on the F32 pair. For that pair the median of the six
+per-process **mean** latencies also rose from 5.34 to 5.62 ms. This
+change is most useful on larger, already decoded images.

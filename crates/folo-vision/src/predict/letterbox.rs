@@ -17,14 +17,23 @@ struct CachedTaps {
     tensor: Tensor,
 }
 
-fn build_device_taps(keys: &[[u32; 4]], device: Device) -> Result<CachedTaps> {
+fn build_device_taps(keys: &[[u32; 4]], device: Device, mirror: bool) -> Result<CachedTaps> {
     let (mut taps, mut prefilters, mut offsets) =
         (Vec::new(), Vec::with_capacity(keys.len()), Vec::with_capacity(keys.len()));
     for &[sw, sh, rw, rh] in keys {
         let plan = folo_data::resize::resize_plan(sw, sh, rw, rh);
         prefilters.push([plan.prefilter[0] as usize, plan.prefilter[1] as usize]);
         offsets.push(taps.len());
-        for t in [&plan.x0, &plan.x1, &plan.wx, &plan.y0, &plan.y1, &plan.wy] {
+        // Read exactly the original source samples in the original arithmetic
+        // order, but assign their triplets (x0, x1, wx) to reversed columns.
+        for t in [&plan.x0, &plan.x1, &plan.wx] {
+            let start = taps.len();
+            taps.extend_from_slice(t);
+            if mirror {
+                taps[start..].reverse();
+            }
+        }
+        for t in [&plan.y0, &plan.y1, &plan.wy] {
             taps.extend_from_slice(t);
         }
     }
@@ -34,19 +43,25 @@ fn build_device_taps(keys: &[[u32; 4]], device: Device) -> Result<CachedTaps> {
     Ok(CachedTaps { prefilters, offsets, tensor })
 }
 
-fn cached_device_taps(keys: Vec<[u32; 4]>, device: Device) -> Result<(Vec<[usize; 2]>, Vec<usize>, Tensor)> {
+fn cached_device_taps(
+    keys: Vec<[u32; 4]>,
+    device: Device,
+    mirror: bool,
+) -> Result<(Vec<[usize; 2]>, Vec<usize>, Tensor)> {
     let Some(ctx) = folo_gpu::context_for(device) else {
-        let c = build_device_taps(&keys, device)?;
+        let c = build_device_taps(&keys, device, mirror)?;
         return Ok((c.prefilters, c.offsets, c.tensor));
     };
-    let mut cache_key = Vec::with_capacity(1 + keys.len() * 2);
+    let mut cache_key = Vec::with_capacity(2 + keys.len() * 2);
+    cache_key.push(u64::from(mirror));
     cache_key.push(crate::model::lazy_gpu::device_cache_key(device));
     for &[sw, sh, rw, rh] in &keys {
         cache_key.push(((sw as u64) << 32) | (sh as u64));
         cache_key.push(((rw as u64) << 32) | (rh as u64));
     }
-    let cached =
-        ctx.cached_static_value(TAPS_NS, &cache_key, TAPS_CACHE_CAP, || build_device_taps(&keys, device))?;
+    let cached = ctx.cached_static_value(TAPS_NS, &cache_key, TAPS_CACHE_CAP, || {
+        build_device_taps(&keys, device, mirror)
+    })?;
     Ok((cached.prefilters.clone(), cached.offsets.clone(), cached.tensor.clone()))
 }
 
@@ -106,19 +121,20 @@ pub(super) fn letterbox_on_device_as_refs(
 ) -> Result<Option<Tensor>> {
     let _ = check_letterbox(imgs, boxes)?;
     let dev_imgs = upload_images(imgs, device)?;
-    letterbox_uploaded_on_device(&dev_imgs, imgs, boxes, device, dtype)
+    sample_uploaded(&dev_imgs, imgs, boxes, device, dtype, false)
 }
 
 pub(crate) fn upload_images_on_device(imgs: &[&Image], device: Device) -> Result<Vec<Tensor>> {
     upload_images(imgs, device)
 }
 
-pub(crate) fn letterbox_uploaded_on_device(
+pub(super) fn sample_uploaded(
     dev_imgs: &[Tensor],
     imgs: &[&Image],
     boxes: &[Letterbox],
     device: Device,
     dtype: DType,
+    mirror: bool,
 ) -> Result<Option<Tensor>> {
     let [w, h] = check_letterbox(imgs, boxes)?;
     if dev_imgs.len() != imgs.len() {
@@ -129,10 +145,10 @@ pub(crate) fn letterbox_uploaded_on_device(
         )));
     }
     let refs: Vec<&Tensor> = dev_imgs.iter().collect();
-    if imgs
-        .iter()
-        .zip(boxes)
-        .all(|(&img, lb)| img.width == w && img.height == h && lb.resized == [w, h] && lb.pad == [0.0, 0.0])
+    if !mirror
+        && imgs.iter().zip(boxes).all(|(&img, lb)| {
+            img.width == w && img.height == h && lb.resized == [w, h] && lb.pad == [0.0, 0.0]
+        })
         && let Some(ctx) = folo_gpu::context_for(device)
         && let Some(out) =
             folo_gpu::rgb8_hwc_to_chw_norm_batch(&ctx, device, &refs, h as usize, w as usize, INV_255, dtype)?
@@ -151,8 +167,8 @@ pub(crate) fn letterbox_uploaded_on_device(
             })
         })
         .collect();
-    let (prefilters, offsets, taps) = cached_device_taps(unique_keys, device)?;
-    let geoms: Vec<LetterboxImage> = imgs
+    let (prefilters, offsets, taps) = cached_device_taps(unique_keys, device, mirror)?;
+    let mut geoms: Vec<LetterboxImage> = imgs
         .iter()
         .zip(boxes)
         .zip(key_indices)
@@ -164,6 +180,16 @@ pub(crate) fn letterbox_uploaded_on_device(
             taps: offsets[idx],
         })
         .collect();
+    if mirror {
+        for g in &mut geoms {
+            // Exchange asymmetric left and right pads. Keep the original
+            // letterbox for mapping detections after undoing the reflection.
+            g.pad[0] = (w as usize)
+                .checked_sub(g.resized[0])
+                .and_then(|remaining| remaining.checked_sub(g.pad[0]))
+                .ok_or_else(|| Error::Config("reflected letterbox exceeds canvas width".into()))?;
+        }
+    }
     Ok(Tensor::letterbox_rgb8(
         &refs,
         &taps,
@@ -261,6 +287,69 @@ mod tests {
     use crate::model::lazy_gpu::{device_bins, device_decode_consts};
 
     #[test]
+    fn mirrored_sampling_matches_a_finished_canvas_in_both_cache_orders() {
+        let Ok(dev) = folo_gpu::init() else { return };
+        let Some(ctx) = folo_gpu::context_for(dev) else { return };
+        if ctx.summary().device_type == "Cpu" && std::env::var("FOLO_GPU_TEST_SOFTWARE").is_err() {
+            return;
+        }
+        let _guard = no_grad();
+        let make = |w, h| {
+            let data = (0..w * h * 3).map(|i| (i * 89 + i / 23) as u8).collect();
+            Image::from_raw(w, h, data).unwrap()
+        };
+        // Odd horizontal padding, a wide downsample with prefilter, and
+        // exact-size input (the ordinary pass can skip interpolation).
+        let images = [make(17, 32), make(333, 201), make(32, 32)];
+        let refs: Vec<_> = images.iter().collect();
+        let dev_imgs = upload_images(&refs, dev).unwrap();
+        let boxes = super::super::compute_letterboxes(&refs, false, 32).unwrap();
+        assert_eq!((boxes[0].resized[0], boxes[0].pad[0]), (17, 7.));
+        for dt in [DType::F32, DType::F16] {
+            if dt == DType::F16 && !ctx.caps().shader_f16 {
+                continue;
+            }
+            for r in [0..3, 2..3, 0..2] {
+                let sample = |mirror| {
+                    let x = sample_uploaded(
+                        &dev_imgs[r.clone()],
+                        &refs[r.clone()],
+                        &boxes[r.clone()],
+                        dev,
+                        dt,
+                        mirror,
+                    )
+                    .unwrap()
+                    .expect("device letterbox");
+                    x.to_device(Device::Cpu).unwrap().to_dtype(DType::F32).unwrap().to_vec::<f32>().unwrap()
+                };
+                let ordinary = letterbox_on_host_refs(&refs[r.clone()], &boxes[r.clone()])
+                    .unwrap()
+                    .to_dtype(dt)
+                    .unwrap()
+                    .to_dtype(DType::F32)
+                    .unwrap()
+                    .to_vec::<f32>()
+                    .unwrap();
+                let mut mirrored = ordinary.clone();
+                for row in mirrored.as_chunks_mut::<32>().0 {
+                    row.reverse();
+                }
+                let first = r.start == 0 && r.end == 3;
+                for mirror in [first, !first, first] {
+                    let expected = if mirror { &mirrored } else { &ordinary };
+                    let got = sample(mirror);
+                    assert_eq!(got.len(), expected.len());
+                    assert!(
+                        got.iter().zip(expected).all(|(a, b)| a.to_bits() == b.to_bits()),
+                        "{dt:?} {r:?} {mirror}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn gpu_tap_and_decode_caches_are_reclaimed_by_release_memory() {
         let Ok(ctx) = folo_gpu::GpuContext::new() else { return };
         if ctx.summary().device_type == "Cpu" && std::env::var("FOLO_GPU_TEST_SOFTWARE").is_err() {
@@ -270,8 +359,8 @@ mod tests {
         folo_gpu::register(ctx.clone(), dev0).unwrap();
         folo_gpu::register(ctx.clone(), dev1).unwrap();
 
-        let (_, _, taps0) = cached_device_taps(vec![[32, 24, 16, 12]], dev0).unwrap();
-        let (_, _, taps1) = cached_device_taps(vec![[32, 24, 16, 12]], dev1).unwrap();
+        let (_, _, taps0) = cached_device_taps(vec![[32, 24, 16, 12]], dev0, false).unwrap();
+        let (_, _, taps1) = cached_device_taps(vec![[32, 24, 16, 12]], dev1, false).unwrap();
         let anchors = make_anchors(32, 32, &[8, 16], 0.5);
         let consts0 = device_decode_consts(dev0, &anchors, 16).unwrap();
         let consts1 = device_decode_consts(dev1, &anchors, 16).unwrap();
