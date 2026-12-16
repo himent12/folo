@@ -67,3 +67,7 @@ harness = false
 [[bench]]
 name = "swiglu"
 harness = false
+
+[[bench]]
+name = "endpoint"
+harness = false

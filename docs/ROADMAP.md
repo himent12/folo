@@ -129,6 +129,7 @@ are the order the project was built in; what is open is marked `[ ]` or `[~]`, m
 - [x] [Forecast box refinement](OMNI.md#forecast-box-refinement) uses prior detections to adjust anticipated positions, sizes and scores. It is optional on Omni rollouts and leaves the first step intact.
 - [x] [Local RGB feedback](WORLD.md#local-rgb-feedback) optionally corrects each predicted frame before it enters the next World or [Omni](OMNI.md#feedback-in-omni-rollouts) solve. The benchmarks track changes on moving pixels separately.
 - [x] [Opposite-noise forecasts](notes/opposite-noise.md) add a point prediction from two flow solves to World and Omni. Both start from the same history and contribute to one update. World can [advance the two starts together on the GPU](notes/opposite-noise.md#opposite-starts-on-the-gpu).
+- [x] World and Omni average the outputs of paired forecasts in [one GPU dispatch per tensor](GPU.md#forecast-midpoints) before advancing history.
 - [x] [Learned RGB feedback](notes/motion-feedback.md) mixes eight local motion and edge corrections between forecast steps in World and Omni.
 - [x] [FOLO-World ODE sampling](WORLD.md#factored-ode-sampling) reuses fixed conditioning across the solve and the input projection within each guidance pair. Reward and termination run on the last conditioned evaluation.
 - [x] [CPU World rollouts](WORLD.md#cpu-game-rollouts) compute eight attention queries together and prepare QKV rows in parallel, preserving the reduction order.
