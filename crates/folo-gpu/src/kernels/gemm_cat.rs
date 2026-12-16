@@ -172,7 +172,7 @@ pub fn gemm_cat(
     {
         return Ok(());
     }
-    let cfg = cfg.unwrap_or_else(|| super::gemm::pick_config_conv(ctx, d));
+    let cfg = cfg.unwrap_or_else(|| super::gemm::pointwise_config(ctx, d));
     check_config(ctx, cfg)?;
     let vec_a = d.lda.is_multiple_of(4)
         && d.a.offset.is_multiple_of(4)

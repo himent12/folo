@@ -43,6 +43,10 @@ name = "conv_model"
 harness = false
 
 [[bench]]
+name = "pointwise"
+harness = false
+
+[[bench]]
 name = "elementwise"
 harness = false
 

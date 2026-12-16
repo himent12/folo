@@ -4,8 +4,8 @@
 mod config;
 pub(crate) mod shader;
 
-pub(crate) use config::check_config;
 pub use config::{BatchStrides, GemmBias, GemmDesc, TileConfig, pick_config, pick_config_conv};
+pub(crate) use config::{check_config, pointwise_config};
 pub(crate) use shader::gen_gemm;
 
 use super::check_buf;
