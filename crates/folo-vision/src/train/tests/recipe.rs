@@ -154,6 +154,8 @@ fn compact_box_training_resumes_and_transfers_with_explicit_override() {
     let dir = TestDir::new("compact-transfer");
     let path = dir.join("compact.folo");
     resumed.save_checkpoint(&path).unwrap();
+    cfg.arch = "n".into();
+    cfg.validate().unwrap();
     for setting in [None, Some(false)] {
         cfg.compact_box = setting;
         let opts = TrainOptions { weights: Some(path.clone()), ..Default::default() };
@@ -162,6 +164,8 @@ fn compact_box_training_resumes_and_transfers_with_explicit_override() {
         assert_eq!(tr.ema_model().unwrap().config(), tr.model().config());
     }
     cfg.compact_box = Some(true);
+    cfg.arch = "s".into();
+    assert!(cfg.validate().unwrap_err().to_string().contains("compact_box"));
     cfg.arch = "folo2-n".into();
     assert!(cfg.validate().unwrap_err().to_string().contains("compact_box"));
 }

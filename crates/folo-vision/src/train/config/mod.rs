@@ -485,8 +485,8 @@ impl TrainConfig {
                 }
             };
         }
-        self.scale()?;
-        check!(self.compact_box != Some(true) || self.arch == "folo-n", "compact_box requires folo-n");
+        let arch = super::auto_batch::parse_arch(&self.arch)?;
+        check!(self.compact_box != Some(true) || arch == (false, "n"), "compact_box requires folo-n");
         let (m, l) = (&self.musgd, &self.loss);
         let (lo, hi) = (super::MIN_AUTO_BATCH_UTILIZATION, super::MAX_AUTO_BATCH_UTILIZATION);
         check!((1..=10_000).contains(&self.epochs), "epochs must be in 1..=10000, got {}", self.epochs);

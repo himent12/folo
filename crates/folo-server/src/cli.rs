@@ -440,7 +440,14 @@ pub fn with_recorded_v2_recipe(
     pin!(eq "restarts_cycles", r.restarts_cycles, d.restarts_cycles);
     pin!(eps "multi_scale", r.multi_scale, d.multi_scale, 1e-6);
     pin!(eq "ema_bn_recalibrate_batches", r.ema_bn_recalibrate_batches, d.ema_bn_recalibrate_batches);
-    pin!(opt "compact_box", r.compact_box, d.compact_box);
+    // The swarm API can only obtain a compact head from the registered weights.
+    // Reusing those weights reproduces the choice without an unsupported --set.
+    let inherited = r.compact_box == Some(true)
+        && config.weights.is_some()
+        && config.compute.as_ref().is_some_and(|c| c.swarm_size > 1);
+    if !inherited {
+        pin!(opt "compact_box", r.compact_box, d.compact_box);
+    }
     pin!(opt "v2_plus", r.v2_plus, d.v2_plus);
     pin!(opt "v2_iou_head", r.v2_iou_head, d.v2_iou_head);
     pin!(opt "v2_spd_stem", r.v2_spd_stem, d.v2_spd_stem);
@@ -519,6 +526,29 @@ mod tests {
     }
     fn write_cfg(dir: &std::path::Path, train: serde_json::Value) {
         std::fs::write(dir.join("config.json"), json!({ "train": train }).to_string()).unwrap();
+    }
+
+    #[test]
+    fn swarm_command_inherits_compact_head_from_registered_weights() {
+        let dir = TestDir::new("cli-compact-swarm");
+        let mut c: TrainConfig = serde_json::from_value(json!({
+            "dataset_id":"ds_1", "weights":"m_1",
+            "compute":{"connection_id":"cc_1", "offer_id":"L4", "swarm_size":2}
+        }))
+        .unwrap();
+        let arch = Some("folo-n");
+        let mut recorded = folo_vision::TrainConfig::from_api_with_arch(&c, arch).unwrap();
+        recorded.compact_box = Some(true);
+        write_cfg(&dir, serde_json::to_value(recorded).unwrap());
+        let recipe = |c: &TrainConfig| {
+            let base = train_command(c, "/data", DatasetFormat::Auto, None);
+            with_recorded_v2_recipe(base, c, arch, &dir)
+        };
+        let cmd = with_swarm_options(recipe(&c), &c, arch, None).unwrap();
+        assert!(cmd.cli.contains("--weights m_1"));
+        assert!(!cmd.cli.contains("--set"));
+        c.weights = None;
+        assert!(recipe(&c).cli.contains("compact_box=true"));
     }
 
     #[test]

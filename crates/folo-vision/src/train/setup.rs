@@ -152,7 +152,8 @@ impl Trainer {
             weights.as_ref().map(|w| Ok::<_, Error>((w.clone(), ModelFile::open(w)?))).transpose()?;
         if let Some((_, file)) = &opened {
             cfg.dfl_margin.get_or_insert(file.metadata().config.dfl_margin);
-            if cfg.arch == "folo-n" && file.metadata().config.compact_box {
+            if file.metadata().config.compact_box && super::auto_batch::parse_arch(&cfg.arch)? == (false, "n")
+            {
                 cfg.compact_box.get_or_insert(true);
             }
         }
