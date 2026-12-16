@@ -256,6 +256,7 @@ batched rollouts, and Object-Aware GPU MPC planning inside a single pure GroupNo
 | [src/uncertainty/mod.rs](src/uncertainty/mod.rs) | `PredictiveUncertainty`, `CalibratedDetection`, `FusionReliabilityPolicy`, and `OmniCalibration` (`wasm32`-clean) |
 | [src/uncertainty/surprise.rs](src/uncertainty/surprise.rs) | Per-level relative surprise, `SurpriseTracker`, blackout vs. prior-mismatch separation, and zero-sync on-device reliability gating |
 | [src/uncertainty/ensemble.rs](src/uncertainty/ensemble.rs) | `sample_next_frame_omni_ensemble`, `OmniEnsembleOutput`, latent/`FuturePyramid` dispersion, reward std, and terminal BALD mutual information |
+| [src/uncertainty/forecast.rs](src/uncertainty/forecast.rs) | [ForecastBoxFilter](../../docs/OMNI.md#forecast-box-refinement) smooths sizes and adjusts later anticipated detections using one frame of state |
 | [src/uncertainty/calibration.rs](src/uncertainty/calibration.rs) | `fit_temperature_binary`, `fit_horizon_decay`, `fit_conformal_threshold`, `dfl_box_uncertainty`, and `calibrate_detections` |
 | [src/objective/config.rs](src/objective/config.rs) | `OmniObjectiveConfig`, `OmniObjectiveConfig::sota()`, `sota_v2()`, `long_horizon_memory()`, and `multimodal()` presets & validation |
 | [src/objective/assemble.rs](src/objective/assemble.rs) | Total loss assembly and packed on-device `OmniLossTensors` aggregation (`det_weight_scale` support for adaptive task balance) |
@@ -315,6 +316,7 @@ batched rollouts, and Object-Aware GPU MPC planning inside a single pure GroupNo
 | [benches/omni_speed.rs](benches/omni_speed.rs) | GPU/CPU inference microbenchmarks (`detect_image`, `OmniRolloutEngine`, `TemporalDetectEngine`, `BatchedOmniRolloutEngine`, `OmniPlanner`) vs standalone `folo-vision` & `folo-world` baselines |
 | [benches/omni_res_scaling.rs](benches/omni_res_scaling.rs) | Resolution-scaling benchmark comparing pixel vs latent (`d4`/`d8`) `TemporalDetectEngine::detect_next` and `OmniRolloutEngine::step` across `64x64`, `256x256`, `512x256`, `512x288`, and `640x384` |
 | [benches/future_pyramid.rs](benches/future_pyramid.rs) | Paired CPU latency and feature error for the d4 pixel-perception `FuturePyramidAdapter` against explicit nearest-neighbor expansion |
+| [benches/forecast_boxes.rs](benches/forecast_boxes.rs) | Replay post-NMS forecasts, time the readout and optionally export refined JSON Lines for scoring |
 | [benches/color_feedback.rs](benches/color_feedback.rs) | Paired free-running camera forecasts on RGB24 windows, with overall and moving-pixel errors |
 | [benches/forecast.rs](benches/forecast.rs) | [Full CPU forecast timings and output comparisons](../../docs/OMNI.md#cpu-inference-in-the-flow-loop) for a trained pixel-space checkpoint |
 | [benches/omni_rl.rs](benches/omni_rl.rs) | Matched actor training, direct replay fits and real-environment returns from saved policies |

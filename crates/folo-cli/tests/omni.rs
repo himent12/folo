@@ -103,7 +103,7 @@ fn describe_omni_covers_every_subcommand_and_flag() {
     assert_describe_has(
         &["omni", "rollout"],
         "args",
-        &["model", "vae", "env", "image", "dataset", "device", "color_feedback"],
+        &["model", "vae", "env", "image", "dataset", "device", "color_feedback", "refine_forecast_boxes"],
     );
     assert_describe_has(
         &["omni", "plan"],
@@ -588,6 +588,41 @@ fn omni_rollout_env_and_image_with_saved_frames() {
         1,
         "output_exists",
     );
+}
+
+#[test]
+fn forecast_filter_preserves_the_first_step_and_only_changes_detections() {
+    let dir = TestDir::new("cli-forecast-boxes");
+    let model = dir.join("omni.folo");
+    tiny_omni(&model, "arena", 2);
+    let run = |extra: &str| {
+        let (code, lines, stderr) = cmd_json(
+            &["omni", "rollout", "--model", s(&model), "--env", "arena"],
+            &format!(
+                "--actions 1,2 --horizon 2 --solver euler --denoise-steps 1 --device cpu --conf 0 {extra}"
+            ),
+        );
+        assert_eq!(code, 0, "{stderr}");
+        lines
+    };
+    let raw = run("");
+    let filtered = run("--refine-forecast-boxes");
+    assert_eq!(raw.last().unwrap()["refine_forecast_boxes"], false);
+    assert_eq!(filtered.last().unwrap()["refine_forecast_boxes"], true);
+    for (i, (a, b)) in raw.iter().zip(&filtered).take(2).enumerate() {
+        assert_eq!(a["event"], "step");
+        for key in ["reward", "done_prob", "psnr", "step"] {
+            assert_eq!(a[key], b[key]);
+        }
+        let (before, after) = (varr(&a["anticipated_detections"]), varr(&b["anticipated_detections"]));
+        assert!(!before.is_empty() && !after.is_empty());
+        if i == 0 {
+            assert_eq!(before, after);
+        } else {
+            assert_ne!(before, after);
+            assert!(after.windows(2).all(|p| p[0]["score"].as_f64() >= p[1]["score"].as_f64()));
+        }
+    }
 }
 
 #[test]

@@ -10,9 +10,9 @@ use folo_api::json;
 use folo_core::Device;
 use folo_data::world::{Action, psnr};
 use folo_data::{Image, mix_seed};
-use folo_omni::{OmniModel, OmniRolloutEngine, OmniWeightsMeta};
+use folo_omni::{ForecastBoxFilter, OmniModel, OmniRolloutEngine, OmniWeightsMeta};
 use folo_vision::model::v2::DEFAULT_IOU_FUSION_ALPHA;
-use folo_vision::nms::NmsConfig;
+use folo_vision::nms::{Detection, NmsConfig};
 use folo_world::SampleConfig;
 use image::{ImageFormat, RgbImage};
 use serde_json::json;
@@ -177,13 +177,17 @@ fn rollout_with_model<M: OmniModel>(
         .map_err(|e| omni_error("omni rollout", e))?;
 
     let (mut total_step_ms, mut saved_frames) = (0.0f64, Vec::new());
+    let mut filter = args.refine_forecast_boxes.then(ForecastBoxFilter::default);
     for (i, act) in inputs.actions.iter().enumerate() {
         let t0 = Instant::now();
         let step = engine.step(act).map_err(|e| omni_error("omni rollout", e))?;
         let frame = step.frame_image().map_err(|e| omni_error("omni rollout", e))?;
-        let anticipated_raw = step
+        let mut anticipated_raw = step
             .anticipated_detections(engine.omni_model(), &nms, DEFAULT_IOU_FUSION_ALPHA)
             .map_err(|e| omni_error("omni rollout", e))?;
+        if let Some(filter) = &mut filter {
+            refine_decoded(filter, &mut anticipated_raw, args.conf)?;
+        }
         let reward = step.reward().map_err(|e| omni_error("omni rollout", e))?;
         let done = step.done().map_err(|e| omni_error("omni rollout", e))?;
         let done_prob = step.done_prob().map_err(|e| omni_error("omni rollout", e))?;
@@ -248,6 +252,7 @@ fn rollout_with_model<M: OmniModel>(
         "solver": solver_name(solver),
         "denoise_steps": denoise_steps,
         "color_feedback": sample.color_feedback,
+        "refine_forecast_boxes": args.refine_forecast_boxes,
         "horizon": inputs.actions.len(),
         "steps": inputs.actions.len(),
         "mean_step_ms": mean_step_ms,
@@ -266,6 +271,20 @@ fn rollout_with_model<M: OmniModel>(
     Ok(())
 }
 
+fn refine_decoded(
+    filter: &mut ForecastBoxFilter,
+    detections: &mut Vec<Detection>,
+    conf: f32,
+) -> Result<(), CliError> {
+    // A DFL prediction concentrated at distance zero can round both edges
+    // to the anchor. Omit these boxes just as the output conversion does.
+    // Still advance the trajectory when no valid candidates remain.
+    detections.retain(|d| d.bbox.x1 < d.bbox.x2 && d.bbox.y1 < d.bbox.y2);
+    filter.update(detections).map_err(|e| omni_error("omni rollout", e))?;
+    detections.retain(|d| d.score > conf);
+    Ok(())
+}
+
 fn write_frame_png(path: &Path, img: &Image) -> Result<(), CliError> {
     let rgb = RgbImage::from_raw(img.width, img.height, img.data.clone())
         .ok_or_else(|| rt_err("internal", "predicted frame buffer size mismatch"))?;
@@ -273,4 +292,29 @@ fn write_frame_png(path: &Path, img: &Image) -> Result<(), CliError> {
     rgb.write_to(&mut buf, ImageFormat::Png)
         .map_err(|e| io_err(format!("failed to encode PNG {}: {e}", json::path(path))))?;
     write_png_bytes_atomic("omni rollout", path, &buf.into_inner())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use folo_vision::boxes::Xyxy;
+
+    #[test]
+    fn collapsed_dfl_boxes_do_not_abort_or_skip_a_forecast_step() {
+        let valid = Detection { bbox: Xyxy::new(4., 5., 12., 15.), class: 0, score: 0.8 };
+        let collapsed = Detection { bbox: Xyxy::new(8., 4., 8., 12.), score: 0.95, ..valid };
+        let mut filter = ForecastBoxFilter::default();
+        let mut boxes = vec![collapsed, valid];
+        refine_decoded(&mut filter, &mut boxes, 0.25).unwrap();
+        assert_eq!(boxes, [valid]);
+
+        // Empty steps break support without resetting the horizon discount.
+        let mut empty = vec![collapsed];
+        refine_decoded(&mut filter, &mut empty, 0.25).unwrap();
+        assert!(empty.is_empty());
+        refine_decoded(&mut filter, &mut boxes, 0.25).unwrap();
+        assert_eq!(boxes.len(), 1);
+        let expected = valid.score * 0.75 * (26. / 30.);
+        assert!((boxes[0].score - expected).abs() < 1e-6);
+    }
 }
