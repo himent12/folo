@@ -69,30 +69,57 @@ fn color_feedback_gpu_matches_cpu_for_offsets_batches_and_both_storage_types() {
 #[test]
 fn color_feedback_plans_separate_modes_and_replay_the_latest_context() {
     let Some(dev) = gpu() else { return };
+    check_feedback_replay(dev, DType::F32, 1);
+    if folo_core::backend::computes_f16(dev) {
+        check_feedback_replay(dev, DType::F16, 2);
+    }
+}
+
+fn check_feedback_replay(dev: Device, dt: DType, history: usize) {
     let _guard = no_grad();
-    let mut model = FlowWorldModel::new(tiny_cfg(32, 1, 5), &mut Rng::seed(72)).unwrap();
+    let mut model = FlowWorldModel::new(tiny_cfg(32, history, 5), &mut Rng::seed(72)).unwrap();
+    model.to_dtype(dt).unwrap();
     model.to_device(dev).unwrap();
     model.eval();
-    // The zero-initialized residual head predicts (1 - tau) * context.
-    // Choose nonzero tau so a flat RGB input gets a real temporal correction.
+    // The zero-initialized residual head predicts (1 - tau) * last frame.
     let base =
         SampleConfig::new(OdeSolver::Euler, 1).with_context_noise_level(0.5).with_deterministic_init(true);
     let mut engine = RolloutEngine::new(model, base, 88).unwrap();
     let mut changed = [false; 2];
     let options = [base.with_color_feedback(true), base.with_motion_feedback(true)];
+    let tol = if dt == DType::F16 { 6.2e-5 } else { 2e-6 };
     // Each mode needs two sightings to record, then two fresh replays.
     for v in [0.02, -0.03, 0.015, -0.04] {
+        let last = Tensor::full([1, 3, 32, 32], v).to_dtype(dt).unwrap();
+        let ctx = if history == 1 {
+            last.clone()
+        } else {
+            Tensor::cat(&[Tensor::full([1, 3, 32, 32], -1.5 * v).to_dtype(dt).unwrap(), last.clone()], 1)
+                .unwrap()
+        };
         for (i, cfg) in [options[0], base, options[1]].into_iter().enumerate() {
-            let ctx = Tensor::full([1, 3, 32, 32], v);
             engine.reset_tensor(ctx.clone(), Some(88)).unwrap();
             let step = engine.step_with_config(&Action::Discrete(1), &cfg).unwrap();
             let raw = step.raw_latent.to_device(Device::Cpu).unwrap();
-            assert_close(&raw, &ctx.mul_scalar(0.5).unwrap(), 2e-6, 0., "current raw endpoint");
-            let expected = cfg.finish_frame(raw.clone(), &ctx, true).unwrap().0;
-            assert_close(&step.frame, &expected, 2e-6, 0., "replayed color history");
-            assert_close(&engine.state().context, &expected, 2e-6, 0., "next observation");
+            assert_eq!(raw.dtype(), dt);
+            assert_close(
+                &raw,
+                &last.to_dtype(DType::F32).unwrap().mul_scalar(0.5).unwrap(),
+                tol,
+                0.,
+                "current raw endpoint",
+            );
+            let expected = cfg
+                .finish_frame(raw.to_dtype(DType::F32).unwrap(), &ctx.to_dtype(DType::F32).unwrap(), true)
+                .unwrap()
+                .0
+                .to_dtype(dt)
+                .unwrap();
+            assert_close(&step.frame, &expected, tol, 0., "replayed color history");
+            let next = engine.state().context.narrow(1, (history - 1) * 3, 3).unwrap();
+            assert_close(&next, &expected, tol, 0., "next observation");
             if i != 1 {
-                changed[i / 2] |= common::f32s(&raw.clamp(-1., 1.).unwrap())
+                changed[i / 2] |= common::f32s(&raw.to_dtype(DType::F32).unwrap().clamp(-1., 1.).unwrap())
                     .iter()
                     .zip(common::f32s(&expected))
                     .any(|(a, b)| (a - b).abs() > 1e-4);
@@ -101,6 +128,40 @@ fn color_feedback_plans_separate_modes_and_replay_the_latest_context() {
     }
     assert_eq!(changed, [true; 2]);
     assert_eq!(engine.plan_replays(), 6, "{:?}", engine.plan_refusal());
+}
+
+#[test]
+fn motion_feedback_keeps_nan_proposals_out_of_neighbor_updates() {
+    let Some(dev) = gpu() else { return };
+    let _guard = no_grad();
+    let mut values = [0.02f32; 75];
+    values[12] = f32::NAN;
+    let base = SampleConfig::default().with_motion_feedback(true);
+    for dt in [DType::F32, DType::F16] {
+        if dt == DType::F16 && !folo_core::backend::computes_f16(dev) {
+            continue;
+        }
+        let raw = Tensor::from_slice(&values, [1, 3, 5, 5]).unwrap().to_dtype(dt).unwrap();
+        let ctx = Tensor::full([1, 6, 5, 5], 0.04).to_dtype(dt).unwrap();
+        let eval = |device| {
+            let x = raw.to_device(device).unwrap();
+            let h = ctx.to_device(device).unwrap();
+            common::f32s(&base.finish_frame(x, &h, true).unwrap().0)
+        };
+        let want = eval(Device::Cpu);
+        let got = eval(dev);
+        let initial = common::f32s(&raw);
+        assert_eq!(want[11], initial[11], "adjacent pixel keeps proposal");
+        assert_ne!(want[0], initial[0], "a distant correction remains active");
+        for (i, (&a, &b)) in got.iter().zip(&want).enumerate() {
+            if i == 12 {
+                assert!(a.is_nan() && b.is_nan());
+            } else {
+                let tol = if dt == DType::F16 { 6.2e-5 } else { 2e-6 };
+                assert!((a - b).abs() <= tol, "{dt:?} sample {i}: {a} vs {b}");
+            }
+        }
+    }
 }
 
 #[test]

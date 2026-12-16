@@ -528,7 +528,6 @@ Pixel-space RGB forecasts support two optional corrections. Choose
 `folo omni rollout --color-feedback` for [local color matching](WORLD.md#local-rgb-feedback)
 or `--motion-feedback` for [learned motion and texture correction](notes/motion-feedback.md).
 Both run after any opposite-noise averaging and before updating history.
-uses the [same correction as World](WORLD.md#local-rgb-feedback).
 The returned image and the newest context frame include the correction.
 The current reward, termination, recurrent state and anticipated feature
 maps all come from the unmodified solve. Later steps can change as the

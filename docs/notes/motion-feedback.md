@@ -258,17 +258,18 @@ The extra readout executes once per completed forecast. These are warm
 median milliseconds per step, alternating uncorrected and feedback runs
 in the same process. Use eight pinned performance cores on an i7-14700KF
 and an RTX 4080 SUPER on Vulkan. The table excludes display, metrics and
-initial compilation. GPU timing includes synchronization at the ends
+initial compilation. The GPU columns were rerun with the explicit NaN guard.
+GPU timing includes synchronization at the ends
 of each sequence. Small GPU changes varied in sign between runs.
 
 | Model | CPU uncorrected | CPU motion | GPU uncorrected | GPU motion |
 |---|---:|---:|---:|---:|
-| Arena | 7.336 | 7.905 | 1.105 | 1.109 |
-| Breakout | 7.636 | 8.096 | 1.176 | 1.184 |
-| Pong | 7.308 | 7.874 | 1.258 | 1.254 |
-| Shooter | 8.019 | 8.186 | 1.521 | 1.530 |
-| Court | 41.537 | 43.633 | 4.285 | 4.284 |
-| Widefit | 160.191 | 164.037 | 9.914 | 9.695 |
+| Arena | 7.336 | 7.905 | 1.061 | 1.066 |
+| Breakout | 7.636 | 8.096 | 1.127 | 1.122 |
+| Pong | 7.308 | 7.874 | 1.204 | 1.204 |
+| Shooter | 8.019 | 8.186 | 1.411 | 1.412 |
+| Court | 41.537 | 43.633 | 4.304 | 4.343 |
+| Widefit | 160.191 | 164.037 | 9.509 | 9.535 |
 
 For World, keep `FOLO_BENCH_MOTION=1` and seed 337971 but unset
 `FOLO_BENCH_CONTROLS` and any export paths. Each row uses one warm-up

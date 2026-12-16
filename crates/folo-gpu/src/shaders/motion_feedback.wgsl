@@ -10,7 +10,10 @@ fn prior(i: u32, hw: u32) -> vec3<f32> {
 
 fn prediction(i: u32, hw: u32) -> vec3<f32> {
     let v = vec3<f32>(f32(X[i]), f32(X[i + hw]), f32(X[i + 2u * hw]));
-    return clamp(v, vec3<f32>(-1.0), vec3<f32>(1.0));
+    // clamp may replace a NaN by a bound. Preserve it through the
+    // stencil so affected neighbors keep their own proposal, as on CPU.
+    let nan = (bitcast<vec3u>(v) & vec3u(0x7fffffffu)) > vec3u(0x7f800000u);
+    return select(clamp(v, vec3f(-1.0), vec3f(1.0)), v, nan);
 }
 
 fn energy(v: vec3f) -> f32 {
@@ -79,10 +82,14 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec
     var local_weight = 0.0;
     var edge_weight = 0.0;
     var n = 0.0;
+    var usable = true;
     for (var r = max(y, 1u) - 1u; r <= min(y + 1u, h - 1u); r++) {
         for (var c = max(x, 1u) - 1u; c <= min(x + 1u, w - 1u); c++) {
             let j = r * w + c;
             let p = prediction(start + j, hw);
+            // Test the input bits before arithmetic. Fast floating point
+            // operations may otherwise turn poisoned features into a number.
+            usable = usable && all((bitcast<vec3u>(p) & vec3u(0x7f800000u)) != vec3u(0x7f800000u));
             let q = prior(last + j, hw);
             let a = prior(older + j, hw);
             let err = q - cur;
@@ -156,8 +163,8 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec
     let diff = residual;
     let adjusted = cur + (base + diff * (0.1 / max(0.1, sqrt(energy(diff)))));
     // A nonfinite neighbor does not invalidate an otherwise finite pixel.
-    let valid = all(abs(adjusted) <= vec3f(3.4028234e38));
-    let s = clamp(select(cur, adjusted, valid), vec3f(-1.0), vec3f(1.0));
+    let valid = usable && all((bitcast<vec3u>(adjusted) & vec3u(0x7f800000u)) != vec3u(0x7f800000u));
+    let s = select(cur, clamp(adjusted, vec3f(-1.0), vec3f(1.0)), valid);
     Y[dst] = T(s.x);
     Y[dst + hw] = T(s.y);
     Y[dst + 2u * hw] = T(s.z);
