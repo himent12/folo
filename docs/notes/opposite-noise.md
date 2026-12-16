@@ -67,12 +67,16 @@ used by its future detector.
    component by component. A missing head must be missing on both
    trajectories. Paired tensors must agree on shape, device and dtype or the
    operation fails. F16 inputs are added in F32 and rounded once on
-   output. F32 inputs are halved before addition to avoid overflow.
+   output. When either F32 magnitude exceeds half the maximum finite value,
+   halve both before addition. Otherwise add before halving to preserve tiny
+   contributions on devices with gradual underflow.
 3. In Omni each trajectory also produces the requested future maps at
    its usual conditioned evaluation. Average corresponding `f3`, `f4`
    and `f5` tensors and run the detection head on the resulting pyramid.
    Each detection comes from one joint readout. The two trajectories
-   never exchange decoded boxes.
+   never exchange decoded boxes. Streaming detection also uses this pair
+   for its speculative null-action prior, including one-step Euler and Heun.
+   An observed action still uses the ordinary deterministic transition.
 4. Apply the ordinary clamp and optional [local RGB feedback](../WORLD.md#local-rgb-feedback)
    once. Advance frame history and memory once. In a latent rollout the
    codec decodes the mean latent when a display frame is requested.
@@ -232,7 +236,7 @@ is against one Gaussian draw with one Euler step, RGB correction off.
 
 The gain in mean PSNR was small but positive on all six clips at both
 resolutions. The opposite pair won 97 and 98
-of 112 windows respectively. It took about 1.61× and
+of 112 windows respectively. It took about 1.62× and
 1.80× as long. Those ratios matter when deciding
 whether to spend the second solve. They exclude box decoding.
 The windows share footage, so these observations cannot establish
@@ -243,11 +247,11 @@ transfer to another venue.
 | 320 | Gaussian | 28.856 | 28.979 | 16.324 | 0.01886 | 4.70 |
 | 320 | Zero | 28.725 | 28.859 | 16.299 | 0.01910 | 4.69 |
 | 320 | Two steps | 28.748 | 28.864 | 16.290 | 0.01908 | 7.41 |
-| 320 | Opposite | 28.925 | 29.036 | 16.360 | 0.01845 | 7.60 |
+| 320 | Opposite | 28.925 | 29.036 | 16.360 | 0.01845 | 7.62 |
 | 640 | Gaussian | 27.789 | 27.819 | 15.620 | 0.02198 | 11.35 |
 | 640 | Zero | 27.696 | 27.738 | 15.616 | 0.02223 | 11.34 |
 | 640 | Two steps | 27.401 | 27.451 | 15.367 | 0.02307 | 20.54 |
-| 640 | Opposite | 27.836 | 27.857 | 15.651 | 0.02168 | 20.42 |
+| 640 | Opposite | 27.836 | 27.857 | 15.651 | 0.02168 | 20.44 |
 
 Only the fourth column uses [color feedback](../WORLD.md#local-rgb-feedback).
 Time the two RGB settings in alternating order over five pairs of

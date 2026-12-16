@@ -46,7 +46,11 @@ use gpu_plan::eval_prior_step;
 /// [`sample_next_frame_omni_prepared`] bit-for-bit.
 #[inline]
 pub(super) fn can_use_one_step_prior_shortcut(cfg: &SampleConfig) -> bool {
-    cfg.num_steps == 1 && !cfg.uses_cfg() && matches!(cfg.solver, OdeSolver::Euler | OdeSolver::Heun)
+    // A single prior evaluation sees only one sign of the initial noise.
+    cfg.num_steps == 1
+        && !cfg.antithetic_mean
+        && !cfg.uses_cfg()
+        && matches!(cfg.solver, OdeSolver::Euler | OdeSolver::Heun)
 }
 
 pub(super) fn encode_neck_and_scene(

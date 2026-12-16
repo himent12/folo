@@ -19,8 +19,9 @@ pub struct OdeEndpoint {
 }
 
 /// Average matching outputs of two trajectories on their original device.
-/// Reject broadcasting across samples. Scale F32 terms before adding to avoid
-/// overflow and perform the addition of two F16 terms in F32.
+/// Reject broadcasting across samples. Halve large F32 terms before adding to avoid
+/// overflow. Add smaller terms first to avoid losing subnormal contributions.
+/// Perform the addition of two F16 terms in F32.
 pub fn trajectory_midpoint(a: &Tensor, b: &Tensor) -> Result<Tensor> {
     if a.dims() != b.dims() || a.dtype() != b.dtype() || a.device() != b.device() {
         return Err(WorldError::Invalid(
@@ -28,7 +29,12 @@ pub fn trajectory_midpoint(a: &Tensor, b: &Tensor) -> Result<Tensor> {
         ));
     }
     match a.dtype() {
-        DType::F32 => Ok(a.mul_scalar(0.5)?.add(&b.mul_scalar(0.5)?)?),
+        DType::F32 => {
+            let large = a.abs()?.maximum(&b.abs()?)?.gt_scalar(f32::MAX / 2.)?;
+            let scaled = |x: &Tensor| large.where_cond(&x.mul_scalar(0.5)?, x);
+            let sum = scaled(a)?.add(&scaled(b)?)?;
+            Ok(large.where_cond(&sum, &sum.mul_scalar(0.5)?)?)
+        }
         DType::F16 => Ok(a
             .to_dtype(DType::F32)?
             .add(&b.to_dtype(DType::F32)?)?
@@ -80,6 +86,13 @@ mod tests {
         let a = Tensor::from_vec(vec![f32::MAX, -f32::MAX], [2])?;
         let b = Tensor::from_vec(vec![f32::MAX, f32::MAX], [2])?;
         assert_eq!(trajectory_midpoint(&a, &b)?.to_vec::<f32>()?, vec![f32::MAX, 0.]);
+        let tiny = f32::from_bits(1);
+        let x = [tiny, -tiny, 3. * tiny, f32::MAX, -f32::MAX, f32::MAX / 2.];
+        let y = [tiny, -tiny, tiny, tiny, -f32::MAX, f32::MAX / 2.];
+        let lhs = Tensor::from_vec(x.to_vec(), [6])?;
+        let rhs = Tensor::from_vec(y.to_vec(), [6])?;
+        let expected: Vec<_> = x.into_iter().zip(y).map(|(u, v)| u.midpoint(v)).collect();
+        assert_eq!(trajectory_midpoint(&lhs, &rhs)?.to_vec::<f32>()?, expected);
         let h = Tensor::from_vec(vec![65504., 2f32.powi(-24)], [2])?.to_dtype(DType::F16)?;
         assert_eq!(
             trajectory_midpoint(&h, &h)?.to_dtype(DType::F32)?.to_vec::<f32>()?,

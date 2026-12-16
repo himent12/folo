@@ -592,3 +592,66 @@ fn antithetic_omni_plan_changes_on_the_same_engine() {
         }
     }
 }
+
+// Exercise both the eager and recorded one-step prior. The RNG counter is
+// advanced once after the null-action forecast has been saved.
+fn check_temporal_pair(dev: Device, solver: OdeSolver) {
+    use folo_omni::TemporalDetectEngine;
+    use folo_vision::{model::v2::DEFAULT_IOU_FUSION_ALPHA, nms::NmsConfig};
+
+    let _guard = no_grad();
+    let base = SampleConfig::new(solver, 1);
+    let pair = base.with_antithetic_mean(true);
+    let model = make_calibrated_model(WorldActionConfig::Discrete { num_actions: 4 }, 1, 8, 403);
+    let mut td = TemporalDetectEngine::with_sample_config(
+        clone_eval_on(&model, dev, DType::F32),
+        pair,
+        NmsConfig::default(),
+        DEFAULT_IOU_FUSION_ALPHA,
+    )
+    .unwrap();
+    let frame = |i| make_test_image(32, 32, i);
+    td.reset(&frame(3), 18).unwrap();
+    let null = Tensor::from_vec(vec![4u32], [1]).unwrap().to_device(dev).unwrap();
+    for i in [5, 7, 11] {
+        let s = td.rollout_state();
+        let mut rng = Rng::seed(folo_data::mix_seed(&[s.seed, s.philox_counter - 1, 0x5445_4D50]));
+        let z = Tensor::randn_on([1, 3, 32, 32], 0., 1., DType::F32, dev, &mut rng).unwrap();
+        let run = |cfg| {
+            sample_next_frame_omni(td.model(), &s.context, &null, &z, s.memory.as_ref(), None, cfg, true)
+                .unwrap()
+        };
+        let paired = run(&pair);
+        let expect = paired.future_pyramid.unwrap();
+        let single = run(&base).future_pyramid.unwrap();
+        assert!(fp_max_diff(&expect, &single) > 1e-4);
+        let diff = fp_max_diff(s.last_future.as_ref().unwrap(), &expect);
+        assert!(diff < 1e-4, "temporal {solver:?} prior error: {diff}");
+        td.detect_next(&frame(i), None).unwrap();
+        assert_close(
+            td.rollout_state().memory.as_ref().unwrap(),
+            paired.memory.as_ref().unwrap(),
+            1e-5,
+            1e-5,
+            "carried null memory",
+        );
+    }
+    if !dev.is_cpu() {
+        assert!(td.dynamics_plan_replays() > 0, "{:?}", td.dynamics_plan_refusal());
+    }
+}
+
+#[test]
+fn one_step_temporal_priors_use_both_trajectories() {
+    for solver in [OdeSolver::Euler, OdeSolver::Heun] {
+        check_temporal_pair(Device::Cpu, solver);
+    }
+}
+
+#[test]
+fn one_step_temporal_priors_replay_both_trajectories_on_gpu() {
+    let _gpu_guard = gpu_plan_lock();
+    if let Some(dev) = gpu() {
+        check_temporal_pair(dev, OdeSolver::Euler);
+    }
+}
