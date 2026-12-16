@@ -7,7 +7,7 @@ use crate::boxes::{Xyxy, box_iou};
 use crate::error::{Error, Result};
 use crate::nms::{Detection, NmsConfig};
 
-pub(super) const LIMIT: usize = u128::BITS as usize;
+pub(crate) const LIMIT: usize = u128::BITS as usize;
 
 #[derive(Clone, Copy)]
 pub(crate) struct ViewPair {
@@ -24,19 +24,35 @@ pub(crate) struct ViewSet {
     first: ViewPair,
     second: Option<ViewPair>,
     refine: bool,
+    pub(crate) adaptive: bool,
 }
 
 impl ViewSet {
     pub(crate) fn paired(base: u32, mirrored: u32) -> Result<Self> {
-        Ok(Self { first: ViewPair::new(base, mirrored)?, second: None, refine: false })
+        Ok(Self { first: ViewPair::new(base, mirrored)?, second: None, refine: false, adaptive: false })
     }
 
     pub(crate) fn pyramid([a, b, c, d]: [u32; 4]) -> Result<Self> {
-        Ok(Self { first: ViewPair::new(a, b)?, second: Some(ViewPair::new(c, d)?), refine: false })
+        Ok(Self {
+            first: ViewPair::new(a, b)?,
+            second: Some(ViewPair::new(c, d)?),
+            refine: false,
+            adaptive: false,
+        })
     }
 
     pub(crate) fn refined_pyramid(sides: [u32; 4]) -> Result<Self> {
         Ok(Self { refine: true, ..Self::pyramid(sides)? })
+    }
+
+    /// Measure demand for a higher-resolution observation from the first
+    /// two views. The fourth view must be the most detailed one.
+    pub(crate) fn adaptive_pyramid(sides: [u32; 4]) -> Result<Self> {
+        let views = Self::refined_pyramid(sides)?;
+        if sides[..3].iter().any(|&s| s >= sides[3]) {
+            return Err(Error::Config("adaptive pyramid needs the fourth size to be the largest".into()));
+        }
+        Ok(Self { adaptive: true, ..views })
     }
 
     pub(crate) fn count(self) -> usize {
@@ -58,10 +74,42 @@ impl ViewSet {
         let second = next();
         let Some(b) = self.second else { return self.first.merge(first, second, size, nms) };
         let a = self.first;
-        let fuse = if self.refine { super::pyramid::refined } else { super::pyramid::fuse };
-        let out = fuse([first, second, next(), next()], [a.base, a.mirrored, b.base, b.mirrored], size);
+        let sides = [a.base, a.mirrored, b.base, b.mirrored];
+        let third = next();
+        let out = if let Some(fourth) = rest.next() {
+            let fuse = if self.refine { super::pyramid::refined } else { super::pyramid::fuse };
+            fuse([first, second, third, fourth], sides, size)
+        } else {
+            assert!(self.adaptive);
+            super::pyramid::early([first, second, third, &[]], sides, size)
+        };
         finish(out, nms)
     }
+}
+
+/// Each view contributes at most 128 sorted proposals in original pixels.
+/// Ignore any proposal clipped away with the padding. Weak or empty
+/// observations keep the full search. At a side of 640 px,
+/// objects with geometric-mean side 32 px contribute half their peak weight.
+pub(crate) fn needs_detail(detections: impl Iterator<Item = Detection>, size: [u32; 2]) -> bool {
+    let unit = 20. / size[0].max(size[1]).max(1) as f64;
+    let mut mass = 0.;
+    let mut confident = false;
+    for d in detections {
+        if d.score > 0.10 {
+            let area = d.bbox.area();
+            if area == 0. {
+                continue;
+            }
+            let r = (area as f64).sqrt() * unit;
+            mass += (d.score as f64).sqrt() / (1. + r * r * r);
+            confident |= d.score >= 0.25;
+            if mass > 1.25 {
+                return true;
+            }
+        }
+    }
+    !confident || !mass.is_finite()
 }
 
 impl ViewPair {

@@ -230,7 +230,7 @@ pub struct ValArgs {
     #[arg(long, value_name = "PX")]
     pub paired_imgsz: Option<u32>,
     /// Fuse four square views, for example 576,640,832,1152. Passes two and four are mirrored.
-    /// Each size must be a multiple of 32 in 32..=8192. Replaces --imgsz. Runs inference four times.
+    /// Each size must be a multiple of 32 in 32..=8192. Replaces --imgsz. Runs four times unless --adaptive-pyramid skips the last view.
     #[arg(long,value_delimiter=',',value_name="A,B,C,D",conflicts_with_all=["imgsz","paired_imgsz"])]
     pub pyramid_sizes: Vec<u32>,
     /// Refine scores and edges after four-view matching. Trained on FOLO-n COCO v6 with
@@ -238,6 +238,11 @@ pub struct ValArgs {
     /// Other settings use the same readout. No extra model passes.
     #[arg(long,requires="pyramid_sizes",conflicts_with_all=["imgsz","paired_imgsz"])]
     pub refine_pyramid: bool,
+    /// Run the largest fourth view when the first two views suggest small objects or lack
+    /// a confident detection. Includes --refine-pyramid and runs at least three passes.
+    /// Requires --pyramid-sizes with the largest side last. Tuned for 576,640,832,1152.
+    #[arg(long,requires="pyramid_sizes",conflicts_with_all=["imgsz","paired_imgsz"])]
+    pub adaptive_pyramid: bool,
     /// Confidence threshold [0..=1] (low for mAP).
     #[arg(long, default_value_t = 0.001)]
     pub conf: f32,
@@ -344,7 +349,7 @@ pub struct PredictArgs {
     #[arg(long, value_name = "PX", conflicts_with_all = TILE_ARGS.into_iter().chain(TTA_ARGS))]
     pub paired_imgsz: Option<u32>,
     /// Fuse four square views, for example 576,640,832,1152. Passes two and four are mirrored.
-    /// Each size must be a multiple of 32 in 32..=8192. Replaces --imgsz. Runs inference four times.
+    /// Each size must be a multiple of 32 in 32..=8192. Replaces --imgsz. Runs four times unless --adaptive-pyramid skips the last view.
     /// Each pass collects to min(--conf, 0.10), then applies --conf to the merged scores.
     #[arg(long,value_delimiter=',',value_name="A,B,C,D",conflicts_with_all=["imgsz","paired_imgsz"].into_iter().chain(TILE_ARGS).chain(TTA_ARGS))]
     pub pyramid_sizes: Vec<u32>,
@@ -353,6 +358,11 @@ pub struct PredictArgs {
     /// Other settings use the same readout. No extra model passes.
     #[arg(long,requires="pyramid_sizes",conflicts_with_all=["imgsz","paired_imgsz"].into_iter().chain(TILE_ARGS).chain(TTA_ARGS))]
     pub refine_pyramid: bool,
+    /// Run the largest fourth view when the first two views suggest small objects or lack
+    /// a confident detection. Includes --refine-pyramid and runs at least three passes.
+    /// Requires --pyramid-sizes with the largest side last. Tuned for 576,640,832,1152.
+    #[arg(long,requires="pyramid_sizes",conflicts_with_all=["imgsz","paired_imgsz"].into_iter().chain(TILE_ARGS).chain(TTA_ARGS))]
+    pub adaptive_pyramid: bool,
     /// Device and precision options.
     #[command(flatten)]
     pub runtime: InferRuntimeArgs,

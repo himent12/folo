@@ -244,6 +244,27 @@ impl<'a> ScaledViews<'a> {
         Ok((Self { model, images, uploaded }, ms))
     }
 
+    /// Keep only the selected inputs for the last, most expensive pass.
+    /// Moving the uploaded handles lets an OOM retry reclaim every buffer.
+    pub(crate) fn selected_final(
+        self,
+        selected: &[bool],
+        size: u32,
+        nms: &NmsOverride,
+        mirror: paired::ViewPair,
+    ) -> Result<Vec<Prediction>> {
+        assert_eq!(selected.len(), self.images.len());
+        let imgs: Vec<_> =
+            self.images.iter().zip(selected).filter_map(|(&im, &keep)| keep.then_some(im)).collect();
+        if imgs.is_empty() {
+            return Ok(Vec::new());
+        }
+        let uploaded = self.uploaded.map(|v| {
+            v.into_iter().zip(selected).filter_map(|(tensor, &keep)| keep.then_some(tensor)).collect()
+        });
+        ScaledViews { model: self.model, images: &imgs, uploaded }.run(false, size, nms, Some(mirror))
+    }
+
     pub(crate) fn run(
         &mut self,
         rect: bool,

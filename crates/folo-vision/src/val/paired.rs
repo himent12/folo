@@ -8,7 +8,7 @@ use super::unmap_box;
 use crate::error::{Error, Result};
 use crate::metrics::Truth;
 use crate::nms::{Detection, NmsConfig};
-use crate::tta::paired::{ViewPair, ViewSet};
+use crate::tta::paired::{LIMIT, ViewPair, ViewSet, needs_detail};
 
 pub(super) struct Predicted {
     pub(super) dets: Vec<Vec<Detection>>,
@@ -28,8 +28,49 @@ impl Predicted {
         });
     }
 
-    pub(super) fn join(mut self, rest: &mut [Self], views: ViewSet, nms: &NmsConfig) -> Result<Self> {
+    // Decide while the third pass runs. Transform only the proposals
+    // needed by the gate, without disturbing the later full unmapping.
+    pub(super) fn select_detail(&self, second: &Self, views: ViewSet) -> Result<Vec<bool>> {
         let n = self.meta.len();
+        if self.dets.len() != n || second.meta.len() != n || second.dets.len() != n {
+            return Err(Error::Dataset("adaptive pyramid views have different lengths".into()));
+        }
+        let mirror = views.iter().nth(1).unwrap().1.unwrap();
+        Ok((0..n)
+            .map(|i| {
+                let candidates = [self, second].into_iter().enumerate().flat_map(|(k, p)| {
+                    p.dets[i].iter().take(LIMIT).map(move |d| {
+                        let b = if k == 1 { mirror.reflect_box(d.bbox) } else { d.bbox };
+                        Detection { bbox: unmap_box(&p.meta[i], &b), ..*d }
+                    })
+                });
+                needs_detail(candidates, self.meta[i].orig_size)
+            })
+            .collect())
+    }
+
+    pub(super) fn join(
+        mut self,
+        rest: &mut [Self],
+        views: ViewSet,
+        nms: &NmsConfig,
+        selected: &[bool],
+    ) -> Result<Self> {
+        let n = self.meta.len();
+        if views.adaptive {
+            let last =
+                rest.get_mut(2).ok_or_else(|| Error::Dataset("missing adaptive pyramid view".into()))?;
+            if selected.len() != n || last.dets.len() != selected.iter().filter(|&&keep| keep).count() {
+                return Err(Error::Dataset("adaptive pyramid output length mismatch".into()));
+            }
+            // Metadata always covers the full source batch, including
+            // images for which the last model pass was skipped.
+            let mut compact = std::mem::take(&mut last.dets).into_iter();
+            last.dets = selected
+                .iter()
+                .map(|&keep| if keep { compact.next().unwrap() } else { Vec::new() })
+                .collect();
+        }
         if rest.len() + 1 != views.count()
             || self.dets.len() != n
             || self.truths.len() != n
@@ -55,7 +96,8 @@ impl Predicted {
             .zip(self.meta.par_iter_mut())
             .zip(self.truths.par_iter_mut())
             .for_each(|(((i, dets), meta), truths)| {
-                let others = rest.iter().map(|v| v.dets[i].as_slice());
+                let count = rest.len() - usize::from(views.adaptive && !selected[i]);
+                let others = rest[..count].iter().map(|v| v.dets[i].as_slice());
                 *dets = views.merge(dets, others, meta.orig_size, nms);
                 for t in truths {
                     t.bbox = unmap_box(meta, &t.bbox);
@@ -84,20 +126,57 @@ mod tests {
         let first = || make(8, [14. / 3., 32. / 7.], 9., Xyxy::new(9. + 14. / 3., 0., 9. + 28. / 3., 32.));
         // Scaled width 27 leaves 18 px on the left and 19 on the right.
         let mirror = |i| make(i, [9., 64. / 7.], 18., Xyxy::new(28., 0., 37., 64.));
-        assert!(first().join(&mut [mirror(9)], view, &nms).is_err());
+        assert!(first().join(&mut [mirror(9)], view, &nms, &[]).is_err());
         let four = ViewSet::pyramid([32, 64, 32, 64]).unwrap();
-        assert!(first().join(&mut [mirror(8), first(), mirror(9)], four, &nms).is_err());
-        assert!(first().join(&mut [mirror(8)], four, &nms).is_err());
-        let all = first().join(&mut [mirror(8), first(), mirror(8)], four, &nms).unwrap();
+        assert!(first().join(&mut [mirror(8), first(), mirror(9)], four, &nms, &[]).is_err());
+        assert!(first().join(&mut [mirror(8)], four, &nms, &[]).is_err());
+        let all = first().join(&mut [mirror(8), first(), mirror(8)], four, &nms, &[]).unwrap();
         assert_eq!(all.dets[0].len(), 1);
         assert_eq!(all.meta[0].pad, [0., 0.]);
         assert!((all.dets[0][0].score - 0.8).abs() < 1e-6);
-        let out = first().join(&mut [mirror(8)], view, &nms).unwrap();
+        let out = first().join(&mut [mirror(8)], view, &nms, &[]).unwrap();
         assert_eq!(out.dets[0].len(), 1);
         for b in [out.dets[0][0].bbox, out.truths[0][0].bbox] {
             for (x, y) in b.to_array().into_iter().zip([1., 0., 2., 7.]) {
                 assert!((x - y).abs() < 1e-5);
             }
+        }
+    }
+
+    #[test]
+    fn adaptive_join_scatters_the_two_selected_rows_in_source_order() {
+        let sides = [64, 96, 128, 160];
+        let views = ViewSet::adaptive_pyramid(sides).unwrap();
+        let nms = NmsConfig { conf: 0., ..NmsConfig::default() };
+        let make = |k: usize| {
+            let s = sides[k] as f32;
+            let r = s / 640.;
+            let meta = (0..3)
+                .map(|index| ImageMeta { index, orig_size: [640, 320], ratio: [r, r], pad: [0., s * 0.25] })
+                .collect();
+            let dets = (0..3)
+                .filter(|&i| k != 3 || i != 1)
+                .map(|i| {
+                    let len = if i == 1 { 160. } else { 12. };
+                    let left = 40. + 160. * i as f32;
+                    let x = if k % 2 == 1 { 640. - left - len } else { left };
+                    let bbox = Xyxy::new(x * r, 200. * r, (x + len) * r, (200. + len) * r);
+                    vec![Detection { bbox, score: 0.81, class: i as u32 }]
+                })
+                .collect();
+            Predicted { meta, dets, truths: vec![Vec::new(); 3] }
+        };
+        let selected = make(0).select_detail(&make(1), views).unwrap();
+        assert_eq!(selected, [true, false, true]);
+        let out = make(0).join(&mut [make(1), make(2), make(3)], views, &nms, &selected).unwrap();
+        for (i, ds) in out.dets.iter().enumerate() {
+            assert_eq!(ds.len(), 1);
+            assert_eq!(ds[0].class, i as u32);
+            assert!((ds[0].bbox.x1 - (40. + 160. * i as f32)).abs() < 2.);
+            assert!(ds[0].score > 0.5);
+        }
+        for bad in [&[true, false][..], &[true, true, true], &[false; 3]] {
+            assert!(make(0).join(&mut [make(1), make(2), make(3)], views, &nms, bad).is_err());
         }
     }
 }

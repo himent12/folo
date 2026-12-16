@@ -103,7 +103,7 @@ impl Scales {
         let u = length.max(1e-4).ln();
         let logs = self.0.map(|s| -precision * (s + u).powi(2));
         let peak = logs.into_iter().fold(f32::NEG_INFINITY, f32::max);
-        logs.map(|w| (w - peak).exp().max(min))
+        logs.map(|w| if w == f32::NEG_INFINITY { 0. } else { (w - peak).exp().max(min) })
     }
 
     fn single(&self, v: usize, mut d: Detection) -> Detection {
@@ -176,8 +176,25 @@ pub(super) fn fuse(views: Observations<'_>, sides: [u32; VIEWS], size: [u32; 2])
 }
 
 pub(super) fn refined(views: Observations<'_>, sides: [u32; VIEWS], size: [u32; 2]) -> Vec<Detection> {
+    refine_active(views, sides, size, sides)
+}
+
+/// A skipped view is not a negative observation. Exclude its weight when
+/// measuring agreement. The readout keeps its original scale coordinates.
+pub(super) fn early(views: Observations<'_>, sides: [u32; VIEWS], size: [u32; 2]) -> Vec<Detection> {
+    let mut active = sides;
+    active[3] = 0;
+    refine_active(views, sides, size, active)
+}
+
+fn refine_active(
+    views: Observations<'_>,
+    sides: [u32; VIEWS],
+    size: [u32; 2],
+    active: [u32; VIEWS],
+) -> Vec<Detection> {
     let mut groups = Vec::with_capacity(NODES);
-    let mut out = collect(views, sides, size, |i, group| groups.push((i, group)));
+    let mut out = collect(views, active, size, |i, group| groups.push((i, group)));
     readout::refine(&mut out, &groups, views, sides, size);
     out
 }
@@ -193,7 +210,7 @@ fn collect(
         forest.join(edge);
     }
     let pivot = 112. * size[0].max(size[1]).max(1) as f32;
-    let scale = Scales(sides.map(|x| (x as f32 / pivot).ln()));
+    let scale = Scales(sides.map(|x| if x == 0 { f32::NEG_INFINITY } else { (x as f32 / pivot).ln() }));
     let mut out = Vec::with_capacity(views.iter().map(|v| v.len()).sum());
     for (v, dets) in views.iter().enumerate() {
         for (i, d) in dets.iter().enumerate() {
@@ -310,5 +327,45 @@ mod tests {
         nms.multi_label = true;
         nms.conf_inclusive = false;
         assert_eq!(run(&nms).len(), 1);
+    }
+
+    #[test]
+    fn adaptive_gate_scales_with_the_source_and_keeps_ambiguous_scenes() {
+        use crate::tta::paired::needs_detail;
+        let keep = |p, w, side| needs_detail([det(0., w, p, 0); 2].into_iter(), [side, side / 2]);
+        assert!(needs_detail(std::iter::empty(), [640, 320]));
+        // A box in letterbox padding can clip to a line. It cannot resolve
+        // an empty scene or add small-object evidence beside a large box.
+        let mut padding = det(0., 32., 0.95, 0);
+        padding.bbox.y2 = padding.bbox.y1;
+        assert!(needs_detail([padding].into_iter(), [640, 320]));
+        assert!(!needs_detail([det(0., 160., 0.7, 0), padding, padding].into_iter(), [640, 320]));
+        assert!(keep(0.24, 120., 640));
+        assert!(!keep(0.25, 120., 640));
+        assert!(keep(0.81, 16., 640));
+        assert!(!keep(0.81, 32., 640));
+        assert!(keep(0.81, 32., 1280));
+        let dim = det(0., 1., 0.10, 1);
+        assert!(!needs_detail([det(0., 160., 0.7, 0), dim, dim, dim, dim].into_iter(), [640, 320]));
+        assert!(ViewSet::adaptive_pyramid([32, 64, 96, 96]).is_err());
+    }
+
+    #[test]
+    fn adaptive_gate_distinguishes_an_omitted_scale_from_a_missed_object() {
+        let a = [det(12., 112., 0.8, 3)];
+        let obs = [a.as_slice(), &a, &a, &[]];
+        let kept = collect(obs, [640, 640, 640, 0], [640, 427], |_, _| {});
+        let missed = fuse(obs, [640, 640, 640, 1280], [640, 427]);
+        assert_eq!(kept.len(), 1);
+        assert!((kept[0].score - 0.8).abs() < 1e-6);
+        assert!(kept[0].score > missed[0].score + 0.1);
+        let sides = [640, 640, 640, 1280];
+        let adapt = ViewSet::adaptive_pyramid(sides).unwrap();
+        let nms = NmsConfig { conf: 0., ..NmsConfig::default() };
+        let short = adapt.merge(&a, [a.as_slice(), &a].into_iter(), [640, 427], &nms);
+        let full = adapt.merge(&a, [a.as_slice(), &a, &[]].into_iter(), [640, 427], &nms);
+        assert_eq!(full, refined(obs, sides, [640, 427]));
+        assert_eq!(short, early(obs, sides, [640, 427]));
+        assert_ne!(short, full);
     }
 }

@@ -17,7 +17,9 @@ folo val --model "$MODEL" --data "$COCO" --device gpu:0 --batch 8 \
   --max-det 1000 --refine-pyramid --coco --save-json refined.json --json
 ```
 
-Omit `--refine-pyramid` for the four-view control. The second and fourth
+For the original four-view control, omit both refinement flags.
+See [selective inference](#selective-fourth-view) to run the last view
+only on selected images. The second and fourth
 canvases are mirrored. The four inputs cost 6.74 times the pixels of a
 single 640 square. The default stays single-view. The new flag requires
 `--pyramid-sizes`. It keeps your decoder, side order and thresholds. Other
@@ -251,3 +253,117 @@ postprocessing time was below 0.03 ms in each comparison. Small changes in
 total time can go in either direction as decoding and inference vary.
 A separate CPU run with workspace tests active on the efficiency cores
 measured 67.56 and 67.75 ms per image, respectively.
+
+## Selective fourth view
+
+For FOLO-n images with a mix of small objects and large subjects, the
+first two predictions can help decide whether to pay for the largest
+view. The first three passes always run. A scene with small proposals or
+no confident result gets the fourth too. This option includes the learned
+score and edge corrections above. Use `--refine-pyramid` alone with the
+same sizes to run the full control.
+
+```sh
+folo predict --model folo-n-coco-v6.folo photo.jpg \
+  --pyramid-sizes 576,640,832,1152 --adaptive-pyramid \
+  --fusion sebf --score dfl-rank --iou 0.78 --max-det 1000 --json
+folo val --model folo-n-coco-v6.folo --data coco --batch 8 \
+  --pyramid-sizes 576,640,832,1152 --adaptive-pyramid \
+  --fusion sebf --score dfl-rank --iou 0.78 --max-det 1000 \
+  --coco --save-json selective.json --json
+```
+
+Keep the fourth size strictly larger than the first three. The second
+and fourth views are mirrored. Decisions use the top 128 detections
+in each of the **first two** views after per-view suppression and
+rescoring, mapped to original image pixels. Ignore boxes with zero area
+after clipping away padding. With image long side `L`,
+box area `A` and score `p`, compute
+
+```text
+r = 20 sqrt(A) / L
+S = sum over both views, p > 0.10, of sqrt(p) / (1 + r³)
+run view 4 if S > 1.25 or no score reaches 0.25
+```
+
+At a 640-pixel long side, a 32 × 32 box contributes half of its maximum
+weight. The same object can contribute twice. This rewards repeated
+small-object evidence without matching boxes across views. An empty scene or a
+non-finite sum keeps the fourth pass. Changing the per-view decoder,
+thresholds or sizes can change the decisions.
+
+When stopping at three, the missing scale has zero weight in the consensus
+denominator. An observed scale with no matching detection still counts
+against agreement. The learned correction keeps its four original scale
+coordinates, with the fourth observation absent. Both routes use the
+same fitted weights. They were trained on complete groups, so the
+three-view case is a change in the inputs seen by those networks.
+
+Prediction runs the final view only on selected images and restores
+input order. Validation can overlap the decision with the third pass.
+It still loads and prepares the fourth batch, then selects just the rows
+to send through the detector. The JSON summary reports
+`adaptive_pyramid` and `refine_pyramid` as true plus `fourth_view_images`
+as a count. For per-image decisions in Rust see
+[the predictor and validation APIs](../VISION.md#four-image-views).
+
+### Choosing the rule
+
+On the 5,000-image training development subset, we compared size
+thresholds, score powers and using one, two or three preliminary views.
+We chose a simple rule near a 50% fourth-pass rate. Replaying saved
+proposals gave 48.95 AP for always stopping at three, 50.25 for the rule
+(2,517 fourth passes) and 50.27 for the full four. We froze the rule
+before measuring it on the 4,096-image audit list above or val2017.
+Both sets had already been used to evaluate the full readout. The audit
+images are separate from the readout fit and come from the detector's
+training set.
+
+### Accuracy and cost
+
+Matched release CLI runs used the COCO v6 weights above on an RTX 4080
+SUPER at batch eight. AP, AP50 and AP75 are the COCO metrics on a
+0–100 scale. Each row compares the full refined detector with the
+selective version of that same detector.
+
+| Images | Storage | Fourth passes | AP full → selective | AP50 | AP75 |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Training audit | F32 | 2,041 / 4,096 | 49.998 → 49.905 | 67.191 → 67.115 | 55.015 → 55.020 |
+| val2017 | F32 | 2,497 / 5,000 | 44.153 → 43.949 | 60.616 → 60.420 | 48.651 → 48.352 |
+| val2017 | F16 | 2,498 / 5,000 | 44.154 → 43.944 | 60.606 → 60.403 | 48.646 → 48.348 |
+
+F32 validation used 24.06% fewer detector input pixels, averaging
+5.12 times the pixel count of one 640 square. Small, medium and large
+AP went from 27.082, 47.158 and 58.764 to 26.865, 46.985 and 58.805.
+With the same 1,000 paired image resamples as above, selective minus
+full AP was −0.204 points with a 95% interval of [−0.268, −0.145].
+The loss in accuracy is measurable. F32 batch one made the same count
+of fourth passes and differed from batch eight by under 0.00001 AP
+points. Precision and batch size can change detections near a threshold.
+
+For timing, use the prediction command above at its default confidence
+of 0.25. Sort val2017 JPEGs by file name. Start each process with the
+first eight as warm-up, then use consecutive, disjoint blocks of 64
+images starting at index eight. Alternate the order of full and selective
+in six pairs. The table gives medians of the six per-process means and
+90th percentiles of the reported per-image total in milliseconds.
+Both runs in each pair used the same binary and images, eight Rayon
+workers and one logical thread per performance core on an i7-14700KF.
+
+| Device | Mean full | Mean selective | Ratio | p90 full | p90 selective |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| CPU F32 | 62.01 | 48.08 | 1.29× | 65.29 | 64.89 |
+| RTX 4080 SUPER F32 | 8.74 | 7.50 | 1.17× | 9.55 | 9.28 |
+| RTX 4080 SUPER F16 | 9.03 | 8.18 | 1.10× | 10.60 | 10.26 |
+
+Selective inference lowered the mean in all 18 comparisons. A second
+run after excluding empty boxes in the padding also lowered the mean
+in all 18 pairs. The ratios were 1.30× on CPU and 1.16× and 1.17× on
+GPU F32 and F16. The repeated COCO F32 batch-eight predictions matched
+the first run byte for byte, and all three validation rows above were
+unchanged. Both timing runs used a shared workstation.
+
+The slow tail changed little because hard images still run every view.
+Use the full path for the best measured COCO AP. For latency-sensitive use,
+measure your fraction of fourth passes and the tail at your own
+confidence cutoffs. Other checkpoints and domains can change both.

@@ -25,6 +25,9 @@ also use a smaller rectangular canvas. For a lighter option, try
 the default. Add [`--refine-pyramid`](pyramid-readout.md) to adjust the
 scores and box sides after matching. All measurements below use the
 original four-view merge without this extra step.
+For a [selective fourth pass](pyramid-readout.md#selective-fourth-view),
+use `--adaptive-pyramid` with the largest side last. It includes the learned
+correction and reports how often the detector used the largest view.
 
 In Rust, pass the sides as `[u32; 4]` to `Predictor::predict_pyramid`,
 `Predictor::predict_batch_pyramid` or
