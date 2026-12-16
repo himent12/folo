@@ -1,6 +1,7 @@
 //! Paired, free-running tests of local color feedback on 64×64 pixel models.
 //! Set FOLO_BENCH_UNET or FOLO_BENCH_DIT, plus either FOLO_BENCH_DATA (validation
-//! episodes) or FOLO_BENCH_GAME (a discrete simulator). See docs/WORLD.md.
+//! episodes) or FOLO_BENCH_GAME (a discrete simulator). Set FOLO_BENCH_CPU_CHECK to a
+//! window count for short CPU timing and a rollout fingerprint. See docs/WORLD.md.
 
 #[cfg(not(target_arch = "wasm32"))]
 mod common;
@@ -198,6 +199,50 @@ mod native {
         engine.reset_frames_with_actions(&t.frames[..ctx], &t.steps[..ctx - 1], Some(t.seed)).unwrap();
     }
 
+    // A short, CPU-only measurement for comparing revisions. The fingerprint
+    // covers what flows into the next step as well as the displayed result.
+    fn check_cpu<W: WorldModel>(engine: &mut RolloutEngine<W>, cases: &[Trial], ctx: usize, count: usize) {
+        assert!((1..=cases.len()).contains(&count), "choose 1..={} windows", cases.len());
+        reset(engine, &cases[0], ctx);
+        for a in &cases[0].steps[ctx - 1..ctx + 1] {
+            std::hint::black_box(engine.step(a).unwrap());
+        }
+        let mut hash = 0xcbf29ce484222325u64;
+        for t in &cases[..count] {
+            reset(engine, t, ctx);
+            for a in &t.steps[ctx - 1..] {
+                let out = engine.step(a).unwrap();
+                for tensor in [
+                    Some(out.frame),
+                    Some(out.raw_latent),
+                    out.reward_tensor,
+                    out.done_logits,
+                    engine.state().memory.clone(),
+                ]
+                .into_iter()
+                .flatten()
+                {
+                    for x in data(&tensor) {
+                        assert!(x.is_finite());
+                        hash = (hash ^ u64::from(x.to_bits())).wrapping_mul(0x100000001b3);
+                    }
+                }
+            }
+        }
+        let mut ms = [0.; 7];
+        for (i, t) in ms.iter_mut().enumerate() {
+            let trial = &cases[i % cases.len()];
+            reset(engine, trial, ctx);
+            let start = Instant::now();
+            for a in &trial.steps[ctx - 1..] {
+                std::hint::black_box(engine.step(a).unwrap());
+            }
+            *t = start.elapsed().as_secs_f64() * 1000. / HORIZON as f64;
+        }
+        ms.sort_by(f64::total_cmp);
+        println!("CPU {count} × {HORIZON} steps, hash={hash:016x}, median {:.5} ms/step", ms[ms.len() / 2]);
+    }
+
     fn exercise<W: WorldModel>(model: W, dev: Device) {
         assert_eq!(model.config().image_size, [64, 64]);
         let WorldActionConfig::Discrete { num_actions } = model.config().action else {
@@ -210,6 +255,12 @@ mod native {
         let steps = std::env::var("FOLO_BENCH_STEPS").map_or(1, |s| s.parse().unwrap());
         let base = SampleConfig::new(OdeSolver::Euler, steps)
             .with_deterministic_init(std::env::var_os("FOLO_BENCH_ZERO_INIT").is_some());
+        if let Ok(count) = std::env::var("FOLO_BENCH_CPU_CHECK") {
+            let cfg = std::env::var("FOLO_BENCH_CFG").map_or(1., |s| s.parse().unwrap());
+            engine.set_sample_config(base.with_cfg_scale(cfg)).unwrap();
+            check_cpu(&mut engine, &cases, ctx, count.parse().unwrap());
+            return;
+        }
         let config = |on| base.with_color_feedback(on);
         // No ground-truth frames after the reset enter the model.
         println!(
@@ -306,7 +357,9 @@ mod native {
 
     pub(super) fn run() {
         let _guard = no_grad();
-        let dev = if std::env::var_os("FOLO_BENCH_CPU").is_some() {
+        let dev = if std::env::var_os("FOLO_BENCH_CPU").is_some()
+            || std::env::var_os("FOLO_BENCH_CPU_CHECK").is_some()
+        {
             Device::Cpu
         } else {
             let Some(env) = GpuBenchEnv::init() else { return };

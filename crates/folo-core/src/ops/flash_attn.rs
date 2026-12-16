@@ -283,6 +283,10 @@ fn flash_attn_raw([q, k, v]: [&Tensor; 3], p: FlashAttnParams) -> Result<(Tensor
         return Ok((Tensor::zeros_with(o_shape, dt, dev)?, l));
     }
     if dev.is_cpu() && dt == DType::F32 {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(out) = crate::cpu::attention::forward([q, k, v], p)? {
+            return Ok((out, None));
+        }
         return flash_attn_cpu_f32([q, k, v], p);
     }
     if dt == DType::F16 && !crate::backend::computes_f16(dev) {

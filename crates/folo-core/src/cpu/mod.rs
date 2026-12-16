@@ -7,6 +7,8 @@ use rayon::prelude::*;
 use crate::backend::{Backend, BinaryOp, Conv2dParams, Pool2dParams, ReduceOp, UnaryOp, View};
 use crate::{CpuStorage, DType, Device, Element, Error, Layout, Result, Shape, Storage, with_cpu_storage};
 
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) mod attention;
 mod cast;
 mod conv;
 pub(crate) mod elementwise;

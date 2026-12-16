@@ -706,6 +706,50 @@ For standardised 4-axis benchmarking, wrap `RolloutEngine<FlowWorldModel>` in `f
 (as shown in [examples/world-arena/main.rs](https://github.com/himent12/folo-examples/blob/main/world-arena/main.rs) and
 `crates/folo-world/tests/convergence.rs`).
 
+## CPU game rollouts
+
+The [eight-query path](CORE.md#eight-query-self-attention) accelerates a repeated operation in the
+diffusion Transformer. Each Shooter evaluation has six blocks with four 64-wide heads attending
+over 256 tokens. The three U-Nets spend most of their time in convolutions. All entries use
+trained local 64×64 checkpoints, F32 inference, one stream, and one Euler step without guidance
+or color feedback. These latency measurements concern the full recurrent step.
+
+| Simulator | Model | Previous ms | Eight-query ms | Faster pairs | 128-step fingerprint |
+|---|---|---:|---:|---:|---|
+| Shooter | DiT | 67.618 | 20.412 | 4/4 | `5e3ed9d5b694dce9` |
+| Pong | U-Net | 23.352 | 22.798 | 3/4 | `af614e017cc0f327` |
+| Arena | U-Net | 23.277 | 23.129 | 3/4 | `b4d16d757ce53c02` |
+| Breakout | U-Net | 22.941 | 22.806 | 2/4 | `bb9d06e2a8366801` |
+
+Eight performance cores of an i7-14700KF on Windows, eight Rayon workers. Each number is the
+median of four process medians, alternating which revision went first in each pair. Each process
+timed seven 16-step windows after warmup. Engine reset, simulator work, hashing and file I/O are
+outside the timer. The control was built from the tree of `15a9b0516`. The machine had other
+work running. Shooter was 3.31× faster by ratio of medians. For the U-Nets the changes
+are within the variation between processes.
+
+The frames, raw latent endpoints, optional reward and termination tensors, and recurrent memory
+when present were also compared byte for byte between builds. They matched on eight 16-step
+windows per game and on two more windows each for Shooter and Pong with two Euler steps at
+guidance 2. The same code produces these fingerprints from the F32 values in step order.
+
+To repeat the comparison, copy [the feedback benchmark](../crates/folo-world/benches/feedback.rs)
+into the control checkout as well. For example, on each revision run
+
+```bash
+RAYON_NUM_THREADS=8 FOLO_BENCH_CPU_CHECK=1 FOLO_BENCH_GAME=shooter \
+  FOLO_BENCH_SEED=865117 FOLO_BENCH_STEPS=1 FOLO_BENCH_DIT=shooter.folo \
+  cargo bench -p folo-world --bench feedback
+```
+
+Set `FOLO_BENCH_CPU_CHECK=8` for the fingerprints in the table. The count selects how many
+complete simulator windows to hash before timing. For the guided check use `FOLO_BENCH_CPU_CHECK=2`,
+`FOLO_BENCH_STEPS=2` and `FOLO_BENCH_CFG=2`. For Pong, Arena or Breakout, change the game and replace
+`FOLO_BENCH_DIT` with `FOLO_BENCH_UNET`. The games use real simulator frames at reset, the same
+actions on both revisions and no ground truth after reset. Different training runs or arithmetic
+targets may give different fingerprints. The [standalone attention benchmark](CORE.md#eight-query-self-attention)
+needs no checkpoint.
+
 ## Benchmarks (RTX 4080 SUPER)
 
 Post-fusion numbers below were measured on **NVIDIA GeForce RTX 4080 SUPER** (Vulkan, `shader_f16 = true`,

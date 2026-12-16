@@ -56,3 +56,7 @@ harness = false
 [[bench]]
 name = "norm_softmax_q8"
 harness = false
+
+[[bench]]
+name = "attention"
+harness = false
