@@ -28,6 +28,7 @@ are the order the project was built in; what is open is marked `[ ]` or `[~]`, m
 - [x] [FOLO-n image decoder](notes/loop-decoder.md) with four rounds of feedback between retained detections. Opt in with `--score dfl-loop`.
 - [x] [DFL-Rank](notes/rank-decoder.md) scores localization quality after feedback. [Paired image views](notes/paired-views.md) match detections across scales with independent horizontal and vertical votes.
 - [x] [Four image views](notes/pyramid-views.md) use reciprocal matches with one vote per view and two rounds of box refinement. Select `--pyramid-sizes` for prediction or validation.
+- [x] [Four-view refinement](notes/pyramid-readout.md) learns how the views disagree about confidence and box edges. `--refine-pyramid` reuses the four detector passes.
 - [x] inference round 2: pack-free CPU conv, GPU letterbox and candidate decode (#55)
 - [x] [FOLO-n CPU feature pyramid](CORE.md#concatenated-inputs-and-fused-convs) reuses coarse channel products in both top-down projections, saving 78.6 million multiply-accumulates per 640×640 image.
 - [x] [FOLO-n stride-two CPU convolutions](CORE.md#stride-two-inference-on-folo-n) share spatial products in three backbone layers, saving up to 180.2 million multiply-accumulates before transforms and numerical fallbacks at 640×640.

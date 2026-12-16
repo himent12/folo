@@ -311,6 +311,15 @@ fn pyramid_sizes(command: &str, sizes: &[u32]) -> Result<Option<[u32; 4]>, CliEr
     Ok(Some(sides))
 }
 
+fn report_pyramid(out: Out, record: &mut serde_json::Value, sides: [u32; 4], refined: bool) {
+    record["pyramid_sizes"] = json!(sides);
+    if refined {
+        record["refine_pyramid"] = json!(true);
+    }
+    let mode = if refined { ", scores and edges refined" } else { "" };
+    out.human(format!("four square views at {sides:?} px, second and fourth mirrored{mode}"));
+}
+
 fn check_paired_size(command: &str, base: Option<u32>, mirror: Option<u32>) -> Result<(), CliError> {
     if let Some(side) = mirror {
         for (flag, size) in [("--paired-imgsz", Some(side)), ("--imgsz", base)] {
@@ -420,7 +429,11 @@ pub fn val(args: ValArgs, out: Out) -> Result<(), CliError> {
     }
     let dataset = Arc::new(part.clone());
     let r = if let Some(sides) = pyramid {
-        folo_vision::val::validate_pyramid_detector(&model, dataset, &cfg, sides)
+        if args.refine_pyramid {
+            folo_vision::val::validate_refined_pyramid_detector(&model, dataset, &cfg, sides)
+        } else {
+            folo_vision::val::validate_pyramid_detector(&model, dataset, &cfg, sides)
+        }
     } else if let Some(side) = args.paired_imgsz {
         folo_vision::val::validate_paired_detector(&model, dataset, &cfg, side)
     } else {
@@ -473,8 +486,7 @@ pub fn val(args: ValArgs, out: Out) -> Result<(), CliError> {
         record["paired_imgsz"] = json!(side);
         out.human(format!("paired square views at {imgsz}px and {side}px mirrored"));
     } else if let Some(sides) = pyramid {
-        record["pyramid_sizes"] = json!(sides);
-        out.human(format!("four square views at {sides:?} px, second and fourth mirrored"));
+        report_pyramid(out, &mut record, sides, args.refine_pyramid);
     }
     if let Some(path) = save_th {
         record["thresholds_saved"] = json!(record_path(path));

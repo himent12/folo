@@ -23,15 +23,20 @@ pub(crate) struct ViewPair {
 pub(crate) struct ViewSet {
     first: ViewPair,
     second: Option<ViewPair>,
+    refine: bool,
 }
 
 impl ViewSet {
     pub(crate) fn paired(base: u32, mirrored: u32) -> Result<Self> {
-        Ok(Self { first: ViewPair::new(base, mirrored)?, second: None })
+        Ok(Self { first: ViewPair::new(base, mirrored)?, second: None, refine: false })
     }
 
     pub(crate) fn pyramid([a, b, c, d]: [u32; 4]) -> Result<Self> {
-        Ok(Self { first: ViewPair::new(a, b)?, second: Some(ViewPair::new(c, d)?) })
+        Ok(Self { first: ViewPair::new(a, b)?, second: Some(ViewPair::new(c, d)?), refine: false })
+    }
+
+    pub(crate) fn refined_pyramid(sides: [u32; 4]) -> Result<Self> {
+        Ok(Self { refine: true, ..Self::pyramid(sides)? })
     }
 
     pub(crate) fn count(self) -> usize {
@@ -53,11 +58,8 @@ impl ViewSet {
         let second = next();
         let Some(b) = self.second else { return self.first.merge(first, second, size, nms) };
         let a = self.first;
-        let out = super::pyramid::fuse(
-            [first, second, next(), next()],
-            [a.base, a.mirrored, b.base, b.mirrored],
-            size,
-        );
+        let fuse = if self.refine { super::pyramid::refined } else { super::pyramid::fuse };
+        let out = fuse([first, second, next(), next()], [a.base, a.mirrored, b.base, b.mirrored], size);
         finish(out, nms)
     }
 }

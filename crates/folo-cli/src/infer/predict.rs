@@ -417,7 +417,11 @@ pub fn predict(args: PredictArgs, out: Out) -> Result<(), CliError> {
         };
         let decode_ms = t.elapsed().as_secs_f64() * 1e3;
         let mut p = if let Some(sides) = pyramid {
-            predictor.predict_pyramid(&img, sides)
+            if args.refine_pyramid {
+                predictor.predict_refined_pyramid(&img, sides)
+            } else {
+                predictor.predict_pyramid(&img, sides)
+            }
         } else if let Some(side) = args.paired_imgsz {
             predictor.predict_paired(&img, side)
         } else {
@@ -504,8 +508,7 @@ pub fn predict(args: PredictArgs, out: Out) -> Result<(), CliError> {
         done_rec["paired_imgsz"] = json!(side);
         out.human(format!("paired square views at {imgsz}px and {side}px mirrored"));
     } else if let Some(sides) = pyramid {
-        done_rec["pyramid_sizes"] = json!(sides);
-        out.human(format!("four square views at {sides:?} px, second and fourth mirrored"));
+        super::report_pyramid(out, &mut done_rec, sides, args.refine_pyramid);
     }
     if tracker.is_some() {
         done_rec["tracked"] = json!(true);

@@ -1,0 +1,253 @@
+# Learning from four views
+
+FOLO-n can already [match objects across four square inputs](pyramid-views.md).
+The matches contain two different clues. A small sign that appears only at
+higher resolutions can be convincing. Two views that agree about the center of
+a person can still disagree about the bottom edge. `--refine-pyramid` learns a
+confidence correction for the group and an outward displacement for each side
+of the box. It uses the four detections already in memory.
+
+## Running the detector
+
+```sh
+folo predict --model "$MODEL" photo.jpg --pyramid-sizes 576,640,832,1152 \
+  --fusion sebf --score dfl-rank --iou 0.78 --max-det 1000 --refine-pyramid --json
+folo val --model "$MODEL" --data "$COCO" --device gpu:0 --batch 8 \
+  --pyramid-sizes 576,640,832,1152 --fusion sebf --score dfl-rank --iou 0.78 \
+  --max-det 1000 --refine-pyramid --coco --save-json refined.json --json
+```
+
+Omit `--refine-pyramid` for the four-view control. The second and fourth
+canvases are mirrored. The four inputs cost 6.74 times the pixels of a
+single 640 square. The default stays single-view. The new flag requires
+`--pyramid-sizes`. It keeps your decoder, side order and thresholds. Other
+models and sizes use the same parameters, so check the operating point
+on your own data. Use these scores to rank detections. For an estimate of the probability
+that an object is present, calibrate the scores on your own data.
+
+The Rust equivalents are `Predictor::predict_refined_pyramid`,
+`Predictor::predict_batch_refined_pyramid` and
+`folo_vision::val::validate_refined_pyramid_detector`. The optional work
+runs on the CPU for all detector backends and uses no extra checkpoint
+file. JSON reports `refine_pyramid: true` only when selected.
+
+## Two corrections on one snapshot
+
+Run per-view suppression, reciprocal matching and the two rounds of
+[coordinate refinement](pyramid-views.md) as usual. Rank the resulting
+proposals by their original fused score, breaking ties by the original
+output index. Freeze the first 128 for this image. Corrections use only
+this snapshot, so moving one box never changes another box's inputs.
+A group is eligible if it came from the first 128 detections per view,
+its fused score `p` is in (0.001, 1] and its area is positive and normal.
+Outside the window its original score and coordinates pass through.
+
+The first network has 50 inputs. The first 28 describe the group's
+size, shape, position, per-view agreement and confidence, including
+the covariance between score and log canvas side. The other 22 measure
+competition from the snapshot's top 32 proposals, excluding the
+receiver. For example, a neighbor scoring `q` contributes
+`IoU × q/(p+q)` to the search for the strongest competitor. Same-class
+and other-class competitors have separate statistics. A box hidden
+inside another and a box containing another have different coverage
+features. The network never receives a numeric class ID.
+
+The second network has 31 inputs and shares its weights across all
+four sides. For each view, express the displacements from the merged
+box in fractions of its width or height, with positive values pointing
+outward. For the left side, use the left displacement, the right
+displacement and the sum of the two vertical ones. Rotate those roles
+for each other side. Missing views supply zeros. For a dimension `D` in original pixels,
+use `ln(D × geometric_mean(sides) / (112 × max(image_width, image_height)))`. For the exact order, see `Input::quality` and `Input::edge`
+in `crates/folo-vision/src/tta/pyramid/readout/features.rs`.
+
+Both readouts center and scale their inputs from the fitting set, using
+a minimum standard deviation of 0.04. Clip at ±4, project to 16 SiLU
+units, then project to a scalar. Call the confidence output `r` and a
+side output `e`. The applied corrections are
+
+```text
+fade  = min(1, (p - 0.001) / 0.009)
+shift = fade × clamp(7r/8 + 1, -1.25, 1.25)
+p'    = p exp(shift) / (1 - p + p exp(shift))
+delta = fade × clamp(e/20, -1/16, 1/16)
+```
+
+The odds calculation uses F64 and preserves an exact score of one.
+The offset keeps the number of scores over 0.25 close to the control on
+the development images. The cap and fade limit how far a marginal
+detection can move. Multiply each delta by the appropriate box dimension
+and move that edge outward. Clip to image bounds and keep the original
+detection if the result collapses or the score is nonfinite. The normal
+[thresholds and final cap](pyramid-views.md#one-vote-per-view) follow.
+A lower prediction threshold can change which proposals supplied
+evidence before the merge.
+
+## Fitting without validation labels
+
+We used the FOLO-n COCO v6 checkpoint from the
+[weights release](https://github.com/himent12/folo/releases/tag/weights-v7),
+SHA-256 `3c2808a427c3ea038470f4a38917307796684fa3f92f40e485c4dc7ef8651a82`.
+The detector and [DFL-Rank](rank-decoder.md) stayed frozen.
+From 118,287 COCO train2017 images, first exclude the development
+set of 5,000 and DFL-Rank's 16,384 fitting images. Draw 20,480
+distinct names from the sorted remainder using Python's
+`random.Random(118301).sample`. Split in draw order into five lists of
+4,096 and sort each list. Use the first four for training. Reserve
+the last list for a one-time audit after choosing the model on the
+development set. This split is independent of fitting the two new
+readouts. The base detector was trained on train2017. Earlier FOLO
+experiments have also reported results on val2017.
+
+For each of ten IoU thresholds from 0.50 to 0.95, visit the merged
+predictions in descending score order. Claim the best available
+same-class non-crowd truth above or at the threshold. Discard a training
+row if it misses at 0.50 and at least half its predicted area is covered
+by a same-class crowd. Among 1,685,874 exported groups, 1,615,027
+supply confidence targets. The 104,846 matches at 0.50 supply 419,384
+signed side targets.
+
+The score network learns four residual logits on the frozen score.
+Binary cross-entropy trains the fraction of thresholds matched, the
+0.50 and 0.75 match bits and the IoU of the 0.50 match (zero on a miss).
+Only the first response is used at inference. The edge network minimizes
+`sqrt(error² + 0.18²)` on targets scaled by 20. Both use AdamW with
+seed 96283. Score training uses 10 epochs of 3,072 examples per batch.
+Edge training uses 18 epochs of 768 sides per batch.
+
+### Reproduce the coefficients
+
+Use a fresh output directory, the COCO root containing `train2017/`
+and `annotations/instances_train2017.json`, and the checkpoint above.
+The reference fit used Python 3.12.10 and NumPy 2.5.5. The native exporter
+runs GPU F32 using the one-to-many head, batch 16 for the first three
+views and six for the last. It exports rows for the four fitting lists only.
+
+```sh
+python bench/fusion/train_pyramid.py select "$COCO" "$OUT"
+export FOLO_PYRAMID_DIR="$OUT" FOLO_PYRAMID_DATA="$COCO" FOLO_PYRAMID_MODEL="$MODEL"
+export FOLO_GPU_BACKEND=vulkan RAYON_NUM_THREADS=8
+cargo test --release -p folo-vision --lib export_pyramid_training_rows -- --ignored --nocapture
+python bench/fusion/train_pyramid.py fit "$OUT" "$OUT/weights.rs"
+git diff --no-index --ignore-space-at-eol crates/folo-vision/src/tta/pyramid/readout/weights.rs "$OUT/weights.rs"
+```
+
+The selector verifies the SHA-256 of all five filename lists. To export
+one shard per invocation set `FOLO_PYRAMID_SHARD` to 0, 1, 2 or 3.
+The exporter refuses to replace a row file. Each row contains 67
+little-endian F32 values, in the order written by `write_input` in
+`readout/fit.rs`. Hardware, BLAS and compiler differences can affect
+floating-point rounding and fitted coefficients.
+
+On the reference machine we regenerated the four files from the JPEGs
+and checked every byte against the fitting rows. The second fit reproduced
+the Rust coefficients exactly. For a byte comparison, use UTF-8 with LF
+line endings. SHA-256 digests of the raw row files and generated source
+are given below.
+
+| File | Rows | SHA-256 |
+|---|---:|---|
+| `rows-0.bin` | 417,554 | `d7ab803aadaad0b4560d0d3c78a2eaa501189b3f243d2663860aa1add93f2d2c` |
+| `rows-1.bin` | 420,413 | `e621b239290f9e4d98c0154aabb8817de42031ba49433c61eec0a7331cd11c26` |
+| `rows-2.bin` | 422,829 | `89b2f2bbcef5720b4cecfeead3f123aa2c013c75a4a3d65d5877058d3eee3cc4` |
+| `rows-3.bin` | 425,078 | `743eae91f8fd21b838bc87c0d095bf984fa315ca0d0e92f56e6b7e97f2743b19` |
+| `weights.rs` | — | `4a3ea8d3843b6ba8f7a41137ef6094190f08cc6f2477f2722b0b96de3f0fbe3e` |
+
+## Controlled comparisons
+
+The controls follow [Yang's study of test-time augmentation](https://arxiv.org/abs/2612.19701)
+in separating changes to ranking from changes to geometry. Here the
+detector is two-dimensional. Each row starts from the same cached
+per-view detections and the same reciprocal matches. For an isolated
+correction, restore the other quantity before sorting and applying the
+1,000-box cap. We picked the shape and coefficients on development
+images, required a gain of at least 0.12 AP points on both the development
+and audit lists, and kept the validation labels out of the fit. The
+locked prototype gained 0.305 and 0.253 points respectively. The
+production implementation also clips moved edges to the image.
+
+| Applied correction | Development AP | Audit AP | Validation AP | Validation AP75 |
+|---|---:|---:|---:|---:|
+| Neither | 0.49960 | 0.49739 | 0.43911 | 0.48262 |
+| Edges only | 0.50040 | 0.49764 | 0.44015 | 0.48442 |
+| Score only | 0.50193 | 0.49978 | 0.44045 | 0.48472 |
+| Both | 0.50271 | 0.49998 | 0.44153 | 0.48651 |
+
+On the audit images the main improvement came from rescoring. On
+val2017 each correction helped on its own and the combination scored
+highest. At a cutoff of 0.25 on the cached multi-label candidates,
+the development counts changed from 47,089 to 47,145 and audit counts
+from 38,489 to 38,479. These counts describe filtering the saved ranking.
+Single-label prediction applies a separate per-view candidate threshold.
+
+### Release CLI on all 5,000 COCO val2017 images
+
+Use the commands above on the RTX 4080 SUPER, Vulkan, batch eight.
+The first row is the ordinary single-view decoder from the
+[previous comparison](pyramid-views.md#full-detector-on-coco).
+The remaining rows use the same four views. Table entries are fractions.
+
+| Setting | AP | AP50 | AP75 | Small | Medium | Large | AR100 |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 640, ordinary F32 | 0.38263 | 0.54125 | 0.41188 | 0.18616 | 0.41283 | 0.55508 | 0.59552 |
+| Four views, F32 | 0.43911 | 0.60497 | 0.48262 | 0.26837 | 0.46768 | 0.58529 | 0.69726 |
+| Refined, F32 | 0.44153 | 0.60616 | 0.48651 | 0.27082 | 0.47158 | 0.58764 | 0.69806 |
+| Refined, F16 | 0.44154 | 0.60606 | 0.48646 | 0.27099 | 0.47148 | 0.58789 | 0.69812 |
+
+Both F32 runs wrote 3,721,602 detections. Scoring the refined JSON with
+`pycocotools` 2.0.11 matched AP, AP50 and AP75 to within 10⁻¹⁵. The F32 correction improved AP on 65 of 80 categories
+relative to the unrefined four views. The largest observed gain was
+carrot (+1.45 points). Hair drier lost 0.69 points on just 11 instances.
+The validation summary's best F1 threshold shifted from 0.413 to 0.459.
+
+For paired uncertainty estimates, resample 5,000 images with replacement
+1,000 times using the same counts for both F32 settings. Recompute
+all-area AP from their per-image matches with multiplicity. The 2.5th
+and 97.5th percentiles describe image sampling variation at fixed
+weights and choices. They exclude uncertainty from model selection,
+other training runs and changes of domain.
+
+| Refined minus four views | Gain in points | 95% interval | Nonpositive draws |
+|---|---:|---:|---:|
+| AP | +0.241 | +0.154 to +0.334 | 0 |
+| AP50 | +0.119 | −0.012 to +0.225 | 38 |
+| AP75 | +0.388 | +0.265 to +0.530 | 0 |
+
+### Other datasets
+
+We also ran the [eleven previous fine-tuned checkpoints](rank-decoder.md#transfer-to-other-weights)
+with identical four-view settings, GPU F32 and batch eight. Each entry
+averages COCO AP over the available seeds on that split.
+
+| Dataset | Images | Four views | Refined | Seeds improved |
+|---|---:|---:|---:|---:|
+| BCCD test | 72 | 0.64827 | 0.64737 | 1 of 3 |
+| Brain Tumor val | 223 | 0.39374 | 0.39900 | 2 of 2 |
+| Medical Pills val | 23 | 0.79912 | 0.78977 | 0 of 3 |
+| Signature val | 35 | 0.98523 | 0.98250 | 1 of 3 |
+
+The mean fell on three of these four datasets. This is why the correction
+is optional. The sets are too small to infer broad transfer, and these
+benchmarks do not establish clinical performance.
+
+### Single-image latency
+
+We timed both paths in the same release executable with [the previous
+protocol](pyramid-views.md#single-image-latency). Each run used the same
+384 COCO images across six alternating pairs of processes, eight warm-up
+images per process, a 0.25 cutoff and eight CPU workers on an i7-14700KF.
+GPU runs used the RTX 4080 SUPER on Vulkan. The table shows the median
+of the six block medians in milliseconds per image. Total time includes
+JPEG decoding. Postprocessing includes all four decoders and the merge.
+
+| Device | Four views | Refined | Four views post | Refined post |
+|---|---:|---:|---:|---:|
+| CPU F32 | 58.59 | 58.61 | 0.165 | 0.188 |
+| GPU F32 | 9.95 | 9.83 | 0.139 | 0.160 |
+| GPU F16 | 9.50 | 9.54 | 0.120 | 0.140 |
+
+Refinement runs after the last detector pass. The change in
+postprocessing time was below 0.03 ms in each comparison. Small changes in
+total time can go in either direction as decoding and inference vary.
+A separate CPU run with workspace tests active on the efficiency cores
+measured 67.56 and 67.75 ms per image, respectively.

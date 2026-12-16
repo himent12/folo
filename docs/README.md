@@ -53,6 +53,7 @@ Read [ARCHITECTURE](ARCHITECTURE.md) first: it is the map the others hang from.
 | [DATA](DATA.md) | How are YOLO and COCO datasets read, checked, converted, augmented and loaded? |
 | [VISION](VISION.md) | Where in folo-vision do the model, loss, assigner, trainer and predictor live, and how do they fit? |
 | [Four image views](notes/pyramid-views.md) | How much accuracy and speed do I trade by matching the same objects across four resolutions? |
+| [Learning from four views](notes/pyramid-readout.md) | Can I improve box edges and confidence without adding a fifth detector pass? |
 | [Opposite-noise forecasts](notes/opposite-noise.md) | When do two World or Omni trajectories make a better point forecast? |
 | [WORLD](WORLD.md) | How do FOLO's flow-matching world models (`folo-world`), ODE rollout engine, trainer and evaluator work? |
 | [OMNI](OMNI.md) | How does FOLO-Omni (`folo-omni`) unify object detection, Rectified Flow world modeling, temporal occlusion recovery, and Object-Aware GPU MPC? |

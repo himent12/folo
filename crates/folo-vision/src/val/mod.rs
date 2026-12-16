@@ -250,6 +250,20 @@ pub fn validate_pyramid_detector(
     validate_views(ValModel::from_detector(model), ds, &cfg, Some(views)).map(|(r, _)| r)
 }
 
+/// Evaluate with the learned four-view confidence and edge adjustment. The
+/// loader and repeated-read contract match [`validate_pyramid_detector`].
+/// See [`crate::Predictor::predict_refined_pyramid`] for the fitting conditions.
+pub fn validate_refined_pyramid_detector(
+    model: &Detector,
+    ds: Arc<dyn Dataset>,
+    cfg: &ValConfig,
+    sides: [u32; 4],
+) -> Result<ValResult> {
+    let views = ViewSet::refined_pyramid(sides)?;
+    let cfg = ValConfig { imgsz: sides[0], ..cfg.clone() };
+    validate_views(ValModel::from_detector(model), ds, &cfg, Some(views)).map(|(r, _)| r)
+}
+
 #[cfg(test)]
 fn validate_counted(model: &FoloModel, ds: Arc<dyn Dataset>, cfg: &ValConfig) -> Result<(ValResult, usize)> {
     validate_counted_inner(ValModel::V1(model), ds, cfg)
