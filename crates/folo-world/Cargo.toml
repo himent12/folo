@@ -60,3 +60,7 @@ harness = false
 [[bench]]
 name = "feedback"
 harness = false
+
+[[bench]]
+name = "swiglu"
+harness = false

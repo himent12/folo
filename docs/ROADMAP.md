@@ -122,6 +122,7 @@ are the order the project was built in; what is open is marked `[ ]` or `[~]`, m
 - [x] [Local RGB feedback](WORLD.md#local-rgb-feedback) optionally corrects each predicted frame before it enters the next World or [Omni](OMNI.md#feedback-in-omni-rollouts) solve. The benchmarks track changes on moving pixels separately.
 - [x] [FOLO-World ODE sampling](WORLD.md#factored-ode-sampling) reuses fixed conditioning across the solve and the input projection within each guidance pair. Reward and termination run on the last conditioned evaluation.
 - [x] [CPU World rollouts](WORLD.md#cpu-game-rollouts) compute eight attention queries together and prepare QKV rows in parallel, preserving the reduction order.
+- [x] [World DiT feed-forward inference](WORLD.md#cpu-feed-forward-windows) reuses projection panels across token windows on CPU.
 - [x] [CPU flow blocks](WORLD.md#cpu-flow-blocks) share the guarded Winograd convolution and [conditioned normalization](CORE.md#conditioned-normalization-on-cpu) across World and Omni.
 - [x] [Nearest-neighbor decoder projections](CORE.md#nearest-neighbor-decoder-products) in World and Omni share 25 channel sums per 2×2 coarse tile where eligible.
 - [x] [Batched solver conditioning and guidance](WORLD.md#batched-conditioning-and-guidance-in-a-recurrent-rollout) for short single-stream GPU rollouts, measured on trained Pong and Shooter models.

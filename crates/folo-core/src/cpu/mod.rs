@@ -26,6 +26,10 @@ pub(crate) mod reduce;
 mod sites_tests;
 mod snapshot;
 mod softmax;
+#[cfg(not(target_arch = "wasm32"))]
+mod swiglu;
+#[cfg(not(target_arch = "wasm32"))]
+pub use swiglu::try_swiglu_ffn;
 #[cfg(test)]
 mod winograd_tests;
 
