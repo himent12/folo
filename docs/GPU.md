@@ -891,7 +891,10 @@ checkpoints, `Q1_side_60-90` windows 0, 3, 6, 9, 12 and 15 at stride 5,
 three context frames and six predicted frames per window. With
 `cargo bench -p folo-omni --bench color_feedback`, set `OMNI_STEPS=1`,
 `OMNI_HORIZON=6`, `OMNI_TIME_PAIRS=21`, `OMNI_WEIGHTS` and
-`OMNI_RGB`. Report the feedback-off medians. Both feedback settings
+`OMNI_RGB`. Run each build once per window, pointing `OMNI_RGB` at
+just that window's nine frames. A single invocation cycles over its
+input windows and returns one median per feedback setting. Report
+the six paired medians with feedback off. Both feedback settings
 had byte-identical CSV metrics, with 126 timed plan replays per
 setting per window. Model inputs and weights match across builds.
 

@@ -208,6 +208,8 @@ mod tests {
         // The smallest full image strip used at the coarse camera scale.
         let camera = Conv2dDesc { h: 24, w: 160, c_in: 128, c_out: 128, ..d.clone() };
         assert_eq!(plan(&camera, 0), Some(4));
+        // Three output-channel groups and one full reduction.
+        assert_eq!(plan(&Conv2dDesc { h: 64, c_out: 96, ..d.clone() }, 0), Some(16));
         // 160 groups request 3 slices of 192 taps. A packet is 36 taps.
         for other in [
             Conv2dDesc { h: 64, ..d.clone() },
@@ -252,6 +254,9 @@ mod tests {
             let (gx, gw, gb, gr) = (upload(&x), upload(&w), upload(&b), upload(&r));
             let poison = vec![f32::NAN; 64 * N];
             for residual in [false, true] {
+                if residual && ctx.caps().max_storage_buffers < 5 {
+                    continue;
+                }
                 let run = |direct: bool| {
                     let y = upload(&poison);
                     let res = residual.then(|| gr.raw());
@@ -277,6 +282,27 @@ mod tests {
                 assert_eq!(names, [if residual { HALO_RES.name } else { HALO.name }]);
                 if automatic {
                     assert!(actual.iter().zip(&baseline).all(|(x, y)| x.to_bits() == y.to_bits()));
+                }
+                if !residual {
+                    // Split-K finishes after every input read. The direct kernel
+                    // cannot bind one buffer as both input and destination.
+                    let aliased = upload(&x);
+                    let io = aliased.raw();
+                    let (src, filter, bias) = (gx.raw(), gw.raw(), gb.raw());
+                    for (input, w, b, res) in [
+                        (io, filter, bias, None),
+                        (src, io, bias, None),
+                        (src, filter, io, None),
+                        (src, filter, bias, Some(io)),
+                    ] {
+                        assert!(!try_dispatch(&ctx, &d, &g, tile, input, w, b, res, io).unwrap());
+                    }
+                    let names = trace_names(&ctx, || {
+                        conv2d_input(&ctx, &d, (io, at), gw.raw(), Some(gb.raw()), io, None).unwrap();
+                    });
+                    assert!(names.iter().any(|n| n.starts_with("conv_split_finish")));
+                    let result = aliased.to_vec().unwrap();
+                    assert!(result[..64 * N].iter().zip(&baseline).all(|(x, y)| x.to_bits() == y.to_bits()));
                 }
                 // Independent scalar reference for corners, interior tile seams,
                 // both lane groups, both output-channel tiles and both epilogues.
