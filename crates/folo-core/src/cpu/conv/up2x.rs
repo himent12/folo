@@ -80,11 +80,22 @@ pub fn try_project_up2x(x: &Tensor, weight: &Tensor, bias: Option<&Tensor>) -> R
     let data = PooledSlice::Owned(data);
     let Some(filter) = cached.as_ref() else { return Ok(None) };
     let mut y = alloc_uninit(b * o * area * 4);
-    for (src, dst) in data.chunks_exact(c * area).zip(y.chunks_exact_mut(o * 4 * area)) {
-        if !grid.compute(src, filter, shift.as_deref(), dst, pairs, SCRATCH) {
-            recycle(y);
-            return Ok(None);
-        }
+    // Let independent samples overlap the short transforms and reductions.
+    // Divide the scratch budget across the batch. If a complete tile row
+    // cannot fit in one share, process samples one at a time instead.
+    let budget = SCRATCH / b;
+    let valid = if b > 1 && (!pairs || grid.band_rows(budget) > 0) {
+        data.par_chunks_exact(c * area)
+            .zip(y.par_chunks_exact_mut(o * 4 * area))
+            .all(|(src, dst)| grid.compute(src, filter, shift.as_deref(), dst, pairs, budget))
+    } else {
+        data.chunks_exact(c * area)
+            .zip(y.chunks_exact_mut(o * 4 * area))
+            .all(|(src, dst)| grid.compute(src, filter, shift.as_deref(), dst, pairs, SCRATCH))
+    };
+    if !valid {
+        recycle(y);
+        return Ok(None);
     }
     Tensor::from_vec(y, [b, o, h * 2, w * 2]).map(Some)
 }
@@ -129,14 +140,28 @@ impl Filter {
         Some(Self { data, peak })
     }
     fn safe(&self, peaks: &[f32]) -> bool {
+        // Bound the sensitivity of both an individual early term and
+        // the entire dot to subsequent F32 rounding. An exactly zero
+        // product cannot round a finite partial sum a second time.
         self.peak.chunks_exact(peaks.len() * MR).all(|block| {
-            let mut sums = [0f64; MR];
+            let mut total = [0f64; MR];
+            let mut largest = [0f64; MR];
+            let mut active = [0usize; MR];
             for (row, &x) in block.as_chunks::<MR>().0.iter().zip(peaks) {
                 for i in 0..MR {
-                    sums[i] += f64::from(row[i]) * f64::from(x);
+                    let p = f64::from(row[i]) * f64::from(x);
+                    total[i] += p;
+                    largest[i] = largest[i].max(p);
+                    active[i] += usize::from(p != 0.);
                 }
             }
-            sums.into_iter().all(|s| s * (f32::EPSILON as f64 * 0.5) <= 3e-5)
+            (0..MR).all(|i| {
+                // gamma_n = n u / (1 - n u), u = 2^-24. The second
+                // comparison also rejects NaN even if max ignored it.
+                let n = active[i] as f64;
+                let gamma = n / (16_777_216. - n);
+                gamma * largest[i] <= 3e-5 && gamma * total[i] <= 1. / 512.
+            })
         })
     }
 }
@@ -498,7 +523,7 @@ mod tests {
     fn scale_screen_tracks_every_strip_channel_and_cached_value() -> Result<()> {
         let _guard = no_grad();
         let mut terms = vec![0f32; 64 * 64 * 9];
-        // Two channels are safe separately, but their sum exceeds the screen.
+        // The second nonzero channel exposes the first to another rounding step.
         terms[4] = 1.;
         terms[13] = 1.;
         let w = Tensor::from_vec(terms, [64, 64, 3, 3])?;
@@ -518,6 +543,74 @@ mod tests {
         assert!(try_project_up2x(&input, &w, None)?.is_some());
         assert!(try_project_up2x(&Tensor::full(input.dims(), f32::NAN), &w, None)?.is_none());
         Ok(())
+    }
+
+    #[test]
+    fn batched_projection_matches_independent_samples_for_paired_and_dense_grids() -> Result<()> {
+        let mut rng = Rng::seed(105);
+        let weights = Tensor::randn([64, 64, 3, 3], 0., 0.03, &mut rng);
+        let bias = Tensor::randn([64], 0., 0.1, &mut rng);
+        let run = |x: &Tensor| try_project_up2x(x, &weights, Some(&bias))?.unwrap().to_vec::<f32>();
+        for (h, w) in [(9, 16), (16, 16)] {
+            let x = Tensor::randn([4, 64, h, w], 0., 0.3, &mut rng);
+            rayon::ThreadPoolBuilder::new().num_threads(4).build().unwrap().install(|| -> Result<()> {
+                let _guard = no_grad();
+                let out = run(&x)?;
+                for (i, image) in out.chunks_exact(64 * 4 * h * w).enumerate() {
+                    assert_eq!(image, run(&x.narrow(0, i, 1)?)?);
+                }
+                // A single unsafe image rejects the batch.
+                x.narrow(0, 3, 1)?.copy_from(&Tensor::full([1, 64, h, w], f32::NAN))?;
+                assert!(try_project_up2x(&x, &weights, Some(&bias))?.is_none());
+                Ok(())
+            })?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn many_small_channels_after_a_large_term_fall_back_before_cancellation() -> Result<()> {
+        let _guard = no_grad();
+        let mut src = vec![0.; 256 * 16 * 16];
+        let mut taps = vec![0.; 64 * 256 * 9];
+        let tiny = 1. / 131_072.;
+        for i in 0..256 {
+            src[256 * i] = if i == 0 { 400. } else { tiny };
+            taps[i * 9 + 5] = 1.;
+            if i > 0 {
+                taps[i * 9 + 3] = 1.;
+            }
+        }
+        let x = Tensor::from_vec(src, [1, 256, 16, 16])?;
+        let w = Tensor::from_vec(taps, [64, 256, 3, 3])?;
+        // Each addition of 2^-17 after 400 rounds back to 400. At
+        // column 1 the large contribution cancels and only the small
+        // left taps remain. Ordinary convolution never adds the 400.
+        assert!(Grid { c: 256, o: 64, h: 16, w: 16 }.pairs());
+        assert_eq!(x.conv2d_up2x(&w, None)?.to_vec::<f32>()?[1], 255. * tiny);
+        assert!(try_project_up2x(&x, &w, None)?.is_none());
+        // The nine-plane path has channel reductions too.
+        let odd = x.narrow(3, 0, 15)?;
+        assert!(try_project_up2x(&odd, &w, None)?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn scale_screen_counts_only_contributing_channels_and_checks_the_whole_dot() {
+        let filter = Filter { data: Vec::new(), peak: vec![1.; 256 * MR] };
+        let mut peaks = vec![0.; 256];
+        peaks[0] = 260.;
+        assert!(filter.safe(&peaks));
+        // An early term exceeds the roundoff threshold even though
+        // the total bound on the transformed dot is below 1/512.
+        peaks.fill(0.00001);
+        peaks[0] = 4.;
+        assert!(!filter.safe(&peaks));
+        // Each term passes alone. The entire reduction does not.
+        peaks.fill(1.);
+        assert!(!filter.safe(&peaks));
+        peaks.fill(0.05);
+        assert!(filter.safe(&peaks));
     }
 
     #[test]

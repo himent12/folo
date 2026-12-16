@@ -469,6 +469,12 @@ products and strip boundary buffers within a combined 64 MiB. The input copy and
 output have separate 64 MiB limits. Cached filters, per-channel bounds and worker scratch
 are additional. Storage writes invalidate the cached filter transform.
 
+For batches, each image gets an equal share of the 64 MiB transform budget.
+Independent samples can run concurrently within that cap. If the paired contraction
+cannot fit one aligned group of tile rows per sample, the batch runs one image at
+a time with the full budget. A failed scale check returns the whole batch to the
+original operator.
+
 The paired contraction uses 64 to 256 input and output channels, both spatial dimensions
 even and at least 64 tiles. The tile count must be a multiple of 16. It processes strips
 of complete tile rows, targeting at most 512 tiles on one worker and 1,024 on several.
@@ -478,14 +484,26 @@ the pending output. The next strip adds its first `m0` to the pending sum. Here 
 `m4` are the five vertical products in the table above. This preserves addition order and
 avoids repeating a dot product or allocating 25 planes across a whole wide image.
 
-Numerical checks happen before committing the result. With `A[o,c]` the largest
-absolute transformed filter coefficient and `B[c]` the peak absolute transformed
-input, require `2^-24 sum_c A[o,c] B[c] <= 3e-5` on each output channel.
-The same check uses the actual taps and inputs on the nine-projection route.
-The test catches large-scale cancellation such as mixing 1 and 2²⁶, including
-across channels. It screens the magnitude of one rounding step. It does not bound
-every reduction, reconstruction or downstream layer. Any non-finite transform,
-failed scale check or non-finite output falls back to ordinary convolution.
+Each transformed channel dot receives two scale checks. For output channel `o`,
+let `p[c]` be the product of the largest absolute transformed filter coefficient at
+`(o,c)` and the largest absolute transformed input at channel `c`. The nine-projection
+path uses the untransformed taps and inputs. Count the nonzero `p[c]` as `n`. A
+zero product cannot introduce rounding into a finite partial sum. With F32 unit
+roundoff `u = 2^-24` and `γ = n u / (1 − n u)`, require
+
+```text
+γ max_c p[c]  ≤ 3e-5
+γ sum_c p[c]  ≤ 1/512
+```
+
+The first test screens the propagation of one dominant contribution through
+the entire reduction. For instance, a dot starting at 400 can lose 255 terms of
+size `2^-17` before the decoder cancels the 400. An estimate for one rounding
+operation accepts it. The first test above rejects it. The second test also limits
+the combined rounding allowance when many channels contribute at similar scales.
+These are conservative scale checks on the channel reduction. They do not bound
+the final error after input and filter transforms, reconstruction, or later layers.
+Non-finite transforms, failed checks and non-finite outputs return to ordinary convolution.
 The unmodified graph remains the reference for training, mixed precision and GPU.
 
 Run `RAYON_NUM_THREADS=8 cargo bench -p folo-core --bench up2x` in release mode and
@@ -497,27 +515,28 @@ counts channel dot products per four coarse sites.
 
 | In → out | Coarse grid | Direct, 8 | Shared, 8 | Speedup | Direct, 1 | Shared, 1 | Speedup | Products |
 |---|---|---:|---:|---:|---:|---:|---:|---:|
-| 192 → 128 | 8×8 | 224.0 | 79.9 | 2.80× | 858.3 | 271.9 | 3.16× | 36 |
-| 128 → 96 | 16×16 | 275.9 | 122.8 | 2.25× | 1582.8 | 463.6 | 3.41× | 25 |
-| 96 → 64 | 32×32 | 612.5 | 226.6 | 2.70× | 3175.6 | 1013.4 | 3.13× | 25 |
-| 192 → 128 | 12×40 | 969.1 | 357.3 | 2.71× | 5757.6 | 1800.2 | 3.20× | 36 |
-| 128 → 96 | 24×80 | 2186.9 | 706.4 | 3.10× | 11929.0 | 3277.1 | 3.64× | 25 |
-| 96 → 64 | 48×160 | 4112.0 | 1602.4 | 2.57× | 25528.1 | 7922.6 | 3.22× | 25 |
-| 256 → 128 | 12×20 | 634.1 | 249.4 | 2.54× | 3945.3 | 1122.9 | 3.51× | 36 |
-| 192 → 128 | 24×80 | 3889.1 | 1176.7 | 3.31× | 25933.0 | 5550.1 | 4.67× | 25 |
-| 128 → 96 | 48×160 | 7729.8 | 2733.4 | 2.83× | 50512.5 | 13654.9 | 3.70× | 25 |
-| 96 → 64 | 96×320 | 16143.2 | 6126.0 | 2.64× | 104533.4 | 30954.3 | 3.38× | 25 |
-| 192 → 128 | 18×32 | 1136.7 | 355.9 | 3.19× | 7146.9 | 1718.6 | 4.16× | 25 |
-| 128 → 96 | 36×64 | 2237.2 | 776.3 | 2.88× | 14413.4 | 4207.9 | 3.43× | 25 |
-| 96 → 64 | 72×128 | 4526.9 | 1908.1 | 2.37× | 30386.4 | 9603.2 | 3.16× | 25 |
-| 128 → 64 | 40×80 | 2211.3 | 744.6 | 2.97× | 14390.6 | 4028.9 | 3.57× | 25 |
-| 64 → 32 | 80×160 | 2452.3 | 1274.4 | 1.92× | 15395.2 | 5791.3 | 2.66× | 36 |
+| 192 → 128 | 8×8 | 197.0 | 116.9 | 1.69× | 846.1 | 303.4 | 2.79× | 36 |
+| 128 → 96 | 16×16 | 276.4 | 143.4 | 1.93× | 1547.7 | 458.5 | 3.38× | 25 |
+| 96 → 64 | 32×32 | 559.8 | 253.5 | 2.21× | 3130.3 | 1002.5 | 3.12× | 25 |
+| 192 → 128 | 12×40 | 879.4 | 377.3 | 2.33× | 5630.8 | 1749.5 | 3.22× | 36 |
+| 128 → 96 | 24×80 | 2030.5 | 663.1 | 3.06× | 11385.4 | 3248.9 | 3.50× | 25 |
+| 96 → 64 | 48×160 | 3777.7 | 1470.9 | 2.57× | 23911.6 | 7367.0 | 3.25× | 25 |
+| 256 → 128 | 12×20 | 623.8 | 277.5 | 2.25× | 3829.6 | 1153.0 | 3.32× | 36 |
+| 192 → 128 | 24×80 | 3957.1 | 1117.8 | 3.54× | 22511.3 | 5628.0 | 4.00× | 25 |
+| 128 → 96 | 48×160 | 7387.0 | 2595.1 | 2.85× | 48128.5 | 13118.8 | 3.67× | 25 |
+| 96 → 64 | 96×320 | 14855.2 | 5468.1 | 2.72× | 97948.9 | 31335.2 | 3.13× | 25 |
+| 192 → 128 | 18×32 | 1007.8 | 349.3 | 2.89× | 6835.7 | 2128.4 | 3.21× | 25 |
+| 128 → 96 | 36×64 | 1895.4 | 699.4 | 2.71× | 13447.5 | 4036.3 | 3.33× | 25 |
+| 96 → 64 | 72×128 | 4143.1 | 1725.0 | 2.40× | 29007.0 | 9323.9 | 3.11× | 25 |
+| 128 → 64 | 40×80 | 2039.9 | 685.0 | 2.98× | 13145.9 | 3752.2 | 3.50× | 25 |
+| 64 → 32 | 80×160 | 2260.1 | 1200.2 | 1.88× | 15657.6 | 6085.2 | 2.57× | 36 |
 
 Across these synthetic checks the peak absolute difference was 4.11e-6. The benchmark
 fails at 3e-5. This tolerance applies to these inputs.
 
-The previous Omni decoder already used nine projections. A separate ablation kept
-the new packing, caching and guards while replacing `Grid::pairs()` with `false`.
+The previous Omni decoder already used nine projections. An earlier ablation used
+the single-roundoff screen, before the channel-count checks above. It kept the same
+packing and cache in both builds while replacing `Grid::pairs()` with `false`.
 Over the 11 shapes eligible for pairing, the paired route won all 11 comparisons
 on one worker and eight on eight workers. The largest parallel loss was 122.8 µs
 against 117.2 µs at 128 → 96 and 16×16. The 96 → 64 projection at 96×320 took

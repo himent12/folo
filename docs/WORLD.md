@@ -804,29 +804,27 @@ The three upsampling stages now share a [nearest-neighbor decoder](CORE.md#neare
 Omni. They use the original weights and skip connections. DiT has no such stages.
 
 Measured against `b32fe5441` using the [CPU game protocol](#cpu-game-rollouts), with both revisions
-using cached residual filters. The table reports the median of 12 process medians,
+using cached residual filters. The table reports the median of six process medians,
 in milliseconds per frame with one Euler step. Each process timed seven 16-frame windows
 after the check window. The same eight performance cores ran each pair in alternating order.
 
 | Simulator | Previous | Shared decoder | Speedup | Faster pairs | Peak frame error | Frame RMSE |
 |---|---:|---:|---:|---:|---:|---:|
-| Shooter | 8.784 | 9.291 | 0.95× | 2/12 | 0 | 0 |
-| Pong | 9.105 | 8.347 | 1.09× | 10/12 | 1.16e-3 | 6.56e-6 |
-| Arena | 8.621 | 7.927 | 1.09× | 11/12 | 2.55e-4 | 1.70e-6 |
-| Breakout | 8.455 | 7.612 | 1.11× | 10/12 | 1.05e-4 | 6.16e-7 |
+| Shooter | 7.625 | 7.986 | 0.95× | 2/6 | 0 | 0 |
+| Pong | 7.895 | 6.592 | 1.20× | 6/6 | 1.16e-3 | 6.56e-6 |
+| Arena | 6.927 | 6.564 | 1.06× | 5/6 | 2.55e-4 | 1.70e-6 |
+| Breakout | 6.860 | 6.530 | 1.05× | 5/6 | 1.05e-4 | 6.16e-7 |
 
 The numerical comparison uses eight 16-frame windows per game. The peak first-frame
 difference was 2.62e-6 in `[-1,1]`. The largest absolute change to a game's mean PSNR
 was 1.01e-5 dB. In a separate 64-frame check with guidance 2 and two Euler
 steps the peak frame difference was 4.08e-5. Shooter gave bit-identical outputs
-in both comparisons. Its timing gives an indication of run-to-run variation.
+in both comparisons. The timing change on this control suggests some run-to-run variability.
 
-The U-Net was faster in 31 of 36 pairs. Shooter ran about 6% slower despite
-bypassing this decoder, with only two wins. The first four Shooter pairs showed
-a 10% slowdown. The table retains those and adds eight more pairs per game.
-Process placement within the pinned set, machine load and differences between
-builds can all affect latency. This comparison does not identify the cause of
-the change in the control.
+The U-Nets were faster in 16 of 18 process pairs. Before the cumulative rounding checks,
+the same three models won 31 of 36 pairs. The DiT control ran about 6% slower
+in that earlier series despite bypassing the decoder. The full dumps agreed byte for byte across all
+576 simulated steps between the two versions of the scale checks.
 
 ## Benchmarks (RTX 4080 SUPER)
 

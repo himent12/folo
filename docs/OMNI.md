@@ -243,24 +243,25 @@ Times are milliseconds per frame. Most of each rollout runs outside the decoder.
 
 | Model | Euler steps | Previous | Shared decoder | Speedup | Faster pairs | Peak frame error | Relative feature L2 |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| court | 1 | 49.09 | 48.29 | 1.02× | 3/6 | 1.56e-6 | 4.42e-7 |
-| court | 4 | 144.29 | 145.94 | 0.99× | 3/6 | 3.34e-6 | 5.23e-7 |
-| motionfit | 1 | 56.00 | 57.44 | 0.97× | 1/6 | 0 | 0 |
-| motionfit | 4 | 174.28 | 178.69 | 0.98× | 3/6 | 0 | 0 |
-| widefit | 1 | 176.09 | 164.25 | 1.07× | 6/6 | 1.79e-6 | 8.01e-7 |
-| widefit | 4 | 684.63 | 549.19 | 1.25× | 6/6 | 4.83e-6 | 9.68e-7 |
+| court | 1 | 40.86 | 40.32 | 1.01× | 4/6 | 1.56e-6 | 4.42e-7 |
+| court | 4 | 124.39 | 122.42 | 1.02× | 5/6 | 3.34e-6 | 5.23e-7 |
+| motionfit | 1 | 49.30 | 48.73 | 1.01× | 4/6 | 0 | 0 |
+| motionfit | 4 | 151.64 | 149.56 | 1.01× | 6/6 | 0 | 0 |
+| widefit | 1 | 155.41 | 143.02 | 1.09× | 6/6 | 1.79e-6 | 8.01e-7 |
+| widefit | 4 | 613.43 | 484.25 | 1.27× | 6/6 | 4.83e-6 | 9.68e-7 |
 
 Peak frame error is the maximum absolute difference in `[-1,1]` over the first paired
 three-frame dumps. Feature error compares the concatenated future pyramid outputs.
-The largest change to a raw solver endpoint was 4.83e-6.
+The largest change to a raw solver endpoint was 4.83e-6. The auxiliary outputs
+changed by at most 6.85e-7.
 
 At 640×192 the last decoder stage has 64 output channels on a 96×320 coarse
 grid. Nine full projection planes would take 67.5 MiB, exceeding the previous
-64 MiB cap. The shared implementation uses strips at that size. Widefit was
-faster in all six process pairs at each solver setting. Results on smaller
-models were mixed. Court split the pairs evenly. Motionfit was about 2.5%
-slower at both step counts. Its frames and feature maps matched bitwise.
-The auxiliary outputs changed by at most 6.86e-7.
+64 MiB cap. The shared implementation uses strips at that size.
+Widefit was faster in all six pairs at both step counts.
+Court and Motionfit changed by less than 2% in these runs. Earlier measurements
+with a single-roundoff screen gave a 2.5% slowdown on Motionfit. Both sets
+of measurements suggest a small effect in either direction on these two models.
 
 A second comparison reused each starting context for 24 autoregressive frames.
 Peak absolute RGB differences across both Euler settings were 3.07e-4 on Court,
@@ -270,17 +271,24 @@ implementation as reference. They do not measure accuracy against future video.
 The standalone `future_pyramid` benchmark compares Nano d4 adapter outputs with an
 explicit upsample followed by convolution. To isolate the effect of sharing, compare
 the optimized column from each revision. Times below are milliseconds per full adapter,
-using the median of four process medians of 21 alternating pairs on the same machine.
+using the median of six process medians of 21 alternating pairs on the same machine.
+A third build kept the same arithmetic and rounding checks while processing images one
+at a time. The six process groups span all six launch orders of the three builds.
 
 | Batch and image | Previous, 8 | Shared, 8 | Speedup | Previous, 1 | Shared, 1 | Speedup |
 |---|---:|---:|---:|---:|---:|---:|
-| B=1 256×256 | 0.544 | 0.491 | 1.11× | 1.248 | 1.075 | 1.16× |
-| B=1 512×288 | 0.930 | 0.705 | 1.32× | 2.558 | 2.133 | 1.20× |
-| B=1 640×384 | 1.313 | 0.979 | 1.34× | 4.194 | 3.630 | 1.16× |
-| B=4 512×288 | 2.407 | 2.461 | 0.98× | 9.744 | 8.673 | 1.12× |
+| B=1 256×256 | 0.531 | 0.472 | 1.13× | 1.151 | 1.073 | 1.07× |
+| B=1 512×288 | 0.839 | 0.659 | 1.27× | 2.325 | 2.019 | 1.15× |
+| B=1 640×384 | 1.087 | 0.957 | 1.14× | 3.773 | 3.542 | 1.07× |
+| B=4 512×288 | 2.018 | 1.752 | 1.15× | 9.698 | 8.258 | 1.17× |
+
+At batch four and eight workers the serial image loop took 2.287 ms per batch,
+compared with 1.752 ms when samples shared the scratch budget. The single-image
+forecast and operator timings above were taken before this scheduling change.
+They use the same per-image code.
 
 Peak absolute and relative L2 errors against explicit convolution were approximately
-3.815e-6 and 5.519e-7 respectively across both revisions and both worker counts.
+3.815e-6 and 5.519e-7 respectively across the three builds and both worker counts.
 These tests check numerical stability on the inputs shown. Longer forecasts
 or other weights can amplify rounding differences.
 
