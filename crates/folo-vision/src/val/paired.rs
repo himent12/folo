@@ -1,7 +1,7 @@
 //! Retain postprocessed detections of one batch while its other views arrive.
 //! No dataset-wide prediction cache or unbounded device queue.
 
-use folo_data::ImageMeta;
+use folo_data::{Batch, ImageMeta};
 use rayon::prelude::*;
 
 use super::unmap_box;
@@ -9,6 +9,34 @@ use crate::error::{Error, Result};
 use crate::metrics::Truth;
 use crate::nms::{Detection, NmsConfig};
 use crate::tta::paired::{LIMIT, ViewPair, ViewSet};
+
+// Only the pixel tensor is compacted. The join needs every metadata row
+// to check image identity and scatter the detections back to source order.
+pub(super) fn select_pixels(batch: &mut Batch, keep: &[bool]) -> Result<()> {
+    fn compact<T: Copy>(data: &mut Vec<T>, keep: &[bool]) -> Result<usize> {
+        if keep.is_empty() || data.is_empty() || !data.len().is_multiple_of(keep.len()) {
+            return Err(Error::Dataset("adaptive view missing host pixels".into()));
+        }
+        let stride = data.len() / keep.len();
+        let mut dst = 0;
+        for (src, &selected) in keep.iter().enumerate() {
+            if selected {
+                if dst != src {
+                    data.copy_within(src * stride..(src + 1) * stride, dst * stride);
+                }
+                dst += 1;
+            }
+        }
+        data.truncate(dst * stride);
+        Ok(dst)
+    }
+    batch.shape[0] = if batch.images_u8.is_empty() {
+        compact(&mut batch.images, keep)?
+    } else {
+        compact(&mut batch.images_u8, keep)?
+    };
+    Ok(())
+}
 
 pub(super) struct Predicted {
     pub(super) dets: Vec<Vec<Detection>>,
@@ -139,6 +167,31 @@ mod tests {
         for b in [out.dets[0][0].bbox, out.truths[0][0].bbox] {
             for (x, y) in b.to_array().into_iter().zip([1., 0., 2., 7.]) {
                 assert!((x - y).abs() < 1e-5);
+            }
+        }
+    }
+
+    #[test]
+    fn adaptive_selection_compacts_host_pixels_before_gpu_upload() {
+        for bytes in [true, false] {
+            let pixels: Vec<u8> = (0..30).collect();
+            let mut batch = Batch {
+                shape: [5, 3, 1, 2],
+                images: if bytes { vec![] } else { pixels.iter().copied().map(f32::from).collect() },
+                images_u8: if bytes { pixels } else { vec![] },
+                meta: (0..5)
+                    .map(|index| ImageMeta { index, orig_size: [2, 1], ratio: [1.; 2], pad: [0.; 2] })
+                    .collect(),
+                targets: vec![],
+            };
+            select_pixels(&mut batch, &[false, true, true, false, true]).unwrap();
+            assert_eq!(batch.shape, [3, 3, 1, 2]);
+            assert_eq!(batch.meta.iter().map(|m| m.index).collect::<Vec<_>>(), [0, 1, 2, 3, 4]);
+            let expected: Vec<u8> = (6..18).chain(24..30).collect();
+            if bytes {
+                assert_eq!(batch.images_u8, expected);
+            } else {
+                assert_eq!(batch.images, expected.into_iter().map(f32::from).collect::<Vec<_>>());
             }
         }
     }

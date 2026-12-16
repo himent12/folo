@@ -17,12 +17,13 @@ folo val --model "$MODEL" --data "$COCO" --device gpu:0 --batch 8 \
   --max-det 1000 --refine-pyramid --coco --save-json refined.json --json
 ```
 
-For the original four-view control, omit both refinement flags.
-See [selective inference](#selective-fourth-view) to run the last view
-only on selected images. The second and fourth
-canvases are mirrored. The four inputs cost 6.74 times the pixels of a
-single 640 square. The default stays single-view. The new flag requires
-`--pyramid-sizes`. It keeps your decoder, side order and thresholds. Other
+For the original four-view control, omit `--refine-pyramid` from these commands.
+To save work, replace it with [selective inference](#selective-fourth-view)
+to skip the fourth pass on some images or [choose a second view](#choosing-the-second-view)
+to run exactly two passes per image. The second and fourth canvases are
+mirrored. All four inputs together cost 6.74 times the pixels of a
+single 640 square. The default stays single-view. Each of these options
+requires `--pyramid-sizes` and keeps the decoder, side order and thresholds. Other
 models and sizes use the same parameters, so check the operating point
 on your own data. Use these scores to rank detections. For an estimate of the probability
 that an object is present, calibrate the scores on your own data.
@@ -301,8 +302,8 @@ three-view case is a change in the inputs seen by those networks.
 
 Prediction runs the final view only on selected images and restores
 input order. Validation can overlap the decision with the third pass.
-It still loads and prepares the fourth batch, then selects just the rows
-to send through the detector. The JSON summary reports
+It still loads and prepares the fourth batch on the host, then selects
+just the rows to upload and send through the detector. The JSON summary reports
 `adaptive_pyramid` and `refine_pyramid` as true plus `fourth_view_images`
 as a count. For per-image decisions in Rust see
 [the predictor and validation APIs](../VISION.md#four-image-views).
@@ -419,9 +420,15 @@ sum to the number of successful images. This mode conflicts with
 The [batch APIs](../VISION.md#four-image-views) group images by the
 selected side for inference and restore input order. Prediction resizes
 only the two selected views. Validation prepares four candidate input
-batches and runs only the selected rows of B, C and D after A returns.
-This needs a synchronization point and can split a large batch into
-three smaller ones. Pixel savings measure input to the model, excluding
+batches on the host. After A returns, it compacts the pixels of B, C
+and D in source order before GPU upload. An unused scale sends no pixels.
+For example, selecting two of eight 1,152 px images reduces that view's
+RGB byte input from 30.375 to 7.594 MiB and its F32 input tensor from
+121.5 to 30.375 MiB. These figures cover the inputs, excluding activations
+and any padding or allocator overhead.
+
+Validation waits for the decision and can split a large batch into three
+smaller ones. Pixel savings measure input to the model, excluding
 decoding, resizing, transfers and scheduling.
 
 ### How the two-pass rule was selected

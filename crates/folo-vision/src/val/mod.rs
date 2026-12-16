@@ -381,20 +381,24 @@ fn validate_views(
         let (mut source, dtype) = (crate::train::feed::batch_source(loader.epoch(0), device)?, model.dtype());
         let mut others = extra
             .into_iter()
-            .map(|(loader, mirror)| {
-                crate::train::feed::batch_source(loader.epoch(0), device).map(|source| (source, mirror))
+            .enumerate()
+            .map(|(index, (loader, mirror))| {
+                // The GPU feeder stages the entire batch ahead of time and recycles
+                // its host pixels. Keep optional views on the host until selection.
+                let stage_on = if index + 1 < fixed { device } else { Device::Cpu };
+                crate::train::feed::batch_source(loader.epoch(0), stage_on).map(|source| (source, mirror))
             })
             .collect::<Result<Vec<_>>>()?;
         let send = |mut batch: Batch,
-                    staged,
+                    staged: Option<folo_gpu::Staged>,
                     reflection: Option<ViewPair>,
                     first: bool,
                     mask: Option<&[bool]>|
          -> Result<bool> {
             let truths = if first { batch_truths(&batch) } else { Vec::new() };
             if let Some(selection) = mask {
-                if selection.len() != batch.meta.len() {
-                    return Err(Error::Dataset("adaptive pyramid batch length mismatch".into()));
+                if selection.len() != batch.meta.len() || selection.len() != batch.len() {
+                    return Err(Error::Dataset("adaptive view batch length mismatch".into()));
                 }
                 if !selection.iter().any(|&keep| keep) {
                     return Ok(tx
@@ -408,19 +412,11 @@ fn validate_views(
                         })
                         .is_ok());
                 }
+                debug_assert!(staged.is_none());
+                paired::select_pixels(&mut batch, selection)?;
             }
             let x =
                 crate::train::feed::load_batch_tensor(gpu_ctx.as_ref(), device, &mut batch, staged, dtype)?;
-            let x = if let Some(selection) = mask
-                && !selection.iter().all(|&keep| keep)
-            {
-                let indices: Vec<_> =
-                    selection.iter().enumerate().filter_map(|(i, &keep)| keep.then_some(i as u32)).collect();
-                let indices = Tensor::from_slice(&indices, [indices.len()])?.to_device(device)?;
-                x.index_select(0, &indices)?
-            } else {
-                x
-            };
             let x = match reflection {
                 Some(p) => p.reflect_input(x)?,
                 None => x,
