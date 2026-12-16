@@ -759,6 +759,45 @@ actions on both revisions and no ground truth after reset. Different training ru
 targets may give different fingerprints. The [standalone attention benchmark](CORE.md#eight-query-self-attention)
 needs no checkpoint.
 
+### CPU flow blocks
+
+World and Omni share a native F32 inference path for the residual blocks. Both normalizations
+use [row-wise conditioned normalization](CORE.md#conditioned-normalization-on-cpu). Large
+3×3 convolutions also reuse Winograd F(4×4) filter transforms across evaluations and frames.
+The second convolution adds the residual in place on its own output. The encoder skip stays
+available to later blocks. The same shape and overflow guards apply as in the
+[Omni CPU forecast](OMNI.md#cpu-inference-in-the-flow-loop). Cached filters cost memory and
+change rounding. The DiT uses the AdaLN path without these convolutions. Gradients, lower
+precision, GPU and WebAssembly keep their respective original implementations.
+
+Use the [CPU rollout protocol](#cpu-game-rollouts) and checkpoint hashes above. The following
+figures compare against `f530919c6` with eight-query attention already enabled. They come from a new
+series of alternating process pairs on the same eight performance cores. Machine load differed
+between series. Compare within each table. Numbers are milliseconds per frame at one Euler step.
+
+| Simulator | Previous | Shared blocks | Speedup | Faster pairs | Peak frame error | Frame RMSE |
+|---|---:|---:|---:|---:|---:|---:|
+| Shooter | 9.336 | 9.254 | 1.01× | 2/4 | 0 | 0 |
+| Pong | 10.958 | 8.824 | 1.24× | 4/4 | 6.44e-4 | 4.20e-6 |
+| Arena | 11.062 | 8.773 | 1.26× | 4/4 | 3.00e-4 | 2.65e-6 |
+| Breakout | 10.907 | 8.620 | 1.27× | 4/4 | 2.22e-4 | 1.00e-6 |
+
+Pong, Arena and Breakout improved in all twelve process pairs. The Transformer results overlap.
+On the one-step runs the first frame differed by at most 3.22e-6 in the pixel range `[-1,1]`.
+The peak below 6.44e-4 on Pong after repeated predictions is about 0.082 of an 8-bit level
+before quantization. Mean 16-frame PSNR against the simulator changed by less than 0.000006 dB
+per game. In a separate 64-step check with guidance 2 and two Euler steps, the peak frame
+difference was 3.28e-5 on Pong. All compared Shooter outputs were bit-identical in both checks.
+Longer trajectories and different weights can amplify rounding differences.
+
+To check drift, use the same version of `benches/feedback.rs` on both revisions. Set
+`FOLO_BENCH_CPU_CHECK=8` and `FOLO_BENCH_CPU_DUMP` to a different new file for each revision.
+The benchmark writes the validation frames in window, step, channel, row, column order as
+little-endian F32 before starting the timer. Compare both files elementwise, subtracting in F64.
+The table reports the maximum absolute difference and the square root of the mean squared
+difference over all 128 frames per game. The timing runs used `FOLO_BENCH_CPU_CHECK=1` without
+the dump option.
+
 ## Benchmarks (RTX 4080 SUPER)
 
 Post-fusion numbers below were measured on **NVIDIA GeForce RTX 4080 SUPER** (Vulkan, `shader_f16 = true`,

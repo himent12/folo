@@ -543,6 +543,49 @@ cache-sized part.
 the global pool) with the caller's grad mode and autocast state. CPU forwards and predictions use it so their many
 parallel kernels start inside a pool instead of each waking one from outside.
 
+### Conditioned normalization on CPU
+
+Native F32 inference partitions the activation buffer into complete groups or token rows.
+A worker copies its tile into the output, releases the read lock, computes the usual LayerNorm
+statistics, then overwrites its own rows. This keeps the large activation copy parallel and avoids
+separate broadcast tensors and saved statistics. A strided activation uses a serial gather. The
+small parameters are copied together before dispatch.
+
+An identity marker in the derived cache of the storage spans the parameter copy and every tile read.
+Writes invalidate the marker under the exclusive lock. This also covers aliased coefficients and
+a writer that already advanced the public tensor version before waiting for a lock. A contended
+read, eviction or invalidation discards the partial output and selects the ordinary path. No tile
+read lock spans work submitted to Rayon.
+
+For standardized data `z`, the operations
+before GELU are `((z * gamma + beta) * (1 + scale)) + shift`. The first normalization in an AdaGN
+block omits the two modulation terms. Keeping the affine and sample-specific steps in that order
+preserves the intermediate rounding. Non-affine AdaLN uses `z * (1 + scale) + shift` per feature.
+The reduction keeps the F64 retry for extreme magnitudes.
+
+The [implementation](../crates/folo-core/src/cpu/norm/conditioned.rs) applies under `no_grad`
+from 4,096 elements. Large single-group inputs and single-token AdaLN inputs retain the composite
+path, as do partial pairs of modulation inputs. GroupNorm requires both affine parameters and GELU.
+The GPU, WebAssembly, reduced-precision and gradient-recording paths retain their existing kernels.
+
+Run `RAYON_NUM_THREADS=8 cargo bench -p folo-core --bench conditioned` for a seeded comparison
+against the individual tensor operations, and repeat with one worker. Median microseconds per call
+on the i7-14700KF performance cores, 17 alternating pairs of 32 calls per shape.
+
+| Operation and shape | One worker, explicit | Combined | Speedup | Eight workers, explicit | Combined | Speedup |
+|---|---:|---:|---:|---:|---:|---:|
+| AdaGN 1×64×64×64 + GELU | 570.59 | 440.52 | 1.30× | 159.79 | 138.44 | 1.15× |
+| AdaGN 4×128×32×32 + GELU | 1155.16 | 892.36 | 1.29× | 264.97 | 182.20 | 1.45× |
+| AdaGN 1×64×96×320 + GELU | 5138.74 | 3424.69 | 1.50× | 1122.69 | 697.52 | 1.61× |
+| AdaGN 1×256×8×8 + GELU | 32.90 | 27.08 | 1.21× | 34.27 | 27.74 | 1.24× |
+| AdaLN 1×256×256 | 41.82 | 26.55 | 1.58× | 17.11 | 8.54 | 2.00× |
+| AdaLN 4×256×256 | 142.88 | 96.00 | 1.49× | 40.29 | 19.28 | 2.09× |
+| AdaLN 1×1024×384 | 194.89 | 142.87 | 1.36× | 50.43 | 24.68 | 2.04× |
+
+The benchmark checks every result bit against the composite operation before timing. All seven
+shapes matched on both worker counts. The convolutional rows use eight groups. The transformer
+rows use strided views of the conditioning matrix.
+
 ### Eight-query self-attention
 
 The native [attention kernel](../crates/folo-core/src/cpu/attention.rs) assigns one query to each of
@@ -570,7 +613,7 @@ Both attention and packed preparation take snapshots before they launch parallel
 uses `12 B H N D` bytes for a complete F32 QKV snapshot, or 768 KiB at 1 × 4 × 256 × 64. These
 stages run in sequence. The snapshots give every task stable input even if a different worker
 subsequently updates a tensor. A worker can run a waiting writer while stealing work, so all read
-locks are released before parallel execution. The buffers return to the CPU pool on drop.
+locks in these F32 kernels are released before parallel execution. Input casts are separate. The buffers return to the CPU pool on drop.
 
 Run `RAYON_NUM_THREADS=8 cargo bench -p folo-core --bench attention` and repeat with `1`. These
 are i7-14700KF medians in milliseconds from nine alternating pairs on the performance cores.

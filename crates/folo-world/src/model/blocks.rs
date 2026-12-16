@@ -363,6 +363,55 @@ pub struct AdaGnResBlock {
     pub skip: Option<Conv2d>,
 }
 
+// Use the same guarded 4×4 Winograd tile for World and Omni. The 2×2
+// kernel lacks the transformed-weight overflow fallback. Check the actual
+// layer and activation, since callers can replace individual public layers.
+#[cfg(not(target_arch = "wasm32"))]
+fn tiled_residual_conv(conv: &Conv2d, x: &Tensor) -> bool {
+    if folo_core::is_grad_enabled() || !x.device().is_cpu() || x.dtype() != DType::F32 {
+        return false;
+    }
+    let [_, c, h, w] = x.dims() else { return false };
+    let cfg = conv.config();
+    let standard = (cfg.kernel, cfg.stride, cfg.padding, cfg.dilation, cfg.groups) == (3, 1, 1, 1, 1);
+    standard
+        && *h >= 24
+        && *w >= 24
+        && h.saturating_mul(*w) >= 1024
+        && (32..=1024).contains(c)
+        && (64..=1024).contains(&cfg.out_channels)
+        && conv.weight.dims() == [cfg.out_channels, *c, 3, 3]
+        && conv.weight.dtype() == DType::F32
+        && conv.weight.device().is_cpu()
+        && conv
+            .bias
+            .as_ref()
+            .is_none_or(|b| b.dtype() == DType::F32 && b.device().is_cpu() && b.dims() == [cfg.out_channels])
+}
+
+fn residual_conv(conv: &Conv2d, x: &Tensor, skip: Option<&Tensor>) -> Result<Tensor> {
+    let bias = conv.bias.as_ref();
+    let p = conv.config().params();
+    #[cfg(not(target_arch = "wasm32"))]
+    if tiled_residual_conv(conv, x) {
+        let y = x.conv2d_act(&conv.weight, bias, &p, None)?;
+        if let Some(skip) = skip {
+            // Only the freshly allocated convolution result is writable.
+            // A mismatched skip still gets the usual shape validation below.
+            if skip.dims() == y.dims() && skip.device() == y.device() && skip.dtype() == y.dtype() {
+                y.add_assign(skip)?;
+                return Ok(y);
+            }
+        } else {
+            return Ok(y);
+        }
+    }
+    match skip {
+        Some(r) => Ok(x.conv2d_add(&conv.weight, bias, r, &p)?),
+        None => Ok(conv.forward(x)?),
+    }
+}
+
 impl AdaGnResBlock {
     /// Construct an [`AdaGnResBlock`] with `groups` GroupNorm groups and `cond_dim` FiLM conditioning.
     pub fn new(in_ch: usize, out_ch: usize, cond_dim: usize, groups: usize, rng: &mut Rng) -> Result<Self> {
@@ -392,7 +441,7 @@ impl AdaGnResBlock {
         project: impl FnOnce() -> Result<(Tensor, Tensor)>,
     ) -> Result<Tensor> {
         let h = self.norm1.forward_act(x, NormAct::Gelu)?;
-        let h = self.conv1.forward(&h)?;
+        let h = residual_conv(&self.conv1, &h, None)?;
         let (scale, shift) = project()?;
         let h = self.norm2.forward_film_act(&h, Some(&scale), Some(&shift), NormAct::Gelu)?;
         let res = match &self.skip {
@@ -400,8 +449,7 @@ impl AdaGnResBlock {
             None => x.clone(),
         };
         let res = match_dtype(&res, h.dtype())?;
-        let p = self.conv2.config().params();
-        Ok(h.conv2d_add(&self.conv2.weight, self.conv2.bias.as_ref(), &res, &p)?)
+        residual_conv(&self.conv2, &h, Some(&res))
     }
 }
 

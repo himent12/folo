@@ -4,6 +4,8 @@
 //! `(outer, d)`-only block partition with pairwise [`col_sum_slice`] tree reduction for parameter gradients
 //! (`dweight`, `dbias`), guaranteeing bitwise reproducibility across rayon thread counts.
 
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) mod conditioned;
 mod rms;
 #[cfg(test)]
 mod tests;

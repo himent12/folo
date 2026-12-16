@@ -59,6 +59,12 @@ impl Tensor {
             return self.layer_norm(weight, bias, eps);
         }
 
+        #[cfg(not(target_arch = "wasm32"))]
+        if let (None, None, Some(s), Some(t)) = (weight, bias, scale, shift)
+            && let Some(y) = crate::cpu::conditioned::adaln(self, s, t, eps)?
+        {
+            return Ok(y);
+        }
         let b = self.backend()?;
         let mut ts: SmallVec<[&Tensor; 5]> = smallvec::smallvec![self];
         let (wi, bi, sci, shi) = (
