@@ -2,7 +2,7 @@
 //! between adjacent input sites appears twice in the expanded result.
 
 use super::winograd::try_transform_weights_g;
-use crate::cpu::gemm::{MR, NR, gemm_packed_a_strided_b_serial};
+use crate::cpu::gemm::{MIN_SPLIT_K, MR, NR, gemm_packed_a_strided_b_serial};
 use crate::cpu::{PooledSlice, alloc_uninit, derived_key, f32s, recycle, snapshot_into};
 use crate::ops::with_views_of;
 use crate::{DType, Result, Tensor};
@@ -38,7 +38,9 @@ pub fn try_project_up2x(x: &Tensor, weight: &Tensor, bias: Option<&Tensor>) -> R
     let area = h.saturating_mul(w);
     let sites = b.saturating_mul(o).saturating_mul(area);
     if b == 0
-        || c == 0
+        // A split-K GEMM can materialize several additional copies of
+        // the projected planes. Keep those reductions off this path.
+        || !(1..MIN_SPLIT_K).contains(&c)
         || o == 0
         || c != *cw
         || !(64..=FLOAT_LIMIT).contains(&area)
@@ -592,6 +594,25 @@ mod tests {
         // The nine-plane path has channel reductions too.
         let odd = x.narrow(3, 0, 15)?;
         assert!(try_project_up2x(&odd, &w, None)?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn split_k_product_buffers_cannot_exceed_the_projection_budget() -> Result<()> {
+        let _guard = no_grad();
+        // Eight 8 MiB shares. The 62 * 9 planes per image fit on their
+        // own, but the split-K partial sums would exceed each share.
+        let zero = Tensor::zeros([1]);
+        let x = zero.broadcast_to([8, 8192, 16, 16])?;
+        let w = zero.broadcast_to([62, 8192, 3, 3])?;
+        assert!(try_project_up2x(&x, &w, None)?.is_none());
+
+        // Check both sides of the decision with a small nine-tap grid.
+        for c in [MIN_SPLIT_K - 1, MIN_SPLIT_K] {
+            let x = zero.broadcast_to([1, c, 8, 8])?;
+            let w = zero.broadcast_to([1, c, 3, 3])?;
+            assert_eq!(try_project_up2x(&x, &w, None)?.is_some(), c < MIN_SPLIT_K);
+        }
         Ok(())
     }
 

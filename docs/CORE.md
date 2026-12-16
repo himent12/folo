@@ -460,7 +460,10 @@ coordinates here follow from the zero insertion and repetition in this decoder.
 The [stride-two encoder](#stride-two-inference-on-folo-n) uses a different identity.
 
 The evaluator uses native F32 only under `no_grad`. It checks the CPU device, filter and
-bias shapes, the input channel count and the coarse spatial extent. Grids below 64 coarse sites,
+bias shapes, the input channel count and the coarse spatial extent. At 2,048 input
+channels or more it returns to the ordinary operator before packing weights or copying
+inputs. This excludes split-K GEMMs whose extra partial products could exceed a
+sample's share of the transform budget. Grids below 64 coarse sites,
 batches larger than one with over 64 MiB of nine-plane projections, oversized operands
 and unsupported types return to the existing operator. An eligible small or odd grid uses the
 [nine-tap projection](OMNI.md#coarse-projections-for-2-decoder-stages) after the filter is
