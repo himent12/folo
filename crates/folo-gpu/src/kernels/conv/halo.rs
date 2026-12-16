@@ -1,5 +1,9 @@
-//! Direct 3×3 inference on a 2×32 pixel strip, with one halo shared by 32 output channels.
-//! Keep the implicit GEMM's exact K chunks, but add their partials locally in registers.
+//! Direct 3×3 inference. A workgroup shares a patch including its halo, then
+//! combines the implicit GEMM's exact K chunks in registers.
+
+#[cfg(test)]
+mod detector_tests;
+mod shader;
 
 use std::fmt::Write as _;
 
@@ -10,6 +14,37 @@ use crate::kernels::gemm::{GemmDesc, TileConfig};
 use crate::kernels::pooling::Window2d;
 use crate::pipeline::{Access, KernelDef, Params, Source, Spec};
 use crate::{DType, UnaryOp};
+
+#[derive(Clone, Copy)]
+struct Strip {
+    // Geometry in output space. Each invocation writes one four-pixel
+    // vector for each of its 'lanes' output channels.
+    rows: usize,
+    cols: usize,
+    channels: usize,
+    lanes: usize,
+    stride: usize,
+    rgb: bool,
+}
+
+const FLOW: Strip = Strip { rows: 2, cols: 32, channels: 32, lanes: 4, stride: 1, rgb: false };
+
+// Fixed shapes keep the generator bounded, including for on-disk kernel lists.
+// 3×3 filters on RGB have 27 scalar taps. All other strips use 9 vectors
+// for each packet of four input channels.
+const RGB: u32 = 0;
+const DOWN: u32 = 1;
+const THIN: u32 = 2;
+const SMALL: u32 = 3;
+
+fn silu_strip(mode: u32) -> Strip {
+    match mode {
+        RGB => Strip { channels: 16, stride: 2, rgb: true, ..FLOW },
+        DOWN => Strip { rows: 4, cols: 8, stride: 2, ..FLOW },
+        THIN => Strip { rows: 4, cols: 16, channels: 8, ..FLOW },
+        _ => Strip { cols: 8, channels: 16, lanes: 2, ..FLOW },
+    }
+}
 
 pub(super) static HALO: KernelDef = KernelDef {
     name: "conv_halo",
@@ -23,9 +58,24 @@ pub(super) static HALO_RES: KernelDef = KernelDef {
     source: Source::Generated(|_| shader(true)),
 };
 
-// One packet contains all nine taps for four consecutive input channels.
-// Carry straight through the dot product until the *old* split planner's
-// boundary. A packet must never straddle one, including the last chunk.
+pub(super) static HALO_SILU: KernelDef = KernelDef {
+    name: "conv_halo_silu",
+    storage: &[Access::Read, Access::Read, Access::Read, Access::ReadWrite],
+    source: Source::Generated(|spec| shader::detector(silu_strip(spec.get_u32("MODE", SMALL)))),
+};
+
+fn partition(g: &GemmDesc, tile: TileConfig) -> (usize, usize) {
+    let groups = g.m.div_ceil(tile.bm as usize) * g.n.div_ceil(tile.bn as usize);
+    split::plan(tile.bk as usize, g.k, groups, 1, g.m * g.n, None)
+}
+
+// A packet must never straddle an ordinary K boundary, including
+// the last chunk. Reject uneven splits as well.
+fn packets(g: &GemmDesc, tile: TileConfig) -> Option<usize> {
+    let (parts, chunk) = partition(g, tile);
+    (chunk.is_multiple_of(36) && parts * chunk == g.k).then_some(chunk / 36)
+}
+
 fn packet_count(d: &Conv2dDesc, g: &GemmDesc, tile: TileConfig) -> Option<usize> {
     if d.n != 1
         || d.groups != 1
@@ -42,13 +92,51 @@ fn packet_count(d: &Conv2dDesc, g: &GemmDesc, tile: TileConfig) -> Option<usize>
     {
         return None;
     }
-    let groups = g.m.div_ceil(tile.bm as usize) * g.n.div_ceil(tile.bn as usize);
-    let (parts, chunk) = split::plan(tile.bk as usize, g.k, groups, 1, g.m * g.n, None);
-    (chunk.is_multiple_of(36) && parts * chunk == g.k).then_some(chunk / 36)
+    packets(g, tile)
 }
 
-// The caller checks all buffer extents and selects the ordinary tile first.
-// Bias is required. The skipped shapes use the same implicit GEMM as before.
+fn detector(d: &Conv2dDesc, g: &GemmDesc, tile: TileConfig) -> Option<(u32, usize)> {
+    let s = d.win.stride.0;
+    if d.n != 1
+        || d.groups != 1
+        || d.act != UnaryOp::Silu
+        || !matches!(s, 1 | 2)
+        || d.win != Window2d::square(3, s, 1)
+        || !g.b.offset.is_multiple_of(4)
+    {
+        return None;
+    }
+    let mode = match (s, d.c_in, d.c_out, g.n) {
+        (2, 3, 16, 16384..=393216) => RGB,
+        (2, 16, 32, 4096..=98304) | (2, 64, 64, 5184..=16384) => DOWN,
+        (1, 8, 16, 4096..=98304) | (1, 16, 8, 4096..=98304) => THIN,
+        (1, 16, 32, 960..=24576) | (1, 32, 16 | 32 | 64, 960..=24576) | (1, 64, 32 | 64, 1536..=12288) => {
+            SMALL
+        }
+        _ => return None,
+    };
+    let shape = silu_strip(mode);
+    // Require the complete footprint, including an even input at stride two.
+    // The axis limits also bound the dispatch grid on extreme aspect ratios.
+    if !d.h.is_multiple_of(shape.rows * s)
+        || !d.w.is_multiple_of(shape.cols * s)
+        || !(24..=1024).contains(&(d.h / s))
+        || !(32..=1024).contains(&(d.w / s))
+    {
+        return None;
+    }
+    let chunk = if shape.rgb {
+        if partition(g, tile) != (1, 27) {
+            return None;
+        }
+        1
+    } else {
+        packets(g, tile)?
+    };
+    Some((mode, chunk))
+}
+
+// The caller validates buffers and selects the ordinary tile first.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn try_dispatch(
     ctx: &GpuContext,
@@ -61,16 +149,26 @@ pub(super) fn try_dispatch(
     res: Option<&wgpu::Buffer>,
     y: &wgpu::Buffer,
 ) -> Result<bool> {
-    let Some(chunk) = packet_count(d, g, tile) else { return Ok(false) };
+    let spec = Spec::new().f16(d.dtype == DType::F16);
+    let (def, spec, shape, chunk) = if let Some(chunk) = packet_count(d, g, tile) {
+        (if res.is_some() { &HALO_RES } else { &HALO }, spec, FLOW, chunk)
+    } else if res.is_none()
+        && let Some((mode, chunk)) = detector(d, g, tile)
+    {
+        (&HALO_SILU, spec.u32("MODE", mode), silu_strip(mode), chunk)
+    } else {
+        return Ok(false);
+    };
     // A split GEMM may write back to an input only after all partials have
     // been computed. Do not turn that case into overlapping shader bindings.
     if y == x || y == weight || y == bias || res.is_some_and(|r| r == y) {
         return Ok(false);
     }
-    let params = Params::new().uz(d.h)?.uz(d.w / 4)?.uz(g.b.offset / 4)?.uz(d.c_in / 4)?.uz(chunk)?;
-    let groups = [(d.w / 32) as u32, (d.h / 2) as u32, (d.c_out / 32) as u32];
-    let spec = Spec::new().f16(d.dtype == DType::F16);
-    let kernel = ctx.kernel(if res.is_some() { &HALO_RES } else { &HALO }, spec)?;
+    let (h, w) = (d.h / shape.stride, d.w / shape.stride);
+    let packets = if shape.rgb { 1 } else { d.c_in / 4 };
+    let params = Params::new().uz(h)?.uz(w / 4)?.uz(g.b.offset / 4)?.uz(packets)?.uz(chunk)?;
+    let groups = [(w / shape.cols) as u32, (h / shape.rows) as u32, (d.c_out / shape.channels) as u32];
+    let kernel = ctx.kernel(def, spec)?;
     if let Some(r) = res {
         ctx.dispatch(&kernel, &[x, weight, bias, y, r], &params, groups)?;
     } else {
@@ -136,31 +234,7 @@ fn main(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_index
             workgroupBarrier();
 "#,
     );
-    // Unroll the four channels so all lane selectors are constants. Each
-    // contiguous triple of vectors gives three overlapping four-pixel rows.
-    for r in 0..12 {
-        let base = (r / 3) * 40 + (r % 3) * 10;
-        let _ = writeln!(
-            src,
-            "{{
-            let j = first + {base}u;
-            let mid = strip[j + 1u];
-            let left = vec4<f32>(strip[j].w, mid.xyz);
-            let right = vec4<f32>(mid.yzw, strip[j + 2u].x);"
-        );
-        for (col, pixels) in ["left", "mid", "right"].iter().enumerate() {
-            let tap = r * 3 + col;
-            for i in 0..4 {
-                let index = 8 * i * 9 + tap / 4;
-                let lane = tap % 4;
-                let _ = writeln!(
-                    src,
-                    "a{i} = fma(vec4<f32>(filter_tile[oc * 9u + {index}u][{lane}]), {pixels}, a{i});"
-                );
-            }
-        }
-        src.push_str("}\n");
-    }
+    shader::products(&mut src, FLOW);
     src.push_str("workgroupBarrier();\n}\n");
     // Preserve the ordinary assign-then-add reduction, including signed zeros.
     for i in 0..4 {

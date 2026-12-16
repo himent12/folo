@@ -922,6 +922,125 @@ fingerprints across both precisions, both games and all three schedules.
 Every timed step used plan replay. These tests address numerical
 agreement on those examples and latency on one GPU.
 
+#### Reusing rows in the image detector
+
+In FOLO-n, the first convolution has just three input channels and
+16 filters. One 2×32 output strip needs 64 overlapping 3×3 windows.
+At stride two those windows cover a 5×65 input patch in each color.
+The workgroup fetches 17 aligned vectors per row, sharing the same
+255 input vectors across all 16 filters. It loads the 27 scalar weights
+of each filter once. There is no need to pad the channel count to four.
+
+For four neighboring outputs, let `A, B, C` be three consecutive
+four-pixel vectors in an input row. The left, center and right taps
+at stride two use
+
+```text
+left   [A.w, B.y, B.w, C.y]
+center [B.x, B.z, C.x, C.z]
+right  [B.y, B.w, C.y, C.w]
+```
+
+One row of four results therefore needs three vector reads from the
+shared patch. The last tap ends on the final lane. At stride one the
+generator uses the [flow kernel's shifts](#sharing-image-rows-in-flow-models)
+instead. The flow shaders keep their original instructions.
+
+`conv/halo/shader.rs` generates four SiLU variants. Each thread handles
+one row of four pixels for two or four output channels. The footprint
+includes both the input and filter arrays in F32, even with F16 storage.
+The table gives the output tile per workgroup in rows × columns × filters.
+
+| Layer | Stride | Channels in → out | Tile | Threads | Shared bytes |
+|---|---:|---|---|---:|---:|
+| RGB stem | 2 | 3 → 16 | 2×32×16 | 64 | 5,808 |
+| Downsample | 2 | 16 → 32 or 64 → 64 | 4×8×32 | 64 | 7,488 |
+| Narrow bottleneck | 1 | 16 → 8 or 8 → 16 | 4×16×8 | 32 | 3,456 |
+| Other bottlenecks | 1 | Selected 16, 32 and 64 channel pairs | 2×8×16 | 32 | 3,328 |
+
+The selector in `conv/halo.rs` requires NVIDIA Vulkan, batch one, an
+ordinary inference plan, a biased ungrouped 3×3 convolution with SiLU,
+unit padding and dilation, and no residual. Earlier cooperative-matrix
+choices retain priority. The input offset must be four-element aligned,
+the output grid must fit complete tiles and the input dimensions must
+be even at stride two. A buffer that aliases the output rules this path
+out. The selector bounds the area separately for each channel pair.
+The 64 → 64 stride-two layer at 48×80 was slower in a preliminary run
+and stays on its previous path.
+
+The RGB stem requires one 27-term sum. The other shapes read four
+input channels per packet and use the original ordered F32 partials.
+If a split would cut a 36-term packet or shorten the last chunk, the
+implicit GEMM handles the layer. Bias and SiLU follow the last addition
+and precede the final storage cast.
+
+Run `cargo bench -p folo-gpu --bench halo` on the same NVIDIA Vulkan
+adapter for both revisions. For the parent, copy just the updated
+`benches/halo.rs` into the crate. Compare the **automatic** column.
+The adjacent timing in each build is a separate, gradient-enabled
+implicit GEMM control. The benchmark clears each output to NaNs before
+checking it, traces the selected path, disables tensor cores, and takes
+nine alternating pairs of 128 dispatches after eight warm-ups per side.
+
+The RTX 4080 SUPER ran the new and parent benchmarks in both orders.
+The table sums the per-shape medians across those two runs, in
+microseconds for one call of each shape. Each shape carries equal
+weight here, independent of its frequency in a model. The 22 selected
+shapes were faster in both precisions. The largest absolute difference
+from the implicit GEMM control was zero across all 42 shapes in both
+precisions, including 16 flow-model cases. The four image controls
+are 64 → 64 at stride two on 48×80 and 144×144, 32 → 32 on 52×52
+at stride one, and 128 → 128 on 40×40 at stride two.
+
+| Layer | Shapes | F32 parent | F32 strips | Ratio | F16 parent | F16 strips | Ratio |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| RGB | 3 | 79.00 | 41.08 | 1.92× | 82.90 | 38.84 | 2.13× |
+| Downsample | 5 | 267.10 | 162.01 | 1.65× | 265.39 | 158.88 | 1.67× |
+| Narrow | 6 | 169.75 | 51.01 | 3.33× | 184.94 | 48.17 | 3.84× |
+| Other | 8 | 113.39 | 87.64 | 1.29× | 115.89 | 80.17 | 1.45× |
+| All selected | 22 | 629.23 | 341.74 | 1.84× | 649.12 | 326.07 | 1.99× |
+| Image controls | 4 | 167.47 | 167.34 | 1.00× | 165.78 | 165.82 | 1.00× |
+
+**Trained detector.** Compare `folo predict` at batch one against
+the previous GPU path using the [COCO v6 checkpoint](notes/pyramid-readout.md).
+The reference CLI included four-view refinement from the working tree of
+#1184, before its CLI help and status corrections. Its GPU library matches
+`1aa5390019`. Both builds ran the same JSON inference options.
+Use the same GPU, eight Rayon workers on eight physical performance
+cores and `--device gpu:0 --precision f32 --conf 0.25 --json`, then repeat
+with `--precision f16`. For each row and precision, run six matched
+process pairs, alternating the first build. Sort COCO val2017 by
+filename. Start every invocation with the same eight warm-up images,
+then time one of six disjoint 64-image blocks from the remainder.
+Report the median of the six per-process medians in milliseconds.
+Each cell shows previous → strips. Wins count faster inference pairs.
+Total includes preprocessing and postprocessing, and excludes startup.
+
+| Mode | F32 inference | Wins | F32 total | F16 inference | Wins | F16 total |
+|---|---:|---:|---:|---:|---:|---:|
+| Default | 1.210 → 1.190 | 4/6 | 3.467 → 3.219 | 1.213 → 1.193 | 5/6 | 3.301 → 3.377 |
+| Rank | 1.299 → 1.274 | 4/6 | 3.499 → 3.378 | 1.378 → 1.346 | 4/6 | 3.788 → 3.842 |
+| Pair | 3.249 → 3.053 | 6/6 | 5.662 → 5.413 | 3.183 → 2.884 | 6/6 | 5.512 → 5.179 |
+| Four | 6.811 → 6.231 | 6/6 | 9.825 → 9.422 | 6.769 → 6.205 | 6/6 | 9.924 → 9.434 |
+| Refined | 6.831 → 6.281 | 6/6 | 10.244 → 9.714 | 6.793 → 6.112 | 6/6 | 10.257 → 9.108 |
+
+Default uses a single 640 px view. The other rows add
+`--score dfl-rank --fusion sebf --iou 0.78 --max-det 1000`.
+Rank uses one 640 px view. Pair adds `--paired-imgsz 960`.
+Four replaces the size flags with `--pyramid-sizes 576,640,832,1152`.
+Refined adds `--refine-pyramid` to Four.
+
+All 60 pairs had identical JSON box, class and score fingerprints.
+Separately, a batch-one `folo val` with the Refined settings on all
+5,000 COCO val2017 images reproduced the entire COCO metrics record
+in each precision, including per-class results. AP was 44.15263 in F32
+and 44.15742 in F16.
+The four-view inference gains appeared in every pair. At 640 px,
+inference improved by only 0.02–0.03 ms. CPU image preparation varied
+by more than that, and both F16 single-view totals rose. The table
+measures one machine and a frozen checkpoint. A different GPU or
+batch size needs its own measurement.
+
 #### What was tried (RTX 4080 SUPER, Vulkan, square SGEMM, GFLOPS)
 
 | Step | 512 | 1024 | 2048 | 4096 |
