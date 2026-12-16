@@ -100,6 +100,12 @@ fn paired_views_on_val_and_predict() {
 
 #[test]
 fn pyramid_views_on_val_and_predict() {
+    for cmd in ["val", "predict"] {
+        let desc = super::run_last(&["describe", cmd], "");
+        let args = desc["args"].as_array().unwrap();
+        let refine = args.iter().find(|arg| arg["long"] == "--refine-pyramid").unwrap();
+        assert_eq!(refine["requires"], serde_json::json!(["--pyramid-sizes"]));
+    }
     let tiny = tiny_run();
     let (data, best) = (&tiny.data, tiny.run.join("weights/best.folo"));
     let images = data.join("images/val");
