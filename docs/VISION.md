@@ -373,6 +373,16 @@ or `folo_vision::val::validate_refined_pyramid_detector` with the same arguments
 The correction reads the original matched groups and runs on the host
 after all four views have been mapped back to image coordinates.
 
+For [selective inference](notes/pyramid-readout.md#selective-fourth-view),
+`Predictor::predict_adaptive_pyramid` returns a prediction and a Boolean
+indicating whether that image needed the fourth pass.
+`Predictor::predict_batch_adaptive_pyramid` returns two vectors in input order.
+`folo_vision::val::validate_adaptive_pyramid_detector` returns the validation
+result and the count of images that ran the last pass. All three take the
+same four sides as the refined path and require the fourth to be strictly
+largest. Prediction samples only selected images at the last size. Validation
+still prepares all four sets of input pixels and selects the rows to infer.
+
 ### One GPU upload for two or four views
 
 For paired and pyramid prediction, the GPU can keep each source image in

@@ -233,7 +233,7 @@ pub fn validate_paired_detector(
     mirrored_imgsz: u32,
 ) -> Result<ValResult> {
     let pair = ViewSet::paired(cfg.imgsz, mirrored_imgsz)?;
-    validate_views(ValModel::from_detector(model), ds, cfg, Some(pair)).map(|(r, _)| r)
+    validate_views(ValModel::from_detector(model), ds, cfg, Some(pair)).map(|(r, _, _)| r)
 }
 
 /// Validate the same images at four sizes, reflecting views two and four.
@@ -247,7 +247,7 @@ pub fn validate_pyramid_detector(
 ) -> Result<ValResult> {
     let views = ViewSet::pyramid(sides)?;
     let cfg = ValConfig { imgsz: sides[0], ..cfg.clone() };
-    validate_views(ValModel::from_detector(model), ds, &cfg, Some(views)).map(|(r, _)| r)
+    validate_views(ValModel::from_detector(model), ds, &cfg, Some(views)).map(|(r, _, _)| r)
 }
 
 /// Evaluate with the learned four-view confidence and edge adjustment. The
@@ -261,7 +261,21 @@ pub fn validate_refined_pyramid_detector(
 ) -> Result<ValResult> {
     let views = ViewSet::refined_pyramid(sides)?;
     let cfg = ValConfig { imgsz: sides[0], ..cfg.clone() };
-    validate_views(ValModel::from_detector(model), ds, &cfg, Some(views)).map(|(r, _)| r)
+    validate_views(ValModel::from_detector(model), ds, &cfg, Some(views)).map(|(r, _, _)| r)
+}
+
+/// Validate with [`crate::Predictor::predict_adaptive_pyramid`]. Returns the
+/// result and the number of images that needed all four forwards. Each
+/// view is loaded for all images, as in [`validate_pyramid_detector`].
+pub fn validate_adaptive_pyramid_detector(
+    model: &Detector,
+    ds: Arc<dyn Dataset>,
+    cfg: &ValConfig,
+    sides: [u32; 4],
+) -> Result<(ValResult, usize)> {
+    let views = ViewSet::adaptive_pyramid(sides)?;
+    let cfg = ValConfig { imgsz: sides[0], ..cfg.clone() };
+    validate_views(ValModel::from_detector(model), ds, &cfg, Some(views)).map(|(r, _, used)| (r, used))
 }
 
 #[cfg(test)]
@@ -274,7 +288,7 @@ fn validate_counted_inner(
     ds: Arc<dyn Dataset>,
     cfg: &ValConfig,
 ) -> Result<(ValResult, usize)> {
-    validate_views(model, ds, cfg, None)
+    validate_views(model, ds, cfg, None).map(|(r, pairs, _)| (r, pairs))
 }
 
 fn validate_views(
@@ -282,7 +296,7 @@ fn validate_views(
     ds: Arc<dyn Dataset>,
     cfg: &ValConfig,
     views: Option<ViewSet>,
-) -> Result<(ValResult, usize)> {
+) -> Result<(ValResult, usize, usize)> {
     let t0 = Instant::now();
     check_config_inner(&model, ds.class_names().len(), cfg)?;
     let final_nms = &cfg.nms;
@@ -294,6 +308,7 @@ fn validate_views(
         let seconds = t0.elapsed().as_secs_f64();
         return Ok((
             ValResult { report: ev.compute(), samples: Vec::new(), detections: Vec::new(), seconds },
+            0,
             0,
         ));
     }
@@ -320,13 +335,29 @@ fn validate_views(
         .collect::<std::result::Result<Vec<_>, _>>()?;
     let (tx, rx) = std::sync::mpsc::sync_channel::<Decoded>(1);
     let (most, gpu_ctx) = (AtomicUsize::new(0), folo_gpu::context_for(device));
-    let (ev, samples, kept, from_pairs) = std::thread::scope(|scope| -> Result<_> {
+    let adaptive = views.is_some_and(|v| v.adaptive);
+    let (ev, samples, kept, from_pairs, used) = std::thread::scope(|scope| -> Result<_> {
+        // The post thread returns one mask after view 2. View 3 can run
+        // concurrently. The forward thread consumes it before view 4,
+        // so there is at most one outstanding decision.
+        let (choices, requests) = std::sync::mpsc::channel::<Vec<bool>>();
         let tx = tx;
         let post = scope.spawn(|| -> Result<Post> {
+            // Own the sender so an early postprocessing error unblocks recv.
+            let choices = choices;
             let mut post = Post::new(ev, &most);
             post.views = views.map(|p| (p, final_nms));
             for d in rx {
                 post.add(d, &*ds, cfg)?;
+                if let Some(views) = views.filter(|v| v.adaptive)
+                    && post.waiting.len() == 2
+                {
+                    post.selected = post.waiting[0].select_detail(&post.waiting[1], views)?;
+                    post.used += post.selected.iter().filter(|&&v| v).count();
+                    if choices.send(post.selected.clone()).is_err() {
+                        break;
+                    }
+                }
             }
             if !post.waiting.is_empty() {
                 return Err(Error::Dataset("incomplete multi-view validation batch".into()));
@@ -340,10 +371,42 @@ fn validate_views(
                 crate::train::feed::batch_source(loader.epoch(0), device).map(|source| (source, mirror))
             })
             .collect::<Result<Vec<_>>>()?;
-        let send = |mut batch: Batch, staged, reflection: Option<ViewPair>, first: bool| -> Result<bool> {
+        let send = |mut batch: Batch,
+                    staged,
+                    reflection: Option<ViewPair>,
+                    first: bool,
+                    mask: Option<&[bool]>|
+         -> Result<bool> {
             let truths = if first { batch_truths(&batch) } else { Vec::new() };
+            if let Some(selection) = mask {
+                if selection.len() != batch.meta.len() {
+                    return Err(Error::Dataset("adaptive pyramid batch length mismatch".into()));
+                }
+                if !selection.iter().any(|&keep| keep) {
+                    return Ok(tx
+                        .send(Decoded {
+                            images: Outputs::Host(Vec::new()),
+                            aux: DflAuxOutputs::Host(DflAux::default()),
+                            nc,
+                            mode: head,
+                            truths,
+                            meta: batch.meta,
+                        })
+                        .is_ok());
+                }
+            }
             let x =
                 crate::train::feed::load_batch_tensor(gpu_ctx.as_ref(), device, &mut batch, staged, dtype)?;
+            let x = if let Some(selection) = mask
+                && !selection.iter().all(|&keep| keep)
+            {
+                let indices: Vec<_> =
+                    selection.iter().enumerate().filter_map(|(i, &keep)| keep.then_some(i as u32)).collect();
+                let indices = Tensor::from_slice(&indices, [indices.len()])?.to_device(device)?;
+                x.index_select(0, &indices)?
+            } else {
+                x
+            };
             let x = match reflection {
                 Some(p) => p.reflect_input(x)?,
                 None => x,
@@ -403,23 +466,31 @@ fn validate_views(
                 break;
             };
             let (batch, staged) = item?;
-            if !send(batch, staged, None, true)? {
+            if !send(batch, staged, None, true, None)? {
                 break;
             }
-            for (iter, mirror) in &mut others {
+            for (index, (iter, mirror)) in others.iter_mut().enumerate() {
                 let (batch, staged) =
                     iter.next().ok_or_else(|| Error::Dataset("validation view ended early".into()))??;
-                if !send(batch, staged, *mirror, false)? {
+                let mask = if adaptive && index == 2 {
+                    let Ok(keep) = requests.recv() else {
+                        break 'batches;
+                    };
+                    Some(keep)
+                } else {
+                    None
+                };
+                if !send(batch, staged, *mirror, false, mask.as_deref())? {
                     break 'batches;
                 }
             }
         }
         drop((source, others, tx));
         let post = post.join().unwrap_or_else(|p| std::panic::resume_unwind(p))?;
-        Ok((post.ev, post.samples, post.kept, post.from_pairs))
+        Ok((post.ev, post.samples, post.kept, post.from_pairs, post.used))
     })?;
     let seconds = t0.elapsed().as_secs_f64();
-    Ok((ValResult { report: ev.compute(), samples, detections: kept, seconds }, from_pairs))
+    Ok((ValResult { report: ev.compute(), samples, detections: kept, seconds }, from_pairs, used))
 }
 
 /// Validate config before reading any images (FOLO v1).
@@ -547,6 +618,8 @@ struct Post<'a> {
     from_pairs: usize,
     views: Option<(ViewSet, &'a NmsConfig)>,
     waiting: Vec<Predicted>,
+    selected: Vec<bool>,
+    used: usize,
 }
 
 impl<'a> Post<'a> {
@@ -560,6 +633,8 @@ impl<'a> Post<'a> {
             from_pairs: 0,
             views: None,
             waiting: Vec::new(),
+            selected: Vec::new(),
+            used: 0,
         }
     }
 
@@ -622,7 +697,7 @@ impl<'a> Post<'a> {
                 return Ok(());
             }
             let first = self.waiting.remove(0);
-            current = first.join(&mut self.waiting, views, nms)?;
+            current = first.join(&mut self.waiting, views, nms, &self.selected)?;
             self.waiting.clear();
         }
         let Predicted { dets, meta, truths } = current;

@@ -1634,6 +1634,11 @@ A second network shared by the four sides moves each edge by at most
 one sixteenth of the corresponding box dimension. Both read the same
 frozen set of boxes.
 
+With [`--adaptive-pyramid`](notes/pyramid-readout.md#selective-fourth-view), the detector uses the first two views
+to decide whether to run the largest pass. The first three always run. On an
+early exit the missing view has zero weight in the consensus. The same
+learned score and edge corrections apply in both cases.
+
 ### 9.5 Candidate-first evaluation
 Single-label prediction needs a box only for the anchors whose best class scores `> conf` (tens per image at
 `conf = 0.25`; `o2o`: at most `max_det` of them, the best by score then anchor, at any `conf`), and §6.1's box and

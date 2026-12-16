@@ -105,6 +105,8 @@ fn pyramid_views_on_val_and_predict() {
         let args = desc["args"].as_array().unwrap();
         let refine = args.iter().find(|arg| arg["long"] == "--refine-pyramid").unwrap();
         assert_eq!(refine["requires"], serde_json::json!(["--pyramid-sizes"]));
+        let adaptive = args.iter().find(|arg| arg["long"] == "--adaptive-pyramid").unwrap();
+        assert_eq!(adaptive["requires"], serde_json::json!(["--pyramid-sizes"]));
     }
     let tiny = tiny_run();
     let (data, best) = (&tiny.data, tiny.run.join("weights/best.folo"));
@@ -151,4 +153,27 @@ fn pyramid_views_on_val_and_predict() {
     {
         super::run_err(&pred, &format!("{opts} {conflict}"), 2, "usage");
     }
+}
+
+#[test]
+fn adaptive_pyramid_reports_fourth_passes_and_rejects_ambiguous_sizes() {
+    let tiny = tiny_run();
+    let (data, best) = (&tiny.data, tiny.run.join("weights/best.folo"));
+    let images = data.join("images/val");
+    let val = ["val", "--model", s(&best), "--data", s(data)];
+    let pred = ["predict", "--model", s(&best), s(&images)];
+    let opts = "--pyramid-sizes 32,64,64,96 --adaptive-pyramid --max-det 8 --conf 0.001";
+    let v = run_ok(&val, &format!("--workers 1 --batch 3 {opts}"));
+    let p = run_ok(&pred, opts);
+    for record in [&v[0], p.last().unwrap()] {
+        assert_eq!(record["adaptive_pyramid"], true);
+        assert_eq!(record["refine_pyramid"], true);
+        assert!(record["fourth_view_images"].as_u64().unwrap() <= record["images"].as_u64().unwrap());
+    }
+    for cmd in [&val[..], &pred[..]] {
+        super::run_err(cmd, "--adaptive-pyramid", 2, "usage");
+        super::run_err(cmd, "--adaptive-pyramid --pyramid-sizes 64,96,128,128", 2, "invalid_config");
+        super::run_err(cmd, &format!("{opts} --paired-imgsz 96"), 2, "usage");
+    }
+    super::run_err(&pred, "--adaptive-pyramid --tile-overlap 0.2", 2, "usage");
 }

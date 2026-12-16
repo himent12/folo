@@ -342,7 +342,7 @@ pub fn predict(args: PredictArgs, out: Out) -> Result<(), CliError> {
     check_fusion_iou(args.fusion.fusion_iou)?;
     check_infer_args("predict", args.conf, args.iou, args.max_det, args.imgsz, bounds::INFER_IMGSZ, None)?;
     super::check_paired_size("predict", args.imgsz, args.paired_imgsz)?;
-    let pyramid = super::pyramid_sizes("predict", &args.pyramid_sizes)?;
+    let pyramid = super::pyramid_sizes("predict", &args.pyramid_sizes, args.adaptive_pyramid)?;
     let (predict_opts, track_cfg) = (build_predict_options(&args)?, build_track_config(&args)?);
     let cal = args
         .thresholds
@@ -401,6 +401,7 @@ pub fn predict(args: PredictArgs, out: Out) -> Result<(), CliError> {
     let (classes, device, precision) =
         (predictor.classes().to_vec(), predictor.device().to_string(), precision_of(predictor.detector()));
     let (mut boxes, mut failed, mut frame_index) = (0usize, 0usize, 0usize);
+    let mut fourth = 0usize;
     let mut unique_tracks: BTreeSet<u64> = BTreeSet::new();
     let (mut first, mut sum, t_all) = (None::<[f64; 4]>, [0f64; 4], Instant::now());
 
@@ -417,7 +418,12 @@ pub fn predict(args: PredictArgs, out: Out) -> Result<(), CliError> {
         };
         let decode_ms = t.elapsed().as_secs_f64() * 1e3;
         let mut p = if let Some(sides) = pyramid {
-            if args.refine_pyramid {
+            if args.adaptive_pyramid {
+                predictor.predict_adaptive_pyramid(&img, sides).map(|(p, used)| {
+                    fourth += usize::from(used);
+                    p
+                })
+            } else if args.refine_pyramid {
                 predictor.predict_refined_pyramid(&img, sides)
             } else {
                 predictor.predict_pyramid(&img, sides)
@@ -508,7 +514,13 @@ pub fn predict(args: PredictArgs, out: Out) -> Result<(), CliError> {
         done_rec["paired_imgsz"] = json!(side);
         out.human(format!("paired square views at {imgsz}px and {side}px mirrored"));
     } else if let Some(sides) = pyramid {
-        super::report_pyramid(out, &mut done_rec, sides, args.refine_pyramid);
+        super::report_pyramid(
+            out,
+            &mut done_rec,
+            sides,
+            args.refine_pyramid,
+            args.adaptive_pyramid.then_some(fourth),
+        );
     }
     if tracker.is_some() {
         done_rec["tracked"] = json!(true);

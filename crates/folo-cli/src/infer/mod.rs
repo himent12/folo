@@ -293,7 +293,7 @@ pub(super) fn check_infer_args(
     Ok(())
 }
 
-fn pyramid_sizes(command: &str, sizes: &[u32]) -> Result<Option<[u32; 4]>, CliError> {
+fn pyramid_sizes(command: &str, sizes: &[u32], adaptive: bool) -> Result<Option<[u32; 4]>, CliError> {
     if sizes.is_empty() {
         return Ok(None);
     }
@@ -308,13 +308,30 @@ fn pyramid_sizes(command: &str, sizes: &[u32]) -> Result<Option<[u32; 4]>, CliEr
             ));
         }
     }
+    if adaptive && sides[..3].iter().any(|&s| s >= sides[3]) {
+        return Err(invalid_config(command, "--adaptive-pyramid requires the fourth size to be the largest"));
+    }
     Ok(Some(sides))
 }
 
-fn report_pyramid(out: Out, record: &mut serde_json::Value, sides: [u32; 4], refined: bool) {
+fn report_pyramid(
+    out: Out,
+    record: &mut serde_json::Value,
+    sides: [u32; 4],
+    refined: bool,
+    fourth: Option<usize>,
+) {
     record["pyramid_sizes"] = json!(sides);
-    if refined {
+    if refined || fourth.is_some() {
         record["refine_pyramid"] = json!(true);
+    }
+    if let Some(n) = fourth {
+        record["adaptive_pyramid"] = json!(true);
+        record["fourth_view_images"] = json!(n);
+        out.human(format!(
+            "adaptive pyramid at {sides:?} px, fourth view on {n} images, scores and edges refined"
+        ));
+        return;
     }
     let mode = if refined { ", scores and edges refined" } else { "" };
     out.human(format!("four square views at {sides:?} px, second and fourth mirrored{mode}"));
@@ -349,7 +366,7 @@ pub fn val(args: ValArgs, out: Out) -> Result<(), CliError> {
         Some(args.batch),
     )?;
     check_paired_size("val", args.imgsz, args.paired_imgsz)?;
-    let pyramid = pyramid_sizes("val", &args.pyramid_sizes)?;
+    let pyramid = pyramid_sizes("val", &args.pyramid_sizes, args.adaptive_pyramid)?;
     let diag_settings = diag::check_diag_args(&args)?;
     let (save_th, save_js) = (args.save_thresholds.as_deref(), args.save_json.as_deref());
     thresholds::check_save_thresholds_path(save_th, &args.model, save_js)?;
@@ -428,8 +445,16 @@ pub fn val(args: ValArgs, out: Out) -> Result<(), CliError> {
         thresholds::create_parent(path)?;
     }
     let dataset = Arc::new(part.clone());
+    let mut fourth = None;
     let r = if let Some(sides) = pyramid {
-        if args.refine_pyramid {
+        if args.adaptive_pyramid {
+            folo_vision::val::validate_adaptive_pyramid_detector(&model, dataset, &cfg, sides).map(
+                |(result, n)| {
+                    fourth = Some(n);
+                    result
+                },
+            )
+        } else if args.refine_pyramid {
             folo_vision::val::validate_refined_pyramid_detector(&model, dataset, &cfg, sides)
         } else {
             folo_vision::val::validate_pyramid_detector(&model, dataset, &cfg, sides)
@@ -486,7 +511,7 @@ pub fn val(args: ValArgs, out: Out) -> Result<(), CliError> {
         record["paired_imgsz"] = json!(side);
         out.human(format!("paired square views at {imgsz}px and {side}px mirrored"));
     } else if let Some(sides) = pyramid {
-        report_pyramid(out, &mut record, sides, args.refine_pyramid);
+        report_pyramid(out, &mut record, sides, args.refine_pyramid, fourth);
     }
     if let Some(path) = save_th {
         record["thresholds_saved"] = json!(record_path(path));

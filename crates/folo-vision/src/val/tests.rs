@@ -371,3 +371,19 @@ fn pyramid_validation_preserves_image_order_and_short_batches() {
         assert_eq!(sample.pred, dets);
     }
 }
+
+#[test]
+fn adaptive_validation_without_confident_candidates_runs_all_views() {
+    let (model, ds) = untrained(Device::Cpu);
+    let model = Detector::from(model);
+    let mut cfg = ValConfig { keep_detections: true, workers: 0, ..ValConfig::new(64, 4) };
+    cfg.nms.conf = 0.001;
+    cfg.nms.max_det = 12;
+    let sides = [32, 64, 64, 96];
+    let (active, count) = validate_adaptive_pyramid_detector(&model, ds.clone(), &cfg, sides).unwrap();
+    assert_eq!(count, ds.len());
+    cfg.workers = 2;
+    let reference = validate_refined_pyramid_detector(&model, ds, &cfg, sides).unwrap();
+    assert!(reference.detections.iter().any(|(_, ds)| !ds.is_empty()));
+    assert_eq!(active.detections, reference.detections);
+}
