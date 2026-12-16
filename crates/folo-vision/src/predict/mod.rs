@@ -19,9 +19,9 @@ use rayon::prelude::*;
 
 pub(crate) use config::validate_nms_rules;
 pub use config::{Precision, PredictConfig, Prediction, Timing, f16_unavailable};
+pub(crate) use letterbox::upload_images_on_device;
 pub use letterbox::{letterbox_on_device, letterbox_on_device_as, letterbox_on_host};
 use letterbox::{letterbox_on_device_as_refs, letterbox_on_host_refs, letterbox_on_host_rgb0};
-pub(crate) use letterbox::{letterbox_uploaded_on_device, upload_images_on_device};
 
 use crate::boxes::Xyxy;
 use crate::error::{Error, Result};
@@ -379,7 +379,7 @@ impl Predictor {
         self.run_view(imgs, rect, imgsz, nms_override, None)
     }
 
-    fn run_view(
+    pub(crate) fn run_view(
         &self,
         imgs: &[&Image],
         rect: bool,
@@ -417,6 +417,7 @@ impl Predictor {
         rect: bool,
         imgsz: u32,
         nms_override: Option<&NmsOverride>,
+        mirrored: Option<ViewPair>,
     ) -> Result<Vec<Prediction>> {
         if dev_imgs.len() != imgs.len() {
             return Err(Error::Config(format!(
@@ -428,12 +429,15 @@ impl Predictor {
         let t0 = Instant::now();
         let letterboxes = compute_letterboxes(imgs, rect, imgsz)?;
         let (device, dtype) = (self.model.device(), self.model.dtype());
-        let input = match letterbox_uploaded_on_device(dev_imgs, imgs, &letterboxes, device, dtype)? {
-            Some(x) => x,
-            None => host_fallback_tensor(imgs, &letterboxes, device, dtype)?,
-        };
+        let input =
+            letterbox::sample_uploaded(dev_imgs, imgs, &letterboxes, device, dtype, mirrored.is_some())?;
         let sizes = imgs.iter().map(|i| [i.width, i.height]).collect();
-        self.run_prepared(PreparedBatch { input, letterboxes, sizes }, t0, nms_override, None)
+        if let Some(input) = input {
+            self.run_oriented(PreparedBatch { input, letterboxes, sizes }, t0, nms_override, mirrored)
+        } else {
+            let input = host_fallback_tensor(imgs, &letterboxes, device, dtype)?;
+            self.run_prepared(PreparedBatch { input, letterboxes, sizes }, t0, nms_override, mirrored)
+        }
     }
 
     fn run_prepared(
@@ -446,6 +450,17 @@ impl Predictor {
         if let Some(pair) = mirrored {
             batch.input = pair.reflect_input(batch.input)?;
         }
+        self.run_oriented(batch, start, nms_override, mirrored)
+    }
+
+    // The tensor is already in the chosen view. Only detections need reflecting.
+    fn run_oriented(
+        &self,
+        batch: PreparedBatch,
+        start: Instant,
+        nms_override: Option<&NmsOverride>,
+        mirrored: Option<ViewPair>,
+    ) -> Result<Vec<Prediction>> {
         self.wait_for_device()?;
         let pre = ms(start);
         let (nms, n) = (self.nms_config(nms_override), batch.len() as f64);

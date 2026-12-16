@@ -215,6 +215,10 @@ split before choosing the extra view.
 
 ### Prediction cost
 
+These timings predate [shared GPU uploads](pyramid-views.md#shared-gpu-upload).
+The current predictor can sample the second view in reverse directly from
+the same uploaded pixels, including the asymmetric padding case.
+
 The release CLI processed the first 256 COCO val2017 filenames in
 lexicographic order at confidence 0.25, with the same fusion, score and
 detection cap as above. Each device ran all rows in table order, then
