@@ -16,10 +16,6 @@ use crate::output::{CliError, Out};
 
 pub use folo_api::weights::{PUBLISHED, SUMS, cache_dir, find};
 
-pub fn is_published(name: &str) -> bool {
-    find(name).is_some()
-}
-
 /// Resolves a `.folo` path as given, or a published name to its cached file (an existing file always wins).
 pub fn resolve(arg: &Path) -> Result<PathBuf, CliError> {
     if arg.is_file() {
@@ -184,10 +180,10 @@ mod tests {
     #[test]
     fn sums_sha256_and_cache_word() {
         assert_eq!((cache_word(true), cache_word(false)), ("downloaded", "not downloaded"));
-        let sums = "abc123  folo-n-coco.folo\nDEF456 *folo-n-coco-f16.folo\n";
-        assert_eq!(expected_sha256(sums, "folo-n-coco.folo").as_deref(), Some("abc123"));
-        assert_eq!(expected_sha256(sums, "folo-n-coco-f16.folo").as_deref(), Some("def456"));
-        assert_eq!(expected_sha256(sums, "folo-n.folo"), None);
+        let sums = "abc123  folo-n.folo\nDEF456 *folo-s.folo\n";
+        assert_eq!(expected_sha256(sums, "folo-n.folo").as_deref(), Some("abc123"));
+        assert_eq!(expected_sha256(sums, "folo-s.folo").as_deref(), Some("def456"));
+        assert_eq!(expected_sha256(sums, "other.folo"), None);
         let dir = TestDir::new("sha");
         let f = dir.join("abc.txt");
         std::fs::write(&f, b"abc").unwrap();

@@ -135,7 +135,7 @@ fn server_commands_split_like_studios() {
     c.augment.hsv = [0.0, 0.5, 0.3];
     for name in ["fasteners n", "O'Brien's run", "it\u{2019}s", "--amp", "plain"] {
         c.name = name.into();
-        for weights in [None, Some("folo-n-coco"), Some("C:/Users/Ann O'Neil/best.folo")] {
+        for weights in [None, Some("folo-n"), Some("C:/Users/Ann O'Neil/best.folo")] {
             let cmd = folo_server::cli::train_command(
                 &c,
                 "C:/data sets/fasteners",

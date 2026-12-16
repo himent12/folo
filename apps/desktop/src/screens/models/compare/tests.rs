@@ -176,7 +176,7 @@ fn csv_markdown_exports_and_eval_provenance_rules() {
     let imp = sample_model("m_imp", "imported", Arch::N, 0.80, 0.95);
     let pub_m = Model {
         source: Some(ModelSource::Published),
-        ..sample_model("m_pub", "folo-n-coco", Arch::N, 0.82, 0.96)
+        ..sample_model("m_pub", "folo-n", Arch::N, 0.82, 0.96)
     };
     assert!(!eval_set_with_report(&store, &imp, Some(&erb)).ranked);
     assert_eq!(eval_set_with_report(&store, &pub_m, Some(&erb)).label, "Published weights · split unknown");

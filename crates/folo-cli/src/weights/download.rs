@@ -577,11 +577,8 @@ mod tests {
             assert_eq!(format_progress("m.folo", done, total, elapsed), want);
         }
         let max_w = 36;
-        let (f1, w1) = render_progress_frame(
-            "folo-n-coco-v2.folo: 12.5 MB / 50.0 MB (25%), 6.2 MB/s, eta 1m05s",
-            0,
-            max_w,
-        );
+        let (f1, w1) =
+            render_progress_frame("folo-n.folo: 12.5 MB / 50.0 MB (25%), 6.2 MB/s, eta 1m05s", 0, max_w);
         assert!(
             w1 == max_w && f1.chars().count() - 1 == max_w && f1.starts_with('\r') && f1.ends_with("...")
         );

@@ -15,9 +15,9 @@ use folo_test_support::TestDir;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-const NAME: &str = "folo-n-coco-v2";
-const ASSET: &str = "/weights-v2/folo-n-coco-v2.folo";
-const SUMS: &str = "/weights-v2/SHA256SUMS";
+const NAME: &str = "folo-n";
+const ASSET: &str = "/models/folo-n.folo";
+const SUMS: &str = "/models/SHA256SUMS";
 const NO_GH: &str = "folo-test-no-such-gh";
 
 fn model() -> &'static (Arc<Vec<u8>>, String) {
@@ -33,7 +33,7 @@ fn model() -> &'static (Arc<Vec<u8>>, String) {
 }
 
 fn sums_of(sha: &str) -> Answer {
-    Answer::Ok(Arc::new(format!("{sha}  folo-n-coco-v2.folo\n0000  other.folo\n").into_bytes()))
+    Answer::Ok(Arc::new(format!("{sha}  folo-n.folo\n0000  other.folo\n").into_bytes()))
 }
 
 #[derive(Clone)]
@@ -127,8 +127,8 @@ fn cached(cache: &Path) -> Vec<String> {
 }
 
 fn assert_installed(cache: &Path, bytes: &[u8]) {
-    assert_eq!(cached(cache), ["folo-n-coco-v2.folo"]);
-    assert_eq!(std::fs::read(cache.join("folo-n-coco-v2.folo")).unwrap(), bytes);
+    assert_eq!(cached(cache), ["folo-n.folo"]);
+    assert_eq!(std::fs::read(cache.join("folo-n.folo")).unwrap(), bytes);
 }
 
 fn failed(cache: &Path, (code, lines, stderr): (i32, Vec<Value>, String), want: &str) -> Value {
@@ -153,7 +153,7 @@ fn a_public_release_downloads_over_https_with_its_redirect() {
 
     let (code, lines, stderr) = pull(&cache, &server.base, NO_GH, &[]);
     assert_eq!(code, 0, "{stderr}");
-    let p = folo_api::json::path(cache.join("folo-n-coco-v2.folo"));
+    let p = folo_api::json::path(cache.join("folo-n.folo"));
     let exp = json!({"event": "done", "downloaded": true, "via": "https", "sha256": sha, "bytes": bytes.len(), "path": p});
     assert_match(lines.last().unwrap(), exp);
     assert_installed(&cache, bytes);
@@ -176,7 +176,7 @@ fn a_public_release_downloads_over_https_with_its_redirect() {
         (0, Some(true), 6),
         "{stderr}"
     );
-    assert_eq!(cached(&cache), ["folo-n-coco-v2.folo"]);
+    assert_eq!(cached(&cache), ["folo-n.folo"]);
 }
 
 #[test]
@@ -242,7 +242,7 @@ fn a_refused_download_falls_back_to_gh_and_says_both_when_it_fails() {
     let res = pull(&cache, &server.base, env!("CARGO_BIN_EXE_folo"), &["--repo", "someone/else"]);
     let e = failed(&cache, res, "gh_failed");
     assert!(vs(&e["message"]).contains("answered 404") && vs(&e["hint"]).contains("gh auth status"));
-    assert!(vs(&e["message"]).contains("`gh release download weights-v2 --repo someone/else` failed"));
+    assert!(vs(&e["message"]).contains("`gh release download models --repo someone/else` failed"));
 }
 
 #[test]

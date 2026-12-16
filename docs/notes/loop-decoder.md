@@ -59,8 +59,8 @@ generalization.
 
 ## COCO validation
 
-Use the published `folo-n-coco-v6` weights from
-[weights-v7](https://github.com/himent12/folo/releases/tag/weights-v7),
+For the historical results use an archived `folo-n-coco-v6.folo`,
+SHA-256 `3c2808a427c3ea038470f4a38917307796684fa3f92f40e485c4dc7ef8651a82`,
 640 pixels, F32, batch 16 and a candidate threshold of 0.001. Pass a COCO
 directory containing the standard `val2017` images and instances annotations.
 

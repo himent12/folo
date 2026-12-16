@@ -88,8 +88,7 @@ evidence before the merge.
 
 ## Fitting without validation labels
 
-We used the FOLO-n COCO v6 checkpoint from the
-[weights release](https://github.com/himent12/folo/releases/tag/weights-v7),
+We used the archived FOLO-n COCO v6 checkpoint,
 SHA-256 `3c2808a427c3ea038470f4a38917307796684fa3f92f40e485c4dc7ef8651a82`.
 The detector and [DFL-Rank](rank-decoder.md) stayed frozen.
 From 118,287 COCO train2017 images, first exclude the development

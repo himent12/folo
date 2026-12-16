@@ -20,7 +20,7 @@ fn model_at(path: &str) -> Model {
     Model { path: Some(path.into()), ..sample_model() }
 }
 fn pub_model() -> Model {
-    Model { path: None, source: Some(ModelSource::Published), id: "folo-n-coco-v5".into(), ..sample_model() }
+    Model { path: None, source: Some(ModelSource::Published), id: "folo-n".into(), ..sample_model() }
 }
 fn onnx_opts(decode: bool, dynamic_batch: bool, dynamic_hw: bool, half: bool) -> ModelExportOptions {
     ModelExportOptions { format: "onnx", decode, dynamic_batch, dynamic_hw, half }
@@ -150,7 +150,7 @@ fn onnx_export_server_support_and_quantize_presets() {
     );
     assert_eq!(
         cmd(&pub_model(), Some("D:/ok/shapes"), &st),
-        "folo quantize --model folo-n-coco-v5 --data D:/ok/shapes --output folo-n-coco-v5-int8-percentile.folo"
+        "folo quantize --model folo-n --data D:/ok/shapes --output folo-n-int8-percentile.folo"
     );
 }
 

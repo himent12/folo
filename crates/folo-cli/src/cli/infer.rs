@@ -210,7 +210,7 @@ pub struct QuantizeArgs {
 /// `folo val`.
 #[derive(Debug, Args)]
 pub struct ValArgs {
-    /// Weights (.folo for `folo-*` or `folo2-*`, or a published name such as folo-n-coco) to evaluate (EMA weights when the file has them).
+    /// Weights (.folo for `folo-*` or `folo2-*`, or a published name such as folo-n) to evaluate (EMA weights when the file has them).
     #[arg(long)]
     pub model: PathBuf,
     /// Dataset: a folder (YOLO or COCO) or a data.yaml.
@@ -311,7 +311,7 @@ pub struct ValArgs {
 /// `folo predict`.
 #[derive(Debug, Args)]
 pub struct PredictArgs {
-    /// Weights (.folo for `folo-*` or `folo2-*`, or a published name such as folo-n-coco; EMA weights when the file has them).
+    /// Weights (.folo for `folo-*` or `folo2-*`, or a published name such as folo-n; EMA weights when the file has them).
     #[arg(long)]
     pub model: PathBuf,
     /// Images or folders of images (searched recursively).

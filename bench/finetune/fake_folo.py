@@ -118,7 +118,7 @@ class FakeServer:
 def args(work: Path, **over) -> SimpleNamespace:
     return SimpleNamespace(**{
         "server": "http://fake", "token": None, "results": str(work / "results"), "work_dir": str(work), "data_root": str(work / "data"),
-        "compute": "cc_1:NVIDIA A40@secure", "max_hours": 0.5, "disk_gb": None, "arch": "folo-n", "weights": "folo-n-coco-v2",
+        "compute": "cc_1:NVIDIA A40@secure", "max_hours": 0.5, "disk_gb": None, "arch": "folo-n", "weights": "folo-n",
         "device": None, "epochs": 100, "imgsz": 640, "batch": 16, "budget_usd": None, "budget_hard_usd": None, "run_cost_usd": 0.15,
         "refused_retries": 0, "refused_wait_s": 0, "poll_s": 0, "create_attempts": 3, "folo": "folo", "val_device": "cpu", "parallel": 1,
         "reconcile_s": 30, "settle_s": 5, "stop_wait_s": 1, **over,

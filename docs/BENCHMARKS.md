@@ -1,5 +1,10 @@
 # Benchmarks: FOLO against Ultralytics YOLO
 
+> [Current model downloads](CLI.md#weights) use `folo-n` and `folo-s`.
+> Earlier checkpoint names in this record identify the exact weights from those
+> experiments. Their releases have been retired.
+
+
 FOLO is meant to be faster than Ultralytics YOLO on the same hardware, at comparable accuracy. This page is the
 record behind that claim: how fast both are on one machine and how that was measured, how accurate FOLO's models are,
 and the log of every optimisation round that moved the numbers. "The incumbent" is Ultralytics YOLO26 (8.4.198)

@@ -30,8 +30,8 @@ describe('core helpers: benchmarks, bestMark, keys, label, lineage, published, r
     expect([[...single.best], bestWord(single), [...tie.best].sort(), bestWord(tie), close.decimals, bestMark([0.6]).best.size]).toEqual([[1], 'best', [0, 1], 'joint best', 5, 0]);
     expect([formatKeys('G R'), formatKeys('Mod+Shift+K').length, boxRevision([]), boxRevision([{ class: 0, x1: 4, y1: 5, x2: 18, y2: 20 }])]).toEqual([['G', 'R'], 3, '0-811c9dc5', '1-961f3115']);
 
-    const models = [{ id: 'm_coco_s', name: 'folo-s-coco80' }] as Model[];
-    expect([origin(null, models).kind, origin('m_coco_s', models).label, origin('C:\\w\\last.folo', models).label, originTip(origin('m_coco_s', models)), originTip(origin(null))]).toEqual(['scratch', 'folo-s-coco80', 'last.folo', 'Model m_coco_s', undefined]);
+    const models = [{ id: 'm_coco_s', name: 'sample-small' }] as Model[];
+    expect([origin(null, models).kind, origin('m_coco_s', models).label, origin('C:\\w\\last.folo', models).label, originTip(origin('m_coco_s', models)), originTip(origin(null))]).toEqual(['scratch', 'sample-small', 'last.folo', 'Model m_coco_s', undefined]);
     const about = 'folo-n trained from scratch on COCO train2017 at 640 px (EMA); examples/coco';
     expect([publishedSummary({ about, classes: Array.from({ length: 80 }, (_, i) => `c${i}`) }), pretrainedOn('other')]).toEqual(['Pretrained on COCO (80 classes) · good for fine-tuning', null]);
 
@@ -164,7 +164,7 @@ describe('oom, throughput & trainCli', () => {
       { name: 'an apostrophe in the dataset path and the name', config: { ...baseCfg, name: "Bob's fasteners" }, data: "D:/O'Brien/data" },
       { name: 'a name that starts with a dash', config: { ...baseCfg, name: '--amp' }, data: 'D:/fasteners' },
       { name: 'an apostrophe in the weights path', config: ft(), data: 'D:/fasteners', model: model({ path: "C:/Users/O'Brien/FOLO models/fasteners-n-best.folo" }) },
-      { name: 'fine-tune from published weights', config: ft({ weights: 'folo-n-coco' }), data: 'D:/folo-dogfood3/fasteners', model: model({ id: 'folo-n-coco', name: 'folo-n-coco', source: 'published' }) },
+      { name: 'fine-tune from published weights', config: ft({ weights: 'folo-n' }), data: 'D:/folo-dogfood3/fasteners', model: model({ id: 'folo-n', name: 'folo-n', source: 'published' }) },
     ];
     const fixture = cases.map(({ name, config, data, model: mod }) => {
       const c = trainCommand(config, data, mod);

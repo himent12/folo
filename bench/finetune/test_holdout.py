@@ -138,9 +138,9 @@ class Variant(unittest.TestCase):
         self.assertEqual([common.from_weights(v) for v in common.VARIANTS], [True, False, True])
 
         class A:
-            epochs, batch, imgsz, weights, device = 100, 16, 640, "folo-n-coco-v5", "cpu"
+            epochs, batch, imgsz, weights, device = 100, 16, 640, "folo-n", "cpu"
 
-        self.assertEqual(run_folo.train_config(key, "ds_1", A, None, "ft-x")["weights"], "folo-n-coco-v5")
+        self.assertEqual(run_folo.train_config(key, "ds_1", A, None, "ft-x")["weights"], "folo-n")
         sel = {"seed": 0, "fraction": 0.2, "layout_sha256": "ab"}
         recs = [
             common.result_record(common.RunKey("folo", "folo-n", "bccd", "holdout", s, "ho0"),
@@ -218,7 +218,7 @@ class Runner(fake_folo.Case):
 
     def matrix_toy(self):
         m = self.matrix(compute=None, device="cpu", holdout_seed=0, holdout_fraction=0.2, folo=sys.executable)
-        m.base, m.layouts = {"id": "m_base", "name": "folo-n-coco-v2", "arch": "folo-n", "sha256": "cd" * 32}, {}
+        m.base, m.layouts = {"id": "m_base", "name": "folo-n", "arch": "folo-n", "sha256": "cd" * 32}, {}
         return m
 
     def test_a_holdout_run_trains_on_the_carved_split_and_scores_the_eval_split(self):
@@ -228,7 +228,7 @@ class Runner(fake_folo.Case):
         self.assertEqual((m.train_dir(ho), m.train_dir(pre)), (carved, src))
         spec = m.run_spec(ho)
         self.assertEqual((spec["selection"]["seed"], spec["selection"]["fraction"], spec["selection"]["layout_sha256"], spec["weights"]["name"]),
-                         (0, 0.2, datasets.layout_digest(carved), "folo-n-coco-v2"))
+                         (0, 0.2, datasets.layout_digest(carved), "folo-n"))
         self.assertNotIn("selection", m.run_spec(pre))
 
         run = m.launch(ho, *fake_folo.identity(m, ho))

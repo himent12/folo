@@ -206,7 +206,7 @@ mod tests {
         let mut models = api.models().unwrap();
         let base = models[0].clone();
         for (id, name, source) in
-            [("m_imp", "zz-imported", None), ("m_pub", "folo-n-coco", Some(ModelSource::Published))]
+            [("m_imp", "zz-imported", None), ("m_pub", "folo-n", Some(ModelSource::Published))]
         {
             models.push(Model { id: id.into(), name: name.into(), run_id: None, source, ..base.clone() });
         }

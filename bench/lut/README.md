@@ -9,8 +9,9 @@ layout and loader checks see [FORMAT.md](../../docs/FORMAT.md#packed-detector-we
 
 Start at the repository root with the 2017 COCO training images in
 `$COCO/train2017`. Provide a fused F16 one-to-many detector as `$MODEL`.
-For the reference run use `folo2-s-plus-coco-f16.folo` from
-[weights-v7](https://github.com/himent12/folo/releases/tag/weights-v7).
+The reference run used the archived `folo2-s-plus-coco-f16.folo`
+identified by its digest below. Current [published models](../../docs/CLI.md#weights)
+already contain packed weights.
 The example also accepts a fused F16 FOLO-n. Use a new directory and output
 path. Use a fresh patch dump for each checkpoint.
 

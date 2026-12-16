@@ -241,13 +241,13 @@ describe('Model pure helpers, PrCurves, and calibrated thresholds handoff', () =
     expect(buildExportCli(baseModel, { format: 'folo-f16', decode: true, half: true, axes: 'full' })).toEqual({ line: `folo export --model ${p} --format folo-f16`, placeholder: null });
     for (const [opts, tail] of [[{ decode: false, half: false, axes: 'static' }, ''], [{ decode: true, half: false, axes: 'batch' }, ' --decode --dynamic-batch'], [{ decode: false, half: true, axes: 'hw' }, ' --dynamic-hw --half'], [{ decode: true, half: true, axes: 'full' }, ' --decode --dynamic --half']] as const) expect(buildExportCli(baseModel, { format: 'onnx', ...opts }).line).toBe(`folo export --model ${p} --format onnx${tail}`);
     expect([
-      buildExportCli({ ...baseModel, id: 'folo-n-coco-v5', name: 'folo-n-coco-v5', path: undefined, source: 'published' }, { format: 'onnx', decode: true, half: false, axes: 'batch' }),
+      buildExportCli({ ...baseModel, id: 'folo-n', name: 'folo-n', path: undefined, source: 'published' }, { format: 'onnx', decode: true, half: false, axes: 'batch' }),
       buildExportCli({ ...baseModel, path: 'D:/my models/best.folo' }, { format: 'folo-f16', decode: false, half: false, axes: 'static' }).line,
       buildExportCli({ ...baseModel, path: undefined }, { format: 'folo-f16', decode: false, half: false, axes: 'static' }),
       buildValCli(baseModel).line, buildValCli(baseModel, { datasetPath: 'D:/my data/fasteners', split: 'train', saveThresholds: true, thresholdsPath: 'fasteners-n-best-thresholds.json' }).line,
       buildValCli(baseModel, { split: 'test' }).line.includes('--split test'), buildValCli(baseModel, { saveThresholds: false }).line,
     ]).toEqual([
-      { line: 'folo export --model folo-n-coco-v5 --format onnx --decode --dynamic-batch', placeholder: null }, "folo export --model 'D:/my models/best.folo' --format folo-f16",
+      { line: 'folo export --model folo-n --format onnx --decode --dynamic-batch', placeholder: null }, "folo export --model 'D:/my models/best.folo' --format folo-f16",
       { line: 'folo export --model <path to fasteners-n-best.folo> --format folo-f16', placeholder: 'fasteners-n-best.folo' },
       `folo val --model ${p} --data <dataset> --save-thresholds thresholds.json`, `folo val --model ${p} --data 'D:/my data/fasteners' --split train --save-thresholds fasteners-n-best-thresholds.json`, true, `folo val --model ${p} --data <dataset>`,
     ]);

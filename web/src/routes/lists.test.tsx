@@ -253,7 +253,7 @@ describe('URL filter/sort sync, shared watched.source, and Models/Datasets list 
     await waitTable(tM, 'table.models', () => !!groups(tM)[0]?.textContent?.includes('split of'), 'the groups');
     expect([groups(tM).map((th) => th.firstElementChild?.textContent), groups(tM).map((th) => th.textContent!.includes('not ranked'))]).toEqual([['Validation split of fasteners', 'Validation split of shapes', 'Validation split of shapes-hard', 'Published weights · split unknown', 'Imported · split unknown'], [false, false, false, true, true]]);
     const published = qa('table.models tbody', tM).find((b) => q('tr.group', b)?.textContent?.includes('Published weights'))!;
-    expect([q('a.name', published)?.textContent, q('.best', published), markOf(tM, 'fasteners-n-best'), markOf(tM, 'fasteners-n-f16')]).toEqual(['folo-n-coco', null, 'joint best', 'joint best']);
+    expect([q('a.name', published)?.textContent, q('.best', published), markOf(tM, 'fasteners-n-best'), markOf(tM, 'fasteners-n-f16')]).toEqual(['folo-n', null, 'joint best', 'joint best']);
     const heads = qa('table.models thead th', tM), at = heads.findIndex((th) => th.textContent?.trim() === 'Size'); expect(at).toBeGreaterThan(0);
     for (const tr of qa<HTMLTableRowElement>('table.models tbody tr[data-row]', tM)) { const cell = tr.cells[at]!, unit = q('.size-unit', cell)?.textContent; expect(['B', 'KiB', 'MiB', 'GiB']).toContain(unit); expect(cell.textContent!.trim()).toMatch(new RegExp(`^[0-9,.]+ ${unit}$`)); }
     click(q<HTMLButtonElement>('button', heads[at]!)!); await until(() => heads[at]!.getAttribute('aria-sort'), 'sorted by size');

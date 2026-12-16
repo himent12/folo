@@ -29,7 +29,7 @@ fn wait_finished(c: &mut Client, run_id: &str) -> Value {
 }
 
 fn spawn_with_published_model(home: &Path, weights: &Path, seed: u64) -> Client {
-    save_tiny_model(&weights.join("folo-n-coco.folo"), &["circle", "square"], None, seed);
+    save_tiny_model(&weights.join("folo-n.folo"), &["circle", "square"], None, seed);
     let mut c = spawn_weights_old(&["--data-dir", s(home), "--device", "cpu"], weights);
     c.check_tools(&ALL_TOOLS);
     c
@@ -152,16 +152,16 @@ fn published_weights_are_models() {
     let mut c = spawn_weights_old(&["--data-dir", s(&home), "--device", "cpu"], &weights);
     let a = json!({"name": "pub", "images": 8, "imgsz": 64, "classes": ["circle", "square"], "seed": 5});
     let ds_id = vstr(&c.ok("create_synthetic_dataset", a)["id"]);
-    let cfg = json!({"dataset_id": ds_id, "weights": "folo-n-coco", "epochs": 1, "batch": 4, "imgsz": 64, "device": "cpu", "augment": {"close_mosaic": 1}});
+    let cfg = json!({"dataset_id": ds_id, "weights": "folo-n", "epochs": 1, "batch": 4, "imgsz": 64, "device": "cpu", "augment": {"close_mosaic": 1}});
     let e = c.tool_error("train", cfg.clone(), "model_not_found");
-    assert!(vs(&e["hint"]).contains("folo weights pull folo-n-coco"));
+    assert!(vs(&e["hint"]).contains("folo weights pull folo-n"));
 
-    save_tiny_model(&weights.join("folo-n-coco.folo"), &["circle", "square"], None, 9);
+    save_tiny_model(&weights.join("folo-n.folo"), &["circle", "square"], None, 9);
     let models = c.ok0("list_models");
-    let p = varr(&models["items"]).iter().find(|m| m["id"] == "folo-n-coco").expect("not listed");
+    let p = varr(&models["items"]).iter().find(|m| m["id"] == "folo-n").expect("not listed");
     assert!(p["source"] == "published" && p["arch"] == "folo-n" && vs(&p["about"]).contains("COCO"));
     let t = c.ok("train", cfg);
-    assert_eq!(c.ok("run_status", json!({"run_id": t["run_id"]}))["config"]["weights"], "folo-n-coco");
+    assert_eq!(c.ok("run_status", json!({"run_id": t["run_id"]}))["config"]["weights"], "folo-n");
     c.finish();
 }
 
@@ -191,18 +191,18 @@ fn predict_sahi_tta_and_voc_leakage() {
     let (img_id, img_p) = (vstr(&imgs["items"][0]["image_id"]), voc_dir.join(vs(&imgs["items"][0]["file"])));
     let ip = s(&img_p);
 
-    let tiled = c.chk("predict", json!({"model_id": "folo-n-coco", "dataset_id": ds_id, "image_id": img_id, "conf": 0.001, "max_det": 1, "tile": 32, "tile_overlap": 0.25, "tile_full_image": true}));
+    let tiled = c.chk("predict", json!({"model_id": "folo-n", "dataset_id": ds_id, "image_id": img_id, "conf": 0.001, "max_det": 1, "tile": 32, "tile_overlap": 0.25, "tile_full_image": true}));
     assert!(tiled["image"]["width"] == 64 && varr(&tiled["boxes"]).len() <= 1);
-    let tta = c.chk("predict", json!({"model_id": "folo-n-coco", "image_path": ip, "conf": 0.001, "tta": true, "tta_scales": [1.0], "tta_hflip": true}));
+    let tta = c.chk("predict", json!({"model_id": "folo-n", "image_path": ip, "conf": 0.001, "tta": true, "tta_scales": [1.0], "tta_hflip": true}));
     assert_eq!(tta["image"]["width"], 64);
 
     for args in [
-        json!({"model_id": "folo-n-coco", "paths": [ip], "conf": 0.001, "tile": 32, "tile_full_image": false}),
-        json!({"model_id": "folo-n-coco", "paths": [ip], "conf": 0.001, "tta": true, "tta_scales": [1.0], "tta_hflip": false}),
+        json!({"model_id": "folo-n", "paths": [ip], "conf": 0.001, "tile": 32, "tile_full_image": false}),
+        json!({"model_id": "folo-n", "paths": [ip], "conf": 0.001, "tta": true, "tta_scales": [1.0], "tta_hflip": false}),
     ] {
         assert_match(&c.chk("predict_batch", args), json!({"processed": 1, "failed_total": 0}));
     }
-    let bad = json!({"model_id": "folo-n-coco", "image_path": ip, "tile": 32, "tta": true});
+    let bad = json!({"model_id": "folo-n", "image_path": ip, "tile": 32, "tta": true});
     c.tool_error("predict", bad, "invalid_arguments");
     c.finish();
 }
@@ -216,19 +216,19 @@ fn s12_val_diagnostics_dynamic_export_and_dataset_curate() {
     let ds_a = vstr(&c.synth_ds("s12_a", 6, &["circle", "square"], 11)["id"]);
     let ds_b = vstr(&c.synth_ds("s12_b", 6, &["Circle", "star"], 12)["id"]);
 
-    let val = c.chk("val", json!({"model_id": "folo-n-coco", "dataset_id": ds_a, "split": "val", "imgsz": 64, "diagnostics": true, "worst": 2, "diag_conf": 0.05}));
+    let val = c.chk("val", json!({"model_id": "folo-n", "dataset_id": ds_a, "split": "val", "imgsz": 64, "diagnostics": true, "worst": 2, "diag_conf": 0.05}));
     let sum = &val["diagnostics"]["summary"];
     let u = |k: &str| sum[k].as_u64().unwrap();
     assert_eq!(val["diagnostics"]["images_diagnosed"], 1);
     assert_eq!((u("tp") + u("fn_count"), u("tp") + u("fp")), (u("num_truths"), u("num_preds")));
 
     for args in [
-        json!({"model_id": "folo-n-coco", "format": "onnx", "dynamic_batch": true}),
-        json!({"model_id": "folo-n-coco", "format": "onnx", "dynamic_hw": true}),
+        json!({"model_id": "folo-n", "format": "onnx", "dynamic_batch": true}),
+        json!({"model_id": "folo-n", "format": "onnx", "dynamic_hw": true}),
     ] {
         assert!(Path::new(vs(&c.chk("export", args)["path"])).is_file());
     }
-    let bad = json!({"model_id": "folo-n-coco", "format": "folo-f16", "dynamic_batch": true});
+    let bad = json!({"model_id": "folo-n", "format": "folo-f16", "dynamic_batch": true});
     c.tool_error("export", bad, "invalid_arguments");
 
     let merged = c.chk("merge_datasets", json!({"dataset_ids": [ds_a, ds_b], "name": "s12_merged", "normalize": "case-and-whitespace", "class_map": {"star": "triangle"}, "splits": "stratified", "val": 0.25, "seed": 5}));

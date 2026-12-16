@@ -374,12 +374,12 @@ class Runners(unittest.TestCase):
 
     def test_train_config(self):
         class A:
-            epochs, batch, imgsz, weights, device = 100, 16, 640, "folo-n-coco-v2", "cpu"
+            epochs, batch, imgsz, weights, device = 100, 16, 640, "folo-n", "cpu"
 
         key = common.RunKey("folo", "folo-n", "bccd", "pretrained", 1)
         pre = run_folo.train_config(key, "ds_1", A, None, "ft-x")
         self.assertEqual((pre["weights"], pre["seed"], pre["epochs"], pre["batch"], pre["imgsz"], pre["arch"], pre["device"], pre["name"]),
-                         ("folo-n-coco-v2", 1, 100, 16, 640, "folo-n", "cpu", "ft-x"))
+                         ("folo-n", 1, 100, 16, 640, "folo-n", "cpu", "ft-x"))
         self.assertEqual(run_folo.train_config(key, "ds_1", A, None, "ft-x", "m_ef99259f")["weights"], "m_ef99259f")
         self.assertNotIn("compute", pre)
         self.assertNotIn("optimizer", pre)

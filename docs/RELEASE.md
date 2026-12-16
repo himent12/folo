@@ -149,30 +149,19 @@ at the newest published release. Every archive has a `<asset>.sha256` (`<hex>  <
 `SHA256SUMS` lists them all.
 
 ## Weights releases
-Pretrained weights are releases of their own, tagged `weights-v<n>` and made by hand, not by the workflow (the recipes
-are in examples/coco/README.md, Publish): the `.folo` files and a `SHA256SUMS` (`sha256sum` output) listing them, plus
-an entry per file in `folo_api::weights::PUBLISHED`, which is what `folo weights pull <name>` and `folo weights list`
-read. A weights release must be created with `--latest=false` (`gh release create weights-vN --latest=false ...`,
-or `gh release edit weights-vN --latest=false` after the fact) so that `releases/latest`, which the install scripts
-use, keeps pointing at the newest FOLO version: otherwise GitHub marks the newest published release *Latest*, and
-`releases/latest/download/...`, the install scripts and `gh release download --pattern install.sh` look for FOLO's
-binaries in the weights release. A published weights release downloads over plain HTTPS
-(`https://github.com/<repo>/releases/download/<tag>/<file>`), which is how `folo weights pull` gets it, with no
-account; `gh` is only its fallback for a private fork or mirror that answers `404` (docs/CLI.md, Weights). Do not
-replace a published file: caches keep the copy they have (`pull` skips a cached name without `--force`), so a new
-result is a new name.
 
-| tag | names | published |
-|---|---|---|
-| `weights-v1` | `folo-n-coco`, `folo-n-coco-f16` | 2026-11-11 (created as a draft) |
-| `weights-v2` | `folo-n-coco-v2`, `folo-n-coco-v2-f16` | 2026-11-11 (created as a draft) |
-| `weights-v3` | `folo-s-coco`, `folo-s-coco-f16` | 2026-11-11 |
-| `weights-v4` | `folo-n-coco-v3`, `folo-n-coco-v3-f16` | 2026-11-14 |
-| `weights-v5` | `folo-n-coco-v4`, `folo-n-coco-v4-f16` | 2026-11-16 |
-| `weights-v6` | `folo-n-coco-v5`, `folo-n-coco-v5-f16` | 2026-11-18 |
-| `weights-v7` | `folo-n-coco-v6`, `folo-n-coco-v6-f16`, `folo2-s-plus-coco`, `folo2-s-plus-coco-f16` | 2026-12-08 |
+The [models release](https://github.com/himent12/folo/releases/tag/models) holds
+`folo-n.folo`, `folo-s.folo` and `SHA256SUMS`. Each detector has one public name
+and one file for inference and fine-tuning. `folo_api::weights::PUBLISHED` maps the
+names to the selected release and assets. The CLI, Studio, MCP and Desktop share
+this catalog.
 
-All seven carry `--latest=false`.
+Use a new release tag for a new set of files and keep the model names stable.
+Create the release with `--latest=false` so it leaves the binary installer links
+alone. Include the measured settings and the minimum source revision that can
+read the files. Verify both the checksums and an anonymous `folo weights pull`
+from a fresh cache before retiring a previous set. Existing caches retain their
+files until `pull --force`. See [Weights](CLI.md#weights) for paths and mirrors.
 
 **If "latest" is a weights release.** When no published release is marked latest, GitHub picks one, which can be
 a weights release. Then `releases/latest/download/...` and `install.sh` without `--version` do not find the

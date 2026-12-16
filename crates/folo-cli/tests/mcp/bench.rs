@@ -9,7 +9,7 @@ use super::harness::{ALL_TOOLS, s, save_tiny_model, spawn_weights_old, tmp_dir};
 fn a_published_model_runs_a_benchmark() {
     let dir = tmp_dir("bench");
     let (weights, home) = (dir.join("weights"), dir.join("home"));
-    save_tiny_model(&weights.join("folo-n-coco.folo"), &["circle", "square"], Some(64), 9);
+    save_tiny_model(&weights.join("folo-n.folo"), &["circle", "square"], Some(64), 9);
     let mut c = spawn_weights_old(&["--data-dir", s(&home), "--device", "cpu"], &weights);
     c.check_tools(&ALL_TOOLS);
     let ds = c.synth_ds("shapes", 20, &["circle", "square"], 3);
@@ -17,7 +17,7 @@ fn a_published_model_runs_a_benchmark() {
     let b = c.chk("create_benchmark", json!({"name": "shapes", "dataset_id": ds["id"], "plan": plan}));
     let started = c.chk(
         "start_bench_entry",
-        json!({"benchmark_id": b["id"], "model_id": "folo-n-coco", "name": "published"}),
+        json!({"benchmark_id": b["id"], "model_id": "folo-n", "name": "published"}),
     );
     assert!(started["total"] == 8 && started["result"].is_null());
 

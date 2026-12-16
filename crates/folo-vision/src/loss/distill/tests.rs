@@ -185,7 +185,7 @@ fn an_o2o_student_weights_the_term_by_w_m() {
 
 #[test]
 fn config_is_validated() {
-    assert!(DistillConfig::new("folo-s-coco").validate().is_ok());
+    assert!(DistillConfig::new("folo-s").validate().is_ok());
     for c in [
         DistillConfig::default(),
         cfg(0.5, 1.5, 0.0),

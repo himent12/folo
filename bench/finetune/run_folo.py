@@ -351,7 +351,7 @@ class Matrix(Ownership):
 _CLI_ARGS = (
     ("--server", {"required": True}), ("--token", {"default": None}), ("--data-root", {"required": True}),
     ("--work-dir", {"required": True}), ("--results", {"required": True}), ("--arch", {"default": "folo-n"}),
-    ("--weights", {"default": "folo-n-coco-v2"}), ("--device", {"default": None}), ("--datasets", {"default": ",".join(datasets.SPECS)}),
+    ("--weights", {"default": "folo-n"}), ("--device", {"default": None}), ("--datasets", {"default": ",".join(datasets.SPECS)}),
     ("--variants", {"default": "pretrained,scratch"}), ("--seeds", {"default": "0,1,2"}),
     ("--holdout-seed", {"type": int, "default": 0}), ("--holdout-fraction", {"type": float, "default": holdout.DEFAULT_FRACTION}),
     ("--scratch-seeds", {"default": "0"}), ("--epochs", {"type": int, "default": 100}),

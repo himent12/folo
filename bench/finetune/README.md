@@ -99,12 +99,16 @@ it differently). Nothing but the code and `datasets.json` is committed.
 
 ## Running it
 
+New runs default to the current `folo-n` weights. The historical tables above used the
+versions specified in each experiment. Use a saved copy of the matching weights to
+repeat a historical measurement.
+
 ```sh
 # datasets (any machine)
 python bench/finetune/datasets.py fetch --root datasets/finetune
 
 # FOLO: a folo serve as the control plane of a RunPod connection (docs/CLOUD.md), one pod per run
-folo weights pull folo-n-coco-v2
+folo weights pull folo-n
 folo serve --port 7979 --data-dir runs/finetune/serve
 python bench/finetune/run_folo.py --server http://127.0.0.1:7979 --data-root datasets/finetune \
     --work-dir runs/finetune/folo --results bench/finetune/results --folo folo \

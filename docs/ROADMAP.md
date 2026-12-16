@@ -1,5 +1,10 @@
 # FOLO roadmap
 
+> [Current model downloads](CLI.md#weights) use `folo-n` and `folo-s`.
+> Earlier checkpoint names in this record identify the exact weights from those
+> experiments. Their releases have been retired.
+
+
 Status keys: `[ ]` todo, `[~]` in progress, `[x]` merged. `#N` is the pull request an item landed in. The milestones
 are the order the project was built in; what is open is marked `[ ]` or `[~]`, most of it under M4.
 

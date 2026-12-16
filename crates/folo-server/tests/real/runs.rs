@@ -472,11 +472,11 @@ async fn predict_maps_corrupt_and_missing_dataset_images() {
 async fn published_weights_list_as_models_and_fine_tune_by_name() {
     let t = TestDir::new("runs-published");
     let (home, cache) = (t.join("home"), t.join("weights"));
-    save_model_at(&cache.join("folo-n-coco.folo"), "n", &["a", "b", "c"], 640, 9);
+    save_model_at(&cache.join("folo-n.folo"), "n", &["a", "b", "c"], 640, 9);
 
     let (plain_app, _) = Http::real_cpu(&home);
-    let e = plain_app.err_get("/api/models/folo-n-coco", 404, "model_not_found").await;
-    assert!(e.hint.unwrap().contains("folo weights pull folo-n-coco"));
+    let e = plain_app.err_get("/api/models/folo-n", 404, "model_not_found").await;
+    assert!(e.hint.unwrap().contains("folo weights pull folo-n"));
     drop(plain_app);
 
     let s =
@@ -486,25 +486,23 @@ async fn published_weights_list_as_models_and_fine_tune_by_name() {
     let published: Vec<&Model> = models.iter().filter(|m| m.source == Some(ModelSource::Published)).collect();
     assert_eq!(published.len(), 1);
     let p = published[0];
-    assert_eq!((p.id.as_str(), p.name.as_str(), p.arch), ("folo-n-coco", "folo-n-coco", Arch::N));
+    assert_eq!((p.id.as_str(), p.name.as_str(), p.arch), ("folo-n", "folo-n", Arch::N));
     assert!(p.about.as_deref().is_some_and(|a| a.contains("COCO")) && p.run_id.is_none());
-    assert_eq!(p.path.as_deref(), Some(folo_api::json::path(cache.join("folo-n-coco.folo")).as_str()));
-    assert_eq!(app.get::<Model>("/api/models/folo-n-coco").await, *p);
-    let e = app.err_get("/api/models/folo-n-coco-f16", 404, "model_not_found").await;
-    assert!(
-        e.message.contains("not downloaded") && e.hint.unwrap().contains("folo weights pull folo-n-coco-f16")
-    );
+    assert_eq!(p.path.as_deref(), Some(folo_api::json::path(cache.join("folo-n.folo")).as_str()));
+    assert_eq!(app.get::<Model>("/api/models/folo-n").await, *p);
+    let e = app.err_get("/api/models/folo-s", 404, "model_not_found").await;
+    assert!(e.message.contains("not downloaded") && e.hint.unwrap().contains("folo weights pull folo-s"));
 
     let ds = app.synth_ds("pub", 5).await;
-    let cfg = merge(tiny(&ds.id, 1), json!({ "weights": "folo-n-coco", "arch": "folo-s" }));
+    let cfg = merge(tiny(&ds.id, 1), json!({ "weights": "folo-n", "arch": "folo-s" }));
     let est: RunEstimate = app.post("/api/runs/estimate", cfg.clone()).await;
     let cmd = est.cli.unwrap();
-    assert!(cmd.contains(" --weights folo-n-coco ") && !cmd.contains("--model") && est.close_mosaic == 0);
+    assert!(cmd.contains(" --weights folo-n ") && !cmd.contains("--model") && est.close_mosaic == 0);
     let run: Run = app.post("/api/runs", cfg).await;
-    assert_eq!((run.config.arch, run.config.weights.as_deref()), (Arch::N, Some("folo-n-coco")));
+    assert_eq!((run.config.arch, run.config.weights.as_deref()), (Arch::N, Some("folo-n")));
     let c = cli(&app, &run.id).await;
     let at = |flag: &str| c.argv.iter().position(|a| a == flag).map(|i| c.argv[i + 1].as_str());
-    assert_eq!((at("--weights"), at("--head")), (Some("folo-n-coco"), Some("o2m")));
+    assert_eq!((at("--weights"), at("--head")), (Some("folo-n"), Some("o2m")));
     assert!(at("--data").is_some_and(|d| Path::new(d).is_dir()));
     assert_eq!(app.wait_run_status(&run.id, TIMEOUT, &["completed", "failed"]).await, "completed");
     let done = app.run_get(&run.id).await;
@@ -521,7 +519,7 @@ async fn published_weights_list_as_models_and_fine_tune_by_name() {
             .await
             .lines
             .iter()
-            .any(|l| l.message.contains("transferred") && l.message.contains("folo-n-coco"))
+            .any(|l| l.message.contains("transferred") && l.message.contains("folo-n"))
     );
 }
 
@@ -551,7 +549,7 @@ async fn cli_reproduction_recipes_for_legacy_transfer_and_folo2() {
         ("run_old_ft", json!({ "dataset_id": "ds_legacy", "epochs": 3, "auto_rule": 5, "warmup_floor": 0 })),
         ("run_new_ft", serde_json::to_value(&new_ft).unwrap()),
     ] {
-        write_run(&home, id, &data, Some("folo-n-coco-v5"), Some(&train));
+        write_run(&home, id, &data, Some("folo-n"), Some(&train));
     }
 
     // Transfer runs without weights preserving custom musgd weights.
