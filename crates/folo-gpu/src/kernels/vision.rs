@@ -39,17 +39,44 @@ kdef!(
     "forecast_midpoint",
     &[R, R, RW],
     Source::Generated(|spec| {
-        let expr = if spec.is_f16() {
-            "Y[i] = T((a + b) * 0.5);"
-        } else {
-            // Select the safe scaling before summing. Preserve tiny terms
-            // on hardware with gradual underflow, including two equal minima.
-            r#"let large = max(abs(a), abs(b)) > bitcast<f32>(0x7effffffu);
+        if spec.get_bool("PACKED_HALF") {
+            // Assign one complete output word to each thread. Independently
+            // addressed inputs can start on either half of a word. Reuse
+            // the cast helpers even on devices with native F16 arithmetic
+            // so denormals survive and ties round to the nearest even value.
+            use super::strided::{FN_F16_DECODE, FN_F16_ENCODE};
+            let helper = format!(
+                "{FN_F16_DECODE}{FN_F16_ENCODE}{}",
+                r#"
+fn average_at(j: u32) -> u32 {
+  let l = pu(1u) + j;
+  let r = pu(2u) + j;
+  let a = (A[l >> 1u] >> ((l & 1u) * 16u)) & 65535u;
+  let b = (B[r >> 1u] >> ((r & 1u) * 16u)) & 65535u;
+  let sum = bitcast<f32>(f16tof32_bits(a)) + bitcast<f32>(f16tof32_bits(b));
+  return f16bits_u32(bitcast<u32>(sum * 0.5));
+}
+"#
+            );
+            return wgsl_256_head(
+                &[("A", "u32"), ("B", "u32")],
+                "u32",
+                &helper,
+                "pu(3u)",
+                r#"  let j = 2u * i;
+  var word = average_at(j);
+  if (j + 1u < pu(0u)) { word |= average_at(j + 1u) << 16u; }
+  Y[i] = word;
+"#,
+            );
+        }
+        // Scale first only if adding might overflow. Equal minima
+        // survive on hardware with gradual F32 underflow.
+        let expr = r#"let large = max(abs(a), abs(b)) > bitcast<f32>(0x7effffffu);
   let l = select(a, a * 0.5, large);
   let r = select(b, b * 0.5, large);
   let sum = l + r;
-  Y[i] = select(sum * 0.5, sum, large);"#
-        };
+  Y[i] = select(sum * 0.5, sum, large);"#;
         let body = format!("  let a = f32(A[pu(1u) + i]); let b = f32(B[pu(2u) + i]);\n  {expr}\n");
         wgsl_256_head(&[("A", "T"), ("B", "T")], "T", "", "pu(0u)", &body)
     })
@@ -182,15 +209,17 @@ pub(crate) fn forecast_midpoint(
     offsets: [usize; 2],
     dtype: DType,
 ) -> Result<()> {
-    check_dtype(ctx, dtype, FORECAST_MIDPOINT.name)?;
+    // Both variants use only u32 and f32. Binary16 storage is word-padded.
+    let packed = dtype == DType::F16;
+    let threads = if packed { n.div_ceil(2) } else { n };
     for (buf, offset) in inputs.into_iter().zip(offsets) {
         let end = check_u32_end(offset, n, "forecast midpoint input")?;
         check_buf(buf, end, dtype, "forecast midpoint input")?;
     }
     check_buf(out, n, dtype, "forecast midpoint output")?;
-    let k = ctx.kernel(&FORECAST_MIDPOINT, Spec::new().f16(dtype == DType::F16))?;
-    let p = Params::new().uz(n)?.uz(offsets[0])?.uz(offsets[1])?;
-    ctx.dispatch(&k, &[inputs[0], inputs[1], out], &p, ctx.grid_1d(n as u64, 256)?)
+    let k = ctx.kernel(&FORECAST_MIDPOINT, Spec::new().bool("PACKED_HALF", packed))?;
+    let p = Params::new().uz(n)?.uz(offsets[0])?.uz(offsets[1])?.uz(threads)?;
+    ctx.dispatch(&k, &[inputs[0], inputs[1], out], &p, ctx.grid_1d(threads as u64, 256)?)
 }
 
 /// Correct one RGB forecast using the most recent NCHW context frames.

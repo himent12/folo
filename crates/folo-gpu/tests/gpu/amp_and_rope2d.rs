@@ -407,6 +407,31 @@ fn reduce_sum_as_long_split_f16_to_f32_parity() {
 }
 
 #[test]
+fn forecast_midpoint_rounds_all_finite_half_ties_without_shader_f16() {
+    let _lk = TEST_LOCK.read().unwrap();
+    let Some((dev, ctx)) = private_no_f16_dev() else { return };
+    assert!(!ctx.caps().shader_f16);
+    let _guard = no_grad();
+    // Adjacent finite magnitudes give exact halfway cases, including at
+    // every exponent transition. The views start on opposite word halves.
+    const N: usize = 0x7bff;
+    for sign in [0u16, 0x8000] {
+        let values = (0..=N).map(|i| half::f16::from_bits(sign | i as u16)).collect::<Vec<_>>();
+        let x = Tensor::from_vec(values, [N + 1]).unwrap().to_device(dev).unwrap();
+        let lhs = x.narrow(0, 0, N).unwrap();
+        let rhs = x.narrow(0, 1, N).unwrap();
+        let (actual, ops) = trace_ops(&ctx, || folo_gpu::try_forecast_midpoint(&lhs, &rhs).unwrap().unwrap());
+        assert_eq!(ops.len(), 1);
+        for (i, got) in super::f16_bits(&actual).into_iter().enumerate() {
+            let want = sign | (i + (i & 1)) as u16;
+            assert_eq!(got, want, "sign {sign:#06x}, lower magnitude {i:#06x}");
+        }
+        let same = folo_gpu::try_forecast_midpoint(&rhs, &rhs).unwrap().unwrap();
+        assert_eq!(super::f16_bits(&same), super::f16_bits(&rhs));
+    }
+}
+
+#[test]
 fn gpu_without_shader_f16_reduce_as_and_matmul_as_fallbacks() {
     let _lk = TEST_LOCK.read().unwrap();
     let Some((dev, ctx)) = private_no_f16_dev() else { return };

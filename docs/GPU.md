@@ -475,12 +475,20 @@ At the end of an [opposite-noise forecast](notes/opposite-noise.md), World
 and Omni have two tensors for each output. `folo_gpu::try_forecast_midpoint`
 combines each pair in one dispatch. The inputs must be nonempty contiguous
 views on one GPU with identical shapes and floating-point types. They can
-share storage and start at different element offsets. A thread reads one
-element of each view and writes one element of a fresh output. The kernel
+share storage and start at different element offsets. The output uses fresh storage. The kernel
 checks the range of each input including its offset. Training with gradients,
 strided views and CPU calls retain the ordinary differentiable operations.
 
-For F16, load both elements into F32, add and halve, then round once. For F32
+For F16, each thread reads two pairs of binary16 values and writes one
+packed word. The final thread handles an odd tail without reading beyond
+either view. Input offsets can land on opposite halves of a word. The kernel
+uses the same integer conversions as the cast operations. It averages in
+F32, then rounds once to nearest with ties to even. This preserves half
+subnormals and works on adapters without `shader-f16`. A private Vulkan
+device with that feature disabled matched all 63,486 adjacent finite pairs
+of the same sign, including exponent transitions.
+
+For F32 each thread processes one pair. It will
 halve the operands before addition when either magnitude exceeds half the
 maximum finite value. Otherwise add before halving, preserving small values
 on hardware with gradual underflow. The threshold uses the exact bit pattern
@@ -500,15 +508,15 @@ happen outside timing.
 
 | Outputs | F32 ordinary | F32 fused | F16 ordinary | F16 fused |
 |---|---:|---:|---:|---:|
-| 64 × 64 RGB | 16.598 | 2.786 | 7.810 | 2.738 |
-| 320 × 96 RGB | 18.478 | 3.016 | 8.546 | 2.980 |
-| 640 × 192 RGB | 26.824 | 3.831 | 11.620 | 3.593 |
-| 64 × 64 with memory and heads | 72.873 | 7.219 | 26.314 | 6.252 |
-| 320 × 96 with three feature maps | 62.566 | 6.454 | 32.466 | 7.300 |
+| 64 × 64 RGB | 20.442 | 2.897 | 9.773 | 3.140 |
+| 320 × 96 RGB | 22.294 | 3.516 | 8.939 | 3.320 |
+| 640 × 192 RGB | 32.159 | 4.320 | 11.543 | 3.969 |
+| 64 × 64 with memory and heads | 70.146 | 9.265 | 29.943 | 7.515 |
+| 320 × 96 with three feature maps | 72.351 | 8.557 | 33.930 | 7.720 |
 
 Each pair needs one dispatch, down from 12 traced operations in F32 and
 five in F16. The outputs matched bit for bit on all ten fixtures. The
-fused means took less time in 119 of 120 paired rounds. The
+fused means took less time in 118 of 120 paired rounds. The
 [whole-step results](notes/opposite-noise.md#averaging-on-the-gpu) are
 smaller and include regressions.
 

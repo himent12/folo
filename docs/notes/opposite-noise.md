@@ -192,28 +192,29 @@ in that pair.
 
 | Game | Storage | Solver | Composite | One dispatch per pair | Ratio | Wins |
 |---|---|---|---:|---:|---:|---:|
-| Pong | F32 | Euler × 1 | 1.7545 | 1.7060 | 1.028× | 5/6 |
-| Pong | F32 | Euler × 2 | 2.9810 | 3.0360 | 0.982× | 3/6 |
-| Pong | F32 | Midpoint × 2 | 5.6395 | 5.4080 | 1.043× | 4/6 |
-| Shooter | F32 | Euler × 1 | 2.0105 | 1.8020 | 1.116× | 6/6 |
-| Shooter | F32 | Euler × 2 | 3.1500 | 3.1900 | 0.987× | 3/6 |
-| Shooter | F32 | Midpoint × 2 | 5.7015 | 5.7365 | 0.994× | 2/6 |
-| Pong | F16 | Euler × 1 | 1.8150 | 1.6740 | 1.084× | 5/6 |
-| Pong | F16 | Euler × 2 | 2.9070 | 2.8555 | 1.018× | 5/6 |
-| Pong | F16 | Midpoint × 2 | 5.3230 | 5.4850 | 0.970× | 3/6 |
-| Shooter | F16 | Euler × 1 | 1.8785 | 1.8270 | 1.028× | 6/6 |
-| Shooter | F16 | Euler × 2 | 3.1710 | 3.0750 | 1.031× | 6/6 |
-| Shooter | F16 | Midpoint × 2 | 5.5325 | 5.8665 | 0.943× | 1/6 |
+| Pong | F32 | Euler × 1 | 2.0560 | 2.0160 | 1.020× | 2/6 |
+| Pong | F32 | Euler × 2 | 3.6750 | 3.6070 | 1.019× | 6/6 |
+| Pong | F32 | Midpoint × 2 | 6.7395 | 6.6545 | 1.013× | 6/6 |
+| Shooter | F32 | Euler × 1 | 2.3800 | 2.2080 | 1.078× | 6/6 |
+| Shooter | F32 | Euler × 2 | 3.8735 | 3.7955 | 1.021× | 6/6 |
+| Shooter | F32 | Midpoint × 2 | 7.1280 | 7.0025 | 1.018× | 5/6 |
+| Pong | F16 | Euler × 1 | 2.1445 | 2.0920 | 1.025× | 4/6 |
+| Pong | F16 | Euler × 2 | 3.6435 | 3.5920 | 1.014× | 5/6 |
+| Pong | F16 | Midpoint × 2 | 6.6735 | 6.5210 | 1.023× | 6/6 |
+| Shooter | F16 | Euler × 1 | 2.3465 | 2.2380 | 1.048× | 6/6 |
+| Shooter | F16 | Euler × 2 | 3.7980 | 3.7890 | 1.002× | 3/6 |
+| Shooter | F16 | Midpoint × 2 | 6.7840 | 6.7350 | 1.007× | 4/6 |
 
 All 72 rollout fingerprints matched. For one-step Euler, traced operations
 fell from 310 to 266 on Pong and 278 to 234 on Shooter in F32. In F16 they
-fell from 292 to 276 and 258 to 242. One-step latency fell in 22 of 24
-pairs. Additional one-step checks on Arena and Breakout matched all
-eight fingerprints and were faster in all eight runs. The longer solves
-were mixed, including a 5.8665 ms F16 Midpoint result on Shooter versus
-5.5325 ms before. The averaging step is a small part of an entire solve.
+fell from 292 to 276 and 258 to 242. One-step latency fell in 18 of 24
+pairs. The four ratios of median times ranged from 1.020× to 1.078×.
+The longer solves ranged from 1.002× to 1.023×, with 41 wins in
+48 pairs. Additional one-step checks on Arena and Breakout matched
+all eight fingerprints and were faster in 5 of eight runs.
+The averaging step is a small part of an entire solve.
 
-For the Omni comparison, run the [camera commands](#reproduce-the-omni-comparison)
+For the Omni F32 comparison, run the [camera commands](#reproduce-the-omni-comparison)
 with one Euler step, opposite starts and `OMNI_TIME_PAIRS=15` on each
 of the six clips separately. Alternate build order by clip. Each mode
 gets 90 timed replays per clip. Here both builds use Omni's sequential
