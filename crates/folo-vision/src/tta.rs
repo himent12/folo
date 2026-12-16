@@ -244,25 +244,38 @@ impl<'a> ScaledViews<'a> {
         Ok((Self { model, images, uploaded }, ms))
     }
 
-    /// Keep only the selected inputs for the last, most expensive pass.
-    /// Moving the uploaded handles lets an OOM retry reclaim every buffer.
-    pub(crate) fn selected_final(
+    /// Each input needs at most one more pass. Group images by scale, moving
+    /// their resident handles. On OOM discard future uploads as well, so the
+    /// host retry can reclaim the complete batch.
+    pub(crate) fn finish_selected(
         self,
-        selected: &[bool],
-        size: u32,
+        choices: &[Option<usize>],
+        views: paired::ViewSet,
         nms: &NmsOverride,
-        mirror: paired::ViewPair,
-    ) -> Result<Vec<Prediction>> {
-        assert_eq!(selected.len(), self.images.len());
-        let imgs: Vec<_> =
-            self.images.iter().zip(selected).filter_map(|(&im, &keep)| keep.then_some(im)).collect();
-        if imgs.is_empty() {
-            return Ok(Vec::new());
-        }
-        let uploaded = self.uploaded.map(|v| {
-            v.into_iter().zip(selected).filter_map(|(tensor, &keep)| keep.then_some(tensor)).collect()
+    ) -> Result<Vec<Option<Prediction>>> {
+        assert_eq!(self.images.len(), choices.len());
+        let mut pending = self.uploaded.map(|all| {
+            all.into_iter().zip(choices).map(|(t, slot)| slot.is_some().then_some(t)).collect::<Vec<_>>()
         });
-        ScaledViews { model: self.model, images: &imgs, uploaded }.run(false, size, nms, Some(mirror))
+        let mut out: Vec<_> = (0..choices.len()).map(|_| None).collect();
+        for (slot, (size, mirror)) in views.iter().enumerate().skip(views.fixed_count()) {
+            let ids: Vec<_> =
+                choices.iter().enumerate().filter_map(|(i, &s)| (s == Some(slot)).then_some(i)).collect();
+            if ids.is_empty() {
+                continue;
+            }
+            let images: Vec<_> = ids.iter().map(|&i| self.images[i]).collect();
+            let uploaded = pending
+                .as_mut()
+                .map(|all| ids.iter().map(|&i| all[i].take().expect("one extra pass")).collect());
+            let mut pass = ScaledViews { model: self.model, images: &images, uploaded };
+            let rows = pass.run_releasing(false, size, nms, mirror, || pending = None)?;
+            assert_eq!(ids.len(), rows.len());
+            for (i, row) in ids.into_iter().zip(rows) {
+                out[i] = Some(row);
+            }
+        }
+        Ok(out)
     }
 
     pub(crate) fn run(
@@ -271,6 +284,17 @@ impl<'a> ScaledViews<'a> {
         size: u32,
         nms: &NmsOverride,
         mirror: Option<paired::ViewPair>,
+    ) -> Result<Vec<Prediction>> {
+        self.run_releasing(rect, size, nms, mirror, || {})
+    }
+
+    fn run_releasing(
+        &mut self,
+        rect: bool,
+        size: u32,
+        nms: &NmsOverride,
+        mirror: Option<paired::ViewPair>,
+        mut release_other: impl FnMut(),
     ) -> Result<Vec<Prediction>> {
         let model = self.model;
         let images = self.images;
@@ -281,7 +305,10 @@ impl<'a> ScaledViews<'a> {
                     model.run_uploaded_with_imgsz(&dev[r.clone()], &images[r], rect, size, Some(nms), mirror)
                 })
             },
-            || model.release_gpu_mem(),
+            || {
+                release_other();
+                model.release_gpu_mem()
+            },
             || {
                 run_views_with_oom_fallback(images, &mut |chunk| {
                     model.run_view(chunk, rect, size, Some(nms), mirror)

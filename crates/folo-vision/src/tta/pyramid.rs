@@ -175,19 +175,9 @@ pub(super) fn fuse(views: Observations<'_>, sides: [u32; VIEWS], size: [u32; 2])
     collect(views, sides, size, |_, _| {})
 }
 
-pub(super) fn refined(views: Observations<'_>, sides: [u32; VIEWS], size: [u32; 2]) -> Vec<Detection> {
-    refine_active(views, sides, size, sides)
-}
-
-/// A skipped view is not a negative observation. Exclude its weight when
-/// measuring agreement. The readout keeps its original scale coordinates.
-pub(super) fn early(views: Observations<'_>, sides: [u32; VIEWS], size: [u32; 2]) -> Vec<Detection> {
-    let mut active = sides;
-    active[3] = 0;
-    refine_active(views, sides, size, active)
-}
-
-fn refine_active(
+/// Exclude skipped views from agreement. The readout still uses the
+/// original scale coordinates of the complete schedule.
+pub(super) fn refine_active(
     views: Observations<'_>,
     sides: [u32; VIEWS],
     size: [u32; 2],
@@ -320,7 +310,8 @@ mod tests {
         assert_eq!((pairs[0].a, pairs[0].b), (0, LIMIT as u16));
         let views = ViewSet::pyramid([64; 4]).unwrap();
         let mut nms = NmsConfig { conf: 0.12, max_det: 1, ..NmsConfig::default() };
-        let run = |n: &NmsConfig| views.merge(&a, [b.as_slice(), &[], &[]].into_iter(), [64; 2], n);
+        let run =
+            |n: &NmsConfig| views.merge(&a, |k| Some(if k == 1 { b.as_slice() } else { &[] }), [64; 2], n);
         assert_eq!(run(&nms).len(), 1);
         nms.conf = 0.3;
         assert!(run(&nms).is_empty());
@@ -351,6 +342,34 @@ mod tests {
     }
 
     #[test]
+    fn adaptive_pair_thresholds_and_slots_are_in_original_pixels() {
+        let sizes = [576, 640, 832, 1152];
+        let views = ViewSet::adaptive_pair(sizes).unwrap();
+        assert!(ViewSet::adaptive_pair([576, 832, 832, 1152]).is_err());
+        assert!(ViewSet::adaptive_pair([640, 576, 832, 1152]).is_err());
+        let choose =
+            |w, score, count| views.select(std::iter::repeat_n(det(0., w, score, 0), count), [640, 320]);
+        assert_eq!(choose(32., 0.25, 1), Some(1));
+        assert_eq!(choose(32., 0.25, 8), Some(2));
+        assert_eq!(choose(32., 0.25, 9), Some(3));
+        assert_eq!(choose(192., 0.249, 1), Some(3));
+        assert_eq!(choose(0., 1., 1), Some(3));
+        assert_eq!(choose(32., 0.9, 0), Some(3));
+        let a = [det(12., 112., 0.8, 0)];
+        let b = [det(10., 120., 0.75, 0)];
+        let nms = NmsConfig { conf: 0., ..NmsConfig::default() };
+        for slot in 1..4 {
+            let mut active = [576, 0, 0, 0];
+            active[slot] = sizes[slot];
+            let mut obs: Observations<'_> = [&a, &[], &[], &[]];
+            obs[slot] = &b;
+            let reference = refine_active(obs, sizes, [640, 320], active);
+            assert_eq!(reference.len(), 1);
+            assert_eq!(views.merge(&a, |k| (k == slot).then_some(b.as_slice()), [640, 320], &nms), reference);
+        }
+    }
+
+    #[test]
     fn adaptive_gate_distinguishes_an_omitted_scale_from_a_missed_object() {
         let a = [det(12., 112., 0.8, 3)];
         let obs = [a.as_slice(), &a, &a, &[]];
@@ -362,10 +381,10 @@ mod tests {
         let sides = [640, 640, 640, 1280];
         let adapt = ViewSet::adaptive_pyramid(sides).unwrap();
         let nms = NmsConfig { conf: 0., ..NmsConfig::default() };
-        let short = adapt.merge(&a, [a.as_slice(), &a].into_iter(), [640, 427], &nms);
-        let full = adapt.merge(&a, [a.as_slice(), &a, &[]].into_iter(), [640, 427], &nms);
-        assert_eq!(full, refined(obs, sides, [640, 427]));
-        assert_eq!(short, early(obs, sides, [640, 427]));
+        let short = adapt.merge(&a, |k| (k != 3).then_some(a.as_slice()), [640, 427], &nms);
+        let full = adapt.merge(&a, |k| Some(obs[k]), [640, 427], &nms);
+        assert_eq!(full, refine_active(obs, sides, [640, 427], sides));
+        assert_eq!(short, refine_active(obs, sides, [640, 427], [640, 640, 640, 0]));
         assert_ne!(short, full);
     }
 }

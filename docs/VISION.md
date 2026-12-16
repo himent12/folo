@@ -381,7 +381,20 @@ indicating whether that image needed the fourth pass.
 result and the count of images that ran the last pass. All three take the
 same four sides as the refined path and require the fourth to be strictly
 largest. Prediction samples only selected images at the last size. Validation
-still prepares all four sets of input pixels and selects the rows to infer.
+still prepares all four sets of input pixels on the host. It selects rows of the
+fourth view before GPU upload or conversion to floating point.
+
+For [two passes per image](notes/pyramid-readout.md#choosing-the-second-view),
+supply four strictly increasing sides `[A, B, C, D]`. The detector always
+runs A. It chooses B, C or D for each image and uses the same learned
+refinement on the two active views. B and D are mirrored. The choice
+is independent of the other images in the batch.
+
+- `Predictor::predict_adaptive_pair` returns a prediction and the selected side in pixels.
+- `Predictor::predict_batch_adaptive_pair` returns predictions and selected sides in input order.
+- `folo_vision::val::validate_adaptive_pair_detector` returns the validation result and
+  three image counts in B, C, D order. All four loaders still prepare candidate inputs.
+  Only the selected rows of B, C and D are uploaded and passed through the model.
 
 ### One GPU upload for two or four views
 

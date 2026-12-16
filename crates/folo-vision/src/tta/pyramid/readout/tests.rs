@@ -1,5 +1,5 @@
 use super::*;
-use crate::tta::pyramid::{ABSENT, fuse, refined};
+use crate::tta::pyramid::{ABSENT, fuse, refine_active};
 
 const SIDES: [u32; 4] = [576, 640, 832, 1152];
 
@@ -47,7 +47,7 @@ fn column_and_row_refinement_commute_with_transposition() {
     let run = |rows: &[Detection; 4], size| {
         let views = rows.each_ref().map(std::slice::from_ref);
         let base = fuse(views, SIDES, size);
-        let y = refined(views, SIDES, size);
+        let y = refine_active(views, SIDES, size, SIDES);
         assert_eq!((base.len(), y.len()), (1, 1));
         assert_ne!(base[0].bbox, y[0].bbox);
         let b = base[0].bbox;
@@ -90,5 +90,5 @@ fn only_eligible_groups_in_the_frozen_prefix_can_change() {
     refine(&mut low, &[(0, group)], views, SIDES, [24, 16]);
     assert_eq!(low[0].score, FLOOR);
     assert_eq!(low[0].bbox, d.bbox);
-    assert!(refined([&[]; 4], SIDES, [0; 2]).is_empty());
+    assert!(refine_active([&[]; 4], SIDES, [0; 2], SIDES).is_empty());
 }

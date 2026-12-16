@@ -1639,6 +1639,12 @@ to decide whether to run the largest pass. The first three always run. On an
 early exit the missing view has zero weight in the consensus. The same
 learned score and edge corrections apply in both cases.
 
+[`--adaptive-pair`](notes/pyramid-readout.md#choosing-the-second-view)
+uses two views. The smallest image determines which of three larger
+scales to run. Only the two observed scales count toward agreement,
+including when one of them yields no matching box. Refinement keeps
+the original scale indices and treats the two skipped inputs as absent.
+
 ### 9.5 Candidate-first evaluation
 Single-label prediction needs a box only for the anchors whose best class scores `> conf` (tens per image at
 `conf = 0.25`; `o2o`: at most `max_det` of them, the best by score then anchor, at any `conf`), and §6.1's box and

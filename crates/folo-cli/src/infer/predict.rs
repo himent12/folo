@@ -342,7 +342,8 @@ pub fn predict(args: PredictArgs, out: Out) -> Result<(), CliError> {
     check_fusion_iou(args.fusion.fusion_iou)?;
     check_infer_args("predict", args.conf, args.iou, args.max_det, args.imgsz, bounds::INFER_IMGSZ, None)?;
     super::check_paired_size("predict", args.imgsz, args.paired_imgsz)?;
-    let pyramid = super::pyramid_sizes("predict", &args.pyramid_sizes, args.adaptive_pyramid)?;
+    let pyramid =
+        super::pyramid_sizes("predict", &args.pyramid_sizes, args.adaptive_pyramid, args.adaptive_pair)?;
     let (predict_opts, track_cfg) = (build_predict_options(&args)?, build_track_config(&args)?);
     let cal = args
         .thresholds
@@ -402,6 +403,7 @@ pub fn predict(args: PredictArgs, out: Out) -> Result<(), CliError> {
         (predictor.classes().to_vec(), predictor.device().to_string(), precision_of(predictor.detector()));
     let (mut boxes, mut failed, mut frame_index) = (0usize, 0usize, 0usize);
     let mut fourth = 0usize;
+    let mut chosen = [0usize; 3];
     let mut unique_tracks: BTreeSet<u64> = BTreeSet::new();
     let (mut first, mut sum, t_all) = (None::<[f64; 4]>, [0f64; 4], Instant::now());
 
@@ -417,8 +419,16 @@ pub fn predict(args: PredictArgs, out: Out) -> Result<(), CliError> {
             }
         };
         let decode_ms = t.elapsed().as_secs_f64() * 1e3;
+        let mut second = None;
         let mut p = if let Some(sides) = pyramid {
-            if args.adaptive_pyramid {
+            if args.adaptive_pair {
+                predictor.predict_adaptive_pair(&img, sides).map(|(prediction, side)| {
+                    second = Some(side);
+                    let index = sides[1..].iter().position(|&s| s == side).expect("second view in schedule");
+                    chosen[index] += 1;
+                    prediction
+                })
+            } else if args.adaptive_pyramid {
                 predictor.predict_adaptive_pyramid(&img, sides).map(|(p, used)| {
                     fourth += usize::from(used);
                     p
@@ -486,6 +496,9 @@ pub fn predict(args: PredictArgs, out: Out) -> Result<(), CliError> {
             "boxes": boxes_json, "timing": ti.to_api(), "device": device, "dtype": precision,
             "saved": saved.as_ref().map(record_path),
         });
+        if let Some(side) = second {
+            rec["second_imgsz"] = json!(side);
+        }
         if tracks.is_some() {
             rec["frame_index"] = json!(frame_index);
             frame_index += 1;
@@ -520,6 +533,7 @@ pub fn predict(args: PredictArgs, out: Out) -> Result<(), CliError> {
             sides,
             args.refine_pyramid,
             args.adaptive_pyramid.then_some(fourth),
+            args.adaptive_pair.then_some(chosen),
         );
     }
     if tracker.is_some() {

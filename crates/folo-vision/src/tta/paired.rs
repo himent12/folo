@@ -17,32 +17,34 @@ pub(crate) struct ViewPair {
     separation: f32,
 }
 
+#[derive(Clone, Copy)]
+enum Policy {
+    Fuse,
+    Refine,
+    AdaptivePyramid,
+    AdaptivePair,
+}
+
 /// Ordered square passes, with a horizontal reflection in the second
 /// and fourth positions. Only the first pass supplies validation truth.
 #[derive(Clone, Copy)]
 pub(crate) struct ViewSet {
     first: ViewPair,
     second: Option<ViewPair>,
-    refine: bool,
-    pub(crate) adaptive: bool,
+    policy: Policy,
 }
 
 impl ViewSet {
     pub(crate) fn paired(base: u32, mirrored: u32) -> Result<Self> {
-        Ok(Self { first: ViewPair::new(base, mirrored)?, second: None, refine: false, adaptive: false })
+        Ok(Self { first: ViewPair::new(base, mirrored)?, second: None, policy: Policy::Fuse })
     }
 
     pub(crate) fn pyramid([a, b, c, d]: [u32; 4]) -> Result<Self> {
-        Ok(Self {
-            first: ViewPair::new(a, b)?,
-            second: Some(ViewPair::new(c, d)?),
-            refine: false,
-            adaptive: false,
-        })
+        Ok(Self { first: ViewPair::new(a, b)?, second: Some(ViewPair::new(c, d)?), policy: Policy::Fuse })
     }
 
     pub(crate) fn refined_pyramid(sides: [u32; 4]) -> Result<Self> {
-        Ok(Self { refine: true, ..Self::pyramid(sides)? })
+        Ok(Self { policy: Policy::Refine, ..Self::pyramid(sides)? })
     }
 
     /// Measure demand for a higher-resolution observation from the first
@@ -52,7 +54,52 @@ impl ViewSet {
         if sides[..3].iter().any(|&s| s >= sides[3]) {
             return Err(Error::Config("adaptive pyramid needs the fourth size to be the largest".into()));
         }
-        Ok(Self { adaptive: true, ..views })
+        Ok(Self { policy: Policy::AdaptivePyramid, ..views })
+    }
+
+    pub(crate) fn adaptive_pair(sides: [u32; 4]) -> Result<Self> {
+        let views = Self::pyramid(sides)?;
+        if !sides.windows(2).all(|s| s[0] < s[1]) {
+            return Err(Error::Config("adaptive pair needs four strictly increasing sizes".into()));
+        }
+        Ok(Self { policy: Policy::AdaptivePair, ..views })
+    }
+
+    /// Prefix evaluated on every image. At most one more view runs per image.
+    pub(crate) fn fixed_count(self) -> usize {
+        match self.policy {
+            Policy::AdaptivePyramid => 3,
+            Policy::AdaptivePair => 1,
+            _ => self.count(),
+        }
+    }
+
+    /// Only these leading passes contribute to a decision. Validation can
+    /// run a remaining fixed pass concurrently with the decision.
+    pub(crate) fn decide_after(self) -> Option<usize> {
+        match self.policy {
+            Policy::AdaptivePyramid => Some(2),
+            Policy::AdaptivePair => Some(1),
+            _ => None,
+        }
+    }
+
+    /// Zero-based slot of the optional final pass in the supplied schedule.
+    pub(crate) fn select(self, candidates: impl Iterator<Item = Detection>, size: [u32; 2]) -> Option<usize> {
+        match self.policy {
+            Policy::AdaptivePair => {
+                let evidence = detail_mass(candidates, size, 2.);
+                Some(if evidence > 2. {
+                    3
+                } else if evidence > 0.25 {
+                    2
+                } else {
+                    1
+                })
+            }
+            Policy::AdaptivePyramid => needs_detail(candidates, size).then_some(3),
+            _ => None,
+        }
     }
 
     pub(crate) fn count(self) -> usize {
@@ -63,35 +110,47 @@ impl ViewSet {
         std::iter::once(self.first).chain(self.second).flat_map(|p| [(p.base, None), (p.mirrored, Some(p))])
     }
 
+    /// Missing views have no weight. A view which ran and found nothing
+    /// is a real negative observation and keeps its original weight.
     pub(crate) fn merge<'a>(
         self,
         first: &'a [Detection],
-        mut rest: impl Iterator<Item = &'a [Detection]>,
+        other: impl Fn(usize) -> Option<&'a [Detection]>,
         size: [u32; 2],
         nms: &NmsConfig,
     ) -> Vec<Detection> {
-        let mut next = || rest.next().expect("one prediction list per view");
-        let second = next();
-        let Some(b) = self.second else { return self.first.merge(first, second, size, nms) };
+        let Some(b) = self.second else {
+            return self.first.merge(first, other(1).expect("paired view"), size, nms);
+        };
         let a = self.first;
         let sides = [a.base, a.mirrored, b.base, b.mirrored];
-        let third = next();
-        let out = if let Some(fourth) = rest.next() {
-            let fuse = if self.refine { super::pyramid::refined } else { super::pyramid::fuse };
-            fuse([first, second, third, fourth], sides, size)
-        } else {
-            assert!(self.adaptive);
-            super::pyramid::early([first, second, third, &[]], sides, size)
+        let mut active = sides;
+        let mut observations = [first, &[], &[], &[]];
+        for i in 1..4 {
+            if let Some(dets) = other(i) {
+                observations[i] = dets;
+            } else {
+                debug_assert!(i >= self.fixed_count());
+                active[i] = 0;
+            }
+        }
+        let out = match self.policy {
+            Policy::Fuse => super::pyramid::fuse(observations, sides, size),
+            _ => super::pyramid::refine_active(observations, sides, size, active),
         };
         finish(out, nms)
     }
+}
+
+pub(crate) fn needs_detail(detections: impl Iterator<Item = Detection>, size: [u32; 2]) -> bool {
+    detail_mass(detections, size, 1.25) > 1.25
 }
 
 /// Each view contributes at most 128 sorted proposals in original pixels.
 /// Ignore any proposal clipped away with the padding. Weak or empty
 /// observations keep the full search. At a side of 640 px,
 /// objects with geometric-mean side 32 px contribute half their peak weight.
-pub(crate) fn needs_detail(detections: impl Iterator<Item = Detection>, size: [u32; 2]) -> bool {
+fn detail_mass(detections: impl Iterator<Item = Detection>, size: [u32; 2], stop: f64) -> f64 {
     let unit = 20. / size[0].max(size[1]).max(1) as f64;
     let mut mass = 0.;
     let mut confident = false;
@@ -104,12 +163,12 @@ pub(crate) fn needs_detail(detections: impl Iterator<Item = Detection>, size: [u
             let r = (area as f64).sqrt() * unit;
             mass += (d.score as f64).sqrt() / (1. + r * r * r);
             confident |= d.score >= 0.25;
-            if mass > 1.25 {
-                return true;
+            if mass > stop {
+                return mass;
             }
         }
     }
-    !confident || !mass.is_finite()
+    if confident && mass.is_finite() { mass } else { f64::INFINITY }
 }
 
 impl ViewPair {

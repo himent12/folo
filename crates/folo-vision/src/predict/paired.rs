@@ -4,7 +4,7 @@ use super::*;
 use crate::tile::check_image;
 use crate::tta::{
     ScaledViews,
-    paired::{LIMIT, ViewSet, needs_detail},
+    paired::{LIMIT, ViewSet},
 };
 
 impl Predictor {
@@ -63,10 +63,31 @@ impl Predictor {
         imgs: &[Image],
         sides: [u32; 4],
     ) -> Result<(Vec<Prediction>, Vec<bool>)> {
-        self.predict_views(imgs, ViewSet::adaptive_pyramid(sides)?)
+        let (images, extra) = self.predict_views(imgs, ViewSet::adaptive_pyramid(sides)?)?;
+        Ok((images, extra.into_iter().map(|slot| slot.is_some()).collect()))
     }
 
-    fn predict_views(&self, imgs: &[Image], views: ViewSet) -> Result<(Vec<Prediction>, Vec<bool>)> {
+    /// Evaluate the smallest square first and choose exactly one more
+    /// scale per image. Supply four strictly increasing sides. Positions
+    /// two and four are mirrored. Returns the chosen second side in pixels.
+    pub fn predict_adaptive_pair(&self, img: &Image, sides: [u32; 4]) -> Result<(Prediction, u32)> {
+        let (mut output, mut sizes) = self.predict_batch_adaptive_pair(std::slice::from_ref(img), sides)?;
+        Ok((output.pop().expect("one image"), sizes.pop().expect("one size")))
+    }
+
+    /// Like [Self::predict_adaptive_pair] with predictions and chosen
+    /// sizes in input order, including when different images use different scales.
+    pub fn predict_batch_adaptive_pair(
+        &self,
+        imgs: &[Image],
+        sides: [u32; 4],
+    ) -> Result<(Vec<Prediction>, Vec<u32>)> {
+        let (predictions, extra) = self.predict_views(imgs, ViewSet::adaptive_pair(sides)?)?;
+        let chosen = extra.into_iter().map(|s| sides[s.expect("one follow-up view")]).collect();
+        Ok((predictions, chosen))
+    }
+
+    fn predict_views(&self, imgs: &[Image], views: ViewSet) -> Result<(Vec<Prediction>, Vec<Option<usize>>)> {
         if imgs.is_empty() {
             return Ok((Vec::new(), Vec::new()));
         }
@@ -89,49 +110,52 @@ impl Predictor {
         let (mut batch, upload_ms) = ScaledViews::new(self, &refs, views.count())?;
         let mut timing = [upload_ms * inv_n, 0., 0.];
         let mut passes = Vec::with_capacity(views.count());
-        let mut schedule = views.iter();
-        let fixed = views.count() - usize::from(views.adaptive);
-        for (side, mirror) in schedule.by_ref().take(fixed) {
+        let fixed = views.fixed_count();
+        for (side, mirror) in views.iter().take(fixed) {
             let start = Instant::now();
             let results = batch.run(false, side, &ov, mirror)?;
             add_preds_timing(&mut timing, &results, ms(start) * inv_n);
             passes.push(results);
         }
-        let (used, detail) = if let Some((side, mirror)) = schedule.next() {
+        let (used, extra) = if let Some(depth) = views.decide_after() {
             let start = Instant::now();
             let used: Vec<_> = passes[0]
                 .iter()
-                .zip(&passes[1])
-                .map(|(a, b)| {
+                .enumerate()
+                .map(|(i, a)| {
                     let candidates =
-                        [a, b].into_iter().flat_map(|p| p.detections.iter().take(LIMIT).copied());
-                    needs_detail(candidates, [a.width, a.height])
+                        passes[..depth].iter().flat_map(|p| p[i].detections.iter().take(LIMIT).copied());
+                    views.select(candidates, [a.width, a.height])
                 })
                 .collect();
             timing[2] += ms(start) * inv_n;
             let start = Instant::now();
-            let last = batch.selected_final(&used, side, &ov, mirror.expect("mirrored fourth view"))?;
-            add_preds_timing(&mut timing, &last, ms(start) * inv_n);
-            (used, last)
+            let extra = batch.finish_selected(&used, views, &ov)?;
+            add_preds_timing(&mut timing, extra.iter().flatten(), ms(start) * inv_n);
+            (used, extra)
         } else {
             drop(batch);
             (Vec::new(), Vec::new())
         };
-        let mut detail = detail.iter();
         let start = Instant::now();
         let mut passes = passes.into_iter();
         let mut output = passes.next().expect("first view");
         for (i, x) in output.iter_mut().enumerate() {
-            let rest = passes.as_slice().iter().map(|batch| batch[i].detections.as_slice());
-            let last = (views.adaptive && used[i])
-                .then(|| detail.next().expect("selected image").detections.as_slice());
-            x.detections = views.merge(&x.detections, rest.chain(last), [x.width, x.height], &final_nms);
+            let other = |slot: usize| {
+                if slot < fixed {
+                    Some(passes.as_slice()[slot - 1][i].detections.as_slice())
+                } else if used[i] == Some(slot) {
+                    Some(extra[i].as_ref().expect("chosen view").detections.as_slice())
+                } else {
+                    None
+                }
+            };
+            x.detections = views.merge(&x.detections, other, [x.width, x.height], &final_nms);
         }
         timing[2] += ms(start) * inv_n;
         for p in &mut output {
             p.timing = Timing::new(timing[0], timing[1], timing[2]);
         }
-        debug_assert!(detail.next().is_none());
         Ok((output, used))
     }
 }
@@ -196,21 +220,30 @@ mod tests {
             model.to_device(device).unwrap();
             let cfg = PredictConfig { imgsz: 64, conf: 0., max_det: 128, ..Default::default() };
             let pred = Predictor::new(model, cfg).unwrap();
-            let run = |mask: &[bool]| {
+            let run = |choice: &[Option<usize>], views| {
                 ScaledViews::new(&pred, &refs, 4)
                     .unwrap()
                     .0
-                    .selected_final(mask, 96, &NmsOverride::default(), pair)
+                    .finish_selected(choice, views, &NmsOverride::default())
                     .unwrap()
             };
-            assert!(run(&[false; 3]).is_empty());
-            let selected = run(&[true, false, true]);
+            let views = ViewSet::adaptive_pyramid([32, 64, 64, 96]).unwrap();
+            assert!(run(&[None; 3], views).iter().all(Option::is_none));
+            let selected: Vec<_> = run(&[Some(3), None, Some(3)], views).into_iter().flatten().collect();
             let expected = pred.run_view(&[refs[0], refs[2]], false, 96, None, Some(pair)).unwrap();
             assert_eq!(selected.len(), 2);
             for (a, b) in selected.iter().zip(&expected) {
                 assert_eq!((a.width, a.height), (b.width, b.height));
                 assert!(!a.detections.is_empty());
                 assert_eq!(a.detections, b.detections);
+            }
+            let views = ViewSet::adaptive_pair([32, 64, 96, 128]).unwrap();
+            let choices = [Some(2), Some(1), Some(3)];
+            let mixed = run(&choices, views);
+            for (i, slot) in choices.into_iter().enumerate() {
+                let (side, mirror) = views.iter().nth(slot.unwrap()).unwrap();
+                let direct = pred.run_view(&[refs[i]], false, side, None, mirror).unwrap();
+                assert_eq!(mixed[i].as_ref().unwrap().detections, direct[0].detections);
             }
         }
     }
