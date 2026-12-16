@@ -276,7 +276,8 @@ folo val --model folo-n-coco-v6.folo --data coco --batch 8 \
 Keep the fourth size strictly larger than the first three. The second
 and fourth views are mirrored. Decisions use the top 128 detections
 in each of the **first two** views after per-view suppression and
-rescoring, mapped to original image pixels. With image long side `L`,
+rescoring, mapped to original image pixels. Ignore boxes with zero area
+after clipping away padding. With image long side `L`,
 box area `A` and score `p`, compute
 
 ```text
@@ -355,8 +356,14 @@ workers and one logical thread per performance core on an i7-14700KF.
 | RTX 4080 SUPER F32 | 8.74 | 7.50 | 1.17× | 9.55 | 9.28 |
 | RTX 4080 SUPER F16 | 9.03 | 8.18 | 1.10× | 10.60 | 10.26 |
 
-Selective inference lowered the mean in all 18 comparisons. The slow
-tail changed little because hard images still run every view. Use the
-full path for the best measured COCO AP. For latency-sensitive use,
+Selective inference lowered the mean in all 18 comparisons. A second
+run after excluding empty boxes in the padding also lowered the mean
+in all 18 pairs. The ratios were 1.30× on CPU and 1.16× and 1.17× on
+GPU F32 and F16. The repeated COCO F32 batch-eight predictions matched
+the first run byte for byte, and all three validation rows above were
+unchanged. Both timing runs used a shared workstation.
+
+The slow tail changed little because hard images still run every view.
+Use the full path for the best measured COCO AP. For latency-sensitive use,
 measure your fraction of fourth passes and the tail at your own
 confidence cutoffs. Other checkpoints and domains can change both.

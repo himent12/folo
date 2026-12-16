@@ -88,7 +88,8 @@ impl ViewSet {
 }
 
 /// Each view contributes at most 128 sorted proposals in original pixels.
-/// Weak or empty observations keep the full search. At a side of 640 px,
+/// Ignore any proposal clipped away with the padding. Weak or empty
+/// observations keep the full search. At a side of 640 px,
 /// objects with geometric-mean side 32 px contribute half their peak weight.
 pub(crate) fn needs_detail(detections: impl Iterator<Item = Detection>, size: [u32; 2]) -> bool {
     let unit = 20. / size[0].max(size[1]).max(1) as f64;
@@ -96,7 +97,11 @@ pub(crate) fn needs_detail(detections: impl Iterator<Item = Detection>, size: [u
     let mut confident = false;
     for d in detections {
         if d.score > 0.10 {
-            let r = (d.bbox.area() as f64).sqrt() * unit;
+            let area = d.bbox.area();
+            if area == 0. {
+                continue;
+            }
+            let r = (area as f64).sqrt() * unit;
             mass += (d.score as f64).sqrt() / (1. + r * r * r);
             confident |= d.score >= 0.25;
             if mass > 1.25 {

@@ -328,8 +328,9 @@ fn report_pyramid(
     if let Some(n) = fourth {
         record["adaptive_pyramid"] = json!(true);
         record["fourth_view_images"] = json!(n);
+        let unit = if n == 1 { "image" } else { "images" };
         out.human(format!(
-            "adaptive pyramid at {sides:?} px, fourth view on {n} images, scores and edges refined"
+            "adaptive pyramid at {sides:?} px, fourth view on {n} {unit}, scores and edges refined"
         ));
         return;
     }

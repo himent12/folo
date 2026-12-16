@@ -334,6 +334,12 @@ mod tests {
         use crate::tta::paired::needs_detail;
         let keep = |p, w, side| needs_detail([det(0., w, p, 0); 2].into_iter(), [side, side / 2]);
         assert!(needs_detail(std::iter::empty(), [640, 320]));
+        // A box in letterbox padding can clip to a line. It cannot resolve
+        // an empty scene or add small-object evidence beside a large box.
+        let mut padding = det(0., 32., 0.95, 0);
+        padding.bbox.y2 = padding.bbox.y1;
+        assert!(needs_detail([padding].into_iter(), [640, 320]));
+        assert!(!needs_detail([det(0., 160., 0.7, 0), padding, padding].into_iter(), [640, 320]));
         assert!(keep(0.24, 120., 640));
         assert!(!keep(0.25, 120., 640));
         assert!(keep(0.81, 16., 640));
