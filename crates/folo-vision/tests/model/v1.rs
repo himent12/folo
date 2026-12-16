@@ -15,6 +15,47 @@ use folo_vision::predict::{PredictConfig, Predictor, letterbox_on_host};
 use crate::*;
 
 #[test]
+fn compact_box_preserves_bin_geometry_and_dense_candidate_parity() {
+    let _guard = no_grad();
+    let mut cfg = ModelConfig::new("n", 80).unwrap();
+    assert!(!serde_json::to_string(&cfg).unwrap().contains("compact_box"));
+    cfg.compact_box = true;
+    for mut other in [ModelConfig::new("s", 80).unwrap(), ModelConfig::new_v2("n", 80).unwrap()] {
+        other.compact_box = true;
+        assert!(other.validate().unwrap_err().to_string().contains("compact_box"));
+    }
+    let mut m = FoloModel::with_rng(cfg.clone(), &mut CoreRng::seed(2316)).unwrap();
+    assert_eq!(m.num_parameters(), 2_366_352);
+    m.eval();
+    m.fuse().unwrap();
+    assert_eq!(m.num_parameters(), 2_358_736);
+    let path = scratch("compact-fused");
+    m.save(&path).unwrap();
+    let m = FoloModel::open(&path).unwrap();
+    assert_eq!(m.config(), &cfg);
+    let x = rand_img_tensor(1, 192, 256, 2317);
+    let dense = m.forward(&x).unwrap();
+    assert_eq!(dense.box_raw.dims(), &[1, 64, 1008]);
+    assert_eq!(dense.cls_raw.dims(), &[1, 80, 1008]);
+    let nms = NmsConfig {
+        conf: 0.0001,
+        fusion: BoxFusion::Sebf,
+        score: folo_vision::fusion::ScoreRule::DflRank,
+        ..Default::default()
+    };
+    let sparse = m.predict_candidates(&x, &nms).unwrap();
+    assert!(!sparse[0].cands.is_empty());
+    assert_eq!(m.finish_candidates(&sparse[0], &nms), dense.detections(&nms).unwrap()[0]);
+    cfg.head = "o2o".into();
+    let dual = FoloModel::with_rng(cfg, &mut CoreRng::seed(2318)).unwrap();
+    for level in dual.head.levels.iter().chain(dual.head.o2o.as_ref().unwrap()) {
+        let branch = &level.box_branch;
+        assert_eq!(branch.conv1.conv.weight.dims(), &[32, 24, 3, 3]);
+        assert_eq!(branch.out.weight.dims(), &[64, 32, 1, 1]);
+    }
+}
+
+#[test]
 fn nano_downsampling_uses_the_same_kernel_when_traced() {
     let m = fused_v1("n", 3, HeadMode::O2m, 2318, true);
     let x = rand_img_tensor(1, 384, 640, 2319);

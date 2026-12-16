@@ -65,7 +65,7 @@ pub(super) struct ConvWgradShape {
     ow: usize,
 }
 
-fn model_config_for(arch: &str, nc: usize, head: HeadMode) -> Result<ModelConfig> {
+pub(super) fn model_config_for(arch: &str, nc: usize, head: HeadMode) -> Result<ModelConfig> {
     let (is_v2, scale) = parse_arch(arch)?;
     let mut mc = if is_v2 { ModelConfig::new_v2(scale, nc)? } else { ModelConfig::new(scale, nc)? };
     mc.head = head.as_str().into();
@@ -405,12 +405,13 @@ impl ModelStats {
         self.ws_qarep(c_cls, c_cls, h);
         self.conv2d_bias(c_cls, nc, 1, h);
     }
-    fn detect_branch(&mut self, chs: [usize; 3], imgsz: usize, nc: usize, reg_max: usize) {
-        let (c2, c3) = (16usize.max(chs[0] / 4).max(4 * reg_max), chs[0].max(nc.min(100)));
+    fn detect_branch(&mut self, chs: [usize; 3], imgsz: usize, nc: usize, reg_max: usize, compact: bool) {
+        let [hidden, c2] = crate::model::head::Detect::box_widths(chs[0], reg_max, compact);
+        let c3 = chs[0].max(nc.min(100));
         for (&cin, &s) in chs.iter().zip(&[8usize, 16, 32]) {
             let h = imgsz / s;
-            self.conv(cin, c2, 3, 1, h);
-            self.conv(c2, c2, 3, 1, h);
+            self.conv(cin, hidden, 3, 1, h);
+            self.conv(hidden, c2, 3, 1, h);
             self.conv2d_bias(c2, 4 * reg_max, 1, h);
             self.conv(cin, cin, 3, cin, h);
             self.pw(cin, c3, h);
@@ -535,10 +536,10 @@ fn analyze_folo_model(cfg: &ModelConfig, imgsz: usize, amp: bool, record_convs: 
         st.c3k2(cat_c, co, r2, s.c3k(c3k), 0.5, h);
     }
     let (reg_max, nc, o2o) = (cfg.reg_max as usize, cfg.num_classes, cfg.has_o2o());
-    st.detect_branch([c16, c19, c22], imgsz, nc, reg_max);
+    st.detect_branch([c16, c19, c22], imgsz, nc, reg_max, cfg.compact_box);
     if o2o {
         let saved = st.eval_forward_bytes;
-        st.detect_branch([c16, c19, c22], imgsz, nc, reg_max);
+        st.detect_branch([c16, c19, c22], imgsz, nc, reg_max, cfg.compact_box);
         st.eval_forward_bytes = saved;
     }
     st.finish_loss(cfg.in_channels, imgsz, reg_max, nc, o2o);

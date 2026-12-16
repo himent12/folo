@@ -195,6 +195,9 @@ pub struct TrainConfig {
     /// Train with signed DFL side distances. Inherit the source model's margin on transfer,
     /// otherwise default to zero. Set to 1–4 input pixels for objects smaller than a stride.
     pub dfl_margin: Option<u32>,
+    /// Narrow the two interior box layers on FOLO-n. Inherit from a Nano checkpoint on transfer.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub compact_box: Option<bool>,
     /// Dense distillation from a frozen teacher (docs/MODEL.md §8.9).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub distill: Option<crate::loss::DistillConfig>,
@@ -321,6 +324,7 @@ impl Default for TrainConfig {
             transfer: false,
             tiny_box_prior: false,
             dfl_margin: None,
+            compact_box: None,
             distill: None,
             decoupled_wd: false,
             cautious_wd: false,
@@ -482,6 +486,7 @@ impl TrainConfig {
             };
         }
         self.scale()?;
+        check!(self.compact_box != Some(true) || self.arch == "folo-n", "compact_box requires folo-n");
         let (m, l) = (&self.musgd, &self.loss);
         let (lo, hi) = (super::MIN_AUTO_BATCH_UTILIZATION, super::MAX_AUTO_BATCH_UTILIZATION);
         check!((1..=10_000).contains(&self.epochs), "epochs must be in 1..=10000, got {}", self.epochs);

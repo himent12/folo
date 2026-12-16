@@ -152,6 +152,9 @@ impl Trainer {
             weights.as_ref().map(|w| Ok::<_, Error>((w.clone(), ModelFile::open(w)?))).transpose()?;
         if let Some((_, file)) = &opened {
             cfg.dfl_margin.get_or_insert(file.metadata().config.dfl_margin);
+            if cfg.arch == "folo-n" && file.metadata().config.compact_box {
+                cfg.compact_box.get_or_insert(true);
+            }
         }
         let v2_mc = opened.as_ref().and_then(|(_, file)| {
             let (src, scale) = (&file.metadata().config, cfg.scale().ok()?);
@@ -365,6 +368,7 @@ impl Trainer {
         };
         if !is_resume {
             mconf.dfl_margin = cfg.dfl_margin.unwrap_or_default();
+            mconf.compact_box = cfg.compact_box.unwrap_or_default();
         }
         let auto_batch_plan = (!is_resume && cfg.auto_batch)
             .then(|| apply_auto_batch(&mut cfg, &mconf, device, n_train, nc, &mut pending_logs))

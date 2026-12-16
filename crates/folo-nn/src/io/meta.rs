@@ -205,6 +205,9 @@ pub struct ModelConfig {
     /// Pixels subtracted from each predicted side distance, at most half the finest stride.
     #[serde(default, skip_serializing_if = "zero_margin")]
     pub dfl_margin: u32,
+    /// Use the Nano detector's 24 → 32 channel localization tower, preserving all 16 bins per side.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub compact_box: bool,
     /// Head type: `"o2m"` (NMS) or `"o2o"` (dual branches, NMS-free).
     pub head: String,
     /// BatchNorm ε.
@@ -245,6 +248,7 @@ impl ModelConfig {
             strides: vec![8, 16, 32],
             reg_max: 16,
             dfl_margin: 0,
+            compact_box: false,
             head: "o2m".into(),
             bn_eps: crate::BN_EPS,
             bn_momentum: crate::BN_MOMENTUM,
@@ -299,6 +303,10 @@ impl ModelConfig {
             ($ok:expr, $($t:tt)+) => { if !$ok { bad.push(format!($($t)+)); } };
         }
         check!(self.dfl_margin <= 4, "dfl_margin must be in 0..=4, got {}", self.dfl_margin);
+        check!(
+            !self.compact_box || (self.family == "folo" && self.scale == "n"),
+            "compact_box requires folo-n"
+        );
         let row = match self.family.as_str() {
             "folo" => {
                 check!(self.spec == 1, "spec {} is not supported for family `folo` (expected 1)", self.spec);

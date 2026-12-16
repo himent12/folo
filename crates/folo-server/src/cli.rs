@@ -440,6 +440,7 @@ pub fn with_recorded_v2_recipe(
     pin!(eq "restarts_cycles", r.restarts_cycles, d.restarts_cycles);
     pin!(eps "multi_scale", r.multi_scale, d.multi_scale, 1e-6);
     pin!(eq "ema_bn_recalibrate_batches", r.ema_bn_recalibrate_batches, d.ema_bn_recalibrate_batches);
+    pin!(opt "compact_box", r.compact_box, d.compact_box);
     pin!(opt "v2_plus", r.v2_plus, d.v2_plus);
     pin!(opt "v2_iou_head", r.v2_iou_head, d.v2_iou_head);
     pin!(opt "v2_spd_stem", r.v2_spd_stem, d.v2_spd_stem);

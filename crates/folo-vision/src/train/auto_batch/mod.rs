@@ -105,7 +105,13 @@ impl AutoBatchRequest {
             teacher_arch,
             teacher_head: teacher_head.unwrap_or(HeadMode::O2m),
             teacher_params,
-            model_config: None,
+            model_config: if cfg.compact_box == Some(true) {
+                let mut mc = footprint::model_config_for(&cfg.arch, num_classes, cfg.head)?;
+                mc.compact_box = true;
+                Some(mc)
+            } else {
+                None
+            },
             teacher_config: None,
         };
         req.validate()?;

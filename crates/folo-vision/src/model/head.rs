@@ -12,12 +12,12 @@ use super::blocks::{Fuse, Init, impl_fuse, impl_module_children};
 /// The level names of the head, `p3 p4 p5` (strides 8, 16, 32).
 pub const LEVELS: [&str; 3] = ["p3", "p4", "p5"];
 
-/// `box_L` of MODEL.md §6.1: `Conv2d(c_box → 4·reg_max)(Conv(c_box→c_box, 3)(Conv(C_L→c_box, 3)(x)))`.
+/// `box_L` of MODEL.md §6.1. The two hidden widths may differ on a compact Nano head.
 /// Tensor names: `conv0.*`, `conv1.*`, `out.{weight, bias}`.
 pub struct BoxBranch {
-    /// `Conv(C_L→c_box, 3, 1)`.
+    /// First 3×3 convolution, from the feature pyramid.
     pub conv0: ConvBnAct,
-    /// `Conv(c_box→c_box, 3, 1)`.
+    /// Second 3×3 convolution, producing `c_box` channels.
     pub conv1: ConvBnAct,
     /// `Conv2d(c_box → 4·reg_max, 1×1)` with bias.
     pub out: Conv2d,
@@ -72,11 +72,11 @@ impl_fuse!(HeadLevel => box_branch, cls_branch);
 
 impl HeadLevel {
     /// MODEL.md §6.1's branches of one level with `c` input channels, drawn from `init` in canonical order.
-    fn new(c: usize, stride: u32, widths: [usize; 2], nc: usize, reg_max: usize, init: &mut Init) -> Self {
-        let [c_box, c_cls] = widths;
+    fn new(c: usize, stride: u32, widths: [usize; 3], nc: usize, reg_max: usize, init: &mut Init) -> Self {
+        let [hidden, c_box, c_cls] = widths;
         let box_branch = BoxBranch {
-            conv0: init.conv(c, c_box, 3, 1),
-            conv1: init.conv(c_box, c_box, 3, 1),
+            conv0: init.conv(c, hidden, 3, 1),
+            conv1: init.conv(hidden, c_box, 3, 1),
             out: Conv2d::new(Conv2dConfig::new(c_box, 4 * reg_max, 1), init.rng),
         };
         let cls_branch = ClsBranch {
@@ -142,7 +142,7 @@ pub struct Detect {
     pub levels: Vec<HeadLevel>,
     /// The one-to-one branch's levels (`head = "o2o"`), or `None`.
     pub o2o: Option<Vec<HeadLevel>>,
-    /// Box branch width, `max(16, C_P3 / 4, 4·reg_max)`.
+    /// Width presented to the final box projection, 32 on compact Nano heads.
     pub c_box: usize,
     /// Class branch width, `max(C_P3, min(nc, 100))`.
     pub c_cls: usize,
@@ -156,6 +156,10 @@ pub struct Detect {
 }
 
 impl Detect {
+    pub(crate) fn box_widths(c_p3: usize, reg_max: usize, compact: bool) -> [usize; 2] {
+        if compact { [24, 32] } else { [16.max(c_p3 / 4).max(4 * reg_max); 2] }
+    }
+
     /// A head over level inputs of `in_channels` channels (P3, P4, P5) with `strides`, with the one-to-one
     /// branch when `o2o`, initialised per §2.9 and with the bias priors of §6.5 written over the output biases.
     pub fn new(
@@ -166,14 +170,25 @@ impl Detect {
         o2o: bool,
         init: &mut Init,
     ) -> Result<Self> {
-        let c_p3 = in_channels[0];
-        let c_box = 16.max(c_p3 / 4).max(4 * reg_max);
-        let c_cls = c_p3.max(num_classes.min(100));
+        Self::with_box_branch(in_channels, strides, num_classes, reg_max, o2o, false, init)
+    }
+
+    pub(super) fn with_box_branch(
+        in_channels: [usize; 3],
+        strides: [u32; 3],
+        num_classes: usize,
+        reg_max: usize,
+        o2o: bool,
+        compact: bool,
+        init: &mut Init,
+    ) -> Result<Self> {
+        let [hidden, c_box] = Self::box_widths(in_channels[0], reg_max, compact);
+        let c_cls = in_channels[0].max(num_classes.min(100));
         let branch = |init: &mut Init| -> Vec<HeadLevel> {
             in_channels
                 .iter()
                 .zip(&strides)
-                .map(|(&c, &s)| HeadLevel::new(c, s, [c_box, c_cls], num_classes, reg_max, init))
+                .map(|(&c, &s)| HeadLevel::new(c, s, [hidden, c_box, c_cls], num_classes, reg_max, init))
                 .collect()
         };
         let levels = branch(init);
