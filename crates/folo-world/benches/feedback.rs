@@ -1,7 +1,8 @@
 //! Paired, free-running tests of local color feedback on 64×64 pixel models.
 //! Set FOLO_BENCH_UNET or FOLO_BENCH_DIT, plus either FOLO_BENCH_DATA (validation
 //! episodes) or FOLO_BENCH_GAME (a discrete simulator). Set FOLO_BENCH_CPU_CHECK to a
-//! window count for short CPU timing and a rollout fingerprint. See docs/WORLD.md.
+//! window count for short CPU timing and a rollout fingerprint. Set FOLO_BENCH_CPU_DUMP
+//! to a new file to compare predicted frames between builds. See docs/WORLD.md.
 
 #[cfg(not(target_arch = "wasm32"))]
 mod common;
@@ -207,12 +208,16 @@ mod native {
         for a in &cases[0].steps[ctx - 1..ctx + 1] {
             std::hint::black_box(engine.step(a).unwrap());
         }
+        use std::io::{BufWriter, Write};
+        let mut dump = std::env::var_os("FOLO_BENCH_CPU_DUMP").map(|path| {
+            BufWriter::new(std::fs::File::create_new(path).expect("choose a fresh FOLO_BENCH_CPU_DUMP"))
+        });
         let mut hash = 0xcbf29ce484222325u64;
         for t in &cases[..count] {
             reset(engine, t, ctx);
             for a in &t.steps[ctx - 1..] {
                 let out = engine.step(a).unwrap();
-                for tensor in [
+                for (kind, tensor) in [
                     Some(out.frame),
                     Some(out.raw_latent),
                     out.reward_tensor,
@@ -220,14 +225,23 @@ mod native {
                     engine.state().memory.clone(),
                 ]
                 .into_iter()
-                .flatten()
+                .enumerate()
                 {
+                    let Some(tensor) = tensor else { continue };
                     for x in data(&tensor) {
+                        if kind == 0
+                            && let Some(w) = &mut dump
+                        {
+                            w.write_all(&x.to_le_bytes()).unwrap();
+                        }
                         assert!(x.is_finite());
                         hash = (hash ^ u64::from(x.to_bits())).wrapping_mul(0x100000001b3);
                     }
                 }
             }
+        }
+        if let Some(mut w) = dump {
+            w.flush().unwrap();
         }
         let mut ms = [0.; 7];
         for (i, t) in ms.iter_mut().enumerate() {

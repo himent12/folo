@@ -60,3 +60,7 @@ harness = false
 [[bench]]
 name = "attention"
 harness = false
+
+[[bench]]
+name = "conditioned"
+harness = false

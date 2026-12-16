@@ -14,6 +14,8 @@ mod conv;
 pub(crate) mod elementwise;
 pub mod gemm;
 mod index;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use norm::conditioned;
 mod norm;
 mod pool;
 mod pool_alloc;
@@ -338,6 +340,17 @@ fn pool_hw(p: &Pool2dParams, pl: (usize, usize, usize), op: &str) -> [usize; 2] 
 pub(crate) enum PooledSlice<'a> {
     Borrowed(&'a [f32]),
     Owned(Vec<f32>),
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl PooledSlice<'_> {
+    /// Take ownership of an input buffer that will become an output.
+    fn into_vec(mut self) -> Vec<f32> {
+        match &mut self {
+            Self::Borrowed(x) => x.to_vec(),
+            Self::Owned(v) => std::mem::take(v),
+        }
+    }
 }
 
 impl std::ops::Deref for PooledSlice<'_> {

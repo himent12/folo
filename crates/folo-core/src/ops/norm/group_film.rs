@@ -57,6 +57,21 @@ impl Tensor {
             check_film_arg(self, fp, n, c, op)?;
         }
 
+        #[cfg(not(target_arch = "wasm32"))]
+        if act == NormAct::Gelu
+            && let (Some(gamma), Some(beta)) = (weight, bias)
+            && film_scale.is_some() == film_shift.is_some()
+            && let Some(y) = crate::cpu::conditioned::group_gelu(
+                self,
+                num_groups,
+                gamma,
+                beta,
+                film_scale.zip(film_shift),
+                eps,
+            )?
+        {
+            return Ok(y);
+        }
         let b = self.backend()?;
         let mut ts: SmallVec<[&Tensor; 5]> = smallvec::smallvec![self];
         let (wi, bi, fsi, fbi) = (

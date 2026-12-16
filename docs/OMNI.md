@@ -145,14 +145,13 @@ reuse Winograd filter transforms across evaluations and
 frames at the cost of extra memory for cached filters. Each residual sum writes into the fresh
 convolution output so the original skip stays intact.
 
-On tensors with at least 16,384 elements, the blocks and the final decoder normalization also apply
-all channel coefficients in one pass over the freshly normalized planes. Given a standardized element
-`z` in sample `n`, channel `c`, the input to GELU is
+The [normalization kernel](CORE.md#conditioned-normalization-on-cpu) also handles the blocks
+and the final decoder normalization. On eligible grids it gathers the input directly into the
+output buffer and applies the channel affine transform, optional FiLM pair and GELU in place.
+For standardized input `z`, the order before GELU is
 `((z * gamma[c] + beta[c]) * (1 + scale[n,c])) + shift[n,c]`. The first normalization in each block
-uses only the inner affine transform. The loop preserves the order of the individual operations and
-removes three full read/write passes for a modulated plane and one for an unmodulated plane.
-At 320×96 in Nano this saves about 259 MiB of logical reads and writes per velocity evaluation
-across the residual blocks and final normalization. Actual memory traffic depends on caching.
+uses just the inner affine transform. The same [residual block](WORLD.md#cpu-flow-blocks) now
+serves both World and Omni.
 Winograd changes the summation order, so small differences can accumulate across frames.
 GPU, wasm, reduced precision and gradient recording retain the original graph.
 
@@ -176,7 +175,7 @@ the clamped RGB tensor, raw output, F3/F4/F5 and any reward and done logits in t
 after all frames by any final recurrent memory. The benchmark checks finite values and repeatable
 fingerprints within each run. Keep these outputs local when the inputs are private.
 
-The following CPU measurements used three trained Nano checkpoints and consecutive frames from the
+These earlier CPU measurements used three trained Nano checkpoints and consecutive frames from the
 same local video resized to each checkpoint's resolution. On a shared i7-14700KF with eight Rayon
 workers, the run order was baseline, optimized, optimized, baseline. Both release binaries used the
 same timing loop. The baseline was `aead1dfb3`, including the coarse decoder projection above.
@@ -202,6 +201,36 @@ six workers and the same two Euler settings. The maximum absolute RGB difference
 were 7.06e-4 at 320×96, zero at 192×192 and 7.36e-4 at 640×192. This is up to 0.094 of an
 8-bit intensity step before quantization. These measurements quantify drift from the direct path.
 They do not measure accuracy against future video, establish a bound for other trajectories or measure GPU speed.
+
+#### Shared normalization and residual blocks
+
+This comparison starts from `f530919c6`, with the cached filters already present. It tests the
+[shared World implementation](WORLD.md#cpu-flow-blocks) on the same trained checkpoints.
+Court and Widefit start with local video frames. Motionfit starts with the seeded benchmark
+RGB context. Use the forecast command above with default horizon 3. Each entry is the median of
+18 full rollout averages over six process pairs in alternating order on eight performance cores
+of the i7-14700KF. Values are milliseconds per frame. Compare only within this table.
+
+| Model | Resolution | Euler steps | Previous | Shared blocks | Speedup | Faster pairs |
+|---|---|---:|---:|---:|---:|---:|
+| court | 320×96 | 1 | 53.12 | 51.81 | 1.03× | 3/6 |
+| court | 320×96 | 4 | 169.83 | 169.94 | 1.00× | 2/6 |
+| motionfit | 192×192 | 1 | 62.17 | 62.93 | 0.99× | 3/6 |
+| motionfit | 192×192 | 4 | 201.03 | 201.83 | 1.00× | 1/6 |
+| widefit | 640×192 | 1 | 196.62 | 196.58 | 1.00× | 4/6 |
+| widefit | 640×192 | 4 | 887.73 | 760.39 | 1.17× | 6/6 |
+
+Widefit at four steps was faster in all six process pairs. The other five median
+changes were within 2.5% in either direction. Motionfit at four steps was slightly
+slower in five of six pairs. An earlier implementation at `414d29734` allocated a
+separate residual sum on small grids. Court at one step slowed from 45.70 to 51.47 ms
+in that series. The in-place version above split those pairs evenly. System load varied
+between series, so these runs cannot isolate the effect of that allocation.
+
+All fingerprints matched across revisions. Comparing the first paired dumps element by element
+also gave identical F32 bits for the three RGB frames, raw endpoints, future feature maps and
+any reward and termination outputs on these six workloads. Both versions used the same guarded
+Winograd path on these grids. This check concerns numerical consistency on short rollouts.
 
 ### Pixel-space (`FoloOmniModel`) vs latent-space (`LatentOmniModel`)
 

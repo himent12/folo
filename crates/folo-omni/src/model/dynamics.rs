@@ -665,10 +665,6 @@ impl OmniDynamicsCore {
             }
         }
         let (scale, shift) = self.out_film.project(cond_eff)?;
-        #[cfg(not(target_arch = "wasm32"))]
-        if super::cpu_adagn::eligible(&feat) {
-            return super::cpu_adagn::gelu(&self.out_norm, &feat, Some((&scale, &shift)));
-        }
         Ok(self.out_norm.forward_film_act(&feat, Some(&scale), Some(&shift), NormAct::Gelu)?)
     }
 
