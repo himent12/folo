@@ -47,6 +47,10 @@ name = "pointwise"
 harness = false
 
 [[bench]]
+name = "spatial"
+harness = false
+
+[[bench]]
 name = "elementwise"
 harness = false
 

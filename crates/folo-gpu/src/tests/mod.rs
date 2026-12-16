@@ -275,6 +275,20 @@ pub(crate) fn trace_names(ctx: &GpuContext, f: impl FnOnce()) -> Vec<&'static st
     trace_with(ctx, f).1
 }
 
+/// Observe the tile that the portable kernel actually dispatched.
+#[track_caller]
+pub(crate) fn traced_gemm_tile(ctx: &GpuContext, name: &str, run: impl FnOnce()) -> (u32, u32, u32) {
+    ctx.trace_begin();
+    run();
+    let ops = ctx.trace_end();
+    let mut found = ops.iter().filter(|op| op.name == name);
+    let op = found.next().expect("expected one portable product");
+    assert!(found.next().is_none(), "multiple {name} dispatches");
+    let dim =
+        |key: &str| op.spec.split_whitespace().find_map(|p| p.strip_prefix(key)).unwrap().parse().unwrap();
+    (dim("BM="), dim("BN="), dim("BK="))
+}
+
 #[track_caller]
 pub(crate) fn traced_splits<R>(ctx: &GpuContext, f: impl FnOnce() -> R) -> usize {
     ctx.trace_begin();

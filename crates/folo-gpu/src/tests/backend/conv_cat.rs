@@ -223,12 +223,13 @@ fn conv_reads_a_channel_slice_in_place() {
 #[test]
 fn compact_projection_cat_and_plain_match_cpu_at_partial_tiles() {
     use crate::UnaryOp as Act;
-    use crate::kernels::conv::{Conv2dDesc, conv2d};
+    use crate::kernels::conv::{Conv2dDesc, conv2d, conv2d_with_config};
     use crate::kernels::gemm::{pick_config_conv, pointwise_config};
     use crate::kernels::pooling::Window2d;
-    use crate::tests::{draw, empty, upload_tensor};
+    use crate::tests::{draw, empty, private_gpu, traced_gemm_tile, upload_tensor};
 
-    let ctx = gpu!();
+    let ctx = private_gpu!();
+    ctx.set_tensor_cores(false);
     let mut rng = Rng::new(771);
     for &dtype in crate::tests::f16_dtypes(&ctx) {
         // Partial rows and columns, and parts crossing K-tile boundaries.
@@ -267,7 +268,10 @@ fn compact_projection_cat_and_plain_match_cpu_at_partial_tiles() {
             act: d.act,
             dtype,
         };
-        conv2d(&ctx, &conv, x.raw(), w.raw(), Some(z.raw()), y.raw()).unwrap();
+        let tile = traced_gemm_tile(&ctx, "gemm", || {
+            conv2d(&ctx, &conv, x.raw(), w.raw(), Some(z.raw()), y.raw()).unwrap();
+        });
+        assert_eq!(tile, (cfg.bm, cfg.bn, cfg.bk));
         assert_close(&y.to_vec().unwrap(), &want, atol, rtol, "pointwise 1×1");
         let parts = [0, 15, 48, 79, k];
         let inputs: Vec<_> = parts.windows(2).map(|p| up(&b[p[0] * n..p[1] * n])).collect();
@@ -277,8 +281,22 @@ fn compact_projection_cat_and_plain_match_cpu_at_partial_tiles() {
             .map(|(t, p)| CatPart { buf: t.raw(), rows: p[1] - p[0], offset: 0, outer: 0 })
             .collect();
         let out = empty(&ctx, m * n, dtype);
-        gemm_cat(&ctx, &d, w.raw(), &cat, Some(z.raw()), out.raw(), None).unwrap();
+        let tile = traced_gemm_tile(&ctx, "gemm_cat", || {
+            gemm_cat(&ctx, &d, w.raw(), &cat, Some(z.raw()), out.raw(), None).unwrap();
+        });
+        assert_eq!(tile, (cfg.bm, cfg.bn, cfg.bk));
         assert_close(&out.to_vec().unwrap(), &want, atol, rtol, "pointwise 4-part");
+        // Exercise tails on non-NVIDIA hardware even when the selector
+        // leaves it on the ordinary tile.
+        let tile = TileConfig { bm: 32, bn: 32, bk: 32, tm: 4, tn: 4 };
+        if cfg != tile && ctx.caps().max_workgroup_storage >= tile.workgroup_bytes() {
+            let z1 = empty(&ctx, m * n, dtype);
+            let z2 = empty(&ctx, m * n, dtype);
+            conv2d_with_config(&ctx, &conv, x.raw(), w.raw(), Some(z.raw()), z1.raw(), Some(tile)).unwrap();
+            gemm_cat(&ctx, &d, w.raw(), &cat, Some(z.raw()), z2.raw(), Some(tile)).unwrap();
+            assert_close(&z1.to_vec().unwrap(), &want, atol, rtol, "explicit compact 1×1");
+            assert_close(&z2.to_vec().unwrap(), &want, atol, rtol, "explicit compact 4-part");
+        }
     }
 }
 
