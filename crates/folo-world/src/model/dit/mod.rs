@@ -294,10 +294,9 @@ impl DiTWorldModel {
         let cond = req.condition(&self.cond_embed, b)?;
 
         // Patchify `[B, C_z * (1 + L), H, W] -> [B, D, H_p, W_p] -> [B, N, D]`.
-        let stem = req.stem(&self.patch_embed, |grid| {
+        let mut tokens = req.stem(&self.patch_embed, |grid| {
             Ok(grid.reshape([b, d, n_tokens])?.transpose(1, 2)?.contiguous()?)
         })?;
-        let mut tokens = req.expand(stem)?;
         let lanes = tokens.dims()[0];
 
         let mid_idx = self.blocks.len().div_ceil(2);
@@ -331,8 +330,7 @@ impl DiTWorldModel {
         let h_final = self.final_norm.forward_adaln(&tokens, Some(&final_scale), Some(&final_shift))?;
         let (reward, done_logits) = match self.reward_done_head.as_ref().filter(|_| req.need_heads) {
             Some(head) => {
-                let (r, d_out) = head.forward(&h_final.narrow(0, 0, b)?, &cond.narrow(0, 0, b)?)?;
-                (Some(r), Some(d_out))
+                req.heads(|start| head.forward(&h_final.narrow(0, start, b)?, &cond.narrow(0, start, b)?))?
             }
             None => (None, None),
         };

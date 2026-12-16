@@ -348,8 +348,7 @@ impl FlowWorldModel {
         let ckpt = self.config.grad_checkpoint;
         let cond = req.condition(&self.cond_embed, b)?;
 
-        let stem = req.stem(&self.in_conv, Ok)?;
-        let mut feat = req.expand(stem)?;
+        let mut feat = req.stem(&self.in_conv, Ok)?;
 
         let mut skips = Vec::with_capacity(4);
         for lvl in &self.down_levels {
@@ -399,14 +398,12 @@ impl FlowWorldModel {
         let (scale, shift) = req.film(&self.out_film, &cond)?;
         let feat = self.out_norm.forward_film_act(&feat, Some(&scale), Some(&shift), NormAct::Gelu)?;
         let (reward, done_logits) = match self.reward_done_head.as_ref().filter(|_| req.need_heads) {
-            Some(head) => {
+            Some(head) => req.heads(|start| {
                 let out_tap = (self.format_spec >= crate::io::WORLD_FORMAT_SPEC)
-                    .then(|| feat.narrow(0, 0, b))
+                    .then(|| feat.narrow(0, start, b))
                     .transpose()?;
-                let (r, d) =
-                    head.forward(&mid1.narrow(0, 0, b)?, out_tap.as_ref(), &cond.narrow(0, 0, b)?)?;
-                (Some(r), Some(d))
-            }
+                head.forward(&mid1.narrow(0, start, b)?, out_tap.as_ref(), &cond.narrow(0, start, b)?)
+            })?,
             None => (None, None),
         };
         // The narrow output convolution also changes split-K reduction order at B=2.

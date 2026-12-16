@@ -410,6 +410,7 @@ pub fn sample_next_frame_from_noise_with_memory<W: WorldModel + ?Sized>(
     // projection. Pack at most 16 times x 2 branches into its leading dimension.
     let midpoint = cfg.solver == OdeSolver::Midpoint;
     let mut times = Vec::new();
+    let mut opposites = false;
     if b == 1
         && device.is_gpu()
         && cfg.num_steps <= 8
@@ -424,7 +425,11 @@ pub fn sample_next_frame_from_noise_with_memory<W: WorldModel + ?Sized>(
                 times.push(Tensor::full_with([1], mid as f64, dtype, device)?);
             }
         }
-        backbone.prepare(cache, &times, &tau, action, null_action.as_ref())?;
+        // With CFG off, both lanes can advance different trajectories at the
+        // same flow time. The auxiliary predictions are averaged only at the
+        // final conditioned evaluation. CFG itself already occupies both lanes.
+        opposites = cfg.antithetic_mean && null_action.is_none() && backbone.can_pair(hz, wz);
+        backbone.prepare(cache, &times, &tau, action, null_action.as_ref(), opposites)?;
     }
     let paired = !times.is_empty() && null_action.is_some();
     let mut eval = |x_t: &Tensor, stage: usize, time: f32, last: bool| -> Result<VelocityOutput> {
@@ -435,11 +440,19 @@ pub fn sample_next_frame_from_noise_with_memory<W: WorldModel + ?Sized>(
             new_time = Tensor::full_with([b], time as f64, dtype, device)?;
             &new_time
         };
+        let primary;
+        let (input, joint) = if opposites {
+            primary = x_t.narrow(0, 0, 1)?;
+            (&primary, Some(x_t))
+        } else {
+            (x_t, None)
+        };
         let mut pair = (null_action.is_some() && !paired).then(EvaluationCache::default);
         let mut predict = |action: &Tensor, null: bool| {
             if let Some((backbone, cache)) = &mut solve {
                 backbone.predict(VelocityRequest {
-                    x_t,
+                    x_t: input,
+                    joint,
                     context,
                     t,
                     tau: &tau,
@@ -467,6 +480,15 @@ pub fn sample_next_frame_from_noise_with_memory<W: WorldModel + ?Sized>(
     };
 
     let interleaved = midpoint && !times.is_empty();
+    if opposites {
+        let start = Tensor::cat(&[z0.clone(), z0.mul_scalar(-1.)?], 0)?;
+        let mut endpoint = integrate(&start, cfg, interleaved, &mut eval)?;
+        // The model has already combined the auxiliary outputs. The two
+        // states must stay distinct all the way through the final solver step.
+        let raw = &endpoint.raw_frame;
+        endpoint.raw_frame = trajectory_midpoint(&raw.narrow(0, 0, 1)?, &raw.narrow(0, 1, 1)?)?;
+        return endpoint.finish(cfg, context, model.codec().is_pixel_identity());
+    }
     let endpoint = integrate(z0, cfg, interleaved, &mut eval)?;
     let endpoint = if cfg.antithetic_mean {
         endpoint.midpoint(integrate(&z0.mul_scalar(-1.)?, cfg, interleaved, &mut eval)?)?
