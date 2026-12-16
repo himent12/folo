@@ -372,30 +372,35 @@ mod tests {
         let null = Tensor::from_slice(&[3u32, 3], [1, 2])?;
         let tau = Tensor::from_slice(&[0.12f32], [1])?;
         let times = [0.0f32, 0.25, 0.5].map(|t| Tensor::from_slice(&[t], [1]).unwrap());
-        let mut cache = SolveCache::default();
-        NativeSampler::Unet(&model).prepare(&mut cache, &times, &tau, &real, Some(&null), false)?;
-        let grid = cache.grid.as_mut().unwrap();
-        let dim = grid.cond.dims()[1];
+        let dim = model.cond_embed.forward(&times[0], &tau, &real, 1)?.dims()[1];
         let layers = [FiLM::new(dim, 8)?, FiLM::new(dim, 8)?];
         for layer in &layers {
             layer.proj.weight.copy_from(&Tensor::randn([16, dim], 0., 0.1, &mut rng))?;
         }
-        for stage in [2, 0, 1, 2] {
-            for (lane, action) in [&real, &null].into_iter().enumerate() {
-                let cond = model.cond_embed.forward(&times[stage], &tau, action, 1)?;
-                for layer in &layers {
-                    let (scale, shift) = grid.film(stage, layer)?;
-                    let (s, b) = layer.project(&cond)?;
-                    for (rows, expected) in [(scale, s), (shift, b)] {
-                        let got = rows.narrow(0, lane, 1)?.to_vec::<f32>()?;
-                        for (x, y) in got.into_iter().zip(expected.to_vec::<f32>()?) {
-                            assert!((x - y).abs() < 1e-5, "stage {stage} lane {lane}: {x} vs {y}");
+        for (opposites, second) in [(false, &null), (true, &real)] {
+            let mut cache = SolveCache::default();
+            let other = (!opposites).then_some(&null);
+            NativeSampler::Unet(&model).prepare(&mut cache, &times, &tau, &real, other, opposites)?;
+            let grid = cache.grid.as_mut().unwrap();
+            assert_eq!(grid.lanes, 2);
+            assert_eq!(grid.cond.dims(), [2 * times.len(), dim]);
+            for stage in [2, 0, 1, 2] {
+                for (lane, action) in [&real, second].into_iter().enumerate() {
+                    let cond = model.cond_embed.forward(&times[stage], &tau, action, 1)?;
+                    for layer in &layers {
+                        let (scale, shift) = grid.film(stage, layer)?;
+                        let (s, b) = layer.project(&cond)?;
+                        for (rows, expected) in [(scale, s), (shift, b)] {
+                            let got = rows.narrow(0, lane, 1)?.to_vec::<f32>()?;
+                            for (x, y) in got.into_iter().zip(expected.to_vec::<f32>()?) {
+                                assert!((x - y).abs() < 1e-5, "stage {stage} lane {lane}: {x} vs {y}");
+                            }
                         }
                     }
                 }
             }
+            assert_eq!(grid.films.len(), layers.len());
         }
-        assert_eq!(grid.films.len(), layers.len());
         Ok(())
     }
 
