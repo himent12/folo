@@ -40,7 +40,9 @@ fn main() {
     model.to_device(dev).unwrap();
     model.eval();
     let base = SampleConfig::new(OdeSolver::Euler, steps)
-        .with_deterministic_init(std::env::var_os("OMNI_ZERO_INIT").is_some());
+        .with_deterministic_init(std::env::var_os("OMNI_ZERO_INIT").is_some())
+        .with_antithetic_mean(std::env::var_os("OMNI_ANTITHETIC").is_some());
+    base.validate().unwrap();
     let mut engine = OmniRolloutEngine::new(model, base, 42).unwrap();
     let rgb = std::fs::read(video).unwrap();
     let hw = h * w;

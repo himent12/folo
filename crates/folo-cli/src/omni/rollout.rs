@@ -89,7 +89,9 @@ fn rollout_with_model<M: OmniModel>(
     let class_names = meta.model.class_names.clone();
     let solver = args.solver.map_or(meta.default_solver, |s| s.to_solver());
     let denoise_steps = args.denoise_steps.unwrap_or(meta.default_denoise_steps);
-    let sample = SampleConfig::new(solver, denoise_steps)
+    let sample = args
+        .forecast_noise
+        .apply(SampleConfig::new(solver, denoise_steps))
         .with_color_feedback(args.color_feedback)
         .with_cfg_scale(normalize_zero(args.cfg));
     let nms = NmsConfig { conf: args.conf, iou: args.iou, ..NmsConfig::default() };
@@ -252,6 +254,7 @@ fn rollout_with_model<M: OmniModel>(
         "solver": solver_name(solver),
         "denoise_steps": denoise_steps,
         "color_feedback": sample.color_feedback,
+        "forecast_noise": args.forecast_noise,
         "refine_forecast_boxes": args.refine_forecast_boxes,
         "horizon": inputs.actions.len(),
         "steps": inputs.actions.len(),

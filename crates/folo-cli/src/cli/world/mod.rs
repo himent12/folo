@@ -130,6 +130,26 @@ impl_enum_map!(WorldOptimizerArg, "Convert to `folo_world::WorldOptimizerChoice`
     Adamw => folo_world::WorldOptimizerChoice::AdamW, Musgd => folo_world::WorldOptimizerChoice::MuSgd,
 });
 
+/// Initialization for a World or Omni point forecast.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ForecastNoiseArg {
+    /// Start each step at one Gaussian draw.
+    #[default]
+    Gaussian,
+    /// Start at zero, with no random draw for this trajectory.
+    Zero,
+    /// Solve from a Gaussian draw and its negative. Average the raw results before feedback.
+    Antithetic,
+}
+
+impl ForecastNoiseArg {
+    /// Select a noise mode without changing the integration schedule.
+    pub fn apply(self, cfg: folo_world::SampleConfig) -> folo_world::SampleConfig {
+        cfg.with_deterministic_init(self == Self::Zero).with_antithetic_mean(self == Self::Antithetic)
+    }
+}
+
 /// Explicit ODE integrator for Rectified Flow sampling.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum)]
 pub enum WorldSolverArg {

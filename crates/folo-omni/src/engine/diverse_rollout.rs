@@ -631,6 +631,15 @@ pub fn sample_diverse_futures<M: OmniModel>(
     const CALLER: &str = "sample_diverse_futures";
     cfg.validate()?;
     sample_cfg.validate()?;
+    ensure_omni!(
+        cfg.num_futures == 1
+            || !sample_cfg.antithetic_mean
+            || !matches!(
+                cfg.strategy,
+                DiverseNoiseStrategy::Antithetic | DiverseNoiseStrategy::AntitheticOrthogonal
+            ),
+        "{CALLER}: antithetic_mean would duplicate opposite future branches. Choose independent or orthogonal futures or disable averaging"
+    );
     validate_nms_config(nms, CALLER)?;
     check_prob_f32(CALLER, "iou_alpha", iou_alpha)?;
     ensure_omni!(!context_frames.is_empty(), "{CALLER}: context_frames must not be empty");

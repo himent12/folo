@@ -374,6 +374,11 @@ fn diverse_futures_end_to_end_discrete_passive_conditioned_and_frames() {
         .with_strategy(DiverseNoiseStrategy::Independent)
         .with_seed(42)
         .with_decode_frames(false);
+    for strategy in [DiverseNoiseStrategy::Antithetic, DiverseNoiseStrategy::AntitheticOrthogonal] {
+        let cfg = cfg_ind.clone().with_strategy(strategy);
+        let pair = sample_cfg.with_antithetic_mean(true);
+        assert!(sample_diverse_futures(&model, &frames, None, &cfg, &pair, &nms, 0.5).is_err());
+    }
     let res_ind = sample_diverse_futures(&model, &frames, None, &cfg_ind, &sample_cfg, &nms, 0.5).unwrap();
     assert_eq!(res_ind.strategy, DiverseNoiseStrategy::Independent);
     assert_eq!(res_ind.branch_detections.len(), 4);

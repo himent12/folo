@@ -353,7 +353,7 @@ enum PlanEnv<W: WorldModel + 'static> {
         target_size: [u32; 2],
     },
     Imagined {
-        engine: RolloutEngine<SharedWorldModel<W>>,
+        engine: Box<RolloutEngine<SharedWorldModel<W>>>,
         target_size: [u32; 2],
         init_state: Option<folo_world::RolloutState>,
     },
@@ -512,7 +512,9 @@ fn run_plan_workload<W: WorldModel + 'static>(
         }
     } else {
         PlanEnv::Imagined {
-            engine: RolloutEngine::new(model, sample, args.seed).map_err(|e| world_error("world plan", e))?,
+            engine: Box::new(
+                RolloutEngine::new(model, sample, args.seed).map_err(|e| world_error("world plan", e))?,
+            ),
             target_size,
             init_state: None,
         }

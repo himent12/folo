@@ -505,6 +505,24 @@ training regime with zero extra ODE evaluations), and compiles the full step int
 `fork_state()` and `restore_state()` are O(1) with zero GPU copies, and `OmniRolloutStep::anticipated_detections()`
 decodes next-frame boxes directly from `FuturePyramid` with zero pixel re-encoding.
 
+### Mean forecast from opposite noise
+
+`folo omni rollout --forecast-noise antithetic` and
+`SampleConfig::with_antithetic_mean(true)` request a single
+[point forecast from two solves](notes/opposite-noise.md). Both trajectories
+share the prepared observation features, action and incoming memory.
+The sampler averages raw endpoints and recurrent outputs before updating
+history and averages the two future pyramids before detection. Usual
+clamping and optional RGB feedback run once. This doubles the number of
+dynamics evaluations. `gaussian` remains the default. `zero` runs one
+deterministic solve.
+
+Averaging differs from drawing separate futures with opposite noise.
+With multiple futures, combining the two would duplicate paired branches.
+The multi-future forecaster rejects that combination for `Antithetic`.
+Diverse rollouts reject it for `Antithetic` and `AntitheticOrthogonal`.
+Independent branches remain available.
+
 ### Feedback in Omni rollouts
 
 For pixel-space RGB forecasts, `folo omni rollout --color-feedback`

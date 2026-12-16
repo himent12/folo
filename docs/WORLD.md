@@ -326,6 +326,11 @@ with `FrameNormalize::NegOneToOne` for pixel-space runs, or `LatentEpisodeCache`
   starts the ODE at `z0 = 0` instead of Gaussian noise `N(0, I)` (leaving the RNG stream untouched in
   `sample_next_frame*` and yielding seed-independent deterministic ODE trajectories in `RolloutEngine` and
   `BatchedRolloutEngine`, while caller-supplied `sample_next_frame_from_noise*` always honors `z0`).
+- **[Opposite-noise forecasts](notes/opposite-noise.md).** `SampleConfig::with_antithetic_mean(true)`
+  solves from the same draw and its negative with the same incoming memory. It averages
+  raw endpoints, symlog rewards, termination logits and next memory before any correction.
+  The pair advances history once. It doubles the velocity evaluations and is incompatible
+  with `deterministic_init`. Each trajectory follows the same solver and guidance rules.
 - **[Local RGB feedback](#local-rgb-feedback).** Optionally correct the final frame before inserting it into the next context. This leaves the current solve and its raw endpoint available for diagnostics.
 - **Factored velocity evaluation.** In a no-grad solve with repeated forwards, the UNet, DiT and
   their latent wrappers keep all `K` evaluations and `G` branches per evaluation (`1` normally,
@@ -365,7 +370,7 @@ with `FrameNormalize::NegOneToOne` for pixel-space runs, or `LatentEpisodeCache`
   action-history ring shift (`[act_1..L-1, action]`) when `context_len > 1` and
   `WorldModel::supports_action_history()` is `true`, and the recurrent memory update `h_{t-1} -> h_t` when
   `WorldModel::memory_shape(...)` is `Some(...)` into one cached GPU command list keyed by
-  `(solver, num_steps, cfg_scale, tau, clamp_output, color_feedback, schedule, cfg_rescale, deterministic_init, context_len,
+  `(solver, num_steps, cfg_scale, tau, clamp_output, color_feedback, schedule, cfg_rescale, deterministic_init, antithetic_mean, context_len,
   has_reward_done, use_history, has_memory)`.
   During multi-step ODE integration (`Euler`, `Midpoint`, `Heun`, with or without CFG), every ODE substep
   reads the **same** incoming `h_{t-1}` and only the final conditioned evaluation's `memory_out` becomes
@@ -511,7 +516,7 @@ channels to recover the corrected RGB, including after a latents-only step.
 The option rejects latent codecs, unclamped solves and gradient recording
 through differentiable inputs. Existing serialized configs omit the
 disabled option and deserialize with it off. Rust callers initializing
-every `SampleConfig` field explicitly must add `color_feedback: false`
+every `SampleConfig` field explicitly must include both `color_feedback: false` and `antithetic_mean: false`
 or use a constructor with the builder.
 
 #### Measuring feedback

@@ -41,6 +41,13 @@ fn make_det(class: u32, cx_norm: f32, cy_norm: f32, res: [u32; 2]) -> Detection 
 fn multi_future_config_validation_rejects_deterministic_collapse() {
     let model = make_tiny_model(disc_action_cfg(), 2, 8, false, 1101);
 
+    // Averaging an external antithetic pair would duplicate each point forecast.
+    let point = SampleConfig::new(OdeSolver::Euler, 2).with_antithetic_mean(true);
+    let paired = MultiFutureConfig::new(2).with_sample(point);
+    assert!(paired.validate().is_err());
+    paired.with_noise_strategy(FutureNoiseStrategy::Independent).validate().unwrap();
+    MultiFutureConfig::new(1).with_sample(point).validate().unwrap();
+
     // Reject deterministic_init = true.
     let bad_det = MultiFutureConfig::new(4)
         .with_sample(SampleConfig::new(OdeSolver::Euler, 4).with_deterministic_init(true));

@@ -139,6 +139,12 @@ impl MultiFutureConfig {
             "{C}: sample.deterministic_init must be false (z0 = 0 collapses all K futures to a single conditional mean)"
         );
         ensure_omni!(
+            self.num_futures == 1
+                || !self.sample.antithetic_mean
+                || self.noise_strategy != FutureNoiseStrategy::Antithetic,
+            "{C}: antithetic_mean would duplicate opposite future branches. Choose independent futures or disable averaging"
+        );
+        ensure_omni!(
             self.num_futures == 1 || self.sample.num_steps >= 2 || self.allow_one_step,
             "{C}: num_futures ({}) > 1 requires sample.num_steps >= 2 (got {}) to prevent 1-step conditional-mean collapse; set allow_one_step = true to override",
             self.num_futures,
