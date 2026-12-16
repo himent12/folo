@@ -826,6 +826,35 @@ the same three models won 31 of 36 pairs. The DiT control ran about 6% slower
 in that earlier series despite bypassing the decoder. The full dumps agreed byte for byte across all
 576 simulated steps between the two versions of the scale checks.
 
+### CPU feed-forward windows
+
+The [CPU SwiGLU implementation](CORE.md#token-windows-for-cpu-swiglu) groups
+feed-forward work by token. Shooter uses this path in each of its six DiT blocks.
+Pong has a U-Net and serves as a control for variation across runs. Each timed
+window starts from the same simulator reset. The [CPU game rollout](#cpu-game-rollouts)
+command, checkpoint digests, single Euler step and eight-worker setup above apply.
+The control uses the tree of `ad83242d6`. Times are medians of 24 process medians
+in milliseconds per step. Each pair alternates which revision runs first. Each
+process times seven windows of 16 recurrent steps after warmup.
+
+| Game | Backbone | Previous ms | Windowed ms | Ratio | Faster pairs |
+|---|---|---:|---:|---:|---:|
+| Shooter | DiT | 8.661 | 8.372 | 1.035× | 17/24 |
+| Pong | U-Net | 7.648 | 7.991 | 0.957× | 8/24 |
+
+The initial six pairs split 3–3 for Shooter. After 18 more pairs, the
+median of the 24 within-pair speedups was 1.030× for Shooter and 0.986×
+for Pong. The table instead divides the two process medians. The unchanged
+U-Net moved by a comparable amount in the opposite direction, so treat
+the small end-to-end gain as tentative. The repeated layer measurements
+give a clearer result.
+
+The output dumps were byte-identical between builds for all 576 steps. This
+includes 128 one-step Euler predictions for each of the four games and 32 more
+per game for Shooter and Pong at two Euler steps and guidance 2. Only Shooter
+exercises the new path. Packing is paid on the first call to each projection.
+The [layer benchmark](CORE.md#token-windows-for-cpu-swiglu) reports that cost separately.
+
 ## Benchmarks (RTX 4080 SUPER)
 
 Post-fusion numbers below were measured on **NVIDIA GeForce RTX 4080 SUPER** (Vulkan, `shader_f16 = true`,

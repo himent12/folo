@@ -717,6 +717,81 @@ The benchmark checks every result bit against the composite operation before tim
 shapes matched on both worker counts. The convolutional rows use eight groups. The transformer
 rows use strided views of the conditioning matrix.
 
+### Token windows for CPU SwiGLU
+
+The DiT feed-forward layer applies two linear maps, with a gate between them.
+The gate acts independently on each token. A group of tokens therefore needs
+no intermediate results from the rest of the sequence. Write `X` for a
+window of `T` rows, `D` for the model width and `H` for the hidden width.
+
+```text
+[G, U] = X W_gate_upᵀ           [T, 2H]
+S      = SiLU(G) ⊙ U             [T, H]
+Y      = S W_downᵀ               [T, D]
+```
+
+The native F32 path keeps the tokens in rows. Pack each weight matrix
+into panels of 16 output channels on first use. The worker reads the
+input snapshot, computes the gate and up projections and replaces the
+gate values with their gated product. The second projection writes
+directly into this worker's rows of the snapshot. Weight mutations
+invalidate the packed panels. Each of the three reads releases its storage
+lock before the next one starts, so a writer can update both matrices in
+either order. No lock spans the parallel work. As with separate layers,
+a caller replacing a whole model must coordinate those updates with inference
+if the two projections need to come from the same model revision.
+
+Each worker needs `2TH` temporary floats beyond the output snapshot.
+The only intermediate activations are this window's gate and up rows.
+The two caches use about `3DH` floats plus panel padding per layer.
+Packing costs time on first use. The arithmetic count is unchanged.
+
+Take the token count divided by the number of Rayon workers and round up
+to a whole micro-panel of six tokens. Cap this window at 36 tokens. At
+`H = 680` the largest window holds 48,960 floats (191.25 KiB). With a batch
+of four 256-token sequences, eight workers together need at most 1.50 MiB
+of live temporary rows. The first ordinary linear layer alone produces
+5.31 MiB of activations for this batch. These sizes exclude the input,
+output, retained weights, and unused capacity in the allocator.
+
+[Tile-Level Activation Overlap](https://arxiv.org/abs/2607.02521)
+studies where to compute the gate inside GPU matrix products. Here the
+CPU worker feeds two existing matrix kernels in sequence. The gate uses
+the ordinary elementwise SiLU approximation, since using the convolution
+epilogue's exponential changed the low bits in the output.
+
+The supported graph has no biases and does not record gradients. Both contiguous
+weights and the possibly strided input must be native CPU F32. The flattened
+token count must be a multiple of 16 and at least 64, and the input must fit in
+64 MiB. The model width is 128 through 512 and the hidden width is a multiple of
+eight from 128 through 1,536. Both reductions use the same ascending 256-wide
+K blocks as ordinary GEMM. Other configurations retain the original operations.
+
+Run `RAYON_NUM_THREADS=8 cargo bench -p folo-world --bench swiglu`,
+then repeat with one worker. Each shape compares the two ordinary
+linear layers and split SiLU gate with `SwiGluFfn::forward`, using
+the same F32 weights and activations. The harness checks every output
+bit before timing. The first call includes weight packing. Warm timings
+use 11 alternating pairs, each with a warm-up for both paths. Values
+are medians of three process medians on an i7-14700KF pinned to the
+performance cores. Times in milliseconds.
+
+| Batch × tokens × D × H | 1 ordinary | 1 window | 8 ordinary | 8 window | 8 ratio | 8 first call |
+|---|---:|---:|---:|---:|---:|---:|
+| 1 × 64 × 128 × 344 | 0.1381 | 0.1389 | 0.0690 | 0.0356 | 1.94× | 0.2151 |
+| 1 × 64 × 256 × 680 | 0.5581 | 0.4552 | 0.1363 | 0.1143 | 1.19× | 0.5195 |
+| 1 × 256 × 256 × 680 | 1.9576 | 1.7911 | 0.3647 | 0.3140 | 1.16× | 0.8268 |
+| 1 × 256 × 256 × 1024 | 3.0601 | 2.7976 | 0.5462 | 0.4728 | 1.16× | 1.3255 |
+| 4 × 256 × 256 × 680 | 8.9421 | 7.6955 | 1.2492 | 1.1161 | 1.12× | 1.8380 |
+| 1 × 256 × 384 × 1024 | 4.8378 | 4.1453 | 0.7339 | 0.6836 | 1.07× | 1.4576 |
+| 1 × 256 × 512 × 1368 | 9.2152 | 8.1058 | 1.2679 | 1.2253 | 1.03× | 3.0277 |
+
+All seven shapes were faster with eight workers in all three launches.
+With one worker the 64-token, 128-channel case was essentially flat.
+The first call is slower than the warm ordinary graph for these shapes.
+These measurements are for the layer alone. See [CPU feed-forward
+windows](WORLD.md#cpu-feed-forward-windows) for trained rollouts.
+
 ### Eight-query self-attention
 
 The native [attention kernel](../crates/folo-core/src/cpu/attention.rs) assigns one query to each of

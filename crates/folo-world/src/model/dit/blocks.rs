@@ -58,6 +58,13 @@ impl SwiGluFfn {
                 x.dims()
             )));
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.w_gate_up.bias.is_none()
+            && self.w_down.bias.is_none()
+            && let Some(out) = folo_core::cpu::try_swiglu_ffn(x, &self.w_gate_up.weight, &self.w_down.weight)?
+        {
+            return Ok(out);
+        }
         let proj = self.w_gate_up.forward(x)?;
         let h = proj.swiglu_split()?;
         Ok(self.w_down.forward(&h)?)
@@ -228,5 +235,42 @@ impl Module for DiTRewardDoneHead {
         f("fc1", &self.fc1);
         f("reward_out", &self.reward_out);
         f("done_out", &self.done_out);
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn swiglu_uses_the_full_graph_for_gradients_and_replaced_biased_layers() -> Result<()> {
+        let mut rng = Rng::seed(6902);
+        let mut ffn = SwiGluFfn::new(128, 344, &mut rng)?;
+        let x = Tensor::randn([1, 64, 128], 0., 0.5, &mut rng).requires_grad_();
+        let out = ffn.forward(&x)?;
+        assert!(out.requires_grad());
+        let gradients = out.sum_all()?.backward()?;
+        assert!(gradients.get(&x).is_some());
+        assert!(gradients.get(&ffn.w_gate_up.weight).is_some());
+        assert!(gradients.get(&ffn.w_down.weight).is_some());
+
+        let _ng = folo_core::no_grad();
+        let eval = |f: &SwiGluFfn| -> Result<Vec<f32>> {
+            let gate = f.w_gate_up.forward(&x)?.swiglu_split()?;
+            let reference = f.w_down.forward(&gate)?;
+            let got = f.forward(&x)?;
+            assert_eq!(got.dims(), x.dims());
+            assert!(!got.requires_grad());
+            let y = got.to_vec::<f32>()?;
+            assert_eq!(y, reference.to_vec::<f32>()?);
+            Ok(y)
+        };
+        let plain = eval(&ffn)?;
+        ffn.w_gate_up.bias = Some(Tensor::full([688], 0.25));
+        assert_ne!(plain, eval(&ffn)?);
+        ffn.w_gate_up.bias = None;
+        ffn.w_down.bias = Some(Tensor::full([128], 0.125));
+        assert_ne!(plain, eval(&ffn)?);
+        Ok(())
     }
 }
