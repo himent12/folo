@@ -2,6 +2,9 @@
 //! the same FOLO-n feature sizes. Run with `cargo bench -p folo-gpu --bench pointwise`.
 //! Uses F32 and, when available, portable F16 storage. Both accumulate in F32.
 
+#[cfg(not(target_arch = "wasm32"))]
+mod common;
+
 #[cfg(target_arch = "wasm32")]
 fn main() {}
 
@@ -12,7 +15,6 @@ fn main() {
     use folo_gpu::kernels::gemm_cat::{CatPart, gemm_cat};
     use folo_gpu::kernels::pooling::Window2d;
     use folo_gpu::{DType, GpuContext, GpuTensor, UnaryOp};
-    use std::time::Instant;
 
     let Ok(ctx) = GpuContext::new() else {
         eprintln!("No GPU available");
@@ -84,37 +86,8 @@ fn main() {
                     gemm_cat(&ctx, &g, a.raw(), &parts, Some(bias.raw()), out.raw(), cfg).unwrap();
                 }
             };
-            dispatch(false);
-            let expected = out.to_vec().unwrap();
-            dispatch(true);
-            let got = out.to_vec().unwrap();
-            let mut max_err = 0.0_f32;
-            for (x, y) in expected.into_iter().zip(got) {
-                assert!(x.is_finite() && y.is_finite());
-                max_err = max_err.max((x - y).abs());
-            }
-            let mut samples = [[0.0_f64; 2]; 9];
-            const REPEATS: usize = 128;
-            for (i, pair) in samples.iter_mut().enumerate() {
-                for j in 0..2 {
-                    let mode = (i + j) % 2;
-                    for _ in 0..8 {
-                        dispatch(mode == 1);
-                    }
-                    ctx.sync().unwrap();
-                    let now = Instant::now();
-                    for _ in 0..REPEATS {
-                        dispatch(mode == 1);
-                    }
-                    ctx.sync().unwrap();
-                    pair[mode] = now.elapsed().as_secs_f64() * 1e6 / REPEATS as f64;
-                }
-            }
-            let [old, auto] = [0, 1].map(|mode| {
-                let mut x = samples.map(|pair| pair[mode]);
-                x.sort_by(f64::total_cmp);
-                x[4]
-            });
+            let (old, auto, max_err) = common::conv_pair(&ctx, &out, dispatch);
+            assert_eq!(max_err, 0.);
             println!(
                 "{name:<15} {h}x{w} {k}->{m}  {old:8.3}  {auto:8.3}  {:.3}x  max abs {max_err:e}",
                 old / auto

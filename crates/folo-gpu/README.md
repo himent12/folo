@@ -28,7 +28,7 @@ and FOLO Desktop (`apps/desktop`) for local inference.
 | `src/dtype.rs`, `src/error.rs` | Buffer element types; `GpuError` (including `DeviceLost`, `OutOfMemory`, and `Limit`). |
 | `src/tests/` | The GPU tests (unit tests, compiled with `cargo test`; `kernel_list.rs`, `pool.rs` and `pipeline_cache.rs` also have unit tests of their own): `backend/` (the backend against folo-core's CPU backend, by area) and kernel-level files (`gemm.rs`, `conv.rs`, `coop.rs`, `elementwise.rs`, ...) plus runtime tests (`runtime.rs`, `readback.rs`, `pool.rs`, `binds.rs`, `plan.rs`, `precompile.rs`, `pipeline_cache.rs`). |
 | `tests/gpu/` | Unified crate-root integration test binary (`main.rs` shared harness + 14 topic modules): `amp_and_rope2d.rs` (RoPE2d, `qk_norm` TC attention, `reduce_sum_as`, `matmul_scaled_as`, `!shader_f16` fallbacks), `amp_shadow_and_oom.rs` (`cast_many_f32_to_f16`, `prewarm_f16_caches`, `AdamW`/`Sgd`/`MuSgd` auto-refresh, `vram_stats()`, OOM/limit guards, soft VRAM trimming), `conv_up2x.rs`, `conv_add.rs`, `conv_cat_train.rs` (`conv2d_up2x`, `conv2d_add`, `conv2d_act_cat` F32/F16/TC/`!shader_f16`/split-K parity, FD checks, `GradScaler`, `ForwardPlans`, tape VRAM, NaN/zero-dim), `coop_small_n.rs` (small-`N` coop GEMM / conv), `det_box_spec.rs` (`det_box.wgsl` loss specialization & extreme logits), `detect_iou.rs` (fused GPU IoU score fusion in `detect.wgsl`), `flash_attn.rs`, `flash_attn_edges.rs`, `qkv_rope.rs` (fused `qkv_qk_norm_rope2d` & `FlashAttention` F32/F16/TC/non-TC/`!shader_f16` parity, NaN/causal-Inf/zero-dim, FD checks, `GradScaler`, `ForwardPlans`, VRAM), `group_norm_split.rs` (spatial-split GroupNorm + FiLM/GELU/SiLU fwd/bwd, `ForwardPlans`, portable fallback), `peak_suppress.rs` (fused `peak_suppress` fwd+bwd, FD, `GradScaler`, 3-level dispatch collapse, zero-dim `poison_uninit`), `pool_plan_vram.rs` (cross-size `ForwardPlans` aliasing under `poison_uninit`, `BufferPool` 1-bucket-up reuse & VRAM bounds). |
-| `benches/` | `common/mod.rs` (shared bench helpers), `gemm.rs`, `conv.rs`, `conv_model.rs`, `pointwise.rs`, `elementwise.rs`, `backend.rs`, `pooling.rs`, `norm_softmax.rs`, `vision.rs`, `readback.rs`. |
+| `benches/` | `common/mod.rs` (shared bench helpers), `gemm.rs`, `conv.rs`, `conv_model.rs`, `pointwise.rs`, `spatial.rs`, `elementwise.rs`, `backend.rs`, `pooling.rs`, `norm_softmax.rs`, `vision.rs`, `readback.rs`. |
 
 Integration tests live under `tests/gpu/` (`main.rs` + topic modules); there is no `build.rs`.
 
@@ -128,6 +128,7 @@ folo-vision assert that list is empty.
 cargo test -p folo-gpu                        # every kernel and the backend against CPU references
 cargo bench -p folo-gpu --bench gemm          # also: conv, conv_model, elementwise, backend, pooling
 cargo bench -p folo-gpu --bench pointwise     # original vs automatic 1×1 tiles at batch 1
+cargo bench -p folo-gpu --bench spatial       # original vs automatic 3×3 tiles at batch 1
 ```
 
 - The GPU tests ask for the shared context (`gpu!()`, or `dev!()` for the backend tests) and return early, printing a

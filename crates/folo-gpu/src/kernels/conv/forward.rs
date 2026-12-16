@@ -40,6 +40,35 @@ pub struct ConvPlan {
     pub splits: Option<usize>,
 }
 
+// Keep the 64 columns and the 16-deep reduction of the ordinary tile.
+// Halving its height costs no extra input traffic for <=32 output rows.
+// For wider layers, trade that traffic for more parallel work only when
+// the original split grid is still small.
+fn spatial_tile(d: &Conv2dDesc, g: &gemm::GemmDesc, base: TileConfig) -> TileConfig {
+    if base != TileConfig::SMALL
+        || d.n != 1
+        || d.groups != 1
+        || d.win != crate::kernels::pooling::Window2d::square(3, 1, 1)
+        || !matches!(d.act, crate::UnaryOp::Silu | crate::UnaryOp::Identity)
+        || !(64..=8192).contains(&g.n)
+        || !g.n.is_multiple_of(4)
+        || ![d.c_in, d.c_out].into_iter().all(|v| (16..=256).contains(&v) && v.is_multiple_of(16))
+    {
+        return base;
+    }
+    let half = TileConfig { bm: 32, ..base };
+    let partition = |tile: TileConfig| {
+        let groups = g.m.div_ceil(tile.bm as usize) * g.n.div_ceil(tile.bn as usize);
+        let k = split::plan(tile.bk as usize, g.k, groups, 1, g.m * g.n, None);
+        (groups, k)
+    };
+    let (groups, k) = partition(base);
+    // A different number of groups can change the split-K heuristic.
+    // Match both the count and the exact boundary of every partial sum.
+    // At 128 groups the camera decoder already has enough parallel work.
+    if (g.m <= 32 || groups * k.0 < 128) && partition(half).1 == k { half } else { base }
+}
+
 /// `y = act(conv2d(x, weight) + bias)`. Returns `(OH, OW)`.
 pub fn conv2d(
     ctx: &GpuContext,
@@ -212,6 +241,15 @@ fn conv2d_at(
         return Ok((oh, ow));
     }
 
+    let tiles = if plan == ConvPlan::default()
+        && ctx.summary().vendor == 0x10de
+        && ctx.summary().backend == "Vulkan"
+        && !folo_core::is_grad_enabled()
+    {
+        Some(spatial_tile(d, &g, gemm::pick_config_conv(ctx, &g)))
+    } else {
+        plan.tiles
+    };
     let extra = res.map_or(split::ConvExtra::None, split::ConvExtra::Residual);
     split::dispatch_gemm_conv(
         ctx,
@@ -219,7 +257,7 @@ fn conv2d_at(
         (&g, &g),
         (oh, ow),
         (weight, x, bias, y, extra),
-        (1, plan.tiles, plan.splits, true),
+        (1, tiles, plan.splits, true),
     )?;
     Ok((oh, ow))
 }
@@ -291,4 +329,59 @@ pub fn conv2d_cat(
         (1, None, None, true),
     )?;
     Ok((oh, ow))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::UnaryOp;
+    use crate::kernels::pooling::Window2d;
+
+    #[test]
+    fn spatial_tiles_keep_split_boundaries_and_skip_busy_grids() {
+        let base = TileConfig::SMALL;
+        let half = TileConfig { bm: 32, ..base };
+        assert!(half.valid() && half.workgroup_bytes() < base.workgroup_bytes());
+        let default = Conv2dDesc {
+            n: 1,
+            c_in: 64,
+            h: 20,
+            w: 20,
+            c_out: 64,
+            groups: 1,
+            win: Window2d::square(3, 1, 1),
+            act: UnaryOp::Silu,
+            dtype: DType::F32,
+        };
+        let tile = |d: &Conv2dDesc| {
+            let (h, w) = d.output().unwrap();
+            spatial_tile(d, &d.gemm_view(h, w, true), base)
+        };
+        assert_eq!(tile(&default), half);
+        assert_eq!(tile(&Conv2dDesc { h: 80, w: 80, ..default.clone() }), base);
+        assert_eq!(tile(&Conv2dDesc { c_in: 32, c_out: 32, h: 80, w: 80, ..default.clone() }), half);
+        let camera = Conv2dDesc { c_in: 128, c_out: 128, act: UnaryOp::Identity, ..default.clone() };
+        assert_eq!(tile(&camera), half); // 112 groups including partial products
+        assert_eq!(tile(&Conv2dDesc { h: 12, w: 40, ..camera }), base); // 128 groups
+        assert_eq!(tile(&Conv2dDesc { h: 21, w: 21, ..default.clone() }), base);
+        assert_eq!(tile(&Conv2dDesc { n: 2, ..default.clone() }), base);
+        assert_eq!(tile(&Conv2dDesc { groups: 2, ..default.clone() }), base);
+        assert_eq!(tile(&Conv2dDesc { win: Window2d::square(3, 2, 1), ..default.clone() }), base);
+        assert_eq!(tile(&Conv2dDesc { c_in: 7, ..default.clone() }), base);
+        assert_eq!(
+            spatial_tile(&default, &default.gemm_view(20, 20, true), TileConfig::MEDIUM),
+            TileConfig::MEDIUM
+        );
+        for c in [16, 32, 48, 64, 96, 128, 192, 256] {
+            for m in [16, 32, 48, 64, 96, 128, 192, 256] {
+                for n in (64..=8192).step_by(4) {
+                    let d = Conv2dDesc { c_in: c, c_out: m, h: 1, w: n, ..default.clone() };
+                    let k = |rows: usize| {
+                        split::plan(16, c * 9, m.div_ceil(rows) * n.div_ceil(64), 1, m * n, None)
+                    };
+                    assert_eq!(k(64), k(tile(&d).bm as usize));
+                }
+            }
+        }
+    }
 }

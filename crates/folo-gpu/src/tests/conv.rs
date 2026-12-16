@@ -119,6 +119,45 @@ fn run_slice(ctx: &Ctx, d: &Conv2dDesc, (c_all, c0, nan): (usize, usize, bool), 
 }
 
 #[test]
+fn spatial_tiles_use_32_rows_and_match_the_ordinary_kernel() {
+    let ctx = private_gpu!();
+    ctx.set_tensor_cores(false);
+    let mut rng = Rng::new(893713);
+    for &dtype in super::f16_dtypes(&ctx) {
+        for (ci, co, h, w, act) in [(16, 16, 12, 12, UnaryOp::Silu), (64, 64, 10, 16, UnaryOp::Identity)] {
+            let d = conv_desc((1, ci, h, w, co, 1, sq(3, 1, 1)), act, dtype);
+            let base = gemm::pick_config_conv(&ctx, &d.gemm_view(h, w, true));
+            let x = draw(&mut rng, ci * h * w, 0.2, dtype);
+            let weights = draw(&mut rng, co * ci * 9, 0.2, dtype);
+            let bias = draw(&mut rng, co, 0.1, dtype);
+            let data = |v: &[f32]| upload_tensor(&ctx, v, dtype);
+            let (gx, gw, gb, y) = (data(&x), data(&weights), data(&bias), empty(&ctx, co * h * w, dtype));
+            let run = |p| {
+                let tile = super::traced_gemm_tile(&ctx, "gemm", || {
+                    conv::conv2d_with_plan(&ctx, &d, gx.raw(), gw.raw(), Some(gb.raw()), y.raw(), p).unwrap();
+                });
+                (tile, y.to_vec().unwrap())
+            };
+            let (old, reference) = run(ConvPlan::default());
+            assert_eq!(old, (base.bm, base.bn, base.bk));
+            let _ng = folo_core::no_grad();
+            let (tile, actual) = run(ConvPlan::default());
+            let narrow = ctx.summary().vendor == 0x10de
+                && ctx.summary().backend == "Vulkan"
+                && base == TileConfig::SMALL;
+            assert_eq!(tile, if narrow { (32, base.bn, base.bk) } else { old });
+            let (atol, rtol) = conv_tol(&d);
+            close(&actual, &cpu_conv(&d, &x, &weights, Some(&bias), false), atol, rtol);
+            assert!(actual.iter().zip(&reference).all(|(a, b)| a.to_bits() == b.to_bits()));
+            let manual = ConvPlan { tiles: Some(base), splits: None };
+            assert_eq!(run(manual).0, old);
+            let fixed = ConvPlan { tiles: None, splits: Some(1) };
+            assert_eq!(run(fixed).0, old);
+        }
+    }
+}
+
+#[test]
 fn conv_implicit_gemm() {
     let (dil, rect) = (win((3, 3), (1, 1), (2, 2), (2, 2)), win((1, 3), (2, 1), (0, 1), (1, 1)));
     let cases = [

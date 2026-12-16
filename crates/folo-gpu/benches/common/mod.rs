@@ -161,3 +161,48 @@ pub fn adamw_sample() -> OptimUpdate {
         eps: 1e-8,
     }
 }
+
+/// Compare an explicit convolution plan with automatic dispatch on the
+/// same tensors. Return median microseconds per call and the largest
+/// absolute difference between the two outputs.
+pub fn conv_pair(ctx: &GpuContext, out: &folo_gpu::GpuTensor, dispatch: impl Fn(bool)) -> (f64, f64, f32) {
+    // All-ones is a NaN in both storage formats. Clear the answer before
+    // each check so a missing store cannot inherit a correct previous value.
+    let verify = |automatic| {
+        let words = (out.numel() * out.dtype().size()).div_ceil(4);
+        folo_gpu::kernels::strided::fill_words(ctx, out.raw(), words, u32::MAX, u32::MAX).unwrap();
+        dispatch(automatic);
+        out.to_vec().unwrap()
+    };
+    let expected = verify(false);
+    let got = verify(true);
+    let mut max_err = 0.0_f32;
+    for (x, y) in expected.into_iter().zip(got) {
+        assert!(x.is_finite() && y.is_finite());
+        max_err = max_err.max((x - y).abs());
+    }
+    let mut samples = [[0.0_f64; 2]; 9];
+    const REPEATS: usize = 128;
+    for (i, pair) in samples.iter_mut().enumerate() {
+        for j in 0..2 {
+            let mode = (i + j) % 2;
+            for _ in 0..8 {
+                dispatch(mode == 1);
+            }
+            ctx.sync().unwrap();
+            let now = Instant::now();
+            for _ in 0..REPEATS {
+                dispatch(mode == 1);
+            }
+            ctx.sync().unwrap();
+            pair[mode] = now.elapsed().as_secs_f64() * 1e6 / REPEATS as f64;
+        }
+    }
+    let [old, auto] = [0, 1].map(|mode| {
+        let mut x = samples.map(|pair| pair[mode]);
+        x.sort_by(f64::total_cmp);
+        x[4]
+    });
+
+    (old, auto, max_err)
+}

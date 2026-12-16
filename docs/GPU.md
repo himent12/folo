@@ -512,7 +512,8 @@ on the store (the GEMM and conv tiles are f32 in workgroup memory).
   `cargo bench -p folo-gpu --bench conv_model` times folo-n / folo-s's weakest forward convs, and with
   `FOLO_CONV_TUNE=1` every regular tile config at 1–8 chunks (on tensor cores: every tensor-core config, then the
   picked one at 1–8 chunks). 1×1 stride-1 convs (the pointwise GEMM) and depthwise
-  convs are not split; a strided 1×1 conv is implicit GEMM and is.
+  convs are not split; a strided 1×1 conv is implicit GEMM and is. For some single-image 3×3 layers
+  the dispatch also [halves the tile height](#fewer-rows-per-spatial-tile) while keeping the original K chunks.
 - `CONV_MODE = 2` is the input gradient as a transposed conv: each thread owns one input pixel and, for
   `k = (c_out, kh, kw)`, reads the output-gradient pixel `((ih + PH - kh·DH) / SH, (iw + PW - kw·DW) / SW)` when
   the divisions are exact and in range (a strided conv leaves the rest zero); stride-1 windows of at most 32 taps
@@ -584,9 +585,11 @@ A 20×20 map projected to 256 channels gives a 256×400 product. The usual
 104 groups of 64 threads. This lets more parts of a small image run at
 once. Each thread still accumulates 4×4 outputs in increasing channel
 order. Loading 32 channels instead of 16 per tile halves the number of
-barriers for these projections. Including padding, double buffering needs
-16,896 bytes of workgroup storage. Smaller tiles can load the same values
-more often. The [NVIDIA matrix multiplication guide](https://docs.nvidia.com/deeplearning/performance/dl-performance-matrix-multiplication/index.html)
+barriers for these projections. The selector conservatively requires
+16,896 bytes of workgroup storage. It budgets one extra column on both
+tiles. The generated pointwise shader pads only the first tile, so its two
+buffers use `2 × 32 × (33 + 32) × 4 = 16,640` bytes in total.
+Smaller tiles can load the same values more often. The [NVIDIA matrix multiplication guide](https://docs.nvidia.com/deeplearning/performance/dl-performance-matrix-multiplication/index.html)
 discusses the balance between reuse and parallelism.
 
 The automatic choice applies to portable 1×1 convolution on NVIDIA Vulkan
@@ -657,6 +660,148 @@ Use the [trained detector harness](../crates/folo-vision/benches/gpu_trained.rs)
 `FOLO_BENCH_WEIGHTS` pointing to the same checkpoint. Each number is the median of four
 process medians. The previous GPU code is from the tree of `15a9b0516`. An earlier trial
 while the GPU was saturated was stopped before completing a pair and excluded from these runs.
+
+#### Fewer rows per spatial tile
+
+A 32-channel output on a 40×40 grid illustrates a different source of
+wasted work. A 64×64 tile launches 256 threads and leaves half of the
+output rows unused. With 32×64, 128 threads cover all 32 channels and
+read the same input columns. In a 64-channel layer the smaller tile
+instead doubles the number of workgroups. That gives more of the GPU
+work to do, at the cost of reading some inputs twice.
+
+The automatic choice starts from the existing 64×64×16 tile. It changes
+only its first dimension. For 3×3 convolution with stride 1, padding 1
+and dilation 1, write the implicit product as `M × K` by `K × N` with
+`M = output channels`, `K = 9 × input channels` and `N = H × W`.
+If the original plan splits K into `S` pieces then its grid has
+
+```text
+G = ceil(M / 64) × ceil(N / 64) × S
+```
+
+Use the smaller tile if `M ≤ 32` or `G < 128`. Both tilings must get
+the same number **and length** of K chunks from the split planner. This
+keeps the channel reduction order and temporary slab count fixed. Each
+thread still computes 4×4 outputs. For example, at `M = 64`, `K = 576`
+and `N = 400`, both plans use four partials of 144 products each.
+The grid goes from 28 to 56 workgroups. A 64-channel layer at 80×80
+already has 400 workgroups and keeps its original tile.
+
+The strict cutoff matters. In the first trial, a 12×40 layer with
+128 input and output channels, identity activation and 128 workgroups
+ran **slower** with half-height tiles. All three launches and seven
+repeats showed the regression at both precisions. The original tile took
+about 16.9 µs in F32 and 16.7 µs in F16, against 17.2 and 17.5 µs with
+half-height tiles. The final comparison keeps this layer as a control.
+
+This is a measured heuristic for the tested image sizes on NVIDIA
+Vulkan. It applies to single-image, ungrouped portable inference with
+identity or SiLU, including a residual addition. Both channel counts
+must be multiples of 16 in 16–256. The number of output sites must be
+a multiple of four in 64–8192. Recording gradients or specifying either
+part of a convolution plan preserves the regular choice. Cooperative
+matrices, concatenations, sparse sites and upsampling keep their own
+paths.
+
+`cargo bench -p folo-gpu --bench spatial` times the explicit previous
+tile and the automatic choice on the same data. The paired timing
+protocol is the same as for [pointwise projections](#smaller-workgroups-for-single-image-projections).
+The following are medians of three launches, in microseconds, on an
+RTX 4080 SUPER. Each timed group includes all dispatches for the layer,
+including the reduction when present. The benchmark also checks every
+output. The last column counts faster launches at both precisions.
+
+| Activation | H×W | Channels | F32 prior | F32 new | F16 prior | F16 new | Wins |
+|---|---|---|---:|---:|---:|---:|---:|
+| SiLU | 80×80 | 16 → 16 | 14.30 | 9.04 | 14.32 | 9.62 | 6/6 |
+| SiLU | 80×80 | 32 → 32 | 22.21 | 14.28 | 21.98 | 14.39 | 6/6 |
+| SiLU | 40×40 | 32 → 32 | 10.81 | 8.63 | 10.75 | 9.31 | 6/6 |
+| SiLU | 40×40 | 64 → 32 | 16.02 | 10.58 | 15.91 | 11.03 | 6/6 |
+| SiLU | 40×40 | 64 → 64 | 16.76 | 14.34 | 16.48 | 14.48 | 6/6 |
+| SiLU | 20×20 | 64 → 64 | 11.15 | 8.74 | 10.87 | 9.41 | 6/6 |
+| SiLU | 15×20 | 64 → 64 | 11.15 | 8.64 | 10.89 | 9.34 | 6/6 |
+| SiLU | 30×30 | 64 → 64 | 11.68 | 10.76 | 11.28 | 11.17 | 6/6 |
+| SiLU | 60×60 | 32 → 32 | 16.17 | 10.76 | 16.13 | 11.29 | 6/6 |
+| SiLU | 80×80 | 64 → 64 (control) | 36.05 | 36.18 | 35.30 | 35.28 | 3/6 |
+| Identity | 64×64 | 32 → 32 | 16.22 | 10.74 | 16.06 | 11.23 | 6/6 |
+| Identity | 32×32 | 64 → 64 | 11.65 | 10.75 | 11.25 | 11.13 | 6/6 |
+| Identity | 16×16 | 96 → 96 | 11.31 | 8.87 | 11.01 | 9.41 | 6/6 |
+| Identity | 8×8 | 128 → 128 | 11.22 | 8.68 | 10.94 | 9.23 | 6/6 |
+| Identity | 24×80 | 64 → 64 | 16.89 | 14.59 | 16.54 | 14.63 | 6/6 |
+| Identity | 12×40 | 128 → 128 (control) | 16.90 | 16.91 | 16.68 | 16.67 | 2/6 |
+| Identity | 8×8 | 256 → 256 | 18.52 | 13.78 | 17.93 | 14.85 | 6/6 |
+| Identity | 48×160 | 64 → 64 (control) | 42.50 | 42.05 | 41.49 | 41.48 | 4/6 |
+
+Across both precisions, 90 of 90 paired timings on the 15 selected
+layers were faster. Maximum absolute difference was zero on every layer,
+including the three controls. The 1×1 tests above also passed again.
+Both benchmarks now fill the output with NaNs before each untimed check
+to detect incomplete stores. The dispatch tests inspect the recorded tile
+with cooperative matrices disabled.
+
+**Trained workloads.** Both builds include the smaller 1×1 projections.
+Use the same detector, commands and data as in the projection measurements
+above. For the trained benchmark take the median of four process medians,
+alternating the first build. Times are milliseconds per call. The `b1`
+row rotates original image sizes. The two rows marked `640` use inputs
+resized to 640×640. The batch of 16 uses the previous tile by design.
+
+For [World](WORLD.md#batched-conditioning-and-guidance-in-a-recurrent-rollout),
+set `FOLO_BENCH_GAMES=1` and use the trained Pong and Shooter checkpoints.
+Each process times seven 16-frame rollouts per setting. All 12 configurations
+across the two games, precisions and three schedules gave identical output
+fingerprints in four paired launches. Every timed step replayed its plan.
+The table shows two-step Euler without guidance. Guided time ratios ran
+from 0.996× to 1.004×. The two-lane guidance path and the DiT model
+exercise little or none of this dispatch.
+
+For [Omni](OMNI.md#same-venue-forecast-check), take non-overlapping windows
+0, 3, 6, 9, 12 and 15 from `Q1_side_60-90` at stride 5, with three real
+frames and six forecast frames in each. Use `cargo bench -p folo-omni --bench color_feedback` with `OMNI_WEIGHTS`, `OMNI_RGB`, `OMNI_STEPS=1`,
+`OMNI_HORIZON=6` and `OMNI_TIME_PAIRS=21`. Each cell is the median
+of six window medians in ms per frame with feedback off. All timed
+steps replayed. The per-frame CSV metrics matched for both settings of
+RGB feedback. The camera models and games share a device with other
+desktop workloads. These short tests measure latency and repeatability.
+
+| Model | Previous | New | Ratio | Wins |
+|---|---:|---:|---:|---:|
+| FOLO-n F32 b1 | 1.345 | 1.310 | 1.027× | 3/4 |
+| FOLO-n F32 b1 640 | 1.505 | 1.450 | 1.038× | 4/4 |
+| FOLO-n F32 b16 640 | 10.270 | 10.415 | 0.986× | 0/4 |
+| FOLO-n F16 b1 | 1.350 | 1.320 | 1.023× | 3/4 |
+| FOLO-n F16 b1 640 | 1.510 | 1.445 | 1.045× | 4/4 |
+| FOLO-n F16 b16 640 | 9.340 | 9.320 | 1.002× | 3/4 |
+| Pong U-Net F32 | 2.070 | 2.014 | 1.028× | 3/4 |
+| Shooter DiT F32 | 2.468 | 2.466 | 1.001× | 2/4 |
+| Pong U-Net F16 | 2.072 | 2.049 | 1.011× | 3/4 |
+| Shooter DiT F16 | 2.456 | 2.453 | 1.001× | 2/4 |
+| Omni 320×96 F32 | 4.908 | 4.826 | 1.017× | 6/6 |
+| Omni 640×192 F32 | 12.303 | 11.879 | 1.036× | 5/6 |
+
+For the CLI, repeat the preceding [96-image comparison](#smaller-workgroups-for-single-image-projections)
+with six launches per build, alternating order within each pair. Use the
+1×1 improvement alone as the control. The table gives the median of the
+six medians in milliseconds and the ratio of these totals. In both builds
+the calling process used one logical CPU per performance core on the
+i7-14700KF. Some runs shared the machine with compilation on its efficiency
+cores.
+
+| Mode | Storage | Previous inference | New inference | Previous total | New total | Ratio | Wins | Detections |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| Default | F32 | 1.250 | 1.214 | 3.106 | 3.044 | 1.02× | 5/6 | 597 |
+| Default | F16 | 1.268 | 1.251 | 3.077 | 3.049 | 1.01× | 3/6 | 595 |
+| Rank | F32 | 1.389 | 1.313 | 3.241 | 3.210 | 1.01× | 5/6 | 688 |
+| Rank | F16 | 1.344 | 1.324 | 3.185 | 3.173 | 1.00× | 3/6 | 688 |
+| Paired | F32 | 3.345 | 3.221 | 5.511 | 5.324 | 1.04× | 5/6 | 775 |
+| Paired | F16 | 3.220 | 3.124 | 5.338 | 5.249 | 1.02× | 5/6 | 776 |
+
+The new choice reduced median end-to-end time in 26 of 36 pairs.
+The 4,119 detections across the six configurations matched exactly, as did
+all 53,517 detections for Rank and Paired at `--conf 0.001` on the first 48 images.
+Single-view F16 was faster in half of its pairs. The workload
+uses a single model and GPU. Small differences can change sign with load.
 
 #### What was tried (RTX 4080 SUPER, Vulkan, square SGEMM, GFLOPS)
 
