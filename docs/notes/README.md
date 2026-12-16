@@ -14,6 +14,7 @@ states what was true on its date; where a later one disagrees, the later one and
 |---|---|
 | [PROCESS](PROCESS.md) | How the maintainers' agents work in T3 Code: GPT-6.3 Astra by default, Gemini 4 Neon for extreme performance optimization, and independent Sol + Neon PR reviews |
 | [Paired views](paired-views.md) | Matching a mirrored second resolution to the first in original image coordinates, with accuracy and cost measurements |
+| [Four image views](pyramid-views.md) | Matching detections across four square inputs, refining the corners and measuring accuracy against cost |
 | [DFL-Rank](rank-decoder.md) | Training, compressing and evaluating a localization-aware readout of the feedback loop |
 | [Loop decoder](loop-decoder.md) | Four rounds of same-class feedback for image detections, with COCO measurements and a depth comparison |
 | [BOAT](BOAT.md) | The CPU sandboxes those agents may offload work to |

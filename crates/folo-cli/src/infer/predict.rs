@@ -342,6 +342,7 @@ pub fn predict(args: PredictArgs, out: Out) -> Result<(), CliError> {
     check_fusion_iou(args.fusion.fusion_iou)?;
     check_infer_args("predict", args.conf, args.iou, args.max_det, args.imgsz, bounds::INFER_IMGSZ, None)?;
     super::check_paired_size("predict", args.imgsz, args.paired_imgsz)?;
+    let pyramid = super::pyramid_sizes("predict", &args.pyramid_sizes)?;
     let (predict_opts, track_cfg) = (build_predict_options(&args)?, build_track_config(&args)?);
     let cal = args
         .thresholds
@@ -354,12 +355,14 @@ pub fn predict(args: PredictArgs, out: Out) -> Result<(), CliError> {
         format!("imgsz {:?} head {:?} tile {:?} tta {}", args.imgsz, args.head, args.tile, args.tta);
     if let Some(side) = args.paired_imgsz {
         shape.push_str(&format!(" paired {side}"));
+    } else if let Some(sides) = pyramid {
+        shape.push_str(&format!(" pyramid {sides:?}"));
     }
     let model = open_model("predict", &args.model, &args.runtime, &shape)?;
     if let Some((path, c)) = &cal {
         super::thresholds::check_thresholds_for_model(path, c, model.classes().len())?;
     }
-    let imgsz = args.imgsz.unwrap_or(model.imgsz());
+    let imgsz = pyramid.map(|s| s[0]).or(args.imgsz).unwrap_or(model.imgsz());
     predict_opts.validate(imgsz).map_err(eng)?;
     let images = collect_images(&args.sources)?;
     let score_rule: ScoreRule = args.score.into();
@@ -413,9 +416,12 @@ pub fn predict(args: PredictArgs, out: Out) -> Result<(), CliError> {
             }
         };
         let decode_ms = t.elapsed().as_secs_f64() * 1e3;
-        let mut p = match args.paired_imgsz {
-            Some(side) => predictor.predict_paired(&img, side),
-            None => predictor.predict_with_options(&img, &predict_opts),
+        let mut p = if let Some(sides) = pyramid {
+            predictor.predict_pyramid(&img, sides)
+        } else if let Some(side) = args.paired_imgsz {
+            predictor.predict_paired(&img, side)
+        } else {
+            predictor.predict_with_options(&img, &predict_opts)
         }
         .map_err(eng)?;
         p.timing.preprocess_ms += decode_ms;
@@ -497,6 +503,9 @@ pub fn predict(args: PredictArgs, out: Out) -> Result<(), CliError> {
     if let Some(side) = args.paired_imgsz {
         done_rec["paired_imgsz"] = json!(side);
         out.human(format!("paired square views at {imgsz}px and {side}px mirrored"));
+    } else if let Some(sides) = pyramid {
+        done_rec["pyramid_sizes"] = json!(sides);
+        out.human(format!("four square views at {sides:?} px, second and fourth mirrored"));
     }
     if tracker.is_some() {
         done_rec["tracked"] = json!(true);

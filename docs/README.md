@@ -52,6 +52,7 @@ Read [ARCHITECTURE](ARCHITECTURE.md) first: it is the map the others hang from.
 | [NN](NN.md) | What do folo-nn's layers, init, optimizers, LR schedules, EMA and `.folo` IO do? |
 | [DATA](DATA.md) | How are YOLO and COCO datasets read, checked, converted, augmented and loaded? |
 | [VISION](VISION.md) | Where in folo-vision do the model, loss, assigner, trainer and predictor live, and how do they fit? |
+| [Four image views](notes/pyramid-views.md) | How much accuracy and speed do I trade by matching the same objects across four resolutions? |
 | [WORLD](WORLD.md) | How do FOLO's flow-matching world models (`folo-world`), ODE rollout engine, trainer and evaluator work? |
 | [OMNI](OMNI.md) | How does FOLO-Omni (`folo-omni`) unify object detection, Rectified Flow world modeling, temporal occlusion recovery, and Object-Aware GPU MPC? |
 | [MODEL](MODEL.md) | What exactly is the detector: blocks, head, loss, assigner, training recipe, inference path (the normative spec)? |
