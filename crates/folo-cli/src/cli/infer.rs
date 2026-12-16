@@ -229,6 +229,10 @@ pub struct ValArgs {
     /// Both views use the selected head, fusion and scoring rules. Runs inference twice per image.
     #[arg(long, value_name = "PX")]
     pub paired_imgsz: Option<u32>,
+    /// Fuse four square views, for example 576,640,832,1152. Passes two and four are mirrored.
+    /// Each size must be a multiple of 32 in 32..=8192. Replaces --imgsz. Runs inference four times.
+    #[arg(long,value_delimiter=',',value_name="A,B,C,D",conflicts_with_all=["imgsz","paired_imgsz"])]
+    pub pyramid_sizes: Vec<u32>,
     /// Confidence threshold [0..=1] (low for mAP).
     #[arg(long, default_value_t = 0.001)]
     pub conf: f32,
@@ -334,6 +338,11 @@ pub struct PredictArgs {
     /// results are filtered at --conf. Conflicts with --tile and --tta.
     #[arg(long, value_name = "PX", conflicts_with_all = TILE_ARGS.into_iter().chain(TTA_ARGS))]
     pub paired_imgsz: Option<u32>,
+    /// Fuse four square views, for example 576,640,832,1152. Passes two and four are mirrored.
+    /// Each size must be a multiple of 32 in 32..=8192. Replaces --imgsz. Runs inference four times.
+    /// Each pass collects to min(--conf, 0.10), then applies --conf to the merged scores.
+    #[arg(long,value_delimiter=',',value_name="A,B,C,D",conflicts_with_all=["imgsz","paired_imgsz"].into_iter().chain(TILE_ARGS).chain(TTA_ARGS))]
+    pub pyramid_sizes: Vec<u32>,
     /// Device and precision options.
     #[command(flatten)]
     pub runtime: InferRuntimeArgs,

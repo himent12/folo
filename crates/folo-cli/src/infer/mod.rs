@@ -293,6 +293,24 @@ pub(super) fn check_infer_args(
     Ok(())
 }
 
+fn pyramid_sizes(command: &str, sizes: &[u32]) -> Result<Option<[u32; 4]>, CliError> {
+    if sizes.is_empty() {
+        return Ok(None);
+    }
+    let sides: [u32; 4] = sizes.try_into().map_err(|_| {
+        invalid_config(command, "--pyramid-sizes needs exactly four comma-separated sides".to_string())
+    })?;
+    for side in sides {
+        if !bounds::INFER_IMGSZ.contains_u64(u64::from(side)) {
+            return Err(invalid_config(
+                command,
+                format!("--pyramid-sizes requires multiples of 32 in 32..=8192, got {side}"),
+            ));
+        }
+    }
+    Ok(Some(sides))
+}
+
 fn check_paired_size(command: &str, base: Option<u32>, mirror: Option<u32>) -> Result<(), CliError> {
     if let Some(side) = mirror {
         for (flag, size) in [("--paired-imgsz", Some(side)), ("--imgsz", base)] {
@@ -322,6 +340,7 @@ pub fn val(args: ValArgs, out: Out) -> Result<(), CliError> {
         Some(args.batch),
     )?;
     check_paired_size("val", args.imgsz, args.paired_imgsz)?;
+    let pyramid = pyramid_sizes("val", &args.pyramid_sizes)?;
     let diag_settings = diag::check_diag_args(&args)?;
     let (save_th, save_js) = (args.save_thresholds.as_deref(), args.save_json.as_deref());
     thresholds::check_save_thresholds_path(save_th, &args.model, save_js)?;
@@ -332,6 +351,8 @@ pub fn val(args: ValArgs, out: Out) -> Result<(), CliError> {
     let mut shape = format!("imgsz {:?} batch {} head {:?}", args.imgsz, args.batch, args.head);
     if let Some(side) = args.paired_imgsz {
         shape.push_str(&format!(" paired {side}"));
+    } else if let Some(sides) = pyramid {
+        shape.push_str(&format!(" pyramid {sides:?}"));
     }
     let model = open_model("val", &resolved_model, &args.runtime, &shape)?;
     let split: Split = args.split.into();
@@ -350,7 +371,7 @@ pub fn val(args: ValArgs, out: Out) -> Result<(), CliError> {
             rt_err("invalid_dataset", format!("the dataset has no {} images", split.as_str())).hint(hint)
         );
     }
-    let imgsz = args.imgsz.unwrap_or(model.imgsz());
+    let imgsz = pyramid.map(|s| s[0]).or(args.imgsz).unwrap_or(model.imgsz());
     let cfg = ValConfig {
         nms: NmsConfig {
             conf: args.conf,
@@ -398,9 +419,12 @@ pub fn val(args: ValArgs, out: Out) -> Result<(), CliError> {
         thresholds::create_parent(path)?;
     }
     let dataset = Arc::new(part.clone());
-    let r = match args.paired_imgsz {
-        Some(side) => folo_vision::val::validate_paired_detector(&model, dataset, &cfg, side),
-        None => validate_detector(&model, dataset, &cfg),
+    let r = if let Some(sides) = pyramid {
+        folo_vision::val::validate_pyramid_detector(&model, dataset, &cfg, sides)
+    } else if let Some(side) = args.paired_imgsz {
+        folo_vision::val::validate_paired_detector(&model, dataset, &cfg, side)
+    } else {
+        validate_detector(&model, dataset, &cfg)
     }
     .map_err(eng)?;
     let (m, cal, names) = (val_metrics(&r.report), r.thresholds(), model.classes());
@@ -448,6 +472,9 @@ pub fn val(args: ValArgs, out: Out) -> Result<(), CliError> {
     if let Some(side) = args.paired_imgsz {
         record["paired_imgsz"] = json!(side);
         out.human(format!("paired square views at {imgsz}px and {side}px mirrored"));
+    } else if let Some(sides) = pyramid {
+        record["pyramid_sizes"] = json!(sides);
+        out.human(format!("four square views at {sides:?} px, second and fourth mirrored"));
     }
     if let Some(path) = save_th {
         record["thresholds_saved"] = json!(record_path(path));

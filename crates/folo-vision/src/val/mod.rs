@@ -21,7 +21,7 @@ use crate::model::v2::{DEFAULT_IOU_FUSION_ALPHA, FoloV2Model, fuse_cls_iou_score
 use crate::model::{Detector, DetectorOutput, DflAux, DflAuxOutputs, FoloModel, HeadMode};
 use crate::nms::{Detection, DflInputs, NmsConfig};
 
-use crate::tta::paired::ViewPair;
+use crate::tta::paired::{ViewPair, ViewSet};
 use paired::Predicted;
 
 mod paired;
@@ -232,8 +232,22 @@ pub fn validate_paired_detector(
     cfg: &ValConfig,
     mirrored_imgsz: u32,
 ) -> Result<ValResult> {
-    let pair = ViewPair::new(cfg.imgsz, mirrored_imgsz)?;
+    let pair = ViewSet::paired(cfg.imgsz, mirrored_imgsz)?;
     validate_views(ValModel::from_detector(model), ds, cfg, Some(pair)).map(|(r, _)| r)
+}
+
+/// Validate the same images at four sizes, reflecting views two and four.
+/// These sizes replace `cfg.imgsz`. Each repeated read of an index must
+/// return the same source image. See [`crate::Predictor::predict_pyramid`].
+pub fn validate_pyramid_detector(
+    model: &Detector,
+    ds: Arc<dyn Dataset>,
+    cfg: &ValConfig,
+    sides: [u32; 4],
+) -> Result<ValResult> {
+    let views = ViewSet::pyramid(sides)?;
+    let cfg = ValConfig { imgsz: sides[0], ..cfg.clone() };
+    validate_views(ValModel::from_detector(model), ds, &cfg, Some(views)).map(|(r, _)| r)
 }
 
 #[cfg(test)]
@@ -253,13 +267,13 @@ fn validate_views(
     model: ValModel<'_>,
     ds: Arc<dyn Dataset>,
     cfg: &ValConfig,
-    pair: Option<ViewPair>,
+    views: Option<ViewSet>,
 ) -> Result<(ValResult, usize)> {
     let t0 = Instant::now();
     check_config_inner(&model, ds.class_names().len(), cfg)?;
     let final_nms = &cfg.nms;
-    let views = pair.map(|_| ValConfig { nms: ViewPair::view_nms(final_nms), ..cfg.clone() });
-    let cfg = views.as_ref().unwrap_or(cfg);
+    let view_cfg = views.map(|_| ValConfig { nms: ViewPair::view_nms(final_nms), ..cfg.clone() });
+    let cfg = view_cfg.as_ref().unwrap_or(cfg);
     let (head, nc) = (cfg.head.unwrap_or(model.head_mode()), model.num_classes());
     let ev = Evaluator::with_config(nc, cfg.eval.clone());
     if ds.is_empty() {
@@ -270,39 +284,50 @@ fn validate_views(
         ));
     }
     let device = model.device();
-    // Share the requested decoder budget. With one worker the base view
-    // decodes inline and the mirrored view can prefetch in parallel.
-    let second_workers = if pair.is_some() { cfg.workers.div_ceil(2) } else { 0 };
-    let make_loader = |size, workers| {
-        DataLoader::new(
-            ds.clone(),
-            LoaderConfig { workers, u8_images: !device.is_cpu(), ..LoaderConfig::val(cfg.batch, size) },
-        )
+    // Divide the worker budget across the active views. A zero-worker
+    // loader decodes inline. Limit prefetch with four independent loaders.
+    let count = views.map_or(1, ViewSet::count);
+    let make_loader = |size, index: usize| {
+        let mut config = LoaderConfig::val(cfg.batch, size);
+        config.workers = cfg.workers / count + usize::from(index >= count - cfg.workers % count);
+        config.u8_images = !device.is_cpu();
+        if count == 4 {
+            config.prefetch_batches = 1;
+        }
+        DataLoader::new(ds.clone(), config)
     };
-    let loader = make_loader(cfg.imgsz, cfg.workers - second_workers)?;
-    let mirrored = pair.map(|p| make_loader(p.mirrored, second_workers)).transpose()?;
+    let loader = make_loader(cfg.imgsz, 0)?;
+    let extra = views
+        .into_iter()
+        .flat_map(ViewSet::iter)
+        .skip(1)
+        .enumerate()
+        .map(|(i, (size, mirror))| make_loader(size, i + 1).map(|loader| (loader, mirror)))
+        .collect::<std::result::Result<Vec<_>, _>>()?;
     let (tx, rx) = std::sync::mpsc::sync_channel::<Decoded>(1);
     let (most, gpu_ctx) = (AtomicUsize::new(0), folo_gpu::context_for(device));
     let (ev, samples, kept, from_pairs) = std::thread::scope(|scope| -> Result<_> {
         let tx = tx;
         let post = scope.spawn(|| -> Result<Post> {
             let mut post = Post::new(ev, &most);
-            post.pair = pair.map(|p| (p, final_nms));
+            post.views = views.map(|p| (p, final_nms));
             for d in rx {
                 post.add(d, &*ds, cfg)?;
             }
-            if post.waiting.is_some() {
-                return Err(Error::Dataset("incomplete paired validation batch".into()));
+            if !post.waiting.is_empty() {
+                return Err(Error::Dataset("incomplete multi-view validation batch".into()));
             }
             Ok(post)
         });
         let (mut source, dtype) = (crate::train::feed::batch_source(loader.epoch(0), device)?, model.dtype());
-        let mut second = mirrored
-            .as_ref()
-            .map(|loader| crate::train::feed::batch_source(loader.epoch(0), device))
-            .transpose()?;
-        let send = |mut batch: Batch, staged, reflection: Option<ViewPair>| -> Result<bool> {
-            let truths = if reflection.is_none() { batch_truths(&batch) } else { Vec::new() };
+        let mut others = extra
+            .into_iter()
+            .map(|(loader, mirror)| {
+                crate::train::feed::batch_source(loader.epoch(0), device).map(|source| (source, mirror))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let send = |mut batch: Batch, staged, reflection: Option<ViewPair>, first: bool| -> Result<bool> {
+            let truths = if first { batch_truths(&batch) } else { Vec::new() };
             let x =
                 crate::train::feed::load_batch_tensor(gpu_ctx.as_ref(), device, &mut batch, staged, dtype)?;
             let x = match reflection {
@@ -353,21 +378,29 @@ fn validate_views(
             drop(det_out);
             Ok(tx.send(Decoded { images, aux, nc, mode, truths, meta: batch.meta }).is_ok())
         };
-        for item in source.by_ref() {
+        'batches: loop {
+            let Some(item) = source.next() else {
+                for (iter, _) in &mut others {
+                    if let Some(item) = iter.next() {
+                        item?;
+                        return Err(Error::Dataset("extra batch in validation view".into()));
+                    }
+                }
+                break;
+            };
             let (batch, staged) = item?;
-            if !send(batch, staged, None)? {
+            if !send(batch, staged, None, true)? {
                 break;
             }
-            if let Some(iter) = second.as_mut() {
-                let (batch, staged) = iter.next().ok_or_else(|| {
-                    Error::Dataset("paired validation ended early on the mirrored view".into())
-                })??;
-                if !send(batch, staged, pair)? {
-                    break;
+            for (iter, mirror) in &mut others {
+                let (batch, staged) =
+                    iter.next().ok_or_else(|| Error::Dataset("validation view ended early".into()))??;
+                if !send(batch, staged, *mirror, false)? {
+                    break 'batches;
                 }
             }
         }
-        drop((source, second, tx));
+        drop((source, others, tx));
         let post = post.join().unwrap_or_else(|p| std::panic::resume_unwind(p))?;
         Ok((post.ev, post.samples, post.kept, post.from_pairs))
     })?;
@@ -498,8 +531,8 @@ struct Post<'a> {
     index: usize,
     most: &'a AtomicUsize,
     from_pairs: usize,
-    pair: Option<(ViewPair, &'a NmsConfig)>,
-    waiting: Option<Predicted>,
+    views: Option<(ViewSet, &'a NmsConfig)>,
+    waiting: Vec<Predicted>,
 }
 
 impl<'a> Post<'a> {
@@ -511,8 +544,8 @@ impl<'a> Post<'a> {
             index: 0,
             most,
             from_pairs: 0,
-            pair: None,
-            waiting: None,
+            views: None,
+            waiting: Vec::new(),
         }
     }
 
@@ -569,12 +602,14 @@ impl<'a> Post<'a> {
             }
         };
         let mut current = Predicted { dets, meta, truths };
-        if let Some((views, nms)) = self.pair {
-            let Some(first) = self.waiting.take() else {
-                self.waiting = Some(current);
+        if let Some((views, nms)) = self.views {
+            self.waiting.push(current);
+            if self.waiting.len() < views.count() {
                 return Ok(());
-            };
-            current = first.join(current, views, nms)?;
+            }
+            let first = self.waiting.remove(0);
+            current = first.join(&mut self.waiting, views, nms)?;
+            self.waiting.clear();
         }
         let Predicted { dets, meta, truths } = current;
         for (i, dets) in dets.into_iter().enumerate() {

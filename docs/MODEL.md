@@ -1619,6 +1619,14 @@ independently by axis, with the larger view favored for short dimensions. The
 [paired-view equations](notes/paired-views.md) define the confidence vote, how
 single-view detections are retained and how the final cutoff is applied.
 
+**Four views.** With `--pyramid-sizes`, match all six pairs across
+four square passes. Merge the strongest reciprocal links first, skipping
+any join that would put two detections from the same pass in one group.
+The expected size on each canvas controls the confidence contribution
+and the two coordinate weights. Two more rounds downweight boxes that
+agree poorly with the current estimate. The [four-view equations](notes/pyramid-views.md)
+give the complete rule, including what happens to unmatched detections.
+
 ### 9.5 Candidate-first evaluation
 Single-label prediction needs a box only for the anchors whose best class scores `> conf` (tens per image at
 `conf = 0.25`; `o2o`: at most `max_det` of them, the best by score then anchor, at any `conf`), and §6.1's box and

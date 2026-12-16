@@ -341,3 +341,33 @@ fn check_paired_loader_order(device: Device) {
         assert_eq!(sample.pred, dets);
     }
 }
+
+#[test]
+fn pyramid_validation_preserves_image_order_and_short_batches() {
+    let (model, ds) = untrained(Device::Cpu);
+    let model = Detector::from(model);
+    let mut cfg = ValConfig {
+        samples: ds.len(),
+        sample_conf: 0.,
+        keep_detections: true,
+        workers: 0,
+        ..ValConfig::new(128, 4)
+    };
+    cfg.nms.max_det = 12;
+    cfg.nms.conf = 0.;
+    cfg.nms.fusion = BoxFusion::Sebf;
+    cfg.nms.score = crate::fusion::ScoreRule::DflRank;
+    let sides = [64, 96, 64, 96];
+    let result = validate_pyramid_detector(&model, ds.clone(), &cfg, sides).unwrap();
+    cfg.workers = 3;
+    let other = validate_pyramid_detector(&model, ds.clone(), &cfg, sides).unwrap();
+    assert_eq!(other.detections, result.detections);
+    assert_eq!(result.report.num_images, ds.len() as u64);
+    assert_eq!(result.detections.len(), ds.len());
+    assert_eq!(result.samples.len(), ds.len());
+    for (i, (sample, (index, dets))) in result.samples.iter().zip(result.detections).enumerate() {
+        assert_eq!((sample.index, index), (i, i));
+        assert!(!dets.is_empty() && dets.len() <= 12);
+        assert_eq!(sample.pred, dets);
+    }
+}

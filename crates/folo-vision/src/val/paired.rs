@@ -1,4 +1,4 @@
-//! Only the postprocessed detections of one batch wait for their partner.
+//! Retain postprocessed detections of one batch while its other views arrive.
 //! No dataset-wide prediction cache or unbounded device queue.
 
 use folo_data::ImageMeta;
@@ -8,7 +8,7 @@ use super::unmap_box;
 use crate::error::{Error, Result};
 use crate::metrics::Truth;
 use crate::nms::{Detection, NmsConfig};
-use crate::tta::paired::ViewPair;
+use crate::tta::paired::{ViewPair, ViewSet};
 
 pub(super) struct Predicted {
     pub(super) dets: Vec<Vec<Detection>>,
@@ -17,40 +17,49 @@ pub(super) struct Predicted {
 }
 
 impl Predicted {
-    pub(super) fn join(mut self, other: Self, pair: ViewPair, nms: &NmsConfig) -> Result<Self> {
-        if self.meta.len() != other.meta.len()
-            || self.meta.len() != self.dets.len()
-            || other.meta.len() != other.dets.len()
-            || self.truths.len() != self.meta.len()
-            || self
-                .meta
-                .iter()
-                .zip(&other.meta)
-                .any(|(x, y)| x.index != y.index || x.orig_size != y.orig_size)
-        {
-            return Err(Error::Dataset(
-                "paired validation received different images for its two views".into(),
-            ));
-        }
+    fn unmap(&mut self, reflection: Option<ViewPair>) {
+        self.dets.par_iter_mut().zip(&self.meta).for_each(|(dets, meta)| {
+            for d in dets {
+                if let Some(r) = reflection {
+                    d.bbox = r.reflect_box(d.bbox);
+                }
+                d.bbox = unmap_box(meta, &d.bbox);
+            }
+        });
+    }
 
+    pub(super) fn join(mut self, rest: &mut [Self], views: ViewSet, nms: &NmsConfig) -> Result<Self> {
+        let n = self.meta.len();
+        if rest.len() + 1 != views.count()
+            || self.dets.len() != n
+            || self.truths.len() != n
+            || rest.iter().any(|v| {
+                v.dets.len() != n
+                    || v.meta.len() != n
+                    || self
+                        .meta
+                        .iter()
+                        .zip(&v.meta)
+                        .any(|(a, b)| a.index != b.index || a.orig_size != b.orig_size)
+            })
+        {
+            return Err(Error::Dataset("validation views received different images".into()));
+        }
+        self.unmap(None);
+        for (v, (_, reflection)) in rest.iter_mut().zip(views.iter().skip(1)) {
+            v.unmap(reflection);
+        }
         self.dets
             .par_iter_mut()
-            .zip(other.dets)
-            .zip(self.meta.par_iter_mut().zip(other.meta))
+            .enumerate()
+            .zip(self.meta.par_iter_mut())
             .zip(self.truths.par_iter_mut())
-            .for_each(|(((a, mut b), (meta, mirror)), truths)| {
-                for d in a.iter_mut() {
-                    d.bbox = unmap_box(meta, &d.bbox);
-                }
-                for d in &mut b {
-                    d.bbox = unmap_box(&mirror, &pair.reflect_box(d.bbox));
-                }
-                *a = pair.merge(a, &b, meta.orig_size, nms);
+            .for_each(|(((i, dets), meta), truths)| {
+                let others = rest.iter().map(|v| v.dets[i].as_slice());
+                *dets = views.merge(dets, others, meta.orig_size, nms);
                 for t in truths {
                     t.bbox = unmap_box(meta, &t.bbox);
                 }
-                // Predictions and ground truth now share the original image
-                // canvas. Keep the ordinary evaluator and sample writer.
                 meta.ratio = [1., 1.];
                 meta.pad = [0., 0.];
             });
@@ -65,7 +74,7 @@ mod tests {
 
     #[test]
     fn asymmetric_padding_is_removed_after_reflection_and_indices_must_agree() {
-        let view = ViewPair::new(32, 64).unwrap();
+        let view = ViewSet::paired(32, 64).unwrap();
         let nms = NmsConfig::default();
         let make = |index, ratio, pad, bbox| Predicted {
             meta: vec![ImageMeta { index, orig_size: [3, 7], ratio, pad: [pad, 0.] }],
@@ -75,8 +84,15 @@ mod tests {
         let first = || make(8, [14. / 3., 32. / 7.], 9., Xyxy::new(9. + 14. / 3., 0., 9. + 28. / 3., 32.));
         // Scaled width 27 leaves 18 px on the left and 19 on the right.
         let mirror = |i| make(i, [9., 64. / 7.], 18., Xyxy::new(28., 0., 37., 64.));
-        assert!(first().join(mirror(9), view, &nms).is_err());
-        let out = first().join(mirror(8), view, &nms).unwrap();
+        assert!(first().join(&mut [mirror(9)], view, &nms).is_err());
+        let four = ViewSet::pyramid([32, 64, 32, 64]).unwrap();
+        assert!(first().join(&mut [mirror(8), first(), mirror(9)], four, &nms).is_err());
+        assert!(first().join(&mut [mirror(8)], four, &nms).is_err());
+        let all = first().join(&mut [mirror(8), first(), mirror(8)], four, &nms).unwrap();
+        assert_eq!(all.dets[0].len(), 1);
+        assert_eq!(all.meta[0].pad, [0., 0.]);
+        assert!((all.dets[0][0].score - 0.8).abs() < 1e-6);
+        let out = first().join(&mut [mirror(8)], view, &nms).unwrap();
         assert_eq!(out.dets[0].len(), 1);
         for b in [out.dets[0][0].bbox, out.truths[0][0].bbox] {
             for (x, y) in b.to_array().into_iter().zip([1., 0., 2., 7.]) {

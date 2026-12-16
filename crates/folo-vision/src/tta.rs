@@ -1,6 +1,7 @@
 //! Test-Time Augmentation (TTA) over [`crate::Predictor`].
 
 pub(crate) mod paired;
+mod pyramid;
 
 use std::ops::Range;
 use std::path::Path;

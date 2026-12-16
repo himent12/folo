@@ -27,6 +27,7 @@ predict/           mod.rs (`Predictor` for `folo-*` and `folo2-*`), letterbox.rs
 tile.rs            SAHI tiled inference (TileConfig, compute_tiles, crop_tile, merge_tiled_detections)
 tta.rs             Test-Time Augmentation (TtaConfig, PredictOptions, unflip_xyxy_h, merge_tta_detections)
 tta/paired.rs      Reciprocal matching of a square view and a mirrored square view in original pixels
+tta/pyramid.rs     Four-view groups, scale-dependent scores and repeated localization
 track/             ByteTrack multi-object tracking (mod.rs: ByteTracker, TrackConfig, TrackedDetection, Predictor::predict_sequence; kalman.rs; assign.rs)
 export/onnx/       ONNX export: graph.rs, blocks.rs (v1), v2.rs (FOLO v2-Iso), decode.rs, proto.rs
 precompile.rs      GPU pipeline precompile for a run's kernels
@@ -355,6 +356,15 @@ reciprocal matches according to their size on each canvas. Pass a second size in
 twice. The postprocessor holds one batch of primary detections while processing
 the mirrored view. See [paired views](notes/paired-views.md) for thresholds, math,
 CLI examples and measurements.
+
+### Four image views
+
+`Predictor::predict_pyramid`, `predict_batch_pyramid` and
+`folo_vision::val::validate_pyramid_detector` take four square side lengths.
+The second and fourth inputs are mirrored after padding. Six sets of
+reciprocal matches form groups with at most one detection from each view.
+The [four-view notes](notes/pyramid-views.md) cover scale weights, the two
+rounds of corner refinement and how to reproduce the results.
 
 ### Test-Time Augmentation (TTA)
 `folo_vision::tta` wires multi-scale and horizontal-flip Test-Time Augmentation into `Predictor::predict_tta`,

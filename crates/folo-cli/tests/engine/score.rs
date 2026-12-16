@@ -97,3 +97,38 @@ fn paired_views_on_val_and_predict() {
         super::run_err(&pred, &format!("--paired-imgsz 96 {conflict}"), 2, "usage");
     }
 }
+
+#[test]
+fn pyramid_views_on_val_and_predict() {
+    let tiny = tiny_run();
+    let (data, best) = (&tiny.data, tiny.run.join("weights/best.folo"));
+    let images = data.join("images/val");
+    let val = ["val", "--model", s(&best), "--data", s(data)];
+    let pred = ["predict", "--model", s(&best), s(&images)];
+    let opts = "--pyramid-sizes 64,96,128,64 --max-det 8 --fusion sebf --score dfl-rank";
+    let result = run_ok(&val, &format!("--workers 1 --batch 3 {opts}"));
+    let records = run_ok(&pred, &format!("--conf 0.001 {opts}"));
+    let done = records.last().unwrap();
+    assert_eq!(result[0]["imgsz"], 64);
+    for record in [&result[0], done] {
+        assert_eq!(record["pyramid_sizes"], serde_json::json!([64, 96, 128, 64]));
+        assert!(record["paired_imgsz"].is_null());
+    }
+    assert_eq!(done["images"], result[0]["images"]);
+    assert_eq!(done["failed"], 0);
+    assert!(done["boxes"].as_u64().unwrap() > 0);
+    for r in &records[..records.len() - 1] {
+        let boxes = r["boxes"].as_array().unwrap();
+        assert!(boxes.len() <= 8 && boxes.iter().all(|b| b["score"].as_f64().unwrap() > 0.001));
+    }
+    super::run_err(&val, "--pyramid-sizes 64,96,128", 2, "invalid_config");
+    super::run_err(&pred, "--pyramid-sizes 64,96,128,8224", 2, "invalid_config");
+    for conflict in ["--paired-imgsz 96", "--imgsz 64"] {
+        super::run_err(&val, &format!("{opts} {conflict}"), 2, "usage");
+    }
+    for conflict in
+        ["--imgsz 64", "--paired-imgsz 96", "--tile 32", "--tile-merge iou", "--tta", "--no-tta-hflip"]
+    {
+        super::run_err(&pred, &format!("{opts} {conflict}"), 2, "usage");
+    }
+}

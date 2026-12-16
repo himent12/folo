@@ -400,13 +400,13 @@ pub const ARG_BOUNDS: &[(&str, &str, NumericBounds)] = cmd_table! {
         ["swarm_size"]: CLOUD_SWARM_SIZE, ["max_preempt_retries"]: CLOUD_MAX_PREEMPT_RETRIES,
     },
     "folo val" => {
-        ["batch", "max_det", "worst"]: POSITIVE_INT, ["imgsz"]: VAL_IMGSZ, ["paired_imgsz"]: INFER_IMGSZ,
+        ["batch", "max_det", "worst"]: POSITIVE_INT, ["imgsz"]: VAL_IMGSZ, ["paired_imgsz","pyramid_sizes"]: INFER_IMGSZ,
         ["conf", "iou", "fusion_iou", "diag_conf", "diag_tp_iou", "diag_bg_iou"]: UNIT_INTERVAL,
     },
     "folo predict" => {
         ["conf", "iou", "fusion_iou", "track_high_thresh", "track_low_thresh", "track_new_thresh", "track_match_iou"]: UNIT_INTERVAL,
         ["max_det", "tile", "tile_batch", "track_min_hits"]: POSITIVE_INT,
-        ["imgsz", "paired_imgsz"]: INFER_IMGSZ, ["tile_overlap"]: TILE_OVERLAP, ["tta_scales"]: POSITIVE_FLOAT,
+        ["imgsz", "paired_imgsz", "pyramid_sizes"]: INFER_IMGSZ, ["tile_overlap"]: TILE_OVERLAP, ["tta_scales"]: POSITIVE_FLOAT,
     },
     "folo export" => { ["imgsz"]: INFER_IMGSZ, ["batch", "max_det"]: POSITIVE_INT },
     "folo quantize" => {

@@ -7,13 +7,59 @@ use crate::boxes::{Xyxy, box_iou};
 use crate::error::{Error, Result};
 use crate::nms::{Detection, NmsConfig};
 
-const LIMIT: usize = u128::BITS as usize;
+pub(super) const LIMIT: usize = u128::BITS as usize;
 
 #[derive(Clone, Copy)]
 pub(crate) struct ViewPair {
+    base: u32,
     pub(crate) mirrored: u32,
     pivot: f32,
     separation: f32,
+}
+
+/// Ordered square passes, with a horizontal reflection in the second
+/// and fourth positions. Only the first pass supplies validation truth.
+#[derive(Clone, Copy)]
+pub(crate) struct ViewSet {
+    first: ViewPair,
+    second: Option<ViewPair>,
+}
+
+impl ViewSet {
+    pub(crate) fn paired(base: u32, mirrored: u32) -> Result<Self> {
+        Ok(Self { first: ViewPair::new(base, mirrored)?, second: None })
+    }
+
+    pub(crate) fn pyramid([a, b, c, d]: [u32; 4]) -> Result<Self> {
+        Ok(Self { first: ViewPair::new(a, b)?, second: Some(ViewPair::new(c, d)?) })
+    }
+
+    pub(crate) fn count(self) -> usize {
+        if self.second.is_some() { 4 } else { 2 }
+    }
+
+    pub(crate) fn iter(self) -> impl Iterator<Item = (u32, Option<ViewPair>)> {
+        std::iter::once(self.first).chain(self.second).flat_map(|p| [(p.base, None), (p.mirrored, Some(p))])
+    }
+
+    pub(crate) fn merge<'a>(
+        self,
+        first: &'a [Detection],
+        mut rest: impl Iterator<Item = &'a [Detection]>,
+        size: [u32; 2],
+        nms: &NmsConfig,
+    ) -> Vec<Detection> {
+        let mut next = || rest.next().expect("one prediction list per view");
+        let second = next();
+        let Some(b) = self.second else { return self.first.merge(first, second, size, nms) };
+        let a = self.first;
+        let out = super::pyramid::fuse(
+            [first, second, next(), next()],
+            [a.base, a.mirrored, b.base, b.mirrored],
+            size,
+        );
+        finish(out, nms)
+    }
 }
 
 impl ViewPair {
@@ -21,12 +67,13 @@ impl ViewPair {
         for side in [base, mirrored] {
             if !(super::MIN_IMGSZ..=super::MAX_IMGSZ).contains(&side) || !side.is_multiple_of(32) {
                 return Err(Error::Config(format!(
-                    "paired views need sizes that are multiples of 32 in 32..=8192, got {side}"
+                    "image views need sizes that are multiples of 32 in 32..=8192, got {side}"
                 )));
             }
         }
         let (a, b) = (base as f32, mirrored as f32);
         Ok(Self {
+            base,
             mirrored,
             pivot: 112. / (a * b).sqrt(),
             separation: (6. * (b - a) / (b + a)).clamp(-1., 1.),
@@ -99,14 +146,27 @@ impl ViewPair {
                 out.push(scale.single(d, 1.));
             }
         }
-        // Multi-label validation retains the full calibrated ranking, as it
-        // does for a single view. Prediction applies its cut after the merge.
-        if !nms.multi_label || nms.conf_inclusive {
-            out.retain(|d| nms.score_passes(d.score, nms.conf_for_class(d.class)));
+        finish(out, nms)
+    }
+}
+
+fn finish(mut out: Vec<Detection>, nms: &NmsConfig) -> Vec<Detection> {
+    // Multi-label validation retains the full calibrated ranking, as it
+    // does for a single view. Prediction applies its cut after the merge.
+    if !nms.multi_label || nms.conf_inclusive {
+        out.retain(|d| nms.score_passes(d.score, nms.conf_for_class(d.class)));
+    }
+    out.sort_by(|a, b| b.score.total_cmp(&a.score));
+    out.truncate(nms.max_det);
+    out
+}
+
+pub(super) fn for_each_pair(a: &[Detection], b: &[Detection], mut visit: impl FnMut(usize, usize)) {
+    let (left, right) = links(a, b);
+    for i in 0..a.len().min(LIMIT) {
+        if let Some(j) = reciprocal(&left, &right, i) {
+            visit(i, j);
         }
-        out.sort_by(|a, b| b.score.total_cmp(&a.score));
-        out.truncate(nms.max_det);
-        out
     }
 }
 
