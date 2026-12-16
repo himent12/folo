@@ -43,6 +43,10 @@ impl UpStage {
     }
 
     fn forward(&self, x: &Tensor) -> Result<Tensor> {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(y) = folo_core::cpu::try_project_up2x(x, &self.conv.weight, self.conv.bias.as_ref())? {
+            return Ok(y);
+        }
         Ok(x.conv2d_up2x(&self.conv.weight, self.conv.bias.as_ref())?)
     }
 }
@@ -419,5 +423,30 @@ impl FlowWorldModel {
         };
         let velocity = req.velocity(&delta, self.config.context_len)?;
         Ok(VelocityOutput { velocity, reward, done_logits, memory_out })
+    }
+}
+
+// Keep the decoder wiring aligned with the primitive, even on grids
+// large enough to reach the paired coarse products.
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn up_stage_uses_shared_projection_only_for_f32_inference() -> Result<()> {
+        let mut rng = Rng::seed(2014);
+        let stage = UpStage::new(64, 64, &mut rng)?;
+        let x = Tensor::randn([1, 64, 16, 16], 0., 0.3, &mut rng);
+        let w = &stage.conv.weight;
+        let b = stage.conv.bias.as_ref();
+        assert!(folo_core::cpu::try_project_up2x(&x, w, b)?.is_none());
+        let direct = stage.forward(&x)?.to_vec::<f32>()?;
+        assert_eq!(direct, x.conv2d_up2x(w, b)?.to_vec::<f32>()?);
+        let _guard = folo_core::no_grad();
+        let projection = folo_core::cpu::try_project_up2x(&x, w, b)?.expect("paired 16x16 grid");
+        let inferred = stage.forward(&x)?.to_vec::<f32>()?;
+        assert_eq!(inferred, projection.to_vec::<f32>()?);
+        assert!(inferred.iter().zip(direct).all(|(p, q)| (p - q).abs() <= 2e-5 * (1. + q.abs())));
+        Ok(())
     }
 }

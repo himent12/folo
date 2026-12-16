@@ -19,6 +19,8 @@ API.
 | `src/checkpoint.rs` | Activation / gradient checkpointing (`checkpoint`): recomputes forward segments on backward with version, autocast, and unlisted-leaf checks. |
 | `src/backend/` | `mod.rs` (the `Backend` trait — memory methods required; compute, fused and detector methods optional — and the registry `register_backend`, `backend`) and `types.rs` (`View` and the op descriptions `UnaryOp`, `BinaryOp`, `ReduceOp`, `Conv2dParams`, `Pool2dParams`, ...). |
 | `src/cpu/conv/polyphase.rs` | AVX2/FMA stride-two 3×3 CPU inference with 16 cached filter planes, 25 transformed channel dot products per 2×2 output tile, numerical fallbacks and a bias + SiLU epilogue. |
+| `src/cpu/conv/up2x.rs` | [Native nearest-neighbor decoder](../../docs/CORE.md#nearest-neighbor-decoder-products) with filter reuse and output panels. |
+| `src/cpu/snapshot.rs` | Serial gathers for CPU kernels that release their input locks before parallel work. |
 | `src/cpu/norm/conditioned.rs` | [Conditioned normalization](../../docs/CORE.md#conditioned-normalization-on-cpu) for native F32 inference with AdaGN and AdaLN. |
 | `src/cpu/attention.rs` | [Eight-query CPU self-attention](../../docs/CORE.md#eight-query-self-attention) for inference with both token-major and head-major output. |
 | `src/cpu/pyramid.rs` | Pointwise CPU inference over a doubled coarse map and a fine skip. Reuses the coarse dot-product prefix with the same rounding as the full projection. |
@@ -36,7 +38,7 @@ API.
 | `tests/autograd_memory/` | `main.rs` (storage-free `GraphEdge` retention, dead-capture stripping, bit-exact `backward_consuming` parity, peak live-byte reduction) and `soundness.rs` (`ModifiedInPlace`, live leaf toggles and dtype/device checks, panic recovery, dead-branch and partial-consumption safety). |
 | `tests/custom_op.rs` | `Tensor::custom_op` used the way a downstream crate would. |
 | `tests/in_pool.rs` | `cpu::in_pool`: grad mode and autocast travel with the closure. |
-| `benches/` | `attention.rs`, `conditioned.rs`, `gemm.rs`, `conv.rs`, `conv_infer.rs`, `q8_infer.rs` (int8 against `f32` per folo-n conv), `conv_wgrad.rs`, `index.rs`, `elementwise.rs`, `pool.rs`, `norm_softmax_q8.rs` (plain `harness = false` binaries). |
+| `benches/` | `attention.rs`, `conditioned.rs`, `up2x.rs`, `gemm.rs`, `conv.rs`, `conv_infer.rs`, `q8_infer.rs` (int8 against `f32` per folo-n conv), `conv_wgrad.rs`, `index.rs`, `elementwise.rs`, `pool.rs`, `norm_softmax_q8.rs` (plain `harness = false` binaries). |
 
 The split to keep in mind: an op's public surface, argument checks and autograd recording are in `src/ops/`; the
 computation is a `Backend` method, declared in `src/backend/mod.rs` and implemented for the CPU in `src/cpu/mod.rs`,
