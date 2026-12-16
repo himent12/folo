@@ -139,6 +139,7 @@ cargo bench -p folo-gpu --bench spatial       # original vs automatic 3×3 tiles
 - Nothing is `#[ignore]`d. Keep GPU test runs short (`AGENTS.md`): the GPU is often shared.
 - Benches: `gemm` (GFLOPS, f32 and f16, transposed, batched), `conv` (conv2d at YOLO-typical shapes), `conv_model`
   (folo-n and folo-s forward convs at batch 16), `pointwise` (FOLO-n 1×1 projection tiles, including concatenated inputs),
+  `spatial` (small 3×3 inference tiles at batch 1),
   `elementwise` (bandwidth of memory-bound kernels), `backend` (a
   YOLOv8n-shaped network on the GPU backend against the CPU backend), `pooling` (max/avg/adaptive pooling and 2×2
   upsample backward), `vision` (`letterbox_rgb8` across 640p–4K resolutions in f32 and f16), `readback` (single-submission batched multi-tensor readbacks vs sequential, and pipelined deferred readbacks vs synchronous).

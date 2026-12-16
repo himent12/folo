@@ -131,12 +131,17 @@ fn spatial_tiles_use_32_rows_and_match_the_ordinary_kernel() {
             let weights = draw(&mut rng, co * ci * 9, 0.2, dtype);
             let bias = draw(&mut rng, co, 0.1, dtype);
             let data = |v: &[f32]| upload_tensor(&ctx, v, dtype);
-            let (gx, gw, gb, y) = (data(&x), data(&weights), data(&bias), empty(&ctx, co * h * w, dtype));
+            let (gx, gw, gb) = (data(&x), data(&weights), data(&bias));
+            let poison = vec![f32::NAN; co * h * w];
             let run = |p| {
+                // Every store must overwrite its own sentinel, including the tail.
+                let y = data(&poison);
                 let tile = super::traced_gemm_tile(&ctx, "gemm", || {
                     conv::conv2d_with_plan(&ctx, &d, gx.raw(), gw.raw(), Some(gb.raw()), y.raw(), p).unwrap();
                 });
-                (tile, y.to_vec().unwrap())
+                let values = y.to_vec().unwrap();
+                assert!(values.iter().all(|v| v.is_finite()));
+                (tile, values)
             };
             let (old, reference) = run(ConvPlan::default());
             assert_eq!(old, (base.bm, base.bn, base.bk));
@@ -147,8 +152,16 @@ fn spatial_tiles_use_32_rows_and_match_the_ordinary_kernel() {
                 && base == TileConfig::SMALL;
             assert_eq!(tile, if narrow { (32, base.bn, base.bk) } else { old });
             let (atol, rtol) = conv_tol(&d);
-            close(&actual, &cpu_conv(&d, &x, &weights, Some(&bias), false), atol, rtol);
+            let want = cpu_conv(&d, &x, &weights, Some(&bias), false);
+            close(&actual, &want, atol, rtol);
             assert!(actual.iter().zip(&reference).all(|(a, b)| a.to_bits() == b.to_bits()));
+            // Exercise both tails on adapters that keep the ordinary plan.
+            let half = TileConfig { bm: 32, ..TileConfig::SMALL };
+            if !narrow && ctx.caps().max_workgroup_storage >= half.workgroup_bytes() {
+                let (explicit, values) = run(ConvPlan { tiles: Some(half), splits: None });
+                assert_eq!(explicit, (half.bm, half.bn, half.bk));
+                close(&values, &want, atol, rtol);
+            }
             let manual = ConvPlan { tiles: Some(base), splits: None };
             assert_eq!(run(manual).0, old);
             let fixed = ConvPlan { tiles: None, splits: Some(1) };
