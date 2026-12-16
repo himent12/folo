@@ -735,8 +735,11 @@ into panels of 16 output channels on first use. The worker reads the
 input snapshot, computes the gate and up projections and replaces the
 gate values with their gated product. The second projection writes
 directly into this worker's rows of the snapshot. Weight mutations
-invalidate the packed panels. All storage read locks drop before Rayon
-starts scheduling the windows.
+invalidate the packed panels. Each of the three reads releases its storage
+lock before the next one starts, so a writer can update both matrices in
+either order. No lock spans the parallel work. As with separate layers,
+a caller replacing a whole model must coordinate those updates with inference
+if the two projections need to come from the same model revision.
 
 Each worker needs `2TH` temporary floats beyond the output snapshot.
 The only intermediate activations are this window's gate and up rows.

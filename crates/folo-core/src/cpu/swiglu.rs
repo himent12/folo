@@ -83,10 +83,15 @@ pub fn try_swiglu_ffn(x: &Tensor, gate_up: &Tensor, down: &Tensor) -> Result<Opt
     // Snapshot even dense inputs so no tensor read lock crosses the
     // Rayon dispatch. Each worker reuses these rows for its output.
     let mut y = alloc_uninit(x.numel());
-    let (in_proj, out_proj) = crate::ops::with_views_of([x, gate_up, down], |[input, a, b]| -> Result<_> {
+    // Keep only owned data between reads. A writer may update gate_up
+    // from inside a down update, so waiting on down while holding the
+    // gate_up lock would invert that lock order.
+    x.with_view(|input| -> Result<()> {
         snapshot_into(f32s(&input, OP)?, input.layout, &mut y);
-        Ok((weights(&a, 2 * h, d)?, weights(&b, d, h)?))
+        Ok(())
     })?;
+    let in_proj = gate_up.with_view(|w| weights(&w, 2 * h, d))?;
+    let out_proj = down.with_view(|w| weights(&w, d, h))?;
     // Give each worker a whole number of micro-panels. Capping the
     // window bounds scratch per worker even for large token batches.
     let tile = MR * m.div_ceil(rayon::current_num_threads()).div_ceil(MR).clamp(1, MAX_PANELS);
@@ -179,6 +184,26 @@ mod tests {
         assert_ne!(check(&x, &a, &b)?, y);
         b.copy_from(&Tensor::zeros(b.dims()))?;
         assert!(check(&x, &a, &b)?.iter().all(|&v| v == 0.));
+        Ok(())
+    }
+
+    #[test]
+    fn packed_panels_remain_usable_across_a_reverse_order_update() -> Result<()> {
+        let _ng = no_grad();
+        let d = 128;
+        let x = Tensor::ones([64, d]);
+        let gate = Tensor::ones([2 * d, d]);
+        let down = Tensor::ones([d, d]);
+        let first = gate.with_view(|v| weights(&v, 2 * d, d))?;
+        let second = down.with_view(|v| weights(&v, d, d))?;
+        down.update_f32(|v| {
+            v.fill(0.5);
+            gate.update_f32(|w| w.fill(0.))
+        })??;
+        // The prior reader can finish with its owned panels. A new one
+        // sees the invalidated caches and the updated matrices.
+        assert!(first.iter().chain(second.iter()).all(|&v| v == 1.));
+        assert!(check(&x, &gate, &down)?.iter().all(|&v| v == 0.));
         Ok(())
     }
 
