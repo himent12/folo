@@ -1,4 +1,4 @@
-//! Storage for fused detector weights. The on-disk tensor is a byte vector.
+//! Storage for detector weights. The on-disk tensor is a byte vector.
 //! Model loading exposes its logical F16 shape and keeps the physical offsets.
 use super::safetensors::{Container, FileDType, TensorInfo};
 use super::{Namespace, ensure_err};
@@ -10,7 +10,13 @@ const HEADER: usize = 20;
 
 /// Maps tensor indices to their packed representation. Empty for ordinary files.
 #[derive(Debug, Clone, Copy)]
-pub(super) struct Packed {
+pub(super) enum Packed {
+    Lookup(Table),
+    ZeroStrip,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Table {
     bits: u8,
     group: usize,
     levels: usize,
@@ -35,19 +41,22 @@ pub(super) fn prepare(
     let Some(tag) = raw.remove(MARKER) else {
         return Ok(Vec::new());
     };
-    ensure_err!(tag == "lut1", Metadata, "unsupported {MARKER} value {tag:?}");
+    let init = tag == "lut1-init";
+    ensure_err!(tag == "lut1" || init, Metadata, "unsupported {MARKER} value {tag:?}");
     let value = |k: &str| raw.get(k).map(String::as_str);
+    let expected_fused = if init { "false" } else { "true" };
     ensure_err!(
         !imported
             && matches!(value("folo.task"), None | Some("detect"))
             && value("folo.kind") == Some("weights")
-            && value("folo.fused") == Some("true")
+            && value("folo.fused").unwrap_or("false") == expected_fused
             && value("folo.dtype") == Some("F16")
             && !raw.contains_key("folo.quant"),
         Metadata,
-        "LUT1 requires native fused F16 detector weights"
+        "expected native F16 detector weights with the fusion status required by {tag}"
     );
     let mut layouts = Vec::with_capacity(container.tensors.len());
+    let mut strips = Vec::new();
     for i in 0..container.tensors.len() {
         let info = &container.tensors[i];
         ensure_err!(Namespace::of(&info.name) == Namespace::Model, Metadata, "LUT1 expects model tensors");
@@ -55,23 +64,84 @@ pub(super) fn prepare(
             layouts.push(None);
             continue;
         }
+        if init && info.dtype == FileDType::U8 && info.shape == [0] {
+            strips.push(i);
+            layouts.push(Some(Packed::ZeroStrip));
+            continue;
+        }
         ensure_err!(
-            info.dtype == FileDType::U8 && info.shape.len() == 1 && info.name.ends_with(".weight"),
+            info.dtype == FileDType::U8
+                && info.shape.len() == 1
+                && (info.name.ends_with(".weight") || (init && info.name.ends_with(".w3x3"))),
             Metadata,
             "LUT1 expects an F16 tensor or a packed weight vector for {}",
             info.name
         );
-        let (desc, shape) = Packed::parse(container.data(bytes, info))?;
+        let (desc, shape) = Table::parse(container.data(bytes, info))?;
         let info = &mut container.tensors[i];
         info.dtype = FileDType::F16;
         info.shape = shape;
-        layouts.push(Some(desc));
+        layouts.push(Some(Packed::Lookup(desc)));
     }
-    ensure_err!(layouts.iter().any(Option::is_some), Metadata, "no packed tensor in LUT1 file");
+    ensure_err!(
+        layouts.iter().any(|d| matches!(d, Some(Packed::Lookup(_)))),
+        Metadata,
+        "no packed tensor in LUT1 file"
+    );
+    if !strips.is_empty() {
+        expand_strips(&mut container.tensors, strips)?;
+    }
     Ok(layouts)
 }
 
+// WS-QARep sums the branches in weight space. Keep the entire effective
+// kernel on the 3x3 branch. Infer missing extents only from the matching,
+// byte-validated kernel so a zero-length vector cannot request arbitrary RAM.
+fn expand_strips(tensors: &mut [TensorInfo], strips: Vec<usize>) -> Result<()> {
+    let kernels: std::collections::HashMap<_, _> = tensors
+        .iter()
+        .filter_map(|t| {
+            let prefix = t.name.strip_suffix(".w3x3")?;
+            let &[out, input, 3, 3] = t.shape.as_slice() else { return None };
+            (out > 0 && input > 0).then(|| (prefix.to_owned(), (out, input)))
+        })
+        .collect();
+    for i in strips {
+        let info = &mut tensors[i];
+        let (prefix, suffix) = info.name.rsplit_once('.').ok_or_else(invalid)?;
+        let &(out, input) = kernels.get(prefix).ok_or_else(invalid)?;
+        let (h, w) = match suffix {
+            "w1x1" => (1, 1),
+            "w1x3" => (1, 3),
+            "w3x1" => (3, 1),
+            _ => return Err(invalid()),
+        };
+        info.dtype = FileDType::F16;
+        info.shape = vec![out, input, h, w];
+    }
+    Ok(())
+}
+
 impl Packed {
+    pub(super) fn decode(self, info: &TensorInfo, data: &[u8]) -> Result<Tensor> {
+        let mut values = Vec::new();
+        values.try_reserve_exact(info.numel()).map_err(|_| invalid())?;
+        match self {
+            Self::Lookup(t) => t.visit(data, |v| values.push(v))?,
+            Self::ZeroStrip => values.resize(info.numel(), f16::ZERO),
+        }
+        Ok(Tensor::from_vec(values, info.shape.as_slice())?)
+    }
+
+    pub(super) fn validate(self, data: &[u8]) -> Result<()> {
+        match self {
+            Self::Lookup(t) => t.visit(data, |_| {}),
+            Self::ZeroStrip => Ok(()),
+        }
+    }
+}
+
+impl Table {
     fn parse(data: &[u8]) -> Result<(Self, Vec<usize>)> {
         let header = data.get(..HEADER).ok_or_else(invalid)?;
         let (bits, escape, group) =
@@ -103,16 +173,6 @@ impl Packed {
             "invalid LUT1 literal count"
         );
         Ok((Self { bits, group, levels, end_scales, end_codes }, shape))
-    }
-    pub(super) fn decode(self, info: &TensorInfo, data: &[u8]) -> Result<Tensor> {
-        let mut values = Vec::new();
-        values.try_reserve_exact(info.numel()).map_err(|_| invalid())?;
-        self.visit(data, |v| values.push(v))?;
-        Ok(Tensor::from_vec(values, info.shape.as_slice())?)
-    }
-
-    pub(super) fn validate(self, data: &[u8]) -> Result<()> {
-        self.visit(data, |_| {})
     }
 
     fn visit(self, data: &[u8], mut visit: impl FnMut(f16)) -> Result<()> {
@@ -252,7 +312,7 @@ mod tests {
     }
 
     #[test]
-    fn only_native_fused_f16_detection_weights_opt_in() {
+    fn lut1_requires_native_fused_f16_detection_weights() {
         let d = block(5, true, true).0;
         let mut plain = header();
         plain.remove(MARKER);
@@ -277,6 +337,73 @@ mod tests {
             assert!(ModelFile::from_bytes(bytes(header(), k, d.clone())).is_err(), "{k}");
         }
     }
+    fn init_header() -> BTreeMap<String, String> {
+        let mut h = header();
+        h.remove("folo.fused");
+        h.insert(MARKER.into(), "lut1-init".into());
+        h
+    }
+
+    #[test]
+    fn initializer_preserves_unfused_metadata_and_rebuilds_zero_strips_in_any_order() {
+        let (mut data, _) = block(4, false, true);
+        // Two 3x3 rows of repeated zero indices with three scales each.
+        data[12] = 3;
+        data.truncate(HEADER + 32);
+        for _ in 0..6 {
+            data.extend_from_slice(&f16::ONE.to_le_bytes());
+        }
+        data.extend([0; 9]);
+        let n = data.len();
+        let strip = |s: &str| (s.to_owned(), Tensor::from_vec(Vec::<u8>::new(), [0]).unwrap());
+        let entries = [
+            strip("a.w3x1"),
+            strip("a.w1x1"),
+            ("a.w3x3".into(), Tensor::from_vec(data, [n]).unwrap()),
+            strip("a.w1x3"),
+        ];
+        let mut buf = Vec::new();
+        io::safetensors::write(&mut buf, Some(&init_header()), &entries).unwrap();
+        let f = ModelFile::from_bytes(buf).unwrap();
+        assert!(!f.metadata().fused);
+        assert!(!f.metadata().to_map().contains_key(MARKER));
+        assert_eq!(f.tensor("a.w3x3").unwrap().to_vec::<f16>().unwrap(), [f16::NEG_ONE; 18]);
+        for (name, h, w) in [("a.w1x1", 1, 1), ("a.w3x1", 3, 1), ("a.w1x3", 1, 3)] {
+            let t = f.tensor(name).unwrap();
+            assert_eq!(t.dims(), [2, 1, h, w]);
+            assert_eq!(t.to_vec::<f16>().unwrap(), vec![f16::ZERO; 2 * h * w]);
+        }
+    }
+
+    #[test]
+    fn initializer_rejects_wrong_fusion_status_and_unbacked_zero_extents() {
+        let mut h = init_header();
+        let d = block(4, false, true).0;
+        assert!(ModelFile::from_bytes(bytes(h.clone(), "layer.weight", d.clone())).is_ok());
+        h.insert("folo.fused".into(), "true".into());
+        assert!(ModelFile::from_bytes(bytes(h, "layer.weight", d.clone())).is_err());
+        for (kernel, shape, name) in [
+            ("a.w3x3", [2, 1, 1, 3], "a.w1x1"),
+            ("b.w3x3", [2, 1, 3, 3], "a.w1x1"),
+            ("a.w3x3", [2, 1, 3, 3], "a.gamma_id"),
+            ("a.w3x3", [2, 1, 3, 3], "a.weight"),
+        ] {
+            let mut buf = Vec::new();
+            let w = Tensor::from_vec(vec![f16::ONE; shape.iter().product()], shape).unwrap();
+            io::safetensors::write(
+                &mut buf,
+                Some(&init_header()),
+                &[
+                    (name.into(), Tensor::from_vec(Vec::<u8>::new(), [0]).unwrap()),
+                    (kernel.into(), w),
+                    ("b.weight".into(), Tensor::from_vec(d.clone(), [d.len()]).unwrap()),
+                ],
+            )
+            .unwrap();
+            assert!(ModelFile::from_bytes(buf).is_err(), "{name}");
+        }
+    }
+
     #[test]
     fn reject_bad_headers_before_allocating_weight_storage() {
         let d = block(4, false, true).0;

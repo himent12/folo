@@ -180,6 +180,7 @@ is reproducible everywhere. Head priors (MODEL.md §6.5): `BOX_BIAS_PRIOR = 2.0`
   another process replaces the path during the read.
 - For [packed detector weights](FORMAT.md#packed-detector-weights), the file reader validates each block layout
   on open and expands the requested weights to F16 on demand. The raw container still describes byte vectors.
+  [Training initializers](FORMAT.md#training-initializers) also restore zero WS-QARep branches for transfer.
 - `ModelFile::load` / `FoloFile::load(model, &LoadOptions)`: source selection (EMA for inference when present, carrying
   any non-floating buffers from the model namespace; model namespace for training), strict (every offending name listed;
   class lists must be identical for detection) or partial (load matching names, shapes and convertible dtypes; skip and
