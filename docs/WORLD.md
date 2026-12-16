@@ -777,12 +777,12 @@ between series. Compare within each table. Numbers are milliseconds per frame at
 
 | Simulator | Previous | Shared blocks | Speedup | Faster pairs | Peak frame error | Frame RMSE |
 |---|---:|---:|---:|---:|---:|---:|
-| Shooter | 9.336 | 9.254 | 1.01× | 2/4 | 0 | 0 |
-| Pong | 10.958 | 8.824 | 1.24× | 4/4 | 6.44e-4 | 4.20e-6 |
-| Arena | 11.062 | 8.773 | 1.26× | 4/4 | 3.00e-4 | 2.65e-6 |
-| Breakout | 10.907 | 8.620 | 1.27× | 4/4 | 2.22e-4 | 1.00e-6 |
+| Shooter | 10.502 | 10.184 | 1.03× | 4/4 | 0 | 0 |
+| Pong | 12.089 | 10.107 | 1.20× | 4/4 | 6.44e-4 | 4.20e-6 |
+| Arena | 12.044 | 9.531 | 1.26× | 4/4 | 3.00e-4 | 2.65e-6 |
+| Breakout | 12.130 | 9.899 | 1.23× | 4/4 | 2.22e-4 | 1.00e-6 |
 
-Pong, Arena and Breakout improved in all twelve process pairs. The Transformer results overlap.
+All four games were faster in all four process pairs. The smallest gain was on the Transformer.
 On the one-step runs the first frame differed by at most 3.22e-6 in the pixel range `[-1,1]`.
 The peak below 6.44e-4 on Pong after repeated predictions is about 0.082 of an 8-bit level
 before quantization. Mean 16-frame PSNR against the simulator changed by less than 0.000006 dB

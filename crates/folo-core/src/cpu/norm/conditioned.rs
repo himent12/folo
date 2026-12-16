@@ -29,7 +29,7 @@ fn generation(x: &Tensor) -> Option<Arc<Generation>> {
 fn copy_tile(x: &Tensor, start: usize, dst: &mut [f32]) -> Option<()> {
     let guard = x.cell().try_read()?;
     let values = guard.as_cpu("conditioned").ok()?.as_f32("conditioned").ok()?;
-    dst.copy_from_slice(&values[start..start + dst.len()]);
+    dst.copy_from_slice(values.get(start..start.checked_add(dst.len())?)?);
     Some(())
 }
 

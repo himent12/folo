@@ -41,7 +41,9 @@ fn repeated_blocks_match_direct_convolution_and_leave_skip_intact() -> Result<()
         }
         let small = Tensor::randn([1, input_channels, 16, 16], 0., 0.5, &mut rng);
         let cond = Tensor::randn([1, 16], 0., 0.5, &mut rng);
+        let small_before = small.to_vec::<f32>()?;
         let got = run_adagn_res_block(&block, &small, &cond, false)?;
+        assert_eq!(small.to_vec::<f32>()?, small_before);
         assert_close(&got, &with_grad(|| block.forward(&small, &cond))?, 0., 0., "direct products");
         let x = Tensor::randn([1, input_channels, 29, 37], 0., 0.5, &mut rng);
         let before = x.to_vec::<f32>()?;

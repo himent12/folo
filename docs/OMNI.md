@@ -213,16 +213,19 @@ of the i7-14700KF. Values are milliseconds per frame. Compare only within this t
 
 | Model | Resolution | Euler steps | Previous | Shared blocks | Speedup | Faster pairs |
 |---|---|---:|---:|---:|---:|---:|
-| court | 320×96 | 1 | 45.70 | 51.47 | 0.89× | 2/6 |
-| court | 320×96 | 4 | 154.59 | 150.51 | 1.03× | 4/6 |
-| motionfit | 192×192 | 1 | 59.03 | 57.83 | 1.02× | 3/6 |
-| motionfit | 192×192 | 4 | 184.15 | 180.01 | 1.02× | 6/6 |
-| widefit | 640×192 | 1 | 179.57 | 178.57 | 1.01× | 3/6 |
-| widefit | 640×192 | 4 | 836.65 | 705.59 | 1.19× | 6/6 |
+| court | 320×96 | 1 | 53.12 | 51.81 | 1.03× | 3/6 |
+| court | 320×96 | 4 | 169.83 | 169.94 | 1.00× | 2/6 |
+| motionfit | 192×192 | 1 | 62.17 | 62.93 | 0.99× | 3/6 |
+| motionfit | 192×192 | 4 | 201.03 | 201.83 | 1.00× | 1/6 |
+| widefit | 640×192 | 1 | 196.62 | 196.58 | 1.00× | 4/6 |
+| widefit | 640×192 | 4 | 887.73 | 760.39 | 1.17× | 6/6 |
 
-The four-step runs were faster in 16 of 18 process pairs. The one-step results are mixed.
-Court at one step regressed by 12.6% on the pooled median and lost four of six pairs.
-The other two one-step comparisons split evenly. Plan for variability on short forecasts.
+Widefit at four steps was faster in all six process pairs. The other five median
+changes were within 2.5% in either direction. Motionfit at four steps was slightly
+slower in five of six pairs. An earlier implementation at `414d29734` allocated a
+separate residual sum on small grids. Court at one step slowed from 45.70 to 51.47 ms
+in that series. The in-place version above split those pairs evenly. System load varied
+between series, so these runs cannot isolate the effect of that allocation.
 
 All fingerprints matched across revisions. Comparing the first paired dumps element by element
 also gave identical F32 bits for the three RGB frames, raw endpoints, future feature maps and

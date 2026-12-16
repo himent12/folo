@@ -363,48 +363,45 @@ pub struct AdaGnResBlock {
     pub skip: Option<Conv2d>,
 }
 
-// Use the same guarded 4×4 Winograd tile for World and Omni. The 2×2
-// kernel lacks the transformed-weight overflow fallback. Check the actual
-// layer and activation, since callers can replace individual public layers.
+// Check the actual layer and activation because callers can replace
+// individual public layers. A standard padded 3x3 convolution preserves
+// the spatial dimensions. Only an exact-shape residual can be added in place.
 #[cfg(not(target_arch = "wasm32"))]
-fn tiled_residual_conv(conv: &Conv2d, x: &Tensor) -> bool {
-    if folo_core::is_grad_enabled() || !x.device().is_cpu() || x.dtype() != DType::F32 {
-        return false;
-    }
-    let [_, c, h, w] = x.dims() else { return false };
+fn cpu_residual_eligible(conv: &Conv2d, x: &Tensor, skip: Option<&Tensor>) -> bool {
+    let [n, c, h, w] = x.dims() else { return false };
     let cfg = conv.config();
-    let standard = (cfg.kernel, cfg.stride, cfg.padding, cfg.dilation, cfg.groups) == (3, 1, 1, 1, 1);
-    standard
-        && *h >= 24
-        && *w >= 24
-        && h.saturating_mul(*w) >= 1024
-        && (32..=1024).contains(c)
-        && (64..=1024).contains(&cfg.out_channels)
+    let native = |t: &Tensor| t.device().is_cpu() && t.dtype() == DType::F32;
+    !folo_core::is_grad_enabled()
+        && native(x)
+        && (cfg.kernel, cfg.stride, cfg.padding, cfg.dilation, cfg.groups) == (3, 1, 1, 1, 1)
+        && native(&conv.weight)
         && conv.weight.dims() == [cfg.out_channels, *c, 3, 3]
-        && conv.weight.dtype() == DType::F32
-        && conv.weight.device().is_cpu()
-        && conv
-            .bias
-            .as_ref()
-            .is_none_or(|b| b.dtype() == DType::F32 && b.device().is_cpu() && b.dims() == [cfg.out_channels])
+        && conv.bias.as_ref().is_none_or(|b| native(b) && b.dims() == [cfg.out_channels])
+        && skip.is_none_or(|s| native(s) && s.dims() == [*n, cfg.out_channels, *h, *w])
 }
 
 fn residual_conv(conv: &Conv2d, x: &Tensor, skip: Option<&Tensor>) -> Result<Tensor> {
     let bias = conv.bias.as_ref();
     let p = conv.config().params();
     #[cfg(not(target_arch = "wasm32"))]
-    if tiled_residual_conv(conv, x) {
-        let y = x.conv2d_act(&conv.weight, bias, &p, None)?;
-        if let Some(skip) = skip {
-            // Only the freshly allocated convolution result is writable.
-            // A mismatched skip still gets the usual shape validation below.
-            if skip.dims() == y.dims() && skip.device() == y.device() && skip.dtype() == y.dtype() {
-                y.add_assign(skip)?;
-                return Ok(y);
-            }
+    if cpu_residual_eligible(conv, x, skip) {
+        let (_, c, h, w) = x.dims4()?;
+        // Use only the 4x4 Winograd geometry with checked filter transforms.
+        // Narrower grids keep direct convolution. Both outputs are fresh.
+        let y = if h >= 24
+            && w >= 24
+            && h.saturating_mul(w) >= 1024
+            && (32..=1024).contains(&c)
+            && (64..=1024).contains(&conv.config().out_channels)
+        {
+            x.conv2d_act(&conv.weight, bias, &p, None)?
         } else {
-            return Ok(y);
+            conv.forward(x)?
+        };
+        if let Some(skip) = skip {
+            y.add_assign(skip)?;
         }
+        return Ok(y);
     }
     match skip {
         Some(r) => Ok(x.conv2d_add(&conv.weight, bias, r, &p)?),
