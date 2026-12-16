@@ -425,3 +425,21 @@ fn pyramid_batch_matches_single_images_across_aspect_ratios() {
     assert_eq!(out.detections, q8.predict_batch_pyramid(&images, sizes).unwrap()[0].detections);
     assert_in_bounds(&out.detections, img.width, img.height, 0.);
 }
+
+#[test]
+fn refined_pyramid_uses_only_evidence_from_the_same_image() {
+    let sizes = [64, 96, 64, 96];
+    let images = [(37, 81), (127, 41)].map(|(w, h)| rect_pattern_image(w, h));
+    let cfg = || PredictConfig { score: ScoreRule::DflRank, fusion: BoxFusion::Sebf, ..pcfg(64, 0., 12) };
+    for pred in [v1_pred(2, HeadMode::O2m, 47, true, cfg()), q8_v1_pred(13, 21, false, cfg())] {
+        let paired = pred.predict_batch_refined_pyramid(&images, sizes).unwrap();
+        assert_eq!(paired.len(), images.len());
+        for (out, img) in paired.iter().zip(&images) {
+            let single = pred.predict_refined_pyramid(img, sizes).unwrap();
+            assert!(!out.detections.is_empty() && out.detections.len() <= 12);
+            assert_sorted_scores(&out.detections);
+            assert_in_bounds(&out.detections, img.width, img.height, 0.);
+            assert_dets_close(&out.detections, &single.detections, 1e-5, 1e-3, "refined views");
+        }
+    }
+}

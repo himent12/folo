@@ -6,6 +6,8 @@ use super::paired::{LIMIT, for_each_pair};
 use crate::boxes::{Xyxy, box_iou};
 use crate::nms::Detection;
 
+mod readout;
+
 const VIEWS: usize = 4;
 const NODES: usize = VIEWS * LIMIT;
 const ABSENT: u8 = u8::MAX;
@@ -170,6 +172,22 @@ impl Scales {
 }
 
 pub(super) fn fuse(views: Observations<'_>, sides: [u32; VIEWS], size: [u32; 2]) -> Vec<Detection> {
+    collect(views, sides, size, |_, _| {})
+}
+
+pub(super) fn refined(views: Observations<'_>, sides: [u32; VIEWS], size: [u32; 2]) -> Vec<Detection> {
+    let mut groups = Vec::with_capacity(NODES);
+    let mut out = collect(views, sides, size, |i, group| groups.push((i, group)));
+    readout::refine(&mut out, &groups, views, sides, size);
+    out
+}
+
+fn collect(
+    views: Observations<'_>,
+    sides: [u32; VIEWS],
+    size: [u32; 2],
+    mut record: impl FnMut(usize, Group),
+) -> Vec<Detection> {
     let mut forest = Forest::new();
     for edge in edges(views) {
         forest.join(edge);
@@ -185,6 +203,7 @@ pub(super) fn fuse(views: Observations<'_>, sides: [u32; VIEWS], size: [u32; 2])
             }
             let node = v * LIMIT + i;
             if forest.parent[node] as usize == node {
+                record(out.len(), forest.members[node]);
                 out.push(scale.combine(forest.members[node], views));
             }
         }

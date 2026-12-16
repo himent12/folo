@@ -22,7 +22,9 @@ tiling, `--tta` and their sub-options. The example processes 6.74 times
 as many input pixels as one 640 square. Prediction at a single size can
 also use a smaller rectangular canvas. For a lighter option, try
 [paired views](paired-views.md). The ordinary prediction path stays
-the default.
+the default. Add [`--refine-pyramid`](pyramid-readout.md) to adjust the
+scores and box sides after matching. All measurements below use the
+original four-view merge without this extra step.
 
 In Rust, pass the sides as `[u32; 4]` to `Predictor::predict_pyramid`,
 `Predictor::predict_batch_pyramid` or

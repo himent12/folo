@@ -113,6 +113,7 @@ fn pyramid_views_on_val_and_predict() {
     for record in [&result[0], done] {
         assert_eq!(record["pyramid_sizes"], serde_json::json!([64, 96, 128, 64]));
         assert!(record["paired_imgsz"].is_null());
+        assert!(record.get("refine_pyramid").is_none());
     }
     assert_eq!(done["images"], result[0]["images"]);
     assert_eq!(done["failed"], 0);
@@ -121,6 +122,19 @@ fn pyramid_views_on_val_and_predict() {
         let boxes = r["boxes"].as_array().unwrap();
         assert!(boxes.len() <= 8 && boxes.iter().all(|b| b["score"].as_f64().unwrap() > 0.001));
     }
+    let refined = format!("{opts} --refine-pyramid");
+    let scored = run_ok(&val, &format!("--workers 1 --batch 3 {refined}"));
+    let images = run_ok(&pred, &format!("--conf 0.001 {refined}"));
+    assert_eq!(scored[0]["refine_pyramid"], true);
+    assert_eq!(images.last().unwrap()["refine_pyramid"], true);
+    assert_eq!(images.last().unwrap()["failed"], 0);
+    assert_eq!(images.len(), records.len());
+    assert!(images.iter().zip(&records).any(|(a, b)| a["boxes"].is_array() && a["boxes"] != b["boxes"]));
+    for a in [&val[..], &pred[..]] {
+        super::run_err(a, "--refine-pyramid", 2, "usage");
+        super::run_err(a, "--refine-pyramid --imgsz 64", 2, "usage");
+    }
+    super::run_err(&pred, "--refine-pyramid --tta-scales 1.0", 2, "usage");
     super::run_err(&val, "--pyramid-sizes 64,96,128", 2, "invalid_config");
     super::run_err(&pred, "--pyramid-sizes 64,96,128,8224", 2, "invalid_config");
     for conflict in ["--paired-imgsz 96", "--imgsz 64"] {

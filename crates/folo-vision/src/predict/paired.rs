@@ -31,6 +31,19 @@ impl Predictor {
         self.predict_views(imgs, ViewSet::pyramid(sides)?)
     }
 
+    /// Predict with a learned confidence and edge adjustment after four-view matching.
+    /// Fitted to FOLO-n COCO v6 with sides [576, 640, 832, 1152], SEBF and DFL-Rank.
+    /// Keeps the configured head, scoring and fusion. See `docs/notes/pyramid-readout.md`.
+    pub fn predict_refined_pyramid(&self, img: &Image, sides: [u32; 4]) -> Result<Prediction> {
+        Ok(self.predict_batch_refined_pyramid(std::slice::from_ref(img), sides)?.pop().expect("one image"))
+    }
+
+    /// Like [`Self::predict_refined_pyramid`] for a batch in input order. Each image has
+    /// its own set of proposals. All four views use square letterboxes.
+    pub fn predict_batch_refined_pyramid(&self, imgs: &[Image], sides: [u32; 4]) -> Result<Vec<Prediction>> {
+        self.predict_views(imgs, ViewSet::refined_pyramid(sides)?)
+    }
+
     fn predict_views(&self, imgs: &[Image], views: ViewSet) -> Result<Vec<Prediction>> {
         if imgs.is_empty() {
             return Ok(Vec::new());

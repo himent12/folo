@@ -420,7 +420,11 @@ pub fn val(args: ValArgs, out: Out) -> Result<(), CliError> {
     }
     let dataset = Arc::new(part.clone());
     let r = if let Some(sides) = pyramid {
-        folo_vision::val::validate_pyramid_detector(&model, dataset, &cfg, sides)
+        if args.refine_pyramid {
+            folo_vision::val::validate_refined_pyramid_detector(&model, dataset, &cfg, sides)
+        } else {
+            folo_vision::val::validate_pyramid_detector(&model, dataset, &cfg, sides)
+        }
     } else if let Some(side) = args.paired_imgsz {
         folo_vision::val::validate_paired_detector(&model, dataset, &cfg, side)
     } else {
@@ -474,6 +478,9 @@ pub fn val(args: ValArgs, out: Out) -> Result<(), CliError> {
         out.human(format!("paired square views at {imgsz}px and {side}px mirrored"));
     } else if let Some(sides) = pyramid {
         record["pyramid_sizes"] = json!(sides);
+        if args.refine_pyramid {
+            record["refine_pyramid"] = json!(true);
+        }
         out.human(format!("four square views at {sides:?} px, second and fourth mirrored"));
     }
     if let Some(path) = save_th {

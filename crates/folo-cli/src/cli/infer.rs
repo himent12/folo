@@ -233,6 +233,11 @@ pub struct ValArgs {
     /// Each size must be a multiple of 32 in 32..=8192. Replaces --imgsz. Runs inference four times.
     #[arg(long,value_delimiter=',',value_name="A,B,C,D",conflicts_with_all=["imgsz","paired_imgsz"])]
     pub pyramid_sizes: Vec<u32>,
+    /// Refine scores and edges after four-view matching. Trained on FOLO-n COCO v6 with
+    /// --pyramid-sizes 576,640,832,1152 --score dfl-rank --fusion sebf --iou 0.78 --max-det 1000.
+    /// Other settings use the same readout. No extra model passes.
+    #[arg(long,requires="pyramid_sizes",conflicts_with_all=["imgsz","paired_imgsz"])]
+    pub refine_pyramid: bool,
     /// Confidence threshold [0..=1] (low for mAP).
     #[arg(long, default_value_t = 0.001)]
     pub conf: f32,
@@ -343,6 +348,11 @@ pub struct PredictArgs {
     /// Each pass collects to min(--conf, 0.10), then applies --conf to the merged scores.
     #[arg(long,value_delimiter=',',value_name="A,B,C,D",conflicts_with_all=["imgsz","paired_imgsz"].into_iter().chain(TILE_ARGS).chain(TTA_ARGS))]
     pub pyramid_sizes: Vec<u32>,
+    /// Refine scores and edges after four-view matching. Trained on FOLO-n COCO v6 with
+    /// --pyramid-sizes 576,640,832,1152 --score dfl-rank --fusion sebf --iou 0.78 --max-det 1000.
+    /// Other settings use the same readout. No extra model passes.
+    #[arg(long,requires="pyramid_sizes",conflicts_with_all=["imgsz","paired_imgsz"].into_iter().chain(TILE_ARGS).chain(TTA_ARGS))]
+    pub refine_pyramid: bool,
     /// Device and precision options.
     #[command(flatten)]
     pub runtime: InferRuntimeArgs,
