@@ -259,7 +259,7 @@ pub(crate) fn gemm_continue(
 /// Number of K parts for a GEMM whose C is too small to keep every thread busy with tiles but whose K is long,
 /// or 1. A function of the shape only, for reproducibility.
 pub(super) fn k_split_parts(m: usize, n: usize, k: usize) -> usize {
-    if k < 8 * KC || super::gemm_flops(m, n, k) < PAR_FLOPS {
+    if k < super::MIN_SPLIT_K || super::gemm_flops(m, n, k) < PAR_FLOPS {
         return 1;
     }
     let (mut mc, mut nc) = (144usize, 512usize);

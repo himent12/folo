@@ -32,6 +32,8 @@ pub const MR: usize = 6;
 pub const NR: usize = 16;
 /// Depth of a packed K block (an `NR x KC` B micro-panel is 16 KiB and stays in L1).
 pub(crate) const KC: usize = 256;
+/// Long reductions from this depth on may allocate split-K product buffers.
+pub(crate) const MIN_SPLIT_K: usize = 8 * KC;
 /// Packed-buffer budget per K super-block, in floats (16 MiB).
 const PACK_BUDGET: usize = 1 << 22;
 /// Below this many flops, run on the calling thread.

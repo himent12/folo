@@ -1,102 +1,23 @@
-//! Factor a nearest-2× decoder convolution into coarse channel projections and a fixed spatial sum.
+//! Dispatch Omni's decoder and future pyramid to the shared CPU resize convolution.
 
-use folo_core::{DType, Result, Tensor};
+use folo_core::{Result, Tensor};
 use folo_nn::Conv2d;
-use rayon::prelude::*;
 
-/// Only run without autograd. The regular convolution saves the original weight version for
-/// backward and avoids retaining the nine-plane projection across training steps.
 pub(super) fn coarse_projection(x: &Tensor, conv: &Conv2d) -> Result<Option<Tensor>> {
     let cfg = conv.config();
-    if folo_core::is_grad_enabled()
-        || !x.device().is_cpu()
-        || x.dtype() != DType::F32
-        || cfg.kernel != 3
-        || cfg.stride != 1
-        || cfg.padding != 1
-        || cfg.dilation != 1
-        || cfg.groups != 1
+    if (cfg.kernel, cfg.stride, cfg.padding, cfg.dilation, cfg.groups) != (3, 1, 1, 1, 1)
         || conv.weight.dims() != [cfg.out_channels, cfg.in_channels, 3, 3]
-        || conv.bias.as_ref().is_some_and(|b| b.dims() != [cfg.out_channels])
-        || std::iter::once(&conv.weight)
-            .chain(&conv.bias)
-            .any(|t| !t.device().is_cpu() || t.dtype() != DType::F32)
     {
         return Ok(None);
     }
-    let (b, c, h, w) = x.dims4()?;
-    // Bound the nine-plane temporary to 64 MiB. Larger grids use the
-    // original convolution, which can stream its fine-grid rows.
-    let area = h.saturating_mul(w);
-    if c != cfg.in_channels
-        || b == 0
-        || c == 0
-        || area < 64
-        || b.saturating_mul(cfg.out_channels).saturating_mul(area) > (1 << 24) / 9
-    {
-        return Ok(None);
-    }
-    project_and_sum(x, &conv.weight, conv.bias.as_ref()).map(Some)
-}
-
-// Each input site appears four times. Contract channels just once for each of the nine
-// learned taps, then distribute each result to its four destinations. GroupNorm and
-// activation must stay after the spatial sum.
-fn project_and_sum(x: &Tensor, weight: &Tensor, bias: Option<&Tensor>) -> Result<Tensor> {
-    let (b, c, h, w) = x.dims4()?;
-    let o = weight.dims()[0];
-    let packed = weight.reshape([o, c, 9])?.transpose(1, 2)?.contiguous()?.reshape([o * 9, c, 1, 1])?;
-    let q = x.conv2d(&packed, None, 1, 0, 1, 1)?;
-    let plane = h * w;
-    let mut y = vec![0.0; b * o * 4 * plane];
-    let zeros = vec![0.0; w];
-    let offsets = bias.map(Tensor::to_vec::<f32>).transpose()?;
-    q.with_f32_slice(|src| {
-        let draw = |(i, dst): (usize, &mut [f32])| {
-            let taps = &src[i * 9 * plane..(i + 1) * 9 * plane];
-            let offset = offsets.as_ref().map_or(0.0, |v| v[i % o]);
-            sum_plane(taps, dst, h, w, offset, &zeros);
-        };
-        if y.len() >= 16 * 1024 && rayon::current_num_threads() > 1 {
-            y.par_chunks_mut(4 * plane).enumerate().for_each(draw);
-        } else {
-            y.chunks_mut(4 * plane).enumerate().for_each(draw);
-        }
-    })?;
-    Tensor::from_vec(y, [b, o, 2 * h, 2 * w])
-}
-
-// In one dimension the two phases read (left[i-1], center[i], right[i]) and
-// (left[i], center[i], right[i+1]). Apply vertically first, then reuse the
-// horizontal boundary left[i] + right[i+1] on both sides of that boundary.
-fn sum_plane(q: &[f32], out: &mut [f32], h: usize, w: usize, bias: f32, zeros: &[f32]) {
-    let area = h * w;
-    for (y, dst) in out.chunks_exact_mut(2 * w).enumerate() {
-        let row = |tap: usize, i: usize| &q[tap * area + i * w..tap * area + (i + 1) * w];
-        let column = |k: usize| {
-            let top = if y == 0 { zeros } else { row(k, (y - 1) / 2) };
-            let mid = row(k + 3, y / 2);
-            let bottom = if y + 1 == 2 * h { zeros } else { row(k + 6, y.div_ceil(2)) };
-            move |x: usize| top[x] + mid[x] + bottom[x]
-        };
-        let (left, center, right) = (column(0), column(1), column(2));
-        let mut cur = center(0) + bias;
-        dst[0] = cur + right(0);
-        for x in 0..w - 1 {
-            let edge = left(x) + right(x + 1);
-            dst[2 * x + 1] = cur + edge;
-            cur = center(x + 1) + bias;
-            dst[2 * x + 2] = cur + edge;
-        }
-        dst[2 * w - 1] = cur + left(w - 1);
-    }
+    folo_core::cpu::try_project_up2x(x, &conv.weight, conv.bias.as_ref())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::test_util::assert_close;
-    use folo_core::rng::Rng;
+    use folo_core::{DType, rng::Rng};
     use folo_nn::Conv2dConfig;
 
     #[test]
@@ -135,9 +56,13 @@ mod tests {
             bank[10 * i] = 1.0;
         }
         let k = Tensor::from_vec(bank, [9, 1, 3, 3])?;
-        let x = Tensor::from_slice(&[1.0f32, 0.0, 2.0, 0.0, 3.0, 0.0, 4.0, 0.0, 5.0], [1, 1, 3, 3])?;
+        let mut sites = vec![0f32; 64];
+        for (i, pos) in [0, 7, 27, 56, 63].into_iter().enumerate() {
+            sites[pos] = (i + 1) as f32;
+        }
+        let x = Tensor::from_vec(sites, [1, 1, 8, 8])?;
         let want = x.upsample_nearest2d(2)?.conv2d(&k, None, 1, 1, 1, 1)?;
-        assert_close(&project_and_sum(&x, &k, None)?, &want, 0.0, 0.0, "impulse");
+        assert_close(&folo_core::cpu::try_project_up2x(&x, &k, None)?.unwrap(), &want, 0.0, 0.0, "impulse");
         Ok(())
     }
 

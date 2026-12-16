@@ -419,6 +419,137 @@ in the short blocks, so the gain is sensitive to scheduling and workload.
 - In a batch, the weight gradient makes its images' operands in waves of `lanes` images (above), each wave tiling its
   rows over the K parts it touches.
 
+### Nearest-neighbor decoder products
+
+The decoder takes a coarse feature map, repeats each site twice in both axes and then
+applies a padded 3×3 cross-correlation. Channels mix linearly until the bias and
+normalization. Two neighboring coarse sites therefore share part of the same dot product.
+
+Let `a,b` be adjacent sites in one channel and `L,M,R` the three kernel taps.
+Insert zeros first. Repetition then amounts to convolving that sparse signal with
+`[1,1]`. Before this last two-tap sum, a single pair contributes five coordinates.
+
+```text
+desired       aR     aM     aL + bR        bM     bL
+products      aR     aM     (a-b)(L-R)     bM     bL
+```
+
+Add the first and last products to the middle one. Across pair boundaries, add the
+rightmost contribution of the preceding pair to the current leftmost contribution.
+The outside neighbor is zero at the image edge. Consecutive sums now give the four
+fine outputs. All operations after the products are linear, so each product may sum
+over input channels before reconstruction.
+
+The same identity on both axes gives **25 channel dot products per 2×2 coarse tile**
+and 16 fine outputs. The tile uses only nine distinct input transforms and 16
+distinct filter transforms. A one-site expansion needs 36 dot products for the
+same four sites, and a plain fine-grid convolution needs 144. These counts exclude
+packing, additions, bias and memory traffic.
+
+For one isolated pair with all boundary contributions retained, the five coordinates
+have disjoint monomials and are linearly independent. Multiplication by the nonzero
+polynomial `1 + t` is injective. The two-axis tensor product therefore has output
+span of dimension 25. A bilinear algorithm that forms products of linear combinations
+and then linearly combines the products needs at least 25 of them for that full tile.
+This bound allows no sharing with neighboring tiles. It gives no lower bound on
+wall time and does not imply global optimality for a whole image.
+
+[Lavin and Gray](https://arxiv.org/abs/1509.09308) describe the spatial-transform,
+channel-reduction and inverse-transform order for small convolutions. The five
+coordinates here follow from the zero insertion and repetition in this decoder.
+The [stride-two encoder](#stride-two-inference-on-folo-n) uses a different identity.
+
+The evaluator uses native F32 only under `no_grad`. It checks the CPU device, filter and
+bias shapes, the input channel count and the coarse spatial extent. At 2,048 input
+channels or more it returns to the ordinary operator before packing weights or copying
+inputs. This excludes split-K GEMMs whose extra partial products could exceed a
+sample's share of the transform budget. Grids below 64 coarse sites,
+batches larger than one with over 64 MiB of nine-plane projections, oversized operands
+and unsupported types return to the existing operator. An eligible small or odd grid uses the
+[nine-tap projection](OMNI.md#coarse-projections-for-2-decoder-stages) after the filter is
+reordered once. The paired route keeps the transformed activations,
+products and strip boundary buffers within a combined 64 MiB. The input copy and final
+output have separate 64 MiB limits. Cached filters, per-channel bounds and worker scratch
+are additional. Storage writes invalidate the cached filter transform.
+
+For batches, each image gets an equal share of the 64 MiB transform budget.
+Independent samples can run concurrently within that cap. If the paired contraction
+cannot fit one aligned group of tile rows per sample, the batch runs one image at
+a time with the full budget. A failed scale check returns the whole batch to the
+original operator.
+
+The paired contraction uses 64 to 256 input and output channels, both spatial dimensions
+even and at least 64 tiles. The tile count must be a multiple of 16. It processes strips
+of complete tile rows, targeting at most 512 tiles on one worker and 1,024 on several.
+A single aligned strip can exceed that target. Only two partial rows cross a strip
+boundary. For each horizontal product column, the last tile row leaves behind `m4` for the next row and `m3 + m4` for
+the pending output. The next strip adds its first `m0` to the pending sum. Here `m0` through
+`m4` are the five vertical products in the table above. This preserves addition order and
+avoids repeating a dot product or allocating 25 planes across a whole wide image.
+
+Each transformed channel dot receives two scale checks. For output channel `o`,
+let `p[c]` be the product of the largest absolute transformed filter coefficient at
+`(o,c)` and the largest absolute transformed input at channel `c`. The nine-projection
+path uses the untransformed taps and inputs. Count the nonzero `p[c]` as `n`. A
+zero product cannot introduce rounding into a finite partial sum. With F32 unit
+roundoff `u = 2^-24` and `γ = n u / (1 − n u)`, require
+
+```text
+γ max_c p[c]  ≤ 3e-5
+γ sum_c p[c]  ≤ 1/512
+```
+
+The first test screens the propagation of one dominant contribution through
+the entire reduction. For instance, a dot starting at 400 can lose 255 terms of
+size `2^-17` before the decoder cancels the 400. An estimate for one rounding
+operation accepts it. The first test above rejects it. The second test also limits
+the combined rounding allowance when many channels contribute at similar scales.
+These are conservative scale checks on the channel reduction. They do not bound
+the final error after input and filter transforms, reconstruction, or later layers.
+Non-finite transforms, failed checks and non-finite outputs return to ordinary convolution.
+The unmodified graph remains the reference for training, mixed precision and GPU.
+
+Run `RAYON_NUM_THREADS=8 cargo bench -p folo-core --bench up2x` in release mode and
+repeat with one worker. The benchmark compares `conv2d_up2x` with the selected route
+on seeded F32 inputs at batch one. After one comparison for warm-up and parity, each
+process alternates order for 11 timed pairs. The table uses the median of three
+process medians on the i7-14700KF. Times are microseconds per call. The last column
+counts channel dot products per four coarse sites.
+
+| In → out | Coarse grid | Direct, 8 | Shared, 8 | Speedup | Direct, 1 | Shared, 1 | Speedup | Products |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| 192 → 128 | 8×8 | 197.0 | 116.9 | 1.69× | 846.1 | 303.4 | 2.79× | 36 |
+| 128 → 96 | 16×16 | 276.4 | 143.4 | 1.93× | 1547.7 | 458.5 | 3.38× | 25 |
+| 96 → 64 | 32×32 | 559.8 | 253.5 | 2.21× | 3130.3 | 1002.5 | 3.12× | 25 |
+| 192 → 128 | 12×40 | 879.4 | 377.3 | 2.33× | 5630.8 | 1749.5 | 3.22× | 36 |
+| 128 → 96 | 24×80 | 2030.5 | 663.1 | 3.06× | 11385.4 | 3248.9 | 3.50× | 25 |
+| 96 → 64 | 48×160 | 3777.7 | 1470.9 | 2.57× | 23911.6 | 7367.0 | 3.25× | 25 |
+| 256 → 128 | 12×20 | 623.8 | 277.5 | 2.25× | 3829.6 | 1153.0 | 3.32× | 36 |
+| 192 → 128 | 24×80 | 3957.1 | 1117.8 | 3.54× | 22511.3 | 5628.0 | 4.00× | 25 |
+| 128 → 96 | 48×160 | 7387.0 | 2595.1 | 2.85× | 48128.5 | 13118.8 | 3.67× | 25 |
+| 96 → 64 | 96×320 | 14855.2 | 5468.1 | 2.72× | 97948.9 | 31335.2 | 3.13× | 25 |
+| 192 → 128 | 18×32 | 1007.8 | 349.3 | 2.89× | 6835.7 | 2128.4 | 3.21× | 25 |
+| 128 → 96 | 36×64 | 1895.4 | 699.4 | 2.71× | 13447.5 | 4036.3 | 3.33× | 25 |
+| 96 → 64 | 72×128 | 4143.1 | 1725.0 | 2.40× | 29007.0 | 9323.9 | 3.11× | 25 |
+| 128 → 64 | 40×80 | 2039.9 | 685.0 | 2.98× | 13145.9 | 3752.2 | 3.50× | 25 |
+| 64 → 32 | 80×160 | 2260.1 | 1200.2 | 1.88× | 15657.6 | 6085.2 | 2.57× | 36 |
+
+Across these synthetic checks the peak absolute difference was 4.11e-6. The benchmark
+fails at 3e-5. This tolerance applies to these inputs.
+
+The previous Omni decoder already used nine projections. An earlier ablation used
+the single-roundoff screen, before the channel-count checks above. It kept the same
+packing and cache in both builds while replacing `Grid::pairs()` with `false`.
+Over the 11 shapes eligible for pairing, the paired route won all 11 comparisons
+on one worker and eight on eight workers. The largest parallel loss was 122.8 µs
+against 117.2 µs at 128 → 96 and 16×16. The 96 → 64 projection at 96×320 took
+6.13 ms against 7.46 ms on eight workers and 30.95 against 37.98 ms on one.
+Holding the entire product grid in memory was slower in development, which
+motivated the strip layout.
+
+See [World](WORLD.md#cpu-decoder-projections) and [Omni](OMNI.md#shared-decoder-projections)
+for timings and numerical drift on trained models.
+
 ### Pooling and upsampling
 - **Max pooling** (`cpu/pool/mod.rs`) is separable (row pass, then column pass; same first-maximum argmax as a direct
   scan). When nothing is recorded (`no_grad`, or an input that does not require grad) it makes no index tensor

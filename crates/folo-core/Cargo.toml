@@ -62,5 +62,9 @@ name = "attention"
 harness = false
 
 [[bench]]
+name = "up2x"
+harness = false
+
+[[bench]]
 name = "conditioned"
 harness = false

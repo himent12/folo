@@ -98,18 +98,19 @@ flowchart LR
 
 The three dynamics decoder upsampling stages and the two `pixel_perception` future-pyramid refinements
 share a native F32 CPU inference path for nearest-neighbor expansion followed by a padded 3×3 convolution.
+The shared [nearest-neighbor decoder](CORE.md#nearest-neighbor-decoder-products) caches the filter transform and uses two
+ways to evaluate the same layer. For grids with pairs of sites in both dimensions the paired
+route computes 25 channel dot products for a 2×2 coarse tile. Where that route does not fit,
+the original nine-projection formula remains available.
+
 At each coarse site `(r,s)`, a single pointwise layer computes all nine channel projections
 `Q[o,i,j,r,s] = sum_c W[o,c,i,j] X[c,r,s]`. Each projection contributes to the 2×2 output box starting
 at `(2r+1-i, 2s+1-j)`, clipped to the fine grid. Adjacent phases share a boundary sum. Bias enters once
 per output, before any normalization or activation.
 
-This uses 9 channel dot products per output channel per coarse site, down from 36 in the explicit graph.
-It retains the original 3×3 weights, shapes and checkpoint keys. Floating-point addition order changes,
-so results can differ by roundoff. Grids below 64 coarse sites and projections exceeding 64 MiB of
-temporary planes use the original graph, as do GPU, wasm and reduced precision. The cap covers the
-projection tensor alone. This optimization requires `no_grad`. With gradient recording enabled the
-original convolution checks the original weight version at backward time and avoids holding nine
-extra projection planes on the tape.
+Both formulas preserve the 3×3 weights and checkpoint keys. They change accumulation order.
+Grids below 64 coarse sites, failed memory or numerical checks, gradient recording, reduced
+precision, WebAssembly and GPU retain the regular convolution.
 
 For background, see [Colbert et al. on equivalent upsampling operators](https://arxiv.org/abs/2107.07647),
 [Hayami et al. on cascaded 2× video decoding](https://arxiv.org/abs/2609.23555) and
@@ -119,7 +120,8 @@ The nine projections and shared boundary sums here follow directly from Omni's n
 Run `RAYON_NUM_THREADS=8 cargo bench -p folo-omni --bench future_pyramid` to compare the complete Nano
 d4 pixel-perception adapter with explicit resize and convolution. The benchmark uses the same seeded
 weights and synthetic features for both paths, alternates their order and reports medians over 21 pairs
-after three warm-up pairs. The table reports medians of five such runs on a shared i7-14700KF, with
+after three warm-up pairs. This earlier table covers the original nine-projection implementation.
+It reports medians of five such runs on a shared i7-14700KF, with
 speedup computed from the two reported times.
 
 | Pixel size | Batch | Explicit (ms) | Coarse (ms) | Speedup | Max absolute feature error | Relative L2 error |
@@ -231,6 +233,68 @@ All fingerprints matched across revisions. Comparing the first paired dumps elem
 also gave identical F32 bits for the three RGB frames, raw endpoints, future feature maps and
 any reward and termination outputs on these six workloads. Both versions used the same guarded
 Winograd path on these grids. This check concerns numerical consistency on short rollouts.
+
+#### Shared decoder projections
+
+Against `b32fe5441` the main change is replacing nine independent projections per coarse site
+with 25 per group of four where the grid permits. Both versions already have the shared
+residual blocks. The trained comparison follows the six-pair forecast protocol above.
+Times are milliseconds per frame. Most of each rollout runs outside the decoder.
+
+| Model | Euler steps | Previous | Shared decoder | Speedup | Faster pairs | Peak frame error | Relative feature L2 |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| court | 1 | 40.86 | 40.32 | 1.01× | 4/6 | 1.56e-6 | 4.42e-7 |
+| court | 4 | 124.39 | 122.42 | 1.02× | 5/6 | 3.34e-6 | 5.23e-7 |
+| motionfit | 1 | 49.30 | 48.73 | 1.01× | 4/6 | 0 | 0 |
+| motionfit | 4 | 151.64 | 149.56 | 1.01× | 6/6 | 0 | 0 |
+| widefit | 1 | 155.41 | 143.02 | 1.09× | 6/6 | 1.79e-6 | 8.01e-7 |
+| widefit | 4 | 613.43 | 484.25 | 1.27× | 6/6 | 4.83e-6 | 9.68e-7 |
+
+Peak frame error is the maximum absolute difference in `[-1,1]` over the first paired
+three-frame dumps. Feature error compares the concatenated future pyramid outputs.
+The largest change to a raw solver endpoint was 4.83e-6. The auxiliary outputs
+changed by at most 6.85e-7.
+
+At 640×192 the last decoder stage has 64 output channels on a 96×320 coarse
+grid. Nine full projection planes would take 67.5 MiB, exceeding the previous
+64 MiB cap. The shared implementation uses strips at that size.
+Widefit was faster in all six pairs at both step counts.
+Court and Motionfit changed by less than 2% in these runs. Earlier measurements
+with a single-roundoff screen gave a 2.5% slowdown on Motionfit. Both sets
+of measurements suggest a small effect in either direction on these two models.
+
+A second comparison reused each starting context for 24 autoregressive frames.
+Peak absolute RGB differences across both Euler settings were 3.07e-4 on Court,
+zero on Motionfit and 2.05e-4 on Widefit. These comparisons use the previous
+implementation as reference. They do not measure accuracy against future video.
+
+The standalone `future_pyramid` benchmark compares Nano d4 adapter outputs with an
+explicit upsample followed by convolution. To isolate the effect of sharing, compare
+the optimized column from each revision. Times below are milliseconds per full adapter,
+using the median of six process medians of 21 alternating pairs on the same machine.
+A third build kept the same arithmetic and rounding checks while processing images one
+at a time. The six process groups span all six launch orders of the three builds.
+
+| Batch and image | Previous, 8 | Shared, 8 | Speedup | Previous, 1 | Shared, 1 | Speedup |
+|---|---:|---:|---:|---:|---:|---:|
+| B=1 256×256 | 0.531 | 0.472 | 1.13× | 1.151 | 1.073 | 1.07× |
+| B=1 512×288 | 0.839 | 0.659 | 1.27× | 2.325 | 2.019 | 1.15× |
+| B=1 640×384 | 1.087 | 0.957 | 1.14× | 3.773 | 3.542 | 1.07× |
+| B=4 512×288 | 2.018 | 1.752 | 1.15× | 9.698 | 8.258 | 1.17× |
+
+At batch four and eight workers the serial image loop took 2.287 ms per batch,
+compared with 1.752 ms when samples shared the scratch budget. The single-image
+forecast and operator timings above were taken before this scheduling change.
+They use the same per-image code.
+
+Peak absolute and relative L2 errors against explicit convolution were approximately
+3.815e-6 and 5.519e-7 respectively across the three builds and both worker counts.
+These tests check numerical stability on the inputs shown. Longer forecasts
+or other weights can amplify rounding differences.
+
+On eight workers the three batch-one cases improved. At batch four the median was
+2.2% slower and only one of four process pairs improved. At one worker all four
+medians improved.
 
 ### Pixel-space (`FoloOmniModel`) vs latent-space (`LatentOmniModel`)
 

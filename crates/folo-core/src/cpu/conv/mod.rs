@@ -12,6 +12,8 @@ mod polyphase;
 mod shifted;
 mod sites;
 mod small_c;
+#[cfg(not(target_arch = "wasm32"))]
+mod up2x;
 mod winograd;
 mod winograd4;
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
@@ -32,6 +34,8 @@ pub use polyphase::try_downsample_silu;
 use shifted::{ShiftedRows, shifted_scratch};
 pub(crate) use sites::{pointwise_forward_at, winograd_tiles_at, winograd4_tiles_at};
 use small_c::{small_c_forward, uses_small_c};
+#[cfg(not(target_arch = "wasm32"))]
+pub use up2x::try_project_up2x;
 #[cfg(test)]
 pub(crate) use winograd::calls as winograd_calls;
 pub(crate) use winograd::{transform_weights, uses_winograd, winograd_forward, winograd_forward_at};

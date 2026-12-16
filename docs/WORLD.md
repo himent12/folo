@@ -798,6 +798,34 @@ The table reports the maximum absolute difference and the square root of the mea
 difference over all 128 frames per game. The timing runs used `FOLO_BENCH_CPU_CHECK=1` without
 the dump option.
 
+### CPU decoder projections
+
+The three upsampling stages now share a [nearest-neighbor decoder](CORE.md#nearest-neighbor-decoder-products) with
+Omni. They use the original weights and skip connections. DiT has no such stages.
+
+Measured against `b32fe5441` using the [CPU game protocol](#cpu-game-rollouts), with both revisions
+using cached residual filters. The table reports the median of six process medians,
+in milliseconds per frame with one Euler step. Each process timed seven 16-frame windows
+after the check window. The same eight performance cores ran each pair in alternating order.
+
+| Simulator | Previous | Shared decoder | Speedup | Faster pairs | Peak frame error | Frame RMSE |
+|---|---:|---:|---:|---:|---:|---:|
+| Shooter | 7.625 | 7.986 | 0.95× | 2/6 | 0 | 0 |
+| Pong | 7.895 | 6.592 | 1.20× | 6/6 | 1.16e-3 | 6.56e-6 |
+| Arena | 6.927 | 6.564 | 1.06× | 5/6 | 2.55e-4 | 1.70e-6 |
+| Breakout | 6.860 | 6.530 | 1.05× | 5/6 | 1.05e-4 | 6.16e-7 |
+
+The numerical comparison uses eight 16-frame windows per game. The peak first-frame
+difference was 2.62e-6 in `[-1,1]`. The largest absolute change to a game's mean PSNR
+was 1.01e-5 dB. In a separate 64-frame check with guidance 2 and two Euler
+steps the peak frame difference was 4.08e-5. Shooter gave bit-identical outputs
+in both comparisons. The timing change on this control suggests some run-to-run variability.
+
+The U-Nets were faster in 16 of 18 process pairs. Before the cumulative rounding checks,
+the same three models won 31 of 36 pairs. The DiT control ran about 6% slower
+in that earlier series despite bypassing the decoder. The full dumps agreed byte for byte across all
+576 simulated steps between the two versions of the scale checks.
+
 ## Benchmarks (RTX 4080 SUPER)
 
 Post-fusion numbers below were measured on **NVIDIA GeForce RTX 4080 SUPER** (Vulkan, `shader_f16 = true`,

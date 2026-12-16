@@ -24,14 +24,20 @@ pub mod q8;
 pub(crate) mod reduce;
 #[cfg(test)]
 mod sites_tests;
+mod snapshot;
 mod softmax;
 #[cfg(test)]
 mod winograd_tests;
 
+#[cfg(not(target_arch = "wasm32"))]
+pub use conv::try_project_up2x;
 pub use elementwise::{SILU_MAX_REL_ERR, fast_exp, silu, silu_backward};
 pub(crate) use pool_alloc::{alloc_filled, alloc_uninit, alloc_zeroed, recycle};
 pub use pool_alloc::{buffer_cache_bytes, clear_buffer_cache, poison_uninit, set_buffer_cache_limit};
 pub use pyramid::try_project_upcat2x;
+#[cfg(not(target_arch = "wasm32"))]
+use snapshot::snapshot_into;
+pub(crate) use snapshot::snapshots_f32;
 
 #[cfg(target_arch = "x86_64")]
 pub use conv::try_downsample_silu;
@@ -370,43 +376,6 @@ impl Drop for PooledSlice<'_> {
             recycle(std::mem::take(v));
         }
     }
-}
-
-/// Copy CPU inputs while holding one deduplicated set of read locks. A
-/// parallel iterator may run a waiting writer on the lock owner's thread.
-/// Allocate before locking (even a poisoned pool fill can call Rayon), gather
-/// serially and release every guard before handing work to the pool.
-pub(crate) fn snapshots_f32<const N: usize>(
-    tensors: [&crate::Tensor; N],
-    op: &'static str,
-) -> Result<[PooledSlice<'static>; N]> {
-    let mut buffers = tensors.map(|x| alloc_uninit(x.numel()));
-    crate::ops::with_views_of(tensors, |views| -> Result<()> {
-        for (view, out) in views.iter().zip(&mut buffers) {
-            let src = f32s(view, op)?;
-            let l = view.layout;
-            if out.is_empty() {
-                continue;
-            }
-            if let Some(r) = l.contiguous_range() {
-                out.copy_from_slice(&src[r]);
-                continue;
-            }
-            let plan = crate::layout::RowPlan::new(l.dims(), [l.strides()], [l.offset()]);
-            plan.for_rows(0..plan.rows, |i, [offset]| {
-                let row = &mut out[i * plan.len..(i + 1) * plan.len];
-                if plan.inner[0] == 1 {
-                    row.copy_from_slice(&src[offset..offset + plan.len]);
-                } else {
-                    for (j, v) in row.iter_mut().enumerate() {
-                        *v = src[offset + j * plan.inner[0]];
-                    }
-                }
-            });
-        }
-        Ok(())
-    })?;
-    Ok(buffers.map(PooledSlice::Owned))
 }
 
 /// The elements of an `F32` view as a contiguous slice (borrowed when contiguous; pooled & recycled when strided).
