@@ -62,7 +62,7 @@ used by its future detector.
    the same history and previous memory. World can share the action, time
    and context terms. Omni also prepares the visual prior once. The
    candidate and its velocity remain local to each trajectory.
-2. Finish both integrations before averaging. Combine raw pixel or latent
+2. Finish both integrations before averaging the state. Combine raw pixel or latent
    endpoints, symlog rewards, termination logits and next spatial memory
    component by component. A missing head must be missing on both
    trajectories. Paired tensors must agree on shape, device and dtype or the
@@ -95,6 +95,84 @@ Combining that strategy with averaging inside each branch would give
 both branches the same pair and collapse diversity. With more than one
 future, the multi-future and diverse rollout APIs reject pairing across
 branches when averaging is enabled. Independent branches remain available.
+
+## Opposite starts on the GPU
+
+For one World forecast, treat the initial state as two rows `X₀ = [z, −z]`.
+Apply the same integration rule to both rows. For Euler this is
+`Xᵢ₊₁ = Xᵢ + Δt V(Xᵢ, tᵢ, history, action, memory)`. Every row sees
+the same history, action and incoming memory. Each keeps its own velocity.
+Averaging the states after each step would discard the variance that a
+nonlinear later step can turn into a change in the mean.
+
+At each flow time the sampler computes one fused condition and copies it
+to both rows before the FiLM or AdaLN projections. Each stem runs on its
+own input. The expensive backbone blocks operate on both rows together.
+The memory cell and the UNet output projection keep their original batch
+size to preserve reduction order. The last evaluation runs each reward
+and termination head separately and averages the two outputs and the two
+next memories. They have no effect on the remaining integration. Only
+after the final update does the sampler average the two raw frames.
+Pixel feedback or latent decoding then runs once.
+
+This path uses [World's two-lane batch](../WORLD.md#factored-ode-sampling)
+on a GPU, in a native no-grad solve of at most eight steps with a single
+input and no classifier-free guidance. It covers the Nano UNet on 64×64
+grids from model spec 2 onward, and DiT with patch size at most 4,
+at most 256 tokens and width at most 512. It holds two sets of backbone
+activations at once. A guided solve uses the lanes for conditioned and
+null actions instead. Other layouts, custom routers, differentiable
+calls, CPU and Omni keep both solves in sequence.
+
+### Opposite-start timings
+
+Trained Pong UNet and Shooter DiT, 64×64, RTX 4080 SUPER on Vulkan.
+Both versions use the same two opposite starts. The control is the
+sequential path at `6fab84f67` with only the updated benchmark applied.
+The paired path is `82913ee65`. These were pre-merge builds with RGB
+correction off. The [checkpoint table](#checkpoint-identity) gives
+the hashes. Each run uses simulator seed 2316 and sampler seed 32.
+The actions cycle through the discrete choices. Midpoint uses a context
+noise level of 0.12. The machine was shared with compilation on separate
+CPU cores.
+
+| Game | Storage | Solver | Sequential ms | Together ms | Speedup | Traced operations |
+|---|---|---|---:|---:|---:|---:|
+| Pong | F32 | Euler × 1 | 2.1490 | 1.7700 | 1.21× | 399 → 310 |
+| Pong | F32 | Euler × 2 | 3.6755 | 3.0070 | 1.22× | 652 → 466 |
+| Pong | F32 | Midpoint × 2 | 6.8995 | 5.4690 | 1.26× | 1156 → 776 |
+| Shooter | F32 | Euler × 1 | 2.6710 | 1.8845 | 1.42× | 369 → 278 |
+| Shooter | F32 | Euler × 2 | 4.5380 | 3.1340 | 1.45× | 610 → 422 |
+| Shooter | F32 | Midpoint × 2 | 8.8340 | 5.9005 | 1.50× | 1090 → 708 |
+| Pong | F16 | Euler × 1 | 2.0865 | 1.6975 | 1.23× | 381 → 292 |
+| Pong | F16 | Euler × 2 | 3.8390 | 2.9380 | 1.31× | 634 → 448 |
+| Pong | F16 | Midpoint × 2 | 6.9120 | 5.3590 | 1.29× | 1138 → 758 |
+| Shooter | F16 | Euler × 1 | 2.5685 | 1.9195 | 1.34× | 349 → 258 |
+| Shooter | F16 | Euler × 2 | 4.4725 | 3.0965 | 1.44× | 590 → 402 |
+| Shooter | F16 | Midpoint × 2 | 8.4235 | 5.7160 | 1.47× | 1070 → 688 |
+
+Each entry is the median of six runs with the order alternating. Each run
+reports the median of seven synchronized 16-step sequences, all 112 steps
+replaying the recorded plan. Speedup divides the two column medians.
+The paired path was faster in all 72 comparisons. All 72 fingerprints
+matched over the 16 frames, raw endpoints, rewards, termination logits
+and recurrent memory when present. Additional single comparisons on
+Arena and Breakout gave 1.07× to 1.41× and matched all 12 fingerprints.
+Each comparison uses the same trajectory again for timing. These are
+speed and parity checks on one device and seed, separate from the
+[quality experiment](#controlled-world-rollouts).
+
+```sh
+FOLO_BENCH_OPPOSITE=1 FOLO_BENCH_GAMES=1 \
+FOLO_BENCH_UNET="$PONG" FOLO_BENCH_DIT="$SHOOTER" \
+cargo bench -p folo-world --bench guided
+```
+
+To reproduce the control in a separate checkout at the parent revision,
+copy only `crates/folo-world/benches/guided.rs` from the newer tree.
+Set `FOLO_BENCH_GAME=arena` or `breakout` and supply the corresponding
+UNet for the other games. Omit `FOLO_BENCH_OPPOSITE` for the ordinary
+and guided single-start cases.
 
 ## Controlled World rollouts
 

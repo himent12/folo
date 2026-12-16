@@ -62,11 +62,22 @@ mod native {
                 engine.reset_frames_with_actions(&frames, &history, Some(32)).unwrap();
             }
         };
-        for cfg in [
-            SampleConfig::new(OdeSolver::Euler, 2),
-            SampleConfig::new(OdeSolver::Euler, 2).with_cfg_scale(1.8),
-            SampleConfig::new(OdeSolver::Midpoint, 2).with_cfg_scale(1.8).with_context_noise_level(0.12),
-        ] {
+        let opposite = std::env::var_os("FOLO_BENCH_OPPOSITE").is_some();
+        let cases = if opposite {
+            [
+                SampleConfig::new(OdeSolver::Euler, 1),
+                SampleConfig::new(OdeSolver::Euler, 2),
+                SampleConfig::new(OdeSolver::Midpoint, 2).with_context_noise_level(0.12),
+            ]
+            .map(|cfg| cfg.with_antithetic_mean(true))
+        } else {
+            [
+                SampleConfig::new(OdeSolver::Euler, 2),
+                SampleConfig::new(OdeSolver::Euler, 2).with_cfg_scale(1.8),
+                SampleConfig::new(OdeSolver::Midpoint, 2).with_cfg_scale(1.8).with_context_noise_level(0.12),
+            ]
+        };
+        for cfg in cases {
             engine.set_sample_config(cfg).unwrap();
             reset(&mut engine);
             let gpu = folo_gpu::context_for(dev).unwrap();
@@ -127,8 +138,9 @@ mod native {
                 quality = format!(" {game} PSNR={:.5} dB", 10. * (4. / mse).log10());
             }
             println!(
-                "{name} {dtype:?} {:?} x2 CFG={} {:.3} ms/step ops={ops} hash={hash:016x} replays={replays}{quality}",
+                "{name} {dtype:?} {:?} x{} CFG={} {:.3} ms/step ops={ops} hash={hash:016x} replays={replays}{quality}",
                 cfg.solver,
+                cfg.num_steps,
                 cfg.cfg_scale,
                 ms[ROUNDS / 2],
             );
@@ -150,6 +162,9 @@ mod native {
         let Some(env) = GpuBenchEnv::init() else { return };
         let _guard = no_grad();
         env.print_adapter();
+        if std::env::var_os("FOLO_BENCH_OPPOSITE").is_some() {
+            println!("Average two opposite starts at each rollout step");
+        }
         println!("B=1, median of {ROUNDS} rounds of {STEPS} RolloutEngine steps");
         for (_, dtype) in env.dtypes() {
             let mut rng = Rng::seed(42);
@@ -168,7 +183,8 @@ mod native {
                 perturb(&m, &mut rng);
                 m
             };
-            exercise("UNet", "pong", unet, dtype, env.dev);
+            let unet_game = std::env::var("FOLO_BENCH_GAME").unwrap_or_else(|_| "pong".to_owned());
+            exercise("UNet", &unet_game, unet, dtype, env.dev);
             let mut rng = Rng::seed(43);
             let dit = if let Some(path) = std::env::var_os("FOLO_BENCH_DIT") {
                 #[derive(serde::Deserialize)]

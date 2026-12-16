@@ -354,6 +354,11 @@ with `FrameNormalize::NegOneToOne` for pixel-space runs, or `LatentEpisodeCache`
     Run the recurrent cell and the UNet output convolution separately per lane because increasing
     the batch can change how the GPU splits and sums the convolution. Other guided geometries,
     longer solves, CPU and multi-stream batches retain serial branch evaluation with shared terms.
+  - [Opposite starts on the GPU](notes/opposite-noise.md#opposite-starts-on-the-gpu) can use
+    the same two lanes when guidance is off. Both trajectories use the same conditioning at
+    each time, but each has its own input projection, solver state and velocity. The last
+    evaluation contributes two sets of heads and next memory. Only their mean advances the
+    environment. With guidance on, pair the two actions and run the trajectories in sequence.
   - [Scratch tensors](../crates/folo-world/src/model/sampling.rs) live inside a single sampler call.
     No model parameters or checkpoint fields change. Training, differentiable solves and single-forward
     sampling use the ordinary path.

@@ -1,5 +1,6 @@
 //! Exact reuse within one ODE solve. The trajectory stays sequential. The small
-//! action/time path can run ahead of it, and a CFG pair can share a batch.
+//! action/time path can run ahead of it. Two GPU lanes can carry CFG branches
+//! or independent trajectories with opposite initial noise.
 
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
@@ -12,6 +13,7 @@ use super::{
 };
 use crate::WorldScale;
 use crate::error::Result;
+use crate::sampler::trajectory_midpoint;
 
 /// Fixed for one environment step, including both branches of classifier-free guidance.
 #[derive(Default)]
@@ -112,6 +114,7 @@ impl NativeSampler<'_> {
         tau: &Tensor,
         action: &Tensor,
         null: Option<&Tensor>,
+        opposites: bool,
     ) -> Result<()> {
         let embed = match self {
             Self::Unet(m) => &m.cond_embed,
@@ -125,12 +128,15 @@ impl NativeSampler<'_> {
             None => real,
         };
         let cond = embed.fuse(&time.add(&noise)?.unsqueeze(1)?, &actions)?.flatten(0, 1)?;
-        cache.grid = Some(ConditionGrid {
-            cond,
-            lanes: actions.dims()[0],
-            films: HashMap::new(),
-            norms: HashMap::new(),
-        });
+        let (cond, lanes) = if opposites {
+            debug_assert!(null.is_none());
+            // Repeat a complete row before moving to the next time. Both
+            // trajectories use exactly the same encoded action.
+            (Tensor::stack(&[cond.clone(), cond], 1)?.flatten(0, 1)?, 2)
+        } else {
+            (cond, actions.dims()[0])
+        };
+        cache.grid = Some(ConditionGrid { cond, lanes, films: HashMap::new(), norms: HashMap::new() });
         Ok(())
     }
 
@@ -151,6 +157,9 @@ impl NativeSampler<'_> {
 pub(crate) struct VelocityRequest<'a> {
     /// Current noisy frame.
     pub(crate) x_t: &'a Tensor,
+    /// Both noisy states in solver order for paired opposite starts. The
+    /// first lane in x_t keeps validation and conditioning at batch one.
+    pub(crate) joint: Option<&'a Tensor>,
     /// Stacked context frames.
     pub(crate) context: &'a Tensor,
     /// Flow time.
@@ -190,6 +199,7 @@ impl<'a> VelocityRequest<'a> {
     ) -> Self {
         Self {
             x_t,
+            joint: None,
             context,
             t,
             tau,
@@ -219,12 +229,28 @@ impl<'a> VelocityRequest<'a> {
             return cell.forward(x, h);
         }
         let (cond, memory) = cell.forward(&x.narrow(0, 0, 1)?, h)?;
-        let (null, _) = cell.forward(&x.narrow(0, 1, 1)?, h)?;
-        Ok((Tensor::cat(&[cond, null], 0)?, memory))
+        let (second, next) = cell.forward(&x.narrow(0, 1, 1)?, h)?;
+        let memory = if self.joint.is_some() && self.need_heads {
+            trajectory_midpoint(&memory, &next)?
+        } else {
+            memory
+        };
+        Ok((Tensor::cat(&[cond, second], 0)?, memory))
     }
 
-    pub(super) fn expand(&self, x: Tensor) -> Result<Tensor> {
-        if self.paired() { Ok(Tensor::cat(&[x.clone(), x], 0)?) } else { Ok(x) }
+    /// Guidance only uses the conditioned heads. Opposite starts need
+    /// both predictions, each evaluated at its original batch width.
+    pub(super) fn heads(
+        &self,
+        predict: impl Fn(usize) -> Result<(Tensor, Tensor)>,
+    ) -> Result<(Option<Tensor>, Option<Tensor>)> {
+        let (r, d) = predict(0)?;
+        if self.joint.is_some() {
+            let (rr, dd) = predict(1)?;
+            Ok((Some(trajectory_midpoint(&r, &rr)?), Some(trajectory_midpoint(&d, &dd)?)))
+        } else {
+            Ok((Some(r), Some(d)))
+        }
     }
 
     pub(super) fn film(&mut self, layer: &FiLM, cond: &Tensor) -> Result<(Tensor, Tensor)> {
@@ -263,7 +289,7 @@ impl<'a> VelocityRequest<'a> {
     pub(super) fn stem(
         &mut self,
         conv: &Conv2d,
-        layout: impl FnOnce(Tensor) -> Result<Tensor>,
+        layout: impl Fn(Tensor) -> Result<Tensor>,
     ) -> Result<Tensor> {
         // The null branch is the final consumer. Release the full-resolution
         // activation as soon as the first block has consumed it.
@@ -272,10 +298,21 @@ impl<'a> VelocityRequest<'a> {
         {
             return Ok(stem);
         }
-        reuse(self.pair.as_mut().map(|c| &mut c.stem), || {
-            let ctx = match_dtype(self.context, self.x_t.dtype())?;
-            layout(conv.forward(&Tensor::cat(&[self.x_t.clone(), ctx], 1)?)?)
-        })
+        let project = |state: &Tensor| -> Result<Tensor> {
+            let ctx = match_dtype(self.context, state.dtype())?;
+            layout(conv.forward(&Tensor::cat(&[state.clone(), ctx], 1)?)?)
+        };
+        let first = reuse(self.pair.as_mut().map(|c| &mut c.stem), || project(self.x_t))?;
+        if !self.paired() {
+            return Ok(first);
+        }
+        // CFG shares a stem. The second trajectory sees a distinct noisy
+        // state and must run its own projection, including the full context.
+        let second = match self.joint {
+            Some(both) => project(&both.narrow(0, 1, 1)?)?,
+            None => first.clone(),
+        };
+        Ok(Tensor::cat(&[first, second], 0)?)
     }
 
     /// x1_hat = (1 - tau) * c_last + delta, v = (x1_hat - x_t) / max(1 - t, 0.05).
@@ -290,7 +327,8 @@ impl<'a> VelocityRequest<'a> {
         let denom = reuse(self.pair.as_mut().map(|c| &mut c.denom), || {
             match_dtype(&self.t.reshape([b, 1, 1, 1])?.rsub_scalar(1.0)?.maximum_scalar(0.05)?, dt)
         })?;
-        Ok(base.add(delta)?.sub(&match_dtype(self.x_t, dt)?)?.div(&denom)?)
+        let states = self.joint.unwrap_or(self.x_t);
+        Ok(base.add(delta)?.sub(&match_dtype(states, dt)?)?.div(&denom)?)
     }
 }
 
@@ -335,7 +373,7 @@ mod tests {
         let tau = Tensor::from_slice(&[0.12f32], [1])?;
         let times = [0.0f32, 0.25, 0.5].map(|t| Tensor::from_slice(&[t], [1]).unwrap());
         let mut cache = SolveCache::default();
-        NativeSampler::Unet(&model).prepare(&mut cache, &times, &tau, &real, Some(&null))?;
+        NativeSampler::Unet(&model).prepare(&mut cache, &times, &tau, &real, Some(&null), false)?;
         let grid = cache.grid.as_mut().unwrap();
         let dim = grid.cond.dims()[1];
         let layers = [FiLM::new(dim, 8)?, FiLM::new(dim, 8)?];
