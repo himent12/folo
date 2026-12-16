@@ -19,6 +19,8 @@ pub struct FileMeta {
     pub arch: Arch,
     pub arch_name: String,
     pub spec: u32,
+    /// FOLO-n weights with the smaller localization tower.
+    pub compact_box: bool,
     pub imgsz: u32,
     pub classes: Vec<String>,
     pub params: u64,
@@ -84,7 +86,11 @@ pub(crate) fn gflops_640_for(arch_name: &str, spec: u32, fallback: Arch) -> f64 
 
 /// GFLOPs per image at `imgsz` for a canonical architecture name (`folo-*` or `folo2-*`) and `spec`.
 pub fn flops_g_for(arch_name: &str, spec: u32, fallback: Arch, imgsz: u32) -> f64 {
-    let g = gflops_640_for(arch_name, spec, fallback) * (imgsz as f64 / 640.0).powi(2);
+    scaled_flops(gflops_640_for(arch_name, spec, fallback), imgsz)
+}
+
+fn scaled_flops(at_640: f64, imgsz: u32) -> f64 {
+    let g = at_640 * (imgsz as f64 / 640.0).powi(2);
     (g * 100.0).round() / 100.0
 }
 
@@ -128,6 +134,7 @@ pub(crate) fn read_meta(path: &Path) -> Result<FileMeta> {
         arch: Arch::parse(&format!("folo-{}", m.config.scale)).unwrap_or_default(),
         arch_name: format!("{prefix}-{}", m.config.scale),
         spec: m.config.spec,
+        compact_box: m.config.compact_box,
         imgsz: m.imgsz,
         classes: m.classes.clone(),
         params,
@@ -189,7 +196,11 @@ pub fn model_of(
         imgsz: meta.imgsz,
         classes: meta.classes.clone(),
         params: meta.params,
-        flops_g: flops_g_for(&meta.arch_name, meta.spec, meta.arch, meta.imgsz),
+        flops_g: if meta.compact_box {
+            scaled_flops(5.4877312, meta.imgsz)
+        } else {
+            flops_g_for(&meta.arch_name, meta.spec, meta.arch, meta.imgsz)
+        },
         bytes: meta.bytes,
         created: meta.created.clone(),
         run_id,

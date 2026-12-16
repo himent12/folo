@@ -84,6 +84,12 @@ It defaults to zero and writers omit it at zero. A positive value changes the bo
 decoded from the same tensor shapes. Readers must apply the inset in [MODEL.md §6.4](MODEL.md#64-decode-inference)
 or reject the model. The field also travels with raw ONNX heads in `folo.config`.
 
+For `folo-n`, `folo.config.compact_box` is an optional boolean, omitted when false.
+True selects [24 and 32 hidden box channels](MODEL.md#compact-nano-box-head) in
+every detection level, including the one-to-one copy when present. The layer names
+and 64 output channels stay the same. The field is invalid when true on other
+families or scales. Readers must recognize these shapes or reject the file.
+
 ### Unified Vision-World metadata (`folo.task = "omni"`)
 
 Unified FOLO-Omni (`FoloOmniModel`, [OMNI.md](OMNI.md)) weights and checkpoints use the custom-task `.folo` contract:

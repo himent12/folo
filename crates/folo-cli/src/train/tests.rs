@@ -599,6 +599,8 @@ fn lr_schedule_flag_and_train_recipe_set_keys() {
     assert!(
         Cli::try_parse_from(["folo", "train", "--data", "d", "--cos-lr", "--lr-schedule", "wsd"]).is_err()
     );
+    let compact = to_cfg("folo train --data d --model folo-n --set compact_box=true");
+    assert_eq!(compact.compact_box, Some(true));
     let reset = to_cfg("folo train --data d --cos-lr --set lr_schedule=linear");
     assert_eq!((reset.cos_lr, reset.effective_lr_schedule()), (false, LrScheduleKind::Linear));
 

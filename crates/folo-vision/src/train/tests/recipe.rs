@@ -141,6 +141,36 @@ fn wsd_onecycle_and_cosine_restarts_build_and_resume_bit_exact() {
 }
 
 #[test]
+fn compact_box_training_resumes_and_transfers_with_explicit_override() {
+    let data = synthetic_data(4, &["circle", "square"], 31, 0.5);
+    let mut cfg = small_cfg(OptimizerChoice::Musgd);
+    cfg.compact_box = Some(true);
+    let req = AutoBatchRequest::from_train_config(&cfg, 80, 100, None, None, None).unwrap();
+    assert_eq!(estimate_training_footprint(&req).unwrap().model_params, 2_366_352);
+    let resumed = assert_bit_exact_resume(cfg.clone(), data.clone(), "compact-resume", |mid| {
+        assert!(mid.model().config().compact_box);
+        assert!(mid.ema_model().unwrap().config().compact_box);
+    });
+    let dir = TestDir::new("compact-transfer");
+    let path = dir.join("compact.folo");
+    resumed.save_checkpoint(&path).unwrap();
+    cfg.arch = "n".into();
+    cfg.validate().unwrap();
+    for setting in [None, Some(false)] {
+        cfg.compact_box = setting;
+        let opts = TrainOptions { weights: Some(path.clone()), ..Default::default() };
+        let tr = Trainer::new(cfg.clone(), data.clone(), opts).unwrap();
+        assert_eq!(tr.model().config().compact_box, setting.unwrap_or(true));
+        assert_eq!(tr.ema_model().unwrap().config(), tr.model().config());
+    }
+    cfg.compact_box = Some(true);
+    cfg.arch = "s".into();
+    assert!(cfg.validate().unwrap_err().to_string().contains("compact_box"));
+    cfg.arch = "folo2-n".into();
+    assert!(cfg.validate().unwrap_err().to_string().contains("compact_box"));
+}
+
+#[test]
 fn v2_arch_overrides_and_iou_loss_gain_build_and_train() {
     let data = synthetic_data(4, &["circle", "square"], 31, 0.5);
     let mut cfg = tiny_v2_cfg();

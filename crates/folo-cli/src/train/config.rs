@@ -78,7 +78,15 @@ pub(super) fn apply_sets(cfg: TrainConfig, sets: &[String]) -> Result<TrainConfi
     let mut v = serde_json::to_value(&cfg).expect("configs serialize");
     // Seed skip-if-none keys so `--set` can address them while keeping default checkpoint JSON clean.
     if let Some(root) = v.as_object_mut() {
-        for key in ["wd_eff", "v2_plus", "v2_iou_head", "v2_spd_stem", "v2_fullpad", "transfer_bias_lr_cap"] {
+        for key in [
+            "wd_eff",
+            "compact_box",
+            "v2_plus",
+            "v2_iou_head",
+            "v2_spd_stem",
+            "v2_fullpad",
+            "transfer_bias_lr_cap",
+        ] {
             root.entry(key).or_insert(serde_json::Value::Null);
         }
         if let Some(distill) = root.get_mut("distill").and_then(serde_json::Value::as_object_mut) {

@@ -93,6 +93,23 @@ fn header_meta_parsers_and_bounded_cache() {
 }
 
 #[test]
+fn compact_head_flops_follow_the_saved_architecture_and_resolution() {
+    let dir = folo_test_support::TestDir::new("compact-model-meta");
+    let path = dir.join("compact.folo");
+    let mut cfg = folo_nn::io::ModelConfig::new("n", 80).unwrap();
+    cfg.compact_box = true;
+    let mut model = folo_vision::FoloModel::with_rng(cfg, &mut folo_core::rng::Rng::seed(7)).unwrap();
+    model.set_imgsz(640);
+    model.save(&path).unwrap();
+    let mut meta = read_meta(&path).unwrap();
+    assert!(meta.compact_box);
+    let cost = |m: &FileMeta| model_of("m_1".into(), "compact".into(), m, None, None).flops_g;
+    assert_eq!(cost(&meta), 5.49);
+    meta.imgsz = 320;
+    assert_eq!(cost(&meta), 1.37);
+}
+
+#[test]
 fn models_with_any_name_export() {
     let dir = folo_test_support::TestDir::new("models-export-names");
     let path = dir.join("w.folo");

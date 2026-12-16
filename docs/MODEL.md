@@ -493,6 +493,35 @@ cls_L = Conv2d(c_cls → nc, 1×1, bias)( Conv(c_cls→c_cls, 1, 1)( DWConv(c_cl
           Conv(C_L→c_cls, 1, 1)( DWConv(C_L, 3)(x_L) ) ) ) )
 ```
 
+#### Compact Nano box head
+
+On `folo-n`, `compact_box = true` replaces only the two interior widths of each box
+branch. At every level the first 3×3 convolution produces 24 channels and the second
+produces 32. A 1×1 projection still produces 64 logits. This separates the cost of
+spatial filtering from the resolution of the output distribution. The classification
+branch, 16 bins per edge, anchor grid, loss and decode stay the same. The option
+applies to both branches of a dual head. It defaults to false.
+
+For a level with `C` input channels, `A` anchors and intermediate widths `u, v`,
+the box branch uses `A (9 C u + 9 u v + 64 v)` multiply-adds. Across P3, P4 and P5,
+changing `(64,64)` to `(24,32)` saves 526,848,000 multiply-adds at 640×640.
+
+| FOLO-n, 80 classes, one-to-many | Trainable parameters | Fused parameters | GFLOPs at 640 |
+|---|---:|---:|---:|
+| Standard | 2,624,064 | 2,616,232 | 6.5414 |
+| Compact | 2,366,352 | 2,358,736 | 5.4877 |
+
+These counts cover a dense detector forward. Optional score calibration runs after
+the detector. Candidate-first prediction can skip box sites, so the saving in dense
+operations does not predict the latency gain at any particular confidence threshold.
+
+Select the head with `folo train --model folo-n --set compact_box=true`. When
+fine-tuning compact weights, `folo train --weights` inherits the head unless
+overridden. Training with a different width uses partial transfer. The
+[warm start](notes/compact-nano.md) fits the replacement branches on the original
+detector's features before full training. Inference and export read the
+[checkpoint field](FORMAT.md) automatically.
+
 ### 6.2 Anchors
 Level `l` with stride `s_l ∈ {8, 16, 32}` has a grid `H_l × W_l = (H / s_l) × (W / s_l)`. Anchor points are cell centres
 in grid units, `(x + 0.5, y + 0.5)`. Anchors are numbered level-major (P3, then P4, then P5), row-major within a level:
