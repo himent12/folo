@@ -41,6 +41,7 @@ pub(crate) fn precompilable(name: &str, spec: &Spec) -> bool {
     match name {
         "conv2d_depthwise" => super::conv::depthwise_fits(spec),
         "conv2d_depthwise_grad" => super::conv::depthwise_grad_fits(spec),
+        "conv_halo_silu" => matches!(spec.get("MODE"), Some(SpecVal::U32(0..=3))),
         "conv_split_finish" => super::conv::split_fits(spec) && !spec.get_bool("HAS_RESIDUAL"),
         "conv_split_finish_res" => super::conv::split_fits(spec) && spec.get_bool("HAS_RESIDUAL"),
         "conv_up2x_split_finish" => super::conv::split_fits(spec),
@@ -326,6 +327,8 @@ mod tests {
             ("pool_2x2_s2_vec4", sp!(f16)),
             ("avg_2x2_s2_bwd_vec4", sp!(f16)),
             ("adaptive_gap_bwd", sp!(VEC4 = true)),
+            ("conv_halo_silu", sp!(MODE = 0)),
+            ("conv_halo_silu", sp!(MODE = 3)),
             ("conv_split_finish", sp!(S = 8)),
             ("conv_split_finish_res", sp!(S = 4, HAS_RESIDUAL = true)),
             ("conv_up2x_split_finish", sp!(S = 4, HAS_BIAS = true)),
@@ -378,6 +381,9 @@ mod tests {
             ("unary", sp!(OP = 40)),
         ];
         let bad = [
+            ("conv_halo_silu", sp!()),
+            ("conv_halo_silu", sp!(MODE = false)),
+            ("conv_halo_silu", sp!(MODE = 4)),
             ("conv_split_finish", sp!(S = u32::MAX)),
             ("conv_split_finish", sp!(S = 9)),
             ("conv_split_finish", sp!(S = 4, HAS_RESIDUAL = true)),

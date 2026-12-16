@@ -23,6 +23,14 @@ fn detector_strips_require_complete_inputs_and_exact_chunks() {
     assert_eq!(plan(&make(8, 16, 160, 160, 1), 0), Some((THIN, 2)));
     assert_eq!(plan(&make(32, 32, 40, 40, 1), 0), Some((SMALL, 4)));
     assert_eq!(plan(&stem, 1), None);
+    // The same shape can take either path. SMALL splits a four-channel
+    // packet, while MEDIUM keeps the four 144-tap chunks intact.
+    let d = make(64, 64, 64, 160, 2);
+    let g = d.gemm_view(64, 160, true);
+    assert_eq!(partition(&g, TileConfig::SMALL), (3, 192));
+    assert_eq!(detector(&d, &g, TileConfig::SMALL), None);
+    assert_eq!(partition(&g, TileConfig::MEDIUM), (4, 144));
+    assert_eq!(detector(&d, &g, TileConfig::MEDIUM), Some((DOWN, 4)));
     for bad in [
         // An odd input can still round up to a complete output tile.
         Conv2dDesc { h: stem.h - 1, ..stem.clone() },
@@ -35,9 +43,6 @@ fn detector_strips_require_complete_inputs_and_exact_chunks() {
         make(32, 64, 52, 52, 1),
         make(64, 64, 48, 80, 2),
         make(128, 128, 40, 40, 2),
-        // A 160-tile grid can split a packet. The ordinary kernel
-        // requests 3 × 192 instead of a multiple of 36.
-        make(64, 64, 64, 160, 2),
     ] {
         assert_eq!(plan(&bad, 0), None, "{bad:?}");
     }
