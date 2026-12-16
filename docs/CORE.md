@@ -562,26 +562,32 @@ output rows. AVX2 is detected at runtime on x86-64, with the same loop available
 This runs on CPU F32 under `no_grad` for noncausal equal-length attention without saved log sums.
 Lengths must be multiples of eight in 64–4096 and head widths multiples of eight in 16–128. This
 includes the existing F32 computation for promoted CPU F16 inputs. Other shapes, masks, WebAssembly
-and backward use the previous attention kernels. The separate packed-QKV step borrows contiguous CPU
-F32 input, splits it into head rows and applies optional QK RMS normalization and 2-D RoPE. Native
-inference can prepare independent rows in parallel at 8,192 elements per Q, K or V tensor. The
-gradient path still computes and saves both inverse standard deviations when needed.
+and backward use the previous attention kernels. Native packed-QKV inference can split independent
+rows in parallel from 8,192 elements per Q, K or V tensor. It applies optional QK RMS normalization
+and 2-D RoPE. The gradient path still saves both inverse standard deviations when needed.
+
+Both attention and packed preparation take snapshots before they launch parallel work. Each stage
+uses `12 B H N D` bytes for a complete F32 QKV snapshot, or 768 KiB at 1 × 4 × 256 × 64. These
+stages run in sequence. The snapshots give every task stable input even if a different worker
+subsequently updates a tensor. A worker can run a waiting writer while stealing work, so all read
+locks are released before parallel execution. The buffers return to the CPU pool on drop.
 
 Run `RAYON_NUM_THREADS=8 cargo bench -p folo-core --bench attention` and repeat with `1`. These
 are i7-14700KF medians in milliseconds from nine alternating pairs on the performance cores.
 The scalar control leaves recording enabled with no trainable inputs, so it builds no tape.
-The packed columns include splitting QKV, normalization, rotation and attention. All output
+The packed columns include splitting QKV, normalization, rotation and attention. Both packed paths
+use the same input snapshots. All output
 bits agreed on every row at both worker counts. The [game benchmark](WORLD.md#cpu-game-rollouts)
 measures how much of this carries through the model.
 
 | B × heads × tokens × width | Attention scalar | Attention 8 workers | Packed scalar | Packed 8 workers | Packed 1-worker speedup |
 |---|---:|---:|---:|---:|---:|
-| 1 × 4 × 64 × 48 | 0.510 | 0.055 | 0.543 | 0.110 | 2.23× |
-| 1 × 4 × 256 × 64 | 8.572 | 0.387 | 8.941 | 0.681 | 3.24× |
-| 4 × 4 × 256 × 64 | 34.021 | 1.729 | 35.808 | 2.516 | 3.40× |
-| 1 × 4 × 480 × 48 | 21.400 | 1.194 | 22.431 | 1.543 | 3.38× |
-| 1 × 8 × 576 × 64 | 85.305 | 5.003 | 88.705 | 5.227 | 3.82× |
-| 1 × 4 × 1024 × 64 | 136.193 | 7.470 | 134.933 | 7.327 | 4.03× |
+| 1 × 4 × 64 × 48 | 0.455 | 0.071 | 0.525 | 0.142 | 2.07× |
+| 1 × 4 × 256 × 64 | 7.766 | 0.655 | 8.926 | 0.675 | 3.14× |
+| 4 × 4 × 256 × 64 | 33.698 | 2.241 | 35.011 | 3.016 | 3.28× |
+| 1 × 4 × 480 × 48 | 19.081 | 1.501 | 21.825 | 2.023 | 3.11× |
+| 1 × 8 × 576 × 64 | 80.581 | 4.391 | 84.277 | 6.532 | 3.76× |
+| 1 × 4 × 1024 × 64 | 131.991 | 7.571 | 134.476 | 7.650 | 4.01× |
 
 ## Determinism
 CPU results are bitwise identical from run to run and for every rayon thread count:

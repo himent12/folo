@@ -313,9 +313,12 @@ fn qkv_cpu_f32(
     save_rstd: bool,
 ) -> Result<(Tensor, Tensor, Tensor, Option<Tensor>)> {
     let (b, n, h, hd, d, m) = (c.b, c.n, c.h, c.hd, c.h * c.hd, c.b * c.h * c.n);
-    let vec_of = |t: Option<&Tensor>| -> Result<Option<Vec<f32>>> {
-        t.map(|x| crate::with_no_grad(|| to_f32_detached(x)?.to_vec::<f32>())).transpose()
+    let snapshot = |x: &Tensor| {
+        let [values] = crate::cpu::snapshots_f32([x], "qkv_qk_norm_rope2d")?;
+        Ok::<_, Error>(values)
     };
+    let vec_of =
+        |t: Option<&Tensor>| t.map(|x| crate::with_no_grad(|| snapshot(&to_f32_detached(x)?))).transpose();
     let (wq, wk) = (vec_of(c.w_q)?, vec_of(c.w_k)?);
     let rtabs = match c.rope2d {
         Some((ch, sh, cw, sw, _, gw)) => Some((
@@ -332,60 +335,54 @@ fn qkv_cpu_f32(
         (crate::cpu::alloc_uninit(total), crate::cpu::alloc_uninit(total), crate::cpu::alloc_uninit(total));
     let mut rstd = if c.qk_norm && save_rstd { crate::cpu::alloc_uninit(2 * m) } else { Vec::new() };
     let q_dim = hd / 4;
-    qkv.with_f32_slice(|xs| {
-        // Write complete BHND rows. Each one reads one head of one
-        // packed token and owns the paired Q, K and V destinations.
-        let project = |idx: usize, qd: &mut [f32], kd: &mut [f32], vd: &mut [f32]| {
-            let (bi, hi, ni) = (idx / (h * n), idx / n % h, idx % n);
-            let row = (bi * n + ni) * (3 * d);
-            let (yi, xi) = rtabs.as_ref().map_or((0, 0), |t| (ni / t.4, ni % t.4));
-            let qs = &xs[row + hi * hd..row + (hi + 1) * hd];
-            let ks = &xs[row + d + hi * hd..row + d + (hi + 1) * hd];
-            vd.copy_from_slice(&xs[row + 2 * d + hi * hd..row + 2 * d + (hi + 1) * hd]);
-            let mut stats = (0., 0.);
-            if c.qk_norm {
-                let ((rq, siq, iq), (rk, sik, ik)) = (rms_rstd_cpu(qs, c.eps_q), rms_rstd_cpu(ks, c.eps_k));
-                stats = (rq, rk);
-                for j in 0..hd {
-                    let xhq = if siq == 0.0 { qs[j] * rq } else { (qs[j] * siq) * iq };
-                    let xhk = if sik == 0.0 { ks[j] * rk } else { (ks[j] * sik) * ik };
-                    qd[j] = wq.as_ref().map_or(xhq, |w| xhq * w[j]);
-                    kd[j] = wk.as_ref().map_or(xhk, |w| xhk * w[j]);
-                }
-            } else {
-                qd.copy_from_slice(qs);
-                kd.copy_from_slice(ks);
+    let xs = snapshot(qkv)?;
+    // Write complete BHND rows. Each one reads one head of one
+    // packed token and owns the paired Q, K and V destinations.
+    let project = |idx: usize, qd: &mut [f32], kd: &mut [f32], vd: &mut [f32]| {
+        let (bi, hi, ni) = (idx / (h * n), idx / n % h, idx % n);
+        let row = (bi * n + ni) * (3 * d);
+        let (yi, xi) = rtabs.as_ref().map_or((0, 0), |t| (ni / t.4, ni % t.4));
+        let qs = &xs[row + hi * hd..row + (hi + 1) * hd];
+        let ks = &xs[row + d + hi * hd..row + d + (hi + 1) * hd];
+        vd.copy_from_slice(&xs[row + 2 * d + hi * hd..row + 2 * d + (hi + 1) * hd]);
+        let mut stats = (0., 0.);
+        if c.qk_norm {
+            let ((rq, siq, iq), (rk, sik, ik)) = (rms_rstd_cpu(qs, c.eps_q), rms_rstd_cpu(ks, c.eps_k));
+            stats = (rq, rk);
+            for j in 0..hd {
+                let xhq = if siq == 0.0 { qs[j] * rq } else { (qs[j] * siq) * iq };
+                let xhk = if sik == 0.0 { ks[j] * rk } else { (ks[j] * sik) * ik };
+                qd[j] = wq.as_ref().map_or(xhq, |w| xhq * w[j]);
+                kd[j] = wk.as_ref().map_or(xhk, |w| xhk * w[j]);
             }
-            if let Some((ch, sh, cw, sw, _)) = &rtabs {
-                for s_out in [qd, kd] {
-                    for j in 0..q_dim {
-                        let (a, bv, cc, ss) =
-                            (s_out[j], s_out[q_dim + j], ch[yi * q_dim + j], sh[yi * q_dim + j]);
-                        (s_out[j], s_out[q_dim + j]) = (a * cc - bv * ss, a * ss + bv * cc);
-                        let (a, bv, cc, ss) = (
-                            s_out[2 * q_dim + j],
-                            s_out[3 * q_dim + j],
-                            cw[xi * q_dim + j],
-                            sw[xi * q_dim + j],
-                        );
-                        (s_out[2 * q_dim + j], s_out[3 * q_dim + j]) = (a * cc - bv * ss, a * ss + bv * cc);
-                    }
-                }
-            }
-            stats
-        };
-        #[cfg(not(target_arch = "wasm32"))]
-        if !save_rstd && !crate::is_grad_enabled() && total >= 8192 {
-            use rayon::prelude::*;
-            (qo.par_chunks_mut(hd), ko.par_chunks_mut(hd), vo.par_chunks_mut(hd))
-                .into_par_iter()
-                .with_min_len((1024 / hd).max(1))
-                .enumerate()
-                .for_each(|(idx, (q, k, v))| {
-                    project(idx, q, k, v);
-                });
-            return;
+        } else {
+            qd.copy_from_slice(qs);
+            kd.copy_from_slice(ks);
         }
+        if let Some((ch, sh, cw, sw, _)) = &rtabs {
+            for s_out in [qd, kd] {
+                for j in 0..q_dim {
+                    let (a, bv, cc, ss) =
+                        (s_out[j], s_out[q_dim + j], ch[yi * q_dim + j], sh[yi * q_dim + j]);
+                    (s_out[j], s_out[q_dim + j]) = (a * cc - bv * ss, a * ss + bv * cc);
+                    let (a, bv, cc, ss) =
+                        (s_out[2 * q_dim + j], s_out[3 * q_dim + j], cw[xi * q_dim + j], sw[xi * q_dim + j]);
+                    (s_out[2 * q_dim + j], s_out[3 * q_dim + j]) = (a * cc - bv * ss, a * ss + bv * cc);
+                }
+            }
+        }
+        stats
+    };
+    if cfg!(not(target_arch = "wasm32")) && !save_rstd && !crate::is_grad_enabled() && total >= 8192 {
+        use rayon::prelude::*;
+        (qo.par_chunks_mut(hd), ko.par_chunks_mut(hd), vo.par_chunks_mut(hd))
+            .into_par_iter()
+            .with_min_len((1024 / hd).max(1))
+            .enumerate()
+            .for_each(|(idx, (q, k, v))| {
+                project(idx, q, k, v);
+            });
+    } else {
         for (idx, ((q, k), v)) in qo.chunks_mut(hd).zip(ko.chunks_mut(hd)).zip(vo.chunks_mut(hd)).enumerate()
         {
             let (rq, rk) = project(idx, q, k, v);
@@ -393,7 +390,7 @@ fn qkv_cpu_f32(
                 (rstd[idx], rstd[m + idx]) = (rq, rk);
             }
         }
-    })?;
+    }
     let sh = Shape::new(&[b, h, n, hd]);
     Ok((
         Tensor::from_storage(Storage::Cpu(CpuStorage::F32(qo)), sh.clone())?,

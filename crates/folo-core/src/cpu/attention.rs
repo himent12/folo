@@ -2,14 +2,14 @@
 //! together. One register lane follows one query, so neither dot products
 //! nor normalization need a horizontal reduction or a change of sum order.
 
-use super::{alloc_uninit, contiguous_f32};
+use super::{alloc_uninit, snapshots_f32};
 use crate::backend::FlashAttnParams;
-use crate::ops::with_views_of;
 use crate::{Result, Tensor};
 use rayon::prelude::*;
 
 const QUERIES: usize = 8;
 const KEYS: usize = 4;
+const _: () = assert!(QUERIES.is_multiple_of(KEYS));
 const COLS: usize = 8;
 const MAX_DEPTH: usize = 128;
 type Row = [f32; QUERIES];
@@ -33,49 +33,45 @@ pub(crate) fn forward([q, k, v]: [&Tensor; 3], p: FlashAttnParams) -> Result<Opt
     // BHND can be processed as B × H independent single-head sequences.
     // BNHD instead interleaves all the heads after each query position.
     let (heads, shape) = if p.out_bnhd { (h, [b, n, h, d]) } else { (1, [b, h, n, d]) };
-    let out = with_views_of([q, k, v], |[q, k, v]| -> Result<Vec<f32>> {
-        let [q, k, v] = [q, k, v].map(|x| contiguous_f32(&x, "flash_attn"));
-        let (q, k, v) = (q?, k?, v?);
-        let mut y = alloc_uninit(q.len());
-        let stride = heads * d;
-        let block = QUERIES * stride;
-        let rows = |c: usize, chunk: &mut [f32], scores: &mut [Row]| {
-            let start = c * QUERIES;
-            let group = start / n * heads;
-            for head in 0..heads {
-                let offset = (group + head) * n * d;
-                let i = offset + start % n * d;
-                let tile = Tile {
-                    q: &q[i..i + QUERIES * d],
-                    k: &k[offset..offset + n * d],
-                    v: &v[offset..offset + n * d],
-                    out: &mut chunk[head * d..],
-                    stride,
-                    d,
-                    scale: p.scale,
-                };
-                #[cfg(target_arch = "x86_64")]
-                if super::has_avx2() {
-                    // SAFETY: this worker supports AVX2. All addresses use checked slices.
-                    unsafe {
-                        tile.avx2(scores);
-                    }
-                    continue;
+    let [q, k, v] = snapshots_f32([q, k, v], "flash_attn")?;
+    let mut y = alloc_uninit(q.len());
+    let stride = heads * d;
+    let block = QUERIES * stride;
+    let rows = |c: usize, chunk: &mut [f32], scores: &mut [Row]| {
+        let start = c * QUERIES;
+        let group = start / n * heads;
+        for head in 0..heads {
+            let offset = (group + head) * n * d;
+            let i = offset + start % n * d;
+            let tile = Tile {
+                q: &q[i..i + QUERIES * d],
+                k: &k[offset..offset + n * d],
+                v: &v[offset..offset + n * d],
+                out: &mut chunk[head * d..],
+                stride,
+                d,
+                scale: p.scale,
+            };
+            #[cfg(target_arch = "x86_64")]
+            if super::has_avx2() {
+                // SAFETY: this worker supports AVX2. All addresses use checked slices.
+                unsafe {
+                    tile.avx2(scores);
                 }
-                tile.run(scores);
+                continue;
             }
-        };
-        // A worker reuses N × 8 scores across heads and query blocks.
-        // Cap scratch at 128 KiB per active task. Never form the N × N matrix.
-        let workers = rayon::current_num_threads();
-        let min = (y.len() / block / (4 * workers)).max(1);
-        y.par_chunks_mut(block)
-            .with_min_len(min)
-            .enumerate()
-            .for_each_init(|| vec![[0.; QUERIES]; n], |scores, (i, chunk)| rows(i, chunk, scores));
-        Ok(y)
-    })?;
-    Tensor::from_vec(out, shape).map(Some)
+            tile.run(scores);
+        }
+    };
+    // A worker reuses N × 8 scores across heads and query blocks.
+    // Cap scratch at 128 KiB per active task. Never form the N × N matrix.
+    let workers = rayon::current_num_threads();
+    let min = (y.len() / block / (4 * workers)).max(1);
+    y.par_chunks_mut(block)
+        .with_min_len(min)
+        .enumerate()
+        .for_each_init(|| vec![[0.; QUERIES]; n], |scores, (i, chunk)| rows(i, chunk, scores));
+    Tensor::from_vec(y, shape).map(Some)
 }
 
 struct Tile<'a> {
@@ -180,6 +176,20 @@ mod tests {
         for (i, (x, y)) in a.to_vec::<f32>()?.into_iter().zip(b.to_vec::<f32>()?).enumerate() {
             assert!(x.to_bits() == y.to_bits() || (x.is_nan() && y.is_nan()), "at {i}: {x:?} vs {y:?}");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn snapshots_release_shared_storage_and_keep_the_pre_update_values() -> Result<()> {
+        let x = Tensor::arange(0., 24., 1.)?.reshape([3, 8])?;
+        let a = x.narrow(1, 2, 4)?.transpose(0, 1)?;
+        let b = x.narrow(0, 1, 1)?.broadcast_to([3, 8])?;
+        let [flat, transposed, repeated] = snapshots_f32([&x, &a, &b], "attention")?;
+        let _ng = no_grad();
+        x.mul_scalar_assign(-1.)?;
+        assert_eq!(flat[23], 23.);
+        assert_eq!(&transposed[..], &[2., 10., 18., 3., 11., 19., 4., 12., 20., 5., 13., 21.]);
+        assert!(repeated.chunks(8).all(|row| row == &flat[8..16]));
         Ok(())
     }
 

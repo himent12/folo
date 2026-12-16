@@ -716,22 +716,31 @@ or color feedback. These latency measurements concern the full recurrent step.
 
 | Simulator | Model | Previous ms | Eight-query ms | Faster pairs | 128-step fingerprint |
 |---|---|---:|---:|---:|---|
-| Shooter | DiT | 67.618 | 20.412 | 4/4 | `5e3ed9d5b694dce9` |
-| Pong | U-Net | 23.352 | 22.798 | 3/4 | `af614e017cc0f327` |
-| Arena | U-Net | 23.277 | 23.129 | 3/4 | `b4d16d757ce53c02` |
-| Breakout | U-Net | 22.941 | 22.806 | 2/4 | `bb9d06e2a8366801` |
+| Shooter | DiT | 70.612 | 21.922 | 4/4 | `5e3ed9d5b694dce9` |
+| Pong | U-Net | 24.255 | 23.833 | 3/4 | `af614e017cc0f327` |
+| Arena | U-Net | 24.099 | 23.661 | 4/4 | `b4d16d757ce53c02` |
+| Breakout | U-Net | 23.775 | 23.169 | 4/4 | `bb9d06e2a8366801` |
 
 Eight performance cores of an i7-14700KF on Windows, eight Rayon workers. Each number is the
 median of four process medians, alternating which revision went first in each pair. Each process
 timed seven 16-step windows after warmup. Engine reset, simulator work, hashing and file I/O are
 outside the timer. The control was built from the tree of `15a9b0516`. The machine had other
-work running. Shooter was 3.31× faster by ratio of medians. For the U-Nets the changes
+work running. Shooter was 3.22× faster by ratio of medians. For the U-Nets the changes
 are within the variation between processes.
 
 The frames, raw latent endpoints, optional reward and termination tensors, and recurrent memory
 when present were also compared byte for byte between builds. They matched on eight 16-step
 windows per game and on two more windows each for Shooter and Pong with two Euler steps at
 guidance 2. The same code produces these fingerprints from the F32 values in step order.
+
+The checkpoints are local. Use these SHA-256 digests to identify the files for the published fingerprints.
+
+| Simulator | Checkpoint SHA-256 |
+|---|---|
+| Shooter | `8d2dab52d848a815964d2e1fddc2f0f4c02822b4642c943dcf4aa9ed79ccdce2` |
+| Pong | `77c30fbdaa672b412d7fd1b71b5f29b9c7dfb6f9defcfb0700f70a4b0f517385` |
+| Arena | `454b28eb68ffed497ec463c69f7178360380cff8571092fbb01c52c2e83d6ede` |
+| Breakout | `bcbffbee5c7efedd6bf13900c37f947e0c16326e723bdcf8d4f5c3427d1db447` |
 
 To repeat the comparison, copy [the feedback benchmark](../crates/folo-world/benches/feedback.rs)
 into the control checkout as well. For example, on each revision run
