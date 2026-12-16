@@ -37,6 +37,7 @@ pub(crate) static DEFS: &[&crate::pipeline::KernelDef] = &[
     &depthwise::DEPTHWISE_GRAD,
     &halo::HALO,
     &halo::HALO_RES,
+    &halo::HALO_SILU,
     &input_grad::PHASE_PACK,
     &input_grad::SUBPIXEL_PACK,
     &split::SPLIT_FINISH,
