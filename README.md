@@ -91,15 +91,18 @@ with `folo weights pull folo-n` or `folo weights pull folo-s`. Each download inc
 weights for prediction and fine-tuning. Choose Nano for the smaller network or Small
 for higher accuracy.
 
-| Model | Fused parameters | GFLOPs at 640 | Architecture |
-|---|---:|---:|---|
-| [`folo-n`](https://github.com/himent12/folo/releases/download/models/folo-n.folo) | 2.36 M | 5.49 | Nano with a compact localization head |
-| [`folo-s`](https://github.com/himent12/folo/releases/download/models/folo-s.folo) | 8.11 M | 20.46 | Small with the v2 Plus backbone |
+| Model | Download | Fused parameters | GFLOPs at 640 | COCO AP |
+|---|---:|---:|---:|---:|
+| [`folo-n`](https://github.com/himent12/folo/releases/download/models/folo-n.folo) | 1.80 MB | 2.36 M | 5.49 | 38.66 |
+| [`folo-s`](https://github.com/himent12/folo/releases/download/models/folo-s.folo) | 4.81 MB | 8.11 M | 20.46 | 43.56 |
 
-The files use [packed weights](docs/FORMAT.md#training-initializers). Loading expands the
-weights for ordinary floating-point inference. See the [packing measurements](bench/lut/README.md#single-pass-accuracy)
-and the [historical COCO and fine-tuning runs](docs/BENCHMARKS.md#accuracy) for the
-evaluation settings and earlier checkpoints.
+These are [single-pass results](docs/BENCHMARKS.md#one-pass-at-640-pixels)
+on all 5,000 COCO val2017 images at 640×640, with FP32 inference on a Colab
+T4 and SEBF plus DFL-Rank. On the same images with NMS, YOLO26n scored
+40.89 AP and YOLO26s scored 48.50 AP. Each FOLO download is smaller than
+the original YOLO26n checkpoint. Small uses more parameters than YOLO26n.
+The [packed files](docs/FORMAT.md#training-initializers) expand into
+floating-point weights in memory.
 
 ### Forecasting objects with FOLO-Omni
 
