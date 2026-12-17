@@ -438,8 +438,10 @@ four fine sites. Computing that part on the smaller grid saves
   and the 64-channel detail input in that order.
 
 These boundaries keep the same F32 rounding as the concatenated projection.
-The last block applies the bias and SiLU once. The CPU takes separate
-snapshots of each input before parallel work. The wider projections require
+The last block applies the bias and SiLU once. The CPU copies the inputs
+under one read guard per distinct storage. Views of the same tensor see
+the same version. A busy storage makes the optimization decline, and all
+guards drop before parallel work starts. The wider projections require
 a 256-channel reduction block, 64 to 6,400 coarse sites, full-width fine
 tiles and enough work saved per worker. Other shapes keep the existing path.
 
@@ -458,7 +460,6 @@ CPUs sharing one physical core.
 | 24×40 | P3 | 13.98 | 12.48 | 12.51 | 11.03 |
 | 14×14 | P4 | 5.41 | 4.07 | 4.84 | 3.61 |
 | 28×28 | P3 | 11.35 | 10.81 | 18.02 | 15.03 |
-
 
 We also timed the complete CPU predictor on that machine. We used the
 [public Small weights](https://github.com/himent12/folo/releases/tag/models),
@@ -484,7 +485,9 @@ distinguish from scheduling noise in the full predictor.
 | 1 | 4 | 640 | 458.95 | 453.15 | 42/64 |
 
 The long rounds followed 20 warm-up calls per process, the short ones 16.
-These measurements predate the rebase. The source trees were
+These measurements predate the rebase and the change to acquire all
+input guards together. The timed build copied each input under a separate
+read guard. The source trees were
 `2b0604fa216956816fe17eb22e4624bc12928ee6` and
 `123bd4729384aa3778d542e8fdad3f2ff6c39b41`. The later GPU autocast
 guard, ONNX export changes and reporting edits are outside the measured

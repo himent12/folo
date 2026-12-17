@@ -3,7 +3,7 @@
 //! seed the registers before the first product on the finer grid.
 
 use super::gemm::{self, BiasAct, KC, Strided};
-use super::{alloc_uninit, contiguous_f32, pool, recycle};
+use super::{PooledSlice, alloc_uninit, contiguous_f32, f32s, pool, recycle, snapshot_into};
 use crate::ops::with_views_of;
 use crate::{DType, Result, Tensor, UnaryOp};
 
@@ -88,6 +88,20 @@ pub fn try_project_upcat2x(
     })
 }
 
+// The skip and detail views can share storage. Hold one deduplicated set
+// of guards for the whole gather, without waiting on a second storage or
+// entering Rayon under a guard. Even pool allocation can invoke Rayon.
+fn projection_inputs<const N: usize>(ts: [&Tensor; N]) -> Result<Option<[PooledSlice<'static>; N]>> {
+    let mut inputs = ts.map(|t| alloc_uninit(t.numel()));
+    crate::ops::try_with_views_dyn(&ts, |views| {
+        for (view, dst) in views.iter().zip(&mut inputs) {
+            snapshot_into(f32s(view, "project_upcat2x_silu")?, view.layout, dst);
+        }
+        Ok(inputs.map(PooledSlice::Owned))
+    })
+    .transpose()
+}
+
 /// Batch-one CPU projection with bias, SiLU and an optional third, full-resolution
 /// detail input. The logical input order is `[nearest 2× coarse, fine, detail]`.
 /// Returns `None` when the caller should expand and project as usual.
@@ -130,11 +144,17 @@ pub fn try_project_upcat2x_silu(
     {
         return Ok(None);
     }
-    // Each serial gather releases its own read guard before we acquire
-    // another or start parallel work. This also handles strided inputs.
-    let read = |t: &Tensor| super::snapshots_f32([t], "project_upcat2x_silu").map(|[x]| x);
-    let (x, y, wt, b) = (read(coarse)?, read(fine)?, read(weight)?, read(bias)?);
-    let tail = detail.map(read).transpose()?;
+    let (x, y, wt, b, tail) = if let Some(t) = detail {
+        let Some([x, y, wt, b, z]) = projection_inputs([coarse, fine, weight, bias, t])? else {
+            return Ok(None);
+        };
+        (x, y, wt, b, Some(z))
+    } else {
+        let Some([x, y, wt, b]) = projection_inputs([coarse, fine, weight, bias])? else {
+            return Ok(None);
+        };
+        (x, y, wt, b, None)
+    };
     let lhs = |k| Strided::lhs(&wt, k, cin, 1);
     let project = |k, count| {
         let a = lhs(k);
@@ -184,6 +204,24 @@ pub fn try_project_upcat2x_silu(
 mod tests {
     use super::*;
     use crate::{Conv2dParams, no_grad, rng::Rng};
+
+    #[test]
+    fn projection_views_share_one_read_and_decline_a_busy_storage() -> Result<()> {
+        let x = Tensor::from_vec(vec![1., 2., 3., 4., 5., 6.], [3, 2])?;
+        let a = x.narrow(1, 0, 1)?;
+        let b = x.narrow(1, 1, 1)?;
+        let bias = Tensor::zeros([3]);
+        let read = || projection_inputs([&a, &bias, &b]);
+        let [left, _, right] = read()?.unwrap();
+        {
+            let _writer = bias.cell().write();
+            assert!(read()?.is_none());
+        }
+        x.fill_assign(0.)?;
+        assert_eq!(&*left, &[1., 3., 5.]);
+        assert_eq!(&*right, &[2., 4., 6.]);
+        Ok(())
+    }
 
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
