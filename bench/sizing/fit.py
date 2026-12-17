@@ -282,7 +282,7 @@ def write(out, name, array):
     values = np.asarray(array, dtype=np.float32).ravel()
     assert np.isfinite(values).all()
     out.write("#[rustfmt::skip]\n")
-    out.write(f"pub(super) const {name}: [f32; {values.size}] = [\n")
+    out.write(f"pub(super) {'static' if name == 'W' else 'const'} {name}: [f32; {values.size}] = [\n")
     for start in range(0, len(values), 12):
         row = ", ".join(str(x) for x in values[start:start + 12])
         out.write("    " + row + ",\n")

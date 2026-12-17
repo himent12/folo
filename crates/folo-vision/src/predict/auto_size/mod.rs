@@ -60,7 +60,7 @@ impl AutoSize {
             Self::Small => (&SA, SB, 9),
         };
         let mut counts = V;
-        for (&q, row) in h.iter().zip(U.chunks_exact(36)) {
+        for (&q, row) in h.iter().zip(U.as_chunks::<36>().0) {
             for (v, w) in counts[..cols].iter_mut().zip(row) {
                 *v += q * w;
             }
@@ -69,7 +69,7 @@ impl AutoSize {
             *v = v.clamp(-10., 3.).exp();
         }
         let mut score = bias.map(f64::from);
-        for (&v, row) in counts[..cols].iter().chain(h).zip(kernel.chunks_exact(5)) {
+        for (&v, row) in counts[..cols].iter().chain(h).zip(kernel.as_chunks::<5>().0) {
             for (z, w) in score.iter_mut().zip(row) {
                 *z += f64::from(v) * f64::from(*w);
             }
@@ -109,7 +109,7 @@ const H: usize = 48;
 
 fn hidden(x: &[f32; NF]) -> [f32; H] {
     let mut h = B;
-    for (k, row) in W.chunks_exact(H).enumerate() {
+    for (k, row) in W.as_chunks::<H>().0.iter().enumerate() {
         let value = ((x[k] - MU[k]) * INV[k]).clamp(-4., 4.);
         for (v, w) in h.iter_mut().zip(row) {
             *v += w * value;
@@ -197,7 +197,7 @@ fn features(image: &Image) -> [f32; NF] {
             }
         }
     }
-    for (dst, t) in out.chunks_exact_mut(5).zip(sum) {
+    for (dst, t) in out.as_chunks_mut::<5>().0.iter_mut().zip(sum) {
         let mu = t[0] / 36.;
         dst.copy_from_slice(&[mu, (t[1] / 36. - mu * mu).max(0.).sqrt(), t[2], t[3], t[4] / 16. - mu]);
     }
@@ -222,7 +222,7 @@ mod tests {
             (854, 480, 5, [58, 79, 128], 800, 512),
         ] {
             let mut img = Image::new(w, h, [34, 65, 119]);
-            for (i, rgb) in img.data.chunks_exact_mut(3).enumerate() {
+            for (i, rgb) in img.data.as_chunks_mut::<3>().0.iter_mut().enumerate() {
                 let (x, y) = (i as u32 % w, i as u32 / w);
                 if (x / span + y / span) % 2 == 1 {
                     rgb.copy_from_slice(&light);

@@ -138,6 +138,6 @@ uses the CLI at batch four. We used Python 3.13, NumPy 2.4.6, orjson
 3.13.0 and pycocotools 2.0.11. Expect several hours of CPU work. The
 script writes `$WORK/weights.rs` and leaves the repository untouched.
 The [checked-in values](../../crates/folo-vision/src/predict/auto_size/weights.rs)
-have LF SHA-256 `0259c64cf6b0e7f465d4697503cf2a5eac2423446397c4df1e87ebe9fc47f9d7`.
+have LF SHA-256 `9835ae16ab10aa83f86f8dd2059de6327344348dd4f449fa2895717b0e6c9ce2`.
 Floating-point differences between CPUs, BLAS implementations and
 detector builds can change the coefficients.
