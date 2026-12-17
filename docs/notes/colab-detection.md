@@ -62,8 +62,9 @@ benchmark on a newer build can give different timings.
 | FP16 | 14.74 | 43.93 | 37.20 | 31.58 | 51.71 | 47.01 |
 | FP32 | 34.38 | 48.77 | 41.58 | 83.10 | 89.72 | 82.59 |
 
-At batch eight in FP32, the YOLO26s end-to-end head was slightly faster
-than Small. Use `images_per_s` in the measurement file for throughput.
+At batch eight in FP32, the pooled median for YOLO26s end-to-end was
+0.52 ms below Small's, using unrounded times. Each led in four of the
+eight rounds. Use `images_per_s` in the measurement file for throughput.
 It divides the number of images by the total time of all timed calls.
 
 Separate memory runs used two fresh processes per configuration, one at

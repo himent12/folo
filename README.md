@@ -45,13 +45,14 @@ the model, postprocessing and returning the detections to the host.
 | T4 GPU · FP16 | 3.76 ms | 23.07 ms | 6.07 ms | 21.82 ms |
 | T4 GPU · FP32 | 5.01 ms | 27.09 ms | 12.48 ms | 22.66 ms |
 | Two CPU threads · FP32 | 132.29 ms | 164.80 ms | 394.65 ms | 510.56 ms |
-| COCO AP · FP32 | 38.66 | 40.89 | 43.56 | 48.50 |
 
-Each time is the median of 512 predictions. FOLO used SEBF and DFL-Rank.
-YOLO26 used its NMS head. The gap narrowed when we ran both networks
-through the same inference engine. With TensorRT in FP16, Nano and the
-YOLO26n NMS graph both took 2.12 ms. YOLO26n's end-to-end graph took
-1.98 ms. [See the Colab measurements](docs/notes/colab-detection.md)
+Each time is the median of 512 predictions on 64 images at confidence 0.25.
+FOLO used SEBF and DFL-Rank. YOLO26 used its NMS head.
+
+We separately timed just the FP16 TensorRT graphs on the T4, keeping
+inputs and outputs on the GPU. The pre-NMS one-to-many exports of Nano
+and YOLO26n both took 2.12 ms. YOLO26n's end-to-end graph took 1.98 ms,
+including its own box selection. [See the Colab measurements](docs/notes/colab-detection.md)
 for the other heads, training, memory and the limits of these comparisons.
 
 <details>
@@ -118,8 +119,9 @@ for higher accuracy.
 | [`folo-s`](https://github.com/himent12/folo/releases/download/models/folo-s.folo) | 4.81 MB | 8.11 M | 20.46 | 43.56 | 43.67 |
 
 These are [single-pass results](docs/BENCHMARKS.md#one-pass-at-640-pixels)
-on all 5,000 COCO val2017 images at 640×640, with FP32 inference on a Colab
-T4 and SEBF plus DFL-Rank. The last column adds [`--refine-edges`](docs/notes/box-edges.md)
+on all 5,000 COCO val2017 images at 640×640 and confidence 0.001. We used
+FP32 inference on a Colab T4 and SEBF plus DFL-Rank for FOLO.
+The last column adds [`--refine-edges`](docs/notes/box-edges.md)
 to adjust box coordinates from image pixels. On the same images with NMS, YOLO26n scored
 40.89 AP and YOLO26s scored 48.50 AP. Each FOLO download is smaller than
 the original YOLO26n checkpoint. Small uses more parameters than YOLO26n.
