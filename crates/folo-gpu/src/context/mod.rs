@@ -62,6 +62,8 @@ pub const MAX_DISPATCHES_PER_BATCH: u32 = 1024;
 pub const ENV_WAIT_SPIN_US: &str = "FOLO_GPU_WAIT_SPIN_US";
 /// Environment variable overriding the soft VRAM pressure trim threshold in MiB (`0` disables).
 pub const ENV_VRAM_SOFT_LIMIT_MB: &str = "FOLO_GPU_VRAM_SOFT_LIMIT_MB";
+/// Ask wgpu to favor lower memory use when requesting a device.
+pub const ENV_LOW_MEMORY: &str = "FOLO_GPU_LOW_MEMORY";
 /// Default spin duration before blocking on a GPU wait.
 pub const DEFAULT_WAIT_SPIN: std::time::Duration = std::time::Duration::from_millis(2);
 
