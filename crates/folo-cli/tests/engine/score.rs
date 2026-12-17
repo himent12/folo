@@ -4,6 +4,28 @@ use super::common::s;
 use super::{run_ok, tiny_run};
 
 #[test]
+fn auto_size_accepts_one_canvas_per_image() {
+    let val = ["val", "--model", "missing.folo", "--data", "unused"];
+    let pred = ["predict", "--model", "missing.folo", "unused.jpg"];
+    for flag in [
+        "--imgsz 640",
+        "--fit-area",
+        "--paired-imgsz 640",
+        "--pyramid-sizes 320,384,448,640",
+        "--adaptive-pair",
+    ] {
+        let flags = format!("--auto-size {flag}");
+        super::run_err(&val, &flags, 2, "usage");
+        super::run_err(&pred, &flags, 2, "usage");
+    }
+    super::run_err(&val, "--auto-size --rect", 2, "usage");
+    super::run_err(&val, "--auto-size --batch 2", 2, "invalid_config");
+    for flag in ["--tile 512", "--tile-overlap 0.2", "--tta", "--no-tta-hflip"] {
+        super::run_err(&pred, &format!("--auto-size {flag}"), 2, "usage");
+    }
+}
+
+#[test]
 fn score_consensus_on_val_and_predict() {
     let tiny = tiny_run();
     let (data, best) = (&tiny.data, tiny.run.join("weights/best.folo"));

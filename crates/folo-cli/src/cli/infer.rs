@@ -221,8 +221,12 @@ pub struct ValArgs {
     /// Split to evaluate.
     #[arg(long, value_enum, default_value_t = SplitArg::Val)]
     pub split: SplitArg,
-    /// Batch size [>= 1].
-    #[arg(long, default_value_t = 32)]
+    /// Batch size [>= 1]. With --auto-size this defaults to 1 and must stay at 1.
+    #[arg(
+        long,
+        default_value_t = 32,
+        default_value_if("auto_size", clap::builder::ArgPredicate::IsPresent, "1")
+    )]
     pub batch: u32,
     /// Square input size in pixels [>= 32, multiple of 32] [default: the model's training size].
     #[arg(long)]
@@ -237,6 +241,10 @@ pub struct ValArgs {
     /// before trimming. One detector pass per image, with long side at most 1.5× --imgsz.
     #[arg(long, conflicts_with_all = VIEW_ARGS.into_iter().chain(["rect"]))]
     pub fit_area: bool,
+    /// Choose one canvas from each image's RGB pixels before detection. Uses up to
+    /// 960² pixels for Nano or 640² for Small. Replaces --imgsz and requires batch 1.
+    #[arg(long, conflicts_with_all = VIEW_ARGS.into_iter().chain(["rect", "imgsz", "fit_area"]))]
+    pub auto_size: bool,
     /// Match the square base view with a second, horizontally mirrored square [32..=8192, multiple of 32].
     /// Both views use the selected head, fusion and scoring rules. Runs inference twice per image.
     #[arg(long, value_name = "PX")]
@@ -397,6 +405,10 @@ pub struct PredictArgs {
     /// detector pass with at most --imgsz squared pixels and long side at most 1.5× --imgsz.
     #[arg(long, conflicts_with_all = VIEW_ARGS.into_iter().chain(TILE_ARGS).chain(TTA_ARGS))]
     pub fit_area: bool,
+    /// Choose one canvas from each image's RGB pixels before detection. Uses up to
+    /// 960² pixels for Nano or 640² for Small. Replaces --imgsz. One detector pass.
+    #[arg(long, conflicts_with_all = VIEW_ARGS.into_iter().chain(TILE_ARGS).chain(TTA_ARGS).chain(["imgsz", "fit_area"]))]
+    pub auto_size: bool,
     /// Device and precision options.
     #[command(flatten)]
     pub runtime: InferRuntimeArgs,
@@ -536,4 +548,22 @@ pub struct ExportArgs {
     /// (raw, or decoded for NMS) instead of its one-to-one branch.
     #[arg(long, value_enum)]
     pub head: Option<HeadArg>,
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::cli::{Cli, Command};
+    use clap::Parser;
+
+    #[test]
+    fn batch_default_changes_only_for_image_selected_canvases() {
+        let val = ["folo", "val", "--model", "folo-n", "--data", "unused"];
+        for (options, batch) in
+            [("", 32), ("--fit-area", 32), ("--auto-size --refine-edges", 1), ("--batch 2 --auto-size", 2)]
+        {
+            let args = val.into_iter().chain(options.split_whitespace());
+            let Command::Val(v) = Cli::try_parse_from(args).unwrap().command else { unreachable!() };
+            assert_eq!(v.batch, batch);
+        }
+    }
 }

@@ -101,6 +101,42 @@ fn flaky(inner: Arc<dyn Dataset>, bad: Vec<usize>) -> Arc<dyn Dataset> {
 }
 
 #[test]
+fn image_selected_canvases_decode_once_and_preserve_targets_and_order() {
+    let inner = rect_dataset(7);
+    let choose = |im: &Image| if im.width > 115 { [96, 32] } else { [32, 64] };
+    for workers in [0, 3] {
+        for bytes in [true, false] {
+            let cfg = LoaderConfig { workers, u8_images: bytes, ..LoaderConfig::val(1, 64) };
+            let gets = Arc::new(AtomicUsize::new(0));
+            let (ds, calls) = (inner.clone(), gets.clone());
+            let wrapped = Arc::new(WrapDs {
+                inner: inner.clone(),
+                on_get: move |i| {
+                    calls.fetch_add(1, Ordering::Relaxed);
+                    ds.get(i)
+                },
+            });
+            let loader = DataLoader::new_val_by_image(wrapped, cfg.clone(), choose).unwrap();
+            let sizes = (0..inner.len()).map(|i| choose(&inner.get(i).unwrap().image)).collect();
+            let reference = DataLoader::new_val_canvases(inner.clone(), cfg.clone(), sizes).unwrap();
+            assert_eq!(collect(&loader, 0), collect(&reference, 0));
+            assert_eq!(gets.load(Ordering::Relaxed), 7);
+            let failing = DataLoader::new_val_by_image(inner.clone(), cfg.clone(), |im| {
+                if im.width == 103 { [64, 65] } else { [32, 32] }
+            })
+            .unwrap();
+            let ok: Vec<_> = failing.epoch(0).map(|b| b.is_ok()).collect();
+            assert_eq!(ok, [true, false, true, true, true, true, false]);
+            let sub = DataLoader::new_val_by_image(flaky(inner.clone(), vec![1]), cfg, choose).unwrap();
+            let batches = collect(&sub, 0);
+            assert_eq!(batches[1].meta[0].index, 2);
+            assert_eq!(batches[1].shape, [1, 3, 32, 96]);
+        }
+    }
+    assert!(DataLoader::new_val_by_image(inner, LoaderConfig::val(2, 64), choose).is_err());
+}
+
+#[test]
 fn disjoint_epoch_shards_keep_the_global_shuffle_and_augmentation_streams() {
     let ds = rect_dataset(17);
     let loader = DataLoader::new(ds.clone(), cfg(0)).unwrap();
