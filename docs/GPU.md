@@ -1125,8 +1125,10 @@ Automatic selection requires batch one, fused inference without gradient
 recording, NVIDIA Vulkan, dense zero-offset tensors of one dtype and the
 channel layouts above. The coarse grid has 128 to 6,400 sites, with neither
 dimension above 128. F16 requires native shader support and leaves the
-cooperative-matrix route in place when tensor cores are enabled. Other GPU
-cases use nearest expansion and the existing concatenated projection.
+cooperative-matrix route in place when tensor cores are enabled. F32 inputs
+under F16 autocast use the existing concatenated convolution so it can cast
+the inputs and weights. Other unsupported GPU cases also use nearest
+expansion and the existing concatenated projection.
 Training and exported graphs retain their original operations.
 
 `cargo bench -p folo-gpu --bench project` disables tensor cores for this
@@ -1160,10 +1162,12 @@ Entries are milliseconds per image, taking the median of eight round medians.
 | Nano | 5.144 | 4.956 | 4.745 | 4.595 |
 | Small | 12.695 | 12.438 | 11.986 | 11.780 |
 
-We ran two persistent predictors built with `--profile fast` from development
-trees `025be766d` and `a48bcedf2`. They used the same inference path except
-for the projection. A change to initialization file checks in the second
-build ran before timing. Both ran with `FOLO_GPU_TENSOR_CORES=0`, a square
+These end-to-end timings predate the rebase onto the RGB edge refinement
+changes. They compare two persistent predictors built with `--profile fast`
+from development trees `025be766d` and `a48bcedf2`. The final revision has
+additional prediction dispatch code and an autocast guard. A change to
+initialization file checks in the second build ran before timing. Both
+ran with `FOLO_GPU_TENSOR_CORES=0`, a square
 640-pixel input, batch one, confidence 0.25, IoU 0.78, SEBF, DFL-Rank and
 a 300-box cap. We used Python's `random.Random(2316).sample` to draw 64
 images from sorted COCO val2017 JPEG paths and decoded them once. After

@@ -21,7 +21,8 @@ fn check_shape_eq(op: &'static str, expected: &[usize], actual: &Shape) -> Resul
 
 /// Fused projection of a nearest-neighbor doubled grid and one or two skips, with
 /// bias and SiLU. Returns `None` outside the supported inference
-/// layout or when a cooperative F16 kernel has priority.
+/// layout, when autocast needs to convert F32 inputs, or when a cooperative
+/// F16 kernel has priority.
 pub fn try_project_upcat2x(
     low: &folo_core::Tensor,
     skip: &folo_core::Tensor,
@@ -33,6 +34,7 @@ pub fn try_project_upcat2x(
     let dev = low.device();
     if folo_core::is_grad_enabled()
         || dev.is_cpu()
+        || (dt == CoreDType::F32 && folo_core::autocast_dtype() == Some(CoreDType::F16))
         || !matches!(dt, CoreDType::F16 | CoreDType::F32)
         || [skip, weight, bias].into_iter().chain(detail).any(|t| t.device() != dev || t.dtype() != dt)
     {
