@@ -113,8 +113,10 @@ to batch one in this mode and rejects larger batches.
 Each prediction includes `selected_canvas` as `[width, height]`. The final
 prediction record and the validation record include `"auto_size":true`,
 `mean_input_pixels` and a `canvases` list of `{width, height, images}` counts.
-Validation reports `"imgsz":null`. Allow up to 960² input pixels for Nano
-and 640² for Small. The mean depends on the images.
+Validation reports `"imgsz":null`. The chosen pixel budget uses the same
+rectangle fitting as `--fit-area`. Nano can use up to 960² input pixels with
+a longest side of 1,440. Small can use up to 640² with a longest side of 960.
+The mean depends on the images.
 
 For one detector pass, `predict` and `val` accept [`--refine-edges`](notes/box-edges.md).
 It uses local RGB pixels to adjust coordinates for up to 32 boxes with scores of at least

@@ -39,16 +39,9 @@ impl AutoSize {
         self.sizes()[4]
     }
 
-    pub(crate) fn trim(self) -> bool {
-        self == Self::Small
-    }
-
     pub(crate) fn target(self, img: &Image) -> [u32; 2] {
         let side = self.select(&hidden(&features(img)));
-        match self {
-            Self::Nano => [side; 2],
-            Self::Small => area_canvas(img.width, img.height, side),
-        }
+        area_canvas(img.width, img.height, side)
     }
 
     // The first nine rows estimate counts by object size. Nano additionally uses
@@ -87,18 +80,17 @@ impl AutoSize {
 impl Predictor {
     /// Choose a canvas from the original RGB pixels and run exactly one detector pass.
     /// Returns the prediction and the actual input `[width, height]` after any padding trim.
-    /// Replaces `imgsz` and `rect`. Calibrated for the published Nano (square) and Small
-    /// (area-fitted) weights. The largest possible inputs contain 960² and 640² pixels.
+    /// Replaces `imgsz` and `rect`. Fits the image to the selected pixel budget as in
+    /// [`Self::predict_fit_area`]. Nano uses at most 960² pixels and Small at most 640².
     pub fn predict_auto_size(&self, img: &Image, refine_edges: bool) -> Result<(Prediction, [u32; 2])> {
         let start = Instant::now();
         let policy = AutoSize::for_model(&self.model)?;
         crate::tile::check_image(img)?;
         let [w, h] = policy.target(img);
-        let rect = policy.trim();
-        let canvas = Letterbox::compute(img.width, img.height, w, h, &rect_opts(rect)).out;
+        let canvas = Letterbox::compute(img.width, img.height, w, h, &rect_opts(true)).out;
         let ms = start.elapsed().as_secs_f64() * 1e3;
         let mut p =
-            self.run_chunks(&[img], rect, [w, h], None, None, refine_edges)?.pop().expect("one image");
+            self.run_chunks(&[img], true, [w, h], None, None, refine_edges)?.pop().expect("one image");
         p.timing.preprocess_ms += ms;
         p.timing.total_ms += ms;
         Ok((p, canvas))
@@ -231,7 +223,7 @@ mod tests {
             let hiddens = hidden(&features(&img));
             assert_eq!(AutoSize::Nano.select(&hiddens), nano);
             assert_eq!(AutoSize::Small.select(&hiddens), small);
-            assert_eq!(AutoSize::Nano.target(&img), [nano; 2]);
+            assert_eq!(AutoSize::Nano.target(&img), area_canvas(w, h, nano));
             assert_eq!(AutoSize::Small.target(&img), area_canvas(w, h, small));
         }
     }

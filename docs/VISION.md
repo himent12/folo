@@ -348,9 +348,9 @@ folo val --model folo-s --data COCO --batch 1 --imgsz 480 --fit-area --coco \
 `Predictor::predict_auto_size(&image, refine_edges)` returns a prediction and
 the actual `[width, height]` of the detector input. The selector reads the
 original image once at 48 × 48 locations and picks one of five sizes.
-Nano uses a square. Small uses the [area rule](#fitting-one-view-to-a-pixel-budget)
-above. Both replace the configured `imgsz` and `rect`. Prediction includes
-the selection cost in preprocessing.
+Both models use the [area rule](#fitting-one-view-to-a-pixel-budget) above
+at the selected size. This replaces the configured `imgsz` and `rect`.
+Prediction includes the selection cost in preprocessing.
 
 Use `val::validate_auto_size_detector` with batch one to get a `ValResult`
 and `CanvasCounts`, a histogram of the sizes used. The validation loader

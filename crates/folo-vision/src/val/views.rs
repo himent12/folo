@@ -41,8 +41,9 @@ impl Views<'_> {
         match *self {
             Self::Single => (None, false, false),
             Self::Edges => (None, true, false),
-            Self::Rect { refine_edges } | Self::Area { refine_edges } => (None, refine_edges, true),
-            Self::Auto { policy, refine_edges, .. } => (None, refine_edges, policy.trim()),
+            Self::Rect { refine_edges } | Self::Area { refine_edges } | Self::Auto { refine_edges, .. } => {
+                (None, refine_edges, true)
+            }
             Self::Multi(v) => (Some(v), false, false),
         }
     }

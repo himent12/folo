@@ -20,11 +20,11 @@ or a fixed square. An average measured on COCO need not hold on another stream.
 
 | Published model | Candidate sizes in pixels | Canvas | Maximum area |
 |---|---|---|---:|
-| `folo-n` | 448, 544, 640, 800, 960 | Square | 921,600 |
+| `folo-n` | 448, 544, 640, 800, 960 | Fit to area, trim whole strides of padding | 921,600 |
 | `folo-s` | 320, 384, 448, 512, 640 | Fit to area, trim whole strides of padding | 409,600 |
 
-The largest possible Small input can have a side as long as 960. The
-selector also accepts custom v1 Nano and v2 Small weights. The measurements
+The longest side can reach 1,440 pixels on Nano and 960 on Small.
+The selector also accepts custom v1 Nano and v2 Small weights. The measurements
 below use only the [published checkpoints](https://github.com/himent12/folo/releases/tag/models).
 A different camera, training distribution, decoder or score rule can change
 which size works best. Fixed shapes can also be faster on devices that cache
@@ -41,16 +41,18 @@ side is the square root of the mean detector input area after any trimming.
 | Model | Input rule | Equivalent side, px | Box AP |
 |---|---|---:|---:|
 | Nano | Fixed square 640 | 640.0 | 38.89 |
-| Nano | RGB-selected square | 636.2 | 39.31 |
+| Nano | RGB-selected square, control | 636.2 | 39.31 |
+| Nano | Fixed area 640² | 632.9 | 39.24 |
+| Nano | RGB-selected area | 628.0 | 39.71 |
 | Small | Fixed square 448 | 448.0 | 39.86 |
 | Small | RGB-selected square, control | 446.7 | 40.51 |
 | Small | Fixed area 448² | 440.5 | 41.44 |
 | Small | RGB-selected area | 440.4 | 42.04 |
 | Small | Fixed square 640 | 640.0 | 43.67 |
 
-For the two selected rules, the change from the corresponding fixed rule
-was **+0.42 AP** for Nano (95% interval +0.22 to +0.60) and **+0.60 AP** for
-Small (+0.23 to +0.91). The gain was positive in 54 and 56 of the 80 classes.
+Against a fixed area, the selector gained **0.47 AP** for Nano (95%
+interval +0.23 to +0.72) and **0.60 AP** for Small (+0.23 to +0.91).
+The gain was positive in 54 and 56 of the 80 classes respectively.
 We resampled whole images 2,000 times with replacement, using the same
 draws for each pair, seed 2316. The intervals are the 2.5th and 97.5th
 percentiles of the AP differences. They describe image sampling, with
@@ -58,7 +60,7 @@ weights and settings held fixed.
 
 For context, the [640 × 640 YOLO26n NMS run](colab-detection.md) scored
 40.89 AP. Small with selected areas scored 1.16 points higher (+0.70 to
-+1.62). Nano with selected squares was 1.58 lower (−2.03 to −1.14).
++1.62). Nano with selected areas scored 1.18 lower (−1.64 to −0.73).
 The 640 × 640 YOLO26s run scored 48.50 AP. These comparisons use different
 resolutions and architectures. Input area alone cannot predict latency.
 
@@ -67,10 +69,15 @@ ran the dense CPU detector on each group, one image at a time. It removed
 boxes with no remaining area after clipping. We checked all 10,000 size
 decisions against the Rust selector. For Nano, the counts in ascending
 size order were 308, 886, 3,196, 608 and 2. For Small they were 149,
-1,654, 1,845, 1,259 and 93. The Small square control uses the same
-decisions before fitting the area. We also tried other budgets during
-development. A Nano target of 768 reached 40.06 AP at an equivalent
-765.9 pixels, spending about 43% more pixels than a fixed 640 square.
+1,654, 1,845, 1,259 and 93. The square controls use those same decisions
+before fitting the area. We compared the canvas rules on val2017 during
+development, so these comparisons are exploratory. For Nano, switching
+from selected squares to selected areas gained 0.40 AP (+0.09 to +0.73).
+We also tried higher Nano budgets. At a target of 768 the square control
+reached 40.06 AP at an equivalent 765.9 pixels, spending about 43% more
+pixels than a fixed 640 square. Area fitting reached 39.84 at an equivalent
+690.7 pixels and 39.71 at 755.4 pixels. More pixels helped small objects
+but hurt large objects.
 
 ## How it chooses
 
@@ -86,7 +93,7 @@ development. A Nano target of 768 reached 40.06 AP at an equivalent
    would gain. Nano uses all 36 predictions and the 48 hidden values.
    Small uses nine counts. The fitted biases include the pixel cost.
    Take the highest score, choosing the smaller side on an exact tie.
-4. For Small, fit the rectangle at the chosen budget and trim padding.
+4. Fit the rectangle at the chosen budget and trim padding.
    The choice costs 8,487 stored F32 values (33,948 bytes for both models
    together, including normalization constants). These live in the runtime
    alongside the [edge](box-edges.md) and [ranking](rank-decoder.md) weights.
