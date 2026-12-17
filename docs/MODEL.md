@@ -1648,6 +1648,11 @@ independently by axis, with the larger view favored for short dimensions. The
 [paired-view equations](notes/paired-views.md) define the confidence vote, how
 single-view detections are retained and how the final cutoff is applied.
 
+**One view with RGB adjustment.** [`--refine-edges`](notes/box-edges.md)
+uses a shared predictor over strips sampled along the four sides of each
+retained box. It changes coordinates after NMS while preserving the ranking.
+It runs on the host and is disabled by default.
+
 **Four views.** With `--pyramid-sizes`, match all six pairs across
 four square passes. Merge the strongest reciprocal links first, skipping
 any join that would put two detections from the same pass in one group.

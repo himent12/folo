@@ -29,6 +29,7 @@ tta.rs             Test-Time Augmentation (TtaConfig, PredictOptions, unflip_xyx
 tta/paired.rs      Reciprocal matching of a square view and a mirrored square view in original pixels
 tta/pyramid.rs     Four-view groups, scale-dependent scores and repeated localization
 tta/pyramid/readout/  Optional learned score and edge corrections, offline fit and tests
+edges/                Optional single-pass RGB box localization, training exporter and tests
 track/             ByteTrack multi-object tracking (mod.rs: ByteTracker, TrackConfig, TrackedDetection, Predictor::predict_sequence; kalman.rs; assign.rs)
 export/onnx/       ONNX export: graph.rs, blocks.rs (v1), v2.rs (FOLO v2-Iso), decode.rs, proto.rs
 precompile.rs      GPU pipeline precompile for a run's kernels
@@ -347,6 +348,14 @@ and `HeadOutput::detections`, which reads the head outputs in place and extracts
   tile order, clusters duplicates via `TileMergeMetric::Ios` (default, suppressing truncated tile-edge fragments) or
   `TileMergeMetric::Iou`, and refines agreeing boxes with `BoxFusion::Vote` (default), `BoxFusion::Sebf`, or
   `BoxFusion::None` without letting IoS-suppressed fragments shrink a full box.
+
+### RGB edge adjustment
+
+`Predictor::predict_refined_edges` and `predict_batch_refined_edges` run one view per image
+and adjust up to 32 detections per image using [local contrast](notes/box-edges.md).
+Batch prediction preserves input order and shares elapsed adjustment time equally
+across the images. Use `val::validate_refined_edges_detector`
+to score the adjusted detections and return them in samples and saved results.
 
 ### Paired views
 

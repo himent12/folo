@@ -15,6 +15,7 @@ states what was true on its date; where a later one disagrees, the later one and
 | [PROCESS](PROCESS.md) | How the maintainers' agents work in T3 Code: GPT-6.3 Astra by default, Gemini 4 Neon for extreme performance optimization, and independent Sol + Neon PR reviews |
 | [Paired views](paired-views.md) | Matching a mirrored second resolution to the first in original image coordinates, with accuracy and cost measurements |
 | [Four image views](pyramid-views.md) | Matching detections across four square inputs, refining the corners and measuring accuracy against cost |
+| [Single-pass box edges](box-edges.md) | Measuring local contrast and fitting bounded corrections to box corners |
 | [Learning from four views](pyramid-readout.md) | Fitting and testing score and edge corrections on frozen detections |
 | [Opposite-noise forecasts](opposite-noise.md) | How World and Omni average recurrent predictions and how they compare with equal-cost controls |
 | [DFL-Rank](rank-decoder.md) | Training, compressing and evaluating a localization-aware readout of the feedback loop |

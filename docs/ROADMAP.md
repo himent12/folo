@@ -33,6 +33,7 @@ are the order the project was built in; what is open is marked `[ ]` or `[~]`, m
 - [x] benchmarks: Ultralytics baselines (#14); folo-n beats yolo26n on GPU fwd b1 (2.99 vs 4.95 ms), GPU e2e b1/b16 and CPU fwd (#55; docs/BENCHMARKS.md)
 - [x] GPU training end to end with the loss and assigner on the device: 219 img/s vs yolo26n 202 (#46, #67)
 - [x] [FOLO-n image decoder](notes/loop-decoder.md) with four rounds of feedback between retained detections. Opt in with `--score dfl-loop`.
+- [x] [Single-pass box refinement](notes/box-edges.md) uses RGB samples at each edge. Enable it with `--refine-edges` in `predict` or `val`.
 - [x] [DFL-Rank](notes/rank-decoder.md) scores localization quality after feedback. [Paired image views](notes/paired-views.md) match detections across scales with independent horizontal and vertical votes.
 - [x] [Four image views](notes/pyramid-views.md) use reciprocal matches with one vote per view and two rounds of box refinement. Select `--pyramid-sizes` for prediction or validation.
 - [x] [Four-view refinement](notes/pyramid-readout.md) learns how the views disagree about confidence and box edges. `--refine-pyramid` reuses the four detector passes.

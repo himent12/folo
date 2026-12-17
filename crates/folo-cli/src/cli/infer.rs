@@ -6,6 +6,8 @@ use clap::{Args, ValueEnum};
 
 const TTA_ARGS: [&str; 3] = ["tta", "tta_scales", "no_tta_hflip"];
 const TILE_ARGS: [&str; 5] = ["tile", "tile_overlap", "no_tile_full_image", "tile_batch", "tile_merge"];
+const VIEW_ARGS: [&str; 5] =
+    ["paired_imgsz", "pyramid_sizes", "refine_pyramid", "adaptive_pyramid", "adaptive_pair"];
 
 /// Detection head (docs/MODEL.md §6.6).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
@@ -248,6 +250,10 @@ pub struct ValArgs {
     /// Includes --refine-pyramid. Tuned for 576,640,832,1152 on FOLO-n COCO v6.
     #[arg(long,requires="pyramid_sizes",conflicts_with_all=["imgsz","paired_imgsz","adaptive_pyramid"])]
     pub adaptive_pair: bool,
+    /// Refine up to 32 boxes after one detector pass using RGB contrast near their edges.
+    /// Keeps scores and classes unchanged. Fitted on COCO with Nano at 640 px, SEBF and DFL-Rank.
+    #[arg(long, conflicts_with_all = VIEW_ARGS)]
+    pub refine_edges: bool,
     /// Confidence threshold [0..=1] (low for mAP).
     #[arg(long, default_value_t = 0.001)]
     pub conf: f32,
@@ -373,6 +379,10 @@ pub struct PredictArgs {
     /// Includes --refine-pyramid. Tuned for 576,640,832,1152 on FOLO-n COCO v6.
     #[arg(long,requires="pyramid_sizes",conflicts_with_all=["imgsz","paired_imgsz","adaptive_pyramid"].into_iter().chain(TILE_ARGS).chain(TTA_ARGS))]
     pub adaptive_pair: bool,
+    /// Refine up to 32 boxes after one detector pass using RGB contrast near their edges.
+    /// Keeps scores and classes unchanged. Fitted on COCO with Nano at 640 px, SEBF and DFL-Rank.
+    #[arg(long, conflicts_with_all = VIEW_ARGS.into_iter().chain(TILE_ARGS).chain(TTA_ARGS))]
+    pub refine_edges: bool,
     /// Device and precision options.
     #[command(flatten)]
     pub runtime: InferRuntimeArgs,

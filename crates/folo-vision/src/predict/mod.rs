@@ -71,6 +71,23 @@ fn compute_letterboxes(imgs: &[&Image], rect: bool, s: u32) -> Result<Vec<Letter
     Ok(imgs.iter().map(|i| Letterbox::compute(i.width, i.height, s, s, &opts)).collect())
 }
 
+/// Both corrections operate in the exact canvas coordinates returned by NMS.
+#[derive(Clone, Copy)]
+enum ViewOutput<'a> {
+    Standard(Option<ViewPair>),
+    Edges(&'a [&'a Image]),
+}
+
+impl ViewOutput<'_> {
+    fn adjust(self, dets: &mut [Vec<Detection>], letterboxes: &[Letterbox]) {
+        match self {
+            Self::Standard(Some(pair)) => pair.reflect_detections(dets),
+            Self::Standard(None) => {}
+            Self::Edges(imgs) => crate::edges::refine_batch(imgs, letterboxes, dets),
+        }
+    }
+}
+
 fn unmap_detections(dets: Vec<Vec<Detection>>, letterboxes: &[Letterbox]) -> Vec<Vec<Detection>> {
     dets.into_par_iter()
         .zip(letterboxes.par_iter())
@@ -358,11 +375,16 @@ impl Predictor {
 
     /// Predict a batch of images, in input order.
     pub fn predict_batch(&self, imgs: &[Image]) -> Result<Vec<Prediction>> {
+        self.predict_images(imgs, false)
+    }
+
+    pub(super) fn predict_images(&self, imgs: &[Image], edges: bool) -> Result<Vec<Prediction>> {
         if imgs.is_empty() {
             return Ok(Vec::new());
         }
         let refs: Vec<&Image> = imgs.iter().collect();
-        self.run_with_imgsz(&refs, self.cfg.rect && one_canvas(imgs, self.cfg.imgsz), self.cfg.imgsz)
+        let rect = self.cfg.rect && one_canvas(imgs, self.cfg.imgsz);
+        self.run_chunks(&refs, rect, self.cfg.imgsz, None, None, edges)
     }
 
     pub(crate) fn run_with_imgsz(&self, imgs: &[&Image], rect: bool, imgsz: u32) -> Result<Vec<Prediction>> {
@@ -387,14 +409,27 @@ impl Predictor {
         nms_override: Option<&NmsOverride>,
         mirrored: Option<ViewPair>,
     ) -> Result<Vec<Prediction>> {
+        self.run_chunks(imgs, rect, imgsz, nms_override, mirrored, false)
+    }
+
+    fn run_chunks(
+        &self,
+        imgs: &[&Image],
+        rect: bool,
+        imgsz: u32,
+        nms_override: Option<&NmsOverride>,
+        mirrored: Option<ViewPair>,
+        edges: bool,
+    ) -> Result<Vec<Prediction>> {
         const CPU_BATCH_CHUNK: usize = 2;
         let run = |chunk: &[&Image]| {
+            let output = if edges { ViewOutput::Edges(chunk) } else { ViewOutput::Standard(mirrored) };
             if self.model.has_int8_u8_stem() {
-                return self.run_here_rgb0_u8_with_imgsz(chunk, rect, imgsz, nms_override, mirrored);
+                return self.run_here_rgb0_u8_with_imgsz(chunk, rect, imgsz, nms_override, output);
             }
             let t0 = Instant::now();
             let batch = self.prepare_with_imgsz(chunk, rect, imgsz)?;
-            self.run_prepared(batch, t0, nms_override, mirrored)
+            self.run_prepared(batch, t0, nms_override, output)
         };
         if self.model.device().is_cpu() {
             folo_core::cpu::in_pool(|| {
@@ -432,11 +467,12 @@ impl Predictor {
         let input =
             letterbox::sample_uploaded(dev_imgs, imgs, &letterboxes, device, dtype, mirrored.is_some())?;
         let sizes = imgs.iter().map(|i| [i.width, i.height]).collect();
+        let output = ViewOutput::Standard(mirrored);
         if let Some(input) = input {
-            self.run_oriented(PreparedBatch { input, letterboxes, sizes }, t0, nms_override, mirrored)
+            self.run_oriented(PreparedBatch { input, letterboxes, sizes }, t0, nms_override, output)
         } else {
             let input = host_fallback_tensor(imgs, &letterboxes, device, dtype)?;
-            self.run_prepared(PreparedBatch { input, letterboxes, sizes }, t0, nms_override, mirrored)
+            self.run_prepared(PreparedBatch { input, letterboxes, sizes }, t0, nms_override, output)
         }
     }
 
@@ -445,29 +481,27 @@ impl Predictor {
         mut batch: PreparedBatch,
         start: Instant,
         nms_override: Option<&NmsOverride>,
-        mirrored: Option<ViewPair>,
+        output: ViewOutput<'_>,
     ) -> Result<Vec<Prediction>> {
-        if let Some(pair) = mirrored {
+        if let ViewOutput::Standard(Some(pair)) = output {
             batch.input = pair.reflect_input(batch.input)?;
         }
-        self.run_oriented(batch, start, nms_override, mirrored)
+        self.run_oriented(batch, start, nms_override, output)
     }
 
-    // The tensor is already in the chosen view. Only detections need reflecting.
+    // The tensor is already in the chosen view. Only detections need adjusting.
     fn run_oriented(
         &self,
         batch: PreparedBatch,
         start: Instant,
         nms_override: Option<&NmsOverride>,
-        mirrored: Option<ViewPair>,
+        output: ViewOutput<'_>,
     ) -> Result<Vec<Prediction>> {
         self.wait_for_device()?;
         let pre = ms(start);
         let (nms, n) = (self.nms_config(nms_override), batch.len() as f64);
         let finish = |mut dets: Vec<Vec<Detection>>| {
-            if let Some(pair) = mirrored {
-                pair.reflect_detections(&mut dets);
-            }
+            output.adjust(&mut dets, &batch.letterboxes);
             self.finish_detections(&batch, dets)
         };
         macro_rules! run_cands {
@@ -509,7 +543,7 @@ impl Predictor {
         rect: bool,
         s: u32,
         nms_override: Option<&NmsOverride>,
-        mirrored: Option<ViewPair>,
+        output: ViewOutput<'_>,
     ) -> Result<Vec<Prediction>> {
         let t0 = Instant::now();
         let letterboxes = compute_letterboxes(imgs, rect, s)?;
@@ -517,9 +551,9 @@ impl Predictor {
         let Some(plan) = self.model.int8_u8_stem_plan() else {
             folo_core::cpu::q8::recycle(rgb0);
             let batch = self.prepare_with_imgsz(imgs, rect, s)?;
-            return self.run_prepared(batch, t0, nms_override, mirrored);
+            return self.run_prepared(batch, t0, nms_override, output);
         };
-        if mirrored.is_some() {
+        if matches!(output, ViewOutput::Standard(Some(_))) {
             // The direct int8 stem consumes one packed u32 per pixel.
             rgb0[..imgs.len() * h * w].chunks_exact_mut(w).for_each(<[_]>::reverse);
         }
@@ -559,9 +593,7 @@ impl Predictor {
         };
         folo_core::cpu::q8::recycle(rgb0);
         let t_unmap = Instant::now();
-        if let Some(pair) = mirrored {
-            pair.reflect_detections(&mut dets);
-        }
+        output.adjust(&mut dets, &letterboxes);
         let mapped = unmap_detections(dets, &letterboxes);
         let (post, n) = (post + ms(t_unmap), imgs.len() as f64);
         let timing = Timing::new(pre / n, inf / n, post / n);

@@ -19,7 +19,7 @@ pub(crate) struct Feeder {
 
 impl Feeder {
     /// Stage `iter`'s batches for `ctx`, keeping one batch ahead of the consumer (plus the one being staged).
-    pub(crate) fn new(iter: EpochIter, ctx: GpuContext) -> Result<Self> {
+    fn new(iter: EpochIter, ctx: GpuContext, keep_pixels: bool) -> Result<Self> {
         let (tx, rx) = sync_channel(1);
         let recycler = iter.recycler();
         let thread = std::thread::Builder::new()
@@ -28,7 +28,9 @@ impl Feeder {
                 for b in iter {
                     let item = b.map_err(Error::from).and_then(|mut b| {
                         let staged = ctx.stage(&b.images_u8).map_err(|e| Error::Core(e.into()))?;
-                        recycler.recycle_batch(&mut b);
+                        if !keep_pixels {
+                            recycler.recycle_batch(&mut b);
+                        }
                         Ok((b, staged))
                     });
                     let failed = item.is_err();
@@ -89,8 +91,17 @@ pub(crate) fn staged_tensor_as(
 
 /// Stream `iter` directly or through a background [`Feeder`] when `device` has a `folo-gpu` context.
 pub(crate) fn batch_source(iter: EpochIter, device: Device) -> Result<super::BatchSource> {
+    batch_source_with_pixels(iter, device, false)
+}
+
+/// The optional RGB edge adjustment needs the same pixels again after NMS.
+pub(crate) fn batch_source_with_pixels(
+    iter: EpochIter,
+    device: Device,
+    keep_pixels: bool,
+) -> Result<super::BatchSource> {
     Ok(match folo_gpu::context_for(device) {
-        Some(c) => Box::new(Feeder::new(iter, c)?.map(|r| r.map(|(b, s)| (b, Some(s))))),
+        Some(c) => Box::new(Feeder::new(iter, c, keep_pixels)?.map(|r| r.map(|(b, s)| (b, Some(s))))),
         None => Box::new(iter.map(|r| r.map(|b| (b, None)).map_err(Error::from))),
     })
 }
@@ -133,7 +144,7 @@ mod tests {
             LoaderConfig { batch_size: 2, imgsz: 64, workers: 1, u8_images: true, ..LoaderConfig::default() };
         let loader = DataLoader::new(ds, lc).unwrap();
         ctx.destroy_device();
-        let mut feed = Feeder::new(loader.epoch(0), ctx).unwrap();
+        let mut feed = Feeder::new(loader.epoch(0), ctx, false).unwrap();
         match feed.next() {
             Some(Err(Error::Core(e))) => assert!(folo_gpu::is_device_lost(&e), "{e}"),
             other => panic!("expected a device-lost error, got {:?}", other.map(|r| r.map(|_| ()))),

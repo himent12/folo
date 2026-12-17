@@ -1,0 +1,163 @@
+# Box edges from one detector pass
+
+`--refine-edges` is an optional host step for `predict` and `val`. It adjusts
+the four coordinates of a detection using nearby RGB pixels. The detector
+runs once. The adjuster keeps the classes, scores, order and number of
+detections. It adds CPU work and learned coefficients. Both are separate
+from the detector graph exported to ONNX.
+
+```sh
+folo predict --model folo-n sample.jpg --imgsz 640 --fusion sebf --iou 0.78 --score dfl-rank --refine-edges
+folo val --model folo-n --data "$COCO" --imgsz 640 --coco --fusion sebf --iou 0.78 --score dfl-rank --refine-edges
+```
+
+The default is off. The commands above use the fitting resolution and
+score rule. The adjustment accepts other sizes and score rules too.
+Measure on your own data before enabling it. In particular, if the visual
+boundary belongs to another overlapping object, contrast can pull the box
+toward the wrong edge.
+
+## How it works
+
+1. Run the ordinary detector and postprocessing. Consider the first 32
+   detections with their original ranks. Skip scores below 0.02, invalid
+   boxes and boxes narrower or shorter than two network pixels after
+   clipping to the resized image. The sampler never reads padding.
+2. For each side, take 16 evenly spaced positions along it. At each
+   position, sample 21 points across the boundary by bilinear interpolation.
+   With `w` the box extent normal to the side, let `s = clamp(w, 32, 200)`.
+   The outward distance for integer `k` from −10 to 10 is
+   `s × k × (0.008 + 0.00095 × |k|)`. The measurement grid is finer
+   near the proposed edge.
+3. Summarize RGB contrast and luminance change across each of the 20
+   intervals. Six statistics per interval plus 16 geometry, score, rank
+   and strip statistics give 136 numbers per side. Standardize them and
+   clamp to [−4, 4].
+4. A shared 48-unit SiLU layer encodes each side. A 24-unit SiLU layer
+   takes the current side, its opposite and the average of its two
+   neighbors. Predict one signed displacement. Each side reads the same
+   original box, so the calculation is independent of the update order.
+5. Multiply the displacement clipped to [−2, 2] by `0.75 × s / 20`.
+   Cap movement at 15% of the original clipped extent. Clip the result to
+   the image and keep the original box if the adjusted box collapses.
+
+The two large matrices use signed bytes and one F32 scale per output unit.
+There are 10,425 stored values in 11,748 bytes, including normalization,
+biases, scales and the readout. The matrices and readout use 40,032
+multiply-adds per eligible box. These parameters ship in the runtime.
+Include them in whole-system comparisons. Prediction reuses the original
+RGB buffer if the image already has the detector's resize dimensions.
+Otherwise it repeats the host resize for this step, without padding.
+Prediction and validation both adjust boxes before converting them to
+original coordinates. This avoids rounding across the two-pixel cutoff.
+Validation keeps one U8 buffer per in-flight batch and returns it to the
+loader's pool once the last edge has been sampled.
+
+## Fitting
+
+The experiment used a frozen compact Nano detector, COCO train2017 and
+24 images per batch. It excluded the seeded 5,000-image development set,
+the DFL-Rank fitting set and all five four-view fitting and audit lists.
+The remaining population supplied 16,384 images selected by seed 2316208.
+These are training images for the detector. The development scores measure
+the effect of the adjustment, with no guarantee of generalization.
+
+Take the best same-class non-crowd target with IoU at least 0.45. If crowd
+overlap covers at least half the box, also require a unique non-crowd
+match at IoU 0.50. Capture the original network coordinates before clipping
+for the training features. Deployment starts at the visible box so the
+prediction and validation paths can use the same rule. The fit produced
+134,496 groups of four rows. The main loss penalizes displacement errors
+on each side and errors in width and center. Three auxiliary outputs
+provide localization-quality targets during training and are dropped
+at export. The frozen weights come from update 3,600 of a schedule with
+5,500 updates and seed 2316. No COCO val2017 labels enter the fit.
+
+### Reproduce
+
+Use NumPy for split generation and export, and CuPy for the reference fit.
+Use the native Rust exporter on a GPU with F16 support. Set `COCO` to
+the directory containing `train2017` and `annotations`. A new empty output
+directory prevents mixing rows from different models.
+
+```sh
+export FOLO_EDGE_DIR="$PWD/edge-fit"
+export FOLO_EDGE_IMAGES="$COCO/train2017"
+export FOLO_EDGE_MODEL=/path/to/fused-nano.folo
+export FOLO_GPU_TENSOR_CORES=1
+python bench/fusion/train_edges.py split "$COCO" "$FOLO_EDGE_DIR"
+cargo test --release -p folo-vision --lib export_rgb_edge_rows -- --ignored
+python bench/fusion/train_edges.py fit "$FOLO_EDGE_DIR"
+python bench/fusion/train_edges.py export "$FOLO_EDGE_DIR"
+git diff --no-index crates/folo-vision/src/edges/weights.rs "$FOLO_EDGE_DIR/weights.rs"
+```
+
+The exporter uses a 640-square F16 forward with explicit division by 255
+and DFL-Rank after SEBF with IoU 0.78 and a cap of 300. A CPU refit is
+available with `fit --cpu`. Different detector weights, array libraries
+and devices can change the rows and coefficients. The original fitting
+checkpoint was the fused F16 export of the [compact head warm start](compact-nano.md).
+The distributed checkpoint can be used for a new fit. SHA-256 identifiers
+for the original experiment follow.
+
+| Artifact | SHA-256 |
+|---|---|
+| Fused F16 Nano used for training | `ec195d8b42328486e815155578f354428f2e71cf4552545ddea2436d3a4c5514` |
+| Sorted image list, LF | `944f144a5ea7540d55d38f13ecd4c60b42b61ba2a6f2784c69f8cd97ad25b634` |
+| Training rows, little-endian F32 | `ac077737467bf64ffd74deba78e775638e173f5fbd82b085b7836728d22fa540` |
+| Exported Rust weights, LF | `a275adaa783c4ff742e7ead41eb91cf73c62fad7400d5e0c7f978838999d3348` |
+
+## Single-pass COCO results
+
+We froze the edge weights before running these paired checks on COCO
+val2017. We used the [published detectors](../BENCHMARKS.md#current-detector-downloads)
+for both sides of each pair. Each row covers all 5,000 images, one square
+forward per image, SEBF and DFL-Rank. The only change within a pair was
+`--refine-edges`. The models have been evaluated on val2017 during
+development, so these results measure performance on a familiar benchmark.
+
+Run the following on a Google Colab T4 with `FOLO_GPU_TENSOR_CORES=1`.
+Repeat with `--refine-edges`, saving to a different path. Repeat the pair
+with `--imgsz 704` or `--half` at 640. Use `folo-s` to evaluate Small.
+
+```sh
+folo val --model folo-n --data "$COCO" --imgsz 640 --device gpu:0 \
+  --batch 16 --workers 2 --conf 0.001 --max-det 300 --iou 0.78 \
+  --fusion sebf --score dfl-rank --coco --save-json base.json --json
+```
+
+The table gives FOLO’s COCO AP in points. The small-object columns use the
+standard COCO area range below 32 × 32 pixels.
+
+| Model | Input | Precision | AP before | AP after | Small before | Small after |
+|---|---:|---|---:|---:|---:|---:|
+| Nano | 640 | F32 | 38.66 | 38.89 | 19.39 | 19.78 |
+| Nano | 640 | F16 | 38.68 | 38.90 | 19.40 | 19.78 |
+| Nano | 704 | F32 | 38.96 | 39.18 | 20.29 | 20.57 |
+| Small | 640 | F32 | 43.56 | 43.67 | 24.74 | 25.03 |
+| Small | 640 | F16 | 43.59 | 43.71 | 24.74 | 25.03 |
+| Small | 704 | F32 | 43.91 | 44.02 | 26.38 | 26.53 |
+
+All six pairs had identical image IDs, classes and scores in the same
+order. At 640 in F32, the adjustment moved 111,465 of 1,096,832 Nano boxes
+and 89,535 of 811,989 Small boxes. Among the Nano boxes that moved, the
+median largest coordinate change was 1.03 original-image pixels. The
+90th percentile was 5.82 pixels. Larger objects did not always benefit.
+For Small at 640 in F32, large-object AP fell from 59.47 to 59.41.
+
+### Cost of prediction
+
+On a separate two-vCPU Colab Xeon, the median full prediction time at
+640 in F32 went from 135.09 to 136.50 ms for Nano and from 403.14 to
+402.35 ms for Small. The per-round medians overlap for each pair.
+Treat those differences as small relative to the variation between runs.
+The adjustment does extra work even when the full run happens to be faster.
+
+These timings used one decoded RGB image at a time with confidence 0.25,
+a 300-detection limit, square resizing and the same fusion and scoring rules
+as the AP run. We sampled 64 paths from the sorted validation JPEGs with
+Python's `random.Random(2316).sample`, warmed each configuration for 20
+calls and alternated the order of each pair over eight rounds of 64 calls.
+We pooled all 512 timings for each median. Timing included
+resizing, the forward pass and postprocessing. It excluded file access,
+JPEG decoding and model loading.

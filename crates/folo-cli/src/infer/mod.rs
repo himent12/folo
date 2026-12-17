@@ -485,6 +485,8 @@ pub fn val(args: ValArgs, out: Out) -> Result<(), CliError> {
         }
     } else if let Some(side) = args.paired_imgsz {
         folo_vision::val::validate_paired_detector(&model, dataset, &cfg, side)
+    } else if args.refine_edges {
+        folo_vision::val::validate_refined_edges_detector(&model, dataset, &cfg)
     } else {
         validate_detector(&model, dataset, &cfg)
     }
@@ -531,7 +533,10 @@ pub fn val(args: ValArgs, out: Out) -> Result<(), CliError> {
         "per_class": per_class, "device": device, "dtype": precision, "head": head,
         "fusion": cfg.nms.fusion.as_str(), "score": cfg.nms.score.as_str(), "seconds": r.seconds, "coco": coco,
     });
-    if let Some(side) = args.paired_imgsz {
+    if args.refine_edges {
+        record["refine_edges"] = json!(true);
+        out.human("refined box edges from RGB pixels");
+    } else if let Some(side) = args.paired_imgsz {
         record["paired_imgsz"] = json!(side);
         out.human(format!("paired square views at {imgsz}px and {side}px mirrored"));
     } else if let Some(sides) = pyramid {
