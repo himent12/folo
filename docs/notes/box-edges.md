@@ -48,8 +48,10 @@ multiply-adds per eligible box. These parameters ship in the runtime.
 Include them in whole-system comparisons. Prediction reuses the original
 RGB buffer if the image already has the detector's resize dimensions.
 Otherwise it repeats the host resize for this step, without padding.
-Validation reuses the loader's U8 pixels. This keeps one RGB buffer per
-in-flight batch alive through postprocessing.
+Prediction and validation both adjust boxes before converting them to
+original coordinates. This avoids rounding across the two-pixel cutoff.
+Validation keeps one U8 buffer per in-flight batch and returns it to the
+loader's pool once the last edge has been sampled.
 
 ## Fitting
 

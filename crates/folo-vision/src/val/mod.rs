@@ -379,10 +379,12 @@ fn validate_views(
         // pass this overlaps the decision with the third forward.
         let (choices, requests) = std::sync::mpsc::channel::<Vec<Option<usize>>>();
         let tx = tx;
+        let edge_recycler = edges.then(|| loader.recycler());
         let post = scope.spawn(|| -> Result<Post> {
             // Own the sender so an early postprocessing error unblocks recv.
             let choices = choices;
             let mut post = Post::new(ev, &most);
+            post.edge_recycler = edge_recycler;
             post.views = views.map(|p| (p, final_nms));
             for d in rx {
                 post.add(d, &*ds, cfg)?;
@@ -658,6 +660,7 @@ fn download_with_aux(primary: &[&Tensor], aux: DflAuxOutputs) -> Result<(Vec<Ten
 
 struct Post<'a> {
     ev: Evaluator,
+    edge_recycler: Option<folo_data::BatchRecycler>,
     samples: Vec<ValSample>,
     kept: Vec<(usize, Vec<Detection>)>,
     index: usize,
@@ -673,6 +676,7 @@ impl<'a> Post<'a> {
     fn new(ev: Evaluator, most: &'a AtomicUsize) -> Self {
         Post {
             ev,
+            edge_recycler: None,
             samples: Vec::new(),
             kept: Vec::new(),
             index: 0,
@@ -747,6 +751,9 @@ impl<'a> Post<'a> {
                 .zip(&meta)
                 .zip(pixels.par_chunks_exact(stride))
                 .for_each(|((ds, m), p)| crate::edges::refine_planar(p, size, m, ds));
+            if let Some(pool) = &self.edge_recycler {
+                pool.recycle_u8(pixels);
+            }
         }
         let mut current = Predicted { dets, meta, truths };
         if let Some((views, nms)) = self.views {

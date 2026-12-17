@@ -1,14 +1,9 @@
 //! Optional single-pass box localization from RGB strips around each edge.
 //! Fitting and the frozen settings are described in docs/notes/box-edges.md.
-#[cfg(not(target_arch = "wasm32"))]
-use std::time::Instant;
-
 use folo_data::{Image, ImageMeta, Letterbox};
 use rayon::prelude::*;
-#[cfg(target_arch = "wasm32")]
-use web_time::Instant;
 
-use crate::{Detection, Prediction, Predictor, Result, Timing, Xyxy};
+use crate::{Detection, Prediction, Predictor, Result, Xyxy};
 
 mod weights;
 use weights::*;
@@ -36,59 +31,41 @@ impl Predictor {
     /// Like [`Self::predict_refined_edges`] for a batch, in input order.
     /// Uses the same canvas selection and memory limits as [`Self::predict_batch`].
     pub fn predict_batch_refined_edges(&self, imgs: &[Image]) -> Result<Vec<Prediction>> {
-        let mut predictions = self.predict_batch(imgs)?;
-        if !imgs.is_empty() {
-            refine_batch(imgs, self.config().imgsz, &mut predictions);
-        }
-        Ok(predictions)
+        self.predict_images(imgs, true)
     }
 }
 
-fn refine_batch(imgs: &[Image], size: u32, predictions: &mut [Prediction]) {
-    let start = Instant::now();
+pub(super) fn refine_batch(imgs: &[&Image], boxes: &[Letterbox], dets: &mut [Vec<Detection>]) {
     if let [img] = imgs {
-        refine_image(img, size, &mut predictions[0].detections);
+        refine_image(img, &boxes[0], &mut dets[0]);
     } else {
-        predictions
-            .par_iter_mut()
-            .zip_eq(imgs.par_iter())
-            .for_each(|(p, img)| refine_image(img, size, &mut p.detections));
-    }
-    let extra = crate::predict::ms(start) / imgs.len() as f64;
-    for pred in predictions {
-        let t = pred.timing;
-        pred.timing = Timing::new(t.preprocess_ms, t.inference_ms, t.postprocess_ms + extra);
+        dets.par_iter_mut().zip_eq(imgs).zip_eq(boxes).for_each(|((ds, img), lb)| refine_image(img, lb, ds));
     }
 }
 
-fn refine_image(img: &Image, size: u32, dets: &mut [Detection]) {
+fn refine_image(img: &Image, lb: &Letterbox, dets: &mut [Detection]) {
     if !dets.iter().take(LIMIT).any(|d| d.score >= FLOOR) {
         return;
     }
-    // Coordinates have already been unpadded. Omit the border here too.
-    // Integer padding on a rectangular canvas does not change the resize.
-    let lb = Letterbox::compute(img.width, img.height, size, size, &Default::default());
-    let lb = Letterbox { out: lb.resized, pad: [0.; 2], ..lb };
+    // Recreate only the visible pixels. Keep the original canvas coordinates
+    // through the two-pixel cutoff, exactly as in validation.
     let resized;
     let rgb = if lb.orig == lb.resized {
         img
     } else {
-        resized = lb.apply(img, 114);
+        resized = Letterbox { out: lb.resized, pad: [0.; 2], ..*lb }.apply(img, 114);
         &resized
     };
-    let canvas = Canvas::rgb(rgb);
-    for (i, d) in dets.iter_mut().take(LIMIT).enumerate() {
-        let bbox = Xyxy::from_array(lb.map_xyxy(d.bbox.to_array()));
-        if let Some(b) = canvas.adjust(&Detection { bbox, ..*d }, i) {
-            d.bbox = Xyxy::from_array(lb.unmap_xyxy(b.to_array()));
-        }
-    }
+    refine(&Canvas::rgb(rgb, lb.pad), dets);
 }
 
 /// Validation still has the exact planar input. Keep its boxes in network
 /// coordinates so scoring, samples and COCO export use the same corners.
 pub(super) fn refine_planar(pixels: &[u8], size: usize, meta: &ImageMeta, dets: &mut [Detection]) {
-    let canvas = Canvas::planar(pixels, size, meta);
+    refine(&Canvas::planar(pixels, size, meta), dets);
+}
+
+fn refine(canvas: &Canvas<'_>, dets: &mut [Detection]) {
     for (i, d) in dets.iter_mut().take(LIMIT).enumerate() {
         if let Some(b) = canvas.adjust(d, i) {
             d.bbox = b;
@@ -102,6 +79,7 @@ struct Canvas<'a> {
     row: usize,
     pixel: usize,
     channel: usize,
+    origin: usize,
     bounds: [f32; 4],
 }
 
@@ -109,16 +87,17 @@ impl<'a> Canvas<'a> {
     fn planar(pixels: &'a [u8], size: usize, meta: &ImageMeta) -> Self {
         let [x, y] = meta.pad;
         let [w, h] = std::array::from_fn(|i| (meta.orig_size[i] as f32 * meta.ratio[i]).round());
-        Self { pixels, row: size, pixel: 1, channel: size * size, bounds: [x, y, x + w, y + h] }
+        Self { pixels, row: size, pixel: 1, channel: size * size, origin: 0, bounds: [x, y, x + w, y + h] }
     }
 
-    fn rgb(img: &'a Image) -> Self {
+    fn rgb(img: &'a Image, [x, y]: [f32; 2]) -> Self {
         Self {
             pixels: &img.data,
             row: img.width as usize * 3,
             pixel: 3,
             channel: 1,
-            bounds: [0., 0., img.width as f32, img.height as f32],
+            origin: (y as usize * img.width as usize + x as usize) * 3,
+            bounds: [x, y, x + img.width as f32, y + img.height as f32],
         }
     }
 
@@ -130,7 +109,7 @@ impl<'a> Canvas<'a> {
         let y = (y - 0.5).clamp(top, bottom - 1.);
         let (i, j) = (x as usize, y as usize);
         let (u, v) = (x - i as f32, y - j as f32);
-        let index = j * self.row + i * self.pixel;
+        let index = j * self.row + i * self.pixel - self.origin;
         let dx = if u == 0. { 0 } else { self.pixel };
         let dy = if v == 0. { 0 } else { self.row };
         std::array::from_fn(|k| {
