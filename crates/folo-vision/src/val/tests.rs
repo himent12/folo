@@ -85,6 +85,38 @@ fn check_against_serial(
 }
 
 #[test]
+fn refined_edges_reach_scoring_samples_and_kept_detections() {
+    let (_, ds) = untrained(Device::Cpu);
+    let meta = folo_data::ImageMeta { index: 0, orig_size: [32, 24], ratio: [2., 2.], pad: [0., 8.] };
+    let pixels = vec![41; 3 * 64 * 64];
+    let b = Xyxy::new(13., 18., 33., 35.);
+    let mut expected = [Detection { bbox: b, score: 0.75, class: 0 }];
+    crate::edges::refine_planar(&pixels, 64, &meta, &mut expected);
+    assert_ne!(expected[0].bbox, b);
+    let most = AtomicUsize::new(0);
+    let mut post = Post::new(Evaluator::new(1), &most);
+    let cfg = ValConfig { keep_detections: true, ..ValConfig::new(64, 1) };
+    post.add(
+        Decoded {
+            images: Outputs::Host(vec![(vec![b], vec![0.75])]),
+            edge_pixels: Some(pixels),
+            aux: DflAuxOutputs::Host(DflAux::default()),
+            nc: 1,
+            mode: HeadMode::O2m,
+            truths: vec![vec![Truth { bbox: expected[0].bbox, class: 0 }]],
+            meta: vec![meta],
+        },
+        &*ds,
+        &cfg,
+    )
+    .unwrap();
+    expected[0].bbox = unmap_box(&meta, &expected[0].bbox);
+    assert_eq!(post.samples[0].pred, expected);
+    assert_eq!(post.kept[0].1, expected);
+    assert_eq!(post.ev.compute().map50_95, 1.);
+}
+
+#[test]
 fn clipping_pair_capacity_and_config_validation() {
     let meta = folo_data::ImageMeta { index: 0, orig_size: [320, 240], ratio: [2.0, 2.0], pad: [0.0, 80.0] };
     let d = |x1, y1, x2, y2| Detection { bbox: Xyxy::new(x1, y1, x2, y2), score: 0.5, class: 1 };
@@ -101,6 +133,7 @@ fn clipping_pair_capacity_and_config_validation() {
     post.add(
         Decoded {
             images: Outputs::Host(vec![(vec![Xyxy::new(0., 60., 100., 200.)], vec![0.9])]),
+            edge_pixels: None,
             aux: DflAuxOutputs::Host(DflAux::default()),
             nc: 1,
             mode: HeadMode::O2m,

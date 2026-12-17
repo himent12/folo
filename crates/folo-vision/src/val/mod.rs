@@ -223,6 +223,16 @@ pub fn validate_detector(model: &Detector, ds: Arc<dyn Dataset>, cfg: &ValConfig
     validate_counted_inner(ValModel::from_detector(model), ds, cfg).map(|(r, _)| r)
 }
 
+/// Score one view with the RGB adjustment from [`crate::Predictor::predict_refined_edges`].
+/// Like ordinary validation this uses a square canvas and the configured NMS.
+pub fn validate_refined_edges_detector(
+    model: &Detector,
+    ds: Arc<dyn Dataset>,
+    cfg: &ValConfig,
+) -> Result<ValResult> {
+    validate_views(ValModel::from_detector(model), ds, cfg, Views::Edges).map(|(r, _, _)| r)
+}
+
 /// Score an ordinary square view and a mirrored square view together.
 /// The dataset must return the same image on both reads of an index.
 /// This uses the same merge as [`crate::Predictor::predict_paired`].
@@ -233,7 +243,7 @@ pub fn validate_paired_detector(
     mirrored_imgsz: u32,
 ) -> Result<ValResult> {
     let pair = ViewSet::paired(cfg.imgsz, mirrored_imgsz)?;
-    validate_views(ValModel::from_detector(model), ds, cfg, Some(pair)).map(|(r, _, _)| r)
+    validate_views(ValModel::from_detector(model), ds, cfg, Views::Multi(pair)).map(|(r, _, _)| r)
 }
 
 /// Validate the same images at four sizes, reflecting views two and four.
@@ -247,7 +257,7 @@ pub fn validate_pyramid_detector(
 ) -> Result<ValResult> {
     let views = ViewSet::pyramid(sides)?;
     let cfg = ValConfig { imgsz: sides[0], ..cfg.clone() };
-    validate_views(ValModel::from_detector(model), ds, &cfg, Some(views)).map(|(r, _, _)| r)
+    validate_views(ValModel::from_detector(model), ds, &cfg, Views::Multi(views)).map(|(r, _, _)| r)
 }
 
 /// Evaluate with the learned four-view confidence and edge adjustment. The
@@ -261,7 +271,7 @@ pub fn validate_refined_pyramid_detector(
 ) -> Result<ValResult> {
     let views = ViewSet::refined_pyramid(sides)?;
     let cfg = ValConfig { imgsz: sides[0], ..cfg.clone() };
-    validate_views(ValModel::from_detector(model), ds, &cfg, Some(views)).map(|(r, _, _)| r)
+    validate_views(ValModel::from_detector(model), ds, &cfg, Views::Multi(views)).map(|(r, _, _)| r)
 }
 
 /// Validate with [`crate::Predictor::predict_adaptive_pyramid`]. Returns the
@@ -275,7 +285,8 @@ pub fn validate_adaptive_pyramid_detector(
 ) -> Result<(ValResult, usize)> {
     let views = ViewSet::adaptive_pyramid(sides)?;
     let cfg = ValConfig { imgsz: sides[0], ..cfg.clone() };
-    validate_views(ValModel::from_detector(model), ds, &cfg, Some(views)).map(|(r, _, used)| (r, used[2]))
+    validate_views(ValModel::from_detector(model), ds, &cfg, Views::Multi(views))
+        .map(|(r, _, used)| (r, used[2]))
 }
 
 /// Validate with [crate::Predictor::predict_adaptive_pair]. Counts correspond
@@ -289,7 +300,8 @@ pub fn validate_adaptive_pair_detector(
 ) -> Result<(ValResult, [usize; 3])> {
     let views = ViewSet::adaptive_pair(sides)?;
     let cfg = ValConfig { imgsz: sides[0], ..cfg.clone() };
-    validate_views(ValModel::from_detector(model), ds, &cfg, Some(views)).map(|(r, _, used)| (r, used))
+    validate_views(ValModel::from_detector(model), ds, &cfg, Views::Multi(views))
+        .map(|(r, _, used)| (r, used))
 }
 
 #[cfg(test)]
@@ -302,17 +314,28 @@ fn validate_counted_inner(
     ds: Arc<dyn Dataset>,
     cfg: &ValConfig,
 ) -> Result<(ValResult, usize)> {
-    validate_views(model, ds, cfg, None).map(|(r, pairs, _)| (r, pairs))
+    validate_views(model, ds, cfg, Views::Single).map(|(r, pairs, _)| (r, pairs))
+}
+
+enum Views {
+    Single,
+    Edges,
+    Multi(ViewSet),
 }
 
 fn validate_views(
     model: ValModel<'_>,
     ds: Arc<dyn Dataset>,
     cfg: &ValConfig,
-    views: Option<ViewSet>,
+    mode: Views,
 ) -> Result<(ValResult, usize, [usize; 3])> {
     let t0 = Instant::now();
     check_config_inner(&model, ds.class_names().len(), cfg)?;
+    let (views, edges) = match mode {
+        Views::Single => (None, false),
+        Views::Edges => (None, true),
+        Views::Multi(v) => (Some(v), false),
+    };
     let final_nms = &cfg.nms;
     let view_cfg = views.map(|_| ValConfig { nms: ViewPair::view_nms(final_nms), ..cfg.clone() });
     let cfg = view_cfg.as_ref().unwrap_or(cfg);
@@ -333,7 +356,7 @@ fn validate_views(
     let make_loader = |size, index: usize| {
         let mut config = LoaderConfig::val(cfg.batch, size);
         config.workers = cfg.workers / count + usize::from(index >= count - cfg.workers % count);
-        config.u8_images = !device.is_cpu();
+        config.u8_images = edges || !device.is_cpu();
         if count == 4 {
             config.prefetch_batches = 1;
         }
@@ -378,7 +401,8 @@ fn validate_views(
             }
             Ok(post)
         });
-        let (mut source, dtype) = (crate::train::feed::batch_source(loader.epoch(0), device)?, model.dtype());
+        let mut source = crate::train::feed::batch_source_with_pixels(loader.epoch(0), device, edges)?;
+        let dtype = model.dtype();
         let mut others = extra
             .into_iter()
             .enumerate()
@@ -404,6 +428,7 @@ fn validate_views(
                     return Ok(tx
                         .send(Decoded {
                             images: Outputs::Host(Vec::new()),
+                            edge_pixels: None,
                             aux: DflAuxOutputs::Host(DflAux::default()),
                             nc,
                             mode: head,
@@ -415,6 +440,15 @@ fn validate_views(
                 debug_assert!(staged.is_none());
                 paired::select_pixels(&mut batch, selection)?;
             }
+            let edge_pixels = edges.then(|| {
+                let bytes = std::mem::take(&mut batch.images_u8);
+                if staged.is_none() {
+                    // Same division as the loader's F32 path. GPU batches
+                    // already have an independent staged input.
+                    batch.images = bytes.par_iter().map(|&v| f32::from(v) / 255.).collect();
+                }
+                bytes
+            });
             let x =
                 crate::train::feed::load_batch_tensor(gpu_ctx.as_ref(), device, &mut batch, staged, dtype)?;
             let x = match reflection {
@@ -463,7 +497,7 @@ fn validate_views(
                 Outputs::Device(output.decoded_on_device()?, a)
             };
             drop(det_out);
-            Ok(tx.send(Decoded { images, aux, nc, mode, truths, meta: batch.meta }).is_ok())
+            Ok(tx.send(Decoded { images, edge_pixels, aux, nc, mode, truths, meta: batch.meta }).is_ok())
         };
         'batches: loop {
             let Some(item) = source.next() else {
@@ -561,6 +595,7 @@ fn check_config_inner(model: &ValModel<'_>, classes: usize, cfg: &ValConfig) -> 
 
 struct Decoded {
     images: Outputs,
+    edge_pixels: Option<Vec<u8>>,
     aux: DflAuxOutputs,
     nc: usize,
     mode: HeadMode,
@@ -651,7 +686,7 @@ impl<'a> Post<'a> {
     }
 
     fn add(&mut self, d: Decoded, ds: &dyn Dataset, cfg: &ValConfig) -> Result<()> {
-        let Decoded { images, aux, nc, mode, truths, meta } = d;
+        let Decoded { images, edge_pixels, aux, nc, mode, truths, meta } = d;
         let run_images = |imgs: Vec<(Vec<Xyxy>, Vec<f32>)>, aux: &DflAux| -> Vec<Vec<Detection>> {
             imgs.into_par_iter()
                 .enumerate()
@@ -660,7 +695,7 @@ impl<'a> Post<'a> {
                 })
                 .collect()
         };
-        let dets: Vec<Vec<Detection>> = match images {
+        let mut dets: Vec<Vec<Detection>> = match images {
             Outputs::Host(images) => run_images(images, &aux.download()?),
             Outputs::Device(t, a) => {
                 let (host, aux) = download_with_aux(&[&t], aux)?;
@@ -702,6 +737,17 @@ impl<'a> Post<'a> {
                 })??
             }
         };
+        if let Some(pixels) = edge_pixels {
+            let size = cfg.imgsz as usize;
+            let stride = 3 * size * size;
+            if pixels.len() != dets.len() * stride || meta.len() != dets.len() {
+                return Err(Error::Dataset("edge pixels and detections disagree on batch size".into()));
+            }
+            dets.par_iter_mut()
+                .zip(&meta)
+                .zip(pixels.par_chunks_exact(stride))
+                .for_each(|((ds, m), p)| crate::edges::refine_planar(p, size, m, ds));
+        }
         let mut current = Predicted { dets, meta, truths };
         if let Some((views, nms)) = self.views {
             self.waiting.push(current);

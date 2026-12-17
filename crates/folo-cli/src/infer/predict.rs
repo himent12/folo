@@ -440,6 +440,8 @@ pub fn predict(args: PredictArgs, out: Out) -> Result<(), CliError> {
             }
         } else if let Some(side) = args.paired_imgsz {
             predictor.predict_paired(&img, side)
+        } else if args.refine_edges {
+            predictor.predict_refined_edges(&img)
         } else {
             predictor.predict_with_options(&img, &predict_opts)
         }
@@ -523,7 +525,10 @@ pub fn predict(args: PredictArgs, out: Out) -> Result<(), CliError> {
         "mean_timing": timing_obj(sum.map(|v| v / n)), "first_timing": first.map(timing_obj),
         "seconds": t_all.elapsed().as_secs_f64(), "saved_to": args.save.as_ref().map(record_path),
     });
-    if let Some(side) = args.paired_imgsz {
+    if args.refine_edges {
+        done_rec["refine_edges"] = json!(true);
+        out.human("refined box edges from RGB pixels");
+    } else if let Some(side) = args.paired_imgsz {
         done_rec["paired_imgsz"] = json!(side);
         out.human(format!("paired square views at {imgsz}px and {side}px mirrored"));
     } else if let Some(sides) = pyramid {

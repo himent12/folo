@@ -59,6 +59,46 @@ fn feedback_on_val_and_predict() {
 }
 
 #[test]
+fn one_pass_edges_keep_scores_and_reject_multi_view_flags() {
+    let tiny = tiny_run();
+    let best = tiny.run.join("weights/best.folo");
+    let images = tiny.data.join("images/val");
+    let val = ["val", "--model", s(&best), "--data", s(&tiny.data)];
+    let pred = ["predict", "--model", s(&best), s(&images)];
+    let args = "--imgsz 64 --max-det 8 --conf 0.001";
+    let result = run_ok(&val, &format!("--workers 1 --batch 3 --refine-edges {args}"));
+    assert_eq!(result[0]["refine_edges"], true);
+    let base = run_ok(&pred, args);
+    let refined = run_ok(&pred, &format!("--refine-edges {args}"));
+    assert!(base.last().unwrap().get("refine_edges").is_none());
+    assert_eq!(refined.last().unwrap()["refine_edges"], true);
+    assert_eq!(base.len(), refined.len());
+    for (a, b) in base[..base.len() - 1].iter().zip(&refined) {
+        let before = a["boxes"].as_array().unwrap();
+        let after = b["boxes"].as_array().unwrap();
+        assert_eq!(before.len(), after.len());
+        for (x, y) in before.iter().zip(after) {
+            assert_eq!(x["score"], y["score"]);
+            assert_eq!(x["class"], y["class"]);
+        }
+    }
+    for conflict in [
+        "--paired-imgsz 96",
+        "--pyramid-sizes 64,96,128,160",
+        "--adaptive-pair",
+        "--refine-pyramid",
+        "--adaptive-pyramid",
+    ] {
+        let flags = format!("--refine-edges {conflict}");
+        super::run_err(&pred, &flags, 2, "usage");
+        super::run_err(&val, &flags, 2, "usage");
+    }
+    for conflict in ["--tta", "--no-tta-hflip", "--tile 128", "--tile-overlap 0.2"] {
+        super::run_err(&pred, &format!("--refine-edges {conflict}"), 2, "usage");
+    }
+}
+
+#[test]
 fn paired_views_on_val_and_predict() {
     let tiny = tiny_run();
     let (data, best) = (&tiny.data, tiny.run.join("weights/best.folo"));

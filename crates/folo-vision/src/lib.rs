@@ -39,6 +39,7 @@ pub mod assign;
 pub mod boxes;
 pub mod cocoeval;
 pub mod decode;
+mod edges;
 mod error;
 pub mod eval;
 pub mod export;
