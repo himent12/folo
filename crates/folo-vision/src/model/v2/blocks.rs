@@ -373,7 +373,19 @@ impl FoloBlock {
 
     /// Forward reading concatenated inputs `xs` without materialising `cat(xs)` when fused.
     pub fn forward_cat(&self, xs: &[&Tensor]) -> Result<Tensor> {
-        let y = self.cv1.forward_cat(xs)?;
+        self.finish(self.cv1.forward_cat(xs)?)
+    }
+
+    pub(super) fn forward_upcat(
+        &self,
+        low: &Tensor,
+        skip: &Tensor,
+        detail: Option<&Tensor>,
+    ) -> Result<Tensor> {
+        self.finish(crate::model::blocks::project_neck(&self.cv1, low, skip, detail)?)
+    }
+
+    fn finish(&self, y: Tensor) -> Result<Tensor> {
         let m = self.reps.len();
         let mid_idx = if m >= 3 { Some(m / 2 - 1) } else { None };
         let mut cur = y.narrow(1, self.c_mid, self.c_mid)?;

@@ -19,6 +19,64 @@ fn check_shape_eq(op: &'static str, expected: &[usize], actual: &Shape) -> Resul
     Ok(())
 }
 
+/// Fused projection of a nearest-neighbor doubled grid and one or two skips, with
+/// bias and SiLU. Returns `None` outside the supported inference
+/// layout, when autocast needs to convert F32 inputs, or when a cooperative
+/// F16 kernel has priority.
+pub fn try_project_upcat2x(
+    low: &folo_core::Tensor,
+    skip: &folo_core::Tensor,
+    detail: Option<&folo_core::Tensor>,
+    weight: &folo_core::Tensor,
+    bias: &folo_core::Tensor,
+) -> Result<Option<folo_core::Tensor>> {
+    let dt = low.dtype();
+    let dev = low.device();
+    if folo_core::is_grad_enabled()
+        || dev.is_cpu()
+        || (dt == CoreDType::F32 && folo_core::autocast_dtype() == Some(CoreDType::F16))
+        || !matches!(dt, CoreDType::F16 | CoreDType::F32)
+        || [skip, weight, bias].into_iter().chain(detail).any(|t| t.device() != dev || t.dtype() != dt)
+    {
+        return Ok(None);
+    }
+    let Some(p) = vision::Projection::new(
+        low.dims(),
+        skip.dims(),
+        detail.map(|t| t.dims()),
+        weight.dims(),
+        bias.dims(),
+    ) else {
+        return Ok(None);
+    };
+    let Some(ctx) = super::context_for(dev) else {
+        return Ok(None);
+    };
+    if ctx.summary().vendor != 0x10de
+        || ctx.summary().backend != "Vulkan"
+        || ctx.caps().max_storage_buffers < 6
+        || ctx.caps().max_workgroup_storage < 8256
+        || (dt == CoreDType::F16 && (!ctx.caps().shader_f16 || ctx.tensor_cores()))
+    {
+        return Ok(None);
+    }
+    let [Some(x), Some(s), Some(w), Some(b)] = [low, skip, weight, bias].map(super::dense_buffer) else {
+        return Ok(None);
+    };
+    let d = match detail {
+        Some(t) => {
+            let Some(buf) = super::dense_buffer(t) else {
+                return Ok(None);
+            };
+            Some(buf)
+        }
+        None => None,
+    };
+    let out = ctx.alloc(kdt(dt).bytes(p.out * 4 * p.h * p.w)).core()?;
+    p.run(&ctx, [&x, &s, d.as_ref().unwrap_or(ctx.dummy()), &w, &b, out.raw()], kdt(dt)).core()?;
+    super::tensor_from_buffer(dev, dt, [1, p.out, p.h * 2, p.w * 2], out).map(Some)
+}
+
 /// Average two equal-shaped, contiguous GPU predictions in a single dispatch.
 /// The input views may occupy different offsets in one allocation. Returns
 /// `None` for unsupported layouts, backends, dtypes or gradient recording.

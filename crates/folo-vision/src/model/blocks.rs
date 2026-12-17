@@ -245,6 +245,36 @@ pub struct C3k2 {
     c: usize,
 }
 
+/// First projection of a top-down neck stage. V2 also has a P2 detail tap.
+pub(super) fn project_neck(
+    entry: &ConvBnAct,
+    low: &Tensor,
+    skip: &Tensor,
+    detail: Option<&Tensor>,
+) -> Result<Tensor> {
+    let conv = &entry.conv;
+    if entry.is_fused()
+        && conv.config().params() == folo_core::Conv2dParams::default()
+        && let Some(bias) = &conv.bias
+    {
+        let y = if low.device().is_cpu() && detail.is_none() {
+            folo_core::cpu::try_project_upcat2x(low, skip, &conv.weight, bias, entry.act.unary_op())?
+        } else if low.device().is_gpu() && entry.act == Activation::Silu {
+            folo_gpu::try_project_upcat2x(low, skip, detail, &conv.weight, bias)?
+        } else {
+            None
+        };
+        if let Some(y) = y {
+            return Ok(y);
+        }
+    }
+    let up = low.upsample_nearest2d(2)?;
+    match detail {
+        Some(t) => entry.forward_cat(&[&up, skip, t]),
+        None => entry.forward_cat(&[&up, skip]),
+    }
+}
+
 impl C3k2 {
     /// `C3k2(c1→c2, n, c3k, e)`.
     pub fn new(c1: usize, c2: usize, n: usize, c3k: bool, e: f64, init: &mut Init) -> Self {
@@ -271,16 +301,7 @@ impl C3k2 {
 
     /// Apply the entry projection before expanding the coarse spatial grid, when eligible.
     pub(super) fn forward_upcat(&self, low: &Tensor, skip: &Tensor) -> Result<Tensor> {
-        let conv = &self.cv1.conv;
-        if self.cv1.is_fused()
-            && conv.config().params() == folo_core::Conv2dParams::default()
-            && let Some(bias) = &conv.bias
-            && let Some(y) =
-                folo_core::cpu::try_project_upcat2x(low, skip, &conv.weight, bias, self.cv1.act.unary_op())?
-        {
-            return self.finish(y);
-        }
-        self.forward_cat(&[&low.upsample_nearest2d(2)?, skip])
+        self.finish(project_neck(&self.cv1, low, skip, None)?)
     }
 
     fn finish(&self, y: Tensor) -> Result<Tensor> {

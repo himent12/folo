@@ -509,7 +509,8 @@ impl FoloModel {
                     Ok(t(l + 1, blk.forward_cat(&[a, c])?))
                 }
             };
-        let nano_cpu = self.config.scale == "n" && self.fused && x.device().is_cpu() && !self.is_training();
+        let nano = self.config.scale == "n" && self.fused && !self.is_training();
+        let nano_cpu = nano && x.device().is_cpu();
         // Use identical downsampling during tracing and ordinary inference.
         let down = |layer: &ConvBnAct, x: &Tensor| -> Result<Tensor> {
             let cfg = layer.conv.config();
@@ -536,7 +537,7 @@ impl FoloModel {
         y = t(9, b.sppf.forward(&y)?);
         let x10 = t(10, b.psa.forward(&y)?);
         drop(y);
-        let reuse = !traced && nano_cpu;
+        let reuse = !traced && nano;
         let mut upcat = |l, block: &C3k2, low: &Tensor, skip: &Tensor| {
             if reuse {
                 block.forward_upcat(low, skip)

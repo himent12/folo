@@ -1094,6 +1094,93 @@ by more than that, and both F16 single-view totals rose. The table
 measures one machine and a frozen checkpoint. A different GPU or
 batch size needs its own measurement.
 
+#### Projecting coarse detector features
+
+The two top-down stages of the detector neck double a feature grid, concatenate
+it with higher-resolution features and apply a 1×1 convolution. All four
+children of a coarse cell see the same first channels. For each output channel
+the GPU can accumulate those channels once, copy the F32 accumulator into
+four registers and continue each dot product with its own fine-grid inputs.
+The second Small stage also reads detail features from P2. The shader adds bias
+and applies SiLU after the last input channel, with one final storage conversion.
+
+At an input size of 640×640 this saves `3 × H × W × C_in(coarse) × C_out`
+multiply-adds per stage and avoids writing an expanded input tensor.
+
+| Detector | Coarse grid | Coarse + fine channels | Outputs | MACs saved |
+|---|---:|---:|---:|---:|
+| Nano (v1) | 20×20 | 256 + 128 | 128 | 39,321,600 |
+| Nano (v1) | 40×40 | 128 + 128 | 64 | 39,321,600 |
+| Small (v2) | 20×20 | 384 + 256 | 256 | 117,964,800 |
+| Small (v2) | 40×40 | 256 + 256 + 64 | 128 | 157,286,400 |
+
+`project_upcat2x` assigns 128 threads to 64 output channels and 16 coarse
+sites. Each lane projects two adjacent cells for four channels. A horizontal
+`xxyy` swizzle and two copies of that vector seed the two child rows.
+Coarse rows must have an even width. A partial workgroup zeroes inactive
+loads and keeps every thread at the shared-memory barriers. The 16-channel
+weight and input tiles use 8,256 bytes of workgroup storage.
+
+Automatic selection requires batch one, fused inference without gradient
+recording, NVIDIA Vulkan, dense zero-offset tensors of one dtype and the
+channel layouts above. The coarse grid has 128 to 6,400 sites, with neither
+dimension above 128. F16 requires native shader support and leaves the
+cooperative-matrix route in place when tensor cores are enabled. F32 inputs
+under F16 autocast use the existing concatenated convolution so it can cast
+the inputs and weights. Other unsupported GPU cases also use nearest
+expansion and the existing concatenated projection.
+Training and exported graphs retain their original operations.
+
+`cargo bench -p folo-gpu --bench project` disables tensor cores for this
+comparison and checks every output bit against expansion followed by
+`conv2d_act_cat`. After two warm-up pairs it reports median microseconds
+from nine alternating pairs of 64 calls, with synchronization after each
+group. The unit test checks selected pixels separately with a scalar CPU
+loop and starts both GPU outputs with NaNs to catch missing writes.
+
+##### Colab T4 results
+
+We measured both stages at 640×640 on NVIDIA Vulkan, driver 580.82.07,
+with tensor cores disabled. The table shows microseconds per call.
+All 48 combinations of shape, channel layout and precision in the benchmark
+matched the reference bit for bit, including rectangles and partial tiles.
+
+| Model | Grid | F32 before | F32 after | F16 before | F16 after |
+|---|---:|---:|---:|---:|---:|
+| Nano | 20×20 | 127.01 | 62.93 | 114.43 | 57.51 |
+| Nano | 40×40 | 194.29 | 72.89 | 161.25 | 66.00 |
+| Small | 20×20 | 257.28 | 159.65 | 227.00 | 146.81 |
+| Small | 40×40 | 492.25 | 286.97 | 447.05 | 266.68 |
+
+These two layers account for only part of prediction time. With the
+[published models](BENCHMARKS.md#current-detector-downloads), the complete
+path from decoded RGB pixels to final detections measured as follows.
+Entries are milliseconds per image, taking the median of eight round medians.
+
+| Model | F32 before | F32 after | F16 before | F16 after |
+|---|---:|---:|---:|---:|
+| Nano | 5.144 | 4.956 | 4.745 | 4.595 |
+| Small | 12.695 | 12.438 | 11.986 | 11.780 |
+
+These end-to-end timings predate the rebase onto the RGB edge refinement
+changes. They compare two persistent predictors built with `--profile fast`
+from development trees `025be766d` and `a48bcedf2`. The final revision has
+additional prediction dispatch code and an autocast guard. A change to
+initialization file checks in the second build ran before timing. Both
+ran with `FOLO_GPU_TENSOR_CORES=0`, a square
+640-pixel input, batch one, confidence 0.25, IoU 0.78, SEBF, DFL-Rank and
+a 300-box cap. We used Python's `random.Random(2316).sample` to draw 64
+images from sorted COCO val2017 JPEG paths and decoded them once. After
+32 warm-up calls per process we alternated which process went first in each
+round, starting at image `(13 × round) mod 64` and wrapping through all 64.
+Each call included resizing and postprocessing, with GPU synchronization
+before starting the clock and before stopping it.
+
+In all four configurations, the new path won all eight paired rounds.
+Detection counts and fingerprints of classes, scores and coordinates matched
+in every round. These timings apply to the tested T4 and settings. With
+tensor cores enabled, eligible F16 calls keep the cooperative kernel.
+
 #### What was tried (RTX 4080 SUPER, Vulkan, square SGEMM, GFLOPS)
 
 | Step | 512 | 1024 | 2048 | 4096 |

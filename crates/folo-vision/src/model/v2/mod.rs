@@ -531,14 +531,27 @@ impl FoloV2Model {
         let y = b.sppf.forward(&y)?;
         let (p5, g_scene) = b.hyper.forward_with_scene(&y)?;
 
-        let up11 = p5.upsample_nearest2d(2)?;
-        let td4 = n.td4.forward_cat(&[&up11, &p4])?;
+        let reuse = self.fused
+            && self.config.scale == "s"
+            && x.device().is_gpu()
+            && !folo_core::is_grad_enabled()
+            && !self.is_training();
+        let td4 = if reuse {
+            n.td4.forward_upcat(&p5, &p4, None)?
+        } else {
+            n.td4.forward_cat(&[&p5.upsample_nearest2d(2)?, &p4])?
+        };
         drop(p4);
 
-        let up14 = td4.upsample_nearest2d(2)?;
+        // Preserve the order of the unfused graph during training.
+        let up14 = (!reuse).then(|| td4.upsample_nearest2d(2)).transpose()?;
         let p2_spd = n.p2_proj.forward(&space_to_depth_2x2(&p2)?)?;
         drop(p2);
-        let out3_raw = n.out3.forward_cat(&[&up14, &p3, &p2_spd])?;
+        let out3_raw = if let Some(up) = up14 {
+            n.out3.forward_cat(&[&up, &p3, &p2_spd])?
+        } else {
+            n.out3.forward_upcat(&td4, &p3, Some(&p2_spd))?
+        };
         drop(p3);
         drop(p2_spd);
 

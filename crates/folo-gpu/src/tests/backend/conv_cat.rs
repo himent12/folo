@@ -359,6 +359,35 @@ fn gemm_cat_tile_multiples_bias_strides_and_misuse() {
 }
 
 #[test]
+fn coarse_projection_leaves_f32_autocast_to_the_convolution() {
+    let dev = dev!();
+    if !folo_core::backend::computes_f16(dev) {
+        return;
+    }
+    let _ng = no_grad();
+    let low = on_dev(randn(&[1, 256, 20, 20], 13), dev);
+    let skip = on_dev(randn(&[1, 128, 40, 40], 14), dev);
+    let w = on_dev(randn(&[128, 384, 1, 1], 15), dev);
+    let b = on_dev(randn(&[128], 16), dev);
+    let project = || crate::try_project_upcat2x(&low, &skip, None, &w, &b).unwrap();
+    let ctx = crate::context_for(dev).unwrap();
+    if ctx.summary().vendor == 0x10de
+        && ctx.summary().backend == "Vulkan"
+        && ctx.caps().max_storage_buffers >= 6
+        && ctx.caps().max_workgroup_storage >= 8256
+    {
+        assert_eq!(project().unwrap().dtype(), DType::F32);
+    }
+    let _amp = folo_core::autocast();
+    assert!(project().is_none());
+    let up = low.upsample_nearest2d(2).unwrap();
+    let y =
+        Tensor::conv2d_act_cat(&[&up, &skip], &w, Some(&b), &Conv2dParams::default(), Some(UnaryOp::Silu))
+            .unwrap();
+    assert_eq!(y.dtype(), DType::F16);
+}
+
+#[test]
 fn conv2d_act_and_cat_non_recording_autocast() {
     use folo_core::autocast;
 
