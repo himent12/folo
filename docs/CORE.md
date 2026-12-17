@@ -78,9 +78,16 @@ GEMM driver takes its operands as `&dyn Operand` for the same reason. Keep new k
 ### conv2d forward
 - conv2d (any kernel, stride, padding or dilation, not depthwise) never builds an im2col matrix: the input is copied
   once, zero-padded and split into its stride phases (`cpu/conv/shifted.rs`), so every `(channel, ky, kx)` row of B
-  is a contiguous run of that copy, read in place by a variant of the micro-kernel through a row-pointer table (a few
+  is a contiguous run of that copy, normally read through a row-pointer table (a few
   dropped columns per output row; planes are spaced an odd number of cache lines apart so the rows do not alias in
   L1; stride-2 rows are padded once and both column phases dealt out in one pass).
+- For ungrouped 3×3 stride-two inference on AVX2 with FMA, the worker can copy 16 columns from
+  each shifted row into a contiguous panel, up to 256 rows at a time. It reuses this 16 KiB
+  buffer across the output channels of its tile. This trades one gather for repeated reads
+  across four stride phases. It needs padding and dilation 1, at least 32 input and 64 output
+  channels, 144 or more output sites and a tile covering at least 30 output channels. Shorter
+  tiles keep reading through pointers. Both paths zero-pad the final partial panel, use the
+  same K blocks and apply the bias and activation once.
 - Pointwise convs pack B as a plain copy.
 - Depthwise convs have a direct kernel (`cpu/conv/depthwise/`; at stride 1, the AVX2/FMA path pads the plane once,
   accumulates every output vector's taps in registers, and fuses bias / SiLU in registers — applying other activations
@@ -103,6 +110,46 @@ GEMM driver takes its operands as `&dyn Operand` for the same reason. Keep new k
 - A batch of several images splits the pool between them: only as many images run at once (`lanes`) as their
   shifted-rows copies or unfolded gradients fit in 16 MiB, each lane taking its images one after another, and each
   image's GEMMs get `threads / lanes` threads (work stealing spreads the tiles).
+
+### Reusing stride-two input panels
+
+`cargo bench -p folo-core --bench conv_infer -- small` runs the six ungrouped
+3×3 stride-two convolutions in Small after the RGB stem. For a 640-pixel
+input, their channel pairs are 32→64, 64→128, 128→256, 256→384, 128→128
+and 256→256. The first four halve the spatial dimensions on the way down.
+The last two are the neck's bottom-up joins.
+
+In a paired Colab test on one 2.20 GHz Xeon core with two hardware threads,
+the sum of those six layer medians fell from 126.64 to 94.04 ms with two
+workers and from 138.91 to 106.60 ms with one. At 512 pixels the sums with
+two workers were 79.11 and 60.52 ms. One of those six layers ran slower.
+Each layer used fresh seeded F32 data per round, one untimed call with a
+fingerprint and three timed calls. We alternated which process ran first,
+discarded the first round and pooled the next eight.
+
+| Predictor, two workers | Row pointers, ms | Panels, ms | Faster groups out of 48 |
+|---|---:|---:|---:|
+| Small, 640 square | 410.64 | 366.81 | 40 |
+| Small, 512 square | 252.36 | 221.18 | 44 |
+| Small, 512 rectangular | 194.01 | 175.91 | 45 |
+| Small, 480 rectangular | 189.76 | 169.87 | 46 |
+| Nano, 640 square | 141.66 | 137.79 | 40 |
+| Nano, 640 rectangular | 107.94 | 104.61 | 35 |
+
+We timed each [published detector](BENCHMARKS.md#current-detector-downloads)
+from decoded RGB to host boxes at batch one, F32, confidence 0.25, IoU 0.78,
+SEBF, DFL-Rank, RGB edge refinement and a 300-box limit. Each process warmed
+up for 12 calls. The two processes took turns going first in groups of four
+images, cycling through the same 64 COCO photographs three times. Times are
+medians of all 192 calls. Wins compare group medians. All 288 pairs of group
+fingerprints agreed on the class, score and coordinates of every returned box.
+
+The timing builds used the `fast` Cargo profile with the same edge sampler.
+The source trees were `6b4f03ef5424` and `7e91806e8e16`. The final gather
+uses array chunks in place of exact-length slice chunks after a lint fix.
+These timings describe the measured CPU and builds. Thread count, cache
+size and the number of output channels sharing the gather can all affect
+the result.
 
 ### Winograd F(2x2, 3x3)
 - The fused entry points (`conv2d_act`, `conv2d_act_cat`: nothing is recorded) run dense 3x3 stride-1 convs with at

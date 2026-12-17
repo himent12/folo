@@ -2,7 +2,7 @@
 //! `cargo bench -p folo-core --bench conv_infer`.
 //!
 //! `RAYON_NUM_THREADS` sets the pool; `FOLO_BENCH_BUDGET_MS` (default 150) the time per shape; an argument filters
-//! shapes by group name (`stem`, `k3s1`, `k3s2`, `1x1`, `dw`).
+//! shapes by group name (`stem`, `k3s1`, `k3s2`, `1x1`, `dw`). Pass `small` for Small's six stride-two layers.
 
 use std::time::{Duration, Instant};
 
@@ -42,6 +42,13 @@ const SHAPES: &[Shape] = &[
     ("dw", 256, 256, 3, 1, 20, 256, 1),
 ];
 
+#[rustfmt::skip]
+const SMALL: &[Shape] = &[
+    ("small", 32, 64, 3, 2, 320, 1, 1),   ("small", 64, 128, 3, 2, 160, 1, 1),
+    ("small", 128, 256, 3, 2, 80, 1, 1),  ("small", 256, 384, 3, 2, 40, 1, 1),
+    ("small", 128, 128, 3, 2, 80, 1, 1),  ("small", 256, 256, 3, 2, 40, 1, 1),
+];
+
 fn time(budget: Duration, mut f: impl FnMut()) -> (f64, f64) {
     (0..3).for_each(|_| f());
     let (mut t, start) = (Vec::new(), Instant::now());
@@ -64,13 +71,15 @@ fn run() {
         std::env::var("FOLO_BENCH_BUDGET_MS").ok().and_then(|s| s.parse().ok()).unwrap_or(150),
     );
     let threads = rayon::current_num_threads();
-    println!("conv_infer: folo-n inference convs, {threads} threads, fused bias + SiLU, medians");
+    let small = filter.as_deref() == Some("small");
+    let (name, shapes) = if small { ("folo-s", SMALL) } else { ("folo-n", SHAPES) };
+    println!("conv_infer: {name} inference convs, {threads} threads, fused bias + SiLU, medians");
     println!(
         "{:<6} {:>28} {:>6} {:>9} {:>9} {:>10} {:>9}",
         "group", "shape", "calls", "ms", "GF/s", "GF/s/thr", "min ms"
     );
     let (_g, mut rng, mut groups) = (no_grad(), Rng::seed(3), Vec::<(&str, f64, f64, f64)>::new());
-    for &(group, c, o, k, s, hw, gr, calls) in SHAPES {
+    for &(group, c, o, k, s, hw, gr, calls) in shapes {
         if filter.as_ref().is_some_and(|f| f != group) {
             continue;
         }

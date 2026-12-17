@@ -73,6 +73,7 @@ method. `src/autograd.rs` only walks the graph.
 ```text
 cargo test -p folo-core                       # unit tests in src/, tests/*.rs and the doctests; no GPU needed
 cargo bench -p folo-core --bench gemm         # also: conv, conv_infer, conv_wgrad, index, q8_infer, elementwise, pool
+cargo bench -p folo-core --bench conv_infer -- small  # six 3×3 stride-two convolutions at 640 px
 ```
 
 Nothing in this crate is `#[ignore]`d. The GPU backend is checked against this crate's CPU backend in folo-gpu's own

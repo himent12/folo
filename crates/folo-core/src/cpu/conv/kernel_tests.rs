@@ -304,6 +304,37 @@ fn fused_conv_is_bitwise_im2col_gemm_plus_row_epilogue() {
 }
 
 #[test]
+fn stride_two_panels_match_shifted_rows_across_workers() {
+    // With 13 output rows, padded widths 15 and 16 end in a partial and a full NR panel.
+    // Both cases have a partial MR tile, multiple KC blocks and dropped columns.
+    for (c, w) in [(33, 27), (64, 30)] {
+        let g = geom(1, c, [25, w], 65, [3, 3], iso(2, 1, 1, 1));
+        let (x, wt) = case_data(3, &g);
+        let bias = data(g.o, 4);
+        let run = || {
+            let mut out = vec![f32::NAN; g.o * g.ohw()];
+            conv2d_forward(&x, &wt, &mut out, &g, false, epi(Some(&bias), Some(UnaryOp::Silu)));
+            assert!(out.iter().all(|v| v.is_finite()));
+            bits(&out)
+        };
+        let reference = crate::with_grad(|| {
+            assert!(!g.pack_shifted_panels());
+            run()
+        });
+        for threads in [1, 4] {
+            let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap();
+            let got = pool.install(|| {
+                let _guard = crate::no_grad();
+                #[cfg(target_arch = "x86_64")]
+                assert_eq!(g.pack_shifted_panels(), crate::cpu::has_avx2_fma());
+                run()
+            });
+            assert_eq!(got, reference, "width={w} threads={threads}");
+        }
+    }
+}
+
+#[test]
 fn image_scratch_budget_does_not_change_results() {
     let conv_bits = |g: &ConvGeom| {
         let (x, wt, gy) =

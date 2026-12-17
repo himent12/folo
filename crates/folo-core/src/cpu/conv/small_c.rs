@@ -416,7 +416,7 @@ mod small_c_tests {
                 g.o,
                 kdim,
                 &Strided::lhs(wt, 0, kdim, 1),
-                &RowPtrs { rows: &sr.rows, n: sr.n },
+                &RowPtrs { rows: &sr.rows, n: sr.n, pack: false },
                 out_img,
                 sr.map,
                 rayon::current_num_threads(),

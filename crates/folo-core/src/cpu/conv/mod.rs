@@ -84,6 +84,26 @@ impl ConvGeom {
     fn is_depthwise(&self) -> bool {
         self.p.groups == self.c && self.p.groups > 1
     }
+
+    /// Stride two spreads adjacent taps across four phase planes. Gather a small panel once
+    /// instead of chasing those pointers again for every six output channels.
+    fn pack_shifted_panels(&self) -> bool {
+        #[cfg(target_arch = "x86_64")]
+        {
+            self.p.stride == [2, 2]
+                && self.p.padding == [1, 1]
+                && self.p.dilation == [1, 1]
+                && self.p.groups == 1
+                && (self.kh, self.kw) == (3, 3)
+                && self.c >= 32
+                && self.o >= 64
+                && self.ohw() >= 144
+                && super::has_avx2_fma()
+                && !crate::is_grad_enabled()
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        false
+    }
 }
 
 /// One part of a conv input: `c` channels whose plane `(img, ci)` is `data[offset + img * img_stride + ci * h * w..]`.
@@ -222,6 +242,8 @@ pub(crate) fn conv2d_forward_parts(
     }
     let (cg, og, kdim, ohw, hw) = (g.cg(), g.og(), g.kdim(), g.ohw(), g.h * g.w);
     let scratch = if !accumulate && !g.is_pointwise() { shifted_scratch(g) } else { 0 };
+    // Read the thread-local grad mode before splitting images across Rayon workers.
+    let pack = !accumulate && g.pack_shifted_panels();
     for_each_image(out, g.o * ohw, g.n, scratch, |img, out_img, threads| {
         let planes = x.planes(img, hw);
         for grp in 0..g.p.groups {
@@ -231,7 +253,8 @@ pub(crate) fn conv2d_forward_parts(
             let rows = epi.map(|e| e.rows_from(grp * og));
             if !accumulate && !g.is_pointwise() {
                 let sr = ShiftedRows::new(planes, g, threads > 1);
-                gemm_rows(og, kdim, &a, &RowPtrs { rows: &sr.rows, n: sr.n }, c, sr.map, threads, rows);
+                let b = RowPtrs { rows: &sr.rows, n: sr.n, pack };
+                gemm_rows(og, kdim, &a, &b, c, sr.map, threads, rows);
                 super::recycle(sr.buf);
             } else if g.is_pointwise() {
                 gemm_ex(og, ohw, kdim, &a, &PlaneRows { planes }, c, ohw, accumulate, threads, rows);

@@ -1,5 +1,5 @@
-//! GEMM with a B read in place through row pointers ([`gemm_rows`], the shifted-rows convolution's B, never
-//! packed): the 6x16 micro-kernels reading B rows through pointers, and the tiled driver.
+//! GEMM over shifted convolution rows. Read B through row pointers, or gather one KC × NR panel for reuse
+//! across the output channels of a tile.
 
 use super::arows::arows_kernel;
 use super::blocked::{lhs_superblock_k, run_lhs_superblocks, with_aligned_scratch, zero_and_epi};
@@ -91,6 +91,8 @@ define_microkernel!(
 pub(crate) struct RowPtrs<'a> {
     pub rows: &'a [*const f32],
     pub n: usize,
+    /// Reuse contiguous B panels when the tile has enough output rows to amortize the gather.
+    pub pack: bool,
 }
 
 // SAFETY: the pointers are only read, and the caller of `gemm_rows` keeps the data alive and unmodified.
@@ -104,7 +106,27 @@ pub(crate) struct ColumnMap {
     pub ow: usize,
 }
 
-/// `out = A * B` for an `m x k` A and a `k x n` B given by row pointers (read in place, never packed), with
+/// The caller must supply one pointer per panel row, readable through column `j + nr - 1`
+/// without overlapping the destination. Keep the common copy at a constant width.
+#[inline]
+unsafe fn gather(rows: &[*const f32], j: usize, nr: usize, panel: &mut [f32]) {
+    debug_assert_eq!(panel.len(), rows.len() * NR);
+    let pairs = panel.as_chunks_mut::<NR>().0.iter_mut().zip(rows);
+    if nr == NR {
+        for (dst, &r) in pairs {
+            // SAFETY: each row has NR readable floats at j.
+            dst.copy_from_slice(unsafe { std::slice::from_raw_parts(r.add(j), NR) });
+        }
+    } else {
+        for (dst, &r) in pairs {
+            // SAFETY: the last row segment has nr readable floats at j.
+            dst[..nr].copy_from_slice(unsafe { std::slice::from_raw_parts(r.add(j), nr) });
+            dst[nr..].fill(0.0);
+        }
+    }
+}
+
+/// `out = A * B` for an `m x k` A and a `k x n` B given by row pointers, with
 /// C's columns mapped into `out` (row stride `map.ow * (n / map.wp)`) by `map`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn gemm_rows<A: Operand>(
@@ -138,9 +160,12 @@ pub(crate) fn gemm_rows<A: Operand>(
     run_lhs_superblocks(m, n, 0..k, a, threads, |sb, i0, i1, j0, j1| {
         let (th, tw) = (i1 - i0, j1 - j0);
         let (b, optr, cbase) = (b, &optr, &cbase);
-        let edge_len = if tw.is_multiple_of(NR) { 0 } else { KC.min(sb.ksz) * NR };
+        // Packing a panel is only worthwhile when several micro-kernels read it. A row split can
+        // make this tile much shorter than the original convolution's channel count.
+        let pack = b.pack && th >= 5 * MR;
+        let panel_len = if pack || !tw.is_multiple_of(NR) { KC.min(sb.ksz) * NR } else { 0 };
         let run = |ct: *mut f32, ldc: usize| {
-            with_aligned_scratch(edge_len, |edge| {
+            with_aligned_scratch(panel_len, |panel| {
                 let mut kb = 0;
                 while kb < sb.ksz {
                     let kc = KC.min(sb.ksz - kb);
@@ -150,37 +175,34 @@ pub(crate) fn gemm_rows<A: Operand>(
                     let mut j = j0;
                     while j < j1 {
                         let nr = NR.min(j1 - j);
-                        if nr < NR {
-                            debug_assert!(edge.len() >= kc * NR);
-                            for (p, r) in rows.iter().enumerate() {
-                                // SAFETY: row `r` is readable for `n` floats and `j + nr <= n`.
-                                let src = unsafe { std::slice::from_raw_parts(r.add(j), nr) };
-                                edge[p * NR..p * NR + nr].copy_from_slice(src);
-                                edge[p * NR + nr..(p + 1) * NR].fill(0.0);
-                            }
+                        let in_place = nr == NR && !pack;
+                        if !in_place {
+                            // SAFETY: each row covers n floats, j + nr <= n and panel is separate scratch.
+                            unsafe { gather(rows, j, nr, &mut panel[..kc * NR]) };
                         }
                         let mut i = i0;
                         while i < i1 {
                             let mr = MR.min(i1 - i);
                             let re = reg.filter(|_| finished).map(|e| e.kernel_rows(i, mr));
                             let re = re.as_ref();
-                            // SAFETY: full panels read `rows[p] + j..j + NR`; ragged reads `edge`; tile owned.
+                            // SAFETY: in-place reads cover NR valid columns. Gathered panels have kc × NR
+                            // initialized floats, including padding in the last column tile. Tile owned.
                             unsafe {
                                 let cp = ct.add((i - i0) * ldc + (j - j0));
                                 if let Some(ar) = sb.ain {
                                     let ap = ar.panel(i, mr, sb.s0 + kb);
-                                    if nr == NR {
+                                    if in_place {
                                         rakern(kc, &ap, rows.as_ptr(), j, cp, ldc, mr, acc, re);
                                     } else {
-                                        akern(kc, &ap, edge.as_ptr(), cp, ldc, mr, nr, acc, re);
+                                        akern(kc, &ap, panel.as_ptr(), cp, ldc, mr, nr, acc, re);
                                     }
                                 } else {
                                     let ap = &sb.pa[(i / MR) * MR * sb.ksz + kb * MR..];
                                     debug_assert!(ap.len() >= kc * MR);
-                                    if nr == NR {
+                                    if in_place {
                                         rkern(kc, ap.as_ptr(), rows.as_ptr(), j, cp, ldc, mr, acc, re);
                                     } else {
-                                        kern(kc, ap.as_ptr(), edge.as_ptr(), cp, ldc, mr, nr, acc, re);
+                                        kern(kc, ap.as_ptr(), panel.as_ptr(), cp, ldc, mr, nr, acc, re);
                                     }
                                 }
                             }
