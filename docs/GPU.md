@@ -1094,6 +1094,48 @@ by more than that, and both F16 single-view totals rose. The table
 measures one machine and a frozen checkpoint. A different GPU or
 batch size needs its own measurement.
 
+#### Projecting coarse detector features
+
+The two top-down stages of the detector neck double a feature grid, concatenate
+it with higher-resolution features and apply a 1×1 convolution. All four
+children of a coarse cell see the same first channels. For each output channel
+the GPU can accumulate those channels once, copy the F32 accumulator into
+four registers and continue each dot product with its own fine-grid inputs.
+The second Small stage also reads detail features from P2. The shader adds bias
+and applies SiLU after the last input channel, with one final storage conversion.
+
+At an input size of 640×640 this saves `3 × H × W × C_in(coarse) × C_out`
+multiply-adds per stage and avoids writing an expanded input tensor.
+
+| Detector | Coarse grid | Coarse + fine channels | Outputs | MACs saved |
+|---|---:|---:|---:|---:|
+| Nano (v1) | 20×20 | 256 + 128 | 128 | 39,321,600 |
+| Nano (v1) | 40×40 | 128 + 128 | 64 | 39,321,600 |
+| Small (v2) | 20×20 | 384 + 256 | 256 | 117,964,800 |
+| Small (v2) | 40×40 | 256 + 256 + 64 | 128 | 157,286,400 |
+
+`project_upcat2x` assigns 128 threads to 64 output channels and 16 coarse
+sites. Each lane projects two adjacent cells for four channels. A horizontal
+`xxyy` swizzle and two copies of that vector seed the two child rows.
+Coarse rows must have an even width. A partial workgroup zeroes inactive
+loads and keeps every thread at the shared-memory barriers. The 16-channel
+weight and input tiles use 8,256 bytes of workgroup storage.
+
+Automatic selection requires batch one, fused inference without gradient
+recording, NVIDIA Vulkan, dense zero-offset tensors of one dtype and the
+channel layouts above. The coarse grid has 128 to 6,400 sites, with neither
+dimension above 128. F16 requires native shader support and leaves the
+cooperative-matrix route in place when tensor cores are enabled. Other GPU
+cases use nearest expansion and the existing concatenated projection.
+Training and exported graphs retain their original operations.
+
+`cargo bench -p folo-gpu --bench project` disables tensor cores for this
+comparison and checks every output bit against expansion followed by
+`conv2d_act_cat`. After two warm-up pairs it reports median microseconds
+from nine alternating pairs of 64 calls, with synchronization after each
+group. The unit test checks selected pixels separately with a scalar CPU
+loop and starts both GPU outputs with NaNs to catch missing writes.
+
 #### What was tried (RTX 4080 SUPER, Vulkan, square SGEMM, GFLOPS)
 
 | Step | 512 | 1024 | 2048 | 4096 |

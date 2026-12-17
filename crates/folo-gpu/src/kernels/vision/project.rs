@@ -146,6 +146,32 @@ mod tests {
     use crate::kernels::layout::upsample_nearest2d;
     use crate::tests::{Rng, draw, f16_dtypes, private_gpu, upload_tensor};
 
+    // Independent indexing check. Cross a coarse pixel boundary, the first
+    // workgroup boundary and the final partial tile in both spatial axes.
+    fn check_pixels(p: &Projection, inputs: [&[f32]; 5], y: &[f32], tol: f32) {
+        let [x, skip, detail, weights, bias] = inputs;
+        let a = p.h * p.w;
+        let k = p.lo + p.hi + p.detail;
+        for o in [0, 1, 63, p.out - 1] {
+            for r in [0, 1, 2, 2 * p.h - 1] {
+                for col in [0, 1, 2, 2 * p.w - 1] {
+                    let coarse = (r / 2) * p.w + col / 2;
+                    let fine = r * 2 * p.w + col;
+                    let values = x[coarse..]
+                        .iter()
+                        .step_by(a)
+                        .chain(skip[fine..].iter().step_by(4 * a))
+                        .chain(detail.iter().skip(fine).step_by(4 * a));
+                    let w = &weights[o * k..(o + 1) * k];
+                    let z = values.zip(w).fold(0., |s, (v, t)| v.mul_add(*t, s)) + bias[o];
+                    let want = z / (1. + (-z).exp());
+                    let got = y[o * 4 * a + fine];
+                    assert!((want - got).abs() <= tol, "channel {o}, ({r}, {col}): {got} != {want}");
+                }
+            }
+        }
+    }
+
     #[test]
     fn only_measured_neck_pairs() {
         let valid = |l, h, w| {
@@ -204,12 +230,14 @@ mod tests {
                     &[out],
                 )
                 .unwrap();
-                let mut input = |n| upload_tensor(&ctx, &draw(&mut rng, n, 0.15, dt), dt);
-                let x = input(lo * a);
-                let skip = input(hi * 4 * a);
-                let extra = (detail > 0).then(|| input(detail * 4 * a));
-                let wt = input(out * k);
-                let bias = input(out);
+                let data = [lo * a, hi * 4 * a, detail * 4 * a, out * k, out]
+                    .map(|n| draw(&mut rng, n, 0.15, dt));
+                let input = |i: usize| upload_tensor(&ctx, &data[i], dt);
+                let x = input(0);
+                let skip = input(1);
+                let extra = (detail > 0).then(|| input(2));
+                let wt = input(3);
+                let bias = input(4);
                 let poison = vec![f32::NAN; out * 4 * a];
                 let y = upload_tensor(&ctx, &poison, dt);
                 p.run(
@@ -245,6 +273,7 @@ mod tests {
                 gemm_cat(&ctx, &d, wt.raw(), &parts, Some(bias.raw()), z.raw(), None).unwrap();
                 let strict = ctx.summary().vendor == 0x10de && ctx.summary().backend == "Vulkan";
                 let tol = if dt == DType::F16 { 0.001 } else { 2e-6 };
+                check_pixels(&p, data.each_ref().map(Vec::as_slice), &actual, tol);
                 for (r, s) in actual.into_iter().zip(z.to_vec().unwrap()) {
                     assert!(
                         (r - s).abs() <= tol && (!strict || r.to_bits() == s.to_bits()),
