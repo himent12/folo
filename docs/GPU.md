@@ -23,6 +23,7 @@ The kernel layer sees neither a `GpuTensor` nor a folo-core tensor: both front e
   and DX12 also lacks `shader-f16`.
   - `FOLO_GPU_ADAPTER=<index | name substring>` picks an adapter (`FOLO_GPU_ADAPTER=1`, `FOLO_GPU_ADAPTER=4080`).
   - `FOLO_GPU_BACKEND=vulkan,dx12,metal,webgpu` restricts the backends.
+  - [`FOLO_GPU_LOW_MEMORY=1`](#lower-gpu-memory-use) asks wgpu to favor lower memory use.
   - `FOLO_GPU_NO_F16=1` turns the f16 kernels off even when the adapter supports them.
   - `FOLO_GPU_TENSOR_CORES=1` (or `GpuOptions::tensor_cores`, `folo_gpu::request_tensor_cores()`, the CLI's
     `--tensor-cores`) runs the f16 GEMMs and convolutions on tensor cores; see [Tensor cores](#tensor-cores-cooperative-matrices).
@@ -146,6 +147,62 @@ Reusing a buffer while earlier, unsubmitted work still reads it is safe. All wor
 order, and wgpu puts barriers between dispatches that touch the same buffer. The one exception is
 `Queue::write_buffer`, which runs before the next submission's commands. That is why every upload first submits
 the open batch.
+
+### Lower GPU memory use
+
+For a small batch or a shared GPU, try `FOLO_GPU_LOW_MEMORY=1` before creating
+the first GPU context. For example, on Linux run
+
+```sh
+FOLO_GPU_LOW_MEMORY=1 folo predict --model folo-s --device gpu:0 image.jpg
+```
+
+This requests wgpu's `MemoryUsage` policy for each new device. Leave the variable
+unset or set it to `0` to keep the default `Performance` policy. Restart a running
+service to change the policy of its shared device. Backends can ignore the hint.
+
+On Vulkan, smaller backing allocations can reduce unused space around tensors.
+FOLO still uses the same weights, precision, kernels, buffer pool and soft limit.
+The hint sets no hard cap. A larger batch can require more allocations, so
+measure peak device memory and latency on your workload.
+
+On a Google Colab Tesla T4 the hint lowered peak GPU process memory in all
+eight cases below. Nano at batch one in FP32 saved 128 MiB. Small saved
+232 MiB. All paired detection counts and fingerprints matched. The largest
+relative change in median latency was a 1.0% increase for Nano in FP16
+at batch one.
+
+| Model | Precision | Batch | Default MiB | Low memory MiB | Default ms/batch | Low memory ms/batch |
+|---|---|---:|---:|---:|---:|---:|
+| Nano | FP32 | 1 | 203 | 75 | 5.024 | 5.027 |
+| Small | FP32 | 1 | 466 | 234 | 12.331 | 12.261 |
+| Nano | FP16 | 1 | 206 | 78 | 3.749 | 3.788 |
+| Small | FP16 | 1 | 212 | 156 | 6.143 | 6.131 |
+| Nano | FP32 | 8 | 460 | 436 | 33.333 | 33.285 |
+| Small | FP32 | 8 | 978 | 858 | 83.601 | 83.385 |
+| Nano | FP16 | 8 | 462 | 214 | 13.810 | 13.798 |
+| Small | FP16 | 8 | 724 | 484 | 29.857 | 29.816 |
+
+We compared both wgpu policies in the same experimental binary, built
+from tree `123bd4729` with a device allocation selector. It predates the
+final CPU snapshot and GPU autocast changes. We used the [published
+detectors and the same 64 COCO images](notes/colab-detection.md#what-a-prediction-costs)
+at square 640, with Vulkan, driver 580.82.07 and tensor cores enabled
+for eligible FP16 operations. The predictor used SEBF, DFL-Rank, IoU 0.78,
+confidence 0.25 and at most 300 detections.
+
+We sampled process memory with NVML about every 10 ms, taking the higher
+peak from two fresh processes running 16 calls each. Sampling may miss
+brief spikes. The separate timing runs measured decoded RGB to host boxes,
+with device synchronization. Batch one used 24 warm-ups and eight rounds
+of 64 timed calls per policy. Batch eight used 10 warm-ups and eight rounds
+of 24. The order alternated each round. The table gives pooled medians.
+After timing we hashed the counts, classes and F32 bits of every returned
+score and coordinate. To compare policies on another device, run the
+[trained GPU benchmark](../crates/folo-vision/benches/gpu_trained.rs)
+in separate processes with `FOLO_GPU_LOW_MEMORY=0` and `1`, and monitor
+GPU process memory externally. The benchmark's default prediction
+settings differ from this experiment.
 
 ### Command batching
 

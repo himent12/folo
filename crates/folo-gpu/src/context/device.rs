@@ -312,6 +312,8 @@ impl GpuContext {
                     false
                 }
             };
+        // Keep the same allocation policy if the cooperative-matrix request needs a retry.
+        let low_memory = env_flag(super::ENV_LOW_MEMORY);
         let request = |features, coop| {
             adapter.request_device(&wgpu::DeviceDescriptor {
                 label: Some("folo-gpu"),
@@ -322,7 +324,11 @@ impl GpuContext {
                 } else {
                     wgpu::ExperimentalFeatures::disabled()
                 },
-                memory_hints: wgpu::MemoryHints::Performance,
+                memory_hints: if low_memory {
+                    wgpu::MemoryHints::MemoryUsage
+                } else {
+                    wgpu::MemoryHints::Performance
+                },
                 trace: wgpu::Trace::Off,
             })
         };
