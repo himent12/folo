@@ -140,3 +140,38 @@ metric in points. File size includes all metadata and tables.
 The smaller profile saves 76.4% of file bytes and loses 0.71 AP, computed
 from the unrounded scores. Loading the model expands its weights to the
 ordinary inference layout.
+
+## One file for inference and transfer
+
+Run [initialize.py](initialize.py) on the packed file and the original
+unfused F32 weights used to create it. Both inputs must describe the same
+classes and architecture. The comparison applies FOLO's model defaults
+when older files omit fields such as BatchNorm epsilon or momentum.
+The output works with both `predict --model`
+and `train --weights`. It starts a new run with fresh optimizer state.
+
+```sh
+python bench/lut/initialize.py "$OUT/packed.folo" "$SOURCE" "$OUT/start.folo"
+folo export --model "$OUT/start.folo" --format folo-f16 --output "$OUT/check.folo"
+```
+
+The algorithm preserves each decoded convolution's weight `W` and bias
+`b`. For WS-QARep the entire kernel goes on the 3×3 branch. Initialize
+the three smaller branches and any identity scale to zero. The
+[storage format](../../docs/FORMAT.md#training-initializers) lets each
+of those smaller branches take zero payload bytes.
+
+For BatchNorm the folded gain is `γ / sqrt(v + ε)` and the shift is
+`β − μ × gain`. Set the file's `ε` to `2^-10`. Search the positive
+finite F16 variances for ones whose square root after adding `ε` is
+exactly representable in F16. Pick the root nearest the original
+absolute gain parameter. This gives unit gain when folded in F32.
+Choose a half-precision mean near the original offset minus `b` and
+retain it only if `β = μ + b` survives the cast and `β − μ = b`.
+The fallback `μ = 0` always works for finite F16 biases.
+
+The original decomposition into branches and the training statistics
+cannot be recovered from a fused kernel. This initialization preserves
+the represented inference function. A new training run uses the target
+architecture's normalization settings and updates the statistics from
+its batches. Validate on the intended data after fine-tuning.

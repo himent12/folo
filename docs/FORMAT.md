@@ -73,7 +73,7 @@ All values are strings; structured values are JSON encoded into a string.
 | `folo.metrics` | no | JSON object: for detection, best validation metrics `{ "map50", "map50_95", "precision", "recall", "best_f1_conf"? }` (`best_f1_conf`: the confidence precision and recall are taken at, docs/METRICS.md; absent in files written before it); for non-detection tasks, any JSON object (non-object JSON values are rejected) |
 | `folo.amp` | checkpoint, if `folo.train` has `"amp": true` | JSON: the loss scaler of a mixed-precision run (docs/MODEL.md §8.8), `{ "scale": 16384.0, "growth_factor": 2.0, "backoff_factor": 0.5, "growth_interval": 2000, "growth_tracker": <finite steps since the last growth or backoff, below growth_interval>, "skipped_steps": <steps skipped for overflow in the run>, "skip_streak": <steps skipped in a row up to now, at most skipped_steps> }`. `scale` lies in `[2^-126, 2^126]` (it and its inverse are normal f32 values). Every scale the default factors reach from `2^16` is a power of two, so the number round-trips exactly and a resume continues bit-exactly, including a run of skipped steps that spans the checkpoint (it still fails at the trainer's limit). A mixed-precision checkpoint without it does not resume |
 | `folo.best` | checkpoint | JSON: early-stopping state `{ "epoch": <best epoch, -1 if none>, "fitness": <best fitness, null if none> }`, see docs/MODEL.md (validation schedule) |
-| `folo.packing` | no | `lut1` for [packed detector weights](#packed-detector-weights). Omit for ordinary files |
+| `folo.packing` | no | `lut1` or `lut1-init` for [packed detector weights](#packed-detector-weights). Omit for ordinary files |
 | `folo.quant` | no | JSON: the int8 calibration `folo quantize` stores in a fused `f32` weights file (docs/MODEL.md §9.6): `{ "version": 2, "method": { "kind": "percentile", "p": 0.0001 } \| { "kind": "min_max" } \| { "kind": "mse" }, "images": <calibration images>, "ranges": { "<boundary>": [lo, hi], ... }, "channel_ranges": { "<boundary>": [[lo, hi], ...], ... }?, "u8_stem": true, "f32_convs": ["<conv>", ...], "weights": "<fingerprint>"? }`. `version` defaults to `1` when absent; `folo quantize` / `Calibrator::finish` writes `version: 2`, and readers accept `1..=2` and reject any version outside that range (including `0` and unsupported future versions). `channel_ranges` (omitted when empty) and `u8_stem` (default `false` when absent; `true` from `Calibrator::finish`) are honoured whenever present in either version (missing `channel_ranges` entries fall back to per-tensor `ranges`); only per-part concat scale decoupling is gated on `version >= 2`. A boundary is named by its layer's tensor prefix (`backbone.stem`, `backbone.stage2.cv1`, `neck.out4.cv2`, `backbone.psa.block0.attn.proj.in`, ...); `min_max` is the CLI's `--method minmax`; `f32_convs` (default `[]` when absent) lists convs kept in `f32` (`folo quantize` / `calibrate_sample` selects them via `Calibration::with_sensitivity_f32` and `SensitivityPolicy::default()`, while `calibrate` / `Calibrator::finish` leave it empty); `weights` is a 64-bit FNV-1a hex fingerprint of the fused tensors (names, shapes, dtypes, `f32` bits) the ranges were measured on, and a reader refuses the calibration for other tensors. Rewrites keep it like any unknown key, so a file whose weights a tool changes must be quantised again |
 | `folo.created` | no | RFC 3339 timestamp |
 | `folo.version` | no | FOLO version that wrote the file |
@@ -126,9 +126,11 @@ Unified FOLO-Omni (`FoloOmniModel`, [OMNI.md](OMNI.md)) weights and checkpoints 
 
 ## Packed detector weights
 
-The optional `folo.packing` metadata key selects `lut1`. This is a storage
-encoding for native fused detection weights. It requires `folo.kind=weights`,
-`folo.fused=true` and `folo.dtype=F16`. The task is absent or `detect`.
+The optional `folo.packing` metadata key selects a storage encoding for
+native detection weights. Both versions require `folo.kind=weights`
+and `folo.dtype=F16`. The task is absent or `detect`. Use `lut1` for
+fused inference weights (`folo.fused=true`) or `lut1-init` for
+[unfused weights](#training-initializers) (`folo.fused` absent or false).
 Checkpoints, plain imports, other tasks, `folo.quant` calibration and unknown
 packing versions are rejected. Ordinary files without a marker use the
 standard dtype rules, including for `U8` tensors.
@@ -176,6 +178,27 @@ parameter count and device storage are separate measurements.
 
 The [calibration recipe](../bench/lut/README.md) fits tables and scales
 with unlabeled training images.
+
+### Training initializers
+
+`lut1-init` uses the same block format and lets one download support both
+inference and transfer. It includes the actual BatchNorm tensors. The
+model loads in the ordinary unfused layout. Training can update every
+branch and exporting writes ordinary dense weights.
+
+In addition to `*.weight`, an initializer can pack the `*.w3x3` branch of
+a WS-QARep block. Its packed header must specify `[O,I,3,3]` even if
+all sibling branches use dense storage. A sibling `*.w1x1`, `*.w1x3` or `*.w3x1` may be a U8
+vector of length zero. Each such entry represents a zero F16 tensor whose
+channel counts come from the same block's decoded `*.w3x3` of shape
+`[O,I,3,3]`. Both channel counts must be positive. The suffix gives the
+spatial dimensions. All three zero branches combined have at most seven
+ninths of that kernel's element count. The entries still need distinct
+names in the header, and empty strips alone do not count as a packed
+weight. An optional `gamma_id` uses ordinary F16 storage.
+
+See the [initializer recipe](../bench/lut/README.md#one-file-for-inference-and-transfer)
+for the BatchNorm identity and checks on the folded detector.
 
 ## Tensor namespaces
 Every tensor name falls into exactly one namespace, decided by its first dotted segment:
