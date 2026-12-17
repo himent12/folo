@@ -28,8 +28,12 @@ impl Graph {
 
     fn c3k2(&mut self, p: &str, c: &C3k2, x: &str) -> Result<String> {
         let y = self.conv(&format!("{p}.cv1"), &c.cv1, x)?;
+        self.c3k2_after_projection(p, c, &y)
+    }
+
+    fn c3k2_after_projection(&mut self, p: &str, c: &C3k2, y: &str) -> Result<String> {
         let half = (out_channels(&c.cv1) / 2) as i64;
-        let mut parts = self.split(&format!("{p}.split"), &y, &[half, half], 1);
+        let mut parts = self.split(&format!("{p}.split"), y, &[half, half], 1);
         for (i, b) in c.blocks.iter().enumerate() {
             let (prev, q) = (parts.last().expect("two halves").clone(), format!("{p}.block{i}"));
             parts.push(match b {
@@ -101,7 +105,40 @@ impl Graph {
         self.node("Resize", name, &[x, "", &scales], a)
     }
 
-    pub(super) fn body(&mut self, m: &FoloModel, x: &str) -> Result<[String; 3]> {
+    // For a pointwise projection, W [up(x), y] + b = up(W0 x) + (W1 y + b).
+    // Keep one ordinary weight initializer so consumers can fold the constant split.
+    pub(super) fn project_neck(
+        &mut self,
+        p: &str,
+        c: &ConvBnAct,
+        coarse: &str,
+        width: usize,
+        detail: &[&str],
+    ) -> Result<String> {
+        let cfg = c.conv.config();
+        if c.bn.is_some()
+            || (cfg.kernel, cfg.stride, cfg.padding, cfg.dilation, cfg.groups) != (1, 1, 0, 1, 1)
+            || width == 0
+            || width >= cfg.in_channels
+            || detail.is_empty()
+        {
+            return Err(crate::Error::Unsupported(format!("ONNX export: invalid pointwise join at {p}")));
+        }
+        let w = self.weight(&format!("{p}.conv.weight"), &c.conv.weight)?;
+        let sizes = [width as i64, (cfg.in_channels - width) as i64];
+        let [lo, hi] = self.split_n(&format!("{p}.channels"), &w, &sizes, 1);
+        let reduced = self.op("Conv", &format!("{p}.coarse"), &[coarse, &lo]);
+        let fine =
+            if let [x] = detail { x.to_string() } else { self.concat(&format!("{p}.detail_cat"), detail, 1) };
+        let bias = c.conv.bias.as_ref().map(|t| self.weight(&format!("{p}.conv.bias"), t)).transpose()?;
+        let inputs = [fine.as_str(), hi.as_str(), bias.as_deref().unwrap_or("")];
+        let projected = self.op("Conv", &format!("{p}.detail"), &inputs[..2 + usize::from(bias.is_some())]);
+        let expanded = self.upsample(&format!("{p}.expand"), &reduced);
+        let y = self.add(&format!("{p}.conv"), &expanded, &projected);
+        self.act(p, c.act, &y)
+    }
+
+    pub(super) fn body(&mut self, m: &FoloModel, x: &str, project_neck: bool) -> Result<[String; 3]> {
         let (b, n) = (&m.backbone, &m.neck);
         let y = self.conv("backbone.stem", &b.stem, x)?;
         let y = self.conv("backbone.down2", &b.down2, &y)?;
@@ -114,12 +151,20 @@ impl Graph {
         let y = self.c3k2("backbone.stage5", &b.stage5, &y)?;
         let y = self.sppf("backbone.sppf", &b.sppf, &y)?;
         let x10 = self.c2psa("backbone.psa", &b.psa, &y)?;
-        let y = self.upsample("neck.up11", &x10);
-        let y = self.concat("neck.cat12", &[&y, &x6], 1);
-        let x13 = self.c3k2("neck.td4", &n.td4, &y)?;
-        let y = self.upsample("neck.up14", &x13);
-        let y = self.concat("neck.cat15", &[&y, &x4], 1);
-        let x16 = self.c3k2("neck.out3", &n.out3, &y)?;
+        let (x13, x16) = if project_neck {
+            let y = self.project_neck("neck.td4.cv1", &n.td4.cv1, &x10, out_channels(&b.psa.cv2), &[&x6])?;
+            let x13 = self.c3k2_after_projection("neck.td4", &n.td4, &y)?;
+            let y =
+                self.project_neck("neck.out3.cv1", &n.out3.cv1, &x13, out_channels(&n.td4.cv2), &[&x4])?;
+            (x13, self.c3k2_after_projection("neck.out3", &n.out3, &y)?)
+        } else {
+            let y = self.upsample("neck.up11", &x10);
+            let y = self.concat("neck.cat12", &[&y, &x6], 1);
+            let x13 = self.c3k2("neck.td4", &n.td4, &y)?;
+            let y = self.upsample("neck.up14", &x13);
+            let y = self.concat("neck.cat15", &[&y, &x4], 1);
+            (x13, self.c3k2("neck.out3", &n.out3, &y)?)
+        };
         let y = self.conv("neck.down3", &n.down3, &x16)?;
         let y = self.concat("neck.cat18", &[&y, &x13], 1);
         let x19 = self.c3k2("neck.out4", &n.out4, &y)?;

@@ -228,9 +228,35 @@ pub fn export_detector_with_axes(
     opts: &OnnxOptions,
     axes: DynamicAxes,
 ) -> Result<OnnxExport> {
+    export_detector_layout(model, opts, axes, false)
+}
+
+/// Export a fused F32 detector with each top-down 1×1 projection split across resolutions.
+///
+/// The graph reuses the coarse contribution at its four destinations. Changing the order of
+/// floating-point sums can affect rounding. Benchmark the graph on the intended runtime.
+/// Pass the same `axes` as for [`export_detector_with_axes`].
+pub fn export_projected(model: &Detector, opts: &OnnxOptions, axes: DynamicAxes) -> Result<OnnxExport> {
+    check_projection_precision(opts)?;
+    export_detector_layout(model, opts, axes, true)
+}
+
+fn check_projection_precision(opts: &OnnxOptions) -> Result<()> {
+    if opts.half {
+        return Err(Error::Config("ONNX export: projecting before resize requires an F32 graph".into()));
+    }
+    Ok(())
+}
+
+fn export_detector_layout(
+    model: &Detector,
+    opts: &OnnxOptions,
+    axes: DynamicAxes,
+    project_neck: bool,
+) -> Result<OnnxExport> {
     match model {
-        Detector::V1(m) => export_with_axes(m, opts, axes),
-        Detector::V2(m) => export_v2_with_axes(m, opts, axes),
+        Detector::V1(m) => export_v1_layout(m, opts, axes, project_neck),
+        Detector::V2(m) => v2::export_v2_layout(m, opts, axes, project_neck),
     }
 }
 
@@ -241,12 +267,23 @@ pub fn export_file(file: &ModelFile, opts: &OnnxOptions) -> Result<OnnxExport> {
 
 /// [`export_file`] with independent [`DynamicAxes`].
 pub fn export_file_with_axes(file: &ModelFile, opts: &OnnxOptions, axes: DynamicAxes) -> Result<OnnxExport> {
+    export_detector_with_axes(&load_for_export(file, opts)?, opts, axes)
+}
+
+/// Load and fuse the selected head of a detector file as for [`export_file_with_axes`], then
+/// emit the F32 graph described in [`export_projected`].
+pub fn export_projected_file(file: &ModelFile, opts: &OnnxOptions, axes: DynamicAxes) -> Result<OnnxExport> {
+    check_projection_precision(opts)?;
+    export_detector_layout(&load_for_export(file, opts)?, opts, axes, true)
+}
+
+fn load_for_export(file: &ModelFile, opts: &OnnxOptions) -> Result<Detector> {
     let (mut model, _) = Detector::from_file(file, Purpose::Inference)?;
     if let Some(h) = opts.head {
         model.set_head_mode(h).map_err(|e| Error::Config(format!("ONNX export: {e}")))?;
     }
     model.fuse()?;
-    export_detector_with_axes(&model, opts, axes)
+    Ok(model)
 }
 
 /// Build the ONNX model of a fused v1 `model`, deriving dynamic axes from `opts.dynamic`.
@@ -256,6 +293,7 @@ pub fn export(model: &FoloModel, opts: &OnnxOptions) -> Result<OnnxExport> {
 
 pub(super) struct ExportSpec<'a> {
     pub in_channels: usize,
+    pub project_neck: bool,
     pub strides: [u32; 3],
     pub reg_max: usize,
     pub nc: usize,
@@ -271,6 +309,15 @@ fn onnx_val(name: impl Into<String>, dtype: DataType, shape: Vec<Dim>) -> OnnxVa
 
 /// Build the ONNX model of a fused v1 `model` with independent [`DynamicAxes`].
 pub fn export_with_axes(model: &FoloModel, opts: &OnnxOptions, axes: DynamicAxes) -> Result<OnnxExport> {
+    export_v1_layout(model, opts, axes, false)
+}
+
+fn export_v1_layout(
+    model: &FoloModel,
+    opts: &OnnxOptions,
+    axes: DynamicAxes,
+    project_neck: bool,
+) -> Result<OnnxExport> {
     if !model.is_fused() {
         return Err(Error::Unsupported(
             "ONNX export needs a fused model (Conv+BN folded): call FoloModel::fuse first".into(),
@@ -279,6 +326,7 @@ pub fn export_with_axes(model: &FoloModel, opts: &OnnxOptions, axes: DynamicAxes
     let e2e = model.head_mode() == HeadMode::O2o;
     let spec = ExportSpec {
         in_channels: model.config().in_channels,
+        project_neck,
         strides: model.strides(),
         reg_max: model.head.reg_max,
         nc: model.num_classes(),
@@ -300,7 +348,7 @@ pub fn export_with_axes(model: &FoloModel, opts: &OnnxOptions, axes: DynamicAxes
             }
         },
         |g| {
-            let feats = g.body(model, INPUT)?;
+            let feats = g.body(model, INPUT, project_neck)?;
             let (box_raw, cls_raw) = g.head(model, &feats, !opts.decode)?;
             Ok((feats, box_raw, cls_raw, None))
         },
@@ -384,6 +432,10 @@ fn build_export(
     };
     for k in ["folo.onnx.max_det", "folo.onnx.iou_head", "folo.onnx.iou_fusion_alpha"] {
         m.remove(k);
+    }
+    m.remove("folo.onnx.project_neck");
+    if spec.project_neck {
+        m.insert("folo.onnx.project_neck".into(), "true".into());
     }
     for (k, v) in [
         ("folo.onnx.outputs", kind.to_string()),

@@ -37,6 +37,7 @@ pub fn export(mut args: ExportArgs, out: Out) -> Result<(), CliError> {
             ("--dynamic-batch", args.dynamic_batch),
             ("--dynamic-hw", args.dynamic_hw),
             ("--half", args.half),
+            ("--project-neck", args.project_neck),
             ("--decode", args.decode),
             ("--head", args.head.is_some()),
         ];
@@ -68,6 +69,10 @@ pub fn export(mut args: ExportArgs, out: Out) -> Result<(), CliError> {
             ("onnx", FloatDType::F16, "-decoded-f16", "onnx")
         }
         ExportFormatArg::Onnx if args.half => ("onnx", FloatDType::F16, "-f16", "onnx"),
+        ExportFormatArg::Onnx if args.project_neck && args.decode => {
+            ("onnx", FloatDType::F32, "-decoded-projected", "onnx")
+        }
+        ExportFormatArg::Onnx if args.project_neck => ("onnx", FloatDType::F32, "-projected", "onnx"),
         ExportFormatArg::Onnx if args.decode => ("onnx", FloatDType::F32, "-decoded", "onnx"),
         ExportFormatArg::Onnx => ("onnx", FloatDType::F32, "", "onnx"),
     };
@@ -102,7 +107,9 @@ pub fn export(mut args: ExportArgs, out: Out) -> Result<(), CliError> {
             head: args.head.map(Into::into),
             metadata: meta.for_weights().to_map(),
         };
-        let x = if meta.config.is_v2() {
+        let x = if args.project_neck {
+            onnx::export_projected_file(&file, &opts, axes).map_err(eng)?
+        } else if meta.config.is_v2() {
             let names: std::collections::BTreeMap<_, _> =
                 meta.classes.iter().enumerate().map(|(i, c)| (i.to_string(), c.as_str())).collect();
             if let Ok(json_names) = serde_json::to_string(&names) {
@@ -137,6 +144,7 @@ pub fn export(mut args: ExportArgs, out: Out) -> Result<(), CliError> {
             "fused": true, "source": source, "arch": meta.arch, "classes": meta.classes, "opset": onnx::OPSET,
             "imgsz": imgsz, "batch": if axes.batch { json!("dynamic") } else { json!(opts.batch) },
             "dynamic": axes.is_any(), "dynamic_batch": axes.batch, "dynamic_hw": axes.hw, "decode": args.decode,
+            "project_neck": args.project_neck,
             "head": x.metadata.get("folo.onnx.head"),
             "inputs": x.inputs.iter().map(val).collect::<Vec<_>>(),
             "outputs": x.outputs.iter().map(val).collect::<Vec<_>>(),

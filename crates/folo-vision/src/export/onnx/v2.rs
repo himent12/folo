@@ -32,6 +32,15 @@ pub fn export_v2(model: &FoloV2Model, opts: &OnnxOptions) -> Result<OnnxExport> 
 
 /// Build the ONNX model of a fused [`FoloV2Model`] with explicit [`DynamicAxes`], overriding `opts.dynamic`.
 pub fn export_v2_with_axes(model: &FoloV2Model, opts: &OnnxOptions, axes: DynamicAxes) -> Result<OnnxExport> {
+    export_v2_layout(model, opts, axes, false)
+}
+
+pub(super) fn export_v2_layout(
+    model: &FoloV2Model,
+    opts: &OnnxOptions,
+    axes: DynamicAxes,
+    project_neck: bool,
+) -> Result<OnnxExport> {
     if !model.is_fused() {
         return Err(Error::Unsupported(
             "ONNX export needs a fused model (WS-QARepConv3x3 and Conv+BN folded): call FoloV2Model::fuse first".into(),
@@ -43,6 +52,7 @@ pub fn export_v2_with_axes(model: &FoloV2Model, opts: &OnnxOptions, axes: Dynami
     }
     let spec = ExportSpec {
         in_channels: cfg.in_channels,
+        project_neck,
         strides: model.strides(),
         reg_max: model.head.reg_max,
         nc: model.num_classes(),
@@ -58,7 +68,7 @@ pub fn export_v2_with_axes(model: &FoloV2Model, opts: &OnnxOptions, axes: Dynami
         || model.anchors(opts.height as usize, opts.width as usize).len(),
         |n| if e2e { n.starts_with("head.cls.") } else { n.starts_with("head.o2o.") },
         |g| {
-            let feats = g.body_v2(model, INPUT)?;
+            let feats = g.body_v2(model, INPUT, project_neck)?;
             let (box_raw, cls_raw, iou_raw) = g.head_v2(model, &feats, !opts.decode)?;
             Ok((feats, box_raw, cls_raw, iou_raw))
         },
@@ -110,9 +120,13 @@ impl Graph {
     fn folo_block(&mut self, p: &str, blk: &FoloBlock, xs: &[&str]) -> Result<String> {
         let inp = if xs.len() == 1 { xs[0].to_string() } else { self.concat(&format!("{p}.in_cat"), xs, 1) };
         let y = self.conv(&format!("{p}.cv1"), &blk.cv1, &inp)?;
+        self.folo_after_projection(p, blk, &y)
+    }
+
+    fn folo_after_projection(&mut self, p: &str, blk: &FoloBlock, y: &str) -> Result<String> {
         let (c_mid, m) = (blk.c_mid as i64, blk.reps.len());
         let mid_idx = (m >= 3).then(|| m / 2 - 1);
-        let mut cur = self.slice_axis(&format!("{p}.half"), &y, 1, c_mid, 2 * c_mid);
+        let mut cur = self.slice_axis(&format!("{p}.half"), y, 1, c_mid, 2 * c_mid);
         let mut mid_tap = None;
         for (j, rep) in blk.reps.iter().enumerate() {
             cur = self.ws_qarep(&format!("{p}.rep{j}"), rep, &cur)?;
@@ -121,8 +135,8 @@ impl Graph {
             }
         }
         let cat = match &mid_tap {
-            Some(mid) => self.concat(&format!("{p}.cat"), &[&y, mid, &cur], 1),
-            None => self.concat(&format!("{p}.cat"), &[&y, &cur], 1),
+            Some(mid) => self.concat(&format!("{p}.cat"), &[y, mid, &cur], 1),
+            None => self.concat(&format!("{p}.cat"), &[y, &cur], 1),
         };
         self.conv(&format!("{p}.cv2"), &blk.cv2, &cat)
     }
@@ -200,7 +214,7 @@ impl Graph {
         Ok(self.cast_if_half(&format!("{p}.out"), &mul, DataType::Float16))
     }
 
-    fn body_v2(&mut self, m: &FoloV2Model, x: &str) -> Result<[String; 3]> {
+    fn body_v2(&mut self, m: &FoloV2Model, x: &str, project_neck: bool) -> Result<[String; 3]> {
         let (b, n) = (&m.backbone, &m.neck);
         let y = self.stem_v2("backbone.stem", &b.stem, x)?;
         let y = self.conv("backbone.down2", &b.down2, &y)?;
@@ -224,12 +238,24 @@ impl Graph {
         let (p5, g_scene) =
             self.hyper_context("backbone.hyper", &b.hyper, &y, n.pad_p3.is_some() || n.pad_p4.is_some())?;
 
-        let up11 = self.upsample("neck.up11", &p5);
-        let td4 = self.folo_block("neck.td4", &n.td4, &[&up11, &p4])?;
-        let up14 = self.upsample("neck.up14", &td4);
+        let td4 = if project_neck {
+            let width = b.hyper.out_proj.conv.config().out_channels;
+            let y = self.project_neck("neck.td4.cv1", &n.td4.cv1, &p5, width, &[&p4])?;
+            self.folo_after_projection("neck.td4", &n.td4, &y)?
+        } else {
+            let up11 = self.upsample("neck.up11", &p5);
+            self.folo_block("neck.td4", &n.td4, &[&up11, &p4])?
+        };
+        let up14 = (!project_neck).then(|| self.upsample("neck.up14", &td4));
         let p2_s2d = self.space_to_depth_2x2("neck.p2_spd", &p2);
         let p2_spd = self.conv("neck.p2_proj", &n.p2_proj, &p2_s2d)?;
-        let out3_raw = self.folo_block("neck.out3", &n.out3, &[&up14, &p3, &p2_spd])?;
+        let out3_raw = if let Some(up) = up14 {
+            self.folo_block("neck.out3", &n.out3, &[&up, &p3, &p2_spd])?
+        } else {
+            let width = n.td4.cv2.conv.config().out_channels;
+            let y = self.project_neck("neck.out3.cv1", &n.out3.cv1, &td4, width, &[&p3, &p2_spd])?;
+            self.folo_after_projection("neck.out3", &n.out3, &y)?
+        };
 
         let nd3 = self.conv("neck.down3", &n.down3, &out3_raw)?;
         let out4_raw = self.folo_block("neck.out4", &n.out4, &[&nd3, &td4])?;

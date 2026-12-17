@@ -128,9 +128,26 @@ fn predict_val_and_export_reject_invalid_args_before_opening_model() {
     }
 
     let e_base = ["export", "--model", "none.folo", "--format", "onnx"];
+    run_err(&e_base, "--project-neck --half", 2, "usage");
+    run_err(&e_base[..3], "--format folo --project-neck", 2, "usage");
     for (flags, flag) in [("--max-det 0", "--max-det"), ("--batch 0", "--batch"), ("--imgsz 33", "--imgsz")] {
         assert!(vs(&run_err(&e_base, flags, 2, "usage")["message"]).contains(flag));
     }
+}
+
+#[test]
+fn projected_onnx_preserves_the_standard_default_output() {
+    let root = TestDir::new("cli-export-projected");
+    let src = root.join("model.folo");
+    std::fs::copy(tiny_run().run.join("weights/best.folo"), &src).unwrap();
+    let plain = root.join("model-decoded.onnx");
+    std::fs::write(&plain, b"existing").unwrap();
+    let rows = run_ok(&["export", "--model", s(&src)], "--format onnx --project-neck --dynamic --decode");
+    let result = rows.last().unwrap();
+    assert_eq!(result["project_neck"], true);
+    assert_eq!(result["dynamic"], true);
+    assert!(root.join("model-decoded-projected.onnx").is_file());
+    assert_eq!(std::fs::read(plain).unwrap(), b"existing");
 }
 
 #[test]

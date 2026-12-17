@@ -1129,7 +1129,8 @@ cooperative-matrix route in place when tensor cores are enabled. F32 inputs
 under F16 autocast use the existing concatenated convolution so it can cast
 the inputs and weights. Other unsupported GPU cases also use nearest
 expansion and the existing concatenated projection.
-Training and exported graphs retain their original operations.
+Training keeps its original operations. The [ONNX exporter](VISION.md#project-before-upsampling)
+can project the coarse grid separately when you request `--project-neck`.
 
 `cargo bench -p folo-gpu --bench project` disables tensor cores for this
 comparison and checks every output bit against expansion followed by

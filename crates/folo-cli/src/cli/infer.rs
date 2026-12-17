@@ -480,7 +480,7 @@ pub struct ExportArgs {
     pub format: ExportFormatArg,
     /// Output file [default: next to the input, `<name>-f16.folo` / `<name>-fused.folo` / `<name>-weights.folo` /
     /// `<name>.onnx` / `<name>-f16.onnx` / `<name>-decoded.onnx` / `<name>-decoded-f16.onnx`, with `-2`, `-3`, ...
-    /// when taken].
+    /// when taken. --project-neck adds -projected before .onnx].
     #[arg(long)]
     pub output: Option<PathBuf>,
     /// Square input size baked into the graph [32..=8192, multiple of 32] (ONNX only; `.folo` files are
@@ -505,6 +505,10 @@ pub struct ExportArgs {
     /// F16 weights, input, activations and outputs (ONNX only; use `--format folo-f16` for `.folo`).
     #[arg(long)]
     pub half: bool,
+    /// Project the coarse features before each 2× resize (F32 ONNX only). This reduces pointwise
+    /// work and can change rounding. Benchmark the result on your inference runtime.
+    #[arg(long, conflicts_with = "half")]
+    pub project_neck: bool,
     /// Decode in the graph (ONNX only): one `detections` output `[B, A, 4 + nc]` (x1 y1 x2 y2 in input pixels,
     /// then sigmoid class scores; NMS not included) instead of the raw `box_raw` / `cls_raw` head outputs. A model
     /// trained with --head o2o exports end-to-end detections instead: `[B, K, 6]` (x1 y1 x2 y2 score class, by
