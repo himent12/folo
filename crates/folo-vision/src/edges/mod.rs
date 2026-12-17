@@ -1,8 +1,14 @@
 //! Optional single-pass box localization from RGB strips around each edge.
 //! Fitting and the frozen settings are described in docs/notes/box-edges.md.
-use crate::{Detection, Prediction, Predictor, Result, Timing, Xyxy};
-use folo_data::{Image, ImageMeta, Letterbox};
+#[cfg(not(target_arch = "wasm32"))]
 use std::time::Instant;
+
+use folo_data::{Image, ImageMeta, Letterbox};
+use rayon::prelude::*;
+#[cfg(target_arch = "wasm32")]
+use web_time::Instant;
+
+use crate::{Detection, Prediction, Predictor, Result, Timing, Xyxy};
 
 mod weights;
 use weights::*;
@@ -24,16 +30,34 @@ impl Predictor {
     /// runs on the host and is included in postprocessing time. It was fitted
     /// on COCO with 640-pixel Nano detections, SEBF and DFL-Rank.
     pub fn predict_refined_edges(&self, img: &Image) -> Result<Prediction> {
-        let mut pred = self.predict(img)?;
-        let start = Instant::now();
-        refine_image(img, self.config().imgsz, &mut pred.detections);
+        Ok(self.predict_batch_refined_edges(std::slice::from_ref(img))?.pop().expect("one image"))
+    }
+
+    /// Like [`Self::predict_refined_edges`] for a batch, in input order.
+    /// Uses the same canvas selection and memory limits as [`Self::predict_batch`].
+    pub fn predict_batch_refined_edges(&self, imgs: &[Image]) -> Result<Vec<Prediction>> {
+        let mut predictions = self.predict_batch(imgs)?;
+        if !imgs.is_empty() {
+            refine_batch(imgs, self.config().imgsz, &mut predictions);
+        }
+        Ok(predictions)
+    }
+}
+
+fn refine_batch(imgs: &[Image], size: u32, predictions: &mut [Prediction]) {
+    let start = Instant::now();
+    if let [img] = imgs {
+        refine_image(img, size, &mut predictions[0].detections);
+    } else {
+        predictions
+            .par_iter_mut()
+            .zip_eq(imgs.par_iter())
+            .for_each(|(p, img)| refine_image(img, size, &mut p.detections));
+    }
+    let extra = crate::predict::ms(start) / imgs.len() as f64;
+    for pred in predictions {
         let t = pred.timing;
-        pred.timing = Timing::new(
-            t.preprocess_ms,
-            t.inference_ms,
-            t.postprocess_ms + start.elapsed().as_secs_f64() * 1e3,
-        );
-        Ok(pred)
+        pred.timing = Timing::new(t.preprocess_ms, t.inference_ms, t.postprocess_ms + extra);
     }
 }
 

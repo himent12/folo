@@ -14,6 +14,26 @@ fn candidate() -> Detection {
 }
 
 #[test]
+fn batch_rows_read_their_own_pixels_and_share_elapsed_time() {
+    let imgs = [pattern(), Image::new(89, 79, [20, 120, 52])];
+    let mut predictions = imgs.each_ref().map(|img| Prediction {
+        width: img.width,
+        height: img.height,
+        detections: vec![candidate()],
+        timing: Timing::new(1., 2., 3.),
+    });
+    refine_batch(&imgs, 96, &mut predictions);
+    assert_ne!(predictions[0].detections, predictions[1].detections);
+    assert_eq!(predictions[0].timing, predictions[1].timing);
+    for (img, result) in imgs.iter().zip(predictions) {
+        let mut one = [candidate()];
+        refine_image(img, 96, &mut one);
+        assert_eq!(result.detections, one);
+        assert_eq!(result.timing.total_ms, 3. + result.timing.postprocess_ms);
+    }
+}
+
+#[test]
 fn rgb_matches_independent_reference_and_odd_padding_on_both_layouts() {
     let img = pattern();
     let mut rgb = [candidate()];

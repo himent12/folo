@@ -351,9 +351,10 @@ and `HeadOutput::detections`, which reads the head outputs in place and extracts
 
 ### RGB edge adjustment
 
-`Predictor::predict_refined_edges` runs the configured single view once and
-adjusts up to 32 detections using [local contrast](notes/box-edges.md).
-The timing includes the host adjustment. Use `val::validate_refined_edges_detector`
+`Predictor::predict_refined_edges` and `predict_batch_refined_edges` run one view per image
+and adjust up to 32 detections per image using [local contrast](notes/box-edges.md).
+Batch prediction preserves input order and shares elapsed adjustment time equally
+across the images. Use `val::validate_refined_edges_detector`
 to score the adjusted detections and return them in samples and saved results.
 
 ### Paired views
