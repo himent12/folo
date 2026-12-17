@@ -54,7 +54,7 @@ and [VISION.md](../../docs/VISION.md) is the tour of the implementation.
 | §2.9 Initialisation | folo-nn `src/init.rs`; `Init` in `src/model/blocks.rs` |
 | §3 Scaling and model config | `ModelConfig` and `scale_row` in folo-nn `src/io/meta.rs` |
 | §4 Layer tables | `FoloModel` in `src/model/mod.rs`; mirrored for ONNX in `src/export/onnx/blocks.rs` |
-| Top-down 2× projection | `project_neck` in `src/model/blocks.rs` selects the CPU or [GPU](../../docs/GPU.md#projecting-coarse-detector-features) implementation for eligible fused stages. V2 passes its P2 detail features separately. |
+| Top-down 2× projection | `project_neck` in `src/model/blocks.rs` selects the [CPU](../../docs/CORE.md#reusing-the-small-detectors-coarse-maps-on-cpu) or [GPU](../../docs/GPU.md#projecting-coarse-detector-features) implementation for eligible fused stages. V2 passes its P2 detail features separately. |
 | §5 Parameter names | `src/model/blocks.rs`, `head.rs`; pinned by `tests/golden/folo-n-names.txt` |
 | §6.1, §6.3 Head branches and raw outputs | `src/model/head.rs`, `HeadOutput` in `src/model/mod.rs` |
 | §6.2 Anchors, §6.4 Decode | `src/decode.rs`; `src/model/predict/` |
@@ -129,7 +129,7 @@ and `train_step`.
 | `gpu_trainer` | End-to-end GPU `Trainer` throughput (`img/s`) and per-window cycle ms for `folo-n` / `folo2-n` (`f32`, `amp`, `o2o-amp`) | GPU |
 | `sahi_tta` | Single-image and batched SAHI tiled inference + 3-scale hflip TTA latency on CPU (`int8`) and GPU (`f16`) | GPU (optional) |
 | `cpu_e2e` | The CPU predictor end to end at batch 1 | |
-| `pyramid` | FOLO-n stride-two backbone convolutions and top-down entry projections with paired timings and numerical checks | `RAYON_NUM_THREADS`, optionally `FOLO_BENCH_WEIGHTS`, `FOLO_BENCH_IMAGES`, `FOLO_BENCH_IMAGES_N` |
+| `pyramid` | FOLO-n stride-two backbone convolutions and top-down entry projections for Nano and Small with paired timings and numerical checks | `RAYON_NUM_THREADS`, optionally `FOLO_BENCH_WEIGHTS`, `FOLO_BENCH_IMAGES`, `FOLO_BENCH_IMAGES_N` |
 | `int8_e2e` | int8 against `f32` CPU prediction end to end (rows 7 and 8), in-process alternation | `FOLO_BENCH_WEIGHTS` (a `folo quantize` output), `FOLO_BENCH_IMAGES` |
 | `train_step` | One CPU training step: folo-n, 4 classes, 320 px, batch 16 (MODEL.md §10.6's configuration) | |
 | `model` | The CPU forward pass (unfused and fused), `predict_raw` and the predictor | |
