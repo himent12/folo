@@ -237,10 +237,15 @@ pub fn export_detector_with_axes(
 /// floating-point sums can affect rounding. Benchmark the graph on the intended runtime.
 /// Pass the same `axes` as for [`export_detector_with_axes`].
 pub fn export_projected(model: &Detector, opts: &OnnxOptions, axes: DynamicAxes) -> Result<OnnxExport> {
+    check_projection_precision(opts)?;
+    export_detector_layout(model, opts, axes, true)
+}
+
+fn check_projection_precision(opts: &OnnxOptions) -> Result<()> {
     if opts.half {
         return Err(Error::Config("ONNX export: projecting before resize requires an F32 graph".into()));
     }
-    export_detector_layout(model, opts, axes, true)
+    Ok(())
 }
 
 fn export_detector_layout(
@@ -268,7 +273,8 @@ pub fn export_file_with_axes(file: &ModelFile, opts: &OnnxOptions, axes: Dynamic
 /// Load and fuse the selected head of a detector file as for [`export_file_with_axes`], then
 /// emit the F32 graph described in [`export_projected`].
 pub fn export_projected_file(file: &ModelFile, opts: &OnnxOptions, axes: DynamicAxes) -> Result<OnnxExport> {
-    export_projected(&load_for_export(file, opts)?, opts, axes)
+    check_projection_precision(opts)?;
+    export_detector_layout(&load_for_export(file, opts)?, opts, axes, true)
 }
 
 fn load_for_export(file: &ModelFile, opts: &OnnxOptions) -> Result<Detector> {

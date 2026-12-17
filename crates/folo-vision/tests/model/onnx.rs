@@ -231,12 +231,14 @@ fn onnx_dynamic_axes_v2_scales_variants_and_file_metadata() {
     );
     let o2m_p = dir.join("o2m.folo");
     v2_model(v2_cfg("n", 2), Some(23)).save(&o2m_p).unwrap();
+    let file = ModelFile::open(&o2m_p).unwrap();
+    let opts = OnnxOptions { head: Some(HeadMode::O2o), ..OnnxOptions::new(64) };
+    assert!(matches!(export_file(&file, &opts), Err(Error::Config(_))));
+    // Reject the precision before loading the detector and selecting a missing head.
+    let half = OnnxOptions { half: true, ..opts };
     assert!(matches!(
-        export_file(
-            &ModelFile::open(&o2m_p).unwrap(),
-            &OnnxOptions { head: Some(HeadMode::O2o), ..OnnxOptions::new(64) }
-        ),
-        Err(Error::Config(_))
+        export_projected_file(&file, &half, DynamicAxes::ALL),
+        Err(Error::Config(message)) if message.contains("requires an F32 graph")
     ));
 }
 
