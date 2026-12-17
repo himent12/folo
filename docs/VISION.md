@@ -502,6 +502,42 @@ Input shapes, head selection, raw outputs and in-graph decoding follow the ordin
 Splitting the sum can change floating-point rounding. Check parity and latency on your intended
 runtime, particularly for close scores near a threshold or a top-k boundary.
 
+#### CPU results with ONNX Runtime
+
+Both exports used F32 weights, square 640-pixel inputs and `--decode` on the
+[published detectors](BENCHMARKS.md#current-detector-downloads). The only
+difference in the command was `--project-neck`. Both graphs return
+`[1, 8400, 84]` before non-maximum suppression.
+
+On a two-vCPU Colab Xeon with ONNX Runtime 1.32.0, all decoded values matched
+bit for bit across 32 COCO val2017 images with all graph optimizations enabled.
+With optimization disabled the largest changes over every candidate were
+0.00110 pixel and 0.00000215 in class score. No score crossed 0.10 in either
+comparison. Other runtimes can group the sums differently.
+
+We used the CPU provider with two intra-op threads, sequential execution and
+spinning disabled. The sessions were already loaded. Each timed call took a
+prepared tensor and returned decoded predictions. Image processing and NMS
+were outside the timer. After 16 warm-ups, eight rounds of 48 calls rotated
+the order of eight graphs. Each graph saw the same sequence drawn from 64
+COCO images. The table gives median milliseconds over 384 calls per graph.
+The last column counts rounds in which the projected graph had the lower
+median.
+
+| Run | Detector | Ordinary | Projected | Faster rounds |
+|---|---|---:|---:|---:|
+| During dataset preparation | Nano | 123.92 | 138.67 | 1/8 |
+| During dataset preparation | Small | 387.89 | 364.90 | 7/8 |
+| Separate run | Nano | 120.77 | 116.05 | 7/8 |
+| Separate run | Small | 378.68 | 360.95 | 7/8 |
+
+The first run overlapped a dataset download. We repeated the test after
+preparation finished and reversed the starting order. Nano's result changed
+direction. Small had a lower median both times, though in the separate run
+its mean rose from 440.85 to 443.69 ms. These measurements support trying
+the option on the target device and retaining the ordinary export as the
+default.
+
 ## Tests
 The integration tests in `crates/folo-vision/tests/` are grouped into four binaries by topic: `model/` (`main.rs`,
 `v1.rs`, `v2.rs`, `v2_e2e.rs`, `o2o.rs`, `onnx.rs`), `train/` (`main.rs`, `assign_loss.rs`, `distill.rs`, `wave7.rs`,
