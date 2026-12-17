@@ -49,6 +49,11 @@ that option the T4 FP16 medians were 4.78 ms for Nano and 7.05 ms for Small.
 The timing builds used the original coordinate conversion, before the
 [two-pixel cutoff fix](https://github.com/himent12/folo/pull/1196).
 The main tables use ordinary DFL-Rank with the correction off.
+The GPU build included the [coarse projection](../GPU.md#projecting-coarse-detector-features)
+before its F32 autocast guard. We set each inference precision explicitly.
+The measurement file identifies the actual CPU and GPU executables by
+SHA-256. Use these numbers as a record of those runs. Repeating the
+benchmark on a newer build can give different timings.
 
 ### Batches and memory
 
@@ -103,7 +108,9 @@ YOLO26s exports on both engines. Each cell is a pooled median.
 - The start image changed by 17 positions per round, with wraparound
   through the same 64 inputs. The engine order rotated each round.
   The file records the graph and engine hashes. These are the ordinary
-  exports. The COCO scores below come from the native predictors.
+  exports. The [projected ONNX graphs](../VISION.md#project-before-upsampling)
+  have a separate timing comparison. The COCO scores below come from the
+  native predictors.
 
 ## One training step
 
