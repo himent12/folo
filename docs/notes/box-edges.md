@@ -104,3 +104,58 @@ for the original experiment follow.
 | Sorted image list, LF | `944f144a5ea7540d55d38f13ecd4c60b42b61ba2a6f2784c69f8cd97ad25b634` |
 | Training rows, little-endian F32 | `ac077737467bf64ffd74deba78e775638e173f5fbd82b085b7836728d22fa540` |
 | Exported Rust weights, LF | `a275adaa783c4ff742e7ead41eb91cf73c62fad7400d5e0c7f978838999d3348` |
+
+## Single-pass COCO results
+
+We froze the edge weights before running these paired checks on COCO
+val2017. We used the [published detectors](../BENCHMARKS.md#current-detector-downloads)
+for both sides of each pair. Each row covers all 5,000 images, one square
+forward per image, SEBF and DFL-Rank. The only change within a pair was
+`--refine-edges`. The models have been evaluated on val2017 during
+development, so these results measure performance on a familiar benchmark.
+
+Run the following on a Google Colab T4 with `FOLO_GPU_TENSOR_CORES=1`.
+Repeat with `--refine-edges`, saving to a different path. Repeat the pair
+with `--imgsz 704` or `--half` at 640. Use `folo-s` to evaluate Small.
+
+```sh
+folo val --model folo-n --data "$COCO" --imgsz 640 --device gpu:0 \
+  --batch 16 --workers 2 --conf 0.001 --max-det 300 --iou 0.78 \
+  --fusion sebf --score dfl-rank --coco --save-json base.json --json
+```
+
+The table gives FOLO’s COCO AP in points. The small-object columns use the
+standard COCO area range below 32 × 32 pixels.
+
+| Model | Input | Precision | AP before | AP after | Small before | Small after |
+|---|---:|---|---:|---:|---:|---:|
+| Nano | 640 | F32 | 38.66 | 38.89 | 19.39 | 19.78 |
+| Nano | 640 | F16 | 38.68 | 38.90 | 19.40 | 19.78 |
+| Nano | 704 | F32 | 38.96 | 39.18 | 20.29 | 20.57 |
+| Small | 640 | F32 | 43.56 | 43.67 | 24.74 | 25.03 |
+| Small | 640 | F16 | 43.59 | 43.71 | 24.74 | 25.03 |
+| Small | 704 | F32 | 43.91 | 44.02 | 26.38 | 26.53 |
+
+All six pairs had identical image IDs, classes and scores in the same
+order. At 640 in F32, the adjustment moved 111,465 of 1,096,832 Nano boxes
+and 89,535 of 811,989 Small boxes. Among the Nano boxes that moved, the
+median largest coordinate change was 1.03 original-image pixels. The
+90th percentile was 5.82 pixels. Larger objects did not always benefit.
+For Small at 640 in F32, large-object AP fell from 59.47 to 59.41.
+
+### Cost of prediction
+
+On a separate two-vCPU Colab Xeon, the median full prediction time at
+640 in F32 went from 135.09 to 136.50 ms for Nano and from 403.14 to
+402.35 ms for Small. The per-round medians overlap for each pair.
+Treat those differences as small relative to the variation between runs.
+The adjustment does extra work even when the full run happens to be faster.
+
+These timings used one decoded RGB image at a time with confidence 0.25,
+a 300-detection limit, square resizing and the same fusion and scoring rules
+as the AP run. We sampled 64 paths from the sorted validation JPEGs with
+Python's `random.Random(2316).sample`, warmed each configuration for 20
+calls and alternated the order of each pair over eight rounds of 64 calls.
+We pooled all 512 timings for each median. Timing included
+resizing, the forward pass and postprocessing. It excluded file access,
+JPEG decoding and model loading.
