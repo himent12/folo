@@ -1,9 +1,11 @@
 //! Detector pre- and post-processing: letterboxing `u8` RGB images, fused packed-`u32` `u8 -> f32/f16` scaling
 //! and RGB HWC -> CHW normalization, and decoding the detection head into compact above-threshold candidates.
 
+mod project;
 mod readout;
 mod weights;
 
+pub(crate) use project::Projection;
 pub use readout::motion_gains;
 
 use super::detect::{MAX_REG_MAX, common_prelude};
@@ -623,6 +625,7 @@ pub(crate) static DEFS: &[&KernelDef] = &[
     &COLOR_FEEDBACK,
     &MOTION_FEEDBACK,
     &FORECAST_MIDPOINT,
+    &project::PROJECT,
 ];
 
 #[cfg(test)]

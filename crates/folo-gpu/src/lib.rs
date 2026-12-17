@@ -33,7 +33,7 @@ pub use backend::{
     dense_buffer, detect_decode_sites_with_iou, download_async, download_deferred, download_many,
     download_many_async, download_many_deferred, init, init_async, is_device_lost, is_out_of_memory,
     motion_feedback, poison_uninit, register, rgb8_hwc_to_chw_norm_batch, tensor_from_buffer,
-    try_forecast_midpoint,
+    try_forecast_midpoint, try_project_upcat2x,
 };
 pub use context::{
     AdapterSummary, Capabilities, Frozen, GpuContext, GpuOptions, MAX_PLAN_BYTES, MAX_PLAN_BYTES_EACH,
