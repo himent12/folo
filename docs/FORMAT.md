@@ -45,7 +45,7 @@ Writer conventions (always valid under the rules above):
 | `F32` | 4 | parameters, buffers, optimizer state (training) |
 | `F16` | 2 | parameters and buffers in exported inference files |
 | `I64` | 8 | scalar counters in checkpoints (`*.__step`, `ema.__updates`, ...) |
-| `U8`, `U32` | 1, 4 | reserved (masks, indices) |
+| `U8`, `U32` | 1, 4 | masks and indices. `U8` also carries packed weight blocks |
 
 Readers must support all five. `BF16` and other safetensors dtypes are readable with a clear "unsupported dtype" error
 when FOLO cannot use them.
@@ -73,6 +73,7 @@ All values are strings; structured values are JSON encoded into a string.
 | `folo.metrics` | no | JSON object: for detection, best validation metrics `{ "map50", "map50_95", "precision", "recall", "best_f1_conf"? }` (`best_f1_conf`: the confidence precision and recall are taken at, docs/METRICS.md; absent in files written before it); for non-detection tasks, any JSON object (non-object JSON values are rejected) |
 | `folo.amp` | checkpoint, if `folo.train` has `"amp": true` | JSON: the loss scaler of a mixed-precision run (docs/MODEL.md §8.8), `{ "scale": 16384.0, "growth_factor": 2.0, "backoff_factor": 0.5, "growth_interval": 2000, "growth_tracker": <finite steps since the last growth or backoff, below growth_interval>, "skipped_steps": <steps skipped for overflow in the run>, "skip_streak": <steps skipped in a row up to now, at most skipped_steps> }`. `scale` lies in `[2^-126, 2^126]` (it and its inverse are normal f32 values). Every scale the default factors reach from `2^16` is a power of two, so the number round-trips exactly and a resume continues bit-exactly, including a run of skipped steps that spans the checkpoint (it still fails at the trainer's limit). A mixed-precision checkpoint without it does not resume |
 | `folo.best` | checkpoint | JSON: early-stopping state `{ "epoch": <best epoch, -1 if none>, "fitness": <best fitness, null if none> }`, see docs/MODEL.md (validation schedule) |
+| `folo.packing` | no | `lut1` for [packed detector weights](#packed-detector-weights). Omit for ordinary files |
 | `folo.quant` | no | JSON: the int8 calibration `folo quantize` stores in a fused `f32` weights file (docs/MODEL.md §9.6): `{ "version": 2, "method": { "kind": "percentile", "p": 0.0001 } \| { "kind": "min_max" } \| { "kind": "mse" }, "images": <calibration images>, "ranges": { "<boundary>": [lo, hi], ... }, "channel_ranges": { "<boundary>": [[lo, hi], ...], ... }?, "u8_stem": true, "f32_convs": ["<conv>", ...], "weights": "<fingerprint>"? }`. `version` defaults to `1` when absent; `folo quantize` / `Calibrator::finish` writes `version: 2`, and readers accept `1..=2` and reject any version outside that range (including `0` and unsupported future versions). `channel_ranges` (omitted when empty) and `u8_stem` (default `false` when absent; `true` from `Calibrator::finish`) are honoured whenever present in either version (missing `channel_ranges` entries fall back to per-tensor `ranges`); only per-part concat scale decoupling is gated on `version >= 2`. A boundary is named by its layer's tensor prefix (`backbone.stem`, `backbone.stage2.cv1`, `neck.out4.cv2`, `backbone.psa.block0.attn.proj.in`, ...); `min_max` is the CLI's `--method minmax`; `f32_convs` (default `[]` when absent) lists convs kept in `f32` (`folo quantize` / `calibrate_sample` selects them via `Calibration::with_sensitivity_f32` and `SensitivityPolicy::default()`, while `calibrate` / `Calibrator::finish` leave it empty); `weights` is a 64-bit FNV-1a hex fingerprint of the fused tensors (names, shapes, dtypes, `f32` bits) the ranges were measured on, and a reader refuses the calibration for other tensors. Rewrites keep it like any unknown key, so a file whose weights a tool changes must be quantised again |
 | `folo.created` | no | RFC 3339 timestamp |
 | `folo.version` | no | FOLO version that wrote the file |
@@ -122,6 +123,59 @@ Unified FOLO-Omni (`FoloOmniModel`, [OMNI.md](OMNI.md)) weights and checkpoints 
   `detect_head.cls.p3.out.weight`, `detect_head.box.p3.out.weight`, `dynamics.in_conv.weight`, `dynamics.out_conv.weight`,
   preferring `ema.*` when present) before allocating model weights. Because `FoloOmniModel` uses `GroupNorm` throughout
   (zero `BatchNorm`), F16 exports (`export_omni_f16`) are always unfused (`fuse = false`, `folo.fused` omitted).
+
+## Packed detector weights
+
+The optional `folo.packing` metadata key selects `lut1`. This is a storage
+encoding for native fused detection weights. It requires `folo.kind=weights`,
+`folo.fused=true` and `folo.dtype=F16`. The task is absent or `detect`.
+Checkpoints, plain imports, other tasks, `folo.quant` calibration and unknown
+packing versions are rejected. Ordinary files without a marker use the
+standard dtype rules, including for `U8` tensors.
+
+All tensors belong to the model namespace. At least one must be a packed
+weight. Keep small tensors, including biases, in F16. Store each packed
+`*.weight` as a one-dimensional `U8` vector. The physical tensor length is
+the exact byte count below. Multi-byte numbers are little-endian.
+
+| Byte offset | Type | Meaning |
+|---:|---|---|
+| 0 | `u8` | Code width `b`, 3 through 8 bits |
+| 1 | `u8` | Literal flag `e`, 0 or 1 |
+| 2 | `u16` | Positive group length `g` |
+| 4, 8 | two `u32` | Output and input widths `O` and `I`, both positive |
+| 12, 16 | two `u32` | Kernel height `H` and width `W`. Both zero for a matrix or both positive for a convolution |
+
+Let `N` be the element count of `[O,I]` or `[O,I,H,W]`. Groups partition
+each flattened output row exactly, so `g` divides `N/O`. Follow the
+20-byte header directly with these sections in order.
+
+1. A table of `2^b − e` finite F16 values shared by the tensor.
+2. `N/g` positive finite F16 scales, one per group in row-major order.
+3. `ceil(N × b / 8)` bytes of unsigned indices. Write the least significant
+   bit of the first index to bit 0 of byte 0. Continue in increasing bit
+   order across bytes and group boundaries. Unused high bits are zero.
+4. When `e=1`, append one finite F16 literal for each all-ones index in
+   encounter order. When `e=0`, all indices address the table.
+
+For a regular index multiply the selected value by its group scale in
+F32 and round once to F16, nearest with ties to even. A literal replaces
+that product directly. Reject nonfinite decoded values and missing or
+excess literals. The loader checks the shape and section lengths before
+allocating decoded storage. It checks numerical values and bit padding
+when reading that tensor. Loading into an existing module first checks all
+packed payloads selected for transfer, before copying any parameter. A
+skipped matrix in a partial load needs no payload scan.
+
+`Container` exposes the physical safetensors data. `FoloFile` and `ModelFile`
+report logical F16 shapes and physical byte offsets. They expand tensors
+on demand and consume the packing key so an ordinary re-export contains
+standard weights. Code using the raw container must handle packing itself.
+The detector uses the usual inference arithmetic after loading. File size,
+parameter count and device storage are separate measurements.
+
+The [calibration recipe](../bench/lut/README.md) fits tables and scales
+with unlabeled training images.
 
 ## Tensor namespaces
 Every tensor name falls into exactly one namespace, decided by its first dotted segment:

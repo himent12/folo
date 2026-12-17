@@ -28,6 +28,7 @@ thiserror.workspace = true
 
 [dev-dependencies]
 folo-test-support.workspace = true
+sha2.workspace = true
 
 # `std::time::Instant` panics in the browser; web-time reads `performance.now()` there.
 [target.'cfg(target_arch = "wasm32")'.dependencies]

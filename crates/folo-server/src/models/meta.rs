@@ -99,14 +99,23 @@ fn is_buffer(name: &str) -> bool {
 }
 
 pub(crate) fn read_meta(path: &Path) -> Result<FileMeta> {
-    let header = Container::read_header(path).map_err(|e| match e {
-        folo_nn::Error::Io { source, .. } if source.kind() == std::io::ErrorKind::NotFound => Error::new(
+    let file = std::fs::File::open(path).map_err(|e| match e.kind() {
+        std::io::ErrorKind::NotFound => Error::new(
             StatusCode::NOT_FOUND,
             "model_not_found",
             format!("{} no longer exists", path.display()),
         ),
-        e => nn_error(e),
+        _ => nn_error(folo_nn::Error::Io { path: path.display().to_string(), source: e }),
     })?;
+    read_meta_from_file(file, path)
+}
+
+fn read_meta_from_file(file: std::fs::File, path: &Path) -> Result<FileMeta> {
+    // The path may be atomically replaced between reading the header and
+    // looking up a packed matrix's shape in its payload.
+    let io = |e| Error::internal(format!("{}: {e}", path.display()));
+    let fs = file.metadata().map_err(io)?;
+    let header = Container::read_header_from_file(file.try_clone().map_err(io)?, path).map_err(nn_error)?;
     let mut map = header.metadata.unwrap_or_default();
     let precision = precision(map.get("folo.dtype").map(String::as_str));
     let fused = fused(map.get("folo.fused").map(String::as_str));
@@ -117,13 +126,20 @@ pub(crate) fn read_meta(path: &Path) -> Result<FileMeta> {
         map.remove("folo.fused");
     }
     let m = &Metadata::from_map(&map).map_err(nn_error)?;
-    let params = header
-        .tensors
+    // The raw safetensors header counts encoded bytes for LUT1 matrices.
+    // Leave ordinary files on the header-only path.
+    let packed;
+    let tensors = if map.contains_key("folo.packing") {
+        packed = folo_nn::io::ModelFile::from_open_file(file, path).map_err(nn_error)?;
+        packed.tensor_infos()
+    } else {
+        &header.tensors
+    };
+    let params = tensors
         .iter()
         .filter(|t| Namespace::of(&t.name) == Namespace::Model && !is_buffer(&t.name))
         .map(|t| t.shape.iter().product::<usize>() as u64)
         .sum();
-    let fs = std::fs::metadata(path).map_err(|e| Error::internal(format!("{}: {e}", path.display())))?;
     let mtime = fs
         .modified()
         .ok()
@@ -222,6 +238,41 @@ pub fn file_model_id(path: &Path) -> String {
 mod tests {
     use super::*;
     use folo_nn::io::{FOLO2_SPEC, FOLO2_SPEC_LEGACY};
+
+    #[test]
+    fn packed_weights_count_logical_parameters_and_physical_bytes() {
+        use folo_nn::io::{FileKind, FloatDType, ModelConfig, safetensors};
+        let mut m =
+            Metadata::new(FileKind::Weights, ModelConfig::new("n", 1).unwrap(), vec!["ball".into()], 640)
+                .unwrap();
+        m.fused = true;
+        m.dtype = FloatDType::F16;
+        let mut header = m.to_map();
+        header.insert("folo.packing".into(), "lut1".into());
+        // One 4-bit matrix with six entries, one group in each row.
+        let mut block = vec![4u8, 0, 3, 0];
+        for dim in [2u32, 3, 0, 0] {
+            block.extend_from_slice(&dim.to_le_bytes());
+        }
+        block.extend([0; 32]);
+        block.extend([0, 60, 0, 60, 0, 0, 0]);
+        let n = block.len();
+        let dir = folo_test_support::TestDir::new("lut1-params");
+        let file = dir.join("tiny.folo");
+        safetensors::write_file(
+            &file,
+            Some(&header),
+            &[("conv.weight".into(), folo_core::Tensor::from_vec(block, [n]).unwrap())],
+        )
+        .unwrap();
+        let meta = read_meta(&file).unwrap();
+        assert_eq!(meta.params, 6);
+        assert_eq!(meta.bytes, file.metadata().unwrap().len());
+        assert_eq!(meta.precision, Some(ModelPrecision::F16));
+        let opened = std::fs::File::open(&file).unwrap();
+        let saved = read_meta_from_file(opened, &dir.join("no-longer-present")).unwrap();
+        assert_eq!((saved.bytes, saved.params), (meta.bytes, 6));
+    }
 
     #[test]
     fn flops_g_for_matches_640_specs_across_v1_legacy_v2_and_compact_v2() {

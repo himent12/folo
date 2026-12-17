@@ -171,6 +171,7 @@ impl std::ops::Deref for Bytes {
 pub struct FoloFile {
     bytes: Bytes,
     container: Container,
+    packed: Vec<Option<super::lut::Packed>>,
     meta: FileMetadata,
     index: HashMap<String, usize>,
     warnings: Vec<String>,
@@ -198,10 +199,19 @@ impl FoloFile {
 
     fn open_inner(path: &Path, detect_only: bool) -> Result<Self> {
         let f = std::fs::File::open(path).map_err(|e| Error::io(path, e))?;
+        Self::from_open_file(f, path, detect_only)
+    }
+
+    fn from_open_file(mut f: std::fs::File, path: &Path, detect_only: bool) -> Result<Self> {
+        use std::io::{Read, Seek};
         // SAFETY: read-only private mapping; FOLO writers replace atomically via rename.
         let bytes = match unsafe { memmap2::Mmap::map(&f) } {
             Ok(m) => Bytes::Mapped(m),
-            Err(_) => Bytes::Owned(std::fs::read(path).map_err(|e| Error::io(path, e))?),
+            Err(_) => {
+                let mut data = Vec::new();
+                f.rewind().and_then(|()| f.read_to_end(&mut data)).map_err(|e| Error::io(path, e))?;
+                Bytes::Owned(data)
+            }
         };
         Self::from_parts(bytes, None, detect_only)
     }
@@ -223,7 +233,8 @@ impl FoloFile {
     }
 
     fn from_parts(bytes: Bytes, imported: Option<FileMetadata>, detect_only: bool) -> Result<Self> {
-        let container = Container::parse(&bytes)?;
+        let mut container = Container::parse(&bytes)?;
+        let packed = super::lut::prepare(&mut container, &bytes, imported.is_some())?;
         let meta = match imported {
             Some(m) => m,
             None => {
@@ -268,7 +279,7 @@ impl FoloFile {
             "a weights file holds only the model namespace, but it has {}",
             non_model.join(", ")
         );
-        let mut file = Self { bytes, container, meta, index, warnings, checkpoint: None };
+        let mut file = Self { bytes, container, packed, meta, index, warnings, checkpoint: None };
         if file.meta.kind() == FileKind::Checkpoint {
             file.checkpoint = Some(checkpoint::validate(&file)?);
         }
@@ -316,12 +327,12 @@ impl FoloFile {
         &self.warnings
     }
 
-    /// Every tensor entry, in header order.
+    /// Logical tensors in header order. Packed tensors retain their physical byte offsets.
     pub fn tensor_infos(&self) -> &[TensorInfo] {
         &self.container.tensors
     }
 
-    /// Entry of `name`.
+    /// Logical dtype and shape of `name`, with its physical byte offsets.
     pub fn info(&self, name: &str) -> Option<&TensorInfo> {
         self.index.get(name).map(|&i| &self.container.tensors[i])
     }
@@ -346,8 +357,14 @@ impl FoloFile {
 
     /// Decode a tensor (CPU).
     pub fn tensor(&self, name: &str) -> Result<Tensor> {
-        let info = self.info(name).ok_or_else(|| Error::Load(format!("the file has no tensor `{name}`")))?;
-        decode(info, self.container.data(&self.bytes, info))
+        let &i =
+            self.index.get(name).ok_or_else(|| Error::Load(format!("the file has no tensor `{name}`")))?;
+        let info = &self.container.tensors[i];
+        let data = self.container.data(&self.bytes, info);
+        match self.packed.get(i) {
+            Some(Some(block)) => block.decode(info, data),
+            _ => decode(info, data),
+        }
     }
 
     pub(crate) fn counter(&self, name: &str) -> Result<u64> {
@@ -462,6 +479,16 @@ impl FoloFile {
             problems.extend(absent.iter().map(|n| format!("missing `{n}`")));
             ensure_err!(problems.is_empty(), Load, "strict load failed: {}", problems.join("; "));
         }
+        // A malformed late block must fail before changing earlier parameters.
+        // Visit only selected weights, without retaining a second decoded model.
+        if !self.packed.is_empty() {
+            for &(_, _, fname) in &plan {
+                let i = self.index[fname];
+                if let Some(block) = self.packed[i] {
+                    block.validate(self.container.data(&self.bytes, &self.container.tensors[i]))?;
+                }
+            }
+        }
         let _g = no_grad();
         let mut loaded = Vec::with_capacity(plan.len());
         for (dst, name, fname) in plan {
@@ -498,6 +525,12 @@ impl ModelFile {
         FoloFile::open_inner(path.as_ref(), true)?.into_model_file()
     }
 
+    /// Open a detection file from the same handle used to inspect its header.
+    /// Reads from the beginning and uses `path` only for diagnostics.
+    pub fn from_open_file(file: std::fs::File, path: &Path) -> Result<Self> {
+        FoloFile::from_open_file(file, path, true)?.into_model_file()
+    }
+
     /// Parse an in-memory detection `.folo` file.
     pub fn from_bytes(bytes: Vec<u8>) -> Result<Self> {
         FoloFile::from_parts(Bytes::Owned(bytes), None, true)?.into_model_file()
@@ -528,9 +561,9 @@ impl ModelFile {
         pub fn checkpoint(&self) -> Option<&CheckpointMeta>;
         /// Warnings from opening (ignored reserved tensors).
         pub fn warnings(&self) -> &[String];
-        /// Every tensor entry, in header order.
+        /// Logical tensors in header order. Packed tensors retain their physical byte offsets.
         pub fn tensor_infos(&self) -> &[TensorInfo];
-        /// Entry of `name`.
+        /// Logical dtype and shape of `name`, with its physical byte offsets.
         pub fn info(&self, name: &str) -> Option<&TensorInfo>;
         /// Full names in namespace `ns`, sorted.
         pub fn names(&self, ns: Namespace) -> Vec<&str>;
