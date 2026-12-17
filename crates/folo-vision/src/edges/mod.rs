@@ -73,6 +73,15 @@ fn refine(canvas: &Canvas<'_>, dets: &mut [Detection]) {
     }
 }
 
+// A strip uses each normal position on all 16 scans, and each tangential
+// position for all 21 samples. Split the bilinear address calculation by axis.
+#[derive(Clone, Copy)]
+struct Tap {
+    index: usize,
+    delta: usize,
+    fraction: f32,
+}
+
 // A planar or interleaved grid with the real image inside integer bounds.
 struct Canvas<'a> {
     pixels: &'a [u8],
@@ -101,17 +110,20 @@ impl<'a> Canvas<'a> {
         }
     }
 
-    fn sample(&self, x: f32, y: f32) -> [f32; 3] {
-        // Clamp to actual pixel centers. At the last center either fraction
-        // is exactly zero, so the second tap can reuse the first address.
-        let [left, top, right, bottom] = self.bounds;
-        let x = (x - 0.5).clamp(left, right - 1.);
-        let y = (y - 0.5).clamp(top, bottom - 1.);
-        let (i, j) = (x as usize, y as usize);
-        let (u, v) = (x - i as f32, y - j as f32);
-        let index = j * self.row + i * self.pixel - self.origin;
-        let dx = if u == 0. { 0 } else { self.pixel };
-        let dy = if v == 0. { 0 } else { self.row };
+    fn tap(&self, at: f32, axis: usize) -> Tap {
+        // Clamp to the real image, even in a padded canvas. At the
+        // final pixel the second tap has zero weight and can alias it.
+        let v = (at - 0.5).clamp(self.bounds[axis], self.bounds[axis + 2] - 1.);
+        let pos = v as usize;
+        let fraction = v - pos as f32;
+        let stride = if axis == 0 { self.pixel } else { self.row };
+        Tap { index: pos * stride, delta: if fraction == 0. { 0 } else { stride }, fraction }
+    }
+
+    fn sample(&self, x: Tap, y: Tap) -> [f32; 3] {
+        let index = y.index + x.index - self.origin;
+        let (dx, dy) = (x.delta, y.delta);
+        let (u, v) = (x.fraction, y.fraction);
         std::array::from_fn(|k| {
             let p = index + k * self.channel;
             let lerp = |n: usize| (1. - u) * f32::from(self.pixels[n]) + u * f32::from(self.pixels[n + dx]);
@@ -177,17 +189,16 @@ fn features(img: &Canvas<'_>, d: &Detection, side: usize, rank: usize) -> [f32; 
         (rank as f32).ln_1p(),
         scale / width,
     ]);
-    let sample = |normal: f32, along: f32| {
-        let (x, y) = if axis == 0 { (normal, along) } else { (along, normal) };
-        img.sample(x, y)
-    };
+    let taps: [_; STEPS + 1] =
+        std::array::from_fn(|j| img.tap(b[side] + scale * sign * offset(j as i32 - 10), axis));
     let dx: [f32; STEPS] = std::array::from_fn(|j| {
         let dist = (offset(j as i32 - 9) - offset(j as i32 - 10)) * scale;
         (1. / dist.max(0.5)).sqrt()
     });
     // Per interval, accumulate contrast, relative contrast, its square,
     // luminance slope, adjacent-scan agreement and peak-normalized contrast.
-    let mut strip = [[0f32; 6]; STEPS];
+    let [mut contrast, mut relative, mut squared, mut slope_sum, mut agreement, mut peak] =
+        [[0f32; STEPS]; 6];
     let mut raw = 0.;
     let mut front = 0.;
     let mut den = 0.;
@@ -195,8 +206,10 @@ fn features(img: &Canvas<'_>, d: &Detection, side: usize, rank: usize) -> [f32; 
     let mut last_along = [0f32; STEPS];
     for r in 0..ALONG {
         let at = b[perp] + span * (r as f32 + 0.5) / ALONG as f32;
-        let row: [_; STEPS + 1] =
-            std::array::from_fn(|j| sample(b[side] + scale * sign * offset(j as i32 - 10), at));
+        let along = img.tap(at, perp);
+        // Interpolate along x first on both orientations.
+        let row =
+            if axis == 0 { taps.map(|x| img.sample(x, along)) } else { taps.map(|y| img.sample(along, y)) };
         let mut diff = [0f32; STEPS];
         let mut color = [0f32; STEPS];
         let mut total = 0.;
@@ -208,23 +221,30 @@ fn features(img: &Canvas<'_>, d: &Detection, side: usize, rank: usize) -> [f32; 
             let strength = ((p[0] - q[0]).abs() + (p[1] - q[1]).abs() + (p[2] - q[2]).abs()) * (1. / 3.);
             diff[j] = strength * factor;
             color[j] = ((p[0] - q[0]) + (p[1] - q[1]) * 2. + (p[2] - q[2])) * 0.25 * factor;
-            total += diff[j];
-            best = diff[j].max(best);
+        }
+        // Preserve left-to-right sums. Keeping the reductions separate
+        // lets the compiler vectorize arithmetic across positions.
+        for &v in &diff {
+            total += v;
+            best = v.max(best);
         }
         let mut direction = 0.;
-        for (j, record) in strip.iter_mut().enumerate() {
+        for j in 0..STEPS {
             let v = diff[j];
             let norm = v / (total + 36.);
             let slope = color[j] / (v + 8.);
-            record[0] += v;
-            record[1] += norm;
-            record[2] += norm * norm;
-            record[3] += slope;
+            contrast[j] += v;
+            relative[j] += norm;
+            squared[j] += norm * norm;
+            slope_sum[j] += slope;
             if r > 0 {
-                record[4] += slope * last_along[j];
+                agreement[j] += slope * last_along[j];
             }
-            record[5] += v / (best + 9.);
+            peak[j] += v / (best + 9.);
             last_along[j] = slope;
+        }
+        for j in 0..STEPS {
+            let v = diff[j];
             raw += v;
             front += if j < STEPS / 2 { v } else { -v };
             direction += color[j];
@@ -235,16 +255,16 @@ fn features(img: &Canvas<'_>, d: &Detection, side: usize, rank: usize) -> [f32; 
     out[12] = (raw / ALONG as f32).ln_1p();
     out[13] = front / (raw + 128.);
     out[14] = den2 / (den + 128.);
-    let mass = strip.iter().map(|z| z[1]).sum::<f32>();
+    let mass = relative.iter().sum::<f32>();
     out[15] = mass;
-    for (j, v) in strip.into_iter().enumerate() {
+    for j in 0..STEPS {
         out[16 + 6 * j..22 + 6 * j].copy_from_slice(&[
-            v[0].ln_1p(),
-            v[1],
-            v[2] * 10.,
-            v[3].abs(),
-            v[4],
-            v[5],
+            contrast[j].ln_1p(),
+            relative[j],
+            squared[j] * 10.,
+            slope_sum[j].abs(),
+            agreement[j],
+            peak[j],
         ]);
     }
     out
@@ -253,42 +273,51 @@ fn good(b: Xyxy) -> bool {
     b.width() >= 2. && b.height() >= 2. && b.to_array().iter().all(|x| x.is_finite())
 }
 
+// One read and conversion per coefficient for all four sides.
 fn project<const WIDTH: usize, const OUTPUT: usize>(
-    x: &[f32; WIDTH],
+    x: &[[f32; WIDTH]; 4],
     matrix: &[[i8; OUTPUT]; WIDTH],
     scale: &[f32; OUTPUT],
     bias: &[f32; OUTPUT],
-) -> [f32; OUTPUT] {
-    let mut y = [0f32; OUTPUT];
-    for (value, row) in x.iter().zip(matrix) {
-        for (out, q) in y.iter_mut().zip(row) {
-            *out += value * f32::from(*q);
+) -> [[f32; OUTPUT]; 4] {
+    let mut y = [[0f32; OUTPUT]; 4];
+    for (k, row) in matrix.iter().enumerate() {
+        for (j, &q) in row.iter().enumerate() {
+            let w = f32::from(q);
+            for i in 0..4 {
+                y[i][j] += x[i][k] * w;
+            }
         }
     }
-    std::array::from_fn(|j| {
-        let a = y[j] * scale[j] + bias[j];
-        a / (1.0 + (-a).exp())
+    y.map(|row| {
+        std::array::from_fn(|j| {
+            let a = row[j] * scale[j] + bias[j];
+            a / (1.0 + (-a).exp())
+        })
     })
 }
 
 // The second layer sees this side, its opposite and the mean of the two
 // perpendicular sides. All four predictions see the same initial box.
 fn shifts(img: &Canvas<'_>, d: &Detection, i: usize) -> [f32; 4] {
-    let first: [_; 4] = std::array::from_fn(|side| {
+    let x = std::array::from_fn(|side| {
         let mut x = features(img, d, side, i);
         for j in 0..COLS {
             x[j] = ((x[j] - CENTER[j]) * GAIN[j]).clamp(-4., 4.);
         }
-        project(&x, &SIDE, &SIDE_SCALE, &SIDE_BIAS)
+        x
     });
-    std::array::from_fn(|side| {
-        let mut linked = [0.; 144];
-        linked[..48].copy_from_slice(&first[side]);
-        linked[48..96].copy_from_slice(&first[side ^ 2]);
-        for (j, val) in linked[96..].iter_mut().enumerate() {
+    let first = project(&x, &SIDE, &SIDE_SCALE, &SIDE_BIAS);
+    let linked = std::array::from_fn(|side| {
+        let mut row = [0.; 144];
+        row[..48].copy_from_slice(&first[side]);
+        row[48..96].copy_from_slice(&first[side ^ 2]);
+        for (j, val) in row[96..].iter_mut().enumerate() {
             *val = (first[side ^ 1][j] + first[side ^ 3][j]) * 0.5;
         }
-        let h = project(&linked, &BOX, &BOX_SCALE, &BOX_BIAS);
+        row
+    });
+    project(&linked, &BOX, &BOX_SCALE, &BOX_BIAS).map(|h| {
         let pred = h.iter().zip(&OUT).fold(OFFSET[0], |sum, (v, w)| sum + v * w);
         pred.clamp(-2., 2.) * (0.75 / 20.)
     })

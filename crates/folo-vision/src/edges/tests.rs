@@ -47,6 +47,47 @@ fn two_pixel_cutoff_precedes_unmapping() {
 }
 
 #[test]
+fn cached_taps_match_bilinear_rgb_with_asymmetric_padding() {
+    let img = pattern();
+    let canvas = Canvas::rgb(&img, [9., 16.]);
+    // The canvas stores the original image without the padding. Include
+    // off-image samples and the last pixel on both axes.
+    let at = |x: usize, y: usize, c: usize| f32::from(img.data[3 * (y.min(62) * 96 + x.min(95)) + c]);
+    for y in [-2., 16.5, 16.625, 33.75, 77.75, 78.5, 96.] {
+        let ty = canvas.tap(y, 1);
+        let b = (y - 16.5).clamp(0., 62.);
+        for x in [-3., 9.5, 10., 40.625, 66.125, 104.25, 104.5, 112.] {
+            let tx = canvas.tap(x, 0);
+            let a = (x - 9.5).clamp(0., 95.);
+            let (i, j) = (a as usize, b as usize);
+            let (u, v) = (a.fract(), b.fract());
+            let want = std::array::from_fn(|c| {
+                let row = |r| (1. - u) * at(i, r, c) + u * at(i + 1, r, c);
+                (1. - v) * row(j) + v * row(j + 1)
+            });
+            assert_eq!(canvas.sample(tx, ty), want);
+        }
+    }
+}
+
+#[test]
+fn all_four_sides_keep_the_scalar_projection_order() {
+    let x: [[f32; COLS]; 4] =
+        std::array::from_fn(|side| std::array::from_fn(|i| ((i * 17 + side * 41) % 79) as f32 / 11. - 4.));
+    let actual = project(&x, &SIDE, &SIDE_SCALE, &SIDE_BIAS);
+    for (input, output) in x.iter().zip(actual) {
+        for (j, v) in output.into_iter().enumerate() {
+            let mut sum = 0.;
+            for (a, weights) in input.iter().zip(&SIDE) {
+                sum += *a * f32::from(weights[j]);
+            }
+            let z = sum * SIDE_SCALE[j] + SIDE_BIAS[j];
+            assert_eq!(v.to_bits(), (z / (1. + (-z).exp())).to_bits());
+        }
+    }
+}
+
+#[test]
 fn rgb_matches_independent_reference_and_odd_padding_on_both_layouts() {
     let img = pattern();
     let mut rgb = [candidate()];
