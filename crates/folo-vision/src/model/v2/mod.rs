@@ -533,7 +533,7 @@ impl FoloV2Model {
 
         let reuse = self.fused
             && self.config.scale == "s"
-            && x.device().is_gpu()
+            && (x.device().is_gpu() || (x.device().is_cpu() && !cfg!(target_arch = "wasm32")))
             && !folo_core::is_grad_enabled()
             && !self.is_training();
         let td4 = if reuse {

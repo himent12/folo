@@ -1,4 +1,4 @@
-//! Paired CPU benchmark for FOLO-n downsampling and top-down neck projections.
+//! Paired CPU benchmark for FOLO-n downsampling and Nano and Small top-down neck projections.
 //! RAYON_NUM_THREADS=8 cargo bench -p folo-vision --bench pyramid
 //! Set FOLO_BENCH_WEIGHTS and FOLO_BENCH_IMAGES for a trained FOLO-n parity check.
 mod common;
@@ -14,41 +14,51 @@ fn measure() -> Result<()> {
     let _no_grad = no_grad();
     let mut rng = Rng::seed(2316);
     println!("{} Rayon workers, batch 1, F32, SiLU", rayon::current_num_threads());
-    for (c, h, o, x, y) in [
-        (256, 128, 128, 20, 20),
-        (128, 128, 64, 40, 40),
-        (256, 128, 128, 12, 20),
-        (128, 128, 64, 24, 40),
-        (256, 128, 128, 10, 10),
-        (128, 128, 64, 20, 20),
+    for (c, h, extra, o, x, y) in [
+        (256, 128, 0, 128, 20, 20),
+        (128, 128, 0, 64, 40, 40),
+        (256, 128, 0, 128, 12, 20),
+        (128, 128, 0, 64, 24, 40),
+        (256, 128, 0, 128, 10, 10),
+        (128, 128, 0, 64, 20, 20),
+        (384, 256, 0, 256, 20, 20),
+        (256, 256, 64, 128, 40, 40),
+        (384, 256, 0, 256, 12, 20),
+        (256, 256, 64, 128, 24, 40),
+        (384, 256, 0, 256, 14, 14),
+        (256, 256, 64, 128, 28, 28),
     ] {
         let low = Tensor::randn([1, c, x, y], 0., 0.4, &mut rng);
         let high = Tensor::randn([1, h, x * 2, y * 2], 0., 0.4, &mut rng);
-        let weights = Tensor::randn([o, c + h, 1, 1], 0., 0.05, &mut rng);
+        let detail = (extra > 0).then(|| Tensor::randn([1, extra, x * 2, y * 2], 0., 0.4, &mut rng));
+        let weights = Tensor::randn([o, c + h + extra, 1, 1], 0., 0.05, &mut rng);
         let b = Tensor::randn([o], 0., 0.5, &mut rng);
         let act = Some(UnaryOp::Silu);
-        if folo_core::cpu::try_project_upcat2x(&low, &high, &weights, &b, act)?.is_none() {
-            println!("{c}+{h}->{o} at {x}x{y} uses resize + convolution at this worker count");
+        let fast = || folo_core::cpu::try_project_upcat2x_silu(&low, &high, detail.as_ref(), &weights, &b);
+        if fast()?.is_none() {
+            println!("{c}+{h}+{extra}->{o} at {x}x{y} uses resize + convolution at this worker count");
             continue;
         }
         let run = |i: usize| -> Result<Tensor> {
             if i == 0 {
+                let up = low.upsample_nearest2d(2)?;
+                let parts = [&up, &high, detail.as_ref().unwrap_or(&high)];
                 Tensor::conv2d_act_cat(
-                    &[&low.upsample_nearest2d(2)?, &high],
+                    &parts[..2 + usize::from(extra > 0)],
                     &weights,
                     Some(&b),
                     &Conv2dParams::default(),
                     act,
                 )
             } else {
-                Ok(folo_core::cpu::try_project_upcat2x(&low, &high, &weights, &b, act)?.unwrap())
+                Ok(fast()?.unwrap())
             }
         };
         let (ref0, ref1) = (run(0)?.to_vec::<f32>()?, run(1)?.to_vec::<f32>()?);
         let neq = ref0.iter().zip(&ref1).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
-        assert_eq!(neq, 0, "{c}+{h}->{o} at {x}x{y}");
+        assert_eq!(neq, 0, "{c}+{h}+{extra}->{o} at {x}x{y}");
         let [a, b] = compare(run)?;
-        println!("{c}+{h}->{o} at {x}x{y} {a:.2}us -> {b:.2}us {:.3}x", a / b);
+        println!("{c}+{h}+{extra}->{o} at {x}x{y} {a:.2}us -> {b:.2}us {:.3}x", a / b);
     }
     for (c, o, h, w) in [
         (16, 32, 320, 320),

@@ -419,6 +419,80 @@ in the short blocks, so the gain is sensitive to scheduling and workload.
 - In a batch, the weight gradient makes its images' operands in waves of `lanes` images (above), each wave tiling its
   rows over the K parts it touches.
 
+### Reusing the Small detector's coarse maps on CPU
+
+The two top-down joins in [Small](MODEL.md) have three reduction blocks each.
+In fused native F32 inference at batch one, `cpu::try_project_upcat2x_silu`
+uses a 1×1 projection on the original coarse grid. A coarse site contributes to
+four fine sites. Computing that part on the smaller grid saves
+275,251,200 multiply-adds across both joins at 640×640.
+
+- At P4, the input has 384 coarse channels followed by 256 fine channels.
+  Project the first 256 coarse channels and keep that result separate.
+  Project the next 128 on the coarse grid, repeat the partial sums at
+  double resolution, then continue those dot products with the first
+  128 fine channels. Add the first block's result only now. The last
+  128 fine channels form a third block.
+- At P3, each of the three inputs occupies its own block. Project the 256
+  coarse channels, expand their result, then accumulate 256 fine channels
+  and the 64-channel detail input in that order.
+
+These boundaries keep the same F32 rounding as the concatenated projection.
+The last block applies the bias and SiLU once. The CPU copies the inputs
+under one read guard per distinct storage. Views of the same tensor see
+the same version. A busy storage makes the optimization decline, and all
+guards drop before parallel work starts. The wider projections require
+a 256-channel reduction block, 64 to 6,400 coarse sites, full-width fine
+tiles and enough work saved per worker. Other shapes keep the existing path.
+
+Run `RAYON_NUM_THREADS=2 cargo bench -p folo-vision --bench pyramid` to
+compare the projections. The benchmark checks output bits on seeded tensors
+before timing. It alternates which implementation runs first and discards
+nine warm-up pairs. These are medians of 101 calls per implementation
+in milliseconds on a Google Colab Intel Xeon at 2.20 GHz with two logical
+CPUs sharing one physical core.
+
+| Coarse grid | Join | Original, 1 worker | Reuse, 1 | Original, 2 workers | Reuse, 2 |
+|---|---|---:|---:|---:|---:|
+| 20×20 | P4 | 12.14 | 9.24 | 18.10 | 12.67 |
+| 40×40 | P3 | 35.16 | 30.86 | 20.83 | 18.58 |
+| 12×20 | P4 | 7.02 | 5.15 | 5.78 | 4.20 |
+| 24×40 | P3 | 13.98 | 12.48 | 12.51 | 11.03 |
+| 14×14 | P4 | 5.41 | 4.07 | 4.84 | 3.61 |
+| 28×28 | P3 | 11.35 | 10.81 | 18.02 | 15.03 |
+
+We also timed the complete CPU predictor on that machine. We used the
+[public Small weights](https://github.com/himent12/folo/releases/tag/models),
+F32, one image per call, square letterboxing and DFL-Rank. A call starts with
+decoded RGB data and ends with output boxes. The two processes took turns
+on the same 64 COCO val2017 paths sampled as in the
+[Colab comparison](notes/colab-detection.md#what-a-prediction-costs).
+Each row reports the median of the round medians in milliseconds and the
+number of rounds in which reuse was faster. Every paired prediction
+fingerprint matched. A change in the join time can be difficult to
+distinguish from scheduling noise in the full predictor.
+
+| Workers | Calls per round | Side | Original | Reuse | Faster rounds |
+|---:|---:|---:|---:|---:|---:|
+| 2 | 40 | 448 | 214.65 | 215.04 | 4/8 |
+| 2 | 40 | 512 | 250.04 | 258.42 | 5/8 |
+| 2 | 40 | 640 | 415.20 | 410.13 | 7/8 |
+| 2 | 4 | 448 | 213.30 | 208.53 | 58/64 |
+| 2 | 4 | 512 | 249.86 | 245.26 | 51/64 |
+| 2 | 4 | 640 | 413.91 | 410.69 | 39/64 |
+| 1 | 4 | 448 | 239.95 | 238.48 | 43/64 |
+| 1 | 4 | 512 | 283.50 | 278.02 | 49/64 |
+| 1 | 4 | 640 | 458.95 | 453.15 | 42/64 |
+
+The long rounds followed 20 warm-up calls per process, the short ones 16.
+These measurements predate the rebase and the change to acquire all
+input guards together. The timed build copied each input under a separate
+read guard. The source trees were
+`2b0604fa216956816fe17eb22e4624bc12928ee6` and
+`123bd4729384aa3778d542e8fdad3f2ff6c39b41`. The later GPU autocast
+guard, ONNX export changes and reporting edits are outside the measured
+CPU prediction path.
+
 ### Nearest-neighbor decoder products
 
 The decoder takes a coarse feature map, repeats each site twice in both axes and then

@@ -257,7 +257,9 @@ pub(super) fn project_neck(
         && conv.config().params() == folo_core::Conv2dParams::default()
         && let Some(bias) = &conv.bias
     {
-        let y = if low.device().is_cpu() && detail.is_none() {
+        let y = if low.device().is_cpu() && entry.act == Activation::Silu {
+            folo_core::cpu::try_project_upcat2x_silu(low, skip, detail, &conv.weight, bias)?
+        } else if low.device().is_cpu() && detail.is_none() {
             folo_core::cpu::try_project_upcat2x(low, skip, &conv.weight, bias, entry.act.unary_op())?
         } else if low.device().is_gpu() && entry.act == Activation::Silu {
             folo_gpu::try_project_upcat2x(low, skip, detail, &conv.weight, bias)?

@@ -1,9 +1,9 @@
 //! Reuse the coarse prefix of a 1×1 projection after 2× nearest-neighbor expansion.
-//! The prefix either ends at a K block boundary or supplies the initial registers
-//! of a single K block, preserving the unfactored dot product's rounding.
+//! A full K block contributes a separately rounded sum. A partial block must
+//! seed the registers before the first product on the finer grid.
 
 use super::gemm::{self, BiasAct, KC, Strided};
-use super::{alloc_uninit, contiguous_f32, pool, recycle};
+use super::{PooledSlice, alloc_uninit, contiguous_f32, f32s, pool, recycle, snapshot_into};
 use crate::ops::with_views_of;
 use crate::{DType, Result, Tensor, UnaryOp};
 
@@ -88,10 +88,184 @@ pub fn try_project_upcat2x(
     })
 }
 
+// The skip and detail views can share storage. Hold one deduplicated set
+// of guards for the whole gather, without waiting on a second storage or
+// entering Rayon under a guard. Even pool allocation can invoke Rayon.
+fn projection_inputs<const N: usize>(ts: [&Tensor; N]) -> Result<Option<[PooledSlice<'static>; N]>> {
+    let mut inputs = ts.map(|t| alloc_uninit(t.numel()));
+    crate::ops::try_with_views_dyn(&ts, |views| {
+        for (view, dst) in views.iter().zip(&mut inputs) {
+            snapshot_into(f32s(view, "project_upcat2x_silu")?, view.layout, dst);
+        }
+        Ok(inputs.map(PooledSlice::Owned))
+    })
+    .transpose()
+}
+
+/// Batch-one CPU projection with bias, SiLU and an optional third, full-resolution
+/// detail input. The logical input order is `[nearest 2× coarse, fine, detail]`.
+/// Returns `None` when the caller should expand and project as usual.
+pub fn try_project_upcat2x_silu(
+    coarse: &Tensor,
+    fine: &Tensor,
+    detail: Option<&Tensor>,
+    weight: &Tensor,
+    bias: &Tensor,
+) -> Result<Option<Tensor>> {
+    if detail.is_none() && coarse.dims().get(1) != Some(&384) {
+        return try_project_upcat2x(coarse, fine, weight, bias, Some(UnaryOp::Silu));
+    }
+    if cfg!(target_arch = "wasm32")
+        || crate::is_grad_enabled()
+        || [coarse, fine, weight, bias]
+            .into_iter()
+            .chain(detail)
+            .any(|t| !t.device().is_cpu() || t.dtype() != DType::F32)
+    {
+        return Ok(None);
+    }
+    let [1, lo, h, w] = coarse.dims() else { return Ok(None) };
+    let (lo, h, w) = (*lo, *h, *w);
+    let Some(area) = h.checked_mul(w) else { return Ok(None) };
+    if !(64..=6400).contains(&area) || !(4 * area).is_multiple_of(gemm::NR) {
+        return Ok(None);
+    }
+    let (out, cin) = match (lo, detail) {
+        (384, None) if KC == 256 => (256, 640),
+        (256, Some(t)) if KC == 256 && t.dims() == [1, 64, 2 * h, 2 * w] => (128, 576),
+        _ => return Ok(None),
+    };
+    let n = area * 4;
+    let threads = rayon::current_num_threads();
+    if fine.dims() != [1, KC, 2 * h, 2 * w]
+        || weight.dims() != [out, cin, 1, 1]
+        || bias.dims() != [out]
+        || !worth_splitting(out, n, lo, cin, threads)
+    {
+        return Ok(None);
+    }
+    let (x, y, wt, b, tail) = if let Some(t) = detail {
+        let Some([x, y, wt, b, z]) = projection_inputs([coarse, fine, weight, bias, t])? else {
+            return Ok(None);
+        };
+        (x, y, wt, b, Some(z))
+    } else {
+        let Some([x, y, wt, b]) = projection_inputs([coarse, fine, weight, bias])? else {
+            return Ok(None);
+        };
+        (x, y, wt, b, None)
+    };
+    let lhs = |k| Strided::lhs(&wt, k, cin, 1);
+    let project = |k, count| {
+        let a = lhs(k);
+        let rhs = Strided::rhs(&x, k * area, area, 1);
+        let mut v = alloc_uninit(out * area);
+        gemm::gemm_ex(out, area, count, &a, &rhs, &mut v, area, false, threads, None);
+        v
+    };
+    let prefix = project(0, KC);
+    let fine_grid = Strided::rhs(&y, 0, n, 1);
+    let epi = BiasAct { bias: Some(&b), act: Some(UnaryOp::Silu) };
+    let mut dst;
+    if let Some(t) = tail {
+        // P3 has three separately rounded blocks of 256, 256 and 64 channels.
+        dst = pool::upsample_nearest2d(&prefix, (out, h, w), [2, 2]);
+        recycle(prefix);
+        gemm::gemm_ex(out, n, KC, &lhs(KC), &fine_grid, &mut dst, n, true, threads, None);
+        let rhs = Strided::rhs(&t, 0, n, 1);
+        gemm::gemm_ex(out, n, 64, &lhs(2 * KC), &rhs, &mut dst, n, true, threads, Some(epi));
+    } else {
+        // P4's middle block straddles the resize. Carry its first half
+        // into the fine-grid products before adding the first block.
+        let half = KC / 2;
+        let seed = project(KC, half);
+        dst = pool::upsample_nearest2d(&seed, (out, h, w), [2, 2]);
+        recycle(seed);
+        let plain = BiasAct { bias: None, act: None };
+        gemm::gemm_continue(out, n, half, &lhs(lo), &fine_grid, &mut dst, threads, plain);
+        for (src, rows) in prefix.chunks_exact(w).zip(dst.chunks_exact_mut(w * 4)) {
+            let (a, b) = rows.split_at_mut(2 * w);
+            for ((&v, left), right) in src.iter().zip(a.as_chunks_mut::<2>().0).zip(b.as_chunks_mut::<2>().0)
+            {
+                left[0] += v;
+                left[1] += v;
+                right[0] += v;
+                right[1] += v;
+            }
+        }
+        recycle(prefix);
+        let last = Strided::rhs(&y, half * n, n, 1);
+        gemm::gemm_ex(out, n, half, &lhs(2 * KC), &last, &mut dst, n, true, threads, Some(epi));
+    }
+    Tensor::from_vec(dst, [1, out, 2 * h, 2 * w]).map(Some)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::{Conv2dParams, no_grad, rng::Rng};
+
+    #[test]
+    fn projection_views_share_one_read_and_decline_a_busy_storage() -> Result<()> {
+        let x = Tensor::from_vec(vec![1., 2., 3., 4., 5., 6.], [3, 2])?;
+        let a = x.narrow(1, 0, 1)?;
+        let b = x.narrow(1, 1, 1)?;
+        let bias = Tensor::zeros([3]);
+        let read = || projection_inputs([&a, &bias, &b]);
+        let [left, _, right] = read()?.unwrap();
+        {
+            let _writer = bias.cell().write();
+            assert!(read()?.is_none());
+        }
+        x.fill_assign(0.)?;
+        assert_eq!(&*left, &[1., 3., 5.]);
+        assert_eq!(&*right, &[2., 4., 6.]);
+        Ok(())
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn three_k_blocks_preserve_the_two_internal_boundaries() -> Result<()> {
+        let mut rng = Rng::seed(7113);
+        let pools = [1, 4].map(|n| rayon::ThreadPoolBuilder::new().num_threads(n).build().unwrap());
+        for (lo, extra, out) in [(384, 0, 256), (256, 64, 128)] {
+            let low = Tensor::randn([1, lo, 12, 8], 0., 0.35, &mut rng).transpose(2, 3)?;
+            let fine = Tensor::randn([1, 256 + extra, 16, 24], 0., 0.45, &mut rng);
+            let skip = fine.narrow(1, 0, 256)?;
+            let detail = (extra > 0).then(|| fine.narrow(1, 256, extra)).transpose()?;
+            let wt = Tensor::randn([out, lo + 256 + extra, 1, 1], 0., 0.15, &mut rng);
+            let b = Tensor::randn([out], 0., 0.35, &mut rng);
+            let op = || try_project_upcat2x_silu(&low, &skip, detail.as_ref(), &wt, &b);
+            assert!(op()?.is_none());
+            let _guard = no_grad();
+            let up = low.upsample_nearest2d(2)?;
+            let parts = [&up, &skip, detail.as_ref().unwrap_or(&skip)];
+            let expected = Tensor::conv2d_act_cat(
+                &parts[..2 + usize::from(extra > 0)],
+                &wt,
+                Some(&b),
+                &Conv2dParams::default(),
+                Some(UnaryOp::Silu),
+            )?
+            .to_vec::<f32>()?;
+            for pool in &pools {
+                let actual = pool.install(|| {
+                    let _guard = no_grad();
+                    op().unwrap().unwrap()
+                });
+                assert_eq!(actual.dims(), &[1, out, 16, 24]);
+                assert!(
+                    actual.to_vec::<f32>()?.iter().zip(&expected).all(|(x, y)| x.to_bits() == y.to_bits())
+                );
+            }
+            assert!(try_project_upcat2x_silu(&low, &skip, Some(&skip), &wt, &b)?.is_none());
+            assert!(
+                try_project_upcat2x_silu(&low, &skip, detail.as_ref(), &wt, &b.to_dtype(DType::F16)?)?
+                    .is_none()
+            );
+        }
+        Ok(())
+    }
 
     #[test]
     fn large_pools_keep_small_parallel_projections_in_one_gemm() {

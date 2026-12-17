@@ -38,8 +38,7 @@ pub use conv::try_project_up2x;
 pub use elementwise::{SILU_MAX_REL_ERR, fast_exp, silu, silu_backward};
 pub(crate) use pool_alloc::{alloc_filled, alloc_uninit, alloc_zeroed, recycle};
 pub use pool_alloc::{buffer_cache_bytes, clear_buffer_cache, poison_uninit, set_buffer_cache_limit};
-pub use pyramid::try_project_upcat2x;
-#[cfg(not(target_arch = "wasm32"))]
+pub use pyramid::{try_project_upcat2x, try_project_upcat2x_silu};
 use snapshot::snapshot_into;
 pub(crate) use snapshot::snapshots_f32;
 
