@@ -13,6 +13,11 @@ Three different things in this repository are called "bench":
 | vision benchmarks, the Studio and API feature (stress conditions, plans, leaderboards) | `crates/folo-bench`, `/api/bench/...` | [docs/BENCH.md](../docs/BENCH.md) |
 | Rust speed benchmarks | `crates/<crate>/benches/*.rs`, run with `cargo bench -p <crate> --bench <name>` | [docs/BENCHMARKS.md](../docs/BENCHMARKS.md) |
 
+## Choosing an image size
+
+[`sizing/fit.py`](sizing/fit.py) fits the optional [single-pass size selector](../docs/notes/auto-size.md)
+using COCO train2017. It shares the RGB feature extractor with Rust prediction.
+
 ## World and Omni rollouts
 
 [Motion feedback](motion/README.md) describes the optional learned RGB update,

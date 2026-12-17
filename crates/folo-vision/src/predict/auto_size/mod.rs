@@ -6,6 +6,8 @@ use super::{
 };
 use weights::*;
 
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod fit;
 mod weights;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
