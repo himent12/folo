@@ -78,6 +78,9 @@ pub(super) fn prepare(
             info.name
         );
         let (desc, shape) = Table::parse(container.data(bytes, info))?;
+        if info.name.ends_with(".w3x3") && !matches!(shape.as_slice(), [_, _, 3, 3]) {
+            return Err(invalid());
+        }
         let info = &mut container.tensors[i];
         info.dtype = FileDType::F16;
         info.shape = shape;
@@ -355,6 +358,7 @@ mod tests {
         }
         data.extend([0; 9]);
         let n = data.len();
+        assert!(ModelFile::from_bytes(bytes(header(), "a.w3x3", data.clone())).is_err());
         let strip = |s: &str| (s.to_owned(), Tensor::from_vec(Vec::<u8>::new(), [0]).unwrap());
         let entries = [
             strip("a.w3x1"),
@@ -379,7 +383,14 @@ mod tests {
     fn initializer_rejects_wrong_fusion_status_and_unbacked_zero_extents() {
         let mut h = init_header();
         let d = block(4, false, true).0;
+        for meta in [header(), h.clone()] {
+            assert!(ModelFile::from_bytes(bytes(meta, "a.w1x1", Vec::new())).is_err());
+        }
         assert!(ModelFile::from_bytes(bytes(h.clone(), "layer.weight", d.clone())).is_ok());
+        for conv in [false, true] {
+            let wrong = block(4, false, conv).0;
+            assert!(ModelFile::from_bytes(bytes(h.clone(), "a.w3x3", wrong)).is_err());
+        }
         h.insert("folo.fused".into(), "true".into());
         assert!(ModelFile::from_bytes(bytes(h, "layer.weight", d.clone())).is_err());
         for (kernel, shape, name) in [

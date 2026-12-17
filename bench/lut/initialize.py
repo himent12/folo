@@ -76,6 +76,24 @@ def bn(bias, gamma, beta):
     return y
 
 
+def model_config(header):
+    # ModelConfig fills these when reading older files. Re-export can write
+    # them explicitly or omit default-valued fields again.
+    cfg = {
+        "bn_eps": 1e-3,
+        "bn_momentum": 0.03,
+        "dfl_margin": 0,
+        "compact_box": False,
+        "iou_head": None,
+        "spd_stem": None,
+        "plus": None,
+        "fullpad": None,
+        "mal_bias_prior": None,
+    }
+    cfg.update(json.loads(header["folo.config"]))
+    return cfg
+
+
 def initialize(args):
     md, packed = read(args.packed)
     source, raw = read(args.source)
@@ -91,12 +109,16 @@ def initialize(args):
         or md["folo.dtype"] != "F16"
     ):
         raise ValueError("expected fused LUT1 detector as first argument")
-    if source["folo.dtype"] != "F32" or source.get("folo.fused", "false") != "false":
+    if (
+        source.get("folo.dtype", "F32") != "F32"
+        or source.get("folo.fused", "false") != "false"
+    ):
         raise ValueError("expected original unfused F32 weights as second argument")
     del md["folo.fused"]
-    for key in ("folo.config", "folo.classes"):
-        if json.loads(source[key]) != json.loads(md[key]):
-            raise ValueError(f"mismatched {key}")
+    if model_config(source) != model_config(md):
+        raise ValueError("mismatched folo.config")
+    if json.loads(source["folo.classes"]) != json.loads(md["folo.classes"]):
+        raise ValueError("mismatched folo.classes")
     cfg = json.loads(md["folo.config"])
     cfg["bn_eps"] = EPS
     md["folo.config"] = json.dumps(cfg, separators=(",", ":"))

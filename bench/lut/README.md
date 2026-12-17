@@ -145,7 +145,9 @@ ordinary inference layout.
 
 Run [initialize.py](initialize.py) on the packed file and the original
 unfused F32 weights used to create it. Both inputs must describe the same
-classes and architecture. The output works with both `predict --model`
+classes and architecture. The comparison applies FOLO's model defaults
+when older files omit fields such as BatchNorm epsilon or momentum.
+The output works with both `predict --model`
 and `train --weights`. It starts a new run with fresh optimizer state.
 
 ```sh

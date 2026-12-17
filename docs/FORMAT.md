@@ -187,7 +187,8 @@ model loads in the ordinary unfused layout. Training can update every
 branch and exporting writes ordinary dense weights.
 
 In addition to `*.weight`, an initializer can pack the `*.w3x3` branch of
-a WS-QARep block. A sibling `*.w1x1`, `*.w1x3` or `*.w3x1` may be a U8
+a WS-QARep block. Its packed header must specify `[O,I,3,3]` even if
+all sibling branches use dense storage. A sibling `*.w1x1`, `*.w1x3` or `*.w3x1` may be a U8
 vector of length zero. Each such entry represents a zero F16 tensor whose
 channel counts come from the same block's decoded `*.w3x3` of shape
 `[O,I,3,3]`. Both channel counts must be positive. The suffix gives the
