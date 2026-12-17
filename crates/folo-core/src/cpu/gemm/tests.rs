@@ -122,8 +122,9 @@ fn a_in_place_is_bitwise_the_packed_path() {
         let (rowmaj, colmaj) = (Strided::lhs(&a, 0, k, 1), Strided::lhs(&at, 0, 1, m));
         assert!(rowmaj.rows_in_place().is_some() && colmaj.rows_in_place().is_none());
         let rows: Vec<_> = (0..k).map(|p| b[p * n..].as_ptr()).collect();
-        let (rhs, bp, map) =
-            (Strided::rhs(&b, 0, n, 1), RowPtrs { rows: &rows, n }, ColumnMap { wp: n, ow: n });
+        let rhs = Strided::rhs(&b, 0, n, 1);
+        let bp = RowPtrs { rows: &rows, n, pack: false };
+        let map = ColumnMap { wp: n, ow: n };
         for act in FUSED_ACTS {
             let epi = Some(BiasAct { bias: Some(&bias[..m]), act });
             for threads in [1, 8] {
@@ -133,6 +134,12 @@ fn a_in_place_is_bitwise_the_packed_path() {
                 gemm_rows(m, k, &rowmaj, &bp, &mut r1, map, threads, epi);
                 gemm_rows(m, k, &colmaj, &bp, &mut r2, map, threads, epi);
                 assert_eq!((bits(&c1), bits(&r1)), (bits(&c2), bits(&r2)), "{m}x{n}x{k} {act:?} t={threads}");
+                if m == 64 {
+                    let packed = RowPtrs { pack: true, ..bp };
+                    r2.fill(f32::NAN);
+                    gemm_rows(m, k, &colmaj, &packed, &mut r2, map, threads, epi);
+                    assert_eq!(bits(&r1), bits(&r2), "gathered B with packed A, {act:?} t={threads}");
+                }
             }
         }
     }
