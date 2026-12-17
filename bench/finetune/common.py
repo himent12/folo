@@ -28,7 +28,7 @@ class RunKey:
             raise ValueError(f"variant {self.variant!r} is not one of {VARIANTS}")
         if (self.variant == "holdout") != bool(self.split):
             raise ValueError(f"variant {self.variant!r} with split {self.split!r}: a split is the holdout variant's")
-        if (self.tool == "folo") != self.model.startswith("folo-") or not self.model:
+        if (self.tool == "folo") != self.model.startswith(("folo-", "folo2-")) or not self.model:
             raise ValueError(f"model {self.model!r} does not belong to tool {self.tool!r}")
 
     @property

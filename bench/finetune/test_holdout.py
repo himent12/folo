@@ -19,6 +19,7 @@ from folo_api import ApiError  # noqa: E402
 import holdout  # noqa: E402
 import render_table  # noqa: E402
 import run_folo  # noqa: E402
+import run_state  # noqa: E402
 
 HAS_PIL = importlib.util.find_spec("PIL") is not None
 TOY = fake_folo.toy_spec(classes=("signature",), eval_split="test")
@@ -271,14 +272,15 @@ class Runner(fake_folo.Case):
         same, path = m.run_spec(keys[0])["selection"], keys[0].result_path(results)
         self.assertEqual(path.name, "folo-n-toy-holdout-ho0-s0.json")
         weights = m.run_spec(keys[0])["weights"]
-        ok = common.result_record(keys[0], metrics={"ap": 0.5}, versions={"selection": same}, weights=weights)
+        versions = {"selection": same, "run_fingerprint": run_state.fingerprint(m.run_spec(keys[0]))}
+        ok = common.result_record(keys[0], metrics={"ap": 0.5}, versions=versions, weights=weights)
         for bad in ({**ok, "versions": {"selection": {**same, "layout_sha256": "00"}}}, "{", {"version": 0}, [1], {**ok, "metrics": {}}, {**ok, "metrics": {"ap": None}}):
             path.write_text(bad if isinstance(bad, str) else json.dumps(bad))
             with self.assertRaises(SystemExit):
-                run_folo.run_matrix(m, keys, ["holdout"])
+                run_folo.run_matrix(m, keys)
             self.assertEqual((self.server.registered, self.server.created), ([], []))
         common.write_json_atomic(path, ok)
-        run_folo.check_results(keys, {k.stem: same for k in keys}, results, weights)
+        run_folo.check_results(m, keys)
 
 
 if __name__ == "__main__":

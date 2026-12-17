@@ -3,9 +3,12 @@
 Most people train on a few hundred of their own images, starting from pretrained weights. This harness measures
 that: it fine-tunes **folo-n** from FOLO's COCO weights and **Ultralytics YOLO26n** from `yolo26n.pt` on four small
 public datasets and scores both with **one scorer** (pycocotools against one ground truth). The numbers go into
-[docs/BENCHMARKS.md](../../docs/BENCHMARKS.md), *Fine-tuning on small datasets*. The harness is not tied to the
-nano size: `run_folo.py --arch folo-s --weights <folo-s weights>` and `run_ultralytics.py --weights yolo26s.pt` add
-an `s` row, and the renderer pairs models by size letter (folo-n with yolo26n, folo-s with yolo26s), one table each.
+[docs/BENCHMARKS.md](../../docs/BENCHMARKS.md), *Fine-tuning on small datasets*. For Small, run
+`run_folo.py --weights folo-s` on a local server and `run_ultralytics.py --weights yolo26s.pt`.
+FOLO uses the server's architecture name for the run and its scratch control. The Small download
+uses `folo2-s`. Its results have separate keys and a separate table from older v1 Small runs.
+The scratch control uses the default architecture settings for the family and size. It does
+not inherit checkpoint options such as Nano's compact box head or Small's Plus configuration.
 
 | file | what it does |
 |---|---|
@@ -141,7 +144,8 @@ check the dataset's files against the recorded layout digest (hashed again, not 
 a run and before scoring it.
 
 `run_folo.py` hashes the server's stored weights once before starting a transfer matrix. It
-checks the recorded name and SHA-256 before reusing a result. When you update a model,
+checks the recorded name, SHA-256 and run fingerprint before reusing a result. The fingerprint
+check also applies to scratch runs. When you update a model or change the training settings,
 use fresh work and results folders. The checked-in results are historical measurements.
 
 `run_folo.py` takes an OS lock on its `--work-dir` (`run_folo.lock`; a second runner there is refused), gives it

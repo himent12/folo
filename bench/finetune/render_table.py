@@ -41,8 +41,9 @@ def render(results: list[dict], metas: list[dict], epochs: int, seeds: int) -> t
     sizes = sorted({common.size_of(g[2]) for g in groups} | {"n"}, key=lambda z: ("nsmlx".find(z), z))
     for size in sizes:
         models = {t: sorted({g[2] for g in groups if g[1] == t and common.size_of(g[2]) == size}) for t in common.TOOLS}
-        fm, um = (models["folo"] or [f"folo-{size}"])[0], (models["ultralytics"] or [f"yolo26{size}"])[0]
-        lines.extend(results_table(groups, names, fm, um, seeds, epochs, ignored if size == sizes[0] else 0))
+        um = (models["ultralytics"] or [f"yolo26{size}"])[0]
+        for fm in models["folo"] or [f"folo-{size}"]:
+            lines.extend(results_table(groups, names, fm, um, seeds, epochs, ignored if size == sizes[0] else 0))
     if gpus := sorted({gpu for grp in groups.values() for gpu in grp["gpus"]}):
         lines.append("Trained on: " + "; ".join(gpus) + ".")
     return "\n".join(lines).rstrip("\n") + "\n", summary

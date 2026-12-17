@@ -351,6 +351,10 @@ class Render(unittest.TestCase):
             self.assertIn(s, text)
         self.assertLess(text.index("folo-n against"), text.index("folo-s against"))
         self.assertEqual(len(summary["groups"]), 3)
+        rs.append(result("folo", "bccd", "pretrained", 0, 0.8, model="folo2-s"))
+        text, _ = render_table.render(rs, self.META, epochs=100, seeds=3)
+        self.assertIn("folo-s against yolo26s", text)
+        self.assertIn("folo2-s against yolo26s", text)
 
     def test_update_replaces_between_markers_only(self):
         with tempfile.TemporaryDirectory() as t:

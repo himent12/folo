@@ -32,12 +32,39 @@ class Owners(Case):
         weights = {"name": "folo-n", "sha256": hashlib.sha256(b"current").hexdigest()}
         self.assertEqual(m.base_model()["sha256"], weights["sha256"])
         m.api.s.get.assert_called_once_with("http://server/api/models/folo-n/weights", stream=True, timeout=600)
+        versions = {"run_fingerprint": run_state.fingerprint(m.run_spec(key))}
         for prior in (None, {**weights, "name": "retired"}, {**weights, "sha256": "ab" * 32}):
-            common.write_json_atomic(key.result_path(m.results), common.result_record(key, metrics={"ap": 0.5}, weights=prior))
+            common.write_json_atomic(key.result_path(m.results), common.result_record(key, metrics={"ap": 0.5}, weights=prior, versions=versions))
             with self.assertRaisesRegex(SystemExit, "fresh --results"):
-                run_folo.run_matrix(m, [key], ["pretrained"])
-        common.write_json_atomic(key.result_path(m.results), common.result_record(key, metrics={"ap": 0.5}, weights=weights))
-        run_folo.check_results([key], {}, m.results, weights)
+                run_folo.run_matrix(m, [key])
+        common.write_json_atomic(key.result_path(m.results), common.result_record(key, metrics={"ap": 0.5}, weights=weights, versions=versions))
+        run_folo.check_results(m, [key])
+
+    def test_scratch_results_require_the_same_run_fingerprint(self):
+        m = self.matrix("a")
+        rec = common.result_record(KEY, metrics={"ap": 0.5}, epochs_planned=100)
+        common.write_json_atomic(KEY.result_path(m.results), rec)
+        with self.assertRaisesRegex(SystemExit, "fresh --results"):
+            run_folo.check_results(m, [KEY])
+        rec["versions"] = {"run_fingerprint": run_state.fingerprint(m.run_spec(KEY))}
+        common.write_json_atomic(KEY.result_path(m.results), rec)
+        run_folo.check_results(m, [KEY])
+        m.args.epochs = 2
+        with self.assertRaisesRegex(SystemExit, "fresh --results"):
+            run_folo.check_results(m, [KEY])
+
+    def test_small_public_name_and_architecture_are_distinct(self):
+        m = self.matrix("a", weights="folo-s", arch="folo-s", compute=None, device="cpu")
+        m.api = MagicMock(base="http://server")
+        m.api.get.return_value = {"models": [{"id": "folo-s", "name": "folo-s", "arch": "folo-s", "arch_name": "folo2-s"}]}
+        with self.assertRaisesRegex(SystemExit, "--arch folo2-s"):
+            m.base_model()
+        m.args.arch = None
+        arch = m.base_model()["arch_name"]
+        for variant in ("scratch", "pretrained"):
+            key = common.RunKey("folo", arch, "bccd", variant, 0)
+            self.assertEqual(run_folo.train_config(key, "ds_1", m.args, None, "ft-a")["arch"], "folo2-s")
+            self.assertTrue(key.stem.startswith("folo2-s-"))
 
     def test_the_owner_id_is_on_disk_before_anything_is_submitted(self):
         m = self.matrix("a")
