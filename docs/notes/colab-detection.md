@@ -74,11 +74,11 @@ Linux process high-water mark after prediction. The T4 rows use the maximum
 sampled NVML process memory. Runtime libraries, allocator pools and the GPU
 context contribute to these totals. Sampling can miss short spikes.
 
-| Process memory | FOLO-n | YOLO26n NMS | FOLO-s | YOLO26s NMS |
-|---|---:|---:|---:|---:|
-| T4 FP16 | 206 | 246 | 212 | 256 |
-| T4 FP32 | 203 | 262 | 466 | 314 |
-| CPU FP32 | 134 | 482 | 310 | 581 |
+| Peak process memory | FOLO-n | YOLO26n NMS | YOLO26n end-to-end | FOLO-s | YOLO26s NMS | YOLO26s end-to-end |
+|---|---:|---:|---:|---:|---:|---:|
+| T4 FP16, GPU MiB | 206 | 246 | 226 | 212 | 256 | 254 |
+| T4 FP32, GPU MiB | 203 | 262 | 244 | 466 | 314 | 300 |
+| CPU FP32, RSS MiB | 134 | 482 | 398 | 310 | 581 | 493 |
 
 Small used more GPU memory in FP32 than either YOLO26s head, despite its
 smaller download. Its FP16 peak was lower than either head.
@@ -120,7 +120,10 @@ COCO train2017 images with 125 labeled boxes in memory. Both training loops
 read the same resized RGB bytes and box labels. Each step included the
 forward pass, assignment, native loss, backward pass, SGD update and device
 synchronization. The learning rate was 0.0001 with momentum 0.937 and zero
-weight decay. Both mixed-precision runs used an initial loss scale of 128.
+weight decay. Both frameworks used FP16 automatic mixed precision with an
+initial loss scale of 128 for the mixed-precision runs. FOLO used Vulkan
+with `FOLO_GPU_TENSOR_CORES=1` for eligible operations. Ultralytics used
+PyTorch on CUDA.
 We excluded the data loader, augmentation, EMA and checkpoint writes.
 
 | T4, batch 16 | FOLO-n | YOLO26n | FOLO-s | YOLO26s |
@@ -151,8 +154,11 @@ two settings on the same images, in AP points.
 |---|---:|---:|
 | Add edge refinement to Nano | +0.22 | +0.18 to +0.27 |
 | Add edge refinement to Small | +0.11 | +0.04 to +0.18 |
+| Nano minus YOLO26n NMS | −2.22 | −2.63 to −1.78 |
 | Refined Nano minus YOLO26n NMS | −2.00 | −2.41 to −1.55 |
+| Small minus YOLO26s NMS | −4.93 | −5.41 to −4.36 |
 | Refined Small minus YOLO26s NMS | −4.82 | −5.29 to −4.26 |
+| Small minus YOLO26n NMS | +2.67 | +2.24 to +3.20 |
 | Refined Small minus YOLO26n NMS | +2.78 | +2.36 to +3.31 |
 
 For each of 2,000 bootstrap samples we drew 5,000 image IDs with

@@ -49,8 +49,8 @@ the model, postprocessing and returning the detections to the host.
 Each time is the median of 512 predictions on 64 images at confidence 0.25.
 FOLO used SEBF and DFL-Rank. YOLO26 used its NMS head.
 
-We separately timed just the FP16 TensorRT graphs on the T4, keeping
-inputs and outputs on the GPU. The pre-NMS one-to-many exports of Nano
+We separately timed graph execution on the T4 with FP16 enabled in TensorRT.
+Inputs and outputs stayed on the GPU. The pre-NMS one-to-many exports of Nano
 and YOLO26n both took 2.12 ms. YOLO26n's end-to-end graph took 1.98 ms,
 including its own box selection. [See the Colab measurements](docs/notes/colab-detection.md)
 for the other heads, training, memory and the limits of these comparisons.
