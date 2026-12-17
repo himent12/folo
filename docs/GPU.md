@@ -1136,6 +1136,47 @@ from nine alternating pairs of 64 calls, with synchronization after each
 group. The unit test checks selected pixels separately with a scalar CPU
 loop and starts both GPU outputs with NaNs to catch missing writes.
 
+##### Colab T4 results
+
+We measured both stages at 640×640 on NVIDIA Vulkan, driver 580.82.07,
+with tensor cores disabled. The table shows microseconds per call.
+All 48 combinations of shape, channel layout and precision in the benchmark
+matched the reference bit for bit, including rectangles and partial tiles.
+
+| Model | Grid | F32 before | F32 after | F16 before | F16 after |
+|---|---:|---:|---:|---:|---:|
+| Nano | 20×20 | 127.01 | 62.93 | 114.43 | 57.51 |
+| Nano | 40×40 | 194.29 | 72.89 | 161.25 | 66.00 |
+| Small | 20×20 | 257.28 | 159.65 | 227.00 | 146.81 |
+| Small | 40×40 | 492.25 | 286.97 | 447.05 | 266.68 |
+
+These two layers account for only part of prediction time. With the
+[published models](BENCHMARKS.md#current-detector-downloads), the complete
+path from decoded RGB pixels to final detections measured as follows.
+Entries are milliseconds per image, taking the median of eight round medians.
+
+| Model | F32 before | F32 after | F16 before | F16 after |
+|---|---:|---:|---:|---:|
+| Nano | 5.144 | 4.956 | 4.745 | 4.595 |
+| Small | 12.695 | 12.438 | 11.986 | 11.780 |
+
+We ran two persistent predictors built with `--profile fast` from development
+trees `025be766d` and `a48bcedf2`. They used the same inference path except
+for the projection. A change to initialization file checks in the second
+build ran before timing. Both ran with `FOLO_GPU_TENSOR_CORES=0`, a square
+640-pixel input, batch one, confidence 0.25, IoU 0.78, SEBF, DFL-Rank and
+a 300-box cap. We used Python's `random.Random(2316).sample` to draw 64
+images from sorted COCO val2017 JPEG paths and decoded them once. After
+32 warm-up calls per process we alternated which process went first in each
+round, starting at image `(13 × round) mod 64` and wrapping through all 64.
+Each call included resizing and postprocessing, with GPU synchronization
+before starting the clock and before stopping it.
+
+In all four configurations, the new path won all eight paired rounds.
+Detection counts and fingerprints of classes, scores and coordinates matched
+in every round. These timings apply to the tested T4 and settings. With
+tensor cores enabled, eligible F16 calls keep the cooperative kernel.
+
 #### What was tried (RTX 4080 SUPER, Vulkan, square SGEMM, GFLOPS)
 
 | Step | 512 | 1024 | 2048 | 4096 |
