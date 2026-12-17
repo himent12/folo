@@ -140,7 +140,10 @@ fn export_rgb_edge_rows() -> Result<(), Box<dyn std::error::Error>> {
             .div_scalar(255.)?;
         let dets = model.forward(&x)?.detections(&cfg, 0.)?;
         assert_eq!(dets.len(), b.meta.len());
-        for ((m, ds), p) in b.meta.iter().zip(&dets).zip(b.images_u8.chunks_exact(3 * 640 * 640)) {
+        let (images, tail) = b.images_u8.as_chunks::<{ 3 * 640 * 640 }>();
+        assert!(tail.is_empty());
+        assert_eq!(images.len(), b.meta.len());
+        for ((m, ds), p) in b.meta.iter().zip(&dets).zip(images) {
             assert_eq!(m.index, index, "replaced or reordered training image");
             let id = ids[index];
             export(&mut out, id, &truth[&id], ds, p, m)?;
