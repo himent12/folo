@@ -227,6 +227,10 @@ pub struct ValArgs {
     /// Square input size in pixels [>= 32, multiple of 32] [default: the model's training size].
     #[arg(long)]
     pub imgsz: Option<u32>,
+    /// Trim padding to multiples of 32, as in predict. Mixed canvas sizes keep the batch square.
+    /// Use --batch 1 to trim each image independently. Runs the detector once per image.
+    #[arg(long, conflicts_with_all = VIEW_ARGS)]
+    pub rect: bool,
     /// Match the square base view with a second, horizontally mirrored square [32..=8192, multiple of 32].
     /// Both views use the selected head, fusion and scoring rules. Runs inference twice per image.
     #[arg(long, value_name = "PX")]

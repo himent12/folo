@@ -22,7 +22,7 @@ metrics.rs, eval/, cocoeval.rs           Evaluator (mAP, PR curves, confusion ma
 train/             Trainer: config/, setup (new / resume), auto_batch (GPU VRAM-budget prober), run (epochs), epoch,
                    feed (GPU staging), device, teacher (distillation), gauge (Floor Conv+BN Gauge Normalization),
                    checkpoint, events, writer/
-val/               mod.rs (`validate`, `validate_v2`, `validate_detector`, `ValConfig::eval`), paired.rs (paired validation), tests.rs
+val/               mod.rs (`validate`, `validate_v2`, `validate_detector`, `ValConfig::eval`), rect.rs (trim whole strides before staging), paired.rs (paired validation), tests.rs
 predict/           mod.rs (`Predictor` for `folo-*` and `folo2-*`), letterbox.rs (host/device letterbox batching), paired.rs (paired prediction)
 tile.rs            SAHI tiled inference (TileConfig, compute_tiles, crop_tile, merge_tiled_detections)
 tta.rs             Test-Time Augmentation (TtaConfig, PredictOptions, unflip_xyxy_h, merge_tta_detections)
@@ -299,6 +299,19 @@ Resuming requires the saved group size. Using the model as starting weights perm
 batch whose images share a rect canvas, square for a batch of mixed canvases), runs the forward (candidate-first: the
 box branch only at the candidates, MODEL.md §9.5), decodes, runs NMS and rescales to the original image, with a
 preprocess / inference / postprocess timing split.
+
+Use `folo_vision::val::validate_rect_detector` or `folo val --rect` to evaluate the same
+canvas policy. The loader first resizes into a square. Before GPU staging or CPU inference,
+`val/rect.rs` checks that all images in the batch share a stride-aligned shape. When
+they do, it removes complete rows or columns of padding in place and shifts the targets
+and letterbox offsets together. For example, a 640×427 image at size 512 uses a 512×352
+canvas. Its 512×342 resized pixels and their scale stay unchanged. A mixed batch keeps
+the square if the target shapes differ. Use batch size one for per-image trimming.
+Order, sample IDs, and the number of detector passes stay unchanged.
+
+This matches the geometry of prediction. Validation keeps its own confidence threshold,
+multi-label candidate selection and evaluation rules. Report the canvas policy and
+batch size alongside AP. The ordinary square run remains the fixed-size baseline.
 
 ### On a GPU
 - The raw `u8` images are uploaded and letterboxed there (bit-exact with the CPU letterbox) and only the decoded

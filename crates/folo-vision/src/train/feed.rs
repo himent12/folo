@@ -19,7 +19,12 @@ pub(crate) struct Feeder {
 
 impl Feeder {
     /// Stage `iter`'s batches for `ctx`, keeping one batch ahead of the consumer (plus the one being staged).
-    fn new(iter: EpochIter, ctx: GpuContext, keep_pixels: bool) -> Result<Self> {
+    fn new(
+        iter: EpochIter,
+        ctx: GpuContext,
+        keep_pixels: bool,
+        prepare: impl Fn(&mut Batch) + Send + 'static,
+    ) -> Result<Self> {
         let (tx, rx) = sync_channel(1);
         let recycler = iter.recycler();
         let thread = std::thread::Builder::new()
@@ -27,6 +32,7 @@ impl Feeder {
             .spawn(move || {
                 for b in iter {
                     let item = b.map_err(Error::from).and_then(|mut b| {
+                        prepare(&mut b);
                         let staged = ctx.stage(&b.images_u8).map_err(|e| Error::Core(e.into()))?;
                         if !keep_pixels {
                             recycler.recycle_batch(&mut b);
@@ -91,18 +97,26 @@ pub(crate) fn staged_tensor_as(
 
 /// Stream `iter` directly or through a background [`Feeder`] when `device` has a `folo-gpu` context.
 pub(crate) fn batch_source(iter: EpochIter, device: Device) -> Result<super::BatchSource> {
-    batch_source_with_pixels(iter, device, false)
+    prepared_batches(iter, device, false, |_| {})
 }
 
-/// The optional RGB edge adjustment needs the same pixels again after NMS.
-pub(crate) fn batch_source_with_pixels(
+/// Apply any canvas change before staging. The optional RGB edge adjustment also needs
+/// the same pixels again after NMS.
+pub(crate) fn prepared_batches(
     iter: EpochIter,
     device: Device,
     keep_pixels: bool,
+    prepare: impl Fn(&mut Batch) + Send + 'static,
 ) -> Result<super::BatchSource> {
     Ok(match folo_gpu::context_for(device) {
-        Some(c) => Box::new(Feeder::new(iter, c, keep_pixels)?.map(|r| r.map(|(b, s)| (b, Some(s))))),
-        None => Box::new(iter.map(|r| r.map(|b| (b, None)).map_err(Error::from))),
+        Some(c) => {
+            Box::new(Feeder::new(iter, c, keep_pixels, prepare)?.map(|r| r.map(|(b, s)| (b, Some(s)))))
+        }
+        None => Box::new(iter.map(move |r| {
+            let mut batch = r?;
+            prepare(&mut batch);
+            Ok((batch, None))
+        })),
     })
 }
 
@@ -144,7 +158,7 @@ mod tests {
             LoaderConfig { batch_size: 2, imgsz: 64, workers: 1, u8_images: true, ..LoaderConfig::default() };
         let loader = DataLoader::new(ds, lc).unwrap();
         ctx.destroy_device();
-        let mut feed = Feeder::new(loader.epoch(0), ctx, false).unwrap();
+        let mut feed = Feeder::new(loader.epoch(0), ctx, false, |_| {}).unwrap();
         match feed.next() {
             Some(Err(Error::Core(e))) => assert!(folo_gpu::is_device_lost(&e), "{e}"),
             other => panic!("expected a device-lost error, got {:?}", other.map(|r| r.map(|_| ()))),
