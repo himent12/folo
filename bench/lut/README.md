@@ -34,11 +34,20 @@ cargo run --locked --profile fast -p folo-cli -- val \
   --iou 0.78 --coco --json
 ```
 
-For a smaller FOLO2-s file, append `--lean` to the Python command and
-give it a new output path. Its [allocation](lean.json) assigns three bits
-to 20 matrices, four to nine, five to 18, six to 13 and eight to three.
-Both profiles use identical runtime math. FOLO-n uses a separate
-allocation of five to eight bits.
+For a smaller file, append `--lean` to the Python command and give it a new
+output path. The fitter checks the layout before calibration. Both profiles
+use identical runtime math.
+
+| Detector | Allocation with `--lean` | Use for the public download |
+|---|---|---|
+| Compact FOLO-n | [24 five-bit, 24 six-bit and 22 eight-bit matrices](nano.json) | Use `--lean` |
+| FOLO2-s Plus | [20 three-bit, 9 four-bit, 18 five-bit, 13 six-bit and 3 eight-bit matrices](lean.json) | Use the default |
+
+For Nano the smaller allocation keeps the default precision of the head,
+the first two backbone stages and matrices below 32,768 elements. It limits
+the remaining packed matrices to five bits. The [compact head](../../docs/notes/compact-nano.md)
+is required for this allocation. For either model, use the
+[initializer](#one-file-for-inference-and-transfer) to finish the download.
 
 The capture reads 128 filenames from [images.txt](images.txt) in sorted
 order and samples up to 160 sites per convolution per image. A fixed
