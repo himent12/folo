@@ -99,8 +99,8 @@ fn rgb_matches_independent_reference_and_odd_padding_on_both_layouts() {
     }
     assert_eq!(rgb[0].score, candidate().score);
     assert_eq!(rgb[0].class, candidate().class);
-    for size in [96, 160] {
-        let lb = Letterbox::compute(img.width, img.height, size, size, &Default::default());
+    for (w, h) in [(96, 96), (160, 160), (96, 64), (64, 96)] {
+        let lb = Letterbox::compute(img.width, img.height, w, h, &Default::default());
         let mut net = [candidate(), Detection { bbox: Xyxy::new(0., 0., 96., 63.), ..candidate() }];
         for d in &mut net {
             d.bbox = Xyxy::from_array(lb.map_xyxy(d.bbox.to_array()));
@@ -110,7 +110,7 @@ fn rgb_matches_independent_reference_and_odd_padding_on_both_layouts() {
         let meta = ImageMeta { index: 0, orig_size: lb.orig, ratio: lb.ratio, pad: lb.pad };
         let canvas = lb.apply(&img, 255);
         let bytes = (0..3).flat_map(|k| canvas.data.iter().skip(k).step_by(3).copied()).collect::<Vec<_>>();
-        refine_planar(&bytes, size as usize, &meta, &mut net);
+        refine_planar(&bytes, w as usize, &meta, &mut net);
         assert_eq!(host, net);
     }
 }

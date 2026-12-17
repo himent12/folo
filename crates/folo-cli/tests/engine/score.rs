@@ -68,6 +68,11 @@ fn one_pass_edges_keep_scores_and_reject_multi_view_flags() {
     let args = "--imgsz 64 --max-det 8 --conf 0.001";
     let result = run_ok(&val, &format!("--workers 1 --batch 3 --refine-edges {args}"));
     assert_eq!(result[0]["refine_edges"], true);
+    assert!(result[0].get("rect").is_none());
+    let rect = run_ok(&val, &format!("--batch 1 --rect --refine-edges {args}"));
+    assert_eq!(rect[0]["rect"], true);
+    assert_eq!(rect[0]["refine_edges"], true);
+    assert_eq!(rect[0]["images"], result[0]["images"]);
     let base = run_ok(&pred, args);
     let refined = run_ok(&pred, &format!("--refine-edges {args}"));
     assert!(base.last().unwrap().get("refine_edges").is_none());
@@ -92,6 +97,7 @@ fn one_pass_edges_keep_scores_and_reject_multi_view_flags() {
         let flags = format!("--refine-edges {conflict}");
         super::run_err(&pred, &flags, 2, "usage");
         super::run_err(&val, &flags, 2, "usage");
+        super::run_err(&val, &format!("--rect {conflict}"), 2, "usage");
     }
     for conflict in ["--tta", "--no-tta-hflip", "--tile 128", "--tile-overlap 0.2"] {
         super::run_err(&pred, &format!("--refine-edges {conflict}"), 2, "usage");

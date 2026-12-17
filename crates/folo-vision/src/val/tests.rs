@@ -99,7 +99,7 @@ fn refined_edges_reach_scoring_samples_and_kept_detections() {
     post.add(
         Decoded {
             images: Outputs::Host(vec![(vec![b], vec![0.75])]),
-            edge_pixels: Some(pixels),
+            edge_pixels: Some(([64, 64], pixels)),
             aux: DflAuxOutputs::Host(DflAux::default()),
             nc: 1,
             mode: HeadMode::O2m,

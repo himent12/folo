@@ -61,8 +61,8 @@ fn refine_image(img: &Image, lb: &Letterbox, dets: &mut [Detection]) {
 
 /// Validation still has the exact planar input. Keep its boxes in network
 /// coordinates so scoring, samples and COCO export use the same corners.
-pub(super) fn refine_planar(pixels: &[u8], size: usize, meta: &ImageMeta, dets: &mut [Detection]) {
-    refine(&Canvas::planar(pixels, size, meta), dets);
+pub(super) fn refine_planar(pixels: &[u8], width: usize, meta: &ImageMeta, dets: &mut [Detection]) {
+    refine(&Canvas::planar(pixels, width, meta), dets);
 }
 
 fn refine(canvas: &Canvas<'_>, dets: &mut [Detection]) {
@@ -93,10 +93,17 @@ struct Canvas<'a> {
 }
 
 impl<'a> Canvas<'a> {
-    fn planar(pixels: &'a [u8], size: usize, meta: &ImageMeta) -> Self {
+    fn planar(pixels: &'a [u8], width: usize, meta: &ImageMeta) -> Self {
         let [x, y] = meta.pad;
         let [w, h] = std::array::from_fn(|i| (meta.orig_size[i] as f32 * meta.ratio[i]).round());
-        Self { pixels, row: size, pixel: 1, channel: size * size, origin: 0, bounds: [x, y, x + w, y + h] }
+        Self {
+            pixels,
+            row: width,
+            pixel: 1,
+            channel: pixels.len() / 3,
+            origin: 0,
+            bounds: [x, y, x + w, y + h],
+        }
     }
 
     fn rgb(img: &'a Image, [x, y]: [f32; 2]) -> Self {

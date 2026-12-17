@@ -25,6 +25,7 @@ use crate::tta::paired::{ViewPair, ViewSet};
 use paired::Predicted;
 
 mod paired;
+mod rect;
 
 const MIN_PAIRS: usize = 16 * 1024;
 
@@ -233,6 +234,19 @@ pub fn validate_refined_edges_detector(
     validate_views(ValModel::from_detector(model), ds, cfg, Views::Edges).map(|(r, _, _)| r)
 }
 
+/// Score one detector pass with the rectangular canvases used by [`crate::Predictor`].
+/// Each batch keeps square inputs if its images need different stride-aligned shapes.
+/// With batch size one, padding is always trimmed to the next multiple of 32.
+/// Set `refine_edges` to apply the same RGB box correction as `validate_refined_edges_detector`.
+pub fn validate_rect_detector(
+    model: &Detector,
+    ds: Arc<dyn Dataset>,
+    cfg: &ValConfig,
+    refine_edges: bool,
+) -> Result<ValResult> {
+    validate_views(ValModel::from_detector(model), ds, cfg, Views::Rect { refine_edges }).map(|(r, _, _)| r)
+}
+
 /// Score an ordinary square view and a mirrored square view together.
 /// The dataset must return the same image on both reads of an index.
 /// This uses the same merge as [`crate::Predictor::predict_paired`].
@@ -320,6 +334,7 @@ fn validate_counted_inner(
 enum Views {
     Single,
     Edges,
+    Rect { refine_edges: bool },
     Multi(ViewSet),
 }
 
@@ -331,10 +346,11 @@ fn validate_views(
 ) -> Result<(ValResult, usize, [usize; 3])> {
     let t0 = Instant::now();
     check_config_inner(&model, ds.class_names().len(), cfg)?;
-    let (views, edges) = match mode {
-        Views::Single => (None, false),
-        Views::Edges => (None, true),
-        Views::Multi(v) => (Some(v), false),
+    let (views, edges, trim) = match mode {
+        Views::Single => (None, false, false),
+        Views::Edges => (None, true, false),
+        Views::Rect { refine_edges } => (None, refine_edges, true),
+        Views::Multi(v) => (Some(v), false, false),
     };
     let final_nms = &cfg.nms;
     let view_cfg = views.map(|_| ValConfig { nms: ViewPair::view_nms(final_nms), ..cfg.clone() });
@@ -403,7 +419,11 @@ fn validate_views(
             }
             Ok(post)
         });
-        let mut source = crate::train::feed::batch_source_with_pixels(loader.epoch(0), device, edges)?;
+        let mut source = crate::train::feed::prepared_batches(loader.epoch(0), device, edges, move |b| {
+            if trim {
+                rect::trim(b);
+            }
+        })?;
         let dtype = model.dtype();
         let mut others = extra
             .into_iter()
@@ -449,7 +469,7 @@ fn validate_views(
                     // already have an independent staged input.
                     batch.images = bytes.par_iter().map(|&v| f32::from(v) / 255.).collect();
                 }
-                bytes
+                ([batch.shape[3], batch.shape[2]], bytes)
             });
             let x =
                 crate::train::feed::load_batch_tensor(gpu_ctx.as_ref(), device, &mut batch, staged, dtype)?;
@@ -597,7 +617,7 @@ fn check_config_inner(model: &ValModel<'_>, classes: usize, cfg: &ValConfig) -> 
 
 struct Decoded {
     images: Outputs,
-    edge_pixels: Option<Vec<u8>>,
+    edge_pixels: Option<([usize; 2], Vec<u8>)>,
     aux: DflAuxOutputs,
     nc: usize,
     mode: HeadMode,
@@ -741,16 +761,15 @@ impl<'a> Post<'a> {
                 })??
             }
         };
-        if let Some(pixels) = edge_pixels {
-            let size = cfg.imgsz as usize;
-            let stride = 3 * size * size;
+        if let Some(([width, height], pixels)) = edge_pixels {
+            let stride = 3 * width * height;
             if pixels.len() != dets.len() * stride || meta.len() != dets.len() {
                 return Err(Error::Dataset("edge pixels and detections disagree on batch size".into()));
             }
             dets.par_iter_mut()
                 .zip(&meta)
                 .zip(pixels.par_chunks_exact(stride))
-                .for_each(|((ds, m), p)| crate::edges::refine_planar(p, size, m, ds));
+                .for_each(|((ds, m), p)| crate::edges::refine_planar(p, width, m, ds));
             if let Some(pool) = &self.edge_recycler {
                 pool.recycle_u8(pixels);
             }
