@@ -17,6 +17,10 @@ path. Use a fresh patch dump for each checkpoint.
 The reference run used a Colab T4, Vulkan, NumPy 2.4.6, SciPy 1.16.3 and
 CuPy 14.0.1 for CUDA 13. Only the offline fitter needs CuPy. The capture
 writes about 1.8 GiB of scratch data for the reference model.
+After all patches have been flushed, the capture writes the SHA-256 of
+the exact input bytes to `source.sha256` in the dump directory. The fitter
+checks this digest before fitting any weights. If the file is missing or
+the digest differs, repeat the capture in a fresh directory.
 
 ```sh
 export FOLO_GPU_TENSOR_CORES=1
@@ -133,6 +137,6 @@ metric in points. File size includes all metadata and tables.
 | Default LUT1 | 4,728,794 | 43.56 | 60.96 | 47.45 |
 | Lean LUT1 | 3,836,302 | 43.17 | 60.48 | 47.05 |
 
-Check the effect on your own detector and data. For example, the smaller
-profile saves 76.4% of file bytes here and loses 0.71 AP. Loading the
-model expands its weights to the ordinary inference layout.
+The smaller profile saves 76.4% of file bytes and loses 0.71 AP, computed
+from the unrounded scores. Loading the model expands its weights to the
+ordinary inference layout.

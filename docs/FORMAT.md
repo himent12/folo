@@ -163,7 +163,9 @@ F32 and round once to F16, nearest with ties to even. A literal replaces
 that product directly. Reject nonfinite decoded values and missing or
 excess literals. The loader checks the shape and section lengths before
 allocating decoded storage. It checks numerical values and bit padding
-when reading that tensor.
+when reading that tensor. Loading into an existing module first checks all
+packed payloads selected for transfer, before copying any parameter. A
+skipped matrix in a partial load needs no payload scan.
 
 `Container` exposes the physical safetensors data. `FoloFile` and `ModelFile`
 report logical F16 shapes and physical byte offsets. They expand tensors

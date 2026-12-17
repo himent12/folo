@@ -105,6 +105,17 @@ impl Packed {
         Ok((Self { bits, group, levels, end_scales, end_codes }, shape))
     }
     pub(super) fn decode(self, info: &TensorInfo, data: &[u8]) -> Result<Tensor> {
+        let mut values = Vec::new();
+        values.try_reserve_exact(info.numel()).map_err(|_| invalid())?;
+        self.visit(data, |v| values.push(v))?;
+        Ok(Tensor::from_vec(values, info.shape.as_slice())?)
+    }
+
+    pub(super) fn validate(self, data: &[u8]) -> Result<()> {
+        self.visit(data, |_| {})
+    }
+
+    fn visit(self, data: &[u8], mut visit: impl FnMut(f16)) -> Result<()> {
         let Self { bits, group, levels, end_scales, end_codes } = self;
         let mut table = [0f32; 256];
         let entries = data[HEADER..HEADER + 2 * levels].as_chunks::<2>().0;
@@ -114,8 +125,6 @@ impl Packed {
         }
         let mut codes = data[end_scales..end_codes].iter().copied();
         let mut literals = data[end_codes..].as_chunks::<2>().0.iter();
-        let mut values = Vec::new();
-        values.try_reserve_exact(info.numel()).map_err(|_| invalid())?;
         let mut remaining = 0u8;
         let mut word = 0u16;
         let mask = (1u16 << bits) - 1;
@@ -136,11 +145,11 @@ impl Packed {
                     f16::from_f32(table[idx] * scale)
                 };
                 ensure_err!(val.is_finite(), Load, "nonfinite LUT1 weight");
-                values.push(val);
+                visit(val);
             }
         }
         ensure_err!(word == 0 && literals.next().is_none(), Load, "nonzero LUT1 padding or unused literals");
-        Ok(Tensor::from_vec(values, info.shape.as_slice())?)
+        Ok(())
     }
 }
 
@@ -286,6 +295,32 @@ mod tests {
         bad.extend([0, 0]);
         assert!(load(bad).is_err());
     }
+    #[test]
+    fn invalid_late_block_leaves_earlier_targets_untouched() {
+        use crate::io::{LoadOptions, Purpose};
+        use crate::{Module, TensorKind};
+        struct Target(Tensor, Tensor);
+        impl Module for Target {
+            fn visit_tensors(&self, f: &mut dyn FnMut(&str, &Tensor, TensorKind)) {
+                f("layer.bias", &self.0, TensorKind::Parameter);
+                f("layer.weight", &self.1, TensorKind::Parameter);
+            }
+        }
+        let mut data = block(5, true, false).0;
+        data.extend([0, 0]); // A well-sized header with one unused literal.
+        let file = load(data).unwrap();
+        for opts in [LoadOptions::strict(Purpose::Inference), LoadOptions::partial(Purpose::Inference)] {
+            let target = Target(Tensor::zeros([2]), Tensor::zeros([2, 3]));
+            assert!(file.load(&target, &opts).unwrap_err().to_string().contains("unused literals"));
+            assert_eq!(target.0.to_vec::<f32>().unwrap(), [0.; 2]);
+            assert_eq!(target.1.to_vec::<f32>().unwrap(), [0.; 6]);
+        }
+        // A transfer which skips the corrupt matrix can still load its selected bias.
+        let smaller = Target(Tensor::zeros([2]), Tensor::zeros([1, 3]));
+        file.load(&smaller, &LoadOptions::partial(Purpose::Inference)).unwrap();
+        assert_eq!(smaller.0.to_vec::<f32>().unwrap(), [1., -1.]);
+    }
+
     #[test]
     fn reject_corrupt_payloads_on_demand() {
         let d = block(5, true, true).0;

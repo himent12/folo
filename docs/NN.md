@@ -176,6 +176,8 @@ is reproducible everywhere. Head priors (MODEL.md §6.5): `BOX_BIAS_PRIOR = 2.0`
   / `import` (plain safetensors plus caller metadata) validate the namespaces: weights files hold only the model
   namespace; checkpoints must have consistent step counters, a complete `ema.` set covering all floating model tensors,
   and every group parameter in the model; `folo.dtype` must match the tensors.
+  `ModelFile::from_open_file` uses an existing handle so a catalog read can inspect the same file even when
+  another process replaces the path during the read.
 - For [packed detector weights](FORMAT.md#packed-detector-weights), the file reader validates each block layout
   on open and expands the requested weights to F16 on demand. The raw container still describes byte vectors.
 - `ModelFile::load` / `FoloFile::load(model, &LoadOptions)`: source selection (EMA for inference when present, carrying

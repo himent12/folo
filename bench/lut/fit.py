@@ -17,8 +17,11 @@ from scipy.special import ndtri
 import packing
 
 
-def load(path):
+def load(path, observations):
     buf = bytearray(path.read_bytes())
+    expected = (observations / "source.sha256").read_text(encoding="ascii").strip()
+    if hashlib.sha256(buf).hexdigest() != expected:
+        raise ValueError("calibration patches came from a different checkpoint")
     start = 8 + int.from_bytes(buf[:8], "little")
     header = json.loads(buf[8:start])
     meta = header.pop("__metadata__")
@@ -275,7 +278,7 @@ def solve(w, bits, hpath):
 
 def fit(src, observations, dest, lean=False):
     start = time.monotonic()
-    meta, weights = load(src)
+    meta, weights = load(src, observations)
     nano = meta["folo.arch"] == "folo-n"
     if lean and nano:
         raise ValueError("--lean is for FOLO2-s only")

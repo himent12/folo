@@ -12,6 +12,7 @@ use folo_vision::model::{
     quant::walk::{Exec, features, features_v2},
     v2::{WsQARepConv3x3, space_to_depth_2x2},
 };
+use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
     fs::{self, File, read_to_string},
@@ -125,16 +126,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     let batch = batch.parse::<usize>()?;
     let fill = samples.parse::<usize>()?;
-    let file = ModelFile::open(weights)?;
+    let bytes = fs::read(weights)?;
+    let digest: String = Sha256::digest(&bytes).iter().map(|b| format!("{b:02x}")).collect();
+    let file = ModelFile::from_bytes(bytes)?;
     let meta = file.metadata();
     if !meta.fused
         || meta.dtype != FloatDType::F16
+        || meta.config.has_o2o()
+        || meta.config.num_classes != 80
         || !matches!((meta.config.is_v2(), meta.config.scale.as_str()), (true, "s") | (false, "n"))
         || meta.imgsz != 640
         || !(1..=32).contains(&batch)
         || !(1..=1024).contains(&fill)
     {
-        return Err("expected fused F16 FOLO-n or FOLO2-s at 640, batch 1..32, sites 1..1024".into());
+        return Err("expected fused F16 COCO o2m FOLO-n or FOLO2-s at 640, batch 1..32, sites 1..1024".into());
     }
     let mut entries = Vec::new();
     for line in read_to_string(list)?.lines() {
@@ -207,5 +212,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     for v in c.out.values_mut() {
         v.flush()?;
     }
+    // Write last so an interrupted capture cannot be mistaken for a complete dump.
+    fs::write(Path::new(dest).join("source.sha256"), digest)?;
     Ok(())
 }
