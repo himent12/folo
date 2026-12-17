@@ -331,6 +331,9 @@ Both COCO detectors support prediction, export and transfer training from the sa
 Use a build with [packed initializer support](FORMAT.md#training-initializers). The names
 stay short across updates. To replace a cached copy, pass `--force`. Files already on
 disk remain available by path, including downloads from retired releases.
+When a distillation checkpoint names a retired teacher, resume uses its original
+cached file. If you moved the file, supply its new path with `--teacher` when
+resuming. A new model is never substituted automatically.
 
 `train --model folo-n` always starts from scratch, even when `folo-n` is cached.
 `train --weights folo-n` fine-tunes the downloaded model. `train --weights folo-s`

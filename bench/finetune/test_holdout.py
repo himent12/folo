@@ -270,14 +270,15 @@ class Runner(fake_folo.Case):
         results.mkdir(parents=True, exist_ok=True)
         same, path = m.run_spec(keys[0])["selection"], keys[0].result_path(results)
         self.assertEqual(path.name, "folo-n-toy-holdout-ho0-s0.json")
-        ok = common.result_record(keys[0], metrics={"ap": 0.5}, versions={"selection": same})
+        weights = m.run_spec(keys[0])["weights"]
+        ok = common.result_record(keys[0], metrics={"ap": 0.5}, versions={"selection": same}, weights=weights)
         for bad in ({**ok, "versions": {"selection": {**same, "layout_sha256": "00"}}}, "{", {"version": 0}, [1], {**ok, "metrics": {}}, {**ok, "metrics": {"ap": None}}):
             path.write_text(bad if isinstance(bad, str) else json.dumps(bad))
             with self.assertRaises(SystemExit):
                 run_folo.run_matrix(m, keys, ["holdout"])
             self.assertEqual((self.server.registered, self.server.created), ([], []))
         common.write_json_atomic(path, ok)
-        run_folo.check_results(keys, {k.stem: same for k in keys}, results)
+        run_folo.check_results(keys, {k.stem: same for k in keys}, results, weights)
 
 
 if __name__ == "__main__":

@@ -27,13 +27,13 @@ pub const PUBLISHED: &[Published] = &[
         name: "folo-n",
         release: "models",
         asset: "folo-n.folo",
-        about: "Nano · COCO · 640 px · compact box head · predict or fine-tune",
+        about: "Nano trained on COCO · 640 px · compact box head · predict or fine-tune",
     },
     Published {
         name: "folo-s",
         release: "models",
         asset: "folo-s.folo",
-        about: "Small · COCO · 640 px · v2 Plus · predict or fine-tune",
+        about: "Small trained on COCO · 640 px · v2 Plus · predict or fine-tune",
     },
 ];
 

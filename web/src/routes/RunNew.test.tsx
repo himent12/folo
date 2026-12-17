@@ -485,6 +485,9 @@ describe('New run: server capabilities (amp, o2o head, estimates, weights, CLI, 
     const cPub = vi.spyOn(aPub, 'createRun'); await submitForm(tPub); expect(cPub.mock.calls[0]![0]).toMatchObject({ arch: 'folo-n', weights: 'folo-n' });
 
     const { target: tPub2 } = await openNormal(); await until(() => q('option[value="folo-n"]', sel(tPub2, 'weights')), 'the published weights');
+    chooseOpt(sel(tPub2, 'weights'), 'folo-s');
+    await until(() => archVal(tPub2) === 'folo2-s' && sel(tPub2, 'weights').value === 'folo-s', 'the published Small uses v2');
+    expect(tPub2.textContent).toContain('Pretrained on COCO (80 classes)');
     chooseOpt(sel(tPub2, 'weights'), 'folo-n'); click(inp(tPub2, 'input[name="arch"][value="folo-m"]')); expect([sel(tPub2, 'weights').value, q('.a-from', tPub2)]).toEqual(['none', null]);
 
     const muApi = mkApi(), made = await muApi.createRun({ ...(await muApi.run('run_a2f0')).config, name: 'shapes-musgd', device: 'cpu', optimizer: 'musgd' });

@@ -111,7 +111,7 @@ python bench/finetune/datasets.py fetch --root datasets/finetune
 folo weights pull folo-n
 folo serve --port 7979 --data-dir runs/finetune/serve
 python bench/finetune/run_folo.py --server http://127.0.0.1:7979 --data-root datasets/finetune \
-    --work-dir runs/finetune/folo --results bench/finetune/results --folo folo \
+    --work-dir runs/finetune/folo --results runs/finetune/current --folo folo \
     --compute <connection id>:<offer id> --max-hours 0.5 --parallel 3 --budget-usd 1.0
 # a CPU smoke run on that server instead (into a scratch results folder)
 python bench/finetune/run_folo.py ... --results runs/finetune/smoke --datasets medical-pills --seeds 0 \
@@ -128,8 +128,8 @@ python bench/finetune/run_ultralytics.py --data-root datasets/finetune --work-di
     --results runs/finetune/smoke --weights yolo26n.pt --datasets medical-pills --seeds 0 --epochs 2 \
     --imgsz 320 --device cpu
 
-# the table
-python bench/finetune/render_table.py bench/finetune/results --update docs/BENCHMARKS.md
+# the current table, after adding the matching Ultralytics records
+python bench/finetune/render_table.py runs/finetune/current
 ```
 
 Python 3.10+ with `requests`, Pillow, numpy and pycocotools (plus torch and ultralytics for the Ultralytics side).
@@ -139,6 +139,10 @@ without Pillow the layout tests are skipped, without numpy and pycocotools the s
 all three. Both runners skip a run whose result file exists, so a matrix can be stopped and started again, and
 check the dataset's files against the recorded layout digest (hashed again, not taken from `meta.json`) before
 a run and before scoring it.
+
+`run_folo.py` hashes the server's stored weights once before starting a transfer matrix. It
+checks the recorded name and SHA-256 before reusing a result. When you update a model,
+use fresh work and results folders. The checked-in results are historical measurements.
 
 `run_folo.py` takes an OS lock on its `--work-dir` (`run_folo.lock`; a second runner there is refused), gives it
 an owner id (in `state.json`, written before anything is submitted) and each run a name that carries it and a

@@ -219,8 +219,8 @@ class MockThroughput {
 
 // ---------- server state & base ----------
 
-const NANO_ABOUT = 'Nano · COCO · 640 px · compact box head · predict or fine-tune';
-const SMALL_ABOUT = 'Small · COCO · 640 px · v2 Plus · predict or fine-tune';
+const NANO_ABOUT = 'Nano trained on COCO · 640 px · compact box head · predict or fine-tune';
+const SMALL_ABOUT = 'Small trained on COCO · 640 px · v2 Plus · predict or fine-tune';
 const COCO80: readonly string[] = (
   'person,bicycle,car,motorcycle,airplane,bus,train,truck,boat,traffic light,fire hydrant,stop sign,parking meter,bench,bird,cat,dog,horse,sheep,cow,' +
   'elephant,bear,zebra,giraffe,backpack,umbrella,handbag,tie,suitcase,frisbee,skis,snowboard,sports ball,kite,baseball bat,baseball glove,skateboard,' +
@@ -488,7 +488,7 @@ export class MockServer {
       out.push(
         staticModel('m_coco_s', 'sample-small', 'folo-s', COCO80, 20, { map50: 0.611, map50_95: 0.448, precision: 0.672, recall: 0.571, best_f1_conf: null }, { bytes: 18_870_000 }),
         staticModel('folo-n', 'folo-n', 'folo-n', COCO80, 9, null, { bytes: 1_799_356, params: 2_366_352, flops_g: 5.49, precision: 'f16', source: 'published', about: NANO_ABOUT }),
-        staticModel('folo-s', 'folo-s', 'folo-s', COCO80, 10, null, { bytes: 4_812_106, params: 10_676_848, flops_g: 20.46, precision: 'f16', source: 'published', about: SMALL_ABOUT }),
+        staticModel('folo-s', 'folo-s', 'folo2-s', COCO80, 10, null, { bytes: 4_812_106, params: 10_676_848, flops_g: 20.46, precision: 'f16', source: 'published', about: SMALL_ABOUT }),
         staticModel('m_shapes_e5', 'shapes-n-early', 'folo-n', ['circle', 'square', 'triangle'], 10, { map50: 0.341, map50_95: 0.198, precision: 0.412, recall: 0.377, best_f1_conf: 0.12 }, { trained_with: { amp: false, imgsz: 640, epochs: 5 } }),
         staticModel('m_mini_n', 'fasteners-mini-n', 'folo-n', ['bolt', 'nut'], 4, { map50: 0.912, map50_95: 0.701, precision: 0.884, recall: 0.861, best_f1_conf: 0.402 }, { trained_with: { amp: false, imgsz: 640, epochs: 60 } }),
       );

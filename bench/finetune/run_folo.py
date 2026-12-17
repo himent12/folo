@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-import json, os, signal, subprocess, sys, threading, time
+import hashlib, json, os, signal, subprocess, sys, threading, time
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from datetime import datetime
 from pathlib import Path
@@ -62,11 +62,17 @@ class Matrix(Ownership):
             want = self.args.weights
             if not (hits := [m for m in self.api.get("/api/models")["models"] if want in (m["id"], m["name"])]):
                 raise SystemExit(f"--weights {want!r}: no such model on the server (folo weights pull {want}?)")
-            m = dict(hits[0])
+            m = dict(next((entry for entry in hits if entry["id"] == want), hits[0]))
             if m["arch"] != self.args.arch:
                 raise SystemExit(f"--weights {want!r} is a {m['arch']} model, not --arch {self.args.arch}")
-            p = Path(m.get("path") or "")
-            m["sha256"] = datasets.sha256_file(p) if p.is_file() else None
+            # A stable catalog name can point to new bytes. Hash the stored file
+            # on the selected server, even if its path also exists on this host.
+            digest = hashlib.sha256()
+            with self.api.s.get(f"{self.api.base}/api/models/{m['id']}/weights", stream=True, timeout=600) as response:
+                response.raise_for_status()
+                for chunk in response.iter_content(1 << 20):
+                    digest.update(chunk)
+            m["sha256"] = digest.hexdigest()
             self.base = m
         return self.base
 
@@ -103,7 +109,7 @@ class Matrix(Ownership):
             spec["selection"] = {"seed": h["seed"], "fraction": h["fraction"], "layout_sha256": h["layout_sha256"]}
         if common.from_weights(key.variant):
             b = self.base_model()
-            spec["weights"] = {"name": self.args.weights, **({"sha256": b["sha256"]} if b["sha256"] else {"model_id": b["id"]})}
+            spec["weights"] = {"name": self.args.weights, "sha256": b["sha256"]}
         return spec
 
     def log(self, msg: str) -> None:
@@ -386,7 +392,7 @@ def main(argv: list[str] | None = None) -> int:
         m.release()
 
 
-def check_results(keys: list[common.RunKey], selections: dict[str, dict], results: Path) -> None:
+def check_results(keys: list[common.RunKey], selections: dict[str, dict], results: Path, weights: dict | None) -> None:
     for key in keys:
         if not (path := key.result_path(results)).is_file():
             continue
@@ -399,12 +405,16 @@ def check_results(keys: list[common.RunKey], selections: dict[str, dict], result
             raise SystemExit(f"{path}: not a result file of this harness: remove it to run {key.stem} again")
         if key.stem in selections and (got := (r.get("versions") or {}).get("selection")) != selections[key.stem]:
             raise SystemExit(f"{path} was chosen on another carve of the hold-out ({got}, not {selections[key.stem]}): the dataset's files changed since; remove it (or use another --results folder) to run it again")
+        expected = weights if common.from_weights(key.variant) else None
+        if r.get("weights") != expected:
+            raise SystemExit(f"{path}: the recorded weights do not match this checkpoint. Use a fresh --results folder.")
 
 
 def run_matrix(m: Matrix, keys: list[common.RunKey], variants: list[str]) -> int:
+    weights = None
     if any(common.from_weights(v) for v in variants):
-        m.base_model()
-    check_results(keys, {k.stem: m.run_spec(k)["selection"] for k in keys if k.variant == "holdout"}, m.results)
+        weights = {"name": m.args.weights, "sha256": m.base_model()["sha256"]}
+    check_results(keys, {k.stem: m.run_spec(k)["selection"] for k in keys if k.variant == "holdout"}, m.results, weights)
     todo = [k for k in keys if not k.result_path(m.results).is_file()]
     live = {r["id"] for r in m.api.get("/api/runs")["runs"] if r["status"] not in TERMINAL}
     todo.sort(key=lambda k: m.state.run_id(k.stem) not in live)

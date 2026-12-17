@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 from pathlib import Path
 import sys
 import threading
 from types import SimpleNamespace
 import unittest
+from unittest.mock import MagicMock
 
 sys.path[:0] = [p for p in (str(Path(__file__).resolve().parent),) if p not in sys.path]
 
@@ -20,6 +22,23 @@ import run_state  # noqa: E402
 
 
 class Owners(Case):
+    def test_replacing_published_weights_prevents_reuse_of_stale_scores(self):
+        m = self.matrix("a")
+        m.api = MagicMock(base="http://server")
+        m.api.get.return_value = {"models": [{"id": model_id, "name": "folo-n", "arch": "folo-n"}
+                                             for model_id in ("m_another", "folo-n")]}
+        m.api.s.get.return_value.__enter__.return_value.iter_content.return_value = [b"curr", b"ent"]
+        key = common.RunKey("folo", "folo-n", "bccd", "pretrained", 0)
+        weights = {"name": "folo-n", "sha256": hashlib.sha256(b"current").hexdigest()}
+        self.assertEqual(m.base_model()["sha256"], weights["sha256"])
+        m.api.s.get.assert_called_once_with("http://server/api/models/folo-n/weights", stream=True, timeout=600)
+        for prior in (None, {**weights, "name": "retired"}, {**weights, "sha256": "ab" * 32}):
+            common.write_json_atomic(key.result_path(m.results), common.result_record(key, metrics={"ap": 0.5}, weights=prior))
+            with self.assertRaisesRegex(SystemExit, "fresh --results"):
+                run_folo.run_matrix(m, [key], ["pretrained"])
+        common.write_json_atomic(key.result_path(m.results), common.result_record(key, metrics={"ap": 0.5}, weights=weights))
+        run_folo.check_results([key], {}, m.results, weights)
+
     def test_the_owner_id_is_on_disk_before_anything_is_submitted(self):
         m = self.matrix("a")
         state = json.loads((self.root / "a" / "state.json").read_text())
