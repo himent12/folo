@@ -1,6 +1,7 @@
 //! CPU predictor end to end at batch 1 (docs/BENCHMARKS.md row 8). Run with
 //! `cargo bench -p folo-vision --bench cpu_e2e` (`FOLO_BENCH_ITERS`, `FOLO_BENCH_SCALE`, `FOLO_BENCH_BATCH`,
 //! `FOLO_BENCH_LAYERS=1`, `FOLO_BENCH_UNTRAINED=0`, `FOLO_BENCH_WEIGHTS`, `FOLO_BENCH_IMAGES`, `FOLO_BENCH_IMAGES_N`).
+//! Set `FOLO_BENCH_EDGES=1` with trained weights and images to time single-pass edge refinement.
 
 mod common;
 
@@ -15,6 +16,8 @@ use folo_core::rng::Rng;
 use folo_core::{Tensor, no_grad};
 use folo_data::Image;
 use folo_nn::Module;
+use folo_vision::Prediction;
+use folo_vision::fusion::{BoxFusion, ScoreRule};
 use folo_vision::model::{FoloModel, ModelConfig};
 use folo_vision::predict::{PredictConfig, Predictor};
 
@@ -29,14 +32,21 @@ fn bench_batch(pred: &Predictor, label: &str, set: &[Image], iters: usize) {
     );
 }
 
-fn bench_single(pred: &Predictor, name: &str, set: &[Image], iters: usize, idle: bool, show_dets: bool) {
+fn bench_single(
+    name: &str,
+    set: &[Image],
+    iters: usize,
+    idle: bool,
+    show_dets: bool,
+    predict: impl Fn(&Image) -> Prediction,
+) {
     let (mut wall, mut pre, mut inf, mut post, mut dets) = (vec![], vec![], vec![], vec![], 0usize);
     for i in 0..iters {
         if idle {
             std::thread::sleep(Duration::from_millis(20));
         }
         let s = Instant::now();
-        let p = black_box(pred.predict(&set[i % set.len()]).expect("predict"));
+        let p = black_box(predict(&set[i % set.len()]));
         wall.push(ms(s.elapsed()));
         pre.push(p.timing.preprocess_ms);
         inf.push(p.timing.inference_ms);
@@ -67,7 +77,9 @@ fn main() {
         rayon::current_num_threads()
     );
     let model = || FoloModel::new(ModelConfig::new(&scale, 80).expect("config")).expect("model");
-    if env_opt::<String>("FOLO_BENCH_UNTRAINED").as_deref() == Some("0") {
+    if env_opt::<String>("FOLO_BENCH_EDGES").as_deref() == Some("1")
+        || env_opt::<String>("FOLO_BENCH_UNTRAINED").as_deref() == Some("0")
+    {
         return trained(iters, batch);
     }
 
@@ -109,7 +121,7 @@ fn main() {
         for _ in 0..5 {
             black_box(pred.predict(&img).expect("predict"));
         }
-        bench_single(&pred, name, &[img], iters, idle, false);
+        bench_single(name, &[img], iters, idle, false, |x| pred.predict(x).expect("predict"));
     }
     type Shape = fn(usize) -> (u32, u32);
     let sets: [(&str, Shape); 3] = [
@@ -137,9 +149,24 @@ fn trained(iters: usize, batch: usize) {
     };
     let imgs = load_images(&dir, env("FOLO_BENCH_IMAGES_N", 16));
     assert!(!imgs.is_empty(), "no images in {dir}");
-    let hd = resize_all(&imgs, 1280, 720);
     let mut pred = Predictor::open(&weights, PredictConfig::default()).expect("weights");
     println!("trained: {weights}, {} images from {dir}", imgs.len());
+    if env_opt::<String>("FOLO_BENCH_EDGES").as_deref() == Some("1") {
+        pred.set_config(PredictConfig {
+            rect: false,
+            iou: 0.78,
+            fusion: BoxFusion::Sebf,
+            score: ScoreRule::DflRank,
+            ..PredictConfig::default()
+        })
+        .expect("edge config");
+        let run = |x: &Image| pred.predict_refined_edges(x).expect("predict with edge refinement");
+        for img in &imgs {
+            black_box(run(img));
+        }
+        return bench_single("trained 640x640 (refined edges)", &imgs, iters, false, true, run);
+    }
+    let hd = resize_all(&imgs, 1280, 720);
     for (name, set, rect, clear) in [
         ("trained 640x640 (square)", &imgs, false, false),
         ("trained 1280x720 (rect 640x384)", &hd, true, false),
@@ -152,7 +179,7 @@ fn trained(iters: usize, batch: usize) {
         for img in set.iter() {
             black_box(pred.predict(img).expect("predict"));
         }
-        bench_single(&pred, name, set, iters, false, true);
+        bench_single(name, set, iters, false, true, |x| pred.predict(x).expect("predict"));
     }
     for (shape, src) in [("640x640", &imgs), ("1280x720", &hd)].into_iter().filter(|_| batch > 0) {
         let set: Vec<Image> = (0..batch).map(|i| src[i % src.len()].clone()).collect();

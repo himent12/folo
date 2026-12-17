@@ -161,3 +161,46 @@ calls and alternated the order of each pair over eight rounds of 64 calls.
 We pooled all 512 timings for each median. Timing included
 resizing, the forward pass and postprocessing. It excluded file access,
 JPEG decoding and model loading.
+
+### Reusing RGB samples
+
+Each side still uses the full 21 by 16 grid. The sampler computes 21
+positions across the edge and 16 along it, then combines their indices and
+interpolation weights. That takes 148 one-dimensional address calculations
+per box, down from 2,688. Both image layouts still interpolate horizontally
+before interpolating vertically.
+
+The six contrast statistics occupy separate arrays so that independent
+positions can be processed together. Both hidden layers now apply each
+weight to all four sides before reading the next weight. The order of
+the additions for each feature and each output stays the same.
+
+On a two-vCPU Google Colab Xeon at 2.20 GHz, the revised sampler cut
+the median time spent on this step by 30–39%. This table measures edge
+refinement alone, in microseconds per image.
+
+| Detector | Input to the sampler | Original | Revised | Speedup |
+|---|---|---:|---:|---:|
+| Nano | Decoded RGB | 975.82 | 686.21 | 1.42× |
+| Nano | Prepared planar bytes | 764.54 | 468.66 | 1.63× |
+| Small | Decoded RGB | 918.28 | 624.79 | 1.47× |
+| Small | Prepared planar bytes | 722.70 | 449.53 | 1.61× |
+
+We held the detections fixed across both implementations. The two published
+models produced 521 and 483 detections respectively on the same 64 COCO
+images as the [Colab timing runs](colab-detection.md#what-a-prediction-costs).
+We mapped the clipped detections back onto the 640 × 640 canvas before
+timing. The RGB path includes resizing the image for sampling. The planar
+path starts with the resized pixels already available. Neither includes
+decoding JPEGs or running the detector.
+
+We used two Rayon workers, two warm-up rounds and 16 timed rounds, alternating
+which implementation ran first. Each entry is the median of the 16 times
+for 64 images divided by 64. The revised implementation was faster in
+every paired round. Classes, score bits and coordinate bits matched for
+all 1,004 detections across both layouts.
+
+To time the full predictor with this option, set `FOLO_BENCH_EDGES=1`,
+`FOLO_BENCH_WEIGHTS` to the downloaded file and `FOLO_BENCH_IMAGES` to
+a directory of JPEGs. Run `cargo bench -p folo-vision --bench cpu_e2e`.
+This uses square 640-pixel inputs, SEBF, DFL-Rank and IoU 0.78.
