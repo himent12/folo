@@ -391,7 +391,9 @@ pub fn val(args: ValArgs, out: Out) -> Result<(), CliError> {
         thresholds::check_save_thresholds_path(save_th, &resolved_model, save_js)?;
     }
     let mut shape = format!("imgsz {:?} batch {} head {:?}", args.imgsz, args.batch, args.head);
-    if args.rect {
+    if args.fit_area {
+        shape.push_str(" fit-area");
+    } else if args.rect {
         shape.push_str(" rect");
     } else if let Some(side) = args.paired_imgsz {
         shape.push_str(&format!(" paired {side}"));
@@ -487,6 +489,8 @@ pub fn val(args: ValArgs, out: Out) -> Result<(), CliError> {
         }
     } else if let Some(side) = args.paired_imgsz {
         folo_vision::val::validate_paired_detector(&model, dataset, &cfg, side)
+    } else if args.fit_area {
+        folo_vision::val::validate_fit_area_detector(&model, dataset, &cfg, args.refine_edges)
     } else if args.rect {
         folo_vision::val::validate_rect_detector(&model, dataset, &cfg, args.refine_edges)
     } else if args.refine_edges {
@@ -537,7 +541,10 @@ pub fn val(args: ValArgs, out: Out) -> Result<(), CliError> {
         "per_class": per_class, "device": device, "dtype": precision, "head": head,
         "fusion": cfg.nms.fusion.as_str(), "score": cfg.nms.score.as_str(), "seconds": r.seconds, "coco": coco,
     });
-    if args.rect {
+    if args.fit_area {
+        record["fit_area"] = json!(true);
+        out.human(format!("fit one view to a {imgsz}×{imgsz} pixel budget per image"));
+    } else if args.rect {
         record["rect"] = json!(true);
         out.human("trimmed padding for batches with matching canvas sizes");
     }

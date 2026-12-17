@@ -231,6 +231,11 @@ pub struct ValArgs {
     /// Use --batch 1 to trim each image independently. Runs the detector once per image.
     #[arg(long, conflicts_with_all = VIEW_ARGS)]
     pub rect: bool,
+    /// Choose a rectangle per aspect ratio, up to --imgsz squared pixels, then trim padding.
+    /// Use --batch 1 for independent shapes. Mixed targets fall back to the nominal square
+    /// before trimming. One detector pass per image, with long side at most 1.5× --imgsz.
+    #[arg(long, conflicts_with_all = VIEW_ARGS.into_iter().chain(["rect"]))]
+    pub fit_area: bool,
     /// Match the square base view with a second, horizontally mirrored square [32..=8192, multiple of 32].
     /// Both views use the selected head, fusion and scoring rules. Runs inference twice per image.
     #[arg(long, value_name = "PX")]
@@ -387,6 +392,10 @@ pub struct PredictArgs {
     /// Keeps scores and classes unchanged. Fitted on COCO with Nano at 640 px, SEBF and DFL-Rank.
     #[arg(long, conflicts_with_all = VIEW_ARGS.into_iter().chain(TILE_ARGS).chain(TTA_ARGS))]
     pub refine_edges: bool,
+    /// Choose a rectangle using the image aspect ratio, then trim padding. Runs one
+    /// detector pass with at most --imgsz squared pixels and long side at most 1.5× --imgsz.
+    #[arg(long, conflicts_with_all = VIEW_ARGS.into_iter().chain(TILE_ARGS).chain(TTA_ARGS))]
+    pub fit_area: bool,
     /// Device and precision options.
     #[command(flatten)]
     pub runtime: InferRuntimeArgs,

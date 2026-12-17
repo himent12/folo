@@ -247,6 +247,21 @@ pub fn validate_rect_detector(
     validate_views(ValModel::from_detector(model), ds, cfg, Views::Rect { refine_edges }).map(|(r, _, _)| r)
 }
 
+/// Run [`crate::Predictor::predict_batch_fit_area`] geometry in a single pass.
+/// The loader uses [`Dataset::image_size`] to select a target before decoding.
+/// Unknown dimensions request the nominal square. Use batch one for independent targets.
+pub fn validate_fit_area_detector(
+    model: &Detector,
+    ds: Arc<dyn Dataset>,
+    cfg: &ValConfig,
+    refine_edges: bool,
+) -> Result<ValResult> {
+    if cfg.imgsz > 8192 {
+        return Err(Error::Config("fit-area requires imgsz at most 8192".into()));
+    }
+    validate_views(ValModel::from_detector(model), ds, cfg, Views::Area { refine_edges }).map(|(r, _, _)| r)
+}
+
 /// Score an ordinary square view and a mirrored square view together.
 /// The dataset must return the same image on both reads of an index.
 /// This uses the same merge as [`crate::Predictor::predict_paired`].
@@ -335,6 +350,7 @@ enum Views {
     Single,
     Edges,
     Rect { refine_edges: bool },
+    Area { refine_edges: bool },
     Multi(ViewSet),
 }
 
@@ -346,10 +362,11 @@ fn validate_views(
 ) -> Result<(ValResult, usize, [usize; 3])> {
     let t0 = Instant::now();
     check_config_inner(&model, ds.class_names().len(), cfg)?;
+    let fit_area = matches!(mode, Views::Area { .. });
     let (views, edges, trim) = match mode {
         Views::Single => (None, false, false),
         Views::Edges => (None, true, false),
-        Views::Rect { refine_edges } => (None, refine_edges, true),
+        Views::Rect { refine_edges } | Views::Area { refine_edges } => (None, refine_edges, true),
         Views::Multi(v) => (Some(v), false, false),
     };
     let final_nms = &cfg.nms;
@@ -376,7 +393,14 @@ fn validate_views(
         if count == 4 {
             config.prefetch_batches = 1;
         }
-        DataLoader::new(ds.clone(), config)
+        if fit_area {
+            let targets = (0..ds.len()).map(|i| {
+                ds.image_size(i).map_or([size; 2], |(w, h)| crate::predict::area_canvas(w, h, size))
+            });
+            DataLoader::new_val_canvases(ds.clone(), config, targets.collect())
+        } else {
+            DataLoader::new(ds.clone(), config)
+        }
     };
     let loader = make_loader(cfg.imgsz, 0)?;
     let extra = views

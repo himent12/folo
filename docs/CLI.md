@@ -93,6 +93,14 @@ The validation record includes `"rect":true` when requested. Square validation r
 the default. This option works with `--refine-edges` and conflicts with paired and
 pyramid views.
 
+Use [`--fit-area`](VISION.md#fitting-one-view-to-a-pixel-budget) on `predict` or
+`val` to fit one view to a pixel budget. For example, `--imgsz 480 --fit-area`
+allows a rectangle with at most 230,400 pixels. The long side can grow to 1.5
+times the requested size, capped at 8192. Combine it with `--refine-edges` if desired.
+It conflicts with `val --rect`, paired and pyramid views, tiling and TTA.
+Use `val --batch 1` to choose a target per image. The validation record or final
+prediction record includes `"fit_area":true` when enabled.
+
 For one detector pass, `predict` and `val` accept [`--refine-edges`](notes/box-edges.md).
 It uses local RGB pixels to adjust coordinates for up to 32 boxes with scores of at least
 0.02, preserving scores, class IDs and order. Use it on its own or with a score rule

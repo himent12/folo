@@ -313,6 +313,36 @@ This matches the geometry of prediction. Validation keeps its own confidence thr
 multi-label candidate selection and evaluation rules. Report the canvas policy and
 batch size alongside AP. The ordinary square run remains the fixed-size baseline.
 
+### Fitting one view to a pixel budget
+
+`folo predict --model folo-s image.jpg --imgsz 480 --fit-area` uses the image
+dimensions to select one letterbox before the detector runs. For a 640×360 source,
+the square policy puts 480×270 image pixels on the canvas. The area policy fits
+626×352 image pixels in a 640×352 rectangle. Both shapes fit the budget of
+480² pixels. The longer side can exceed the requested size, so use a model
+and backend that accept variable shapes.
+
+For a requested side of `32k`, start at the square and try longer sides in
+steps of 32 up to 1.5 times the side or 8192 pixels, whichever is smaller.
+For a long side of `32t`, the largest allowed short side is `32 floor(k²/t)`.
+Fit the source without stretching and keep the candidate with the most resized
+image pixels after rounding. Ties keep the earlier, shorter candidate. Trim
+whole strides of padding after resizing. There is no image classifier, extra
+forward or cross-view fusion.
+
+Use `Predictor::predict_fit_area`, `Predictor::predict_batch_fit_area` or
+`val::validate_fit_area_detector`. These methods request trimming independently
+of the ordinary predictor's `rect` setting. When preferred target shapes differ
+within one batch, the whole batch uses the nominal square before trimming.
+Only trim when all final shapes agree. Validation requests the square for any
+index without size metadata. With the usual file-backed datasets and batch one,
+the two commands select shapes independently for each image.
+
+```sh
+folo val --model folo-s --data COCO --batch 1 --imgsz 480 --fit-area --coco \
+  --fusion sebf --score dfl-rank --iou 0.78 --conf 0.001 --max-det 300 --refine-edges
+```
+
 ### On a GPU
 - The raw `u8` images are uploaded and letterboxed there (bit-exact with the CPU letterbox) and only the decoded
   candidates come back: the images of a batch share one upload (a batch larger than the device's largest storage

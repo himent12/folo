@@ -326,6 +326,13 @@ sample per rank. All workers keep the full dataset for augmentations that draw o
   Use `output_size()` for the nominal size. Each side must be at least 8 pixels. The loader reports the
   longer side in `config().imgsz`. Unequal sides require `multi_scale = 0.0`. Equal sides use the same
   sampling and transforms as `DataLoader::new`.
+- `DataLoader::new_val_canvases(dataset, cfg, canvases)` takes one preferred
+  `[width, height]` per dataset index. Each side must be at least 8 pixels and
+  the area must fit `cfg.imgsz²`. Use unshuffled validation without augmentation,
+  RAM caching or multi-scale resizing. A batch with mixed requests uses the nominal
+  square. Each shard makes this choice for its own batches. If an image fails to
+  decode, its replacement uses the original slot's canvas. Read `Batch::shape`
+  for the actual dimensions.
 - `TrainTransform::apply_dataset_rect` and `apply_rect` use the same width-first convention. Images keep
   their aspect ratio. A 1280×720 source fits a 512×288 validation batch without padding. A square source
   occupies the middle 288×288 pixels, with 112 columns of padding on each side. `ImageMeta::unmap_xyxy`

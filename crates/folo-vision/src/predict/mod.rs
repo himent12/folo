@@ -1,5 +1,6 @@
 //! The predictor: `.folo` weights → detections in original-image pixels (`docs/MODEL.md` §9).
 
+mod area;
 mod config;
 mod letterbox;
 mod paired;
@@ -17,6 +18,7 @@ use folo_data::{Image, Letterbox, LetterboxOptions};
 use folo_nn::io::ModelFile;
 use rayon::prelude::*;
 
+pub(crate) use area::area_canvas;
 pub(crate) use config::validate_nms_rules;
 pub use config::{Precision, PredictConfig, Prediction, Timing, f16_unavailable};
 pub(crate) use letterbox::upload_images_on_device;
@@ -58,7 +60,7 @@ fn rect_opts(rect: bool) -> LetterboxOptions {
     LetterboxOptions { stride: rect.then_some(32), ..LetterboxOptions::default() }
 }
 
-fn compute_letterboxes(imgs: &[&Image], rect: bool, s: u32) -> Result<Vec<Letterbox>> {
+fn compute_letterboxes(imgs: &[&Image], rect: bool, size: [u32; 2]) -> Result<Vec<Letterbox>> {
     if imgs.is_empty() {
         return Err(Error::Config("cannot predict an empty batch".into()));
     }
@@ -67,8 +69,8 @@ fn compute_letterboxes(imgs: &[&Image], rect: bool, s: u32) -> Result<Vec<Letter
             return Err(Error::Config("cannot predict an empty image".into()));
         }
     }
-    let opts = rect_opts(rect && one_canvas_iter(imgs.iter().copied(), s));
-    Ok(imgs.iter().map(|i| Letterbox::compute(i.width, i.height, s, s, &opts)).collect())
+    let opts = rect_opts(rect && one_canvas_iter(imgs.iter().copied(), size));
+    Ok(imgs.iter().map(|i| Letterbox::compute(i.width, i.height, size[0], size[1], &opts)).collect())
 }
 
 /// Both corrections operate in the exact canvas coordinates returned by NMS.
@@ -384,7 +386,7 @@ impl Predictor {
         }
         let refs: Vec<&Image> = imgs.iter().collect();
         let rect = self.cfg.rect && one_canvas(imgs, self.cfg.imgsz);
-        self.run_chunks(&refs, rect, self.cfg.imgsz, None, None, edges)
+        self.run_chunks(&refs, rect, [self.cfg.imgsz; 2], None, None, edges)
     }
 
     pub(crate) fn run_with_imgsz(&self, imgs: &[&Image], rect: bool, imgsz: u32) -> Result<Vec<Prediction>> {
@@ -409,14 +411,14 @@ impl Predictor {
         nms_override: Option<&NmsOverride>,
         mirrored: Option<ViewPair>,
     ) -> Result<Vec<Prediction>> {
-        self.run_chunks(imgs, rect, imgsz, nms_override, mirrored, false)
+        self.run_chunks(imgs, rect, [imgsz; 2], nms_override, mirrored, false)
     }
 
     fn run_chunks(
         &self,
         imgs: &[&Image],
         rect: bool,
-        imgsz: u32,
+        target: [u32; 2],
         nms_override: Option<&NmsOverride>,
         mirrored: Option<ViewPair>,
         edges: bool,
@@ -425,10 +427,10 @@ impl Predictor {
         let run = |chunk: &[&Image]| {
             let output = if edges { ViewOutput::Edges(chunk) } else { ViewOutput::Standard(mirrored) };
             if self.model.has_int8_u8_stem() {
-                return self.run_here_rgb0_u8_with_imgsz(chunk, rect, imgsz, nms_override, output);
+                return self.run_here_rgb0_u8(chunk, rect, target, nms_override, output);
             }
             let t0 = Instant::now();
-            let batch = self.prepare_with_imgsz(chunk, rect, imgsz)?;
+            let batch = self.prepare_for_canvas(chunk, rect, target)?;
             self.run_prepared(batch, t0, nms_override, output)
         };
         if self.model.device().is_cpu() {
@@ -462,7 +464,7 @@ impl Predictor {
             )));
         }
         let t0 = Instant::now();
-        let letterboxes = compute_letterboxes(imgs, rect, imgsz)?;
+        let letterboxes = compute_letterboxes(imgs, rect, [imgsz; 2])?;
         let (device, dtype) = (self.model.device(), self.model.dtype());
         let input =
             letterbox::sample_uploaded(dev_imgs, imgs, &letterboxes, device, dtype, mirrored.is_some())?;
@@ -537,20 +539,20 @@ impl Predictor {
         Ok(batch.predictions(dets, Timing::new(pre / n, inf / n, post / n)))
     }
 
-    fn run_here_rgb0_u8_with_imgsz(
+    fn run_here_rgb0_u8(
         &self,
         imgs: &[&Image],
         rect: bool,
-        s: u32,
+        target: [u32; 2],
         nms_override: Option<&NmsOverride>,
         output: ViewOutput<'_>,
     ) -> Result<Vec<Prediction>> {
         let t0 = Instant::now();
-        let letterboxes = compute_letterboxes(imgs, rect, s)?;
+        let letterboxes = compute_letterboxes(imgs, rect, target)?;
         let (mut rgb0, h, w) = letterbox_on_host_rgb0(imgs, &letterboxes)?;
         let Some(plan) = self.model.int8_u8_stem_plan() else {
             folo_core::cpu::q8::recycle(rgb0);
-            let batch = self.prepare_with_imgsz(imgs, rect, s)?;
+            let batch = self.prepare_for_canvas(imgs, rect, target)?;
             return self.run_prepared(batch, t0, nms_override, output);
         };
         if matches!(output, ViewOutput::Standard(Some(_))) {
@@ -614,11 +616,11 @@ impl Predictor {
     /// Letterbox `imgs` into a [`PreparedBatch`] on the model's device and dtype.
     pub fn prepare(&self, imgs: &[Image], rect: bool) -> Result<PreparedBatch> {
         let refs: Vec<&Image> = imgs.iter().collect();
-        self.prepare_with_imgsz(&refs, rect, self.cfg.imgsz)
+        self.prepare_for_canvas(&refs, rect, [self.cfg.imgsz; 2])
     }
 
-    fn prepare_with_imgsz(&self, imgs: &[&Image], rect: bool, s: u32) -> Result<PreparedBatch> {
-        let letterboxes = compute_letterboxes(imgs, rect, s)?;
+    fn prepare_for_canvas(&self, imgs: &[&Image], rect: bool, target: [u32; 2]) -> Result<PreparedBatch> {
+        let letterboxes = compute_letterboxes(imgs, rect, target)?;
         let (device, dtype) = (self.model.device(), self.model.dtype());
         let on_device = if device.is_cpu() {
             None
@@ -695,17 +697,17 @@ pub(crate) fn rect_canvas(w: u32, h: u32, s: u32, rect: bool) -> [u32; 2] {
     if rect { Letterbox::compute(w, h, s, s, &rect_opts(true)).out } else { [s, s] }
 }
 
-fn one_canvas_iter<'a>(mut imgs: impl Iterator<Item = &'a Image>, s: u32) -> bool {
+fn one_canvas_iter<'a>(mut imgs: impl Iterator<Item = &'a Image>, [w, h]: [u32; 2]) -> bool {
     let opts = rect_opts(true);
     let canvas = |i: &Image| {
-        (i.width > 0 && i.height > 0).then(|| Letterbox::compute(i.width, i.height, s, s, &opts).out)
+        (i.width > 0 && i.height > 0).then(|| Letterbox::compute(i.width, i.height, w, h, &opts).out)
     };
     let Some(first) = imgs.next().and_then(canvas) else { return false };
     imgs.all(|i| canvas(i) == Some(first))
 }
 
 pub(crate) fn one_canvas(imgs: &[Image], s: u32) -> bool {
-    one_canvas_iter(imgs.iter(), s)
+    one_canvas_iter(imgs.iter(), [s; 2])
 }
 
 #[inline]

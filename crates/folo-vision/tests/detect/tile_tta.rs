@@ -368,6 +368,35 @@ fn sahi_and_tta_max_det_override_options_and_errors() {
 }
 
 #[test]
+fn fitting_one_view_uses_real_pixels_and_falls_back_for_mixed_targets() {
+    let make = |imgsz, rect| {
+        let cfg = PredictConfig { rect, ..pcfg(imgsz, 0., 12) };
+        v1_pred(2, HeadMode::O2m, 47, false, cfg)
+    };
+    let pred = make(96, false);
+    assert!(pred.predict_batch_fit_area(&[], false).unwrap().is_empty());
+
+    // At 2:1, a 128 × 64 canvas fits in the 96² budget without padding.
+    let wide = [rect_pattern_image(128, 64), rect_pattern_image(90, 45)];
+    let fitted = pred.predict_batch_fit_area(&wide, true).unwrap();
+    let reference = make(128, true).predict_batch_refined_edges(&wide).unwrap();
+    assert_eq!(fitted.len(), wide.len());
+    for (p, r) in fitted.iter().zip(reference) {
+        assert!(!p.detections.is_empty());
+        assert_eq!(p.detections, r.detections);
+    }
+    let single = pred.predict_fit_area(&wide[0], true).unwrap();
+    assert_dets_close(&single.detections, &fitted[0].detections, 1e-5, 1e-3, "fit area");
+
+    let mixed = [rect_pattern_image(128, 64), rect_pattern_image(64, 128)];
+    let actual = pred.predict_batch_fit_area(&mixed, false).unwrap();
+    assert_eq!(actual.len(), mixed.len());
+    for (p, r) in actual.iter().zip(pred.predict_batch(&mixed).unwrap()) {
+        assert_eq!(p.detections, r.detections);
+    }
+}
+
+#[test]
 fn paired_batch_matches_single_images_across_aspect_ratios() {
     let cfg = PredictConfig { score: ScoreRule::DflRank, fusion: BoxFusion::Sebf, ..pcfg(64, 0., 20) };
     let pred = v1_pred(2, HeadMode::O2m, 47, true, cfg);
