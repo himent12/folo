@@ -105,7 +105,7 @@ export default function Models() {
   });
 
   const sortBy = (c: Col) => (sortKey.peek() === c.key ? sortDir.set(sortDir.peek() === 'asc' ? 'desc' : 'asc') : (sortKey.set(c.key), sortDir.set(c.num ? 'desc' : 'asc')));
-  const matches = (m: Model, q: string) => !q || `${m.name} ${m.arch} ${m.id} ${sourceName(m)} ${evalSet(m).ctx.datasetName ?? ''}`.toLowerCase().includes(q);
+  const matches = (m: Model, q: string) => !q || `${m.name} ${m.arch} ${m.id} ${sourceName(m)} ${evalSet(m).ctx.datasetName ?? ''} ${m.about ?? ''}`.toLowerCase().includes(q);
   const groups = computed(() => {
     const [q, all, filter, by] = [query.get().trim().toLowerCase(), cols.get(), dsFilter.get(), new Map<string, Group>()];
     const col = all.find((c) => c.key === sortKey.get()) ?? all[0]!;
@@ -233,7 +233,7 @@ export default function Models() {
           )}
         </div>{' '}
         <div class="lt-search">
-          <Input bind:el={searchEl} bind:value={query} icon={Search} placeholder="Filter by name, architecture or run" aria-label="Filter models" type="search" disabled={!hasData.get()} />
+          <Input bind:el={searchEl} bind:value={query} icon={Search} placeholder="Filter by model, dataset or run" aria-label="Filter models" type="search" disabled={!hasData.get()} />
         </div>
       </div>{' '}
       <Panel pad="none">

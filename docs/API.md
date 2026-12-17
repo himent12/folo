@@ -293,6 +293,7 @@ CLI's exit code; a test keeps the sources in line with it). Messages that wrap a
   `--data-dir`; docs/CLI.md, Weights). Their id and name are the published name (`folo-n`), `source` is
   `published` and `about` is the line `folo weights list` prints, so `TrainConfig.weights: "folo-n"`, predict,
   val, eval and export take the name everywhere a model id goes (Studio's and Desktop's "Start from", MCP `train { weights }`).
+  Studio and Desktop include `about` in Models search, so filtering for `COCO` finds the short names.
   A file pulled while the server runs lists at once. A published name that is not downloaded is `404
   model_not_found` with `folo weights pull <name>` as the hint.
   `source` (additive, left out by older servers): `run` (a run's `best` / `last`), `file` (`<data dir>/models`) or

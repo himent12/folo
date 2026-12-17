@@ -172,6 +172,7 @@ describe('URL filter/sort sync, shared watched.source, and Models/Datasets list 
     const { target: tM, unmount: umM } = openRoute('/models?group=~published&sort=bytes&dir=asc&q=coco', () => <Models />, { api: 'normal' }); await settle(18); push2.mockClear();
     const mSearch = q<HTMLInputElement>('input[aria-label="Filter models"]', tM)!;
     expect([mSearch.value, qa('table.models thead th', tM).find((th) => th.textContent?.trim() === 'Size')!.getAttribute('aria-sort'), qa('table.models tbody tr[data-row]', tM).length]).toEqual(['coco', 'ascending', 1]);
+    expect(q('table.models tbody a.name', tM)?.textContent).toBe('folo-n');
     typeIn(mSearch, 'no-match-xyz'); expect([location.hash, push2.mock.calls.length, q('.empty', tM)?.textContent?.includes('No models in Published weights match "no-match-xyz".')]).toEqual(['#/models?group=%7Epublished&q=no-match-xyz&sort=bytes&dir=asc', 0, true]);
     const mClear = btn(tM, 'Clear filters'); mClear.focus(); click(mClear); await Promise.resolve(); expect([mSearch.value, location.hash, document.activeElement === mSearch]).toEqual(['', '#/models?sort=bytes&dir=asc', true]);
     router.go('/models?group=ds_deleted:val', { replace: true }); flushSync();
@@ -190,9 +191,12 @@ describe('URL filter/sort sync, shared watched.source, and Models/Datasets list 
   it('reuses watched.source across routes, invalidates on runsChanged, and confirms missing RunCompare IDs', async () => {
     const api = setupHub('normal', { bumpEpoch: true }), runsSpy = vi.spyOn(api, 'runs'), shared = await mountSharedSource(), id = shared.data![0]!.id;
     expect(runsSpy).toHaveBeenCalledTimes(1);
+    // All seven routes must open within the same two-second freshness window, even on a busy worker.
+    const now = vi.spyOn(Date, 'now').mockReturnValue(shared.updated!);
     for (const [path, renderPage] of [['/runs', () => <Runs />], [`/runs/${id}`, () => <Run />], ['/models', () => <Models />], ['/playground', () => <Playground />], [`/runs/compare?ids=${id}`, () => <RunCompare />], ['/runs/new', () => <RunNew />], ['/benchmarks/bench_01/loops/loop_01', () => <BenchLoop />]] as [string, () => JSX.Element][]) {
       const v = openRoute(path, renderPage, { replace: false, syncHistory: false }); await Promise.resolve(); flushSync(); v.unmount();
     }
+    now.mockRestore();
     expect(runsSpy).toHaveBeenCalledTimes(1);
 
     resetSubcase(); const api2 = setupHub('normal', { bumpEpoch: true }), baseRuns = await api2.runs(); let list = baseRuns, call = 0;
