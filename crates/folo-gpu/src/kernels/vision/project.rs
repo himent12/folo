@@ -230,8 +230,8 @@ mod tests {
                     &[out],
                 )
                 .unwrap();
-                let data = [lo * a, hi * 4 * a, detail * 4 * a, out * k, out]
-                    .map(|n| draw(&mut rng, n, 0.15, dt));
+                let data =
+                    [lo * a, hi * 4 * a, detail * 4 * a, out * k, out].map(|n| draw(&mut rng, n, 0.15, dt));
                 let input = |i: usize| upload_tensor(&ctx, &data[i], dt);
                 let x = input(0);
                 let skip = input(1);
