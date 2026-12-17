@@ -378,7 +378,7 @@ pub fn val(args: ValArgs, out: Out) -> Result<(), CliError> {
         args.iou,
         args.max_det,
         args.imgsz,
-        bounds::VAL_IMGSZ,
+        if args.fit_area { bounds::INFER_IMGSZ } else { bounds::VAL_IMGSZ },
         Some(args.batch),
     )?;
     check_paired_size("val", args.imgsz, args.paired_imgsz)?;
@@ -401,6 +401,13 @@ pub fn val(args: ValArgs, out: Out) -> Result<(), CliError> {
         shape.push_str(&format!(" pyramid {sides:?}"));
     }
     let model = open_model("val", &resolved_model, &args.runtime, &shape)?;
+    let imgsz = pyramid.map(|s| s[0]).or(args.imgsz).unwrap_or(model.imgsz());
+    if args.fit_area && !bounds::INFER_IMGSZ.contains_u64(u64::from(imgsz)) {
+        return Err(invalid_config(
+            "val",
+            format!("--fit-area needs --imgsz in 32..=8192 in steps of 32, model default is {imgsz}"),
+        ));
+    }
     let split: Split = args.split.into();
     let (ds, _) = open_dataset_splits(&args.data, folo_data::Format::Auto, &[split])?;
     let part = ds.split(split);
@@ -417,7 +424,6 @@ pub fn val(args: ValArgs, out: Out) -> Result<(), CliError> {
             rt_err("invalid_dataset", format!("the dataset has no {} images", split.as_str())).hint(hint)
         );
     }
-    let imgsz = pyramid.map(|s| s[0]).or(args.imgsz).unwrap_or(model.imgsz());
     let cfg = ValConfig {
         nms: NmsConfig {
             conf: args.conf,

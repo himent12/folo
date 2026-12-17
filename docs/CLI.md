@@ -94,7 +94,9 @@ the default. This option works with `--refine-edges` and conflicts with paired a
 pyramid views.
 
 Use [`--fit-area`](VISION.md#fitting-one-view-to-a-pixel-budget) on `predict` or
-`val` to fit one view to a pixel budget. For example, `--imgsz 480 --fit-area`
+`val` to fit one view to a pixel budget. With this option the nominal size,
+including a model default, must be a multiple of 32 from 32 through 8192.
+For example, `--imgsz 480 --fit-area`
 allows a rectangle with at most 230,400 pixels. The long side can grow to 1.5
 times the requested size, capped at 8192. Combine it with `--refine-edges` if desired.
 It conflicts with `val --rect`, paired and pyramid views, tiling and TTA.

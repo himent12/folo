@@ -232,6 +232,7 @@ pub struct ValArgs {
     #[arg(long, conflicts_with_all = VIEW_ARGS)]
     pub rect: bool,
     /// Choose a rectangle per aspect ratio, up to --imgsz squared pixels, then trim padding.
+    /// The nominal size must be a multiple of 32 from 32 through 8192, including model defaults.
     /// Use --batch 1 for independent shapes. Mixed targets fall back to the nominal square
     /// before trimming. One detector pass per image, with long side at most 1.5× --imgsz.
     #[arg(long, conflicts_with_all = VIEW_ARGS.into_iter().chain(["rect"]))]
