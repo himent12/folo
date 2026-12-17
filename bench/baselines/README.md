@@ -11,7 +11,8 @@ and the method are in [docs/BENCHMARKS.md](../../docs/BENCHMARKS.md): [Reproduce
 | [`bench_timing.py`](bench_timing.py) | timing helpers and statistics: per-call latency and throughput (CUDA or host), training throughput, CPU use around a measurement |
 | [`bench_workloads.py`](bench_workloads.py) | what is measured: the models (`yolo26n`, `yolo26s`, `yolo26m`; training `yolo26n` and `yolo26s`), 640 px, the predictor end to end, and the synthetic dataset (shapes on coloured noise, 3 classes, YOLO format) |
 | [`render_tables.py`](render_tables.py) | prints the Markdown tables from a results JSON; `--update docs/BENCHMARKS.md` replaces the text between `<!-- tables:begin -->` and `<!-- tables:end -->` |
-| [`results-rtx4080s.json`](results-rtx4080s.json) | the committed raw results behind every incumbent number in docs/BENCHMARKS.md ([Machine](../../docs/BENCHMARKS.md#machine)) |
+| [`results-rtx4080s.json`](results-rtx4080s.json) | the raw November incumbent results in docs/BENCHMARKS.md ([Machine](../../docs/BENCHMARKS.md#machine)) |
+| [`results-colab.json`](results-colab.json) | [Matched Colab runs](../../docs/notes/colab-detection.md), with image IDs, file digests, latency summaries by round, memory, training and paired COCO differences |
 | [`test_ultralytics_bench.py`](test_ultralytics_bench.py) | CPU-only tests of the harness's bookkeeping (no torch, no GPU, no Ultralytics import) |
 | [`test_render_tables.py`](test_render_tables.py) | tests of `render_tables.py` (pure Python) |
 
