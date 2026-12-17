@@ -4,6 +4,10 @@
 > Earlier checkpoint names in this record identify the exact weights from those
 > experiments. Their releases have been retired.
 
+See [Colab detection results](notes/colab-detection.md) for the two current
+downloads on a Tesla T4 and a two-vCPU host, their TensorRT and ONNX Runtime
+comparisons, and uncertainty intervals for the single-pass COCO results.
+
 FOLO is meant to be faster than Ultralytics YOLO on the same hardware, at comparable accuracy. This page is the
 record behind that claim: how fast both are on one machine and how that was measured, how accurate FOLO's models are,
 and the log of every optimisation round that moved the numbers. "The incumbent" is Ultralytics YOLO26 (8.4.198)

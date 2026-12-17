@@ -35,8 +35,30 @@ offline from the recording. Compare the recorded frames in the top row with the 
 
 ### Object detection
 
-The November benchmark used the original Nano and Small architectures. The
-[current downloads](#accuracy) have a narrower Nano head and a deeper Small backbone.
+On Google Colab, the [current detectors](#accuracy) took less time than the
+corresponding Ultralytics predictors to turn a decoded image into boxes.
+YOLO26 scored higher on COCO at both sizes. These timings include resizing,
+the model, postprocessing and returning the detections to the host.
+
+| One image at 640×640 | `folo-n` | `yolo26n` | `folo-s` | `yolo26s` |
+|---|---:|---:|---:|---:|
+| T4 GPU · FP16 | 3.76 ms | 23.07 ms | 6.07 ms | 21.82 ms |
+| T4 GPU · FP32 | 5.01 ms | 27.09 ms | 12.48 ms | 22.66 ms |
+| Two CPU threads · FP32 | 132.29 ms | 164.80 ms | 394.65 ms | 510.56 ms |
+| COCO AP · FP32 | 38.66 | 40.89 | 43.56 | 48.50 |
+
+Each time is the median of 512 predictions. FOLO used SEBF and DFL-Rank.
+YOLO26 used its NMS head. The gap narrowed when we ran both networks
+through the same inference engine. With TensorRT in FP16, Nano and the
+YOLO26n NMS graph both took 2.12 ms. YOLO26n's end-to-end graph took
+1.98 ms. [See the Colab measurements](docs/notes/colab-detection.md)
+for the other heads, training, memory and the limits of these comparisons.
+
+<details>
+<summary>Earlier RTX 4080 SUPER and desktop CPU results for the original detectors</summary>
+
+The November benchmark used the original Nano and Small architectures.
+The current downloads have a narrower Nano head and a deeper Small backbone.
 
 On an RTX 4080 SUPER, the original `folo-n` took **1.60 ms** to turn a decoded 640×640 image into boxes on the host,
 including non-maximum suppression. Ultralytics `yolo26n` took **6.92 ms** on the same machine.
@@ -54,8 +76,7 @@ Both GPU batch-1 tests warmed up with ten predictions. FOLO continued warming up
 
 [Measurement method](docs/BENCHMARKS.md#method) · [YOLO26 raw results](bench/baselines/results-rtx4080s.json)
 
-<details>
-<summary>Training speed, memory and forward passes for the nano models</summary>
+**Training speed, memory and forward passes for the original Nano models**
 
 <p align="center">
   <picture>
@@ -91,14 +112,15 @@ with `folo weights pull folo-n` or `folo weights pull folo-s`. Each download inc
 weights for prediction and fine-tuning. Choose Nano for the smaller network or Small
 for higher accuracy.
 
-| Model | Download | Fused parameters | GFLOPs at 640 | COCO AP |
-|---|---:|---:|---:|---:|
-| [`folo-n`](https://github.com/himent12/folo/releases/download/models/folo-n.folo) | 1.80 MB | 2.36 M | 5.49 | 38.66 |
-| [`folo-s`](https://github.com/himent12/folo/releases/download/models/folo-s.folo) | 4.81 MB | 8.11 M | 20.46 | 43.56 |
+| Model | Download | Fused parameters | GFLOPs at 640 | COCO AP | With edge refinement |
+|---|---:|---:|---:|---:|---:|
+| [`folo-n`](https://github.com/himent12/folo/releases/download/models/folo-n.folo) | 1.80 MB | 2.36 M | 5.49 | 38.66 | 38.89 |
+| [`folo-s`](https://github.com/himent12/folo/releases/download/models/folo-s.folo) | 4.81 MB | 8.11 M | 20.46 | 43.56 | 43.67 |
 
 These are [single-pass results](docs/BENCHMARKS.md#one-pass-at-640-pixels)
 on all 5,000 COCO val2017 images at 640×640, with FP32 inference on a Colab
-T4 and SEBF plus DFL-Rank. On the same images with NMS, YOLO26n scored
+T4 and SEBF plus DFL-Rank. The last column adds [`--refine-edges`](docs/notes/box-edges.md)
+to adjust box coordinates from image pixels. On the same images with NMS, YOLO26n scored
 40.89 AP and YOLO26s scored 48.50 AP. Each FOLO download is smaller than
 the original YOLO26n checkpoint. Small uses more parameters than YOLO26n.
 The [packed files](docs/FORMAT.md#training-initializers) expand into
