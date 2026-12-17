@@ -18,17 +18,43 @@ use crate::model::{Detector, HeadMode};
 
 /// Resolve `distill.teacher` to a `.folo` file or cached published weights.
 pub fn resolve_teacher(teacher: &str) -> Result<PathBuf> {
+    resolve_teacher_in(teacher, &folo_api::weights::cache_dir())
+}
+
+fn resolve_teacher_in(teacher: &str, cache: &Path) -> Result<PathBuf> {
     let p = Path::new(teacher);
     if p.is_file() {
         return Ok(p.to_path_buf());
     }
     if let Some(w) = folo_api::weights::find(teacher) {
-        let path = folo_api::weights::cache_dir().join(w.asset);
+        let path = cache.join(w.asset);
         if path.is_file() {
             return Ok(path);
         }
         return Err(Error::Config(format!(
             "the teacher `{teacher}` (distill.teacher) is not downloaded ({} does not exist); run `folo weights pull {teacher}`",
+            folo_api::json::path(&path)
+        )));
+    }
+    // Old checkpoints record the original teacher name. Never substitute a newer model
+    // during resume, or treat an arbitrary path as relative to the weights cache.
+    if matches!(
+        teacher.strip_suffix("-f16").unwrap_or(teacher),
+        "folo-s-coco"
+            | "folo2-s-plus-coco"
+            | "folo-n-coco"
+            | "folo-n-coco-v2"
+            | "folo-n-coco-v3"
+            | "folo-n-coco-v4"
+            | "folo-n-coco-v5"
+            | "folo-n-coco-v6"
+    ) {
+        let path = cache.join(format!("{teacher}.folo"));
+        if path.is_file() {
+            return Ok(path);
+        }
+        return Err(Error::Config(format!(
+            "the retired teacher `{teacher}` (distill.teacher) is missing from {}. Restore the original file there or pass its path with --teacher",
             folo_api::json::path(&path)
         )));
     }
@@ -295,6 +321,20 @@ mod tests {
     use crate::model::v2::{FoloV2Config, FoloV2Model};
     use folo_core::rng::Rng;
     use folo_test_support::TestDir;
+
+    #[test]
+    fn retired_teachers_resolve_only_from_the_original_cached_file() {
+        let cache = TestDir::new("teacher-cache");
+        for name in ["folo-s-coco", "folo-n-coco-v6-f16", "folo2-s-plus-coco"] {
+            assert!(folo_api::weights::find(name).is_none());
+            assert!(resolve_teacher_in(name, &cache).unwrap_err().to_string().contains("retired"));
+            let saved = cache.join(format!("{name}.folo"));
+            std::fs::write(&saved, []).unwrap();
+            assert_eq!(resolve_teacher_in(name, &cache).unwrap(), saved);
+        }
+        std::fs::write(cache.join("folo-n-coco-v7.folo"), []).unwrap();
+        assert!(resolve_teacher_in("folo-n-coco-v7", &cache).is_err());
+    }
 
     #[test]
     fn teacher_supports_cross_kd_and_cross_forward_grad_flow() {

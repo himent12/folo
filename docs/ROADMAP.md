@@ -1,5 +1,9 @@
 # FOLO roadmap
 
+> [Current model downloads](CLI.md#weights) use `folo-n` and `folo-s`.
+> Earlier checkpoint names in this record identify the exact weights from those
+> experiments. Their releases have been retired.
+
 Status keys: `[ ]` todo, `[~]` in progress, `[x]` merged. `#N` is the pull request an item landed in. The milestones
 are the order the project was built in; what is open is marked `[ ]` or `[~]`, most of it under M4.
 
@@ -22,8 +26,9 @@ are the order the project was built in; what is open is marked `[ ]` or `[~]`, m
 - [x] `folo train` on synthetic shapes passes the MODEL.md gate on CPU (mAP50 0.975 / mAP50-95 0.878 at epoch 23; examples/shapes)
 
 ## M3 — fast
-- [x] [Packed detector weights](FORMAT.md#packed-detector-weights) load one matrix at a time from a smaller inference file.
-- [x] [Compact Nano box head](MODEL.md#compact-nano-box-head) keeps 16 bins per edge and reduces the 80-class detector to 2,358,736 fused parameters.
+- [x] [Nano and Small](BENCHMARKS.md#current-detector-downloads) each have one downloadable file for prediction and fine-tuning, with [trainable initializers](FORMAT.md#training-initializers) (#1194).
+- [x] [Packed detector weights](FORMAT.md#packed-detector-weights) load one matrix at a time from a smaller inference file (#1193).
+- [x] [Compact Nano box head](MODEL.md#compact-nano-box-head) keeps 16 bins per edge and reduces the 80-class detector to 2,358,736 fused parameters (#1192).
 - [x] gpu backend implements core Backend (#31); whole models on the GPU, fused Conv+BN+SiLU / BN / optimizer kernels (#38)
 - [x] benchmarks: Ultralytics baselines (#14); folo-n beats yolo26n on GPU fwd b1 (2.99 vs 4.95 ms), GPU e2e b1/b16 and CPU fwd (#55; docs/BENCHMARKS.md)
 - [x] GPU training end to end with the loss and assigner on the device: 219 img/s vs yolo26n 202 (#46, #67)

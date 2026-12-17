@@ -120,21 +120,16 @@ fn resume_flag_and_value_checks() {
 #[test]
 fn teacher_flag_and_distill_keys() {
     use folo_vision::loss::{BoxLossKind, ClsLossKind};
-    assert_eq!(
-        parse_train_cmd("folo train --data d --teacher folo-s-coco").teacher.as_deref(),
-        Some("folo-s-coco")
-    );
+    assert_eq!(parse_train_cmd("folo train --data d --teacher folo-s").teacher.as_deref(), Some("folo-s"));
     assert_eq!(parse_train_cmd("folo train --data d").teacher, None);
-    assert_eq!(super::teacher_setting("folo-s-coco"), "folo-s-coco");
+    assert_eq!(super::teacher_setting("folo-s"), "folo-s");
     let dir = TestDir::new("teacher-setting");
     wr(dir.join("t.folo"), b"x");
     let file = folo_api::json::path(dir.join("t.folo"));
     assert_eq!(super::teacher_setting(&file), file);
 
-    let distilled = || TrainConfig {
-        distill: Some(folo_vision::DistillConfig::new("folo-s-coco")),
-        ..Default::default()
-    };
+    let distilled =
+        || TrainConfig { distill: Some(folo_vision::DistillConfig::new("folo-s")), ..Default::default() };
     let d = apply(distilled(), &["distill.temperature=2", "distill.cls_gain=0.25"]).unwrap().distill.unwrap();
     assert_eq!((d.temperature, d.cls_gain, d.dfl_gain), (2.0, 0.25, 1.5));
 
@@ -215,7 +210,7 @@ fn resume_overrides_the_teacher() {
         parse_train(&[&["folo", "train", "--resume", "r/weights/last.folo"][..], extra].concat())
     };
     let plain = TrainConfig::default();
-    let mut tuned = folo_vision::DistillConfig::new("folo-s-coco");
+    let mut tuned = folo_vision::DistillConfig::new("folo-s");
     tuned.temperature = 3.0;
     let distilled = TrainConfig { distill: Some(tuned), ..Default::default() };
 
@@ -228,7 +223,7 @@ fn resume_overrides_the_teacher() {
         .unwrap();
     assert_eq!((d.teacher.as_str(), d.cls_gain, d.temperature), (file.as_str(), 0.25, 3.0));
     let d = resume_distill(&args(&["--set", "distill.dfl_gain=0"]), &distilled).unwrap().unwrap();
-    assert_eq!((d.teacher.as_str(), d.dfl_gain), ("folo-s-coco", 0.0));
+    assert_eq!((d.teacher.as_str(), d.dfl_gain), ("folo-s", 0.0));
     for (extra, cfg, needle) in [
         (&["--set", "distill.dfl_gain=1"][..], &plain, "--teacher"),
         (&["--teacher", &file, "--set", "distill.temperature=0"], &plain, "distill.temperature"),
@@ -407,7 +402,7 @@ fn server_cli_commands_train_the_servers_config() {
         (all.clone(), None, coco, None, HeadMode::O2m),
         (adamw.clone(), None, folo_api::DatasetFormat::Yolo, None, HeadMode::O2m),
         (flaglike, None, auto, None, HeadMode::O2m),
-        (base.clone(), None, auto, Some("folo-n-coco"), HeadMode::O2o),
+        (base.clone(), None, auto, Some("folo-n"), HeadMode::O2o),
         (all.clone(), None, coco, Some("D:/folo/runs/run_1a2b/weights/best.folo"), HeadMode::O2o),
         (base.clone(), Some("folo2-n"), auto, None, HeadMode::O2m),
         (adamw, Some("folo2-n"), auto, None, HeadMode::O2m),

@@ -654,7 +654,7 @@ describe('runnew estimation, schedule math, validation, queue wording, and weigh
     ]);
 
     const mkM = (m: Partial<Model>) => makeModel({ id: 'm', name: 'm', arch: 'folo-n', classes: [], source: 'run', ...m });
-    const coco = mkM({ id: 'folo-n-coco-v2', source: 'published', about: 'folo-n from scratch on COCO train2017', classes: Array.from({ length: 80 }, (_, i) => `c${i}`) });
+    const coco = mkM({ id: 'folo-n', source: 'published', about: 'folo-n from scratch on COCO train2017', classes: Array.from({ length: 80 }, (_, i) => `c${i}`) });
     const none = () => ({ split: null, dataset: null }) as never, bccd = { name: 'bccd', classes: ['RBC', 'WBC', 'Platelets'] };
     expect(startHintOf(coco, none, 'folo-n', 1, [], bccd)).toBe("Pretrained on COCO (80 classes) · good for fine-tuning. Its classes are not bccd's: the class outputs start fresh, other weights are kept where their shapes match.");
     expect(startHintOf(mkM({ classes: ['RBC', 'WBC', 'Platelets'] }), none, 'folo-n', 1, [], bccd)).not.toContain('start fresh');

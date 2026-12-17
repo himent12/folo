@@ -76,7 +76,7 @@ api_structs! {
         #[serde(default, skip_serializing_if = "Option::is_none")] pub fused: Option<bool> =>
             "Whether Conv+BN are fused (`folo.fused`): an inference-only tensor set, as `folo export` writes; run checkpoints are unfused. Left out when unknown (older servers, a `folo.fused` value other than `\"true\"` / `\"false\"`).",
         #[serde(default, skip_serializing_if = "Option::is_none")] pub source: Option<ModelSource> =>
-            "Where the model comes from: a run, a file under the server's models folder, or published weights downloaded with `folo weights pull` (their id is the published name, e.g. `folo-n-coco`). Left out by older servers.",
+            "Where the model comes from: a run, a file under the server's models folder, or published weights downloaded with `folo weights pull` (their id is the published name, e.g. `folo-n`). Left out by older servers.",
         #[serde(default, skip_serializing_if = "Option::is_none")] pub about: Option<String> =>
             "What published weights are (the line `folo weights list` prints); absent for other models.",
         #[serde(default, skip_serializing_if = "Option::is_none")] pub path: Option<String> =>

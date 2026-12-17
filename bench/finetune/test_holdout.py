@@ -19,6 +19,7 @@ from folo_api import ApiError  # noqa: E402
 import holdout  # noqa: E402
 import render_table  # noqa: E402
 import run_folo  # noqa: E402
+import run_state  # noqa: E402
 
 HAS_PIL = importlib.util.find_spec("PIL") is not None
 TOY = fake_folo.toy_spec(classes=("signature",), eval_split="test")
@@ -138,9 +139,9 @@ class Variant(unittest.TestCase):
         self.assertEqual([common.from_weights(v) for v in common.VARIANTS], [True, False, True])
 
         class A:
-            epochs, batch, imgsz, weights, device = 100, 16, 640, "folo-n-coco-v5", "cpu"
+            epochs, batch, imgsz, weights, device = 100, 16, 640, "folo-n", "cpu"
 
-        self.assertEqual(run_folo.train_config(key, "ds_1", A, None, "ft-x")["weights"], "folo-n-coco-v5")
+        self.assertEqual(run_folo.train_config(key, "ds_1", A, None, "ft-x")["weights"], "folo-n")
         sel = {"seed": 0, "fraction": 0.2, "layout_sha256": "ab"}
         recs = [
             common.result_record(common.RunKey("folo", "folo-n", "bccd", "holdout", s, "ho0"),
@@ -218,7 +219,7 @@ class Runner(fake_folo.Case):
 
     def matrix_toy(self):
         m = self.matrix(compute=None, device="cpu", holdout_seed=0, holdout_fraction=0.2, folo=sys.executable)
-        m.base, m.layouts = {"id": "m_base", "name": "folo-n-coco-v2", "arch": "folo-n", "sha256": "cd" * 32}, {}
+        m.base, m.layouts = {"id": "m_base", "name": "folo-n", "arch": "folo-n", "sha256": "cd" * 32}, {}
         return m
 
     def test_a_holdout_run_trains_on_the_carved_split_and_scores_the_eval_split(self):
@@ -228,7 +229,7 @@ class Runner(fake_folo.Case):
         self.assertEqual((m.train_dir(ho), m.train_dir(pre)), (carved, src))
         spec = m.run_spec(ho)
         self.assertEqual((spec["selection"]["seed"], spec["selection"]["fraction"], spec["selection"]["layout_sha256"], spec["weights"]["name"]),
-                         (0, 0.2, datasets.layout_digest(carved), "folo-n-coco-v2"))
+                         (0, 0.2, datasets.layout_digest(carved), "folo-n"))
         self.assertNotIn("selection", m.run_spec(pre))
 
         run = m.launch(ho, *fake_folo.identity(m, ho))
@@ -270,14 +271,16 @@ class Runner(fake_folo.Case):
         results.mkdir(parents=True, exist_ok=True)
         same, path = m.run_spec(keys[0])["selection"], keys[0].result_path(results)
         self.assertEqual(path.name, "folo-n-toy-holdout-ho0-s0.json")
-        ok = common.result_record(keys[0], metrics={"ap": 0.5}, versions={"selection": same})
+        weights = m.run_spec(keys[0])["weights"]
+        versions = {"selection": same, "run_fingerprint": run_state.fingerprint(m.run_spec(keys[0]))}
+        ok = common.result_record(keys[0], metrics={"ap": 0.5}, versions=versions, weights=weights)
         for bad in ({**ok, "versions": {"selection": {**same, "layout_sha256": "00"}}}, "{", {"version": 0}, [1], {**ok, "metrics": {}}, {**ok, "metrics": {"ap": None}}):
             path.write_text(bad if isinstance(bad, str) else json.dumps(bad))
             with self.assertRaises(SystemExit):
-                run_folo.run_matrix(m, keys, ["holdout"])
+                run_folo.run_matrix(m, keys)
             self.assertEqual((self.server.registered, self.server.created), ([], []))
         common.write_json_atomic(path, ok)
-        run_folo.check_results(keys, {k.stem: same for k in keys}, results)
+        run_folo.check_results(m, keys)
 
 
 if __name__ == "__main__":

@@ -115,7 +115,7 @@ async fn runs_lifecycle() {
         let e = c
             .err_post(
                 "/api/runs",
-                merge(json!({ "dataset_id": ds, "distill": { "teacher": "folo-s-coco" } }), extra),
+                merge(json!({ "dataset_id": ds, "distill": { "teacher": "folo-s" } }), extra),
                 400,
                 "invalid_config",
             )

@@ -174,7 +174,7 @@ export const modelScenes = [
   { name: 'models-train-split', path: '/models', search: 'scenario=train-split', viewports: VP_DM },
   { name: 'models-bench', path: '/models', viewports: VP_DM, setup: clickPark('details.bench > summary') },
   { name: 'models-published', path: '/models', viewports: VP_DLM },
-  { name: 'model-published', path: '/models/folo-n-coco', fullPage: true, viewports: VP_ALL },
+  { name: 'model-published', path: '/models/folo-n', fullPage: true, viewports: VP_ALL },
   { name: 'bench-nav-models', path: '/models', viewports: VP_M, setup: wait('nav.sections a') },
 ];
 

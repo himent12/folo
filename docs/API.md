@@ -271,8 +271,10 @@ CLI's exit code; a test keeps the sources in line with it). Messages that wrap a
   `<run name>-best`, with the run's best metrics; `weights/last.folo` as `m_<suffix>-last`, `<run name>-last`, with
   the last validated epoch's metrics), plus every `.folo` file under `<data dir>/models/` (recursively; id `m_` and 8
   hex digits of the path's hash, stable across restarts; name = file stem; `metrics` from `folo.metrics` when the
-  file has them). `params` counts the stored learnable tensors, `flops_g` is the architecture's GFLOPs at `imgsz`
-  (docs/MODEL.md §3's 640 px figure scaled by the pixel count), `created` is `folo.created` or the file's
+  file has them). `params` counts logical learnable values, including branches available for fine-tuning.
+  `bytes` is the physical file size. `flops_g` estimates inference work by scaling the architecture's
+  640 px figure by the pixel count. The current COCO downloads use 5.49 GFLOPs for compact Nano and
+  20.46 GFLOPs for Small with the Plus backbone. `created` is `folo.created` or the file's
   modification time. `head` is `folo.config`'s head type (`o2m` for files from before the o2o head), so a front end
   shows a model's head (and that it predicts without NMS) without looking up its run. `trained_with` comes from the
   file's `folo.train` (docs/FORMAT.md: training checkpoints, so run models and checkpoints copied into `models/`):
@@ -288,9 +290,10 @@ CLI's exit code; a test keeps the sources in line with it). Messages that wrap a
   per file version; a file whose header is invalid is skipped with a warning in the server log.
   **Published weights:** `folo serve` and `folo mcp` also list the published weights downloaded with `folo weights
   pull` (the `folo weights` cache: `$FOLO_WEIGHTS_DIR`, else `<FOLO_HOME or ~/.folo>/weights`, whatever the
-  `--data-dir`; docs/CLI.md, Weights). Their id and name are the published name (`folo-n-coco`), `source` is
-  `published` and `about` is the line `folo weights list` prints, so `TrainConfig.weights: "folo-n-coco"`, predict,
+  `--data-dir`; docs/CLI.md, Weights). Their id and name are the published name (`folo-n`), `source` is
+  `published` and `about` is the line `folo weights list` prints, so `TrainConfig.weights: "folo-n"`, predict,
   val, eval and export take the name everywhere a model id goes (Studio's and Desktop's "Start from", MCP `train { weights }`).
+  Studio and Desktop include `about` in Models search, so filtering for `COCO` finds the short names.
   A file pulled while the server runs lists at once. A published name that is not downloaded is `404
   model_not_found` with `folo weights pull <name>` as the hint.
   `source` (additive, left out by older servers): `run` (a run's `best` / `last`), `file` (`<data dir>/models`) or
@@ -597,7 +600,7 @@ CLI's exit code; a test keeps the sources in line with it). Messages that wrap a
 { "name": "", "dataset_id": "ds_8f2c", "arch": "folo-n", "epochs": 100, "batch": 16, "imgsz": 640,
   "device": "auto",            // auto | cpu | gpu:<n>
   "optimizer": "auto",         // auto | sgd | adamw | musgd (rule 6: MuSGD at 0.012 on folo2-* from scratch, 0.01 otherwise; docs/MODEL.md §8.2 & §11.5)
-  "lr0": 0.01, "weights": null, // or a model id to fine-tune from (a published name such as "folo-n-coco" too);
+  "lr0": 0.01, "weights": null, // or a model id to fine-tune from (a published name such as "folo-n" too);
                                // the run then trains the weights' architecture, whatever `arch` says
   "cos_lr"?: false,            // optional cosine decay override (omitted when null/unset)
   "lrf"?: 0.01,                // optional final LR ratio in (0, 1] (omitted when null/unset)
@@ -824,7 +827,7 @@ i7-14700KF, scaled by compute to other sizes; `note` says which and how).
     cloud config never uses this server's measurements: it is the reference (`source: reference`, `confidence:
     low`, `device` `cloud`, `device_name` the offer's GPU, `est_peak_vram_bytes` from the reference model), and
     `basis.note` says the reference machine may be faster or slower than that GPU. Errors as `POST /api/runs`.
-- `GET /api/runs/{id}/cli` → `{ "cli": "folo train --data /data/fasteners --weights folo-n-coco --head o2m --epochs 15
+- `GET /api/runs/{id}/cli` → `{ "cli": "folo train --data /data/fasteners --weights folo-n --head o2m --epochs 15
   --amp", "argv": ["folo", "train", ...] }`: the CLI command of a run's config, built from the same `TrainConfig`
   mapping the server trains with (a test parses it with the real `folo` arguments and compares the configs).
   For a Colab swarm this command starts another **paid swarm** on the same connection using its registered

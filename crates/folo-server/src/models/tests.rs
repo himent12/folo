@@ -110,6 +110,25 @@ fn compact_head_flops_follow_the_saved_architecture_and_resolution() {
 }
 
 #[test]
+fn small_plus_catalog_uses_the_deeper_network_cost() {
+    use folo_nn::io::{FileKind, Metadata, ModelConfig, safetensors};
+    let dir = folo_test_support::TestDir::new("plus-model-meta");
+    let file = dir.join("folo-s.folo");
+    let mut cfg = ModelConfig::new_v2("s", 1).unwrap();
+    cfg.plus = Some(true);
+    let header = Metadata::new(FileKind::Weights, cfg, vec!["ball".into()], 640).unwrap();
+    let weight = ("layer.weight".into(), folo_core::Tensor::zeros([1]));
+    safetensors::write_file(&file, Some(&header.to_map()), &[weight]).unwrap();
+    let mut meta = read_meta(&file).unwrap();
+    let cost = |m: &FileMeta| model_of("folo-s".into(), "Small".into(), m, None, None).flops_g;
+    assert_eq!(cost(&meta), 20.46);
+    meta.imgsz = 320;
+    assert_eq!(cost(&meta), 5.11);
+    meta.plus = false;
+    assert_eq!(cost(&meta), 4.55);
+}
+
+#[test]
 fn models_with_any_name_export() {
     let dir = folo_test_support::TestDir::new("models-export-names");
     let path = dir.join("w.folo");

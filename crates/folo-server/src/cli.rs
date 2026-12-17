@@ -575,10 +575,10 @@ mod tests {
             "folo train --data D:/data/fasteners"
         );
         (c.name, c.amp, c.augment.hsv) = ("fasteners n".into(), true, [0.0, 0.5, 0.25]);
-        let cmd = train_command(&c, "C:/Users/a b/data", DatasetFormat::Coco, Some("folo-n-coco"));
+        let cmd = train_command(&c, "C:/Users/a b/data", DatasetFormat::Coco, Some("folo-n"));
         assert_eq!(
             cmd.cli,
-            "folo train --data 'C:/Users/a b/data' --format coco --weights folo-n-coco --name 'fasteners n' --head o2m --hsv '0,0.5,0.25' --amp"
+            "folo train --data 'C:/Users/a b/data' --format coco --weights folo-n --name 'fasteners n' --head o2m --hsv '0,0.5,0.25' --amp"
         );
         assert_eq!(cmd.argv[3], "C:/Users/a b/data");
         c.name = "--amp".into();
@@ -620,7 +620,7 @@ mod tests {
         let dir = TestDir::new("cli-recorded");
         let mut c = cfg();
         let base = |c: &TrainConfig| train_command(c, "D:/coco", DatasetFormat::Coco, None);
-        let tune = || train_command(&c, "D:/bccd", DatasetFormat::Yolo, Some("folo-n-coco-v5"));
+        let tune = || train_command(&c, "D:/bccd", DatasetFormat::Yolo, Some("folo-n"));
         let tv = folo_vision::TrainConfig::default();
 
         // Missing config.json -> None; legacy config.json -> legacy defaults.
@@ -641,12 +641,12 @@ mod tests {
         );
         write_cfg(
             &dir,
-            json!({ "auto_rule": 2, "ema_run_fraction": 0.1, "distill": { "teacher": "folo-s-coco", "cls_gain": 0.5, "dfl_gain": 1.5, "temperature": 2.0 } }),
+            json!({ "auto_rule": 2, "ema_run_fraction": 0.1, "distill": { "teacher": "folo-s", "cls_gain": 0.5, "dfl_gain": 1.5, "temperature": 2.0 } }),
         );
         assert_eq!((recorded_auto_rule(&dir), recorded_ema_run_fraction(&dir)), (Some(2), Some(0.1)));
         assert_eq!(
             with_distill(base(&c), recorded_distill(&dir)).cli,
-            "folo train --data D:/coco --format coco --teacher folo-s-coco --set distill.temperature=2"
+            "folo train --data D:/coco --format coco --teacher folo-s --set distill.temperature=2"
         );
 
         // Auto rule, warmup floor, EMA window, and auto-batch pinning.

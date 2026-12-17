@@ -68,12 +68,12 @@ def load(path, observations):
 def nbits(name, weight, nano, lean=None):
     if weight.ndim not in (2, 4) or weight.size < 4096:
         return 16
+    if lean is not None:
+        return lean[name]
     if nano:
         if weight.size <= 8192:
             return 8
         return 6 if weight.size < 120000 else 5
-    if lean is not None:
-        return lean[name]
     if weight.size < 32768:
         return 8
     if weight.size < 65536 or name.startswith("head."):
@@ -280,16 +280,17 @@ def fit(src, observations, dest, lean=False):
     start = time.monotonic()
     meta, weights = load(src, observations)
     nano = meta["folo.arch"] == "folo-n"
-    if lean and nano:
-        raise ValueError("--lean is for FOLO2-s only")
     plan = None
     if lean:
-        plan = json.loads(Path(__file__).with_name("lean.json").read_text())
+        if nano and not json.loads(meta["folo.config"]).get("compact_box"):
+            raise ValueError("--lean requires the compact box head for FOLO-n")
+        name = "nano.json" if nano else "lean.json"
+        plan = json.loads(Path(__file__).with_name(name).read_text())
         expected = {
             k for k, v in weights.items() if v.ndim in (2, 4) and v.size >= 4096
         }
         if plan.keys() != expected or any(b not in range(3, 9) for b in plan.values()):
-            raise ValueError("--lean requires the reference FOLO2-s matrix layout")
+            raise ValueError(f"weight layout or bit count disagrees with {name}")
     state = {}
     for k, v in weights.items():
         bits = nbits(k, v, nano, plan)
@@ -331,7 +332,7 @@ if __name__ == "__main__":
     parser.add_argument(
         "--lean",
         action="store_true",
-        help="use 3-bit indices in selected FOLO2-s weights",
+        help="use the smaller allocation for compact FOLO-n or FOLO2-s",
     )
     args = parser.parse_args()
     if args.output.exists():

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-import json, os, signal, subprocess, sys, threading, time
+import hashlib, json, os, signal, subprocess, sys, threading, time
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from datetime import datetime
 from pathlib import Path
@@ -62,11 +62,20 @@ class Matrix(Ownership):
             want = self.args.weights
             if not (hits := [m for m in self.api.get("/api/models")["models"] if want in (m["id"], m["name"])]):
                 raise SystemExit(f"--weights {want!r}: no such model on the server (folo weights pull {want}?)")
-            m = dict(hits[0])
-            if m["arch"] != self.args.arch:
-                raise SystemExit(f"--weights {want!r} is a {m['arch']} model, not --arch {self.args.arch}")
-            p = Path(m.get("path") or "")
-            m["sha256"] = datasets.sha256_file(p) if p.is_file() else None
+            m = dict(next((entry for entry in hits if entry["id"] == want), hits[0]))
+            # The API's legacy arch field identifies the scale. arch_name also
+            # records the family, which must match the control trained from scratch.
+            m["arch_name"] = m.get("arch_name") or m["arch"]
+            if self.args.arch and m["arch_name"] != self.args.arch:
+                raise SystemExit(f"--weights {want!r} requires --arch {m['arch_name']} (or omit --arch)")
+            # A stable catalog name can point to new bytes. Hash the stored file
+            # on the selected server, even if its path also exists on this host.
+            digest = hashlib.sha256()
+            with self.api.s.get(f"{self.api.base}/api/models/{m['id']}/weights", stream=True, timeout=600) as response:
+                response.raise_for_status()
+                for chunk in response.iter_content(1 << 20):
+                    digest.update(chunk)
+            m["sha256"] = digest.hexdigest()
             self.base = m
         return self.base
 
@@ -103,7 +112,7 @@ class Matrix(Ownership):
             spec["selection"] = {"seed": h["seed"], "fraction": h["fraction"], "layout_sha256": h["layout_sha256"]}
         if common.from_weights(key.variant):
             b = self.base_model()
-            spec["weights"] = {"name": self.args.weights, **({"sha256": b["sha256"]} if b["sha256"] else {"model_id": b["id"]})}
+            spec["weights"] = {"name": self.args.weights, "sha256": b["sha256"]}
         return spec
 
     def log(self, msg: str) -> None:
@@ -260,8 +269,9 @@ class Matrix(Ownership):
         if (layout := datasets.verify_layout(spec, data_dir)) != trained_on:
             raise RuntimeError(f"{key.stem}: {data_dir} has layout {layout} now, the run trained on {trained_on}")
         model = self.api.get(f"/api/models/{run['model_id']}")
-        if model.get("arch") != key.model:
-            raise RuntimeError(f"{key.stem}: the run trained a {model.get('arch')}, not {key.model}")
+        trained_arch = model.get("arch_name") or model.get("arch")
+        if trained_arch != key.model:
+            raise RuntimeError(f"{key.stem}: the run trained a {trained_arch}, not {key.model}")
         out_dir = self.work / key.stem
         out_dir.mkdir(parents=True, exist_ok=True)
         gt = json.loads((data_dir / "annotations" / f"instances_{spec.eval_split}.json").read_text())
@@ -278,6 +288,8 @@ class Matrix(Ownership):
                     raise
                 last_model = None
             if last_model is not None:
+                if (last_model.get("arch_name") or last_model.get("arch")) != key.model:
+                    raise RuntimeError(f"{key.stem}: last checkpoint architecture differs from {key.model}")
                 _, metrics_last = self.score_weights(self.model_file(last_model, key.stem, "last.folo"), data_dir,
                                                      spec.eval_split, out_dir / f"detections-last-{spec.eval_split}.json", gt)
         system, cloud, best = self.api.get("/api/system"), run.get("cloud"), run.get("best") or {}
@@ -291,6 +303,7 @@ class Matrix(Ownership):
             versions={"folo_server": self.api.get("/api/health").get("version"),
                       "folo_cli": subprocess.run([self.args.folo, "--version"], capture_output=True, text=True).stdout.strip(),
                       "dataset_layout_sha256": layout, "resolved": run.get("resolved"),
+                      "run_fingerprint": run_state.fingerprint(self.run_spec(key)),
                       **({"selection": self.run_spec(key)["selection"]} if key.variant == "holdout" else {})},
             compute=({"where": "cloud", "provider": cloud.get("provider"), "offer": cloud.get("offer"),
                       "cost_usd": cloud.get("cost_usd"), "max_hours": cloud.get("max_hours"), "val_device": val.get("device")}
@@ -350,8 +363,9 @@ class Matrix(Ownership):
 
 _CLI_ARGS = (
     ("--server", {"required": True}), ("--token", {"default": None}), ("--data-root", {"required": True}),
-    ("--work-dir", {"required": True}), ("--results", {"required": True}), ("--arch", {"default": "folo-n"}),
-    ("--weights", {"default": "folo-n-coco-v2"}), ("--device", {"default": None}), ("--datasets", {"default": ",".join(datasets.SPECS)}),
+    ("--work-dir", {"required": True}), ("--results", {"required": True}),
+    ("--arch", {"help": "Architecture of the weights, defaults to the server's arch_name or folo-n for scratch-only runs"}),
+    ("--weights", {"default": "folo-n"}), ("--device", {"default": None}), ("--datasets", {"default": ",".join(datasets.SPECS)}),
     ("--variants", {"default": "pretrained,scratch"}), ("--seeds", {"default": "0,1,2"}),
     ("--holdout-seed", {"type": int, "default": 0}), ("--holdout-fraction", {"type": float, "default": holdout.DEFAULT_FRACTION}),
     ("--scratch-seeds", {"default": "0"}), ("--epochs", {"type": int, "default": 100}),
@@ -370,10 +384,6 @@ def main(argv: list[str] | None = None) -> int:
     args = common.cli(_CLI_ARGS, "Fine-tune a FOLO detector through folo serve", argv)
     args.token = args.token or os.environ.get("FOLO_TOKEN")
     names, variants = [s.name for s in datasets.pick(args.datasets)], [v.strip() for v in args.variants.split(",") if v.strip()]
-    keys = [
-        common.RunKey("folo", args.arch, name, v, seed, holdout.split_label(args.holdout_seed, args.holdout_fraction) if v == "holdout" else "")
-        for v in variants for seed in common.parse_seeds(args.scratch_seeds if v == "scratch" else args.seeds) for name in names
-    ]
     if args.compute and args.device not in (None, "auto"):
         raise SystemExit("--device is for local runs; a cloud run trains on its pod's GPU (device auto)")
     if not args.compute and args.device is None:
@@ -381,14 +391,19 @@ def main(argv: list[str] | None = None) -> int:
     scorer.require()
     m = Matrix(args)
     try:
-        return run_matrix(m, keys, variants)
+        arch = m.base_model()["arch_name"] if any(common.from_weights(v) for v in variants) else args.arch or "folo-n"
+        keys = [
+            common.RunKey("folo", arch, name, v, seed, holdout.split_label(args.holdout_seed, args.holdout_fraction) if v == "holdout" else "")
+            for v in variants for seed in common.parse_seeds(args.scratch_seeds if v == "scratch" else args.seeds) for name in names
+        ]
+        return run_matrix(m, keys)
     finally:
         m.release()
 
 
-def check_results(keys: list[common.RunKey], selections: dict[str, dict], results: Path) -> None:
+def check_results(m: Matrix, keys: list[common.RunKey]) -> None:
     for key in keys:
-        if not (path := key.result_path(results)).is_file():
+        if not (path := key.result_path(m.results)).is_file():
             continue
         try:
             r = json.loads(path.read_text())
@@ -397,14 +412,15 @@ def check_results(keys: list[common.RunKey], selections: dict[str, dict], result
         ap = (r.get("metrics") or {}).get("ap") if isinstance(r, dict) and isinstance(r.get("metrics"), dict) else None
         if not isinstance(r, dict) or r.get("version") != common.RESULT_VERSION or not (isinstance(ap, (int, float)) and not isinstance(ap, bool)):
             raise SystemExit(f"{path}: not a result file of this harness: remove it to run {key.stem} again")
-        if key.stem in selections and (got := (r.get("versions") or {}).get("selection")) != selections[key.stem]:
-            raise SystemExit(f"{path} was chosen on another carve of the hold-out ({got}, not {selections[key.stem]}): the dataset's files changed since; remove it (or use another --results folder) to run it again")
+        spec = m.run_spec(key)
+        versions = r.get("versions") or {}
+        if (not isinstance(versions, dict) or versions.get("run_fingerprint") != run_state.fingerprint(spec)
+                or versions.get("selection") != spec.get("selection") or r.get("weights") != spec["weights"]):
+            raise SystemExit(f"{path}: missing or mismatched run configuration. Use a fresh --results folder.")
 
 
-def run_matrix(m: Matrix, keys: list[common.RunKey], variants: list[str]) -> int:
-    if any(common.from_weights(v) for v in variants):
-        m.base_model()
-    check_results(keys, {k.stem: m.run_spec(k)["selection"] for k in keys if k.variant == "holdout"}, m.results)
+def run_matrix(m: Matrix, keys: list[common.RunKey]) -> int:
+    check_results(m, keys)
     todo = [k for k in keys if not k.result_path(m.results).is_file()]
     live = {r["id"] for r in m.api.get("/api/runs")["runs"] if r["status"] not in TERMINAL}
     todo.sort(key=lambda k: m.state.run_id(k.stem) not in live)

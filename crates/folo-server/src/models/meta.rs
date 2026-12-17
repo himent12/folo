@@ -21,6 +21,8 @@ pub struct FileMeta {
     pub spec: u32,
     /// FOLO-n weights with the smaller localization tower.
     pub compact_box: bool,
+    /// The deeper FOLO2 backbone and neck.
+    pub plus: bool,
     pub imgsz: u32,
     pub classes: Vec<String>,
     pub params: u64,
@@ -151,6 +153,7 @@ fn read_meta_from_file(file: std::fs::File, path: &Path) -> Result<FileMeta> {
         arch_name: format!("{prefix}-{}", m.config.scale),
         spec: m.config.spec,
         compact_box: m.config.compact_box,
+        plus: m.config.plus.unwrap_or(false),
         imgsz: m.imgsz,
         classes: m.classes.clone(),
         params,
@@ -214,6 +217,10 @@ pub fn model_of(
         params: meta.params,
         flops_g: if meta.compact_box {
             scaled_flops(5.4877312, meta.imgsz)
+        } else if meta.plus && meta.spec == folo_nn::io::FOLO2_SPEC && meta.arch_name == "folo2-s" {
+            // COCO O2M export at 640, including the extra WS-QARep layers.
+            // 10,221,977,600 convolution MACs and 7,348,224 matrix MACs.
+            scaled_flops(20.458651648, meta.imgsz)
         } else {
             flops_g_for(&meta.arch_name, meta.spec, meta.arch, meta.imgsz)
         },

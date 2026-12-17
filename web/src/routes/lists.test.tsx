@@ -171,7 +171,8 @@ describe('URL filter/sort sync, shared watched.source, and Models/Datasets list 
 
     const { target: tM, unmount: umM } = openRoute('/models?group=~published&sort=bytes&dir=asc&q=coco', () => <Models />, { api: 'normal' }); await settle(18); push2.mockClear();
     const mSearch = q<HTMLInputElement>('input[aria-label="Filter models"]', tM)!;
-    expect([mSearch.value, qa('table.models thead th', tM).find((th) => th.textContent?.trim() === 'Size')!.getAttribute('aria-sort'), qa('table.models tbody tr[data-row]', tM).length]).toEqual(['coco', 'ascending', 1]);
+    expect([mSearch.value, qa('table.models thead th', tM).find((th) => th.textContent?.trim() === 'Size')!.getAttribute('aria-sort')]).toEqual(['coco', 'ascending']);
+    expect(qa('table.models tbody a.name', tM).map((a) => a.textContent)).toEqual(['folo-n', 'folo-s']);
     typeIn(mSearch, 'no-match-xyz'); expect([location.hash, push2.mock.calls.length, q('.empty', tM)?.textContent?.includes('No models in Published weights match "no-match-xyz".')]).toEqual(['#/models?group=%7Epublished&q=no-match-xyz&sort=bytes&dir=asc', 0, true]);
     const mClear = btn(tM, 'Clear filters'); mClear.focus(); click(mClear); await Promise.resolve(); expect([mSearch.value, location.hash, document.activeElement === mSearch]).toEqual(['', '#/models?sort=bytes&dir=asc', true]);
     router.go('/models?group=ds_deleted:val', { replace: true }); flushSync();
@@ -190,9 +191,12 @@ describe('URL filter/sort sync, shared watched.source, and Models/Datasets list 
   it('reuses watched.source across routes, invalidates on runsChanged, and confirms missing RunCompare IDs', async () => {
     const api = setupHub('normal', { bumpEpoch: true }), runsSpy = vi.spyOn(api, 'runs'), shared = await mountSharedSource(), id = shared.data![0]!.id;
     expect(runsSpy).toHaveBeenCalledTimes(1);
+    // All seven routes must open within the same two-second freshness window, even on a busy worker.
+    const now = vi.spyOn(Date, 'now').mockReturnValue(shared.updated!);
     for (const [path, renderPage] of [['/runs', () => <Runs />], [`/runs/${id}`, () => <Run />], ['/models', () => <Models />], ['/playground', () => <Playground />], [`/runs/compare?ids=${id}`, () => <RunCompare />], ['/runs/new', () => <RunNew />], ['/benchmarks/bench_01/loops/loop_01', () => <BenchLoop />]] as [string, () => JSX.Element][]) {
       const v = openRoute(path, renderPage, { replace: false, syncHistory: false }); await Promise.resolve(); flushSync(); v.unmount();
     }
+    now.mockRestore();
     expect(runsSpy).toHaveBeenCalledTimes(1);
 
     resetSubcase(); const api2 = setupHub('normal', { bumpEpoch: true }), baseRuns = await api2.runs(); let list = baseRuns, call = 0;
@@ -253,7 +257,7 @@ describe('URL filter/sort sync, shared watched.source, and Models/Datasets list 
     await waitTable(tM, 'table.models', () => !!groups(tM)[0]?.textContent?.includes('split of'), 'the groups');
     expect([groups(tM).map((th) => th.firstElementChild?.textContent), groups(tM).map((th) => th.textContent!.includes('not ranked'))]).toEqual([['Validation split of fasteners', 'Validation split of shapes', 'Validation split of shapes-hard', 'Published weights · split unknown', 'Imported · split unknown'], [false, false, false, true, true]]);
     const published = qa('table.models tbody', tM).find((b) => q('tr.group', b)?.textContent?.includes('Published weights'))!;
-    expect([q('a.name', published)?.textContent, q('.best', published), markOf(tM, 'fasteners-n-best'), markOf(tM, 'fasteners-n-f16')]).toEqual(['folo-n-coco', null, 'joint best', 'joint best']);
+    expect([q('a.name', published)?.textContent, q('.best', published), markOf(tM, 'fasteners-n-best'), markOf(tM, 'fasteners-n-f16')]).toEqual(['folo-n', null, 'joint best', 'joint best']);
     const heads = qa('table.models thead th', tM), at = heads.findIndex((th) => th.textContent?.trim() === 'Size'); expect(at).toBeGreaterThan(0);
     for (const tr of qa<HTMLTableRowElement>('table.models tbody tr[data-row]', tM)) { const cell = tr.cells[at]!, unit = q('.size-unit', cell)?.textContent; expect(['B', 'KiB', 'MiB', 'GiB']).toContain(unit); expect(cell.textContent!.trim()).toMatch(new RegExp(`^[0-9,.]+ ${unit}$`)); }
     click(q<HTMLButtonElement>('button', heads[at]!)!); await until(() => heads[at]!.getAttribute('aria-sort'), 'sorted by size');

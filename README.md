@@ -35,7 +35,10 @@ offline from the recording. Compare the recorded frames in the top row with the 
 
 ### Object detection
 
-On an RTX 4080 SUPER, `folo-n` took **1.60 ms** to turn a decoded 640×640 image into boxes on the host,
+The November benchmark used the original Nano and Small architectures. The
+[current downloads](#accuracy) have a narrower Nano head and a deeper Small backbone.
+
+On an RTX 4080 SUPER, the original `folo-n` took **1.60 ms** to turn a decoded 640×640 image into boxes on the host,
 including non-maximum suppression. Ultralytics `yolo26n` took **6.92 ms** on the same machine.
 At batch 1, FOLO used strict FP32. The YOLO26 run allowed cuDNN to use TF32 for convolutions.
 The benchmark has no strict FP32 end-to-end result for YOLO26.
@@ -83,46 +86,23 @@ one-second minimum for FOLO.
 
 ### Accuracy
 
-On COCO val2017, **`folo-n-coco-v6` scored 0.383 AP** and **`folo2-s-plus-coco` scored 0.430 AP**.
-The published YOLO26 models scored 0.409 and 0.486 respectively. FOLO trained on COCO alone.
-YOLO26 also used Objects365 and trained longer.
+[Download the COCO detectors](https://github.com/himent12/folo/releases/tag/models)
+with `folo weights pull folo-n` or `folo weights pull folo-s`. Each download includes the
+weights for prediction and fine-tuning. Choose Nano for the smaller network or Small
+for higher accuracy.
 
-Across four [small fine-tuning datasets](docs/BENCHMARKS.md#fine-tuning-on-small-datasets), `folo-s` averaged
-**0.018 AP above `yolo26s`**. The largest difference was on brain MRI scans. The three-seed ranges overlapped
-on medical pills.
+| Model | Download | Fused parameters | GFLOPs at 640 | COCO AP |
+|---|---:|---:|---:|---:|
+| [`folo-n`](https://github.com/himent12/folo/releases/download/models/folo-n.folo) | 1.80 MB | 2.36 M | 5.49 | 38.66 |
+| [`folo-s`](https://github.com/himent12/folo/releases/download/models/folo-s.folo) | 4.81 MB | 8.11 M | 20.46 | 43.56 |
 
-<p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/img/charts/accuracy-dark.svg">
-    <img src="docs/img/charts/accuracy-light.svg" alt="Accuracy, FOLO against YOLO26 (AP@[.5:.95], pycocotools, 0 to 1 shared scale). COCO val2017 (not like for like): folo-n v6 0.383 vs yolo26n 0.409 (-0.026; 0.392 with SEBF + DFL-CGR-DIoU), folo2-s plus 0.430 vs yolo26s 0.486 (-0.056; 0.438 with SEBF + DFL-CGR-DIoU, 8.1M fused). Fine-tuned on small datasets (folo-s vs archived A40 yolo26s, 3-seed mean): Blood cells 0.631 vs 0.621 (+0.010), Brain tumours 0.417 vs 0.367 (+0.051), Signatures 0.987 vs 0.980 (+0.007), Medical pills 0.809 vs 0.805 (level)." width="840">
-  </picture>
-</p>
-
-<details>
-<summary>COCO checkpoints, optional box fusion and fine-tuning scores</summary>
-
-AP averages over IoU thresholds from 0.50 to 0.95. The [COCO results](docs/BENCHMARKS.md#accuracy) include the
-standard evaluation (B0) and a separate score with box fusion enabled. For the two newest checkpoints, use
-`--fusion sebf --score dfl-cgr-diou --iou 0.78 --max-det 1000` to try that setting.
-
-| published weights (`folo weights pull ...`) | fused params | COCO val2017 AP (B0) | B0 AP50 / AP75 | `SEBF + DFL-CGR(-DIoU)` AP | training |
-|---|---:|---:|---:|---:|---|
-| **`folo-n-coco-v6`** (`weights-v7`) | 2.62 M | **0.383** | 0.541 / 0.412 | **0.392** (`dfl-cgr-diou`) | v5 + 80 ep cosine, BCKD + GT-verify |
-| **`folo2-s-plus-coco`** (`weights-v7`) | **8.11 M** | **0.430** | 0.603 / 0.466 | **0.438** (`dfl-cgr-diou`) | 140 ep from scratch (SPD + FullPAD + RepConv) |
-| `folo-n-coco-v5` (`weights-v6`) | 2.62 M | 0.370 | 0.525 / 0.400 | 0.378 (`dfl-cgr`) | 128 ep (96 distilled from `folo-s-coco`) |
-| `folo-s-coco` (`weights-v3`) | 9.44 M | 0.416 | 0.580 / 0.452 | 0.423 (`dfl-cgr`) | 56 ep from scratch |
-
-The [fine-tuning runs](bench/finetune/README.md) used 640 px images, 100 epochs and AMP. Each score is the
-mean over three seeds using pycocotools. FOLO ran on an RTX 4080 SUPER and the archived YOLO26 runs used an A40.
-
-| Dataset | `yolo26s` | `folo-s` (default) | `folo2-s-plus-coco` | `yolo26n` | `folo-n` (`v5` / `v6`) |
-|---|---:|---:|---:|---:|---:|
-| Blood cells — BCCD (test) | 0.621 | **0.631** (+0.010) | **0.625** (+0.004) | 0.626 | **0.631** / 0.622 |
-| Brain tumours — MRI (val) | 0.367 | **0.417** (+0.051) | **0.421** (+0.054) | 0.436 | 0.394 / 0.419 |
-| Signatures (val) | 0.980 | **0.987** (+0.007) | 0.980 (+0.0003, level) | 0.982 | **0.986** / **0.987** |
-| Medical pills (val) | 0.805 | **0.809** (+0.004, level) | **0.811** (+0.005) | 0.803 | **0.807** / **0.806** |
-
-</details>
+These are [single-pass results](docs/BENCHMARKS.md#one-pass-at-640-pixels)
+on all 5,000 COCO val2017 images at 640×640, with FP32 inference on a Colab
+T4 and SEBF plus DFL-Rank. On the same images with NMS, YOLO26n scored
+40.89 AP and YOLO26s scored 48.50 AP. Each FOLO download is smaller than
+the original YOLO26n checkpoint. Small uses more parameters than YOLO26n.
+The [packed files](docs/FORMAT.md#training-initializers) expand into
+floating-point weights in memory.
 
 ### Forecasting objects with FOLO-Omni
 
@@ -233,8 +213,8 @@ Replace `photo.jpg` with a local image. The first command downloads [COCO weight
 The second prints the boxes and saves an annotated copy in `predictions/`.
 
 ```sh
-folo weights pull folo2-s-plus-coco
-folo predict --model folo2-s-plus-coco photo.jpg --save predictions
+folo weights pull folo-s
+folo predict --model folo-s photo.jpg --save predictions
 ```
 
 ### Train a detector

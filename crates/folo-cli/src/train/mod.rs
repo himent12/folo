@@ -161,10 +161,10 @@ fn start(
     let data_arg = args.data.as_deref().expect("clap requires --data without --resume");
     let (ds, ds_name) = open_dataset(data_arg, crate::dataset::format_of(args.format))?;
     let (mut weights, mut weights_head) = (None, folo_vision::model::HeadMode::O2m);
-    let init = args.weights.as_deref().or_else(|| {
-        (args.model.ends_with(".folo") || crate::weights::is_published(&args.model))
-            .then_some(args.model.as_str())
-    });
+    // The scratch architecture and the published weights can have the same name.
+    // Only --weights or an explicit .folo file opts in to transfer.
+    let init =
+        args.weights.as_deref().or_else(|| args.model.ends_with(".folo").then_some(args.model.as_str()));
     let arch = if let Some(init) = init {
         let p = crate::weights::resolve(Path::new(init))?;
         let file = folo_nn::io::ModelFile::open(&p).map_err(|e| engine_error("train", e.into()))?;

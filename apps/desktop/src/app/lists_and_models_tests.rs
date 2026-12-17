@@ -344,6 +344,11 @@ fn tables_keyboard_nav_live_filters_and_model_classes() {
             !filter_runs(t.run_list(), RunFilter::All, None, &ds, |r| t.store.run_dataset_name(r)).is_empty()
         );
         assert_eq!(filter_models(&t.store, t.model_list(), None, &m0.id).len(), 1);
+        let mut published = m0.clone();
+        published.name = "folo-n".into();
+        published.about = Some("Nano · COCO · 640 px".into());
+        let rows = [published];
+        assert_eq!(filter_models(&t.store, &rows, None, "coco").len(), 1);
     });
     h.clear_notify_settle(|t, cx| {
         t.models_arch_filter = Some(Arch::X);

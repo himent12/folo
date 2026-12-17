@@ -21,31 +21,21 @@ pub struct Published {
     pub about: &'static str,
 }
 
-macro_rules! published_pairs {
-    ($($name:literal @ $release:literal => $about:literal;)*) => {
-        &[$(
-            Published { name: $name, release: $release, asset: concat!($name, ".folo"), about: $about },
-            Published {
-                name: concat!($name, "-f16"),
-                release: $release,
-                asset: concat!($name, "-f16.folo"),
-                about: concat!($name, " fused and cast to f16 (folo export): inference only"),
-            },
-        )*]
-    };
-}
-
-/// Every published weights file.
-pub const PUBLISHED: &[Published] = published_pairs! {
-    "folo-n-coco" @ "weights-v1" => "folo-n trained from scratch on COCO train2017 at 640 px (EMA weights, f32, unfused: fine-tune or predict); examples/coco";
-    "folo-n-coco-v2" @ "weights-v2" => "folo-n from scratch on COCO train2017, interim: epoch 62 of a paused 300-epoch run, val2017 AP 0.317 (EMA weights, f32, unfused: fine-tune or predict); examples/coco";
-    "folo-s-coco" @ "weights-v3" => "folo-s trained from scratch on COCO train2017 at 640 px, 56 epochs, val2017 AP 0.416 (EMA weights, f32, unfused: fine-tune or predict); examples/coco";
-    "folo-n-coco-v3" @ "weights-v4" => "folo-n from scratch on COCO train2017: folo-n-coco-v2 annealed for 16 more epochs (78 in all), val2017 AP 0.340 (EMA weights, f32, unfused: fine-tune or predict); examples/coco";
-    "folo-n-coco-v4" @ "weights-v5" => "folo-n from scratch on COCO train2017, 64 epochs, the second half distilled from folo-s-coco, val2017 AP 0.356 (EMA weights, f32, unfused: fine-tune or predict); examples/coco";
-    "folo-n-coco-v5" @ "weights-v6" => "folo-n-coco-v4 continued for 64 epochs on COCO train2017 with the folo-s-coco teacher, val2017 AP 0.370 (EMA weights, f32, unfused: fine-tune or predict); examples/coco";
-    "folo-n-coco-v6" @ "weights-v7" => "folo-n-coco-v5 continued for 80 epochs on COCO train2017 with BCKD + GT-verified DFL distillation and PR #988 defaults, val2017 AP 0.383 (0.392 SEBF+DFL-CGR-DIoU; EMA weights, f32, unfused: fine-tune or predict); examples/coco";
-    "folo2-s-plus-coco" @ "weights-v7" => "folo2-s plus (8.11 M fused params) trained from scratch on COCO train2017 at 640 px, 140 epochs, val2017 AP 0.430 (0.438 SEBF+DFL-CGR-DIoU; EMA weights, f32, unfused: fine-tune or predict); examples/coco";
-};
+/// The current models. Each file can be used for prediction and transfer training.
+pub const PUBLISHED: &[Published] = &[
+    Published {
+        name: "folo-n",
+        release: "models",
+        asset: "folo-n.folo",
+        about: "Nano trained on COCO · 640 px · compact box head · predict or fine-tune",
+    },
+    Published {
+        name: "folo-s",
+        release: "models",
+        asset: "folo-s.folo",
+        about: "Small trained on COCO · 640 px · v2 Plus · predict or fine-tune",
+    },
+];
 
 /// The published weights called `name`.
 pub fn find(name: &str) -> Option<&'static Published> {
@@ -87,11 +77,10 @@ mod tests {
             assert!(PUBLISHED[i + 1..].iter().all(|b| b.name != a.name && b.asset != a.asset));
             assert_eq!(find(a.name), Some(a));
         }
-        assert_eq!(find("folo-n-coco").map(|p| p.release), Some("weights-v1"));
-        assert_eq!(find("folo2-s-plus-coco-f16").map(|p| p.release), Some("weights-v7"));
-        assert!(names().contains("folo-n-coco-f16"));
-        assert!(
-            names().ends_with("folo-n-coco-v6, folo-n-coco-v6-f16, folo2-s-plus-coco, folo2-s-plus-coco-f16")
-        );
+        assert_eq!(names(), "folo-n, folo-s");
+        for p in PUBLISHED {
+            assert_eq!(p.asset, format!("{}.folo", p.name));
+            assert_eq!(p.release, "models");
+        }
     }
 }

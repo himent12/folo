@@ -9,8 +9,9 @@ layout and loader checks see [FORMAT.md](../../docs/FORMAT.md#packed-detector-we
 
 Start at the repository root with the 2017 COCO training images in
 `$COCO/train2017`. Provide a fused F16 one-to-many detector as `$MODEL`.
-For the reference run use `folo2-s-plus-coco-f16.folo` from
-[weights-v7](https://github.com/himent12/folo/releases/tag/weights-v7).
+The reference run used the archived `folo2-s-plus-coco-f16.folo`
+identified by its digest below. Current [published models](../../docs/CLI.md#weights)
+already contain packed weights.
 The example also accepts a fused F16 FOLO-n. Use a new directory and output
 path. Use a fresh patch dump for each checkpoint.
 
@@ -33,11 +34,20 @@ cargo run --locked --profile fast -p folo-cli -- val \
   --iou 0.78 --coco --json
 ```
 
-For a smaller FOLO2-s file, append `--lean` to the Python command and
-give it a new output path. Its [allocation](lean.json) assigns three bits
-to 20 matrices, four to nine, five to 18, six to 13 and eight to three.
-Both profiles use identical runtime math. FOLO-n uses a separate
-allocation of five to eight bits.
+For a smaller file, append `--lean` to the Python command and give it a new
+output path. The fitter checks the layout before calibration. Both profiles
+use identical runtime math.
+
+| Detector | Allocation with `--lean` | Use for the public download |
+|---|---|---|
+| Compact FOLO-n | [24 five-bit, 24 six-bit and 22 eight-bit matrices](nano.json) | Use `--lean` |
+| FOLO2-s Plus | [20 three-bit, 9 four-bit, 18 five-bit, 13 six-bit and 3 eight-bit matrices](lean.json) | Use the default |
+
+For Nano the smaller allocation keeps the default precision of the head,
+the first two backbone stages and matrices below 32,768 elements. It limits
+the remaining packed matrices to five bits. The [compact head](../../docs/notes/compact-nano.md)
+is required for this allocation. For either model, use the
+[initializer](#one-file-for-inference-and-transfer) to finish the download.
 
 The capture reads 128 filenames from [images.txt](images.txt) in sorted
 order and samples up to 160 sites per convolution per image. A fixed

@@ -25,7 +25,7 @@ use crate::ui::*;
 
 /// Filters `models` by optional architecture family, optional scale, and case-insensitive substring
 /// query across model name, id, architecture (`folo-*` / `folo2-*`), source run name, evaluation
-/// group label, and class names.
+/// group label, published description and class names.
 pub fn filter_models_with_family<'a>(
     store: &crate::store::Store,
     models: &'a [Model],
@@ -43,6 +43,7 @@ pub fn filter_models_with_family<'a>(
                 && (q.is_empty()
                     || m.name.to_lowercase().contains(&q)
                     || m.id.to_lowercase().contains(&q)
+                    || m.about.as_deref().is_some_and(|s| s.to_lowercase().contains(&q))
                     || ma.matches_query(&q)
                     || m.classes.iter().any(|c| c.to_lowercase().contains(&q))
                     || m.run_id

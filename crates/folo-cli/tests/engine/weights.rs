@@ -33,26 +33,7 @@ fn weights_names_export_and_coco_val() {
 
     let lines = ok(&["weights", "list"], "");
     let names: Vec<&str> = lines.iter().map(|l| vs(&l["name"])).collect();
-    for name in [
-        "folo-n-coco",
-        "folo-n-coco-f16",
-        "folo-n-coco-v2",
-        "folo-n-coco-v2-f16",
-        "folo-s-coco",
-        "folo-s-coco-f16",
-        "folo-n-coco-v3",
-        "folo-n-coco-v3-f16",
-        "folo-n-coco-v4",
-        "folo-n-coco-v4-f16",
-        "folo-n-coco-v5",
-        "folo-n-coco-v5-f16",
-        "folo-n-coco-v6",
-        "folo-n-coco-v6-f16",
-        "folo2-s-plus-coco",
-        "folo2-s-plus-coco-f16",
-    ] {
-        assert!(names.contains(&name), "{name} missing");
-    }
+    assert_eq!(names, ["folo-n", "folo-s"]);
     for l in &lines {
         let p = vs(&l["path"]);
         assert!(
@@ -62,12 +43,10 @@ fn weights_names_export_and_coco_val() {
         );
     }
 
-    let (code, lines, _) = tiny_train(&cache, data, &project, "nope", "--weights folo-n-coco");
+    let (code, lines, _) = tiny_train(&cache, data, &project, "nope", "--weights folo-n");
     let e = &lines.last().unwrap()["error"];
     assert!(
-        code == 3
-            && e["code"] == "weights_not_found"
-            && vs(&e["hint"]).contains("folo weights pull folo-n-coco")
+        code == 3 && e["code"] == "weights_not_found" && vs(&e["hint"]).contains("folo weights pull folo-n")
     );
     err(&["weights", "pull", "no-such-weights"], "", 3, "weights_not_found");
     assert_eq!(tiny_train(&cache, data, &project, "both", "--model folo-s --weights x.folo").0, 2);
@@ -87,21 +66,25 @@ fn weights_names_export_and_coco_val() {
     );
 
     std::fs::create_dir_all(&cache).unwrap();
-    std::fs::copy(&exported, cache.join("folo-n-coco.folo")).unwrap();
-    assert!(ok(&["weights", "list"], "").iter().any(|l| l["name"] == "folo-n-coco" && l["cached"] == true));
-    let done = ok(&["weights", "pull", "folo-n-coco"], "").pop().unwrap();
-    let p = folo_api::json::path(cache.join("folo-n-coco.folo"));
+    std::fs::copy(&exported, cache.join("folo-n.folo")).unwrap();
+    assert!(ok(&["weights", "list"], "").iter().any(|l| l["name"] == "folo-n" && l["cached"] == true));
+    let done = ok(&["weights", "pull", "folo-n"], "").pop().unwrap();
+    let p = folo_api::json::path(cache.join("folo-n.folo"));
     assert_match(
         &done,
         json!({"event": "done", "downloaded": false, "bytes": std::fs::metadata(&exported).unwrap().len(), "path": p}),
     );
     assert_eq!(done["sha256"].as_str().map(str::len), Some(64));
 
-    let (code, lines, stderr) = tiny_train(&cache, data, &project, "tuned", "--weights folo-n-coco");
+    // A same-named file in the shared cache must never turn a scratch run into transfer.
+    let (code, lines, stderr) = tiny_train(&cache, data, &project, "scratch", "--model folo-n");
+    assert_eq!(code, 0, "{stderr}");
+    assert!(!lines.iter().any(|l| l["message"].as_str().is_some_and(|m| m.starts_with("transferred "))));
+    let (code, lines, stderr) = tiny_train(&cache, data, &project, "tuned", "--weights folo-n");
     assert_eq!(code, 0, "{stderr}");
     assert!(lines.iter().any(|l| l["event"] == "log"
         && l["message"].as_str().is_some_and(|m| m.starts_with("transferred 417 of 417 tensors"))));
-    assert_eq!(ok(&["val", "--model", "folo-n-coco", "--data", ds], "--workers 1")[0]["coco"], Value::Null);
+    assert_eq!(ok(&["val", "--model", "folo-n", "--data", ds], "--workers 1")[0]["coco"], Value::Null);
 
     err(&["val", "--model", es, "--data", ds], "--coco", 2, "usage");
     let coco = root.join("shapes-coco");

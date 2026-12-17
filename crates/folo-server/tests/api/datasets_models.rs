@@ -753,7 +753,7 @@ async fn mock_run_estimates() {
             (json!({ "dataset_id": "ds_5a1e", "epochs": 0 }), 400, "invalid_config", ""),
             (json!({ "epochs": 3 }), 422, "invalid_body", ""),
             (
-                json!({ "dataset_id": "ds_5a1e", "distill": { "teacher": "folo-n-coco" } }),
+                json!({ "dataset_id": "ds_5a1e", "distill": { "teacher": "folo-n" } }),
                 400,
                 "invalid_config",
                 "",

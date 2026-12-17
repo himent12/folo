@@ -130,7 +130,7 @@ describe('Overview page', () => {
     expect([labelLink.textContent, labelLink.getAttribute('href')]).toEqual(['Label them with an agent', '#/datasets/label']);
 
     clearWatched(); const pubApi = new MockApi('empty', 0), [m] = await new MockApi('normal', 0).models();
-    pubApi.models = async () => [{ ...m!, id: 'folo-n-coco', name: 'folo-n-coco', run_id: null, source: 'published' }];
+    pubApi.models = async () => [{ ...m!, id: 'folo-n', name: 'folo-n', run_id: null, source: 'published' }];
     const { target: tPub } = open(pubApi);
     await until(() => q('.onboard', tPub), 'onboarding with published weights');
 
@@ -175,7 +175,7 @@ describe('Overview page', () => {
     const api9 = new MockApi('normal', 0), [[d0], [m0]] = await Promise.all([api9.datasets(), api9.models()]);
     const datasets = Array.from({ length: 9 }, (_, i) => ({ ...d0!, id: `ds_t${i}`, name: `set ${i}` })), runs9 = datasets.map((d, i) => ({ ...runs[0]!, id: `run_t${i}`, name: `run ${i}`, status: 'completed' as const, config: { ...runs[0]!.config, dataset_id: d.id }, dataset: { name: d.name, classes: d.classes } }));
     api9.datasets = async () => datasets; api9.dataset = async (id: string) => datasets.find((d) => d.id === id)!;
-    api9.models = async () => [...runs9.map((r, i) => ({ ...m0!, id: `m_t${i}`, name: `${r.name}-best`, run_id: r.id, source: 'run' as const })), { ...m0!, id: 'folo-n-coco', name: 'folo-n-coco', run_id: null, source: 'published' as const }];
+    api9.models = async () => [...runs9.map((r, i) => ({ ...m0!, id: `m_t${i}`, name: `${r.name}-best`, run_id: r.id, source: 'run' as const })), { ...m0!, id: 'folo-n', name: 'folo-n', run_id: null, source: 'published' as const }];
     watched.runs = runs9; const { target: t9 } = open(api9);
     expect(await until(() => q('#best-models .unranked', t9)?.textContent, 'Best models footnote')).toBe('3 more datasets in All models. 1 model trained elsewhere (imported or downloaded) is not ranked.');
 

@@ -273,10 +273,10 @@ Studio, Desktop or with `folo cloud connect` (MCP never handles credentials), th
 ([CLOUD.md](CLOUD.md)).
 
 ```
-→ list_models {}                                  ← includes { "id": "folo-n-coco-v5", "source": "published", ... } once pulled
+→ list_models {}                                  ← includes { "id": "folo-n", "source": "published", ... } once pulled
 → cloud_connections {}                            ← { "connections": [{ "id": "cc_4d2a", "provider": "runpod", "status": "ok", ... }] }
 → cloud_offers { "connection_id": "cc_4d2a" }     ← { "offers": [{ "id", "gpu", "vram_bytes", "price_per_hour", "availability" }], "fetched" }
-→ train { "dataset_id": "ds_8f21", "weights": "folo-n-coco-v5", "epochs": 50, "imgsz": 640, "amp": true,
+→ train { "dataset_id": "ds_8f21", "weights": "folo-n", "epochs": 50, "imgsz": 640, "amp": true,
           "compute": { "connection_id": "cc_4d2a", "offer_id": "NVIDIA GeForce RTX 4090@secure", "max_hours": 4 } }
                                                   ← { "run_id": "run_7b2e", "status": "queued" }
 → run_status { "run_id": "run_7b2e" }             ← status, epoch, best, cloud: { phase, instance_id, deadline, cost_usd, synced }
@@ -284,8 +284,9 @@ Studio, Desktop or with `folo cloud connect` (MCP never handles credentials), th
 → cloud_terminate { "instance_id": "ci_8a2f" }    ← manual termination if needed (the run fails with cloud_instance_lost)
 ```
 
-Leave `arch` out when `weights` is set: fine-tuning takes the weights' architecture (`"folo-n-coco-v5"` or
-`"folo-s-coco"`). `compute.max_hours` (default 12, range 0.25–720) caps spend and arms the worker watchdog. Once in
+Leave `arch` out when `weights` is set. Cloud runs can fine-tune `folo-n`.
+Run `folo-s` fine-tuning locally because cloud training requires a v1 architecture.
+`compute.max_hours` (default 12, range 0.25–720) caps spend and arms the worker watchdog. Once in
 `training`, a cloud run keeps going even if the MCP session closes; `train { "resume_run_id": "run_7b2e", "compute":
 ... }` resumes a stopped or lost run on a fresh instance. Passing `"compute": null` resumes on this machine instead,
 keeping the run's stored `amp` setting (so an `amp: true` run needs a local GPU started with `--tensor-cores` /
@@ -294,11 +295,11 @@ keeping the run's stored `amp` setting (so an `amp: true` run needs a local GPU 
 CLI (`folo weights` and `folo cloud` manage the local cache, connections, offers and instances; `folo train` runs
 locally, so launch cloud runs via MCP `train` above or `POST /api/runs` on `folo serve`):
 ```sh
-folo weights pull folo-n-coco-v5 --json
+folo weights pull folo-n --json
 RUNPOD_API_KEY=rpa_... folo cloud connect runpod --secret api_key=env:RUNPOD_API_KEY --json
 folo cloud offers cc_4d2a --json                  # one offer per line, cheapest first
 curl -s http://127.0.0.1:7878/api/runs -H 'Content-Type: application/json' -d '{
-  "dataset_id": "ds_8f21", "weights": "folo-n-coco-v5", "epochs": 50, "imgsz": 640, "amp": true,
+  "dataset_id": "ds_8f21", "weights": "folo-n", "epochs": 50, "imgsz": 640, "amp": true,
   "compute": { "connection_id": "cc_4d2a", "offer_id": "NVIDIA GeForce RTX 4090@secure", "max_hours": 4 }
 }'
 folo cloud instances --json

@@ -478,14 +478,17 @@ describe('New run: server capabilities (amp, o2o head, estimates, weights, CLI, 
 
     const { api: aPub, target: tPub } = await openNormal(); expect(archVal(tPub)).toBe('folo-s');
     const group = await until(() => q('optgroup[label="Published weights"]', sel(tPub, 'weights')), 'the published group');
-    expect([Boolean(q('option[value="folo-n-coco"]', group)), (await until(() => q('option[value="m_shapes_s"]', sel(tPub, 'weights')), 'the run models')).parentElement !== group]).toEqual([true, true]);
-    chooseOpt(sel(tPub, 'weights'), 'folo-n-coco'); expect([archVal(tPub), sel(tPub, 'weights').value, Boolean(q('.a-from', tPub)), q('#weights-about', tPub)]).toEqual(['folo-n', 'folo-n-coco', true, null]);
-    click(q<HTMLButtonElement>('button[aria-controls="weights-about"]', tPub)!); expect([Boolean(q('#weights-about', tPub)), rvVal(tPub, 'Model'), rvVal(tPub, 'Start from')]).toEqual([true, 'folo-n', 'folo-n-coco']);
-    await until(() => cli(tPub).includes('--weights folo-n-coco'), 'the command');
-    const cPub = vi.spyOn(aPub, 'createRun'); await submitForm(tPub); expect(cPub.mock.calls[0]![0]).toMatchObject({ arch: 'folo-n', weights: 'folo-n-coco' });
+    expect([Boolean(q('option[value="folo-n"]', group)), (await until(() => q('option[value="m_shapes_s"]', sel(tPub, 'weights')), 'the run models')).parentElement !== group]).toEqual([true, true]);
+    chooseOpt(sel(tPub, 'weights'), 'folo-n'); expect([archVal(tPub), sel(tPub, 'weights').value, Boolean(q('.a-from', tPub)), q('#weights-about', tPub)]).toEqual(['folo-n', 'folo-n', true, null]);
+    click(q<HTMLButtonElement>('button[aria-controls="weights-about"]', tPub)!); expect([Boolean(q('#weights-about', tPub)), rvVal(tPub, 'Model'), rvVal(tPub, 'Start from')]).toEqual([true, 'folo-n', 'folo-n']);
+    await until(() => cli(tPub).includes('--weights folo-n'), 'the command');
+    const cPub = vi.spyOn(aPub, 'createRun'); await submitForm(tPub); expect(cPub.mock.calls[0]![0]).toMatchObject({ arch: 'folo-n', weights: 'folo-n' });
 
-    const { target: tPub2 } = await openNormal(); await until(() => q('option[value="folo-n-coco"]', sel(tPub2, 'weights')), 'the published weights');
-    chooseOpt(sel(tPub2, 'weights'), 'folo-n-coco'); click(inp(tPub2, 'input[name="arch"][value="folo-m"]')); expect([sel(tPub2, 'weights').value, q('.a-from', tPub2)]).toEqual(['none', null]);
+    const { target: tPub2 } = await openNormal(); await until(() => q('option[value="folo-n"]', sel(tPub2, 'weights')), 'the published weights');
+    chooseOpt(sel(tPub2, 'weights'), 'folo-s');
+    await until(() => archVal(tPub2) === 'folo2-s' && sel(tPub2, 'weights').value === 'folo-s', 'the published Small uses v2');
+    expect(tPub2.textContent).toContain('Pretrained on COCO (80 classes)');
+    chooseOpt(sel(tPub2, 'weights'), 'folo-n'); click(inp(tPub2, 'input[name="arch"][value="folo-m"]')); expect([sel(tPub2, 'weights').value, q('.a-from', tPub2)]).toEqual(['none', null]);
 
     const muApi = mkApi(), made = await muApi.createRun({ ...(await muApi.run('run_a2f0')).config, name: 'shapes-musgd', device: 'cpu', optimizer: 'musgd' });
     const { target: tMu } = await open(`?from=${made.id}`, { api: muApi }), optSel = sel(tMu, 'opt');

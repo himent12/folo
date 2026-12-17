@@ -653,8 +653,8 @@ mod tests {
             let models = this.store.models.ready_mut().unwrap();
             let mut p = models[0].clone();
             (p.id, p.name, p.source, p.about, p.arch) = (
-                "folo-n-coco".into(),
-                "folo-n-coco".into(),
+                "folo-n".into(),
+                "folo-n".into(),
                 Some(ModelSource::Published),
                 Some("folo-n trained from scratch on COCO train2017 at 640 px".into()),
                 Arch::N,
@@ -672,10 +672,10 @@ mod tests {
                 .map(|c| c.arch == Some(arch))
                 .collect();
             assert!(sizes.windows(2).all(|w| w[0] >= w[1]));
-            let published = choices.iter().position(|c| c.id.as_deref() == Some("folo-n-coco")).unwrap();
+            let published = choices.iter().position(|c| c.id.as_deref() == Some("folo-n")).unwrap();
             assert_eq!(published, choices.len() - 1);
             this.pick_start(&choices[published].clone(), cx);
-            assert_eq!(this.form_config(cx).unwrap().weights.as_deref(), Some("folo-n-coco"));
+            assert_eq!(this.form_config(cx).unwrap().weights.as_deref(), Some("folo-n"));
             assert!(this.nr_start_hint().starts_with("Pretrained on COCO ("));
             this.new_run.as_mut().unwrap().arch = 1;
             this.nr_arch_changed(cx);

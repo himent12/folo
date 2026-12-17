@@ -132,7 +132,7 @@ pub struct BenchRunArgs {
     /// The benchmark's id.
     pub bench: String,
     /// A model of the data dir, by id or name: a trained run's weights, a .folo file in its models/ folder, or
-    /// published weights pulled with `folo weights pull` (named as published, e.g. folo-n-coco).
+    /// published weights pulled with `folo weights pull` (named as published, e.g. folo-n).
     #[arg(long, value_name = "ID")]
     pub model: Option<String>,
     /// A file of predictions made elsewhere: JSON Lines of {"image", "condition"?, "severity"?, "boxes": [{"class",

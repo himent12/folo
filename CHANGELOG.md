@@ -5,6 +5,14 @@ All notable changes to FOLO. Versions follow [Semantic Versioning](https://semve
 
 ## Unreleased
 
+### Changed
+- Published detectors now have two names, `folo-n` and `folo-s`. Each
+  [download](docs/CLI.md#weights) works for both prediction and fine-tuning.
+  Replace versioned download names in scripts and update FOLO before loading
+  the new files. Existing local checkpoints still work by path.
+- Use `folo train --weights folo-n` to fine-tune. The same name passed to
+  `train --model` selects a scratch architecture, even if weights are cached.
+
 ### Added
 - `folo bench`: vision benchmarks from the command line, in process or through a `folo serve` (catalog, list,
   create, show, delete, run a model or a file of predictions, follow an entry, stop it; docs/CLI.md, Vision

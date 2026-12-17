@@ -3,9 +3,12 @@
 Most people train on a few hundred of their own images, starting from pretrained weights. This harness measures
 that: it fine-tunes **folo-n** from FOLO's COCO weights and **Ultralytics YOLO26n** from `yolo26n.pt` on four small
 public datasets and scores both with **one scorer** (pycocotools against one ground truth). The numbers go into
-[docs/BENCHMARKS.md](../../docs/BENCHMARKS.md), *Fine-tuning on small datasets*. The harness is not tied to the
-nano size: `run_folo.py --arch folo-s --weights <folo-s weights>` and `run_ultralytics.py --weights yolo26s.pt` add
-an `s` row, and the renderer pairs models by size letter (folo-n with yolo26n, folo-s with yolo26s), one table each.
+[docs/BENCHMARKS.md](../../docs/BENCHMARKS.md), *Fine-tuning on small datasets*. For Small, run
+`run_folo.py --weights folo-s` on a local server and `run_ultralytics.py --weights yolo26s.pt`.
+FOLO uses the server's architecture name for the run and its scratch control. The Small download
+uses `folo2-s`. Its results have separate keys and a separate table from older v1 Small runs.
+The scratch control uses the default architecture settings for the family and size. It does
+not inherit checkpoint options such as Nano's compact box head or Small's Plus configuration.
 
 | file | what it does |
 |---|---|
@@ -99,15 +102,19 @@ it differently). Nothing but the code and `datasets.json` is committed.
 
 ## Running it
 
+New runs default to the current `folo-n` weights. The historical tables above used the
+versions specified in each experiment. Use a saved copy of the matching weights to
+repeat a historical measurement.
+
 ```sh
 # datasets (any machine)
 python bench/finetune/datasets.py fetch --root datasets/finetune
 
 # FOLO: a folo serve as the control plane of a RunPod connection (docs/CLOUD.md), one pod per run
-folo weights pull folo-n-coco-v2
+folo weights pull folo-n
 folo serve --port 7979 --data-dir runs/finetune/serve
 python bench/finetune/run_folo.py --server http://127.0.0.1:7979 --data-root datasets/finetune \
-    --work-dir runs/finetune/folo --results bench/finetune/results --folo folo \
+    --work-dir runs/finetune/folo --results runs/finetune/current --folo folo \
     --compute <connection id>:<offer id> --max-hours 0.5 --parallel 3 --budget-usd 1.0
 # a CPU smoke run on that server instead (into a scratch results folder)
 python bench/finetune/run_folo.py ... --results runs/finetune/smoke --datasets medical-pills --seeds 0 \
@@ -124,8 +131,8 @@ python bench/finetune/run_ultralytics.py --data-root datasets/finetune --work-di
     --results runs/finetune/smoke --weights yolo26n.pt --datasets medical-pills --seeds 0 --epochs 2 \
     --imgsz 320 --device cpu
 
-# the table
-python bench/finetune/render_table.py bench/finetune/results --update docs/BENCHMARKS.md
+# the current table, after adding the matching Ultralytics records
+python bench/finetune/render_table.py runs/finetune/current
 ```
 
 Python 3.10+ with `requests`, Pillow, numpy and pycocotools (plus torch and ultralytics for the Ultralytics side).
@@ -135,6 +142,11 @@ without Pillow the layout tests are skipped, without numpy and pycocotools the s
 all three. Both runners skip a run whose result file exists, so a matrix can be stopped and started again, and
 check the dataset's files against the recorded layout digest (hashed again, not taken from `meta.json`) before
 a run and before scoring it.
+
+`run_folo.py` hashes the server's stored weights once before starting a transfer matrix. It
+checks the recorded name, SHA-256 and run fingerprint before reusing a result. The fingerprint
+check also applies to scratch runs. When you update a model or change the training settings,
+use fresh work and results folders. The checked-in results are historical measurements.
 
 `run_folo.py` takes an OS lock on its `--work-dir` (`run_folo.lock`; a second runner there is refused), gives it
 an owner id (in `state.json`, written before anything is submitted) and each run a name that carries it and a

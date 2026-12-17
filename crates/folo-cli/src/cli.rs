@@ -311,14 +311,15 @@ pub struct TrainArgs {
     /// Format of --data: auto (detect from the files), or yolo / coco / voc for a folder that has multiple.
     #[arg(long, value_enum, default_value_t = FormatArg::Auto)]
     pub format: FormatArg,
-    /// Architecture (folo-n, folo-s, folo-m, folo-l, folo-x, folo2-n, folo2-s, folo2-m, folo2-l, folo2-x), or .folo weights / a published name to fine-tune.
+    /// Architecture for training from scratch (folo-n through folo-x or folo2-n through folo2-x).
+    /// Use --weights for published models. A local .folo file also starts a fine-tune.
     #[arg(long, visible_alias = "arch", default_value = "folo-n")]
     pub model: String,
     /// Start from these weights (transfer learning; the architecture is theirs): a .folo file (local training) or a
-    /// model id / published name in the store such as folo-n-coco (`folo weights list`; download with `folo weights pull`).
+    /// model id / published name in the store such as folo-n (`folo weights list`; download with `folo weights pull`).
     #[arg(long, conflicts_with = "model")]
     pub weights: Option<String>,
-    /// Distil from this frozen teacher (docs/MODEL.md §8.9): a .folo file or a published name such as folo-s-coco
+    /// Distil from this frozen teacher (docs/MODEL.md §8.9): a .folo file or a published name such as folo-s
     /// with the student's classes, reg_max and strides. Starts with distill.cls_gain 0.5, distill.dfl_gain 1.5,
     /// and distill.temperature 4; change them with --set distill.<key>=<value>.
     #[arg(long, conflicts_with = "cloud")]
@@ -476,7 +477,7 @@ pub enum WeightsCommand {
 /// `folo weights pull`.
 #[derive(Debug, Args)]
 pub struct WeightsPullArgs {
-    /// Published name (`folo weights list`), e.g. folo-n-coco.
+    /// Published name (`folo weights list`), e.g. folo-n.
     pub name: String,
     /// Download again even if the file is already in the cache.
     #[arg(long)]

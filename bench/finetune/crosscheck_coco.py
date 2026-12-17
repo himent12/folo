@@ -39,7 +39,7 @@ def main(argv: list[str] | None = None) -> int:
     args = common.cli((
         ("--coco", {"required": True, "type": Path, "help": "COCO root: annotations/instances_val2017.json, val2017/"}),
         ("--work-dir", {"required": True, "type": Path}), ("--limit", {"type": int, "default": None, "help": "only the first N images by id (default: all 5,000)"}),
-        ("--weights", {"required": True, "help": "yolo26n.pt"}), ("--folo", {"default": "folo"}), ("--folo-weights", {"default": "folo-n-coco-v2"}),
+        ("--weights", {"required": True, "help": "yolo26n.pt"}), ("--folo", {"default": "folo"}), ("--folo-weights", {"default": "folo-n"}),
         ("--device", {"default": "0", "help": "Ultralytics device"}), ("--folo-device", {"default": "auto"}), ("--out", {"type": Path, "default": None}),
     ), "Cross-check the common scorer on COCO val2017", argv)
     work = args.work_dir
