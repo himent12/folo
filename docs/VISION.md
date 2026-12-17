@@ -474,6 +474,34 @@ for end-to-end and preprocessing times.
   `crates/folo-cli/tests/onnx.rs` + `bench/parity/onnx_check.py` ([CLI.md](CLI.md#onnx-export)).
 - `.folo` export itself lives in folo-nn ([FORMAT.md](FORMAT.md), [NN.md](NN.md)).
 
+### Project before upsampling
+
+`folo export --format onnx --model folo-n --project-neck` changes the order of two operations
+in the top-down feature pyramid. Rust callers can use `export_projected` on a fused `Detector`
+or `export_projected_file` on a `ModelFile`. Both take `&OnnxOptions` and explicit `DynamicAxes`.
+The option accepts either detector family and any input weight precision, and produces F32 graphs.
+The ordinary exporter stays the default. The CLI reports `project_neck` in its ONNX JSON record.
+Only a projected graph has `folo.onnx.project_neck=true` in its metadata.
+
+At each join, the usual graph enlarges a coarse feature map by 2× along each axis, joins it
+with finer features, then applies a 1×1 convolution. This repeats the same coarse dot product
+at four output pixels. Split the convolution weight along its input channels into two matrices.
+The first matrix acts on the coarse grid. The second acts on the fine grid, including the v2
+detail branch when present. Add the bias once on the fine side and apply the activation once
+after adding the two contributions.
+
+```text
+coarse features ── 1×1 projection ── nearest 2× ─┐
+                                                 + ── activation
+fine features ──── 1×1 projection with bias ─────┘
+```
+
+This saves 78,643,200 multiply-adds per 640×640 image for the published Nano and 275,251,200
+for Small. The graph keeps the original convolution weights and uses constant `Split` nodes.
+Input shapes, head selection, raw outputs and in-graph decoding follow the ordinary export.
+Splitting the sum can change floating-point rounding. Check parity and latency on your intended
+runtime, particularly for close scores near a threshold or a top-k boundary.
+
 ## Tests
 The integration tests in `crates/folo-vision/tests/` are grouped into four binaries by topic: `model/` (`main.rs`,
 `v1.rs`, `v2.rs`, `v2_e2e.rs`, `o2o.rs`, `onnx.rs`), `train/` (`main.rs`, `assign_loss.rs`, `distill.rs`, `wave7.rs`,

@@ -70,6 +70,7 @@ are the order the project was built in; what is open is marked `[ ]` or `[~]`, m
 - [~] COCO long schedule: folo-n 300 epochs from scratch, `weights-v2` (#144); paused, see below
 - [x] dogfooding: reports 1 (#59 → #69) and 2 (#93 → #99)
 - [x] ONNX export with onnxruntime parity in CI (#87)
+- [x] Optional F32 ONNX export that [projects before upsampling](VISION.md#project-before-upsampling) in both detector families
 - [x] COCO-pretrained folo-n: loader + COCOeval + `folo weights` (#72); 50 epochs from scratch, val2017 AP 0.314 / AP50 0.455 (pycocotools parity); `weights-v1` release (#128; published 2026-11-11, #175)
 - [~] COCO 300-epoch folo-n (#144): **paused at epoch 62 of 300** (8.0 h, AMP), val2017 AP 0.317 / AP50 0.458; interim `folo-n-coco-v2` in the `weights-v2` release (published 2026-11-11). About 29 h of training are left on an RTX 4080 SUPER; it resumes from its checkpoint (examples/coco/README.md, Resume (v2)) and then needs evaluating and exporting again
 - [x] folo-n v3: v2's weights annealed for 16 more epochs (78 in all, 1.58 h; hill-climb 3), val2017 AP 0.317 → 0.340 / AP50 0.487 (`main`'s `folo val`, 2026-11-13), `folo-n-coco-v3` in `weights-v4` (#261); 0.343 with the opt-in `--fusion dfl --iou 0.65 --max-det 1000`

@@ -11,7 +11,7 @@ use folo_vision::Error;
 use folo_vision::export::onnx::proto::Dim;
 use folo_vision::export::onnx::{
     DynamicAxes, OnnxExport, OnnxOptions, export_detector, export_detector_with_axes, export_file,
-    export_file_with_axes, export_v2, export_v2_with_axes,
+    export_file_with_axes, export_projected, export_projected_file, export_v2, export_v2_with_axes,
 };
 use folo_vision::model::v2::{DEFAULT_IOU_FUSION_ALPHA, HeadOutputV2, WsQARepConv3x3};
 use folo_vision::model::{Detector, HeadOutput};
@@ -238,6 +238,32 @@ fn onnx_dynamic_axes_v2_scales_variants_and_file_metadata() {
         ),
         Err(Error::Config(_))
     ));
+}
+
+#[test]
+fn projected_neck_splits_each_weight_once_and_keeps_the_public_graph_contract() {
+    let mut v1 = v1_model("n", 3);
+    v1.fuse().unwrap();
+    let v2 = v2_fused(v2_cfg("n", 3).with_plus(true));
+    for m in [Detector::from(v1), Detector::from(v2)] {
+        let mut opts = OnnxOptions::new(64);
+        let key = "folo.onnx.project_neck";
+        opts.metadata.insert(key.into(), "stale".into());
+        let plain = export_detector_with_axes(&m, &opts, DynamicAxes::ALL).unwrap();
+        assert!(!plain.metadata.contains_key(key));
+        let split = export_projected(&m, &opts, DynamicAxes::ALL).unwrap();
+        assert_eq!(split.inputs, plain.inputs);
+        assert_eq!(split.outputs, plain.outputs);
+        assert_eq!(split.metadata[key], "true");
+        let count = |g: &OnnxExport, op: &str| g.ops.iter().filter(|x| *x == op).count();
+        for op in ["Split", "Conv", "Add"] {
+            assert_eq!(count(&split, op), count(&plain, op) + 2);
+        }
+        assert_eq!(count(&split, "Resize"), count(&plain, "Resize"));
+        assert_eq!(count(&split, "Sigmoid"), count(&plain, "Sigmoid"));
+        opts.half = true;
+        assert!(matches!(export_projected(&m, &opts, DynamicAxes::ALL), Err(Error::Config(_))));
+    }
 }
 
 // ---- Real onnx.checker + onnxruntime numerical parity helpers ----
@@ -472,6 +498,19 @@ fn dynamic_axes_and_v2_match_folo_in_onnxruntime() {
         });
     }
 
+    let model = Detector::from(v1);
+    let exp = export_projected(&model, &dec128, DynamicAxes::ALL).unwrap();
+    let Detector::V1(v1) = model else { unreachable!() };
+    let mut probe = CoreRng::seed(91);
+    let xs = [
+        Tensor::rand_uniform([2, 3, 96, 128], 0.0, 1.0, &mut probe),
+        Tensor::rand_uniform([1, 3, 64, 32], 0.0, 1.0, &mut probe),
+    ];
+    push_case(&mut cases, &dir, "v1-projected", &exp, &dec128, &xs, |i, x| {
+        let _g = no_grad();
+        ref_v1(&v1.forward(x).unwrap(), v1.head_mode(), true, 300, &dir, &format!("v1-projected-{i}"))
+    });
+
     let push_v2 = |cases: &mut Vec<Value>,
                    m: &FoloV2Model,
                    name: &str,
@@ -564,6 +603,14 @@ fn dynamic_axes_and_v2_match_folo_in_onnxruntime() {
     push_case(&mut cases, &dir, "v2-export-file-e2e", &exp, &e2e20, &v2_xs[..2], |i, x| {
         let _g = no_grad();
         ref_v2(&v2_ckpt.forward(x).unwrap(), true, e2e20.max_det, &dir, &format!("v2-export-file-{i}"))
+    });
+
+    let raw = OnnxOptions { head: Some(HeadMode::O2m), ..OnnxOptions::new(128) };
+    let exp = export_projected_file(&ModelFile::open(&ckpt_path).unwrap(), &raw, DynamicAxes::ALL).unwrap();
+    v2_ckpt.set_head_mode(HeadMode::O2m).unwrap();
+    push_case(&mut cases, &dir, "v2-projected", &exp, &raw, &v2_xs[..2], |i, x| {
+        let _g = no_grad();
+        ref_v2(&v2_ckpt.forward(x).unwrap(), false, 300, &dir, &format!("v2-projected-{i}"))
     });
 
     let manifest = dir.join("manifest.json");
