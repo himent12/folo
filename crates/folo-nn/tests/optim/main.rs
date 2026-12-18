@@ -3,6 +3,7 @@
 mod ema;
 mod grads;
 mod muon;
+mod normuon;
 mod sched_math;
 mod step;
 
