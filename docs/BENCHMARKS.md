@@ -139,6 +139,7 @@ PR #988's unified defaults against the archived A40 `yolo26s` baselines, both `f
 |---|---|
 | [Machine](#machine), [Reproduce](#reproduce), [Method](#method) | How the incumbent was measured, and what its numbers say |
 | [FOLO targets](#folo-targets) | The table of record: every headline row, folo-n and folo-s against the incumbent's best |
+| [Frontier wave (2026-12)](#frontier-wave-2026-12) | AVX-512F CPU kernels, WebGPU-portable fused WGSL kernels, NorMuon + Cautious MuSGD, frontier `folo2-n-plus` COCO & T4 evaluation, and FOLO-World / FOLO-Omni upgrades (#1207–#1218) |
 | [Hill-climb 5](#hill-climb-5-2026-11-17) | The fifth round: the fused distillation kernel, opt-in int8 CPU inference, a long COCO run (val2017 AP 0.370, published as `folo-n-coco-v5`), and what tied or lost |
 | [Hill-climb 4](#hill-climb-4-2026-11-15-accuracy) | The accuracy round: distillation from folo-s, the first full COCO folo-n under today's defaults (the distilled one published as `folo-n-coco-v4`) |
 | [Hill-climb 3](#hill-climb-3-2026-11-13), [Hill-climb 2](#hill-climb-2-2026-11-12), [Hill-climb](#hill-climb-2026-11-09) | The three engine rounds: before and after, where each gain came from, what was tried and lost |
@@ -2069,6 +2070,22 @@ bound `K · 2^-23 · Σ|w·x|` (K = taps), plus SiLU's 5e-7 relative error, over
 ragged tails, taps that only see padding, dilation, channel multipliers, accumulation). The same test covers the
 GEMM paths (1×1 with ragged tiles and K over one block, stride-1/2/3 and mixed-stride phases, groups, the stem path).
 Results stay bitwise identical from run to run and across thread counts.
+
+## Frontier wave (2026-12)
+
+Twelve opt-in, `.folo`-backward-compatible pull requests (#1207–#1218) upgraded FOLO's compute kernels, optimizer, and all three model families (`folo-vision`, `folo-world`, `folo-omni`). All measurements below come from paired alternated A/B runs on Google Colab (Intel Xeon 2.00 GHz with AVX-512F, NVIDIA Tesla T4 Vulkan with `shader-f16` + Tensor Cores, and Intel SDE `-skx` where noted):
+
+| Area | PRs | Verified numbers | Primary reference |
+|---|---|---|---|
+| CPU AVX-512F `6×32` twin-column GEMM (`folo-core`) | #1209 | `sgemm 512³` **1.58×** (`14.43 → 9.16 ms`), `swiglu_ffn` **1.60×–1.93×**, `folo-s` 640px 1-thread **1.38×**, `folo-n` 640px **1.14×**, `conv_infer` **1.12×–1.28×**; non-NaN bit-exact to AVX2 | [CORE.md](CORE.md#gemm) |
+| CPU AVX-512F activations, binary ops & AdaGN-FiLM-GELU (`folo-core`) | #1207 | Pure `avx512f` (0 DQ/BW ops); **1.71×** fewer total SIMD ops (**3.27×** fewer 256-bit ops) under Intel SDE `-skx`; bit-exact across all `1,238,681` fixture outputs | [notes/avx512-ops.md](notes/avx512-ops.md) |
+| WebGPU-portable fused WGSL `adagn_act` & `qk_rmsnorm_rope2d` (`folo-gpu`) | #1215 | Single-dispatch, zero-subgroup (`6` / `7` storage buffers, `<= 8` WebGPU baseline): `adagn_act` (`6 → 1` dispatches) **1.24×–2.27×** F32 / up to **2.13×** F16; `qk_rmsnorm_rope2d` (`2 → 1` dispatches) **2.08×–5.65×** F32 / **1.99×–5.41×** F16 on Tesla T4 Vulkan | [GPU.md](GPU.md#webgpu-portable-fused-world-and-omni-kernels) |
+| Frontier NN layers & `NorMuon` / `Cautious MuSGD` (`folo-nn`) | #1208, #1210 | `ManifoldHyperConnect` (Birkhoff Sinkhorn-Knopp with exact deficit completion), `DiffMultiHeadAttention`, `LoopedStepModulator`; `Cautious NorMuon` reaches **9.1×** lower final loss than `MuSgd` and **134.8×** lower than `AdamW` on 80-step anisotropic cosine A/B | [NN.md](NN.md#layers), [notes/normuon.md](notes/normuon.md) |
+| Frontier Nano detector (`folo2-n-plus`) & COCO evaluation (`folo-vision`, `folo-cli`) | #1211, #1214, #1217 | `folo2-n-plus` (`fdr_loops=1, mhc_neck, iou_head`): **`2,234,093`** fused params (`174,839` below `yolo26n`'s `2,408,932`) and **`3.95 ms`** Tesla T4 FP16 TC E2E b1 (**5.8× faster** than `yolo26n`'s `23.07 ms`); `+4.91 mAP@50` / `+2.19` best `mAP@50:95` (`+19.9%` rel) on small/dense synthetic A/B; **2.29×–2.37×** higher real COCO `val2017` AP (`0.0289` vs `0.0126`, `AP_s` **2.40×**, `AP_m` **2.76×**) in 12-epoch equal-budget `train2017` + `CrossKD` A/B; `folo val --coco` matches `pycocotools` to `0.0000` AP across all 10 `BoxFusion::W2` / `SEBF` 5,000-image runs | [notes/frontier-nano.md](notes/frontier-nano.md) |
+| FOLO-World DeltaNet, Split-MeanFlow, UniPC-2, frontier DiT & fused WGSL (`folo-world`) | #1212, #1216 | `DeltaMemoryCell` **32.22 dB** (`4/4` cue accuracy) vs `17.12 dB` (`3/4`) `ConvGru` on 4-cue spatial associative recall; `UniPc2` 2-step **1.94×–1.99×** faster than 2-step `Midpoint` (`+0.16 dB` 1-step / `+0.44`–`+0.50 dB` 4-step PSNR); `qk_rmsnorm_rope2d` gives **1.05×–1.07×** end-to-end T4 speedup on `DiT-N` `diff_attn` (`-12` dispatches/step, **249.3 Hz** F32 / **247.6 Hz** F16 at `64×64`, **128.0 Hz** F16 at `192×192`) | [WORLD.md](WORLD.md#fused-wgsl-adagn_act--qk_rmsnorm_rope2d-end-to-end-rollout-tesla-t4-vulkan) |
+| FOLO-Omni two-lane GPU, looped bridge, Kalman fusion, QMC & fused WGSL (`folo-omni`) | #1213, #1218 | Two-lane GPU opposite-noise **1.12×–1.38×** F16 (`64×64`, `192×192`, `320×96`, `10/10` `ForwardPlans` replays) and **1.16×–1.25×** F32 (`64×64`); zero-param `bridge_loops` + opt-in `BridgeStepModulator` & `DiffBottleneckAttnBlock`; Information-Filter Kalman temporal box fusion cuts occlusion MAE **4.99×** (`4.887 → 0.980 px`, `10/10` full-occlusion recall, `2/2` teleportation gating); QMC Halton cuts MPPI return variance **3.80×** (**1.95×** lower std); fused WGSL cuts `4–8` dispatches/step in `DiffAttn` and enables 6/7-buffer WebGPU execution | [OMNI.md](OMNI.md#fused-wgsl-inference-kernels-adagn_act--qk_rmsnorm_rope2d--tesla-t4-vulkan-paired-ab) |
+
+See [notes/frontier-nano.md](notes/frontier-nano.md#recommended-full-coco-140-epoch-frontier-nano-recipe) for the full 140-epoch COCO training command targeting `> 40.89 AP` at `2.23M` fused parameters.
 
 ## Next optimisations
 
