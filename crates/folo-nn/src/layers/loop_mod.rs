@@ -41,6 +41,12 @@ impl LoopedStepModulator {
         let out_f = dim
             .checked_mul(2)
             .ok_or_else(|| Error::Invalid("LoopedStepModulator: 2 * dim overflow".into()))?;
+        let _ = max_steps
+            .checked_mul(step_dim)
+            .ok_or_else(|| Error::Invalid("LoopedStepModulator: max_steps * step_dim overflow".into()))?;
+        let _ = out_f
+            .checked_mul(step_dim)
+            .ok_or_else(|| Error::Invalid("LoopedStepModulator: 2 * dim * step_dim overflow".into()))?;
         let step_embed = Embedding::new(max_steps, step_dim, rng)?;
         let proj = Linear::from_tensors(
             Tensor::zeros([out_f, step_dim]).requires_grad_(),
@@ -97,12 +103,40 @@ impl LoopedStepModulator {
 
     /// Compute per-sample `(gamma, beta)` of shape `[B, dim]` for batched integer indices `steps`
     /// (`[B]`, `I64` or `U32`).
+    ///
+    /// Validates that every index lies in `0..max_steps` consistently across CPU and GPU devices.
     pub fn project_steps(&self, steps: &Tensor) -> Result<(Tensor, Tensor)> {
         if steps.rank() != 1 {
             return Err(Error::Invalid(format!(
                 "LoopedStepModulator::project_steps: steps must be 1-D [B], got {:?}",
                 steps.dims()
             )));
+        }
+        let max_steps = self.max_steps();
+        match steps.dtype() {
+            DType::I64 => {
+                for &idx in &steps.to_vec::<i64>()? {
+                    if idx < 0 || (idx as usize) >= max_steps {
+                        return Err(Error::Invalid(format!(
+                            "LoopedStepModulator::project_steps: step index {idx} out of range 0..{max_steps}"
+                        )));
+                    }
+                }
+            }
+            DType::U32 => {
+                for &idx in &steps.to_vec::<u32>()? {
+                    if (idx as usize) >= max_steps {
+                        return Err(Error::Invalid(format!(
+                            "LoopedStepModulator::project_steps: step index {idx} out of range 0..{max_steps}"
+                        )));
+                    }
+                }
+            }
+            dt => {
+                return Err(Error::Invalid(format!(
+                    "LoopedStepModulator::project_steps: steps must be I64 or U32, got {dt}"
+                )));
+            }
         }
         let emb = self.step_embed.forward(steps)?;
         self.project_embedded(&emb)

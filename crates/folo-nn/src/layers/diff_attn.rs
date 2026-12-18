@@ -18,6 +18,12 @@ use crate::{Error, Result};
 
 /// Standard deviation used to initialise differential lambda vectors (`0.1`).
 pub const DIFF_ATTN_LAMBDA_STD: f64 = 0.1;
+/// Exponent clamp applied to `λ_q · λ_k` in [`DiffMultiHeadAttention::lambda`] so `exp(d1) - exp(d2)`
+/// stays finite (`<= 5.54e34`) and avoids `inf - inf = NaN` in forward and `inf` overflow in backward.
+const LAMBDA_EXP_CLAMP: f32 = 80.0;
+/// Query tile size used under `no_grad` on the dense/masked fallback path to keep peak memory bounded
+/// at `O(B * H * Q_CHUNK * N)` instead of `O(B * H * N²)`.
+const DIFF_ATTN_QUERY_CHUNK: usize = 256;
 
 /// Depth-scheduled initial differential weight `λ_init(layer_idx) = 0.8 - 0.6 · exp(-0.3 · layer_idx)`
 /// (0-based layer index: `0.2` at layer 0, approaching `0.8` in deep layers).
@@ -337,15 +343,21 @@ impl DiffMultiHeadAttention {
         self.v_head_dim
     }
 
-    /// Differentiable reparameterised scalar `λ = exp(λ_q1 · λ_k1) - exp(λ_q2 · λ_k2) + λ_init` in `F32`.
+    /// Differentiable reparameterised scalar `λ = exp(clamp(λ_q1 · λ_k1)) - exp(clamp(λ_q2 · λ_k2)) + λ_init`
+    /// in `F32`.
+    ///
+    /// Each dot product is clamped to `[-80, 80]` before exponentiation so extreme equal vectors produce
+    /// `0.0` (never `inf - inf = NaN`) and backward gradients stay finite within `F32` range.
     pub fn lambda(&self) -> Result<Tensor> {
         folo_core::with_autocast(false, || -> Result<Tensor> {
             let q1 = match_dtype(&self.lambda_q1, DType::F32)?;
             let k1 = match_dtype(&self.lambda_k1, DType::F32)?;
             let q2 = match_dtype(&self.lambda_q2, DType::F32)?;
             let k2 = match_dtype(&self.lambda_k2, DType::F32)?;
-            let e1 = q1.mul(&k1)?.sum(-1, false)?.exp()?;
-            let e2 = q2.mul(&k2)?.sum(-1, false)?.exp()?;
+            let d1 = q1.mul(&k1)?.sum(-1, false)?.clamp(-LAMBDA_EXP_CLAMP, LAMBDA_EXP_CLAMP)?;
+            let d2 = q2.mul(&k2)?.sum(-1, false)?.clamp(-LAMBDA_EXP_CLAMP, LAMBDA_EXP_CLAMP)?;
+            let e1 = d1.exp()?;
+            let e2 = d2.exp()?;
             Ok(e1.sub(&e2)?.add_scalar(self.config.lambda_init)?)
         })
     }
@@ -354,6 +366,15 @@ impl DiffMultiHeadAttention {
     /// `(table, h, w)`, and additive `attn_mask` (broadcastable into `[B, H, N, N]`, rank `<= 4`).
     ///
     /// Note that `rope` / `rope2d` tables must be sized for [`Self::qk_head_dim`].
+    ///
+    /// **Memory & execution paths:**
+    /// - When `attn_mask` is `None` and `v_head_dim` is a multiple of `qk_head_dim` (including the
+    ///   standard `v_head_dim == 2 * qk_head_dim` and `v_head_dim == qk_head_dim` layouts), runs
+    ///   linearly in `O(N)` memory via fused [`Tensor::flash_attn`] batched across `[B, 2·H, N, d_k]`
+    ///   for both training and inference.
+    /// - Otherwise (custom `attn_mask` or non-multiple `v_head_dim`), batches paired `(Q1, Q2)` and
+    ///   `(K1, K2)` in a single `[B, 2·H, N_q, N]` matmul/softmax (`O(B·H·N²)` during training, and
+    ///   query-tiled in blocks of `256` under `no_grad` so inference peak memory stays `O(B·H·256·N)`).
     pub fn forward_with(
         &self,
         x: &Tensor,
@@ -407,47 +428,124 @@ impl DiffMultiHeadAttention {
             k = r2.apply(&k, gh, gw)?;
         }
 
-        let q_pair = q.reshape([b, h, 2, n, dk])?;
-        let k_pair = k.reshape([b, h, 2, n, dk])?;
-        let q1 = q_pair.narrow(2, 0, 1)?.squeeze(2)?;
-        let q2 = q_pair.narrow(2, 1, 1)?.squeeze(2)?;
-        let k1 = k_pair.narrow(2, 0, 1)?.squeeze(2)?;
-        let k2 = k_pair.narrow(2, 1, 1)?.squeeze(2)?;
-
         let scale = (dk as f64).powf(-0.5) as f32;
         let v_dt = v.dtype();
-        let attn = folo_core::with_autocast(false, || -> Result<Tensor> {
-            let mut s1 = match_dtype(&q1, DType::F32)?
-                .mul_scalar(scale)?
-                .matmul(&match_dtype(&k1, DType::F32)?.transpose(-2, -1)?)?;
-            let mut s2 = match_dtype(&q2, DType::F32)?
-                .mul_scalar(scale)?
-                .matmul(&match_dtype(&k2, DType::F32)?.transpose(-2, -1)?)?;
+        let lam = self.lambda()?.reshape([1, 1, 1, 1])?;
 
-            if self.config.causal && n > 1 {
-                let future = build_causal_future_mask(n, s1.device())?;
-                let neg_inf = Tensor::full_with([1], f32::NEG_INFINITY as f64, DType::F32, s1.device())?;
-                s1 = future.where_cond(&neg_inf, &s1)?;
-                s2 = future.where_cond(&neg_inf, &s2)?;
+        let attn = if attn_mask.is_none() && vd.is_multiple_of(dk) {
+            // O(N)-memory FlashAttention path: (A1 - λ A2) V = A1 V - λ (A2 V), batched across 2*H heads.
+            let q_c = q.contiguous()?;
+            let k_c = k.contiguous()?;
+            let n_chunks = vd / dk;
+            let mut chunks = Vec::with_capacity(n_chunks);
+            for c in 0..n_chunks {
+                let vc = if n_chunks == 1 { v.clone() } else { v.narrow(3, c * dk, dk)? };
+                let vc2 = vc.unsqueeze(2)?.broadcast_to([b, h, 2, n, dk])?.contiguous()?.reshape([
+                    b,
+                    2 * h,
+                    n,
+                    dk,
+                ])?;
+                let o_pair = Tensor::flash_attn(&q_c, &k_c, &vc2, scale, self.config.causal)?
+                    .reshape([b, h, 2, n, dk])?;
+                let ctx_c = folo_core::with_autocast(false, || -> Result<Tensor> {
+                    let o_f32 = match_dtype(&o_pair, DType::F32)?;
+                    let o1 = o_f32.narrow(2, 0, 1)?.squeeze(2)?;
+                    let o2 = o_f32.narrow(2, 1, 1)?.squeeze(2)?;
+                    Ok(o1.sub(&o2.mul(&lam)?)?)
+                })?;
+                chunks.push(ctx_c);
             }
-            let (a1, a2) = if let Some(mask) = attn_mask {
-                let m = match_dtype(mask, DType::F32)?;
-                s1 = s1.add(&m)?;
-                s2 = s2.add(&m)?;
-                (safe_softmax_last(&s1)?, safe_softmax_last(&s2)?)
+            let ctx =
+                if chunks.len() == 1 { chunks.into_iter().next().unwrap() } else { Tensor::cat(&chunks, 3)? };
+            match_dtype(&ctx, v_dt)?
+        } else {
+            let k_t = k.transpose(-2, -1)?;
+            let v_f32 = folo_core::with_autocast(false, || match_dtype(&v, DType::F32))?;
+            let mask_4d = attn_mask.map(pad_mask_to_4d).transpose()?;
+            let use_chunked = !folo_core::is_grad_enabled() && n > DIFF_ATTN_QUERY_CHUNK;
+            let ctx = if use_chunked {
+                let mut outs = Vec::with_capacity(n.div_ceil(DIFF_ATTN_QUERY_CHUNK));
+                let mut qs = 0usize;
+                while qs < n {
+                    let qlen = (n - qs).min(DIFF_ATTN_QUERY_CHUNK);
+                    let q_blk = q.narrow(2, qs, qlen)?;
+                    let m_blk = match &mask_4d {
+                        Some(m4) if m4.dims()[2] > 1 => Some(m4.narrow(2, qs, qlen)?),
+                        Some(m4) => Some(m4.clone()),
+                        None => None,
+                    };
+                    outs.push(self.diff_attn_batched(
+                        &q_blk,
+                        &k_t,
+                        &v_f32,
+                        b,
+                        h,
+                        qlen,
+                        n,
+                        qs,
+                        scale,
+                        m_blk.as_ref(),
+                        &lam,
+                    )?);
+                    qs += qlen;
+                }
+                Tensor::cat(&outs, 2)?
             } else {
-                (s1.softmax(-1)?, s2.softmax(-1)?)
+                self.diff_attn_batched(&q, &k_t, &v_f32, b, h, n, n, 0, scale, mask_4d.as_ref(), &lam)?
             };
-
-            let lam = self.lambda()?.reshape([1, 1, 1, 1])?;
-            let diff_w = a1.sub(&a2.mul(&lam)?)?;
-            let ctx = diff_w.matmul(&match_dtype(&v, DType::F32)?)?;
-            match_dtype(&ctx, v_dt)
-        })?;
+            match_dtype(&ctx, v_dt)?
+        };
 
         let normed = self.subln.forward(&attn)?.mul_scalar(1.0 - self.config.lambda_init)?;
         let merged = normed.transpose(1, 2)?.reshape([b, n, d])?;
         self.out_proj.forward(&merged)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn diff_attn_batched(
+        &self,
+        q: &Tensor,
+        k_t: &Tensor,
+        v_f32: &Tensor,
+        b: usize,
+        h: usize,
+        nq: usize,
+        nk: usize,
+        q_offset: usize,
+        scale: f32,
+        mask_4d: Option<&Tensor>,
+        lam: &Tensor,
+    ) -> Result<Tensor> {
+        let mut scores = if self.config.qk_norm
+            && q.dtype() == DType::F16
+            && k_t.dtype() == DType::F16
+            && folo_core::backend::computes_f16(q.device())
+        {
+            q.matmul_scaled_as(k_t, scale, DType::F32)?
+        } else {
+            folo_core::with_autocast(false, || -> Result<Tensor> {
+                Ok(match_dtype(q, DType::F32)?.mul_scalar(scale)?.matmul(&match_dtype(k_t, DType::F32)?)?)
+            })?
+        };
+        folo_core::with_autocast(false, || -> Result<Tensor> {
+            if self.config.causal && nk > 1 {
+                let future = build_causal_future_mask_window(nq, nk, q_offset, scores.device())?;
+                let neg_inf = Tensor::full_with([1], f32::NEG_INFINITY as f64, DType::F32, scores.device())?;
+                scores = future.where_cond(&neg_inf, &scores)?;
+            }
+            let probs = if let Some(m4) = mask_4d {
+                let s5 = scores.reshape([b, h, 2, nq, nk])?;
+                let m5 = match_dtype(m4, DType::F32)?.unsqueeze(2)?;
+                safe_softmax_last(&s5.add(&m5)?)?
+            } else {
+                scores.softmax(-1)?.reshape([b, h, 2, nq, nk])?
+            };
+            let a1 = probs.narrow(2, 0, 1)?.squeeze(2)?;
+            let a2 = probs.narrow(2, 1, 1)?.squeeze(2)?;
+            let diff_w = a1.sub(&a2.mul(lam)?)?;
+            Ok(diff_w.matmul(v_f32)?)
+        })
     }
 
     /// Run spatial differential self-attention over an `NCHW` feature map `[B, C, H, W] -> [B, C, H, W]`.
@@ -509,11 +607,26 @@ fn arange_f32(len: usize, device: folo_core::Device) -> Result<Tensor> {
     Ok(pos)
 }
 
-fn build_causal_future_mask(n: usize, device: folo_core::Device) -> Result<Tensor> {
+fn pad_mask_to_4d(mask: &Tensor) -> Result<Tensor> {
+    let dims = mask.dims();
+    if dims.len() == 4 {
+        return Ok(mask.clone());
+    }
+    let mut target = [1usize; 4];
+    let offset = 4 - dims.len();
+    target[offset..].copy_from_slice(dims);
+    Ok(mask.reshape(target)?)
+}
+
+fn build_causal_future_mask_window(
+    nq: usize,
+    nk: usize,
+    q_offset: usize,
+    device: folo_core::Device,
+) -> Result<Tensor> {
     folo_core::with_no_grad(|| -> Result<Tensor> {
-        let pos = arange_f32(n, device)?;
-        let q_pos = pos.reshape([1, 1, n, 1])?;
-        let k_pos = pos.reshape([1, 1, 1, n])?;
+        let q_pos = arange_f32(nq, device)?.add_scalar(q_offset as f32)?.reshape([1, 1, nq, 1])?;
+        let k_pos = arange_f32(nk, device)?.reshape([1, 1, 1, nk])?;
         Ok(k_pos.gt(&q_pos)?)
     })
 }

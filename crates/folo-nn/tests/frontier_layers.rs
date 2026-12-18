@@ -8,8 +8,11 @@
 use folo_core::rng::Rng;
 use folo_core::testing::{GradCheck, grad_check_with};
 use folo_core::{DType, Device, Tensor, autocast, no_grad};
+use folo_nn::io::{CustomMetadata, FileKind, FileMetadata, FoloFile, TaskKind, save_weights_any};
 use folo_nn::optim::StandardGroups;
 use folo_nn::*;
+use folo_test_support::TestDir;
+use serde::{Deserialize, Serialize};
 
 fn core_err(e: Error) -> folo_core::Error {
     match e {
@@ -151,6 +154,32 @@ fn sinkhorn_birkhoff_properties_conservation_and_grad_check() {
     let p_zero = sinkhorn_birkhoff(&Tensor::zeros([4, 4]), DEFAULT_SINKHORN_ITERS).unwrap();
     assert_birkhoff(&p_zero, 1e-5, "zeros");
 
+    // Large logit offset does not cancel in f32 log_softmax (iters = 1 gives exact 0.5 uniform).
+    let big_offset = Tensor::from_slice(&[1e8f32, 1e8, 0.0, 0.0], [2, 2]).unwrap();
+    let p_big = sinkhorn_birkhoff(&big_offset, 1).unwrap();
+    close(&p_big, &Tensor::full([2, 2], 0.5), 1e-5, "large offset iters=1");
+
+    // Boundary-support finite-iteration logits never amplify identical streams (||P||_2 <= 1).
+    let asym = Tensor::from_slice(&[0.0f32, -500.0, 0.0, 0.0], [2, 2]).unwrap();
+    let p_asym = sinkhorn_birkhoff(&asym, DEFAULT_SINKHORN_ITERS).unwrap();
+    let p_asym_v = f32s(&p_asym);
+    assert!(spectral_norm(&p_asym_v, 2) <= 1.0 + 1e-6, "asym spectral norm > 1");
+    for i in 0..2 {
+        let rsum: f32 = (0..2).map(|j| p_asym_v[i * 2 + j]).sum();
+        let csum: f32 = (0..2).map(|j| p_asym_v[j * 2 + i]).sum();
+        assert!(rsum <= 1.0 + 1e-6 && csum <= 1.0 + 1e-6, "asym marginal > 1: r={rsum}, c={csum}");
+    }
+    let identical = Tensor::ones([2, 4]);
+    let mixed = p_asym.matmul(&identical).unwrap();
+    let n_in: f64 = f32s(&identical).iter().map(|&v| (v as f64) * (v as f64)).sum::<f64>().sqrt();
+    let n_out: f64 = f32s(&mixed).iter().map(|&v| (v as f64) * (v as f64)).sum::<f64>().sqrt();
+    assert!(n_out <= n_in + 1e-5, "finite-iter Sinkhorn amplified identical streams: {n_out} > {n_in}");
+
+    // Non-finite logits propagate non-finite values cleanly without panicking.
+    let p_nan =
+        sinkhorn_birkhoff(&Tensor::from_slice(&[f32::NAN, 0.0, 0.0, 0.0], [2, 2]).unwrap(), 2).unwrap();
+    assert!(f32s(&p_nan).iter().any(|v| v.is_nan()));
+
     // Multi-layer (64-deep) Birkhoff composition preserves stream mean and never amplifies L2 norm.
     let n = 4usize;
     let x0 = Tensor::randn([2, n, 16], 0.5, 1.2, &mut rng);
@@ -285,18 +314,79 @@ fn mhc_step0_identity_determinism_and_grad_checks() {
         m.forward_spatial(&v[0], |u| Ok(u.silu()?))
     });
 
-    // 5. Module tree, StandardGroups (dyn.norm.weight in `bn`), and validation errors.
+    // 5. Module tree, complete StandardGroups membership (biases/gates in `bn`, only dyn.proj in `decay`),
+    //    overflow checks, and validation errors.
+    fn group_names(v: &[(String, Tensor)]) -> Vec<&str> {
+        v.iter().map(|(n, _)| n.as_str()).collect()
+    }
+    let mhc_static = ManifoldHyperConnect::new(ManifoldHyperConnectConfig::new(4), &mut rng);
+    let sg_static = StandardGroups::from_module(&mhc_static);
+    assert_eq!(group_names(&sg_static.bn), ["res_bias", "pre_bias", "post_bias"]);
+    assert!(sg_static.decay.is_empty() && sg_static.bias.is_empty());
+
     let sg = StandardGroups::from_module(&mhc_dyn);
-    let bn_names: Vec<&str> = sg.bn.iter().map(|(n, _)| n.as_str()).collect();
-    assert_eq!(bn_names, ["dyn.norm.weight"]);
+    assert_eq!(
+        group_names(&sg.bn),
+        [
+            "res_bias",
+            "pre_bias",
+            "post_bias",
+            "dyn.alpha_res",
+            "dyn.alpha_pre",
+            "dyn.alpha_post",
+            "dyn.norm.weight"
+        ]
+    );
+    assert_eq!(group_names(&sg.decay), ["dyn.proj.weight"]);
+    assert!(sg.bias.is_empty());
+
     assert!(ManifoldHyperConnect::try_new(ManifoldHyperConnectConfig::new(0), &mut rng).is_err());
     assert!(
         ManifoldHyperConnect::try_new(ManifoldHyperConnectConfig::new(4).sinkhorn_iters(0), &mut rng)
             .is_err()
     );
     assert!(ManifoldHyperConnect::try_new(ManifoldHyperConnectConfig::new(4).dynamic(0), &mut rng).is_err());
+    assert!(
+        ManifoldHyperConnect::try_new(
+            ManifoldHyperConnectConfig::new(100_000).dynamic(usize::MAX / 100_000),
+            &mut rng
+        )
+        .is_err()
+    );
     assert!(mhc_dyn.forward_spatial(&x4, |u| Ok(u.clone())).is_err());
     assert!(mhc_dyn.forward_tokens(&x5, |u| Ok(u.clone())).is_err());
+    assert!(ManifoldHyperConnect::collapse_streams(&Tensor::zeros([2, 0, 4])).is_err());
+    // Mismatched RoutingWeights batch/shape and non-float branch_out are rejected explicitly.
+    let w_bad = mhc_dyn.routing_weights(&randn(&[3, 4, 6], &mut rng)).unwrap();
+    assert!(mhc_dyn.read(&randn(&[2, 4, 6], &mut rng), &w_bad).is_err());
+    let w_ok = mhc_dyn.routing_weights(&randn(&[2, 4, 6], &mut rng)).unwrap();
+    assert!(
+        mhc_dyn
+            .mix_and_write(
+                &randn(&[2, 4, 6], &mut rng),
+                &Tensor::from_slice(&[1i64; 12], [2, 6]).unwrap(),
+                &w_ok
+            )
+            .is_err()
+    );
+    // from_parts rejects biased dyn.proj.
+    let bad_dr = DynamicRouter {
+        norm: RmsNorm::new(12).unwrap(),
+        proj: Linear::new(12, 15, true, &mut rng),
+        alpha_res: Tensor::zeros([1]),
+        alpha_pre: Tensor::zeros([1]),
+        alpha_post: Tensor::zeros([1]),
+    };
+    assert!(
+        ManifoldHyperConnect::from_parts(
+            ManifoldHyperConnectConfig::new(3).dynamic(4),
+            Tensor::zeros([3, 3]),
+            Tensor::zeros([3]),
+            Tensor::zeros([3]),
+            Some(bad_dr)
+        )
+        .is_err()
+    );
 }
 
 #[test]
@@ -344,7 +434,26 @@ fn diff_mha_noise_cancellation_rope_masks_and_grad_checks() {
     let y_cancel = cancel.forward(&randn(&[2, 5, 8], &mut rng)).unwrap();
     assert!(f32s(&y_cancel).iter().all(|&v| v.abs() < 1e-5), "common-mode attention should cancel to 0");
 
-    // 3. out_zero_init produces exact zeros; determinism holds.
+    // 2b. Large equal lambda vectors (dot = 90) avoid inf - inf = NaN and evaluate cleanly to lambda_init.
+    let stable_lam = DiffMultiHeadAttention::from_parts(
+        DiffMultiHeadAttentionConfig::new(8, 1).qk_norm(false).bias(false).lambda_init(0.35),
+        Linear::new(8, 24, false, &mut rng),
+        None,
+        None,
+        RmsNorm::new(8).unwrap(),
+        Linear::new(8, 8, false, &mut rng),
+        Tensor::from_slice(&[90.0f32, 0.0, 0.0, 0.0], [4]).unwrap(),
+        Tensor::from_slice(&[1.0f32, 0.0, 0.0, 0.0], [4]).unwrap(),
+        Tensor::from_slice(&[90.0f32, 0.0, 0.0, 0.0], [4]).unwrap(),
+        Tensor::from_slice(&[1.0f32, 0.0, 0.0, 0.0], [4]).unwrap(),
+    )
+    .unwrap();
+    let lam_val = stable_lam.lambda().unwrap().item::<f32>().unwrap();
+    assert!(lam_val.is_finite() && (lam_val - 0.35).abs() < 1e-6, "expected finite 0.35, got {lam_val}");
+    let y_stable = stable_lam.forward(&randn(&[1, 3, 8], &mut rng)).unwrap();
+    assert!(f32s(&y_stable).iter().all(|v| v.is_finite()));
+
+    // 3. out_zero_init produces exact zeros; determinism holds; FlashAttention matches dense masked path.
     let z =
         DiffMultiHeadAttention::new(DiffMultiHeadAttentionConfig::new(16, 2).out_zero_init(true), &mut rng);
     assert!(f32s(&z.forward(&randn(&[2, 4, 16], &mut rng)).unwrap()).iter().all(|&v| v == 0.0));
@@ -352,6 +461,13 @@ fn diff_mha_noise_cancellation_rope_masks_and_grad_checks() {
     let d_b = DiffMultiHeadAttention::new(cfg, &mut Rng::seed(99));
     let x_seq = randn(&[2, 4, 16], &mut rng);
     assert_eq!(bits(&d_a.forward(&x_seq).unwrap()), bits(&d_b.forward(&x_seq).unwrap()));
+    let zero_mask = Tensor::zeros([1, 1, 4, 4]);
+    close(
+        &dmha.forward(&x_seq).unwrap(),
+        &dmha.forward_with(&x_seq, None, None, Some(&zero_mask)).unwrap(),
+        1e-5,
+        "flash vs dense unmasked",
+    );
 
     // 4. Causal flag matches explicit upper-triangular -inf mask, and fully masked rows stay finite.
     let mut mv = vec![0.0f32; 16];
@@ -406,21 +522,53 @@ fn diff_mha_noise_cancellation_rope_masks_and_grad_checks() {
         .forward_with(&v[0], Some(&rope), None, None)
     });
 
-    // 6. 2-D spatial differential attention with RoPE2d + custom qk_head_dim grad check.
+    // 6. 2-D spatial differential attention with RoPE2d + distinct custom qk_head_dim (8 != default 4)
+    //    and non-multiple qk_head_dim (6 vs v_head_dim=8) dense fallback + no_grad query tiling.
     let dmha2d = DiffMultiHeadAttention::new(
-        DiffMultiHeadAttentionConfig::new(16, 2).qk_head_dim(4).bias(false),
+        DiffMultiHeadAttentionConfig::new(16, 2).qk_head_dim(8).bias(false),
         &mut rng,
     );
-    let rope2d = RoPE2d::new(4, 4, 4).unwrap();
+    assert_eq!((dmha2d.qk_head_dim(), dmha2d.v_head_dim()), (8, 8));
+    let rope2d = RoPE2d::new(8, 4, 4).unwrap();
     let x2d = randn(&[1, 16, 2, 3], &mut rng);
     let y2d = dmha2d.forward_2d(&x2d, Some(&rope2d)).unwrap();
     assert!(y2d.is_contiguous() && y2d.dims() == [1, 16, 2, 3]);
     gc(&[x2d], &opts, |v| dmha2d.forward_2d(&v[0], Some(&rope2d)));
 
-    // 7. StandardGroups places q_norm, k_norm, and subln weights into `bn` (no weight decay).
+    let dmha_nonmult = DiffMultiHeadAttention::new(
+        DiffMultiHeadAttentionConfig::new(16, 2).qk_head_dim(6).causal(true),
+        &mut rng,
+    );
+    assert_eq!((dmha_nonmult.qk_head_dim(), dmha_nonmult.v_head_dim()), (6, 8));
+    gc(&[randn(&[1, 4, 16], &mut rng)], &opts, |v| dmha_nonmult.forward(&v[0]));
+    // Query-tiled no_grad path (N = 260 > 256) matches dense full-sequence path under grad mode.
+    let x_long = randn(&[1, 260, 16], &mut rng);
+    let y_dense = dmha_nonmult.forward(&x_long).unwrap();
+    let y_tiled = {
+        let _g = no_grad();
+        dmha_nonmult.forward(&x_long).unwrap()
+    };
+    close(&y_tiled, &y_dense, 1e-5, "diff_mha query-tiled inference");
+
+    // 7. StandardGroups places lambda_*, q_norm, k_norm, and subln weights into `bn` (no weight decay).
+    fn dmha_names(v: &[(String, Tensor)]) -> Vec<&str> {
+        v.iter().map(|(n, _)| n.as_str()).collect()
+    }
     let sg = StandardGroups::from_module(&dmha);
-    let bn_names: Vec<&str> = sg.bn.iter().map(|(n, _)| n.as_str()).collect();
-    assert_eq!(bn_names, ["q_norm.weight", "k_norm.weight", "subln.weight"]);
+    assert_eq!(
+        dmha_names(&sg.bn),
+        [
+            "lambda_q1",
+            "lambda_k1",
+            "lambda_q2",
+            "lambda_k2",
+            "q_norm.weight",
+            "k_norm.weight",
+            "subln.weight"
+        ]
+    );
+    assert_eq!(dmha_names(&sg.decay), ["qkv.weight", "out_proj.weight"]);
+    assert_eq!(dmha_names(&sg.bias), ["qkv.bias", "out_proj.bias"]);
 
     // 8. Validation errors.
     assert!(DiffMultiHeadAttention::try_new(DiffMultiHeadAttentionConfig::new(10, 2), &mut rng).is_err());
@@ -500,13 +648,67 @@ fn looped_step_modulator_identity_determinism_and_grad_checks() {
         .modulate_4d_steps(&v[0], &steps)
     });
 
-    // 4. Validation errors.
+    // 4. Validation errors, constructor overflow checks, and out-of-range batched step indices.
     assert!(LoopedStepModulator::new(0, 8, 6, &mut rng).is_err());
     assert!(LoopedStepModulator::new(4, 0, 6, &mut rng).is_err());
     assert!(LoopedStepModulator::new(4, 8, 0, &mut rng).is_err());
+    assert!(LoopedStepModulator::new(usize::MAX / 2 + 1, 2, 1, &mut rng).is_err());
+    assert!(LoopedStepModulator::new(4, usize::MAX / 2 + 1, 2, &mut rng).is_err());
     assert!(lsm.modulate_4d(&x4, 8).is_err());
     assert!(lsm.modulate(&Tensor::zeros([2, 6]), 0).is_err());
     assert!(lsm.modulate_4d_steps(&x4, &Tensor::from_slice(&[0i64], [1]).unwrap()).is_err());
+    let lsm4 = LoopedStepModulator::new(4, 8, 6, &mut rng).unwrap();
+    assert!(lsm4.modulate_4d_steps(&x4, &Tensor::from_slice(&[0i64, 4], [2]).unwrap()).is_err());
+    assert!(lsm4.modulate_4d_steps(&x4, &Tensor::from_slice(&[-1i64, 2], [2]).unwrap()).is_err());
+    assert!(lsm4.modulate_4d_steps(&x4, &Tensor::from_slice(&[0u32, 4], [2]).unwrap()).is_err());
+
+    // 5. End-to-end `.folo` weights round-trip covering all three frontier layers.
+    struct FrontierBundle {
+        mhc: ManifoldHyperConnect,
+        dmha: DiffMultiHeadAttention,
+        lsm: LoopedStepModulator,
+    }
+    impl Module for FrontierBundle {
+        fn visit_children(&self, f: &mut dyn FnMut(&str, &dyn Module)) {
+            f("mhc", &self.mhc);
+            f("dmha", &self.dmha);
+            f("lsm", &self.lsm);
+        }
+    }
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+    struct BundleCfg {
+        family: String,
+        spec: u32,
+    }
+    let dir = TestDir::new("nn-frontier-layers-io");
+    let path = dir.join("frontier.folo");
+    let src = FrontierBundle {
+        mhc: ManifoldHyperConnect::new(ManifoldHyperConnectConfig::new(3).dynamic(8), &mut Rng::seed(701)),
+        dmha: DiffMultiHeadAttention::new(DiffMultiHeadAttentionConfig::new(8, 2), &mut Rng::seed(702)),
+        lsm: LoopedStepModulator::new(4, 6, 8, &mut Rng::seed(703)).unwrap(),
+    };
+    let meta = CustomMetadata::new(
+        TaskKind::World,
+        FileKind::Weights,
+        "frontier-bundle",
+        BundleCfg { family: "folo-frontier".into(), spec: 1 },
+    )
+    .unwrap();
+    save_weights_any(&path, &FileMetadata::from(meta), &src).unwrap();
+    let file = FoloFile::open(&path).unwrap();
+    let dst = FrontierBundle {
+        mhc: ManifoldHyperConnect::new(ManifoldHyperConnectConfig::new(3).dynamic(8), &mut Rng::seed(801)),
+        dmha: DiffMultiHeadAttention::new(DiffMultiHeadAttentionConfig::new(8, 2), &mut Rng::seed(802)),
+        lsm: LoopedStepModulator::new(4, 6, 8, &mut Rng::seed(803)).unwrap(),
+    };
+    let rep = file.load_for_inference(&dst).unwrap();
+    assert!(rep.missing.is_empty() && rep.skipped.is_empty());
+    let xb = randn(&[2, 3, 4, 8], &mut rng);
+    let _g = no_grad();
+    assert_eq!(
+        bits(&dst.mhc.forward_tokens(&xb, |u| dst.lsm.modulate_3d(&dst.dmha.forward(u)?, 2)).unwrap()),
+        bits(&src.mhc.forward_tokens(&xb, |u| src.lsm.modulate_3d(&src.dmha.forward(u)?, 2)).unwrap()),
+    );
 }
 
 #[test]
@@ -553,6 +755,8 @@ fn gpu_frontier_layers_parity_and_amp() {
         let _a = autocast();
         let ya = mhc_g.forward_spatial(&xg, |u| Ok(u.silu()?)).unwrap();
         close(&ya, &yc, 2e-2, "amp mhc");
+        let ga = ya.sum_all().unwrap().backward().unwrap();
+        assert!(f32s(ga.get(&xg).unwrap()).iter().all(|v| v.is_finite()));
     }
 
     // 3. DiffMultiHeadAttention + RoPE2d GPU parity + AMP.
@@ -576,6 +780,8 @@ fn gpu_frontier_layers_parity_and_amp() {
         let _a = autocast();
         let yda = dg.forward_2d(&fmg, Some(&rg)).unwrap();
         close(&yda, &ydc, 3e-2, "amp diff_mha");
+        let gda = yda.sum_all().unwrap().backward().unwrap();
+        assert!(f32s(gda.get(&fmg).unwrap()).iter().all(|v| v.is_finite()));
     }
 
     // 4. LoopedStepModulator GPU parity + AMP.
@@ -594,5 +800,12 @@ fn gpu_frontier_layers_parity_and_amp() {
         let _a = autocast();
         let yla = lsmg.modulate_4d(&fmg, 2).unwrap();
         close(&yla, &ylc, 2e-2, "amp loop_mod");
+        let gla = yla.sum_all().unwrap().backward().unwrap();
+        assert!(f32s(gla.get(&fmg).unwrap()).iter().all(|v| v.is_finite()));
     }
+    // GPU batched step validation matches CPU (rejects both max_steps and -1).
+    let bad_hi = up(&Tensor::from_slice(&[0i64, 4], [2]).unwrap());
+    let bad_neg = up(&Tensor::from_slice(&[-1i64, 1], [2]).unwrap());
+    assert!(lsmg.modulate_4d_steps(&fmg, &bad_hi).is_err());
+    assert!(lsmg.modulate_4d_steps(&fmg, &bad_neg).is_err());
 }

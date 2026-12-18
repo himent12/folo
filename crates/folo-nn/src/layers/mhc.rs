@@ -2,9 +2,9 @@
 //! polytope projection via Sinkhorn–Knopp ([`sinkhorn_birkhoff`]).
 //!
 //! Projects the `N × N` inter-stream residual mixing matrix `H_res` onto the Birkhoff polytope of
-//! doubly stochastic matrices (`H_res >= 0`, every row sums to 1, every column sums to 1), guaranteeing
-//! `‖H_res‖₂ <= 1` and exact mean/energy conservation across arbitrary depth or recurrent loop steps
-//! (arXiv:2512.24880, mHC-lite arXiv:2601.05732).
+//! doubly stochastic matrices (`H_res >= 0`, every row sums to 1, every column sums to 1), ensuring
+//! `‖H_res‖₂ <= 1`, non-increasing L2 energy (`‖H_res x‖₂ <= ‖x‖₂`), and mean conservation across
+//! arbitrary depth or recurrent loop steps (arXiv:2512.24880, mHC-lite arXiv:2601.05732).
 
 use folo_core::rng::Rng;
 use folo_core::{DType, Shape, Tensor};
@@ -23,11 +23,15 @@ pub const DEFAULT_MHC_DIAG_INIT: f32 = 14.0;
 /// Project square matrices `[..., N, N]` onto the Birkhoff polytope of doubly stochastic matrices via
 /// differentiable `iters`-step log-domain Sinkhorn–Knopp normalisation.
 ///
-/// Runs in strict `F32` (disabling autocast internally): alternates `iters` log-sum-exp row and column
-/// normalisations (`lp -= logsumexp(lp, dim)`) using detached per-axis maxima for overflow/underflow
-/// safety, then exponentiates once at the end. Working in log-space prevents `exp(-large)` underflow to
-/// zero columns, so every output entry is non-negative, every row and column sums to `≈ 1`, and the
-/// spectral norm satisfies `‖P‖₂ <= 1`.
+/// Runs in strict `F32` (disabling autocast internally): alternates `iters` fused `log_softmax` passes
+/// over rows (`-1`) and columns (`-2`), applies a final log-domain row-marginal cap so every row sum and
+/// every column sum is `<= 1` even at finite `iters` on extreme boundary-support logits, and exponentiates
+/// once at the end. Therefore every finite output entry is non-negative and satisfies `‖P‖₂ <= 1`
+/// (non-increasing L2 energy `‖P x‖₂ <= ‖x‖₂`) unconditionally, converging to exact doubly stochastic
+/// row/column sums `= 1`.
+///
+/// Logits must be finite with pairwise spreads representable in `F32`; non-finite inputs or spreads
+/// exceeding `f32::MAX` propagate IEEE-754 `NaN`/`Inf` without panicking.
 pub fn sinkhorn_birkhoff(logits: &Tensor, iters: usize) -> Result<Tensor> {
     if iters == 0 {
         return Err(Error::Invalid("sinkhorn_birkhoff: iters must be >= 1".into()));
@@ -55,17 +59,18 @@ pub fn sinkhorn_birkhoff(logits: &Tensor, iters: usize) -> Result<Tensor> {
 
     folo_core::with_autocast(false, || -> Result<Tensor> {
         let mut lp = match_dtype(logits, DType::F32)?;
-        // Log-domain Sinkhorn-Knopp: subtracting detached axis maxima ensures at least one `exp(0) = 1`
-        // term per slice (so sums are strictly >= 1 with zero epsilon bias), keeping gradients exact while
-        // avoiding both overflow and zero-column underflow on wide logit spreads.
         for _ in 0..iters {
-            let rmax = lp.max(-1, true)?.detach();
-            let rlse = lp.sub(&rmax)?.exp()?.sum(-1, true)?.log()?.add(&rmax)?;
-            lp = lp.sub(&rlse)?;
-            let cmax = lp.max(-2, true)?.detach();
-            let clse = lp.sub(&cmax)?.exp()?.sum(-2, true)?.log()?.add(&cmax)?;
-            lp = lp.sub(&clse)?;
+            lp = lp.log_softmax(-1)?;
+            lp = lp.log_softmax(-2)?;
         }
+        // Final row-marginal cap: after `log_softmax(-2)`, every column sums to 1 and `lp <= 0`.
+        // Subtracting `relu(log_row_sum)` caps any row sum > 1 back to 1 without increasing any
+        // column sum, guaranteeing `||P||_1 <= 1`, `||P||_inf <= 1`, and `||P||_2 <= 1` for all
+        // finite `iters`.
+        let rmax = lp.max(-1, true)?.detach();
+        let row_lse = lp.sub(&rmax)?.exp()?.sum(-1, true)?.log()?.add(&rmax)?;
+        let excess = row_lse.relu()?;
+        lp = lp.sub(&excess)?;
         Ok(lp.exp()?)
     })
 }
@@ -126,14 +131,6 @@ impl ManifoldHyperConnectConfig {
                 self.diag_init
             )));
         }
-        if let Some(fd) = self.feature_dim {
-            if fd == 0 {
-                return Err(Error::Invalid("ManifoldHyperConnect: feature_dim must be >= 1".into()));
-            }
-            let _ = self.num_streams.checked_mul(fd).ok_or_else(|| {
-                Error::Invalid("ManifoldHyperConnect: num_streams * feature_dim overflow".into())
-            })?;
-        }
         let n2 = self
             .num_streams
             .checked_mul(self.num_streams)
@@ -142,9 +139,20 @@ impl ManifoldHyperConnectConfig {
             .num_streams
             .checked_mul(2)
             .ok_or_else(|| Error::Invalid("ManifoldHyperConnect: 2 * num_streams overflow".into()))?;
-        let _ = n2
+        let out_dim = n2
             .checked_add(two_n)
             .ok_or_else(|| Error::Invalid("ManifoldHyperConnect: routing projection size overflow".into()))?;
+        if let Some(fd) = self.feature_dim {
+            if fd == 0 {
+                return Err(Error::Invalid("ManifoldHyperConnect: feature_dim must be >= 1".into()));
+            }
+            let in_dim = self.num_streams.checked_mul(fd).ok_or_else(|| {
+                Error::Invalid("ManifoldHyperConnect: num_streams * feature_dim overflow".into())
+            })?;
+            let _ = out_dim.checked_mul(in_dim).ok_or_else(|| {
+                Error::Invalid("ManifoldHyperConnect: dynamic router weight size overflow".into())
+            })?;
+        }
         Ok(())
     }
 }
@@ -283,11 +291,15 @@ impl ManifoldHyperConnect {
                         dr.norm.dim()
                     )));
                 }
-                if dr.proj.weight.dims() != [out_dim, in_dim] {
+                if !dr.proj.weight.dtype().is_float() || dr.proj.weight.dims() != [out_dim, in_dim] {
                     return Err(Error::Invalid(format!(
-                        "ManifoldHyperConnect: dyn.proj weight {:?} != [{out_dim}, {in_dim}]",
-                        dr.proj.weight.dims()
+                        "ManifoldHyperConnect: dyn.proj weight must be float [{out_dim}, {in_dim}], got {:?} {}",
+                        dr.proj.weight.dims(),
+                        dr.proj.weight.dtype()
                     )));
+                }
+                if dr.proj.bias.is_some() {
+                    return Err(Error::Invalid("ManifoldHyperConnect: dyn.proj must be bias-free".into()));
                 }
                 check_float_shape("ManifoldHyperConnect", "alpha_res", &dr.alpha_res, &[1])?;
                 check_float_shape("ManifoldHyperConnect", "alpha_pre", &dr.alpha_pre, &[1])?;
@@ -343,6 +355,12 @@ impl ManifoldHyperConnect {
         if x.rank() < 3 {
             return Err(Error::Invalid(format!(
                 "ManifoldHyperConnect::collapse_streams: expected rank >= 3 [B, N, ...], got {:?}",
+                x.dims()
+            )));
+        }
+        if x.dims()[1] == 0 {
+            return Err(Error::Invalid(format!(
+                "ManifoldHyperConnect::collapse_streams: num_streams must be >= 1, got {:?}",
                 x.dims()
             )));
         }
@@ -436,11 +454,15 @@ impl ManifoldHyperConnect {
         let pooled = match x.dims() {
             [_, _, d] if *d == fd => x.reshape([b, n * fd])?,
             [_, _, t, d] if *t >= 1 && *d == fd => folo_core::with_autocast(false, || -> Result<Tensor> {
-                Ok(match_dtype(x, DType::F32)?.mean(2, false)?.reshape([b, n * fd])?)
+                Ok(x.reduce_sum_as(2, false, DType::F32)?
+                    .mul_scalar(1.0 / *t as f32)?
+                    .reshape([b, n * fd])?)
             })?,
             [_, _, c, h, w] if *c == fd && *h >= 1 && *w >= 1 => {
                 folo_core::with_autocast(false, || -> Result<Tensor> {
-                    Ok(match_dtype(x, DType::F32)?.mean([3, 4], false)?.reshape([b, n * fd])?)
+                    Ok(x.reduce_sum_as([3, 4], false, DType::F32)?
+                        .mul_scalar(1.0 / (*h * *w) as f32)?
+                        .reshape([b, n * fd])?)
                 })?
             }
             dims => {
@@ -450,6 +472,33 @@ impl ManifoldHyperConnect {
             }
         };
         Ok(Some(pooled))
+    }
+
+    fn validate_routing_weights(&self, op: &str, b: usize, weights: &RoutingWeights) -> Result<()> {
+        let n = self.config.num_streams;
+        for (name, t, tail) in [
+            ("h_res", &weights.h_res, [n, n]),
+            ("h_pre", &weights.h_pre, [1, n]),
+            ("h_post", &weights.h_post, [n, 1]),
+        ] {
+            if !t.dtype().is_float() {
+                return Err(Error::Invalid(format!(
+                    "{op}: weights.{name} must be floating-point, got {}",
+                    t.dtype()
+                )));
+            }
+            let ok = t.dims() == [1, tail[0], tail[1]] || t.dims() == [b, tail[0], tail[1]];
+            if !ok {
+                return Err(Error::Invalid(format!(
+                    "{op}: weights.{name} shape {:?} must be [1|{}, {}, {}]",
+                    t.dims(),
+                    b,
+                    tail[0],
+                    tail[1]
+                )));
+            }
+        }
+        Ok(())
     }
 
     /// Compute routing weights for a 3-D `[B, N, D]`, 4-D token `[B, N, T, D]`, or 5-D spatial
@@ -485,14 +534,23 @@ impl ManifoldHyperConnect {
     /// Aggregate `N` streams `[B, N, ...]` into a single branch input `[B, ...]` using `weights.h_pre`.
     pub fn read(&self, x: &Tensor, weights: &RoutingWeights) -> Result<Tensor> {
         let (b, rest) = self.validate_streams("ManifoldHyperConnect::read", x)?;
+        self.validate_routing_weights("ManifoldHyperConnect::read", b, weights)?;
         let n = self.config.num_streams;
+        let x_f32_flat = folo_core::with_autocast(false, || -> Result<Tensor> {
+            Ok(match_dtype(x, DType::F32)?.reshape([b, n, rest])?)
+        })?;
+        self.read_from_flat(x, &x_f32_flat, weights)
+    }
+
+    fn read_from_flat(&self, x: &Tensor, x_f32_flat: &Tensor, weights: &RoutingWeights) -> Result<Tensor> {
+        let b = x.dims()[0];
         let mut out_dims = Vec::with_capacity(x.rank() - 1);
         out_dims.push(b);
         out_dims.extend_from_slice(&x.dims()[2..]);
         let dt = x.dtype();
         let y = folo_core::with_autocast(false, || -> Result<Tensor> {
-            let x_flat = match_dtype(x, DType::F32)?.reshape([b, n, rest])?;
-            Ok(weights.h_pre.matmul(&x_flat)?.reshape(Shape::from(out_dims))?)
+            let h_pre = match_dtype(&weights.h_pre, DType::F32)?;
+            Ok(h_pre.matmul(x_f32_flat)?.reshape(Shape::from(out_dims))?)
         })?;
         match_dtype(&y, dt)
     }
@@ -500,7 +558,29 @@ impl ManifoldHyperConnect {
     /// Mix `N` streams `[B, N, ...]` via `H_res @ X` and write `branch_out` (`[B, ...]`) via `H_post`.
     pub fn mix_and_write(&self, x: &Tensor, branch_out: &Tensor, weights: &RoutingWeights) -> Result<Tensor> {
         let (b, rest) = self.validate_streams("ManifoldHyperConnect::mix_and_write", x)?;
+        self.validate_routing_weights("ManifoldHyperConnect::mix_and_write", b, weights)?;
         let n = self.config.num_streams;
+        let x_f32_flat = folo_core::with_autocast(false, || -> Result<Tensor> {
+            Ok(match_dtype(x, DType::F32)?.reshape([b, n, rest])?)
+        })?;
+        self.mix_and_write_from_flat(x, &x_f32_flat, rest, branch_out, weights)
+    }
+
+    fn mix_and_write_from_flat(
+        &self,
+        x: &Tensor,
+        x_f32_flat: &Tensor,
+        rest: usize,
+        branch_out: &Tensor,
+        weights: &RoutingWeights,
+    ) -> Result<Tensor> {
+        let b = x.dims()[0];
+        if !branch_out.dtype().is_float() {
+            return Err(Error::Invalid(format!(
+                "ManifoldHyperConnect::mix_and_write: branch_out must be floating-point, got {}",
+                branch_out.dtype()
+            )));
+        }
         let mut expected_branch = Vec::with_capacity(x.rank() - 1);
         expected_branch.push(b);
         expected_branch.extend_from_slice(&x.dims()[2..]);
@@ -512,10 +592,11 @@ impl ManifoldHyperConnect {
         }
         let dt = x.dtype();
         let y = folo_core::with_autocast(false, || -> Result<Tensor> {
-            let x_flat = match_dtype(x, DType::F32)?.reshape([b, n, rest])?;
+            let h_res = match_dtype(&weights.h_res, DType::F32)?;
+            let h_post = match_dtype(&weights.h_post, DType::F32)?;
             let b_flat = match_dtype(branch_out, DType::F32)?.reshape([b, 1, rest])?;
-            let mixed = weights.h_res.matmul(&x_flat)?;
-            let written = weights.h_post.mul(&b_flat)?;
+            let mixed = h_res.matmul(x_f32_flat)?;
+            let written = h_post.mul(&b_flat)?;
             Ok(mixed.add(&written)?.reshape(x.shape())?)
         })?;
         match_dtype(&y, dt)
@@ -536,14 +617,22 @@ impl ManifoldHyperConnect {
 
     /// Run a full hyper-connected residual block on `[B, N, ...]`:
     /// `x_in = H_pre @ X`, `y = branch(&x_in)`, `X_out = H_res @ X + H_post * y`.
+    ///
+    /// Shares a single `F32` view of `x` across read and residual mixing to avoid duplicate AMP copies.
     pub fn forward_with<F>(&self, x: &Tensor, branch: F) -> Result<Tensor>
     where
         F: FnOnce(&Tensor) -> Result<Tensor>,
     {
-        let weights = self.routing_weights(x)?;
-        let x_in = self.read(x, &weights)?;
+        let (b, rest) = self.validate_streams("ManifoldHyperConnect::forward_with", x)?;
+        let n = self.config.num_streams;
+        let pooled = self.pool_for_routing("ManifoldHyperConnect::forward_with", x)?;
+        let weights = self.routing_weights_from_pooled(pooled)?;
+        let x_f32_flat = folo_core::with_autocast(false, || -> Result<Tensor> {
+            Ok(match_dtype(x, DType::F32)?.reshape([b, n, rest])?)
+        })?;
+        let x_in = self.read_from_flat(x, &x_f32_flat, &weights)?;
         let branch_out = branch(&x_in)?;
-        self.mix_and_write(x, &branch_out, &weights)
+        self.mix_and_write_from_flat(x, &x_f32_flat, rest, &branch_out, &weights)
     }
 
     /// Run a full hyper-connected residual block on a 5-D spatial stream tensor `[B, N, C, H, W]`.
