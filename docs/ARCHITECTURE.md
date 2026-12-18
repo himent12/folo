@@ -247,9 +247,9 @@ Paths are under `crates/` unless they start with `web/`, `apps/` or `site/`. Eac
 ### folo-core
 The tensor engine: `Tensor` is a cheap `Arc` handle over shared storage plus a `Layout`; views do not copy; ops return
 `Result` with errors that name the op and both shapes. Kernels sit behind the `Backend` trait, and the CPU backend
-(BLIS-style GEMM with 4× K-unrolled `2×16`/`4×16`/`6×16` AVX2/FMA micro-kernels and fused epilogues, im2col-free
+(BLIS-style GEMM with 4× K-unrolled `2×16`/`4×16`/`6×16` AVX2/FMA and runtime-dispatched `6×32` AVX-512F twin-column micro-kernels with fused epilogues, im2col-free
 convolution, AVX2 + Wasm SIMD128 Winograd F(2×2, 3×3) and F(4×4, 3×3) for 3×3 inference convs, int8 `q8/` inference
-convs, AVX2 and Wasm SIMD128 elementwise / depthwise plus AVX2 softmax / pooling / upsampling / reduction / transpose
+convs, AVX2 + Wasm SIMD128 elementwise and depthwise kernels, pure AVX-512F 16-wide elementwise / binary / conditioned AdaGN-FiLM-GELU & LayerNorm kernels (x86-64), plus AVX2 softmax / pooling / upsampling / reduction / transpose
 and F16C cast kernels, a two-level TLS + shared buffer cache, a dedicated rayon pool)
 is built in. Autograd is define-by-run with dense slot-indexed reverse traversal and `Grads` keyed by tensor id;
 `autocast` adds f16 mixed precision on backends that compute in f16.
@@ -273,7 +273,7 @@ The wgpu backend ([GPU.md](GPU.md)).
   tiled transpose / branchless `vec4` `f16 ↔ f32` cast, ceiling-division split-K reductions, online softmax (single
   global read for rows `≤ 1024`, register-cached small-`D` columns; 1-barrier 32-wide subgroup reductions natively with
   a portable shared-memory fallback), workgroup-parallel bitonic/selection top-k, value-only inference max pooling,
-  native f16 `avg_pool2d` and backward, `2×2` `vec4` upsample, concat, fused detection/distillation losses, and grouped
+  native f16 `avg_pool2d` and backward, `2×2` `vec4` upsample, concat, zero-subgroup WebGPU-portable single-dispatch `adagn_act` (6 buffers) and `qk_rmsnorm_rope2d` (7 buffers), fused detection/distillation losses, and grouped
   Muon / multi-tensor optimizer updates. Each kernel is tested against the CPU reference. f16 storage and compute when
   the adapter supports `shader-f16`, with f32 accumulation.
 - `folo_gpu::GpuBackend` implements folo-core's `Backend`: `folo_gpu::init()` registers the default adapter as
@@ -292,10 +292,13 @@ Layers and training utilities ([NN.md](NN.md)).
   `backbone.stem.conv.weight`), `train()` / `eval()` mode, a submodule visitor, `to_device()` (in place, identities
   kept; optimizers and EMAs have their own `to_device`); `Forward` adds `forward` for one-in, one-out layers.
 - Layers: `Conv2d` (groups, stride, padding, dilation), `BatchNorm2d` (running stats, momentum; fused into the conv
-  for inference), `Linear`, activations (SiLU, ReLU, LeakyReLU, Sigmoid, Hardswish, ...), `MaxPool2d`, `Upsample`
-  (nearest), `Concat`, `Sequential`.
+  for inference), `Linear`, `GroupNorm`, `LayerNorm`, `RmsNorm`, `MultiHeadAttention`, `DiffMultiHeadAttention`,
+  `ManifoldHyperConnect` (`sinkhorn_birkhoff`), `LoopedStepModulator`, `RoPE2d`, activations (SiLU, GELU, ReLU,
+  LeakyReLU, Sigmoid, Hardswish, ...), `MaxPool2d`, `Upsample` (nearest), `Concat`, `Sequential`.
 - Init: Kaiming / Xavier uniform / normal, seeded. Optimizers: SGD (momentum, Nesterov, weight decay), AdamW and
-  MuSGD, with parameter groups (no decay for BN and bias) and non-FMA AVX2 CPU vector kernels (`optim/simd/`).
+  MuSGD (with opt-in `NorMuon` neuron-wise second-moment normalization and `ParamGroup::cautious` sign-agreement masking), with
+  parameter groups (no decay for BN, norm/router/lambda weights, and bias) and non-FMA AVX2 CPU vector kernels
+  (`optim/simd/`).
   Schedules: warmup + linear, cosine, WSD or cosine-with-restarts decay; EMA of weights.
 - `.folo` weight files ([FORMAT.md](FORMAT.md)): a safetensors-compatible layout (u64 header length, JSON header, raw
   little-endian tensor data) with a `__metadata__` block holding the model config, class names and training info, so
@@ -321,9 +324,11 @@ The data pipeline ([DATA.md](DATA.md): formats, augmentation parameters, determi
 ### folo-vision
 The detector ([VISION.md](VISION.md) for the implementation, [MODEL.md](MODEL.md) for the normative spec). A CSP-style
 backbone, SPPF, C2PSA, a PAN-FPN neck and an anchor-free decoupled head on strides 8 / 16 / 32, per scale
-`n/s/m/l/x` (plus FOLO v2-Iso in `model/v2/`); `head = "o2o"` adds the NMS-free one-to-one branch. The loss is TAL +
-BCE + CIoU + DFL (plus optional distillation in `loss/distill/`), on folo-core ops on the CPU and as folo-gpu kernels
-on a GPU. Box ops, NMS, box fusion, the optional [DFL-Rank scorer](notes/rank-decoder.md)
+`n/s/m/l/x` (plus FOLO v2-Iso in `model/v2/` with opt-in `v2_plus`, `v2_iou_head`, `LoopedFdrHead`, and
+`BirkhoffNeckMix`); `head = "o2o"` adds the NMS-free one-to-one branch. The loss is TAL (with opt-in STAL tiny-object
+rescue) + BCE + CIoU/RPIoU + DFL (plus opt-in GO-LSD and distillation in `loss/distill/`), on folo-core ops on the CPU
+and as folo-gpu kernels on a GPU. Box ops, NMS, box fusion (`vote`, `dfl`, `sebf`, and exact 2-Wasserstein `w2`), the
+optional [DFL-Rank scorer](notes/rank-decoder.md)
 (`nms/`, `fusion/`, `fusion/rank/`) and metrics work on plain slices
 ([METRICS.md](METRICS.md) defines mAP). The `Trainer` runs MODEL.md §8 end to end and reports through docs/API.md's
 event types; the `Predictor` evaluates the head candidate-first on both devices; `export::onnx` writes an opset-17
@@ -331,10 +336,12 @@ graph that mirrors `forward`.
 
 ### folo-world
 Action-conditioned flow-matching world models ([WORLD.md](WORLD.md)), built as a sibling to `folo-vision` (no dependency
-on `folo-vision` or any service crate). `FlowWorldModel` is a 4-level AdaGN UNet with 2-D RoPE QK-RMSNorm bottleneck
-attention, sinusoidal flow-time (`t`) and context-noise (`tau`) conditioning, discrete/continuous action encoders,
-Rectified-Flow x1-residual output, optional ConvGRU `SpatialMemoryCell` or DeltaNet `DeltaMemoryCell` recurrent bottleneck memory, optional symlog
-reward & done heads, and optional activation checkpointing. `FlowObjective` implements Linear Rectified Flow with
+on `folo-vision` or any service crate). `FlowWorldModel` (4-level AdaGN UNet, routing eligible GroupNorm/AdaGN blocks through hardware-aware `folo_gpu::group_norm_film_act` during GPU inference) and `DiTWorldModel` (patchified DiT with
+opt-in `diff_attn`, `mhc_streams`, and `loop_steps`) provide 2-D RoPE QK-RMSNorm attention (using hardware-aware
+`folo_gpu::qk_rmsnorm_rope2d` during GPU inference), sinusoidal flow-time (`t`) and context-noise
+(`tau`) conditioning, discrete/continuous action encoders, Rectified-Flow x1-residual output, optional ConvGRU
+`SpatialMemoryCell` or DeltaNet `DeltaMemoryCell` recurrent bottleneck memory, optional symlog reward & done heads, and
+optional activation checkpointing. `FlowObjective` implements Linear Rectified Flow with
 logit-normal time sampling, context noise augmentation, CFG action dropout, shortcut distillation, and Split-MeanFlow interval-splitting consistency. `sampler` (Euler / UniPc2 / Midpoint / Heun) and
 `RolloutEngine` run zero-upload GPU inference compiled into `folo_gpu::ForwardPlans::run_many` with O(1) counterfactual
 state branching (including recurrent memory state); the inference & byte-loading path compiles cleanly to
@@ -347,12 +354,15 @@ Unified Vision + World models ([OMNI.md](OMNI.md)): `FoloOmniModel` and `LatentO
 `folo-world` Rectified Flow dynamics inside a single pure GroupNorm + SiLU architecture (`wasm32`-clean, no service
 dependencies). A shared `OmniPerceptionEncoder` + `OmniNeck` (`SPD-P2 -> P3`) feeds `OmniDetectHead` (`HeadOutputV2`,
 optional `iou_head` and `PeakSuppress` O2O) and the zero-init Vision → World `ObjectPriorInjector` into the 4-level
-AdaGN + 2-D RoPE `OmniDynamicsCore` (with optional `SpatialMemoryCell` and object-grounded `OmniRewardDoneHead`). In
+AdaGN + 2-D RoPE `OmniDynamicsCore` (with opt-in `DiffBottleneckAttnBlock`, hardware-aware `folo_gpu::group_norm_film_act` /
+`folo_gpu::qk_rmsnorm_rope2d` GPU inference, `SpatialMemoryCell`, and object-grounded `OmniRewardDoneHead`). In
 the reverse direction, `FuturePyramidAdapter` projects the dynamics bottleneck into a 3-scale `FuturePyramid` decoded
-by `OmniDetectHead` or blended into current neck features through the zero-init `PredictiveFusionGate`. Implements
+by `OmniDetectHead` or blended into current neck features through the zero-init `PredictiveFusionGate` (with opt-in
+`bridge_loops` equilibrium relaxation and `BridgeStepModulator`). Implements
 `folo_world::WorldModel` for drop-in `RolloutEngine` interop and serialises to unified `.folo` (`folo.task = "omni"`)
-containers. On top of the models, `engine/` provides `OmniRolloutEngine` (once-per-step perception extraction compiled
-into cached `folo_gpu::ForwardPlans::run_many` plans), `TemporalDetectEngine` (GPU-plan-compiled streaming prior-fused detection with `set_emit_anticipated(false)` fast path,
+containers. On top of the models, `engine/` provides `OmniRolloutEngine` (once-per-step perception extraction, two-lane
+GPU opposite-noise execution, compiled into cached `folo_gpu::ForwardPlans::run_many` plans), `TemporalDetectEngine`
+(GPU-plan-compiled streaming prior-fused detection with `set_emit_anticipated(false)` fast path,
 O(1)-forked `anticipate`, and opt-in `cut_guard` auto-reset via `StreamCutGuard`), `OmniReflexRunner` (zero-dynamics
 60+ Hz System-1 reflex runner with opt-in `StreamCutGuard` and `observe_external_frame`), `BatchedOmniRolloutEngine`
 (`B`-branch counterfactual rollouts with on-device `select_branches`, 100% plan replays, and single-pass batched
@@ -360,9 +370,10 @@ O(1)-forked `anticipate`, and opt-in `cut_guard` auto-reset via `StreamCutGuard`
 Augmentation with crop-visibility-aware Weighted Box Fusion), `diverse_rollout` (`sample_diverse_noise`,
 `sample_diverse_futures` for variance-reduced `Antithetic` / `Orthogonal` / `AntitheticOrthogonal` multi-future
 ensembles), and `venue_adapt/` (unsupervised photometric LUT calibration and GroupNorm-affine test-time adaptation),
-`planner/` implements `OmniPlanner` and `ObjectAwareBranchScorer` for Object-Aware
-and TD-MPC2 Policy-Guided GPU MPC (`Exhaustive`, `BeamSearch`, `Cem`, `Mppi`, zero-shot goal switching, and optional
-`WorldValueHead` or `OmniActorCritic` terminal bootstrapping), `rl/` implements native DreamerV3/TD-MPC2 imagination
+`uncertainty/` provides DFL edge-spread calibration, forecast box refinement, and Information-Filter Kalman temporal
+box fusion (`kalman_fusion`), `planner/` implements `OmniPlanner` and `ObjectAwareBranchScorer` for
+Object-Aware and TD-MPC2 Policy-Guided GPU MPC (`Exhaustive`, `BeamSearch`, `Cem`, `Mppi` with opt-in QMC Halton
+action sampling, zero-shot goal switching, and optional `WorldValueHead` or `OmniActorCritic` terminal bootstrapping), `rl/` implements native DreamerV3/TD-MPC2 imagination
 Actor-Critic RL (`OmniRlTrainer` and Dyna collection), direct fitting from recorded motion and rewards
 (`OmniActorCritic::fit_from_motion`), and `.folo` `folo.task = "omni-rl"` persistence,
 and `train/` implements pixel-space and latent-space (`WorldVae`) `OmniTrainer` with `OmniObjectiveConfig::sota()`,
