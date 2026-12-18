@@ -438,3 +438,106 @@ fn adaptive_pair_uses_one_more_pass_on_each_untrained_image() {
     assert!(a.detections.iter().any(|(_, ds)| !ds.is_empty()));
     assert_eq!(a.detections, b.detections);
 }
+
+#[test]
+fn v2_iou_head_gpu_validation_uses_pairs_and_matches_serial() {
+    let Some(dev) = gpu() else { return };
+    let cfg = SyntheticConfig {
+        images: 6,
+        classes: vec!["circle".into(), "square".into()],
+        imgsz: 64,
+        seed: 2316,
+        val_fraction: 0.0,
+        grain: 12.0,
+        ..SyntheticConfig::default()
+    };
+    let ds: Arc<dyn Dataset> = Arc::new(SyntheticDataset::new(cfg, Split::Train).unwrap());
+    let v2_cfg = crate::model::v2::FoloV2Config::new("n", 2)
+        .unwrap()
+        .with_plus(true)
+        .with_iou_head(true)
+        .with_fdr_loops(1)
+        .with_mhc_neck(true);
+    let mut gpu_model = FoloV2Model::with_rng(v2_cfg, &mut folo_core::rng::Rng::seed(2316)).unwrap();
+    // Give each class distinct head biases so GPU/CPU score ties cannot flip NMS sort order, and
+    // raise P5 so its 4 anchors (8 pairs <= pair_capacity) survive conf = 0.08 with non-empty
+    // detections on Outputs::Pairs, while P3+P4 (~0.05..0.07) still overflow at conf = 0.001.
+    for (lvl, vals) in [(0, [-4.65f32, -5.25]), (1, [-4.55, -5.15]), (2, [0.5, -0.5])] {
+        if let Some(bias) = &gpu_model.head.levels[lvl].cls_branch.out.bias {
+            let _g = folo_core::no_grad();
+            bias.copy_from(&folo_core::Tensor::from_slice(&vals, [2]).unwrap()).unwrap();
+        }
+    }
+    gpu_model.to_device(dev).unwrap();
+    gpu_model.fuse().unwrap();
+    gpu_model.eval();
+
+    let mut vc = ValConfig { samples: 0, keep_detections: true, workers: 0, ..ValConfig::new(64, 3) };
+    vc.nms.iou = 0.78;
+    vc.nms.fusion = BoxFusion::W2;
+    let dtype = gpu_model.dtype();
+    for (conf, want_pairs) in [(0.08f32, 6usize), (0.001f32, 0usize)] {
+        vc.nms.conf = conf;
+        let (gpu_res, gpu_pairs) = validate_counted_inner(ValModel::V2(&gpu_model), ds.clone(), &vc).unwrap();
+        assert_eq!(gpu_pairs, want_pairs, "conf={conf}: expected {want_pairs} Outputs::Pairs images");
+
+        let loader = DataLoader::new(
+            ds.clone(),
+            LoaderConfig { workers: 0, u8_images: true, ..LoaderConfig::val(3, 64) },
+        )
+        .unwrap();
+        let mut expected = Vec::new();
+        for batch in loader.epoch(0) {
+            let mut batch = batch.unwrap();
+            let x = batch_tensor(&mut batch, dev, dtype).unwrap();
+            let out = {
+                let _g = folo_core::no_grad();
+                gpu_model.forward(&x).unwrap()
+            };
+            let head = out.clone().into_head_output();
+            let aux = head.dfl_aux_outputs(&vc.nms).unwrap().download().unwrap();
+            let decoded = out.decode_images(vc.iou_alpha).unwrap();
+            for (i, meta) in batch.meta.iter().enumerate() {
+                let (boxes, scores) = &decoded[i];
+                let mut dets = crate::nms::postprocess_with_inputs(
+                    boxes,
+                    scores,
+                    aux.inputs(i),
+                    head.num_classes,
+                    &vc.nms,
+                    head.mode,
+                );
+                for d in &mut dets {
+                    d.bbox = unmap_box(meta, &d.bbox);
+                }
+                expected.push((meta.index, dets));
+            }
+        }
+        assert_eq!(gpu_res.detections.len(), expected.len());
+        assert!(
+            gpu_res.detections.iter().any(|(_, d)| !d.is_empty()),
+            "conf={conf}: expected at least one non-empty detection"
+        );
+        for ((gi, gd), (ei, ed)) in gpu_res.detections.iter().zip(&expected) {
+            assert_eq!(gi, ei);
+            assert_eq!(gd.len(), ed.len(), "conf={conf} image {gi}: len mismatch");
+            for (idx, (a, b)) in gd.iter().zip(ed).enumerate() {
+                assert_eq!(a.class, b.class, "conf={conf} image {gi} det {idx}: gpu={a:?} cpu={b:?}");
+                assert!((a.score - b.score).abs() < 1e-5, "score {} vs {}", a.score, b.score);
+                for (ca, cb) in [
+                    (a.bbox.x1, b.bbox.x1),
+                    (a.bbox.y1, b.bbox.y1),
+                    (a.bbox.x2, b.bbox.x2),
+                    (a.bbox.y2, b.bbox.y2),
+                ] {
+                    assert!(
+                        (ca - cb).abs() < 1e-4,
+                        "conf={conf} image {gi}: bbox {:?} vs {:?}",
+                        a.bbox,
+                        b.bbox
+                    );
+                }
+            }
+        }
+    }
+}
