@@ -742,12 +742,13 @@ Implementation: `folo_vision::assign` (`assign`, `TalConfig` with these defaults
 **STAL (Small-Target-Aware Label Assignment, opt-in `loss.tal.stal_min_px > 0`, default `0.0`).** Ground-truth objects
 with geometric scale `s_g = sqrt(w · h) < stal_min_px` (e.g. `16.0` px) can fall strictly between anchor centres or have
 zero CIoU overlap with initial predictions, receiving zero positive gradients under standard TAL. When `stal_min_px > 0`,
-such tiny targets use a scale-aware NWD similarity `u(g, a) = max(u_base(g, a), NWD_C(g, pd_a))`
-(with `C = clamp(max(stal_min_px, 8.0), 8.0, 24.0)`), backfill up to `k_min = min(topk, 4)` nearest anchors by center
-distance when fewer than `k_min` anchors lie inside the candidate box, and run a post-conflict rescue pass ensuring every
-tiny target retains at least `min(k_min, topk2)` positive anchors (breaking ties by nearest anchor and flooring
-`t[a] >= 0.1` on rescued anchors). When `stal_min_px > 0`, `detection_loss` routes through the host assigner
-(`assign_batch`) so grid-indexed and general assignment match bit-for-bit.
+such tiny targets (requiring finite positive-area boxes) use a scale-aware NWD similarity
+`u(g, a) = max(u_base(g, a), NWD_C(g, pd_a))` (with `C = max(0.8 · stal_min_px, 4.0)`), backfill up to
+`k_min = min(topk, topk2.unwrap_or(2).min(2))` (`2` for `o2m`, `1` for `o2o`) nearest anchors by center distance when
+fewer than `k_min` anchors lie inside the candidate box, and run a post-conflict rescue pass that fills any deficit up
+to `k_min` from unassigned anchors or donors above their minimum match count (widening across all anchors if needed,
+breaking ties by nearest anchor, and flooring `t[a] >= 0.1` on rescued anchors). When `stal_min_px > 0`, `detection_loss`
+routes through the host assigner (`assign_batch`) so grid-indexed and general assignment match bit-for-bit.
 
 ### 7.4 Terms
 Over the whole batch (all images, all anchors, all classes):
@@ -1639,8 +1640,8 @@ Developed strictly on the 5,000-image `train2017` `train-dev` split (both `folo-
   cx* = Σ α_{x,i} · cx_i,    σ_x* = Σ α_{x,i} · σ_{x,i},    w* = √12 · σ_x*
   cy* = Σ α_{y,i} · cy_i,    σ_y* = Σ α_{y,i} · σ_{y,i},    h* = √12 · σ_y*
   ```
-  weighted per axis by `s_i · IoU(b_k, b_i)²` times the harmonic mean of the axis's two DFL edge precisions
-  `2·π_lo·π_hi / (π_lo + π_hi)` when DFL side precisions are available. Standalone helpers (`GaussianBox`,
+  weighted per axis by `s_i · exp(−W₂(b_k, b_i) / max(√area(b_k), 1.0))` times the harmonic mean of the axis's two DFL
+  edge precisions `2·π_lo·π_hi / (π_lo + π_hi)` when DFL side precisions are available. Standalone helpers (`GaussianBox`,
   `w2_squared_distance`, `w2_distance`, `w2_barycenter`, `w2_barycenter_precision`, `fuse_boxes_w2`) are also exposed
   under `folo_vision::fusion::wasserstein`.
 - **`--score dfl-cgr` / `--score dfl-cgr-diou` (Confidence-Gated Repulsion):** keeps `dfl-repulse`'s calibrated initial logit `z_k^(0)` and

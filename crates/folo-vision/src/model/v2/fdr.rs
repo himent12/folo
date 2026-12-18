@@ -108,7 +108,9 @@ pub fn fdr_summary(box_logits: &Tensor, reg_max: usize, bins_norm: &Tensor) -> R
     let log_p = l5.log_softmax(2)?;
     let dist_norm = p.mul(bins_norm)?.sum(2, false)?;
     let inv_log_r = -1.0f32 / (reg_max as f32).ln();
-    let ent_norm = p.mul(&log_p)?.sum(2, false)?.mul_scalar(inv_log_r)?;
+    let zeros = Tensor::zeros_like(&p)?;
+    let safe_log_p = p.gt_scalar(0.0)?.where_cond(&log_p, &zeros)?;
+    let ent_norm = p.mul(&safe_log_p)?.sum(2, false)?.mul_scalar(inv_log_r)?;
     Ok(Tensor::cat(&[&dist_norm, &ent_norm], 1)?)
 }
 
@@ -181,7 +183,7 @@ impl LoopedFdrHead {
         })
     }
 
-    fn bins_on(&self, dev: Device) -> Result<Tensor> {
+    pub(crate) fn bins_on(&self, dev: Device) -> Result<Tensor> {
         {
             let guard = self.bins_cache.read().expect("bins_cache lock");
             if guard.device() == dev {
@@ -236,7 +238,9 @@ impl LoopedFdrHead {
             let d_cls = self.cls_delta.forward(&h)?;
             box_logits = Self::add_delta(&box_logits, d_box)?;
             cls_logits = Self::add_delta(&cls_logits, d_cls)?;
-            if let (Some(iou_m), Some(iou_cur)) = (&self.iou_delta, iou_logits.take()) {
+            if let Some(iou_m) = &self.iou_delta
+                && let Some(iou_cur) = iou_logits.take()
+            {
                 let d_iou = iou_m.forward(&h)?;
                 iou_logits = Some(Self::add_delta(&iou_cur, d_iou)?);
             }
@@ -256,7 +260,9 @@ impl LoopedFdrHead {
             let h = self.step_hidden(k, feat_box, &box_logits)?;
             let d_box = self.box_delta.forward(&h)?;
             box_logits = Self::add_delta(&box_logits, d_box)?;
-            if let (Some(iou_m), Some(iou_cur)) = (&self.iou_delta, iou_logits.take()) {
+            if let Some(iou_m) = &self.iou_delta
+                && let Some(iou_cur) = iou_logits.take()
+            {
                 let d_iou = iou_m.forward(&h)?;
                 iou_logits = Some(Self::add_delta(&iou_cur, d_iou)?);
             }

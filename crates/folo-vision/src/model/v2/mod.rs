@@ -380,13 +380,7 @@ impl FoloV2Model {
 
         let pad_p3 = config.fullpad.then(|| FullPadGate::new(c_g, c16, i)).transpose()?;
         let pad_p4 = config.fullpad.then(|| FullPadGate::new(c_g, c19, i)).transpose()?;
-        let mhc_mix = config
-            .mhc_neck
-            .then(|| {
-                BirkhoffNeckMix::new([c16, c19, c22], BirkhoffNeckMix::default_d_ctx([c16, c19, c22]), i)
-            })
-            .transpose()?;
-        let neck = NeckV2 {
+        let mut neck = NeckV2 {
             td4: FoloBlock::new(c9 + c6, c13, s.neck_m, c13 / 2, i),
             p2_proj: i.conv(4 * c1, c_p2, 1, 1),
             out3: FoloBlock::new(c13 + c4 + c_p2, c16, s.out3_m, c16 / 2, i),
@@ -396,7 +390,7 @@ impl FoloV2Model {
             out5: FoloBlock::new(c19 + c9, c22, s.out5_m, c22 / 2, i),
             pad_p3,
             pad_p4,
-            mhc_mix,
+            mhc_mix: None,
         };
 
         let head = LazyAlignHead::new(
@@ -410,8 +404,16 @@ impl FoloV2Model {
             config.iou_head,
             config.mal_bias_prior,
             i,
-        )?
-        .with_fdr(config.fdr_loops, i)?;
+        )?;
+        // Initialize opt-in residual wrappers after the base backbone/neck/head so enabling
+        // `mhc_neck` or `fdr_loops` leaves same-seed base weights and step-0 outputs unchanged.
+        neck.mhc_mix = config
+            .mhc_neck
+            .then(|| {
+                BirkhoffNeckMix::new([c16, c19, c22], BirkhoffNeckMix::default_d_ctx([c16, c19, c22]), i)
+            })
+            .transpose()?;
+        let head = head.with_fdr(config.fdr_loops, i)?;
         let head_mode = config.head;
         let classes = (0..config.num_classes).map(|k| format!("class{k}")).collect();
         Ok(FoloV2Model {
@@ -681,7 +683,11 @@ impl FoloV2Model {
         let (h, w) = self.check_input(x)?;
         let o2o = mode == HeadMode::O2o && self.has_o2o();
         let has_iou = self.head.has_iou_head;
-        let tensors = |f: &mut dyn FnMut(&Tensor)| crate::model::each_tensor(self, f);
+        let fdr_bins = self.head.fdr.as_ref().map(|f| f.bins_on(x.device())).transpose()?;
+        let tensors = |f: &mut dyn FnMut(&Tensor)| {
+            crate::model::each_tensor(self, f);
+            fdr_bins.iter().for_each(&mut *f);
+        };
         let sig = self.plan_signature();
         let mut out = self.plans.run(&[0, o2o as u64, has_iou as u64, sig], x, &tensors, |x| {
             let feats = self.forward_features(x)?;

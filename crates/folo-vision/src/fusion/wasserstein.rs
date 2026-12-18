@@ -102,17 +102,27 @@ pub fn w2_distance(a: &Xyxy, b: &Xyxy) -> f64 {
 /// box remains.
 pub fn w2_barycenter(boxes: &[Xyxy], weights: &[f64]) -> Option<Xyxy> {
     assert_eq!(boxes.len(), weights.len(), "w2_barycenter: boxes and weights length mismatch");
+    let max_w = boxes
+        .iter()
+        .zip(weights)
+        .filter(|(b, w)| b.is_finite() && w.is_finite() && **w > 0.0)
+        .map(|(_, &w)| w)
+        .fold(0.0f64, f64::max);
+    if max_w <= 0.0 {
+        return None;
+    }
     let (mut sum_w, mut cx, mut cy, mut sx, mut sy) = (0.0f64, 0.0, 0.0, 0.0, 0.0);
     for (b, &w) in boxes.iter().zip(weights) {
         if !b.is_finite() || !w.is_finite() || w <= 0.0 {
             continue;
         }
+        let wn = w / max_w;
         let g = GaussianBox::from_xyxy(b);
-        sum_w += w;
-        cx += w * g.cx;
-        cy += w * g.cy;
-        sx += w * g.sigma_x;
-        sy += w * g.sigma_y;
+        sum_w += wn;
+        cx += wn * g.cx;
+        cy += wn * g.cy;
+        sx += wn * g.sigma_x;
+        sy += wn * g.sigma_y;
     }
     if sum_w <= 0.0 || !sum_w.is_finite() {
         return None;
@@ -143,16 +153,44 @@ fn axis_precisions(p: [f32; 4]) -> (f64, f64) {
 pub fn w2_barycenter_precision(boxes: &[Xyxy], weights: &[f64], precisions: &[[f32; 4]]) -> Option<Xyxy> {
     assert_eq!(boxes.len(), weights.len(), "w2_barycenter_precision: boxes/weights mismatch");
     assert_eq!(boxes.len(), precisions.len(), "w2_barycenter_precision: boxes/precisions mismatch");
+    let max_w = boxes
+        .iter()
+        .zip(weights)
+        .filter(|(b, w)| b.is_finite() && w.is_finite() && **w > 0.0)
+        .map(|(_, &w)| w)
+        .fold(0.0f64, f64::max);
+    if max_w <= 0.0 {
+        return None;
+    }
+    let (mut max_wx, mut max_wy) = (0.0f64, 0.0f64);
+    for ((b, &w), &p) in boxes.iter().zip(weights).zip(precisions) {
+        if !b.is_finite() || !w.is_finite() || w <= 0.0 {
+            continue;
+        }
+        let wn = w / max_w;
+        let (px, py) = axis_precisions(p);
+        let (wx, wy) = (wn * px, wn * py);
+        if wx.is_finite() && wx > max_wx {
+            max_wx = wx;
+        }
+        if wy.is_finite() && wy > max_wy {
+            max_wy = wy;
+        }
+    }
+    if max_wx <= 0.0 || max_wy <= 0.0 {
+        return w2_barycenter(boxes, weights);
+    }
     let (mut wx_sum, mut wy_sum) = (0.0f64, 0.0f64);
     let (mut cx, mut sx, mut cy, mut sy) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
     for ((b, &w), &p) in boxes.iter().zip(weights).zip(precisions) {
         if !b.is_finite() || !w.is_finite() || w <= 0.0 {
             continue;
         }
+        let wn = w / max_w;
         let g = GaussianBox::from_xyxy(b);
         let (px, py) = axis_precisions(p);
-        let wx = w * px;
-        let wy = w * py;
+        let wx = (wn * px) / max_wx;
+        let wy = (wn * py) / max_wy;
         if wx > 0.0 && wx.is_finite() {
             wx_sum += wx;
             cx += wx * g.cx;

@@ -55,6 +55,20 @@ pub fn sinkhorn_knopp_3x3(logits: &Tensor) -> Result<Tensor> {
         let row_sum = m.sum(1, true)?.add_scalar(SINKHORN_EPS)?;
         m = m.div(&row_sum)?;
     }
+    // Exact differentiable Birkhoff marginal completion: cap row/column sums at 1 and fill any
+    // remaining nonnegative marginal deficit via a rank-1 outer product so H >= 0, H 1 = 1,
+    // H^T 1 = 1, and ||H||_2 <= 1 hold even for saturated/rank-deficient logit matrices.
+    let one = Tensor::full_with([1, 1], 1.0, DType::F32, m.device())?;
+    let row_s = m.sum(1, true)?;
+    let row_cap = row_s.gt_scalar(1.0)?.where_cond(&row_s, &one)?;
+    m = m.div(&row_cap)?;
+    let col_s = m.sum(0, true)?;
+    let col_cap = col_s.gt_scalar(1.0)?.where_cond(&col_s, &one)?;
+    m = m.div(&col_cap)?;
+    let u = one.sub(&m.sum(1, true)?)?.relu()?;
+    let v = one.sub(&m.sum(0, true)?)?.relu()?;
+    let s = u.sum_all()?.add_scalar(1e-12)?;
+    m = m.add(&u.matmul(&v)?.div(&s)?)?;
     Ok(m)
 }
 
@@ -154,7 +168,8 @@ impl BirkhoffNeckMix {
         }
         let z_stack = Tensor::cat(&[&zs[0], &zs[1], &zs[2]], 1)?; // [B, 3, d_ctx]
         let h = self.mixing_matrix()?; // [3, 3]
-        let z_mix = h.unsqueeze(0)?.broadcast_to([b, 3, 3])?.matmul(&z_stack)?; // [B, 3, d_ctx]
+        let z_mix =
+            folo_core::with_autocast(false, || h.unsqueeze(0)?.broadcast_to([b, 3, 3])?.matmul(&z_stack))?; // [B, 3, d_ctx]
 
         let mut outs = Vec::with_capacity(3);
         for (l, feat) in feats.into_iter().enumerate() {

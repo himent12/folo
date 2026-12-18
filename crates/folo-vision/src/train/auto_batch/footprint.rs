@@ -505,8 +505,27 @@ fn analyze_folo_v2_model(cfg: &FoloV2Config, imgsz: usize, amp: bool, record_con
         let film = (2 * cfg.fdr_loops * s.c_box) as u64;
         st.add_params(conv_w, biases + film, in_w.max(bx_w).max(cl_w), 0);
         for &(_, h) in &levels {
-            let act_b = mul(st.sq_bytes(s.c_box + r4, h), (cfg.fdr_loops * 2) as u64);
-            st.add_act(act_b, st.sq_bytes(s.c_box, h), st.sq_bytes(r4, h));
+            // Retained F32 tensors per loop: softmax/log_softmax/safe_log_p (`3 * r4`), summary (`8`),
+            // and F32 FiLM intermediates (`2 * c_box`).
+            let f32_loop = mul(mul3((3 * r4 + 8 + 2 * s.c_box) as u64, h as u64, h as u64), 4);
+            // Retained active-precision (F16 under AMP, F32 otherwise) conv/delta activations per loop.
+            let act_loop = st
+                .sq_bytes((s.c_box + 8) + 3 * s.c_box + r4 + cfg.num_classes + usize::from(cfg.iou_head), h);
+            let per_loop = add(f32_loop, act_loop);
+            let f32_single = mul(mul3(r4 as u64, h as u64, h as u64), 4);
+            let eval_b = add(st.sq_bytes(s.c_box + 8, h), f32_single);
+            st.add_act(
+                mul(per_loop, cfg.fdr_loops as u64),
+                eval_b,
+                f32_single.max(st.sq_bytes(cfg.num_classes, h)),
+            );
+            st.push_conv(s.c_box + 8, s.c_box, 1, 1, h);
+            st.push_conv(s.c_box, s.c_box, 3, s.c_box, h);
+            st.push_conv(s.c_box, r4, 1, 1, h);
+            st.push_conv(s.c_box, cfg.num_classes, 1, 1, h);
+            if cfg.iou_head {
+                st.push_conv(s.c_box, 1, 1, 1, h);
+            }
         }
     }
     if cfg.has_o2o() {

@@ -13,7 +13,8 @@ mod golsd;
 pub(crate) use box_loss::saeiou_box_f64;
 pub use box_loss::{ciou, inner_ciou_loss, nwd_loss, rpiou_loss, saeiou_loss, wiou_v3_loss};
 pub(crate) use dfl::crps_dfl;
-pub use golsd::{go_lsd_loss, go_lsd_loss_for_assignment};
+pub(crate) use golsd::is_valid_golsd_temp;
+pub use golsd::{GOLSD_MAX_TEMP, go_lsd_loss, go_lsd_loss_for_assignment};
 
 use folo_core::{DType, Result, Tensor};
 

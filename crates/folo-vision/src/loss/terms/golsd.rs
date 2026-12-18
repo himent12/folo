@@ -18,6 +18,16 @@ use crate::loss::BatchAssignment;
 
 const OP: &str = "go_lsd_loss";
 
+/// Maximum supported GO-LSD distillation temperature (`T² <= 1e12` stays strictly finite in `f32`).
+pub const GOLSD_MAX_TEMP: f32 = 1e6;
+
+/// Shared temperature validity check for [`crate::loss::LossConfig::validate_params`], [`go_lsd_loss`],
+/// and [`go_lsd_loss_for_assignment`].
+#[inline]
+pub(crate) fn is_valid_golsd_temp(temp: f32) -> bool {
+    temp.is_finite() && temp > 0.0 && temp <= GOLSD_MAX_TEMP
+}
+
 fn invalid(msg: impl Into<String>) -> Error {
     Error::InvalidArgument { op: OP, msg: msg.into() }
 }
@@ -51,8 +61,8 @@ pub fn go_lsd_loss(
     fg_mask: &Tensor,
     temp: f32,
 ) -> Result<Tensor> {
-    if !temp.is_finite() || temp <= 0.0 {
-        return Err(invalid(format!("temp must be finite and > 0, got {temp}")));
+    if !is_valid_golsd_temp(temp) {
+        return Err(invalid(format!("temp must be finite in (0, {GOLSD_MAX_TEMP}], got {temp}")));
     }
     let (b, ch, a) = early_box_logits.dims3().map_err(|_| {
         invalid(format!("early_box_logits {:?} must be [B, 4*reg_max, A]", early_box_logits.dims()))
@@ -130,8 +140,8 @@ pub fn go_lsd_loss_for_assignment(
     if !weight.is_finite() || weight < 0.0 {
         return Err(invalid(format!("weight must be finite and >= 0, got {weight}")));
     }
-    if !temp.is_finite() || temp <= 0.0 {
-        return Err(invalid(format!("temp must be finite and > 0, got {temp}")));
+    if !is_valid_golsd_temp(temp) {
+        return Err(invalid(format!("temp must be finite in (0, {GOLSD_MAX_TEMP}], got {temp}")));
     }
     if reg_max < 2 {
         return Err(invalid(format!("reg_max must be >= 2, got {reg_max}")));
@@ -153,8 +163,23 @@ pub fn go_lsd_loss_for_assignment(
             asg.batch, asg.num_anchors
         )));
     }
-    let early = as_f32(early_box_logits)?;
     let n_fg = asg.num_fg();
+    if asg.image.len() != n_fg || asg.score.len() != n_fg {
+        return Err(invalid(format!(
+            "assignment slice lengths (anchor={}, image={}, score={}) mismatch",
+            n_fg,
+            asg.image.len(),
+            asg.score.len()
+        )));
+    }
+    if final_box_logits_detached.device() != early_box_logits.device() {
+        return Err(invalid(format!(
+            "early_box_logits ({:?}) and final_box_logits_detached ({:?}) are on different devices",
+            early_box_logits.device(),
+            final_box_logits_detached.device()
+        )));
+    }
+    let early = as_f32(early_box_logits)?;
     if n_fg == 0 || weight == 0.0 {
         return zero_connected(&early);
     }

@@ -22,8 +22,8 @@ pub use distill::{
     gt_verify_weights_cpu,
 };
 pub use terms::{
-    ciou, go_lsd_loss, go_lsd_loss_for_assignment, inner_ciou_loss, loss_with_assignment, nwd_loss,
-    rpiou_loss, saeiou_loss, wiou_v3_loss,
+    GOLSD_MAX_TEMP, ciou, go_lsd_loss, go_lsd_loss_for_assignment, inner_ciou_loss, loss_with_assignment,
+    nwd_loss, rpiou_loss, saeiou_loss, wiou_v3_loss,
 };
 
 use crate::assign::TalConfig;
@@ -115,9 +115,23 @@ pub struct LossConfig {
     /// Weight `λ_crps >= 0` of the closed-form 1D excess CRPS term added to DFL.
     pub dfl_crps_weight: f32,
     /// Weight `λ_golsd >= 0` of GO-LSD self-distillation from final Looped-FDR logits to earlier loops (`0.0` = off).
+    #[serde(default, skip_serializing_if = "is_zero_f32")]
     pub golsd_weight: f32,
-    /// Distillation temperature `T > 0` for GO-LSD KL divergence (default `2.0`).
+    /// Distillation temperature `T` in `(0, GOLSD_MAX_TEMP]` for GO-LSD KL divergence (default `2.0`).
+    #[serde(default = "default_golsd_temp", skip_serializing_if = "is_default_golsd_temp")]
     pub golsd_temp: f32,
+}
+
+fn is_zero_f32(v: &f32) -> bool {
+    *v == 0.0
+}
+
+fn default_golsd_temp() -> f32 {
+    2.0
+}
+
+fn is_default_golsd_temp(v: &f32) -> bool {
+    *v == default_golsd_temp()
 }
 
 impl Default for LossConfig {
@@ -196,7 +210,7 @@ impl LossConfig {
             ("tal.nwd_weight", self.tal.nwd_weight, (0.0..=1.0).contains(&self.tal.nwd_weight)),
             ("tal.stal_min_px", self.tal.stal_min_px, self.tal.stal_min_px >= 0.0),
             ("golsd_weight", self.golsd_weight, self.golsd_weight >= 0.0),
-            ("golsd_temp", self.golsd_temp, self.golsd_temp > 0.0),
+            ("golsd_temp", self.golsd_temp, terms::is_valid_golsd_temp(self.golsd_temp)),
         ];
         for (name, v, ok) in checks {
             if !(v.is_finite() && ok) {

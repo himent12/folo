@@ -8,6 +8,10 @@ use serde::{Deserialize, Serialize};
 /// `G * A` above which candidate scoring runs in parallel over gts.
 const PAR_WORK: usize = 1 << 17;
 
+fn is_zero_f32(v: &f32) -> bool {
+    *v == 0.0
+}
+
 /// Assigner hyper-parameters. Defaults are `docs/MODEL.md` §7.3's.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -31,6 +35,7 @@ pub struct TalConfig {
     /// Small-Target-Aware Label Assignment (STAL) scale threshold in input pixels (`0.0` = disabled).
     /// Ground-truth boxes with `sqrt(w * h) < stal_min_px` receive NWD-backed similarity and guaranteed
     /// nearest-center fallback matches so tiny objects are never starved of positive gradients.
+    #[serde(default, skip_serializing_if = "is_zero_f32")]
     pub stal_min_px: f32,
 }
 
@@ -72,11 +77,25 @@ pub fn nwd_lambda(gt_px: &Xyxy, weight: f32) -> f32 {
     if weight <= 0.0 { 0.0 } else { weight * (-gt_px.area() / (24.0 * 24.0)).exp() }
 }
 
-/// Whether `gt_px` qualifies for Small-Target-Aware Label Assignment (`stal_min_px > 0` and
-/// `sqrt(w * h) < stal_min_px`).
+/// Whether `gt_px` qualifies for Small-Target-Aware Label Assignment (finite positive-area GT box
+/// with `stal_min_px > 0` and `sqrt(w * h) < stal_min_px`).
 #[inline]
 pub fn is_stal_small(gt_px: &Xyxy, stal_min_px: f32) -> bool {
-    stal_min_px > 0.0 && gt_px.area().sqrt() < stal_min_px
+    if !(stal_min_px.is_finite() && stal_min_px > 0.0 && gt_px.is_finite()) {
+        return false;
+    }
+    let (w, h) = (gt_px.x2 - gt_px.x1, gt_px.y2 - gt_px.y1);
+    if !(w > 0.0 && h > 0.0) {
+        return false;
+    }
+    let area = w * h;
+    area.is_finite() && area > 0.0 && area.sqrt() < stal_min_px
+}
+
+#[inline]
+fn safe_stal_score(gt: &Xyxy, pd: &Xyxy, stal_c: f32) -> f32 {
+    let s = nwd_box(gt, pd, stal_c);
+    if s.is_finite() { s.clamp(0.1, 1.0) } else { 0.1 }
 }
 
 /// Scale constant `C` for STAL's NWD similarity (`max(0.8 * stal_min_px, 4.0)`, giving `12.8` at `16 px`).
@@ -316,7 +335,7 @@ pub(crate) fn apply_stal_fallback(
     n_a: usize,
     gt_bboxes: &[Xyxy],
     pd_bbox_at: impl Fn(usize) -> Xyxy,
-    nearest_for_gt: impl Fn(usize, usize) -> Vec<u32>,
+    mut nearest_for_gt: impl FnMut(usize, usize) -> Vec<u32>,
     cfg: &TalConfig,
 ) {
     if cfg.stal_min_px <= 0.0 || n_a == 0 || gt_bboxes.is_empty() {
@@ -333,55 +352,75 @@ pub(crate) fn apply_stal_fallback(
         gt_counts[pos.gt] += 1;
         owner_slot[pos.anchor as usize] = slot;
         if is_stal_small(&gt_bboxes[pos.gt], cfg.stal_min_px) && pos.score <= 0.0 {
-            pos.score = nwd_box(&gt_bboxes[pos.gt], &pd_bbox_at(pos.anchor as usize), stal_c).clamp(0.1, 1.0);
+            pos.score = safe_stal_score(&gt_bboxes[pos.gt], &pd_bbox_at(pos.anchor as usize), stal_c);
         }
     }
     let probe_k = (min_k + 6).min(n_a);
     let mut changed = false;
-    for (g, gt) in gt_bboxes.iter().enumerate() {
-        if !is_stal_small(gt, cfg.stal_min_px) || gt_counts[g] >= min_k {
-            continue;
-        }
-        let cands = nearest_for_gt(g, probe_k);
-        for &a in &cands {
+    let fill_from_cands = |g: usize,
+                           gt: &Xyxy,
+                           cands: &[u32],
+                           resolved: &mut Vec<ResolvedPositive>,
+                           gt_counts: &mut [usize],
+                           owner_slot: &mut [usize],
+                           changed: &mut bool| {
+        // 1. Prefer unassigned nearest anchors.
+        for &a in cands {
             if gt_counts[g] >= min_k {
-                break;
+                return;
             }
             let ai = a as usize;
             if owner_slot[ai] == usize::MAX {
-                let score = nwd_box(gt, &pd_bbox_at(ai), stal_c).clamp(0.1, 1.0);
+                let score = safe_stal_score(gt, &pd_bbox_at(ai), stal_c);
                 owner_slot[ai] = resolved.len();
                 resolved.push(ResolvedPositive { anchor: a, gt: g, score });
                 gt_counts[g] += 1;
-                changed = true;
+                *changed = true;
             }
         }
-        if gt_counts[g] == 0 {
-            // Every nearby anchor was claimed by another GT: steal one nearest anchor from a multi-anchor
-            // owner (preferring a non-small GT first) so this tiny object still receives positive gradients.
-            let pick_steal = |prefer_large: bool| {
+        // 2. Fill remaining deficit by transferring nearest anchors from donors above their minimum
+        //    match count (non-small donors >= 2, small donors > min_k, then if still 0 any donor >= 2).
+        while gt_counts[g] < min_k {
+            let pick_steal = |mode: u8| {
                 cands.iter().copied().find(|&a| {
                     let slot = owner_slot[a as usize];
                     if slot == usize::MAX {
                         return false;
                     }
                     let og = resolved[slot].gt;
-                    gt_counts[og] > 1 && (!prefer_large || !is_stal_small(&gt_bboxes[og], cfg.stal_min_px))
+                    if og == g {
+                        return false;
+                    }
+                    let og_small = is_stal_small(&gt_bboxes[og], cfg.stal_min_px);
+                    match mode {
+                        0 => !og_small && gt_counts[og] > 1,
+                        1 => og_small && gt_counts[og] > min_k,
+                        _ => gt_counts[g] == 0 && gt_counts[og] > 1,
+                    }
                 })
             };
-            if let Some(a) = pick_steal(true).or_else(|| pick_steal(false)) {
-                let ai = a as usize;
-                let slot = owner_slot[ai];
-                let og = resolved[slot].gt;
-                gt_counts[og] -= 1;
-                gt_counts[g] += 1;
-                resolved[slot] = ResolvedPositive {
-                    anchor: a,
-                    gt: g,
-                    score: nwd_box(gt, &pd_bbox_at(ai), stal_c).clamp(0.1, 1.0),
-                };
-                changed = true;
-            }
+            let Some(a) = pick_steal(0).or_else(|| pick_steal(1)).or_else(|| pick_steal(2)) else {
+                break;
+            };
+            let ai = a as usize;
+            let slot = owner_slot[ai];
+            let og = resolved[slot].gt;
+            gt_counts[og] -= 1;
+            gt_counts[g] += 1;
+            resolved[slot] =
+                ResolvedPositive { anchor: a, gt: g, score: safe_stal_score(gt, &pd_bbox_at(ai), stal_c) };
+            *changed = true;
+        }
+    };
+    for (g, gt) in gt_bboxes.iter().enumerate() {
+        if !is_stal_small(gt, cfg.stal_min_px) || gt_counts[g] >= min_k {
+            continue;
+        }
+        let cands = nearest_for_gt(g, probe_k);
+        fill_from_cands(g, gt, &cands, resolved, &mut gt_counts, &mut owner_slot, &mut changed);
+        if gt_counts[g] < min_k && probe_k < n_a {
+            let wide_cands = nearest_for_gt(g, n_a);
+            fill_from_cands(g, gt, &wide_cands, resolved, &mut gt_counts, &mut owner_slot, &mut changed);
         }
     }
     if changed {

@@ -99,6 +99,21 @@ fn decode_masked_channel_major(
     }
 }
 
+fn decode_single_anchor(reg: &[f32], anchors: &Anchors, reg_max: usize, a: usize) -> Xyxy {
+    let n_a = anchors.len();
+    let d = std::array::from_fn(|side| {
+        let base = side * reg_max * n_a + a;
+        let m = (0..reg_max).map(|i| reg[base + i * n_a]).fold(f32::NEG_INFINITY, f32::max);
+        let (z, e) = (0..reg_max).fold((0.0f32, 0.0f32), |(z, e), i| {
+            let p = fast_exp(reg[base + i * n_a] - m);
+            (z + p, e + p * i as f32)
+        });
+        e / z
+    });
+    let s = anchors.strides[a];
+    dist2bbox(d, anchors.points[a]).scale(s, s)
+}
+
 #[derive(Default)]
 struct ImageFg {
     anchor: Vec<u32>,
@@ -174,12 +189,26 @@ fn score_and_collect_fg(
     }
     let mut resolved = resolve_flat_picks(n_g, flat, tal);
     if tal.stal_min_px > 0.0 {
+        let mut pts_px_cache: Option<Vec<[f32; 2]>> = None;
         apply_stal_fallback(
             &mut resolved,
             n_a,
             &gt.boxes,
-            |a| pd_px[a - min_a],
-            |g, k| stal_nearest[g].iter().copied().take(k).collect(),
+            |a| {
+                if a >= min_a && a < max_a && cand_mask[a] != 0 {
+                    pd_px[a - min_a]
+                } else {
+                    decode_single_anchor(reg, anchors, reg_max, a)
+                }
+            },
+            |g, k| {
+                if k <= stal_nearest[g].len() {
+                    stal_nearest[g][..k].to_vec()
+                } else {
+                    let pts = pts_px_cache.get_or_insert_with(|| anchors.points_px());
+                    nearest_anchors_to_center(&gt.boxes[g], pts, k)
+                }
+            },
             tal,
         );
     }

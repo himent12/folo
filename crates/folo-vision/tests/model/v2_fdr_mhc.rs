@@ -410,3 +410,130 @@ fn w2_fusion_nms_pipeline_and_tiny_trainer_end_to_end() {
     assert_eq!(saved.metadata().config.fdr_loops, Some(1));
     assert_eq!(saved.metadata().config.mhc_neck, Some(true));
 }
+
+#[test]
+fn review_regressions_birkhoff_fdr_stal_golsd_w2_serde_and_same_seed_identity() {
+    use folo_vision::fusion::wasserstein::{w2_barycenter, w2_barycenter_precision};
+    use folo_vision::model::v2::{fdr_summary, sinkhorn_knopp_3x3};
+    use folo_vision::nms::NmsKind;
+
+    // 1. Saturated rank-1 logits `[[1000, 0, 0]; 3]` still produce exact doubly-stochastic H with ||H||_2 <= 1.
+    let sat = Tensor::from_slice(&[1000.0f32, 0.0, 0.0, 1000.0, 0.0, 0.0, 1000.0, 0.0, 0.0], [3, 3]).unwrap();
+    let h = sinkhorn_knopp_3x3(&sat).unwrap().to_vec::<f32>().unwrap();
+    assert!(h.iter().all(|v| v.is_finite() && *v >= -1e-6));
+    for r in 0..3 {
+        let rs: f32 = (0..3).map(|c| h[r * 3 + c]).sum();
+        let cs: f32 = (0..3).map(|c| h[c * 3 + r]).sum();
+        assert!((rs - 1.0).abs() < 1e-4, "row {r} sum = {rs}, h = {h:?}");
+        assert!((cs - 1.0).abs() < 1e-4, "col {r} sum = {cs}, h = {h:?}");
+    }
+
+    // 2. Same-seed step-0 outputs match WITHOUT copying weights when enabling mhc_neck and fdr_loops.
+    let base = v2_model(v2_cfg("n", 4), Some(123));
+    let next = v2_model(v2_cfg("n", 4).with_mhc_neck(true).with_fdr_loops(1), Some(123));
+    base.eval();
+    next.eval();
+    let x = rand_img_tensor(1, 64, 64, 7);
+    let (yb, yn) = {
+        let _g = no_grad();
+        (base.forward(&x).unwrap(), next.forward(&x).unwrap())
+    };
+    assert_eq!(f32s(&yn.box_raw), f32s(&yb.box_raw));
+    assert_eq!(f32s(&yn.cls_raw), f32s(&yb.cls_raw));
+
+    // 3. FDR entropy zero-probability bins (`[0, -inf]` and large logit spread) stay finite in forward and backward.
+    let mut extreme = vec![0.0f32; 4 * 4];
+    extreme[1] = f32::NEG_INFINITY;
+    extreme[4] = 500.0;
+    extreme[5] = -500.0;
+    let l_ext = Tensor::from_vec(extreme, [1, 16, 1, 1]).unwrap().requires_grad_();
+    let bins = Tensor::from_slice(&[0.0f32, 1.0 / 3.0, 2.0 / 3.0, 1.0], [1, 1, 4, 1, 1]).unwrap();
+    let sum = fdr_summary(&l_ext, 4, &bins).unwrap();
+    let sv = sum.to_vec::<f32>().unwrap();
+    assert!(sv.iter().all(|v| v.is_finite()), "fdr_summary produced non-finite: {sv:?}");
+    let g_ext = sum.sum_all().unwrap().backward().unwrap();
+    let gv = g_ext.get(&l_ext).unwrap().to_vec::<f32>().unwrap();
+    assert!(gv.iter().all(|v| v.is_finite()), "fdr_summary backward produced non-finite: {gv:?}");
+
+    // 4. LoopedFdrHead with iou_delta = None preserves Some(iou_logits) unchanged.
+    let fdr_no_iou = next.head.fdr.as_ref().unwrap();
+    assert!(fdr_no_iou.iou_delta.is_none());
+    let feat = Tensor::zeros([1, fdr_no_iou.c_box, 2, 2]);
+    let bx = Tensor::zeros([1, 4 * fdr_no_iou.reg_max, 2, 2]);
+    let cls = Tensor::zeros([1, fdr_no_iou.num_classes, 2, 2]);
+    let iou_in = Tensor::ones([1, 1, 2, 2]);
+    let (_, _, iou_out, _) =
+        fdr_no_iou.refine_level(&feat, bx.clone(), cls, Some(iou_in.clone()), false).unwrap();
+    assert!(iou_out.is_some(), "refine_level dropped Some(iou_logits) when iou_delta=None");
+    let (_, iou_out2) = fdr_no_iou.refine_box_only(&feat, bx, Some(iou_in)).unwrap();
+    assert!(iou_out2.is_some(), "refine_box_only dropped Some(iou_logits) when iou_delta=None");
+
+    // 5. Default TrainConfig / LossConfig / TalConfig serde omits stal_min_px, golsd_weight, golsd_temp.
+    let def_json = serde_json::to_value(TrainConfig::for_arch("folo2-n")).unwrap();
+    assert!(def_json["loss"].get("golsd_weight").is_none());
+    assert!(def_json["loss"].get("golsd_temp").is_none());
+    assert!(def_json["loss"]["tal"].get("stal_min_px").is_none());
+
+    // 6. GO-LSD rejects overflowing temperatures (e.g. 1e20) in both config and loss entry points.
+    let bad_loss = LossConfig { golsd_temp: 1e20, ..LossConfig::default() };
+    assert!(bad_loss.validate_params().is_err());
+    let z = Tensor::zeros([1, 16, 2]);
+    let m = Tensor::ones([1, 2]);
+    assert!(go_lsd_loss(&z, &z, &m, 1e20).is_err());
+
+    // 7. STAL rejects NaN / zero-area / inverted GT boxes and transfers 2 matches when large GT owns 3 anchors.
+    let pts = [[4.0, 4.0], [12.0, 4.0], [20.0, 4.0]];
+    let pds =
+        [Xyxy::new(0.0, 0.0, 24.0, 8.0), Xyxy::new(0.0, 0.0, 24.0, 8.0), Xyxy::new(0.0, 0.0, 24.0, 8.0)];
+    let scores = [0.95f32, 0.05, 0.95, 0.05, 0.95, 0.05];
+    let tal = TalConfig { min_box_size: 0.0, stal_min_px: 16.0, ..TalConfig::default() };
+    let bad_asg = assign(
+        &scores,
+        2,
+        &pds,
+        &pts,
+        &[Xyxy::new(f32::NAN, 0.0, 4.0, 4.0), Xyxy::new(4.0, 4.0, 4.0, 8.0), Xyxy::new(8.0, 8.0, 4.0, 4.0)],
+        &[0, 0, 1],
+        &tal,
+    );
+    assert_eq!(bad_asg.num_fg, 0, "STAL must never rescue NaN/zero-area/inverted GT boxes");
+    // Large GT (24x24, sqrt(area)=24 >= 16) owns all 3 anchors initially; tiny GT (4x4) needs 2 matches
+    // -> steals 2 while large keeps 1.
+    let pds_large =
+        [Xyxy::new(0.0, 0.0, 24.0, 24.0), Xyxy::new(0.0, 0.0, 24.0, 24.0), Xyxy::new(0.0, 0.0, 24.0, 24.0)];
+    let steal_asg = assign(
+        &scores,
+        2,
+        &pds_large,
+        &pts,
+        &[Xyxy::new(0.0, 0.0, 24.0, 24.0), Xyxy::new(2.0, 2.0, 6.0, 6.0)],
+        &[0, 1],
+        &tal,
+    );
+    let large_n =
+        steal_asg.fg_mask.iter().enumerate().filter(|&(i, &f)| f && steal_asg.target_gt[i] == 0).count();
+    let tiny_n =
+        steal_asg.fg_mask.iter().enumerate().filter(|&(i, &f)| f && steal_asg.target_gt[i] == 1).count();
+    assert_eq!(
+        (large_n, tiny_n),
+        (1, 2),
+        "tiny GT should receive full 2-match guarantee while large keeps 1"
+    );
+
+    // 8. W2 barycenter handles huge finite weights (f64::MAX / 2) without overflow, and Soft-NMS rejects W2.
+    let bx1 = Xyxy::new(90.0, 90.0, 110.0, 110.0);
+    let w_big = w2_barycenter(&[bx1], &[f64::MAX / 2.0]).unwrap();
+    assert!(
+        [w_big.x1, w_big.y1, w_big.x2, w_big.y2].iter().all(|v| v.is_finite())
+            && (w_big.x1 - 90.0).abs() < 1e-4
+            && (w_big.x2 - 110.0).abs() < 1e-4
+    );
+    let wp_big = w2_barycenter_precision(&[bx1], &[f64::MAX / 2.0], &[[10.0; 4]]).unwrap();
+    assert!(
+        [wp_big.x1, wp_big.y1, wp_big.x2, wp_big.y2].iter().all(|v| v.is_finite())
+            && (wp_big.x1 - 90.0).abs() < 1e-4
+    );
+    let bad_pred =
+        PredictConfig { nms_kind: NmsKind::SoftLinear, fusion: BoxFusion::W2, ..PredictConfig::default() };
+    assert!(Predictor::new_v2(base, bad_pred).is_err(), "Soft-NMS + BoxFusion::W2 must be rejected");
+}
