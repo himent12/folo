@@ -2,16 +2,18 @@
 //!
 //! The structure follows BLIS: operands are packed into micro-panels (`MR` rows of A, `NR` columns of B, `KC`
 //! deep), and a register-tiled micro-kernel computes an `MR x NR` block of C from one A and one B micro-panel.
-//! On x86-64 with AVX2+FMA (detected at runtime) the micro-kernel uses explicit intrinsics; elsewhere a
-//! portable kernel the compiler vectorises.
+//! On x86-64 the micro-kernels use AVX2+FMA and, for eligible pairs of column panels, AVX-512F. The runtime
+//! checks both the ISA and the matrix dimensions before dispatching them.
 //!
 //! Files: `mod.rs` holds [`Operand`], [`gemm`] / [`sgemm`] and panel packing; `blocked.rs` the blocked driver;
 //! `kernel.rs` the micro-kernels; `rows.rs` and `arows.rs` the variants reading B or A in place through row
-//! pointers; `tests.rs` the unit tests.
+//! pointers; `pair.rs` the AVX-512F twin-column micro-kernel; `tests.rs` the unit tests.
 
 mod arows;
 mod blocked;
 mod kernel;
+#[cfg(target_arch = "x86_64")]
+mod pair;
 mod rows;
 #[cfg(test)]
 mod tests;
@@ -25,6 +27,18 @@ pub(crate) use kernel::apply_bias_act_avx2;
 pub(crate) use kernel::gemm_packed_a_strided_b_serial;
 pub use kernel::{uses_avx2, uses_simd128};
 pub(crate) use rows::{ColumnMap, RowPtrs, gemm_rows};
+
+/// True if the AVX-512F twin-column micro-kernel is available and enabled.
+pub fn uses_avx512() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        pair::available()
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        false
+    }
+}
 
 /// Rows of a micro-tile.
 pub const MR: usize = 6;

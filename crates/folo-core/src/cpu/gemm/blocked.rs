@@ -336,7 +336,70 @@ fn gemm_blocked(
                 b.pack_panels(j0, j1 - j0, sb.s0 + kb, kc, pb);
                 let acc = matches!(dst, Destination::Add) || !sb.first || kb != 0;
                 let finished = sb.last && kb + kc == sb.ksz;
-                for q in 0..panels {
+                let mut q = 0;
+                #[cfg(target_arch = "x86_64")]
+                if super::pair::enabled(i1 - i0, j1 - j0, kc) {
+                    // Consume only complete pairs. The ordinary loop handles the last panel
+                    // and any partial columns, including a full panel next to a short one.
+                    let full_panels = (j1 - j0) / NR;
+                    let seed = matches!(dst, Destination::Continue);
+                    while q + 2 <= full_panels {
+                        let j = j0 + q * NR;
+                        let first = pb[q * NR * kc..].as_ptr();
+                        let second = pb[(q + 1) * NR * kc..].as_ptr();
+                        let epi = reg.filter(|_| finished);
+                        // SAFETY: both packed panels contain kc rows of NR elements. A covers
+                        // the super-block, this task owns both panels of C, and Continue only
+                        // runs with initialized C and `sb.ain.is_some()`.
+                        unsafe {
+                            let b_pair = |p| (first.add(p * NR), second.add(p * NR));
+                            let c_pair = cp.0.add(i0 * ldc + j);
+                            if let Some(ar) = sb.ain {
+                                if seed {
+                                    super::pair::run::<1, true>(
+                                        kc,
+                                        |i, mr| ar.panel(i, mr, sb.s0 + kb),
+                                        i0..i1,
+                                        b_pair,
+                                        c_pair,
+                                        ldc,
+                                        acc,
+                                        epi,
+                                    );
+                                } else {
+                                    super::pair::run::<1, false>(
+                                        kc,
+                                        |i, mr| ar.panel(i, mr, sb.s0 + kb),
+                                        i0..i1,
+                                        b_pair,
+                                        c_pair,
+                                        ldc,
+                                        acc,
+                                        epi,
+                                    );
+                                }
+                            } else {
+                                debug_assert!(!seed && i0.is_multiple_of(MR));
+                                let pa_base = sb.pa.as_ptr();
+                                super::pair::run::<MR, false>(
+                                    kc,
+                                    |i, _| {
+                                        let start = pa_base.add((i / MR) * MR * sb.ksz + kb * MR);
+                                        std::array::from_fn(|r| start.add(r))
+                                    },
+                                    i0..i1,
+                                    b_pair,
+                                    c_pair,
+                                    ldc,
+                                    acc,
+                                    epi,
+                                );
+                            }
+                        }
+                        q += 2;
+                    }
+                }
+                while q < panels {
                     let j = j0 + q * NR;
                     let nr = NR.min(j1 - j);
                     debug_assert!(
@@ -363,6 +426,7 @@ fn gemm_blocked(
                         }
                         i += MR;
                     }
+                    q += 1;
                 }
                 kb += KC;
             }
