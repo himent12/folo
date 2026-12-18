@@ -61,7 +61,7 @@ pub struct SpatialMemoryCell {
     max_horizon_steps: usize,
 }
 
-fn safe_gn_groups(channels: usize) -> usize {
+pub(super) fn safe_gn_groups(channels: usize) -> usize {
     [8, 4, 2, 1].into_iter().find(|&g| channels.is_multiple_of(g) && channels / g >= 4).unwrap_or(1)
 }
 

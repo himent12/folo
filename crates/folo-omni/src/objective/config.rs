@@ -306,6 +306,7 @@ impl OmniObjectiveConfig {
             shortcut_consistency_weight: self.shortcut_consistency_weight,
             shortcut_dt: self.shortcut_dt,
             shortcut_batch_fraction: self.shortcut_batch_fraction,
+            ..FlowObjectiveConfig::default()
         }
     }
 

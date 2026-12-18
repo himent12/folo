@@ -488,7 +488,7 @@ impl WorldPlanOptions {
             ));
         }
         let nfe_per_step = match sample_cfg.solver {
-            OdeSolver::Euler => 1,
+            OdeSolver::Euler | OdeSolver::UniPc2 => 1,
             OdeSolver::Midpoint | OdeSolver::Heun => 2,
         };
         let total_nfe = branch_work.saturating_mul(sample_cfg.num_steps).saturating_mul(nfe_per_step);

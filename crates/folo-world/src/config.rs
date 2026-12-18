@@ -251,9 +251,28 @@ fn is_zero_usize(v: &usize) -> bool {
 
 /// Upper bound on opt-in recurrent spatial memory width (`WorldModelConfig::memory_channels`).
 ///
-/// Caps the ConvGRU `3×3` gate/candidate parameter budget so malformed `.folo` metadata cannot
-/// overflow allocation arithmetic or exhaust memory before weight validation.
+/// Caps the memory cell parameter budget so malformed `.folo` metadata cannot overflow allocation
+/// arithmetic or exhaust memory before weight validation.
 pub(crate) const MAX_MEMORY_CHANNELS: usize = 512;
+
+/// Recurrent bottleneck memory architecture when [`WorldModelConfig::memory_channels`] `> 0`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MemoryKind {
+    /// 2-D convolutional GRU ([`crate::SpatialMemoryCell`], default).
+    #[default]
+    ConvGru,
+    /// Matrix-valued Gated DeltaNet + Titans/MIRAS associative spatial memory
+    /// ([`crate::DeltaMemoryCell`]).
+    DeltaNet,
+}
+
+impl MemoryKind {
+    /// True if `self` is the default [`Self::ConvGru`] mode (used to omit the field on serde).
+    pub const fn is_default(&self) -> bool {
+        matches!(self, Self::ConvGru)
+    }
+}
 
 /// Complete serialisable configuration of [`crate::FlowWorldModel`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -285,9 +304,13 @@ pub struct WorldModelConfig {
     #[serde(default, skip_serializing_if = "is_false")]
     pub latent_space: bool,
     /// Recurrent spatial bottleneck memory channels (`0` = stateless Markov; e.g. `16`, `32`, or `64`
-    /// enables a ConvGRU [`crate::SpatialMemoryCell`] at `mid.res1`).
+    /// enables a recurrent bottleneck memory cell selected by [`Self::memory_kind`]).
     #[serde(default, skip_serializing_if = "is_zero_usize")]
     pub memory_channels: usize,
+    /// Recurrent bottleneck memory architecture used when [`Self::memory_channels`] `> 0`
+    /// (`ConvGru` default; omitted on serialisation when default for full `.folo` compatibility).
+    #[serde(default, skip_serializing_if = "MemoryKind::is_default")]
+    pub memory_kind: MemoryKind,
 }
 
 impl Default for WorldModelConfig {
@@ -304,6 +327,7 @@ impl Default for WorldModelConfig {
             latent_channels: default_latent_channels(),
             latent_space: false,
             memory_channels: 0,
+            memory_kind: MemoryKind::ConvGru,
         }
     }
 }
@@ -335,6 +359,13 @@ impl WorldModelConfig {
     /// Set the recurrent spatial bottleneck memory channel count (`0` disables recurrent memory).
     pub fn with_memory_channels(mut self, channels: usize) -> Self {
         self.memory_channels = channels;
+        self
+    }
+
+    /// Select the recurrent bottleneck memory architecture ([`MemoryKind::ConvGru`] or
+    /// [`MemoryKind::DeltaNet`]). Requires `memory_channels > 0` when non-default.
+    pub fn with_memory_kind(mut self, kind: MemoryKind) -> Self {
+        self.memory_kind = kind;
         self
     }
 
@@ -378,6 +409,7 @@ impl WorldModelConfig {
             && self.latent_channels == other.latent_channels
             && self.latent_space == other.latent_space
             && self.memory_channels == other.memory_channels
+            && self.memory_kind == other.memory_kind
     }
 
     /// Validate all configuration invariants.
@@ -433,6 +465,11 @@ impl WorldModelConfig {
                     self.scale, self.memory_channels
                 )));
             }
+        } else if self.memory_kind != MemoryKind::ConvGru {
+            return Err(WorldError::Invalid(format!(
+                "WorldModelConfig: memory_kind={:?} requires memory_channels > 0 (got 0)",
+                self.memory_kind
+            )));
         }
         Ok(())
     }

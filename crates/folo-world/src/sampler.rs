@@ -1,6 +1,7 @@
 //! Device-resident Rectified Flow ODE integrators ([`OdeSolver::Euler`], [`OdeSolver::Midpoint`],
-//! [`OdeSolver::Heun`]) with optional classifier-free guidance (CFG) and zero host-to-device uploads inside
-//! the ODE loop so multi-step integration compiles into a single [`folo_gpu::ForwardPlans::run_many`] plan.
+//! [`OdeSolver::Heun`], [`OdeSolver::UniPc2`]) with optional classifier-free guidance (CFG) and zero
+//! host-to-device uploads inside the ODE loop so multi-step integration compiles into a single
+//! [`folo_gpu::ForwardPlans::run_many`] plan.
 
 mod color;
 mod endpoint;
@@ -28,6 +29,14 @@ pub enum OdeSolver {
     Midpoint,
     /// Second-order Heun predictor-corrector (`2` NFE per step).
     Heun,
+    /// Second-order variable-step Adams-Bashforth / UniPC-2 multi-step predictor (`1` NFE per step).
+    ///
+    /// Uses explicit Euler on step `0`, then reuses the previous velocity `v_{k-1}` on steps
+    /// `k >= 1` via `x_{k+1} = x_k + dt_k * (v_k + 0.5 * (dt_k / dt_{k-1}) * (v_k - v_{k-1}))`,
+    /// achieving `O(dt^2)` 2nd-order convergence on uniform and non-uniform schedules at half the
+    /// NFEs of [`Self::Midpoint`] and [`Self::Heun`].
+    #[serde(alias = "unipc", alias = "uni_pc2", alias = "ab2")]
+    UniPc2,
 }
 
 impl OdeSolver {
@@ -37,6 +46,7 @@ impl OdeSolver {
             Self::Euler => 0,
             Self::Midpoint => 1,
             Self::Heun => 2,
+            Self::UniPc2 => 3,
         }
     }
 
@@ -50,12 +60,13 @@ impl OdeSolver {
         }
     }
 
-    /// Convert to the wire [`WorldOdeSolver`] enum.
+    /// Convert to the wire [`WorldOdeSolver`] enum (`UniPc2` maps to [`WorldOdeSolver::Unknown`]).
     pub const fn to_api(self) -> WorldOdeSolver {
         match self {
             Self::Euler => WorldOdeSolver::Euler,
             Self::Midpoint => WorldOdeSolver::Midpoint,
             Self::Heun => WorldOdeSolver::Heun,
+            Self::UniPc2 => WorldOdeSolver::Unknown,
         }
     }
 }
@@ -505,6 +516,7 @@ fn integrate(
     eval: &mut impl FnMut(&Tensor, usize, f32, bool) -> Result<VelocityOutput>,
 ) -> Result<OdeEndpoint> {
     let mut x = z0.clone();
+    let mut prev: Option<(Tensor, f32)> = None;
     let mut last_reward = None;
     let mut last_done = None;
     let mut last_memory = None;
@@ -541,6 +553,23 @@ fn integrate(
                     x = x_pred;
                     out1
                 }
+            }
+            OdeSolver::UniPc2 => {
+                let out = eval(&x, stage, t0, last)?;
+                if let Some((prev_v, prev_dt)) = prev.as_ref()
+                    && *prev_dt > 0.0
+                {
+                    let ratio = dt / *prev_dt;
+                    let dv = out.velocity.sub(prev_v)?;
+                    let v_eff = out.velocity.add(&dv.mul_scalar(0.5 * ratio)?)?;
+                    x = x.add(&v_eff.mul_scalar(dt)?)?;
+                } else {
+                    x = x.add(&out.velocity.mul_scalar(dt)?)?;
+                }
+                if !last {
+                    prev = Some((out.velocity.clone(), dt));
+                }
+                out
             }
         };
         last_reward = out.reward;

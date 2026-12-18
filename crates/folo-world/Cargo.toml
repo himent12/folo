@@ -71,3 +71,7 @@ harness = false
 [[bench]]
 name = "endpoint"
 harness = false
+
+[[bench]]
+name = "deltanet_ab"
+harness = false

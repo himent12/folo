@@ -6,7 +6,7 @@ use std::str::FromStr;
 
 use serde::{Deserialize, Serialize};
 
-use crate::config::{WorldActionConfig, WorldModelConfig, WorldScale};
+use crate::config::{MemoryKind, WorldActionConfig, WorldModelConfig, WorldScale};
 use crate::error::{Result, WorldError, check_divisible_hw, check_half_open_f32, check_range_usize};
 
 /// Default SwiGLU FFN expansion ratio (`8 / 3 ≈ 2.6667`, rounded to a multiple of 8), matching a
@@ -258,6 +258,12 @@ impl DiTWorldConfig {
         self
     }
 
+    /// Select the recurrent memory architecture ([`MemoryKind::ConvGru`] or [`MemoryKind::DeltaNet`]).
+    pub fn with_memory_kind(mut self, kind: MemoryKind) -> Self {
+        self.base = self.base.with_memory_kind(kind);
+        self
+    }
+
     /// Set the maximum context noise level `tau_max` in `[0.0, 1.0]`.
     pub fn with_max_context_noise(mut self, tau_max: f32) -> Self {
         self.base = self.base.with_max_context_noise(tau_max);
@@ -410,13 +416,26 @@ impl DiTWorldConfig {
             .checked_add(d2.checked_mul(if self.base.predict_reward_done { 5 } else { 2 })?)?;
         let mem_elems = if self.base.memory_channels > 0 {
             let m = self.base.memory_channels;
-            let two_m = m.checked_mul(2)?;
-            d.checked_mul(m)?
-                .checked_mul(2)?
-                .checked_add(two_m.checked_mul(two_m)?.checked_mul(9)?)?
-                .checked_add(m.checked_mul(two_m)?.checked_mul(9)?)?
-                .checked_add(d.checked_mul(3)?)?
-                .checked_add(m.checked_mul(6)?)?
+            match self.base.memory_kind {
+                MemoryKind::ConvGru => {
+                    let two_m = m.checked_mul(2)?;
+                    d.checked_mul(m)?
+                        .checked_mul(2)?
+                        .checked_add(two_m.checked_mul(two_m)?.checked_mul(9)?)?
+                        .checked_add(m.checked_mul(two_m)?.checked_mul(9)?)?
+                        .checked_add(d.checked_mul(3)?)?
+                        .checked_add(m.checked_mul(6)?)?
+                }
+                MemoryKind::DeltaNet => {
+                    let h = crate::model::default_delta_heads(m);
+                    d.checked_mul(m)?
+                        .checked_mul(4)?
+                        .checked_add(d.checked_mul(h)?.checked_mul(3)?)?
+                        .checked_add(d.checked_mul(3)?)?
+                        .checked_add(m.checked_mul(5)?)?
+                        .checked_add(h.checked_mul(2)?)?
+                }
+            }
         } else {
             0
         };

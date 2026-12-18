@@ -80,6 +80,21 @@ pub struct FlowObjectiveConfig {
     /// leading slice of at least 1 sample so training throughput stays high).
     #[serde(default = "default_quarter", alias = "shortcut_fraction")]
     pub shortcut_batch_fraction: f32,
+    /// Weight multiplying the Split-MeanFlow algebraic interval-splitting consistency loss
+    /// (`0.0` disables Split-MeanFlow with zero extra forward passes or RNG draws; omitted on
+    /// serialisation when `0.0` for full backward compatibility).
+    #[serde(default, skip_serializing_if = "is_zero_f32")]
+    pub meanflow_weight: f32,
+    /// Fraction of each training batch in `(0.0, 1.0]` supervised by Split-MeanFlow when
+    /// `meanflow_weight > 0.0` (default `0.25`, selecting a deterministic leading slice of at
+    /// least 1 sample).
+    #[serde(default = "default_quarter", skip_serializing_if = "is_default_quarter")]
+    pub meanflow_batch_fraction: f32,
+    /// Split-ratio margin `s` in `(0.0, 0.5]` controlling random interval split fraction
+    /// `lambda ~ U[s, 1 - s]` (default `0.25`, sampling `lambda in [0.25, 0.75]`; setting `0.5`
+    /// fixes an exact midpoint split `lambda = 0.5`).
+    #[serde(default = "default_quarter", skip_serializing_if = "is_default_quarter")]
+    pub meanflow_split_ratio: f32,
 }
 
 const fn default_one() -> f32 {
@@ -90,6 +105,12 @@ const fn default_half() -> f32 {
 }
 const fn default_quarter() -> f32 {
     0.25
+}
+fn is_zero_f32(v: &f32) -> bool {
+    *v == 0.0
+}
+fn is_default_quarter(v: &f32) -> bool {
+    *v == default_quarter()
 }
 const fn default_max_context_noise() -> f32 {
     0.7
@@ -117,6 +138,9 @@ impl Default for FlowObjectiveConfig {
             shortcut_consistency_weight: 0.0,
             shortcut_dt: default_quarter(),
             shortcut_batch_fraction: default_quarter(),
+            meanflow_weight: 0.0,
+            meanflow_batch_fraction: default_quarter(),
+            meanflow_split_ratio: default_quarter(),
         }
     }
 }
@@ -148,6 +172,32 @@ impl FlowObjectiveConfig {
         self
     }
 
+    /// Configure Split-MeanFlow algebraic interval-splitting consistency loss parameters.
+    pub fn with_meanflow(mut self, weight: f32, batch_fraction: f32, split_ratio: f32) -> Self {
+        self.meanflow_weight = weight;
+        self.meanflow_batch_fraction = batch_fraction;
+        self.meanflow_split_ratio = split_ratio;
+        self
+    }
+
+    /// Set `meanflow_weight` (`0.0` disables Split-MeanFlow).
+    pub fn with_meanflow_weight(mut self, weight: f32) -> Self {
+        self.meanflow_weight = weight;
+        self
+    }
+
+    /// Set `meanflow_batch_fraction` (sub-batch fraction in `(0.0, 1.0]`).
+    pub fn with_meanflow_batch_fraction(mut self, fraction: f32) -> Self {
+        self.meanflow_batch_fraction = fraction;
+        self
+    }
+
+    /// Set `meanflow_split_ratio` (split margin `s` in `(0.0, 0.5]`, sampling `lambda in [s, 1 - s]`).
+    pub fn with_meanflow_split_ratio(mut self, split_ratio: f32) -> Self {
+        self.meanflow_split_ratio = split_ratio;
+        self
+    }
+
     /// Validate every probability, scale, and weight.
     pub fn validate(&self) -> Result<()> {
         if !self.logit_normal_mean.is_finite()
@@ -173,12 +223,15 @@ impl FlowObjectiveConfig {
             ("reward_loss_weight", self.reward_loss_weight),
             ("done_loss_weight", self.done_loss_weight),
             ("shortcut_consistency_weight", self.shortcut_consistency_weight),
+            ("meanflow_weight", self.meanflow_weight),
         ] {
             check_finite_nonneg_f32(w, name)?;
         }
         check_finite_pos_f32(self.done_pos_weight, "done_pos_weight")?;
         check_half_open_f32(self.shortcut_dt, 0.5, "shortcut_dt")?;
         check_half_open_f32(self.shortcut_batch_fraction, 1.0, "shortcut_batch_fraction")?;
+        check_half_open_f32(self.meanflow_batch_fraction, 1.0, "meanflow_batch_fraction")?;
+        check_half_open_f32(self.meanflow_split_ratio, 0.5, "meanflow_split_ratio")?;
         Ok(())
     }
 }

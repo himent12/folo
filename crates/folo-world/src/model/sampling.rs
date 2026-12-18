@@ -9,7 +9,7 @@ use folo_core::{Tensor, TensorId};
 use folo_nn::{AdaLNZero, AdaLNZeroMod, Conv2d, FiLM, Forward};
 
 use super::{
-    CondEmbed, DiTWorldModel, FlowWorldModel, SpatialMemoryCell, VelocityOutput, WorldModel, match_dtype,
+    BottleneckMemory, CondEmbed, DiTWorldModel, FlowWorldModel, VelocityOutput, WorldModel, match_dtype,
 };
 use crate::WorldScale;
 use crate::error::Result;
@@ -221,7 +221,7 @@ impl<'a> VelocityRequest<'a> {
     // split-K reduction order. Both lanes read the *same* incoming memory.
     pub(super) fn memory_step(
         &self,
-        cell: &SpatialMemoryCell,
+        cell: &BottleneckMemory,
         x: &Tensor,
         h: &Tensor,
     ) -> Result<(Tensor, Tensor)> {
@@ -406,7 +406,7 @@ mod tests {
 
     #[test]
     fn only_the_final_conditioned_evaluation_emits_heads() -> Result<()> {
-        use OdeSolver::{Euler, Heun, Midpoint};
+        use OdeSolver::{Euler, Heun, Midpoint, UniPc2};
         let cfg = WorldModelConfig::new(
             WorldScale::TinyTest,
             [8, 8],
@@ -427,9 +427,15 @@ mod tests {
         };
         assert!(calls(Euler, 2, true)?.is_empty(), "autograd must bypass the cache");
         let _guard = no_grad();
-        for (solver, steps, evaluations) in
-            [(Euler, 1, 1), (Heun, 1, 1), (Euler, 2, 2), (Midpoint, 1, 2), (Heun, 2, 3)]
-        {
+        for (solver, steps, evaluations) in [
+            (Euler, 1, 1),
+            (Heun, 1, 1),
+            (UniPc2, 1, 1),
+            (Euler, 2, 2),
+            (UniPc2, 3, 3),
+            (Midpoint, 1, 2),
+            (Heun, 2, 3),
+        ] {
             for guided in [false, true] {
                 let mut expected = Vec::new();
                 if evaluations > 1 || guided {

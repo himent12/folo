@@ -3,6 +3,7 @@
 //! and latent-space wrappers ([`LatentFlowWorldModel`], [`LatentDiTWorldModel`]).
 
 mod blocks;
+mod delta_memory;
 pub mod dit;
 mod latent;
 mod memory;
@@ -12,15 +13,17 @@ pub mod value_head;
 
 use std::sync::Arc;
 
+use folo_core::rng::Rng;
 use folo_core::{DType, Device, Tensor};
 use folo_nn::{Conv2d, Conv2dConfig, Linear, Module, RoPE2d};
 
 use crate::codec::{PIXEL_IDENTITY_CODEC, SpatialCodec};
-use crate::config::WorldModelConfig;
+use crate::config::{MemoryKind, WorldModelConfig};
 use crate::error::{Result, WorldError};
 use crate::vae::WorldVae;
 
 pub use blocks::{AdaGnResBlock, BottleneckAttnBlock, CondEmbed, RewardDoneHead};
+pub use delta_memory::{DeltaMemoryCell, default_delta_heads};
 pub use dit::{
     DEFAULT_DIT_MLP_RATIO, DiTBlock, DiTRewardDoneHead, DiTScale, DiTWorldConfig, DiTWorldModel,
     LatentDiTWorldModel, SwiGluFfn,
@@ -168,6 +171,57 @@ pub(crate) fn world_to_nn_err(e: WorldError) -> folo_nn::Error {
         WorldError::Core(c) => folo_nn::Error::Core(c),
         WorldError::Nn(n) => n,
         other => folo_nn::Error::Invalid(other.to_string()),
+    }
+}
+
+/// Recurrent bottleneck memory cell selected by [`MemoryKind`] for [`FlowWorldModel`] and
+/// [`DiTWorldModel`].
+pub(crate) enum BottleneckMemory {
+    ConvGru(SpatialMemoryCell),
+    DeltaNet(DeltaMemoryCell),
+}
+
+impl BottleneckMemory {
+    pub(crate) fn new(
+        kind: MemoryKind,
+        in_channels: usize,
+        mem_channels: usize,
+        rng: &mut Rng,
+    ) -> Result<Self> {
+        match kind {
+            MemoryKind::ConvGru => Ok(Self::ConvGru(SpatialMemoryCell::new(in_channels, mem_channels, rng)?)),
+            MemoryKind::DeltaNet => Ok(Self::DeltaNet(DeltaMemoryCell::new(in_channels, mem_channels, rng)?)),
+        }
+    }
+
+    pub(crate) const fn state_shape(&self, batch: usize, h_b: usize, w_b: usize) -> [usize; 4] {
+        match self {
+            Self::ConvGru(cell) => [batch, cell.mem_channels(), h_b, w_b],
+            Self::DeltaNet(cell) => cell.state_shape(batch),
+        }
+    }
+
+    pub(crate) const fn init_dtype(&self, fallback: DType) -> DType {
+        match self {
+            Self::ConvGru(_) => fallback,
+            Self::DeltaNet(_) => DType::F32,
+        }
+    }
+
+    pub(crate) fn forward(&self, feat: &Tensor, h_prev: &Tensor) -> Result<(Tensor, Tensor)> {
+        match self {
+            Self::ConvGru(cell) => cell.forward(feat, h_prev),
+            Self::DeltaNet(cell) => cell.forward(feat, h_prev),
+        }
+    }
+}
+
+impl Module for BottleneckMemory {
+    fn visit_children(&self, f: &mut dyn FnMut(&str, &dyn Module)) {
+        match self {
+            Self::ConvGru(cell) => cell.visit_children(f),
+            Self::DeltaNet(cell) => cell.visit_children(f),
+        }
     }
 }
 
