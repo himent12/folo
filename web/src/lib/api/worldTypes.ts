@@ -24,7 +24,7 @@ export interface WorldRlExperiment {
 }
 
 export type WorldArch = 'folo-world-n' | 'folo-world-s' | 'folo-world-m';
-export type WorldOdeSolver = 'euler' | 'midpoint' | 'heun';
+export type WorldOdeSolver = 'euler' | 'midpoint' | 'heun' | 'unipc2';
 export type WorldDatasetFormat = 'auto' | 'packed' | 'frames';
 export type WorldExportFormat = 'folo-f16' | 'folo-f32' | 'onnx';
 export type WorldStepFormat = 'url' | 'base64' | 'none';

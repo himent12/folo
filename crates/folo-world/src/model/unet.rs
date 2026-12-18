@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use folo_core::rng::Rng;
-use folo_core::{NormAct, Tensor, is_grad_enabled};
+use folo_core::{DType, NormAct, Tensor, is_grad_enabled};
 use folo_nn::{Conv2d, Conv2dConfig, FiLM, Forward, GroupNorm, Module, RoPE2d, checkpoint_module};
 
 use super::blocks::{AdaGnResBlock, BottleneckAttnBlock, CondEmbed, RewardDoneHead};
@@ -295,6 +295,10 @@ impl WorldModel for FlowWorldModel {
 
     fn memory_shape(&self, batch: usize, latent_hw: [usize; 2]) -> Option<[usize; 4]> {
         self.spatial_memory.as_ref().map(|cell| cell.state_shape(batch, latent_hw[0] / 8, latent_hw[1] / 8))
+    }
+
+    fn memory_dtype(&self, default_dtype: DType) -> DType {
+        self.spatial_memory.as_ref().map_or(default_dtype, |cell| cell.init_dtype(default_dtype))
     }
 
     fn predict_velocity(

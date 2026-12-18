@@ -10,9 +10,10 @@ use crate::error::{
 ///
 /// Deserializing a legacy JSON config that omits newer fields (`t_zero_prob`, `x1_loss_weighting`,
 /// `done_pos_weight`, `aux_low_t_weighting`, `l1_loss_weight`, `edge_loss_weight`,
-/// `shortcut_consistency_weight`, `shortcut_dt`, `shortcut_batch_fraction`) preserves prior
-/// objective semantics (`0.0`, `false`, `1.0`, `false`, `0.0`, `0.0`, `0.0`, `0.25`, `0.25`) so
-/// resumed checkpoints keep their exact loss and RNG sequence, while [`FlowObjectiveConfig::default`]
+/// `shortcut_consistency_weight`, `shortcut_dt`, `shortcut_batch_fraction`, `meanflow_weight`,
+/// `meanflow_batch_fraction`, `meanflow_split_ratio`) preserves prior objective semantics (`0.0`,
+/// `false`, `1.0`, `false`, `0.0`, `0.0`, `0.0`, `0.25`, `0.25`, `0.0`, `0.25`, `0.25`) so resumed
+/// checkpoints keep their exact loss and RNG sequence, while [`FlowObjectiveConfig::default`]
 /// provides the recommended defaults for fresh runs.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FlowObjectiveConfig {

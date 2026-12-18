@@ -50,7 +50,8 @@ pub struct VelocityOutput {
     pub reward: Option<Tensor>,
     /// Optional 2-class termination logits `[B, 2]` (`[running, done]`).
     pub done_logits: Option<Tensor>,
-    /// Optional updated recurrent spatial memory state `[B, C_mem, H_b, W_b]`.
+    /// Optional updated recurrent spatial memory state (`[B, C_mem, H_b, W_b]` for `ConvGru`
+    /// or `[B, C_mem, head_dim, 1]` for `DeltaNet`).
     pub memory_out: Option<Tensor>,
 }
 
@@ -81,10 +82,20 @@ pub trait WorldModel: Module {
         action: &Tensor,
     ) -> Result<VelocityOutput>;
 
-    /// Shape `[batch, C_mem, H_b, W_b]` of the recurrent spatial memory state for a latent frame of
-    /// spatial size `latent_hw = [H_z, W_z]`, or `None` for stateless Markov models.
+    /// Shape of the recurrent spatial memory state for a latent frame of spatial size
+    /// `latent_hw = [H_z, W_z]` (`[batch, C_mem, H_b, W_b]` for `ConvGru`,
+    /// `[batch, C_mem, head_dim, 1]` for `DeltaNet`), or `None` for stateless Markov models.
     fn memory_shape(&self, _batch: usize, _latent_hw: [usize; 2]) -> Option<[usize; 4]> {
         None
+    }
+
+    /// Storage dtype of the recurrent spatial memory state when running at `default_dtype`.
+    ///
+    /// Models whose memory cell requires higher precision (such as `MemoryKind::DeltaNet`, which
+    /// carries its associative matrix in strict `F32` even under `F16` model weights) override this
+    /// to preserve state precision across rollout steps and `restore_state`.
+    fn memory_dtype(&self, default_dtype: DType) -> DType {
+        default_dtype
     }
 
     /// Predict velocity conditioned on an optional incoming recurrent spatial memory state `memory`.
@@ -408,6 +419,10 @@ macro_rules! impl_latent_world_model {
 
             fn memory_shape(&self, batch: usize, latent_hw: [usize; 2]) -> Option<[usize; 4]> {
                 self.$field.memory_shape(batch, latent_hw)
+            }
+
+            fn memory_dtype(&self, default_dtype: folo_core::DType) -> folo_core::DType {
+                self.$field.memory_dtype(default_dtype)
             }
 
             fn predict_velocity(

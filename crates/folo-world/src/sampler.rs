@@ -56,17 +56,18 @@ impl OdeSolver {
             WorldOdeSolver::Euler => Ok(Self::Euler),
             WorldOdeSolver::Midpoint => Ok(Self::Midpoint),
             WorldOdeSolver::Heun => Ok(Self::Heun),
+            WorldOdeSolver::UniPc2 => Ok(Self::UniPc2),
             WorldOdeSolver::Unknown => Err(WorldError::Invalid("unsupported WorldOdeSolver::Unknown".into())),
         }
     }
 
-    /// Convert to the wire [`WorldOdeSolver`] enum (`UniPc2` maps to [`WorldOdeSolver::Unknown`]).
+    /// Convert to the wire [`WorldOdeSolver`] enum.
     pub const fn to_api(self) -> WorldOdeSolver {
         match self {
             Self::Euler => WorldOdeSolver::Euler,
             Self::Midpoint => WorldOdeSolver::Midpoint,
             Self::Heun => WorldOdeSolver::Heun,
-            Self::UniPc2 => WorldOdeSolver::Unknown,
+            Self::UniPc2 => WorldOdeSolver::UniPc2,
         }
     }
 }
@@ -556,12 +557,17 @@ fn integrate(
             }
             OdeSolver::UniPc2 => {
                 let out = eval(&x, stage, t0, last)?;
-                if let Some((prev_v, prev_dt)) = prev.as_ref()
-                    && *prev_dt > 0.0
-                {
-                    let ratio = dt / *prev_dt;
+                let ab2_coeff = prev.as_ref().and_then(|(prev_v, prev_dt)| {
+                    if *prev_dt > 0.0 {
+                        let half_ratio = 0.5 * (dt / *prev_dt);
+                        half_ratio.is_finite().then_some((prev_v, half_ratio))
+                    } else {
+                        None
+                    }
+                });
+                if let Some((prev_v, half_ratio)) = ab2_coeff {
                     let dv = out.velocity.sub(prev_v)?;
-                    let v_eff = out.velocity.add(&dv.mul_scalar(0.5 * ratio)?)?;
+                    let v_eff = out.velocity.add(&dv.mul_scalar(half_ratio)?)?;
                     x = x.add(&v_eff.mul_scalar(dt)?)?;
                 } else {
                     x = x.add(&out.velocity.mul_scalar(dt)?)?;

@@ -96,7 +96,7 @@ macro_rules! define_args {
         $crate::cli::bounds::define_args!(@munch [$($m)*] $n [$($a)* #[doc = "Optional frozen `WorldVae` `.folo` file (required when `--model` is a latent-space omni model; rejected for pixel models)."] #[arg(long, value_name = "PATH")] pub vae: Option<std::path::PathBuf>,] $($r)*);
     };
     (@munch [$($m:tt)*] $n:ident [$($a:tt)*] @omni_ode, $($r:tt)*) => {
-        $crate::cli::bounds::define_args!(@munch [$($m)*] $n [$($a)* #[doc = "ODE solver override (`euler`, `midpoint`, or `heun`) [default: the model's stored default solver]."] #[arg(long, value_enum)] pub solver: Option<$crate::cli::WorldSolverArg>, #[doc = "ODE denoising steps per frame override [>= 1] [default: the model's stored default]."] #[arg(long, value_name = "K")] pub denoise_steps: Option<usize>,] $($r)*);
+        $crate::cli::bounds::define_args!(@munch [$($m)*] $n [$($a)* #[doc = "ODE solver override (`euler`, `midpoint`, `heun`, or `unipc2`) [default: the model's stored default solver]."] #[arg(long, value_enum)] pub solver: Option<$crate::cli::WorldSolverArg>, #[doc = "ODE denoising steps per frame override [>= 1] [default: the model's stored default]."] #[arg(long, value_name = "K")] pub denoise_steps: Option<usize>,] $($r)*);
     };
     (@munch [$($m:tt)*] $n:ident [$($a:tt)*] @omni_tc, $($r:tt)*) => {
         $crate::cli::bounds::define_args!(@munch [$($m)*] $n [$($a)* #[doc = "Request hardware GPU cooperative-matrix tensor cores before initializing the GPU backend."] #[arg(long)] pub tensor_cores: bool,] $($r)*);

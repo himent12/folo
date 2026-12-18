@@ -11,8 +11,8 @@ use crate::input::TextInput;
 use crate::store::Load;
 
 pub const WORLD_ENV_OPTIONS: [&str; 3] = ["arena", "breakout", "drive"];
-pub const WORLD_SOLVERS: [WorldOdeSolver; 3] =
-    [WorldOdeSolver::Euler, WorldOdeSolver::Midpoint, WorldOdeSolver::Heun];
+pub const WORLD_SOLVERS: [WorldOdeSolver; 4] =
+    [WorldOdeSolver::Euler, WorldOdeSolver::Midpoint, WorldOdeSolver::Heun, WorldOdeSolver::UniPc2];
 pub const WORLD_DENOISE_STEPS: [u32; 3] = [1, 2, 4];
 pub const WORLD_EPISODES_OPTIONS: [u32; 3] = [8, 16, 32];
 pub const WORLD_STEPS_OPTIONS: [u32; 3] = [16, 32, 64];

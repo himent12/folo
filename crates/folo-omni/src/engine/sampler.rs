@@ -477,11 +477,16 @@ fn integrate(
             }
             OdeSolver::UniPc2 => {
                 let out = eval(&x, t0, emit_first, compute_reward_done && is_last, is_last)?;
-                if let Some((prev_v, prev_dt)) = prev.as_ref()
-                    && *prev_dt > 0.0
-                {
-                    let ratio = dt / *prev_dt;
-                    let v_eff = out.velocity.add(&out.velocity.sub(prev_v)?.mul_scalar(0.5 * ratio)?)?;
+                let ab2_coeff = prev.as_ref().and_then(|(prev_v, prev_dt)| {
+                    if *prev_dt > 0.0 {
+                        let half_ratio = 0.5 * (dt / *prev_dt);
+                        half_ratio.is_finite().then_some((prev_v, half_ratio))
+                    } else {
+                        None
+                    }
+                });
+                if let Some((prev_v, half_ratio)) = ab2_coeff {
+                    let v_eff = out.velocity.add(&out.velocity.sub(prev_v)?.mul_scalar(half_ratio)?)?;
                     x = step_add(&x, &v_eff, dt)?;
                 } else {
                     x = step_add(&x, &out.velocity, dt)?;

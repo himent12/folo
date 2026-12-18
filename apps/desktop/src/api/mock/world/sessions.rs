@@ -377,6 +377,7 @@ impl MockWorlds {
             WorldOdeSolver::Euler | WorldOdeSolver::Unknown => 1.0,
             WorldOdeSolver::Midpoint => 1.25,
             WorldOdeSolver::Heun => 1.4,
+            WorldOdeSolver::UniPc2 => 1.02,
         };
         let wobble = ((sess.step % 5) as f64 - 2.0) * 0.45;
         let latency_ms = (5.4 + effective_denoise as f64 * 1.6 * solver_mult + wobble).max(2.0);

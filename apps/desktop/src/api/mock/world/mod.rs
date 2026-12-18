@@ -649,6 +649,7 @@ impl MockWorlds {
             WorldOdeSolver::Euler | WorldOdeSolver::Unknown => 0.0,
             WorldOdeSolver::Midpoint => 0.35,
             WorldOdeSolver::Heun => 0.50,
+            WorldOdeSolver::UniPc2 => 0.30,
         };
         let steps = req.denoise_steps.unwrap_or(entry.model.denoise_steps).clamp(1, 32);
         let step_ms = 6.2 + steps as f64 * 1.45;

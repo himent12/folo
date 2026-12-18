@@ -480,7 +480,7 @@ pub mod types {
         BenchConditionGroup { Light => "Light", Blur => "Blur", Noise => "Noise", Medium => "Medium", Digital => "Digital", Geometry => "Geometry" }
         BenchReadiness { Ready => "Ready to self-label", Partial => "Partly ready", NotReady => "Not ready" }
         LabelEffort { Low => "Low", Medium => "Medium", High => "High" }
-        WorldOdeSolver { Euler => "Euler", Midpoint => "Midpoint", Heun => "Heun", Unknown => "Unknown" }
+        WorldOdeSolver { Euler => "Euler", Midpoint => "Midpoint", Heun => "Heun", UniPc2 => "UniPC-2", Unknown => "Unknown" }
         WorldArch { FoloWorldN => "folo-world-n", FoloWorldS => "folo-world-s", FoloWorldM => "folo-world-m", Unknown => "unknown" }
         WorldDatasetFormat { Auto => "Auto", Packed => "Packed", Frames => "Frames", Unknown => "Unknown" }
         WorldExportFormat { FoloF16 => "folo-f16", FoloF32 => "folo-f32", Onnx => "onnx" }

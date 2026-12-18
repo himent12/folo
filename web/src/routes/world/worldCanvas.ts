@@ -3,7 +3,7 @@ import { effect, untrack, type Signal } from 'fw';
 import type { WorldAction, WorldActionSpace, WorldCheckpointKind, WorldOdeSolver } from '$lib/api/types';
 
 export const SOLVER_OPTIONS: { value: WorldOdeSolver; label: string }[] = [
-  { value: 'euler', label: 'Euler' }, { value: 'midpoint', label: 'Midpoint' }, { value: 'heun', label: 'Heun' },
+  { value: 'euler', label: 'Euler' }, { value: 'midpoint', label: 'Midpoint' }, { value: 'heun', label: 'Heun' }, { value: 'unipc2', label: 'UniPC-2' },
 ];
 export const CHECKPOINT_OPTIONS: { value: WorldCheckpointKind; label: string }[] = [
   { value: 'best', label: 'best' }, { value: 'last', label: 'last' },

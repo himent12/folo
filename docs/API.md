@@ -1480,7 +1480,7 @@ to detection wire types). Servers implementing these endpoints advertise `world_
   `Unknown` on clients and are refused with `400 invalid_config` where a run would train with them).
 - `WorldActionSpace`: `{ "kind": "discrete", "names": [...] }` or `{ "kind": "continuous", "dim", "names"?, "low": [...], "high": [...] }` (unknown future kinds decode to `Unknown` on clients instead of failing list responses).
 - `WorldAction`: untagged on the wire — a non-negative `u32` integer (`0..=4294967295`, including exact integral JSON numbers like `2.0` / `2e0`) for discrete action spaces, or an array of finite `f32` floats (`[0.5, -0.25]`) for continuous action spaces. Out-of-range / non-finite / mismatched actions answer `400 invalid_body` or `400 invalid_action`.
-- `WorldOdeSolver`: `"euler"` (default), `"midpoint"`, or `"heun"` (unknown future solvers decode to `Unknown` in responses and are refused with `400 invalid_config` in requests).
+- `WorldOdeSolver`: `"euler"` (default), `"midpoint"`, `"heun"`, or `"unipc2"` (unknown future solvers decode to `Unknown` in responses and are refused with `400 invalid_config` in requests).
 - **PSNR wire policy:** Every PSNR field (`psnr`, `val_psnr_1step`, `psnr_1step`, `copy_last_delta_psnr`, and entries of `psnr_per_step`) is either a finite `f32` in dB or `null` when undefined/infinite (for example an exact zero-MSE prediction, or a static validation clip where the copy-last baseline has zero MSE). Producers collapse any non-finite value to `null` so SSE and JSON decoders never fail.
 
 ### Omni RL Lab

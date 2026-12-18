@@ -18,7 +18,7 @@ pub mod config;
 use std::sync::Arc;
 
 use folo_core::rng::Rng;
-use folo_core::{Tensor, is_grad_enabled};
+use folo_core::{DType, Tensor, is_grad_enabled};
 use folo_nn::{Conv2d, Conv2dConfig, FiLM, Forward, LayerNorm, Linear, Module, RoPE2d, checkpoint_module};
 
 use super::blocks::CondEmbed;
@@ -224,6 +224,10 @@ impl WorldModel for DiTWorldModel {
             return Some([batch, self.config.base.memory_channels, 0, 0]);
         }
         Some(cell.state_shape(batch, h / p, w / p))
+    }
+
+    fn memory_dtype(&self, default_dtype: DType) -> DType {
+        self.spatial_memory.as_ref().map_or(default_dtype, |cell| cell.init_dtype(default_dtype))
     }
 
     fn predict_velocity(

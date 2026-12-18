@@ -366,12 +366,27 @@ fn delta_memory_flow_dit_io_resume_rollout_and_gpu_plans() {
                 .unwrap()
         });
         assert_eq!(mem_amp.unwrap().dtype(), DType::F32, "DeltaNet state must stay F32 under AMP");
-        // Verify F16 weights rollout also works cleanly on GPU.
+        // Verify F16 weights rollout preserves strict F32 DeltaNet memory across reset, step, and restore_state.
         amp_m.to_dtype(DType::F16).unwrap();
         let mut eng_f16 = RolloutEngine::new(amp_m, scfg, 77).unwrap();
         eng_f16.reset_tensor(Tensor::randn([1, 6, 32, 32], 0.0, 0.5, &mut rng), Some(77)).unwrap();
+        assert_eq!(
+            eng_f16.state().memory.as_ref().unwrap().dtype(),
+            DType::F32,
+            "initial DeltaNet memory must stay F32 on F16 engine"
+        );
         let out_f16 = eng_f16.step(&Action::Discrete(1)).unwrap();
         assert!(f32s(&out_f16.frame).iter().all(|v| v.is_finite()));
+        assert_eq!(
+            eng_f16.state().memory.as_ref().unwrap().dtype(),
+            DType::F32,
+            "stepped DeltaNet memory must stay F32 on F16 engine"
+        );
+        let snap_f16 = eng_f16.state().clone();
+        eng_f16.restore_state(snap_f16).unwrap();
+        let out_f16_2 = eng_f16.step(&Action::Discrete(2)).unwrap();
+        assert!(f32s(&out_f16_2.frame).iter().all(|v| v.is_finite()));
+        assert_eq!(eng_f16.state().memory.as_ref().unwrap().dtype(), DType::F32);
     }
 }
 

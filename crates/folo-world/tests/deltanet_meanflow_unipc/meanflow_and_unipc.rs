@@ -477,15 +477,23 @@ fn unipc2_analytical_second_order_convergence_and_gpu_parity() {
         );
     }
 
-    // 3. Serde round-trip + aliases + plan_tag uniqueness.
+    // 3. Serde round-trip + aliases + wire WorldOdeSolver round-trip + plan_tag uniqueness.
     let sj = serde_json::to_string(&OdeSolver::UniPc2).unwrap();
     assert_eq!(sj, "\"unipc2\"");
     assert_eq!(serde_json::from_str::<OdeSolver>("\"unipc2\"").unwrap(), OdeSolver::UniPc2);
     assert_eq!(serde_json::from_str::<OdeSolver>("\"unipc\"").unwrap(), OdeSolver::UniPc2);
     assert_eq!(serde_json::from_str::<OdeSolver>("\"ab2\"").unwrap(), OdeSolver::UniPc2);
+    assert_eq!(OdeSolver::UniPc2.to_api(), folo_api::WorldOdeSolver::UniPc2);
+    assert_eq!(OdeSolver::from_api(folo_api::WorldOdeSolver::UniPc2).unwrap(), OdeSolver::UniPc2);
+    assert_eq!(folo_api::WorldOdeSolver::parse("unipc2"), Some(folo_api::WorldOdeSolver::UniPc2));
     assert_ne!(OdeSolver::UniPc2.plan_tag(), OdeSolver::Euler.plan_tag());
     assert_ne!(OdeSolver::UniPc2.plan_tag(), OdeSolver::Midpoint.plan_tag());
     assert_ne!(OdeSolver::UniPc2.plan_tag(), OdeSolver::Heun.plan_tag());
+
+    // 3b. Subnormal Shifted(1e-39) schedule must not overflow `dt / prev_dt` to NaN/Inf.
+    let (tiny_err, tiny_nfe) = run(OdeSolver::UniPc2, TimeSchedule::Shifted(1e-39), 2);
+    assert_eq!(tiny_nfe, 2);
+    assert!(tiny_err.is_finite(), "Shifted(1e-39) UniPc2 produced non-finite error: {tiny_err}");
 
     // 4. Real FlowWorldModel + CFG + antithetic + RolloutEngine + GPU ForwardPlans parity.
     let mut rng = Rng::seed(808);
