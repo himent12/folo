@@ -1,4 +1,5 @@
-//! Layers: convolution, normalisation, linear, embeddings, conditioning, RoPE, attention, RNNs,
+//! Layers: convolution, normalisation, linear, embeddings, conditioning, RoPE, attention,
+//! differential attention, manifold-constrained hyper-connections, looped step modulation, RNNs,
 //! activations, pooling, upsampling, pixel shuffle, containers, and `ConvBnAct`.
 
 mod attention;
@@ -7,7 +8,10 @@ mod cond;
 mod container;
 mod conv;
 mod conv_bn_act;
+mod diff_attn;
 mod embed;
+mod loop_mod;
+mod mhc;
 mod norm;
 mod rnn;
 mod rope;
@@ -22,7 +26,15 @@ pub use cond::{AdaLNZero, AdaLNZeroMod, FiLM};
 pub use container::{ModuleList, Sequential};
 pub use conv::{Conv2d, Conv2dConfig};
 pub use conv_bn_act::{ConvBnAct, fuse_conv_bn};
+pub use diff_attn::{
+    DIFF_ATTN_LAMBDA_STD, DiffMultiHeadAttention, DiffMultiHeadAttentionConfig, diff_attn_lambda_init,
+};
 pub use embed::{DEFAULT_MAX_PERIOD, EMBEDDING_INIT_STD, Embedding, SinusoidalTimeEmbedding};
+pub use loop_mod::LoopedStepModulator;
+pub use mhc::{
+    DEFAULT_MHC_DIAG_INIT, DEFAULT_SINKHORN_ITERS, DynamicRouter, ManifoldHyperConnect,
+    ManifoldHyperConnectConfig, RoutingWeights, sinkhorn_birkhoff,
+};
 pub use norm::{GROUP_NORM_EPS, GroupNorm, LAYER_NORM_EPS, LayerNorm, RMS_NORM_EPS, RmsNorm};
 pub use rnn::{DEFAULT_NORM_GRU_UPDATE_BIAS, GRUCell, NormGRUCell};
 pub use rope::{ROPE_DEFAULT_BASE, RoPE, RoPE2d};
