@@ -73,6 +73,9 @@ impl<W: WorldModel + 'static> WorldModel for SharedModel<W> {
     fn memory_shape(&self, batch: usize, latent_hw: [usize; 2]) -> Option<[usize; 4]> {
         self.0.memory_shape(batch, latent_hw)
     }
+    fn memory_dtype(&self, default_dtype: DType) -> DType {
+        self.0.memory_dtype(default_dtype)
+    }
     fn predict_velocity_with_memory(
         &self,
         x_t: &Tensor,

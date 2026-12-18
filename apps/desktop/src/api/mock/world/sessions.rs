@@ -63,7 +63,10 @@ fn resolve_sample_overrides(
 ) -> ApiResult<(WorldOdeSolver, u32)> {
     let solver = match req_solver {
         Some(WorldOdeSolver::Unknown) => {
-            return Err(err("invalid_config", "Unknown ODE solver (expected euler, midpoint, or heun)"));
+            return Err(err(
+                "invalid_config",
+                "Unknown ODE solver (expected euler, midpoint, heun, or unipc2)",
+            ));
         }
         Some(s) => s,
         None => default_solver,

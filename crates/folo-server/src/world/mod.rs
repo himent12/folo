@@ -435,8 +435,9 @@ pub fn scale_to_arch(scale: WorldScale) -> WorldArch {
 
 /// Validates and converts wire [`WorldOdeSolver`] to [`OdeSolver`].
 pub fn parse_solver(solver: WorldOdeSolver) -> Result<OdeSolver> {
-    OdeSolver::from_api(solver)
-        .map_err(|_| err_invalid_config("unknown ODE solver (expected `euler`, `midpoint`, or `heun`)"))
+    OdeSolver::from_api(solver).map_err(|_| {
+        err_invalid_config("unknown ODE solver (expected `euler`, `midpoint`, `heun`, or `unipc2`)")
+    })
 }
 
 /// Encodes an RGB [`Image`] to PNG bytes.
@@ -581,7 +582,9 @@ pub fn validate_world_train_config(c: &WorldTrainConfig) -> Result<()> {
         ));
     }
     if c.solver == WorldOdeSolver::Unknown {
-        return Err(err_invalid_config("solver: unknown ODE solver (expected euler, midpoint, or heun)"));
+        return Err(err_invalid_config(
+            "solver: unknown ODE solver (expected euler, midpoint, heun, or unipc2)",
+        ));
     }
     if matches!(c.optimizer, folo_api::Optimizer::Unknown | folo_api::Optimizer::Sgd) {
         return Err(err_invalid_config("optimizer: world training supports `auto`, `adamw`, or `musgd`"));
