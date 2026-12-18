@@ -378,7 +378,7 @@ pub fn val(args: ValArgs, out: Out) -> Result<(), CliError> {
         args.iou,
         args.max_det,
         args.imgsz,
-        bounds::VAL_IMGSZ,
+        if args.fit_area { bounds::INFER_IMGSZ } else { bounds::VAL_IMGSZ },
         Some(args.batch),
     )?;
     check_paired_size("val", args.imgsz, args.paired_imgsz)?;
@@ -391,7 +391,9 @@ pub fn val(args: ValArgs, out: Out) -> Result<(), CliError> {
         thresholds::check_save_thresholds_path(save_th, &resolved_model, save_js)?;
     }
     let mut shape = format!("imgsz {:?} batch {} head {:?}", args.imgsz, args.batch, args.head);
-    if args.rect {
+    if args.fit_area {
+        shape.push_str(" fit-area");
+    } else if args.rect {
         shape.push_str(" rect");
     } else if let Some(side) = args.paired_imgsz {
         shape.push_str(&format!(" paired {side}"));
@@ -399,6 +401,13 @@ pub fn val(args: ValArgs, out: Out) -> Result<(), CliError> {
         shape.push_str(&format!(" pyramid {sides:?}"));
     }
     let model = open_model("val", &resolved_model, &args.runtime, &shape)?;
+    let imgsz = pyramid.map(|s| s[0]).or(args.imgsz).unwrap_or(model.imgsz());
+    if args.fit_area && !bounds::INFER_IMGSZ.contains_u64(u64::from(imgsz)) {
+        return Err(invalid_config(
+            "val",
+            format!("--fit-area needs --imgsz in 32..=8192 in steps of 32, model default is {imgsz}"),
+        ));
+    }
     let split: Split = args.split.into();
     let (ds, _) = open_dataset_splits(&args.data, folo_data::Format::Auto, &[split])?;
     let part = ds.split(split);
@@ -415,7 +424,6 @@ pub fn val(args: ValArgs, out: Out) -> Result<(), CliError> {
             rt_err("invalid_dataset", format!("the dataset has no {} images", split.as_str())).hint(hint)
         );
     }
-    let imgsz = pyramid.map(|s| s[0]).or(args.imgsz).unwrap_or(model.imgsz());
     let cfg = ValConfig {
         nms: NmsConfig {
             conf: args.conf,
@@ -487,6 +495,8 @@ pub fn val(args: ValArgs, out: Out) -> Result<(), CliError> {
         }
     } else if let Some(side) = args.paired_imgsz {
         folo_vision::val::validate_paired_detector(&model, dataset, &cfg, side)
+    } else if args.fit_area {
+        folo_vision::val::validate_fit_area_detector(&model, dataset, &cfg, args.refine_edges)
     } else if args.rect {
         folo_vision::val::validate_rect_detector(&model, dataset, &cfg, args.refine_edges)
     } else if args.refine_edges {
@@ -537,7 +547,10 @@ pub fn val(args: ValArgs, out: Out) -> Result<(), CliError> {
         "per_class": per_class, "device": device, "dtype": precision, "head": head,
         "fusion": cfg.nms.fusion.as_str(), "score": cfg.nms.score.as_str(), "seconds": r.seconds, "coco": coco,
     });
-    if args.rect {
+    if args.fit_area {
+        record["fit_area"] = json!(true);
+        out.human(format!("fit one view to a {imgsz}×{imgsz} pixel budget per image"));
+    } else if args.rect {
         record["rect"] = json!(true);
         out.human("trimmed padding for batches with matching canvas sizes");
     }

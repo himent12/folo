@@ -113,6 +113,7 @@ fn predict_val_and_export_reject_invalid_args_before_opening_model() {
         ("--max-det 0", "--max-det"),
         ("--batch 0", "--batch"),
         ("--imgsz 33", "--imgsz"),
+        ("--fit-area --imgsz 8224", "--imgsz"),
     ] {
         let e = run_err(&v_base, flags, 2, "invalid_config");
         assert!(vs(&e["message"]).contains(flag) && vs(&e["hint"]).contains("folo describe val --json"));
@@ -133,6 +134,22 @@ fn predict_val_and_export_reject_invalid_args_before_opening_model() {
     for (flags, flag) in [("--max-det 0", "--max-det"), ("--batch 0", "--batch"), ("--imgsz 33", "--imgsz")] {
         assert!(vs(&run_err(&e_base, flags, 2, "usage")["message"]).contains(flag));
     }
+}
+
+#[test]
+fn fit_area_checks_the_model_default_before_creating_outputs() {
+    let tiny = tiny_run();
+    let root = TestDir::new("cli-fit-area-default");
+    let model = root.join("large.folo");
+    std::fs::copy(tiny.run.join("weights/best.folo"), &model).unwrap();
+    insert_meta_keys(&model, &[("folo.imgsz", "8224")]);
+    let output = root.join("new-dir/thresholds.json");
+    let val = ["val", "--model", s(&model), "--data", s(&tiny.data), "--fit-area"];
+    let args = [&val[..], &["--save-thresholds", s(&output)]].concat();
+    let err = run_err(&args, "", 2, "invalid_config");
+    assert!(vs(&err["message"]).contains("--fit-area"));
+    assert!(!root.join("new-dir").exists());
+    assert_eq!(run_ok(&val, "--imgsz 64 --workers 1")[0]["fit_area"], true);
 }
 
 #[test]

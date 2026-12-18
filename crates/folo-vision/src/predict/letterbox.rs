@@ -303,7 +303,7 @@ mod tests {
         let images = [make(17, 32), make(333, 201), make(32, 32)];
         let refs: Vec<_> = images.iter().collect();
         let dev_imgs = upload_images(&refs, dev).unwrap();
-        let boxes = super::super::compute_letterboxes(&refs, false, 32).unwrap();
+        let boxes = super::super::compute_letterboxes(&refs, false, [32; 2]).unwrap();
         assert_eq!((boxes[0].resized[0], boxes[0].pad[0]), (17, 7.));
         for dt in [DType::F32, DType::F16] {
             if dt == DType::F16 && !ctx.caps().shader_f16 {

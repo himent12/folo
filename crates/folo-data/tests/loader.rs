@@ -36,6 +36,37 @@ fn collect(loader: &DataLoader, epoch: u32) -> Vec<Batch> {
     loader.epoch(epoch).map(|b| b.unwrap()).collect()
 }
 
+#[test]
+fn validation_canvases_obey_pixel_limit_and_follow_shard_indices() {
+    let ds = rect_dataset(5);
+    let (wide, tall) = ([96, 32], [32, 96]);
+    let sizes = vec![wide, wide, tall, wide, wide];
+    for bytes in [false, true] {
+        let make = |workers| {
+            let cfg = LoaderConfig { workers, u8_images: bytes, ..LoaderConfig::val(2, 64) };
+            DataLoader::new_val_canvases(ds.clone(), cfg, sizes.clone()).unwrap()
+        };
+        let batches = collect(&make(0), 0);
+        assert_eq!(batches, collect(&make(2), 0));
+        assert_eq!(batches[0].shape, [2, 3, 32, 96]);
+        assert_eq!(batches[1].shape, [2, 3, 64, 64]);
+        assert_eq!(batches[2].shape, [1, 3, 32, 96]);
+        let shard = |workers, rank| {
+            make(workers).epoch_shard(0, rank, 2).unwrap().collect::<Result<Vec<_>>>().unwrap()
+        };
+        assert_eq!(shard(0, 0), shard(2, 0));
+        assert_eq!(shard(0, 1), shard(2, 1));
+        assert_eq!(shard(2, 0)[1].shape, [1, 3, 96, 32]);
+        assert_eq!(shard(2, 1)[0].shape, [2, 3, 32, 96]);
+    }
+    let cfg = LoaderConfig::val(2, 64);
+    for bad in [vec![wide; 4], vec![[65, 64]; 5], vec![[64, 0]; 5]] {
+        assert!(DataLoader::new_val_canvases(ds.clone(), cfg.clone(), bad).is_err());
+    }
+    let shuffled = LoaderConfig { shuffle: true, ..cfg };
+    assert!(DataLoader::new_val_canvases(ds, shuffled, sizes).is_err());
+}
+
 struct WrapDs<F: Fn(usize) -> Result<Sample> + Send + Sync> {
     inner: Arc<dyn Dataset>,
     on_get: F,

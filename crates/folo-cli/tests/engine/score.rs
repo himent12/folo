@@ -73,7 +73,15 @@ fn one_pass_edges_keep_scores_and_reject_multi_view_flags() {
     assert_eq!(rect[0]["rect"], true);
     assert_eq!(rect[0]["refine_edges"], true);
     assert_eq!(rect[0]["images"], result[0]["images"]);
+    let area = run_ok(&val, &format!("--batch 1 --fit-area --refine-edges {args}"));
+    assert_eq!(area[0]["fit_area"], true);
+    assert_eq!(area[0]["refine_edges"], true);
+    assert_eq!(area[0]["images"], result[0]["images"]);
+    super::run_err(&val, "--fit-area --rect", 2, "usage");
     let base = run_ok(&pred, args);
+    let area = run_ok(&pred, &format!("--fit-area --refine-edges {args}"));
+    assert_eq!(area.last().unwrap()["fit_area"], true);
+    assert_eq!(area.last().unwrap()["refine_edges"], true);
     let refined = run_ok(&pred, &format!("--refine-edges {args}"));
     assert!(base.last().unwrap().get("refine_edges").is_none());
     assert_eq!(refined.last().unwrap()["refine_edges"], true);
@@ -98,9 +106,12 @@ fn one_pass_edges_keep_scores_and_reject_multi_view_flags() {
         super::run_err(&pred, &flags, 2, "usage");
         super::run_err(&val, &flags, 2, "usage");
         super::run_err(&val, &format!("--rect {conflict}"), 2, "usage");
+        super::run_err(&val, &format!("--fit-area {conflict}"), 2, "usage");
+        super::run_err(&pred, &format!("--fit-area {conflict}"), 2, "usage");
     }
     for conflict in ["--tta", "--no-tta-hflip", "--tile 128", "--tile-overlap 0.2"] {
         super::run_err(&pred, &format!("--refine-edges {conflict}"), 2, "usage");
+        super::run_err(&pred, &format!("--fit-area {conflict}"), 2, "usage");
     }
 }
 

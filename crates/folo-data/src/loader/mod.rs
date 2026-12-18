@@ -194,6 +194,8 @@ struct Shared {
     cfg: LoaderConfig,
     /// Nominal output `[width, height]` in pixels (`[cfg.imgsz, cfg.imgsz]` for square loaders).
     output_size: [u32; 2],
+    /// Requested canvas per dataset index for unshuffled validation.
+    canvases: Option<Box<[[u32; 2]]>>,
     failures: Mutex<BTreeMap<usize, String>>,
     /// With [`CacheMode::Ram`].
     ram: Option<RamCache>,
@@ -205,6 +207,22 @@ struct Shared {
 const MAX_SUBSTITUTES: usize = 64;
 
 impl Shared {
+    fn batch_wh(&self, epoch: u32, batch_idx: usize, start: usize, len: usize) -> [u32; 2] {
+        if let Some(sizes) = &self.canvases {
+            let batch = &sizes[start..start + len];
+            if batch.iter().all(|s| *s == batch[0]) {
+                return batch[0];
+            }
+        }
+        if self.cfg.multi_scale > 0.0 {
+            let s =
+                multi_scale_imgsz(self.output_size[0], self.cfg.multi_scale, self.cfg.seed, epoch, batch_idx);
+            [s, s]
+        } else {
+            self.output_size
+        }
+    }
+
     /// Loads sample `i`; if it cannot be read, records the failure and deterministically tries `i + 1`, `i + 2`, ...
     fn fetch(&self, i: usize) -> Result<FetchedSample> {
         let n = self.ds.len();
@@ -263,7 +281,37 @@ impl DataLoader {
     /// Creates a loader. Fails on an empty dataset or invalid settings.
     pub fn new(ds: Arc<dyn Dataset>, cfg: LoaderConfig) -> Result<Self> {
         let imgsz = cfg.imgsz;
-        Self::new_inner(ds, cfg, [imgsz, imgsz])
+        Self::new_inner(ds, cfg, [imgsz, imgsz], None)
+    }
+
+    /// Letterbox validation samples to preferred `[width, height]` canvases in dataset order.
+    /// Each must fit the pixel count of the nominal square. A batch with different requests
+    /// uses that square. Shards choose sizes for their own batches, including partial ones.
+    /// Unreadable samples retain the slot's size even when replaced by a different image.
+    pub fn new_val_canvases(
+        ds: Arc<dyn Dataset>,
+        cfg: LoaderConfig,
+        canvases: Vec<[u32; 2]>,
+    ) -> Result<Self> {
+        if cfg.shuffle || cfg.augment.is_some() || cfg.cache != CacheMode::None || cfg.multi_scale != 0.0 {
+            return Err(DataError::Config(
+                "validation canvases require unshuffled data without augmentation, RAM cache or multi-scale"
+                    .into(),
+            ));
+        }
+        let side = cfg.imgsz;
+        if canvases.len() != ds.len()
+            || canvases.iter().any(|&[w, h]| {
+                w.min(h) < 8
+                    || w.max(h) > u32::MAX / 2
+                    || u64::from(w) * u64::from(h) > u64::from(side).pow(2)
+            })
+        {
+            return Err(DataError::Config(format!(
+                "expected one canvas per image with sides of at least 8 and at most {side}×{side} pixels in total"
+            )));
+        }
+        Self::new_inner(ds, cfg, [side, side], Some(canvases.into_boxed_slice()))
     }
 
     /// Creates a deterministic loader producing fixed rectangular `[B, 3, height, width]` batches for
@@ -274,10 +322,15 @@ impl DataLoader {
     /// `cfg.imgsz` is normalised to `width.max(height)`.
     pub fn new_rect(ds: Arc<dyn Dataset>, mut cfg: LoaderConfig, size: [u32; 2]) -> Result<Self> {
         cfg.imgsz = size[0].max(size[1]);
-        Self::new_inner(ds, cfg, size)
+        Self::new_inner(ds, cfg, size, None)
     }
 
-    fn new_inner(ds: Arc<dyn Dataset>, cfg: LoaderConfig, output_size: [u32; 2]) -> Result<Self> {
+    fn new_inner(
+        ds: Arc<dyn Dataset>,
+        cfg: LoaderConfig,
+        output_size: [u32; 2],
+        canvases: Option<Box<[[u32; 2]]>>,
+    ) -> Result<Self> {
         if cfg.batch_size == 0 {
             return Err(DataError::Config("batch_size must be at least 1".into()));
         }
@@ -348,6 +401,7 @@ impl DataLoader {
                 ds,
                 cfg,
                 output_size,
+                canvases,
                 failures: Mutex::new(BTreeMap::new()),
                 ram,
                 batch_pool: Arc::new(BatchBufPool::new(reserve_cap)),
@@ -461,15 +515,6 @@ impl DataLoader {
     }
 }
 
-fn batch_wh(output_size: [u32; 2], multi_scale: f32, seed: u64, epoch: u32, batch_idx: usize) -> [u32; 2] {
-    if multi_scale > 0.0 {
-        let s = multi_scale_imgsz(output_size[0], multi_scale, seed, epoch, batch_idx);
-        [s, s]
-    } else {
-        output_size
-    }
-}
-
 struct BatchEntry {
     alloc: Arc<OnceLock<Arc<BatchAlloc>>>,
     next_slot: usize,
@@ -494,13 +539,9 @@ struct Gate {
     state: Mutex<GateState>,
     cv: Condvar,
     stop: AtomicBool,
-    batch_size: usize,
-    output_size: [u32; 2],
-    multi_scale: f32,
-    seed: u64,
+    shared: Arc<Shared>,
+    offset: usize,
     epoch: u32,
-    u8_images: bool,
-    pool: Arc<BatchBufPool>,
 }
 
 struct GateState {
@@ -520,13 +561,14 @@ impl Gate {
                 if st.next < st.done.saturating_add(window) {
                     let pos = st.next;
                     st.next += 1;
-                    let b = pos / self.batch_size;
-                    let lo = b * self.batch_size;
-                    let batch_len = (lo + self.batch_size).min(total) - lo;
+                    let bs = self.shared.cfg.batch_size;
+                    let b = pos / bs;
+                    let lo = b * bs;
+                    let batch_len = bs.min(total - lo);
                     let entry = st.current_batch.get_or_insert_with(|| {
                         BatchEntry::new(
                             batch_len,
-                            batch_wh(self.output_size, self.multi_scale, self.seed, self.epoch, b),
+                            self.shared.batch_wh(self.epoch, b, self.offset + lo, batch_len),
                         )
                     });
                     let batch_size_wh = entry.size;
@@ -544,7 +586,12 @@ impl Gate {
         }
         let alloc = cell
             .get_or_init(|| {
-                Arc::new(BatchAlloc::new(batch_len, batch_size_wh, self.u8_images, self.pool.clone()))
+                Arc::new(BatchAlloc::new(
+                    batch_len,
+                    batch_size_wh,
+                    self.shared.cfg.u8_images,
+                    self.shared.batch_pool.clone(),
+                ))
             })
             .clone();
         drop(cell);
@@ -595,13 +642,9 @@ fn spawn(
         state: Mutex::new(GateState { next: 0, done: 0, current_batch: None }),
         cv: Condvar::new(),
         stop: false.into(),
-        batch_size: cfg.batch_size,
-        output_size: shared.output_size,
-        multi_scale: cfg.multi_scale,
-        seed: cfg.seed,
+        shared: shared.clone(),
+        offset,
         epoch,
-        u8_images: cfg.u8_images,
-        pool: shared.batch_pool.clone(),
     });
     let (sample_tx, sample_rx) = unbounded::<(usize, Result<DoneSample>)>();
     let (batch_tx, batch_rx) = bounded::<Result<Batch>>(cfg.prefetch_batches.max(1));
@@ -773,17 +816,11 @@ impl Iterator for EpochIter {
         let batch = match &mut self.inner {
             Inner::Sync { shared, transform, order, epoch, offset } => {
                 let bs = shared.cfg.batch_size;
-                let size = batch_wh(
-                    shared.output_size,
-                    shared.cfg.multi_scale,
-                    shared.cfg.seed,
-                    *epoch,
-                    self.batches,
-                );
-                let (w, h) = (size[0] as usize, size[1] as usize);
-                let plane = w * h;
                 let (lo, hi) = (self.batches * bs, ((self.batches + 1) * bs).min(order.len()));
                 let n = hi - lo;
+                let size = shared.batch_wh(*epoch, self.batches, *offset + lo, n);
+                let (w, h) = (size[0] as usize, size[1] as usize);
+                let plane = w * h;
                 let (mut images, mut images_u8) = if shared.cfg.u8_images {
                     (Vec::new(), shared.batch_pool.take_u8(n * 3 * plane))
                 } else {
