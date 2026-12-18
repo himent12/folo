@@ -64,11 +64,12 @@ GEMM driver takes its operands as `&dyn Operand` for the same reason. Keep new k
   row-pointer `rows.rs`/`arows.rs`, tile- or K-split parallelism) backs `matmul` and conv2d.
 - On x86-64 CPUs with AVX-512F (detected at runtime; disable with `FOLO_GEMM_NO_AVX512=1`), `gemm/pair.rs` pairs
   adjacent full `NR = 16` column panels into a `6×32` twin-column micro-kernel (12 ZMM accumulators, 2× K-unrolled
-  with an odd-K tail) whenever `m >= MR`, `n >= 2 * NR`, and `kc >= 32`. Each A broadcast feeds both panels
-  simultaneously, cutting A-panel memory traffic in half across `gemm_blocked` (including `gemm_continue`),
+  with an odd-K tail) whenever a tile has `m >= MR`, `n >= 2 * NR`, and `kc >= 32`. Each A broadcast feeds both panels
+  simultaneously, halving A broadcasts for full six-row strips across `gemm_blocked` (including `gemm_continue`),
   `gemm_rows`, `gemm_packed_a_strided_b_serial` (Winograd, polyphase, `up2x`), and `gemm_arows` (SwiGLU FFN and
   conv weight gradients). Because it preserves the `MR×NR` packing layout, `KC` blocking, sequential K FMA order,
-  and `RegEpi` epilogue arithmetic, its outputs are bitwise identical to the AVX2 micro-kernel.
+  and `RegEpi` epilogue arithmetic, its non-NaN outputs are bitwise identical to the AVX2 micro-kernel (preserving
+  exact NaN classification, infinities, and signed zeros).
 - Each GEMM task packs the B panels of its own columns into an L2-sized buffer one `KC` block at a time, reading
   row-contiguous operands row by row so the prefetcher can follow (column tiles first, rows only when there are too
   few columns, about three tasks per thread and none under `PAR_FLOPS` = `2²¹` ≈ 2.1 MFLOPs / 1.05M MACs). `Strided::pack`

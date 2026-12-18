@@ -91,7 +91,6 @@ pub(super) unsafe fn run<const STEP: usize, const SEED: bool>(
 
     for i in (rows.start..rows.end).step_by(MR) {
         let mr = MR.min(rows.end - i);
-        let ap = a(i, mr);
         let row_off = (i - rows.start) * ldc;
         let mut z = if SEED {
             std::array::from_fn(|q| {
@@ -107,18 +106,21 @@ pub(super) unsafe fn run<const STEP: usize, const SEED: bool>(
         } else {
             [[_mm512_setzero_ps(); MR]; 2]
         };
-        let k2 = kc & !1;
-        let mut p = 0;
-        // SAFETY: A supplies readable rows for all MR lanes, both B panels cover NR floats,
-        // and every K step stays within `0..kc`.
-        unsafe {
-            while p < k2 {
-                k_step!(p, ap, z);
-                k_step!(p + 1, ap, z);
-                p += 2;
-            }
-            if p < kc {
-                k_step!(p, ap, z);
+        if kc > 0 {
+            let ap = a(i, mr);
+            let k2 = kc & !1;
+            let mut p = 0;
+            // SAFETY: A supplies readable rows for all MR lanes, both B panels cover NR floats,
+            // and every K step stays within `0..kc`.
+            unsafe {
+                while p < k2 {
+                    k_step!(p, ap, z);
+                    k_step!(p + 1, ap, z);
+                    p += 2;
+                }
+                if p < kc {
+                    k_step!(p, ap, z);
+                }
             }
         }
         if let Some(e) = epi {

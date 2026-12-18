@@ -525,3 +525,65 @@ fn continue_pairs_seed_before_first_fma_bitwise() {
         assert_eq!(bits(&got), bits(&want), "gemm_continue k={k}");
     }
 }
+
+#[test]
+#[should_panic(expected = "gemm_arows: B too small")]
+fn gemm_arows_rejects_wrapping_b_length() {
+    let dummy = [0.0f32; 6];
+    let a_ptrs: Vec<*const f32> = (0..6).map(|_| dummy.as_ptr()).collect();
+    let mut c = vec![0.0f32; 6 * 32];
+    gemm_arows(6, 32, 1usize << 60, &a_ptrs, 0, &[], 0, &mut c, 32, false);
+}
+
+#[test]
+fn paired_panels_match_across_thread_budgets_and_special_ieee() {
+    // 65 x 32 x 513 uses one paired column tile at 1 thread and two single-panel tiles at 8 threads.
+    let (m, n, k) = (65usize, 32usize, 513usize);
+    let a = data(m * k, 701);
+    let b = data(k * n, 702);
+    let bias = data(m, 703);
+    let lhs = Strided::lhs(&a, 0, k, 1);
+    let rhs = Strided::rhs(&b, 0, n, 1);
+    let epi = Some(BiasAct { bias: Some(&bias), act: Some(UnaryOp::Silu) });
+    let mut c1 = vec![0.0f32; m * n];
+    let mut c8 = vec![0.0f32; m * n];
+    gemm_ex(m, n, k, &lhs, &rhs, &mut c1, n, false, 1, epi);
+    gemm_ex(m, n, k, &lhs, &rhs, &mut c8, n, false, 8, epi);
+    assert_eq!(bits(&c1), bits(&c8), "65x32x513 1-thread vs 8-thread parity");
+
+    // Special IEEE-754 values: exact bits for -0.0, +0.0, +/-Inf, and matching NaN classification.
+    let (ms, ns, ks) = (MR + 1, 2 * NR, 33usize);
+    let mut a_sp = data(ms * ks, 801);
+    let mut b_sp = data(ks * ns, 802);
+    let mut init_sp = vec![-0.0f32; ms * ns];
+    a_sp[0] = -0.0;
+    a_sp[1] = f32::INFINITY;
+    a_sp[ks] = f32::NEG_INFINITY;
+    a_sp[2 * ks] = f32::NAN;
+    b_sp[0] = 0.0;
+    b_sp[NR] = -0.0;
+    b_sp[ns + 1] = 2.0;
+    b_sp[2 * ns + NR + 2] = f32::INFINITY;
+    init_sp[0] = -0.0;
+    init_sp[NR] = 0.0;
+    init_sp[ns] = f32::NEG_INFINITY;
+    init_sp[2 * ns + 3] = f32::NAN;
+    let lhs_sp = Strided::lhs(&a_sp, 0, ks, 1);
+    let rhs_sp = Strided::rhs(&b_sp, 0, ns, 1);
+    for acc in [false, true] {
+        let mut got = init_sp.clone();
+        let mut want = init_sp.clone();
+        gemm_ex(ms, ns, ks, &lhs_sp, &rhs_sp, &mut got, ns, acc, 1, None);
+        for col in (0..ns).step_by(NR) {
+            let rhs_col = Strided::rhs(&b_sp, col, ns, 1);
+            gemm_ex(ms, NR, ks, &lhs_sp, &rhs_col, &mut want[col..], ns, acc, 1, None);
+        }
+        for (idx, (&g, &w)) in got.iter().zip(&want).enumerate() {
+            if w.is_nan() {
+                assert!(g.is_nan(), "acc={acc}[{idx}]: expected NaN, got {g}");
+            } else {
+                assert_eq!(g.to_bits(), w.to_bits(), "acc={acc}[{idx}]: {g} vs {w}");
+            }
+        }
+    }
+}

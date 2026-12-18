@@ -71,8 +71,14 @@ pub(crate) fn gemm_arows(
 ) {
     let panels = n.div_ceil(NR);
     assert!(a.len() >= m && ldc >= n, "gemm_arows: bad geometry");
-    assert!(m == 0 || (m - 1) * ldc + n <= c.len(), "gemm_arows: C buffer too small");
-    assert!(n == 0 || k == 0 || (panels - 1) * b_stride + k * NR <= b.len(), "gemm_arows: B too small");
+    let c_req = if m == 0 { Some(0) } else { (m - 1).checked_mul(ldc).and_then(|v| v.checked_add(n)) };
+    assert!(c_req.is_some_and(|r| r <= c.len()), "gemm_arows: C buffer too small");
+    let b_req = if n == 0 || k == 0 {
+        Some(0)
+    } else {
+        (panels - 1).checked_mul(b_stride).and_then(|v| k.checked_mul(NR).and_then(|kn| v.checked_add(kn)))
+    };
+    assert!(b_req.is_some_and(|r| r <= b.len()), "gemm_arows: B too small");
     if m == 0 || n == 0 {
         return;
     }
@@ -92,16 +98,17 @@ pub(crate) fn gemm_arows(
         if super::pair::enabled(m, n, kc) {
             let full_panels = n / NR;
             while q + 2 <= full_panels {
-                let first = b[q * b_stride + kb * NR..].as_ptr();
-                let second = b[(q + 1) * b_stride + kb * NR..].as_ptr();
-                // SAFETY: caller guarantees `k` floats from `a[r] + a_off`, `b` covers both
-                // panels for `kb..kb + kc`, and `c` covers `m x (2 * NR)` from column `q * NR`.
+                let first = &b[q * b_stride + kb * NR..][..kc * NR];
+                let second = &b[(q + 1) * b_stride + kb * NR..][..kc * NR];
+                let (first_ptr, second_ptr) = (first.as_ptr(), second.as_ptr());
+                // SAFETY: caller guarantees `k` floats from `a[r] + a_off`, `first` and `second`
+                // cover `kc * NR` floats each, and `c` covers `m x (2 * NR)` from column `q * NR`.
                 unsafe {
                     super::pair::run::<1, false>(
                         kc,
                         |i, mr| std::array::from_fn(|r| a[i + if r < mr { r } else { 0 }].add(a_off + kb)),
                         0..m,
-                        |p| (first.add(p * NR), second.add(p * NR)),
+                        |p| (first_ptr.add(p * NR), second_ptr.add(p * NR)),
                         c.as_mut_ptr().add(q * NR),
                         ldc,
                         acc,
