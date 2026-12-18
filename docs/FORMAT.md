@@ -207,7 +207,7 @@ Every tensor name falls into exactly one namespace, decided by its first dotted 
 |---|---|
 | *(model)* | anything not starting with a reserved prefix: parameters and buffers from `Module::named_parameters()` / named buffers, e.g. `backbone.stage2.block0.cv1.conv.weight`, `...bn.running_mean`, `...bn.running_var`. BatchNorm `num_batches_tracked` is not stored |
 | `ema.` | `ema.<model name>` for **every** model parameter and floating buffer (complete coverage), plus the scalar `ema.__updates: I64` |
-| `optim.` | `optim.<model name>.<state>` (`momentum_buffer` for SGD; `exp_avg`, `exp_avg_sq` for AdamW; `momentum_buffer` and, on the conv weights of the `decay` groups, `muon_buffer` for MuSGD), plus `optim.__step: I64` |
+| `optim.` | `optim.<model name>.<state>` (`momentum_buffer` for SGD; `exp_avg`, `exp_avg_sq` for AdamW; `momentum_buffer` and, on the 2-D/4-D weights of the `decay` groups, `muon_buffer` plus optional `normuon_v` when NorMuon is enabled for MuSGD), plus `optim.__step: I64` |
 | `sched.` | scheduler scalars, e.g. `sched.__step: I64` |
 | `__` (top level) | reserved for future use. Readers ignore unknown `__*` tensors with a warning |
 
@@ -229,6 +229,7 @@ separately.
   "musgd": { "muon": 0.5, "sgd": 0.5 },                    // MuSGD step weights; only when not the defaults
   "muon_ortho": "polar4" | "polar5" | "polar3_cs9",        // MuSGD ortho schedule; omitted for legacy "ns5"
   "muon_geo": "geo",                                       // MuSGD Conv-GeoMuon mode; omitted for legacy
+  "muon_norm": { "mode": "normuon", "beta2": 0.95, "eps": 1e-10 }, // MuSGD NorMuon mode; omitted when disabled
   "muon_depthwise": ["..."],                               // Muon-group depthwise convs under "geo"; omitted when empty
   "param_steps": { "backbone.stem.conv.weight": 0 } }      // AdamW per-parameter step overrides (< step); omitted when empty
 ```
@@ -242,7 +243,11 @@ resumes with them; `MuSgd::new` means 0.2 / 1.0). `muon_ortho` holds MuSGD's ort
 compatible with pre-Polar checkpoints (note that trainer checkpoints' informational `folo.train` adds `musgd.ortho`).
 `muon_geo` holds MuSGD's optional geometric conditioning mode (`"geo"` for Conv-GeoMuon, docs/MODEL.md §8.2; only on a
 `"musgd"` contract, omitted for legacy so existing checkpoints stay byte-for-byte identical and absent `muon_geo`
-resumes in legacy mode). `muon_depthwise` lists the Muon-group parameter names routed to the zero-GEMM per-channel
+resumes in legacy mode). `muon_norm` holds MuSGD's optional neuron-wise second-moment normalisation mode
+(`{ "mode": "normuon", "beta2": 0.95, "eps": 1e-10 }`; only on a `"musgd"` contract, omitted when disabled so existing
+checkpoints stay byte-for-byte identical; when enabled, eligible Muon parameters store `optim.<model name>.normuon_v`
+of shape `[dims[0]]` `F32`, and stray `normuon_v` tensors are rejected when disabled or on ineligible parameters). Group
+contracts may also set `"cautious": true` on `"adamw"`, `"sgd"`, or `"musgd"` checkpoints (omitted when `false`). `muon_depthwise` lists the Muon-group parameter names routed to the zero-GEMM per-channel
 Polar LMO under `"muon_geo": "geo"` (omitted when empty or in legacy mode; rejected on non-`"musgd"` or non-`"geo"`
 contracts, on duplicates, on names outside Muon groups, or on shapes other than `[C > 1, 1, kH, kW]`), and resuming restores each group's depthwise mask from it.
 `param_steps` holds per-parameter completed update counts on `"adamw"` contracts for parameters whose count differs from

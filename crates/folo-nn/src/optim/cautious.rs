@@ -1,6 +1,7 @@
-//! Cautious update masking (Liang et al. 2024, arXiv:2411.16085) for [`super::AdamW`] and [`super::Sgd`]:
-//! zeroes coordinates whose update disagrees in sign with the reference gradient `g` (`d = g + wd*p` for coupled
-//! SGD) and rescales active entries by `n / max(active, 1)` while preserving `0.0 * NaN = NaN` propagation.
+//! Cautious update masking (Liang et al. 2024, arXiv:2411.16085) for [`super::AdamW`], [`super::Sgd`], and
+//! [`super::MuSgd`]: zeroes coordinates whose update disagrees in sign with the reference gradient `g`
+//! (`d = g + wd*p` for coupled SGD) and rescales active entries by `n / max(active, 1)` while preserving
+//! `0.0 * NaN = NaN` propagation.
 
 use folo_core::{DType, Result, Tensor};
 
@@ -142,6 +143,41 @@ pub(super) fn sgd_decoupled_cautious_slice(p: &mut [f32], g: &[f32], buf: Option
             }
         }
     }
+}
+
+/// Zero-allocation CPU cautious Muon parameter update on contiguous `f32` slices:
+/// zeroes coordinates where `o` disagrees in sign with `g` and rescales active entries by
+/// `n / max(active, 1)`, matching the generic tensor path bitwise.
+pub(super) fn muon_cautious_apply_slice(p: &mut [f32], o: &[f32], g: &[f32], lr: f32) {
+    let n = p.len();
+    assert_eq!((n, n), (o.len(), g.len()));
+    if n == 0 {
+        return;
+    }
+    let active = o.iter().zip(g).filter(|&(&oi, &gi)| same_sign(oi, gi)).count();
+    let neg_step = cautious_neg_step(n, active, lr);
+    for ((pi, &oi), &gi) in p.iter_mut().zip(o).zip(g) {
+        *pi += (oi * mask_f32(oi, gi)) * neg_step;
+    }
+}
+
+/// Apply cautious Muon update `p -= lr * (n / max(active, 1)) * (o * I[same_sign(o, g)])` on any device,
+/// using zero-allocation CPU slices when contiguous/disjoint and zero-host-sync tensor ops on GPU.
+pub(super) fn muon_cautious_apply_tensor(p: &Tensor, o: &Tensor, g: &Tensor, lr: f32) -> Result<()> {
+    if super::cpu_fast_disjoint(&[p], o)
+        && super::cpu_fast_disjoint(&[p], g)
+        && o.is_contiguous()
+        && g.is_contiguous()
+    {
+        o.with_f32_slice(|os| {
+            g.with_f32_slice(|gs| p.update_f32(|ps| muon_cautious_apply_slice(ps, os, gs, lr)))
+        })???;
+        return Ok(());
+    }
+    let (mask, scale) = cautious_mask_and_scale_tensor(o, g)?;
+    let o_eff = o.mul(&mask)?;
+    p.add_assign(&o_eff.mul(&scale.mul_scalar(-lr)?)?)?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -338,21 +374,30 @@ mod tests {
             assert!(opt2.groups()[0].cautious);
         }
 
-        assert!(
-            MuSgd::new(vec![ParamGroup::new("decay", vec![("w".into(), p.clone())]).cautious(true)]).is_err()
-        );
-        let p2 = param(&[3.0, 4.0]);
+        let w = Tensor::from_slice(&[1.0f32, -2.0, 0.5, 3.0], [2, 2]).unwrap().requires_grad_();
+        let b = param(&[3.0, 4.0]);
         let mut musgd = MuSgd::new(vec![
-            ParamGroup::new("decay", vec![("w".into(), p)]).lr(0.01),
-            ParamGroup::new("bias", vec![("b".into(), p2.clone())]).lr(0.01),
+            ParamGroup::new("decay", vec![("w".into(), w.clone())]).lr(0.01).cautious(true),
+            ParamGroup::new("bias", vec![("b".into(), b.clone())]).lr(0.01).cautious(true),
         ])
         .unwrap();
-        musgd.groups_mut()[1].cautious = true;
-        assert!(musgd.step(&grads_for(&p2, &[1.0, -1.0])).is_err());
-        assert_eq!((musgd.step_count(), p2.to_vec::<f32>().unwrap()), (0, vec![3.0, 4.0]));
-        musgd.groups_mut()[1].cautious = false;
-        let mut bad = musgd.contract();
-        (bad.groups[0].lr, bad.groups[1].cautious) = (0.5, true);
-        assert!(musgd.apply_contract(&bad).is_err() && musgd.groups()[0].base_lr == 0.01);
+        let musgd_json = serde_json::to_string(&musgd.contract()).unwrap();
+        assert!(musgd_json.contains("\"cautious\":true"));
+        let mut musgd2 = MuSgd::new(vec![
+            ParamGroup::new("decay", vec![("w".into(), w)]).lr(0.01),
+            ParamGroup::new("bias", vec![("b".into(), b)]).lr(0.01),
+        ])
+        .unwrap();
+        musgd2.apply_contract(&serde_json::from_str::<OptimContract>(&musgd_json).unwrap()).unwrap();
+        assert!(musgd2.groups()[0].cautious && musgd2.groups()[1].cautious);
+        assert!(
+            !serde_json::to_string(
+                &MuSgd::new(vec![ParamGroup::new("decay", vec![("w".into(), p)])]).unwrap().contract()
+            )
+            .unwrap()
+            .contains("cautious")
+        );
+        musgd.step(&grads_for(&musgd.groups()[1].params[0].1, &[1.0, -1.0])).unwrap();
+        assert_eq!(musgd.step_count(), 1);
     }
 }

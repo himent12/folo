@@ -29,6 +29,7 @@ mod cautious;
 mod dispatch;
 mod grads;
 mod musgd;
+mod normuon;
 mod ortho;
 mod sgd;
 pub(crate) mod simd;
@@ -47,6 +48,7 @@ pub(crate) use dispatch::{
 };
 pub use grads::{DeviceUnscaleClip, GradAccumulator, global_grad_norm};
 pub use musgd::{MUON_SCALE, MuSgd, MuSgdWeights, is_muon_group};
+pub use normuon::{MuonNormMode, NORMUON_DEFAULT_BETA2, NORMUON_DEFAULT_EPS, NorMuonConfig};
 pub use ortho::{
     MuonGeoMode, MuonOrtho, NS_COEFFS, NS_EPS, NS_STEPS, NS5_SCHEDULE, POLAR3_CS9_COEFFS, POLAR4_COEFFS,
     POLAR5_COEFFS, muon_scale, muon_scale_geo, orthogonalize, orthogonalize_many, orthogonalize_many_with,
@@ -115,7 +117,7 @@ pub struct ParamGroup {
     pub decoupled_wd: bool,
     /// Cautious decoupled weight decay: apply decoupled decay only where `u · p > 0`.
     pub cautious_wd: bool,
-    /// Opt-in Cautious update masking (Liang et al. 2024; supported by [`AdamW`] and [`Sgd`], rejected by [`MuSgd`]).
+    /// Opt-in Cautious update masking (Liang et al. 2024; supported by [`AdamW`], [`Sgd`], and [`MuSgd`]).
     pub cautious: bool,
     /// Per-parameter depthwise conv mask aligned with `params` (empty = all false) for `Conv-GeoMuon`.
     pub depthwise: Vec<bool>,
@@ -198,7 +200,7 @@ impl ParamGroup {
         self
     }
 
-    /// Enable or disable Cautious update masking for [`AdamW`] and [`Sgd`].
+    /// Enable or disable Cautious update masking for [`AdamW`], [`Sgd`], and [`MuSgd`].
     pub fn cautious(mut self, on: bool) -> Self {
         self.cautious = on;
         self
@@ -291,6 +293,7 @@ fn group_contract<O: Optimizer + ?Sized>(o: &O) -> OptimContract {
         musgd: None,
         muon_ortho: None,
         muon_geo: None,
+        muon_norm: None,
         muon_depthwise: Vec::new(),
         param_steps: BTreeMap::new(),
     }
@@ -310,11 +313,15 @@ pub(crate) fn check_optim_contract_fields(c: &OptimContract, err: impl Fn(String
         ("musgd", c.musgd.is_some(), OptimKind::MuSgd),
         ("muon_ortho", c.muon_ortho.is_some(), OptimKind::MuSgd),
         ("muon_geo", c.muon_geo.is_some(), OptimKind::MuSgd),
+        ("muon_norm", c.muon_norm.is_some(), OptimKind::MuSgd),
         ("param_steps", !c.param_steps.is_empty(), OptimKind::AdamW),
     ] {
         if present && c.kind != allowed {
             return Err(err(format!("folo.optim: a `{}` contract cannot have `{field}`", c.kind.as_str())));
         }
+    }
+    if let Some(norm) = c.muon_norm {
+        norm.validate().map_err(|e| err(format!("folo.optim: {e}")))?;
     }
     if !c.muon_depthwise.is_empty() && (c.kind != OptimKind::MuSgd || c.muon_geo != Some(MuonGeoMode::Geo)) {
         return Err(err(
@@ -360,14 +367,6 @@ fn apply_group_contract<O: Optimizer + ?Sized>(o: &mut O, c: &OptimContract) -> 
             }
         }
     }
-    if kind == OptimKind::MuSgd
-        && let Some(gc) = c.groups.iter().find(|gc| gc.cautious)
-    {
-        return Err(Error::Load(format!(
-            "folo.optim group `{}`: `cautious` is only supported for `sgd` and `adamw`",
-            gc.name
-        )));
-    }
     for (g, gc) in o.groups_mut().iter_mut().zip(&c.groups) {
         gc.apply_to(g, kind)?;
     }
@@ -394,6 +393,9 @@ pub struct OptimContract {
     /// Optional `Conv-GeoMuon` mode (`"geo"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub muon_geo: Option<MuonGeoMode>,
+    /// Optional neuron-wise second-moment normalisation mode (`NorMuon`) for `MuSgd`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub muon_norm: Option<MuonNormMode>,
     /// Muon-group parameter names routed to depthwise Polar LMO under `muon_geo: "geo"`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub muon_depthwise: Vec<String>,
@@ -432,7 +434,7 @@ pub struct GroupContract {
     /// Cautious decoupled weight decay (SGD / MuSGD).
     #[serde(default, skip_serializing_if = "is_false")]
     pub cautious_wd: bool,
-    /// Cautious update masking (AdamW / SGD).
+    /// Cautious update masking (AdamW / SGD / MuSGD).
     #[serde(default, skip_serializing_if = "is_false")]
     pub cautious: bool,
 }
@@ -455,7 +457,7 @@ impl GroupContract {
             eps: (!sgd).then_some(g.eps),
             decoupled_wd: sgd && g.decoupled_wd,
             cautious_wd: sgd && g.cautious_wd,
-            cautious: kind != OptimKind::MuSgd && g.cautious,
+            cautious: g.cautious,
         }
     }
 
@@ -464,12 +466,6 @@ impl GroupContract {
         (g.base_lr, g.weight_decay) = (self.lr, self.weight_decay);
         match kind {
             OptimKind::Sgd | OptimKind::MuSgd => {
-                if kind == OptimKind::MuSgd && self.cautious {
-                    return Err(Error::Load(format!(
-                        "folo.optim group `{}`: `cautious` is only supported for `sgd` and `adamw`",
-                        self.name
-                    )));
-                }
                 g.base_momentum = self.momentum.ok_or_else(|| missing("momentum"))?;
                 g.nesterov = self.nesterov.ok_or_else(|| missing("nesterov"))?;
                 (g.decoupled_wd, g.cautious_wd) = (self.decoupled_wd, self.cautious_wd);

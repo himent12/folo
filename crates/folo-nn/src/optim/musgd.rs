@@ -1,5 +1,6 @@
 //! MuSGD: SGD plus a Muon (orthogonalised momentum) update on every matrix-shaped weight (docs/MODEL.md §8.2),
-//! with optional Polar-FOLO orthogonalisation schedules and `Conv-GeoMuon` depthwise Polar LMO.
+//! with optional Polar-FOLO orthogonalisation schedules, `Conv-GeoMuon` depthwise Polar LMO,
+//! NorMuon neuron-wise second-moment normalisation, and Cautious update masking.
 
 use std::collections::{HashMap, HashSet};
 
@@ -7,9 +8,12 @@ use folo_core::backend::{MuonSettings, OptimStep};
 use folo_core::{DType, Device, Tensor};
 use serde::{Deserialize, Serialize};
 
+use super::cautious::muon_cautious_apply_tensor;
+use super::normuon::{MuonNormMode, NorMuonConfig, collect_normuon_state, normuon_apply_inplace};
 use super::ortho::{MuonGeoMode, MuonOrtho, NS_EPS, muon_scale, muon_scale_geo, orthogonalize_many_geo};
 use super::simd::{
-    axpby_slice, muon_dw_polar_fused_slice, muon_dw_polar_step_slice, muon_momentum_nesterov_slice,
+    BIG_THRESH, DOWN_SCALE, axpby_slice, muon_dw_polar_fused_slice, muon_dw_polar_step_slice,
+    muon_momentum_nesterov_slice,
 };
 use super::{
     GradRef, GradSource, OptimContract, OptimKind, Optimizer, PAR_THRESHOLD, ParamGroup, Sgd,
@@ -30,9 +34,11 @@ pub fn is_muon_group(name: &str) -> bool {
 pub struct MuSgd {
     sgd: Sgd,
     muon: Vec<Vec<Option<Tensor>>>,
+    normuon_v: Vec<Vec<Option<Tensor>>>,
     weights: MuSgdWeights,
     ortho: MuonOrtho,
     geo: MuonGeoMode,
+    norm_mode: MuonNormMode,
 }
 
 /// The two factors of a [`MuSgd`] step on a Muon parameter (`muon · lr · O` + SGD at `sgd · lr`).
@@ -86,18 +92,34 @@ impl MuSgd {
         geo: MuonGeoMode,
     ) -> Result<Self> {
         weights.validate()?;
-        if groups.iter().any(|g| g.cautious) {
-            return Err(Error::Invalid(
-                "MuSgd does not support cautious update masking (use Sgd or AdamW)".into(),
-            ));
-        }
         if geo == MuonGeoMode::Geo {
             Self::validate_depthwise(&groups)?;
         }
         let muon = groups.iter().map(|g| vec![None; g.params.len()]).collect();
-        let mut s = MuSgd { sgd: Sgd::new(groups)?, muon, weights, ortho, geo };
+        let normuon_v = groups.iter().map(|g| vec![None; g.params.len()]).collect();
+        let mut s = MuSgd {
+            sgd: Sgd::new(groups)?,
+            muon,
+            normuon_v,
+            weights,
+            ortho,
+            geo,
+            norm_mode: MuonNormMode::None,
+        };
         s.ensure_buffers()?;
         Ok(s)
+    }
+
+    /// Enable NorMuon neuron-wise second-moment normalisation (Li et al. 2025, arXiv:2510.05491)
+    /// with EMA decay `beta2` (default `0.95`, `eps = 1e-10`).
+    pub fn with_normuon(self, beta2: f64) -> Result<Self> {
+        self.with_norm_mode(MuonNormMode::NorMuon(NorMuonConfig::new(beta2)))
+    }
+
+    /// Set the neuron-wise normalisation mode [`MuonNormMode`] (builder).
+    pub fn with_norm_mode(mut self, mode: MuonNormMode) -> Result<Self> {
+        self.set_norm_mode(mode)?;
+        Ok(self)
     }
 
     fn validate_depthwise(groups: &[ParamGroup]) -> Result<()> {
@@ -143,15 +165,41 @@ impl MuSgd {
         self.ensure_buffers()
     }
 
-    fn uses_muon(g: &ParamGroup, p: &Tensor) -> bool {
+    /// The neuron-wise normalisation mode (`NorMuon`).
+    pub fn norm_mode(&self) -> MuonNormMode {
+        self.norm_mode
+    }
+
+    /// Set the neuron-wise normalisation mode (`NorMuon`), validating and allocating/clearing buffers.
+    pub fn set_norm_mode(&mut self, mode: MuonNormMode) -> Result<()> {
+        mode.validate()?;
+        self.norm_mode = mode;
+        self.ensure_buffers()
+    }
+
+    pub(crate) fn uses_muon(g: &ParamGroup, p: &Tensor) -> bool {
         is_muon_group(&g.name) && matches!(p.rank(), 2 | 4)
     }
 
     fn ensure_buffers(&mut self) -> Result<()> {
+        let want_normuon = self.norm_mode.config().is_some();
         for (gi, g) in self.sgd.groups().iter().enumerate() {
             for (pi, (_, p)) in g.params.iter().enumerate() {
-                if Self::uses_muon(g, p) && self.muon[gi][pi].is_none() {
-                    self.muon[gi][pi] = Some(Tensor::zeros_with(p.shape(), DType::F32, p.device())?);
+                if Self::uses_muon(g, p) {
+                    if self.muon[gi][pi].is_none() {
+                        self.muon[gi][pi] = Some(Tensor::zeros_with(p.shape(), DType::F32, p.device())?);
+                    }
+                    if want_normuon && self.normuon_v[gi][pi].is_none() {
+                        self.normuon_v[gi][pi] =
+                            Some(Tensor::zeros_with([p.dims()[0]], DType::F32, p.device())?);
+                    }
+                }
+            }
+        }
+        if !want_normuon {
+            for gv in &mut self.normuon_v {
+                for v in gv {
+                    *v = None;
                 }
             }
         }
@@ -163,25 +211,37 @@ impl MuSgd {
         self.muon.get(group)?.get(param)?.as_ref()
     }
 
+    /// The NorMuon per-row second-moment buffer `[dims[0]]` of a parameter, when NorMuon is enabled.
+    pub fn normuon_buffer(&self, group: usize, param: usize) -> Option<&Tensor> {
+        self.normuon_v.get(group)?.get(param)?.as_ref()
+    }
+
     fn muon_step(&self, grads: &dyn GradSource) -> Result<()> {
         let _g = folo_core::no_grad();
         struct Active<'a> {
             mu: f32,
             nesterov: bool,
+            cautious: bool,
             lr: f32,
             ps: Vec<&'a Tensor>,
             bs: Vec<&'a Tensor>,
+            vs: Vec<Option<&'a Tensor>>,
             dws: Vec<bool>,
             gs: Vec<GradRef<'a>>,
         }
+        let normuon = self.norm_mode.config();
         let mut active: Vec<Active<'_>> = Vec::new();
         for (gi, g) in self.sgd.groups().iter().enumerate() {
-            let (mut ps, mut bs, mut dws, mut gs) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+            let (mut ps, mut bs, mut vs, mut dws, mut gs) =
+                (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
             for (pi, (name, p)) in g.params.iter().enumerate() {
                 let (Some(b), Some(gr)) = (&self.muon[gi][pi], grads.grad(p)) else { continue };
                 check_grad_shape("musgd", name, gr, p)?;
                 ps.push(p);
                 bs.push(b);
+                if normuon.is_some() {
+                    vs.push(self.normuon_v[gi][pi].as_ref());
+                }
                 dws.push(self.geo != MuonGeoMode::Legacy && g.is_depthwise(pi));
                 gs.push(GradRef::as_f32(gr)?);
             }
@@ -189,9 +249,11 @@ impl MuSgd {
                 active.push(Active {
                     mu: g.momentum as f32,
                     nesterov: g.nesterov,
+                    cautious: g.cautious,
                     lr: (self.weights.muon * g.lr) as f32,
                     ps,
                     bs,
+                    vs,
                     dws,
                     gs,
                 });
@@ -215,7 +277,9 @@ impl MuSgd {
         } else {
             (1.0, true)
         };
-        let can_fuse_all = self.ortho != MuonOrtho::Ns5
+        let can_fuse_all = normuon.is_none()
+            && active.iter().all(|a| !a.cautious)
+            && self.ortho != MuonOrtho::Ns5
             && active.len() >= 2
             && !first_dev.is_cpu()
             && active.iter().all(|a| {
@@ -253,9 +317,11 @@ impl MuSgd {
             let cfg = MuonStepCfg {
                 mu: active[0].mu,
                 nesterov: active[0].nesterov,
+                cautious: false,
                 lr: step_lr,
                 ortho: self.ortho,
                 geo: self.geo,
+                normuon: None,
             };
             axpby_many(&bs, &gr, cfg.mu, 1.0 - cfg.mu)?;
             if muon_fused_with_scales(&ps, &bs, &gr, &scales, &dws, cfg)? {
@@ -265,26 +331,40 @@ impl MuSgd {
                 let c = MuonStepCfg {
                     mu: a.mu,
                     nesterov: a.nesterov,
+                    cautious: a.cautious,
                     lr: a.lr,
                     ortho: self.ortho,
                     geo: self.geo,
+                    normuon,
                 };
-                muon_step_tensor_ops(&a.ps, &a.bs, &a.gs, &a.dws, c)?;
+                muon_step_tensor_ops(&a.ps, &a.bs, &a.vs, &a.gs, &a.dws, c)?;
             }
             return Ok(());
         }
         for a in &active {
-            let c =
-                MuonStepCfg { mu: a.mu, nesterov: a.nesterov, lr: a.lr, ortho: self.ortho, geo: self.geo };
+            let c = MuonStepCfg {
+                mu: a.mu,
+                nesterov: a.nesterov,
+                cautious: a.cautious,
+                lr: a.lr,
+                ortho: self.ortho,
+                geo: self.geo,
+                normuon,
+            };
             if a.ps.iter().all(|p| p.device().is_cpu()) {
-                muon_step_cpu(&a.ps, &a.bs, &a.gs, &a.dws, c)?;
+                muon_step_cpu(&a.ps, &a.bs, &a.vs, &a.gs, &a.dws, c)?;
                 continue;
             }
             let gr: Vec<&Tensor> = a.gs.iter().map(GradRef::as_tensor).collect();
             axpby_many(&a.bs, &gr, c.mu, 1.0 - c.mu)?;
-            let scales: Vec<f32> = a.ps.iter().zip(&a.dws).map(|(p, &dw)| scale_of(p, dw)).collect();
-            if !muon_fused_with_scales(&a.ps, &a.bs, &gr, &scales, &a.dws, c)? {
-                muon_step_tensor_ops(&a.ps, &a.bs, &a.gs, &a.dws, c)?;
+            let fused_ok = if normuon.is_none() && !c.cautious {
+                let scales: Vec<f32> = a.ps.iter().zip(&a.dws).map(|(p, &dw)| scale_of(p, dw)).collect();
+                muon_fused_with_scales(&a.ps, &a.bs, &gr, &scales, &a.dws, c)?
+            } else {
+                false
+            };
+            if !fused_ok {
+                muon_step_tensor_ops(&a.ps, &a.bs, &a.vs, &a.gs, &a.dws, c)?;
             }
         }
         Ok(())
@@ -295,14 +375,17 @@ impl MuSgd {
 struct MuonStepCfg {
     mu: f32,
     nesterov: bool,
+    cautious: bool,
     lr: f32,
     ortho: MuonOrtho,
     geo: MuonGeoMode,
+    normuon: Option<NorMuonConfig>,
 }
 
 fn muon_step_cpu(
     ps: &[&Tensor],
     bs: &[&Tensor],
+    vs: &[Option<&Tensor>],
     gs: &[GradRef<'_>],
     dws: &[bool],
     c: MuonStepCfg,
@@ -310,21 +393,33 @@ fn muon_step_cpu(
     use rayon::prelude::*;
 
     let one_minus_mu = 1.0 - c.mu;
-    let (all_written_unique, grad_clean) =
-        check_aliasing(ps.iter().copied().chain(bs.iter().copied()), gs.iter().map(GradRef::as_tensor));
+    let (all_written_unique, grad_clean) = check_aliasing(
+        ps.iter().copied().chain(bs.iter().copied()).chain(vs.iter().flatten().copied()),
+        gs.iter().map(GradRef::as_tensor),
+    );
     if !grad_clean {
         let gr: Vec<&Tensor> = gs.iter().map(GradRef::as_tensor).collect();
         axpby_many(bs, &gr, c.mu, one_minus_mu)?;
-        return muon_step_tensor_ops(ps, bs, gs, dws, c);
+        return muon_step_tensor_ops(ps, bs, vs, gs, dws, c);
     }
-    let is_fast = |i: usize| cpu_fast_disjoint(&[ps[i], bs[i]], gs[i].as_tensor());
+    let is_fast = |i: usize| match vs.get(i).copied().flatten() {
+        Some(v) => cpu_fast_disjoint(&[ps[i], bs[i], v], gs[i].as_tensor()),
+        None => cpu_fast_disjoint(&[ps[i], bs[i]], gs[i].as_tensor()),
+    };
     let total_numel: usize = ps.iter().map(|p| p.numel()).sum();
     let can_par =
         (0..ps.len()).all(is_fast) && total_numel >= PAR_THRESHOLD && ps.len() > 1 && all_written_unique;
 
-    let prepare_one = |i: usize| -> Result<Option<(&Tensor, Tensor)>> {
-        let (p, b, g, dw) = (ps[i], bs[i], gs[i].as_tensor(), dws[i]);
-        if dw {
+    struct PreparedMat<'a> {
+        p: &'a Tensor,
+        u: Tensor,
+        v: Option<&'a Tensor>,
+        g: &'a Tensor,
+    }
+
+    let prepare_one = |i: usize| -> Result<Option<PreparedMat<'_>>> {
+        let (p, b, v, g, dw) = (ps[i], bs[i], vs.get(i).copied().flatten(), gs[i].as_tensor(), dws[i]);
+        if dw && c.normuon.is_none() && !c.cautious {
             let (rows, cols) = (p.dims()[0], p.numel() / p.dims()[0].max(1));
             g.with_f32_slice(|gs| {
                 b.update_f32(|bs| {
@@ -335,21 +430,36 @@ fn muon_step_cpu(
             })???;
             return Ok(None);
         }
-        if c.nesterov {
+        let u = if c.nesterov {
             let mut u_vec = vec![0.0f32; p.numel()];
             g.with_f32_slice(|gs| {
                 b.update_f32(|bs| muon_momentum_nesterov_slice(bs, gs, &mut u_vec, c.mu))
             })??;
-            Ok(Some((p, Tensor::from_vec(u_vec, p.shape().clone())?)))
+            Tensor::from_vec(u_vec, p.shape().clone())?
         } else {
             g.with_f32_slice(|gs| b.update_f32(|bs| axpby_slice(bs, gs, c.mu, one_minus_mu)))??;
-            Ok(Some((p, b.clone())))
+            b.clone()
+        };
+        if dw {
+            let mut o = muon_dw_polar_o_tensor(&u)?;
+            if let Some(cfg) = c.normuon {
+                normuon_apply_inplace(&mut o, v.expect("allocated"), cfg)?;
+            }
+            if c.cautious {
+                muon_cautious_apply_tensor(p, &o, g, c.lr)?;
+            } else {
+                axpby_many(&[p], &[&o], 1.0, -c.lr)?;
+            }
+            return Ok(None);
         }
+        Ok(Some(PreparedMat { p, u, v, g }))
     };
 
     let (mut mat_ps, mut mat_us) = (Vec::with_capacity(ps.len()), Vec::with_capacity(ps.len()));
+    let mut mat_vs = if c.normuon.is_some() { Vec::with_capacity(ps.len()) } else { Vec::new() };
+    let mut mat_gs = if c.cautious { Vec::with_capacity(ps.len()) } else { Vec::new() };
     if can_par {
-        let prepared: Vec<Option<(&Tensor, Tensor)>> = folo_core::cpu::in_pool(|| {
+        let prepared: Vec<Option<PreparedMat<'_>>> = folo_core::cpu::in_pool(|| {
             (0..ps.len())
                 .into_par_iter()
                 .map(|i| {
@@ -358,28 +468,98 @@ fn muon_step_cpu(
                 })
                 .collect::<Result<Vec<_>>>()
         })?;
-        for (p, u) in prepared.into_iter().flatten() {
-            mat_ps.push(p);
-            mat_us.push(u);
+        for m in prepared.into_iter().flatten() {
+            mat_ps.push(m.p);
+            mat_us.push(m.u);
+            if c.normuon.is_some() {
+                mat_vs.push(m.v);
+            }
+            if c.cautious {
+                mat_gs.push(m.g);
+            }
         }
     } else {
         for i in 0..ps.len() {
             if is_fast(i) {
-                if let Some((p, u)) = prepare_one(i)? {
-                    mat_ps.push(p);
-                    mat_us.push(u);
+                if let Some(m) = prepare_one(i)? {
+                    mat_ps.push(m.p);
+                    mat_us.push(m.u);
+                    if c.normuon.is_some() {
+                        mat_vs.push(m.v);
+                    }
+                    if c.cautious {
+                        mat_gs.push(m.g);
+                    }
                 }
             } else {
                 axpby_many(&[bs[i]], &[gs[i].as_tensor()], c.mu, one_minus_mu)?;
-                muon_step_tensor_ops(&[ps[i]], &[bs[i]], std::slice::from_ref(&gs[i]), &[dws[i]], c)?;
+                let vi = vs.get(i).copied().flatten();
+                let v_slice: &[Option<&Tensor>] =
+                    if c.normuon.is_some() { std::slice::from_ref(&vi) } else { &[] };
+                muon_step_tensor_ops(
+                    &[ps[i]],
+                    &[bs[i]],
+                    v_slice,
+                    std::slice::from_ref(&gs[i]),
+                    &[dws[i]],
+                    c,
+                )?;
             }
         }
     }
     if mat_ps.is_empty() {
         return Ok(());
     }
-    let os = orthogonalize_many_geo(&mat_us, c.ortho, c.geo)?;
-    axpby_many(&mat_ps, &os.iter().collect::<Vec<_>>(), 1.0, -c.lr)
+    let mut os = orthogonalize_many_geo(&mat_us, c.ortho, c.geo)?;
+    if let Some(cfg) = c.normuon {
+        if can_par {
+            folo_core::cpu::in_pool(|| {
+                os.par_iter_mut().zip(mat_vs.par_iter()).try_for_each(|(o, v)| {
+                    let _g = folo_core::no_grad();
+                    normuon_apply_inplace(o, v.expect("allocated"), cfg)
+                })
+            })?;
+        } else {
+            for (o, v) in os.iter_mut().zip(&mat_vs) {
+                normuon_apply_inplace(o, v.expect("allocated"), cfg)?;
+            }
+        }
+    }
+    if c.cautious {
+        if can_par {
+            folo_core::cpu::in_pool(|| {
+                mat_ps.par_iter().zip(os.par_iter()).zip(mat_gs.par_iter()).try_for_each(|((&p, o), &g)| {
+                    let _g = folo_core::no_grad();
+                    muon_cautious_apply_tensor(p, o, g, c.lr)
+                })
+            })?;
+            Ok(())
+        } else {
+            for ((&p, o), &g) in mat_ps.iter().zip(&os).zip(&mat_gs) {
+                muon_cautious_apply_tensor(p, o, g, c.lr)?;
+            }
+            Ok(())
+        }
+    } else {
+        axpby_many(&mat_ps, &os.iter().collect::<Vec<_>>(), 1.0, -c.lr)
+    }
+}
+
+/// Per-channel Polar LMO direction `O` for a depthwise conv weight `[C, 1, kH, kW]`,
+/// running tensor ops on all devices (zero host synchronisation on GPU).
+fn muon_dw_polar_o_tensor(u: &Tensor) -> Result<Tensor> {
+    let (rows, cols) = (u.dims()[0], u.numel() / u.dims()[0].max(1));
+    if rows == 0 || cols == 0 {
+        return Ok(u.clone());
+    }
+    let u_2d = u.contiguous()?.reshape([rows, cols])?;
+    let max_abs = u_2d.abs()?.max([1], true)?;
+    let one = max_abs.ones_like()?;
+    let sc = max_abs.gt_scalar(BIG_THRESH)?.where_cond(&one.mul_scalar(DOWN_SCALE)?, &one)?;
+    let us = u_2d.mul(&sc)?;
+    let eps_s = sc.mul_scalar(NS_EPS)?;
+    let denom = us.square()?.sum([1], true)?.sqrt()?.add(&eps_s)?;
+    Ok(us.div(&denom)?.reshape(u.shape().clone())?)
 }
 
 fn muon_dw_step_tensor(p: &Tensor, u: &Tensor, lr: f32) -> Result<()> {
@@ -392,11 +572,8 @@ fn muon_dw_step_tensor(p: &Tensor, u: &Tensor, lr: f32) -> Result<()> {
     let mut o_cpu = vec![0.0f32; u_cpu.len()];
     for r in 0..rows {
         let row = &u_cpu[r * cols..(r + 1) * cols];
-        let sc_big = if row.iter().fold(0.0f32, |m, &v| m.max(v.abs())) > crate::optim::simd::BIG_THRESH {
-            crate::optim::simd::DOWN_SCALE
-        } else {
-            1.0
-        };
+        let sc_big =
+            if row.iter().fold(0.0f32, |m, &v| m.max(v.abs())) > BIG_THRESH { DOWN_SCALE } else { 1.0 };
         let sq = row.iter().fold(0.0f32, |acc, &v| {
             let vs = if sc_big != 1.0 { v * sc_big } else { v };
             acc + vs * vs
@@ -413,10 +590,25 @@ fn muon_dw_step_tensor(p: &Tensor, u: &Tensor, lr: f32) -> Result<()> {
 fn muon_step_tensor_ops(
     ps: &[&Tensor],
     bs: &[&Tensor],
+    vs: &[Option<&Tensor>],
     gs: &[GradRef<'_>],
     dws: &[bool],
     c: MuonStepCfg,
 ) -> Result<()> {
+    // Snapshot any cautious gradient that aliases a writable parameter or NorMuon buffer
+    // before the first in-place update modifies that storage.
+    let cautious_snaps: Vec<Option<Tensor>> = if c.cautious {
+        gs.iter()
+            .map(|g| {
+                let gt = g.as_tensor();
+                let aliases_written =
+                    ps.iter().any(|p| p.same_storage(gt)) || vs.iter().flatten().any(|v| v.same_storage(gt));
+                if aliases_written { Ok(Some(gt.mul_scalar(1.0)?)) } else { Ok(None) }
+            })
+            .collect::<Result<Vec<_>>>()?
+    } else {
+        Vec::new()
+    };
     let us = if c.nesterov {
         let us =
             gs.iter().map(|x| x.as_tensor().mul_scalar(1.0 - c.mu)).collect::<folo_core::Result<Vec<_>>>()?;
@@ -426,19 +618,53 @@ fn muon_step_tensor_ops(
         bs.iter().map(|b| b.mul_scalar(1.0)).collect::<folo_core::Result<Vec<_>>>()?
     };
     let (mut mat_ps, mut mat_us) = (Vec::new(), Vec::new());
-    for ((&p, u), &dw) in ps.iter().zip(us).zip(dws) {
+    let mut mat_vs = Vec::new();
+    let mut mat_gs = Vec::new();
+    for (i, ((&p, u), &dw)) in ps.iter().zip(us).zip(dws).enumerate() {
+        let v = vs.get(i).copied().flatten();
+        let g = || cautious_snaps[i].as_ref().unwrap_or_else(|| gs[i].as_tensor());
         if dw {
-            muon_dw_step_tensor(p, &u, c.lr)?;
+            if c.normuon.is_none() && !c.cautious {
+                muon_dw_step_tensor(p, &u, c.lr)?;
+            } else {
+                let mut o = muon_dw_polar_o_tensor(&u)?;
+                if let Some(cfg) = c.normuon {
+                    normuon_apply_inplace(&mut o, v.expect("allocated"), cfg)?;
+                }
+                if c.cautious {
+                    muon_cautious_apply_tensor(p, &o, g(), c.lr)?;
+                } else {
+                    p.add_scaled_assign(&o, -c.lr)?;
+                }
+            }
         } else {
             mat_ps.push(p);
             mat_us.push(u);
+            if c.normuon.is_some() {
+                mat_vs.push(v);
+            }
+            if c.cautious {
+                mat_gs.push(g());
+            }
         }
     }
     if mat_ps.is_empty() {
         return Ok(());
     }
-    let os = orthogonalize_many_geo(&mat_us, c.ortho, c.geo)?;
-    axpby_many(&mat_ps, &os.iter().collect::<Vec<_>>(), 1.0, -c.lr)
+    let mut os = orthogonalize_many_geo(&mat_us, c.ortho, c.geo)?;
+    if let Some(cfg) = c.normuon {
+        for (o, v) in os.iter_mut().zip(&mat_vs) {
+            normuon_apply_inplace(o, v.expect("allocated"), cfg)?;
+        }
+    }
+    if c.cautious {
+        for ((&p, o), &g) in mat_ps.iter().zip(&os).zip(&mat_gs) {
+            muon_cautious_apply_tensor(p, o, g, c.lr)?;
+        }
+        Ok(())
+    } else {
+        axpby_many(&mat_ps, &os.iter().collect::<Vec<_>>(), 1.0, -c.lr)
+    }
 }
 
 fn muon_fused_with_scales(
@@ -508,11 +734,6 @@ impl Optimizer for MuSgd {
     }
 
     fn step(&mut self, grads: &dyn GradSource) -> Result<()> {
-        if self.sgd.groups().iter().any(|g| g.cautious) {
-            return Err(Error::Invalid(
-                "MuSgd does not support cautious update masking (use Sgd or AdamW)".into(),
-            ));
-        }
         self.ensure_buffers()?;
         let f16_shadows = collect_f16_shadow_indices(self.sgd.groups(), grads);
         self.muon_step(grads)?;
@@ -539,6 +760,7 @@ impl Optimizer for MuSgd {
         c.musgd = (self.weights != MuSgdWeights::default()).then_some(self.weights);
         c.muon_ortho = (self.ortho != MuonOrtho::Ns5).then_some(self.ortho);
         c.muon_geo = (!self.geo.is_legacy()).then_some(self.geo);
+        c.muon_norm = (!self.norm_mode.is_none()).then_some(self.norm_mode);
         if self.geo == MuonGeoMode::Geo {
             c.muon_depthwise = self
                 .sgd
@@ -560,9 +782,15 @@ impl Optimizer for MuSgd {
     fn apply_contract(&mut self, c: &OptimContract) -> Result<()> {
         let weights = c.musgd.unwrap_or(self.weights);
         weights.validate().map_err(|e| Error::Load(format!("folo.optim: {e}")))?;
+        let norm_mode = c.muon_norm.unwrap_or(MuonNormMode::None);
+        norm_mode.validate().map_err(|e| Error::Load(format!("folo.optim: {e}")))?;
         apply_group_contract(self, c)?;
-        (self.weights, self.ortho, self.geo) =
-            (weights, c.muon_ortho.unwrap_or(MuonOrtho::Ns5), c.muon_geo.unwrap_or(MuonGeoMode::Legacy));
+        (self.weights, self.ortho, self.geo, self.norm_mode) = (
+            weights,
+            c.muon_ortho.unwrap_or(MuonOrtho::Ns5),
+            c.muon_geo.unwrap_or(MuonGeoMode::Legacy),
+            norm_mode,
+        );
         if self.geo == MuonGeoMode::Geo {
             let dw_set: HashSet<&str> = c.muon_depthwise.iter().map(String::as_str).collect();
             for g in self.sgd.groups_mut() {
@@ -585,6 +813,15 @@ impl Optimizer for MuSgd {
                 }
             }
         }
+        if self.norm_mode.config().is_some() {
+            for (gi, g) in self.sgd.groups().iter().enumerate() {
+                for (pi, (name, _)) in g.params.iter().enumerate() {
+                    if let Some(v) = &self.normuon_v[gi][pi] {
+                        out.push((format!("{name}.normuon_v"), v.clone()));
+                    }
+                }
+            }
+        }
         Ok(out)
     }
 
@@ -592,6 +829,9 @@ impl Optimizer for MuSgd {
         self.sgd.to_device(device)?;
         for b in self.muon.iter().flatten().flatten() {
             b.to_device_(device)?;
+        }
+        for v in self.normuon_v.iter().flatten().flatten() {
+            v.to_device_(device)?;
         }
         Ok(())
     }
@@ -601,13 +841,23 @@ impl Optimizer for MuSgd {
             collect_state(self.sgd.groups(), state, "MuSGD", &["muon_buffer"], Self::uses_muon, |_| {
                 step > 0
             })?;
+        let loaded_normuon = if self.norm_mode.config().is_some() {
+            collect_normuon_state(self.sgd.groups(), state, Self::uses_muon, step > 0)?
+        } else {
+            Vec::new()
+        };
         self.sgd.load_state(step, state)?;
         self.muon = self.sgd.groups().iter().map(|g| vec![None; g.params.len()]).collect();
+        self.normuon_v = self.sgd.groups().iter().map(|g| vec![None; g.params.len()]).collect();
         self.ensure_buffers()?;
         let _g = folo_core::no_grad();
         for (gi, pi, _, t) in loaded {
             let b = self.muon[gi][pi].as_ref().expect("allocated above");
             b.copy_from(&t.to_device(b.device())?)?;
+        }
+        for (gi, pi, t) in loaded_normuon {
+            let v = self.normuon_v[gi][pi].as_ref().expect("allocated above");
+            v.copy_from(&t.to_device(v.device())?)?;
         }
         Ok(())
     }

@@ -405,12 +405,21 @@ impl FoloFile {
             OptimKind::AdamW => &["exp_avg", "exp_avg_sq"],
             OptimKind::MuSgd => &["momentum_buffer", "muon_buffer"],
         };
-        let state_names: BTreeSet<String> = optimizer
+        let mut state_names: BTreeSet<String> = optimizer
             .groups()
             .iter()
             .flat_map(|g| &g.params)
             .flat_map(|(n, _)| states.iter().map(move |s| format!("{n}.{s}")))
             .collect();
+        if optimizer.kind() == OptimKind::MuSgd && c.optim.muon_norm.and_then(|m| m.config()).is_some() {
+            for g in optimizer.groups() {
+                for (n, p) in &g.params {
+                    if crate::optim::MuSgd::uses_muon(g, p) {
+                        state_names.insert(format!("{n}.normuon_v"));
+                    }
+                }
+            }
+        }
         let (mut state, mut unexpected) = (HashMap::new(), Vec::new());
         for n in self.names(Namespace::Optim) {
             let key = &n["optim.".len()..];
