@@ -211,9 +211,9 @@ Running Experiment 3's full 5,000-image `val2017` evaluation exposed a missing G
 - **Fix:**
   - Added `fuse_decoded_iou_ca` in `crates/folo-vision/src/model/v2/iou.rs` to fuse
     `sqrt(p_cls * sigmoid(iou_raw))` directly on device into `[B, 4 + nc, A]` for `DEFAULT_IOU_FUSION_ALPHA` (`0.5`).
-  - Wired `fuse_decoded_iou_ca` into `Outputs::Pairs` in `crates/folo-vision/src/val/mod.rs` (guarded identically to
-    `HeadOutputV2::gpu_iou_candidates_apply`: `alpha == 0.5`, `!conf_inclusive`, `mode == O2m`,
-    `candidate_conf > f32::MIN_POSITIVE.sqrt()`).
+  - Wired `fuse_decoded_iou_ca` into `Outputs::Pairs` in `crates/folo-vision/src/val/mod.rs` (guarded with the same
+    precision/threshold invariants as `HeadOutputV2::gpu_iou_candidates_apply`: `alpha == 0.5`, `!conf_inclusive`,
+    `mode == O2m`, `candidate_conf > f32::MIN_POSITIVE.sqrt()`).
   - Parallelized the remaining `Outputs::DeviceIou` fallback (non-`0.5` `iou_alpha`, `O2o` head, or dense cap
     overflow) with Rayon (`par_iter_mut`).
 - **Regression tests:** `model::v2::iou::tests::fuse_decoded_iou_ca_matches_host_reference_cpu_and_gpu` and
@@ -226,8 +226,8 @@ Running Experiment 3's full 5,000-image `val2017` evaluation exposed a missing G
   - `dfl-rank / w2@0.78`: `AP = 0.0289`, `AP50 = 0.0596`, `AP75 = 0.0240`, `AR100 = 0.1842` (`149.37 s` vs `141.60 s`
     before)
   - Why Arm B's 12-epoch `val2017` wall time stays ~125–150 s at `conf = 0.001`: with `iou_head=true` (`alpha = 0.5`),
-    the geometric mean `sqrt(p_cls * p_iou) >= 0.001` passes every anchor with `p_cls >= 1e-6 / p_iou` (on an
-    early-trained 12-epoch model where background `p_iou ≈ 0.25`, any anchor with `p_cls >= 4e-6` survives), exceeding
+    the geometric mean `sqrt(p_cls * p_iou) > 0.001` passes every anchor with `p_cls > 1e-6 / p_iou` (on an
+    early-trained 12-epoch model where background `p_iou ≈ 0.25`, any anchor with `p_cls > 4e-6` survives), exceeding
     `pair_capacity` (`117,599` pairs/image) and dominating wall time in dense host NMS. Once converged (or at standard
     inference/eval thresholds where surviving pairs stay under `pair_capacity`), the new GPU `Outputs::Pairs` path
     avoids the dense `[B, A, 4 + nc]` download and host fusion.

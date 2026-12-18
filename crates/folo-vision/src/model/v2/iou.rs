@@ -282,6 +282,20 @@ pub fn fuse_cls_iou_scores(cls_scores: &mut [f32], iou_logits: &[f32], num_class
 /// `iou_raw` (`[B, 1, A]`) on the tensor's device for [`DEFAULT_IOU_FUSION_ALPHA`] (`0.5`), returning
 /// `[B, 4 + nc, A]` (`[boxes; sqrt(p_cls * sigmoid(iou_raw))]`) ready for GPU candidate gathering.
 pub(crate) fn fuse_decoded_iou_ca(decoded_ba: &Tensor, iou_raw: &Tensor, nc: usize) -> Result<Tensor> {
+    let _g = no_grad();
+    let (b, a, c) = decoded_ba.dims3()?;
+    if nc == 0 || c != 4 + nc {
+        return Err(Error::InvalidArgument {
+            op: "fuse_decoded_iou_ca",
+            msg: format!("expected decoded_ba [B, A, 4 + {nc}], got [{b}, {a}, {c}]"),
+        });
+    }
+    if iou_raw.dims() != [b, 1, a] {
+        return Err(Error::InvalidArgument {
+            op: "fuse_decoded_iou_ca",
+            msg: format!("expected iou_raw [{b}, 1, {a}], got {:?}", iou_raw.dims()),
+        });
+    }
     let decoded_ca = decoded_ba.transpose(1, 2)?;
     let boxes = decoded_ca.narrow(1, 0, 4)?;
     let cls = decoded_ca.narrow(1, 4, nc)?;
