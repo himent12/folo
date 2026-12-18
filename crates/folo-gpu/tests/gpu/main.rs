@@ -10,6 +10,7 @@ mod det_box_spec;
 mod detect_iou;
 mod flash_attn;
 mod flash_attn_edges;
+mod fused_world_ops;
 mod group_norm_split;
 mod peak_suppress;
 mod pool_plan_vram;

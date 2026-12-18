@@ -413,7 +413,7 @@ size), or has constants outside the kernel's own bound (`kernels::bounds::precom
 unrolled loops grow with a constant: the split-K finish's `S` (at most 8), the GEMMs' tile configuration (a valid
 `TileConfig` / `CoopConfig`) and `CAT` (at most 4), the elementwise and strided kernels' `RANK` (at most 8) and
 `EB`, the multi-tensor kernels' `J` (at most 16, covering `optim_many`, `unscale_check_many`, `norm_partials_many`, `scale_many`, and `cast_many_f32_to_f16`), the direct depthwise kernels' taps (forward at most 32x32, weight
-gradient at most 49), the tiled and whole-plane `vec4` stride-1 max-pool kernels' `KH`/`KW` (`2..=7` or `{3, 5, 7}` for `PLANE_VEC4`/`TILED_VEC4`), `PLANE_CAP` (`256 | 512`), and `MODE` (`max_pool2d`, `pool`, `pool_idx`, `pool_bw_idx`), the assigner's `K`, `WG` and `R` (plus `det_dfl_stats`, `detect`, and `sites_decode` `R`), and the Muon grouped GEMM's tile configuration (`MuonTile` and `S4`/`S8`/`DIAG_BIAS`/`INPLACE_SR` mode flags). A kernel outside a bound still compiles when a run asks for
+gradient at most 49), the tiled and whole-plane `vec4` stride-1 max-pool kernels' `KH`/`KW` (`2..=7` or `{3, 5, 7}` for `PLANE_VEC4`/`TILED_VEC4`), `PLANE_CAP` (`256 | 512`), and `MODE` (`max_pool2d`, `pool`, `pool_idx`, `pool_bw_idx`), the assigner's `K`, `WG` and `R` (plus `det_dfl_stats`, `detect`, and `sites_decode` `R`), and the Muon grouped GEMM's tile configuration (`MuonTile` and `S4`/`S8`/`DIAG_BIAS`/`INPLACE_SR` mode flags), plus `adagn_act`'s `ACT` (`0..=2`) and `qk_rmsnorm_rope2d`'s `GRP` (`8 | 16 | 32 | 64 | 256`). A kernel outside a bound still compiles when a run asks for
 it. A kernel that fails or panics on a worker is compiled again by the thread that needs it, which reports the
 error. `GpuContext::release_memory` drops the pipelines workers finished that no thread took (a list of another
 shape names kernels this run never uses); ones still queued or compiling stay. Native only.
@@ -515,6 +515,8 @@ On `wasm32` the same crate runs on the browser's WebGPU. Nothing may block the p
 | [Local RGB feedback](WORLD.md#local-rgb-feedback) | `kernels::vision::rgb_feedback` | f32, f16 (f32 computation) | One invocation per pixel reads the clamped prediction and the newest context frame in a clipped 3×3 window. It writes the corrected RGB triple without modifying either input. Supports batched histories, offsets and plan replay. |
 | [Learned RGB feedback](notes/motion-feedback.md) | `kernels::vision::rgb_feedback` | f32, f16 (f32 computation) | One invocation per pixel gathers a 3×3 stencil across the forecast and two history frames. A 32 → 16 → 8 readout mixes the RGB directions. The shader generator embeds the CPU weights as literals, so the recorded plan needs no weight upload. |
 | [Forecast midpoints](#forecast-midpoints) | `kernels::vision::forecast_midpoint` | f32, f16 | Average two trajectory outputs before feedback, decoding or activation |
+| [Fused GroupNorm + AdaGN/FiLM + Act (`adagn_act`)](#webgpu-portable-fused-world-and-omni-kernels) | `kernels::vision::adagn::group_norm_film_act` (`folo_gpu::group_norm_film_act`, `GpuTensor::group_norm_film_act`) | f32, f16 activations & optional params/FiLM (f32 stats & math) | Inference-only single-dispatch NCHW `[B, C, H, W]` GroupNorm + optional zero-copy strided `(offset, row_stride)` AdaGN/FiLM `(1 + scale) · y + shift` + optional `GELU`/`SiLU` (`adagn_act.wgsl`): 1 workgroup of 256 threads per `(batch, group)`, portable shared-memory tree reduction (no subgroups), 6 storage bindings (no `STATS` buffer allocation/writes), `HW_VEC4`/cross-channel `VEC4`, register-cached up to `1024` units (`M ≤ 4096` with `vec4`), 4×-unrolled streaming anchor-shifted moments + Chan tree merge above (`2` reads + `1` write), `ldexp` scale guard, and `ForwardPlans` replay |
+| [Fused QK-RMSNorm + 2D-RoPE (`qk_rmsnorm_rope2d`)](#webgpu-portable-fused-world-and-omni-kernels) | `kernels::vision::rope_norm::qk_rmsnorm_rope2d` (`folo_gpu::qk_rmsnorm_rope2d`, `GpuTensor::qk_rmsnorm_rope2d`) | f32, f16 activations; independent f32, f16 weight & trig tables (f32 math) | Inference-only single-dispatch per-head `RmsNorm` + 2-D spatial `RoPE2d` over `[B, H, grid_h · grid_w, D]` (`D ≥ 4`, `D % 4 == 0`, `qk_rmsnorm_rope2d.wgsl`), matching `folo_nn::RmsNorm` + `folo_nn::RoPE2d`: 7 storage bindings (within the 8-buffer WebGPU baseline), portable shared-memory tree reduction (no subgroups), multi-row workgroups (`GRP ∈ {8, 16, 32, 64}` register-cached up to `D ≤ 256`; `GRP = 256` streaming above), `ldexp` scale guard with workgroup-uniform coordination, and `ForwardPlans` replay |
 | letterbox | `kernels::vision::letterbox_rgb8` | u8 → f32, f16 (the f32 value rounded once) | padding grey or resized image sampled with folo-data's `ResizePlan` (integer box prefilter + 11-bit fixed-point bilinear taps uploaded by the host), times `scale`: bit-exact with the CPU letterbox in f32 (within 1 binary16 ULP in f16). When `fx·fy ≥ 4`, `4·rw·rh > pw·ph`, and the compact `pw·ph` packed-`u32` intermediate fits both per-buffer limits and immediately available VRAM headroom (`MemoryBudget::estimate_headroom`), `letterbox_prefilter` reduces each `fx×fy` block once with a streaming word cache into packed `[R,G,B,0]` words, and `letterbox` samples 4 aligned `u32` corners per pixel with coalesced `vec4<T>` stores when `ow % 4 == 0` and `out_offset % 4 == 0` (also used on same-size non-prefiltered frames; row-uniform `wy == 0` skips unused vertical corners). Smaller prefilters (`fx·fy < 4`), tiny resized outputs, or memory-pressured runs fall back cleanly to 1-pass. Prefilter blocks whose sum could overflow u32 are refused (the caller letterboxes on the host) |
 | detection candidates | `kernels::vision::{detect_candidates, detect_candidates_with_iou}` | f32, f16 → u32 (decoded in f32) | one thread per (image, anchor) (`detect.wgsl`, prepending `detect_common.wgsl` for `sigmoid_f`/`fexp`): exploits monotonicity of sigmoid and `clamp(p_cls, 0, 1)^(1 - α) · sigmoid(iou_logit)^α` by scanning raw class logits first (with an explicit `c = 0` NaN bit-test, or bypassing `CLS` directly when `has_iou != 0 && α == 1.0`), evaluating the fused score on the winning logit — and, for an above-threshold winner at `c > 0`, on the previous running maximum to decide whether to rescan `0..best` for an earlier f32 tie; above `conf`, computes the DFL softmax expectation of each side (register-caching `R` logits per side in a single global read when `R ∈ 1..=32`, general two-pass fallback otherwise), the box around the anchor times the stride, and appends a 7-word record `(anchor, class, score, x1, y1, x2, y2)` with an atomic counter per image (5 storage bindings; aliases `cls_raw` on `@binding(5)` when `has_iou == 0`) |
 | PeakSuppress (`o2o` spatial competition) | `kernels::peak_suppress::{peak_suppress_forward, peak_suppress_backward}` | f32, f16 independently per input (f32 math & `d_alpha`) | single-dispatch `16×16` shared-memory tiled forward (`peak_suppress_fwd`, `18×18` `sh_z`) computing `z - ((max_3x3(z) - z) · sigmoid(gate_logit)) · softplus(alpha)` in `F32` registers; atomic-free deterministic backward recomputing `3×3` row-major first-maximum argmax in shared memory (`20×20` `sh_z`, `18×18` `sh_dg`/`sh_idx`) with finite-weight peak cancellation guard (`peak_suppress_bwd_cls[_alpha]`), 1-barrier subgroup / portable tree `F32` `d_alpha` reduction (`peak_suppress_bwd_alpha_{part,reduce}`, skipping the reduce dispatch when `B · tiles_y · tiles_x == 1`), and channel-looping `18×18` tiled `d_gate_logit` (`peak_suppress_bwd_gate`), saving zero pooling index buffers |
@@ -576,6 +578,80 @@ five in F16. The outputs matched bit for bit on all ten fixtures. The
 fused means took less time in 118 of 120 paired rounds. The
 [whole-step results](notes/opposite-noise.md#averaging-on-the-gpu) are
 smaller and include regressions.
+
+### WebGPU-portable fused World and Omni kernels
+
+`FlowWorldModel`, `DiTWorldModel`, `FoloOmniModel`, and vision attention/FiLM blocks repeatedly execute two
+memory-bandwidth-bound chains during inference:
+
+1. **`adagn_act` (`folo_gpu::group_norm_film_act`, `GpuTensor::group_norm_film_act`, `shaders/adagn_act.wgsl`).**
+   Fuses `GroupNorm(x, gamma, beta, eps)` + optional AdaGN/FiLM `(1 + scale[b, c]) * y + shift[b, c]` (accepting
+   dense `[B, C]` / `[B, C, 1, 1]` and zero-copy row-strided `[B, 2 * C]` `narrow` slices) + optional `GELU` or
+   `SiLU` into a single compute dispatch. Unlike the training-capable `kernels/group_norm/` path (which allocates
+   and writes an `[N * G, 3]` `STATS` buffer and switches to a 2-dispatch spatial split on low-`N*G` large planes),
+   `adagn_act` is stats-free, binds 6 storage buffers (well within the 8-buffer WebGPU baseline), uses only portable
+   256-thread workgroup shared-memory tree reductions with no subgroup extensions, register-caches up to 1,024 units
+   per group (`M ≤ 4,096` with `vec4`), and switches to a 4×-unrolled single-read anchor-shifted moments pass + Chan
+   tree merge with pre-folded per-channel affine constants above (2 global reads + 1 global write total) and `ldexp`
+   guards for extreme magnitudes.
+
+2. **`qk_rmsnorm_rope2d` (`folo_gpu::qk_rmsnorm_rope2d`, `GpuTensor::qk_rmsnorm_rope2d`, `shaders/qk_rmsnorm_rope2d.wgsl`).**
+   Fuses per-head `RmsNorm(x, weight, eps)` + 2-D spatial `RoPE2d(cos_h, sin_h, cos_w, sin_w)` on standalone
+   `[B, H, grid_h * grid_w, D]` (`D ≥ 4`, divisible by 4) Q and K tensors in a single dispatch, matching
+   `folo_nn::RmsNorm` followed by `folo_nn::RoPE2d` (Y-axis rotation on `[0..D/2]` paired `(j, j + D/4)`, X-axis
+   rotation on `[D/2..D]` paired `(D/2 + j, 3*D/4 + j)`). Unlike the packed-QKV `kernels/rope/qkv.rs` kernel (which
+   needs 10–11 storage buffers and therefore falls back on 8-buffer WebGPU adapters), `qk_rmsnorm_rope2d` binds 7
+   storage buffers (`<= 8`), uses zero subgroup instructions, packs `256 / GRP` head vectors per workgroup
+   (`GRP ∈ {8, 16, 32, 64}` register-caching up to `D ≤ 256` for 1 read + 1 write; `GRP = 256` streaming above),
+   and supports independent `F32` / `F16` storage for activations, optional weight, and trig tables with `F32`
+   accumulation.
+
+Both tensor entry points are inference-only (rejecting `requires_grad` inputs while recording gradients), accept
+strided views via GPU gather, and replay bit-identically under `ForwardPlans`.
+
+Run `cargo bench -p folo-gpu --bench fused_world_ops` for the alternating paired A/B comparison below (7 rounds,
+median µs/call, traced dispatch count, and max absolute difference vs the unfused composite; readback and comparison
+happen outside timing). Measured on an idle Tesla T4 with Vulkan (NVIDIA driver `580.82.07`, `shader-f16` enabled,
+release `bench` profile). On F16 shapes, the unfused `adagn` composite performs five sequential F16 storage
+round-trips (`group_norm`, `1 + scale`, `mul`, `add`, `act`), whereas `adagn_act` keeps the entire chain in `F32`
+registers and rounds to `F16` once (CPU `f64` reference parity stays `≤ 2e-3`). On `192×192 Small L2` and
+`640×192 Small P5` in F16, single-workgroup `G = 8` occupancy (`8` workgroups on a 40-SM T4) sits within 1.6–4.1 µs
+of the multi-workgroup spatial-split baseline while still collapsing 6 dispatches to 1.
+
+**`adagn_act` (`GroupNorm + AdaGN/FiLM + GELU/SiLU`) vs unfused composite (`6 → 1` or `5 → 1` dispatches):**
+
+| Shape (World / Omni) | F32 unfused (µs) | F32 fused (µs) | F32 speedup | F16 unfused (µs) | F16 fused (µs) | F16 speedup | Dispatches |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `64×64` Nano L0 `[1,64,64,64]` G=8 SiLU | 63.6 | 37.6 | 1.69× | 61.7 | 45.4 | 1.36× | 6 → 1 |
+| `64×64` Small L1 `[1,128,32,32]` G=8 SiLU | 51.7 | 35.5 | 1.46× | 46.6 | 33.8 | 1.38× | 6 → 1 |
+| `64×64` Nano P5 `[1,192,8,8]` G=8 GELU | 27.5 | 12.9 | 2.13× | 27.7 | 13.0 | 2.13× | 5 → 1 |
+| `64×64` Small P5 `[1,256,8,8]` G=8 GELU | 27.7 | 13.1 | 2.12× | 27.8 | 13.6 | 2.04× | 5 → 1 |
+| `192×192` Nano L0 `[1,64,192,192]` G=8 SiLU | 394.7 | 280.7 | 1.41× | 207.7 | 195.6 | 1.06× | 6 → 1 |
+| `192×192` Small L2 `[1,192,48,48]` G=8 SiLU | 56.2 | 39.6 | 1.42× | 40.4 | 42.0 | 0.96× | 6 → 1 |
+| `192×192` Small P5 `[1,256,24,24]` G=8 GELU | 32.4 | 19.9 | 1.63× | 33.4 | 19.2 | 1.74× | 6 → 1 |
+| `320×96` Nano L0 `[1,64,96,320]` G=8 SiLU | 331.4 | 156.4 | 2.12× | 179.4 | 151.7 | 1.18× | 6 → 1 |
+| `320×96` Small L1 `[1,128,48,160]` G=8 SiLU | 174.2 | 89.5 | 1.95× | 60.9 | 55.4 | 1.10× | 6 → 1 |
+| `320×96` Nano P5 `[1,192,12,40]` G=8 GELU | 29.3 | 14.4 | 2.03× | 29.0 | 14.4 | 2.01× | 6 → 1 |
+| `640×192` Nano L0 `[1,64,192,640]` G=8 SiLU | 1236.5 | 544.6 | 2.27× | 618.9 | 531.3 | 1.16× | 6 → 1 |
+| `640×192` Nano L1 `[1,96,96,320]` G=8 SiLU | 478.6 | 221.9 | 2.16× | 250.4 | 216.3 | 1.16× | 6 → 1 |
+| `640×192` Small L2 `[1,192,48,160]` G=8 SiLU | 257.2 | 126.2 | 2.04× | 131.9 | 114.4 | 1.15× | 6 → 1 |
+| `640×192` Small P5 `[1,256,24,80]` G=8 GELU | 62.8 | 50.7 | 1.24× | 48.7 | 52.8 | 0.92× | 6 → 1 |
+
+**`qk_rmsnorm_rope2d` (`RmsNorm + RoPE2d`) vs unfused `folo_nn::RmsNorm` + `RoPE2d::apply` (`2 → 1` dispatches):**
+
+| Shape (World / Omni P5 & DiT) | F32 unfused (µs) | F32 fused (µs) | F32 speedup | F16 unfused (µs) | F16 fused (µs) | F16 speedup | Dispatches |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `64×64` Nano P5 `[1,4,8×8,48]` | 16.5 | 7.5 | 2.20× | 15.2 | 7.6 | 1.99× | 2 → 1 |
+| `64×64` Small P5 `[1,4,8×8,64]` | 15.4 | 7.4 | 2.08× | 17.0 | 8.5 | 1.99× | 2 → 1 |
+| `64×64` Small B=4 `[4,4,8×8,64]` | 19.3 | 9.0 | 2.15× | 20.6 | 9.1 | 2.27× | 2 → 1 |
+| `192×192` Nano P5 `[1,4,24×24,48]` | 28.7 | 8.8 | 3.25× | 28.7 | 8.4 | 3.41× | 2 → 1 |
+| `192×192` Small P5 `[1,4,24×24,64]` | 28.5 | 8.4 | 3.40× | 28.7 | 8.8 | 3.27× | 2 → 1 |
+| `192×192` DiT-S `[1,6,24×24,64]` | 39.1 | 9.7 | 4.02× | 39.6 | 9.8 | 4.04× | 2 → 1 |
+| `320×96` Nano P5 `[1,4,12×40,48]` | 26.0 | 8.8 | 2.94× | 26.4 | 9.1 | 2.90× | 2 → 1 |
+| `320×96` Small P5 `[1,4,12×40,64]` | 25.5 | 8.7 | 2.94× | 25.8 | 8.9 | 2.90× | 2 → 1 |
+| `640×192` Nano P5 `[1,4,24×80,48]` | 85.6 | 15.1 | 5.65× | 84.5 | 15.6 | 5.41× | 2 → 1 |
+| `640×192` Small P5 `[1,4,24×80,64]` | 90.8 | 16.3 | 5.57× | 85.8 | 16.0 | 5.35× | 2 → 1 |
+| `640×192` Wide `[1,8,24×80,128]` | 252.7 | 78.6 | 3.22× | 216.9 | 62.5 | 3.47× | 2 → 1 |
 
 ### GEMM design
 

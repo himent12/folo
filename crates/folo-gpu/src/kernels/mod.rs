@@ -31,9 +31,11 @@
 //!   `flash_attn/`: fused online-softmax FlashAttention forward + backward (Tensor-Core `coop_f16` + portable);
 //!   `rng.rs`: deterministic Philox-4x32-10 PRNG;
 //!   `optim.rs`: fused optimizer updates, clipping and unscaling; `muon.rs`: MuSGD's Muon step.
-//! - `vision.rs`: letterboxing and detection-head candidates; `peak_suppress.rs`: fused `3×3` peak-preserving
-//!   lateral suppression forward and atomic-free backward; `detect.rs`: the assigner and detection loss;
-//!   `detect_sites.rs`: candidate-first detection.
+//! - `vision.rs`: letterboxing, detection-head candidates, and WebGPU-portable single-dispatch inference
+//!   kernels (`vision/adagn.rs`: fused `GroupNorm + AdaGN/FiLM + GELU/SiLU`; `vision/rope_norm.rs`: fused
+//!   `QK-RMSNorm + 2-D spatial RoPE`); `peak_suppress.rs`: fused `3×3` peak-preserving lateral suppression
+//!   forward and atomic-free backward; `detect.rs`: the assigner and detection loss; `detect_sites.rs`:
+//!   candidate-first detection.
 //!
 //! Modules only the tensor wrapper (and the benches) call: `elementwise.rs` (unary, broadcasting binary and bias +
 //! activation; its [`elementwise::UnaryOp`] is also the fused activation of the GEMM and conv epilogues) and
