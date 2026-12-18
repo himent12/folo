@@ -89,6 +89,15 @@ flowchart LR
      `gate = sigmoid(Conv1x1(cat[n_l, f_l, |n_l - f_l|]))` and `fused = n_l + gamma_l * gate * (f_l - n_l)`. Each
      per-channel `gamma_l` is zero-initialised (so step-0 `fused == n_l` bit-identically), placed in the no-decay
      parameter group, and projected onto `[0, 1]` during training to enforce stable convex blending.
+- **Looped Bidirectional Equilibrium Bridge (`bridge_loops`):** setting opt-in `OmniModelConfig::bridge_loops > 1`
+  (`1..=MAX_BRIDGE_LOOPS`, default `1` = bit-exact legacy behavior and omitted on serde, requiring `object_prior` and
+  `predictive_fusion`, adding **zero** extra parameters) iterates Krasnoselskii-Mann damped fixed-point relaxation
+  `n^{(k+1)} = n^{(k)} + omega_k * (gate_fuse(n^{(k)}, f^{(k)}) - n^{(k)})` with `omega_k = 1 / (k + 1)` across
+  `ObjectPriorInjector -> causal dynamics bottleneck -> FuturePyramidAdapter -> PredictiveFusionGate`
+  (`FoloOmniModel::refine_bridge_equilibrium`, `refine_bridge_equilibrium_with_loops`, `forward_vision_equilibrium`).
+  Because `damped_relax_neck` uses the residual form, fresh zero-init models preserve exact step-0 bit identity across
+  all loop counts while trained models iteratively refine occluded and small-object perception features end-to-end
+  with full autograd support.
 - **Drop-in `WorldModel` compatibility & activation checkpointing:** `FoloOmniModel` implements both `folo_nn::Module`
   and `folo_world::WorldModel`, working directly with `folo-world` evaluators and rollout infrastructure. Setting
   `OmniModelConfig::grad_checkpoint = true` wraps encoder and dynamics residual/attention blocks in
@@ -336,7 +345,7 @@ FOLO-Omni stores weights and full resumable checkpoints in the safetensors-compa
 - **`folo.arch`:** `"folo-omni-tiny"`, `"folo-omni-n"`, `"folo-omni-s"`, or `"folo-omni-m"`.
 - **`folo.config` (`OmniWeightsMeta`):** JSON object containing `"family": "folo-omni"`, `"spec": 1`
   (`OMNI_FORMAT_SPEC`), `model` (`OmniModelConfig` including `class_names`, `context_len`, `action`, `memory_channels`,
-  `iou_head`, `o2o_head`, `object_prior`, `predictive_fusion`, and latent settings), `default_solver`,
+  `iou_head`, `o2o_head`, `object_prior`, `predictive_fusion`, optional `bridge_loops`, and latent settings), `default_solver`,
   `default_denoise_steps` (default `4`), and optional `action_space`.
 - **Sentinel validation & EMA preference:** `load_omni_weights` / `load_omni_weights_from_bytes` verify 6 sentinel
   tensor shapes (`encoder.stem_conv.conv.weight`, `encoder.p5_rope.cos_h`, `detect_head.cls.p3.out.weight`,
@@ -513,11 +522,60 @@ decodes next-frame boxes directly from `FuturePyramid` with zero pixel re-encodi
 share the prepared observation features, action and incoming memory.
 The sampler averages raw endpoints and recurrent outputs before updating
 history and averages the two future pyramids before detection. A
-[GPU midpoint kernel](GPU.md#forecast-midpoints) can combine each pair
+[GPU midpoint kernel](GPU.md#forecast-midpoints) combines each pair
 of contiguous outputs in a single dispatch. Usual
-clamping and optional RGB feedback run once. This doubles the number of
-dynamics evaluations. `gaussian` remains the default. `zero` runs one
-deterministic solve.
+clamping and optional RGB feedback run once. `gaussian` remains the default,
+and `zero` runs one deterministic solve.
+
+On native GPUs (`no_grad`, `B == 1`, `cfg_scale == 1.0`, `num_steps <= 8`, and
+operating grid `H_op * W_op <= 512 * 512` in F16/AMP or `<= 128 * 128` in F32), `sample_next_frame_omni` executes
+both opposite-noise trajectories together via two-lane GPU batching
+(`OdePairMode::Antithetic` in `src/model/dynamics/ode_hoist.rs` &
+`src/engine/sampler.rs`):
+- `OmniPerceptionContext` and `ObjectPriorInjector` are computed once at
+  `B = 1`, and `in_conv`'s context branch (`W_ctx * context + bias`),
+  `CondEmbed` static/action/prior terms, and `(1 - tau) * c_last` are hoisted
+  once at `B = 1` before the ODE loop.
+- `[z, -z]` (`B = 2`) runs batched through the dynamics UNet backbone and
+  `FuturePyramidAdapter`, while `SpatialMemoryCell`, `MemoryWriteGate`,
+  `OmniRewardDoneHead`, and `out_conv` stay at `B = 1` per lane to preserve
+  split-K reduction order.
+- Paired raw endpoints, `FuturePyramid` (`f3, f4, f5`), reward, done logits,
+  and next memory combine through `trajectory_midpoint`
+  (`folo_gpu::try_forecast_midpoint`), recording and replaying cleanly inside
+  both `OmniRolloutEngine` and `TemporalDetectEngine` GPU `ForwardPlans`.
+  CPU, differentiable calls, CFG (`cfg_scale != 1.0`), larger batches/grids,
+  and `wasm32` fall back transparently to sequential opposite-noise solves.
+
+Measured on **Tesla T4** (Vulkan, `shader_f16 = true`, Nano `context_len = 3`,
+`memory_channels = 16`, `reward_done = true`, `object_prior = true`,
+`predictive_fusion = true`) via `cargo bench -p folo-omni --bench twolane_bench`
+(9 alternating paired A/B iterations, 4 reps each):
+
+| Grid | Storage | Solver | Sequential ms | Two-Lane ms | Speedup | Max diff (`raw` / `f3` / `mem`) |
+|---|---|---|---:|---:|---:|---|
+| 64×64 | F32 | Euler × 1 | 22.256 | 17.865 | 1.25× | `1.07e-6` / `3.58e-6` / `1.49e-7` |
+| 64×64 | F32 | Euler × 2 | 39.800 | 33.479 | 1.19× | `0.00e0` / `0.00e0` / `0.00e0` |
+| 64×64 | F32 | Midpoint × 2 | 75.208 | 64.767 | 1.16× | `0.00e0` / `0.00e0` / `0.00e0` |
+| 64×64 | F16 | Euler × 1 | 14.104 | 10.425 | 1.35× | `1.95e-3` / `4.88e-3` / `4.88e-4` |
+| 64×64 | F16 | Euler × 2 | 24.956 | 18.129 | 1.38× | `0.00e0` / `0.00e0` / `0.00e0` |
+| 64×64 | F16 | Midpoint × 2 | 46.686 | 33.914 | 1.38× | `0.00e0` / `0.00e0` / `0.00e0` |
+| 192×192 | F16 | Euler × 1 | 43.850 | 39.183 | 1.12× | `1.95e-3` / `5.86e-3` / `4.88e-4` |
+| 192×192 | F16 | Euler × 2 | 83.894 | 74.695 | 1.12× | `1.95e-3` / `6.84e-3` / `4.88e-4` |
+| 192×192 | F16 | Midpoint × 2 | 163.847 | 145.976 | 1.12× | `4.88e-3` / `5.86e-3` / `4.88e-4` |
+| 320×96 | F16 | Euler × 1 | 37.117 | 33.252 | 1.12× | `2.93e-3` / `6.84e-3` / `4.88e-4` |
+| 320×96 | F16 | Euler × 2 | 71.626 | 63.103 | 1.14× | `1.95e-3` / `4.88e-3` / `4.88e-4` |
+| 320×96 | F16 | Midpoint × 2 | 139.764 | 122.326 | 1.14× | `4.88e-3` / `6.84e-3` / `9.77e-4` |
+
+Full `OmniRolloutEngine` 1-step Euler `ForwardPlans` replays (`10/10` replays,
+`refusal = None`): `15.232 ms/frame` (`64×64` F16), `28.693 ms/frame` (`64×64`
+F32), `39.248 ms/frame` (`320×96` F16), and `43.701 ms/frame` (`192×192` F16).
+Note that on NVIDIA Vulkan F32 at larger grids (`192×192`: `0.92×`, `320×96`:
+`0.92×–0.93×`), `folo-gpu`'s `B = 1`-only `conv_halo` direct 3×3 kernel
+triggers on level-1 (`H/2 * W/2 >= 3840`), so the sampler caps two-lane F32
+batching at `128×128` pixels while keeping `512×512` for F16/AMP where Tensor
+Core cooperative convolutions (`coop::encode_conv`) accelerate both `B = 1` and
+`B = 2` (`1.12×–1.38×`).
 
 Averaging differs from drawing separate futures with opposite noise.
 With multiple futures, combining the two would duplicate paired branches.
@@ -895,6 +953,33 @@ for the replay and add `--conf 0.25` to the scorer. Use the original
 0.001 dump and a new output path. The scorer checks matching frame IDs,
 first-step detections, output threshold and labeled track sets.
 
+### Information-filter temporal box fusion (`kalman_fusion`)
+
+To fuse current-frame observed detections `(b_obs, Sigma_obs)` (derived from 4-side DFL spread
+`CalibratedDetection::box_std_px` via `GaussianBox::from_calibrated` or from detection confidence via
+`GaussianBox::from_detection_confidence`) with world-imagined `FuturePyramid` anticipated detections
+`(b_pred, Sigma_pred)` (with optional dynamics dispersion inflation via `GaussianBox::from_predicted_detection`),
+`crates/folo-omni/src/uncertainty/kalman_fusion.rs` provides a `wasm32`-clean precision-weighted Gaussian
+Information-Filter (`KalmanBoxFusionConfig`, `fuse_gaussian_box_pair`, `fuse_temporal_gaussian_boxes`,
+`fuse_temporal_detections`):
+
+```text
+Lambda_obs  = Sigma_obs^{-1},   Lambda_pred = Sigma_pred^{-1}
+Lambda_post = Lambda_obs + Lambda_pred
+b_post      = Lambda_post^{-1} (Lambda_obs * b_obs + Lambda_pred * b_pred)
+```
+
+- **Mahalanobis chi-squared teleportation gating:** each candidate same-class pair computes the 4-DOF Mahalanobis
+  squared innovation distance `d_M^2 = (b_obs - b_pred)^T (Sigma_obs + Sigma_pred)^{-1} (b_obs - b_pred)` and the
+  closed-form diagonal 2-Wasserstein distance `W_2^2`. Pairs exceeding `tau_gate` (default `CHI2_4DOF_99 = 13.2767`,
+  matching the 99% chi-squared quantile; `CHI2_4DOF_95` and `CHI2_4DOF_999` are also exported) are gated out so sudden
+  genuine motion or teleportation is never smeared into a ghost midpoint box.
+- **Occlusion coasting & positive-area preservation:** when `emit_unmatched_priors` is enabled (default `true`),
+  unmatched anticipated priors whose decayed score meets `min_coast_score` coast through full occlusions with score
+  multiplied by `occlusion_coast_score_decay` and variance inflated by `1 / occlusion_coast_score_decay`, and any
+  extreme asymmetric per-side variance falls back cleanly to equalized axis precision so fused boxes always maintain
+  strict positive area (`x1 < x2`, `y1 < y2`).
+
 ### Class-specific confidence in GPU inference
 
 Use `NmsConfig::with_per_class_conf` to lower the threshold for a hard-to-see class while
@@ -1055,7 +1140,11 @@ zero-shot goal switching via `set_objectives()` (changing goals without touching
 skipping of `decode_future_head` when only `NeuralReward` is active, opt-in `fast_future_prior` (`--fast-future-prior`)
 and `fast_future_rl_features` (`--fast-future-rl`, extracting RL features straight from `FuturePyramid` with zero pixel
 re-encoding for both `LegacyPool` and `GeoSpatial` policies), optional terminal `WorldValueHead` or `OmniActorCritic`
-(`V`-critic or `Q`-critic) value bootstrapping (`gamma^H * S_H * value_weight * V(s_H)`), TD-MPC2 policy-guided
+(`V`-critic or `Q`-critic) value bootstrapping (`gamma^H * S_H * value_weight * V(s_H)`), opt-in **Quasi-Monte-Carlo
+(randomized Halton) action sampling** (`OmniPlannerConfig::with_qmc_sampling(true)`, default `false` and omitted on
+serde for bit-exact backward compatibility — using prime-base radical-inverse Halton sequences with Cranley-Patterson
+random shift and Acklam inverse-normal CDF mapping for continuous `Cem` and `Mppi` to reduce planning variance at the
+same rollout budget), TD-MPC2 policy-guided
 candidate proposals (`policy_prior_fraction`, default `0.25` when an `OmniActorCritic` is attached), and policy-prior
 `BeamSearch` guidance (`policy_prior_weight * log_pi(a | s)`, default `0.15`).
 

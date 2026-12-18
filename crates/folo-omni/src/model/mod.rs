@@ -33,7 +33,10 @@ use crate::error::{OmniError, Result, ensure_omni, omni_to_world_err};
 
 pub use action_prior::{ActionForecastSampling, ActionPriorHead, ActionPriorOutput};
 pub(crate) use bridge::PreparedObjectPrior;
-pub use bridge::{FuturePyramid, FuturePyramidAdapter, ObjectPriorInjector, OmniPerceptionContext};
+pub use bridge::{
+    EquilibriumBridgeOutput, FuturePyramid, FuturePyramidAdapter, ObjectPriorInjector, OmniPerceptionContext,
+    bridge_damping_omega, damped_relax_neck,
+};
 pub use detect_head::{OmniBoxBranch, OmniClsBranch, OmniDetectHead, OmniHeadLevel, OmniO2oLevel};
 pub use dynamics::{OmniDynamicsCore, OmniRewardDoneHead};
 pub use encoder::{OmniPerceptionEncoder, OmniSppf, PerceptionPyramid};
@@ -554,9 +557,13 @@ impl FoloOmniModel {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn eval_object_prior(
         &self,
         context: &Tensor,
+        tau: &Tensor,
+        action: &Tensor,
+        memory: Option<&Tensor>,
         cached_ctx: Option<&OmniPerceptionContext>,
         want_grounding: bool,
     ) -> Result<ObjectPriorEval> {
@@ -564,7 +571,7 @@ impl FoloOmniModel {
             return Ok(ObjectPriorEval::default());
         };
         let owned;
-        let ctx = match cached_ctx {
+        let base_ctx = match cached_ctx {
             Some(c) => c,
             None => {
                 ensure_omni!(
@@ -575,6 +582,8 @@ impl FoloOmniModel {
                 &owned
             }
         };
+        let refined = bridge::refine_ctx_for_dynamics(self, base_ctx, context, tau, action, memory)?;
+        let ctx = refined.as_ref().unwrap_or(base_ctx);
         let (sp, cd) = injector.forward(ctx)?;
         let grounding = want_grounding.then(|| (ctx.s3.clone(), ctx.delta_n3.clone()));
         Ok(ObjectPriorEval { spatial: Some(sp), cond: Some(cd), grounding })
@@ -595,7 +604,7 @@ impl FoloOmniModel {
         opts: OmniVelocityOpts,
     ) -> Result<OmniVelocityOutput> {
         let ObjectPriorEval { spatial: prior_spatial, cond: prior_cond, grounding } =
-            self.eval_object_prior(context, cached_ctx, opts.compute_reward_done)?;
+            self.eval_object_prior(context, tau, action, memory, cached_ctx, opts.compute_reward_done)?;
         let dyn_out = self.dynamics.forward_opts(
             x_t,
             context,
@@ -647,7 +656,7 @@ impl FoloOmniModel {
         );
 
         let ObjectPriorEval { spatial: prior_spatial, cond: prior_cond, .. } =
-            self.eval_object_prior(context, cached_ctx, false)?;
+            self.eval_object_prior(context, tau, action, memory, cached_ctx, false)?;
         let enc = self.dynamics.forward_encoder_mid(
             x_t,
             context,
@@ -729,7 +738,7 @@ impl FoloOmniModel {
         cached_ctx: Option<&OmniPerceptionContext>,
     ) -> Result<FuturePyramid> {
         let ObjectPriorEval { spatial: prior_spatial, cond: prior_cond, .. } =
-            self.eval_object_prior(context, cached_ctx, false)?;
+            self.eval_object_prior(context, tau, action, memory, cached_ctx, false)?;
         let (d3, cond_eff) = self.dynamics.forward_bottleneck(
             x_t,
             context,

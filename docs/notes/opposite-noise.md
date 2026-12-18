@@ -121,8 +121,14 @@ input and no classifier-free guidance. It covers the Nano UNet on 64×64
 grids from model spec 2 onward, and DiT with patch size at most 4,
 at most 256 tokens and width at most 512. It holds two sets of backbone
 activations at once. A guided solve uses the lanes for conditioned and
-null actions instead. Other layouts, custom routers, differentiable
-calls, CPU and Omni keep both solves in sequence.
+null actions instead. Other World layouts, custom routers, differentiable
+calls and CPU keep both solves in sequence. For FOLO-Omni, eligible
+single-batch unguided native GPU solves (`num_steps <= 8`, operating grid
+`H_op * W_op <= 512 * 512` in F16/AMP or `<= 128 * 128` in F32) also batch `[z, -z]` across the hoisted
+dynamics UNet backbone and `FuturePyramidAdapter` while keeping
+`SpatialMemoryCell`, `MemoryWriteGate`, `OmniRewardDoneHead` and `out_conv`
+at batch size 1 to preserve reduction order; see
+[Mean forecast from opposite noise](../OMNI.md#mean-forecast-from-opposite-noise).
 
 ### Opposite-start timings
 

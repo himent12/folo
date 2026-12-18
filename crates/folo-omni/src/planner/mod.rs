@@ -48,6 +48,10 @@ fn prior_mode_for_config(config: &OmniPlannerConfig) -> BatchedPriorMode {
     if config.fast_future_prior { BatchedPriorMode::FuturePyramidReuse } else { BatchedPriorMode::FullEncode }
 }
 
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
 /// Extended output of one risk-averse [`OmniPlanner`] call, pairing [`PlanResult`] with epistemic
 /// uncertainty diagnostics and reliability gating.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -127,6 +131,11 @@ pub struct OmniPlannerConfig {
     /// Optional uncertainty threshold flagging [`OmniPlanReport::reliable`] as `false` whenever
     /// `critic_std` or `flow_return_std` exceeds this bound (`>= 0.0`, default `None`).
     pub max_plan_uncertainty: Option<f32>,
+    /// Opt-in Quasi-Monte-Carlo (Cranley-Patterson randomized prime-base Halton sequence with
+    /// Acklam inverse-normal mapping) for continuous `Cem` and `Mppi` action sampling
+    /// (default `false` for bit-exact backward compatibility).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub qmc_sampling: bool,
 }
 
 impl Default for OmniPlannerConfig {
@@ -147,6 +156,7 @@ impl Default for OmniPlannerConfig {
             horizon_reliability_decay: 0.0,
             confidence_weighted_objectives: false,
             max_plan_uncertainty: None,
+            qmc_sampling: false,
         }
     }
 }
@@ -185,6 +195,8 @@ impl OmniPlannerConfig {
         with_confidence_weighted_objectives(confidence_weighted_objectives: bool);
         /// Set the optional uncertainty ceiling above which [`OmniPlanReport::reliable`] becomes `false`.
         with_max_plan_uncertainty(max_plan_uncertainty: Option<f32>);
+        /// Enable or disable Quasi-Monte-Carlo (randomized Halton) continuous action sampling in CEM/MPPI.
+        with_qmc_sampling(qmc_sampling: bool);
     }
 
     /// Validate planner, NMS/IoU, value/policy/uncertainty weights, and objectives against `(action_space, class_names, num_classes)`.

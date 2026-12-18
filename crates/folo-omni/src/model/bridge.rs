@@ -6,10 +6,11 @@
 use folo_core::rng::Rng;
 use folo_core::{DType, NormAct, Tensor, with_autocast};
 use folo_nn::{Conv2d, Conv2dConfig, FiLM, Forward, GroupNorm, Linear, Module};
+use folo_vision::model::v2::HeadOutputV2;
 
 use super::neck::OmniNeckFeatures;
 use super::ops::{ConvGnSilu, match_dtype, safe_groups, spatial_max_safe};
-use crate::config::OmniModelConfig;
+use crate::config::{MAX_BRIDGE_LOOPS, OmniModelConfig};
 use crate::error::{OmniError, Result, ensure_omni};
 
 /// Perception summary extracted ONCE per environment step outside the ODE substep loop.
@@ -436,6 +437,251 @@ impl Module for FuturePyramidAdapter {
             f("up3", u3);
         }
     }
+}
+
+/// Device-resident output of one looped bidirectional Perception ↔ Dynamics equilibrium pass
+/// ([`super::FoloOmniModel::refine_bridge_equilibrium`]).
+#[derive(Debug, Clone)]
+pub struct EquilibriumBridgeOutput {
+    /// Equilibrium-refined multi-scale neck features `{ n3, n4, n5 }`.
+    pub neck: OmniNeckFeatures,
+    /// Perception context updated with the final refined `{ n3, n4, n5 }`, refreshed class
+    /// saliency `{ s3, s4, s5 }`, and consistent temporal `delta_n3`.
+    pub ctx: OmniPerceptionContext,
+    /// Final World → Vision [`FuturePyramid`] emitted on the last equilibrium iteration.
+    pub future_pyramid: FuturePyramid,
+    /// Final causal dynamics bottleneck tensor `d3`.
+    pub d3: Tensor,
+    /// Final effective AdaGN conditioning vector `cond_eff`.
+    pub cond_eff: Tensor,
+    /// Optional updated recurrent spatial memory from the final causal bottleneck pass.
+    pub memory_out: Option<Tensor>,
+    /// Number of equilibrium loop iterations executed (`>= 1`).
+    pub loops_executed: usize,
+}
+
+/// Krasnoselskii-Mann harmonic damping step `omega_k = 1 / (k + 1)` for 0-based loop index `k`.
+///
+/// Satisfies `omega_0 = 1.0` (so a single iteration equals standard [`super::PredictiveFusionGate`]),
+/// `sum_k omega_k = inf`, and `sum_k omega_k^2 < inf` for damped fixed-point convergence with zero
+/// extra parameters.
+#[inline]
+pub fn bridge_damping_omega(step_idx: usize) -> f32 {
+    1.0 / ((step_idx.saturating_add(1)) as f32)
+}
+
+/// Apply damped fixed-point relaxation between previous neck features `n^{(k)}` and gate-fused
+/// features `g^{(k)} = PredictiveFusionGate(n^{(k)}, f^{(k)})`:
+///
+/// ```text
+/// n^{(k+1)} = n^{(k)} + omega * (g^{(k)} - n^{(k)})  ==  (1 - omega) * n^{(k)} + omega * g^{(k)}
+/// ```
+///
+/// Written in residual form so when `g^{(k)} == n^{(k)}` (exact step-0 `gamma == 0` init),
+/// `n^{(k+1)} == n^{(k)}` **bit-identically** for every `omega in [0, 1]`.
+pub fn damped_relax_neck(
+    prev: &OmniNeckFeatures,
+    fused: &OmniNeckFeatures,
+    omega: f32,
+) -> Result<OmniNeckFeatures> {
+    ensure_omni!(
+        omega.is_finite() && (0.0..=1.0).contains(&omega),
+        "damped_relax_neck: omega must be finite in [0.0, 1.0], got {omega}"
+    );
+    if omega == 1.0 {
+        return Ok(fused.clone());
+    }
+    if omega == 0.0 {
+        return Ok(prev.clone());
+    }
+    let relax = |a: &Tensor, b: &Tensor| -> Result<Tensor> {
+        let b_c = match_dtype(b, a.dtype())?;
+        Ok(a.add(&b_c.sub(a)?.mul_scalar(omega)?)?)
+    };
+    Ok(OmniNeckFeatures {
+        n3: relax(&prev.n3, &fused.n3)?,
+        n4: relax(&prev.n4, &fused.n4)?,
+        n5: relax(&prev.n5, &fused.n5)?,
+    })
+}
+
+impl super::FoloOmniModel {
+    /// Run `self.config().bridge_loops` iterations of the damped bidirectional Perception ↔
+    /// Dynamics equilibrium bridge (`ObjectPriorInjector -> causal dynamics bottleneck ->
+    /// FuturePyramidAdapter -> PredictiveFusionGate`) with zero extra parameters.
+    #[allow(clippy::too_many_arguments)]
+    pub fn refine_bridge_equilibrium(
+        &self,
+        ctx: &OmniPerceptionContext,
+        x_t: &Tensor,
+        context: &Tensor,
+        t: &Tensor,
+        tau: &Tensor,
+        action: &Tensor,
+        memory: Option<&Tensor>,
+    ) -> Result<EquilibriumBridgeOutput> {
+        self.refine_bridge_equilibrium_with_loops(
+            ctx,
+            x_t,
+            context,
+            t,
+            tau,
+            action,
+            memory,
+            self.config().bridge_loops,
+        )
+    }
+
+    /// Run an explicit number of bidirectional Perception ↔ Dynamics equilibrium loop iterations
+    /// (`loops in 1..=MAX_BRIDGE_LOOPS`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn refine_bridge_equilibrium_with_loops(
+        &self,
+        initial_ctx: &OmniPerceptionContext,
+        x_t: &Tensor,
+        context: &Tensor,
+        t: &Tensor,
+        tau: &Tensor,
+        action: &Tensor,
+        memory: Option<&Tensor>,
+        loops: usize,
+    ) -> Result<EquilibriumBridgeOutput> {
+        ensure_omni!(
+            (1..=MAX_BRIDGE_LOOPS).contains(&loops),
+            "FoloOmniModel::refine_bridge_equilibrium: loops must be in 1..={MAX_BRIDGE_LOOPS}, got {loops}"
+        );
+        if loops > 1 {
+            ensure_omni!(
+                self.object_prior.is_some() && self.predictive_gate.is_some(),
+                "FoloOmniModel::refine_bridge_equilibrium: loops ({loops}) > 1 requires both object_prior and predictive_gate"
+            );
+        }
+        let mut cur_ctx = initial_ctx.clone();
+        let mut cur_neck = OmniNeckFeatures {
+            n3: initial_ctx.n3.clone(),
+            n4: initial_ctx.n4.clone(),
+            n5: initial_ctx.n5.clone(),
+        };
+        let has_temporal_delta = self.config().context_len >= 2;
+        let mut last_out: Option<(FuturePyramid, Tensor, Tensor, Option<Tensor>)> = None;
+
+        for k in 0..loops {
+            let (prior_spatial, prior_cond) = match &self.object_prior {
+                Some(inj) => {
+                    let (sp, cd) = inj.forward(&cur_ctx)?;
+                    (Some(sp), Some(cd))
+                }
+                None => (None, None),
+            };
+            let (d3, cond_eff, memory_out) = self.dynamics.forward_bottleneck_with_memory(
+                x_t,
+                context,
+                t,
+                tau,
+                action,
+                memory,
+                prior_spatial.as_ref(),
+                prior_cond.as_ref(),
+            )?;
+            let fp = self.future_adapter.forward(&d3, &cond_eff)?;
+            let fused = match &self.predictive_gate {
+                Some(gate) => gate.forward(&cur_neck, &fp)?,
+                None => cur_neck.clone(),
+            };
+            let next_neck = damped_relax_neck(&cur_neck, &fused, bridge_damping_omega(k))?;
+            let [cls3, cls4, cls5] = self.detect_head.forward_cls_maps_only(&next_neck)?;
+            let delta_n3 = if has_temporal_delta {
+                let diff = next_neck.n3.sub(&match_dtype(&initial_ctx.n3, next_neck.n3.dtype())?)?;
+                match_dtype(&initial_ctx.delta_n3, diff.dtype())?.add(&diff)?
+            } else {
+                initial_ctx.delta_n3.clone()
+            };
+            cur_ctx = OmniPerceptionContext {
+                n3: next_neck.n3.clone(),
+                n4: next_neck.n4.clone(),
+                n5: next_neck.n5.clone(),
+                s3: cls3.sigmoid()?,
+                s4: cls4.sigmoid()?,
+                s5: cls5.sigmoid()?,
+                delta_n3,
+                scene_vec: initial_ctx.scene_vec.clone(),
+            };
+            cur_neck = next_neck;
+            last_out = Some((fp, d3, cond_eff, memory_out));
+        }
+        let (future_pyramid, d3, cond_eff, memory_out) = last_out.expect("loops >= 1");
+        Ok(EquilibriumBridgeOutput {
+            neck: cur_neck,
+            ctx: cur_ctx,
+            future_pyramid,
+            d3,
+            cond_eff,
+            memory_out,
+            loops_executed: loops,
+        })
+    }
+
+    /// Extract perception from `context`, refine `{ n3, n4, n5 }` via `self.config().bridge_loops`
+    /// causal (`z0 = 0, t = 0`) equilibrium bridge iterations, and decode detections from the
+    /// equilibrium-refined neck.
+    pub fn forward_vision_equilibrium(
+        &self,
+        context: &Tensor,
+        action: &Tensor,
+        tau: &Tensor,
+        memory: Option<&Tensor>,
+        eval_mode: bool,
+    ) -> Result<(HeadOutputV2, EquilibriumBridgeOutput)> {
+        ensure_omni!(
+            !self.config().pixel_perception,
+            "FoloOmniModel::forward_vision_equilibrium: pixel_perception=true requires full-res RGB perception; call refine_bridge_equilibrium directly with an RGB-extracted OmniPerceptionContext"
+        );
+        let initial_ctx = self.extract_perception_context(context)?;
+        let (b, _, h, w) = context.dims4()?;
+        let c_z = self.config().latent_channels;
+        let dev = context.device();
+        let dt = context.dtype();
+        let z0 = Tensor::zeros_with([b, c_z, h, w], dt, dev)?;
+        let t0 = Tensor::zeros_with([b], dt, dev)?;
+        let eq = self.refine_bridge_equilibrium(&initial_ctx, &z0, context, &t0, tau, action, memory)?;
+        let ds = self.config().perception_downsample();
+        let (head, _) = self.detect_head.forward_with_cls_maps_mode(&eq.neck, [h * ds, w * ds], eval_mode)?;
+        Ok((head, eq))
+    }
+}
+
+/// Refine `initial_ctx` through `model.config().bridge_loops - 1` strictly causal (`z0 = 0, t = 0`)
+/// equilibrium iterations when `bridge_loops > 1`, returning `Ok(None)` with zero extra ops when
+/// `bridge_loops <= 1`.
+pub(crate) fn refine_ctx_for_dynamics(
+    model: &super::FoloOmniModel,
+    initial_ctx: &OmniPerceptionContext,
+    context: &Tensor,
+    tau: &Tensor,
+    action: &Tensor,
+    memory: Option<&Tensor>,
+) -> Result<Option<OmniPerceptionContext>> {
+    let extra_loops = model.config().bridge_loops.saturating_sub(1);
+    if extra_loops == 0 {
+        return Ok(None);
+    }
+    let (b, _, h, w) = context.dims4()?;
+    let c_z = model.config().latent_channels;
+    let dev = context.device();
+    let dt = context.dtype();
+    let z0 = Tensor::zeros_with([b, c_z, h, w], dt, dev)?;
+    let t0 = Tensor::zeros_with([b], dt, dev)?;
+    let out = model.refine_bridge_equilibrium_with_loops(
+        initial_ctx,
+        &z0,
+        context,
+        &t0,
+        tau,
+        action,
+        memory,
+        extra_loops,
+    )?;
+    Ok(Some(out.ctx))
 }
 
 #[cfg(test)]

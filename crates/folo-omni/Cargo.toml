@@ -68,3 +68,7 @@ harness = false
 [[bench]]
 name = "forecast_boxes"
 harness = false
+
+[[bench]]
+name = "twolane_bench"
+harness = false
