@@ -173,7 +173,7 @@ impl LoopedStepModulator {
     pub fn project_steps_checked(&self, steps: &Tensor) -> Result<(Tensor, Tensor)> {
         if steps.rank() != 1 {
             return Err(Error::Invalid(format!(
-                "LoopedStepModulator::project_steps: steps must be 1-D [B], got {:?}",
+                "LoopedStepModulator::project_steps_checked: steps must be 1-D [B], got {:?}",
                 steps.dims()
             )));
         }
@@ -309,6 +309,33 @@ impl LoopedStepModulator {
             )));
         }
         Self::apply_mod("LoopedStepModulator::modulate_3d_steps", x, d, self.dim, &gamma, &beta, [b, 1, d])
+    }
+
+    /// Modulate a 3-D token tensor `[B, T, D]` with per-sample step indices `steps` (`[B]`),
+    /// explicitly reading back and validating device indices against `0..max_steps`.
+    pub fn modulate_3d_steps_checked(&self, x: &Tensor, steps: &Tensor) -> Result<Tensor> {
+        let (b, _, d) = x.dims3().map_err(|_| {
+            Error::Invalid(format!(
+                "LoopedStepModulator::modulate_3d_steps_checked: expected [B, T, D], got {:?}",
+                x.dims()
+            ))
+        })?;
+        let (gamma, beta) = self.project_steps_checked(steps)?;
+        if gamma.dims()[0] != b {
+            return Err(Error::Invalid(format!(
+                "LoopedStepModulator::modulate_3d_steps_checked: batch mismatch (input {b}, steps {})",
+                gamma.dims()[0]
+            )));
+        }
+        Self::apply_mod(
+            "LoopedStepModulator::modulate_3d_steps_checked",
+            x,
+            d,
+            self.dim,
+            &gamma,
+            &beta,
+            [b, 1, d],
+        )
     }
 }
 

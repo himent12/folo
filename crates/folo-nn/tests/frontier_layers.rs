@@ -459,7 +459,7 @@ fn diff_mha_noise_cancellation_rope_masks_and_grad_checks() {
     let y_stable = stable_lam.forward(&randn(&[1, 3, 8], &mut rng)).unwrap();
     assert!(f32s(&y_stable).iter().all(|v| v.is_finite()));
 
-    // 2c. Asymmetric extreme lambda dots (90, 0) stay finite through F32 subln even under F16 inputs.
+    // 2c. Asymmetric extreme lambda dots (90, 0) stay finite through F32 subln (including F16 subln weight).
     let asym_lam = DiffMultiHeadAttention::from_parts(
         DiffMultiHeadAttentionConfig::new(8, 1).qk_norm(false).bias(false).lambda_init(0.2),
         Linear::new(8, 24, false, &mut rng),
@@ -473,8 +473,29 @@ fn diff_mha_noise_cancellation_rope_masks_and_grad_checks() {
         Tensor::zeros([4]),
     )
     .unwrap();
-    let y_asym = asym_lam.forward(&randn(&[1, 3, 8], &mut rng)).unwrap();
-    assert!(f32s(&y_asym).iter().all(|v| v.is_finite()), "asymmetric extreme lambda overflowed");
+    let x_asym = randn(&[1, 3, 8], &mut rng);
+    let y_asym = asym_lam.forward(&x_asym).unwrap();
+    assert!(f32s(&y_asym).iter().all(|v| v.is_finite()), "asymmetric extreme lambda overflowed in F32");
+    {
+        let _g = no_grad();
+        let mut subln_f16 = RmsNorm::new(8).unwrap();
+        subln_f16.to_dtype(DType::F16).unwrap();
+        let asym_subln_f16 = DiffMultiHeadAttention::from_parts(
+            DiffMultiHeadAttentionConfig::new(8, 1).qk_norm(false).bias(false).lambda_init(0.2),
+            Linear::from_tensors(asym_lam.qkv.weight.detach(), None).unwrap(),
+            None,
+            None,
+            subln_f16,
+            Linear::from_tensors(asym_lam.out_proj.weight.detach(), None).unwrap(),
+            asym_lam.lambda_q1.detach(),
+            asym_lam.lambda_k1.detach(),
+            asym_lam.lambda_q2.detach(),
+            asym_lam.lambda_k2.detach(),
+        )
+        .unwrap();
+        let y_f16_w = asym_subln_f16.forward(&x_asym).unwrap();
+        assert!(f32s(&y_f16_w).iter().all(|v| v.is_finite()), "F16 subln weight failed or overflowed");
+    }
 
     // 2d. Large-offset unnormalized training logits (qk_norm=false, equal ~1e8 scores) keep exact
     //     finite gradients (no FlashAttention LSE cancellation during training).
@@ -842,6 +863,31 @@ fn gpu_frontier_layers_parity_and_amp() {
         let yf = dg.forward(&x_hi).unwrap();
         let ym = dg.forward_with(&x_hi, None, None, Some(&zmask)).unwrap();
         close(&yf, &ym, 5e-3, "amp diff_mha flash vs masked high-value");
+        // Pure-F16 inference (`to_dtype(F16)`) keeps subln weight aligned to F32 without DTypeMismatch.
+        let mut df16 = DiffMultiHeadAttention::new(cfg, &mut Rng::seed(21));
+        copy_module(&df16, &dc);
+        df16.to_device(dev).unwrap();
+        df16.to_dtype(DType::F16).unwrap();
+        let y_f16 = df16.forward(&x_hi.to_dtype(DType::F16).unwrap()).unwrap();
+        assert_eq!(y_f16.dtype(), DType::F16);
+        assert!(f32s(&y_f16).iter().all(|v| v.is_finite()));
+        // Asymmetric (90, 0) lambda stays finite under GPU AMP (F32 subln before cast back).
+        let mut ag = DiffMultiHeadAttention::from_parts(
+            DiffMultiHeadAttentionConfig::new(8, 1).qk_norm(false).bias(false).lambda_init(0.2),
+            Linear::new(8, 24, false, &mut Rng::seed(22)),
+            None,
+            None,
+            RmsNorm::new(8).unwrap(),
+            Linear::new(8, 8, false, &mut Rng::seed(23)),
+            Tensor::from_slice(&[90.0f32, 0.0, 0.0, 0.0], [4]).unwrap(),
+            Tensor::from_slice(&[1.0f32, 0.0, 0.0, 0.0], [4]).unwrap(),
+            Tensor::zeros([4]),
+            Tensor::zeros([4]),
+        )
+        .unwrap();
+        ag.to_device(dev).unwrap();
+        let ya = ag.forward(&up(&randn(&[1, 3, 8], &mut Rng::seed(24)))).unwrap();
+        assert!(f32s(&ya).iter().all(|v| v.is_finite()));
     }
 
     // 4. LoopedStepModulator GPU parity + AMP.

@@ -161,6 +161,8 @@ impl DiffMultiHeadAttentionConfig {
             .ok_or_else(|| Error::Invalid("DiffMultiHeadAttention: qkv projection size overflow".into()))?;
         let _ = qkv_out
             .checked_mul(self.dim)
+            .and_then(|elems| elems.checked_mul(std::mem::size_of::<f32>()))
+            .filter(|&bytes| bytes <= isize::MAX as usize)
             .ok_or_else(|| Error::Invalid("DiffMultiHeadAttention: qkv weight size overflow".into()))?;
         Ok((qk_head_dim, v_head_dim, q_dim, qkv_out))
     }
@@ -512,7 +514,10 @@ impl DiffMultiHeadAttention {
         };
 
         let normed = folo_core::with_autocast(false, || -> Result<Tensor> {
-            let s = self.subln.forward(&ctx_f32)?.mul_scalar(1.0 - self.config.lambda_init)?;
+            let subln_w = self.subln.weight.as_ref().map(|w| match_dtype(w, DType::F32)).transpose()?;
+            let s = ctx_f32
+                .rms_norm(subln_w.as_ref(), self.subln.epsilon() as f32)?
+                .mul_scalar(1.0 - self.config.lambda_init)?;
             match_dtype(&s, v_dt)
         })?;
         let merged = normed.transpose(1, 2)?.reshape([b, n, d])?;
