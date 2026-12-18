@@ -144,7 +144,7 @@ macro_rules! define_log_tanh {
         }
     };
 }
-#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[cfg(any(target_arch = "x86_64", all(target_arch = "wasm32", target_feature = "simd128")))]
 pub(super) use define_log_tanh;
 
 /// Generate SIMD unary forward, unary backward, and bias+activation dispatchers for AVX2 or Wasm SIMD128.
@@ -271,19 +271,20 @@ define_log_tanh!(
     ln8, tanh8, tanh_deriv8, softplus8, gelu8, gelu_deriv8
 );
 
-define_unary_slice!(ln_slice, ln8, ln_scalar);
-define_unary_slice!(tanh_slice, tanh8, tanh_scalar);
-define_unary_slice!(softplus_slice, softplus8, softplus_scalar);
-define_unary_slice!(gelu_slice, gelu8, gelu_scalar);
+define_unary_slice!(ln_slice, ln16, ln8, ln_scalar);
+define_unary_slice!(tanh_slice, tanh16, tanh8, tanh_scalar);
+define_unary_slice!(softplus_slice, softplus16, softplus8, softplus_scalar);
+define_unary_slice!(gelu_slice, gelu16, gelu8, gelu_scalar);
 
-define_bwd_slice!(tanh_bwd_slice, tanh_bwd_broadcast_g, tanh_deriv8, tanh_deriv_scalar);
-define_bwd_slice!(gelu_bwd_slice, gelu_bwd_broadcast_g, gelu_deriv8, gelu_deriv_scalar);
+define_bwd_slice!(tanh_bwd_slice, tanh_bwd_broadcast_g, tanh_deriv16, tanh_deriv8, tanh_deriv_scalar);
+define_bwd_slice!(gelu_bwd_slice, gelu_bwd_broadcast_g, gelu_deriv16, gelu_deriv8, gelu_deriv_scalar);
 define_bwd_slice!(
     @raw log_bwd_slice, log_bwd_broadcast_g,
+    |vx, vg| std::arch::x86_64::_mm512_div_ps(vg, vx),
     |vx, vg| std::arch::x86_64::_mm256_div_ps(vg, vx),
     |sx, sg| sg / sx,
     exact
 );
 
-define_bias_inplace!(tanh_bias_inplace, has_avx2, "avx2", tanh8, tanh_scalar);
-define_bias_inplace!(gelu_bias_inplace, has_avx2, "avx2", gelu8, gelu_scalar);
+define_bias_inplace!(tanh_bias_inplace, has_avx2, "avx2", tanh16, tanh8, tanh_scalar);
+define_bias_inplace!(gelu_bias_inplace, has_avx2, "avx2", gelu16, gelu8, gelu_scalar);

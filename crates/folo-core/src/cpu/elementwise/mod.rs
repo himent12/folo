@@ -1,5 +1,9 @@
 //! Copies, casts and elementwise kernels.
 
+#[cfg(target_arch = "x86_64")]
+mod avx512_ops;
+#[cfg(all(test, target_arch = "x86_64"))]
+mod avx512_tests;
 mod cat;
 mod inplace_simd;
 mod simd;
@@ -29,6 +33,8 @@ use crate::layout::RowPlan;
 pub(crate) use cat::cat_contiguous_slices;
 pub(crate) use inplace_simd::{InplaceOp, binary_inplace, mul_scalar_inplace};
 
+#[cfg(target_arch = "x86_64")]
+pub(crate) use avx512_ops::{gelu16, has_avx512f};
 pub use simd::SILU_MAX_REL_ERR;
 pub(crate) use simd::{exp_scalar, silu_bias_inplace};
 #[cfg(target_arch = "x86_64")]
@@ -465,6 +471,10 @@ pub(crate) fn bias_act_inplace(op: Option<UnaryOp>, bias: f32, v: &mut [f32]) {
         return;
     }
     #[cfg(target_arch = "x86_64")]
+    if avx512_ops::try_bias_act_inplace_avx512(op, bias, v) {
+        return;
+    }
+    #[cfg(target_arch = "x86_64")]
     if simd_ops::try_bias_act_inplace_avx2(op, bias, v) {
         return;
     }
@@ -518,6 +528,10 @@ pub(crate) fn erf(x: f32) -> f32 {
 
 /// Apply a unary op.
 pub(crate) fn unary(op: UnaryOp, x: &[f32], lx: &Layout) -> Vec<f32> {
+    #[cfg(target_arch = "x86_64")]
+    if let Some(out) = avx512_ops::try_unary_avx512(op, x, lx) {
+        return out;
+    }
     #[cfg(target_arch = "x86_64")]
     if let Some(out) = simd_ops::try_unary_avx2(op, x, lx) {
         return out;
@@ -652,6 +666,10 @@ pub(crate) fn unary_backward(op: UnaryOp, x: &[f32], lx: &Layout, g: &[f32], lg:
 
 /// Apply a binary op to two operands already broadcast to the output shape.
 pub(crate) fn binary(op: BinaryOp, a: &[f32], la: &Layout, b: &[f32], lb: &Layout) -> Vec<f32> {
+    #[cfg(target_arch = "x86_64")]
+    if let Some(out) = avx512_ops::try_binary_avx512(op, a, la, b, lb) {
+        return out;
+    }
     #[cfg(target_arch = "x86_64")]
     if let Some(out) = simd_binary::try_binary_avx2(op, a, la, b, lb) {
         return out;
