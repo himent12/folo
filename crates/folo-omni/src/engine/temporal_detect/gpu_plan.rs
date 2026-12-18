@@ -262,7 +262,8 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
                     | (u64::from(prev_prior_idxs.is_some()) << 3)
                     | (u64::from(dtype == DType::F16) << 4)
                     | (u64::from(need_prev_prior_spatial) << 5)
-                    | (u64::from(mem_dt == DType::F32) << 6);
+                    | (u64::from(mem_dt == DType::F32) << 6)
+                    | (u64::from(crate::model::fused_omni_ops_enabled()) << 7);
                 let trans_key: TransitionPlanKey = [
                     STAGE_TRANSITION,
                     trans_flags,
@@ -382,7 +383,8 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
                 | (u64::from(omni.predictive_gate.is_some()) << 7)
                 | (u64::from(feedback_fused_neck) << 8)
                 | (u64::from(use_reliability_gate) << 9)
-                | (u64::from(emit_no_prior_obs) << 10);
+                | (u64::from(emit_no_prior_obs) << 10)
+                | (u64::from(crate::model::fused_omni_ops_enabled()) << 11);
             let detect_key: DetectPlanKey = [
                 detect_flags,
                 u64::from(dtype == DType::F16),
@@ -550,7 +552,8 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
                     | (u64::from(mem_dt == DType::F32) << 11)
                     | (u64::from(sample_cfg.color_feedback) << 12)
                     | (u64::from(sample_cfg.antithetic_mean) << 13)
-                    | (u64::from(sample_cfg.motion_feedback) << 14);
+                    | (u64::from(sample_cfg.motion_feedback) << 14)
+                    | (u64::from(crate::model::fused_omni_ops_enabled()) << 15);
                 let ant_key: AnticipatePlanKey = [
                     STAGE_ANTICIPATE,
                     ant_flags,

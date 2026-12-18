@@ -134,6 +134,14 @@ fn visit_object_prior_modules(omni: &FoloOmniModel, f: &mut dyn FnMut(&dyn Modul
     if let Some(inj) = &omni.object_prior {
         f(inj);
     }
+    if omni.config().bridge_loops > 1 {
+        if let Some(gate) = &omni.predictive_gate {
+            f(gate);
+        }
+        if let Some(step_mod) = &omni.bridge_step_mod {
+            f(step_mod);
+        }
+    }
 }
 
 fn visit_future_pyramid_modules(omni: &FoloOmniModel, f: &mut dyn FnMut(&dyn Module)) {

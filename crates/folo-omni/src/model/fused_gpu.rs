@@ -9,8 +9,8 @@
 //! Set `FOLO_NO_FUSED_OMNI_OPS=1` (or call [`set_fused_omni_ops_enabled`] in paired A/B benches)
 //! to bypass these fused GPU entry points on the exact same binary without recompiling.
 
+use std::cell::Cell;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, Ordering};
 
 use folo_core::{DType, NormAct, Tensor, is_grad_enabled};
 use folo_nn::{Forward, GroupNorm, MultiHeadAttention, RmsNorm, RoPE2d};
@@ -19,30 +19,36 @@ use folo_world::AdaGnResBlock;
 use super::ops::match_dtype;
 use crate::error::Result;
 
-static FUSED_OMNI_OPS: OnceLock<AtomicBool> = OnceLock::new();
+static DEFAULT_FUSED_OMNI_OPS: OnceLock<bool> = OnceLock::new();
 
-fn fused_flag() -> &'static AtomicBool {
-    FUSED_OMNI_OPS.get_or_init(|| {
+fn default_fused_omni_ops() -> bool {
+    *DEFAULT_FUSED_OMNI_OPS.get_or_init(|| {
         #[cfg(not(target_arch = "wasm32"))]
         let disabled = std::env::var_os("FOLO_NO_FUSED_OMNI_OPS")
             .is_some_and(|v| !v.is_empty() && v != "0" && !v.eq_ignore_ascii_case("false"));
         #[cfg(target_arch = "wasm32")]
         let disabled = false;
-        AtomicBool::new(!disabled)
+        !disabled
     })
 }
 
-/// Whether `folo-omni` dispatches fused WGSL GPU inference kernels (`group_norm_film_act` and
-/// `qk_rmsnorm_rope2d`). Enabled by default unless `FOLO_NO_FUSED_OMNI_OPS=1` is set.
-#[inline]
-pub fn fused_omni_ops_enabled() -> bool {
-    fused_flag().load(Ordering::Relaxed)
+thread_local! {
+    /// Thread-local runtime override for fused omni WGSL ops, initialised from `FOLO_NO_FUSED_OMNI_OPS`.
+    static FUSED_OMNI_OPS: Cell<bool> = Cell::new(default_fused_omni_ops());
 }
 
-/// Override [`fused_omni_ops_enabled`] at runtime (primarily for paired A/B benchmarks and
-/// parity tests on a single binary without recompiling). Returns the previous state.
+/// Whether `folo-omni` dispatches fused WGSL GPU inference kernels (`group_norm_film_act` and
+/// `qk_rmsnorm_rope2d`) on the current thread. Enabled by default unless `FOLO_NO_FUSED_OMNI_OPS=1`
+/// is set.
+#[inline]
+pub fn fused_omni_ops_enabled() -> bool {
+    FUSED_OMNI_OPS.with(Cell::get)
+}
+
+/// Override [`fused_omni_ops_enabled`] on the current thread (primarily for paired A/B benchmarks
+/// and parity tests on a single binary without recompiling). Returns the previous state.
 pub fn set_fused_omni_ops_enabled(on: bool) -> bool {
-    fused_flag().swap(on, Ordering::Relaxed)
+    FUSED_OMNI_OPS.with(|c| c.replace(on))
 }
 
 /// Maximum per-group units (`(C / G) * H * W / 4` when `VEC4`, else `(C / G) * H * W`) for which
@@ -142,9 +148,10 @@ fn try_fused_group_norm_film_act(
     if !(x_dt == DType::F32 || (x_dt == DType::F16 && f16_ok)) {
         return Ok(None);
     }
-    // On adapters with >= 7 storage buffers, huge low-occupancy groups (`B * G < 256` with very
-    // large per-group spatial work) can saturate more SMs via the backend's 2-pass spatial-split
-    // kernel, while small/medium groups benefit from single-dispatch zero-stats `adagn_act`.
+    // On adapters with >= 8 (FiLM) / >= 6 (plain) storage buffers, huge low-occupancy groups
+    // (`B * G < 256` with very large per-group spatial work) can saturate more SMs via the backend's
+    // 2-pass spatial-split kernel, while small/medium groups benefit from single-dispatch zero-stats
+    // `adagn_act`.
     let has_film = film_scale.is_some() || film_shift.is_some();
     let need_backend_slots = if has_film { 8 } else { 6 };
     if caps.max_storage_buffers >= need_backend_slots {
@@ -161,17 +168,15 @@ fn try_fused_group_norm_film_act(
             return Ok(None);
         }
     }
-    let fs = align_film_dtype(x_dt, film_scale)?;
-    let fb = align_film_dtype(x_dt, film_shift)?;
-    for f in [fs.as_ref(), fb.as_ref()].into_iter().flatten() {
+    for f in [film_scale, film_shift].into_iter().flatten() {
         let d = f.dims();
-        if f.device() != dev
-            || !opt_param_dtype_ok(f, x_dt, f16_ok)
-            || (d != [batch, channels] && d != [batch, channels, 1, 1])
-        {
+        let dt_ok = opt_param_dtype_ok(f, x_dt, f16_ok) || (x_dt == DType::F32 && f.dtype() == DType::F16);
+        if f.device() != dev || !dt_ok || (d != [batch, channels] && d != [batch, channels, 1, 1]) {
             return Ok(None);
         }
     }
+    let fs = align_film_dtype(x_dt, film_scale)?;
+    let fb = align_film_dtype(x_dt, film_shift)?;
 
     let y = folo_gpu::group_norm_film_act(
         x,
@@ -228,6 +233,63 @@ pub(crate) fn qk_rmsnorm_rope2d_infer(
     Ok(rope2d.apply(&y, grid_h, grid_w)?)
 }
 
+/// Pre-`qkv` eligibility check shared by `try_mha_2d_portable_fused` and
+/// `DiffBottleneckAttnBlock::forward_tokens` so ineligible inputs fall back before running `qkv`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn can_fuse_qk_rmsnorm_rope2d(
+    x: &Tensor,
+    qkv_weight: &Tensor,
+    q_norm: Option<&RmsNorm>,
+    k_norm: Option<&RmsNorm>,
+    rope2d: &RoPE2d,
+    head_dim: usize,
+    grid_h: usize,
+    grid_w: usize,
+) -> bool {
+    if !fused_omni_ops_enabled() || is_grad_enabled() {
+        return false;
+    }
+    let dev = x.device();
+    if dev.is_cpu() || qkv_weight.device() != dev {
+        return false;
+    }
+    let (Some(qn), Some(kn)) = (q_norm, k_norm) else {
+        return false;
+    };
+    if grid_h == 0
+        || grid_w == 0
+        || head_dim < 4
+        || !head_dim.is_multiple_of(4)
+        || head_dim != rope2d.head_dim()
+        || grid_h > rope2d.max_h()
+        || grid_w > rope2d.max_w()
+    {
+        return false;
+    }
+    let Some(ctx) = folo_gpu::context_for(dev) else {
+        return false;
+    };
+    let caps = ctx.caps();
+    if caps.max_storage_buffers < 7 {
+        return false;
+    }
+    let f16_ok = caps.shader_f16;
+    let dt_ok = |dt: DType| dt == DType::F32 || (dt == DType::F16 && f16_ok);
+    if !dt_ok(x.dtype()) || !dt_ok(qkv_weight.dtype()) {
+        return false;
+    }
+    for w in [qn.weight.as_ref(), kn.weight.as_ref()].into_iter().flatten() {
+        if w.device() != dev || !dt_ok(w.dtype()) || w.dims() != [head_dim] {
+            return false;
+        }
+    }
+    let tab_dt = rope2d.cos_h.dtype();
+    dt_ok(tab_dt)
+        && [&rope2d.cos_h, &rope2d.sin_h, &rope2d.cos_w, &rope2d.sin_w]
+            .iter()
+            .all(|t| t.device() == dev && t.dtype() == tab_dt)
+}
+
 fn try_fused_qk_rmsnorm_rope2d(
     x: &Tensor,
     norm: Option<&RmsNorm>,
@@ -235,11 +297,16 @@ fn try_fused_qk_rmsnorm_rope2d(
     grid_h: usize,
     grid_w: usize,
 ) -> Result<Option<Tensor>> {
+    // `folo_gpu::qk_rmsnorm_rope2d` always normalises by `rsqrt(mean(x^2) + eps)` (`weight: None`
+    // means unweighted RMSNorm, NOT skipping RMSNorm), so `norm: None` must fall back to pure RoPE.
+    let Some(norm) = norm else {
+        return Ok(None);
+    };
     let dev = x.device();
     if dev.is_cpu() {
         return Ok(None);
     }
-    let weight = norm.and_then(|n| n.weight.as_ref());
+    let weight = norm.weight.as_ref();
     let inference_ok = !is_grad_enabled()
         || (!x.requires_grad()
             && weight.is_none_or(|t| !t.requires_grad())
@@ -287,7 +354,7 @@ fn try_fused_qk_rmsnorm_rope2d(
     {
         return Ok(None);
     }
-    let eps = norm.map_or(folo_nn::RMS_NORM_EPS as f32, |n| n.epsilon() as f32);
+    let eps = norm.epsilon() as f32;
     let y = folo_gpu::qk_rmsnorm_rope2d(
         x,
         weight,
@@ -326,20 +393,24 @@ pub(crate) fn try_mha_2d_portable_fused(
         return Ok(None);
     };
     let cfg = attn.config();
-    if c != cfg.dim {
+    if b == 0 || c != cfg.dim {
         return Ok(None);
     }
     let h = cfg.num_heads;
     let hd = c / h;
-    let n = gh * gw;
-    if hd < 4
-        || !hd.is_multiple_of(4)
-        || hd != rope2d.head_dim()
-        || gh > rope2d.max_h()
-        || gw > rope2d.max_w()
-    {
+    if !can_fuse_qk_rmsnorm_rope2d(
+        x,
+        &attn.qkv.weight,
+        attn.q_norm.as_ref(),
+        attn.k_norm.as_ref(),
+        rope2d,
+        hd,
+        gh,
+        gw,
+    ) {
         return Ok(None);
     }
+    let n = gh * gw;
     let tokens = x.reshape([b, c, n])?.transpose(1, 2)?;
     let qkv = attn.qkv.forward(&tokens)?;
     let q_raw = qkv.narrow(2, 0, c)?.reshape([b, n, h, hd])?.transpose(1, 2)?;

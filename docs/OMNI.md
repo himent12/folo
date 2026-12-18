@@ -362,9 +362,9 @@ FOLO-Omni stores weights and full resumable checkpoints in the safetensors-compa
 - **Sentinel validation & EMA preference:** `load_omni_weights` / `load_omni_weights_from_bytes` verify 6 core sentinel
   tensor shapes (`encoder.stem_conv.conv.weight`, `encoder.p5_rope.cos_h`, `detect_head.cls.p3.out.weight`,
   `detect_head.box.p3.out.weight`, `dynamics.in_conv.weight`, `dynamics.out_conv.weight`) plus conditional sentinels for
-  `bridge_step_mod` (`bridge_step_mod.n3.step_emb.weight`) and `diff_attn` (`dynamics.mid.attn.0.attn.lambda_q1`,
-  `dynamics.mid.attn.0.attn.subln.weight`) before instantiating weights and automatically load `ema.*` tensors for
-  inference when present.
+  `bridge_step_mod` (`bridge_step_mod.n3.step_embed.weight`, `bridge_step_mod.n3.proj.weight`) and `diff_attn`
+  (`dynamics.mid.rope2d.cos_h`, `dynamics.mid.attn.0.attn.lambda_q1`) before instantiating weights and automatically load
+  `ema.*` tensors for inference when present.
 - **Unfused F16 export & browser bytes:** `export_omni_f16` writes unfused `F16` weights (`fuse = false`, leaving
   `folo.fused` unset since `FoloOmniModel` has zero BatchNorm layers). `write_omni_weights_to_bytes` and
   `load_omni_weights_from_bytes` are 100% `wasm32`-clean; native checkpoints (`weights/last.folo`) additionally record
@@ -2272,11 +2272,11 @@ Measured on an idle NVIDIA Tesla T4 (`Vulkan`, `shader_f16 = true`):
 | `StdAttn` | `192×192` | F16 | Single / PlanSgl | 37.546 / 35.215 | **37.395 / 35.140** | **1.00× / 1.00×** | 26.7 / 28.5 | 602→602 / replays=8 | 2.93e-3 |
 | `StdAttn` | `320×96` | F16 | Single / PlanSgl | 33.333 / 31.381 | **33.324 / 31.338** | **1.00× / 1.00×** | 30.0 / 31.9 | 598→598 / replays=8 | 2.44e-3 |
 | `StdAttn` | `320×96` | F16 | Antithetic / PlanAnti | 65.818 / 64.315 | **65.776 / 64.042** | **1.00× / 1.00×** | 15.2 / 15.6 | 676→676 / replays=8 | 1.95e-3 |
-| `DiffAttn` | `64×64` | F32 | PlanSgl / PlanAnti | 12.602 / 18.251 | **12.573 / 18.239** | **1.00× / 1.00×** | 79.5 / 54.8 | 585→581 / 668→664 | 1.85e-6 / 1.19e-6 |
+| `DiffAttn` | `64×64` | F32 | PlanSgl / PlanAnti | 12.602 / 18.251 | **12.573 / 18.239** | **1.00× / 1.00×** | 79.5 / 54.8 | eager 585→581 / 668→664, replays=8 | eager 1.85e-6 / 1.19e-6 |
 | `DiffAttn` | `192×192` | F32 | Single / Antithetic | 46.349 / 84.242 | **46.126 / 84.059** | **1.00× / 1.00×** | 21.7 / 11.9 | 637→633 / 1080→1072 | 2.03e-6 / 1.55e-6 |
 | `DiffAttn` | `192×192` | F16 | Single / PlanSgl | 41.988 / 39.872 | **41.711 / 39.430** | **1.01× / 1.01×** | 24.0 / 25.4 | 676→672 / replays=8 | 2.93e-3 |
 | `DiffAttn` | `192×192` | F16 | Antithetic / PlanAnti | 83.912 / 81.796 | 83.912 / **81.179** | 1.00× / **1.01×** | 11.9 / 12.3 | 756→752 / replays=8 | 1.95e-3 |
-| `DiffAttn` | `320×96` | F32 | PlanSgl / PlanAnti | 39.027 / 71.433 | **38.856 / 70.930** | **1.00× / 1.01×** | 25.7 / 14.1 | 633→629 / 1074→1066 | 2.38e-6 / 1.52e-6 |
+| `DiffAttn` | `320×96` | F32 | PlanSgl / PlanAnti | 39.027 / 71.433 | **38.856 / 70.930** | **1.00× / 1.01×** | 25.7 / 14.1 | eager 633→629 / 1074→1066, replays=8 | eager 2.38e-6 / 1.52e-6 |
 | `DiffAttn` | `320×96` | F16 | Antithetic / PlanAnti | 72.211 / 69.964 | **71.663 / 69.491** | **1.01× / 1.01×** | 14.0 / 14.4 | 750→746 / replays=8 | 1.95e-3 |
 
 On native desktop Vulkan GPUs (`max_storage_buffers >= 10` with 32-wide subgroups), `folo-gpu`'s `GroupNorm::forward_film_act`

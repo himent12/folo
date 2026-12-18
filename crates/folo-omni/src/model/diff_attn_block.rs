@@ -11,7 +11,7 @@ use folo_nn::{
     checkpoint_module,
 };
 
-use super::fused_gpu::{fused_omni_ops_enabled, group_norm_film_act_infer, qk_rmsnorm_rope2d_infer};
+use super::fused_gpu::{can_fuse_qk_rmsnorm_rope2d, group_norm_film_act_infer, qk_rmsnorm_rope2d_infer};
 use super::ops::{match_dtype, safe_groups};
 use crate::error::{OmniError, Result, ensure_omni, omni_to_nn_err};
 
@@ -69,6 +69,10 @@ impl DiffBottleneckAttnBlock {
             return self.forward(x, rope2d);
         }
         let (_, _, h_in, w_in) = x.dims4()?;
+        ensure_omni!(
+            h_in > 0 && w_in > 0 && shift < window,
+            "DiffBottleneckAttnBlock: invalid h={h_in}, w={w_in}, window={window}, shift={shift}"
+        );
         if h_in <= window && w_in <= window {
             return self.forward(x, rope2d);
         }
@@ -151,14 +155,30 @@ impl DiffBottleneckAttnBlock {
         gw: usize,
         attn_mask: Option<&Tensor>,
     ) -> Result<Tensor> {
-        if !fused_omni_ops_enabled() || tokens.device().is_cpu() || is_grad_enabled() {
-            return Ok(self.attn.forward_with(tokens, None, Some((rope2d, gh, gw)), attn_mask)?);
-        }
         let (b, n, d) = tokens.dims3()?;
         let cfg = self.attn.config();
         let h = cfg.num_heads;
         let dk = self.attn.qk_head_dim();
         let vd = self.attn.v_head_dim();
+        let can_flash = attn_mask.is_none() && vd.is_multiple_of(dk) && dk <= FLASH_ATTN_MAX_HEAD_DIM;
+        if b == 0
+            || n == 0
+            || d != cfg.dim
+            || gh.checked_mul(gw) != Some(n)
+            || (cfg.causal && !can_flash)
+            || !can_fuse_qk_rmsnorm_rope2d(
+                tokens,
+                &self.attn.qkv.weight,
+                self.attn.q_norm.as_ref(),
+                self.attn.k_norm.as_ref(),
+                rope2d,
+                dk,
+                gh,
+                gw,
+            )
+        {
+            return Ok(self.attn.forward_with(tokens, None, Some((rope2d, gh, gw)), attn_mask)?);
+        }
         let qd = 2 * h * dk;
 
         let qkv = self.attn.qkv.forward(tokens)?;

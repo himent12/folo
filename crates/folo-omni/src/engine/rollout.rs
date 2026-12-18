@@ -634,7 +634,9 @@ impl<M: OmniModel> OmniRolloutEngine<M> {
                 sched_tag,
                 sched_param_bits,
                 canonical_f32_bits(eff_cfg_rescale) as u64,
-                u64::from(cfg.deterministic_init) | (u64::from(cfg.antithetic_mean) << 1),
+                u64::from(cfg.deterministic_init)
+                    | (u64::from(cfg.antithetic_mean) << 1)
+                    | (u64::from(crate::model::fused_omni_ops_enabled()) << 2),
                 context_len as u64,
                 u64::from(model_cfg.predict_reward_done),
                 u64::from(use_history),

@@ -131,7 +131,8 @@ impl OmniReflexRunner {
             | (u64::from(feature_mode == OmniRlFeatureMode::ObjectRelations) << 11)
             | (u64::from(actor_only) << 12)
             | (u64::from(use_reliability_gate) << 13)
-            | (u64::from(emit_no_prior_obs) << 14);
+            | (u64::from(emit_no_prior_obs) << 14)
+            | (u64::from(crate::model::fused_omni_ops_enabled()) << 15);
         let dt_tag = match dtype {
             DType::F16 => 1u64,
             _ => 0u64,

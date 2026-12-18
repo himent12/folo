@@ -483,3 +483,91 @@ fn diff_attn_serde_folo_io_windowed_grads_standard_groups_and_gpu_parity() {
         .unwrap();
     assert_close(&win_out_gpu.velocity, &win_cpu.velocity, 3e-4, 3e-4, "diff_attn windowed cpu vs gpu");
 }
+
+#[test]
+fn review_regressions_plan_toggle_qk_norm_none_and_grad_checkpoint() {
+    let mut rng = Rng::seed(8401);
+    let cfg = tiny_disc_cfg([32, 32], 3, 2, 4)
+        .with_memory_channels(8)
+        .with_bridge_loops(2)
+        .with_bridge_step_mod(true)
+        .with_diff_attn(true);
+    let mut ckpt_model = FoloOmniModel::new(cfg.clone(), &mut rng).unwrap();
+    perturb_all_frontier_inits(&ckpt_model, &mut rng);
+    ckpt_model.set_grad_checkpoint(true);
+    ckpt_model.train();
+
+    // 1. DiffAttn + bridge_step_mod + activation checkpointing backward gradients stay finite & non-zero.
+    let x_t = Tensor::randn([1, 3, 32, 32], 0.0, 0.4, &mut rng);
+    let ctx = Tensor::randn([1, 6, 32, 32], 0.0, 0.4, &mut rng);
+    let t = Tensor::from_slice(&[0.5f32], [1]).unwrap();
+    let tau = Tensor::from_slice(&[0.0f32], [1]).unwrap();
+    let act = Tensor::from_slice(&[1u32, 2], [1, 2]).unwrap();
+    let mem = Tensor::randn([1, 8, 4, 4], 0.0, 0.2, &mut rng);
+    let out_ckpt =
+        ckpt_model.predict_velocity_omni(&x_t, &ctx, &t, &tau, &act, Some(&mem), None, false).unwrap();
+    let grads = out_ckpt.velocity.square().unwrap().mean_all().unwrap().backward().unwrap();
+    for key in [
+        "dynamics.mid.attn.0.attn.lambda_q1",
+        "dynamics.mid.attn.0.attn.qkv.weight",
+        "bridge_step_mod.n3.proj.weight",
+    ] {
+        let (_, p) = ckpt_model.named_parameters().into_iter().find(|(n, _)| n == key).unwrap();
+        let g = grads.get(&p).unwrap_or_else(|| panic!("missing checkpointed grad for {key}"));
+        assert_all_finite(g, key);
+        assert!(to_cpu_f32(g).iter().any(|v| v.abs() > 0.0), "zero checkpointed grad for {key}");
+    }
+
+    // 2. DiffBottleneckAttnBlock::forward_windowed rejects invalid shift >= window even on small grids.
+    let small_blk = folo_omni::model::DiffBottleneckAttnBlock::new(32, 2, 8, 0, &mut rng).unwrap();
+    let small_rope = folo_nn::RoPE2d::new(8, 8, 8).unwrap();
+    let small_x = Tensor::randn([1, 32, 2, 2], 0.0, 0.5, &mut rng);
+    assert!(small_blk.forward_windowed(&small_x, &small_rope, 4, 4).is_err());
+
+    // 3. GPU: qk_norm=false DiffBottleneckAttnBlock must NOT silently apply unweighted RMSNorm,
+    // and toggling set_fused_omni_ops_enabled on a reused OmniRolloutEngine must isolate ForwardPlans.
+    let Some(dev) = gpu() else { return };
+    let _gpu_guard = gpu_plan_lock();
+    let _fused_guard = FusedOpsGuard::set(true);
+    let _ng = no_grad();
+
+    let mut no_qk_cpu = folo_omni::model::DiffBottleneckAttnBlock::new(32, 2, 8, 0, &mut rng).unwrap();
+    no_qk_cpu.attn.q_norm = None;
+    no_qk_cpu.attn.k_norm = None;
+    let x_blk = Tensor::randn([1, 32, 4, 4], 0.0, 1.5, &mut rng);
+    let rope_cpu = folo_nn::RoPE2d::new(8, 8, 8).unwrap();
+    let y_blk_cpu = no_qk_cpu.forward(&x_blk, &rope_cpu).unwrap();
+    let mut no_qk_gpu = folo_omni::model::DiffBottleneckAttnBlock::new(32, 2, 8, 0, &mut rng).unwrap();
+    no_qk_gpu.attn.q_norm = None;
+    no_qk_gpu.attn.k_norm = None;
+    for ((_, dst), (_, src)) in no_qk_gpu.named_parameters().iter().zip(no_qk_cpu.named_parameters().iter()) {
+        dst.copy_from(src).unwrap();
+    }
+    no_qk_gpu.to_device(dev).unwrap();
+    let mut rope_gpu = folo_nn::RoPE2d::new(8, 8, 8).unwrap();
+    rope_gpu.to_device(dev).unwrap();
+    let y_blk_gpu = no_qk_gpu.forward(&x_blk.to_device(dev).unwrap(), &rope_gpu).unwrap();
+    assert_close(&y_blk_gpu, &y_blk_cpu, 2e-4, 2e-4, "diff_attn qk_norm=None gpu vs cpu");
+
+    // Reused OmniRolloutEngine with bridge_step_mod + diff_attn: toggling fused ops must miss old plan.
+    let gpu_m = clone_eval_on(&ckpt_model, dev, DType::F32);
+    let mut eng = OmniRolloutEngine::new(gpu_m, SampleConfig::new(OdeSolver::Euler, 2), 8409).unwrap();
+    let init = [make_test_image(32, 32, 0), make_test_image(32, 32, 1)];
+    eng.reset_frames(&init, Some(8409)).unwrap();
+    for a in [Action::Discrete(0), Action::Discrete(1), Action::Discrete(2), Action::Discrete(3)] {
+        assert_all_finite(&eng.step(&a).unwrap().frame, "fused rollout");
+    }
+    let replays_fused = eng.plan_replays();
+    assert!(
+        replays_fused >= 2,
+        "expected ForwardPlans replays in fused mode, refusal={:?}",
+        eng.plan_refusal()
+    );
+    set_fused_omni_ops_enabled(false);
+    let _ = eng.step(&Action::Discrete(0)).unwrap();
+    assert_eq!(eng.plan_replays(), replays_fused, "toggling fused omni ops must not replay stale plan");
+    for a in [Action::Discrete(1), Action::Discrete(2), Action::Discrete(3)] {
+        assert_all_finite(&eng.step(&a).unwrap().frame, "unfused rollout");
+    }
+    assert!(eng.plan_replays() > replays_fused, "unfused mode should cache and replay its own plan");
+}
