@@ -5,6 +5,7 @@
 mod blocks;
 mod delta_memory;
 pub mod dit;
+pub(crate) mod fused_ops;
 mod latent;
 mod memory;
 mod sampling;
@@ -25,9 +26,11 @@ use crate::vae::WorldVae;
 pub use blocks::{AdaGnResBlock, BottleneckAttnBlock, CondEmbed, RewardDoneHead};
 pub use delta_memory::{DeltaMemoryCell, default_delta_heads};
 pub use dit::{
-    DEFAULT_DIT_MLP_RATIO, DiTBlock, DiTRewardDoneHead, DiTScale, DiTWorldConfig, DiTWorldModel,
-    LatentDiTWorldModel, SwiGluFfn,
+    DEFAULT_DIT_MLP_RATIO, DiTAttention, DiTBlock, DiTRewardDoneHead, DiTScale, DiTWorldConfig,
+    DiTWorldModel, LatentDiTWorldModel, SwiGluFfn,
 };
+#[doc(hidden)]
+pub use fused_ops::{set_force_mha_qk_rope_override, set_fused_world_ops_override};
 pub use latent::LatentFlowWorldModel;
 pub use memory::SpatialMemoryCell;
 pub use sampling::NativeSampler;

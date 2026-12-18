@@ -8,7 +8,7 @@ use folo_nn::{Conv2d, Conv2dConfig, Forward, GroupNorm, Module, Upsample};
 use super::config::{VaeUpsample, WorldVaeConfig, validate_latent_scale};
 use crate::codec::{SpatialCodec, copy_module_weights, move_module_to};
 use crate::error::{Result, WorldError};
-use crate::model::match_dtype;
+use crate::model::{fused_ops, match_dtype};
 
 /// Minimum log-variance clamp for numerical stability in `exp(0.5 * logvar)` and KL divergence.
 const LOGVAR_MIN: f32 = -20.0;
@@ -42,9 +42,9 @@ impl VaeResBlock {
     }
 
     fn forward(&self, x: &Tensor) -> Result<Tensor> {
-        let h = self.norm1.forward_act(x, NormAct::Gelu)?;
+        let h = fused_ops::group_norm_film_act(&self.norm1, x, None, None, NormAct::Gelu)?;
         let h = self.conv1.forward(&h)?;
-        let h = self.norm2.forward_act(&h, NormAct::Gelu)?;
+        let h = fused_ops::group_norm_film_act(&self.norm2, &h, None, None, NormAct::Gelu)?;
         let h = self.conv2.forward(&h)?;
         let res = match &self.skip {
             Some(proj) => proj.forward(x)?,
@@ -244,7 +244,7 @@ impl WorldVae {
             h = blk.forward(&h)?;
         }
         h = self.enc_mid.forward(&h)?;
-        h = self.enc_norm.forward_act(&h, NormAct::Gelu)?;
+        h = fused_ops::group_norm_film_act(&self.enc_norm, &h, None, None, NormAct::Gelu)?;
         let stats = self.enc_out.forward(&h)?;
 
         let c_z = self.config.latent_channels;
@@ -289,7 +289,7 @@ impl WorldVae {
         for up in &self.dec_up {
             h = up.forward(&h)?;
         }
-        h = self.dec_norm.forward_act(&h, NormAct::Gelu)?;
+        h = fused_ops::group_norm_film_act(&self.dec_norm, &h, None, None, NormAct::Gelu)?;
         let rgb_neg1_1 = self.dec_out.forward(&h)?.tanh()?;
         Ok(rgb_neg1_1.add_scalar(1.0)?.mul_scalar(0.5)?)
     }

@@ -9,7 +9,7 @@ use folo_nn::{
     MultiHeadAttentionConfig, RoPE2d, SinusoidalTimeEmbedding,
 };
 
-use super::match_dtype;
+use super::{fused_ops, match_dtype};
 use crate::config::WorldActionConfig;
 use crate::error::{Result, WorldError, check_pos_usize};
 
@@ -437,10 +437,10 @@ impl AdaGnResBlock {
         x: &Tensor,
         project: impl FnOnce() -> Result<(Tensor, Tensor)>,
     ) -> Result<Tensor> {
-        let h = self.norm1.forward_act(x, NormAct::Gelu)?;
+        let h = fused_ops::group_norm_film_act(&self.norm1, x, None, None, NormAct::Gelu)?;
         let h = residual_conv(&self.conv1, &h, None)?;
         let (scale, shift) = project()?;
-        let h = self.norm2.forward_film_act(&h, Some(&scale), Some(&shift), NormAct::Gelu)?;
+        let h = fused_ops::group_norm_film_act(&self.norm2, &h, Some(&scale), Some(&shift), NormAct::Gelu)?;
         let res = match &self.skip {
             Some(proj) => proj.forward(x)?,
             None => x.clone(),
@@ -484,8 +484,11 @@ impl BottleneckAttnBlock {
 
     /// Run `x + attn(norm(x), rope2d)` on `[B, C, H, W]`.
     pub fn forward(&self, x: &Tensor, rope2d: &RoPE2d) -> Result<Tensor> {
-        let h = self.norm.forward(x)?;
-        let out = self.attn.forward_2d(&h, Some(rope2d))?;
+        let h = fused_ops::group_norm_film_act(&self.norm, x, None, None, NormAct::None)?;
+        let (b, c, gh, gw) = h.dims4()?;
+        let tokens = h.reshape([b, c, gh * gw])?.transpose(1, 2)?;
+        let out = fused_ops::mha_rope2d_tokens(&self.attn, &tokens, rope2d, gh, gw)?;
+        let out = out.transpose(1, 2)?.contiguous()?.reshape([b, c, gh, gw])?;
         let x_cast = match_dtype(x, out.dtype())?;
         Ok(x_cast.add(&out)?)
     }
