@@ -1035,7 +1035,7 @@ keys and keeps existing checkpoints byte-identical.
 **Cautious MuSGD (`musgd.cautious`, opt-in).** Setting `musgd.cautious = true` (Liang et al. 2024) enables
 sign-aligned update masking (`m = 1[u · g > 0]`, scaled by `N / max(sum(m), 1)`) on every MuSGD parameter group (both
 the orthogonalised Muon update and the companion SGD update). Saved per group as `"cautious": true` in `folo.optim`;
-leaving `musgd.cautious = false` omits the key and leaves `AdamW`/`Sgd` runs unaffected.
+leaving `musgd.cautious = false` omits the key; `AdamW`/`Sgd` runs ignore `musgd.cautious` regardless.
 
 *Empirical 3-seed tradeoff:* across 3-seed evaluations, `polar4 + geo + rpiou` remains the highest peak AP recipe on
 Shapes (`0.9534`), BCCD `test_best` (`0.6369`), and Brain-Tumor (`0.4266`). The opt-in additions (`polar3_cs9`,

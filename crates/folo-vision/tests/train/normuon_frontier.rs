@@ -68,13 +68,26 @@ fn frontier_nano_plus_fused_param_budget_is_under_yolo26n() {
 
 #[test]
 fn musgd_normuon_cautious_serde_validation_and_non_musgd_isolation() {
-    // 1. Default configs omit `musgd.normuon_beta2` and `musgd.cautious` for byte-identical checkpoints.
+    // 1. Default configs omit `musgd.normuon_beta2` and `musgd.cautious` for byte-identical checkpoints,
+    //    and legacy JSON omitting these keys (or `musgd` altogether) deserializes to `(None, false)`.
     for cfg in [TrainConfig::default(), TrainConfig::for_arch("folo2-n")] {
-        let json = serde_json::to_value(&cfg).unwrap();
+        let mut json = serde_json::to_value(&cfg).unwrap();
         let musgd = json["musgd"].as_object().unwrap();
         assert!(musgd.get("normuon_beta2").is_none(), "default JSON must omit musgd.normuon_beta2");
         assert!(musgd.get("cautious").is_none(), "default JSON must omit musgd.cautious");
+        let back: TrainConfig = serde_json::from_value(json.clone()).unwrap();
+        assert_eq!(back.musgd.normuon_beta2, None);
+        assert!(!back.musgd.cautious);
+        json.as_object_mut().unwrap().remove("musgd");
+        let legacy: TrainConfig = serde_json::from_value(json).unwrap();
+        assert_eq!(legacy.musgd.normuon_beta2, None);
+        assert!(!legacy.musgd.cautious);
     }
+
+    // 1b. Boundary `normuon_beta2 = Some(0.0)` is valid.
+    let mut zero_b2 = frontier_nano_train_cfg(1);
+    zero_b2.musgd.normuon_beta2 = Some(0.0);
+    zero_b2.validate().unwrap();
 
     // 2. Opt-in values serialize and round-trip cleanly.
     let enabled = frontier_nano_train_cfg(1);
@@ -102,9 +115,13 @@ fn musgd_normuon_cautious_serde_validation_and_non_musgd_isolation() {
         );
     }
 
-    // 4. `musgd.cautious` and `musgd.normuon_beta2` apply only to MuSGD, leaving AdamW and SGD untouched.
-    for opt_choice in [OptimizerChoice::Adamw, OptimizerChoice::Sgd] {
+    // 4. `musgd.cautious` and `musgd.normuon_beta2` apply only to MuSGD, leaving AdamW, SGD, and
+    //    `Auto` resolving to AdamW (`auto_rule = 3`) untouched.
+    for (opt_choice, auto_rule) in
+        [(OptimizerChoice::Adamw, 5), (OptimizerChoice::Sgd, 5), (OptimizerChoice::Auto, 3)]
+    {
         let mut cfg = TrainConfig::for_arch_and_optimizer("folo2-n", opt_choice);
+        cfg.auto_rule = auto_rule;
         cfg.epochs = 1;
         cfg.batch = 2;
         cfg.nbs = 2;
@@ -117,7 +134,7 @@ fn musgd_normuon_cautious_serde_validation_and_non_musgd_isolation() {
         let t = Trainer::new(cfg, td.clone(), train_opts(None).0).unwrap();
         assert!(
             t.param_groups().iter().all(|g| !g.cautious),
-            "{opt_choice:?} groups must not inherit musgd.cautious"
+            "{opt_choice:?} (auto_rule={auto_rule}) groups must not inherit musgd.cautious"
         );
     }
 
