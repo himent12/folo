@@ -3,12 +3,15 @@
 
 pub mod action_prior;
 pub mod bridge;
+pub mod bridge_mod;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod cpu_adagn;
 pub mod detect_head;
+pub mod diff_attn_block;
 pub mod dynamics;
 pub mod encoder;
 pub(crate) mod fast_infer;
+pub mod fused_gpu;
 mod latent;
 pub mod memory_gate;
 pub mod neck;
@@ -37,9 +40,12 @@ pub use bridge::{
     EquilibriumBridgeOutput, FuturePyramid, FuturePyramidAdapter, ObjectPriorInjector, OmniPerceptionContext,
     bridge_damping_omega, damped_relax_neck,
 };
+pub use bridge_mod::{BridgeStepModulator, bridge_step_mod_dim};
 pub use detect_head::{OmniBoxBranch, OmniClsBranch, OmniDetectHead, OmniHeadLevel, OmniO2oLevel};
+pub use diff_attn_block::DiffBottleneckAttnBlock;
 pub use dynamics::{OmniDynamicsCore, OmniRewardDoneHead};
 pub use encoder::{OmniPerceptionEncoder, OmniSppf, PerceptionPyramid};
+pub use fused_gpu::{fused_omni_ops_enabled, set_fused_omni_ops_enabled};
 pub use latent::LatentOmniModel;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use latent::validate_latent_omni_vae_compat;
@@ -89,6 +95,8 @@ pub struct FoloOmniModel {
     pub neck: OmniNeck,
     /// Optional zero-init World → Vision gated residual fusion.
     pub predictive_gate: Option<PredictiveFusionGate>,
+    /// Optional zero-init learned per-step FiLM modulator across equilibrium bridge loops (`bridge_step_mod`).
+    pub bridge_step_mod: Option<BridgeStepModulator>,
     /// Decoupled anchor-free detection head emitting [`HeadOutputV2`].
     pub detect_head: OmniDetectHead,
     /// Optional zero-init Vision → World object/motion/scene prior injector.
@@ -128,6 +136,8 @@ impl FoloOmniModel {
         let neck = OmniNeck::new(&config, rng)?;
         let predictive_gate =
             config.predictive_fusion.then(|| PredictiveFusionGate::new(spec.neck, rng)).transpose()?;
+        let bridge_step_mod =
+            config.bridge_step_mod.then(|| BridgeStepModulator::new(&config, rng)).transpose()?;
         let detect_head = OmniDetectHead::new(&config, rng)?;
         let object_prior = config.object_prior.then(|| ObjectPriorInjector::new(&config, rng)).transpose()?;
         let future_adapter = FuturePyramidAdapter::new(&config, rng)?;
@@ -141,6 +151,7 @@ impl FoloOmniModel {
             encoder,
             neck,
             predictive_gate,
+            bridge_step_mod,
             detect_head,
             object_prior,
             future_adapter,
@@ -820,6 +831,9 @@ impl Module for FoloOmniModel {
         f("neck", &self.neck);
         if let Some(gate) = &self.predictive_gate {
             f("predictive_gate", gate);
+        }
+        if let Some(sm) = &self.bridge_step_mod {
+            f("bridge_step_mod", sm);
         }
         f("detect_head", &self.detect_head);
         if let Some(prior) = &self.object_prior {

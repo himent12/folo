@@ -8,6 +8,7 @@ use folo_vision::model::v2::space_to_depth_2x2;
 
 use super::bridge::FuturePyramid;
 use super::encoder::{NeckInputs, PerceptionPyramid};
+use super::fused_gpu::group_norm_film_act_infer;
 use super::ops::{ConvGnSilu, GnResBlock, match_dtype, upsample_to};
 use crate::config::OmniModelConfig;
 use crate::error::{OmniError, Result, ensure_omni};
@@ -41,7 +42,7 @@ fn conv_gn_silu_cat(layer: &ConvGnSilu, xs: &[&Tensor]) -> Result<Tensor> {
     if xs.first().is_some_and(|x| x.device().is_gpu()) {
         let p = layer.conv.config().params();
         let h = Tensor::conv2d_act_cat(xs, &layer.conv.weight, layer.conv.bias.as_ref(), &p, None)?;
-        Ok(layer.norm.forward_act(&h, NormAct::Silu)?)
+        group_norm_film_act_infer(&layer.norm, &h, None, None, NormAct::Silu)
     } else {
         let cat = Tensor::cat(xs, 1)?;
         layer.forward(&cat)
@@ -117,7 +118,7 @@ fn conv_gn_silu_up_split(
     let hi_proj = conv_linear_cat(&hi_refs, &w_hi, b_src.as_ref(), &p)?;
     let hi_proj = match_dtype(&hi_proj, up_proj.dtype())?;
     let summed = up_proj.add(&hi_proj)?;
-    Ok(layer.norm.forward_act(&summed, NormAct::Silu)?)
+    group_norm_film_act_infer(&layer.norm, &summed, None, None, NormAct::Silu)
 }
 
 /// Multi-scale detection features emitted by [`OmniNeck`] (or fused by [`PredictiveFusionGate`]).
@@ -225,7 +226,7 @@ impl OmniNeck {
             let w_2x2 =
                 self.p2_proj.conv.weight.reshape([cfg.out_channels, 2, 2, c2])?.permute([0, 3, 1, 2])?;
             let h = s2.conv2d(&w_2x2, self.p2_proj.conv.bias.as_ref(), 2, 0, 1, 1)?;
-            Ok(self.p2_proj.norm.forward_act(&h, NormAct::Silu)?)
+            group_norm_film_act_infer(&self.p2_proj.norm, &h, None, None, NormAct::Silu)
         } else {
             self.p2_proj.forward(&space_to_depth_2x2(s2)?)
         }

@@ -15,6 +15,7 @@ use folo_core::rng::Rng;
 use folo_core::{NormAct, Tensor};
 use folo_nn::{Conv2d, Conv2dConfig, Forward, GroupNorm, Module};
 
+use super::fused_gpu::group_norm_film_act_infer;
 use super::ops::{match_dtype, safe_groups};
 use crate::error::{OmniError, Result, ensure_omni};
 
@@ -108,12 +109,12 @@ impl MemoryWriteGate {
 
         let dt = mid1.dtype();
         let ps = match_dtype(prior_spatial, dt)?;
-        let p_act = self.prior_norm.forward_act(&ps, NormAct::Silu)?;
+        let p_act = group_norm_film_act_infer(&self.prior_norm, &ps, None, None, NormAct::Silu)?;
         let p_delta = self.prior_proj.forward(&p_act)?;
         let mid1_out = mid1.add(&match_dtype(&p_delta, dt)?)?;
 
         let cat = Tensor::cat(&[mid1.clone(), ps], 1)?;
-        let g_norm = self.gate_norm.forward(&cat)?;
+        let g_norm = group_norm_film_act_infer(&self.gate_norm, &cat, None, None, NormAct::None)?;
         let write_gate = self.gate_conv.forward(&g_norm)?.sigmoid()?;
         Ok((mid1_out, write_gate))
     }

@@ -21,6 +21,7 @@ use folo_world::{OdeSolver, PlannerConfig, PlannerKind, SampleConfig, WorldActio
 use folo_omni::{
     FoloOmniModel, GaussianBox, KalmanBoxFusionConfig, OmniModelConfig, OmniPlanner, OmniPlannerConfig,
     OmniRolloutEngine, OmniScale, TemporalFusionSource, fuse_temporal_gaussian_boxes, sample_next_frame_omni,
+    set_fused_omni_ops_enabled,
 };
 
 fn sync_gpu(dev: Device) {
@@ -50,13 +51,24 @@ fn make_image(w: u32, h: u32, phase: u8) -> Image {
 }
 
 fn build_nano_model(size: [usize; 2], dev: Device, dt: DType, seed: u64) -> FoloOmniModel {
+    build_nano_model_opts(size, dev, dt, seed, false)
+}
+
+fn build_nano_model_opts(
+    size: [usize; 2],
+    dev: Device,
+    dt: DType,
+    seed: u64,
+    diff_attn: bool,
+) -> FoloOmniModel {
     let mut rng = Rng::seed(seed);
     let cfg =
         OmniModelConfig::new(OmniScale::Nano, size, 4, 3, WorldActionConfig::Discrete { num_actions: 4 })
             .with_memory_channels(16)
             .with_reward_done(true)
             .with_object_prior(true)
-            .with_predictive_fusion(true);
+            .with_predictive_fusion(true)
+            .with_diff_attn(diff_attn);
     let mut m = FoloOmniModel::new(cfg, &mut rng).unwrap();
     {
         let _ng = no_grad();
@@ -513,14 +525,222 @@ fn bench_qmc_planner(dev: Device) {
     }
 }
 
+fn bench_fused_wgsl_ab(dev: Device) {
+    println!(
+        "\n=== 5. Fused WGSL (adagn_act + qk_rmsnorm_rope2d) Paired A/B Rollout Latency (Nano, GPU) ==="
+    );
+    let gctx = folo_gpu::context_for(dev).expect("gpu context");
+    let f16_ok = gctx.caps().shader_f16;
+    let configs = [("64x64", [64usize, 64usize]), ("192x192", [192, 192]), ("320x96", [320, 96])];
+    let _ng = no_grad();
+
+    for diff_attn in [false, true] {
+        let mode_lbl = if diff_attn { "DiffAttn" } else { "StdAttn" };
+        println!("  -- {mode_lbl} (Euler x2, alternated paired rounds, same binary) --");
+        println!(
+            "  {:<7} {:<3} {:<10} {:>10} {:>10} {:>8} {:>9} {:>10} {:>9}",
+            "res", "dt", "lane", "base_ms", "fused_ms", "speedup", "fused_Hz", "dispatches", "max_diff"
+        );
+        for (res_lbl, hw) in configs {
+            for (dt_lbl, dt) in [("F32", DType::F32), ("F16", DType::F16)] {
+                if dt == DType::F16 && !f16_ok {
+                    continue;
+                }
+                let model = build_nano_model_opts(hw, dev, dt, 2320, diff_attn);
+                let mut rng = Rng::seed(55);
+                let ctx = Tensor::randn([1, 9, hw[1], hw[0]], 0.0, 0.35, &mut rng)
+                    .clamp(-1.0, 1.0)
+                    .unwrap()
+                    .to_dtype(dt)
+                    .unwrap()
+                    .to_device(dev)
+                    .unwrap();
+                let z0 = Tensor::randn([1, 3, hw[1], hw[0]], 0.0, 1.0, &mut rng)
+                    .to_dtype(dt)
+                    .unwrap()
+                    .to_device(dev)
+                    .unwrap();
+                let mem = Tensor::randn([1, 16, hw[1] / 8, hw[0] / 8], 0.0, 0.25, &mut rng)
+                    .to_dtype(dt)
+                    .unwrap()
+                    .to_device(dev)
+                    .unwrap();
+                let act = Tensor::from_slice(&[0u32, 1, 2], [1, 3]).unwrap().to_device(dev).unwrap();
+
+                let lanes = [
+                    ("Single", SampleConfig::new(OdeSolver::Euler, 2)),
+                    ("Antithetic", SampleConfig::new(OdeSolver::Euler, 2).with_antithetic_mean(true)),
+                ];
+                for (lane_lbl, scfg) in &lanes {
+                    set_fused_omni_ops_enabled(false);
+                    gctx.trace_begin();
+                    let pctx_b = model.extract_perception_context(&ctx).unwrap();
+                    let out_b = sample_next_frame_omni(
+                        &model,
+                        &ctx,
+                        &act,
+                        &z0,
+                        Some(&mem),
+                        Some(&pctx_b),
+                        scfg,
+                        true,
+                    )
+                    .unwrap();
+                    let disp_b = gctx.trace_end().len();
+
+                    set_fused_omni_ops_enabled(true);
+                    gctx.trace_begin();
+                    let pctx_f = model.extract_perception_context(&ctx).unwrap();
+                    let out_f = sample_next_frame_omni(
+                        &model,
+                        &ctx,
+                        &act,
+                        &z0,
+                        Some(&mem),
+                        Some(&pctx_f),
+                        scfg,
+                        true,
+                    )
+                    .unwrap();
+                    let disp_f = gctx.trace_end().len();
+                    let diff = max_diff(&out_b.raw_frame, &out_f.raw_frame);
+
+                    let warmup = 3usize;
+                    let pairs = 9usize;
+                    let reps = if hw[0] * hw[1] <= 64 * 64 { 6usize } else { 3usize };
+                    for _ in 0..warmup {
+                        for &on in &[false, true] {
+                            set_fused_omni_ops_enabled(on);
+                            let pctx = model.extract_perception_context(&ctx).unwrap();
+                            let _ = sample_next_frame_omni(
+                                &model,
+                                &ctx,
+                                &act,
+                                &z0,
+                                Some(&mem),
+                                Some(&pctx),
+                                scfg,
+                                true,
+                            )
+                            .unwrap();
+                        }
+                        sync_gpu(dev);
+                    }
+                    let mut base_ms = Vec::with_capacity(pairs);
+                    let mut fused_ms = Vec::with_capacity(pairs);
+                    for i in 0..pairs {
+                        for j in 0..2 {
+                            let on = (i + j) % 2 == 1;
+                            set_fused_omni_ops_enabled(on);
+                            sync_gpu(dev);
+                            let t0 = Instant::now();
+                            for _ in 0..reps {
+                                let pctx = model.extract_perception_context(&ctx).unwrap();
+                                let _ = sample_next_frame_omni(
+                                    &model,
+                                    &ctx,
+                                    &act,
+                                    &z0,
+                                    Some(&mem),
+                                    Some(&pctx),
+                                    scfg,
+                                    true,
+                                )
+                                .unwrap();
+                            }
+                            sync_gpu(dev);
+                            let ms = t0.elapsed().as_secs_f64() * 1e3 / reps as f64;
+                            if on {
+                                fused_ms.push(ms);
+                            } else {
+                                base_ms.push(ms);
+                            }
+                        }
+                    }
+                    let mb = median_ms(&mut base_ms);
+                    let mf = median_ms(&mut fused_ms);
+                    let dstr = format!("{disp_b}->{disp_f}");
+                    println!(
+                        "  {res_lbl:<7} {dt_lbl:<3} {lane_lbl:<10} {:>10.3} {:>10.3} {:>7.2}x {:>9.1} {:>10} {:>9.2e}",
+                        mb,
+                        mf,
+                        mb / mf,
+                        1000.0 / mf,
+                        dstr,
+                        diff
+                    );
+                }
+
+                // Also measure ForwardPlans steady-state rollout replay A/B (Euler x2, Single & Antithetic).
+                let frames = [
+                    make_image(hw[0] as u32, hw[1] as u32, 3),
+                    make_image(hw[0] as u32, hw[1] as u32, 7),
+                    make_image(hw[0] as u32, hw[1] as u32, 13),
+                ];
+                for (lane_lbl, anti) in [("PlanSgl", false), ("PlanAnti", true)] {
+                    let scfg = SampleConfig::new(OdeSolver::Euler, 2).with_antithetic_mean(anti);
+                    let run_plan = |on: bool| -> (f64, u64) {
+                        set_fused_omni_ops_enabled(on);
+                        let mut eng =
+                            OmniRolloutEngine::new(model.clone_weights().unwrap(), scfg, 101).unwrap();
+                        eng.reset_frames(&frames, Some(101)).unwrap();
+                        for s in 0..4u32 {
+                            let _ = eng.step(&Action::Discrete(s % 4)).unwrap();
+                        }
+                        sync_gpu(dev);
+                        let reps_p = if hw[0] * hw[1] <= 64 * 64 { 12u32 } else { 6u32 };
+                        let t0 = Instant::now();
+                        for s in 0..reps_p {
+                            let _ = eng.step(&Action::Discrete(s % 4)).unwrap();
+                        }
+                        sync_gpu(dev);
+                        (t0.elapsed().as_secs_f64() * 1e3 / reps_p as f64, eng.plan_replays())
+                    };
+                    let mut b_s = Vec::with_capacity(5);
+                    let mut f_s = Vec::with_capacity(5);
+                    let mut replays_f = 0u64;
+                    for i in 0..5 {
+                        if i % 2 == 0 {
+                            b_s.push(run_plan(false).0);
+                            let (ms, r) = run_plan(true);
+                            f_s.push(ms);
+                            replays_f = r;
+                        } else {
+                            let (ms, r) = run_plan(true);
+                            f_s.push(ms);
+                            replays_f = r;
+                            b_s.push(run_plan(false).0);
+                        }
+                    }
+                    let mb = median_ms(&mut b_s);
+                    let mf = median_ms(&mut f_s);
+                    println!(
+                        "  {res_lbl:<7} {dt_lbl:<3} {lane_lbl:<10} {:>10.3} {:>10.3} {:>7.2}x {:>9.1} replays={replays_f}",
+                        mb,
+                        mf,
+                        mb / mf,
+                        1000.0 / mf,
+                    );
+                }
+            }
+        }
+    }
+    set_fused_omni_ops_enabled(true);
+}
+
 fn main() {
     let dev = folo_gpu::init().expect("GPU required for twolane_bench");
     if let Ok(ctx) = folo_gpu::GpuContext::shared() {
         let s = ctx.summary();
         println!("GPU adapter: {} ({}, shader_f16={})", s.name, s.backend, ctx.caps().shader_f16);
     }
+    if std::env::var_os("FOLO_BENCH_FUSED_ONLY").is_some() {
+        bench_fused_wgsl_ab(dev);
+        return;
+    }
     bench_twolane_gpu(dev);
     bench_bridge_loops(dev);
     bench_kalman_occlusion();
     bench_qmc_planner(dev);
+    bench_fused_wgsl_ab(dev);
 }

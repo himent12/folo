@@ -227,7 +227,7 @@ pub(super) fn run_batched_perception_planned<M: OmniModel>(
     let has_prev_n3 = prev_n3.is_some();
     let emit_next_prev_n3 = context_len >= 2;
     let plan_key = [
-        0u64, // PRIOR_PLAN_FULL_ENCODE
+        u64::from(crate::model::fused_omni_ops_enabled()) << 1, // PRIOR_PLAN_FULL_ENCODE (bit 0 = 0)
         u64::from(use_broadcast_root),
         u64::from(has_prev_n3),
         u64::from(want_grounding),
@@ -299,7 +299,7 @@ pub(super) fn run_batched_future_prior_planned(
     let has_prev_n3 = prev_n3.is_some();
     let emit_next_prev_f3 = context_len >= 2;
     let plan_key = [
-        1u64, // PRIOR_PLAN_FUTURE_REUSE
+        1u64 | (u64::from(crate::model::fused_omni_ops_enabled()) << 1), // PRIOR_PLAN_FUTURE_REUSE (bit 0 = 1)
         u64::from(has_prev_n3),
         u64::from(want_grounding),
         u64::from(emit_next_prev_f3),

@@ -1,6 +1,7 @@
 //! 4-level AdaGN + 2-D RoPE Rectified Flow dynamics UNet ([`OmniDynamicsCore`]) and
 //! object-grounded multi-scale symlog reward & done head ([`OmniRewardDoneHead`]).
 
+mod levels;
 mod ode_hoist;
 mod reward_head;
 
@@ -13,71 +14,18 @@ use folo_core::{DType, NormAct, Tensor};
 use folo_nn::{Conv2d, Conv2dConfig, FiLM, Forward, GroupNorm, Module, RoPE2d};
 use folo_world::{AdaGnResBlock, BottleneckAttnBlock, CondEmbed, SpatialMemoryCell};
 
+use levels::{DownLevel, MidAttnBlock, UpLevel, UpStage};
 pub(crate) use ode_hoist::{OdePairMode, PreparedOdeCond, midpoint_two_lanes};
 use ode_hoist::{add_broadcast_cfg, tight_leading_batch};
 pub(crate) use reward_head::ObjGrounding;
 pub use reward_head::OmniRewardDoneHead;
 
+use super::diff_attn_block::DiffBottleneckAttnBlock;
+use super::fused_gpu::group_norm_film_act_infer;
 use super::memory_gate::MemoryWriteGate;
-use super::ops::{match_dtype, run_adagn_res_block, run_attn_block_windowed, safe_groups};
+use super::ops::{match_dtype, run_adagn_res_block, safe_groups};
 use crate::config::OmniModelConfig;
 use crate::error::{OmniError, Result, ensure_omni};
-
-struct DownLevel {
-    blocks: Vec<Arc<AdaGnResBlock>>,
-    downsample: Option<Conv2d>,
-}
-
-impl Module for DownLevel {
-    fn visit_children(&self, f: &mut dyn FnMut(&str, &dyn Module)) {
-        for (i, blk) in self.blocks.iter().enumerate() {
-            f(&format!("b{i}"), blk.as_ref());
-        }
-        if let Some(ds) = &self.downsample {
-            f("down", ds);
-        }
-    }
-}
-
-struct UpStage {
-    conv: Conv2d,
-}
-
-impl UpStage {
-    fn new(in_ch: usize, out_ch: usize, rng: &mut Rng) -> Result<Self> {
-        Ok(Self { conv: Conv2d::try_new(Conv2dConfig::new(in_ch, out_ch, 3).padding(1), rng)? })
-    }
-
-    fn forward(&self, x: &Tensor) -> Result<Tensor> {
-        #[cfg(not(target_arch = "wasm32"))]
-        if let Some(y) = super::upsample::coarse_projection(x, &self.conv)? {
-            return Ok(y);
-        }
-        Ok(x.conv2d_up2x(&self.conv.weight, self.conv.bias.as_ref())?)
-    }
-}
-
-impl Module for UpStage {
-    fn visit_children(&self, f: &mut dyn FnMut(&str, &dyn Module)) {
-        f("conv", &self.conv);
-    }
-}
-
-struct UpLevel {
-    blocks: Vec<Arc<AdaGnResBlock>>,
-    upsample: Option<UpStage>,
-}
-
-impl Module for UpLevel {
-    fn visit_children(&self, f: &mut dyn FnMut(&str, &dyn Module)) {
-        for (i, blk) in self.blocks.iter().enumerate() {
-            f(&format!("b{i}"), blk.as_ref());
-        }
-        if let Some(us) = &self.upsample {
-            f("up", us);
-        }
-    }
-}
 
 pub(crate) struct EncoderMidOutput {
     pub(crate) d3: Tensor,
@@ -144,7 +92,7 @@ pub struct OmniDynamicsCore {
     memory_gate: Option<MemoryWriteGate>,
     spatial_memory: Option<SpatialMemoryCell>,
     rope2d: Arc<RoPE2d>,
-    mid_attn: Vec<Arc<BottleneckAttnBlock>>,
+    mid_attn: Vec<MidAttnBlock>,
     mid_res2: Arc<AdaGnResBlock>,
     up_levels: Vec<UpLevel>,
     out_norm: GroupNorm,
@@ -191,9 +139,28 @@ impl OmniDynamicsCore {
             .transpose()?;
         let memory_gate =
             config.memory_object_gating.then(|| MemoryWriteGate::new(mid_c, groups, rng)).transpose()?;
-        let rope2d = Arc::new(RoPE2d::new(mid_c / spec.attn_heads, config.max_grid_hw, config.max_grid_hw)?);
+        let rope_head_dim =
+            if config.diff_attn { mid_c / (2 * spec.attn_heads) } else { mid_c / spec.attn_heads };
+        let rope2d = Arc::new(RoPE2d::new(rope_head_dim, config.max_grid_hw, config.max_grid_hw)?);
         let mid_attn = (0..spec.attn_layers)
-            .map(|_| Ok(Arc::new(BottleneckAttnBlock::new(mid_c, spec.attn_heads, groups, rng)?)))
+            .map(|layer_idx| {
+                if config.diff_attn {
+                    Ok(MidAttnBlock::Diff(Arc::new(DiffBottleneckAttnBlock::new(
+                        mid_c,
+                        spec.attn_heads,
+                        groups,
+                        layer_idx,
+                        rng,
+                    )?)))
+                } else {
+                    Ok(MidAttnBlock::Standard(Arc::new(BottleneckAttnBlock::new(
+                        mid_c,
+                        spec.attn_heads,
+                        groups,
+                        rng,
+                    )?)))
+                }
+            })
             .collect::<Result<Vec<_>>>()?;
         let mid_res2 = Arc::new(AdaGnResBlock::new(mid_c, mid_c, cond_dim, groups, rng)?);
 
@@ -421,7 +388,7 @@ impl OmniDynamicsCore {
         // Precompute `feat_proj = proj_in(norm(mid1))` ONCE outside the gap loop and iterate only
         // the recurrent GRU gates + candidate update (skipping redundant `norm`/`proj_in` and
         // discarded `out_norm`/`fuse_out` projections on every step).
-        let feat_norm = cell.norm.forward(&mid1)?;
+        let feat_norm = group_norm_film_act_infer(&cell.norm, &mid1, None, None, NormAct::None)?;
         let feat_proj = cell.proj_in.forward(&feat_norm)?;
         let is_gpu = mid1.device().is_gpu();
         let mem_ch = cell.mem_channels();
@@ -651,7 +618,7 @@ impl OmniDynamicsCore {
 
         for (layer_idx, attn) in self.mid_attn.iter().enumerate() {
             let shift = if self.attn_window > 0 && layer_idx % 2 == 1 { self.attn_window / 2 } else { 0 };
-            mid = run_attn_block_windowed(attn, &self.rope2d, &mid, self.attn_window, shift, ckpt)?;
+            mid = attn.forward_windowed(&self.rope2d, &mid, self.attn_window, shift, ckpt)?;
         }
         let d3 = run_adagn_res_block(&self.mid_res2, &mid, &cond_eff, ckpt)?;
         Ok(EncoderMidOutput { d3, cond_eff, mid1, memory_out, skips })
@@ -671,7 +638,7 @@ impl OmniDynamicsCore {
             }
         }
         let (scale, shift) = self.out_film.project(cond_eff)?;
-        Ok(self.out_norm.forward_film_act(&feat, Some(&scale), Some(&shift), NormAct::Gelu)?)
+        group_norm_film_act_infer(&self.out_norm, &feat, Some(&scale), Some(&shift), NormAct::Gelu)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -920,7 +887,7 @@ impl Module for OmniDynamicsCore {
         }
         f("mid.rope2d", self.rope2d.as_ref());
         for (i, attn) in self.mid_attn.iter().enumerate() {
-            f(&format!("mid.attn.{i}"), attn.as_ref());
+            f(&format!("mid.attn.{i}"), attn);
         }
         f("mid.res2", self.mid_res2.as_ref());
         for (i, lvl) in self.up_levels.iter().enumerate() {

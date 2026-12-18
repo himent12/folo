@@ -29,15 +29,21 @@ batched rollouts, and Object-Aware GPU MPC planning inside a single pure GroupNo
     - *World → Vision*: `FuturePyramidAdapter` projects the dynamics bottleneck `d3` into a 3-scale `FuturePyramid`
       `{ f3, f4, f5 }` consumed by both `OmniDetectHead` (anticipatory future detection) and `PredictiveFusionGate`
       (zero-init gated residual fusion for temporal occlusion/stress recovery).
-    - *Looped Bidirectional Equilibrium (`bridge_loops`)*: opt-in `OmniModelConfig::bridge_loops` (default `1` =
+    - *Looped Bidirectional Equilibrium (`bridge_loops`, `bridge_step_mod`)*: opt-in `OmniModelConfig::bridge_loops` (default `1` =
       bit-exact legacy behavior, `1..=8`, zero extra backbone parameters) iterates damped fixed-point relaxation
       (`n^(k+1) = n^(k) + omega_k * (gate_fuse(n^(k), f^(k)) - n^(k))`, `omega_k = 1 / (k + 1)`) between perception
-      neck features and the causal dynamics bottleneck (`refine_bridge_equilibrium` / `forward_vision_equilibrium`).
+      neck features and the causal dynamics bottleneck (`refine_bridge_equilibrium` / `forward_vision_equilibrium`),
+      optionally paired with `bridge_step_mod = true` (`BridgeStepModulator` wrapping three zero-initialised
+      `folo_nn::LoopedStepModulator`s across `{ n3, n4, n5 }` for learned per-step FiLM modulation with exact
+      step-0 bit-identity).
   - **Dynamics**: 4-level AdaGN + 2-D RoPE Rectified Flow `OmniDynamicsCore` reusing `folo-world`'s `CondEmbed`,
-    `AdaGnResBlock`, `BottleneckAttnBlock`, and optional multi-timescale chrono-initialized `SpatialMemoryCell`
+    `AdaGnResBlock`, `BottleneckAttnBlock` (or opt-in `diff_attn = true` `DiffBottleneckAttnBlock` built on
+    `folo_nn::DiffMultiHeadAttention`), and optional multi-timescale chrono-initialized `SpatialMemoryCell`
     (with optional object-grounded `MemoryWriteGate` and `F32` slow-lane state carry), plus an object-grounded
     `OmniRewardDoneHead` and optional causal `ActionPriorHead` (`action_prior_head = true`, predicting the next
     discrete or continuous action from pooled perception, optional memory, and *past-only* action history `0..L-1`).
+    GPU inference dispatches WebGPU-portable single-kernel `folo_gpu::group_norm_film_act` (`adagn_act`) and
+    `folo_gpu::qk_rmsnorm_rope2d` (`FOLO_NO_FUSED_OMNI_OPS=1` opts out for paired A/B benchmarks).
 - **Unified inference runtimes (`OmniModel` for both `FoloOmniModel` & `LatentOmniModel`)**:
   - **`OmniRolloutEngine`**: extracts `OmniPerceptionContext` and precomputes `ObjectPriorInjector` + pooled object
     grounding **ONCE** per environment step outside the multi-step ODE / CFG loop (reusing cached `prev_n3` to halve
@@ -195,6 +201,7 @@ batched rollouts, and Object-Aware GPU MPC planning inside a single pure GroupNo
 | [src/error.rs](src/error.rs) | `OmniError`, `Result<T>`, and internal error bridges |
 | [src/config.rs](src/config.rs) | `OmniScale` (`TinyTest`/`Nano`/`Small`/`Medium`), `OmniScaleSpec`, `OmniModelConfig`, `to_world_model_config`, `to_api_summary` |
 | [src/model/ops.rs](src/model/ops.rs) | Shared `ConvGnSilu`, `GnResBlock`, dtype alignment, AMP-safe spatial max, checkpoint helpers |
+| [src/model/fused_gpu.rs](src/model/fused_gpu.rs) | Inference-only fused WGSL GPU dispatch wrappers (`folo_gpu::group_norm_film_act` & `folo_gpu::qk_rmsnorm_rope2d`) and `FOLO_NO_FUSED_OMNI_OPS` toggle (`fused_omni_ops_enabled` / `set_fused_omni_ops_enabled`) |
 | [src/model/cpu_adagn.rs](src/model/cpu_adagn.rs) | Tests for [the shared CPU residual blocks](../../docs/OMNI.md#cpu-inference-in-the-flow-loop), including overflow fallback, skip preservation and repeated conditioning |
 | [src/model/upsample.rs](src/model/upsample.rs) | Dispatch the decoder and future pyramid to [shared CPU projections](../../docs/OMNI.md#shared-decoder-projections) |
 | [src/model/encoder.rs](src/model/encoder.rs) | `OmniPerceptionEncoder`, `OmniSppf`, `PerceptionPyramid` |
@@ -202,8 +209,11 @@ batched rollouts, and Object-Aware GPU MPC planning inside a single pure GroupNo
 | [src/model/detect_head.rs](src/model/detect_head.rs) | `OmniDetectHead` (`HeadOutputV2`, `iou_head`, `PeakSuppress` O2O, zero-redundant `cls_maps`) |
 | [src/model/action_prior.rs](src/model/action_prior.rs) | Optional causal `ActionPriorHead` (`LayerNorm` + `SiLU`, past-only `0..L-1` action history), `ActionPriorOutput`, `ActionForecastSampling` |
 | [src/model/bridge.rs](src/model/bridge.rs) | `OmniPerceptionContext`, `ObjectPriorInjector` (with opt-in RMS `normalize_scene_prior`), `FuturePyramid`, `FuturePyramidAdapter`, and opt-in damped fixed-point `EquilibriumBridgeOutput` (`bridge_loops`, `damped_relax_neck`, `refine_bridge_equilibrium`, `forward_vision_equilibrium`) |
+| [src/model/bridge_mod.rs](src/model/bridge_mod.rs) | Opt-in `BridgeStepModulator` (`bridge_step_mod`) wrapping three zero-initialised `folo_nn::LoopedStepModulator`s across `{ n3, n4, n5 }` for per-step equilibrium modulation |
+| [src/model/diff_attn_block.rs](src/model/diff_attn_block.rs) | Opt-in `DiffBottleneckAttnBlock` (`diff_attn`) built on `folo_nn::DiffMultiHeadAttention` with global/windowed 2-D RoPE and fused GPU `group_norm_film_act` + `qk_rmsnorm_rope2d` inference |
 | [src/model/memory_gate.rs](src/model/memory_gate.rs) | `MemoryWriteGate` (zero-init pre-memory semantic residual & per-cell occlusion write gate) |
 | [src/model/dynamics.rs](src/model/dynamics.rs) | `OmniDynamicsCore` (full, decoder-skipping, memory-only, subset-decoded, and velocity-skipping prior passes) |
+| [src/model/dynamics/levels.rs](src/model/dynamics/levels.rs) | Structural UNet level containers (`DownLevel`, `UpStage`, `UpLevel`) and `MidAttnBlock` (`Standard` / `Diff`) dispatch |
 | [src/model/dynamics/reward_head.rs](src/model/dynamics/reward_head.rs) | `OmniRewardDoneHead` (object-grounded multi-scale symlog reward & 2-class done head) |
 | [src/model/dynamics/ode_hoist.rs](src/model/dynamics/ode_hoist.rs) | `OdePairMode` (`Single`/`Cfg`/`Antithetic`), `PreparedOdeCond`, `PreparedOdeOutput`, hoisted `CondEmbed` static branch & `in_conv` context projection, CFG / two-lane opposite-noise rank-2 broadcast + per-lane parity memory/head helpers, and scalar `decode_velocity_scalar` |
 | [src/model/fast_infer/mod.rs](src/model/fast_infer/mod.rs) | Packed `u8` GPU RGB upload, validated cached `[3, A]` anchors, `vision_plans`, `future_head_plans`, and fast `PreparedObjectPrior` dynamics helpers |
@@ -302,7 +312,7 @@ batched rollouts, and Object-Aware GPU MPC planning inside a single pure GroupNo
 | [tests/common/mod.rs](tests/common/mod.rs) | Shared compact model, action-space, dataset, episode, and tensor-assertion test fixtures |
 | [tests/model.rs](tests/model.rs) | Config, scales, rectangular shapes, zero-init invariants, finite-diff `grad_check`, checkpointing, `RolloutEngine`, `LatentOmniModel`, and `.folo` IO tests |
 | [tests/gpu.rs](tests/gpu.rs) | GPU vs CPU parity (vision, prior fusion, dynamics, F16) and `ForwardPlans::run_many` replay tests |
-| [tests/engine_and_planner/main.rs](tests/engine_and_planner/main.rs) | Integration tests for `OmniRolloutEngine`, `TemporalDetectEngine` (`rollout_and_temporal.rs`), `BatchedOmniRolloutEngine` (`batched.rs`), `ObjectAwareBranchScorer` & `OmniPlanner` (`planner.rs`), fast inference & CFG (`fast_inference_mpc.rs`), ODE hoist & sampler calibration (`sampler_and_hoist.rs`), algebraic neck parity (`neck_algebra_parity.rs`), GPU speed/plan-replay checks (`speed_and_temporal_plans.rs`), and two-lane opposite-noise / looped equilibrium bridge / Kalman box fusion / QMC planner checks (`twolane_looped_kalman.rs`) |
+| [tests/engine_and_planner/main.rs](tests/engine_and_planner/main.rs) | Integration tests for `OmniRolloutEngine`, `TemporalDetectEngine` (`rollout_and_temporal.rs`), `BatchedOmniRolloutEngine` (`batched.rs`), `ObjectAwareBranchScorer` & `OmniPlanner` (`planner.rs`), fast inference & CFG (`fast_inference_mpc.rs`), fused WGSL (`adagn_act` + `qk_rmsnorm_rope2d`) & frontier (`bridge_step_mod` + `diff_attn`) checks (`fused_and_frontier.rs`), ODE hoist & sampler calibration (`sampler_and_hoist.rs`), algebraic neck parity (`neck_algebra_parity.rs`), GPU speed/plan-replay checks (`speed_and_temporal_plans.rs`), and two-lane opposite-noise / looped equilibrium bridge / Kalman box fusion / QMC planner checks (`twolane_looped_kalman.rs`) |
 | [tests/rl/main.rs](tests/rl/main.rs) | Integration tests for `folo_omni::rl`: returns/normalizer, `.folo` v1/v2 IO, finite-diff `grad_check`, `GeoSpatial` & `Q`-critic parity (`model_and_grad.rs`), offline action-table distillation (`offline.rs`), SOTA PPO/Expected-Q/curiosity/PER/MPC-distillation & Dyna convergence (`sota_trainer_and_convergence.rs`), Policy-Guided GPU MPC (`imagination_and_mpc.rs`), and regressions (`regressions.rs`, `planner_and_cache_regressions.rs`) |
 | [tests/train/main.rs](tests/train/main.rs) | Multi-task objective gradient checks, Laplacian/Straight-Flow/JEPA/corruption losses (`objective_and_losses.rs`), causal high-`t` calibration & self-perceptual isolation (`causal_and_perceptual.rs`), sustained-occlusion BPTT, gap-carry, `temporal_prior_grad`, and multi-horizon persistence eval (`occlusion_persistence.rs`), joint/vision/self-supervised training, BPTT, bit-exact resume & GPU F16 AMP (`trainer_core.rs`), freeze-encoder, co-training & rectangular vision (`co_train_and_rect.rs`), `into_best_model` & validation edges (`best_and_val.rs`), latent trainer & `vision_transfer` (`latent_and_transfer.rs`), and fast pipeline parity & `rare_class_oversample` (`fast_parity_and_rare.rs`) |
 | [tests/trainer_and_rl_perf/main.rs](tests/trainer_and_rl_perf/main.rs) | Native GPU `F16` `index_select_backward` / `gather_backward` parity & finite-diff checks, `OmniTrainer` `u8` GPU upload / `add_owned` / shortcut+Straight-Flow dedup / isolated private-`GpuContext` `vram_stats()` stability, and `OmniRlTrainer` + `OmniPlanner` batched deferred readback parity (`rl_planner_deferred.rs`, covering partial chunks, `action_repeat = 2`, `value_weight = 0.0`, and `F16` odd-length `B = 1, H = 3` tensors) |
@@ -332,4 +342,4 @@ batched rollouts, and Object-Aware GPU MPC planning inside a single pure GroupNo
 | [benches/omni_rl.rs](benches/omni_rl.rs) | Matched actor training, direct replay fits and real-environment returns from saved policies |
 | [benches/omni_train_speed.rs](benches/omni_train_speed.rs) | GPU/CPU training throughput & validation microbenchmarks (`Joint` F32 & AMP, `64×64` & `128×128`, `bptt=1/2`, Self-Forcing, perceptual, `grad_accum`, in-loop validation) |
 | [benches/sample_efficiency.rs](benches/sample_efficiency.rs) | Deterministic 5/20/50-episode learning-curve benchmark (`Full` vs `DynamicsNormAndBridges` + augmentation) with `--fast-smoke` mode |
-| [benches/twolane_bench.rs](benches/twolane_bench.rs) | GPU A/B benchmark for two-lane batched vs sequential opposite-noise rollouts, `bridge_loops` equilibrium timings, Kalman temporal box fusion occlusion recovery, and QMC vs MC continuous `OmniPlanner` |
+| [benches/twolane_bench.rs](benches/twolane_bench.rs) | GPU A/B benchmark for two-lane batched vs sequential opposite-noise rollouts, `bridge_loops` equilibrium timings, Kalman temporal box fusion occlusion recovery, QMC vs MC continuous `OmniPlanner`, and paired A/B fused WGSL (`adagn_act` + `qk_rmsnorm_rope2d`) end-to-end rollout latency (`FOLO_BENCH_FUSED_ONLY=1`) |

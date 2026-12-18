@@ -8,6 +8,7 @@ use folo_core::{DType, NormAct, Tensor, is_grad_enabled};
 use folo_nn::{Conv2d, Conv2dConfig, Forward, GroupNorm, Module, RoPE2d, checkpoint_module};
 use folo_world::{AdaGnResBlock, BottleneckAttnBlock};
 
+use super::fused_gpu::{adagn_res_block_infer, group_norm_film_act_infer, try_mha_2d_portable_fused};
 use crate::error::{OmniError, Result, omni_to_nn_err};
 
 /// Cast `t` to `target` dtype if it differs (zero-cost clone when matching).
@@ -88,7 +89,7 @@ impl ConvGnSilu {
     /// Run `SiLU(GroupNorm(Conv2d(x)))`.
     pub fn forward(&self, x: &Tensor) -> Result<Tensor> {
         let h = self.conv.forward(x)?;
-        Ok(self.norm.forward_act(&h, NormAct::Silu)?)
+        group_norm_film_act_infer(&self.norm, &h, None, None, NormAct::Silu)
     }
 }
 
@@ -131,9 +132,9 @@ impl GnResBlock {
 
     /// Run forward pass on `[B, in_ch, H, W]`.
     pub fn forward(&self, x: &Tensor) -> Result<Tensor> {
-        let h = self.norm1.forward_act(x, NormAct::Silu)?;
+        let h = group_norm_film_act_infer(&self.norm1, x, None, None, NormAct::Silu)?;
         let h = self.conv1.forward(&h)?;
-        let h = self.norm2.forward_act(&h, NormAct::Silu)?;
+        let h = group_norm_film_act_infer(&self.norm2, &h, None, None, NormAct::Silu)?;
         let res = match &self.skip {
             Some(proj) => proj.forward(x)?,
             None => x.clone(),
@@ -193,7 +194,7 @@ pub(crate) fn run_adagn_res_block(
             b.forward(&xs[0], &xs[1]).map_err(|e| omni_to_nn_err(OmniError::World(e)))
         })?)
     } else {
-        Ok(block.forward(x, cond)?)
+        adagn_res_block_infer(block.as_ref(), x, cond)
     }
 }
 
@@ -208,14 +209,18 @@ pub(crate) fn run_attn_block_windowed(
     ckpt: bool,
 ) -> Result<Tensor> {
     let eval = move |b: &BottleneckAttnBlock, r: &RoPE2d, inp: &Tensor| -> Result<Tensor> {
-        if window == 0 {
-            Ok(b.forward(inp, r)?)
+        let h = group_norm_film_act_infer(&b.norm, inp, None, None, NormAct::None)?;
+        let out = if window == 0 {
+            if let Some(y) = try_mha_2d_portable_fused(&b.attn, &h, r)? {
+                y
+            } else {
+                b.attn.forward_2d(&h, Some(r))?
+            }
         } else {
-            let h = b.norm.forward(inp)?;
-            let out = b.attn.forward_2d_windowed(&h, r, window, shift)?;
-            let x_cast = match_dtype(inp, out.dtype())?;
-            Ok(x_cast.add(&out)?)
-        }
+            b.attn.forward_2d_windowed(&h, r, window, shift)?
+        };
+        let x_cast = match_dtype(inp, out.dtype())?;
+        Ok(x_cast.add(&out)?)
     };
     if ckpt && is_grad_enabled() {
         let pair = AttnCheckpointPair { block: Arc::clone(block), rope: Arc::clone(rope) };

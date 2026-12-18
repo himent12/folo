@@ -8,6 +8,7 @@ use folo_nn::{Forward, MaxPool2d, Module, RoPE2d};
 use folo_vision::model::v2::space_to_depth_2x2;
 use folo_world::BottleneckAttnBlock;
 
+use super::fused_gpu::group_norm_film_act_infer;
 use super::ops::{ConvGnSilu, GnResBlock, run_attn_block_windowed, run_gn_res_block, spatial_max_safe};
 use crate::config::OmniModelConfig;
 use crate::error::{OmniError, Result, ensure_omni};
@@ -82,7 +83,7 @@ impl OmniSppf {
                 &p,
                 None,
             )?;
-            Ok(self.cv2.norm.forward_act(&h, NormAct::Silu)?)
+            group_norm_film_act_infer(&self.cv2.norm, &h, None, None, NormAct::Silu)
         } else {
             let cat = Tensor::cat(&[y0, y1, y2, y3], 1)?;
             self.cv2.forward(&cat)

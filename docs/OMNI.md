@@ -75,7 +75,9 @@ flowchart LR
   vector (`cond_fc2`). Both output projections are **zero-initialised** so initial trajectories preserve
   `x1_hat == (1 - tau) * c_last` identically.
 - **4-level Rectified Flow dynamics (`OmniDynamicsCore` + `SpatialMemoryCell` + `OmniRewardDoneHead`):** reuses
-  `folo-world`'s `CondEmbed`, `AdaGnResBlock`, `BottleneckAttnBlock` (2-D RoPE + QK-RMSNorm), and opt-in ConvGRU
+  `folo-world`'s `CondEmbed`, `AdaGnResBlock`, `BottleneckAttnBlock` (2-D RoPE + QK-RMSNorm) — or opt-in
+  `DiffBottleneckAttnBlock` (`OmniModelConfig::diff_attn = true`, default `false` and omitted on serde, backed by
+  `folo_nn::DiffMultiHeadAttention` with per-subspace 2-D RoPE + QK-RMSNorm and per-head `subln`) — and opt-in ConvGRU
   `SpatialMemoryCell` (`memory_channels > 0`) on the `H/8` bottleneck grid ([WORLD.md](WORLD.md)). When
   `predict_reward_done = true`, `OmniRewardDoneHead` concatenates multi-scale `mid.res1` (`GAP + GMP`), full-resolution
   decoder `out_feat` (`GAP + GMP`), `cond`, and (when `object_prior = true`) object-grounded
@@ -89,15 +91,24 @@ flowchart LR
      `gate = sigmoid(Conv1x1(cat[n_l, f_l, |n_l - f_l|]))` and `fused = n_l + gamma_l * gate * (f_l - n_l)`. Each
      per-channel `gamma_l` is zero-initialised (so step-0 `fused == n_l` bit-identically), placed in the no-decay
      parameter group, and projected onto `[0, 1]` during training to enforce stable convex blending.
-- **Looped Bidirectional Equilibrium Bridge (`bridge_loops`):** setting opt-in `OmniModelConfig::bridge_loops > 1`
-  (`1..=MAX_BRIDGE_LOOPS`, default `1` = bit-exact legacy behavior and omitted on serde, requiring `object_prior` and
-  `predictive_fusion`, adding **zero** extra parameters) iterates Krasnoselskii-Mann damped fixed-point relaxation
-  `n^{(k+1)} = n^{(k)} + omega_k * (gate_fuse(n^{(k)}, f^{(k)}) - n^{(k)})` with `omega_k = 1 / (k + 1)` across
-  `ObjectPriorInjector -> causal dynamics bottleneck -> FuturePyramidAdapter -> PredictiveFusionGate`
+- **Looped Bidirectional Equilibrium Bridge (`bridge_loops` + opt-in `bridge_step_mod`):** setting opt-in
+  `OmniModelConfig::bridge_loops > 1` (`1..=MAX_BRIDGE_LOOPS`, default `1` = bit-exact legacy behavior and omitted on
+  serde, requiring `object_prior` and `predictive_fusion`, adding **zero** extra parameters) iterates Krasnoselskii-Mann
+  damped fixed-point relaxation `n^{(k+1)} = n^{(k)} + omega_k * (gate_fuse(n^{(k)}, f^{(k)}) - n^{(k)})` with
+  `omega_k = 1 / (k + 1)` across `ObjectPriorInjector -> causal dynamics bottleneck -> FuturePyramidAdapter -> PredictiveFusionGate`
   (`FoloOmniModel::refine_bridge_equilibrium`, `refine_bridge_equilibrium_with_loops`, `forward_vision_equilibrium`).
-  Because `damped_relax_neck` uses the residual form, fresh zero-init models preserve exact step-0 bit identity across
-  all loop counts while trained models iteratively refine occluded and small-object perception features end-to-end
-  with full autograd support.
+  Optionally enabling `OmniModelConfig::bridge_step_mod = true` (default `false`, omitted on serde, requires
+  `bridge_loops > 1`) attaches [`BridgeStepModulator`](../crates/folo-omni/src/model/bridge_mod.rs) (three zero-init
+  `folo_nn::LoopedStepModulator` layers across `{n3, n4, n5}`) to apply learned per-step FiLM modulation across loop
+  iterations while preserving exact step-0 bit identity at initialization.
+- **WebGPU-portable fused WGSL inference (`adagn_act` & `qk_rmsnorm_rope2d`):** during GPU inference (`!is_grad_enabled()`,
+  non-differentiable tensors), `FoloOmniModel` dispatches single-kernel `folo_gpu::group_norm_film_act` (`adagn_act`, 6
+  storage buffers, zero stats-buffer allocation, zero-copy strided `[B, 2*C]` FiLM views) across GroupNorm + FiLM +
+  SiLU/GELU blocks (register-cached `units <= 1024` on native GPUs, keeping wide-SM 2-pass spatial split above `1024`,
+  and all spatial sizes on constrained 6/7-buffer WebGPU adapters) and `folo_gpu::qk_rmsnorm_rope2d` (7 storage buffers,
+  zero `rstd` allocation) on Q/K in `DiffBottleneckAttnBlock` on all GPUs and in standard `MultiHeadAttention` on
+  7–9-buffer WebGPU adapters. Composes bit-identically with `ForwardPlans` replay and two-lane `OdePairMode::Antithetic`;
+  set `FOLO_NO_FUSED_OMNI_OPS=1` (or `set_fused_omni_ops_enabled(false)`) for paired A/B testing on the same binary.
 - **Drop-in `WorldModel` compatibility & activation checkpointing:** `FoloOmniModel` implements both `folo_nn::Module`
   and `folo_world::WorldModel`, working directly with `folo-world` evaluators and rollout infrastructure. Setting
   `OmniModelConfig::grad_checkpoint = true` wraps encoder and dynamics residual/attention blocks in
@@ -345,12 +356,15 @@ FOLO-Omni stores weights and full resumable checkpoints in the safetensors-compa
 - **`folo.arch`:** `"folo-omni-tiny"`, `"folo-omni-n"`, `"folo-omni-s"`, or `"folo-omni-m"`.
 - **`folo.config` (`OmniWeightsMeta`):** JSON object containing `"family": "folo-omni"`, `"spec": 1`
   (`OMNI_FORMAT_SPEC`), `model` (`OmniModelConfig` including `class_names`, `context_len`, `action`, `memory_channels`,
-  `iou_head`, `o2o_head`, `object_prior`, `predictive_fusion`, optional `bridge_loops`, and latent settings), `default_solver`,
-  `default_denoise_steps` (default `4`), and optional `action_space`.
-- **Sentinel validation & EMA preference:** `load_omni_weights` / `load_omni_weights_from_bytes` verify 6 sentinel
+  `iou_head`, `o2o_head`, `object_prior`, `predictive_fusion`, optional `bridge_loops`, optional `bridge_step_mod`,
+  optional `diff_attn`, and latent settings), `default_solver`, `default_denoise_steps` (default `4`), and optional
+  `action_space`.
+- **Sentinel validation & EMA preference:** `load_omni_weights` / `load_omni_weights_from_bytes` verify 6 core sentinel
   tensor shapes (`encoder.stem_conv.conv.weight`, `encoder.p5_rope.cos_h`, `detect_head.cls.p3.out.weight`,
-  `detect_head.box.p3.out.weight`, `dynamics.in_conv.weight`, `dynamics.out_conv.weight`) before instantiating weights
-  and automatically load `ema.*` tensors for inference when present.
+  `detect_head.box.p3.out.weight`, `dynamics.in_conv.weight`, `dynamics.out_conv.weight`) plus conditional sentinels for
+  `bridge_step_mod` (`bridge_step_mod.n3.step_embed.weight`, `bridge_step_mod.n3.proj.weight`) and `diff_attn`
+  (`dynamics.mid.rope2d.cos_h`, `dynamics.mid.attn.0.attn.lambda_q1`) before instantiating weights and automatically load
+  `ema.*` tensors for inference when present.
 - **Unfused F16 export & browser bytes:** `export_omni_f16` writes unfused `F16` weights (`fuse = false`, leaving
   `folo.fused` unset since `FoloOmniModel` has zero BatchNorm layers). `write_omni_weights_to_bytes` and
   `load_omni_weights_from_bytes` are 100% `wasm32`-clean; native checkpoints (`weights/last.folo`) additionally record
@@ -2236,6 +2250,41 @@ Full hill-climb breakdown (Tensor-Core F16 `256×256` detection at **862.6 FPS**
 **52.88 / 38.32 dB**, plus `GeoSpatial + SimNorm-8 + 65-bin Q-Critic` RL lifting `arena` Policy-Guided MPC to **+3.875**
 at **2.21× lower latency** and doubling `breakout` reflex Actor return to **+1.000** at **232.3 Hz**):
 [examples/omni-arena/README.md](https://github.com/himent12/folo-examples/blob/main/omni-arena/README.md).
+
+### Fused WGSL inference kernels (`adagn_act` & `qk_rmsnorm_rope2d`) — Tesla T4 Vulkan paired A/B
+
+Reproducible paired A/B benchmark (alternated rounds on the exact same binary via `set_fused_omni_ops_enabled(false/true)`,
+`Nano`, `Euler x2`, `context_len = 3`, `memory_channels = 16`, both single-trajectory and two-lane `OdePairMode::Antithetic`,
+plus steady-state `ForwardPlans` replay):
+
+```sh
+FOLO_BENCH_FUSED_ONLY=1 cargo bench -p folo-omni --bench twolane_bench
+```
+
+Measured on an idle NVIDIA Tesla T4 (`Vulkan`, `shader_f16 = true`):
+
+| Attention | Res | DType | Lane | Base (ms) | Fused (ms) | Speedup | Fused Hz | Dispatches / Replays | Max Diff |
+|---|---|---|---|---:|---:|---:|---:|---:|---:|
+| `StdAttn` | `64×64` | F32 | Single / Antithetic | 11.999 / 17.008 | 12.063 / 17.135 | 0.99× / 0.99× | 82.9 / 58.4 | 531→531 / 614→614 | 1.85e-6 / 1.19e-6 |
+| `StdAttn` | `64×64` | F16 | Single / Antithetic | 11.468 / 16.252 | 11.555 / 16.318 | 0.99× / 1.00× | 86.5 / 61.3 | 550→550 / 635→635 | 3.42e-3 / 2.20e-3 |
+| `StdAttn` | `192×192` | F32 | Single / PlanSgl | 41.107 / 39.106 | **40.996 / 38.919** | **1.00× / 1.00×** | 24.4 / 25.7 | 583→583 / replays=8 | 2.50e-6 |
+| `StdAttn` | `192×192` | F32 | Antithetic / PlanAnti | 74.996 / 72.803 | 75.133 / **72.629** | 1.00× / **1.00×** | 13.3 / 13.8 | 972→972 / replays=8 | 1.61e-6 |
+| `StdAttn` | `192×192` | F16 | Single / PlanSgl | 37.546 / 35.215 | **37.395 / 35.140** | **1.00× / 1.00×** | 26.7 / 28.5 | 602→602 / replays=8 | 2.93e-3 |
+| `StdAttn` | `320×96` | F16 | Single / PlanSgl | 33.333 / 31.381 | **33.324 / 31.338** | **1.00× / 1.00×** | 30.0 / 31.9 | 598→598 / replays=8 | 2.44e-3 |
+| `StdAttn` | `320×96` | F16 | Antithetic / PlanAnti | 65.818 / 64.315 | **65.776 / 64.042** | **1.00× / 1.00×** | 15.2 / 15.6 | 676→676 / replays=8 | 1.95e-3 |
+| `DiffAttn` | `64×64` | F32 | PlanSgl / PlanAnti | 12.602 / 18.251 | **12.573 / 18.239** | **1.00× / 1.00×** | 79.5 / 54.8 | eager 585→581 / 668→664, replays=8 | eager 1.85e-6 / 1.19e-6 |
+| `DiffAttn` | `192×192` | F32 | Single / Antithetic | 46.349 / 84.242 | **46.126 / 84.059** | **1.00× / 1.00×** | 21.7 / 11.9 | 637→633 / 1080→1072 | 2.03e-6 / 1.55e-6 |
+| `DiffAttn` | `192×192` | F16 | Single / PlanSgl | 41.988 / 39.872 | **41.711 / 39.430** | **1.01× / 1.01×** | 24.0 / 25.4 | 676→672 / replays=8 | 2.93e-3 |
+| `DiffAttn` | `192×192` | F16 | Antithetic / PlanAnti | 83.912 / 81.796 | 83.912 / **81.179** | 1.00× / **1.01×** | 11.9 / 12.3 | 756→752 / replays=8 | 1.95e-3 |
+| `DiffAttn` | `320×96` | F32 | PlanSgl / PlanAnti | 39.027 / 71.433 | **38.856 / 70.930** | **1.00× / 1.01×** | 25.7 / 14.1 | eager 633→629 / 1074→1066, replays=8 | eager 2.38e-6 / 1.52e-6 |
+| `DiffAttn` | `320×96` | F16 | Antithetic / PlanAnti | 72.211 / 69.964 | **71.663 / 69.491** | **1.01× / 1.01×** | 14.0 / 14.4 | 750→746 / replays=8 | 1.95e-3 |
+
+On native desktop Vulkan GPUs (`max_storage_buffers >= 10` with 32-wide subgroups), `folo-gpu`'s `GroupNorm::forward_film_act`
+and `MultiHeadAttention::forward_2d` were already fused; wiring `adagn_act` (`units <= 1024`) eliminates per-layer `stats`
+buffer allocations/writes while keeping 2-pass spatial split for large `L0`/`L1` planes, `qk_rmsnorm_rope2d` cuts 4–8
+dispatches and `rstd` allocations per `Euler x2` rollout in `DiffAttn` (`-0.27` to `-0.62 ms/frame` at `192×192` and `320×96`),
+and both kernels unlock single-dispatch 6/7-buffer WebGPU/browser execution where 8/10-buffer native kernels fall back to
+unfused multi-dispatch graphs.
 
 ### Long-horizon occlusion memory benchmark (`folo_bench::omni::long_memory`)
 

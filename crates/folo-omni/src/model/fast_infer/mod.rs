@@ -55,7 +55,7 @@ fn head_plan_key(
     let (s01, s2) = pack_strides_key(strides);
     [
         PLAN_HEAD_TAG,
-        u64::from(eval_o2o),
+        u64::from(eval_o2o) | (u64::from(crate::model::fused_omni_ops_enabled()) << 1),
         u64::from(has_iou),
         u64::from(dtype == DType::F16),
         pixel_hw[0] as u64,
@@ -80,7 +80,7 @@ fn cands_plan_key(
     let (s01, s2) = pack_strides_key(strides);
     [
         PLAN_CANDS_TAG,
-        u64::from(eval_o2o),
+        u64::from(eval_o2o) | (u64::from(crate::model::fused_omni_ops_enabled()) << 1),
         u64::from(use_iou),
         u64::from(dtype == DType::F16),
         pixel_hw[0] as u64,
