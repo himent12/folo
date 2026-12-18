@@ -8,8 +8,8 @@ use super::{DynamicAxes, ExportSpec, INPUT, OnnxExport, OnnxOptions, build_expor
 use crate::model::HeadMode;
 use crate::model::head::LEVELS;
 use crate::model::v2::{
-    ClsBranchV2, DEFAULT_IOU_FUSION_ALPHA, FoloBlock, FoloV2Model, FullPadGate, HyperContext, PeakSuppress,
-    StemV2, WsQARepConv3x3,
+    BirkhoffNeckMix, ClsBranchV2, DEFAULT_IOU_FUSION_ALPHA, FoloBlock, FoloV2Model, FullPadGate,
+    HyperContext, LoopedFdrHead, PeakSuppress, SINKHORN_STEPS, StemV2, WsQARepConv3x3,
 };
 use crate::{Error, Result};
 
@@ -66,7 +66,13 @@ pub(super) fn export_v2_layout(
         axes,
         spec,
         || model.anchors(opts.height as usize, opts.width as usize).len(),
-        |n| if e2e { n.starts_with("head.cls.") } else { n.starts_with("head.o2o.") },
+        |n| {
+            if e2e {
+                n.starts_with("head.cls.") || n.starts_with("head.fdr.cls_delta.")
+            } else {
+                n.starts_with("head.o2o.")
+            }
+        },
         |g| {
             let feats = g.body_v2(model, INPUT, project_neck)?;
             let (box_raw, cls_raw, iou_raw) = g.head_v2(model, &feats, !opts.decode)?;
@@ -87,6 +93,12 @@ pub(super) fn export_v2_layout(
                 if opts.decode {
                     m.insert("folo.onnx.iou_fusion_alpha".into(), DEFAULT_IOU_FUSION_ALPHA.to_string());
                 }
+            }
+            if cfg.fdr_loops > 0 {
+                m.insert("folo.v2.fdr_loops".into(), cfg.fdr_loops.to_string());
+            }
+            if cfg.mhc_neck {
+                m.insert("folo.v2.mhc_neck".into(), "true".into());
             }
         },
     )
@@ -214,6 +226,70 @@ impl Graph {
         Ok(self.cast_if_half(&format!("{p}.out"), &mul, DataType::Float16))
     }
 
+    fn birkhoff_neck_mix(
+        &mut self,
+        p: &str,
+        mix: &BirkhoffNeckMix,
+        feats: [String; 3],
+    ) -> Result<[String; 3]> {
+        let l_raw = self.weight(&format!("{p}.mix_logits"), &mix.mix_logits)?;
+        let l_f32 = self.cast_if_half(&format!("{p}.mix_logits_f32"), &l_raw, DataType::Float);
+        let l_3x3 = self.reshape(&format!("{p}.mix_logits_3x3"), &l_f32, &[3, 3]);
+        let eps = self.f32_init(&format!("{p}.sinkhorn_eps"), &[], &[1e-7]);
+        let mut h = self.softmax(&format!("{p}.sk_init"), &l_3x3, 1);
+        for step in 0..SINKHORN_STEPS {
+            let cs = self.reduce_sum(&format!("{p}.sk{step}.cs"), &h, &[0], true);
+            let cs = self.add(&format!("{p}.sk{step}.cs_e"), &cs, &eps);
+            h = self.div(&format!("{p}.sk{step}.cdiv"), &h, &cs);
+            let rs = self.reduce_sum(&format!("{p}.sk{step}.rs"), &h, &[1], true);
+            let rs = self.add(&format!("{p}.sk{step}.rs_e"), &rs, &eps);
+            h = self.div(&format!("{p}.sk{step}.rdiv"), &h, &rs);
+        }
+
+        let mut f_f32 = Vec::with_capacity(3);
+        let mut zs = Vec::with_capacity(3);
+        for (l, (feat, name)) in feats.iter().zip(LEVELS).enumerate() {
+            let ff = self.cast_if_half(&format!("{p}.{name}.f32"), feat, DataType::Float);
+            let pooled = self.node(
+                "ReduceMean",
+                &format!("{p}.{name}.pool"),
+                &[&ff],
+                attrs([("axes", ints(&[2, 3])), ("keepdims", AttrValue::Int(0))]),
+            );
+            let z = self.linear_f32(
+                &format!("{p}.in_{name}"),
+                &mix.proj_in[l],
+                &pooled,
+                &format!("{p}.in_{name}.in"),
+                &format!("{p}.in_{name}.f32"),
+            )?;
+            let z = self.act(&format!("{p}.in_{name}.act"), folo_nn::Activation::Silu, &z)?;
+            zs.push(self.unsqueeze(&format!("{p}.{name}.z_unsq"), &z, 1));
+            f_f32.push(ff);
+        }
+        let z_stack = self.concat_owned(&format!("{p}.z_stack"), &zs, 1);
+        let z_mix = self.op("MatMul", &format!("{p}.z_mix"), &[&h, &z_stack]);
+        let one = self.f32_init(&format!("{p}.one"), &[], &[1.0]);
+        let mut outs = Vec::with_capacity(3);
+        for (l, name) in LEVELS.iter().enumerate() {
+            let zl = self.slice_axis(&format!("{p}.{name}.zl_slice"), &z_mix, 1, l as i64, l as i64 + 1);
+            let zl = self.reshape(&format!("{p}.{name}.zl"), &zl, &[0, mix.d_ctx as i64]);
+            let raw = self.linear_f32(
+                &format!("{p}.out_{name}"),
+                &mix.proj_out[l],
+                &zl,
+                &format!("{p}.out_{name}.in"),
+                &format!("{p}.out_{name}.f32"),
+            )?;
+            let th = self.op("Tanh", &format!("{p}.{name}.tanh"), &[&raw]);
+            let sc = self.add(&format!("{p}.{name}.scale"), &th, &one);
+            let sc4 = self.reshape(&format!("{p}.{name}.scale_4d"), &sc, &[0, mix.channels[l] as i64, 1, 1]);
+            let m_out = self.mul(&format!("{p}.{name}.mul"), &f_f32[l], &sc4);
+            outs.push(self.cast_if_half(&format!("{p}.{name}.out"), &m_out, DataType::Float16));
+        }
+        Ok(outs.try_into().expect("3 mixed features"))
+    }
+
     fn body_v2(&mut self, m: &FoloV2Model, x: &str, project_neck: bool) -> Result<[String; 3]> {
         let (b, n) = (&m.backbone, &m.neck);
         let y = self.stem_v2("backbone.stem", &b.stem, x)?;
@@ -270,7 +346,11 @@ impl Graph {
         };
         let p3_head = opt_pad(self, "neck.pad_p3", &n.pad_p3, out3_raw)?;
         let p4_head = opt_pad(self, "neck.pad_p4", &n.pad_p4, out4_raw)?;
-        Ok([p3_head, p4_head, out5])
+        let feats = [p3_head, p4_head, out5];
+        match &n.mhc_mix {
+            Some(mix) => self.birkhoff_neck_mix("neck.mhc_mix", mix, feats),
+            None => Ok(feats),
+        }
     }
 
     fn cls_branch_v2(&mut self, p: &str, cb: &ClsBranchV2, x: &str) -> Result<(String, String)> {
@@ -297,6 +377,126 @@ impl Graph {
         Ok(self.sub(&format!("{p}.out"), logits, &pen))
     }
 
+    fn prepare_fdr_inits(&mut self, fdr: &LoopedFdrHead, e2e: bool) -> Result<FdrOnnxInits> {
+        let p = "head.fdr";
+        let in_proj = self.conv2d_inits(&format!("{p}.in_proj"), &fdr.in_proj)?;
+        let dw_conv = self.conv2d_inits(&format!("{p}.dw_conv"), &fdr.dw_conv)?;
+        let box_delta = self.conv2d_inits(&format!("{p}.box_delta"), &fdr.box_delta)?;
+        let cls_delta =
+            (!e2e).then(|| self.conv2d_inits(&format!("{p}.cls_delta"), &fdr.cls_delta)).transpose()?;
+        let iou_delta =
+            fdr.iou_delta.as_ref().map(|c| self.conv2d_inits(&format!("{p}.iou_delta"), c)).transpose()?;
+        let one = self.f32_init(&format!("{p}.one"), &[], &[1.0]);
+        let mut steps = Vec::with_capacity(fdr.loops);
+        for (k, st) in fdr.steps.items().iter().enumerate() {
+            let g_w = self.weight(&format!("{p}.step{k}.step_gamma"), &st.step_gamma)?;
+            let g_f32 = self.cast_if_half(&format!("{p}.step{k}.gamma_f32"), &g_w, DataType::Float);
+            let g_th = self.op("Tanh", &format!("{p}.step{k}.tanh"), &[&g_f32]);
+            let g_sc = self.add(&format!("{p}.step{k}.scale"), &g_th, &one);
+            let g_4d = self.reshape(&format!("{p}.step{k}.scale_4d"), &g_sc, &[1, fdr.c_box as i64, 1, 1]);
+            let b_w = self.weight(&format!("{p}.step{k}.bias"), &st.bias)?;
+            let b_f32 = self.cast_if_half(&format!("{p}.step{k}.bias_f32"), &b_w, DataType::Float);
+            let b_4d = self.reshape(&format!("{p}.step{k}.bias_4d"), &b_f32, &[1, fdr.c_box as i64, 1, 1]);
+            steps.push((g_4d, b_4d));
+        }
+        let bins_data: Vec<f32> = (0..fdr.reg_max).map(|r| r as f32 / (fdr.reg_max - 1) as f32).collect();
+        let bins_norm = self.f32_init(&format!("{p}.bins_norm"), &[1, 1, fdr.reg_max, 1], &bins_data);
+        let inv_log_r = self.f32_init(&format!("{p}.inv_log_r"), &[], &[-1.0f32 / (fdr.reg_max as f32).ln()]);
+        Ok(FdrOnnxInits { in_proj, dw_conv, box_delta, cls_delta, iou_delta, steps, bins_norm, inv_log_r })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn refine_fdr_level(
+        &mut self,
+        tag: &str,
+        fdr: &LoopedFdrHead,
+        inits: &FdrOnnxInits,
+        feat: &str,
+        mut bx: String,
+        mut cls: String,
+        mut iou: Option<String>,
+    ) -> Result<(String, String, Option<String>)> {
+        let shape = self.op("Shape", &format!("{tag}.feat_shape"), &[feat]);
+        let (z0, z1, z2, z4) = (
+            self.i64_const(&[0], false),
+            self.i64_const(&[1], false),
+            self.i64_const(&[2], false),
+            self.i64_const(&[4], false),
+        );
+        let b_dim = self.op("Slice", &format!("{tag}.b_dim"), &[&shape, &z0, &z1]);
+        let hw_dim = self.op("Slice", &format!("{tag}.hw_dim"), &[&shape, &z2, &z4]);
+        let c8 = self.i64_const(&[8], false);
+        let sum_shape = self.concat(&format!("{tag}.sum_shape"), &[&b_dim, &c8, &hw_dim], 0);
+        for k in 0..fdr.loops {
+            let sp = format!("{tag}.k{k}");
+            let bx_f32 = self.cast_if_half(&format!("{sp}.bx_f32"), &bx, DataType::Float);
+            let l4 = self.reshape(&format!("{sp}.l4"), &bx_f32, &[0, 4, fdr.reg_max as i64, -1]);
+            let prob = self.softmax(&format!("{sp}.prob"), &l4, 2);
+            let log_p = self.log_softmax(&format!("{sp}.log_p"), &l4, 2);
+            let pw = self.mul(&format!("{sp}.pw"), &prob, &inits.bins_norm);
+            let dist = self.reduce_sum(&format!("{sp}.dist"), &pw, &[2], false);
+            let pl = self.mul(&format!("{sp}.pl"), &prob, &log_p);
+            let ent_raw = self.reduce_sum(&format!("{sp}.ent_raw"), &pl, &[2], false);
+            let ent = self.mul(&format!("{sp}.ent"), &ent_raw, &inits.inv_log_r);
+            let sum_flat = self.concat(&format!("{sp}.sum_flat"), &[&dist, &ent], 1);
+            let sum_4d = self.op("Reshape", &format!("{sp}.sum_4d"), &[&sum_flat, &sum_shape]);
+            let sum_in = self.cast_if_half(&format!("{sp}.sum_in"), &sum_4d, DataType::Float16);
+            let inp = self.concat(&format!("{sp}.inp"), &[feat, &sum_in], 1);
+            let h = self.conv2d_with_inits(
+                &format!("{sp}.in_proj"),
+                fdr.in_proj.config(),
+                &inits.in_proj.0,
+                inits.in_proj.1.as_deref(),
+                &inp,
+            );
+            let h = self.act(&format!("{sp}.in_act"), folo_nn::Activation::Silu, &h)?;
+            let h = self.conv2d_with_inits(
+                &format!("{sp}.dw"),
+                fdr.dw_conv.config(),
+                &inits.dw_conv.0,
+                inits.dw_conv.1.as_deref(),
+                &h,
+            );
+            let h_f32 = self.cast_if_half(&format!("{sp}.h_f32"), &h, DataType::Float);
+            let h_sc = self.mul(&format!("{sp}.film_mul"), &h_f32, &inits.steps[k].0);
+            let h_sh = self.add(&format!("{sp}.film_add"), &h_sc, &inits.steps[k].1);
+            let h_act = self.act(&format!("{sp}.film_act"), folo_nn::Activation::Silu, &h_sh)?;
+            let h_mod = self.cast_if_half(&format!("{sp}.h_mod"), &h_act, DataType::Float16);
+
+            let d_bx = self.conv2d_with_inits(
+                &format!("{sp}.d_bx"),
+                fdr.box_delta.config(),
+                &inits.box_delta.0,
+                inits.box_delta.1.as_deref(),
+                &h_mod,
+            );
+            bx = self.add(&format!("{sp}.bx_add"), &bx, &d_bx);
+            if let Some((wc, bc)) = &inits.cls_delta {
+                let d_cls = self.conv2d_with_inits(
+                    &format!("{sp}.d_cls"),
+                    fdr.cls_delta.config(),
+                    wc,
+                    bc.as_deref(),
+                    &h_mod,
+                );
+                cls = self.add(&format!("{sp}.cls_add"), &cls, &d_cls);
+            }
+            if let (Some(iou_conv), Some((wi, bi)), Some(iou_cur)) =
+                (&fdr.iou_delta, &inits.iou_delta, iou.take())
+            {
+                let d_iou = self.conv2d_with_inits(
+                    &format!("{sp}.d_iou"),
+                    iou_conv.config(),
+                    wi,
+                    bi.as_deref(),
+                    &h_mod,
+                );
+                iou = Some(self.add(&format!("{sp}.iou_add"), &iou_cur, &d_iou));
+            }
+        }
+        Ok((bx, cls, iou))
+    }
+
     fn head_v2(
         &mut self,
         m: &FoloV2Model,
@@ -306,17 +506,15 @@ impl Graph {
         let h = &m.head;
         let ((r4, nc), e2e) =
             (((4 * h.reg_max) as i64, h.num_classes as i64), m.head_mode() == HeadMode::O2o);
+        let fdr_inits = h.fdr.as_ref().map(|f| self.prepare_fdr_inits(f, e2e)).transpose()?;
         let (mut boxes, mut classes, mut ious) = (vec![], vec![], vec![]);
         for (i, ((l, name), x)) in h.levels.iter().zip(LEVELS).zip(feats).enumerate() {
             let (bp, bb) = (format!("head.box.{name}"), &l.box_branch);
             let y = self.ws_qarep(&format!("{bp}.conv0"), &bb.conv0, x)?;
             let feat = self.ws_qarep(&format!("{bp}.conv1"), &bb.conv1, &y)?;
             let bx = self.conv2d(&format!("{bp}.out"), &bb.out, &feat)?;
-            boxes.push(self.reshape(&format!("{bp}.flat"), &bx, &[0, r4, -1]));
-            if let Some(iou_out) = &bb.iou_out {
-                let iou = self.conv2d(&format!("{bp}.iou_out"), iou_out, &feat)?;
-                ious.push(self.reshape(&format!("{bp}.iou_flat"), &iou, &[0, 1, -1]));
-            }
+            let iou =
+                bb.iou_out.as_ref().map(|m| self.conv2d(&format!("{bp}.iou_out"), m, &feat)).transpose()?;
             let (cp, out) = if e2e {
                 let (ol, op) = (&h.o2o_cls.as_ref().expect("o2o branch")[i], format!("head.o2o.{name}"));
                 let (logits, cls_feat) = self.cls_branch_v2(&format!("{op}.cls"), &ol.cls_branch, x)?;
@@ -327,6 +525,16 @@ impl Graph {
                 let (logits, _) = self.cls_branch_v2(&cp, &l.cls_branch, x)?;
                 (cp, logits)
             };
+            let (bx, out, iou) = match (&h.fdr, &fdr_inits) {
+                (Some(fdr), Some(inits)) => {
+                    self.refine_fdr_level(&format!("head.fdr.{name}"), fdr, inits, &feat, bx, out, iou)?
+                }
+                _ => (bx, out, iou),
+            };
+            boxes.push(self.reshape(&format!("{bp}.flat"), &bx, &[0, r4, -1]));
+            if let Some(iou) = iou {
+                ious.push(self.reshape(&format!("{bp}.iou_flat"), &iou, &[0, 1, -1]));
+            }
             classes.push(self.reshape(&format!("{cp}.flat"), &out, &[0, nc, -1]));
         }
         let names = if are_outputs {
@@ -339,4 +547,15 @@ impl Graph {
         let iou_raw = h.has_iou_head.then(|| self.concat_owned(names[2], &ious, 2));
         Ok((box_raw, cls_raw, iou_raw))
     }
+}
+
+struct FdrOnnxInits {
+    in_proj: (String, Option<String>),
+    dw_conv: (String, Option<String>),
+    box_delta: (String, Option<String>),
+    cls_delta: Option<(String, Option<String>)>,
+    iou_delta: Option<(String, Option<String>)>,
+    steps: Vec<(String, String)>,
+    bins_norm: String,
+    inv_log_r: String,
 }

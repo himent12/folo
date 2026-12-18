@@ -521,6 +521,7 @@ fn lazyalign_iou_quality_loss_grad_check_and_score_fusion() {
         box_raw: Tensor::zeros([2, 64, 0]),
         cls_raw: Tensor::zeros([2, 3, 0]),
         iou_raw: Some(Tensor::zeros([2, 1, 0])),
+        aux_box_raw: Vec::new(),
         mode: HeadMode::O2m,
         o2o: None,
         anchors: folo_vision::decode::Anchors::default(),

@@ -429,10 +429,13 @@ pub(super) fn slice_head_output_v2(
             Ok((index_select_batch_amp_safe(box_raw, &idx)?, index_select_batch_amp_safe(cls_raw, &idx)?))
         })
         .transpose()?;
+    let aux_box_raw =
+        head.aux_box_raw.iter().map(|t| index_select_batch_amp_safe(t, &idx)).collect::<Result<Vec<_>>>()?;
     Ok(HeadOutputV2 {
         box_raw: index_select_batch_amp_safe(&head.box_raw, &idx)?,
         cls_raw: index_select_batch_amp_safe(&head.cls_raw, &idx)?,
         iou_raw: head.iou_raw.as_ref().map(|t| index_select_batch_amp_safe(t, &idx)).transpose()?,
+        aux_box_raw,
         mode: head.mode,
         o2o,
         anchors: head.anchors.clone(),

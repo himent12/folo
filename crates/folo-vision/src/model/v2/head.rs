@@ -18,6 +18,7 @@ use crate::model::head::LEVELS;
 
 use super::blocks::WsQARepConv3x3;
 use super::config::MAL_CLS_BIAS_PRIOR;
+use super::fdr::LoopedFdrHead;
 
 /// `ln(e^1 - 1) = 0.54132485` so `softplus(ALPHA_INIT) == 1.0`.
 const PEAK_SUPPRESS_ALPHA_INIT: f32 = 0.541_324_85;
@@ -116,20 +117,36 @@ impl BoxBranchV2 {
 
     /// Forward returning `(box_logits [B, 4·reg_max, H, W], iou_logit Option<[B, 1, H, W]>)`.
     pub fn forward_box_iou(&self, x: &Tensor) -> Result<(Tensor, Option<Tensor>)> {
+        let (box_raw, iou_raw, _) = self.forward_box_iou_with_feat(x)?;
+        Ok((box_raw, iou_raw))
+    }
+
+    /// Forward returning `(box_logits [B, 4·reg_max, H, W], iou_logit Option<[B, 1, H, W]>, feat [B, c_box, H, W])`
+    /// where `feat` is the post-`conv1` tensor consumed by [`LoopedFdrHead`].
+    pub fn forward_box_iou_with_feat(&self, x: &Tensor) -> Result<(Tensor, Option<Tensor>, Tensor)> {
         let feat = self.conv1.forward(&self.conv0.forward(x)?)?;
         let box_raw = self.out.forward(&feat)?;
         let iou_raw = self.iou_out.as_ref().map(|m| m.forward(&feat)).transpose()?;
-        Ok((box_raw, iou_raw))
+        Ok((box_raw, iou_raw, feat))
     }
 
     /// Forward returning `(box_logits [B, 4·reg_max, H, W], iou_logit Option<[B, 1, H, W]>, cross_feat [B, c_box, H, W])`
     /// where `cross_feat` is the post-`conv0` tensor shared across same-`c_box` scales for zero-adapter CrossKD.
     pub fn forward_with_cross_feat(&self, x: &Tensor) -> Result<(Tensor, Option<Tensor>, Tensor)> {
+        let (box_raw, iou_raw, mid, _) = self.forward_with_cross_and_box_feat(x)?;
+        Ok((box_raw, iou_raw, mid))
+    }
+
+    /// Forward returning `(box_logits, iou_logit, cross_feat (post-conv0), box_feat (post-conv1))`.
+    pub fn forward_with_cross_and_box_feat(
+        &self,
+        x: &Tensor,
+    ) -> Result<(Tensor, Option<Tensor>, Tensor, Tensor)> {
         let mid = self.conv0.forward(x)?;
         let feat = self.conv1.forward(&mid)?;
         let box_raw = self.out.forward(&feat)?;
         let iou_raw = self.iou_out.as_ref().map(|m| m.forward(&feat)).transpose()?;
-        Ok((box_raw, iou_raw, mid))
+        Ok((box_raw, iou_raw, mid, feat))
     }
 
     /// Run `conv1 -> out` on a post-`conv0` CrossKD feature map `[B, c_box, H, W]` with this branch's
@@ -345,7 +362,12 @@ pub struct LazyAlignHead {
     pub o2o_detach: bool,
     /// Whether `cls.out.bias` uses the MAL prior (`-4.595`) instead of the plain-BCE prior.
     pub mal_bias_prior: bool,
+    /// Optional weight-shared Looped Fine-Grained Distribution Refinement adapter (`head.fdr.*`).
+    pub fdr: Option<LoopedFdrHead>,
 }
+
+/// Combined raw outputs returned by [`LazyAlignHead::forward_with_cross_features_and_aux`].
+pub type CrossHeadAuxOutputs = (Tensor, Tensor, Option<Tensor>, Vec<Tensor>, CrossKdFeatures);
 
 impl LazyAlignHead {
     /// Construct a `LazyAlignHead` for P3/P4/P5 input channels `in_channels`.
@@ -380,9 +402,25 @@ impl LazyAlignHead {
             has_iou_head: iou_head,
             o2o_detach: true,
             mal_bias_prior,
+            fdr: None,
         };
         head.reset_priors()?;
         Ok(head)
+    }
+
+    /// Attach a weight-shared [`LoopedFdrHead`] with `loops >= 1` refinement iterations (`0` is a no-op).
+    pub fn with_fdr(mut self, loops: usize, init_ctx: &mut Init) -> Result<Self> {
+        if loops > 0 {
+            self.fdr = Some(LoopedFdrHead::new(
+                self.c_box,
+                self.reg_max,
+                self.num_classes,
+                loops,
+                self.has_iou_head,
+                init_ctx,
+            )?);
+        }
+        Ok(self)
     }
 
     fn cls_prior(&self, stride: u32) -> f32 {
@@ -408,7 +446,11 @@ impl LazyAlignHead {
 
     fn run_box_level(&self, i: usize, x: &Tensor, with_iou: bool) -> Result<(Tensor, Option<Tensor>)> {
         let (b, _, h, w) = x.dims4()?;
-        let (bx, iou) = if with_iou {
+        let (bx, iou) = if let Some(fdr) = &self.fdr {
+            let (bx0, iou0, feat_box) = self.levels[i].box_branch.forward_box_iou_with_feat(x)?;
+            let iou0 = if with_iou { iou0 } else { None };
+            fdr.refine_box_only(&feat_box, bx0, iou0)?
+        } else if with_iou {
             self.levels[i].box_branch.forward_box_iou(x)?
         } else {
             (self.levels[i].box_branch.forward_box_only(x)?, None)
@@ -463,6 +505,10 @@ impl LazyAlignHead {
 
     /// One-to-many raw outputs: `(box_raw [B, 4·reg_max, A], cls_raw [B, nc, A], iou_raw Option<[B, 1, A]>)`.
     pub fn forward(&self, feats: [&Tensor; 3]) -> Result<(Tensor, Tensor, Option<Tensor>)> {
+        if self.fdr.is_some() {
+            let (bx, cx, ix, _) = self.forward_with_aux(feats, false)?;
+            return Ok((bx, cx, ix));
+        }
         let cpu_eval = feats.iter().all(|x| x.device().is_cpu()) && !is_grad_enabled();
         let (box_outs, cls_outs) = Self::run_box_cls_levels(
             cpu_eval,
@@ -476,36 +522,107 @@ impl LazyAlignHead {
         Ok((box_raw, Tensor::cat(&cls_outs, 2)?, iou_raw))
     }
 
+    /// One-to-many raw outputs plus optional intermediate Looped-FDR box logits (`aux_box_raw`, length
+    /// `fdr.loops` when `record_aux && self.fdr.is_some()`, else empty).
+    pub fn forward_with_aux(
+        &self,
+        feats: [&Tensor; 3],
+        record_aux: bool,
+    ) -> Result<(Tensor, Tensor, Option<Tensor>, Vec<Tensor>)> {
+        let Some(fdr) = &self.fdr else {
+            let (bx, cx, ix) = self.forward(feats)?;
+            return Ok((bx, cx, ix, Vec::new()));
+        };
+        let cpu_eval = feats.iter().all(|x| x.device().is_cpu()) && !is_grad_enabled();
+        let per_level = Self::run_levels(cpu_eval, |i| {
+            let (b, _, h, w) = feats[i].dims4()?;
+            let hw = h * w;
+            let (bx0, iou0, feat_box) = self.levels[i].box_branch.forward_box_iou_with_feat(feats[i])?;
+            let cx0 = self.levels[i].cls_branch.forward(feats[i])?;
+            let (bx, cx, ix, aux_lv) = fdr.refine_level(&feat_box, bx0, cx0, iou0, record_aux)?;
+            let bx = bx.reshape([b, 4 * self.reg_max, hw])?;
+            let cx = cx.reshape([b, self.num_classes, hw])?;
+            let ix = ix.map(|t| t.reshape([b, 1, hw])).transpose()?;
+            let aux_flat = aux_lv
+                .into_iter()
+                .map(|t| Ok(t.reshape([b, 4 * self.reg_max, hw])?))
+                .collect::<Result<Vec<_>>>()?;
+            Ok(((bx, ix), cx, aux_flat))
+        })?;
+        let mut box_outs = Vec::with_capacity(3);
+        let mut cls_outs = Vec::with_capacity(3);
+        let mut aux_per_step: Vec<Vec<Tensor>> =
+            (0..if record_aux { fdr.loops } else { 0 }).map(|_| Vec::with_capacity(3)).collect();
+        for (bi, cx, aux_lv) in per_level {
+            box_outs.push(bi);
+            cls_outs.push(cx);
+            for (k, t) in aux_lv.into_iter().enumerate() {
+                aux_per_step[k].push(t);
+            }
+        }
+        let (box_raw, iou_raw) = self.cat_box_iou(box_outs, true)?;
+        let cls_raw = Tensor::cat(&cls_outs, 2)?;
+        let aux_box_raw =
+            aux_per_step.into_iter().map(|parts| Ok(Tensor::cat(&parts, 2)?)).collect::<Result<Vec<_>>>()?;
+        Ok((box_raw, cls_raw, iou_raw, aux_box_raw))
+    }
+
     /// One-to-many raw outputs plus [`CrossKdFeatures`] (`box.conv0` and `cls.align` outputs at all 3 levels)
     /// with zero redundant compute.
     pub fn forward_with_cross_features(
         &self,
         feats: [&Tensor; 3],
     ) -> Result<(Tensor, Tensor, Option<Tensor>, CrossKdFeatures)> {
+        let (bx, cx, ix, _, cross) = self.forward_with_cross_features_and_aux(feats, false)?;
+        Ok((bx, cx, ix, cross))
+    }
+
+    /// Like [`LazyAlignHead::forward_with_cross_features`], also returning intermediate Looped-FDR
+    /// `aux_box_raw` logits when `record_aux && self.fdr.is_some()`.
+    pub fn forward_with_cross_features_and_aux(
+        &self,
+        feats: [&Tensor; 3],
+        record_aux: bool,
+    ) -> Result<CrossHeadAuxOutputs> {
         let cpu_eval = feats.iter().all(|x| x.device().is_cpu()) && !is_grad_enabled();
         let (box_res, cls_res) = Self::run_box_cls_levels(
             cpu_eval,
-            |i| {
-                let (b, _, h, w) = feats[i].dims4()?;
-                let (bx, iou, mid) = self.levels[i].box_branch.forward_with_cross_feat(feats[i])?;
-                let bx = bx.reshape([b, 4 * self.reg_max, h * w])?;
-                let iou = iou.map(|t| t.reshape([b, 1, h * w])).transpose()?;
-                Ok(((bx, iou), mid))
-            },
-            |i| {
-                let (b, _, h, w) = feats[i].dims4()?;
-                let (cls, aligned) = self.levels[i].cls_branch.forward_with_cross_feat(feats[i])?;
-                Ok((cls.reshape([b, self.num_classes, h * w])?, aligned))
-            },
+            |i| self.levels[i].box_branch.forward_with_cross_and_box_feat(feats[i]),
+            |i| self.levels[i].cls_branch.forward_with_cross_feat(feats[i]),
         )?;
-        let (box_outs, box_mids): (Vec<_>, Vec<_>) = box_res.into_iter().unzip();
-        let (cls_outs, cls_aligned): (Vec<_>, Vec<_>) = cls_res.into_iter().unzip();
+        let mut box_outs = Vec::with_capacity(3);
+        let mut cls_outs = Vec::with_capacity(3);
+        let mut box_mids = Vec::with_capacity(3);
+        let mut cls_aligned = Vec::with_capacity(3);
+        let n_aux = if record_aux { self.fdr.as_ref().map_or(0, |f| f.loops) } else { 0 };
+        let mut aux_per_step: Vec<Vec<Tensor>> = (0..n_aux).map(|_| Vec::with_capacity(3)).collect();
+        for (i, ((bx0, iou0, mid, feat_box), (cx0, aligned))) in box_res.into_iter().zip(cls_res).enumerate()
+        {
+            let (b, _, h, w) = feats[i].dims4()?;
+            let hw = h * w;
+            let (bx, cx, ix, aux_lv) = match &self.fdr {
+                Some(fdr) => fdr.refine_level(&feat_box, bx0, cx0, iou0, record_aux)?,
+                None => (bx0, cx0, iou0, Vec::new()),
+            };
+            box_outs.push((
+                bx.reshape([b, 4 * self.reg_max, hw])?,
+                ix.map(|t| t.reshape([b, 1, hw])).transpose()?,
+            ));
+            cls_outs.push(cx.reshape([b, self.num_classes, hw])?);
+            box_mids.push(mid);
+            cls_aligned.push(aligned);
+            for (k, t) in aux_lv.into_iter().enumerate() {
+                aux_per_step[k].push(t.reshape([b, 4 * self.reg_max, hw])?);
+            }
+        }
         let (box_raw, iou_raw) = self.cat_box_iou(box_outs, true)?;
+        let aux_box_raw =
+            aux_per_step.into_iter().map(|parts| Ok(Tensor::cat(&parts, 2)?)).collect::<Result<Vec<_>>>()?;
         let cross = CrossKdFeatures {
             box_feats: box_mids.try_into().expect("3 box levels"),
             cls_feats: cls_aligned.try_into().expect("3 cls levels"),
         };
-        Ok((box_raw, Tensor::cat(&cls_outs, 2)?, iou_raw, cross))
+        Ok((box_raw, Tensor::cat(&cls_outs, 2)?, iou_raw, aux_box_raw, cross))
     }
 
     /// Run this head's frozen `o2m` tail (`box.conv1 -> box.out` and `cls.conv0 -> cls.out`) on a student's
@@ -628,6 +745,9 @@ impl Module for LazyAlignHead {
             for (ol, name) in o2o.iter().zip(LEVELS) {
                 f(&format!("o2o.{name}"), ol);
             }
+        }
+        if let Some(fdr) = &self.fdr {
+            f("fdr", fdr);
         }
     }
 }

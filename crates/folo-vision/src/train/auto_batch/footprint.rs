@@ -480,10 +480,34 @@ fn analyze_folo_v2_model(cfg: &FoloV2Config, imgsz: usize, amp: bool, record_con
         st.linear_bias(c9 / 2, c16, 1);
         st.linear_bias(c9 / 2, c19, 1);
     }
+    if cfg.mhc_neck {
+        let d_ctx = crate::model::v2::BirkhoffNeckMix::default_d_ctx([c16, c19, c22]);
+        for c in [c16, c19, c22] {
+            st.linear_bias(c, d_ctx, 1);
+            st.linear_bias(d_ctx, c, 1);
+        }
+        st.add_params(0, 9, 9, 0);
+    }
     let levels = [(c16, h8), (c19, h16), (c22, h32)];
     for (cin, h) in levels {
         st.v2_box_branch(cin, s.c_box, cfg.reg_max, h, cfg.iou_head);
         st.cls_branch_v2(cin, s.c_cls, cfg.num_classes, h);
+    }
+    if cfg.fdr_loops > 0 {
+        let r4 = 4 * cfg.reg_max;
+        let in_w = ((s.c_box + 8) * s.c_box) as u64;
+        let dw_w = (s.c_box * 9) as u64;
+        let bx_w = (s.c_box * r4) as u64;
+        let cl_w = (s.c_box * cfg.num_classes) as u64;
+        let iou_w = if cfg.iou_head { s.c_box as u64 } else { 0 };
+        let conv_w = in_w + dw_w + bx_w + cl_w + iou_w;
+        let biases = (2 * s.c_box + r4 + cfg.num_classes + usize::from(cfg.iou_head)) as u64;
+        let film = (2 * cfg.fdr_loops * s.c_box) as u64;
+        st.add_params(conv_w, biases + film, in_w.max(bx_w).max(cl_w), 0);
+        for &(_, h) in &levels {
+            let act_b = mul(st.sq_bytes(s.c_box + r4, h), (cfg.fdr_loops * 2) as u64);
+            st.add_act(act_b, st.sq_bytes(s.c_box, h), st.sq_bytes(r4, h));
+        }
     }
     if cfg.has_o2o() {
         for (cin, h) in levels {

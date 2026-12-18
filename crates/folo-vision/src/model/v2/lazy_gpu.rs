@@ -122,9 +122,27 @@ impl FoloV2Model {
             b.hyper.c_g,
             n.pad_p3.as_ref().map(|g| g.c_tgt),
             n.pad_p4.as_ref().map(|g| g.c_tgt),
+            n.mhc_mix.as_ref().map(|m| (m.channels, m.d_ctx)),
         )
             .hash(&mut s);
-        (h.reg_max, h.num_classes, h.has_iou_head, h.o2o_detach, h.levels.len()).hash(&mut s);
+        (
+            h.reg_max,
+            h.num_classes,
+            h.has_iou_head,
+            h.o2o_detach,
+            h.levels.len(),
+            h.fdr.as_ref().map(|f| (f.c_box, f.loops, f.iou_delta.is_some())),
+        )
+            .hash(&mut s);
+        if let Some(fdr) = &h.fdr {
+            hash_conv2d(&mut s, &fdr.in_proj);
+            hash_conv2d(&mut s, &fdr.dw_conv);
+            hash_conv2d(&mut s, &fdr.box_delta);
+            hash_conv2d(&mut s, &fdr.cls_delta);
+            if let Some(iou_d) = &fdr.iou_delta {
+                hash_conv2d(&mut s, iou_d);
+            }
+        }
         for lv in &h.levels {
             lv.stride.hash(&mut s);
             hash_rep(&mut s, &lv.box_branch.conv0);

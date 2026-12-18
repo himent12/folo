@@ -22,18 +22,21 @@ pub struct DetectorOutput {
     pub head: HeadOutput,
     /// Optional `[B, 1, A]` localization-quality logits emitted by [`FoloV2Model`] when `iou_head == true`.
     pub iou_raw: Option<Tensor>,
+    /// Intermediate Looped-FDR box logits emitted by [`FoloV2Model`] in training mode when `fdr_loops >= 1`.
+    pub aux_box_raw: Vec<Tensor>,
 }
 
 impl DetectorOutput {
-    /// Wrap a FOLO v1 [`HeadOutput`] (`iou_raw = None`).
+    /// Wrap a FOLO v1 [`HeadOutput`] (`iou_raw = None`, `aux_box_raw` empty).
     pub fn from_v1(head: HeadOutput) -> Self {
-        Self { head, iou_raw: None }
+        Self { head, iou_raw: None, aux_box_raw: Vec::new() }
     }
 
-    /// Wrap a FOLO v2 [`HeadOutputV2`], preserving `iou_raw`.
+    /// Wrap a FOLO v2 [`HeadOutputV2`], preserving `iou_raw` and `aux_box_raw`.
     pub fn from_v2(out: HeadOutputV2) -> Self {
         let iou_raw = out.iou_raw.clone();
-        Self { head: out.into_head_output(), iou_raw }
+        let aux_box_raw = out.aux_box_raw.clone();
+        Self { head: out.into_head_output(), iou_raw, aux_box_raw }
     }
 
     /// Decode `(boxes, scores)` per image, fusing `iou_raw` with exponent `iou_alpha` when present.
@@ -64,6 +67,7 @@ impl DetectorOutput {
             box_raw: self.head.box_raw.clone(),
             cls_raw: self.head.cls_raw.clone(),
             iou_raw: self.iou_raw.clone(),
+            aux_box_raw: self.aux_box_raw.clone(),
             mode: self.head.mode,
             o2o: self.head.o2o.clone(),
             anchors: self.head.anchors.clone(),

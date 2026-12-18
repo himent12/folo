@@ -339,6 +339,7 @@ mod tests {
             box_raw: box_raw.clone(),
             cls_raw: cls_raw.clone(),
             iou_raw: Some(iou_raw.clone()),
+            aux_box_raw: Vec::new(),
             mode: HeadMode::O2m,
             o2o: None,
             anchors: anchors_cpu,

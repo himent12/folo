@@ -234,6 +234,12 @@ pub struct TrainConfig {
     /// FOLO v2 only: override `FoloV2Config::fullpad` (`FullPAD-Lite` FiLM gates) when `Some`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub v2_fullpad: Option<bool>,
+    /// FOLO v2 only: override `FoloV2Config::fdr_loops` (Looped-FDR iterations, `0..=8`) when `Some`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub v2_fdr_loops: Option<usize>,
+    /// FOLO v2 only: override `FoloV2Config::mhc_neck` (Birkhoff neck context mixing) when `Some`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub v2_mhc_neck: Option<bool>,
     /// Loss gain for FOLO v2's opt-in `iou_head` localization-quality branch (default `1.0`).
     pub iou_loss_gain: f32,
     /// When starting from `--weights`, load `ema.*` weights (if present) instead of raw live weights.
@@ -340,6 +346,8 @@ impl Default for TrainConfig {
             v2_iou_head: None,
             v2_spd_stem: None,
             v2_fullpad: None,
+            v2_fdr_loops: None,
+            v2_mhc_neck: None,
             iou_loss_gain: 1.0,
             transfer_load_ema: false,
             transfer_bias_lr_cap: None,
@@ -528,11 +536,15 @@ impl TrainConfig {
         check!(self.restarts_cycles > 0, "restarts_cycles must be at least 1");
         check!(
             self.is_v2()
-                || [self.v2_plus, self.v2_iou_head, self.v2_spd_stem, self.v2_fullpad]
+                || ([self.v2_plus, self.v2_iou_head, self.v2_spd_stem, self.v2_fullpad, self.v2_mhc_neck]
                     .iter()
-                    .all(Option::is_none),
-            "v2_plus / v2_iou_head / v2_spd_stem / v2_fullpad apply only to folo2-* models"
+                    .all(Option::is_none)
+                    && self.v2_fdr_loops.is_none()),
+            "v2_plus / v2_iou_head / v2_spd_stem / v2_fullpad / v2_fdr_loops / v2_mhc_neck apply only to folo2-* models"
         );
+        if let Some(loops) = self.v2_fdr_loops {
+            check!(loops <= 8, "v2_fdr_loops must be in 0..=8, got {loops}");
+        }
         for (k, v) in [
             ("weight_decay", self.weight_decay),
             ("warmup_epochs", self.warmup_epochs),

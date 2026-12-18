@@ -4,6 +4,7 @@ use crate::boxes::Xyxy;
 use crate::fusion::{
     BoxFusion, ScoreRule, consensus_scores, dfl_cgr_diou_scores, dfl_cgr_scores, dfl_consensus_scores,
     dfl_loop_scores, dfl_rank_scores, dfl_repulse_scores, elc_scores, fuse_boxes, fuse_boxes_sebf,
+    fuse_boxes_w2,
 };
 use crate::model::HeadMode;
 use rayon::prelude::*;
@@ -196,6 +197,17 @@ fn finish(
             (cfg.fusion == BoxFusion::Dfl).then_some(prec_ref).flatten(),
         )),
         BoxFusion::Sebf => Some(fuse_boxes_sebf(
+            &kept,
+            &boxes,
+            &scores,
+            &classes,
+            cfg.agnostic,
+            cfg.fusion_iou,
+            owner.as_deref(),
+            cfg.iou,
+            prec_ref,
+        )),
+        BoxFusion::W2 => Some(fuse_boxes_w2(
             &kept,
             &boxes,
             &scores,

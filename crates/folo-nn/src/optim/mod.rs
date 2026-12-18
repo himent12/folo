@@ -577,7 +577,8 @@ fn collect_state(
 }
 
 fn is_no_decay_scale(name: &str, t: &Tensor) -> bool {
-    t.dims().len() == 1 && matches!(name.rsplit('.').next(), Some("gamma_id" | "alpha_raw"))
+    t.dims().len() == 1
+        && matches!(name.rsplit('.').next(), Some("gamma_id" | "alpha_raw" | "step_gamma" | "mix_logits"))
 }
 
 /// docs/MODEL.md §8.2's three groups: `decay`, `bn` (norm γ and 1-D scale/gate params), and `bias`.
