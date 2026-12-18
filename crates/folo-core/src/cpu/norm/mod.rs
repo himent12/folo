@@ -317,9 +317,10 @@ unsafe fn norm_apply_avx512_k<const LN: bool, const W: bool, const B: bool>(
 ) -> usize {
     use std::arch::x86_64::*;
     let (vm, vr) = (_mm512_set1_ps(m), _mm512_set1_ps(r));
-    // SAFETY: loops check `off + 16 <= n`, pointer validity guaranteed by caller.
+    // SAFETY: loops check `off + 16 <= n` (and `done + 8 <= n` for the 8-lane masked step);
+    // pointer validity is guaranteed by caller.
     unsafe {
-        crate::cpu::simd_step_2x!(n, 16, |off| {
+        let mut done = crate::cpu::simd_step_2x!(n, 16, |off| {
             let xv = _mm512_loadu_ps(x.add(off));
             let nh = if LN { _mm512_mul_ps(_mm512_sub_ps(xv, vm), vr) } else { _mm512_mul_ps(xv, vr) };
             let out = match (W, B) {
@@ -329,7 +330,26 @@ unsafe fn norm_apply_avx512_k<const LN: bool, const W: bool, const B: bool>(
                 (false, false) => nh,
             };
             _mm512_storeu_ps(y.add(off), out);
-        })
+        });
+        if done + 8 <= n {
+            // Pure AVX-512F 8-lane masked step matches AVX2's 8-wide FMA on 8..15 remainders bit-for-bit.
+            const K8: __mmask16 = 0x00FF;
+            let xv = _mm512_maskz_loadu_ps(K8, x.add(done));
+            let nh = if LN { _mm512_mul_ps(_mm512_sub_ps(xv, vm), vr) } else { _mm512_mul_ps(xv, vr) };
+            let out = match (W, B) {
+                (true, true) => _mm512_fmadd_ps(
+                    nh,
+                    _mm512_maskz_loadu_ps(K8, w.add(done)),
+                    _mm512_maskz_loadu_ps(K8, b.add(done)),
+                ),
+                (true, false) => _mm512_mul_ps(nh, _mm512_maskz_loadu_ps(K8, w.add(done))),
+                (false, true) => _mm512_add_ps(nh, _mm512_maskz_loadu_ps(K8, b.add(done))),
+                (false, false) => nh,
+            };
+            _mm512_mask_storeu_ps(y.add(done), K8, out);
+            done += 8;
+        }
+        done
     }
 }
 

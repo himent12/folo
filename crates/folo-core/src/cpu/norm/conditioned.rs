@@ -206,7 +206,7 @@ pub(crate) fn group_gelu(
         (g, b, None)
     };
     #[cfg(target_arch = "x86_64")]
-    let use_avx512 = crate::cpu::elementwise::has_avx512f();
+    let use_avx512 = plane >= 16 && crate::cpu::elementwise::has_avx512f();
     transform(x, &stamp, d, eps, |row, out, mean, inv| {
         #[cfg(target_arch = "x86_64")]
         if use_avx512 {

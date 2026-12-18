@@ -337,9 +337,17 @@ macro_rules! avx512_go_bias {
     }};
 }
 
+/// Returns `true` when `l` is contiguous with `>= 16` elements or has a unit-stride innermost dimension `>= 16`.
+#[inline]
+fn has_wide_inner_run(l: &Layout) -> bool {
+    l.numel() >= 16
+        && (l.is_contiguous()
+            || (l.dims().last().copied().unwrap_or(0) >= 16 && l.strides().last().copied().unwrap_or(0) == 1))
+}
+
 /// 16-wide AVX-512F unary arithmetic/activation dispatch (transcendentals dispatch via `simd.rs` / `simd_log_tanh.rs`).
 pub(super) fn try_unary_avx512(op: UnaryOp, x: &[f32], lx: &Layout) -> Option<Vec<f32>> {
-    if !has_avx512f() || lx.numel() < 16 {
+    if !has_avx512f() || !has_wide_inner_run(lx) {
         return None;
     }
     use UnaryOp::*;
@@ -455,7 +463,11 @@ pub(super) fn try_binary_avx512(
     b: &[f32],
     lb: &Layout,
 ) -> Option<Vec<f32>> {
-    if !has_avx512f() || la.numel() < 16 {
+    if !has_avx512f()
+        || la.numel() < 16
+        || (!la.is_contiguous() && la.dims().last().copied().unwrap_or(0) < 16)
+        || (!lb.is_contiguous() && lb.dims().last().copied().unwrap_or(0) < 16)
+    {
         return None;
     }
     macro_rules! go2 {

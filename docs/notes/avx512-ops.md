@@ -20,7 +20,12 @@ hot paths:
   - Single-pass fused 2×16-unrolled AVX-512F `AdaGN + FiLM + GELU` per-plane kernel
     (`((x - mean) * inv) * gain + bias`, optional `* (1 + scale) + shift`, then `gelu16`), eliminating the
     second memory pass over the activation buffer.
-  - 2×16-unrolled AVX-512F `AdaLN` modulation and `norm_apply_avx512_k` forward LayerNorm/RMSNorm kernels.
+  - 2×16-unrolled AVX-512F `AdaLN` modulation and `norm_apply_avx512_k` forward LayerNorm/RMSNorm kernels
+    (including a pure AVX-512F `K8 = 0x00FF` masked 8-lane FMA tail for `8..15` remainders so affine
+    `LayerNorm` stays bitwise identical to 8-wide AVX2+FMA).
+  - Short slices (`len < 16`), short non-contiguous inner runs (`< 16`), and small spatial planes
+    (`plane < 16` in `group_gelu`) fall through to the AVX2/two-pass path to avoid 512-bit stack-padding
+    overhead on tiny inputs.
 
 ## ISA Requirements and Runtime Dispatch
 
@@ -47,8 +52,10 @@ scalar twins:
   - All 13 `cpu::elementwise::` unit tests passed bit-for-bit (`avx512_transcendental_primitives_match_scalar_bit_for_bit`, `avx512_unary_and_binary_odd_lengths_and_extremes`, `inplace_simd`, `tests`).
   - All 6 `cpu::norm::` unit tests passed bit-for-bit (`conditioned::tests::*`, `norm::tests::*`).
   - `tests/avx512_ops.rs::avx512_matches_no_avx512_env_override` produced identical 128-bit IEEE-754 word
-    digests over all `894,016` fixture outputs (`f6944f784a21e04e:ef996e0cea06c59e`) between live AVX-512F
-    execution and `FOLO_NO_AVX512=1`.
+    digests over all `1,230,745` fixture outputs (`8257d9cd401a71a7:5f55218aa8d99f3b`) between live AVX-512F
+    execution and `FOLO_NO_AVX512=1` (including affine `LayerNorm` on `d = 24, 31, 127` and extreme `f32::MAX`
+    FMA edge cases, `RMSNorm`, non-contiguous short-row views, small-plane `group_norm_film_act`, comparisons,
+    and transcendental backward gradients).
 
 ## Verification & Colab Xeon Measurements
 
@@ -70,8 +77,9 @@ Measured with `RAYON_NUM_THREADS=1` on the identical `build_fixture()` workload 
 ### 2. Colab Xeon Host Baseline (`folo-build-2316` & `folo-onnx-2316`)
 
 Both live Colab CPU sessions (`folo-onnx-2316` and `folo-build-2316`) currently run on 2-vCPU Intel Xeon @
-2.20 GHz (Broadwell, AVX2+FMA, `hw_avx512f=false`), so both sessions exercise the clean runtime fallback to
-AVX2 with zero regression. To run a live wall-clock AVX-512F A/B on an AVX-512F Xeon or Zen 4/5 host:
+2.20 GHz (Broadwell, AVX2+FMA, `hw_avx512f=false`), so both sessions exercise the AVX2 fallback path.
+The table below records fallback baseline latencies on this branch (not a paired comparison against
+`origin/main`). To run a live wall-clock AVX-512F A/B on an AVX-512F Xeon or Zen 4/5 host:
 
 ```bash
 cargo bench -p folo-core --bench avx512_ops

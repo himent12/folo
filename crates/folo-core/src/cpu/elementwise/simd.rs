@@ -524,7 +524,7 @@ macro_rules! define_unary_slice {
         pub(crate) fn $pub_fn(x: &[f32], out: &mut [f32]) {
             debug_assert_eq!(x.len(), out.len());
             #[cfg(target_arch = "x86_64")]
-            if crate::cpu::elementwise::avx512_ops::has_avx512f() {
+            if x.len() >= 16 && crate::cpu::elementwise::avx512_ops::has_avx512f() {
                 #[target_feature(enable = "avx512f")]
                 fn avx512(x: &[f32], out: &mut [f32]) {
                     let (xt, ot) = crate::cpu::elementwise::avx512_ops::avx512_loop_1!(
@@ -562,7 +562,7 @@ macro_rules! define_bwd_slice {
             debug_assert_eq!(x.len(), g.len());
             debug_assert_eq!(x.len(), out.len());
             #[cfg(target_arch = "x86_64")]
-            if crate::cpu::elementwise::avx512_ops::has_avx512f() {
+            if x.len() >= 16 && crate::cpu::elementwise::avx512_ops::has_avx512f() {
                 #[target_feature(enable = "avx512f")]
                 fn avx512(x: &[f32], g: &[f32], out: &mut [f32]) {
                     let (xt, gt, ot) = crate::cpu::elementwise::avx512_ops::avx512_loop_2!(x, g, out, $vx16, $vg16 => $vexpr16);
@@ -590,7 +590,7 @@ macro_rules! define_bwd_slice {
         pub(crate) fn $pub_bc_fn(x: &[f32], $sg: f32, out: &mut [f32]) {
             debug_assert_eq!(x.len(), out.len());
             #[cfg(target_arch = "x86_64")]
-            if crate::cpu::elementwise::avx512_ops::has_avx512f() {
+            if x.len() >= 16 && crate::cpu::elementwise::avx512_ops::has_avx512f() {
                 #[target_feature(enable = "avx512f")]
                 fn avx512(x: &[f32], $sg: f32, out: &mut [f32]) {
                     let $vg16 = std::arch::x86_64::_mm512_set1_ps($sg);
@@ -679,7 +679,7 @@ macro_rules! define_bias_inplace {
     ($pub_fn:ident, $detect:ident, $feat:literal, $vec16:ident, $vec8:ident, $scalar:ident) => {
         pub(crate) fn $pub_fn(v: &mut [f32], bias: f32) {
             #[cfg(target_arch = "x86_64")]
-            if crate::cpu::elementwise::avx512_ops::has_avx512f() {
+            if v.len() >= 16 && crate::cpu::elementwise::avx512_ops::has_avx512f() {
                 #[target_feature(enable = "avx512f")]
                 fn avx512(v: &mut [f32], bias: f32) {
                     let b = std::arch::x86_64::_mm512_set1_ps(bias);
