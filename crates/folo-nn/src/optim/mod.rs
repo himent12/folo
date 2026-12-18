@@ -589,8 +589,9 @@ fn is_no_decay_scale(name: &str, t: &Tensor) -> bool {
 pub struct StandardGroups {
     /// Weights that get weight decay.
     pub decay: Vec<(String, Tensor)>,
-    /// Normalisation γ (`BatchNorm2d`, `GroupNorm`, `LayerNorm`, `RmsNorm`) and 1-D scale/gate parameters
-    /// (`gamma_id`, `alpha_raw`) with no weight decay.
+    /// Normalisation γ (`BatchNorm2d`, `GroupNorm`, `LayerNorm`, `RmsNorm`), 1-D scale/gate parameters
+    /// (`gamma_id`, `alpha_raw`), `ManifoldHyperConnect`/`DynamicRouter` routing biases and gates, and
+    /// `DiffMultiHeadAttention` `lambda_*` vectors with no weight decay.
     pub bn: Vec<(String, Tensor)>,
     /// Biases (normalisation β and layer biases).
     pub bias: Vec<(String, Tensor)>,
@@ -612,6 +613,19 @@ impl StandardGroups {
                 .or_else(|| any.downcast_ref::<crate::RmsNorm>().and_then(|m| m.weight.as_ref()));
             if let Some(w) = norm_w {
                 bn_ids.insert(w.id());
+            } else if let Some(mhc) = any.downcast_ref::<crate::ManifoldHyperConnect>() {
+                bn_ids.insert(mhc.res_bias.id());
+                bn_ids.insert(mhc.pre_bias.id());
+                bn_ids.insert(mhc.post_bias.id());
+            } else if let Some(dr) = any.downcast_ref::<crate::DynamicRouter>() {
+                bn_ids.insert(dr.alpha_res.id());
+                bn_ids.insert(dr.alpha_pre.id());
+                bn_ids.insert(dr.alpha_post.id());
+            } else if let Some(dmha) = any.downcast_ref::<crate::DiffMultiHeadAttention>() {
+                bn_ids.insert(dmha.lambda_q1.id());
+                bn_ids.insert(dmha.lambda_k1.id());
+                bn_ids.insert(dmha.lambda_q2.id());
+                bn_ids.insert(dmha.lambda_k2.id());
             } else if let Some(conv) = any.downcast_ref::<crate::Conv2d>() {
                 let c = conv.config();
                 if c.groups > 1 && c.groups == c.in_channels && c.groups == c.out_channels {

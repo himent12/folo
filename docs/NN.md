@@ -41,6 +41,9 @@ are normative, this one is the map.
 | `FiLM`, `AdaLNZero` | Zero-initialised conditioning projections: `FiLM` (`cond_dim → 2·C`) for AdaGN `modulate_4d`/`modulate_3d` (exact identity at init), and DiT-style `AdaLNZero` (`cond_dim → 6·D`) returning `AdaLNZeroMod` with `modulate` and `gate` helpers |
 | `RoPE`, `RoPE2d` | 1-D (`[B, H, N, D]`, `offset`) and 2-D spatial (`[B, H, h·w, D]`, independent Y/X halves) rotary embeddings storing `cos`/`sin` tables as registered `Buffer`s for upload-free GPU replay |
 | `MultiHeadAttention`, `KvCache` | Fused QKV self-attention (`MultiHeadAttentionConfig`: optional per-head QK-`RmsNorm` on by default, `bias`, `causal`, `out_zero_init`), `forward`, `forward_with` (1-D/2-D RoPE, additive `attn_mask`, incremental `KvCache` with `truncate` for branching rollouts), and `forward_2d` (`NCHW → NCHW`), AMP/`F16`-safe |
+| `DiffMultiHeadAttention` | Differential multi-head self-attention (`DiffMultiHeadAttentionConfig`): paired `(Q1, K1)` / `(Q2, K2)` subspaces with optional QK-`RmsNorm`, 1-D/2-D RoPE, causal/additive masking, reparameterised `λ = exp(clamp(λ_q1·λ_k1)) − exp(clamp(λ_q2·λ_k2)) + λ_init` (`diff_attn_lambda_init`), `O(N)` strict-`F32` `Tensor::flash_attn` inference fast path when unmasked with `v_head_dim % qk_head_dim == 0` and `qk_head_dim ≤ 1024` (query-tiled under `no_grad` otherwise; exact batched softmax during training), `F32` per-head `RmsNorm` (`subln`) scaled by `(1 − λ_init)`, and `forward_2d` |
+| `ManifoldHyperConnect`, `sinkhorn_birkhoff` | `N`-stream manifold-constrained hyper-connections (`ManifoldHyperConnectConfig`: static or input-conditioned `DynamicRouter`) over `[B, N, ...]`, `[B, N, T, D]`, and `[B, N, C, H, W]`: projects `H_res` onto the Birkhoff polytope via differentiable `F32` fused `log_softmax` Sinkhorn–Knopp with exact deficit outer-product completion (`sinkhorn_birkhoff`, exact unit row/column sums, exact mean conservation, `‖H_res‖₂ ≤ 1`, non-increasing L2 energy), convex `softmax` read weights `H_pre`, zero-initialised bounded write weights `H_post`, and step-0 residual identity (`H_res ≈ I_N`, `H_post = 0`) |
+| `LoopedStepModulator` | Weight-shared recurrent-depth step conditioning (`step_embed[k] → SiLU → Linear → (gamma_k, beta_k)` zero-initialised): modulates `[B, C, H, W]` (`modulate_4d`) or `[B, T, D]` (`modulate_3d`) as `x * (1 + gamma_k) + beta_k` with exact step-0 identity and upload-free on-device step slicing |
 | `GRUCell`, `NormGRUCell` | Standard PyTorch-equation `GRUCell` (`ih`, `hh`) and DreamerV3-style `LayerNorm`-stabilised `NormGRUCell` (`proj`, `norm`, default `update_bias = -1.0`) for RSSM / recurrent world models |
 
 `RunningStats` (`layers/batchnorm/stats.rs`, alongside `mod.rs`, `cpu.rs`, and `tests.rs` in the split
@@ -67,8 +70,9 @@ is reproducible everywhere. Head priors (MODEL.md §6.5): `BOX_BIAS_PRIOR = 2.0`
 - `ParamGroup`: name, `(name, tensor)` list, base LR / momentum (μ or β1) / weight decay / Nesterov / β2 / ε, plus
   the current `lr` and `momentum` the schedule writes.
 - `StandardGroups::from_module(model)` splits MODEL.md §8.2's `decay` (weights), `bn` (normalisation γ for
-  `BatchNorm2d`, `GroupNorm`, `LayerNorm`, `RmsNorm` plus 1-D no-decay scale/gate parameters `gamma_id` and
-  `alpha_raw` used by FOLO v2-Iso) and `bias` (every `*.bias`) groups;
+  `BatchNorm2d`, `GroupNorm`, `LayerNorm`, `RmsNorm`, 1-D no-decay scale/gate parameters `gamma_id` and
+  `alpha_raw` used by FOLO v2-Iso, `ManifoldHyperConnect` / `DynamicRouter` routing biases and gates, and
+  `DiffMultiHeadAttention` `lambda_*` vectors) and `bias` (every `*.bias`) groups;
   `into_groups(lr, momentum, wd)` gives decay to `decay` only.
 - `Sgd`: L2 (coupled) decay, `buf = μ·buf + g` (zero-initialised, so the first step is `buf = g`), Nesterov
   `p −= lr·(g + μ·buf)`. `AdamW`: decoupled decay `p *= 1 − lr·wd`, bias-corrected moments with per-parameter step

@@ -54,12 +54,14 @@ pub use ema::{
 pub use error::{Error, Result};
 pub use layers::{
     Activation, AdaLNZero, AdaLNZeroMod, BN_EPS, BN_MOMENTUM, BatchNorm2d, Concat, Conv2d, Conv2dConfig,
-    ConvBnAct, DEFAULT_MAX_PERIOD, DEFAULT_NORM_GRU_UPDATE_BIAS, EMBEDDING_INIT_STD, Embedding, FiLM,
-    GROUP_NORM_EPS, GRUCell, GroupNorm, Identity, KvCache, LAYER_NORM_EPS, LayerNorm, Linear,
-    LiveFiniteCheck, MaxPool2d, ModuleList, MultiHeadAttention, MultiHeadAttentionConfig, NoBnStatsGuard,
-    NormGRUCell, PixelShuffle, PixelUnshuffle, RMS_NORM_EPS, ROPE_DEFAULT_BASE, RmsNorm, RoPE, RoPE2d,
-    RunningStats, Sequential, SinusoidalTimeEmbedding, Upsample, fuse_conv_bn, is_bn_stats_update_enabled,
-    no_bn_stats_update,
+    ConvBnAct, DEFAULT_MAX_PERIOD, DEFAULT_MHC_DIAG_INIT, DEFAULT_NORM_GRU_UPDATE_BIAS,
+    DEFAULT_SINKHORN_ITERS, DIFF_ATTN_LAMBDA_STD, DiffMultiHeadAttention, DiffMultiHeadAttentionConfig,
+    DynamicRouter, EMBEDDING_INIT_STD, Embedding, FiLM, GROUP_NORM_EPS, GRUCell, GroupNorm, Identity,
+    KvCache, LAYER_NORM_EPS, LayerNorm, Linear, LiveFiniteCheck, LoopedStepModulator, ManifoldHyperConnect,
+    ManifoldHyperConnectConfig, MaxPool2d, ModuleList, MultiHeadAttention, MultiHeadAttentionConfig,
+    NoBnStatsGuard, NormGRUCell, PixelShuffle, PixelUnshuffle, RMS_NORM_EPS, ROPE_DEFAULT_BASE, RmsNorm,
+    RoPE, RoPE2d, RoutingWeights, RunningStats, Sequential, SinusoidalTimeEmbedding, Upsample,
+    diff_attn_lambda_init, fuse_conv_bn, is_bn_stats_update_enabled, no_bn_stats_update, sinkhorn_birkhoff,
 };
 pub use module::{Forward, Layer, Mode, Module, NamedTensor, TensorKind, checkpoint_module};
 pub use sched::{
