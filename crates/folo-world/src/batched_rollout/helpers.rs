@@ -585,7 +585,9 @@ pub(crate) fn run_planned_rollout_step<W: WorldModel>(
         sched_tag,
         sched_param_bits,
         canonical_f32_bits(cfg.cfg_rescale) as u64,
-        u64::from(cfg.deterministic_init) | (u64::from(cfg.antithetic_mean) << 1),
+        u64::from(cfg.deterministic_init)
+            | (u64::from(cfg.antithetic_mean) << 1)
+            | (crate::model::fused_ops::plan_key_bits() << 2),
         context_len as u64,
         u64::from(has_rd),
         u64::from(use_history),

@@ -6,7 +6,7 @@
 //! differentiable `folo-nn` implementation during training/autograd, on CPU, on constrained adapters,
 //! or when `FOLO_NO_FUSED_WORLD_OPS=1` is set for paired A/B benchmarking.
 
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::cell::Cell;
 
 use folo_core::{DType, NormAct, Tensor, is_grad_enabled};
 use folo_nn::{DiffMultiHeadAttention, Forward, GroupNorm, MultiHeadAttention, RoPE2d};
@@ -14,11 +14,13 @@ use folo_nn::{DiffMultiHeadAttention, Forward, GroupNorm, MultiHeadAttention, Ro
 use super::match_dtype;
 use crate::error::{Result, WorldError};
 
-/// Runtime override for fused world ops: `0` = inherit env, `1` = disabled, `2` = enabled.
-static FUSED_WORLD_OPS_OVERRIDE: AtomicU8 = AtomicU8::new(0);
-/// Runtime override to force `folo_gpu::qk_rmsnorm_rope2d` on standard `MultiHeadAttention` even on
-/// adapters with `max_storage_buffers >= 10` (for parity and `ForwardPlans` tests): `0` = auto, `1` = force.
-static FORCE_MHA_QK_ROPE_OVERRIDE: AtomicU8 = AtomicU8::new(0);
+thread_local! {
+    /// Thread-local runtime override for fused world ops: `0` = inherit env, `1` = disabled, `2` = enabled.
+    static FUSED_WORLD_OPS_OVERRIDE: Cell<u8> = const { Cell::new(0) };
+    /// Thread-local override to force `folo_gpu::qk_rmsnorm_rope2d` on standard `MultiHeadAttention` even on
+    /// adapters with `max_storage_buffers >= 10` (for parity and `ForwardPlans` tests): `0` = auto, `1` = force.
+    static FORCE_MHA_QK_ROPE_OVERRIDE: Cell<u8> = const { Cell::new(0) };
+}
 
 /// Maximum per-subspace head dimension supported natively by `Tensor::flash_attn`.
 const FLASH_ATTN_MAX_HEAD_DIM: usize = 1024;
@@ -40,14 +42,27 @@ fn env_fused_world_ops_disabled() -> bool {
 /// Whether WebGPU-portable fused GPU world ops (`adagn_act`, `qk_rmsnorm_rope2d`) are enabled.
 #[inline]
 pub(crate) fn fused_world_ops_enabled() -> bool {
-    match FUSED_WORLD_OPS_OVERRIDE.load(Ordering::Relaxed) {
+    match FUSED_WORLD_OPS_OVERRIDE.with(Cell::get) {
         1 => false,
         2 => true,
         _ => !env_fused_world_ops_disabled(),
     }
 }
 
-/// Override fused world ops (`Some(true)` force-enable, `Some(false)` force-disable, `None` restore env).
+#[inline]
+fn force_mha_qk_rope() -> bool {
+    FORCE_MHA_QK_ROPE_OVERRIDE.with(Cell::get) != 0
+}
+
+/// Compact 2-bit routing state folded into `ForwardPlans` keys so toggling fused-op overrides never
+/// replays a stale plan captured under a different routing mode.
+#[inline]
+pub(crate) fn plan_key_bits() -> u64 {
+    u64::from(fused_world_ops_enabled()) | (u64::from(force_mha_qk_rope()) << 1)
+}
+
+/// Override fused world ops on the current thread (`Some(true)` force-enable, `Some(false)` force-disable,
+/// `None` restore env).
 ///
 /// Intended for paired in-process A/B benchmarks and parity tests without mutating process env vars.
 #[doc(hidden)]
@@ -57,14 +72,15 @@ pub fn set_fused_world_ops_override(enabled: Option<bool>) {
         Some(false) => 1,
         Some(true) => 2,
     };
-    FUSED_WORLD_OPS_OVERRIDE.store(v, Ordering::Relaxed);
+    FUSED_WORLD_OPS_OVERRIDE.with(|c| c.set(v));
 }
 
-/// Force standard `MultiHeadAttention` to route through `folo_gpu::qk_rmsnorm_rope2d` even on adapters
-/// with `>= 10` storage slots (used by GPU parity and `ForwardPlans` replay tests).
+/// Force standard `MultiHeadAttention` on the current thread to route through
+/// `folo_gpu::qk_rmsnorm_rope2d` even on adapters with `>= 10` storage slots (used by GPU parity and
+/// `ForwardPlans` replay tests).
 #[doc(hidden)]
 pub fn set_force_mha_qk_rope_override(force: bool) {
-    FORCE_MHA_QK_ROPE_OVERRIDE.store(u8::from(force), Ordering::Relaxed);
+    FORCE_MHA_QK_ROPE_OVERRIDE.with(|c| c.set(u8::from(force)));
 }
 
 /// Run `GroupNorm` + optional AdaGN/FiLM + optional activation (`None`, `Gelu`, `Silu`).
@@ -225,7 +241,7 @@ fn try_gpu_mha_qk_rope2d(
         return Ok(None);
     };
     let max_bufs = ctx.caps().max_storage_buffers;
-    let force = FORCE_MHA_QK_ROPE_OVERRIDE.load(Ordering::Relaxed) != 0;
+    let force = force_mha_qk_rope();
     // Prefer 1-dispatch packed `qkv_qk_norm_rope2d` when `max_storage_buffers >= 10` unless forced;
     // use 7-buffer WebGPU-portable `folo_gpu::qk_rmsnorm_rope2d` on 7..=9 buffer adapters.
     if max_bufs < 7 || (max_bufs >= 10 && !force) {
@@ -250,7 +266,9 @@ fn try_gpu_mha_qk_rope2d(
         return Ok(None);
     }
     let has_f16 = ctx.caps().shader_f16;
-    if !rope2d_tables_gpu_ok(rope2d, dev, has_f16)
+    if !gpu_float_ok(x.dtype(), has_f16)
+        || attn.qkv.weight.device() != dev
+        || !rope2d_tables_gpu_ok(rope2d, dev, has_f16)
         || !opt_weight_gpu_ok(qn.weight.as_ref(), dev, has_f16)
         || !opt_weight_gpu_ok(kn.weight.as_ref(), dev, has_f16)
     {
@@ -356,7 +374,9 @@ fn try_gpu_diff_attn_qk_rope2d(
         return Ok(None);
     }
     let has_f16 = ctx.caps().shader_f16;
-    if !rope2d_tables_gpu_ok(rope2d, dev, has_f16)
+    if !gpu_float_ok(x.dtype(), has_f16)
+        || attn.qkv.weight.device() != dev
+        || !rope2d_tables_gpu_ok(rope2d, dev, has_f16)
         || !opt_weight_gpu_ok(qn.weight.as_ref(), dev, has_f16)
         || !opt_weight_gpu_ok(kn.weight.as_ref(), dev, has_f16)
     {

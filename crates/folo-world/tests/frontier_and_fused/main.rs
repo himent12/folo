@@ -52,6 +52,14 @@ fn dit_frontier_config_serde_backward_compat_and_validation() {
     assert!(!base.same_architecture(&base.clone().with_mhc_streams(2)));
     assert!(!base.same_architecture(&base.clone().with_loop_steps(2)));
 
+    // Invalid `loop_steps = 0` must survive serde round-trip (not silently default to 1) and fail validation.
+    let bad_zero_loop = base.clone().with_loop_steps(0);
+    let bad_zero_json = serde_json::to_string(&bad_zero_loop).unwrap();
+    assert!(bad_zero_json.contains("\"loop_steps\":0"), "expected loop_steps:0 in {bad_zero_json}");
+    let bad_zero_rt: DiTWorldConfig = serde_json::from_str(&bad_zero_json).unwrap();
+    assert_eq!(bad_zero_rt.loop_steps, 0);
+    assert!(bad_zero_rt.validate().is_err());
+
     // Validation bounds: mhc_streams in {0} U 2..=8, loop_steps in 1..=8, diff_attn head_dim % 8 == 0.
     for bad in [
         base.clone().with_mhc_streams(1),

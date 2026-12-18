@@ -230,7 +230,7 @@ impl DiTBlock {
         grid_h: usize,
         grid_w: usize,
     ) -> Result<Tensor> {
-        if self.mhc_attn.is_some() {
+        if self.mhc_attn.is_some() || self.mhc_mlp.is_some() {
             return Err(WorldError::Invalid(
                 "DiTBlock::forward called on mHC-enabled block; use forward_streams on [B, S, N, D]".into(),
             ));

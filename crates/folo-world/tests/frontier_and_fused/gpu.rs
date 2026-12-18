@@ -7,8 +7,9 @@ use folo_data::world::Action;
 use folo_nn::{Module, RoPE2d};
 use folo_world::model::{set_force_mha_qk_rope_override, set_fused_world_ops_override};
 use folo_world::{
-    AdaGnResBlock, DiTBlock, DiTWorldModel, FlowObjective, FlowObjectiveConfig, FlowWorldModel, OdeSolver,
-    RolloutEngine, SampleConfig, WorldActionConfig, WorldModel, WorldModelConfig, WorldScale,
+    AdaGnResBlock, BottleneckAttnBlock, DiTBlock, DiTWorldModel, FlowObjective, FlowObjectiveConfig,
+    FlowWorldModel, OdeSolver, RolloutEngine, SampleConfig, WorldActionConfig, WorldModel, WorldModelConfig,
+    WorldScale, WorldVae, WorldVaeConfig,
 };
 
 use crate::common::{
@@ -335,6 +336,62 @@ fn gpu_fused_qk_rmsnorm_rope2d_dit_and_mha_parity_trace_and_plans() {
         snaps.push(outs[0].to_vec::<f32>().unwrap());
     }
     assert!(plans.replays() >= 2 && snaps[0] == snaps[3], "DiT ForwardPlans bit-identical replay failed");
+
+    // Non-square (grid_h = 3 != grid_w = 5) fused-vs-unfused parity for DiTBlock (diff_attn) and
+    // BottleneckAttnBlock (forced qk_rmsnorm_rope2d), plus WorldVae fused adagn_act parity.
+    let (gh_ns, gw_ns) = (3usize, 5usize);
+    let mut ns_block = DiTBlock::new_configured(32, 32, 2, 64, true, 0, 0, &mut Rng::seed(701)).unwrap();
+    perturb_layers(&ns_block, 704, 0.1, &["adaln.proj."]);
+    ns_block.to_device(dev).unwrap();
+    ns_block.eval();
+    let mut rope_diff_ns = RoPE2d::new(8, 8, 8).unwrap();
+    rope_diff_ns.to_device(dev).unwrap();
+    let x_ns = Tensor::randn([2, gh_ns * gw_ns, 32], 0.0, 0.5, &mut rng).to_device(dev).unwrap();
+    let c_ns = Tensor::randn([2, 32], 0.0, 0.5, &mut rng).to_device(dev).unwrap();
+    set_fused_world_ops_override(Some(false));
+    let y_diff_u = ns_block.forward(&x_ns, &c_ns, &rope_diff_ns, gh_ns, gw_ns).unwrap();
+    set_fused_world_ops_override(Some(true));
+    let y_diff_f = ns_block.forward(&x_ns, &c_ns, &rope_diff_ns, gh_ns, gw_ns).unwrap();
+    assert!(
+        max_abs_diff(&y_diff_f, &y_diff_u) <= 1e-4,
+        "non-square DiTBlock diff_attn qk_rmsnorm_rope2d parity failed"
+    );
+
+    let mut bn = BottleneckAttnBlock::new(32, 2, 8, &mut Rng::seed(702)).unwrap();
+    bn.to_device(dev).unwrap();
+    bn.eval();
+    let mut rope_bn_ns = RoPE2d::new(16, 8, 8).unwrap();
+    rope_bn_ns.to_device(dev).unwrap();
+    let x_bn = Tensor::randn([2, 32, gh_ns, gw_ns], 0.0, 0.5, &mut rng).to_device(dev).unwrap();
+    set_force_mha_qk_rope_override(false);
+    set_fused_world_ops_override(Some(false));
+    let y_bn_u = bn.forward(&x_bn, &rope_bn_ns).unwrap();
+    set_fused_world_ops_override(Some(true));
+    set_force_mha_qk_rope_override(true);
+    let y_bn_f = bn.forward(&x_bn, &rope_bn_ns).unwrap();
+    set_force_mha_qk_rope_override(false);
+    assert!(
+        max_abs_diff(&y_bn_f, &y_bn_u) <= 1e-4,
+        "non-square BottleneckAttnBlock qk_rmsnorm_rope2d parity failed"
+    );
+
+    let mut vae_cfg = WorldVaeConfig::new(4, 4);
+    vae_cfg.base_channels = 16;
+    vae_cfg.groups = 4;
+    let mut vae = WorldVae::new(vae_cfg, &mut Rng::seed(703)).unwrap();
+    vae.to_device(dev).unwrap();
+    vae.eval();
+    let rgb =
+        Tensor::randn([2, 3, 16, 16], 0.5, 0.2, &mut rng).clamp(0.0, 1.0).unwrap().to_device(dev).unwrap();
+    set_fused_world_ops_override(Some(false));
+    let (mu_u, lv_u) = vae.encode_dist(&rgb).unwrap();
+    let dec_u = vae.decode_unscaled(&mu_u).unwrap();
+    set_fused_world_ops_override(Some(true));
+    let (mu_f, lv_f) = vae.encode_dist(&rgb).unwrap();
+    let dec_f = vae.decode_unscaled(&mu_f).unwrap();
+    assert!(max_abs_diff(&mu_f, &mu_u) <= 1e-4, "WorldVae encode mu adagn_act parity failed");
+    assert!(max_abs_diff(&lv_f, &lv_u) <= 1e-4, "WorldVae encode logvar adagn_act parity failed");
+    assert!(max_abs_diff(&dec_f, &dec_u) <= 1e-4, "WorldVae decode adagn_act parity failed");
 }
 
 #[test]
@@ -371,13 +428,26 @@ fn gpu_dit_frontier_all_features_parity_amp_and_rollout_plans() {
         &mut rng,
     );
 
-    // 2. RolloutEngine ForwardPlans replay on GPU (F32).
+    // 2. RolloutEngine ForwardPlans replay on GPU (F32), including mode-toggle plan-key isolation.
+    let _guard = FusedGuard;
+    set_fused_world_ops_override(Some(true));
     let mut eng = RolloutEngine::new(gpu_model, SampleConfig::new(OdeSolver::Euler, 2), 91).unwrap();
     eng.reset_frames(&[synth_image(16, 16, 1), synth_image(16, 16, 2)], Some(91)).unwrap();
     for a in [Action::Discrete(0), Action::Discrete(1), Action::Discrete(2), Action::Discrete(3)] {
         assert!(f32s(&eng.step(&a).unwrap().frame).iter().all(|v| v.is_finite()));
     }
-    assert!(eng.plan_replays() >= 2, "frontier DiT F32 refusal={:?}", eng.plan_refusal());
+    let replays_fused = eng.plan_replays();
+    assert!(replays_fused >= 2, "frontier DiT F32 refusal={:?}", eng.plan_refusal());
+    // Toggling fused-ops override must miss the previous plan slot (not replay stale fused ops),
+    // then warm/capture and replay its own plan slot.
+    set_fused_world_ops_override(Some(false));
+    let _ = eng.step(&Action::Discrete(0)).unwrap();
+    assert_eq!(eng.plan_replays(), replays_fused, "toggling fused-ops override must not replay stale plan");
+    for a in [Action::Discrete(1), Action::Discrete(2), Action::Discrete(3)] {
+        let _ = eng.step(&a).unwrap();
+    }
+    assert!(eng.plan_replays() > replays_fused, "new override mode should cache and replay its own plan");
+    set_fused_world_ops_override(None);
 
     // 3. F16 rollout replay + AMP training step on GPU.
     let Some(_) = gpu_f16() else { return };
