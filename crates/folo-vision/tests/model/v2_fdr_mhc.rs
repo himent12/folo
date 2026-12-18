@@ -417,9 +417,12 @@ fn review_regressions_birkhoff_fdr_stal_golsd_w2_serde_and_same_seed_identity() 
     use folo_vision::model::v2::{fdr_summary, sinkhorn_knopp_3x3};
     use folo_vision::nms::NmsKind;
 
-    // 1. Saturated rank-1 logits `[[1000, 0, 0]; 3]` still produce exact doubly-stochastic H with ||H||_2 <= 1.
+    // 1. Saturated rank-1 logits `[[1000, 0, 0]; 3]` still produce exact doubly-stochastic H with ||H||_2 <= 1,
+    //    and stay F32/finite under active `with_autocast(true, ...)`.
     let sat = Tensor::from_slice(&[1000.0f32, 0.0, 0.0, 1000.0, 0.0, 0.0, 1000.0, 0.0, 0.0], [3, 3]).unwrap();
-    let h = sinkhorn_knopp_3x3(&sat).unwrap().to_vec::<f32>().unwrap();
+    let h_t = folo_core::with_autocast(true, || sinkhorn_knopp_3x3(&sat)).unwrap();
+    assert_eq!(h_t.dtype(), folo_core::DType::F32);
+    let h = h_t.to_vec::<f32>().unwrap();
     assert!(h.iter().all(|v| v.is_finite() && *v >= -1e-6));
     for r in 0..3 {
         let rs: f32 = (0..3).map(|c| h[r * 3 + c]).sum();
@@ -474,12 +477,14 @@ fn review_regressions_birkhoff_fdr_stal_golsd_w2_serde_and_same_seed_identity() 
     assert!(def_json["loss"].get("golsd_temp").is_none());
     assert!(def_json["loss"]["tal"].get("stal_min_px").is_none());
 
-    // 6. GO-LSD rejects overflowing temperatures (e.g. 1e20) in both config and loss entry points.
-    let bad_loss = LossConfig { golsd_temp: 1e20, ..LossConfig::default() };
-    assert!(bad_loss.validate_params().is_err());
-    let z = Tensor::zeros([1, 16, 2]);
-    let m = Tensor::ones([1, 2]);
-    assert!(go_lsd_loss(&z, &z, &m, 1e20).is_err());
+    // 6. GO-LSD rejects overflowing (`1e20`) and subnormal (`1e-40`) temperatures in both config and loss entry points.
+    for bad_t in [1e20f32, 1e-40f32] {
+        let bad_loss = LossConfig { golsd_temp: bad_t, ..LossConfig::default() };
+        assert!(bad_loss.validate_params().is_err(), "expected validate_params err for temp={bad_t}");
+        let z = Tensor::zeros([1, 16, 2]);
+        let m = Tensor::ones([1, 2]);
+        assert!(go_lsd_loss(&z, &z, &m, bad_t).is_err(), "expected go_lsd_loss err for temp={bad_t}");
+    }
 
     // 7. STAL rejects NaN / zero-area / inverted GT boxes and transfers 2 matches when large GT owns 3 anchors.
     let pts = [[4.0, 4.0], [12.0, 4.0], [20.0, 4.0]];
@@ -519,6 +524,50 @@ fn review_regressions_birkhoff_fdr_stal_golsd_w2_serde_and_same_seed_identity() 
         (1, 2),
         "tiny GT should receive full 2-match guarantee while large keeps 1"
     );
+
+    // 7b. STAL checks unassigned anchors beyond `probe_k` before last-resort stealing from a `min_k` small donor.
+    let pts10: Vec<[f32; 2]> = (0..10).map(|i| [4.0 + i as f32 * 8.0, 4.0]).collect();
+    let pds10: Vec<Xyxy> = (0..10)
+        .map(|i| {
+            let x = 4.0 + i as f32 * 8.0;
+            Xyxy::new(x - 2.0, 2.0, x + 2.0, 6.0)
+        })
+        .collect();
+    // 5 small GTs: g0..g3 cover pairs (0,1), (2,3), (4,5), (6,7) cleanly; g4 sits near anchor 0
+    // (losing conflicts inside `probe_k = 8`) while anchors 8 and 9 remain unassigned.
+    let gts5 = [
+        Xyxy::new(2.0, 2.0, 14.0, 6.0),
+        Xyxy::new(18.0, 2.0, 30.0, 6.0),
+        Xyxy::new(34.0, 2.0, 46.0, 6.0),
+        Xyxy::new(50.0, 2.0, 62.0, 6.0),
+        Xyxy::new(3.0, 2.5, 5.0, 5.5),
+    ];
+    let mut scores10 = vec![0.01f32; 10 * 5];
+    for g in 0..4 {
+        scores10[(2 * g) * 5 + g] = 0.99;
+        scores10[(2 * g + 1) * 5 + g] = 0.99;
+    }
+    let wide_asg = assign(&scores10, 5, &pds10, &pts10, &gts5, &[0, 1, 2, 3, 4], &tal);
+    let counts5: Vec<usize> = (0..5)
+        .map(|g| {
+            wide_asg.fg_mask.iter().enumerate().filter(|&(i, &f)| f && wide_asg.target_gt[i] == g).count()
+        })
+        .collect();
+    assert_eq!(
+        counts5,
+        vec![2, 2, 2, 2, 2],
+        "g4 must take free anchors 8..9 instead of robbing g0 below min_k"
+    );
+
+    // 7c. BirkhoffNeckMix::forward stays finite under active `with_autocast(true, ...)`.
+    let mhc_amp = next.neck.mhc_mix.as_ref().unwrap();
+    let amp_in = [
+        Tensor::zeros([1, mhc_amp.channels[0], 4, 4]),
+        Tensor::zeros([1, mhc_amp.channels[1], 2, 2]),
+        Tensor::zeros([1, mhc_amp.channels[2], 1, 1]),
+    ];
+    let amp_out = folo_core::with_autocast(true, || mhc_amp.forward(amp_in)).unwrap();
+    assert!(amp_out.iter().all(|t| f32s(t).iter().all(|v| v.is_finite())));
 
     // 8. W2 barycenter handles huge finite weights (f64::MAX / 2) without overflow, and Soft-NMS rejects W2.
     let bx1 = Xyxy::new(90.0, 90.0, 110.0, 110.0);

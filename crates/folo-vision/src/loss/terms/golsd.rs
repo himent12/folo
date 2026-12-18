@@ -25,7 +25,7 @@ pub const GOLSD_MAX_TEMP: f32 = 1e6;
 /// and [`go_lsd_loss_for_assignment`].
 #[inline]
 pub(crate) fn is_valid_golsd_temp(temp: f32) -> bool {
-    temp.is_finite() && temp > 0.0 && temp <= GOLSD_MAX_TEMP
+    temp.is_finite() && temp > 0.0 && temp <= GOLSD_MAX_TEMP && (1.0 / temp).is_finite()
 }
 
 fn invalid(msg: impl Into<String>) -> Error {

@@ -47,29 +47,31 @@ pub fn sinkhorn_knopp_3x3(logits: &Tensor) -> Result<Tensor> {
             logits.dims()
         )));
     }
-    let l = to_f32_if_needed(logits.clone())?;
-    let mut m = l.softmax(1)?;
-    for _ in 0..SINKHORN_STEPS {
-        let col_sum = m.sum(0, true)?.add_scalar(SINKHORN_EPS)?;
-        m = m.div(&col_sum)?;
-        let row_sum = m.sum(1, true)?.add_scalar(SINKHORN_EPS)?;
-        m = m.div(&row_sum)?;
-    }
-    // Exact differentiable Birkhoff marginal completion: cap row/column sums at 1 and fill any
-    // remaining nonnegative marginal deficit via a rank-1 outer product so H >= 0, H 1 = 1,
-    // H^T 1 = 1, and ||H||_2 <= 1 hold even for saturated/rank-deficient logit matrices.
-    let one = Tensor::full_with([1, 1], 1.0, DType::F32, m.device())?;
-    let row_s = m.sum(1, true)?;
-    let row_cap = row_s.gt_scalar(1.0)?.where_cond(&row_s, &one)?;
-    m = m.div(&row_cap)?;
-    let col_s = m.sum(0, true)?;
-    let col_cap = col_s.gt_scalar(1.0)?.where_cond(&col_s, &one)?;
-    m = m.div(&col_cap)?;
-    let u = one.sub(&m.sum(1, true)?)?.relu()?;
-    let v = one.sub(&m.sum(0, true)?)?.relu()?;
-    let s = u.sum_all()?.add_scalar(1e-12)?;
-    m = m.add(&u.matmul(&v)?.div(&s)?)?;
-    Ok(m)
+    folo_core::with_autocast(false, || -> Result<Tensor> {
+        let l = to_f32_if_needed(logits.clone())?;
+        let mut m = l.softmax(1)?;
+        for _ in 0..SINKHORN_STEPS {
+            let col_sum = m.sum(0, true)?.add_scalar(SINKHORN_EPS)?;
+            m = m.div(&col_sum)?;
+            let row_sum = m.sum(1, true)?.add_scalar(SINKHORN_EPS)?;
+            m = m.div(&row_sum)?;
+        }
+        // Exact differentiable Birkhoff marginal completion: cap row/column sums at 1 and fill any
+        // remaining nonnegative marginal deficit via a rank-1 outer product so H >= 0, H 1 = 1,
+        // H^T 1 = 1, and ||H||_2 <= 1 hold even for saturated/rank-deficient logit matrices.
+        let one = Tensor::full_with([1, 1], 1.0, DType::F32, m.device())?;
+        let row_s = m.sum(1, true)?;
+        let row_cap = row_s.gt_scalar(1.0)?.where_cond(&row_s, &one)?;
+        m = m.div(&row_cap)?;
+        let col_s = m.sum(0, true)?;
+        let col_cap = col_s.gt_scalar(1.0)?.where_cond(&col_s, &one)?;
+        m = m.div(&col_cap)?;
+        let u = one.sub(&m.sum(1, true)?)?.relu()?;
+        let v = one.sub(&m.sum(0, true)?)?.relu()?;
+        let s = u.sum_all()?.add_scalar(1e-12)?;
+        m = m.add(&u.mul(&v)?.div(&s)?)?;
+        Ok(m)
+    })
 }
 
 /// Birkhoff doubly-stochastic multi-scale context mixer over `{P3, P4, P5}` head inputs.

@@ -360,6 +360,7 @@ pub(crate) fn apply_stal_fallback(
     let fill_from_cands = |g: usize,
                            gt: &Xyxy,
                            cands: &[u32],
+                           allow_last_resort: bool,
                            resolved: &mut Vec<ResolvedPositive>,
                            gt_counts: &mut [usize],
                            owner_slot: &mut [usize],
@@ -379,7 +380,8 @@ pub(crate) fn apply_stal_fallback(
             }
         }
         // 2. Fill remaining deficit by transferring nearest anchors from donors above their minimum
-        //    match count (non-small donors >= 2, small donors > min_k, then if still 0 any donor >= 2).
+        //    match count (non-small donors >= 2, small donors > min_k, then if still 0 and
+        //    `allow_last_resort` any donor >= 2 so unassigned anchors outside `probe_k` are tried first).
         while gt_counts[g] < min_k {
             let pick_steal = |mode: u8| {
                 cands.iter().copied().find(|&a| {
@@ -395,7 +397,7 @@ pub(crate) fn apply_stal_fallback(
                     match mode {
                         0 => !og_small && gt_counts[og] > 1,
                         1 => og_small && gt_counts[og] > min_k,
-                        _ => gt_counts[g] == 0 && gt_counts[og] > 1,
+                        _ => allow_last_resort && gt_counts[g] == 0 && gt_counts[og] > 1,
                     }
                 })
             };
@@ -417,10 +419,28 @@ pub(crate) fn apply_stal_fallback(
             continue;
         }
         let cands = nearest_for_gt(g, probe_k);
-        fill_from_cands(g, gt, &cands, resolved, &mut gt_counts, &mut owner_slot, &mut changed);
+        fill_from_cands(
+            g,
+            gt,
+            &cands,
+            probe_k == n_a,
+            resolved,
+            &mut gt_counts,
+            &mut owner_slot,
+            &mut changed,
+        );
         if gt_counts[g] < min_k && probe_k < n_a {
             let wide_cands = nearest_for_gt(g, n_a);
-            fill_from_cands(g, gt, &wide_cands, resolved, &mut gt_counts, &mut owner_slot, &mut changed);
+            fill_from_cands(
+                g,
+                gt,
+                &wide_cands,
+                true,
+                resolved,
+                &mut gt_counts,
+                &mut owner_slot,
+                &mut changed,
+            );
         }
     }
     if changed {
