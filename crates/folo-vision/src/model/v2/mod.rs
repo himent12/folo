@@ -43,6 +43,7 @@ pub use fdr::{FdrStepFilm, LoopedFdrHead, fdr_summary};
 pub use head::{
     BoxBranchV2, ClsBranchV2, CrossKdFeatures, HeadLevelV2, LazyAlignHead, O2oClsLevel, PeakSuppress,
 };
+pub(crate) use iou::fuse_decoded_iou_ca;
 pub use iou::{DEFAULT_IOU_FUSION_ALPHA, fuse_cls_iou_scores, iou_quality_loss};
 pub use mhc::{BirkhoffNeckMix, SINKHORN_STEPS, sinkhorn_knopp_3x3};
 pub use stage2::Stage2V2;

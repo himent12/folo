@@ -17,7 +17,7 @@ use crate::eval::{ThresholdCalibration, validate_per_class_conf};
 #[cfg(test)]
 use crate::fusion::BoxFusion;
 use crate::metrics::{EvalConfig, EvalReport, Evaluator, Truth};
-use crate::model::v2::{DEFAULT_IOU_FUSION_ALPHA, FoloV2Model, fuse_cls_iou_scores};
+use crate::model::v2::{DEFAULT_IOU_FUSION_ALPHA, FoloV2Model, fuse_cls_iou_scores, fuse_decoded_iou_ca};
 use crate::model::{Detector, DetectorOutput, DflAux, DflAuxOutputs, FoloModel, HeadMode};
 use crate::nms::{Detection, DflInputs, NmsConfig};
 
@@ -502,10 +502,29 @@ fn validate_views(
                     && iou_raw.dims() == [output.batch(), 1, a]
                 {
                     let _g = folo_core::no_grad();
-                    Outputs::DeviceIou {
-                        decoded: output.decoded_on_device()?,
-                        iou_raw: iou_raw.to_dtype(DType::F32)?,
-                        anchors: a,
+                    let decoded_ba = output.decoded_on_device()?;
+                    if let Some(cap) = cap
+                        && cfg.iou_alpha == DEFAULT_IOU_FUSION_ALPHA
+                        && !cfg.nms.conf_inclusive
+                        && mode == HeadMode::O2m
+                        && pairs_apply(&cfg.nms)
+                        && cfg.nms.candidate_conf() > f32::MIN_POSITIVE.sqrt()
+                        && folo_gpu::detect::supported(device)
+                    {
+                        let decoded = fuse_decoded_iou_ca(&decoded_ba, iou_raw, nc)?;
+                        let pairs = folo_gpu::detect::multi_label_candidates(
+                            &decoded,
+                            cfg.nms.candidate_conf(),
+                            cap,
+                        )?;
+                        let boxes = decoded.narrow(1, 0, 4)?;
+                        Outputs::Pairs { pairs, boxes, decoded, cap, anchors: a }
+                    } else {
+                        Outputs::DeviceIou {
+                            decoded: decoded_ba,
+                            iou_raw: iou_raw.to_dtype(DType::F32)?,
+                            anchors: a,
+                        }
                     }
                 } else {
                     Outputs::Host(det_out.decode_images(cfg.iou_alpha)?)
@@ -754,9 +773,11 @@ impl<'a> Post<'a> {
                 host[0].with_f32_slice(|all| {
                     host[1].with_f32_slice(|iou_vals| {
                         let mut images = crate::model::HeadOutput::split_decoded(all, a, nc);
-                        for ((_, scores), iou_img) in images.iter_mut().zip(iou_vals.chunks_exact(a)) {
-                            fuse_cls_iou_scores(scores, iou_img, nc, cfg.iou_alpha);
-                        }
+                        images.par_iter_mut().zip(iou_vals.par_chunks_exact(a)).for_each(
+                            |((_, scores), iou_img)| {
+                                fuse_cls_iou_scores(scores, iou_img, nc, cfg.iou_alpha);
+                            },
+                        );
                         run_images(images, &aux)
                     })
                 })??
