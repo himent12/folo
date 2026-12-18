@@ -146,8 +146,10 @@ both percentiles.
 ## Fitting the selector
 
 Only COCO **train2017** enters the fit. The labels for the size predictor
-come from 65,536 images. The last 4,096 in sorted order select a training
-step using the weighted Poisson objective. The development and check
+come from 65,536 images. We compute the class frequencies for the
+weighted targets across all 65,536. The first 61,440 in sorted order
+supply the gradient updates. The last 4,096 select a training step using
+the weighted Poisson objective. The development and check
 sets contain 3,072 other images each. We reserved these outside the earlier
 development, rank, pyramid and edge fitting subsets. The underlying
 detectors have themselves trained on COCO. These are splits for the size

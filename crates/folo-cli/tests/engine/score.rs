@@ -5,6 +5,13 @@ use super::{run_ok, tiny_run};
 
 #[test]
 fn auto_size_accepts_one_canvas_per_image() {
+    let desc = super::run_last(&["describe", "val"], "");
+    let batch = super::varr(&desc["args"]).iter().find(|arg| arg["long"] == "--batch").unwrap();
+    assert_eq!(batch["default"], "32");
+    let rule = &batch["when_present"]["--auto-size"];
+    assert_eq!(rule["default"], "1");
+    assert_eq!(rule["bounds"], serde_json::json!({"minimum": 1, "maximum": 1}));
+
     let val = ["val", "--model", "missing.folo", "--data", "unused"];
     let pred = ["predict", "--model", "missing.folo", "unused.jpg"];
     for flag in [
@@ -22,6 +29,33 @@ fn auto_size_accepts_one_canvas_per_image() {
     super::run_err(&val, "--auto-size --batch 2", 2, "invalid_config");
     for flag in ["--tile 512", "--tile-overlap 0.2", "--tta", "--no-tta-hflip"] {
         super::run_err(&pred, &format!("--auto-size {flag}"), 2, "usage");
+    }
+}
+
+#[test]
+fn auto_size_reports_the_same_trimmed_canvas_in_val_and_predict() {
+    let root = super::TestDir::new("cli-auto-size");
+    let model = root.join("model.folo");
+    let data = root.join("dataset");
+    let names = ["circle", "square"];
+    super::save_tiny_model(&model, &names, Some(64), 17);
+    super::write_synth_yolo(&data, 2, 64, &names, 5, 0.5);
+    let file = super::first_file(&data.join("images/val"));
+    super::common::write_rgb(&file, 640, 80, [34, 65, 119]);
+
+    let out = run_ok(&["predict", "--model", s(&model), s(&file)], "--auto-size");
+    let image = out.iter().find(|row| row["event"] == "prediction").unwrap();
+    let canvas = &image["selected_canvas"];
+    let (w, h) = (canvas[0].as_u64().unwrap(), canvas[1].as_u64().unwrap());
+    // At 8:1 the longest allowed width always fits. All whole strides of padding disappear.
+    assert!(w >= 672 && w.is_multiple_of(32));
+    assert_eq!(h, (w / 8).div_ceil(32) * 32);
+    let val = super::run_last(&["val", "--model", s(&model), "--data", s(&data)], "--auto-size --workers 1");
+    assert!(val["imgsz"].is_null());
+    for row in [out.last().unwrap(), &val] {
+        assert_eq!(row["auto_size"], true);
+        assert_eq!(row["canvases"], serde_json::json!([{"width": w, "height": h, "images": 1}]));
+        assert_eq!(row["mean_input_pixels"].as_f64(), Some((w * h) as f64));
     }
 }
 
