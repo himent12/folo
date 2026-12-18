@@ -52,24 +52,24 @@ scalar twins:
   - All 13 `cpu::elementwise::` unit tests passed bit-for-bit (`avx512_transcendental_primitives_match_scalar_bit_for_bit`, `avx512_unary_and_binary_odd_lengths_and_extremes`, `inplace_simd`, `tests`).
   - All 6 `cpu::norm::` unit tests passed bit-for-bit (`conditioned::tests::*`, `norm::tests::*`).
   - `tests/avx512_ops.rs::avx512_matches_no_avx512_env_override` produced identical 128-bit IEEE-754 word
-    digests over all `1,230,745` fixture outputs (`8257d9cd401a71a7:5f55218aa8d99f3b`) between live AVX-512F
+    digests over all `1,238,681` fixture outputs (`59b38a7de57dd1bc:36523d9c368574bc`) between live AVX-512F
     execution and `FOLO_NO_AVX512=1` (including affine `LayerNorm` on `d = 24, 31, 127` and extreme `f32::MAX`
-    FMA edge cases, `RMSNorm`, non-contiguous short-row views, small-plane `group_norm_film_act`, comparisons,
-    and transcendental backward gradients).
+    FMA edge cases, `RMSNorm`, non-contiguous short-row views, `4,096`-element small-plane `group_norm_film_act`,
+    comparisons, and transcendental backward gradients).
 
 ## Verification & Colab Xeon Measurements
 
-### 1. Intel SDE `-skx -mix` Dynamic Instruction-Mix A/B (`tests/avx512_ops.rs` fixture, 894,016 outputs)
+### 1. Intel SDE `-skx -mix` Dynamic Instruction-Mix A/B (Earlier 894,016-Output Fixture Run)
 
-Measured with `RAYON_NUM_THREADS=1` on the identical `build_fixture()` workload (`exp`, `sigmoid`, `silu`,
-`gelu`, `tanh`, `relu`, `add`, `sub`, `mul`, `div`, `maximum`, `minimum`, `group_norm_film_act(..., Gelu)`,
-`layer_norm_adaln`):
+Measured on the initial PR revision (`94673cc06`) with `RAYON_NUM_THREADS=1` on the 894,016-output
+`build_fixture()` workload (`exp`, `sigmoid`, `silu`, `gelu`, `tanh`, `relu`, `add`, `sub`, `mul`, `div`,
+`maximum`, `minimum`, `group_norm_film_act(..., Gelu)`, `layer_norm_adaln`):
 
 | Dynamic Counter | AVX-512F ON | `FOLO_NO_AVX512=1` | Change |
 |---|---:|---:|---:|
 | `*isa-set-AVX512F_512` (512-bit ZMM) | 1,791,533 | 0 | active on AVX-512F |
 | `*isa-set-AVX512F_KOPW` (mask ops) | 182 | 0 | active on AVX-512F |
-| `*isa-set-AVX512DQ_512` / `AVX512BW_512` | 0 / 0 | 0 / 0 | pure AVX-512F verified |
+| `*isa-set-AVX512DQ_512` / `AVX512BW_512` | 0 / 0 | 0 / 0 | zero 512-bit DQ/BW counters observed |
 | `*isa-set-AVX2` + `*isa-set-AVX` (256-bit) | 1,955,776 | 6,399,176 | 3.27× fewer 256-bit ops |
 | Total SIMD ops (`AVX512F_512 + AVX2 + AVX`) | 3,747,309 | 6,399,176 | 1.71× fewer vector ops |
 | `*total` dynamic instructions (incl. RNG/harness) | 38,603,687 | 43,154,971 | 1.12× fewer total ops |
