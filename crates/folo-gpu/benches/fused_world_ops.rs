@@ -82,6 +82,10 @@ fn unfused_adagn(
 
 fn main() {
     let Some((dev, ctx)) = common::init_dev("fused_world_ops") else { return };
+    if ctx.caps().max_storage_buffers < 7 {
+        eprintln!("fused_world_ops: skipping (max_storage_buffers {} < 7)", ctx.caps().max_storage_buffers);
+        return;
+    }
     let has_f16 = folo_core::backend::computes_f16(dev);
     let dtypes: &[DType] = if has_f16 { &[DType::F32, DType::F16] } else { &[DType::F32] };
     let mut rng = Rng::seed(2026);

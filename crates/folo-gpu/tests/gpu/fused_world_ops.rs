@@ -137,6 +137,7 @@ fn adagn_act_parity_shapes_modes_and_dtypes() {
         ([2, 8, 1, 1], 4),     // 1x1 spatial
         ([1, 64, 64, 64], 8),  // streaming HW_VEC4 (m=32768, units=8192 > 1024)
         ([2, 6, 37, 31], 2),   // streaming scalar (cpg=3, hw=1147, units=3441 > 1024)
+        ([1, 8, 33, 33], 2),   // streaming cross-channel VEC4 && !HW_VEC4 (cpg=4, hw=1089, units=1089 > 1024)
         ([1, 192, 12, 40], 8), // World/Omni Nano 320x96 P5 (m=11520, units=2880 > 1024)
     ];
 
@@ -215,10 +216,13 @@ fn adagn_act_parity_shapes_modes_and_dtypes() {
         }
     }
 
-    // Exercise partial/no-affine, 4D FiLM [B, C, 1, 1], non-zero-offset input view, and GpuTensor API.
+    // Exercise partial/no-affine, 4D FiLM [B, C, 1, 1], transposed non-contiguous FiLM gather,
+    // non-zero-offset input view, mixed F16/F32 params, and GpuTensor API.
     let x_full = randn(&[3, 16, 7, 5], 501);
     let x_sub = x_full.narrow(0, 1, 2).unwrap();
     let fs4 = randn(&[2, 16, 1, 1], 502);
+    let fb_cb = randn(&[16, 2], 508);
+    let fb_nc_cpu = fb_cb.transpose(0, 1).unwrap();
     let want = cpu_ref_adagn(
         &f32s(&x_sub),
         [2, 16, 7, 5],
@@ -226,7 +230,7 @@ fn adagn_act_parity_shapes_modes_and_dtypes() {
         None,
         None,
         Some(&f32s(&fs4)),
-        None,
+        Some(&f32s(&fb_nc_cpu)),
         1e-5,
         NormAct::Silu,
     );
@@ -237,13 +241,49 @@ fn adagn_act_parity_shapes_modes_and_dtypes() {
             None,
             None,
             Some(&to_dev(&fs4, dev, DType::F32)),
-            None,
+            Some(&to_dev(&fb_cb, dev, DType::F32).transpose(0, 1).unwrap()),
             1e-5,
             NormAct::Silu,
         )
         .unwrap()
     });
-    assert!(max_abs_diff(&f32s(&got), &want, "adagn partial+narrow") <= 1e-5);
+    assert!(max_abs_diff(&f32s(&got), &want, "adagn partial+narrow+transposed_film") <= 1e-5);
+
+    if ctx.caps().shader_f16 {
+        // Mixed-dtype: F16 activations with F32 gamma/beta/FiLM parameters.
+        let x_mix = bounded_f32(&[2, 16, 8, 8], 509);
+        let g_mix = Tensor::randn([16], 1.0, 0.1, &mut Rng::seed(510));
+        let b_mix = Tensor::randn([16], 0.0, 0.1, &mut Rng::seed(511));
+        let fs_mix = Tensor::randn([2, 16], 0.0, 0.1, &mut Rng::seed(512));
+        let fb_mix = Tensor::randn([2, 16], 0.0, 0.1, &mut Rng::seed(513));
+        let want_mix = cpu_ref_adagn(
+            &f32s(&quant_f16(&x_mix)),
+            [2, 16, 8, 8],
+            4,
+            Some(&f32s(&g_mix)),
+            Some(&f32s(&b_mix)),
+            Some(&f32s(&fs_mix)),
+            Some(&f32s(&fb_mix)),
+            1e-5,
+            NormAct::Gelu,
+        );
+        let got_mix = with_no_grad(|| {
+            group_norm_film_act(
+                &to_dev(&x_mix, dev, DType::F16),
+                4,
+                Some(&to_dev(&g_mix, dev, DType::F32)),
+                Some(&to_dev(&b_mix, dev, DType::F32)),
+                Some(&to_dev(&fs_mix, dev, DType::F32)),
+                Some(&to_dev(&fb_mix, dev, DType::F32)),
+                1e-5,
+                NormAct::Gelu,
+            )
+            .unwrap()
+        });
+        assert_eq!(got_mix.dtype(), DType::F16);
+        let err_mix = max_abs_diff(&f32s(&got_mix), &want_mix, "adagn mixed F16x/F32params");
+        assert!(err_mix <= 2e-3, "adagn mixed F16x/F32params: max err {err_mix} > 2e-3");
+    }
 
     // GpuTensor direct API check (F32 & F16).
     let x_raw = bounded_f32(&[2, 16, 8, 8], 503);
@@ -355,18 +395,24 @@ fn adagn_act_edges_plan_and_guards() {
         }
     }
 
-    // NaN propagation: group 0 contains NaN, group 1 stays finite and exact.
-    let mut nan_v = f32s(&randn(&[1, 8, 4, 4], 602));
-    nan_v[3] = f32::NAN;
-    let want_nan = Tensor::from_vec(
-        cpu_ref_adagn(&nan_v, [1, 8, 4, 4], 2, None, None, None, None, 1e-5, NormAct::Gelu),
-        [1, 8, 4, 4],
-    )
-    .unwrap();
-    let x_nan = Tensor::from_vec(nan_v, [1, 8, 4, 4]).unwrap().to_device(dev).unwrap();
-    let y_nan =
-        with_no_grad(|| group_norm_film_act(&x_nan, 2, None, None, None, None, 1e-5, NormAct::Gelu).unwrap());
-    assert_nan_pattern_matches(&y_nan, &want_nan, 1e-5, 1e-5, "adagn nan propagation");
+    // NaN propagation in both cached ([1, 8, 4, 4]) and streaming ([1, 16, 40, 40]) modes:
+    // group 0 contains NaN, group 1 stays finite and exact.
+    for &([b, c, h, w], groups, label) in
+        &[([1, 8, 4, 4], 2usize, "adagn nan cached"), ([1, 16, 40, 40], 2usize, "adagn nan streaming")]
+    {
+        let mut nan_v = f32s(&randn(&[b, c, h, w], 602));
+        nan_v[3] = f32::NAN;
+        let want_nan = Tensor::from_vec(
+            cpu_ref_adagn(&nan_v, [b, c, h, w], groups, None, None, None, None, 1e-5, NormAct::Gelu),
+            [b, c, h, w],
+        )
+        .unwrap();
+        let x_nan = Tensor::from_vec(nan_v, [b, c, h, w]).unwrap().to_device(dev).unwrap();
+        let y_nan = with_no_grad(|| {
+            group_norm_film_act(&x_nan, groups, None, None, None, None, 1e-5, NormAct::Gelu).unwrap()
+        });
+        assert_nan_pattern_matches(&y_nan, &want_nan, 1e-5, 1e-5, label);
+    }
 
     // Empty batch B = 0 succeeds cleanly.
     let empty_x = Tensor::zeros_with([0, 8, 4, 4], DType::F32, dev).unwrap();
@@ -554,6 +600,34 @@ fn qk_rmsnorm_rope2d_matches_folo_nn_across_all_grp_buckets() {
         .unwrap()
     });
     assert!(max_abs_diff(&f32s(&got_nc), &f32s(&want), "qkr non-contiguous transpose") <= 1e-5);
+
+    if ctx.caps().shader_f16 {
+        // Mixed-dtype: F32 activations with F16 weight and F16 trig tables.
+        let mut rope_q = RoPE2d::new(48, 3, 5).unwrap();
+        rope_q.cos_h = quant_f16(&rope.cos_h);
+        rope_q.sin_h = quant_f16(&rope.sin_h);
+        rope_q.cos_w = quant_f16(&rope.cos_w);
+        rope_q.sin_w = quant_f16(&rope.sin_w);
+        let norm_q = RmsNorm::from_tensors(48, Some(quant_f16(&w_cpu)), 1e-6).unwrap();
+        let want_mix = with_no_grad(|| rope_q.apply(&norm_q.forward(&x_bhtd).unwrap(), 3, 5).unwrap());
+        let got_mix = with_no_grad(|| {
+            qk_rmsnorm_rope2d(
+                &to_dev(&x_bhtd.contiguous().unwrap(), dev, DType::F32),
+                Some(&to_dev(&w_cpu, dev, DType::F16)),
+                &to_dev(&rope.cos_h, dev, DType::F16),
+                &to_dev(&rope.sin_h, dev, DType::F16),
+                &to_dev(&rope.cos_w, dev, DType::F16),
+                &to_dev(&rope.sin_w, dev, DType::F16),
+                3,
+                5,
+                1e-6,
+            )
+            .unwrap()
+        });
+        assert_eq!(got_mix.dtype(), DType::F32);
+        let err_mix = max_abs_diff(&f32s(&got_mix), &f32s(&want_mix), "qkr mixed F32x/F16w+tables");
+        assert!(err_mix <= 1e-5, "qkr mixed F32x/F16w+tables: max err {err_mix} > 1e-5");
+    }
 
     let gt_x = GpuTensor::from_slice(&ctx, &f32s(&x_bhtd.contiguous().unwrap()), &[2, 4, 15, 48]).unwrap();
     let gt_w = GpuTensor::from_slice(&ctx, &f32s(&w_cpu), &[48]).unwrap();

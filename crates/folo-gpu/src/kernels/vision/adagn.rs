@@ -7,7 +7,7 @@
 //! - Six storage buffer bindings (`X`, `GAMMA`, `BETA`, `FILM_SCALE`, `FILM_SHIFT`, `Y`; fits within the
 //!   8-buffer WebGPU baseline) and zero intermediate stats buffer allocation or writes.
 //! - Register-cached single-read path when per-group units `<= 1024` (`M <= 4096` with `vec4`, `M <= 1024`
-//!   scalar); streaming single-read anchor-shifted Welford + Chan tree merge for larger groups (2 global reads +
+//!   scalar); streaming anchor-shifted moments + Chan tree merge for larger groups (2 global reads +
 //!   1 global write total) with `ldexp` scale guards for extreme magnitudes.
 
 use crate::DType;
@@ -197,7 +197,16 @@ pub fn group_norm_film_act(
     check_u32_span(prod(&[ng, units])?, OP)?;
     check_u32_span(m, OP)?;
     check_u32_span(cfg.channels, OP)?;
-    check_u32_span(hw_or_hwu, OP)?;
+    check_u32_span(
+        units.checked_add(1024).ok_or_else(|| GpuError::Limit(format!("{OP}: units span overflows")))?,
+        OP,
+    )?;
+    check_u32_span(
+        hw_or_hwu
+            .checked_add(1024)
+            .ok_or_else(|| GpuError::Limit(format!("{OP}: spatial span overflows")))?,
+        OP,
+    )?;
 
     let mut spec = Spec::new()
         .bool("VEC4", vec4)

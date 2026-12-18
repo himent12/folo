@@ -72,8 +72,15 @@ fn qkr_store_pair(
         n0 *= WL(W[i0]);
         n1 *= WL(W[i1]);
     }
-    let c = select(TL(COS_H[h_base + jj]), TL(COS_W[w_base + jj]), is_w);
-    let s = select(TL(SIN_H[h_base + jj]), TL(SIN_W[w_base + jj]), is_w);
+    var c: f32;
+    var s: f32;
+    if (is_w) {
+        c = TL(COS_W[w_base + jj]);
+        s = TL(SIN_W[w_base + jj]);
+    } else {
+        c = TL(COS_H[h_base + jj]);
+        s = TL(SIN_H[h_base + jj]);
+    }
     Y[base + i0] = XS(n0 * c - n1 * s);
     Y[base + i1] = XS(n0 * s + n1 * c);
 }

@@ -602,7 +602,12 @@ impl GpuTensor {
         grid_w: usize,
         eps: f32,
     ) -> Result<Self> {
-        let [batch, heads, seq_len, head_dim] = self.nchw("qk_rmsnorm_rope2d")?;
+        let [batch, heads, seq_len, head_dim] = match self.shape.as_slice() {
+            &[b, h, t, d] => [b, h, t, d],
+            other => {
+                return Err(shape_err(format!("qk_rmsnorm_rope2d expects [B, H, T, D], got {other:?}")));
+            }
+        };
         if head_dim < 4 || !head_dim.is_multiple_of(4) {
             return Err(shape_err(format!(
                 "qk_rmsnorm_rope2d: head_dim must be >= 4 and divisible by 4, got {head_dim}"
