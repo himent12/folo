@@ -354,7 +354,9 @@ pub fn predict(args: PredictArgs, out: Out) -> Result<(), CliError> {
     check_save_outside(args.save.as_deref(), &args.sources)?;
     let mut shape =
         format!("imgsz {:?} head {:?} tile {:?} tta {}", args.imgsz, args.head, args.tile, args.tta);
-    if args.fit_area {
+    if args.auto_size {
+        shape.push_str(" auto-size");
+    } else if args.fit_area {
         shape.push_str(" fit-area");
     } else if let Some(side) = args.paired_imgsz {
         shape.push_str(&format!(" paired {side}"));
@@ -365,7 +367,11 @@ pub fn predict(args: PredictArgs, out: Out) -> Result<(), CliError> {
     if let Some((path, c)) = &cal {
         super::thresholds::check_thresholds_for_model(path, c, model.classes().len())?;
     }
-    let imgsz = pyramid.map(|s| s[0]).or(args.imgsz).unwrap_or(model.imgsz());
+    let imgsz = if args.auto_size {
+        model.max_auto_size().map_err(eng)?
+    } else {
+        pyramid.map(|s| s[0]).or(args.imgsz).unwrap_or(model.imgsz())
+    };
     predict_opts.validate(imgsz).map_err(eng)?;
     let images = collect_images(&args.sources)?;
     let score_rule: ScoreRule = args.score.into();
@@ -406,6 +412,7 @@ pub fn predict(args: PredictArgs, out: Out) -> Result<(), CliError> {
     let (mut boxes, mut failed, mut frame_index) = (0usize, 0usize, 0usize);
     let mut fourth = 0usize;
     let mut chosen = [0usize; 3];
+    let mut canvases = folo_vision::val::CanvasCounts::new();
     let mut unique_tracks: BTreeSet<u64> = BTreeSet::new();
     let (mut first, mut sum, t_all) = (None::<[f64; 4]>, [0f64; 4], Instant::now());
 
@@ -422,6 +429,7 @@ pub fn predict(args: PredictArgs, out: Out) -> Result<(), CliError> {
         };
         let decode_ms = t.elapsed().as_secs_f64() * 1e3;
         let mut second = None;
+        let mut canvas = None;
         let mut p = if let Some(sides) = pyramid {
             if args.adaptive_pair {
                 predictor.predict_adaptive_pair(&img, sides).map(|(prediction, side)| {
@@ -442,6 +450,12 @@ pub fn predict(args: PredictArgs, out: Out) -> Result<(), CliError> {
             }
         } else if let Some(side) = args.paired_imgsz {
             predictor.predict_paired(&img, side)
+        } else if args.auto_size {
+            predictor.predict_auto_size(&img, args.refine_edges).map(|(p, size)| {
+                canvas = Some(size);
+                *canvases.entry(size).or_default() += 1;
+                p
+            })
         } else if args.fit_area {
             predictor.predict_fit_area(&img, args.refine_edges)
         } else if args.refine_edges {
@@ -505,6 +519,9 @@ pub fn predict(args: PredictArgs, out: Out) -> Result<(), CliError> {
         if let Some(side) = second {
             rec["second_imgsz"] = json!(side);
         }
+        if let Some(size) = canvas {
+            rec["selected_canvas"] = json!(size);
+        }
         if tracks.is_some() {
             rec["frame_index"] = json!(frame_index);
             frame_index += 1;
@@ -529,7 +546,9 @@ pub fn predict(args: PredictArgs, out: Out) -> Result<(), CliError> {
         "mean_timing": timing_obj(sum.map(|v| v / n)), "first_timing": first.map(timing_obj),
         "seconds": t_all.elapsed().as_secs_f64(), "saved_to": args.save.as_ref().map(record_path),
     });
-    if args.fit_area {
+    if args.auto_size {
+        super::report_auto_size(out, &mut done_rec, &canvases);
+    } else if args.fit_area {
         done_rec["fit_area"] = json!(true);
         out.human(format!("fit one view to a {imgsz}×{imgsz} pixel budget per image"));
     }

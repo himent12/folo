@@ -369,6 +369,21 @@ fn check_paired_size(command: &str, base: Option<u32>, mirror: Option<u32>) -> R
     Ok(())
 }
 
+fn report_auto_size(out: Out, record: &mut serde_json::Value, counts: &folo_vision::val::CanvasCounts) {
+    let images: usize = counts.values().sum();
+    let pixels: f64 = counts.iter().map(|(&[w, h], &n)| f64::from(w * h) * n as f64).sum();
+    let mean = pixels / images.max(1) as f64;
+    record["auto_size"] = json!(true);
+    record["mean_input_pixels"] = json!(mean);
+    record["canvases"] = json!(
+        counts
+            .iter()
+            .map(|(&[w, h], &n)| { json!({ "width": w, "height": h, "images": n }) })
+            .collect::<Vec<_>>()
+    );
+    out.human(format!("one RGB-selected canvas per image, {mean:.0} input pixels on average"));
+}
+
 pub fn val(args: ValArgs, out: Out) -> Result<(), CliError> {
     let eng = |e| engine_error("val", e);
     check_fusion_iou(args.fusion.fusion_iou)?;
@@ -382,6 +397,9 @@ pub fn val(args: ValArgs, out: Out) -> Result<(), CliError> {
         Some(args.batch),
     )?;
     check_paired_size("val", args.imgsz, args.paired_imgsz)?;
+    if args.auto_size && args.batch != 1 {
+        return Err(invalid_config("val", "--auto-size requires --batch 1"));
+    }
     let pyramid = pyramid_sizes("val", &args.pyramid_sizes, args.adaptive_pyramid, args.adaptive_pair)?;
     let diag_settings = diag::check_diag_args(&args)?;
     let (save_th, save_js) = (args.save_thresholds.as_deref(), args.save_json.as_deref());
@@ -391,7 +409,9 @@ pub fn val(args: ValArgs, out: Out) -> Result<(), CliError> {
         thresholds::check_save_thresholds_path(save_th, &resolved_model, save_js)?;
     }
     let mut shape = format!("imgsz {:?} batch {} head {:?}", args.imgsz, args.batch, args.head);
-    if args.fit_area {
+    if args.auto_size {
+        shape.push_str(" auto-size");
+    } else if args.fit_area {
         shape.push_str(" fit-area");
     } else if args.rect {
         shape.push_str(" rect");
@@ -401,7 +421,11 @@ pub fn val(args: ValArgs, out: Out) -> Result<(), CliError> {
         shape.push_str(&format!(" pyramid {sides:?}"));
     }
     let model = open_model("val", &resolved_model, &args.runtime, &shape)?;
-    let imgsz = pyramid.map(|s| s[0]).or(args.imgsz).unwrap_or(model.imgsz());
+    let imgsz = if args.auto_size {
+        model.max_auto_size().map_err(eng)?
+    } else {
+        pyramid.map(|s| s[0]).or(args.imgsz).unwrap_or(model.imgsz())
+    };
     if args.fit_area && !bounds::INFER_IMGSZ.contains_u64(u64::from(imgsz)) {
         return Err(invalid_config(
             "val",
@@ -473,6 +497,7 @@ pub fn val(args: ValArgs, out: Out) -> Result<(), CliError> {
     let dataset = Arc::new(part.clone());
     let mut fourth = None;
     let mut chosen = None;
+    let mut canvases = None;
     let r = if let Some(sides) = pyramid {
         if args.adaptive_pair {
             folo_vision::val::validate_adaptive_pair_detector(&model, dataset, &cfg, sides).map(
@@ -495,6 +520,13 @@ pub fn val(args: ValArgs, out: Out) -> Result<(), CliError> {
         }
     } else if let Some(side) = args.paired_imgsz {
         folo_vision::val::validate_paired_detector(&model, dataset, &cfg, side)
+    } else if args.auto_size {
+        folo_vision::val::validate_auto_size_detector(&model, dataset, &cfg, args.refine_edges).map(
+            |(result, counts)| {
+                canvases = Some(counts);
+                result
+            },
+        )
     } else if args.fit_area {
         folo_vision::val::validate_fit_area_detector(&model, dataset, &cfg, args.refine_edges)
     } else if args.rect {
@@ -547,7 +579,10 @@ pub fn val(args: ValArgs, out: Out) -> Result<(), CliError> {
         "per_class": per_class, "device": device, "dtype": precision, "head": head,
         "fusion": cfg.nms.fusion.as_str(), "score": cfg.nms.score.as_str(), "seconds": r.seconds, "coco": coco,
     });
-    if args.fit_area {
+    if let Some(counts) = canvases {
+        record["imgsz"] = serde_json::Value::Null;
+        report_auto_size(out, &mut record, &counts);
+    } else if args.fit_area {
         record["fit_area"] = json!(true);
         out.human(format!("fit one view to a {imgsz}×{imgsz} pixel budget per image"));
     } else if args.rect {
@@ -570,8 +605,9 @@ pub fn val(args: ValArgs, out: Out) -> Result<(), CliError> {
         record["diagnostics"] = d.json.clone();
     }
     out.record(&record);
+    let size = if args.auto_size { "automatic sizes".to_string() } else { format!("{imgsz}px") };
     out.human(format!(
-        "{} on {} ({} images, {} boxes) at {imgsz}px on {device} ({precision}, head {head}) in {:.1}s",
+        "{} on {} ({} images, {} boxes) at {size} on {device} ({precision}, head {head}) in {:.1}s",
         json::path(&args.model),
         split.as_str(),
         r.report.num_images,

@@ -144,7 +144,7 @@ fn describe_arg(cmd: &Command, cmd_path: &str, arg: &Arg) -> Value {
     aliases.extend(arg.get_visible_short_aliases().unwrap_or_default().into_iter().map(|s| format!("-{s}")));
     let bounds = crate::cli::bounds::for_arg(cmd_path, arg.get_id().as_str())
         .map_or(Value::Null, crate::cli::bounds::NumericBounds::to_json);
-    json!({
+    let mut result = json!({
         "name": arg.get_id().as_str(),
         "long": arg.get_long().map(|l| format!("--{l}")),
         "short": arg.get_short().map(|s| format!("-{s}")),
@@ -161,7 +161,17 @@ fn describe_arg(cmd: &Command, cmd_path: &str, arg: &Arg) -> Value {
         "conflicts_with": arg_conflicts(cmd, arg),
         "requires": arg_requires(cmd, cmd_path, arg),
         "help": styled(arg.get_help()),
-    })
+    });
+    // Clap exposes the unconditional default but not the predicate in default_value_if.
+    if cmd_path == "folo val" && arg.get_id() == "batch" {
+        result["when_present"] = json!({
+            "--auto-size": {
+                "default": "1",
+                "bounds": crate::cli::bounds::NumericBounds::int_range(1, 1).to_json(),
+            },
+        });
+    }
+    result
 }
 
 fn describe_command(cmd: &Command, path: &[&str], root_globals: &BTreeSet<&str>) -> Value {

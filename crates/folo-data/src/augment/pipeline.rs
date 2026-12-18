@@ -69,6 +69,20 @@ impl FetchedSample {
         }
     }
 
+    pub(crate) fn image(&self) -> &Image {
+        &self.sample().image
+    }
+
+    pub(crate) fn letterbox_into(self, size: [u32; 2], dst: &mut PlanarDst<'_>) -> ProducedMeta {
+        let (opts, src) = (LetterboxOptions::default(), self.sample());
+        let lb = Letterbox::compute(src.image.width, src.image.height, size[0], size[1], &opts);
+        lb.apply_planar_dst(&src.image, PAD_VALUE, dst);
+        let (orig_size, index) = (self.orig_size(), self.index());
+        let (boxes, letterbox) = map_letterbox_boxes(src, orig_size, lb, size, &opts);
+        self.recycle();
+        ProducedMeta { index, orig_size, letterbox, boxes }
+    }
+
     fn orig_size(&self) -> [u32; 2] {
         match self {
             FetchedSample::Owned(f) => f.orig_size,
@@ -517,14 +531,7 @@ impl TrainTransform {
     ) -> Result<ProducedMeta> {
         check_output_size(size)?;
         let Some(cfg) = &self.augment else {
-            let f = fetch(index)?;
-            let (opts, src) = (LetterboxOptions::default(), f.sample());
-            let lb_img = Letterbox::compute(src.image.width, src.image.height, size[0], size[1], &opts);
-            lb_img.apply_planar_dst(&src.image, PAD_VALUE, dst);
-            let (orig_size, out_index) = (f.orig_size(), f.index());
-            let (boxes, letterbox) = map_letterbox_boxes(src, orig_size, lb_img, size, &opts);
-            f.recycle();
-            return Ok(ProducedMeta { index: out_index, orig_size, letterbox, boxes });
+            return Ok(fetch(index)?.letterbox_into(size, dst));
         };
 
         let (meta, boxes, outcome) = if self.mosaic && rng.chance(cfg.mosaic) {

@@ -103,6 +103,25 @@ It conflicts with `val --rect`, paired and pyramid views, tiling and TTA.
 Use `val --batch 1` to choose a target per image. The validation record or final
 prediction record includes `"fit_area":true` when enabled.
 
+Use [`--auto-size`](notes/auto-size.md) on `predict` or `val` to pick a canvas
+from the image before one detector pass. It supports v1 Nano and v2 Small
+and was fitted for the two published models. Use `--refine-edges` with it
+to reproduce the measured settings. Leave out `--imgsz`, `--fit-area` and
+`--rect`. Multi-view, tiled and TTA runs are incompatible. Validation defaults
+to batch one in this mode and rejects larger batches. In `folo describe val --json`,
+the `--batch` entry keeps its ordinary default of `"32"`. When `--auto-size` is
+present, use that entry's `when_present["--auto-size"]` overrides for `default`
+and `bounds`. Both commands check the architecture when opening the model,
+before reading the images.
+
+Each prediction includes `selected_canvas` as `[width, height]`. The final
+prediction record and the validation record include `"auto_size":true`,
+`mean_input_pixels` and a `canvases` list of `{width, height, images}` counts.
+Validation reports `"imgsz":null`. The chosen pixel budget uses the same
+rectangle fitting as `--fit-area`. Nano can use up to 960² input pixels with
+a longest side of 1,440. Small can use up to 640² with a longest side of 960.
+The mean depends on the images.
+
 For one detector pass, `predict` and `val` accept [`--refine-edges`](notes/box-edges.md).
 It uses local RGB pixels to adjust coordinates for up to 32 boxes with scores of at least
 0.02, preserving scores, class IDs and order. Use it on its own or with a score rule

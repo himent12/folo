@@ -1,6 +1,7 @@
 //! The predictor: `.folo` weights → detections in original-image pixels (`docs/MODEL.md` §9).
 
 mod area;
+mod auto_size;
 mod config;
 mod letterbox;
 mod paired;
@@ -19,6 +20,7 @@ use folo_nn::io::ModelFile;
 use rayon::prelude::*;
 
 pub(crate) use area::area_canvas;
+pub(crate) use auto_size::AutoSize;
 pub(crate) use config::validate_nms_rules;
 pub use config::{Precision, PredictConfig, Prediction, Timing, f16_unavailable};
 pub(crate) use letterbox::upload_images_on_device;

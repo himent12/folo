@@ -6,8 +6,10 @@
 //! identical for any number of workers. In-flight work is bounded by a window of positions plus a bounded batch
 //! channel; dropping the epoch iterator stops and joins all threads.
 
+mod canvas;
 mod pool;
 
+use canvas::Canvases;
 pub use pool::BatchRecycler;
 
 use crate::augment::{AugmentConfig, FetchedSample, ProducedMeta, TrainTransform};
@@ -194,8 +196,7 @@ struct Shared {
     cfg: LoaderConfig,
     /// Nominal output `[width, height]` in pixels (`[cfg.imgsz, cfg.imgsz]` for square loaders).
     output_size: [u32; 2],
-    /// Requested canvas per dataset index for unshuffled validation.
-    canvases: Option<Box<[[u32; 2]]>>,
+    canvases: Option<Canvases>,
     failures: Mutex<BTreeMap<usize, String>>,
     /// With [`CacheMode::Ram`].
     ram: Option<RamCache>,
@@ -208,7 +209,7 @@ const MAX_SUBSTITUTES: usize = 64;
 
 impl Shared {
     fn batch_wh(&self, epoch: u32, batch_idx: usize, start: usize, len: usize) -> [u32; 2] {
-        if let Some(sizes) = &self.canvases {
+        if let Some(Canvases::ByIndex(sizes)) = &self.canvases {
             let batch = &sizes[start..start + len];
             if batch.iter().all(|s| *s == batch[0]) {
                 return batch[0];
@@ -293,25 +294,14 @@ impl DataLoader {
         cfg: LoaderConfig,
         canvases: Vec<[u32; 2]>,
     ) -> Result<Self> {
-        if cfg.shuffle || cfg.augment.is_some() || cfg.cache != CacheMode::None || cfg.multi_scale != 0.0 {
-            return Err(DataError::Config(
-                "validation canvases require unshuffled data without augmentation, RAM cache or multi-scale"
-                    .into(),
-            ));
-        }
+        canvas::check_config(&cfg)?;
         let side = cfg.imgsz;
-        if canvases.len() != ds.len()
-            || canvases.iter().any(|&[w, h]| {
-                w.min(h) < 8
-                    || w.max(h) > u32::MAX / 2
-                    || u64::from(w) * u64::from(h) > u64::from(side).pow(2)
-            })
-        {
+        if canvases.len() != ds.len() || canvases.iter().any(|&size| !canvas::fits(size, side)) {
             return Err(DataError::Config(format!(
                 "expected one canvas per image with sides of at least 8 and at most {side}×{side} pixels in total"
             )));
         }
-        Self::new_inner(ds, cfg, [side, side], Some(canvases.into_boxed_slice()))
+        Self::new_inner(ds, cfg, [side, side], Some(Canvases::ByIndex(canvases.into_boxed_slice())))
     }
 
     /// Creates a deterministic loader producing fixed rectangular `[B, 3, height, width]` batches for
@@ -329,7 +319,7 @@ impl DataLoader {
         ds: Arc<dyn Dataset>,
         cfg: LoaderConfig,
         output_size: [u32; 2],
-        canvases: Option<Box<[[u32; 2]]>>,
+        canvases: Option<Canvases>,
     ) -> Result<Self> {
         if cfg.batch_size == 0 {
             return Err(DataError::Config("batch_size must be at least 1".into()));
@@ -551,7 +541,7 @@ struct GateState {
 }
 
 impl Gate {
-    fn claim(&self, total: usize, window: usize) -> Option<(usize, Slot)> {
+    fn claim(&self, total: usize, window: usize) -> Option<(usize, Option<Slot>)> {
         let (pos, batch_len, batch_size_wh, cell, slot_idx) = {
             let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
             loop {
@@ -561,6 +551,11 @@ impl Gate {
                 if st.next < st.done.saturating_add(window) {
                     let pos = st.next;
                     st.next += 1;
+                    // An image-dependent canvas has one sample per batch. Its worker
+                    // allocates the slot after decoding, outside the gate lock.
+                    if matches!(self.shared.canvases, Some(Canvases::ByImage(_))) {
+                        return Some((pos, None));
+                    }
                     let bs = self.shared.cfg.batch_size;
                     let b = pos / bs;
                     let lo = b * bs;
@@ -595,7 +590,7 @@ impl Gate {
             })
             .clone();
         drop(cell);
-        Some((pos, Slot::new(alloc, slot_idx)))
+        Some((pos, Some(Slot::new(alloc, slot_idx))))
     }
 
     fn advance(&self, done: usize) {
@@ -656,18 +651,21 @@ fn spawn(
             .spawn(move || {
                 buffers::pooled(|| {
                     par::serial(|| {
-                        while let Some((pos, mut slot)) = gate.claim(total, window) {
-                            let slot_size = slot.size();
-                            let out = shared
-                                .produce_into(
-                                    &transform,
-                                    slot_size,
-                                    epoch,
-                                    offset + pos,
-                                    order[pos],
-                                    &mut slot.planar_dst(),
-                                )
-                                .map(|meta| DoneSample { meta, slot });
+                        while let Some((pos, slot)) = gate.claim(total, window) {
+                            let out = if let Some(mut slot) = slot {
+                                shared
+                                    .produce_into(
+                                        &transform,
+                                        slot.size(),
+                                        epoch,
+                                        offset + pos,
+                                        order[pos],
+                                        &mut slot.planar_dst(),
+                                    )
+                                    .map(|meta| DoneSample { meta, slot })
+                            } else {
+                                shared.produce_by_image(order[pos])
+                            };
                             if tx.send((pos, out)).is_err() {
                                 break;
                             }
@@ -814,6 +812,9 @@ impl Iterator for EpochIter {
             return None;
         }
         let batch = match &mut self.inner {
+            Inner::Sync { shared, order, .. } if matches!(shared.canvases, Some(Canvases::ByImage(_))) => {
+                shared.produce_by_image(order[self.batches]).map(|item| finish_batch(&mut vec![item]))
+            }
             Inner::Sync { shared, transform, order, epoch, offset } => {
                 let bs = shared.cfg.batch_size;
                 let (lo, hi) = (self.batches * bs, ((self.batches + 1) * bs).min(order.len()));

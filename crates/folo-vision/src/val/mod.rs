@@ -26,6 +26,10 @@ use paired::Predicted;
 
 mod paired;
 mod rect;
+mod views;
+
+use views::Views;
+pub use views::{CanvasCounts, validate_auto_size_detector};
 
 const MIN_PAIRS: usize = 16 * 1024;
 
@@ -346,29 +350,15 @@ fn validate_counted_inner(
     validate_views(model, ds, cfg, Views::Single).map(|(r, pairs, _)| (r, pairs))
 }
 
-enum Views {
-    Single,
-    Edges,
-    Rect { refine_edges: bool },
-    Area { refine_edges: bool },
-    Multi(ViewSet),
-}
-
 fn validate_views(
     model: ValModel<'_>,
     ds: Arc<dyn Dataset>,
     cfg: &ValConfig,
-    mode: Views,
+    mut mode: Views<'_>,
 ) -> Result<(ValResult, usize, [usize; 3])> {
     let t0 = Instant::now();
     check_config_inner(&model, ds.class_names().len(), cfg)?;
-    let fit_area = matches!(mode, Views::Area { .. });
-    let (views, edges, trim) = match mode {
-        Views::Single => (None, false, false),
-        Views::Edges => (None, true, false),
-        Views::Rect { refine_edges } | Views::Area { refine_edges } => (None, refine_edges, true),
-        Views::Multi(v) => (Some(v), false, false),
-    };
+    let (views, edges, trim) = mode.settings();
     let final_nms = &cfg.nms;
     let view_cfg = views.map(|_| ValConfig { nms: ViewPair::view_nms(final_nms), ..cfg.clone() });
     let cfg = view_cfg.as_ref().unwrap_or(cfg);
@@ -393,14 +383,7 @@ fn validate_views(
         if count == 4 {
             config.prefetch_batches = 1;
         }
-        if fit_area {
-            let targets = (0..ds.len()).map(|i| {
-                ds.image_size(i).map_or([size; 2], |(w, h)| crate::predict::area_canvas(w, h, size))
-            });
-            DataLoader::new_val_canvases(ds.clone(), config, targets.collect())
-        } else {
-            DataLoader::new(ds.clone(), config)
-        }
+        mode.loader(ds.clone(), config)
     };
     let loader = make_loader(cfg.imgsz, 0)?;
     let extra = views
@@ -556,6 +539,7 @@ fn validate_views(
                 break;
             };
             let (batch, staged) = item?;
+            mode.record(&batch);
             if !send(batch, staged, None, true, None)? {
                 break;
             }

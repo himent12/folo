@@ -343,6 +343,21 @@ folo val --model folo-s --data COCO --batch 1 --imgsz 480 --fit-area --coco \
   --fusion sebf --score dfl-rank --iou 0.78 --conf 0.001 --max-det 300 --refine-edges
 ```
 
+### Selecting one size from RGB pixels
+
+`Predictor::predict_auto_size(&image, refine_edges)` returns a prediction and
+the actual `[width, height]` of the detector input. The selector reads the
+original image once at 48 × 48 locations and picks one of five sizes.
+Both models use the [area rule](#fitting-one-view-to-a-pixel-budget) above
+at the selected size. This replaces the configured `imgsz` and `rect`.
+Prediction includes the selection cost in preprocessing.
+
+Use `val::validate_auto_size_detector` with batch one to get a `ValResult`
+and `CanvasCounts`, a histogram of the sizes used. The validation loader
+selects the target on its workers before resizing the decoded pixels. See
+[single-pass sizing](notes/auto-size.md) for supported models, maximum shapes,
+measurements and the calibration procedure.
+
 ### On a GPU
 - The raw `u8` images are uploaded and letterboxed there (bit-exact with the CPU letterbox) and only the decoded
   candidates come back: the images of a batch share one upload (a batch larger than the device's largest storage

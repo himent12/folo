@@ -333,6 +333,13 @@ sample per rank. All workers keep the full dataset for augmentations that draw o
   square. Each shard makes this choice for its own batches. If an image fails to
   decode, its replacement uses the original slot's canvas. Read `Batch::shape`
   for the actual dimensions.
+- `DataLoader::new_val_by_image(dataset, cfg, select)` runs `select(&Image)`
+  on the decoded RGB image before letterboxing. It uses the same validation
+  restrictions as `new_val_canvases` and requires batch size one. Workers
+  receive the actual sample, including a replacement after a decode failure.
+  Return a deterministic `[width, height]` with each side in `8..=u32::MAX/2`
+  and area at most `cfg.imgsz²`. Invalid sizes fail the batch. The loader
+  preserves sample order and uses the same decoded image for resizing.
 - `TrainTransform::apply_dataset_rect` and `apply_rect` use the same width-first convention. Images keep
   their aspect ratio. A 1280×720 source fits a 512×288 validation batch without padding. A square source
   occupies the middle 288×288 pixels, with 112 columns of padding on each side. `ImageMeta::unmap_xyxy`
