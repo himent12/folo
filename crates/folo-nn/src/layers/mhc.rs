@@ -21,14 +21,14 @@ pub const DEFAULT_SINKHORN_ITERS: usize = 20;
 pub const DEFAULT_MHC_DIAG_INIT: f32 = 14.0;
 
 /// Project square matrices `[..., N, N]` onto the Birkhoff polytope of doubly stochastic matrices via
-/// differentiable `iters`-step log-domain Sinkhorn–Knopp normalisation.
+/// differentiable `iters`-step log-domain Sinkhorn–Knopp normalisation with exact marginal completion.
 ///
 /// Runs in strict `F32` (disabling autocast internally): alternates `iters` fused `log_softmax` passes
-/// over rows (`-1`) and columns (`-2`), applies a final log-domain row-marginal cap so every row sum and
-/// every column sum is `<= 1` even at finite `iters` on extreme boundary-support logits, and exponentiates
-/// once at the end. Therefore every finite output entry is non-negative and satisfies `‖P‖₂ <= 1`
-/// (non-increasing L2 energy `‖P x‖₂ <= ‖x‖₂`) unconditionally, converging to exact doubly stochastic
-/// row/column sums `= 1`.
+/// over rows (`-1`) and columns (`-2`), caps any finite-iteration row sum `> 1` back to `1`, and adds
+/// the nonnegative outer-product completion `(u @ vᵀ) / (Σ u + 1e-12)` of row/column deficits
+/// `u = (1 - row_sum)₊`, `v = (1 - col_sum)₊`. Therefore every finite output is non-negative, has
+/// exact unit row and column sums (`∈ B_N`), preserves stream means, and satisfies `‖P‖₂ <= 1`
+/// (non-increasing L2 energy `‖P x‖₂ <= ‖x‖₂`) for every `iters >= 1`.
 ///
 /// Logits must be finite with pairwise spreads representable in `F32`; non-finite inputs or spreads
 /// exceeding `f32::MAX` propagate IEEE-754 `NaN`/`Inf` without panicking.
@@ -63,15 +63,21 @@ pub fn sinkhorn_birkhoff(logits: &Tensor, iters: usize) -> Result<Tensor> {
             lp = lp.log_softmax(-1)?;
             lp = lp.log_softmax(-2)?;
         }
-        // Final row-marginal cap: after `log_softmax(-2)`, every column sums to 1 and `lp <= 0`.
-        // Subtracting `relu(log_row_sum)` caps any row sum > 1 back to 1 without increasing any
-        // column sum, guaranteeing `||P||_1 <= 1`, `||P||_inf <= 1`, and `||P||_2 <= 1` for all
-        // finite `iters`.
+        // Final row-marginal cap + exact Birkhoff deficit completion:
+        // After `log_softmax(-2)`, every column sums to 1 and `lp <= 0`. Subtracting `relu(row_lse)`
+        // caps every row sum and every column sum to `<= 1`, leaving nonnegative deficits
+        // `u = (1 - r)_+`, `v = (1 - c)_+` with equal total mass `s = sum(u) = sum(v)`. Adding
+        // `(u @ v) / (s + 1e-12)` restores exact unit row and column sums (`||P||_2 <= 1` and exact
+        // mean conservation) for every finite `iters >= 1`.
         let rmax = lp.max(-1, true)?.detach();
         let row_lse = lp.sub(&rmax)?.exp()?.sum(-1, true)?.log()?.add(&rmax)?;
-        let excess = row_lse.relu()?;
-        lp = lp.sub(&excess)?;
-        Ok(lp.exp()?)
+        let p = lp.sub(&row_lse.relu()?)?.exp()?;
+        let one = Tensor::full_with([1], 1.0, DType::F32, p.device())?;
+        let u = one.sub(&p.sum(-1, true)?)?.relu()?;
+        let v = one.sub(&p.sum(-2, true)?)?.relu()?;
+        let s = u.sum(-2, true)?;
+        let correction = u.matmul(&v)?.div(&s.add_scalar(1e-12)?)?;
+        Ok(p.add(&correction)?)
     })
 }
 
@@ -131,10 +137,20 @@ impl ManifoldHyperConnectConfig {
                 self.diag_init
             )));
         }
+        let check_f32_alloc = |elems: usize, what: &str| -> Result<()> {
+            elems
+                .checked_mul(std::mem::size_of::<f32>())
+                .filter(|&bytes| bytes <= isize::MAX as usize)
+                .map(|_| ())
+                .ok_or_else(|| {
+                    Error::Invalid(format!("ManifoldHyperConnect: {what} exceeds allocation limit"))
+                })
+        };
         let n2 = self
             .num_streams
             .checked_mul(self.num_streams)
             .ok_or_else(|| Error::Invalid("ManifoldHyperConnect: num_streams² overflow".into()))?;
+        check_f32_alloc(n2, "res_bias")?;
         let two_n = self
             .num_streams
             .checked_mul(2)
@@ -149,9 +165,11 @@ impl ManifoldHyperConnectConfig {
             let in_dim = self.num_streams.checked_mul(fd).ok_or_else(|| {
                 Error::Invalid("ManifoldHyperConnect: num_streams * feature_dim overflow".into())
             })?;
-            let _ = out_dim.checked_mul(in_dim).ok_or_else(|| {
+            check_f32_alloc(in_dim, "dyn.norm")?;
+            let proj_elems = out_dim.checked_mul(in_dim).ok_or_else(|| {
                 Error::Invalid("ManifoldHyperConnect: dynamic router weight size overflow".into())
             })?;
+            check_f32_alloc(proj_elems, "dyn.proj")?;
         }
         Ok(())
     }

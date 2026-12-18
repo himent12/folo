@@ -38,15 +38,26 @@ impl LoopedStepModulator {
                 "LoopedStepModulator: max_steps ({max_steps}), step_dim ({step_dim}), and dim ({dim}) must be > 0"
             )));
         }
+        let check_f32_alloc = |elems: usize, what: &str| -> Result<()> {
+            elems
+                .checked_mul(std::mem::size_of::<f32>())
+                .filter(|&bytes| bytes <= isize::MAX as usize)
+                .map(|_| ())
+                .ok_or_else(|| {
+                    Error::Invalid(format!("LoopedStepModulator: {what} exceeds allocation limit"))
+                })
+        };
         let out_f = dim
             .checked_mul(2)
             .ok_or_else(|| Error::Invalid("LoopedStepModulator: 2 * dim overflow".into()))?;
-        let _ = max_steps
+        let emb_elems = max_steps
             .checked_mul(step_dim)
             .ok_or_else(|| Error::Invalid("LoopedStepModulator: max_steps * step_dim overflow".into()))?;
-        let _ = out_f
+        check_f32_alloc(emb_elems, "step_embed")?;
+        let proj_elems = out_f
             .checked_mul(step_dim)
             .ok_or_else(|| Error::Invalid("LoopedStepModulator: 2 * dim * step_dim overflow".into()))?;
+        check_f32_alloc(proj_elems, "proj")?;
         let step_embed = Embedding::new(max_steps, step_dim, rng)?;
         let proj = Linear::from_tensors(
             Tensor::zeros([out_f, step_dim]).requires_grad_(),
@@ -101,22 +112,12 @@ impl LoopedStepModulator {
         self.project_embedded(&emb)
     }
 
-    /// Compute per-sample `(gamma, beta)` of shape `[B, dim]` for batched integer indices `steps`
-    /// (`[B]`, `I64` or `U32`).
-    ///
-    /// Validates that every index lies in `0..max_steps` consistently across CPU and GPU devices.
-    pub fn project_steps(&self, steps: &Tensor) -> Result<(Tensor, Tensor)> {
-        if steps.rank() != 1 {
-            return Err(Error::Invalid(format!(
-                "LoopedStepModulator::project_steps: steps must be 1-D [B], got {:?}",
-                steps.dims()
-            )));
-        }
+    fn validate_step_indices_sync(&self, steps: &Tensor) -> Result<()> {
         let max_steps = self.max_steps();
         match steps.dtype() {
             DType::I64 => {
                 for &idx in &steps.to_vec::<i64>()? {
-                    if idx < 0 || (idx as usize) >= max_steps {
+                    if usize::try_from(idx).ok().is_none_or(|u| u >= max_steps) {
                         return Err(Error::Invalid(format!(
                             "LoopedStepModulator::project_steps: step index {idx} out of range 0..{max_steps}"
                         )));
@@ -125,7 +126,7 @@ impl LoopedStepModulator {
             }
             DType::U32 => {
                 for &idx in &steps.to_vec::<u32>()? {
-                    if (idx as usize) >= max_steps {
+                    if usize::try_from(idx).ok().is_none_or(|u| u >= max_steps) {
                         return Err(Error::Invalid(format!(
                             "LoopedStepModulator::project_steps: step index {idx} out of range 0..{max_steps}"
                         )));
@@ -138,6 +139,45 @@ impl LoopedStepModulator {
                 )));
             }
         }
+        Ok(())
+    }
+
+    /// Compute per-sample `(gamma, beta)` of shape `[B, dim]` for batched integer indices `steps`
+    /// (`[B]`, `I64` or `U32`).
+    ///
+    /// CPU indices are bounds-checked directly against `0..max_steps`. Device tensors (GPU/WebGPU)
+    /// execute upload- and readback-free on-device lookup (`ForwardPlans`-safe) and must be pre-validated
+    /// in `0..max_steps`; call [`Self::project_steps_checked`] to read back and validate device indices.
+    pub fn project_steps(&self, steps: &Tensor) -> Result<(Tensor, Tensor)> {
+        if steps.rank() != 1 {
+            return Err(Error::Invalid(format!(
+                "LoopedStepModulator::project_steps: steps must be 1-D [B], got {:?}",
+                steps.dims()
+            )));
+        }
+        if !matches!(steps.dtype(), DType::I64 | DType::U32) {
+            return Err(Error::Invalid(format!(
+                "LoopedStepModulator::project_steps: steps must be I64 or U32, got {}",
+                steps.dtype()
+            )));
+        }
+        if steps.device().is_cpu() {
+            self.validate_step_indices_sync(steps)?;
+        }
+        let emb = self.step_embed.forward(steps)?;
+        self.project_embedded(&emb)
+    }
+
+    /// Like [`Self::project_steps`], but also reads back and validates device `steps` indices against
+    /// `0..max_steps` (returns `Error::Invalid` on out-of-range indices on native GPU as well as CPU).
+    pub fn project_steps_checked(&self, steps: &Tensor) -> Result<(Tensor, Tensor)> {
+        if steps.rank() != 1 {
+            return Err(Error::Invalid(format!(
+                "LoopedStepModulator::project_steps: steps must be 1-D [B], got {:?}",
+                steps.dims()
+            )));
+        }
+        self.validate_step_indices_sync(steps)?;
         let emb = self.step_embed.forward(steps)?;
         self.project_embedded(&emb)
     }
@@ -224,6 +264,33 @@ impl LoopedStepModulator {
             )));
         }
         Self::apply_mod("LoopedStepModulator::modulate_4d_steps", x, c, self.dim, &gamma, &beta, [b, c, 1, 1])
+    }
+
+    /// Modulate a 4-D `NCHW` tensor `[B, C, H, W]` with per-sample step indices `steps` (`[B]`),
+    /// explicitly reading back and validating device indices against `0..max_steps`.
+    pub fn modulate_4d_steps_checked(&self, x: &Tensor, steps: &Tensor) -> Result<Tensor> {
+        let (b, c, _, _) = x.dims4().map_err(|_| {
+            Error::Invalid(format!(
+                "LoopedStepModulator::modulate_4d_steps_checked: expected [B, C, H, W], got {:?}",
+                x.dims()
+            ))
+        })?;
+        let (gamma, beta) = self.project_steps_checked(steps)?;
+        if gamma.dims()[0] != b {
+            return Err(Error::Invalid(format!(
+                "LoopedStepModulator::modulate_4d_steps_checked: batch mismatch (input {b}, steps {})",
+                gamma.dims()[0]
+            )));
+        }
+        Self::apply_mod(
+            "LoopedStepModulator::modulate_4d_steps_checked",
+            x,
+            c,
+            self.dim,
+            &gamma,
+            &beta,
+            [b, c, 1, 1],
+        )
     }
 
     /// Modulate a 3-D token tensor `[B, T, D]` with per-sample step indices `steps` (`[B]`).

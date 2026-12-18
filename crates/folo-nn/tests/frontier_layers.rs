@@ -159,21 +159,20 @@ fn sinkhorn_birkhoff_properties_conservation_and_grad_check() {
     let p_big = sinkhorn_birkhoff(&big_offset, 1).unwrap();
     close(&p_big, &Tensor::full([2, 2], 0.5), 1e-5, "large offset iters=1");
 
-    // Boundary-support finite-iteration logits never amplify identical streams (||P||_2 <= 1).
+    // Boundary-support finite-iteration logits are exact Birkhoff doubly stochastic matrices even at
+    // iters = 1 and default iters = 20 (exact unit row/col sums, mean conservation, ||P||_2 <= 1).
     let asym = Tensor::from_slice(&[0.0f32, -500.0, 0.0, 0.0], [2, 2]).unwrap();
-    let p_asym = sinkhorn_birkhoff(&asym, DEFAULT_SINKHORN_ITERS).unwrap();
-    let p_asym_v = f32s(&p_asym);
-    assert!(spectral_norm(&p_asym_v, 2) <= 1.0 + 1e-6, "asym spectral norm > 1");
-    for i in 0..2 {
-        let rsum: f32 = (0..2).map(|j| p_asym_v[i * 2 + j]).sum();
-        let csum: f32 = (0..2).map(|j| p_asym_v[j * 2 + i]).sum();
-        assert!(rsum <= 1.0 + 1e-6 && csum <= 1.0 + 1e-6, "asym marginal > 1: r={rsum}, c={csum}");
-    }
     let identical = Tensor::ones([2, 4]);
-    let mixed = p_asym.matmul(&identical).unwrap();
+    let mean_in = identical.mean(0, false).unwrap();
     let n_in: f64 = f32s(&identical).iter().map(|&v| (v as f64) * (v as f64)).sum::<f64>().sqrt();
-    let n_out: f64 = f32s(&mixed).iter().map(|&v| (v as f64) * (v as f64)).sum::<f64>().sqrt();
-    assert!(n_out <= n_in + 1e-5, "finite-iter Sinkhorn amplified identical streams: {n_out} > {n_in}");
+    for iters in [1usize, DEFAULT_SINKHORN_ITERS] {
+        let p_asym = sinkhorn_birkhoff(&asym, iters).unwrap();
+        assert_birkhoff(&p_asym, 1e-5, &format!("asym iters={iters}"));
+        let mixed = p_asym.matmul(&identical).unwrap();
+        close(&mixed.mean(0, false).unwrap(), &mean_in, 1e-5, &format!("asym mean iters={iters}"));
+        let n_out: f64 = f32s(&mixed).iter().map(|&v| (v as f64) * (v as f64)).sum::<f64>().sqrt();
+        assert!(n_out <= n_in + 1e-5, "finite-iter Sinkhorn amplified identical streams: {n_out} > {n_in}");
+    }
 
     // Non-finite logits propagate non-finite values cleanly without panicking.
     let p_nan =
@@ -353,6 +352,13 @@ fn mhc_step0_identity_determinism_and_grad_checks() {
         )
         .is_err()
     );
+    assert!(
+        ManifoldHyperConnect::try_new(
+            ManifoldHyperConnectConfig::new(1).dynamic(isize::MAX as usize / 4 + 1),
+            &mut rng
+        )
+        .is_err()
+    );
     assert!(mhc_dyn.forward_spatial(&x4, |u| Ok(u.clone())).is_err());
     assert!(mhc_dyn.forward_tokens(&x5, |u| Ok(u.clone())).is_err());
     assert!(ManifoldHyperConnect::collapse_streams(&Tensor::zeros([2, 0, 4])).is_err());
@@ -453,7 +459,51 @@ fn diff_mha_noise_cancellation_rope_masks_and_grad_checks() {
     let y_stable = stable_lam.forward(&randn(&[1, 3, 8], &mut rng)).unwrap();
     assert!(f32s(&y_stable).iter().all(|v| v.is_finite()));
 
-    // 3. out_zero_init produces exact zeros; determinism holds; FlashAttention matches dense masked path.
+    // 2c. Asymmetric extreme lambda dots (90, 0) stay finite through F32 subln even under F16 inputs.
+    let asym_lam = DiffMultiHeadAttention::from_parts(
+        DiffMultiHeadAttentionConfig::new(8, 1).qk_norm(false).bias(false).lambda_init(0.2),
+        Linear::new(8, 24, false, &mut rng),
+        None,
+        None,
+        RmsNorm::new(8).unwrap(),
+        Linear::new(8, 8, false, &mut rng),
+        Tensor::from_slice(&[90.0f32, 0.0, 0.0, 0.0], [4]).unwrap(),
+        Tensor::from_slice(&[1.0f32, 0.0, 0.0, 0.0], [4]).unwrap(),
+        Tensor::zeros([4]),
+        Tensor::zeros([4]),
+    )
+    .unwrap();
+    let y_asym = asym_lam.forward(&randn(&[1, 3, 8], &mut rng)).unwrap();
+    assert!(f32s(&y_asym).iter().all(|v| v.is_finite()), "asymmetric extreme lambda overflowed");
+
+    // 2d. Large-offset unnormalized training logits (qk_norm=false, equal ~1e8 scores) keep exact
+    //     finite gradients (no FlashAttention LSE cancellation during training).
+    let no_qkn_cfg = DiffMultiHeadAttentionConfig::new(8, 1).qk_norm(false).bias(false).lambda_init(0.2);
+    let mut big_w = vec![0.0f32; 24 * 8];
+    for i in 0..8 {
+        big_w[i * 8 + i] = 1.0;
+        big_w[(8 + i) * 8 + i] = 1.0;
+        big_w[(16 + i) * 8 + i] = 1.0;
+    }
+    let big_m = DiffMultiHeadAttention::from_parts(
+        no_qkn_cfg,
+        Linear::from_tensors(Tensor::from_vec(big_w, [24, 8]).unwrap(), None).unwrap(),
+        None,
+        None,
+        RmsNorm::new(8).unwrap(),
+        Linear::new(8, 8, false, &mut rng),
+        Tensor::zeros([4]),
+        Tensor::zeros([4]),
+        Tensor::zeros([4]),
+        Tensor::zeros([4]),
+    )
+    .unwrap();
+    let x_big = Tensor::full([1, 2, 8], 1e4).requires_grad_();
+    let y_big = big_m.forward(&x_big).unwrap();
+    let g_big = y_big.sum_all().unwrap().backward().unwrap();
+    assert!(f32s(&y_big).iter().chain(&f32s(g_big.get(&x_big).unwrap())).all(|v| v.is_finite()));
+
+    // 3. out_zero_init produces exact zeros; determinism holds; no_grad FlashAttention matches dense masked path.
     let z =
         DiffMultiHeadAttention::new(DiffMultiHeadAttentionConfig::new(16, 2).out_zero_init(true), &mut rng);
     assert!(f32s(&z.forward(&randn(&[2, 4, 16], &mut rng)).unwrap()).iter().all(|&v| v == 0.0));
@@ -462,12 +512,11 @@ fn diff_mha_noise_cancellation_rope_masks_and_grad_checks() {
     let x_seq = randn(&[2, 4, 16], &mut rng);
     assert_eq!(bits(&d_a.forward(&x_seq).unwrap()), bits(&d_b.forward(&x_seq).unwrap()));
     let zero_mask = Tensor::zeros([1, 1, 4, 4]);
-    close(
-        &dmha.forward(&x_seq).unwrap(),
-        &dmha.forward_with(&x_seq, None, None, Some(&zero_mask)).unwrap(),
-        1e-5,
-        "flash vs dense unmasked",
-    );
+    let (y_flash_ng, y_dense_ng) = {
+        let _g = no_grad();
+        (dmha.forward(&x_seq).unwrap(), dmha.forward_with(&x_seq, None, None, Some(&zero_mask)).unwrap())
+    };
+    close(&y_flash_ng, &y_dense_ng, 1e-5, "flash vs dense unmasked no_grad");
 
     // 4. Causal flag matches explicit upper-triangular -inf mask, and fully masked rows stay finite.
     let mut mv = vec![0.0f32; 16];
@@ -654,6 +703,7 @@ fn looped_step_modulator_identity_determinism_and_grad_checks() {
     assert!(LoopedStepModulator::new(4, 8, 0, &mut rng).is_err());
     assert!(LoopedStepModulator::new(usize::MAX / 2 + 1, 2, 1, &mut rng).is_err());
     assert!(LoopedStepModulator::new(4, usize::MAX / 2 + 1, 2, &mut rng).is_err());
+    assert!(LoopedStepModulator::new(isize::MAX as usize / 4 + 1, 1, 1, &mut rng).is_err());
     assert!(lsm.modulate_4d(&x4, 8).is_err());
     assert!(lsm.modulate(&Tensor::zeros([2, 6]), 0).is_err());
     assert!(lsm.modulate_4d_steps(&x4, &Tensor::from_slice(&[0i64], [1]).unwrap()).is_err());
@@ -661,6 +711,7 @@ fn looped_step_modulator_identity_determinism_and_grad_checks() {
     assert!(lsm4.modulate_4d_steps(&x4, &Tensor::from_slice(&[0i64, 4], [2]).unwrap()).is_err());
     assert!(lsm4.modulate_4d_steps(&x4, &Tensor::from_slice(&[-1i64, 2], [2]).unwrap()).is_err());
     assert!(lsm4.modulate_4d_steps(&x4, &Tensor::from_slice(&[0u32, 4], [2]).unwrap()).is_err());
+    assert!(lsm4.modulate_4d_steps_checked(&x4, &Tensor::from_slice(&[0i64, 3], [2]).unwrap()).is_ok());
 
     // 5. End-to-end `.folo` weights round-trip covering all three frontier layers.
     struct FrontierBundle {
@@ -782,6 +833,15 @@ fn gpu_frontier_layers_parity_and_amp() {
         close(&yda, &ydc, 3e-2, "amp diff_mha");
         let gda = yda.sum_all().unwrap().backward().unwrap();
         assert!(f32s(gda.get(&fmg).unwrap()).iter().all(|v| v.is_finite()));
+        // Masked vs unmasked AMP no_grad parity on large base values (no F16 pre-subtraction rounding).
+        let _g = no_grad();
+        let mut hi = vec![1024.0f32; 16];
+        hi.extend([1025.0f32; 16]);
+        let x_hi = up(&Tensor::from_slice(&hi, [1, 2, 16]).unwrap());
+        let zmask = up(&Tensor::zeros([1, 1, 2, 2]));
+        let yf = dg.forward(&x_hi).unwrap();
+        let ym = dg.forward_with(&x_hi, None, None, Some(&zmask)).unwrap();
+        close(&yf, &ym, 5e-3, "amp diff_mha flash vs masked high-value");
     }
 
     // 4. LoopedStepModulator GPU parity + AMP.
@@ -803,9 +863,17 @@ fn gpu_frontier_layers_parity_and_amp() {
         let gla = yla.sum_all().unwrap().backward().unwrap();
         assert!(f32s(gla.get(&fmg).unwrap()).iter().all(|v| v.is_finite()));
     }
-    // GPU batched step validation matches CPU (rejects both max_steps and -1).
+    // GPU valid batched steps (zero-readback) match CPU, while checked path rejects max_steps and -1.
+    let ok_steps_c = Tensor::from_slice(&[0i64, 3], [2]).unwrap();
+    let ok_steps_g = up(&ok_steps_c);
+    close(
+        &lsmg.modulate_4d_steps(&fmg, &ok_steps_g).unwrap(),
+        &lsmc.modulate_4d_steps(&fmc, &ok_steps_c).unwrap(),
+        1e-4,
+        "gpu loop_mod valid batched steps",
+    );
     let bad_hi = up(&Tensor::from_slice(&[0i64, 4], [2]).unwrap());
     let bad_neg = up(&Tensor::from_slice(&[-1i64, 1], [2]).unwrap());
-    assert!(lsmg.modulate_4d_steps(&fmg, &bad_hi).is_err());
-    assert!(lsmg.modulate_4d_steps(&fmg, &bad_neg).is_err());
+    assert!(lsmg.modulate_4d_steps_checked(&fmg, &bad_hi).is_err());
+    assert!(lsmg.modulate_4d_steps_checked(&fmg, &bad_neg).is_err());
 }

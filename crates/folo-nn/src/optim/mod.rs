@@ -589,8 +589,9 @@ fn is_no_decay_scale(name: &str, t: &Tensor) -> bool {
 pub struct StandardGroups {
     /// Weights that get weight decay.
     pub decay: Vec<(String, Tensor)>,
-    /// Normalisation γ (`BatchNorm2d`, `GroupNorm`, `LayerNorm`, `RmsNorm`) and 1-D scale/gate parameters
-    /// (`gamma_id`, `alpha_raw`) with no weight decay.
+    /// Normalisation γ (`BatchNorm2d`, `GroupNorm`, `LayerNorm`, `RmsNorm`), 1-D scale/gate parameters
+    /// (`gamma_id`, `alpha_raw`), `ManifoldHyperConnect`/`DynamicRouter` routing biases and gates, and
+    /// `DiffMultiHeadAttention` `lambda_*` vectors with no weight decay.
     pub bn: Vec<(String, Tensor)>,
     /// Biases (normalisation β and layer biases).
     pub bias: Vec<(String, Tensor)>,
