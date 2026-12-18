@@ -87,7 +87,31 @@ pub(crate) fn gemm_arows(
     while kb < k {
         let kc = KC.min(k - kb);
         let acc = accumulate || kb != 0;
-        for q in 0..panels {
+        let mut q = 0;
+        #[cfg(target_arch = "x86_64")]
+        if super::pair::enabled(m, n, kc) {
+            let full_panels = n / NR;
+            while q + 2 <= full_panels {
+                let first = b[q * b_stride + kb * NR..].as_ptr();
+                let second = b[(q + 1) * b_stride + kb * NR..].as_ptr();
+                // SAFETY: caller guarantees `k` floats from `a[r] + a_off`, `b` covers both
+                // panels for `kb..kb + kc`, and `c` covers `m x (2 * NR)` from column `q * NR`.
+                unsafe {
+                    super::pair::run::<1, false>(
+                        kc,
+                        |i, mr| std::array::from_fn(|r| a[i + if r < mr { r } else { 0 }].add(a_off + kb)),
+                        0..m,
+                        |p| (first.add(p * NR), second.add(p * NR)),
+                        c.as_mut_ptr().add(q * NR),
+                        ldc,
+                        acc,
+                        None,
+                    );
+                }
+                q += 2;
+            }
+        }
+        while q < panels {
             let j = q * NR;
             let bp = &b[q * b_stride + kb * NR..][..kc * NR];
             let mut i = 0;
@@ -112,6 +136,7 @@ pub(crate) fn gemm_arows(
                 }
                 i += MR;
             }
+            q += 1;
         }
         kb += KC;
     }

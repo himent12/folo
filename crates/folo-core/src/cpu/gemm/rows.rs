@@ -163,7 +163,17 @@ pub(crate) fn gemm_rows<A: Operand>(
         // Packing a panel is only worthwhile when several micro-kernels read it. A row split can
         // make this tile much shorter than the original convolution's channel count.
         let pack = b.pack && th >= 5 * MR;
-        let panel_len = if pack || !tw.is_multiple_of(NR) { KC.min(sb.ksz) * NR } else { 0 };
+        #[cfg(target_arch = "x86_64")]
+        let pair_pack = pack && super::pair::enabled(th, tw, KC.min(sb.ksz));
+        #[cfg(not(target_arch = "x86_64"))]
+        let pair_pack = false;
+        let panel_len = if pair_pack {
+            2 * KC.min(sb.ksz) * NR
+        } else if pack || !tw.is_multiple_of(NR) {
+            KC.min(sb.ksz) * NR
+        } else {
+            0
+        };
         let run = |ct: *mut f32, ldc: usize| {
             with_aligned_scratch(panel_len, |panel| {
                 let mut kb = 0;
@@ -173,6 +183,89 @@ pub(crate) fn gemm_rows<A: Operand>(
                     let finished = sb.last && kb + kc == sb.ksz;
                     let rows = &b.rows[sb.s0 + kb..sb.s0 + kb + kc];
                     let mut j = j0;
+                    #[cfg(target_arch = "x86_64")]
+                    if super::pair::enabled(th, tw, kc) {
+                        let epi = reg.filter(|_| finished);
+                        while j1 - j >= 2 * NR {
+                            // SAFETY: each input row (or gathered panel pair) covers `2 * NR`
+                            // floats for all `kc` steps, A covers the super-block, and this
+                            // task owns both complete panels starting at `j - j0` in the tile.
+                            unsafe {
+                                let c_pair = ct.add(j - j0);
+                                if pack {
+                                    debug_assert!(panel.len() >= 2 * kc * NR);
+                                    gather(rows, j, NR, &mut panel[..kc * NR]);
+                                    gather(rows, j + NR, NR, &mut panel[kc * NR..2 * kc * NR]);
+                                    let first = panel.as_ptr();
+                                    let second = panel.as_ptr().add(kc * NR);
+                                    let b_pair = |p| (first.add(p * NR), second.add(p * NR));
+                                    if let Some(ar) = sb.ain {
+                                        super::pair::run::<1, false>(
+                                            kc,
+                                            |i, mr| ar.panel(i, mr, sb.s0 + kb),
+                                            i0..i1,
+                                            b_pair,
+                                            c_pair,
+                                            ldc,
+                                            acc,
+                                            epi,
+                                        );
+                                    } else {
+                                        debug_assert!(i0.is_multiple_of(MR));
+                                        let pa_base = sb.pa.as_ptr();
+                                        super::pair::run::<MR, false>(
+                                            kc,
+                                            |i, _| {
+                                                let start = pa_base.add((i / MR) * MR * sb.ksz + kb * MR);
+                                                std::array::from_fn(|r| start.add(r))
+                                            },
+                                            i0..i1,
+                                            b_pair,
+                                            c_pair,
+                                            ldc,
+                                            acc,
+                                            epi,
+                                        );
+                                    }
+                                } else {
+                                    let rptr = rows.as_ptr();
+                                    let b_pair = |p| {
+                                        let bp = (*rptr.add(p)).add(j);
+                                        (bp, bp.add(NR))
+                                    };
+                                    if let Some(ar) = sb.ain {
+                                        super::pair::run::<1, false>(
+                                            kc,
+                                            |i, mr| ar.panel(i, mr, sb.s0 + kb),
+                                            i0..i1,
+                                            b_pair,
+                                            c_pair,
+                                            ldc,
+                                            acc,
+                                            epi,
+                                        );
+                                    } else {
+                                        debug_assert!(i0.is_multiple_of(MR));
+                                        let pa_base = sb.pa.as_ptr();
+                                        super::pair::run::<MR, false>(
+                                            kc,
+                                            |i, _| {
+                                                let start = pa_base.add((i / MR) * MR * sb.ksz + kb * MR);
+                                                std::array::from_fn(|r| start.add(r))
+                                            },
+                                            i0..i1,
+                                            b_pair,
+                                            c_pair,
+                                            ldc,
+                                            acc,
+                                            epi,
+                                        );
+                                    }
+                                }
+                            }
+                            j += 2 * NR;
+                        }
+                    }
                     while j < j1 {
                         let nr = NR.min(j1 - j);
                         let in_place = nr == NR && !pack;

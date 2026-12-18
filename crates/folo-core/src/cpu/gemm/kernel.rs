@@ -388,6 +388,33 @@ pub(crate) fn gemm_packed_a_strided_b_serial(
     while kb < k {
         let kc = KC.min(k - kb);
         let mut j = 0;
+        #[cfg(target_arch = "x86_64")]
+        if super::pair::enabled(m, n, kc) {
+            while n - j >= 2 * NR {
+                // SAFETY: the checked A length covers the padded rows of the last panel.
+                // B and C both have two full panels left on every row, and kb > 0 only
+                // after the first block initialized the whole output.
+                unsafe {
+                    super::pair::run::<MR, false>(
+                        kc,
+                        |i, _| {
+                            let start = ap_base.add((i / MR) * k * MR + kb * MR);
+                            std::array::from_fn(|r| start.add(r))
+                        },
+                        0..m,
+                        |p| {
+                            let v = bp_base.add((p + kb) * ldb + j);
+                            (v, v.add(NR))
+                        },
+                        cp_base.add(j),
+                        ldc,
+                        kb != 0,
+                        None,
+                    );
+                }
+                j += 2 * NR;
+            }
+        }
         while j < n {
             // SAFETY: `(kb + kc - 1) * ldb + j + NR <= (k - 1) * ldb + n <= b.len()`.
             let bp = unsafe { bp_base.add(kb * ldb + j) };

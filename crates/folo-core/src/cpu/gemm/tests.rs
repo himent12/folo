@@ -225,3 +225,303 @@ fn packed_a_strided_b_matches_packed_kernel_bitwise() {
         assert_eq!(bits(&got), bits(&want), "gemm_packed_a_strided_b_serial {m}x{n}x{k}");
     }
 }
+
+#[test]
+fn paired_panels_keep_partial_sums_and_trim_shifted_rows() {
+    // Two complete pairs, one full panel, and two trailing columns.
+    // Exercise both row-major (`ARows`) and transposed (packed A) paths, odd and even K,
+    // both in-place and gathered `gemm_rows`, and fused + unfused epilogues.
+    for &(m, k) in &[(13, KC + 33), (35, KC + 66)] {
+        let (n, stride, ldc) = (82, 83, 85);
+        let a = data(m * k + 3, 14 + k as u32);
+        let at = transpose(&a[3..], m, k);
+        let weight = Strided::lhs(&a, 3, k, 1);
+        let packed = Strided::lhs(&at, 0, 1, m);
+        let b = data(stride * k, 27 + m as u32);
+        let rhs = Strided::rhs(&b, 1, stride, 1);
+        let ptrs: Vec<_> = (0..k).map(|p| b[p * stride + 1..].as_ptr()).collect();
+        let bias = data(m, 21);
+
+        for act in [None, Some(UnaryOp::Silu), Some(UnaryOp::Relu), Some(UnaryOp::Gelu)] {
+            let epi = Some(BiasAct { bias: Some(&bias), act });
+            let init = data(m * ldc, 6);
+            // Single-panel reference: each call has width <= NR so `pair::enabled` is always false.
+            let mut single = init.clone();
+            for col in (0..n).step_by(NR) {
+                let nr = NR.min(n - col);
+                let rhs_col = Strided::rhs(&b, 1 + col, stride, 1);
+                gemm_ex(m, nr, k, &weight, &rhs_col, &mut single[col..], ldc, true, 1, epi);
+            }
+            let (mut row_actual, mut pack_actual) = (init.clone(), init);
+            gemm_ex(m, n, k, &weight, &rhs, &mut row_actual, ldc, true, 1, epi);
+            gemm_ex(m, n, k, &packed, &rhs, &mut pack_actual, ldc, true, 1, epi);
+            assert_eq!(bits(&row_actual), bits(&single), "gemm_ex row-major {m}x{n}x{k} {act:?}");
+            assert_eq!(bits(&pack_actual), bits(&single), "gemm_ex packed {m}x{n}x{k} {act:?}");
+        }
+
+        let epi = Some(BiasAct { bias: Some(&bias), act: Some(UnaryOp::Silu) });
+        let map = ColumnMap { wp: 41, ow: 37 };
+        for pack_b in [false, true] {
+            let rows = RowPtrs { rows: &ptrs, n, pack: pack_b };
+            let mut trimmed_row = vec![f32::NAN; m * map.ow * 2];
+            let mut trimmed_pack = trimmed_row.clone();
+            gemm_rows(m, k, &weight, &rows, &mut trimmed_row, map, 1, epi);
+            gemm_rows(m, k, &packed, &rows, &mut trimmed_pack, map, 1, epi);
+            assert!(trimmed_row.iter().all(|v| v.is_finite()));
+            assert_eq!(bits(&trimmed_row), bits(&trimmed_pack), "gemm_rows {m}x{n}x{k} pack={pack_b}");
+            // Compare every kept column against a single-panel `gemm_ex` reference.
+            let mut want = vec![0f32; m * n];
+            for col in (0..n).step_by(NR) {
+                let nr = NR.min(n - col);
+                let rhs_col = Strided::rhs(&b, 1 + col, stride, 1);
+                gemm_ex(m, nr, k, &weight, &rhs_col, &mut want[col..], n, false, 1, epi);
+            }
+            for i in 0..m {
+                for y in 0..2 {
+                    let got_slice = &trimmed_row[i * map.ow * 2 + y * map.ow..][..map.ow];
+                    let want_slice = &want[i * n + y * map.wp..][..map.ow];
+                    assert_eq!(bits(got_slice), bits(want_slice), "gemm_rows trim i={i} y={y} pack={pack_b}");
+                }
+            }
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn paired_panels_threshold_and_direct_kernel_parity() {
+    use super::arows::{arows_kernel, continuation_kernel};
+    let expected = crate::cpu::has_avx2_fma()
+        && std::is_x86_feature_detected!("avx512f")
+        && std::env::var_os("FOLO_GEMM_NO_AVX512").is_none_or(|v| v.is_empty() || v == "0");
+    assert_eq!(uses_avx512(), expected);
+    assert_eq!(pair::enabled(MR, NR * 2, pair::MIN_KC), expected);
+    assert_eq!(pair::enabled(MR, NR * 2, pair::MIN_KC + 1), expected);
+    assert!(!pair::enabled(MR - 1, NR * 2, KC));
+    assert!(!pair::enabled(MR, NR * 2 - 1, KC));
+    assert!(!pair::enabled(MR, NR * 2, pair::MIN_KC - 1));
+
+    if !expected {
+        return;
+    }
+    let (akern, ckern) = (arows_kernel(), continuation_kernel());
+    let bias = [0.5f32, -1.0, 0.0, 2.0, -0.25, 1.0, -0.5, 0.75, 0.0, -1.25, 0.25];
+    for kc in [0, 1, 2, 3, 4, 5, 32, 33, 37] {
+        for m in [1, 2, 5, MR, MR + 1, MR + 5] {
+            let ldc = 2 * NR + 3;
+            let a_row = data(m * kc, 41 + kc as u32);
+            let mut a_pack = vec![0f32; m.div_ceil(MR) * kc * MR];
+            for i in 0..m {
+                for p in 0..kc {
+                    a_pack[((i / MR) * kc + p) * MR + (i % MR)] = a_row[i * kc + p];
+                }
+            }
+            let b0 = data(kc * NR, 51 + m as u32);
+            let b1 = data(kc * NR, 61 + m as u32);
+            let prior = data(m * ldc, 71);
+            for acc in [false, true] {
+                for act in FUSED_ACTS {
+                    for with_bias in [false, true] {
+                        let epi = (with_bias || act.is_some())
+                            .then_some(BiasAct { bias: with_bias.then_some(&bias[..m]), act });
+                        let (mut want, mut got_r, mut got_p) = (prior.clone(), prior.clone(), prior.clone());
+                        // SAFETY: buffers sized for `m x (2 * NR)` with stride `ldc` and depth `kc`;
+                        // `expected` confirmed AVX2 + FMA + AVX-512F support.
+                        unsafe {
+                            for i in (0..m).step_by(MR) {
+                                let mr = MR.min(m - i);
+                                let re = epi.map(|e| e.kernel_rows(i, mr));
+                                let ap_r: [*const f32; MR] = std::array::from_fn(|r| {
+                                    a_row[(i + if r < mr { r } else { 0 }) * kc..].as_ptr()
+                                });
+                                akern(
+                                    kc,
+                                    &ap_r,
+                                    b0.as_ptr(),
+                                    want.as_mut_ptr().add(i * ldc),
+                                    ldc,
+                                    mr,
+                                    NR,
+                                    acc,
+                                    re.as_ref(),
+                                );
+                                akern(
+                                    kc,
+                                    &ap_r,
+                                    b1.as_ptr(),
+                                    want.as_mut_ptr().add(i * ldc + NR),
+                                    ldc,
+                                    mr,
+                                    NR,
+                                    acc,
+                                    re.as_ref(),
+                                );
+                            }
+                            pair::run::<1, false>(
+                                kc,
+                                |i, mr| {
+                                    std::array::from_fn(|r| {
+                                        a_row[(i + if r < mr { r } else { 0 }) * kc..].as_ptr()
+                                    })
+                                },
+                                0..m,
+                                |p| (b0.as_ptr().add(p * NR), b1.as_ptr().add(p * NR)),
+                                got_r.as_mut_ptr(),
+                                ldc,
+                                acc,
+                                epi,
+                            );
+                            pair::run::<MR, false>(
+                                kc,
+                                |i, _| {
+                                    let s = a_pack.as_ptr().add((i / MR) * kc * MR);
+                                    std::array::from_fn(|r| s.add(r))
+                                },
+                                0..m,
+                                |p| (b0.as_ptr().add(p * NR), b1.as_ptr().add(p * NR)),
+                                got_p.as_mut_ptr(),
+                                ldc,
+                                acc,
+                                epi,
+                            );
+                        }
+                        assert_eq!(bits(&got_r), bits(&want), "pair STEP=1 kc={kc} m={m} acc={acc} {act:?}");
+                        assert_eq!(bits(&got_p), bits(&want), "pair STEP=MR kc={kc} m={m} acc={acc} {act:?}");
+                    }
+                }
+            }
+            // Verify SEED=true (`Destination::Continue`) parity against `continuation_kernel`.
+            let epi = Some(BiasAct { bias: Some(&bias[..m]), act: Some(UnaryOp::Silu) });
+            let (mut want_s, mut got_s) = (prior.clone(), prior);
+            // SAFETY: `prior` is initialized across `m x ldc`, and AVX-512F is confirmed above.
+            unsafe {
+                for i in (0..m).step_by(MR) {
+                    let mr = MR.min(m - i);
+                    let re = epi.map(|e| e.kernel_rows(i, mr));
+                    let ap_r: [*const f32; MR] =
+                        std::array::from_fn(|r| a_row[(i + if r < mr { r } else { 0 }) * kc..].as_ptr());
+                    ckern(
+                        kc,
+                        &ap_r,
+                        b0.as_ptr(),
+                        want_s.as_mut_ptr().add(i * ldc),
+                        ldc,
+                        mr,
+                        NR,
+                        false,
+                        re.as_ref(),
+                    );
+                    ckern(
+                        kc,
+                        &ap_r,
+                        b1.as_ptr(),
+                        want_s.as_mut_ptr().add(i * ldc + NR),
+                        ldc,
+                        mr,
+                        NR,
+                        false,
+                        re.as_ref(),
+                    );
+                }
+                pair::run::<1, true>(
+                    kc,
+                    |i, mr| std::array::from_fn(|r| a_row[(i + if r < mr { r } else { 0 }) * kc..].as_ptr()),
+                    0..m,
+                    |p| (b0.as_ptr().add(p * NR), b1.as_ptr().add(p * NR)),
+                    got_s.as_mut_ptr(),
+                    ldc,
+                    false,
+                    epi,
+                );
+            }
+            assert_eq!(bits(&got_s), bits(&want_s), "pair SEED=true kc={kc} m={m}");
+        }
+    }
+}
+
+#[test]
+fn serial_product_pairs_keep_padding_and_unpaired_panel() {
+    for k in [KC + 33, KC + 34] {
+        let (m, n) = (MR + 1, 5 * NR);
+        let (ldb, ldc) = (n + 11, n + 7);
+        let a = data(m.div_ceil(MR) * MR * k, 193 + k as u32);
+        let b = data(3 + k * ldb, 83);
+        let mut got = data(2 + m * ldc, 11);
+        let mut expected = got.clone();
+        // One panel at a time exercises the ordinary kernel for every K block.
+        for col in (0..n).step_by(NR) {
+            gemm_packed_a_strided_b_serial(m, NR, k, &a, &b[3 + col..], ldb, &mut expected[2 + col..], ldc);
+        }
+        gemm_packed_a_strided_b_serial(m, n, k, &a, &b[3..], ldb, &mut got[2..], ldc);
+        assert_eq!(bits(&got), bits(&expected), "k={k}");
+    }
+}
+
+#[test]
+fn arows_pairs_match_single_panel_bitwise() {
+    for k in [KC + 33, KC + 64] {
+        let (m, n) = (13, 5 * NR + 2);
+        let (a_off, a_stride, ldc) = (3, k + 5, n + 4);
+        let a_buf = data(m * a_stride + a_off, 101 + k as u32);
+        let a_ptrs: Vec<_> = (0..m).map(|i| a_buf[i * a_stride..].as_ptr()).collect();
+        let panels = n.div_ceil(NR);
+        let b_stride = k * NR + 16;
+        let b = data(panels * b_stride, 202);
+        for acc in [false, true] {
+            let mut got = data(m * ldc, 303);
+            let mut expected = got.clone();
+            for q in 0..panels {
+                let col = q * NR;
+                let nr = NR.min(n - col);
+                gemm_arows(
+                    m,
+                    nr,
+                    k,
+                    &a_ptrs,
+                    a_off,
+                    &b[q * b_stride..],
+                    b_stride,
+                    &mut expected[col..],
+                    ldc,
+                    acc,
+                );
+            }
+            gemm_arows(m, n, k, &a_ptrs, a_off, &b, b_stride, &mut got, ldc, acc);
+            assert_eq!(bits(&got), bits(&expected), "gemm_arows k={k} acc={acc}");
+        }
+    }
+}
+
+#[test]
+fn continue_pairs_seed_before_first_fma_bitwise() {
+    for k in [33usize, 64] {
+        let (m, n) = (13, 4 * NR);
+        let mut a = vec![0f32; m * k];
+        for i in 0..m {
+            a[i * k] = -1e8;
+            a[i * k + 1] = 1.0 + i as f32 * 0.25;
+            for p in 2..k {
+                a[i * k + p] = ((i * 7 + p) % 5) as f32 * 0.125;
+            }
+        }
+        let b = vec![1f32; k * n];
+        let bias = data(m, 99);
+        let epi = BiasAct { bias: Some(&bias), act: Some(UnaryOp::Silu) };
+        let lhs = Strided::lhs(&a, 0, k, 1);
+        let rhs = Strided::rhs(&b, 0, n, 1);
+        let init = vec![1e8f32; m * n];
+        let mut got = init.clone();
+        gemm_continue(m, n, k, &lhs, &rhs, &mut got, 1, epi);
+        // Single-panel reference (`n = NR` skips twin-column).
+        let mut want = vec![0f32; m * n];
+        for col in (0..n).step_by(NR) {
+            let mut c_col = vec![1e8f32; m * NR];
+            let rhs_col = Strided::rhs(&b, col, n, 1);
+            gemm_continue(m, NR, k, &lhs, &rhs_col, &mut c_col, 1, epi);
+            for i in 0..m {
+                want[i * n + col..i * n + col + NR].copy_from_slice(&c_col[i * NR..(i + 1) * NR]);
+            }
+        }
+        assert_eq!(bits(&got), bits(&want), "gemm_continue k={k}");
+    }
+}

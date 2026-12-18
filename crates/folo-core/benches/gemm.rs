@@ -2,7 +2,7 @@
 
 use std::time::{Duration, Instant};
 
-use folo_core::cpu::gemm::{sgemm, uses_avx2};
+use folo_core::cpu::gemm::{sgemm, uses_avx2, uses_avx512};
 use folo_core::rng::Rng;
 use folo_core::{Tensor, no_grad};
 
@@ -18,7 +18,12 @@ fn bench(budget: Duration, mut f: impl FnMut()) -> f64 {
 }
 
 fn main() {
-    println!("sgemm, {} threads, avx2+fma kernel: {}", rayon::current_num_threads(), uses_avx2());
+    println!(
+        "sgemm, {} threads, avx2+fma kernel: {}, avx512f pair: {}",
+        rayon::current_num_threads(),
+        uses_avx2(),
+        uses_avx512(),
+    );
     println!("{:>6} {:>12} {:>12} {:>14}", "size", "best ms", "GFLOPS", "Tensor GFLOPS");
     let (_g, mut rng, budget) = (no_grad(), Rng::seed(1), Duration::from_millis(1500));
     for n in [256usize, 512, 1024, 2048] {
