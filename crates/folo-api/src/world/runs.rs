@@ -25,7 +25,7 @@ api_enums! {
         #[default] Euler => "First-order explicit Euler integrator.",
         Midpoint => "Second-order explicit midpoint integrator.",
         Heun => "Second-order Heun predictor-corrector integrator.",
-        UniPc2 => "Second-order variable-step multi-step predictor (AB2 / UniPC-2, 1 NFE/step).",
+        UniPc2 => "Second-order AB2 / UniPC-2 integrator.",
         #[serde(other)] #[cfg_attr(feature = "schema", schemars(skip))] Unknown =>
             "An ODE solver this build does not know (from a newer server or client): decodes instead of failing the whole list, and is refused in requests (`invalid_config`). Never sent; not in the schema.",
     }

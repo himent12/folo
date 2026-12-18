@@ -74,7 +74,7 @@ args_structs! {
         #[serde(default)] #[schemars(range(min = 1, max = 64))] pub rollout_horizon: Option<u32>,
         /// ODE denoising steps (1..=128, default 4).
         #[serde(default)] #[schemars(range(min = 1, max = 128))] pub denoise_steps: Option<u32>,
-        /// ODE solver (`euler`, `midpoint`, `heun`, `unipc2`).
+        /// ODE solver.
         #[serde(default)] pub solver: Option<WorldOdeSolver>,
         /// Initial learning rate (default 3e-4).
         #[serde(default)] pub lr0: Option<f32>,
@@ -142,7 +142,7 @@ args_structs! {
         #[serde(default)] #[schemars(range(min = 1, max = 64))] pub rollout_horizon: Option<u32>,
         /// Override ODE denoising steps (1..=128).
         #[serde(default)] #[schemars(range(min = 1, max = 128))] pub denoise_steps: Option<u32>,
-        /// Override ODE solver (`euler`, `midpoint`, `heun`, `unipc2`).
+        /// Override ODE solver.
         #[serde(default)] pub solver: Option<WorldOdeSolver>,
         /// RNG seed (default 0).
         #[serde(default)] pub seed: Option<u64>,
@@ -168,7 +168,7 @@ args_structs! {
         #[serde(default)] pub init: Option<WorldSessionInit>,
         /// Override ODE steps (1..=128; open only).
         #[serde(default)] #[schemars(range(min = 1, max = 128))] pub denoise_steps: Option<u32>,
-        /// Override ODE solver (`euler`, `midpoint`, `heun`, `unipc2`; open only).
+        /// Override ODE solver (open only).
         #[serde(default)] pub solver: Option<WorldOdeSolver>,
         /// Sampling RNG seed.
         #[serde(default)] pub seed: Option<u64>,
@@ -189,7 +189,7 @@ args_structs! {
         #[serde(default)] #[schemars(range(min = 1, max = 64))] pub steps: Option<u32>,
         /// Override ODE steps (1..=128).
         #[serde(default)] #[schemars(range(min = 1, max = 128))] pub denoise_steps: Option<u32>,
-        /// Override ODE solver (`euler`, `midpoint`, `heun`, `unipc2`).
+        /// Override ODE solver.
         #[serde(default)] pub solver: Option<WorldOdeSolver>,
         /// Attach PNG frame as MCP image block.
         #[serde(default)] pub include_image: bool,
@@ -202,7 +202,7 @@ args_structs! {
         pub branches: Vec<Vec<WorldAction>>,
         /// Override ODE steps (1..=128).
         #[serde(default)] #[schemars(range(min = 1, max = 128))] pub denoise_steps: Option<u32>,
-        /// Override ODE solver (`euler`, `midpoint`, `heun`, `unipc2`).
+        /// Override ODE solver.
         #[serde(default)] pub solver: Option<WorldOdeSolver>,
         /// Shared RNG seed across branches.
         #[serde(default)] pub seed: Option<u64>,
