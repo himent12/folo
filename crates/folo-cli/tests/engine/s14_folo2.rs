@@ -56,6 +56,15 @@ fn folo2_train_val_predict_export_and_resume_end_to_end() {
     let bs = s(&best);
     assert_eq!(read_folo_meta(&best).get("folo.arch").map(String::as_str), Some("folo2-n"));
 
+    // An unsupported size policy must fail before inspecting a dataset or input image.
+    for args in [
+        &["val", "--model", bs, "--data", "unused", "--batch", "1"][..],
+        &["predict", "--model", bs, "unused.jpg"],
+    ] {
+        let e = run_err(args, "--auto-size", 2, "invalid_config");
+        assert!(vs(&e["message"]).contains("auto-size"));
+    }
+
     let v = run_last(&["val", "--model", bs, "--data", ds], "--workers 1 --diagnostics --worst 2");
     assert_match(
         &v,

@@ -108,7 +108,8 @@ from the image before one detector pass. It supports v1 Nano and v2 Small
 and was fitted for the two published models. Use `--refine-edges` with it
 to reproduce the measured settings. Leave out `--imgsz`, `--fit-area` and
 `--rect`. Multi-view, tiled and TTA runs are incompatible. Validation defaults
-to batch one in this mode and rejects larger batches.
+to batch one in this mode and rejects larger batches. Both commands check
+the architecture when opening the model, before reading the images.
 
 Each prediction includes `selected_canvas` as `[width, height]`. The final
 prediction record and the validation record include `"auto_size":true`,

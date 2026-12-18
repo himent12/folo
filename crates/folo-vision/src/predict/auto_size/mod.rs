@@ -77,6 +77,15 @@ impl AutoSize {
     }
 }
 
+impl Detector {
+    /// Largest nominal side the RGB size selector can request, or an error for
+    /// unsupported architectures. It bounds the input area by its square. A
+    /// fitted rectangle can have a longer edge than this nominal side.
+    pub fn max_auto_size(&self) -> Result<u32> {
+        Ok(AutoSize::for_model(self)?.max_size())
+    }
+}
+
 impl Predictor {
     /// Choose a canvas from the original RGB pixels and run exactly one detector pass.
     /// Returns the prediction and the actual input `[width, height]` after any padding trim.

@@ -79,6 +79,51 @@ pixels than a fixed 640 square. Area fitting reached 39.84 at an equivalent
 690.7 pixels and 39.71 at 755.4 pixels. More pixels helped small objects
 but hurt large objects.
 
+We also held 3,072 train2017 images out of the selector fit and development
+comparisons. The original detector had trained on this split. On these
+images, selected Nano areas reached 46.35 AP at 630.6 equivalent pixels,
+compared with 46.10 at 638.6 pixels for selected squares. The difference
+was +0.25 AP (paired 95% interval −0.62 to +0.69). Increasing the target
+to 768 with fitted areas gave 45.84 AP at 754.7 equivalent pixels. This
+check gives little evidence for increasing Nano's default budget.
+
+We repeated both 5,000-image val2017 runs with `folo val --auto-size` on Colab at
+`61dfca0ec466`. The CLI chose the same shape histograms as the standalone
+experiment, with 92 distinct rectangles for Nano and 80 for Small.
+After clipping and excluding empty boxes, the image ID, class, score
+and four F32 box values matched for all 1,101,169 Nano detections and
+791,661 Small detections. The standard validation export keeps boxes
+that collapse under clipping. This added 40 zero-area rows for Nano and
+226 for Small. Scoring the full exports gave 39.70955 and 42.04428 AP in
+both the Rust evaluator and pycocotools, within 0.00002 AP of the filtered
+results.
+
+## CPU latency
+
+These measurements cover a warm prediction from a decoded RGB image to
+final boxes, including size selection, letterboxing, detection and edge
+refinement for FOLO. We also supplied each selected input shape directly
+to an Ultralytics NMS predictor. The reference paid no time for choosing
+the shapes. A separate fixed 640 run shows how much shape choice matters.
+
+| Predictor | Shape | Median, ms | p90, ms |
+|---|---|---:|---:|
+| FOLO-n | Selected by Nano | 136.59 | 235.54 |
+| YOLO26n | As selected by Nano | 183.75 | 284.17 |
+| YOLO26n | Fixed square 640 | 177.12 | 271.99 |
+| FOLO-s | Selected by Small | 179.76 | 322.27 |
+| YOLO26s | As selected by Small | 254.93 | 400.40 |
+| YOLO26n | As selected by Small | 106.66 | 162.81 |
+
+We used a two-vCPU Colab host, F32, batch one and confidence 0.25.
+The same 64 images ran in eight rounds with rotated execution order,
+512 calls per predictor and setting. The Rust timing harness used
+`31ca14f2b51c` with a standalone copy of the selector. These latency
+measurements cover a smaller sample than the accuracy runs. In particular,
+Small's median was close to YOLO26n at a fixed 640, but its p90 was
+50.28 ms higher. With Small's input shapes, YOLO26n was faster at
+both percentiles.
+
 ## How it chooses
 
 1. Sample 48 × 48 locations on the source. In each of 36 regions,

@@ -367,7 +367,11 @@ pub fn predict(args: PredictArgs, out: Out) -> Result<(), CliError> {
     if let Some((path, c)) = &cal {
         super::thresholds::check_thresholds_for_model(path, c, model.classes().len())?;
     }
-    let imgsz = pyramid.map(|s| s[0]).or(args.imgsz).unwrap_or(model.imgsz());
+    let imgsz = if args.auto_size {
+        model.max_auto_size().map_err(eng)?
+    } else {
+        pyramid.map(|s| s[0]).or(args.imgsz).unwrap_or(model.imgsz())
+    };
     predict_opts.validate(imgsz).map_err(eng)?;
     let images = collect_images(&args.sources)?;
     let score_rule: ScoreRule = args.score.into();

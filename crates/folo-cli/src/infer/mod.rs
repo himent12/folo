@@ -421,7 +421,11 @@ pub fn val(args: ValArgs, out: Out) -> Result<(), CliError> {
         shape.push_str(&format!(" pyramid {sides:?}"));
     }
     let model = open_model("val", &resolved_model, &args.runtime, &shape)?;
-    let imgsz = pyramid.map(|s| s[0]).or(args.imgsz).unwrap_or(model.imgsz());
+    let imgsz = if args.auto_size {
+        model.max_auto_size().map_err(eng)?
+    } else {
+        pyramid.map(|s| s[0]).or(args.imgsz).unwrap_or(model.imgsz())
+    };
     if args.fit_area && !bounds::INFER_IMGSZ.contains_u64(u64::from(imgsz)) {
         return Err(invalid_config(
             "val",
