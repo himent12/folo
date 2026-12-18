@@ -276,4 +276,83 @@ fn musgd_weights_and_polar_geo_resume_through_checkpoint() {
     ] {
         assert_optim_err(&gmap, &gtensors, patch, needle);
     }
+
+    // NorMuon and Cautious MuSGD file-level save_checkpoint -> ModelFile::resume bit-exact parity.
+    let new_norm_cautious = |seed: u64, norm: MuonNormMode, cautious: bool| -> Run {
+        let mut r = new_run(OptimKind::MuSgd, seed);
+        let mut gs = boosted_groups(&r.model);
+        for g in &mut gs {
+            g.cautious = cautious;
+        }
+        r.opt = Box::new(
+            MuSgd::with_weights(gs, MuSgdWeights { muon: 0.5, sgd: 0.5 })
+                .unwrap()
+                .with_norm_mode(norm)
+                .unwrap(),
+        );
+        r
+    };
+    let nm_cfg = NorMuonConfig::new(0.95);
+    let nm_mode = MuonNormMode::NorMuon(nm_cfg);
+    let nm_path = tmp("resume-musgd-normuon.folo");
+    let ((nm_map, nm_tensors), _) = assert_resume_exact(
+        &mut new_norm_cautious(31, nm_mode, true),
+        &mut new_run(OptimKind::MuSgd, 95),
+        &nm_path,
+        "Cautious NorMuon",
+        |_| {
+            let j = optim_json(&nm_path);
+            assert_eq!(j["muon_norm"], serde_json::json!({ "mode": "normuon", "beta2": 0.95, "eps": 1e-10 }));
+            assert!(j["groups"].as_array().unwrap().iter().all(|g| g["cautious"] == true));
+            assert!(optim_json(&p4path).get("muon_norm").is_none());
+        },
+        |b, _| {
+            assert_eq!(b.opt.contract().muon_norm, Some(nm_mode));
+            assert!(b.opt.groups().iter().all(|g| g.cautious));
+        },
+    );
+
+    // Invalid muon_norm contract fields rejected at open/validate time.
+    for (patch, needle) in [
+        (
+            &(|o: &mut serde_json::Value| {
+                o["type"] = "sgd".into();
+                o.as_object_mut().unwrap().remove("musgd");
+                o.as_object_mut().unwrap().remove("muon_ortho");
+            }) as &dyn Fn(&mut serde_json::Value),
+            "muon_norm",
+        ),
+        (
+            &|o| o["muon_norm"] = serde_json::json!({ "mode": "normuon", "beta2": 0.99999999, "eps": 1e-10 }),
+            "normuon",
+        ),
+        (
+            &|o| o["muon_norm"] = serde_json::json!({ "mode": "normuon", "beta2": 0.95, "eps": 1e-50 }),
+            "normuon",
+        ),
+    ] {
+        assert_optim_err(&nm_map, &nm_tensors, patch, needle);
+    }
+
+    // Stray `optim.<param>.normuon_v` must be rejected when NorMuon is disabled or on an ineligible param.
+    let mut no_nm_map = nm_map.clone();
+    let mut o_val: serde_json::Value = serde_json::from_str(&no_nm_map["folo.optim"]).unwrap();
+    o_val.as_object_mut().unwrap().remove("muon_norm");
+    no_nm_map.insert("folo.optim".into(), o_val.to_string());
+    let f_stray = rewrite(&no_nm_map, &nm_tensors).unwrap();
+    let mut r_stray = new_run(OptimKind::MuSgd, 96);
+    let err = f_stray
+        .resume(&r_stray.model, r_stray.opt.as_mut(), Some(&mut r_stray.ema), Some(classes(3)))
+        .unwrap_err();
+    assert!(err.to_string().contains("normuon_v"), "expected stray normuon_v error, got: {err}");
+
+    let mut bad_param_tensors = nm_tensors.clone();
+    let bias_name = r_stray.opt.groups().iter().find(|g| g.name == "bias").unwrap().params[0].0.clone();
+    bad_param_tensors.push((format!("optim.{bias_name}.normuon_v"), Tensor::zeros([1])));
+    let f_bad_param = rewrite(&nm_map, &bad_param_tensors).unwrap();
+    let mut r_bad_param = new_run(OptimKind::MuSgd, 97);
+    let err = f_bad_param
+        .resume(&r_bad_param.model, r_bad_param.opt.as_mut(), Some(&mut r_bad_param.ema), Some(classes(3)))
+        .unwrap_err();
+    assert!(err.to_string().contains("normuon_v"), "expected ineligible normuon_v error, got: {err}");
 }

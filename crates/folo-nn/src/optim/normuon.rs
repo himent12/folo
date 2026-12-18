@@ -60,16 +60,23 @@ impl NorMuonConfig {
         self
     }
 
-    /// Validate that `beta2` is finite in `[0.0, 1.0)` and `eps` is finite and strictly positive.
+    /// Validate that `beta2` is finite in `[0.0, 1.0)` with `(beta2 as f32) < 1.0` and `eps` is
+    /// finite and strictly positive in both `f64` and `f32`.
     pub fn validate(&self) -> Result<()> {
+        let (b2_f32, eps_f32) = (self.beta2 as f32, self.eps as f32);
         if self.beta2.is_finite()
             && (0.0..1.0).contains(&self.beta2)
+            && b2_f32 < 1.0
             && self.eps.is_finite()
             && self.eps > 0.0
+            && eps_f32.is_finite()
+            && eps_f32 > 0.0
         {
             Ok(())
         } else {
-            Err(Error::Invalid(format!("normuon: expected 0 <= beta2 < 1 and eps > 0, got {self:?}")))
+            Err(Error::Invalid(format!(
+                "normuon: expected 0 <= beta2 < 1 and eps > 0 (representable in f32), got {self:?}"
+            )))
         }
     }
 }
@@ -166,27 +173,6 @@ fn update_v_tensor(v: &Tensor, row_mean_sq: &Tensor, beta2: f32, one_minus_b2: f
     }
     v.add_scaled_assign(row_mean_sq, one_minus_b2)?;
     Ok(())
-}
-
-/// Apply NorMuon normalisation to orthogonalised update `o` (updating `v` of shape `[dims[0]]` in place),
-/// returning `O_out` with the same shape as `o`. Uses tensor ops with zero host synchronisation on GPU.
-pub(super) fn normuon_apply_tensor(o: &Tensor, v: &Tensor, cfg: NorMuonConfig) -> Result<Tensor> {
-    let dims = o.dims();
-    if dims.len() < 2 {
-        return Err(Error::Invalid(format!("normuon: expected rank >= 2, got {dims:?}")));
-    }
-    let rows = dims[0];
-    let cols = o.numel() / rows.max(1);
-    if rows == 0 || cols == 0 {
-        return Ok(o.clone());
-    }
-    let (beta2, eps) = (cfg.beta2 as f32, cfg.eps as f32);
-    if cpu_fast(&[o, v]) && !o.same_storage(v) {
-        let mut out = o.with_f32_slice(<[f32]>::to_vec)?;
-        v.update_f32(|vs| normuon_apply_slice(&mut out, vs, rows, cols, beta2, eps))?;
-        return Ok(Tensor::from_vec(out, o.shape().clone())?);
-    }
-    normuon_apply_tensor_generic(o, v, rows, cols, beta2, eps)
 }
 
 /// Apply NorMuon normalisation to `o` in place when on contiguous CPU (zero allocations), or via
@@ -353,8 +339,11 @@ mod tests {
         for bad in [
             NorMuonConfig { beta2: -0.01, eps: 1e-10 },
             NorMuonConfig { beta2: 1.0, eps: 1e-10 },
+            NorMuonConfig { beta2: 0.99999999, eps: 1e-10 },
             NorMuonConfig { beta2: f64::NAN, eps: 1e-10 },
             NorMuonConfig { beta2: 0.95, eps: 0.0 },
+            NorMuonConfig { beta2: 0.95, eps: 1e-50 },
+            NorMuonConfig { beta2: 0.95, eps: 1e40 },
             NorMuonConfig { beta2: 0.95, eps: -1e-10 },
             NorMuonConfig { beta2: 0.95, eps: f64::INFINITY },
         ] {

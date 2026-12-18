@@ -423,14 +423,15 @@ fn cautious_musgd_lyapunov_descent_non_contig_parallel_and_edge_cases() {
     }
     assert!(f32s(&dw).iter().all(|v| v.is_finite()));
 
-    // 4. Parallel CPU path (>= 65_536 elements, 4 threads vs 1 thread) is bit-exact.
+    // 4. Parallel CPU path (>= 65_536 elements, 4 threads vs 1 thread) is bit-exact for weights and EMAs.
     let mut rng = Rng::seed(88);
     let make_big = |r: &mut Rng| -> Vec<(String, Tensor)> {
         (0..4)
-            .map(|i| (format!("w{i}"), Tensor::randn([32, 32, 3, 3], 0.0, 0.2, r).requires_grad_()))
+            .map(|i| (format!("w{i}"), Tensor::randn([32, 64, 3, 3], 0.0, 0.2, r).requires_grad_()))
             .collect()
     };
     let ps_par = make_big(&mut rng);
+    assert!(ps_par.iter().map(|(_, t)| t.numel()).sum::<usize>() >= 65_536);
     let ps_ser: Vec<(String, Tensor)> = ps_par
         .iter()
         .map(|(n, t)| (n.clone(), Tensor::from_vec(f32s(t), t.shape().clone()).unwrap().requires_grad_()))
@@ -455,9 +456,53 @@ fn cautious_musgd_lyapunov_descent_non_contig_parallel_and_edge_cases() {
         in_threads(4, || opar.step(&gp).unwrap());
         in_threads(1, || oser.step(&gs).unwrap());
     }
-    for ((n, tp), (_, ts)) in ps_par.iter().zip(&ps_ser) {
+    for (i, ((n, tp), (_, ts))) in ps_par.iter().zip(&ps_ser).enumerate() {
         assert_bits_eq(tp, ts, n);
+        assert_bits_eq(
+            opar.normuon_buffer(0, i).unwrap(),
+            oser.normuon_buffer(0, i).unwrap(),
+            &format!("{n}.normuon_v"),
+        );
     }
+
+    // 5. Cautious MuSGD when parameter b's gradient aliases parameter a (which flips sign on update)
+    // matches an equivalent run with disjoint gradient tensors bit-for-bit.
+    let a_vals =
+        vec![0.1f32, 0.2, 0.15, 0.25, 0.05, 0.1, 0.2, 0.15, 0.12, 0.08, 0.18, 0.22, 0.09, 0.11, 0.16, 0.14];
+    let b_vals = vec![-0.3f32; 16];
+    let ga_vals = vec![1.0f32; 16];
+    let a_alias = Tensor::from_vec(a_vals.clone(), [4, 4]).unwrap().requires_grad_();
+    let b_alias = Tensor::from_vec(b_vals.clone(), [4, 4]).unwrap().requires_grad_();
+    let a_disj = Tensor::from_vec(a_vals.clone(), [4, 4]).unwrap().requires_grad_();
+    let b_disj = Tensor::from_vec(b_vals, [4, 4]).unwrap().requires_grad_();
+    let mk_alias = |a: Tensor, b: Tensor| {
+        MuSgd::with_weights(
+            vec![
+                ParamGroup::new("decay", vec![("a".into(), a), ("b".into(), b)])
+                    .lr(0.8)
+                    .momentum(0.0)
+                    .cautious(true),
+            ],
+            MuSgdWeights { muon: 1.0, sgd: 0.0 },
+        )
+        .unwrap()
+        .with_normuon(0.95)
+        .unwrap()
+    };
+    let mut o_alias = mk_alias(a_alias.clone(), b_alias.clone());
+    let mut o_disj = mk_alias(a_disj.clone(), b_disj.clone());
+    let mut g_alias = Grads::default();
+    g_alias.insert(&a_alias, Tensor::from_vec(ga_vals.clone(), [4, 4]).unwrap());
+    g_alias.insert(&b_alias, a_alias.clone()); // aliases writable parameter a
+    let mut g_disj = Grads::default();
+    g_disj.insert(&a_disj, Tensor::from_vec(ga_vals, [4, 4]).unwrap());
+    g_disj.insert(&b_disj, Tensor::from_vec(a_vals, [4, 4]).unwrap());
+    o_alias.step(&g_alias).unwrap();
+    o_disj.step(&g_disj).unwrap();
+    // Confirm parameter a actually flipped sign so the alias hazard was exercised.
+    assert!(f32s(&a_alias).iter().any(|&v| v < 0.0));
+    assert_bits_eq(&a_alias, &a_disj, "aliased a");
+    assert_bits_eq(&b_alias, &b_disj, "aliased b");
 }
 
 #[test]
@@ -534,16 +579,22 @@ fn normuon_cautious_musgd_gpu_parity() {
                 close(&f32s(og.normuon_buffer(gi, pi).unwrap()), &vc, 1e-3);
             }
         }
+        if !norm.is_none() {
+            og.to_device(folo_core::Device::Cpu).unwrap();
+            assert!(og.normuon_buffer(0, 0).unwrap().device().is_cpu());
+            og.to_device(dev).unwrap();
+            assert_eq!(og.normuon_buffer(0, 0).unwrap().device(), dev);
+        }
     }
 }
 
-/// Helper for the convergence A/B benchmark: small 2-layer MLP + 1x1 Conv proxy task with
+/// Helper for the convergence A/B benchmark: small 2-layer SiLU MLP proxy task with
 /// heavily imbalanced target/feature scales across output neurons (simulating multi-scale
 /// objectness/box/class heads where dominant channels drown out under-utilised channels).
 fn run_convergence_ab(steps: usize, verbose: bool) -> Vec<(&'static str, f64, f64)> {
     let (batch, in_d, hid_d, out_d) = (32usize, 16, 48, 16);
     let mut data_rng = Rng::seed(20250549);
-    // Anisotropic input features + heavily skewed per-output-neuron scales (10x spread).
+    // Anisotropic input features + heavily skewed per-output-neuron scales (16x spread: 4.0 vs 0.25).
     let x_raw = Tensor::randn([batch, in_d], 0.0, 1.0, &mut data_rng);
     let mut feat_scale = vec![1.0f32; in_d];
     for (j, s) in feat_scale.iter_mut().enumerate() {
@@ -617,6 +668,7 @@ fn run_convergence_ab(steps: usize, verbose: bool) -> Vec<(&'static str, f64, f6
         let mut last_loss = 0.0f64;
         let mut step_delta_cv_sum = 0.0f64;
         let mut cv_count = 0usize;
+        let mut opt_elapsed = std::time::Duration::ZERO;
         for step in 0..steps {
             let t = (step as f64) / (steps as f64);
             let lr_mult = 0.05 + 0.95 * 0.5 * (1.0 + (std::f64::consts::PI * t).cos());
@@ -629,7 +681,9 @@ fn run_convergence_ab(steps: usize, verbose: bool) -> Vec<(&'static str, f64, f6
             let loss = diff.square().unwrap().mean_all().unwrap();
             last_loss = loss.item::<f32>().unwrap() as f64;
             let grads = loss.backward().unwrap();
+            let t0 = std::time::Instant::now();
             opt.step(&grads).unwrap();
+            opt_elapsed += t0.elapsed();
             if step >= steps / 2 {
                 let w2_after = f32s(&net.named_parameters()[2].1);
                 let row_norms: Vec<f64> = (0..out_d)
@@ -655,8 +709,11 @@ fn run_convergence_ab(steps: usize, verbose: bool) -> Vec<(&'static str, f64, f6
             }
         }
         let mean_cv = step_delta_cv_sum / (cv_count.max(1) as f64);
+        let us_per_step = opt_elapsed.as_secs_f64() * 1e6 / (steps.max(1) as f64);
         if verbose {
-            println!("==> {label:<16} | final_loss = {last_loss:.6} | w2_row_update_CV = {mean_cv:.4}");
+            println!(
+                "==> {label:<16} | final_loss = {last_loss:.6} | w2_row_update_CV = {mean_cv:.4} | opt_step = {us_per_step:.1} us"
+            );
         }
         results.push((label, last_loss, mean_cv));
     }

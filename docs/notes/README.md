@@ -14,6 +14,7 @@ states what was true on its date; where a later one disagrees, the later one and
 |---|---|
 | [PROCESS](PROCESS.md) | How the maintainers' agents work in T3 Code: GPT-6.3 Astra by default, Gemini 4 Neon for extreme performance optimization, and independent Sol + Neon PR reviews |
 | [AVX-512F activations and norm](avx512-ops.md) | Pure 16-wide AVX-512F elementwise activations, binary ops, and fused conditioned GroupNorm-FiLM-GELU / LayerNorm kernels with Intel SDE `-skx` parity and instruction-mix checks |
+| [NorMuon & Cautious MuSGD](normuon.md) | Neuron-wise second-moment normalisation (`NorMuon`) and cautious sign-agreement update masking for `MuSgd`, with convergence A/B and step timings |
 | [Paired views](paired-views.md) | Matching a mirrored second resolution to the first in original image coordinates, with accuracy and cost measurements |
 | [Four image views](pyramid-views.md) | Matching detections across four square inputs, refining the corners and measuring accuracy against cost |
 | [Single-pass box edges](box-edges.md) | Measuring local contrast and fitting bounded corrections to box corners |

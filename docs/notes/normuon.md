@@ -41,7 +41,7 @@ When `ParamGroup::cautious` is enabled on a group:
 - `OptimContract` gains an optional `muon_norm: Option<MuonNormMode>` (`skip_serializing_if = "Option::is_none"`).
 - `MuSgd::state_tensors()` emits `{param}.normuon_v` (`[dims[0]]`, `F32`) **only** when NorMuon is enabled; `MuSgd::load_state()` restores it bit-identically (and validates shapes/presence when `step > 0`).
 - `GroupContract::cautious` is now accepted and round-tripped for `OptimKind::MuSgd`.
-- Note: `FoloFile::resume` in `crates/folo-nn/src/io/checkpoint.rs` currently allowlists `["momentum_buffer", "muon_buffer"]` for `OptimKind::MuSgd`; adding `"normuon_v"` there is a one-line follow-up outside this PR's file boundary.
+- `FoloFile::resume` in `crates/folo-nn/src/io/checkpoint.rs` allowlists `optim.<param>.normuon_v` strictly for eligible Muon parameters when `folo.optim.muon_norm` enables NorMuon, rejecting stray `normuon_v` tensors when disabled or on ineligible parameters.
 
 ## Verification & Colab Benchmark
 
@@ -57,14 +57,14 @@ Verified on Google Colab (`folo-onnx-2316` CPU + `folo-transfer-2316` T4):
 
 2-layer SiLU MLP (`16 -> 48 -> 16`, batch 32) with anisotropic input features and 16x target scale spread across output neurons (`MuSgdWeights { muon: 0.5, sgd: 0.5 }`, `NorMuon` `beta2 = 0.95`, `eps = 1e-10`).
 
-**With cosine LR decay (`lr0 = 0.06` for MuSGD variants, `0.03` for AdamW):**
+**With cosine LR decay (`lr0 = 0.06` for MuSGD variants, `0.03` for AdamW; `--release` optimizer step latency on Colab Xeon CPU):**
 
-| Optimizer | Step 1 | Step 20 | Step 40 | Step 60 | Step 80 (Final) | `w2` Row Update CV |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `AdamW` | 48.933376 | 6.175477 | 1.130821 | 0.410784 | 0.293662 | 0.2074 |
-| `MuSgd` | 48.933376 | 2.897276 | 0.269493 | 0.047014 | 0.019728 | 0.0726 |
-| `NorMuon` | 48.933376 | 2.940127 | 0.273761 | 0.048653 | 0.021490 | **0.0723** |
-| **`Cautious NorMuon`** | **48.933376** | **1.210583** | **0.067926** | **0.007989** | **0.002178** | 0.1023 |
+| Optimizer | Step 1 | Step 20 | Step 40 | Step 60 | Step 80 (Final) | `w2` Row Update CV | Mean `opt.step` |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `AdamW` | 48.933376 | 6.175477 | 1.130821 | 0.410784 | 0.293662 | 0.2074 | 7.5 us |
+| `MuSgd` | 48.933376 | 2.897276 | 0.269493 | 0.047014 | 0.019728 | 0.0726 | 240.1 us |
+| `NorMuon` | 48.933376 | 2.940127 | 0.273761 | 0.048653 | 0.021490 | **0.0723** | 271.1 us |
+| **`Cautious NorMuon`** | **48.933376** | **1.210583** | **0.067926** | **0.007989** | **0.002178** | 0.1023 | 318.8 us |
 
-- **`Cautious NorMuon`** reaches **9.1x lower final loss** than standard `MuSgd` (`0.002178` vs `0.019728`) and **134.8x lower** than `AdamW` (`0.293662`).
+- **`Cautious NorMuon`** reaches **9.1x lower final loss** than standard `MuSgd` (`0.002178` vs `0.019728`) and **134.8x lower** than `AdamW` (`0.293662`), at `+32.8%` optimizer step overhead (`+78.7 us`, vs `+12.9%` / `+31.0 us` for `NorMuon` alone; negligible relative to forward+backward compute in real models).
 - At constant LR (`lr = 0.06`, no decay), **`NorMuon`** improves final loss by **27.7%** over standard `MuSgd` (`0.028180` vs `0.038971`) while reducing output-neuron update coefficient of variation (`w2_row_update_CV`) by **17.4%** (`0.1525` vs `0.1846`, vs `0.2343` for `AdamW`).
