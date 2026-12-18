@@ -58,12 +58,13 @@ pub use io::{
     export_omni_f16, inspect_omni_meta, load_omni_weights, load_omni_weights_with_extra, save_omni_weights,
 };
 pub use model::{
-    ActionForecastSampling, ActionPriorHead, ActionPriorOutput, ConvGnSilu, EquilibriumBridgeOutput,
-    FoloOmniModel, FuturePyramid, FuturePyramidAdapter, GnResBlock, LatentOmniModel, MemoryWriteGate,
-    ObjectPriorInjector, OmniBoxBranch, OmniClsBranch, OmniDetectHead, OmniDynamicsCore, OmniHeadLevel,
-    OmniNeck, OmniNeckFeatures, OmniO2oLevel, OmniPerceptionContext, OmniPerceptionEncoder,
-    OmniRewardDoneHead, OmniSppf, OmniVelocityOutput, PerceptionPyramid, PredictiveFusionGate,
-    PredictiveFusionLevel, bridge_damping_omega, damped_relax_neck,
+    ActionForecastSampling, ActionPriorHead, ActionPriorOutput, BridgeStepModulator, ConvGnSilu,
+    DiffBottleneckAttnBlock, EquilibriumBridgeOutput, FoloOmniModel, FuturePyramid, FuturePyramidAdapter,
+    GnResBlock, LatentOmniModel, MemoryWriteGate, ObjectPriorInjector, OmniBoxBranch, OmniClsBranch,
+    OmniDetectHead, OmniDynamicsCore, OmniHeadLevel, OmniNeck, OmniNeckFeatures, OmniO2oLevel,
+    OmniPerceptionContext, OmniPerceptionEncoder, OmniRewardDoneHead, OmniSppf, OmniVelocityOutput,
+    PerceptionPyramid, PredictiveFusionGate, PredictiveFusionLevel, bridge_damping_omega,
+    bridge_step_mod_dim, damped_relax_neck, fused_omni_ops_enabled, set_fused_omni_ops_enabled,
 };
 pub use objective::{
     OmniLoss, OmniLossValues, OmniObjective, OmniObjectiveConfig, apply_current_action_dropout,

@@ -103,17 +103,20 @@ impl OmniAdaptScope {
                     || name.starts_with("object_prior.")
                     || name.starts_with("future_adapter.")
                     || name.starts_with("predictive_gate.")
+                    || name.starts_with("bridge_step_mod.")
             }
             Self::BridgesAndHeadOnly => {
                 name.starts_with("detect_head.")
                     || name.starts_with("object_prior.")
                     || name.starts_with("future_adapter.")
                     || name.starts_with("predictive_gate.")
+                    || name.starts_with("bridge_step_mod.")
             }
             Self::DynamicsNormAndBridges => {
                 name.starts_with("object_prior.")
                     || name.starts_with("future_adapter.")
                     || name.starts_with("predictive_gate.")
+                    || name.starts_with("bridge_step_mod.")
                     || name.starts_with("dynamics.cond_embed.")
                     || name.starts_with("dynamics.in_conv.")
                     || name.starts_with("dynamics.out_conv.")
@@ -509,6 +512,7 @@ impl OmniTrainConfig {
                         n.starts_with("dynamics.")
                             || n.starts_with("future_adapter.")
                             || n.starts_with("object_prior.")
+                            || n.starts_with("bridge_step_mod.")
                     },
                     &mut std_groups,
                 );

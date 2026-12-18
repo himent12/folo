@@ -295,6 +295,15 @@ pub struct OmniModelConfig {
     /// PredictiveFusionGate` with zero extra parameters). Omitted on serialization when `== 1`.
     #[serde(default = "default_bridge_loops", skip_serializing_if = "is_default_bridge_loops")]
     pub bridge_loops: usize,
+    /// Enable learned per-step FiLM modulation ([`crate::BridgeStepModulator`] built on
+    /// [`folo_nn::LoopedStepModulator`]) across looped bidirectional equilibrium bridge iterations
+    /// (`false` by default; omitted on serde when `false`). Requires `bridge_loops > 1`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub bridge_step_mod: bool,
+    /// Replace standard dynamics bottleneck 2-D attention with [`folo_nn::DiffMultiHeadAttention`]
+    /// ([`crate::DiffBottleneckAttnBlock`], `false` by default; omitted on serde when `false`).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub diff_attn: bool,
     /// Enable the optional causal `ActionPriorHead` predicting the next action distribution from
     /// shared perception features, optional spatial memory, and past-only action history (`0..L-1`).
     #[serde(default, skip_serializing_if = "is_false")]
@@ -351,6 +360,8 @@ impl Default for OmniModelConfig {
             normalize_scene_prior: false,
             predictive_fusion: true,
             bridge_loops: 1,
+            bridge_step_mod: false,
+            diff_attn: false,
             action_prior_head: false,
             latent_channels: 3,
             latent_space: false,
@@ -411,6 +422,10 @@ impl OmniModelConfig {
         with_predictive_fusion(predictive_fusion: bool);
         /// Set bidirectional perception ↔ causal-dynamics equilibrium bridge loops (`1` = legacy, `2..=8` = looped).
         with_bridge_loops(bridge_loops: usize);
+        /// Enable or disable learned per-step FiLM modulation (`BridgeStepModulator`) across equilibrium loops.
+        with_bridge_step_mod(bridge_step_mod: bool);
+        /// Enable or disable Differential Multi-Head Attention (`DiffMultiHeadAttention`) in the dynamics bottleneck.
+        with_diff_attn(diff_attn: bool);
         /// Enable or disable the optional causal `ActionPriorHead`.
         with_action_prior_head(action_prior_head: bool);
         /// Set maximum training context noise `tau_max` in `[0.0, 1.0]`.
@@ -506,6 +521,8 @@ impl OmniModelConfig {
             && self.normalize_scene_prior == other.normalize_scene_prior
             && self.predictive_fusion == other.predictive_fusion
             && self.bridge_loops == other.bridge_loops
+            && self.bridge_step_mod == other.bridge_step_mod
+            && self.diff_attn == other.diff_attn
             && self.action_prior_head == other.action_prior_head
             && self.latent_channels == other.latent_channels
             && self.latent_space == other.latent_space
@@ -714,6 +731,24 @@ impl OmniModelConfig {
                 self.object_prior && self.predictive_fusion,
                 "{C}: bridge_loops ({}) > 1 requires both object_prior = true and predictive_fusion = true",
                 self.bridge_loops
+            );
+        }
+        if self.bridge_step_mod {
+            ensure_omni!(
+                self.bridge_loops > 1,
+                "{C}: bridge_step_mod = true requires bridge_loops > 1 (got {})",
+                self.bridge_loops
+            );
+        }
+        if self.diff_attn {
+            let two_h = spec.attn_heads.saturating_mul(2);
+            ensure_omni!(
+                two_h > 0
+                    && spec.dynamics[3].is_multiple_of(two_h)
+                    && (spec.dynamics[3] / two_h) >= 4
+                    && (spec.dynamics[3] / two_h).is_multiple_of(4),
+                "{C}: diff_attn requires dynamics.mid ({}) divisible by 2 * attn_heads ({two_h}) with qk_head_dim divisible by 4",
+                spec.dynamics[3]
             );
         }
         Ok(())

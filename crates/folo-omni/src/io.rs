@@ -12,9 +12,9 @@ use folo_nn::io::{CustomMetadata, FileKind, FileMetadata, FoloFile, TaskKind, wr
 use folo_world::{OdeSolver, WorldActionConfig};
 use serde::{Deserialize, Serialize};
 
-use crate::config::OmniModelConfig;
+use crate::config::{MAX_BRIDGE_LOOPS, OmniModelConfig};
 use crate::error::{OmniError, Result, ensure_omni};
-use crate::model::{ActionPriorHead, FoloOmniModel};
+use crate::model::{ActionPriorHead, FoloOmniModel, bridge_step_mod_dim};
 use crate::uncertainty::OmniCalibration;
 
 /// Canonical `folo.task` string for unified Vision-World `.folo` containers.
@@ -211,6 +211,16 @@ fn validate_omni_sentinels<'a>(
     };
     for (name, want_shape) in sentinels {
         check_sentinel(name, want_shape)?;
+    }
+    if meta.model.bridge_step_mod {
+        let step_dim = bridge_step_mod_dim(spec.cond_dim);
+        check_sentinel("bridge_step_mod.n3.step_embed.weight", &[MAX_BRIDGE_LOOPS, step_dim])?;
+        check_sentinel("bridge_step_mod.n3.proj.weight", &[2 * spec.neck[0], step_dim])?;
+    }
+    if meta.model.diff_attn {
+        let qk_hd = spec.dynamics[3] / (2 * spec.attn_heads);
+        check_sentinel("dynamics.mid.rope2d.cos_h", &[meta.model.max_grid_hw, qk_hd / 4])?;
+        check_sentinel("dynamics.mid.attn.0.attn.lambda_q1", &[qk_hd])?;
     }
     if meta.model.action_prior_head {
         check_sentinel("action_prior.fc1.weight", &[spec.cond_dim, ActionPriorHead::input_dim(&meta.model)])?;

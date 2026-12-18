@@ -8,6 +8,7 @@ use folo_core::{DType, NormAct, Tensor, with_autocast};
 use folo_nn::{Conv2d, Conv2dConfig, FiLM, Forward, GroupNorm, Linear, Module};
 use folo_vision::model::v2::HeadOutputV2;
 
+use super::fused_gpu::group_norm_film_act_infer;
 use super::neck::OmniNeckFeatures;
 use super::ops::{ConvGnSilu, match_dtype, safe_groups, spatial_max_safe};
 use crate::config::{MAX_BRIDGE_LOOPS, OmniModelConfig};
@@ -229,7 +230,7 @@ impl ObjectPriorInjector {
             &[match_dtype(&ctx.n3, sp_dt)?, match_dtype(&ctx.s3, sp_dt)?, match_dtype(&ctx.delta_n3, sp_dt)?],
             1,
         )?;
-        let sp_act = self.spatial_norm.forward_act(&sp_cat, NormAct::Silu)?;
+        let sp_act = group_norm_film_act_infer(&self.spatial_norm, &sp_cat, None, None, NormAct::Silu)?;
         let sp_feat = match &self.spatial_down {
             Some((d1, d2)) => d2.forward(&d1.forward(&sp_act)?)?,
             None => sp_act,
@@ -391,7 +392,7 @@ impl FuturePyramidAdapter {
         })?;
         ensure_omni!(c == self.c_mid, "FuturePyramidAdapter: d3 channels {c} != expected {}", self.c_mid);
         let (scale, shift) = self.film.project(cond)?;
-        let h = self.norm.forward_film_act(d3, Some(&scale), Some(&shift), NormAct::Silu)?;
+        let h = group_norm_film_act_infer(&self.norm, d3, Some(&scale), Some(&shift), NormAct::Silu)?;
         if let Some(ref proj5) = self.proj5 {
             let f5 = proj5.forward(&h)?;
             let f4 = refine_up(self.up4.as_ref().expect("up4"), &f5)?;
@@ -409,7 +410,7 @@ impl FuturePyramidAdapter {
 fn refine_up(layer: &ConvGnSilu, x: &Tensor) -> Result<Tensor> {
     #[cfg(not(target_arch = "wasm32"))]
     if let Some(y) = super::upsample::coarse_projection(x, &layer.conv)? {
-        return Ok(layer.norm.forward_act(&y, NormAct::Silu)?);
+        return group_norm_film_act_infer(&layer.norm, &y, None, None, NormAct::Silu);
     }
     layer.forward(&x.upsample_nearest2d(2)?)
 }
@@ -588,7 +589,10 @@ impl super::FoloOmniModel {
                 Some(gate) => gate.forward(&cur_neck, &fp)?,
                 None => cur_neck.clone(),
             };
-            let next_neck = damped_relax_neck(&cur_neck, &fused, bridge_damping_omega(k))?;
+            let mut next_neck = damped_relax_neck(&cur_neck, &fused, bridge_damping_omega(k))?;
+            if let Some(ref sm) = self.bridge_step_mod {
+                next_neck = sm.modulate_neck(&next_neck, k)?;
+            }
             let [cls3, cls4, cls5] = self.detect_head.forward_cls_maps_only(&next_neck)?;
             let delta_n3 = if has_temporal_delta {
                 let diff = next_neck.n3.sub(&match_dtype(&initial_ctx.n3, next_neck.n3.dtype())?)?;
