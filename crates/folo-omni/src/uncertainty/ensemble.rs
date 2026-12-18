@@ -193,15 +193,25 @@ pub fn sample_next_frame_omni_ensemble<M: OmniModel + ?Sized>(
 
     let want_rd = omni.dynamics.has_reward_done();
 
-    // Extract perception context ONCE for batch size B, then tile prepared prior to B * K.
+    // Extract (and, when `bridge_loops > 1`, causally refine) perception context ONCE for batch
+    // size B, then tile prepared prior to B * K.
     let tiled_prior = if omni.object_prior.is_some() {
-        let prior_b = match cached_ctx {
-            Some(c) => omni.prepare_object_prior(c, want_rd)?,
+        let owned_ctx;
+        let base_ctx = match cached_ctx {
+            Some(c) => c,
             None => {
-                let pctx = omni.extract_perception_context(context)?;
-                omni.prepare_object_prior(&pctx, want_rd)?
+                owned_ctx = omni.extract_perception_context(context)?;
+                &owned_ctx
             }
         };
+        let refined = if omni.config().bridge_loops > 1 {
+            let tau_val = if cfg.context_noise_level == 0.0 { 0.0 } else { cfg.context_noise_level };
+            let tau_b = Tensor::full_with([b], tau_val as f64, dtype, device)?;
+            crate::model::bridge::refine_ctx_for_dynamics(omni, base_ctx, context, &tau_b, action, memory)?
+        } else {
+            None
+        };
+        let prior_b = omni.prepare_object_prior(refined.as_ref().unwrap_or(base_ctx), want_rd)?;
         prior_b
             .map(|p| -> Result<PreparedObjectPrior> {
                 Ok(PreparedObjectPrior {

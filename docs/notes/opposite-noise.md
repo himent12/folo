@@ -124,7 +124,7 @@ activations at once. A guided solve uses the lanes for conditioned and
 null actions instead. Other World layouts, custom routers, differentiable
 calls and CPU keep both solves in sequence. For FOLO-Omni, eligible
 single-batch unguided native GPU solves (`num_steps <= 8`, operating grid
-`H_op * W_op <= 512 * 512`) also batch `[z, -z]` across the hoisted
+`H_op * W_op <= 512 * 512` in F16/AMP or `<= 128 * 128` in F32) also batch `[z, -z]` across the hoisted
 dynamics UNet backbone and `FuturePyramidAdapter` while keeping
 `SpatialMemoryCell`, `MemoryWriteGate`, `OmniRewardDoneHead` and `out_conv`
 at batch size 1 to preserve reduction order; see

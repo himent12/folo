@@ -528,7 +528,7 @@ clamping and optional RGB feedback run once. `gaussian` remains the default,
 and `zero` runs one deterministic solve.
 
 On native GPUs (`no_grad`, `B == 1`, `cfg_scale == 1.0`, `num_steps <= 8`, and
-operating grid `H_op * W_op <= 512 * 512`), `sample_next_frame_omni` executes
+operating grid `H_op * W_op <= 512 * 512` in F16/AMP or `<= 128 * 128` in F32), `sample_next_frame_omni` executes
 both opposite-noise trajectories together via two-lane GPU batching
 (`OdePairMode::Antithetic` in `src/model/dynamics/ode_hoist.rs` &
 `src/engine/sampler.rs`):
@@ -549,7 +549,7 @@ both opposite-noise trajectories together via two-lane GPU batching
 
 Measured on **Tesla T4** (Vulkan, `shader_f16 = true`, Nano `context_len = 3`,
 `memory_channels = 16`, `reward_done = true`, `object_prior = true`,
-`predictive_fusion = true`) via `cargo test -p folo-omni --bench twolane_bench`
+`predictive_fusion = true`) via `cargo bench -p folo-omni --bench twolane_bench`
 (9 alternating paired A/B iterations, 4 reps each):
 
 | Grid | Storage | Solver | Sequential ms | Two-Lane ms | Speedup | Max diff (`raw` / `f3` / `mem`) |
@@ -572,9 +572,10 @@ Full `OmniRolloutEngine` 1-step Euler `ForwardPlans` replays (`10/10` replays,
 F32), `39.248 ms/frame` (`320×96` F16), and `43.701 ms/frame` (`192×192` F16).
 Note that on NVIDIA Vulkan F32 at larger grids (`192×192`: `0.92×`, `320×96`:
 `0.92×–0.93×`), `folo-gpu`'s `B = 1`-only `conv_halo` direct 3×3 kernel
-triggers on level-1 (`H/2 * W/2 >= 3840`), whereas F16 uses Tensor Core
-cooperative convolutions (`coop::encode_conv`) for both `B = 1` and `B = 2` and
-accelerates all tested grids (`1.12×–1.38×`).
+triggers on level-1 (`H/2 * W/2 >= 3840`), so the sampler caps two-lane F32
+batching at `128×128` pixels while keeping `512×512` for F16/AMP where Tensor
+Core cooperative convolutions (`coop::encode_conv`) accelerate both `B = 1` and
+`B = 2` (`1.12×–1.38×`).
 
 Averaging differs from drawing separate futures with opposite noise.
 With multiple futures, combining the two would duplicate paired branches.

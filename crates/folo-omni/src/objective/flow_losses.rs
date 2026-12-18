@@ -587,9 +587,21 @@ pub(super) fn compute_omni_shortcut_predictions(
             store_cached_teacher_ctx(teacher, ctx_noisy, k, &ctx);
             Some(ctx)
         };
-        // Prepare ObjectPrior ONCE and reuse it across both half-step teacher evaluations.
-        let prepared_prior =
-            teacher_ctx.as_ref().map(|c| teacher.prepare_object_prior(c, false)).transpose()?.flatten();
+        // Prepare ObjectPrior ONCE (including bridge_loops > 1 refinement) and reuse across both half-step teacher evaluations.
+        let prepared_prior = match teacher_ctx.as_ref() {
+            Some(c) => {
+                let refined = crate::model::bridge::refine_ctx_for_dynamics(
+                    teacher,
+                    c,
+                    &ctx_sc,
+                    &tau_sc,
+                    &act_sc,
+                    mem_sc_det.as_ref(),
+                )?;
+                teacher.prepare_object_prior(refined.as_ref().unwrap_or(c), false)?
+            }
+            None => None,
+        };
         drop(teacher_ctx);
         let out1 = teacher.predict_velocity_omni_prepared(
             &x_t_sc,

@@ -16,8 +16,13 @@ use super::{OmniModel, cast_dtype};
 const FUTURE_PYRAMID_MAX_T: f32 = 0.5;
 const FUTURE_PYRAMID_T_EPS: f32 = 1e-6;
 /// Maximum dynamics operating spatial area (`H_op * W_op`) eligible for two-lane opposite-noise
-/// GPU batching (`512x512`, covering `320x96`, `640x192`, `512x288`, `640x384`, and latent `d4` HD).
-const MAX_PAIRED_ANTITHETIC_PIXELS: usize = 512 * 512;
+/// GPU batching in `F16` / AMP (`512x512`, covering `320x96`, `640x192`, `512x288`, `640x384`,
+/// and latent `d4` HD where cooperative Tensor Core convolutions accelerate both `B = 1` and `B = 2`).
+const MAX_PAIRED_ANTITHETIC_PIXELS_F16: usize = 512 * 512;
+/// Maximum dynamics operating spatial area eligible for two-lane opposite-noise GPU batching in
+/// `F32` (`128x128`), keeping the `1.16x–1.25x` small-grid win without regressing larger grids
+/// where NVIDIA Vulkan's `B = 1`-only `conv_halo` direct 3×3 kernel fires (`(H/2)*(W/2) >= 3840`).
+const MAX_PAIRED_ANTITHETIC_PIXELS_F32: usize = 128 * 128;
 /// Maximum ODE step count eligible for two-lane opposite-noise GPU batching (matching `folo-world`).
 const MAX_PAIRED_ANTITHETIC_STEPS: usize = 8;
 
@@ -27,8 +32,12 @@ fn can_use_paired_antithetic(
     is_cfg: bool,
     b: usize,
     hw: [usize; 2],
+    dtype: DType,
     device: Device,
 ) -> bool {
+    let is_f16_path = dtype == DType::F16 || folo_core::autocast_dtype() == Some(DType::F16);
+    let max_pixels =
+        if is_f16_path { MAX_PAIRED_ANTITHETIC_PIXELS_F16 } else { MAX_PAIRED_ANTITHETIC_PIXELS_F32 };
     cfg!(not(target_arch = "wasm32"))
         && cfg.antithetic_mean
         && !is_cfg
@@ -36,7 +45,7 @@ fn can_use_paired_antithetic(
         && device.is_gpu()
         && !is_grad_enabled()
         && cfg.num_steps <= MAX_PAIRED_ANTITHETIC_STEPS
-        && hw[0].saturating_mul(hw[1]) <= MAX_PAIRED_ANTITHETIC_PIXELS
+        && hw[0].saturating_mul(hw[1]) <= max_pixels
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -378,7 +387,7 @@ pub(crate) fn sample_next_frame_omni_prepared_opts<M: OmniModel + ?Sized>(
     let dtype = z0.dtype();
     let tau_val = if cfg.context_noise_level == 0.0 { 0.0 } else { cfg.context_noise_level };
     let is_cfg = allow_cfg && cfg.uses_cfg();
-    let paired_antithetic = can_use_paired_antithetic(cfg, is_cfg, b, [hz, wz], device);
+    let paired_antithetic = can_use_paired_antithetic(cfg, is_cfg, b, [hz, wz], dtype, device);
     let pair_mode = if is_cfg {
         OdePairMode::Cfg
     } else if paired_antithetic {

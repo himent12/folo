@@ -15,10 +15,11 @@ use folo_world::sampler::trajectory_midpoint;
 use folo_world::{OdeSolver, PlannerConfig, PlannerKind, SampleConfig, WorldActionConfig};
 
 use folo_omni::{
-    CHI2_4DOF_99, FoloOmniModel, GaussianBox, KalmanBoxFusionConfig, MAX_BRIDGE_LOOPS, OmniModelConfig,
-    OmniPlanner, OmniPlannerConfig, OmniRolloutEngine, OmniScale, OmniWeightsMeta, TemporalFusionSource,
-    dfl_box_uncertainty, fuse_temporal_detections, fuse_temporal_gaussian_boxes,
-    load_omni_weights_from_bytes, sample_next_frame_omni, write_omni_weights_to_bytes,
+    CHI2_4DOF_99, CalibratedDetection, FoloOmniModel, GaussianBox, KalmanBoxFusionConfig, MAX_BRIDGE_LOOPS,
+    OmniModelConfig, OmniPlanner, OmniPlannerConfig, OmniRolloutEngine, OmniScale, OmniWeightsMeta,
+    TemporalFusionSource, dfl_box_uncertainty, fuse_temporal_detections, fuse_temporal_gaussian_boxes,
+    load_omni_weights_from_bytes, sample_next_frame_omni, sample_next_frame_omni_ensemble,
+    write_omni_weights_to_bytes,
 };
 
 use super::{
@@ -162,7 +163,7 @@ fn bridge_loops_config_serde_folo_io_zero_extra_params_and_step0_identity() {
     let base_cfg = tiny_disc_cfg([32, 32], 3, 2, 4).with_memory_channels(8);
     assert_eq!(base_cfg.bridge_loops, 1);
 
-    // Omitted on serde when <= 1, and legacy JSON without `bridge_loops` defaults to 1.
+    // Omitted on serde when == 1, and legacy JSON without `bridge_loops` defaults to 1.
     let json_default = serde_json::to_string(&base_cfg).unwrap();
     assert!(
         !json_default.contains("bridge_loops"),
@@ -465,5 +466,84 @@ fn omni_planner_qmc_sampling_backward_compat_and_continuous_cem_mppi() {
         } else {
             panic!("expected continuous action");
         }
+    }
+}
+
+#[test]
+fn review_regressions_bridge_serde_ensemble_and_kalman_gating() {
+    // 1. `bridge_loops == 0` must survive JSON round-trip and still fail validation.
+    let mut bad_cfg = tiny_disc_cfg([32, 32], 3, 2, 4);
+    bad_cfg.bridge_loops = 0;
+    let bad_json = serde_json::to_string(&bad_cfg).unwrap();
+    assert!(bad_json.contains("\"bridge_loops\":0"), "bridge_loops=0 must not be omitted: {bad_json}");
+    let decoded: OmniModelConfig = serde_json::from_str(&bad_json).unwrap();
+    assert_eq!(decoded.bridge_loops, 0);
+    assert!(decoded.validate().is_err());
+
+    // 2. `sample_next_frame_omni_ensemble` (K=1, deterministic) must match `sample_next_frame_omni`
+    //    when `bridge_loops > 1`.
+    let mut rng = Rng::seed(7601);
+    let cfg = tiny_disc_cfg([32, 32], 3, 2, 4)
+        .with_object_prior(true)
+        .with_predictive_fusion(true)
+        .with_bridge_loops(2);
+    let model = FoloOmniModel::new(cfg, &mut rng).unwrap();
+    perturb_zero_inits(&model, &mut rng);
+    model.eval();
+    let ctx = Tensor::randn([1, 6, 32, 32], 0.0, 0.4, &mut rng);
+    let act = Tensor::from_slice(&[1u32], [1]).unwrap();
+    let z0 = Tensor::zeros([1, 3, 32, 32]);
+    let scfg = SampleConfig::new(OdeSolver::Euler, 1).with_deterministic_init(true);
+    let _ng = no_grad();
+    let single = sample_next_frame_omni(&model, &ctx, &act, &z0, None, None, &scfg, true).unwrap();
+    let ens = sample_next_frame_omni_ensemble(&model, &ctx, &act, None, None, &scfg, 1, 1, true).unwrap();
+    assert_close(&ens.mean_frame, &single.frame, 1e-5, 1e-5, "ensemble K=1 bridge_loops=2 parity");
+
+    // 3. Unmatched same-class observation when all same-class priors are matched to other objects
+    //    must report `gated_out: false` and `gated_out_count == 0`.
+    let pred = GaussianBox::from_std(
+        Detection { bbox: Xyxy::new(10.0, 10.0, 22.0, 22.0), score: 0.85, class: 0 },
+        [1.5; 4],
+        1.5,
+    )
+    .unwrap();
+    let obs_match = GaussianBox::from_std(
+        Detection { bbox: Xyxy::new(10.5, 10.0, 22.5, 22.0), score: 0.90, class: 0 },
+        [1.5; 4],
+        1.5,
+    )
+    .unwrap();
+    let obs_new = GaussianBox::from_std(
+        Detection { bbox: Xyxy::new(150.0, 150.0, 165.0, 165.0), score: 0.80, class: 0 },
+        [1.5; 4],
+        1.5,
+    )
+    .unwrap();
+    let kcfg = KalmanBoxFusionConfig::default().with_tau_gate(CHI2_4DOF_99);
+    let fused = fuse_temporal_gaussian_boxes(&[obs_match, obs_new], &[pred], &kcfg).unwrap();
+    assert_eq!(fused.matched_count, 1);
+    assert_eq!(fused.gated_out_count, 0, "new same-class obs must not be counted as gated out");
+    assert!(
+        fused.boxes.iter().any(|b| matches!(
+            b.source,
+            TemporalFusionSource::ObservedOnly { obs_index: 1, gated_out: false }
+        ))
+    );
+
+    // 4. `GaussianBox::from_calibrated` rejects out-of-range or non-finite `calibrated_score`.
+    for bad_score in [-5.0f32, 1.5, f32::INFINITY, f32::NAN] {
+        let cal = CalibratedDetection {
+            det: Detection { bbox: Xyxy::new(0.0, 0.0, 10.0, 10.0), score: 0.5, class: 0 },
+            raw_score: 0.5,
+            calibrated_score: bad_score,
+            dfl_entropy: 0.1,
+            box_std_px: [1.0; 4],
+            ensemble_agreement: None,
+            reliable: true,
+        };
+        assert!(
+            GaussianBox::from_calibrated(&cal, 1.0).is_err(),
+            "expected error for calibrated_score={bad_score}"
+        );
     }
 }

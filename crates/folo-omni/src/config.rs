@@ -236,7 +236,7 @@ fn default_bridge_loops() -> usize {
     1
 }
 fn is_default_bridge_loops(v: &usize) -> bool {
-    *v <= 1
+    *v == 1
 }
 
 /// Complete serialisable configuration of [`crate::FoloOmniModel`].
@@ -292,7 +292,7 @@ pub struct OmniModelConfig {
     /// Number of damped bidirectional perception ↔ causal-dynamics equilibrium bridge iterations
     /// (`1` = bit-exact single-pass legacy behavior; `2..=MAX_BRIDGE_LOOPS` refines neck features
     /// iteratively via `ObjectPriorInjector -> causal dynamics bottleneck -> FuturePyramidAdapter ->
-    /// PredictiveFusionGate` with zero extra parameters). Omitted on serialization when `<= 1`.
+    /// PredictiveFusionGate` with zero extra parameters). Omitted on serialization when `== 1`.
     #[serde(default = "default_bridge_loops", skip_serializing_if = "is_default_bridge_loops")]
     pub bridge_loops: usize,
     /// Enable the optional causal `ActionPriorHead` predicting the next action distribution from

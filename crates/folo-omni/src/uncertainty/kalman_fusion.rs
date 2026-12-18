@@ -125,6 +125,11 @@ impl GaussianBox {
     /// detections naturally carry lower precision.
     pub fn from_calibrated(cal: &CalibratedDetection, min_std_px: f32) -> Result<Self> {
         ensure_omni!(
+            cal.calibrated_score.is_finite() && (0.0..=1.0).contains(&cal.calibrated_score),
+            "GaussianBox::from_calibrated: calibrated_score must be finite in [0.0, 1.0], got {}",
+            cal.calibrated_score
+        );
+        ensure_omni!(
             min_std_px.is_finite() && min_std_px > 0.0,
             "GaussianBox::from_calibrated: min_std_px must be finite and > 0.0, got {min_std_px}"
         );
@@ -535,14 +540,12 @@ pub fn fuse_temporal_gaussian_boxes(
     let tau_f64 = f64::from(cfg.tau_gate);
     let min_iou_f64 = f64::from(cfg.min_iou);
 
-    let mut obs_had_same_class_prior = vec![false; observed.len()];
     let mut candidates: Vec<(f64, usize, usize)> = Vec::new();
     for (oi, obs) in observed.iter().enumerate() {
         for (pi, pred) in anticipated.iter().enumerate() {
             if obs.det.class != pred.det.class {
                 continue;
             }
-            obs_had_same_class_prior[oi] = true;
             let dm2 = gaussian_box_mahalanobis_sq(obs, pred);
             if dm2 <= tau_f64
                 && (min_iou_f64 == 0.0 || box_iou_f64(obs.det.bbox, pred.det.bbox) >= min_iou_f64)
@@ -581,7 +584,10 @@ pub fn fuse_temporal_gaussian_boxes(
     let mut gated_out_count = 0usize;
     for (oi, obs) in observed.iter().enumerate() {
         if !obs_used[oi] {
-            let gated_out = obs_had_same_class_prior[oi];
+            // Only mark as gated out if an unmatched same-class prior remained (which necessarily
+            // failed the Mahalanobis/IoU gate; otherwise it would have matched in `candidates`).
+            let gated_out =
+                anticipated.iter().enumerate().any(|(pi, p)| !pred_used[pi] && p.det.class == obs.det.class);
             if gated_out {
                 gated_out_count += 1;
             }

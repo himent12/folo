@@ -357,6 +357,9 @@ fn sample_continuous_exp(
 
     // Randomized Quasi-Monte-Carlo (Cranley-Patterson shifted Halton + Acklam inverse-normal):
     // every coordinate marginally obeys N(mean, std^2) while jointly forming a low-discrepancy net.
+    // Note: for high-dimensional horizons (`total_dim = horizon * dim > 16`) with small sample counts
+    // (`num_perturbed < primes[j]`), unscrambled radical-inverse Halton can show linear correlation
+    // across adjacent high-prime axes; scrambled Halton/Sobol is a future option for very high-D plans.
     let total_dim = means.len().saturating_mul(dim);
     let primes = halton_primes(total_dim);
     let shifts: Vec<f64> = (0..total_dim).map(|_| f64::from(rng.uniform(0.0, 1.0))).collect();
