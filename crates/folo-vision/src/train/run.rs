@@ -77,7 +77,9 @@ impl Trainer {
         }
         let c = self.sched.contract();
         let musgd = if self.resolved.kind == folo_nn::optim::OptimKind::MuSgd {
-            format!(" muon {} sgd {}", self.resolved.musgd.muon, self.resolved.musgd.sgd)
+            let norm = self.cfg.musgd.normuon_beta2.map_or(String::new(), |b| format!(" normuon {b}"));
+            let caut = if self.cfg.musgd.cautious { " cautious" } else { "" };
+            format!(" muon {} sgd {}{norm}{caut}", self.resolved.musgd.muon, self.resolved.musgd.sgd)
         } else {
             String::new()
         };

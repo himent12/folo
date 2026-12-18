@@ -254,7 +254,8 @@ pub struct TrainConfig {
     pub multi_scale: f32,
 }
 
-/// `musgd.*` (docs/MODEL.md §8.2): Muon/SGD step weights, class-branch LR factor, and orthogonalisation schedule.
+/// `musgd.*` (docs/MODEL.md §8.2): Muon/SGD step weights, class-branch LR factor, orthogonalisation schedule,
+/// geometric conditioning, NorMuon second-moment normalisation, and Cautious update masking.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct MuSgdConfig {
@@ -270,6 +271,12 @@ pub struct MuSgdConfig {
     /// Geometric conditioning mode (`legacy` default; `geo` = conv aspect + depthwise Polar LMO).
     #[serde(default)]
     pub geo: folo_nn::optim::MuonGeoMode,
+    /// Opt-in NorMuon neuron-wise second-moment EMA decay `beta2` in `[0.0, 1.0)` (e.g. `0.95`; `None` disables).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub normuon_beta2: Option<f64>,
+    /// Opt-in Cautious update masking (`u · g > 0` mask) on every MuSGD parameter group (default `false`).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub cautious: bool,
 }
 
 impl Default for MuSgdConfig {
@@ -281,6 +288,8 @@ impl Default for MuSgdConfig {
             cls_lr: super::MUSGD_CLS_LR_FACTOR,
             ortho: folo_nn::optim::MuonOrtho::default(),
             geo: folo_nn::optim::MuonGeoMode::default(),
+            normuon_beta2: None,
+            cautious: false,
         }
     }
 }
@@ -373,6 +382,9 @@ fn legacy_muon_ortho() -> folo_nn::optim::MuonOrtho {
 }
 fn legacy_musgd_config() -> MuSgdConfig {
     MuSgdConfig { ortho: legacy_muon_ortho(), ..MuSgdConfig::default() }
+}
+fn is_false(b: &bool) -> bool {
+    !*b
 }
 
 /// `min(available cores, 16)`.
@@ -544,6 +556,11 @@ impl TrainConfig {
         );
         if let Some(loops) = self.v2_fdr_loops {
             check!(loops <= 8, "v2_fdr_loops must be in 0..=8, got {loops}");
+        }
+        if let Some(beta2) = m.normuon_beta2 {
+            folo_nn::optim::NorMuonConfig::new(beta2)
+                .validate()
+                .map_err(|e| Error::Config(format!("musgd.normuon_beta2: {e}")))?;
         }
         for (k, v) in [
             ("weight_decay", self.weight_decay),

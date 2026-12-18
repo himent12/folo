@@ -98,6 +98,10 @@ pub(super) fn apply_sets(cfg: TrainConfig, sets: &[String]) -> Result<TrainConfi
                 tal.entry("stal_min_px").or_insert_with(|| json!(0.0));
             }
         }
+        if let Some(musgd) = root.get_mut("musgd").and_then(serde_json::Value::as_object_mut) {
+            musgd.entry("normuon_beta2").or_insert(serde_json::Value::Null);
+            musgd.entry("cautious").or_insert_with(|| json!(false));
+        }
         if let Some(distill) = root.get_mut("distill").and_then(serde_json::Value::as_object_mut) {
             distill.entry("bckd_gamma").or_insert_with(|| json!(0.0));
             distill.entry("gt_verify").or_insert_with(|| json!(false));
@@ -195,5 +199,26 @@ mod tests {
 
         let parsed = <crate::cli::FusionArg as clap::ValueEnum>::from_str("w2", true).unwrap();
         assert_eq!(folo_vision::fusion::BoxFusion::from(parsed), folo_vision::fusion::BoxFusion::W2);
+    }
+
+    #[test]
+    fn apply_sets_supports_musgd_normuon_and_cautious_keys() {
+        let base = TrainConfig::for_arch("folo2-n");
+        let base_json = serde_json::to_value(&base).unwrap();
+        assert!(base_json["musgd"].get("normuon_beta2").is_none());
+        assert!(base_json["musgd"].get("cautious").is_none());
+
+        let cfg =
+            apply_sets(base, &["musgd.normuon_beta2=0.95".into(), "musgd.cautious=true".into()]).unwrap();
+        assert_eq!(cfg.musgd.normuon_beta2, Some(0.95));
+        assert!(cfg.musgd.cautious);
+
+        let cleared =
+            apply_sets(cfg, &["musgd.normuon_beta2=null".into(), "musgd.cautious=false".into()]).unwrap();
+        assert_eq!(cleared.musgd.normuon_beta2, None);
+        assert!(!cleared.musgd.cautious);
+        let cleared_json = serde_json::to_value(&cleared).unwrap();
+        assert!(cleared_json["musgd"].get("normuon_beta2").is_none());
+        assert!(cleared_json["musgd"].get("cautious").is_none());
     }
 }

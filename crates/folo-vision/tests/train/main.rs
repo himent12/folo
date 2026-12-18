@@ -6,6 +6,7 @@ mod auto_batch;
 mod common;
 mod distill;
 mod harden;
+mod normuon_frontier;
 mod wave7;
 
 use std::path::Path;

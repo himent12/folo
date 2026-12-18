@@ -670,6 +670,9 @@ fn build_optimizer(
     if resolved.kind != OptimKind::AdamW && (decoupled || cautious) {
         groups.iter_mut().for_each(|g| (g.decoupled_wd, g.cautious_wd) = (decoupled, cautious));
     }
+    if resolved.kind == OptimKind::MuSgd && cfg.musgd.cautious {
+        groups.iter_mut().for_each(|g| g.cautious = true);
+    }
     if cfg.backbone_lr_scale != 1.0 {
         groups = split_backbone_groups(groups, cfg.backbone_lr_scale);
     }
@@ -677,7 +680,11 @@ fn build_optimizer(
         OptimKind::Sgd => Box::new(Sgd::new(groups)?),
         OptimKind::AdamW => Box::new(AdamW::new(groups)?),
         OptimKind::MuSgd => {
-            Box::new(MuSgd::with_ortho_and_geo(groups, resolved.musgd, cfg.musgd.ortho, cfg.musgd.geo)?)
+            let mut opt = MuSgd::with_ortho_and_geo(groups, resolved.musgd, cfg.musgd.ortho, cfg.musgd.geo)?;
+            if let Some(beta2) = cfg.musgd.normuon_beta2 {
+                opt = opt.with_normuon(beta2)?;
+            }
+            Box::new(opt)
         }
     })
 }
