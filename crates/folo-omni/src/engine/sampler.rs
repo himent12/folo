@@ -300,7 +300,7 @@ enum OdeEvalState<'a> {
 
 fn ode_eval_count(cfg: &SampleConfig) -> usize {
     match cfg.solver {
-        OdeSolver::Euler => cfg.num_steps,
+        OdeSolver::Euler | OdeSolver::UniPc2 => cfg.num_steps,
         OdeSolver::Midpoint => cfg.num_steps.saturating_mul(2),
         OdeSolver::Heun => cfg.num_steps.saturating_mul(2).saturating_sub(1).max(1),
     }
@@ -433,6 +433,7 @@ fn integrate(
 ) -> Result<(OdeEndpoint, Option<FuturePyramid>)> {
     let future_eval = select_future_pyramid_eval(cfg);
     let mut x = z0.clone();
+    let mut prev: Option<(Tensor, f32)> = None;
     let (mut last_reward, mut last_done, mut last_memory, mut last_future) = (None, None, None, None);
     let step_add = |base: &Tensor, v: &Tensor, scale: f32| -> Result<Tensor> {
         Ok(if scale == 1.0 { base.add(v)? } else { base.add(&v.mul_scalar(scale)?)? })
@@ -473,6 +474,27 @@ fn integrate(
                     x = x_pred;
                 }
                 out1
+            }
+            OdeSolver::UniPc2 => {
+                let out = eval(&x, t0, emit_first, compute_reward_done && is_last, is_last)?;
+                let ab2_coeff = prev.as_ref().and_then(|(prev_v, prev_dt)| {
+                    if *prev_dt > 0.0 {
+                        let half_ratio = 0.5 * (dt / *prev_dt);
+                        half_ratio.is_finite().then_some((prev_v, half_ratio))
+                    } else {
+                        None
+                    }
+                });
+                if let Some((prev_v, half_ratio)) = ab2_coeff {
+                    let v_eff = out.velocity.add(&out.velocity.sub(prev_v)?.mul_scalar(half_ratio)?)?;
+                    x = step_add(&x, &v_eff, dt)?;
+                } else {
+                    x = step_add(&x, &out.velocity, dt)?;
+                }
+                if !is_last {
+                    prev = Some((out.velocity.clone(), dt));
+                }
+                out
             }
         };
         if final_out.future_pyramid.is_some() {
@@ -762,7 +784,7 @@ mod tests {
             let got_t = match (cfg.solver, got.1) {
                 (_, EvalStage::First) => t0,
                 (OdeSolver::Midpoint, EvalStage::Second) => 0.5 * (t0 + t1),
-                (OdeSolver::Euler | OdeSolver::Heun, EvalStage::Second) => unreachable!(),
+                (OdeSolver::Euler | OdeSolver::Heun | OdeSolver::UniPc2, EvalStage::Second) => unreachable!(),
             };
             assert!(
                 got_t <= FUTURE_PYRAMID_MAX_T + FUTURE_PYRAMID_T_EPS,

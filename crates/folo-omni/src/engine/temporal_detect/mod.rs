@@ -50,7 +50,7 @@ pub(super) fn can_use_one_step_prior_shortcut(cfg: &SampleConfig) -> bool {
     cfg.num_steps == 1
         && !cfg.antithetic_mean
         && !cfg.uses_cfg()
-        && matches!(cfg.solver, OdeSolver::Euler | OdeSolver::Heun)
+        && matches!(cfg.solver, OdeSolver::Euler | OdeSolver::Heun | OdeSolver::UniPc2)
 }
 
 pub(super) fn encode_neck_and_scene(

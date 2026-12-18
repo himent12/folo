@@ -708,6 +708,7 @@ impl OmniModelConfig {
             latent_channels: self.latent_channels,
             latent_space: self.latent_space,
             memory_channels: self.memory_channels,
+            memory_kind: folo_world::MemoryKind::ConvGru,
         }
     }
 

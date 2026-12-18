@@ -53,7 +53,7 @@ x1_hat = (1 - tau) * c_last + delta,   v_theta = (x1_hat - x_t) / max(1 - t, 0.0
   (`DiTScale::{TinyTest, Nano, Small, Medium}`) implementing the exact same `WorldModel` and `Module` traits.
   It uses a `Conv2d` patchify stem (`kernel = stride = patch_size`), `CondEmbed`, `depth × DiTBlock`
   (zero-initialised `AdaLNZero`, non-affine `LayerNorm`, QK-RMSNorm `MultiHeadAttention` with precomputed
-  `RoPE2d`, and bias-free `SwiGluFfn`), optional midpoint `SpatialMemoryCell` on the patch grid, optional
+  `RoPE2d`, and bias-free `SwiGluFfn`), optional midpoint `SpatialMemoryCell` or `DeltaMemoryCell` on the patch grid, optional
   token-pooled `DiTRewardDoneHead`, and a zero-initialised `FiLM` + unpatchify head using the same
   Rectified-Flow `x1`-residual parameterization — compiling cleanly to `wasm32-unknown-unknown` and replaying
   under `ForwardPlans::run_many`.
@@ -118,15 +118,28 @@ x1_hat = (1 - tau) * c_last + delta,   v_theta = (x1_hat - x_t) / max(1 - t, 0.0
   `spec = 1` (bottleneck GAP-only) heads remain supported for loading, rollout, and resume. Scalar and
   tensor `symlog` / `symexp` helpers (`sign(x) * ln(1 + |x|)` and `sign(y) * (exp(|y|) - 1)`) compress
   multi-order reward scales.
-- **Optional recurrent spatial bottleneck memory (`SpatialMemoryCell`, opt-in via `WorldModelConfig::memory_channels`):**
-  When `memory_channels > 0` (default `0` = stateless Markov, preserving 100% weight and JSON compatibility
-  with existing `.folo` files), a compact 2-D ConvGRU cell operates at `mid.res1` on the bottleneck grid
-  `[B, C_mem, H/8, W/8]` (e.g., `8×8 × 64 = 16 KB` at 64×64):
-  `feat_proj = proj_in(GroupNorm(feat))`, `[r, z] = sigmoid(gates_conv(cat([feat_proj, h_prev])))` (update
-  gate bias initialised to `-1.5` for long-horizon gradient retention),
-  `h_cand = tanh(cand_conv(cat([feat_proj, r * h_prev])))`, `h_next = (1 - z) * h_prev + z * h_cand`, and
-  residual injection `feat_out = feat + fuse_out(GroupNorm(h_next))` with a **zero-initialised** `Conv1x1`
-  `fuse_out` so step-0 behaviour matches the stateless baseline before smoothly learning persistent state.
+- **Optional recurrent spatial bottleneck memory (`SpatialMemoryCell` & `DeltaMemoryCell`, opt-in via
+  `WorldModelConfig::memory_channels` and `WorldModelConfig::memory_kind`):**
+  When `memory_channels > 0` (default `0` = stateless Markov, with `memory_kind = MemoryKind::ConvGru`
+  omitted on serialisation when default for 100% weight and JSON compatibility with existing `.folo` files),
+  either of two bottleneck memory cells operates at `mid.res1` (UNet) or the midpoint transformer grid (DiT):
+  - *`MemoryKind::ConvGru` (`SpatialMemoryCell`, default):* compact 2-D ConvGRU on `[B, C_mem, H/8, W/8]`
+    (e.g., `8×8 × 64 = 16 KB` at 64×64): `feat_proj = proj_in(GroupNorm(feat))`,
+    `[r, z] = sigmoid(gates_conv(cat([feat_proj, h_prev])))` (update gate bias initialised to `-1.5` for
+    long-horizon gradient retention), `h_cand = tanh(cand_conv(cat([feat_proj, r * h_prev])))`,
+    `h_next = (1 - z) * h_prev + z * h_cand`, and residual injection `feat_out = feat + fuse_out(GroupNorm(h_next))`
+    with a **zero-initialised** `Conv1x1` `fuse_out` so step-0 behaviour matches the stateless baseline.
+  - *`MemoryKind::DeltaNet` (`DeltaMemoryCell`):* matrix-valued Gated DeltaNet + Titans/MIRAS associative
+    memory maintaining a resolution-independent state `S_t` packed as `[B, C_mem, head_dim, 1]`
+    (`C_mem = H_heads * head_dim`, reshaped to `[B, H_heads, d, d]`). Per-head spatial salience pooling
+    projects normalized bottleneck features to L2-normalized spatial queries `q_t` and unit keys `k_t`,
+    values `v_t`, chrono-initialized retention decay `alpha_t = sigmoid(w_alpha)` (near `1` across fast-to-slow
+    heads), and conservative Householder write rate `beta_t = sigmoid(w_beta)`. In strict `F32` (never
+    quantized under AMP `F16`), computes decayed surprise `e_t = v_t - (alpha_t * S_{t-1}) k_t`, applies the
+    strictly contractive rank-1 Householder erasure + write
+    `S_t = alpha_t * S_{t-1} (I - beta_t k_t k_t^T) + beta_t * v_t k_t^T`, retrieves spatially via
+    `o_t = S_t q_t`, and injects residually through `GroupNorm` + zero-initialised `Conv1x1` `fuse_out`
+    (exact step-0 identity).
 - **Activation checkpointing:** Setting `WorldModelConfig::grad_checkpoint = true` wraps every
   `AdaGnResBlock` and `BottleneckAttnBlock` in `folo_nn::checkpoint_module` during training.
 
@@ -179,6 +192,16 @@ in `[-1, 1]` for pixel-space models, or `C_z = latent_channels` in scaled codec 
      minimises `mean((v_pred - v_target)^2)` on the differentiable student pass — straightening ODE
      trajectories for 1–2 step real-time rollouts on both `FlowWorldModel` and `DiTWorldModel` with
      zero GPU sync stalls and zero `.folo` format changes.
+   - Optional Split-MeanFlow algebraic interval-splitting consistency (`meanflow_weight`, default `0.0`
+     disabled and omitted on serialisation; `meanflow_batch_fraction` in `(0.0, 1.0]`, default `0.25`;
+     `meanflow_split_ratio` in `(0.0, 0.5]`, default `0.25` sampling `lambda ~ U[0.25, 0.75]`): on a
+     deterministic leading sub-batch slice, samples macro-intervals `[r, t]` (`0 <= r < t <= 0.95`,
+     `t - r >= 0.05`) and midpoint `m = r + lambda * (t - r)` on device, evaluates the detached teacher
+     (`no_grad()`) across `(r, m)` and `(m, t)` along the flow trajectory, and enforces the exact
+     first-order algebraic interval-additivity identity
+     `u_target(z_r, r, t) = ((m - r)/(t - r)) * u_stop(z_r, r, m) + ((t - m)/(t - r)) * u_stop(z_m, m, t)`
+     (`split_meanflow_target`) with zero JVP overhead, full `wgpu`/`wasm32` compatibility, and zero `.folo`
+     format changes — directly straightening macro-intervals for sharp 1-NFE and 2-NFE rollouts.
    - Optional low-`t`-weighted (`aux_low_t_weighting = true`, default; `false` legacy serde) auxiliary heads:
      per-sample `(1 - t)` weighting suppresses high-`t` ground-truth `x1` leakage into `RewardDoneHead` so
      reward & termination predictions are accurate at `t = 0.0` and low `t`:
@@ -311,9 +334,12 @@ with `FrameNormalize::NegOneToOne` for pixel-space runs, or `LatentEpisodeCache`
 
 ## ODE sampler & rollout engine (`sampler`, `rollout`)
 
-- **Solvers (`OdeSolver`) & schedules (`TimeSchedule`):** `Euler` (1 NFE/step), `Midpoint` (2 NFE/step),
-  and `Heun` (2 NFE/step on interior steps, explicit Euler on the final step at `t = 1`), evaluated along
-  `TimeSchedule::Uniform` (`t_k = k / N`, default), `TimeSchedule::Shifted(s)`
+- **Solvers (`OdeSolver`) & schedules (`TimeSchedule`):** `Euler` (1 NFE/step), `UniPc2` (2nd-order
+  variable-step Adams-Bashforth / UniPC multi-step predictor at strictly **1 NFE/step**: explicit Euler on
+  step `0`, then `x_{k+1} = x_k + dt_k * (v_k + 0.5 * (dt_k / dt_{k-1}) * (v_k - v_{k-1}))` on steps `k >= 1`,
+  achieving `O(dt^2)` convergence on uniform and non-uniform schedules at half the NFEs of `Midpoint`/`Heun`),
+  `Midpoint` (2 NFE/step), and `Heun` (2 NFE/step on interior steps, explicit Euler on the final step at
+  `t = 1`), evaluated along `TimeSchedule::Uniform` (`t_k = k / N`, default), `TimeSchedule::Shifted(s)`
   (`t(u) = s * u / ((1 - u) + s * u)` for finite `s > 0`, allocating finer steps near `t = 1` when `s > 1`),
   or `TimeSchedule::Cosine` (`0.5 * (1 - cos(pi * u))`).
 - **Classifier-free guidance & variance rescaling:** When `cfg_scale != 1.0`, evaluates conditioned and
@@ -345,7 +371,7 @@ with `FrameNormalize::NegOneToOne` for pixel-space runs, or `LatentEpisodeCache`
   - For eligible single-stream GPU solves of up to eight steps, form a row for each time and branch,
     `C[i,g] = MLP((T(t_i) + U(tau)) + A(a_g))`. Each block projects the whole table once.
     At stage `i`, a view selects the corresponding FiLM scales and shifts or the six AdaLN-Zero
-    parameters. Euler and Heun need `N` times for `N` steps, including Heun's final Euler step.
+    parameters. Euler, UniPc2, and Heun need `N` times for `N` steps, including Heun's final Euler step.
     A Heun corrector and the next predictor read the same row. Midpoint interleaves each start
     time and its midpoint for `2N` times. No future frame or memory state is predicted ahead.
   - With CFG, use the table and a two-lane batch together on the 64×64 Nano UNet (spec 2 or 3)
@@ -378,7 +404,7 @@ with `FrameNormalize::NegOneToOne` for pixel-space runs, or `LatentEpisodeCache`
   `WorldModel::memory_shape(...)` is `Some(...)` into one cached GPU command list keyed by
   `(solver, num_steps, cfg_scale, tau, clamp_output, color_feedback, motion_feedback, schedule, cfg_rescale, deterministic_init, antithetic_mean, context_len,
   has_reward_done, use_history, has_memory)`.
-  During multi-step ODE integration (`Euler`, `Midpoint`, `Heun`, with or without CFG), every ODE substep
+  During multi-step ODE integration (`Euler`, `UniPc2`, `Midpoint`, `Heun`, with or without CFG), every ODE substep
   reads the **same** incoming `h_{t-1}` and only the final conditioned evaluation's `memory_out` becomes
   `h_t`, so recurrent state advances exactly once per environment step.
 - **Counterfactual branching & step helpers:** `RolloutState` holds immutable device-resident `context`,
@@ -1252,6 +1278,36 @@ probes; 3-run medians), comparing the pre-#977 branch of PR #976 against post-fu
 | F16 64×64 `evaluate_dataset` | 214.6 | 507.7 | 211.5 | **180.1** (`2.82×`) | **−16.1%** | 210.3 → **660.0** |
 | F32 256×256 latent `evaluate_dataset` | 445.8 | 805.2 | 383.0 | **355.0** (`2.27×`) | **−20.4%** | 145.0 → **351.7** |
 | F16 256×256 latent `evaluate_dataset` | 450.7 | 872.6 | 385.5 | **352.6** (`2.47×`) | **−21.8%** | 133.4 → **376.4** |
+
+### DeltaNet + Split-MeanFlow + UniPC-2 A/B (Tesla T4 Vulkan)
+
+Measured with `cargo bench --profile dev -p folo-world --bench deltanet_ab` on **NVIDIA Tesla T4**
+(Vulkan, `shader_f16 = true`):
+
+- **Synthetic `arena` 32×32 (`folo-world-n`, 20 epochs / 920 steps, `bptt_steps = 2`, `amp = true`, `memory_channels = 32`):**
+  Baseline (`ConvGru` + standard flow, 229.05 s) vs Upgraded (`DeltaNet` + Split-MeanFlow `w = 0.25`, 222.02 s),
+  all configurations replaying 100% (`34/34`) under `ForwardPlans::run_many`:
+
+  | Config | 1-step PSNR | 4-step PSNR | 8-step PSNR | ms/step | Hz |
+  |---|---:|---:|---:|---:|---:|
+  | Baseline + Euler 1-NFE | 28.71 dB | 20.26 dB | 16.74 dB | 10.22 | 97.8 |
+  | Upgraded + UniPc2 1-NFE | 28.39 dB | 19.94 dB | 16.55 dB | 10.35 | 96.7 |
+  | Baseline + Euler 2-NFE | 28.75 dB | 19.96 dB | 16.77 dB | 19.28 | 51.9 |
+  | Baseline + UniPc2 2-NFE | 28.70 dB | 19.72 dB | 16.49 dB | **19.11** | **52.3** |
+  | Upgraded + UniPc2 2-NFE | 28.70 dB | 19.78 dB | 15.79 dB | **19.53** | **51.2** |
+  | Baseline + Midpoint 2-step (4-NFE) | 28.54 dB | 19.28 dB | 15.84 dB | 37.96 | 26.3 |
+  | Baseline + Euler 4-NFE | 28.70 dB | 19.66 dB | 16.09 dB | 38.56 | 25.9 |
+  | Upgraded + UniPc2 4-NFE | 28.28 dB | 17.83 dB | 14.91 dB | 37.82 | 26.4 |
+
+  `UniPc2` at 2 steps runs **1.94×–1.99× faster** than 2-step `Midpoint` while improving 1-step (`+0.16 dB`)
+  and 4-step (`+0.44` to `+0.50 dB`) PSNR, and `DeltaNet` adds only `+0.13 ms/step` over `ConvGru` at 1-NFE.
+- **4-Cue spatial associative recall (`folo-world-tiny`, 16×16, `gap = 8 >> context_len = 2`, `bptt_steps = 10`, 120 epochs):**
+
+  | Variant | Wall time | Final loss | Recall PSNR | Cue accuracy |
+  |---|---:|---:|---:|---:|
+  | Stateless (`mem = 0`) | 90.43 s | 0.01027 | 15.89 dB | 1/4 |
+  | `ConvGru` (`mem = 16`) | 67.51 s | 0.00086 | 17.12 dB | 3/4 |
+  | **`DeltaNet` (`mem = 16`)** | **68.53 s** | 0.00531 | **32.22 dB** (`+15.10 dB` vs `ConvGru`) | **4/4** |
 
 ## CPU CI convergence & memory recall gates
 

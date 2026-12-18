@@ -160,12 +160,15 @@ pub enum WorldSolverArg {
     Midpoint,
     /// Second-order Heun predictor-corrector (2 NFE per step).
     Heun,
+    /// Second-order variable-step Adams-Bashforth / UniPC-2 multi-step predictor (1 NFE per step).
+    #[value(name = "unipc2")]
+    UniPc2,
 }
 impl_enum_map!(WorldSolverArg, "Convert to `folo_world::OdeSolver`.", to_solver -> folo_world::OdeSolver {
-    Euler => folo_world::OdeSolver::Euler, Midpoint => folo_world::OdeSolver::Midpoint, Heun => folo_world::OdeSolver::Heun,
+    Euler => folo_world::OdeSolver::Euler, Midpoint => folo_world::OdeSolver::Midpoint, Heun => folo_world::OdeSolver::Heun, UniPc2 => folo_world::OdeSolver::UniPc2,
 });
 impl_enum_map!(WorldSolverArg, "Canonical lowercase name.", as_str -> &'static str {
-    Euler => "euler", Midpoint => "midpoint", Heun => "heun",
+    Euler => "euler", Midpoint => "midpoint", Heun => "heun", UniPc2 => "unipc2",
 });
 
 /// Target precision of `folo world export` and `folo world vae export`.

@@ -841,6 +841,7 @@ pub(crate) fn solver_name(solver: OdeSolver) -> &'static str {
         OdeSolver::Euler => "euler",
         OdeSolver::Midpoint => "midpoint",
         OdeSolver::Heun => "heun",
+        OdeSolver::UniPc2 => "unipc2",
     }
 }
 

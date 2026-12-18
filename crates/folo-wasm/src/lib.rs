@@ -230,7 +230,7 @@ export declare namespace FoloDetector {
 export type FoloBackend = "webgpu" | "cpu";
 
 /** Rectified Flow ODE solver for `FoloWorld`. */
-export type WorldOdeSolver = "euler" | "midpoint" | "heun";
+export type WorldOdeSolver = "euler" | "midpoint" | "heun" | "unipc2";
 
 /** Requested precision for `FoloWorld.load`. */
 export type WorldPrecisionChoice = "auto" | "f16" | "f32";

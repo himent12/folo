@@ -259,8 +259,9 @@ pub(crate) fn init_batched_memory<W: WorldModel>(
             "BatchedRolloutEngine: invalid memory_shape {shape:?} for batch_size {batch_size}, latent_hw {latent_hw:?}"
         )));
     }
-    checked_shape_bytes(&shape, dtype, "BatchedRolloutEngine memory")?;
-    Ok(Some(Tensor::zeros_with(shape, dtype, device)?))
+    let mem_dtype = model.memory_dtype(dtype);
+    checked_shape_bytes(&shape, mem_dtype, "BatchedRolloutEngine memory")?;
+    Ok(Some(Tensor::zeros_with(shape, mem_dtype, device)?))
 }
 
 pub(crate) fn empty_batched_action_history(
@@ -490,20 +491,21 @@ pub(crate) fn validate_memory<W: WorldModel>(
     dtype: DType,
     caller: &str,
 ) -> Result<()> {
+    let mem_dtype = model.memory_dtype(dtype);
     match (model.memory_shape(batch_size, latent_hw), memory) {
         (None, None) => Ok(()),
         (Some(expected_shape), _) if expected_shape.contains(&0) => Err(WorldError::Invalid(format!(
             "{caller}: invalid memory_shape {expected_shape:?} for batch_size {batch_size}, latent_hw {latent_hw:?}"
         ))),
         (Some(expected_shape), Some(mem)) => {
-            if mem.dims() != expected_shape || mem.device() != device || mem.dtype() != dtype {
+            if mem.dims() != expected_shape || mem.device() != device || mem.dtype() != mem_dtype {
                 return Err(WorldError::Invalid(format!(
                     "{caller}: invalid memory ({:?}, {:?}, {}), expected ({expected_shape:?}, {:?}, {})",
                     mem.dims(),
                     mem.device(),
                     mem.dtype(),
                     device,
-                    dtype,
+                    mem_dtype,
                 )));
             }
             Ok(())
@@ -690,7 +692,13 @@ pub(crate) fn run_planned_rollout_step<W: WorldModel>(
             out.push(full_action);
             mask |= SLOT_NEXT_ACT_HIST;
         }
-        if let Some(next_mem) = validate_step_memory(expected_mem_shape, sampled.memory, device, dtype, caller)? {
+        if let Some(next_mem) = validate_step_memory(
+            expected_mem_shape,
+            sampled.memory,
+            device,
+            model.memory_dtype(dtype),
+            caller,
+        )? {
             out.push(next_mem);
             mask |= SLOT_NEXT_MEMORY;
         }

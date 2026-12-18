@@ -3,14 +3,13 @@
 use std::sync::Arc;
 
 use folo_core::rng::Rng;
-use folo_core::{NormAct, Tensor, is_grad_enabled};
+use folo_core::{DType, NormAct, Tensor, is_grad_enabled};
 use folo_nn::{Conv2d, Conv2dConfig, FiLM, Forward, GroupNorm, Module, RoPE2d, checkpoint_module};
 
 use super::blocks::{AdaGnResBlock, BottleneckAttnBlock, CondEmbed, RewardDoneHead};
-use super::memory::SpatialMemoryCell;
 use super::{
-    BlockRopePair, VelocityOutput, VelocityRequest, WorldModel, match_dtype, prepare_spatial_memory_input,
-    validate_xt_and_context, world_to_nn_err, zero_conv2d,
+    BlockRopePair, BottleneckMemory, VelocityOutput, VelocityRequest, WorldModel, match_dtype,
+    prepare_spatial_memory_input, validate_xt_and_context, world_to_nn_err, zero_conv2d,
 };
 use crate::codec::move_module_to;
 use crate::config::WorldModelConfig;
@@ -119,7 +118,7 @@ pub struct FlowWorldModel {
     pub(super) cond_embed: CondEmbed,
     down_levels: Vec<DownLevel>,
     mid_res1: Arc<AdaGnResBlock>,
-    spatial_memory: Option<SpatialMemoryCell>,
+    spatial_memory: Option<BottleneckMemory>,
     rope2d: Arc<RoPE2d>,
     mid_attn: Vec<Arc<BottleneckAttnBlock>>,
     mid_res2: Arc<AdaGnResBlock>,
@@ -182,7 +181,7 @@ impl FlowWorldModel {
         let mid_c = ch[3];
         let mid_res1 = Arc::new(AdaGnResBlock::new(mid_c, mid_c, cond_dim, groups, rng)?);
         let spatial_memory = if config.memory_channels > 0 {
-            Some(SpatialMemoryCell::new(mid_c, config.memory_channels, rng)?)
+            Some(BottleneckMemory::new(config.memory_kind, mid_c, config.memory_channels, rng)?)
         } else {
             None
         };
@@ -295,11 +294,11 @@ impl WorldModel for FlowWorldModel {
     }
 
     fn memory_shape(&self, batch: usize, latent_hw: [usize; 2]) -> Option<[usize; 4]> {
-        if self.config.memory_channels == 0 {
-            None
-        } else {
-            Some([batch, self.config.memory_channels, latent_hw[0] / 8, latent_hw[1] / 8])
-        }
+        self.spatial_memory.as_ref().map(|cell| cell.state_shape(batch, latent_hw[0] / 8, latent_hw[1] / 8))
+    }
+
+    fn memory_dtype(&self, default_dtype: DType) -> DType {
+        self.spatial_memory.as_ref().map_or(default_dtype, |cell| cell.init_dtype(default_dtype))
     }
 
     fn predict_velocity(
@@ -366,8 +365,8 @@ impl FlowWorldModel {
             Some(cell) => {
                 let h_in = prepare_spatial_memory_input(
                     memory,
-                    [b, self.config.memory_channels, h / 8, w / 8],
-                    mid1.dtype(),
+                    cell.state_shape(b, h / 8, w / 8),
+                    cell.init_dtype(mid1.dtype()),
                     mid1.device(),
                     "FlowWorldModel",
                 )?;

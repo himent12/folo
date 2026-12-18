@@ -21,7 +21,7 @@ const ARCH_SPECS: Record<WorldArch, { params: number; stepMs: number; psnrBase: 
   'folo-world-s': { params: 14_650_000, stepMs: 20.7, psnrBase: 29.4 },
   'folo-world-m': { params: 34_100_000, stepMs: 31.5, psnrBase: 30.8 },
 };
-const SOLVER_COST: Record<WorldOdeSolver, number> = { euler: 1.0, midpoint: 1.45, heun: 1.6 };
+const SOLVER_COST: Record<WorldOdeSolver, number> = { euler: 1.0, midpoint: 1.45, heun: 1.6, unipc2: 1.02 };
 
 interface MockWorldDataset { record: WorldDataset; env: string; stepsPerEpisode: number; seed: number; }
 interface MockWorldRun {

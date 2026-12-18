@@ -36,7 +36,7 @@ pub struct OmniLoadOptions {
     /// `auto` (default), `f16`, or `f32`. Requesting `f16` casts model weights and tensors to `f16` on
     /// WebGPU when `shader-f16` is available, falling back to `f32` otherwise.
     pub precision: WorldPrecisionChoice,
-    /// Optional default ODE solver override (`"euler"`, `"midpoint"`, or `"heun"`).
+    /// Optional default ODE solver override (`"euler"`, `"midpoint"`, `"heun"`, or `"unipc2"`).
     pub solver: Option<OdeSolver>,
     /// Optional default ODE denoising step count override (`>= 1`).
     pub denoise_steps: Option<u32>,
@@ -122,7 +122,7 @@ pub struct OmniInfo {
     pub simd128: bool,
     /// CPU thread count (`1` on wasm32).
     pub threads: usize,
-    /// Active default ODE solver (`"euler"`, `"midpoint"`, or `"heun"`).
+    /// Active default ODE solver (`"euler"`, `"midpoint"`, `"heun"`, or `"unipc2"`).
     pub default_solver: OdeSolver,
     /// Active default ODE denoising step count.
     pub default_denoise_steps: u32,
@@ -182,7 +182,7 @@ pub struct OmniResetOutput {
 #[derive(Clone, Debug, Default, PartialEq, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct OmniStepOptions {
-    /// Optional ODE solver override (`"euler"`, `"midpoint"`, or `"heun"`).
+    /// Optional ODE solver override (`"euler"`, `"midpoint"`, `"heun"`, or `"unipc2"`).
     pub solver: Option<OdeSolver>,
     /// Optional ODE denoising step count override (`>= 1`).
     pub denoise_steps: Option<u32>,
@@ -330,7 +330,7 @@ pub struct OmniAnticipateOptions {
     pub iou: Option<f32>,
     /// Maximum anticipated detections kept per horizon step (`>= 1`, default `300`).
     pub max_det: Option<usize>,
-    /// Optional ODE solver override (`"euler"`, `"midpoint"`, or `"heun"`).
+    /// Optional ODE solver override (`"euler"`, `"midpoint"`, `"heun"`, or `"unipc2"`).
     pub solver: Option<OdeSolver>,
     /// Optional ODE denoising step count override (`>= 1`).
     pub denoise_steps: Option<u32>,

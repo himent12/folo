@@ -3,8 +3,8 @@
 //!
 //! Built directly on `folo-nn`'s [`folo_nn::AdaLNZero`], [`folo_nn::RoPE2d`],
 //! [`folo_nn::MultiHeadAttention`] (`qk_norm = true`), [`folo_nn::LayerNorm`], [`folo_nn::FiLM`],
-//! [`Conv2d`], and [`Linear`] with SwiGLU feed-forward blocks, optional midpoint
-//! [`SpatialMemoryCell`] (ConvGRU recurrent spatial memory on the patch grid), and optional
+//! [`Conv2d`], and [`Linear`] with SwiGLU feed-forward blocks, optional midpoint recurrent memory
+//! ([`crate::SpatialMemoryCell`] ConvGRU or [`crate::DeltaMemoryCell`] DeltaNet), and optional
 //! token-pooled symlog reward & done heads.
 //!
 //! Every parameter and precomputed table (`SinusoidalTimeEmbedding::freqs`, `RoPE2d::{cos_h, sin_h,
@@ -18,13 +18,12 @@ pub mod config;
 use std::sync::Arc;
 
 use folo_core::rng::Rng;
-use folo_core::{Tensor, is_grad_enabled};
+use folo_core::{DType, Tensor, is_grad_enabled};
 use folo_nn::{Conv2d, Conv2dConfig, FiLM, Forward, LayerNorm, Linear, Module, RoPE2d, checkpoint_module};
 
 use super::blocks::CondEmbed;
-use super::memory::SpatialMemoryCell;
 use super::{
-    BlockRopePair, VelocityOutput, VelocityRequest, WorldModel, impl_latent_world_model,
+    BlockRopePair, BottleneckMemory, VelocityOutput, VelocityRequest, WorldModel, impl_latent_world_model,
     prepare_spatial_memory_input, validate_latent_vae_pair, validate_xt_and_context, world_to_nn_err,
     zero_linear,
 };
@@ -88,9 +87,9 @@ fn validate_scalar_cond(name: &str, t: &Tensor, batch: usize) -> Result<()> {
 ///   non-affine [`LayerNorm`], QK-RMSNorm [`folo_nn::MultiHeadAttention`] with precomputed
 ///   [`RoPE2d`], and [`SwiGluFfn`]), with optional activation checkpointing via
 ///   [`checkpoint_module`].
-/// - **Optional recurrent spatial memory**: when `config.base.memory_channels > 0`, a ConvGRU
-///   [`SpatialMemoryCell`] operates on the `[B, D, H_p, W_p]` patch grid at the midpoint
-///   (`depth / 2`) of the transformer stack.
+/// - **Optional recurrent spatial memory**: when `config.base.memory_channels > 0`, a
+///   [`crate::SpatialMemoryCell`] (ConvGRU) or [`crate::DeltaMemoryCell`] (DeltaNet) operates on
+///   the `[B, D, H_p, W_p]` patch grid at the midpoint (`depth / 2`) of the transformer stack.
 /// - **Final AdaLN + zero-init unpatchify head**: `LayerNorm(affine = false)` -> `FiLM::modulate_3d`
 ///   -> zero-initialised `Linear(D -> C_z * p * p)` -> unpatchify to `delta [B, C_z, H, W]`.
 /// - **Rectified-Flow `x1`-residual parameterization**:
@@ -103,7 +102,7 @@ pub struct DiTWorldModel {
     pub(super) cond_embed: CondEmbed,
     rope2d: Arc<RoPE2d>,
     blocks: Vec<Arc<DiTBlock>>,
-    spatial_memory: Option<SpatialMemoryCell>,
+    spatial_memory: Option<BottleneckMemory>,
     final_norm: LayerNorm,
     final_film: FiLM,
     final_proj: Linear,
@@ -133,7 +132,7 @@ impl DiTWorldModel {
         }
 
         let spatial_memory = if config.base.memory_channels > 0 {
-            Some(SpatialMemoryCell::new(d, config.base.memory_channels, rng)?)
+            Some(BottleneckMemory::new(config.base.memory_kind, d, config.base.memory_channels, rng)?)
         } else {
             None
         };
@@ -209,25 +208,26 @@ impl WorldModel for DiTWorldModel {
     }
 
     fn memory_shape(&self, batch: usize, latent_hw: [usize; 2]) -> Option<[usize; 4]> {
-        if self.config.base.memory_channels == 0 {
-            None
-        } else {
-            let p = self.config.patch_size;
-            let [h, w] = latent_hw;
-            if h < p
-                || w < p
-                || !h.is_multiple_of(p)
-                || !w.is_multiple_of(p)
-                || (h / p) > self.rope2d.max_h()
-                || (w / p) > self.rope2d.max_w()
-            {
-                // Signal invalid operating grid with a zero spatial extent so `RolloutEngine` /
-                // `BatchedRolloutEngine` reject mismatched resets early while distinguishing stateful
-                // (`Some`) from stateless (`None`) models.
-                return Some([batch, self.config.base.memory_channels, 0, 0]);
-            }
-            Some([batch, self.config.base.memory_channels, h / p, w / p])
+        let cell = self.spatial_memory.as_ref()?;
+        let p = self.config.patch_size;
+        let [h, w] = latent_hw;
+        if h < p
+            || w < p
+            || !h.is_multiple_of(p)
+            || !w.is_multiple_of(p)
+            || (h / p) > self.rope2d.max_h()
+            || (w / p) > self.rope2d.max_w()
+        {
+            // Signal invalid operating grid with a zero spatial extent so `RolloutEngine` /
+            // `BatchedRolloutEngine` reject mismatched resets early while distinguishing stateful
+            // (`Some`) from stateless (`None`) models.
+            return Some([batch, self.config.base.memory_channels, 0, 0]);
         }
+        Some(cell.state_shape(batch, h / p, w / p))
+    }
+
+    fn memory_dtype(&self, default_dtype: DType) -> DType {
+        self.spatial_memory.as_ref().map_or(default_dtype, |cell| cell.init_dtype(default_dtype))
     }
 
     fn predict_velocity(
@@ -308,8 +308,8 @@ impl DiTWorldModel {
             Some(cell) => {
                 let h_in = prepare_spatial_memory_input(
                     memory,
-                    [b, self.config.base.memory_channels, h_p, w_p],
-                    tokens.dtype(),
+                    cell.state_shape(b, h_p, w_p),
+                    cell.init_dtype(tokens.dtype()),
                     tokens.device(),
                     "DiTWorldModel",
                 )?;

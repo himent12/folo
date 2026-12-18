@@ -79,7 +79,7 @@ fn time_schedule_bounds_validation_serde_and_solvers() {
         Ok(vel_only(Tensor::full_with(x.dims(), (2.0 * tv) as f64, x.dtype(), x.device())?))
     });
     for sched in [TimeSchedule::Uniform, TimeSchedule::Shifted(3.0), TimeSchedule::Cosine] {
-        for solver in [OdeSolver::Euler, OdeSolver::Midpoint, OdeSolver::Heun] {
+        for solver in [OdeSolver::Euler, OdeSolver::Midpoint, OdeSolver::Heun, OdeSolver::UniPc2] {
             let mut sc = SampleConfig::new(solver, n).with_schedule(sched);
             sc.clamp_output = false;
             let got = f32s(&sample_next_frame_from_noise(&lin_vel, &ctx, &act, &z0, &sc).unwrap().frame)[0];
@@ -94,6 +94,7 @@ fn time_schedule_bounds_validation_serde_and_solvers() {
                         if k + 1 < n { (t0 + t1) * (t1 - t0) } else { 2.0 * t0 * (t1 - t0) }
                     })
                     .sum(),
+                OdeSolver::UniPc2 => 1.0 - sched.t_at(1, n).powi(2),
             };
             assert!((got - want).abs() < 1e-5, "{solver:?}/{sched:?}: {got} vs {want}");
         }

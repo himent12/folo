@@ -5,18 +5,22 @@
 //!
 //! - [`FlowWorldModel`]: 4-level AdaGN UNet with 2-D RoPE QK-RMSNorm bottleneck attention,
 //!   sinusoidal flow-time and context-noise conditioning, discrete/continuous action encoding,
-//!   optional [`SpatialMemoryCell`] (ConvGRU recurrent bottleneck memory), optional symlog reward &
+//!   optional recurrent bottleneck memory ([`SpatialMemoryCell`] ConvGRU or [`DeltaMemoryCell`]
+//!   matrix-valued Gated DeltaNet + Titans/MIRAS associative memory), optional symlog reward &
 //!   terminal (`done`) heads, and optional activation checkpointing.
 //! - [`DiTWorldModel`] & [`LatentDiTWorldModel`]: native Diffusion Transformer (DiT) world model
 //!   backbone built on `AdaLNZero`, 2-D RoPE QK-RMSNorm self-attention, SwiGLU FFN, optional midpoint
-//!   [`SpatialMemoryCell`], and optional token-pooled symlog reward & terminal (`done`) heads.
+//!   [`SpatialMemoryCell`] or [`DeltaMemoryCell`], and optional token-pooled symlog reward & terminal
+//!   (`done`) heads.
 //! - [`SpatialCodec`], [`PixelIdentityCodec`], [`WorldVae`], and [`LatentFlowWorldModel`]: pluggable
 //!   pixel/latent spatial codecs enabling 256×256+ real-time latent flow rollouts.
 //! - [`FlowObjective`]: Linear Rectified Flow training loss with logit-normal time sampling,
-//!   context noise augmentation, and CFG action dropout.
+//!   context noise augmentation, CFG action dropout, optional shortcut self-consistency, and optional
+//!   first-order Split-MeanFlow interval-splitting consistency ([`split_meanflow_target`]).
 //! - [`OdeSolver`], [`TimeSchedule`], [`SampleConfig`], [`sample_next_frame`]: device-resident
-//!   Euler/Midpoint/Heun ODE integrators with uniform/shifted/cosine schedules, optional CFG variance
-//!   rescaling and deterministic zero-noise initialization, and zero per-step host-to-device uploads.
+//!   Euler/Midpoint/Heun/UniPC-2 ODE integrators with uniform/shifted/cosine schedules, optional CFG
+//!   variance rescaling and deterministic zero-noise initialization, and zero per-step host-to-device
+//!   uploads.
 //! - [`RolloutEngine`] & [`RolloutState`]: interactive autoregressive rollouts with O(1) state branching
 //!   and [`folo_gpu::ForwardPlans::run_many`] command-list replay.
 //! - [`BatchedRolloutEngine`] & [`BatchedRolloutState`]: parallel batched autoregressive rollouts across
@@ -55,10 +59,10 @@ pub use codec::{
     PIXEL_IDENTITY_CODEC, PixelIdentityCodec, SpatialCodec, image_to_neg_one_tensor,
     images_to_context_tensor, neg_one_tensor_to_image,
 };
-pub use config::{WorldActionConfig, WorldModelConfig, WorldScale, WorldScaleSpec};
+pub use config::{MemoryKind, WorldActionConfig, WorldModelConfig, WorldScale, WorldScaleSpec};
 pub use error::{Result, WorldError};
 pub use eval::{DEFAULT_EVAL_BATCH_SIZE, WorldEvalConfig, WorldEvalResult, WorldEvaluator};
-pub use flow::{FlowLoss, FlowObjective, FlowObjectiveConfig, apply_context_noise};
+pub use flow::{FlowLoss, FlowObjective, FlowObjectiveConfig, apply_context_noise, split_meanflow_target};
 pub use io::{
     WORLD_FAMILY, WORLD_FORMAT_SPEC, WORLD_FORMAT_SPEC_V1, WORLD_FORMAT_SPEC_V2, WorldWeightsMeta,
     load_world_weights_from_bytes, write_world_weights_to_bytes,
@@ -72,11 +76,11 @@ pub use io::{
 pub use model::inspect_world_value_head_meta;
 pub use model::{
     AdaGnResBlock, BottleneckAttnBlock, CondEmbed, DEFAULT_DIT_MLP_RATIO, DEFAULT_VALUE_MAX_SYMLOG,
-    DEFAULT_VALUE_NUM_BINS, DiTBlock, DiTRewardDoneHead, DiTScale, DiTWorldConfig, DiTWorldModel,
-    FlowWorldModel, LatentDiTWorldModel, LatentFlowWorldModel, NativeSampler, RewardDoneHead,
+    DEFAULT_VALUE_NUM_BINS, DeltaMemoryCell, DiTBlock, DiTRewardDoneHead, DiTScale, DiTWorldConfig,
+    DiTWorldModel, FlowWorldModel, LatentDiTWorldModel, LatentFlowWorldModel, NativeSampler, RewardDoneHead,
     SpatialMemoryCell, SwiGluFfn, SymlogTwoHot, VelocityOutput, WORLD_VALUE_FAMILY, WORLD_VALUE_FORMAT_SPEC,
-    WORLD_VALUE_TASK, WorldModel, WorldValueHead, WorldValueHeadConfig, WorldValueHeadMeta, symexp,
-    symexp_f32, symlog, symlog_f32, world_value_task_kind,
+    WORLD_VALUE_TASK, WorldModel, WorldValueHead, WorldValueHeadConfig, WorldValueHeadMeta,
+    default_delta_heads, symexp, symexp_f32, symlog, symlog_f32, world_value_task_kind,
 };
 pub use planner::{
     BranchScoreContext, BranchScorer, PlanResult, PlannerConfig, PlannerKind, StepScore,

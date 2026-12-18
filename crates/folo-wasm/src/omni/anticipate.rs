@@ -19,7 +19,7 @@ use crate::runtime::{FrameFit, TensorDownloadBatch, decode_done_host, decode_omn
 
 fn solver_evals_per_step(solver: OdeSolver) -> usize {
     match solver {
-        OdeSolver::Euler => 1,
+        OdeSolver::Euler | OdeSolver::UniPc2 => 1,
         OdeSolver::Midpoint | OdeSolver::Heun => 2,
     }
 }

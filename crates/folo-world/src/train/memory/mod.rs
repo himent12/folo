@@ -166,11 +166,12 @@ pub(super) fn compute_bptt_microbatch<W: WorldModel + ?Sized>(
             reward: avg_rew,
             done: avg_done,
             shortcut: None,
+            meanflow: None,
         };
         Ok((avg_tot, packed))
     })?;
 
-    let [flow, reward, done, _shortcut, total] = packed.download_scalars(device)?;
+    let [flow, reward, done, _shortcut, _meanflow, total] = packed.download_scalars(device)?;
     let loss = WorldLoss { flow, reward, done, total };
     if !total.is_finite() {
         return Ok((None, loss, false));

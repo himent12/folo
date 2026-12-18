@@ -236,7 +236,7 @@ Options (`WorldLoadOptions`, all optional):
 |---|---|---|
 | `backend` | `"auto"` | `"auto"`: probes WebGPU with a 1-step Euler pass + async readback and falls back to the CPU (`info().fallback` records why). `"webgpu"`: WebGPU or a rejected promise. `"cpu"`: always the CPU |
 | `precision` | `"auto"` | `"auto"` or `"f32"`: runs in `f32`. `"f16"`: casts weights and rollout tensors to `f16` on WebGPU when `shader-f16` is available (otherwise runs in `f32` and explains why in `info().precisionFallback`) |
-| `solver` | file's `default_solver` | default ODE integrator: `"euler"`, `"midpoint"`, or `"heun"` |
+| `solver` | file's `default_solver` | default ODE integrator: `"euler"`, `"midpoint"`, `"heun"`, or `"unipc2"` |
 | `denoiseSteps` | file's `default_denoise_steps` | default ODE denoising steps per frame (`>= 1`) |
 | `seed` | `0` | initial Philox RNG seed (non-negative integer) |
 | `vaeBytes` | omitted | (`FoloWorld.load` only) optional `Uint8Array` / `ArrayBuffer` holding companion `folo.task = "world-vae"` weights for latent-space models |
@@ -386,7 +386,7 @@ Options (`FoloOmniLoadOptions`, all optional; unknown fields are ignored):
 |---|---|---|
 | `backend` | `"auto"` | `"auto"`: probes WebGPU with a 1-step Euler rollout + async readback (preserving compiled `ForwardPlans`) and falls back to the CPU (`info().fallback` records why). `"webgpu"`: WebGPU or a rejected promise. `"cpu"`: always the CPU (required on `wasm32` if `planAndStep` will be called) |
 | `precision` | `"auto"` | `"auto"` or `"f32"`: runs in `f32`. `"f16"`: casts weights and tensors to `f16` on WebGPU when `shader-f16` is available (otherwise runs in `f32` and explains why in `info().precisionFallback`) |
-| `solver` | file's `default_solver` | default ODE integrator: `"euler"`, `"midpoint"`, or `"heun"` |
+| `solver` | file's `default_solver` | default ODE integrator: `"euler"`, `"midpoint"`, `"heun"`, or `"unipc2"` |
 | `denoiseSteps` | file's `default_denoise_steps` | default ODE denoising steps per transition (`>= 1`) |
 | `seed` | `0` | initial Philox RNG seed (non-negative integer) |
 | `vaeBytes` | omitted | optional `Uint8Array` / `ArrayBuffer` holding companion `folo.task = "world-vae"` weights for latent-space (`latentSpace: true`) omni models |

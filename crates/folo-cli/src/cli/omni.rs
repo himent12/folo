@@ -408,7 +408,7 @@ define_args! {
         /// ODE denoising steps per imagined frame [>= 1].
         #[arg(long, default_value_t = 1)]
         pub steps: usize,
-        /// ODE solver for imagination rollouts (`euler`, `midpoint`, or `heun`).
+        /// ODE solver for imagination rollouts (`euler`, `midpoint`, `heun`, or `unipc2`).
         #[arg(long, value_enum, default_value_t = WorldSolverArg::Euler)]
         pub solver: WorldSolverArg,
         /// Hidden width of Actor and Critic LayerNorm + SiLU MLPs [>= 1] [default: 256].

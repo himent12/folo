@@ -25,6 +25,7 @@ api_enums! {
         #[default] Euler => "First-order explicit Euler integrator.",
         Midpoint => "Second-order explicit midpoint integrator.",
         Heun => "Second-order Heun predictor-corrector integrator.",
+        UniPc2 => "Second-order AB2 / UniPC-2 integrator.",
         #[serde(other)] #[cfg_attr(feature = "schema", schemars(skip))] Unknown =>
             "An ODE solver this build does not know (from a newer server or client): decodes instead of failing the whole list, and is refused in requests (`invalid_config`). Never sent; not in the schema.",
     }
@@ -34,6 +35,7 @@ enum_str!(WorldOdeSolver [ALL, parse] {
     Euler => "euler",
     Midpoint => "midpoint",
     Heun => "heun",
+    UniPc2 => "unipc2",
 } extra {
     Unknown => "unknown",
 });

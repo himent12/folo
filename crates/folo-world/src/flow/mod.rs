@@ -1,16 +1,20 @@
 //! Linear Rectified Flow training objective with logit-normal time sampling, context noise augmentation,
-//! optional Rectified-Flow Self-Consistency / Shortcut distillation, optional classifier-free guidance
-//! (CFG) action dropout, and auxiliary symlog reward & done losses.
+//! optional Rectified-Flow Self-Consistency / Shortcut distillation, optional Split-MeanFlow
+//! algebraic interval-splitting consistency, optional classifier-free guidance (CFG) action dropout,
+//! and auxiliary symlog reward & done losses.
 
 mod config;
+mod meanflow;
 mod shortcut;
 
 use folo_core::rng::Rng;
 use folo_core::{DType, Device, Tensor, with_autocast};
 
 pub use config::FlowObjectiveConfig;
+pub use meanflow::split_meanflow_target;
 pub use shortcut::apply_context_noise;
 
+use meanflow::compute_meanflow_predictions;
 use shortcut::compute_shortcut_predictions;
 
 use crate::config::WorldActionConfig;
@@ -20,7 +24,8 @@ use crate::model::{WorldModel, match_dtype, symlog};
 /// Differentiable total loss plus scalar component breakdowns returned by [`FlowObjective::compute_loss`].
 #[derive(Debug, Clone)]
 pub struct FlowLoss {
-    /// Scalar differentiable total loss (`velocity + w_sc * shortcut + w_r * reward + w_d * done`).
+    /// Scalar differentiable total loss
+    /// (`velocity + w_sc * shortcut + w_mf * meanflow + w_r * reward + w_d * done`).
     pub total: Tensor,
     /// Mean rectified-flow loss (scalar `f32`, including optional weighted Charbonnier L1 and
     /// spatial-gradient edge MSE terms when non-zero).
@@ -31,6 +36,8 @@ pub struct FlowLoss {
     pub done: f32,
     /// Rectified-Flow Self-Consistency / Shortcut velocity MSE (`0.0` when disabled).
     pub shortcut: f32,
+    /// Split-MeanFlow algebraic interval-splitting consistency MSE (`0.0` when disabled).
+    pub meanflow: f32,
     /// Total weighted scalar loss value.
     pub total_value: f32,
 }
@@ -45,12 +52,13 @@ pub(crate) struct FlowLossTensors {
     pub(crate) reward: Option<Tensor>,
     pub(crate) done: Option<Tensor>,
     pub(crate) shortcut: Option<Tensor>,
+    pub(crate) meanflow: Option<Tensor>,
 }
 
 impl FlowLossTensors {
-    /// Download `[velocity, reward, done, shortcut, total]` in a single packed GPU->CPU transfer,
-    /// avoiding extra GPU allocations when `shortcut` is absent.
-    pub(crate) fn download_scalars(&self, device: Device) -> Result<[f32; 5]> {
+    /// Download `[velocity, reward, done, shortcut, meanflow, total]` in a single packed GPU->CPU
+    /// transfer, avoiding extra GPU allocations when optional terms are absent.
+    pub(crate) fn download_scalars(&self, device: Device) -> Result<[f32; 6]> {
         let vals = with_autocast(false, || -> Result<Vec<f32>> {
             let zero = || Tensor::zeros_with([1], DType::F32, device);
             let vel = self.velocity.detach().reshape([1])?;
@@ -63,17 +71,36 @@ impl FlowLossTensors {
                 None => zero()?,
             };
             let tot = self.total.detach().reshape([1])?;
-            let packed = match &self.shortcut {
-                Some(s) => Tensor::cat(&[vel, rew, done, s.detach().reshape([1])?, tot], 0)?,
-                None => Tensor::cat(&[vel, rew, done, tot], 0)?,
-            };
+            let mut parts = Vec::with_capacity(6);
+            parts.push(vel);
+            parts.push(rew);
+            parts.push(done);
+            if let Some(s) = &self.shortcut {
+                parts.push(s.detach().reshape([1])?);
+            }
+            if let Some(m) = &self.meanflow {
+                parts.push(m.detach().reshape([1])?);
+            }
+            parts.push(tot);
+            let packed = Tensor::cat(&parts, 0)?;
             Ok(packed.to_device(Device::Cpu)?.to_vec::<f32>()?)
         })?;
-        if self.shortcut.is_some() {
-            Ok([vals[0], vals[1], vals[2], vals[3], vals[4]])
+        let mut idx = 3usize;
+        let shortcut = if self.shortcut.is_some() {
+            let v = vals[idx];
+            idx += 1;
+            v
         } else {
-            Ok([vals[0], vals[1], vals[2], 0.0, vals[3]])
-        }
+            0.0
+        };
+        let meanflow = if self.meanflow.is_some() {
+            let v = vals[idx];
+            idx += 1;
+            v
+        } else {
+            0.0
+        };
+        Ok([vals[0], vals[1], vals[2], shortcut, meanflow, vals[idx]])
     }
 }
 
@@ -212,8 +239,12 @@ impl FlowObjective {
             memory,
             rng,
         )?;
-        let [velocity, reward, done, shortcut, total_value] = tensors.download_scalars(x1.device())?;
-        Ok((FlowLoss { total: tensors.total, velocity, reward, done, shortcut, total_value }, memory_out))
+        let [velocity, reward, done, shortcut, meanflow, total_value] =
+            tensors.download_scalars(x1.device())?;
+        Ok((
+            FlowLoss { total: tensors.total, velocity, reward, done, shortcut, meanflow, total_value },
+            memory_out,
+        ))
     }
 
     /// Compute one Rectified Flow loss step on-device (zero host readbacks) with an optional
@@ -331,6 +362,28 @@ impl FlowObjective {
             None
         };
 
+        // 5c. Optional Split-MeanFlow algebraic interval-splitting consistency (zero JVP overhead,
+        //     pure first-order autograd on device, teacher strictly under `no_grad()`).
+        let meanflow_pair = if cfg.meanflow_weight > 0.0 {
+            Some(compute_meanflow_predictions(
+                model,
+                teacher.unwrap_or(model),
+                &x1_f32,
+                &z0,
+                &ctx_noisy,
+                &tau_dev,
+                &action_in,
+                memory,
+                b,
+                cfg.meanflow_batch_fraction,
+                cfg.meanflow_split_ratio,
+                device,
+                rng,
+            )?)
+        } else {
+            None
+        };
+
         // 6. Compute losses in F32 with autocast off for numerical stability under AMP (staying on device).
         let loss = with_autocast(false, || -> Result<FlowLossTensors> {
             let v_pred = match_dtype(&pred.velocity, DType::F32)?;
@@ -357,6 +410,15 @@ impl FlowObjective {
                 let sc_loss = v_pred_f32.sub(&v_target_sc)?.square()?.mean_all()?;
                 total = total.add(&sc_loss.mul_scalar(cfg.shortcut_consistency_weight)?)?;
                 Some(sc_loss)
+            } else {
+                None
+            };
+
+            let meanflow_opt = if let Some((u_pred_mf, u_target_mf)) = meanflow_pair {
+                let u_pred_f32 = match_dtype(&u_pred_mf, DType::F32)?;
+                let mf_loss = u_pred_f32.sub(&u_target_mf)?.square()?.mean_all()?;
+                total = total.add(&mf_loss.mul_scalar(cfg.meanflow_weight)?)?;
+                Some(mf_loss)
             } else {
                 None
             };
@@ -399,6 +461,7 @@ impl FlowObjective {
                 reward: rew_loss_opt,
                 done: done_loss_opt,
                 shortcut: shortcut_opt,
+                meanflow: meanflow_opt,
             })
         })?;
         Ok((loss, memory_out))
