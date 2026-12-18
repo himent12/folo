@@ -147,7 +147,11 @@ impl ScoreRule {
 mod feedback;
 mod prefilter;
 mod rank;
+pub mod wasserstein;
 use prefilter::{Bands, Buckets, Members};
+pub use wasserstein::{
+    GaussianBox, fuse_boxes_w2, w2_barycenter, w2_barycenter_precision, w2_distance, w2_squared_distance,
+};
 
 #[inline]
 fn overlap(b: &Xyxy, ba: f32, c: &Xyxy) -> f32 {
@@ -569,29 +573,32 @@ pub enum BoxFusion {
     Dfl,
     /// Student-t Exclusive Box Fusion ([`fuse_boxes_sebf`], docs/MODEL.md §9.4).
     Sebf,
+    /// Exact closed-form 2-Wasserstein Gaussian Box Barycenter Fusion ([`fuse_boxes_w2`]).
+    W2,
 }
 
 impl BoxFusion {
-    /// CLI/JSON name (`none`, `vote`, `dfl`, `sebf`).
+    /// CLI/JSON name (`none`, `vote`, `dfl`, `sebf`, `w2`).
     pub fn as_str(self) -> &'static str {
         match self {
             BoxFusion::None => "none",
             BoxFusion::Vote => "vote",
             BoxFusion::Dfl => "dfl",
             BoxFusion::Sebf => "sebf",
+            BoxFusion::W2 => "w2",
         }
     }
 
     /// Whether this fusion rule uses per-side DFL precisions.
     #[inline]
     pub fn wants_side_precision(self) -> bool {
-        matches!(self, BoxFusion::Dfl | BoxFusion::Sebf)
+        matches!(self, BoxFusion::Dfl | BoxFusion::Sebf | BoxFusion::W2)
     }
 
     /// Whether this fusion rule uses exclusive NMS suppressor ownership.
     #[inline]
     pub fn wants_owner(self) -> bool {
-        self == BoxFusion::Sebf
+        matches!(self, BoxFusion::Sebf | BoxFusion::W2)
     }
 }
 

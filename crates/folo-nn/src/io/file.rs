@@ -92,6 +92,7 @@ pub fn is_class_output(name: &str) -> bool {
         && matches!(
             segs,
             ["head", "cls", "p3" | "p4" | "p5", "out", "weight" | "bias", ""]
+                | ["head", "fdr", "cls_delta", "weight" | "bias", "", ""]
                 | ["head", "o2o", "cls", "p3" | "p4" | "p5", "out", "weight" | "bias"]
                 | ["head", "o2o", "p3" | "p4" | "p5", "cls", "out", "weight" | "bias"]
                 | ["head", "o2o", "p3" | "p4" | "p5", "suppress", "alpha_raw", ""]
@@ -607,6 +608,8 @@ mod tests {
         }
         for ok in [
             "head.cls.p3.out.weight",
+            "head.fdr.cls_delta.weight",
+            "head.fdr.cls_delta.bias",
             "head.o2o.cls.p5.out.bias",
             "head.o2o.p3.cls.out.weight",
             "head.o2o.p4.cls.out.bias",
@@ -616,6 +619,8 @@ mod tests {
         }
         for no in [
             "head.cls.p3.pw1.conv.weight",
+            "head.fdr.box_delta.weight",
+            "head.fdr.in_proj.weight",
             "head.o2o.p3.cls.c1.conv.weight",
             "head.o2o.p3.suppress.gate.weight",
             "head.box.p3.out.bias",

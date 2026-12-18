@@ -161,8 +161,15 @@ impl Trainer {
             let (src, scale) = (&file.metadata().config, cfg.scale().ok()?);
             (cfg.is_v2() && src.is_v2() && src.scale == scale).then(|| {
                 let mut mc = ModelConfig::new_v2_spec(scale, data.classes.len(), src.spec).ok()?;
-                (mc.head, mc.iou_head, mc.spd_stem, mc.plus, mc.fullpad) =
-                    (cfg.head.as_str().into(), src.iou_head, src.spd_stem, src.plus, src.fullpad);
+                (mc.head, mc.iou_head, mc.spd_stem, mc.plus, mc.fullpad, mc.fdr_loops, mc.mhc_neck) = (
+                    cfg.head.as_str().into(),
+                    src.iou_head,
+                    src.spd_stem,
+                    src.plus,
+                    src.fullpad,
+                    src.fdr_loops,
+                    src.mhc_neck,
+                );
                 apply_v2_overrides(&cfg, &mut mc);
                 Some(mc)
             })?
@@ -518,6 +525,12 @@ fn apply_v2_overrides(cfg: &TrainConfig, mc: &mut ModelConfig) {
     mc.iou_head = cfg.v2_iou_head.or(mc.iou_head);
     mc.spd_stem = cfg.v2_spd_stem.or(mc.spd_stem);
     mc.fullpad = cfg.v2_fullpad.or(mc.fullpad);
+    if let Some(loops) = cfg.v2_fdr_loops {
+        mc.fdr_loops = (loops > 0).then_some(loops as u32);
+    }
+    if let Some(mhc) = cfg.v2_mhc_neck {
+        mc.mhc_neck = mhc.then_some(true);
+    }
     if cfg.loss.uses_focal_bias_prior() {
         mc.mal_bias_prior = Some(true);
     }

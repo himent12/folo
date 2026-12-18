@@ -8,6 +8,7 @@ mod onnx;
 mod v1;
 mod v2;
 mod v2_e2e;
+mod v2_fdr_mhc;
 
 pub(crate) use common::*;
 pub(crate) use folo_core::rng::Rng as CoreRng;

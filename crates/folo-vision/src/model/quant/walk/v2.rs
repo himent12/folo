@@ -191,5 +191,9 @@ pub fn features_v2<E: Exec>(model: &FoloV2Model, e: &mut E, x: &Tensor) -> Resul
     nb.set("neck.out5");
     let out5 = folo_block_f32(e, &mut nb, &nk.out5, &[&nd4, &p5])?;
     drop((nd4, p5, g_scene));
-    Ok([p3_head, p4_head, out5])
+    let feats = [p3_head, p4_head, out5];
+    match &nk.mhc_mix {
+        Some(mix) => mix.forward(feats),
+        None => Ok(feats),
+    }
 }

@@ -480,6 +480,7 @@ fn calibration_temperature_conformal_horizon_dfl_and_folo_roundtrip() {
         box_raw: Tensor::from_slice(&box_data, [1, 4 * reg_max, a]).unwrap(),
         cls_raw: Tensor::zeros([1, 3, a]),
         iou_raw: None,
+        aux_box_raw: Vec::new(),
         mode: HeadMode::O2m,
         o2o: None,
         anchors,

@@ -35,6 +35,7 @@ impl FoloV2Model {
     pub fn candidates_first_applies(&self, device: Device, nms: &NmsConfig) -> bool {
         self.fused
             && !self.is_training()
+            && self.head.fdr.is_none()
             && !nms.multi_label
             && !crate::model::lazy_gpu::is_dx12_software_adapter(device)
             && (!device.is_cpu() || self.dtype() == DType::F32)

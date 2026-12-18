@@ -12,12 +12,12 @@ code](../crates/folo-vision/README.md#from-modelmd-to-the-code).
 model/             FoloModel & Detector: detector.rs (unified v1/v2 dispatch), blocks.rs (MODEL.md §2),
                    head.rs (§6), io.rs (.folo through folo-nn), predict/ (decode, DFL aux stats and the raw prediction path),
                    lazy.rs / lazy_gpu.rs (candidate-first head), quant/ (int8 inference, §9.6),
-                   v2/ (FOLO v2-Iso model family + io.rs `.folo` weights/export/transfer, lazy.rs / lazy_gpu.rs)
+                   v2/ (FOLO v2-Iso model family + fdr.rs Looped-FDR, mhc.rs Birkhoff neck mix, io.rs `.folo` weights/export/transfer, lazy.rs / lazy_gpu.rs)
 loss/              the detection loss: assignment.rs (host assigner), terms/ (BCE/MAL/VFL/QFL,
-                   CIoU/R-PIoU/S-AEIoU/Inner-CIoU/WIoU v3/NWD, DFL/OT-DFL/CRPS-DFL), device.rs (GPU),
+                   CIoU/R-PIoU/S-AEIoU/Inner-CIoU/WIoU v3/NWD, DFL/OT-DFL/CRPS-DFL, golsd.rs GO-LSD), device.rs (GPU),
                    distill/ (dense/BCKD/GT-verified distillation, §8.9)
-assign.rs          the task-aligned assigner (including eps-free TAL & NWD-IoU) and DFL target encoding
-boxes.rs, decode.rs, nms/{mod.rs, kernel.rs, topk.rs}, fusion/{mod.rs, feedback.rs, prefilter.rs, rank/, tests.rs}   boxes and IoU, anchors and DFL decode, NMS (standard/AVX2, DIoU-NMS, Soft-NMS) / o2o top-k, cluster fusion (vote/DFL/SEBF) & ELC/DFL-consensus/DFL-repulse/DFL-CGR/DFL-CGR-DIoU/DFL-Loop/DFL-Rank
+assign.rs          the task-aligned assigner (including eps-free TAL, NWD-IoU & STAL small-target fallback) and DFL target encoding
+boxes.rs, decode.rs, nms/{mod.rs, kernel.rs, topk.rs}, fusion/{mod.rs, wasserstein.rs, feedback.rs, prefilter.rs, rank/, tests.rs}   boxes and IoU, anchors and DFL decode, NMS (standard/AVX2, DIoU-NMS, Soft-NMS) / o2o top-k, cluster fusion (vote/DFL/SEBF/W2) & ELC/DFL-consensus/DFL-repulse/DFL-CGR/DFL-CGR-DIoU/DFL-Loop/DFL-Rank
 metrics.rs, eval/, cocoeval.rs           Evaluator (mAP, PR curves, confusion matrix, opt-in per-image ImageDiagnostics), the full COCOeval
 train/             Trainer: config/, setup (new / resume), auto_batch (GPU VRAM-budget prober), run (epochs), epoch,
                    feed (GPU staging), device, teacher (distillation), gauge (Floor Conv+BN Gauge Normalization),
@@ -77,7 +77,18 @@ CPU int8 inference is also supported in `model::quant`):
   predicted-vs-GT plain IoU and `fuse_cls_iou_scores` `p_cls^(1 − α) · p_iou^α` used by `HeadOutputV2::detections` /
   `decode_images` with an explicit `alpha`, e.g. `DEFAULT_IOU_FUSION_ALPHA = 0.5`), plus optional `o2o`
   (`O2oClsLevel` with `PeakSuppress` 3×3 local-peak-preserving lateral inhibition sharing `BoxBranchV2`).
-  `HeadOutputV2::into_head_output()` converts directly to v1's `HeadOutput` (dropping `iou_raw`).
+  `HeadOutputV2::into_head_output()` converts directly to v1's `HeadOutput` (dropping `iou_raw` and `aux_box_raw`).
+- **Opt-in Looped-FDR & Birkhoff neck mixing (`fdr.rs`, `mhc.rs`):** both default off (`fdr_loops = 0`,
+  `mhc_neck = false`, omitted on serde for 100% backward compatibility with existing `.folo` checkpoints) and are
+  zero-initialized for exact step-0 identity:
+  - `LoopedFdrHead` (`fdr_loops >= 1`, `<= 8`): runs weight-shared residual refinement across loop steps and pyramid
+    levels (`+6,448` fused params on `folo2-n` `nc = 80`), extracting an 8-channel scale-invariant localization summary
+    `[4 expected edge distances, 4 Shannon entropies]` from `softmax(L^{(k)})`, modulating with per-step learned FiLM,
+    and emitting training-mode `aux_box_raw` for GO-LSD self-distillation.
+  - `BirkhoffNeckMix` (`mhc_neck = true`): applies a differentiable 4-step Sinkhorn-Knopp `3×3` doubly-stochastic
+    mixing matrix (`H >= 0`, `H 1 = 1`, `H^T 1 = 1`, `‖H‖₂ ≤ 1`) over globally pooled `{P3, P4, P5}` scene descriptors
+    (`+12,729` params on `folo2-n`, bringing combined fused `folo2-n` to `2,000,169` params — `408,763` below
+    YOLO26n's `2,408,932`). Both export cleanly to ONNX opset-17 (`export/onnx/v2.rs`).
 - **End-to-end runtime parity (`detector.rs`, `v2/io.rs`, `train/`, `val/`, `predict/`):** `FoloV2Model` implements
   the full `.folo` IO lifecycle (`save`, `export` folding `WS-QARepConv3x3` + BatchNorms in `F32` before writing,
   `from_file`, `open`, `open_on`, `from_file_for_inference`, `transfer_from` with cross-class `o2o` class-output
@@ -141,7 +152,10 @@ A shared zero-allocation graph walk (`walk/`) drives calibration, sensitivity an
   all default to off:
   - *Assigner (CPU + GPU parity):* `TalConfig.eps_free` removes `eps` attenuation on small-box targets via
     `(m / m_max) * u_max`; `TalConfig.nwd_weight` blends Plain-IoU with Normalized Wasserstein Distance (`C = 12.8 px`)
-    using scale weight `λ(s_g) = λ₀ · exp(−(s_g / 24)²)`.
+    using scale weight `λ(s_g) = λ₀ · exp(−(s_g / 24)²)`; `TalConfig.stal_min_px > 0` enables Small-Target-Aware Label
+    Assignment (STAL, host assigner), guaranteeing ground-truth boxes with `sqrt(w · h) < stal_min_px` receive NWD
+    similarity scoring, nearest-anchor candidate backfill, and post-conflict positive rescue so sub-stride objects are
+    never starved of positive gradients.
   - *Classification terms:* `LossConfig.mal_gamma > 0` enables Matchability-Aware Loss (`p^γ · softplus(x)`
     on background negatives, unweighted BCE on positives; requires `cls_loss == Bce`; CPU + GPU fused);
     `LossConfig.cls_loss = ClsLossKind::Vfl` selects Varifocal Loss (quality-weighted `t · BCE(x, t)` on positives and
@@ -165,7 +179,10 @@ A shared zero-allocation graph walk (`walk/`) drives calibration, sensitivity an
     on the GPU fallback path when foreground anchors exist); `LossConfig.dfl_crps_weight > 0` adds a closed-form `O(R)`
     1D excess CRPS / squared Energy Distance term over dual-ended CDF masses `F_k` and `S_k` (any `reg_max >= 2`: host
     `f64` custom op `crps_dfl` on CPU, fused in `det_box.wgsl` on GPU when `device_loss_supported` holds, or host `f64`
-    readback on the fallback path). `InnerCiou` and `WiouV3` run through the host-assigner + `loss_with_assignment`
+    readback on the fallback path); `LossConfig.golsd_weight > 0` (`loss/terms/golsd.rs`, `go_lsd_loss` /
+    `go_lsd_loss_for_assignment`) adds Global Optimal Localization Self-Distillation (temperature-scaled KL divergence
+    at `golsd_temp`, default `2.0`, from the detached final-loop DFL distribution back into earlier `aux_box_raw`
+    iterations on foreground anchors when `fdr_loops >= 1`). `InnerCiou` and `WiouV3` run through the host-assigner + `loss_with_assignment`
     path (device-generic tensor composites with foreground host `atan` / focusing-gain readback; `Vfl` and `Qfl` only
     fall back there when paired with a host-only box loss or out-of-range `topk`/`reg_max`).
   - *Distillation (`loss/distill/`):* dense teacher output KD (MODEL.md §8.9, fused GPU path in `distill/fused.rs`),
@@ -195,8 +212,11 @@ confusions, duplicate predictions, background FPs, per-image F1, and mean TP IoU
 ### Cluster box fusion and calibrated scoring (`fusion/`, `nms/mod.rs`)
 Opt-in post-processing on `o2m` NMS clusters (MODEL.md §9.4, configured via `NmsConfig::fusion` and `NmsConfig::score`):
 - **Box fusion (`BoxFusion`):** `Vote` (score-weighted box voting), `Dfl` (score × per-side DFL precision from
-  `decode::side_precision`), and `Sebf` (Student-t Exclusive Box Fusion: 1-step Student-t `ν = 3` IRLS weighted by
-  `score · IoU^4 · side_precision` restricted to each kept box's NMS-owned cluster from `nms_sorted_with_owner`).
+  `decode::side_precision`), `Sebf` (Student-t Exclusive Box Fusion: 1-step Student-t `ν = 3` IRLS weighted by
+  `score · IoU^4 · side_precision` restricted to each kept box's NMS-owned cluster from `nms_sorted_with_owner`), and
+  `W2` (`fusion/wasserstein.rs`, exact closed-form 2-Wasserstein Gaussian box barycenter modeling boxes as
+  `N((cx, cy), diag(w²/12, h²/12))`, linear in `(cx, cy, σ_x, σ_y)` with harmonic per-axis DFL precision weighting on
+  exclusive NMS clusters).
 - **Score rules (`ScoreRule`):** `Consensus` (cluster mass scaling), `Elc` (Exclusive Logit-Space Consensus preserving
   the `[0, 1]` score scale), `DflConsensus` (adds scale-free fused DFL excess-std), `DflRepulse` (power-weighted
   support `s^1.5`, 4-side DFL Shannon entropy, cross-stride agreement, and greedy sequential log-survival soft

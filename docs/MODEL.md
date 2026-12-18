@@ -739,6 +739,17 @@ Implementation: `folo_vision::assign` (`assign`, `TalConfig` with these defaults
 `candidate_box`, `dfl_targets`, `dfl_bins`), one image at a time on plain slices, everything in input pixels.
 `crates/folo-vision/tests/train/assign_loss.rs` has a hand-checked test for each step above.
 
+**STAL (Small-Target-Aware Label Assignment, opt-in `loss.tal.stal_min_px > 0`, default `0.0`).** Ground-truth objects
+with geometric scale `s_g = sqrt(w · h) < stal_min_px` (e.g. `16.0` px) can fall strictly between anchor centres or have
+zero CIoU overlap with initial predictions, receiving zero positive gradients under standard TAL. When `stal_min_px > 0`,
+such tiny targets (requiring finite positive-area boxes) use a scale-aware NWD similarity
+`u(g, a) = max(u_base(g, a), NWD_C(g, pd_a))` (with `C = max(0.8 · stal_min_px, 4.0)`), backfill up to
+`k_min = min(topk, topk2.unwrap_or(2).min(2))` (`2` for `o2m`, `1` for `o2o`) nearest anchors by center distance when
+fewer than `k_min` anchors lie inside the candidate box, and run a post-conflict rescue pass that fills any deficit up
+to `k_min` from unassigned anchors or donors above their minimum match count (widening across all anchors if needed,
+breaking ties by nearest anchor, and flooring `t[a] >= 0.1` on rescued anchors). When `stal_min_px > 0`, `detection_loss`
+routes through the host assigner (`assign_batch`) so grid-indexed and general assignment match bit-for-bit.
+
 ### 7.4 Terms
 Over the whole batch (all images, all anchors, all classes):
 ```
@@ -823,6 +834,16 @@ Implementation: `folo_vision::loss` (`detection_loss`, `LossConfig` with these w
   Computing cumulative masses from both ends (`F_k` left-to-right, `S_k` right-to-left) ensures small tails never
   cancel against `1 − F_k`, runs in exact $O(R)$ time without logs or exponent-split arithmetic (`crps_dfl` in `f64` on
   CPU and fused in `det_box.wgsl` on GPU), and can be used standalone or alongside `dfl_ot_weight`.
+- **GO-LSD (Global Optimal Localization Self-Distillation, opt-in `loss.golsd_weight > 0`, `loss.golsd_temp = 2.0`).**
+  When `FoloV2Model` runs with `fdr_loops >= 1` in training mode (§11.4), it emits the earlier loop box logits in
+  `aux_box_raw`. For each earlier step `L^(k)` and detached final logits `L^(K)` on foreground anchors with assignment
+  weights `t[a]`, `go_lsd_loss` (`loss/terms/golsd.rs`) computes the temperature-scaled KL divergence from the sharp
+  final distribution `P^(K)_T = softmax(L^(K) / T)` back into `P^(k)_T = softmax(L^(k) / T)`:
+  ```
+  L_golsd = T² · Σ_{fg} t[a] · (1/4) Σ_{side} KL(sg(P^(K)_T) ‖ P^(k)_T) / max(Σ_{fg} t[a], 1)
+  ```
+  averaged over all `aux_box_raw` iterations and scaled by `B · golsd_weight` in `Trainer`. No gradient flows into the
+  final teacher logits `L^(K)`.
 - `crates/folo-vision/tests/train/assign_loss.rs` checks the terms against an `f64` reference, the loss cases of §10.3, a
   finite-difference gradient check of the whole loss, CIoU against `ciou_eps`, and determinism.
 
@@ -860,6 +881,7 @@ Implementation: `folo_vision::loss` (`detection_loss`, `LossConfig` with these w
 | `loss.nwd_weight` | 0.0 | opt-in scale-adaptive Normalized Wasserstein Distance weight `∈ [0, 1]` blended with CIoU on small boxes (`λ(box) = w · exp(−area / 24²)`); `0` keeps pure CIoU |
 | `loss.tal.nwd_weight` | 0.0 | opt-in scale-adaptive NWD weight `∈ [0, 1]` inside the task-aligned assigner metric (CPU and GPU); `0` keeps pure CIoU |
 | `loss.tal.eps_free` | false | opt-in epsilon-free TAL target normalization (`t = m · iou_max / m_max` when `m_max > 0`, removing `+ eps` small-target shrinkage) |
+| `loss.tal.stal_min_px` | 0.0 | opt-in Small-Target-Aware Label Assignment threshold in pixels (`>= 0`, §7.3; e.g. `16.0` rescues tiny objects with `sqrt(w · h) < stal_min_px` via NWD + nearest-center fallback) |
 | `decoupled_wd` | false | opt-in decoupled weight decay for SGD and MuSGD (`p *= 1 − lr · wd` outside Nesterov momentum; AdamW already decouples decay) |
 | `cautious_wd` | false | opt-in cautious decoupled weight decay (`u · p > 0` mask) for SGD and MuSGD; refused with AdamW |
 | `wd_eff` | none | optional explicit effective weight decay overriding `weight_decay · batch · accumulate / nbs` (applied to the optimizer and recorded in `resolved.weight_decay`) |
@@ -872,9 +894,12 @@ Implementation: `folo_vision::loss` (`detection_loss`, `LossConfig` with these w
 | `loss.cls_loss` | `bce` | classification loss family (§7.4): `bce` (default, or MAL when `loss.mal_gamma > 0`), `vfl` (`loss.vfl_alpha = 0.75`, `loss.vfl_gamma = 2.0`), or `qfl` (`loss.qfl_beta = 2.0`, `0` or `>= 1`); `vfl`/`qfl` require `loss.mal_gamma == 0` |
 | `loss.dfl_ot_weight` | 0.25 (`for_arch`) / 0.0 (`default`) | weight `λ_ot >= 0` of the 1-D optimal-transport cumulative tail-barrier term added to DFL (§7.4; `0.25` by default in `TrainConfig::for_arch`, `0.0` in legacy deserialization) |
 | `loss.dfl_crps_weight` | 0.0 | opt-in weight `λ_crps >= 0` of the closed-form 1-D excess CRPS / squared Energy Distance term added to DFL (§7.4; any `reg_max >= 2`) |
+| `loss.golsd_weight` | 0.0 | opt-in weight `>= 0` of Global Optimal Localization Self-Distillation (GO-LSD, §7.4) on `FoloV2Model` `aux_box_raw` when `v2_fdr_loops >= 1` |
+| `loss.golsd_temp` | 2.0 | softmax distillation temperature `T > 0` for GO-LSD (§7.4) |
 | `backbone_lr_scale` | 1.0 | opt-in differential LR multiplier (`> 0`) on `backbone.*` parameters (splits any optimizer group containing `backbone.*` parameters into `<group>.backbone` — leaving head-only `.cls` groups intact — and scales `bias.backbone`'s warmup start; default `1.0` keeps standard groups unchanged) |
 | `freeze_backbone_epochs` | 0 | opt-in count of initial epochs (`0..freeze_backbone_epochs`) during which `backbone.*` parameters have `requires_grad = false` and backbone BatchNorms stay in eval mode |
-| `v2_plus`, `v2_iou_head`, `v2_spd_stem`, `v2_fullpad` | none | `folo2-*` only: optional `bool` overrides on `FoloV2Config` (§11.1; rejected on `folo-*`) |
+| `v2_plus`, `v2_iou_head`, `v2_spd_stem`, `v2_fullpad`, `v2_mhc_neck` | none | `folo2-*` only: optional `bool` overrides on `FoloV2Config` (§11.1; rejected on `folo-*`) |
+| `v2_fdr_loops` | none | `folo2-*` only: optional `usize` (`0..=8`) override for `FoloV2Config.fdr_loops` (§11.1, §11.4; rejected on `folo-*`) |
 | `iou_loss_gain` | 1.0 | loss gain for `folo2-*` opt-in `iou_head` quality branch (§11.4) |
 | `transfer_load_ema` | false | when starting from `--weights`, load `ema.*` weights (if present) instead of live weights (continuation-safe warm-start) |
 | `tiny_box_prior` | false | initialize box distances from the training labels when their mean area is at most one finest-grid cell on a run from scratch (§6.5) |
@@ -1607,6 +1632,18 @@ Developed strictly on the 5,000-image `train2017` `train-dev` split (both `folo-
   ```
   summed in `f64` in candidate order (falling back to `b̂_k^(1)` if an edge inverts; bit-exact across CPU and GPU
   candidate-first paths).
+- **`--fusion w2` (`BoxFusion::W2`, Wasserstein-2 Gaussian Box Barycenter, `fusion/wasserstein.rs`):** models each
+  candidate detection in `k`'s NMS-owned cluster as an axis-aligned 2-D Gaussian
+  `N((cx, cy), diag(w²/12, h²/12))` with `σ_x = w / √12`, `σ_y = h / √12`, and computes the exact closed-form
+  2-Wasserstein Fréchet barycenter minimizing `Σ_i α_i · W₂²(G*, G_i)`:
+  ```
+  cx* = Σ α_{x,i} · cx_i,    σ_x* = Σ α_{x,i} · σ_{x,i},    w* = √12 · σ_x*
+  cy* = Σ α_{y,i} · cy_i,    σ_y* = Σ α_{y,i} · σ_{y,i},    h* = √12 · σ_y*
+  ```
+  weighted per axis by `s_i · exp(−W₂(b_k, b_i) / max(√area(b_k), 1.0))` times the harmonic mean of the axis's two DFL
+  edge precisions `2·π_lo·π_hi / (π_lo + π_hi)` when DFL side precisions are available. Standalone helpers (`GaussianBox`,
+  `w2_squared_distance`, `w2_distance`, `w2_barycenter`, `w2_barycenter_precision`, `fuse_boxes_w2`) are also exposed
+  under `folo_vision::fusion::wasserstein`.
 - **`--score dfl-cgr` / `--score dfl-cgr-diou` (Confidence-Gated Repulsion):** keeps `dfl-repulse`'s calibrated initial logit `z_k^(0)` and
   greedy sequential order on output boxes `b̂_k`, but gates each suppressor `m`'s overlap survival factor by its
   current confidence `p_m = sigmoid(z_m)` raised to `ψ = 0.25` with `γ = 3.0`:
@@ -1912,7 +1949,7 @@ AGPL-3.0: never commit them, any derived file, or the conversion script; gate th
 
 FOLO v2-Iso (`crates/folo-vision/src/model/v2/`) is a clean-sheet, hardware-co-designed detector family built on
 standard CPU/GPU autograd primitives and ONNX opset-17-expressible ops. `FoloV2Model::forward` returns
-`HeadOutputV2 { box_raw, cls_raw, iou_raw, mode, o2o, anchors, reg_max, num_classes }`, which converts into v1's
+`HeadOutputV2 { box_raw, cls_raw, iou_raw, aux_box_raw, mode, o2o, anchors, reg_max, num_classes }`, which converts into v1's
 `HeadOutput` via `HeadOutputV2::into_head_output()`. `folo2-*` models are first-class across `Trainer`, `Predictor`,
 `folo val`, CPU int8 (`model::quant`), ONNX opset-17 export (`export::onnx::export_v2`), and `folo-wasm`. Newly
 built models write `family: "folo2", spec: 3` (pre-compaction `spec: 2` files remain loadable and resumable).
@@ -1929,6 +1966,7 @@ ch(base) = max(1, ceil(min(base, max_channels) · width / 16)) · 16
 
 `FoloV2Config::new(scale, num_classes)` defaults to `in_channels = 3`, `reg_max = 16` (`≥ 2`), `strides = [8, 16, 32]`,
 `head = O2m`, `iou_head = false`, `spd_stem = true`, `plus = false`, `fullpad = true`, `mal_bias_prior = false`,
+`fdr_loops = 0` (`0..=8`, omitted on serde when `0`), `mhc_neck = false` (omitted on serde when `false`),
 `bn_eps = 1e-3`, and `bn_momentum = 0.03`. Setting `plus = true` (`v2-Plus`) adds `+1` `WsQARepConv3x3` layer to
 `bb_m` (`stage3`/`stage4`), `stage5_m` (`stage5`), `out3_m` (`neck.out3`), and `out5_m` (`neck.out5`).
 
@@ -1998,6 +2036,12 @@ With `(c0, c1, c3, c4) = ch(64, 128, 256, 512)`, `(c5, c6, c7, c8) = ch(512, 512
   6. When `fullpad = true`, relocated `pad_p3(out3_raw, g_scene)` and `pad_p4(out4_raw, g_scene)` modulate only the
      `P3_head` and `P4_head` inputs *after* `down3`/`down4` have read `out3_raw`/`out4_raw`, keeping the bottom-up neck
      free of float barriers by design.
+  7. **Opt-in `BirkhoffNeckMix` (`neck.mhc_mix.*`, when `mhc_neck = true`, `model/v2/mhc.rs`):** globally averages
+     `{P3_head, P4_head, out5}` and projects each into a shared `d_ctx = clamp(c_p3 / 4, 16, 48)` space (`16` on
+     `folo2-n`), mixes the `3 × d_ctx` descriptor stack by a differentiable 4-step Sinkhorn-Knopp `3×3` doubly-stochastic
+     matrix `H = sinkhorn_knopp_3x3(mix_logits)` (`H >= 0`, `H 1 = 1`, `H^T 1 = 1`, `‖H‖₂ ≤ 1`, initialized near `I_3`
+     at `4·I_3`), and modulates each level by a zero-initialized residual FiLM gate `feat_l * (1 + tanh(out_l(z_mix_l)))`
+     in `F32` (exact step-0 identity; `+12,729` params on `folo2-n`).
 
 ### 11.4 `LazyAlignHead` and `PeakSuppress` (`model/v2/head.rs`)
 
@@ -2027,6 +2071,24 @@ Decoupled three-level head on `[P3_head, P4_head, out5]` (`[c16, c19, c22]`, str
   are detached before `o2o` and the shared `box_branch` replays `forward_box_only` (skipping `iou_out`) while
   snapshotting and restoring training-mode BN running stats so BN updates only once per batch; when `o2o_detach = false`,
   under `no_grad()`, or in eval mode, `box_branch` is not run twice.
+- **Opt-in `LoopedFdrHead` (`head.fdr.*`, when `fdr_loops >= 1`, `model/v2/fdr.rs`):** inspired by D-FINE FDR and
+  weight-shared looped depth, iteratively refines the step-0 coarse box logits `L^(0)`, class logits `C^(0)`, and
+  optional IoU logits across `fdr_loops` residual loops in one single backbone pass. At each step `k = 1..=fdr_loops`,
+  `fdr_summary` extracts an 8-channel scale-invariant localization summary `[B, 8, H, W]` from `P^(k-1) = softmax(L^(k-1))`
+  in `F32` (4 normalized expected edge distances in `[0, 1]` + 4 normalized Shannon entropies in `[0, 1]`), concatenates
+  it with the level's box feature map `feat_box [B, c_box, H, W]`, and passes it through a weight-shared residual adapter
+  `Conv1×1(c_box + 8 → c_box) → SiLU → DWConv3×3(c_box) → FiLM_k(1 + step_gamma_k, bias_k) → SiLU` followed by
+  zero-initialized `1×1` delta heads `box_delta`, `cls_delta` (excluded by `is_class_output` on cross-class transfer),
+  and optional `iou_delta`:
+  ```
+  L^(k) = L^(k-1) + box_delta(h_k),    C^(k) = C^(k-1) + cls_delta(h_k)
+  ```
+  Because all weights are shared across pyramid levels and loop steps and all delta heads are zero-initialized, step 0
+  matches standard v2 identically (`aux_box_raw` stores `[L^(0), ..., L^(K-1)]` during training for GO-LSD, §7.4). On
+  `folo2-n` (`nc = 80`), `fdr_loops = 1` adds `+6,448` fused parameters (`1,987,440` total), and combining
+  `fdr_loops = 1` + `mhc_neck = true` yields **`2,000,169` fused parameters** — strictly under `2,380,000` and `408,763`
+  fewer than YOLO26n (`2,408,932`). Candidate-first lazy prediction automatically falls back to dense evaluation when
+  `fdr_loops >= 1` because `cls_delta` couples the box summary back into class logits.
 
 ### 11.5 Unified FOLO Training Recipe (`TrainConfig::for_arch`)
 

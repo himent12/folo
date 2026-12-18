@@ -63,10 +63,10 @@ pub(crate) fn validate_nms_rules(nms_kind: NmsKind, score: ScoreRule, fusion: Bo
     {
         return Err(Error::Config(format!("Gaussian NMS sigma must be finite and > 0; got {sigma}")));
     }
-    if nms_kind.is_soft() && (score != ScoreRule::None || fusion == BoxFusion::Sebf) {
+    if nms_kind.is_soft() && (score != ScoreRule::None || fusion.wants_owner()) {
         return Err(Error::Config(
-            "cannot combine Soft-NMS or Matrix-NMS with ScoreRule rescoring or BoxFusion::Sebf \
-             (score-decaying NMS has no hard suppression clusters)"
+            "cannot combine Soft-NMS or Matrix-NMS with ScoreRule rescoring or exclusive-cluster box fusion \
+             (BoxFusion::Sebf / BoxFusion::W2; score-decaying NMS has no hard suppression clusters)"
                 .into(),
         ));
     }

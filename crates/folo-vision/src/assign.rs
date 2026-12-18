@@ -8,6 +8,10 @@ use serde::{Deserialize, Serialize};
 /// `G * A` above which candidate scoring runs in parallel over gts.
 const PAR_WORK: usize = 1 << 17;
 
+fn is_zero_f32(v: &f32) -> bool {
+    *v == 0.0
+}
+
 /// Assigner hyper-parameters. Defaults are `docs/MODEL.md` §7.3's.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -28,6 +32,11 @@ pub struct TalConfig {
     pub eps_free: bool,
     /// Scale-adaptive Plain-IoU + NWD blending weight `λ₀` in `[0, 1]` (`0.0` uses legacy CIoU).
     pub nwd_weight: f32,
+    /// Small-Target-Aware Label Assignment (STAL) scale threshold in input pixels (`0.0` = disabled).
+    /// Ground-truth boxes with `sqrt(w * h) < stal_min_px` receive NWD-backed similarity and guaranteed
+    /// nearest-center fallback matches so tiny objects are never starved of positive gradients.
+    #[serde(default, skip_serializing_if = "is_zero_f32")]
+    pub stal_min_px: f32,
 }
 
 impl Default for TalConfig {
@@ -41,6 +50,7 @@ impl Default for TalConfig {
             topk2: None,
             eps_free: false,
             nwd_weight: 0.0,
+            stal_min_px: 0.0,
         }
     }
 }
@@ -65,6 +75,40 @@ pub fn nwd_box(a: &Xyxy, b: &Xyxy, c: f32) -> f32 {
 #[inline]
 pub fn nwd_lambda(gt_px: &Xyxy, weight: f32) -> f32 {
     if weight <= 0.0 { 0.0 } else { weight * (-gt_px.area() / (24.0 * 24.0)).exp() }
+}
+
+/// Whether `gt_px` qualifies for Small-Target-Aware Label Assignment (finite positive-area GT box
+/// with `stal_min_px > 0` and `sqrt(w * h) < stal_min_px`).
+#[inline]
+pub fn is_stal_small(gt_px: &Xyxy, stal_min_px: f32) -> bool {
+    if !(stal_min_px.is_finite() && stal_min_px > 0.0 && gt_px.is_finite()) {
+        return false;
+    }
+    let (w, h) = (gt_px.x2 - gt_px.x1, gt_px.y2 - gt_px.y1);
+    if !(w > 0.0 && h > 0.0) {
+        return false;
+    }
+    let area = w * h;
+    area.is_finite() && area > 0.0 && area.sqrt() < stal_min_px
+}
+
+#[inline]
+fn safe_stal_score(gt: &Xyxy, pd: &Xyxy, stal_c: f32) -> f32 {
+    let s = nwd_box(gt, pd, stal_c);
+    if s.is_finite() { s.clamp(0.1, 1.0) } else { 0.1 }
+}
+
+/// Scale constant `C` for STAL's NWD similarity (`max(0.8 * stal_min_px, 4.0)`, giving `12.8` at `16 px`).
+#[inline]
+pub fn stal_nwd_scale(stal_min_px: f32) -> f32 {
+    (stal_min_px * 0.8).max(4.0)
+}
+
+/// Guaranteed minimum anchor matches per STAL-eligible small target (`2` for `o2m`, `1` for `o2o`).
+#[inline]
+pub(crate) fn stal_min_matches(cfg: &TalConfig) -> usize {
+    let cap = cfg.topk2.map_or(2, |k2| k2.min(2));
+    cfg.topk.min(cap)
 }
 
 impl TalConfig {
@@ -205,6 +249,203 @@ pub(crate) fn candidate_metric(
         ciou_eps(gt, pred).max(0.0)
     };
     (alpha.apply(score) * beta.apply(u), u)
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn candidate_metric_stal(
+    gt: &Xyxy,
+    pred: &Xyxy,
+    score: f32,
+    lam: f32,
+    nwd_weight: f32,
+    stal_c: f32,
+    alpha: PowOp,
+    beta: PowOp,
+) -> (f32, f32) {
+    let (m_base, u_base) = candidate_metric(gt, pred, score, lam, nwd_weight, alpha, beta);
+    if stal_c <= 0.0 {
+        return (m_base, u_base);
+    }
+    let u = u_base.max(nwd_box(gt, pred, stal_c));
+    (alpha.apply(score) * beta.apply(u), u)
+}
+
+/// Up to `k` anchor indices closest to `gt`'s center by squared Euclidean distance (ties broken by index).
+pub(crate) fn nearest_anchors_to_center(gt: &Xyxy, anchor_points: &[[f32; 2]], k: usize) -> Vec<u32> {
+    if k == 0 || anchor_points.is_empty() {
+        return Vec::new();
+    }
+    let (cx, cy) = (0.5 * (gt.x1 + gt.x2), 0.5 * (gt.y1 + gt.y2));
+    let mut ranked: Vec<(f32, u32)> = anchor_points
+        .iter()
+        .enumerate()
+        .map(|(a, p)| {
+            let (dx, dy) = (p[0] - cx, p[1] - cy);
+            (dx * dx + dy * dy, a as u32)
+        })
+        .collect();
+    if ranked.len() > k {
+        ranked.select_nth_unstable_by(k - 1, |x, y| x.0.total_cmp(&y.0).then(x.1.cmp(&y.1)));
+        ranked.truncate(k);
+    }
+    ranked.sort_unstable_by(|x, y| x.0.total_cmp(&y.0).then(x.1.cmp(&y.1)));
+    ranked.into_iter().map(|(_, a)| a).collect()
+}
+
+/// O(1)-per-level nearest-anchor lookup on regular FPN grids matching [`nearest_anchors_to_center`].
+pub(crate) fn nearest_anchors_grid(gt: &Xyxy, grid: &[GridLevel], k: usize) -> Vec<u32> {
+    if k == 0 || grid.is_empty() {
+        return Vec::new();
+    }
+    let (cx, cy) = (0.5 * (gt.x1 + gt.x2), 0.5 * (gt.y1 + gt.y2));
+    let rad = k.clamp(2, 8);
+    let mut ranked: Vec<(f32, u32)> = Vec::new();
+    for lvl in grid {
+        let gx =
+            ((cx / lvl.stride - lvl.offset_x).round() as isize).clamp(0, lvl.width as isize - 1) as usize;
+        let gy =
+            ((cy / lvl.stride - lvl.offset_y).round() as isize).clamp(0, lvl.height as isize - 1) as usize;
+        let (x0, x1) = (gx.saturating_sub(rad), (gx + rad + 1).min(lvl.width));
+        let (y0, y1) = (gy.saturating_sub(rad), (gy + rad + 1).min(lvl.height));
+        for y in y0..y1 {
+            let py = (y as f32 + lvl.offset_y) * lvl.stride;
+            let dy = py - cy;
+            let row = lvl.start + y * lvl.width;
+            for x in x0..x1 {
+                let px = (x as f32 + lvl.offset_x) * lvl.stride;
+                let dx = px - cx;
+                ranked.push((dx * dx + dy * dy, (row + x) as u32));
+            }
+        }
+    }
+    if ranked.len() > k {
+        ranked.select_nth_unstable_by(k - 1, |x, y| x.0.total_cmp(&y.0).then(x.1.cmp(&y.1)));
+        ranked.truncate(k);
+    }
+    ranked.sort_unstable_by(|x, y| x.0.total_cmp(&y.0).then(x.1.cmp(&y.1)));
+    ranked.into_iter().map(|(_, a)| a).collect()
+}
+
+/// Post-conflict STAL guarantee: lifts zero-scored small-target positives and rescues any small GT
+/// (`sqrt(w * h) < stal_min_px`) left with fewer than `stal_min_matches(cfg)` anchors via nearest-center
+/// NWD fallback (preferring unassigned anchors, or stealing 1 anchor from a multi-anchor owner if starved).
+pub(crate) fn apply_stal_fallback(
+    resolved: &mut Vec<ResolvedPositive>,
+    n_a: usize,
+    gt_bboxes: &[Xyxy],
+    pd_bbox_at: impl Fn(usize) -> Xyxy,
+    mut nearest_for_gt: impl FnMut(usize, usize) -> Vec<u32>,
+    cfg: &TalConfig,
+) {
+    if cfg.stal_min_px <= 0.0 || n_a == 0 || gt_bboxes.is_empty() {
+        return;
+    }
+    let min_k = stal_min_matches(cfg);
+    if min_k == 0 {
+        return;
+    }
+    let stal_c = stal_nwd_scale(cfg.stal_min_px);
+    let mut gt_counts = vec![0usize; gt_bboxes.len()];
+    let mut owner_slot = vec![usize::MAX; n_a];
+    for (slot, pos) in resolved.iter_mut().enumerate() {
+        gt_counts[pos.gt] += 1;
+        owner_slot[pos.anchor as usize] = slot;
+        if is_stal_small(&gt_bboxes[pos.gt], cfg.stal_min_px) && pos.score <= 0.0 {
+            pos.score = safe_stal_score(&gt_bboxes[pos.gt], &pd_bbox_at(pos.anchor as usize), stal_c);
+        }
+    }
+    let probe_k = (min_k + 6).min(n_a);
+    let mut changed = false;
+    let fill_from_cands = |g: usize,
+                           gt: &Xyxy,
+                           cands: &[u32],
+                           allow_last_resort: bool,
+                           resolved: &mut Vec<ResolvedPositive>,
+                           gt_counts: &mut [usize],
+                           owner_slot: &mut [usize],
+                           changed: &mut bool| {
+        // 1. Prefer unassigned nearest anchors.
+        for &a in cands {
+            if gt_counts[g] >= min_k {
+                return;
+            }
+            let ai = a as usize;
+            if owner_slot[ai] == usize::MAX {
+                let score = safe_stal_score(gt, &pd_bbox_at(ai), stal_c);
+                owner_slot[ai] = resolved.len();
+                resolved.push(ResolvedPositive { anchor: a, gt: g, score });
+                gt_counts[g] += 1;
+                *changed = true;
+            }
+        }
+        // 2. Fill remaining deficit by transferring nearest anchors from donors above their minimum
+        //    match count (non-small donors >= 2, small donors > min_k, then if still 0 and
+        //    `allow_last_resort` any donor >= 2 so unassigned anchors outside `probe_k` are tried first).
+        while gt_counts[g] < min_k {
+            let pick_steal = |mode: u8| {
+                cands.iter().copied().find(|&a| {
+                    let slot = owner_slot[a as usize];
+                    if slot == usize::MAX {
+                        return false;
+                    }
+                    let og = resolved[slot].gt;
+                    if og == g {
+                        return false;
+                    }
+                    let og_small = is_stal_small(&gt_bboxes[og], cfg.stal_min_px);
+                    match mode {
+                        0 => !og_small && gt_counts[og] > 1,
+                        1 => og_small && gt_counts[og] > min_k,
+                        _ => allow_last_resort && gt_counts[g] == 0 && gt_counts[og] > 1,
+                    }
+                })
+            };
+            let Some(a) = pick_steal(0).or_else(|| pick_steal(1)).or_else(|| pick_steal(2)) else {
+                break;
+            };
+            let ai = a as usize;
+            let slot = owner_slot[ai];
+            let og = resolved[slot].gt;
+            gt_counts[og] -= 1;
+            gt_counts[g] += 1;
+            resolved[slot] =
+                ResolvedPositive { anchor: a, gt: g, score: safe_stal_score(gt, &pd_bbox_at(ai), stal_c) };
+            *changed = true;
+        }
+    };
+    for (g, gt) in gt_bboxes.iter().enumerate() {
+        if !is_stal_small(gt, cfg.stal_min_px) || gt_counts[g] >= min_k {
+            continue;
+        }
+        let cands = nearest_for_gt(g, probe_k);
+        fill_from_cands(
+            g,
+            gt,
+            &cands,
+            probe_k == n_a,
+            resolved,
+            &mut gt_counts,
+            &mut owner_slot,
+            &mut changed,
+        );
+        if gt_counts[g] < min_k && probe_k < n_a {
+            let wide_cands = nearest_for_gt(g, n_a);
+            fill_from_cands(
+                g,
+                gt,
+                &wide_cands,
+                true,
+                resolved,
+                &mut gt_counts,
+                &mut owner_slot,
+                &mut changed,
+            );
+        }
+    }
+    if changed {
+        resolved.sort_unstable_by_key(|p| p.anchor);
+    }
 }
 
 #[inline]
@@ -457,25 +698,47 @@ pub fn assign(
     }
 
     let (alpha_op, beta_op) = (PowOp::from_exp(cfg.alpha), PowOp::from_exp(cfg.beta));
+    let stal_min_k = if cfg.stal_min_px > 0.0 { stal_min_matches(cfg) } else { 0 };
     let topk_for = |g: usize| -> Vec<Pick> {
         let (cb, class, lam) = (
             candidate_box(&gt_bboxes[g], cfg.min_box_size),
             gt_labels[g] as usize,
             nwd_lambda(&gt_bboxes[g], cfg.nwd_weight),
         );
+        let stal_c =
+            if is_stal_small(&gt_bboxes[g], cfg.stal_min_px) { stal_nwd_scale(cfg.stal_min_px) } else { 0.0 };
         let mut cands = Vec::new();
         for (a, p) in anchor_points.iter().enumerate() {
             if cb.contains_point(p[0], p[1], cfg.eps) {
-                let (m, u) = candidate_metric(
+                let (m, u) = candidate_metric_stal(
                     &gt_bboxes[g],
                     &pd_bboxes[a],
                     pd_scores[a * num_classes + class],
                     lam,
                     cfg.nwd_weight,
+                    stal_c,
                     alpha_op,
                     beta_op,
                 );
                 cands.push(Pick { anchor: a as u32, m, u });
+            }
+        }
+        if stal_c > 0.0 && cands.len() < stal_min_k {
+            for a in nearest_anchors_to_center(&gt_bboxes[g], anchor_points, stal_min_k) {
+                if !cands.iter().any(|p| p.anchor == a) {
+                    let ai = a as usize;
+                    let (m, u) = candidate_metric_stal(
+                        &gt_bboxes[g],
+                        &pd_bboxes[ai],
+                        pd_scores[ai * num_classes + class],
+                        lam,
+                        cfg.nwd_weight,
+                        stal_c,
+                        alpha_op,
+                        beta_op,
+                    );
+                    cands.push(Pick { anchor: a, m, u });
+                }
             }
         }
         keep_topk(&mut cands, cfg.topk);
@@ -491,7 +754,18 @@ pub fn assign(
     for (g, picks) in selected.iter().enumerate() {
         flat.extend(picks.iter().map(|&p| (p.anchor, g as u32, p.m, p.u)));
     }
-    for pos in resolve_flat_picks(n_g, flat, cfg) {
+    let mut resolved = resolve_flat_picks(n_g, flat, cfg);
+    if cfg.stal_min_px > 0.0 {
+        apply_stal_fallback(
+            &mut resolved,
+            n_a,
+            gt_bboxes,
+            |a| pd_bboxes[a],
+            |g, k| nearest_anchors_to_center(&gt_bboxes[g], anchor_points, k),
+            cfg,
+        );
+    }
+    for pos in resolved {
         let a = pos.anchor as usize;
         out.fg_mask[a] = true;
         out.target_gt[a] = pos.gt;

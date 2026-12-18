@@ -400,10 +400,13 @@ fn slice_head_v2(head: &HeadOutputV2, indices: &[u32], device: Device) -> Result
         None => None,
     };
     let iou_raw = head.iou_raw.as_ref().map(|t| t.index_select(0, &idx_t)).transpose()?;
+    let aux_box_raw =
+        head.aux_box_raw.iter().map(|t| t.index_select(0, &idx_t)).collect::<folo_core::Result<Vec<_>>>()?;
     Ok(HeadOutputV2 {
         box_raw: head.box_raw.index_select(0, &idx_t)?,
         cls_raw: head.cls_raw.index_select(0, &idx_t)?,
         iou_raw,
+        aux_box_raw,
         mode: head.mode,
         o2o,
         anchors: head.anchors.clone(),

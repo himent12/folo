@@ -31,8 +31,10 @@ pub enum FusionArg {
     Dfl,
     /// Student-t Exclusive Box Fusion: exclusive NMS ownership + IoU^4 affinity + 1-step Student-t IRLS.
     Sebf,
+    /// Wasserstein-2 Gaussian Box Barycenter Fusion: closed-form W2 Fréchet barycenter over NMS-owned clusters.
+    W2,
 }
-impl_enum_from!(FusionArg => folo_vision::fusion::BoxFusion { None, Vote, Dfl, Sebf });
+impl_enum_from!(FusionArg => folo_vision::fusion::BoxFusion { None, Vote, Dfl, Sebf, W2 });
 
 /// How the boxes NMS keeps are scored (docs/MODEL.md §9.4).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]

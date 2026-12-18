@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::boxes::{IouKind, Xyxy, iou as box_iou};
 use crate::error::{Error, Result};
-use crate::fusion::{BoxFusion, fuse_boxes_sebf};
+use crate::fusion::{BoxFusion, fuse_boxes_sebf, fuse_boxes_w2};
 use crate::nms::Detection;
 use crate::predict::{NmsOverride, Prediction, Predictor, Timing, add_preds_timing, ms, rect_canvas};
 use crate::tta::run_views_with_oom_fallback;
@@ -371,25 +371,36 @@ pub(crate) fn merge_detections(
                 })
                 .collect()
         }
-        BoxFusion::Sebf => {
+        BoxFusion::Sebf | BoxFusion::W2 => {
             let boxes: Vec<Xyxy> = clean.iter().map(|d| d.bbox).collect();
             let scores: Vec<f32> = clean.iter().map(|d| d.score).collect();
             let classes: Vec<u32> = clean.iter().map(|d| d.class).collect();
-            fuse_boxes_sebf(
-                &kept,
-                &boxes,
-                &scores,
-                &classes,
-                opts.class_agnostic,
-                opts.threshold,
-                Some(&owners),
-                opts.threshold,
-                None,
-            )
-            .into_iter()
-            .zip(&kept)
-            .map(|(b, &k)| clip_box(b, fw, fh).unwrap_or(clean[k].bbox))
-            .collect()
+            let raw = if opts.fusion == BoxFusion::W2 {
+                fuse_boxes_w2(
+                    &kept,
+                    &boxes,
+                    &scores,
+                    &classes,
+                    opts.class_agnostic,
+                    opts.threshold,
+                    Some(&owners),
+                    opts.threshold,
+                    None,
+                )
+            } else {
+                fuse_boxes_sebf(
+                    &kept,
+                    &boxes,
+                    &scores,
+                    &classes,
+                    opts.class_agnostic,
+                    opts.threshold,
+                    Some(&owners),
+                    opts.threshold,
+                    None,
+                )
+            };
+            raw.into_iter().zip(&kept).map(|(b, &k)| clip_box(b, fw, fh).unwrap_or(clean[k].bbox)).collect()
         }
     };
 

@@ -490,6 +490,7 @@ impl FoloOmniModel {
             box_raw,
             cls_raw,
             iou_raw,
+            aux_box_raw: Vec::new(),
             mode: self.detect_head.head_mode(),
             o2o: None,
             anchors: make_anchors(pixel_hw[0] as u32, pixel_hw[1] as u32, &self.detect_head.strides, 0.5),

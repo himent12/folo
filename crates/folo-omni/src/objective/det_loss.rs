@@ -652,6 +652,7 @@ mod tests {
                 box_raw: box_t,
                 cls_raw: cls_t,
                 iou_raw: None,
+                aux_box_raw: Vec::new(),
                 mode: HeadMode::O2m,
                 o2o,
                 anchors: make_anchors(sz, sz, &[8], 0.5),

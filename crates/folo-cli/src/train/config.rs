@@ -85,9 +85,18 @@ pub(super) fn apply_sets(cfg: TrainConfig, sets: &[String]) -> Result<TrainConfi
             "v2_iou_head",
             "v2_spd_stem",
             "v2_fullpad",
+            "v2_fdr_loops",
+            "v2_mhc_neck",
             "transfer_bias_lr_cap",
         ] {
             root.entry(key).or_insert(serde_json::Value::Null);
+        }
+        if let Some(loss) = root.get_mut("loss").and_then(serde_json::Value::as_object_mut) {
+            loss.entry("golsd_weight").or_insert_with(|| json!(0.0));
+            loss.entry("golsd_temp").or_insert_with(|| json!(2.0));
+            if let Some(tal) = loss.get_mut("tal").and_then(serde_json::Value::as_object_mut) {
+                tal.entry("stal_min_px").or_insert_with(|| json!(0.0));
+            }
         }
         if let Some(distill) = root.get_mut("distill").and_then(serde_json::Value::as_object_mut) {
             distill.entry("bckd_gamma").or_insert_with(|| json!(0.0));
@@ -157,5 +166,34 @@ fn merge(slot: &mut serde_json::Value, value: serde_json::Value) -> Result<(), S
             *slot = value;
             Ok(())
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn apply_sets_supports_v2_fdr_mhc_stal_and_golsd_keys() {
+        let base = TrainConfig::for_arch("folo2-n");
+        let cfg = apply_sets(
+            base,
+            &[
+                "v2_fdr_loops=1".into(),
+                "v2_mhc_neck=true".into(),
+                "loss.tal.stal_min_px=16.0".into(),
+                "loss.golsd_weight=0.5".into(),
+                "loss.golsd_temp=2.5".into(),
+            ],
+        )
+        .unwrap();
+        assert_eq!(cfg.v2_fdr_loops, Some(1));
+        assert_eq!(cfg.v2_mhc_neck, Some(true));
+        assert_eq!(cfg.loss.tal.stal_min_px, 16.0);
+        assert_eq!(cfg.loss.golsd_weight, 0.5);
+        assert_eq!(cfg.loss.golsd_temp, 2.5);
+
+        let parsed = <crate::cli::FusionArg as clap::ValueEnum>::from_str("w2", true).unwrap();
+        assert_eq!(folo_vision::fusion::BoxFusion::from(parsed), folo_vision::fusion::BoxFusion::W2);
     }
 }

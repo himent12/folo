@@ -231,6 +231,12 @@ pub struct ModelConfig {
     /// FOLO v2 only: MAL focal bias prior on `cls.out.bias`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mal_bias_prior: Option<bool>,
+    /// FOLO v2 only: weight-shared Looped-FDR refinement iterations (`None` or `Some(0)` = disabled).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fdr_loops: Option<u32>,
+    /// FOLO v2 only: Birkhoff doubly-stochastic cross-scale neck context mixing (`None` or `Some(false)` = disabled).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mhc_neck: Option<bool>,
 }
 
 impl ModelConfig {
@@ -257,6 +263,8 @@ impl ModelConfig {
             plus: v2.then_some(false),
             fullpad: v2.then_some(true),
             mal_bias_prior: v2.then_some(false),
+            fdr_loops: None,
+            mhc_neck: None,
         };
         c.validate()?;
         Ok(c)
@@ -310,14 +318,26 @@ impl ModelConfig {
         let row = match self.family.as_str() {
             "folo" => {
                 check!(self.spec == 1, "spec {} is not supported for family `folo` (expected 1)", self.spec);
-                let v2_flags = [self.iou_head, self.spd_stem, self.plus, self.fullpad, self.mal_bias_prior];
+                let v2_flags = [
+                    self.iou_head,
+                    self.spd_stem,
+                    self.plus,
+                    self.fullpad,
+                    self.mal_bias_prior,
+                    self.mhc_neck,
+                ];
                 check!(
-                    v2_flags.iter().all(Option::is_none),
-                    "v2-only fields (iou_head, spd_stem, plus, fullpad, mal_bias_prior) are not valid for family `folo`"
+                    v2_flags.iter().all(Option::is_none) && self.fdr_loops.is_none(),
+                    "v2-only fields (iou_head, spd_stem, plus, fullpad, mal_bias_prior, fdr_loops, mhc_neck) are not valid for family `folo`"
                 );
                 Some(scale_row(&self.scale))
             }
             "folo2" if matches!(self.spec, FOLO2_SPEC_LEGACY | FOLO2_SPEC) => {
+                check!(
+                    self.fdr_loops.unwrap_or(0) <= 8,
+                    "fdr_loops {} (requires <= 8)",
+                    self.fdr_loops.unwrap_or(0)
+                );
                 Some(scale_row_v2_spec(&self.scale, self.spec))
             }
             "folo2" => {
@@ -538,6 +558,12 @@ mod tests {
         assert!(bad.validate().is_ok() && bad.has_o2o() && !c.has_o2o());
         bad = c.clone();
         bad.iou_head = Some(true);
+        assert!(bad.validate().is_err());
+        bad = c.clone();
+        bad.fdr_loops = Some(1);
+        assert!(bad.validate().is_err());
+        bad = c.clone();
+        bad.mhc_neck = Some(true);
         assert!(bad.validate().is_err());
         assert!(serde_json::from_str::<ModelConfig>(&s.replace("\"family\"", "\"x\":1,\"family\"")).is_err());
         assert!(Metadata::new(FileKind::Weights, c, vec!["a".into()], 640).is_err());

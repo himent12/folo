@@ -1,16 +1,20 @@
 //! The differentiable terms of §7.4 for a fixed assignment ([`loss_with_assignment`]):
 //! - [`cls`]: BCE, MAL, Varifocal Loss (VFL), Quality Focal Loss (QFL),
 //! - [`box_loss`]: CIoU, Inner-CIoU, Wise-IoU v3, R-PIoU, S-AEIoU, NWD,
-//! - [`dfl`]: DFL cross-entropy, 1D Optimal-Transport tail barrier (`OT-DFL`), and `CRPS-DFL`.
+//! - [`dfl`]: DFL cross-entropy, 1D Optimal-Transport tail barrier (`OT-DFL`), and `CRPS-DFL`,
+//! - [`golsd`]: Global Optimal Localization Self-Distillation (`GO-LSD`) for Looped-FDR heads.
 
 mod box_loss;
 mod cls;
 mod dfl;
+mod golsd;
 
 #[cfg(test)]
 pub(crate) use box_loss::saeiou_box_f64;
 pub use box_loss::{ciou, inner_ciou_loss, nwd_loss, rpiou_loss, saeiou_loss, wiou_v3_loss};
 pub(crate) use dfl::crps_dfl;
+pub(crate) use golsd::is_valid_golsd_temp;
+pub use golsd::{GOLSD_MAX_TEMP, go_lsd_loss, go_lsd_loss_for_assignment};
 
 use folo_core::{DType, Result, Tensor};
 

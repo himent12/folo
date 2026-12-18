@@ -17,6 +17,10 @@ fn default_v2_spec() -> u32 {
     FOLO2_SPEC
 }
 
+fn is_zero_usize(v: &usize) -> bool {
+    *v == 0
+}
+
 /// Configuration of a [`super::FoloV2Model`].
 ///
 /// Defaults build the locked compact `FOLO v2-Iso` architecture:
@@ -66,6 +70,14 @@ pub struct FoloV2Config {
     /// of FOLO v1's per-level `cls_bias_prior` (for plain-BCE runs).
     #[serde(default)]
     pub mal_bias_prior: bool,
+    /// Number of weight-shared Looped Fine-Grained Distribution Refinement iterations (`0` = disabled,
+    /// bit-exact legacy v2; omitted on serde when `0`).
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub fdr_loops: usize,
+    /// Enable Birkhoff doubly-stochastic multi-scale neck context mixing (`false` = disabled, exact legacy v2;
+    /// omitted on serde when `false`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub mhc_neck: bool,
     /// BatchNorm epsilon (default `1e-3`).
     pub bn_eps: f64,
     /// BatchNorm momentum (default `0.03`).
@@ -95,6 +107,8 @@ impl FoloV2Config {
             plus: false,
             fullpad: true,
             mal_bias_prior: false,
+            fdr_loops: 0,
+            mhc_neck: false,
             bn_eps: BN_EPS,
             bn_momentum: BN_MOMENTUM,
         };
@@ -122,6 +136,10 @@ impl FoloV2Config {
         pub fn with_fullpad(fullpad: bool);
         /// Use MAL focal bias prior (`-4.595`) instead of the plain-BCE prior.
         pub fn with_mal_bias_prior(mal_bias_prior: bool);
+        /// Set the number of weight-shared Looped-FDR refinement iterations (`0` disables).
+        pub fn with_fdr_loops(fdr_loops: usize);
+        /// Enable or disable Birkhoff doubly-stochastic multi-scale neck context mixing.
+        pub fn with_mhc_neck(mhc_neck: bool);
     }
 
     /// Whether the config builds the dual `o2m + o2o` head.
@@ -146,6 +164,8 @@ impl FoloV2Config {
         mc.plus = Some(self.plus);
         mc.fullpad = Some(self.fullpad);
         mc.mal_bias_prior = Some(self.mal_bias_prior);
+        mc.fdr_loops = (self.fdr_loops > 0).then_some(self.fdr_loops as u32);
+        mc.mhc_neck = self.mhc_neck.then_some(true);
         mc.validate()?;
         Ok(mc)
     }
@@ -180,6 +200,8 @@ impl FoloV2Config {
             plus: mc.plus.unwrap_or(false),
             fullpad: mc.fullpad.unwrap_or(true),
             mal_bias_prior: mc.mal_bias_prior.unwrap_or(false),
+            fdr_loops: mc.fdr_loops.unwrap_or(0) as usize,
+            mhc_neck: mc.mhc_neck.unwrap_or(false),
             bn_eps: mc.bn_eps,
             bn_momentum: mc.bn_momentum,
         };
@@ -210,6 +232,7 @@ impl FoloV2Config {
         check!(self.in_channels > 0, "in_channels must be positive");
         check!(self.reg_max >= 2, "reg_max must be at least 2, got {}", self.reg_max);
         check!(self.dfl_margin <= 4, "dfl_margin must be in 0..=4, got {}", self.dfl_margin);
+        check!(self.fdr_loops <= 8, "fdr_loops must be in 0..=8, got {}", self.fdr_loops);
         check!(
             self.bn_eps.is_finite() && self.bn_eps > 0.0,
             "bn_eps must be finite and > 0, got {}",

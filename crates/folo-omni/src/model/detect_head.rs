@@ -413,6 +413,7 @@ impl OmniDetectHead {
                 box_raw,
                 cls_raw,
                 iou_raw,
+                aux_box_raw: Vec::new(),
                 mode: active_mode,
                 o2o,
                 anchors,

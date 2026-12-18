@@ -7,8 +7,9 @@ use rayon::prelude::*;
 
 use super::{BatchAssignment, ImageTargets, LossConfig, check_inputs, host_f32, invalid};
 use crate::assign::{
-    GridLevel, Pick, PowOp, TalConfig, candidate_box, candidate_metric, keep_topk, level_candidate_rect,
-    nwd_lambda, resolve_flat_picks, validate_grid,
+    GridLevel, Pick, PowOp, TalConfig, apply_stal_fallback, candidate_box, candidate_metric_stal,
+    is_stal_small, keep_topk, level_candidate_rect, nearest_anchors_grid, nearest_anchors_to_center,
+    nwd_lambda, resolve_flat_picks, stal_min_matches, stal_nwd_scale, validate_grid,
 };
 use crate::boxes::Xyxy;
 use crate::decode::{Anchors, dist2bbox, sigmoid};
@@ -98,6 +99,21 @@ fn decode_masked_channel_major(
     }
 }
 
+fn decode_single_anchor(reg: &[f32], anchors: &Anchors, reg_max: usize, a: usize) -> Xyxy {
+    let n_a = anchors.len();
+    let d = std::array::from_fn(|side| {
+        let base = side * reg_max * n_a + a;
+        let m = (0..reg_max).map(|i| reg[base + i * n_a]).fold(f32::NEG_INFINITY, f32::max);
+        let (z, e) = (0..reg_max).fold((0.0f32, 0.0f32), |(z, e), i| {
+            let p = fast_exp(reg[base + i * n_a] - m);
+            (z + p, e + p * i as f32)
+        });
+        e / z
+    });
+    let s = anchors.strides[a];
+    dist2bbox(d, anchors.points[a]).scale(s, s)
+}
+
 #[derive(Default)]
 struct ImageFg {
     anchor: Vec<u32>,
@@ -118,6 +134,7 @@ fn score_and_collect_fg(
     cand_mask: &[u8],
     min_a: usize,
     max_a: usize,
+    stal_nearest: &[Vec<u32>],
     mut for_gt_cands: impl FnMut(usize, &mut dyn FnMut(usize)),
 ) -> ImageFg {
     if min_a >= max_a {
@@ -128,27 +145,73 @@ fn score_and_collect_fg(
     decode_masked_channel_major(reg, anchors, reg_max, &cand_mask[min_a..max_a], min_a, &mut pd_px);
 
     let (alpha_op, beta_op) = (PowOp::from_exp(tal.alpha), PowOp::from_exp(tal.beta));
+    let stal_min_k = if tal.stal_min_px > 0.0 { stal_min_matches(tal) } else { 0 };
     let (mut cands, mut flat) = (Vec::new(), Vec::with_capacity(n_g.saturating_mul(tal.topk.min(n_a))));
     for g in 0..n_g {
         let (gt_box, c) = (&gt.boxes[g], gt.labels[g] as usize);
         let (cls_row, lam) = (&logits[c * n_a..(c + 1) * n_a], nwd_lambda(gt_box, tal.nwd_weight));
+        let stal_c =
+            if is_stal_small(gt_box, tal.stal_min_px) { stal_nwd_scale(tal.stal_min_px) } else { 0.0 };
         cands.clear();
         for_gt_cands(g, &mut |a| {
-            let (m, u) = candidate_metric(
+            let (m, u) = candidate_metric_stal(
                 gt_box,
                 &pd_px[a - min_a],
                 sigmoid(cls_row[a]),
                 lam,
                 tal.nwd_weight,
+                stal_c,
                 alpha_op,
                 beta_op,
             );
             cands.push(Pick { anchor: a as u32, m, u });
         });
+        if stal_c > 0.0 && cands.len() < stal_min_k {
+            for &a in stal_nearest[g].iter().take(stal_min_k) {
+                if !cands.iter().any(|p| p.anchor == a) {
+                    let ai = a as usize;
+                    let (m, u) = candidate_metric_stal(
+                        gt_box,
+                        &pd_px[ai - min_a],
+                        sigmoid(cls_row[ai]),
+                        lam,
+                        tal.nwd_weight,
+                        stal_c,
+                        alpha_op,
+                        beta_op,
+                    );
+                    cands.push(Pick { anchor: a, m, u });
+                }
+            }
+        }
         keep_topk(&mut cands, tal.topk);
         flat.extend(cands.iter().map(|p| (p.anchor, g as u32, p.m, p.u)));
     }
-    let resolved = resolve_flat_picks(n_g, flat, tal);
+    let mut resolved = resolve_flat_picks(n_g, flat, tal);
+    if tal.stal_min_px > 0.0 {
+        let mut pts_px_cache: Option<Vec<[f32; 2]>> = None;
+        apply_stal_fallback(
+            &mut resolved,
+            n_a,
+            &gt.boxes,
+            |a| {
+                if a >= min_a && a < max_a && cand_mask[a] != 0 {
+                    pd_px[a - min_a]
+                } else {
+                    decode_single_anchor(reg, anchors, reg_max, a)
+                }
+            },
+            |g, k| {
+                if k <= stal_nearest[g].len() {
+                    stal_nearest[g][..k].to_vec()
+                } else {
+                    let pts = pts_px_cache.get_or_insert_with(|| anchors.points_px());
+                    nearest_anchors_to_center(&gt.boxes[g], pts, k)
+                }
+            },
+            tal,
+        );
+    }
     let n = resolved.len();
     let mut fg = ImageFg {
         anchor: Vec::with_capacity(n),
@@ -163,6 +226,37 @@ fn score_and_collect_fg(
         fg.target.push(gt.boxes[p.gt]);
     }
     fg
+}
+
+fn mark_stal_nearest(
+    gt: &ImageTargets,
+    n_a: usize,
+    tal: &TalConfig,
+    mask: &mut [u8],
+    min_a: &mut usize,
+    max_a: &mut usize,
+    find_nearest: impl Fn(&Xyxy, usize) -> Vec<u32>,
+) -> Vec<Vec<u32>> {
+    if tal.stal_min_px <= 0.0 {
+        return Vec::new();
+    }
+    let probe_k = (stal_min_matches(tal) + 6).min(n_a);
+    let mut out = Vec::with_capacity(gt.boxes.len());
+    for b in &gt.boxes {
+        if is_stal_small(b, tal.stal_min_px) {
+            let near = find_nearest(b, probe_k);
+            for &a in &near {
+                let ai = a as usize;
+                mask[ai] = 1;
+                *min_a = (*min_a).min(ai);
+                *max_a = (*max_a).max(ai + 1);
+            }
+            out.push(near);
+        } else {
+            out.push(Vec::new());
+        }
+    }
+    out
 }
 
 fn assign_image_grid(
@@ -192,14 +286,29 @@ fn assign_image_grid(
             rects.push(r);
         }
     }
-    score_and_collect_fg(reg, logits, anchors, reg_max, gt, tal, &mask, min_a, max_a, |g, push| {
-        for r in rects[g * n_l..(g + 1) * n_l].iter().filter(|r| !r.is_empty()) {
-            for y in r.y0..r.y1 {
-                let row = r.start + y * r.width;
-                (r.x0..r.x1).for_each(|x| push(row + x));
+    let stal_nearest = mark_stal_nearest(gt, n_a, tal, &mut mask, &mut min_a, &mut max_a, |b, k| {
+        nearest_anchors_grid(b, grid, k)
+    });
+    score_and_collect_fg(
+        reg,
+        logits,
+        anchors,
+        reg_max,
+        gt,
+        tal,
+        &mask,
+        min_a,
+        max_a,
+        &stal_nearest,
+        |g, push| {
+            for r in rects[g * n_l..(g + 1) * n_l].iter().filter(|r| !r.is_empty()) {
+                for y in r.y0..r.y1 {
+                    let row = r.start + y * r.width;
+                    (r.x0..r.x1).for_each(|x| push(row + x));
+                }
             }
-        }
-    })
+        },
+    )
 }
 
 fn assign_image_general(
@@ -224,9 +333,24 @@ fn assign_image_general(
         }
         per_gt.push(list);
     }
-    score_and_collect_fg(reg, logits, anchors, reg_max, gt, tal, &mask, min_a, max_a, |g, push| {
-        per_gt[g].iter().for_each(|&a| push(a as usize));
-    })
+    let stal_nearest = mark_stal_nearest(gt, n_a, tal, &mut mask, &mut min_a, &mut max_a, |b, k| {
+        nearest_anchors_to_center(b, &pts, k)
+    });
+    score_and_collect_fg(
+        reg,
+        logits,
+        anchors,
+        reg_max,
+        gt,
+        tal,
+        &mask,
+        min_a,
+        max_a,
+        &stal_nearest,
+        |g, push| {
+            per_gt[g].iter().for_each(|&a| push(a as usize));
+        },
+    )
 }
 
 #[inline]

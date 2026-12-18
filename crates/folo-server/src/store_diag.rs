@@ -113,10 +113,10 @@ pub fn check_predict_postproc(p: &PredictPostproc) -> Result<()> {
     {
         return Err(bad_field("nms_kind", format!("Gaussian NMS sigma must be finite and > 0, got {sigma}")));
     }
-    if p.nms_kind.is_soft() && (p.score != ScoreRule::None || p.fusion == BoxFusion::Sebf) {
+    if p.nms_kind.is_soft() && (p.score != ScoreRule::None || p.fusion.wants_owner()) {
         return Err(bad_field(
             "nms_kind",
-            "cannot combine Soft-NMS or Matrix-NMS with score rescoring or `sebf` box fusion",
+            "cannot combine Soft-NMS or Matrix-NMS with score rescoring or `sebf`/`w2` box fusion",
         ));
     }
     Ok(())

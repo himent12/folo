@@ -155,10 +155,20 @@ impl Graph {
         self.cast_if(self.is_half(), name, x, to)
     }
 
-    pub(super) fn conv2d(&mut self, p: &str, c: &Conv2d, x: &str) -> Result<String> {
-        let cfg = c.config();
+    pub(super) fn conv2d_inits(&mut self, p: &str, c: &Conv2d) -> Result<(String, Option<String>)> {
         let w = self.weight(&format!("{p}.weight"), &c.weight)?;
         let b = c.bias.as_ref().map(|b| self.weight(&format!("{p}.bias"), b)).transpose()?;
+        Ok((w, b))
+    }
+
+    pub(super) fn conv2d_with_inits(
+        &mut self,
+        name: &str,
+        cfg: &folo_nn::Conv2dConfig,
+        w: &str,
+        b: Option<&str>,
+        x: &str,
+    ) -> String {
         let (k, s, pd, d) = (cfg.kernel as i64, cfg.stride as i64, cfg.padding as i64, cfg.dilation as i64);
         let a = attrs([
             ("kernel_shape", ints(&[k, k])),
@@ -167,8 +177,13 @@ impl Graph {
             ("dilations", ints(&[d, d])),
             ("group", AttrValue::Int(cfg.groups as i64)),
         ]);
-        let ins = [x, &w, b.as_deref().unwrap_or("")];
-        Ok(self.node("Conv", p, &ins[..2 + usize::from(b.is_some())], a))
+        let ins = [x, w, b.unwrap_or("")];
+        self.node("Conv", name, &ins[..2 + usize::from(b.is_some())], a)
+    }
+
+    pub(super) fn conv2d(&mut self, p: &str, c: &Conv2d, x: &str) -> Result<String> {
+        let (w, b) = self.conv2d_inits(p, c)?;
+        Ok(self.conv2d_with_inits(p, c.config(), &w, b.as_deref(), x))
     }
 
     pub(super) fn conv(&mut self, p: &str, c: &ConvBnAct, x: &str) -> Result<String> {
@@ -275,6 +290,15 @@ impl Graph {
         self.node("Softmax", name, &[x], attrs([("axis", AttrValue::Int(axis))]))
     }
 
+    pub(super) fn log_softmax(&mut self, name: &str, x: &str, axis: i64) -> String {
+        self.node("LogSoftmax", name, &[x], attrs([("axis", AttrValue::Int(axis))]))
+    }
+
+    pub(super) fn reduce_sum(&mut self, name: &str, x: &str, axes: &[i64], keepdims: bool) -> String {
+        let ax = self.i64_const(axes, false);
+        self.node("ReduceSum", name, &[x, &ax], attrs([("keepdims", AttrValue::Int(i64::from(keepdims)))]))
+    }
+
     pub(super) fn maxpool(&mut self, name: &str, x: &str, k: i64, pad: i64) -> String {
         self.node(
             "MaxPool",
@@ -299,6 +323,10 @@ impl Graph {
 
     pub(super) fn mul(&mut self, name: &str, a: &str, b: &str) -> String {
         self.op("Mul", name, &[a, b])
+    }
+
+    pub(super) fn div(&mut self, name: &str, a: &str, b: &str) -> String {
+        self.op("Div", name, &[a, b])
     }
 
     pub(super) fn finish(
