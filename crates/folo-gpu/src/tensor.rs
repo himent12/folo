@@ -11,6 +11,7 @@ use crate::kernels::gemm::{self, BatchStrides, GemmBias, GemmDesc};
 use crate::kernels::layout;
 use crate::kernels::pooling::{self, Window2d};
 use crate::kernels::reduce::{self, ReduceOp};
+use crate::kernels::vision::{self, AdagnAct, AdagnActConfig, AdagnFilmBuf, QkRmsNormRope2dConfig};
 use crate::kernels::{prod, shape_numel};
 use crate::pool::GpuBuffer;
 
@@ -525,6 +526,147 @@ impl GpuTensor {
         }
         self.with_out(&self.shape, dtype, |out| {
             layout::cast(&self.ctx, self.raw(), out, self.numel(), dtype == DType::F16)
+        })
+    }
+
+    /// Single-dispatch, WebGPU-portable fused `GroupNorm + optional AdaGN/FiLM + optional GELU/SiLU`
+    /// over NCHW `[B, C, H, W]`:
+    ///
+    /// `y = act(((x - mean) * rsqrt(var + eps) * gamma + beta) * (1 + film_scale) + film_shift)`
+    ///
+    /// Computes statistics and epilogue in `F32` for both `F32` and `F16` storage. `gamma`/`beta` have
+    /// shape `[C]`; `film_scale`/`film_shift` have shape `[B, C]` or `[B, C, 1, 1]`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn group_norm_film_act(
+        &self,
+        num_groups: usize,
+        gamma: Option<&GpuTensor>,
+        beta: Option<&GpuTensor>,
+        film_scale: Option<&GpuTensor>,
+        film_shift: Option<&GpuTensor>,
+        eps: f32,
+        act: AdagnAct,
+    ) -> Result<Self> {
+        let [batch, channels, height, width] = self.nchw("group_norm_film_act")?;
+        for (lbl, p) in [("gamma", gamma), ("beta", beta)] {
+            if let Some(t) = p {
+                self.same_ctx(t)?;
+                if t.shape != [channels] {
+                    return Err(shape_err(format!(
+                        "group_norm_film_act: {lbl} {:?} does not match [{channels}]",
+                        t.shape
+                    )));
+                }
+            }
+        }
+        for (lbl, f) in [("film_scale", film_scale), ("film_shift", film_shift)] {
+            if let Some(t) = f {
+                self.same_ctx(t)?;
+                if t.shape != [batch, channels] && t.shape != [batch, channels, 1, 1] {
+                    return Err(shape_err(format!(
+                        "group_norm_film_act: {lbl} {:?} does not match [{batch}, {channels}]",
+                        t.shape
+                    )));
+                }
+            }
+        }
+        let cfg = AdagnActConfig { batch, channels, height, width, num_groups, eps, act, dtype: self.dtype };
+        self.with_out(&self.shape, self.dtype, |out| {
+            vision::group_norm_film_act(
+                &self.ctx,
+                self.raw(),
+                gamma.map(|t| (t.raw(), t.dtype)),
+                beta.map(|t| (t.raw(), t.dtype)),
+                film_scale.map(|t| AdagnFilmBuf::dense(t.raw(), t.dtype, channels)),
+                film_shift.map(|t| AdagnFilmBuf::dense(t.raw(), t.dtype, channels)),
+                out,
+                cfg,
+            )
+        })
+    }
+
+    /// Single-dispatch, WebGPU-portable fused `QK-RMSNorm + 2-D spatial RoPE` over
+    /// `[B, H, grid_h * grid_w, D]` (`D >= 4` divisible by 4).
+    ///
+    /// Matches `folo_nn::RmsNorm` (`weight: Option<[D]>`, `eps`) followed by `folo_nn::RoPE2d`
+    /// (`cos_h`/`sin_h`: `[>= grid_h, D/4]`, `cos_w`/`sin_w`: `[>= grid_w, D/4]`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn qk_rmsnorm_rope2d(
+        &self,
+        weight: Option<&GpuTensor>,
+        cos_h: &GpuTensor,
+        sin_h: &GpuTensor,
+        cos_w: &GpuTensor,
+        sin_w: &GpuTensor,
+        grid_h: usize,
+        grid_w: usize,
+        eps: f32,
+    ) -> Result<Self> {
+        let [batch, heads, seq_len, head_dim] = self.nchw("qk_rmsnorm_rope2d")?;
+        if head_dim < 4 || !head_dim.is_multiple_of(4) {
+            return Err(shape_err(format!(
+                "qk_rmsnorm_rope2d: head_dim must be >= 4 and divisible by 4, got {head_dim}"
+            )));
+        }
+        if grid_h.checked_mul(grid_w) != Some(seq_len) {
+            return Err(shape_err(format!(
+                "qk_rmsnorm_rope2d: seq_len {seq_len} != grid_h * grid_w ({grid_h} * {grid_w})"
+            )));
+        }
+        let q = head_dim / 4;
+        if let Some(w) = weight {
+            self.same_ctx(w)?;
+            if w.shape != [head_dim] {
+                return Err(shape_err(format!(
+                    "qk_rmsnorm_rope2d: weight {:?} does not match [{head_dim}]",
+                    w.shape
+                )));
+            }
+        }
+        let table_dtype = cos_h.dtype;
+        for (lbl, t, min_rows) in [
+            ("cos_h", cos_h, grid_h),
+            ("sin_h", sin_h, grid_h),
+            ("cos_w", cos_w, grid_w),
+            ("sin_w", sin_w, grid_w),
+        ] {
+            self.same_ctx(t)?;
+            if t.dtype != table_dtype {
+                return Err(GpuError::DType {
+                    op: "qk_rmsnorm_rope2d (table dtype mismatch)",
+                    dtype: t.dtype,
+                });
+            }
+            if t.rank() != 2 || t.shape[0] < min_rows || t.shape[1] != q {
+                return Err(shape_err(format!(
+                    "qk_rmsnorm_rope2d: {lbl} {:?} must be [>={min_rows}, {q}]",
+                    t.shape
+                )));
+            }
+        }
+        let cfg = QkRmsNormRope2dConfig {
+            batch,
+            heads,
+            grid_h,
+            grid_w,
+            head_dim,
+            eps,
+            x_dtype: self.dtype,
+            w_dtype: weight.map_or(DType::F32, |w| w.dtype),
+            table_dtype,
+        };
+        self.with_out(&self.shape, self.dtype, |out| {
+            vision::qk_rmsnorm_rope2d(
+                &self.ctx,
+                self.raw(),
+                weight.map(GpuTensor::raw),
+                cos_h.raw(),
+                sin_h.raw(),
+                cos_w.raw(),
+                sin_w.raw(),
+                out,
+                cfg,
+            )
         })
     }
 }

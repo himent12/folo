@@ -151,6 +151,11 @@ pub(crate) fn precompilable(name: &str, spec: &Spec) -> bool {
         "gn_film_bwd_reduce_c" | "gn_film_bwd_reduce_nc" => {
             matches!(spec.get("MODE"), Some(SpecVal::U32(1..=3)))
         }
+        "adagn_act" => matches!(spec.get("ACT"), Some(SpecVal::U32(0..=2))),
+        "qk_rmsnorm_rope2d" => matches!(
+            spec.get("GRP"),
+            Some(SpecVal::U32(g)) if super::vision::rope_norm::ALLOWED_GRPS.contains(&g)
+        ),
         _ => true,
     }
 }
@@ -379,6 +384,10 @@ mod tests {
             ("philox_rng", sp!(MODE = 0)),
             ("philox_rng", sp!(MODE = 1, f16)),
             ("unary", sp!(OP = 40)),
+            ("adagn_act", sp!(VEC4 = true, HW_VEC4 = true, CACHE = true, HAS_FS = true, ACT = 2, f16)),
+            ("adagn_act", sp!(VEC4 = false, HW_VEC4 = false, CACHE = false, ACT = 0)),
+            ("qk_rmsnorm_rope2d", sp!(GRP = 16, CACHE = true, HAS_W = true, X_F16 = true, f16)),
+            ("qk_rmsnorm_rope2d", sp!(GRP = 256, CACHE = false, HAS_W = false)),
         ];
         let bad = [
             ("conv_halo_silu", sp!()),
@@ -527,6 +536,11 @@ mod tests {
             ("gn_film_bwd_dx_part", sp!(ACT = 3)),
             ("gn_film_bwd_dx_apply", sp!()),
             ("gn_film_bwd_dx_apply", sp!(ACT = 3)),
+            ("adagn_act", sp!()),
+            ("adagn_act", sp!(ACT = 3)),
+            ("qk_rmsnorm_rope2d", sp!()),
+            ("qk_rmsnorm_rope2d", sp!(GRP = 0)),
+            ("qk_rmsnorm_rope2d", sp!(GRP = 12)),
         ];
         for (want, cases) in [(true, ok.as_slice()), (false, bad.as_slice())] {
             for (n, s) in cases {

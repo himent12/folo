@@ -1,12 +1,16 @@
 //! Detector pre- and post-processing: letterboxing `u8` RGB images, fused packed-`u32` `u8 -> f32/f16` scaling
 //! and RGB HWC -> CHW normalization, and decoding the detection head into compact above-threshold candidates.
 
+pub mod adagn;
 mod project;
 mod readout;
+pub mod rope_norm;
 mod weights;
 
+pub use adagn::{AdagnAct, AdagnActConfig, AdagnFilmBuf, group_norm_film_act};
 pub(crate) use project::Projection;
 pub use readout::motion_gains;
+pub use rope_norm::{QkRmsNormRope2dConfig, qk_rmsnorm_rope2d};
 
 use super::detect::{MAX_REG_MAX, common_prelude};
 use super::{WGSL_MAIN_1D, check_buf, check_storage_slots, emit_binds, prod};
@@ -626,6 +630,8 @@ pub(crate) static DEFS: &[&KernelDef] = &[
     &MOTION_FEEDBACK,
     &FORECAST_MIDPOINT,
     &project::PROJECT,
+    &adagn::ADAGN_ACT,
+    &rope_norm::QK_RMSNORM_ROPE2D,
 ];
 
 #[cfg(test)]

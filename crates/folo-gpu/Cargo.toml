@@ -81,3 +81,7 @@ harness = false
 [[bench]]
 name = "readback"
 harness = false
+
+[[bench]]
+name = "fused_world_ops"
+harness = false

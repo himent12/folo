@@ -28,7 +28,10 @@ use self::convert::{Core, elem, strided_of};
 pub(crate) use self::encode::conv_input;
 pub use self::plan::{ForwardPlans, Tensors};
 pub use self::sites::detect_decode_sites_with_iou;
-pub use self::vision::{color_feedback, motion_feedback, try_forecast_midpoint, try_project_upcat2x};
+pub use self::vision::{
+    color_feedback, group_norm_film_act, motion_feedback, qk_rmsnorm_rope2d, try_forecast_midpoint,
+    try_project_upcat2x,
+};
 use crate::context::GpuContext;
 use crate::error::GpuError;
 use crate::kernels::strided;

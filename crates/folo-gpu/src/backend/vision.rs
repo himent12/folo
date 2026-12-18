@@ -2,14 +2,17 @@
 //! `peak_suppress_backward`).
 
 use folo_core::backend::{DetectDecode, View};
-use folo_core::{DType as CoreDType, Error, Result, Shape, Storage};
+use folo_core::{DType as CoreDType, Error, NormAct, Result, Shape, Storage};
 
-use super::convert::{Core, kdt};
+use super::convert::{Core, elem, kdt, strided_of};
 use super::norm::check_norm_float;
 use super::{BACKEND_NAME, GpuBackend};
+use crate::context::GpuContext;
 use crate::error::GpuError;
 use crate::kernels::peak_suppress::{self, PeakSuppressConfig, PeakSuppressGradOut};
-use crate::kernels::vision;
+use crate::kernels::strided;
+use crate::kernels::vision::{self, AdagnAct, AdagnActConfig, AdagnFilmBuf, QkRmsNormRope2dConfig};
+use crate::pool::GpuBuffer;
 use crate::profile;
 
 fn check_shape_eq(op: &'static str, expected: &[usize], actual: &Shape) -> Result<()> {
@@ -169,6 +172,332 @@ fn rgb_feedback<const MOTION: bool>(
     )
     .core()?;
     super::tensor_from_buffer(dev, dt, [b, 3, h, w], out)
+}
+
+enum OwnedOrRaw {
+    Existing(wgpu::Buffer),
+    Dense(GpuBuffer),
+}
+
+impl OwnedOrRaw {
+    fn raw(&self) -> &wgpu::Buffer {
+        match self {
+            Self::Existing(b) => b,
+            Self::Dense(b) => b.raw(),
+        }
+    }
+}
+
+fn check_gpu_float(ctx: &GpuContext, dt: CoreDType, op: &'static str) -> Result<()> {
+    match dt {
+        CoreDType::F32 => Ok(()),
+        CoreDType::F16 if ctx.caps().shader_f16 => Ok(()),
+        _ => Err(Error::UnsupportedDType { op, dtype: dt }),
+    }
+}
+
+fn dense_gpu_tensor(ctx: &GpuContext, t: &folo_core::Tensor, op: &'static str) -> Result<OwnedOrRaw> {
+    t.with_view(|v| {
+        let src = super::raw_storage_buf(v.storage)
+            .ok_or_else(|| Error::NotSupported { op, backend: BACKEND_NAME })?;
+        if !v.layout.fits(v.storage.len()) {
+            return Err(Error::InvalidShape {
+                op,
+                shape: v.layout.shape().clone(),
+                msg: "layout reaches outside its storage".into(),
+            });
+        }
+        if (v.layout.is_contiguous() && v.layout.offset() == 0) || v.layout.numel() == 0 {
+            return Ok(OwnedOrRaw::Existing(src.clone()));
+        }
+        let dt = v.storage.dtype();
+        let out = ctx.alloc(elem(dt).buffer_bytes(v.layout.numel()).core()?).core()?;
+        strided::gather_strided(ctx, elem(dt), src, &strided_of(v.layout), out.raw()).core()?;
+        Ok(OwnedOrRaw::Dense(out))
+    })
+}
+
+fn film_gpu_tensor(
+    ctx: &GpuContext,
+    t: &folo_core::Tensor,
+    batch: usize,
+    channels: usize,
+    op: &'static str,
+) -> Result<(OwnedOrRaw, usize, usize)> {
+    t.with_view(|v| {
+        let src = super::raw_storage_buf(v.storage)
+            .ok_or_else(|| Error::NotSupported { op, backend: BACKEND_NAME })?;
+        if !v.layout.fits(v.storage.len()) {
+            return Err(Error::InvalidShape {
+                op,
+                shape: v.layout.shape().clone(),
+                msg: "layout reaches outside its storage".into(),
+            });
+        }
+        if batch == 0 {
+            return Ok((OwnedOrRaw::Existing(src.clone()), 0, channels));
+        }
+        let st = v.layout.strides();
+        let (s_b, s_c) = (st[0], st[1]);
+        let off = v.layout.offset();
+        let row_stride = if batch > 1 { s_b } else { 0 };
+        let span = (batch - 1)
+            .checked_mul(row_stride)
+            .and_then(|s| s.checked_add(channels))
+            .and_then(|s| s.checked_add(off));
+        if (channels == 1 || s_c == 1) && span.is_some_and(|s| s < (1usize << 31)) {
+            return Ok((OwnedOrRaw::Existing(src.clone()), off, row_stride));
+        }
+        let dt = v.storage.dtype();
+        let out = ctx.alloc(elem(dt).buffer_bytes(v.layout.numel()).core()?).core()?;
+        strided::gather_strided(ctx, elem(dt), src, &strided_of(v.layout), out.raw()).core()?;
+        Ok((OwnedOrRaw::Dense(out), 0, channels))
+    })
+}
+
+/// Single-dispatch, WebGPU-portable fused `GroupNorm + optional AdaGN/FiLM + optional GELU/SiLU`
+/// over GPU NCHW `[B, C, H, W]` tensors (`F32` or `F16` storage, `F32` accumulation).
+///
+/// Computes `act(((x - mean) * rsqrt(var + eps) * gamma + beta) * (1 + film_scale) + film_shift)`
+/// with zero stats-buffer allocation and zero subgroup requirements. Accepts contiguous `[B, C]` /
+/// `[B, C, 1, 1]` or zero-copy row-strided `[B, 2 * C]` `narrow` FiLM slices, and replays cleanly under
+/// [`super::ForwardPlans`].
+///
+/// This inference-only entry point rejects differentiable inputs while recording gradients.
+#[allow(clippy::too_many_arguments)]
+pub fn group_norm_film_act(
+    x: &folo_core::Tensor,
+    num_groups: usize,
+    gamma: Option<&folo_core::Tensor>,
+    beta: Option<&folo_core::Tensor>,
+    film_scale: Option<&folo_core::Tensor>,
+    film_shift: Option<&folo_core::Tensor>,
+    eps: f32,
+    act: NormAct,
+) -> Result<folo_core::Tensor> {
+    const OP: &str = "group_norm_film_act";
+    let dev = x.device();
+    let ctx = super::context_for(dev).ok_or(Error::NotSupported { op: OP, backend: BACKEND_NAME })?;
+    if ctx.caps().max_storage_buffers < 6 {
+        return Err(Error::NotSupported { op: OP, backend: BACKEND_NAME });
+    }
+    let dt = x.dtype();
+    check_gpu_float(&ctx, dt, OP)?;
+    if !eps.is_finite() || eps < 0.0 {
+        return Err(Error::InvalidArgument {
+            op: OP,
+            msg: format!("eps must be finite and >= 0 (got {eps})"),
+        });
+    }
+    if folo_core::is_grad_enabled()
+        && [x]
+            .into_iter()
+            .chain(gamma)
+            .chain(beta)
+            .chain(film_scale)
+            .chain(film_shift)
+            .any(|t| t.requires_grad())
+    {
+        return Err(Error::InvalidArgument { op: OP, msg: "inference only".into() });
+    }
+    let (batch, channels, height, width) = x.dims4().map_err(|_| Error::InvalidShape {
+        op: OP,
+        shape: x.shape().clone(),
+        msg: "expected NCHW [B, C, H, W]".into(),
+    })?;
+    if num_groups == 0 || channels == 0 || !channels.is_multiple_of(num_groups) || height == 0 || width == 0 {
+        return Err(Error::InvalidArgument {
+            op: OP,
+            msg: format!(
+                "invalid NCHW/groups (B={batch}, C={channels}, H={height}, W={width}, G={num_groups})"
+            ),
+        });
+    }
+    let check_opt_dt = |t: &folo_core::Tensor| -> Result<()> {
+        if t.device() != dev {
+            return Err(Error::DeviceMismatch { op: OP, lhs: dev, rhs: t.device() });
+        }
+        match t.dtype() {
+            CoreDType::F32 => Ok(()),
+            CoreDType::F16 if dt == CoreDType::F16 && ctx.caps().shader_f16 => Ok(()),
+            CoreDType::F16 => Err(Error::DTypeMismatch { op: OP, expected: CoreDType::F32, got: t.dtype() }),
+            other => Err(Error::UnsupportedDType { op: OP, dtype: other }),
+        }
+    };
+    for p in [gamma, beta].into_iter().flatten() {
+        check_opt_dt(p)?;
+        check_shape_eq(OP, &[channels], p.shape())?;
+    }
+    for f in [film_scale, film_shift].into_iter().flatten() {
+        check_opt_dt(f)?;
+        let dims = f.dims();
+        if dims != [batch, channels] && dims != [batch, channels, 1, 1] {
+            return Err(Error::ShapeMismatch {
+                op: OP,
+                lhs: Shape::new(&[batch, channels]),
+                rhs: f.shape().clone(),
+            });
+        }
+    }
+
+    let _p = profile::scope(|| {
+        format!("adagn_act {batch}x{channels}x{height}x{width} g={num_groups} {act:?} {dt:?}")
+    });
+    let xd = dense_gpu_tensor(&ctx, x, OP)?;
+    let gd = gamma.map(|t| dense_gpu_tensor(&ctx, t, OP)).transpose()?;
+    let bd = beta.map(|t| dense_gpu_tensor(&ctx, t, OP)).transpose()?;
+    let fsd = film_scale.map(|t| film_gpu_tensor(&ctx, t, batch, channels, OP)).transpose()?;
+    let fbd = film_shift.map(|t| film_gpu_tensor(&ctx, t, batch, channels, OP)).transpose()?;
+    let out = ctx.alloc(elem(dt).buffer_bytes(x.numel()).core()?).core()?;
+    let adagn_act = match act {
+        NormAct::None => AdagnAct::None,
+        NormAct::Gelu => AdagnAct::Gelu,
+        NormAct::Silu => AdagnAct::Silu,
+    };
+    vision::group_norm_film_act(
+        &ctx,
+        xd.raw(),
+        gd.as_ref().zip(gamma).map(|(b, t)| (b.raw(), kdt(t.dtype()))),
+        bd.as_ref().zip(beta).map(|(b, t)| (b.raw(), kdt(t.dtype()))),
+        fsd.as_ref().zip(film_scale).map(|((b, offset, row_stride), t)| AdagnFilmBuf {
+            buf: b.raw(),
+            dtype: kdt(t.dtype()),
+            offset: *offset,
+            row_stride: *row_stride,
+        }),
+        fbd.as_ref().zip(film_shift).map(|((b, offset, row_stride), t)| AdagnFilmBuf {
+            buf: b.raw(),
+            dtype: kdt(t.dtype()),
+            offset: *offset,
+            row_stride: *row_stride,
+        }),
+        out.raw(),
+        AdagnActConfig { batch, channels, height, width, num_groups, eps, act: adagn_act, dtype: kdt(dt) },
+    )
+    .core()?;
+    super::tensor_from_buffer(dev, dt, [batch, channels, height, width], out)
+}
+
+/// Single-dispatch, WebGPU-portable fused `QK-RMSNorm + 2-D spatial RoPE` over GPU `[B, H, T, D]`
+/// tensors (`T = grid_h * grid_w`, `D >= 4` divisible by 4, `F32` or `F16` storage, `F32` accumulation).
+///
+/// Matches `folo_nn::RmsNorm` (`weight: Option<[D]>`, `eps`) followed by `folo_nn::RoPE2d`
+/// (`cos_h`/`sin_h`: `[>= grid_h, D/4]`, `cos_w`/`sin_w`: `[>= grid_w, D/4]`) in one compute dispatch
+/// with 7 storage bindings (`<= 8` WebGPU baseline) and zero subgroup requirements. Replays cleanly under
+/// [`super::ForwardPlans`].
+///
+/// This inference-only entry point rejects differentiable inputs while recording gradients.
+#[allow(clippy::too_many_arguments)]
+pub fn qk_rmsnorm_rope2d(
+    x: &folo_core::Tensor,
+    weight: Option<&folo_core::Tensor>,
+    cos_h: &folo_core::Tensor,
+    sin_h: &folo_core::Tensor,
+    cos_w: &folo_core::Tensor,
+    sin_w: &folo_core::Tensor,
+    grid_h: usize,
+    grid_w: usize,
+    eps: f32,
+) -> Result<folo_core::Tensor> {
+    const OP: &str = "qk_rmsnorm_rope2d";
+    let dev = x.device();
+    let ctx = super::context_for(dev).ok_or(Error::NotSupported { op: OP, backend: BACKEND_NAME })?;
+    if ctx.caps().max_storage_buffers < 7 {
+        return Err(Error::NotSupported { op: OP, backend: BACKEND_NAME });
+    }
+    let x_dt = x.dtype();
+    check_gpu_float(&ctx, x_dt, OP)?;
+    if !eps.is_finite() || eps < 0.0 {
+        return Err(Error::InvalidArgument {
+            op: OP,
+            msg: format!("eps must be finite and >= 0 (got {eps})"),
+        });
+    }
+    if folo_core::is_grad_enabled()
+        && [x, cos_h, sin_h, cos_w, sin_w].into_iter().chain(weight).any(|t| t.requires_grad())
+    {
+        return Err(Error::InvalidArgument { op: OP, msg: "inference only".into() });
+    }
+    let (batch, heads, seq_len, head_dim) = x.dims4().map_err(|_| Error::InvalidShape {
+        op: OP,
+        shape: x.shape().clone(),
+        msg: "expected [B, H, T, D]".into(),
+    })?;
+    if head_dim < 4 || !head_dim.is_multiple_of(4) {
+        return Err(Error::InvalidArgument {
+            op: OP,
+            msg: format!("head_dim must be >= 4 and divisible by 4, got {head_dim}"),
+        });
+    }
+    if grid_h.checked_mul(grid_w) != Some(seq_len) {
+        return Err(Error::InvalidShape {
+            op: OP,
+            shape: x.shape().clone(),
+            msg: format!("sequence length {seq_len} != grid_h * grid_w ({grid_h} * {grid_w})"),
+        });
+    }
+    let q = head_dim / 4;
+    let w_dt = if let Some(w) = weight {
+        if w.device() != dev {
+            return Err(Error::DeviceMismatch { op: OP, lhs: dev, rhs: w.device() });
+        }
+        check_gpu_float(&ctx, w.dtype(), OP)?;
+        check_shape_eq(OP, &[head_dim], w.shape())?;
+        w.dtype()
+    } else {
+        CoreDType::F32
+    };
+    let table_dt = cos_h.dtype();
+    check_gpu_float(&ctx, table_dt, OP)?;
+    for (t, min_rows) in [(cos_h, grid_h), (sin_h, grid_h), (cos_w, grid_w), (sin_w, grid_w)] {
+        if t.device() != dev {
+            return Err(Error::DeviceMismatch { op: OP, lhs: dev, rhs: t.device() });
+        }
+        if t.dtype() != table_dt {
+            return Err(Error::DTypeMismatch { op: OP, expected: table_dt, got: t.dtype() });
+        }
+        let dims = t.dims();
+        if dims.len() != 2 || dims[0] < min_rows || dims[1] != q {
+            return Err(Error::InvalidShape {
+                op: OP,
+                shape: t.shape().clone(),
+                msg: format!("expected RoPE2d table [>={min_rows}, {q}]"),
+            });
+        }
+    }
+
+    let _p =
+        profile::scope(|| format!("qk_rmsnorm_rope2d {batch}x{heads}x{grid_h}x{grid_w}x{head_dim} {x_dt:?}"));
+    let xd = dense_gpu_tensor(&ctx, x, OP)?;
+    let wd = weight.map(|t| dense_gpu_tensor(&ctx, t, OP)).transpose()?;
+    let chd = dense_gpu_tensor(&ctx, cos_h, OP)?;
+    let shd = dense_gpu_tensor(&ctx, sin_h, OP)?;
+    let cwd = dense_gpu_tensor(&ctx, cos_w, OP)?;
+    let swd = dense_gpu_tensor(&ctx, sin_w, OP)?;
+    let out = ctx.alloc(elem(x_dt).buffer_bytes(x.numel()).core()?).core()?;
+    vision::qk_rmsnorm_rope2d(
+        &ctx,
+        xd.raw(),
+        wd.as_ref().map(OwnedOrRaw::raw),
+        chd.raw(),
+        shd.raw(),
+        cwd.raw(),
+        swd.raw(),
+        out.raw(),
+        QkRmsNormRope2dConfig {
+            batch,
+            heads,
+            grid_h,
+            grid_w,
+            head_dim,
+            eps,
+            x_dtype: kdt(x_dt),
+            w_dtype: kdt(w_dt),
+            table_dtype: kdt(table_dt),
+        },
+    )
+    .core()?;
+    super::tensor_from_buffer(dev, x_dt, [batch, heads, seq_len, head_dim], out)
 }
 
 impl GpuBackend {
