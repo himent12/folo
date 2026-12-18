@@ -890,6 +890,8 @@ Implementation: `folo_vision::loss` (`detection_loss`, `LossConfig` with these w
 | `cls_lr_close_scale` | 1.0 | opt-in multiplier applied to MuSGD `.cls` parameter groups' LR during closed-mosaic epochs (`> 0`, e.g. `0.3333` decays `3× → 1×`); refused for non-MuSGD optimizers |
 | `musgd.ortho` | `polar4` | Muon orthogonalisation schedule (§8.2): `polar4` (4-step Polar-FOLO minimax Remez + step-0 Schatten-4 spectral rescaling, 12 GEMMs), `polar5` (5-step Polar-FOLO, 15 GEMMs), `polar3_cs9` (3-step Completed-Square degree-9 + step-0 Schatten-8, 6 wide `r×c` GEMMs, total degree 729), or legacy `ns5` (fixed 5-step Newton–Schulz, 15 GEMMs); missing in older configs reads as `ns5` |
 | `musgd.geo` | `legacy` | opt-in Conv-GeoMuon geometric conditioning (§8.2): `geo` fixes flattened 2-D conv aspect scaling (`sqrt(max(1, c_out / (c_in·k_h·k_w)))`) and uses exact zero-GEMM per-channel Polar LMO on depthwise convs; `legacy` keeps `sqrt(max(1, d_{-2} / d_{-1}))` |
+| `musgd.normuon_beta2` | none | opt-in NorMuon neuron-wise second-moment EMA decay `beta2 ∈ [0, 1)` (with `(beta2 as f32) < 1`, e.g. `0.95`; §8.2); `None` keeps standard Muon orthogonalisation and omits the key on serialization |
+| `musgd.cautious` | false | opt-in Cautious update masking (`u · g > 0` element-wise mask with mean-preserving rescale; §8.2) applied to every MuSGD parameter group; `false` omits the key on serialization |
 | `loss.box_loss` | `ciou` | box regression geometry loss (§7.2): `ciou` (default), `rpiou` (Rational-Focal Edge-Decoupled IoU; `loss.rpiou_beta = 0.5`, `loss.rpiou_kappa = 2.0`, `loss.rpiou_delta = 0.5`), `saeiou` (Scale-Normalized Algebraic Edge IoU, reusing `rpiou_beta` / `rpiou_kappa` / `rpiou_delta`), `inner_ciou` (`loss.inner_ratio = 0.7`, in `[0.5, 1.5]`), or `wiou_v3` (`loss.wiou_alpha = 1.9`, `loss.wiou_delta = 3.0`, `loss.wiou_momentum = 0.01`) |
 | `loss.cls_loss` | `bce` | classification loss family (§7.4): `bce` (default, or MAL when `loss.mal_gamma > 0`), `vfl` (`loss.vfl_alpha = 0.75`, `loss.vfl_gamma = 2.0`), or `qfl` (`loss.qfl_beta = 2.0`, `0` or `>= 1`); `vfl`/`qfl` require `loss.mal_gamma == 0` |
 | `loss.dfl_ot_weight` | 0.25 (`for_arch`) / 0.0 (`default`) | weight `λ_ot >= 0` of the 1-D optimal-transport cumulative tail-barrier term added to DFL (§7.4; `0.25` by default in `TrainConfig::for_arch`, `0.0` in legacy deserialization) |
@@ -1021,6 +1023,19 @@ orthogonalisation GEMMs completely. In 3-seed BCCD fine-tuning (`folo-n-coco-v5`
 improves mean test best AP by `+0.0080` (`0.6344` vs `0.6264`, 3/3 seeds) while running 14% faster (`65.9 s` vs
 `76.3 s`), and combines with `loss.box_loss = rpiou` for `+0.0129` mean test best AP (`0.6393`, 3/3 seeds) and
 `+0.0078` mean test last AP (`0.6336`, 3/3 seeds, `70.5 s`).
+
+**NorMuon (`musgd.normuon_beta2`, opt-in).** Setting `musgd.normuon_beta2` to a finite `beta2 ∈ [0, 1)` (with
+`(beta2 as f32) < 1`, e.g. `0.95`; Li et al. 2025, arXiv:2510.05491) enables neuron-wise second-moment normalisation
+after Muon orthogonalisation. Each 2-D/4-D Muon parameter tracks a compact per-row F32 EMA `v[c_out]` of row mean
+squared orthogonalised update values, normalises each row by `1 / sqrt(v[i] + 1e-10)`, and rescales the matrix back to
+`‖O‖_F` to preserve Muon's spectral trust region. State buffers are stored as `optim.<name>.normuon_v` and
+`folo.optim.muon_norm` in checkpoints (FORMAT.md) for bit-exact resume; leaving `musgd.normuon_beta2 = None` omits both
+keys and keeps existing checkpoints byte-identical.
+
+**Cautious MuSGD (`musgd.cautious`, opt-in).** Setting `musgd.cautious = true` (Liang et al. 2024) enables
+sign-aligned update masking (`m = 1[u · g > 0]`, scaled by `N / max(sum(m), 1)`) on every MuSGD parameter group (both
+the orthogonalised Muon update and the companion SGD update). Saved per group as `"cautious": true` in `folo.optim`;
+leaving `musgd.cautious = false` omits the key; `AdamW`/`Sgd` runs ignore `musgd.cautious` regardless.
 
 *Empirical 3-seed tradeoff:* across 3-seed evaluations, `polar4 + geo + rpiou` remains the highest peak AP recipe on
 Shapes (`0.9534`), BCCD `test_best` (`0.6369`), and Brain-Tumor (`0.4266`). The opt-in additions (`polar3_cs9`,
