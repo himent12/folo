@@ -56,7 +56,30 @@ x1_hat = (1 - tau) * c_last + delta,   v_theta = (x1_hat - x_t) / max(1 - t, 0.0
   `RoPE2d`, and bias-free `SwiGluFfn`), optional midpoint `SpatialMemoryCell` or `DeltaMemoryCell` on the patch grid, optional
   token-pooled `DiTRewardDoneHead`, and a zero-initialised `FiLM` + unpatchify head using the same
   Rectified-Flow `x1`-residual parameterization — compiling cleanly to `wasm32-unknown-unknown` and replaying
-  under `ForwardPlans::run_many`.
+  under `ForwardPlans::run_many`. Three strictly opt-in, `.folo`-backward-compatible flags on `DiTWorldConfig`
+  (omitted on JSON serialisation when at their defaults so existing configs stay byte-identical) unlock
+  frontier architectural upgrades:
+  - `diff_attn: bool` (default `false`): replaces standard self-attention with `folo_nn::DiffMultiHeadAttention`
+    (paired Q/K subspaces of width `head_dim / 2`, depth-scheduled `lambda_init`, per-head `subln`, and
+    2-D RoPE sized to `qk_head_dim`; requires `head_dim >= 8` divisible by 8).
+  - `mhc_streams: usize` (default `0`; valid `0` or `2..=8`): lifts token activations to `S` parallel residual
+    streams routed across every attention and SwiGLU sub-layer via Birkhoff-constrained
+    `folo_nn::ManifoldHyperConnect` (`H_post = 1.0` with zero-init `AdaLNZero` gates for exact step-0
+    identity without a `0 × 0` gradient saddle point; all routing biases/gates and DiffAttn `lambda_*`
+    vectors stay in `StandardGroups::bn` with zero weight decay and no Muon orthogonalisation).
+  - `loop_steps: usize` (default `1`; valid `1..=8`): weight-shared recurrent loop depth over the transformer
+    stack modulated per step by zero-init `folo_nn::LoopedStepModulator` (zero extra parameters when `== 1`).
+- **WebGPU-portable fused GPU inference kernels (`src/model/fused_ops.rs`):** Under `!is_grad_enabled()` on
+  GPU (`FOLO_NO_FUSED_WORLD_OPS=1` disables for paired A/B benchmarking), `FlowWorldModel` (`AdaGnResBlock`,
+  `BottleneckAttnBlock`, `out_norm`) and `WorldVae` route `GroupNorm + optional AdaGN/FiLM + optional GELU`
+  through single-dispatch 6-buffer `folo_gpu::group_norm_film_act` (`adagn_act`, zero stats-buffer allocation
+  and zero subgroups) on register-cached layers (`units <= 1024`), high-occupancy batches (`B * G >= 64`),
+  non-subgroup adapters, and 6-buffer WebGPU adapters (keeping multi-workgroup spatial-split `gn_film_fwd` on
+  huge single-stream desktop layers). `DiTWorldModel` (`DiffMultiHeadAttention`) dispatches
+  `folo_gpu::qk_rmsnorm_rope2d` for both `Q` and `K` (`4 → 2` dispatches per block) on every GPU with
+  `max_storage_buffers >= 7`, while standard `MultiHeadAttention` (`DiTBlock` & `BottleneckAttnBlock`) keeps
+  1-dispatch packed `qkv_qk_norm_rope2d` on `>= 10`-buffer GPUs and automatically routes through 7-buffer
+  `folo_gpu::qk_rmsnorm_rope2d` on 7–9 buffer WebGPU adapters.
 - **Spatial codec boundary (`SpatialCodec`, `WorldVae`, `LatentFlowWorldModel`):** `PixelIdentityCodec`
   maps RGB pixels `[0, 1]` ↔ `[-1, 1]` (`latent_channels = 3`, `spatial_downsample = 1`), while
   `WorldVae` implements a compact ResNet-style convolutional VAE (`4×` or `8×` spatial downsampling,
@@ -1308,6 +1331,47 @@ Measured with `cargo bench --profile dev -p folo-world --bench deltanet_ab` on *
   | Stateless (`mem = 0`) | 90.43 s | 0.01027 | 15.89 dB | 1/4 |
   | `ConvGru` (`mem = 16`) | 67.51 s | 0.00086 | 17.12 dB | 3/4 |
   | **`DeltaNet` (`mem = 16`)** | **68.53 s** | 0.00531 | **32.22 dB** (`+15.10 dB` vs `ConvGru`) | **4/4** |
+
+### Fused WGSL `adagn_act` & `qk_rmsnorm_rope2d` End-to-End Rollout (Tesla T4 Vulkan)
+
+Measured with `cargo bench -p folo-world --bench fused_world_e2e` on an idle **NVIDIA Tesla T4** (Vulkan,
+`shader_f16 = true`, `max_storage_buffers = 524288`, release `bench` profile, 5 alternated paired rounds,
+median ms/step, 4 warmup steps, perturbed non-zero modulation/output weights):
+
+**1. `DiTWorldModel` (`folo-dit-n`, `diff_attn = true`, 1-step Euler) — Unfused `RmsNorm + RoPE2d` vs Fused `folo_gpu::qk_rmsnorm_rope2d` (`-12` dispatches/step):**
+
+| Workload & mode | Precision | Unfused (ms / Hz) | Fused (ms / Hz) | Speedup | Dispatches | Max err |
+|---|---|---:|---:|---:|---:|---:|
+| `64×64` `p=4` eager | F32 | 4.403 / 227.1 | **4.206 / 237.7** | **1.05×** | 313 → 301 | 2.38e-6 |
+| `64×64` `p=4` eager | F16 | 4.507 / 221.9 | **4.242 / 235.7** | **1.06×** | 379 → 367 | 3.91e-3 |
+| `64×64` `p=4` `ForwardPlans` | F32 | 4.253 / 235.1 | **4.011 / 249.3** | **1.06×** | 313 → 301 | 2.38e-6 |
+| `64×64` `p=4` `ForwardPlans` | F16 | 4.316 / 231.7 | **4.039 / 247.6** | **1.07×** | 379 → 367 | 3.91e-3 |
+| `192×192` `p=8` eager | F32 | 8.751 / 114.3 | **8.205 / 121.9** | **1.07×** | 314 → 302 | 3.34e-6 |
+| `192×192` `p=8` eager | F16 | 8.581 / 116.5 | **8.035 / 124.5** | **1.07×** | 380 → 368 | 7.81e-3 |
+| `192×192` `p=8` `ForwardPlans` | F32 | 8.651 / 115.6 | **8.055 / 124.1** | **1.07×** | 314 → 302 | 3.34e-6 |
+| `192×192` `p=8` `ForwardPlans` | F16 | 8.367 / 119.5 | **7.813 / 128.0** | **1.07×** | 380 → 368 | 7.81e-3 |
+
+**2. `FlowWorldModel` (`folo-world-n`, 1-step Euler) — Hardware-Aware `folo_gpu::group_norm_film_act` (`adagn_act`):**
+
+| Workload & mode | Precision | Baseline (ms / Hz) | Fused `adagn_act` (ms / Hz) | Ratio | Dispatches | Max err |
+|---|---|---:|---:|---:|---:|---:|
+| `64×64` `ForwardPlans` (`B=1`) | F32 | 3.296 / 303.4 | 3.311 / 302.1 | 1.00× | 169 → 169 | 5.72e-6 |
+| `64×64` `ForwardPlans` (`B=1`) | F16 | 3.094 / 323.2 | 3.094 / 323.2 | 1.00× | 175 → 175 | 7.81e-3 |
+| `192×192` `ForwardPlans` (`B=1`) | F32 | 16.435 / 60.8 | **16.345 / 61.2** | **1.01×** | 177 → 177 | 0.00e0 |
+| `192×192` `ForwardPlans` (`B=1`) | F16 | 14.523 / 68.9 | **14.393 / 69.5** | **1.01×** | 183 → 183 | 0.00e0 |
+| `320×96` `ForwardPlans` (`B=1`) | F32 | 13.894 / 72.0 | 13.919 / 71.8 | 1.00× | 177 → 177 | 0.00e0 |
+| `320×96` `ForwardPlans` (`B=1`) | F16 | 12.269 / 81.5 | **12.256 / 81.6** | **1.01×** | 183 → 183 | 0.00e0 |
+| `64×64` `BatchedRollout` (`B=16`) | F32 | 32.403 ms (494 br/s) | **32.001 ms (500 br/s)** | **1.01×** | 153 → 152 | 1.50e-5 |
+| `64×64` `BatchedRollout` (`B=16`) | F16 | 29.212 ms (548 br/s) | **28.925 ms (553 br/s)** | **1.01×** | 159 → 158 | 1.07e-2 |
+
+*Notes:* On desktop Vulkan (`max_storage_buffers = 524288`, hardware subgroups enabled), `FlowWorldModel`
+already used fused `gn_film_fwd` (with multi-workgroup 2-pass spatial split on large `M > 4096` L0/L1 layers),
+so routing `adagn_act` on register-cached layers (`units <= 1024`) and high-occupancy batches (`B * G >= 64`)
+eliminates `STATS` buffer allocations/writes with zero single-stream regression and `+1%` batched MPC speedup,
+while 6-buffer / non-subgroup WebGPU adapters route 100% of layers through `adagn_act` (`6 → 1` dispatches vs
+unfused fallback). Similarly, standard `DiTWorldModel` keeps 1-dispatch packed `qkv_qk_norm_rope2d` on
+`>= 10`-buffer GPUs (`3.091 ms / 323.5 Hz` F16 at `64×64`, `5.285 ms / 189.2 Hz` F16 at `192×192`) and routes
+through 7-buffer `folo_gpu::qk_rmsnorm_rope2d` on 7–9 buffer WebGPU adapters.
 
 ## CPU CI convergence & memory recall gates
 

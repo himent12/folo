@@ -19,20 +19,23 @@ use std::sync::Arc;
 
 use folo_core::rng::Rng;
 use folo_core::{DType, Tensor, is_grad_enabled};
-use folo_nn::{Conv2d, Conv2dConfig, FiLM, Forward, LayerNorm, Linear, Module, RoPE2d, checkpoint_module};
+use folo_nn::{
+    Conv2d, Conv2dConfig, FiLM, Forward, LayerNorm, Linear, LoopedStepModulator, ManifoldHyperConnect,
+    Module, RoPE2d, checkpoint_module,
+};
 
 use super::blocks::CondEmbed;
 use super::{
     BlockRopePair, BottleneckMemory, VelocityOutput, VelocityRequest, WorldModel, impl_latent_world_model,
-    prepare_spatial_memory_input, validate_latent_vae_pair, validate_xt_and_context, world_to_nn_err,
-    zero_linear,
+    match_dtype, prepare_spatial_memory_input, validate_latent_vae_pair, validate_xt_and_context,
+    world_to_nn_err, zero_linear,
 };
 use crate::codec::move_module_to;
 use crate::config::WorldModelConfig;
 use crate::error::{Result, WorldError};
 use crate::vae::WorldVae;
 
-pub use blocks::{DiTBlock, DiTRewardDoneHead, SwiGluFfn};
+pub use blocks::{DiTAttention, DiTBlock, DiTRewardDoneHead, SwiGluFfn};
 use config::validate_attention_score_budget;
 pub use config::{DEFAULT_DIT_MLP_RATIO, DiTScale, DiTWorldConfig};
 
@@ -54,6 +57,27 @@ fn run_dit_block(
         })?)
     } else {
         block.forward_projected(x, req.norm(&block.adaln, cond)?, rope, grid_h, grid_w)
+    }
+}
+
+fn run_dit_block_streams(
+    block: &Arc<DiTBlock>,
+    rope: &Arc<RoPE2d>,
+    streams: &Tensor,
+    cond: &Tensor,
+    [grid_h, grid_w]: [usize; 2],
+    ckpt: bool,
+    req: &mut VelocityRequest<'_>,
+) -> Result<Tensor> {
+    if ckpt && is_grad_enabled() {
+        let pair = BlockRopePair { block: Arc::clone(block), rope: Arc::clone(rope) };
+        let b = Arc::clone(block);
+        let r = Arc::clone(rope);
+        Ok(checkpoint_module(&pair, &[streams, cond], move |xs| {
+            b.forward_streams(&xs[0], &xs[1], r.as_ref(), grid_h, grid_w).map_err(world_to_nn_err)
+        })?)
+    } else {
+        block.forward_streams_projected(streams, req.norm(&block.adaln, cond)?, rope, grid_h, grid_w)
     }
 }
 
@@ -101,6 +125,7 @@ pub struct DiTWorldModel {
     patch_embed: Conv2d,
     pub(super) cond_embed: CondEmbed,
     rope2d: Arc<RoPE2d>,
+    loop_mod: Option<LoopedStepModulator>,
     blocks: Vec<Arc<DiTBlock>>,
     spatial_memory: Option<BottleneckMemory>,
     final_norm: LayerNorm,
@@ -123,12 +148,28 @@ impl DiTWorldModel {
             CondEmbed::new(config.time_dim(), d, config.base.context_len, &config.base.action, rng)?;
 
         let head_dim = d / config.num_heads;
-        let rope2d = Arc::new(RoPE2d::new(head_dim, config.base.max_grid_hw, config.base.max_grid_hw)?);
+        let rope_head_dim = if config.diff_attn { head_dim / 2 } else { head_dim };
+        let rope2d = Arc::new(RoPE2d::new(rope_head_dim, config.base.max_grid_hw, config.base.max_grid_hw)?);
+
+        let loop_mod = if config.loop_steps > 1 {
+            Some(LoopedStepModulator::new(config.loop_steps, config.time_dim(), d, rng)?)
+        } else {
+            None
+        };
 
         let ffn_hidden = config.ffn_hidden_dim();
         let mut blocks = Vec::with_capacity(config.depth);
-        for _ in 0..config.depth {
-            blocks.push(Arc::new(DiTBlock::new(d, d, config.num_heads, ffn_hidden, rng)?));
+        for layer_idx in 0..config.depth {
+            blocks.push(Arc::new(DiTBlock::new_configured(
+                d,
+                d,
+                config.num_heads,
+                ffn_hidden,
+                config.diff_attn,
+                config.mhc_streams,
+                layer_idx,
+                rng,
+            )?));
         }
 
         let spatial_memory = if config.base.memory_channels > 0 {
@@ -150,6 +191,7 @@ impl DiTWorldModel {
             patch_embed,
             cond_embed,
             rope2d,
+            loop_mod,
             blocks,
             spatial_memory,
             final_norm,
@@ -183,6 +225,9 @@ impl Module for DiTWorldModel {
         f("patch_embed", &self.patch_embed);
         f("cond_embed", &self.cond_embed);
         f("rope2d", self.rope2d.as_ref());
+        if let Some(lm) = &self.loop_mod {
+            f("loop_mod", lm);
+        }
         for (i, blk) in self.blocks.iter().enumerate() {
             f(&format!("blocks.{i}"), blk.as_ref());
         }
@@ -286,7 +331,9 @@ impl DiTWorldModel {
         let n_tokens = h_p
             .checked_mul(w_p)
             .ok_or_else(|| WorldError::Invalid("DiTWorldModel: token count overflows usize".into()))?;
-        validate_attention_score_budget(if req.paired() { 2 } else { b }, self.config.num_heads, n_tokens)?;
+        let attn_heads =
+            if self.config.diff_attn { self.config.num_heads * 2 } else { self.config.num_heads };
+        validate_attention_score_budget(if req.paired() { 2 } else { b }, attn_heads, n_tokens)?;
         validate_scalar_cond("t", t, b)?;
         validate_scalar_cond("tau", tau, b)?;
 
@@ -300,29 +347,86 @@ impl DiTWorldModel {
         let lanes = tokens.dims()[0];
 
         let mid_idx = self.blocks.len().div_ceil(2);
-        for blk in &self.blocks[..mid_idx] {
-            tokens = run_dit_block(blk, &self.rope2d, &tokens, &cond, [h_p, w_p], ckpt, &mut req)?;
-        }
-
-        let memory_out = match &self.spatial_memory {
-            Some(cell) => {
-                let h_in = prepare_spatial_memory_input(
-                    memory,
-                    cell.state_shape(b, h_p, w_p),
-                    cell.init_dtype(tokens.dtype()),
-                    tokens.device(),
-                    "DiTWorldModel",
-                )?;
-                let feat_grid = tokens.transpose(1, 2)?.contiguous()?.reshape([lanes, d, h_p, w_p])?;
-                let (fused, h_next) = req.memory_step(cell, &feat_grid, &h_in)?;
-                tokens = fused.reshape([lanes, d, n_tokens])?.transpose(1, 2)?.contiguous()?;
-                Some(h_next)
+        let mut memory_out = None;
+        if self.config.mhc_streams >= 2 {
+            let s = self.config.mhc_streams;
+            let mut streams = ManifoldHyperConnect::expand_streams(&tokens, s)?;
+            for loop_step in 0..self.config.loop_steps {
+                if let Some(lm) = &self.loop_mod {
+                    streams = lm
+                        .modulate_3d(&streams.reshape([lanes * s, n_tokens, d])?, loop_step)?
+                        .reshape([lanes, s, n_tokens, d])?;
+                }
+                for blk in &self.blocks[..mid_idx] {
+                    streams = run_dit_block_streams(
+                        blk,
+                        &self.rope2d,
+                        &streams,
+                        &cond,
+                        [h_p, w_p],
+                        ckpt,
+                        &mut req,
+                    )?;
+                }
+                if loop_step == 0
+                    && let Some(cell) = &self.spatial_memory
+                {
+                    let mean_tok = ManifoldHyperConnect::collapse_streams(&streams)?;
+                    let h_in = prepare_spatial_memory_input(
+                        memory,
+                        cell.state_shape(b, h_p, w_p),
+                        cell.init_dtype(mean_tok.dtype()),
+                        mean_tok.device(),
+                        "DiTWorldModel",
+                    )?;
+                    let feat_grid = mean_tok.transpose(1, 2)?.contiguous()?.reshape([lanes, d, h_p, w_p])?;
+                    let (fused, h_next) = req.memory_step(cell, &feat_grid, &h_in)?;
+                    let fused_tok = fused.reshape([lanes, d, n_tokens])?.transpose(1, 2)?.contiguous()?;
+                    let delta = match_dtype(&fused_tok, streams.dtype())?
+                        .sub(&match_dtype(&mean_tok, streams.dtype())?)?;
+                    streams = streams.add(&delta.unsqueeze(1)?)?;
+                    memory_out = Some(h_next);
+                }
+                for blk in &self.blocks[mid_idx..] {
+                    streams = run_dit_block_streams(
+                        blk,
+                        &self.rope2d,
+                        &streams,
+                        &cond,
+                        [h_p, w_p],
+                        ckpt,
+                        &mut req,
+                    )?;
+                }
             }
-            None => None,
-        };
-
-        for blk in &self.blocks[mid_idx..] {
-            tokens = run_dit_block(blk, &self.rope2d, &tokens, &cond, [h_p, w_p], ckpt, &mut req)?;
+            tokens = ManifoldHyperConnect::collapse_streams(&streams)?;
+        } else {
+            for loop_step in 0..self.config.loop_steps {
+                if let Some(lm) = &self.loop_mod {
+                    tokens = lm.modulate_3d(&tokens, loop_step)?;
+                }
+                for blk in &self.blocks[..mid_idx] {
+                    tokens = run_dit_block(blk, &self.rope2d, &tokens, &cond, [h_p, w_p], ckpt, &mut req)?;
+                }
+                if loop_step == 0
+                    && let Some(cell) = &self.spatial_memory
+                {
+                    let h_in = prepare_spatial_memory_input(
+                        memory,
+                        cell.state_shape(b, h_p, w_p),
+                        cell.init_dtype(tokens.dtype()),
+                        tokens.device(),
+                        "DiTWorldModel",
+                    )?;
+                    let feat_grid = tokens.transpose(1, 2)?.contiguous()?.reshape([lanes, d, h_p, w_p])?;
+                    let (fused, h_next) = req.memory_step(cell, &feat_grid, &h_in)?;
+                    tokens = fused.reshape([lanes, d, n_tokens])?.transpose(1, 2)?.contiguous()?;
+                    memory_out = Some(h_next);
+                }
+                for blk in &self.blocks[mid_idx..] {
+                    tokens = run_dit_block(blk, &self.rope2d, &tokens, &cond, [h_p, w_p], ckpt, &mut req)?;
+                }
+            }
         }
 
         // Final AdaLN + optional reward/done head + zero-init unpatchify projection.
@@ -380,7 +484,8 @@ impl LatentDiTWorldModel {
         let latent_tokens = (lh / p)
             .checked_mul(lw / p)
             .ok_or_else(|| WorldError::Invalid("LatentDiTWorldModel: token count overflows usize".into()))?;
-        validate_attention_score_budget(1, dcfg.num_heads, latent_tokens)?;
+        let attn_heads = if dcfg.diff_attn { dcfg.num_heads * 2 } else { dcfg.num_heads };
+        validate_attention_score_budget(1, attn_heads, latent_tokens)?;
         Ok(Self { dit, vae })
     }
 

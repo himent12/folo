@@ -5,11 +5,13 @@
 use folo_core::Tensor;
 use folo_core::rng::Rng;
 use folo_nn::{
-    AdaLNZero, Forward, LayerNorm, Linear, Module, MultiHeadAttention, MultiHeadAttentionConfig, RoPE2d,
+    AdaLNZero, DiffMultiHeadAttention, DiffMultiHeadAttentionConfig, Forward, KvCache, LayerNorm, Linear,
+    ManifoldHyperConnect, ManifoldHyperConnectConfig, Module, MultiHeadAttention, MultiHeadAttentionConfig,
+    RoPE, RoPE2d,
 };
 
 use super::super::blocks::max_reduce_safe;
-use super::super::match_dtype;
+use super::super::{fused_ops, match_dtype, world_to_nn_err};
 use crate::error::{Result, WorldError};
 
 /// Bias-free SwiGLU feed-forward network (`w_down(silu(gate) * up)` with fused `w_gate_up`).
@@ -78,31 +80,94 @@ impl Module for SwiGluFfn {
     }
 }
 
+/// Self-attention backend inside [`DiTBlock`]: standard [`MultiHeadAttention`] (default) or
+/// opt-in [`DiffMultiHeadAttention`] (`DiTWorldConfig::diff_attn = true`).
+pub enum DiTAttention {
+    /// Standard QK-RMSNorm multi-head self-attention.
+    Standard(MultiHeadAttention),
+    /// Differential multi-head self-attention with paired Q/K subspaces and per-head `subln`.
+    Differential(DiffMultiHeadAttention),
+}
+
+impl DiTAttention {
+    /// Run attention with optional 1-D/2-D RoPE, KV cache (standard attention only), and mask.
+    pub fn forward_with(
+        &self,
+        x: &Tensor,
+        rope: Option<&RoPE>,
+        rope2d: Option<(&RoPE2d, usize, usize)>,
+        kv_cache: Option<&mut KvCache>,
+        attn_mask: Option<&Tensor>,
+    ) -> folo_nn::Result<Tensor> {
+        match self {
+            Self::Standard(a) => a.forward_with(x, rope, rope2d, kv_cache, attn_mask),
+            Self::Differential(a) => {
+                if kv_cache.is_some() {
+                    return Err(folo_nn::Error::Invalid(
+                        "DiTAttention::Differential does not support KvCache".into(),
+                    ));
+                }
+                a.forward_with(x, rope, rope2d, attn_mask)
+            }
+        }
+    }
+
+    fn forward_rope2d(&self, x: &Tensor, rope2d: &RoPE2d, grid_h: usize, grid_w: usize) -> Result<Tensor> {
+        match self {
+            Self::Standard(a) => fused_ops::mha_rope2d_tokens(a, x, rope2d, grid_h, grid_w),
+            Self::Differential(a) => fused_ops::diff_attn_rope2d_tokens(a, x, rope2d, grid_h, grid_w),
+        }
+    }
+}
+
 /// Diffusion Transformer block with zero-initialised AdaLN-Zero conditioning, QK-RMSNorm 2-D RoPE
-/// multi-head self-attention, and a SwiGLU feed-forward network.
+/// self-attention (standard or Differential), SwiGLU feed-forward network, and optional
+/// Birkhoff-constrained [`ManifoldHyperConnect`] multi-stream residual routing.
 ///
 /// Forward pass on token sequence `x: [B, H_p * W_p, D]` and conditioning `cond: [B, cond_dim]`:
 /// 1. `(shift_msa, scale_msa, gate_msa, shift_mlp, scale_mlp, gate_mlp) = adaln(cond)`
 /// 2. `x = x + gate_msa * attn(modulate(norm1(x), shift_msa, scale_msa), rope2d)`
 /// 3. `x = x + gate_mlp * ffn(modulate(norm2(x), shift_mlp, scale_mlp))`
 ///
-/// Tensor names: `adaln.*`, `attn.*`, `ffn.*` (`norm1` and `norm2` have `affine = false`).
+/// When `mhc_streams >= 2`, operates on `[B, S, H_p * W_p, D]` via `mhc_attn` and `mhc_mlp`
+/// (`X_out = H_res @ X + H_post * gate * branch(H_pre @ X)` with `H_post = 1.0` and `gate = 0.0`
+/// at step 0, preserving exact step-0 identity without a zero-times-zero gradient saddle point).
+///
+/// Tensor names: `adaln.*`, `attn.*`, `ffn.*`, plus optional `mhc_attn.*` and `mhc_mlp.*`
+/// (`norm1` and `norm2` have `affine = false`).
 pub struct DiTBlock {
     /// Zero-initialised AdaLN-Zero projection (`cond_dim -> 6 * embed_dim`).
     pub adaln: AdaLNZero,
     /// Pre-attention non-affine layer normalisation.
     pub norm1: LayerNorm,
-    /// Multi-head self-attention with per-head QK-RMSNorm (`qk_norm = true`).
-    pub attn: MultiHeadAttention,
+    /// Multi-head self-attention (`Standard` or `Differential`, both with `qk_norm = true`).
+    pub attn: DiTAttention,
     /// Pre-FFN non-affine layer normalisation.
     pub norm2: LayerNorm,
     /// SwiGLU feed-forward network.
     pub ffn: SwiGluFfn,
+    /// Optional Birkhoff hyper-connection router wrapping the attention sub-layer (`mhc_streams >= 2`).
+    pub mhc_attn: Option<ManifoldHyperConnect>,
+    /// Optional Birkhoff hyper-connection router wrapping the SwiGLU FFN sub-layer (`mhc_streams >= 2`).
+    pub mhc_mlp: Option<ManifoldHyperConnect>,
+}
+
+fn new_dit_mhc(streams: usize, embed_dim: usize, rng: &mut Rng) -> Result<ManifoldHyperConnect> {
+    let mut mhc =
+        ManifoldHyperConnect::try_new(ManifoldHyperConnectConfig::new(streams).dynamic(embed_dim), rng)?;
+    // Set `post_bias = atanh(0.5)` so `H_post = 2 * tanh(post_bias) = 1.0` at step 0.
+    // Because `AdaLNZero`'s `gate_msa`/`gate_mlp` are already zero-initialised, setting `H_post = 1.0`
+    // preserves exact step-0 identity (`H_res @ X + 1 * 0 = H_res @ X ≈ X`) while avoiding a
+    // `0 * 0` gradient deadlock on `gate_*` and `post_bias` at step 0.
+    let unit_write_logit = 0.5_f64.atanh() as f32;
+    mhc.post_bias = Tensor::full([streams], unit_write_logit).requires_grad_();
+    Ok(mhc)
 }
 
 impl DiTBlock {
-    /// Construct a [`DiTBlock`] with embedding width `embed_dim`, conditioning width `cond_dim`,
-    /// `num_heads` attention heads, and SwiGLU hidden width `ffn_hidden_dim`.
+    /// Construct a standard single-stream [`DiTBlock`] with embedding width `embed_dim`,
+    /// conditioning width `cond_dim`, `num_heads` attention heads, and SwiGLU hidden width
+    /// `ffn_hidden_dim`.
     pub fn new(
         embed_dim: usize,
         cond_dim: usize,
@@ -110,19 +175,53 @@ impl DiTBlock {
         ffn_hidden_dim: usize,
         rng: &mut Rng,
     ) -> Result<Self> {
-        let adaln = AdaLNZero::new(cond_dim, embed_dim)?;
-        let norm1 = LayerNorm::new(embed_dim)?.affine(false);
-        let attn = MultiHeadAttention::try_new(
-            MultiHeadAttentionConfig::new(embed_dim, num_heads).qk_norm(true),
-            rng,
-        )?;
-        let norm2 = LayerNorm::new(embed_dim)?.affine(false);
-        let ffn = SwiGluFfn::new(embed_dim, ffn_hidden_dim, rng)?;
-        Ok(Self { adaln, norm1, attn, norm2, ffn })
+        Self::new_configured(embed_dim, cond_dim, num_heads, ffn_hidden_dim, false, 0, 0, rng)
     }
 
-    /// Run one DiT block on `x: [B, grid_h * grid_w, D]` conditioned on `cond: [B, cond_dim]`
-    /// with 2-D rotary embeddings `rope2d` over spatial grid `(grid_h, grid_w)`.
+    /// Construct a [`DiTBlock`] with optional Differential Attention (`diff_attn`), optional
+    /// multi-stream [`ManifoldHyperConnect`] (`mhc_streams = 0` or `2..=8`), and 0-based
+    /// `layer_idx` (used for depth-scheduled Differential Attention `lambda_init`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_configured(
+        embed_dim: usize,
+        cond_dim: usize,
+        num_heads: usize,
+        ffn_hidden_dim: usize,
+        diff_attn: bool,
+        mhc_streams: usize,
+        layer_idx: usize,
+        rng: &mut Rng,
+    ) -> Result<Self> {
+        if mhc_streams != 0 && !(2..=8).contains(&mhc_streams) {
+            return Err(WorldError::Invalid(format!(
+                "DiTBlock: mhc_streams must be 0 (disabled) or in 2..=8, got {mhc_streams}"
+            )));
+        }
+        let adaln = AdaLNZero::new(cond_dim, embed_dim)?;
+        let norm1 = LayerNorm::new(embed_dim)?.affine(false);
+        let attn = if diff_attn {
+            DiTAttention::Differential(DiffMultiHeadAttention::try_new(
+                DiffMultiHeadAttentionConfig::new(embed_dim, num_heads).qk_norm(true).layer_index(layer_idx),
+                rng,
+            )?)
+        } else {
+            DiTAttention::Standard(MultiHeadAttention::try_new(
+                MultiHeadAttentionConfig::new(embed_dim, num_heads).qk_norm(true),
+                rng,
+            )?)
+        };
+        let norm2 = LayerNorm::new(embed_dim)?.affine(false);
+        let ffn = SwiGluFfn::new(embed_dim, ffn_hidden_dim, rng)?;
+        let (mhc_attn, mhc_mlp) = if mhc_streams >= 2 {
+            (Some(new_dit_mhc(mhc_streams, embed_dim, rng)?), Some(new_dit_mhc(mhc_streams, embed_dim, rng)?))
+        } else {
+            (None, None)
+        };
+        Ok(Self { adaln, norm1, attn, norm2, ffn, mhc_attn, mhc_mlp })
+    }
+
+    /// Run one single-stream DiT block on `x: [B, grid_h * grid_w, D]` conditioned on
+    /// `cond: [B, cond_dim]` with 2-D rotary embeddings `rope2d` over spatial grid `(grid_h, grid_w)`.
     pub fn forward(
         &self,
         x: &Tensor,
@@ -131,8 +230,27 @@ impl DiTBlock {
         grid_h: usize,
         grid_w: usize,
     ) -> Result<Tensor> {
+        if self.mhc_attn.is_some() || self.mhc_mlp.is_some() {
+            return Err(WorldError::Invalid(
+                "DiTBlock::forward called on mHC-enabled block; use forward_streams on [B, S, N, D]".into(),
+            ));
+        }
         validate_tokens_cond(x, cond, "DiTBlock")?;
         self.forward_projected(x, self.adaln.forward(cond)?, rope2d, grid_h, grid_w)
+    }
+
+    /// Run one multi-stream mHC DiT block on `streams: [B, S, grid_h * grid_w, D]` conditioned on
+    /// `cond: [B, cond_dim]` with 2-D rotary embeddings `rope2d`.
+    pub fn forward_streams(
+        &self,
+        streams: &Tensor,
+        cond: &Tensor,
+        rope2d: &RoPE2d,
+        grid_h: usize,
+        grid_w: usize,
+    ) -> Result<Tensor> {
+        validate_streams_cond(streams, cond, "DiTBlock::forward_streams")?;
+        self.forward_streams_projected(streams, self.adaln.forward(cond)?, rope2d, grid_h, grid_w)
     }
 
     pub(super) fn forward_projected(
@@ -144,7 +262,7 @@ impl DiTBlock {
         grid_w: usize,
     ) -> Result<Tensor> {
         let h_msa = self.norm1.forward_adaln(x, Some(&m.scale_msa), Some(&m.shift_msa))?;
-        let attn_out = self.attn.forward_with(&h_msa, None, Some((rope2d, grid_h, grid_w)), None, None)?;
+        let attn_out = self.attn.forward_rope2d(&h_msa, rope2d, grid_h, grid_w)?;
         let attn_gated = AdaLNZero::gate(&attn_out, &m.gate_msa)?;
         let x = match_dtype(x, attn_gated.dtype())?.add(&attn_gated)?;
 
@@ -155,15 +273,49 @@ impl DiTBlock {
 
         Ok(x)
     }
+
+    pub(super) fn forward_streams_projected(
+        &self,
+        streams: &Tensor,
+        m: folo_nn::AdaLNZeroMod,
+        rope2d: &RoPE2d,
+        grid_h: usize,
+        grid_w: usize,
+    ) -> Result<Tensor> {
+        let (Some(mhc_attn), Some(mhc_mlp)) = (&self.mhc_attn, &self.mhc_mlp) else {
+            return Err(WorldError::Invalid("DiTBlock::forward_streams requires mhc_streams >= 2".into()));
+        };
+        let streams = mhc_attn.forward_tokens(streams, |x_in| {
+            let h_msa = self.norm1.forward_adaln(x_in, Some(&m.scale_msa), Some(&m.shift_msa))?;
+            let attn_out =
+                self.attn.forward_rope2d(&h_msa, rope2d, grid_h, grid_w).map_err(world_to_nn_err)?;
+            AdaLNZero::gate(&attn_out, &m.gate_msa)
+        })?;
+        let streams = mhc_mlp.forward_tokens(&streams, |x_in| {
+            let h_mlp = self.norm2.forward_adaln(x_in, Some(&m.scale_mlp), Some(&m.shift_mlp))?;
+            let ffn_out = self.ffn.forward(&h_mlp).map_err(world_to_nn_err)?;
+            AdaLNZero::gate(&ffn_out, &m.gate_mlp)
+        })?;
+        Ok(streams)
+    }
 }
 
 impl Module for DiTBlock {
     fn visit_children(&self, f: &mut dyn FnMut(&str, &dyn Module)) {
         f("adaln", &self.adaln);
         f("norm1", &self.norm1);
-        f("attn", &self.attn);
+        match &self.attn {
+            DiTAttention::Standard(a) => f("attn", a),
+            DiTAttention::Differential(a) => f("attn", a),
+        }
         f("norm2", &self.norm2);
         f("ffn", &self.ffn);
+        if let Some(mhc) = &self.mhc_attn {
+            f("mhc_attn", mhc);
+        }
+        if let Some(mhc) = &self.mhc_mlp {
+            f("mhc_mlp", mhc);
+        }
     }
 }
 
@@ -226,6 +378,19 @@ fn validate_tokens_cond(tokens: &Tensor, cond: &Tensor, op: &str) -> Result<()> 
     })?;
     if bt != bc {
         return Err(WorldError::Invalid(format!("{op}: batch mismatch (tokens {bt}, cond {bc})")));
+    }
+    Ok(())
+}
+
+fn validate_streams_cond(streams: &Tensor, cond: &Tensor, op: &str) -> Result<()> {
+    let (bs, _, _, _) = streams.dims4().map_err(|_| {
+        WorldError::Invalid(format!("{op}: expected [B, S, N, D] streams, got {:?}", streams.dims()))
+    })?;
+    let (bc, _) = cond.dims2().map_err(|_| {
+        WorldError::Invalid(format!("{op}: expected [B, cond_dim] cond, got {:?}", cond.dims()))
+    })?;
+    if bs != bc {
+        return Err(WorldError::Invalid(format!("{op}: batch mismatch (streams {bs}, cond {bc})")));
     }
     Ok(())
 }

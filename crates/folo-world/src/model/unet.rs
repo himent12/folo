@@ -8,7 +8,7 @@ use folo_nn::{Conv2d, Conv2dConfig, FiLM, Forward, GroupNorm, Module, RoPE2d, ch
 
 use super::blocks::{AdaGnResBlock, BottleneckAttnBlock, CondEmbed, RewardDoneHead};
 use super::{
-    BlockRopePair, BottleneckMemory, VelocityOutput, VelocityRequest, WorldModel, match_dtype,
+    BlockRopePair, BottleneckMemory, VelocityOutput, VelocityRequest, WorldModel, fused_ops, match_dtype,
     prepare_spatial_memory_input, validate_xt_and_context, world_to_nn_err, zero_conv2d,
 };
 use crate::codec::move_module_to;
@@ -395,7 +395,8 @@ impl FlowWorldModel {
         }
 
         let (scale, shift) = req.film(&self.out_film, &cond)?;
-        let feat = self.out_norm.forward_film_act(&feat, Some(&scale), Some(&shift), NormAct::Gelu)?;
+        let feat =
+            fused_ops::group_norm_film_act(&self.out_norm, &feat, Some(&scale), Some(&shift), NormAct::Gelu)?;
         let (reward, done_logits) = match self.reward_done_head.as_ref().filter(|_| req.need_heads) {
             Some(head) => req.heads(|start| {
                 let out_tap = (self.format_spec >= crate::io::WORLD_FORMAT_SPEC)
