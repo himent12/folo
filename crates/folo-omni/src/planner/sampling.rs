@@ -208,19 +208,132 @@ fn sample_discrete_exp(probs: &[Vec<f32>], n_exp: usize, rng: &mut Rng) -> Vec<V
     seqs
 }
 
+/// First 64 prime bases for low-discrepancy Halton radical-inverse sampling.
+const FIRST_PRIMES: [u32; 64] = [
+    2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43, 47, 53, 59, 61, 67, 71, 73, 79, 83, 89, 97, 101, 103,
+    107, 109, 113, 127, 131, 137, 139, 149, 151, 157, 163, 167, 173, 179, 181, 191, 193, 197, 199, 211, 223,
+    227, 229, 233, 239, 241, 251, 257, 263, 269, 271, 277, 281, 283, 293, 307, 311,
+];
+
+fn is_prime_u32(n: u32) -> bool {
+    if n < 2 {
+        return false;
+    }
+    if n.is_multiple_of(2) {
+        return n == 2;
+    }
+    let mut d = 3u32;
+    while d.saturating_mul(d) <= n {
+        if n.is_multiple_of(d) {
+            return false;
+        }
+        d += 2;
+    }
+    true
+}
+
+fn halton_primes(count: usize) -> Vec<u32> {
+    let mut primes = Vec::with_capacity(count);
+    let pre = count.min(FIRST_PRIMES.len());
+    primes.extend_from_slice(&FIRST_PRIMES[..pre]);
+    let mut cand = FIRST_PRIMES[FIRST_PRIMES.len() - 1] + 2;
+    while primes.len() < count {
+        if is_prime_u32(cand) {
+            primes.push(cand);
+        }
+        cand += 2;
+    }
+    primes
+}
+
+/// Van der Corput radical inverse `phi_base(index)` in `[0, 1)` for 1-based `index` and prime `base`.
+#[inline]
+pub(crate) fn radical_inverse(mut index: usize, base: u32) -> f64 {
+    let b = base as usize;
+    let inv_b = 1.0 / (b as f64);
+    let mut factor = inv_b;
+    let mut result = 0.0f64;
+    while index > 0 {
+        result += (index % b) as f64 * factor;
+        index /= b;
+        factor *= inv_b;
+    }
+    result
+}
+
+/// Peter J. Acklam's rational minimax approximation to the inverse standard normal CDF `Phi^{-1}(p)`
+/// (max relative error `< 1.15e-9` across `(0, 1)`, strictly monotone, exact odd symmetry, zero `libm`).
+pub(crate) fn inv_norm_cdf(p: f64) -> f64 {
+    const A: [f64; 6] = [
+        -3.969_683_028_665_376e1,
+        2.209_460_984_245_205e2,
+        -2.759_285_104_469_687e2,
+        1.383_577_518_672_69e2,
+        -3.066_479_806_614_716e1,
+        2.506_628_277_459_239e0,
+    ];
+    const B: [f64; 5] = [
+        -5.447_609_879_822_406e1,
+        1.615_858_368_580_409e2,
+        -1.556_989_798_598_866e2,
+        6.680_131_188_771_972e1,
+        -1.328_068_155_288_572e1,
+    ];
+    const C: [f64; 6] = [
+        -7.784_894_002_430_293e-3,
+        -3.223_964_580_411_365e-1,
+        -2.400_758_277_161_838e0,
+        -2.549_732_539_343_734e0,
+        4.374_664_141_464_968e0,
+        2.938_163_982_698_783e0,
+    ];
+    const D: [f64; 4] = [
+        7.784_695_709_041_462e-3,
+        3.224_671_290_700_398e-1,
+        2.445_134_137_142_996e0,
+        3.754_408_661_907_416e0,
+    ];
+    const P_LOW: f64 = 0.02425;
+    const P_HIGH: f64 = 1.0 - P_LOW;
+
+    let pc = p.clamp(1e-15, 1.0 - 1e-15);
+    if pc < P_LOW {
+        let q = (-2.0 * pc.ln()).sqrt();
+        (((((C[0] * q + C[1]) * q + C[2]) * q + C[3]) * q + C[4]) * q + C[5])
+            / ((((D[0] * q + D[1]) * q + D[2]) * q + D[3]) * q + 1.0)
+    } else if pc <= P_HIGH {
+        let q = pc - 0.5;
+        let r = q * q;
+        (((((A[0] * r + A[1]) * r + A[2]) * r + A[3]) * r + A[4]) * r + A[5]) * q
+            / (((((B[0] * r + B[1]) * r + B[2]) * r + B[3]) * r + B[4]) * r + 1.0)
+    } else {
+        let q = (-2.0 * (1.0 - pc).ln()).sqrt();
+        -(((((C[0] * q + C[1]) * q + C[2]) * q + C[3]) * q + C[4]) * q + C[5])
+            / ((((D[0] * q + D[1]) * q + D[2]) * q + D[3]) * q + 1.0)
+    }
+}
+
 fn sample_continuous_exp(
     means: &[Vec<f32>],
     std_at: impl Fn(usize, usize) -> f32,
     low: &[f32],
     high: &[f32],
     n_exp: usize,
+    qmc_sampling: bool,
     rng: &mut Rng,
 ) -> Vec<Vec<Action>> {
     let dim = low.len();
     let mut seqs = Vec::with_capacity(n_exp);
-    if n_exp > 0 {
-        seqs.push(means.iter().map(|m| Action::Continuous(m.clone())).collect());
-        for _ in 1..n_exp {
+    if n_exp == 0 {
+        return seqs;
+    }
+    seqs.push(means.iter().map(|m| Action::Continuous(m.clone())).collect());
+    let num_perturbed = n_exp - 1;
+    if num_perturbed == 0 {
+        return seqs;
+    }
+    if !qmc_sampling {
+        for _ in 0..num_perturbed {
             seqs.push(
                 means
                     .iter()
@@ -239,6 +352,36 @@ fn sample_continuous_exp(
                     .collect(),
             );
         }
+        return seqs;
+    }
+
+    // Randomized Quasi-Monte-Carlo (Cranley-Patterson shifted Halton + Acklam inverse-normal):
+    // every coordinate marginally obeys N(mean, std^2) while jointly forming a low-discrepancy net.
+    let total_dim = means.len().saturating_mul(dim);
+    let primes = halton_primes(total_dim);
+    let shifts: Vec<f64> = (0..total_dim).map(|_| f64::from(rng.uniform(0.0, 1.0))).collect();
+    for k in 0..num_perturbed {
+        let halton_idx = k + 1;
+        seqs.push(
+            means
+                .iter()
+                .enumerate()
+                .map(|(t, m)| {
+                    Action::Continuous(
+                        (0..dim)
+                            .map(|d| {
+                                let j = t * dim + d;
+                                let raw = radical_inverse(halton_idx, primes[j]) + shifts[j];
+                                let u = (raw - raw.floor()).clamp(1e-12, 1.0 - 1e-12);
+                                let z = inv_norm_cdf(u);
+                                let v = f64::from(m[d]) + f64::from(std_at(t, d)) * z;
+                                (v as f32).clamp(low[d], high[d])
+                            })
+                            .collect(),
+                    )
+                })
+                .collect(),
+        );
     }
     seqs
 }
@@ -469,11 +612,12 @@ pub(crate) fn plan_cem<M: OmniModel>(
                 init_continuous_means(prev, horizon, dim, low, high),
                 vec![vec![pcfg.init_std; dim]; horizon],
             );
+            let qmc = config.qmc_sampling;
             let run = ctx.run(
                 false,
                 &mut state,
                 |(means, stds), _, n_exp, rng| {
-                    sample_continuous_exp(means, |t, d| stds[t][d], low, high, n_exp, rng)
+                    sample_continuous_exp(means, |t, d| stds[t][d], low, high, n_exp, qmc, rng)
                 },
                 |(means, stds), _, sequences, returns| {
                     let order = sort_returns_desc(returns);
@@ -583,12 +727,13 @@ pub(crate) fn plan_mppi<M: OmniModel>(
                 _ => None,
             };
             let mut nominal = init_continuous_means(prev, horizon, dim, low, high);
+            let qmc = config.qmc_sampling;
             let run = ctx.run(
                 true,
                 &mut nominal,
                 |nominal, iter, n_exp, rng| {
                     let sigma = (pcfg.init_std * 0.7_f32.powi(iter as i32)).max(pcfg.min_std);
-                    sample_continuous_exp(nominal, |_, _| sigma, low, high, n_exp, rng)
+                    sample_continuous_exp(nominal, |_, _| sigma, low, high, n_exp, qmc, rng)
                 },
                 |nominal, _, sequences, returns| {
                     let weights = softmax_importance_weights(returns, pcfg.temperature);
@@ -670,4 +815,103 @@ pub(crate) fn plan_mppi<M: OmniModel>(
         config,
     )?;
     Ok((res, ws))
+}
+
+#[cfg(test)]
+mod tests {
+    use folo_core::rng::Rng;
+    use folo_data::world::Action;
+
+    use super::{halton_primes, inv_norm_cdf, radical_inverse, sample_continuous_exp};
+
+    #[test]
+    fn halton_radical_inverse_and_acklam_inv_norm_cdf_accuracy() {
+        let primes = halton_primes(70);
+        assert_eq!(&primes[..6], &[2, 3, 5, 7, 11, 13]);
+        assert_eq!(primes[64], 313);
+        assert_eq!(primes[69], 349);
+
+        // Exact Van der Corput base-2 and base-3 sequences.
+        let b2: Vec<f64> = (1..=7).map(|k| radical_inverse(k, 2)).collect();
+        let want2 = [0.5, 0.25, 0.75, 0.125, 0.625, 0.375, 0.875];
+        for (a, b) in b2.into_iter().zip(want2) {
+            assert!((a - b).abs() < 1e-15);
+        }
+        let b3: Vec<f64> = (1..=5).map(|k| radical_inverse(k, 3)).collect();
+        let want3 = [1.0 / 3.0, 2.0 / 3.0, 1.0 / 9.0, 4.0 / 9.0, 7.0 / 9.0];
+        for (a, b) in b3.into_iter().zip(want3) {
+            assert!((a - b).abs() < 1e-15);
+        }
+
+        // Exact odd symmetry & reference standard normal quantiles (< 1e-8).
+        assert_eq!(inv_norm_cdf(0.5), 0.0);
+        for &(p, want) in &[
+            (0.001, -3.090_232_306_167_813),
+            (0.022_750_131_948_179_21, -2.0),
+            (0.02425, -1.972_961_051_311_884_5),
+            (0.158_655_253_931_457_07, -1.0),
+            (0.841_344_746_068_542_9, 1.0),
+            (0.977_249_868_051_820_8, 2.0),
+            (0.998_650_101_968_369_9, 3.0),
+            (0.999, 3.090_232_306_167_813),
+        ] {
+            let got = inv_norm_cdf(p);
+            assert!((got - want).abs() < 1e-8, "p={p}: got={got} want={want}");
+            let sym = inv_norm_cdf(1.0 - p);
+            assert!((got + sym).abs() < 1e-8, "odd symmetry failed at p={p}: {got} vs {sym}");
+        }
+    }
+
+    #[test]
+    fn qmc_halton_cuts_monte_carlo_variance_at_same_budget() {
+        // Evaluate a smooth 4-D continuous control quadratic objective over H=2, D=2 at fixed N=64
+        // samples across 128 independent RNG seeds and verify QMC slashes estimator variance.
+        let means = vec![vec![0.0f32, 0.0], vec![0.0, 0.0]];
+        let low = [-4.0f32, -4.0];
+        let high = [4.0f32, 4.0];
+        let target = [0.6f64, -0.4, -0.3, 0.5];
+        let eval_seq = |seq: &[Action]| -> f64 {
+            let mut cost = 0.0f64;
+            for (t, act) in seq.iter().enumerate() {
+                if let Action::Continuous(v) = act {
+                    for d in 0..2 {
+                        let diff = f64::from(v[d]) - target[t * 2 + d];
+                        cost += diff * diff;
+                    }
+                }
+            }
+            (-0.5 * cost).exp()
+        };
+
+        let trials = 128usize;
+        let budget = 65usize; // 1 nominal + 64 perturbed samples
+        let mut mc_means = Vec::with_capacity(trials);
+        let mut qmc_means = Vec::with_capacity(trials);
+        for s in 0..trials {
+            let mut r_mc = Rng::seed(10_000 + s as u64);
+            let mut r_qmc = Rng::seed(10_000 + s as u64);
+            let mc_seqs = sample_continuous_exp(&means, |_, _| 0.8, &low, &high, budget, false, &mut r_mc);
+            let qmc_seqs = sample_continuous_exp(&means, |_, _| 0.8, &low, &high, budget, true, &mut r_qmc);
+            // Skip index 0 (identical nominal mean) when measuring perturbation estimator variance.
+            let m_mc: f64 = mc_seqs[1..].iter().map(|s| eval_seq(s)).sum::<f64>() / (budget - 1) as f64;
+            let m_qmc: f64 = qmc_seqs[1..].iter().map(|s| eval_seq(s)).sum::<f64>() / (budget - 1) as f64;
+            mc_means.push(m_mc);
+            qmc_means.push(m_qmc);
+        }
+        let stats = |xs: &[f64]| -> (f64, f64) {
+            let mu = xs.iter().sum::<f64>() / xs.len() as f64;
+            let var = xs.iter().map(|&x| (x - mu) * (x - mu)).sum::<f64>() / xs.len() as f64;
+            (mu, var)
+        };
+        let (mu_mc, var_mc) = stats(&mc_means);
+        let (mu_qmc, var_qmc) = stats(&qmc_means);
+        assert!(
+            (mu_mc - mu_qmc).abs() < 0.02,
+            "randomized QMC must remain unbiased: mu_mc={mu_mc:.5} vs mu_qmc={mu_qmc:.5}"
+        );
+        assert!(
+            var_qmc < var_mc * 0.4,
+            "expected QMC Halton to cut Monte-Carlo variance >2.5x: var_qmc={var_qmc:.6e} vs var_mc={var_mc:.6e}"
+        );
+    }
 }

@@ -39,6 +39,9 @@ pub const MAX_GRID_HW: usize = 4096;
 /// Maximum discrete action count or continuous action dimension (`action.size()`).
 pub const MAX_ACTION_SIZE: usize = 65_536;
 
+/// Maximum bidirectional perception ↔ causal-dynamics equilibrium bridge iterations (`bridge_loops`).
+pub const MAX_BRIDGE_LOOPS: usize = 8;
+
 /// Architecture hyperparameters for one [`OmniScale`] preset.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct OmniScaleSpec {
@@ -229,6 +232,12 @@ fn is_false(v: &bool) -> bool {
 fn is_zero_usize(v: &usize) -> bool {
     *v == 0
 }
+fn default_bridge_loops() -> usize {
+    1
+}
+fn is_default_bridge_loops(v: &usize) -> bool {
+    *v <= 1
+}
 
 /// Complete serialisable configuration of [`crate::FoloOmniModel`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -280,6 +289,12 @@ pub struct OmniModelConfig {
     pub normalize_scene_prior: bool,
     /// Enable World → Vision `PredictiveFusionGate` blending world priors into neck features.
     pub predictive_fusion: bool,
+    /// Number of damped bidirectional perception ↔ causal-dynamics equilibrium bridge iterations
+    /// (`1` = bit-exact single-pass legacy behavior; `2..=MAX_BRIDGE_LOOPS` refines neck features
+    /// iteratively via `ObjectPriorInjector -> causal dynamics bottleneck -> FuturePyramidAdapter ->
+    /// PredictiveFusionGate` with zero extra parameters). Omitted on serialization when `<= 1`.
+    #[serde(default = "default_bridge_loops", skip_serializing_if = "is_default_bridge_loops")]
+    pub bridge_loops: usize,
     /// Enable the optional causal `ActionPriorHead` predicting the next action distribution from
     /// shared perception features, optional spatial memory, and past-only action history (`0..L-1`).
     #[serde(default, skip_serializing_if = "is_false")]
@@ -335,6 +350,7 @@ impl Default for OmniModelConfig {
             object_prior: true,
             normalize_scene_prior: false,
             predictive_fusion: true,
+            bridge_loops: 1,
             action_prior_head: false,
             latent_channels: 3,
             latent_space: false,
@@ -393,6 +409,8 @@ impl OmniModelConfig {
         with_normalize_scene_prior(normalize_scene_prior: bool);
         /// Enable or disable World → Vision `PredictiveFusionGate`.
         with_predictive_fusion(predictive_fusion: bool);
+        /// Set bidirectional perception ↔ causal-dynamics equilibrium bridge loops (`1` = legacy, `2..=8` = looped).
+        with_bridge_loops(bridge_loops: usize);
         /// Enable or disable the optional causal `ActionPriorHead`.
         with_action_prior_head(action_prior_head: bool);
         /// Set maximum training context noise `tau_max` in `[0.0, 1.0]`.
@@ -487,6 +505,7 @@ impl OmniModelConfig {
             && self.object_prior == other.object_prior
             && self.normalize_scene_prior == other.normalize_scene_prior
             && self.predictive_fusion == other.predictive_fusion
+            && self.bridge_loops == other.bridge_loops
             && self.action_prior_head == other.action_prior_head
             && self.latent_channels == other.latent_channels
             && self.latent_space == other.latent_space
@@ -687,6 +706,14 @@ impl OmniModelConfig {
             ensure_omni!(
                 self.memory_channels > 0 && self.object_prior,
                 "{C}: memory_object_gating requires memory_channels > 0 and object_prior = true"
+            );
+        }
+        check_range_usize(C, "bridge_loops", self.bridge_loops, 1, MAX_BRIDGE_LOOPS)?;
+        if self.bridge_loops > 1 {
+            ensure_omni!(
+                self.object_prior && self.predictive_fusion,
+                "{C}: bridge_loops ({}) > 1 requires both object_prior = true and predictive_fusion = true",
+                self.bridge_loops
             );
         }
         Ok(())

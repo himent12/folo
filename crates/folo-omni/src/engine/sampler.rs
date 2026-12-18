@@ -7,7 +7,7 @@ use folo_world::sampler::{OdeEndpoint, trajectory_midpoint};
 use folo_world::{OdeSolver, SampleConfig, WorldActionConfig};
 
 use crate::error::{OmniError, Result, ensure_omni};
-use crate::model::dynamics::PreparedOdeCond;
+use crate::model::dynamics::{OdePairMode, PreparedOdeCond, midpoint_two_lanes};
 use crate::model::{FuturePyramid, OmniPerceptionContext, OmniVelocityOutput, PreparedObjectPrior};
 
 use super::helpers::{extract_perception_context_for_model, tile_batch};
@@ -15,6 +15,29 @@ use super::{OmniModel, cast_dtype};
 
 const FUTURE_PYRAMID_MAX_T: f32 = 0.5;
 const FUTURE_PYRAMID_T_EPS: f32 = 1e-6;
+/// Maximum dynamics operating spatial area (`H_op * W_op`) eligible for two-lane opposite-noise
+/// GPU batching (`512x512`, covering `320x96`, `640x192`, `512x288`, `640x384`, and latent `d4` HD).
+const MAX_PAIRED_ANTITHETIC_PIXELS: usize = 512 * 512;
+/// Maximum ODE step count eligible for two-lane opposite-noise GPU batching (matching `folo-world`).
+const MAX_PAIRED_ANTITHETIC_STEPS: usize = 8;
+
+#[inline]
+fn can_use_paired_antithetic(
+    cfg: &SampleConfig,
+    is_cfg: bool,
+    b: usize,
+    hw: [usize; 2],
+    device: Device,
+) -> bool {
+    cfg!(not(target_arch = "wasm32"))
+        && cfg.antithetic_mean
+        && !is_cfg
+        && b == 1
+        && device.is_gpu()
+        && !is_grad_enabled()
+        && cfg.num_steps <= MAX_PAIRED_ANTITHETIC_STEPS
+        && hw[0].saturating_mul(hw[1]) <= MAX_PAIRED_ANTITHETIC_PIXELS
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum EvalStage {
@@ -215,33 +238,60 @@ fn sample_next_frame_omni_cached_opts<M: OmniModel + ?Sized>(
     let world_cfg = model.config();
     let want_grounding = compute_reward_done && omni.dynamics.has_reward_done();
 
+    let tau_val = if cfg.context_noise_level == 0.0 { 0.0 } else { cfg.context_noise_level };
+    let maybe_refine = |ctx_in: &OmniPerceptionContext,
+                        ctx_frames: &Tensor,
+                        act_in: &Tensor,
+                        mem_in: Option<&Tensor>|
+     -> Result<Option<OmniPerceptionContext>> {
+        if omni.config().bridge_loops <= 1 {
+            return Ok(None);
+        }
+        let b_eff = ctx_frames.dims4()?.0;
+        let tau_t = Tensor::full_with([b_eff], tau_val as f64, ctx_frames.dtype(), ctx_frames.device())?;
+        crate::model::bridge::refine_ctx_for_dynamics(omni, ctx_in, ctx_frames, &tau_t, act_in, mem_in)
+    };
     let (prepared_prior, next_prev_n3) = if omni.object_prior.is_some() {
         match cached_ctx {
-            Some(c) => (
-                omni.prepare_object_prior(c, want_grounding)?,
-                (world_cfg.context_len >= 2).then(|| c.n3.clone()),
-            ),
+            Some(c) => {
+                let refined = maybe_refine(c, context, action, memory)?;
+                let eff = refined.as_ref().unwrap_or(c);
+                (
+                    omni.prepare_object_prior(eff, want_grounding)?,
+                    (world_cfg.context_len >= 2).then(|| c.n3.clone()),
+                )
+            }
             None if broadcast_root && b > 1 => {
                 let ctx_1 = context.narrow(0, 0, 1)?;
                 let pn3_1 = prev_n3.map(|p| p.narrow(0, 0, 1)).transpose()?;
                 let pctx_1 = extract_perception_context_for_model(model, &ctx_1, pn3_1.as_ref())?;
-                let prior_1 = omni.prepare_object_prior(&pctx_1, want_grounding)?;
                 let np3 = (world_cfg.context_len >= 2).then(|| tile_batch(&pctx_1.n3, b)).transpose()?;
-                drop(pctx_1);
-                let tiled_prior = prior_1
-                    .map(|p| -> Result<PreparedObjectPrior> {
-                        Ok(PreparedObjectPrior {
-                            spatial: tile_batch(&p.spatial, b)?,
-                            cond: tile_batch(&p.cond, b)?,
-                            grounding: p.grounding.as_ref().map(|g| tile_batch(g, b)).transpose()?,
+                let tiled_prior = if omni.config().bridge_loops > 1 {
+                    let pctx_b = pctx_1.try_map(|t| tile_batch(t, b))?;
+                    drop(pctx_1);
+                    let refined_b = maybe_refine(&pctx_b, context, action, memory)?;
+                    let eff_b = refined_b.as_ref().unwrap_or(&pctx_b);
+                    omni.prepare_object_prior(eff_b, want_grounding)?
+                } else {
+                    let prior_1 = omni.prepare_object_prior(&pctx_1, want_grounding)?;
+                    drop(pctx_1);
+                    prior_1
+                        .map(|p| -> Result<PreparedObjectPrior> {
+                            Ok(PreparedObjectPrior {
+                                spatial: tile_batch(&p.spatial, b)?,
+                                cond: tile_batch(&p.cond, b)?,
+                                grounding: p.grounding.as_ref().map(|g| tile_batch(g, b)).transpose()?,
+                            })
                         })
-                    })
-                    .transpose()?;
+                        .transpose()?
+                };
                 (tiled_prior, np3)
             }
             None => {
                 let pctx = extract_perception_context_for_model(model, context, prev_n3)?;
-                let prior = omni.prepare_object_prior(&pctx, want_grounding)?;
+                let refined = maybe_refine(&pctx, context, action, memory)?;
+                let eff = refined.as_ref().unwrap_or(&pctx);
+                let prior = omni.prepare_object_prior(eff, want_grounding)?;
                 (prior, (world_cfg.context_len >= 2).then_some(pctx.n3))
             }
         }
@@ -320,6 +370,7 @@ pub(crate) fn sample_next_frame_omni_prepared_opts<M: OmniModel + ?Sized>(
     allow_cfg: bool,
 ) -> Result<OmniSampleOutput> {
     let b = validate_sampler_inputs(model, context, z0, cfg)?;
+    let (_, _, hz, wz) = z0.dims4()?;
     let codec = model.codec();
     let world_cfg = model.config();
     let omni = model.omni_model();
@@ -327,6 +378,14 @@ pub(crate) fn sample_next_frame_omni_prepared_opts<M: OmniModel + ?Sized>(
     let dtype = z0.dtype();
     let tau_val = if cfg.context_noise_level == 0.0 { 0.0 } else { cfg.context_noise_level };
     let is_cfg = allow_cfg && cfg.uses_cfg();
+    let paired_antithetic = can_use_paired_antithetic(cfg, is_cfg, b, [hz, wz], device);
+    let pair_mode = if is_cfg {
+        OdePairMode::Cfg
+    } else if paired_antithetic {
+        OdePairMode::Antithetic
+    } else {
+        OdePairMode::Single
+    };
     let rescale_consts = (is_cfg && cfg.cfg_rescale > 0.0)
         .then(|| -> Result<CfgRescaleConsts> {
             Ok(CfgRescaleConsts {
@@ -340,7 +399,7 @@ pub(crate) fn sample_next_frame_omni_prepared_opts<M: OmniModel + ?Sized>(
         let action_2b =
             is_cfg.then(|| make_cfg_action_pair(&world_cfg.action, b, action, dtype, device)).transpose()?;
         let eff_action = action_2b.as_ref().unwrap_or(action);
-        let hoist_in_conv = device.is_gpu() && (is_cfg || ode_eval_count(cfg) > 1);
+        let hoist_in_conv = device.is_gpu() && (pair_mode.is_paired() || ode_eval_count(cfg) > 1);
         let (prior_spatial, prior_cond, grounding) = match prepared_prior {
             Some(p) => (Some(&p.spatial), Some(&p.cond), p.grounding.as_ref()),
             None => (None, None, None),
@@ -352,7 +411,7 @@ pub(crate) fn sample_next_frame_omni_prepared_opts<M: OmniModel + ?Sized>(
             dtype,
             device,
             b,
-            is_cfg,
+            pair_mode,
             hoist_in_conv,
             memory,
             prior_spatial,
@@ -397,22 +456,32 @@ pub(crate) fn sample_next_frame_omni_prepared_opts<M: OmniModel + ?Sized>(
             eval_velocity_omni(omni, &eval_state, x_in, t, cfg.cfg_scale, cfg.cfg_rescale, emit_f, rd, mem)
         })
     };
-    let (mut endpoint, mut future_pyramid) = solve(z0)?;
-    if cfg.antithetic_mean {
-        let (other, pyramid) = solve(&z0.mul_scalar(-1.)?)?;
-        endpoint = endpoint.midpoint(other)?;
-        future_pyramid = match (future_pyramid, pyramid) {
-            (Some(a), Some(b)) => Some(FuturePyramid {
-                f3: trajectory_midpoint(&a.f3, &b.f3)?,
-                f4: trajectory_midpoint(&a.f4, &b.f4)?,
-                f5: trajectory_midpoint(&a.f5, &b.f5)?,
-            }),
-            (None, None) => None,
-            _ => {
-                return Err(OmniError::Invalid("antithetic trajectories disagree on future features".into()));
-            }
-        };
-    }
+    let (endpoint, future_pyramid) = if paired_antithetic {
+        let start = Tensor::cat(&[z0.clone(), z0.mul_scalar(-1.0)?], 0)?;
+        let (mut ep, fp) = solve(&start)?;
+        ep.raw_frame = midpoint_two_lanes(&ep.raw_frame)?;
+        (ep, fp)
+    } else {
+        let (mut ep, mut fp) = solve(z0)?;
+        if cfg.antithetic_mean {
+            let (other, pyramid) = solve(&z0.mul_scalar(-1.0)?)?;
+            ep = ep.midpoint(other)?;
+            fp = match (fp, pyramid) {
+                (Some(a), Some(b)) => Some(FuturePyramid {
+                    f3: trajectory_midpoint(&a.f3, &b.f3)?,
+                    f4: trajectory_midpoint(&a.f4, &b.f4)?,
+                    f5: trajectory_midpoint(&a.f5, &b.f5)?,
+                }),
+                (None, None) => None,
+                _ => {
+                    return Err(OmniError::Invalid(
+                        "antithetic trajectories disagree on future features".into(),
+                    ));
+                }
+            };
+        }
+        (ep, fp)
+    };
     let out = endpoint.finish(cfg, context, codec.is_pixel_identity())?;
     Ok(OmniSampleOutput {
         frame: out.frame,
@@ -572,8 +641,9 @@ fn eval_velocity_omni(
 ) -> Result<OmniVelocityOutput> {
     match state {
         OdeEvalState::Hoisted { prepared, rescale_consts } => {
+            let is_cfg = prepared.pair_mode == OdePairMode::Cfg;
             let x_2b;
-            let x_in = if prepared.is_cfg {
+            let x_in = if is_cfg {
                 x_2b = Tensor::cat(&[x.clone(), x.clone()], 0)?;
                 &x_2b
             } else {
@@ -588,13 +658,22 @@ fn eval_velocity_omni(
                 emit_future,
             )?;
             let future_pyramid = emit_future
-                .then(|| {
+                .then(|| -> Result<FuturePyramid> {
                     let d3 = dyn_out.d3_cond.as_ref().expect("d3_cond when emit_future");
                     let cond = dyn_out.cond_eff_cond.as_ref().expect("cond_eff_cond when emit_future");
-                    omni.future_adapter.forward(d3, cond)
+                    let fp = omni.future_adapter.forward(d3, cond)?;
+                    if prepared.pair_mode == OdePairMode::Antithetic {
+                        Ok(FuturePyramid {
+                            f3: midpoint_two_lanes(&fp.f3)?,
+                            f4: midpoint_two_lanes(&fp.f4)?,
+                            f5: midpoint_two_lanes(&fp.f5)?,
+                        })
+                    } else {
+                        Ok(fp)
+                    }
                 })
                 .transpose()?;
-            let velocity = if prepared.is_cfg {
+            let velocity = if is_cfg {
                 apply_cfg_guidance(
                     &dyn_out.velocity,
                     prepared.cond_batch,

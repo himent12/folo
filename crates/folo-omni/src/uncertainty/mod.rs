@@ -7,12 +7,15 @@
 //!   once and computing latent dispersion, [`crate::FuturePyramid`] dispersion, reward standard
 //!   deviation, predictive terminal entropy, and BALD mutual information.
 //! - [`forecast`]: causal box refinement for a sequence of anticipated detections.
+//! - [`kalman_fusion`]: precision-weighted Gaussian information-filter (Kalman / Wasserstein)
+//!   temporal box fusion with 4-DOF Mahalanobis chi-squared gating.
 //! - [`calibration`]: pure-Rust temperature scaling, exponential horizon reliability decay fitting,
 //!   finite-sample split-conformal quantiles, and 4-side DFL box uncertainty.
 
 pub mod calibration;
 pub mod ensemble;
 pub mod forecast;
+pub mod kalman_fusion;
 pub mod surprise;
 
 use folo_api::OmniUncertaintySummary;
@@ -27,6 +30,11 @@ pub use calibration::{
 };
 pub use ensemble::{OmniEnsembleOutput, binary_entropy_and_bald_mi, sample_next_frame_omni_ensemble};
 pub use forecast::ForecastBoxFilter;
+pub use kalman_fusion::{
+    CHI2_4DOF_95, CHI2_4DOF_99, CHI2_4DOF_999, FusedBoxPair, FusedTemporalBox, GaussianBox,
+    KalmanBoxFusionConfig, KalmanBoxFusionOutput, TemporalFusionSource, fuse_gaussian_box_pair,
+    fuse_temporal_detections, fuse_temporal_gaussian_boxes, gaussian_box_mahalanobis_sq, gaussian_box_w2_sq,
+};
 pub use surprise::{
     DEFAULT_EMA_ALPHA, SURPRISE_EPS, SurpriseTracker, TELEMETRY_LEN, compute_surprise_and_gating,
     image_frame_energy, no_prior_uncertainty, stale_prior_uncertainty,

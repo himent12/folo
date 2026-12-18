@@ -13,7 +13,7 @@ use folo_core::{DType, NormAct, Tensor};
 use folo_nn::{Conv2d, Conv2dConfig, FiLM, Forward, GroupNorm, Module, RoPE2d};
 use folo_world::{AdaGnResBlock, BottleneckAttnBlock, CondEmbed, SpatialMemoryCell};
 
-pub(crate) use ode_hoist::PreparedOdeCond;
+pub(crate) use ode_hoist::{OdePairMode, PreparedOdeCond, midpoint_two_lanes};
 use ode_hoist::{add_broadcast_cfg, tight_leading_batch};
 pub(crate) use reward_head::ObjGrounding;
 pub use reward_head::OmniRewardDoneHead;
@@ -540,7 +540,8 @@ impl OmniDynamicsCore {
             w,
             memory,
             prior_spatial,
-            false,
+            OdePairMode::Single,
+            true,
             collect_skips,
             need_post_memory,
         )
@@ -556,10 +557,12 @@ impl OmniDynamicsCore {
         w: usize,
         memory: Option<&Tensor>,
         prior_spatial: Option<&Tensor>,
-        broadcast_prior_spatial: bool,
+        pair_mode: OdePairMode,
+        return_memory: bool,
         collect_skips: bool,
         need_post_memory: bool,
     ) -> Result<EncoderMidOutput> {
+        let broadcast_prior_spatial = pair_mode.is_paired();
         let ckpt = self.grad_checkpoint;
         let mut skips = if collect_skips { Vec::with_capacity(4) } else { Vec::new() };
         for lvl in &self.down_levels {
@@ -576,6 +579,9 @@ impl OmniDynamicsCore {
 
         let mid1 = run_adagn_res_block(&self.mid_res1, &feat, &cond_eff, ckpt)?;
         let (mid1, memory_out) = match &self.spatial_memory {
+            Some(cell) if pair_mode == OdePairMode::Antithetic => {
+                self.step_spatial_memory_antithetic(cell, &mid1, h, w, memory, prior_spatial, return_memory)?
+            }
             Some(cell) => {
                 let expected = [b, self.memory_channels, h / 8, w / 8];
                 let h_in = match memory {

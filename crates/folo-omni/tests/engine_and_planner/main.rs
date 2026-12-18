@@ -12,6 +12,7 @@ mod planner;
 mod rollout_and_temporal;
 mod sampler_and_hoist;
 mod speed_and_temporal_plans;
+mod twolane_looped_kalman;
 
 pub use common::{
     assert_bits_eq, assert_close, clone_eval_on, cont_space, disc_space, gpu, gpu_plan_lock, make_test_image,

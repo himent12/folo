@@ -32,7 +32,7 @@ pub mod rl;
 pub mod train;
 pub mod uncertainty;
 
-pub use config::{OmniModelConfig, OmniScale, OmniScaleSpec};
+pub use config::{MAX_BRIDGE_LOOPS, OmniModelConfig, OmniScale, OmniScaleSpec};
 pub use engine::{
     AnticipatedStep, AutonomousForecastMode, BatchedOmniRolloutEngine, BatchedOmniState, BatchedOmniStep,
     BatchedPriorMode, ClassHorizonConsensus, CutEvaluation, DiverseFutureConfig, DiverseFutureMetrics,
@@ -58,11 +58,12 @@ pub use io::{
     export_omni_f16, inspect_omni_meta, load_omni_weights, load_omni_weights_with_extra, save_omni_weights,
 };
 pub use model::{
-    ActionForecastSampling, ActionPriorHead, ActionPriorOutput, ConvGnSilu, FoloOmniModel, FuturePyramid,
-    FuturePyramidAdapter, GnResBlock, LatentOmniModel, MemoryWriteGate, ObjectPriorInjector, OmniBoxBranch,
-    OmniClsBranch, OmniDetectHead, OmniDynamicsCore, OmniHeadLevel, OmniNeck, OmniNeckFeatures, OmniO2oLevel,
-    OmniPerceptionContext, OmniPerceptionEncoder, OmniRewardDoneHead, OmniSppf, OmniVelocityOutput,
-    PerceptionPyramid, PredictiveFusionGate, PredictiveFusionLevel,
+    ActionForecastSampling, ActionPriorHead, ActionPriorOutput, ConvGnSilu, EquilibriumBridgeOutput,
+    FoloOmniModel, FuturePyramid, FuturePyramidAdapter, GnResBlock, LatentOmniModel, MemoryWriteGate,
+    ObjectPriorInjector, OmniBoxBranch, OmniClsBranch, OmniDetectHead, OmniDynamicsCore, OmniHeadLevel,
+    OmniNeck, OmniNeckFeatures, OmniO2oLevel, OmniPerceptionContext, OmniPerceptionEncoder,
+    OmniRewardDoneHead, OmniSppf, OmniVelocityOutput, PerceptionPyramid, PredictiveFusionGate,
+    PredictiveFusionLevel, bridge_damping_omega, damped_relax_neck,
 };
 pub use objective::{
     OmniLoss, OmniLossValues, OmniObjective, OmniObjectiveConfig, apply_current_action_dropout,
@@ -99,11 +100,14 @@ pub use train::{
     save_omni_checkpoint, transfer_from_world_or_vision, vae_fingerprint,
 };
 pub use uncertainty::{
-    CalibratedDetection, DEFAULT_EMA_ALPHA, ForecastBoxFilter, FusionReliabilityPolicy, OmniCalibration,
-    OmniEnsembleOutput, PredictiveUncertainty, SURPRISE_EPS, SurpriseTracker, TELEMETRY_LEN,
-    binary_entropy_and_bald_mi, binary_nll_at_temperature, calibrate_detections, compute_surprise_and_gating,
-    dfl_box_uncertainty, dfl_box_uncertainty_at, dfl_box_uncertainty_from_logits, fit_conformal_threshold,
-    fit_horizon_decay, fit_temperature_binary, image_frame_energy, no_prior_uncertainty,
+    CHI2_4DOF_95, CHI2_4DOF_99, CHI2_4DOF_999, CalibratedDetection, DEFAULT_EMA_ALPHA, ForecastBoxFilter,
+    FusedBoxPair, FusedTemporalBox, FusionReliabilityPolicy, GaussianBox, KalmanBoxFusionConfig,
+    KalmanBoxFusionOutput, OmniCalibration, OmniEnsembleOutput, PredictiveUncertainty, SURPRISE_EPS,
+    SurpriseTracker, TELEMETRY_LEN, TemporalFusionSource, binary_entropy_and_bald_mi,
+    binary_nll_at_temperature, calibrate_detections, compute_surprise_and_gating, dfl_box_uncertainty,
+    dfl_box_uncertainty_at, dfl_box_uncertainty_from_logits, fit_conformal_threshold, fit_horizon_decay,
+    fit_temperature_binary, fuse_gaussian_box_pair, fuse_temporal_detections, fuse_temporal_gaussian_boxes,
+    gaussian_box_mahalanobis_sq, gaussian_box_w2_sq, image_frame_energy, no_prior_uncertainty,
     sample_next_frame_omni_ensemble, stale_prior_uncertainty,
 };
 
