@@ -97,8 +97,83 @@ fn ln_stats_f64(row: &[f32], eps: f32) -> (f32, f32) {
     (m32, (1.0 / (v64 + eps as f64).sqrt()) as f32)
 }
 
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+unsafe fn sum_block_avx512(x: &[f32]) -> f32 {
+    use std::arch::x86_64::*;
+    let (chunks, rest) = x.as_chunks::<16>();
+    let mut a = _mm512_setzero_ps();
+    for c in chunks {
+        // SAFETY: `c` is `&[f32; 16]`.
+        a = _mm512_add_ps(a, unsafe { _mm512_loadu_ps(c.as_ptr()) });
+    }
+    let mut acc = [0.0f32; 16];
+    // SAFETY: `acc` holds 16 `f32` lanes.
+    unsafe { _mm512_storeu_ps(acc.as_mut_ptr(), a) };
+    for (i, &v) in rest.iter().enumerate() {
+        acc[i] += v;
+    }
+    acc.into_iter().sum()
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+unsafe fn sum_sq_diff_block_avx512(x: &[f32], mean: f32) -> f32 {
+    use std::arch::x86_64::*;
+    let (chunks, rest) = x.as_chunks::<16>();
+    let vm = _mm512_set1_ps(mean);
+    let mut a = _mm512_setzero_ps();
+    for c in chunks {
+        // SAFETY: `c` is `&[f32; 16]`.
+        let d = _mm512_sub_ps(unsafe { _mm512_loadu_ps(c.as_ptr()) }, vm);
+        a = _mm512_fmadd_ps(d, d, a);
+    }
+    let mut acc = [0.0f32; 16];
+    // SAFETY: `acc` holds 16 `f32` lanes.
+    unsafe { _mm512_storeu_ps(acc.as_mut_ptr(), a) };
+    for (i, &v) in rest.iter().enumerate() {
+        let d = v - mean;
+        acc[i] += d * d;
+    }
+    acc.into_iter().sum()
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+fn blocked_sum_avx512(row: &[f32], block: impl Fn(&[f32]) -> f32 + Sync) -> f32 {
+    if row.len() <= REDUCE_BLOCK {
+        return block(row);
+    }
+    let n_chunks = row.len().div_ceil(REDUCE_BLOCK);
+    let mut parts = vec![0.0f32; n_chunks];
+    let pp = SendPtr(parts.as_mut_ptr());
+    run_par(n_chunks, row.len() >= PAR_MIN, |c| {
+        let (s, e) = (c * REDUCE_BLOCK, ((c + 1) * REDUCE_BLOCK).min(row.len()));
+        // SAFETY: each chunk index `c` writes a distinct slot in `0..n_chunks`.
+        unsafe { *pp.ptr().add(c) = block(&row[s..e]) };
+    });
+    tree_combine(parts, |a, b| a + b).unwrap_or(0.0)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+fn ln_row_stats_avx512(row: &[f32], inv_d: f32, eps: f32) -> (f32, f32) {
+    // SAFETY: caller verified `has_avx512f()`.
+    let m = blocked_sum_avx512(row, |c| unsafe { sum_block_avx512(c) }) * inv_d;
+    // SAFETY: caller verified `has_avx512f()`.
+    let v = blocked_sum_avx512(row, |c| unsafe { sum_sq_diff_block_avx512(c, m) }) * inv_d;
+    if !m.is_finite() || !v.is_finite() || (v < 1e-30 && eps < 1e-30) {
+        return ln_stats_f64(row, eps);
+    }
+    (m, 1.0 / (v + eps).sqrt())
+}
+
 #[inline]
 fn ln_row_stats(row: &[f32], inv_d: f32, eps: f32) -> (f32, f32) {
+    #[cfg(target_arch = "x86_64")]
+    if row.len() >= 16 && super::elementwise::has_avx512f() {
+        return ln_row_stats_avx512(row, inv_d, eps);
+    }
     let m = sum_row(row) * inv_d;
     let v = sum_sq_diff_row(row, m) * inv_d;
     if !m.is_finite() || !v.is_finite() || (v < 1e-30 && eps < 1e-30) {
@@ -230,6 +305,55 @@ macro_rules! define_norm_simd {
 pub(super) use define_norm_simd;
 
 #[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+unsafe fn norm_apply_avx512_k<const LN: bool, const W: bool, const B: bool>(
+    x: *const f32,
+    y: *mut f32,
+    w: *const f32,
+    b: *const f32,
+    n: usize,
+    m: f32,
+    r: f32,
+) -> usize {
+    use std::arch::x86_64::*;
+    let (vm, vr) = (_mm512_set1_ps(m), _mm512_set1_ps(r));
+    // SAFETY: loops check `off + 16 <= n` (and `done + 8 <= n` for the 8-lane masked step);
+    // pointer validity is guaranteed by caller.
+    unsafe {
+        let mut done = crate::cpu::simd_step_2x!(n, 16, |off| {
+            let xv = _mm512_loadu_ps(x.add(off));
+            let nh = if LN { _mm512_mul_ps(_mm512_sub_ps(xv, vm), vr) } else { _mm512_mul_ps(xv, vr) };
+            let out = match (W, B) {
+                (true, true) => _mm512_fmadd_ps(nh, _mm512_loadu_ps(w.add(off)), _mm512_loadu_ps(b.add(off))),
+                (true, false) => _mm512_mul_ps(nh, _mm512_loadu_ps(w.add(off))),
+                (false, true) => _mm512_add_ps(nh, _mm512_loadu_ps(b.add(off))),
+                (false, false) => nh,
+            };
+            _mm512_storeu_ps(y.add(off), out);
+        });
+        if done + 8 <= n {
+            // Pure AVX-512F 8-lane masked step matches AVX2's 8-wide FMA on 8..15 remainders bit-for-bit.
+            const K8: __mmask16 = 0x00FF;
+            let xv = _mm512_maskz_loadu_ps(K8, x.add(done));
+            let nh = if LN { _mm512_mul_ps(_mm512_sub_ps(xv, vm), vr) } else { _mm512_mul_ps(xv, vr) };
+            let out = match (W, B) {
+                (true, true) => _mm512_fmadd_ps(
+                    nh,
+                    _mm512_maskz_loadu_ps(K8, w.add(done)),
+                    _mm512_maskz_loadu_ps(K8, b.add(done)),
+                ),
+                (true, false) => _mm512_mul_ps(nh, _mm512_maskz_loadu_ps(K8, w.add(done))),
+                (false, true) => _mm512_add_ps(nh, _mm512_maskz_loadu_ps(K8, b.add(done))),
+                (false, false) => nh,
+            };
+            _mm512_mask_storeu_ps(y.add(done), K8, out);
+            done += 8;
+        }
+        done
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
 define_norm_simd!(
     simd_avx2, 8, 2, [#[target_feature(enable = "avx2,fma")]],
     apply: norm_apply_avx2_k, sums: norm_bwd_sums_avx2_k, write: norm_bwd_write_avx2_k
@@ -254,8 +378,21 @@ fn norm_apply<const LN: bool>(
         b.map_or(std::ptr::null(), <[f32]>::as_ptr),
     );
     // SAFETY: lengths asserted above; feature detected on x86_64.
+    #[cfg(target_arch = "x86_64")]
+    let done = if n >= 16 && super::elementwise::has_avx512f() {
+        unsafe {
+            dispatch_apply_bools!(w.is_some(), b.is_some(), norm_apply_avx512_k, LN, xp, yp, wp, bp, n, m, r)
+        }
+    } else if n >= 8 && has_avx2_fma() {
+        unsafe {
+            dispatch_apply_bools!(w.is_some(), b.is_some(), norm_apply_avx2_k, LN, xp, yp, wp, bp, n, m, r)
+        }
+    } else {
+        0
+    };
+    #[cfg(not(target_arch = "x86_64"))]
     let done = super::simd_done!(
-        x86: n >= 8 && has_avx2_fma() => unsafe { dispatch_apply_bools!(w.is_some(), b.is_some(), norm_apply_avx2_k, LN, xp, yp, wp, bp, n, m, r) },
+        x86: false => 0usize,
         wasm: n >= 4 => unsafe { dispatch_apply_bools!(w.is_some(), b.is_some(), norm_apply_wasm_k, LN, xp, yp, wp, bp, n, m, r) },
     );
     for i in done..n {

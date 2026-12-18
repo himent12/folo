@@ -68,3 +68,7 @@ harness = false
 [[bench]]
 name = "conditioned"
 harness = false
+
+[[bench]]
+name = "avx512_ops"
+harness = false

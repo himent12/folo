@@ -62,6 +62,51 @@ fn update_slice_vs_scalar(op: InplaceOp, dst: &mut [f32], s: f32) {
 }
 
 #[cfg(target_arch = "x86_64")]
+mod avx512 {
+    use std::arch::x86_64::*;
+
+    use super::super::avx512_ops::{avx512_loop_inplace, avx512_loop_inplace_2};
+    use super::{InplaceOp, update_slice_vs_scalar, update_slice_vv_scalar};
+
+    #[target_feature(enable = "avx512f")]
+    pub(super) unsafe fn update_vv_avx512(op: InplaceOp, dst: &mut [f32], src: &[f32]) {
+        debug_assert_eq!(dst.len(), src.len());
+        let (dt, st) = match op {
+            InplaceOp::Add => avx512_loop_inplace_2!(dst, src, vd, vs => _mm512_add_ps(vd, vs)),
+            InplaceOp::Sub => avx512_loop_inplace_2!(dst, src, vd, vs => _mm512_sub_ps(vd, vs)),
+            InplaceOp::Mul => avx512_loop_inplace_2!(dst, src, vd, vs => _mm512_mul_ps(vd, vs)),
+            InplaceOp::Div => avx512_loop_inplace_2!(dst, src, vd, vs => _mm512_div_ps(vd, vs)),
+            InplaceOp::AddScaled(alpha) => {
+                let va = _mm512_set1_ps(alpha);
+                avx512_loop_inplace_2!(dst, src, vd, vs => _mm512_add_ps(vd, _mm512_mul_ps(va, vs)))
+            }
+        };
+        if !dt.is_empty() {
+            update_slice_vv_scalar(op, dt, st);
+        }
+    }
+
+    #[target_feature(enable = "avx512f")]
+    pub(super) unsafe fn update_vs_avx512(op: InplaceOp, dst: &mut [f32], s: f32) {
+        let vs = _mm512_set1_ps(match op {
+            InplaceOp::AddScaled(alpha) => alpha * s,
+            _ => s,
+        });
+        let dt = match op {
+            InplaceOp::Add | InplaceOp::AddScaled(_) => {
+                avx512_loop_inplace!(dst, vd => _mm512_add_ps(vd, vs))
+            }
+            InplaceOp::Sub => avx512_loop_inplace!(dst, vd => _mm512_sub_ps(vd, vs)),
+            InplaceOp::Mul => avx512_loop_inplace!(dst, vd => _mm512_mul_ps(vd, vs)),
+            InplaceOp::Div => avx512_loop_inplace!(dst, vd => _mm512_div_ps(vd, vs)),
+        };
+        if !dt.is_empty() {
+            update_slice_vs_scalar(op, dt, s);
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
 mod avx2 {
     use std::arch::x86_64::*;
 
@@ -148,6 +193,11 @@ mod wasm {
 #[inline]
 fn update_slice_vv(op: InplaceOp, dst: &mut [f32], src: &[f32]) {
     #[cfg(target_arch = "x86_64")]
+    if dst.len() >= 16 && super::avx512_ops::has_avx512f() {
+        // SAFETY: AVX-512F was detected above and `dst.len() == src.len()`.
+        return unsafe { avx512::update_vv_avx512(op, dst, src) };
+    }
+    #[cfg(target_arch = "x86_64")]
     if dst.len() >= 8 && super::simd::has_avx2() {
         // SAFETY: AVX2 was detected above and `dst.len() == src.len()`.
         return unsafe { avx2::update_vv_avx2(op, dst, src) };
@@ -161,6 +211,11 @@ fn update_slice_vv(op: InplaceOp, dst: &mut [f32], src: &[f32]) {
 
 #[inline]
 fn update_slice_vs(op: InplaceOp, dst: &mut [f32], s: f32) {
+    #[cfg(target_arch = "x86_64")]
+    if dst.len() >= 16 && super::avx512_ops::has_avx512f() {
+        // SAFETY: AVX-512F was detected above.
+        return unsafe { avx512::update_vs_avx512(op, dst, s) };
+    }
     #[cfg(target_arch = "x86_64")]
     if dst.len() >= 8 && super::simd::has_avx2() {
         // SAFETY: AVX2 was detected above.

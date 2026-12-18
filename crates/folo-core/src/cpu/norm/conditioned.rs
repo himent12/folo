@@ -74,6 +74,104 @@ fn transform(
     Tensor::from_vec(y, x.dims()).map(Some)
 }
 
+/// Single-pass 16-wide AVX-512F channel plane update: normalize, apply affine + optional FiLM, and GELU.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn group_gelu_plane_avx512<const HAS_FILM: bool>(
+    dst: &mut [f32],
+    mean: f32,
+    inv: f32,
+    gain: f32,
+    bias: f32,
+    scale: f32,
+    shift: f32,
+) {
+    use std::arch::x86_64::*;
+    let (vm, vi, vg, vb) =
+        (_mm512_set1_ps(mean), _mm512_set1_ps(inv), _mm512_set1_ps(gain), _mm512_set1_ps(bias));
+    let (vs, vt) = if HAS_FILM {
+        (_mm512_set1_ps(scale), _mm512_set1_ps(shift))
+    } else {
+        (_mm512_setzero_ps(), _mm512_setzero_ps())
+    };
+    macro_rules! eval16 {
+        ($v:expr) => {{
+            let mut z = _mm512_mul_ps(_mm512_sub_ps($v, vm), vi);
+            z = _mm512_add_ps(_mm512_mul_ps(z, vg), vb);
+            if HAS_FILM {
+                z = _mm512_add_ps(_mm512_mul_ps(z, vs), vt);
+            }
+            crate::cpu::elementwise::gelu16(z)
+        }};
+    }
+    let (n, dp, mut i) = (dst.len(), dst.as_mut_ptr(), 0usize);
+    // SAFETY: loop bounds ensure `i + 32 <= n` or `i + 16 <= n`.
+    unsafe {
+        while i + 32 <= n {
+            let r0 = eval16!(_mm512_loadu_ps(dp.add(i)));
+            let r1 = eval16!(_mm512_loadu_ps(dp.add(i + 16)));
+            _mm512_storeu_ps(dp.add(i), r0);
+            _mm512_storeu_ps(dp.add(i + 16), r1);
+            i += 32;
+        }
+        if i + 16 <= n {
+            let r0 = eval16!(_mm512_loadu_ps(dp.add(i)));
+            _mm512_storeu_ps(dp.add(i), r0);
+            i += 16;
+        }
+    }
+    let rem = n - i;
+    if rem > 0 {
+        let mut pad = [0.0f32; 16];
+        pad[..rem].copy_from_slice(&dst[i..]);
+        // SAFETY: 16-float stack pad; load completes before store.
+        unsafe {
+            let r = eval16!(_mm512_loadu_ps(pad.as_ptr()));
+            _mm512_storeu_ps(pad.as_mut_ptr(), r);
+        }
+        dst[i..].copy_from_slice(&pad[..rem]);
+    }
+}
+
+/// 16-wide AVX-512F AdaLN row update: `((out[i] - mean) * inv) * (1 + s[i]) + t[i]`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+unsafe fn adaln_row_avx512(out: &mut [f32], s: &[f32], t: &[f32], mean: f32, inv: f32) {
+    use std::arch::x86_64::*;
+    let n = out.len();
+    assert!(s.len() == n && t.len() == n);
+    let (vm, vi, one) = (_mm512_set1_ps(mean), _mm512_set1_ps(inv), _mm512_set1_ps(1.0));
+    let (dp, sp, tp) = (out.as_mut_ptr(), s.as_ptr(), t.as_ptr());
+    macro_rules! eval16 {
+        ($off:expr) => {{
+            let x = _mm512_loadu_ps(dp.add($off));
+            let sv = _mm512_add_ps(one, _mm512_loadu_ps(sp.add($off)));
+            let tv = _mm512_loadu_ps(tp.add($off));
+            _mm512_add_ps(_mm512_mul_ps(_mm512_mul_ps(_mm512_sub_ps(x, vm), vi), sv), tv)
+        }};
+    }
+    let mut i = 0usize;
+    // SAFETY: lengths asserted equal above; loop checks `i + 32 <= n` and `i + 16 <= n`.
+    unsafe {
+        while i + 32 <= n {
+            let r0 = eval16!(i);
+            let r1 = eval16!(i + 16);
+            _mm512_storeu_ps(dp.add(i), r0);
+            _mm512_storeu_ps(dp.add(i + 16), r1);
+            i += 32;
+        }
+        if i + 16 <= n {
+            let r0 = eval16!(i);
+            _mm512_storeu_ps(dp.add(i), r0);
+            i += 16;
+        }
+    }
+    for k in i..n {
+        out[k] = ((out[k] - mean) * inv) * (1. + s[k]) + t[k];
+    }
+}
+
 /// Affine GroupNorm with either both FiLM arguments or neither, then GELU.
 /// Shapes, device agreement and group divisibility have already been checked.
 pub(crate) fn group_gelu(
@@ -107,7 +205,25 @@ pub(crate) fn group_gelu(
         let [g, b] = snapshots_f32([gamma, beta], OP)?;
         (g, b, None)
     };
+    #[cfg(target_arch = "x86_64")]
+    let use_avx512 = plane >= 16 && crate::cpu::elementwise::has_avx512f();
     transform(x, &stamp, d, eps, |row, out, mean, inv| {
+        #[cfg(target_arch = "x86_64")]
+        if use_avx512 {
+            for (j, dst) in out.chunks_exact_mut(plane).enumerate() {
+                let i = row * channels + j;
+                let (gain, bias) = (g[i % c], b[i % c]);
+                // SAFETY: `use_avx512` checked `has_avx512f()`.
+                unsafe {
+                    if let Some((s, t)) = &pair {
+                        group_gelu_plane_avx512::<true>(dst, mean, inv, gain, bias, 1. + s[i], t[i]);
+                    } else {
+                        group_gelu_plane_avx512::<false>(dst, mean, inv, gain, bias, 0.0, 0.0);
+                    }
+                }
+            }
+            return;
+        }
         for (j, dst) in out.chunks_exact_mut(plane).enumerate() {
             let i = row * channels + j;
             let (gain, bias) = (g[i % c], b[i % c]);
@@ -140,10 +256,18 @@ pub(crate) fn adaln(x: &Tensor, scale: &Tensor, shift: &Tensor, eps: f32) -> Res
     }
     let Some(stamp) = generation(x) else { return Ok(None) };
     let [scale, shift] = snapshots_f32([scale, shift], "layer_norm_adaln")?;
+    #[cfg(target_arch = "x86_64")]
+    let use_avx512 = d >= 16 && crate::cpu::elementwise::has_avx512f();
     transform(x, &stamp, d, eps, |row, out, mean, inv| {
         let start = row / tokens * d;
         let s = &scale[start..start + d];
         let t = &shift[start..start + d];
+        #[cfg(target_arch = "x86_64")]
+        if use_avx512 {
+            // SAFETY: `use_avx512` checked `has_avx512f()`.
+            unsafe { adaln_row_avx512(out, s, t, mean, inv) };
+            return;
+        }
         for i in 0..d {
             out[i] = ((out[i] - mean) * inv) * (1. + s[i]) + t[i];
         }
