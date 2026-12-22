@@ -3,13 +3,13 @@
 
 use super::depthwise::{DEPTHWISE, DW_TILE_H, DW_TILE_W, DW_TILED_MAX_K, DW_TILED_MIN_K, DW_VX};
 use super::{Conv2dDesc, split};
-use crate::DType;
 use crate::context::GpuContext;
 use crate::error::{GpuError, Result, shape_err};
 use crate::kernels::gemm::{self, TileConfig, check_dtype};
 use crate::kernels::gemm_cat::{CAT_STORAGE_BUFFERS, CatPart, MAX_CAT_PARTS, conv_part_table, gemm_cat};
 use crate::kernels::{check_buf, coop, prod};
 use crate::pipeline::Params;
+use crate::{DType, UnaryOp};
 
 /// Where a forward conv reads its input in its buffer (`offset` for image 0, `n_stride` elements between images).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -200,10 +200,31 @@ fn conv2d_at(
     g.b.offset = at.offset;
     g.b.outer = at.n_stride;
 
+    let nvidia_vk = ctx.summary().vendor == 0x10de && ctx.summary().backend == "Vulkan";
+    // Thin stride-1 F16 3×3 SiLU inference layers (`M <= 8`, or `C_in <= 8 && M <= 16`, e.g. `folo-n` `stage2`
+    // `16->8`/`8->16`) underfill 16×16 tensor-core MMA rows; route them straight to `HALO_SILU`
+    // (1.3-2.0× faster on RTX 4080 SUPER) while keeping stride-2 RGB stems (`3->16`) on `coop_gemm`.
+    if plan == ConvPlan::default()
+        && d.dtype == DType::F16
+        && ctx.tensor_cores()
+        && !folo_core::is_grad_enabled()
+        && !d.is_pointwise()
+        && d.win.stride == (1, 1)
+        && d.act == UnaryOp::Silu
+        && (d.c_out <= 8 || (d.c_in <= 8 && d.c_out <= 16))
+        && let Some(bias_buf) = bias
+    {
+        let base = gemm::pick_config_conv(ctx, &g);
+        let tile = if nvidia_vk { spatial_tile(d, &g, base) } else { base };
+        if super::halo::try_dispatch(ctx, d, &g, tile, x, weight, bias_buf, res, y)? {
+            return Ok((oh, ow));
+        }
+    }
+
     if plan.tiles.is_none() && d.dtype == DType::F16 && ctx.tensor_cores() && g.k > 0 {
         let bias_buf = bias.unwrap_or(ctx.dummy());
         let done = if d.is_pointwise() {
-            let cfg = coop::conv_config_batched(ctx, g.m, g.n, g.batch.0 * g.batch.1);
+            let cfg = coop::conv_config_batched(ctx, g.m, g.n, g.k, g.batch.0 * g.batch.1);
             match res {
                 Some(r) => coop::encode_gemm_res(ctx, &g, DType::F16, weight, x, bias_buf, r, y, cfg)?,
                 None => coop::encode_gemm(ctx, &g, DType::F16, weight, x, bias_buf, y, cfg)?,
@@ -241,18 +262,15 @@ fn conv2d_at(
         return Ok((oh, ow));
     }
 
-    let tiles = if plan == ConvPlan::default()
-        && ctx.summary().vendor == 0x10de
-        && ctx.summary().backend == "Vulkan"
-        && !folo_core::is_grad_enabled()
-    {
-        let tile = spatial_tile(d, &g, gemm::pick_config_conv(ctx, &g));
+    let tiles = if plan == ConvPlan::default() && !folo_core::is_grad_enabled() {
+        let base = gemm::pick_config_conv(ctx, &g);
+        let tile = if nvidia_vk { spatial_tile(d, &g, base) } else { base };
         if let Some(bias) = bias
             && super::halo::try_dispatch(ctx, d, &g, tile, x, weight, bias, res, y)?
         {
             return Ok((oh, ow));
         }
-        Some(tile)
+        nvidia_vk.then_some(tile)
     } else {
         plan.tiles
     };

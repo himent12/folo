@@ -228,9 +228,9 @@ fn compact_projection(d: &GemmDesc, vendor: u32, backend: &str, storage: u32) ->
         && d.batch == (1, 1)
         && d.bias == GemmBias::Row
         && d.act == UnaryOp::Silu
-        && (64..=256).contains(&d.m)
+        && (64..=512).contains(&d.m)
         && d.m.is_multiple_of(16)
-        && (128..=512).contains(&d.k)
+        && (128..=1024).contains(&d.k)
         && d.k.is_multiple_of(32)
         && (128..=6400).contains(&d.n)
         && d.n.is_multiple_of(4)
@@ -264,6 +264,10 @@ mod tests {
         assert!(POINTWISE.valid());
         assert!(fits(d.clone()));
         assert!(fits(GemmDesc { m: 64, n: 6400, k: 192, ..d.clone() }));
+        assert!(fits(GemmDesc { m: 384, n: 400, k: 768, ..d.clone() }));
+        assert!(fits(GemmDesc { m: 512, n: 400, k: 1024, ..d.clone() }));
+        assert!(!fits(GemmDesc { m: 528, n: 400, k: 512, ..d.clone() }));
+        assert!(!fits(GemmDesc { m: 384, n: 400, k: 1056, ..d.clone() }));
         assert!(!compact_projection(&d, 0x1002, "Vulkan", 32768));
         assert!(!compact_projection(&d, 0x10de, "Dx12", 32768));
         assert!(!compact_projection(&d, 0x10de, "Vulkan", POINTWISE.workgroup_bytes() - 1));

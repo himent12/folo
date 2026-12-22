@@ -531,7 +531,7 @@ pub fn conv2d_backward_input(
                 grad,
                 ctx.dummy(),
                 gx,
-                coop::conv_config_batched(ctx, g.m, g.n, d.n.saturating_mul(d.groups)),
+                coop::conv_config_batched(ctx, g.m, g.n, g.k, d.n.saturating_mul(d.groups)),
             )?
         {
             return Ok(());

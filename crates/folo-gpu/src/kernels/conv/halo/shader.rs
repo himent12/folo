@@ -28,6 +28,13 @@ impl Strip {
         let pitch = self.cols / 4 * self.stride + if self.stride == 1 { 2 } else { 1 };
         (inputs, ((self.rows - 1) * self.stride + 3) * pitch, pitch)
     }
+
+    pub(super) fn smem_bytes(self) -> u32 {
+        let (inputs, plane, _) = self.patch();
+        let strip_bytes = inputs * plane * 16;
+        let filter_bytes = if self.rgb { self.channels * 27 * 4 } else { self.channels * 9 * 16 };
+        (strip_bytes + filter_bytes) as u32
+    }
 }
 
 // All shapes use the same horizontal taps. Keep selectors constant
@@ -77,7 +84,7 @@ let right = vec4<f32>(b.yw, c.yw);
     }
 }
 
-pub(super) fn detector(shape: Strip) -> String {
+pub(super) fn detector(shape: Strip, res: bool) -> String {
     let Strip { rows, cols, channels, lanes, stride, rgb } = shape;
     let (vectors, step) = (cols / 4, channels / lanes);
     let threads = rows * vectors * step;
@@ -91,9 +98,14 @@ pub(super) fn detector(shape: Strip) -> String {
 @group(0) @binding(2) var<storage, read> W: array<{kind}>;
 @group(0) @binding(3) var<storage, read> B: array<T>;
 @group(0) @binding(4) var<storage, read_write> Y: array<vec4<T>>;
-var<workgroup> filter_tile: array<{shared}, {panel_len}>;
-var<workgroup> strip: array<vec4<f32>, {strip_len}>;
 "#
+    );
+    if res {
+        src.push_str("@group(0) @binding(5) var<storage, read> R: array<vec4<T>>;\n");
+    }
+    let _ = writeln!(
+        src,
+        "var<workgroup> filter_tile: array<{shared}, {panel_len}>;\nvar<workgroup> strip: array<vec4<f32>, {strip_len}>;"
     );
     if rgb {
         src.push_str("fn load_filter(i: u32, m0: u32) { filter_tile[i] = f32(W[m0 * 27u + i]); }\n");
@@ -119,8 +131,13 @@ var<workgroup> strip: array<vec4<f32>, {strip_len}>;
 
 @compute @workgroup_size({threads})
 fn main(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_index) lid: u32) {{
-    let h = pu(0u); let w4 = pu(1u); let offset = pu(2u);
-    let x0 = group.x * {vectors}u; let y0 = group.y * {rows}u; let m0 = group.z * {channels}u;
+    let h = pu(0u); let w4 = pu(1u);
+    let m_tiles = pu(5u);
+    let b = group.z / m_tiles;
+    let m0 = (group.z % m_tiles) * {channels}u;
+    let offset = pu(2u) + b * pu(6u);
+    let y_off = b * pu(7u);
+    let x0 = group.x * {vectors}u; let y0 = group.y * {rows}u;
     let oc = lid / {area}u; let row = (lid / {vectors}u) % {rows}u; let col = lid % {vectors}u;
     let first = (row * {pitch}u + col) * {stride}u;"#,
         area = rows * vectors,
@@ -151,14 +168,15 @@ fn main(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_index
         }
         src.push_str("}\n");
     }
+    let extra = if res { " + vec4<f32>(R[j])" } else { "" };
     for i in 0..lanes {
         let channel = step * i;
         let _ = writeln!(
             src,
             "{{
             let m = m0 + oc + {channel}u;
-            let j = (m * h + y0 + row) * w4 + x0 + col;
-            let z = total{i} + vec4<f32>(f32(B[m]));
+            let j = y_off + (m * h + y0 + row) * w4 + x0 + col;
+            let z = total{i} + vec4<f32>(f32(B[m])){extra};
             Y[j] = vec4<T>(z / (vec4<f32>(1.) + exp(-z)));
         }}"
         );

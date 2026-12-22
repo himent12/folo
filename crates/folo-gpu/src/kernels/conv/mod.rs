@@ -38,6 +38,7 @@ pub(crate) static DEFS: &[&crate::pipeline::KernelDef] = &[
     &halo::HALO,
     &halo::HALO_RES,
     &halo::HALO_SILU,
+    &halo::HALO_SILU_RES,
     &input_grad::PHASE_PACK,
     &input_grad::SUBPIXEL_PACK,
     &split::SPLIT_FINISH,
@@ -59,6 +60,10 @@ pub(crate) fn depthwise_grad_fits(spec: &Spec) -> bool {
 
 pub(crate) fn split_fits(spec: &Spec) -> bool {
     split::finish_fits(spec)
+}
+
+pub(crate) fn halo_silu_fits(spec: &Spec) -> bool {
+    matches!(spec.get("MODE"), Some(crate::pipeline::SpecVal::U32(m)) if m <= halo::MAX_SILU_MODE)
 }
 
 use super::{check_buf, prod};

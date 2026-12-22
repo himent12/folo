@@ -54,16 +54,27 @@ impl CoopConfig {
     pub const C64X64: Self = Self { bm: 64, bn: 64, bk: 32, wgm: 2, wgn: 2 };
     /// 32×128 tiles, 2×2 fragments/subgroup (128 threads).
     pub const C32X128: Self = Self { bm: 32, bn: 128, bk: 32, wgm: 1, wgn: 4 };
+    /// 32×128 tiles, depth 16, 2×2 fragments/subgroup (128 threads; for `K <= 16`).
+    pub const C32X128_K16: Self = Self { bm: 32, bn: 128, bk: 16, wgm: 1, wgn: 4 };
     /// 32×64 tiles, 1×2 fragments/subgroup (128 threads).
     pub const C32X64: Self = Self { bm: 32, bn: 64, bk: 32, wgm: 2, wgn: 2 };
+    /// 32×64 tiles, depth 16, 1×2 fragments/subgroup (128 threads; for `K <= 16`).
+    pub const C32X64_K16: Self = Self { bm: 32, bn: 64, bk: 16, wgm: 2, wgn: 2 };
     /// 32×32 tiles, 1×1 fragment/subgroup (128 threads).
     pub const C32X32: Self = Self { bm: 32, bn: 32, bk: 32, wgm: 2, wgn: 2 };
     /// 16×256 tiles, 1×2 fragments/subgroup (256 threads).
     pub const C16X256: Self = Self { bm: 16, bn: 256, bk: 32, wgm: 1, wgn: 8 };
+    /// 16×256 tiles, depth 16, 1×2 fragments/subgroup (256 threads; for `K <= 16`).
+    pub const C16X256_K16: Self = Self { bm: 16, bn: 256, bk: 16, wgm: 1, wgn: 8 };
     /// 16×64 tiles, 1×1 fragment/subgroup (128 threads).
     pub const C16X64: Self = Self { bm: 16, bn: 64, bk: 32, wgm: 1, wgn: 4 };
     /// 16×32 tiles, 1×1 fragment/subgroup (64 threads).
     pub const C16X32: Self = Self { bm: 16, bn: 32, bk: 32, wgm: 1, wgn: 2 };
+
+    /// Returns this tile with depth `bk` (must be a multiple of 16 in `16..=64`).
+    pub const fn with_bk(self, bk: u32) -> Self {
+        Self { bk, ..self }
+    }
 
     /// Subgroups per workgroup (`2`, `4` or `8`).
     pub const fn subgroups(&self) -> u32 {
@@ -96,23 +107,34 @@ impl CoopConfig {
             && (bk * bn).is_multiple_of(threads)
     }
 
-    /// Workgroup memory bytes for row-major tiles plus epilogue scratch.
+    /// Workgroup memory bytes for double-buffered row-major tiles plus epilogue scratch.
     pub fn workgroup_bytes(&self) -> u32 {
-        self.workgroup_bytes_for(false, false)
+        self.workgroup_bytes_for(false, false, true)
     }
 
-    pub(crate) fn workgroup_bytes_for(&self, a_col: bool, b_col: bool) -> u32 {
+    pub(crate) fn workgroup_bytes_for(&self, a_col: bool, b_col: bool, double_buf: bool) -> u32 {
         let a = if a_col { self.bk * (self.bm + PAD) } else { self.bm * (self.bk + PAD) };
         let b = if b_col { self.bn * (self.bk + PAD) } else { self.bk * (self.bn + PAD) };
-        2 * (a + b) * 2 + self.subgroups() * FRAG * 4
+        let bufs = if double_buf { 2 } else { 1 };
+        bufs * (a + b) * 2 + self.subgroups() * FRAG * 4
     }
 }
 
-pub(crate) fn col_major_tiles(ctx: &GpuContext, cfg: CoopConfig, want_a: bool, want_b: bool) -> (bool, bool) {
+pub(crate) fn col_major_tiles(
+    ctx: &GpuContext,
+    cfg: CoopConfig,
+    want_a: bool,
+    want_b: bool,
+    double_buf: bool,
+) -> (bool, bool) {
     let max = ctx.caps().max_workgroup_storage;
-    let a_col = want_a && cfg.workgroup_bytes_for(true, false) <= max;
-    let b_col = want_b && cfg.workgroup_bytes_for(a_col, true) <= max;
+    let a_col = want_a && cfg.workgroup_bytes_for(true, false, double_buf) <= max;
+    let b_col = want_b && cfg.workgroup_bytes_for(a_col, true, double_buf) <= max;
     (a_col, b_col)
+}
+
+pub(crate) fn tune_bk(cfg: CoopConfig, k: usize) -> CoopConfig {
+    if k > 0 && k <= 16 { cfg.with_bk(16) } else { cfg }
 }
 
 /// Picks a tile configuration for an `m × n` output (times `batch`).
@@ -151,32 +173,46 @@ pub fn pick_config_conv(m: usize, n: usize) -> CoopConfig {
     }
 }
 
-/// Batch-aware conv tile picker: picks `C32X32` for `batch == 1`, `n <= 400`, and `17 <= m <= 256`,
-/// delegating all other shapes (including batched small-`n` planes) to [`pick_config_conv`].
+/// Batch-aware conv tile picker: picks `C32X32` for `batch == 1`, `n <= 400`, and `17 <= m <= 512`,
+/// `C32X64` for `batch == 1`, `401 <= n <= 1600`, and `33 <= m <= 256`, delegating all other shapes
+/// (including batched small-`n` planes) to [`pick_config_conv`].
 pub fn pick_config_conv_batched(m: usize, n: usize, batch: usize) -> CoopConfig {
-    if batch == 1 && n <= 400 && (17..=256).contains(&m) {
+    if batch == 1 && n <= 400 && (17..=512).contains(&m) {
         CoopConfig::C32X32
+    } else if batch == 1 && (401..=1600).contains(&n) && (33..=256).contains(&m) {
+        CoopConfig::C32X64
     } else {
         pick_config_conv(m, n)
     }
 }
 
-pub(crate) fn conv_config_batched(ctx: &GpuContext, m: usize, n: usize, batch: usize) -> Option<CoopConfig> {
-    Some(pick_config_conv_batched(m, n, batch)).filter(|&c| fits(ctx, c))
+pub(crate) fn conv_config_batched(
+    ctx: &GpuContext,
+    m: usize,
+    n: usize,
+    k: usize,
+    batch: usize,
+) -> Option<CoopConfig> {
+    let c = tune_bk(pick_config_conv_batched(m, n, batch), k);
+    fits_for(ctx, c, k > c.bk as usize).then_some(c)
 }
 
-fn fits(ctx: &GpuContext, cfg: CoopConfig) -> bool {
-    cfg.valid() && cfg.workgroup_bytes() <= ctx.caps().max_workgroup_storage
+fn fits_for(ctx: &GpuContext, cfg: CoopConfig, double_buf: bool) -> bool {
+    cfg.valid() && cfg.workgroup_bytes_for(false, false, double_buf) <= ctx.caps().max_workgroup_storage
 }
 
-fn resolve(
+fn resolve_for(
     ctx: &GpuContext,
     cfg: Option<CoopConfig>,
+    k: usize,
     pick: impl FnOnce() -> CoopConfig,
 ) -> Result<Option<CoopConfig>> {
     match cfg {
-        Some(c) if fits(ctx, c) => Ok(Some(c)),
+        Some(c) if fits_for(ctx, c, k > c.bk as usize) => Ok(Some(c)),
         Some(c) => Err(shape_err(format!("invalid tensor-core tile config {c:?} for this device"))),
-        None => Ok(Some(pick()).filter(|&c| fits(ctx, c))),
+        None => {
+            let c = pick();
+            Ok(fits_for(ctx, c, k > c.bk as usize).then_some(c))
+        }
     }
 }
