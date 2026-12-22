@@ -145,6 +145,7 @@
 }
 .detector-plot g line {
   stroke: var(--mark);
+  pointer-events: none;
 }
 .plot-mark {
   fill: var(--mark);
@@ -233,6 +234,12 @@
 .prose .detector-chart tbody tr.is-highlighted {
   background: var(--bg-raised);
 }
+.prose .detector-chart tbody tr.is-reference {
+  background: var(--accent-muted);
+}
+.prose .detector-chart tbody tr:hover td {
+  background: transparent;
+}
 .prose .detector-chart tbody tr:last-child :is(td, th) {
   border-bottom: 1px solid var(--line-default);
 }
@@ -249,9 +256,6 @@
 .detector-chart tbody button {
   padding-block: 6px;
   margin-block: -6px;
-}
-.detector-chart .is-reference {
-  background: var(--accent-muted);
 }
 .detector-chart td small {
   display: block;

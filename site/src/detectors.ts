@@ -1,7 +1,7 @@
 // Enhance the download-size picture on the landing page and in the benchmark guide.
 import type { Comparison, Detector } from '../scripts/detectors.ts';
 import { scatter } from './scatter.ts';
-import { detectorFigure } from './figure.ts';
+import { detectorFigure, timingVariation } from './figure.ts';
 import './styles/detectors.css';
 
 const costs = ['Download (MB)', 'Parameters (M)', 'GFLOPs', 'Median (ms)', 'p90 (ms)'];
@@ -17,7 +17,9 @@ const scoreNotes: Record<string, string> = {
   AR100: 'AR100 measures average recall with up to 100 detections per image and category.',
 };
 const timingNotes =
-  'Latency uses one i7-14700KF performance core. We timed 512 predictions on 64 photos at batch one, from decoded pixels to boxes at confidence 0.25. Accuracy uses confidence 0.001.';
+  'Latency uses one i7-14700KF performance core. We timed 512 predictions on 64 photos at batch one, ' +
+  'from decoded pixels to boxes at confidence 0.25. Accuracy uses confidence 0.001. ' +
+  timingVariation;
 const costNotes = [
   'File sizes include packaging. Both FOLO downloads expand into floating-point weights in memory.',
   'Parameter counts are for the fused inference networks, in millions.',
@@ -31,8 +33,35 @@ function downloadCsv(rows: Detector[], metrics: string[]) {
       'Box selection',
       ...metrics.map((name) => name + ' (COCO points)'),
       ...costs.map((s, i) => (i < 3 ? s : 'i7-14700KF P-core 1 thread ' + s)),
+      'Fastest round median (ms)',
+      'Slowest round median (ms)',
+      'Input (px)',
+      'Precision',
+      'Accuracy dataset',
+      'Accuracy images',
+      'Accuracy confidence',
+      'Latency confidence',
+      'Latency batch size',
+      'Latency images',
+      'Timed calls',
     ],
-    ...rows.map((r) => [r.model, decoding[r.mode], ...r.scores, ...r.costs]),
+    ...rows.map((r) => [
+      r.model,
+      decoding[r.mode],
+      ...r.scores,
+      ...r.costs,
+      r.roundMin,
+      r.roundMax,
+      '640x640',
+      'FP32',
+      'COCO val2017',
+      5000,
+      0.001,
+      0.25,
+      1,
+      64,
+      512,
+    ]),
   ];
   const csv = data
     .map((row) => row.map((value) => `"${String(value).replaceAll('"', '""')}"`).join(','))
@@ -76,7 +105,7 @@ export function compare(img: HTMLImageElement, offlineUrl?: string) {
     </table>
     <div class="detector-hint"></div>
     <span class="visually-hidden" role="status"></span>
-    <figcaption>COCO val2017 accuracy · 5,000 images · FP32 · One 640 × 640 pass<br>FOLO models-v2 uses SEBF and DFL-Rank at IoU 0.78. YOLO26 uses NMS. <span></span></figcaption>`;
+    <figcaption>COCO val2017 accuracy · 5,000 images · FP32 · One 640 × 640 pass<br>FOLO models-v2 uses SEBF and DFL-Rank at IoU 0.78. YOLO26 uses NMS. Training data and budgets differed. <span></span></figcaption>`;
   const find = <T extends Element>(selector: string) => card.querySelector<T>(selector)!;
   if (offlineUrl) {
     const offline = document.createElement('a');
@@ -102,23 +131,29 @@ export function compare(img: HTMLImageElement, offlineUrl?: string) {
   save.setAttribute('aria-label', 'Download all metrics for the four displayed detectors as CSV');
   save.title = 'Download all metrics for these settings';
   let rows: Detector[] = [];
+  let plotRows: Detector[] = [];
   let column = 2,
     ascending = false;
   let baseline: string | undefined;
   // Sorting the table must not move the plot labels.
-  const draw = () =>
+  const draw = () => {
     scatter(
       svg,
-      data.models.filter((model) => rows.includes(model)),
+      plotRows,
       score.selectedIndex,
       cost.selectedIndex,
       cost.value,
       score.value,
       baseline,
     );
+    highlight(body.querySelector<HTMLTableRowElement>('.is-highlighted')?.dataset.model);
+  };
   function highlight(model?: string) {
+    // A layout change can send pointerover to a stationary pointer over the
+    // header. Keep the keyboard target when the pointer isn't on a detector.
+    const active = model ?? body.querySelector('button:focus-visible')?.closest('tr')?.dataset.model;
     for (const node of card.querySelectorAll<HTMLElement>('[data-model]')) {
-      node.classList.toggle('is-highlighted', node.dataset.model === model);
+      node.classList.toggle('is-highlighted', node.dataset.model === active);
     }
   }
 
@@ -178,9 +213,9 @@ export function compare(img: HTMLImageElement, offlineUrl?: string) {
   function update() {
     const x = cost.selectedIndex,
       y = score.selectedIndex;
-    rows = data.models.filter((r) => r.mode === 'nms' || r.mode === (edges.checked ? 'edges' : 'rank'));
+    plotRows = data.models.filter((r) => r.mode === 'nms' || r.mode === (edges.checked ? 'edges' : 'rank'));
     const value = (r: Detector) => (column === 2 ? r.scores[y] : r.costs[x]);
-    rows.sort(
+    rows = plotRows.toSorted(
       (a, b) => (ascending ? 1 : -1) * (column === 0 ? a.model.localeCompare(b.model) : value(a) - value(b)),
     );
     const labels = ['Detector', cost.value, score.value];
@@ -243,6 +278,7 @@ export function compare(img: HTMLImageElement, offlineUrl?: string) {
   find<HTMLButtonElement>('.detector-svg').addEventListener('click', () => {
     const svg = detectorFigure(
       card,
+      plotRows,
       rows,
       cost.selectedIndex,
       score.selectedIndex,

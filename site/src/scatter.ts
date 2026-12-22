@@ -41,6 +41,37 @@ function labelBox(x: number, y: number, w: number, area: Box, taken: Box[]): Box
   throw new Error('Insufficient space to label this comparison');
 }
 
+let clipId = 0;
+const radius = 11;
+
+// Share the overlapping part of two targets at the perpendicular bisector. Clipping
+// both the ink and the hit area keeps the nearer point visible and clickable, even
+// when two measured positions are less than a pixel apart. Labels stay independent.
+function markerLayer(group: SVGElement, point: { x: number; y: number }, points: (typeof point)[]) {
+  let layer = group;
+  for (const other of points) {
+    const dx = point.x - other.x;
+    const dy = point.y - other.y;
+    if (other === point || Math.hypot(dx, dy) >= 2 * radius) continue;
+    const id = 'detector-clip-' + ++clipId;
+    const clip = element('clipPath', { id });
+    const angle = (Math.atan2(dy, dx) * 180) / Math.PI;
+    clip.append(
+      element('rect', {
+        x: 0,
+        y: -2 * radius,
+        width: 3 * radius,
+        height: 4 * radius,
+        transform: `translate(${point.x - dx / 2} ${point.y - dy / 2}) rotate(${angle})`,
+      }),
+    );
+    const half = element('g', { 'clip-path': `url(#${id})` });
+    layer.append(clip, half);
+    layer = half;
+  }
+  return layer;
+}
+
 /** Fit a directly labeled comparison to its container or to a fixed export width. */
 export function scatter(
   svg: SVGSVGElement,
@@ -97,7 +128,8 @@ export function scatter(
     );
   }
   const taken = points.map(({ x, y }) => ({ x: x - 8, y: y - 8, w: 16, h: 16 }));
-  for (const { m, x, y } of points) {
+  for (const point of points) {
+    const { m, x, y } = point;
     const own = m.mode !== 'nms';
     const group = element('g', { 'data-model': m.model, class: own ? 'plot-folo' : 'plot-yolo' });
     if (reference === m.model) group.classList.add('is-reference');
@@ -106,11 +138,13 @@ export function scatter(
     const mid = box.y + box.h / 2;
     if (Math.abs(y - mid) > 1)
       group.append(element('line', { x1: x, y1: y, x2: x < box.x ? box.x : box.x + box.w, y2: mid }));
-    group.append(
-      element('circle', { cx: x, cy: y, r: 11, class: 'plot-focus' }),
+    markerLayer(group, point, points).append(
+      element('circle', { cx: x, cy: y, r: radius, class: 'plot-focus' }),
       own
         ? element('circle', { cx: x, cy: y, r: 6, class: 'plot-mark' })
         : element('rect', { x: x - 5.5, y: y - 5.5, width: 11, height: 11, rx: 1, class: 'plot-mark' }),
+    );
+    group.append(
       element(
         'text',
         { x: box.x + box.w / 2, y: mid + 4, 'text-anchor': 'middle' },

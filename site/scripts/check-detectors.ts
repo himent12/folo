@@ -1,4 +1,4 @@
-// Exercise the built site without a server. Installed Chrome only, matching check-charts.ts.
+// Exercise the built site without a server, using the same browser as check-charts.ts.
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { resolve, sep } from 'node:path';
@@ -8,7 +8,7 @@ import { DIST_DIR, REPO_DIR } from './config.ts';
 import { detectorComparison } from './detectors.ts';
 
 const site = 'https://folo.test/';
-const browser = await chromium.launch({ channel: 'chrome' });
+const browser = await chromium.launch(process.env.FOLO_SHOOT_BROWSER === 'chromium' ? {} : { channel: 'chrome' });
 const errors: string[] = [];
 
 async function builtPage(width: number, javaScriptEnabled = true) {
@@ -42,8 +42,9 @@ async function verifySettings(page: Page) {
     const [score, cost] = figure.querySelectorAll('select');
     const check = figure.querySelector('input')!;
     const plot = figure.querySelector('svg.detector-plot')!;
+    plot.scrollIntoView({ block: 'center', behavior: 'instant' });
     const faults: string[] = [];
-    const width = figure.getBoundingClientRect().width;
+    const { width, left, right } = figure.getBoundingClientRect();
     for (const edges of [true, false]) {
       check.checked = edges;
       for (let y = 0; y < score.length; y++)
@@ -63,23 +64,32 @@ async function verifySettings(page: Page) {
             'average recall',
           ];
           if (!caption.includes(definition[y])) faults.push('Incorrect score definition at ' + note);
+          if (caption.includes('variation between rounds') !== (x >= 3)) faults.push('Timing caveat at ' + note);
+          const marks = [...plot.querySelectorAll('.plot-mark')];
+          for (const mark of marks) {
+            const rect = mark.getBoundingClientRect();
+            const hit = document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2);
+            const model = mark.closest('[data-model]')!;
+            if (hit?.closest('[data-model]') !== model)
+              faults.push('Wrong target for ' + model.getAttribute('data-model') + ' at ' + note);
+          }
           const labels = [...plot.querySelectorAll('text')].map((e) => e.getBoundingClientRect());
+          const points = marks.map((e) => e.getBoundingClientRect());
           for (let i = 0; i < labels.length; i++) {
             const a = labels[i];
-            if (a.left < 0 || a.right > innerWidth) faults.push('Clipped text at ' + note);
-            for (const b of labels.slice(i + 1)) {
+            if (a.left < left || a.right > right) faults.push('Clipped text at ' + note);
+            for (const b of [...labels.slice(i + 1), ...points]) {
               if (
                 Math.min(a.right, b.right) - Math.max(a.left, b.left) > 1 &&
                 Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top) > 1
               ) {
-                faults.push('Overlapping labels at ' + note);
+                faults.push('Label overlaps another label or a mark at ' + note);
               }
             }
           }
           if (figure.scrollWidth > figure.clientWidth + 1) faults.push('Overflow at ' + note);
           const rows = [...figure.querySelectorAll('tbody tr')];
-          if (rows.length !== 4 || plot.querySelectorAll('.plot-mark').length !== 4)
-            faults.push('Missing models at ' + note);
+          if (rows.length !== 4 || marks.length !== 4) faults.push('Missing models at ' + note);
           for (const row of rows) {
             const r = records.models.find(
               (m) =>
@@ -140,10 +150,24 @@ try {
     await page.keyboard.press('Enter');
     assert.equal(await page.locator('.detector-chart tbody th').first().innerText(), 'YOLO26s');
     const nano = page.locator('.detector-chart tbody tr[data-model="folo-n"] button');
+    const nanoPlot = page.locator('.detector-plot g[data-model="folo-n"]');
     await page.locator('.detector-score').selectOption('AP');
     await nano.focus();
     await page.keyboard.press('Space');
+    await page.keyboard.press('Space');
+    await header.hover();
+    assert.ok(await nanoPlot.evaluate((el) => el.classList.contains('is-highlighted')));
+    await page.keyboard.press('Space');
     assert.equal(await nano.getAttribute('aria-pressed'), 'true');
+    const row = page.locator('.detector-chart tbody tr[data-model="folo-n"]');
+    await row.hover();
+    const tint = await row.evaluate((el) => {
+      const cells = [...el.children].map((cell) => getComputedStyle(cell).backgroundColor);
+      return { cells, row: getComputedStyle(el).backgroundColor };
+    });
+    assert.ok(tint.cells.every((fill) => fill === 'rgba(0, 0, 0, 0)'));
+    await header.hover();
+    assert.equal(await row.evaluate((el) => getComputedStyle(el).backgroundColor), tint.row);
     const delta = page.locator('.detector-chart tbody tr[data-model="folo-s"] td small');
     assert.deepEqual(await delta.allTextContents(), ['+3.13', '+5.44']);
     const smallAP = page.locator('.detector-chart tbody tr[data-model="folo-s"] td').last();
@@ -154,7 +178,7 @@ try {
     assert.equal(await page.locator('.detector-chart tbody small').count(), 0);
     assert.equal(await smallAP.getAttribute('aria-label'), null);
     assert.ok(await nano.evaluate((button) => document.activeElement === button));
-    const mark = page.locator('.detector-plot g[data-model="folo-n"] .plot-mark');
+    const mark = nanoPlot.locator('.plot-mark');
     await mark.click();
     assert.equal(await nano.getAttribute('aria-pressed'), 'true');
     assert.equal(await page.locator('.detector-plot .plot-reference').count(), 2);
@@ -181,6 +205,38 @@ try {
     const csv = await downloadData(page, 'csv');
     assert.equal(csv.trim().split('\r\n').length, 5);
     assert.match(csv, /"folo-n","DFL-Rank","40.14"/);
+    assert.match(
+      csv,
+      /"Accuracy confidence","Latency confidence","Latency batch size","Latency images","Timed calls"/,
+    );
+    for (const line of csv.trim().split('\r\n').slice(1)) {
+      assert.ok(line.endsWith('"640x640","FP32","COCO val2017","5000","0.001","0.25","1","64","512"'));
+    }
+    // These two centers are less than one pixel apart. The standalone figure
+    // must keep both marks visible after it leaves the original document.
+    await page.locator('.detector-score').selectOption('AP small');
+    await page.locator('.detector-cost').selectOption('GFLOPs');
+    const close = await downloadData(page, 'svg');
+    // The table should sort independently of label placement in the plot.
+    await header.click();
+    const sorted = await downloadData(page, 'svg');
+    assert.notEqual(close, sorted);
+    assert.ok(
+      await page.evaluate(([before, after]) => {
+        const parse = (xml: string) => new DOMParser().parseFromString(xml, 'image/svg+xml');
+        const doc = parse(before);
+        const labels = (svg: Document) =>
+          [...svg.querySelectorAll('[data-model] text')].map((t) => t.outerHTML).join('');
+        const halves = [...doc.querySelectorAll('[clip-path]')];
+        return (
+          labels(doc) === labels(parse(after)) &&
+          halves.length >= 2 &&
+          halves.every((g) => !!doc.getElementById(g.getAttribute('clip-path')!.slice(5, -1)))
+        );
+      }, [close, sorted]),
+    );
+    await page.locator('.detector-cost').selectOption('Median (ms)');
+    assert.match(await downloadData(page, 'svg'), /variation between rounds/);
     await page.locator('.theme-toggle').click();
     assert.equal(await page.locator('html').getAttribute('data-theme'), 'light');
     const picture = page.locator('img.theme-light[src$="/accuracy-light.svg"]');
@@ -188,6 +244,15 @@ try {
     await picture.evaluate((img: HTMLImageElement) => img.decode());
     const selected = await picture.evaluate((img: HTMLImageElement) => img.currentSrc);
     assert.ok(selected.endsWith(width <= 639 ? 'accuracy-narrow-light.svg' : 'accuracy-light.svg'));
+    if (width === 390) {
+      const light = await downloadData(page, 'svg');
+      const paper = (xml: string) => xml.match(/<rect [^>]*fill="([^"]+)"/)?.[1];
+      assert.ok(paper(light) && paper(xml) && paper(light) !== paper(xml));
+      await page.emulateMedia({ media: 'print' });
+      assert.ok(await page.locator('.detector-chart').isHidden());
+      assert.ok(await page.locator('.detector-fallback img.theme-light').isVisible());
+      await page.emulateMedia({ media: 'screen' });
+    }
     await page.goto(site);
     const chart = page.locator('.detector-chart');
     await chart.evaluate((node) => {
@@ -244,6 +309,16 @@ try {
     }
   }
   await staticFile.close();
+
+  const blocked = await builtPage(390);
+  await blocked.route('**/assets/detectors-*.js', (route) => route.abort());
+  const fallbackNotice = blocked.waitForEvent('console', (m) =>
+    m.text().includes('Displaying the static benchmark chart'),
+  );
+  await blocked.goto(site + 'benchmarks/');
+  await fallbackNotice;
+  assert.ok(await blocked.locator('img.theme-dark[src$="models-v2-dark.svg"]').isVisible());
+  await blocked.close();
 
   const page = await builtPage(390, false);
   await page.goto(site + 'benchmarks/');

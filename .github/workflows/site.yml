@@ -38,9 +38,9 @@ jobs:
         working-directory: site
         shell: bash
         run: |
-          if [[ "$RUNNER_ENVIRONMENT" == "self-hosted" ]] && ! command -v google-chrome >/dev/null; then
-            echo "::notice::No Chrome on this self-hosted runner. Skipping browser checks."
-            exit 0
+          if ! command -v google-chrome >/dev/null; then
+            npx playwright-core install --only-shell chromium
+            export FOLO_SHOOT_BROWSER=chromium
           fi
           npm run check:charts && npm run check:detectors
       - name: Package the offline detector comparison

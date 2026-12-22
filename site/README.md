@@ -19,7 +19,9 @@ npm run shoot      # screenshots of the built site into site/shots (installed Ch
 `site/dist` is plain static files with relative URLs, so any static file server works too (for example
 `python -m http.server -d dist`), from any folder or subpath.
 
-The site workflow runs both browser checks after building. A self-hosted runner without Google Chrome skips those two steps.
+The site workflow runs both browser checks after building. Runners without Chrome install Playwright's headless
+Chromium. To use it locally, run `npx playwright-core install --only-shell chromium` here and set
+`FOLO_SHOOT_BROWSER=chromium` for the two checks.
 
 ## Compare detectors offline
 

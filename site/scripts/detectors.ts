@@ -15,10 +15,16 @@ interface Model {
 }
 interface TimingRecord {
   device: string;
+  cpu: string;
   precision: string;
   rayon_threads: number;
   torch_threads: number;
-  measurements: Record<string, { median_ms: number; p90_ms: number }>;
+  imgsz: number;
+  rect: boolean;
+  batch: number;
+  conf: number;
+  val2017: number[];
+  measurements: Record<string, { calls: number; median_ms: number; p90_ms: number; round_medians_ms: number[] }>;
 }
 
 /** Package only the metrics needed for the plot, table and client-side exports. */
@@ -26,8 +32,19 @@ export function detectorComparison() {
   const read = (file: string) => JSON.parse(readFileSync(resolve(REPO_DIR, file), 'utf8'));
   const { metrics, rows } = read(detectorSources[0]).detectors as { metrics: string[]; rows: Model[] };
   const run: TimingRecord = read(detectorSources[1]);
-  if (run.device !== 'cpu' || run.precision !== 'FP32' || run.rayon_threads !== 1 || run.torch_threads !== 1) {
-    throw new Error('Expected a single-thread FP32 CPU comparison');
+  if (
+    run.device !== 'cpu' ||
+    !run.cpu.includes('i7-14700KF') ||
+    run.precision !== 'FP32' ||
+    run.rayon_threads !== 1 ||
+    run.torch_threads !== 1 ||
+    run.imgsz !== 640 ||
+    run.rect ||
+    run.batch !== 1 ||
+    run.conf !== 0.25 ||
+    run.val2017.length !== 64
+  ) {
+    throw new Error('CPU measurements do not match the published comparison settings');
   }
 
   const models = rows.flatMap(({ model, bytes, params, gflops, scores, edges }) => {
@@ -38,12 +55,20 @@ export function detectorComparison() {
         ]
       : [{ mode: 'nms', scores }];
     return variants.map((variant) => {
-      const time = run.measurements[`${model}/${variant.mode}`];
+      const key = `${model}/${variant.mode}`;
+      const time = run.measurements[key];
+      if (!time) throw new Error(`Missing CPU measurements for ${key}`);
       const costs = [bytes / 1e6, params / 1e6, gflops, time.median_ms, time.p90_ms];
-      if (variant.scores.length !== metrics.length || ![...variant.scores, ...costs].every(Number.isFinite)) {
+      const rounds = time.round_medians_ms;
+      if (
+        time.calls !== 512 ||
+        rounds.length !== 8 ||
+        variant.scores.length !== metrics.length ||
+        ![...variant.scores, ...costs, ...rounds].every(Number.isFinite)
+      ) {
         throw new Error(`Incomplete benchmark data for ${model}`);
       }
-      return { model, ...variant, costs };
+      return { model, ...variant, costs, roundMin: Math.min(...rounds), roundMax: Math.max(...rounds) };
     });
   });
   return { metrics, models };

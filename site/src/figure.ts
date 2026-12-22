@@ -2,9 +2,14 @@
 import type { Detector } from '../scripts/detectors.ts';
 import { element, scatter } from './scatter.ts';
 
+/** Keep the timing caveat with the figure when it leaves the page. */
+export const timingVariation =
+  'The change with edge refinement falls within the variation between rounds.';
+
 /** Draw the current comparison on an 800-pixel canvas with exact values below it. */
 export function detectorFigure(
   card: HTMLElement,
+  plotRows: Detector[],
   rows: Detector[],
   x: number,
   y: number,
@@ -19,10 +24,12 @@ export function detectorFigure(
     secondary = color('text-secondary'),
     paper = color('bg-panel');
   const title = score + ' vs. ' + cost;
+  const variation = x >= 3 ? timingVariation : '';
+  const height = variation ? 800 : 775;
   const output = element('svg', {
     width: 800,
-    height: 775,
-    viewBox: '0 0 800 775',
+    height,
+    viewBox: `0 0 800 ${height}`,
     role: 'img',
     'aria-labelledby': 'title desc',
     'font-family': 'Geist, system-ui, sans-serif',
@@ -48,14 +55,16 @@ export function detectorFigure(
       'A multiply-add counts as two operations at 640 × 640.',
     ][x] ?? 'Latency on one i7-14700KF P-core. 512 calls on 64 photos, batch 1, confidence 0.25.';
   const method = 'FOLO uses SEBF and DFL-Rank at IoU 0.78. Accuracy uses confidence 0.001.';
+  const training = 'FOLO models-v2 and YOLO26 used different training data and budgets.';
+  const description = [legend, ...rows.map((r) => display(r).join(', '))].join('. ');
   output.append(
     element('title', { id: 'title' }, title),
-    element('desc', { id: 'desc' }, [legend, ...rows.map((r) => display(r).join(', ')), method, note].join('. ')),
+    element('desc', { id: 'desc' }, [description + '.', training, method, note, variation].join(' ')),
     element('rect', {
       x: 0.5,
       y: 0.5,
       width: 799,
-      height: 774,
+      height: height - 1,
       rx: 12,
       fill: paper,
       stroke: color('line-default'),
@@ -68,7 +77,7 @@ export function detectorFigure(
   const plot = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
   plot.classList.add('detector-plot');
   plot.style.display = 'none';
-  scatter(plot, rows, y, x, cost, score, reference, 606);
+  scatter(plot, plotRows, y, x, cost, score, reference, 606);
   card.append(plot);
   try {
     for (const node of plot.querySelectorAll<SVGElement>('text,line,circle,rect')) {
@@ -114,8 +123,9 @@ export function detectorFigure(
     text(764, cy, result, 16, ink, 600, 'end');
   });
   line(659);
-  text(36, 690, 'FOLO models-v2 and YOLO26 used different training data and budgets.', 15, secondary);
+  text(36, 690, training, 15, secondary);
   text(36, 715, method, 15, secondary);
   text(36, 740, note, 15, secondary);
+  if (variation) text(36, 765, variation, 15, secondary);
   return new XMLSerializer().serializeToString(output);
 }

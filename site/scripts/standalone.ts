@@ -40,7 +40,7 @@ ${style('base')}
 ${style('prose')}
 ${css.source}
 main { max-width: 830px; margin: auto; padding: clamp(10px, 3vw, 24px); }
-picture img { width: 100%; height: auto; }
+.prose picture img { width: 100%; height: auto; border: 0; border-radius: 0; background: none; }
 header { display: flex; gap: 14px; align-items: center; padding: 8px 0 20px; }
 h1 { font: var(--weight-medium) 16px var(--font-sans); color: var(--text-secondary); }
 footer { margin-top: 16px; color: var(--text-secondary); font-size: var(--type-sm-size); }
@@ -59,7 +59,7 @@ footer a { text-decoration: underline; text-underline-offset: 3px; }
 </picture></p>
 </div>
 <footer>
-Accuracy and latency come from separate tests. Training data and budgets differed.
+Accuracy and latency come from separate tests.
 <a href="${BLOB_URL}/docs/BENCHMARKS.md#current-detector-downloads">Methods and source data on GitHub</a>
 </footer>
 </main>
