@@ -55,8 +55,8 @@ the Markdown file and provide a short summary of the plotted values.
 ```html
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark) and (max-width: 540px)" srcset="docs/img/charts/accuracy-narrow-dark.svg">
-    <source media="(max-width: 540px)" srcset="docs/img/charts/accuracy-narrow-light.svg">
+    <source media="(prefers-color-scheme: dark) and (max-width: 639px)" srcset="docs/img/charts/accuracy-narrow-dark.svg">
+    <source media="(max-width: 639px)" srcset="docs/img/charts/accuracy-narrow-light.svg">
     <source media="(prefers-color-scheme: dark)" srcset="docs/img/charts/accuracy-dark.svg">
     <img src="docs/img/charts/accuracy-light.svg" alt="Nano gained 1.48 AP and Small gained 2.02 AP over the previous release." width="800">
   </picture>

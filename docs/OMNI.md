@@ -2055,8 +2055,8 @@ summarizes the occlusion tests alongside these forecasts.
 
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark) and (max-width: 540px)" srcset="img/charts/omni-forecast-narrow-dark.svg">
-    <source media="(max-width: 540px)" srcset="img/charts/omni-forecast-narrow-light.svg">
+    <source media="(prefers-color-scheme: dark) and (max-width: 639px)" srcset="img/charts/omni-forecast-narrow-dark.svg">
+    <source media="(max-width: 639px)" srcset="img/charts/omni-forecast-narrow-light.svg">
     <source media="(prefers-color-scheme: dark)" srcset="img/charts/omni-forecast-dark.svg">
     <img src="img/charts/omni-forecast-light.svg" alt="Forecast mAP at IoU 0.50 for 1, 2, 4, 8 and 16 steps ahead. Arena scores 0.9918, 0.9851, 0.9518, 0.7519 and 0.4713. Breakout scores 0.9377, 0.9235, 0.9400, 0.7157 and 0.7105." width="800">
   </picture>

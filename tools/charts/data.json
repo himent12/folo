@@ -1,5 +1,5 @@
 {
-  "$comment": "Sources and units are local to each figure. The two matched latency series come straight from bench/baselines/results-matched-cpu{1,8}.json.",
+  "$comment": "Sources and units are local to each figure. The single-thread latency measurements come from bench/baselines/results-matched-cpu1.json.",
   "detectors": {
     "source": "docs/BENCHMARKS.md, Current detector downloads. Packed models-v2 with SEBF and DFL-Rank, optionally with edge refinement. YOLO26 uses NMS. File sizes in bytes. COCO val2017 scores in points.",
     "metrics": [
@@ -171,7 +171,8 @@
       },
       {
         "label": "GPU forward · FP32",
-        "detail": "f32",
+        "detail": "FP32",
+        "yoloTf32": true,
         "better": "higher",
         "n": [2081, 1454],
         "s": [819, 627],
@@ -187,7 +188,8 @@
       },
       {
         "label": "GPU predictor · FP32",
-        "detail": "f32",
+        "detail": "FP32",
+        "yoloTf32": true,
         "better": "lower",
         "n": [1.6, 6.92],
         "s": [2.65, 8.59],
@@ -219,7 +221,8 @@
       },
       {
         "label": "Training step · FP32",
-        "detail": "f32",
+        "detail": "FP32",
+        "yoloTf32": true,
         "better": "higher",
         "n": [380, 202],
         "s": [162, 105],

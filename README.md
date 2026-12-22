@@ -46,7 +46,8 @@ on our [single-thread CPU test](#prediction-latency).
 | [`folo-s`](https://github.com/himent12/folo/releases/download/models-v2/folo-s.folo) | 4.93 MB | 8.17 M | 45.58 | 154.97 ms |
 
 Run `folo weights pull folo-n` or `folo weights pull folo-s`. Add `--force` to refresh a cached file.
-The table pairs separate accuracy and speed tests, both with edge refinement off.
+We measured accuracy and latency separately. Both tests used SEBF and DFL-Rank at IoU 0.78
+with edge refinement off.
 
 ### Accuracy
 
@@ -56,15 +57,15 @@ step adjusts box coordinates from image pixels, lifting scores to **40.36** and 
 
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark) and (max-width: 540px)" srcset="docs/img/charts/accuracy-narrow-dark.svg">
-    <source media="(max-width: 540px)" srcset="docs/img/charts/accuracy-narrow-light.svg">
+    <source media="(prefers-color-scheme: dark) and (max-width: 639px)" srcset="docs/img/charts/accuracy-narrow-dark.svg">
+    <source media="(max-width: 639px)" srcset="docs/img/charts/accuracy-narrow-light.svg">
     <source media="(prefers-color-scheme: dark)" srcset="docs/img/charts/accuracy-dark.svg">
     <img src="docs/img/charts/accuracy-light.svg" alt="COCO AP from the previous release to models-v2. Nano improved from 38.66 to 40.14 and Small from 43.56 to 45.58. Edge refinement raises them to 40.36 and 45.73. YOLO26 with NMS scores 40.89 and 48.50." width="800">
   </picture>
 </p>
 
 We measured average precision across IoU thresholds from 0.50 to 0.95 on all 5,000 images.
-Each detector saw one 640×640 square input in FP32 at confidence 0.001. FOLO used SEBF and DFL-Rank.
+Each detector saw one 640×640 square input in FP32 at confidence 0.001.
 YOLO26 scored higher at both sizes with non-maximum suppression (NMS). Its Nano end-to-end head
 scored 40.28 AP. [Training data and budgets differed](docs/BENCHMARKS.md#model-provenance).
 
@@ -73,8 +74,8 @@ scored 40.28 AP. [Training data and budgets differed](docs/BENCHMARKS.md#model-p
 
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark) and (max-width: 540px)" srcset="docs/img/charts/models-v2-narrow-dark.svg">
-    <source media="(max-width: 540px)" srcset="docs/img/charts/models-v2-narrow-light.svg">
+    <source media="(prefers-color-scheme: dark) and (max-width: 639px)" srcset="docs/img/charts/models-v2-narrow-dark.svg">
+    <source media="(max-width: 639px)" srcset="docs/img/charts/models-v2-narrow-light.svg">
     <source media="(prefers-color-scheme: dark)" srcset="docs/img/charts/models-v2-dark.svg">
     <img src="docs/img/charts/models-v2-light.svg" alt="COCO AP versus download size. With edge refinement, folo-n scores 40.36 at 1.80 MB and folo-s scores 45.73 at 4.93 MB. With NMS, YOLO26n scores 40.89 at 5.54 MB and YOLO26s scores 48.50 at 20.42 MB." width="800">
   </picture>
@@ -94,8 +95,8 @@ return boxes. The line extends to the 90th percentile (p90).
 
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark) and (max-width: 540px)" srcset="docs/img/charts/prediction-latency-narrow-dark.svg">
-    <source media="(max-width: 540px)" srcset="docs/img/charts/prediction-latency-narrow-light.svg">
+    <source media="(prefers-color-scheme: dark) and (max-width: 639px)" srcset="docs/img/charts/prediction-latency-narrow-dark.svg">
+    <source media="(max-width: 639px)" srcset="docs/img/charts/prediction-latency-narrow-light.svg">
     <source media="(prefers-color-scheme: dark)" srcset="docs/img/charts/prediction-latency-dark.svg">
     <img src="docs/img/charts/prediction-latency-light.svg" alt="FP32 prediction on one i7-14700KF performance core. Median and p90 in milliseconds. Nano took 49.79 and 55.35, or 49.96 and 55.05 with edges. YOLO26n took 69.05 and 74.11 with NMS, or 69.69 and 75.55 end-to-end. Small took 154.97 and 162.10, or 154.83 and 163.76 with edges. YOLO26s took 217.61 and 229.31 with NMS, or 216.83 and 226.61 end-to-end." width="800">
   </picture>
@@ -127,8 +128,8 @@ truth on 24 test episodes per environment. Four steps ahead, the model scored at
 
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark) and (max-width: 540px)" srcset="docs/img/charts/omni-forecast-narrow-dark.svg">
-    <source media="(max-width: 540px)" srcset="docs/img/charts/omni-forecast-narrow-light.svg">
+    <source media="(prefers-color-scheme: dark) and (max-width: 639px)" srcset="docs/img/charts/omni-forecast-narrow-dark.svg">
+    <source media="(max-width: 639px)" srcset="docs/img/charts/omni-forecast-narrow-light.svg">
     <source media="(prefers-color-scheme: dark)" srcset="docs/img/charts/omni-forecast-dark.svg">
     <img src="docs/img/charts/omni-forecast-light.svg" alt="Forecast mAP at IoU 0.50 for 1, 2, 4, 8 and 16 steps ahead. Arena scores 0.9918, 0.9851, 0.9518, 0.7519 and 0.4713. Breakout scores 0.9377, 0.9235, 0.9400, 0.7157 and 0.7105." width="800">
   </picture>
@@ -156,8 +157,8 @@ one FP16 Euler step per frame. With three steps per frame it reached **320.1 fra
 
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark) and (max-width: 540px)" srcset="docs/img/charts/world-rollout-narrow-dark.svg">
-    <source media="(max-width: 540px)" srcset="docs/img/charts/world-rollout-narrow-light.svg">
+    <source media="(prefers-color-scheme: dark) and (max-width: 639px)" srcset="docs/img/charts/world-rollout-narrow-dark.svg">
+    <source media="(max-width: 639px)" srcset="docs/img/charts/world-rollout-narrow-light.svg">
     <source media="(prefers-color-scheme: dark)" srcset="docs/img/charts/world-rollout-dark.svg">
     <img src="docs/img/charts/world-rollout-light.svg" alt="Frames per second with FP16 and FP32 on an RTX 4080 SUPER. Euler with one step reached 968.4 and 890.6, three steps reached 320.1 and 313.6, and midpoint with two steps reached 240.6 and 235.3." width="800">
   </picture>

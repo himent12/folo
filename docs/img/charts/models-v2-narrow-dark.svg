@@ -35,16 +35,16 @@
 <path d="M76.07 294.26L85.07 313.26" fill="none" stroke="#5CC8FF" stroke-width="1.5"/>
 <circle cx="72.07" cy="287.26" r="7" fill="#5CC8FF" stroke="#14171C" stroke-width="2"/>
 <text x="90.07" y="319.26" text-anchor="start" font-size="16" font-weight="600" fill="#5CC8FF" stroke="#14171C" stroke-width="5" paint-order="stroke">folo-n</text>
-<text x="90.07" y="337.26" text-anchor="start" font-size="13" font-weight="400" fill="#B6BDC8" stroke="#14171C" stroke-width="5" paint-order="stroke">40.36 AP · 1.80 MB</text>
+<text x="90.07" y="339.26" text-anchor="start" font-size="15" font-weight="400" fill="#B6BDC8" stroke="#14171C" stroke-width="5" paint-order="stroke">40.36 AP · 1.80 MB</text>
 <rect x="121.42" y="271.17" width="14" height="14" rx="1" fill="#6B737F" stroke="#14171C" stroke-width="2"/>
 <text x="146.42" y="272.17" text-anchor="start" font-size="16" font-weight="600" fill="#F2F4F7" stroke="#14171C" stroke-width="5" paint-order="stroke">YOLO26n</text>
-<text x="146.42" y="290.17" text-anchor="start" font-size="13" font-weight="400" fill="#B6BDC8" stroke="#14171C" stroke-width="5" paint-order="stroke">40.89 AP · 5.54 MB</text>
+<text x="146.42" y="292.17" text-anchor="start" font-size="15" font-weight="400" fill="#B6BDC8" stroke="#14171C" stroke-width="5" paint-order="stroke">40.89 AP · 5.54 MB</text>
 <circle cx="119.13" cy="195.2" r="7" fill="#5CC8FF" stroke="#14171C" stroke-width="2"/>
 <text x="137.13" y="189.2" text-anchor="start" font-size="16" font-weight="600" fill="#5CC8FF" stroke="#14171C" stroke-width="5" paint-order="stroke">folo-s</text>
-<text x="137.13" y="207.2" text-anchor="start" font-size="13" font-weight="400" fill="#B6BDC8" stroke="#14171C" stroke-width="5" paint-order="stroke">45.73 AP · 4.93 MB</text>
+<text x="137.13" y="209.2" text-anchor="start" font-size="15" font-weight="400" fill="#B6BDC8" stroke="#14171C" stroke-width="5" paint-order="stroke">45.73 AP · 4.93 MB</text>
 <rect x="345.27" y="140.71" width="14" height="14" rx="1" fill="#6B737F" stroke="#14171C" stroke-width="2"/>
 <text x="334.27" y="141.71" text-anchor="end" font-size="16" font-weight="600" fill="#F2F4F7" stroke="#14171C" stroke-width="5" paint-order="stroke">YOLO26s</text>
-<text x="334.27" y="159.71" text-anchor="end" font-size="13" font-weight="400" fill="#B6BDC8" stroke="#14171C" stroke-width="5" paint-order="stroke">48.50 AP · 20.42 MB</text>
+<text x="334.27" y="161.71" text-anchor="end" font-size="15" font-weight="400" fill="#B6BDC8" stroke="#14171C" stroke-width="5" paint-order="stroke">48.50 AP · 20.42 MB</text>
 <path d="M20 436L380 436" fill="none" stroke="#FFFFFF2B" stroke-width="1"/>
 <text x="20" y="460" text-anchor="start" font-size="13" font-weight="400" fill="#B6BDC8">FOLO models-v2 with edge refinement</text>
 <text x="20" y="478" text-anchor="start" font-size="13" font-weight="400" fill="#B6BDC8">YOLO26 with NMS  ·  File sizes on disk</text>

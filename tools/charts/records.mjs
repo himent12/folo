@@ -73,23 +73,45 @@ for (const [i, series] of data.omni_forecast.series.entries()) {
 }
 
 const transfer = lines.join('\n').split('<!-- finetune:end -->')[1].split('**Earlier baseline reading')[0];
+const rangeHeader = '| Dataset | `folo-s` range | `yolo26s` range |';
+ok(transfer.includes(rangeHeader), 'Check the seed range columns in docs/BENCHMARKS.md');
+const ranges = transfer.split(rangeHeader)[1].trim().split('\n\n')[0].split('\n').slice(1);
+const datasets = read('../../bench/finetune/datasets.json');
+equal(ranges.length, data.finetune.rows.length);
 for (const row of data.finetune.rows) {
+  const spec = datasets.find((d) => d.name + ' (' + d.eval_split + ')' === row.dataset);
+  equal(row.train, spec.splits.train.images, row.dataset + ' training images');
   const [folo, yolo] = row.values.map((value) => (value / 100).toFixed(4));
   ok(transfer.includes(`| ${row.dataset} | ${yolo} | **${folo}**`), `${row.label}: check fine-tuning means`);
-  for (const range of row.ranges) {
-    const printed = range.map((value) => (value / 100).toFixed(3)).join('–');
-    ok(transfer.includes(printed), `${row.label}: check three-seed ranges`);
-  }
+  const printed = row.ranges.map((range) => range.map((v) => (v / 100).toFixed(3)).join('–'));
+  ok(
+    ranges.includes('| ' + row.dataset + ' | ' + printed.join(' | ') + ' |'),
+    row.dataset + ': check three-seed ranges',
+  );
 }
 
 // The November rows allow YOLO26 to choose its fastest thread count per model.
 // Keep the memory comparison on train_step, separate from whole-trainer allocations.
 const original = read('../../bench/baselines/results-rtx4080s.json');
+equal(original.environment.tf32_defaults['cudnn.allow_tf32'], true);
 for (const [size, threads] of [
   ['n', 8],
   ['s', 20],
 ]) {
   const model = 'yolo26' + size;
+
+  // The fastest batch-one forward used strict FP32. Other FP32 GPU rows
+  // allowed TF32 convolutions in YOLO26. Preserve that distinction in both layouts.
+  for (const row of data.by_size.rows.filter((r) => r.label.startsWith('GPU'))) {
+    const source = row.label.startsWith('GPU forward') ? original.gpu_fwd : original.gpu_e2e;
+    const precision = row.label.endsWith('FP16') ? 'fp16' : row.yoloTf32 ? 'fp32' : 'fp32-strict';
+    const trials = source.filter((r) => r.model === model && r.batch === row.batch && r.precision === precision);
+    const measured =
+      row.better === 'lower'
+        ? Number(Math.min(...trials.map((r) => r.median_ms)).toFixed(2))
+        : Math.round(Math.max(...trials.map((r) => r.throughput_images_per_s)));
+    equal(row[size][1], measured, model + ' ' + row.label + ' batch ' + row.batch);
+  }
   for (const kind of ['forward', 'e2e']) {
     const trials = original.cpu.filter((r) => r.model === model && r.kind.startsWith(kind));
     const best = trials.reduce((a, b) => (a.median_ms < b.median_ms ? a : b));
@@ -101,7 +123,9 @@ for (const [size, threads] of [
   for (const [i, amp] of [false, true].entries()) {
     const step = original.train_step.find((r) => r.model === model && r.amp === amp);
     const label = amp ? 'Training step · AMP' : 'Training step · FP32';
-    const pair = data.by_size.rows.find((row) => row.label === label)[size];
+    const training = data.by_size.rows.find((row) => row.label === label);
+    equal(!!training.yoloTf32, !amp);
+    const pair = training[size];
     equal(pair[1], Math.round(step.throughput_images_per_s));
     if (size === 'n') {
       equal(data.training.throughput[i].values, pair);
@@ -110,7 +134,7 @@ for (const [size, threads] of [
   }
 }
 
-// The README pairs the default predictor with scores measured without refinement.
+// The README pairs the measured SEBF and DFL-Rank predictor with scores measured without refinement.
 const readme = markdown('README.md').split('\n');
 for (const { model, bytes, params, scores, edges } of rows) {
   if (!edges) continue;

@@ -4,6 +4,8 @@ import { figure, scale } from './lib.mjs';
 const timeRatio = ([ours, other], better) => (better === 'lower' ? other / ours : ours / other);
 const times = (v) => `${v.toFixed(1)}×`;
 
+const speedLabel = (row) => row.label + (row.yoloTf32 ? '*' : '');
+
 export function speedups(opts, { rows }) {
   const values = rows.map((r) => [r.n, r.s].map((pair) => timeRatio(pair, r.better)));
   const g = figure(opts, {
@@ -14,7 +16,7 @@ export function speedups(opts, { rows }) {
     desc: rows
       .map(
         (r, i) =>
-          `${r.label}, batch ${r.batch}, ${r.detail}: ${times(values[i][0])} Nano and ${times(values[i][1])} Small.`,
+          `${r.label}, batch ${r.batch}, ${r.detail}${r.yoloTf32 ? ' (YOLO26 allowed TF32 convolutions)' : ''}: ${times(values[i][0])} Nano and ${times(values[i][1])} Small.`,
       )
       .join(' '),
   });
@@ -36,7 +38,7 @@ export function speedups(opts, { rows }) {
   }
   rows.forEach((r, i) => {
     const cy = head + (i + 0.7) * step;
-    text(pad, cy + 6, r.label, 16, g.ink, 500);
+    text(pad, cy + 6, speedLabel(r), 16, g.ink, 500);
     text(282, cy + 6, r.batch, 16, g.secondary, 400, 'end');
     const [a, b] = values[i].map(x);
     line(a, cy, b, cy, g.context, 2);
@@ -49,6 +51,7 @@ export function speedups(opts, { rows }) {
   });
   return g.finish(end + 12, [
     '1× = YOLO26 at the same size. Best uses FOLO FP16 and YOLO26 FP32.',
+    '* YOLO26 allowed TF32 for convolutions. Batch-one forward used strict FP32.',
     'Latency uses YOLO26 ÷ FOLO. Throughput uses FOLO ÷ YOLO26.',
     'CPU runs used 28 threads for FOLO, 8 for YOLO26n and 20 for YOLO26s.',
   ]);
@@ -69,7 +72,7 @@ function narrowSpeedups(g, rows, values) {
   rows.forEach((r, i) => {
     const y = header + 30 + i * 57;
     line(pad, y - 18, right, y - 18, g.grid);
-    text(pad, y, r.label, 14, g.ink, 500);
+    text(pad, y, speedLabel(r), 14, g.ink, 500);
     text(right, y, 'Batch ' + r.batch, 13, g.secondary, 400, 'end');
     const [a, b] = values[i].map(x);
     line(x(1), y + 8, x(1), y + 28, g.muted);
@@ -83,6 +86,7 @@ function narrowSpeedups(g, rows, values) {
   return g.finish(header + rows.length * 57 + 12, [
     '1× = YOLO26. Higher is faster.',
     'Best = FOLO FP16 vs YOLO26 FP32.',
+    '* YOLO26 allowed TF32 convolutions.',
     'CPU threads · FOLO 28, YOLO26n 8, 26s 20.',
     'RTX 4080 SUPER and i7-14700KF',
   ]);

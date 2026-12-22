@@ -119,8 +119,8 @@ const rewriteHtml = (html: string, ctx: LinkContext, where: string) => html.repl
 const THEMED_PICTURE = new RegExp([
   String.raw`<picture>\s*`,
   // README figures may supply both phone sources before the two desktop sources.
-  String.raw`(?:<source\s+media="\(prefers-color-scheme:\s*dark\) and \(max-width:\s*540px\)"\s+srcset="([^"\s]+)"\s*\/?>\s*`,
-  String.raw`<source\s+media="\(max-width:\s*540px\)"\s+srcset="([^"\s]+)"\s*\/?>\s*)?`,
+  String.raw`(?:<source\s+media="\(prefers-color-scheme:\s*dark\) and \(max-width:\s*639px\)"\s+srcset="([^"\s]+)"\s*\/?>\s*`,
+  String.raw`<source\s+media="\(max-width:\s*639px\)"\s+srcset="([^"\s]+)"\s*\/?>\s*)?`,
   String.raw`<source\s+media="\(prefers-color-scheme:\s*dark\)"\s+srcset="([^"\s]+)"\s*\/?>\s*`,
   String.raw`<img\s+src="([^"]+)"([^>]*?)\s*\/?>\s*<\/picture>`,
 ].join(''), 'g');
@@ -129,7 +129,7 @@ function themedPicture(_: string, phoneDark: string | undefined, phoneLight: str
                        dark: string, light: string, attrs: string): string {
   const variant = (theme: string, src: string, phone?: string) => {
     const img = `<img class="theme-${theme}" src="${src}"${attrs}>`;
-    return phone ? `<picture><source media="(max-width: 540px)" srcset="${phone}">${img}</picture>` : img;
+    return phone ? `<picture><source media="(max-width: 639px)" srcset="${phone}">${img}</picture>` : img;
   };
   return variant('light', light, phoneLight) + variant('dark', dark, phoneDark);
 }

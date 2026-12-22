@@ -44,9 +44,9 @@ export function downloads(opts, { rows }) {
     text(px + dx, py + dy, name(r), tiny ? 16 : 21, shade, 600, anchor, true);
     text(
       px + dx,
-      py + dy + (tiny ? 18 : 24),
+      py + dy + (tiny ? 20 : 24),
       `${score(r)} AP · ${mb(r)} MB`,
-      tiny ? 13 : 17,
+      tiny ? 15 : 17,
       g.secondary,
       400,
       anchor,

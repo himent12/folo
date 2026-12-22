@@ -34,7 +34,7 @@ npm run shoot      # screenshots of the built site into site/shots (installed Ch
   so a link that only works on Windows fails here as well.
 - **Images per theme.** A `<picture>` with a dark `<source>` and a light `<img>` (how the README's charts and logo
   follow GitHub's theme) becomes one image per theme, shown by the site's own theme, so the switch in the top bar
-  changes the charts too. The README figures include a narrow source for screens up to 540 px wide.
+  changes the charts too. The README figures include a narrow source for screens up to 639 px wide.
   The browser picks that size within each theme, even when the site overrides the system theme.
 - **Search.** A prebuilt index (`search.json`, one entry per H2/H3 section) is fetched on first use and searched in
   the browser; no service. Open it with `/` or Ctrl+K (⌘K), move with ↑ ↓, open with Enter.

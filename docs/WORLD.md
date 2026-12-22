@@ -984,8 +984,8 @@ One FP16 Euler step advanced the simulation at 968.4 frames/s. With three steps 
 
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark) and (max-width: 540px)" srcset="img/charts/world-rollout-narrow-dark.svg">
-    <source media="(max-width: 540px)" srcset="img/charts/world-rollout-narrow-light.svg">
+    <source media="(prefers-color-scheme: dark) and (max-width: 639px)" srcset="img/charts/world-rollout-narrow-dark.svg">
+    <source media="(max-width: 639px)" srcset="img/charts/world-rollout-narrow-light.svg">
     <source media="(prefers-color-scheme: dark)" srcset="img/charts/world-rollout-dark.svg">
     <img src="img/charts/world-rollout-light.svg" alt="Frames per second with FP16 and FP32 on an RTX 4080 SUPER. Euler with one step reached 968.4 and 890.6, three steps reached 320.1 and 313.6, and midpoint with two steps reached 240.6 and 235.3." width="800">
   </picture>

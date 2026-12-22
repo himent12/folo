@@ -24,8 +24,8 @@ YOLO26n fits in a similar download at 5.54 MB and scores 40.89 AP. Small needs a
 
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark) and (max-width: 540px)" srcset="img/charts/models-v2-narrow-dark.svg">
-    <source media="(max-width: 540px)" srcset="img/charts/models-v2-narrow-light.svg">
+    <source media="(prefers-color-scheme: dark) and (max-width: 639px)" srcset="img/charts/models-v2-narrow-dark.svg">
+    <source media="(max-width: 639px)" srcset="img/charts/models-v2-narrow-light.svg">
     <source media="(prefers-color-scheme: dark)" srcset="img/charts/models-v2-dark.svg">
     <img src="img/charts/models-v2-light.svg" alt="COCO AP versus download size. With edge refinement, folo-n scores 40.36 at 1.80 MB and folo-s scores 45.73 at 4.93 MB. With NMS, YOLO26n scores 40.89 at 5.54 MB and YOLO26s scores 48.50 at 20.42 MB." width="800">
   </picture>
@@ -40,8 +40,8 @@ respectively. The resulting scores trail YOLO26 with non-maximum suppression (NM
 
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark) and (max-width: 540px)" srcset="img/charts/accuracy-narrow-dark.svg">
-    <source media="(max-width: 540px)" srcset="img/charts/accuracy-narrow-light.svg">
+    <source media="(prefers-color-scheme: dark) and (max-width: 639px)" srcset="img/charts/accuracy-narrow-dark.svg">
+    <source media="(max-width: 639px)" srcset="img/charts/accuracy-narrow-light.svg">
     <source media="(prefers-color-scheme: dark)" srcset="img/charts/accuracy-dark.svg">
     <img src="img/charts/accuracy-light.svg" alt="COCO AP from the previous release to models-v2. Nano improved from 38.66 to 40.14 and Small from 43.56 to 45.58. Edge refinement raises them to 40.36 and 45.73. YOLO26 with NMS scores 40.89 and 48.50." width="800">
   </picture>
@@ -86,8 +86,8 @@ counts summed across all 64.
 
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark) and (max-width: 540px)" srcset="img/charts/prediction-latency-narrow-dark.svg">
-    <source media="(max-width: 540px)" srcset="img/charts/prediction-latency-narrow-light.svg">
+    <source media="(prefers-color-scheme: dark) and (max-width: 639px)" srcset="img/charts/prediction-latency-narrow-dark.svg">
+    <source media="(max-width: 639px)" srcset="img/charts/prediction-latency-narrow-light.svg">
     <source media="(prefers-color-scheme: dark)" srcset="img/charts/prediction-latency-dark.svg">
     <img src="img/charts/prediction-latency-light.svg" alt="FP32 prediction on one i7-14700KF performance core. Median and p90 in milliseconds. Nano took 49.79 and 55.35, or 49.96 and 55.05 with edges. YOLO26n took 69.05 and 74.11 with NMS, or 69.69 and 75.55 end-to-end. Small took 154.97 and 162.10, or 154.83 and 163.76 with edges. YOLO26s took 217.61 and 229.31 with NMS, or 216.83 and 226.61 end-to-end." width="800">
   </picture>
@@ -284,8 +284,8 @@ The GPU comparison allowed TF32 for YOLO26 convolutions. CPU rows used the i7-14
 
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark) and (max-width: 540px)" srcset="img/charts/speed-by-size-narrow-dark.svg">
-    <source media="(max-width: 540px)" srcset="img/charts/speed-by-size-narrow-light.svg">
+    <source media="(prefers-color-scheme: dark) and (max-width: 639px)" srcset="img/charts/speed-by-size-narrow-dark.svg">
+    <source media="(max-width: 639px)" srcset="img/charts/speed-by-size-narrow-light.svg">
     <source media="(prefers-color-scheme: dark)" srcset="img/charts/speed-by-size-dark.svg">
     <img src="img/charts/speed-by-size-light.svg" alt="November 2026, original detectors against YOLO26 of the same size. At batch one, GPU prediction was 4.3 times as fast for Nano and 3.2 for Small. At batch 16, FP16 throughput was 3.9 and 3.1 times as high. The FOLO targets table gives every workload." width="800">
   </picture>
@@ -305,8 +305,8 @@ The [fine-tuning runs](#fine-tuning-on-small-datasets) report accuracy across th
 
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark) and (max-width: 540px)" srcset="img/charts/speed-narrow-dark.svg">
-    <source media="(max-width: 540px)" srcset="img/charts/speed-narrow-light.svg">
+    <source media="(prefers-color-scheme: dark) and (max-width: 639px)" srcset="img/charts/speed-narrow-dark.svg">
+    <source media="(max-width: 639px)" srcset="img/charts/speed-narrow-light.svg">
     <source media="(prefers-color-scheme: dark)" srcset="img/charts/speed-dark.svg">
     <img src="img/charts/speed-light.svg" alt="Original Nano training against YOLO26n. Full training reached 388 versus 199 images per second in FP32, and 613 versus 224 with mixed precision. Peak memory during a step was 3,467 versus 4,517 MiB in FP32 and 2,022 versus 2,646 MiB with mixed precision." width="800">
   </picture>
@@ -1443,8 +1443,8 @@ into those causes, and no equal-budget COCO comparison has been run.
 
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark) and (max-width: 540px)" srcset="img/charts/coco-curves-narrow-dark.svg">
-    <source media="(max-width: 540px)" srcset="img/charts/coco-curves-narrow-light.svg">
+    <source media="(prefers-color-scheme: dark) and (max-width: 639px)" srcset="img/charts/coco-curves-narrow-dark.svg">
+    <source media="(max-width: 639px)" srcset="img/charts/coco-curves-narrow-light.svg">
     <source media="(prefers-color-scheme: dark)" srcset="img/charts/coco-curves-dark.svg">
     <img src="img/charts/coco-curves-light.svg" alt="Validation mAP from random weights rose to 0.310 after 50 epochs for Nano, 0.412 after 56 epochs for Small, and 0.313 after 62 epochs for a second Nano run." width="800">
   </picture>
@@ -1687,21 +1687,30 @@ The chart converts the table’s fractions to points. The two sets of runs used 
 
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark) and (max-width: 540px)" srcset="img/charts/finetune-narrow-dark.svg">
-    <source media="(max-width: 540px)" srcset="img/charts/finetune-narrow-light.svg">
+    <source media="(prefers-color-scheme: dark) and (max-width: 639px)" srcset="img/charts/finetune-narrow-dark.svg">
+    <source media="(max-width: 639px)" srcset="img/charts/finetune-narrow-light.svg">
     <source media="(prefers-color-scheme: dark)" srcset="img/charts/finetune-dark.svg">
     <img src="img/charts/finetune-light.svg" alt="Three-seed mean AP and ranges for folo-s and YOLO26s. FOLO scored higher on average across four datasets. The ranges overlapped on medical pills." width="800">
   </picture>
 </p>
 
-**PR #988 reading.** With the unified defaults on `folo-s` (starting from `folo-s-coco`, AP 0.416) and on
-`folo2-s-plus-coco` (AP 0.430, 8.11 M fused), both small models surpass the archived `yolo26s` baselines on mean AP across
-all four datasets (`+0.018` / `+0.016` unweighted mean): BCCD flips from `−0.020` behind to `+0.010` ahead for `folo-s`
-(3-seed range `0.630–0.633` vs `yolo26s` `0.616–0.624`, non-overlapping); brain-tumor stays cleanly ahead (`folo-s`
-`0.393–0.430` vs `yolo26s` `0.360–0.371`, non-overlapping); on saturated signatures, `folo-s` is non-overlappingly ahead
-(`0.985–0.988` vs `yolo26s` `0.978–0.981`) while `folo2-s-plus-coco` (`0.9802`) sits inside `yolo26s`'s seed spread
-(level); and on medical-pills, `folo-s` (`0.807–0.812`) and `yolo26s` (`0.802–0.810`) overlap within their 3-seed ranges
-(level, `+0.004` mean).
+**AP ranges across seeds 0, 1 and 2 (PR #988)**
+
+| Dataset | `folo-s` range | `yolo26s` range |
+|---|---:|---:|
+| bccd (test) | 0.630–0.633 | 0.616–0.624 |
+| brain-tumor (val) | 0.393–0.430 | 0.360–0.371 |
+| signature (val) | 0.985–0.988 | 0.978–0.981 |
+| medical-pills (val) | 0.807–0.812 | 0.802–0.810 |
+
+Each range spans the lowest and highest score in three runs. On BCCD, the new defaults took
+`folo-s` from 0.020 behind `yolo26s` to 0.010 ahead. Its range was also above the `yolo26s`
+range on brain tumours and signatures. On signatures, the other Small model,
+`folo2-s-plus-coco`, averaged 0.9802, inside the `yolo26s` range.
+
+Weighting the four datasets equally, `folo-s` and `folo2-s-plus-coco` averaged 0.018 and
+0.016 AP above the archived `yolo26s` results. Their starting COCO APs were 0.416
+(`folo-s-coco`) and 0.430 (`folo2-s-plus-coco`, 8.11 M fused parameters).
 
 **Earlier baseline reading (pre-PR #988, `folo-n-coco-v2` & old recipe).** Despite the weaker starting point (COCO AP 0.317 against 0.409), folo-n fine-tuned to the same accuracy
 as YOLO26n on three of the four datasets and lost on one:

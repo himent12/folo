@@ -1,7 +1,7 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="400" height="777" viewBox="0 0 400 777" role="img" aria-labelledby="title desc" font-family="Geist, system-ui, -apple-system, 'Segoe UI', sans-serif" style="font-variant-numeric:tabular-nums">
+<svg xmlns="http://www.w3.org/2000/svg" width="400" height="795" viewBox="0 0 400 795" role="img" aria-labelledby="title desc" font-family="Geist, system-ui, -apple-system, 'Segoe UI', sans-serif" style="font-variant-numeric:tabular-nums">
 <title id="title">Speed relative to YOLO26</title>
-<desc id="desc">Original detectors  ·  640 × 640  ·  Nov 2026 GPU forward · FP32, batch 1, f32: 4.5× Nano and 2.3× Small. GPU forward · best, batch 1, the fastest precision of each: 5.9× Nano and 3.7× Small. GPU forward · FP32, batch 16, f32: 1.4× Nano and 1.3× Small. GPU forward · FP16, batch 16, both f16, FOLO on tensor cores: 1.8× Nano and 1.6× Small. GPU predictor · FP32, batch 1, f32: 4.3× Nano and 3.2× Small. GPU predictor · FP16, batch 16, both f16, FOLO on tensor cores: 3.9× Nano and 3.1× Small. CPU forward · FP32, batch 1, f32: 1.8× Nano and 1.5× Small. CPU predictor · FP32, batch 1, f32: 1.8× Nano and 1.7× Small. Training step · FP32, batch 16, f32: 1.9× Nano and 1.5× Small. Training step · AMP, batch 16, AMP: 2.4× Nano and 1.6× Small. 1× = YOLO26. Higher is faster. Best = FOLO FP16 vs YOLO26 FP32. CPU threads · FOLO 28, YOLO26n 8, 26s 20. RTX 4080 SUPER and i7-14700KF</desc>
-<rect x=".5" y=".5" width="399" height="776" rx="12" fill="#14171C" stroke="#FFFFFF1F"/>
+<desc id="desc">Original detectors  ·  640 × 640  ·  Nov 2026 GPU forward · FP32, batch 1, f32: 4.5× Nano and 2.3× Small. GPU forward · best, batch 1, the fastest precision of each: 5.9× Nano and 3.7× Small. GPU forward · FP32, batch 16, FP32 (YOLO26 allowed TF32 convolutions): 1.4× Nano and 1.3× Small. GPU forward · FP16, batch 16, both f16, FOLO on tensor cores: 1.8× Nano and 1.6× Small. GPU predictor · FP32, batch 1, FP32 (YOLO26 allowed TF32 convolutions): 4.3× Nano and 3.2× Small. GPU predictor · FP16, batch 16, both f16, FOLO on tensor cores: 3.9× Nano and 3.1× Small. CPU forward · FP32, batch 1, f32: 1.8× Nano and 1.5× Small. CPU predictor · FP32, batch 1, f32: 1.8× Nano and 1.7× Small. Training step · FP32, batch 16, FP32 (YOLO26 allowed TF32 convolutions): 1.9× Nano and 1.5× Small. Training step · AMP, batch 16, AMP: 2.4× Nano and 1.6× Small. 1× = YOLO26. Higher is faster. Best = FOLO FP16 vs YOLO26 FP32. * YOLO26 allowed TF32 convolutions. CPU threads · FOLO 28, YOLO26n 8, 26s 20. RTX 4080 SUPER and i7-14700KF</desc>
+<rect x=".5" y=".5" width="399" height="794" rx="12" fill="#14171C" stroke="#FFFFFF1F"/>
 <text x="20" y="36" text-anchor="start" font-size="22" font-weight="600" fill="#F2F4F7" letter-spacing="-0.02em">Speed relative to YOLO26</text>
 <text x="20" y="60" text-anchor="start" font-size="14" font-weight="400" fill="#B6BDC8">Original detectors  ·  640 × 640  ·  Nov 2026</text>
 <text x="51.33" y="96" text-anchor="middle" font-size="13" font-weight="400" fill="#939CAA">1×</text>
@@ -30,7 +30,7 @@
 <rect x="132.38" y="196" width="10" height="10" rx="1" fill="#F2C14E" stroke="#14171C" stroke-width="1"/>
 <text x="360" y="207" text-anchor="end" font-size="15" font-weight="600" fill="#F2C14E">3.7×</text>
 <path d="M20 222L380 222" fill="none" stroke="#FFFFFF14" stroke-width="1"/>
-<text x="20" y="240" text-anchor="start" font-size="14" font-weight="500" fill="#F2F4F7">GPU forward · FP32</text>
+<text x="20" y="240" text-anchor="start" font-size="14" font-weight="500" fill="#F2F4F7">GPU forward · FP32*</text>
 <text x="380" y="240" text-anchor="end" font-size="13" font-weight="400" fill="#B6BDC8">Batch 16</text>
 <path d="M51.33 248L51.33 268" fill="none" stroke="#939CAA" stroke-width="1"/>
 <path d="M64.85 258L60.93 258" fill="none" stroke="#6B737F" stroke-width="2"/>
@@ -48,7 +48,7 @@
 <rect x="63.64" y="315" width="10" height="10" rx="1" fill="#F2C14E" stroke="#14171C" stroke-width="1"/>
 <text x="360" y="321" text-anchor="end" font-size="15" font-weight="600" fill="#F2C14E">1.6×</text>
 <path d="M20 336L380 336" fill="none" stroke="#FFFFFF14" stroke-width="1"/>
-<text x="20" y="354" text-anchor="start" font-size="14" font-weight="500" fill="#F2F4F7">GPU predictor · FP32</text>
+<text x="20" y="354" text-anchor="start" font-size="14" font-weight="500" fill="#F2F4F7">GPU predictor · FP32*</text>
 <text x="380" y="354" text-anchor="end" font-size="13" font-weight="400" fill="#B6BDC8">Batch 1</text>
 <path d="M51.33 362L51.33 382" fill="none" stroke="#939CAA" stroke-width="1"/>
 <path d="M155.52 372L121.57 372" fill="none" stroke="#6B737F" stroke-width="2"/>
@@ -84,7 +84,7 @@
 <rect x="69.46" y="543" width="10" height="10" rx="1" fill="#F2C14E" stroke="#14171C" stroke-width="1"/>
 <text x="360" y="549" text-anchor="end" font-size="15" font-weight="600" fill="#F2C14E">1.7×</text>
 <path d="M20 564L380 564" fill="none" stroke="#FFFFFF14" stroke-width="1"/>
-<text x="20" y="582" text-anchor="start" font-size="14" font-weight="500" fill="#F2F4F7">Training step · FP32</text>
+<text x="20" y="582" text-anchor="start" font-size="14" font-weight="500" fill="#F2F4F7">Training step · FP32*</text>
 <text x="380" y="582" text-anchor="end" font-size="13" font-weight="400" fill="#B6BDC8">Batch 16</text>
 <path d="M51.33 590L51.33 610" fill="none" stroke="#939CAA" stroke-width="1"/>
 <path d="M78.94 600L68.34 600" fill="none" stroke="#6B737F" stroke-width="2"/>
@@ -104,9 +104,10 @@
 <path d="M20 678L380 678" fill="none" stroke="#FFFFFF2B" stroke-width="1"/>
 <text x="20" y="702" text-anchor="start" font-size="13" font-weight="400" fill="#B6BDC8">1× = YOLO26. Higher is faster.</text>
 <text x="20" y="720" text-anchor="start" font-size="13" font-weight="400" fill="#B6BDC8">Best = FOLO FP16 vs YOLO26 FP32.</text>
-<text x="20" y="738" text-anchor="start" font-size="13" font-weight="400" fill="#B6BDC8">CPU threads · FOLO 28, YOLO26n 8, 26s 20.</text>
-<text x="20" y="756" text-anchor="start" font-size="13" font-weight="400" fill="#B6BDC8">RTX 4080 SUPER and i7-14700KF</text>
-<g transform="translate(340.67 718.67) scale(0.19)">
+<text x="20" y="738" text-anchor="start" font-size="13" font-weight="400" fill="#B6BDC8">* YOLO26 allowed TF32 convolutions.</text>
+<text x="20" y="756" text-anchor="start" font-size="13" font-weight="400" fill="#B6BDC8">CPU threads · FOLO 28, YOLO26n 8, 26s 20.</text>
+<text x="20" y="774" text-anchor="start" font-size="13" font-weight="400" fill="#B6BDC8">RTX 4080 SUPER and i7-14700KF</text>
+<g transform="translate(340.67 727.67) scale(0.19)">
 <path d="M10 91V47H0V31H10V28C10 10 21 1 39 1H50L45 17H39C31 17 28 21 28 28V31H44L39 47H28V91ZM75 29a32 32 0 1 0 0 64 32 32 0 1 0 0-64ZM75 46a14 15 0 1 1 0 30 14 15 0 1 1 0-30ZM116 6 134 0V91H116Z" fill="#F2F4F7" fill-rule="evenodd"/>
 <path d="M177 29H175A32 32 0 1 0 207 61V59H189V61A14 15 0 1 1 175 46H177ZM197 29a10 10 0 1 0 0 20 10 10 0 1 0 0-20Z" fill="#C5F82A"/></g>
 </svg>

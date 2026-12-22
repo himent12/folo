@@ -93,6 +93,9 @@ img.theme-light, :root[data-theme='light'] img.theme-dark { display: none; }
 .prose tbody tr:hover td { background: var(--bg-hover); }
 
 @media (max-width: 639px) {
+  /* Keep phone figures near their design width. Recover the inset inside a disclosure. */
+  .prose picture > :is(img.theme-light, img.theme-dark)[src*="/charts/"] { max-width: min(100%, 480px); }
+  .prose details > p:has(> picture img[src*="/charts/"]) { margin-inline: calc(-1 * var(--space-4)); }
   .prose th, .prose td { padding: var(--space-1-5) var(--space-2); }
   .prose td { min-width: 5.5em; max-width: 260px; }
 }
