@@ -3,7 +3,8 @@ import { readdirSync, statSync } from 'node:fs';
 import { posix, resolve } from 'node:path';
 import type { Token } from 'markdown-it';
 import { BLOB_URL, REPO_DIR, TREE_URL } from './config.ts';
-import { attr } from './markdown.ts';
+import { attr, escapeHtml } from './markdown.ts';
+import { detectorComparison } from './detectors.ts';
 import { imageSize } from './media.ts';
 
 export interface PageRef { src: string; slug: string; anchors: Set<string> }
@@ -128,7 +129,9 @@ const THEMED_PICTURE = new RegExp([
 function themedPicture(_: string, phoneDark: string | undefined, phoneLight: string | undefined,
                        dark: string, light: string, attrs: string): string {
   const variant = (theme: string, src: string, phone?: string) => {
-    const img = `<img class="theme-${theme}" src="${src}"${attrs}>`;
+    const data = /^(?:docs\/)?img\/charts\/models-v2-light\.svg$/.test(src)
+      ? ` data-detectors="${escapeHtml(JSON.stringify(detectorComparison()))}"` : '';
+    const img = `<img class="theme-${theme}" src="${src}"${attrs}${data}>`;
     return phone ? `<picture><source media="(max-width: 639px)" srcset="${phone}">${img}</picture>` : img;
   };
   return variant('light', light, phoneLight) + variant('dark', dark, phoneDark);

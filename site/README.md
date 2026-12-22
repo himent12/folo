@@ -11,12 +11,30 @@ npm run dev        # http://localhost:5173, regenerates and reloads when a sourc
 npm run build      # the static site in site/dist
 npm run preview    # serves site/dist on http://localhost:4173
 npm run check      # TypeScript, every link/anchor/image in Markdown & llms.txt, and orphaned docs (in memory)
+npm run check:detectors # after build, test the interactive comparison with installed Chrome
 npm run check:charts # check all figure labels in installed Chrome (Geist, system-ui and Arial)
 npm run shoot      # screenshots of the built site into site/shots (installed Chrome via playwright-core)
 ```
 
 `site/dist` is plain static files with relative URLs, so any static file server works too (for example
 `python -m http.server -d dist`), from any folder or subpath.
+
+The site workflow runs both browser checks after building. Runners without Chrome install Playwright's headless
+Chromium. To use it locally, run `npx playwright-core install --only-shell chromium` here and set
+`FOLO_SHOOT_BROWSER=chromium` for the two checks.
+
+## Compare detectors offline
+
+On the built site, choose **Save an offline copy (HTML)** under the interactive chart.
+To get the same file from GitHub, sign in and open the latest successful
+[site build on main](https://github.com/himent12/folo/actions/workflows/site.yml?query=branch%3Amain+event%3Apush).
+Under **Artifacts**, [download](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/download-workflow-artifacts)
+`folo-detectors`, unzip the archive and open `folo-detectors.html` in your browser.
+
+To build it yourself, run `npm ci` and `npm run build` here, then open `dist/folo-detectors.html`.
+Share that one file to keep the interactive plot, sortable table and both exports from the
+benchmark guide. It follows the system theme, uses local fonts and works without a network connection.
+The link to the full [methodology](../docs/BENCHMARKS.md#current-detector-downloads) opens GitHub.
 
 ## What it does
 - **Pages.** Every `docs/*.md` becomes a page at `<name>/` (`docs/AGENT_COOKBOOK.md` → `agent-cookbook/`). The sidebar
@@ -36,6 +54,13 @@ npm run shoot      # screenshots of the built site into site/shots (installed Ch
   follow GitHub's theme) becomes one image per theme, shown by the site's own theme, so the switch in the top bar
   changes the charts too. The README figures include a narrow source for screens up to 639 px wide.
   The browser picks that size within each theme, even when the site overrides the system theme.
+- **Detector comparisons.** [The benchmark guide](../docs/BENCHMARKS.md#compare-detectors) and
+  the expandable download comparison on the landing page show a plot and a sortable data table.
+  Readers can switch score and cost, toggle edge refinement, select a model name to see differences
+  and save the current plot as SVG or all metrics for the four configurations as CSV.
+  The table offers the same information by keyboard.
+  The site embeds only the [scores and costs](../tools/charts/data.json) and [timing summaries](../bench/baselines/README.md#matched-prediction-latency)
+  in those pages. The static picture remains available without JavaScript and in print.
 - **Search.** A prebuilt index (`search.json`, one entry per H2/H3 section) is fetched on first use and searched in
   the browser; no service. Open it with `/` or Ctrl+K (⌘K), move with ↑ ↓, open with Enter.
 - **Reading aids.** A per-page table of contents that tracks the section being read (inline and collapsible below
@@ -57,6 +82,13 @@ npm run shoot      # screenshots of the built site into site/shots (installed Ch
 
 ## Where things are
 ```
+scripts/standalone.ts   export the comparison to a self-contained HTML file
+scripts/detectors.ts  compact detector scores, costs and CPU timing summaries at build time
+scripts/check-detectors.ts  exercise all score/cost pairs, controls, SVG, CSV and fallback without a server
+src/detectors.ts      comparison controls, sorting, reference deltas and CSV export
+src/figure.ts         self-contained SVG export of the selected comparison and its values
+src/scatter.ts        responsive plot with directly labeled models
+src/styles/detectors.css  layout, controls, marks and print fallback for both versions
 scripts/check-charts.ts   check the generated SVG labels for clipping and overlap in Chrome
 scripts/config.ts     sources, sidebar groups (NAV), URL scheme
 scripts/generate.ts   Markdown -> .gen/ (pages, search.json, llms*.txt, media); throws on any broken link

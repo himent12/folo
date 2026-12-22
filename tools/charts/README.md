@@ -23,6 +23,8 @@ cd site
 npm ci
 npm run check
 npm run check:charts
+npm run build
+npm run check:detectors
 ```
 
 CI checks the committed files against the renderer. The additional `check:charts` command uses
@@ -30,6 +32,10 @@ installed Chrome to check for clipping and text collisions in Geist, the system 
 Review the figures at both widths before committing [the SVGs](../../docs/img/charts/).
 Check that the marks match their labels, that color is never the only key and that the
 measurement settings and limitations travel with each chart.
+
+The [interactive version](../../site/README.md#compare-detectors-offline) uses the same scores and
+timings. After the site build, open `site/dist/folo-detectors.html` directly or run
+`npm run check:detectors` from `site/` to test all settings in Chrome.
 
 ## Files
 

@@ -1,0 +1,314 @@
+/* The original picture stays available without JavaScript and in print. */
+@media screen {
+  .prose .detector-fallback {
+    display: none;
+  }
+}
+@media print {
+  .detector-chart {
+    display: none;
+  }
+}
+.detector-chart {
+  container-type: inline-size;
+  margin-inline: auto;
+  padding: clamp(12px, 3vw, 24px);
+  border: var(--size-hairline) solid var(--line-default);
+  border-radius: var(--radius-lg);
+  background: var(--bg-panel);
+  font-size: var(--type-base-size);
+  line-height: var(--type-base-line);
+  text-align: left;
+  color: var(--text-primary);
+}
+.detector-head,
+.detector-save,
+.detector-pickers,
+.detector-edges {
+  display: flex;
+  align-items: center;
+}
+.detector-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.detector-head {
+  justify-content: space-between;
+  gap: var(--space-2);
+}
+.detector-head strong {
+  font-size: clamp(17px, 4cqi, 22px);
+  line-height: 1.2;
+  letter-spacing: -0.025em;
+}
+.detector-save,
+.detector-pickers select {
+  border: 1px solid var(--line-control);
+  border-radius: var(--radius-md);
+  background: var(--bg-panel);
+  color: var(--text-primary);
+  padding: var(--space-2) var(--space-3);
+  min-height: 36px;
+  cursor: pointer;
+  font: inherit;
+}
+.detector-save {
+  gap: 6px;
+  font-weight: var(--weight-medium);
+}
+.detector-save:hover,
+.detector-pickers select:hover {
+  background: var(--bg-raised);
+  border-color: var(--line-strong);
+}
+.detector-pickers {
+  margin-top: var(--space-4);
+  gap: var(--space-3);
+  flex-wrap: wrap;
+  align-items: end;
+}
+.detector-pickers label {
+  font-size: var(--type-sm-size);
+  font-weight: var(--weight-medium);
+  color: var(--text-secondary);
+}
+.detector-pickers label:has(select) {
+  flex: 1 0 115px;
+  min-width: 0;
+}
+.detector-pickers label:has(.detector-cost) {
+  flex: 1.25 0 150px;
+}
+.detector-pickers select {
+  display: block;
+  width: 100%;
+  margin-top: var(--space-1);
+  font-size: var(--type-base-size);
+  padding-inline: 8px;
+}
+.detector-edges {
+  gap: var(--space-2);
+  min-height: 36px;
+  cursor: pointer;
+}
+.detector-edges input {
+  width: 16px;
+  height: 16px;
+  accent-color: var(--chart-text-1);
+  cursor: pointer;
+}
+.detector-plot {
+  width: 100%;
+  height: auto;
+  min-height: 1px;
+  margin-block: var(--space-4);
+  overflow: visible;
+}
+.detector-plot text {
+  fill: var(--text-secondary);
+  font: 12px var(--font-sans);
+  font-variant-numeric: tabular-nums;
+}
+.plot-guide {
+  stroke: var(--chart-grid);
+  stroke-dasharray: 3 4;
+}
+.plot-rule {
+  stroke: var(--chart-grid);
+}
+.plot-folo {
+  --mark: var(--chart-1);
+  --label: var(--chart-text-1);
+}
+.plot-yolo {
+  --mark: var(--chart-context);
+  --label: var(--text-primary);
+}
+.detector-plot g {
+  cursor: pointer;
+}
+.detector-plot .plot-reference {
+  stroke: var(--text-secondary);
+  stroke-width: 1;
+  stroke-dasharray: 5 4;
+  opacity: 0.68;
+  pointer-events: none;
+}
+.detector-plot g text {
+  font-weight: var(--weight-semibold);
+  font-size: 13px;
+  fill: var(--label);
+  paint-order: stroke;
+  stroke: var(--bg-panel);
+  stroke-width: 4px;
+}
+.detector-plot g line {
+  stroke: var(--mark);
+  pointer-events: none;
+}
+.plot-mark {
+  fill: var(--mark);
+  stroke: var(--bg-panel);
+  stroke-width: 1.5;
+}
+.plot-focus {
+  fill: var(--mark);
+  opacity: 0;
+}
+.detector-plot .is-highlighted .plot-focus {
+  opacity: 0.24;
+}
+.detector-plot .is-reference .plot-focus {
+  fill: var(--bg-panel);
+  stroke: var(--mark);
+  stroke-width: 1.5;
+  opacity: 1;
+}
+.prose .detector-chart table {
+  table-layout: fixed;
+  color: var(--text-primary);
+}
+.prose .detector-chart :is(td, th) {
+  min-width: 0;
+  padding: 8px;
+  text-align: right;
+  white-space: normal;
+  vertical-align: middle;
+  font-size: inherit;
+  background: transparent;
+}
+.prose .detector-chart thead th {
+  background: var(--bg-raised);
+  padding-block: 0;
+  font-size: var(--type-sm-size);
+}
+.prose .detector-chart th:first-child {
+  text-align: left;
+  width: 32%;
+}
+.prose .detector-chart th:last-child {
+  width: 26%;
+}
+.detector-chart thead th button {
+  width: 100%;
+  padding-block: 8px;
+  min-height: 36px;
+  text-align: inherit;
+}
+.detector-chart thead th button::after {
+  display: inline-block;
+  margin-left: 4px;
+  content: '↕';
+  font-weight: 500;
+}
+.detector-chart th[aria-sort] {
+  color: var(--text-primary);
+}
+.detector-chart th[aria-sort='ascending'] button::after {
+  content: '↑';
+}
+.detector-chart th[aria-sort='descending'] button::after {
+  content: '↓';
+}
+.prose .detector-chart tbody th {
+  color: inherit;
+  white-space: nowrap;
+}
+.prose .detector-chart tbody th::before {
+  display: inline-block;
+  content: '';
+  width: 9px;
+  height: 9px;
+  margin-right: 8px;
+  background: var(--chart-context);
+  border-radius: 1px;
+}
+.prose .detector-chart tr[data-model^='folo'] th::before {
+  border-radius: 50%;
+  background: var(--chart-1);
+}
+.prose .detector-chart tbody td:last-child {
+  font-weight: var(--weight-semibold);
+}
+.prose .detector-chart tbody tr.is-highlighted {
+  background: var(--bg-raised);
+}
+.prose .detector-chart tbody tr.is-reference {
+  background: var(--accent-muted);
+}
+.prose .detector-chart tbody tr:hover td {
+  background: transparent;
+}
+.prose .detector-chart tbody tr:last-child :is(td, th) {
+  border-bottom: 1px solid var(--line-default);
+}
+.detector-chart tbody button,
+.detector-hint button {
+  text-decoration: underline;
+  text-decoration-color: var(--line-control);
+  text-underline-offset: 3px;
+}
+.detector-chart tbody button:hover,
+.detector-hint button:hover {
+  text-decoration-color: currentColor;
+}
+.detector-chart tbody button {
+  padding-block: 6px;
+  margin-block: -6px;
+}
+.detector-chart td small {
+  display: block;
+  font-size: 12px;
+  font-weight: var(--weight-regular);
+  line-height: 1.35;
+  color: var(--text-secondary);
+}
+.detector-hint {
+  padding-top: var(--space-2);
+  font-size: var(--type-sm-size);
+  color: var(--text-secondary);
+}
+.detector-chart figcaption {
+  margin-top: var(--space-4);
+  font-size: var(--type-sm-size);
+  line-height: 1.55;
+  color: var(--text-secondary);
+}
+@media (max-width: 639px) {
+  .prose details > .detector-chart {
+    margin-inline: calc(-1 * var(--space-4));
+  }
+}
+@container (max-width: 430px) {
+  .detector-save {
+    font-size: 13px;
+    padding-inline: 9px;
+  }
+  .detector-pickers {
+    gap: var(--space-2);
+  }
+  .detector-pickers label:has(.detector-score) {
+    flex-basis: 104px;
+  }
+  .detector-pickers label:has(.detector-cost) {
+    flex-basis: 145px;
+  }
+  .detector-pickers select {
+    font-size: var(--type-sm-size);
+    padding-inline: 4px;
+  }
+  .prose .detector-chart :is(th, td) {
+    padding-inline: 3px;
+    font-size: 12px;
+  }
+  .prose .detector-chart thead th {
+    font-size: 12px;
+  }
+  .prose .detector-chart tbody th::before {
+    margin-right: 4px;
+  }
+  .detector-plot {
+    margin-top: var(--space-2);
+  }
+}

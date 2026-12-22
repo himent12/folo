@@ -1,4 +1,4 @@
-// Check the final, standalone SVGs with installed Chrome. No web server or downloads needed.
+// Check the final, standalone SVGs with Chrome or Playwright's Chromium. No web server needed.
 import { readFileSync, readdirSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { chromium } from 'playwright-core';
@@ -9,7 +9,7 @@ const fonts = ['Regular', 'Medium', 'SemiBold'].map((style, i) => {
   const font = readFileSync(resolve(REPO_DIR, 'design/fonts', `Geist-${style}.woff2`));
   return `@font-face{font-family:Geist;font-weight:${400 + i * 100};src:url(data:font/woff2;base64,${font.toString('base64')})}`;
 });
-const browser = await chromium.launch({ channel: 'chrome' });
+const browser = await chromium.launch(process.env.FOLO_SHOOT_BROWSER === 'chromium' ? {} : { channel: 'chrome' });
 try {
   const page = await browser.newPage();
   const files = readdirSync(charts).filter((file) => file.endsWith('.svg'));

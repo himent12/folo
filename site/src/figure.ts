@@ -1,0 +1,136 @@
+// Save the selected axes and settings in a self-contained SVG, independent of screen width.
+import type { Detector } from '../scripts/detectors.ts';
+import { element, scatter } from './scatter.ts';
+
+/** Keep the timing caveat with the figure when it leaves the page. */
+export const timingVariation =
+  'The change with edge refinement falls within the variation between rounds.';
+
+/** Draw the current comparison on an 800-pixel canvas with exact values below it. */
+export function detectorFigure(
+  card: HTMLElement,
+  plotRows: Detector[],
+  rows: Detector[],
+  x: number,
+  y: number,
+  cost: string,
+  score: string,
+  decoding: Record<Detector['mode'], string>,
+  reference?: string,
+) {
+  const colors = getComputedStyle(card);
+  const color = (key: string) => colors.getPropertyValue('--' + key).trim();
+  const ink = color('text-primary'),
+    secondary = color('text-secondary'),
+    paper = color('bg-panel');
+  const title = score + ' vs. ' + cost;
+  const variation = x >= 3 ? timingVariation : '';
+  const height = variation ? 800 : 775;
+  const output = element('svg', {
+    width: 800,
+    height,
+    viewBox: `0 0 800 ${height}`,
+    role: 'img',
+    'aria-labelledby': 'title desc',
+    'font-family': 'Geist, system-ui, sans-serif',
+    style: 'font-variant-numeric:tabular-nums',
+  });
+  const text = (x: number, y: number, label: string, size = 16, fill = ink, weight = 400, anchor = 'start') =>
+    output.append(
+      element('text', { x, y, fill, 'font-size': size, 'font-weight': weight, 'text-anchor': anchor }, label),
+    );
+  const line = (y: number) =>
+    output.append(element('line', { x1: 36, y1: y, x2: 764, y2: y, stroke: color('line-default') }));
+  const display = (r: Detector) => [
+    r.model.replace('yolo', 'YOLO'),
+    decoding[r.mode],
+    r.costs[x].toFixed(x === 2 ? 3 : 2),
+    r.scores[y].toFixed(2),
+  ];
+  const legend = 'COCO val2017 accuracy  ·  5,000 images  ·  One pass at 640 × 640  ·  FP32';
+  const note =
+    [
+      'File sizes include packaging. FOLO weights expand in memory.',
+      'Parameter counts refer to the fused inference networks.',
+      'A multiply-add counts as two operations at 640 × 640.',
+    ][x] ?? 'Latency on one i7-14700KF P-core. 512 calls on 64 photos, batch 1, confidence 0.25.';
+  const method = 'FOLO uses SEBF and DFL-Rank at IoU 0.78. Accuracy uses confidence 0.001.';
+  const training = 'FOLO models-v2 and YOLO26 used different training data and budgets.';
+  const description = rows.map((r) => {
+    const [name, mode, price, result] = display(r);
+    const selected = r.model === reference ? ' (reference)' : '';
+    return `${name}${selected}, ${mode}, ${score} ${result} COCO points, ${cost} ${price}.`;
+  });
+  output.append(
+    element('title', { id: 'title' }, title),
+    element('desc', { id: 'desc' }, [legend + '.', ...description, training, method, note, variation].join(' ')),
+    element('rect', {
+      x: 0.5,
+      y: 0.5,
+      width: 799,
+      height: height - 1,
+      rx: 12,
+      fill: paper,
+      stroke: color('line-default'),
+    }),
+  );
+  text(36, 48, title, 29, ink, 600);
+  text(36, 77, legend, 17, secondary);
+
+  // Draw at a fixed width and resolve the actual theme, with no external CSS or hover state.
+  const plot = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+  plot.id = 'detector-export';
+  plot.classList.add('detector-plot');
+  plot.style.display = 'none';
+  scatter(plot, plotRows, y, x, cost, score, reference, 606);
+  card.append(plot);
+  try {
+    for (const node of plot.querySelectorAll<SVGElement>('text,line,circle,rect')) {
+      const style = getComputedStyle(node);
+      for (const prop of [
+        'fill',
+        'stroke',
+        'stroke-width',
+        'stroke-dasharray',
+        'opacity',
+        'font-size',
+        'font-weight',
+        'paint-order',
+      ]) {
+        node.setAttribute(prop, style.getPropertyValue(prop));
+      }
+    }
+  } finally {
+    plot.remove();
+  }
+  const marks = element('g', { transform: 'translate(36 98) scale(1.2)' });
+  marks.append(...plot.childNodes);
+  output.append(marks);
+
+  text(36, 508, 'Detector', 15, secondary, 500);
+  text(246, 508, 'Box selection', 15, secondary, 500);
+  text(608, 508, cost + ' ↓', 15, secondary, 500, 'end');
+  text(764, 508, score + ' ↑', 15, secondary, 500, 'end');
+  line(519);
+  rows.forEach((r, i) => {
+    const [name, mode, price, result] = display(r);
+    const cy = 544 + 32 * i;
+    text(
+      36,
+      cy,
+      name + (r.model === reference ? '  ·  reference' : ''),
+      16,
+      r.mode === 'nms' ? ink : color('chart-text-1'),
+      600,
+    );
+    text(246, cy, mode, 16, secondary);
+    text(608, cy, price, 16, ink, 500, 'end');
+    text(764, cy, result, 16, ink, 600, 'end');
+  });
+  line(659);
+  text(36, 690, training, 15, secondary);
+  text(36, 715, method, 15, secondary);
+  text(36, 740, note, 15, secondary);
+  if (variation) text(36, 765, variation, 15, secondary);
+  return new XMLSerializer().serializeToString(output);
+}

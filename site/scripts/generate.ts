@@ -3,6 +3,7 @@ import { mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'nod
 import { dirname, posix, resolve } from 'node:path';
 import type { MarkdownIt, Token } from 'markdown-it';
 import { BLOB_URL, GEN_DIR, LANDING_SRC, LLMS_SRC, NAV, REPO_DIR, slugFor } from './config.ts';
+import { detectorSources } from './detectors.ts';
 import { renderLanding } from './landing.ts';
 import { ICONS, shell, toc } from './layout.ts';
 import { clearListings, encodePath, extractHtmlAnchorHrefs, isExternalUrl, relUrl, resolveHref, rewriteLinks, rewriteMarkdown, type LinkContext, type PageRef } from './links.ts';
@@ -106,7 +107,7 @@ export async function generate({ write }: { write: boolean }): Promise<Generated
 
   if (problems.length) throw new SiteError(problems);
   if (write) { rmSync(GEN_DIR, { recursive: true, force: true }); for (const [path, data] of outputs) writeFile(path, data); }
-  return { inputs, sources: [LANDING_SRC, LLMS_SRC, 'design/tokens.json', ...navEntries.map((e) => e.src)] };
+  return { inputs, sources: [LANDING_SRC, LLMS_SRC, 'design/tokens.json', ...detectorSources, ...navEntries.map((e) => e.src)] };
 }
 
 function docMain(m: MarkdownIt, page: Page, prev?: Page, next?: Page): string {

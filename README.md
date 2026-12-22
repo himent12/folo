@@ -49,6 +49,9 @@ Run `folo weights pull folo-n` or `folo weights pull folo-s`. Add `--force` to r
 We measured accuracy and latency separately. Both tests used SEBF and DFL-Rank at IoU 0.78
 with edge refinement off.
 
+[Compare all four detectors](docs/BENCHMARKS.md#compare-detectors) ·
+[Get the interactive chart for offline use](site/README.md#compare-detectors-offline)
+
 ### Accuracy
 
 On [COCO val2017](docs/BENCHMARKS.md#one-pass-at-640-pixels), Nano gained **1.48 AP** and Small gained
