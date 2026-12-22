@@ -15,6 +15,7 @@ states what was true on its date; where a later one disagrees, the later one and
 | [PROCESS](PROCESS.md) | How the maintainers' agents work in T3 Code: GPT-6.3 Astra by default, Gemini 4 Neon for extreme performance optimization, and independent Sol + Neon PR reviews |
 | [AVX-512F activations and norm](avx512-ops.md) | Pure 16-wide AVX-512F elementwise activations, binary ops, and fused conditioned GroupNorm-FiLM-GELU / LayerNorm kernels with Intel SDE `-skx` parity and instruction-mix checks |
 | [NorMuon & Cautious MuSGD](normuon.md) | Neuron-wise second-moment normalisation (`NorMuon`) and cautious sign-agreement update masking for `MuSgd`, with convergence A/B and step timings |
+| [COCO Super-KD campaign](coco-superkd-campaign.md) | Six-stage Blackwell COCO-only Super-KD & LUT1 packing campaign (`folo2-l-plus` `49.91 AP` teacher → `folo-n` `40.44 AP` / `1.80 MB` `40.36 AP` packed and `folo2-s-plus` `45.92 AP` / `4.93 MB` `45.73 AP` packed, plus negative findings) |
 | [Frontier Nano COCO evaluation](frontier-nano.md) | End-to-end Tesla T4 COCO `train2017` / `val2017` (`pycocotools`) evaluation of `folo2-n-plus` (`v2_iou_head`, `v2_fdr_loops`, `v2_mhc_neck`, GO-LSD, STAL, NorMuon, Cautious MuSGD, zero-adapter CrossKD, `BoxFusion::W2`) |
 | [Paired views](paired-views.md) | Matching a mirrored second resolution to the first in original image coordinates, with accuracy and cost measurements |
 | [Four image views](pyramid-views.md) | Matching detections across four square inputs, refining the corners and measuring accuracy against cost |
