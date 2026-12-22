@@ -14,7 +14,8 @@ throughput, memory and the [raw YOLO26 measurements](../bench/baselines/results-
 
 The [`models-v2` release](https://github.com/himent12/folo/releases/tag/models-v2) has two detectors.
 [Pull either file](CLI.md#weights) for prediction or fine-tuning. Nano has the lowest latency.
-Small gains **5.44 AP points** over Nano and adds 3.13 MB to the download.
+Small adds 3.13 MB to the download. It scores **5.37 AP points** above Nano with edge
+refinement enabled on both models and **5.44 points** above Nano with it off.
 
 ### Compare detectors
 
