@@ -25,7 +25,6 @@ MODELS = ("folo-n", "folo-s", "yolo26n", "yolo26s")
 CASES = tuple(f"{model}/{mode}" for model in MODELS
               for mode in (("rank", "edges") if model.startswith("folo") else ("nms", "e2e")))
 WARMUP = 32
-CPU_THREADS = 8
 
 
 def schedule():
@@ -70,7 +69,7 @@ def read_rgb(stream, h, w, c):
     return raw
 
 
-def save_record(path: Path, data: dict):
+def record_json(data: dict) -> str:
     """Keep individual rounds on one line each, so the raw timings are reviewable."""
     def render(value, level):
         if isinstance(value, dict) and value:
@@ -84,11 +83,10 @@ def save_record(path: Path, data: dict):
         gap = "\n" + "  " * (level + 1)
         return left + gap + ("," + gap).join(items) + "\n" + "  " * level + right
 
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(render(data, 0) + "\n", encoding="utf-8", newline="\n")
+    return render(data, 0) + "\n"
 
 
-def run(worker, weights: Path, images: list[Path], target: str, wait: float) -> dict:
+def run(worker, weights: Path, images: list[Path], target: str, wait: float, threads: int) -> dict:
     import cv2
     import numpy as np
     import torch
@@ -108,8 +106,8 @@ def run(worker, weights: Path, images: list[Path], target: str, wait: float) -> 
         rgb = np.frombuffer(read_rgb(worker.stdout, h, w, c), dtype=np.uint8).reshape(h, w, c)
         bgr.append(np.ascontiguousarray(rgb[:, :, ::-1]))
     if cpu:
-        torch.set_num_threads(CPU_THREADS)
-        if header["gpu"] is not None or header["rayon_threads"] != CPU_THREADS:
+        torch.set_num_threads(threads)
+        if header["gpu"] is not None or header["rayon_threads"] != threads:
             raise RuntimeError("unexpected FOLO CPU execution settings")
     else:
         if torch.cuda.device_count() != 1 or torch.cuda.get_device_name(0) != header["gpu"]["adapter"]:
@@ -146,6 +144,9 @@ def run(worker, weights: Path, images: list[Path], target: str, wait: float) -> 
             if not cpu:
                 torch.cuda.synchronize()
             ns.append(time.perf_counter_ns() - t0)
+            if cpu and warmup and i == 0:
+                # Ultralytics resets this to its default when initializing each predictor.
+                torch.set_num_threads(threads)
             if hook is not None:
                 hook.remove()
             boxes += len(result)
@@ -154,7 +155,7 @@ def run(worker, weights: Path, images: list[Path], target: str, wait: float) -> 
             raise RuntimeError(f"unexpected input tensor for {case}: {seen}")
         if backend.end2end != (mode == "e2e") or backend.fp16 != fp16 or yolo.predictor.args.rect:
             raise RuntimeError(f"unexpected inference configuration for {case}")
-        if cpu and torch.get_num_threads() != CPU_THREADS:
+        if cpu and torch.get_num_threads() != threads:
             raise RuntimeError("PyTorch changed its CPU thread count")
         if torch.backends.cudnn.allow_tf32 or torch.backends.cuda.matmul.allow_tf32:
             raise RuntimeError("TF32 unexpectedly enabled")
@@ -163,7 +164,7 @@ def run(worker, weights: Path, images: list[Path], target: str, wait: float) -> 
     for case in CASES:
         measure(case, 0, WARMUP, warmup=True)
     cpu_load = wait_for_quiet_cpu(wait)
-    if cpu_load >= 15:
+    if not 0 <= cpu_load < 15:
         raise RuntimeError(f"CPU load at start was {cpu_load}%, need less than 15%")
     watch = None
     if not cpu:
@@ -190,6 +191,7 @@ def run(worker, weights: Path, images: list[Path], target: str, wait: float) -> 
     return {
         "started_utc": started, "device": "cpu" if cpu else "gpu", **header, "cpu": host,
         "os": platform.platform(), "python": platform.python_version(), "opencv": cv2.__version__,
+        "logical_cpus": os.cpu_count(), "opencv_threads": cv2.getNumThreads(),
         "torch_threads": torch.get_num_threads(), "omp_num_threads": os.getenv("OMP_NUM_THREADS"),
         "cudnn_benchmark": torch.backends.cudnn.benchmark, "cpu_load_pct_at_start": cpu_load,
         "telemetry": telemetry,
@@ -206,7 +208,18 @@ def main():
     args = cli([(name, dict(type=Path, required=True))
                 for name in ("--worker", "--weights", "--images", "--work-dir", "--out")]
                + [("--target", dict(choices=("cpu", "fp16", "fp32"), required=True)),
+                  ("--cpus", dict(type=str, help="comma-separated logical CPU indices, one per CPU thread")),
+                  ("--threads", dict(type=int, choices=(1, 8), default=8, help="threads for each CPU predictor")),
                   ("--wait", dict(type=float, default=120, help="seconds to wait for a quiet machine"))], __doc__)
+    affinity = None
+    if args.cpus:
+        import psutil
+        affinity = sorted(int(index) for index in args.cpus.split(","))
+        if (args.target != "cpu" or len(set(affinity)) != args.threads or len(affinity) != args.threads
+                or min(affinity) < 0):
+            raise SystemExit("use one distinct logical CPU per thread with --target cpu")
+        # Confine only the two benchmark processes, before loading either runtime.
+        psutil.Process().cpu_affinity(affinity)
     files = [args.weights / (m + (".pt" if m.startswith("yolo") else ".folo")) for m in MODELS]
     ids = read_json(Path(__file__).with_name("results-colab.json"))["inputs"]["inference_val2017"]
     images = [args.images / f"{i:012d}.jpg" for i in ids]
@@ -219,11 +232,18 @@ def main():
     isolate_ultralytics(args.work_dir.resolve())
     env = {**os.environ, "FOLO_GPU_TENSOR_CORES": "1" if args.target == "fp16" else "0"}
     if args.target == "cpu":
-        env["RAYON_NUM_THREADS"] = str(CPU_THREADS)
+        env["RAYON_NUM_THREADS"] = str(args.threads)
+    revision = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=Path(__file__).parent, text=True).strip()
     with subprocess.Popen([args.worker.resolve()], stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=env) as worker:
         os.environ["FOLO_BENCH_PIDS"] = f"{os.getpid()},{worker.pid}"
         try:
-            data = run(worker, args.weights, images, args.target, args.wait)
+            if affinity is not None:
+                psutil.Process(worker.pid).cpu_affinity(affinity)
+            data = run(worker, args.weights, images, args.target, args.wait, args.threads)
+            if affinity is not None:
+                for process in (psutil.Process(), psutil.Process(worker.pid)):
+                    if sorted(process.cpu_affinity()) != affinity:
+                        raise RuntimeError("benchmark CPU affinity changed")
         finally:
             worker.stdin.close()
             worker.stdout.close()
@@ -236,11 +256,13 @@ def main():
         raise SystemExit(f"FOLO worker exited with {worker.returncode}")
     for case, row in data["measurements"].items():
         print(f"{case:14}  median {row['median_ms']:.3f} ms  p90 {row['p90_ms']:.3f} ms")
-    save_record(args.out, {
-        "revision": subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip(),
+    record = record_json({
+        "revision": revision, "cpu_affinity": affinity,
         "rustc": subprocess.check_output(["rustc", "--version"], text=True).strip(),
         "sha256": digests, "worker_sha256": hashlib.sha256(args.worker.read_bytes()).hexdigest(), **data,
     })
+    args.out.parent.mkdir(parents=True, exist_ok=True)
+    args.out.write_text(record, encoding="utf-8", newline="\n")
 
 
 if __name__ == "__main__":
