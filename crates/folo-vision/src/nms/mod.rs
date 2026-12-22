@@ -2,9 +2,8 @@
 
 use crate::boxes::Xyxy;
 use crate::fusion::{
-    BoxFusion, ScoreRule, consensus_scores, dfl_cgr_diou_scores, dfl_cgr_scores, dfl_consensus_scores,
-    dfl_loop_scores, dfl_rank_scores, dfl_repulse_scores, elc_scores, fuse_boxes, fuse_boxes_sebf,
-    fuse_boxes_w2,
+    BoxFusion, ScoreRule, consensus_scores, dfl_consensus_scores, dfl_repulse_scores_with, elc_scores,
+    fuse_boxes, fuse_boxes_sebf, fuse_boxes_w2, fuse_sebf_and_dfl_rank,
 };
 use crate::model::HeadMode;
 use rayon::prelude::*;
@@ -183,91 +182,117 @@ fn finish(
     };
 
     let cs = cands.as_slice();
-    let prec_fn = by_cand(dfl.precision, cs);
-    let prec_ref = prec_fn.as_ref().map(|f| f as &dyn Fn(usize) -> [f32; 4]);
-    let fused = match cfg.fusion {
-        BoxFusion::None => None,
-        BoxFusion::Vote | BoxFusion::Dfl => Some(fuse_boxes(
+    let (mut dets, new_scores) = if !cfg.agnostic
+        && use_score_rule
+        && cfg.fusion == BoxFusion::Sebf
+        && cfg.score == ScoreRule::DflRank
+    {
+        let (fused, new_scores) = fuse_sebf_and_dfl_rank(
             &kept,
             &boxes,
             &scores,
             &classes,
-            cfg.agnostic,
-            cfg.fusion_iou,
-            (cfg.fusion == BoxFusion::Dfl).then_some(prec_ref).flatten(),
-        )),
-        BoxFusion::Sebf => Some(fuse_boxes_sebf(
-            &kept,
-            &boxes,
-            &scores,
-            &classes,
-            cfg.agnostic,
             cfg.fusion_iou,
             owner.as_deref(),
             cfg.iou,
-            prec_ref,
-        )),
-        BoxFusion::W2 => Some(fuse_boxes_w2(
-            &kept,
-            &boxes,
-            &scores,
-            &classes,
-            cfg.agnostic,
-            cfg.fusion_iou,
-            owner.as_deref(),
-            cfg.iou,
-            prec_ref,
-        )),
-    };
-    let mut dets: Vec<Detection> = kept
-        .iter()
-        .enumerate()
-        .map(|(i, &k)| Detection {
-            bbox: fused.as_ref().map_or(boxes[k], |f| f[i]),
-            score: kept_scores[i],
-            class: classes[k],
-        })
-        .collect();
-
-    let diou_own = (cfg.agnostic && calibrated && cfg.nms_kind == NmsKind::Diou)
-        .then(|| class_local_diou_owners(&kept, &boxes, &scores, &classes, cfg.iou));
-    let score_owner = if cfg.agnostic { diou_own.as_deref() } else { owner.as_deref() };
-    let new_scores = use_score_rule.then(|| match cfg.score {
-        ScoreRule::None => unreachable!(),
-        ScoreRule::Consensus => consensus_scores(&kept, &boxes, &scores, &classes),
-        ScoreRule::Elc => elc_scores(&kept, &boxes, &scores, &classes, score_owner, cfg.iou),
-        ScoreRule::DflConsensus => {
-            let bp = by_cand(dfl.bin_precision, cs);
-            let bp = bp.as_ref().map(|f| f as &dyn Fn(usize) -> [f32; 4]);
-            dfl_consensus_scores(&kept, &boxes, &scores, &classes, score_owner, cfg.iou, bp)
-        }
-        ScoreRule::DflRepulse
-        | ScoreRule::DflCgr
-        | ScoreRule::DflCgrDiou
-        | ScoreRule::DflLoop
-        | ScoreRule::DflRank => {
-            let repulse: Vec<Xyxy> = dets.iter().map(|d| d.bbox).collect();
-            let (ent, st) = (by_cand(dfl.entropy, cs), by_cand(dfl.strides, cs));
-            let scorer = match cfg.score {
-                ScoreRule::DflRank => dfl_rank_scores,
-                ScoreRule::DflLoop => dfl_loop_scores,
-                ScoreRule::DflCgrDiou => dfl_cgr_diou_scores,
-                ScoreRule::DflCgr => dfl_cgr_scores,
-                _ => dfl_repulse_scores,
-            };
-            scorer(
+            by_cand(dfl.precision, cs),
+            by_cand(dfl.entropy, cs),
+            by_cand(dfl.strides, cs),
+        );
+        let dets = kept
+            .iter()
+            .enumerate()
+            .map(|(i, &k)| Detection { bbox: fused[i], score: kept_scores[i], class: classes[k] })
+            .collect();
+        (dets, Some(new_scores))
+    } else {
+        let prec_fn = by_cand(dfl.precision, cs);
+        let prec_ref = prec_fn.as_ref().map(|f| f as &dyn Fn(usize) -> [f32; 4]);
+        let fused = match cfg.fusion {
+            BoxFusion::None => None,
+            BoxFusion::Vote | BoxFusion::Dfl => Some(fuse_boxes(
                 &kept,
                 &boxes,
-                &repulse,
                 &scores,
                 &classes,
-                score_owner,
+                cfg.agnostic,
+                cfg.fusion_iou,
+                (cfg.fusion == BoxFusion::Dfl).then_some(prec_ref).flatten(),
+            )),
+            BoxFusion::Sebf => Some(fuse_boxes_sebf(
+                &kept,
+                &boxes,
+                &scores,
+                &classes,
+                cfg.agnostic,
+                cfg.fusion_iou,
+                owner.as_deref(),
                 cfg.iou,
-                ent.as_ref().map(|f| f as &dyn Fn(usize) -> f32),
-                st.as_ref().map(|f| f as &dyn Fn(usize) -> f32),
-            )
-        }
-    });
+                prec_ref,
+            )),
+            BoxFusion::W2 => Some(fuse_boxes_w2(
+                &kept,
+                &boxes,
+                &scores,
+                &classes,
+                cfg.agnostic,
+                cfg.fusion_iou,
+                owner.as_deref(),
+                cfg.iou,
+                prec_ref,
+            )),
+        };
+        let dets: Vec<Detection> = kept
+            .iter()
+            .enumerate()
+            .map(|(i, &k)| Detection {
+                bbox: fused.as_ref().map_or(boxes[k], |f| f[i]),
+                score: kept_scores[i],
+                class: classes[k],
+            })
+            .collect();
+
+        let diou_own = (cfg.agnostic && calibrated && cfg.nms_kind == NmsKind::Diou)
+            .then(|| class_local_diou_owners(&kept, &boxes, &scores, &classes, cfg.iou));
+        let score_owner = if cfg.agnostic { diou_own.as_deref() } else { owner.as_deref() };
+        let new_scores = use_score_rule.then(|| match cfg.score {
+            ScoreRule::None => unreachable!(),
+            ScoreRule::Consensus => consensus_scores(&kept, &boxes, &scores, &classes),
+            ScoreRule::Elc => elc_scores(&kept, &boxes, &scores, &classes, score_owner, cfg.iou),
+            ScoreRule::DflConsensus => {
+                let bp = by_cand(dfl.bin_precision, cs);
+                let bp = bp.as_ref().map(|f| f as &dyn Fn(usize) -> [f32; 4]);
+                dfl_consensus_scores(&kept, &boxes, &scores, &classes, score_owner, cfg.iou, bp)
+            }
+            ScoreRule::DflRepulse
+            | ScoreRule::DflCgr
+            | ScoreRule::DflCgrDiou
+            | ScoreRule::DflLoop
+            | ScoreRule::DflRank => {
+                let owned_repulse;
+                let repulse: &[Xyxy] = match fused.as_deref() {
+                    Some(f) => f,
+                    None => {
+                        owned_repulse = dets.iter().map(|d| d.bbox).collect::<Vec<_>>();
+                        &owned_repulse
+                    }
+                };
+                dfl_repulse_scores_with(
+                    &kept,
+                    &boxes,
+                    repulse,
+                    &scores,
+                    &classes,
+                    score_owner,
+                    cfg.iou,
+                    by_cand(dfl.entropy, cs),
+                    by_cand(dfl.strides, cs),
+                    cfg.score,
+                )
+            }
+        });
+        (dets, new_scores)
+    };
     if let Some(new_scores) = new_scores {
         for (d, s) in dets.iter_mut().zip(new_scores) {
             d.score = s;

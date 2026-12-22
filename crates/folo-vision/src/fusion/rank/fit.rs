@@ -215,7 +215,7 @@ fn export_image(
         Some(&entropy),
         Some(&stride),
     );
-    let senders = Sources::select(&fused, &p);
+    let senders = Sources::select(&fused, &p, &kept, &classes);
     let input = RankInput {
         kept: &kept,
         boxes: &boxes,

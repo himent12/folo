@@ -83,11 +83,42 @@ enum ViewOutput<'a> {
 }
 
 impl ViewOutput<'_> {
-    fn adjust(self, dets: &mut [Vec<Detection>], letterboxes: &[Letterbox]) {
+    fn adjust_with_tensor(self, dets: &mut [Vec<Detection>], letterboxes: &[Letterbox], input: &Tensor) {
         match self {
             Self::Standard(Some(pair)) => pair.reflect_detections(dets),
             Self::Standard(None) => {}
-            Self::Edges(imgs) => crate::edges::refine_batch(imgs, letterboxes, dets),
+            Self::Edges(imgs) => {
+                if input.device().is_cpu()
+                    && input.dtype() == DType::F32
+                    && let [_, 3, h, w] = input.dims()
+                {
+                    let (h, w) = (*h, *w);
+                    if input
+                        .with_f32_slice(|pixels| {
+                            crate::edges::refine_batch_planar_f32(pixels, h, w, letterboxes, dets);
+                        })
+                        .is_ok()
+                    {
+                        return;
+                    }
+                }
+                crate::edges::refine_batch(imgs, letterboxes, dets);
+            }
+        }
+    }
+
+    fn adjust_with_rgb0(
+        self,
+        dets: &mut [Vec<Detection>],
+        letterboxes: &[Letterbox],
+        rgb0: &[u32],
+        h: usize,
+        w: usize,
+    ) {
+        match self {
+            Self::Standard(Some(pair)) => pair.reflect_detections(dets),
+            Self::Standard(None) => {}
+            Self::Edges(_) => crate::edges::refine_batch_rgb0(rgb0, h, w, letterboxes, dets),
         }
     }
 }
@@ -505,7 +536,7 @@ impl Predictor {
         let pre = ms(start);
         let (nms, n) = (self.nms_config(nms_override), batch.len() as f64);
         let finish = |mut dets: Vec<Vec<Detection>>| {
-            output.adjust(&mut dets, &batch.letterboxes);
+            output.adjust_with_tensor(&mut dets, &batch.letterboxes, &batch.input);
             self.finish_detections(&batch, dets)
         };
         macro_rules! run_cands {
@@ -595,9 +626,9 @@ impl Predictor {
                 )
             }
         };
-        folo_core::cpu::q8::recycle(rgb0);
         let t_unmap = Instant::now();
-        output.adjust(&mut dets, &letterboxes);
+        output.adjust_with_rgb0(&mut dets, &letterboxes, &rgb0[..b * h * w], h, w);
+        folo_core::cpu::q8::recycle(rgb0);
         let mapped = unmap_detections(dets, &letterboxes);
         let (post, n) = (post + ms(t_unmap), imgs.len() as f64);
         let timing = Timing::new(pre / n, inf / n, post / n);

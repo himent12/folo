@@ -10,6 +10,8 @@ use crate::boxes::Xyxy;
 pub(super) struct Members {
     offsets: Vec<usize>,
     indices: Vec<usize>,
+    /// True when every kept candidate `k` is already present in its own bucket `kp`.
+    has_self: bool,
 }
 
 impl Members {
@@ -18,7 +20,9 @@ impl Members {
             let p = owner as usize;
             (p < kept.len() && (agnostic || classes[j] == classes[kept[p]])).then_some((p, j))
         });
-        Self::group(kept.len(), pairs)
+        let mut grouped = Self::group(kept.len(), pairs);
+        grouped.has_self = kept.iter().enumerate().all(|(kp, &k)| owners.get(k) == Some(&(kp as u32)));
+        grouped
     }
 
     // Stable counting sort. The same two passes invert owners and group
@@ -38,7 +42,27 @@ impl Members {
             offsets[p] -= 1;
             indices[offsets[p]] = j;
         }
-        Self { offsets, indices }
+        Self { offsets, indices, has_self: false }
+    }
+
+    /// Visit every member of bucket `kp` in ascending input order, inserting `k` if omitted from a custom owner array.
+    #[inline]
+    pub(super) fn for_each(&self, kp: usize, k: usize, mut f: impl FnMut(usize)) {
+        let group = &self.indices[self.offsets[kp]..self.offsets[kp + 1]];
+        if self.has_self {
+            for &j in group {
+                f(j);
+            }
+            return;
+        }
+        let at = group.partition_point(|&j| j < k);
+        for &j in &group[..at] {
+            f(j);
+        }
+        f(k);
+        for &j in &group[at + usize::from(group.get(at) == Some(&k))..] {
+            f(j);
+        }
     }
 
     /// A custom owner array can omit the kept box. Merge it at its original position.

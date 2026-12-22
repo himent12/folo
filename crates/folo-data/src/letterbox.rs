@@ -141,6 +141,44 @@ impl Letterbox {
         out
     }
 
+    /// Resizes only the specified rows `selected_rows` (each in `0..self.resized[1]`) of `img` into a compact
+    /// `selected_rows.len() * self.resized[0] * 3` interleaved RGB buffer, bit-exact to the corresponding active
+    /// rows of [`Letterbox::apply`].
+    ///
+    /// # Panics
+    /// If the geometry was computed for another image size or any row index is `>= self.resized[1]`.
+    pub fn apply_selected_rows(&self, img: &Image, selected_rows: &[usize]) -> Vec<u8> {
+        assert_eq!([img.width, img.height], self.orig, "letterbox geometry computed for another size");
+        let (_, _, rw, rh) = self.checked_window();
+        assert!(
+            selected_rows.iter().all(|&y| y < rh),
+            "apply_selected_rows: row index out of resized height {rh}"
+        );
+        if selected_rows.is_empty() || rw == 0 {
+            return Vec::new();
+        }
+        let row_bytes = rw.checked_mul(3).expect("letterbox row stride overflow");
+        let total = row_bytes.checked_mul(selected_rows.len()).expect("letterbox output size overflow");
+        let rows = RowResizer::new(img, rw as u32, rh as u32);
+        let mut out = crate::buffers::scratch(total);
+        let band = |row_ids: &[usize], dst: &mut [u8]| {
+            let mut scratch = rows.band_scratch();
+            for (&y, drow) in row_ids.iter().zip(dst.chunks_exact_mut(row_bytes)) {
+                rows.row_with_scratch(y, drow, &mut scratch);
+            }
+        };
+        let band_rows = (64 * 1024 / row_bytes).max(1);
+        if crate::par::is_serial() || total < 64 * 1024 {
+            band(selected_rows, &mut out);
+        } else {
+            selected_rows
+                .par_chunks(band_rows)
+                .zip(out.par_chunks_mut(band_rows * row_bytes))
+                .for_each(|(ids, dst)| band(ids, dst));
+        }
+        out
+    }
+
     #[inline(always)]
     fn apply_planar_channels<'a, T: Copy + Send + Sync>(
         &self,
@@ -488,6 +526,28 @@ mod tests {
             let mut ser_u = vec![u32::MAX; want_u.len()];
             crate::par::serial(|| lb.apply_rgb0_u8(&img, PAD_VALUE, &mut ser_u));
             assert_eq!(ser_u, want_u);
+
+            let (left, top, rw, rh) = lb.checked_window();
+            let stride = lb.out[0] as usize * 3;
+            let selected: Vec<usize> = (0..rh).step_by(3).chain((rh > 1).then_some(rh - 1)).collect();
+            let got_sel = lb.apply_selected_rows(&img, &selected);
+            let ser_sel = crate::par::serial(|| lb.apply_selected_rows(&img, &selected));
+            assert_eq!(got_sel, ser_sel);
+            for (ci, &ry) in selected.iter().enumerate() {
+                let want_row =
+                    &canvas.data[(top + ry) * stride + left * 3..(top + ry) * stride + (left + rw) * 3];
+                let got_row = &got_sel[ci * rw * 3..(ci + 1) * rw * 3];
+                assert_eq!(got_row, want_row);
+            }
         }
+    }
+
+    #[test]
+    #[should_panic(expected = "apply_selected_rows: row index out of resized height")]
+    fn apply_selected_rows_panics_on_out_of_bounds_row_even_with_zero_width() {
+        let img = pattern_img(16, 16);
+        let lb =
+            Letterbox { orig: [16, 16], resized: [0, 8], out: [16, 16], ratio: [1.0, 0.5], pad: [0.0, 0.0] };
+        let _ = lb.apply_selected_rows(&img, &[8]);
     }
 }
