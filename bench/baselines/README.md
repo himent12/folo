@@ -9,6 +9,7 @@ one training step and the whole trainer. See its [reproduction steps](../../docs
 | file | what it does |
 |---|---|
 | [`yolo26_coco.py`](yolo26_coco.py) | Evaluate one YOLO26 head on all 5,000 validation photos with unrounded predictions |
+| [`test_yolo26_coco.py`](test_yolo26_coco.py) | Checks label conversion, COCO category IDs and full-precision predictions without a GPU or dataset |
 | [YOLO26 COCO records](results-yolo26-coco.json) | Checkpoint and prediction digests, observed inputs, box counts and the full precision and recall metrics for all four runs |
 | [`matched_predict.py`](matched_predict.py) | Runs the [Rust worker](../../crates/folo-vision/examples/matched_predict.rs) and the Ultralytics predictor in alternating blocks |
 | [One CPU thread](results-matched-cpu1.json) | Individual prediction times, environment, file digests, round order, background CPU load and box counts |

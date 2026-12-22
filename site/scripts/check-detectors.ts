@@ -34,6 +34,20 @@ async function downloadData(page: Page, extension: 'csv' | 'svg') {
   return Buffer.concat(chunks).toString('utf8');
 }
 
+// Nearly level points can hide a small difference. Check the visible labels and accessible description.
+async function checkMatchup(page: Page, xml: string, expected: string[]) {
+  const { desc, labels } = await page.evaluate((xml) => {
+    const doc = new DOMParser().parseFromString(xml, 'image/svg+xml');
+    const desc = doc.querySelector('svg > desc')!.textContent;
+    const labels = Array.from(doc.querySelectorAll('svg > text'), (el) => el.textContent);
+    return { desc, labels };
+  }, xml);
+  for (const value of expected) {
+    assert.ok(desc.includes(value), 'Missing from SVG description: ' + value);
+    assert.ok(labels.some((label) => label.includes(value)), 'Missing from visible SVG: ' + value);
+  }
+}
+
 async function verifySettings(page: Page) {
   const records = detectorComparison();
   const failures = await page.evaluate(async (records) => {
@@ -207,6 +221,9 @@ try {
     assert.match(xml, /YOLO26n, NMS, AP 40\.89 COCO points/);
     assert.match(xml, /folo-n \(reference\), DFL-Rank \+ edges, AP 40\.36 COCO points, Download \(MB\) 1\.80/);
     assert.doesNotMatch(xml, /var\(--|<script/);
+    await checkMatchup(page, xml, [
+      'FOLO v2 + edges vs. YOLO26 NMS', 'Nano −0.53 AP', 'Small −2.77 AP', 'NMS at IoU 0.70',
+    ]);
     assert.ok(
       await page.evaluate((xml) => {
         const doc = new DOMParser().parseFromString(xml, 'image/svg+xml');
@@ -243,6 +260,7 @@ try {
     // The table should sort independently of label placement in the plot.
     await header.click();
     const sorted = await downloadData(page, 'svg');
+    await checkMatchup(page, sorted, ['FOLO v2 vs. YOLO26 NMS', 'Nano −0.05 AP small', 'Small −4.67 AP small']);
     assert.ok(
       await page.evaluate(([before, after]) => {
         const parse = (xml: string) => new DOMParser().parseFromString(xml, 'image/svg+xml');
@@ -326,11 +344,18 @@ try {
   ]);
   await offline.locator('.detector-cost').selectOption('Median (ms)');
   const endToEnd = await downloadData(offline, 'svg');
+  await checkMatchup(offline, endToEnd, [
+    'FOLO v2 + edges vs. YOLO26 end-to-end', 'Nano +0.08 AP', 'Small −2.00 AP', 'default end-to-end head',
+  ]);
+  assert.doesNotMatch(endToEnd, /IoU 0\.70/);
   assert.match(endToEnd, /YOLO26n, End-to-end, AP 40\.28 COCO points, Median \(ms\) 69\.69/);
   assert.match(endToEnd, /YOLO26s, End-to-end, AP 47\.73 COCO points, Median \(ms\) 216\.83/);
   const full = await downloadData(offline, 'csv');
   assert.match(full, /"yolo26n","End-to-end","40\.28"[^\r\n]*"None","","300"/);
   assert.match(full, /"yolo26s","End-to-end","47\.73"[^\r\n]*"None","","300"/);
+  // Exercise the longest pair of labels with the longest head name and a latency footnote.
+  await offline.locator('.detector-score').selectOption('AP medium');
+  const widest = await downloadData(offline, 'svg');
   await verifySettings(offline);
   assert.equal(await offline.locator('[download]').count(), 0);
   const saved = await downloadData(offline, 'svg');
@@ -339,6 +364,20 @@ try {
   await downloaded.goto('data:image/svg+xml,' + encodeURIComponent(saved));
   const frame = await downloaded.locator('svg').boundingBox();
   assert.ok(frame && frame.width === 320 && frame.height === 320);
+  await downloaded.goto('data:image/svg+xml,' + encodeURIComponent(widest));
+  const collisions = await downloaded.locator('svg').evaluate((svg: SVGSVGElement) => {
+    const bounds = svg.getBoundingClientRect();
+    const labels = [...svg.querySelectorAll(':scope > text')];
+    const boxes = labels.map((node) => node.getBoundingClientRect());
+    return labels.filter((_, i) => {
+      const a = boxes[i];
+      if (a.left < bounds.left || a.right > bounds.right) return true;
+      return boxes.slice(i + 1).some(
+        (b) => a.left < b.right && a.right > b.left && a.top < b.bottom && a.bottom > b.top,
+      );
+    }).map((node) => node.textContent);
+  });
+  assert.deepEqual(collisions, [], 'Downloaded chart labels must fit without overlap');
   await downloaded.close();
   assert.match(saved, /512 calls on 64 photos/);
   assert.match(saved, /SEBF and DFL-Rank at IoU 0\.78/);

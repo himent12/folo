@@ -13,6 +13,7 @@ const packed = read('../../bench/baselines/results-blackwell.json');
 const yolo = read('../../bench/baselines/results-yolo26-coco.json');
 equal([yolo.dataset, yolo.images, yolo.imgsz, yolo.conf, yolo.max_det], ['COCO val2017', 5000, 640, 0.001, 300]);
 equal([yolo.rect, yolo.augment, yolo.iou], [false, false, 0.7]);
+equal([yolo.precision, yolo.cuda_tf32], ['FP32', false], 'YOLO26 accuracy precision');
 const points = (stats, factor, area) =>
   [stats.AP, stats.AP50, stats.AP75, ...area.map((k) => stats['AP_' + k]), stats.AR100].map((value) =>
     Number((value * factor).toFixed(2)),
@@ -56,6 +57,7 @@ for (const row of rows) {
       equal(run.sha256, cpu.sha256[model + '.pt'], key);
       equal(run.bytes, bytes, key);
       equal(run.nms, mode === 'nms', key);
+      equal(run.inst_sha256, 'e8c7f7908f1d7278341fae127d0da654f102f11bd7b21d8aeefa635b8c810b6f', key);
       equal(run.observed, { [`640x640/torch.float32/${run.nms ? 'False' : 'True'}/False`]: 5000 }, key);
       equal(scores, points(run, 1, ['S', 'M', 'L']), key);
     }

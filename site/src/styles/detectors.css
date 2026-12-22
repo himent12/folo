@@ -320,12 +320,6 @@
   .detector-pickers {
     gap: var(--space-2);
   }
-  .detector-pickers label:has(.detector-score) {
-    flex-basis: 104px;
-  }
-  .detector-pickers label:has(.detector-cost) {
-    flex-basis: 145px;
-  }
   .detector-pickers select {
     font-size: var(--type-sm-size);
     padding-inline: 4px;

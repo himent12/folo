@@ -1,7 +1,7 @@
 // Enhance the download-size picture on the landing page and in the benchmark guide.
 import type { Comparison, Detector } from '../scripts/detectors.ts';
 import { scatter } from './scatter.ts';
-import { detectorFigure, timingVariation } from './figure.ts';
+import { detectorFigure, headNote, timingVariation } from './figure.ts';
 import './styles/detectors.css';
 
 const costs = ['Download (MB)', 'Parameters (M)', 'GFLOPs', 'Median (ms)', 'p90 (ms)'];
@@ -283,7 +283,7 @@ export function compare(img: HTMLImageElement, offlineUrl?: string) {
     showDifferences();
     find('figcaption span').textContent = [
       edges.checked ? 'FOLO edges on.' : 'FOLO edges off.',
-      yoloMode === 'nms' ? 'YOLO26 uses NMS at IoU 0.70.' : 'YOLO26 uses its default end-to-end head.',
+      headNote(yoloMode === 'nms'),
       scoreNotes[score.value],
       costNotes[x] ?? timingNotes,
     ].join(' ');

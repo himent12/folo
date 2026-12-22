@@ -22,8 +22,6 @@ def sha256(path):
 
 def square(coco, annotations, folder):
     """Preserve the JPEGs. Use a private dataset so the validator skips automatic COCO scoring."""
-    import yaml
-
     gt = json.loads(annotations.read_bytes())
     categories = sorted(gt["categories"], key=lambda c: c["id"])
     ids = [c["id"] for c in categories]
@@ -46,10 +44,35 @@ def square(coco, annotations, folder):
             if bw > 0 and bh > 0:
                 row = index[obj["category_id"]], (x + bw / 2) / w, (y + bh / 2) / h, bw / w, bh / h
                 lines.append(" ".join(map(str, row)))
-        (folder / "labels/val" / (stem + ".txt")).write_text("\n".join(lines))
+        (folder / "labels/val" / (stem + ".txt")).write_text("\n".join(lines), encoding="utf-8")
+    # JSON is valid YAML. Preserve Unicode paths without depending on the host code page.
     path = folder / "square.yaml"
-    path.write_text(yaml.safe_dump(dict(path=str(folder), train="images/val", val="images/val", names=names)))
+    config = dict(path=str(folder), train="images/val", val="images/val", names=names)
+    path.write_text(json.dumps(config, ensure_ascii=False), encoding="utf-8")
     return path, ids, names
+
+
+def opencv_version(cv2):
+    """Keep the wheel build when available, also supporting headless and custom builds."""
+    try:
+        return importlib.metadata.version("opencv-python")
+    except importlib.metadata.PackageNotFoundError:
+        return cv2.__version__
+
+
+def write_predictions(rows, ids, out):
+    """Map one-based validator classes back to sparse COCO category IDs without rounding."""
+    with out.open("x", encoding="utf-8") as stream:
+        stream.write("[")
+        for i, row in enumerate(rows):
+            category = row["category_id"]
+            if not 1 <= category <= len(ids):
+                raise ValueError(f"Unexpected COCO class index {category}")
+            row["category_id"] = ids[category - 1]
+            if i:
+                stream.write(",")
+            stream.write(json.dumps(row, separators=(",", ":"), allow_nan=False) + "\n")
+        stream.write("]")
 
 
 def predict(weights, dataset, ids, names, nms, out):
@@ -63,6 +86,7 @@ def predict(weights, dataset, ids, names, nms, out):
     for key in ("sync", "clearml", "comet", "dvc", "mlflow", "raytune", "tensorboard", "wandb", "neptune", "hub"):
         if key in settings:
             dict.__setitem__(settings, key, False)
+    cv_version = opencv_version(cv2)
     cv2.setNumThreads(1)
     torch.set_num_threads(2)
     torch.backends.cuda.matmul.allow_tf32 = False
@@ -104,18 +128,13 @@ def predict(weights, dataset, ids, names, nms, out):
     if counts != {f"640x640/torch.float32/{not nms}/False": 5000}:
         raise ValueError(f"Unexpected input shape, precision, head, mode or image count: {counts}")
     rows = json.loads((Path(result.save_dir) / "predictions.json").read_bytes())
-    with out.open("x", encoding="utf-8") as stream:
-        for i, row in enumerate(rows):
-            category = row["category_id"]
-            if not 1 <= category <= len(ids):
-                raise ValueError(f"Unexpected COCO class index {category}")
-            row["category_id"] = ids[category - 1]
-            stream.write(("[" if i == 0 else ",") + json.dumps(row, separators=(",", ":"), allow_nan=False) + "\n")
-        stream.write("]")
+    write_predictions(rows, ids, out)
+    if not rows:
+        raise ValueError("No predictions to score on COCO val2017")
     return dict(
         tag=out.stem, version=__version__, torch=str(torch.__version__), nms=nms, sha256=sha256(weights),
         bytes=weights.stat().st_size, observed=counts, boxes=len(rows), wall=time.monotonic() - start,
-        output_sha256=sha256(out), cv2=importlib.metadata.version("opencv-python"),
+        output_sha256=sha256(out), cv2=cv_version,
     )
 
 
@@ -133,7 +152,7 @@ def evaluate(annotations, path):
     scores.accumulate()
     scores.summarize()
     return dict(
-        inst_sha256=sha256(annotations), evaluator=importlib.metadata.version("pycocotools"),
+        inst_sha256=sha256(annotations),
         python=platform.python_version(), numpy=np.__version__, **dict(zip(METRICS, scores.stats * 100, strict=True)),
     )
 
@@ -155,6 +174,7 @@ def main():
         raise ValueError("Use the official v8.4.0 weights from the matched comparison")
     if sha256(annotations) != "e8c7f7908f1d7278341fae127d0da654f102f11bd7b21d8aeefa635b8c810b6f":
         raise ValueError("Expected the COCO 2017 validation annotations")
+    evaluator = importlib.metadata.version("pycocotools")
     work = args.work_dir.resolve() / tag
     work.mkdir(parents=True)
     os.environ.update(
@@ -165,8 +185,8 @@ def main():
     with TemporaryDirectory(dir=work) as temp:
         dataset, ids, names = square(coco, annotations, Path(temp))
         run = predict(model, dataset, ids, names, args.head == "nms", path)
-    run.update(evaluate(annotations, path))
-    (work / "metrics.json").write_text(json.dumps(run, indent=2, allow_nan=False) + "\n")
+    run.update(evaluate(annotations, path), evaluator=evaluator)
+    (work / "metrics.json").write_text(json.dumps(run, indent=2, allow_nan=False) + "\n", encoding="utf-8")
 
 
 if __name__ == "__main__":

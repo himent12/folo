@@ -4,7 +4,12 @@ import { element, scatter } from './scatter.ts';
 
 /** Keep the timing caveat with the figure when it leaves the page. */
 export const timingVariation =
-  'The change with edge refinement falls within the variation between rounds.';
+  'Median gaps from edge refinement or head choice fall within the variation between rounds.';
+
+/** Describe the selected head in both the page caption and the exported figure. */
+export function headNote(nms: boolean) {
+  return nms ? 'YOLO26 uses NMS at IoU 0.70.' : 'YOLO26 uses its default end-to-end head.';
+}
 
 /** Draw the current comparison on an 800-pixel canvas with exact values below it. */
 export function detectorFigure(
@@ -47,14 +52,16 @@ export function detectorFigure(
     r.costs[x].toFixed(x === 2 ? 3 : 2),
     r.scores[y].toFixed(2),
   ];
-  const legend = 'COCO val2017 accuracy  ·  5,000 images  ·  One pass at 640 × 640  ·  FP32';
+  // Reuse the displayed, rounded differences even when the rows have been sorted or a reference is active.
+  const matchup = Array.from(card.querySelectorAll('.detector-matchup > *'), (node) => node.textContent);
+  const legend = 'COCO val2017 accuracy  ·  5,000 images  ·  One 640 × 640 pass  ·  FP32  ·  Confidence 0.001';
   const note =
     [
       'File sizes include packaging. FOLO weights expand in memory.',
       'Parameter counts refer to the fused inference networks.',
       'A multiply-add counts as two operations at 640 × 640.',
     ][x] ?? 'Latency on one i7-14700KF P-core. 512 calls on 64 photos, batch 1, confidence 0.25.';
-  const method = 'FOLO uses SEBF and DFL-Rank at IoU 0.78. Accuracy uses confidence 0.001.';
+  const method = 'FOLO uses SEBF and DFL-Rank at IoU 0.78. ' + headNote(plotRows.some((r) => r.mode === 'nms'));
   const training = 'FOLO models-v2 and YOLO26 used different training data and budgets.';
   const description = rows.map((r) => {
     const [name, mode, price, result] = display(r);
@@ -63,7 +70,11 @@ export function detectorFigure(
   });
   output.append(
     element('title', { id: 'title' }, title),
-    element('desc', { id: 'desc' }, [legend + '.', ...description, training, method, note, variation].join(' ')),
+    element(
+      'desc',
+      { id: 'desc' },
+      [legend + '.', matchup.join('. ') + '.', ...description, training, method, note, variation].join(' '),
+    ),
     element('rect', {
       x: 0.5,
       y: 0.5,
@@ -74,8 +85,11 @@ export function detectorFigure(
       stroke: color('line-default'),
     }),
   );
-  text(36, 48, title, 29, ink, 600);
-  text(36, 77, legend, 17, secondary);
+  text(36, 42, title, 29, ink, 600);
+  text(36, 70, legend, 16, secondary);
+  text(36, 101, matchup[0], 15, ink, 500);
+  text(550, 101, matchup[1], 15, ink, 600, 'end');
+  text(764, 101, matchup[2], 15, ink, 600, 'end');
 
   // Draw at a fixed width and resolve the actual theme, with no external CSS or hover state.
   const plot = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
@@ -103,18 +117,18 @@ export function detectorFigure(
   } finally {
     plot.remove();
   }
-  const marks = element('g', { transform: 'translate(36 98) scale(1.2)' });
+  const marks = element('g', { transform: 'translate(36 116) scale(1.2)' });
   marks.append(...plot.childNodes);
   output.append(marks);
 
-  text(36, 508, 'Detector', 15, secondary, 500);
-  text(246, 508, 'Box selection', 15, secondary, 500);
-  text(608, 508, cost + ' ↓', 15, secondary, 500, 'end');
-  text(764, 508, score + ' ↑', 15, secondary, 500, 'end');
-  line(519);
+  text(36, 518, 'Detector', 15, secondary, 500);
+  text(246, 518, 'Box selection', 15, secondary, 500);
+  text(608, 518, cost + ' ↓', 15, secondary, 500, 'end');
+  text(764, 518, score + ' ↑', 15, secondary, 500, 'end');
+  line(529);
   rows.forEach((r, i) => {
     const [name, mode, price, result] = display(r);
-    const cy = 544 + 32 * i;
+    const cy = 552 + 30 * i;
     text(
       36,
       cy,
