@@ -23,6 +23,9 @@ interface TimingRecord {
   rect: boolean;
   batch: number;
   conf: number;
+  max_det: number;
+  folo: { fusion: string; score: string; iou: number };
+  yolo_nms_iou: number;
   val2017: number[];
   measurements: Record<string, { calls: number; median_ms: number; p90_ms: number; round_medians_ms: number[] }>;
 }
@@ -42,6 +45,11 @@ export function detectorComparison() {
     run.rect ||
     run.batch !== 1 ||
     run.conf !== 0.25 ||
+    run.max_det !== 300 ||
+    run.folo.fusion !== 'sebf' ||
+    run.folo.score !== 'dfl-rank' ||
+    run.folo.iou !== 0.78 ||
+    run.yolo_nms_iou !== 0.7 ||
     run.val2017.length !== 64
   ) {
     throw new Error('CPU measurements do not match the published comparison settings');

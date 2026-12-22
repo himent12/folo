@@ -41,19 +41,20 @@ function labelBox(x: number, y: number, w: number, area: Box, taken: Box[]): Box
   throw new Error('Insufficient space to label this comparison');
 }
 
-let clipId = 0;
+let plotId = 0;
 const radius = 11;
 
 // Share the overlapping part of two targets at the perpendicular bisector. Clipping
 // both the ink and the hit area keeps the nearer point visible and clickable, even
 // when two measured positions are less than a pixel apart. Labels stay independent.
-function markerLayer(group: SVGElement, point: { x: number; y: number }, points: (typeof point)[]) {
+function markerLayer(group: SVGElement, points: { x: number; y: number }[], index: number, prefix: string) {
+  const point = points[index];
   let layer = group;
-  for (const other of points) {
+  for (const [i, other] of points.entries()) {
     const dx = point.x - other.x;
     const dy = point.y - other.y;
     if (other === point || Math.hypot(dx, dy) >= 2 * radius) continue;
-    const id = 'detector-clip-' + ++clipId;
+    const id = `${prefix}-clip-${index}-${i}`;
     const clip = element('clipPath', { id });
     const angle = (Math.atan2(dy, dx) * 180) / Math.PI;
     clip.append(
@@ -128,8 +129,9 @@ export function scatter(
     );
   }
   const taken = points.map(({ x, y }) => ({ x: x - 8, y: y - 8, w: 16, h: 16 }));
-  for (const point of points) {
-    const { m, x, y } = point;
+  // Scope references to this plot. Standalone downloads use a stable ID.
+  svg.id ||= 'detector-plot-' + ++plotId;
+  for (const [index, { m, x, y }] of points.entries()) {
     const own = m.mode !== 'nms';
     const group = element('g', { 'data-model': m.model, class: own ? 'plot-folo' : 'plot-yolo' });
     if (reference === m.model) group.classList.add('is-reference');
@@ -138,7 +140,7 @@ export function scatter(
     const mid = box.y + box.h / 2;
     if (Math.abs(y - mid) > 1)
       group.append(element('line', { x1: x, y1: y, x2: x < box.x ? box.x : box.x + box.w, y2: mid }));
-    markerLayer(group, point, points).append(
+    markerLayer(group, points, index, svg.id).append(
       element('circle', { cx: x, cy: y, r: radius, class: 'plot-focus' }),
       own
         ? element('circle', { cx: x, cy: y, r: 6, class: 'plot-mark' })

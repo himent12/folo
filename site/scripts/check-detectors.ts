@@ -185,7 +185,7 @@ try {
     const xml = await downloadData(page, 'svg');
     assert.match(xml, /AP vs\. Download \(MB\)/);
     assert.match(xml, /folo-n  ·  reference/);
-    assert.match(xml, /40\.36/);
+    assert.match(xml, /folo-n \(reference\), DFL-Rank \+ edges, AP 40\.36 COCO points, Download \(MB\) 1\.80/);
     assert.doesNotMatch(xml, /var\(--|<script/);
     assert.ok(
       await page.evaluate((xml) => {
@@ -210,6 +210,8 @@ try {
       /"Accuracy confidence","Latency confidence","Latency batch size","Latency images","Timed calls"/,
     );
     for (const line of csv.trim().split('\r\n').slice(1)) {
+      const selection = line.startsWith('"folo-') ? '"SEBF","0.78"' : '"None","0.7"';
+      assert.ok(line.includes(selection + ',"300","640x640"'));
       assert.ok(line.endsWith('"640x640","FP32","COCO val2017","5000","0.001","0.25","1","64","512"'));
     }
     // These two centers are less than one pixel apart. The standalone figure
@@ -217,19 +219,26 @@ try {
     await page.locator('.detector-score').selectOption('AP small');
     await page.locator('.detector-cost').selectOption('GFLOPs');
     const close = await downloadData(page, 'svg');
+    if (width === 390) assert.equal(await downloadData(page, 'svg'), close);
     // The table should sort independently of label placement in the plot.
     await header.click();
     const sorted = await downloadData(page, 'svg');
-    assert.notEqual(close, sorted);
     assert.ok(
       await page.evaluate(([before, after]) => {
         const parse = (xml: string) => new DOMParser().parseFromString(xml, 'image/svg+xml');
-        const doc = parse(before);
+        const doc = parse(before), reordered = parse(after);
+        const order = (svg: Document) =>
+          [...svg.querySelectorAll('svg > text')]
+            .map((t) => t.textContent)
+            .filter((s) => /^(folo-|YOLO26)[ns]$/.test(s))
+            .join(',');
         const labels = (svg: Document) =>
           [...svg.querySelectorAll('[data-model] text')].map((t) => t.outerHTML).join('');
         const halves = [...doc.querySelectorAll('[clip-path]')];
         return (
-          labels(doc) === labels(parse(after)) &&
+          order(doc) === 'YOLO26s,folo-s,folo-n,YOLO26n' &&
+          order(reordered) === 'YOLO26n,folo-n,folo-s,YOLO26s' &&
+          labels(doc) === labels(reordered) &&
           halves.length >= 2 &&
           halves.every((g) => !!doc.getElementById(g.getAttribute('clip-path')!.slice(5, -1)))
         );

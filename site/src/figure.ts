@@ -56,10 +56,14 @@ export function detectorFigure(
     ][x] ?? 'Latency on one i7-14700KF P-core. 512 calls on 64 photos, batch 1, confidence 0.25.';
   const method = 'FOLO uses SEBF and DFL-Rank at IoU 0.78. Accuracy uses confidence 0.001.';
   const training = 'FOLO models-v2 and YOLO26 used different training data and budgets.';
-  const description = [legend, ...rows.map((r) => display(r).join(', '))].join('. ');
+  const description = rows.map((r) => {
+    const [name, mode, price, result] = display(r);
+    const selected = r.model === reference ? ' (reference)' : '';
+    return `${name}${selected}, ${mode}, ${score} ${result} COCO points, ${cost} ${price}.`;
+  });
   output.append(
     element('title', { id: 'title' }, title),
-    element('desc', { id: 'desc' }, [description + '.', training, method, note, variation].join(' ')),
+    element('desc', { id: 'desc' }, [legend + '.', ...description, training, method, note, variation].join(' ')),
     element('rect', {
       x: 0.5,
       y: 0.5,
@@ -75,6 +79,7 @@ export function detectorFigure(
 
   // Draw at a fixed width and resolve the actual theme, with no external CSS or hover state.
   const plot = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+  plot.id = 'detector-export';
   plot.classList.add('detector-plot');
   plot.style.display = 'none';
   scatter(plot, plotRows, y, x, cost, score, reference, 606);
