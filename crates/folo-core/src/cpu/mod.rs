@@ -35,6 +35,7 @@ mod winograd_tests;
 
 #[cfg(not(target_arch = "wasm32"))]
 pub use conv::try_project_up2x;
+pub use conv::uses_winograd4_3x3;
 pub use elementwise::{SILU_MAX_REL_ERR, fast_exp, silu, silu_backward};
 pub(crate) use pool_alloc::{alloc_filled, alloc_uninit, alloc_zeroed, recycle};
 pub use pool_alloc::{buffer_cache_bytes, clear_buffer_cache, poison_uninit, set_buffer_cache_limit};

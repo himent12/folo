@@ -22,21 +22,22 @@ const G4: [[f64; 3]; 6] = [
     [0.0, 0.0, 1.0],
 ];
 
+/// Whether a dense 3×3 stride-1 padding-1 dilation-1 single-group inference conv with channels
+/// `(c_in, c_out)` and output spatial dimensions `(oh, ow)` takes Winograd F(4×4, 3×3).
+pub fn uses_winograd4_3x3(c_in: usize, c_out: usize, oh: usize, ow: usize) -> bool {
+    let tiles = oh.div_ceil(4).saturating_mul(ow.div_ceil(4));
+    let exact_20 = oh >= 20
+        && ow >= 20
+        && oh.is_multiple_of(4)
+        && ow.is_multiple_of(4)
+        && c_in.saturating_mul(c_out) >= 8192;
+    let large = oh >= 24 && ow >= 24 && ((tiles >= 56 && c_in.saturating_mul(c_out) >= 2048) || tiles >= 200);
+    c_in >= 16 && c_out >= 8 && c_in.saturating_add(c_out) <= MAX_CHANNELS && (large || exact_20)
+}
+
 /// Whether the inference forward of `g` takes Winograd F(4x4, 3x3) over F(2x2, 3x3) and direct conv.
 pub(crate) fn uses_winograd4(g: &ConvGeom) -> bool {
-    let tiles = g.oh.div_ceil(4).saturating_mul(g.ow.div_ceil(4));
-    let exact_20 = g.oh >= 20
-        && g.ow >= 20
-        && g.oh.is_multiple_of(4)
-        && g.ow.is_multiple_of(4)
-        && g.c.saturating_mul(g.o) >= 8192;
-    let large =
-        g.oh >= 24 && g.ow >= 24 && ((tiles >= 56 && g.c.saturating_mul(g.o) >= 2048) || tiles >= 200);
-    winograd_shape(g)
-        && g.c >= 16
-        && g.o >= 8
-        && g.c.saturating_add(g.o) <= MAX_CHANNELS
-        && (large || exact_20)
+    winograd_shape(g) && uses_winograd4_3x3(g.c, g.o, g.oh, g.ow)
 }
 
 #[cfg(test)]

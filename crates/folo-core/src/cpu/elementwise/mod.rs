@@ -34,7 +34,7 @@ pub(crate) use cat::cat_contiguous_slices;
 pub(crate) use inplace_simd::{InplaceOp, binary_inplace, mul_scalar_inplace};
 
 #[cfg(target_arch = "x86_64")]
-pub(crate) use avx512_ops::{gelu16, has_avx512f};
+pub(crate) use avx512_ops::{gelu16, has_avx512f, silu16};
 pub use simd::SILU_MAX_REL_ERR;
 pub(crate) use simd::{exp_scalar, silu_bias_inplace};
 #[cfg(target_arch = "x86_64")]

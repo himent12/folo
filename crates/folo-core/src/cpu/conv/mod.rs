@@ -41,6 +41,7 @@ pub use up2x::try_project_up2x;
 #[cfg(test)]
 pub(crate) use winograd::calls as winograd_calls;
 pub(crate) use winograd::{transform_weights, uses_winograd, winograd_forward, winograd_forward_at};
+pub use winograd4::uses_winograd4_3x3;
 #[cfg(test)]
 pub(crate) use winograd4::{calls4 as winograd4_calls, transform_weights4, transform4_attempts};
 pub(crate) use winograd4::{try_transform_weights4, uses_winograd4, winograd4_forward, winograd4_forward_at};

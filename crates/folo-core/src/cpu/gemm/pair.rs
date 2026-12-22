@@ -34,52 +34,6 @@ pub(super) fn enabled(m: usize, n: usize, kc: usize) -> bool {
     m >= MR && n >= 2 * NR && kc >= MIN_KC && available()
 }
 
-/// 16-wide AVX-512F FMA SiLU (`x * sigmoid(x)`), bit-identical to `elementwise::silu8` and
-/// `elementwise::avx512_ops::silu16` (Cody-Waite reduction, degree-5 minimax exp, factored Householder-6 reciprocal).
-#[target_feature(enable = "avx512f")]
-#[inline]
-fn silu16_avx512(x: __m512) -> __m512 {
-    const LOG2E: f32 = std::f32::consts::LOG2_E;
-    const LN2_HI: f32 = 0.693_359_4;
-    const LN2_LO: f32 = -2.121_944_4e-4;
-    const EXP5_C5: f32 = 8.290_312e-3;
-    const EXP5_C4: f32 = 4.189_795_3e-2;
-    const EXP5_C3: f32 = 1.666_763_6e-1;
-    const EXP5_C2: f32 = 4.999_915e-1;
-    const EXP5_C1: f32 = 9.999_997e-1;
-    const EXP_MAGIC_0: f32 = 12_582_912.0;
-    const EXP_MAGIC_0_BITS: i32 = 0x4B40_0000;
-    const RECIP_MAGIC: i32 = 0x7EF3_11C3_u32 as i32;
-
-    let (one, zero, magic0) = (_mm512_set1_ps(1.0), _mm512_setzero_ps(), _mm512_set1_ps(EXP_MAGIC_0));
-    let abs_x = _mm512_castsi512_ps(_mm512_and_epi32(_mm512_castps_si512(x), _mm512_set1_epi32(0x7FFF_FFFF)));
-    let t = _mm512_max_ps(_mm512_sub_ps(zero, abs_x), _mm512_set1_ps(-104.0));
-    let z = _mm512_fmadd_ps(t, _mm512_set1_ps(LOG2E), magic0);
-    let n = _mm512_sub_ps(z, magic0);
-    let r = _mm512_fnmadd_ps(n, _mm512_set1_ps(LN2_LO), _mm512_fnmadd_ps(n, _mm512_set1_ps(LN2_HI), t));
-    let mut p = _mm512_set1_ps(EXP5_C5);
-    p = _mm512_fmadd_ps(p, r, _mm512_set1_ps(EXP5_C4));
-    p = _mm512_fmadd_ps(p, r, _mm512_set1_ps(EXP5_C3));
-    p = _mm512_fmadd_ps(p, r, _mm512_set1_ps(EXP5_C2));
-    p = _mm512_fmadd_ps(p, r, _mm512_set1_ps(EXP5_C1));
-    let y = _mm512_fmadd_ps(p, r, one);
-    let ni = _mm512_sub_epi32(_mm512_castps_si512(z), _mm512_set1_epi32(EXP_MAGIC_0_BITS));
-    let n1 = _mm512_srai_epi32::<1>(ni);
-    let n2 = _mm512_sub_epi32(ni, n1);
-    let bias127 = _mm512_set1_epi32(127);
-    let s1 = _mm512_castsi512_ps(_mm512_slli_epi32::<23>(_mm512_add_epi32(n1, bias127)));
-    let s2 = _mm512_castsi512_ps(_mm512_slli_epi32::<23>(_mm512_add_epi32(n2, bias127)));
-    let e = _mm512_mul_ps(_mm512_mul_ps(y, s1), s2);
-    let d = _mm512_add_ps(one, e);
-    let r0 = _mm512_castsi512_ps(_mm512_sub_epi32(_mm512_set1_epi32(RECIP_MAGIC), _mm512_castps_si512(d)));
-    let e0 = _mm512_fnmadd_ps(d, r0, one);
-    let u = _mm512_fmadd_ps(r0, e0, r0);
-    let e2 = _mm512_mul_ps(e0, e0);
-    let rec = _mm512_fmadd_ps(u, _mm512_fmadd_ps(e2, e2, e2), u);
-    let ge = _mm512_cmp_ps_mask::<_CMP_GE_OQ>(x, zero);
-    _mm512_mul_ps(x, _mm512_mask_blend_ps(ge, _mm512_mul_ps(e, rec), rec))
-}
-
 /// Apply bias + fused activation in 16-wide AVX-512F registers, bit-identical to `apply_bias_act_avx2`.
 #[target_feature(enable = "avx512f")]
 #[inline]
@@ -87,7 +41,7 @@ fn apply_bias_act_avx512(v: __m512, act: Option<UnaryOp>, bv: __m512) -> __m512 
     let x = _mm512_add_ps(v, bv);
     match act {
         None => x,
-        Some(UnaryOp::Silu) => silu16_avx512(x),
+        Some(UnaryOp::Silu) => crate::cpu::elementwise::silu16(x),
         Some(UnaryOp::Relu) => _mm512_max_ps(x, _mm512_setzero_ps()),
         Some(UnaryOp::LeakyRelu(a)) => {
             let pos = _mm512_cmp_ps_mask::<_CMP_GT_OQ>(x, _mm512_setzero_ps());

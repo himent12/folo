@@ -88,38 +88,16 @@ pub fn try_project_upcat2x(
     })
 }
 
-// Borrow distinct contiguous inputs zero-copy under one deduplicated non-blocking
-// set of read guards; pre-allocate and snapshot only aliased or non-contiguous
-// inputs so `alloc_uninit` never runs while holding a storage lock.
-fn with_projection_inputs<const N: usize, R>(
-    ts: [&Tensor; N],
-    f: impl FnOnce([PooledSlice<'_>; N]) -> Result<R>,
-) -> Result<Option<R>> {
-    let aliased = |i: usize| ts.iter().enumerate().any(|(j, other)| j != i && ts[i].same_storage(other));
-    let mut scratch: [Option<PooledSlice<'static>>; N] = std::array::from_fn(|i| {
-        (aliased(i) || ts[i].layout().contiguous_range().is_none())
-            .then(|| PooledSlice::Owned(alloc_uninit(ts[i].numel())))
-    });
-    crate::ops::try_with_views_dyn(&ts, |views| -> Result<R> {
-        let mut iter = scratch.iter_mut();
-        let mut slices: Vec<PooledSlice<'_>> = Vec::with_capacity(N);
-        for view in views {
-            let data = f32s(view, "project_upcat2x_silu")?;
-            let slot = iter.next().unwrap();
-            if let Some(mut owned) = slot.take() {
-                if let PooledSlice::Owned(buf) = &mut owned {
-                    snapshot_into(data, view.layout, buf);
-                }
-                slices.push(owned);
-            } else if view.layout.numel() == 0 {
-                slices.push(PooledSlice::Borrowed(&[]));
-            } else {
-                let r = view.layout.contiguous_range().expect("checked contiguous above");
-                slices.push(PooledSlice::Borrowed(&data[r]));
-            }
+// The skip and detail views can share storage. Hold one deduplicated set
+// of guards for the whole gather, without waiting on a second storage or
+// entering Rayon under a guard. Even pool allocation can invoke Rayon.
+fn projection_inputs<const N: usize>(ts: [&Tensor; N]) -> Result<Option<[PooledSlice<'static>; N]>> {
+    let mut inputs = ts.map(|t| alloc_uninit(t.numel()));
+    crate::ops::try_with_views_dyn(&ts, |views| {
+        for (view, dst) in views.iter().zip(&mut inputs) {
+            snapshot_into(f32s(view, "project_upcat2x_silu")?, view.layout, dst);
         }
-        let arr: [PooledSlice<'_>; N] = slices.try_into().ok().expect("exact input count");
-        f(arr)
+        Ok(inputs.map(PooledSlice::Owned))
     })
     .transpose()
 }
@@ -229,49 +207,51 @@ pub fn try_project_upcat2x_silu(
     {
         return Ok(None);
     }
-    let run = |x: &[f32], y: &[f32], wt: &[f32], b: &[f32], tail: Option<&[f32]>| -> Result<Tensor> {
-        let lhs = |k| Strided::lhs(wt, k, cin, 1);
-        let project = |k, count| {
-            let a = lhs(k);
-            let rhs = Strided::rhs(x, k * area, area, 1);
-            let mut v = alloc_uninit(out * area);
-            gemm::gemm_ex(out, area, count, &a, &rhs, &mut v, area, false, threads, None);
-            v
+    let (x, y, wt, b, tail) = if let Some(t) = detail {
+        let Some([x, y, wt, b, z]) = projection_inputs([coarse, fine, weight, bias, t])? else {
+            return Ok(None);
         };
-        let prefix = project(0, KC);
-        let fine_grid = Strided::rhs(y, 0, n, 1);
-        let epi = BiasAct { bias: Some(b), act: Some(UnaryOp::Silu) };
-        let mut dst;
-        if let Some(t) = tail {
-            // P3 has three separately rounded blocks of 256, 256 and 64 channels.
-            dst = pool::upsample_nearest2d(&prefix, (out, h, w), [2, 2]);
-            recycle(prefix);
-            gemm::gemm_ex(out, n, KC, &lhs(KC), &fine_grid, &mut dst, n, true, threads, None);
-            let rhs = Strided::rhs(t, 0, n, 1);
-            gemm::gemm_ex(out, n, 64, &lhs(2 * KC), &rhs, &mut dst, n, true, threads, Some(epi));
-        } else {
-            // P4's middle block straddles the resize. Carry its first half
-            // into the fine-grid products before adding the first block.
-            let half = KC / 2;
-            let seed = project(KC, half);
-            dst = pool::upsample_nearest2d(&seed, (out, h, w), [2, 2]);
-            recycle(seed);
-            let plain = BiasAct { bias: None, act: None };
-            gemm::gemm_continue(out, n, half, &lhs(lo), &fine_grid, &mut dst, threads, plain);
-            upsample_add2x(&prefix, &mut dst, w, threads > 1);
-            recycle(prefix);
-            let last = Strided::rhs(y, half * n, n, 1);
-            gemm::gemm_ex(out, n, half, &lhs(2 * KC), &last, &mut dst, n, true, threads, Some(epi));
-        }
-        Tensor::from_vec(dst, [1, out, 2 * h, 2 * w])
-    };
-    if let Some(t) = detail {
-        with_projection_inputs([coarse, fine, weight, bias, t], |[x, y, wt, b, z]| {
-            run(&x, &y, &wt, &b, Some(&z))
-        })
+        (x, y, wt, b, Some(z))
     } else {
-        with_projection_inputs([coarse, fine, weight, bias], |[x, y, wt, b]| run(&x, &y, &wt, &b, None))
+        let Some([x, y, wt, b]) = projection_inputs([coarse, fine, weight, bias])? else {
+            return Ok(None);
+        };
+        (x, y, wt, b, None)
+    };
+    let lhs = |k| Strided::lhs(&wt, k, cin, 1);
+    let project = |k, count| {
+        let a = lhs(k);
+        let rhs = Strided::rhs(&x, k * area, area, 1);
+        let mut v = alloc_uninit(out * area);
+        gemm::gemm_ex(out, area, count, &a, &rhs, &mut v, area, false, threads, None);
+        v
+    };
+    let prefix = project(0, KC);
+    let fine_grid = Strided::rhs(&y, 0, n, 1);
+    let epi = BiasAct { bias: Some(&b), act: Some(UnaryOp::Silu) };
+    let mut dst;
+    if let Some(t) = tail {
+        // P3 has three separately rounded blocks of 256, 256 and 64 channels.
+        dst = pool::upsample_nearest2d(&prefix, (out, h, w), [2, 2]);
+        recycle(prefix);
+        gemm::gemm_ex(out, n, KC, &lhs(KC), &fine_grid, &mut dst, n, true, threads, None);
+        let rhs = Strided::rhs(&t, 0, n, 1);
+        gemm::gemm_ex(out, n, 64, &lhs(2 * KC), &rhs, &mut dst, n, true, threads, Some(epi));
+    } else {
+        // P4's middle block straddles the resize. Carry its first half
+        // into the fine-grid products before adding the first block.
+        let half = KC / 2;
+        let seed = project(KC, half);
+        dst = pool::upsample_nearest2d(&seed, (out, h, w), [2, 2]);
+        recycle(seed);
+        let plain = BiasAct { bias: None, act: None };
+        gemm::gemm_continue(out, n, half, &lhs(lo), &fine_grid, &mut dst, threads, plain);
+        upsample_add2x(&prefix, &mut dst, w, threads > 1);
+        recycle(prefix);
+        let last = Strided::rhs(&y, half * n, n, 1);
+        gemm::gemm_ex(out, n, half, &lhs(2 * KC), &last, &mut dst, n, true, threads, Some(epi));
     }
+    Tensor::from_vec(dst, [1, out, 2 * h, 2 * w]).map(Some)
 }
 
 #[cfg(test)]
@@ -285,39 +265,15 @@ mod tests {
         let a = x.narrow(1, 0, 1)?;
         let b = x.narrow(1, 1, 1)?;
         let bias = Tensor::zeros([3]);
-        let distinct = Tensor::from_vec(vec![7., 8., 9.], [3])?;
-        let (left, right, bias_borrowed, distinct_borrowed) =
-            with_projection_inputs([&a, &bias, &b, &distinct], |[l, bi, r, d]| {
-                assert!(matches!(l, PooledSlice::Owned(_)));
-                assert!(matches!(r, PooledSlice::Owned(_)));
-                Ok((
-                    l.to_vec(),
-                    r.to_vec(),
-                    matches!(bi, PooledSlice::Borrowed(_)),
-                    matches!(d, PooledSlice::Borrowed(_)),
-                ))
-            })?
-            .unwrap();
-        assert!(bias_borrowed && distinct_borrowed);
+        let read = || projection_inputs([&a, &bias, &b]);
+        let [left, _, right] = read()?.unwrap();
         {
             let _writer = bias.cell().write();
-            assert!(with_projection_inputs([&a, &bias, &b], |_| Ok(()))?.is_none());
+            assert!(read()?.is_none());
         }
         x.fill_assign(0.)?;
-        assert_eq!(left, &[1., 3., 5.]);
-        assert_eq!(right, &[2., 4., 6.]);
-        // Aliased contiguous slices must still snapshot rather than borrow.
-        let y = Tensor::from_vec(vec![1., 2., 3., 4.], [2, 2])?;
-        let c0 = y.narrow(0, 0, 1)?;
-        let c1 = y.narrow(0, 1, 1)?;
-        let ok = with_projection_inputs([&c0, &c1], |[s0, s1]| {
-            Ok(matches!(s0, PooledSlice::Owned(_))
-                && matches!(s1, PooledSlice::Owned(_))
-                && *s0 == [1., 2.]
-                && *s1 == [3., 4.])
-        })?
-        .unwrap();
-        assert!(ok);
+        assert_eq!(*left, [1., 3., 5.]);
+        assert_eq!(*right, [2., 4., 6.]);
         Ok(())
     }
 

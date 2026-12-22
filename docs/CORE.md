@@ -64,7 +64,8 @@ GEMM driver takes its operands as `&dyn Operand` for the same reason. Keep new k
   row-pointer `rows.rs`/`arows.rs`, tile- or K-split parallelism) backs `matmul` and conv2d.
 - On x86-64 CPUs with AVX-512F (detected at runtime; disable with `FOLO_GEMM_NO_AVX512=1`), `gemm/pair.rs` pairs
   adjacent full `NR = 16` column panels into a `6×32` twin-column micro-kernel (12 ZMM accumulators, 2× K-unrolled
-  with an odd-K tail, plus a native 16-wide AVX-512F ZMM register epilogue `store_block_avx512` / `silu16_avx512`)
+  with an odd-K tail, plus a native 16-wide AVX-512F ZMM register epilogue `store_block_avx512` reusing
+  `elementwise::silu16`)
   whenever a tile has `m >= MR`, `n >= 2 * NR`, and `kc >= 32`. Each A broadcast feeds both panels
   simultaneously, halving A broadcasts for full six-row strips across `gemm_blocked` (including `gemm_continue` and
   `gemm_ex_packed_a`), `gemm_rows`, `gemm_packed_a_strided_b_serial` (Winograd, polyphase, `up2x`), and `gemm_arows`
@@ -78,9 +79,9 @@ GEMM driver takes its operands as `&dyn Operand` for the same reason. Keep new k
   B panels of its own columns into an L2-sized buffer one `KC` block at a time, reading row-contiguous operands row by
   row so the prefetcher can follow (column tiles first, rows only when there are too few columns, about three tasks per
   thread and none under `PAR_FLOPS` = `2²¹` ≈ 2.1 MFLOPs / 1.05M MACs); when `tm >= 3` row tiles share the same B
-  column tiles in parallel (and the shared pack is at least 8,192 floats and at most 2 MiB), `gemm_blocked` packs each
-  `KC` super-block's B panels once in parallel into a pooled buffer before dispatching the `tm × tn` micro-kernel tiles
-  in exact `kb` accumulation order. `Strided::pack`
+  column tiles in parallel (and the shared pack is at least 8,192 panel-rows — 512 KiB — and at most 2 MiB),
+  `gemm_blocked` packs each `KC` depth block's B panels once in parallel into a pooled buffer before dispatching the
+  `tm × tn` micro-kernel tiles in exact `kb` accumulation order. `Strided::pack`
   takes a contiguous copy path when `so == 1`; for transposed operands (`sk == 1`, `so != 1`, e.g. `X @ Wᵀ` in `Linear`),
   it packs through `transpose_f32_2d_serial` (8×8 AVX2 blocks when AVX2 is available and both panel dimensions are at
   least 8, with an L1-blocked scalar fallback).
@@ -509,10 +510,10 @@ four fine sites. Computing that part on the smaller grid saves
   and the 64-channel detail input in that order.
 
 These boundaries keep the same F32 rounding as the concatenated projection.
-The last block applies the bias and SiLU once. Distinct contiguous inputs are
-borrowed zero-copy under one deduplicated non-blocking set of read guards,
-pre-allocating and snapshotting only aliased or non-contiguous views; a busy
-storage makes the optimization decline. The 2×2 coarse-to-fine upsample-add
+The last block applies the bias and SiLU once. The CPU copies the inputs
+under one read guard per distinct storage. Views of the same tensor see
+the same version. A busy storage makes the optimization decline, and all
+guards drop before parallel work starts. The 2×2 coarse-to-fine upsample-add
 (`upsample_add2x`) runs in parallel with an AVX2 row-duplication kernel
 (`add_dup_row2_avx2`) that preserves exact bit-for-bit output across thread
 counts. The wider projections require

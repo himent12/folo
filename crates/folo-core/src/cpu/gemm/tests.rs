@@ -655,4 +655,22 @@ fn shared_b_pack_packed_a_direct_rows_and_mr1_are_bitwise_deterministic() {
             }
         }
     }
+    // Multi-superblock (`sb.multi == true`) direct-out `gemm_rows` with transposed A (`ARows::of == None`
+    // and `m.div_ceil(MR) * MR * KC > PACK_BUDGET`, forcing `ks = KC < k`).
+    let (m, n, k) = (16_386usize, 19usize, 260usize);
+    assert!(m.div_ceil(MR) * MR * KC > PACK_BUDGET && k > KC);
+    let (a_t, b, bias) = (data(k * m, 1401), data(k * n, 1402), data(m, 1403));
+    let lhs_t = Strided::lhs(&a_t, 0, 1, m);
+    let rhs = Strided::rhs(&b, 0, n, 1);
+    let rows: Vec<_> = (0..k).map(|p| b[p * n..].as_ptr()).collect();
+    let bp = RowPtrs { rows: &rows, n, pack: false };
+    let map = ColumnMap { wp: n, ow: n };
+    for act in [Some(UnaryOp::Silu), Some(UnaryOp::Sigmoid)] {
+        let epi = Some(BiasAct { bias: Some(&bias), act });
+        let mut want = vec![f32::NAN; m * n];
+        gemm_ex(m, n, k, &lhs_t, &rhs, &mut want, n, false, 4, epi);
+        let mut got = vec![f32::NAN; m * n];
+        gemm_rows(m, k, &lhs_t, &bp, &mut got, map, 4, epi);
+        assert_eq!(bits(&got), bits(&want), "gemm_rows direct multi-superblock {act:?}");
+    }
 }
