@@ -1,7 +1,7 @@
 //! CPU inference conv Winograd dispatch, transformed-weight cache, and overflow/non-finite fallback tests.
 
 use super::CpuBackend;
-use super::conv::{transform4_attempts, winograd_calls, winograd4_calls};
+use super::conv::{pointwise_pack_count, transform4_attempts, winograd_calls, winograd4_calls};
 use crate::backend::Backend;
 use crate::rng::Rng;
 use crate::{Conv2dParams, CpuStorage, Storage, Tensor, UnaryOp, no_grad};
@@ -264,4 +264,68 @@ fn winograd_overflow_cancellation_and_nonfinite_fallbacks() {
         })
     });
     assert_eq!((c2, c4, got[0]), ([1, 1], [0, 0], f32::INFINITY));
+}
+
+#[test]
+fn winograd4_20x20_dispatch_and_pointwise_packed_a_cache_invalidation() {
+    let mut rng = Rng::seed(42);
+    // Winograd F(4x4) triggers on exact 20x20 when C*O >= 8192 and stays on F(2x2) below it or for 20x22.
+    for (c, o, h, w, expect_f4) in [
+        (192usize, 192usize, 20usize, 20usize, true),
+        (256, 64, 20, 20, true),
+        (64, 64, 20, 20, false),
+        (192, 192, 20, 22, false),
+    ] {
+        let (x, wt, b) = (
+            Tensor::randn([1, c, h, w], 0.0, 1.0, &mut rng),
+            Tensor::randn([o, c, 3, 3], 0.0, 0.05, &mut rng),
+            Tensor::randn([o], 0.0, 0.1, &mut rng),
+        );
+        let direct = to_f32(x.conv2d_with(&wt, Some(&b), &P).unwrap());
+        let _g = no_grad();
+        let (got, c4) = counting4(|| act_vec(&x, &wt, Some(&b), &P, None));
+        assert_eq!(c4, if expect_f4 { [1, 1] } else { [0, 0] }, "{c}->{o} {h}x{w}");
+        let max_err = direct.iter().zip(&got).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+        assert!(max_err < 2e-4, "{c}->{o} {h}x{w} max_err={max_err}");
+    }
+
+    // Cached MR-packed A weights for inference 1x1 convs: bit-exact with direct, cached across calls,
+    // invalidated on every write path, and bypassed when grad is enabled.
+    let p1 = Conv2dParams { stride: [1, 1], padding: [0, 0], dilation: [1, 1], groups: 1 };
+    let (x, w, b) = (
+        Tensor::randn([1, 64, 20, 20], 0.0, 1.0, &mut rng),
+        Tensor::randn([65, 64, 1, 1], 0.0, 0.1, &mut rng),
+        Tensor::randn([65], 0.0, 0.1, &mut rng),
+    );
+    let direct_grad = bits(&act_vec(&x, &w, Some(&b), &p1, Some(UnaryOp::Silu)));
+    let before = pointwise_pack_count();
+    {
+        let _g = no_grad();
+        let first = bits(&act_vec(&x, &w, Some(&b), &p1, Some(UnaryOp::Silu)));
+        assert_eq!(pointwise_pack_count() - before, 1);
+        assert_eq!(first, direct_grad);
+        let second = bits(&act_vec(&x, &w, Some(&b), &p1, Some(UnaryOp::Silu)));
+        assert_eq!(pointwise_pack_count() - before, 1);
+        assert_eq!(second, first);
+
+        let w2 = Tensor::randn([65, 64, 1, 1], 0.0, 0.1, &mut rng);
+        w.copy_from(&w2).unwrap();
+        let after_copy = bits(&act_vec(&x, &w, Some(&b), &p1, Some(UnaryOp::Silu)));
+        assert_eq!(pointwise_pack_count() - before, 2);
+        assert_ne!(after_copy, first);
+        assert_eq!(after_copy, bits(&act_vec(&x, &w2, Some(&b), &p1, Some(UnaryOp::Silu))));
+
+        w.update_f32(|v| v.iter_mut().for_each(|e| *e *= -0.5)).unwrap();
+        let after_upd = bits(&act_vec(&x, &w, Some(&b), &p1, Some(UnaryOp::Silu)));
+        assert_eq!(pointwise_pack_count() - before, 4); // +1 for w2 above, +1 for w after update
+        assert_eq!(after_upd, bits(&act_vec(&x, &fresh(&w), Some(&b), &p1, Some(UnaryOp::Silu))));
+
+        w.sub_assign(&w2).unwrap();
+        let after_sub = bits(&act_vec(&x, &w, Some(&b), &p1, Some(UnaryOp::Silu)));
+        assert_eq!(after_sub, bits(&act_vec(&x, &fresh(&w), Some(&b), &p1, Some(UnaryOp::Silu))));
+    }
+    // Re-running with grad enabled must not pack or populate the cache.
+    let before_grad = pointwise_pack_count();
+    let _ = act_vec(&x, &w, Some(&b), &p1, Some(UnaryOp::Silu));
+    assert_eq!(pointwise_pack_count(), before_grad);
 }

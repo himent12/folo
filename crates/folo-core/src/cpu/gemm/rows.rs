@@ -6,7 +6,7 @@ use super::blocked::{lhs_superblock_k, run_lhs_superblocks, with_aligned_scratch
 #[cfg(target_arch = "x86_64")]
 use super::kernel::avx2_microkernel_body;
 use super::kernel::{define_microkernel, kernel, rank1_update, run_generic_kernel};
-use super::{BiasAct, KC, MR, NR, Operand, PAR_FLOPS, RegEpi};
+use super::{BiasAct, KC, MR, NR, Operand, PAR_FLOPS, RegEpi, b_panel_stride};
 use crate::cpu::elementwise::SendPtr;
 
 /// Micro-kernel over a B read in place: `C[0..mr, 0..NR] (+)= A_panel * B` where row `p` of B is `rows[p] + j`.
@@ -154,8 +154,9 @@ pub(crate) fn gemm_rows<A: Operand>(
     let (kern, rkern, akern, rakern) = (kernel(), rows_kernel(), arows_kernel(), rows_a_kernel());
     let reg = epi.filter(BiasAct::in_kernel);
     let optr = SendPtr(out.as_mut_ptr());
+    let direct_out = map.ow == map.wp;
     let (_, ks) = lhs_superblock_k(a, m, k, k);
-    let mut cbuf = if k > ks { crate::cpu::alloc_uninit(m * n) } else { Vec::new() };
+    let mut cbuf = if k > ks && !direct_out { crate::cpu::alloc_uninit(m * n) } else { Vec::new() };
     let cbase = SendPtr(cbuf.as_mut_ptr());
     run_lhs_superblocks(m, n, 0..k, a, threads, |sb, i0, i1, j0, j1| {
         let (th, tw) = (i1 - i0, j1 - j0);
@@ -168,7 +169,7 @@ pub(crate) fn gemm_rows<A: Operand>(
         #[cfg(not(target_arch = "x86_64"))]
         let pair_pack = false;
         let panel_len = if pair_pack {
-            2 * KC.min(sb.ksz) * NR
+            2 * b_panel_stride(KC.min(sb.ksz))
         } else if pack || !tw.is_multiple_of(NR) {
             KC.min(sb.ksz) * NR
         } else {
@@ -193,11 +194,12 @@ pub(crate) fn gemm_rows<A: Operand>(
                             unsafe {
                                 let c_pair = ct.add(j - j0);
                                 if pack {
-                                    debug_assert!(panel.len() >= 2 * kc * NR);
+                                    let ps = b_panel_stride(kc);
+                                    debug_assert!(panel.len() >= 2 * ps);
                                     gather(rows, j, NR, &mut panel[..kc * NR]);
-                                    gather(rows, j + NR, NR, &mut panel[kc * NR..2 * kc * NR]);
+                                    gather(rows, j + NR, NR, &mut panel[ps..ps + kc * NR]);
                                     let first = panel.as_ptr();
-                                    let second = panel.as_ptr().add(kc * NR);
+                                    let second = panel.as_ptr().add(ps);
                                     let b_pair = |p| (first.add(p * NR), second.add(p * NR));
                                     if let Some(ar) = sb.ain {
                                         super::pair::run::<1, false>(
@@ -327,7 +329,19 @@ pub(crate) fn gemm_rows<A: Operand>(
                 }
             }
         };
-        if sb.multi {
+        if direct_out {
+            // Identity column mapping (`map.ow == map.wp`, so `ldo == n`): write directly into `out`.
+            // SAFETY: `(i0..i1, j0..j1)` is inside `out` (`m x ldo`) and owned exclusively by this tile.
+            let ct = unsafe { optr.0.add(i0 * ldo + j0) };
+            run(ct, ldo);
+            if let (true, Some(e), None) = (sb.last, epi, reg) {
+                for i in i0..i1 {
+                    // SAFETY: row `i`, columns `j0..j1` of `out` belong exclusively to this tile.
+                    let dst = unsafe { std::slice::from_raw_parts_mut(optr.0.add(i * ldo + j0), tw) };
+                    e.apply(i, dst);
+                }
+            }
+        } else if sb.multi {
             // SAFETY: `i0 * n + j0` is inside `cbuf` (`m x n`).
             let ct = unsafe { cbase.0.add(i0 * n + j0) };
             run(ct, n);

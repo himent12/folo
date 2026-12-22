@@ -144,8 +144,16 @@ impl Operand for PlaneRows<'_> {
         }
     }
 
-    fn pack_panels(&self, o0: usize, w: usize, k0: usize, kc: usize, dst: &mut [f32]) {
-        pack_rows_into_panels(w, kc, dst, |kk| &self.planes[k0 + kk][o0..o0 + w]);
+    fn pack_panels_strided(
+        &self,
+        o0: usize,
+        w: usize,
+        k0: usize,
+        kc: usize,
+        pstride: usize,
+        dst: &mut [f32],
+    ) {
+        pack_rows_into_panels(w, kc, pstride, dst, |kk| &self.planes[k0 + kk][o0..o0 + w]);
     }
 }
 

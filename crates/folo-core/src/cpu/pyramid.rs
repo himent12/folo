@@ -88,18 +88,103 @@ pub fn try_project_upcat2x(
     })
 }
 
-// The skip and detail views can share storage. Hold one deduplicated set
-// of guards for the whole gather, without waiting on a second storage or
-// entering Rayon under a guard. Even pool allocation can invoke Rayon.
-fn projection_inputs<const N: usize>(ts: [&Tensor; N]) -> Result<Option<[PooledSlice<'static>; N]>> {
-    let mut inputs = ts.map(|t| alloc_uninit(t.numel()));
-    crate::ops::try_with_views_dyn(&ts, |views| {
-        for (view, dst) in views.iter().zip(&mut inputs) {
-            snapshot_into(f32s(view, "project_upcat2x_silu")?, view.layout, dst);
+// Borrow distinct contiguous inputs zero-copy under one deduplicated non-blocking
+// set of read guards; pre-allocate and snapshot only aliased or non-contiguous
+// inputs so `alloc_uninit` never runs while holding a storage lock.
+fn with_projection_inputs<const N: usize, R>(
+    ts: [&Tensor; N],
+    f: impl FnOnce([PooledSlice<'_>; N]) -> Result<R>,
+) -> Result<Option<R>> {
+    let aliased = |i: usize| ts.iter().enumerate().any(|(j, other)| j != i && ts[i].same_storage(other));
+    let mut scratch: [Option<PooledSlice<'static>>; N] = std::array::from_fn(|i| {
+        (aliased(i) || ts[i].layout().contiguous_range().is_none())
+            .then(|| PooledSlice::Owned(alloc_uninit(ts[i].numel())))
+    });
+    crate::ops::try_with_views_dyn(&ts, |views| -> Result<R> {
+        let mut iter = scratch.iter_mut();
+        let mut slices: Vec<PooledSlice<'_>> = Vec::with_capacity(N);
+        for view in views {
+            let data = f32s(view, "project_upcat2x_silu")?;
+            let slot = iter.next().unwrap();
+            if let Some(mut owned) = slot.take() {
+                if let PooledSlice::Owned(buf) = &mut owned {
+                    snapshot_into(data, view.layout, buf);
+                }
+                slices.push(owned);
+            } else if view.layout.numel() == 0 {
+                slices.push(PooledSlice::Borrowed(&[]));
+            } else {
+                let r = view.layout.contiguous_range().expect("checked contiguous above");
+                slices.push(PooledSlice::Borrowed(&data[r]));
+            }
         }
-        Ok(inputs.map(PooledSlice::Owned))
+        let arr: [PooledSlice<'_>; N] = slices.try_into().ok().expect("exact input count");
+        f(arr)
     })
     .transpose()
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn add_dup_row2_avx2(src: &[f32], a: &mut [f32], b: &mut [f32]) -> usize {
+    use std::arch::x86_64::*;
+    let (sc, _) = src.as_chunks::<8>();
+    for (idx, s) in sc.iter().enumerate() {
+        // SAFETY: `s` holds 8 floats; caller asserted `a` and `b` hold `2 * src.len()` floats.
+        unsafe {
+            let sv = _mm256_loadu_ps(s.as_ptr());
+            let lo = _mm256_unpacklo_ps(sv, sv);
+            let hi = _mm256_unpackhi_ps(sv, sv);
+            let d0 = _mm256_permute2f128_ps::<0x20>(lo, hi);
+            let d1 = _mm256_permute2f128_ps::<0x31>(lo, hi);
+            let pa = a.as_mut_ptr().add(idx * 16);
+            _mm256_storeu_ps(pa, _mm256_add_ps(_mm256_loadu_ps(pa), d0));
+            _mm256_storeu_ps(pa.add(8), _mm256_add_ps(_mm256_loadu_ps(pa.add(8)), d1));
+            let pb = b.as_mut_ptr().add(idx * 16);
+            _mm256_storeu_ps(pb, _mm256_add_ps(_mm256_loadu_ps(pb), d0));
+            _mm256_storeu_ps(pb.add(8), _mm256_add_ps(_mm256_loadu_ps(pb.add(8)), d1));
+        }
+    }
+    sc.len() * 8
+}
+
+#[inline]
+fn add_dup_row2(src: &[f32], a: &mut [f32], b: &mut [f32]) {
+    assert!(a.len() == 2 * src.len() && b.len() == 2 * src.len());
+    #[cfg(target_arch = "x86_64")]
+    let done = if src.len() >= 8 && super::has_avx2() {
+        // SAFETY: AVX2 detected above and lengths asserted.
+        unsafe { add_dup_row2_avx2(src, a, b) }
+    } else {
+        0
+    };
+    #[cfg(not(target_arch = "x86_64"))]
+    let done = 0;
+    for ((&v, left), right) in
+        src[done..].iter().zip(a[2 * done..].as_chunks_mut::<2>().0).zip(b[2 * done..].as_chunks_mut::<2>().0)
+    {
+        left[0] += v;
+        left[1] += v;
+        right[0] += v;
+        right[1] += v;
+    }
+}
+
+/// Add each coarse pixel of `prefix` (`[rows, w]`) into its `2 x 2` fine block in `dst` (`[rows, 2, 2*w]`).
+fn upsample_add2x(prefix: &[f32], dst: &mut [f32], w: usize, par: bool) {
+    let fine_pair = 4 * w;
+    assert_eq!(dst.len(), prefix.len() * 4);
+    assert!(w > 0 && prefix.len().is_multiple_of(w));
+    let rows_per_task = (super::CHUNK / fine_pair).max(1);
+    super::run_par_chunks(dst, rows_per_task * fine_pair, par && dst.len() >= super::PAR_MIN, |t, chunk| {
+        let r0 = t * rows_per_task;
+        let rows = chunk.len() / fine_pair;
+        let src_rows = &prefix[r0 * w..(r0 + rows) * w];
+        for (src, pair) in src_rows.chunks_exact(w).zip(chunk.chunks_exact_mut(fine_pair)) {
+            let (a, b) = pair.split_at_mut(2 * w);
+            add_dup_row2(src, a, b);
+        }
+    });
 }
 
 /// Batch-one CPU projection with bias, SiLU and an optional third, full-resolution
@@ -144,60 +229,49 @@ pub fn try_project_upcat2x_silu(
     {
         return Ok(None);
     }
-    let (x, y, wt, b, tail) = if let Some(t) = detail {
-        let Some([x, y, wt, b, z]) = projection_inputs([coarse, fine, weight, bias, t])? else {
-            return Ok(None);
+    let run = |x: &[f32], y: &[f32], wt: &[f32], b: &[f32], tail: Option<&[f32]>| -> Result<Tensor> {
+        let lhs = |k| Strided::lhs(wt, k, cin, 1);
+        let project = |k, count| {
+            let a = lhs(k);
+            let rhs = Strided::rhs(x, k * area, area, 1);
+            let mut v = alloc_uninit(out * area);
+            gemm::gemm_ex(out, area, count, &a, &rhs, &mut v, area, false, threads, None);
+            v
         };
-        (x, y, wt, b, Some(z))
-    } else {
-        let Some([x, y, wt, b]) = projection_inputs([coarse, fine, weight, bias])? else {
-            return Ok(None);
-        };
-        (x, y, wt, b, None)
-    };
-    let lhs = |k| Strided::lhs(&wt, k, cin, 1);
-    let project = |k, count| {
-        let a = lhs(k);
-        let rhs = Strided::rhs(&x, k * area, area, 1);
-        let mut v = alloc_uninit(out * area);
-        gemm::gemm_ex(out, area, count, &a, &rhs, &mut v, area, false, threads, None);
-        v
-    };
-    let prefix = project(0, KC);
-    let fine_grid = Strided::rhs(&y, 0, n, 1);
-    let epi = BiasAct { bias: Some(&b), act: Some(UnaryOp::Silu) };
-    let mut dst;
-    if let Some(t) = tail {
-        // P3 has three separately rounded blocks of 256, 256 and 64 channels.
-        dst = pool::upsample_nearest2d(&prefix, (out, h, w), [2, 2]);
-        recycle(prefix);
-        gemm::gemm_ex(out, n, KC, &lhs(KC), &fine_grid, &mut dst, n, true, threads, None);
-        let rhs = Strided::rhs(&t, 0, n, 1);
-        gemm::gemm_ex(out, n, 64, &lhs(2 * KC), &rhs, &mut dst, n, true, threads, Some(epi));
-    } else {
-        // P4's middle block straddles the resize. Carry its first half
-        // into the fine-grid products before adding the first block.
-        let half = KC / 2;
-        let seed = project(KC, half);
-        dst = pool::upsample_nearest2d(&seed, (out, h, w), [2, 2]);
-        recycle(seed);
-        let plain = BiasAct { bias: None, act: None };
-        gemm::gemm_continue(out, n, half, &lhs(lo), &fine_grid, &mut dst, threads, plain);
-        for (src, rows) in prefix.chunks_exact(w).zip(dst.chunks_exact_mut(w * 4)) {
-            let (a, b) = rows.split_at_mut(2 * w);
-            for ((&v, left), right) in src.iter().zip(a.as_chunks_mut::<2>().0).zip(b.as_chunks_mut::<2>().0)
-            {
-                left[0] += v;
-                left[1] += v;
-                right[0] += v;
-                right[1] += v;
-            }
+        let prefix = project(0, KC);
+        let fine_grid = Strided::rhs(y, 0, n, 1);
+        let epi = BiasAct { bias: Some(b), act: Some(UnaryOp::Silu) };
+        let mut dst;
+        if let Some(t) = tail {
+            // P3 has three separately rounded blocks of 256, 256 and 64 channels.
+            dst = pool::upsample_nearest2d(&prefix, (out, h, w), [2, 2]);
+            recycle(prefix);
+            gemm::gemm_ex(out, n, KC, &lhs(KC), &fine_grid, &mut dst, n, true, threads, None);
+            let rhs = Strided::rhs(t, 0, n, 1);
+            gemm::gemm_ex(out, n, 64, &lhs(2 * KC), &rhs, &mut dst, n, true, threads, Some(epi));
+        } else {
+            // P4's middle block straddles the resize. Carry its first half
+            // into the fine-grid products before adding the first block.
+            let half = KC / 2;
+            let seed = project(KC, half);
+            dst = pool::upsample_nearest2d(&seed, (out, h, w), [2, 2]);
+            recycle(seed);
+            let plain = BiasAct { bias: None, act: None };
+            gemm::gemm_continue(out, n, half, &lhs(lo), &fine_grid, &mut dst, threads, plain);
+            upsample_add2x(&prefix, &mut dst, w, threads > 1);
+            recycle(prefix);
+            let last = Strided::rhs(y, half * n, n, 1);
+            gemm::gemm_ex(out, n, half, &lhs(2 * KC), &last, &mut dst, n, true, threads, Some(epi));
         }
-        recycle(prefix);
-        let last = Strided::rhs(&y, half * n, n, 1);
-        gemm::gemm_ex(out, n, half, &lhs(2 * KC), &last, &mut dst, n, true, threads, Some(epi));
+        Tensor::from_vec(dst, [1, out, 2 * h, 2 * w])
+    };
+    if let Some(t) = detail {
+        with_projection_inputs([coarse, fine, weight, bias, t], |[x, y, wt, b, z]| {
+            run(&x, &y, &wt, &b, Some(&z))
+        })
+    } else {
+        with_projection_inputs([coarse, fine, weight, bias], |[x, y, wt, b]| run(&x, &y, &wt, &b, None))
     }
-    Tensor::from_vec(dst, [1, out, 2 * h, 2 * w]).map(Some)
 }
 
 #[cfg(test)]
@@ -211,15 +285,39 @@ mod tests {
         let a = x.narrow(1, 0, 1)?;
         let b = x.narrow(1, 1, 1)?;
         let bias = Tensor::zeros([3]);
-        let read = || projection_inputs([&a, &bias, &b]);
-        let [left, _, right] = read()?.unwrap();
+        let distinct = Tensor::from_vec(vec![7., 8., 9.], [3])?;
+        let (left, right, bias_borrowed, distinct_borrowed) =
+            with_projection_inputs([&a, &bias, &b, &distinct], |[l, bi, r, d]| {
+                assert!(matches!(l, PooledSlice::Owned(_)));
+                assert!(matches!(r, PooledSlice::Owned(_)));
+                Ok((
+                    l.to_vec(),
+                    r.to_vec(),
+                    matches!(bi, PooledSlice::Borrowed(_)),
+                    matches!(d, PooledSlice::Borrowed(_)),
+                ))
+            })?
+            .unwrap();
+        assert!(bias_borrowed && distinct_borrowed);
         {
             let _writer = bias.cell().write();
-            assert!(read()?.is_none());
+            assert!(with_projection_inputs([&a, &bias, &b], |_| Ok(()))?.is_none());
         }
         x.fill_assign(0.)?;
-        assert_eq!(&*left, &[1., 3., 5.]);
-        assert_eq!(&*right, &[2., 4., 6.]);
+        assert_eq!(left, &[1., 3., 5.]);
+        assert_eq!(right, &[2., 4., 6.]);
+        // Aliased contiguous slices must still snapshot rather than borrow.
+        let y = Tensor::from_vec(vec![1., 2., 3., 4.], [2, 2])?;
+        let c0 = y.narrow(0, 0, 1)?;
+        let c1 = y.narrow(0, 1, 1)?;
+        let ok = with_projection_inputs([&c0, &c1], |[s0, s1]| {
+            Ok(matches!(s0, PooledSlice::Owned(_))
+                && matches!(s1, PooledSlice::Owned(_))
+                && *s0 == [1., 2.]
+                && *s1 == [3., 4.])
+        })?
+        .unwrap();
+        assert!(ok);
         Ok(())
     }
 
@@ -344,5 +442,67 @@ mod tests {
         assert!(try_project_upcat2x(&odd, &skip_odd, &w, &b, None)?.is_none());
         assert!(try_project_upcat2x(&low, &skip, &w, &b.to_dtype(DType::F16)?, None)?.is_none());
         Ok(())
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn pyramid_is_bitwise_deterministic_across_1_4_8_28_threads() -> Result<()> {
+        let mut rng = Rng::seed(8811);
+        let pools = [1, 4, 8, 28].map(|n| rayon::ThreadPoolBuilder::new().num_threads(n).build().unwrap());
+        // P4 (384+256 -> 256 at 20x20 -> 40x40) and P3 (256+256+64 -> 128 at 40x40 -> 80x80) both pass
+        // `worth_splitting` on 1, 4, 8, and 28 threads.
+        for (lo, extra, out, h, w) in [(384usize, 0usize, 256usize, 20usize, 20usize), (256, 64, 128, 40, 40)]
+        {
+            let coarse = Tensor::randn([1, lo, h, w], 0., 0.35, &mut rng);
+            let fine = Tensor::randn([1, 256, 2 * h, 2 * w], 0., 0.45, &mut rng);
+            let detail = (extra > 0).then(|| Tensor::randn([1, extra, 2 * h, 2 * w], 0., 0.3, &mut rng));
+            let wt = Tensor::randn([out, lo + 256 + extra, 1, 1], 0., 0.1, &mut rng);
+            let b = Tensor::randn([out], 0., 0.25, &mut rng);
+            let run = |pool: &rayon::ThreadPool| -> Vec<u32> {
+                pool.install(|| {
+                    let _g = no_grad();
+                    try_project_upcat2x_silu(&coarse, &fine, detail.as_ref(), &wt, &b)
+                        .unwrap()
+                        .expect("eligible on all thread counts")
+                        .to_vec::<f32>()
+                        .unwrap()
+                        .into_iter()
+                        .map(f32::to_bits)
+                        .collect()
+                })
+            };
+            let want = run(&pools[0]);
+            for (idx, pool) in pools.iter().enumerate().skip(1) {
+                assert_eq!(run(pool), want, "lo={lo} extra={extra} pool={idx}");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn upsample_add2x_matches_scalar_bitwise_across_widths_and_threads() {
+        let mut rng = Rng::seed(9911);
+        for &(rows, w) in &[(3usize, 1usize), (7, 7), (16, 8), (19, 13), (32, 20), (512, 20)] {
+            let prefix: Vec<f32> = (0..rows * w).map(|_| rng.normal()).collect();
+            let init: Vec<f32> = (0..rows * 4 * w).map(|_| rng.normal()).collect();
+            let mut want = init.clone();
+            for (src, pair) in prefix.chunks_exact(w).zip(want.chunks_exact_mut(4 * w)) {
+                let (a, b) = pair.split_at_mut(2 * w);
+                for ((&v, l), r) in src.iter().zip(a.as_chunks_mut::<2>().0).zip(b.as_chunks_mut::<2>().0) {
+                    l[0] += v;
+                    l[1] += v;
+                    r[0] += v;
+                    r[1] += v;
+                }
+            }
+            for &par in &[false, true] {
+                let mut got = init.clone();
+                upsample_add2x(&prefix, &mut got, w, par);
+                assert!(
+                    got.iter().zip(&want).all(|(x, y)| x.to_bits() == y.to_bits()),
+                    "rows={rows} w={w} par={par}"
+                );
+            }
+        }
     }
 }

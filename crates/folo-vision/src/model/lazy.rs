@@ -262,7 +262,7 @@ pub(crate) fn run_box_branch_at(
     }
     let tile = if !is_3x3_s1_p1 {
         1
-    } else if h >= 24 && w >= 24 {
+    } else if (h >= 24 && w >= 24) || (h >= 20 && w >= 20 && h.is_multiple_of(4) && w.is_multiple_of(4)) {
         4
     } else {
         2
@@ -628,5 +628,52 @@ mod tests {
                 })
                 .unwrap();
         }
+    }
+
+    /// Sparse candidate-first parity at P5 `20x20` (`640x640` input) under `poison_uninit(true)` when `conv1`
+    /// takes Winograd F(4x4) (`128->128` has `C*O >= 8192`): `boxes_at` must populate full 6x6 tile patches
+    /// in `conv0` so `conv1` never reads NaN and matches dense bit for bit.
+    #[test]
+    fn p5_20x20_f4_sites_match_dense_under_poison() {
+        use crate::model::blocks::Init;
+
+        folo_core::cpu::poison_uninit(true);
+        let mut rng = Rng::seed(47);
+        let mut m = FoloModel::with_rng(ModelConfig::new("n", 3).unwrap(), &mut rng).unwrap();
+        let mut init = Init::new(&mut rng);
+        let c_mid = 128;
+        m.head.levels[2].box_branch.conv0 = init.conv(64, c_mid, 3, 1);
+        m.head.levels[2].box_branch.conv1 = init.conv(c_mid, 64, 3, 1);
+        m.fuse().unwrap();
+        let anchors = m.anchors(640, 640);
+        let lv = &anchors.levels[2]; // P5: 20x20
+        let (h, w) = (lv.height, lv.width);
+        assert_eq!((h, w), (20, 20));
+        let pts = [(0, 0), (3, 3), (4, 4), (7, 8), (11, 12), (16, 16), (19, 19)];
+        let need: Vec<Vec<Found>> = vec![pts.iter().map(|&(y, x)| ((y * w + x) as u32, 0, 1.0)).collect()];
+        let _g = no_grad();
+        let feat = Tensor::rand_uniform([1, 64, h, w], -1.0, 1.0, &mut rng);
+        let dense_raw = m.head.levels[2].box_branch.forward(&feat).unwrap();
+        let got = m.boxes_at(&m.head.levels[2], &feat, &need, lv.start, DflWants::default(), false).unwrap();
+        assert_eq!(got[0].cands.len(), pts.len());
+        let (hw, rm) = (h * w, m.head.reg_max);
+        dense_raw
+            .with_f32_slice(|rg| {
+                let mut bins = vec![0f32; rm];
+                for c in &got[0].cands {
+                    let k = c.anchor as usize;
+                    let j = k - lv.start;
+                    let (want, _, _, _) = dfl_box(
+                        &mut bins,
+                        |r| rg[r * hw + j],
+                        anchors.points[k],
+                        anchors.strides[k],
+                        DflWants::default(),
+                    );
+                    let bits = |b: &crate::boxes::Xyxy| [b.x1, b.y1, b.x2, b.y2].map(f32::to_bits);
+                    assert_eq!(bits(&c.bbox), bits(&want), "P5 20x20 F(4x4) anchor {k}");
+                }
+            })
+            .unwrap();
     }
 }

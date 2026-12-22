@@ -227,7 +227,12 @@ impl FoloV2Model {
         if need.iter().all(Vec::is_empty) {
             return Ok(vec![ImageCandidates::empty(wants, want_strides); b]);
         }
-        let tile = if h >= 24 && w >= 24 { 4 } else { 2 };
+        let tile =
+            if (h >= 24 && w >= 24) || (h >= 20 && w >= 20 && h.is_multiple_of(4) && w.is_multiple_of(4)) {
+                4
+            } else {
+                2
+            };
         let (box_raw, iou_raw) = match build_sparse_sites_and_field(need, b, h, w, tile)? {
             Some((sites_t, field_t)) => {
                 let h0 = rep_conv_at(&bx.conv0, x, &field_t)?;
@@ -471,5 +476,78 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// `FoloV2Model` candidate-first parity at P5 `20x20` (`640x640` input) under `poison_uninit(true)` when
+    /// `conv1` takes Winograd F(4x4) (`folo2-s` has `128->128` / `C*O >= 8192` in the box branch).
+    #[test]
+    fn lazy_v2_p5_20x20_f4_matches_dense_under_poison() {
+        folo_core::cpu::poison_uninit(true);
+        let mut rng = Rng::seed(909);
+        let mut m = FoloV2Model::with_rng(
+            FoloV2Config::new("s", 5).unwrap().with_head(HeadMode::O2m).with_iou_head(true),
+            &mut rng,
+        )
+        .unwrap();
+        m.eval();
+        m.fuse().unwrap();
+        let (h, w) = (20usize, 20usize);
+        let lv = &m.head.levels[2];
+        let c_in = lv.box_branch.conv0.fused.as_ref().unwrap().config().in_channels;
+        let feat = Tensor::rand_uniform([1, c_in, h, w], -1.0, 1.0, &mut rng);
+        let pts = [(0, 0), (3, 3), (4, 4), (7, 8), (11, 12), (16, 16), (19, 19)];
+        let need: Vec<Vec<crate::model::predict::Found>> =
+            vec![pts.iter().map(|&(y, x)| ((y * w + x) as u32, 0, 0.9)).collect()];
+        let nms = NmsConfig { conf: 0.01, iou: 0.7, max_det: 100, ..NmsConfig::default() };
+        let _g = no_grad();
+        let got = m
+            .run_box_iou_level_cpu(
+                2,
+                &feat,
+                &need,
+                0,
+                m.head.reg_max,
+                HeadMode::O2m,
+                &nms,
+                DEFAULT_IOU_FUSION_ALPHA,
+                m.dfl_wants(&nms),
+                m.wants_strides(&nms),
+            )
+            .unwrap();
+        let (dense_box, dense_iou) = lv.box_branch.forward_box_iou(&feat).unwrap();
+        let dense_iou = dense_iou.unwrap();
+        let mut want_cands = Vec::new();
+        dense_box
+            .with_f32_slice(|rg| {
+                dense_iou.with_f32_slice(|ig| {
+                    let mut bins = vec![0f32; m.head.reg_max];
+                    for &(j, raw_class, p_cls) in &need[0] {
+                        let j = j as usize;
+                        let (score, _) =
+                            super::super::iou::fuse_one_cls_iou(p_cls, ig[j], DEFAULT_IOU_FUSION_ALPHA);
+                        if !nms.score_passes(score, nms.candidate_conf_for_class(raw_class)) {
+                            continue;
+                        }
+                        let pt = [(j % w) as f32 + 0.5, (j / w) as f32 + 0.5];
+                        let (bbox, _, _, _) = crate::model::predict::dfl_box(
+                            &mut bins,
+                            |r| rg[r * h * w + j],
+                            pt,
+                            lv.stride as f32,
+                            m.dfl_wants(&nms),
+                        );
+                        want_cands.push((j as u32, score.to_bits(), bbox.to_array().map(f32::to_bits)));
+                    }
+                })
+            })
+            .unwrap()
+            .unwrap();
+        assert!(!want_cands.is_empty());
+        let got_cands: Vec<_> = got[0]
+            .cands
+            .iter()
+            .map(|c| (c.anchor, c.score.to_bits(), c.bbox.to_array().map(f32::to_bits)))
+            .collect();
+        assert_eq!(got_cands, want_cands);
     }
 }

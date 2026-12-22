@@ -21,7 +21,7 @@ mod tests;
 use crate::backend::UnaryOp;
 
 pub(crate) use arows::gemm_arows;
-pub(crate) use blocked::{gemm_continue, gemm_ex, with_scratch};
+pub(crate) use blocked::{gemm_continue, gemm_ex, gemm_ex_packed_a, with_scratch};
 #[cfg(target_arch = "x86_64")]
 pub(crate) use kernel::apply_bias_act_avx2;
 pub(crate) use kernel::gemm_packed_a_strided_b_serial;
@@ -49,9 +49,36 @@ pub(crate) const KC: usize = 256;
 /// Long reductions from this depth on may allocate split-K product buffers.
 pub(crate) const MIN_SPLIT_K: usize = 8 * KC;
 /// Packed-buffer budget per K super-block, in floats (16 MiB).
-const PACK_BUDGET: usize = 1 << 22;
+pub(crate) const PACK_BUDGET: usize = 1 << 22;
 /// Below this many flops, run on the calling thread.
 pub(crate) const PAR_FLOPS: usize = 1 << 21;
+
+/// Stride in floats between adjacent `NR x kc` packed B micro-panels: always an odd multiple of `NR` (16 floats
+/// = 64-byte cache line) so panels stay 64-byte aligned while avoiding 4 KiB / L1D set-conflict aliasing on both
+/// 32 KiB 8-way E-cores and 48 KiB 12-way P-cores.
+#[inline]
+pub(crate) fn b_panel_stride(kc: usize) -> usize {
+    if kc == 0 { 0 } else { (kc | 1) * NR }
+}
+
+/// Pack an `m x k` row-major matrix (row stride `k`) into `[m.div_ceil(MR)][k][MR]` micro-panels in `dst`.
+pub(crate) fn pack_a_panels_into(data: &[f32], offset: usize, m: usize, k: usize, dst: &mut [f32]) {
+    let pm = m.div_ceil(MR);
+    debug_assert!(dst.len() >= pm * k * MR);
+    let a = Strided::lhs(data, offset, k, 1);
+    for p in 0..pm {
+        let i = p * MR;
+        a.pack(i, MR.min(m - i), 0, k, MR, &mut dst[p * k * MR..(p + 1) * k * MR]);
+    }
+}
+
+/// Pack an `m x k` row-major matrix (row stride `k`) into a new `[m.div_ceil(MR)][k][MR]` buffer.
+#[cfg(test)]
+pub(crate) fn pack_a_panels(data: &[f32], offset: usize, m: usize, k: usize) -> Vec<f32> {
+    let mut out = vec![0.0f32; m.div_ceil(MR) * k * MR];
+    pack_a_panels_into(data, offset, m, k, &mut out);
+    out
+}
 
 /// Scheduling cost only. A valid output and both inputs can fit in memory
 /// even when their operation count exceeds usize, especially on wasm32.
@@ -70,9 +97,25 @@ pub trait Operand: Sync {
     /// Write the `w.div_ceil(NR)` B micro-panels of outer indices `o0..o0 + w`, panel `q` at
     /// `dst[q * NR * kc..]`, as [`Operand::pack`] with `width = NR` would one panel at a time.
     fn pack_panels(&self, o0: usize, w: usize, k0: usize, kc: usize, dst: &mut [f32]) {
+        self.pack_panels_strided(o0, w, k0, kc, NR * kc, dst);
+    }
+
+    /// Write the `w.div_ceil(NR)` B micro-panels of outer indices `o0..o0 + w`, panel `q` at
+    /// `dst[q * pstride..q * pstride + NR * kc]` (`pstride >= NR * kc`), as [`Operand::pack`] with `width = NR`
+    /// would one panel at a time.
+    fn pack_panels_strided(
+        &self,
+        o0: usize,
+        w: usize,
+        k0: usize,
+        kc: usize,
+        pstride: usize,
+        dst: &mut [f32],
+    ) {
+        debug_assert!(pstride >= NR * kc);
         for q in 0..w.div_ceil(NR) {
             let j = q * NR;
-            self.pack(o0 + j, NR.min(w - j), k0, kc, NR, &mut dst[q * NR * kc..(q + 1) * NR * kc]);
+            self.pack(o0 + j, NR.min(w - j), k0, kc, NR, &mut dst[q * pstride..q * pstride + NR * kc]);
         }
     }
 
@@ -115,29 +158,43 @@ impl<'a> ARows<'a> {
     }
 }
 
-/// [`Operand::pack_panels`] for an operand whose K row `kk` is the contiguous slice `row(kk)` of its `w` outer
-/// elements: each row is read once, front to back, and scattered over the panels.
+/// [`Operand::pack_panels_strided`] for an operand whose K row `kk` is the contiguous slice `row(kk)` of its
+/// `w` outer elements: panels are packed in groups of 8 (staying within 8-way E-core and 12-way P-core L1D
+/// associativity) with `pstride` floats between panels.
 #[inline]
 pub(crate) fn pack_rows_into_panels<'r>(
     w: usize,
     kc: usize,
+    pstride: usize,
     dst: &mut [f32],
     row: impl Fn(usize) -> &'r [f32],
 ) {
+    const PANEL_GROUP: usize = 8;
     let panels = w.div_ceil(NR);
-    let dst = &mut dst[..panels * NR * kc];
+    if panels == 0 || kc == 0 {
+        return;
+    }
+    debug_assert!(pstride >= NR * kc);
+    let dst = &mut dst[..panels * pstride];
     let full = w / NR;
-    for kk in 0..kc {
-        let src = &row(kk)[..w];
-        for q in 0..full {
-            dst[q * NR * kc + kk * NR..][..NR].copy_from_slice(&src[q * NR..q * NR + NR]);
+    let mut q0 = 0;
+    while q0 < panels {
+        let q1 = (q0 + PANEL_GROUP).min(panels);
+        let full_end = q1.min(full);
+        let has_tail = full_end < q1;
+        let tail = w - full * NR;
+        for kk in 0..kc {
+            let src = &row(kk)[..w];
+            for q in q0..full_end {
+                dst[q * pstride + kk * NR..][..NR].copy_from_slice(&src[q * NR..q * NR + NR]);
+            }
+            if has_tail {
+                let d = &mut dst[full * pstride + kk * NR..][..NR];
+                d[..tail].copy_from_slice(&src[full * NR..]);
+                d[tail..].fill(0.0);
+            }
         }
-        if full < panels {
-            let tail = w - full * NR;
-            let d = &mut dst[full * NR * kc + kk * NR..][..NR];
-            d[..tail].copy_from_slice(&src[full * NR..]);
-            d[tail..].fill(0.0);
-        }
+        q0 = q1;
     }
 }
 
@@ -193,16 +250,27 @@ impl Operand for Strided<'_> {
         }
     }
 
-    fn pack_panels(&self, o0: usize, w: usize, k0: usize, kc: usize, dst: &mut [f32]) {
+    fn pack_panels_strided(
+        &self,
+        o0: usize,
+        w: usize,
+        k0: usize,
+        kc: usize,
+        pstride: usize,
+        dst: &mut [f32],
+    ) {
+        debug_assert!(pstride >= NR * kc);
         if self.so != 1 {
             for q in 0..w.div_ceil(NR) {
                 let j = q * NR;
-                self.pack(o0 + j, NR.min(w - j), k0, kc, NR, &mut dst[q * NR * kc..(q + 1) * NR * kc]);
+                self.pack(o0 + j, NR.min(w - j), k0, kc, NR, &mut dst[q * pstride..q * pstride + NR * kc]);
             }
             return;
         }
         let base = self.offset + o0 + k0 * self.sk;
-        pack_rows_into_panels(w, kc, dst, |kk| &self.data[base + kk * self.sk..base + kk * self.sk + w]);
+        pack_rows_into_panels(w, kc, pstride, dst, |kk| {
+            &self.data[base + kk * self.sk..base + kk * self.sk + w]
+        });
     }
 
     fn rows_in_place(&self) -> Option<(&[f32], usize, usize)> {

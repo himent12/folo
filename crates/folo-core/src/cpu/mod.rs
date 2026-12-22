@@ -928,19 +928,29 @@ fn conv_forward(
             }
             return Ok(f32_storage(out));
         }
+        let packed_a = (inference && conv::uses_packed_pointwise_a(&g)).then(|| {
+            w.derived(derived_key_with("pointwise packed A", g.p.groups, w.layout), || {
+                conv::pack_pointwise_weights(&wd, &g)
+            })
+        });
+        let pa = packed_a.as_deref().map(Vec::as_slice);
         if let Some(at) = sites
-            && conv::pointwise_forward_at(input, &wd, &mut out, &g, epi, at)
+            && conv::pointwise_forward_at(input, &wd, pa, &mut out, &g, epi, at)
         {
             return Ok(f32_storage(out));
         }
-        conv::conv2d_forward_parts(input, &wd, &mut out, &g, false, epi);
+        conv::conv2d_forward_parts_with_packed(input, &wd, pa, &mut out, &g, false, epi);
     }
     Ok(f32_storage(out))
 }
 
 fn derived_key(what: &str, layout: &Layout) -> u64 {
+    derived_key_with(what, 0, layout)
+}
+
+fn derived_key_with(what: &str, tag: usize, layout: &Layout) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::hash::DefaultHasher::new();
-    (what, layout.offset(), layout.shape().dims(), layout.strides()).hash(&mut h);
+    (what, tag, layout.offset(), layout.shape().dims(), layout.strides()).hash(&mut h);
     h.finish()
 }

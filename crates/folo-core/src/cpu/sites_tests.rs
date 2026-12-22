@@ -66,6 +66,7 @@ fn sites_dense_parity_fallback_and_validation() {
     for (n, c, o, h, w, expect_f4) in [
         (2, 64, 64, 13, 11, false),
         (1, 96, 64, 20, 20, false),
+        (1, 128, 64, 20, 20, true),
         (2, 32, 32, 35, 37, false),
         (2, 64, 32, 35, 37, true),
         (1, 16, 32, 80, 44, true),

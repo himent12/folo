@@ -46,7 +46,7 @@ macro_rules! define_microkernel {
 }
 pub(super) use define_microkernel;
 
-/// Emit a 4x K-unrolled AVX2/FMA micro-kernel with specialized 2x16, 4x16, and 6x16 register tiles.
+/// Emit a 4x K-unrolled AVX2/FMA micro-kernel with specialized 1x16, 2x16, 4x16, and 6x16 register tiles.
 #[cfg(target_arch = "x86_64")]
 macro_rules! avx2_microkernel_body {
     (@step $p:expr, $k:expr, |$pb:ident, $kb:ident| $load_b:expr, |$pa:ident, $ka:ident, $ra:ident| $load_a:expr, [$(($c0:ident, $c1:ident, $ri:literal)),+]) => {{
@@ -100,7 +100,9 @@ macro_rules! avx2_microkernel_body {
             assert!(!$acc);
             assert_eq!($nr, $crate::cpu::gemm::NR);
         }
-        if $mr <= 2 {
+        if $mr == 1 {
+            $crate::cpu::gemm::kernel::avx2_microkernel_body!(@tile $kc, $c, $ldc, $mr, $nr, $acc, $epi, seed, load_b: |$pb, $kb| $load_b, load_a: |$pa, $ka, $ra| $load_a, adv4: $adv4, adv1: $adv1, rows: [(c00, c01, 0)]);
+        } else if $mr == 2 {
             $crate::cpu::gemm::kernel::avx2_microkernel_body!(@tile $kc, $c, $ldc, $mr, $nr, $acc, $epi, seed, load_b: |$pb, $kb| $load_b, load_a: |$pa, $ka, $ra| $load_a, adv4: $adv4, adv1: $adv1, rows: [(c00, c01, 0), (c10, c11, 1)]);
         } else if $mr <= 4 {
             $crate::cpu::gemm::kernel::avx2_microkernel_body!(@tile $kc, $c, $ldc, $mr, $nr, $acc, $epi, seed, load_b: |$pb, $kb| $load_b, load_a: |$pa, $ka, $ra| $load_a, adv4: $adv4, adv1: $adv1, rows: [(c00, c01, 0), (c10, c11, 1), (c20, c21, 2), (c30, c31, 3)]);

@@ -25,13 +25,18 @@ const G4: [[f64; 3]; 6] = [
 /// Whether the inference forward of `g` takes Winograd F(4x4, 3x3) over F(2x2, 3x3) and direct conv.
 pub(crate) fn uses_winograd4(g: &ConvGeom) -> bool {
     let tiles = g.oh.div_ceil(4).saturating_mul(g.ow.div_ceil(4));
+    let exact_20 = g.oh >= 20
+        && g.ow >= 20
+        && g.oh.is_multiple_of(4)
+        && g.ow.is_multiple_of(4)
+        && g.c.saturating_mul(g.o) >= 8192;
+    let large =
+        g.oh >= 24 && g.ow >= 24 && ((tiles >= 56 && g.c.saturating_mul(g.o) >= 2048) || tiles >= 200);
     winograd_shape(g)
-        && g.oh >= 24
-        && g.ow >= 24
         && g.c >= 16
         && g.o >= 8
         && g.c.saturating_add(g.o) <= MAX_CHANNELS
-        && ((tiles >= 56 && g.c.saturating_mul(g.o) >= 2048) || tiles >= 200)
+        && (large || exact_20)
 }
 
 #[cfg(test)]
