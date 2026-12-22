@@ -9,24 +9,30 @@ const clean = (value) =>
     .replace(/\s+/g, ' ')
     .trim();
 
+// Match Studio's num(total, 1) and metric(value), including decimal ties such as 44.15.
+const format = (digits) =>
+  new Intl.NumberFormat('en-US', { minimumFractionDigits: digits, maximumFractionDigits: digits }).format;
+const scoreText = format(1);
+const metric = format(3);
+
+// Leave room for fallback fonts, full-width characters and wide emoji glyphs.
+function charWidth(c) {
+  if (/[il.,':| ]/.test(c)) return 0.36;
+  if (/[mwMW@%]/.test(c)) return 1.12;
+  if (/[0-9a-z-]/.test(c)) return 0.68;
+  if (/[A-Z]/.test(c)) return 0.9;
+  return c.length > 1 || /\p{Extended_Pictographic}/u.test(c) ? 1.55 : 1.12;
+}
+
 function shorten(value, em, fromEnd = false) {
-  // Leave room for fallback fonts and full-width characters. Keep full names in the description.
-  let used = 0,
-    out = '';
+  let used = 0, out = '';
   for (const c of fromEnd ? [...value].reverse() : value) {
-    used += /[il.,':| ]/.test(c)
-      ? 0.36
-      : /[mwMW@%]/.test(c)
-        ? 1.12
-        : /[0-9a-z-]/.test(c)
-          ? 0.68
-          : /[A-Z]/.test(c)
-            ? 0.9
-            : 1.12;
-    if (used > em - 1) return fromEnd ? '…' + out : out + '…';
-    out = fromEnd ? c + out : out + c;
+    used += charWidth(c);
+    // Reserve the ellipsis only if the full name would overflow.
+    if (used > em) return fromEnd ? '…' + out : out + '…';
+    if (used <= em - 1) out = fromEnd ? c + out : out + c;
   }
-  return out;
+  return value;
 }
 
 function entryLines(name, mobile, partial) {
@@ -39,9 +45,19 @@ function entryLines(name, mobile, partial) {
   const first = shorten(name, 11.7);
   if (first === name) return [name];
   const prefix = first.slice(0, -1);
-  const boundary = prefix.lastIndexOf(' ');
-  const split = boundary > prefix.length / 3 ? boundary : prefix.length;
-  return [name.slice(0, split), shorten(name.slice(split).trimStart(), 11.7, true)];
+  // Prefer balanced lines at a word or variant boundary over a single trailing character.
+  let split = prefix.length, best = Infinity, pos = 0;
+  for (const c of prefix) {
+    pos += c.length;
+    const tail = name.slice(pos).trimStart();
+    if (shorten(tail, 11.7) !== tail) continue;
+    const penalty = Math.abs(name.length / 2 - pos) + (/[-_./ ]/.test(c) ? 0 : 3);
+    if (penalty < best) {
+      split = pos;
+      best = penalty;
+    }
+  }
+  return [name.slice(0, split).trimEnd(), shorten(name.slice(split).trimStart(), 11.7, true)];
 }
 
 function labelEntries(rows, mobile) {
@@ -73,8 +89,8 @@ function currentEntries(input) {
   }
   const eligible = [];
   for (const row of rows) {
-    const earlier = studio ? row.earlier_version : row.stale;
-    if (typeof earlier !== 'boolean' || typeof row.status !== 'string') {
+    const earlier = studio ? row?.earlier_version : row?.stale;
+    if (typeof earlier !== 'boolean' || typeof row?.status !== 'string') {
       throw new Error('Missing entry status or benchmark version flag.');
     }
     if (earlier || row.status !== 'done' || row.score == null) continue;
@@ -93,7 +109,9 @@ function currentEntries(input) {
           ci.length !== 2 ||
           !validScore(ci[0]) ||
           !validScore(ci[1]) ||
-          ci[0] > ci[1]))
+          // FOLO's bootstrap always brackets the measured mAP.
+          ci[0] > ap ||
+          ci[1] < ap))
     ) {
       throw new Error('Invalid leaderboard score or mAP interval.');
     }
@@ -105,7 +123,7 @@ function currentEntries(input) {
   return { meta, total: rows.length, eligible };
 }
 
-const interval = (ci) => (ci ? ci.map((v) => v.toFixed(3)).join('–') : '');
+const interval = (ci) => (ci ? ci.map(metric).join('–') : '');
 
 // The score is a composite out of 100. The bootstrap interval only belongs to clean-image mAP.
 export function leaderboard(input, { mode = 'light', narrow = false, palette } = {}) {
@@ -122,8 +140,8 @@ export function leaderboard(input, { mode = 'light', narrow = false, palette } =
     [
       r.name,
       r.partial ? 'partial' : '',
-      'score ' + r.score.toFixed(1),
-      r.ap == null ? 'mAP unavailable' : 'mAP ' + r.ap.toFixed(3),
+      'score ' + scoreText(r.score),
+      r.ap == null ? 'mAP unavailable' : 'mAP ' + metric(r.ap),
       r.ci ? '95% CI ' + interval(r.ci) : '',
       r.partial ? coverageText(r) : '',
     ]
@@ -134,7 +152,7 @@ export function leaderboard(input, { mode = 'light', narrow = false, palette } =
     {
       title: 'Benchmark leaderboard',
       subtitle,
-      desc: [name, version, ...rows.map(describe)].join('. '),
+      desc: [name, version, ...rows.map(describe)].filter(Boolean).join('. '),
     },
   );
   const { text, line, rect, point, out, pad, right, top, narrow: mobile } = g;
@@ -173,7 +191,7 @@ export function leaderboard(input, { mode = 'light', narrow = false, palette } =
     const h = mobile ? 13 : 17;
     rect(barLeft, scoreY - h / 2, barEnd - barLeft, h, g.grid, 2);
     if (r.score > 0) rect(barLeft, scoreY - h / 2, scoreX(r.score) - barLeft, h, color, 2);
-    text(scoreEnd, scoreY + 5, r.score.toFixed(1), mobile ? 15 : 18, g.ink, 600, 'end');
+    text(scoreEnd, scoreY + 5, scoreText(r.score), mobile ? 15 : 18, g.ink, 600, 'end');
     if (r.ap == null) text(right, mid + 5, '—', g.body, g.secondary, 400, 'end');
     else {
       line(dotLeft, mid, dotEnd, mid, g.grid, 2);
@@ -182,7 +200,7 @@ export function leaderboard(input, { mode = 'light', narrow = false, palette } =
         for (const v of r.ci) line(apX(v), mid - 6, apX(v), mid + 6, g.secondary, 1.4);
       }
       point(apX(r.ap), mid, 4.5, color, 0, g.paper, 1);
-      text(right, mid + (r.ci ? -3 : 5), r.ap.toFixed(3), mobile ? 15 : 17, g.ink, 600, 'end');
+      text(right, mid + (r.ci ? -3 : 5), metric(r.ap), mobile ? 15 : 17, g.ink, 600, 'end');
       if (r.ci) text(right, mid + 15, interval(r.ci), mobile ? 13 : 14, g.secondary, 400, 'end');
     }
     out.push('</g>');

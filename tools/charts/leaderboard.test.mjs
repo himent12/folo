@@ -56,6 +56,15 @@ test('bound large leaderboards and report coverage in the figure', () => {
     }
 });
 
+test('round decimal ties like Studio in labels, tooltips and accessible descriptions', () => {
+  const data = { ...cli([{ ...entry, score: 44.15, map50_95: 0.3925, ci95: [0.2865, 0.467] }]), fingerprint: '' };
+  const { svg } = leaderboard(data);
+  for (const value of ['44.2', '0.393', '0.287–0.467']) assert.ok(svg.includes('>' + value + '</text>'));
+  const summary = 'Nano, score 44.2, mAP 0.393, 95% CI 0.287–0.467';
+  assert.equal(svg.split(summary).length - 1, 2);
+  assert.ok(!svg.includes('. . '));
+});
+
 test('names stay text and controls cannot corrupt the XML', () => {
   const name = 'X</title><script>"&"\u0000\u202e' + 'Ω'.repeat(120);
   const { svg } = leaderboard({ ...cli([{ ...entry, name }]), name });
@@ -65,7 +74,7 @@ test('names stay text and controls cannot corrupt the XML', () => {
 });
 
 test('bound wide labels without losing the accessible name', () => {
-  for (const letter of ['m', 'W']) {
+  for (const letter of ['m', 'W', '🚀']) {
     const name = letter.repeat(160);
     for (const narrow of [true, false]) {
       const { svg } = leaderboard(cli([{ ...entry, name }]), { mode: 'dark', narrow });
@@ -73,8 +82,17 @@ test('bound wide labels without losing the accessible name', () => {
       const labels = [...svg.matchAll(/<text [^>]*>([^<]*)<\/text>/g)].map((m) => m[1]);
       assert.ok(labels.some((s) => s.includes('…')));
       assert.ok(!labels.some((s) => s.includes(letter.repeat(narrow ? 20 : 11))));
+      if (letter === '🚀') assert.ok(!labels.some((s) => s.includes(letter.repeat(narrow ? 15 : 8))));
     }
   }
+});
+
+test('do not strand a one-character suffix on a second line', () => {
+  const names = ['fasteners-n-best', 'yolo26n-pond-int8', 'yolo26n-pond-raw'];
+  const { svg } = leaderboard(cli(names.map((name) => ({ ...entry, name }))));
+  const labels = [...svg.matchAll(/<text [^>]*>([^<]*)<\/text>/g)].map((m) => m[1]);
+  assert.ok(labels.includes('fasteners-n-best'));
+  assert.ok(!labels.some((s) => s.length === 1));
 });
 
 test('phone and desktop distinguish variants and keep coverage with each partial score', () => {
@@ -102,6 +120,8 @@ test('phone and desktop distinguish variants and keep coverage with each partial
 
 test('refuse invalid input, stale results, absent flags and out-of-range scores', () => {
   assert.throws(() => leaderboard({}), /Expected/);
+  assert.throws(() => leaderboard(cli([null])), /Missing entry status/);
+  assert.throws(() => leaderboard({ benchmark: meta, entries: [null] }), /Missing entry status/);
   assert.throws(() => leaderboard(cli([{ ...entry, stale: true }])), /No scored/);
   for (const fields of [
     { stale: null },
@@ -109,6 +129,8 @@ test('refuse invalid input, stale results, absent flags and out-of-range scores'
     { score: 101 },
     { map50_95: 76 },
     { ci95: [0.7, 0.5] },
+    { ci95: [0.2, 0.7] },
+    { ci95: [0.8, 0.9] },
     { ci95: [0, 2] },
     { partial: 1 },
     { images: -1 },
