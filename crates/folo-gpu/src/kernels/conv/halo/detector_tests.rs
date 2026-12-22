@@ -46,6 +46,16 @@ fn detector_strips_require_complete_inputs_and_exact_chunks() {
     assert_eq!(detector(&d, &g, TileConfig::SMALL), None);
     assert_eq!(partition(&g, TileConfig::MEDIUM), (4, 144));
     assert_eq!(detector(&d, &g, TileConfig::MEDIUM), Some((DOWN, 4)));
+    // Batch-2 64->64 80x80 WIDE splits into three 192-tap slices on 16 KiB tiles
+    // (`192 % 36 != 0`) and cleanly falls back; batch 8 fills the grid cleanly on all tiles.
+    let wide_b2 = make(2, 64, 64, 80, 80, 1);
+    let wide_b2_g = wide_b2.gemm_view(80, 80, true);
+    assert_eq!(partition(&wide_b2_g, TileConfig::SMALL_16K), (3, 192));
+    assert_eq!(detector(&wide_b2, &wide_b2_g, TileConfig::SMALL_16K), None);
+    let wide_b8 = make(8, 64, 64, 80, 80, 1);
+    let wide_b8_g = wide_b8.gemm_view(80, 80, true);
+    assert_eq!(detector(&wide_b8, &wide_b8_g, TileConfig::SMALL_16K), Some((WIDE, 16)));
+    assert_eq!(detector(&wide_b8, &wide_b8_g, TileConfig::MEDIUM), Some((WIDE, 16)));
     for bad in [
         // An odd input can still round up to a complete output tile.
         Conv2dDesc { h: stem.h - 1, ..stem.clone() },
@@ -92,14 +102,16 @@ fn detector_strips_match_implicit_gemm_and_partial_order() {
             (1, 64, 64, 40, 40, 1, SMALL, true),
             (1, 32, 32, 80, 80, 1, WIDE, false),
             (4, 32, 32, 80, 80, 1, WIDE, true),
-            (2, 64, 64, 80, 80, 1, WIDE, false),
+            (8, 64, 64, 80, 80, 1, WIDE, false),
             (16, 128, 32, 80, 80, 1, WIDE, false),
             (1, 32, 32, 20, 20, 1, COMPACT20, false),
             (4, 32, 32, 20, 20, 1, COMPACT20, true),
             (4, 64, 64, 20, 20, 1, COMPACT20, false),
             (16, 192, 192, 20, 20, 1, COMPACT20, false),
         ] {
-            if residual && ctx.caps().max_storage_buffers < 5 {
+            if (residual && ctx.caps().max_storage_buffers < 5)
+                || silu_strip(mode).smem_bytes() > ctx.caps().max_workgroup_storage
+            {
                 continue;
             }
             let (ih, iw) = (stride * h, stride * w);
@@ -125,15 +137,11 @@ fn detector_strips_match_implicit_gemm_and_partial_order() {
             let (gx, gw, gb, gr) = (upload(&x), upload(&wt), upload(&bias), upload(&res_v));
             let (input, weight, b) = (gx.raw(), gw.raw(), gb.raw());
             let want_name = if residual { HALO_SILU_RES.name } else { HALO_SILU.name };
-            let run = |direct: bool| {
+            let run = || {
                 let y = upload(&vec![f32::NAN; batch * co * h * w]);
                 let res_buf = residual.then(|| gr.raw());
                 let names = trace_names(&ctx, || {
-                    if direct {
-                        assert!(
-                            try_dispatch(&ctx, &d, &g, tile, input, weight, b, res_buf, y.raw()).unwrap()
-                        );
-                    } else if let Some(rb) = res_buf {
+                    if let Some(rb) = res_buf {
                         conv2d_input_add(&ctx, &d, (input, at), weight, Some(b), rb, y.raw()).unwrap();
                     } else {
                         conv2d_input(&ctx, &d, (input, at), weight, Some(b), y.raw(), None).unwrap();
@@ -143,15 +151,12 @@ fn detector_strips_match_implicit_gemm_and_partial_order() {
                 assert!(values.iter().all(|x| x.is_finite()));
                 (names, values)
             };
-            let (names, expected) = run(false);
+            let (names, expected) = run();
             assert!(!names.iter().any(|n| n.starts_with("conv_halo")));
             let _ng = folo_core::no_grad();
-            let automatic = silu_strip(mode).smem_bytes() <= ctx.caps().max_workgroup_storage;
-            let (names, got) = run(!automatic);
+            let (names, got) = run();
             assert_eq!(names, [want_name]);
-            if automatic {
-                assert!(got.iter().zip(&expected).all(|(a, b)| a.to_bits() == b.to_bits()), "{d:?}");
-            }
+            assert!(got.iter().zip(&expected).all(|(a, b)| a.to_bits() == b.to_bits()), "{d:?}");
             assert!(!try_dispatch(&ctx, &d, &g, tile, input, weight, b, None, input).unwrap());
             if residual {
                 let y = upload(&vec![0.; batch * co * h * w]);

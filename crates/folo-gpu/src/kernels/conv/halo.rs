@@ -418,17 +418,17 @@ mod tests {
                 let (gx, gw, gb, gr) = (upload(&x), upload(&w), upload(&b), upload(&r));
                 let poison = vec![f32::NAN; batch * 64 * N];
                 for residual in [false, true] {
-                    if residual && ctx.caps().max_storage_buffers < 5 {
+                    if (residual && ctx.caps().max_storage_buffers < 5)
+                        || FLOW.smem_bytes() > ctx.caps().max_workgroup_storage
+                    {
                         continue;
                     }
-                    let run = |direct: bool| {
+                    let run = || {
                         let y = upload(&poison);
                         let res = residual.then(|| gr.raw());
                         let names = trace_names(&ctx, || {
                             let (x, w, b, y) = (gx.raw(), gw.raw(), gb.raw(), y.raw());
-                            if direct {
-                                assert!(try_dispatch(&ctx, &d, &g, tile, x, w, b, res, y).unwrap());
-                            } else if let Some(res) = res {
+                            if let Some(res) = res {
                                 conv2d_input_add(&ctx, &d, (x, at), w, Some(b), res, y).unwrap();
                             } else {
                                 conv2d_input(&ctx, &d, (x, at), w, Some(b), y, None).unwrap();
@@ -438,17 +438,14 @@ mod tests {
                         assert!(values.iter().all(|x| x.is_finite()));
                         (names, values)
                     };
-                    let (names, baseline) = run(false);
+                    let (names, baseline) = run();
                     if batch == 1 {
                         assert!(names.iter().any(|n| n.starts_with("conv_split_finish")));
                     }
                     let _ng = folo_core::no_grad();
-                    let automatic = FLOW.smem_bytes() <= ctx.caps().max_workgroup_storage;
-                    let (names, actual) = run(!automatic);
+                    let (names, actual) = run();
                     assert_eq!(names, [if residual { HALO_RES.name } else { HALO.name }]);
-                    if automatic {
-                        assert!(actual.iter().zip(&baseline).all(|(x, y)| x.to_bits() == y.to_bits()));
-                    }
+                    assert!(actual.iter().zip(&baseline).all(|(x, y)| x.to_bits() == y.to_bits()));
                     if !residual && batch == 1 {
                         // Split-K finishes after every input read. The direct kernel
                         // cannot bind one buffer as both input and destination.

@@ -780,8 +780,8 @@ discusses the balance between reuse and parallelism.
 
 The automatic choice applies to portable 1×1 convolution on NVIDIA Vulkan
 with gradients disabled, including a channel concatenation. It requires
-a single image, row bias and SiLU, enough shared memory, 64–256 output
-channels divisible by 16, 128–512 input channels divisible by 32 and
+a single image, row bias and SiLU, enough shared memory, 64–512 output
+channels divisible by 16, 128–1024 input channels divisible by 32 and
 128–6400 output sites divisible by four. The old grid estimate
 `ceil(M/64) × ceil(N/64)` must be at most 100. Other models with matching
 shapes can use the same dispatch. Explicit tile choices and cooperative
@@ -1144,9 +1144,9 @@ per workgroup in rows × columns × filters.
 
 | Layer | Stride | Channels in → out | Tile | Threads | Shared bytes |
 |---|---:|---|---|---:|---:|
-| RGB stem | 2 | 3 → 16 | 2×32×16 | 64 | 5,808 |
+| RGB stem | 2 | 3 → 16 (non-TC / portable path) | 2×32×16 | 64 | 5,808 |
 | Downsample | 2 | `16→32` (any batch), `32→64`/`64→64`/`64→128` (b1) | 4×8×32 | 64 | 7,488 |
-| Narrow bottleneck | 1 | `16→8` or `8→16` (also bypasses tensor cores) | 4×16×8 | 32 | 3,456 |
+| Narrow bottleneck | 1 | `16→8` or `8→16` (stride-1 F16 SiLU also bypasses tensor cores) | 4×16×8 | 32 | 3,456 |
 | Wide stage2/3/head | 1 | `32→32`, `64→64`, `128→32`, `128→64` | 2×16×32 | 64 | 6,144 |
 | Compact P5 (`20×20`) | 1 | `32→32` (any batch), `64→64`/`192→192` (`N > 1`) | 4×20×32 | 160 | 7,296 |
 | Other bottlenecks | 1 | Selected 16, 32 and 64 channel pairs | 2×8×16 | 32 | 3,328 |
@@ -1156,8 +1156,9 @@ The selector in `conv/halo.rs` runs on any adapter (including WebGPU) whose
 batch with `N * m_tiles <= 65,535`, an ordinary inference plan, a biased
 ungrouped 3×3 convolution with SiLU, unit padding and dilation, and optional
 residual add (`conv_halo_silu_res`, 5 storage bindings). Earlier
-cooperative-matrix choices retain priority except on the thin `16→8` / `8→16`
-layers. The input offset and batched stride must be four-element aligned, the
+cooperative-matrix choices retain priority (including on the stride-2 RGB stem)
+except on thin stride-1 F16 SiLU layers (`C_out <= 8` or `C_in <= 8, C_out <= 16`,
+such as `16→8` / `8→16`). The input offset and batched stride must be four-element aligned, the
 output grid must fit complete tiles and the input dimensions must be even at
 stride two. A buffer that aliases the output rules this path out. The selector
 bounds the area separately for each channel pair. The 64 → 64 stride-two layer
@@ -1433,8 +1434,9 @@ regular kernels' fused epilogue (`alpha`, row or column bias, any activation).
   batch-1 `C32X32` at `n <= 400, 17 <= m <= 512` and `C32X64` at `401 <= n <= 1600, 33 <= m <= 256`, keeping long-`K > 1152`
   3×3 split-K layers on `pick_config_conv`) instead: the flat tiles for `M ≤ 32` as above (with `BK = 16` when
   `K <= 16`), 64×128 for outputs of at least 128 channels per
-  group and 6400 pixels (80 px and up), 64×64 otherwise. Thin 3×3 inference layers (`C_out <= 8` or `C_in <= 8, C_out <= 16`)
-  bypass tensor cores and run on `conv_halo_silu`. On folo-n / folo-s's convs at batch 16, 128×128 was never
+  group and 6400 pixels (80 px and up), 64×64 otherwise. Thin stride-1 3×3 F16 SiLU inference layers
+  (`C_out <= 8` or `C_in <= 8, C_out <= 16`, such as `16→8` and `8→16`) bypass tensor cores and run on
+  `conv_halo_silu`; stride-2 RGB stems stay on `coop_gemm`. On folo-n / folo-s's convs at batch 16, 128×128 was never
   the fastest and 64×64 took 14–63% less time than it at 40 and 20 px and on the stride-2 convs; the switch raised
   folo-s's batch-16 f16 tensor-core forward throughput by 25% (pipelined; batch-1 GPU time unchanged;
   docs/notes/hill/r2-gpu-gemm.md, PR 3). 45–48 KiB of workgroup memory at 128×128.
