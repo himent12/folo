@@ -5,6 +5,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { ApiError } from '$lib/api/client';
 import { hub } from '$lib/api/index';
 import type { Bench, BenchEntry } from '$lib/api/types';
+import { metric } from '$lib/format';
 import { prefs } from '$lib/prefs';
 import { router } from '$lib/router';
 import { gChord, installShortcuts } from '$lib/shell/shortcuts';
@@ -18,6 +19,7 @@ import { diffAsPrinted, dotOffsets } from './charts';
 import { buildBenchCompareCli, parseMinDelta } from './compare/CompareCli';
 import { entryLabels } from './compare/state';
 import { compareExport, compareMarkdown, leaderboardExport } from './export';
+import { scoreText } from './words';
 import {
   button, captureDownloads, click, clickBtn, clickMenuItem, goRoute, pickOption, pressKey,
   q, qa, radio, settle, speakChart, stubClipboard, stubRouterGo, text, typeInput, useBenchDom, waitUntil, withWidth,
@@ -225,7 +227,33 @@ describe('Export, Markdown/CSV, and a11y', () => {
     env.resetSubcase(); const dl = captureDownloads(env); await page(Benchmark, '#/benchmarks/bn_3c90', 18);
     await clickMenuItem(env.target, 'More benchmark actions', 'Export leaderboard CSV');
     await clickMenuItem(env.target, 'More benchmark actions', 'Export leaderboard JSON');
-    const [lbCsv, lbJson] = await dl.read(), parsedLb = JSON.parse(lbJson!.text);
+    const original = prefs.activeTheme;
+    const alternate = original.mode === 'dark' ? 'contrast-dark' : 'paper';
+    const palette = prefs.themesFor(original.mode).find((t) => t.id === alternate)!.color;
+    try {
+      prefs.useTheme(alternate);
+      await clickMenuItem(env.target, 'More benchmark actions', 'Export leaderboard chart (SVG)');
+    } finally {
+      prefs.useTheme(original.id);
+    }
+    const [lbCsv, lbJson, lbChart] = await dl.read(), parsedLb = JSON.parse(lbJson!.text);
+    expect(lbChart!.filename).toBe('benchmark-fasteners-val-leaderboard.svg');
+    expect(lbChart!.text).toContain('Fasteners val');
+    expect(lbChart!.text).toContain('mAP50–95');
+    const parsed = new DOMParser().parseFromString(lbChart!.text, 'image/svg+xml');
+    expect(parsed.documentElement.localName).toBe('svg');
+    expect(parsed.querySelector('rect')?.getAttribute('fill')).toBe(palette.bg.panel);
+    expect(parsed.querySelector('text')?.getAttribute('fill')).toBe(palette.text.primary);
+    expect(parsed.querySelectorAll('g > title')).toHaveLength(parsedLb.entries.filter((e: { rank: number | null }) => e.rank !== null).slice(0, 12).length);
+    const labels = [...parsed.querySelectorAll('g > text')].map((el) => el.textContent);
+    for (const e of parsedLb.entries) {
+      if (e.rank === null) continue;
+      expect(labels).toContain(scoreText(e.score));
+      expect(labels).toContain(metric(e.map50_95));
+      if (e.ci95) expect(labels).toContain(e.ci95.map(metric).join('–'));
+    }
+    expect(labels.filter((label) => label.includes('48 of 360 images'))).toHaveLength(2);
+    expect(parsed.querySelector('desc')?.textContent).toContain('48 of 360 images');
     expect([lbCsv!.filename, lbCsv!.text.includes('rank,id,name,contestant,status,score'), parsedLb.benchmark.id, parsedLb.count > 0]).toEqual(['benchmark-fasteners-val-leaderboard.csv', true, 'bn_3c90', true]);
 
     env.resetSubcase();

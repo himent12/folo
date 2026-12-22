@@ -371,6 +371,8 @@ The [Omni CLI](docs/CLI.md#unified-vision-world-models-folo-omni) supports both 
 
 - Local training supports both detector generations. [Cloud training](docs/CLOUD.md) supports v1 detectors.
 - The [COCO comparison](#accuracy) uses different training budgets. An equal-budget full-COCO comparison remains open.
+- [Export a leaderboard chart](docs/BENCH.md#export-a-leaderboard-chart) for your own images in Studio or from
+  `folo bench show --json`.
 - Use the [matched predictor benchmark](bench/baselines/README.md#matched-prediction-latency) or
   [Cargo benchmarks](docs/BENCHMARKS.md#running-folos-own-benches) to measure speed.
   `folo bench`, `folo world bench` and `folo omni bench` evaluate models.

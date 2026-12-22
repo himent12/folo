@@ -1,4 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="800" height="582" viewBox="0 0 800 582" role="img" aria-labelledby="title desc" font-family="Geist, system-ui, -apple-system, 'Segoe UI', sans-serif" style="font-variant-numeric:tabular-nums">
+<svg xmlns="http://www.w3.org/2000/svg" width="800" height="582" viewBox="0 0 800 582" role="img" aria-labelledby="title desc" font-family="Geist, system-ui, -apple-system, 'Segoe UI', sans-serif" style="font-variant-numeric:tabular-nums;max-width:100%;height:auto">
 <title id="title">Accuracy vs. download size</title>
 <desc id="desc">COCO val2017   ·   5,000 images   ·   One pass at 640 × 640   ·   FP32 folo-n scores 40.36 AP at 1.80 MB. YOLO26n scores 40.89 AP at 5.54 MB. folo-s scores 45.73 AP at 4.93 MB. YOLO26s scores 48.50 AP at 20.42 MB. FOLO models-v2 with edge refinement   ·   YOLO26 with NMS File sizes include packaging. Both FOLO models expand in memory. FOLO trained on COCO alone. YOLO26 used Objects365 pretraining.</desc>
 <rect x=".5" y=".5" width="799" height="581" rx="12" fill="#FFFFFF" stroke="#15223922"/>

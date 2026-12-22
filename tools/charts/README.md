@@ -4,7 +4,31 @@ The [project README](../../README.md) and the guides for [detectors](../../docs/
 [FOLO-Omni](../../docs/OMNI.md#verified-rtx-4080-super-benchmarks) and
 [world models](../../docs/WORLD.md#december-2026-rollout-measurements) use these standalone SVGs.
 Each figure has a wide and a phone layout in both light and dark themes.
-All rendering runs locally with Node and the standard library.
+Use Node.js 22.12 or later to render the figures locally. No additional packages are required.
+
+## Export your own leaderboard
+
+Use [Export leaderboard chart (SVG)](../../docs/BENCH.md#export-a-leaderboard-chart) in Studio.
+For a different theme or width, start with **Export leaderboard JSON** or save the
+[CLI output](../../docs/CLI.md#vision-benchmarks) and run the exporter from the repository root.
+
+```sh
+folo bench show bn_3f9a0c1e5b7d --json > leaderboard.json
+node tools/charts/export.mjs leaderboard.json report.svg
+node tools/charts/export.mjs leaderboard.json phone.svg --dark --narrow
+```
+
+The [November COCO example](../../docs/BENCH.md#two-measured-runs) uses the same renderer.
+It reads scores and intervals directly from the original report, which predates JSON exports.
+
+Choose a new output path. Each file is self-contained. The wide layout is 800 pixels
+across and the narrow layout is 400. The figure includes up to 12 scored entries from
+the current benchmark version, with complete entries ahead of partial ones. The
+accuracy intervals apply to the mAP column only. Partial rows include their image
+coverage or “Image count unavailable” for older exports without per-entry counts.
+Check the names in the file before sharing.
+
+Run `node --test tools/charts/leaderboard.test.mjs` to check both input formats.
 
 ## Update a measurement
 
@@ -45,6 +69,8 @@ timings. After the site build, open `site/dist/folo-detectors.html` directly or 
 | [records.mjs](records.mjs) | Check the model selector, both releases, costs, forecast horizons, solver throughput, dataset sizes and per-model seed ranges. Verify historical CPU, GPU, trainer and memory comparisons against raw runs and recompute latency summaries from all 4,096 calls |
 | [render.mjs](render.mjs) | Build the figure set and check for missing, stale or unexpected files |
 | [lib.mjs](lib.mjs) | SVG elements, scales, [tokens](../../design/tokens.json), [wordmark](../../design/artwork.json) and text alternatives |
+| [leaderboard.mjs](leaderboard.mjs) and [its types](leaderboard.d.mts) | Shared renderer for Studio and CLI leaderboard data |
+| [export.mjs](export.mjs) and [tests](leaderboard.test.mjs) | Save a standalone chart from JSON |
 | [columns.mjs](columns.mjs) | Grouped bars from a shared zero baseline for COCO scores and rollout throughput |
 | [detectors.mjs](detectors.mjs) | Directly labeled AP versus download size |
 | [latency.mjs](latency.mjs) | Predictor medians and 90th percentiles |

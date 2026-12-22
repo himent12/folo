@@ -1,11 +1,11 @@
 // Static, self-contained SVG for README pictures and the documentation site.
-import { readFileSync } from 'node:fs';
+import tokens from '../../design/tokens.json' with { type: 'json' };
+import artwork from '../../design/artwork.json' with { type: 'json' };
 
-export const read = (path) => JSON.parse(readFileSync(new URL(path, import.meta.url), 'utf8'));
-const { color, font } = read('../../design/tokens.json');
-const { wordmark } = read('../../design/artwork.json');
+const { color, font } = tokens;
+const { wordmark } = artwork;
 const family = [font.sans.family, ...font.sans.fallback].map((s) => (s.includes(' ') ? `'${s}'` : s)).join(', ');
-const escape = (s) =>
+export const escape = (s) =>
   String(s).replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;').replaceAll('"', '&quot;');
 export const n = (v) => {
   if (!Number.isFinite(v)) throw new Error(`Invalid SVG coordinate ${v}`);
@@ -22,8 +22,8 @@ export function scale(min, max, start, end) {
   };
 }
 
-export function figure({ mode, narrow = false }, { title, subtitle, desc }) {
-  const c = color[mode],
+export function figure({ mode, narrow = false, palette }, { title, subtitle, desc }) {
+  const c = palette ?? color[mode],
     { primary: ink, secondary, tertiary: muted } = c.text;
   const { series, text: labels, grid, axis, context } = c.chart;
   const w = narrow ? 400 : 800,
@@ -79,7 +79,7 @@ export function figure({ mode, narrow = false }, { title, subtitle, desc }) {
       `<path d="${wordmark.accent}" fill="${c.accent.line}"/></g>`,
     );
     return [
-      `<svg xmlns="http://www.w3.org/2000/svg" width="${w}" height="${height}" viewBox="0 0 ${w} ${height}" role="img" aria-labelledby="title desc" font-family="${escape(family)}" style="font-variant-numeric:tabular-nums">`,
+      `<svg xmlns="http://www.w3.org/2000/svg" width="${w}" height="${height}" viewBox="0 0 ${w} ${height}" role="img" aria-labelledby="title desc" font-family="${escape(family)}" style="font-variant-numeric:tabular-nums;max-width:100%;height:auto">`,
       `<title id="title">${escape(title)}</title>`,
       `<desc id="desc">${escape([subtitle, desc, ...notes].join(' '))}</desc>`,
       `<rect x=".5" y=".5" width="${w - 1}" height="${height - 1}" rx="12" fill="${c.bg.panel}" stroke="${c.line.default}"/>`,

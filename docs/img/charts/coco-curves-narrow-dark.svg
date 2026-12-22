@@ -1,4 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="400" height="425" viewBox="0 0 400 425" role="img" aria-labelledby="title desc" font-family="Geist, system-ui, -apple-system, 'Segoe UI', sans-serif" style="font-variant-numeric:tabular-nums">
+<svg xmlns="http://www.w3.org/2000/svg" width="400" height="425" viewBox="0 0 400 425" role="img" aria-labelledby="title desc" font-family="Geist, system-ui, -apple-system, 'Segoe UI', sans-serif" style="font-variant-numeric:tabular-nums;max-width:100%;height:auto">
 <title id="title">COCO training from scratch</title>
 <desc id="desc">Validation mAP@0.50–0.95 ↑  ·  640 × 640 folo-n, 50 epochs ends at 0.310. folo-s, 56 epochs ends at 0.412. folo-n v2, paused at 62 of 300 ends at 0.313. The second Nano run paused at epoch 62. All three runs predate models-v2.</desc>
 <rect x=".5" y=".5" width="399" height="424" rx="12" fill="#14171C" stroke="#FFFFFF1F"/>

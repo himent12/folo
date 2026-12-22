@@ -36,7 +36,8 @@ node scripts/release-smoke.mjs --folo <binary> --weights <model.folo>   # a rele
 
 Each script under `scripts/` starts with a comment giving its usage and options.
 
-CI (`.github/workflows/web.yml`) runs on pull requests that touch `web/`, `design/` or the workflow, and on every push
+CI (`.github/workflows/web.yml`) runs on pull requests that touch `web/`, `design/`, the shared
+[leaderboard chart exporter](../tools/charts/README.md#export-your-own-leaderboard), the retry helpers or the workflow, and on every push
 to `main`: `npm ci`, `npm run check` and `npm test` in one job, and `npm run qa` split over three runners
 (`FOLO_QA_SHARD`).
 
@@ -88,6 +89,7 @@ server shows that offline state: start `folo serve`, or open `http://localhost:5
 | `src/lib/charts/` | SVG/canvas charts (`LineChart` with folded end-label, legend, tooltip, and swatch rendering, `Sparkline`, `Histogram` with folded category-bar geometry, `ConfusionMatrix` with folded overview paging, `XYChart`), their geometry/pointer helpers (`lineAxes.ts` with folded end-label layout and path memoization, `lineHover.ts`, `pin.ts`, `domain.ts`, `endLabels.ts`, `rampInk.ts` for contrast on a theme's heatmap, ...), and `testHelpers.testing.tsx` for tests |
 | `src/lib/detect/` | Images with detection boxes (`DetectionView`, `DatasetImage`), label chips, NMS run in the browser (the Playground filters the server's candidates with it) |
 | `src/lib/inference/` | `browser.ts`, `options.ts`: FOLO v1/v2 models in this browser through folo-wasm, on WebGPU or the wasm CPU (single-pass, SAHI tiled `detectTiled`, TTA `detectTta`, and `FoloTracker` ByteTrack with capability detection) |
+| [`tools/charts/leaderboard.mjs`](../tools/charts/leaderboard.mjs) | Renders [Export leaderboard chart (SVG)](../docs/BENCH.md#export-a-leaderboard-chart) in the benchmark menu and command palette with the same renderer as the standalone tool |
 | `src/lib/bench/` | Vision benchmarks' rules, score functions, and external prediction validation (`external.ts`, `externalParse.ts`, `externalWorker.ts`), shared by the screens and the mock |
 | `src/lib/design/` | `tokens.css` and `tokens.ts` (generated from `design/tokens.json`, never edited by hand: every built-in theme's palette too), `themes.ts` (custom theme files checked, themes resolved and listed), `applyTheme.ts` (a theme onto `<html>`), `base.css`, `classInk.ts` |
 | `src/lib/*.ts` | Shared rules and wording: `arch.ts` (FOLO v1/v2 architecture families, scales, and `folo2_arch` capability helpers), `chunkError.ts` (retryable chunk fetch vs reload-only evaluation errors), `failedStyles.ts` (stylesheets that failed to load, loaded again before the next chunk), `format.ts`, `prefs.ts` (preferences in localStorage: the mode, each mode's theme, the custom themes in `folo.themes`), `keys.ts`, `tableExport.ts` (CSV/JSON table export with RFC-4180 quoting and spreadsheet formula neutralization), `trainCli.ts`, `throughput.ts`, `cloud.ts`, `label.ts`, ... |

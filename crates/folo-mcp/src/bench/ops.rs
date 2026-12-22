@@ -723,6 +723,7 @@ pub(super) fn detail(b: Bench, entries: &[BenchEntry]) -> BenchDetail {
             name: e.name.clone(),
             kind: kind_word(&e.contestant).into(),
             status: e.status,
+            images: e.images,
             score: e.score.as_ref().map(|s| s.total),
             partial: e.score.as_ref().is_some_and(|s| s.partial),
             map50_95: e.map50_95,

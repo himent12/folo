@@ -68,8 +68,8 @@ Fastest path for an agent:
   calibration, localization), each defined exactly; a self-improvement loop has a model label a pool, trains a
   student on those labels alone and grades it. HTTP API under `/api/bench` (feature `vision_bench`); the engine is
   `crates/folo-bench`; `folo bench` drives them from the command line (docs/CLI.md, Vision benchmarks), the MCP benchmark tools
-  from an agent (docs/MCP.md, Benchmarks). Not the
-  speed benchmark (docs/BENCHMARKS.md, `cargo bench`)
+  from an agent (docs/MCP.md, Benchmarks). [Export a leaderboard chart](docs/BENCH.md#export-a-leaderboard-chart)
+  from Studio or `folo bench show --json`. For speed measurements see [detector benchmarks](docs/BENCHMARKS.md).
 - [Cloud compute](docs/CLOUD.md): training runs on RunPod, Google Colab (Colab API compute units), Google Cloud
   (Compute Engine GPU VMs with native TLS), or another FOLO server (`TrainConfig.compute`, `folo cloud`, MCP `cloud_*`). It has the lifecycle of a cloud run, how instances are
   never left behind, the providers, and `folo serve --token`

@@ -1,7 +1,7 @@
 // Check the figures against the published checkpoints and timing records.
 import { deepStrictEqual as equal, ok } from 'node:assert';
 import { readFileSync } from 'node:fs';
-import { read } from './lib.mjs';
+const read = (path) => JSON.parse(readFileSync(new URL(path, import.meta.url), 'utf8'));
 
 const lines = readFileSync(new URL('../../docs/BENCHMARKS.md', import.meta.url), 'utf8').split(/\r?\n/);
 export const data = read('./data.json');
@@ -193,3 +193,34 @@ for (const [key, row] of Object.entries(cpu.measurements)) {
   equal(row.median_ms, (calls[middle - 1] + calls[middle]) / 2 / 1e6, key);
   equal(row.p90_ms, calls[Math.round((calls.length - 1) * 0.9)] / 1e6, key);
 }
+
+// The archived server run predates JSON exports. Read the four original rows and their intervals directly.
+const board = markdown('docs/BENCH.md').split('## Two measured runs')[1].split('**A self-improvement loop.**')[0];
+const examples = [
+  ['folo-n-coco-long (', 'folo-n-coco-long'],
+  ['the same weights as ONNX', 'Long via ONNX'],
+  ['folo-n-coco (', 'folo-n-coco'],
+  ['Claude Code, Haiku, 24 images', 'Haiku'],
+];
+export const exampleLeaderboard = {
+  name: 'COCO · Nov 2026',
+  images: 300,
+  fingerprint: '', // The original report did not include one.
+  leaderboard: examples.map(([prefix, name]) => {
+    const matches = board.split('\n').filter((line) => line.startsWith('| ' + prefix));
+    equal(matches.length, 1, 'Check the November leaderboard in docs/BENCH.md');
+    const [, entry, score, accuracy] = matches[0].split('|').map((s) => s.trim());
+    const match = /^(\d\.\d+) \((\d\.\d+)–(\d\.\d+)\)$/.exec(accuracy);
+    ok(match && /^\d+\.\d+$/.test(score), 'Expected a score, mAP and interval for ' + name);
+    return {
+      name,
+      score: Number(score),
+      images: Number(/, (\d+) images/.exec(entry)?.[1] ?? 300),
+      map50_95: Number(match[1]),
+      ci95: [Number(match[2]), Number(match[3])],
+      stale: false,
+      status: 'done',
+      partial: entry.includes('(partial)'),
+    };
+  }),
+};

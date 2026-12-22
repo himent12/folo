@@ -144,7 +144,7 @@ fn bench_through_a_folo_serve() {
     let b = vstr(&ok(&["create", "shapes", "--data", ps(&shapes), "--plan", PLAN], &d)["id"]);
     let e = error(&["run", &b, "--model", "shapes", "--device", "cpu"], &srv, 2);
     assert!(s(&e["message"]).contains("--device"));
-    let entry = vstr(&ok(&["run", &b, "--model", "shapes"], &srv)["entry_id"]);
+    let entry = vstr(&ok(&["run", &b, "--model", "shapes", "--max-images", "2"], &srv)["entry_id"]);
     let (code, events, err) = bench(&["status", &b, &entry, "--wait"], &srv);
     assert_eq!(code, 0, "{err}");
     assert_match(events.last().unwrap(), json!({"event": "finished", "status": "done"}));
@@ -170,7 +170,12 @@ fn bench_through_a_folo_serve() {
     let file = predictions(&t, "truth.jsonl", &records);
     let r = ok(&["run", &b, "--predictions", &file, "--name", "truth"], &srv);
     assert_eq!(r["result"]["accuracy"]["map50_95"].as_f64(), Some(1.0));
-    assert_eq!(ok(&["show", &b], &srv)["leaderboard"][0]["name"], "truth");
+    let shown = ok(&["show", &b], &srv);
+    let rows = varr(&shown["leaderboard"]);
+    assert_eq!(rows[0]["name"], "truth");
+    assert_eq!(rows[0]["images"], shown["images"]);
+    let limited = rows.iter().find(|row| row["id"] == entry).unwrap();
+    assert_match(limited, json!({"images": 2, "partial": true}));
 }
 
 #[test]

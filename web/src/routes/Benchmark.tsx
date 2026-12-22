@@ -24,7 +24,9 @@ import { href, router } from '$lib/router';
 import Page from '$lib/shell/Page';
 import { ownCreateAction, setCrumbs } from '$lib/shell/crumbs';
 import { pageCommands, type PageCommand } from '$lib/shell/pageCommands';
-import { exportTableCsv, exportTableJson } from '$lib/tableExport';
+import { downloadText, exportTableCsv, exportTableJson, safeFilename } from '$lib/tableExport';
+import { prefs } from '$lib/prefs';
+import { leaderboard } from '../../../tools/charts/leaderboard.mjs';
 import Badge from '$lib/ui/Badge';
 import Button from '$lib/ui/Button';
 import CodeText from '$lib/ui/CodeText';
@@ -45,7 +47,7 @@ import StatusBadge from '$lib/ui/StatusBadge';
 import Tabs from '$lib/ui/Tabs';
 import { toast } from '$lib/ui/toast';
 import AddEntryDialog from './bench/AddEntryDialog';
-import { boardOrder, compareHint, comparePath, compareReason, keepSelection } from './bench/charts';
+import { boardOrder, compareHint, comparePath, compareReason, finished, keepSelection, stale } from './bench/charts';
 import { BenchPageShell, ConfirmDialog, isBenchEscapeBlocked, useAddQuery, useBenchLive, useConfirmAction } from './bench/dialogForm';
 import { leaderboardExport } from './bench/export';
 import Leaderboard from './bench/Leaderboard.tsx';
@@ -332,10 +334,23 @@ export default function Benchmark() {
       : (jobs.data ? jobs.data.some((j) => j.id === (b.source as { job_id: string }).job_id) : jobs.error ? false : null);
   });
   const hasEntries = computed(() => live.entries.length > 0);
-  function exportBoard(format: 'csv' | 'json') {
+  const canChart = computed(() => {
+    const b = bench.get();
+    return b && live.entries.some((e) => finished(e) && !stale(e, b.fingerprint));
+  });
+  function exportBoard(format: 'csv' | 'json' | 'svg') {
     const b = bench.peek(), entries = board.peek();
     if (!b || !entries.length) return;
     const p = leaderboardExport(b, entries, agents.data);
+    if (format === 'svg') {
+      // page-level: the header menu and command palette close before running the export.
+      try {
+        const { svg, scope } = leaderboard(p.json, { palette: prefs.activeTheme.color, narrow: phone.current });
+        if (downloadText(svg, safeFilename(p.filenameBase, 'svg'), 'image/svg+xml;charset=utf-8'))
+          toast.success('Exported leaderboard chart', `${b.name} · ${scope}.`);
+      } catch (err) { toast.error(err, 'Could not export the leaderboard chart'); }
+      return;
+    }
     const ok = format === 'csv' ? exportTableCsv(p.filenameBase, p.headers, p.rows) : exportTableJson(p.filenameBase, p.json);
     // page-level: header overflow menu or command palette, outside any dialog.
     if (ok) toast.success(`Exported ${format.toUpperCase()}`, `${entries.length} ${entries.length === 1 ? 'entry' : 'entries'} from ${b.name}.`);
@@ -344,6 +359,7 @@ export default function Benchmark() {
   const menu = computed<MenuItem[]>(() => [
     { label: 'Edit name and description', icon: Pencil, onclick: () => editOpen.set(true) },
     { label: 'Copy fingerprint', icon: Copy, onclick: () => void copyFingerprint() },
+    ...(canChart.get() ? [{ label: 'Export leaderboard chart (SVG)', icon: Download, onclick: () => exportBoard('svg') }] : []),
     ...(hasEntries.get() ? [{ label: 'Export leaderboard CSV', icon: Download, onclick: () => exportBoard('csv') }, { label: 'Export leaderboard JSON', icon: Download, onclick: () => exportBoard('json') }] : []),
     { label: 'Delete benchmark', icon: Trash, danger: true, onclick: () => deleteAct.open.set(true) },
   ]);
@@ -357,6 +373,7 @@ export default function Benchmark() {
       ...(editable.get() ? [{ id: 'bench-design', label: 'Design the plan with an agent', icon: Sparkles, run: () => (setQuery({ tab: 'conditions' }), designOpen.set(true)) }] : []),
       ...live.entries.filter((x) => x.status === 'running' || x.status === 'queued').map((e) => ({ id: `bench-stop-${e.id}`, label: `Stop entry ${e.name}`, icon: Square, run: () => stopAct.open.set(e) })),
       ...(!offline.get() ? [{ id: 'bench-loop-new', label: 'New self-improvement loop', match: ['New loop'], icon: Repeat, run: () => (setQuery({ tab: 'loops' }), loopOpen.set(true)) }] : []),
+      ...(canChart.get() ? [{ id: 'bench-export-svg', label: 'Export leaderboard chart (SVG)', icon: Download, run: () => exportBoard('svg') }] : []),
       ...(hasEntries.get() ? [{ id: 'bench-export-csv', label: 'Export leaderboard CSV', icon: Download, run: () => exportBoard('csv') }, { id: 'bench-export-json', label: 'Export leaderboard JSON', icon: Download, run: () => exportBoard('json') }] : []),
       { id: 'bench-fingerprint', label: 'Copy fingerprint', icon: Copy, run: () => void copyFingerprint() },
     ];

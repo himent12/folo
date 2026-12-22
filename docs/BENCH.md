@@ -237,6 +237,18 @@ partly hidden, indoors in poor light and outdoors at a distance". Claude Code (H
 4.5 s request for $0.0014: eight conditions at 19 severities, weighted toward low light, occlusion (×3) and
 distance (×2.5).
 
+These entries predate the current detector downloads. The clean-image accuracy intervals
+overlap for all three complete entries. [Make this chart from your results](#export-a-leaderboard-chart).
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark) and (max-width: 639px)" srcset="img/charts/leaderboard-narrow-dark.svg">
+    <source media="(max-width: 639px)" srcset="img/charts/leaderboard-narrow-light.svg">
+    <source media="(prefers-color-scheme: dark)" srcset="img/charts/leaderboard-dark.svg">
+    <img src="img/charts/leaderboard-light.svg" alt="The same folo-n-coco-long checkpoint scored 52.9 in FOLO and 52.8 through ONNX Runtime on 300 COCO photos. The earlier folo-n-coco scored 52.2. Haiku scored a partial 30.0 on 24 photos." width="800">
+  </picture>
+</p>
+
 | Entry | Score | mAP@0.5:0.95 (95% interval) | Robustness | Self-labeling | Calibration | Localization |
 |---|---:|---:|---:|---:|---:|---:|
 | folo-n-coco-long (COCO AP 0.317), run by FOLO | 52.9 | 0.354 (0.324–0.390) | 0.74 | 0.29 | 0.95 | 0.68 |
@@ -315,6 +327,28 @@ from"). It can still be run with a confidence set by hand; the entry's label cha
    overlap), calibration, localization, speed, and per-condition deltas across both local stores and `--server`.
 6. **Loops → New loop** runs a self-improvement loop from a model of the server and shows each generation
    against the first teacher's interval.
+
+### Export a leaderboard chart
+
+In Studio, open **More benchmark actions → Export leaderboard chart (SVG)** or find
+the same command in the palette. The file uses the current Studio colors, including
+high-contrast and custom themes, and a narrower layout on phones. Embed it in a
+report or README like any other image.
+
+The chart shows up to 12 scored entries from the current benchmark version. It
+places complete scores first, then partial scores. Each partial result shows its
+image count when recorded. It may lack a metric even when it ran every image and
+condition. Older CLI exports may lack per-entry counts.
+
+The bars show total score out of
+100. Each dot shows clean-image mAP50–95 on a 0–1 scale. Its line spans the 95%
+bootstrap interval when available. Long labels keep both ends of the name. If two
+labels still match, the chart adds letters to distinguish them. Hover over a row in
+the standalone SVG for its full label. The file includes the benchmark name, fingerprint and displayed entry
+names, so check those before sharing.
+
+For the default light or dark colors and a choice of layout, start with **Export leaderboard JSON** or
+[`folo bench show --json`](CLI.md#vision-benchmarks). See the [chart exporter](../tools/charts/README.md#export-your-own-leaderboard).
 
 ## World model benchmarks (`folo_bench::world`)
 For interactive action-conditioned world models, `crates/folo-bench` also provides a pure in-memory, IEEE-exact

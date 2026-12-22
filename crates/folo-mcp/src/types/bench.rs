@@ -46,6 +46,8 @@ dto_structs! {
     /// One entry of a leaderboard.
     BenchEntryRow {
         pub id: String, pub name: String, pub kind: String, pub status: BenchEntryStatus,
+        /// Images assigned to this entry, which may cover only a prefix of the benchmark.
+        pub images: u64,
         pub score: Option<f32>, pub partial: bool, pub map50_95: Option<f32>,
         pub ci95: Option<[f32; 2]>, pub stale: bool,
     }
