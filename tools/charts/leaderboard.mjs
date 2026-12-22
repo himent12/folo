@@ -4,7 +4,7 @@ import { escape, figure, scale } from './lib.mjs';
 const MAX_ROWS = 12;
 const clean = (value) =>
   String(value ?? '')
-    .toWellFormed()
+    .replace(/[\ud800-\udfff]/gu, '\ufffd') // The Unicode flag skips valid surrogate pairs.
     .replace(/[\u0000-\u001f\u007f-\u009f\ufffe\uffff\u202a-\u202e\u2066-\u2069]/gu, ' ')
     .replace(/\s+/g, ' ')
     .trim();
@@ -14,19 +14,37 @@ const format = (digits) =>
   new Intl.NumberFormat('en-US', { minimumFractionDigits: digits, maximumFractionDigits: digits }).format;
 const scoreText = format(1);
 const metric = format(3);
+const graphemes = typeof Intl.Segmenter === 'function' && new Intl.Segmenter('en', { granularity: 'grapheme' });
+
+// Keep Studio usable in older browsers, which can still split by Unicode code point.
+function* characters(value, fromEnd = false) {
+  if (!graphemes) {
+    yield* fromEnd ? [...value].reverse() : value;
+    return;
+  }
+  const parts = graphemes.segment(value);
+  let pos = fromEnd ? value.length : 0;
+  while (fromEnd ? pos > 0 : pos < value.length) {
+    const { segment, index } = parts.containing(fromEnd ? pos - 1 : pos);
+    yield segment;
+    pos = fromEnd ? index : index + segment.length;
+  }
+}
 
 // Leave room for fallback fonts, full-width characters and wide emoji glyphs.
 function charWidth(c) {
+  if (/\p{Regional_Indicator}/u.test(c)) return 2.8;
+  if (/\p{Extended_Pictographic}/u.test(c)) return 1.55;
   if (/[il.,':| ]/.test(c)) return 0.36;
   if (/[mwMW@%]/.test(c)) return 1.12;
   if (/[0-9a-z-]/.test(c)) return 0.68;
   if (/[A-Z]/.test(c)) return 0.9;
-  return c.length > 1 || /\p{Extended_Pictographic}/u.test(c) ? 1.55 : 1.12;
+  return c.length > 1 ? 1.55 : 1.12;
 }
 
 function shorten(value, em, fromEnd = false) {
   let used = 0, out = '';
-  for (const c of fromEnd ? [...value].reverse() : value) {
+  for (const c of characters(value, fromEnd)) {
     used += charWidth(c);
     // Reserve the ellipsis only if the full name would overflow.
     if (used > em) return fromEnd ? '…' + out : out + '…';
@@ -47,7 +65,7 @@ function entryLines(name, mobile, partial) {
   const prefix = first.slice(0, -1);
   // Prefer balanced lines at a word or variant boundary over a single trailing character.
   let split = prefix.length, best = Infinity, pos = 0;
-  for (const c of prefix) {
+  for (const c of characters(prefix)) {
     pos += c.length;
     const tail = name.slice(pos).trimStart();
     if (shorten(tail, 11.7) !== tail) continue;
@@ -62,10 +80,11 @@ function entryLines(name, mobile, partial) {
 
 function labelEntries(rows, mobile) {
   const labels = rows.map((r) => entryLines(r.name, mobile, r.partial).join(' '));
+  // Reserve a letter for every row if any names collide. A literal name such
+  // as "A · Nano" then cannot be mistaken for a prefixed "Nano".
+  const identify = new Set(labels).size !== rows.length;
   return rows.map((r, i) => {
-    // If even the suffix matches, identify the same row in the picture and its text alternative.
-    const duplicate = labels.indexOf(labels[i]) !== labels.lastIndexOf(labels[i]);
-    const name = duplicate ? String.fromCharCode(65 + i) + ' · ' + r.name : r.name;
+    const name = identify ? String.fromCharCode(65 + i) + ' · ' + r.name : r.name;
     return { ...r, name, lines: entryLines(name, mobile, r.partial) };
   });
 }

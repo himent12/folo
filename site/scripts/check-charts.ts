@@ -1,6 +1,7 @@
 // Check the final, standalone SVGs with Chrome or Playwright's Chromium. No web server needed.
 import { readFileSync, readdirSync } from 'node:fs';
 import { resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { chromium } from 'playwright-core';
 import { REPO_DIR } from './config.ts';
 
@@ -12,10 +13,20 @@ const fonts = ['Regular', 'Medium', 'SemiBold'].map((style, i) => {
 const browser = await chromium.launch(process.env.FOLO_SHOOT_BROWSER === 'chromium' ? {} : { channel: 'chrome' });
 try {
   const page = await browser.newPage();
+  const phone = await browser.newPage({ viewport: { width: 320, height: 800 }, offline: true });
   const files = readdirSync(charts).filter((file) => file.endsWith('.svg'));
   if (!files.length) throw new Error('No benchmark figures found');
   const failures = [];
   for (const file of files) {
+    // A downloaded SVG opens as a document without the docs site's responsive CSS.
+    await phone.goto(pathToFileURL(resolve(charts, file)).href);
+    const fits = await phone.evaluate(() => {
+      const svg = document.querySelector('svg')!;
+      const { width, height } = svg.getBoundingClientRect();
+      const box = svg.viewBox.baseVal;
+      return width === innerWidth && Math.abs(height - (width * box.height) / box.width) < 1;
+    });
+    if (!fits) failures.push(`${file} does not fit a 320 px window as a standalone document`);
     await page.setContent(`<style>${fonts.join('')}</style>${readFileSync(resolve(charts, file), 'utf8')}`);
     const errors = await page.evaluate(async () => {
       const svg = document.querySelector('svg')!;

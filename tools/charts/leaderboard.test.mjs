@@ -66,9 +66,10 @@ test('round decimal ties like Studio in labels, tooltips and accessible descript
 });
 
 test('names stay text and controls cannot corrupt the XML', () => {
-  const name = 'X</title><script>"&"\u0000\u202e' + 'Ω'.repeat(120);
+  const name = 'X</title><script>"&"\u0000\u202e\ud800🚀\udfff' + 'Ω'.repeat(120);
   const { svg } = leaderboard({ ...cli([{ ...entry, name }]), name });
   assert.match(svg, /X&lt;\/title&gt;&lt;script&gt;&quot;&amp;&quot;/);
+  assert.match(svg, /\ufffd🚀\ufffd/u);
   assert.match(svg, /…/);
   assert.doesNotMatch(svg, /<script|\u0000|\u202e/);
 });
@@ -112,9 +113,23 @@ test('phone and desktop distinguish variants and keep coverage with each partial
     }
     assert.match(rows[0][2], /tile-640<\/text>/);
     assert.match(rows[1][2], /tile-960<\/text>/);
-    const duplicate = leaderboard(cli([entry, entry]), { narrow }).svg;
+    const duplicate = leaderboard(cli([entry, entry, { ...entry, name: 'A · Nano' }]), { narrow }).svg;
     assert.match(duplicate, />A · Nano<\/text>/);
     assert.match(duplicate, />B · Nano<\/text>/);
+    assert.match(duplicate, />C · A · Nano<\/text>/);
+  }
+});
+
+test('wrapped and shortened labels keep complete graphemes', () => {
+  for (const glyph of ['👩🏽‍💻', '🇺🇸', 'e\u0301']) {
+    const name = glyph.repeat(30);
+    for (const narrow of [true, false]) {
+      const { svg } = leaderboard(cli([{ ...entry, name }]), { narrow });
+      const labels = [...svg.matchAll(/<text [^>]*>([^<]*)<\/text>/g)].map((m) => m[1]);
+      const parts = labels.filter((s) => s.includes(glyph));
+      assert.equal(parts.length, narrow ? 1 : 2);
+      for (const part of parts) assert.equal(part.replaceAll(glyph, '').replaceAll('…', ''), '');
+    }
   }
 });
 

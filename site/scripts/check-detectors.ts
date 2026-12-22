@@ -292,6 +292,11 @@ try {
   assert.equal(await offline.locator('[download]').count(), 0);
   const saved = await downloadData(offline, 'svg');
   assert.match(saved, /AR100 vs\. p90 \(ms\)/);
+  const downloaded = await browser.newPage({ viewport: { width: 320, height: 640 }, offline: true });
+  await downloaded.goto('data:image/svg+xml,' + encodeURIComponent(saved));
+  const frame = await downloaded.locator('svg').boundingBox();
+  assert.ok(frame && frame.width === 320 && frame.height === 320);
+  await downloaded.close();
   assert.match(saved, /512 calls on 64 photos/);
   assert.match(saved, /SEBF and DFL-Rank at IoU 0\.78/);
   assert.ok(!saved.includes('+ edges'));

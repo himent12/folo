@@ -1,4 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="400" height="521" viewBox="0 0 400 521" role="img" aria-labelledby="title desc" font-family="Geist, system-ui, -apple-system, 'Segoe UI', sans-serif" style="font-variant-numeric:tabular-nums">
+<svg xmlns="http://www.w3.org/2000/svg" width="400" height="521" viewBox="0 0 400 521" role="img" aria-labelledby="title desc" font-family="Geist, system-ui, -apple-system, 'Segoe UI', sans-serif" style="font-variant-numeric:tabular-nums;max-width:100%;height:auto">
 <title id="title">Benchmark leaderboard</title>
 <desc id="desc">COCO · Nov 2026  ·  300 images COCO · Nov 2026. folo-n-coco-long, score 52.9, mAP 0.354, 95% CI 0.324–0.390. Long via ONNX, score 52.8, mAP 0.356, 95% CI 0.325–0.394. folo-n-coco, score 52.2, mAP 0.359, 95% CI 0.330–0.392. Haiku, partial, score 30.0, mAP 0.372, 95% CI 0.269–0.473, 24 of 300 images 4 scores for this version mAP scale 0–1  ·  95% intervals Partial scores omit a metric, condition or image.</desc>
 <rect x=".5" y=".5" width="399" height="520" rx="12" fill="#14171C" stroke="#FFFFFF1F"/>

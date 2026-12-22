@@ -1,4 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="800" height="557" viewBox="0 0 800 557" role="img" aria-labelledby="title desc" font-family="Geist, system-ui, -apple-system, 'Segoe UI', sans-serif" style="font-variant-numeric:tabular-nums">
+<svg xmlns="http://www.w3.org/2000/svg" width="800" height="557" viewBox="0 0 800 557" role="img" aria-labelledby="title desc" font-family="Geist, system-ui, -apple-system, 'Segoe UI', sans-serif" style="font-variant-numeric:tabular-nums;max-width:100%;height:auto">
 <title id="title">World model throughput</title>
 <desc id="desc">Frames per second ↑   ·   folo-world-n   ·   64 × 64   ·   RTX 4080 SUPER 1-step Euler: 968.4 FP16 and 890.6 FP32. 3-step Euler: 320.1 FP16 and 313.6 FP32. 2-step Midpoint: 240.6 FP16 and 235.3 FP32. Median of three runs   ·   Batch 1   ·   Seeded random weights Frames stay on the GPU. Timing excludes readback and display.</desc>
 <rect x=".5" y=".5" width="799" height="556" rx="12" fill="#FFFFFF" stroke="#15223922"/>

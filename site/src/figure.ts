@@ -33,7 +33,7 @@ export function detectorFigure(
     role: 'img',
     'aria-labelledby': 'title desc',
     'font-family': 'Geist, system-ui, sans-serif',
-    style: 'font-variant-numeric:tabular-nums',
+    style: 'font-variant-numeric:tabular-nums;max-width:100%;height:auto',
   });
   const text = (x: number, y: number, label: string, size = 16, fill = ink, weight = 400, anchor = 'start') =>
     output.append(
