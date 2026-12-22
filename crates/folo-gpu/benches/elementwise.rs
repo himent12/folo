@@ -65,6 +65,17 @@ fn main() {
     run("upsample 2x (1024 planes 128 -> 256)", bytes / 4.0 + bytes, &mut || {
         layout::upsample_nearest2d(&ctx, a.raw(), c.raw(), 1024, 128, 128, 256, 256, DType::F32).unwrap();
     });
+    for (name, b, ch, h, w, dt) in [
+        ("space_to_depth_2x2 f32 [16,3,640,640]", 16, 3, 640, 640, DType::F32),
+        ("space_to_depth_2x2 f16 [16,3,640,640]", 16, 3, 640, 640, DType::F16),
+        ("space_to_depth_2x2 f32 [16,64,160,160]", 16, 64, 160, 160, DType::F32),
+        ("space_to_depth_2x2 f16 [16,64,160,160]", 16, 64, 160, 160, DType::F16),
+    ] {
+        let traffic = 2.0 * dt.bytes(b * ch * h * w) as f64;
+        run(name, traffic, &mut || {
+            layout::space_to_depth_2x2(&ctx, a.raw(), c.raw(), b, ch, h, w, dt).unwrap();
+        });
+    }
 
     let (on, obytes) = (1usize << 24, ((1usize << 24) * 4) as f64);
     let (d, flag) = (common::alloc_zeroed(&ctx, DType::F32.bytes(on)), common::alloc_zeroed(&ctx, 4));

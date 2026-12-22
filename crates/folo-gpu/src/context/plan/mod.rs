@@ -17,11 +17,28 @@ use crate::memory_budget::AllocationKind;
 use crate::pipeline::UNIFORM_SLOT;
 
 /// Plans a context keeps at most (LRU evicted).
-pub const MAX_PLANS: usize = 8;
-/// Total bytes cached plans in one context may pin (LRU evicted).
+pub const MAX_PLANS: usize = 32;
+/// Default total bytes cached plans in one context may pin (LRU evicted; scales up on discrete GPUs).
 pub const MAX_PLAN_BYTES: u64 = 1 << 30;
-/// Maximum bytes a single plan may pin.
+/// Default maximum bytes a single plan may pin (scales up on discrete GPUs).
 pub const MAX_PLAN_BYTES_EACH: u64 = MAX_PLAN_BYTES / 4;
+
+const MAX_PLAN_BYTES_CAP: u64 = 4 << 30;
+const MAX_PLAN_BYTES_EACH_CAP: u64 = 1 << 30;
+const DEFAULT_PLAN_FLUSH_EVERY: u32 = 512;
+const DYNAMIC_BIND_CACHE_WAYS: usize = 8;
+
+/// Computes `(max_total_bytes, max_each_bytes)` for cached forward plans given adapter `dedicated_bytes`.
+/// Scales on discrete GPUs (`1..=4 GiB` total, `256 MiB..=1 GiB` per plan) while keeping the conservative
+/// `(MAX_PLAN_BYTES, MAX_PLAN_BYTES_EACH)` caps when dedicated VRAM is unknown (e.g. WebGPU).
+pub(crate) fn plan_byte_limits(dedicated_bytes: u64) -> (u64, u64) {
+    if dedicated_bytes == 0 {
+        return (MAX_PLAN_BYTES, MAX_PLAN_BYTES_EACH);
+    }
+    let total = (dedicated_bytes / 4).clamp(MAX_PLAN_BYTES, MAX_PLAN_BYTES_CAP);
+    let each = (dedicated_bytes / 8).clamp(MAX_PLAN_BYTES_EACH, MAX_PLAN_BYTES_EACH_CAP).min(total);
+    (total, each)
+}
 
 static RECORDING: AtomicUsize = AtomicUsize::new(0);
 
@@ -102,6 +119,8 @@ enum Step {
 struct DynamicBind {
     layout: wgpu::BindGroupLayout,
     buffers: Vec<Buf>,
+    /// Indices into `buffers` that are `Buf::Input(_)` or `Buf::Output(_)`.
+    dyn_slots: Vec<usize>,
 }
 
 fn resolve_buf<'a>(
@@ -159,7 +178,20 @@ pub(crate) struct PlanOutput {
     pub shape: Shape,
 }
 
-type LastBinds = Vec<Option<(Vec<wgpu::Buffer>, wgpu::BindGroup)>>;
+/// Fixed-cap N-way MRU bind-group cache for one dynamic step, avoiding `create_bind_group()` thrashing
+/// when pooled input/output buffers rotate across replays.
+#[derive(Default)]
+struct DynamicBindCache {
+    entries: Vec<(Vec<wgpu::Buffer>, wgpu::BindGroup)>,
+}
+
+impl DynamicBindCache {
+    fn clear(&mut self) {
+        self.entries.clear();
+    }
+}
+
+type LastBinds = Vec<DynamicBindCache>;
 type BucketKey = (u64, wgpu::BufferUsages);
 
 pub(crate) struct Plan {
@@ -178,12 +210,19 @@ pub(crate) struct Plan {
     _internal: Vec<wgpu::Buffer>,
 }
 
-#[derive(Default)]
 pub(crate) struct PlanStore {
     entries: Vec<StoreEntry>,
     seen: FxSet,
     refused: FxSet,
     tick: u64,
+    max_bytes: u64,
+    max_bytes_each: u64,
+}
+
+impl Default for PlanStore {
+    fn default() -> Self {
+        Self::new(0)
+    }
 }
 
 struct StoreEntry {
@@ -194,6 +233,22 @@ struct StoreEntry {
 }
 
 impl PlanStore {
+    pub(crate) fn new(dedicated_bytes: u64) -> Self {
+        let (max_bytes, max_bytes_each) = plan_byte_limits(dedicated_bytes);
+        Self {
+            entries: Vec::new(),
+            seen: FxSet::default(),
+            refused: FxSet::default(),
+            tick: 0,
+            max_bytes,
+            max_bytes_each,
+        }
+    }
+
+    pub(crate) fn limits(&self) -> (u64, u64) {
+        (self.max_bytes, self.max_bytes_each)
+    }
+
     pub(crate) fn get(&mut self, owner: u64, key: u64) -> Option<Arc<Plan>> {
         self.tick += 1;
         let tick = self.tick;
@@ -220,16 +275,24 @@ impl PlanStore {
 
     pub(crate) fn insert(&mut self, owner: u64, key: u64, plan: Plan) -> bool {
         self.remove(owner, key);
-        if plan.bytes > MAX_PLAN_BYTES_EACH {
+        if plan.bytes > self.max_bytes_each || plan.bytes > self.max_bytes {
             return false;
         }
-        while self.entries.len() >= MAX_PLANS || self.bytes() + plan.bytes > MAX_PLAN_BYTES {
+        while self.entries.len() >= MAX_PLANS || self.bytes() + plan.bytes > self.max_bytes {
             let lru = (0..self.entries.len()).min_by_key(|&i| self.entries[i].used).expect("not empty");
             self.entries.swap_remove(lru);
         }
         self.tick += 1;
         self.entries.push(StoreEntry { owner, key, plan: Arc::new(plan), used: self.tick });
         true
+    }
+
+    pub(crate) fn clear_dynamic_binds(&self) {
+        for e in &self.entries {
+            for cache in lock_unpoison(&e.plan.last).iter_mut() {
+                cache.clear();
+            }
+        }
     }
 
     pub(crate) fn refuse(&mut self, owner: u64, key: u64) {
@@ -349,6 +412,11 @@ impl GpuContext {
         (s.len(), s.bytes())
     }
 
+    /// `(max_total_bytes, max_each_bytes)` forward-plan byte caps active for this context.
+    pub fn plan_byte_limits(&self) -> (u64, u64) {
+        self.plans().limits()
+    }
+
     #[cfg(test)]
     pub(crate) fn plan_internal_buffers(&self) -> usize {
         self.plans().entries.iter().map(|e| e.plan._internal.len()).sum()
@@ -411,7 +479,16 @@ impl GpuContext {
                             },
                         ))
                     } else {
-                        dynamic.push(DynamicBind { layout: kernel.layout.clone(), buffers: mapped });
+                        let dyn_slots = mapped
+                            .iter()
+                            .enumerate()
+                            .filter_map(|(i, b)| (!matches!(b, Buf::Fixed(_, _))).then_some(i))
+                            .collect();
+                        dynamic.push(DynamicBind {
+                            layout: kernel.layout.clone(),
+                            buffers: mapped,
+                            dyn_slots,
+                        });
                         Bind::Dynamic(dynamic.len() - 1)
                     };
                     bytes[slot as usize..(slot + UNIFORM_SLOT) as usize].copy_from_slice(params.bytes());
@@ -454,10 +531,12 @@ impl GpuContext {
         f: &Frozen,
         inputs: &[&wgpu::Buffer],
         results: &[&wgpu::Buffer],
-        last: &mut [Option<(Vec<wgpu::Buffer>, wgpu::BindGroup)>],
+        last: &mut [DynamicBindCache],
     ) {
         let every = self.inner.flush_every.load(Ordering::Relaxed);
-        let plan_every = if !self.inner.flush_every_override.load(Ordering::Relaxed) { 128 } else { every };
+        let override_on = self.inner.flush_every_override.load(Ordering::Relaxed);
+        let plan_every = if override_on { every } else { DEFAULT_PLAN_FLUSH_EVERY };
+        let saved_limit = b.limit;
         for step in &f.steps {
             match step {
                 Step::Dispatch { pipeline_id, pipeline, bind, offset, groups } => {
@@ -465,16 +544,19 @@ impl GpuContext {
                         Bind::Static(g) => g,
                         Bind::Dynamic(i) => {
                             let d = &f.dynamic[*i];
-                            let hit = matches!(
-                                &last[*i],
-                                Some((held, _))
-                                    if held.len() == d.buffers.len()
-                                        && held
-                                            .iter()
-                                            .zip(&d.buffers)
-                                            .all(|(h, buf)| h == resolve_buf(buf, inputs, results))
-                            );
-                            if !hit {
+                            let cache = &mut last[*i];
+                            let hit_pos = cache.entries.iter().position(|(held, _)| {
+                                held.len() == d.dyn_slots.len()
+                                    && held
+                                        .iter()
+                                        .zip(&d.dyn_slots)
+                                        .all(|(h, &slot)| h == resolve_buf(&d.buffers[slot], inputs, results))
+                            });
+                            if let Some(pos) = hit_pos {
+                                if pos > 0 {
+                                    cache.entries[..=pos].rotate_right(1);
+                                }
+                            } else {
                                 let u = f.uniform.as_ref().expect("a dispatch makes the buffer");
                                 let g = super::binds::create_with(
                                     &self.inner.device,
@@ -490,13 +572,16 @@ impl GpuContext {
                                 );
                                 self.inner.stats.bind_groups.fetch_add(1, Ordering::Relaxed);
                                 let bufs = d
-                                    .buffers
+                                    .dyn_slots
                                     .iter()
-                                    .map(|buf| resolve_buf(buf, inputs, results).clone())
+                                    .map(|&slot| resolve_buf(&d.buffers[slot], inputs, results).clone())
                                     .collect();
-                                last[*i] = Some((bufs, g));
+                                if cache.entries.len() == DYNAMIC_BIND_CACHE_WAYS {
+                                    cache.entries.pop();
+                                }
+                                cache.entries.insert(0, (bufs, g));
                             }
-                            &last[*i].as_ref().expect("dynamic bind populated").1
+                            &cache.entries[0].1
                         }
                     };
                     self.prepare_pass(b, *pipeline_id, pipeline);
@@ -517,14 +602,15 @@ impl GpuContext {
                 }
             }
             b.dispatches += 1;
-            if b.dispatches >= b.limit.min(plan_every) {
+            let limit = if override_on { b.limit.min(plan_every) } else { plan_every };
+            if b.dispatches >= limit {
                 if self.submit(b).is_none() {
                     break;
                 }
                 b.limit = plan_every;
             }
         }
-        b.limit = b.limit.min(every);
+        b.limit = if override_on { b.limit.min(every) } else { saved_limit.min(every) };
     }
 
     pub(crate) fn build_plan(
@@ -626,13 +712,14 @@ impl GpuContext {
             return Err(format!("result {k} was not written by the call"));
         }
         let (slot_of, slots) = alias_internal_intervals(&intervals);
-        let held = inputs.iter().map(wgpu::Buffer::size).sum::<u64>()
-            + outputs.iter().map(wgpu::Buffer::size).sum::<u64>();
         let uniform_bytes = self.uniform_bytes(&rec.ops).map_err(|e| e.to_string())?;
+        // Only internal aliased slots + the plan's uniform buffer are pinned across replays;
+        // caller inputs are caller-owned and replay allocates fresh output buffers on each call.
         let exclusive_bytes = slots.iter().map(|s| s.size).sum::<u64>().saturating_add(uniform_bytes);
-        let pinned = exclusive_bytes.saturating_add(held);
-        if pinned > MAX_PLAN_BYTES_EACH {
-            return Err(format!("the plan would hold {pinned} bytes, more than {MAX_PLAN_BYTES_EACH}"));
+        let pinned = exclusive_bytes;
+        let max_each = self.plan_byte_limits().1;
+        if pinned > max_each {
+            return Err(format!("the plan would hold {pinned} bytes, more than {max_each}"));
         }
         let mut bucket_cands: FxHashMap<BucketKey, Vec<usize>> = FxHashMap::default();
         let mut seen_cand = FxSet::default();
@@ -694,7 +781,8 @@ impl GpuContext {
                 }
             })
             .map_err(|e| e.to_string())?;
-        let last = std::sync::Mutex::new((0..frozen.dynamic.len()).map(|_| None).collect());
+        let last =
+            std::sync::Mutex::new((0..frozen.dynamic.len()).map(|_| DynamicBindCache::default()).collect());
         Ok(Plan {
             frozen,
             signature: Vec::new(),

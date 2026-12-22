@@ -207,6 +207,42 @@ impl Tensor {
         self.pixel_shuffle_impl(downscale_factor, true)
     }
 
+    /// Lossless `2×2` space-to-depth transform matching ONNX `SpaceToDepth(blocksize=2)`:
+    /// maps NCHW `[B, C, H, W]` (with even `H, W`) to `[B, 4·C, H/2, W/2]` in block-major `[4, C]` order
+    /// (`(0,0)` for all `C`, then `(0,1)`, then `(1,0)`, then `(1,1)`).
+    pub fn space_to_depth_2x2(&self) -> Result<Tensor> {
+        const OP: &str = "space_to_depth_2x2";
+        if self.rank() != 4 {
+            return Err(Error::invalid_shape(OP, self.shape(), "expected NCHW (rank 4)"));
+        }
+        let [b, c, h, w] = [self.dims()[0], self.dims()[1], self.dims()[2], self.dims()[3]];
+        if !h.is_multiple_of(2) || !w.is_multiple_of(2) {
+            return Err(Error::invalid_arg(OP, format!("spatial dims ({h}, {w}) must be even")));
+        }
+        let oc = c.checked_mul(4).ok_or_else(|| Error::invalid_arg(OP, "output channels overflow"))?;
+        let (oh, ow) = (h / 2, w / 2);
+        let out_shape = Shape::new(&[b, oc, oh, ow]);
+        let backend = self.backend()?;
+        let out = match self.with_view(|v| backend.space_to_depth_2x2(v)) {
+            Ok(s) => Tensor::wrap(s, out_shape, OP)?,
+            Err(Error::NotSupported { .. }) => crate::with_no_grad(|| {
+                let tl = self.slice(2, 0, h, 2)?.slice(3, 0, w, 2)?;
+                let tr = self.slice(2, 0, h, 2)?.slice(3, 1, w, 2)?;
+                let bl = self.slice(2, 1, h, 2)?.slice(3, 0, w, 2)?;
+                let br = self.slice(2, 1, h, 2)?.slice(3, 1, w, 2)?;
+                Tensor::cat(&[&tl, &tr, &bl, &br], 1)
+            })?,
+            Err(e) => return Err(e),
+        };
+        Ok(out.maybe_track_none(OP, &[self], || {
+            move |g: &Tensor| {
+                let gx =
+                    g.reshape([b, 2, 2, c, oh, ow])?.permute([0, 3, 4, 1, 5, 2])?.reshape([b, c, h, w])?;
+                Ok(grads![Some(gx)])
+            }
+        }))
+    }
+
     pub(crate) fn with_broadcast<R>(
         &self,
         other: &Tensor,

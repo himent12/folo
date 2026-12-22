@@ -37,65 +37,13 @@ const CONV3X3_S1_P1: Conv2dParams =
 /// maps `[B, C, H, W]` (with even `H, W`) to `[B, 4·C, H/2, W/2]` by concatenating the four sub-pixel
 /// phases `(0,0), (0,1), (1,0), (1,1)` along the channel axis.
 pub fn space_to_depth_2x2(x: &Tensor) -> Result<Tensor> {
-    let (b, c, h, w) = x
+    let (_, _, h, w) = x
         .dims4()
         .map_err(|_| Error::Invalid(format!("space_to_depth_2x2: expected NCHW, got {:?}", x.dims())))?;
     if !h.is_multiple_of(2) || !w.is_multiple_of(2) {
         return Err(Error::Invalid(format!("space_to_depth_2x2: spatial dims ({h}, {w}) must be even")));
     }
-    // Single-pass contiguous CPU fast path under `no_grad` (avoids 4 strided slice views + `Tensor::cat`).
-    if !is_grad_enabled()
-        && x.device().is_cpu()
-        && x.dtype() == DType::F32
-        && b > 0
-        && c > 0
-        && h > 0
-        && w > 0
-    {
-        let (oh, ow) = (h / 2, w / 2);
-        let (hw, ohw) = (h * w, oh * ow);
-        let mut out = folo_core::cpu::take_buffer(b * 4 * c * ohw);
-        x.with_f32_slice(|src| {
-            let run_img = |(bi, dst_img): (usize, &mut [f32])| {
-                let src_img = &src[bi * c * hw..(bi + 1) * c * hw];
-                let (p0, rest) = dst_img.split_at_mut(c * ohw);
-                let (p1, rest) = rest.split_at_mut(c * ohw);
-                let (p2, p3) = rest.split_at_mut(c * ohw);
-                for ch in 0..c {
-                    let sp = &src_img[ch * hw..(ch + 1) * hw];
-                    let d0 = &mut p0[ch * ohw..(ch + 1) * ohw];
-                    let d1 = &mut p1[ch * ohw..(ch + 1) * ohw];
-                    let d2 = &mut p2[ch * ohw..(ch + 1) * ohw];
-                    let d3 = &mut p3[ch * ohw..(ch + 1) * ohw];
-                    for oy in 0..oh {
-                        let r_even = &sp[(2 * oy) * w..(2 * oy + 1) * w];
-                        let r_odd = &sp[(2 * oy + 1) * w..(2 * oy + 2) * w];
-                        let o0 = &mut d0[oy * ow..(oy + 1) * ow];
-                        let o1 = &mut d1[oy * ow..(oy + 1) * ow];
-                        let o2 = &mut d2[oy * ow..(oy + 1) * ow];
-                        let o3 = &mut d3[oy * ow..(oy + 1) * ow];
-                        for ox in 0..ow {
-                            o0[ox] = r_even[2 * ox];
-                            o1[ox] = r_even[2 * ox + 1];
-                            o2[ox] = r_odd[2 * ox];
-                            o3[ox] = r_odd[2 * ox + 1];
-                        }
-                    }
-                }
-            };
-            if b > 1 && b * c * hw >= 32_768 {
-                out.par_chunks_exact_mut(4 * c * ohw).enumerate().for_each(run_img);
-            } else {
-                out.chunks_exact_mut(4 * c * ohw).enumerate().for_each(run_img);
-            }
-        })?;
-        return Ok(Tensor::from_vec(out, [b, 4 * c, oh, ow])?);
-    }
-    let tl = x.slice(2, 0, h, 2)?.slice(3, 0, w, 2)?;
-    let tr = x.slice(2, 0, h, 2)?.slice(3, 1, w, 2)?;
-    let bl = x.slice(2, 1, h, 2)?.slice(3, 0, w, 2)?;
-    let br = x.slice(2, 1, h, 2)?.slice(3, 1, w, 2)?;
-    Ok(Tensor::cat(&[&tl, &tr, &bl, &br], 1)?)
+    Ok(x.space_to_depth_2x2()?)
 }
 
 /// Lossless `SPD(2×2)` + `Conv1×1(4·c_in → c_out)` stem (or standard `Conv3×3 s=2` when `spd == false`).

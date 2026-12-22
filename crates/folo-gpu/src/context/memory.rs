@@ -132,7 +132,8 @@ impl GpuContext {
 
     /// Drops every cached free buffer in the pool and sweeps cached bind groups holding them.
     pub fn trim_pool(&self) {
-        // Lock order: batch -> pool (same as encode/alloc).
+        // Lock order: plans -> plan.last (dropped before batch -> pool).
+        self.plans().clear_dynamic_binds();
         let mut b = self.batch();
         self.pool().clear();
         self.sweep_binds(&mut b);

@@ -113,6 +113,7 @@ pub trait Backend: Send + Sync + 'static {
         "Gradient of [`Backend::adaptive_avg_pool2d`]." fn adaptive_avg_pool2d_backward(&self, grad: View<'_>, input_shape: &Shape) -> Result<Storage>;
         "Nearest-neighbour upsampling of NCHW by `scale`." fn upsample_nearest2d(&self, x: View<'_>, scale: [usize; 2]) -> Result<Storage>;
         "Gradient of [`Backend::upsample_nearest2d`]." fn upsample_nearest2d_backward(&self, grad: View<'_>, scale: [usize; 2]) -> Result<Storage>;
+        "Lossless 2x2 space-to-depth on NCHW `[B, C, 2*oh, 2*ow] -> [B, 4*C, oh, ow]` (ONNX `SpaceToDepth(2)` phase-major `[4, C]` order)." fn space_to_depth_2x2(&self, x: View<'_>) -> Result<Storage>;
         "Select 1-D `idx` entries along `dim` (any dtype)." fn index_select(&self, x: View<'_>, dim: usize, idx: View<'_>) -> Result<Storage>;
         "Copy of `x` with `src` slices added at 1-D `idx` along `dim`." fn index_add(&self, x: View<'_>, dim: usize, idx: View<'_>, src: View<'_>) -> Result<Storage>;
         "Gather `x` along `dim` at `idx` (output has `idx`'s shape)." fn gather(&self, x: View<'_>, dim: usize, idx: View<'_>) -> Result<Storage>;

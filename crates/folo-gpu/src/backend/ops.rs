@@ -580,6 +580,19 @@ impl Backend for GpuBackend {
     fn upsample_nearest2d_backward(&self, grad: View<'_>, scale: [usize; 2]) -> Result<Storage> {
         self.run_upsample_nearest2d_backward(grad, scale)
     }
+
+    fn space_to_depth_2x2(&self, x: View<'_>) -> Result<Storage> {
+        let dtype = x.storage.dtype();
+        if !matches!(dtype, CoreDType::F32 | CoreDType::F16) {
+            return Err(Error::NotSupported { op: "space_to_depth_2x2", backend: BACKEND_NAME });
+        }
+        let _p = profile::scope(|| format!("space_to_depth_2x2 {:?}", x.shape().dims()));
+        let (b, c, h, w) = nchw(x.shape());
+        self.alloc_wrap_nonempty(dtype, x.layout.numel(), |out| {
+            let xd = self.dense(&x)?;
+            layout::space_to_depth_2x2(&self.ctx, xd.raw(), out, b, c, h, w, kdt(dtype)).core()
+        })
+    }
     fn index_select(&self, x: View<'_>, dim: usize, idx: View<'_>) -> Result<Storage> {
         self.run_gather("index_select", x, dim, idx, None)
     }

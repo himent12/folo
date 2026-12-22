@@ -179,7 +179,7 @@ fn plan_replays_long_keys_many_outputs_and_reuses_dynamic_binds() {
 }
 
 #[test]
-fn plan_replay_jumps_head_start_to_128_and_detects_mutations() {
+fn plan_replay_single_submit_and_detects_mutations() {
     let Some((ctx, d)) = register_private_dev(13) else { return };
     let _g = no_grad();
     let mk = |s: &[f32]| on_dev(Tensor::from_slice(s, [4]).unwrap(), d);
@@ -190,7 +190,9 @@ fn plan_replay_jumps_head_start_to_128_and_detects_mutations() {
     let run_w = |key: &[u64], wt: &Tensor| vals(&plans.run(key, &x, &|f| f(wt), |x| chain(x, wt)).unwrap());
     (0..3).for_each(|_| assert_eq!(run_w(&[1], &w), [90.0, 91.0, 92.0, 93.0]));
     assert_eq!(plans.replays(), 1);
-    for (interval, expect_subs) in [(None, 2u64), (Some(64), 3)] {
+    // Default plan replay encodes all 90 dispatches in one batch (1 submit at readback, no 16-dispatch split);
+    // explicit `set_flush_interval(64)` still honors the override (16 + 64 + 10 = 3 submits).
+    for (interval, expect_subs) in [(None, 1u64), (Some(64), 3)] {
         if let Some(n) = interval {
             ctx.set_flush_interval(n);
         }
@@ -581,4 +583,102 @@ fn liveness_aliasing_bucket_adoption_and_unused_eviction() {
             (want2, 1)
         );
     }
+}
+
+#[test]
+fn plan_n_way_dynamic_binds_eager_head_start_and_vram_scaled_limits() {
+    // 1. VRAM-scaled plan byte limit formula across unknown/WebGPU and discrete GPU sizes.
+    const GIB: u64 = 1 << 30;
+    const MIB: u64 = 1 << 20;
+    assert_eq!(crate::context::plan_byte_limits_for_test(0), (GIB, 256 * MIB));
+    assert_eq!(crate::context::plan_byte_limits_for_test(2 * GIB), (GIB, 256 * MIB));
+    assert_eq!(crate::context::plan_byte_limits_for_test(4 * GIB), (GIB, 512 * MIB));
+    assert_eq!(crate::context::plan_byte_limits_for_test(8 * GIB), (2 * GIB, GIB));
+    assert_eq!(crate::context::plan_byte_limits_for_test(16 * GIB), (4 * GIB, GIB));
+    assert_eq!(crate::context::plan_byte_limits_for_test(24 * GIB), (4 * GIB, GIB));
+
+    let Some((ctx, d)) = register_private_dev(19) else { return };
+    let _g = no_grad();
+    assert_eq!(
+        ctx.plan_byte_limits(),
+        crate::context::plan_byte_limits_for_test(ctx.vram_stats().dedicated_bytes)
+    );
+
+    // 2. N-way (8-entry) dynamic bind cache eliminates bind-group thrashing when rotating across 6 input buffers.
+    let w = on_dev(Tensor::from_slice(&[2.0f32; 4], [4]).unwrap(), d);
+    let xs: Vec<Tensor> = (0..6)
+        .map(|i| {
+            on_dev(
+                Tensor::from_slice(&[i as f32, i as f32 + 1.0, i as f32 + 2.0, i as f32 + 3.0], [4]).unwrap(),
+                d,
+            )
+        })
+        .collect();
+    let call = |x: &Tensor| -> Result<Vec<Tensor>> { Ok(vec![x.mul(&w)?.add_scalar(1.0)?]) };
+    let wants: Vec<Vec<f32>> = xs.iter().map(|x| call(x).unwrap()[0].to_vec::<f32>().unwrap()).collect();
+    let plans = ForwardPlans::new();
+    // Warm & record on xs[0], then populate dynamic bind cache across all 6 distinct input buffers.
+    for _ in 0..3 {
+        let _ = plans.run(&[1], &xs[0], &|f| f(&w), call).unwrap();
+    }
+    assert_eq!(plans.replays(), 1);
+    for (x, want) in xs.iter().zip(&wants) {
+        let out = plans.run(&[1], x, &|f| f(&w), call).unwrap();
+        assert_eq!(&out[0].to_vec::<f32>().unwrap(), want);
+    }
+    ctx.sync().unwrap();
+    let bg_before = ctx.work_stats().bind_groups;
+    for _ in 0..3 {
+        for (x, want) in xs.iter().zip(&wants) {
+            let out = plans.run(&[1], x, &|f| f(&w), call).unwrap();
+            assert_eq!(&out[0].to_vec::<f32>().unwrap(), want);
+        }
+    }
+    assert_eq!(
+        ctx.work_stats().bind_groups - bg_before,
+        0,
+        "rotating across 6 input buffers must hit 8-way dynamic bind cache with 0 recreations"
+    );
+
+    // 3. `pinned` bytes in `plan_stats()` excludes caller-owned input and freshly-allocated output buffers.
+    assert_eq!(ctx.plan_stats().1, ctx.memory_usage().plan_bytes);
+
+    // 4. `trim_pool()` clears dynamic bind caches without dropping the cached plan.
+    ctx.trim_pool();
+    let r_before = plans.replays();
+    let out = plans.run(&[1], &xs[0], &|f| f(&w), call).unwrap();
+    assert_eq!(plans.replays(), r_before + 1);
+    assert_eq!(out[0].to_vec::<f32>().unwrap(), call(&xs[0]).unwrap()[0].to_vec::<f32>().unwrap());
+
+    // 5. Eager mode's 16-dispatch head-start is preserved after default plan replay.
+    ctx.sync().unwrap();
+    let subs0 = ctx.work_stats().submissions;
+    let mut t = xs[0].clone();
+    for _ in 0..16 {
+        t = t.add_scalar(1.0).unwrap();
+    }
+    assert_eq!(
+        ctx.work_stats().submissions - subs0,
+        1,
+        "eager mode must still auto-submit at 16 dispatches from idle"
+    );
+    drop(t);
+
+    // 6. `MAX_PLANS = 32` holds > 8 distinct shapes concurrently without LRU eviction.
+    let multi = ForwardPlans::new();
+    let shapes: Vec<Tensor> =
+        (0..12).map(|i| on_dev(Tensor::full([1, 4, 8 + i * 2, 8], 1.0f32), d)).collect();
+    let simple = |x: &Tensor| -> Result<Vec<Tensor>> { Ok(vec![x.mul_scalar(2.0)?.add_scalar(1.0)?]) };
+    for _ in 0..3 {
+        for x in &shapes {
+            let _ = multi.run(&[100], x, &|_| {}, simple).unwrap();
+        }
+    }
+    assert!(ctx.plan_stats().0 >= 12, "expected >= 12 plans cached, got {}", ctx.plan_stats().0);
+    let r0 = multi.replays();
+    for x in &shapes {
+        let out = multi.run(&[100], x, &|_| {}, simple).unwrap();
+        assert_eq!(out[0].to_vec::<f32>().unwrap()[0], 3.0);
+    }
+    assert_eq!(multi.replays() - r0, 12, "all 12 distinct shapes must replay without LRU thrashing");
 }

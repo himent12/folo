@@ -227,3 +227,67 @@ fn adaptive_avg_pool_and_backward_match_direct_across_sizes() {
     );
     assert_eq!(adaptive_avg_pool2d_backward(&[4e8, 0.0, -4e8, 4.0], (1, 3, 3), [2, 2])[4], 1.0);
 }
+
+fn direct_spd2x2(x: &[f32], (b, c, h, w): (usize, usize, usize, usize)) -> Vec<f32> {
+    let (oh, ow) = (h / 2, w / 2);
+    let mut out = vec![0.0f32; b * 4 * c * oh * ow];
+    for bi in 0..b {
+        for phase in 0..4 {
+            let (dy, dx) = (phase / 2, phase % 2);
+            for ch in 0..c {
+                for oy in 0..oh {
+                    for ox in 0..ow {
+                        let dst = (((bi * 4 + phase) * c + ch) * oh + oy) * ow + ox;
+                        let src = (((bi * c + ch) * h + 2 * oy + dy) * w) + 2 * ox + dx;
+                        out[dst] = x[src];
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+#[test]
+fn space_to_depth_2x2_matches_reference_across_widths_specials_and_threads() {
+    #[rustfmt::skip]
+    let special = [0.0f32, -0.0, f32::NEG_INFINITY, f32::INFINITY, f32::from_bits(0x7fc0_0001), f32::from_bits(0xffc0_0007)];
+    let shapes = [
+        (1, 1, 2, 2),
+        (1, 3, 6, 6),
+        (2, 3, 10, 14),
+        (1, 2, 8, 16),
+        (2, 3, 6, 18),
+        (1, 3, 12, 30),
+        (1, 3, 12, 32),
+        (1, 3, 12, 34),
+        (1, 3, 640, 640),
+        (4, 16, 32, 34),
+        (16, 4, 24, 26),
+        (0, 3, 4, 4),
+        (2, 0, 4, 4),
+        (2, 3, 0, 4),
+    ];
+    for (b, c, h, w) in shapes {
+        let n = b * c * h * w;
+        let x: Vec<f32> = (0..n)
+            .map(|i: usize| match i.wrapping_mul(2654435761) % 13 {
+                k @ 0..=5 => special[k],
+                _ => ((i % 97) as f32 - 48.0) * 0.125,
+            })
+            .collect();
+        let got = space_to_depth_2x2(&x, (b, c, h, w));
+        let want = direct_spd2x2(&x, (b, c, h, w));
+        assert!(eq_bits(&got, &want), "mismatch for shape ({b}, {c}, {h}, {w})");
+    }
+
+    // Determinism across thread counts (1 vs 4) on both row-band (B=1, C=3) and plane-parallel shapes.
+    let p1 = rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap();
+    let p4 = rayon::ThreadPoolBuilder::new().num_threads(4).build().unwrap();
+    for shape in [(1, 3, 256, 258), (8, 8, 32, 34)] {
+        let x = wave(shape.0 * shape.1 * shape.2 * shape.3, 0.17, 5.0, false);
+        let r1 = p1.install(|| space_to_depth_2x2(&x, shape));
+        let r4 = p4.install(|| space_to_depth_2x2(&x, shape));
+        assert!(eq_bits(&r1, &r4), "non-deterministic for shape {shape:?}");
+    }
+}

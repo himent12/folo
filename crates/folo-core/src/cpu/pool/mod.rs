@@ -11,7 +11,7 @@ use max_avx2::{IdxDst, max_pairs, max_pairs_idx, max_strided, max_strided_idx, s
 #[cfg(target_arch = "x86_64")]
 use max_avx2::{row_ew_avx2, sum_pairs_avx2};
 use upsample::duplicate_row2;
-pub(crate) use upsample::{upsample_nearest2d, upsample_nearest2d_backward};
+pub(crate) use upsample::{space_to_depth_2x2, upsample_nearest2d, upsample_nearest2d_backward};
 
 use rayon::prelude::*;
 
