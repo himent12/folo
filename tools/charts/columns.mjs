@@ -14,20 +14,20 @@ export function columns(opts, spec) {
   const width = band / (series.length + (narrow ? 0.6 : 1.05)),
     gap = narrow ? 4 : 7;
   const key = (s) =>
-    ({ main: g.series[0], reference: g.context, earlier: g.series[0], extra: 'url(#extra)', second: g.series[1] })[
+    ({ main: g.series[0], reference: g.context, extra: 'url(#extra)', second: g.series[1] })[
       s.kind
     ];
   if (series.some((s) => s.kind === 'extra'))
     g.out.push(
       `<defs><pattern id="extra" patternUnits="userSpaceOnUse" width="6" height="6" patternTransform="rotate(35)"><rect width="6" height="6" fill="${g.series[0]}"/><path d="M0 0V6" stroke="${g.paper}" stroke-opacity=".6" stroke-width="3"/></pattern></defs>`,
     );
-  // Four neighboring AP values do not fit reliably above vertical bars on a phone.
+  // Neighboring AP values do not fit reliably above vertical bars on a phone.
   if (narrow && series.length > 2) return narrowGroups(g, spec, key);
   series.forEach((s, i) => {
     const perRow = narrow ? 2 : series.length;
     const x = pad + ((i % perRow) * (right - pad)) / (series.length === 2 && !narrow ? 5 : perRow);
     const ky = g.top + Math.floor(i / perRow) * 25;
-    if (s.kind === 'earlier') g.column(x, ky - 9, 14, ky + 5, key(s), true);
+    if (s.outline) g.column(x, ky - 9, 14, ky + 5, key(s), true);
     else g.rect(x, ky - 9, 14, 14, key(s), 2);
     text(x + 21, ky + 3, s.label, narrow ? 13 : 16, g.ink, 500);
   });
@@ -40,7 +40,7 @@ export function columns(opts, spec) {
     if (group.values.length !== series.length) throw new Error('Missing column');
     group.values.forEach((v, j) => {
       const x = mid + (j - (series.length - 1) / 2) * width;
-      g.column(x - (width - gap) / 2, y(v), width - gap, base, key(series[j]), series[j].kind === 'earlier');
+      g.column(x - (width - gap) / 2, y(v), width - gap, base, key(series[j]), series[j].outline);
       text(x, y(v) - (narrow ? 7 : 10), format(v), narrow ? 12 : 18, g.ink, 600, 'middle');
     });
     text(mid, base + (narrow ? 27 : 33), group.label, narrow ? 16 : 20, g.ink, 600, 'middle');
@@ -66,10 +66,14 @@ function narrowGroups(g, { groups, series, ticks, format, notes }, key) {
       const mid = y + 27 + i * 31;
       const width = x(value) - left;
       text(pad, mid + 5, s.label, 13, g.ink, 500);
-      rect(left, mid - 8, width, 16, key(s), 2, s.kind === 'earlier');
+      rect(left, mid - 8, width, 16, key(s), 2, s.outline);
       text(right, mid + 5, format(value), 14, g.ink, 600, 'end');
     });
     y += 49 + series.length * 31;
+    if (group.detail) {
+      text(pad, y - 11, group.detail, 14, g.secondary, 500);
+      y += 27;
+    }
   }
   return g.finish(y - 19, notes);
 }
@@ -78,7 +82,13 @@ export function release(opts, { rows }) {
   const groups = ['Nano', 'Small'].map((label, i) => {
     const folo = rows[2 * i],
       yolo = rows[2 * i + 1];
-    return { label, values: [folo.previous, folo.scores[0], folo.edges[0], yolo.scores[0]] };
+    const delta = folo.edges[0] - yolo.e2e[0];
+    const gap = (delta > 0 ? '+' : delta < 0 ? '−' : '') + Math.abs(delta).toFixed(2);
+    return {
+      label,
+      values: [folo.previous, folo.rank[0], folo.edges[0], yolo.e2e[0], yolo.nms[0]],
+      detail: `v2 + edges vs. YOLO26 E2E   ${gap} AP`,
+    };
   });
   return columns(opts, {
     title: 'COCO detection accuracy',
@@ -88,23 +98,24 @@ export function release(opts, { rows }) {
     desc: groups
       .map(
         (g) =>
-          `${g.label} AP for models, models-v2, models-v2 with edges and YOLO26 NMS: ${g.values.map((v) => v.toFixed(2)).join(', ')}.`,
+          `${g.label} AP for prior FOLO, v2, v2 with edges, YOLO26 end-to-end and YOLO26 NMS in order — ${g.values.map((v) => v.toFixed(2)).join(', ')}.`,
       )
       .join(' '),
     groups,
     series: [
-      { label: 'Prior FOLO', kind: 'earlier' },
-      { label: 'FOLO models-v2', kind: 'main' },
+      { label: 'Prior FOLO', kind: 'main', outline: true },
+      { label: 'FOLO v2', kind: 'main' },
       { label: 'v2 + edges', kind: 'extra' },
-      { label: 'YOLO26 NMS', kind: 'reference' },
+      { label: 'YOLO26 E2E', kind: 'reference' },
+      { label: 'YOLO26 NMS', kind: 'reference', outline: true },
     ],
     ticks: [0, 10, 20, 30, 40, 50],
     format: (v) => v.toFixed(2),
     notes: opts.narrow
-      ? ['One pass in FP32. Edges refine boxes', 'from that pass. Training budgets differ.']
+      ? ['E2E is the default YOLO26 head.', 'Edge refinement is optional in FOLO.', 'Training data and budgets differed.']
       : [
           'FOLO trained on COCO alone. YOLO26 used Objects365 pretraining.',
-          'All scores use FP32 and the same COCO evaluator.',
+          'YOLO26 defaults to end-to-end (E2E). FOLO edge refinement is optional.',
         ],
   });
 }

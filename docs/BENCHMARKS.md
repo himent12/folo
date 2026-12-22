@@ -14,26 +14,34 @@ throughput, memory and the [raw YOLO26 measurements](../bench/baselines/results-
 
 The [`models-v2` release](https://github.com/himent12/folo/releases/tag/models-v2) has two detectors.
 [Pull either file](CLI.md#weights) for prediction or fine-tuning. Nano has the lowest latency.
-Small gains **5.44 AP points** over Nano and adds 3.13 MB to the download.
+Small adds 3.13 MB to the download. It scores **5.37 AP points** above Nano with edge
+refinement enabled on both models and **5.44 points** above Nano with it off.
 
 ### Compare detectors
 
-With [edge refinement](notes/box-edges.md), `folo-s` scores **45.73 AP** in a 4.93 MB file.
-YOLO26n fits in a similar download at 5.54 MB and scores 40.89 AP. Small needs about
-3.75 times as much [computation](#download-size-and-computation) per image as YOLO26n.
+With [edge refinement](notes/box-edges.md), **FOLO v2 Nano scores 40.36 AP** in a 1.80 MB file.
+YOLO26n scores **40.28 AP** with its default end-to-end head and **40.89 AP** with
+non-maximum suppression (NMS). The 0.08-point lead over the default head is a difference
+on this validation set. We have no uncertainty estimate for the difference.
+
+FOLO v2 Small with refinement scores **45.73 AP** at 4.93 MB. YOLO26s scores **47.73 AP**
+end-to-end and **48.50 AP** with NMS at 20.42 MB. Small also fits in a smaller file than
+YOLO26n (5.54 MB), though it uses about 3.75 times as much [computation](#download-size-and-computation).
 
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark) and (max-width: 639px)" srcset="img/charts/models-v2-narrow-dark.svg">
     <source media="(max-width: 639px)" srcset="img/charts/models-v2-narrow-light.svg">
     <source media="(prefers-color-scheme: dark)" srcset="img/charts/models-v2-dark.svg">
-    <img src="img/charts/models-v2-light.svg" alt="COCO AP versus download size. With edge refinement, folo-n scores 40.36 at 1.80 MB and folo-s scores 45.73 at 4.93 MB. With NMS, YOLO26n scores 40.89 at 5.54 MB and YOLO26s scores 48.50 at 20.42 MB." width="800">
+    <img src="img/charts/models-v2-light.svg" alt="COCO AP versus download size. With edge refinement, folo-n scores 40.36 at 1.80 MB and folo-s scores 45.73 at 4.93 MB. With the default end-to-end head, YOLO26n scores 40.28 at 5.54 MB and YOLO26s scores 47.73 at 20.42 MB." width="800">
   </picture>
 </p>
 
-On the built docs site, use the menus to compare
-any score below against download size, parameter count, computation or CPU latency.
-Select a model name to see differences from that model. The SVG captures the selected plot and its values.
+The initial view pairs FOLO with **optional edge refinement** and YOLO26 with its
+**default end-to-end head**. On the built site, switch the YOLO26 head or turn off FOLO
+refinement. Each point pairs the selected configuration’s scores with its own timing.
+Compare any score with download size, parameter count, computation or CPU latency.
+Select a model to see differences from that model. The SVG captures the selected plot and its values.
 The CSV includes every metric and the evaluation settings for the four displayed configurations.
 Follow the [offline download instructions](../site/README.md#compare-detectors-offline) to keep an interactive copy.
 
@@ -41,21 +49,22 @@ Follow the [offline download instructions](../site/README.md#compare-detectors-o
 
 Nano improved from 38.66 to **40.14 AP** and Small from 43.56 to **45.58 AP** over the
 previous FOLO release. Refining the box edges from RGB pixels adds 0.22 and 0.15 points
-respectively. The resulting scores trail YOLO26 with non-maximum suppression (NMS) by
-0.53 points for Nano and 2.77 for Small.
+respectively. With refinement off, Nano trails YOLO26n end-to-end by 0.14 AP.
+With it on, Nano leads by 0.08 AP. The same two comparisons at Small favor YOLO26s
+end-to-end by 2.15 and 2.00 AP.
 
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark) and (max-width: 639px)" srcset="img/charts/accuracy-narrow-dark.svg">
     <source media="(max-width: 639px)" srcset="img/charts/accuracy-narrow-light.svg">
     <source media="(prefers-color-scheme: dark)" srcset="img/charts/accuracy-dark.svg">
-    <img src="img/charts/accuracy-light.svg" alt="COCO AP from the previous release to models-v2. Nano improved from 38.66 to 40.14 and Small from 43.56 to 45.58. Edge refinement raises them to 40.36 and 45.73. YOLO26 with NMS scores 40.89 and 48.50." width="800">
+    <img src="img/charts/accuracy-light.svg" alt="COCO AP for Nano and Small. Prior FOLO scored 38.66 and 43.56. FOLO v2 scored 40.14 and 45.58, or 40.36 and 45.73 with edge refinement. YOLO26 scored 40.28 and 47.73 end-to-end, or 40.89 and 48.50 with NMS." width="800">
   </picture>
 </p>
 
 Each row uses the same 5,000 COCO val2017 images, one square 640×640 pass, FP32, confidence 0.001
-and the `pycocotools` evaluator. We measured FOLO on a Colab RTX PRO 6000 Blackwell and took
-the YOLO26 results from the earlier [Tesla T4 comparison](notes/colab-detection.md).
+and the `pycocotools` evaluator. We measured [FOLO on a Colab RTX PRO 6000 Blackwell](../bench/baselines/results-blackwell.json)
+and [both YOLO26 heads on an RTX 4080 SUPER](../bench/baselines/results-yolo26-coco.json).
 The [training budgets](#model-provenance) differed.
 
 **AP** averages precision across IoU thresholds from 0.50 to 0.95. **AP50** and **AP75** use
@@ -66,15 +75,16 @@ in points, with higher values better. FOLO uses SEBF and DFL-Rank throughout the
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
 | `folo-n` (`models-v2`) | 1,799,356 | 2,358,736 | 40.14 | 57.17 | 43.47 | 20.70 | 43.74 | 56.83 | 61.09 |
 | `folo-n` (`models-v2`, `+edges`) | 1,799,356 | 2,358,736 | 40.36 | 57.17 | 43.69 | 21.04 | 43.85 | 56.86 | 61.36 |
+| `yolo26n` (end-to-end) | 5,544,453 | 2,408,932 | 40.28 | 55.82 | 43.66 | 19.78 | 44.23 | 58.36 | 61.43 |
 | `yolo26n` (NMS) | 5,544,453 | 2,408,932 | 40.89 | 56.85 | 44.22 | 20.75 | 44.97 | 59.33 | 60.49 |
 | `folo-s` (`models-v2`) | 4,927,244 | 8,170,025 | 45.58 | 63.52 | 49.61 | 26.19 | 50.11 | 61.39 | 66.12 |
 | `folo-s` (`models-v2`, `+edges`) | 4,927,244 | 8,170,025 | 45.73 | 63.54 | 49.82 | 26.49 | 50.13 | 61.38 | 66.35 |
+| `yolo26s` (end-to-end) | 20,422,725 | 9,496,140 | 47.73 | 64.32 | 52.00 | 30.30 | 52.38 | 64.23 | 68.38 |
 | `yolo26s` (NMS) | 20,422,725 | 9,496,140 | 48.50 | 65.51 | 52.53 | 30.86 | 53.02 | 65.49 | 67.45 |
 
-Nano with edges scores 40.36 AP. The [other YOLO26n head](#reproduce-the-accuracy-runs)
-scores 40.28 AP. The table uses the stronger NMS result throughout. Nano with edges
-has higher AP50, small-object AP and AR100 than YOLO26n NMS, while YOLO26n NMS scores
-higher on AP75, medium and large objects, and overall AP.
+Against the NMS head, Nano with edges scores higher on AP50, small-object AP and AR100.
+YOLO26n NMS scores higher on AP75, medium and large objects, and overall AP.
+The NMS head leads refined FOLO by 0.53 AP at Nano and 2.77 AP at Small.
 
 Changing only the FOLO postprocessing to `--fusion none --score none --iou 0.70` gave 38.93 AP for Nano and 44.67 AP for Small in `pycocotools`. All FOLO runs used one detector pass.
 
@@ -229,7 +239,16 @@ for name in folo-n folo-s; do
 done
 ```
 
-Both predictions use a single square letterbox. The results exclude image pyramids, tiling, mirrored views and ensembles. The [FOLO campaign](notes/coco-superkd-campaign.md) evaluated batches of 32. The earlier YOLO runs used batches of 16, Ultralytics 8.4.198 and PyTorch 2.14.1 with `nms=True`, `rect=False`, `augment=False`, IoU 0.70 and the same image size, confidence floor and 300-box limit. A forward hook counted 5,000 images at 640×640 for each run. The end-to-end YOLO26n head scored 40.28 AP. The comparison uses the stronger NMS result.
+All runs use one square letterbox and exclude image pyramids, tiling, mirrored views and ensembles.
+The [FOLO campaign](notes/coco-superkd-campaign.md) evaluated batches of 32. The [YOLO26 runs](../bench/baselines/README.md#yolo26-accuracy)
+used batches of 16 with Ultralytics 8.4.198, PyTorch 2.11.0, `rect=False`, `augment=False`,
+and the same image size, confidence floor and 300-box limit. We used `nms=False` for the
+default end-to-end head and `nms=True` with IoU 0.70 for the NMS head. A forward hook confirmed
+the active head and counted 5,000 FP32 inputs at 640×640 for each run.
+
+The previous [Colab run](notes/colab-detection.md) used PyTorch 2.14.1 on a Tesla T4.
+For both Nano heads and Small NMS, all seven metrics agree to two decimals with that run.
+Small end-to-end is new to this comparison.
 
 For both frameworks, keep boxes and scores at their original precision. The YOLO validator normally rounds its JSON, so we used its unrounded output in original image coordinates and mapped the class indices to COCO category IDs. Score the saved predictions with `pycocotools` 2.0.11 on the same annotations and the standard COCO limit of 100 detections per category per image.
 

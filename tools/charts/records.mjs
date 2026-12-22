@@ -9,6 +9,15 @@ export const cpu = read('../../bench/baselines/results-matched-cpu1.json');
 
 // A missing or reordered column must not silently put AP50 in an AP chart.
 const { rows, metrics } = data.detectors;
+const packed = read('../../bench/baselines/results-blackwell.json');
+const yolo = read('../../bench/baselines/results-yolo26-coco.json');
+equal([yolo.dataset, yolo.images, yolo.imgsz, yolo.conf, yolo.max_det], ['COCO val2017', 5000, 640, 0.001, 300]);
+equal([yolo.rect, yolo.augment, yolo.iou], [false, false, 0.7]);
+equal([yolo.precision, yolo.cuda_tf32], ['FP32', false], 'YOLO26 accuracy precision');
+const points = (stats, factor, area) =>
+  [stats.AP, stats.AP50, stats.AP75, ...area.map((k) => stats['AP_' + k]), stats.AR100].map((value) =>
+    Number((value * factor).toFixed(2)),
+  );
 equal(metrics, ['AP', 'AP50', 'AP75', 'AP small', 'AP medium', 'AP large', 'AR100']);
 equal(
   rows.map((r) => r.model),
@@ -29,14 +38,35 @@ for (const row of rows) {
     (2 * params).toLocaleString('en-US'),
   ];
   ok(lines.includes(start + '| ' + cost.join(' | ') + ' |'), `${model}: costs differ from docs/BENCHMARKS.md`);
-  const variants = model.startsWith('folo') ? [row.scores, row.edges] : [row.scores];
-  variants.forEach((scores, i) => {
+  // Match the head and checkpoint, not just the model name. FOLO stores fractions and YOLO stores points.
+  const folo = model.startsWith('folo-');
+  const variants = folo
+    ? [['rank', '(`models-v2`)'], ['edges', '(`models-v2`, `+edges`)']]
+    : [['e2e', '(end-to-end)'], ['nms', '(NMS)']];
+  for (const [mode, label] of variants) {
+    const key = model + '/' + mode;
+    const scores = row[mode];
+    if (folo) {
+      const weights = model === 'folo-n' ? packed.folo_n_lean : packed.folo2_s_default;
+      equal(weights.sha256, cpu.sha256[model + '.folo'], key);
+      equal(weights.bytes, bytes, key);
+      const stats = weights.evals[mode === 'edges' ? 'sebf_dflrank_edges_iou78' : 'sebf_dflrank_iou78'];
+      equal(scores, points(stats, 100, ['s', 'm', 'l']), key);
+    } else {
+      const run = yolo.runs[key];
+      equal(run.sha256, cpu.sha256[model + '.pt'], key);
+      equal(run.bytes, bytes, key);
+      equal(run.nms, mode === 'nms', key);
+      equal(run.inst_sha256, 'e8c7f7908f1d7278341fae127d0da654f102f11bd7b21d8aeefa635b8c810b6f', key);
+      equal(run.observed, { [`640x640/torch.float32/${run.nms ? 'False' : 'True'}/False`]: 5000 }, key);
+      equal(scores, points(run, 1, ['S', 'M', 'L']), key);
+    }
     equal(scores.length, metrics.length);
     ok(
       scores.every((v) => Number.isFinite(v) && v >= 0 && v <= 100),
       `${model}: invalid scores`,
     );
-    const line = reference.find((line) => line.includes('`+edges`') === (i === 1));
+    const line = reference.find((line) => line.startsWith(start + label + ' |'));
     const cells = [
       bytes.toLocaleString('en-US'),
       params.toLocaleString('en-US'),
@@ -44,9 +74,9 @@ for (const row of rows) {
     ];
     ok(
       line?.endsWith('| ' + cells.join(' | ') + ' |'),
-      `${model}: scores or sizes differ from docs/BENCHMARKS.md`,
+      `${key}: scores or sizes differ from docs/BENCHMARKS.md`,
     );
-  });
+  }
 }
 
 // Keep the charts with their own experiments. Several earlier runs used the same model names.
@@ -145,24 +175,17 @@ for (const [size, threads] of [
   }
 }
 
-// The README pairs the measured SEBF and DFL-Rank predictor with scores measured without refinement.
+// The README lists accuracy and latency for the same two refinement settings.
 const readme = markdown('README.md').split('\n');
-for (const { model, bytes, params, scores, edges } of rows) {
-  if (!edges) continue;
-  const download = 'https://github.com/himent12/folo/releases/download/models-v2/' + model + '.folo';
-  const name = '[`' + model + '`](' + download + ')';
-  const time = cpu.measurements[model + '/rank'].median_ms;
-  const displayed = [
-    name,
-    (bytes / 1e6).toFixed(2) + ' MB',
-    (params / 1e6).toFixed(2) + ' M',
-    scores[0].toFixed(2),
-    time.toFixed(2) + ' ms',
-  ];
-  ok(
-    readme.includes('| ' + displayed.join(' | ') + ' |'),
-    model + ': check downloads and measurements in README.md',
-  );
+for (const row of rows.filter((r) => r.edges)) {
+  const download = 'https://github.com/himent12/folo/releases/download/models-v2/' + row.model + '.folo';
+  const name = '[`' + row.model + '`](' + download + ')';
+  for (const mode of ['edges', 'rank']) {
+    const key = row.model + '/' + mode;
+    const time = cpu.measurements[key].median_ms;
+    const cells = [name, mode === 'edges' ? 'On' : 'Off', row[mode][0].toFixed(2), time.toFixed(2)];
+    ok(readme.includes('| ' + cells.join(' | ') + ' |'), key + ': check README score and CPU time');
+  }
 }
 
 // The SVG names a specific workload and shows p90. Check the samples, units and hardware.

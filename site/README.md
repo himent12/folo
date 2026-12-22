@@ -56,8 +56,10 @@ The link to the full [methodology](../docs/BENCHMARKS.md#current-detector-downlo
   The browser picks that size within each theme, even when the site overrides the system theme.
 - **Detector comparisons.** [The benchmark guide](../docs/BENCHMARKS.md#compare-detectors) and
   the expandable download comparison on the landing page show a plot and a sortable data table.
-  Readers can switch score and cost, toggle edge refinement, select a model name to see differences
-  and save the current plot as SVG or all metrics for the four configurations as CSV.
+  Readers can switch score, cost, YOLO26 head and FOLO edge refinement. The initial view compares
+  FOLO v2 with refinement against YOLO26’s default end-to-end head. Differences compare FOLO with
+  YOLO26 at the same model size. Select any detector to compare all rows against it. Save the current
+  plot as SVG or all metrics for the four displayed configurations as CSV.
   The table offers the same information by keyboard.
   The site embeds only the [scores and costs](../tools/charts/data.json) and [timing summaries](../bench/baselines/README.md#matched-prediction-latency)
   in those pages. The static picture remains available without JavaScript and in print.

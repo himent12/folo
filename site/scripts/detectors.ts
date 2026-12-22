@@ -10,8 +10,10 @@ interface Model {
   bytes: number;
   params: number;
   gflops: number;
-  scores: number[];
+  rank?: number[];
   edges?: number[];
+  nms?: number[];
+  e2e?: number[];
 }
 interface TimingRecord {
   device: string;
@@ -55,28 +57,26 @@ export function detectorComparison() {
     throw new Error('CPU measurements do not match the published comparison settings');
   }
 
-  const models = rows.flatMap(({ model, bytes, params, gflops, scores, edges }) => {
-    const variants: { mode: 'rank' | 'edges' | 'nms'; scores: number[] }[] = edges
-      ? [
-          { mode: 'rank', scores },
-          { mode: 'edges', scores: edges },
-        ]
-      : [{ mode: 'nms', scores }];
-    return variants.map((variant) => {
-      const key = `${model}/${variant.mode}`;
+  const models = rows.flatMap((row) => {
+    const { model, bytes, params, gflops } = row;
+    const folo = model.startsWith('folo-');
+    const modes = folo ? (['rank', 'edges'] as const) : (['e2e', 'nms'] as const);
+    return modes.map((mode) => {
+      const key = `${model}/${mode}`;
       const time = run.measurements[key];
       if (!time) throw new Error(`Missing CPU measurements for ${key}`);
       const costs = [bytes / 1e6, params / 1e6, gflops, time.median_ms, time.p90_ms];
       const rounds = time.round_medians_ms;
+      const scores = row[mode];
       if (
         time.calls !== 512 ||
         rounds.length !== 8 ||
-        variant.scores.length !== metrics.length ||
-        ![...variant.scores, ...costs, ...rounds].every(Number.isFinite)
+        scores?.length !== metrics.length ||
+        ![...scores, ...costs, ...rounds].every(Number.isFinite)
       ) {
-        throw new Error(`Incomplete benchmark data for ${model}`);
+        throw new Error(`Incomplete benchmark data for ${key}`);
       }
-      return { model, ...variant, costs, roundMin: Math.min(...rounds), roundMax: Math.max(...rounds) };
+      return { model, folo, mode, scores, costs, roundMin: Math.min(...rounds), roundMax: Math.max(...rounds) };
     });
   });
   return { metrics, models };

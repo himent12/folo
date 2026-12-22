@@ -34,7 +34,11 @@ Run `node --test tools/charts/leaderboard.test.mjs` to check both input formats.
 
 1. Check the source listed in [data.json](data.json). Keep COCO scores in points, file sizes in
    bytes and the original per-epoch validation curves in fractions. Update the source table,
-   figure data, related prose and image descriptions together.
+   figure data, related prose and image descriptions together. For the four detectors, use
+   [the packed FOLO results](../../bench/baselines/results-blackwell.json) and the
+   [YOLO26 head evaluations](../../bench/baselines/results-yolo26-coco.json).
+   Pair each score with the timing for the same box selection method. The keys are
+   `rank` and `edges` for FOLO, `e2e` and `nms` for YOLO26.
 2. For new [predictor timings](../../bench/baselines/README.md#matched-prediction-latency),
    update the raw result file and regenerate the latency table. The chart reads the
    individual times directly. Keep measured latency separate from the COCO scoring run.
@@ -58,7 +62,8 @@ Check that the marks match their labels, that color is never the only key and th
 measurement settings and limitations travel with each chart.
 
 The [interactive version](../../site/README.md#compare-detectors-offline) uses the same scores and
-timings. After the site build, open `site/dist/folo-detectors.html` directly or run
+timings. The initial comparison uses FOLO with edge refinement and YOLO26 end-to-end.
+After the site build, open `site/dist/folo-detectors.html` directly or run
 `npm run check:detectors` from `site/` to test all settings in Chrome.
 
 ## Files

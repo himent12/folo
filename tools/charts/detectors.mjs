@@ -1,8 +1,8 @@
 import { figure, scale } from './lib.mjs';
 
-const score = (r) => (r.edges ?? r.scores)[0].toFixed(2);
+const score = (r) => (r.edges ?? r.e2e)[0].toFixed(2);
 const mb = (row) => (row.bytes / 1e6).toFixed(2);
-const name = (row) => (row.edges ? row.model : row.model.replace('yolo', 'YOLO'));
+const name = (row) => (row.edges ? row.model + ' + edges' : row.model.replace('yolo', 'YOLO') + ' E2E');
 
 export function downloads(opts, { rows }) {
   const tiny = opts.narrow;
@@ -36,7 +36,8 @@ export function downloads(opts, { rows }) {
       folo = !!r.edges;
     const small = r.model.endsWith('s');
     const dx = !folo && small ? -18 : 18;
-    const dy = folo && !small ? (tiny ? 32 : 38) : -6;
+    // Nano's two scores differ by just 0.08 AP. Put the labels on opposite sides of the marks.
+    const dy = folo ? (small ? -6 : tiny ? 36 : 42) : tiny ? -18 : -17;
     const anchor = dx < 0 ? 'end' : 'start';
     const shade = folo ? g.labels[0] : g.ink;
     if (folo && !small) line(px + 4, py + 7, px + 13, py + dy - 6, g.series[0], 1.5);
@@ -57,12 +58,12 @@ export function downloads(opts, { rows }) {
     bottom + 74,
     tiny
       ? [
-          'FOLO models-v2 with edge refinement',
-          'YOLO26 with NMS · Training budgets differ.',
-          'FOLO files expand in memory.',
+          'FOLO v2 with optional edge refinement',
+          'YOLO26’s default end-to-end head',
+          'Training data and budgets differed.',
         ]
       : [
-          'FOLO models-v2 with edge refinement   ·   YOLO26 with NMS',
+          'FOLO v2 with optional edge refinement   ·   YOLO26 default end-to-end (E2E)',
           'File sizes include packaging. Both FOLO models expand in memory.',
           'FOLO trained on COCO alone. YOLO26 used Objects365 pretraining.',
         ],

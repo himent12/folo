@@ -34,77 +34,96 @@ async function downloadData(page: Page, extension: 'csv' | 'svg') {
   return Buffer.concat(chunks).toString('utf8');
 }
 
+// Nearly level points can hide a small difference. Check the visible labels and accessible description.
+async function checkMatchup(page: Page, xml: string, expected: string[]) {
+  const { desc, labels } = await page.evaluate((xml) => {
+    const doc = new DOMParser().parseFromString(xml, 'image/svg+xml');
+    const desc = doc.querySelector('svg > desc')!.textContent;
+    const labels = Array.from(doc.querySelectorAll('svg > text'), (el) => el.textContent);
+    return { desc, labels };
+  }, xml);
+  for (const value of expected) {
+    assert.ok(desc.includes(value), 'Missing from SVG description: ' + value);
+    assert.ok(labels.some((label) => label.includes(value)), 'Missing from visible SVG: ' + value);
+  }
+}
+
 async function verifySettings(page: Page) {
   const records = detectorComparison();
   const failures = await page.evaluate(async (records) => {
     await document.fonts.ready;
     const figure = document.querySelector('.detector-chart')!;
-    const [score, cost] = figure.querySelectorAll('select');
+    const [score, cost, head] = figure.querySelectorAll('select');
     const check = figure.querySelector('input')!;
     const plot = figure.querySelector('svg.detector-plot')!;
     plot.scrollIntoView({ block: 'center', behavior: 'instant' });
     const faults: string[] = [];
     const { width, left, right } = figure.getBoundingClientRect();
-    for (const edges of [true, false]) {
-      check.checked = edges;
-      for (let y = 0; y < score.length; y++)
-        for (let x = 0; x < cost.length; x++) {
-          score.selectedIndex = y;
-          cost.selectedIndex = x;
-          cost.dispatchEvent(new Event('change'));
-          const note = `${width}px, ${score.value}, ${cost.value}, edges=${edges}`;
-          const caption = figure.querySelector('figcaption')!.textContent;
-          const definition = [
-            'ten box overlap',
-            'at least 0.50',
-            'at least 0.75',
-            'up to 1,024',
-            '1,024 to 9,216',
-            'at least 9,216',
-            'average recall',
-          ];
-          if (!caption.includes(definition[y])) faults.push('Incorrect score definition at ' + note);
-          if (caption.includes('variation between rounds') !== (x >= 3)) faults.push('Timing caveat at ' + note);
-          const marks = [...plot.querySelectorAll('.plot-mark')];
-          for (const mark of marks) {
-            const rect = mark.getBoundingClientRect();
-            const hit = document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2);
-            const model = mark.closest('[data-model]')!;
-            if (hit?.closest('[data-model]') !== model)
-              faults.push('Wrong target for ' + model.getAttribute('data-model') + ' at ' + note);
-          }
-          const labels = [...plot.querySelectorAll('text')].map((e) => e.getBoundingClientRect());
-          const points = marks.map((e) => e.getBoundingClientRect());
-          for (let i = 0; i < labels.length; i++) {
-            const a = labels[i];
-            if (a.left < left || a.right > right) faults.push('Clipped text at ' + note);
-            for (const b of [...labels.slice(i + 1), ...points]) {
+    for (const mode of ['e2e', 'nms']) {
+      head.value = mode;
+      for (const edges of [true, false]) {
+        check.checked = edges;
+        for (let y = 0; y < score.length; y++)
+          for (let x = 0; x < cost.length; x++) {
+            score.selectedIndex = y;
+            cost.selectedIndex = x;
+            cost.dispatchEvent(new Event('change'));
+            const note = `${width}px, ${score.value}, ${cost.value}, head=${mode}, edges=${edges}`;
+            const caption = figure.querySelector('figcaption')!.textContent;
+            const definition = [
+              'ten box overlap',
+              'at least 0.50',
+              'at least 0.75',
+              'up to 1,024',
+              '1,024 to 9,216',
+              'at least 9,216',
+              'average recall',
+            ];
+            if (!caption.includes(definition[y])) faults.push('Incorrect score definition at ' + note);
+            if (!caption.includes(mode === 'nms' ? 'NMS at IoU 0.70' : 'default end-to-end head'))
+              faults.push('Incorrect YOLO26 method at ' + note);
+            if (caption.includes('variation between rounds') !== (x >= 3)) faults.push('Timing caveat at ' + note);
+            const marks = [...plot.querySelectorAll('.plot-mark')];
+            for (const mark of marks) {
+              const rect = mark.getBoundingClientRect();
+              const hit = document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2);
+              const model = mark.closest('[data-model]')!;
+              if (hit?.closest('[data-model]') !== model)
+                faults.push('Wrong target for ' + model.getAttribute('data-model') + ' at ' + note);
+            }
+            const labels = [...plot.querySelectorAll('text')].map((e) => e.getBoundingClientRect());
+            const points = marks.map((e) => e.getBoundingClientRect());
+            for (let i = 0; i < labels.length; i++) {
+              const a = labels[i];
+              if (a.left < left || a.right > right) faults.push('Clipped text at ' + note);
+              for (const b of [...labels.slice(i + 1), ...points]) {
+                if (
+                  Math.min(a.right, b.right) - Math.max(a.left, b.left) > 1 &&
+                  Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top) > 1
+                ) {
+                  faults.push('Label overlaps another label or a mark at ' + note);
+                }
+              }
+            }
+            if (figure.scrollWidth > figure.clientWidth + 1) faults.push('Overflow at ' + note);
+            const rows = [...figure.querySelectorAll('tbody tr')];
+            if (rows.length !== 4 || marks.length !== 4) faults.push('Missing models at ' + note);
+            for (const row of rows) {
+              const r = records.models.find(
+                (m) =>
+                  m.model === row.getAttribute('data-model') &&
+                  m.mode === (m.folo ? (edges ? 'edges' : 'rank') : mode),
+              )!;
+              const [price, result] = row.querySelectorAll('td');
               if (
-                Math.min(a.right, b.right) - Math.max(a.left, b.left) > 1 &&
-                Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top) > 1
+                price.textContent !== r.costs[x].toFixed(x === 2 ? 3 : 2) ||
+                result.textContent !== r.scores[y].toFixed(2)
               ) {
-                faults.push('Label overlaps another label or a mark at ' + note);
+                faults.push('Incorrect comparison at ' + note);
               }
             }
           }
-          if (figure.scrollWidth > figure.clientWidth + 1) faults.push('Overflow at ' + note);
-          const rows = [...figure.querySelectorAll('tbody tr')];
-          if (rows.length !== 4 || marks.length !== 4) faults.push('Missing models at ' + note);
-          for (const row of rows) {
-            const r = records.models.find(
-              (m) =>
-                m.model === row.getAttribute('data-model') &&
-                (m.mode === 'nms' || m.mode === (edges ? 'edges' : 'rank')),
-            )!;
-            const [price, result] = row.querySelectorAll('td');
-            if (
-              price.textContent !== r.costs[x].toFixed(x === 2 ? 3 : 2) ||
-              result.textContent !== r.scores[y].toFixed(2)
-            ) {
-              faults.push('Incorrect comparison at ' + note);
-            }
-          }
-        }
+      }
     }
     return faults;
   }, records);
@@ -116,6 +135,20 @@ try {
     const page = await builtPage(width);
     await page.goto(site + 'benchmarks/');
     await page.locator('.detector-chart').waitFor();
+    const matchup = page.locator('.detector-matchup strong');
+    const head = page.getByRole('combobox', { name: 'YOLO26 head' });
+    assert.equal(await head.inputValue(), 'e2e');
+    assert.deepEqual(await matchup.allTextContents(), ['Nano +0.08 AP', 'Small −2.00 AP']);
+    await page.locator('.detector-cost').selectOption('Median (ms)');
+    const yolo = page.locator('.detector-chart tbody tr[data-model="yolo26n"] td');
+    assert.deepEqual(await yolo.allTextContents(), ['69.69', '40.28']);
+    await head.selectOption('nms');
+    assert.deepEqual(await matchup.allTextContents(), ['Nano −0.53 AP', 'Small −2.77 AP']);
+    assert.deepEqual(await yolo.allTextContents(), ['69.05', '40.89']);
+    await page.locator('.detector-edges input').uncheck();
+    assert.deepEqual(await matchup.allTextContents(), ['Nano −0.75 AP', 'Small −2.92 AP']);
+    await head.selectOption('e2e');
+    assert.deepEqual(await matchup.allTextContents(), ['Nano −0.14 AP', 'Small −2.15 AP']);
     await verifySettings(page);
     const dark = page.locator('img.theme-dark[src$="/accuracy-dark.svg"]');
     await dark.evaluate((img: HTMLImageElement) => img.decode());
@@ -185,8 +218,12 @@ try {
     const xml = await downloadData(page, 'svg');
     assert.match(xml, /AP vs\. Download \(MB\)/);
     assert.match(xml, /folo-n  ·  reference/);
+    assert.match(xml, /YOLO26n, NMS, AP 40\.89 COCO points/);
     assert.match(xml, /folo-n \(reference\), DFL-Rank \+ edges, AP 40\.36 COCO points, Download \(MB\) 1\.80/);
     assert.doesNotMatch(xml, /var\(--|<script/);
+    await checkMatchup(page, xml, [
+      'FOLO v2 + edges vs. YOLO26 NMS', 'Nano −0.53 AP', 'Small −2.77 AP', 'NMS at IoU 0.70',
+    ]);
     assert.ok(
       await page.evaluate((xml) => {
         const doc = new DOMParser().parseFromString(xml, 'image/svg+xml');
@@ -223,6 +260,7 @@ try {
     // The table should sort independently of label placement in the plot.
     await header.click();
     const sorted = await downloadData(page, 'svg');
+    await checkMatchup(page, sorted, ['FOLO v2 vs. YOLO26 NMS', 'Nano −0.05 AP small', 'Small −4.67 AP small']);
     assert.ok(
       await page.evaluate(([before, after]) => {
         const parse = (xml: string) => new DOMParser().parseFromString(xml, 'image/svg+xml');
@@ -263,6 +301,19 @@ try {
       await page.emulateMedia({ media: 'screen' });
     }
     await page.goto(site);
+    const downloads = page.locator('.l-numbers table').first();
+    assert.ok(await downloads.evaluate((table) => {
+      const frame = table.parentElement!;
+      return frame.scrollWidth <= frame.clientWidth + 1;
+    }), 'Model settings and times should fit at ' + width);
+    assert.deepEqual(await downloads.locator('tbody tr').evaluateAll(
+      (rows) => rows.map((row) => Array.from(row.children, (cell) => cell.textContent)),
+    ), [
+      ['folo-n', 'On', '40.36', '49.96'],
+      ['folo-n', 'Off', '40.14', '49.79'],
+      ['folo-s', 'On', '45.73', '154.83'],
+      ['folo-s', 'Off', '45.58', '154.97'],
+    ]);
     const chart = page.locator('.detector-chart');
     await chart.evaluate((node) => {
       node.closest('details')!.open = true;
@@ -288,6 +339,23 @@ try {
     if (request.url() !== offlineUrl && !request.url().startsWith('data:')) resources.push(request.url());
   });
   await offline.goto(offlineUrl);
+  assert.deepEqual(await offline.locator('.detector-matchup strong').allTextContents(), [
+    'Nano +0.08 AP', 'Small −2.00 AP',
+  ]);
+  await offline.locator('.detector-cost').selectOption('Median (ms)');
+  const endToEnd = await downloadData(offline, 'svg');
+  await checkMatchup(offline, endToEnd, [
+    'FOLO v2 + edges vs. YOLO26 end-to-end', 'Nano +0.08 AP', 'Small −2.00 AP', 'default end-to-end head',
+  ]);
+  assert.doesNotMatch(endToEnd, /IoU 0\.70/);
+  assert.match(endToEnd, /YOLO26n, End-to-end, AP 40\.28 COCO points, Median \(ms\) 69\.69/);
+  assert.match(endToEnd, /YOLO26s, End-to-end, AP 47\.73 COCO points, Median \(ms\) 216\.83/);
+  const full = await downloadData(offline, 'csv');
+  assert.match(full, /"yolo26n","End-to-end","40\.28"[^\r\n]*"None","","300"/);
+  assert.match(full, /"yolo26s","End-to-end","47\.73"[^\r\n]*"None","","300"/);
+  // Exercise the longest pair of labels with the longest head name and a latency footnote.
+  await offline.locator('.detector-score').selectOption('AP medium');
+  const widest = await downloadData(offline, 'svg');
   await verifySettings(offline);
   assert.equal(await offline.locator('[download]').count(), 0);
   const saved = await downloadData(offline, 'svg');
@@ -296,6 +364,20 @@ try {
   await downloaded.goto('data:image/svg+xml,' + encodeURIComponent(saved));
   const frame = await downloaded.locator('svg').boundingBox();
   assert.ok(frame && frame.width === 320 && frame.height === 320);
+  await downloaded.goto('data:image/svg+xml,' + encodeURIComponent(widest));
+  const collisions = await downloaded.locator('svg').evaluate((svg: SVGSVGElement) => {
+    const bounds = svg.getBoundingClientRect();
+    const labels = [...svg.querySelectorAll(':scope > text')];
+    const boxes = labels.map((node) => node.getBoundingClientRect());
+    return labels.filter((_, i) => {
+      const a = boxes[i];
+      if (a.left < bounds.left || a.right > bounds.right) return true;
+      return boxes.slice(i + 1).some(
+        (b) => a.left < b.right && a.right > b.left && a.top < b.bottom && a.bottom > b.top,
+      );
+    }).map((node) => node.textContent);
+  });
+  assert.deepEqual(collisions, [], 'Downloaded chart labels must fit without overlap');
   await downloaded.close();
   assert.match(saved, /512 calls on 64 photos/);
   assert.match(saved, /SEBF and DFL-Rank at IoU 0\.78/);

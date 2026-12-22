@@ -1,7 +1,7 @@
 {
   "$comment": "Sources and units are local to each figure. The single-thread latency measurements come from bench/baselines/results-matched-cpu1.json.",
   "detectors": {
-    "source": "docs/BENCHMARKS.md, Current detector downloads. Packed models-v2 with SEBF and DFL-Rank, optionally with edge refinement. YOLO26 uses NMS. File sizes in bytes. COCO val2017 scores in points.",
+    "source": "docs/BENCHMARKS.md, Current detector downloads. Packed models-v2 with SEBF and DFL-Rank, optionally with edge refinement. YOLO26 has separate end-to-end (e2e) and NMS scores. File sizes in bytes. COCO val2017 scores in points.",
     "metrics": [
       "AP",
       "AP50",
@@ -17,7 +17,7 @@
         "bytes": 1799356,
         "params": 2358736,
         "gflops": 5.488,
-        "scores": [40.14, 57.17, 43.47, 20.7, 43.74, 56.83, 61.09],
+        "rank": [40.14, 57.17, 43.47, 20.7, 43.74, 56.83, 61.09],
         "edges": [40.36, 57.17, 43.69, 21.04, 43.85, 56.86, 61.36],
         "previous": 38.66
       },
@@ -26,14 +26,15 @@
         "bytes": 5544453,
         "params": 2408932,
         "gflops": 5.48,
-        "scores": [40.89, 56.85, 44.22, 20.75, 44.97, 59.33, 60.49]
+        "e2e": [40.28, 55.82, 43.66, 19.78, 44.23, 58.36, 61.43],
+        "nms": [40.89, 56.85, 44.22, 20.75, 44.97, 59.33, 60.49]
       },
       {
         "model": "folo-s",
         "bytes": 4927244,
         "params": 8170025,
         "gflops": 20.563,
-        "scores": [45.58, 63.52, 49.61, 26.19, 50.11, 61.39, 66.12],
+        "rank": [45.58, 63.52, 49.61, 26.19, 50.11, 61.39, 66.12],
         "edges": [45.73, 63.54, 49.82, 26.49, 50.13, 61.38, 66.35],
         "previous": 43.56
       },
@@ -42,7 +43,8 @@
         "bytes": 20422725,
         "params": 9496140,
         "gflops": 20.933,
-        "scores": [48.5, 65.51, 52.53, 30.86, 53.02, 65.49, 67.45]
+        "e2e": [47.73, 64.32, 52, 30.3, 52.38, 64.23, 68.38],
+        "nms": [48.5, 65.51, 52.53, 30.86, 53.02, 65.49, 67.45]
       }
     ]
   },

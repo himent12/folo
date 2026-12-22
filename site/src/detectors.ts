@@ -1,11 +1,11 @@
 // Enhance the download-size picture on the landing page and in the benchmark guide.
 import type { Comparison, Detector } from '../scripts/detectors.ts';
 import { scatter } from './scatter.ts';
-import { detectorFigure, timingVariation } from './figure.ts';
+import { detectorFigure, headNote, timingVariation } from './figure.ts';
 import './styles/detectors.css';
 
 const costs = ['Download (MB)', 'Parameters (M)', 'GFLOPs', 'Median (ms)', 'p90 (ms)'];
-const decoding = { rank: 'DFL-Rank', edges: 'DFL-Rank + edges', nms: 'NMS' } as const;
+const decoding = { rank: 'DFL-Rank', edges: 'DFL-Rank + edges', e2e: 'End-to-end', nms: 'NMS' } as const;
 // Area ranges and overlap cutoffs follow pycocotools' COCO bbox evaluation.
 const scoreNotes: Record<string, string> = {
   AP: 'AP averages precision over ten box overlap (IoU) thresholds from 0.50 to 0.95.',
@@ -25,6 +25,12 @@ const costNotes = [
   'Parameter counts are for the fused inference networks, in millions.',
   'Counts include convolutions and matrix multiplications at 640 × 640. A multiply-add counts as two operations.',
 ];
+
+// Report differences in displayed units so subtracting the two cells gives the printed value.
+function difference(value: string, reference: string, digits: number) {
+  const delta = Number(value) - Number(reference);
+  return (delta > 0 ? '+' : delta < 0 ? '−' : '') + Math.abs(delta).toFixed(digits);
+}
 
 function downloadCsv(rows: Detector[], metrics: string[]) {
   const data = [
@@ -55,8 +61,8 @@ function downloadCsv(rows: Detector[], metrics: string[]) {
       ...r.costs,
       r.roundMin,
       r.roundMax,
-      r.mode === 'nms' ? 'None' : 'SEBF',
-      r.mode === 'nms' ? 0.7 : 0.78,
+      r.folo ? 'SEBF' : 'None',
+      r.folo ? 0.78 : r.mode === 'nms' ? 0.7 : '',
       300,
       '640x640',
       'FP32',
@@ -102,8 +108,13 @@ export function compare(img: HTMLImageElement, offlineUrl?: string) {
     <div class="detector-pickers">
       <label>Score ↑<select class="detector-score"></select></label>
       <label>Cost ↓<select class="detector-cost"></select></label>
-      <label class="detector-edges"><input type="checkbox" checked>Refine FOLO edges</label>
+      <label>YOLO26 head<select class="detector-head-mode">
+        <option value="e2e">End-to-end</option>
+        <option value="nms">NMS</option>
+      </select></label>
+      <label class="detector-edges"><input type="checkbox" checked>Refine FOLO v2 edges</label>
     </div>
+    <div class="detector-matchup"></div>
     <svg class="detector-plot" aria-hidden="true"></svg>
     <table aria-label="Detector comparison">
       <thead><tr><th scope="col"><button type="button">Detector</button></th><th scope="col"><button type="button"></button></th><th scope="col"><button type="button"></button></th></tr></thead>
@@ -111,7 +122,7 @@ export function compare(img: HTMLImageElement, offlineUrl?: string) {
     </table>
     <div class="detector-hint"></div>
     <span class="visually-hidden" role="status"></span>
-    <figcaption>COCO val2017 accuracy · 5,000 images · FP32 · One 640 × 640 pass<br>FOLO models-v2 uses SEBF and DFL-Rank at IoU 0.78. YOLO26 uses NMS. Training data and budgets differed. <span></span></figcaption>`;
+    <figcaption>COCO val2017 accuracy · 5,000 images · FP32 · One 640 × 640 pass<br>FOLO models-v2 uses SEBF and DFL-Rank at IoU 0.78. Training data and budgets differed. <span></span></figcaption>`;
   const find = <T extends Element>(selector: string) => card.querySelector<T>(selector)!;
   if (offlineUrl) {
     const offline = document.createElement('a');
@@ -123,6 +134,7 @@ export function compare(img: HTMLImageElement, offlineUrl?: string) {
   const svg = find<SVGSVGElement>('.detector-plot');
   const score = find<HTMLSelectElement>('.detector-score'),
     cost = find<HTMLSelectElement>('.detector-cost');
+  const head = find<HTMLSelectElement>('.detector-head-mode');
   const edges = find<HTMLInputElement>('input');
   const body = find<HTMLTableSectionElement>('tbody');
   const headers = [...card.querySelectorAll('thead button')];
@@ -195,10 +207,8 @@ export function compare(img: HTMLImageElement, offlineUrl?: string) {
       [reference.costs[x], reference.scores[y]].forEach((value, j) => {
         const cell = tr.cells[j + 1];
         const digits = j === 0 ? decimals : 2;
-        // Compute in the displayed units so subtracting the two cells gives the printed difference.
-        const delta = Number(cell.textContent) - Number(value.toFixed(digits));
         const note = document.createElement('small');
-        note.textContent = (delta > 0 ? '+' : delta < 0 ? '−' : '') + Math.abs(delta).toFixed(digits);
+        note.textContent = difference(cell.textContent!, value.toFixed(digits), digits);
         cell.setAttribute(
           'aria-label',
           cell.textContent +
@@ -219,7 +229,22 @@ export function compare(img: HTMLImageElement, offlineUrl?: string) {
   function update() {
     const x = cost.selectedIndex,
       y = score.selectedIndex;
-    plotRows = data.models.filter((r) => r.mode === 'nms' || r.mode === (edges.checked ? 'edges' : 'rank'));
+    const foloMode = edges.checked ? 'edges' : 'rank';
+    const yoloMode = head.value === 'nms' ? 'nms' : 'e2e';
+    plotRows = data.models.filter((r) => r.mode === (r.folo ? foloMode : yoloMode));
+    // Compare like sizes regardless of how the reader sorts the table.
+    const matchup = find<HTMLElement>('.detector-matchup');
+    const label = edges.checked ? 'FOLO v2 + edges' : 'FOLO v2';
+    const summary = document.createElement('span');
+    summary.textContent = label + ' vs. YOLO26 ' + (yoloMode === 'e2e' ? 'end-to-end' : 'NMS');
+    matchup.replaceChildren(summary);
+    for (const [size, name] of [['n', 'Nano'], ['s', 'Small']]) {
+      const points = (model: string) => plotRows.find((r) => r.model === model)!.scores[y].toFixed(2);
+      const delta = difference(points('folo-' + size), points('yolo26' + size), 2);
+      const pair = document.createElement('strong');
+      pair.textContent = `${name} ${delta} ${score.value}`;
+      matchup.append(pair);
+    }
     const value = (r: Detector) => (column === 2 ? r.scores[y] : r.costs[x]);
     rows = plotRows.toSorted(
       (a, b) => (ascending ? 1 : -1) * (column === 0 ? a.model.localeCompare(b.model) : value(a) - value(b)),
@@ -258,12 +283,16 @@ export function compare(img: HTMLImageElement, offlineUrl?: string) {
     showDifferences();
     find('figcaption span').textContent = [
       edges.checked ? 'FOLO edges on.' : 'FOLO edges off.',
+      headNote(yoloMode === 'nms'),
       scoreNotes[score.value],
       costNotes[x] ?? timingNotes,
     ].join(' ');
-    status.textContent = `${score.value} by ${cost.value}. FOLO edge refinement ${edges.checked ? 'on' : 'off'}. Sorted by ${labels[column]}, ${ascending ? 'ascending' : 'descending'}.`;
+    status.textContent = [
+      ...Array.from(matchup.children, (node) => node.textContent),
+      `${score.value} by ${cost.value}. Sorted by ${labels[column]}, ${ascending ? 'ascending' : 'descending'}.`,
+    ].join('. ');
   }
-  for (const picker of [score, cost, edges]) picker.addEventListener('change', update);
+  for (const picker of [score, cost, head, edges]) picker.addEventListener('change', update);
   headers.forEach((header, i) =>
     header.addEventListener('click', () => {
       ascending = column === i ? !ascending : i !== 2;
