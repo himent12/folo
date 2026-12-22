@@ -58,13 +58,21 @@ def time_host(fn, batch: int, warmup: int, iters: int) -> dict:
     return {**res, "throughput_images_per_s": round(batch * iters / total, 2)}
 
 
-def wait_for_quiet_cpu(max_wait_s: float, below_pct: float = 15.0) -> float:
-    """Sample CPU load for up to one second at a time. With zero wait, sample once."""
+def wait_for_quiet_cpu(max_wait_s: float, below_pct: float = 15.0, cpus: list[int] | None = None) -> float:
+    """Sample whole-host load, or the busiest monitored processor for a pinned run."""
     import psutil
+
+    def sample(seconds):
+        if cpus is None:
+            return psutil.cpu_percent(interval=seconds)
+        loads = psutil.cpu_percent(interval=seconds, percpu=True)
+        return max(loads[i] for i in cpus)
 
     t0 = time.perf_counter()
     budget = max_wait_s if max_wait_s > 0 else 1.0
-    load = psutil.cpu_percent(interval=min(1.0, budget))
+    load = sample(min(1.0, budget))
+    if max_wait_s <= 0:
+        return load
     while load >= below_pct and (remaining := budget - (time.perf_counter() - t0)) > 0:
         if 10 <= int(budget - remaining) % 60 < 13:
             print(f"[wait] CPU busy: {load}%; waited {budget - remaining:.0f} s", flush=True)
@@ -72,12 +80,12 @@ def wait_for_quiet_cpu(max_wait_s: float, below_pct: float = 15.0) -> float:
         remaining = budget - (time.perf_counter() - t0)
         if remaining <= 0:
             break
-        load = psutil.cpu_percent(interval=min(1.0, remaining))
+        load = sample(min(1.0, remaining))
     return load
 
 
-def cpu_snapshot(worker_pid: int | None = None) -> tuple[float, float, float]:
-    """Wall, system and benchmark CPU-seconds. An explicit worker excludes monitoring helpers."""
+def cpu_snapshot(worker_pid: int | None = None, cpus: list[int] | None = None) -> tuple[float, ...]:
+    """Wall, system, benchmark and optionally monitored CPU-seconds. Exclude monitoring helpers."""
     import psutil
 
     t, ours, me = psutil.cpu_times(), 0.0, psutil.Process()
@@ -88,16 +96,31 @@ def cpu_snapshot(worker_pid: int | None = None) -> tuple[float, float, float]:
             ours += c.user + c.system
         except psutil.Error:
             pass
-    busy = t.user + t.system
-    if worker_pid is not None:
-        # Include background tasks, interrupt handling and time stolen from a virtual CPU.
-        busy += sum(getattr(t, name, 0.0) for name in ("nice", "irq", "softirq", "steal"))
-    return time.perf_counter(), busy, ours
+    def busy(times):
+        seconds = times.user + times.system
+        if worker_pid is not None:
+            # Include background tasks, interrupt handling and time stolen from a virtual CPU.
+            seconds += sum(getattr(times, name, 0.0) for name in ("nice", "irq", "softirq", "steal"))
+        return seconds
+
+    snapshot = (time.perf_counter(), busy(t), ours)
+    if cpus is None:
+        return snapshot
+    per_cpu = psutil.cpu_times(percpu=True)
+    return (*snapshot, sum(busy(per_cpu[i]) for i in cpus))
 
 
-def cpu_cores_busy(a: tuple[float, float, float], b: tuple[float, float, float]) -> dict:
+def cpu_cores_busy(a: tuple[float, ...], b: tuple[float, ...]) -> dict:
     wall = b[0] - a[0]
-    return {"ours": round((b[2] - a[2]) / wall, 2), "others": round(max(0.0, (b[1] - a[1]) - (b[2] - a[2])) / wall, 2)}
+    ours = b[2] - a[2]
+
+    def others(index):
+        return round(max(0.0, (b[index] - a[index]) - ours) / wall, 2)
+
+    result = {"ours": round(ours / wall, 2), "others": others(1)}
+    if len(a) == 4:
+        result["monitored_others"] = others(3)
+    return result
 
 
 def summarize_training(stamps: dict[int, list[float]], counts: dict[int, list[int]],

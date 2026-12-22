@@ -21,9 +21,17 @@ class StatsTest(unittest.TestCase):
         self.assertEqual((r["median_ms"], r["p90_ms"], r["min_ms"], r["iters"]), (5.5, 9.0, 1.0, 10))
         self.assertAlmostEqual(r["images_per_s_at_median"], 4 * 1000 / 5.5, places=2)
 
+    def test_quiet_pinned_run_checks_the_busiest_sibling(self):
+        cpu = mock.Mock(cpu_percent=mock.Mock(return_value=[70.0, 1.0, 6.0, 0.0]))
+        with mock.patch.dict(sys.modules, {"psutil": cpu}):
+            self.assertEqual(ub.wait_for_quiet_cpu(0, below_pct=5, cpus=[1, 2]), 6.0)
+            cpu.cpu_percent.assert_called_once_with(interval=1.0, percpu=True)
+
     def test_cpu_cores_busy(self):
         a, b = (0.0, 100.0, 10.0), (2.0, 120.0, 14.0)
         self.assertEqual(ub.cpu_cores_busy(a, b), {"ours": 2.0, "others": 8.0})
+        monitored = ub.cpu_cores_busy((*a, 31.0), (*b, 35.25))
+        self.assertEqual(monitored, {"ours": 2.0, "others": 8.0, "monitored_others": 0.12})
         self.assertEqual(ub.cpu_cores_busy(a, (2.0, 101.0, 14.0))["others"], 0.0)
 
 

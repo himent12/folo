@@ -104,7 +104,8 @@ def record_json(data: dict) -> str:
     return render(data, 0) + "\n"
 
 
-def run(worker, weights: Path, images: list[Path], target: str, wait: float, threads: int) -> dict:
+def run(worker, weights: Path, images: list[Path], target: str, wait: float, threads: int,
+        monitor: list[int] | None) -> dict:
     import cv2
     import numpy as np
     import torch
@@ -186,7 +187,7 @@ def run(worker, weights: Path, images: list[Path], target: str, wait: float, thr
     for case in CASES:
         measure(case, 0, WARMUP, warmup=True)
     limit = 5 if cpu else 15
-    cpu_load = wait_for_quiet_cpu(wait, below_pct=limit)
+    cpu_load = wait_for_quiet_cpu(wait, below_pct=limit, cpus=monitor)
     if not 0 <= cpu_load < limit:
         raise SystemExit(f"Skipped measurement. CPU load was {cpu_load}%, need less than {limit}%.")
     watch = None
@@ -204,9 +205,9 @@ def run(worker, weights: Path, images: list[Path], target: str, wait: float, thr
                 watch.reset()
             usage = {}
             for case in order:
-                before = cpu_snapshot(worker.pid)
+                before = cpu_snapshot(worker.pid, monitor)
                 blocks[case].append(measure(case, 11 * r % len(images), len(images)))
-                usage[case] = cpu_cores_busy(before, cpu_snapshot(worker.pid))
+                usage[case] = cpu_cores_busy(before, cpu_snapshot(worker.pid, monitor))
             row = {"cpu_cores_busy": usage}
             if watch:
                 watch.tag(row)
@@ -236,15 +237,24 @@ def main():
                 for name in ("--worker", "--weights", "--images", "--work-dir", "--out")]
                + [("--target", dict(choices=("cpu", "fp16", "fp32"), required=True)),
                   ("--cpus", dict(type=str, help="comma-separated logical CPU indices available to both processes")),
+                  ("--monitor-cpus", dict(type=str, help="measure contention on pinned processors and their SMT siblings")),
                   ("--threads", dict(type=int, choices=(1, 8), default=8, help="threads for each CPU predictor")),
                   ("--wait", dict(type=float, default=120, help="seconds to wait for a quiet machine"))], __doc__)
     affinity = None
+    monitor = None
+    if args.monitor_cpus and not args.cpus:
+        raise SystemExit("--monitor-cpus requires --cpus")
     if args.cpus:
         import psutil
         affinity = sorted(int(index) for index in args.cpus.split(","))
         if (args.target != "cpu" or len(set(affinity)) != len(affinity) or len(affinity) < args.threads
                 or min(affinity) < 0):
             raise SystemExit("use --target cpu and at least as many distinct logical CPUs as threads")
+        if args.monitor_cpus:
+            monitor = sorted(int(i) for i in args.monitor_cpus.split(","))
+            if (len(set(monitor)) != len(monitor) or not set(affinity).issubset(monitor)
+                    or min(monitor) < 0 or max(monitor) >= psutil.cpu_count()):
+                raise SystemExit("--monitor-cpus must include all pinned processors and use valid, distinct indices")
         # Confine only the two benchmark processes, before loading either runtime.
         psutil.Process().cpu_affinity(affinity)
     files = [args.weights / (m + (".pt" if m.startswith("yolo") else ".folo")) for m in MODELS]
@@ -267,7 +277,7 @@ def main():
         try:
             if affinity is not None:
                 psutil.Process(worker.pid).cpu_affinity(affinity)
-            data = run(worker, args.weights, images, args.target, args.wait, args.threads)
+            data = run(worker, args.weights, images, args.target, args.wait, args.threads, monitor)
             if affinity is not None:
                 for process in (psutil.Process(), psutil.Process(worker.pid)):
                     if sorted(process.cpu_affinity()) != affinity:
@@ -279,7 +289,7 @@ def main():
     for case, row in data["measurements"].items():
         print(f"{case:14}  median {row['median_ms']:.3f} ms  p90 {row['p90_ms']:.3f} ms")
     record = record_json({
-        "revision": revision, "git_dirty": dirty, "cpu_affinity": affinity,
+        "revision": revision, "git_dirty": dirty, "cpu_affinity": affinity, "monitored_cpus": monitor,
         "rustc": subprocess.check_output(["rustc", "--version"], text=True).strip(),
         "sha256": digests, "worker_sha256": hashlib.sha256(args.worker.read_bytes()).hexdigest(), **data,
     })
