@@ -34,7 +34,7 @@ export const NAV: NavGroup[] = [
     ['docs/CORE.md', 'Core: tensors and autograd'], ['docs/GPU.md', 'GPU'], ['docs/WASM.md', 'In the browser'],
   ]),
   group('Project', [
-    ['docs/README.md', 'All docs by task'], ['docs/ARCHITECTURE.md', 'Architecture'], ['docs/BENCHMARKS.md', 'Speed benchmarks'],
+    ['docs/README.md', 'All docs by task'], ['docs/ARCHITECTURE.md', 'Architecture'], ['docs/BENCHMARKS.md', 'Detector benchmarks'],
     ['docs/ROADMAP.md', 'Roadmap'], ['docs/RELEASE.md', 'Releasing'], ['docs/CI.md', 'CI'],
   ]),
 ];

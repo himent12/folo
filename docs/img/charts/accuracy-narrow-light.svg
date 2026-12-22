@@ -1,0 +1,64 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="400" height="487" viewBox="0 0 400 487" role="img" aria-labelledby="title desc" font-family="Geist, system-ui, -apple-system, 'Segoe UI', sans-serif" style="font-variant-numeric:tabular-nums">
+<title id="title">COCO detection accuracy</title>
+<desc id="desc">AP ↑  ·  5,000 images  ·  640 × 640 Nano AP for models, models-v2, models-v2 with edges and YOLO26 NMS: 38.66, 40.14, 40.36, 40.89. Small AP for models, models-v2, models-v2 with edges and YOLO26 NMS: 43.56, 45.58, 45.73, 48.50. One pass in FP32. Edges refine boxes from that pass. Training budgets differ.</desc>
+<rect x=".5" y=".5" width="399" height="486" rx="12" fill="#FFFFFF" stroke="#15223922"/>
+<text x="20" y="36" text-anchor="start" font-size="22" font-weight="600" fill="#0C0E12" letter-spacing="-0.02em">COCO detection accuracy</text>
+<text x="20" y="60" text-anchor="start" font-size="14" font-weight="400" fill="#485362">AP ↑  ·  5,000 images  ·  640 × 640</text>
+<defs><pattern id="extra" patternUnits="userSpaceOnUse" width="6" height="6" patternTransform="rotate(35)"><rect width="6" height="6" fill="#0A8FD6"/><path d="M0 0V6" stroke="#FFFFFF" stroke-opacity=".6" stroke-width="3"/></pattern></defs>
+<text x="20" y="97" text-anchor="start" font-size="17" font-weight="600" fill="#0C0E12">Nano</text>
+<text x="152" y="97" text-anchor="middle" font-size="13" font-weight="400" fill="#5E6979">0</text>
+<path d="M152 109L152 233" fill="none" stroke="#0A0E1429" stroke-width="1"/>
+<text x="186.4" y="97" text-anchor="middle" font-size="13" font-weight="400" fill="#5E6979">10</text>
+<path d="M186.4 109L186.4 233" fill="none" stroke="#0A0E140F" stroke-width="1"/>
+<text x="220.8" y="97" text-anchor="middle" font-size="13" font-weight="400" fill="#5E6979">20</text>
+<path d="M220.8 109L220.8 233" fill="none" stroke="#0A0E140F" stroke-width="1"/>
+<text x="255.2" y="97" text-anchor="middle" font-size="13" font-weight="400" fill="#5E6979">30</text>
+<path d="M255.2 109L255.2 233" fill="none" stroke="#0A0E140F" stroke-width="1"/>
+<text x="289.6" y="97" text-anchor="middle" font-size="13" font-weight="400" fill="#5E6979">40</text>
+<path d="M289.6 109L289.6 233" fill="none" stroke="#0A0E140F" stroke-width="1"/>
+<text x="324" y="97" text-anchor="middle" font-size="13" font-weight="400" fill="#5E6979">50</text>
+<path d="M324 109L324 233" fill="none" stroke="#0A0E140F" stroke-width="1"/>
+<text x="20" y="129" text-anchor="start" font-size="13" font-weight="500" fill="#0C0E12">Prior FOLO</text>
+<rect x="152" y="116" width="132.99" height="16" rx="2" fill="#0A8FD6" fill-opacity=".22" stroke="#0A8FD6" stroke-width="1.5"/>
+<text x="380" y="129" text-anchor="end" font-size="14" font-weight="600" fill="#0C0E12">38.66</text>
+<text x="20" y="160" text-anchor="start" font-size="13" font-weight="500" fill="#0C0E12">FOLO models-v2</text>
+<rect x="152" y="147" width="138.08" height="16" rx="2" fill="#0A8FD6"/>
+<text x="380" y="160" text-anchor="end" font-size="14" font-weight="600" fill="#0C0E12">40.14</text>
+<text x="20" y="191" text-anchor="start" font-size="13" font-weight="500" fill="#0C0E12">v2 + edges</text>
+<rect x="152" y="178" width="138.84" height="16" rx="2" fill="url(#extra)"/>
+<text x="380" y="191" text-anchor="end" font-size="14" font-weight="600" fill="#0C0E12">40.36</text>
+<text x="20" y="222" text-anchor="start" font-size="13" font-weight="500" fill="#0C0E12">YOLO26 NMS</text>
+<rect x="152" y="209" width="140.66" height="16" rx="2" fill="#80868F"/>
+<text x="380" y="222" text-anchor="end" font-size="14" font-weight="600" fill="#0C0E12">40.89</text>
+<text x="20" y="270" text-anchor="start" font-size="17" font-weight="600" fill="#0C0E12">Small</text>
+<text x="152" y="270" text-anchor="middle" font-size="13" font-weight="400" fill="#5E6979">0</text>
+<path d="M152 282L152 406" fill="none" stroke="#0A0E1429" stroke-width="1"/>
+<text x="186.4" y="270" text-anchor="middle" font-size="13" font-weight="400" fill="#5E6979">10</text>
+<path d="M186.4 282L186.4 406" fill="none" stroke="#0A0E140F" stroke-width="1"/>
+<text x="220.8" y="270" text-anchor="middle" font-size="13" font-weight="400" fill="#5E6979">20</text>
+<path d="M220.8 282L220.8 406" fill="none" stroke="#0A0E140F" stroke-width="1"/>
+<text x="255.2" y="270" text-anchor="middle" font-size="13" font-weight="400" fill="#5E6979">30</text>
+<path d="M255.2 282L255.2 406" fill="none" stroke="#0A0E140F" stroke-width="1"/>
+<text x="289.6" y="270" text-anchor="middle" font-size="13" font-weight="400" fill="#5E6979">40</text>
+<path d="M289.6 282L289.6 406" fill="none" stroke="#0A0E140F" stroke-width="1"/>
+<text x="324" y="270" text-anchor="middle" font-size="13" font-weight="400" fill="#5E6979">50</text>
+<path d="M324 282L324 406" fill="none" stroke="#0A0E140F" stroke-width="1"/>
+<text x="20" y="302" text-anchor="start" font-size="13" font-weight="500" fill="#0C0E12">Prior FOLO</text>
+<rect x="152" y="289" width="149.85" height="16" rx="2" fill="#0A8FD6" fill-opacity=".22" stroke="#0A8FD6" stroke-width="1.5"/>
+<text x="380" y="302" text-anchor="end" font-size="14" font-weight="600" fill="#0C0E12">43.56</text>
+<text x="20" y="333" text-anchor="start" font-size="13" font-weight="500" fill="#0C0E12">FOLO models-v2</text>
+<rect x="152" y="320" width="156.8" height="16" rx="2" fill="#0A8FD6"/>
+<text x="380" y="333" text-anchor="end" font-size="14" font-weight="600" fill="#0C0E12">45.58</text>
+<text x="20" y="364" text-anchor="start" font-size="13" font-weight="500" fill="#0C0E12">v2 + edges</text>
+<rect x="152" y="351" width="157.31" height="16" rx="2" fill="url(#extra)"/>
+<text x="380" y="364" text-anchor="end" font-size="14" font-weight="600" fill="#0C0E12">45.73</text>
+<text x="20" y="395" text-anchor="start" font-size="13" font-weight="500" fill="#0C0E12">YOLO26 NMS</text>
+<rect x="152" y="382" width="166.84" height="16" rx="2" fill="#80868F"/>
+<text x="380" y="395" text-anchor="end" font-size="14" font-weight="600" fill="#0C0E12">48.50</text>
+<path d="M20 424L380 424" fill="none" stroke="#0A0E1429" stroke-width="1"/>
+<text x="20" y="448" text-anchor="start" font-size="13" font-weight="400" fill="#485362">One pass in FP32. Edges refine boxes</text>
+<text x="20" y="466" text-anchor="start" font-size="13" font-weight="400" fill="#485362">from that pass. Training budgets differ.</text>
+<g transform="translate(340.67 446.67) scale(0.19)">
+<path d="M10 91V47H0V31H10V28C10 10 21 1 39 1H50L45 17H39C31 17 28 21 28 28V31H44L39 47H28V91ZM75 29a32 32 0 1 0 0 64 32 32 0 1 0 0-64ZM75 46a14 15 0 1 1 0 30 14 15 0 1 1 0-30ZM116 6 134 0V91H116Z" fill="#0C0E12" fill-rule="evenodd"/>
+<path d="M177 29H175A32 32 0 1 0 207 61V59H189V61A14 15 0 1 1 175 46H177ZM197 29a10 10 0 1 0 0 20 10 10 0 1 0 0-20Z" fill="#679400"/></g>
+</svg>

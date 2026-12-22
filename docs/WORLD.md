@@ -979,6 +979,18 @@ steps, synchronizes the GPU, advances 30 frames and synchronizes again. All 30 s
 commands in each run. Frames stay on the GPU. This measures simulation throughput and excludes frame
 readback and display.
 
+One FP16 Euler step advanced the simulation at 968.4 frames/s. With three steps it ran at
+320.1 frames/s. These runs measure speed with random weights and say nothing about forecast quality.
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark) and (max-width: 639px)" srcset="img/charts/world-rollout-narrow-dark.svg">
+    <source media="(max-width: 639px)" srcset="img/charts/world-rollout-narrow-light.svg">
+    <source media="(prefers-color-scheme: dark)" srcset="img/charts/world-rollout-dark.svg">
+    <img src="img/charts/world-rollout-light.svg" alt="Frames per second with FP16 and FP32 on an RTX 4080 SUPER. Euler with one step reached 968.4 and 890.6, three steps reached 320.1 and 313.6, and midpoint with two steps reached 240.6 and 235.3." width="800">
+  </picture>
+</p>
+
 Each run column gives mean milliseconds per frame. The last two columns give the median run's time and
 throughput, rounded independently. The runs used a shared desktop, so these timings alone cannot
 establish a speedup over the earlier measurements.

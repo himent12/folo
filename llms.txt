@@ -104,11 +104,14 @@ Fastest path for an agent:
 - [In the browser](docs/WASM.md): folo-wasm. It covers the build (`scripts/build-wasm.sh`), the JS API
   (`FoloDetector.load` / `detect`, the /api/predict result shape), WebGPU vs wasm-CPU performance and the browser
   test
-- [Benchmarks](docs/BENCHMARKS.md): folo-n/s vs Ultralytics yolo26n/s/m on an RTX 4080 SUPER (GPU forward, end to
-  end, CPU, training step, memory) and accuracy (COCO, fine-tuning), with the method, raw numbers and next
-  optimisations. Scripts and raw JSON are in `bench/baselines/`; fine-tuning accuracy on small datasets (folo-n vs
-  yolo26n and folo-s vs yolo26s, one pycocotools scorer) in `bench/finetune/`; the charts' data and generator in
-  `tools/charts/`
+- [Detector benchmarks](docs/BENCHMARKS.md) compare the released FOLO Nano and Small files with YOLO26.
+  [COCO accuracy](docs/BENCHMARKS.md#one-pass-at-640-pixels) covers 5,000 validation images in FP32.
+  [Prediction latency](docs/BENCHMARKS.md#prediction-latency) covers 512 batch-one calls per setting on
+  one pinned performance core of an Intel Core i7-14700KF, including optional edge refinement and both YOLO26 heads.
+  [GPU results](docs/BENCHMARKS.md#gpu-results) separate current FOLO timings from the earlier T4 comparisons.
+  [Reproduction steps and timing records](bench/baselines/README.md#matched-prediction-latency) accompany the
+  [chart data and generator](tools/charts/README.md). Earlier CPU, training and memory measurements and
+  [fine-tuning results](docs/BENCHMARKS.md#fine-tuning-on-small-datasets) use older weights.
 
 ## Code map
 - [Crates](crates/README.md): the 16 crates of the root workspace in dependency order, what each uses, the dependency

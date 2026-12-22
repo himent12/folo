@@ -46,7 +46,7 @@
 .prose details > summary + *, .prose details > :not(summary) + * { margin-top: var(--space-3); }
 .prose hr { border: 0; border-top: var(--size-hairline) solid var(--line-default); margin: var(--space-8) 0; }
 .prose img { border: var(--size-hairline) solid var(--line-default); border-radius: var(--radius-lg); background: var(--bg-inset); }
-.prose p:has(> img) { margin-top: var(--space-6); margin-bottom: var(--space-6); }
+.prose p:has(> img, > picture) { margin-top: var(--space-6); margin-bottom: var(--space-6); }
 .prose img.theme-light, .prose img.theme-dark { border: 0; border-radius: 0; background: none; max-width: 100%; height: auto; }
 img.theme-light, :root[data-theme='light'] img.theme-dark { display: none; }
 :root[data-theme='light'] img.theme-light { display: inline; }
@@ -93,6 +93,9 @@ img.theme-light, :root[data-theme='light'] img.theme-dark { display: none; }
 .prose tbody tr:hover td { background: var(--bg-hover); }
 
 @media (max-width: 639px) {
+  /* Keep phone figures near their design width. Recover the inset inside a disclosure. */
+  .prose picture > :is(img.theme-light, img.theme-dark)[src*="/charts/"] { max-width: min(100%, 480px); }
+  .prose details > p:has(> picture img[src*="/charts/"]) { margin-inline: calc(-1 * var(--space-4)); }
   .prose th, .prose td { padding: var(--space-1-5) var(--space-2); }
   .prose td { min-width: 5.5em; max-width: 260px; }
 }

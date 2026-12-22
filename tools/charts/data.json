@@ -1,99 +1,276 @@
 {
-  "$comment": "The numbers behind the charts in docs/img/charts, each copied from the document named in its `source`. Change a number there first, then here, then run `node tools/charts/render.mjs`. Values are [FOLO, the Ultralytics model of the same size] unless a key says otherwise.",
-  "machine": "RTX 4080 SUPER, Core i7-14700KF, 640×640 input",
-  "method": "FOLO: medians of runs alternated with its previous build, 2026-11-13 (the rows hill-climb 3 moved; end to end on trained weights) and 2026-11-12 (the rest). YOLO26: its best configuration per row, measured 2026-11-07 (whole trainer: the best of 3 runs). Method and noise: docs/BENCHMARKS.md.",
-  "warmup": "GPU batch-1 latency: both warm up with 25 calls (forward) or 10 (end to end); FOLO's bench then keeps warming until a second has passed, YOLO26's does not.",
-  "inference": {
-    "source": "docs/BENCHMARKS.md, FOLO targets, rows 1, 3, 4, 5, 6, 7 and 8 (folo-n; rows 1, 5, 6 and 8 measured 2026-11-13, the others 2026-11-12)",
-    "latency": [
-      { "label": "GPU forward", "detail": "f32, input already on the GPU", "values": [1.09, 4.95], "text": ["1.09", "4.95"] },
-      { "label": "GPU end to end", "detail": "decoded image in, boxes out", "values": [1.6, 6.92], "text": ["1.60", "6.92"] },
-      { "label": "CPU forward", "detail": "f32, best thread count of each", "values": [12.74, 22.8], "text": ["12.7", "22.8"] },
-      { "label": "CPU end to end", "detail": "decoded image in, boxes out", "values": [13.57, 24.8], "text": ["13.6", "24.8"] }
+  "$comment": "Sources and units are local to each figure. The single-thread latency measurements come from bench/baselines/results-matched-cpu1.json.",
+  "detectors": {
+    "source": "docs/BENCHMARKS.md, Current detector downloads. Packed models-v2 with SEBF and DFL-Rank, optionally with edge refinement. YOLO26 uses NMS. File sizes in bytes. COCO val2017 scores in points.",
+    "metrics": [
+      "AP",
+      "AP50",
+      "AP75",
+      "AP small",
+      "AP medium",
+      "AP large",
+      "AR100"
     ],
-    "throughput": [
-      { "label": "GPU forward, f32", "detail": "yolo26n with TF32 convolutions", "values": [2081, 1454], "text": ["2081", "1454"] },
-      { "label": "GPU forward, f16", "detail": "both f16, FOLO on tensor cores", "values": [4159, 2370], "text": ["4159", "2370"] },
-      { "label": "GPU end to end", "detail": "both f16, decoded images in", "values": [2428, 615], "text": ["2428", "615"] }
-    ]
-  },
-  "training": {
-    "source": "docs/BENCHMARKS.md, FOLO targets, rows 9, 10 and 11 (folo-n, measured 2026-11-12)",
-    "throughput": [
-      { "label": "Training step, f32", "detail": "forward, loss, backward, SGD", "values": [380, 202], "text": ["380", "202"] },
-      { "label": "Training step, AMP", "detail": "the same in mixed precision", "values": [594, 252], "text": ["594", "252"] },
-      { "label": "Whole trainer, f32", "detail": "data loader, mosaic, 8 workers", "values": [388, 199], "text": ["388", "199"] },
-      { "label": "Whole trainer, AMP", "detail": "sustained over an epoch", "values": [613, 224], "text": ["613", "224"] }
-    ],
-    "memory": [
-      { "label": "Training step, f32", "detail": "peak allocated by live tensors", "values": [3467, 4517], "text": ["3467", "4517"] },
-      { "label": "Training step, AMP", "detail": "peak allocated by live tensors", "values": [2022, 2646], "text": ["2022", "2646"] }
-    ]
-  },
-  "by_size": {
-    "source": "docs/BENCHMARKS.md, FOLO targets, rows 1 to 9: each pair is [FOLO, the YOLO26 bar], for folo-n against yolo26n and folo-s against yolo26s. The second row takes each side's fastest batch-1 precision: FOLO's f16 on tensor cores (row 2) against YOLO26's f32 (row 1), which is faster than its f16",
     "rows": [
-      { "label": "GPU forward, batch 1", "detail": "f32", "better": "lower", "n": [1.09, 4.95], "s": [2.16, 4.87] },
-      { "label": "GPU forward, batch 1", "detail": "the fastest precision of each", "better": "lower", "n": [0.845, 4.95], "s": [1.3, 4.87] },
-      { "label": "GPU forward, batch 16", "detail": "f32", "better": "higher", "n": [2081, 1454], "s": [819, 627] },
-      { "label": "GPU forward, batch 16", "detail": "both f16, FOLO on tensor cores", "better": "higher", "n": [4159, 2370], "s": [1799, 1159] },
-      { "label": "GPU end to end, batch 1", "detail": "f32", "better": "lower", "n": [1.6, 6.92], "s": [2.65, 8.59] },
-      { "label": "GPU end to end, batch 16", "detail": "both f16, FOLO on tensor cores", "better": "higher", "n": [2428, 615], "s": [1372, 446] },
-      { "label": "CPU forward, batch 1", "detail": "f32", "better": "lower", "n": [12.74, 22.8], "s": [29.2, 42.5] },
-      { "label": "CPU end to end, batch 1", "detail": "f32", "better": "lower", "n": [13.57, 24.8], "s": [29.4, 51.1] },
-      { "label": "Training step, batch 16", "detail": "f32", "better": "higher", "n": [380, 202], "s": [162, 105] },
-      { "label": "Training step, batch 16", "detail": "AMP", "better": "higher", "n": [594, 252], "s": [299, 188] }
+      {
+        "model": "folo-n",
+        "bytes": 1799356,
+        "params": 2358736,
+        "gflops": 5.488,
+        "scores": [40.14, 57.17, 43.47, 20.7, 43.74, 56.83, 61.09],
+        "edges": [40.36, 57.17, 43.69, 21.04, 43.85, 56.86, 61.36],
+        "previous": 38.66
+      },
+      {
+        "model": "yolo26n",
+        "bytes": 5544453,
+        "params": 2408932,
+        "gflops": 5.48,
+        "scores": [40.89, 56.85, 44.22, 20.75, 44.97, 59.33, 60.49]
+      },
+      {
+        "model": "folo-s",
+        "bytes": 4927244,
+        "params": 8170025,
+        "gflops": 20.563,
+        "scores": [45.58, 63.52, 49.61, 26.19, 50.11, 61.39, 66.12],
+        "edges": [45.73, 63.54, 49.82, 26.49, 50.13, 61.38, 66.35],
+        "previous": 43.56
+      },
+      {
+        "model": "yolo26s",
+        "bytes": 20422725,
+        "params": 9496140,
+        "gflops": 20.933,
+        "scores": [48.5, 65.51, 52.53, 30.86, 53.02, 65.49, 67.45]
+      }
     ]
-  },
-  "accuracy": {
-    "coco": {
-      "source": "docs/BENCHMARKS.md, Current detector downloads (models-v2 packed weights, official 5,000-image COCO val2017 pycocotools, SEBF + DFL-Rank + --refine-edges; YOLO26 from Ultralytics 8.4.198 with Objects365 pretraining)",
-      "rows": [
-        { "label": "folo-n vs 26n E2E", "detail": "1.80 vs 5.54 MB", "values": [0.404, 0.403], "text": ["0.404", "0.403"], "delta": "+0.001", "verdict": "ahead" },
-        { "label": "folo-n vs 26n NMS", "detail": "2.36M · COCO-only", "values": [0.404, 0.409], "text": ["0.404", "0.409"], "delta": "−0.005", "verdict": "behind" },
-        { "label": "folo-s vs 26s NMS", "detail": "4.93 MB · 8.17M", "values": [0.457, 0.485], "text": ["0.457", "0.485"], "delta": "−0.028", "verdict": "behind" }
-      ]
-    },
-    "models_v2": {
-      "source": "docs/BENCHMARKS.md, Current detector downloads (models-v2 release vs YOLO26n/s on official 5,000-image COCO val2017, pycocotools, SEBF + DFL-Rank + --refine-edges)",
-      "footprint": [
-        { "label": "folo-n vs 26n", "detail": "download file size", "values": [1.80, 5.54], "text": ["1.80", "5.54"] },
-        { "label": "folo-s vs 26s", "detail": "download file size", "values": [4.93, 20.42], "text": ["4.93", "20.42"] },
-        { "label": "folo-n vs 26n", "detail": "fused parameters", "values": [2.36, 2.41], "text": ["2.36", "2.41"] },
-        { "label": "folo-s vs 26s", "detail": "fused parameters", "values": [8.17, 9.50], "text": ["8.17", "9.50"] }
-      ],
-      "nano_metrics": [
-        { "label": "AP (vs 26n E2E)", "detail": "default head", "values": [40.36, 40.28], "text": ["40.36", "40.28"], "delta": "+0.08" },
-        { "label": "AP50 (vs NMS)", "detail": "IoU 0.50", "values": [57.17, 56.85], "text": ["57.17", "56.85"], "delta": "+0.32" },
-        { "label": "AP small (NMS)", "detail": "small objects", "values": [21.04, 20.75], "text": ["21.04", "20.75"], "delta": "+0.29" },
-        { "label": "AR100 (vs NMS)", "detail": "max 100 dets", "values": [61.36, 60.49], "text": ["61.36", "60.49"], "delta": "+0.87" }
-      ]
-    },
-    "finetune": {
-      "source": "docs/BENCHMARKS.md, Fine-tuning on small datasets (PR #988 unified defaults, folo-s against yolo26s: mean AP of seeds 0 to 2, min to max)",
-      "rows": [
-        { "label": "Blood cells (BCCD)", "detail": "205 training images", "values": [0.631, 0.621], "text": ["0.631", "0.621"], "ranges": [ [0.63, 0.633], [0.616, 0.624] ], "delta": "+0.010", "verdict": "ahead" },
-        { "label": "Brain tumours (MRI)", "detail": "893 training images", "values": [0.417, 0.367], "text": ["0.417", "0.367"], "ranges": [ [0.393, 0.43], [0.36, 0.371] ], "delta": "+0.051", "verdict": "ahead" },
-        { "label": "Signatures", "detail": "143 training images", "values": [0.987, 0.98], "text": ["0.987", "0.980"], "ranges": [ [0.985, 0.988], [0.978, 0.981] ], "delta": "+0.007", "verdict": "ahead" },
-        { "label": "Medical pills", "detail": "92 training images", "values": [0.809, 0.805], "text": ["0.809", "0.805"], "ranges": [ [0.807, 0.812], [0.802, 0.81] ], "delta": "+0.004", "verdict": "level" }
-      ]
-    }
   },
   "omni_forecast": {
     "source": "docs/OMNI.md, Verified RTX 4080 SUPER benchmarks, Axis 3 for arena and breakout. folo-omni-n forecast mAP@0.50 at each future step.",
     "horizons": [1, 2, 4, 8, 16],
     "series": [
-      { "label": "Arena", "short": "Arena", "values": [0.9918, 0.9851, 0.9518, 0.7519, 0.4713] },
-      { "label": "Breakout", "short": "Breakout", "values": [0.9377, 0.9235, 0.9400, 0.7157, 0.7105] }
+      {
+        "label": "Arena",
+        "values": [0.9918, 0.9851, 0.9518, 0.7519, 0.4713]
+      },
+      {
+        "label": "Breakout",
+        "values": [0.9377, 0.9235, 0.94, 0.7157, 0.7105]
+      }
+    ]
+  },
+  "world_rollout": {
+    "source": "docs/WORLD.md, December 2026 rollout measurements. Median ms/frame and frames/s are rounded independently. Order is FP16 then FP32.",
+    "rows": [
+      {
+        "label": "Euler",
+        "steps": 1,
+        "ms": [1.033, 1.123],
+        "fps": [968.4, 890.6]
+      },
+      {
+        "label": "Euler",
+        "steps": 3,
+        "ms": [3.124, 3.189],
+        "fps": [320.1, 313.6]
+      },
+      {
+        "label": "Midpoint",
+        "steps": 2,
+        "ms": [4.157, 4.249],
+        "fps": [240.6, 235.3]
+      }
+    ]
+  },
+  "finetune": {
+    "source": "docs/BENCHMARKS.md, Fine-tuning on small datasets, PR #988. Mean AP and three-seed ranges for folo-s and archived A40 yolo26s, in points.",
+    "rows": [
+      {
+        "label": "Blood cells (BCCD)",
+        "train": 205,
+        "values": [63.09, 62.08],
+        "ranges": [
+          [63, 63.3],
+          [61.6, 62.4]
+        ],
+        "dataset": "bccd (test)"
+      },
+      {
+        "label": "Brain tumours (MRI)",
+        "train": 893,
+        "values": [41.72, 36.66],
+        "ranges": [
+          [39.3, 43],
+          [36, 37.1]
+        ],
+        "dataset": "brain-tumor (val)"
+      },
+      {
+        "label": "Signatures",
+        "train": 143,
+        "values": [98.67, 97.99],
+        "ranges": [
+          [98.5, 98.8],
+          [97.8, 98.1]
+        ],
+        "dataset": "signature (val)"
+      },
+      {
+        "label": "Medical pills",
+        "train": 92,
+        "values": [80.94, 80.54],
+        "ranges": [
+          [80.7, 81.2],
+          [80.2, 81]
+        ],
+        "dataset": "medical-pills (val)"
+      }
     ]
   },
   "coco_curves": {
-    "source": "This file is the extract: `val.map50_95` of every `epoch` event in the three runs' metrics.jsonl (examples/coco/README.md), rounded to four decimals. The Curve tables there print selected epochs of the same series to three decimals",
+    "source": "Trainer val.map50_95 after every epoch, rounded to four decimals, from the original COCO runs. See docs/BENCHMARKS.md, Accuracy, and folo-examples/coco.",
     "series": [
-      { "label": "folo-n, 50 epochs", "short": "folo-n", "labelAt": "below", "values": [0.0023, 0.0285, 0.0642, 0.1032, 0.1343, 0.1577, 0.1758, 0.1877, 0.1965, 0.2029, 0.2079, 0.2119, 0.2159, 0.2196, 0.2231, 0.2272, 0.231, 0.2346, 0.238, 0.242, 0.246, 0.2499, 0.2543, 0.2575, 0.2606, 0.2638, 0.2668, 0.2698, 0.2728, 0.2755, 0.2781, 0.2807, 0.2828, 0.2847, 0.2867, 0.289, 0.2912, 0.2934, 0.2953, 0.2976, 0.2986, 0.3004, 0.3025, 0.3042, 0.3055, 0.3067, 0.3083, 0.309, 0.3095, 0.31] },
-      { "label": "folo-s, 56 epochs", "short": "folo-s", "labelAt": "right", "values": [0.0226, 0.0957, 0.1517, 0.2104, 0.2439, 0.2704, 0.2885, 0.3004, 0.3097, 0.3156, 0.3204, 0.3247, 0.3288, 0.3322, 0.3357, 0.339, 0.342, 0.3456, 0.349, 0.3524, 0.3558, 0.3589, 0.3621, 0.3651, 0.368, 0.3711, 0.3737, 0.3763, 0.3789, 0.381, 0.3832, 0.3847, 0.3865, 0.3882, 0.3895, 0.3911, 0.3929, 0.3946, 0.3957, 0.3975, 0.399, 0.4001, 0.4015, 0.4027, 0.4045, 0.4057, 0.4066, 0.4076, 0.4085, 0.4091, 0.4098, 0.4105, 0.4109, 0.4114, 0.4115, 0.4117] },
-      { "label": "folo-n v2, paused at 62 of 300", "short": "folo-n v2", "labelAt": "right", "values": [0.0023, 0.0289, 0.0633, 0.1012, 0.1337, 0.1568, 0.1753, 0.1874, 0.1946, 0.2, 0.2048, 0.2092, 0.2129, 0.2166, 0.22, 0.2241, 0.2276, 0.2312, 0.2351, 0.2388, 0.2425, 0.2459, 0.2499, 0.2535, 0.2565, 0.2599, 0.2629, 0.266, 0.2692, 0.272, 0.2742, 0.2762, 0.2783, 0.2803, 0.2818, 0.2839, 0.2857, 0.2877, 0.2893, 0.2916, 0.2932, 0.2948, 0.2963, 0.2978, 0.2988, 0.2997, 0.3011, 0.3025, 0.3032, 0.3042, 0.3052, 0.3059, 0.3068, 0.3075, 0.3083, 0.3092, 0.3095, 0.3107, 0.3111, 0.3121, 0.3128, 0.3134] }
+      {
+        "label": "folo-n, 50 epochs",
+        "short": "folo-n",
+        "values": [0.0023, 0.0285, 0.0642, 0.1032, 0.1343, 0.1577, 0.1758, 0.1877, 0.1965, 0.2029, 0.2079, 0.2119, 0.2159, 0.2196, 0.2231, 0.2272, 0.231, 0.2346, 0.238, 0.242, 0.246, 0.2499, 0.2543, 0.2575, 0.2606, 0.2638, 0.2668, 0.2698, 0.2728, 0.2755, 0.2781, 0.2807, 0.2828, 0.2847, 0.2867, 0.289, 0.2912, 0.2934, 0.2953, 0.2976, 0.2986, 0.3004, 0.3025, 0.3042, 0.3055, 0.3067, 0.3083, 0.309, 0.3095, 0.31]
+      },
+      {
+        "label": "folo-s, 56 epochs",
+        "short": "folo-s",
+        "values": [0.0226, 0.0957, 0.1517, 0.2104, 0.2439, 0.2704, 0.2885, 0.3004, 0.3097, 0.3156, 0.3204, 0.3247, 0.3288, 0.3322, 0.3357, 0.339, 0.342, 0.3456, 0.349, 0.3524, 0.3558, 0.3589, 0.3621, 0.3651, 0.368, 0.3711, 0.3737, 0.3763, 0.3789, 0.381, 0.3832, 0.3847, 0.3865, 0.3882, 0.3895, 0.3911, 0.3929, 0.3946, 0.3957, 0.3975, 0.399, 0.4001, 0.4015, 0.4027, 0.4045, 0.4057, 0.4066, 0.4076, 0.4085, 0.4091, 0.4098, 0.4105, 0.4109, 0.4114, 0.4115, 0.4117]
+      },
+      {
+        "label": "folo-n v2, paused at 62 of 300",
+        "short": "folo-n v2",
+        "values": [0.0023, 0.0289, 0.0633, 0.1012, 0.1337, 0.1568, 0.1753, 0.1874, 0.1946, 0.2, 0.2048, 0.2092, 0.2129, 0.2166, 0.22, 0.2241, 0.2276, 0.2312, 0.2351, 0.2388, 0.2425, 0.2459, 0.2499, 0.2535, 0.2565, 0.2599, 0.2629, 0.266, 0.2692, 0.272, 0.2742, 0.2762, 0.2783, 0.2803, 0.2818, 0.2839, 0.2857, 0.2877, 0.2893, 0.2916, 0.2932, 0.2948, 0.2963, 0.2978, 0.2988, 0.2997, 0.3011, 0.3025, 0.3032, 0.3042, 0.3052, 0.3059, 0.3068, 0.3075, 0.3083, 0.3092, 0.3095, 0.3107, 0.3111, 0.3121, 0.3128, 0.3134]
+      }
+    ]
+  },
+  "by_size": {
+    "source": "docs/BENCHMARKS.md, FOLO targets. Each pair gives FOLO and YOLO26 for the same size. Best uses the fastest precision of each for batch one, FP16 with tensor cores for FOLO and FP32 for YOLO26.",
+    "rows": [
+      {
+        "label": "GPU forward · FP32",
+        "detail": "f32",
+        "better": "lower",
+        "n": [1.09, 4.95],
+        "s": [2.16, 4.87],
+        "batch": 1
+      },
+      {
+        "label": "GPU forward · best",
+        "detail": "the fastest precision of each",
+        "better": "lower",
+        "n": [0.845, 4.95],
+        "s": [1.3, 4.87],
+        "batch": 1
+      },
+      {
+        "label": "GPU forward · FP32",
+        "detail": "FP32",
+        "yoloTf32": true,
+        "better": "higher",
+        "n": [2081, 1454],
+        "s": [819, 627],
+        "batch": 16
+      },
+      {
+        "label": "GPU forward · FP16",
+        "detail": "both f16, FOLO on tensor cores",
+        "better": "higher",
+        "n": [4159, 2370],
+        "s": [1799, 1159],
+        "batch": 16
+      },
+      {
+        "label": "GPU predictor · FP32",
+        "detail": "FP32",
+        "yoloTf32": true,
+        "better": "lower",
+        "n": [1.6, 6.92],
+        "s": [2.65, 8.59],
+        "batch": 1
+      },
+      {
+        "label": "GPU predictor · FP16",
+        "detail": "both f16, FOLO on tensor cores",
+        "better": "higher",
+        "n": [2428, 615],
+        "s": [1372, 446],
+        "batch": 16
+      },
+      {
+        "label": "CPU forward · FP32",
+        "detail": "f32",
+        "better": "lower",
+        "n": [12.74, 22.8],
+        "s": [29.2, 42.5],
+        "batch": 1
+      },
+      {
+        "label": "CPU predictor · FP32",
+        "detail": "f32",
+        "better": "lower",
+        "n": [13.57, 24.8],
+        "s": [29.4, 51.1],
+        "batch": 1
+      },
+      {
+        "label": "Training step · FP32",
+        "detail": "FP32",
+        "yoloTf32": true,
+        "better": "higher",
+        "n": [380, 202],
+        "s": [162, 105],
+        "batch": 16
+      },
+      {
+        "label": "Training step · AMP",
+        "detail": "AMP",
+        "better": "higher",
+        "n": [594, 252],
+        "s": [299, 188],
+        "batch": 16
+      }
+    ]
+  },
+  "training": {
+    "source": "docs/BENCHMARKS.md, FOLO targets, rows 9, 10 and 11 (folo-n, measured 2026-11-12)",
+    "throughput": [
+      {
+        "label": "Training step, f32",
+        "detail": "forward, loss, backward, SGD",
+        "values": [380, 202]
+      },
+      {
+        "label": "Training step, AMP",
+        "detail": "the same in mixed precision",
+        "values": [594, 252]
+      },
+      {
+        "label": "Whole trainer, f32",
+        "detail": "data loader, mosaic, 8 workers",
+        "values": [388, 199]
+      },
+      {
+        "label": "Whole trainer, AMP",
+        "detail": "sustained over an epoch",
+        "values": [613, 224]
+      }
     ],
-    "final_ap": "The final weights score AP 0.314 (folo-n), 0.317 (folo-n v2) and 0.416 (folo-s) with pycocotools."
+    "memory": [
+      {
+        "label": "Training step, f32",
+        "detail": "peak allocated by live tensors",
+        "values": [3467, 4517]
+      },
+      {
+        "label": "Training step, AMP",
+        "detail": "peak allocated by live tensors",
+        "values": [2022, 2646]
+      }
+    ]
   }
 }

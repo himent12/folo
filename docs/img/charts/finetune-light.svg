@@ -1,0 +1,104 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="800" height="607" viewBox="0 0 800 607" role="img" aria-labelledby="title desc" font-family="Geist, system-ui, -apple-system, 'Segoe UI', sans-serif" style="font-variant-numeric:tabular-nums">
+<title id="title">Fine-tuning on small datasets</title>
+<desc id="desc">Mean AP ↑   ·   Three seeds   ·   100 epochs   ·   640 × 640 Blood cells (BCCD): 63.09 (63.0–63.3) vs 62.08 (61.6–62.4). Brain tumours (MRI): 41.72 (39.3–43.0) vs 36.66 (36.0–37.1). Signatures: 98.67 (98.5–98.8) vs 97.99 (97.8–98.1). Medical pills: 80.94 (80.7–81.2) vs 80.54 (80.2–81.0). Each row spans 10 AP points. Lines show the lowest and highest of three seeds. FOLO started from folo-s-coco on an RTX 4080 SUPER in December 2026. YOLO26s uses archived A40 measurements from November 2026.</desc>
+<rect x=".5" y=".5" width="799" height="606" rx="12" fill="#FFFFFF" stroke="#15223922"/>
+<text x="36" y="51" text-anchor="start" font-size="30" font-weight="600" fill="#0C0E12" letter-spacing="-0.02em">Fine-tuning on small datasets</text>
+<text x="36" y="80" text-anchor="start" font-size="17" font-weight="400" fill="#485362">Mean AP ↑   ·   Three seeds   ·   100 epochs   ·   640 × 640</text>
+<text x="36" y="124" text-anchor="start" font-size="16" font-weight="500" fill="#485362">Dataset</text>
+<text x="270" y="124" text-anchor="start" font-size="16" font-weight="500" fill="#485362">Mean and range</text>
+<circle cx="493" cy="119" r="6" fill="#0A8FD6" stroke="#FFFFFF" stroke-width="2"/>
+<text x="508" y="124" text-anchor="start" font-size="17" font-weight="600" fill="#066EA7">folo-s</text>
+<rect x="622" y="113" width="12" height="12" rx="1" fill="#80868F" stroke="#FFFFFF" stroke-width="2"/>
+<text x="643" y="124" text-anchor="start" font-size="17" font-weight="600" fill="#0C0E12">YOLO26s</text>
+<path d="M36 140L764 140" fill="none" stroke="#0A0E1429" stroke-width="1"/>
+<text x="36" y="182" text-anchor="start" font-size="17" font-weight="500" fill="#0C0E12">Blood cells (BCCD)</text>
+<text x="36" y="204" text-anchor="start" font-size="15" font-weight="400" fill="#485362">205 training images</text>
+<path d="M260 157L260 195" fill="none" stroke="#0A0E1429" stroke-width="1"/>
+<text x="260" y="215" text-anchor="middle" font-size="14" font-weight="400" fill="#5E6979">57</text>
+<path d="M352 157L352 195" fill="none" stroke="#0A0E1429" stroke-width="1"/>
+<text x="352" y="215" text-anchor="middle" font-size="14" font-weight="400" fill="#5E6979">62</text>
+<path d="M444 157L444 195" fill="none" stroke="#0A0E1429" stroke-width="1"/>
+<text x="444" y="215" text-anchor="middle" font-size="14" font-weight="400" fill="#5E6979">67</text>
+<path d="M370.4 165L375.92 165" fill="none" stroke="#0A8FD6" stroke-width="4"/>
+<path d="M370.4 159L370.4 171" fill="none" stroke="#0A8FD6" stroke-width="2"/>
+<path d="M375.92 159L375.92 171" fill="none" stroke="#0A8FD6" stroke-width="2"/>
+<circle cx="372.06" cy="165" r="5" fill="#0A8FD6" stroke="#FFFFFF" stroke-width="1.5"/>
+<path d="M344.64 187L359.36 187" fill="none" stroke="#80868F" stroke-width="4"/>
+<path d="M344.64 181L344.64 193" fill="none" stroke="#80868F" stroke-width="2"/>
+<path d="M359.36 181L359.36 193" fill="none" stroke="#80868F" stroke-width="2"/>
+<rect x="348.47" y="182" width="10" height="10" rx="1" fill="#80868F" stroke="#FFFFFF" stroke-width="1.5"/>
+<text x="532" y="184" text-anchor="middle" font-size="21" font-weight="600" fill="#066EA7">63.09</text>
+<text x="532" y="207" text-anchor="middle" font-size="15" font-weight="400" fill="#485362">63.0–63.3</text>
+<text x="678" y="184" text-anchor="middle" font-size="21" font-weight="600" fill="#0C0E12">62.08</text>
+<text x="678" y="207" text-anchor="middle" font-size="15" font-weight="400" fill="#485362">61.6–62.4</text>
+<path d="M36 232L764 232" fill="none" stroke="#0A0E1429" stroke-width="1"/>
+<text x="36" y="274" text-anchor="start" font-size="17" font-weight="500" fill="#0C0E12">Brain tumours (MRI)</text>
+<text x="36" y="296" text-anchor="start" font-size="15" font-weight="400" fill="#485362">893 training images</text>
+<path d="M260 249L260 287" fill="none" stroke="#0A0E1429" stroke-width="1"/>
+<text x="260" y="307" text-anchor="middle" font-size="14" font-weight="400" fill="#5E6979">34</text>
+<path d="M352 249L352 287" fill="none" stroke="#0A0E1429" stroke-width="1"/>
+<text x="352" y="307" text-anchor="middle" font-size="14" font-weight="400" fill="#5E6979">39</text>
+<path d="M444 249L444 287" fill="none" stroke="#0A0E1429" stroke-width="1"/>
+<text x="444" y="307" text-anchor="middle" font-size="14" font-weight="400" fill="#5E6979">44</text>
+<path d="M357.52 257L425.6 257" fill="none" stroke="#0A8FD6" stroke-width="4"/>
+<path d="M357.52 251L357.52 263" fill="none" stroke="#0A8FD6" stroke-width="2"/>
+<path d="M425.6 251L425.6 263" fill="none" stroke="#0A8FD6" stroke-width="2"/>
+<circle cx="402.05" cy="257" r="5" fill="#0A8FD6" stroke="#FFFFFF" stroke-width="1.5"/>
+<path d="M296.8 279L317.04 279" fill="none" stroke="#80868F" stroke-width="4"/>
+<path d="M296.8 273L296.8 285" fill="none" stroke="#80868F" stroke-width="2"/>
+<path d="M317.04 273L317.04 285" fill="none" stroke="#80868F" stroke-width="2"/>
+<rect x="303.94" y="274" width="10" height="10" rx="1" fill="#80868F" stroke="#FFFFFF" stroke-width="1.5"/>
+<text x="532" y="276" text-anchor="middle" font-size="21" font-weight="600" fill="#066EA7">41.72</text>
+<text x="532" y="299" text-anchor="middle" font-size="15" font-weight="400" fill="#485362">39.3–43.0</text>
+<text x="678" y="276" text-anchor="middle" font-size="21" font-weight="600" fill="#0C0E12">36.66</text>
+<text x="678" y="299" text-anchor="middle" font-size="15" font-weight="400" fill="#485362">36.0–37.1</text>
+<path d="M36 324L764 324" fill="none" stroke="#0A0E1429" stroke-width="1"/>
+<text x="36" y="366" text-anchor="start" font-size="17" font-weight="500" fill="#0C0E12">Signatures</text>
+<text x="36" y="388" text-anchor="start" font-size="15" font-weight="400" fill="#485362">143 training images</text>
+<path d="M260 341L260 379" fill="none" stroke="#0A0E1429" stroke-width="1"/>
+<text x="260" y="399" text-anchor="middle" font-size="14" font-weight="400" fill="#5E6979">90</text>
+<path d="M352 341L352 379" fill="none" stroke="#0A0E1429" stroke-width="1"/>
+<text x="352" y="399" text-anchor="middle" font-size="14" font-weight="400" fill="#5E6979">95</text>
+<path d="M444 341L444 379" fill="none" stroke="#0A0E1429" stroke-width="1"/>
+<text x="444" y="399" text-anchor="middle" font-size="14" font-weight="400" fill="#5E6979">100</text>
+<path d="M416.4 349L421.92 349" fill="none" stroke="#0A8FD6" stroke-width="4"/>
+<path d="M416.4 343L416.4 355" fill="none" stroke="#0A8FD6" stroke-width="2"/>
+<path d="M421.92 343L421.92 355" fill="none" stroke="#0A8FD6" stroke-width="2"/>
+<circle cx="419.53" cy="349" r="5" fill="#0A8FD6" stroke="#FFFFFF" stroke-width="1.5"/>
+<path d="M403.52 371L409.04 371" fill="none" stroke="#80868F" stroke-width="4"/>
+<path d="M403.52 365L403.52 377" fill="none" stroke="#80868F" stroke-width="2"/>
+<path d="M409.04 365L409.04 377" fill="none" stroke="#80868F" stroke-width="2"/>
+<rect x="402.02" y="366" width="10" height="10" rx="1" fill="#80868F" stroke="#FFFFFF" stroke-width="1.5"/>
+<text x="532" y="368" text-anchor="middle" font-size="21" font-weight="600" fill="#066EA7">98.67</text>
+<text x="532" y="391" text-anchor="middle" font-size="15" font-weight="400" fill="#485362">98.5–98.8</text>
+<text x="678" y="368" text-anchor="middle" font-size="21" font-weight="600" fill="#0C0E12">97.99</text>
+<text x="678" y="391" text-anchor="middle" font-size="15" font-weight="400" fill="#485362">97.8–98.1</text>
+<path d="M36 416L764 416" fill="none" stroke="#0A0E1429" stroke-width="1"/>
+<text x="36" y="458" text-anchor="start" font-size="17" font-weight="500" fill="#0C0E12">Medical pills</text>
+<text x="36" y="480" text-anchor="start" font-size="15" font-weight="400" fill="#485362">92 training images</text>
+<path d="M260 433L260 471" fill="none" stroke="#0A0E1429" stroke-width="1"/>
+<text x="260" y="491" text-anchor="middle" font-size="14" font-weight="400" fill="#5E6979">75</text>
+<path d="M352 433L352 471" fill="none" stroke="#0A0E1429" stroke-width="1"/>
+<text x="352" y="491" text-anchor="middle" font-size="14" font-weight="400" fill="#5E6979">80</text>
+<path d="M444 433L444 471" fill="none" stroke="#0A0E1429" stroke-width="1"/>
+<text x="444" y="491" text-anchor="middle" font-size="14" font-weight="400" fill="#5E6979">85</text>
+<path d="M364.88 441L374.08 441" fill="none" stroke="#0A8FD6" stroke-width="4"/>
+<path d="M364.88 435L364.88 447" fill="none" stroke="#0A8FD6" stroke-width="2"/>
+<path d="M374.08 435L374.08 447" fill="none" stroke="#0A8FD6" stroke-width="2"/>
+<circle cx="369.3" cy="441" r="5" fill="#0A8FD6" stroke="#FFFFFF" stroke-width="1.5"/>
+<path d="M355.68 463L370.4 463" fill="none" stroke="#80868F" stroke-width="4"/>
+<path d="M355.68 457L355.68 469" fill="none" stroke="#80868F" stroke-width="2"/>
+<path d="M370.4 457L370.4 469" fill="none" stroke="#80868F" stroke-width="2"/>
+<rect x="356.94" y="458" width="10" height="10" rx="1" fill="#80868F" stroke="#FFFFFF" stroke-width="1.5"/>
+<text x="532" y="460" text-anchor="middle" font-size="21" font-weight="600" fill="#066EA7">80.94</text>
+<text x="532" y="483" text-anchor="middle" font-size="15" font-weight="400" fill="#485362">80.7–81.2</text>
+<text x="678" y="460" text-anchor="middle" font-size="21" font-weight="600" fill="#0C0E12">80.54</text>
+<text x="678" y="483" text-anchor="middle" font-size="15" font-weight="400" fill="#485362">80.2–81.0</text>
+<path d="M36 509L764 509" fill="none" stroke="#0A0E1429" stroke-width="1"/>
+<text x="36" y="540" text-anchor="start" font-size="15" font-weight="400" fill="#485362">Each row spans 10 AP points. Lines show the lowest and highest of three seeds.</text>
+<text x="36" y="560" text-anchor="start" font-size="15" font-weight="400" fill="#485362">FOLO started from folo-s-coco on an RTX 4080 SUPER in December 2026.</text>
+<text x="36" y="580" text-anchor="start" font-size="15" font-weight="400" fill="#485362">YOLO26s uses archived A40 measurements from November 2026.</text>
+<g transform="translate(708.11 545.45) scale(0.27)">
+<path d="M10 91V47H0V31H10V28C10 10 21 1 39 1H50L45 17H39C31 17 28 21 28 28V31H44L39 47H28V91ZM75 29a32 32 0 1 0 0 64 32 32 0 1 0 0-64ZM75 46a14 15 0 1 1 0 30 14 15 0 1 1 0-30ZM116 6 134 0V91H116Z" fill="#0C0E12" fill-rule="evenodd"/>
+<path d="M177 29H175A32 32 0 1 0 207 61V59H189V61A14 15 0 1 1 175 46H177ZM197 29a10 10 0 1 0 0 20 10 10 0 1 0 0-20Z" fill="#679400"/></g>
+</svg>

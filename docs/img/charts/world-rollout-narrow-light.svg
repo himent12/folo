@@ -1,0 +1,45 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="400" height="440" viewBox="0 0 400 440" role="img" aria-labelledby="title desc" font-family="Geist, system-ui, -apple-system, 'Segoe UI', sans-serif" style="font-variant-numeric:tabular-nums">
+<title id="title">World model throughput</title>
+<desc id="desc">Frames/s ↑  ·  64 × 64  ·  RTX 4080 SUPER 1-step Euler: 968.4 FP16 and 890.6 FP32. 3-step Euler: 320.1 FP16 and 313.6 FP32. 2-step Midpoint: 240.6 FP16 and 235.3 FP32. Batch 1 · Three runs · Random weights Frames stay on the GPU.</desc>
+<rect x=".5" y=".5" width="399" height="439" rx="12" fill="#FFFFFF" stroke="#15223922"/>
+<text x="20" y="36" text-anchor="start" font-size="22" font-weight="600" fill="#0C0E12" letter-spacing="-0.02em">World model throughput</text>
+<text x="20" y="60" text-anchor="start" font-size="14" font-weight="400" fill="#485362">Frames/s ↑  ·  64 × 64  ·  RTX 4080 SUPER</text>
+<rect x="20" y="75" width="14" height="14" rx="2" fill="#0A8FD6"/>
+<text x="41" y="87" text-anchor="start" font-size="13" font-weight="500" fill="#0C0E12">FP16</text>
+<rect x="200" y="75" width="14" height="14" rx="2" fill="#AD6C00"/>
+<text x="221" y="87" text-anchor="start" font-size="13" font-weight="500" fill="#0C0E12">FP32</text>
+<path d="M52 309L380 309" fill="none" stroke="#0A0E1429" stroke-width="1"/>
+<text x="45" y="314" text-anchor="end" font-size="13" font-weight="400" fill="#5E6979">0</text>
+<path d="M52 264.75L380 264.75" fill="none" stroke="#0A0E140F" stroke-width="1"/>
+<text x="45" y="269.75" text-anchor="end" font-size="13" font-weight="400" fill="#5E6979">250</text>
+<path d="M52 220.5L380 220.5" fill="none" stroke="#0A0E140F" stroke-width="1"/>
+<text x="45" y="225.5" text-anchor="end" font-size="13" font-weight="400" fill="#5E6979">500</text>
+<path d="M52 176.25L380 176.25" fill="none" stroke="#0A0E140F" stroke-width="1"/>
+<text x="45" y="181.25" text-anchor="end" font-size="13" font-weight="400" fill="#5E6979">750</text>
+<path d="M52 132L380 132" fill="none" stroke="#0A0E140F" stroke-width="1"/>
+<text x="45" y="137" text-anchor="end" font-size="13" font-weight="400" fill="#5E6979">1000</text>
+<path d="M66.62 309V142.59q0 -5 5 -5h28.05q5 0 5 5V309Z" fill="#0A8FD6"/>
+<text x="85.64" y="130.59" text-anchor="middle" font-size="12" font-weight="600" fill="#0C0E12">968.4</text>
+<path d="M108.67 309V156.36q0 -5 5 -5h28.05q5 0 5 5V309Z" fill="#AD6C00"/>
+<text x="127.69" y="144.36" text-anchor="middle" font-size="12" font-weight="600" fill="#0C0E12">890.6</text>
+<text x="106.67" y="336" text-anchor="middle" font-size="16" font-weight="600" fill="#0C0E12">Euler</text>
+<text x="106.67" y="355" text-anchor="middle" font-size="13" font-weight="400" fill="#485362">1 step</text>
+<path d="M175.95 309V257.34q0 -5 5 -5h28.05q5 0 5 5V309Z" fill="#0A8FD6"/>
+<text x="194.97" y="245.34" text-anchor="middle" font-size="12" font-weight="600" fill="#0C0E12">320.1</text>
+<path d="M218 309V258.49q0 -5 5 -5h28.05q5 0 5 5V309Z" fill="#AD6C00"/>
+<text x="237.03" y="246.49" text-anchor="middle" font-size="12" font-weight="600" fill="#0C0E12">313.6</text>
+<text x="216" y="336" text-anchor="middle" font-size="16" font-weight="600" fill="#0C0E12">Euler</text>
+<text x="216" y="355" text-anchor="middle" font-size="13" font-weight="400" fill="#485362">3 steps</text>
+<path d="M285.28 309V271.41q0 -5 5 -5h28.05q5 0 5 5V309Z" fill="#0A8FD6"/>
+<text x="304.31" y="259.41" text-anchor="middle" font-size="12" font-weight="600" fill="#0C0E12">240.6</text>
+<path d="M327.33 309V272.35q0 -5 5 -5h28.05q5 0 5 5V309Z" fill="#AD6C00"/>
+<text x="346.36" y="260.35" text-anchor="middle" font-size="12" font-weight="600" fill="#0C0E12">235.3</text>
+<text x="325.33" y="336" text-anchor="middle" font-size="16" font-weight="600" fill="#0C0E12">Midpoint</text>
+<text x="325.33" y="355" text-anchor="middle" font-size="13" font-weight="400" fill="#485362">2 steps</text>
+<path d="M20 377L380 377" fill="none" stroke="#0A0E1429" stroke-width="1"/>
+<text x="20" y="401" text-anchor="start" font-size="13" font-weight="400" fill="#485362">Batch 1 · Three runs · Random weights</text>
+<text x="20" y="419" text-anchor="start" font-size="13" font-weight="400" fill="#485362">Frames stay on the GPU.</text>
+<g transform="translate(340.67 399.67) scale(0.19)">
+<path d="M10 91V47H0V31H10V28C10 10 21 1 39 1H50L45 17H39C31 17 28 21 28 28V31H44L39 47H28V91ZM75 29a32 32 0 1 0 0 64 32 32 0 1 0 0-64ZM75 46a14 15 0 1 1 0 30 14 15 0 1 1 0-30ZM116 6 134 0V91H116Z" fill="#0C0E12" fill-rule="evenodd"/>
+<path d="M177 29H175A32 32 0 1 0 207 61V59H189V61A14 15 0 1 1 175 46H177ZM197 29a10 10 0 1 0 0 20 10 10 0 1 0 0-20Z" fill="#679400"/></g>
+</svg>

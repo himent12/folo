@@ -195,6 +195,7 @@ are the order the project was built in; what is open is marked `[ ]` or `[~]`, m
   Next: fuse `NorMuon` / `cautious` into `muon_fused_with_scales`, pool GPU buffers across `multi_scale` buckets, and run a Stage 7 multi-epoch linear soup + high-resolution polish to push `folo-n` past `yolo26n` NMS (`40.89 AP`) and `folo-s` toward `yolo26s` (`48.50 AP`) on COCO alone.
 
 ## M5 — polish
+- [x] [Benchmark charts](BENCHMARKS.md#charts) use wide and phone layouts, both themes and checked detector measurements. The guides separate earlier experiments from current weights.
 - [x] Shared Studio and Desktop navigation, SVG artwork, Labeling shortcut, training status and title bar controls (#1107)
 - [x] Compare two to four trained models in Studio and Desktop, switch the baseline, check evaluation
   context and export saved metrics and class-aligned AP to CSV or Markdown.

@@ -1,0 +1,55 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="400" height="517" viewBox="0 0 400 517" role="img" aria-labelledby="title desc" font-family="Geist, system-ui, -apple-system, 'Segoe UI', sans-serif" style="font-variant-numeric:tabular-nums">
+<title id="title">Accuracy vs. download size</title>
+<desc id="desc">COCO val2017  ·  5,000 images  ·  640 × 640 folo-n scores 40.36 AP at 1.80 MB. YOLO26n scores 40.89 AP at 5.54 MB. folo-s scores 45.73 AP at 4.93 MB. YOLO26s scores 48.50 AP at 20.42 MB. FOLO models-v2 with edge refinement YOLO26 with NMS · Training budgets differ. FOLO files expand in memory.</desc>
+<rect x=".5" y=".5" width="399" height="516" rx="12" fill="#FFFFFF" stroke="#15223922"/>
+<text x="20" y="36" text-anchor="start" font-size="22" font-weight="600" fill="#0C0E12" letter-spacing="-0.02em">Accuracy vs. download size</text>
+<text x="20" y="60" text-anchor="start" font-size="14" font-weight="400" fill="#485362">COCO val2017  ·  5,000 images  ·  640 × 640</text>
+<text x="20" y="93" text-anchor="start" font-size="13" font-weight="500" fill="#485362">AP ↑</text>
+<path d="M45 362L376 362" fill="none" stroke="#0A0E1429" stroke-width="1"/>
+<text x="37" y="367" text-anchor="end" font-size="13" font-weight="400" fill="#5E6979">36</text>
+<path d="M45 327.71L376 327.71" fill="none" stroke="#0A0E140F" stroke-width="1"/>
+<text x="37" y="332.71" text-anchor="end" font-size="13" font-weight="400" fill="#5E6979">38</text>
+<path d="M45 293.43L376 293.43" fill="none" stroke="#0A0E140F" stroke-width="1"/>
+<text x="37" y="298.43" text-anchor="end" font-size="13" font-weight="400" fill="#5E6979">40</text>
+<path d="M45 259.14L376 259.14" fill="none" stroke="#0A0E140F" stroke-width="1"/>
+<text x="37" y="264.14" text-anchor="end" font-size="13" font-weight="400" fill="#5E6979">42</text>
+<path d="M45 224.86L376 224.86" fill="none" stroke="#0A0E140F" stroke-width="1"/>
+<text x="37" y="229.86" text-anchor="end" font-size="13" font-weight="400" fill="#5E6979">44</text>
+<path d="M45 190.57L376 190.57" fill="none" stroke="#0A0E140F" stroke-width="1"/>
+<text x="37" y="195.57" text-anchor="end" font-size="13" font-weight="400" fill="#5E6979">46</text>
+<path d="M45 156.29L376 156.29" fill="none" stroke="#0A0E140F" stroke-width="1"/>
+<text x="37" y="161.29" text-anchor="end" font-size="13" font-weight="400" fill="#5E6979">48</text>
+<path d="M45 122L376 122" fill="none" stroke="#0A0E140F" stroke-width="1"/>
+<text x="37" y="127" text-anchor="end" font-size="13" font-weight="400" fill="#5E6979">50</text>
+<path d="M45 122L45 362" fill="none" stroke="#0A0E140F" stroke-width="1" stroke-dasharray="3 5"/>
+<text x="45" y="385" text-anchor="middle" font-size="13" font-weight="400" fill="#5E6979">0</text>
+<path d="M120.23 122L120.23 362" fill="none" stroke="#0A0E140F" stroke-width="1" stroke-dasharray="3 5"/>
+<text x="120.23" y="385" text-anchor="middle" font-size="13" font-weight="400" fill="#5E6979">5</text>
+<path d="M195.45 122L195.45 362" fill="none" stroke="#0A0E140F" stroke-width="1" stroke-dasharray="3 5"/>
+<text x="195.45" y="385" text-anchor="middle" font-size="13" font-weight="400" fill="#5E6979">10</text>
+<path d="M270.68 122L270.68 362" fill="none" stroke="#0A0E140F" stroke-width="1" stroke-dasharray="3 5"/>
+<text x="270.68" y="385" text-anchor="middle" font-size="13" font-weight="400" fill="#5E6979">15</text>
+<path d="M345.91 122L345.91 362" fill="none" stroke="#0A0E140F" stroke-width="1" stroke-dasharray="3 5"/>
+<text x="345.91" y="385" text-anchor="middle" font-size="13" font-weight="400" fill="#5E6979">20</text>
+<text x="210.5" y="413" text-anchor="middle" font-size="14" font-weight="500" fill="#485362">Download size (MB)</text>
+<path d="M76.07 294.26L85.07 313.26" fill="none" stroke="#0A8FD6" stroke-width="1.5"/>
+<circle cx="72.07" cy="287.26" r="7" fill="#0A8FD6" stroke="#FFFFFF" stroke-width="2"/>
+<text x="90.07" y="319.26" text-anchor="start" font-size="16" font-weight="600" fill="#066EA7" stroke="#FFFFFF" stroke-width="5" paint-order="stroke">folo-n</text>
+<text x="90.07" y="339.26" text-anchor="start" font-size="15" font-weight="400" fill="#485362" stroke="#FFFFFF" stroke-width="5" paint-order="stroke">40.36 AP · 1.80 MB</text>
+<rect x="121.42" y="271.17" width="14" height="14" rx="1" fill="#80868F" stroke="#FFFFFF" stroke-width="2"/>
+<text x="146.42" y="272.17" text-anchor="start" font-size="16" font-weight="600" fill="#0C0E12" stroke="#FFFFFF" stroke-width="5" paint-order="stroke">YOLO26n</text>
+<text x="146.42" y="292.17" text-anchor="start" font-size="15" font-weight="400" fill="#485362" stroke="#FFFFFF" stroke-width="5" paint-order="stroke">40.89 AP · 5.54 MB</text>
+<circle cx="119.13" cy="195.2" r="7" fill="#0A8FD6" stroke="#FFFFFF" stroke-width="2"/>
+<text x="137.13" y="189.2" text-anchor="start" font-size="16" font-weight="600" fill="#066EA7" stroke="#FFFFFF" stroke-width="5" paint-order="stroke">folo-s</text>
+<text x="137.13" y="209.2" text-anchor="start" font-size="15" font-weight="400" fill="#485362" stroke="#FFFFFF" stroke-width="5" paint-order="stroke">45.73 AP · 4.93 MB</text>
+<rect x="345.27" y="140.71" width="14" height="14" rx="1" fill="#80868F" stroke="#FFFFFF" stroke-width="2"/>
+<text x="334.27" y="141.71" text-anchor="end" font-size="16" font-weight="600" fill="#0C0E12" stroke="#FFFFFF" stroke-width="5" paint-order="stroke">YOLO26s</text>
+<text x="334.27" y="161.71" text-anchor="end" font-size="15" font-weight="400" fill="#485362" stroke="#FFFFFF" stroke-width="5" paint-order="stroke">48.50 AP · 20.42 MB</text>
+<path d="M20 436L380 436" fill="none" stroke="#0A0E1429" stroke-width="1"/>
+<text x="20" y="460" text-anchor="start" font-size="13" font-weight="400" fill="#485362">FOLO models-v2 with edge refinement</text>
+<text x="20" y="478" text-anchor="start" font-size="13" font-weight="400" fill="#485362">YOLO26 with NMS · Training budgets differ.</text>
+<text x="20" y="496" text-anchor="start" font-size="13" font-weight="400" fill="#485362">FOLO files expand in memory.</text>
+<g transform="translate(340.67 467.67) scale(0.19)">
+<path d="M10 91V47H0V31H10V28C10 10 21 1 39 1H50L45 17H39C31 17 28 21 28 28V31H44L39 47H28V91ZM75 29a32 32 0 1 0 0 64 32 32 0 1 0 0-64ZM75 46a14 15 0 1 1 0 30 14 15 0 1 1 0-30ZM116 6 134 0V91H116Z" fill="#0C0E12" fill-rule="evenodd"/>
+<path d="M177 29H175A32 32 0 1 0 207 61V59H189V61A14 15 0 1 1 175 46H177ZM197 29a10 10 0 1 0 0 20 10 10 0 1 0 0-20Z" fill="#679400"/></g>
+</svg>

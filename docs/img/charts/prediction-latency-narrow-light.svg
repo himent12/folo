@@ -1,0 +1,73 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="400" height="528" viewBox="0 0 400 528" role="img" aria-labelledby="title desc" font-family="Geist, system-ui, -apple-system, 'Segoe UI', sans-serif" style="font-variant-numeric:tabular-nums">
+<title id="title">CPU prediction latency</title>
+<desc id="desc">ms per image ↓  ·  i7-14700KF  ·  1 thread Nano median and 90th percentile in ms. FOLO 49.79 and 55.35. FOLO + edges 49.96 and 55.05. YOLO26 NMS 69.05 and 74.11. YOLO26 E2E 69.69 and 75.55. Small median and 90th percentile in ms. FOLO 154.97 and 162.10. FOLO + edges 154.83 and 163.76. YOLO26 NMS 217.61 and 229.31. YOLO26 E2E 216.83 and 226.61. Bar = median. Line ends at p90. 640 × 640  ·  Batch 1  ·  512 calls per row FP32  ·  FOLO Rust  ·  YOLO26 PyTorch</desc>
+<rect x=".5" y=".5" width="399" height="527" rx="12" fill="#FFFFFF" stroke="#15223922"/>
+<text x="20" y="36" text-anchor="start" font-size="22" font-weight="600" fill="#0C0E12" letter-spacing="-0.02em">CPU prediction latency</text>
+<text x="20" y="60" text-anchor="start" font-size="14" font-weight="400" fill="#485362">ms per image ↓  ·  i7-14700KF  ·  1 thread</text>
+<path d="M132 109L132 429.5" fill="none" stroke="#0A0E1429" stroke-width="1"/>
+<text x="132" y="96" text-anchor="middle" font-size="13" font-weight="400" fill="#5E6979">0</text>
+<path d="M192 109L192 429.5" fill="none" stroke="#0A0E140F" stroke-width="1"/>
+<text x="192" y="96" text-anchor="middle" font-size="13" font-weight="400" fill="#5E6979">120</text>
+<path d="M252 109L252 429.5" fill="none" stroke="#0A0E140F" stroke-width="1"/>
+<text x="252" y="96" text-anchor="middle" font-size="13" font-weight="400" fill="#5E6979">240</text>
+<text x="324" y="96" text-anchor="end" font-size="13" font-weight="500" fill="#485362">Median</text>
+<text x="380" y="96" text-anchor="end" font-size="13" font-weight="500" fill="#485362">p90</text>
+<text x="20" y="101" text-anchor="start" font-size="16" font-weight="600" fill="#0C0E12">Nano</text>
+<text x="20" y="136" text-anchor="start" font-size="14" font-weight="500" fill="#0C0E12">FOLO</text>
+<rect x="132" y="124" width="24.89" height="14" rx="2" fill="#0A8FD6"/>
+<path d="M156.89 131L159.68 131" fill="none" stroke="#485362" stroke-width="1.5"/>
+<path d="M159.68 125L159.68 137" fill="none" stroke="#485362" stroke-width="2"/>
+<text x="324" y="136" text-anchor="end" font-size="15" font-weight="600" fill="#0C0E12">49.79</text>
+<text x="380" y="136" text-anchor="end" font-size="15" font-weight="400" fill="#485362">55.35</text>
+<text x="20" y="171" text-anchor="start" font-size="14" font-weight="500" fill="#0C0E12">FOLO + edges</text>
+<rect x="132" y="159" width="24.98" height="14" rx="2" fill="#0A8FD6"/>
+<path d="M156.98 166L159.53 166" fill="none" stroke="#485362" stroke-width="1.5"/>
+<path d="M159.53 160L159.53 172" fill="none" stroke="#485362" stroke-width="2"/>
+<text x="324" y="171" text-anchor="end" font-size="15" font-weight="600" fill="#0C0E12">49.96</text>
+<text x="380" y="171" text-anchor="end" font-size="15" font-weight="400" fill="#485362">55.05</text>
+<text x="20" y="206" text-anchor="start" font-size="14" font-weight="500" fill="#0C0E12">YOLO26 NMS</text>
+<rect x="132" y="194" width="34.52" height="14" rx="2" fill="#80868F"/>
+<path d="M166.52 201L169.06 201" fill="none" stroke="#485362" stroke-width="1.5"/>
+<path d="M169.06 195L169.06 207" fill="none" stroke="#485362" stroke-width="2"/>
+<text x="324" y="206" text-anchor="end" font-size="15" font-weight="600" fill="#0C0E12">69.05</text>
+<text x="380" y="206" text-anchor="end" font-size="15" font-weight="400" fill="#485362">74.11</text>
+<text x="20" y="241" text-anchor="start" font-size="14" font-weight="500" fill="#0C0E12">YOLO26 E2E</text>
+<rect x="132" y="229" width="34.84" height="14" rx="2" fill="#80868F"/>
+<path d="M166.84 236L169.77 236" fill="none" stroke="#485362" stroke-width="1.5"/>
+<path d="M169.77 230L169.77 242" fill="none" stroke="#485362" stroke-width="2"/>
+<text x="324" y="241" text-anchor="end" font-size="15" font-weight="600" fill="#0C0E12">69.69</text>
+<text x="380" y="241" text-anchor="end" font-size="15" font-weight="400" fill="#485362">75.55</text>
+<path d="M20 254L380 254" fill="none" stroke="#0A0E1429" stroke-width="1"/>
+<text x="20" y="277" text-anchor="start" font-size="16" font-weight="600" fill="#0C0E12">Small</text>
+<text x="20" y="312" text-anchor="start" font-size="14" font-weight="500" fill="#0C0E12">FOLO</text>
+<rect x="132" y="300" width="77.48" height="14" rx="2" fill="#0A8FD6"/>
+<path d="M209.48 307L213.05 307" fill="none" stroke="#485362" stroke-width="1.5"/>
+<path d="M213.05 301L213.05 313" fill="none" stroke="#485362" stroke-width="2"/>
+<text x="324" y="312" text-anchor="end" font-size="15" font-weight="600" fill="#0C0E12">154.97</text>
+<text x="380" y="312" text-anchor="end" font-size="15" font-weight="400" fill="#485362">162.10</text>
+<text x="20" y="347" text-anchor="start" font-size="14" font-weight="500" fill="#0C0E12">FOLO + edges</text>
+<rect x="132" y="335" width="77.41" height="14" rx="2" fill="#0A8FD6"/>
+<path d="M209.41 342L213.88 342" fill="none" stroke="#485362" stroke-width="1.5"/>
+<path d="M213.88 336L213.88 348" fill="none" stroke="#485362" stroke-width="2"/>
+<text x="324" y="347" text-anchor="end" font-size="15" font-weight="600" fill="#0C0E12">154.83</text>
+<text x="380" y="347" text-anchor="end" font-size="15" font-weight="400" fill="#485362">163.76</text>
+<text x="20" y="382" text-anchor="start" font-size="14" font-weight="500" fill="#0C0E12">YOLO26 NMS</text>
+<rect x="132" y="370" width="108.8" height="14" rx="2" fill="#80868F"/>
+<path d="M240.8 377L246.66 377" fill="none" stroke="#485362" stroke-width="1.5"/>
+<path d="M246.66 371L246.66 383" fill="none" stroke="#485362" stroke-width="2"/>
+<text x="324" y="382" text-anchor="end" font-size="15" font-weight="600" fill="#0C0E12">217.61</text>
+<text x="380" y="382" text-anchor="end" font-size="15" font-weight="400" fill="#485362">229.31</text>
+<text x="20" y="417" text-anchor="start" font-size="14" font-weight="500" fill="#0C0E12">YOLO26 E2E</text>
+<rect x="132" y="405" width="108.42" height="14" rx="2" fill="#80868F"/>
+<path d="M240.42 412L245.31 412" fill="none" stroke="#485362" stroke-width="1.5"/>
+<path d="M245.31 406L245.31 418" fill="none" stroke="#485362" stroke-width="2"/>
+<text x="324" y="417" text-anchor="end" font-size="15" font-weight="600" fill="#0C0E12">216.83</text>
+<text x="380" y="417" text-anchor="end" font-size="15" font-weight="400" fill="#485362">226.61</text>
+<path d="M20 447L380 447" fill="none" stroke="#0A0E1429" stroke-width="1"/>
+<text x="20" y="471" text-anchor="start" font-size="13" font-weight="400" fill="#485362">Bar = median. Line ends at p90.</text>
+<text x="20" y="489" text-anchor="start" font-size="13" font-weight="400" fill="#485362">640 × 640  ·  Batch 1  ·  512 calls per row</text>
+<text x="20" y="507" text-anchor="start" font-size="13" font-weight="400" fill="#485362">FP32  ·  FOLO Rust  ·  YOLO26 PyTorch</text>
+<g transform="translate(340.67 478.67) scale(0.19)">
+<path d="M10 91V47H0V31H10V28C10 10 21 1 39 1H50L45 17H39C31 17 28 21 28 28V31H44L39 47H28V91ZM75 29a32 32 0 1 0 0 64 32 32 0 1 0 0-64ZM75 46a14 15 0 1 1 0 30 14 15 0 1 1 0-30ZM116 6 134 0V91H116Z" fill="#0C0E12" fill-rule="evenodd"/>
+<path d="M177 29H175A32 32 0 1 0 207 61V59H189V61A14 15 0 1 1 175 46H177ZM197 29a10 10 0 1 0 0 20 10 10 0 1 0 0-20Z" fill="#679400"/></g>
+</svg>

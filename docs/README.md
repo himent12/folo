@@ -69,11 +69,12 @@ Read [ARCHITECTURE](ARCHITECTURE.md) first: it is the map the others hang from.
 
 | doc | what it answers |
 |---|---|
-| [BENCHMARKS](BENCHMARKS.md) | How fast and how accurate is FOLO against Ultralytics on one machine, measured how? |
+| [BENCHMARKS](BENCHMARKS.md) | Compare the released FOLO and YOLO26 detectors by COCO accuracy, prediction latency, download size and compute. Includes raw timings and reproduction steps. |
 
-FOLO's speed numbers come from `cargo bench` (the benches live in `crates/<crate>/benches`); the Ultralytics
-baselines and the accuracy harnesses are Python scripts in [bench/](../bench/README.md). [BENCH](BENCH.md) is a
-different thing: vision benchmarks that grade models on your own images.
+The [predictor benchmark](../bench/baselines/README.md#matched-prediction-latency) times the Rust and
+Python predictors on identical photos. The other [measurement scripts](../bench/README.md) cover
+accuracy, training and export. Use `cargo bench` for individual Rust operations or [vision benchmarks](BENCH.md)
+to grade models on your own images.
 
 ## Contribute and release
 
