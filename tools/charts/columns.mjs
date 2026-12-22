@@ -66,8 +66,7 @@ function narrowGroups(g, { groups, series, ticks, format, notes }, key) {
       const mid = y + 27 + i * 31;
       const width = x(value) - left;
       text(pad, mid + 5, s.label, 13, g.ink, 500);
-      rect(left, mid - 8, width, 16, key(s), 2);
-      if (s.kind === 'earlier' && width > 3) rect(left + 1.5, mid - 6.5, width - 3, 13, g.paper, 1);
+      rect(left, mid - 8, width, 16, key(s), 2, s.kind === 'earlier');
       text(right, mid + 5, format(value), 14, g.ink, 600, 'end');
     });
     y += 49 + series.length * 31;
@@ -88,7 +87,8 @@ export function release(opts, { rows }) {
       : 'Average precision (AP) ↑   ·   5,000 val2017 images   ·   One pass at 640 × 640',
     desc: groups
       .map(
-        (g) => `${g.label} AP for models, models-v2, models-v2 with edges and YOLO26 NMS: ${g.values.join(', ')}.`,
+        (g) =>
+          `${g.label} AP for models, models-v2, models-v2 with edges and YOLO26 NMS: ${g.values.map((v) => v.toFixed(2)).join(', ')}.`,
       )
       .join(' '),
     groups,

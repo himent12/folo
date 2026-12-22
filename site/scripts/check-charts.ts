@@ -26,10 +26,16 @@ try {
         svg.style.fontFamily = family;
         svg.getBoundingClientRect();
         await document.fonts.ready;
-        const labels = [...svg.querySelectorAll('text, g')].map((node) => ({
+        const labels = [...svg.querySelectorAll('text, g[transform]')].map((node) => ({
           label: node.textContent?.trim() || 'wordmark',
           box: node.getBoundingClientRect(),
         }));
+        // Check text against filled marks too. The panel, patterns and wordmark paths
+        // are decoration, and two measured points can legitimately coincide.
+        const panel = svg.querySelector(':scope > rect');
+        const marks = [...svg.querySelectorAll('rect, circle, path[fill]:not([fill="none"])')]
+          .filter((node) => node !== panel && !node.closest('defs, g[transform]'))
+          .map((node) => ({ label: node.localName, box: node.getBoundingClientRect() }));
         for (const [i, { label, box }] of labels.entries()) {
           if (
             box.left < bounds.left ||
@@ -39,7 +45,7 @@ try {
           ) {
             problems.push(`${family} clips “${label}”`);
           }
-          for (const other of labels.slice(i + 1)) {
+          for (const other of labels.slice(i + 1).concat(marks)) {
             const b = other.box;
             const dx = Math.min(box.right, b.right) - Math.max(box.left, b.left);
             const dy = Math.min(box.bottom, b.bottom) - Math.max(box.top, b.top);

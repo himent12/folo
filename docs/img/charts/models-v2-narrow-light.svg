@@ -1,7 +1,7 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="400" height="499" viewBox="0 0 400 499" role="img" aria-labelledby="title desc" font-family="Geist, system-ui, -apple-system, 'Segoe UI', sans-serif" style="font-variant-numeric:tabular-nums">
+<svg xmlns="http://www.w3.org/2000/svg" width="400" height="517" viewBox="0 0 400 517" role="img" aria-labelledby="title desc" font-family="Geist, system-ui, -apple-system, 'Segoe UI', sans-serif" style="font-variant-numeric:tabular-nums">
 <title id="title">Accuracy vs. download size</title>
-<desc id="desc">COCO val2017  ·  5,000 images  ·  640 × 640 folo-n scores 40.36 AP at 1.80 MB. YOLO26n scores 40.89 AP at 5.54 MB. folo-s scores 45.73 AP at 4.93 MB. YOLO26s scores 48.50 AP at 20.42 MB. FOLO models-v2 with edge refinement YOLO26 with NMS  ·  File sizes on disk</desc>
-<rect x=".5" y=".5" width="399" height="498" rx="12" fill="#FFFFFF" stroke="#15223922"/>
+<desc id="desc">COCO val2017  ·  5,000 images  ·  640 × 640 folo-n scores 40.36 AP at 1.80 MB. YOLO26n scores 40.89 AP at 5.54 MB. folo-s scores 45.73 AP at 4.93 MB. YOLO26s scores 48.50 AP at 20.42 MB. FOLO models-v2 with edge refinement YOLO26 with NMS · Training budgets differ. FOLO files expand in memory.</desc>
+<rect x=".5" y=".5" width="399" height="516" rx="12" fill="#FFFFFF" stroke="#15223922"/>
 <text x="20" y="36" text-anchor="start" font-size="22" font-weight="600" fill="#0C0E12" letter-spacing="-0.02em">Accuracy vs. download size</text>
 <text x="20" y="60" text-anchor="start" font-size="14" font-weight="400" fill="#485362">COCO val2017  ·  5,000 images  ·  640 × 640</text>
 <text x="20" y="93" text-anchor="start" font-size="13" font-weight="500" fill="#485362">AP ↑</text>
@@ -47,8 +47,9 @@
 <text x="334.27" y="161.71" text-anchor="end" font-size="15" font-weight="400" fill="#485362" stroke="#FFFFFF" stroke-width="5" paint-order="stroke">48.50 AP · 20.42 MB</text>
 <path d="M20 436L380 436" fill="none" stroke="#0A0E1429" stroke-width="1"/>
 <text x="20" y="460" text-anchor="start" font-size="13" font-weight="400" fill="#485362">FOLO models-v2 with edge refinement</text>
-<text x="20" y="478" text-anchor="start" font-size="13" font-weight="400" fill="#485362">YOLO26 with NMS  ·  File sizes on disk</text>
-<g transform="translate(340.67 458.67) scale(0.19)">
+<text x="20" y="478" text-anchor="start" font-size="13" font-weight="400" fill="#485362">YOLO26 with NMS · Training budgets differ.</text>
+<text x="20" y="496" text-anchor="start" font-size="13" font-weight="400" fill="#485362">FOLO files expand in memory.</text>
+<g transform="translate(340.67 467.67) scale(0.19)">
 <path d="M10 91V47H0V31H10V28C10 10 21 1 39 1H50L45 17H39C31 17 28 21 28 28V31H44L39 47H28V91ZM75 29a32 32 0 1 0 0 64 32 32 0 1 0 0-64ZM75 46a14 15 0 1 1 0 30 14 15 0 1 1 0-30ZM116 6 134 0V91H116Z" fill="#0C0E12" fill-rule="evenodd"/>
 <path d="M177 29H175A32 32 0 1 0 207 61V59H189V61A14 15 0 1 1 175 46H177ZM197 29a10 10 0 1 0 0 20 10 10 0 1 0 0-20Z" fill="#679400"/></g>
 </svg>

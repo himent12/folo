@@ -39,7 +39,7 @@ export function latency(opts, { measurements, precision, batch }) {
   });
   const { text, line, rect, pad, right, top, tick } = g;
   const left = narrow ? 132 : 219,
-    end = right - (narrow ? 116 : 183);
+    end = right - (narrow ? 128 : 183);
   const medianCol = right - (narrow ? 56 : 92);
   const row = narrow ? 35 : 40,
     gap = narrow ? 36 : 42;

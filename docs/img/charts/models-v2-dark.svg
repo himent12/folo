@@ -1,7 +1,7 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="800" height="562" viewBox="0 0 800 562" role="img" aria-labelledby="title desc" font-family="Geist, system-ui, -apple-system, 'Segoe UI', sans-serif" style="font-variant-numeric:tabular-nums">
+<svg xmlns="http://www.w3.org/2000/svg" width="800" height="582" viewBox="0 0 800 582" role="img" aria-labelledby="title desc" font-family="Geist, system-ui, -apple-system, 'Segoe UI', sans-serif" style="font-variant-numeric:tabular-nums">
 <title id="title">Accuracy vs. download size</title>
-<desc id="desc">COCO val2017   ·   5,000 images   ·   One pass at 640 × 640   ·   FP32 folo-n scores 40.36 AP at 1.80 MB. YOLO26n scores 40.89 AP at 5.54 MB. folo-s scores 45.73 AP at 4.93 MB. YOLO26s scores 48.50 AP at 20.42 MB. FOLO models-v2 with edge refinement   ·   YOLO26 with NMS File sizes include packaging. Both FOLO models expand in memory.</desc>
-<rect x=".5" y=".5" width="799" height="561" rx="12" fill="#14171C" stroke="#FFFFFF1F"/>
+<desc id="desc">COCO val2017   ·   5,000 images   ·   One pass at 640 × 640   ·   FP32 folo-n scores 40.36 AP at 1.80 MB. YOLO26n scores 40.89 AP at 5.54 MB. folo-s scores 45.73 AP at 4.93 MB. YOLO26s scores 48.50 AP at 20.42 MB. FOLO models-v2 with edge refinement   ·   YOLO26 with NMS File sizes include packaging. Both FOLO models expand in memory. FOLO trained on COCO alone. YOLO26 used Objects365 pretraining.</desc>
+<rect x=".5" y=".5" width="799" height="581" rx="12" fill="#14171C" stroke="#FFFFFF1F"/>
 <text x="36" y="51" text-anchor="start" font-size="30" font-weight="600" fill="#F2F4F7" letter-spacing="-0.02em">Accuracy vs. download size</text>
 <text x="36" y="80" text-anchor="start" font-size="17" font-weight="400" fill="#B6BDC8">COCO val2017   ·   5,000 images   ·   One pass at 640 × 640   ·   FP32</text>
 <text x="36" y="115" text-anchor="start" font-size="15" font-weight="500" fill="#B6BDC8">AP ↑</text>
@@ -48,7 +48,8 @@
 <path d="M36 484L764 484" fill="none" stroke="#FFFFFF2B" stroke-width="1"/>
 <text x="36" y="515" text-anchor="start" font-size="15" font-weight="400" fill="#B6BDC8">FOLO models-v2 with edge refinement   ·   YOLO26 with NMS</text>
 <text x="36" y="535" text-anchor="start" font-size="15" font-weight="400" fill="#B6BDC8">File sizes include packaging. Both FOLO models expand in memory.</text>
-<g transform="translate(708.11 510.45) scale(0.27)">
+<text x="36" y="555" text-anchor="start" font-size="15" font-weight="400" fill="#B6BDC8">FOLO trained on COCO alone. YOLO26 used Objects365 pretraining.</text>
+<g transform="translate(708.11 520.45) scale(0.27)">
 <path d="M10 91V47H0V31H10V28C10 10 21 1 39 1H50L45 17H39C31 17 28 21 28 28V31H44L39 47H28V91ZM75 29a32 32 0 1 0 0 64 32 32 0 1 0 0-64ZM75 46a14 15 0 1 1 0 30 14 15 0 1 1 0-30ZM116 6 134 0V91H116Z" fill="#F2F4F7" fill-rule="evenodd"/>
 <path d="M177 29H175A32 32 0 1 0 207 61V59H189V61A14 15 0 1 1 175 46H177ZM197 29a10 10 0 1 0 0 20 10 10 0 1 0 0-20Z" fill="#C5F82A"/></g>
 </svg>

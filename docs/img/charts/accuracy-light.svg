@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="800" height="534" viewBox="0 0 800 534" role="img" aria-labelledby="title desc" font-family="Geist, system-ui, -apple-system, 'Segoe UI', sans-serif" style="font-variant-numeric:tabular-nums">
 <title id="title">COCO detection accuracy</title>
-<desc id="desc">Average precision (AP) ↑   ·   5,000 val2017 images   ·   One pass at 640 × 640 Nano AP for models, models-v2, models-v2 with edges and YOLO26 NMS: 38.66, 40.14, 40.36, 40.89. Small AP for models, models-v2, models-v2 with edges and YOLO26 NMS: 43.56, 45.58, 45.73, 48.5. FOLO trained on COCO alone. YOLO26 used Objects365 pretraining. All scores use FP32 and the same COCO evaluator.</desc>
+<desc id="desc">Average precision (AP) ↑   ·   5,000 val2017 images   ·   One pass at 640 × 640 Nano AP for models, models-v2, models-v2 with edges and YOLO26 NMS: 38.66, 40.14, 40.36, 40.89. Small AP for models, models-v2, models-v2 with edges and YOLO26 NMS: 43.56, 45.58, 45.73, 48.50. FOLO trained on COCO alone. YOLO26 used Objects365 pretraining. All scores use FP32 and the same COCO evaluator.</desc>
 <rect x=".5" y=".5" width="799" height="533" rx="12" fill="#FFFFFF" stroke="#15223922"/>
 <text x="36" y="51" text-anchor="start" font-size="30" font-weight="600" fill="#0C0E12" letter-spacing="-0.02em">COCO detection accuracy</text>
 <text x="36" y="80" text-anchor="start" font-size="17" font-weight="400" fill="#485362">Average precision (AP) ↑   ·   5,000 val2017 images   ·   One pass at 640 × 640</text>

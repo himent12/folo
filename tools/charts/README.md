@@ -36,7 +36,7 @@ measurement settings and limitations travel with each chart.
 | File | Responsibility |
 |---|---|
 | [data.json](data.json) | Model specifications and scores, solver throughput, forecast and training curves, fine-tuning spreads and historical runs |
-| [records.mjs](records.mjs) | Check the model selector, scores, costs, forecast horizons, solver throughput and three-seed ranges against source tables. Verify historical thread and memory comparisons against raw runs and recompute latency summaries from all 4,096 calls |
+| [records.mjs](records.mjs) | Check the model selector, both releases, costs, forecast horizons, solver throughput, dataset sizes and per-model seed ranges. Verify historical CPU, GPU, trainer and memory comparisons against raw runs and recompute latency summaries from all 4,096 calls |
 | [render.mjs](render.mjs) | Build the figure set and check for missing, stale or unexpected files |
 | [lib.mjs](lib.mjs) | SVG elements, scales, [tokens](../../design/tokens.json), [wordmark](../../design/artwork.json) and text alternatives |
 | [columns.mjs](columns.mjs) | Grouped bars from a shared zero baseline for COCO scores and rollout throughput |

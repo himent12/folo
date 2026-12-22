@@ -56,10 +56,15 @@ export function downloads(opts, { rows }) {
   return g.finish(
     bottom + 74,
     tiny
-      ? ['FOLO models-v2 with edge refinement', 'YOLO26 with NMS  ·  File sizes on disk']
+      ? [
+          'FOLO models-v2 with edge refinement',
+          'YOLO26 with NMS · Training budgets differ.',
+          'FOLO files expand in memory.',
+        ]
       : [
           'FOLO models-v2 with edge refinement   ·   YOLO26 with NMS',
           'File sizes include packaging. Both FOLO models expand in memory.',
+          'FOLO trained on COCO alone. YOLO26 used Objects365 pretraining.',
         ],
   );
 }

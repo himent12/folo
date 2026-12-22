@@ -92,15 +92,37 @@ function narrowSpeedups(g, rows, values) {
   ]);
 }
 
+// Ten points per row, centered around the two means and bounded above by 100 AP.
+function intervalPlot(g, row, origin, start, end, step) {
+  const low = Math.min(90, Math.floor((row.values[0] + row.values[1]) / 2) - 5);
+  const x = scale(low, low + 10, start, end);
+  for (const v of [low, low + 5, low + 10]) {
+    g.line(x(v), origin - 8, x(v), origin + step + 8, g.axis);
+    g.text(x(v), origin + step + 28, v, g.narrow ? 12 : 14, g.muted, 400, 'middle');
+  }
+  row.values.forEach((mean, j) => {
+    const [a, b] = row.ranges[j];
+    if (mean < a || mean > b || a < low || b > low + 10) throw new Error('Check seed ranges and scale');
+    const y = origin + j * step;
+    const ink = j ? g.context : g.series[0];
+    g.line(x(a), y, x(b), y, ink, 4);
+    for (const cap of [a, b]) g.line(x(cap), y - 6, x(cap), y + 6, ink, 2);
+    g.point(x(mean), y, 5, ink, j, g.paper, 1.5);
+  });
+}
+
+const seedRange = (range) => range.map((v) => v.toFixed(1)).join('–');
+
 export function transfer(opts, { rows }) {
   const g = figure(opts, {
     title: 'Fine-tuning on small datasets',
     subtitle: opts.narrow
       ? 'Mean AP ↑  ·  Three seeds  ·  100 epochs  ·  640 px'
-      : 'Mean AP ↑   ·   Three seeds   ·   100 epochs   ·   640 × 640   ·   December 2026',
+      : 'Mean AP ↑   ·   Three seeds   ·   100 epochs   ·   640 × 640',
     desc: rows
       .map(
-        (r) => `${r.label}: ${r.values.map((v, i) => `${v.toFixed(2)} (${r.ranges[i].join('–')})`).join(' vs ')}.`,
+        (r) =>
+          `${r.label}: ${r.values.map((v, i) => `${v.toFixed(2)} (${seedRange(r.ranges[i])})`).join(' vs ')}.`,
       )
       .join(' '),
   });
@@ -118,52 +140,45 @@ export function transfer(opts, { rows }) {
     line(pad, cy - 44, right, cy - 44, g.axis);
     text(pad, cy - 2, r.label, 17, g.ink, 500);
     text(pad, cy + 20, `${r.train} training images`, 15, g.secondary);
-    // Each plot spans ten AP points, labelled at both ends. The intervals retain the reported precision.
-    const low = Math.min(90, Math.floor((r.values[0] + r.values[1]) / 2) - 5);
-    const x = scale(low, low + 10, 260, 444);
-    for (const v of [low, low + 5, low + 10]) {
-      line(x(v), cy - 27, x(v), cy + 11, g.axis);
-      text(x(v), cy + 31, v, 14, g.muted, 400, 'middle');
-    }
+    intervalPlot(g, r, cy - 19, 260, 444, 22);
     r.values.forEach((v, j) => {
-      const y = cy + (j ? 3 : -19),
-        ink = j ? g.context : g.series[0],
-        cx = 532 + j * 146;
-      const [a, b] = r.ranges[j];
-      if (v < a || v > b) throw new Error('Mean outside seed range');
-      line(x(a), y, x(b), y, ink, 4);
-      for (const cap of [a, b]) line(x(cap), y - 6, x(cap), y + 6, ink, 2);
-      g.point(x(v), y, 5, ink, j, g.paper, 1.5);
+      const cx = 532 + j * 146;
       text(cx, cy, v.toFixed(2), 21, j ? g.ink : g.labels[0], 600, 'middle');
-      text(cx, cy + 23, `${a.toFixed(1)}–${b.toFixed(1)}`, 15, g.secondary, 400, 'middle');
+      text(cx, cy + 23, seedRange(r.ranges[j]), 15, g.secondary, 400, 'middle');
     });
   });
   return g.finish(header + rows.length * 92 + 17, [
     'Each row spans 10 AP points. Lines show the lowest and highest of three seeds.',
-    'FOLO used the RTX 4080 SUPER. YOLO26 used the archived A40 runs.',
+    'FOLO started from folo-s-coco on an RTX 4080 SUPER in December 2026.',
+    'YOLO26s uses archived A40 measurements from November 2026.',
   ]);
 }
 
 function narrowTransfer(g, rows) {
-  const { pad, right, top, line, text, point } = g;
+  const { pad, right, top, line, text } = g;
+  const height = 120;
   text(pad, top + 8, 'Dataset', 13, g.secondary, 500);
-  text(239, top + 8, 'Mean', 13, g.secondary, 500, 'end');
+  text(266, top + 8, 'Mean', 13, g.secondary, 500, 'end');
   text(right, top + 8, 'Seed range', 13, g.secondary, 500, 'end');
   rows.forEach((r, i) => {
-    const y = top + 45 + i * 105;
+    const y = top + 45 + i * height;
     line(pad, y - 21, right, y - 21, g.axis);
     text(pad, y, r.label, 15, g.ink, 600);
     text(right, y, r.train + ' images', 13, g.secondary, 400, 'end');
+    intervalPlot(g, r, y + 24, 112, 202, 26);
     r.values.forEach((v, j) => {
-      const ink = j ? g.ink : g.labels[0],
-        ty = y + 28 + j * 27;
-      point(pad + 6, ty - 5, 5, j ? g.context : g.series[0], j);
-      text(pad + 20, ty, j ? 'YOLO26s' : 'folo-s', 14, ink, 500);
-      text(239, ty, v.toFixed(2), 16, ink, 600, 'end');
-      text(right, ty, r.ranges[j].map((n) => n.toFixed(1)).join('–'), 15, g.secondary, 400, 'end');
+      const ink = j ? g.ink : g.labels[0];
+      const ty = y + 29 + j * 26;
+      text(pad, ty, j ? 'YOLO26s' : 'folo-s', 14, ink, 500);
+      text(266, ty, v.toFixed(2), 16, ink, 600, 'end');
+      text(right, ty, seedRange(r.ranges[j]), 15, g.secondary, 400, 'end');
     });
   });
-  return g.finish(top + rows.length * 105 + 24, ['FOLO on RTX 4080 SUPER', 'YOLO26 on A40  ·  December 2026']);
+  return g.finish(top + rows.length * height + 24, [
+    '10 AP points per row · Min to max',
+    'folo-s-coco · RTX 4080 SUPER · Dec 2026',
+    'YOLO26s · Archived A40 runs · Nov 2026',
+  ]);
 }
 
 export function trainingCosts(opts, { throughput, memory }) {
@@ -224,7 +239,7 @@ function narrowCosts(g, throughput, memory) {
   });
   [...throughput, ...memory].forEach((r, i) => {
     const rate = i < throughput.length;
-    const y = top + 65 + i * 72 + (rate ? 0 : 40);
+    const y = top + 65 + i * 75 + (rate ? 0 : 40);
     const len = scale(0, rate ? 650 : 5000, 0, 222);
     if (i === 0 || i === throughput.length) {
       line(pad, y - 44, right, y - 44, g.axis);
@@ -232,11 +247,11 @@ function narrowCosts(g, throughput, memory) {
     }
     text(pad, y, r.label.replace('f32', 'FP32'), 14, g.ink, 500);
     r.values.forEach((v, j) => {
-      rect(pad, y + 10 + j * 18, len(v), 11, j ? g.context : g.series[0], 2);
-      text(right, y + 21 + j * 18, v.toLocaleString('en-US'), 14, j ? g.ink : g.labels[0], 600, 'end');
+      rect(pad, y + 10 + j * 21, len(v), 11, j ? g.context : g.series[0], 2);
+      text(right, y + 21 + j * 21, v.toLocaleString('en-US'), 14, j ? g.ink : g.labels[0], 600, 'end');
     });
   });
-  return g.finish(top + 95 + (throughput.length + memory.length) * 72, [
+  return g.finish(top + 95 + (throughput.length + memory.length) * 75, [
     '640 × 640  ·  November 2026',
     'Trainer includes loading and mosaic.',
     'YOLO26 could use TF32 in FP32 runs.',

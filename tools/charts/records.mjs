@@ -52,6 +52,11 @@ for (const row of rows) {
 // Keep the charts with their own experiments. Several earlier runs used the same model names.
 const markdown = (path) =>
   readFileSync(new URL('../../' + path, import.meta.url), 'utf8').replaceAll('\r\n', '\n');
+const campaign = markdown('docs/notes/coco-superkd-campaign.md').split('\n');
+for (const { model, previous } of rows.filter((row) => row.edges)) {
+  const entry = campaign.find((line) => line.startsWith('| `' + model + '` (published) |'));
+  equal(entry?.split('|')[6].trim(), previous.toFixed(2), model + ': previous release AP');
+}
 const world = markdown('docs/WORLD.md').split('\n');
 for (const row of data.world_rollout.rows) {
   for (const [i, precision] of ['FP16', 'FP32'].entries()) {
@@ -129,6 +134,12 @@ for (const [size, threads] of [
     equal(pair[1], Math.round(step.throughput_images_per_s));
     if (size === 'n') {
       equal(data.training.throughput[i].values, pair);
+      // End-to-end throughput uses epoch 2 wall time, not the median steady batch.
+      const wall = original.train
+        .filter((r) => r.model === model && r.amp === amp && r.batch === 16 && r.workers === 8)
+        .map((r) => r.epochs[1].images_per_s);
+      equal(wall.length, 3);
+      equal(data.training.throughput[i + 2].values[1], Math.round(Math.max(...wall)), 'whole trainer');
       equal(data.training.memory[i].values[1], step.max_memory_allocated_mib);
     }
   }

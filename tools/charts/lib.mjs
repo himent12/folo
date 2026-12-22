@@ -39,10 +39,10 @@ export function figure({ mode, narrow = false }, { title, subtitle, desc }) {
     out.push(
       `<path d="M${n(x1)} ${n(y1)}L${n(x2)} ${n(y2)}" fill="none" stroke="${stroke}" stroke-width="${width}"${dash ? ` stroke-dasharray="${dash}"` : ''}/>`,
     );
-  const rect = (x, y, width, height, fill, radius = 0) => {
+  const rect = (x, y, width, height, fill, radius = 0, edge = false) => {
     if (width < 0 || height < 0) throw new Error(`${title}: negative rectangle size`);
     out.push(
-      `<rect x="${n(x)}" y="${n(y)}" width="${n(width)}" height="${n(height)}" rx="${radius}" fill="${fill}"/>`,
+      `<rect x="${n(x)}" y="${n(y)}" width="${n(width)}" height="${n(height)}" rx="${radius}" fill="${fill}"${edge ? ` fill-opacity=".22" stroke="${fill}" stroke-width="1.5"` : ''}/>`,
     );
   };
   const point = (x, y, r, fill, shape = 0, stroke = c.bg.panel, sw = 2) => {
