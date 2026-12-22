@@ -3,7 +3,7 @@ name: site
 # type-checks it and fails on a broken link, anchor or image; `npm run build` builds it (the same checks again).
 # It runs for every pull request, whatever it touches: the Markdown links to files all over the repository, and a
 # link to a file that was deleted or renamed is a broken link. It also checks that the charts in docs/img/charts
-# are what their data gives. It takes about 20 seconds.
+# match the source records. Chrome checks the rendered labels and the interactive comparison.
 on:
   pull_request:
   push:
@@ -34,3 +34,19 @@ jobs:
         run: node tools/charts/render.mjs --check
       - working-directory: site
         run: npm ci && npm run check && npm run build
+      - name: Check chart layouts, selections and downloads
+        working-directory: site
+        shell: bash
+        run: |
+          if [[ "$RUNNER_ENVIRONMENT" == "self-hosted" ]] && ! command -v google-chrome >/dev/null; then
+            echo "::notice::No Chrome on this self-hosted runner. Skipping browser checks."
+            exit 0
+          fi
+          npm run check:charts && npm run check:detectors
+      - name: Package the offline detector comparison
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: actions/upload-artifact@v4
+        with:
+          name: folo-detectors
+          path: site/dist/folo-detectors.html
+          if-no-files-found: error

@@ -109,6 +109,7 @@ Fastest path for an agent:
   [Prediction latency](docs/BENCHMARKS.md#prediction-latency) covers 512 batch-one calls per setting on
   one pinned performance core of an Intel Core i7-14700KF, including optional edge refinement and both YOLO26 heads.
   [GPU results](docs/BENCHMARKS.md#gpu-results) separate current FOLO timings from the earlier T4 comparisons.
+  [Compare detectors offline](site/README.md#compare-detectors-offline) with the docs site's interactive plot, sortable metrics and CSV export.
   [Reproduction steps and timing records](bench/baselines/README.md#matched-prediction-latency) accompany the
   [chart data and generator](tools/charts/README.md). Earlier CPU, training and memory measurements and
   [fine-tuning results](docs/BENCHMARKS.md#fine-tuning-on-small-datasets) use older weights.

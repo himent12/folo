@@ -6,9 +6,10 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
-    "build": "vite build",
+    "build": "vite build && node scripts/standalone.ts",
     "preview": "vite preview",
     "check": "tsc -p tsconfig.json && node scripts/check.ts",
+    "check:detectors": "node scripts/check-detectors.ts",
     "check:charts": "node scripts/check-charts.ts",
     "shoot": "node scripts/shoot.ts"
   },

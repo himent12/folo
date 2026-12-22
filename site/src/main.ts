@@ -77,6 +77,14 @@ addEventListener('storage', (e) => {
 });
 syncTheme();
 
+// Leave the source picture visible if the optional comparison cannot load.
+const comparison = $<HTMLImageElement>('img[data-detectors]');
+if (comparison) {
+  import('./detectors.ts').then(({ compare }) => compare(comparison, import.meta.env.PROD ? root + 'folo-detectors.html' : undefined)).catch(error => {
+    console.warn('Displaying the static benchmark chart.', error);
+  });
+}
+
 // Mobile navigation drawer.
 const navBtn = $<HTMLButtonElement>('.nav-toggle'), scrim = $<HTMLElement>('.scrim'), sidebar = $<HTMLElement>('#sidebar');
 const desktopNav = matchMedia('(min-width: 960px)'), navInertTargets = $$<HTMLElement>('.skip, #main, .topbar > :not(.nav-toggle)');

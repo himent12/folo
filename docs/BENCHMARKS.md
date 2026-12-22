@@ -31,6 +31,11 @@ YOLO26n fits in a similar download at 5.54 MB and scores 40.89 AP. Small needs a
   </picture>
 </p>
 
+On the [docs site](../site/README.md#compare-detectors-offline), use the menus to compare
+any score below against download size, parameter count, computation or CPU latency.
+Select a model name to see differences from that model. The SVG captures the selected plot and its values.
+The CSV includes every metric for the four displayed configurations. Choose **Save an offline copy (HTML)** on the built site to keep an interactive copy.
+
 ### One pass at 640 pixels
 
 Nano improved from 38.66 to **40.14 AP** and Small from 43.56 to **45.58 AP** over the
