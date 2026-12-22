@@ -1,18 +1,20 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="800" height="534" viewBox="0 0 800 534" role="img" aria-labelledby="title desc" font-family="Geist, system-ui, -apple-system, 'Segoe UI', sans-serif" style="font-variant-numeric:tabular-nums;max-width:100%;height:auto">
+<svg xmlns="http://www.w3.org/2000/svg" width="800" height="557" viewBox="0 0 800 557" role="img" aria-labelledby="title desc" font-family="Geist, system-ui, -apple-system, 'Segoe UI', sans-serif" style="font-variant-numeric:tabular-nums;max-width:100%;height:auto">
 <title id="title">COCO detection accuracy</title>
-<desc id="desc">Average precision (AP) ↑   ·   5,000 val2017 images   ·   One pass at 640 × 640 Nano AP for models, models-v2, models-v2 with edges and YOLO26 NMS: 38.66, 40.14, 40.36, 40.89. Small AP for models, models-v2, models-v2 with edges and YOLO26 NMS: 43.56, 45.58, 45.73, 48.50. FOLO trained on COCO alone. YOLO26 used Objects365 pretraining. All scores use FP32 and the same COCO evaluator.</desc>
-<rect x=".5" y=".5" width="799" height="533" rx="12" fill="#14171C" stroke="#FFFFFF1F"/>
+<desc id="desc">Average precision (AP) ↑   ·   5,000 val2017 images   ·   One pass at 640 × 640 Nano AP for prior FOLO, v2, v2 with edges, YOLO26 end-to-end and YOLO26 NMS in order — 38.66, 40.14, 40.36, 40.28, 40.89. Small AP for prior FOLO, v2, v2 with edges, YOLO26 end-to-end and YOLO26 NMS in order — 43.56, 45.58, 45.73, 47.73, 48.50. FOLO trained on COCO alone. YOLO26 used Objects365 pretraining. YOLO26 defaults to end-to-end (E2E). FOLO edge refinement is optional.</desc>
+<rect x=".5" y=".5" width="799" height="556" rx="12" fill="#14171C" stroke="#FFFFFF1F"/>
 <text x="36" y="51" text-anchor="start" font-size="30" font-weight="600" fill="#F2F4F7" letter-spacing="-0.02em">COCO detection accuracy</text>
 <text x="36" y="80" text-anchor="start" font-size="17" font-weight="400" fill="#B6BDC8">Average precision (AP) ↑   ·   5,000 val2017 images   ·   One pass at 640 × 640</text>
 <defs><pattern id="extra" patternUnits="userSpaceOnUse" width="6" height="6" patternTransform="rotate(35)"><rect width="6" height="6" fill="#5CC8FF"/><path d="M0 0V6" stroke="#14171C" stroke-opacity=".6" stroke-width="3"/></pattern></defs>
 <path d="M36 111V99.33q0 -2.33 2.33 -2.33h9.33q2.33 0 2.33 2.33V111Z" fill="#5CC8FF" fill-opacity=".22" stroke="#5CC8FF" stroke-width="1.5"/>
 <text x="57" y="109" text-anchor="start" font-size="16" font-weight="500" fill="#F2F4F7">Prior FOLO</text>
-<rect x="218" y="97" width="14" height="14" rx="2" fill="#5CC8FF"/>
-<text x="239" y="109" text-anchor="start" font-size="16" font-weight="500" fill="#F2F4F7">FOLO models-v2</text>
-<rect x="400" y="97" width="14" height="14" rx="2" fill="url(#extra)"/>
-<text x="421" y="109" text-anchor="start" font-size="16" font-weight="500" fill="#F2F4F7">v2 + edges</text>
-<rect x="582" y="97" width="14" height="14" rx="2" fill="#6B737F"/>
-<text x="603" y="109" text-anchor="start" font-size="16" font-weight="500" fill="#F2F4F7">YOLO26 NMS</text>
+<rect x="181.6" y="97" width="14" height="14" rx="2" fill="#5CC8FF"/>
+<text x="202.6" y="109" text-anchor="start" font-size="16" font-weight="500" fill="#F2F4F7">FOLO v2</text>
+<rect x="327.2" y="97" width="14" height="14" rx="2" fill="url(#extra)"/>
+<text x="348.2" y="109" text-anchor="start" font-size="16" font-weight="500" fill="#F2F4F7">v2 + edges</text>
+<rect x="472.8" y="97" width="14" height="14" rx="2" fill="#6B737F"/>
+<text x="493.8" y="109" text-anchor="start" font-size="16" font-weight="500" fill="#F2F4F7">YOLO26 E2E</text>
+<path d="M618.4 111V99.33q0 -2.33 2.33 -2.33h9.33q2.33 0 2.33 2.33V111Z" fill="#6B737F" fill-opacity=".22" stroke="#6B737F" stroke-width="1.5"/>
+<text x="639.4" y="109" text-anchor="start" font-size="16" font-weight="500" fill="#F2F4F7">YOLO26 NMS</text>
 <path d="M81 396L764 396" fill="none" stroke="#FFFFFF2B" stroke-width="1"/>
 <text x="69" y="401" text-anchor="end" font-size="15" font-weight="400" fill="#939CAA">0</text>
 <path d="M81 347.6L764 347.6" fill="none" stroke="#FFFFFF14" stroke-width="1"/>
@@ -25,28 +27,34 @@
 <text x="69" y="207.4" text-anchor="end" font-size="15" font-weight="400" fill="#939CAA">40</text>
 <path d="M81 154L764 154" fill="none" stroke="#FFFFFF14" stroke-width="1"/>
 <text x="69" y="159" text-anchor="end" font-size="15" font-weight="400" fill="#939CAA">50</text>
-<path d="M120 396V213.89q0 -5 5 -5h50.62q5 0 5 5V396Z" fill="#5CC8FF" fill-opacity=".22" stroke="#5CC8FF" stroke-width="1.5"/>
-<text x="150.31" y="198.89" text-anchor="middle" font-size="18" font-weight="600" fill="#F2F4F7">38.66</text>
-<path d="M187.63 396V206.72q0 -5 5 -5h50.62q5 0 5 5V396Z" fill="#5CC8FF"/>
-<text x="217.94" y="191.72" text-anchor="middle" font-size="18" font-weight="600" fill="#F2F4F7">40.14</text>
-<path d="M255.25 396V205.66q0 -5 5 -5h50.62q5 0 5 5V396Z" fill="url(#extra)"/>
-<text x="285.56" y="190.66" text-anchor="middle" font-size="18" font-weight="600" fill="#F2F4F7">40.36</text>
-<path d="M322.87 396V203.09q0 -5 5 -5h50.62q5 0 5 5V396Z" fill="#6B737F"/>
-<text x="353.19" y="188.09" text-anchor="middle" font-size="18" font-weight="600" fill="#F2F4F7">40.89</text>
+<path d="M114.13 396V213.89q0 -5 5 -5h39.45q5 0 5 5V396Z" fill="#5CC8FF" fill-opacity=".22" stroke="#5CC8FF" stroke-width="1.5"/>
+<text x="138.86" y="198.89" text-anchor="middle" font-size="18" font-weight="600" fill="#F2F4F7">38.66</text>
+<path d="M170.58 396V206.72q0 -5 5 -5h39.45q5 0 5 5V396Z" fill="#5CC8FF"/>
+<text x="195.3" y="191.72" text-anchor="middle" font-size="18" font-weight="600" fill="#F2F4F7">40.14</text>
+<path d="M227.03 396V205.66q0 -5 5 -5h39.45q5 0 5 5V396Z" fill="url(#extra)"/>
+<text x="251.75" y="190.66" text-anchor="middle" font-size="18" font-weight="600" fill="#F2F4F7">40.36</text>
+<path d="M283.47 396V206.04q0 -5 5 -5h39.45q5 0 5 5V396Z" fill="#6B737F"/>
+<text x="308.2" y="191.04" text-anchor="middle" font-size="18" font-weight="600" fill="#F2F4F7">40.28</text>
+<path d="M339.92 396V203.09q0 -5 5 -5h39.45q5 0 5 5V396Z" fill="#6B737F" fill-opacity=".22" stroke="#6B737F" stroke-width="1.5"/>
+<text x="364.64" y="188.09" text-anchor="middle" font-size="18" font-weight="600" fill="#F2F4F7">40.89</text>
 <text x="251.75" y="429" text-anchor="middle" font-size="20" font-weight="600" fill="#F2F4F7">Nano</text>
-<path d="M461.5 396V190.17q0 -5 5 -5h50.62q5 0 5 5V396Z" fill="#5CC8FF" fill-opacity=".22" stroke="#5CC8FF" stroke-width="1.5"/>
-<text x="491.81" y="175.17" text-anchor="middle" font-size="18" font-weight="600" fill="#F2F4F7">43.56</text>
-<path d="M529.13 396V180.39q0 -5 5 -5h50.62q5 0 5 5V396Z" fill="#5CC8FF"/>
-<text x="559.44" y="165.39" text-anchor="middle" font-size="18" font-weight="600" fill="#F2F4F7">45.58</text>
-<path d="M596.75 396V179.67q0 -5 5 -5h50.62q5 0 5 5V396Z" fill="url(#extra)"/>
-<text x="627.06" y="164.67" text-anchor="middle" font-size="18" font-weight="600" fill="#F2F4F7">45.73</text>
-<path d="M664.37 396V166.26q0 -5 5 -5h50.62q5 0 5 5V396Z" fill="#6B737F"/>
-<text x="694.69" y="151.26" text-anchor="middle" font-size="18" font-weight="600" fill="#F2F4F7">48.50</text>
+<text x="251.75" y="453" text-anchor="middle" font-size="15" font-weight="400" fill="#B6BDC8">v2 + edges vs. YOLO26 E2E   +0.08 AP</text>
+<path d="M455.63 396V190.17q0 -5 5 -5h39.45q5 0 5 5V396Z" fill="#5CC8FF" fill-opacity=".22" stroke="#5CC8FF" stroke-width="1.5"/>
+<text x="480.36" y="175.17" text-anchor="middle" font-size="18" font-weight="600" fill="#F2F4F7">43.56</text>
+<path d="M512.08 396V180.39q0 -5 5 -5h39.45q5 0 5 5V396Z" fill="#5CC8FF"/>
+<text x="536.8" y="165.39" text-anchor="middle" font-size="18" font-weight="600" fill="#F2F4F7">45.58</text>
+<path d="M568.53 396V179.67q0 -5 5 -5h39.45q5 0 5 5V396Z" fill="url(#extra)"/>
+<text x="593.25" y="164.67" text-anchor="middle" font-size="18" font-weight="600" fill="#F2F4F7">45.73</text>
+<path d="M624.97 396V169.99q0 -5 5 -5h39.45q5 0 5 5V396Z" fill="#6B737F"/>
+<text x="649.7" y="154.99" text-anchor="middle" font-size="18" font-weight="600" fill="#F2F4F7">47.73</text>
+<path d="M681.42 396V166.26q0 -5 5 -5h39.45q5 0 5 5V396Z" fill="#6B737F" fill-opacity=".22" stroke="#6B737F" stroke-width="1.5"/>
+<text x="706.14" y="151.26" text-anchor="middle" font-size="18" font-weight="600" fill="#F2F4F7">48.50</text>
 <text x="593.25" y="429" text-anchor="middle" font-size="20" font-weight="600" fill="#F2F4F7">Small</text>
-<path d="M36 456L764 456" fill="none" stroke="#FFFFFF2B" stroke-width="1"/>
-<text x="36" y="487" text-anchor="start" font-size="15" font-weight="400" fill="#B6BDC8">FOLO trained on COCO alone. YOLO26 used Objects365 pretraining.</text>
-<text x="36" y="507" text-anchor="start" font-size="15" font-weight="400" fill="#B6BDC8">All scores use FP32 and the same COCO evaluator.</text>
-<g transform="translate(708.11 482.45) scale(0.27)">
+<text x="593.25" y="453" text-anchor="middle" font-size="15" font-weight="400" fill="#B6BDC8">v2 + edges vs. YOLO26 E2E   −2.00 AP</text>
+<path d="M36 479L764 479" fill="none" stroke="#FFFFFF2B" stroke-width="1"/>
+<text x="36" y="510" text-anchor="start" font-size="15" font-weight="400" fill="#B6BDC8">FOLO trained on COCO alone. YOLO26 used Objects365 pretraining.</text>
+<text x="36" y="530" text-anchor="start" font-size="15" font-weight="400" fill="#B6BDC8">YOLO26 defaults to end-to-end (E2E). FOLO edge refinement is optional.</text>
+<g transform="translate(708.11 505.45) scale(0.27)">
 <path d="M10 91V47H0V31H10V28C10 10 21 1 39 1H50L45 17H39C31 17 28 21 28 28V31H44L39 47H28V91ZM75 29a32 32 0 1 0 0 64 32 32 0 1 0 0-64ZM75 46a14 15 0 1 1 0 30 14 15 0 1 1 0-30ZM116 6 134 0V91H116Z" fill="#F2F4F7" fill-rule="evenodd"/>
 <path d="M177 29H175A32 32 0 1 0 207 61V59H189V61A14 15 0 1 1 175 46H177ZM197 29a10 10 0 1 0 0 20 10 10 0 1 0 0-20Z" fill="#C5F82A"/></g>
 </svg>

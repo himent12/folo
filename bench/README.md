@@ -51,7 +51,7 @@ pycocotools evaluator for pooled AP and optional breakdowns by lead time and cli
 
 | folder | the question it answers | where the results are reported |
 |---|---|---|
-| [`baselines/`](baselines/README.md) | How long do the current FOLO and YOLO26 predictors take on identical images? How fast are forward passes and training? | [Prediction latency](../docs/BENCHMARKS.md#prediction-latency) and [original measurements](../docs/BENCHMARKS.md#results) |
+| [`baselines/`](baselines/README.md) | How accurate are [both YOLO26 heads](baselines/README.md#yolo26-accuracy)? How fast are prediction, forward passes and training? | [Prediction latency](../docs/BENCHMARKS.md#prediction-latency) and [original measurements](../docs/BENCHMARKS.md#results) |
 | [`finetune/`](finetune/README.md) | Fine-tuned from their COCO weights on four small public datasets, how accurate are FOLO and YOLO26 under one scorer? | docs/BENCHMARKS.md, [Fine-tuning on small datasets](../docs/BENCHMARKS.md#fine-tuning-on-small-datasets) |
 | [`parity/`](parity/README.md) | Does FOLO's mAP match pycocotools, how far is Ultralytics' mAP from it, and does `folo export --format onnx` compute what FOLO computes? | docs/METRICS.md, [Parity with pycocotools](../docs/METRICS.md#parity-with-pycocotools) and [Differences from Ultralytics' mAP](../docs/METRICS.md#differences-from-ultralytics-map); docs/CLI.md, [ONNX export](../docs/CLI.md#onnx-export) |
 | [`trainer/`](trainer/README.md) | How long do `folo train` and `folo val` take (start-up, first epoch, sustained img/s), one build against another? | docs/BENCHMARKS.md, the hill-climb sections, e.g. [The trainer (row 10)](../docs/BENCHMARKS.md#the-trainer-row-10) |

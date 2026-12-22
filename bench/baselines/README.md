@@ -1,12 +1,15 @@
 # Detector benchmarks
 
-Use [matched prediction latency](#matched-prediction-latency) for the current FOLO and YOLO26 downloads.
+See [YOLO26 accuracy](#yolo26-accuracy) for both detector heads and
+[matched prediction latency](#matched-prediction-latency) for the current FOLO and YOLO26 downloads.
 The original Ultralytics suite measures parameters, GFLOPs, GPU forward passes, the whole predictor, CPU time,
 one training step and the whole trainer. See its [reproduction steps](../../docs/BENCHMARKS.md#reproduce),
 [Method](../../docs/BENCHMARKS.md#method) and [Results](../../docs/BENCHMARKS.md#results).
 
 | file | what it does |
 |---|---|
+| [`yolo26_coco.py`](yolo26_coco.py) | Evaluate one YOLO26 head on all 5,000 validation photos with unrounded predictions |
+| [YOLO26 COCO records](results-yolo26-coco.json) | Checkpoint and prediction digests, observed inputs, box counts and the full precision and recall metrics for all four runs |
 | [`matched_predict.py`](matched_predict.py) | Runs the [Rust worker](../../crates/folo-vision/examples/matched_predict.rs) and the Ultralytics predictor in alternating blocks |
 | [One CPU thread](results-matched-cpu1.json) | Individual prediction times, environment, file digests, round order, background CPU load and box counts |
 | [`test_matched_predict.py`](test_matched_predict.py) | Checks the rotation, recomputes the statistics and compares them with the published table without loading either framework |
@@ -19,6 +22,38 @@ one training step and the whole trainer. See its [reproduction steps](../../docs
 | [`results-colab.json`](results-colab.json) | [Matched Colab runs](../../docs/notes/colab-detection.md), with image IDs, file digests, latency summaries by round, memory, training and paired COCO differences |
 | [`test_ultralytics_bench.py`](test_ultralytics_bench.py) | CPU-only tests of the harness's bookkeeping (no torch, no GPU, no Ultralytics import) |
 | [`test_render_tables.py`](test_render_tables.py) | tests of `render_tables.py` (pure Python) |
+
+## YOLO26 accuracy
+
+The [accuracy table](../../docs/BENCHMARKS.md#one-pass-at-640-pixels) reports both heads of each
+YOLO26 checkpoint. The end-to-end head selects its own detections. The alternative head uses
+non-maximum suppression (NMS) at IoU 0.70. FOLO has [separate evaluation instructions](../../docs/BENCHMARKS.md#reproduce-the-accuracy-runs).
+
+The December 22 runs used Windows 11, an RTX 4080 SUPER, Python 3.12, PyTorch 2.11.0 with CUDA,
+torchvision, Ultralytics 8.4.198, NumPy, OpenCV, PyYAML and pycocotools 2.0.11. Set `COCO` to
+the directory containing `val2017/` and `annotations/instances_val2017.json`. Set `WEIGHTS` to
+the directory with [the official v8.4.0 checkpoints](https://github.com/ultralytics/assets/releases/tag/v8.4.0).
+The script checks both the annotations and the weights by digest. Give each run a fresh output
+directory. The script creates one subdirectory per model and head under `--work-dir`.
+
+```sh
+for model in yolo26n yolo26s; do
+  for head in e2e nms; do
+    python bench/baselines/yolo26_coco.py --coco "$COCO" --weights "$WEIGHTS" \
+      --work-dir runs-bench/coco --model "$model" --head "$head"
+  done
+done
+```
+
+Each subdirectory contains the full-precision COCO predictions and `metrics.json`. The forward
+hook checks the input shape, precision, head and sample count after warm-up. In `observed`
+the two flags are the model’s end-to-end and training flags, in that order.
+The recorded `wall` time in seconds includes validation and writing predictions.
+Use the [separate CPU measurements](#matched-prediction-latency) for prediction latency.
+When updating the [run records](results-yolo26-coco.json), put each metrics object under
+its matching `runs` key, such as `yolo26n/e2e`. Keep the settings and hardware description
+with the runs. Check [every displayed score](../../tools/charts/README.md#update-a-measurement)
+against the source before publishing.
 
 ## Matched prediction latency
 

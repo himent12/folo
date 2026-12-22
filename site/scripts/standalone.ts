@@ -55,7 +55,7 @@ footer a { text-decoration: underline; text-underline-offset: 3px; }
   <source media="screen and (prefers-color-scheme: dark) and (max-width: 639px)" srcset="${fallback('narrow-dark')}">
   <source media="screen and (max-width: 639px)" srcset="${fallback('narrow-light')}">
   <source media="screen and (prefers-color-scheme: dark)" srcset="${fallback('dark')}">
-  <img src="${fallback('light')}" data-detectors="${data}" alt="COCO AP with edge refinement versus download size. FOLO Nano scores 40.36 and Small 45.73. YOLO26n scores 40.89 and YOLO26s 48.50 with NMS.">
+  <img src="${fallback('light')}" data-detectors="${data}" alt="COCO AP with edge refinement versus download size. FOLO Nano scores 40.36 and Small 45.73. With the default end-to-end head, YOLO26n scores 40.28 and YOLO26s 47.73.">
 </picture></p>
 </div>
 <footer>

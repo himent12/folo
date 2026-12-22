@@ -132,7 +132,7 @@ export function scatter(
   // Scope references to this plot. Standalone downloads use a stable ID.
   svg.id ||= 'detector-plot-' + ++plotId;
   for (const [index, { m, x, y }] of points.entries()) {
-    const own = m.mode !== 'nms';
+    const own = m.folo;
     const group = element('g', { 'data-model': m.model, class: own ? 'plot-folo' : 'plot-yolo' });
     if (reference === m.model) group.classList.add('is-reference');
     const box = labelBox(x, y, own ? 54 : 72, area, taken);

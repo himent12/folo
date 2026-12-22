@@ -196,7 +196,7 @@ are the order the project was built in; what is open is marked `[ ]` or `[~]`, m
 
 ## M5 — polish
 - [x] [Leaderboard chart export](BENCH.md#export-a-leaderboard-chart) for Studio and saved CLI results with total scores, accuracy intervals and partial-result labels.
-- [x] [Interactive detector comparison](../site/README.md#compare-detectors-offline) with seven scores, five cost metrics, a selectable reference, SVG and CSV export and a standalone HTML file.
+- [x] [Interactive detector comparison](../site/README.md#compare-detectors-offline) with seven scores, five cost metrics, optional FOLO edge refinement, both YOLO26 heads, a selectable reference, SVG and CSV export and a standalone HTML file.
 - [x] [Benchmark charts](BENCHMARKS.md#charts) use wide and phone layouts, both themes and checked detector measurements. The guides separate earlier experiments from current weights.
 - [x] Shared Studio and Desktop navigation, SVG artwork, Labeling shortcut, training status and title bar controls (#1107)
 - [x] Compare two to four trained models in Studio and Desktop, switch the baseline, check evaluation

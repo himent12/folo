@@ -120,7 +120,7 @@ export function detectorFigure(
       cy,
       name + (r.model === reference ? '  ·  reference' : ''),
       16,
-      r.mode === 'nms' ? ink : color('chart-text-1'),
+      r.folo ? color('chart-text-1') : ink,
       600,
     );
     text(246, cy, mode, 16, secondary);

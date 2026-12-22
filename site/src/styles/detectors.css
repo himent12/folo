@@ -74,7 +74,7 @@
   color: var(--text-secondary);
 }
 .detector-pickers label:has(select) {
-  flex: 1 0 115px;
+  flex: 1 0 110px;
   min-width: 0;
 }
 .detector-pickers label:has(.detector-cost) {
@@ -91,6 +91,38 @@
   gap: var(--space-2);
   min-height: 36px;
   cursor: pointer;
+}
+.detector-matchup {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: var(--space-1) var(--space-3);
+  margin-top: var(--space-3);
+  padding-top: var(--space-3);
+  border-top: 1px solid var(--line-default);
+  color: var(--text-secondary);
+  font-size: var(--type-sm-size);
+  font-variant-numeric: tabular-nums;
+}
+.detector-matchup strong {
+  color: var(--text-primary);
+  font-weight: var(--weight-semibold);
+}
+.detector-matchup span {
+  margin-right: auto;
+}
+@container (max-width: 599px) {
+  .detector-pickers {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1.25fr);
+  }
+  .detector-matchup {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .detector-matchup span {
+    grid-column: 1 / -1;
+  }
 }
 .detector-edges input {
   width: 16px;
