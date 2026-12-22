@@ -6,6 +6,7 @@ See bench/baselines/README.md for the command and interpretation.
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import os
@@ -61,12 +62,29 @@ def request(worker, **message):
 
 
 def read_rgb(stream, h, w, c):
-    if c != 3 or min(h, w) < 1:
+    if any(type(v) is not int for v in (h, w, c)) or c != 3 or min(h, w) < 1:
         raise ValueError("invalid RGB image shape")
-    raw = stream.read(h * w * c)
-    if len(raw) != h * w * c:
-        raise RuntimeError("FOLO worker closed its output during an image")
-    return raw
+    remaining = h * w * c
+    parts = []
+    while remaining:
+        chunk = stream.read(remaining)
+        if not chunk:
+            raise RuntimeError("FOLO worker closed its output during an image")
+        parts.append(chunk)
+        remaining -= len(chunk)
+    return b"".join(parts)
+
+
+def shutdown(worker):
+    """Reap the child even after a broken pipe or a failed prediction."""
+    for pipe in (worker.stdin, worker.stdout):
+        with contextlib.suppress(OSError):
+            pipe.close()
+    try:
+        worker.wait(timeout=10)
+    except subprocess.TimeoutExpired:
+        worker.kill()
+        worker.wait()
 
 
 def record_json(data: dict) -> str:
@@ -112,6 +130,8 @@ def run(worker, weights: Path, images: list[Path], target: str, wait: float, thr
     else:
         if torch.cuda.device_count() != 1 or torch.cuda.get_device_name(0) != header["gpu"]["adapter"]:
             raise RuntimeError("select one matching CUDA and FOLO adapter")
+        if nvidia_smi(single_gpu=True).get("name") != header["gpu"]["adapter"]:
+            raise RuntimeError("cannot verify one physical GPU for clock telemetry")
         if header["gpu"]["tensor_cores"] != fp16:
             raise RuntimeError("unexpected FOLO tensor-core setting")
     torch.backends.cudnn.allow_tf32 = False
@@ -139,16 +159,18 @@ def run(worker, weights: Path, images: list[Path], target: str, wait: float, thr
             if warmup and i and not seen and image.shape[0] != image.shape[1]:
                 hook = yolo.predictor.model.register_forward_pre_hook(
                     lambda _, args: seen.append(tuple(args[0].shape)))
-            t0 = time.perf_counter_ns()
-            result = yolo.predict(image, **kwargs)[0].boxes.data.cpu()
-            if not cpu:
-                torch.cuda.synchronize()
-            ns.append(time.perf_counter_ns() - t0)
+            try:
+                t0 = time.perf_counter_ns()
+                result = yolo.predict(image, **kwargs)[0].boxes.data.cpu()
+                if not cpu:
+                    torch.cuda.synchronize()
+                ns.append(time.perf_counter_ns() - t0)
+            finally:
+                if hook is not None:
+                    hook.remove()
             if cpu and warmup and i == 0:
                 # Ultralytics resets this to its default when initializing each predictor.
                 torch.set_num_threads(threads)
-            if hook is not None:
-                hook.remove()
             boxes += len(result)
         backend = yolo.predictor.model
         if warmup and seen != [(1, 3, 640, 640)]:
@@ -163,9 +185,10 @@ def run(worker, weights: Path, images: list[Path], target: str, wait: float, thr
 
     for case in CASES:
         measure(case, 0, WARMUP, warmup=True)
-    cpu_load = wait_for_quiet_cpu(wait)
-    if not 0 <= cpu_load < 15:
-        raise RuntimeError(f"CPU load at start was {cpu_load}%, need less than 15%")
+    limit = 5 if cpu else 15
+    cpu_load = wait_for_quiet_cpu(wait, below_pct=limit)
+    if not 0 <= cpu_load < limit:
+        raise SystemExit(f"Skipped measurement. CPU load was {cpu_load}%, need less than {limit}%.")
     watch = None
     if not cpu:
         if wait_for_quiet_gpu(wait) != {}:
@@ -174,20 +197,24 @@ def run(worker, weights: Path, images: list[Path], target: str, wait: float, thr
         watch.start()
     telemetry = []
     blocks = {case: [] for case in CASES}
-    for r, order in enumerate(schedule()):
-        print(f"Round {r + 1} of {len(CASES)}", flush=True)
+    try:
+        for r, order in enumerate(schedule()):
+            print(f"Round {r + 1} of {len(CASES)}", flush=True)
+            if watch:
+                watch.reset()
+            usage = {}
+            for case in order:
+                before = cpu_snapshot(worker.pid)
+                blocks[case].append(measure(case, 11 * r % len(images), len(images)))
+                usage[case] = cpu_cores_busy(before, cpu_snapshot(worker.pid))
+            row = {"cpu_cores_busy": usage}
+            if watch:
+                watch.tag(row)
+                row["nvidia_smi"] = nvidia_smi(single_gpu=True)
+            telemetry.append(row)
+    finally:
         if watch:
-            watch.reset()
-        usage = {}
-        for case in order:
-            before = cpu_snapshot()
-            blocks[case].append(measure(case, 11 * r % len(images), len(images)))
-            usage[case] = cpu_cores_busy(before, cpu_snapshot())
-        row = {"cpu_cores_busy": usage}
-        if watch:
-            watch.tag(row)
-            row["nvidia_smi"] = nvidia_smi()
-        telemetry.append(row)
+            watch.paused.set()
     return {
         "started_utc": started, "device": "cpu" if cpu else "gpu", **header, "cpu": host,
         "os": platform.platform(), "python": platform.python_version(), "opencv": cv2.__version__,
@@ -234,6 +261,7 @@ def main():
     if args.target == "cpu":
         env["RAYON_NUM_THREADS"] = str(args.threads)
     revision = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=Path(__file__).parent, text=True).strip()
+    dirty = bool(subprocess.check_output(["git", "status", "--porcelain"], cwd=Path(__file__).parent))
     with subprocess.Popen([args.worker.resolve()], stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=env) as worker:
         os.environ["FOLO_BENCH_PIDS"] = f"{os.getpid()},{worker.pid}"
         try:
@@ -245,19 +273,13 @@ def main():
                     if sorted(process.cpu_affinity()) != affinity:
                         raise RuntimeError("benchmark CPU affinity changed")
         finally:
-            worker.stdin.close()
-            worker.stdout.close()
-            try:
-                worker.wait(timeout=10)
-            except subprocess.TimeoutExpired:
-                worker.kill()
-                worker.wait()
+            shutdown(worker)
     if worker.returncode:
         raise SystemExit(f"FOLO worker exited with {worker.returncode}")
     for case, row in data["measurements"].items():
         print(f"{case:14}  median {row['median_ms']:.3f} ms  p90 {row['p90_ms']:.3f} ms")
     record = record_json({
-        "revision": revision, "cpu_affinity": affinity,
+        "revision": revision, "git_dirty": dirty, "cpu_affinity": affinity,
         "rustc": subprocess.check_output(["rustc", "--version"], text=True).strip(),
         "sha256": digests, "worker_sha256": hashlib.sha256(args.worker.read_bytes()).hexdigest(), **data,
     })

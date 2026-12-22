@@ -2,14 +2,16 @@
 
 import io
 import json
+import subprocess
 import sys
 import unittest
+from unittest import mock
 from collections import Counter
 from itertools import pairwise, permutations
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from matched_predict import CASES, read_rgb, record_json, schedule, summarize  # noqa: E402
+from matched_predict import CASES, read_rgb, record_json, schedule, shutdown, summarize  # noqa: E402
 from render_tables import check_matched_runs, matched_table  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent
@@ -128,8 +130,22 @@ class MatchedPredictTest(unittest.TestCase):
         self.assertEqual(read_rgb(data, 1, 2, 3), b"abcdef")
         with self.assertRaisesRegex(RuntimeError, "closed"):
             read_rgb(data, 1, 2, 3)
-        with self.assertRaisesRegex(ValueError, "RGB"):
-            read_rgb(data, 1, 2, 4)
+        for shape in ((1, 2, 4), (True, 2, 3), (1, 2.0, 3)):
+            with self.assertRaisesRegex(ValueError, "RGB"):
+                read_rgb(data, *shape)
+        stream = mock.Mock()
+        stream.read.side_effect = [b"a", b"bc", b"def"]
+        self.assertEqual(read_rgb(stream, 1, 2, 3), b"abcdef")
+
+    def test_broken_pipes_still_reap_an_unresponsive_worker(self):
+        worker = mock.Mock()
+        worker.stdin.close.side_effect = BrokenPipeError()
+        worker.stdout.close.side_effect = OSError()
+        worker.wait.side_effect = [subprocess.TimeoutExpired("worker", 10), -1]
+        shutdown(worker)
+        worker.kill.assert_called_once()
+        worker.stdout.close.assert_called_once()
+        self.assertEqual(worker.wait.call_args_list, [mock.call(timeout=10), mock.call()])
 
     def test_record_round_trip_and_nonfinite_rejection(self):
         doc = {"rounds": [[1, 2], [3, 4]], "empty": {}, "samples": [{"cpu": 4.5}]}

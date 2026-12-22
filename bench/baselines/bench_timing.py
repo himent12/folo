@@ -76,18 +76,23 @@ def wait_for_quiet_cpu(max_wait_s: float, below_pct: float = 15.0) -> float:
     return load
 
 
-def cpu_snapshot() -> tuple[float, float, float]:
-    """(wall s, system CPU-seconds, this process + children CPU-seconds)."""
+def cpu_snapshot(worker_pid: int | None = None) -> tuple[float, float, float]:
+    """Wall, system and benchmark CPU-seconds. An explicit worker excludes monitoring helpers."""
     import psutil
 
     t, ours, me = psutil.cpu_times(), 0.0, psutil.Process()
-    for p in [me, *me.children(recursive=True)]:
+    children = [psutil.Process(worker_pid)] if worker_pid is not None else me.children(recursive=True)
+    for p in [me, *children]:
         try:
             c = p.cpu_times()
             ours += c.user + c.system
         except psutil.Error:
             pass
-    return time.perf_counter(), t.user + t.system, ours
+    busy = t.user + t.system
+    if worker_pid is not None:
+        # Include background tasks, interrupt handling and time stolen from a virtual CPU.
+        busy += sum(getattr(t, name, 0.0) for name in ("nice", "irq", "softirq", "steal"))
+    return time.perf_counter(), busy, ours
 
 
 def cpu_cores_busy(a: tuple[float, float, float], b: tuple[float, float, float]) -> dict:

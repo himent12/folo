@@ -17,10 +17,12 @@ os.environ["YOLO_AUTOINSTALL"] = "false"
 BUSY_PCT, SECTIONS = 5.0, ("params", "gpu_fwd", "gpu_e2e", "cpu", "train_step", "train")
 
 
-def nvidia_smi() -> dict:
+def nvidia_smi(*, single_gpu: bool = False) -> dict:
     q = "name,driver_version,memory.used,memory.total,utilization.gpu,clocks.sm,clocks.max.sm,power.draw,temperature.gpu"
     try:
         out = subprocess.run(["nvidia-smi", f"--query-gpu={q}", "--format=csv,noheader,nounits"], capture_output=True, text=True, timeout=10).stdout.strip()
+        if single_gpu and len(out.splitlines()) != 1:
+            return {"error": "matched prediction requires one physical GPU"}
         return dict(zip(q.split(","), (v.strip() for v in out.splitlines()[0].split(","))))
     except Exception as e:
         return {"error": str(e)}
@@ -128,6 +130,13 @@ def cpu_name() -> str:
                                      capture_output=True, text=True, timeout=20).stdout.strip():
                 return out
         except Exception:
+            pass
+    if sys.platform.startswith("linux"):
+        try:
+            for line in Path("/proc/cpuinfo").read_text().splitlines():
+                if line.partition(":")[0].strip() == "model name":
+                    return line.partition(":")[2].strip()
+        except OSError:
             pass
     return platform.processor()
 
