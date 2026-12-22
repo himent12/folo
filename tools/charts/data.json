@@ -47,10 +47,26 @@
   },
   "accuracy": {
     "coco": {
-      "source": "docs/BENCHMARKS.md, Accuracy (COCO val2017 AP; the YOLO26 numbers are Ultralytics' published ones)",
+      "source": "docs/BENCHMARKS.md, Current detector downloads (models-v2 packed weights, official 5,000-image COCO val2017 pycocotools, SEBF + DFL-Rank + --refine-edges; YOLO26 from Ultralytics 8.4.198 with Objects365 pretraining)",
       "rows": [
-        { "label": "Nano", "detail": "folo-n v6: 208 ep, BCKD", "values": [0.383, 0.409], "text": ["0.383", "0.409"], "delta": "−0.026" },
-        { "label": "Small", "detail": "folo2-s+: 140 ep, 8.1M", "values": [0.43, 0.486], "text": ["0.430", "0.486"], "delta": "−0.056" }
+        { "label": "folo-n vs 26n E2E", "detail": "1.80 vs 5.54 MB", "values": [0.404, 0.403], "text": ["0.404", "0.403"], "delta": "+0.001", "verdict": "ahead" },
+        { "label": "folo-n vs 26n NMS", "detail": "2.36M · COCO-only", "values": [0.404, 0.409], "text": ["0.404", "0.409"], "delta": "−0.005", "verdict": "behind" },
+        { "label": "folo-s vs 26s NMS", "detail": "4.93 MB · 8.17M", "values": [0.457, 0.485], "text": ["0.457", "0.485"], "delta": "−0.028", "verdict": "behind" }
+      ]
+    },
+    "models_v2": {
+      "source": "docs/BENCHMARKS.md, Current detector downloads (models-v2 release vs YOLO26n/s on official 5,000-image COCO val2017, pycocotools, SEBF + DFL-Rank + --refine-edges)",
+      "footprint": [
+        { "label": "folo-n vs 26n", "detail": "download file size", "values": [1.80, 5.54], "text": ["1.80", "5.54"] },
+        { "label": "folo-s vs 26s", "detail": "download file size", "values": [4.93, 20.42], "text": ["4.93", "20.42"] },
+        { "label": "folo-n vs 26n", "detail": "fused parameters", "values": [2.36, 2.41], "text": ["2.36", "2.41"] },
+        { "label": "folo-s vs 26s", "detail": "fused parameters", "values": [8.17, 9.50], "text": ["8.17", "9.50"] }
+      ],
+      "nano_metrics": [
+        { "label": "AP (vs 26n E2E)", "detail": "default head", "values": [40.36, 40.28], "text": ["40.36", "40.28"], "delta": "+0.08" },
+        { "label": "AP50 (vs NMS)", "detail": "IoU 0.50", "values": [57.17, 56.85], "text": ["57.17", "56.85"], "delta": "+0.32" },
+        { "label": "AP small (NMS)", "detail": "small objects", "values": [21.04, 20.75], "text": ["21.04", "20.75"], "delta": "+0.29" },
+        { "label": "AR100 (vs NMS)", "detail": "max 100 dets", "values": [61.36, 60.49], "text": ["61.36", "60.49"], "delta": "+0.87" }
       ]
     },
     "finetune": {
