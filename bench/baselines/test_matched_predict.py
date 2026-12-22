@@ -12,13 +12,13 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from matched_predict import CASES, read_rgb, record_json, schedule, shutdown, summarize  # noqa: E402
-from render_tables import check_matched_runs, matched_table  # noqa: E402
+from render_tables import check_matched_run, matched_table  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent
 
 
-def published(threads):
-    return json.loads((ROOT / f"results-matched-cpu{threads}.json").read_text(encoding="utf-8"))
+def published():
+    return json.loads((ROOT / "results-matched-cpu1.json").read_text(encoding="utf-8"))
 
 
 class MatchedPredictTest(unittest.TestCase):
@@ -44,26 +44,38 @@ class MatchedPredictTest(unittest.TestCase):
         ids = json.loads((ROOT / "results-colab.json").read_text(encoding="utf-8"))["inputs"]["inference_val2017"]
         self.assertEqual(len(ids), 64)
         self.assertEqual(len(set(ids)), 64)
-        for threads in (1, 8):
-            run = published(threads)
-            self.assertEqual(run["val2017"], ids)
-            self.assertEqual(run["round_order"], schedule())
-            self.assertCountEqual(run["measurements"], CASES)
-            for name, digest in run["sha256"].items():
-                self.assertTrue(any(name in line and digest in line for line in doc.splitlines()), name)
-            for case, row in run["measurements"].items():
-                blocks = [{"ns": ns, "boxes": count} for ns, count in
-                          zip(row["round_ns"], row["round_boxes"], strict=True)]
-                self.assertEqual(row, summarize(blocks, len(ids)), case)
-                self.assertEqual(len(set(row["round_boxes"])), 1, case)
-                self.assertGreater(min(row["round_boxes"]), 0, case)
+        run = published()
+        self.assertEqual(run["val2017"], ids)
+        self.assertEqual(run["round_order"], schedule())
+        self.assertCountEqual(run["measurements"], CASES)
+        for name, digest in run["sha256"].items():
+            self.assertTrue(any(name in line and digest in line for line in doc.splitlines()), name)
+        for case, row in run["measurements"].items():
+            blocks = [{"ns": ns, "boxes": count} for ns, count in
+                      zip(row["round_ns"], row["round_boxes"], strict=True)]
+            self.assertEqual(row, summarize(blocks, len(ids)), case)
+            self.assertEqual(len(set(row["round_boxes"])), 1, case)
+            self.assertGreater(min(row["round_boxes"]), 0, case)
         body = doc.split("<!-- matched-predict:begin -->")[1].split("<!-- matched-predict:end -->")[0]
         self.assertEqual(matched_table(), body.strip())
+
+    def test_reported_load_and_round_variation(self):
+        run = published()
+        doc = (ROOT.parents[1] / "docs/BENCHMARKS.md").read_text(encoding="utf-8")
+        usage = [entry for row in run["telemetry"] for entry in row["cpu_cores_busy"].values()]
+        self.assertEqual(len(usage), 64)
+        self.assertIn(f'the two logical processors was at {run["cpu_load_pct_at_start"]:.1f}%', doc)
+        for key, sep in (("monitored_others", " to "), ("others", "–")):
+            loads = [u[key] for u in usage]
+            self.assertIn(f"{min(loads):.2f}{sep}{max(loads):.2f} logical CPUs", doc)
+        medians = (row["round_medians_ms"] for row in run["measurements"].values())
+        spread = max(max(t) / min(t) for t in medians)
+        self.assertIn(f"slowest round median was {100 * (spread - 1):.1f}%", doc)
 
     def test_blackwell_accuracy_and_wall_times_use_the_published_files(self):
         doc = (ROOT.parents[1] / "docs/BENCHMARKS.md").read_text(encoding="utf-8")
         packed = json.loads((ROOT / "results-blackwell.json").read_text(encoding="utf-8"))
-        digests = published(8)["sha256"]
+        digests = published()["sha256"]
         metrics = ("AP", "AP50", "AP75", "AP_s", "AP_m", "AP_l", "AR100")
         for model, key in (("folo-n", "folo_n_lean"), ("folo-s", "folo2_s_default")):
             record = packed[key]
@@ -87,43 +99,57 @@ class MatchedPredictTest(unittest.TestCase):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 summarize([{**blocks[0], **bad}, *blocks[1:]], 2)
 
-    def test_refuse_mismatched_runtime_or_thread_count_before_rendering(self):
-        single, eight = published(1), published(8)
-        with self.assertRaisesRegex(ValueError, "threads"):
-            check_matched_runs(eight, single)
-        for key in ("worker_sha256", "torch", "cpu", "warmup_calls", "val2017", "precision", "torch_threads"):
+    def test_require_a_single_pinned_thread_and_full_telemetry(self):
+        run = published()
+        for key in ("worker_sha256", "warmup_calls", "val2017", "precision", "torch_threads", "rayon_threads"):
             with self.subTest(key=key), self.assertRaises(ValueError):
-                check_matched_runs(single, {**eight, key: None})
-        with self.assertRaisesRegex(ValueError, "logical CPU"):
-            check_matched_runs(single, {**eight, "cpu_affinity": [0] * 8})
-        with self.assertRaisesRegex(ValueError, "cpu_affinity"):
-            check_matched_runs({**single, "cpu_affinity": [14]}, eight)
+                check_matched_run({**run, key: None})
+        for affinity in (None, [0, 1], [-1], [True], [run["logical_cpus"]]):
+            with self.subTest(affinity=affinity), self.assertRaisesRegex(ValueError, "logical CPU"):
+                check_matched_run({**run, "cpu_affinity": affinity})
+        with self.assertRaisesRegex(ValueError, "siblings"):
+            check_matched_run({**run, "monitored_cpus": [14]})
         with self.assertRaisesRegex(ValueError, "busy"):
-            check_matched_runs(single, {**eight, "cpu_load_pct_at_start": 90})
+            check_matched_run({**run, "cpu_load_pct_at_start": 5})
         with self.assertRaisesRegex(ValueError, "telemetry"):
-            check_matched_runs(single, {**eight, "telemetry": []})
+            check_matched_run({**run, "telemetry": []})
 
-    def test_matching_records_must_still_describe_the_published_protocol(self):
-        single, eight = published(1), published(8)
+    def test_require_the_published_protocol(self):
+        run = published()
         invalid = [
+            {"git_dirty": True}, {"revision": ""}, {"batch": True}, {"rect": 0}, {"cpu_load_pct_at_start": False},
             {"conf": 0.5}, {"rect": True}, {"imgsz": 320}, {"yolo_nms_iou": 0.9},
-            {"folo": {**eight["folo"], "fusion": "none"}}, {"sha256": {}},
-            {"sha256": {**eight["sha256"], "folo-n.folo": "incomplete"}},
+            {"folo": {**run["folo"], "fusion": "none"}}, {"sha256": {}},
+            {"sha256": {**run["sha256"], "folo-n.folo": "incomplete"}},
         ]
         for changes in invalid:
             with self.subTest(changes=changes), self.assertRaises(ValueError):
-                check_matched_runs({**single, **changes}, {**eight, **changes})
+                check_matched_run({**run, **changes})
 
     def test_reject_stale_summary_and_invalid_telemetry(self):
-        single, eight = published(1), published(8)
+        run = published()
         case = CASES[0]
-        eight["measurements"][case]["median_ms"] += 1
+        run["measurements"][case]["median_ms"] += 1
         with self.assertRaisesRegex(ValueError, "incorrect summary"):
-            check_matched_runs(single, eight)
-        eight = published(8)
-        eight["telemetry"][0]["cpu_cores_busy"][case]["others"] = float("nan")
+            check_matched_run(run)
+        run = published()
+        run["telemetry"][0]["cpu_cores_busy"][case]["others"] = float("nan")
         with self.assertRaisesRegex(ValueError, "invalid CPU load"):
-            check_matched_runs(single, eight)
+            check_matched_run(run)
+
+    def test_reject_a_contended_block_and_large_changes_in_round_medians(self):
+        run = published()
+        case = CASES[0]
+        run["telemetry"][0]["cpu_cores_busy"][case]["monitored_others"] = 0.41
+        with self.assertRaisesRegex(ValueError, "background CPU"):
+            check_matched_run(run)
+        run = published()
+        record = run["measurements"][case]
+        record["round_ns"][0] = [v * 2 for v in record["round_ns"][0]]
+        blocks = [{"ns": t, "boxes": b} for t, b in zip(record["round_ns"], record["round_boxes"], strict=True)]
+        run["measurements"][case] = summarize(blocks, 64)
+        with self.assertRaisesRegex(ValueError, "round medians"):
+            check_matched_run(run)
 
     def test_worker_rgb_framing(self):
         data = io.BytesIO(b"abcdef\n")

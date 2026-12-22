@@ -41,45 +41,27 @@ Changing only the FOLO postprocessing to `--fusion none --score none --iou 0.70`
 ### Prediction latency
 
 The December 22, 2026 CPU comparison used all four [checkpoint files](#model-provenance) on
-the same Core i7-14700KF. Starting with a decoded photo, we timed one full prediction,
+a single performance core of an Intel Core i7-14700KF. Starting with a decoded photo, we timed one full prediction,
 including resizing, inference, box selection and returning the results. All rows use FP32,
 batch one, a square 640×640 input, confidence 0.25 and a 300-box limit.
 
 **Milliseconds per image, lower is faster.** The median is the middle of 512 calls.
-The 90th percentile (p90) shows the slower end of that distribution.
+The 90th percentile (p90) shows the slower end of that distribution. The range spans
+the fastest and slowest round medians. Each round used the same 64 photos, with box
+counts summed across all 64.
 
 <!-- matched-predict:begin -->
 
-| Detector | Box selection | 1 thread median | 1 thread p90 | 8 threads median | 8 threads p90 |
+| Detector | Box selection | Median | p90 | Round medians | Boxes per round |
 |---|---|---:|---:|---:|---:|
-| `folo-n` | DFL-Rank | 50.46 | 55.68 | 12.06 | 14.12 |
-| `folo-n` | DFL-Rank + edges | 50.87 | 55.55 | 12.47 | 14.22 |
-| `yolo26n` | NMS | 69.03 | 76.94 | 28.33 | 30.52 |
-| `yolo26n` | End-to-end | 70.27 | 77.25 | 28.94 | 31.23 |
-| `folo-s` | DFL-Rank | 156.34 | 165.23 | 35.72 | 38.49 |
-| `folo-s` | DFL-Rank + edges | 156.10 | 165.19 | 36.38 | 39.47 |
-| `yolo26s` | NMS | 211.07 | 225.81 | 63.77 | 67.46 |
-| `yolo26s` | End-to-end | 215.54 | 228.41 | 62.44 | 66.91 |
-
-<details>
-<summary>Variation across the eight rounds</summary>
-
-Each range spans the fastest and slowest round medians. Each round used the same
-64 photos. Box counts are totals for those photos at confidence 0.25.
-If the counts differ by thread setting, the single-thread result comes first.
-
-| Detector | Box selection | 1 thread (ms) | 8 threads (ms) | Boxes per round |
-|---|---|---:|---:|---:|
-| `folo-n` | DFL-Rank | 48.78–52.24 | 11.43–12.74 | 633 |
-| `folo-n` | DFL-Rank + edges | 49.79–52.69 | 11.86–13.29 | 633 |
-| `yolo26n` | NMS | 66.07–74.94 | 25.52–29.38 | 338 |
-| `yolo26n` | End-to-end | 66.79–74.01 | 25.49–30.53 | 309 |
-| `folo-s` | DFL-Rank | 151.66–160.44 | 33.80–36.75 | 636 |
-| `folo-s` | DFL-Rank + edges | 151.55–162.15 | 33.92–38.05 | 636 |
-| `yolo26s` | NMS | 201.68–220.31 | 58.22–66.34 | 445 |
-| `yolo26s` | End-to-end | 200.05–223.36 | 57.85–65.65 | 400 |
-
-</details>
+| `folo-n` | DFL-Rank | 49.79 | 55.35 | 48.58–51.22 | 633 |
+| `folo-n` | DFL-Rank + edges | 49.96 | 55.05 | 48.85–51.95 | 633 |
+| `yolo26n` | NMS | 69.05 | 74.11 | 67.61–71.32 | 338 |
+| `yolo26n` | End-to-end | 69.69 | 75.55 | 67.42–71.44 | 309 |
+| `folo-s` | DFL-Rank | 154.97 | 162.10 | 152.98–157.00 | 636 |
+| `folo-s` | DFL-Rank + edges | 154.83 | 163.76 | 149.54–158.85 | 636 |
+| `yolo26s` | NMS | 217.61 | 229.31 | 209.57–224.63 | 445 |
+| `yolo26s` | End-to-end | 216.83 | 226.61 | 212.92–219.73 | 400 |
 
 <!-- matched-predict:end -->
 
@@ -109,29 +91,32 @@ calls per configuration, retaining the round medians and every individual time.
 
 #### Hardware and load
 
-Windows 11 reported eight performance cores and twelve efficiency cores. Both processes
-could use logical processors 0–15, the two hardware threads of each performance core.
-We gave Windows the same CPU set in both sessions and verified the Rayon and PyTorch
-thread counts. A pilot that allowed only one hardware thread per core caused long stalls
-in PyTorch during warm-up. We excluded that setup.
+We pinned both predictors to logical processor 14 on Windows 11. The Windows CPU
+set information lists processors 14 and 15 on the same physical performance core.
+We monitored both. We verified the affinity of both processes before and after
+timing and checked that Rayon and PyTorch each used one thread.
 
-Both runs used the same release build (Rust 1.100.0),
-Python 3.12, Ultralytics 8.4.198 and PyTorch 2.11.0. The benchmark used the
-[FOLO engine](https://github.com/himent12/folo/commit/fcef92dbc735b8fdd97ca5822645122979d16299)
-with [this benchmark driver and worker](https://github.com/himent12/folo/commit/48a7bd07c0f2a39496761e9f18b702e5dc58cfc9).
+We built the [Rust worker](../crates/folo-vision/examples/matched_predict.rs) in release mode
+with Rust 1.100.0. The [driver](../bench/baselines/matched_predict.py) used Python 3.12,
+Ultralytics 8.4.198 and PyTorch 2.11.0 with the CPU backend. The record includes the source revision,
+checkout state and digests of the worker and weights. The engine matches
+[the main branch before this benchmark](https://github.com/himent12/folo/commit/fcef92dbc735b8fdd97ca5822645122979d16299).
 
-The one- and eight-thread sessions started at 12.3% and 12.8% system CPU load.
-Across 64 timed blocks per session, other processes used the equivalent of 2.45–5.80
-logical cores at one thread and 2.33–6.99 at eight. These are system-wide averages
-during each block. Load on this shared desktop could change between sessions.
+We excluded earlier trials on a shared pool of Windows performance cores and in a
+virtual machine because round times varied too widely. For the pinned test we required
+both logical processors to start below 5% utilization. Background work on their shared
+core had to stay at or below 0.40 logical CPUs per timed block. We also required the
+slowest round median to stay within 10% of the fastest for each configuration.
 
-At eight threads, Nano’s round medians spanned 11.43–12.74 ms without edge refinement
-and 11.86–13.29 ms with it. The ranges overlap for both FOLO sizes and for both YOLO26
-heads at a given size. Small gaps between those settings can reflect run-to-run variation.
+At the start, the busier of the two logical processors was at 1.6%. Across the 64 timed
+blocks, background work on this core ranged from 0.03 to 0.19 logical CPUs.
+The largest change from fastest to slowest round median was 7.2%.
+The shared desktop had 2.57–5.17 logical CPUs of background work in total.
+Other tasks can still affect clock speed, memory bandwidth and cache use. Treat small
+differences inside the round ranges with care.
 
 [Run the benchmark](../bench/baselines/README.md#matched-prediction-latency) ·
-[One-thread calls](../bench/baselines/results-matched-cpu1.json) ·
-[Eight-thread calls](../bench/baselines/results-matched-cpu8.json)
+[Individual calls and CPU load](../bench/baselines/results-matched-cpu1.json)
 
 #### GPU results
 
