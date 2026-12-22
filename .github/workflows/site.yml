@@ -39,7 +39,10 @@ jobs:
         shell: bash
         run: |
           if ! command -v google-chrome >/dev/null; then
-            npx playwright-core install --only-shell chromium
+            # Match Studio QA on runners without the Chromium system libraries.
+            deps=""
+            if sudo -n true 2>/dev/null; then deps="--with-deps"; fi
+            npx playwright-core install $deps --only-shell chromium
             export FOLO_SHOOT_BROWSER=chromium
           fi
           npm run check:charts && npm run check:detectors
