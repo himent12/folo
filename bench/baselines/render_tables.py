@@ -152,9 +152,19 @@ def check_matched_run(run: dict) -> None:
         for d in [run["worker_sha256"], *run["sha256"].values()]
     ):
         raise ValueError("expected SHA-256 digests for all four weights and the worker")
+    colab = read_json(Path(__file__).with_name("results-colab.json"))
+    packed = read_json(Path(__file__).with_name("results-blackwell.json"))
+    expected = {
+        "folo-n.folo": packed["folo_n_lean"]["sha256"],
+        "folo-s.folo": packed["folo2_s_default"]["sha256"],
+        "yolo26n.pt": colab["sha256"]["yolo26n.pt"],
+        "yolo26s.pt": colab["sha256"]["yolo26s.pt"],
+    }
+    if run["sha256"] != expected:
+        raise ValueError("weights differ from the published Blackwell or Colab checkpoints")
     if (run["device"], run["precision"], run["gpu"]) != ("cpu", "FP32", None):
         raise ValueError("expected an FP32 CPU run")
-    if any(type(run[k]) is not int or run[k] != 1 for k in ("torch_threads", "rayon_threads")):
+    if any(type(run[k]) is not int or run[k] != 1 for k in ("torch_threads", "rayon_threads", "opencv_threads")):
         raise ValueError("expected one thread in both predictors")
     if run["cpu"] != "Intel(R) Core(TM) i7-14700KF" or run["logical_cpus"] != 28:
         raise ValueError("unexpected processor for the published comparison")
@@ -162,7 +172,7 @@ def check_matched_run(run: dict) -> None:
         raise ValueError("expected logical CPU 14 and load measurements on both siblings")
     if run["round_order"] != schedule() or set(run["measurements"]) != set(CASES):
         raise ValueError("unexpected timing schedule")
-    images = read_json(Path(__file__).with_name("results-colab.json"))["inputs"]["inference_val2017"]
+    images = colab["inputs"]["inference_val2017"]
     if run["val2017"] != images or len(images) != 64 or len(set(images)) != 64:
         raise ValueError("expected the same 64 distinct photos in the original order")
     for case, record in run["measurements"].items():
@@ -186,6 +196,9 @@ def check_matched_run(run: dict) -> None:
         for usage in row["cpu_cores_busy"].values():
             if any(not number(usage.get(k)) for k in ("ours", "others", "monitored_others")):
                 raise ValueError("invalid CPU load measurement")
+            # Process and CPU clocks are sampled separately and have finite resolution.
+            if not 0 < usage["ours"] <= 1.02:
+                raise ValueError("predictor CPU time inconsistent with one pinned thread")
             if usage["monitored_others"] > 0.4:
                 raise ValueError("too much background CPU use during a timed block")
 

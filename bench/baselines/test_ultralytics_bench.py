@@ -27,6 +27,20 @@ class StatsTest(unittest.TestCase):
             self.assertEqual(ub.wait_for_quiet_cpu(0, below_pct=5, cpus=[1, 2]), 6.0)
             cpu.cpu_percent.assert_called_once_with(interval=1.0, percpu=True)
 
+    def test_matched_measurement_requires_both_process_counters(self):
+        class MissingCounter(Exception):
+            pass
+
+        for failed in (0, 1):
+            processes = [mock.Mock(), mock.Mock()]
+            for process in processes:
+                process.cpu_times.return_value = mock.Mock(user=1.0, system=0.0)
+            processes[failed].cpu_times.side_effect = MissingCounter
+            psutil = mock.Mock(Error=MissingCounter, Process=mock.Mock(side_effect=processes))
+            with self.subTest(failed=failed), mock.patch.dict(sys.modules, {"psutil": psutil}):
+                with self.assertRaises(MissingCounter):
+                    ub.cpu_snapshot(worker_pid=123, cpus=[14, 15])
+
     def test_cpu_cores_busy(self):
         a, b = (0.0, 100.0, 10.0), (2.0, 120.0, 14.0)
         self.assertEqual(ub.cpu_cores_busy(a, b), {"ours": 2.0, "others": 8.0})
@@ -113,6 +127,27 @@ class ContentionTest(unittest.TestCase):
         ):
             self.assertEqual(ub.wait_for_quiet_cpu(3.5), 60)
             self.assertEqual(elapsed, 3.5)
+
+    def test_cpu_check_does_not_replace_busy_load_with_a_sub_tick_sample(self):
+        elapsed = 0.0
+
+        def advance(seconds):
+            nonlocal elapsed
+            elapsed += seconds
+
+        def sample(interval):
+            advance(interval)
+            return 60.0 if interval >= 0.5 else 0.0
+
+        with (
+            mock.patch.dict(sys.modules, {"psutil": mock.Mock(cpu_percent=sample)}),
+            mock.patch.object(ub.time, "perf_counter", lambda: elapsed),
+            mock.patch.object(ub.time, "sleep", advance),
+        ):
+            self.assertEqual(ub.wait_for_quiet_cpu(3.001), 60.0)
+            self.assertEqual(elapsed, 3)
+            with self.assertRaises(ValueError):
+                ub.wait_for_quiet_cpu(0.001)
 
     def test_quiet_check_respects_a_short_wait_budget(self):
         elapsed = 0.0

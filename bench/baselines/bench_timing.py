@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-import statistics, time
+import math, statistics, time
 
 
 def percentile(values: list[float], q: float) -> float:
@@ -58,6 +58,18 @@ def time_host(fn, batch: int, warmup: int, iters: int) -> dict:
     return {**res, "throughput_images_per_s": round(batch * iters / total, 2)}
 
 
+# Windows CPU counters advance in ticks. A sub-tick interval can look perfectly idle.
+MIN_CPU_SAMPLE_S = 0.5
+
+
+def cpu_wait_seconds(value: str | float) -> float:
+    """Allow one sample without retries (zero), or a budget for at least one reliable sample."""
+    seconds = float(value)
+    if seconds == 0 or (math.isfinite(seconds) and seconds >= MIN_CPU_SAMPLE_S):
+        return seconds
+    raise ValueError("CPU wait must be zero or at least 0.5 seconds")
+
+
 def wait_for_quiet_cpu(max_wait_s: float, below_pct: float = 15.0, cpus: list[int] | None = None) -> float:
     """Sample whole-host load, or the busiest monitored processor for a pinned run."""
     import psutil
@@ -69,7 +81,7 @@ def wait_for_quiet_cpu(max_wait_s: float, below_pct: float = 15.0, cpus: list[in
         return max(loads[i] for i in cpus)
 
     t0 = time.perf_counter()
-    budget = max_wait_s if max_wait_s > 0 else 1.0
+    budget = cpu_wait_seconds(max_wait_s) or 1.0
     load = sample(min(1.0, budget))
     if max_wait_s <= 0:
         return load
@@ -78,7 +90,7 @@ def wait_for_quiet_cpu(max_wait_s: float, below_pct: float = 15.0, cpus: list[in
             print(f"[wait] CPU busy: {load}%; waited {budget - remaining:.0f} s", flush=True)
         time.sleep(min(2, remaining))
         remaining = budget - (time.perf_counter() - t0)
-        if remaining <= 0:
+        if remaining < MIN_CPU_SAMPLE_S:
             break
         load = sample(min(1.0, remaining))
     return load
@@ -95,7 +107,11 @@ def cpu_snapshot(worker_pid: int | None = None, cpus: list[int] | None = None) -
             c = p.cpu_times()
             ours += c.user + c.system
         except psutil.Error:
-            pass
+            # A short-lived child of the original benchmark may have exited. Both
+            # resident predictors must remain measurable throughout a matched run.
+            if worker_pid is not None:
+                raise
+
     def busy(times):
         seconds = times.user + times.system
         if worker_pid is not None:

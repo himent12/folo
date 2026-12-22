@@ -20,7 +20,7 @@ from pathlib import Path
 
 sys.path[:0] = [str(Path(__file__).resolve().parent), str(Path(__file__).resolve().parents[1])]
 from _common import cli, isolate_ultralytics, read_json  # noqa: E402
-from bench_timing import cpu_cores_busy, cpu_snapshot, percentile, wait_for_quiet_cpu  # noqa: E402
+from bench_timing import cpu_cores_busy, cpu_snapshot, cpu_wait_seconds, percentile, wait_for_quiet_cpu  # noqa: E402
 
 MODELS = ("folo-n", "folo-s", "yolo26n", "yolo26s")
 CASES = tuple(f"{model}/{mode}" for model in MODELS
@@ -125,6 +125,7 @@ def run(worker, weights: Path, images: list[Path], target: str, wait: float, thr
         rgb = np.frombuffer(read_rgb(worker.stdout, h, w, c), dtype=np.uint8).reshape(h, w, c)
         bgr.append(np.ascontiguousarray(rgb[:, :, ::-1]))
     if cpu:
+        cv2.setNumThreads(threads)
         torch.set_num_threads(threads)
         if header["gpu"] is not None or header["rayon_threads"] != threads:
             raise RuntimeError("unexpected FOLO CPU execution settings")
@@ -178,8 +179,8 @@ def run(worker, weights: Path, images: list[Path], target: str, wait: float, thr
             raise RuntimeError(f"unexpected input tensor for {case}: {seen}")
         if backend.end2end != (mode == "e2e") or backend.fp16 != fp16 or yolo.predictor.args.rect:
             raise RuntimeError(f"unexpected inference configuration for {case}")
-        if cpu and torch.get_num_threads() != threads:
-            raise RuntimeError("PyTorch changed its CPU thread count")
+        if cpu and (torch.get_num_threads() != threads or cv2.getNumThreads() != threads):
+            raise RuntimeError("PyTorch or OpenCV changed its CPU thread count")
         if torch.backends.cudnn.allow_tf32 or torch.backends.cuda.matmul.allow_tf32:
             raise RuntimeError("TF32 unexpectedly enabled")
         return {"ns": ns, "boxes": boxes}
@@ -239,7 +240,7 @@ def main():
                   ("--cpus", dict(type=str, help="comma-separated logical CPU indices available to both processes")),
                   ("--monitor-cpus", dict(type=str, help="measure contention on pinned processors and their SMT siblings")),
                   ("--threads", dict(type=int, choices=(1, 8), default=8, help="threads for each CPU predictor")),
-                  ("--wait", dict(type=float, default=120, help="seconds to wait for a quiet machine"))], __doc__)
+                  ("--wait", dict(type=cpu_wait_seconds, default=120, help="seconds to wait, zero or at least 0.5"))], __doc__)
     affinity = None
     monitor = None
     if args.monitor_cpus and not args.cpus:

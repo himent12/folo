@@ -59,14 +59,21 @@ Key takeaways:
 
 ## Blackwell single-image latency and throughput
 
-Measured on the same RTX PRO 6000 Blackwell (`Vulkan`, `FOLO_GPU_TENSOR_CORES=1`, `folo predict --imgsz 640 --conf 0.25 --fusion sebf --score dfl-rank --iou 0.78 --refine-edges`) over the first 128 `val2017` JPEGs (dropping the first 8 warmup images; 120 timed images), plus full 5,000-image `val2017` batch-32 wall time:
+We ran `folo predict --imgsz 640 --conf 0.25 --fusion sebf --score dfl-rank --iou 0.78 --refine-edges`
+on the RTX PRO 6000 Blackwell with Vulkan and `FOLO_GPU_TENSOR_CORES=1`. The batch-one
+test used rectangular letterboxing, a target side of 640 pixels and the first 128
+`val2017` JPEGs. We timed 120 images after eight warm-ups.
 
-| Packed model | Precision | Batch-1 GPU inference (median / mean) | Batch-1 full E2E (median / mean, incl. JPEG + postproc) | 5,000-image `val2017` wall (`batch=32`, FP32) |
+The log gives one end-to-end time for each configuration without identifying it as
+a mean or a median. We preserve those times below. The last column shows separate
+[batch-32 validation runs](../BENCHMARKS.md#gpu-results) on all 5,000 photos with square inputs.
+
+| Packed model | Precision | Batch-one GPU timing | Full prediction including JPEG and postprocessing (statistic unspecified) | Validation time (batch 32, FP32) |
 |---|---|---:|---:|---:|
-| `folo-n-frontier-lean.folo` (`1.80 MB`) | FP16 + TC | **1.374 ms** / 1.540 ms | **3.758 ms** (266 FPS) | — |
-| `folo-n-frontier-lean.folo` (`1.80 MB`) | FP32 | **1.717 ms** / 1.988 ms | **4.132 ms** (242 FPS) | **3.24–3.61 s** (~1,450 img/s) |
-| `folo2-s-frontier.folo` (`4.93 MB`) | FP16 + TC | 0.416 ms submit + 1.815 ms sync/post | **4.283 ms** (233 FPS) | — |
-| `folo2-s-frontier.folo` (`4.93 MB`) | FP32 | 0.442 ms submit + 2.382 ms sync/post | **4.904 ms** (204 FPS) | **6.56–6.61 s** (~758 img/s) |
+| `folo-n-frontier-lean.folo` (`1.80 MB`) | FP16 + TC | 1.374 ms median, 1.540 ms mean | 3.758 ms | — |
+| `folo-n-frontier-lean.folo` (`1.80 MB`) | FP32 | 1.717 ms median, 1.988 ms mean | 4.132 ms | 3.24–3.61 s |
+| `folo2-s-frontier.folo` (`4.93 MB`) | FP16 + TC | 0.416 ms submit + 1.815 ms sync/post | 4.283 ms | — |
+| `folo2-s-frontier.folo` (`4.93 MB`) | FP32 | 0.442 ms submit + 2.382 ms sync/post | 4.904 ms | 6.56–6.61 s |
 
 ## Artifact digests
 

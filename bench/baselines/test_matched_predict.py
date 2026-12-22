@@ -101,7 +101,8 @@ class MatchedPredictTest(unittest.TestCase):
 
     def test_require_a_single_pinned_thread_and_full_telemetry(self):
         run = published()
-        for key in ("worker_sha256", "warmup_calls", "val2017", "precision", "torch_threads", "rayon_threads"):
+        for key in ("worker_sha256", "warmup_calls", "val2017", "precision", "torch_threads", "rayon_threads",
+                    "opencv_threads"):
             with self.subTest(key=key), self.assertRaises(ValueError):
                 check_matched_run({**run, key: None})
         for affinity in (None, [0, 1], [-1], [True], [run["logical_cpus"]]):
@@ -125,6 +126,18 @@ class MatchedPredictTest(unittest.TestCase):
         for changes in invalid:
             with self.subTest(changes=changes), self.assertRaises(ValueError):
                 check_matched_run({**run, **changes})
+
+    def test_reject_substituted_checkpoints_and_unphysical_cpu_time(self):
+        for filename in published()["sha256"]:
+            run = published()
+            run["sha256"][filename] = "0" * 64
+            with self.subTest(filename=filename), self.assertRaisesRegex(ValueError, "checkpoints"):
+                check_matched_run(run)
+        for invalid in (0, 1.5, 50):
+            run = published()
+            run["telemetry"][0]["cpu_cores_busy"][CASES[0]]["ours"] = invalid
+            with self.subTest(invalid=invalid), self.assertRaisesRegex(ValueError, "predictor CPU time"):
+                check_matched_run(run)
 
     def test_reject_stale_summary_and_invalid_telemetry(self):
         run = published()

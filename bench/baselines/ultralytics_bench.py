@@ -9,7 +9,8 @@ sys.path[:0] = [str(p) for p in (Path(__file__).resolve().parent, Path(__file__)
 
 from _common import cli, isolate_ultralytics, read_json, write_json  # noqa: E402
 from bench_timing import (  # noqa: E402,F401  (percentile, summarize: test_ultralytics_bench.py)
-    cpu_cores_busy, cpu_snapshot, percentile, summarize, summarize_training, time_cuda, time_host, wait_for_quiet_cpu,
+    cpu_cores_busy, cpu_snapshot, cpu_wait_seconds, percentile, summarize, summarize_training, time_cuda, time_host,
+    wait_for_quiet_cpu,
 )
 from bench_workloads import IMGSZ, MODELS, TRAIN_MODELS, load_detection_model, make_dataset, predict_e2e, sample_images  # noqa: E402
 
@@ -357,7 +358,7 @@ _CLI_ARGS = (
     ("--n-train", {"type": int, "default": 512}), ("--n-val", {"type": int, "default": 64}),
     ("--epochs", {"type": int, "default": 2}), ("--train-repeats", {"type": int, "default": 2}),
     ("--train-append", {"action": "store_true"}), ("--quick", {"action": "store_true"}),
-    ("--max-wait", {"type": float, "default": 3600}), ("--amp", {"type": int, "default": 1, "help": argparse.SUPPRESS}),
+    ("--max-wait", {"type": cpu_wait_seconds, "default": 3600, "help": "zero or at least 0.5 seconds"}), ("--amp", {"type": int, "default": 1, "help": argparse.SUPPRESS}),
     ("--_train-one", {"dest": "train_one", "type": Path, "help": argparse.SUPPRESS}),
     ("--_out-json", {"dest": "out_json", "type": Path, "help": argparse.SUPPRESS}),
     ("--_data-yaml", {"dest": "data_yaml", "type": Path, "help": argparse.SUPPRESS}),
