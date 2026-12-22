@@ -165,13 +165,13 @@ fn spd_rows(src: &[f32], d0: &mut [f32], d1: &mut [f32], d2: &mut [f32], d3: &mu
 /// Lossless `2×2` space-to-depth on contiguous NCHW `[B, C, H, W] -> [B, 4·C, H/2, W/2]`
 /// in block-major `[4, C]` order (`(0,0), (0,1), (1,0), (1,1)`).
 pub(crate) fn space_to_depth_2x2(x: &[f32], (b, c, h, w): (usize, usize, usize, usize)) -> Vec<f32> {
+    if b == 0 || c == 0 || h == 0 || w == 0 {
+        return alloc_uninit(0);
+    }
     let (oh, ow) = (h / 2, w / 2);
     let (hw, ohw) = (h * w, oh * ow);
     let total = b * 4 * c * ohw;
     let mut out = alloc_uninit(total);
-    if total == 0 {
-        return out;
-    }
     let threads = rayon::current_num_threads().max(1);
     let run_img = |(bi, dst_img): (usize, &mut [f32])| {
         let src_img = &x[bi * c * hw..(bi + 1) * c * hw];

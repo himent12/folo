@@ -587,21 +587,26 @@ fn liveness_aliasing_bucket_adoption_and_unused_eviction() {
 
 #[test]
 fn plan_n_way_dynamic_binds_eager_head_start_and_vram_scaled_limits() {
-    // 1. VRAM-scaled plan byte limit formula across unknown/WebGPU and discrete GPU sizes.
+    // 1. VRAM-scaled plan byte limit formula across unknown/WebGPU, integrated, and discrete GPUs.
     const GIB: u64 = 1 << 30;
     const MIB: u64 = 1 << 20;
-    assert_eq!(crate::context::plan_byte_limits_for_test(0), (GIB, 256 * MIB));
-    assert_eq!(crate::context::plan_byte_limits_for_test(2 * GIB), (GIB, 256 * MIB));
-    assert_eq!(crate::context::plan_byte_limits_for_test(4 * GIB), (GIB, 512 * MIB));
-    assert_eq!(crate::context::plan_byte_limits_for_test(8 * GIB), (2 * GIB, GIB));
-    assert_eq!(crate::context::plan_byte_limits_for_test(16 * GIB), (4 * GIB, GIB));
-    assert_eq!(crate::context::plan_byte_limits_for_test(24 * GIB), (4 * GIB, GIB));
+    assert_eq!(crate::context::plan_byte_limits_for_test(0, true), (GIB, 256 * MIB));
+    assert_eq!(crate::context::plan_byte_limits_for_test(0, false), (GIB, 256 * MIB));
+    assert_eq!(crate::context::plan_byte_limits_for_test(16 * GIB, false), (GIB, 256 * MIB));
+    assert_eq!(crate::context::plan_byte_limits_for_test(2 * GIB, true), (GIB, 256 * MIB));
+    assert_eq!(crate::context::plan_byte_limits_for_test(4 * GIB, true), (GIB, 512 * MIB));
+    assert_eq!(crate::context::plan_byte_limits_for_test(8 * GIB, true), (2 * GIB, GIB));
+    assert_eq!(crate::context::plan_byte_limits_for_test(16 * GIB, true), (4 * GIB, GIB));
+    assert_eq!(crate::context::plan_byte_limits_for_test(24 * GIB, true), (4 * GIB, GIB));
 
-    let Some((ctx, d)) = register_private_dev(19) else { return };
+    let Some((ctx, d)) = super::alloc_private_dev() else { return };
     let _g = no_grad();
     assert_eq!(
         ctx.plan_byte_limits(),
-        crate::context::plan_byte_limits_for_test(ctx.vram_stats().dedicated_bytes)
+        crate::context::plan_byte_limits_for_test(
+            ctx.vram_stats().dedicated_bytes,
+            ctx.summary().device_type == "DiscreteGpu",
+        )
     );
 
     // 2. N-way (8-entry) dynamic bind cache eliminates bind-group thrashing when rotating across 6 input buffers.
@@ -645,10 +650,15 @@ fn plan_n_way_dynamic_binds_eager_head_start_and_vram_scaled_limits() {
 
     // 4. `trim_pool()` clears dynamic bind caches without dropping the cached plan.
     ctx.trim_pool();
+    let bg_trim = ctx.work_stats().bind_groups;
     let r_before = plans.replays();
     let out = plans.run(&[1], &xs[0], &|f| f(&w), call).unwrap();
     assert_eq!(plans.replays(), r_before + 1);
-    assert_eq!(out[0].to_vec::<f32>().unwrap(), call(&xs[0]).unwrap()[0].to_vec::<f32>().unwrap());
+    assert!(
+        ctx.work_stats().bind_groups > bg_trim,
+        "trim_pool() must clear dynamic bind cache so next replay recreates bind groups"
+    );
+    assert_eq!(&out[0].to_vec::<f32>().unwrap(), &wants[0]);
 
     // 5. Eager mode's 16-dispatch head-start is preserved after default plan replay.
     ctx.sync().unwrap();
@@ -681,4 +691,69 @@ fn plan_n_way_dynamic_binds_eager_head_start_and_vram_scaled_limits() {
         assert_eq!(out[0].to_vec::<f32>().unwrap()[0], 3.0);
     }
     assert_eq!(multi.replays() - r0, 12, "all 12 distinct shapes must replay without LRU thrashing");
+
+    // 7. Automatic pool pressure trim (`soft_limit`) retires evicted buffers from `DynamicBindCache`.
+    let big_n = (MIB / 4) as usize; // 1 MiB F32 tensor
+    let big_w = on_dev(Tensor::full([big_n], 2.0f32), d);
+    let big_x = on_dev(Tensor::full([big_n], 3.0f32), d);
+    let big_call = |x: &Tensor| -> Result<Vec<Tensor>> { Ok(vec![x.mul(&big_w)?.add_scalar(1.0)?]) };
+    let p_press = ForwardPlans::new();
+    for _ in 0..3 {
+        let out = p_press.run(&[200], &big_x, &|f| f(&big_w), big_call).unwrap();
+        assert_eq!(out[0].to_vec::<f32>().unwrap()[0], 7.0);
+    }
+    assert_eq!(p_press.replays(), 1);
+    ctx.sync().unwrap();
+    let bg_steady = ctx.work_stats().bind_groups;
+    let out_steady = p_press.run(&[200], &big_x, &|f| f(&big_w), big_call).unwrap();
+    assert_eq!(out_steady[0].to_vec::<f32>().unwrap()[0], 7.0);
+    assert_eq!(ctx.work_stats().bind_groups, bg_steady, "steady replay hits dynamic bind cache");
+    drop(out_steady); // Return 1 MiB output buffer to idle pool while still referenced by `DynamicBindCache`.
+
+    let trims_before = ctx.vram_stats().pressure_trims;
+    let soft = ctx.vram_stats().live_bytes.saturating_add(2 * MIB);
+    ctx.set_vram_soft_limit(Some(soft));
+    // Trigger a pool miss > 2 MiB that forces `trim_pool_for_pressure` to evict the idle 1 MiB output buffer.
+    let spike = ctx.alloc(4 * MIB).unwrap();
+    let after_trim = ctx.vram_stats();
+    assert!(after_trim.pressure_trims > trims_before, "expected pressure trim");
+    assert_eq!(after_trim.pooled_bytes, 0, "expected idle pool buffers evicted under pressure");
+    drop(spike);
+    ctx.set_vram_soft_limit(None);
+
+    let bg_after_trim = ctx.work_stats().bind_groups;
+    let out_after = p_press.run(&[200], &big_x, &|f| f(&big_w), big_call).unwrap();
+    assert_eq!(out_after[0].to_vec::<f32>().unwrap()[0], 7.0);
+    assert!(
+        ctx.work_stats().bind_groups > bg_after_trim,
+        "pressure-evicted output buffer must have been retired from DynamicBindCache"
+    );
+    drop((out_after, p_press, big_x, big_w));
+
+    // 8. Crossing a submission boundary inside replay with explicit `set_flush_interval(64)` does not mutate `b.limit`.
+    ctx.set_flush_interval(64);
+    let p_lim = ForwardPlans::new();
+    let chain17 = |x: &Tensor| -> Result<Vec<Tensor>> {
+        (0..16).try_fold(x.mul(&w)?, |acc, _| acc.add_scalar(1.0)).map(|t| vec![t])
+    };
+    for _ in 0..3 {
+        let out = p_lim.run(&[300], &xs[0], &|f| f(&w), chain17).unwrap();
+        assert_eq!(out[0].to_vec::<f32>().unwrap()[0], 16.0);
+    }
+    assert_eq!(p_lim.replays(), 1);
+    ctx.sync().unwrap(); // resets `b.limit = 16`, `b.dispatches = 0`.
+    let subs_before = ctx.work_stats().submissions;
+    let _no_sync_out = p_lim.run(&[300], &xs[0], &|f| f(&w), chain17).unwrap();
+    // 17 dispatches under override(64) from idle: submits #1 at dispatch 16, leaving `b.dispatches == 1` and `b.limit == 16`.
+    assert_eq!(ctx.work_stats().submissions - subs_before, 1);
+    let mut eager = xs[0].clone();
+    for _ in 0..15 {
+        eager = eager.add_scalar(1.0).unwrap();
+    }
+    assert_eq!(
+        ctx.work_stats().submissions - subs_before,
+        2,
+        "replay crossing a submit boundary must leave eager `b.limit` at 16 (1 + 15 eager dispatches triggers submit #2)"
+    );
+    drop(eager);
 }

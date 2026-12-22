@@ -12,7 +12,7 @@ use crate::memory_budget::{
     AllocationKind, HeadroomEstimate, MemoryBudget, MemoryLimits, MemoryUsage, PeakMemory,
     aligned_within_limit,
 };
-use crate::pool::{GpuBuffer, PoolStats};
+use crate::pool::{GpuBuffer, PoolStats, Retired};
 
 impl AnchorCache {
     fn touch(&mut self, key: u64, matches: impl Fn(&[u32]) -> bool) -> Option<wgpu::Buffer> {
@@ -80,7 +80,7 @@ impl GpuContext {
         const MAX_ATTEMPTS: usize = 4;
         let sample = || {
             let pool = self.pool_stats();
-            let plan_bytes = self.plans().exclusive_bytes();
+            let plan_bytes = self.plans().bytes();
             let anchor_bytes: u64 =
                 lock_unpoison(&self.inner.anchors).entries.iter().map(|e| e.buf.size()).sum();
             let staging_bytes: u64 = self.staging().bufs.iter().map(|b| b.size()).sum();
@@ -132,11 +132,15 @@ impl GpuContext {
 
     /// Drops every cached free buffer in the pool and sweeps cached bind groups holding them.
     pub fn trim_pool(&self) {
-        // Lock order: plans -> plan.last (dropped before batch -> pool).
-        self.plans().clear_dynamic_binds();
-        let mut b = self.batch();
-        self.pool().clear();
-        self.sweep_binds(&mut b);
+        {
+            // Lock order: batch -> pool (same as encode/alloc).
+            let mut b = self.batch();
+            self.pool().clear();
+            let _ = self.sweep_binds(&mut b);
+        }
+        // Retire plan dynamic binds AFTER pool().clear() and dropping `b` so evicted buffers
+        // cannot be re-pinned in a concurrent window and `plans` is never locked under `batch`.
+        self.retire_plan_dynamic_binds(&Retired::All);
     }
 
     /// Reclaims cached pool buffers, plans, anchors, static caches, staging buffers, uniform chunks, and finished
@@ -398,13 +402,15 @@ impl GpuContext {
             };
             if evicted > 0 {
                 self.inner.vram.pressure_trims.fetch_add(1, Ordering::Relaxed);
-                self.sweep_binds(&mut b);
+                self.sweep_binds_locked(&mut b);
                 if b.encoder.is_some() {
                     self.submit(&mut b);
                 }
             }
             (evicted, over_soft_live)
         };
+        // `b` dropped above: `batch` is released and any swept buffers have already been retired
+        // from plan dynamic bind caches before we wait/poll so the driver can reclaim their VRAM.
         if evicted > 0 {
             if over_soft_live {
                 self.wait_idle()?;
@@ -444,10 +450,13 @@ impl GpuContext {
         {
             self.trim_pool_for_pressure(class, vram.soft_limit_bytes)?;
         }
-        if self.pool().prepare_miss(class, usage) > 0 {
+        let retired = if self.pool().prepare_miss(class, usage) > 0 {
             let mut b = self.batch();
-            self.sweep_binds(&mut b);
-        }
+            self.sweep_binds(&mut b)
+        } else {
+            Retired::None
+        };
+        self.retire_plan_dynamic_binds(&retired);
         let buf = self.create_buf_oom_guarded("folo-gpu pooled", class, usage, false)?;
         self.pool().commit_miss(&buf, class, usage);
         Ok(self.wrap_pooled(buf, class))

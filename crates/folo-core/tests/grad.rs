@@ -143,6 +143,18 @@ fn views_copies_and_dtype_roundtrip() -> Result<()> {
             && randn(&[2, 3, 4, 5], 29).space_to_depth_2x2().is_err()
             && randn(&[2, 4, 4], 29).space_to_depth_2x2().is_err()
     );
+    // Empty-tensor overflow guard (e.g. `[usize::MAX, 0, 2, 2]` must not overflow `b * 4`).
+    for (in_shape, out_shape) in [
+        ([0, 3, 4, 4], [0, 12, 2, 2]),
+        ([2, 0, 4, 4], [2, 0, 2, 2]),
+        ([2, 3, 0, 4], [2, 12, 0, 2]),
+        ([usize::MAX, 0, 2, 2], [usize::MAX, 0, 1, 1]),
+    ] {
+        let empty = Tensor::from_vec(Vec::<f32>::new(), in_shape)?;
+        let out = empty.space_to_depth_2x2()?;
+        assert_eq!(out.dims(), &out_shape);
+        assert_eq!(out.numel(), 0);
+    }
 
     // Pass-through gradient across F16 roundtrip.
     let xr = randn(&[3, 4], 23).requires_grad_();

@@ -8,10 +8,25 @@ use crate::error::{GpuError, Result};
 use crate::pipeline::{Kernel, KernelDef, KernelKey, Params, Spec, UNIFORM_SLOT};
 use crate::pool::Retired;
 
-/// Field order matters. A last use can drain callbacks that re-enter the
-/// context, so the batch mutex must be released before the device guard.
+struct RetireOnDrop<'a> {
+    ctx: &'a GpuContext,
+    retired: Retired,
+}
+
+impl Drop for RetireOnDrop<'_> {
+    fn drop(&mut self) {
+        let retired = std::mem::take(&mut self.retired);
+        self.ctx.retire_plan_dynamic_binds(&retired);
+    }
+}
+
+/// Field order matters:
+/// 1. `batch` drops first (releasing the batch mutex).
+/// 2. `plan_retired` drops second (acquiring `plans` / `plan.last` only after `batch` is released).
+/// 3. `device_use` drops last (a last use can drain callbacks that re-enter the context).
 pub(super) struct LockedBatch<'a> {
     batch: std::sync::MutexGuard<'a, Batch>,
+    plan_retired: RetireOnDrop<'a>,
     device_use: Option<super::wait::DeviceUse<'a>>,
 }
 
@@ -45,7 +60,16 @@ macro_rules! timed {
 
 impl GpuContext {
     pub(super) fn lock_for_submit(&self) -> LockedBatch<'_> {
-        LockedBatch { batch: self.batch(), device_use: None }
+        LockedBatch {
+            batch: self.batch(),
+            plan_retired: RetireOnDrop { ctx: self, retired: Retired::None },
+            device_use: None,
+        }
+    }
+
+    pub(super) fn sweep_binds_locked(&self, guard: &mut LockedBatch<'_>) {
+        let retired = self.sweep_binds(&mut guard.batch);
+        guard.plan_retired.retired.merge(retired);
     }
 
     /// Number of compiled pipelines in the cache.
@@ -153,12 +177,12 @@ impl GpuContext {
     }
 
     pub(super) fn submit<'a>(&'a self, guard: &mut LockedBatch<'a>) -> Option<wgpu::SubmissionIndex> {
+        if self.inner.retired.load(Ordering::Relaxed) {
+            self.sweep_binds_locked(guard);
+        }
         let b = &mut *guard.batch;
         b.pass = None;
         b.last_pipeline = None;
-        if self.inner.retired.load(Ordering::Relaxed) {
-            self.sweep_binds(b);
-        }
         let mut enc = b.encoder.take()?;
         // Both queue submission and the profiling wait can run user callbacks.
         // A plan can submit repeatedly while it holds one batch lock. Its first
@@ -252,10 +276,10 @@ impl GpuContext {
             },
         });
         let mut guard = self.lock_for_submit();
-        let b = &mut *guard;
         if self.inner.retired.load(Ordering::Relaxed) {
-            self.sweep_binds(b);
+            self.sweep_binds_locked(&mut guard);
         }
+        let b = &mut *guard;
         if b.cursor + UNIFORM_SLOT > UNIFORM_CHUNK {
             b.chunk += 1;
             b.cursor = 0;
@@ -302,13 +326,14 @@ impl GpuContext {
         Ok(())
     }
 
-    pub(super) fn sweep_binds(&self, b: &mut Batch) {
+    pub(super) fn sweep_binds(&self, b: &mut Batch) -> Retired {
         let retired = self.pool().take_retired();
-        match retired {
+        match &retired {
             Retired::None => {}
-            Retired::Some(ids) => b.binds.retire(&ids),
+            Retired::Some(ids) => b.binds.retire(ids),
             Retired::All => b.binds.clear(),
         }
+        retired
     }
 
     /// Toggles the bind-group cache on or off (turning it off clears existing entries).

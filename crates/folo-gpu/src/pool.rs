@@ -114,6 +114,26 @@ pub(crate) enum Retired {
     All,
 }
 
+impl Retired {
+    pub(crate) fn merge(&mut self, other: Retired) {
+        match other {
+            Retired::None => {}
+            Retired::All => *self = Retired::All,
+            Retired::Some(b) => match self {
+                Retired::All => {}
+                Retired::None => *self = Retired::Some(b),
+                Retired::Some(a) => {
+                    if a.len().saturating_add(b.len()) >= MAX_RETIRED {
+                        *self = Retired::All;
+                    } else {
+                        a.extend(b);
+                    }
+                }
+            },
+        }
+    }
+}
+
 impl Default for BufferPool {
     fn default() -> Self {
         Self::new(2 << 30)

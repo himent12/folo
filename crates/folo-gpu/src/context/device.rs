@@ -401,7 +401,8 @@ impl GpuContext {
         let env_flush = super::env_parse::<u32>(ENV_FLUSH_EVERY);
         let wait_spin_ns = super::env_parse::<u64>(super::ENV_WAIT_SPIN_US)
             .map_or(super::DEFAULT_WAIT_SPIN.as_nanos() as u64, |us| us.saturating_mul(1000));
-        let plan_store = super::plan::PlanStore::new(summary.memory_bytes);
+        let is_discrete = adapter.get_info().device_type == wgpu::DeviceType::DiscreteGpu;
+        let plan_store = super::plan::PlanStore::new(summary.memory_bytes, is_discrete);
         let ctx = Self {
             inner: Arc::new(Inner {
                 adapter,

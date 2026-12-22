@@ -1,4 +1,4 @@
-//! Data movement: permute / transpose (copy), concat, nearest upsampling and f32 ↔ f16 casts.
+//! Data movement: permute / transpose (copy), concat, nearest upsampling, `space_to_depth_2x2`, and f32 ↔ f16 casts.
 
 use super::{check_buf, prod, shape_numel, vec_prelude};
 use crate::DType;
