@@ -1,0 +1,182 @@
+// Studio and the command-line exporter share the renderer, ordering and inclusion rules.
+import { escape, figure, scale } from './lib.mjs';
+
+const MAX_ROWS = 12;
+const clean = (value) =>
+  String(value ?? '')
+    .toWellFormed()
+    .replace(/[\u0000-\u001f\u007f-\u009f\ufffe\uffff\u202a-\u202e\u2066-\u2069]/gu, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+function shorten(value, em) {
+  // Leave room for fallback fonts and full-width characters. Keep full names in the description.
+  let used = 0,
+    out = '';
+  for (const c of value) {
+    used += /[il.,':| ]/.test(c)
+      ? 0.36
+      : /[mwMW@%]/.test(c)
+        ? 1.12
+        : /[0-9a-z-]/.test(c)
+          ? 0.68
+          : /[A-Z]/.test(c)
+            ? 0.9
+            : 1.12;
+    if (used > em - 1) return out + '…';
+    out += c;
+  }
+  return out;
+}
+
+function entryLines(name) {
+  const first = shorten(name, 11.7);
+  if (first === name) return [name];
+  const prefix = first.slice(0, -1);
+  const boundary = prefix.lastIndexOf(' ');
+  const split = boundary > prefix.length / 3 ? boundary : prefix.length;
+  return [name.slice(0, split), shorten(name.slice(split).trimStart(), 11.7)];
+}
+
+function validScore(value, max = 1) {
+  return Number.isFinite(value) && value >= 0 && value <= max;
+}
+
+function currentEntries(input) {
+  const studio = Array.isArray(input?.entries) && input?.benchmark != null;
+  const meta = studio ? input.benchmark : input;
+  const rows = studio ? input.entries : input?.leaderboard;
+  if (
+    !Array.isArray(rows) ||
+    typeof meta.name !== 'string' ||
+    typeof meta.fingerprint !== 'string' ||
+    !Number.isSafeInteger(meta.images) ||
+    meta.images < 0
+  ) {
+    throw new Error('Expected a Studio leaderboard export or the JSON from folo bench show.');
+  }
+  const eligible = [];
+  for (const row of rows) {
+    const earlier = studio ? row.earlier_version : row.stale;
+    if (typeof earlier !== 'boolean' || typeof row.status !== 'string') {
+      throw new Error('Missing entry status or benchmark version flag.');
+    }
+    if (earlier || row.status !== 'done' || row.score == null) continue;
+    const { score, partial, map50_95: ap, ci95: ci } = row;
+    if (
+      typeof row.name !== 'string' ||
+      typeof partial !== 'boolean' ||
+      !validScore(score, 100) ||
+      (ap != null && !validScore(ap)) ||
+      (ci != null &&
+        (ap == null ||
+          !Array.isArray(ci) ||
+          ci.length !== 2 ||
+          !validScore(ci[0]) ||
+          !validScore(ci[1]) ||
+          ci[0] > ci[1]))
+    ) {
+      throw new Error('Invalid leaderboard score or mAP interval.');
+    }
+    eligible.push({ name: clean(row.name) || 'Untitled', score, partial, ap, ci });
+  }
+  if (!eligible.length) throw new Error('No scored entries for the current benchmark version.');
+  // Both sources supply leaderboard order for exact ties.
+  eligible.sort((a, b) => Number(a.partial) - Number(b.partial) || b.score - a.score);
+  return { meta, total: rows.length, eligible };
+}
+
+const interval = (ci) => (ci ? ci.map((v) => v.toFixed(3)).join('–') : '');
+
+// The score is a composite out of 100. The bootstrap interval only belongs to clean-image mAP.
+export function leaderboard(input, { mode = 'light', narrow = false } = {}) {
+  const { meta, total, eligible } = currentEntries(input);
+  const rows = eligible.slice(0, MAX_ROWS);
+  const name = clean(meta.name) || 'Unnamed benchmark';
+  const version = clean(meta.fingerprint);
+  const count = meta.images.toLocaleString('en-US') + (meta.images === 1 ? ' image' : ' images');
+  const subtitle = shorten(name, narrow ? 15 : 29) + '  ·  ' + count;
+  const describe = (r) =>
+    [
+      r.name,
+      r.partial ? 'partial' : '',
+      'score ' + r.score.toFixed(1),
+      r.ap == null ? 'mAP unavailable' : 'mAP ' + r.ap.toFixed(3),
+      r.ci ? '95% CI ' + interval(r.ci) : '',
+    ]
+      .filter(Boolean)
+      .join(', ');
+  const g = figure(
+    { mode, narrow },
+    {
+      title: 'Benchmark leaderboard',
+      subtitle,
+      desc: [name, version, ...rows.map(describe)].join('. '),
+    },
+  );
+  const { text, line, rect, point, out, pad, right, top, narrow: mobile } = g;
+  const barLeft = mobile ? pad : 244;
+  const barEnd = mobile ? 110 : 411;
+  const scoreEnd = mobile ? 166 : 474;
+  const dotLeft = mobile ? 192 : 510;
+  const dotEnd = mobile ? 274 : 638;
+  const scoreX = scale(0, 100, barLeft, barEnd);
+  const apX = scale(0, 1, dotLeft, dotEnd);
+  const rowH = mobile ? 77 : 57;
+  const origin = top + 30;
+  const bottom = origin + rowH * rows.length;
+  const header = (x, s) => text(x, top + 10, s, g.tick, g.secondary, 500);
+  if (!mobile) header(pad, 'Entry');
+  header(barLeft, 'Score / 100');
+  header(dotLeft, 'mAP50–95  ·  95% CI');
+  line(pad, origin, right, origin, g.axis);
+  rows.forEach((r, i) => {
+    const y = origin + rowH * i;
+    const mid = y + (mobile ? 48 : rowH / 2);
+    const color = r.partial ? g.context : g.series[0];
+    out.push('<g><title>' + escape(describe(r)) + '</title>');
+    if (i > 0) line(pad, y, right, y, g.grid);
+    if (mobile) {
+      text(pad, y + 21, shorten(r.name, r.partial ? 18 : 22), 15, g.ink, 500);
+      if (r.partial) text(right, y + 21, 'Partial', 13, g.secondary, 500, 'end');
+    } else {
+      const labels = entryLines(r.name);
+      labels.forEach((label, j) => text(pad, y + (labels.length === 2 ? 23 : 34) + 21 * j, label, 17, g.ink, 500));
+      if (r.partial) text(scoreEnd, y + 46, 'Partial', 13, g.secondary, 500, 'end');
+    }
+    const scoreY = !mobile && r.partial ? mid - 7 : mid;
+    const h = mobile ? 13 : 17;
+    rect(barLeft, scoreY - h / 2, barEnd - barLeft, h, g.grid, 2);
+    if (r.score > 0) rect(barLeft, scoreY - h / 2, scoreX(r.score) - barLeft, h, color, 2);
+    text(scoreEnd, scoreY + 5, r.score.toFixed(1), mobile ? 15 : 18, g.ink, 600, 'end');
+    if (r.ap == null) text(right, mid + 5, '—', g.body, g.secondary, 400, 'end');
+    else {
+      line(dotLeft, mid, dotEnd, mid, g.grid, 2);
+      if (r.ci) {
+        line(apX(r.ci[0]), mid, apX(r.ci[1]), mid, g.secondary, 2);
+        for (const v of r.ci) line(apX(v), mid - 6, apX(v), mid + 6, g.secondary, 1.4);
+      }
+      point(apX(r.ap), mid, 4.5, color, 0, g.paper, 1);
+      text(right, mid + (r.ci ? -3 : 5), r.ap.toFixed(3), mobile ? 15 : 17, g.ink, 600, 'end');
+      if (r.ci) text(right, mid + 15, interval(r.ci), mobile ? 13 : 14, g.secondary, 400, 'end');
+    }
+    out.push('</g>');
+  });
+  const coverage = rows.length === eligible.length ? rows.length : `${rows.length} of ${eligible.length}`;
+  const scope = `${coverage} ${eligible.length === 1 ? 'score' : 'scores'} for this version`;
+  const id = version ? 'Version ' + shorten([...version].slice(0, 12).join(''), 12) : '';
+  const notes = mobile
+    ? [scope, 'mAP scale 0–1  ·  95% intervals', id]
+    : [[scope, id].filter(Boolean).join('   ·   '), 'mAP runs from 0 to 1. Lines show 95% bootstrap intervals.'];
+  if (rows.some((r) => r.partial)) {
+    if (mobile) notes.push('Partial scores omit a metric,', 'condition or image.');
+    else notes.push('Partial scores omit a metric, condition or image. Complete entries rank first.');
+  }
+  return {
+    svg: g.finish(bottom, notes.filter(Boolean)),
+    scope,
+    shown: rows.length,
+    eligible: eligible.length,
+    total,
+  };
+}

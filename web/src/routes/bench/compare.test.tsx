@@ -225,7 +225,14 @@ describe('Export, Markdown/CSV, and a11y', () => {
     env.resetSubcase(); const dl = captureDownloads(env); await page(Benchmark, '#/benchmarks/bn_3c90', 18);
     await clickMenuItem(env.target, 'More benchmark actions', 'Export leaderboard CSV');
     await clickMenuItem(env.target, 'More benchmark actions', 'Export leaderboard JSON');
-    const [lbCsv, lbJson] = await dl.read(), parsedLb = JSON.parse(lbJson!.text);
+    await clickMenuItem(env.target, 'More benchmark actions', 'Export leaderboard chart (SVG)');
+    const [lbCsv, lbJson, lbChart] = await dl.read(), parsedLb = JSON.parse(lbJson!.text);
+    expect(lbChart!.filename).toBe('benchmark-fasteners-val-leaderboard.svg');
+    expect(lbChart!.text).toContain('Fasteners val');
+    expect(lbChart!.text).toContain('mAP50–95');
+    const parsed = new DOMParser().parseFromString(lbChart!.text, 'image/svg+xml');
+    expect(parsed.documentElement.localName).toBe('svg');
+    expect(parsed.querySelectorAll('g > title')).toHaveLength(parsedLb.entries.filter((e: { rank: number | null }) => e.rank !== null).slice(0, 12).length);
     expect([lbCsv!.filename, lbCsv!.text.includes('rank,id,name,contestant,status,score'), parsedLb.benchmark.id, parsedLb.count > 0]).toEqual(['benchmark-fasteners-val-leaderboard.csv', true, 'bn_3c90', true]);
 
     env.resetSubcase();

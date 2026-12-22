@@ -1,11 +1,11 @@
 // Static, self-contained SVG for README pictures and the documentation site.
-import { readFileSync } from 'node:fs';
+import tokens from '../../design/tokens.json' with { type: 'json' };
+import artwork from '../../design/artwork.json' with { type: 'json' };
 
-export const read = (path) => JSON.parse(readFileSync(new URL(path, import.meta.url), 'utf8'));
-const { color, font } = read('../../design/tokens.json');
-const { wordmark } = read('../../design/artwork.json');
+const { color, font } = tokens;
+const { wordmark } = artwork;
 const family = [font.sans.family, ...font.sans.fallback].map((s) => (s.includes(' ') ? `'${s}'` : s)).join(', ');
-const escape = (s) =>
+export const escape = (s) =>
   String(s).replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;').replaceAll('"', '&quot;');
 export const n = (v) => {
   if (!Number.isFinite(v)) throw new Error(`Invalid SVG coordinate ${v}`);

@@ -5,11 +5,13 @@ import { speedups, trainingCosts, transfer } from './comparisons.mjs';
 import { downloads } from './detectors.mjs';
 import { latency } from './latency.mjs';
 import { forecast, training } from './lines.mjs';
-import { data, cpu } from './records.mjs';
+import { leaderboard } from './leaderboard.mjs';
+import { data, cpu, exampleLeaderboard } from './records.mjs';
 
 const output = new URL('../../docs/img/charts/', import.meta.url);
 const figures = [
   ['accuracy', release, data.detectors],
+  ['leaderboard', (opts, input) => leaderboard(input, opts).svg, exampleLeaderboard],
   ['models-v2', downloads, data.detectors],
   ['prediction-latency', latency, cpu],
   ['omni-forecast', forecast, data.omni_forecast],

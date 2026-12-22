@@ -554,6 +554,14 @@ folo bench run bn_3f9a0c1e5b7d --predictions yolo.jsonl --name yolo26n
 folo bench show bn_3f9a0c1e5b7d --json
 ```
 
+To [share the leaderboard as a chart](BENCH.md#export-a-leaderboard-chart), save that JSON.
+From a FOLO source checkout with Node.js 22.12 or later, choose a new SVG filename.
+
+```sh
+folo bench show bn_3f9a0c1e5b7d --json > board.json
+node tools/charts/export.mjs board.json board.svg
+```
+
 ## World models
 
 `folo world` drives FOLO's action-conditioned Rectified Flow world models ([WORLD.md](WORLD.md)) directly from the command line: synthetic episode dataset generation across all 10 built-in 2D/3D environments, custom video/frames/JSONL dataset import, `.fep` packing & splitting, dataset stats and validation, `WorldVae` spatial codec training/export/inspect, pixel & latent `FlowWorldModel` training (with rectangular `WxH`, recurrent memory/BPTT, multi-step ramped Self-Forcing, Shortcut self-consistency distillation, Diffusion Forcing context noise, ODE time schedules & CFG rescaling, RAM cache, and sequence augmentation; cloud GPU world runs are launched via Server API, Studio, Desktop, and MCP) and bit-exact resume, batched GPU evaluation, the 4-axis world benchmark suite (`folo-bench::world`), autoregressive rollouts with PNG filmstrips, weight export, and `.folo` header inspection.

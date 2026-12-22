@@ -1,0 +1,74 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="800" height="462" viewBox="0 0 800 462" role="img" aria-labelledby="title desc" font-family="Geist, system-ui, -apple-system, 'Segoe UI', sans-serif" style="font-variant-numeric:tabular-nums">
+<title id="title">Benchmark leaderboard</title>
+<desc id="desc">COCO · Nov 2026  ·  300 images COCO · Nov 2026. . folo-n-coco-long, score 52.9, mAP 0.354, 95% CI 0.324–0.390. Long via ONNX, score 52.8, mAP 0.356, 95% CI 0.325–0.394. folo-n-coco, score 52.2, mAP 0.359, 95% CI 0.330–0.392. Haiku (24/300), partial, score 30.0, mAP 0.372, 95% CI 0.269–0.473 4 scores for this version mAP runs from 0 to 1. Lines show 95% bootstrap intervals. Partial scores omit a metric, condition or image. Complete entries rank first.</desc>
+<rect x=".5" y=".5" width="799" height="461" rx="12" fill="#FFFFFF" stroke="#15223922"/>
+<text x="36" y="51" text-anchor="start" font-size="30" font-weight="600" fill="#0C0E12" letter-spacing="-0.02em">Benchmark leaderboard</text>
+<text x="36" y="80" text-anchor="start" font-size="17" font-weight="400" fill="#485362">COCO · Nov 2026  ·  300 images</text>
+<text x="36" y="116" text-anchor="start" font-size="15" font-weight="500" fill="#485362">Entry</text>
+<text x="244" y="116" text-anchor="start" font-size="15" font-weight="500" fill="#485362">Score / 100</text>
+<text x="510" y="116" text-anchor="start" font-size="15" font-weight="500" fill="#485362">mAP50–95  ·  95% CI</text>
+<path d="M36 136L764 136" fill="none" stroke="#0A0E1429" stroke-width="1"/>
+<g><title>folo-n-coco-long, score 52.9, mAP 0.354, 95% CI 0.324–0.390</title>
+<text x="36" y="170" text-anchor="start" font-size="17" font-weight="500" fill="#0C0E12">folo-n-coco-long</text>
+<rect x="244" y="156" width="167" height="17" rx="2" fill="#0A0E140F"/>
+<rect x="244" y="156" width="88.34" height="17" rx="2" fill="#0A8FD6"/>
+<text x="474" y="169.5" text-anchor="end" font-size="18" font-weight="600" fill="#0C0E12">52.9</text>
+<path d="M510 164.5L638 164.5" fill="none" stroke="#0A0E140F" stroke-width="2"/>
+<path d="M551.47 164.5L559.92 164.5" fill="none" stroke="#485362" stroke-width="2"/>
+<path d="M551.47 158.5L551.47 170.5" fill="none" stroke="#485362" stroke-width="1.4"/>
+<path d="M559.92 158.5L559.92 170.5" fill="none" stroke="#485362" stroke-width="1.4"/>
+<circle cx="555.31" cy="164.5" r="4.5" fill="#0A8FD6" stroke="#FFFFFF" stroke-width="1"/>
+<text x="764" y="161.5" text-anchor="end" font-size="17" font-weight="600" fill="#0C0E12">0.354</text>
+<text x="764" y="179.5" text-anchor="end" font-size="14" font-weight="400" fill="#485362">0.324–0.390</text>
+</g>
+<g><title>Long via ONNX, score 52.8, mAP 0.356, 95% CI 0.325–0.394</title>
+<path d="M36 193L764 193" fill="none" stroke="#0A0E140F" stroke-width="1"/>
+<text x="36" y="227" text-anchor="start" font-size="17" font-weight="500" fill="#0C0E12">Long via ONNX</text>
+<rect x="244" y="213" width="167" height="17" rx="2" fill="#0A0E140F"/>
+<rect x="244" y="213" width="88.18" height="17" rx="2" fill="#0A8FD6"/>
+<text x="474" y="226.5" text-anchor="end" font-size="18" font-weight="600" fill="#0C0E12">52.8</text>
+<path d="M510 221.5L638 221.5" fill="none" stroke="#0A0E140F" stroke-width="2"/>
+<path d="M551.6 221.5L560.43 221.5" fill="none" stroke="#485362" stroke-width="2"/>
+<path d="M551.6 215.5L551.6 227.5" fill="none" stroke="#485362" stroke-width="1.4"/>
+<path d="M560.43 215.5L560.43 227.5" fill="none" stroke="#485362" stroke-width="1.4"/>
+<circle cx="555.57" cy="221.5" r="4.5" fill="#0A8FD6" stroke="#FFFFFF" stroke-width="1"/>
+<text x="764" y="218.5" text-anchor="end" font-size="17" font-weight="600" fill="#0C0E12">0.356</text>
+<text x="764" y="236.5" text-anchor="end" font-size="14" font-weight="400" fill="#485362">0.325–0.394</text>
+</g>
+<g><title>folo-n-coco, score 52.2, mAP 0.359, 95% CI 0.330–0.392</title>
+<path d="M36 250L764 250" fill="none" stroke="#0A0E140F" stroke-width="1"/>
+<text x="36" y="284" text-anchor="start" font-size="17" font-weight="500" fill="#0C0E12">folo-n-coco</text>
+<rect x="244" y="270" width="167" height="17" rx="2" fill="#0A0E140F"/>
+<rect x="244" y="270" width="87.17" height="17" rx="2" fill="#0A8FD6"/>
+<text x="474" y="283.5" text-anchor="end" font-size="18" font-weight="600" fill="#0C0E12">52.2</text>
+<path d="M510 278.5L638 278.5" fill="none" stroke="#0A0E140F" stroke-width="2"/>
+<path d="M552.24 278.5L560.18 278.5" fill="none" stroke="#485362" stroke-width="2"/>
+<path d="M552.24 272.5L552.24 284.5" fill="none" stroke="#485362" stroke-width="1.4"/>
+<path d="M560.18 272.5L560.18 284.5" fill="none" stroke="#485362" stroke-width="1.4"/>
+<circle cx="555.95" cy="278.5" r="4.5" fill="#0A8FD6" stroke="#FFFFFF" stroke-width="1"/>
+<text x="764" y="275.5" text-anchor="end" font-size="17" font-weight="600" fill="#0C0E12">0.359</text>
+<text x="764" y="293.5" text-anchor="end" font-size="14" font-weight="400" fill="#485362">0.330–0.392</text>
+</g>
+<g><title>Haiku (24/300), partial, score 30.0, mAP 0.372, 95% CI 0.269–0.473</title>
+<path d="M36 307L764 307" fill="none" stroke="#0A0E140F" stroke-width="1"/>
+<text x="36" y="341" text-anchor="start" font-size="17" font-weight="500" fill="#0C0E12">Haiku (24/300)</text>
+<text x="474" y="353" text-anchor="end" font-size="13" font-weight="500" fill="#485362">Partial</text>
+<rect x="244" y="320" width="167" height="17" rx="2" fill="#0A0E140F"/>
+<rect x="244" y="320" width="50.1" height="17" rx="2" fill="#80868F"/>
+<text x="474" y="333.5" text-anchor="end" font-size="18" font-weight="600" fill="#0C0E12">30.0</text>
+<path d="M510 335.5L638 335.5" fill="none" stroke="#0A0E140F" stroke-width="2"/>
+<path d="M544.43 335.5L570.54 335.5" fill="none" stroke="#485362" stroke-width="2"/>
+<path d="M544.43 329.5L544.43 341.5" fill="none" stroke="#485362" stroke-width="1.4"/>
+<path d="M570.54 329.5L570.54 341.5" fill="none" stroke="#485362" stroke-width="1.4"/>
+<circle cx="557.62" cy="335.5" r="4.5" fill="#80868F" stroke="#FFFFFF" stroke-width="1"/>
+<text x="764" y="332.5" text-anchor="end" font-size="17" font-weight="600" fill="#0C0E12">0.372</text>
+<text x="764" y="350.5" text-anchor="end" font-size="14" font-weight="400" fill="#485362">0.269–0.473</text>
+</g>
+<path d="M36 364L764 364" fill="none" stroke="#0A0E1429" stroke-width="1"/>
+<text x="36" y="395" text-anchor="start" font-size="15" font-weight="400" fill="#485362">4 scores for this version</text>
+<text x="36" y="415" text-anchor="start" font-size="15" font-weight="400" fill="#485362">mAP runs from 0 to 1. Lines show 95% bootstrap intervals.</text>
+<text x="36" y="435" text-anchor="start" font-size="15" font-weight="400" fill="#485362">Partial scores omit a metric, condition or image. Complete entries rank first.</text>
+<g transform="translate(708.11 400.45) scale(0.27)">
+<path d="M10 91V47H0V31H10V28C10 10 21 1 39 1H50L45 17H39C31 17 28 21 28 28V31H44L39 47H28V91ZM75 29a32 32 0 1 0 0 64 32 32 0 1 0 0-64ZM75 46a14 15 0 1 1 0 30 14 15 0 1 1 0-30ZM116 6 134 0V91H116Z" fill="#0C0E12" fill-rule="evenodd"/>
+<path d="M177 29H175A32 32 0 1 0 207 61V59H189V61A14 15 0 1 1 175 46H177ZM197 29a10 10 0 1 0 0 20 10 10 0 1 0 0-20Z" fill="#679400"/></g>
+</svg>

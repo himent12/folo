@@ -1,0 +1,114 @@
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { test } from 'node:test';
+import { fileURLToPath } from 'node:url';
+import { leaderboard } from './leaderboard.mjs';
+
+const meta = { name: 'Fasteners', images: 80, fingerprint: '5d49f23c707d' };
+const entry = {
+  status: 'done',
+  score: 76.3,
+  partial: false,
+  map50_95: 0.737,
+  ci95: [0.715, 0.762],
+  stale: false,
+  name: 'Nano',
+};
+const cli = (rows) => ({ ...meta, leaderboard: rows });
+
+test('the CLI and Studio agree on eligibility, composite scores and mAP intervals', () => {
+  const rows = [
+    { ...entry, score: 99, name: 'Partial result', partial: true },
+    { ...entry, score: 0, name: 'Zero', map50_95: 0, ci95: null },
+    { ...entry, score: 100, stale: true, name: 'Past version' },
+    { ...entry, status: 'running', score: null, name: 'In progress' },
+    entry,
+  ];
+  const a = leaderboard(cli(rows));
+  const b = leaderboard({
+    benchmark: meta,
+    entries: rows.map(({ stale, ...r }) => ({ ...r, earlier_version: stale })),
+  });
+  assert.deepEqual(a, b);
+  assert.equal(a.scope, '3 scores for this version');
+  assert.equal(leaderboard(cli([entry])).scope, '1 score for this version');
+  assert.deepEqual([a.shown, a.eligible, a.total], [3, 3, 5]);
+  assert.match(
+    a.svg,
+    /Nano, score 76.3, mAP 0.737, 95% CI 0.715–0.762.*Zero, score 0.0, mAP 0.000.*Partial result, partial, score 99.0/,
+  );
+  assert.doesNotMatch(a.svg, /Past version|In progress/);
+});
+
+test('bound large leaderboards and report coverage in the figure', () => {
+  const data = Array.from({ length: 17 }, (_, i) => ({ ...entry, name: 'model-' + i, score: i }));
+  for (const mode of ['light', 'dark'])
+    for (const narrow of [true, false]) {
+      const { svg, shown } = leaderboard(cli(data), { mode, narrow });
+      assert.equal(shown, 12);
+      assert.match(svg, /12 of 17 scores for this version/);
+      assert.match(svg, /model-16, score/);
+      assert.doesNotMatch(svg, /model-4, score/);
+      assert.match(svg, narrow ? /width="400"/ : /width="800"/);
+    }
+});
+
+test('names stay text and controls cannot corrupt the XML', () => {
+  const name = 'X</title><script>"&"\u0000\u202e' + 'Ω'.repeat(120);
+  const { svg } = leaderboard({ ...cli([{ ...entry, name }]), name });
+  assert.match(svg, /X&lt;\/title&gt;&lt;script&gt;&quot;&amp;&quot;/);
+  assert.match(svg, /…/);
+  assert.doesNotMatch(svg, /<script|\u0000|\u202e/);
+});
+
+test('bound wide labels without losing the accessible name', () => {
+  for (const letter of ['m', 'W']) {
+    const name = letter.repeat(160);
+    for (const narrow of [true, false]) {
+      const { svg } = leaderboard(cli([{ ...entry, name }]), { mode: 'dark', narrow });
+      assert.ok(svg.includes(name));
+      const labels = [...svg.matchAll(/<text [^>]*>([^<]*)<\/text>/g)].map((m) => m[1]);
+      assert.ok(labels.some((s) => s.endsWith('…')));
+      assert.ok(!labels.some((s) => s.includes(letter.repeat(narrow ? 20 : 11))));
+    }
+  }
+});
+
+test('refuse invalid input, stale results, absent flags and out-of-range scores', () => {
+  assert.throws(() => leaderboard({}), /Expected/);
+  assert.throws(() => leaderboard(cli([{ ...entry, stale: true }])), /No scored/);
+  for (const fields of [
+    { stale: null },
+    { score: -1 },
+    { score: 101 },
+    { map50_95: 76 },
+    { ci95: [0.7, 0.5] },
+    { ci95: [0, 2] },
+    { partial: 1 },
+  ]) {
+    assert.throws(() => leaderboard(cli([{ ...entry, ...fields }])));
+  }
+});
+
+test('read Windows JSON, and never overwrite an existing graphic', (t) => {
+  const dir = mkdtempSync(join(process.env.FOLO_TEST_TMP || tmpdir(), 'folo-figure-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const source = join(dir, 'board.json'),
+    file = join(dir, 'result.svg');
+  writeFileSync(source, '\uFEFF' + JSON.stringify(cli([entry])), 'utf16le');
+  const render = () =>
+    spawnSync(
+      process.execPath,
+      [fileURLToPath(new URL('./export.mjs', import.meta.url)), source, file, '--narrow', '--dark'],
+      { encoding: 'utf8' },
+    );
+  const first = render();
+  assert.equal(first.status, 0, first.stderr);
+  const expected = leaderboard(cli([entry]), { mode: 'dark', narrow: true }).svg;
+  assert.equal(readFileSync(file, 'utf8'), expected);
+  assert.match(render().stderr, /already exists/);
+  assert.equal(readFileSync(file, 'utf8'), expected);
+});
