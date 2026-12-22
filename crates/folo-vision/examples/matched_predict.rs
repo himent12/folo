@@ -5,6 +5,7 @@ use std::io::{self, BufRead, Write};
 use std::path::PathBuf;
 use std::time::Instant;
 
+use folo_core::Device;
 use folo_core::backend::synchronize;
 use folo_gpu::GpuContext;
 use folo_vision::fusion::{BoxFusion, ScoreRule};
@@ -16,6 +17,7 @@ use serde_json::json;
 struct Setup {
     weights: PathBuf,
     images: Vec<PathBuf>,
+    cpu: bool,
     fp16: bool,
 }
 
@@ -31,9 +33,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut input = io::stdin().lock().lines();
     let mut out = io::stdout().lock();
     let setup: Setup = serde_json::from_str(&input.next().ok_or("missing setup")??)?;
-    let device = folo_gpu::init()?;
-    let ctx = GpuContext::shared()?;
-    ctx.set_tensor_cores(setup.fp16);
+    let device = if setup.cpu { Device::Cpu } else { folo_gpu::init()? };
+    let ctx = (!setup.cpu).then(GpuContext::shared).transpose()?;
+    if let Some(ctx) = &ctx {
+        if ctx.set_tensor_cores(setup.fp16) != setup.fp16 {
+            return Err(format!("tensor core request failed: {}", ctx.tensor_cores_status()).into());
+        }
+    } else if setup.fp16 {
+        return Err("the CPU comparison requires FP32".into());
+    }
     let precision = if setup.fp16 { Precision::F16 } else { Precision::F32 };
     let load = |name| {
         let cfg = PredictConfig {
@@ -57,10 +65,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     for path in setup.images {
         images.push(folo_data::decode(&std::fs::read(path)?)?);
     }
-    let gpu = ctx.summary();
+    let gpu = ctx.as_ref().map(|ctx| {
+        let info = ctx.summary();
+        json!({
+            "adapter": info.name, "backend": info.backend, "driver": info.driver_info,
+            "tensor_cores": ctx.tensor_cores(), "tensor_cores_status": ctx.tensor_cores_status(),
+        })
+    });
     let header = json!({
-        "adapter": gpu.name, "backend": gpu.backend, "driver": gpu.driver_info,
-        "tensor_cores": ctx.tensor_cores(),
+        "gpu": gpu, "rayon_threads": rayon::current_num_threads(),
         "shapes": images.iter().map(|im| [im.height, im.width, 3]).collect::<Vec<_>>(),
     });
     writeln!(out, "{header}")?;
@@ -90,7 +103,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             samples.push(start.elapsed().as_nanos());
             boxes += result.detections.len();
         }
-        let reply = json!({"ns": samples, "boxes": boxes, "tensor_cores": ctx.tensor_cores()});
+        if ctx.as_ref().is_some_and(|ctx| ctx.tensor_cores() != setup.fp16) {
+            return Err("tensor core setting changed during measurement".into());
+        }
+        let reply = json!({"ns": samples, "boxes": boxes});
         writeln!(out, "{reply}")?;
         out.flush()?;
     }

@@ -19,12 +19,13 @@ from pathlib import Path
 
 sys.path[:0] = [str(Path(__file__).resolve().parent), str(Path(__file__).resolve().parents[1])]
 from _common import cli, isolate_ultralytics, read_json  # noqa: E402
-from bench_timing import percentile  # noqa: E402
+from bench_timing import cpu_cores_busy, cpu_snapshot, percentile, wait_for_quiet_cpu  # noqa: E402
 
 MODELS = ("folo-n", "folo-s", "yolo26n", "yolo26s")
 CASES = tuple(f"{model}/{mode}" for model in MODELS
               for mode in (("rank", "edges") if model.startswith("folo") else ("nms", "e2e")))
 WARMUP = 32
+CPU_THREADS = 8
 
 
 def schedule():
@@ -37,8 +38,10 @@ def summarize(blocks: list[dict], count: int) -> dict:
     if count < 1 or len(blocks) != len(CASES) or any(len(b["ns"]) != count for b in blocks):
         raise ValueError("incomplete timing series")
     samples = [ns for block in blocks for ns in block["ns"]]
-    if any(ns <= 0 for ns in samples):
-        raise ValueError("non-positive call time")
+    if any(type(ns) is not int or ns <= 0 for ns in samples):
+        raise ValueError("invalid call time")
+    if any(type(b["boxes"]) is not int or b["boxes"] < 0 for b in blocks):
+        raise ValueError("invalid box count")
     return {
         "calls": len(samples),
         "median_ms": statistics.median(samples) / 1e6,
@@ -58,14 +61,23 @@ def request(worker, **message):
     return json.loads(reply)
 
 
+def read_rgb(stream, h, w, c):
+    if c != 3 or min(h, w) < 1:
+        raise ValueError("invalid RGB image shape")
+    raw = stream.read(h * w * c)
+    if len(raw) != h * w * c:
+        raise RuntimeError("FOLO worker closed its output during an image")
+    return raw
+
+
 def save_record(path: Path, data: dict):
     """Keep individual rounds on one line each, so the raw timings are reviewable."""
     def render(value, level):
-        if isinstance(value, dict):
+        if isinstance(value, dict) and value:
             items = [f"{json.dumps(k)}: {render(v, level + 1)}" for k, v in value.items()]
             left, right = "{", "}"
-        elif isinstance(value, list) and value and isinstance(value[0], list):
-            items = list(map(json.dumps, value))
+        elif isinstance(value, list) and value and isinstance(value[0], (list, dict)):
+            items = [json.dumps(row, allow_nan=False) for row in value]
             left, right = "[", "]"
         else:
             return json.dumps(value, allow_nan=False)
@@ -76,65 +88,111 @@ def save_record(path: Path, data: dict):
     path.write_text(render(data, 0) + "\n", encoding="utf-8", newline="\n")
 
 
-def run(worker, weights: Path, images: list[Path], fp16: bool) -> dict:
+def run(worker, weights: Path, images: list[Path], target: str, wait: float) -> dict:
+    import cv2
     import numpy as np
     import torch
     import ultralytics
+    from ultralytics_bench import ContentionWatch, cpu_name, nvidia_smi, wait_for_quiet_gpu
 
     started = datetime.now(timezone.utc).isoformat(timespec="seconds")
-
-    header = request(worker, weights=str(weights), images=list(map(str, images)), fp16=fp16)
+    cpu, fp16 = target == "cpu", target == "fp16"
+    host = cpu_name()
+    header = request(worker, weights=str(weights), images=list(map(str, images)), cpu=cpu, fp16=fp16)
     shapes = header.pop("shapes")
     if len(shapes) != len(images):
         raise ValueError("unexpected number of images")
     # Ultralytics expects a contiguous BGR array. Both input formats are prepared before timing.
     bgr = []
     for h, w, c in shapes:
-        rgb = np.frombuffer(worker.stdout.read(h * w * c), dtype=np.uint8).reshape(h, w, c)
+        rgb = np.frombuffer(read_rgb(worker.stdout, h, w, c), dtype=np.uint8).reshape(h, w, c)
         bgr.append(np.ascontiguousarray(rgb[:, :, ::-1]))
-    if torch.cuda.device_count() != 1 or torch.cuda.get_device_name(0) != header["adapter"]:
-        raise RuntimeError("select one matching CUDA and FOLO adapter")
+    if cpu:
+        torch.set_num_threads(CPU_THREADS)
+        if header["gpu"] is not None or header["rayon_threads"] != CPU_THREADS:
+            raise RuntimeError("unexpected FOLO CPU execution settings")
+    else:
+        if torch.cuda.device_count() != 1 or torch.cuda.get_device_name(0) != header["gpu"]["adapter"]:
+            raise RuntimeError("select one matching CUDA and FOLO adapter")
+        if header["gpu"]["tensor_cores"] != fp16:
+            raise RuntimeError("unexpected FOLO tensor-core setting")
     torch.backends.cudnn.allow_tf32 = False
     torch.backends.cuda.matmul.allow_tf32 = False
     # Head selection happens before fusion. Give the two heads independent predictor instances.
     models = {case: ultralytics.YOLO(weights / (case.split("/")[0] + ".pt"))
               for case in CASES if case.startswith("yolo")}
 
-    def measure(case, start, count):
+    def measure(case, start, count, warmup=False):
         model, mode = case.split("/")
         if case not in models:
-            block = request(worker, model=model, edges=mode == "edges", start=start, count=count)
-            if block["tensor_cores"] != header["tensor_cores"]:
-                raise RuntimeError("FOLO switched tensor core mode during measurement")
-            return block
+            return request(worker, model=model, edges=mode == "edges", start=start, count=count)
         yolo = models[case]
         kwargs = dict(imgsz=640, batch=1, rect=False, conf=0.25, iou=0.70, max_det=300,
-                      device=0, nms=mode == "nms", quantize=16 if fp16 else None, verbose=False, save=False)
+                      device="cpu" if cpu else 0, nms=mode == "nms", quantize=16 if fp16 else None,
+                      verbose=False, save=False)
         ns, boxes = [], 0
-        torch.cuda.synchronize()
+        if not cpu:
+            torch.cuda.synchronize()
+        seen = []
         for i in range(count):
             image = bgr[(start + i) % len(bgr)]
+            # Inspect a real non-square image after predictor initialization and before timed rounds.
+            hook = None
+            if warmup and i and not seen and image.shape[0] != image.shape[1]:
+                hook = yolo.predictor.model.register_forward_pre_hook(
+                    lambda _, args: seen.append(tuple(args[0].shape)))
             t0 = time.perf_counter_ns()
             result = yolo.predict(image, **kwargs)[0].boxes.data.cpu()
-            torch.cuda.synchronize()
+            if not cpu:
+                torch.cuda.synchronize()
             ns.append(time.perf_counter_ns() - t0)
+            if hook is not None:
+                hook.remove()
             boxes += len(result)
         backend = yolo.predictor.model
-        if backend.end2end != (mode == "e2e") or backend.fp16 != fp16 or yolo.predictor.imgsz != [640, 640]:
+        if warmup and seen != [(1, 3, 640, 640)]:
+            raise RuntimeError(f"unexpected input tensor for {case}: {seen}")
+        if backend.end2end != (mode == "e2e") or backend.fp16 != fp16 or yolo.predictor.args.rect:
             raise RuntimeError(f"unexpected inference configuration for {case}")
+        if cpu and torch.get_num_threads() != CPU_THREADS:
+            raise RuntimeError("PyTorch changed its CPU thread count")
         if torch.backends.cudnn.allow_tf32 or torch.backends.cuda.matmul.allow_tf32:
             raise RuntimeError("TF32 unexpectedly enabled")
         return {"ns": ns, "boxes": boxes}
 
     for case in CASES:
-        measure(case, 0, WARMUP)
+        measure(case, 0, WARMUP, warmup=True)
+    cpu_load = wait_for_quiet_cpu(wait)
+    if cpu_load >= 15:
+        raise RuntimeError(f"CPU load at start was {cpu_load}%, need less than 15%")
+    watch = None
+    if not cpu:
+        if wait_for_quiet_gpu(wait) != {}:
+            raise RuntimeError("other GPU activity is high or unknown, try on a quiet host")
+        watch = ContentionWatch()
+        watch.start()
+    telemetry = []
     blocks = {case: [] for case in CASES}
     for r, order in enumerate(schedule()):
         print(f"Round {r + 1} of {len(CASES)}", flush=True)
+        if watch:
+            watch.reset()
+        usage = {}
         for case in order:
+            before = cpu_snapshot()
             blocks[case].append(measure(case, 11 * r % len(images), len(images)))
+            usage[case] = cpu_cores_busy(before, cpu_snapshot())
+        row = {"cpu_cores_busy": usage}
+        if watch:
+            watch.tag(row)
+            row["nvidia_smi"] = nvidia_smi()
+        telemetry.append(row)
     return {
-        "started_utc": started, "gpu": header, "os": platform.platform(), "python": platform.python_version(),
+        "started_utc": started, "device": "cpu" if cpu else "gpu", **header, "cpu": host,
+        "os": platform.platform(), "python": platform.python_version(), "opencv": cv2.__version__,
+        "torch_threads": torch.get_num_threads(), "omp_num_threads": os.getenv("OMP_NUM_THREADS"),
+        "cudnn_benchmark": torch.backends.cudnn.benchmark, "cpu_load_pct_at_start": cpu_load,
+        "telemetry": telemetry,
         "torch": torch.__version__, "cuda": torch.version.cuda, "cudnn": torch.backends.cudnn.version(),
         "ultralytics": ultralytics.__version__, "precision": "FP16" if fp16 else "FP32", "tf32": False,
         "imgsz": 640, "rect": False, "batch": 1, "conf": 0.25, "max_det": 300, "warmup_calls": WARMUP,
@@ -147,7 +205,8 @@ def run(worker, weights: Path, images: list[Path], fp16: bool) -> dict:
 def main():
     args = cli([(name, dict(type=Path, required=True))
                 for name in ("--worker", "--weights", "--images", "--work-dir", "--out")]
-               + [("--fp16", dict(action="store_true"))], __doc__)
+               + [("--target", dict(choices=("cpu", "fp16", "fp32"), required=True)),
+                  ("--wait", dict(type=float, default=120, help="seconds to wait for a quiet machine"))], __doc__)
     files = [args.weights / (m + (".pt" if m.startswith("yolo") else ".folo")) for m in MODELS]
     ids = read_json(Path(__file__).with_name("results-colab.json"))["inputs"]["inference_val2017"]
     images = [args.images / f"{i:012d}.jpg" for i in ids]
@@ -158,18 +217,28 @@ def main():
     args.work_dir.mkdir(parents=True, exist_ok=True)
     os.environ.update(YOLO_AUTOINSTALL="false", YOLO_OFFLINE="true", MPLCONFIGDIR=str(args.work_dir / "mpl"))
     isolate_ultralytics(args.work_dir.resolve())
-    with subprocess.Popen([args.worker.resolve()], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                          env={**os.environ, "FOLO_GPU_TENSOR_CORES": "1" if args.fp16 else "0"}) as worker:
+    env = {**os.environ, "FOLO_GPU_TENSOR_CORES": "1" if args.target == "fp16" else "0"}
+    if args.target == "cpu":
+        env["RAYON_NUM_THREADS"] = str(CPU_THREADS)
+    with subprocess.Popen([args.worker.resolve()], stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=env) as worker:
+        os.environ["FOLO_BENCH_PIDS"] = f"{os.getpid()},{worker.pid}"
         try:
-            data = run(worker, args.weights, images, args.fp16)
+            data = run(worker, args.weights, images, args.target, args.wait)
         finally:
             worker.stdin.close()
             worker.stdout.close()
+            try:
+                worker.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                worker.kill()
+                worker.wait()
     if worker.returncode:
         raise SystemExit(f"FOLO worker exited with {worker.returncode}")
     for case, row in data["measurements"].items():
         print(f"{case:14}  median {row['median_ms']:.3f} ms  p90 {row['p90_ms']:.3f} ms")
     save_record(args.out, {
+        "revision": subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip(),
+        "rustc": subprocess.check_output(["rustc", "--version"], text=True).strip(),
         "sha256": digests, "worker_sha256": hashlib.sha256(args.worker.read_bytes()).hexdigest(), **data,
     })
 
