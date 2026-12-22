@@ -28,6 +28,10 @@ exported graphs in onnxruntime. Both Linux test shards provide a Python 3.12 ven
 `onnxruntime` and `numpy` (kept between runs on a self-hosted runner) and set `FOLO_ONNX_REQUIRED=1` so a missing
 or broken venv fails the test.
 
+The Linux engine job also runs `python -m unittest discover -s bench/baselines -p "test_*.py"`.
+These standard-library tests check the benchmark schedule, recompute [detector latency](BENCHMARKS.md#prediction-latency)
+from the individual timings and verify the published table. CI needs no detector weights or COCO images for this check.
+
 On GitHub-hosted runners, each shard sets `CARGO_BUILD_JOBS=$(nproc)` to match the available CPUs and uses its
 own `Swatinem/rust-cache` key. The default `jobs = 8` in `.cargo/config.toml` would schedule twice as many build
 jobs as a 4-vCPU runner has CPUs.

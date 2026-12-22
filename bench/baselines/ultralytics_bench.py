@@ -9,7 +9,8 @@ sys.path[:0] = [str(p) for p in (Path(__file__).resolve().parent, Path(__file__)
 
 from _common import cli, isolate_ultralytics, read_json, write_json  # noqa: E402
 from bench_timing import (  # noqa: E402,F401  (percentile, summarize: test_ultralytics_bench.py)
-    cpu_cores_busy, cpu_snapshot, percentile, summarize, summarize_training, time_cuda, time_host, wait_for_quiet_cpu,
+    cpu_cores_busy, cpu_snapshot, cpu_wait_seconds, percentile, summarize, summarize_training, time_cuda, time_host,
+    wait_for_quiet_cpu,
 )
 from bench_workloads import IMGSZ, MODELS, TRAIN_MODELS, load_detection_model, make_dataset, predict_e2e, sample_images  # noqa: E402
 
@@ -17,10 +18,12 @@ os.environ["YOLO_AUTOINSTALL"] = "false"
 BUSY_PCT, SECTIONS = 5.0, ("params", "gpu_fwd", "gpu_e2e", "cpu", "train_step", "train")
 
 
-def nvidia_smi() -> dict:
+def nvidia_smi(*, single_gpu: bool = False) -> dict:
     q = "name,driver_version,memory.used,memory.total,utilization.gpu,clocks.sm,clocks.max.sm,power.draw,temperature.gpu"
     try:
         out = subprocess.run(["nvidia-smi", f"--query-gpu={q}", "--format=csv,noheader,nounits"], capture_output=True, text=True, timeout=10).stdout.strip()
+        if single_gpu and len(out.splitlines()) != 1:
+            return {"error": "matched prediction requires one physical GPU"}
         return dict(zip(q.split(","), (v.strip() for v in out.splitlines()[0].split(","))))
     except Exception as e:
         return {"error": str(e)}
@@ -38,10 +41,12 @@ def proc_label(pid: int) -> str:
         return f"pid {pid}"
 
 
-def foreign_gpu_load() -> dict[str, float] | None:
+def foreign_gpu_load(budget_s: float | None = None) -> dict[str, float] | None:
     ours, load = our_pids(), {}
     ps = r"(Get-Counter '\GPU Engine(*)\Utilization Percentage').CounterSamples | Where-Object CookedValue -gt 0.5 | ForEach-Object { $_.InstanceName + ' ' + $_.CookedValue }"
     cmd, timeout = (["powershell", "-NoProfile", "-Command", ps], 30) if sys.platform == "win32" else (["nvidia-smi", "--query-compute-apps=pid", "--format=csv,noheader"], 10)
+    if budget_s is not None:
+        timeout = min(timeout, budget_s)
     try:
         res = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
     except (OSError, subprocess.SubprocessError):
@@ -94,19 +99,27 @@ WATCH = ContentionWatch()
 
 
 def wait_for_quiet_gpu(max_wait_s: float, max_failures: int = 3) -> dict[str, float] | None:
-    t0, failures, load = time.perf_counter(), 0, foreign_gpu_load()
-    while load != {} and time.perf_counter() - t0 < max_wait_s:
+    """Return the last observed load. A zero wait requests just one sample."""
+    t0, failures = time.perf_counter(), 0
+    deadline = t0 + max_wait_s
+    load = foreign_gpu_load(max_wait_s if max_wait_s > 0 else None)
+    while load != {} and (remaining := deadline - time.perf_counter()) > 0:
         if load is None:
             if (failures := failures + 1) >= max_failures:
-                print("[wait] cannot query GPU load; proceeding with contention unknown", flush=True); break
-            time.sleep(5)
+                print("[wait] GPU load unknown after repeated query failures", flush=True)
+                break
+            delay = 5
         else:
             failures = 0
-            print(f"[wait] GPU busy: {load} (% engine use); waited {time.perf_counter() - t0:.0f} s", flush=True)
-            time.sleep(20)
-        load = foreign_gpu_load()
+            print(f"[wait] GPU busy: {load} (% engine use); waited {max_wait_s - remaining:.0f} s", flush=True)
+            delay = 20
+        time.sleep(min(delay, remaining))
+        remaining = deadline - time.perf_counter()
+        if remaining <= 0:
+            break
+        load = foreign_gpu_load(remaining)
     if load:
-        print(f"[wait] giving up after {max_wait_s:.0f} s, measuring under contention: {load}", flush=True)
+        print(f"[wait] GPU still busy after {time.perf_counter() - t0:.0f} s: {load}", flush=True)
     WATCH.reset()
     return load
 
@@ -118,6 +131,13 @@ def cpu_name() -> str:
                                      capture_output=True, text=True, timeout=20).stdout.strip():
                 return out
         except Exception:
+            pass
+    if sys.platform.startswith("linux"):
+        try:
+            for line in Path("/proc/cpuinfo").read_text().splitlines():
+                if line.partition(":")[0].strip() == "model name":
+                    return line.partition(":")[2].strip()
+        except OSError:
             pass
     return platform.processor()
 
@@ -338,7 +358,7 @@ _CLI_ARGS = (
     ("--n-train", {"type": int, "default": 512}), ("--n-val", {"type": int, "default": 64}),
     ("--epochs", {"type": int, "default": 2}), ("--train-repeats", {"type": int, "default": 2}),
     ("--train-append", {"action": "store_true"}), ("--quick", {"action": "store_true"}),
-    ("--max-wait", {"type": float, "default": 3600}), ("--amp", {"type": int, "default": 1, "help": argparse.SUPPRESS}),
+    ("--max-wait", {"type": cpu_wait_seconds, "default": 3600, "help": "zero or at least 0.5 seconds"}), ("--amp", {"type": int, "default": 1, "help": argparse.SUPPRESS}),
     ("--_train-one", {"dest": "train_one", "type": Path, "help": argparse.SUPPRESS}),
     ("--_out-json", {"dest": "out_json", "type": Path, "help": argparse.SUPPRESS}),
     ("--_data-yaml", {"dest": "data_yaml", "type": Path, "help": argparse.SUPPRESS}),

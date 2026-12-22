@@ -1,8 +1,8 @@
-"""Print the Markdown tables of docs/BENCHMARKS.md from a results JSON written by ultralytics_bench.py."""
+"""Print the detector benchmark tables from the recorded timings."""
 
 from __future__ import annotations
 
-import contextlib, io, json, sys
+import contextlib, io, json, math, re, sys
 from pathlib import Path
 
 sys.path[:0] = [p for p in (str(Path(__file__).resolve().parents[1]),) if p not in sys.path]
@@ -129,8 +129,106 @@ def render(d: dict) -> None:
                for r in d["train"]])
 
 
+def check_matched_run(run: dict) -> None:
+    """Validate the published one-thread comparison before rendering any numbers."""
+    from baselines.matched_predict import CASES, schedule, summarize
+
+    protocol = {
+        "imgsz": 640, "rect": False, "batch": 1, "conf": 0.25, "max_det": 300, "warmup_calls": 32,
+        "folo": {"fusion": "sebf", "score": "dfl-rank", "iou": 0.78}, "yolo_nms_iou": 0.70, "tf32": False,
+    }
+    files = {"folo-n.folo", "folo-s.folo", "yolo26n.pt", "yolo26s.pt"}
+
+    def number(value):
+        return type(value) in (int, float) and math.isfinite(value) and value >= 0
+
+    if run.get("git_dirty") is not False or not re.fullmatch("[0-9a-f]{40}", run.get("revision") or ""):
+        raise ValueError("expected a clean, versioned benchmark checkout")
+    for key, value in protocol.items():
+        if type(run[key]) is not type(value) or run[key] != value:
+            raise ValueError(f"published protocol disagrees on {key}")
+    if set(run["sha256"]) != files or not all(
+        isinstance(d, str) and re.fullmatch("[0-9a-f]{64}", d)
+        for d in [run["worker_sha256"], *run["sha256"].values()]
+    ):
+        raise ValueError("expected SHA-256 digests for all four weights and the worker")
+    colab = read_json(Path(__file__).with_name("results-colab.json"))
+    packed = read_json(Path(__file__).with_name("results-blackwell.json"))
+    expected = {
+        "folo-n.folo": packed["folo_n_lean"]["sha256"],
+        "folo-s.folo": packed["folo2_s_default"]["sha256"],
+        "yolo26n.pt": colab["sha256"]["yolo26n.pt"],
+        "yolo26s.pt": colab["sha256"]["yolo26s.pt"],
+    }
+    if run["sha256"] != expected:
+        raise ValueError("weights differ from the published Blackwell or Colab checkpoints")
+    if (run["device"], run["precision"], run["gpu"]) != ("cpu", "FP32", None):
+        raise ValueError("expected an FP32 CPU run")
+    if any(type(run[k]) is not int or run[k] != 1 for k in ("torch_threads", "rayon_threads", "opencv_threads")):
+        raise ValueError("expected one thread in both predictors")
+    if run["cpu"] != "Intel(R) Core(TM) i7-14700KF" or run["logical_cpus"] != 28:
+        raise ValueError("unexpected processor for the published comparison")
+    if run["cpu_affinity"] != [14] or run["monitored_cpus"] != [14, 15]:
+        raise ValueError("expected logical CPU 14 and load measurements on both siblings")
+    if run["round_order"] != schedule() or set(run["measurements"]) != set(CASES):
+        raise ValueError("unexpected timing schedule")
+    images = colab["inputs"]["inference_val2017"]
+    if run["val2017"] != images or len(images) != 64 or len(set(images)) != 64:
+        raise ValueError("expected the same 64 distinct photos in the original order")
+    for case, record in run["measurements"].items():
+        calls = zip(record["round_ns"], record["round_boxes"], strict=True)
+        blocks = [{"ns": ns, "boxes": boxes} for ns, boxes in calls]
+        if record != summarize(blocks, 64):
+            raise ValueError(f"incorrect summary for {case}")
+        if len(set(record["round_boxes"])) != 1 or record["round_boxes"][0] == 0:
+            raise ValueError(f"inconsistent detection counts for {case}")
+        medians = record["round_medians_ms"]
+        if max(medians) > 1.10 * min(medians):
+            raise ValueError(f"{case} round medians differ by more than 10%")
+    load = run["cpu_load_pct_at_start"]
+    if not number(load) or load >= 5:
+        raise ValueError("CPU busy at start")
+    if len(run["telemetry"]) != len(run["round_order"]):
+        raise ValueError("missing round telemetry")
+    for row in run["telemetry"]:
+        if row["cpu_cores_busy"].keys() != run["measurements"].keys():
+            raise ValueError("missing CPU load measurements")
+        for usage in row["cpu_cores_busy"].values():
+            if any(not number(usage.get(k)) for k in ("ours", "others", "monitored_others")):
+                raise ValueError("invalid CPU load measurement")
+            # Process and CPU clocks are sampled separately and have finite resolution.
+            if not 0 < usage["ours"] <= 1.02:
+                raise ValueError("predictor CPU time inconsistent with one pinned thread")
+            if usage["monitored_others"] > 0.4:
+                raise ValueError("too much background CPU use during a timed block")
+
+
+def matched_table() -> str:
+    """Show latency and between-round variation for each prediction mode."""
+    run = read_json(Path(__file__).with_name("results-matched-cpu1.json"))
+    check_matched_run(run)
+    rows = []
+    for size in ("n", "s"):
+        for name, mode, label in (("folo-", "rank", "DFL-Rank"), ("folo-", "edges", "DFL-Rank + edges"),
+                                  ("yolo26", "nms", "NMS"), ("yolo26", "e2e", "End-to-end")):
+            entry = run["measurements"][f"{name}{size}/{mode}"]
+            times = entry["round_medians_ms"]
+            rows.append([f"`{name}{size}`", label, f(entry["median_ms"]), f(entry["p90_ms"]),
+                         f"{min(times):.2f}–{max(times):.2f}", entry["round_boxes"][0]])
+    return table(["Detector", "Box selection", "Median", "p90", "Round medians", "Boxes per round"],
+                 rows, "llrrrr")
+
+
 if __name__ == "__main__":
     args = sys.argv[1:]
+    if "--matched" in args:
+        body = matched_table()
+        if "--update" in args:
+            replace_between_markers(args[args.index("--update") + 1], "<!-- matched-predict:begin -->",
+                                    "<!-- matched-predict:end -->", "\n" + body + "\n\n")
+        else:
+            print(body)
+        sys.exit()
     src = args[0] if args and not args[0].startswith("--") else "bench/baselines/results-rtx4080s.json"
     if "--update" in args:
         buf = io.StringIO()

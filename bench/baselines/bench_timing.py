@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-import statistics, time
+import math, statistics, time
 
 
 def percentile(values: list[float], q: float) -> float:
@@ -58,35 +58,85 @@ def time_host(fn, batch: int, warmup: int, iters: int) -> dict:
     return {**res, "throughput_images_per_s": round(batch * iters / total, 2)}
 
 
-def wait_for_quiet_cpu(max_wait_s: float, below_pct: float = 15.0) -> float:
-    """Block until 1 s system CPU load is below `below_pct` or `max_wait_s` passes."""
+# Windows CPU counters advance in ticks. A sub-tick interval can look perfectly idle.
+MIN_CPU_SAMPLE_S = 0.5
+
+
+def cpu_wait_seconds(value: str | float) -> float:
+    """Allow one sample without retries (zero), or a budget for at least one reliable sample."""
+    seconds = float(value)
+    if seconds == 0 or (math.isfinite(seconds) and seconds >= MIN_CPU_SAMPLE_S):
+        return seconds
+    raise ValueError("CPU wait must be zero or at least 0.5 seconds")
+
+
+def wait_for_quiet_cpu(max_wait_s: float, below_pct: float = 15.0, cpus: list[int] | None = None) -> float:
+    """Sample whole-host load, or the busiest monitored processor for a pinned run."""
     import psutil
 
+    def sample(seconds):
+        if cpus is None:
+            return psutil.cpu_percent(interval=seconds)
+        loads = psutil.cpu_percent(interval=seconds, percpu=True)
+        return max(loads[i] for i in cpus)
+
     t0 = time.perf_counter()
-    while (load := psutil.cpu_percent(interval=1.0)) >= below_pct and time.perf_counter() - t0 < max_wait_s:
-        if 10 <= int(time.perf_counter() - t0) % 60 < 13:
-            print(f"[wait] CPU busy: {load}%; waited {time.perf_counter() - t0:.0f} s", flush=True)
-        time.sleep(2)
+    budget = cpu_wait_seconds(max_wait_s) or 1.0
+    load = sample(min(1.0, budget))
+    if max_wait_s <= 0:
+        return load
+    while load >= below_pct and (remaining := budget - (time.perf_counter() - t0)) > 0:
+        if 10 <= int(budget - remaining) % 60 < 13:
+            print(f"[wait] CPU busy: {load}%; waited {budget - remaining:.0f} s", flush=True)
+        time.sleep(min(2, remaining))
+        remaining = budget - (time.perf_counter() - t0)
+        if remaining < MIN_CPU_SAMPLE_S:
+            break
+        load = sample(min(1.0, remaining))
     return load
 
 
-def cpu_snapshot() -> tuple[float, float, float]:
-    """(wall s, system CPU-seconds, this process + children CPU-seconds)."""
+def cpu_snapshot(worker_pid: int | None = None, cpus: list[int] | None = None) -> tuple[float, ...]:
+    """Wall, system, benchmark and optionally monitored CPU-seconds. Exclude monitoring helpers."""
     import psutil
 
     t, ours, me = psutil.cpu_times(), 0.0, psutil.Process()
-    for p in [me, *me.children(recursive=True)]:
+    children = [psutil.Process(worker_pid)] if worker_pid is not None else me.children(recursive=True)
+    for p in [me, *children]:
         try:
             c = p.cpu_times()
             ours += c.user + c.system
         except psutil.Error:
-            pass
-    return time.perf_counter(), t.user + t.system, ours
+            # A short-lived child of the original benchmark may have exited. Both
+            # resident predictors must remain measurable throughout a matched run.
+            if worker_pid is not None:
+                raise
+
+    def busy(times):
+        seconds = times.user + times.system
+        if worker_pid is not None:
+            # Include background tasks, interrupt handling and time stolen from a virtual CPU.
+            seconds += sum(getattr(times, name, 0.0) for name in ("nice", "irq", "softirq", "steal"))
+        return seconds
+
+    snapshot = (time.perf_counter(), busy(t), ours)
+    if cpus is None:
+        return snapshot
+    per_cpu = psutil.cpu_times(percpu=True)
+    return (*snapshot, sum(busy(per_cpu[i]) for i in cpus))
 
 
-def cpu_cores_busy(a: tuple[float, float, float], b: tuple[float, float, float]) -> dict:
+def cpu_cores_busy(a: tuple[float, ...], b: tuple[float, ...]) -> dict:
     wall = b[0] - a[0]
-    return {"ours": round((b[2] - a[2]) / wall, 2), "others": round(max(0.0, (b[1] - a[1]) - (b[2] - a[2])) / wall, 2)}
+    ours = b[2] - a[2]
+
+    def others(index):
+        return round(max(0.0, (b[index] - a[index]) - ours) / wall, 2)
+
+    result = {"ours": round(ours / wall, 2), "others": others(1)}
+    if len(a) == 4:
+        result["monitored_others"] = others(3)
+    return result
 
 
 def summarize_training(stamps: dict[int, list[float]], counts: dict[int, list[int]],
