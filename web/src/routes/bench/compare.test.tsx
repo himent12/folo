@@ -233,6 +233,8 @@ describe('Export, Markdown/CSV, and a11y', () => {
     const parsed = new DOMParser().parseFromString(lbChart!.text, 'image/svg+xml');
     expect(parsed.documentElement.localName).toBe('svg');
     expect(parsed.querySelectorAll('g > title')).toHaveLength(parsedLb.entries.filter((e: { rank: number | null }) => e.rank !== null).slice(0, 12).length);
+    expect([...parsed.querySelectorAll('g > text')].filter((el) => el.textContent.includes('48 of 360 images'))).toHaveLength(2);
+    expect(parsed.querySelector('desc')?.textContent).toContain('48 of 360 images');
     expect([lbCsv!.filename, lbCsv!.text.includes('rank,id,name,contestant,status,score'), parsedLb.benchmark.id, parsedLb.count > 0]).toEqual(['benchmark-fasteners-val-leaderboard.csv', true, 'bn_3c90', true]);
 
     env.resetSubcase();

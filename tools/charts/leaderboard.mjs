@@ -9,11 +9,11 @@ const clean = (value) =>
     .replace(/\s+/g, ' ')
     .trim();
 
-function shorten(value, em) {
+function shorten(value, em, fromEnd = false) {
   // Leave room for fallback fonts and full-width characters. Keep full names in the description.
   let used = 0,
     out = '';
-  for (const c of value) {
+  for (const c of fromEnd ? [...value].reverse() : value) {
     used += /[il.,':| ]/.test(c)
       ? 0.36
       : /[mwMW@%]/.test(c)
@@ -23,19 +23,35 @@ function shorten(value, em) {
           : /[A-Z]/.test(c)
             ? 0.9
             : 1.12;
-    if (used > em - 1) return out + '…';
-    out += c;
+    if (used > em - 1) return fromEnd ? '…' + out : out + '…';
+    out = fromEnd ? c + out : out + c;
   }
   return out;
 }
 
-function entryLines(name) {
+function entryLines(name, mobile, partial) {
+  // Variant names often differ only in a trailing resolution or checkpoint.
+  if (mobile) {
+    const em = partial ? 18 : 22;
+    if (shorten(name, em) === name) return [name];
+    return [shorten(name, em / 2).slice(0, -1) + shorten(name, em / 2 + 1, true)];
+  }
   const first = shorten(name, 11.7);
   if (first === name) return [name];
   const prefix = first.slice(0, -1);
   const boundary = prefix.lastIndexOf(' ');
   const split = boundary > prefix.length / 3 ? boundary : prefix.length;
-  return [name.slice(0, split), shorten(name.slice(split).trimStart(), 11.7)];
+  return [name.slice(0, split), shorten(name.slice(split).trimStart(), 11.7, true)];
+}
+
+function labelEntries(rows, mobile) {
+  const labels = rows.map((r) => entryLines(r.name, mobile, r.partial).join(' '));
+  return rows.map((r, i) => {
+    // If even the suffix matches, identify the same row in the picture and its text alternative.
+    const duplicate = labels.indexOf(labels[i]) !== labels.lastIndexOf(labels[i]);
+    const name = duplicate ? String.fromCharCode(65 + i) + ' · ' + r.name : r.name;
+    return { ...r, name, lines: entryLines(name, mobile, r.partial) };
+  });
 }
 
 function validScore(value, max = 1) {
@@ -62,7 +78,10 @@ function currentEntries(input) {
       throw new Error('Missing entry status or benchmark version flag.');
     }
     if (earlier || row.status !== 'done' || row.score == null) continue;
-    const { score, partial, map50_95: ap, ci95: ci } = row;
+    const { score, partial, images, map50_95: ap, ci95: ci } = row;
+    if (images != null && (!Number.isSafeInteger(images) || images < 0 || images > meta.images)) {
+      throw new Error('Invalid leaderboard image count.');
+    }
     if (
       typeof row.name !== 'string' ||
       typeof partial !== 'boolean' ||
@@ -78,7 +97,7 @@ function currentEntries(input) {
     ) {
       throw new Error('Invalid leaderboard score or mAP interval.');
     }
-    eligible.push({ name: clean(row.name) || 'Untitled', score, partial, ap, ci });
+    eligible.push({ name: clean(row.name) || 'Untitled', score, partial, images, ap, ci });
   }
   if (!eligible.length) throw new Error('No scored entries for the current benchmark version.');
   // Both sources supply leaderboard order for exact ties.
@@ -91,11 +110,14 @@ const interval = (ci) => (ci ? ci.map((v) => v.toFixed(3)).join('–') : '');
 // The score is a composite out of 100. The bootstrap interval only belongs to clean-image mAP.
 export function leaderboard(input, { mode = 'light', narrow = false } = {}) {
   const { meta, total, eligible } = currentEntries(input);
-  const rows = eligible.slice(0, MAX_ROWS);
+  const rows = labelEntries(eligible.slice(0, MAX_ROWS), narrow);
   const name = clean(meta.name) || 'Unnamed benchmark';
   const version = clean(meta.fingerprint);
   const count = meta.images.toLocaleString('en-US') + (meta.images === 1 ? ' image' : ' images');
   const subtitle = shorten(name, narrow ? 15 : 29) + '  ·  ' + count;
+  // Older CLI exports lack the per-entry count. A missing metric alone can also cause a partial score.
+  const coverageText = (r) =>
+    r.images == null ? 'Image count unavailable' : `${r.images} of ${meta.images} images`;
   const describe = (r) =>
     [
       r.name,
@@ -103,6 +125,7 @@ export function leaderboard(input, { mode = 'light', narrow = false } = {}) {
       'score ' + r.score.toFixed(1),
       r.ap == null ? 'mAP unavailable' : 'mAP ' + r.ap.toFixed(3),
       r.ci ? '95% CI ' + interval(r.ci) : '',
+      r.partial ? coverageText(r) : '',
     ]
       .filter(Boolean)
       .join(', ');
@@ -137,14 +160,16 @@ export function leaderboard(input, { mode = 'light', narrow = false } = {}) {
     out.push('<g><title>' + escape(describe(r)) + '</title>');
     if (i > 0) line(pad, y, right, y, g.grid);
     if (mobile) {
-      text(pad, y + 21, shorten(r.name, r.partial ? 18 : 22), 15, g.ink, 500);
-      if (r.partial) text(right, y + 21, 'Partial', 13, g.secondary, 500, 'end');
+      text(pad, y + 21, r.lines[0], 15, g.ink, 500);
+      if (r.partial) {
+        text(right, y + 21, 'Partial', 13, g.secondary, 500, 'end');
+        text(pad, y + 69, coverageText(r), 13, g.secondary);
+      }
     } else {
-      const labels = entryLines(r.name);
-      labels.forEach((label, j) => text(pad, y + (labels.length === 2 ? 23 : 34) + 21 * j, label, 17, g.ink, 500));
-      if (r.partial) text(scoreEnd, y + 46, 'Partial', 13, g.secondary, 500, 'end');
+      r.lines.forEach((label, j) => text(pad, y + (r.lines.length === 2 ? 23 : 34) + 21 * j, label, 17, g.ink, 500));
+      if (r.partial) text(scoreEnd, y + 46, 'Partial · ' + coverageText(r), 13, g.secondary, 500, 'end');
     }
-    const scoreY = !mobile && r.partial ? mid - 7 : mid;
+    const scoreY = r.partial ? mid - (mobile ? 4 : 7) : mid;
     const h = mobile ? 13 : 17;
     rect(barLeft, scoreY - h / 2, barEnd - barLeft, h, g.grid, 2);
     if (r.score > 0) rect(barLeft, scoreY - h / 2, scoreX(r.score) - barLeft, h, color, 2);

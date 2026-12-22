@@ -24,7 +24,9 @@ It reads scores and intervals directly from the original report, which predates 
 Choose a new output path. Each file is self-contained. The wide layout is 800 pixels
 across and the narrow layout is 400. The figure includes up to 12 scored entries from
 the current benchmark version, with complete entries ahead of partial ones. The
-accuracy intervals apply to the mAP column only. Check the names in the file before sharing.
+accuracy intervals apply to the mAP column only. Partial rows include their image
+coverage or “Image count unavailable” for older exports without per-entry counts.
+Check the names in the file before sharing.
 
 Run `node --test tools/charts/leaderboard.test.mjs` to check both input formats.
 

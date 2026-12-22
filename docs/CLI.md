@@ -554,6 +554,11 @@ folo bench run bn_3f9a0c1e5b7d --predictions yolo.jsonl --name yolo26n
 folo bench show bn_3f9a0c1e5b7d --json
 ```
 
+`folo bench show` displays image coverage for entries that used a subset. In its JSON,
+`images` at the top level counts all images in the benchmark. Each `leaderboard` row
+has its own `images` count. An entry can cover every image and still be partial if
+it skipped a condition or lacks a metric.
+
 To [share the leaderboard as a chart](BENCH.md#export-a-leaderboard-chart), save that JSON.
 From a FOLO source checkout with Node.js 22.12 or later, choose a new SVG filename.
 

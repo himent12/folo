@@ -84,6 +84,7 @@ async fn journey(s: &FoloMcp, store: &RealStore, dataset: &str, home: &Path) {
     assert!(e.body.code == "model_not_found" && e.body.hint.as_deref().unwrap_or("").contains("list_models"));
 
     let shown = ok(s, "get_benchmark", json!({ "benchmark_id": b })).await;
+    assert_eq!(shown["leaderboard"][0]["images"], entry["images"]);
     assert_eq!(
         (
             shown["leaderboard"].as_array().unwrap().len(),
@@ -143,6 +144,7 @@ fn benchmark_detail_and_entry_fit_the_result_limit() {
                     name: names(i),
                     kind: "model".into(),
                     status: folo_api::BenchEntryStatus::Done,
+                    images: 5000,
                     score: Some(50.0),
                     partial: false,
                     map50_95: Some(0.5),

@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="800" height="462" viewBox="0 0 800 462" role="img" aria-labelledby="title desc" font-family="Geist, system-ui, -apple-system, 'Segoe UI', sans-serif" style="font-variant-numeric:tabular-nums">
 <title id="title">Benchmark leaderboard</title>
-<desc id="desc">COCO · Nov 2026  ·  300 images COCO · Nov 2026. . folo-n-coco-long, score 52.9, mAP 0.354, 95% CI 0.324–0.390. Long via ONNX, score 52.8, mAP 0.356, 95% CI 0.325–0.394. folo-n-coco, score 52.2, mAP 0.359, 95% CI 0.330–0.392. Haiku (24/300), partial, score 30.0, mAP 0.372, 95% CI 0.269–0.473 4 scores for this version mAP runs from 0 to 1. Lines show 95% bootstrap intervals. Partial scores omit a metric, condition or image. Complete entries rank first.</desc>
+<desc id="desc">COCO · Nov 2026  ·  300 images COCO · Nov 2026. . folo-n-coco-long, score 52.9, mAP 0.354, 95% CI 0.324–0.390. Long via ONNX, score 52.8, mAP 0.356, 95% CI 0.325–0.394. folo-n-coco, score 52.2, mAP 0.359, 95% CI 0.330–0.392. Haiku, partial, score 30.0, mAP 0.372, 95% CI 0.269–0.473, 24 of 300 images 4 scores for this version mAP runs from 0 to 1. Lines show 95% bootstrap intervals. Partial scores omit a metric, condition or image. Complete entries rank first.</desc>
 <rect x=".5" y=".5" width="799" height="461" rx="12" fill="#FFFFFF" stroke="#15223922"/>
 <text x="36" y="51" text-anchor="start" font-size="30" font-weight="600" fill="#0C0E12" letter-spacing="-0.02em">Benchmark leaderboard</text>
 <text x="36" y="80" text-anchor="start" font-size="17" font-weight="400" fill="#485362">COCO · Nov 2026  ·  300 images</text>
@@ -49,10 +49,10 @@
 <text x="764" y="275.5" text-anchor="end" font-size="17" font-weight="600" fill="#0C0E12">0.359</text>
 <text x="764" y="293.5" text-anchor="end" font-size="14" font-weight="400" fill="#485362">0.330–0.392</text>
 </g>
-<g><title>Haiku (24/300), partial, score 30.0, mAP 0.372, 95% CI 0.269–0.473</title>
+<g><title>Haiku, partial, score 30.0, mAP 0.372, 95% CI 0.269–0.473, 24 of 300 images</title>
 <path d="M36 307L764 307" fill="none" stroke="#0A0E140F" stroke-width="1"/>
-<text x="36" y="341" text-anchor="start" font-size="17" font-weight="500" fill="#0C0E12">Haiku (24/300)</text>
-<text x="474" y="353" text-anchor="end" font-size="13" font-weight="500" fill="#485362">Partial</text>
+<text x="36" y="341" text-anchor="start" font-size="17" font-weight="500" fill="#0C0E12">Haiku</text>
+<text x="474" y="353" text-anchor="end" font-size="13" font-weight="500" fill="#485362">Partial · 24 of 300 images</text>
 <rect x="244" y="320" width="167" height="17" rx="2" fill="#0A0E140F"/>
 <rect x="244" y="320" width="50.1" height="17" rx="2" fill="#80868F"/>
 <text x="474" y="333.5" text-anchor="end" font-size="18" font-weight="600" fill="#0C0E12">30.0</text>

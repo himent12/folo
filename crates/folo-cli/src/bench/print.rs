@@ -87,9 +87,11 @@ pub(super) fn detail(b: &BenchDetail, out: Out) {
         let map = e.map50_95.map_or("-".into(), |m| format!("{m:.3}"));
         let ci = e.ci95.map_or("-".into(), |[lo, hi]| format!("{lo:.3}–{hi:.3}"));
         let stale = if e.stale { " (another version of the benchmark)" } else { "" };
+        let coverage =
+            if e.images < b.images { format!(" [{}/{} images]", e.images, b.images) } else { String::new() };
         let st = status_name(e.status);
         out.human(format!(
-            "{:<4} {:<14} {st:<9} {score:>6} {map:>8}  {ci:<15} {} ({}){stale}",
+            "{:<4} {:<14} {st:<9} {score:>6} {map:>8}  {ci:<15} {} ({}){coverage}{stale}",
             i + 1,
             e.id,
             e.name,

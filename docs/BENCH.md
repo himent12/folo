@@ -335,11 +335,15 @@ the same command in the palette. The file follows the active light or dark theme
 uses a narrower layout on phones. Embed it in a report or README like any other image.
 
 The chart shows up to 12 scored entries from the current benchmark version. It
-places complete scores first, then partial scores. A partial entry may lack a metric
-even when it ran every image and condition. The bars show total score out of
+places complete scores first, then partial scores. Each partial result shows its
+image count when recorded. It may lack a metric even when it ran every image and
+condition. Older CLI exports may lack per-entry counts.
+
+The bars show total score out of
 100. Each dot shows clean-image mAP50–95 on a 0–1 scale. Its line spans the 95%
-bootstrap interval when available. Hover over a row in the standalone SVG for its
-full label. The file includes the benchmark name, fingerprint and displayed entry
+bootstrap interval when available. Long labels keep both ends of the name. If two
+labels still match, the chart adds letters to distinguish them. Hover over a row in
+the standalone SVG for its full label. The file includes the benchmark name, fingerprint and displayed entry
 names, so check those before sharing.
 
 For a different theme or a phone layout, start with **Export leaderboard JSON** or

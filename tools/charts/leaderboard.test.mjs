@@ -71,9 +71,32 @@ test('bound wide labels without losing the accessible name', () => {
       const { svg } = leaderboard(cli([{ ...entry, name }]), { mode: 'dark', narrow });
       assert.ok(svg.includes(name));
       const labels = [...svg.matchAll(/<text [^>]*>([^<]*)<\/text>/g)].map((m) => m[1]);
-      assert.ok(labels.some((s) => s.endsWith('…')));
+      assert.ok(labels.some((s) => s.includes('…')));
       assert.ok(!labels.some((s) => s.includes(letter.repeat(narrow ? 20 : 11))));
     }
+  }
+});
+
+test('phone and desktop distinguish variants and keep coverage with each partial score', () => {
+  const prefix = 'Industrial surface inspection validation checkpoint · tile-';
+  const data = cli([
+    { ...entry, name: prefix + '640', partial: true, images: 12 },
+    { ...entry, name: prefix + '960', partial: true, images: 80 },
+    { ...entry, name: 'Earlier CLI export', partial: true },
+  ]);
+  for (const narrow of [true, false]) {
+    const { svg } = leaderboard(data, { narrow });
+    const rows = [...svg.matchAll(/<g><title>(.*?)<\/title>(.*?)<\/g>/gs)];
+    assert.equal(rows.length, 3);
+    for (const [i, coverage] of ['12 of 80 images', '80 of 80 images', 'Image count unavailable'].entries()) {
+      assert.ok(rows[i][1].includes(coverage));
+      assert.ok(rows[i][2].includes(coverage));
+    }
+    assert.match(rows[0][2], /tile-640<\/text>/);
+    assert.match(rows[1][2], /tile-960<\/text>/);
+    const duplicate = leaderboard(cli([entry, entry]), { narrow }).svg;
+    assert.match(duplicate, />A · Nano<\/text>/);
+    assert.match(duplicate, />B · Nano<\/text>/);
   }
 });
 
@@ -88,6 +111,9 @@ test('refuse invalid input, stale results, absent flags and out-of-range scores'
     { ci95: [0.7, 0.5] },
     { ci95: [0, 2] },
     { partial: 1 },
+    { images: -1 },
+    { images: 81 },
+    { images: 1.5 },
   ]) {
     assert.throws(() => leaderboard(cli([{ ...entry, ...fields }])));
   }

@@ -200,7 +200,7 @@ const examples = [
   ['folo-n-coco-long (', 'folo-n-coco-long'],
   ['the same weights as ONNX', 'Long via ONNX'],
   ['folo-n-coco (', 'folo-n-coco'],
-  ['Claude Code, Haiku, 24 images', 'Haiku (24/300)'],
+  ['Claude Code, Haiku, 24 images', 'Haiku'],
 ];
 export const exampleLeaderboard = {
   name: 'COCO · Nov 2026',
@@ -215,6 +215,7 @@ export const exampleLeaderboard = {
     return {
       name,
       score: Number(score),
+      images: Number(/, (\d+) images/.exec(entry)?.[1] ?? 300),
       map50_95: Number(match[1]),
       ci95: [Number(match[2]), Number(match[3])],
       stale: false,
