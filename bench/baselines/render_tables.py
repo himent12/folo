@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-import contextlib, io, json, math, sys
+import contextlib, io, json, math, re, sys
 from pathlib import Path
 
 sys.path[:0] = [p for p in (str(Path(__file__).resolve().parents[1]),) if p not in sys.path]
@@ -133,7 +133,20 @@ def check_matched_runs(single: dict, eight: dict) -> None:
     """The published pair must use the same CPU, runtime, images and weights."""
     from baselines.matched_predict import CASES, schedule, summarize
 
+    protocol = {
+        "imgsz": 640, "rect": False, "batch": 1, "conf": 0.25, "max_det": 300, "warmup_calls": 32,
+        "folo": {"fusion": "sebf", "score": "dfl-rank", "iou": 0.78}, "yolo_nms_iou": 0.70, "tf32": False,
+    }
+    files = {"folo-n.folo", "folo-s.folo", "yolo26n.pt", "yolo26s.pt"}
     for run, threads in ((single, 1), (eight, 8)):
+        for key, value in protocol.items():
+            if run[key] != value:
+                raise ValueError(f"published protocol disagrees on {key}")
+        if set(run["sha256"]) != files or not all(
+            isinstance(d, str) and re.fullmatch("[0-9a-f]{64}", d)
+            for d in [run["worker_sha256"], *run["sha256"].values()]
+        ):
+            raise ValueError("expected SHA-256 digests for all four weights and the worker")
         if (run["device"], run["precision"], run["gpu"]) != ("cpu", "FP32", None):
             raise ValueError("expected an FP32 CPU run")
         if run["torch_threads"] != threads or run["rayon_threads"] != threads:
@@ -165,8 +178,7 @@ def check_matched_runs(single: dict, eight: dict) -> None:
                     raise ValueError("invalid CPU load measurement")
     for key in ("cpu_affinity", "sha256", "worker_sha256", "rustc", "cpu", "os", "python", "torch", "opencv", "ultralytics",
                 "logical_cpus", "opencv_threads", "omp_num_threads", "revision",
-                "val2017", "round_order", "imgsz", "rect", "batch", "conf", "max_det", "warmup_calls",
-                "folo", "yolo_nms_iou"):
+                "val2017"):
         if single[key] != eight[key]:
             raise ValueError(f"matched runs disagree on {key}")
 

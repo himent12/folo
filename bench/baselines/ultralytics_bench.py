@@ -38,10 +38,12 @@ def proc_label(pid: int) -> str:
         return f"pid {pid}"
 
 
-def foreign_gpu_load() -> dict[str, float] | None:
+def foreign_gpu_load(budget_s: float | None = None) -> dict[str, float] | None:
     ours, load = our_pids(), {}
     ps = r"(Get-Counter '\GPU Engine(*)\Utilization Percentage').CounterSamples | Where-Object CookedValue -gt 0.5 | ForEach-Object { $_.InstanceName + ' ' + $_.CookedValue }"
     cmd, timeout = (["powershell", "-NoProfile", "-Command", ps], 30) if sys.platform == "win32" else (["nvidia-smi", "--query-compute-apps=pid", "--format=csv,noheader"], 10)
+    if budget_s is not None:
+        timeout = min(timeout, budget_s)
     try:
         res = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
     except (OSError, subprocess.SubprocessError):
@@ -94,8 +96,11 @@ WATCH = ContentionWatch()
 
 
 def wait_for_quiet_gpu(max_wait_s: float, max_failures: int = 3) -> dict[str, float] | None:
-    t0, failures, load = time.perf_counter(), 0, foreign_gpu_load()
-    while load != {} and time.perf_counter() - t0 < max_wait_s:
+    """Return the last observed load. A zero wait requests just one sample."""
+    t0, failures = time.perf_counter(), 0
+    deadline = t0 + max_wait_s
+    load = foreign_gpu_load(max_wait_s if max_wait_s > 0 else None)
+    while load != {} and (remaining := deadline - time.perf_counter()) > 0:
         if load is None:
             if (failures := failures + 1) >= max_failures:
                 print("[wait] GPU load unknown after repeated query failures", flush=True)
@@ -103,10 +108,13 @@ def wait_for_quiet_gpu(max_wait_s: float, max_failures: int = 3) -> dict[str, fl
             delay = 5
         else:
             failures = 0
-            print(f"[wait] GPU busy: {load} (% engine use); waited {time.perf_counter() - t0:.0f} s", flush=True)
+            print(f"[wait] GPU busy: {load} (% engine use); waited {max_wait_s - remaining:.0f} s", flush=True)
             delay = 20
-        time.sleep(min(delay, max(0, max_wait_s - (time.perf_counter() - t0))))
-        load = foreign_gpu_load()
+        time.sleep(min(delay, remaining))
+        remaining = deadline - time.perf_counter()
+        if remaining <= 0:
+            break
+        load = foreign_gpu_load(remaining)
     if load:
         print(f"[wait] GPU still busy after {time.perf_counter() - t0:.0f} s: {load}", flush=True)
     WATCH.reset()

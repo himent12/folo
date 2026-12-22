@@ -58,6 +58,23 @@ class MatchedPredictTest(unittest.TestCase):
         body = doc.split("<!-- matched-predict:begin -->")[1].split("<!-- matched-predict:end -->")[0]
         self.assertEqual(matched_table(), body.strip())
 
+    def test_blackwell_accuracy_and_wall_times_use_the_published_files(self):
+        doc = (ROOT.parents[1] / "docs/BENCHMARKS.md").read_text(encoding="utf-8")
+        packed = json.loads((ROOT / "results-blackwell.json").read_text(encoding="utf-8"))
+        digests = published(8)["sha256"]
+        metrics = ("AP", "AP50", "AP75", "AP_s", "AP_m", "AP_l", "AR100")
+        for model, key in (("folo-n", "folo_n_lean"), ("folo-s", "folo2_s_default")):
+            record = packed[key]
+            self.assertEqual(record["sha256"], digests[model + ".folo"])
+            evals = record["evals"]
+            modes = ("raw_nms_iou70", "sebf_dflrank_iou78", "sebf_dflrank_edges_iou78")
+            times = " | ".join(f"{evals[mode]['wall_s']:.2f} s" for mode in modes)
+            self.assertIn(f"| `{model}` | {times} |", doc)
+            for mode, suffix in zip(modes[1:], ("", ", `+edges`"), strict=True):
+                scores = " | ".join(f"{evals[mode][m] * 100:.2f}" for m in metrics)
+                start = f"| `{model}` (`models-v2`{suffix}) | {record['bytes']:,} |"
+                self.assertTrue(any(s.startswith(start) and s.endswith(f"| {scores} |") for s in doc.splitlines()))
+
     def test_reject_missing_or_invalid_calls(self):
         blocks = [{"ns": [3, 4], "boxes": 1} for _ in CASES]
         with self.assertRaises(ValueError):
@@ -83,6 +100,17 @@ class MatchedPredictTest(unittest.TestCase):
             check_matched_runs(single, {**eight, "cpu_load_pct_at_start": 90})
         with self.assertRaisesRegex(ValueError, "telemetry"):
             check_matched_runs(single, {**eight, "telemetry": []})
+
+    def test_matching_records_must_still_describe_the_published_protocol(self):
+        single, eight = published(1), published(8)
+        invalid = [
+            {"conf": 0.5}, {"rect": True}, {"imgsz": 320}, {"yolo_nms_iou": 0.9},
+            {"folo": {**eight["folo"], "fusion": "none"}}, {"sha256": {}},
+            {"sha256": {**eight["sha256"], "folo-n.folo": "incomplete"}},
+        ]
+        for changes in invalid:
+            with self.subTest(changes=changes), self.assertRaises(ValueError):
+                check_matched_runs({**single, **changes}, {**eight, **changes})
 
     def test_reject_stale_summary_and_invalid_telemetry(self):
         single, eight = published(1), published(8)

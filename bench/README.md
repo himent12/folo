@@ -76,8 +76,9 @@ it does; the notebooks above say how they were used. `fusion/` reads the dump th
 - **`D:/` paths are the maintainers' machine** (AGENTS.md, On the maintainers' machine). Where a usage line or a
   default has one, pass your own path; where a shell script hard-codes one, the folder's README says so.
 - **Tests:** `baselines/`, `finetune/` and `parity/` have `test_*.py` files, run with
-  `python -m unittest discover -s bench/<folder> -p "test_*.py"`. No workflow runs them; CI runs
-  `parity/onnx_check.py` only, through `crates/folo-vision/tests/model/onnx.rs` (`rust (linux, engine)`) and
+  `python -m unittest discover -s bench/<folder> -p "test_*.py"`. The [Linux engine job](../docs/CI.md#rust-workspace)
+  runs the baseline tests, including verification of the published timing records.
+  CI also runs `parity/onnx_check.py` through `crates/folo-vision/tests/model/onnx.rs` (`rust (linux, engine)`) and
   `crates/folo-cli/tests/onnx.rs` (`rust (linux, apps)`) in `ci.yml`.
 - **Scratch output** goes to `runs-bench/`, `runs/` and `datasets/`, which `.gitignore` excludes. Committed results
   are `baselines/results-*.json` and `finetune/results/`.

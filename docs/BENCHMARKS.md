@@ -135,15 +135,22 @@ heads at a given size. Small gaps between those settings can reflect run-to-run 
 
 #### GPU results
 
-The [Blackwell run](notes/coco-superkd-campaign.md#blackwell-single-image-latency-and-throughput)
-timed the two current FOLO files on an RTX PRO 6000 with Vulkan and edge refinement.
-These batch-one times **include JPEG decoding**. Each row covers 120 COCO validation
-images after eight warm-ups at 640 pixels and confidence 0.25.
+The [Blackwell campaign](notes/coco-superkd-campaign.md#blackwell-single-image-latency-and-throughput)
+measured the time to process **all 5,000 COCO validation photos** on an RTX PRO 6000.
+These are FP32 wall times at batch 32 for the square 640×640 scoring runs.
 
-| Detector | FP16 with tensor cores ↓ | FP32 ↓ |
-|---|---:|---:|
-| `folo-n` | 3.758 ms | 4.132 ms |
-| `folo-s` | 4.283 ms | 4.904 ms |
+| Detector | NMS at IoU 0.70 | SEBF + DFL-Rank | SEBF + DFL-Rank + edges |
+|---|---:|---:|---:|
+| `folo-n` | 3.24 s | 3.37 s | 3.61 s |
+| `folo-s` | 6.56 s | 6.61 s | 6.61 s |
+
+The [campaign record](../bench/baselines/results-blackwell.json) identifies the released
+files by digest under `folo_n_lean` and `folo2_s_default`. It also lists a larger Nano candidate.
+
+The campaign’s separate batch-one test timed `folo predict` on 120 images after eight
+warm-ups. It included JPEG decoding and edge refinement, used rectangular letterboxing
+with a target side of 640 pixels and set confidence to 0.25. The log leaves the full-pipeline
+statistic ambiguous between a mean and a median, so we omit it from the comparison.
 
 That run measured FOLO alone. The [matched T4 results](notes/colab-detection.md)
 compare both frameworks on the **previous** FOLO release. A new RTX 4080 SUPER

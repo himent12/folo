@@ -15,6 +15,7 @@ one training step and the whole trainer. See its [reproduction steps](../../docs
 | [`bench_workloads.py`](bench_workloads.py) | what is measured: the models (`yolo26n`, `yolo26s`, `yolo26m`; training `yolo26n` and `yolo26s`), 640 px, the predictor end to end, and the synthetic dataset (shapes on coloured noise, 3 classes, YOLO format) |
 | [`render_tables.py`](render_tables.py) | Prints or updates the original suite’s tables or, with `--matched`, the current latency and round variation tables |
 | [`results-rtx4080s.json`](results-rtx4080s.json) | the raw November incumbent results in docs/BENCHMARKS.md ([Machine](../../docs/BENCHMARKS.md#machine)) |
+| [`results-blackwell.json`](results-blackwell.json) | Original `packed_summary.json` from the [Blackwell campaign](../../docs/notes/coco-superkd-campaign.md). COCO scores in fractions, batch-32 wall time in seconds and packed model digests |
 | [`results-colab.json`](results-colab.json) | [Matched Colab runs](../../docs/notes/colab-detection.md), with image IDs, file digests, latency summaries by round, memory, training and paired COCO differences |
 | [`test_ultralytics_bench.py`](test_ultralytics_bench.py) | CPU-only tests of the harness's bookkeeping (no torch, no GPU, no Ultralytics import) |
 | [`test_render_tables.py`](test_render_tables.py) | tests of `render_tables.py` (pure Python) |
@@ -69,7 +70,8 @@ On a machine with one NVIDIA GPU and CUDA PyTorch, replace the CPU target and th
 with `--target fp16` or `--target fp32` and use a separate output path. FP16 requests tensor
 cores on FOLO. Both runtimes synchronize before the timer stops. TF32 is disabled for PyTorch.
 
-The driver allows up to 120 seconds (`--wait`) for each preflight load check. It refuses to start
+The driver allows up to 120 seconds (`--wait`) for each preflight load check. A zero wait
+requests one sample without retries. The matched benchmark refuses to start
 if another GPU process exceeds the [original suite’s threshold](../../docs/BENCHMARKS.md#method)
 or the GPU load is unknown. Each round records `nvidia-smi` clocks and a contention sample count.
 Check `contention_samples`, `contention_errors` and `other_gpu_load_pct` before using a result.

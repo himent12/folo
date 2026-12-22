@@ -59,14 +59,20 @@ def time_host(fn, batch: int, warmup: int, iters: int) -> dict:
 
 
 def wait_for_quiet_cpu(max_wait_s: float, below_pct: float = 15.0) -> float:
-    """Block until 1 s system CPU load is below `below_pct` or `max_wait_s` passes."""
+    """Sample CPU load for up to one second at a time. With zero wait, sample once."""
     import psutil
 
     t0 = time.perf_counter()
-    while (load := psutil.cpu_percent(interval=1.0)) >= below_pct and time.perf_counter() - t0 < max_wait_s:
-        if 10 <= int(time.perf_counter() - t0) % 60 < 13:
-            print(f"[wait] CPU busy: {load}%; waited {time.perf_counter() - t0:.0f} s", flush=True)
-        time.sleep(2)
+    budget = max_wait_s if max_wait_s > 0 else 1.0
+    load = psutil.cpu_percent(interval=min(1.0, budget))
+    while load >= below_pct and (remaining := budget - (time.perf_counter() - t0)) > 0:
+        if 10 <= int(budget - remaining) % 60 < 13:
+            print(f"[wait] CPU busy: {load}%; waited {budget - remaining:.0f} s", flush=True)
+        time.sleep(min(2, remaining))
+        remaining = budget - (time.perf_counter() - t0)
+        if remaining <= 0:
+            break
+        load = psutil.cpu_percent(interval=min(1.0, remaining))
     return load
 
 

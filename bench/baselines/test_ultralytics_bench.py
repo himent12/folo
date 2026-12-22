@@ -90,18 +90,52 @@ class ContentionTest(unittest.TestCase):
         self.assertEqual((row["contention_samples"], row["contention_errors"], row["other_gpu_load_pct"]), (2, 1, {"pid 9": 50.0}))
         self.assertEqual(w.tag({})["contention_samples"], 0)
 
+    def test_cpu_check_counts_sample_time_against_wait_budget(self):
+        elapsed = 0.0
+
+        def advance(interval):
+            nonlocal elapsed
+            elapsed += interval
+            return 60.0
+
+        with (
+            mock.patch.dict(sys.modules, {"psutil": mock.Mock(cpu_percent=advance)}),
+            mock.patch.object(ub.time, "perf_counter", lambda: elapsed),
+            mock.patch.object(ub.time, "sleep", advance),
+        ):
+            self.assertEqual(ub.wait_for_quiet_cpu(3.5), 60)
+            self.assertEqual(elapsed, 3.5)
+
     def test_quiet_check_respects_a_short_wait_budget(self):
-        for load in (None, {"pid 9": 10.0}):
-            with self.subTest(load=load), mock.patch.object(ub, "foreign_gpu_load", side_effect=[load, {}]), \
-                    mock.patch.object(ub.time, "sleep") as pause:
-                self.assertEqual(ub.wait_for_quiet_gpu(max_wait_s=2), {})
-                pause.assert_called_once()
-                self.assertLessEqual(pause.call_args.args[0], 2)
+        elapsed = 0.0
+
+        def advance(seconds):
+            nonlocal elapsed
+            elapsed += seconds
+
+        def busy(budget):
+            self.assertEqual(budget, 2)
+            advance(0.5)
+            return {"pid 9": 10.0}
+
+        with (
+            mock.patch.object(ub.time, "perf_counter", lambda: elapsed),
+            mock.patch.object(ub.time, "sleep", advance),
+            mock.patch.object(ub, "foreign_gpu_load", side_effect=busy) as query,
+        ):
+            self.assertEqual(ub.wait_for_quiet_gpu(2), {"pid 9": 10.0})
+            query.assert_called_once()
+            self.assertEqual(elapsed, 2)
+
+    def test_timeout_reaches_the_gpu_query(self):
+        with mock.patch.object(ub.subprocess, "run", side_effect=subprocess.TimeoutExpired("query", 0.25)) as query:
+            self.assertIsNone(ub.foreign_gpu_load(0.25))
+            self.assertEqual(query.call_args.kwargs["timeout"], 0.25)
 
     def test_wait_gives_up_on_repeated_query_failure(self):
-        with mock.patch.object(ub, "foreign_gpu_load", lambda: None), mock.patch.object(ub.time, "sleep", lambda s: None):
+        with mock.patch.object(ub, "foreign_gpu_load", lambda budget: None), mock.patch.object(ub.time, "sleep", lambda s: None):
             self.assertIsNone(ub.wait_for_quiet_gpu(max_wait_s=60))
-        with mock.patch.object(ub, "foreign_gpu_load", lambda: {}):
+        with mock.patch.object(ub, "foreign_gpu_load", lambda budget: {}):
             self.assertEqual(ub.wait_for_quiet_gpu(max_wait_s=60), {})
 
 
