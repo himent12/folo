@@ -98,15 +98,17 @@ def wait_for_quiet_gpu(max_wait_s: float, max_failures: int = 3) -> dict[str, fl
     while load != {} and time.perf_counter() - t0 < max_wait_s:
         if load is None:
             if (failures := failures + 1) >= max_failures:
-                print("[wait] cannot query GPU load; proceeding with contention unknown", flush=True); break
-            time.sleep(5)
+                print("[wait] GPU load unknown after repeated query failures", flush=True)
+                break
+            delay = 5
         else:
             failures = 0
             print(f"[wait] GPU busy: {load} (% engine use); waited {time.perf_counter() - t0:.0f} s", flush=True)
-            time.sleep(20)
+            delay = 20
+        time.sleep(min(delay, max(0, max_wait_s - (time.perf_counter() - t0))))
         load = foreign_gpu_load()
     if load:
-        print(f"[wait] giving up after {max_wait_s:.0f} s, measuring under contention: {load}", flush=True)
+        print(f"[wait] GPU still busy after {time.perf_counter() - t0:.0f} s: {load}", flush=True)
     WATCH.reset()
     return load
 

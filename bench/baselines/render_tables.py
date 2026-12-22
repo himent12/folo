@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-import contextlib, io, json, sys
+import contextlib, io, json, math, sys
 from pathlib import Path
 
 sys.path[:0] = [p for p in (str(Path(__file__).resolve().parents[1]),) if p not in sys.path]
@@ -129,33 +129,80 @@ def render(d: dict) -> None:
                for r in d["train"]])
 
 
-def check_matched_runs(half: dict, full: dict) -> None:
-    """Allow precision-specific tensor cores and timestamps, but require the same setup."""
-    if (half["precision"], full["precision"]) != ("FP16", "FP32"):
-        raise ValueError("expected an FP16 run followed by an FP32 run")
-    for key in ("adapter", "backend", "driver"):
-        if half["gpu"][key] != full["gpu"][key]:
-            raise ValueError(f"matched runs disagree on GPU {key}")
-    for key in ("sha256", "worker_sha256", "os", "python", "torch", "cuda", "cudnn", "ultralytics", "tf32",
+def check_matched_runs(single: dict, eight: dict) -> None:
+    """The published pair must use the same CPU, runtime, images and weights."""
+    from baselines.matched_predict import CASES, schedule, summarize
+
+    for run, threads in ((single, 1), (eight, 8)):
+        if (run["device"], run["precision"], run["gpu"]) != ("cpu", "FP32", None):
+            raise ValueError("expected an FP32 CPU run")
+        if run["torch_threads"] != threads or run["rayon_threads"] != threads:
+            raise ValueError(f"expected {threads} threads in both predictors")
+        affinity = run["cpu_affinity"]
+        if (not affinity or len(affinity) < threads or len(set(affinity)) != len(affinity)
+                or any(type(i) is not int or not 0 <= i < run["logical_cpus"] for i in affinity)):
+            raise ValueError("invalid logical CPU selection for the published comparison")
+        if run["round_order"] != schedule() or set(run["measurements"]) != set(CASES):
+            raise ValueError("unexpected timing schedule")
+        if not run["val2017"] or len(run["val2017"]) != 64 or len(set(run["val2017"])) != 64:
+            raise ValueError("expected 64 distinct images")
+        for case, record in run["measurements"].items():
+            calls = zip(record["round_ns"], record["round_boxes"], strict=True)
+            blocks = [{"ns": ns, "boxes": boxes} for ns, boxes in calls]
+            if record != summarize(blocks, 64):
+                raise ValueError(f"incorrect summary for {case}")
+            if len(set(record["round_boxes"])) != 1 or record["round_boxes"][0] == 0:
+                raise ValueError(f"inconsistent detection counts for {case}")
+        if not 0 <= run["cpu_load_pct_at_start"] < 15:
+            raise ValueError("CPU busy at start")
+        if len(run["telemetry"]) != len(run["round_order"]):
+            raise ValueError("missing round telemetry")
+        for row in run["telemetry"]:
+            if row["cpu_cores_busy"].keys() != run["measurements"].keys():
+                raise ValueError("missing CPU load measurements")
+            for usage in row["cpu_cores_busy"].values():
+                if any(not math.isfinite(usage[k]) or usage[k] < 0 for k in ("ours", "others")):
+                    raise ValueError("invalid CPU load measurement")
+    for key in ("cpu_affinity", "sha256", "worker_sha256", "rustc", "cpu", "os", "python", "torch", "opencv", "ultralytics",
+                "logical_cpus", "opencv_threads", "omp_num_threads", "revision",
                 "val2017", "round_order", "imgsz", "rect", "batch", "conf", "max_det", "warmup_calls",
                 "folo", "yolo_nms_iou"):
-        if half[key] != full[key]:
+        if single[key] != eight[key]:
             raise ValueError(f"matched runs disagree on {key}")
 
 
 def matched_table() -> str:
-    """Read both matched runs and show the same predictor settings side by side."""
-    runs = [read_json(Path(__file__).with_name(f"results-matched-{p}.json")) for p in ("fp16", "fp32")]
+    """Show the same predictor settings at one and eight CPU threads."""
+    runs = [read_json(Path(__file__).with_name(f"results-matched-cpu{n}.json")) for n in (1, 8)]
     check_matched_runs(*runs)
-    rows = []
+    rows, ranges = [], []
     for size in ("n", "s"):
         for name, mode, label in (("folo-", "rank", "DFL-Rank"), ("folo-", "edges", "DFL-Rank + edges"),
                                   ("yolo26", "nms", "NMS"), ("yolo26", "e2e", "End-to-end")):
-            values = [f(run["measurements"][f"{name}{size}/{mode}"][stat]) for run in runs
-                      for stat in ("median_ms", "p90_ms")]
-            rows.append([f"`{name}{size}`", label, *values])
-    return table(["Detector", "Box selection", "FP16 median", "FP16 p90", "FP32 median", "FP32 p90"],
-                 rows, "llrrrr")
+            cases = [run["measurements"][f"{name}{size}/{mode}"] for run in runs]
+            values = [f(case[stat]) for case in cases for stat in ("median_ms", "p90_ms")]
+            periods = [case["round_medians_ms"] for case in cases]
+            counts = [case["round_boxes"][0] for case in cases]
+            boxes = counts[0] if counts[0] == counts[1] else f"{counts[0]} / {counts[1]}"
+            detector = f"`{name}{size}`"
+            rows.append([detector, label, *values])
+            ranges.append([detector, label, *(f"{min(t):.2f}–{max(t):.2f}" for t in periods), boxes])
+    summary = table(["Detector", "Box selection", "1 thread median", "1 thread p90", "8 threads median", "8 threads p90"],
+                    rows, "llrrrr")
+    spread = table(["Detector", "Box selection", "1 thread (ms)", "8 threads (ms)", "Boxes per round"],
+                   ranges, "llrrr")
+    return f"""{summary}
+
+<details>
+<summary>Variation across the eight rounds</summary>
+
+Each range spans the fastest and slowest round medians. Each round used the same
+64 photos. Box counts are totals for those photos at confidence 0.25.
+If the counts differ by thread setting, the single-thread result comes first.
+
+{spread}
+
+</details>"""
 
 
 if __name__ == "__main__":

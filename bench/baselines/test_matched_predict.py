@@ -1,15 +1,22 @@
-"""Bookkeeping tests for the matched GPU benchmark. No GPU or ML packages required."""
+"""Bookkeeping and publication checks. No PyTorch, Ultralytics, GPU or datasets required."""
 
+import io
 import json
+import sys
+import unittest
 from collections import Counter
 from itertools import pairwise, permutations
 from pathlib import Path
-import sys
-import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from matched_predict import CASES, schedule, summarize  # noqa: E402
+from matched_predict import CASES, read_rgb, record_json, schedule, summarize  # noqa: E402
 from render_tables import check_matched_runs, matched_table  # noqa: E402
+
+ROOT = Path(__file__).resolve().parent
+
+
+def published(threads):
+    return json.loads((ROOT / f"results-matched-cpu{threads}.json").read_text(encoding="utf-8"))
 
 
 class MatchedPredictTest(unittest.TestCase):
@@ -31,13 +38,12 @@ class MatchedPredictTest(unittest.TestCase):
         self.assertEqual(summary["round_boxes"], [4] * 8)
 
     def test_published_timings_and_documented_table(self):
-        root = Path(__file__).resolve().parent
-        doc = (root.parents[1] / "docs/BENCHMARKS.md").read_text(encoding="utf-8")
-        ids = json.loads((root / "results-colab.json").read_text(encoding="utf-8"))["inputs"]["inference_val2017"]
+        doc = (ROOT.parents[1] / "docs/BENCHMARKS.md").read_text(encoding="utf-8")
+        ids = json.loads((ROOT / "results-colab.json").read_text(encoding="utf-8"))["inputs"]["inference_val2017"]
+        self.assertEqual(len(ids), 64)
         self.assertEqual(len(set(ids)), 64)
-        for precision in ("fp16", "fp32"):
-            run = json.loads((root / f"results-matched-{precision}.json").read_text(encoding="utf-8"))
-            self.assertEqual(run["precision"], precision.upper())
+        for threads in (1, 8):
+            run = published(threads)
             self.assertEqual(run["val2017"], ids)
             self.assertEqual(run["round_order"], schedule())
             self.assertCountEqual(run["measurements"], CASES)
@@ -47,9 +53,10 @@ class MatchedPredictTest(unittest.TestCase):
                 blocks = [{"ns": ns, "boxes": count} for ns, count in
                           zip(row["round_ns"], row["round_boxes"], strict=True)]
                 self.assertEqual(row, summarize(blocks, len(ids)), case)
+                self.assertEqual(len(set(row["round_boxes"])), 1, case)
                 self.assertGreater(min(row["round_boxes"]), 0, case)
-        published = doc.split("<!-- matched-predict:begin -->")[1].split("<!-- matched-predict:end -->")[0]
-        self.assertEqual(matched_table(), published.strip())
+        body = doc.split("<!-- matched-predict:begin -->")[1].split("<!-- matched-predict:end -->")[0]
+        self.assertEqual(matched_table(), body.strip())
 
     def test_reject_missing_or_invalid_calls(self):
         blocks = [{"ns": [3, 4], "boxes": 1} for _ in CASES]
@@ -57,18 +64,47 @@ class MatchedPredictTest(unittest.TestCase):
             summarize(blocks[:-1], 2)
         with self.assertRaises(ValueError):
             summarize(blocks, 3)
-        blocks[0]["ns"][0] = 0
-        with self.assertRaises(ValueError):
-            summarize(blocks, 2)
+        for bad in ({"ns": [0, 4]}, {"boxes": -1}, {"boxes": True}):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                summarize([{**blocks[0], **bad}, *blocks[1:]], 2)
 
-    def test_refuse_mismatched_runtime_or_precision_before_rendering(self):
-        root = Path(__file__).resolve().parent
-        half, full = [json.loads((root / f"results-matched-{p}.json").read_text(encoding="utf-8"))
-                      for p in ("fp16", "fp32")]
-        with self.assertRaisesRegex(ValueError, "FP16"):
-            check_matched_runs(full, half)
-        for key in ("worker_sha256", "torch", "warmup_calls", "val2017"):
-            with self.subTest(key=key), self.assertRaisesRegex(ValueError, key):
-                check_matched_runs(half, {**full, key: None})
-        with self.assertRaisesRegex(ValueError, "adapter"):
-            check_matched_runs(half, {**full, "gpu": {**full["gpu"], "adapter": "different GPU"}})
+    def test_refuse_mismatched_runtime_or_thread_count_before_rendering(self):
+        single, eight = published(1), published(8)
+        with self.assertRaisesRegex(ValueError, "threads"):
+            check_matched_runs(eight, single)
+        for key in ("worker_sha256", "torch", "cpu", "warmup_calls", "val2017", "precision", "torch_threads"):
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                check_matched_runs(single, {**eight, key: None})
+        with self.assertRaisesRegex(ValueError, "logical CPU"):
+            check_matched_runs(single, {**eight, "cpu_affinity": [0] * 8})
+        with self.assertRaisesRegex(ValueError, "cpu_affinity"):
+            check_matched_runs({**single, "cpu_affinity": [14]}, eight)
+        with self.assertRaisesRegex(ValueError, "busy"):
+            check_matched_runs(single, {**eight, "cpu_load_pct_at_start": 90})
+        with self.assertRaisesRegex(ValueError, "telemetry"):
+            check_matched_runs(single, {**eight, "telemetry": []})
+
+    def test_reject_stale_summary_and_invalid_telemetry(self):
+        single, eight = published(1), published(8)
+        case = CASES[0]
+        eight["measurements"][case]["median_ms"] += 1
+        with self.assertRaisesRegex(ValueError, "incorrect summary"):
+            check_matched_runs(single, eight)
+        eight = published(8)
+        eight["telemetry"][0]["cpu_cores_busy"][case]["others"] = float("nan")
+        with self.assertRaisesRegex(ValueError, "invalid CPU load"):
+            check_matched_runs(single, eight)
+
+    def test_worker_rgb_framing(self):
+        data = io.BytesIO(b"abcdef\n")
+        self.assertEqual(read_rgb(data, 1, 2, 3), b"abcdef")
+        with self.assertRaisesRegex(RuntimeError, "closed"):
+            read_rgb(data, 1, 2, 3)
+        with self.assertRaisesRegex(ValueError, "RGB"):
+            read_rgb(data, 1, 2, 4)
+
+    def test_record_round_trip_and_nonfinite_rejection(self):
+        doc = {"rounds": [[1, 2], [3, 4]], "empty": {}, "samples": [{"cpu": 4.5}]}
+        self.assertEqual(json.loads(record_json(doc)), doc)
+        with self.assertRaises(ValueError):
+            record_json({"rounds": [[float("nan")]]})

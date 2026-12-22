@@ -90,6 +90,14 @@ class ContentionTest(unittest.TestCase):
         self.assertEqual((row["contention_samples"], row["contention_errors"], row["other_gpu_load_pct"]), (2, 1, {"pid 9": 50.0}))
         self.assertEqual(w.tag({})["contention_samples"], 0)
 
+    def test_quiet_check_respects_a_short_wait_budget(self):
+        for load in (None, {"pid 9": 10.0}):
+            with self.subTest(load=load), mock.patch.object(ub, "foreign_gpu_load", side_effect=[load, {}]), \
+                    mock.patch.object(ub.time, "sleep") as pause:
+                self.assertEqual(ub.wait_for_quiet_gpu(max_wait_s=2), {})
+                pause.assert_called_once()
+                self.assertLessEqual(pause.call_args.args[0], 2)
+
     def test_wait_gives_up_on_repeated_query_failure(self):
         with mock.patch.object(ub, "foreign_gpu_load", lambda: None), mock.patch.object(ub.time, "sleep", lambda s: None):
             self.assertIsNone(ub.wait_for_quiet_gpu(max_wait_s=60))

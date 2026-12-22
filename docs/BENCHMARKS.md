@@ -40,66 +40,115 @@ Changing only the FOLO postprocessing to `--fusion none --score none --iou 0.70`
 
 ### Prediction latency
 
-The December 22, 2026 run used the four [checkpoint files](#model-provenance) on one
-RTX 4080 SUPER. Each call took a decoded image, resized it to a 640×640 square, ran one
-detector pass and returned boxes to the host. We timed the entire predictor, including
-preprocessing, transfers, box selection and synchronization. File loading, JPEG decoding,
-process communication and drawing were outside the timer.
+The December 22, 2026 CPU comparison used all four [checkpoint files](#model-provenance) on
+the same Core i7-14700KF. Starting with a decoded photo, we timed one full prediction,
+including resizing, inference, box selection and returning the results. All rows use FP32,
+batch one, a square 640×640 input, confidence 0.25 and a 300-box limit.
 
-We timed the public prediction APIs with both models already loaded. The Rust worker called
-`Predictor::predict` or `Predictor::predict_refined_edges`. Python called `YOLO.predict`
-on one NumPy image and copied `boxes.data` to the CPU. This includes the Ultralytics
-per-call input setup and stage synchronization.
-
-Times are in **milliseconds per image**. Lower is faster.
+**Milliseconds per image, lower is faster.** The median is the middle of 512 calls.
+The 90th percentile (p90) shows the slower end of that distribution.
 
 <!-- matched-predict:begin -->
 
-| Detector | Box selection | FP16 median | FP16 p90 | FP32 median | FP32 p90 |
+| Detector | Box selection | 1 thread median | 1 thread p90 | 8 threads median | 8 threads p90 |
 |---|---|---:|---:|---:|---:|
-| `folo-n` | DFL-Rank | 1.83 | 3.88 | 2.12 | 4.53 |
-| `folo-n` | DFL-Rank + edges | 2.33 | 4.27 | 2.56 | 4.88 |
-| `yolo26n` | NMS | 17.05 | 21.09 | 14.09 | 18.62 |
-| `yolo26n` | End-to-end | 14.68 | 20.07 | 12.13 | 17.31 |
-| `folo-s` | DFL-Rank | 2.83 | 5.25 | 3.73 | 6.28 |
-| `folo-s` | DFL-Rank + edges | 3.44 | 5.81 | 4.50 | 6.99 |
-| `yolo26s` | NMS | 14.62 | 20.77 | 14.09 | 18.67 |
-| `yolo26s` | End-to-end | 16.29 | 20.24 | 11.65 | 17.39 |
+| `folo-n` | DFL-Rank | 50.46 | 55.68 | 12.06 | 14.12 |
+| `folo-n` | DFL-Rank + edges | 50.87 | 55.55 | 12.47 | 14.22 |
+| `yolo26n` | NMS | 69.03 | 76.94 | 28.33 | 30.52 |
+| `yolo26n` | End-to-end | 70.27 | 77.25 | 28.94 | 31.23 |
+| `folo-s` | DFL-Rank | 156.34 | 165.23 | 35.72 | 38.49 |
+| `folo-s` | DFL-Rank + edges | 156.10 | 165.19 | 36.38 | 39.47 |
+| `yolo26s` | NMS | 211.07 | 225.81 | 63.77 | 67.46 |
+| `yolo26s` | End-to-end | 215.54 | 228.41 | 62.44 | 66.91 |
+
+<details>
+<summary>Variation across the eight rounds</summary>
+
+Each range spans the fastest and slowest round medians. Each round used the same
+64 photos. Box counts are totals for those photos at confidence 0.25.
+If the counts differ by thread setting, the single-thread result comes first.
+
+| Detector | Box selection | 1 thread (ms) | 8 threads (ms) | Boxes per round |
+|---|---|---:|---:|---:|
+| `folo-n` | DFL-Rank | 48.78–52.24 | 11.43–12.74 | 633 |
+| `folo-n` | DFL-Rank + edges | 49.79–52.69 | 11.86–13.29 | 633 |
+| `yolo26n` | NMS | 66.07–74.94 | 25.52–29.38 | 338 |
+| `yolo26n` | End-to-end | 66.79–74.01 | 25.49–30.53 | 309 |
+| `folo-s` | DFL-Rank | 151.66–160.44 | 33.80–36.75 | 636 |
+| `folo-s` | DFL-Rank + edges | 151.55–162.15 | 33.92–38.05 | 636 |
+| `yolo26s` | NMS | 201.68–220.31 | 58.22–66.34 | 445 |
+| `yolo26s` | End-to-end | 200.05–223.36 | 57.85–65.65 | 400 |
+
+</details>
 
 <!-- matched-predict:end -->
 
-Both predictors used batch 1, confidence 0.25 and at most 300 boxes. FOLO used SEBF and
-DFL-Rank at IoU 0.78, with a second test adding RGB edge refinement. YOLO26 ran with
-non-maximum suppression (NMS) at IoU 0.70 and separately with its end-to-end head (E2E),
-which selects boxes inside the network. Both precision settings used the same images.
-The [accuracy evaluation](#one-pass-at-640-pixels) used FP32 and a lower confidence threshold.
+FOLO used SEBF and DFL-Rank at IoU 0.78. The second row for each size adds
+[edge refinement](notes/box-edges.md). YOLO26 ran with non-maximum suppression (NMS)
+at IoU 0.70 and separately with its end-to-end head (E2E), which selects boxes inside
+the network. The [accuracy run](#one-pass-at-640-pixels) used confidence 0.001.
 
-We decoded the [64 COCO val2017 images](../bench/baselines/results-colab.json) once and gave
-both predictors the same pixels in their native channel order. Each configuration warmed up
-for 32 calls. Then it ran once on each image in eight rounds, rotating the first image and
-the order of the eight configurations. Every configuration ran in each position once and
-followed each other configuration once within a round. We report the median and 90th percentile
-across all 512 calls per configuration. The repetitions measure variation in timing on a shared
-desktop. They cover 64 distinct photos.
+#### What the timer covers
 
-FP16 and FP32 ran in separate sessions, in that order. Only the configurations within
-each session were interleaved. Background activity and GPU clocks may have changed between
-sessions, so a difference between the two columns cannot be attributed to precision alone.
+We measured `Predictor::predict` or `Predictor::predict_refined_edges` in Rust and
+`YOLO.predict` with one NumPy image through `boxes.data.cpu()` in Python.
+This includes per-call input setup and profiling in Ultralytics. Model loading, JPEG
+decoding, process communication and drawing were outside the timer.
 
-Round medians varied. For example, YOLO26n NMS took 13.37–19.93 ms in FP16 across
-the eight rounds, and YOLO26s NMS took 12.92–18.12 ms. Their ranges overlap. Small
-differences in the pooled medians may change on another run.
+The [Rust worker](../crates/folo-vision/examples/matched_predict.rs) decoded the same
+[64 COCO val2017 images](../bench/baselines/results-colab.json) once per session.
+It shared the pixels with Python, which converted them to BGR before timing.
+Each configuration warmed up for 32 calls. We checked the actual YOLO26 input tensor
+on a non-square image during warm-up.
 
-The machine ran Windows 11 on an i7-14700KF with NVIDIA driver 621.01. The Rust worker
-used FOLO at [`fcef92dbc`](https://github.com/himent12/folo/commit/fcef92dbc735b8fdd97ca5822645122979d16299)
-in release mode (Rust 1.100.0, Vulkan, tensor cores enabled for FP16). The Python 3.12
-predictor used Ultralytics 8.4.198 and PyTorch 2.11.0 in eager mode on CUDA 12.8 with TF32 disabled.
-These timings include differences between the two runtimes. The [same-engine graph tests](notes/colab-detection.md#comparing-the-networks-in-the-same-engine)
-isolate a different part of the workload on earlier weights.
+There were eight rounds of 64 calls per configuration. We rotated the first image
+and the order of the eight configurations. Each configuration ran in every position
+once. Across the eight rounds, each ordering of two consecutive configurations
+occurred once, counting only pairs within the same round. We pooled the 512
+calls per configuration, retaining the round medians and every individual time.
+
+#### Hardware and load
+
+Windows 11 reported eight performance cores and twelve efficiency cores. Both processes
+could use logical processors 0–15, the two hardware threads of each performance core.
+We gave Windows the same CPU set in both sessions and verified the Rayon and PyTorch
+thread counts. A pilot that allowed only one hardware thread per core caused long stalls
+in PyTorch during warm-up. We excluded that setup.
+
+Both runs used the same release build (Rust 1.100.0),
+Python 3.12, Ultralytics 8.4.198 and PyTorch 2.11.0. The benchmark used the
+[FOLO engine](https://github.com/himent12/folo/commit/fcef92dbc735b8fdd97ca5822645122979d16299)
+with [this benchmark driver and worker](https://github.com/himent12/folo/commit/48a7bd07c0f2a39496761e9f18b702e5dc58cfc9).
+
+The one- and eight-thread sessions started at 12.3% and 12.8% system CPU load.
+Across 64 timed blocks per session, other processes used the equivalent of 2.45–5.80
+logical cores at one thread and 2.33–6.99 at eight. These are system-wide averages
+during each block. Load on this shared desktop could change between sessions.
+
+At eight threads, Nano’s round medians spanned 11.43–12.74 ms without edge refinement
+and 11.86–13.29 ms with it. The ranges overlap for both FOLO sizes and for both YOLO26
+heads at a given size. Small gaps between those settings can reflect run-to-run variation.
 
 [Run the benchmark](../bench/baselines/README.md#matched-prediction-latency) ·
-[Raw FP16 calls](../bench/baselines/results-matched-fp16.json) ·
-[Raw FP32 calls](../bench/baselines/results-matched-fp32.json)
+[One-thread calls](../bench/baselines/results-matched-cpu1.json) ·
+[Eight-thread calls](../bench/baselines/results-matched-cpu8.json)
+
+#### GPU results
+
+The [Blackwell run](notes/coco-superkd-campaign.md#blackwell-single-image-latency-and-throughput)
+timed the two current FOLO files on an RTX PRO 6000 with Vulkan and edge refinement.
+These batch-one times **include JPEG decoding**. Each row covers 120 COCO validation
+images after eight warm-ups at 640 pixels and confidence 0.25.
+
+| Detector | FP16 with tensor cores ↓ | FP32 ↓ |
+|---|---:|---:|
+| `folo-n` | 3.758 ms | 4.132 ms |
+| `folo-s` | 4.283 ms | 4.904 ms |
+
+That run measured FOLO alone. The [matched T4 results](notes/colab-detection.md)
+compare both frameworks on the **previous** FOLO release. A new RTX 4080 SUPER
+comparison was excluded because the Windows desktop compositor was active and the
+recorded call times split into distinct fast and slow groups.
 
 ### Download size and computation
 

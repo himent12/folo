@@ -169,7 +169,7 @@ def run(worker, weights: Path, images: list[Path], target: str, wait: float, thr
     watch = None
     if not cpu:
         if wait_for_quiet_gpu(wait) != {}:
-            raise RuntimeError("other GPU activity is high or unknown, try on a quiet host")
+            raise SystemExit("Skipped measurement. Other GPU activity is high or unknown, try on a quiet host.")
         watch = ContentionWatch()
         watch.start()
     telemetry = []
