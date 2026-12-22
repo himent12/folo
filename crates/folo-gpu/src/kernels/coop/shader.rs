@@ -9,7 +9,7 @@ use crate::kernels::gemm::shader::{
     CommonSpec, a_load_stmt, b_load_stmt, bias_col_vec4, emit_bindings, emit_c_store, emit_conv_setup,
     emit_header_offsets, emit_res_add, guarded_assign, load_dims, wgsl_ty,
 };
-use crate::pipeline::{Access, KernelDef, Source, Spec};
+use crate::pipeline::{Access, KernelDef, Source, Spec, SpecVal};
 
 struct Lines {
     threads: u32,
@@ -70,6 +70,9 @@ pub(crate) fn gen_coop(spec: &Spec) -> String {
     assert!(cfg.valid(), "invalid tensor-core config {cfg:?}");
     let (threads, subgroups, fm, fnn, conv_mode) =
         (cfg.threads(), cfg.subgroups(), cfg.fm(), cfg.fnn(), c.mode != 0);
+    let double_buf = !matches!(spec.get("DOUBLE_BUF"), Some(SpecVal::Bool(false)));
+    let (kh, kw) = (spec.get_u32("KH", 1), spec.get_u32("KW", 1));
+    let fast_div9 = c.mode == 1 && kh == 3 && kw == 3 && spec.get_bool("FAST_DIV9");
     let a_col = c.ta && spec.get_bool("A_COL");
     let b_col = ((c.tb && !conv_mode) || c.mode == 3) && spec.get_bool("B_COL");
     let (sa, sb) = (if a_col { c.bm + PAD } else { c.bk + PAD }, if b_col { c.bk + PAD } else { c.bn + PAD });
@@ -99,9 +102,14 @@ pub(crate) fn gen_coop(spec: &Spec) -> String {
         wgsl_ty(true, c.vb && !conv_mode),
         "MRES",
     );
+    let second_bufs = if double_buf {
+        format!(" var<workgroup> As1: array<f16, {a_len}>; var<workgroup> Bs1: array<f16, {b_len}>;")
+    } else {
+        String::new()
+    };
     let _ = writeln!(
         s,
-        "var<workgroup> As0: array<f16, {a_len}>; var<workgroup> Bs0: array<f16, {b_len}>; var<workgroup> As1: array<f16, {a_len}>; var<workgroup> Bs1: array<f16, {b_len}>; var<workgroup> Cs: array<f32, {}>;\n@compute @workgroup_size({threads}) fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) tid: u32, @builtin(subgroup_id) sgid: u32, @builtin(subgroup_invocation_id) lane: u32) {{",
+        "var<workgroup> As0: array<f16, {a_len}>; var<workgroup> Bs0: array<f16, {b_len}>;{second_bufs} var<workgroup> Cs: array<f32, {}>;\n@compute @workgroup_size({threads}) fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) tid: u32, @builtin(subgroup_id) sgid: u32, @builtin(subgroup_invocation_id) lane: u32) {{",
         subgroups * FRAG
     );
     emit_header_offsets(&mut s, &c);
@@ -184,12 +192,50 @@ pub(crate) fn gen_coop(spec: &Spec) -> String {
             (c.check_k, c.check_n),
         ));
     }
-    for u in (0..pb.count).filter(|_| c.mode != 3) {
-        load.push_str(&pb.guarded(b_load_stmt(
-            &c,
-            (&pb.outer(u), &pb.inner_expr()),
-            ("MB", "wbase", &format!("rb{u}"), "", &b_zero),
-        )));
+    if c.mode == 1 && c.tap_mask && kh == 3 && kw == 3 {
+        let step = pb.threads / pb.inner;
+        let div9 = |var: &str| {
+            if fast_div9 { format!("(({var} * 7282u) >> 16u)") } else { format!("({var} / 9u)") }
+        };
+        let kcheck = if c.check_k { "k < K && " } else { "" };
+        let mut blk = format!(
+            "      var k = k0 + tid / {}u;\n\
+             \x20     var ch = {};\n\
+             \x20     var r = k - ch * 9u;\n",
+            pb.inner,
+            div9("k"),
+        );
+        for u in 0..pb.count {
+            if u > 0 {
+                if step < 9 {
+                    let _ = writeln!(
+                        blk,
+                        "      k += {step}u; r += {step}u; if (r >= 9u) {{ r -= 9u; ch += 1u; }}"
+                    );
+                } else {
+                    let _ = writeln!(blk, "      k += {step}u; ch = {}; r = k - ch * 9u;", div9("k"));
+                }
+            }
+            let fetch = if c.cat > 1 {
+                "cat_b(ch, wbase + ky * DHIW + kx * DW, b1)"
+            } else {
+                "MB[wbase + ch * IHW + ky * DHIW + kx * DW]"
+            };
+            let _ = writeln!(
+                blk,
+                "      {{ let ky = (r * 11u) >> 5u; let kx = r - ky * 3u;\n\
+                 \x20       if ({kcheck}((vm >> r) & 1u) != 0u) {{ rb{u} = {fetch}; }} else {{ rb{u} = {b_zero}; }} }}"
+            );
+        }
+        load.push_str(&pb.guarded(format!("    {{\n{blk}    }}\n")));
+    } else {
+        for u in (0..pb.count).filter(|_| c.mode != 3) {
+            load.push_str(&pb.guarded(b_load_stmt(
+                &c,
+                (&pb.outer(u), &pb.inner_expr()),
+                ("MB", "wbase", &format!("rb{u}"), "", &b_zero),
+            )));
+        }
     }
 
     let store = |buf: u32| -> String {
@@ -245,22 +291,33 @@ pub(crate) fn gen_coop(spec: &Spec) -> String {
         out
     };
 
-    let _ = writeln!(
-        s,
-        "  {{ let k0 = kbeg;\n{load}  }}\n  {{\n{}  }}\n  workgroupBarrier();\n  var t = 0u;\n  loop {{",
-        store(0)
-    );
-    for (cur, nxt) in [(0, 1), (1, 0)] {
+    if double_buf {
         let _ = writeln!(
             s,
-            "   if (t >= nt) {{ break; }}\n   {{\n    let more = t + 1u < nt;\n    if (more) {{ let k0 = kbeg + (t + 1u) * {}u;\n{load}    }}\n{}\
-             \x20   if (more) {{\n{}      workgroupBarrier();\n    }}\n   }}\n   t += 1u;",
+            "  {{ let k0 = kbeg;\n{load}  }}\n  {{\n{}  }}\n  workgroupBarrier();\n  var t = 0u;\n  loop {{",
+            store(0)
+        );
+        for (cur, nxt) in [(0, 1), (1, 0)] {
+            let _ = writeln!(
+                s,
+                "   if (t >= nt) {{ break; }}\n   {{\n    let more = t + 1u < nt;\n    if (more) {{ let k0 = kbeg + (t + 1u) * {}u;\n{load}    }}\n{}\
+                 \x20   if (more) {{\n{}      workgroupBarrier();\n    }}\n   }}\n   t += 1u;",
+                c.bk,
+                compute(cur),
+                store(nxt)
+            );
+        }
+        s.push_str("  }\n\n");
+    } else {
+        let _ = writeln!(
+            s,
+            "  for (var t = 0u; t < nt; t += 1u) {{\n    {{ let k0 = kbeg + t * {}u;\n{load}    }}\n    {{\n{}    }}\n    workgroupBarrier();\n{}\
+             \x20   if (t + 1u < nt) {{ workgroupBarrier(); }}\n  }}\n",
             c.bk,
-            compute(cur),
-            store(nxt)
+            store(0),
+            compute(0),
         );
     }
-    s.push_str("  }\n\n");
 
     if c.subpixel {
         s.push_str(&conv::subpixel_epilogue_coop(fm, fnn, c.vc));
@@ -452,6 +509,34 @@ mod tests {
         let cat_src = gen_coop(&base(true, 3).u32("CAT", 2));
         assert!(cat_src.contains("fn cat_b(k: u32, i: u32, b1: u32)"));
         assert!(cat_src.contains("let wbase = bitcast<u32>(cih0 * i32(IW) + ciw0);"));
-        assert!(cat_src.contains("cat_b(ch, wbase + (r / KW) * DHIW + (r % KW) * DW, b1)"));
+        assert!(cat_src.contains("cat_b(ch, wbase + ky * DHIW + kx * DW, b1)"));
+    }
+
+    #[test]
+    fn single_buffer_bk16_omits_second_shared_tiles_and_magic_div_is_exact() {
+        for cfg in [CoopConfig::C32X128_K16, CoopConfig::C16X256_K16, CoopConfig::C32X64_K16] {
+            assert!(cfg.valid());
+            assert!(cfg.workgroup_bytes_for(false, false, false) < cfg.workgroup_bytes());
+            let spec = coop_spec(cfg).bool("DOUBLE_BUF", false).bool("VEC_A", true).bool("VEC_B", true);
+            let src = gen_coop(&spec);
+            assert!(src.contains("var<workgroup> As0:") && src.contains("var<workgroup> Bs0:"));
+            assert!(!src.contains("As1") && !src.contains("Bs1"));
+            assert!(src.contains("for (var t = 0u; t < nt; t += 1u)"));
+        }
+        let fast_src = gen_coop(
+            &coop_spec(CoopConfig::C64X64)
+                .u32("CONV_MODE", 1)
+                .u32("KH", 3)
+                .u32("KW", 3)
+                .bool("FAST_DIV9", true),
+        );
+        assert!(fast_src.contains("((k * 7282u) >> 16u)"));
+        assert!(!fast_src.contains("/ (KH * KW)"));
+        for k in 0..32_768u32 {
+            assert_eq!((k * 7282) >> 16, k / 9, "k={k}");
+        }
+        for r in 0..9u32 {
+            assert_eq!((r * 11) >> 5, r / 3, "r={r}");
+        }
     }
 }

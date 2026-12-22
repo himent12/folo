@@ -181,27 +181,38 @@ pub fn conv_pair(ctx: &GpuContext, out: &folo_gpu::GpuTensor, dispatch: impl Fn(
         assert!(x.is_finite() && y.is_finite());
         max_err = max_err.max((x - y).abs());
     }
-    let mut samples = [[0.0_f64; 2]; 9];
-    const REPEATS: usize = 128;
+    let pairs: usize =
+        std::env::var("FOLO_BENCH_PAIRS").ok().and_then(|v| v.parse().ok()).unwrap_or(9).max(1);
+    let repeats: usize =
+        std::env::var("FOLO_BENCH_REPEATS").ok().and_then(|v| v.parse().ok()).unwrap_or(128).max(1);
+    let mut samples = vec![[0.0_f64; 2]; pairs];
+    let use_ts = ctx.profiling();
     for (i, pair) in samples.iter_mut().enumerate() {
         for j in 0..2 {
             let mode = (i + j) % 2;
-            for _ in 0..8 {
+            for _ in 0..8.min(repeats) {
                 dispatch(mode == 1);
             }
             ctx.sync().unwrap();
+            if use_ts {
+                let _ = ctx.profile_take();
+            }
             let now = Instant::now();
-            for _ in 0..REPEATS {
+            for _ in 0..repeats {
                 dispatch(mode == 1);
             }
             ctx.sync().unwrap();
-            pair[mode] = now.elapsed().as_secs_f64() * 1e6 / REPEATS as f64;
+            pair[mode] = if use_ts {
+                ctx.profile_take().iter().map(|r| r.ms).sum::<f64>() * 1e3 / repeats as f64
+            } else {
+                now.elapsed().as_secs_f64() * 1e6 / repeats as f64
+            };
         }
     }
     let [old, auto] = [0, 1].map(|mode| {
-        let mut x = samples.map(|pair| pair[mode]);
+        let mut x: Vec<f64> = samples.iter().map(|pair| pair[mode]).collect();
         x.sort_by(f64::total_cmp);
-        x[4]
+        x[x.len() / 2]
     });
 
     (old, auto, max_err)

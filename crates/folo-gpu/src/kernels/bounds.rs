@@ -41,7 +41,7 @@ pub(crate) fn precompilable(name: &str, spec: &Spec) -> bool {
     match name {
         "conv2d_depthwise" => super::conv::depthwise_fits(spec),
         "conv2d_depthwise_grad" => super::conv::depthwise_grad_fits(spec),
-        "conv_halo_silu" => matches!(spec.get("MODE"), Some(SpecVal::U32(0..=3))),
+        "conv_halo_silu" | "conv_halo_silu_res" => super::conv::halo_silu_fits(spec),
         "conv_split_finish" => super::conv::split_fits(spec) && !spec.get_bool("HAS_RESIDUAL"),
         "conv_split_finish_res" => super::conv::split_fits(spec) && spec.get_bool("HAS_RESIDUAL"),
         "conv_up2x_split_finish" => super::conv::split_fits(spec),
@@ -78,11 +78,14 @@ pub(crate) fn precompilable(name: &str, spec: &Spec) -> bool {
                 }
                 Some(_) => false,
             };
+            let flags_ok = matches!(spec.get("DOUBLE_BUF"), None | Some(SpecVal::Bool(_)))
+                && matches!(spec.get("FAST_DIV9"), None | Some(SpecVal::Bool(_)));
             cfg.valid()
                 && cat_fits
                 && gemm_extra_ok(name.strip_prefix("coop_gemm_").unwrap_or(""))
                 && (1..=cfg.bk).contains(&spec.get_u32("WG_RUN", 8))
                 && dx_ok
+                && flags_ok
         }
         "ew1" | "ew2" | "ew3" => rank && (1..=4).contains(&u("KIND", 1)) && u("BCAST", 0) < 8,
         "binary" => rank && u("BCAST", 0) < 4,
@@ -308,9 +311,11 @@ mod tests {
             ("letterbox", sp!(PREFILTER = false, PACKED_SRC = true, VEC4 = true)),
             ("letterbox", sp!(PREFILTER = false, PACKED_SRC = false, VEC4 = false)),
             ("coop_gemm", sp!(BM = 16, BN = 256, BK = 32, WGM = 1, WGN = 8)),
+            ("coop_gemm", sp!(BM = 16, BN = 256, BK = 16, WGM = 1, WGN = 8, DOUBLE_BUF = false)),
+            ("coop_gemm", sp!(BM = 32, BN = 128, BK = 16, WGM = 1, WGN = 4, DOUBLE_BUF = false)),
             ("coop_gemm", sp!(BM = 16, BN = 32, BK = 32, WGM = 1, WGN = 2, WG_RUN = 16, B_COL = true)),
             ("coop_gemm", c32_dx()),
-            ("coop_gemm", sp!(base cg(32, 64), CONV_MODE = 1, DX_DIRECT_W = false)),
+            ("coop_gemm", sp!(base cg(32, 64), CONV_MODE = 1, DX_DIRECT_W = false, FAST_DIV9 = true)),
             ("conv2d_wgrad_reduce", sp!(FLAT = true)),
             ("conv2d_wgrad_reduce", sp!(FLAT = false, sg)),
             ("strided_transpose", sp!(EB = 4)),
@@ -333,7 +338,9 @@ mod tests {
             ("avg_2x2_s2_bwd_vec4", sp!(f16)),
             ("adaptive_gap_bwd", sp!(VEC4 = true)),
             ("conv_halo_silu", sp!(MODE = 0)),
-            ("conv_halo_silu", sp!(MODE = 3)),
+            ("conv_halo_silu", sp!(MODE = 5)),
+            ("conv_halo_silu_res", sp!(MODE = 0)),
+            ("conv_halo_silu_res", sp!(MODE = 5)),
             ("conv_split_finish", sp!(S = 8)),
             ("conv_split_finish_res", sp!(S = 4, HAS_RESIDUAL = true)),
             ("conv_up2x_split_finish", sp!(S = 4, HAS_BIAS = true)),
@@ -392,7 +399,10 @@ mod tests {
         let bad = [
             ("conv_halo_silu", sp!()),
             ("conv_halo_silu", sp!(MODE = false)),
-            ("conv_halo_silu", sp!(MODE = 4)),
+            ("conv_halo_silu", sp!(MODE = 6)),
+            ("conv_halo_silu_res", sp!()),
+            ("conv_halo_silu_res", sp!(MODE = false)),
+            ("conv_halo_silu_res", sp!(MODE = 6)),
             ("conv_split_finish", sp!(S = u32::MAX)),
             ("conv_split_finish", sp!(S = 9)),
             ("conv_split_finish", sp!(S = 4, HAS_RESIDUAL = true)),
@@ -481,6 +491,8 @@ mod tests {
             ("coop_gemm", sp!(base cg(32, 32), CONV_MODE = 2, DX_DIRECT_W = true, KH = 0, KW = 3)),
             ("coop_gemm", sp!(base cg(32, 32), CONV_MODE = 2, DX_DIRECT_W = true, KH = 3)),
             ("coop_gemm", sp!(base cg(32, 32), CONV_MODE = 2, DX_DIRECT_W = 1, KH = 3, KW = 3)),
+            ("coop_gemm", sp!(base cg(32, 32), DOUBLE_BUF = 1)),
+            ("coop_gemm", sp!(base cg(32, 32), FAST_DIV9 = 1)),
             ("coop_gemm_sites", sp!(BK = 65536)),
             ("ew1", sp!(RANK = 9)),
             ("move", sp!(EB = 0)),

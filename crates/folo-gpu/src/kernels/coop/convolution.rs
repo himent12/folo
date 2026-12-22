@@ -3,7 +3,8 @@
 use super::matmul::{base_spec, build, build_def, check_io, encode_gemm};
 use super::shader::{COOP, COOP_CAT, COOP_RES, COOP_SITES};
 use super::{
-    CoopConfig, col_major_tiles, conv_config_batched, pick_config_conv, pick_config_conv_batched, resolve,
+    CoopConfig, col_major_tiles, conv_config_batched, pick_config_conv, pick_config_conv_batched,
+    resolve_for, tune_bk,
 };
 use crate::DType;
 use crate::context::GpuContext;
@@ -43,7 +44,7 @@ pub fn conv2d(
             x,
             bias,
             y,
-            cfg.or_else(|| conv_config_batched(ctx, g.m, g.n, d.n * d.groups)),
+            cfg.or_else(|| conv_config_batched(ctx, g.m, g.n, g.k, d.n * d.groups)),
         )?
     } else {
         encode_conv(ctx, d, &g, out, x, weight, bias, y, cfg, None)?
@@ -67,7 +68,18 @@ fn encode_conv_split(
     conv_mode: u32,
     want_splits: Option<usize>,
 ) -> Result<bool> {
-    let Some(cfg) = resolve(ctx, cfg, || pick_config_conv_batched(descs.0.m, descs.0.n, batch))? else {
+    let Some(cfg) = resolve_for(ctx, cfg, descs.0.k, || {
+        // Long-K non-pointwise convs (e.g. K = 2304 at P4/P5) already split K into 4-8 workgroup
+        // slices, so halving BM from 64 to 32 only doubles input-B traffic without adding occupancy.
+        let (m, n, k) = (descs.0.m, descs.0.n, descs.0.k);
+        let base = if k > 1152 && ((m > 256 && n <= 400) || (m >= 128 && (401..=1600).contains(&n))) {
+            pick_config_conv(m, n)
+        } else {
+            pick_config_conv_batched(m, n, batch)
+        };
+        tune_bk(base, k)
+    })?
+    else {
         return Ok(false);
     };
     let tile = (cfg.bm, cfg.bn, cfg.bk);
@@ -83,6 +95,8 @@ fn encode_conv_split(
         |g, split, extra| {
             let dx_direct_w = conv_mode == 2;
             let vc = !(matches!(extra, split::ConvExtra::Up2x { .. }) && !split) && g.n.is_multiple_of(4);
+            let fast_div9 =
+                conv_mode == 1 && d.win.kernel == (3, 3) && g.k.saturating_add(cfg.bk as usize) <= 32_768;
             let mut spec = matmul_spec(
                 base_spec(g, if split { DType::F32 } else { out }, cfg),
                 g,
@@ -91,6 +105,9 @@ fn encode_conv_split(
                 conv_mode,
             )
             .bool("SPLIT", split);
+            if fast_div9 {
+                spec = spec.bool("FAST_DIV9", true);
+            }
             if dx_direct_w {
                 spec = spec.bool("DX_DIRECT_W", true);
             }
@@ -301,7 +318,9 @@ pub(crate) fn encode_conv_backward_input_phase(
     gx: &wgpu::Buffer,
 ) -> Result<bool> {
     let (oh, ow) = d.output()?;
-    let Some(cfg) = resolve(ctx, None, || pick_config_stride2_dx(g.m, g.n))? else { return Ok(false) };
+    let Some(cfg) = resolve_for(ctx, None, g.k, || tune_bk(pick_config_stride2_dx(g.m, g.n), g.k))? else {
+        return Ok(false);
+    };
     let spec =
         matmul_spec(base_spec(g, DType::F16, cfg), g, (cfg.bm, cfg.bn, cfg.bk), (vec_a, false, false), 2);
     let Some(kernel) = build(ctx, phase.spec(conv_spec(spec, d))) else { return Ok(false) };
@@ -325,7 +344,9 @@ pub(crate) fn encode_conv_backward_input_subpixel(
     grad: &wgpu::Buffer,
     gx: &wgpu::Buffer,
 ) -> Result<bool> {
-    let Some(cfg) = resolve(ctx, None, || pick_config_stride2_dx(g.m, g.n))? else { return Ok(false) };
+    let Some(cfg) = resolve_for(ctx, None, g.k, || tune_bk(pick_config_stride2_dx(g.m, g.n), g.k))? else {
+        return Ok(false);
+    };
     let base = matmul_spec(
         base_spec(g, DType::F16, cfg),
         g,
@@ -377,11 +398,13 @@ pub(crate) fn encode_conv_backward_weight(
     gw: &wgpu::Buffer,
 ) -> Result<bool> {
     let (oh, ow) = d.output()?;
-    let Some(cfg) = resolve(ctx, None, || pick_config_weight_grad(g.m, g.n))? else { return Ok(false) };
-    let (_, b_col) = col_major_tiles(ctx, cfg, false, true);
+    let Some(cfg) = resolve_for(ctx, None, g.k, || pick_config_weight_grad(g.m, g.n))? else {
+        return Ok(false);
+    };
     let pw = conv::can_pointwise_wgrad(d, cfg.bk as usize, g.m * g.n * d.groups);
     let launch =
         conv::plan_wgrad_launch(d, g, (oh, ow), (cfg.bm, cfg.bn, cfg.bk, cfg.threads()), MAX_WG, pw)?;
+    let (_, b_col) = col_major_tiles(ctx, cfg, false, true, launch.gp.k > cfg.bk as usize);
     let out_dt = if launch.total_slabs > 1 { DType::F32 } else { out };
     let mut spec = launch
         .spec(base_spec(&launch.gp, out_dt, cfg), d, (cfg.bm, cfg.bn, cfg.bk), (oh, ow))

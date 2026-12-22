@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use super::shader::{COOP, COOP_CAT, COOP_RES};
-use super::{CoopConfig, col_major_tiles, pick_config, pick_config_conv_batched, resolve};
+use super::{CoopConfig, col_major_tiles, pick_config, pick_config_conv_batched, resolve_for, tune_bk};
 use crate::DType;
 use crate::context::GpuContext;
 use crate::error::{GpuError, Result};
@@ -22,6 +22,7 @@ pub(super) fn base_spec(d: &GemmDesc, out: DType, cfg: CoopConfig) -> Spec {
         .u32("ACT", d.act.code())
         .u32("BIAS_KIND", bias_code(d.bias))
         .bool("OUT_F16", out == DType::F16)
+        .bool("DOUBLE_BUF", d.k > cfg.bk as usize)
         .f16(true)
         .coop(true)
 }
@@ -88,8 +89,11 @@ fn encode_gemm_inner(
         return Ok(false);
     }
     let batch = d.batch.0.saturating_mul(d.batch.1);
-    let Some(cfg) = resolve(ctx, cfg, || pick_config(d.m, d.n, batch))? else { return Ok(false) };
-    let (a_col, b_col) = col_major_tiles(ctx, cfg, d.trans_a, d.trans_b);
+    let Some(cfg) = resolve_for(ctx, cfg, d.k, || tune_bk(pick_config(d.m, d.n, batch), d.k))? else {
+        return Ok(false);
+    };
+    let double_buf = d.k > cfg.bk as usize;
+    let (a_col, b_col) = col_major_tiles(ctx, cfg, d.trans_a, d.trans_b, double_buf);
     let mut spec = matmul_spec(base_spec(d, out, cfg), d, (cfg.bm, cfg.bn, cfg.bk), vec_flags(d), 0)
         .bool("A_COL", a_col)
         .bool("B_COL", b_col);
@@ -151,7 +155,9 @@ pub(crate) fn encode_gemm_cat(
     parts: u32,
     vec_b: bool,
 ) -> Result<bool> {
-    let Some(cfg) = resolve(ctx, None, || pick_config_conv_batched(d.m, d.n, d.batch.0))? else {
+    let Some(cfg) =
+        resolve_for(ctx, None, d.k, || tune_bk(pick_config_conv_batched(d.m, d.n, d.batch.0), d.k))?
+    else {
         return Ok(false);
     };
     let (va, _, vc) = vec_flags(d);

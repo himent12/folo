@@ -195,7 +195,12 @@ fn coop_tile_selection_zero_permute_dx_and_split_threshold() {
         (128, 16, 8, CoopConfig::C32X32),
         (128, 64, 8, CoopConfig::C32X64),
         (128, 400, 1, CoopConfig::C32X32),
+        (384, 400, 1, CoopConfig::C32X32),
+        (512, 400, 1, CoopConfig::C32X32),
+        (128, 1600, 1, CoopConfig::C32X64),
+        (256, 1600, 1, CoopConfig::C32X64),
         (128, 400, 16, CoopConfig::C64X64),
+        (384, 400, 16, CoopConfig::C64X64),
         (128, 6400, 16, CoopConfig::C64X128),
     ] {
         assert_eq!(coop::pick_config_conv_batched(m, n, b), want);
@@ -241,5 +246,72 @@ fn coop_tile_selection_zero_permute_dx_and_split_threshold() {
                 && coop_op.spec.contains(&format!("BN={want_bn}"))
         );
         assert_eq!(dx_ops.iter().any(|o| o.name == "conv_split_finish"), want_split);
+    }
+}
+
+#[test]
+fn coop_p5_bk16_single_buf_and_thin_bypass_parity_vs_cpu() {
+    let _lk = TEST_LOCK.read().unwrap();
+    let Some((ctx, _guard)) = private_coop_ctx() else { return };
+    let (s1, s2, p1) = (Window2d::square(3, 1, 1), Window2d::square(3, 2, 1), Window2d::square(1, 1, 0));
+
+    // 1. P5 m=384 (1x1 -> C32X32), P4 m=256 n=1600 (1x1 -> C32X64), K<=16 SPD stem (BK=16, DOUBLE_BUF=0),
+    //    3x3 aligned & ragged shapes (B=1 & B=16), and thin 16->8 / 8->16 bypass to conv_halo_silu.
+    let cases = [
+        // (batch, c_in, h, w, c_out, win, act, expected_kernel, spec_substrs)
+        (1, 768, 20, 20, 384, p1, UnaryOp::Silu, "coop_gemm", &["BM=32", "BN=32", "DOUBLE_BUF=1"][..]),
+        (1, 256, 40, 40, 128, p1, UnaryOp::Silu, "coop_gemm", &["BM=32", "BN=64", "DOUBLE_BUF=1"][..]),
+        (1, 12, 32, 32, 32, p1, UnaryOp::Silu, "coop_gemm", &["BK=16", "DOUBLE_BUF=0"][..]),
+        (16, 12, 32, 32, 16, p1, UnaryOp::Silu, "coop_gemm", &["BK=16", "DOUBLE_BUF=0"][..]),
+        (1, 16, 20, 20, 32, p1, UnaryOp::Identity, "coop_gemm", &["BK=16", "DOUBLE_BUF=0"][..]),
+        (1, 32, 20, 20, 384, s1, UnaryOp::Silu, "coop_gemm", &["BM=32", "BN=32", "FAST_DIV9=1"][..]),
+        (16, 32, 16, 16, 64, s1, UnaryOp::Silu, "coop_gemm", &["FAST_DIV9=1"][..]),
+        (1, 19, 13, 15, 29, s1, UnaryOp::Identity, "coop_gemm", &["FAST_DIV9=1"][..]),
+        (16, 16, 16, 16, 32, s2, UnaryOp::Identity, "coop_gemm", &["FAST_DIV9=1"][..]),
+        (1, 3, 48, 64, 16, s2, UnaryOp::Silu, "coop_gemm", &["DOUBLE_BUF=0", "FAST_DIV9=1"][..]),
+        (1, 16, 64, 64, 8, s1, UnaryOp::Silu, "conv_halo_silu", &["MODE=2"][..]),
+        (4, 16, 64, 64, 8, s1, UnaryOp::Silu, "conv_halo_silu", &["MODE=2"][..]),
+        (2, 8, 64, 64, 16, s1, UnaryOp::Silu, "conv_halo_silu", &["MODE=2"][..]),
+    ];
+    let _ng = folo_core::no_grad();
+    for (i, &(n, c_in, h, w, c_out, win, act, want_kernel, want_specs)) in cases.iter().enumerate() {
+        let d = Conv2dDesc { n, c_in, h, w, c_out, groups: 1, win, act, dtype: DType::F16 };
+        let (oh, ow) = d.output().unwrap();
+        let mut rng = Rng::seed(9000 + i as u64);
+        let mk = |len: usize, rng: &mut Rng| -> Vec<f32> {
+            (0..len).map(|_| half::f16::from_f32(rng.uniform(-0.25, 0.25)).to_f32()).collect()
+        };
+        let x = mk(n * c_in * h * w, &mut rng);
+        let wt = mk(c_out * c_in * win.kernel.0 * win.kernel.1, &mut rng);
+        let bias = mk(c_out, &mut rng);
+        let grad = vec![0.0f32; n * c_out * oh * ow];
+        let (mut want_y, _, _) = cpu_conv_ref(&d, &x, &wt, &bias, &grad);
+        if act == UnaryOp::Silu {
+            for v in &mut want_y {
+                *v = *v / (1.0 + (-*v).exp());
+            }
+        }
+        let gx = upload_dt(&ctx, &x, DType::F16);
+        let gw = upload_dt(&ctx, &wt, DType::F16);
+        let gb = upload_dt(&ctx, &bias, DType::F16);
+        // Poison output with NaNs to catch any missing store.
+        let gy = upload_dt(&ctx, &vec![f32::NAN; want_y.len()], DType::F16);
+        let (_, ops) = trace_ops(&ctx, || {
+            conv::conv2d(&ctx, &d, gx.raw(), gw.raw(), Some(gb.raw()), gy.raw()).unwrap();
+        });
+        let op = ops.iter().find(|o| o.name == want_kernel).unwrap_or_else(|| {
+            panic!(
+                "case {i} expected {want_kernel}, got {:?}",
+                ops.iter().map(|o| &o.name).collect::<Vec<_>>()
+            )
+        });
+        for s in want_specs {
+            assert!(op.spec.contains(s), "case {i} spec `{}` missing `{s}`", op.spec);
+        }
+        let got = gy.to_vec().unwrap();
+        assert!(got.iter().all(|v| v.is_finite()), "case {i} produced non-finite output");
+        for (j, (&a, &b)) in got.iter().zip(&want_y).enumerate() {
+            assert!((a - b).abs() <= 2e-2 + 2e-2 * b.abs(), "case {i} [{j}]: got {a} want {b}");
+        }
     }
 }
