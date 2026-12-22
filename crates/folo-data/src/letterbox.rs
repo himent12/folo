@@ -150,13 +150,13 @@ impl Letterbox {
     pub fn apply_selected_rows(&self, img: &Image, selected_rows: &[usize]) -> Vec<u8> {
         assert_eq!([img.width, img.height], self.orig, "letterbox geometry computed for another size");
         let (_, _, rw, rh) = self.checked_window();
-        if selected_rows.is_empty() || rw == 0 {
-            return Vec::new();
-        }
         assert!(
             selected_rows.iter().all(|&y| y < rh),
             "apply_selected_rows: row index out of resized height {rh}"
         );
+        if selected_rows.is_empty() || rw == 0 {
+            return Vec::new();
+        }
         let row_bytes = rw.checked_mul(3).expect("letterbox row stride overflow");
         let total = row_bytes.checked_mul(selected_rows.len()).expect("letterbox output size overflow");
         let rows = RowResizer::new(img, rw as u32, rh as u32);
@@ -540,5 +540,14 @@ mod tests {
                 assert_eq!(got_row, want_row);
             }
         }
+    }
+
+    #[test]
+    #[should_panic(expected = "apply_selected_rows: row index out of resized height")]
+    fn apply_selected_rows_panics_on_out_of_bounds_row_even_with_zero_width() {
+        let img = pattern_img(16, 16);
+        let lb =
+            Letterbox { orig: [16, 16], resized: [0, 8], out: [16, 16], ratio: [1.0, 0.5], pad: [0.0, 0.0] };
+        let _ = lb.apply_selected_rows(&img, &[8]);
     }
 }

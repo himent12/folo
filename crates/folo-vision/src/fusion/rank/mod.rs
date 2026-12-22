@@ -43,8 +43,6 @@ struct Sources {
     y1: [f32; SENDERS],
     x2: [f32; SENDERS],
     y2: [f32; SENDERS],
-    cx2: [f32; SENDERS],
-    cy2: [f32; SENDERS],
     w: [f32; SENDERS],
     h: [f32; SENDERS],
     wh: [f32; SENDERS],
@@ -80,8 +78,6 @@ impl Sources {
             top.y1[s] = c.y1;
             top.x2[s] = c.x2;
             top.y2[s] = c.y2;
-            top.cx2[s] = c.x1 + c.x2;
-            top.cy2[s] = c.y1 + c.y2;
             top.w[s] = cw;
             top.h[s] = ch;
             top.wh[s] = cw * ch;
@@ -197,7 +193,6 @@ fn neighbors_soa(
     senders: &Sources,
 ) -> Option<[f32; 10]> {
     let wh = w * h;
-    let (bcx2, bcy2) = (b.x1 + b.x2, b.y1 + b.y2);
     let mut same = SameClass::default();
     let mut other = OtherClasses::default();
     for s in 0..senders.count {
@@ -225,8 +220,10 @@ fn neighbors_soa(
             continue;
         }
         let (cw, ch) = (senders.w[s], senders.h[s]);
-        let dx = bcx2 - senders.cx2[s];
-        let dy = bcy2 - senders.cy2[s];
+        // Preserve left-to-right subtraction order (`b.x1 + b.x2 - sx1 - sx2`) to avoid rounding drift
+        // and `inf - inf` NaN when both boxes sit near `f32::MAX / 2`.
+        let dx = b.x1 + b.x2 - sx1 - sx2;
+        let dy = b.y1 + b.y2 - sy1 - sy2;
         let dist2 = 0.25 * (dx * dx + dy * dy);
         let shape = ((cw / w).min(w / cw) * (ch / h).min(h / ch)).sqrt();
         if disjoint {
@@ -372,49 +369,7 @@ struct OtherClasses {
 mod simd {
     use std::arch::x86_64::*;
 
-    #[target_feature(enable = "avx2,fma")]
-    #[inline]
-    unsafe fn silu8_fma(x: __m256) -> __m256 {
-        const LOG2E: f32 = std::f32::consts::LOG2_E;
-        const LN2_HI: f32 = 0.693_359_4;
-        const LN2_LO: f32 = -2.121_944_4e-4;
-        const EXP5: [f32; 5] = [9.999_997e-1, 4.999_915e-1, 1.666_763_6e-1, 4.189_795_3e-2, 8.290_312e-3];
-        const EXP_MAGIC: f32 = 12_582_912.0;
-        const EXP_MAGIC_BITS: i32 = 0x4B40_0000;
-        const RECIP_MAGIC: i32 = 0x7EF3_11C3u32 as i32;
-
-        let one = _mm256_set1_ps(1.0);
-        let zero = _mm256_setzero_ps();
-        let magic = _mm256_set1_ps(EXP_MAGIC);
-        let abs_x = _mm256_andnot_ps(_mm256_set1_ps(-0.0), x);
-        let t = _mm256_max_ps(_mm256_sub_ps(zero, abs_x), _mm256_set1_ps(-104.0));
-        let z = _mm256_fmadd_ps(t, _mm256_set1_ps(LOG2E), magic);
-        let n = _mm256_sub_ps(z, magic);
-        let r = _mm256_fnmadd_ps(n, _mm256_set1_ps(LN2_LO), _mm256_fnmadd_ps(n, _mm256_set1_ps(LN2_HI), t));
-        let mut p = _mm256_set1_ps(EXP5[4]);
-        p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(EXP5[3]));
-        p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(EXP5[2]));
-        p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(EXP5[1]));
-        p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(EXP5[0]));
-        let y = _mm256_fmadd_ps(p, r, one);
-        let ni = _mm256_sub_epi32(_mm256_castps_si256(z), _mm256_set1_epi32(EXP_MAGIC_BITS));
-        let n1 = _mm256_srai_epi32::<1>(ni);
-        let n2 = _mm256_sub_epi32(ni, n1);
-        let bias = _mm256_set1_epi32(127);
-        let s1 = _mm256_castsi256_ps(_mm256_slli_epi32::<23>(_mm256_add_epi32(n1, bias)));
-        let s2 = _mm256_castsi256_ps(_mm256_slli_epi32::<23>(_mm256_add_epi32(n2, bias)));
-        let e = _mm256_mul_ps(_mm256_mul_ps(y, s1), s2);
-        let d = _mm256_add_ps(one, e);
-        let r0 =
-            _mm256_castsi256_ps(_mm256_sub_epi32(_mm256_set1_epi32(RECIP_MAGIC), _mm256_castps_si256(d)));
-        let e0 = _mm256_fnmadd_ps(d, r0, one);
-        let u = _mm256_fmadd_ps(r0, e0, r0);
-        let e2 = _mm256_mul_ps(e0, e0);
-        let rec = _mm256_fmadd_ps(u, _mm256_fmadd_ps(e2, e2, e2), u);
-        let ge0 = _mm256_cmp_ps::<_CMP_GE_OQ>(x, zero);
-        let sig = _mm256_blendv_ps(_mm256_mul_ps(e, rec), rec, ge0);
-        _mm256_mul_ps(x, sig)
-    }
+    use crate::decode::silu8_fma;
 
     #[target_feature(enable = "avx2,fma")]
     #[inline]
@@ -423,9 +378,17 @@ mod simd {
         _mm_cvtss_f32(_mm_add_ss(s2, _mm_shuffle_ps::<1>(s2, s2)))
     }
 
+    /// AVX2+FMA 25→12 hidden layer + SiLU readout matching `readout_correction_scalar` within `<= 1e-6`
+    /// (consistent with `edges::project` and `folo-core` SIMD tolerances).
     #[target_feature(enable = "avx2,fma")]
     pub(super) unsafe fn readout_correction_avx2_fma(features: &[f32; super::FEATURES]) -> f32 {
         use super::weights::{BIAS, CENTER, GAIN, INPUT, LINEAR, OUTPUT, SHIFT};
+        const {
+            assert!(BIAS.len() == 12);
+            assert!(OUTPUT.len() == 12);
+            assert!(INPUT.len() == super::FEATURES);
+            assert!(INPUT[0].len() == 12);
+        }
         let mut h0 = unsafe { _mm256_loadu_ps(BIAS.as_ptr()) };
         let mut h1 = unsafe { _mm_loadu_ps(BIAS.as_ptr().add(8)) };
         let mut correction = SHIFT;

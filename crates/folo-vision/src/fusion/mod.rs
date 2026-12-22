@@ -660,8 +660,7 @@ where
     E: Fn(usize) -> f32,
     S: Fn(usize) -> f32,
 {
-    let owners =
-        resolve_owners("fuse_boxes_sebf", kept, boxes, scores, classes, false, owner, nms_iou, false);
+    let owners = resolve_owners("fuse_boxes_sebf", kept, boxes, scores, classes, false, owner, nms_iou, true);
     let grouped = Members::new(kept, classes, false, &owners);
     let n_kept = kept.len();
     let want_rank = entropy.is_some() && stride.is_some();

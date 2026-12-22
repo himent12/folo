@@ -36,8 +36,6 @@ pub struct Anchors {
     pub levels: Vec<AnchorLevel>,
     /// Input pixels removed from each side of a predicted box before suppression.
     pub dfl_margin: u32,
-    /// Uniform grid cell offset when constructed by [`make_anchors`]; `None` for custom anchor tables.
-    pub uniform_grid: Option<f32>,
 }
 
 impl Anchors {
@@ -63,13 +61,18 @@ impl Anchors {
         (0..self.len()).map(|i| self.point_px(i)).collect()
     }
 
-    /// Returns `Some(offset)` when this table was built by [`make_anchors`] and its O(1) structural metadata
-    /// and level boundary anchors still match a uniform grid; returns `None` for custom or mutated tables.
+    /// Returns `Some(offset)` when every anchor point and stride across all levels matches the uniform grid
+    /// `[x + offset, y + offset]` with level stride `l.stride as f32` (zero heap allocation); returns `None` for
+    /// custom or mutated tables.
     pub(crate) fn is_uniform_grid(&self) -> Option<f32> {
-        let offset = self.uniform_grid?;
-        if !offset.is_finite() || self.levels.is_empty() || self.points.len() != self.strides.len() {
+        if self.levels.is_empty() || self.points.is_empty() || self.points.len() != self.strides.len() {
             return None;
         }
+        let [ox, oy] = self.points[0];
+        if !ox.is_finite() || ox.to_bits() != oy.to_bits() {
+            return None;
+        }
+        let offset = ox;
         let mut expected_start = 0usize;
         for l in &self.levels {
             if l.start != expected_start || l.stride == 0 || l.height == 0 || l.width == 0 {
@@ -80,16 +83,22 @@ impl Anchors {
             if end > self.points.len() {
                 return None;
             }
-            let sf = l.stride as f32;
-            let last = end - 1;
-            let want_first = [offset, offset];
-            let want_last = [(l.width - 1) as f32 + offset, (l.height - 1) as f32 + offset];
-            if self.points[l.start] != want_first
-                || self.points[last] != want_last
-                || self.strides[l.start] != sf
-                || self.strides[last] != sf
-            {
-                return None;
+            let sf_bits = (l.stride as f32).to_bits();
+            let pts = &self.points[expected_start..end];
+            let sts = &self.strides[expected_start..end];
+            let mut idx = 0usize;
+            for y in 0..l.height {
+                let fy_bits = (y as f32 + offset).to_bits();
+                for x in 0..l.width {
+                    let p = pts[idx];
+                    if p[0].to_bits() != (x as f32 + offset).to_bits()
+                        || p[1].to_bits() != fy_bits
+                        || sts[idx].to_bits() != sf_bits
+                    {
+                        return None;
+                    }
+                    idx += 1;
+                }
             }
             expected_start = end;
         }
@@ -98,6 +107,10 @@ impl Anchors {
 }
 
 const ANCHOR_CACHE_CAP: usize = 16;
+/// Maximum total heap bytes retained across all cached [`Anchors`] tables (16 MiB).
+const ANCHOR_CACHE_MAX_BYTES: usize = 16 * 1024 * 1024;
+/// Maximum heap bytes for any single cached [`Anchors`] table (4 MiB); larger tables bypass the cache.
+const ANCHOR_CACHE_MAX_ENTRY_BYTES: usize = 4 * 1024 * 1024;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct AnchorCacheKey {
@@ -108,11 +121,25 @@ struct AnchorCacheKey {
     strides: [u32; 4],
 }
 
-type AnchorCacheEntry = (AnchorCacheKey, Arc<Anchors>);
+type AnchorCacheEntry = (AnchorCacheKey, Arc<Anchors>, usize);
 
-fn anchor_cache() -> &'static Mutex<Vec<AnchorCacheEntry>> {
-    static CACHE: OnceLock<Mutex<Vec<AnchorCacheEntry>>> = OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(Vec::with_capacity(ANCHOR_CACHE_CAP)))
+struct AnchorCache {
+    entries: Vec<AnchorCacheEntry>,
+    total_bytes: usize,
+}
+
+fn anchor_cache() -> &'static Mutex<AnchorCache> {
+    static CACHE: OnceLock<Mutex<AnchorCache>> = OnceLock::new();
+    CACHE.get_or_init(|| {
+        Mutex::new(AnchorCache { entries: Vec::with_capacity(ANCHOR_CACHE_CAP), total_bytes: 0 })
+    })
+}
+
+#[inline]
+fn anchors_heap_bytes(total_anchors: usize, n_levels: usize) -> usize {
+    total_anchors
+        .saturating_mul(size_of::<[f32; 2]>() + size_of::<f32>())
+        .saturating_add(n_levels.saturating_mul(size_of::<AnchorLevel>()))
 }
 
 fn build_anchors_uncached(imgsz_h: u32, imgsz_w: u32, strides: &[u32], offset: f32) -> Anchors {
@@ -126,7 +153,6 @@ fn build_anchors_uncached(imgsz_h: u32, imgsz_w: u32, strides: &[u32], offset: f
         strides: Vec::with_capacity(total),
         levels: Vec::with_capacity(strides.len()),
         dfl_margin: 0,
-        uniform_grid: Some(offset),
     };
     for &s in strides {
         let (h, w) = (imgsz_h.div_ceil(s) as usize, imgsz_w.div_ceil(s) as usize);
@@ -146,31 +172,44 @@ fn build_anchors_uncached(imgsz_h: u32, imgsz_w: u32, strides: &[u32], offset: f
 /// Anchor points for an `imgsz_h x imgsz_w` input and the given strides (Ultralytics `make_anchors`).
 pub fn make_anchors(imgsz_h: u32, imgsz_w: u32, strides: &[u32], offset: f32) -> Anchors {
     if strides.len() <= 4 && !strides.is_empty() && strides.iter().all(|&s| s > 0) {
-        let mut padded = [0u32; 4];
-        padded[..strides.len()].copy_from_slice(strides);
-        let key = AnchorCacheKey {
-            h: imgsz_h,
-            w: imgsz_w,
-            offset_bits: offset.to_bits(),
-            n_strides: strides.len() as u8,
-            strides: padded,
-        };
-        if let Some(hit) = {
-            let guard = anchor_cache().lock().unwrap_or_else(|p| p.into_inner());
-            guard.iter().find(|(k, _)| *k == key).map(|(_, v)| Arc::clone(v))
-        } {
-            return (*hit).clone();
+        let mut total = 0usize;
+        for &s in strides {
+            let hw = (imgsz_h.div_ceil(s) as usize).saturating_mul(imgsz_w.div_ceil(s) as usize);
+            total = total.saturating_add(hw);
         }
-        let built = build_anchors_uncached(imgsz_h, imgsz_w, strides, offset);
-        let cached = Arc::new(built.clone());
-        let mut guard = anchor_cache().lock().unwrap_or_else(|p| p.into_inner());
-        if !guard.iter().any(|(k, _)| *k == key) {
-            if guard.len() >= ANCHOR_CACHE_CAP {
-                guard.remove(0);
+        let entry_bytes = anchors_heap_bytes(total, strides.len());
+        if entry_bytes <= ANCHOR_CACHE_MAX_ENTRY_BYTES {
+            let mut padded = [0u32; 4];
+            padded[..strides.len()].copy_from_slice(strides);
+            let key = AnchorCacheKey {
+                h: imgsz_h,
+                w: imgsz_w,
+                offset_bits: offset.to_bits(),
+                n_strides: strides.len() as u8,
+                strides: padded,
+            };
+            if let Some(hit) = {
+                let guard = anchor_cache().lock().unwrap_or_else(|p| p.into_inner());
+                guard.entries.iter().find(|(k, _, _)| *k == key).map(|(_, v, _)| Arc::clone(v))
+            } {
+                return (*hit).clone();
             }
-            guard.push((key, cached));
+            let built = build_anchors_uncached(imgsz_h, imgsz_w, strides, offset);
+            let cached = Arc::new(built.clone());
+            let mut guard = anchor_cache().lock().unwrap_or_else(|p| p.into_inner());
+            if !guard.entries.iter().any(|(k, _, _)| *k == key) {
+                while !guard.entries.is_empty()
+                    && (guard.entries.len() >= ANCHOR_CACHE_CAP
+                        || guard.total_bytes.saturating_add(entry_bytes) > ANCHOR_CACHE_MAX_BYTES)
+                {
+                    let (_, _, evicted) = guard.entries.remove(0);
+                    guard.total_bytes -= evicted;
+                }
+                guard.total_bytes += entry_bytes;
+                guard.entries.push((key, cached, entry_bytes));
+            }
+            return built;
         }
-        return built;
     }
     build_anchors_uncached(imgsz_h, imgsz_w, strides, offset)
 }
@@ -186,6 +225,46 @@ mod avx2_16 {
     const EXP5: [f32; 5] = [9.999_997e-1, 4.999_915e-1, 1.666_763_6e-1, 4.189_795_3e-2, 8.290_312e-3];
     const EXP_MAGIC: f32 = 12_582_912.0;
     const EXP_MAGIC_BITS: i32 = 0x4B40_0000;
+    const RECIP_MAGIC: i32 = 0x7EF3_11C3u32 as i32;
+
+    /// Vectorised `x / (1 + exp(-x))` on eight lanes (AVX2 + FMA, degree-5 minimax `exp(-|x|)` +
+    /// 2-step Newton-Raphson reciprocal on `[1, 2]`, max relative error `<= 5e-7` on finite inputs;
+    /// matches scalar `x / (1 + (-x).exp())` on `±0.0`, `+inf`, `-inf` (`NaN`), and `NaN`).
+    #[target_feature(enable = "avx2,fma")]
+    #[inline]
+    pub(crate) unsafe fn silu8_fma(x: __m256) -> __m256 {
+        let one = _mm256_set1_ps(1.0);
+        let zero = _mm256_setzero_ps();
+        let magic = _mm256_set1_ps(EXP_MAGIC);
+        let abs_x = _mm256_andnot_ps(_mm256_set1_ps(-0.0), x);
+        let t = _mm256_max_ps(_mm256_sub_ps(zero, abs_x), _mm256_set1_ps(-104.0));
+        let z = _mm256_fmadd_ps(t, _mm256_set1_ps(LOG2E), magic);
+        let n = _mm256_sub_ps(z, magic);
+        let r = _mm256_fnmadd_ps(n, _mm256_set1_ps(LN2_LO), _mm256_fnmadd_ps(n, _mm256_set1_ps(LN2_HI), t));
+        let mut p = _mm256_set1_ps(EXP5[4]);
+        p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(EXP5[3]));
+        p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(EXP5[2]));
+        p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(EXP5[1]));
+        p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(EXP5[0]));
+        let y = _mm256_fmadd_ps(p, r, one);
+        let ni = _mm256_sub_epi32(_mm256_castps_si256(z), _mm256_set1_epi32(EXP_MAGIC_BITS));
+        let n1 = _mm256_srai_epi32::<1>(ni);
+        let n2 = _mm256_sub_epi32(ni, n1);
+        let bias = _mm256_set1_epi32(127);
+        let s1 = _mm256_castsi256_ps(_mm256_slli_epi32::<23>(_mm256_add_epi32(n1, bias)));
+        let s2 = _mm256_castsi256_ps(_mm256_slli_epi32::<23>(_mm256_add_epi32(n2, bias)));
+        let e = _mm256_mul_ps(_mm256_mul_ps(y, s1), s2);
+        let d = _mm256_add_ps(one, e);
+        let r0 =
+            _mm256_castsi256_ps(_mm256_sub_epi32(_mm256_set1_epi32(RECIP_MAGIC), _mm256_castps_si256(d)));
+        let e0 = _mm256_fnmadd_ps(d, r0, one);
+        let u = _mm256_fmadd_ps(r0, e0, r0);
+        let e2 = _mm256_mul_ps(e0, e0);
+        let rec = _mm256_fmadd_ps(u, _mm256_fmadd_ps(e2, e2, e2), u);
+        let ge0 = _mm256_cmp_ps::<_CMP_GE_OQ>(x, zero);
+        let sig = _mm256_blendv_ps(_mm256_mul_ps(e, rec), rec, ge0);
+        _mm256_mul_ps(x, sig)
+    }
 
     #[target_feature(enable = "avx2")]
     #[inline]
@@ -288,6 +367,9 @@ mod avx2_16 {
         Some((mean, var, ent))
     }
 }
+
+#[cfg(target_arch = "x86_64")]
+pub(crate) use avx2_16::silu8_fma;
 
 /// `sum_i i * softmax(logits)_i`, computed stably (max-subtracted). `0` for an empty slice.
 #[inline]
@@ -518,26 +600,70 @@ mod tests {
         assert_eq!((r.len(), r.levels[2], r.point_px(4820)), (5040, l2, [16.0, 48.0]));
         let c = make_anchors(100, 50, &[32], 0.5);
         assert_eq!((c.levels[0].height, c.levels[0].width), (4, 2));
-        assert_eq!(a.uniform_grid, Some(0.5));
         assert_eq!(a.is_uniform_grid(), Some(0.5));
         // Repeated call hits cache and matches uncached build bit for bit.
         assert_eq!(
             make_anchors(640, 640, &[8, 16, 32], 0.5),
             build_anchors_uncached(640, 640, &[8, 16, 32], 0.5)
         );
-        // Mutating boundary point invalidates uniform-grid fast key.
-        let mut mutated = make_anchors(64, 64, &[8, 16], 0.5);
-        mutated.points[0] = [0.25, 0.5];
-        assert_eq!(mutated.is_uniform_grid(), None);
-        // Custom manually constructed Anchors defaults to uniform_grid: None.
-        let custom = Anchors {
+        // Manually constructed identical Anchors compares equal and validates as uniform.
+        let manual = Anchors {
             points: a.points.clone(),
             strides: a.strides.clone(),
             levels: a.levels.clone(),
             dfl_margin: 0,
-            uniform_grid: None,
         };
-        assert_eq!(custom.is_uniform_grid(), None);
+        assert_eq!(manual, a);
+        assert_eq!(manual.is_uniform_grid(), Some(0.5));
+        // Mutating either a boundary or an interior point/stride invalidates `is_uniform_grid()`.
+        for mutate in [
+            (|t: &mut Anchors| t.points[0] = [0.25, 0.5]) as fn(&mut Anchors),
+            |t| t.points[5][0] += 0.25,
+            |t| t.strides[5] = 4.0,
+        ] {
+            let mut m = make_anchors(64, 64, &[8, 16], 0.5);
+            mutate(&mut m);
+            assert_eq!(m.is_uniform_grid(), None);
+        }
+        // Oversized table (> 4 MiB) bypasses the cache without increasing retained bytes past budget.
+        let huge = make_anchors(600, 600, &[1], 0.5); // 360,000 * 12 = 4.32 MiB > 4 MiB
+        assert_eq!(huge.len(), 360_000);
+        let guard = anchor_cache().lock().unwrap_or_else(|p| p.into_inner());
+        assert!(guard.total_bytes <= ANCHOR_CACHE_MAX_BYTES);
+        assert!(!guard.entries.iter().any(|(k, _, _)| k.h == 600 && k.w == 600 && k.strides[0] == 1));
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn silu8_fma_handles_extremes_and_specials() {
+        if !(std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma")) {
+            return;
+        }
+        let cases: [[f32; 8]; 2] = [
+            [-104.0, -88.7, -0.0, 0.0, -1e38, 1e38, f32::INFINITY, f32::NEG_INFINITY],
+            [f32::NAN, -20.0, -4.5, -0.5, 0.5, 4.5, 20.0, 104.0],
+        ];
+        for inp in cases {
+            let mut got = [0f32; 8];
+            unsafe {
+                let v = std::arch::x86_64::_mm256_loadu_ps(inp.as_ptr());
+                let y = silu8_fma(v);
+                std::arch::x86_64::_mm256_storeu_ps(got.as_mut_ptr(), y);
+            }
+            for (&x, &y) in inp.iter().zip(&got) {
+                let exact = x / (1.0 + (-x).exp());
+                if exact.is_nan() {
+                    assert!(y.is_nan(), "x={x}: expected NaN, got {y}");
+                } else if exact.is_infinite() {
+                    assert_eq!(y.to_bits(), exact.to_bits(), "x={x}: {y} vs {exact}");
+                } else if x == 0.0 {
+                    assert_eq!(y.to_bits(), x.to_bits(), "x={x:?}: sign of zero must match");
+                } else {
+                    let tol = 5e-7 * exact.abs() + 1e-36;
+                    assert!((y - exact).abs() <= tol, "x={x}: got {y} vs exact {exact}");
+                }
+            }
+        }
     }
 
     #[test]

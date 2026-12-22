@@ -268,7 +268,9 @@ keeps one, as the YOLO reader drops duplicate label lines.
 - `letterbox(img, w, h, opts)` keeps the aspect ratio, pads with grey 114 and centres (or top-left). `scale_up: false`
   never enlarges; `stride: Some(32)` pads only to the next multiple of the stride. The returned `Letterbox` holds
   `ratio = [new_w / w, new_h / h]` and `pad = [left, top]`: original `x` maps to `x * ratio[0] + pad[0]`.
-  `unmap_xyxy` / `unmap_box` (and `ImageMeta::unmap_xyxy` on batches) map predictions back.
+  `unmap_xyxy` / `unmap_box` (and `ImageMeta::unmap_xyxy` on batches) map predictions back. Alongside full-canvas
+  `apply`, `apply_planar_f32`, and `apply_rgb0_u8`, `Letterbox::apply_selected_rows` resizes only requested active
+  rows (`0..resized[1]`) bit-exact to `apply` for sparse host consumers such as RGB edge refinement.
 - `warp_affine` inverts the matrix and steps through each output row in 16.16 fixed point with 11-bit bilinear
   weights; boxes go through the same matrix by their four corners. When the source row does not change along an
   output row (no rotation or shear, as in the default augmentation), each output row blends its two source rows once

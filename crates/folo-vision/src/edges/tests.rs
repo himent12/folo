@@ -253,3 +253,70 @@ fn planar_f32_rgb0_sparse_rows_and_parallel_b1_match_reference_bit_for_bit() {
         assert_eq!(batch_many[0], want_many);
     }
 }
+
+#[test]
+fn multi_image_planar_f32_and_rgb0_batches_match_reference_with_distinct_paddings_and_bottom_clip() {
+    let img0 = pattern(); // 96x63 landscape (top/bottom padding)
+    let mut img1 = Image::new(63, 96, [0; 3]); // 63x96 portrait (left/right padding)
+    for (n, byte) in img1.data.iter_mut().enumerate() {
+        let (x, y, k) = ((n / 3) % 63, n / (63 * 3), n % 3);
+        *byte = (x * 7 + y * 11 + k * 53 + usize::from(x >= 20) * 80 + usize::from(y >= 40) * 60) as u8;
+    }
+    let mut img2 = Image::new(111, 77, [0; 3]); // odd aspect ratio (both downscale + odd padding)
+    for (n, byte) in img2.data.iter_mut().enumerate() {
+        let (x, y, k) = ((n / 3) % 111, n / (111 * 3), n % 3);
+        *byte = (x * 5 + y * 13 + k * 29 + usize::from(y >= 60) * 110) as u8;
+    }
+
+    let imgs = [&img0, &img1, &img2];
+    let (w, h) = (96usize, 96usize);
+    let lbs: Vec<Letterbox> = imgs
+        .iter()
+        .map(|im| Letterbox::compute(im.width, im.height, w as u32, h as u32, &Default::default()))
+        .collect();
+
+    // Include a box extending past the last active row to exercise bottom-row clamping across the batch.
+    let init_dets: Vec<Vec<Detection>> = lbs
+        .iter()
+        .enumerate()
+        .map(|(idx, lb)| {
+            let [px, py] = lb.pad;
+            let [rw, rh] = lb.resized.map(|v| v as f32);
+            vec![
+                Detection {
+                    score: 0.88 - idx as f32 * 0.07,
+                    class: idx as u32,
+                    bbox: Xyxy::new(px + 6.25, py + 4.5, px + rw - 8.5, py + rh - 5.25),
+                },
+                // Clips strictly against the last active row (`py + rh`) and slightly beyond it.
+                Detection {
+                    score: 0.61,
+                    class: (idx + 3) as u32,
+                    bbox: Xyxy::new(px + 10.0, py + rh - 14.25, px + rw - 6.0, py + rh + 4.5),
+                },
+            ]
+        })
+        .collect();
+
+    let mut want = init_dets.clone();
+    refine_batch(&imgs, &lbs, &mut want);
+
+    let plane = w * h;
+    let mut batch_f32 = vec![0f32; imgs.len() * 3 * plane];
+    let mut batch_rgb0 = vec![0u32; imgs.len() * plane];
+    for ((im, lb), i) in imgs.iter().zip(&lbs).zip(0..imgs.len()) {
+        lb.apply_planar_f32(im, 114, 1.0 / 255.0, &mut batch_f32[i * 3 * plane..(i + 1) * 3 * plane]);
+        lb.apply_rgb0_u8(im, 114, &mut batch_rgb0[i * plane..(i + 1) * plane]);
+    }
+
+    let mut got_f32 = init_dets.clone();
+    refine_batch_planar_f32(&batch_f32, h, w, &lbs, &mut got_f32);
+    let mut got_rgb0 = init_dets;
+    refine_batch_rgb0(&batch_rgb0, h, w, &lbs, &mut got_rgb0);
+
+    assert_eq!(got_f32, want);
+    assert_eq!(got_rgb0, want);
+    // Ensure distinct images produced distinct refinements (no cross-image buffer aliasing).
+    assert_ne!(got_f32[0][0].bbox, got_f32[1][0].bbox);
+    assert_ne!(got_f32[1][0].bbox, got_f32[2][0].bbox);
+}

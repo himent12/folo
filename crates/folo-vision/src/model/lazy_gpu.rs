@@ -568,29 +568,39 @@ mod tests {
             assert_ne!(k1.as_slice(), other.as_slice());
         }
 
-        // Custom non-uniform Anchors with identical level metadata must fall back to full point hashing
-        // and distinguish modified points from both the uniform grid and each other.
+        // Manually constructed identical uniform Anchors matches the same Uniform key.
         let a_small = make_anchors(64, 64, &[8, 16], 0.5);
         let k_unif = decode_consts_key(dev, &a_small, 16);
-        let mut custom_a = Anchors {
+        let manual_same = Anchors {
             points: a_small.points.clone(),
             strides: a_small.strides.clone(),
             levels: a_small.levels.clone(),
             dfl_margin: 0,
-            uniform_grid: None,
         };
-        let mut custom_b = custom_a.clone();
+        assert_eq!(manual_same, a_small);
+        assert_eq!(decode_consts_key(dev, &manual_same, 16).as_slice(), k_unif.as_slice());
+
+        // Mutating interior point `points[5]` or interior stride `strides[5]` on a `make_anchors` table
+        // must invalidate `is_uniform_grid()` and fall back to distinct `DecodeConstsKey::Full` keys.
+        let mut custom_a = a_small.clone();
+        let mut custom_b = a_small.clone();
+        let mut custom_stride = a_small.clone();
         custom_a.points[5][0] += 0.25;
         custom_b.points[5][0] += 0.75;
+        custom_stride.strides[5] = 4.0;
         let kc_a = decode_consts_key(dev, &custom_a, 16);
         let kc_b = decode_consts_key(dev, &custom_b, 16);
+        let kc_s = decode_consts_key(dev, &custom_stride, 16);
         assert!(matches!(kc_a, DecodeConstsKey::Full(_)));
         assert!(matches!(kc_b, DecodeConstsKey::Full(_)));
+        assert!(matches!(kc_s, DecodeConstsKey::Full(_)));
         assert_ne!(k_unif.as_slice(), kc_a.as_slice());
         assert_ne!(kc_a.as_slice(), kc_b.as_slice());
+        assert_ne!(kc_a.as_slice(), kc_s.as_slice());
+        assert_ne!(k_unif.as_slice(), kc_s.as_slice());
 
-        // Even if someone mutates a boundary point on a `make_anchors` table, it falls back cleanly.
-        let mut mutated = a_small.clone();
+        // Boundary mutations also fall back cleanly.
+        let mut mutated = a_small;
         mutated.points[0][0] = 1.25;
         let k_mut = decode_consts_key(dev, &mutated, 16);
         assert!(matches!(k_mut, DecodeConstsKey::Full(_)));

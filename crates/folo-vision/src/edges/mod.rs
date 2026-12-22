@@ -602,57 +602,13 @@ fn good(b: Xyxy) -> bool {
 mod simd {
     use std::arch::x86_64::*;
 
+    use crate::decode::silu8_fma;
+
     #[target_feature(enable = "avx2,fma")]
     #[inline]
     unsafe fn load_i8x8_as_f32(ptr: *const i8) -> __m256 {
         let v8 = unsafe { _mm_loadl_epi64(ptr.cast::<__m128i>()) };
         _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(v8))
-    }
-
-    /// Vectorised `x / (1 + exp(-x))` on eight lanes (AVX2 + FMA, degree-5 minimax exp + NR reciprocal,
-    /// max rel err <= 5e-7).
-    #[target_feature(enable = "avx2,fma")]
-    #[inline]
-    unsafe fn silu8_fma(x: __m256) -> __m256 {
-        const LOG2E: f32 = std::f32::consts::LOG2_E;
-        const LN2_HI: f32 = 0.693_359_4;
-        const LN2_LO: f32 = -2.121_944_4e-4;
-        const EXP5: [f32; 5] = [9.999_997e-1, 4.999_915e-1, 1.666_763_6e-1, 4.189_795_3e-2, 8.290_312e-3];
-        const EXP_MAGIC: f32 = 12_582_912.0;
-        const EXP_MAGIC_BITS: i32 = 0x4B40_0000;
-        const RECIP_MAGIC: i32 = 0x7EF3_11C3u32 as i32;
-
-        let one = _mm256_set1_ps(1.0);
-        let zero = _mm256_setzero_ps();
-        let magic = _mm256_set1_ps(EXP_MAGIC);
-        let abs_x = _mm256_andnot_ps(_mm256_set1_ps(-0.0), x);
-        let t = _mm256_max_ps(_mm256_sub_ps(zero, abs_x), _mm256_set1_ps(-104.0));
-        let z = _mm256_fmadd_ps(t, _mm256_set1_ps(LOG2E), magic);
-        let n = _mm256_sub_ps(z, magic);
-        let r = _mm256_fnmadd_ps(n, _mm256_set1_ps(LN2_LO), _mm256_fnmadd_ps(n, _mm256_set1_ps(LN2_HI), t));
-        let mut p = _mm256_set1_ps(EXP5[4]);
-        p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(EXP5[3]));
-        p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(EXP5[2]));
-        p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(EXP5[1]));
-        p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(EXP5[0]));
-        let y = _mm256_fmadd_ps(p, r, one);
-        let ni = _mm256_sub_epi32(_mm256_castps_si256(z), _mm256_set1_epi32(EXP_MAGIC_BITS));
-        let n1 = _mm256_srai_epi32::<1>(ni);
-        let n2 = _mm256_sub_epi32(ni, n1);
-        let bias = _mm256_set1_epi32(127);
-        let s1 = _mm256_castsi256_ps(_mm256_slli_epi32::<23>(_mm256_add_epi32(n1, bias)));
-        let s2 = _mm256_castsi256_ps(_mm256_slli_epi32::<23>(_mm256_add_epi32(n2, bias)));
-        let e = _mm256_mul_ps(_mm256_mul_ps(y, s1), s2);
-        let d = _mm256_add_ps(one, e);
-        let r0 =
-            _mm256_castsi256_ps(_mm256_sub_epi32(_mm256_set1_epi32(RECIP_MAGIC), _mm256_castps_si256(d)));
-        let e0 = _mm256_fnmadd_ps(d, r0, one);
-        let u = _mm256_fmadd_ps(r0, e0, r0);
-        let e2 = _mm256_mul_ps(e0, e0);
-        let rec = _mm256_fmadd_ps(u, _mm256_fmadd_ps(e2, e2, e2), u);
-        let ge0 = _mm256_cmp_ps::<_CMP_GE_OQ>(x, zero);
-        let sig = _mm256_blendv_ps(_mm256_mul_ps(e, rec), rec, ge0);
-        _mm256_mul_ps(x, sig)
     }
 
     /// AVX2+FMA `4 × WIDTH × OUTPUT` `i8 -> f32` GEMM + scale/bias + SiLU for `OUTPUT` divisible by 24.
