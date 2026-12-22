@@ -16,8 +16,8 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 const NAME: &str = "folo-n";
-const ASSET: &str = "/models/folo-n.folo";
-const SUMS: &str = "/models/SHA256SUMS";
+const ASSET: &str = "/models-v2/folo-n.folo";
+const SUMS: &str = "/models-v2/SHA256SUMS";
 const NO_GH: &str = "folo-test-no-such-gh";
 
 fn model() -> &'static (Arc<Vec<u8>>, String) {
@@ -242,7 +242,7 @@ fn a_refused_download_falls_back_to_gh_and_says_both_when_it_fails() {
     let res = pull(&cache, &server.base, env!("CARGO_BIN_EXE_folo"), &["--repo", "someone/else"]);
     let e = failed(&cache, res, "gh_failed");
     assert!(vs(&e["message"]).contains("answered 404") && vs(&e["hint"]).contains("gh auth status"));
-    assert!(vs(&e["message"]).contains("`gh release download models --repo someone/else` failed"));
+    assert!(vs(&e["message"]).contains("`gh release download models-v2 --repo someone/else` failed"));
 }
 
 #[test]

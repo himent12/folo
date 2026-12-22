@@ -35,9 +35,9 @@ offline from the recording. Compare the recorded frames in the top row with the 
 
 ### Object detection
 
-On Google Colab, the [current detectors](#accuracy) took less time than the
+On Google Colab, the `models` release detectors ([Colab benchmark](docs/notes/colab-detection.md)) took less time than the
 corresponding Ultralytics predictors to turn a decoded image into boxes.
-YOLO26 scored higher on COCO at both sizes. These timings include resizing,
+YOLO26 (with NMS) scored higher on COCO at both sizes, while the current `models-v2` `folo-n` download exceeds `yolo26n`'s default end-to-end head with edge refinement. These timings include resizing,
 the model, postprocessing and returning the detections to the host.
 
 | One image at 640×640 | `folo-n` | `yolo26n` | `folo-s` | `yolo26s` |
@@ -108,23 +108,23 @@ one-second minimum for FOLO.
 
 ### Accuracy
 
-[Download the COCO detectors](https://github.com/himent12/folo/releases/tag/models)
-with `folo weights pull folo-n` or `folo weights pull folo-s`. Each download includes the
+[Download the COCO detectors](https://github.com/himent12/folo/releases/tag/models-v2)
+with `folo weights pull folo-n` or `folo weights pull folo-s` (add `--force` to refresh an existing cache). Each download includes the
 weights for prediction and fine-tuning. Choose Nano for the smaller network or Small
 for higher accuracy.
 
 | Model | Download | Fused parameters | GFLOPs at 640 | COCO AP | With edge refinement |
 |---|---:|---:|---:|---:|---:|
-| [`folo-n`](https://github.com/himent12/folo/releases/download/models/folo-n.folo) | 1.80 MB | 2.36 M | 5.49 | 38.66 | 38.89 |
-| [`folo-s`](https://github.com/himent12/folo/releases/download/models/folo-s.folo) | 4.81 MB | 8.11 M | 20.46 | 43.56 | 43.67 |
+| [`folo-n`](https://github.com/himent12/folo/releases/download/models-v2/folo-n.folo) | 1.80 MB | 2.36 M | 5.49 | 40.14 | 40.36 |
+| [`folo-s`](https://github.com/himent12/folo/releases/download/models-v2/folo-s.folo) | 4.93 MB | 8.17 M | 20.56 | 45.58 | 45.73 |
 
 These are [single-pass results](docs/BENCHMARKS.md#one-pass-at-640-pixels)
-on all 5,000 COCO val2017 images at 640×640 and confidence 0.001. We used
-FP32 inference on a Colab T4 and SEBF plus DFL-Rank for FOLO.
+on all 5,000 COCO val2017 images at 640×640 and confidence 0.001 (`pycocotools`). We used
+FP32 inference and SEBF plus DFL-Rank for FOLO.
 The last column adds [`--refine-edges`](docs/notes/box-edges.md)
-to adjust box coordinates from image pixels. On the same images with NMS, YOLO26n scored
-40.89 AP and YOLO26s scored 48.50 AP. Each FOLO download is smaller than
-the original YOLO26n checkpoint. Small uses more parameters than YOLO26n.
+to adjust box coordinates from image pixels. On the same images, YOLO26n scored
+40.28 AP end-to-end and 40.89 AP with NMS, and YOLO26s scored 48.50 AP with NMS (both pretrained on Objects365; FOLO trained on COCO alone). Each FOLO download is smaller than
+the original YOLO26n checkpoint (`5.54 MB`). Small uses more parameters than YOLO26n and 14% fewer than YOLO26s.
 The [packed files](docs/FORMAT.md#training-initializers) expand into
 floating-point weights in memory.
 

@@ -25,13 +25,13 @@ pub struct Published {
 pub const PUBLISHED: &[Published] = &[
     Published {
         name: "folo-n",
-        release: "models",
+        release: "models-v2",
         asset: "folo-n.folo",
         about: "Nano trained on COCO · 640 px · compact box head · predict or fine-tune",
     },
     Published {
         name: "folo-s",
-        release: "models",
+        release: "models-v2",
         asset: "folo-s.folo",
         about: "Small trained on COCO · 640 px · v2 Plus · predict or fine-tune",
     },
@@ -80,7 +80,7 @@ mod tests {
         assert_eq!(names(), "folo-n, folo-s");
         for p in PUBLISHED {
             assert_eq!(p.asset, format!("{}.folo", p.name));
-            assert_eq!(p.release, "models");
+            assert_eq!(p.release, "models-v2");
         }
     }
 }

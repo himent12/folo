@@ -150,8 +150,8 @@ at the newest published release. Every archive has a `<asset>.sha256` (`<hex>  <
 
 ## Weights releases
 
-The [models release](https://github.com/himent12/folo/releases/tag/models) holds
-`folo-n.folo`, `folo-s.folo` and `SHA256SUMS`. Each detector has one public name
+The [models-v2 release](https://github.com/himent12/folo/releases/tag/models-v2) holds
+`folo-n.folo`, `folo-s.folo` and `SHA256SUMS` (the previous [`models`](https://github.com/himent12/folo/releases/tag/models) release remains up for older builds). Each detector has one public name
 and one file for inference and fine-tuning. `folo_api::weights::PUBLISHED` maps the
 names to the selected release and assets. The CLI, Studio, MCP and Desktop share
 this catalog.
