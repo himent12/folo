@@ -122,11 +122,26 @@ These are [single-pass results](docs/BENCHMARKS.md#one-pass-at-640-pixels)
 on all 5,000 COCO val2017 images at 640×640 and confidence 0.001 (`pycocotools`). We used
 FP32 inference and SEBF plus DFL-Rank for FOLO.
 The last column adds [`--refine-edges`](docs/notes/box-edges.md)
-to adjust box coordinates from image pixels. On the same images, YOLO26n scored
-40.28 AP end-to-end and 40.89 AP with NMS, and YOLO26s scored 48.50 AP with NMS (both pretrained on Objects365; FOLO trained on COCO alone). Each FOLO download is smaller than
-the original YOLO26n checkpoint (`5.54 MB`). Small uses more parameters than YOLO26n and 14% fewer than YOLO26s.
+to adjust box coordinates from image pixels. Distilled on COCO alone from a from-scratch `folo2-l-plus` teacher (`49.91 AP`, [campaign report](docs/notes/coco-superkd-campaign.md)), `models-v2` gains **+1.48 AP** on `folo-n` and **+2.02 AP** on `folo-s` over the previous `models` release (unpacked `+edges` checkpoints reach `40.44 AP` and `45.92 AP`).
+
+On the same images, YOLO26n scored `40.28 AP` end-to-end and `40.89 AP` with NMS, and YOLO26s scored `48.50 AP` with NMS (both pretrained on Objects365; FOLO trained on COCO alone). With edge refinement, `1.80 MB` `folo-n` exceeds `yolo26n`'s default end-to-end head (`40.36` vs `40.28 AP`) and beats `yolo26n` NMS on `AP50` (`57.17` vs `56.85`), `AP small` (`21.04` vs `20.75`), and `AR100` (`61.36` vs `60.49`). Each FOLO download is smaller than
+the original YOLO26n checkpoint (`5.54 MB`, `3.08×` smaller for Nano and `4.14×` smaller than YOLO26s for Small). Small uses 14% fewer fused parameters than YOLO26s.
 The [packed files](docs/FORMAT.md#training-initializers) expand into
 floating-point weights in memory.
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/img/charts/models-v2-dark.svg">
+    <img src="docs/img/charts/models-v2-light.svg" alt="FOLO models-v2 vs YOLO26 footprint and Nano COCO val2017 wins. Download size: folo-n 1.80 vs 5.54 MB (3.1x smaller), folo-s 4.93 vs 20.42 MB (4.1x smaller). Fused parameters: folo-n 2.36M vs 2.41M (-2%), folo-s 8.17M vs 9.50M (-14%). Nano COCO val2017 wins (pycocotools, SEBF + DFL-Rank + edges, COCO-only): AP vs yolo26n E2E 40.36 vs 40.28 (+0.08), AP50 vs NMS 57.17 vs 56.85 (+0.32), AP small vs NMS 21.04 vs 20.75 (+0.29), AR100 vs NMS 61.36 vs 60.49 (+0.87)." width="840">
+  </picture>
+</p>
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/img/charts/accuracy-dark.svg">
+    <img src="docs/img/charts/accuracy-light.svg" alt="Accuracy, FOLO against YOLO26 on a 0-1 AP scale. COCO val2017 (models-v2 packed with SEBF + DFL-Rank + edges vs Objects365-pretrained YOLO26): folo-n vs yolo26n E2E 0.404 against 0.403 (+0.001), folo-n vs yolo26n NMS 0.404 against 0.409 (-0.005), folo-s vs yolo26s NMS 0.457 against 0.485 (-0.028). Fine-tuned AP on four small datasets (folo-s vs archived A40 yolo26s, 3-seed mean): blood cells 0.631 against 0.621 (+0.010), brain tumours 0.417 against 0.367 (+0.051), signatures 0.987 against 0.980 (+0.007), medical pills 0.809 against 0.805 (level)." width="840">
+  </picture>
+</p>
 
 ### Forecasting objects with FOLO-Omni
 

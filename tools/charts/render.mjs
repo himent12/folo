@@ -8,7 +8,7 @@ import { theme } from './lib.mjs';
 import { linesFigure } from './lines.mjs';
 
 const data = JSON.parse(readFileSync(new URL('./data.json', import.meta.url), 'utf8')), OUT = new URL('../../docs/img/charts/', import.meta.url);
-for (const group of [data.inference.latency, data.inference.throughput, data.training.throughput, data.training.memory, data.accuracy.coco.rows, data.accuracy.finetune.rows]) {
+for (const group of [data.inference.latency, data.inference.throughput, data.training.throughput, data.training.memory, data.accuracy.coco.rows, data.accuracy.finetune.rows, data.accuracy.models_v2.footprint, data.accuracy.models_v2.nano_metrics]) {
   for (const row of group) {
     row.values.forEach((v, i) => { if (v.toFixed((row.text[i].split('.')[1] ?? '').length) !== row.text[i]) throw new Error(`data.json: "${row.label}" prints ${row.text[i]} for ${v}`); });
   }
@@ -43,17 +43,36 @@ const figures = {
 
   accuracy: (t) => dashboardFigure({
     title: 'Accuracy: FOLO vs Ultralytics YOLO26', subtitle: 'AP@[.5:.95] (pycocotools) · higher is better · 0–1 shared scale · whiskers show 3-seed min–max',
-    desc: `Two-panel chart of AP on one shared 0 to 1 scale. COCO val2017 (not like for like): ${fmtList(data.accuracy.coco.rows)}. Fine-tuned on four small datasets (folo-s vs yolo26s, 3-seed mean): ${data.accuracy.finetune.rows.map((r) => `${r.label} ${r.text[0]} vs ${r.text[1]} (${r.verdict})`).join(', ')}.`,
+    desc: `Two-panel chart of AP on one shared 0 to 1 scale. COCO val2017 (models-v2 with SEBF + DFL-Rank + edges; YOLO26 uses Objects365): ${fmtList(data.accuracy.coco.rows)}. Fine-tuned on four small datasets (folo-s vs yolo26s, 3-seed mean): ${data.accuracy.finetune.rows.map((r) => `${r.label} ${r.text[0]} vs ${r.text[1]} (${r.verdict})`).join(', ')}.`,
     series: [{ label: 'FOLO', colour: 'series0', strong: true }, { label: 'Ultralytics YOLO26', colour: 'reference' }],
     grid: [[
-      { title: 'COCO val2017', hint: 'not like for like', flex: 1, labelW: 118, pillW: 56, sharedMax: 1.0,
-        note: 'FOLO trained on COCO alone (208 / 140 ep; folo2-s+ is 8.1M fused, 15% < 26s). YOLO26 uses Objects365.',
-        groups: [{ rows: data.accuracy.coco.rows.map((row, i) => ({ ...row, label: i === 0 ? 'folo-n v6 vs 26n' : 'folo2-s+ vs 26s', detail: i === 0 ? '208 ep, BCKD' : '140 ep, scratch', badge: row.delta, badgeTone: 'muted' })) }] },
+      { title: 'COCO val2017 · models-v2', hint: 'COCO-only vs O365', flex: 1, labelW: 124, pillW: 56, sharedMax: 1.0,
+        note: 'Packed models-v2 (1.80 / 4.93 MB) with SEBF + DFL-Rank + edges. YOLO26 uses Objects365.',
+        groups: [{ rows: data.accuracy.coco.rows.map((row) => ({ ...row, badge: row.delta, badgeTone: row.verdict === 'ahead' ? 'accent' : 'muted' })) }] },
       { title: 'Fine-tuned on small datasets', hint: 'folo-s vs yolo26s · 3 seeds', flex: 1, labelW: 118, pillW: 56, sharedMax: 1.0,
         note: '100 ep PR #988 defaults (RTX 4080 SUPER) vs archived A40 yolo26s, one pycocotools scorer.',
         groups: [{ rows: data.accuracy.finetune.rows.map((row) => ({ ...row, label: row.label.replace(' (BCCD)', '').replace(' (MRI)', ''), detail: row.detail.replace(' training images', ' train imgs'), badge: row.verdict === 'level' ? 'level' : row.delta, badgeTone: row.verdict === 'ahead' ? 'accent' : row.verdict === 'level' ? 'neutral' : 'warn' })) }] },
     ]],
-    footer: ['"level": overlapping 3-seed spread (Medical pills +0.004 mean). Opt-in SEBF + DFL-CGR-DIoU lifts COCO AP to 0.392 (folo-n v6) and 0.438 (folo2-s+); docs/BENCHMARKS.md.'],
+    footer: ['Without --refine-edges: folo-n 0.401, folo-s 0.456 (unpacked +edges: 0.404 / 0.459). "level": overlapping 3-seed spread (Medical pills +0.004). See docs/BENCHMARKS.md.'],
+  }, t),
+
+  'models-v2': (t) => dashboardFigure({
+    title: 'FOLO models-v2 vs YOLO26',
+    subtitle: 'Official 5,000-image COCO val2017 (pycocotools, 1-pass 640×640, FP32, SEBF + DFL-Rank + edges)',
+    desc: `Two-panel comparison of FOLO models-v2 against YOLO26. Footprint: ${fmtList(data.accuracy.models_v2.footprint)}. Nano COCO val2017 sub-metrics (folo-n 1.80 MB vs yolo26n 5.54 MB): ${fmtList(data.accuracy.models_v2.nano_metrics)}.`,
+    series: [{ label: 'FOLO models-v2 (COCO-only)', colour: 'series0', strong: true }, { label: 'YOLO26 (O365)', colour: 'reference' }],
+    grid: [[
+      { title: 'Model footprint', hint: '↓ lower is better', flex: 1, labelW: 132, pillW: 52,
+        note: 'Both FOLO files include trainable BatchNorm initializers and are smaller than yolo26n.pt (5.54 MB).',
+        groups: [
+          { title: 'Download size (MB)', scale: '0–21 MB', max: 21, rows: mapRows(data.accuracy.models_v2.footprint, [[0, 'folo-n vs 26n', '−67.5% · packed .folo'], [1, 'folo-s vs 26s', '−75.9% · smaller than 26n']], 'lower') },
+          { title: 'Fused parameters (M)', scale: '0–10 M', max: 10, rows: mapRows(data.accuracy.models_v2.footprint, [[2, 'folo-n vs 26n', '5.49 vs 5.48 GFLOPs'], [3, 'folo-s vs 26s', '20.56 vs 20.93 GFLOPs']]) },
+        ] },
+      { title: 'Nano COCO val2017 wins', hint: '↑ points · folo-n vs 26n', flex: 1, labelW: 122, pillW: 54,
+        note: 'On COCO alone, 1.80 MB folo-n beats yolo26n E2E overall and beats yolo26n NMS on AP50, AP small, and AR100.',
+        groups: [{ max: 70, rows: data.accuracy.models_v2.nano_metrics.map((row) => ({ ...row, badge: row.delta, badgeTone: 'accent' })) }] },
+    ]],
+    footer: ['FOLO models-v2 trained on COCO alone (no external pretraining). Unpacked +edges checkpoints reach 40.44 AP (folo-n) and 45.92 AP (folo-s). See docs/notes/coco-superkd-campaign.md.'],
   }, t),
 
   'speed-by-size': (t) => barsFigure({

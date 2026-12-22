@@ -42,6 +42,13 @@ At 45.58 AP (`45.73` with `--refine-edges`), `folo-s` scores 4.69 points above `
 
 Changing only the FOLO postprocessing to `--fusion none --score none --iou 0.70` gave 38.93 AP for Nano and 44.67 AP for Small in `pycocotools`. All FOLO runs used one detector pass.
 
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="img/charts/models-v2-dark.svg">
+    <img src="img/charts/models-v2-light.svg" alt="FOLO models-v2 vs YOLO26 footprint and Nano COCO val2017 wins. Download size: folo-n 1.80 vs 5.54 MB (3.1x smaller), folo-s 4.93 vs 20.42 MB (4.1x smaller). Fused parameters: folo-n 2.36M vs 2.41M (-2%), folo-s 8.17M vs 9.50M (-14%). Nano COCO val2017 wins (pycocotools, SEBF + DFL-Rank + edges, COCO-only): AP vs yolo26n E2E 40.36 vs 40.28 (+0.08), AP50 vs NMS 57.17 vs 56.85 (+0.32), AP small vs NMS 21.04 vs 20.75 (+0.29), AR100 vs NMS 61.36 vs 60.49 (+0.87)." width="840">
+  </picture>
+</p>
+
 ### Download size and computation
 
 File sizes include the original packaging. FOLO uses [mixed-width lookup tables](FORMAT.md#training-initializers), and the published Ultralytics files use PyTorch checkpoints. At two bytes per fused parameter, the dense tensor payloads alone would occupy 4,717,472 bytes for `folo-n`, 4,817,864 for `yolo26n`, 16,340,050 for `folo-s` and 18,992,280 for `yolo26s`.
@@ -116,18 +123,21 @@ been measured again with that longer warm-up. The CPU rows warm up with 5 calls 
   </picture>
 </p>
 
-Accuracy is the other half. Trained on COCO alone from random weights for 140 (`folo2-s-plus-coco`, AP **0.430**,
-**0.438** with opt-in `SEBF + DFL-CGR-DIoU`, 8.11M fused params — 15% fewer than `yolo26s`) and 208 cumulative epochs
-(`folo-n-coco-v6`, AP **0.383**, **0.392** with `SEBF + DFL-CGR-DIoU`), FOLO's COCO-only models are 0.026 to 0.056 AP
-behind the incumbent's published ones (`0.409` / `0.486` with NMS, pretrained on Objects365 and trained longer). On a
-COCO subset at an equal budget FOLO's trainer matches Ultralytics per epoch, and fine-tuned on four small datasets with
-PR #988's unified defaults against the archived A40 `yolo26s` baselines, both `folo-s` (`+0.018` mean AP) and
-`folo2-s-plus-coco` (`+0.016` mean AP) reach higher mean AP on all four datasets ([Accuracy](#accuracy)).
+Accuracy is the other half. Trained on COCO alone via the [six-stage Super-KD campaign](notes/coco-superkd-campaign.md)
+(distilled from a from-scratch `49.91 AP` `folo2-l-plus` teacher without external pretraining), the published
+[`models-v2`](https://github.com/himent12/folo/releases/tag/models-v2) weights reach **0.401 AP** on `folo-n` (**0.404**
+with `--refine-edges`, `1.80 MB` / `2.36M` fused params — beating `yolo26n` E2E at `0.403` and trailing `yolo26n` NMS
+at `0.409` by `0.005`, while leading on `AP50`, `AP small`, and `AR100`) and **0.456 AP** on `folo-s` (**0.457** with
+`--refine-edges`, `4.93 MB` / `8.17M` fused params — `0.028` behind `yolo26s` NMS at `0.485`, which uses Objects365
+pretraining, at `4.14×` smaller download size and `14%` fewer parameters). On a COCO subset at an equal budget FOLO's
+trainer matches Ultralytics per epoch, and fine-tuned on four small datasets with PR #988's unified defaults against the
+archived A40 `yolo26s` baselines, both `folo-s` (`+0.018` mean AP) and `folo2-s-plus-coco` (`+0.016` mean AP) reach
+higher mean AP on all four datasets ([Accuracy](#accuracy)).
 
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="img/charts/accuracy-dark.svg">
-    <img src="img/charts/accuracy-light.svg" alt="Accuracy, FOLO against YOLO26. COCO val2017 AP: folo-n v6 0.383 against 0.409 for yolo26n (0.392 with SEBF + DFL-CGR-DIoU), folo2-s plus 0.430 against 0.486 for yolo26s (0.438 with SEBF + DFL-CGR-DIoU, 8.1M fused); FOLO trained on COCO alone without external pretraining. Fine-tuned AP (folo-s vs archived A40 yolo26s, 3-seed mean): blood cells 0.631 against 0.621, brain tumours 0.417 against 0.367, signatures 0.987 against 0.980, medical pills 0.809 against 0.805 (level)." width="840">
+    <img src="img/charts/accuracy-light.svg" alt="Accuracy, FOLO against YOLO26 on a 0-1 AP scale. COCO val2017 (models-v2 packed with SEBF + DFL-Rank + edges vs Objects365-pretrained YOLO26): folo-n vs yolo26n E2E 0.404 against 0.403 (+0.001), folo-n vs yolo26n NMS 0.404 against 0.409 (-0.005), folo-s vs yolo26s NMS 0.457 against 0.485 (-0.028). Fine-tuned AP on four small datasets (folo-s vs archived A40 yolo26s, 3-seed mean): blood cells 0.631 against 0.621 (+0.010), brain tumours 0.417 against 0.367 (+0.051), signatures 0.987 against 0.980 (+0.007), medical pills 0.809 against 0.805 (level)." width="840">
   </picture>
 </p>
 
@@ -137,7 +147,7 @@ PR #988's unified defaults against the archived A40 `yolo26s` baselines, both `f
 |---|---|
 | [Machine](#machine), [Reproduce](#reproduce), [Method](#method) | How the incumbent was measured, and what its numbers say |
 | [FOLO targets](#folo-targets) | The table of record: every headline row, folo-n and folo-s against the incumbent's best |
-| [Frontier wave (2026-12)](#frontier-wave-2026-12) | AVX-512F CPU kernels, WebGPU-portable fused WGSL kernels, NorMuon + Cautious MuSGD, frontier `folo2-n-plus` COCO & T4 evaluation, and FOLO-World / FOLO-Omni upgrades (#1207–#1218) |
+| [Frontier wave (2026-12)](#frontier-wave-2026-12) | AVX-512F CPU kernels, WebGPU-portable fused WGSL kernels, NorMuon + Cautious MuSGD, frontier `folo2-n-plus` COCO & T4 evaluation, FOLO-World / FOLO-Omni upgrades, and the Blackwell COCO-only Super-KD `models-v2` release (#1207–#1221) |
 | [Hill-climb 5](#hill-climb-5-2026-11-17) | The fifth round: the fused distillation kernel, opt-in int8 CPU inference, a long COCO run (val2017 AP 0.370, published as `folo-n-coco-v5`), and what tied or lost |
 | [Hill-climb 4](#hill-climb-4-2026-11-15-accuracy) | The accuracy round: distillation from folo-s, the first full COCO folo-n under today's defaults (the distilled one published as `folo-n-coco-v4`) |
 | [Hill-climb 3](#hill-climb-3-2026-11-13), [Hill-climb 2](#hill-climb-2-2026-11-12), [Hill-climb](#hill-climb-2026-11-09) | The three engine rounds: before and after, where each gain came from, what was tried and lost |
@@ -2071,7 +2081,7 @@ Results stay bitwise identical from run to run and across thread counts.
 
 ## Frontier wave (2026-12)
 
-Twelve `.folo`-backward-compatible, `wasm32`-clean pull requests (#1207–#1218) added opt-in model, loss, and optimizer extensions alongside runtime-dispatched AVX-512F CPU and WebGPU-portable WGSL GPU kernels across `folo-vision`, `folo-world`, and `folo-omni`. Numbers below summarize paired alternated timing runs, Intel SDE `-skx` instruction-mix counts, and deterministic training/evaluation runs on Google Colab; see each linked doc (or PR report where noted) for exact host, precision, and protocol:
+Pull requests #1207–#1221 added `.folo`-backward-compatible, `wasm32`-clean opt-in model, loss, and optimizer extensions alongside runtime-dispatched AVX-512F CPU and WebGPU-portable WGSL GPU kernels across `folo-vision`, `folo-world`, and `folo-omni`, culminating in the Blackwell COCO-only Super-KD campaign and `models-v2` detector release. Numbers below summarize paired alternated timing runs, Intel SDE `-skx` instruction-mix counts, and deterministic training/evaluation runs on Google Colab; see each linked doc (or PR report where noted) for exact host, precision, and protocol:
 
 | Area | PRs | Verified numbers | Primary reference |
 |---|---|---|---|
@@ -2082,7 +2092,7 @@ Twelve `.folo`-backward-compatible, `wasm32`-clean pull requests (#1207–#1218)
 | Frontier Nano detector (`folo2-n-plus`) & COCO evaluation (`folo-vision`, `folo-cli`) | #1211, #1214, #1217 | `folo2-n-plus` (`fdr_loops=1, mhc_neck, iou_head`): **`2,234,093`** fused params (`174,839` below `yolo26n`'s `2,408,932`) and **`3.95 ms`** Tesla T4 FP16 TC E2E b1 (**5.8× faster** than `yolo26n`'s `23.07 ms`); `+0.0491 mAP@50` / `+0.0219` best `mAP@50:95` (`+19.9%` rel) on PR #1211 small/dense synthetic A/B; **2.29×** (`0.0289` vs `0.0126`, `dfl-rank + w2`) and **2.37×** (`0.0232` vs `0.0098`, `none + w2`) real COCO `val2017` AP (`AP_s` **2.40×**, `AP_m` **2.76×**) in 12-epoch equal-budget `2,048`-image `train2017` subset + `CrossKD` A/B; `folo val --coco` matches `pycocotools` to `0.0000` AP across all 10 `BoxFusion::W2` / `SEBF` 5,000-image runs | [notes/frontier-nano.md](notes/frontier-nano.md) |
 | FOLO-World DeltaNet, Split-MeanFlow, UniPC-2, frontier DiT & fused WGSL (`folo-world`) | #1212, #1216 | `DeltaMemoryCell` **32.22 dB** (`4/4` cue accuracy) vs `17.12 dB` (`3/4`) `ConvGru` on 4-cue spatial associative recall; `UniPc2` 2-step **1.94×–1.99×** faster than 2-step `Midpoint` (`+0.16 dB` 1-step / `+0.44`–`+0.50 dB` 4-step PSNR); `qk_rmsnorm_rope2d` gives **1.05×–1.07×** end-to-end T4 speedup on `DiT-N` `diff_attn` (`-12` dispatches/step, **249.3 Hz** F32 / **247.6 Hz** F16 at `64×64`, **128.0 Hz** F16 at `192×192`) | [WORLD.md](WORLD.md#deltanet--split-meanflow--unipc-2-ab-tesla-t4-vulkan), [fused WGSL](WORLD.md#fused-wgsl-adagn_act--qk_rmsnorm_rope2d-end-to-end-rollout-tesla-t4-vulkan) |
 | FOLO-Omni two-lane GPU, looped bridge, Kalman fusion, QMC & fused WGSL (`folo-omni`) | #1213, #1218 | Two-lane GPU opposite-noise **1.12×–1.38×** F16 (`64×64`, `192×192`, `320×96`, `10/10` `ForwardPlans` replays) and **1.16×–1.25×** F32 (`64×64`); zero-param `bridge_loops` + opt-in `BridgeStepModulator` & `DiffBottleneckAttnBlock`; PR #1213 `twolane_bench` A/Bs: Information-Filter Kalman box fusion cuts occlusion MAE **4.99×** (`4.887 → 0.980 px`, `10/10` full-occlusion recall, `2/2` teleportation gating) and QMC Halton cuts MPPI return variance **3.80×** (**1.95×** lower std); fused WGSL cuts `4–8` dispatches per `Euler x2` rollout in `DiffAttn` and enables 6/7-buffer WebGPU execution | [OMNI.md](OMNI.md#mean-forecast-from-opposite-noise), [Kalman](OMNI.md#information-filter-temporal-box-fusion-kalman_fusion), [fused WGSL](OMNI.md#fused-wgsl-inference-kernels-adagn_act--qk_rmsnorm_rope2d--tesla-t4-vulkan-paired-ab) |
-| COCO-only Super-KD & LUT1 campaign (Blackwell RTX PRO 6000, published in `models-v2`) | #1220 | `117,263 / 1,024` `train2017` split held out from new training runs (see note for warm-start provenance), official 5,000-image `val2017` (`pycocotools`, 1-pass `640px`, `--conf 0.001 --max-det 300`): scratch `folo2-l-plus` teacher **`49.91 AP`** (`NO_IOU`); `folo-n` (`2.36M` fused) **`40.44 AP`** unpacked / **`40.36 AP`** (`1.80 MB` `lut1-init`, `sebf+dfl-rank+edges`, beating `yolo26n` E2E `40.28 AP` and `yolo26n` NMS on `AP50`/`AP_s`/`AR100`; **`40.14 AP`** without edges, `+1.48 AP` vs previous `models` `folo-n`; `1.37 ms` FP16+TC inf / `3.76 ms` E2E b1); `folo2-s-plus` (`8.17M` fused) **`45.92 AP`** unpacked / **`45.73 AP`** (`4.93 MB` `lut1-init`, **`45.58 AP`** without edges, `+2.02 AP` vs previous `models` `folo-s`, `4.28 ms` FP16+TC E2E b1) | [notes/coco-superkd-campaign.md](notes/coco-superkd-campaign.md) |
+| COCO-only Super-KD & LUT1 campaign (Blackwell RTX PRO 6000, published in `models-v2`) | #1220, #1221 | `117,263 / 1,024` `train2017` split held out from new training runs (see note for warm-start provenance), official 5,000-image `val2017` (`pycocotools`, 1-pass `640px`, `--conf 0.001 --max-det 300`): scratch `folo2-l-plus` teacher **`49.91 AP`** (`NO_IOU`); `folo-n` (`2.36M` fused) **`40.44 AP`** unpacked / **`40.36 AP`** (`1.80 MB` `lut1-init`, `sebf+dfl-rank+edges`, beating `yolo26n` E2E `40.28 AP` and `yolo26n` NMS on `AP50`/`AP_s`/`AR100`; **`40.14 AP`** without edges, `+1.48 AP` vs previous `models` `folo-n`; `1.37 ms` FP16+TC inf / `3.76 ms` E2E b1); `folo2-s-plus` (`8.17M` fused) **`45.92 AP`** unpacked / **`45.73 AP`** (`4.93 MB` `lut1-init`, **`45.58 AP`** without edges, `+2.02 AP` vs previous `models` `folo-s`, `4.28 ms` FP16+TC E2E b1) | [notes/coco-superkd-campaign.md](notes/coco-superkd-campaign.md) |
 
 See [notes/frontier-nano.md](notes/frontier-nano.md#full-coco-140-epoch-frontier-folo2-n-plus-recipe) for the 140-epoch `folo2-n-plus` recipe and [notes/coco-superkd-campaign.md](notes/coco-superkd-campaign.md) for the full six-stage Blackwell Super-KD results, digests, and negative findings.
 
