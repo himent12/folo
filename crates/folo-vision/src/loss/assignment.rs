@@ -665,6 +665,7 @@ mod tests {
                 strides: vec![stride as f32; w],
                 levels: vec![AnchorLevel { stride, height: 1, width: w, start: 0 }],
                 dfl_margin: 0,
+                uniform_grid: None,
             };
             assert_bit_exact(
                 &Tensor::zeros([1, 4 * r, w]),

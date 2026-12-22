@@ -37,38 +37,174 @@ impl Predictor {
 
 pub(super) fn refine_batch(imgs: &[&Image], boxes: &[Letterbox], dets: &mut [Vec<Detection>]) {
     if let [img] = imgs {
-        refine_image(img, &boxes[0], &mut dets[0]);
+        refine_image_inner(img, &boxes[0], &mut dets[0], true);
     } else {
-        dets.par_iter_mut().zip_eq(imgs).zip_eq(boxes).for_each(|((ds, img), lb)| refine_image(img, lb, ds));
+        dets.par_iter_mut()
+            .zip_eq(imgs)
+            .zip_eq(boxes)
+            .for_each(|((ds, img), lb)| refine_image_inner(img, lb, ds, false));
     }
 }
 
+/// Refine detections directly from a host `[B, 3, H, W]` `f32` network-input tensor (`0..1`, `u8 * (1/255)`),
+/// avoiding any redundant CPU image resize or allocation.
+pub(super) fn refine_batch_planar_f32(
+    pixels: &[f32],
+    height: usize,
+    width: usize,
+    boxes: &[Letterbox],
+    dets: &mut [Vec<Detection>],
+) {
+    let img_len = 3 * height * width;
+    assert_eq!(pixels.len(), boxes.len() * img_len, "refine_batch_planar_f32: pixel buffer length mismatch");
+    if let ([lb], [ds]) = (boxes, &mut *dets) {
+        refine(&Canvas::planar_f32(pixels, height, width, lb), ds, true);
+    } else {
+        dets.par_iter_mut()
+            .zip_eq(boxes)
+            .zip_eq(pixels.par_chunks_exact(img_len))
+            .for_each(|((ds, lb), img_px)| refine(&Canvas::planar_f32(img_px, height, width, lb), ds, false));
+    }
+}
+
+/// Refine detections directly from host packed `[B, H, W]` `u32` `[R, G, B, 0]` canvases (direct CPU int8 stem),
+/// avoiding any redundant CPU image resize or allocation.
+pub(super) fn refine_batch_rgb0(
+    words: &[u32],
+    height: usize,
+    width: usize,
+    boxes: &[Letterbox],
+    dets: &mut [Vec<Detection>],
+) {
+    let img_len = height * width;
+    assert_eq!(words.len(), boxes.len() * img_len, "refine_batch_rgb0: word buffer length mismatch");
+    if let ([lb], [ds]) = (boxes, &mut *dets) {
+        refine(&Canvas::rgb0(words, width, lb), ds, true);
+    } else {
+        dets.par_iter_mut()
+            .zip_eq(boxes)
+            .zip_eq(words.par_chunks_exact(img_len))
+            .for_each(|((ds, lb), img_w)| refine(&Canvas::rgb0(img_w, width, lb), ds, false));
+    }
+}
+
+#[cfg(test)]
 fn refine_image(img: &Image, lb: &Letterbox, dets: &mut [Detection]) {
-    if !dets.iter().take(LIMIT).any(|d| d.score >= FLOOR) {
+    refine_image_inner(img, lb, dets, false);
+}
+
+/// Collect the sorted unique resized-window row indices (`0..rh`) sampled by eligible detections in `dets[..LIMIT]`.
+fn collect_required_rows(lb: &Letterbox, dets: &[Detection]) -> (Vec<usize>, Vec<u32>) {
+    let [rw, rh] = lb.resized.map(|v| v as usize);
+    let [pad_x, pad_y] = lb.pad;
+    let pad_yi = pad_y as usize;
+    let bounds = [pad_x, pad_y, pad_x + rw as f32, pad_y + rh as f32];
+    let mut bits = vec![0u64; rh.div_ceil(64)];
+    let mut mark_y = |at: f32| {
+        let v = (at - 0.5).clamp(bounds[1], bounds[3] - 1.);
+        let pos = v as usize;
+        let ry = pos - pad_yi;
+        bits[ry / 64] |= 1u64 << (ry % 64);
+        if v - pos as f32 != 0. && ry + 1 < rh {
+            let ry1 = ry + 1;
+            bits[ry1 / 64] |= 1u64 << (ry1 % 64);
+        }
+    };
+    for d in dets.iter().take(LIMIT) {
+        if !(FLOOR..=1.).contains(&d.score) || !good(d.bbox) {
+            continue;
+        }
+        let b = d.bbox.to_array();
+        let x = std::array::from_fn(|i| b[i].clamp(bounds[i % 2], bounds[i % 2 + 2]));
+        if !good(Xyxy::from_array(x)) {
+            continue;
+        }
+        // Left & right edges (axis == 0) scan ALONG tangential positions on y (perp == 1).
+        let y_span = x[3] - x[1];
+        for r in 0..ALONG {
+            mark_y(x[1] + y_span * (r as f32 + 0.5) / ALONG as f32);
+        }
+        // Top & bottom edges (axis == 1) sample STEPS + 1 normal taps on y.
+        let y_scale = normal(y_span);
+        for (side, sign) in [(1usize, -1.0f32), (3usize, 1.0f32)] {
+            for j in 0..=STEPS {
+                mark_y(x[side] + y_scale * sign * offset(j as i32 - 10));
+            }
+        }
+    }
+    let count: usize = bits.iter().map(|w| w.count_ones() as usize).sum();
+    let mut selected = Vec::with_capacity(count);
+    let mut row_map = vec![u32::MAX; rh];
+    for (wi, &word) in bits.iter().enumerate() {
+        let mut m = word;
+        while m != 0 {
+            let ry = wi * 64 + m.trailing_zeros() as usize;
+            m &= m - 1;
+            row_map[ry] = selected.len() as u32;
+            selected.push(ry);
+        }
+    }
+    (selected, row_map)
+}
+
+fn refine_image_inner(img: &Image, lb: &Letterbox, dets: &mut [Detection], parallel: bool) {
+    if !dets.iter().take(LIMIT).any(|d| (FLOOR..=1.).contains(&d.score) && good(d.bbox)) {
         return;
     }
     // Recreate only the visible pixels. Keep the original canvas coordinates
     // through the two-pixel cutoff, exactly as in validation.
-    let resized;
-    let rgb = if lb.orig == lb.resized {
-        img
-    } else {
-        resized = Letterbox { out: lb.resized, pad: [0.; 2], ..*lb }.apply(img, 114);
-        &resized
-    };
-    refine(&Canvas::rgb(rgb, lb.pad), dets);
+    if lb.orig == lb.resized {
+        refine(&Canvas::rgb(img, lb.pad), dets, parallel);
+        return;
+    }
+    let rh = lb.resized[1] as usize;
+    let integer_pad = lb.pad[0].is_finite()
+        && lb.pad[1].is_finite()
+        && lb.pad[0] >= 0.0
+        && lb.pad[1] >= 0.0
+        && lb.pad[0].fract() == 0.0
+        && lb.pad[1].fract() == 0.0;
+    if integer_pad && rh > 0 {
+        let (selected, row_map) = collect_required_rows(lb, dets);
+        if selected.is_empty() {
+            return;
+        }
+        if selected.len() * 10 < rh * 7 {
+            let compact = lb.apply_selected_rows(img, &selected);
+            refine(&Canvas::sparse_rgb(&compact, &row_map, lb), dets, parallel);
+            return;
+        }
+    }
+    let resized = Letterbox { out: lb.resized, pad: [0.; 2], ..*lb }.apply(img, 114);
+    refine(&Canvas::rgb(&resized, lb.pad), dets, parallel);
 }
 
 /// Validation still has the exact planar input. Keep its boxes in network
 /// coordinates so scoring, samples and COCO export use the same corners.
 pub(super) fn refine_planar(pixels: &[u8], width: usize, meta: &ImageMeta, dets: &mut [Detection]) {
-    refine(&Canvas::planar(pixels, width, meta), dets);
+    refine(&Canvas::planar(pixels, width, meta), dets, false);
 }
 
-fn refine(canvas: &Canvas<'_>, dets: &mut [Detection]) {
-    for (i, d) in dets.iter_mut().take(LIMIT).enumerate() {
-        if let Some(b) = canvas.adjust(d, i) {
-            d.bbox = b;
+fn refine(canvas: &Canvas<'_>, dets: &mut [Detection], parallel: bool) {
+    let limit = dets.len().min(LIMIT);
+    let slice = &mut dets[..limit];
+    let eligible = slice.iter().filter(|d| (FLOOR..=1.).contains(&d.score) && good(d.bbox)).count();
+    if eligible == 0 {
+        return;
+    }
+    if parallel && eligible >= 8 {
+        folo_core::cpu::in_pool(|| {
+            slice.par_iter_mut().enumerate().for_each(|(i, d)| {
+                if let Some(b) = canvas.adjust(d, i) {
+                    d.bbox = b;
+                }
+            });
+        });
+    } else {
+        for (i, d) in slice.iter_mut().enumerate() {
+            if let Some(b) = canvas.adjust(d, i) {
+                d.bbox = b;
+            }
         }
     }
 }
@@ -78,18 +214,31 @@ fn refine(canvas: &Canvas<'_>, dets: &mut [Detection]) {
 #[derive(Clone, Copy)]
 struct Tap {
     index: usize,
-    delta: usize,
+    next: usize,
     fraction: f32,
 }
 
-// A planar or interleaved grid with the real image inside integer bounds.
+#[derive(Clone, Copy)]
+enum Pixels<'a> {
+    PlanarU8 { data: &'a [u8], plane: usize },
+    RgbU8 { data: &'a [u8], origin: usize },
+    SparseRgbU8 { data: &'a [u8], row_map: &'a [u32], pad_x: usize, pad_y: usize },
+    PlanarF32 { data: &'a [f32], plane: usize },
+    Rgb0U32 { data: &'a [u32] },
+}
+
+// A planar, interleaved, sparse-row, or packed-u32 grid with the real image inside integer bounds.
 struct Canvas<'a> {
-    pixels: &'a [u8],
+    pixels: Pixels<'a>,
     row: usize,
-    pixel: usize,
-    channel: usize,
-    origin: usize,
     bounds: [f32; 4],
+}
+
+#[inline(always)]
+fn f32_norm_to_u8_f32(v: f32) -> f32 {
+    // Inline SSE2 float-to-u8-to-f32 (avoids libm `rintf` calls on x86_64 without SSE4.1)
+    // and recovers every `0u8..=255u8` bit-exactly from both `b * (1/255)` and `b / 255`.
+    f32::from((v * 255.0 + 0.5) as u8)
 }
 
 impl<'a> Canvas<'a> {
@@ -97,45 +246,215 @@ impl<'a> Canvas<'a> {
         let [x, y] = meta.pad;
         let [w, h] = std::array::from_fn(|i| (meta.orig_size[i] as f32 * meta.ratio[i]).round());
         Self {
-            pixels,
+            pixels: Pixels::PlanarU8 { data: pixels, plane: pixels.len() / 3 },
             row: width,
-            pixel: 1,
-            channel: pixels.len() / 3,
-            origin: 0,
             bounds: [x, y, x + w, y + h],
         }
     }
 
+    fn planar_f32(pixels: &'a [f32], height: usize, width: usize, lb: &Letterbox) -> Self {
+        let [x, y] = lb.pad;
+        let [w, h] = lb.resized.map(|v| v as f32);
+        Self {
+            pixels: Pixels::PlanarF32 { data: pixels, plane: height * width },
+            row: width,
+            bounds: [x, y, x + w, y + h],
+        }
+    }
+
+    fn rgb0(words: &'a [u32], width: usize, lb: &Letterbox) -> Self {
+        let [x, y] = lb.pad;
+        let [w, h] = lb.resized.map(|v| v as f32);
+        Self { pixels: Pixels::Rgb0U32 { data: words }, row: width, bounds: [x, y, x + w, y + h] }
+    }
+
     fn rgb(img: &'a Image, [x, y]: [f32; 2]) -> Self {
         Self {
-            pixels: &img.data,
+            pixels: Pixels::RgbU8 {
+                data: &img.data,
+                origin: (y as usize * img.width as usize + x as usize) * 3,
+            },
             row: img.width as usize * 3,
-            pixel: 3,
-            channel: 1,
-            origin: (y as usize * img.width as usize + x as usize) * 3,
             bounds: [x, y, x + img.width as f32, y + img.height as f32],
         }
     }
 
+    fn sparse_rgb(data: &'a [u8], row_map: &'a [u32], lb: &Letterbox) -> Self {
+        let [x, y] = lb.pad;
+        let [rw, rh] = lb.resized;
+        Self {
+            pixels: Pixels::SparseRgbU8 { data, row_map, pad_x: x as usize, pad_y: y as usize },
+            row: rw as usize * 3,
+            bounds: [x, y, x + rw as f32, y + rh as f32],
+        }
+    }
+
+    #[inline(always)]
     fn tap(&self, at: f32, axis: usize) -> Tap {
         // Clamp to the real image, even in a padded canvas. At the
         // final pixel the second tap has zero weight and can alias it.
         let v = (at - 0.5).clamp(self.bounds[axis], self.bounds[axis + 2] - 1.);
         let pos = v as usize;
         let fraction = v - pos as f32;
-        let stride = if axis == 0 { self.pixel } else { self.row };
-        Tap { index: pos * stride, delta: if fraction == 0. { 0 } else { stride }, fraction }
+        match self.pixels {
+            Pixels::SparseRgbU8 { row_map, pad_x, pad_y, .. } => {
+                if axis == 0 {
+                    let index = (pos - pad_x) * 3;
+                    Tap { index, next: if fraction == 0. { index } else { index + 3 }, fraction }
+                } else {
+                    let ry = pos - pad_y;
+                    let index = row_map[ry] as usize * self.row;
+                    let next = if fraction == 0. { index } else { row_map[ry + 1] as usize * self.row };
+                    Tap { index, next, fraction }
+                }
+            }
+            Pixels::RgbU8 { .. } => {
+                let stride = if axis == 0 { 3 } else { self.row };
+                let index = pos * stride;
+                Tap { index, next: if fraction == 0. { index } else { index + stride }, fraction }
+            }
+            Pixels::PlanarU8 { .. } | Pixels::PlanarF32 { .. } | Pixels::Rgb0U32 { .. } => {
+                let stride = if axis == 0 { 1 } else { self.row };
+                let index = pos * stride;
+                Tap { index, next: if fraction == 0. { index } else { index + stride }, fraction }
+            }
+        }
     }
 
+    #[cfg(test)]
+    #[inline(always)]
     fn sample(&self, x: Tap, y: Tap) -> [f32; 3] {
-        let index = y.index + x.index - self.origin;
-        let (dx, dy) = (x.delta, y.delta);
         let (u, v) = (x.fraction, y.fraction);
-        std::array::from_fn(|k| {
-            let p = index + k * self.channel;
-            let lerp = |n: usize| (1. - u) * f32::from(self.pixels[n]) + u * f32::from(self.pixels[n + dx]);
-            (1. - v) * lerp(p) + v * lerp(p + dy)
-        })
+        let (iu, iv) = (1. - u, 1. - v);
+        match self.pixels {
+            Pixels::PlanarU8 { data, plane } => {
+                let (i00, i10, i01, i11) =
+                    (y.index + x.index, y.index + x.next, y.next + x.index, y.next + x.next);
+                std::array::from_fn(|k| {
+                    let off = k * plane;
+                    let r0 = iu * f32::from(data[off + i00]) + u * f32::from(data[off + i10]);
+                    let r1 = iu * f32::from(data[off + i01]) + u * f32::from(data[off + i11]);
+                    iv * r0 + v * r1
+                })
+            }
+            Pixels::RgbU8 { data, origin } => {
+                let i00 = y.index + x.index - origin;
+                let i10 = y.index + x.next - origin;
+                let i01 = y.next + x.index - origin;
+                let i11 = y.next + x.next - origin;
+                std::array::from_fn(|k| {
+                    let r0 = iu * f32::from(data[i00 + k]) + u * f32::from(data[i10 + k]);
+                    let r1 = iu * f32::from(data[i01 + k]) + u * f32::from(data[i11 + k]);
+                    iv * r0 + v * r1
+                })
+            }
+            Pixels::SparseRgbU8 { data, .. } => {
+                let (i00, i10, i01, i11) =
+                    (y.index + x.index, y.index + x.next, y.next + x.index, y.next + x.next);
+                std::array::from_fn(|k| {
+                    let r0 = iu * f32::from(data[i00 + k]) + u * f32::from(data[i10 + k]);
+                    let r1 = iu * f32::from(data[i01 + k]) + u * f32::from(data[i11 + k]);
+                    iv * r0 + v * r1
+                })
+            }
+            Pixels::PlanarF32 { data, plane } => {
+                let (i00, i10, i01, i11) =
+                    (y.index + x.index, y.index + x.next, y.next + x.index, y.next + x.next);
+                std::array::from_fn(|k| {
+                    let off = k * plane;
+                    let r0 =
+                        iu * f32_norm_to_u8_f32(data[off + i00]) + u * f32_norm_to_u8_f32(data[off + i10]);
+                    let r1 =
+                        iu * f32_norm_to_u8_f32(data[off + i01]) + u * f32_norm_to_u8_f32(data[off + i11]);
+                    iv * r0 + v * r1
+                })
+            }
+            Pixels::Rgb0U32 { data } => {
+                let p00 = data[y.index + x.index].to_le_bytes();
+                let p10 = data[y.index + x.next].to_le_bytes();
+                let p01 = data[y.next + x.index].to_le_bytes();
+                let p11 = data[y.next + x.next].to_le_bytes();
+                std::array::from_fn(|k| {
+                    let r0 = iu * f32::from(p00[k]) + u * f32::from(p10[k]);
+                    let r1 = iu * f32::from(p01[k]) + u * f32::from(p11[k]);
+                    iv * r0 + v * r1
+                })
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn sample_row(&self, taps: &[Tap; STEPS + 1], along: Tap, axis: usize) -> [[f32; 3]; STEPS + 1] {
+        match self.pixels {
+            Pixels::PlanarU8 { data, plane } => taps.map(|t| {
+                let (x, y) = if axis == 0 { (t, along) } else { (along, t) };
+                let (u, v) = (x.fraction, y.fraction);
+                let (iu, iv) = (1. - u, 1. - v);
+                let (i00, i10, i01, i11) =
+                    (y.index + x.index, y.index + x.next, y.next + x.index, y.next + x.next);
+                std::array::from_fn(|k| {
+                    let off = k * plane;
+                    let r0 = iu * f32::from(data[off + i00]) + u * f32::from(data[off + i10]);
+                    let r1 = iu * f32::from(data[off + i01]) + u * f32::from(data[off + i11]);
+                    iv * r0 + v * r1
+                })
+            }),
+            Pixels::RgbU8 { data, origin } => taps.map(|t| {
+                let (x, y) = if axis == 0 { (t, along) } else { (along, t) };
+                let (u, v) = (x.fraction, y.fraction);
+                let (iu, iv) = (1. - u, 1. - v);
+                let i00 = y.index + x.index - origin;
+                let i10 = y.index + x.next - origin;
+                let i01 = y.next + x.index - origin;
+                let i11 = y.next + x.next - origin;
+                std::array::from_fn(|k| {
+                    let r0 = iu * f32::from(data[i00 + k]) + u * f32::from(data[i10 + k]);
+                    let r1 = iu * f32::from(data[i01 + k]) + u * f32::from(data[i11 + k]);
+                    iv * r0 + v * r1
+                })
+            }),
+            Pixels::SparseRgbU8 { data, .. } => taps.map(|t| {
+                let (x, y) = if axis == 0 { (t, along) } else { (along, t) };
+                let (u, v) = (x.fraction, y.fraction);
+                let (iu, iv) = (1. - u, 1. - v);
+                let (i00, i10, i01, i11) =
+                    (y.index + x.index, y.index + x.next, y.next + x.index, y.next + x.next);
+                std::array::from_fn(|k| {
+                    let r0 = iu * f32::from(data[i00 + k]) + u * f32::from(data[i10 + k]);
+                    let r1 = iu * f32::from(data[i01 + k]) + u * f32::from(data[i11 + k]);
+                    iv * r0 + v * r1
+                })
+            }),
+            Pixels::PlanarF32 { data, plane } => taps.map(|t| {
+                let (x, y) = if axis == 0 { (t, along) } else { (along, t) };
+                let (u, v) = (x.fraction, y.fraction);
+                let (iu, iv) = (1. - u, 1. - v);
+                let (i00, i10, i01, i11) =
+                    (y.index + x.index, y.index + x.next, y.next + x.index, y.next + x.next);
+                std::array::from_fn(|k| {
+                    let off = k * plane;
+                    let r0 =
+                        iu * f32_norm_to_u8_f32(data[off + i00]) + u * f32_norm_to_u8_f32(data[off + i10]);
+                    let r1 =
+                        iu * f32_norm_to_u8_f32(data[off + i01]) + u * f32_norm_to_u8_f32(data[off + i11]);
+                    iv * r0 + v * r1
+                })
+            }),
+            Pixels::Rgb0U32 { data } => taps.map(|t| {
+                let (x, y) = if axis == 0 { (t, along) } else { (along, t) };
+                let (u, v) = (x.fraction, y.fraction);
+                let (iu, iv) = (1. - u, 1. - v);
+                let p00 = data[y.index + x.index].to_le_bytes();
+                let p10 = data[y.index + x.next].to_le_bytes();
+                let p01 = data[y.next + x.index].to_le_bytes();
+                let p11 = data[y.next + x.next].to_le_bytes();
+                std::array::from_fn(|k| {
+                    let r0 = iu * f32::from(p00[k]) + u * f32::from(p10[k]);
+                    let r1 = iu * f32::from(p01[k]) + u * f32::from(p11[k]);
+                    iv * r0 + v * r1
+                })
+            }),
+        }
     }
 
     fn adjust(&self, d: &Detection, rank: usize) -> Option<Xyxy> {
@@ -215,8 +534,7 @@ fn features(img: &Canvas<'_>, d: &Detection, side: usize, rank: usize) -> [f32; 
         let at = b[perp] + span * (r as f32 + 0.5) / ALONG as f32;
         let along = img.tap(at, perp);
         // Interpolate along x first on both orientations.
-        let row =
-            if axis == 0 { taps.map(|x| img.sample(x, along)) } else { taps.map(|y| img.sample(along, y)) };
+        let row = img.sample_row(&taps, along, axis);
         let mut diff = [0f32; STEPS];
         let mut color = [0f32; STEPS];
         let mut total = 0.;
@@ -280,8 +598,137 @@ fn good(b: Xyxy) -> bool {
     b.width() >= 2. && b.height() >= 2. && b.to_array().iter().all(|x| x.is_finite())
 }
 
-// One read and conversion per coefficient for all four sides.
-fn project<const WIDTH: usize, const OUTPUT: usize>(
+#[cfg(target_arch = "x86_64")]
+mod simd {
+    use std::arch::x86_64::*;
+
+    #[target_feature(enable = "avx2,fma")]
+    #[inline]
+    unsafe fn load_i8x8_as_f32(ptr: *const i8) -> __m256 {
+        let v8 = unsafe { _mm_loadl_epi64(ptr.cast::<__m128i>()) };
+        _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(v8))
+    }
+
+    /// Vectorised `x / (1 + exp(-x))` on eight lanes (AVX2 + FMA, degree-5 minimax exp + NR reciprocal,
+    /// max rel err <= 5e-7).
+    #[target_feature(enable = "avx2,fma")]
+    #[inline]
+    unsafe fn silu8_fma(x: __m256) -> __m256 {
+        const LOG2E: f32 = std::f32::consts::LOG2_E;
+        const LN2_HI: f32 = 0.693_359_4;
+        const LN2_LO: f32 = -2.121_944_4e-4;
+        const EXP5: [f32; 5] = [9.999_997e-1, 4.999_915e-1, 1.666_763_6e-1, 4.189_795_3e-2, 8.290_312e-3];
+        const EXP_MAGIC: f32 = 12_582_912.0;
+        const EXP_MAGIC_BITS: i32 = 0x4B40_0000;
+        const RECIP_MAGIC: i32 = 0x7EF3_11C3u32 as i32;
+
+        let one = _mm256_set1_ps(1.0);
+        let zero = _mm256_setzero_ps();
+        let magic = _mm256_set1_ps(EXP_MAGIC);
+        let abs_x = _mm256_andnot_ps(_mm256_set1_ps(-0.0), x);
+        let t = _mm256_max_ps(_mm256_sub_ps(zero, abs_x), _mm256_set1_ps(-104.0));
+        let z = _mm256_fmadd_ps(t, _mm256_set1_ps(LOG2E), magic);
+        let n = _mm256_sub_ps(z, magic);
+        let r = _mm256_fnmadd_ps(n, _mm256_set1_ps(LN2_LO), _mm256_fnmadd_ps(n, _mm256_set1_ps(LN2_HI), t));
+        let mut p = _mm256_set1_ps(EXP5[4]);
+        p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(EXP5[3]));
+        p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(EXP5[2]));
+        p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(EXP5[1]));
+        p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(EXP5[0]));
+        let y = _mm256_fmadd_ps(p, r, one);
+        let ni = _mm256_sub_epi32(_mm256_castps_si256(z), _mm256_set1_epi32(EXP_MAGIC_BITS));
+        let n1 = _mm256_srai_epi32::<1>(ni);
+        let n2 = _mm256_sub_epi32(ni, n1);
+        let bias = _mm256_set1_epi32(127);
+        let s1 = _mm256_castsi256_ps(_mm256_slli_epi32::<23>(_mm256_add_epi32(n1, bias)));
+        let s2 = _mm256_castsi256_ps(_mm256_slli_epi32::<23>(_mm256_add_epi32(n2, bias)));
+        let e = _mm256_mul_ps(_mm256_mul_ps(y, s1), s2);
+        let d = _mm256_add_ps(one, e);
+        let r0 =
+            _mm256_castsi256_ps(_mm256_sub_epi32(_mm256_set1_epi32(RECIP_MAGIC), _mm256_castps_si256(d)));
+        let e0 = _mm256_fnmadd_ps(d, r0, one);
+        let u = _mm256_fmadd_ps(r0, e0, r0);
+        let e2 = _mm256_mul_ps(e0, e0);
+        let rec = _mm256_fmadd_ps(u, _mm256_fmadd_ps(e2, e2, e2), u);
+        let ge0 = _mm256_cmp_ps::<_CMP_GE_OQ>(x, zero);
+        let sig = _mm256_blendv_ps(_mm256_mul_ps(e, rec), rec, ge0);
+        _mm256_mul_ps(x, sig)
+    }
+
+    /// AVX2+FMA `4 × WIDTH × OUTPUT` `i8 -> f32` GEMM + scale/bias + SiLU for `OUTPUT` divisible by 24.
+    /// Tiles 24 output columns across all 4 sides simultaneously (12 YMM accumulators, zero stack spills,
+    /// widening each `i8` weight once across all 4 sides).
+    #[target_feature(enable = "avx2,fma")]
+    pub(super) unsafe fn project_avx2_fma<const WIDTH: usize, const OUTPUT: usize>(
+        x: &[[f32; WIDTH]; 4],
+        matrix: &[[i8; OUTPUT]; WIDTH],
+        scale: &[f32; OUTPUT],
+        bias: &[f32; OUTPUT],
+    ) -> [[f32; OUTPUT]; 4] {
+        debug_assert!(OUTPUT.is_multiple_of(24));
+        let mut y = [[0f32; OUTPUT]; 4];
+        let mut j0 = 0usize;
+        while j0 < OUTPUT {
+            let mut a00 = _mm256_setzero_ps();
+            let mut a01 = _mm256_setzero_ps();
+            let mut a02 = _mm256_setzero_ps();
+            let mut a10 = _mm256_setzero_ps();
+            let mut a11 = _mm256_setzero_ps();
+            let mut a12 = _mm256_setzero_ps();
+            let mut a20 = _mm256_setzero_ps();
+            let mut a21 = _mm256_setzero_ps();
+            let mut a22 = _mm256_setzero_ps();
+            let mut a30 = _mm256_setzero_ps();
+            let mut a31 = _mm256_setzero_ps();
+            let mut a32 = _mm256_setzero_ps();
+            for (k, row) in matrix.iter().enumerate() {
+                let rp = unsafe { row.as_ptr().add(j0) };
+                let w0 = unsafe { load_i8x8_as_f32(rp) };
+                let w1 = unsafe { load_i8x8_as_f32(rp.add(8)) };
+                let w2 = unsafe { load_i8x8_as_f32(rp.add(16)) };
+                let x0 = _mm256_set1_ps(x[0][k]);
+                a00 = _mm256_fmadd_ps(x0, w0, a00);
+                a01 = _mm256_fmadd_ps(x0, w1, a01);
+                a02 = _mm256_fmadd_ps(x0, w2, a02);
+                let x1 = _mm256_set1_ps(x[1][k]);
+                a10 = _mm256_fmadd_ps(x1, w0, a10);
+                a11 = _mm256_fmadd_ps(x1, w1, a11);
+                a12 = _mm256_fmadd_ps(x1, w2, a12);
+                let x2 = _mm256_set1_ps(x[2][k]);
+                a20 = _mm256_fmadd_ps(x2, w0, a20);
+                a21 = _mm256_fmadd_ps(x2, w1, a21);
+                a22 = _mm256_fmadd_ps(x2, w2, a22);
+                let x3 = _mm256_set1_ps(x[3][k]);
+                a30 = _mm256_fmadd_ps(x3, w0, a30);
+                a31 = _mm256_fmadd_ps(x3, w1, a31);
+                a32 = _mm256_fmadd_ps(x3, w2, a32);
+            }
+            let sc = [
+                unsafe { _mm256_loadu_ps(scale.as_ptr().add(j0)) },
+                unsafe { _mm256_loadu_ps(scale.as_ptr().add(j0 + 8)) },
+                unsafe { _mm256_loadu_ps(scale.as_ptr().add(j0 + 16)) },
+            ];
+            let bi = [
+                unsafe { _mm256_loadu_ps(bias.as_ptr().add(j0)) },
+                unsafe { _mm256_loadu_ps(bias.as_ptr().add(j0 + 8)) },
+                unsafe { _mm256_loadu_ps(bias.as_ptr().add(j0 + 16)) },
+            ];
+            let accs = [[a00, a01, a02], [a10, a11, a12], [a20, a21, a22], [a30, a31, a32]];
+            for (side, cols) in accs.into_iter().enumerate() {
+                let dst = unsafe { y[side].as_mut_ptr().add(j0) };
+                for (t, acc) in cols.into_iter().enumerate() {
+                    let act = unsafe { silu8_fma(_mm256_fmadd_ps(acc, sc[t], bi[t])) };
+                    unsafe { _mm256_storeu_ps(dst.add(t * 8), act) };
+                }
+            }
+            j0 += 24;
+        }
+        y
+    }
+}
+
+// One read and conversion per coefficient for all four sides (scalar fallback & reference).
+fn project_scalar<const WIDTH: usize, const OUTPUT: usize>(
     x: &[[f32; WIDTH]; 4],
     matrix: &[[i8; OUTPUT]; WIDTH],
     scale: &[f32; OUTPUT],
@@ -302,6 +749,23 @@ fn project<const WIDTH: usize, const OUTPUT: usize>(
             a / (1.0 + (-a).exp())
         })
     })
+}
+
+fn project<const WIDTH: usize, const OUTPUT: usize>(
+    x: &[[f32; WIDTH]; 4],
+    matrix: &[[i8; OUTPUT]; WIDTH],
+    scale: &[f32; OUTPUT],
+    bias: &[f32; OUTPUT],
+) -> [[f32; OUTPUT]; 4] {
+    #[cfg(target_arch = "x86_64")]
+    if OUTPUT.is_multiple_of(24)
+        && std::is_x86_feature_detected!("avx2")
+        && std::is_x86_feature_detected!("fma")
+    {
+        // SAFETY: `OUTPUT` is a multiple of 24 and AVX2+FMA were checked above.
+        return unsafe { simd::project_avx2_fma(x, matrix, scale, bias) };
+    }
+    project_scalar(x, matrix, scale, bias)
 }
 
 // The second layer sees this side, its opposite and the mean of the two

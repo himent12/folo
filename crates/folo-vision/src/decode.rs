@@ -4,6 +4,8 @@
 //! `[A, num_classes]` pre-sigmoid logits. Anchors are ordered level by level (row-major within each level), matching
 //! [`make_anchors`].
 
+use std::sync::{Arc, Mutex, OnceLock};
+
 use crate::boxes::Xyxy;
 use rayon::prelude::*;
 
@@ -34,6 +36,8 @@ pub struct Anchors {
     pub levels: Vec<AnchorLevel>,
     /// Input pixels removed from each side of a predicted box before suppression.
     pub dfl_margin: u32,
+    /// Uniform grid cell offset when constructed by [`make_anchors`]; `None` for custom anchor tables.
+    pub uniform_grid: Option<f32>,
 }
 
 impl Anchors {
@@ -58,23 +62,117 @@ impl Anchors {
     pub fn points_px(&self) -> Vec<[f32; 2]> {
         (0..self.len()).map(|i| self.point_px(i)).collect()
     }
+
+    /// Returns `Some(offset)` when this table was built by [`make_anchors`] and its O(1) structural metadata
+    /// and level boundary anchors still match a uniform grid; returns `None` for custom or mutated tables.
+    pub(crate) fn is_uniform_grid(&self) -> Option<f32> {
+        let offset = self.uniform_grid?;
+        if !offset.is_finite() || self.levels.is_empty() || self.points.len() != self.strides.len() {
+            return None;
+        }
+        let mut expected_start = 0usize;
+        for l in &self.levels {
+            if l.start != expected_start || l.stride == 0 || l.height == 0 || l.width == 0 {
+                return None;
+            }
+            let hw = l.height.checked_mul(l.width)?;
+            let end = expected_start.checked_add(hw)?;
+            if end > self.points.len() {
+                return None;
+            }
+            let sf = l.stride as f32;
+            let last = end - 1;
+            let want_first = [offset, offset];
+            let want_last = [(l.width - 1) as f32 + offset, (l.height - 1) as f32 + offset];
+            if self.points[l.start] != want_first
+                || self.points[last] != want_last
+                || self.strides[l.start] != sf
+                || self.strides[last] != sf
+            {
+                return None;
+            }
+            expected_start = end;
+        }
+        (expected_start == self.points.len()).then_some(offset)
+    }
 }
 
-/// Anchor points for an `imgsz_h x imgsz_w` input and the given strides (Ultralytics `make_anchors`).
-pub fn make_anchors(imgsz_h: u32, imgsz_w: u32, strides: &[u32], offset: f32) -> Anchors {
-    let mut a = Anchors::default();
+const ANCHOR_CACHE_CAP: usize = 16;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct AnchorCacheKey {
+    h: u32,
+    w: u32,
+    offset_bits: u32,
+    n_strides: u8,
+    strides: [u32; 4],
+}
+
+type AnchorCacheEntry = (AnchorCacheKey, Arc<Anchors>);
+
+fn anchor_cache() -> &'static Mutex<Vec<AnchorCacheEntry>> {
+    static CACHE: OnceLock<Mutex<Vec<AnchorCacheEntry>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(Vec::with_capacity(ANCHOR_CACHE_CAP)))
+}
+
+fn build_anchors_uncached(imgsz_h: u32, imgsz_w: u32, strides: &[u32], offset: f32) -> Anchors {
+    let mut total = 0usize;
     for &s in strides {
         assert!(s > 0, "make_anchors: zero stride");
+        total += imgsz_h.div_ceil(s) as usize * imgsz_w.div_ceil(s) as usize;
+    }
+    let mut a = Anchors {
+        points: Vec::with_capacity(total),
+        strides: Vec::with_capacity(total),
+        levels: Vec::with_capacity(strides.len()),
+        dfl_margin: 0,
+        uniform_grid: Some(offset),
+    };
+    for &s in strides {
         let (h, w) = (imgsz_h.div_ceil(s) as usize, imgsz_w.div_ceil(s) as usize);
         a.levels.push(AnchorLevel { stride: s, height: h, width: w, start: a.points.len() });
+        let sf = s as f32;
         for y in 0..h {
+            let fy = y as f32 + offset;
             for x in 0..w {
-                a.points.push([x as f32 + offset, y as f32 + offset]);
-                a.strides.push(s as f32);
+                a.points.push([x as f32 + offset, fy]);
+                a.strides.push(sf);
             }
         }
     }
     a
+}
+
+/// Anchor points for an `imgsz_h x imgsz_w` input and the given strides (Ultralytics `make_anchors`).
+pub fn make_anchors(imgsz_h: u32, imgsz_w: u32, strides: &[u32], offset: f32) -> Anchors {
+    if strides.len() <= 4 && !strides.is_empty() && strides.iter().all(|&s| s > 0) {
+        let mut padded = [0u32; 4];
+        padded[..strides.len()].copy_from_slice(strides);
+        let key = AnchorCacheKey {
+            h: imgsz_h,
+            w: imgsz_w,
+            offset_bits: offset.to_bits(),
+            n_strides: strides.len() as u8,
+            strides: padded,
+        };
+        if let Some(hit) = {
+            let guard = anchor_cache().lock().unwrap_or_else(|p| p.into_inner());
+            guard.iter().find(|(k, _)| *k == key).map(|(_, v)| Arc::clone(v))
+        } {
+            return (*hit).clone();
+        }
+        let built = build_anchors_uncached(imgsz_h, imgsz_w, strides, offset);
+        let cached = Arc::new(built.clone());
+        let mut guard = anchor_cache().lock().unwrap_or_else(|p| p.into_inner());
+        if !guard.iter().any(|(k, _)| *k == key) {
+            if guard.len() >= ANCHOR_CACHE_CAP {
+                guard.remove(0);
+            }
+            guard.push((key, cached));
+        }
+        return built;
+    }
+    build_anchors_uncached(imgsz_h, imgsz_w, strides, offset)
 }
 
 /// 2×8 AVX2 fast path for `reg_max == 16` DFL softmax statistics (degree-5 minimax `exp`, no libm calls).
@@ -420,6 +518,26 @@ mod tests {
         assert_eq!((r.len(), r.levels[2], r.point_px(4820)), (5040, l2, [16.0, 48.0]));
         let c = make_anchors(100, 50, &[32], 0.5);
         assert_eq!((c.levels[0].height, c.levels[0].width), (4, 2));
+        assert_eq!(a.uniform_grid, Some(0.5));
+        assert_eq!(a.is_uniform_grid(), Some(0.5));
+        // Repeated call hits cache and matches uncached build bit for bit.
+        assert_eq!(
+            make_anchors(640, 640, &[8, 16, 32], 0.5),
+            build_anchors_uncached(640, 640, &[8, 16, 32], 0.5)
+        );
+        // Mutating boundary point invalidates uniform-grid fast key.
+        let mut mutated = make_anchors(64, 64, &[8, 16], 0.5);
+        mutated.points[0] = [0.25, 0.5];
+        assert_eq!(mutated.is_uniform_grid(), None);
+        // Custom manually constructed Anchors defaults to uniform_grid: None.
+        let custom = Anchors {
+            points: a.points.clone(),
+            strides: a.strides.clone(),
+            levels: a.levels.clone(),
+            dfl_margin: 0,
+            uniform_grid: None,
+        };
+        assert_eq!(custom.is_uniform_grid(), None);
     }
 
     #[test]

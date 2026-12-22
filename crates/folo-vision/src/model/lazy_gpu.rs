@@ -98,9 +98,44 @@ fn build_decode_consts(anchors: &Anchors, rm: usize) -> Vec<f32> {
     consts
 }
 
-fn decode_consts_key(dev: Device, anchors: &Anchors, rm: usize) -> Vec<u64> {
+const UNIFORM_KEY_MAX_LEVELS: usize = 6;
+
+pub(crate) enum DecodeConstsKey {
+    /// Stack-allocated O(1) structural key for uniform [`make_anchors`] grids (`<= 6` levels; 10 words for 3 levels).
+    Uniform { words: [u64; 4 + 2 * UNIFORM_KEY_MAX_LEVELS], len: usize },
+    /// Full point-and-stride key for custom non-uniform [`Anchors`] tables.
+    Full(Vec<u64>),
+}
+
+impl DecodeConstsKey {
+    #[inline]
+    pub(crate) fn as_slice(&self) -> &[u64] {
+        match self {
+            Self::Uniform { words, len } => &words[..*len],
+            Self::Full(v) => v.as_slice(),
+        }
+    }
+}
+
+pub(crate) fn decode_consts_key(dev: Device, anchors: &Anchors, rm: usize) -> DecodeConstsKey {
+    if let Some(offset) = anchors.is_uniform_grid()
+        && anchors.levels.len() <= UNIFORM_KEY_MAX_LEVELS
+    {
+        let mut words = [0u64; 4 + 2 * UNIFORM_KEY_MAX_LEVELS];
+        // LSB = 0 tags a uniform structural key, disjoint from full custom keys (LSB = 1).
+        words[0] = device_cache_key(dev) << 1;
+        words[1] = rm as u64;
+        words[2] = anchors.len() as u64;
+        words[3] = offset.to_bits() as u64;
+        for (i, l) in anchors.levels.iter().enumerate() {
+            words[4 + 2 * i] = ((l.height as u64) << 32) | (l.width as u64);
+            words[4 + 2 * i + 1] = ((l.start as u64) << 32) | (l.stride as u64);
+        }
+        return DecodeConstsKey::Uniform { words, len: 4 + 2 * anchors.levels.len() };
+    }
     let mut key = Vec::with_capacity(3 + anchors.levels.len() * 2 + anchors.points.len() * 2);
-    key.push(device_cache_key(dev));
+    // LSB = 1 tags a custom full-point key so it can never collide with a uniform structural key.
+    key.push((device_cache_key(dev) << 1) | 1);
     key.push(rm as u64);
     key.push(anchors.len() as u64);
     for l in &anchors.levels {
@@ -111,7 +146,7 @@ fn decode_consts_key(dev: Device, anchors: &Anchors, rm: usize) -> Vec<u64> {
         key.push(((p[0].to_bits() as u64) << 32) | (p[1].to_bits() as u64));
         key.push(s.to_bits() as u64);
     }
-    key
+    DecodeConstsKey::Full(key)
 }
 
 /// Cached `[3 * A + reg_max]` decode-constants tensor (`anchor_x, anchor_y, stride, 0..reg_max`) on `dev`,
@@ -127,7 +162,7 @@ pub(crate) fn device_decode_consts(dev: Device, anchors: &Anchors, rm: usize) ->
         return build();
     };
     let key = decode_consts_key(dev, anchors, rm);
-    let cached = ctx.cached_static_value(DECODE_CONSTS_NS, &key, DECODE_CONSTS_CACHE_CAP, build)?;
+    let cached = ctx.cached_static_value(DECODE_CONSTS_NS, key.as_slice(), DECODE_CONSTS_CACHE_CAP, build)?;
     Ok((*cached).clone())
 }
 
@@ -507,4 +542,58 @@ fn unpack_site_stats(
         })?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::decode::make_anchors;
+
+    #[test]
+    fn decode_consts_key_uses_o1_stack_key_for_uniform_grids_and_distinguishes_custom_anchors() {
+        let dev = Device::Gpu(0);
+        let a640 = make_anchors(640, 640, &[8, 16, 32], 0.5);
+        let k1 = decode_consts_key(dev, &a640, 16);
+        let k2 = decode_consts_key(dev, &make_anchors(640, 640, &[8, 16, 32], 0.5), 16);
+        assert!(matches!(k1, DecodeConstsKey::Uniform { len: 10, .. }));
+        assert_eq!(k1.as_slice(), k2.as_slice());
+
+        // Different offset, reg_max, resolution, or device must produce distinct keys.
+        let k_off = decode_consts_key(dev, &make_anchors(640, 640, &[8, 16, 32], 0.0), 16);
+        let k_rm = decode_consts_key(dev, &a640, 8);
+        let k_rect = decode_consts_key(dev, &make_anchors(384, 640, &[8, 16, 32], 0.5), 16);
+        let k_dev = decode_consts_key(Device::Gpu(1), &a640, 16);
+        for other in [&k_off, &k_rm, &k_rect, &k_dev] {
+            assert!(matches!(other, DecodeConstsKey::Uniform { .. }));
+            assert_ne!(k1.as_slice(), other.as_slice());
+        }
+
+        // Custom non-uniform Anchors with identical level metadata must fall back to full point hashing
+        // and distinguish modified points from both the uniform grid and each other.
+        let a_small = make_anchors(64, 64, &[8, 16], 0.5);
+        let k_unif = decode_consts_key(dev, &a_small, 16);
+        let mut custom_a = Anchors {
+            points: a_small.points.clone(),
+            strides: a_small.strides.clone(),
+            levels: a_small.levels.clone(),
+            dfl_margin: 0,
+            uniform_grid: None,
+        };
+        let mut custom_b = custom_a.clone();
+        custom_a.points[5][0] += 0.25;
+        custom_b.points[5][0] += 0.75;
+        let kc_a = decode_consts_key(dev, &custom_a, 16);
+        let kc_b = decode_consts_key(dev, &custom_b, 16);
+        assert!(matches!(kc_a, DecodeConstsKey::Full(_)));
+        assert!(matches!(kc_b, DecodeConstsKey::Full(_)));
+        assert_ne!(k_unif.as_slice(), kc_a.as_slice());
+        assert_ne!(kc_a.as_slice(), kc_b.as_slice());
+
+        // Even if someone mutates a boundary point on a `make_anchors` table, it falls back cleanly.
+        let mut mutated = a_small.clone();
+        mutated.points[0][0] = 1.25;
+        let k_mut = decode_consts_key(dev, &mutated, 16);
+        assert!(matches!(k_mut, DecodeConstsKey::Full(_)));
+        assert_ne!(k_unif.as_slice(), k_mut.as_slice());
+    }
 }

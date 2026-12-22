@@ -240,6 +240,7 @@ fn resolve_owners<'a>(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[inline]
 fn for_exclusive_members(
     kp: usize,
     k: usize,
@@ -254,13 +255,13 @@ fn for_exclusive_members(
         return;
     }
     let ba = b.area();
-    for j in members.of(kp, k) {
+    members.for_each(kp, k, |j| {
         let c = &boxes[j];
         let member = j == k || (c.is_finite() && overlap(&b, ba, c) >= ELC_IOU);
         if member && scores[j].is_finite() && scores[j] > 0.0 {
             f(j, scores[j] as f64);
         }
-    }
+    });
 }
 
 /// Consensus scores of `kept` (`s'_k = s_k · min(M_k / s_k, R)^0.5 / R^0.5`).
@@ -406,53 +407,131 @@ fn dfl_repulse_scores_impl(
     (kept, boxes, repulse_boxes, scores, classes, owner, nms_iou, entropy, stride): RepulseArgs<'_>,
     rule: ScoreRule,
 ) -> Vec<f32> {
-    assert_eq!(repulse_boxes.len(), kept.len(), "dfl_repulse_scores: repulse_boxes length mismatch");
-    assert_eq!(scores.len(), boxes.len(), "dfl_repulse_scores: boxes/scores length mismatch");
-    assert_eq!(classes.len(), boxes.len(), "dfl_repulse_scores: boxes/classes length mismatch");
-    let owners =
-        resolve_owners("dfl_repulse_scores", kept, boxes, scores, classes, false, owner, nms_iou, true);
-    let grouped = Members::new(kept, classes, false, &owners);
-    let n_kept = kept.len();
-    let (mut z, mut valid) = (vec![0.0f64; n_kept], vec![false; n_kept]);
-    for (kp, &k) in kept.iter().enumerate() {
-        if !scores[k].is_finite() || scores[k] <= 0.0 {
-            continue;
-        }
-        valid[kp] = true;
-        let (s, st_k) = (scores[k] as f64, stride.map_or(0.0, |f| f(k)));
-        let (sq, st_k_valid) = (s * s.sqrt(), st_k.is_finite() && st_k > 0.0);
-        let (mut mass_q, mut ent_sum, mut ent_mass, mut cross_mass, mut stride_mass) =
-            (0f64, 0f64, 0f64, 0f64, 0f64);
-        for_exclusive_members(kp, k, boxes, scores, &grouped, |j, sj| {
-            mass_q += sj * sj.sqrt();
-            if let Some(ent_fn) = entropy {
-                let h = ent_fn(j) as f64;
-                if h.is_finite() && h >= 0.0 {
-                    ent_sum += sj * h;
-                    ent_mass += sj;
-                }
-            }
-            if let Some(st_fn) = stride {
-                let st_j = st_fn(j);
-                if st_j.is_finite() && st_j > 0.0 {
-                    if st_k_valid && st_j != st_k {
-                        cross_mass += sj;
-                    }
-                    stride_mass += sj;
-                }
-            }
-        });
-        let ratio = if sq > 0.0 { (mass_q / sq).clamp(1.0, ELC_CAP) } else { 1.0 };
-        let mut zk = logit_clamped(s) + DFL_REPULSE_ALPHA * (ratio / DFL_REPULSE_R_REF).ln();
-        if ent_mass > 0.0 {
-            zk -= DFL_REPULSE_BETA * (ent_sum / ent_mass - DFL_REPULSE_ENT_REF);
-        }
-        if st_k_valid && stride_mass > 0.0 {
-            zk += DFL_REPULSE_STRIDE_W * (cross_mass / stride_mass);
-        }
-        z[kp] = zk;
+    dfl_repulse_scores_with(
+        kept,
+        boxes,
+        repulse_boxes,
+        scores,
+        classes,
+        owner,
+        nms_iou,
+        entropy,
+        stride,
+        rule,
+    )
+}
+
+/// Accumulate DFL-Repulse/Loop prior logit `z[kp]` (in exact `f64` order) and, when `rank_stats` is `Some`,
+/// the eight `ClusterStats` fields for `ScoreRule::DflRank` in one pass over the kept box's exclusive cluster.
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn accumulate_cluster_prior<E, S>(
+    k: usize,
+    boxes: &[Xyxy],
+    fused_box: &Xyxy,
+    scores: &[f32],
+    entropy: Option<&E>,
+    stride: Option<&S>,
+    visit: impl FnOnce(&mut dyn FnMut(usize, f64)),
+    mut rank_stats: Option<&mut rank::ClusterStats>,
+) -> f64
+where
+    E: Fn(usize) -> f32,
+    S: Fn(usize) -> f32,
+{
+    let s_f32 = scores[k];
+    let s = s_f32 as f64;
+    let st_k = stride.map_or(0.0, |f| f(k));
+    let (sq, st_k_valid) = (s * s.sqrt(), st_k.is_finite() && st_k > 0.0);
+    let (mut mass_q, mut ent_sum, mut ent_mass, mut cross_mass, mut stride_mass) =
+        (0f64, 0f64, 0f64, 0f64, 0f64);
+
+    let rank_eligible = if rank_stats.is_some()
+        && let (Some(ent_fn), Some(_)) = (entropy, stride)
+    {
+        let h_k = ent_fn(k);
+        s_f32 > 0. && s_f32 <= 1. && h_k.is_finite() && h_k >= 0. && st_k_valid && rank::usable(fused_box)
+    } else {
+        false
+    };
+    let fused_area = if rank_eligible { fused_box.area() } else { 0.0 };
+    if let Some(cs) = rank_stats.as_deref_mut() {
+        cs.valid = rank_eligible;
     }
 
+    let mut step = |j: usize, sj: f64| {
+        mass_q += sj * sj.sqrt();
+        let h_j = entropy.map(|f| f(j));
+        if let Some(h) = h_j {
+            let h64 = h as f64;
+            if h64.is_finite() && h64 >= 0.0 {
+                ent_sum += sj * h64;
+                ent_mass += sj;
+            }
+        }
+        let st_j = stride.map(|f| f(j));
+        if let Some(st) = st_j
+            && st.is_finite()
+            && st > 0.0
+        {
+            if st_k_valid && st != st_k {
+                cross_mass += sj;
+            }
+            stride_mass += sj;
+        }
+        if rank_eligible
+            && let Some(cs) = rank_stats.as_deref_mut()
+            && let (Some(uncertainty), Some(st)) = (h_j, st_j)
+        {
+            if !(st > 0. && st.is_finite() && uncertainty >= 0. && uncertainty.is_finite()) {
+                cs.valid = false;
+            } else {
+                let r = sj as f32 / s_f32;
+                cs.mass += r;
+                cs.power += r * r.sqrt();
+                cs.square += r * r;
+                cs.entropy += r * uncertainty;
+                if st != st_k {
+                    cs.other += r;
+                    cs.octave += r * (st / st_k).log2();
+                }
+                cs.scatter += r * (1. - overlap(fused_box, fused_area, &boxes[j]));
+            }
+        }
+    };
+    visit(&mut step);
+
+    let ratio = if sq > 0.0 { (mass_q / sq).clamp(1.0, ELC_CAP) } else { 1.0 };
+    let mut zk = logit_clamped(s) + DFL_REPULSE_ALPHA * (ratio / DFL_REPULSE_R_REF).ln();
+    if ent_mass > 0.0 {
+        zk -= DFL_REPULSE_BETA * (ent_sum / ent_mass - DFL_REPULSE_ENT_REF);
+    }
+    if st_k_valid && stride_mass > 0.0 {
+        zk += DFL_REPULSE_STRIDE_W * (cross_mass / stride_mass);
+    }
+    zk
+}
+
+/// Finish class-grouped feedback/repulsion and optional `DflRank` readout from precomputed `z`, `valid`, and `stats`.
+#[allow(clippy::too_many_arguments)]
+fn finish_repulse_scores<E, S>(
+    kept: &[usize],
+    boxes: &[Xyxy],
+    repulse_boxes: &[Xyxy],
+    scores: &[f32],
+    classes: &[u32],
+    valid: &[bool],
+    mut z: Vec<f64>,
+    stats: Option<&[rank::ClusterStats]>,
+    entropy: Option<E>,
+    stride: Option<S>,
+    rule: ScoreRule,
+) -> Vec<f32>
+where
+    E: Fn(usize) -> f32,
+    S: Fn(usize) -> f32,
+{
+    let n_kept = kept.len();
     if n_kept > 1 {
         let mut order: Vec<usize> =
             (0..n_kept).filter(|&kp| valid[kp] && repulse_boxes[kp].is_finite()).collect();
@@ -484,21 +563,154 @@ fn dfl_repulse_scores_impl(
         .map(|kp| if valid[kp] { branch_safe_sigmoid(z[kp]) as f32 } else { scores[kept[kp]] })
         .collect();
     if rule == ScoreRule::DflRank
-        && let (Some(entropy), Some(stride)) = (entropy, stride)
+        && let (Some(stats), Some(ent_fn), Some(st_fn)) = (stats, entropy, stride)
     {
-        rank::RankInput {
+        rank::refine_precomputed(
             kept,
             boxes,
-            fused: repulse_boxes,
+            repulse_boxes,
             scores,
             classes,
-            members: &grouped,
-            entropy,
-            stride,
-        }
-        .refine(&mut probabilities);
+            stats,
+            ent_fn,
+            st_fn,
+            &mut probabilities,
+        );
     }
     probabilities
+}
+
+/// Generic (vtable-free) DFL-Repulse / CGR / Loop / Rank scorer merging Pass 2 and Pass 3 into one cluster scan.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn dfl_repulse_scores_with<E, S>(
+    kept: &[usize],
+    boxes: &[Xyxy],
+    repulse_boxes: &[Xyxy],
+    scores: &[f32],
+    classes: &[u32],
+    owner: Option<&[u32]>,
+    nms_iou: f32,
+    entropy: Option<E>,
+    stride: Option<S>,
+    rule: ScoreRule,
+) -> Vec<f32>
+where
+    E: Fn(usize) -> f32,
+    S: Fn(usize) -> f32,
+{
+    assert_eq!(repulse_boxes.len(), kept.len(), "dfl_repulse_scores: repulse_boxes length mismatch");
+    assert_eq!(scores.len(), boxes.len(), "dfl_repulse_scores: boxes/scores length mismatch");
+    assert_eq!(classes.len(), boxes.len(), "dfl_repulse_scores: boxes/classes length mismatch");
+    let owners =
+        resolve_owners("dfl_repulse_scores", kept, boxes, scores, classes, false, owner, nms_iou, true);
+    let grouped = Members::new(kept, classes, false, &owners);
+    let n_kept = kept.len();
+    let want_rank = rule == ScoreRule::DflRank && entropy.is_some() && stride.is_some();
+    let (mut z, mut valid) = (vec![0.0f64; n_kept], vec![false; n_kept]);
+    let mut stats = want_rank.then(|| vec![rank::ClusterStats::default(); n_kept]);
+    for (kp, &k) in kept.iter().enumerate() {
+        if !scores[k].is_finite() || scores[k] <= 0.0 {
+            continue;
+        }
+        valid[kp] = true;
+        z[kp] = accumulate_cluster_prior(
+            k,
+            boxes,
+            &repulse_boxes[kp],
+            scores,
+            entropy.as_ref(),
+            stride.as_ref(),
+            |step| for_exclusive_members(kp, k, boxes, scores, &grouped, step),
+            stats.as_mut().map(|v| &mut v[kp]),
+        );
+    }
+    finish_repulse_scores(
+        kept,
+        boxes,
+        repulse_boxes,
+        scores,
+        classes,
+        &valid,
+        z,
+        stats.as_deref(),
+        entropy,
+        stride,
+        rule,
+    )
+}
+
+/// Fused single-`Members` SEBF box fusion + `ScoreRule::DflRank` scoring (non-agnostic hard NMS fast path).
+/// Shares one `Members` table, avoids the redundant `repulse` box copy, uses concrete closures (no `&dyn Fn`),
+/// and reuses SEBF's cluster member list for both `z[kp]` and `ClusterStats[kp]` when `fusion_iou == ELC_IOU`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn fuse_sebf_and_dfl_rank<P, E, S>(
+    kept: &[usize],
+    boxes: &[Xyxy],
+    scores: &[f32],
+    classes: &[u32],
+    fusion_iou: f32,
+    owner: Option<&[u32]>,
+    nms_iou: f32,
+    precision: Option<P>,
+    entropy: Option<E>,
+    stride: Option<S>,
+) -> (Vec<Xyxy>, Vec<f32>)
+where
+    P: Fn(usize) -> [f32; 4],
+    E: Fn(usize) -> f32,
+    S: Fn(usize) -> f32,
+{
+    let owners =
+        resolve_owners("fuse_boxes_sebf", kept, boxes, scores, classes, false, owner, nms_iou, false);
+    let grouped = Members::new(kept, classes, false, &owners);
+    let n_kept = kept.len();
+    let want_rank = entropy.is_some() && stride.is_some();
+    let reuse_members = fusion_iou == ELC_IOU;
+    let mut fused = Vec::with_capacity(n_kept);
+    let (mut z, mut valid) = (vec![0.0f64; n_kept], vec![false; n_kept]);
+    let mut stats = want_rank.then(|| vec![rank::ClusterStats::default(); n_kept]);
+    let mut members: Vec<(usize, f32, [f32; 4])> = Vec::new();
+    for (kp, &k) in kept.iter().enumerate() {
+        let fused_box =
+            sebf_one_box(kp, k, boxes, scores, fusion_iou, &grouped, precision.as_ref(), &mut members);
+        fused.push(fused_box);
+        if !scores[k].is_finite() || scores[k] <= 0.0 {
+            continue;
+        }
+        valid[kp] = true;
+        z[kp] = accumulate_cluster_prior(
+            k,
+            boxes,
+            &fused_box,
+            scores,
+            entropy.as_ref(),
+            stride.as_ref(),
+            |step| {
+                if reuse_members && boxes[k].is_finite() {
+                    for &(j, _, _) in &members {
+                        step(j, scores[j] as f64);
+                    }
+                } else {
+                    for_exclusive_members(kp, k, boxes, scores, &grouped, step);
+                }
+            },
+            stats.as_mut().map(|v| &mut v[kp]),
+        );
+    }
+    let probabilities = finish_repulse_scores(
+        kept,
+        boxes,
+        &fused,
+        scores,
+        classes,
+        &valid,
+        z,
+        stats.as_deref(),
+        entropy,
+        stride,
+        ScoreRule::DflRank,
+    );
+    (fused, probabilities)
 }
 
 /// Greedy repulsion visits one winner at a time. A block keeps its best
@@ -602,6 +814,93 @@ impl BoxFusion {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn sebf_one_box<P>(
+    kp: usize,
+    k: usize,
+    boxes: &[Xyxy],
+    scores: &[f32],
+    iou: f32,
+    grouped: &Members,
+    precision: Option<&P>,
+    members: &mut Vec<(usize, f32, [f32; 4])>,
+) -> Xyxy
+where
+    P: Fn(usize) -> [f32; 4],
+{
+    let b = boxes[k];
+    if !b.is_finite() {
+        return b;
+    }
+    let ba = b.area();
+    members.clear();
+    grouped.for_each(kp, k, |j| {
+        if !scores[j].is_finite() || scores[j] <= 0.0 {
+            return;
+        }
+        if j == k {
+            members.push((j, 1.0, precision.map_or([1.0; 4], |f| f(j))));
+        } else if boxes[j].is_finite() {
+            let o = overlap(&b, ba, &boxes[j]);
+            if !o.is_nan() && o >= iou {
+                members.push((j, o, precision.map_or([1.0; 4], |f| f(j))));
+            }
+        }
+    });
+    if members.len() <= 1 {
+        return b;
+    }
+    fn weighted_avg(
+        members: &[(usize, f32, [f32; 4])],
+        boxes: &[Xyxy],
+        fallback: [f64; 4],
+        mut weights: impl FnMut(usize, f32, [f32; 4], [f32; 4]) -> [f64; 4],
+    ) -> [f64; 4] {
+        let (mut acc, mut sum) = ([0f64; 4], [0f64; 4]);
+        for &(j, o0, p) in members {
+            let x = boxes[j].to_array();
+            for (e, wt) in weights(j, o0, p, x).into_iter().enumerate() {
+                if wt > 0.0 {
+                    acc[e] += wt * x[e] as f64;
+                    sum[e] += wt;
+                }
+            }
+        }
+        std::array::from_fn(|e| if sum[e] > 0.0 { acc[e] / sum[e] } else { fallback[e] })
+    }
+    let b1 = weighted_avg(members, boxes, b.to_array().map(|v| v as f64), |j, o0, p, _| {
+        let o2 = (o0 as f64) * (o0 as f64);
+        let base = scores[j] as f64 * (o2 * o2);
+        p.map(|pe| {
+            let pe = pe as f64;
+            if pe.is_finite() && pe > 0.0 { base * pe } else { 0.0 }
+        })
+    });
+    if !(b1[2] >= b1[0] && b1[3] >= b1[1]) {
+        return b;
+    }
+    let b1_xyxy = Xyxy::from_array(b1.map(|v| v as f32));
+    let b1_area = b1_xyxy.area();
+    let (cw, ch) = (SEBF_C_REL * (b1[2] - b1[0]).max(1.0), SEBF_C_REL * (b1[3] - b1[1]).max(1.0));
+    let c2 = [cw * cw, ch * ch, cw * cw, ch * ch];
+    let has_prec = precision.is_some();
+    let b2 = weighted_avg(members, boxes, b1, |j, _, p, x| {
+        let o1 = if j == k { 1.0 } else { overlap(&b1_xyxy, b1_area, &boxes[j]) as f64 };
+        let o1_2 = o1 * o1;
+        let base = scores[j] as f64 * (o1_2 * o1_2);
+        std::array::from_fn(|e| {
+            let pe = p[e] as f64;
+            if !pe.is_finite() || pe <= 0.0 {
+                return 0.0;
+            }
+            let v_tilde = if has_prec { (1.0 / pe).max(c2[e]) } else { c2[e] };
+            let diff = x[e] as f64 - b1[e];
+            base * pe * ((SEBF_NU + 1.0) / (SEBF_NU + (diff * diff) / v_tilde))
+        })
+    });
+    if b2[2] >= b2[0] && b2[3] >= b2[1] { Xyxy::from_array(b2.map(|v| v as f32)) } else { b1_xyxy }
+}
+
 /// Student-t Exclusive Box Fusion (`BoxFusion::Sebf`, docs/MODEL.md §9.4).
 #[allow(clippy::too_many_arguments)]
 pub fn fuse_boxes_sebf(
@@ -621,78 +920,7 @@ pub fn fuse_boxes_sebf(
     let mut members: Vec<(usize, f32, [f32; 4])> = Vec::new();
     kept.iter()
         .enumerate()
-        .map(|(kp, &k)| {
-            let b = boxes[k];
-            if !b.is_finite() {
-                return b;
-            }
-            let ba = b.area();
-            members.clear();
-            for j in grouped.of(kp, k) {
-                if !scores[j].is_finite() || scores[j] <= 0.0 {
-                    continue;
-                }
-                if j == k {
-                    members.push((j, 1.0, precision.map_or([1.0; 4], |f| f(j))));
-                } else if boxes[j].is_finite() {
-                    let o = overlap(&b, ba, &boxes[j]);
-                    if !o.is_nan() && o >= iou {
-                        members.push((j, o, precision.map_or([1.0; 4], |f| f(j))));
-                    }
-                }
-            }
-            if members.len() <= 1 {
-                return b;
-            }
-            fn weighted_avg(
-                members: &[(usize, f32, [f32; 4])],
-                boxes: &[Xyxy],
-                fallback: [f64; 4],
-                mut weights: impl FnMut(usize, f32, [f32; 4], [f32; 4]) -> [f64; 4],
-            ) -> [f64; 4] {
-                let (mut acc, mut sum) = ([0f64; 4], [0f64; 4]);
-                for &(j, o0, p) in members {
-                    let x = boxes[j].to_array();
-                    for (e, wt) in weights(j, o0, p, x).into_iter().enumerate() {
-                        if wt > 0.0 {
-                            acc[e] += wt * x[e] as f64;
-                            sum[e] += wt;
-                        }
-                    }
-                }
-                std::array::from_fn(|e| if sum[e] > 0.0 { acc[e] / sum[e] } else { fallback[e] })
-            }
-            let b1 = weighted_avg(&members, boxes, b.to_array().map(|v| v as f64), |j, o0, p, _| {
-                let o2 = (o0 as f64) * (o0 as f64);
-                let base = scores[j] as f64 * (o2 * o2);
-                p.map(|pe| {
-                    let pe = pe as f64;
-                    if pe.is_finite() && pe > 0.0 { base * pe } else { 0.0 }
-                })
-            });
-            if !(b1[2] >= b1[0] && b1[3] >= b1[1]) {
-                return b;
-            }
-            let b1_xyxy = Xyxy::from_array(b1.map(|v| v as f32));
-            let b1_area = b1_xyxy.area();
-            let (cw, ch) = (SEBF_C_REL * (b1[2] - b1[0]).max(1.0), SEBF_C_REL * (b1[3] - b1[1]).max(1.0));
-            let c2 = [cw * cw, ch * ch, cw * cw, ch * ch];
-            let b2 = weighted_avg(&members, boxes, b1, |j, _, p, x| {
-                let o1 = if j == k { 1.0 } else { overlap(&b1_xyxy, b1_area, &boxes[j]) as f64 };
-                let o1_2 = o1 * o1;
-                let base = scores[j] as f64 * (o1_2 * o1_2);
-                std::array::from_fn(|e| {
-                    let pe = p[e] as f64;
-                    if !pe.is_finite() || pe <= 0.0 {
-                        return 0.0;
-                    }
-                    let v_tilde = if precision.is_some() { (1.0 / pe).max(c2[e]) } else { c2[e] };
-                    let diff = x[e] as f64 - b1[e];
-                    base * pe * ((SEBF_NU + 1.0) / (SEBF_NU + (diff * diff) / v_tilde))
-                })
-            });
-            if b2[2] >= b2[0] && b2[3] >= b2[1] { Xyxy::from_array(b2.map(|v| v as f32)) } else { b1_xyxy }
-        })
+        .map(|(kp, &k)| sebf_one_box(kp, k, boxes, scores, iou, &grouped, precision.as_ref(), &mut members))
         .collect()
 }
 

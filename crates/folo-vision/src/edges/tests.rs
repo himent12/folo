@@ -74,15 +74,27 @@ fn cached_taps_match_bilinear_rgb_with_asymmetric_padding() {
 fn all_four_sides_keep_the_scalar_projection_order() {
     let x: [[f32; COLS]; 4] =
         std::array::from_fn(|side| std::array::from_fn(|i| ((i * 17 + side * 41) % 79) as f32 / 11. - 4.));
+    let scalar = project_scalar(&x, &SIDE, &SIDE_SCALE, &SIDE_BIAS);
     let actual = project(&x, &SIDE, &SIDE_SCALE, &SIDE_BIAS);
-    for (input, output) in x.iter().zip(actual) {
-        for (j, v) in output.into_iter().enumerate() {
+    for ((input, s_out), a_out) in x.iter().zip(scalar).zip(actual) {
+        for (j, (sv, av)) in s_out.into_iter().zip(a_out).enumerate() {
             let mut sum = 0.;
             for (a, weights) in input.iter().zip(&SIDE) {
                 sum += *a * f32::from(weights[j]);
             }
             let z = sum * SIDE_SCALE[j] + SIDE_BIAS[j];
-            assert_eq!(v.to_bits(), (z / (1. + (-z).exp())).to_bits());
+            let exact = z / (1. + (-z).exp());
+            assert_eq!(sv.to_bits(), exact.to_bits());
+            assert!((av - exact).abs() < 1e-5, "SIDE col {j}: {av} vs {exact}");
+        }
+    }
+    let linked: [[f32; 144]; 4] =
+        std::array::from_fn(|side| std::array::from_fn(|i| ((i * 29 + side * 13) % 97) as f32 / 12. - 4.));
+    let b_scalar = project_scalar(&linked, &BOX, &BOX_SCALE, &BOX_BIAS);
+    let b_actual = project(&linked, &BOX, &BOX_SCALE, &BOX_BIAS);
+    for (s_row, a_row) in b_scalar.iter().zip(&b_actual) {
+        for (j, (&sv, &av)) in s_row.iter().zip(a_row).enumerate() {
+            assert!((av - sv).abs() < 1e-5, "BOX col {j}: {av} vs {sv}");
         }
     }
 }
@@ -140,5 +152,104 @@ fn bounded_cost_and_movement_even_on_tiny_boxes_and_at_image_edges() {
         let c = Canvas::rgb(&img, [0.; 2]);
         assert!(c.adjust(&Detection { score: invalid, ..candidate() }, 0).is_none());
         assert!(c.adjust(&Detection { bbox: Xyxy::new(invalid, 1., 2., 3.), ..candidate() }, 0).is_none());
+    }
+}
+
+#[test]
+fn planar_f32_rgb0_sparse_rows_and_parallel_b1_match_reference_bit_for_bit() {
+    for b in 0u8..=255u8 {
+        let mul = b as f32 * (1.0 / 255.0);
+        let div = b as f32 / 255.0;
+        assert_eq!(f32_norm_to_u8_f32(mul).to_bits(), f32::from(b).to_bits());
+        assert_eq!(f32_norm_to_u8_f32(div).to_bits(), f32::from(b).to_bits());
+    }
+
+    let img = pattern();
+    // Test multiple aspect ratios including downscale, upscale, and odd padding,
+    // with a small box (triggers sparse dirty-row resize < 70%) and >= 8 boxes (triggers parallel B == 1).
+    for (w, h) in [(160u32, 160u32), (128, 128), (96, 64), (64, 96)] {
+        let lb = Letterbox::compute(img.width, img.height, w, h, &Default::default());
+        let [rw, rh] = lb.resized;
+        let full = Letterbox { out: lb.resized, pad: [0.; 2], ..lb }.apply(&img, 114);
+        let ref_canvas = Canvas::rgb(&full, lb.pad);
+
+        let mut planar_f32 = vec![0f32; 3 * w as usize * h as usize];
+        lb.apply_planar_f32(&img, 114, 1.0 / 255.0, &mut planar_f32);
+        let f32_canvas = Canvas::planar_f32(&planar_f32, h as usize, w as usize, &lb);
+
+        let mut rgb0 = vec![0u32; w as usize * h as usize];
+        lb.apply_rgb0_u8(&img, 114, &mut rgb0);
+        let rgb0_canvas = Canvas::rgb0(&rgb0, w as usize, &lb);
+
+        // Verify bit-exact pixel sampling across the entire canvas including boundaries.
+        for y in
+            [-2., lb.pad[1], lb.pad[1] + 0.5, lb.pad[1] + 7.25, lb.pad[1] + rh as f32 - 0.5, h as f32 + 4.]
+        {
+            let (ty_ref, ty_f32, ty_u32) =
+                (ref_canvas.tap(y, 1), f32_canvas.tap(y, 1), rgb0_canvas.tap(y, 1));
+            for x in [
+                -3.,
+                lb.pad[0],
+                lb.pad[0] + 0.5,
+                lb.pad[0] + 11.75,
+                lb.pad[0] + rw as f32 - 0.5,
+                w as f32 + 4.,
+            ] {
+                let (tx_ref, tx_f32, tx_u32) =
+                    (ref_canvas.tap(x, 0), f32_canvas.tap(x, 0), rgb0_canvas.tap(x, 0));
+                let want = ref_canvas.sample(tx_ref, ty_ref);
+                assert_eq!(f32_canvas.sample(tx_f32, ty_f32), want);
+                assert_eq!(rgb0_canvas.sample(tx_u32, ty_u32), want);
+            }
+        }
+
+        // Single small box triggers dirty-row sparse resize (< 70% of rows).
+        let small =
+            Detection { score: 0.8, class: 1, bbox: Xyxy::from_array(lb.map_xyxy([10., 8., 28., 20.])) };
+        let (selected, _) = collect_required_rows(&lb, &[small]);
+        assert!(
+            !selected.is_empty() && selected.len() * 10 < rh as usize * 7,
+            "w={w} h={h} sel={}",
+            selected.len()
+        );
+
+        let mut want_small = [small];
+        refine(&ref_canvas, &mut want_small, false);
+        let mut got_sparse = [small];
+        refine_image_inner(&img, &lb, &mut got_sparse, false);
+        let mut got_f32 = [vec![small]];
+        refine_batch_planar_f32(&planar_f32, h as usize, w as usize, &[lb], &mut got_f32);
+        let mut got_u32 = [vec![small]];
+        refine_batch_rgb0(&rgb0, h as usize, w as usize, &[lb], &mut got_u32);
+        assert_eq!(got_sparse, want_small);
+        assert_eq!(got_f32[0].as_slice(), want_small.as_slice());
+        assert_eq!(got_u32[0].as_slice(), want_small.as_slice());
+
+        // 16 detections trigger parallel B == 1 path (>= 8 eligible).
+        let many: Vec<Detection> = (0..16)
+            .map(|i| {
+                let x = (i % 4) as f32 * 18. + 4.;
+                let y = (i / 4) as f32 * 12. + 3.;
+                Detection {
+                    score: 0.9 - i as f32 * 0.03,
+                    class: (i % 5) as u32,
+                    bbox: Xyxy::from_array(lb.map_xyxy([x, y, x + 22., y + 15.])),
+                }
+            })
+            .collect();
+        let mut want_many = many.clone();
+        refine(&ref_canvas, &mut want_many, false);
+        let mut par_many = many.clone();
+        refine(&ref_canvas, &mut par_many, true);
+        let mut f32_many = [many.clone()];
+        refine_batch_planar_f32(&planar_f32, h as usize, w as usize, &[lb], &mut f32_many);
+        let mut u32_many = [many.clone()];
+        refine_batch_rgb0(&rgb0, h as usize, w as usize, &[lb], &mut u32_many);
+        let mut batch_many = [many];
+        refine_batch(&[&img], &[lb], &mut batch_many);
+        assert_eq!(par_many, want_many);
+        assert_eq!(f32_many[0], want_many);
+        assert_eq!(u32_many[0], want_many);
+        assert_eq!(batch_many[0], want_many);
     }
 }

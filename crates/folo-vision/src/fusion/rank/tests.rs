@@ -24,12 +24,14 @@ fn top_senders_match_a_stable_sort_at_ties_and_skip_invalid_boxes() {
     p[4] = 1.;
     boxes[5] = rect(f32::NAN);
     boxes[6] = Xyxy::new(2., 0., 2., 1.);
+    let kept: [usize; 137] = std::array::from_fn(|i| i);
+    let classes = [0u32; 137];
     for n in [0, 1, 23, 24, 25, 137] {
-        let got = Sources::select(&boxes[..n], &p[..n]);
+        let got = Sources::select(&boxes[..n], &p[..n], &kept[..n], &classes);
         let mut want: Vec<_> = (0..n).filter(|&i| p[i] > FLOOR && i != 5 && i != 6).collect();
         want.sort_by(|&i, &j| p[j].total_cmp(&p[i]));
         want.truncate(SENDERS);
-        assert_eq!(got.slots[..got.count].iter().map(|s| s.slot).collect::<Vec<_>>(), want);
+        assert_eq!(&got.slot[..got.count], want.as_slice());
     }
 }
 
@@ -79,7 +81,7 @@ fn ambiguity_and_shape_evidence_read_only_frozen_senders() {
         stride: &|_| 8.,
     };
     let p = [0.5, 0.5, 0.7, 0.9];
-    let senders = Sources::select(&boxes, &p);
+    let senders = Sources::select(&boxes, &p, &kept, &classes);
     let x = input.neighbors(0, p[0], &senders).unwrap();
     assert_eq!(x[0], 0.7); // separate same-class shape
     assert_eq!(x[3], 0.5f32.ln_1p()); // one overlapping different-class prediction
@@ -153,7 +155,7 @@ fn overflow_in_relative_distance_preserves_the_loop_score() {
         stride: &|_| 8.,
     };
     let mut p = [0.8, 0.7];
-    assert!(input.neighbors(0, p[0], &Sources::select(&boxes, &p)).is_none());
+    assert!(input.neighbors(0, p[0], &Sources::select(&boxes, &p, &[0, 1], &[0, 0])).is_none());
     input.refine(&mut p);
     assert_eq!(p, [0.8, 0.7]);
 }
@@ -196,5 +198,152 @@ fn nms_keeps_sebf_geometry_and_uses_raw_members_after_fusion() {
     assert!(ranked.windows(2).all(|w| w[0].score >= w[1].score));
     for (d, p) in original.iter().zip(expected) {
         assert!(ranked.iter().any(|r| r.class == d.class && r.bbox == d.bbox && r.score == p));
+    }
+}
+
+#[test]
+fn readout_simd_and_fused_sebf_dfl_rank_match_reference_on_dense_80_class_scene() {
+    use crate::fusion::{fuse_boxes_sebf, fuse_sebf_and_dfl_rank};
+
+    // 1. Verify AVX2+FMA readout matches scalar reference within 1e-6.
+    let mut seed = 0x5EED_FACEu64;
+    let mut next_f32 = || {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        ((seed >> 40) as f32) / ((1u32 << 24) as f32)
+    };
+    for _ in 0..200 {
+        let mut f = [0f32; FEATURES];
+        for v in &mut f {
+            *v = (next_f32() * 2.0 - 1.0) * 4.0;
+        }
+        f[1] = next_f32().clamp(0.003, 0.999);
+        f[2] = feature_logit(f[1]);
+        let got = readout(f);
+        let corr_scalar = readout_correction_scalar(&f);
+        let fade = ((f[1] - FLOOR) / (FULL - FLOOR)).min(1.);
+        let delta = fade * corr_scalar.clamp(-BOUND, BOUND);
+        let base = if f[1] > FEATURE_CEILING { (f[1] / (1. - f[1])).ln() } else { f[2] };
+        let want = branch_safe_sigmoid(f64::from(base + delta)) as f32;
+        assert!((got - want).abs() < 1e-6, "readout {got} vs scalar {want}");
+    }
+
+    // 2. Dense stress test: 300 candidates across 80 classes (with overlapping clusters + cross-class rivals)
+    // testing both default fusion_iou == ELC_IOU (0.75) and custom fusion_iou (0.80).
+    let n = 300usize;
+    let mut boxes = Vec::with_capacity(n);
+    let mut scores = Vec::with_capacity(n);
+    let mut classes = Vec::with_capacity(n);
+    let mut prec = Vec::with_capacity(n);
+    let mut entropy = Vec::with_capacity(n);
+    let mut strides = Vec::with_capacity(n);
+    let mut cands = Vec::with_capacity(n);
+    for i in 0..n {
+        let group = i / 3;
+        let cls = (group % 80) as u32;
+        let bx = ((group * 37) % 520) as f32;
+        let by = ((group * 53) % 520) as f32;
+        let bw = 24.0 + ((group * 19) % 90) as f32;
+        let bh = 20.0 + ((group * 29) % 85) as f32;
+        let jx = (i % 3) as f32 * 1.4;
+        let jy = (i % 3) as f32 * 0.9;
+        let bb = Xyxy::new(bx + jx, by + jy, bx + bw + jx, by + bh + jy);
+        let sc = (0.95 - (i % 3) as f32 * 0.14 - (group as f32) * 0.004).clamp(0.05, 0.99);
+        boxes.push(bb);
+        scores.push(sc);
+        classes.push(cls);
+        prec.push([
+            1.0 + next_f32() * 4.0,
+            1.0 + next_f32() * 4.0,
+            1.0 + next_f32() * 4.0,
+            1.0 + next_f32() * 4.0,
+        ]);
+        entropy.push(0.3 + next_f32() * 1.8);
+        strides.push([8.0, 16.0, 32.0][i % 3]);
+        cands.push(Candidate { anchor: i as u32, class: cls, score: sc, bbox: bb });
+    }
+
+    for fusion_iou in [0.75f32, 0.82f32] {
+        let cfg_sebf = NmsConfig {
+            conf: 0.01,
+            iou: 0.78,
+            fusion: BoxFusion::Sebf,
+            fusion_iou,
+            score: ScoreRule::None,
+            ..Default::default()
+        };
+        let cfg_rank = NmsConfig { score: ScoreRule::DflRank, ..cfg_sebf.clone() };
+        let dfl = DflInputs {
+            precision: Some(&prec),
+            entropy: Some(&entropy),
+            strides: Some(&strides),
+            ..Default::default()
+        };
+        let ranked_nms = nms_candidates_with_inputs(&cands, dfl, &cfg_rank);
+        let kept = crate::nms::batched_nms(&boxes, &scores, &classes, 0.78, cfg_sebf.max_det, false);
+        let owner =
+            crate::fusion::resolve_owners("test", &kept, &boxes, &scores, &classes, false, None, 0.78, true);
+        let (fused_fast, scores_fast) = fuse_sebf_and_dfl_rank(
+            &kept,
+            &boxes,
+            &scores,
+            &classes,
+            fusion_iou,
+            Some(&owner),
+            0.78,
+            Some(|i| prec[i]),
+            Some(|i| entropy[i]),
+            Some(|i| strides[i]),
+        );
+        let fused_ref = fuse_boxes_sebf(
+            &kept,
+            &boxes,
+            &scores,
+            &classes,
+            false,
+            fusion_iou,
+            Some(&owner),
+            0.78,
+            Some(&|i| prec[i]),
+        );
+        let scores_ref = dfl_rank_scores(
+            &kept,
+            &boxes,
+            &fused_ref,
+            &scores,
+            &classes,
+            Some(&owner),
+            0.78,
+            Some(&|i| entropy[i]),
+            Some(&|i| strides[i]),
+        );
+        assert_eq!(fused_fast, fused_ref, "fusion_iou={fusion_iou}");
+        assert_eq!(scores_fast, scores_ref, "fusion_iou={fusion_iou}");
+
+        // Compare against independent two-pass RankInput::refine reference too.
+        let mut loop_scores = dfl_loop_scores(
+            &kept,
+            &boxes,
+            &fused_ref,
+            &scores,
+            &classes,
+            Some(&owner),
+            0.78,
+            Some(&|i| entropy[i]),
+            Some(&|i| strides[i]),
+        );
+        let members = Members::new(&kept, &classes, false, &owner);
+        RankInput {
+            kept: &kept,
+            boxes: &boxes,
+            fused: &fused_ref,
+            scores: &scores,
+            classes: &classes,
+            members: &members,
+            entropy: &|i| entropy[i],
+            stride: &|i| strides[i],
+        }
+        .refine(&mut loop_scores);
+        assert_eq!(scores_fast, loop_scores, "single-pass must match two-pass RankInput");
+        assert!(!ranked_nms.is_empty());
     }
 }
