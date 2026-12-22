@@ -208,16 +208,16 @@ def main():
     args = cli([(name, dict(type=Path, required=True))
                 for name in ("--worker", "--weights", "--images", "--work-dir", "--out")]
                + [("--target", dict(choices=("cpu", "fp16", "fp32"), required=True)),
-                  ("--cpus", dict(type=str, help="comma-separated logical CPU indices, one per CPU thread")),
+                  ("--cpus", dict(type=str, help="comma-separated logical CPU indices available to both processes")),
                   ("--threads", dict(type=int, choices=(1, 8), default=8, help="threads for each CPU predictor")),
                   ("--wait", dict(type=float, default=120, help="seconds to wait for a quiet machine"))], __doc__)
     affinity = None
     if args.cpus:
         import psutil
         affinity = sorted(int(index) for index in args.cpus.split(","))
-        if (args.target != "cpu" or len(set(affinity)) != args.threads or len(affinity) != args.threads
+        if (args.target != "cpu" or len(set(affinity)) != len(affinity) or len(affinity) < args.threads
                 or min(affinity) < 0):
-            raise SystemExit("use one distinct logical CPU per thread with --target cpu")
+            raise SystemExit("use --target cpu and at least as many distinct logical CPUs as threads")
         # Confine only the two benchmark processes, before loading either runtime.
         psutil.Process().cpu_affinity(affinity)
     files = [args.weights / (m + (".pt" if m.startswith("yolo") else ".folo")) for m in MODELS]
