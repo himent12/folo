@@ -1,22 +1,59 @@
-# bench/baselines: the incumbent's numbers
+# Detector benchmarks
 
-Measures Ultralytics YOLO26 (PyTorch eager) on one machine, so FOLO has numbers to beat: parameters and GFLOPs, the
-GPU forward pass, the Ultralytics predictor end to end, the CPU, one training step and the whole trainer. The tables
-and the method are in [docs/BENCHMARKS.md](../../docs/BENCHMARKS.md): [Reproduce](../../docs/BENCHMARKS.md#reproduce),
+Use [matched prediction latency](#matched-prediction-latency) for the current FOLO and YOLO26 downloads.
+The original Ultralytics suite measures parameters, GFLOPs, GPU forward passes, the whole predictor, CPU time,
+one training step and the whole trainer. See its [reproduction steps](../../docs/BENCHMARKS.md#reproduce),
 [Method](../../docs/BENCHMARKS.md#method) and [Results](../../docs/BENCHMARKS.md#results).
 
 | file | what it does |
 |---|---|
+| [`matched_predict.py`](matched_predict.py) | Runs the [Rust worker](../../crates/folo-vision/examples/matched_predict.rs) and the Ultralytics predictor in alternating blocks |
+| [`results-matched-fp16.json`](results-matched-fp16.json) and [`results-matched-fp32.json`](results-matched-fp32.json) | Timings for every call on the RTX 4080 SUPER, with configuration, environment and file digests |
+| [`test_matched_predict.py`](test_matched_predict.py) | Checks the rotation, recomputes the statistics and compares them with the published table without loading either framework |
 | [`ultralytics_bench.py`](ultralytics_bench.py) | the harness: runs the sections picked with `--sections` (`params`, `gpu_fwd`, `gpu_e2e`, `cpu`, `train_step`, `train`) and writes one results JSON |
 | [`bench_timing.py`](bench_timing.py) | timing helpers and statistics: per-call latency and throughput (CUDA or host), training throughput, CPU use around a measurement |
 | [`bench_workloads.py`](bench_workloads.py) | what is measured: the models (`yolo26n`, `yolo26s`, `yolo26m`; training `yolo26n` and `yolo26s`), 640 px, the predictor end to end, and the synthetic dataset (shapes on coloured noise, 3 classes, YOLO format) |
-| [`render_tables.py`](render_tables.py) | prints the Markdown tables from a results JSON; `--update docs/BENCHMARKS.md` replaces the text between `<!-- tables:begin -->` and `<!-- tables:end -->` |
+| [`render_tables.py`](render_tables.py) | Prints or updates the original suite’s tables or, with `--matched`, the current latency table |
 | [`results-rtx4080s.json`](results-rtx4080s.json) | the raw November incumbent results in docs/BENCHMARKS.md ([Machine](../../docs/BENCHMARKS.md#machine)) |
 | [`results-colab.json`](results-colab.json) | [Matched Colab runs](../../docs/notes/colab-detection.md), with image IDs, file digests, latency summaries by round, memory, training and paired COCO differences |
 | [`test_ultralytics_bench.py`](test_ultralytics_bench.py) | CPU-only tests of the harness's bookkeeping (no torch, no GPU, no Ultralytics import) |
 | [`test_render_tables.py`](test_render_tables.py) | tests of `render_tables.py` (pure Python) |
 
-## What it needs
+## Matched prediction latency
+
+Use a machine with one visible NVIDIA GPU, a CUDA build of PyTorch and torchvision, NumPy and
+Ultralytics 8.4.198. Put the [`models-v2` downloads](https://github.com/himent12/folo/releases/tag/models-v2)
+(`folo-n.folo` and `folo-s.folo`) and the [Ultralytics checkpoints](https://github.com/ultralytics/assets/releases/tag/v8.4.0)
+(`yolo26n.pt` and `yolo26s.pt`) in one directory. Check the [file digests](../../docs/BENCHMARKS.md#model-provenance).
+The script uses the 64 COCO val2017 image IDs in [the Colab record](results-colab.json).
+
+From the repository root, set `COCO` to your COCO 2017 root and `WEIGHTS` to that directory.
+On Windows append `.exe` to the worker filename.
+
+```sh
+cargo build --release -p folo-vision --example matched_predict
+worker="${CARGO_TARGET_DIR:-target}/release/examples/matched_predict"
+python bench/baselines/matched_predict.py --worker "$worker" --weights "$WEIGHTS" \
+  --images "$COCO/val2017" --work-dir runs-bench/matched --out runs-bench/fp16.json --fp16
+python bench/baselines/matched_predict.py --worker "$worker" --weights "$WEIGHTS" \
+  --images "$COCO/val2017" --work-dir runs-bench/matched --out runs-bench/fp32.json
+```
+
+The worker decodes the images once and shares the pixels with Python. A timer starts inside each process,
+so moving pixels or instructions between processes is outside the measurement. Each process waits for the
+GPU to finish before stopping its timer. `round_ns` holds the individual wall times in nanoseconds, in image
+order starting at index `(11 × round) mod 64` for zero-based rounds. `round_boxes` counts the returned boxes.
+The [measurement protocol](../../docs/BENCHMARKS.md#prediction-latency) covers settings and limitations.
+
+To refresh the published results, replace both `results-matched-*.json` files with runs from
+the same machine and checkpoints. Review the hardware and software versions in the text, then run
+
+```sh
+python bench/baselines/render_tables.py --matched --update docs/BENCHMARKS.md
+python -m unittest discover -s bench/baselines -p "test_*.py"
+```
+
+## Original Ultralytics suite
 
 - A Python with `torch`, `ultralytics`, `opencv-python`, `numpy` and `psutil` (the imports of the three scripts).
   docs/BENCHMARKS.md, Machine, lists the versions the committed results were measured with.

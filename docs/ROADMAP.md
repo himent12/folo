@@ -26,6 +26,7 @@ are the order the project was built in; what is open is marked `[ ]` or `[~]`, m
 - [x] `folo train` on synthetic shapes passes the MODEL.md gate on CPU (mAP50 0.975 / mAP50-95 0.878 at epoch 23; examples/shapes)
 
 ## M3 — fast
+- [x] [Matched predictor latency](BENCHMARKS.md#prediction-latency) for the `models-v2` downloads and both YOLO26 heads, with per-call timings and a repeatable image order.
 - [x] [Nano and Small](BENCHMARKS.md#current-detector-downloads) each have one downloadable file for prediction and fine-tuning, with [trainable initializers](FORMAT.md#training-initializers) (#1194).
 - [x] [Packed detector weights](FORMAT.md#packed-detector-weights) load one matrix at a time from a smaller inference file (#1193).
 - [x] [Compact Nano box head](MODEL.md#compact-nano-box-head) keeps 16 bins per edge and reduces the 80-class detector to 2,358,736 fused parameters (#1192).

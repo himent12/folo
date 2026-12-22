@@ -1,6 +1,7 @@
 # Single-pass detection on Google Colab
 
-These tests use the [two public checkpoints](https://github.com/himent12/folo/releases/tag/models).
+These tests use the earlier [`models` release](https://github.com/himent12/folo/releases/tag/models).
+See [the current measurements](../BENCHMARKS.md#prediction-latency) for `models-v2` on an RTX 4080 SUPER.
 Pick Small for the higher COCO score. Pick Nano for lower latency and fewer
 weights. Both downloads are smaller than `yolo26n.pt`. Only Nano also has
 fewer fused parameters than YOLO26n. [LUT1](../FORMAT.md#training-initializers)

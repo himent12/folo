@@ -1,4 +1,4 @@
-"""Print the Markdown tables of docs/BENCHMARKS.md from a results JSON written by ultralytics_bench.py."""
+"""Print the detector benchmark tables from the recorded timings."""
 
 from __future__ import annotations
 
@@ -129,8 +129,33 @@ def render(d: dict) -> None:
                for r in d["train"]])
 
 
+def matched_table() -> str:
+    """Read both matched runs and show the same predictor settings side by side."""
+    runs = [read_json(Path(__file__).with_name(f"results-matched-{p}.json")) for p in ("fp16", "fp32")]
+    for key in ("sha256", "val2017", "round_order", "imgsz", "rect", "batch", "conf", "max_det", "folo", "yolo_nms_iou"):
+        if runs[0][key] != runs[1][key]:
+            raise ValueError(f"matched runs disagree on {key}")
+    rows = []
+    for size in ("n", "s"):
+        for name, mode, label in (("folo-", "rank", "DFL-Rank"), ("folo-", "edges", "DFL-Rank + edges"),
+                                  ("yolo26", "nms", "NMS"), ("yolo26", "e2e", "End-to-end")):
+            values = [f(run["measurements"][f"{name}{size}/{mode}"][stat]) for run in runs
+                      for stat in ("median_ms", "p90_ms")]
+            rows.append([f"`{name}{size}`", label, *values])
+    return table(["Detector", "Box selection", "FP16 median", "FP16 p90", "FP32 median", "FP32 p90"],
+                 rows, "llrrrr")
+
+
 if __name__ == "__main__":
     args = sys.argv[1:]
+    if "--matched" in args:
+        body = matched_table()
+        if "--update" in args:
+            replace_between_markers(args[args.index("--update") + 1], "<!-- matched-predict:begin -->",
+                                    "<!-- matched-predict:end -->", "\n" + body + "\n\n")
+        else:
+            print(body)
+        sys.exit()
     src = args[0] if args and not args[0].startswith("--") else "bench/baselines/results-rtx4080s.json"
     if "--update" in args:
         buf = io.StringIO()
