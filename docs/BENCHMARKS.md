@@ -46,6 +46,11 @@ detector pass and returned boxes to the host. We timed the entire predictor, inc
 preprocessing, transfers, box selection and synchronization. File loading, JPEG decoding,
 process communication and drawing were outside the timer.
 
+We timed the public prediction APIs with both models already loaded. The Rust worker called
+`Predictor::predict` or `Predictor::predict_refined_edges`. Python called `YOLO.predict`
+on one NumPy image and copied `boxes.data` to the CPU. This includes the Ultralytics
+per-call input setup and stage synchronization.
+
 Times are in **milliseconds per image**. Lower is faster.
 
 <!-- matched-predict:begin -->
@@ -76,6 +81,10 @@ the order of the eight configurations. Every configuration ran in each position 
 followed each other configuration once within a round. We report the median and 90th percentile
 across all 512 calls per configuration. The repetitions measure variation in timing on a shared
 desktop. They cover 64 distinct photos.
+
+FP16 and FP32 ran in separate sessions, in that order. Only the configurations within
+each session were interleaved. Background activity and GPU clocks may have changed between
+sessions, so a difference between the two columns cannot be attributed to precision alone.
 
 Round medians varied. For example, YOLO26n NMS took 13.37–19.93 ms in FP16 across
 the eight rounds, and YOLO26s NMS took 12.92–18.12 ms. Their ranges overlap. Small

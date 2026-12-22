@@ -129,12 +129,24 @@ def render(d: dict) -> None:
                for r in d["train"]])
 
 
+def check_matched_runs(half: dict, full: dict) -> None:
+    """Allow precision-specific tensor cores and timestamps, but require the same setup."""
+    if (half["precision"], full["precision"]) != ("FP16", "FP32"):
+        raise ValueError("expected an FP16 run followed by an FP32 run")
+    for key in ("adapter", "backend", "driver"):
+        if half["gpu"][key] != full["gpu"][key]:
+            raise ValueError(f"matched runs disagree on GPU {key}")
+    for key in ("sha256", "worker_sha256", "os", "python", "torch", "cuda", "cudnn", "ultralytics", "tf32",
+                "val2017", "round_order", "imgsz", "rect", "batch", "conf", "max_det", "warmup_calls",
+                "folo", "yolo_nms_iou"):
+        if half[key] != full[key]:
+            raise ValueError(f"matched runs disagree on {key}")
+
+
 def matched_table() -> str:
     """Read both matched runs and show the same predictor settings side by side."""
     runs = [read_json(Path(__file__).with_name(f"results-matched-{p}.json")) for p in ("fp16", "fp32")]
-    for key in ("sha256", "val2017", "round_order", "imgsz", "rect", "batch", "conf", "max_det", "folo", "yolo_nms_iou"):
-        if runs[0][key] != runs[1][key]:
-            raise ValueError(f"matched runs disagree on {key}")
+    check_matched_runs(*runs)
     rows = []
     for size in ("n", "s"):
         for name, mode, label in (("folo-", "rank", "DFL-Rank"), ("folo-", "edges", "DFL-Rank + edges"),

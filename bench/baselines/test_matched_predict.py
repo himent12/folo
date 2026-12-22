@@ -9,7 +9,7 @@ import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from matched_predict import CASES, schedule, summarize  # noqa: E402
-from render_tables import matched_table  # noqa: E402
+from render_tables import check_matched_runs, matched_table  # noqa: E402
 
 
 class MatchedPredictTest(unittest.TestCase):
@@ -60,3 +60,15 @@ class MatchedPredictTest(unittest.TestCase):
         blocks[0]["ns"][0] = 0
         with self.assertRaises(ValueError):
             summarize(blocks, 2)
+
+    def test_refuse_mismatched_runtime_or_precision_before_rendering(self):
+        root = Path(__file__).resolve().parent
+        half, full = [json.loads((root / f"results-matched-{p}.json").read_text(encoding="utf-8"))
+                      for p in ("fp16", "fp32")]
+        with self.assertRaisesRegex(ValueError, "FP16"):
+            check_matched_runs(full, half)
+        for key in ("worker_sha256", "torch", "warmup_calls", "val2017"):
+            with self.subTest(key=key), self.assertRaisesRegex(ValueError, key):
+                check_matched_runs(half, {**full, key: None})
+        with self.assertRaisesRegex(ValueError, "adapter"):
+            check_matched_runs(half, {**full, "gpu": {**full["gpu"], "adapter": "different GPU"}})
