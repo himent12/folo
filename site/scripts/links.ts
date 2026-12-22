@@ -116,7 +116,24 @@ const rewriteHtml = (html: string, ctx: LinkContext, where: string) => html.repl
   return lower === 'href' ? resolveHref(value, ctx, where) : (resolveImage(value, ctx, where)?.url ?? null);
 }));
 
-const THEMED_PICTURE = /<picture>\s*<source\s+media="\(prefers-color-scheme:\s*dark\)"\s+srcset="([^"\s]+)"\s*\/?>\s*<img\s+src="([^"]+)"([^>]*?)\s*\/?>\s*<\/picture>/g;
+const THEMED_PICTURE = new RegExp([
+  String.raw`<picture>\s*`,
+  // README figures may supply both phone sources before the two desktop sources.
+  String.raw`(?:<source\s+media="\(prefers-color-scheme:\s*dark\) and \(max-width:\s*540px\)"\s+srcset="([^"\s]+)"\s*\/?>\s*`,
+  String.raw`<source\s+media="\(max-width:\s*540px\)"\s+srcset="([^"\s]+)"\s*\/?>\s*)?`,
+  String.raw`<source\s+media="\(prefers-color-scheme:\s*dark\)"\s+srcset="([^"\s]+)"\s*\/?>\s*`,
+  String.raw`<img\s+src="([^"]+)"([^>]*?)\s*\/?>\s*<\/picture>`,
+].join(''), 'g');
+
+function themedPicture(_: string, phoneDark: string | undefined, phoneLight: string | undefined,
+                       dark: string, light: string, attrs: string): string {
+  const variant = (theme: string, src: string, phone?: string) => {
+    const img = `<img class="theme-${theme}" src="${src}"${attrs}>`;
+    return phone ? `<picture><source media="(max-width: 540px)" srcset="${phone}">${img}</picture>` : img;
+  };
+  return variant('light', light, phoneLight) + variant('dark', dark, phoneDark);
+}
+
 const PAGE_PAT = '(docs\\/[A-Z][A-Z0-9_-]*\\.md)(#[a-z0-9_-]+)?';
 const MENTION = new RegExp(`(?<![\\w/.-])${PAGE_PAT}(?![\\w/-])`, 'g');
 const EXACT_MENTION = new RegExp(`^${PAGE_PAT}$`);
@@ -132,7 +149,7 @@ const textToken = (Ctor: TokenCtor, content: string) => { const t = new Ctor('te
 export function rewriteLinks(tokens: Token[], ctx: LinkContext): void {
   for (const block of tokens) {
     if (block.type === 'html_block') {
-      block.content = rewriteHtml(block.content.replace(THEMED_PICTURE, (_, d: string, l: string, r: string) => `<img class="theme-light" src="${l}"${r}><img class="theme-dark" src="${d}"${r}>`), ctx, lineOf(block));
+      block.content = rewriteHtml(block.content.replace(THEMED_PICTURE, themedPicture), ctx, lineOf(block));
     }
     if (block.type !== 'inline' || !block.children) continue;
     const where = lineOf(block), Ctor = block.constructor as TokenCtor, out: Token[] = [];

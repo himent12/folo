@@ -46,7 +46,7 @@
 .prose details > summary + *, .prose details > :not(summary) + * { margin-top: var(--space-3); }
 .prose hr { border: 0; border-top: var(--size-hairline) solid var(--line-default); margin: var(--space-8) 0; }
 .prose img { border: var(--size-hairline) solid var(--line-default); border-radius: var(--radius-lg); background: var(--bg-inset); }
-.prose p:has(> img) { margin-top: var(--space-6); margin-bottom: var(--space-6); }
+.prose p:has(> img, > picture) { margin-top: var(--space-6); margin-bottom: var(--space-6); }
 .prose img.theme-light, .prose img.theme-dark { border: 0; border-radius: 0; background: none; max-width: 100%; height: auto; }
 img.theme-light, :root[data-theme='light'] img.theme-dark { display: none; }
 :root[data-theme='light'] img.theme-light { display: inline; }

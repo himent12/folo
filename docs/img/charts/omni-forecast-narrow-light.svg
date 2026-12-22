@@ -1,0 +1,62 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="400" height="441" viewBox="0 0 400 441" role="img" aria-labelledby="title desc" font-family="Geist, system-ui, -apple-system, 'Segoe UI', sans-serif" style="font-variant-numeric:tabular-nums">
+<title id="title">Forecast accuracy by horizon</title>
+<desc id="desc">mAP@0.50 ↑  ·  folo-omni-n  ·  64 × 64 Steps ahead: 1, 2, 4, 8, 16. Arena: 0.9918, 0.9851, 0.9518, 0.7519, 0.4713. Breakout: 0.9377, 0.9235, 0.9400, 0.7157, 0.7105. 24 test episodes per environment Simulator actions supplied at each step.</desc>
+<rect x=".5" y=".5" width="399" height="440" rx="12" fill="#FFFFFF" stroke="#15223922"/>
+<text x="20" y="36" text-anchor="start" font-size="22" font-weight="600" fill="#0C0E12" letter-spacing="-0.02em">Forecast accuracy by horizon</text>
+<text x="20" y="60" text-anchor="start" font-size="14" font-weight="400" fill="#485362">mAP@0.50 ↑  ·  folo-omni-n  ·  64 × 64</text>
+<path d="M56 303L300 303" fill="none" stroke="#0A0E1429" stroke-width="1"/>
+<text x="48" y="308" text-anchor="end" font-size="13" font-weight="400" fill="#5E6979">0.4</text>
+<path d="M56 271.67L300 271.67" fill="none" stroke="#0A0E140F" stroke-width="1"/>
+<text x="48" y="276.67" text-anchor="end" font-size="13" font-weight="400" fill="#5E6979">0.5</text>
+<path d="M56 240.33L300 240.33" fill="none" stroke="#0A0E140F" stroke-width="1"/>
+<text x="48" y="245.33" text-anchor="end" font-size="13" font-weight="400" fill="#5E6979">0.6</text>
+<path d="M56 209L300 209" fill="none" stroke="#0A0E140F" stroke-width="1"/>
+<text x="48" y="214" text-anchor="end" font-size="13" font-weight="400" fill="#5E6979">0.7</text>
+<path d="M56 177.67L300 177.67" fill="none" stroke="#0A0E140F" stroke-width="1"/>
+<text x="48" y="182.67" text-anchor="end" font-size="13" font-weight="400" fill="#5E6979">0.8</text>
+<path d="M56 146.33L300 146.33" fill="none" stroke="#0A0E140F" stroke-width="1"/>
+<text x="48" y="151.33" text-anchor="end" font-size="13" font-weight="400" fill="#5E6979">0.9</text>
+<path d="M56 115L300 115" fill="none" stroke="#0A0E140F" stroke-width="1"/>
+<text x="48" y="120" text-anchor="end" font-size="13" font-weight="400" fill="#5E6979">1</text>
+<path d="M80 303L80 308" fill="none" stroke="#0A0E1429" stroke-width="1"/>
+<text x="80" y="327" text-anchor="middle" font-size="13" font-weight="400" fill="#5E6979">1</text>
+<path d="M135 303L135 308" fill="none" stroke="#0A0E1429" stroke-width="1"/>
+<text x="135" y="327" text-anchor="middle" font-size="13" font-weight="400" fill="#5E6979">2</text>
+<path d="M190 303L190 308" fill="none" stroke="#0A0E1429" stroke-width="1"/>
+<text x="190" y="327" text-anchor="middle" font-size="13" font-weight="400" fill="#5E6979">4</text>
+<path d="M245 303L245 308" fill="none" stroke="#0A0E1429" stroke-width="1"/>
+<text x="245" y="327" text-anchor="middle" font-size="13" font-weight="400" fill="#5E6979">8</text>
+<path d="M300 303L300 308" fill="none" stroke="#0A0E1429" stroke-width="1"/>
+<text x="300" y="327" text-anchor="middle" font-size="13" font-weight="400" fill="#5E6979">16</text>
+<text x="178" y="356" text-anchor="middle" font-size="14" font-weight="500" fill="#485362">Steps ahead (doubling)</text>
+<path d="M80 117.57L135 119.67L190 130.1L245 192.74L300 280.66" fill="none" stroke="#066EA7" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/>
+<circle cx="80" cy="117.57" r="3.5" fill="#066EA7" stroke="#FFFFFF" stroke-width="1.5"/>
+<circle cx="135" cy="119.67" r="3.5" fill="#066EA7" stroke="#FFFFFF" stroke-width="1.5"/>
+<circle cx="190" cy="130.1" r="3.5" fill="#066EA7" stroke="#FFFFFF" stroke-width="1.5"/>
+<circle cx="245" cy="192.74" r="3.5" fill="#066EA7" stroke="#FFFFFF" stroke-width="1.5"/>
+<circle cx="300" cy="280.66" r="3.5" fill="#066EA7" stroke="#FFFFFF" stroke-width="1.5"/>
+<text x="80" y="103.57" text-anchor="middle" font-size="12" font-weight="500" fill="#066EA7" stroke="#FFFFFF" stroke-width="5" paint-order="stroke">0.9918</text>
+<text x="135" y="105.67" text-anchor="middle" font-size="12" font-weight="500" fill="#066EA7" stroke="#FFFFFF" stroke-width="5" paint-order="stroke">0.9851</text>
+<text x="190" y="116.1" text-anchor="middle" font-size="12" font-weight="500" fill="#066EA7" stroke="#FFFFFF" stroke-width="5" paint-order="stroke">0.9518</text>
+<text x="259" y="178.74" text-anchor="middle" font-size="12" font-weight="500" fill="#066EA7" stroke="#FFFFFF" stroke-width="5" paint-order="stroke">0.7519</text>
+<text x="311" y="274.66" text-anchor="start" font-size="14" font-weight="600" fill="#066EA7">Arena</text>
+<text x="311" y="298.66" text-anchor="start" font-size="16" font-weight="600" fill="#0C0E12">0.4713</text>
+<path d="M80 134.52L135 138.97L190 133.8L245 204.08L300 205.71" fill="none" stroke="#945B00" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" stroke-dasharray="10 5"/>
+<rect x="76.5" y="131.02" width="7" height="7" rx="1" fill="#945B00" stroke="#FFFFFF" stroke-width="1.5"/>
+<rect x="131.5" y="135.47" width="7" height="7" rx="1" fill="#945B00" stroke="#FFFFFF" stroke-width="1.5"/>
+<rect x="186.5" y="130.3" width="7" height="7" rx="1" fill="#945B00" stroke="#FFFFFF" stroke-width="1.5"/>
+<rect x="241.5" y="200.58" width="7" height="7" rx="1" fill="#945B00" stroke="#FFFFFF" stroke-width="1.5"/>
+<rect x="296.5" y="202.21" width="7" height="7" rx="1" fill="#945B00" stroke="#FFFFFF" stroke-width="1.5"/>
+<text x="80" y="157.52" text-anchor="middle" font-size="12" font-weight="500" fill="#945B00" stroke="#FFFFFF" stroke-width="5" paint-order="stroke">0.9377</text>
+<text x="135" y="161.97" text-anchor="middle" font-size="12" font-weight="500" fill="#945B00" stroke="#FFFFFF" stroke-width="5" paint-order="stroke">0.9235</text>
+<text x="181" y="156.8" text-anchor="middle" font-size="12" font-weight="500" fill="#945B00" stroke="#FFFFFF" stroke-width="5" paint-order="stroke">0.9400</text>
+<text x="232" y="227.08" text-anchor="middle" font-size="12" font-weight="500" fill="#945B00" stroke="#FFFFFF" stroke-width="5" paint-order="stroke">0.7157</text>
+<text x="311" y="199.71" text-anchor="start" font-size="14" font-weight="600" fill="#945B00">Breakout</text>
+<text x="311" y="223.71" text-anchor="start" font-size="16" font-weight="600" fill="#0C0E12">0.7105</text>
+<path d="M20 378L380 378" fill="none" stroke="#0A0E1429" stroke-width="1"/>
+<text x="20" y="402" text-anchor="start" font-size="13" font-weight="400" fill="#485362">24 test episodes per environment</text>
+<text x="20" y="420" text-anchor="start" font-size="13" font-weight="400" fill="#485362">Simulator actions supplied at each step.</text>
+<g transform="translate(340.67 400.67) scale(0.19)">
+<path d="M10 91V47H0V31H10V28C10 10 21 1 39 1H50L45 17H39C31 17 28 21 28 28V31H44L39 47H28V91ZM75 29a32 32 0 1 0 0 64 32 32 0 1 0 0-64ZM75 46a14 15 0 1 1 0 30 14 15 0 1 1 0-30ZM116 6 134 0V91H116Z" fill="#0C0E12" fill-rule="evenodd"/>
+<path d="M177 29H175A32 32 0 1 0 207 61V59H189V61A14 15 0 1 1 175 46H177ZM197 29a10 10 0 1 0 0 20 10 10 0 1 0 0-20Z" fill="#679400"/></g>
+</svg>

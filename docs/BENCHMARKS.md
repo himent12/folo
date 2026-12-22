@@ -12,11 +12,49 @@ throughput, memory and the [raw YOLO26 measurements](../bench/baselines/results-
 
 ## Current detector downloads
 
-Use [`folo-n`](CLI.md#weights) for the smallest network or [`folo-s`](CLI.md#weights) for higher accuracy (release [`models-v2`](https://github.com/himent12/folo/releases/tag/models-v2)). Each file supports both prediction and fine-tuning. Both expand into floating-point weights on load, so download size alone cannot tell you how much memory a model will use.
+The [`models-v2` release](https://github.com/himent12/folo/releases/tag/models-v2) has two detectors.
+[Pull either file](CLI.md#weights) for prediction or fine-tuning. Nano has the lowest latency.
+Small gains **5.44 AP points** over Nano and adds 3.13 MB to the download.
+
+### Compare detectors
+
+With [edge refinement](notes/box-edges.md), `folo-s` scores **45.73 AP** in a 4.93 MB file.
+YOLO26n fits in a similar download at 5.54 MB and scores 40.89 AP. Small needs about
+3.75 times as much [computation](#download-size-and-computation) per image as YOLO26n.
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark) and (max-width: 540px)" srcset="img/charts/models-v2-narrow-dark.svg">
+    <source media="(max-width: 540px)" srcset="img/charts/models-v2-narrow-light.svg">
+    <source media="(prefers-color-scheme: dark)" srcset="img/charts/models-v2-dark.svg">
+    <img src="img/charts/models-v2-light.svg" alt="COCO AP versus download size. With edge refinement, folo-n scores 40.36 at 1.80 MB and folo-s scores 45.73 at 4.93 MB. With NMS, YOLO26n scores 40.89 at 5.54 MB and YOLO26s scores 48.50 at 20.42 MB." width="800">
+  </picture>
+</p>
 
 ### One pass at 640 pixels
 
-These runs used one 640×640 input per image on Google Colab GPUs (`models-v2` FOLO rows on RTX PRO 6000 Blackwell; YOLO26 rows from the Tesla T4 comparison in [notes/colab-detection.md](notes/colab-detection.md)). The table reports AP and recall in points on all 5,000 COCO val2017 images. FOLO used SEBF and DFL-Rank (also showing `--refine-edges` in the `+edges` rows). YOLO used its NMS head. All rows used FP32 inference and the same `pycocotools` COCO evaluator. Differences use the displayed scores unless noted.
+Nano improved from 38.66 to **40.14 AP** and Small from 43.56 to **45.58 AP** over the
+previous FOLO release. Refining the box edges from RGB pixels adds 0.22 and 0.15 points
+respectively. The resulting scores trail YOLO26 with non-maximum suppression (NMS) by
+0.53 points for Nano and 2.77 for Small.
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark) and (max-width: 540px)" srcset="img/charts/accuracy-narrow-dark.svg">
+    <source media="(max-width: 540px)" srcset="img/charts/accuracy-narrow-light.svg">
+    <source media="(prefers-color-scheme: dark)" srcset="img/charts/accuracy-dark.svg">
+    <img src="img/charts/accuracy-light.svg" alt="COCO AP from the previous release to models-v2. Nano improved from 38.66 to 40.14 and Small from 43.56 to 45.58. Edge refinement raises them to 40.36 and 45.73. YOLO26 with NMS scores 40.89 and 48.50." width="800">
+  </picture>
+</p>
+
+Each row uses the same 5,000 COCO val2017 images, one square 640×640 pass, FP32, confidence 0.001
+and the `pycocotools` evaluator. We measured FOLO on a Colab RTX PRO 6000 Blackwell and took
+the YOLO26 results from the earlier [Tesla T4 comparison](notes/colab-detection.md).
+The [training budgets](#model-provenance) differed.
+
+**AP** averages precision across IoU thresholds from 0.50 to 0.95. **AP50** and **AP75** use
+a single threshold. **AR100** measures average recall at up to 100 detections. All scores are
+in points, with higher values better. FOLO uses SEBF and DFL-Rank throughout the table.
 
 | Detector | Download bytes | Fused parameters | AP | AP50 | AP75 | AP small | AP medium | AP large | AR100 |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
@@ -27,16 +65,12 @@ These runs used one 640×640 input per image on Google Colab GPUs (`models-v2` F
 | `folo-s` (`models-v2`, `+edges`) | 4,927,244 | 8,170,025 | 45.73 | 63.54 | 49.82 | 26.49 | 50.13 | 61.38 | 66.35 |
 | `yolo26s` (NMS) | 20,422,725 | 9,496,140 | 48.50 | 65.51 | 52.53 | 30.86 | 53.02 | 65.49 | 67.45 |
 
-At 45.58 AP (`45.73` with `--refine-edges`), `folo-s` scores 4.69 points above `yolo26n` NMS and 2.92 below `yolo26s` NMS (`+2.02 AP` over the previous `models` `folo-s` at `43.56`). The Small download is 11.1% smaller than `yolo26n.pt` and 75.9% (`4.14×`) smaller than `yolo26s.pt`. Its fused network has 3.39 times as many parameters as `yolo26n` and 14.0% fewer than `yolo26s`. Nano scores 40.14 AP (`40.36` with `--refine-edges`, `+1.48 AP` over the previous `models` `folo-n` at `38.66`): with edge refinement it exceeds `yolo26n`'s end-to-end head (`40.28 AP`) and beats `yolo26n` NMS on `AP50` (`57.17` vs `56.85`), `AP small` (`21.04` vs `20.75`), and `AR100` (`61.36` vs `60.49`), while trailing `yolo26n` NMS overall by 0.53 AP (0.75 without edges). It has 2.1% fewer fused parameters than `yolo26n` and its download is 67.5% (`3.08×`) smaller.
+Nano with edges scores 40.36 AP. The [other YOLO26n head](#reproduce-the-accuracy-runs)
+scores 40.28 AP. The table uses the stronger NMS result throughout. Nano with edges
+has higher AP50, small-object AP and AR100 than YOLO26n NMS, while YOLO26n NMS scores
+higher on AP75, medium and large objects, and overall AP.
 
 Changing only the FOLO postprocessing to `--fusion none --score none --iou 0.70` gave 38.93 AP for Nano and 44.67 AP for Small in `pycocotools`. All FOLO runs used one detector pass.
-
-<p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="img/charts/models-v2-dark.svg">
-    <img src="img/charts/models-v2-light.svg" alt="FOLO models-v2 vs YOLO26 footprint and Nano COCO val2017 wins. Download size: folo-n 1.80 vs 5.54 MB (3.1x smaller), folo-s 4.93 vs 20.42 MB (4.1x smaller). Fused parameters: folo-n 2.36M vs 2.41M (-2%), folo-s 8.17M vs 9.50M (-14%). Nano COCO val2017 wins (pycocotools, SEBF + DFL-Rank + edges, COCO-only): AP vs yolo26n E2E 40.36 vs 40.28 (+0.08), AP50 vs NMS 57.17 vs 56.85 (+0.32), AP small vs NMS 21.04 vs 20.75 (+0.29), AR100 vs NMS 61.36 vs 60.49 (+0.87)." width="840">
-  </picture>
-</p>
 
 ### Prediction latency
 
@@ -49,6 +83,15 @@ batch one, a square 640×640 input, confidence 0.25 and a 300-box limit.
 The 90th percentile (p90) shows the slower end of that distribution. The range spans
 the fastest and slowest round medians. Each round used the same 64 photos, with box
 counts summed across all 64.
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark) and (max-width: 540px)" srcset="img/charts/prediction-latency-narrow-dark.svg">
+    <source media="(max-width: 540px)" srcset="img/charts/prediction-latency-narrow-light.svg">
+    <source media="(prefers-color-scheme: dark)" srcset="img/charts/prediction-latency-dark.svg">
+    <img src="img/charts/prediction-latency-light.svg" alt="FP32 prediction on one i7-14700KF performance core. Median and p90 in milliseconds. Nano took 49.79 and 55.35, or 49.96 and 55.05 with edges. YOLO26n took 69.05 and 74.11 with NMS, or 69.69 and 75.55 end-to-end. Small took 154.97 and 162.10, or 154.83 and 163.76 with edges. YOLO26s took 217.61 and 229.31 with NMS, or 216.83 and 226.61 end-to-end." width="800">
+  </picture>
+</p>
 
 <!-- matched-predict:begin -->
 
@@ -144,11 +187,28 @@ recorded call times split into distinct fast and slow groups.
 
 ### Download size and computation
 
-File sizes include the original packaging. FOLO uses [mixed-width lookup tables](FORMAT.md#training-initializers), and the published Ultralytics files use PyTorch checkpoints. At two bytes per fused parameter, the dense tensor payloads alone would occupy 4,717,472 bytes for `folo-n`, 4,817,864 for `yolo26n`, 16,340,050 for `folo-s` and 18,992,280 for `yolo26s`.
+Both FOLO files are smaller downloads than YOLO26n. The files use different packaging.
+FOLO uses [mixed-width lookup tables](FORMAT.md#training-initializers) and Ultralytics
+distributes PyTorch checkpoints. FOLO expands the weights on load, so file size alone
+cannot tell you how much memory inference will take.
+
+| Model | Download (MB) ↓ | Fused parameters | GFLOPs at 640 | Dense FP16 weights (bytes) |
+|---|---:|---:|---:|---:|
+| `folo-n` | 1.80 | 2,358,736 | 5.488 | 4,717,472 |
+| `yolo26n` | 5.54 | 2,408,932 | 5.480 | 4,817,864 |
+| `folo-s` | 4.93 | 8,170,025 | 20.563 | 16,340,050 |
+| `yolo26s` | 20.42 | 9,496,140 | 20.933 | 18,992,280 |
+
+One MB is 1,000,000 bytes. The final column counts two bytes for each fused parameter.
+Small’s download is 75.9% smaller than YOLO26s and the fused network has 14.0% fewer parameters.
+For Nano the corresponding figures are 67.5% and 2.1%.
 
 The `models-v2` FOLO models have 2,366,352 and 10,733,322 trainable parameters before fusion. The two YOLO training graphs have 2,572,280 and 10,009,784. [DFL-Rank](notes/rank-decoder.md) adds 350 learned coefficients and 50 normalization values in the FOLO runtime. Counting all 400 alongside the fused parameters gives 2,359,136 values for Nano and 8,170,425 for Small.
 
-For a comparison of the networks, we counted the multiply-adds in convolution and matrix multiplication nodes at batch one (each multiply-add counts as two operations). At 640×640 the totals are 5.488 GFLOPs for `folo-n`, 5.480 for `yolo26n`, 20.563 for `folo-s` (`20.459` base `folo2-s-plus` plus `0.104` for the 1-loop Looped-FDR head), and 20.933 for `yolo26s`. These counts exclude preprocessing, activations and host-side decoding. They cannot predict runtime on a particular device.
+GFLOPs count convolution and matrix multiplication at batch one, with two operations
+per multiply-add. The Small total includes 0.104 GFLOPs for one Looped-FDR iteration
+on top of 20.459 for `folo2-s-plus`. These counts exclude preprocessing, activations
+and host-side decoding. Runtime also depends on the implementation and device.
 
 ### Reproduce the accuracy runs
 
@@ -183,7 +243,23 @@ for name in ("folo-n", "folo-s"):
 
 ### Model provenance
 
-Both `models-v2` detectors come from the six-stage COCO-only Super-KD campaign documented in [notes/coco-superkd-campaign.md](notes/coco-superkd-campaign.md), distilled from a from-scratch COCO-only `folo2-l-plus` teacher (`49.91 AP` on `val2017`) on `117,263` `train2017` images (holding `1,024` `train2017` images out as the campaign development split). `folo-n` (`stage6_folo_n_r3`, Ep 78) scored `40.22 AP` (`40.44 AP` with `--refine-edges`) before LUT1 packing; `folo-s` (`stage6_folo2_s_r2`, `folo2-s-plus` with `fdr_loops=1`, `mhc_neck=true`, `iou_head=false`, Ep 42) scored `45.78 AP` (`45.92 AP` with `--refine-edges`) before LUT1 packing. The [packing procedure](../bench/lut/README.md#run-on-a-colab-gpu) used 128 unlabeled COCO `train2017` images (`--lean` for Nano; default allocation for Small with the `112.9 KB` `head.fdr.*` and `neck.mhc_mix.*` adapters kept in F16) and [restores trainable BatchNorm layers](../bench/lut/README.md#one-file-for-inference-and-transfer).
+FOLO used COCO alone. YOLO26 used Objects365 pretraining. The scores compare released
+checkpoints with different data and training budgets. They do not isolate model architecture.
+
+The [six-stage Super-KD campaign](notes/coco-superkd-campaign.md) trained a `folo2-l-plus` teacher
+from scratch (49.91 AP) and distilled the two detectors. It used 117,263 images from `train2017`
+and held out 1,024 for development. Before packing, the selected checkpoints scored as follows.
+
+| Detector | Campaign checkpoint | Epoch | AP | AP with edges |
+|---|---|---:|---:|---:|
+| Nano | `stage6_folo_n_r3` | 78 | 40.22 | 40.44 |
+| Small | `stage6_folo2_s_r2` | 42 | 45.78 | 45.92 |
+
+Small uses `folo2-s-plus` with `fdr_loops=1`, `mhc_neck=true` and `iou_head=false`.
+[Packing](../bench/lut/README.md#run-on-a-colab-gpu) used 128 unlabeled COCO `train2017` images
+and [restored trainable BatchNorm layers](../bench/lut/README.md#one-file-for-inference-and-transfer).
+Nano used `--lean`. Small used the default allocation with 112.9 KB of `head.fdr.*` and
+`neck.mhc_mix.*` adapters kept in FP16.
 
 Both warm-started from the previous [`models`](https://github.com/himent12/folo/releases/tag/models) release (`folo-n.folo` `73b7c21f36fa60ce7c5c2ca5b4f499dcd2e4d398db707c22a8a957bb7ba0d385`, `38.66 AP`; `folo-s.folo` `d54060c466e0f9c6ed534ec66b25c3f80d08e35bfb96f2a32c965043292214c4`, `43.56 AP`, which remains online for older builds). That earlier `models` Nano checkpoint had started from the [compact box fit](notes/compact-nano.md) and was chosen between two packed candidates using `val2017` scores (with its earlier training including the `1,024` development images); see [notes/coco-superkd-campaign.md](notes/coco-superkd-campaign.md#campaign-split--evaluation-protocol) for full provenance details.
 
@@ -198,39 +274,41 @@ The following sections record earlier experiments. Their speed and accuracy numb
 
 ## Summary
 
-On one machine (an RTX 4080 SUPER and an i7-14700KF), at 640×640 and against the incumbent's best configuration for
-each row, folo-n is faster than yolo26n on every row measured: 4.3× to 5.9× at batch-1 latency on the GPU, 1.4× to
-3.9× at batch-16 throughput, 1.8× on the CPU and 1.9× to 2.7× in training, with about a quarter less GPU memory
-allocated. folo-s against yolo26s: 1.3× to 3.7×. The table of record is [FOLO targets](#folo-targets); FOLO's
-numbers are medians of runs alternated with its previous build (2026-11-13 for the rows
-[hill-climb 3](#hill-climb-3-2026-11-13) moved, the end-to-end ones on trained weights; 2026-11-12 for the rest), the
-incumbent's were measured on 2026-11-07. One difference in protocol is open, in the GPU batch-1 latency rows: both sides warm up with 25 calls
-(forward) or 10 (end to end), and FOLO's bench then keeps warming until a second has passed (since
-[Hill-climb 2](#hill-climb-2-2026-11-12)), which the incumbent's does not ([Method](#method)). The incumbent has not
-been measured again with that longer warm-up. The CPU rows warm up with 5 calls on both sides.
+**November 2026 · Original detectors.** The rest of this page tracks the earlier
+architectures, engine work and training experiments. For the current weights, see
+[Current detector downloads](#current-detector-downloads).
+
+On the RTX 4080 SUPER, the original Nano predictor took 1.60 ms per image in FP32,
+compared with 6.92 ms for YOLO26n. Small took 2.65 ms against 8.59 ms for YOLO26s.
+The GPU comparison allowed TF32 for YOLO26 convolutions. CPU rows used the i7-14700KF.
 
 <p align="center">
   <picture>
+    <source media="(prefers-color-scheme: dark) and (max-width: 540px)" srcset="img/charts/speed-by-size-narrow-dark.svg">
+    <source media="(max-width: 540px)" srcset="img/charts/speed-by-size-narrow-light.svg">
     <source media="(prefers-color-scheme: dark)" srcset="img/charts/speed-by-size-dark.svg">
-    <img src="img/charts/speed-by-size-light.svg" alt="How many times faster FOLO is than the YOLO26 model of the same size, folo-n and folo-s. GPU forward at batch 1: 4.5 and 2.3 times in f32, 5.9 and 3.7 times with the fastest precision of each. GPU forward at batch 16: 1.4 and 1.3 times in f32, 1.8 and 1.6 times in f16. GPU end to end: 4.3 and 3.2 times at batch 1, 3.9 and 3.1 times at batch 16. CPU forward 1.8 and 1.5 times, CPU end to end 1.8 and 1.7 times. Training step: 1.9 and 1.5 times in f32, 2.4 and 1.6 times with mixed precision." width="840">
+    <img src="img/charts/speed-by-size-light.svg" alt="November 2026, original detectors against YOLO26 of the same size. At batch one, GPU prediction was 4.3 times as fast for Nano and 3.2 for Small. At batch 16, FP16 throughput was 3.9 and 3.1 times as high. The FOLO targets table gives every workload." width="800">
   </picture>
 </p>
 
-Accuracy is the other half. Trained on COCO alone via the [six-stage Super-KD campaign](notes/coco-superkd-campaign.md)
-(distilled from a from-scratch `49.91 AP` `folo2-l-plus` teacher without external pretraining), the published
-[`models-v2`](https://github.com/himent12/folo/releases/tag/models-v2) weights reach **0.401 AP** on `folo-n` (**0.404**
-with `--refine-edges`, `1.80 MB` / `2.36M` fused params — beating `yolo26n` E2E at `0.403` and trailing `yolo26n` NMS
-at `0.409` by `0.005`, while leading on `AP50`, `AP small`, and `AR100`) and **0.456 AP** on `folo-s` (**0.457** with
-`--refine-edges`, `4.93 MB` / `8.17M` fused params — `0.028` behind `yolo26s` NMS at `0.485`, which uses Objects365
-pretraining, at `4.14×` smaller download size and `14%` fewer parameters). On a COCO subset at an equal budget FOLO's
-trainer matches Ultralytics per epoch, and fine-tuned on four small datasets with PR #988's unified defaults against the
-archived A40 `yolo26s` baselines, both `folo-s` (`+0.018` mean AP) and `folo2-s-plus-coco` (`+0.016` mean AP) reach
-higher mean AP on all four datasets ([Accuracy](#accuracy)).
+The [FOLO targets](#folo-targets) compare the best YOLO26 configuration per row on November 7
+with FOLO medians from November 12–13. We alternated FOLO runs with a previous build.
+The GPU batch-one tests warmed up both sides with 25 forward passes or 10 predictions.
+FOLO also kept warming up for at least one second, which can change GPU clocks.
+In these earlier CPU tests FOLO used 28 threads. The fastest YOLO26 runs used eight
+threads for Nano and 20 for Small. For a [matched CPU comparison](#prediction-latency), use the current detectors above.
+See [how we timed each workload](#method).
+
+In mixed precision, the Nano training step reached 594 images/s. The full trainer reached 613
+images/s with eight data workers. The step and trainer use [different timing windows](#method).
+The [fine-tuning runs](#fine-tuning-on-small-datasets) report accuracy across three seeds.
 
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="img/charts/accuracy-dark.svg">
-    <img src="img/charts/accuracy-light.svg" alt="Accuracy, FOLO against YOLO26 on a 0-1 AP scale. COCO val2017 (models-v2 packed with SEBF + DFL-Rank + edges vs Objects365-pretrained YOLO26): folo-n vs yolo26n E2E 0.404 against 0.403 (+0.001), folo-n vs yolo26n NMS 0.404 against 0.409 (-0.005), folo-s vs yolo26s NMS 0.457 against 0.485 (-0.028). Fine-tuned AP on four small datasets (folo-s vs archived A40 yolo26s, 3-seed mean): blood cells 0.631 against 0.621 (+0.010), brain tumours 0.417 against 0.367 (+0.051), signatures 0.987 against 0.980 (+0.007), medical pills 0.809 against 0.805 (level)." width="840">
+    <source media="(prefers-color-scheme: dark) and (max-width: 540px)" srcset="img/charts/speed-narrow-dark.svg">
+    <source media="(max-width: 540px)" srcset="img/charts/speed-narrow-light.svg">
+    <source media="(prefers-color-scheme: dark)" srcset="img/charts/speed-dark.svg">
+    <img src="img/charts/speed-light.svg" alt="Original Nano training against YOLO26n. Full training reached 388 versus 199 images per second in FP32, and 613 versus 224 with mixed precision. Peak memory during a step was 3,467 versus 4,517 MiB in FP32 and 2,022 versus 2,646 MiB with mixed precision." width="800">
   </picture>
 </p>
 
@@ -262,12 +340,12 @@ Terms used below:
 
 ### Charts
 
-The charts on this page, in the README and in [examples/coco](https://github.com/himent12/folo-examples/blob/main/coco/README.md) are SVG files in
-`docs/img/charts`, one per theme, drawn by `tools/charts/render.mjs` (plain Node, no dependencies) in the colours of
-`design/tokens.json`. Each group in `tools/charts/data.json` names its source. The README’s forecast chart uses
-the [FOLO-Omni benchmarks](OMNI.md#verified-rtx-4080-super-benchmarks). When a measurement changes, update the
-source and the data together, then run `node tools/charts/render.mjs`. The `site` workflow runs it with `--check`
-and fails when a committed chart differs from the data.
+The [chart generator](../tools/charts/README.md) draws standalone SVGs using the
+[shared design tokens](../design/tokens.json). The [data file](../tools/charts/data.json)
+names each source. Timings come from the [matched benchmark records](../bench/baselines/README.md#matched-prediction-latency).
+
+When a result changes, update the record and its text together, run `node tools/charts/render.mjs`
+and commit the figures. CI checks the numbers and generated files with `node tools/charts/render.mjs --check`.
 
 ## Machine
 
@@ -1365,8 +1443,10 @@ into those causes, and no equal-budget COCO comparison has been run.
 
 <p align="center">
   <picture>
+    <source media="(prefers-color-scheme: dark) and (max-width: 540px)" srcset="img/charts/coco-curves-narrow-dark.svg">
+    <source media="(max-width: 540px)" srcset="img/charts/coco-curves-narrow-light.svg">
     <source media="(prefers-color-scheme: dark)" srcset="img/charts/coco-curves-dark.svg">
-    <img src="img/charts/coco-curves-light.svg" alt="Validation mAP50-95 after each epoch for the three COCO runs from scratch: folo-n reaches 0.310 after 50 epochs, folo-n v2 0.313 at epoch 62 of 300, where it is paused, and folo-s 0.412 after 56 epochs. Every curve is still rising at its last epoch." width="840">
+    <img src="img/charts/coco-curves-light.svg" alt="Validation mAP from random weights rose to 0.310 after 50 epochs for Nano, 0.412 after 56 epochs for Small, and 0.313 after 62 epochs for a second Nano run." width="800">
   </picture>
 </p>
 
@@ -1600,6 +1680,19 @@ Trained on: NVIDIA A40; NVIDIA A40 (vulkan).
 | brain-tumor (val) | 0.3666 | **0.4172** (+0.0506) | **0.4210** (+0.0544) | 0.4355 | 0.3944 | 0.4185 *(s2 0.4489)* |
 | signature (val) | 0.9799 | **0.9867** (+0.0068) | 0.9802 (+0.0003) | 0.9818 | **0.9860** (+0.0042) | **0.9873** (+0.0055) |
 | medical-pills (val) | 0.8054 | **0.8094** (+0.0040) | **0.8105** (+0.0051) | 0.8027 | **0.8065** (+0.0038) | **0.8062** (+0.0035) |
+
+The largest mean difference was on brain tumour scans, at 5.06 AP points. On medical
+pills the means differed by 0.40 points and the three-seed ranges overlapped.
+The chart converts the table’s fractions to points. The two sets of runs used different GPUs.
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark) and (max-width: 540px)" srcset="img/charts/finetune-narrow-dark.svg">
+    <source media="(max-width: 540px)" srcset="img/charts/finetune-narrow-light.svg">
+    <source media="(prefers-color-scheme: dark)" srcset="img/charts/finetune-dark.svg">
+    <img src="img/charts/finetune-light.svg" alt="Three-seed mean AP and ranges for folo-s and YOLO26s. FOLO scored higher on average across four datasets. The ranges overlapped on medical pills." width="800">
+  </picture>
+</p>
 
 **PR #988 reading.** With the unified defaults on `folo-s` (starting from `folo-s-coco`, AP 0.416) and on
 `folo2-s-plus-coco` (AP 0.430, 8.11 M fused), both small models surpass the archived `yolo26s` baselines on mean AP across

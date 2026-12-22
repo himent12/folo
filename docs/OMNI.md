@@ -2049,7 +2049,20 @@ All tables below are verified measurements from **NVIDIA GeForce RTX 4080 SUPER*
 `tensor_cores = true` via `--tensor-cores`, `--release`) reported in
 [examples/omni-arena/README.md](https://github.com/himent12/folo-examples/blob/main/omni-arena/README.md).
 
-The [forecast chart](../README.md#forecasting-objects-with-folo-omni) plots the Axis 3 tables below.
+At four steps ahead, `folo-omni-n` reached 0.9518 mAP@0.50 on Arena and 0.9400 on Breakout.
+By step sixteen those scores had fallen to 0.4713 and 0.7105. The [README](../README.md#forecasting-objects-with-folo-omni)
+summarizes the occlusion tests alongside these forecasts.
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark) and (max-width: 540px)" srcset="img/charts/omni-forecast-narrow-dark.svg">
+    <source media="(max-width: 540px)" srcset="img/charts/omni-forecast-narrow-light.svg">
+    <source media="(prefers-color-scheme: dark)" srcset="img/charts/omni-forecast-dark.svg">
+    <img src="img/charts/omni-forecast-light.svg" alt="Forecast mAP at IoU 0.50 for 1, 2, 4, 8 and 16 steps ahead. Arena scores 0.9918, 0.9851, 0.9518, 0.7519 and 0.4713. Breakout scores 0.9377, 0.9235, 0.9400, 0.7157 and 0.7105." width="800">
+  </picture>
+</p>
+
+The chart plots the two Axis 3 tables below.
 The [evaluator](../crates/folo-bench/src/omni/eval/mod.rs) supplies the simulator's action sequence one step
 at a time. Each value is mAP@0.50 for predicted boxes at that specific future step, measured against the
 simulator's boxes.

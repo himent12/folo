@@ -1,33 +1,64 @@
-# tools/charts: the charts of the README and docs
+# Benchmark charts
 
-The benchmark and curve charts in [README.md](../../README.md), [docs/BENCHMARKS.md](../../docs/BENCHMARKS.md) and
-[examples/coco](https://github.com/himent12/folo-examples/blob/main/coco/README.md) are static SVG files in `docs/img/charts/`, drawn by this generator.
-It is plain Node (no dependencies, no `npm install`) and takes its colours and fonts from `design/tokens.json`. The
-rules for changing a number are in [docs/BENCHMARKS.md, Charts](../../docs/BENCHMARKS.md#charts).
+The [project README](../../README.md) and the guides for [detectors](../../docs/BENCHMARKS.md),
+[FOLO-Omni](../../docs/OMNI.md#verified-rtx-4080-super-benchmarks) and
+[world models](../../docs/WORLD.md#december-2026-rollout-measurements) use these standalone SVGs.
+Each figure has a wide and a phone layout in both light and dark themes.
+All rendering runs locally with Node and the standard library.
 
-| file | what it does |
+## Update a measurement
+
+1. Check the source listed in [data.json](data.json). Keep COCO scores in points, file sizes in
+   bytes and the original per-epoch validation curves in fractions. Update the source table,
+   figure data, related prose and image descriptions together.
+2. For new [predictor timings](../../bench/baselines/README.md#matched-prediction-latency),
+   update the raw result file and regenerate the latency table. The chart reads the
+   individual times directly. Keep measured latency separate from the COCO scoring run.
+3. Regenerate and verify the figures from the repository root.
+
+```sh
+node tools/charts/render.mjs
+node tools/charts/render.mjs --check
+cd site
+npm ci
+npm run check
+npm run check:charts
+```
+
+CI checks the committed files against the renderer. The additional `check:charts` command uses
+installed Chrome to check for clipping and text collisions in Geist, the system font and Arial.
+Review the figures at both widths before committing [the SVGs](../../docs/img/charts/).
+Check that the marks match their labels, that color is never the only key and that the
+measurement settings and limitations travel with each chart.
+
+## Files
+
+| File | Responsibility |
 |---|---|
-| [`data.json`](data.json) | every number the charts show; each group's `source` names the document section or the run records it was copied from (`coco_curves`: the runs' `metrics.jsonl`) |
-| [`render.mjs`](render.mjs) | the chart definitions; writes `docs/img/charts/<name>-light.svg` and `<name>-dark.svg`, or with `--check` compares them |
-| [`grid.mjs`](grid.mjs) | the multi-card dashboard layout used for `speed`, `accuracy` and `models-v2` |
-| [`bars.mjs`](bars.mjs) | the horizontal grouped bar layout used for `speed-by-size` |
-| [`lines.mjs`](lines.mjs) | line charts for consecutive epochs (`coco-curves`) and sampled horizons (`omni-forecast`) |
-| [`lib.mjs`](lib.mjs) | shared pieces: the theme read from `design/tokens.json`, SVG primitives, gradients, pills, and text-width estimates |
+| [data.json](data.json) | Model specifications and scores, solver throughput, forecast and training curves, fine-tuning spreads and historical runs |
+| [records.mjs](records.mjs) | Check the model selector, scores, costs, forecast horizons, solver throughput and three-seed ranges against source tables. Verify historical thread and memory comparisons against raw runs and recompute latency summaries from all 4,096 calls |
+| [render.mjs](render.mjs) | Build the figure set and check for missing, stale or unexpected files |
+| [lib.mjs](lib.mjs) | SVG elements, scales, [tokens](../../design/tokens.json), [wordmark](../../design/artwork.json) and text alternatives |
+| [columns.mjs](columns.mjs) | Grouped bars from a shared zero baseline for COCO scores and rollout throughput |
+| [detectors.mjs](detectors.mjs) | Directly labeled AP versus download size |
+| [latency.mjs](latency.mjs) | Predictor medians and 90th percentiles |
+| [comparisons.mjs](comparisons.mjs) | Fine-tuning means and seed ranges, historical speed ratios, training throughput and memory |
+| [lines.mjs](lines.mjs) | Forecast horizons in doublings and training curves by epoch |
+| [check-charts.ts](../../site/scripts/check-charts.ts) | Chrome layout checks |
 
-`render.mjs` draws six charts in light and dark themes. The README uses `speed`, `models-v2`, `accuracy` and `omni-forecast`.
-The forecast chart uses the two Axis 3 tables in [the Omni benchmarks](../../docs/OMNI.md#verified-rtx-4080-super-benchmarks).
-The detection benchmarks use `models-v2`, `speed-by-size`, `accuracy` and `coco-curves`.
+## Embed a chart
 
-## Changing a number
+Use the four sources below in this order. The [site](../../site/README.md) recognizes this
+pattern so the theme switch and the width choice work independently. Use relative paths from
+the Markdown file and provide a short summary of the plotted values.
 
-1. Change it in the document it comes from (the `source` of its group in `data.json`).
-2. Change it in `data.json`. A row's `text` is the value as printed, and must equal its `values` entry rounded to
-   the digits it shows; `render.mjs` refuses to run otherwise.
-3. Run `node tools/charts/render.mjs` from the repository root and commit the changed SVG files with the data.
-
-`node tools/charts/render.mjs --check` exits 1 when a committed chart is missing, differs from what the data gives,
-or is a file in `docs/img/charts/` that the script does not draw. CI runs it in `.github/workflows/site.yml`, step
-"charts", on every pull request. The README, docs and the alt text of each `<img>` carry the same numbers as prose,
-and `--check` does not read those: keep them in step by hand.
-
-[Up: tools/](../README.md)
+```html
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark) and (max-width: 540px)" srcset="docs/img/charts/accuracy-narrow-dark.svg">
+    <source media="(max-width: 540px)" srcset="docs/img/charts/accuracy-narrow-light.svg">
+    <source media="(prefers-color-scheme: dark)" srcset="docs/img/charts/accuracy-dark.svg">
+    <img src="docs/img/charts/accuracy-light.svg" alt="Nano gained 1.48 AP and Small gained 2.02 AP over the previous release." width="800">
+  </picture>
+</p>
+```

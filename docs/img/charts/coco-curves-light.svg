@@ -1,53 +1,53 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 840 462" width="840" height="462" role="img" aria-labelledby="t d" font-family="Geist, system-ui, -apple-system, 'Segoe UI', sans-serif">
-<title id="t">COCO from scratch: validation mAP50-95 by epoch</title>
-<desc id="d">Line chart of validation mAP50-95 after each epoch for three training runs on COCO from random weights. folo-n, 50 epochs: 0.310 after 50 epochs. folo-s, 56 epochs: 0.412 after 56 epochs. folo-n v2, paused at 62 of 300: 0.313 after 62 epochs.</desc>
-<defs>
-<linearGradient id="area-lead" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#AD6C00" stop-opacity="0.12"/><stop offset="100%" stop-color="#AD6C00" stop-opacity="0"/></linearGradient>
-</defs>
-<rect x="0.5" y="0.5" width="839" height="461" rx="10" fill="#FFFFFF" stroke="#E0E2E5"/>
-<text x="24" y="40" font-size="17" font-weight="600" letter-spacing="-0.015em" fill="#0C0E12">COCO from scratch: validation mAP50-95 by epoch</text>
-<text x="24" y="59" font-size="12" fill="#5E6979">The trainer's own validation after every epoch, 640 px, one GPU</text>
-<rect x="24" y="74" width="14" height="3" rx="1.5" fill="#0A8FD6"/>
-<text x="44" y="79.5" font-size="12" fill="#485362">folo-n, 50 epochs</text>
-<rect x="161.92" y="74" width="14" height="3" rx="1.5" fill="#AD6C00"/>
-<text x="181.92" y="79.5" font-size="12" fill="#485362">folo-s, 56 epochs</text>
-<rect x="299.84" y="74" width="14" height="3" rx="1.5" fill="#C026D3"/>
-<text x="319.84" y="79.5" font-size="12" fill="#485362">folo-n v2, paused at 62 of 300</text>
-<rect x="24" y="92" width="792" height="312" rx="8" fill="#F8F9FC" stroke="#EDEEEF"/>
-<path d="M82 350.5L678 350.5" stroke="#D2D3D7" stroke-width="1" fill="none"/>
-<text x="72" y="354.5" font-size="11.5" font-family="'Geist Mono', ui-monospace, 'SF Mono', 'Cascadia Mono', Consolas, monospace" text-anchor="end" fill="#5E6979">0</text>
-<path d="M82 297.5L678 297.5" stroke="#EAEBEE" stroke-width="1" stroke-dasharray="3 3" fill="none"/>
-<text x="72" y="301.5" font-size="11.5" font-family="'Geist Mono', ui-monospace, 'SF Mono', 'Cascadia Mono', Consolas, monospace" text-anchor="end" fill="#5E6979">0.1</text>
-<path d="M82 243.5L678 243.5" stroke="#EAEBEE" stroke-width="1" stroke-dasharray="3 3" fill="none"/>
-<text x="72" y="247.5" font-size="11.5" font-family="'Geist Mono', ui-monospace, 'SF Mono', 'Cascadia Mono', Consolas, monospace" text-anchor="end" fill="#5E6979">0.2</text>
-<path d="M82 190.5L678 190.5" stroke="#EAEBEE" stroke-width="1" stroke-dasharray="3 3" fill="none"/>
-<text x="72" y="194.5" font-size="11.5" font-family="'Geist Mono', ui-monospace, 'SF Mono', 'Cascadia Mono', Consolas, monospace" text-anchor="end" fill="#5E6979">0.3</text>
-<path d="M82 137.5L678 137.5" stroke="#EAEBEE" stroke-width="1" stroke-dasharray="3 3" fill="none"/>
-<text x="72" y="141.5" font-size="11.5" font-family="'Geist Mono', ui-monospace, 'SF Mono', 'Cascadia Mono', Consolas, monospace" text-anchor="end" fill="#5E6979">0.4</text>
-<text x="82" y="368" font-size="11.5" font-family="'Geist Mono', ui-monospace, 'SF Mono', 'Cascadia Mono', Consolas, monospace" text-anchor="middle" fill="#5E6979">0</text>
-<path d="M175.5 350L175.5 354" stroke="#D2D3D7" stroke-width="1" fill="none"/>
-<text x="175.13" y="368" font-size="11.5" font-family="'Geist Mono', ui-monospace, 'SF Mono', 'Cascadia Mono', Consolas, monospace" text-anchor="middle" fill="#5E6979">10</text>
-<path d="M268.5 350L268.5 354" stroke="#D2D3D7" stroke-width="1" fill="none"/>
-<text x="268.25" y="368" font-size="11.5" font-family="'Geist Mono', ui-monospace, 'SF Mono', 'Cascadia Mono', Consolas, monospace" text-anchor="middle" fill="#5E6979">20</text>
-<path d="M361.5 350L361.5 354" stroke="#D2D3D7" stroke-width="1" fill="none"/>
-<text x="361.38" y="368" font-size="11.5" font-family="'Geist Mono', ui-monospace, 'SF Mono', 'Cascadia Mono', Consolas, monospace" text-anchor="middle" fill="#5E6979">30</text>
-<path d="M455.5 350L455.5 354" stroke="#D2D3D7" stroke-width="1" fill="none"/>
-<text x="454.5" y="368" font-size="11.5" font-family="'Geist Mono', ui-monospace, 'SF Mono', 'Cascadia Mono', Consolas, monospace" text-anchor="middle" fill="#5E6979">40</text>
-<path d="M548.5 350L548.5 354" stroke="#D2D3D7" stroke-width="1" fill="none"/>
-<text x="547.63" y="368" font-size="11.5" font-family="'Geist Mono', ui-monospace, 'SF Mono', 'Cascadia Mono', Consolas, monospace" text-anchor="middle" fill="#5E6979">50</text>
-<path d="M641.5 350L641.5 354" stroke="#D2D3D7" stroke-width="1" fill="none"/>
-<text x="640.75" y="368" font-size="11.5" font-family="'Geist Mono', ui-monospace, 'SF Mono', 'Cascadia Mono', Consolas, monospace" text-anchor="middle" fill="#5E6979">60</text>
-<text x="380" y="386" font-size="11.5" text-anchor="middle" fill="#5E6979">epoch</text>
-<path d="M91.31 337.95L100.63 298.96L109.94 269.09L119.25 237.79L128.56 219.92L137.88 205.79L147.19 196.13L156.5 189.79L165.81 184.83L175.13 181.68L184.44 179.12L193.75 176.83L203.06 174.64L212.38 172.83L221.69 170.96L231 169.2L240.31 167.6L249.63 165.68L258.94 163.87L268.25 162.05L277.56 160.24L286.88 158.59L296.19 156.88L305.5 155.28L314.81 153.73L324.13 152.08L333.44 150.69L342.75 149.31L352.06 147.92L361.38 146.8L370.69 145.63L380 144.83L389.31 143.87L398.63 142.96L407.94 142.27L417.25 141.41L426.56 140.45L435.88 139.55L445.19 138.96L454.5 138L463.81 137.2L473.13 136.61L482.44 135.87L491.75 135.23L501.06 134.27L510.38 133.63L519.69 133.15L529 132.61L538.31 132.13L547.63 131.81L556.94 131.44L566.25 131.07L575.56 130.85L584.88 130.59L594.19 130.53L603.5 130.43L603.5 350L91.31 350Z" fill="url(#area-lead)"/>
-<path d="M91.31 348.77L100.63 334.8L109.94 315.76L119.25 294.96L128.56 278.37L137.88 265.89L147.19 256.24L156.5 249.89L165.81 245.2L175.13 241.79L184.44 239.12L193.75 236.99L203.06 234.85L212.38 232.88L221.69 231.01L231 228.83L240.31 226.8L249.63 224.88L258.94 223.07L268.25 220.93L277.56 218.8L286.88 216.72L296.19 214.37L305.5 212.67L314.81 211.01L324.13 209.31L333.44 207.71L342.75 206.11L352.06 204.51L361.38 203.07L370.69 201.68L380 200.29L389.31 199.17L398.63 198.16L407.94 197.09L417.25 195.87L426.56 194.69L435.88 193.52L445.19 192.51L454.5 191.28L463.81 190.75L473.13 189.79L482.44 188.67L491.75 187.76L501.06 187.07L510.38 186.43L519.69 185.57L529 185.2L538.31 184.93L547.63 184.67" stroke="#0A8FD6" stroke-width="2.25" fill="none" stroke-linejoin="round" stroke-linecap="round"/>
-<path d="M91.31 337.95L100.63 298.96L109.94 269.09L119.25 237.79L128.56 219.92L137.88 205.79L147.19 196.13L156.5 189.79L165.81 184.83L175.13 181.68L184.44 179.12L193.75 176.83L203.06 174.64L212.38 172.83L221.69 170.96L231 169.2L240.31 167.6L249.63 165.68L258.94 163.87L268.25 162.05L277.56 160.24L286.88 158.59L296.19 156.88L305.5 155.28L314.81 153.73L324.13 152.08L333.44 150.69L342.75 149.31L352.06 147.92L361.38 146.8L370.69 145.63L380 144.83L389.31 143.87L398.63 142.96L407.94 142.27L417.25 141.41L426.56 140.45L435.88 139.55L445.19 138.96L454.5 138L463.81 137.2L473.13 136.61L482.44 135.87L491.75 135.23L501.06 134.27L510.38 133.63L519.69 133.15L529 132.61L538.31 132.13L547.63 131.81L556.94 131.44L566.25 131.07L575.56 130.85L584.88 130.59L594.19 130.53L603.5 130.43" stroke="#AD6C00" stroke-width="2.25" fill="none" stroke-linejoin="round" stroke-linecap="round"/>
-<path d="M91.31 348.77L100.63 334.59L109.94 316.24L119.25 296.03L128.56 278.69L137.88 266.37L147.19 256.51L156.5 250.05L165.81 246.21L175.13 243.33L184.44 240.77L193.75 238.43L203.06 236.45L212.38 234.48L221.69 232.67L231 230.48L240.31 228.61L249.63 226.69L258.94 224.61L268.25 222.64L277.56 220.67L286.88 218.85L296.19 216.72L305.5 214.8L314.81 213.2L324.13 211.39L333.44 209.79L342.75 208.13L352.06 206.43L361.38 204.93L370.69 203.76L380 202.69L389.31 201.57L398.63 200.51L407.94 199.71L417.25 198.59L426.56 197.63L435.88 196.56L445.19 195.71L454.5 194.48L463.81 193.63L473.13 192.77L482.44 191.97L491.75 191.17L501.06 190.64L510.38 190.16L519.69 189.41L529 188.67L538.31 188.29L547.63 187.76L556.94 187.23L566.25 186.85L575.56 186.37L584.88 186L594.19 185.57L603.5 185.09L612.81 184.93L622.13 184.29L631.44 184.08L640.75 183.55L650.06 183.17L659.38 182.85" stroke="#C026D3" stroke-width="2.25" fill="none" stroke-linejoin="round" stroke-linecap="round"/>
-<circle cx="547.63" cy="184.67" r="4.5" fill="#0A8FD6" stroke="#F8F9FC" stroke-width="2"/>
-<text x="541.63" y="205.67" font-size="12" xml:space="preserve"><tspan font-family="'Geist Mono', ui-monospace, 'SF Mono', 'Cascadia Mono', Consolas, monospace" font-weight="600" fill="#0C0E12">0.310</tspan><tspan fill="#485362"> folo-n</tspan></text>
-<circle cx="603.5" cy="130.43" r="4.5" fill="#AD6C00" stroke="#F8F9FC" stroke-width="2"/>
-<text x="613.5" y="134.43" font-size="12" xml:space="preserve"><tspan font-family="'Geist Mono', ui-monospace, 'SF Mono', 'Cascadia Mono', Consolas, monospace" font-weight="600" fill="#0C0E12">0.412</tspan><tspan fill="#485362"> folo-s</tspan></text>
-<circle cx="659.38" cy="182.85" r="4.5" fill="#C026D3" stroke="#F8F9FC" stroke-width="2"/>
-<text x="669.38" y="186.85" font-size="12" xml:space="preserve"><tspan font-family="'Geist Mono', ui-monospace, 'SF Mono', 'Cascadia Mono', Consolas, monospace" font-weight="600" fill="#0C0E12">0.313</tspan><tspan fill="#485362"> folo-n v2</tspan></text>
-<text x="24" y="428" font-size="11.5" fill="#5E6979">Each run was still rising at its last epoch. The final weights score AP 0.314 (folo-n), 0.317 (folo-n v2) and 0.416 (folo-s) with pycocotools. Runs</text>
-<text x="24" y="444" font-size="11.5" fill="#5E6979">&amp; commands: examples/coco/README.md.</text>
+<svg xmlns="http://www.w3.org/2000/svg" width="800" height="519" viewBox="0 0 800 519" role="img" aria-labelledby="title desc" font-family="Geist, system-ui, -apple-system, 'Segoe UI', sans-serif" style="font-variant-numeric:tabular-nums">
+<title id="title">COCO training from scratch</title>
+<desc id="desc">Validation mAP@0.50–0.95 ↑   ·   640 × 640   ·   Original training runs folo-n, 50 epochs ends at 0.310. folo-s, 56 epochs ends at 0.412. folo-n v2, paused at 62 of 300 ends at 0.313. Trainer validation after each epoch. The second Nano run paused at epoch 62. These runs predate the models-v2 release.</desc>
+<rect x=".5" y=".5" width="799" height="518" rx="12" fill="#FFFFFF" stroke="#15223922"/>
+<text x="36" y="51" text-anchor="start" font-size="30" font-weight="600" fill="#0C0E12" letter-spacing="-0.02em">COCO training from scratch</text>
+<text x="36" y="80" text-anchor="start" font-size="17" font-weight="400" fill="#485362">Validation mAP@0.50–0.95 ↑   ·   640 × 640   ·   Original training runs</text>
+<path d="M79 366L637 366" fill="none" stroke="#0A0E1429" stroke-width="1"/>
+<text x="67" y="371" text-anchor="end" font-size="15" font-weight="400" fill="#5E6979">0</text>
+<path d="M79 311.56L637 311.56" fill="none" stroke="#0A0E140F" stroke-width="1"/>
+<text x="67" y="316.56" text-anchor="end" font-size="15" font-weight="400" fill="#5E6979">0.1</text>
+<path d="M79 257.11L637 257.11" fill="none" stroke="#0A0E140F" stroke-width="1"/>
+<text x="67" y="262.11" text-anchor="end" font-size="15" font-weight="400" fill="#5E6979">0.2</text>
+<path d="M79 202.67L637 202.67" fill="none" stroke="#0A0E140F" stroke-width="1"/>
+<text x="67" y="207.67" text-anchor="end" font-size="15" font-weight="400" fill="#5E6979">0.3</text>
+<path d="M79 148.22L637 148.22" fill="none" stroke="#0A0E140F" stroke-width="1"/>
+<text x="67" y="153.22" text-anchor="end" font-size="15" font-weight="400" fill="#5E6979">0.4</text>
+<path d="M79 366L79 371" fill="none" stroke="#0A0E1429" stroke-width="1"/>
+<text x="79" y="390" text-anchor="middle" font-size="15" font-weight="400" fill="#5E6979">0</text>
+<path d="M166.19 366L166.19 371" fill="none" stroke="#0A0E1429" stroke-width="1"/>
+<text x="166.19" y="390" text-anchor="middle" font-size="15" font-weight="400" fill="#5E6979">10</text>
+<path d="M253.38 366L253.38 371" fill="none" stroke="#0A0E1429" stroke-width="1"/>
+<text x="253.38" y="390" text-anchor="middle" font-size="15" font-weight="400" fill="#5E6979">20</text>
+<path d="M340.56 366L340.56 371" fill="none" stroke="#0A0E1429" stroke-width="1"/>
+<text x="340.56" y="390" text-anchor="middle" font-size="15" font-weight="400" fill="#5E6979">30</text>
+<path d="M427.75 366L427.75 371" fill="none" stroke="#0A0E1429" stroke-width="1"/>
+<text x="427.75" y="390" text-anchor="middle" font-size="15" font-weight="400" fill="#5E6979">40</text>
+<path d="M514.94 366L514.94 371" fill="none" stroke="#0A0E1429" stroke-width="1"/>
+<text x="514.94" y="390" text-anchor="middle" font-size="15" font-weight="400" fill="#5E6979">50</text>
+<path d="M602.13 366L602.13 371" fill="none" stroke="#0A0E1429" stroke-width="1"/>
+<text x="602.13" y="390" text-anchor="middle" font-size="15" font-weight="400" fill="#5E6979">60</text>
+<text x="358" y="419" text-anchor="middle" font-size="17" font-weight="500" fill="#485362">Epoch</text>
+<path d="M87.72 364.75L96.44 350.48L105.16 331.05L113.88 309.81L122.59 292.88L131.31 280.14L140.03 270.29L148.75 263.81L157.47 259.02L166.19 255.53L174.91 252.81L183.63 250.63L192.34 248.45L201.06 246.44L209.78 244.53L218.5 242.3L227.22 240.23L235.94 238.27L244.66 236.42L253.38 234.24L262.09 232.07L270.81 229.94L279.53 227.55L288.25 225.81L296.97 224.12L305.69 222.38L314.41 220.74L323.13 219.11L331.84 217.48L340.56 216.01L349.28 214.59L358 213.17L366.72 212.03L375.44 211L384.16 209.91L392.88 208.66L401.59 207.46L410.31 206.26L419.03 205.23L427.75 203.97L436.47 203.43L445.19 202.45L453.91 201.31L462.63 200.38L471.34 199.67L480.06 199.02L488.78 198.15L497.5 197.77L506.22 197.49L514.94 197.22" fill="none" stroke="#066EA7" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+<circle cx="514.94" cy="197.22" r="4" fill="#066EA7" stroke="#FFFFFF" stroke-width="1.5"/>
+<path d="M519.94 197.22L640 254.22" fill="none" stroke="#066EA7" stroke-width="1.25"/>
+<text x="655" y="248.22" text-anchor="start" font-size="17" font-weight="600" fill="#066EA7">folo-n</text>
+<text x="655" y="278.22" text-anchor="start" font-size="21" font-weight="600" fill="#0C0E12">0.310</text>
+<path d="M87.72 353.7L96.44 313.9L105.16 283.41L113.88 251.45L122.59 233.21L131.31 218.78L140.03 208.93L148.75 202.45L157.47 197.39L166.19 194.17L174.91 191.56L183.63 189.22L192.34 186.99L201.06 185.14L209.78 183.23L218.5 181.43L227.22 179.8L235.94 177.84L244.66 175.99L253.38 174.14L262.09 172.29L270.81 170.6L279.53 168.86L288.25 167.22L296.97 165.64L305.69 163.96L314.41 162.54L323.13 161.13L331.84 159.71L340.56 158.57L349.28 157.37L358 156.55L366.72 155.57L375.44 154.65L384.16 153.94L392.88 153.07L401.59 152.09L410.31 151.16L419.03 150.56L427.75 149.58L436.47 148.77L445.19 148.17L453.91 147.41L462.63 146.75L471.34 145.77L480.06 145.12L488.78 144.63L497.5 144.08L506.22 143.59L514.94 143.27L523.66 142.89L532.38 142.51L541.09 142.29L549.81 142.02L558.53 141.96L567.25 141.85" fill="none" stroke="#945B00" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" stroke-dasharray="10 5"/>
+<rect x="563.25" y="137.85" width="8" height="8" rx="1" fill="#945B00" stroke="#FFFFFF" stroke-width="1.5"/>
+<path d="M572.25 141.85L640 133.85" fill="none" stroke="#945B00" stroke-width="1.25"/>
+<text x="655" y="127.85" text-anchor="start" font-size="17" font-weight="600" fill="#945B00">folo-s</text>
+<text x="655" y="157.85" text-anchor="start" font-size="21" font-weight="600" fill="#0C0E12">0.412</text>
+<path d="M87.72 364.75L96.44 350.27L105.16 331.54L113.88 310.9L122.59 293.21L131.31 280.63L140.03 270.56L148.75 263.97L157.47 260.05L166.19 257.11L174.91 254.5L183.63 252.1L192.34 250.09L201.06 248.07L209.78 246.22L218.5 243.99L227.22 242.08L235.94 240.12L244.66 238L253.38 235.99L262.09 233.97L270.81 232.12L279.53 229.94L288.25 227.98L296.97 226.35L305.69 224.5L314.41 222.87L323.13 221.18L331.84 219.44L340.56 217.91L349.28 216.71L358 215.62L366.72 214.48L375.44 213.39L384.16 212.58L392.88 211.43L401.59 210.45L410.31 209.36L419.03 208.49L427.75 207.24L436.47 206.37L445.19 205.5L453.91 204.68L462.63 203.86L471.34 203.32L480.06 202.83L488.78 202.07L497.5 201.31L506.22 200.92L514.94 200.38L523.66 199.84L532.38 199.45L541.09 198.96L549.81 198.58L558.53 198.15L567.25 197.66L575.97 197.49L584.69 196.84L593.41 196.62L602.13 196.08L610.84 195.7L619.56 195.37" fill="none" stroke="#AE21BF" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" stroke-dasharray="3 5"/>
+<path d="M619.56 190.37l5 5 -5 5 -5 -5Z" fill="#AE21BF" stroke="#FFFFFF" stroke-width="1.5"/>
+<path d="M624.56 195.37L640 193.37" fill="none" stroke="#AE21BF" stroke-width="1.25"/>
+<text x="655" y="187.37" text-anchor="start" font-size="17" font-weight="600" fill="#AE21BF">folo-n v2</text>
+<text x="655" y="217.37" text-anchor="start" font-size="21" font-weight="600" fill="#0C0E12">0.313</text>
+<path d="M36 441L764 441" fill="none" stroke="#0A0E1429" stroke-width="1"/>
+<text x="36" y="472" text-anchor="start" font-size="15" font-weight="400" fill="#485362">Trainer validation after each epoch. The second Nano run paused at epoch 62.</text>
+<text x="36" y="492" text-anchor="start" font-size="15" font-weight="400" fill="#485362">These runs predate the models-v2 release.</text>
+<g transform="translate(708.11 467.45) scale(0.27)">
+<path d="M10 91V47H0V31H10V28C10 10 21 1 39 1H50L45 17H39C31 17 28 21 28 28V31H44L39 47H28V91ZM75 29a32 32 0 1 0 0 64 32 32 0 1 0 0-64ZM75 46a14 15 0 1 1 0 30 14 15 0 1 1 0-30ZM116 6 134 0V91H116Z" fill="#0C0E12" fill-rule="evenodd"/>
+<path d="M177 29H175A32 32 0 1 0 207 61V59H189V61A14 15 0 1 1 175 46H177ZM197 29a10 10 0 1 0 0 20 10 10 0 1 0 0-20Z" fill="#679400"/></g>
 </svg>

@@ -1,0 +1,52 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="400" height="692" viewBox="0 0 400 692" role="img" aria-labelledby="title desc" font-family="Geist, system-ui, -apple-system, 'Segoe UI', sans-serif" style="font-variant-numeric:tabular-nums">
+<title id="title">Training speed and memory</title>
+<desc id="desc">Original Nano  ·  RTX 4080 SUPER  ·  Batch 16 Training step, f32: 380 vs 202 images/s. Training step, AMP: 594 vs 252 images/s. Whole trainer, f32: 388 vs 199 images/s. Whole trainer, AMP: 613 vs 224 images/s. Training step, f32: 3467 vs 4517 MiB. Training step, AMP: 2022 vs 2646 MiB. 640 × 640  ·  November 2026 Trainer includes loading and mosaic. YOLO26 could use TF32 in FP32 runs.</desc>
+<rect x=".5" y=".5" width="399" height="691" rx="12" fill="#FFFFFF" stroke="#15223922"/>
+<text x="20" y="36" text-anchor="start" font-size="22" font-weight="600" fill="#0C0E12" letter-spacing="-0.02em">Training speed and memory</text>
+<text x="20" y="60" text-anchor="start" font-size="14" font-weight="400" fill="#485362">Original Nano  ·  RTX 4080 SUPER  ·  Batch 16</text>
+<rect x="20" y="78" width="12" height="12" rx="2" fill="#0A8FD6"/>
+<text x="39" y="89" text-anchor="start" font-size="14" font-weight="600" fill="#066EA7">folo-n</text>
+<rect x="143" y="78" width="12" height="12" rx="2" fill="#80868F"/>
+<text x="162" y="89" text-anchor="start" font-size="14" font-weight="600" fill="#0C0E12">YOLO26n</text>
+<path d="M20 105L380 105" fill="none" stroke="#0A0E1429" stroke-width="1"/>
+<text x="20" y="127" text-anchor="start" font-size="14" font-weight="500" fill="#485362">Throughput · images/s ↑</text>
+<text x="20" y="149" text-anchor="start" font-size="14" font-weight="500" fill="#0C0E12">Training step, FP32</text>
+<rect x="20" y="159" width="129.78" height="11" rx="2" fill="#0A8FD6"/>
+<text x="380" y="170" text-anchor="end" font-size="14" font-weight="600" fill="#066EA7">380</text>
+<rect x="20" y="177" width="68.99" height="11" rx="2" fill="#80868F"/>
+<text x="380" y="188" text-anchor="end" font-size="14" font-weight="600" fill="#0C0E12">202</text>
+<text x="20" y="221" text-anchor="start" font-size="14" font-weight="500" fill="#0C0E12">Training step, AMP</text>
+<rect x="20" y="231" width="202.87" height="11" rx="2" fill="#0A8FD6"/>
+<text x="380" y="242" text-anchor="end" font-size="14" font-weight="600" fill="#066EA7">594</text>
+<rect x="20" y="249" width="86.07" height="11" rx="2" fill="#80868F"/>
+<text x="380" y="260" text-anchor="end" font-size="14" font-weight="600" fill="#0C0E12">252</text>
+<text x="20" y="293" text-anchor="start" font-size="14" font-weight="500" fill="#0C0E12">Whole trainer, FP32</text>
+<rect x="20" y="303" width="132.52" height="11" rx="2" fill="#0A8FD6"/>
+<text x="380" y="314" text-anchor="end" font-size="14" font-weight="600" fill="#066EA7">388</text>
+<rect x="20" y="321" width="67.97" height="11" rx="2" fill="#80868F"/>
+<text x="380" y="332" text-anchor="end" font-size="14" font-weight="600" fill="#0C0E12">199</text>
+<text x="20" y="365" text-anchor="start" font-size="14" font-weight="500" fill="#0C0E12">Whole trainer, AMP</text>
+<rect x="20" y="375" width="209.36" height="11" rx="2" fill="#0A8FD6"/>
+<text x="380" y="386" text-anchor="end" font-size="14" font-weight="600" fill="#066EA7">613</text>
+<rect x="20" y="393" width="76.5" height="11" rx="2" fill="#80868F"/>
+<text x="380" y="404" text-anchor="end" font-size="14" font-weight="600" fill="#0C0E12">224</text>
+<path d="M20 433L380 433" fill="none" stroke="#0A0E1429" stroke-width="1"/>
+<text x="20" y="455" text-anchor="start" font-size="14" font-weight="500" fill="#485362">Peak live tensors · MiB ↓</text>
+<text x="20" y="477" text-anchor="start" font-size="14" font-weight="500" fill="#0C0E12">Training step, FP32</text>
+<rect x="20" y="487" width="153.93" height="11" rx="2" fill="#0A8FD6"/>
+<text x="380" y="498" text-anchor="end" font-size="14" font-weight="600" fill="#066EA7">3,467</text>
+<rect x="20" y="505" width="200.55" height="11" rx="2" fill="#80868F"/>
+<text x="380" y="516" text-anchor="end" font-size="14" font-weight="600" fill="#0C0E12">4,517</text>
+<text x="20" y="549" text-anchor="start" font-size="14" font-weight="500" fill="#0C0E12">Training step, AMP</text>
+<rect x="20" y="559" width="89.78" height="11" rx="2" fill="#0A8FD6"/>
+<text x="380" y="570" text-anchor="end" font-size="14" font-weight="600" fill="#066EA7">2,022</text>
+<rect x="20" y="577" width="117.48" height="11" rx="2" fill="#80868F"/>
+<text x="380" y="588" text-anchor="end" font-size="14" font-weight="600" fill="#0C0E12">2,646</text>
+<path d="M20 611L380 611" fill="none" stroke="#0A0E1429" stroke-width="1"/>
+<text x="20" y="635" text-anchor="start" font-size="13" font-weight="400" fill="#485362">640 × 640  ·  November 2026</text>
+<text x="20" y="653" text-anchor="start" font-size="13" font-weight="400" fill="#485362">Trainer includes loading and mosaic.</text>
+<text x="20" y="671" text-anchor="start" font-size="13" font-weight="400" fill="#485362">YOLO26 could use TF32 in FP32 runs.</text>
+<g transform="translate(340.67 642.67) scale(0.19)">
+<path d="M10 91V47H0V31H10V28C10 10 21 1 39 1H50L45 17H39C31 17 28 21 28 28V31H44L39 47H28V91ZM75 29a32 32 0 1 0 0 64 32 32 0 1 0 0-64ZM75 46a14 15 0 1 1 0 30 14 15 0 1 1 0-30ZM116 6 134 0V91H116Z" fill="#0C0E12" fill-rule="evenodd"/>
+<path d="M177 29H175A32 32 0 1 0 207 61V59H189V61A14 15 0 1 1 175 46H177ZM197 29a10 10 0 1 0 0 20 10 10 0 1 0 0-20Z" fill="#679400"/></g>
+</svg>

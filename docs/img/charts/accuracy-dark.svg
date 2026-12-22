@@ -1,144 +1,52 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 840 392" width="840" height="392" role="img" aria-labelledby="t d" font-family="Geist, system-ui, -apple-system, 'Segoe UI', sans-serif">
-<title id="t">Accuracy: FOLO vs Ultralytics YOLO26</title>
-<desc id="d">Two-panel chart of AP on one shared 0 to 1 scale. COCO val2017 (models-v2 with SEBF + DFL-Rank + edges; YOLO26 uses Objects365): folo-n vs 26n E2E 0.404 vs 0.403, folo-n vs 26n NMS 0.404 vs 0.409, folo-s vs 26s NMS 0.457 vs 0.485. Fine-tuned on four small datasets (folo-s vs yolo26s, 3-seed mean): Blood cells (BCCD) 0.631 vs 0.621 (ahead), Brain tumours (MRI) 0.417 vs 0.367 (ahead), Signatures 0.987 vs 0.980 (ahead), Medical pills 0.809 vs 0.805 (level).</desc>
-<defs>
-<linearGradient id="g-series0" x1="0" y1="0" x2="1" y2="0"><stop offset="0%" stop-color="#4FACDB"/><stop offset="100%" stop-color="#6CCEFF"/></linearGradient>
-</defs>
-<rect x="0.5" y="0.5" width="839" height="391" rx="10" fill="#14171C" stroke="#313338"/>
-<text x="22" y="38" font-size="17" font-weight="600" letter-spacing="-0.015em" fill="#F2F4F7">Accuracy: FOLO vs Ultralytics YOLO26</text>
-<text x="22" y="57" font-size="12" fill="#939CAA">AP@[.5:.95] (pycocotools) · higher is better · 0–1 shared scale · whiskers show 3-seed min–max</text>
-<rect x="630" y="29" width="9" height="9" rx="2.5" fill="#5CC8FF"/>
-<text x="644" y="37.5" font-size="12" font-weight="500" fill="#F2F4F7">FOLO</text>
-<rect x="692.64" y="29" width="9" height="9" rx="2.5" fill="#6B737F"/>
-<text x="706.64" y="37.5" font-size="12" fill="#B6BDC8">Ultralytics YOLO26</text>
-<rect x="22" y="70" width="391" height="266" rx="8" fill="#1C2027" stroke="#25272C"/>
-<text x="38" y="96" font-size="13" font-weight="600" fill="#F2F4F7">COCO val2017 · models-v2</text>
-<text x="397" y="96" font-size="11" text-anchor="end" fill="#939CAA">COCO-only vs O365</text>
-<text x="38" y="128" font-size="12.5" font-weight="500" fill="#F2F4F7">folo-n vs 26n E2E</text>
-<text x="38" y="142" font-size="10.5" fill="#939CAA">1.80 vs 5.54 MB</text>
-<rect x="162" y="120" width="122" height="10" rx="3" fill="#24282F"/>
-<path d="M162 120h45.79a3.5 3.5 0 0 1 3.5 3.5v3a3.5 3.5 0 0 1 -3.5 3.5h-45.79z" fill="url(#g-series0)"/>
-<text x="331" y="128.8" font-size="11.5" font-family="'Geist Mono', ui-monospace, 'SF Mono', 'Cascadia Mono', Consolas, monospace" font-weight="600" text-anchor="end" fill="#F2F4F7">0.404</text>
-<rect x="162" y="134" width="122" height="10" rx="3" fill="#24282F"/>
-<path d="M162 134h45.67a3.5 3.5 0 0 1 3.5 3.5v3a3.5 3.5 0 0 1 -3.5 3.5h-45.67z" fill="#6B737F"/>
-<text x="331" y="142.8" font-size="11.5" font-family="'Geist Mono', ui-monospace, 'SF Mono', 'Cascadia Mono', Consolas, monospace" text-anchor="end" fill="#B6BDC8">0.403</text>
-<rect x="341" y="121" width="56" height="22" rx="6" fill="#313A27" stroke="#414F28"/>
-<text x="369" y="135.74" font-size="11" font-family="'Geist Mono', ui-monospace, 'SF Mono', 'Cascadia Mono', Consolas, monospace" font-weight="600" text-anchor="middle" fill="#C5F82A">+0.001</text>
-<text x="38" y="172" font-size="12.5" font-weight="500" fill="#F2F4F7">folo-n vs 26n NMS</text>
-<text x="38" y="186" font-size="10.5" fill="#939CAA">2.36M · COCO-only</text>
-<rect x="162" y="164" width="122" height="10" rx="3" fill="#24282F"/>
-<path d="M162 164h45.79a3.5 3.5 0 0 1 3.5 3.5v3a3.5 3.5 0 0 1 -3.5 3.5h-45.79z" fill="url(#g-series0)"/>
-<text x="331" y="172.8" font-size="11.5" font-family="'Geist Mono', ui-monospace, 'SF Mono', 'Cascadia Mono', Consolas, monospace" font-weight="600" text-anchor="end" fill="#F2F4F7">0.404</text>
-<rect x="162" y="178" width="122" height="10" rx="3" fill="#24282F"/>
-<path d="M162 178h46.4a3.5 3.5 0 0 1 3.5 3.5v3a3.5 3.5 0 0 1 -3.5 3.5h-46.4z" fill="#6B737F"/>
-<text x="331" y="186.8" font-size="11.5" font-family="'Geist Mono', ui-monospace, 'SF Mono', 'Cascadia Mono', Consolas, monospace" text-anchor="end" fill="#B6BDC8">0.409</text>
-<rect x="341" y="165" width="56" height="22" rx="6" fill="#25292F" stroke="#2C3036"/>
-<text x="369" y="179.74" font-size="11" font-family="'Geist Mono', ui-monospace, 'SF Mono', 'Cascadia Mono', Consolas, monospace" font-weight="600" text-anchor="middle" fill="#B6BDC8">−0.005</text>
-<text x="38" y="216" font-size="12.5" font-weight="500" fill="#F2F4F7">folo-s vs 26s NMS</text>
-<text x="38" y="230" font-size="10.5" fill="#939CAA">4.93 MB · 8.17M</text>
-<rect x="162" y="208" width="122" height="10" rx="3" fill="#24282F"/>
-<path d="M162 208h52.25a3.5 3.5 0 0 1 3.5 3.5v3a3.5 3.5 0 0 1 -3.5 3.5h-52.25z" fill="url(#g-series0)"/>
-<text x="331" y="216.8" font-size="11.5" font-family="'Geist Mono', ui-monospace, 'SF Mono', 'Cascadia Mono', Consolas, monospace" font-weight="600" text-anchor="end" fill="#F2F4F7">0.457</text>
-<rect x="162" y="222" width="122" height="10" rx="3" fill="#24282F"/>
-<path d="M162 222h55.67a3.5 3.5 0 0 1 3.5 3.5v3a3.5 3.5 0 0 1 -3.5 3.5h-55.67z" fill="#6B737F"/>
-<text x="331" y="230.8" font-size="11.5" font-family="'Geist Mono', ui-monospace, 'SF Mono', 'Cascadia Mono', Consolas, monospace" text-anchor="end" fill="#B6BDC8">0.485</text>
-<rect x="341" y="209" width="56" height="22" rx="6" fill="#25292F" stroke="#2C3036"/>
-<text x="369" y="223.74" font-size="11" font-family="'Geist Mono', ui-monospace, 'SF Mono', 'Cascadia Mono', Consolas, monospace" font-weight="600" text-anchor="middle" fill="#B6BDC8">−0.028</text>
-<text x="38" y="307" font-size="11" fill="#939CAA">Packed models-v2 (1.80 / 4.93 MB) with SEBF + DFL-Rank + edges.</text>
-<text x="38" y="322" font-size="11" fill="#939CAA">YOLO26 uses Objects365.</text>
-<rect x="427" y="70" width="391" height="266" rx="8" fill="#1C2027" stroke="#25272C"/>
-<text x="443" y="96" font-size="13" font-weight="600" fill="#F2F4F7">Fine-tuned on small datasets</text>
-<text x="802" y="96" font-size="11" text-anchor="end" fill="#939CAA">folo-s vs yolo26s · 3 seeds</text>
-<text x="443" y="128" font-size="12.5" font-weight="500" fill="#F2F4F7">Blood cells</text>
-<text x="443" y="142" font-size="10.5" fill="#939CAA">205 train imgs</text>
-<rect x="561" y="120" width="128" height="10" rx="3" fill="#24282F"/>
-<path d="M561 120h77.27a3.5 3.5 0 0 1 3.5 3.5v3a3.5 3.5 0 0 1 -3.5 3.5h-77.27z" fill="url(#g-series0)"/>
-<path d="M641.64 125L642.02 125" stroke="#08090B" stroke-width="3.2" fill="none"/>
-<path d="M641.64 121.5L641.64 128.5" stroke="#08090B" stroke-width="3.2" fill="none"/>
-<path d="M642.02 121.5L642.02 128.5" stroke="#08090B" stroke-width="3.2" fill="none"/>
-<path d="M641.64 125L642.02 125" stroke="#F2F4F7" stroke-width="1.5" fill="none"/>
-<path d="M641.64 122L641.64 128" stroke="#F2F4F7" stroke-width="1.5" fill="none"/>
-<path d="M642.02 122L642.02 128" stroke="#F2F4F7" stroke-width="1.5" fill="none"/>
-<text x="736" y="128.8" font-size="11.5" font-family="'Geist Mono', ui-monospace, 'SF Mono', 'Cascadia Mono', Consolas, monospace" font-weight="600" text-anchor="end" fill="#F2F4F7">0.631</text>
-<rect x="561" y="134" width="128" height="10" rx="3" fill="#24282F"/>
-<path d="M561 134h75.99a3.5 3.5 0 0 1 3.5 3.5v3a3.5 3.5 0 0 1 -3.5 3.5h-75.99z" fill="#6B737F"/>
-<path d="M639.85 139L640.87 139" stroke="#08090B" stroke-width="3.2" fill="none"/>
-<path d="M639.85 135.5L639.85 142.5" stroke="#08090B" stroke-width="3.2" fill="none"/>
-<path d="M640.87 135.5L640.87 142.5" stroke="#08090B" stroke-width="3.2" fill="none"/>
-<path d="M639.85 139L640.87 139" stroke="#F2F4F7" stroke-width="1.5" fill="none"/>
-<path d="M639.85 136L639.85 142" stroke="#F2F4F7" stroke-width="1.5" fill="none"/>
-<path d="M640.87 136L640.87 142" stroke="#F2F4F7" stroke-width="1.5" fill="none"/>
-<text x="736" y="142.8" font-size="11.5" font-family="'Geist Mono', ui-monospace, 'SF Mono', 'Cascadia Mono', Consolas, monospace" text-anchor="end" fill="#B6BDC8">0.621</text>
-<rect x="746" y="121" width="56" height="22" rx="6" fill="#313A27" stroke="#414F28"/>
-<text x="774" y="135.74" font-size="11" font-family="'Geist Mono', ui-monospace, 'SF Mono', 'Cascadia Mono', Consolas, monospace" font-weight="600" text-anchor="middle" fill="#C5F82A">+0.010</text>
-<text x="443" y="172" font-size="12.5" font-weight="500" fill="#F2F4F7">Brain tumours</text>
-<text x="443" y="186" font-size="10.5" fill="#939CAA">893 train imgs</text>
-<rect x="561" y="164" width="128" height="10" rx="3" fill="#24282F"/>
-<path d="M561 164h49.88a3.5 3.5 0 0 1 3.5 3.5v3a3.5 3.5 0 0 1 -3.5 3.5h-49.88z" fill="url(#g-series0)"/>
-<path d="M611.3 169L616.04 169" stroke="#08090B" stroke-width="3.2" fill="none"/>
-<path d="M611.3 165.5L611.3 172.5" stroke="#08090B" stroke-width="3.2" fill="none"/>
-<path d="M616.04 165.5L616.04 172.5" stroke="#08090B" stroke-width="3.2" fill="none"/>
-<path d="M611.3 169L616.04 169" stroke="#F2F4F7" stroke-width="1.5" fill="none"/>
-<path d="M611.3 166L611.3 172" stroke="#F2F4F7" stroke-width="1.5" fill="none"/>
-<path d="M616.04 166L616.04 172" stroke="#F2F4F7" stroke-width="1.5" fill="none"/>
-<text x="736" y="172.8" font-size="11.5" font-family="'Geist Mono', ui-monospace, 'SF Mono', 'Cascadia Mono', Consolas, monospace" font-weight="600" text-anchor="end" fill="#F2F4F7">0.417</text>
-<rect x="561" y="178" width="128" height="10" rx="3" fill="#24282F"/>
-<path d="M561 178h43.48a3.5 3.5 0 0 1 3.5 3.5v3a3.5 3.5 0 0 1 -3.5 3.5h-43.48z" fill="#6B737F"/>
-<path d="M607.08 183L608.49 183" stroke="#08090B" stroke-width="3.2" fill="none"/>
-<path d="M607.08 179.5L607.08 186.5" stroke="#08090B" stroke-width="3.2" fill="none"/>
-<path d="M608.49 179.5L608.49 186.5" stroke="#08090B" stroke-width="3.2" fill="none"/>
-<path d="M607.08 183L608.49 183" stroke="#F2F4F7" stroke-width="1.5" fill="none"/>
-<path d="M607.08 180L607.08 186" stroke="#F2F4F7" stroke-width="1.5" fill="none"/>
-<path d="M608.49 180L608.49 186" stroke="#F2F4F7" stroke-width="1.5" fill="none"/>
-<text x="736" y="186.8" font-size="11.5" font-family="'Geist Mono', ui-monospace, 'SF Mono', 'Cascadia Mono', Consolas, monospace" text-anchor="end" fill="#B6BDC8">0.367</text>
-<rect x="746" y="165" width="56" height="22" rx="6" fill="#313A27" stroke="#414F28"/>
-<text x="774" y="179.74" font-size="11" font-family="'Geist Mono', ui-monospace, 'SF Mono', 'Cascadia Mono', Consolas, monospace" font-weight="600" text-anchor="middle" fill="#C5F82A">+0.051</text>
-<text x="443" y="216" font-size="12.5" font-weight="500" fill="#F2F4F7">Signatures</text>
-<text x="443" y="230" font-size="10.5" fill="#939CAA">143 train imgs</text>
-<rect x="561" y="208" width="128" height="10" rx="3" fill="#24282F"/>
-<path d="M561 208h122.84a3.5 3.5 0 0 1 3.5 3.5v3a3.5 3.5 0 0 1 -3.5 3.5h-122.84z" fill="url(#g-series0)"/>
-<path d="M687.08 213L687.46 213" stroke="#08090B" stroke-width="3.2" fill="none"/>
-<path d="M687.08 209.5L687.08 216.5" stroke="#08090B" stroke-width="3.2" fill="none"/>
-<path d="M687.46 209.5L687.46 216.5" stroke="#08090B" stroke-width="3.2" fill="none"/>
-<path d="M687.08 213L687.46 213" stroke="#F2F4F7" stroke-width="1.5" fill="none"/>
-<path d="M687.08 210L687.08 216" stroke="#F2F4F7" stroke-width="1.5" fill="none"/>
-<path d="M687.46 210L687.46 216" stroke="#F2F4F7" stroke-width="1.5" fill="none"/>
-<text x="736" y="216.8" font-size="11.5" font-family="'Geist Mono', ui-monospace, 'SF Mono', 'Cascadia Mono', Consolas, monospace" font-weight="600" text-anchor="end" fill="#F2F4F7">0.987</text>
-<rect x="561" y="222" width="128" height="10" rx="3" fill="#24282F"/>
-<path d="M561 222h121.94a3.5 3.5 0 0 1 3.5 3.5v3a3.5 3.5 0 0 1 -3.5 3.5h-121.94z" fill="#6B737F"/>
-<path d="M686.18 227L686.57 227" stroke="#08090B" stroke-width="3.2" fill="none"/>
-<path d="M686.18 223.5L686.18 230.5" stroke="#08090B" stroke-width="3.2" fill="none"/>
-<path d="M686.57 223.5L686.57 230.5" stroke="#08090B" stroke-width="3.2" fill="none"/>
-<path d="M686.18 227L686.57 227" stroke="#F2F4F7" stroke-width="1.5" fill="none"/>
-<path d="M686.18 224L686.18 230" stroke="#F2F4F7" stroke-width="1.5" fill="none"/>
-<path d="M686.57 224L686.57 230" stroke="#F2F4F7" stroke-width="1.5" fill="none"/>
-<text x="736" y="230.8" font-size="11.5" font-family="'Geist Mono', ui-monospace, 'SF Mono', 'Cascadia Mono', Consolas, monospace" text-anchor="end" fill="#B6BDC8">0.980</text>
-<rect x="746" y="209" width="56" height="22" rx="6" fill="#313A27" stroke="#414F28"/>
-<text x="774" y="223.74" font-size="11" font-family="'Geist Mono', ui-monospace, 'SF Mono', 'Cascadia Mono', Consolas, monospace" font-weight="600" text-anchor="middle" fill="#C5F82A">+0.007</text>
-<text x="443" y="260" font-size="12.5" font-weight="500" fill="#F2F4F7">Medical pills</text>
-<text x="443" y="274" font-size="10.5" fill="#939CAA">92 train imgs</text>
-<rect x="561" y="252" width="128" height="10" rx="3" fill="#24282F"/>
-<path d="M561 252h100.05a3.5 3.5 0 0 1 3.5 3.5v3a3.5 3.5 0 0 1 -3.5 3.5h-100.05z" fill="url(#g-series0)"/>
-<path d="M664.3 257L664.94 257" stroke="#08090B" stroke-width="3.2" fill="none"/>
-<path d="M664.3 253.5L664.3 260.5" stroke="#08090B" stroke-width="3.2" fill="none"/>
-<path d="M664.94 253.5L664.94 260.5" stroke="#08090B" stroke-width="3.2" fill="none"/>
-<path d="M664.3 257L664.94 257" stroke="#F2F4F7" stroke-width="1.5" fill="none"/>
-<path d="M664.3 254L664.3 260" stroke="#F2F4F7" stroke-width="1.5" fill="none"/>
-<path d="M664.94 254L664.94 260" stroke="#F2F4F7" stroke-width="1.5" fill="none"/>
-<text x="736" y="260.8" font-size="11.5" font-family="'Geist Mono', ui-monospace, 'SF Mono', 'Cascadia Mono', Consolas, monospace" font-weight="600" text-anchor="end" fill="#F2F4F7">0.809</text>
-<rect x="561" y="266" width="128" height="10" rx="3" fill="#24282F"/>
-<path d="M561 266h99.54a3.5 3.5 0 0 1 3.5 3.5v3a3.5 3.5 0 0 1 -3.5 3.5h-99.54z" fill="#6B737F"/>
-<path d="M663.66 271L664.68 271" stroke="#08090B" stroke-width="3.2" fill="none"/>
-<path d="M663.66 267.5L663.66 274.5" stroke="#08090B" stroke-width="3.2" fill="none"/>
-<path d="M664.68 267.5L664.68 274.5" stroke="#08090B" stroke-width="3.2" fill="none"/>
-<path d="M663.66 271L664.68 271" stroke="#F2F4F7" stroke-width="1.5" fill="none"/>
-<path d="M663.66 268L663.66 274" stroke="#F2F4F7" stroke-width="1.5" fill="none"/>
-<path d="M664.68 268L664.68 274" stroke="#F2F4F7" stroke-width="1.5" fill="none"/>
-<text x="736" y="274.8" font-size="11.5" font-family="'Geist Mono', ui-monospace, 'SF Mono', 'Cascadia Mono', Consolas, monospace" text-anchor="end" fill="#B6BDC8">0.805</text>
-<rect x="746" y="253" width="56" height="22" rx="6" fill="#2C3036" stroke="#383B41"/>
-<text x="774" y="267.74" font-size="11" font-family="'Geist Mono', ui-monospace, 'SF Mono', 'Cascadia Mono', Consolas, monospace" font-weight="600" text-anchor="middle" fill="#B6BDC8">level</text>
-<text x="443" y="307" font-size="11" fill="#939CAA">100 ep PR #988 defaults (RTX 4080 SUPER) vs archived A40</text>
-<text x="443" y="322" font-size="11" fill="#939CAA">yolo26s, one pycocotools scorer.</text>
-<text x="22" y="360" font-size="11.5" fill="#939CAA">Without --refine-edges: folo-n 0.401, folo-s 0.456 (unpacked +edges: 0.404 / 0.459). &quot;level&quot;: overlapping 3-seed spread (Medical pills +0.004).</text>
-<text x="22" y="376" font-size="11.5" fill="#939CAA">See docs/BENCHMARKS.md.</text>
+<svg xmlns="http://www.w3.org/2000/svg" width="800" height="534" viewBox="0 0 800 534" role="img" aria-labelledby="title desc" font-family="Geist, system-ui, -apple-system, 'Segoe UI', sans-serif" style="font-variant-numeric:tabular-nums">
+<title id="title">COCO detection accuracy</title>
+<desc id="desc">Average precision (AP) ↑   ·   5,000 val2017 images   ·   One pass at 640 × 640 Nano AP for models, models-v2, models-v2 with edges and YOLO26 NMS: 38.66, 40.14, 40.36, 40.89. Small AP for models, models-v2, models-v2 with edges and YOLO26 NMS: 43.56, 45.58, 45.73, 48.5. FOLO trained on COCO alone. YOLO26 used Objects365 pretraining. All scores use FP32 and the same COCO evaluator.</desc>
+<rect x=".5" y=".5" width="799" height="533" rx="12" fill="#14171C" stroke="#FFFFFF1F"/>
+<text x="36" y="51" text-anchor="start" font-size="30" font-weight="600" fill="#F2F4F7" letter-spacing="-0.02em">COCO detection accuracy</text>
+<text x="36" y="80" text-anchor="start" font-size="17" font-weight="400" fill="#B6BDC8">Average precision (AP) ↑   ·   5,000 val2017 images   ·   One pass at 640 × 640</text>
+<defs><pattern id="extra" patternUnits="userSpaceOnUse" width="6" height="6" patternTransform="rotate(35)"><rect width="6" height="6" fill="#5CC8FF"/><path d="M0 0V6" stroke="#14171C" stroke-opacity=".6" stroke-width="3"/></pattern></defs>
+<path d="M36 111V99.33q0 -2.33 2.33 -2.33h9.33q2.33 0 2.33 2.33V111Z" fill="#5CC8FF" fill-opacity=".22" stroke="#5CC8FF" stroke-width="1.5"/>
+<text x="57" y="109" text-anchor="start" font-size="16" font-weight="500" fill="#F2F4F7">Prior FOLO</text>
+<rect x="218" y="97" width="14" height="14" rx="2" fill="#5CC8FF"/>
+<text x="239" y="109" text-anchor="start" font-size="16" font-weight="500" fill="#F2F4F7">FOLO models-v2</text>
+<rect x="400" y="97" width="14" height="14" rx="2" fill="url(#extra)"/>
+<text x="421" y="109" text-anchor="start" font-size="16" font-weight="500" fill="#F2F4F7">v2 + edges</text>
+<rect x="582" y="97" width="14" height="14" rx="2" fill="#6B737F"/>
+<text x="603" y="109" text-anchor="start" font-size="16" font-weight="500" fill="#F2F4F7">YOLO26 NMS</text>
+<path d="M81 396L764 396" fill="none" stroke="#FFFFFF2B" stroke-width="1"/>
+<text x="69" y="401" text-anchor="end" font-size="15" font-weight="400" fill="#939CAA">0</text>
+<path d="M81 347.6L764 347.6" fill="none" stroke="#FFFFFF14" stroke-width="1"/>
+<text x="69" y="352.6" text-anchor="end" font-size="15" font-weight="400" fill="#939CAA">10</text>
+<path d="M81 299.2L764 299.2" fill="none" stroke="#FFFFFF14" stroke-width="1"/>
+<text x="69" y="304.2" text-anchor="end" font-size="15" font-weight="400" fill="#939CAA">20</text>
+<path d="M81 250.8L764 250.8" fill="none" stroke="#FFFFFF14" stroke-width="1"/>
+<text x="69" y="255.8" text-anchor="end" font-size="15" font-weight="400" fill="#939CAA">30</text>
+<path d="M81 202.4L764 202.4" fill="none" stroke="#FFFFFF14" stroke-width="1"/>
+<text x="69" y="207.4" text-anchor="end" font-size="15" font-weight="400" fill="#939CAA">40</text>
+<path d="M81 154L764 154" fill="none" stroke="#FFFFFF14" stroke-width="1"/>
+<text x="69" y="159" text-anchor="end" font-size="15" font-weight="400" fill="#939CAA">50</text>
+<path d="M120 396V213.89q0 -5 5 -5h50.62q5 0 5 5V396Z" fill="#5CC8FF" fill-opacity=".22" stroke="#5CC8FF" stroke-width="1.5"/>
+<text x="150.31" y="198.89" text-anchor="middle" font-size="18" font-weight="600" fill="#F2F4F7">38.66</text>
+<path d="M187.63 396V206.72q0 -5 5 -5h50.62q5 0 5 5V396Z" fill="#5CC8FF"/>
+<text x="217.94" y="191.72" text-anchor="middle" font-size="18" font-weight="600" fill="#F2F4F7">40.14</text>
+<path d="M255.25 396V205.66q0 -5 5 -5h50.62q5 0 5 5V396Z" fill="url(#extra)"/>
+<text x="285.56" y="190.66" text-anchor="middle" font-size="18" font-weight="600" fill="#F2F4F7">40.36</text>
+<path d="M322.87 396V203.09q0 -5 5 -5h50.62q5 0 5 5V396Z" fill="#6B737F"/>
+<text x="353.19" y="188.09" text-anchor="middle" font-size="18" font-weight="600" fill="#F2F4F7">40.89</text>
+<text x="251.75" y="429" text-anchor="middle" font-size="20" font-weight="600" fill="#F2F4F7">Nano</text>
+<path d="M461.5 396V190.17q0 -5 5 -5h50.62q5 0 5 5V396Z" fill="#5CC8FF" fill-opacity=".22" stroke="#5CC8FF" stroke-width="1.5"/>
+<text x="491.81" y="175.17" text-anchor="middle" font-size="18" font-weight="600" fill="#F2F4F7">43.56</text>
+<path d="M529.13 396V180.39q0 -5 5 -5h50.62q5 0 5 5V396Z" fill="#5CC8FF"/>
+<text x="559.44" y="165.39" text-anchor="middle" font-size="18" font-weight="600" fill="#F2F4F7">45.58</text>
+<path d="M596.75 396V179.67q0 -5 5 -5h50.62q5 0 5 5V396Z" fill="url(#extra)"/>
+<text x="627.06" y="164.67" text-anchor="middle" font-size="18" font-weight="600" fill="#F2F4F7">45.73</text>
+<path d="M664.37 396V166.26q0 -5 5 -5h50.62q5 0 5 5V396Z" fill="#6B737F"/>
+<text x="694.69" y="151.26" text-anchor="middle" font-size="18" font-weight="600" fill="#F2F4F7">48.50</text>
+<text x="593.25" y="429" text-anchor="middle" font-size="20" font-weight="600" fill="#F2F4F7">Small</text>
+<path d="M36 456L764 456" fill="none" stroke="#FFFFFF2B" stroke-width="1"/>
+<text x="36" y="487" text-anchor="start" font-size="15" font-weight="400" fill="#B6BDC8">FOLO trained on COCO alone. YOLO26 used Objects365 pretraining.</text>
+<text x="36" y="507" text-anchor="start" font-size="15" font-weight="400" fill="#B6BDC8">All scores use FP32 and the same COCO evaluator.</text>
+<g transform="translate(708.11 482.45) scale(0.27)">
+<path d="M10 91V47H0V31H10V28C10 10 21 1 39 1H50L45 17H39C31 17 28 21 28 28V31H44L39 47H28V91ZM75 29a32 32 0 1 0 0 64 32 32 0 1 0 0-64ZM75 46a14 15 0 1 1 0 30 14 15 0 1 1 0-30ZM116 6 134 0V91H116Z" fill="#F2F4F7" fill-rule="evenodd"/>
+<path d="M177 29H175A32 32 0 1 0 207 61V59H189V61A14 15 0 1 1 175 46H177ZM197 29a10 10 0 1 0 0 20 10 10 0 1 0 0-20Z" fill="#C5F82A"/></g>
 </svg>

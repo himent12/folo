@@ -1,0 +1,160 @@
+// Check the figures against the published checkpoints and timing records.
+import { deepStrictEqual as equal, ok } from 'node:assert';
+import { readFileSync } from 'node:fs';
+import { read } from './lib.mjs';
+
+const lines = readFileSync(new URL('../../docs/BENCHMARKS.md', import.meta.url), 'utf8').split(/\r?\n/);
+export const data = read('./data.json');
+export const cpu = read('../../bench/baselines/results-matched-cpu1.json');
+
+// A missing or reordered column must not silently put AP50 in an AP chart.
+const { rows, metrics } = data.detectors;
+equal(metrics, ['AP', 'AP50', 'AP75', 'AP small', 'AP medium', 'AP large', 'AR100']);
+equal(
+  rows.map((r) => r.model),
+  ['folo-n', 'yolo26n', 'folo-s', 'yolo26s'],
+);
+for (const row of rows) {
+  const { model, bytes, params, gflops } = row;
+  ok(
+    [bytes, params, gflops].every((n) => Number.isFinite(n) && n > 0),
+    `${model}: invalid cost`,
+  );
+  const start = '| `' + model + '` ';
+  const reference = lines.filter((line) => line.startsWith(start + '('));
+  const cost = [
+    (bytes / 1e6).toFixed(2),
+    params.toLocaleString('en-US'),
+    gflops.toFixed(3),
+    (2 * params).toLocaleString('en-US'),
+  ];
+  ok(lines.includes(start + '| ' + cost.join(' | ') + ' |'), `${model}: costs differ from docs/BENCHMARKS.md`);
+  const variants = model.startsWith('folo') ? [row.scores, row.edges] : [row.scores];
+  variants.forEach((scores, i) => {
+    equal(scores.length, metrics.length);
+    ok(
+      scores.every((v) => Number.isFinite(v) && v >= 0 && v <= 100),
+      `${model}: invalid scores`,
+    );
+    const line = reference.find((line) => line.includes('`+edges`') === (i === 1));
+    const cells = [
+      bytes.toLocaleString('en-US'),
+      params.toLocaleString('en-US'),
+      ...scores.map((v) => v.toFixed(2)),
+    ];
+    ok(
+      line?.endsWith('| ' + cells.join(' | ') + ' |'),
+      `${model}: scores or sizes differ from docs/BENCHMARKS.md`,
+    );
+  });
+}
+
+// Keep the charts with their own experiments. Several earlier runs used the same model names.
+const markdown = (path) =>
+  readFileSync(new URL('../../' + path, import.meta.url), 'utf8').replaceAll('\r\n', '\n');
+const world = markdown('docs/WORLD.md').split('\n');
+for (const row of data.world_rollout.rows) {
+  for (const [i, precision] of ['FP16', 'FP32'].entries()) {
+    const name = `${precision} ${row.steps}-step ${row.label}`;
+    const line = world.find((line) => line.startsWith('| ' + name + ' |'));
+    ok(
+      line?.endsWith(`| **${row.ms[i].toFixed(3)}** | ${row.fps[i].toFixed(1)} |`),
+      `${name}: check docs/WORLD.md`,
+    );
+  }
+}
+
+const omni = markdown('docs/OMNI.md').split('#### Axis 3 — Anticipatory future detection').slice(1);
+equal(data.omni_forecast.horizons, [1, 2, 4, 8, 16]);
+for (const [i, series] of data.omni_forecast.series.entries()) {
+  const table = omni[i].split('\n#### ')[0];
+  const values = series.values.map((value) => '**' + value.toFixed(4) + '**');
+  ok(table.includes('| **`folo-omni-n`** | ' + values.join(' | ') + ' |'), `${series.label}: check docs/OMNI.md`);
+}
+
+const transfer = lines.join('\n').split('<!-- finetune:end -->')[1].split('**Earlier baseline reading')[0];
+for (const row of data.finetune.rows) {
+  const [folo, yolo] = row.values.map((value) => (value / 100).toFixed(4));
+  ok(transfer.includes(`| ${row.dataset} | ${yolo} | **${folo}**`), `${row.label}: check fine-tuning means`);
+  for (const range of row.ranges) {
+    const printed = range.map((value) => (value / 100).toFixed(3)).join('–');
+    ok(transfer.includes(printed), `${row.label}: check three-seed ranges`);
+  }
+}
+
+// The November rows allow YOLO26 to choose its fastest thread count per model.
+// Keep the memory comparison on train_step, separate from whole-trainer allocations.
+const original = read('../../bench/baselines/results-rtx4080s.json');
+for (const [size, threads] of [
+  ['n', 8],
+  ['s', 20],
+]) {
+  const model = 'yolo26' + size;
+  for (const kind of ['forward', 'e2e']) {
+    const trials = original.cpu.filter((r) => r.model === model && r.kind.startsWith(kind));
+    const best = trials.reduce((a, b) => (a.median_ms < b.median_ms ? a : b));
+    equal(best.threads, threads);
+    const label = kind === 'forward' ? 'CPU forward' : 'CPU predictor';
+    const comparison = data.by_size.rows.find((row) => row.label.startsWith(label));
+    equal(Number(best.median_ms.toFixed(1)), comparison[size][1], model + ' ' + label);
+  }
+  for (const [i, amp] of [false, true].entries()) {
+    const step = original.train_step.find((r) => r.model === model && r.amp === amp);
+    const label = amp ? 'Training step · AMP' : 'Training step · FP32';
+    const pair = data.by_size.rows.find((row) => row.label === label)[size];
+    equal(pair[1], Math.round(step.throughput_images_per_s));
+    if (size === 'n') {
+      equal(data.training.throughput[i].values, pair);
+      equal(data.training.memory[i].values[1], step.max_memory_allocated_mib);
+    }
+  }
+}
+
+// The README pairs the default predictor with scores measured without refinement.
+const readme = markdown('README.md').split('\n');
+for (const { model, bytes, params, scores, edges } of rows) {
+  if (!edges) continue;
+  const download = 'https://github.com/himent12/folo/releases/download/models-v2/' + model + '.folo';
+  const name = '[`' + model + '`](' + download + ')';
+  const time = cpu.measurements[model + '/rank'].median_ms;
+  const displayed = [
+    name,
+    (bytes / 1e6).toFixed(2) + ' MB',
+    (params / 1e6).toFixed(2) + ' M',
+    scores[0].toFixed(2),
+    time.toFixed(2) + ' ms',
+  ];
+  ok(
+    readme.includes('| ' + displayed.join(' | ') + ' |'),
+    model + ': check downloads and measurements in README.md',
+  );
+}
+
+// The SVG names a specific workload and shows p90. Check the samples, units and hardware.
+equal([cpu.device, cpu.precision, cpu.rayon_threads, cpu.torch_threads], ['cpu', 'FP32', 1, 1]);
+equal([cpu.imgsz, cpu.batch, cpu.conf, cpu.max_det, cpu.rect], [640, 1, 0.25, 300, false]);
+ok(cpu.cpu.includes('i7-14700KF'));
+equal(cpu.logical_cpus, 28);
+equal(cpu.cpu_affinity, [14]);
+equal(cpu.monitored_cpus, [14, 15]);
+equal(new Set(cpu.val2017).size, 64);
+const cases = rows.flatMap(({ model, edges }) =>
+  (edges ? ['rank', 'edges'] : ['nms', 'e2e']).map((mode) => model + '/' + mode),
+);
+equal(Object.keys(cpu.measurements).sort(), cases.sort());
+for (const [key, row] of Object.entries(cpu.measurements)) {
+  const calls = row.round_ns.flat().sort((a, b) => a - b);
+  equal(
+    row.round_ns.map((round) => round.length),
+    Array(8).fill(64),
+    key,
+  );
+  equal(row.calls, calls.length, key);
+  ok(
+    calls.every((ns) => Number.isSafeInteger(ns) && ns > 0),
+    key,
+  );
+  const middle = calls.length / 2;
+  equal(row.median_ms, (calls[middle - 1] + calls[middle]) / 2 / 1e6, key);
+  equal(row.p90_ms, calls[Math.round((calls.length - 1) * 0.9)] / 1e6, key);
+}
