@@ -345,7 +345,7 @@ export default function Benchmark() {
     if (format === 'svg') {
       // page-level: the header menu and command palette close before running the export.
       try {
-        const { svg, scope } = leaderboard(p.json, { mode: prefs.resolvedTheme, narrow: phone.current });
+        const { svg, scope } = leaderboard(p.json, { palette: prefs.activeTheme.color, narrow: phone.current });
         if (downloadText(svg, safeFilename(p.filenameBase, 'svg'), 'image/svg+xml;charset=utf-8'))
           toast.success('Exported leaderboard chart', `${b.name} · ${scope}.`);
       } catch (err) { toast.error(err, 'Could not export the leaderboard chart'); }

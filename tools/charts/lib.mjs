@@ -22,8 +22,8 @@ export function scale(min, max, start, end) {
   };
 }
 
-export function figure({ mode, narrow = false }, { title, subtitle, desc }) {
-  const c = color[mode],
+export function figure({ mode, narrow = false, palette }, { title, subtitle, desc }) {
+  const c = palette ?? color[mode],
     { primary: ink, secondary, tertiary: muted } = c.text;
   const { series, text: labels, grid, axis, context } = c.chart;
   const w = narrow ? 400 : 800,

@@ -108,7 +108,7 @@ function currentEntries(input) {
 const interval = (ci) => (ci ? ci.map((v) => v.toFixed(3)).join('–') : '');
 
 // The score is a composite out of 100. The bootstrap interval only belongs to clean-image mAP.
-export function leaderboard(input, { mode = 'light', narrow = false } = {}) {
+export function leaderboard(input, { mode = 'light', narrow = false, palette } = {}) {
   const { meta, total, eligible } = currentEntries(input);
   const rows = labelEntries(eligible.slice(0, MAX_ROWS), narrow);
   const name = clean(meta.name) || 'Unnamed benchmark';
@@ -130,7 +130,7 @@ export function leaderboard(input, { mode = 'light', narrow = false } = {}) {
       .filter(Boolean)
       .join(', ');
   const g = figure(
-    { mode, narrow },
+    { mode, narrow, palette },
     {
       title: 'Benchmark leaderboard',
       subtitle,

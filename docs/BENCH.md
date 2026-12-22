@@ -331,8 +331,9 @@ from"). It can still be run with a confidence set by hand; the entry's label cha
 ### Export a leaderboard chart
 
 In Studio, open **More benchmark actions → Export leaderboard chart (SVG)** or find
-the same command in the palette. The file follows the active light or dark theme and
-uses a narrower layout on phones. Embed it in a report or README like any other image.
+the same command in the palette. The file uses the current Studio colors, including
+high-contrast and custom themes, and a narrower layout on phones. Embed it in a
+report or README like any other image.
 
 The chart shows up to 12 scored entries from the current benchmark version. It
 places complete scores first, then partial scores. Each partial result shows its
@@ -346,7 +347,7 @@ labels still match, the chart adds letters to distinguish them. Hover over a row
 the standalone SVG for its full label. The file includes the benchmark name, fingerprint and displayed entry
 names, so check those before sharing.
 
-For a different theme or a phone layout, start with **Export leaderboard JSON** or
+For the default light or dark colors and a choice of layout, start with **Export leaderboard JSON** or
 [`folo bench show --json`](CLI.md#vision-benchmarks). See the [chart exporter](../tools/charts/README.md#export-your-own-leaderboard).
 
 ## World model benchmarks (`folo_bench::world`)

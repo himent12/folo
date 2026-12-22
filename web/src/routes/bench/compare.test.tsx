@@ -225,13 +225,23 @@ describe('Export, Markdown/CSV, and a11y', () => {
     env.resetSubcase(); const dl = captureDownloads(env); await page(Benchmark, '#/benchmarks/bn_3c90', 18);
     await clickMenuItem(env.target, 'More benchmark actions', 'Export leaderboard CSV');
     await clickMenuItem(env.target, 'More benchmark actions', 'Export leaderboard JSON');
-    await clickMenuItem(env.target, 'More benchmark actions', 'Export leaderboard chart (SVG)');
+    const original = prefs.activeTheme;
+    const alternate = original.mode === 'dark' ? 'contrast-dark' : 'paper';
+    const palette = prefs.themesFor(original.mode).find((t) => t.id === alternate)!.color;
+    try {
+      prefs.useTheme(alternate);
+      await clickMenuItem(env.target, 'More benchmark actions', 'Export leaderboard chart (SVG)');
+    } finally {
+      prefs.useTheme(original.id);
+    }
     const [lbCsv, lbJson, lbChart] = await dl.read(), parsedLb = JSON.parse(lbJson!.text);
     expect(lbChart!.filename).toBe('benchmark-fasteners-val-leaderboard.svg');
     expect(lbChart!.text).toContain('Fasteners val');
     expect(lbChart!.text).toContain('mAP50–95');
     const parsed = new DOMParser().parseFromString(lbChart!.text, 'image/svg+xml');
     expect(parsed.documentElement.localName).toBe('svg');
+    expect(parsed.querySelector('rect')?.getAttribute('fill')).toBe(palette.bg.panel);
+    expect(parsed.querySelector('text')?.getAttribute('fill')).toBe(palette.text.primary);
     expect(parsed.querySelectorAll('g > title')).toHaveLength(parsedLb.entries.filter((e: { rank: number | null }) => e.rank !== null).slice(0, 12).length);
     expect([...parsed.querySelectorAll('g > text')].filter((el) => el.textContent.includes('48 of 360 images'))).toHaveLength(2);
     expect(parsed.querySelector('desc')?.textContent).toContain('48 of 360 images');
