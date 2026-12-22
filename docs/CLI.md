@@ -369,8 +369,8 @@ while the server runs lists at once; the server reads the same cache (`$FOLO_WEI
 
 | Name | File | Model |
 |---|---|---|
-| `folo-n` | [folo-n.folo](https://github.com/himent12/folo/releases/download/models/folo-n.folo) | Nano with a compact localization head |
-| `folo-s` | [folo-s.folo](https://github.com/himent12/folo/releases/download/models/folo-s.folo) | Small with the v2 Plus backbone |
+| `folo-n` | [folo-n.folo](https://github.com/himent12/folo/releases/download/models-v2/folo-n.folo) | Nano with a compact localization head |
+| `folo-s` | [folo-s.folo](https://github.com/himent12/folo/releases/download/models-v2/folo-s.folo) | Small with the v2 Plus backbone, Looped-FDR and Birkhoff neck mixing |
 
 Both COCO detectors support prediction, export and transfer training from the same file.
 Use a build with [packed initializer support](FORMAT.md#training-initializers). The names
@@ -384,7 +384,7 @@ resuming. A new model is never substituted automatically.
 `train --weights folo-n` fine-tunes the downloaded model. `train --weights folo-s`
 uses the checkpoint's v2 Plus configuration. Cloud training supports v1 only.
 
-`folo weights pull` downloads the file and its [checksums](https://github.com/himent12/folo/releases/download/models/SHA256SUMS)
+`folo weights pull` downloads the file and its [checksums](https://github.com/himent12/folo/releases/download/models-v2/SHA256SUMS)
 over HTTPS without a GitHub account. Transient download failures (HTTP `408`/`429`/`5xx`,
 retryable transport/IO errors, or a cut body) retry up to 3 times (4 attempts total) with exponential backoff (starting
 at `500 ms`, capped at `10 s`, honoring numeric and RFC 9110 HTTP-date `Retry-After` headers). Only when HTTPS is
@@ -407,7 +407,7 @@ A command that takes a published name that is not downloaded (`train --weights`,
 ``run `folo weights pull NAME`, then this command again``, so a run never starts on a download it did not ask for. A
 first fine-tune is two commands ([QUICKSTART](QUICKSTART.md#fine-tune-from-pretrained-weights)):
 `folo weights pull folo-n` (or `folo-s`), then `folo train --data <dataset> --weights folo-n`. Without `folo`,
-`gh release download models --repo himent12/folo --pattern 'folo-n.folo' --pattern SHA256SUMS` (or the
+`gh release download models-v2 --repo himent12/folo --pattern 'folo-n.folo' --pattern SHA256SUMS` (or the
 release URLs) then `sha256sum -c --ignore-missing SHA256SUMS` does the same by hand.
 
 ## Cloud
