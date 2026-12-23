@@ -144,21 +144,20 @@ macro_rules! define_fused_isa {
 
             #[target_feature(enable = $feat)]
             #[inline]
-            unsafe fn k_loop_stem9<const VECS: usize>(
+            unsafe fn k_loop_stem<const VECS: usize>(
                 a: *const i32,
-                row_ptrs: &[*const u32; 9],
+                row_ptrs: &[*const u32],
                 col: usize,
-                acc: &mut AlignedTile,
-            ) {
+            ) -> [[__m256i; 3]; 4] {
                 let z = _mm256_setzero_si256();
                 let mut c = [[z; 3]; 4];
-                // SAFETY: caller guarantees `9 * MR` weights and `col + VECS * 8` readable words per tap strip.
+                // SAFETY: caller guarantees `row_ptrs.len() * MR` weights and `col + VECS * 8` readable words per tap strip.
                 unsafe {
                     for (idx, &rp) in row_ptrs.iter().enumerate() {
                         load_and_dp_256!($dp_mode, _mm256_loadu_si256, VECS, z, rp.add(col), a.add(idx * MR), c);
                     }
-                    store_tile_4x3!(_mm256_store_si256, __m256i, VECS, acc.0.as_mut_ptr(), c);
                 }
+                c
             }
 
             #[target_feature(enable = $feat)]
@@ -305,24 +304,24 @@ macro_rules! define_fused_isa {
 
             #[target_feature(enable = $feat)]
             unsafe fn stem_row_spec<const SILU: bool, const OUT_U8: bool>(s: &StemRowArgs<'_>) {
-                let (full_chunks, tail) = (s.ow / NR, s.ow % NR);
+                let (full_chunks, tail, ks) = (s.ow / NR, s.ow % NR, s.row_ptrs.len());
                 let mut sc = Scratch256::new();
                 // SAFETY: caller validated all buffer bounds and disjoint row ownership.
                 unsafe {
                     for g in 0..s.og {
-                        let panel = s.a.as_ptr().add(g * 9 * MR);
+                        let panel = s.a.as_ptr().add(g * ks * MR);
                         let ge = GroupEpi::stem::<OUT_U8>(s, g);
                         for chunk in 0..full_chunks {
                             let col = chunk * NR;
-                            k_loop_stem9::<3>(panel, s.row_ptrs, col, &mut sc.acc);
-                            ge.emit_contig::<SILU, false, OUT_U8, 3, false>(std::ptr::null(), &mut sc, col, NR);
+                            let c = k_loop_stem::<3>(panel, s.row_ptrs, col);
+                            ge.emit_contig_regs::<SILU, false, OUT_U8, 3>(c, &mut sc, col, NR);
                         }
                         if tail > 0 {
                             let col = full_chunks * NR;
                             macro_rules! stem_tail {
                                 ($v:literal) => {{
-                                    k_loop_stem9::<$v>(panel, s.row_ptrs, col, &mut sc.acc);
-                                    ge.emit_contig::<SILU, false, OUT_U8, $v, false>(std::ptr::null(), &mut sc, col, tail);
+                                    let c = k_loop_stem::<$v>(panel, s.row_ptrs, col);
+                                    ge.emit_contig_regs::<SILU, false, OUT_U8, $v>(c, &mut sc, col, tail);
                                 }};
                             }
                             dispatch_vecs!(tail, stem_tail);

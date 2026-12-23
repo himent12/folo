@@ -1,8 +1,13 @@
-//! A two-level cache of large `f32` buffers (per-thread [`Slot`] magazines in front of a shared [`Pool`]).
+//! A two-level cache of large `f32` buffers: per-thread batched-credit [`Slot`] magazines in front of a
+//! shared [`Pool`].
 //!
-//! Storages of at least [`MIN_POOLED`] floats are recycled on drop and reused for exact-length requests. When the
-//! cache is full, lengths unused for `max(STALE_LIMITS * limit, 2 * max_idle)` bytes of returned traffic are
-//! evicted; empty records unused for `FORGET_LIMITS * limit` are forgotten.
+//! Storages of at least [`MIN_POOLED`] floats are recycled on drop and reused for exact-length requests.
+//! Each thread's [`Slot`] acquires byte-budget credit in batches ([`CREDIT_CHUNK`]) from the global
+//! `tls_credit` / `total_credit` counters so hot TLS `take` and `recycle` hits within the thread's credit
+//! window execute with **zero** global atomic RMWs (only read-only shared loads of `epoch` and `limit`, plus
+//! a thread-private `live_bytes` store on its own cache line). When the shared pool is full, lengths unused
+//! for `max(STALE_LIMITS * limit, 2 * max_idle)` bytes of returned traffic are evicted; empty records unused
+//! for `FORGET_LIMITS * limit` are forgotten.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -16,6 +21,8 @@ pub(crate) const MIN_POOLED: usize = 1 << 12;
 const TLS_MAX_BUFS: usize = 8;
 const TLS_MAX_BUF_BYTES: usize = 4 << 20;
 const TLS_MAX_BYTES: usize = 16 << 20;
+/// Batch size for per-thread global budget credit reservations (1 MiB).
+const CREDIT_CHUNK: usize = 1 << 20;
 const STALE_LIMITS: u64 = 2;
 const FORGET_LIMITS: u64 = 16;
 
@@ -85,13 +92,13 @@ impl Pool {
         self.put_with_budget(v, limit, None)
     }
 
-    /// Keep `v` if it fits under `limit` bytes (optionally reserving against shared `total_bytes`), evicting
+    /// Keep `v` if it fits under `limit` bytes (optionally reserving against shared `total_credit`), evicting
     /// stale lengths if needed; returns buffers leaving the cache for the caller to drop outside the lock.
     fn put_with_budget(
         &mut self,
         v: Vec<f32>,
         limit: usize,
-        total_bytes: Option<&AtomicUsize>,
+        total_credit: Option<&AtomicUsize>,
     ) -> Vec<Vec<f32>> {
         let (n, bytes) = (v.len(), v.len() * 4);
         if bytes > limit {
@@ -107,7 +114,7 @@ impl Pool {
             self.forget(limit);
         }
         let mut out = Vec::new();
-        let reserved = match total_bytes {
+        let reserved = match total_credit {
             Some(tb) => {
                 try_reserve_atomic(tb, bytes, limit) || {
                     let before = self.bytes;
@@ -171,8 +178,8 @@ impl Pool {
         drop(self.set_limit_evict(bytes, self.bytes));
     }
 
-    fn set_limit_evict(&mut self, bytes: usize, total_bytes: usize) -> HashMap<usize, Class> {
-        let evicted = if self.bytes > bytes || total_bytes > bytes {
+    fn set_limit_evict(&mut self, bytes: usize, total_credit: usize) -> HashMap<usize, Class> {
+        let evicted = if self.bytes > bytes || total_credit > bytes {
             self.bytes = 0;
             std::mem::take(&mut self.free)
         } else {
@@ -183,84 +190,149 @@ impl Pool {
     }
 }
 
-/// One thread's L1 magazine of recently recycled buffers (oldest at front, newest at back).
+/// One thread's L1 magazine of recently recycled buffers (oldest at front, newest at back), backed by a
+/// batched byte-budget `credit` (`0 <= bytes <= credit <= per_thread_cap`).
 struct Slot {
     bufs: Vec<Vec<f32>>,
     bytes: usize,
+    credit: usize,
     epoch: u64,
     last_limit: usize,
-    tls_bytes: &'static AtomicUsize,
-    total_bytes: &'static AtomicUsize,
+    tls_credit: &'static AtomicUsize,
+    total_credit: &'static AtomicUsize,
+}
+
+/// Cache-line-isolated per-thread magazine handle: `live_bytes` sits on the thread's own cache line so hot
+/// TLS `take`/`recycle` hits never touch global atomic counters.
+#[repr(align(64))]
+struct SlotEntry {
+    live_bytes: AtomicUsize,
+    slot: Mutex<Slot>,
 }
 
 impl Slot {
-    fn new(tls_bytes: &'static AtomicUsize, total_bytes: &'static AtomicUsize) -> Self {
-        Slot { bufs: Vec::new(), bytes: 0, epoch: 0, last_limit: 0, tls_bytes, total_bytes }
+    fn new(tls_credit: &'static AtomicUsize, total_credit: &'static AtomicUsize) -> Self {
+        Slot { bufs: Vec::new(), bytes: 0, credit: 0, epoch: 0, last_limit: 0, tls_credit, total_credit }
     }
 
-    fn release_accounting(&self, bytes: usize) {
-        if bytes > 0 {
-            self.tls_bytes.fetch_sub(bytes, Ordering::AcqRel);
-            self.total_bytes.fetch_sub(bytes, Ordering::AcqRel);
+    fn release_credit(&mut self, amount: usize) {
+        if amount > 0 {
+            self.credit -= amount;
+            self.tls_credit.fetch_sub(amount, Ordering::AcqRel);
+            self.total_credit.fetch_sub(amount, Ordering::AcqRel);
         }
     }
 
-    fn sync_epoch(&mut self, cur_epoch: u64, out: &mut Vec<Vec<f32>>) {
+    fn ensure_credit(
+        &mut self,
+        add_bytes: usize,
+        per_thread_cap: usize,
+        tls_global_cap: usize,
+        limit: usize,
+    ) -> bool {
+        if self.bytes + add_bytes <= self.credit {
+            return true;
+        }
+        let need = (self.bytes + add_bytes) - self.credit;
+        let max_add = per_thread_cap.saturating_sub(self.credit);
+        if need > max_add {
+            return false;
+        }
+        let batch_chunk = (per_thread_cap / 4).min(CREDIT_CHUNK);
+        let want = need.max(batch_chunk).min(max_add);
+        let try_grant = |g: usize| -> bool {
+            if !try_reserve_atomic(self.tls_credit, g, tls_global_cap) {
+                return false;
+            }
+            if !try_reserve_atomic(self.total_credit, g, limit) {
+                self.tls_credit.fetch_sub(g, Ordering::AcqRel);
+                return false;
+            }
+            true
+        };
+        if try_grant(want) {
+            self.credit += want;
+            return true;
+        }
+        if want > need && try_grant(need) {
+            self.credit += need;
+            return true;
+        }
+        false
+    }
+
+    fn sync_epoch(&mut self, cur_epoch: u64, out: &mut Vec<Vec<f32>>, live: &AtomicUsize) {
         if self.epoch < cur_epoch {
-            self.drain_into(out);
+            self.drain_into(out, live);
             self.epoch = cur_epoch;
         }
     }
 
-    fn take(&mut self, n: usize) -> Option<Vec<f32>> {
+    fn take(&mut self, n: usize, live: &AtomicUsize) -> Option<Vec<f32>> {
         let idx = self.bufs.iter().rposition(|b| b.len() == n)?;
         let (v, bytes) = (self.bufs.remove(idx), n * 4);
         self.bytes -= bytes;
-        self.release_accounting(bytes);
+        live.store(self.bytes, Ordering::Release);
         Some(v)
     }
 
-    fn drain_into(&mut self, out: &mut Vec<Vec<f32>>) {
-        let freed = std::mem::take(&mut self.bytes);
-        self.release_accounting(freed);
+    fn drain_into(&mut self, out: &mut Vec<Vec<f32>>, live: &AtomicUsize) {
+        self.bytes = 0;
+        live.store(0, Ordering::Release);
+        let credit = self.credit;
+        self.release_credit(credit);
         out.append(&mut self.bufs);
     }
 
-    fn put(&mut self, v: Vec<f32>, limit: usize, spill: &mut Vec<Vec<f32>>) -> Option<Vec<f32>> {
+    fn reclaim_idle(&mut self) {
+        let idle = self.credit.saturating_sub(self.bytes);
+        self.release_credit(idle);
+    }
+
+    fn put(
+        &mut self,
+        v: Vec<f32>,
+        limit: usize,
+        spill: &mut Vec<Vec<f32>>,
+        live: &AtomicUsize,
+    ) -> Option<Vec<f32>> {
         let (bytes, tls_global_cap) = (v.len() * 4, limit / 2);
         let per_thread_cap = TLS_MAX_BYTES.min(tls_global_cap);
         if bytes > TLS_MAX_BUF_BYTES || bytes > per_thread_cap {
             return Some(v);
         }
-        let mut freed = 0usize;
         while !self.bufs.is_empty()
             && (self.bufs.len() >= TLS_MAX_BUFS || self.bytes + bytes > per_thread_cap)
         {
             let old = self.bufs.remove(0);
-            let old_bytes = old.len() * 4;
-            self.bytes -= old_bytes;
-            freed += old_bytes;
+            self.bytes -= old.len() * 4;
             spill.push(old);
         }
-        self.release_accounting(freed);
-        if !try_reserve_atomic(self.tls_bytes, bytes, tls_global_cap) {
-            return Some(v);
+        let cap_floor = per_thread_cap.max(self.bytes);
+        if self.credit > cap_floor {
+            let excess = self.credit - cap_floor;
+            self.release_credit(excess);
         }
-        if !try_reserve_atomic(self.total_bytes, bytes, limit) {
-            self.tls_bytes.fetch_sub(bytes, Ordering::AcqRel);
+        if !self.ensure_credit(bytes, per_thread_cap, tls_global_cap, limit) {
+            live.store(self.bytes, Ordering::Release);
             return Some(v);
         }
         self.bytes += bytes;
         self.last_limit = self.last_limit.max(limit);
+        if self.bufs.capacity() == 0 {
+            self.bufs.reserve_exact(TLS_MAX_BUFS);
+        }
         self.bufs.push(v);
+        live.store(self.bytes, Ordering::Release);
         None
     }
 }
 
 impl Drop for Slot {
     fn drop(&mut self) {
-        let freed = std::mem::take(&mut self.bytes);
-        self.release_accounting(freed);
+        let credit = self.credit;
+        self.bytes = 0;
+        self.release_credit(credit);
     }
 }
 
@@ -270,12 +342,18 @@ struct PoolState {
 }
 
 impl PoolState {
-    fn sync_epoch(&mut self, cur_epoch: u64, total_bytes: &AtomicUsize) -> Option<Pool> {
+    fn sync_epoch(
+        &mut self,
+        cur_epoch: u64,
+        pool_bytes: &AtomicUsize,
+        total_credit: &AtomicUsize,
+    ) -> Option<Pool> {
         if self.epoch < cur_epoch {
             self.epoch = cur_epoch;
             if let Some(p) = self.pool.take() {
                 if p.bytes > 0 {
-                    total_bytes.fetch_sub(p.bytes, Ordering::AcqRel);
+                    pool_bytes.fetch_sub(p.bytes, Ordering::AcqRel);
+                    total_credit.fetch_sub(p.bytes, Ordering::AcqRel);
                 }
                 return Some(p);
             }
@@ -295,16 +373,18 @@ impl<T> std::ops::Deref for CachePadded<T> {
     }
 }
 
-/// Two-level buffer cache: per-thread [`Slot`] magazines in front of a shared [`Pool`], synchronized by
-/// `total_bytes`, `epoch`, and `set_limit_lock` (locks are never nested; freed buffers always drop unlocked).
+/// Two-level buffer cache: per-thread batched-credit [`Slot`] magazines in front of a shared [`Pool`],
+/// synchronized by `total_credit`, `epoch`, and `set_limit_lock` (locks are never nested; freed buffers always
+/// drop unlocked).
 struct Cache {
     limit: CachePadded<AtomicUsize>,
     epoch: CachePadded<AtomicU64>,
     set_limit_lock: Mutex<()>,
-    slots: Mutex<Vec<Weak<Mutex<Slot>>>>,
+    slots: Mutex<Vec<Weak<SlotEntry>>>,
     pool: CachePadded<Mutex<PoolState>>,
-    tls_bytes: CachePadded<AtomicUsize>,
-    total_bytes: CachePadded<AtomicUsize>,
+    pool_bytes: CachePadded<AtomicUsize>,
+    tls_credit: CachePadded<AtomicUsize>,
+    total_credit: CachePadded<AtomicUsize>,
 }
 
 impl Cache {
@@ -315,20 +395,24 @@ impl Cache {
             set_limit_lock: Mutex::new(()),
             slots: Mutex::new(Vec::new()),
             pool: CachePadded(Mutex::new(PoolState { pool: None, epoch: 0 })),
-            tls_bytes: CachePadded(AtomicUsize::new(0)),
-            total_bytes: CachePadded(AtomicUsize::new(0)),
+            pool_bytes: CachePadded(AtomicUsize::new(0)),
+            tls_credit: CachePadded(AtomicUsize::new(0)),
+            total_credit: CachePadded(AtomicUsize::new(0)),
         }
     }
 
-    fn register_slot(&'static self) -> Arc<Mutex<Slot>> {
-        let slot = Arc::new(Mutex::new(Slot::new(&self.tls_bytes, &self.total_bytes)));
+    fn register_slot(&'static self) -> Arc<SlotEntry> {
+        let entry = Arc::new(SlotEntry {
+            live_bytes: AtomicUsize::new(0),
+            slot: Mutex::new(Slot::new(&self.tls_credit, &self.total_credit)),
+        });
         let mut g = lock(&self.slots);
         g.retain(|w| w.strong_count() > 0);
-        g.push(Arc::downgrade(&slot));
-        slot
+        g.push(Arc::downgrade(&entry));
+        entry
     }
 
-    fn live_slots(&self) -> Vec<Arc<Mutex<Slot>>> {
+    fn live_slots(&self) -> Vec<Arc<SlotEntry>> {
         let mut g = lock(&self.slots);
         let mut out = Vec::with_capacity(g.len());
         g.retain(|w| {
@@ -340,15 +424,21 @@ impl Cache {
         out
     }
 
+    fn reclaim_idle_credit(&self) {
+        for entry in self.live_slots() {
+            lock(&entry.slot).reclaim_idle();
+        }
+    }
+
     fn drain_all_slots_if_epoch(&self, expected_epoch: u64) -> Vec<Vec<f32>> {
         let mut gone = Vec::new();
-        for slot in self.live_slots() {
+        for entry in self.live_slots() {
             if self.epoch.load(Ordering::Acquire) != expected_epoch {
                 break;
             }
-            let mut s = lock(&slot);
+            let mut s = lock(&entry.slot);
             if s.epoch <= expected_epoch && self.epoch.load(Ordering::Acquire) == expected_epoch {
-                s.drain_into(&mut gone);
+                s.drain_into(&mut gone, &entry.live_bytes);
             }
         }
         gone
@@ -360,28 +450,30 @@ impl Cache {
             self.limit.store(bytes, Ordering::Release);
             let clear_epoch = (bytes == 0).then(|| self.epoch.fetch_add(1, Ordering::AcqRel) + 1);
             let mut gone = Vec::new();
-            for slot in self.live_slots() {
-                let mut s = lock(&slot);
+            for entry in self.live_slots() {
+                let mut s = lock(&entry.slot);
                 if let Some(ne) = clear_epoch {
-                    s.sync_epoch(ne, &mut gone);
-                } else if s.bytes > 0
+                    s.sync_epoch(ne, &mut gone, &entry.live_bytes);
+                } else if s.credit > 0
                     && (bytes < s.last_limit
-                        || self.total_bytes.load(Ordering::Acquire) > bytes
-                        || self.tls_bytes.load(Ordering::Acquire) > bytes / 2)
+                        || self.total_credit.load(Ordering::Acquire) > bytes
+                        || self.tls_credit.load(Ordering::Acquire) > bytes / 2)
                 {
-                    s.drain_into(&mut gone);
+                    s.drain_into(&mut gone, &entry.live_bytes);
                     s.last_limit = bytes;
                 }
             }
             let (stale, evicted) = {
                 let mut g = lock(&self.pool);
-                let stale = g.sync_epoch(self.epoch.load(Ordering::Acquire), &self.total_bytes);
+                let stale =
+                    g.sync_epoch(self.epoch.load(Ordering::Acquire), &self.pool_bytes, &self.total_credit);
                 let evicted = g.pool.as_mut().map_or_else(HashMap::new, |p| {
                     let before = p.bytes;
-                    let map = p.set_limit_evict(bytes, self.total_bytes.load(Ordering::Acquire));
+                    let map = p.set_limit_evict(bytes, self.total_credit.load(Ordering::Acquire));
                     let freed = before - p.bytes;
                     if freed > 0 {
-                        self.total_bytes.fetch_sub(freed, Ordering::AcqRel);
+                        self.pool_bytes.fetch_sub(freed, Ordering::AcqRel);
+                        self.total_credit.fetch_sub(freed, Ordering::AcqRel);
                     }
                     map
                 });
@@ -395,22 +487,40 @@ impl Cache {
     fn clear(&self) {
         let new_epoch = self.epoch.fetch_add(1, Ordering::AcqRel) + 1;
         let mut gone = Vec::new();
-        self.live_slots().into_iter().for_each(|slot| lock(&slot).sync_epoch(new_epoch, &mut gone));
-        let old_pool = lock(&self.pool).sync_epoch(new_epoch, &self.total_bytes);
+        self.live_slots()
+            .into_iter()
+            .for_each(|entry| lock(&entry.slot).sync_epoch(new_epoch, &mut gone, &entry.live_bytes));
+        let old_pool = lock(&self.pool).sync_epoch(new_epoch, &self.pool_bytes, &self.total_credit);
         drop((gone, old_pool));
     }
 
+    #[cfg(test)]
+    fn tls_bytes(&self) -> usize {
+        let mut sum = 0usize;
+        for entry in self.live_slots() {
+            sum = sum.saturating_add(entry.live_bytes.load(Ordering::Acquire));
+        }
+        sum.min(self.tls_credit.load(Ordering::Acquire))
+    }
+
     fn bytes(&self) -> usize {
-        self.total_bytes.load(Ordering::Acquire)
+        let mut tls = 0usize;
+        for entry in self.live_slots() {
+            tls = tls.saturating_add(entry.live_bytes.load(Ordering::Acquire));
+        }
+        let total = self.pool_bytes.load(Ordering::Acquire).saturating_add(tls);
+        total.min(self.total_credit.load(Ordering::Acquire))
     }
 
     fn take_from_pool(&self, n: usize) -> Option<Vec<f32>> {
         let (found, stale_pool) = {
             let mut g = lock(&self.pool);
-            let stale = g.sync_epoch(self.epoch.load(Ordering::Acquire), &self.total_bytes);
+            let stale =
+                g.sync_epoch(self.epoch.load(Ordering::Acquire), &self.pool_bytes, &self.total_credit);
             let found = g.pool.as_mut().and_then(|p| p.take(n));
             if found.is_some() {
-                self.total_bytes.fetch_sub(n * 4, Ordering::AcqRel);
+                self.pool_bytes.fetch_sub(n * 4, Ordering::AcqRel);
+                self.total_credit.fetch_sub(n * 4, Ordering::AcqRel);
             }
             (found, stale)
         };
@@ -418,18 +528,18 @@ impl Cache {
         found
     }
 
-    fn take_with_slot(&self, slot: Option<&Mutex<Slot>>, n: usize) -> Option<Vec<f32>> {
+    fn take_with_slot(&self, entry: Option<&SlotEntry>, n: usize) -> Option<Vec<f32>> {
         if n < MIN_POOLED {
             return None;
         }
         if n.checked_mul(4).is_some_and(|b| b <= TLS_MAX_BUF_BYTES)
-            && let Some(slot) = slot
+            && let Some(entry) = entry
         {
             let mut stale = Vec::new();
             let found = {
-                let mut s = lock(slot);
-                s.sync_epoch(self.epoch.load(Ordering::Acquire), &mut stale);
-                s.take(n)
+                let mut s = lock(&entry.slot);
+                s.sync_epoch(self.epoch.load(Ordering::Acquire), &mut stale, &entry.live_bytes);
+                s.take(n, &entry.live_bytes)
             };
             drop(stale);
             if found.is_some() {
@@ -446,7 +556,13 @@ impl Cache {
             return;
         }
         let max_bytes = pending.iter().map(|v| v.len() * 4).max().unwrap_or(0);
-        let drained = if max_bytes <= limit && self.tls_bytes.load(Ordering::Acquire) > limit - max_bytes {
+        if max_bytes <= limit
+            && self.tls_credit.load(Ordering::Acquire) > 0
+            && self.total_credit.load(Ordering::Acquire) > limit - max_bytes
+        {
+            self.reclaim_idle_credit();
+        }
+        let drained = if max_bytes <= limit && self.tls_credit.load(Ordering::Acquire) > limit - max_bytes {
             self.drain_all_slots_if_epoch(expected_epoch)
         } else {
             Vec::new()
@@ -454,37 +570,83 @@ impl Cache {
         let (stale_pool, gone) = {
             let mut g = lock(&self.pool);
             let cur_epoch = self.epoch.load(Ordering::Acquire);
-            let stale = g.sync_epoch(cur_epoch, &self.total_bytes);
+            let stale = g.sync_epoch(cur_epoch, &self.pool_bytes, &self.total_credit);
             let cur_limit = self.limit.load(Ordering::Acquire);
             if cur_limit == 0 || expected_epoch != cur_epoch {
                 (stale, pending)
             } else {
                 let p = g.pool.get_or_insert_with(Pool::default);
-                let evicted = pending
+                let before = p.bytes;
+                let evicted: Vec<Vec<f32>> = pending
                     .drain(..)
-                    .flat_map(|v| p.put_with_budget(v, cur_limit, Some(&self.total_bytes)))
+                    .flat_map(|v| p.put_with_budget(v, cur_limit, Some(&self.total_credit)))
                     .collect();
+                let after = p.bytes;
+                if after >= before {
+                    self.pool_bytes.fetch_add(after - before, Ordering::AcqRel);
+                } else {
+                    self.pool_bytes.fetch_sub(before - after, Ordering::AcqRel);
+                }
                 (stale, evicted)
             }
         };
         drop((drained, stale_pool, gone));
     }
 
-    fn recycle_with_slot(&self, slot: Option<&Mutex<Slot>>, v: Vec<f32>) {
+    fn recycle_with_slot(&self, entry: Option<&SlotEntry>, v: Vec<f32>) {
         if v.len() < MIN_POOLED || v.capacity() != v.len() || self.limit.load(Ordering::Acquire) == 0 {
             return;
         }
         let (mut spill, mut stale) = (Vec::new(), Vec::new());
-        let (leftover, expected_epoch) = if let Some(slot) = slot {
-            let mut s = lock(slot);
+        let (mut leftover, mut expected_epoch) = if let Some(entry) = entry {
+            let mut s = lock(&entry.slot);
             let cur_epoch = self.epoch.load(Ordering::Acquire);
-            s.sync_epoch(cur_epoch, &mut stale);
+            s.sync_epoch(cur_epoch, &mut stale, &entry.live_bytes);
             let cur_limit = self.limit.load(Ordering::Acquire);
-            if cur_limit == 0 { (None, cur_epoch) } else { (s.put(v, cur_limit, &mut spill), cur_epoch) }
+            if cur_limit == 0 {
+                (None, cur_epoch)
+            } else {
+                (s.put(v, cur_limit, &mut spill, &entry.live_bytes), cur_epoch)
+            }
         } else {
             (Some(v), self.epoch.load(Ordering::Acquire))
         };
         drop(stale);
+        if let Some(entry) = entry
+            && let Some(buf) = leftover.take()
+        {
+            let bytes = buf.len() * 4;
+            let limit = self.limit.load(Ordering::Acquire);
+            let per_thread_cap = TLS_MAX_BYTES.min(limit / 2);
+            if bytes <= TLS_MAX_BUF_BYTES
+                && bytes <= per_thread_cap
+                && self.tls_credit.load(Ordering::Acquire) > 0
+            {
+                // Reclaim idle reservations from other threads outside our own slot lock, then retry once.
+                self.reclaim_idle_credit();
+                let (mut retry_spill, mut retry_stale) = (Vec::new(), Vec::new());
+                let (retry_leftover, retry_epoch) = {
+                    let mut s = lock(&entry.slot);
+                    let cur_epoch = self.epoch.load(Ordering::Acquire);
+                    s.sync_epoch(cur_epoch, &mut retry_stale, &entry.live_bytes);
+                    let cur_limit = self.limit.load(Ordering::Acquire);
+                    if cur_limit == 0 {
+                        (None, cur_epoch)
+                    } else {
+                        (s.put(buf, cur_limit, &mut retry_spill, &entry.live_bytes), cur_epoch)
+                    }
+                };
+                drop(retry_stale);
+                if retry_epoch != expected_epoch {
+                    drop(std::mem::take(&mut spill));
+                    expected_epoch = retry_epoch;
+                }
+                spill.extend(retry_spill);
+                leftover = retry_leftover;
+            } else {
+                leftover = Some(buf);
+            }
+        }
         spill.extend(leftover);
         if !spill.is_empty() {
             self.put_global(spill, expected_epoch);
@@ -496,10 +658,10 @@ static CACHE: Cache = Cache::new(1 << 30);
 static POISON: AtomicBool = AtomicBool::new(false);
 
 thread_local! {
-    static TLS_SLOT: Arc<Mutex<Slot>> = CACHE.register_slot();
+    static TLS_SLOT: Arc<SlotEntry> = CACHE.register_slot();
 }
 
-fn with_slot<R>(f: impl FnOnce(Option<&Mutex<Slot>>) -> R) -> R {
+fn with_slot<R>(f: impl FnOnce(Option<&SlotEntry>) -> R) -> R {
     let mut f = Some(f);
     TLS_SLOT.try_with(|slot| (f.take().unwrap())(Some(slot))).unwrap_or_else(|_| (f.take().unwrap())(None))
 }
@@ -516,7 +678,8 @@ pub fn set_buffer_cache_limit(bytes: usize) {
 pub fn clear_buffer_cache() {
     CACHE.clear();
 }
-/// Bytes currently held by the cache.
+/// Bytes currently held by the cache: exact when quiescent, and an upper-bounded concurrent estimate
+/// when buffers migrate between per-thread magazines mid-read.
 pub fn buffer_cache_bytes() -> usize {
     CACHE.bytes()
 }

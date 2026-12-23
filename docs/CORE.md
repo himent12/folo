@@ -767,18 +767,22 @@ these kernels:
   the i32 sums cannot overflow, stride at most `MAX_STRIDE` = 64, padding at most `MAX_PAD` = 4096:
   `QConv::supports` names these limits, `q8::out_size` says whether a kernel fits an input, and `q8::conv_size`
   also whether the input, padded copy and output each fit one allocation (`isize::MAX` bytes), on 32-bit
-  targets too) and writes u8 C4 codes or `f32` NCHW. A micro-kernel computes 4 output channels × 24 (or 4 × 48 on
-  512-bit AVX-512 VNNI) output pixels in i32: 512-bit AVX-512 VNNI (`vnni512/`, `_mm512_dpbusd_epi32` with 12 ZMM
-  accumulators over `4 × 48` tiles and hybrid 1×ZMM + 1×YMM `4 × 24` fallback when `avx512f + avx512bw + avx512vl
-  + avx512vnni` are detected at run time, gated off by `FOLO_Q8_NO_AVX512`), 256-bit AVX-VNNI `vpdpbusd` (u8 × s8,
-  4 products per lane, no saturation) when the CPU has `avxvnni` (and AVX2, FMA), 256-bit AVX-512 VNNI VL
-  (`avx512vnni` + `avx512vl`), exact AVX2 `vpmaddwd`, Wasm SIMD128, else portable scalar code with the same sums. On
+  targets too) and writes u8 C4 codes or `f32` NCHW. A micro-kernel computes 4 output channels × 24 (or 8 × 48 /
+  4 × 48 on 512-bit AVX-512 VNNI, 4 × 12 on Wasm SIMD128) output pixels in i32: 512-bit AVX-512 VNNI (`vnni512/`,
+  `_mm512_dpbusd_epi32` pairing two adjacent C4 groups into `8 × 48` with 24 ZMM accumulators — 28 ZMMs live,
+  halving B loads — plus `4 × 48` odd-group and hybrid 1×ZMM + 1×YMM `4 × 24` fallbacks, 64-byte-aligned L1
+  B-panel packing for single- and decoupled multi-part `1×1` convs, and shared/multi-row `3×3` strips when
+  `avx512f + avx512bw + avx512vl + avx512vnni` are detected at run time, gated off by `FOLO_Q8_NO_AVX512`),
+  256-bit AVX-VNNI `vpdpbusd` (u8 × s8, 4 products per lane, no saturation) when the CPU has `avxvnni` (and AVX2,
+  FMA), 256-bit AVX-512 VNNI VL (`avx512vnni` + `avx512vl`), exact AVX2 `vpmaddwd`, Wasm SIMD128 (pre-split `i16`
+  weights and a fused `NR = 12` register-resident driver skipping `image_rows` on `1×1`), else portable scalar
+  code with the same sums. On
   x86-64 with AVX2 + FMA, `fused.rs` + `fused_epi.rs` + `fused_pack.rs` (256-bit) and `vnni512/` (512-bit) execute each task's
   L1-blocked `(c_tile, g, chunk)` tile loop and zero-spill epilogue inside a single `#[target_feature]` function
   (zero per-tile `vzeroupper`, zero indirect calls, 4× K-unrolled branch-free VNNI loops, direct strided and L1-resident
   B-panel packed single- and decoupled multi-part `1×1` K-loops that skip `image_rows` completely, hoisted flat-plane `wq == ow` loops with `VECS ∈ {1, 2, 3}`
   or `ZVECS ∈ {1, 2, 3}` tail specialization and direct stores on exact 8/16/32-pixel tails, and contiguous slice
-  copies for non-contiguous cross-row chunks). Single-part `3×3, pad = 1` convs at stride 2 (except huge-weight / small-input shapes better served by channel-first splitting) and stride 1 run through `fused_3x3/` (dispatching 512-bit ZMM rows to `vnni512/strip_3x3.rs`) via a small-spatial (`oh <= 24`) shared-strip path or a single rayon pass over L1-resident rotating row strips (`RB ∈ {1..=4}` within a `48 KiB` L1D budget, reusing per-thread TLS scratch, avoiding global padded buffers and a second barrier), with compile-time `VECS ∈ {1, 2, 3}` (8/16/24-pixel) or `ZVECS ∈ {1, 2, 3}` (16/32/48-pixel) tail-chunk K-loops and epilogues plus direct stores on exact 8/16/32-pixel tails (matching YOLO/FOLO widths `40, 80, 160, 320` without wasting full-tile work on row tails). Remaining non-pointwise convs read a padded, phase-split copy of each image's rows (`rows.rs`: `image_rows`, padding
+  copies for non-contiguous cross-row chunks). Single-part `3×3, pad = 1` convs at stride 2 (except huge-weight / small-input shapes better served by channel-first splitting) and stride 1 run through `fused_3x3/` (dispatching 512-bit ZMM rows to `vnni512/strip_3x3.rs`) via a small-spatial (`oh <= 24`) shared-strip path or a single rayon pass over L1-resident rotating row strips (`RB ∈ {1..=4}` within a `48 KiB` L1D budget, horizontally chunked by `col_step <= 96` for `ow > 128` to keep `RB ∈ {2..=4}` L1-hot on wide `down2`/`stage2` layers, reusing per-thread TLS scratch, avoiding global padded buffers and a second barrier), passing `i32` accumulators directly in YMM registers to the epilogue on the 256-bit strip path (eliminating the `AlignedTile` stack store/reload; the 512-bit ZMM strip stages accumulators in `AlignedTile512`), with compile-time `VECS ∈ {1, 2, 3}` (8/16/24-pixel) or `ZVECS ∈ {1, 2, 3}` (16/32/48-pixel) tail-chunk K-loops and direct stores on exact 8/16/32-pixel tails (matching YOLO/FOLO widths `40, 80, 160, 320` without wasting full-tile work on row tails). Remaining non-pointwise convs read a padded, phase-split copy of each image's rows (`rows.rs`: `image_rows`, padding
   with the zero point, parallelised across channel groups and row bands for few-group high-resolution layers, and rounding each channel group's phase block up to a 64-byte / 16-`u32` multiple to reduce
   cache-line false sharing across parallel `fill` workers) so each output pixel's taps are contiguous columns. The epilogue (`(acc − corr) · scale + bias` as one
   FMA, SiLU, the residual as one FMA, requantise) is the same `f32` operations in the scalar, AVX2, and 512-bit AVX-512 code, so
@@ -790,11 +794,11 @@ these kernels:
   error on `[-85, 85]`); the specialised epilogue writes contiguous 24- or 48-pixel tiles directly to the C4 output
   (for both 1×1 and within-row `k×k` chunks), packing four channels' codes with saturating `packs` / `packus` and
   one in-lane byte shuffle. Work is split into (image, pixel block, channel block) tasks: capped at `3 · threads`, none
-  under `2¹⁸` multiply-adds (and small convs below the serial floor run without waking the pool), with a heuristic that rounds multi-task pixel blocks to even chunk counts (192-byte / 3-cache-line multiples on contiguous planes) to reduce output-plane false sharing. An image whose
+  under `2¹⁸` multiply-adds (keeping an `8×` serial floor at `threads >= 16` vs `2×` below so tiny layers do not pay wide-pool wakeup latency, while `plan_3x3_strip` scales channel splitting up to `threads / total_rbs` clamped to `4..=16` so small-height layers saturate 28+ threads without redundant `fill_row` passes on taller layers), with a heuristic that rounds multi-task pixel blocks to even chunk counts (192-byte / 3-cache-line multiples on contiguous planes) to reduce output-plane false sharing. An image whose
   input fits in 384 KiB (a core's L2) is split by channel blocks first, so tasks write whole output planes; pixel
   blocks of a few 24-column chunks would share cache lines with their neighbours on every plane. Bigger inputs
   are split by pixel blocks first, so each task reads its own part once. `q8::stem_u8` runs 3-channel `u8` `[R, G, B, 0]`
-  stems directly in L1-resident rotating row strips with AVX2 even/odd de-interleaving and a fused per-row x86-64 tile pass (with `VECS ∈ {1, 2, 3}` / `ZVECS ∈ {1, 2, 3}` tail specialization).
+  stems directly in L1-resident rotating row strips with AVX2 even/odd de-interleaving and a fused per-row x86-64 tile pass (with `VECS ∈ {1, 2, 3}` / `ZVECS ∈ {1, 2, 3}` tail specialization); `q8::stem_spd12_u8` fuses `SPD(2×2)` packing and the 12-channel `1×1` stem conv row-by-row inside a 4 KiB L1 strip (eliminating the 1.2 MB intermediate `spd_buf` round-trip), and `q8::pack_f32_to_spd12_c4` vectorises planar `f32` RGB to SPD12 C4 packing with AVX2.
 - **Others.** 2× unrolled AVX2-vectorised `quantize` / `dequantize` (16 pixels / full 64-byte cache line per iteration, 4 channels per C4 word) between `f32` NCHW and C4
   codes, separable AVX2 max pooling on codes (`max` of bytes; exact since the grid is monotonic, reusing a thread-local
   scratch buffer for small serial planes below `MIN_POOLED`, a single pooled `ScratchWords` for larger serial planes,
@@ -814,11 +818,13 @@ q8_infer` times each folo-n conv in int8 against the fused `f32` `conv2d_act`.
 ### The buffer cache
 `f32` buffers from 16 KiB (`MIN_POOLED = 4096` floats) are recycled through a two-level cache (`cpu/pool_alloc/`;
 `cpu::set_buffer_cache_limit`, default 1 GiB; `cpu::take_buffer` hands one to custom ops) so training and inference
-loops do not pay page faults every step: a per-thread TLS magazine (guarded by an uncontended per-thread mutex so
-`clear_buffer_cache` and limit changes can drain live slots immediately; at most 8 buffers, each ≤ 4 MiB, ≤ 16 MiB
-per thread) sits in front of the shared size-keyed pool to avoid global-pool contention, coordinated by a shared atomic
-total-bytes budget and clear epoch so `set_buffer_cache_limit` and pressure drains bound both levels together. When the
-shared pool is full, lengths
+loops do not pay page faults every step: a cache-line-isolated per-thread TLS magazine (guarded by an uncontended
+per-thread mutex so `clear_buffer_cache` and limit changes can drain live slots immediately; at most 8 buffers, each
+≤ 4 MiB, ≤ 16 MiB per thread) sits in front of the shared size-keyed pool. Each thread reserves byte-budget credit
+in 1 MiB batches from the global credit counters so hot TLS `take` / `recycle` hits execute with zero global atomic
+RMWs while still bounding both levels strictly within `set_buffer_cache_limit`, tracking exact `buffer_cache_bytes`
+via thread-private `live_bytes`, reclaiming idle credit under pressure, and releasing all buffers and credit cleanly
+on thread exit or epoch invalidation. When the shared pool is full, lengths
 unused for two limits of traffic, and for twice the
 longest they ever went unused before coming back, are evicted for the ones now asked for, so a later workload
 (another model, another input shape) gets cached too while one that cycles through more than the cache holds keeps a

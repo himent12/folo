@@ -99,9 +99,10 @@ pub(super) struct MultiPartTask<'a> {
     pub pointwise_hw: usize,
 }
 
-/// Read-only parameters for one `k=3, s=2, p=1` direct `u8` stem output row.
+/// Read-only parameters for one direct `u8` stem output row (`ks = 9` for `3×3 s2` RGB0 or `ks = 3` for `SPD12 + 1×1`).
 pub(super) struct StemRowArgs<'a> {
     pub a: &'a [i32],
+    pub corr: Option<&'a [i32]>,
     pub scale: &'a [f32],
     pub bias: &'a [f32],
     pub og: usize,
@@ -111,7 +112,7 @@ pub(super) struct StemRowArgs<'a> {
     pub oy: usize,
     pub silu: bool,
     pub is_u8: bool,
-    pub row_ptrs: &'a [*const u32; 9],
+    pub row_ptrs: &'a [*const u32],
     pub group_out: &'a [GroupGrid],
     pub qptr: *mut u32,
     pub fptr: *mut f32,
@@ -415,10 +416,11 @@ impl GroupEpi {
             } else {
                 std::ptr::null_mut()
             };
+            let corr = s.corr.map_or([0; MR], |c| c[4 * g..4 * g + 4].try_into().unwrap());
             let scale = s.scale[4 * g..4 * g + 4].try_into().unwrap();
             Self::build::<false, OUT_U8>(
                 g,
-                ([0; MR], scale, s.bias),
+                (corr, scale, s.bias),
                 (s.group_out, &[]),
                 (std::ptr::null(), q, f),
                 (0, s.ohw),
@@ -525,6 +527,36 @@ impl GroupEpi {
                             cols,
                         );
                     }
+                },
+            );
+        }
+    }
+
+    /// Emit a contiguous `cols`-column tile (`1 <= cols <= VECS * 8`) directly from register-resident
+    /// `i32` accumulators `c` into output planes, skipping the `AlignedTile` stack store/reload round-trip.
+    #[target_feature(enable = "avx2,fma")]
+    #[inline]
+    pub(super) unsafe fn emit_contig_regs<
+        const SILU: bool,
+        const HAS_RES: bool,
+        const OUT_U8: bool,
+        const VECS: usize,
+    >(
+        &self,
+        c: [[__m256i; 3]; 4],
+        sc: &mut Scratch256,
+        off: usize,
+        cols: usize,
+    ) {
+        // SAFETY: caller guarantees `off + cols` is inside planes and `VECS <= 3`.
+        unsafe {
+            self.emit_contig_w::<HAS_RES, OUT_U8, NR>(
+                (&mut sc.qw, &mut sc.fv),
+                off,
+                cols,
+                VECS * 8,
+                |rp, q_dst, f_dst, f_stride| {
+                    apply_epi_256_regs::<SILU, HAS_RES, OUT_U8, VECS>(c, self, (rp, q_dst, f_dst, f_stride));
                 },
             );
         }
@@ -678,6 +710,54 @@ unsafe fn finish_pair_256<const SILU: bool, const HAS_RES: bool, const OUT_U8: b
             _mm256_storeu_ps(f_dst.add(r0 * f_stride), y[0]);
             _mm256_storeu_ps(f_dst.add(r1 * f_stride), y[1]);
             _mm256_setzero_si256()
+        }
+    }
+}
+
+/// Apply the split-pair AVX2+FMA epilogue directly from register-resident `i32` accumulators
+/// `c: [[__m256i; 3]; 4]`, eliminating the `AlignedTile` stack store/reload round-trip.
+#[target_feature(enable = "avx2,fma")]
+#[inline]
+pub(super) unsafe fn apply_epi_256_regs<
+    const SILU: bool,
+    const HAS_RES: bool,
+    const OUT_U8: bool,
+    const VECS: usize,
+>(
+    c: [[__m256i; 3]; 4],
+    ge: &GroupEpi,
+    (res_ptr, q_dst, f_dst, f_stride): (*const u32, *mut u32, *mut f32, usize),
+) {
+    // SAFETY: caller guarantees `VECS <= 3` and valid output/residual pointers for `VECS * 8` lanes.
+    unsafe {
+        let dequant = |v: __m256i, r: usize| {
+            _mm256_fmadd_ps(
+                _mm256_cvtepi32_ps(_mm256_sub_epi32(v, _mm256_set1_epi32(ge.corr[r]))),
+                _mm256_set1_ps(ge.scale[r]),
+                _mm256_set1_ps(ge.bias[r]),
+            )
+        };
+        let z0 = _mm256_setzero_si256();
+        for k in 0..VECS {
+            let off = 8 * k;
+            let dst = (
+                if HAS_RES { res_ptr.add(off) } else { std::ptr::null() },
+                if OUT_U8 { q_dst.add(off) } else { std::ptr::null_mut() },
+                if !OUT_U8 { f_dst.add(off) } else { std::ptr::null_mut() },
+                f_stride,
+            );
+            let p01 = finish_pair_256::<SILU, HAS_RES, OUT_U8, false>(
+                [dequant(c[0][k], 0), dequant(c[1][k], 1)],
+                ge,
+                dst,
+                z0,
+            );
+            finish_pair_256::<SILU, HAS_RES, OUT_U8, true>(
+                [dequant(c[2][k], 2), dequant(c[3][k], 3)],
+                ge,
+                dst,
+                p01,
+            );
         }
     }
 }
