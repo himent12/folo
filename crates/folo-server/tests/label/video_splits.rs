@@ -407,8 +407,10 @@ async fn three_way_train_val_untouched_test_split_and_empty_proposal_review_gate
         "dedup_dhash_distance": 6
     });
     // Unreviewed empty proposal must stay excluded under reviewed_only=true.
+    // Because reserved `test` is protected first during dedup, `test_leak.png` stays in `test` (3 frames)
+    // and its colliding `t0.png` duplicate in `train` is dropped instead (2 train, 2 val, 3 test).
     let pre: LabelSplitSummary = f.app.post(&format!("{uri}/dataset/preview"), req.clone()).await;
-    assert_eq!((pre.train_images, pre.val_images, pre.test_images), (3, 2, 2));
+    assert_eq!((pre.train_images, pre.val_images, pre.test_images), (2, 2, 3));
     assert_eq!((pre.excluded_unreviewed, pre.excluded_near_duplicates), (1, 1));
     assert_eq!(pre.train_clips, ["game1.mp4"]);
     assert_eq!(pre.val_clips, ["game2.mp4"]);
@@ -417,9 +419,300 @@ async fn three_way_train_val_untouched_test_split_and_empty_proposal_review_gate
     // Once the empty proposal is explicitly reviewed, it enters `train` as a verified background image.
     f.put_img(&job.id, &added.added[3].id, json!({ "reviewed": true })).await;
     let ds: Dataset = f.app.created(&format!("{uri}/dataset"), req).await;
-    assert_eq!(ds.splits, Splits { train: 4, val: 2, test: 2 });
+    assert_eq!(ds.splits, Splits { train: 3, val: 2, test: 3 });
     let loaded = folo_data::open(Path::new(&ds.path)).unwrap();
-    assert_eq!(loaded.split_sizes(), [4, 2, 2]);
+    assert_eq!(loaded.split_sizes(), [3, 2, 3]);
     let audit = audit_dataset_with(&loaded, &AuditOptions::perceptual(6));
     assert!(audit.is_clean() && !audit.has_split_leakage(), "{audit:?}");
+}
+
+/// Builds a stationary 800x450 background with a moving contrasting subject so global 9x8 dHash
+/// collides (distance 0) while 64x36 local luminance distinguishes real motion.
+fn fixed_camera_frame(player_x: u32, player_y: u32) -> Image {
+    let (w, h) = (800u32, 450u32);
+    let mut data = vec![0u8; (w * h * 3) as usize];
+    for y in 0..h {
+        for x in 0..w {
+            let base = (40 + (x * 160 / w)) as u8;
+            let idx = ((y * w + x) * 3) as usize;
+            data[idx] = base;
+            data[idx + 1] = base.saturating_add(12);
+            data[idx + 2] = base.saturating_sub(15);
+        }
+    }
+    for y in player_y..(player_y + 70).min(h) {
+        for x in player_x..(player_x + 40).min(w) {
+            let idx = ((y * w + x) * 3) as usize;
+            data[idx] = 245;
+            data[idx + 1] = 20;
+            data[idx + 2] = 20;
+        }
+    }
+    Image { width: w, height: h, data }
+}
+
+/// Builds a JPEG with a valid SOF0 header (`probe_size` succeeds) followed by truncated/corrupt scan data.
+fn corrupt_header_valid_jpeg() -> Vec<u8> {
+    let mut jpg = encode(&Image::new(32, 24, [100, 120, 140]), ImageFormat::Jpeg(85)).unwrap();
+    let cut = jpg.len().saturating_sub(24);
+    jpg.truncate(cut);
+    jpg
+}
+
+#[tokio::test]
+async fn fixed_camera_motion_stays_distinct_while_cross_clip_reencoded_copies_are_blocked() {
+    let t = TestDir::new("label-video-luma64");
+    let home = t.join("home");
+    let f = fixture(&home, vec![]);
+    let job: LabelJob =
+        f.app.post("/api/label/jobs", json!({ "name": "fixed-cam", "classes": ["player"] })).await;
+    let uri = format!("/api/label/jobs/{}", job.id);
+
+    let f_train1 = fixed_camera_frame(120, 180);
+    let f_train2 = fixed_camera_frame(340, 200);
+    let f_val_distinct = fixed_camera_frame(580, 170);
+    let f_test_distinct = fixed_camera_frame(240, 300);
+
+    // Confirm global 9x8 dHash collapses all four moving-subject frames within threshold 6!
+    assert!(
+        folo_data::hamming_distance(folo_data::dhash_image(&f_train1), folo_data::dhash_image(&f_train2))
+            <= 6
+    );
+    assert!(
+        folo_data::hamming_distance(
+            folo_data::dhash_image(&f_train1),
+            folo_data::dhash_image(&f_val_distinct)
+        ) <= 6
+    );
+    assert!(
+        folo_data::hamming_distance(
+            folo_data::dhash_image(&f_train1),
+            folo_data::dhash_image(&f_test_distinct)
+        ) <= 6
+    );
+
+    // Re-encoded JPEG quality-75 copy of f_train1 placed under a DIFFERENT clip ID in `test`!
+    let reencoded_leak = encode(&f_train1, ImageFormat::Jpeg(75)).unwrap();
+    let files = [
+        ("t1.png", encode(&f_train1, ImageFormat::Png).unwrap()),
+        ("t2.png", encode(&f_train2, ImageFormat::Png).unwrap()),
+        ("v1.png", encode(&f_val_distinct, ImageFormat::Png).unwrap()),
+        ("test_ok.png", encode(&f_test_distinct, ImageFormat::Png).unwrap()),
+        ("test_reenc.jpg", reencoded_leak),
+    ];
+    let b = json!([{ "class": 0, "x1": 100, "y1": 160, "x2": 180, "y2": 260 }]);
+    let meta = json!([
+        { "file": "t1.png", "boxes": b, "provenance": { "clip": "game1.mp4", "timestamp_ms": 0, "dhash": "ffffffffffffffff", "split_hint": "train" } },
+        { "file": "t2.png", "boxes": b, "provenance": { "clip": "game1.mp4", "timestamp_ms": 10_000, "split_hint": "train" } },
+        { "file": "v1.png", "boxes": b, "provenance": { "clip": "game2.mp4", "timestamp_ms": 0, "split_hint": "val" } },
+        { "file": "test_ok.png", "boxes": b, "provenance": { "clip": "game3.mp4", "timestamp_ms": 0, "split_hint": "test" } },
+        { "file": "test_reenc.jpg", "boxes": b, "provenance": { "clip": "game3.mp4", "timestamp_ms": 20_000, "split_hint": "test" } }
+    ]);
+    let added: LabelImagesAdded = f.app.ok(upload_with_meta(&format!("{uri}/images"), &files, &meta)).await;
+    assert_eq!(added.added.len(), 5);
+    // Client-spoofed dHash on t1.png MUST be overwritten by the authoritative server hash.
+    let want_hash = format!("{:016x}", folo_data::dhash_image(&f_train1));
+    assert_eq!(added.added[0].provenance.as_ref().unwrap().dhash.as_deref(), Some(want_hash.as_str()));
+
+    let ids: Vec<String> = added.added.iter().map(|i| i.id.clone()).collect();
+    f.review(&job.id, json!({ "image_ids": ids, "reviewed": true })).await;
+
+    // Video mode (`temporal_blocks` defaults `dedup_local_luma: true`): keeps moving subjects
+    // distinct while protecting reserved `test` first (dropping colliding `t1.png` from `train`
+    // rather than mutating the untouched `test` set -> 1 train / 1 val / 2 test, 1 duplicate dropped).
+    let preview: LabelSplitSummary = f
+        .app
+        .post(
+            &format!("{uri}/dataset/preview"),
+            json!({
+                "reviewed_only": true,
+                "split_strategy": "temporal_blocks",
+                "guard_gap_s": 15.0,
+                "dedup_dhash_distance": 6
+            }),
+        )
+        .await;
+    assert_eq!((preview.train_images, preview.val_images, preview.test_images), (1, 1, 2));
+    assert_eq!(preview.excluded_near_duplicates, 1);
+
+    // Classic pure dHash mode (`dedup_local_luma: false`) collapses all 5 frames onto the first reserved
+    // `test` frame (0 train / 0 val / 1 test, 4 duplicates dropped) with an explicit leakage warning.
+    let classic: LabelSplitSummary = f
+        .app
+        .post(
+            &format!("{uri}/dataset/preview"),
+            json!({
+                "reviewed_only": true,
+                "split_strategy": "temporal_blocks",
+                "dedup_dhash_distance": 6,
+                "dedup_local_luma": false
+            }),
+        )
+        .await;
+    assert_eq!(
+        (classic.train_images, classic.val_images, classic.test_images, classic.excluded_near_duplicates),
+        (0, 0, 1, 4)
+    );
+    assert!(classic.warnings.iter().any(|w| w.contains("reserved untouched test set")));
+}
+
+#[tokio::test]
+async fn meta_security_bounds_corrupt_header_skip_and_folder_tamper_verification() {
+    let t = TestDir::new("label-video-security");
+    let home = t.join("home");
+    let f = fixture(&home, vec![]);
+    let job: LabelJob =
+        f.app.post("/api/label/jobs", json!({ "name": "sec-test", "classes": ["cat"] })).await;
+    let uri = format!("/api/label/jobs/{}", job.id);
+    let ok_png = patterned_png(42);
+
+    // 1. Malformed meta JSON returns 400 invalid_body.
+    let bad_json = common::multipart(
+        &format!("{uri}/images"),
+        &[("meta", "[{broken")],
+        &[("image", "a.png", Some("image/png"), ok_png.as_slice())],
+    );
+    f.app.err(bad_json, 400, "invalid_body").await;
+
+    // 2. Duplicate meta fields rejected with 400 invalid_body.
+    let dup_meta = common::multipart(
+        &format!("{uri}/images"),
+        &[("meta", "[]"), ("meta", "[]")],
+        &[("image", "a.png", Some("image/png"), ok_png.as_slice())],
+    );
+    f.app.err(dup_meta, 400, "invalid_body").await;
+
+    // 3. Entry-count cap (> MAX_IMAGES) rejected during streaming parse without allocating all entries.
+    let over_entries = format!("[{}]", vec!["{}"; 10_001].join(","));
+    let over_req = common::multipart(
+        &format!("{uri}/images"),
+        &[("meta", over_entries.as_str())],
+        &[("image", "a.png", Some("image/png"), ok_png.as_slice())],
+    );
+    f.app.err(over_req, 400, "invalid_body").await;
+
+    // 4. Meta byte cap (> 4 MiB) rejected while streaming chunks.
+    let huge_meta =
+        format!(r#"[{{"file":"a.png","provenance":{{"clip":"{}"}}}}]"#, "x".repeat(4 * 1024 * 1024 + 64));
+    let huge_req = common::multipart(
+        &format!("{uri}/images"),
+        &[("meta", huge_meta.as_str())],
+        &[("image", "a.png", Some("image/png"), ok_png.as_slice())],
+    );
+    f.app.err(huge_req, 400, "invalid_body").await;
+
+    // 5. Verbatim whitespace filename matching + ambiguous basename rejection + positional matching.
+    let ws_files = [(" frame.png", patterned_png(50)), ("frame.png", patterned_png(51))];
+    let ws_meta = json!([
+        { "file": " frame.png", "boxes": [], "provenance": { "clip": "ws_clip.mp4", "timestamp_ms": 1000 } }
+    ]);
+    let ws_added: LabelImagesAdded =
+        f.app.ok(upload_with_meta(&format!("{uri}/images"), &ws_files, &ws_meta)).await;
+    assert_eq!(ws_added.added.len(), 2);
+    assert_eq!(ws_added.added[0].provenance.as_ref().unwrap().clip, "ws_clip.mp4");
+    assert!(ws_added.added[1].provenance.is_none());
+
+    // Ambiguous basename across two subdirectories must fail with 400 invalid_body.
+    let ambig_files = [("dir1/same.png", patterned_png(52)), ("dir2/same.png", patterned_png(53))];
+    let ambig_meta = json!([{ "file": "same.png", "boxes": [] }]);
+    f.app
+        .err(upload_with_meta(&format!("{uri}/images"), &ambig_files, &ambig_meta), 400, "invalid_body")
+        .await;
+
+    // Positional matching (no `file` on any entry).
+    let pos_files = [("p1.png", patterned_png(54)), ("p2.png", patterned_png(55))];
+    let pos_meta = json!([
+        { "boxes": [], "provenance": { "clip": "pos.mp4", "timestamp_ms": 1000 } },
+        { "boxes": [], "provenance": { "clip": "pos.mp4", "timestamp_ms": 2000 } }
+    ]);
+    let pos_added: LabelImagesAdded =
+        f.app.ok(upload_with_meta(&format!("{uri}/images"), &pos_files, &pos_meta)).await;
+    assert_eq!(pos_added.added[0].provenance.as_ref().unwrap().timestamp_ms, Some(1000));
+    assert_eq!(pos_added.added[1].provenance.as_ref().unwrap().timestamp_ms, Some(2000));
+
+    // 6. Corrupt image with readable JPEG header + spoofed provenance.dhash is skipped cleanly!
+    let corrupt_files = [("bad_tail.jpg", corrupt_header_valid_jpeg())];
+    let corrupt_meta = json!([{
+        "file": "bad_tail.jpg",
+        "boxes": [],
+        "provenance": { "clip": "bad.mp4", "dhash": "0123456789abcdef" }
+    }]);
+    let corrupt_res: LabelImagesAdded =
+        f.app.ok(upload_with_meta(&format!("{uri}/images"), &corrupt_files, &corrupt_meta)).await;
+    assert_eq!((corrupt_res.added.len(), corrupt_res.skipped.len()), (0, 1));
+    assert!(
+        !dir_names_opt(&home.join("label").join(&job.id).join("images"))
+            .iter()
+            .any(|n| n.starts_with(".upload-"))
+    );
+
+    // 7. Folder import: changed source image fails export BEFORE deduplication (never silently dropped!),
+    //    and exact duplicate via two distinct folder paths is cleanly deduplicated.
+    let folder = t.join("folder_imgs");
+    std::fs::create_dir_all(&folder).unwrap();
+    let img_a = patterned_png(70);
+    let img_b = patterned_png(71);
+    std::fs::write(folder.join("01_a.png"), &img_a).unwrap();
+    std::fs::write(folder.join("02_a_copy.png"), &img_a).unwrap();
+    std::fs::write(folder.join("03_b.png"), &img_b).unwrap();
+    let fjob: LabelJob = f
+        .app
+        .post("/api/label/jobs", json!({ "name": "folder-dedup", "classes": ["cat"], "path": folder }))
+        .await;
+    let furi = format!("/api/label/jobs/{}", fjob.id);
+    let fpage = f.images(&fjob.id, "").await;
+    assert_eq!(fpage.total, 3);
+    for img in &fpage.images {
+        f.put_img(
+            &fjob.id,
+            &img.id,
+            json!({ "boxes": [{ "class": 0, "x1": 2, "y1": 2, "x2": 20, "y2": 20 }] }),
+        )
+        .await;
+    }
+    // Exact duplicate across distinct folder paths is deduplicated (3 -> 2 train/val images).
+    let pre: LabelSplitSummary = f
+        .app
+        .post(&format!("{furi}/dataset/preview"), json!({ "val_fraction": 0.34, "dedup_dhash_distance": 6 }))
+        .await;
+    assert_eq!(pre.excluded_near_duplicates, 1);
+    assert_eq!(pre.train_images + pre.val_images, 2);
+
+    // Overwrite 03_b.png on disk with 01_a.png's bytes (tampered folder image that now collides with 01_a!).
+    // Strict export MUST fail with 400 invalid_dataset (ContentChanged), NOT silently deduplicate it away!
+    std::fs::write(folder.join("03_b.png"), &img_a).unwrap();
+    f.app
+        .err_post(
+            &format!("{furi}/dataset"),
+            json!({ "val_fraction": 0.34, "dedup_dhash_distance": 6 }),
+            400,
+            "invalid_dataset",
+        )
+        .await;
+
+    // 8. Unmatched explicit test_clips / val_clips rejected on export (never silently empties split).
+    let unmatched_job: LabelJob =
+        f.app.post("/api/label/jobs", json!({ "name": "typo-clip", "classes": ["cat"] })).await;
+    let uuri = format!("/api/label/jobs/{}", unmatched_job.id);
+    let uadded: LabelImagesAdded = f
+        .app
+        .ok(upload_with_meta(
+            &format!("{uuri}/images"),
+            &[("u1.png", patterned_png(80))],
+            &json!([{ "file": "u1.png", "boxes": [], "provenance": { "clip": "real.mp4", "timestamp_ms": 0 } }]),
+        ))
+        .await;
+    f.put_img(&unmatched_job.id, &uadded.added[0].id, json!({ "reviewed": true })).await;
+    f.app
+        .err_post(
+            &format!("{uuri}/dataset"),
+            json!({
+                "reviewed_only": true,
+                "split_strategy": "temporal_blocks",
+                "test_clips": ["misspelled.mp4"]
+            }),
+            400,
+            "invalid_dataset",
+        )
+        .await;
 }

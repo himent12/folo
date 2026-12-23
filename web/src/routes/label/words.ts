@@ -56,7 +56,8 @@ export function imageState(img: LabelImage): string {
   if (img.status === 'pending') return 'Not labeled yet';
   const n = img.boxes.length;
   const what = n === 0 ? 'No objects' : `${num(n)} ${n === 1 ? 'box' : 'boxes'}`;
-  const by = `${what}, ${img.source === 'manual' ? 'edited by hand' : 'drawn by the agent'}`;
+  const sourceText = img.source === 'manual' ? 'edited by hand' : img.source === 'model' ? 'proposed by model' : 'drawn by the agent';
+  const by = `${what}, ${sourceText}`;
   const state = img.reviewed ? `${by}, reviewed` : by;
   return img.error ? `${state}. Last ask failed: ${img.error}` : state;
 }

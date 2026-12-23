@@ -180,7 +180,7 @@ export type LabelEffort = 'low' | 'medium' | 'high';
 export type LabelOutcome = 'completed' | 'stopped' | 'failed';
 export type LabelJobStatus = 'idle' | 'running' | 'stopping';
 export type LabelImageStatus = 'pending' | 'labeling' | 'labeled' | 'failed';
-export type LabelSource = 'agent' | 'manual';
+export type LabelSource = 'agent' | 'manual' | 'model';
 export type LabelScope = 'unlabeled' | 'all';
 export interface LabelAgent {
   id: LabelAgentId; name: string; available: boolean; version: string | null;

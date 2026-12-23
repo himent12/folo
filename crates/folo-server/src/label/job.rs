@@ -44,7 +44,10 @@ pub struct Record {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub reviewed: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub provenance: Option<LabelImageProvenance>,
+    pub provenance: Option<Box<LabelImageProvenance>>,
+    /// Cached `64x36` local mean-luminance grid (persisted in `<job>/sigs/<id>.luma` when present).
+    #[serde(skip)]
+    pub luma_sig: Option<Arc<[u8; super::splits::LUMA_GRID_LEN]>>,
 }
 
 impl Record {
@@ -71,6 +74,7 @@ impl Record {
             error: None,
             reviewed: false,
             provenance: None,
+            luma_sig: None,
         }
     }
 }
@@ -183,7 +187,7 @@ impl State {
             source: r.source,
             error: r.error.clone(),
             reviewed: self.reviewed(r),
-            provenance: r.provenance.clone().map(Box::new),
+            provenance: r.provenance.clone(),
         }
     }
     pub fn record(&self, image_id: &str) -> Result<&Record> {
@@ -321,6 +325,12 @@ impl Job {
                 let _ = std::fs::remove_file(entry.path());
             }
         }
+        let sig_names: HashSet<String> = state.file.images.iter().map(|r| format!("{}.luma", r.id)).collect();
+        for entry in std::fs::read_dir(self.sigs_dir()).into_iter().flatten().flatten() {
+            if !sig_names.contains(entry.file_name().to_string_lossy().as_ref()) {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
     }
 
     pub fn image_path(&self, r: &Record) -> PathBuf {
@@ -328,6 +338,12 @@ impl Job {
     }
     pub fn images_dir(&self) -> PathBuf {
         self.dir.join("images")
+    }
+    pub fn sigs_dir(&self) -> PathBuf {
+        self.dir.join("sigs")
+    }
+    pub fn luma_sig_path(&self, image_id: &str) -> PathBuf {
+        self.sigs_dir().join(format!("{image_id}.luma"))
     }
     pub fn save(&self, state: &State) -> Result<()> {
         if state.deleted { Ok(()) } else { write_json(&self.dir.join("job.json"), &state.file) }

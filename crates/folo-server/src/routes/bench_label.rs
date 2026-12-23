@@ -125,6 +125,11 @@ pub(super) fn routes() -> Router<AppState> {
         .route("/bench/benchmarks/{id}/events", get(bench_events))
 }
 
+/// Maximum byte size of the multipart `meta` JSON field on `POST /api/label/jobs/{id}/images`.
+const MAX_META_BYTES: usize = 4 * 1024 * 1024;
+/// Maximum total proposed boxes permitted across all entries in one multipart `meta` upload.
+const MAX_META_TOTAL_BOXES: usize = 50_000;
+
 async fn add_label_images(State(st): St, ApiPath(id): Path1, req: Request) -> Result<Json<LabelImagesAdded>> {
     st.store.labeler()?.get(&id)?;
     if !is_multipart(&req) {
@@ -133,8 +138,8 @@ async fn add_label_images(State(st): St, ApiPath(id): Path1, req: Request) -> Re
     }
     let mut mp = Multipart::from_request(req, &st).await?;
     let mut uploads = Vec::new();
-    let mut meta: Option<Vec<UploadImageMeta>> = None;
-    while let Some(field) = mp.next_field().await.map_err(|e| Error::multipart("multipart", e))? {
+    let mut meta_bytes: Option<Vec<u8>> = None;
+    while let Some(mut field) = mp.next_field().await.map_err(|e| Error::multipart("multipart", e))? {
         match field.name() {
             Some("image") => {
                 let name = field.file_name().unwrap_or("image").to_string();
@@ -142,18 +147,17 @@ async fn add_label_images(State(st): St, ApiPath(id): Path1, req: Request) -> Re
                 uploads.push(crate::label::Upload { name, bytes, boxes: None, provenance: None });
             }
             Some("meta") => {
-                if meta.is_some() {
+                if meta_bytes.is_some() {
                     return Err(invalid_body("send at most one `meta` field"));
                 }
-                let bytes = field.bytes().await.map_err(|e| Error::multipart("meta", e))?;
-                let parsed: Vec<UploadImageMeta> = serde_json::from_slice(&bytes).map_err(deserialize_err)?;
-                if parsed.len() > crate::label::MAX_IMAGES {
-                    return Err(invalid_body(format!(
-                        "meta holds at most {} entries",
-                        crate::label::MAX_IMAGES
-                    )));
+                let mut buf = Vec::new();
+                while let Some(chunk) = field.chunk().await.map_err(|e| Error::multipart("meta", e))? {
+                    if buf.len().saturating_add(chunk.len()) > MAX_META_BYTES {
+                        return Err(invalid_body(format!("meta exceeds the {MAX_META_BYTES}-byte limit")));
+                    }
+                    buf.extend_from_slice(&chunk);
                 }
-                meta = Some(parsed);
+                meta_bytes = Some(buf);
             }
             _ => {}
         }
@@ -161,10 +165,65 @@ async fn add_label_images(State(st): St, ApiPath(id): Path1, req: Request) -> Re
     if uploads.is_empty() {
         return Err(field_err("image", "missing (send one `image` file part per image)"));
     }
-    if let Some(entries) = meta {
+    if let Some(raw_meta) = meta_bytes {
+        let entries = tokio::task::spawn_blocking(move || parse_bounded_meta(&raw_meta))
+            .await
+            .map_err(|e| Error::internal(format!("meta parser task failed: {e}")))??;
         attach_upload_meta(&mut uploads, entries)?;
     }
     json(&st, move |s| s.labeler()?.add_uploads(&id, uploads)).await
+}
+
+/// Parses a JSON array of [`UploadImageMeta`] with streaming entry and box bounds so malformed or
+/// amplified payloads fail immediately before allocating unbounded structures.
+fn parse_bounded_meta(bytes: &[u8]) -> Result<Vec<UploadImageMeta>> {
+    struct BoundedMetaVec;
+    impl<'de> serde::de::Visitor<'de> for BoundedMetaVec {
+        type Value = Vec<UploadImageMeta>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "a JSON array of at most {} UploadImageMeta entries", crate::label::MAX_IMAGES)
+        }
+
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(
+            self,
+            mut seq: A,
+        ) -> std::result::Result<Self::Value, A::Error> {
+            let cap = seq.size_hint().unwrap_or(0).min(crate::label::MAX_IMAGES);
+            let mut out = Vec::with_capacity(cap);
+            let mut total_boxes = 0usize;
+            while let Some(entry) = seq.next_element::<UploadImageMeta>()? {
+                if out.len() >= crate::label::MAX_IMAGES {
+                    return Err(serde::de::Error::custom(format!(
+                        "meta holds at most {} entries",
+                        crate::label::MAX_IMAGES
+                    )));
+                }
+                if let Some(boxes) = &entry.boxes {
+                    if boxes.len() > crate::label::prompt::MAX_BOXES {
+                        return Err(serde::de::Error::custom(format!(
+                            "an image takes at most {} boxes",
+                            crate::label::prompt::MAX_BOXES
+                        )));
+                    }
+                    total_boxes = total_boxes.saturating_add(boxes.len());
+                    if total_boxes > MAX_META_TOTAL_BOXES {
+                        return Err(serde::de::Error::custom(format!(
+                            "meta holds at most {MAX_META_TOTAL_BOXES} boxes in one upload"
+                        )));
+                    }
+                }
+                out.push(entry);
+            }
+            Ok(out)
+        }
+    }
+
+    let mut de = serde_json::Deserializer::from_slice(bytes);
+    let parsed = serde::Deserializer::deserialize_seq(&mut de, BoundedMetaVec)
+        .map_err(|e| invalid_body(format!("invalid meta JSON: {e}")))?;
+    de.end().map_err(|e| invalid_body(format!("invalid meta JSON: {e}")))?;
+    Ok(parsed)
 }
 
 fn attach_upload_meta(uploads: &mut [crate::label::Upload], entries: Vec<UploadImageMeta>) -> Result<()> {
@@ -185,26 +244,44 @@ fn attach_upload_meta(uploads: &mut [crate::label::Upload], entries: Vec<UploadI
         }
         for (u, m) in uploads.iter_mut().zip(entries) {
             u.boxes = m.boxes;
-            u.provenance = m.provenance;
+            u.provenance = m.provenance.map(|p| *p);
         }
         return Ok(());
     }
     let mut by_name = std::collections::HashMap::with_capacity(entries.len());
     for m in entries {
-        let key = m.file.as_deref().unwrap_or_default().trim().to_string();
-        if key.is_empty() {
+        let key = m.file.clone().unwrap_or_default();
+        if key.trim().is_empty() {
             return Err(invalid_body("meta entry `file` must not be empty"));
         }
         if by_name.insert(key.clone(), m).is_some() {
             return Err(invalid_body(format!("duplicate meta entry for file '{key}'")));
         }
     }
+    let mut exact_counts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    let mut base_counts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    for u in uploads.iter() {
+        *exact_counts.entry(u.name.clone()).or_insert(0) += 1;
+        let base = u.name.rsplit(['/', '\\']).next().unwrap_or(&u.name);
+        *base_counts.entry(base.to_string()).or_insert(0) += 1;
+    }
     let mut matched_keys = std::collections::HashSet::with_capacity(by_name.len());
     for u in uploads.iter_mut() {
         let base = u.name.rsplit(['/', '\\']).next().unwrap_or(&u.name);
         let key = if by_name.contains_key(&u.name) {
+            if exact_counts.get(u.name.as_str()).copied().unwrap_or(0) > 1 {
+                return Err(invalid_body(format!(
+                    "multiple uploaded images share file name '{}'; disambiguate or match positionally",
+                    u.name
+                )));
+            }
             Some(u.name.clone())
         } else if by_name.contains_key(base) {
+            if base_counts.get(base).copied().unwrap_or(0) > 1 {
+                return Err(invalid_body(format!(
+                    "meta basename '{base}' matches multiple uploaded images; specify full filenames or match positionally"
+                )));
+            }
             Some(base.to_string())
         } else {
             None
@@ -217,7 +294,7 @@ fn attach_upload_meta(uploads: &mut [crate::label::Upload], entries: Vec<UploadI
             }
             if let Some(m) = by_name.get(&k) {
                 u.boxes = m.boxes.clone();
-                u.provenance = m.provenance.clone();
+                u.provenance = m.provenance.as_deref().cloned();
             }
         }
     }

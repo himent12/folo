@@ -38,7 +38,7 @@ pub const FEATURE_LABEL_JOB_EXPECT: &str = "label_job_expect";
 pub const FEATURE_LABEL_IMAGE_PATH: &str = "label_image_path";
 /// [`SystemResponse::features`](crate::SystemResponse::features): `POST /api/label/jobs/{id}/images` accepts optional multipart `meta` JSON with model-proposed boxes (`source: "model"`) and video/frame [`LabelImageProvenance`].
 pub const FEATURE_LABEL_PROVENANCE: &str = "label_provenance";
-/// [`SystemResponse::features`](crate::SystemResponse::features): `POST /api/label/jobs/{id}/dataset` and `POST /api/label/jobs/{id}/dataset/preview` honour `reviewed_only`, `split_strategy`, `guard_gap_s`, `dedup_dhash_distance`, `val_clips` and `test_clips`.
+/// [`SystemResponse::features`](crate::SystemResponse::features): `POST /api/label/jobs/{id}/dataset` and `POST /api/label/jobs/{id}/dataset/preview` honour `reviewed_only`, `split_strategy`, `guard_gap_s`, `dedup_dhash_distance`, `dedup_local_luma`, `val_clips` and `test_clips`.
 pub const FEATURE_LABEL_VIDEO_SPLITS: &str = "label_video_splits";
 
 defaults! { fn default_val_fraction() -> f32 = 0.2; }
@@ -287,7 +287,7 @@ api_structs! {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub boxes: Option<Vec<BBox>> => "Optional model-proposed boxes (`Some([])` records an unreviewed empty-frame proposal; `None` leaves the image `pending`).",
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        pub provenance: Option<LabelImageProvenance> => "Optional clip/timestamp/model/reason provenance for the uploaded frame.",
+        pub provenance: Option<Box<LabelImageProvenance>> => "Optional clip/timestamp/model/reason provenance for the uploaded frame.",
     }
     /// One image of a [`LabelJob`] with its labels.
     LabelImage {
@@ -360,9 +360,11 @@ api_structs! {
         #[serde(default)]
         pub split_strategy: LabelSplitStrategy => "How `train` and `val` are partitioned (`random` or `temporal_blocks`).",
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        pub guard_gap_s: Option<f64> => "Minimum temporal separation in seconds between `train` and `val` frames from the same clip under `temporal_blocks`.",
+        pub guard_gap_s: Option<f64> => "Minimum temporal separation in seconds between frames from the same clip placed in different splits under `temporal_blocks`.",
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        pub dedup_dhash_distance: Option<u32> => "Maximum 64-bit `dHash` Hamming distance (`0..=64`) treated as a near-duplicate and excluded from both splits.",
+        pub dedup_dhash_distance: Option<u32> => "Maximum 64-bit `dHash` Hamming distance (`0..=64`) checked as a near-duplicate across all splits.",
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub dedup_local_luma: Option<bool> => "When true, verify `dHash` collisions with a `64x36` local mean-luminance grid (distinct when > 6 cells differ by >= 10) so fixed-camera video with moving subjects does not collapse while exact/re-encoded copies remain blocked. Defaults to `true` under `temporal_blocks` and `false` under `random`.",
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         pub val_clips: Vec<String> => "Explicit clip names placed into the `val` split (checkpoint selection) under `temporal_blocks`.",
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -427,6 +429,7 @@ impl Default for LabelDatasetRequest {
             split_strategy: LabelSplitStrategy::Random,
             guard_gap_s: None,
             dedup_dhash_distance: None,
+            dedup_local_luma: None,
             val_clips: Vec::new(),
             test_clips: Vec::new(),
         }
@@ -520,7 +523,7 @@ mod tests {
         assert_eq!(serde_json::to_value(LabelSource::Model).unwrap(), "model");
         assert_eq!(serde_json::from_str::<LabelSource>(r#""model""#).unwrap(), LabelSource::Model);
         let split_req: LabelDatasetRequest = serde_json::from_str(
-            r#"{"reviewed_only":true,"split_strategy":"temporal_blocks","guard_gap_s":15.0,"dedup_dhash_distance":6,"val_clips":["game2.mp4"],"test_clips":["game3.mp4"]}"#,
+            r#"{"reviewed_only":true,"split_strategy":"temporal_blocks","guard_gap_s":15.0,"dedup_dhash_distance":6,"dedup_local_luma":true,"val_clips":["game2.mp4"],"test_clips":["game3.mp4"]}"#,
         )
         .unwrap();
         assert_eq!(
@@ -529,6 +532,7 @@ mod tests {
                 split_req.split_strategy,
                 split_req.guard_gap_s,
                 split_req.dedup_dhash_distance,
+                split_req.dedup_local_luma,
                 split_req.val_clips.as_slice(),
                 split_req.test_clips.as_slice()
             ),
@@ -537,6 +541,7 @@ mod tests {
                 LabelSplitStrategy::TemporalBlocks,
                 Some(15.0),
                 Some(6),
+                Some(true),
                 ["game2.mp4".to_string()].as_slice(),
                 ["game3.mp4".to_string()].as_slice()
             )

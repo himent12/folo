@@ -175,7 +175,7 @@ pub(super) fn check_provenance(p: LabelImageProvenance) -> Result<LabelImageProv
     let dhash = match p.dhash {
         Some(raw) => {
             let h = raw.trim().to_ascii_lowercase();
-            if h.len() != 16 || u64::from_str_radix(&h, 16).is_err() {
+            if h.len() != 16 || !h.bytes().all(|b| b.is_ascii_hexdigit()) {
                 return Err(invalid("provenance.dhash must be 16 hexadecimal characters"));
             }
             Some(h)
@@ -255,6 +255,10 @@ mod tests {
         assert!(check_provenance(LabelImageProvenance { score: Some(f32::NAN), ..prov.clone() }).is_err());
         assert!(
             check_provenance(LabelImageProvenance { dhash: Some("xyz".into()), ..prov.clone() }).is_err()
+        );
+        assert!(
+            check_provenance(LabelImageProvenance { dhash: Some("+0123456789abcde".into()), ..prov.clone() })
+                .is_err()
         );
         assert!(
             check_provenance(LabelImageProvenance { reasons: vec!["bad reason!".into()], ..prov }).is_err()

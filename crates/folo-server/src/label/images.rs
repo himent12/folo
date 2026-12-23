@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use folo_api::{
@@ -17,12 +18,17 @@ use crate::store::ImageData;
 use crate::util::fnv1a;
 
 use super::job::{Job, Record, State, stem_key, unique_file_name};
+use super::splits::{LUMA_GRID_LEN, luma_grid_64x36, write_luma_sig};
 use super::validate::{check_boxes, check_provenance};
 use super::{Labeler, MAX_IMAGES, Upload, folder_path, invalid, io_error, path_not_found};
 
 const NOT_IMAGE: &str = "not a JPEG, PNG, BMP or WebP file";
 const UNREADABLE_IMAGE: &str = "not a readable image";
 const ALREADY_HAS_FILE: &str = "the job already has this file";
+/// Upper bound on decoded pixel area for metadata-bearing uploads (prevents compressed image bombs).
+const MAX_DECODE_PIXELS: u64 = 64_000_000;
+/// Maximum metadata-bearing uploads decoded concurrently to bound peak RAM.
+const DECODE_BATCH: usize = 4;
 
 fn skip(file: impl Into<String>, reason: impl Into<String>) -> SkippedImage {
     SkippedImage { file: file.into(), reason: reason.into() }
@@ -43,44 +49,78 @@ impl Labeler {
         let dir = job.images_dir();
         std::fs::create_dir_all(&dir).map_err(|e| io_error("creating", &dir, e))?;
         let pid = std::process::id();
-        let results: Vec<_> = validated
-            .into_par_iter()
-            .map(|u| {
-                if !folo_data::is_image_path(Path::new(&u.name)) {
-                    return Err(skip(u.name, NOT_IMAGE));
+        let has_meta = validated.iter().any(|u| u.provenance.is_some() || u.boxes.is_some());
+        let process = |u: Upload| {
+            if !folo_data::is_image_path(Path::new(&u.name)) {
+                return Err(skip(u.name, NOT_IMAGE));
+            }
+            let tmp = dir.join(format!(".upload-{pid}-{}", N.fetch_add(1, Ordering::Relaxed)));
+            let probed = std::fs::write(&tmp, &u.bytes)
+                .map_err(|e| format!("could not be stored: {e}"))
+                .and_then(|()| folo_data::probe_size(&tmp).map_err(|_| UNREADABLE_IMAGE.to_string()));
+            let size = match probed {
+                Ok(size) => size,
+                Err(reason) => {
+                    let _ = std::fs::remove_file(&tmp);
+                    return Err(skip(u.name, reason));
                 }
-                let tmp = dir.join(format!(".upload-{pid}-{}", N.fetch_add(1, Ordering::Relaxed)));
-                let probed = std::fs::write(&tmp, &u.bytes)
-                    .map_err(|e| format!("could not be stored: {e}"))
-                    .and_then(|()| folo_data::probe_size(&tmp).map_err(|_| UNREADABLE_IMAGE.to_string()));
-                match probed {
-                    Ok(size) => {
-                        let dhash = if u.provenance.is_some() || u.boxes.is_some() {
-                            folo_data::dhash_bytes(&u.bytes).ok()
-                        } else {
-                            None
-                        };
-                        let mut provenance = u.provenance;
-                        if let (Some(p), Some(h)) = (provenance.as_mut(), dhash) {
-                            p.dhash = Some(format!("{h:016x}"));
-                        }
-                        Ok(Candidate {
-                            name: u.name,
-                            source: Source::Upload { tmp, hash: fnv1a(&u.bytes) },
-                            sha256: super::dataset::sha256_bytes(&u.bytes),
-                            dhash,
-                            size,
-                            boxes: u.boxes,
-                            provenance,
-                        })
-                    }
-                    Err(reason) => {
-                        let _ = std::fs::remove_file(&tmp);
-                        Err(skip(u.name, reason))
-                    }
+            };
+            let need_decode = u.provenance.is_some() || u.boxes.is_some();
+            let (dhash, luma_sig, mut provenance) = if need_decode {
+                if u64::from(size.0) * u64::from(size.1) > MAX_DECODE_PIXELS {
+                    let _ = std::fs::remove_file(&tmp);
+                    return Err(skip(
+                        u.name,
+                        format!("image exceeds {MAX_DECODE_PIXELS} pixels ({}x{})", size.0, size.1),
+                    ));
                 }
+                if folo_data::jpeg_truncated(&u.bytes) {
+                    let _ = std::fs::remove_file(&tmp);
+                    return Err(skip(u.name, UNREADABLE_IMAGE));
+                }
+                let Ok(decoded) = folo_data::par::serial(|| folo_data::decode(&u.bytes)) else {
+                    let _ = std::fs::remove_file(&tmp);
+                    return Err(skip(u.name, UNREADABLE_IMAGE));
+                };
+                if (decoded.width, decoded.height) != size {
+                    let _ = std::fs::remove_file(&tmp);
+                    return Err(skip(u.name, UNREADABLE_IMAGE));
+                }
+                let dh = folo_data::dhash_image(&decoded);
+                let luma = Arc::new(luma_grid_64x36(&decoded));
+                (Some(dh), Some(luma), u.provenance)
+            } else {
+                (None, None, None)
+            };
+            if let Some(p) = provenance.as_mut() {
+                p.dhash = dhash.map(|h| format!("{h:016x}"));
+            }
+            Ok(Candidate {
+                name: u.name,
+                source: Source::Upload { tmp, hash: fnv1a(&u.bytes) },
+                sha256: super::dataset::sha256_bytes(&u.bytes),
+                dhash,
+                luma_sig,
+                size,
+                boxes: u.boxes,
+                provenance,
             })
-            .collect();
+        };
+        let results: Vec<_> = if has_meta {
+            // Decode metadata-bearing uploads in bounded chunks to cap peak decoded pixel RAM.
+            let mut out = Vec::with_capacity(validated.len());
+            let mut iter = validated.into_iter();
+            loop {
+                let batch: Vec<Upload> = iter.by_ref().take(DECODE_BATCH).collect();
+                if batch.is_empty() {
+                    break;
+                }
+                out.extend(batch.into_par_iter().map(&process).collect::<Vec<_>>());
+            }
+            out
+        } else {
+            validated.into_par_iter().map(process).collect()
+        };
         let (mut staged, mut skipped) = (Vec::new(), Vec::new());
         for res in results {
             match res {
@@ -165,7 +205,7 @@ impl Labeler {
         let mut folders: HashSet<PathBuf> =
             state.file.images.iter().filter_map(|r| r.external.clone()).collect();
         let (first_new, next_image) = (state.file.images.len(), state.file.next_image);
-        for Candidate { name, source, sha256, dhash, size, boxes, mut provenance } in staged {
+        for Candidate { name, source, sha256, dhash, luma_sig, size, boxes, mut provenance } in staged {
             let reason = if let Source::Upload { hash, .. } = &source
                 && let Some(same) = uploads.get(hash)
             {
@@ -201,8 +241,14 @@ impl Labeler {
             };
             let id = state.file.next_image.to_string();
             state.file.next_image += 1;
+            if let Some(sig) = &luma_sig
+                && let Err(e) = write_luma_sig(&job.luma_sig_path(&id), sig)
+            {
+                tracing::warn!(job = %job.id, image = %id, "writing luma signature: {e}");
+            }
             let mut record = Record::pending(id, file, external, hash, Some(sha256), size);
             record.dhash = dhash;
+            record.luma_sig = luma_sig;
             if let Some(boxes) = boxes {
                 if let Some(p) = provenance.as_mut()
                     && p.proposed_boxes.is_none()
@@ -214,7 +260,7 @@ impl Labeler {
                 record.source = Some(LabelSource::Model);
                 record.reviewed = false;
             }
-            record.provenance = provenance;
+            record.provenance = provenance.map(Box::new);
             state.file.images.push(record);
         }
         let added: Vec<LabelImage> = state.file.images[first_new..].iter().map(|r| state.image(r)).collect();
@@ -224,6 +270,7 @@ impl Labeler {
                     if r.external.is_none() {
                         let _ = std::fs::remove_file(job.image_path(&r));
                     }
+                    let _ = std::fs::remove_file(job.luma_sig_path(&r.id));
                 }
                 state.file.next_image = next_image;
                 return Err(e);
@@ -410,6 +457,7 @@ impl Labeler {
         if record.external.is_none() {
             let _ = std::fs::remove_file(job.image_path(&record));
         }
+        let _ = std::fs::remove_file(job.luma_sig_path(&record.id));
         job.emit(LabelEvent::Removed(RemovedImage { id: record.id }));
         job.emit_job(&state);
         Ok(())
@@ -477,6 +525,7 @@ struct Candidate {
     source: Source,
     sha256: String,
     dhash: Option<u64>,
+    luma_sig: Option<Arc<[u8; LUMA_GRID_LEN]>>,
     size: (u32, u32),
     boxes: Option<Vec<BBox>>,
     provenance: Option<LabelImageProvenance>,
@@ -563,6 +612,7 @@ fn probe_folder_files(
                         source: Source::Folder(path),
                         sha256,
                         dhash: None,
+                        luma_sig: None,
                         size,
                         boxes: None,
                         provenance: None,

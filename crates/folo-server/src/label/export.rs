@@ -9,70 +9,73 @@ use crate::error::{Error, Result};
 use crate::util::{claim_dir, slug};
 
 use super::job::{Exporting, Job};
-use super::splits::{SplitCandidate, plan_dataset_split, validate_dataset_request};
+use super::splits::{SplitCandidate, SplitInput, plan_dataset_split, validate_dataset_request};
 use super::validate::check_name;
 use super::{JobImage, JobImages, Labeler, WrittenDataset, dataset, io_error};
 
-fn snapshot_candidates(job: &Job, state: &super::job::State) -> Vec<SplitCandidate> {
-    state
-        .file
-        .images
-        .iter()
-        .map(|r| SplitCandidate {
-            item: dataset::Item {
-                source: job.image_path(r),
-                file: r.file.clone(),
-                sha256: r.sha256.clone(),
-                width: r.width,
-                height: r.height,
-                boxes: r.boxes.clone(),
-            },
-            status: r.status,
-            reviewed: r.reviewed,
-            dhash: r.dhash,
-            provenance: r.provenance.clone(),
-        })
-        .collect()
+fn snapshot_split_input(job: &Job, state: &super::job::State, reviewed_only: bool) -> SplitInput {
+    let total_images = state.file.images.len() as u64;
+    let (mut excluded_unlabeled, mut excluded_unreviewed) = (0u64, 0u64);
+    let mut eligible = Vec::new();
+    for r in &state.file.images {
+        if r.status != LabelImageStatus::Labeled {
+            excluded_unlabeled += 1;
+        } else if reviewed_only && !r.reviewed {
+            excluded_unreviewed += 1;
+        } else {
+            eligible.push(SplitCandidate {
+                item: dataset::Item {
+                    source: job.image_path(r),
+                    file: r.file.clone(),
+                    sha256: r.sha256.clone(),
+                    width: r.width,
+                    height: r.height,
+                    boxes: r.boxes.clone(),
+                },
+                dhash: r.dhash,
+                luma_sig: r.luma_sig.clone(),
+                luma_sig_path: Some(job.luma_sig_path(&r.id)),
+                provenance: r.provenance.clone(),
+            });
+        }
+    }
+    SplitInput { total_images, excluded_unlabeled, excluded_unreviewed, eligible }
 }
 
 impl Labeler {
-    /// `POST /api/label/jobs/{id}/dataset/preview`: previews train/val counts, exclusions and leakage audit
-    /// without writing files or mutating the job.
+    /// `POST /api/label/jobs/{id}/dataset/preview`: previews train/val/test counts, exclusions and
+    /// leakage audit without writing files or mutating the job.
     pub fn preview_dataset(&self, id: &str, req: &LabelDatasetRequest) -> Result<LabelSplitSummary> {
         validate_dataset_request(req)?;
         let job = self.job(id)?;
-        let candidates = {
+        let input = {
             let state = job.live()?;
-            snapshot_candidates(&job, &state)
+            snapshot_split_input(&job, &state, req.reviewed_only)
         };
-        Ok(plan_dataset_split(&candidates, req)?.summary)
+        Ok(plan_dataset_split(input, req, false)?.summary)
     }
 
     /// Writes the job's labeled images as a YOLO dataset into a new folder under `<data dir>/datasets`.
     pub fn write_dataset(&self, id: &str, req: &LabelDatasetRequest) -> Result<WrittenDataset> {
-        validate_dataset_request(req)?;
+        let clips = validate_dataset_request(req)?;
         let export = Exporting::begin(self.job(id)?)?;
         let job = &export.0;
-        let (name, classes, candidates) = {
+        let (name, classes, input) = {
             let state = job.lock();
             let name = match req.name.as_deref().map(str::trim).filter(|n| !n.is_empty()) {
                 Some(name) => check_name(name)?,
                 None => state.file.name.clone(),
             };
-            let candidates = snapshot_candidates(job, &state);
-            (name, state.file.classes.clone(), candidates)
+            let input = snapshot_split_input(job, &state, req.reviewed_only);
+            (name, state.file.classes.clone(), input)
         };
-        let eligible_missing: Vec<&dataset::Item> = candidates
-            .iter()
-            .filter(|c| c.status == LabelImageStatus::Labeled && (!req.reviewed_only || c.reviewed))
-            .map(|c| &c.item)
-            .filter(|i| !i.source.is_file())
-            .collect();
+        let eligible_missing: Vec<&dataset::Item> =
+            input.eligible.iter().map(|c| &c.item).filter(|i| !i.source.is_file()).collect();
         if let Some(first) = eligible_missing.first() {
             return Err(missing_image_error(eligible_missing.len(), &first.source));
         }
 
-        let plan = plan_dataset_split(&candidates, req)?;
+        let plan = plan_dataset_split(input, req, true)?;
         if plan.summary.eligible_images == 0 {
             if req.reviewed_only && plan.summary.excluded_unreviewed > 0 {
                 return Err(Error::new(
@@ -92,13 +95,35 @@ impl Labeler {
             )
             .hint("label images first: POST /api/label/jobs/{id}/start, or draw boxes by hand"));
         }
+        if !clips.val.is_empty() && plan.unmatched_val_clips.len() == clips.val.len() {
+            return Err(Error::new(
+                StatusCode::BAD_REQUEST,
+                "invalid_dataset",
+                format!(
+                    "none of the requested val_clips matched any eligible image ({})",
+                    plan.unmatched_val_clips.join(", ")
+                ),
+            )
+            .hint("check the clip names in val_clips or omit val_clips"));
+        }
+        if !clips.test.is_empty() && plan.unmatched_test_clips.len() == clips.test.len() {
+            return Err(Error::new(
+                StatusCode::BAD_REQUEST,
+                "invalid_dataset",
+                format!(
+                    "none of the requested test_clips matched any eligible image ({})",
+                    plan.unmatched_test_clips.join(", ")
+                ),
+            )
+            .hint("check the clip names in test_clips or omit test_clips"));
+        }
         if plan.train.is_empty() {
             return Err(Error::new(
                 StatusCode::BAD_REQUEST,
                 "invalid_dataset",
                 "no training images remained after applying the requested split, guard gap and deduplication filters",
             )
-            .hint("adjust val_clips, guard_gap_s or dedup_dhash_distance"));
+            .hint("adjust val_clips, test_clips, guard_gap_s or dedup_dhash_distance"));
         }
 
         let path = claim_dir(&self.datasets, &slug(&name, "labeled"))
