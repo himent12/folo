@@ -551,6 +551,21 @@ define_args! {
         /// With `--track`: maximum consecutive missed frames a coasting track stays in the recovery buffer [default: 30].
         #[arg(long, requires = "track", value_name = "N")]
         pub track_buffer: Option<u32>,
+        /// Enable motion-guided adaptive high-resolution crops [0..=16] (`0` disables, `1..=16` bounds crops per frame).
+        #[arg(long, value_name = "K", default_value_t = 0)]
+        pub adaptive_crops: usize,
+        /// With `--adaptive-crops`: crop window size in original-frame pixels as square `N` or `WxH` (`16..=4096` per side) [default: 480].
+        #[arg(long, value_name = "WxH")]
+        pub crop_size: Option<String>,
+        /// With `--adaptive-crops`: optional dedicated `.folo` (`folo.task = "omni"`) detector for crops [default: reuse `--model`].
+        #[arg(long, value_name = "PATH")]
+        pub crop_model: Option<PathBuf>,
+        /// With `--adaptive-crops`: comma-separated primary class names or numeric IDs kept from crop detections (e.g. `ball` or `1`).
+        #[arg(long, value_name = "CSV")]
+        pub crop_classes: Option<String>,
+        /// With `--adaptive-crops`: confidence threshold [0..=1] for crop detections [default: `--conf`].
+        #[arg(long, value_name = "F")]
+        pub crop_conf: Option<f32>,
         @device,
         @omni_tc,
         /// Deterministic RNG seed for temporal priors and anticipation.

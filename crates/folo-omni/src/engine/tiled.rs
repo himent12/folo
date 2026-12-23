@@ -169,21 +169,21 @@ pub struct OmniTiledOutput {
 }
 
 #[derive(Clone, Copy, Debug)]
-struct ViewSpec {
-    crop: Option<TileRect>,
-    letterbox: Letterbox,
+pub(super) struct ViewSpec {
+    pub(super) crop: Option<TileRect>,
+    pub(super) letterbox: Letterbox,
 }
 
 #[derive(Clone, Copy, Debug)]
-struct VisionExecSpec {
-    device: Device,
-    dtype: DType,
-    c_z: usize,
-    latent_hw: [usize; 2],
+pub(super) struct VisionExecSpec {
+    pub(super) device: Device,
+    pub(super) dtype: DType,
+    pub(super) c_z: usize,
+    pub(super) latent_hw: [usize; 2],
 }
 
 #[inline]
-fn cmp_det_desc(a: &Detection, b: &Detection) -> Ordering {
+pub(super) fn cmp_det_desc(a: &Detection, b: &Detection) -> Ordering {
     b.score
         .total_cmp(&a.score)
         .then_with(|| a.class.cmp(&b.class))
@@ -193,10 +193,10 @@ fn cmp_det_desc(a: &Detection, b: &Detection) -> Ordering {
         .then_with(|| a.bbox.y2.total_cmp(&b.bbox.y2))
 }
 
-fn validate_image(image: &Image) -> Result<()> {
+pub(super) fn validate_image_for(image: &Image, caller: &str) -> Result<()> {
     ensure_omni!(
         image.width > 0 && image.height > 0,
-        "detect_image_tiled: image dimensions must be positive, got {}x{}",
+        "{caller}: image dimensions must be positive, got {}x{}",
         image.width,
         image.height
     );
@@ -205,13 +205,13 @@ fn validate_image(image: &Image) -> Result<()> {
         .and_then(|n| n.checked_mul(3))
         .ok_or_else(|| {
         OmniError::Invalid(format!(
-            "detect_image_tiled: image dimensions {}x{} overflow RGB24 byte length",
+            "{caller}: image dimensions {}x{} overflow RGB24 byte length",
             image.width, image.height
         ))
     })?;
     ensure_omni!(
         image.data.len() == expected,
-        "detect_image_tiled: image buffer has {} bytes, expected {}x{}x3 ({expected})",
+        "{caller}: image buffer has {} bytes, expected {}x{}x3 ({expected})",
         image.data.len(),
         image.width,
         image.height
@@ -219,32 +219,36 @@ fn validate_image(image: &Image) -> Result<()> {
     Ok(())
 }
 
-fn validate_nms_and_alpha(nms: &NmsConfig, iou_alpha: f32) -> Result<()> {
+fn validate_image(image: &Image) -> Result<()> {
+    validate_image_for(image, "detect_image_tiled")
+}
+
+pub(super) fn validate_nms_and_alpha_for(nms: &NmsConfig, iou_alpha: f32, caller: &str) -> Result<()> {
     ensure_omni!(
         iou_alpha.is_finite() && (0.0..=1.0).contains(&iou_alpha),
-        "detect_image_tiled: iou_alpha must be finite and in [0.0, 1.0], got {iou_alpha}"
+        "{caller}: iou_alpha must be finite and in [0.0, 1.0], got {iou_alpha}"
     );
     ensure_omni!(
         nms.conf.is_finite() && (0.0..=1.0).contains(&nms.conf),
-        "detect_image_tiled: nms.conf must be finite and in [0.0, 1.0], got {}",
+        "{caller}: nms.conf must be finite and in [0.0, 1.0], got {}",
         nms.conf
     );
     ensure_omni!(
         nms.iou.is_finite() && (0.0..=1.0).contains(&nms.iou),
-        "detect_image_tiled: nms.iou must be finite and in [0.0, 1.0], got {}",
+        "{caller}: nms.iou must be finite and in [0.0, 1.0], got {}",
         nms.iou
     );
     ensure_omni!(
         nms.fusion_iou.is_finite() && (0.0..=1.0).contains(&nms.fusion_iou),
-        "detect_image_tiled: nms.fusion_iou must be finite and in [0.0, 1.0], got {}",
+        "{caller}: nms.fusion_iou must be finite and in [0.0, 1.0], got {}",
         nms.fusion_iou
     );
-    ensure_omni!(nms.max_det >= 1, "detect_image_tiled: nms.max_det must be at least 1");
+    ensure_omni!(nms.max_det >= 1, "{caller}: nms.max_det must be at least 1");
     if let Some(map) = &nms.per_class_conf {
         for (&cls, &thr) in map {
             ensure_omni!(
                 thr.is_finite() && (0.0..=1.0).contains(&thr),
-                "detect_image_tiled: nms.per_class_conf[{cls}] must be finite and in [0.0, 1.0], got {thr}"
+                "{caller}: nms.per_class_conf[{cls}] must be finite and in [0.0, 1.0], got {thr}"
             );
         }
     }
@@ -252,12 +256,16 @@ fn validate_nms_and_alpha(nms: &NmsConfig, iou_alpha: f32) -> Result<()> {
         NmsKind::SoftGaussian { sigma } | NmsKind::MatrixGaussian { sigma } => {
             ensure_omni!(
                 sigma.is_finite() && sigma > 0.0,
-                "detect_image_tiled: Gaussian NMS sigma must be finite and > 0, got {sigma}"
+                "{caller}: Gaussian NMS sigma must be finite and > 0, got {sigma}"
             );
         }
         _ => {}
     }
     Ok(())
+}
+
+fn validate_nms_and_alpha(nms: &NmsConfig, iou_alpha: f32) -> Result<()> {
+    validate_nms_and_alpha_for(nms, iou_alpha, "detect_image_tiled")
 }
 
 /// Unmap detections from a model-resolution view (`letterbox.out`) back into full-image
@@ -393,7 +401,7 @@ fn pack_letterboxed_neg_one(src: &Image, lb: &Letterbox, pad_value: u8, dst: &mu
     }
 }
 
-fn pack_view_chunk(
+pub(super) fn pack_view_chunk(
     image: &Image,
     chunk: &[ViewSpec],
     target_w: u32,
@@ -448,12 +456,12 @@ fn pack_view_chunk(
 }
 
 #[inline]
-fn has_letterbox_padding(lb: &Letterbox) -> bool {
+pub(super) fn has_letterbox_padding(lb: &Letterbox) -> bool {
     lb.pad[0] > 0.0 || lb.pad[1] > 0.0 || lb.resized != lb.out
 }
 
 #[inline]
-fn uses_dfl_aux(nms: &NmsConfig) -> bool {
+pub(super) fn uses_dfl_aux(nms: &NmsConfig) -> bool {
     !matches!(nms.fusion, BoxFusion::None | BoxFusion::Vote | BoxFusion::Sebf)
         || !matches!(nms.score, ScoreRule::None)
 }
@@ -511,7 +519,7 @@ fn is_gpu_oom_or_limit(err: &OmniError) -> bool {
     }
 }
 
-fn release_gpu_pool(device: Device) {
+pub(super) fn release_gpu_pool(device: Device) {
     #[cfg(not(target_arch = "wasm32"))]
     if !device.is_cpu()
         && let Some(ctx) = folo_gpu::context_for(device)
@@ -523,7 +531,7 @@ fn release_gpu_pool(device: Device) {
 }
 
 /// Execute view index `range`, recursively splitting in half on GPU OOM / buffer-limit failures.
-fn run_range_with_oom_fallback<T>(
+pub(super) fn run_range_with_oom_fallback<T>(
     range: Range<usize>,
     on_oom: &mut impl FnMut(),
     run_chunk: &mut impl FnMut(Range<usize>) -> Result<Vec<T>>,
@@ -541,7 +549,7 @@ fn run_range_with_oom_fallback<T>(
     }
 }
 
-fn run_vision_batch<M: OmniModel + ?Sized>(
+pub(super) fn run_vision_batch<M: OmniModel + ?Sized>(
     model: &M,
     neg1_cpu: &Tensor,
     chunk: &[ViewSpec],
@@ -552,7 +560,7 @@ fn run_vision_batch<M: OmniModel + ?Sized>(
     let omni = model.omni_model();
     let batch = neg1_cpu.dims4()?.0;
     let neg1_dev = cast_dtype_device(neg1_cpu.clone(), exec.dtype, exec.device)?;
-    let model_in = if model.codec().is_pixel_identity() {
+    let model_in = if model.codec().is_pixel_identity() || omni.config().pixel_perception {
         neg1_dev
     } else {
         let unit = neg1_dev.add_scalar(1.0)?.mul_scalar(0.5)?;

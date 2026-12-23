@@ -327,6 +327,7 @@ medians improved.
 | detection strides (pixels) | `[8, 16, 32]` | `[8 * ds, 16 * ds, 32 * ds]` |
 | single-frame `detect_image` | `FoloOmniModel::detect_image` (cached via `vision_plans`) | `LatentOmniModel::detect_image` (encodes via `WorldVae` then runs `forward_vision`) |
 | high-res tiled `detect_image_tiled` | `OmniModel::detect_image_tiled` / `folo_omni::detect_image_tiled` (SAHI overlapping tiles + optional full frame) | `OmniModel::detect_image_tiled` / `folo_omni::detect_image_tiled` (batches `WorldVae::encode` + `forward_vision`) |
+| motion-guided adaptive crops `AdaptiveCropRunner` | `folo_omni::AdaptiveCropProposer` + `AdaptiveCropRunner` + `merge_full_and_crop_detections` (`<= K` crops/frame, full-frame protection) | `folo_omni::AdaptiveCropRunner` (uniform `OmniModel` dispatch over pixel or latent crop models, optional class remapping) |
 | multi-scale & flip TTA `detect_image_tta` | `folo_omni::detect_image_tta` (centered zoom crops + horizontal flip + crop-aware WBF) | `folo_omni::detect_image_tta` (uniform `OmniModel` dispatch over `WorldVae` + `forward_vision`) |
 
 Both `FoloOmniModel` and `LatentOmniModel` implement the `OmniModel` trait, so `OmniRolloutEngine`,
@@ -1049,6 +1050,44 @@ let out = detect_image_tiled(&model, &frame_1080p, &NmsConfig::default(), 0.5, &
   `tiles` grid, `tile_count`, `full_frame_included`, and `image_size`. On `wasm32-unknown-unknown`, CPU-resident models
   run synchronously while GPU (WebGPU) models return `OmniError::Invalid` because synchronous GPU readbacks are
   unsupported.
+
+### Motion-guided adaptive high-resolution crops (`AdaptiveCropRunner`)
+
+When small moving targets (such as balls or distant vehicles) shrink below a single P3 stride in full-frame video,
+running full SAHI tiling every frame can be too expensive. `folo_omni::engine::adaptive_crop` pairs a strictly causal,
+zero-steady-state-allocation motion proposer (`AdaptiveCropProposer`, `wasm32`-clean) with bounded batched crop
+execution (`AdaptiveCropRunner`, reusing `tiled.rs` batch packing, GPU OOM chunk halving, and letterbox unmapping) and
+full-frame-preserving merging (`merge_full_and_crop_detections`):
+
+```rust,ignore
+use folo_omni::{AdaptiveCropConfig, AdaptiveCropRunner};
+use folo_vision::nms::NmsConfig;
+
+let cfg = AdaptiveCropConfig::default()
+    .with_max_crops(4)
+    .with_crop_size([480, 480])
+    .with_crop_classes(Some(vec![1]));
+let mut runner = AdaptiveCropRunner::new(cfg)?;
+let out = runner.run_on_frame(&model, &orig_frame, &full_frame_dets, &prev_tracks, &NmsConfig::default(), 0.5)?;
+// `out.proposals.len() <= 4`, `out.detections` preserves full-frame large boxes while adding tiny crop hits.
+```
+
+- **Strictly causal bounded proposals (`<= max_crops` in `1..=16`):** Uses only frames `<= t` and track hints from
+  `<= t - 1`. Downsamples RGB24 to strided integer BT.601 luma, computes two-frame (`|L_t - L_{t-1}|`) or three-frame
+  minimum (`min(|L_t - L_{t-1}|, |L_t - L_{t-2}|)`) per-cell motion energy, subtracts a causal EMA background model to
+  suppress stationary flickering, applies surround-contrast compactness boosting, places causal `TrackPrior` crops
+  (clearing their inner-core residuals so motion crops cover distinct hotspots), selects `MotionSalience` crops via
+  inner-core submodular max-coverage, and fills any remaining budget (or cold starts / static frames) round-robin via
+  `SweepFallback`.
+- **Full-frame large-object protection & interior-edge filtering:** `merge_full_and_crop_detections` drops large
+  truncated boxes touching interior crop borders (`max(bw/cw, bh/ch) > crop_edge_max_frac`) while preserving tiny
+  objects near interior crop borders and boxes at the true outer image border; deduplicates overlapping crops via
+  class-aware `merge_tiled_detections`; and suppresses cropped fragments (`area(c) < full_frame_protect_area_ratio *
+  area(f)` with `IoS(f, c) >= merge_threshold`) so higher-confidence partial crops never replace or shrink complete
+  full-frame detections.
+- **Dedicated subset crop detectors:** Attach a specialized crop detector via `AdaptiveCropRunner::with_class_remap`
+  (or `folo omni detect --crop-model <PATH>`) to remap subset or reordered crop class tables (such as `["ball"]` →
+  `["player", "ball"]`) cleanly into the primary model's class space before merging.
 
 ### Multi-scale & horizontal-flip Test-Time Augmentation (`detect_image_tta`)
 

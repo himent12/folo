@@ -10,7 +10,9 @@
 //!   context + `ForwardPlans::run_many` replay), [`TemporalDetectEngine`] (streaming predictive
 //!   detection + multi-step box anticipation), [`BatchedOmniRolloutEngine`] (parallel `B`-branch
 //!   counterfactual rollouts + single-pass batched [`FuturePyramid`] detection decoding), and
-//!   [`detect_image_tiled`] (SAHI-style tiled high-resolution detection), [`detect_image_tta`]
+//!   [`detect_image_tiled`] (SAHI-style tiled high-resolution detection), [`engine::adaptive_crop`]
+//!   (strictly causal motion-guided adaptive cropping with bounded per-frame cost and full-frame
+//!   protection), [`detect_image_tta`]
 //!   (multi-scale centered-crop & horizontal-flip Test-Time Augmentation with crop-visibility-aware
 //!   Weighted Box Fusion), and [`engine::venue_adapt`] (unsupervised photometric LUT calibration &
 //!   GroupNorm-affine TTA).
@@ -34,19 +36,21 @@ pub mod uncertainty;
 
 pub use config::{MAX_BRIDGE_LOOPS, OmniModelConfig, OmniScale, OmniScaleSpec};
 pub use engine::{
-    AnticipatedStep, AutonomousForecastMode, BatchedOmniRolloutEngine, BatchedOmniState, BatchedOmniStep,
-    BatchedPriorMode, ClassHorizonConsensus, CutEvaluation, DiverseFutureConfig, DiverseFutureMetrics,
-    DiverseFutureResult, DiverseNoiseStrategy, FutureBranch, FutureDecodeSource, FutureNoiseStrategy,
-    FutureStepSample, HorizonConsensus, MAX_PERSISTENCE_OCCLUDED_FRAMES, MAX_PERSISTENCE_SLOTS,
-    MultiFutureConfig, MultiFutureForecast, MultiFutureForecaster, NormAffineSnapshot, OmniModel,
-    OmniReflexRunner, OmniResizePolicy, OmniRolloutEngine, OmniRolloutState, OmniRolloutStep,
-    OmniSampleOutput, OmniTileConfig, OmniTiledOutput, OmniTrackConfig, OmniTracker, OmniTtaConfig,
-    OmniTtaOutput, OutcomeMode, PersistentObjectSlot, ReflexOutput, SceneCutEvent, SceneCutGuardConfig,
-    StreamCutGuard, TemporalDetectEngine, TemporalDetectOutput, TemporalPersistenceConfig, VenueAdaptConfig,
+    AdaptiveCropConfig, AdaptiveCropOutput, AdaptiveCropProposal, AdaptiveCropProposer, AdaptiveCropRunner,
+    AdaptiveCropStats, AnticipatedStep, AutonomousForecastMode, BatchedOmniRolloutEngine, BatchedOmniState,
+    BatchedOmniStep, BatchedPriorMode, ClassHorizonConsensus, CropOrigin, CropTrackHint, CutEvaluation,
+    DiverseFutureConfig, DiverseFutureMetrics, DiverseFutureResult, DiverseNoiseStrategy, FutureBranch,
+    FutureDecodeSource, FutureNoiseStrategy, FutureStepSample, HorizonConsensus, MAX_ADAPTIVE_CROPS,
+    MAX_PERSISTENCE_OCCLUDED_FRAMES, MAX_PERSISTENCE_SLOTS, MotionDiffMode, MultiFutureConfig,
+    MultiFutureForecast, MultiFutureForecaster, NormAffineSnapshot, OmniModel, OmniReflexRunner,
+    OmniResizePolicy, OmniRolloutEngine, OmniRolloutState, OmniRolloutStep, OmniSampleOutput, OmniTileConfig,
+    OmniTiledOutput, OmniTrackConfig, OmniTracker, OmniTtaConfig, OmniTtaOutput, OutcomeMode,
+    PersistentObjectSlot, ReflexOutput, SceneCutEvent, SceneCutGuardConfig, StreamCutGuard,
+    TemporalDetectEngine, TemporalDetectOutput, TemporalPersistenceConfig, VenueAdaptConfig,
     VenueAdaptReport, VenueColorCalibrator, VenueColorProfile, adapt_group_norm_affine, cluster_trajectories,
     compute_horizon_consensus, compute_latent_spread, detect_image_tiled, detect_image_tta,
-    sample_diverse_futures, sample_diverse_noise, sample_initial_noise, sample_next_frame_omni,
-    trajectory_distance, unmap_tile_detections,
+    merge_full_and_crop_detections, sample_diverse_futures, sample_diverse_noise, sample_initial_noise,
+    sample_next_frame_omni, trajectory_distance, unmap_tile_detections,
 };
 pub use error::{OmniError, Result};
 pub use io::{

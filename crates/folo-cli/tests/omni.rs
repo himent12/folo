@@ -1,6 +1,8 @@
 //! End-to-end integration tests for `folo omni` (`synth`, `train`, `detect`, `rollout`, `plan`,
 //! `bench`, `export`) and `folo describe omni` on deterministic CPU (`tiny-test`, `32x32`) fixtures.
 
+#[path = "omni/adaptive_crops.rs"]
+mod adaptive_crops;
 mod common;
 #[path = "omni/diagnose.rs"]
 mod diagnose;

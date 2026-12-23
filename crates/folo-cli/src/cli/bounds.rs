@@ -375,6 +375,9 @@ pub const OMNI_CONTEXT_LEN: NumericBounds = NumericBounds::int_range(1, 64);
 pub const OMNI_RARE_CLASS_OVERSAMPLE: NumericBounds = NumericBounds::int_range(1, 16);
 /// `folo omni rl-train --critics` (`1..=16`).
 pub const OMNI_RL_CRITICS: NumericBounds = NumericBounds::int_range(1, folo_omni::rl::MAX_RL_CRITICS as u64);
+/// `folo omni detect --adaptive-crops` (`0` disables, `1..=16` bounds crops per frame).
+pub const OMNI_ADAPTIVE_CROPS: NumericBounds =
+    NumericBounds::int_range(0, folo_omni::MAX_ADAPTIVE_CROPS as u64);
 /// `folo rl generate --count` / `folo rl train --generate-envs` (`1..=12`).
 pub const RL_ENV_COUNT: NumericBounds = NumericBounds::int_range(1, 12);
 /// `folo rl train --episodes-per-env` (`1..=500`).
@@ -475,7 +478,12 @@ pub const ARG_BOUNDS: &[(&str, &str, NumericBounds)] = cmd_table! {
         ["offline_critic_weight", "bc_weight", "relation_weight"]: NON_NEGATIVE_FLOAT,
         ["critics"]: OMNI_RL_CRITICS, ["simnorm_groups"]: NON_NEGATIVE_INT,
     },
-    "folo omni detect" => { ["max_frames", "max_det"]: POSITIVE_INT, ["anticipate", "track_buffer"]: NON_NEGATIVE_INT, ["conf", "iou"]: UNIT_INTERVAL },
+    "folo omni detect" => {
+        ["max_frames", "max_det"]: POSITIVE_INT,
+        ["anticipate", "track_buffer"]: NON_NEGATIVE_INT,
+        ["adaptive_crops"]: OMNI_ADAPTIVE_CROPS,
+        ["conf", "iou", "crop_conf"]: UNIT_INTERVAL,
+    },
     "folo omni diagnose" => {
         ["conf", "nms_conf", "iou", "iou_alpha", "nwd_weight"]: UNIT_INTERVAL,
         ["max_det", "batch", "max_images"]: POSITIVE_INT,
@@ -548,7 +556,7 @@ pub const ARG_EFFECTIVE_DEFAULTS: &[(&str, &str, &str)] = cmd_table! {
     "folo world rollout" => { ["split"]: "val", ["episode"]: "0", ["policy"]: "mixed" },
     "folo omni train" => { ["aux_vision_every"]: "4", ["aux_vision_weight"]: "1.0" },
     "folo omni rl-train" => { ["hidden_dim"]: "256", ["critics"]: "2" },
-    "folo omni detect" => { ["split"]: "val", ["episode"]: "0", ["track_buffer"]: "30" },
+    "folo omni detect" => { ["split"]: "val", ["episode"]: "0", ["track_buffer"]: "30", ["crop_size"]: "480" },
     "folo omni rollout" => { ["split"]: "val", ["episode"]: "0", ["policy"]: "mixed" },
     "folo rl train" => { ["generate_envs"]: "4", ["spread"]: "curriculum" },
 };

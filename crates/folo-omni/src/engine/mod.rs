@@ -11,6 +11,10 @@
 //! - [`detect_image_tiled`]: SAHI-style tiled high-resolution detection over arbitrary-aspect-ratio
 //!   frames (720p/1080p/4K) with batched tile inference, exact letterbox unmapping, and cross-tile
 //!   IoS/IoU merging.
+//! - [`adaptive_crop`]: strictly causal motion-guided adaptive high-resolution cropping
+//!   ([`AdaptiveCropConfig`], [`AdaptiveCropProposer`], [`AdaptiveCropRunner`],
+//!   [`merge_full_and_crop_detections`]) with strictly bounded per-frame cost (`<= K` crops/frame)
+//!   and full-frame large-object protection.
 //! - [`tta`]: multi-scale centered-crop & horizontal-flip Test-Time Augmentation
 //!   ([`detect_image_tta`], [`OmniTtaConfig`], [`OmniTtaOutput`]) with cross-view Weighted Box
 //!   Fusion.
@@ -22,6 +26,7 @@
 //!   minimization ([`VenueAdaptConfig`], [`NormAffineSnapshot`], [`VenueAdaptReport`],
 //!   [`adapt_group_norm_affine`]).
 
+pub mod adaptive_crop;
 pub mod batched;
 pub mod cut_guard;
 pub mod diverse_rollout;
@@ -49,6 +54,11 @@ use crate::error::{OmniError, Result, ensure_omni};
 use crate::model::fast_infer::host_tensor_to_f32_vec;
 use crate::model::{ActionForecastSampling, FoloOmniModel, FuturePyramid, LatentOmniModel};
 
+pub use adaptive_crop::{
+    AdaptiveCropConfig, AdaptiveCropOutput, AdaptiveCropProposal, AdaptiveCropProposer, AdaptiveCropRunner,
+    AdaptiveCropStats, CropOrigin, CropTrackHint, MAX_ADAPTIVE_CROPS, MotionDiffMode,
+    merge_full_and_crop_detections,
+};
 pub use batched::{BatchedOmniRolloutEngine, BatchedOmniState, BatchedOmniStep, BatchedPriorMode};
 pub use cut_guard::{CutEvaluation, SceneCutEvent, SceneCutGuardConfig, StreamCutGuard};
 pub use diverse_rollout::{
