@@ -184,6 +184,13 @@ are the order the project was built in; what is open is marked `[ ]` or `[~]`, m
 - [x] [Omni CPU forecasts](OMNI.md#cpu-inference-in-the-flow-loop) reuse transformed filters and combine GroupNorm and FiLM affine operations in the flow loop.
 - [x] **Omni decoder reuse** computes [nine coarse projections](OMNI.md#coarse-projections-for-2-decoder-stages)
   before doubling the grid. The native F32 CPU future-pyramid adapter ran 1.23–1.91× faster in paired Nano tests.
+- [~] **Omni motion-guided adaptive high-resolution crops (`folo-omni`, `folo-cli`)**: strictly causal,
+  zero-steady-state-allocation `AdaptiveCropProposer` (`<= K` bounded crops/frame with causal track priors, EMA
+  background-subtracted surround-contrast motion salience, inner-core submodular coverage, and round-robin sweep
+  fallback), batched `AdaptiveCropRunner` with full-frame large-object protection (`merge_full_and_crop_detections`),
+  and opt-in `folo omni detect --adaptive-crops <K>` / `--crop-size` / `--crop-model` (with exact class-name
+  remapping) / `--crop-vae` / `--crop-classes` / `--crop-conf` / `--crop-track-crops` / `--overview-roi`
+  ([OMNI.md](OMNI.md#motion-guided-adaptive-high-resolution-crops-adaptivecroprunner)).
 - [x] **Frontier Architecture, Optimizer & Kernel Wave (`folo-core`, `folo-gpu`, `folo-nn`, `folo-vision`, `folo-world`, `folo-omni`, `folo-cli`, #1207–#1218)**:
   opt-in model, loss, and optimizer extensions plus runtime-dispatched CPU/GPU kernels — `.folo`-backward-compatible and `wasm32`-clean across all three model families ([BENCHMARKS.md](BENCHMARKS.md#frontier-wave-2026-12)):
   pure AVX-512F 16-wide activations/AdaGN-FiLM-GELU ([notes/avx512-ops.md](notes/avx512-ops.md), #1207) and `6×32` twin-column SGEMM (PR #1209 Xeon 2.00 GHz A/B: `sgemm 512³` **1.58×**, `try_swiglu_ffn` **1.60×–1.93×**, `folo-s` 640px 1-thread **1.38×**, non-NaN bit-exact to AVX2);

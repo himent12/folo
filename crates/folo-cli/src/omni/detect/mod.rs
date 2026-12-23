@@ -1,6 +1,9 @@
 //! `folo omni detect`: single-image detection (`OmniModel::detect_image`, pixel or `--vae` latent)
 //! or streaming temporal predictive detection (`TemporalDetectEngine`) over RGB24 stdin, frame sequences
-//! or world dataset episodes, with `--predictive-fusion on|off` and optional multi-step `--anticipate <H>`.
+//! or world dataset episodes, with `--predictive-fusion on|off`, optional multi-step `--anticipate <H>`,
+//! and opt-in motion-guided adaptive high-resolution crops (`--adaptive-crops <K>`).
+
+mod adaptive;
 
 use std::borrow::Cow;
 use std::collections::BTreeSet;
@@ -23,7 +26,7 @@ use serde_json::json;
 use crate::bench::rt_err;
 use crate::cli::{OmniDetectArgs, SplitArg};
 use crate::output::{CliError, Out};
-use crate::world::rollout::{fit_frame, parse_actions};
+use crate::world::rollout::parse_actions;
 use crate::world::{
     check_non_empty_path, check_pos, check_unit_f32, device_label, extract_transition_action, invalid_config,
     list_frame_files, open_world_dataset, open_world_episode, resolve_world_device, world_data_error,
@@ -32,6 +35,10 @@ use crate::world::{
 use super::{
     LoadedOmniModel, check_omni_action_space_compat, default_action, detections_to_scored_boxes,
     load_omni_model, load_rgb_image, model_size_u32, omni_error, resolve_omni_action_space,
+};
+use adaptive::{
+    AdaptiveCropState, crop_overview_image, parse_overview_roi, project_detections_to_orig,
+    proposals_to_json, stats_to_json, validate_adaptive_args,
 };
 
 pub(super) fn detect(args: OmniDetectArgs, out: Out) -> Result<(), CliError> {
@@ -50,6 +57,7 @@ pub(super) fn detect(args: OmniDetectArgs, out: Out) -> Result<(), CliError> {
     check_unit_f32("--conf", args.conf)?;
     check_unit_f32("--iou", args.iou)?;
     check_pos("--max-det", args.max_det as u64)?;
+    validate_adaptive_args(&args)?;
 
     if args.tensor_cores {
         folo_gpu::context::request_tensor_cores();
@@ -79,6 +87,8 @@ fn detect_with_model<M: OmniModel>(
         .as_deref()
         .map(|spec| parse_actions(spec, &meta.model.action, Some(&action_space)))
         .transpose()?;
+    let overview_roi = args.overview_roi.as_deref().map(parse_overview_roi).transpose()?;
+    let mut adaptive = AdaptiveCropState::maybe_new(&args, &meta, device, iou_alpha)?;
 
     let t0 = Instant::now();
     if let Some(ref img_path) = args.image
@@ -86,16 +96,32 @@ fn detect_with_model<M: OmniModel>(
         && !args.track
     {
         let img = load_rgb_image(img_path)?;
-        let (orig_w, orig_h) = (img.width, img.height);
-        let resized = fit_frame(img, target_size);
+        let orig_size = [img.width, img.height];
+        let [orig_w, orig_h] = orig_size;
+        let overview_src: Cow<'_, Image> = match overview_roi {
+            Some(roi) => Cow::Owned(crop_overview_image(&img, roi)?),
+            None => Cow::Borrowed(&img),
+        };
+        let resized: Cow<'_, Image> = if [overview_src.width, overview_src.height] == target_size {
+            overview_src
+        } else {
+            Cow::Owned(resize_frame(&overview_src, target_size, Default::default()))
+        };
 
         let tf = Instant::now();
         let dets = model.detect_image(&resized, &nms, iou_alpha).map_err(|e| omni_error("omni detect", e))?;
+        let full_orig = project_detections_to_orig(&dets, target_size, overview_roi, orig_size);
+        let (boxes, crop_out) = if let Some(ref mut ad) = adaptive {
+            let co = ad.run_frame(&model, &img, &full_orig)?;
+            let boxes = detections_to_scored_boxes(&co.detections, &class_names, orig_size, orig_size);
+            (boxes, Some(co))
+        } else {
+            (detections_to_scored_boxes(&full_orig, &class_names, orig_size, orig_size), None)
+        };
         let step_ms = tf.elapsed().as_secs_f64() * 1000.0;
-        let boxes = detections_to_scored_boxes(&dets, &class_names, target_size, [orig_w, orig_h]);
         let secs = t0.elapsed().as_secs_f64();
 
-        out.record(&json!({
+        let mut frame_rec = json!({
             "event": "frame",
             "frame_index": 0,
             "file": json::path(img_path),
@@ -103,8 +129,14 @@ fn detect_with_model<M: OmniModel>(
             "used_prior": false,
             "detections": boxes,
             "step_ms": step_ms,
-        }));
-        out.record(&json!({
+        });
+        if let Some(ref co) = crop_out {
+            frame_rec["adaptive_crops"] = json!(proposals_to_json(&co.proposals));
+            frame_rec["crop_stats"] = stats_to_json(&co.stats);
+        }
+        out.record(&frame_rec);
+
+        let mut done_rec = json!({
             "event": "done",
             "mode": "single",
             "model": json::path(&args.model),
@@ -123,9 +155,16 @@ fn detect_with_model<M: OmniModel>(
             "detections": boxes,
             "anticipated": Vec::<OmniForecastStep>::new(),
             "seconds": secs,
-        }));
+        });
+        if let Some(ref ad) = adaptive {
+            done_rec["adaptive_crops_budget"] = json!(ad.budget());
+            done_rec["total_crops"] = json!(ad.total_crops());
+            done_rec["mean_crops_per_frame"] = json!(ad.total_crops() as f64);
+        }
+        out.record(&done_rec);
+        let crop_note = adaptive.as_ref().map_or(String::new(), |ad| format!("  crops={}", ad.total_crops()));
         out.human(format!(
-            "omni detect (single)  {}  {} box(es)  {step_ms:.2} ms",
+            "omni detect (single)  {}  {} box(es){crop_note}  {step_ms:.2} ms",
             json::path(img_path),
             boxes.len(),
         ));
@@ -219,6 +258,7 @@ fn detect_with_model<M: OmniModel>(
     let mut clip_index: u64 = 0;
     let mut unique_tracks: BTreeSet<(u64, u64)> = BTreeSet::new();
     let mut last_orig_size = target_size;
+    let keep_orig = adaptive.is_some();
 
     // A pipe client may read only stdout. Stop producing as soon as its reader closes.
     let stream_json = out.json && args.stdin_rgb24.is_some();
@@ -232,38 +272,72 @@ fn detect_with_model<M: OmniModel>(
     };
 
     for idx in 0..args.max_frames.unwrap_or(usize::MAX) {
-        let Some(item) = stream.next_frame(target_size, idx)? else { break };
+        let Some(item) = stream.next_frame(target_size, overview_roi, idx, keep_orig)? else { break };
         let [orig_w, orig_h] = item.orig_size;
         last_orig_size = item.orig_size;
 
-        if idx > 0 && item.reset {
+        let tf = Instant::now();
+        let orig_frame: &Image = item.orig.as_deref().unwrap_or(&item.resized);
+        let is_clip_start = idx == 0 || item.reset;
+        let cut_check = match adaptive.as_mut() {
+            Some(ad) => Some(ad.evaluate_source_cut(orig_frame, is_clip_start)?),
+            None => None,
+        };
+        let reset_engine = is_clip_start || cut_check.as_ref().is_some_and(|c| c.triggered);
+        if idx > 0 && reset_engine {
             clip_index += 1;
         }
-        let tf = Instant::now();
-        let step_out = if idx == 0 || item.reset {
+        let step_out = if reset_engine {
+            if let Some(ref mut ad) = adaptive
+                && !is_clip_start
+            {
+                ad.reset_for_cut();
+            }
             engine.reset(&item.resized, args.seed).map_err(|e| omni_error("omni detect", e))?
         } else {
             engine
                 .detect_next(&item.resized, item.prev_action.as_ref())
                 .map_err(|e| omni_error("omni detect", e))?
         };
-        let step_ms = tf.elapsed().as_secs_f64() * 1000.0;
-        total_ms += step_ms;
-        frames_processed += 1;
 
         let filtered_dets: Vec<_> =
             step_out.detections.iter().filter(|d| d.score >= args.conf).cloned().collect();
         let filtered_ant: Vec<_> =
             step_out.anticipated_detections.iter().filter(|d| d.score >= args.conf).cloned().collect();
-        let boxes = detections_to_scored_boxes(&filtered_dets, &class_names, target_size, item.orig_size);
-        let anticipated =
-            detections_to_scored_boxes(&filtered_ant, &class_names, target_size, item.orig_size);
+
+        let full_orig = project_detections_to_orig(&filtered_dets, target_size, overview_roi, item.orig_size);
+        let ant_orig = project_detections_to_orig(&filtered_ant, target_size, overview_roi, item.orig_size);
+
+        let (boxes, crop_out) = if let Some(ref mut ad) = adaptive {
+            let co = ad.run_frame(engine.model(), orig_frame, &full_orig)?;
+            ad.update_causal_hints(
+                &step_out.tracks,
+                &co.detections,
+                target_size,
+                overview_roi,
+                item.orig_size,
+                args.track,
+            );
+            if let Some(check) = cut_check {
+                ad.commit_source_cut(orig_frame, check);
+            }
+            let boxes =
+                detections_to_scored_boxes(&co.detections, &class_names, item.orig_size, item.orig_size);
+            (boxes, Some(co))
+        } else {
+            (detections_to_scored_boxes(&full_orig, &class_names, item.orig_size, item.orig_size), None)
+        };
+        let step_ms = tf.elapsed().as_secs_f64() * 1000.0;
+        total_ms += step_ms;
+        frames_processed += 1;
+
+        let anticipated = detections_to_scored_boxes(&ant_orig, &class_names, item.orig_size, item.orig_size);
         total_detections += boxes.len();
         let tracks_json = if args.track {
             for tr in &step_out.tracks {
                 unique_tracks.insert((clip_index, tr.track_id));
             }
-            Some(tracks_to_json(&step_out.tracks, &class_names, target_size, item.orig_size))
+            Some(tracks_to_json(&step_out.tracks, &class_names, target_size, overview_roi, item.orig_size))
         } else {
             None
         };
@@ -283,12 +357,19 @@ fn detect_with_model<M: OmniModel>(
             frame_rec["clip_index"] = json!(clip_index);
             frame_rec["tracks"] = json!(trs);
         }
+        if let Some(ref co) = crop_out {
+            frame_rec["adaptive_crops"] = json!(proposals_to_json(&co.proposals));
+            frame_rec["crop_stats"] = stats_to_json(&co.stats);
+        }
         emit(&frame_rec)?;
         if !stream_json {
             let track_col =
                 tracks_json.as_ref().map_or(String::new(), |t| format!("  tracks={:<3}", t.len()));
+            let crop_col = crop_out
+                .as_ref()
+                .map_or(String::new(), |co| format!("  crops={:<2}", co.stats.crops_executed));
             out.human(format!(
-                "  frame {idx:>4}  dets={:<3}  next_dets={:<3}{track_col}  prior={}  {step_ms:.2} ms",
+                "  frame {idx:>4}  dets={:<3}  next_dets={:<3}{track_col}{crop_col}  prior={}  {step_ms:.2} ms",
                 boxes.len(),
                 anticipated.len(),
                 if step_out.used_prior { "on" } else { "off" },
@@ -324,7 +405,9 @@ fn detect_with_model<M: OmniModel>(
         for step in forecast {
             let filtered_step: Vec<_> =
                 step.detections.iter().filter(|d| d.score >= args.conf).cloned().collect();
-            let boxes = detections_to_scored_boxes(&filtered_step, &class_names, target_size, last_orig_size);
+            let step_orig =
+                project_detections_to_orig(&filtered_step, target_size, overview_roi, last_orig_size);
+            let boxes = detections_to_scored_boxes(&step_orig, &class_names, last_orig_size, last_orig_size);
             let wire = OmniForecastStep {
                 horizon: step.horizon as u32,
                 detections: boxes,
@@ -379,13 +462,22 @@ fn detect_with_model<M: OmniModel>(
         done_rec["unique_tracks"] = json!(unique_tracks.len());
         done_rec["tracks"] = json!(last_tracks);
     }
+    if let Some(ref ad) = adaptive {
+        let mean_crops =
+            if frames_processed == 0 { 0.0 } else { ad.total_crops() as f64 / frames_processed as f64 };
+        done_rec["adaptive_crops_budget"] = json!(ad.budget());
+        done_rec["total_crops"] = json!(ad.total_crops());
+        done_rec["mean_crops_per_frame"] = json!(mean_crops);
+    }
     emit(&done_rec)?;
     if !stream_json {
         let track_note =
             if args.track { format!(", {} unique track(s)", unique_tracks.len()) } else { String::new() };
+        let crop_note =
+            adaptive.as_ref().map_or(String::new(), |ad| format!(", {} crop(s)", ad.total_crops()));
         out.human(format!(
             "omni detect (temporal, {source_kind}, fusion={})  {frames_processed} frame(s), \
-             {total_detections} total box(es){track_note}, {mean_ms:.2} ms/frame in {secs:.2}s",
+             {total_detections} total box(es){track_note}{crop_note}, {mean_ms:.2} ms/frame in {secs:.2}s",
             if args.predictive_fusion.is_on() { "on" } else { "off" },
         ));
     }
@@ -396,16 +488,32 @@ fn tracks_to_json(
     tracks: &[TrackedDetection],
     class_names: &[String],
     from_size: [u32; 2],
+    overview_roi: Option<[u32; 4]>,
     to_size: [u32; 2],
 ) -> Vec<serde_json::Value> {
-    let sx = to_size[0] as f32 / from_size[0].max(1) as f32;
-    let sy = to_size[1] as f32 / from_size[1].max(1) as f32;
-    let (max_x, max_y) = (to_size[0] as f32, to_size[1] as f32);
+    let (ox, oy, rw, rh) = match overview_roi {
+        Some([x1, y1, x2, y2]) => (x1 as f32, y1 as f32, (x2 - x1) as f32, (y2 - y1) as f32),
+        None => (0.0, 0.0, to_size[0] as f32, to_size[1] as f32),
+    };
+    let sx = rw / from_size[0].max(1) as f32;
+    let sy = rh / from_size[1].max(1) as f32;
+    let (min_x, max_x) = (ox, (ox + rw).min(to_size[0] as f32));
+    let (min_y, max_y) = (oy, (oy + rh).min(to_size[1] as f32));
     tracks
         .iter()
         .filter_map(|tr| {
-            let (x1, y1) = ((tr.bbox.x1 * sx).clamp(0.0, max_x), (tr.bbox.y1 * sy).clamp(0.0, max_y));
-            let (x2, y2) = ((tr.bbox.x2 * sx).clamp(0.0, max_x), (tr.bbox.y2 * sy).clamp(0.0, max_y));
+            if !(tr.score.is_finite()
+                && tr.bbox.x1.is_finite()
+                && tr.bbox.y1.is_finite()
+                && tr.bbox.x2.is_finite()
+                && tr.bbox.y2.is_finite())
+            {
+                return None;
+            }
+            let (x1, y1) =
+                ((ox + tr.bbox.x1 * sx).clamp(min_x, max_x), (oy + tr.bbox.y1 * sy).clamp(min_y, max_y));
+            let (x2, y2) =
+                ((ox + tr.bbox.x2 * sx).clamp(min_x, max_x), (oy + tr.bbox.y2 * sy).clamp(min_y, max_y));
             if !(x2 > x1 && y2 > y1) {
                 return None;
             }
@@ -431,6 +539,7 @@ fn tracks_to_json(
 
 struct StreamedFrame<'a> {
     resized: Cow<'a, Image>,
+    orig: Option<Cow<'a, Image>>,
     orig_size: [u32; 2],
     prev_action: Option<Action>,
     reset: bool,
@@ -456,7 +565,9 @@ impl FrameStream {
     fn next_frame(
         &mut self,
         target_size: [u32; 2],
+        overview_roi: Option<[u32; 4]>,
         idx: usize,
+        keep_orig: bool,
     ) -> Result<Option<StreamedFrame<'_>>, CliError> {
         let (image, prev_action, reset) = match self {
             Self::Files(paths) => {
@@ -484,12 +595,21 @@ impl FrameStream {
             }
         };
         let orig_size = [image.width, image.height];
-        let resized = if orig_size == target_size {
-            image
+        let (resized, orig) = if let Some(roi) = overview_roi {
+            let cropped = crop_overview_image(&image, roi)?;
+            let r = if [cropped.width, cropped.height] == target_size {
+                Cow::Owned(cropped)
+            } else {
+                Cow::Owned(resize_frame(&cropped, target_size, Default::default()))
+            };
+            (r, keep_orig.then_some(image))
+        } else if orig_size == target_size {
+            (image, None)
         } else {
-            Cow::Owned(resize_frame(&image, target_size, Default::default()))
+            let r = Cow::Owned(resize_frame(&image, target_size, Default::default()));
+            (r, keep_orig.then_some(image))
         };
-        Ok(Some(StreamedFrame { resized, orig_size, prev_action, reset }))
+        Ok(Some(StreamedFrame { resized, orig, orig_size, prev_action, reset }))
     }
 }
 

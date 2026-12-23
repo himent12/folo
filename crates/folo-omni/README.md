@@ -89,6 +89,12 @@ batched rollouts, and Object-Aware GPU MPC planning inside a single pure GroupNo
     letterboxing & exact unmapping into `[0, width] x [0, height]`, batched tile forward passes (`tile_batch`),
     optional full-frame global pass, and IoS/IoU cross-tile box merging across both `FoloOmniModel` and
     `LatentOmniModel`.
+  - **Motion-Guided Adaptive High-Resolution Cropping (`adaptive_crop`)**: strictly causal, zero-steady-state-allocation
+    `AdaptiveCropProposer` (`<= K` bounded crops/frame combining causal track priors, EMA-background-subtracted
+    surround-contrast motion salience with inner-core max-coverage, and round-robin sweep fallback), batched
+    `AdaptiveCropRunner` reusing `tiled.rs` batch packing & OOM halving with optional subset/reordered class remapping,
+    and `wasm32`-clean `merge_full_and_crop_detections` with interior-crop-edge truncation filtering and full-frame
+    large-object protection.
   - **`detect_image_tta` (`OmniTtaConfig`, `OmniTtaOutput`)**: multi-scale centered zoom crops and horizontal-flip
     Test-Time Augmentation (with optional involutive `flip_class_map` and crop-visibility-aware Weighted Box Fusion)
     over both `FoloOmniModel` and `LatentOmniModel`.
@@ -221,6 +227,7 @@ batched rollouts, and Object-Aware GPU MPC planning inside a single pure GroupNo
 | [src/model/latent.rs](src/model/latent.rs) | `LatentOmniModel` (`FoloOmniModel` + `WorldVae` `SpatialCodec`) |
 | [src/model/mod.rs](src/model/mod.rs) | `FoloOmniModel`, `OmniVelocityOutput`, `Module` & `WorldModel` impls |
 | [src/engine/mod.rs](src/engine/mod.rs) | `OmniModel` trait (`FoloOmniModel` & `LatentOmniModel`) and engine re-exports |
+| [src/engine/adaptive_crop/mod.rs](src/engine/adaptive_crop/mod.rs), [proposer.rs](src/engine/adaptive_crop/proposer.rs) | Strictly causal, zero-alloc `AdaptiveCropProposer` (`AdaptiveCropConfig`, `MotionDiffMode`, `CropOrigin`, `AdaptiveCropProposal`, `CropTrackHint`), batched `AdaptiveCropRunner` (`AdaptiveCropOutput`, `AdaptiveCropStats`), and `wasm32`-clean full-frame-preserving `merge_full_and_crop_detections` |
 | [src/engine/cut_guard.rs](src/engine/cut_guard.rs) | Opt-in `wasm32`-clean CPU RGB24 scene-cut detector (`SceneCutGuardConfig`, `SceneCutEvent`, `CutEvaluation`, `StreamCutGuard`) with transactional `evaluate`/`commit` and resolution-change reset |
 | [src/engine/helpers.rs](src/engine/helpers.rs) | Shared tensor tiling, action-history, codec, `wasm32` guard, and state-validation helpers |
 | [src/engine/preprocess.rs](src/engine/preprocess.rs) | `OmniResizePolicy` (`Strict` / `Letterbox` / `Stretch`) arbitrary-resolution frame preprocessing and `Letterbox::unmap_xyxy` box unmapping |
