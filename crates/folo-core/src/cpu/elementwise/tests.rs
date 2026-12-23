@@ -291,21 +291,40 @@ fn fast_exp_erf_and_silu_accuracy() {
         }
     };
     check_silu(&(0..400_003).map(|i| -100.0 + i as f32 * 5e-4).collect::<Vec<_>>());
-    let mut tails: Vec<f32> =
-        [-104.0f32, -103.5, -95.0, -88.0, -87.3, -20.0, -1e-30, 1e-30, 1e-7, 20.0, 88.7, 1e30, f32::MAX]
-            .into_iter()
-            .chain((0..64).map(|i| -0.5 + i as f32 / 64.0))
-            .collect();
+    let mut tails: Vec<f32> = [
+        -104.0f32,
+        -103.5,
+        -95.0,
+        -89.0,
+        -88.0,
+        -87.3,
+        -20.0,
+        -1e-30,
+        1e-30,
+        1e-7,
+        20.0,
+        88.7,
+        1e30,
+        f32::MAX,
+    ]
+    .into_iter()
+    .chain((0..64).map(|i| -0.5 + i as f32 / 64.0))
+    .collect();
     check_silu(&tails);
-    let mut sp = vec![f32::NAN, f32::INFINITY, -0.0, 0.0, -110.0, f32::MIN, 3.0, -3.0, 1.0];
+    let mut sp = vec![f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -0.0, 0.0, -110.0, -104.0, -89.0, f32::MIN];
     silu_bias_inplace(&mut sp, 0.0);
     assert!(
         sp[0].is_nan()
             && sp[1] == f32::INFINITY
-            && sp[2] == 0.0
+            && sp[2].is_nan()
             && sp[3] == 0.0
-            && sp[4] <= 0.0
-            && sp[4] > -1e-40
+            && sp[4] == 0.0
+            && sp[5] <= 0.0
+            && sp[5] > -1e-40
+            && sp[6] <= 0.0
+            && sp[6] > -1e-40
+            && sp[7] <= 0.0
+            && sp[7] > -1e-35
     );
     let mut b = vec![0.5f32; 19];
     silu_bias_inplace(&mut b, -1.5);

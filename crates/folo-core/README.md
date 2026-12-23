@@ -18,7 +18,8 @@ API.
 | `src/autocast.rs` | Mixed precision for the forward pass (`autocast`, `with_autocast`, like `torch.autocast`). |
 | `src/checkpoint.rs` | Activation / gradient checkpointing (`checkpoint`): recomputes forward segments on backward with version, autocast, and unlisted-leaf checks. |
 | `src/backend/` | `mod.rs` (the `Backend` trait — memory methods required; compute, fused and detector methods optional — and the registry `register_backend`, `backend`) and `types.rs` (`View` and the op descriptions `UnaryOp`, `BinaryOp`, `ReduceOp`, `Conv2dParams`, `Pool2dParams`, ...). |
-| `src/cpu/conv/polyphase.rs` | AVX2/FMA stride-two 3×3 CPU inference with 16 cached filter planes, 25 transformed channel dot products per 2×2 output tile, numerical fallbacks and a bias + SiLU epilogue. |
+| `src/cpu/conv/polyphase/` | `mod.rs` and `tests.rs`: AVX2/FMA stride-two 3×3 CPU inference (`c, o <= 512`, `w >= 40`) with 16 cached filter planes, 25 transformed channel dot products per 2×2 output tile, 2D `(blocks × oparts)` splitting, `KC`-blocked direct recovery, automatic dispatch in `conv2d_act`, and a bias + SiLU epilogue. |
+| `src/cpu/conv/stem_spd.rs` | Fused single-pass CPU FP32 `StemV2` (`space_to_depth_2x2` + `Conv1×1(12 → O)` + bias + SiLU, AVX2+FMA + scalar/Wasm fallback) avoiding intermediate SPD tensor materialization. |
 | `src/cpu/conv/up2x.rs` | [Native nearest-neighbor decoder](../../docs/CORE.md#nearest-neighbor-decoder-products) with filter reuse and output panels. |
 | `src/cpu/snapshot.rs` | Serial gathers for CPU kernels that release their input locks before parallel work. |
 | `src/cpu/norm/conditioned.rs` | [Conditioned normalization](../../docs/CORE.md#conditioned-normalization-on-cpu) for native F32 inference with AdaGN and AdaLN. |

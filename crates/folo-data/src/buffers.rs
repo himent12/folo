@@ -47,12 +47,16 @@ struct TlsPool {
 
 /// Maximum capacity of the per-thread reusable file-read buffer (keeps typical JPEGs warm with zero allocs).
 const TLS_FILE_BUF_MAX_BYTES: usize = 4 << 20;
+/// Maximum capacity of the per-thread reusable `box_downsample` buffer outside [`pooled`] (e.g. single-frame
+/// inference `Letterbox`), avoiding repeated OS virtual page faults on Windows while bounding per-thread memory.
+const TLS_BOX_BUF_MAX_BYTES: usize = 4 << 20;
 
 #[derive(Default)]
 pub(crate) struct TlsScratch {
     u8s: Vec<Vec<u8>>,
     u32s: Vec<Vec<u32>>,
     file_buf: Vec<u8>,
+    box_buf: Vec<u8>,
 }
 
 static POOL: Mutex<Pool> = Mutex::new(Pool { free: Vec::new(), bytes: 0, users: 0 });
@@ -81,7 +85,9 @@ fn release_pooled(cap: usize) {
 thread_local! {
     static POOLED: Cell<bool> = const { Cell::new(false) };
     static TLS_POOL: RefCell<TlsPool> = const { RefCell::new(TlsPool { free: Vec::new(), bytes: 0 }) };
-    static TLS_SCRATCH: RefCell<TlsScratch> = const { RefCell::new(TlsScratch { u8s: Vec::new(), u32s: Vec::new(), file_buf: Vec::new() }) };
+    static TLS_SCRATCH: RefCell<TlsScratch> = const {
+        RefCell::new(TlsScratch { u8s: Vec::new(), u32s: Vec::new(), file_buf: Vec::new(), box_buf: Vec::new() })
+    };
 }
 
 fn lock() -> std::sync::MutexGuard<'static, Pool> {
@@ -121,6 +127,7 @@ pub(crate) fn pooled<R>(f: impl FnOnce() -> R) -> R {
                     ts.u8s = Vec::new();
                     ts.u32s = Vec::new();
                     ts.file_buf = Vec::new();
+                    ts.box_buf = Vec::new();
                 });
                 let mut pool = lock();
                 pool.users -= 1;
@@ -185,6 +192,59 @@ pub(crate) fn zeroed(len: usize) -> Vec<u8> {
     let mut b = scratch(len);
     b.fill(0);
     b
+}
+
+/// Checks out a reusable byte buffer for `box_downsample` inside [`crate::resize::RowResizer`]: uses the
+/// process pool inside [`pooled`], or a bounded per-thread TLS slot (up to 4 MiB) outside [`pooled`] so
+/// single-frame inference avoids repeated OS page faults without unbounded memory growth.
+pub(crate) fn scratch_box(len: usize) -> Vec<u8> {
+    if POOLED.with(|p| p.get()) {
+        return scratch(len);
+    }
+    if len == 0 || len > TLS_BOX_BUF_MAX_BYTES {
+        return vec![0; len];
+    }
+    let taken = TLS_SCRATCH
+        .try_with(|ts| {
+            let mut ts = ts.borrow_mut();
+            let cap = ts.box_buf.capacity();
+            (cap >= len && cap <= len.saturating_mul(4)).then(|| std::mem::take(&mut ts.box_buf))
+        })
+        .ok()
+        .flatten();
+    match taken {
+        Some(mut b) => {
+            b.truncate(len);
+            if b.len() < len {
+                b.resize(len, 0);
+            }
+            b
+        }
+        None => {
+            let cap = class(len).min(TLS_BOX_BUF_MAX_BYTES);
+            let mut b = Vec::with_capacity(cap.max(len));
+            b.resize(len, 0);
+            b
+        }
+    }
+}
+
+/// Returns a buffer checked out by [`scratch_box`].
+pub(crate) fn recycle_box(buf: Vec<u8>) {
+    if POOLED.with(|p| p.get()) {
+        recycle(buf);
+        return;
+    }
+    let cap = buf.capacity();
+    if cap == 0 || cap > TLS_BOX_BUF_MAX_BYTES {
+        return;
+    }
+    let _ = TLS_SCRATCH.try_with(|ts| {
+        let mut ts = ts.borrow_mut();
+        if ts.box_buf.capacity() < cap {
+            ts.box_buf = buf;
+        }
+    });
 }
 
 /// Gives `buf` back for reuse (on a pooled thread; elsewhere it is dropped).
@@ -451,9 +511,30 @@ mod tests {
         assert_eq!(
             (
                 TOTAL_POOLED_BYTES.load(Ordering::Acquire),
-                TLS_SCRATCH.with(|ts| ts.borrow().file_buf.capacity())
+                TLS_SCRATCH.with(|ts| ts.borrow().file_buf.capacity()),
+                TLS_SCRATCH.with(|ts| ts.borrow().box_buf.capacity()),
             ),
-            (0, 0)
+            (0, 0, 0)
         );
+
+        // Outside `pooled()`, `scratch_box`/`recycle_box` reuses a bounded per-thread TLS slot
+        // without retaining buffers above `TLS_BOX_BUF_MAX_BYTES`.
+        let p_box = {
+            let mut b = scratch_box(640 * 360 * 3);
+            b.fill(0x5A);
+            let p = b.as_ptr();
+            recycle_box(b);
+            p
+        };
+        let b2 = scratch_box(640 * 360 * 3);
+        assert_eq!(b2.as_ptr(), p_box);
+        recycle_box(b2);
+        let huge = scratch_box(TLS_BOX_BUF_MAX_BYTES + 1024);
+        assert_eq!(huge.len(), TLS_BOX_BUF_MAX_BYTES + 1024);
+        recycle_box(huge);
+        assert!(TLS_SCRATCH.with(|ts| ts.borrow().box_buf.capacity()) <= TLS_BOX_BUF_MAX_BYTES);
+        // Clean TLS state via `pooled` exit.
+        pooled(|| {});
+        assert_eq!(TLS_SCRATCH.with(|ts| ts.borrow().box_buf.capacity()), 0);
     }
 }

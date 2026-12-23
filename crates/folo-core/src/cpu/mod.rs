@@ -35,7 +35,7 @@ mod winograd_tests;
 
 #[cfg(not(target_arch = "wasm32"))]
 pub use conv::try_project_up2x;
-pub use conv::uses_winograd4_3x3;
+pub use conv::{try_stem_spd12_silu, uses_winograd4_3x3};
 pub use elementwise::{SILU_MAX_REL_ERR, fast_exp, silu, silu_backward};
 pub(crate) use pool_alloc::{alloc_filled, alloc_uninit, alloc_zeroed, recycle};
 pub use pool_alloc::{buffer_cache_bytes, clear_buffer_cache, poison_uninit, set_buffer_cache_limit};
@@ -935,6 +935,22 @@ fn conv_forward(
                 None => conv::winograd_forward(input, &u, &mut out, &g, epi),
             }
             return Ok(f32_storage(out));
+        }
+        #[cfg(target_arch = "x86_64")]
+        if inference
+            && sites.is_none()
+            && act == Some(UnaryOp::Silu)
+            && conv::uses_polyphase(&g)
+            && let Some(b_slice) = bd.as_deref()
+        {
+            let u = w.derived(derived_key(conv::POLYPHASE_DERIVED_TAG, w.layout), || {
+                conv::try_transform_polyphase(&wd, o, c)
+            });
+            if let Some(u) = u.as_ref()
+                && conv::polyphase_forward(input, &wd, u, b_slice, &mut out, &g)
+            {
+                return Ok(f32_storage(out));
+            }
         }
         let packed_a = (inference && conv::uses_packed_pointwise_a(&g)).then(|| {
             w.derived(derived_key_with("pointwise packed A", g.p.groups, w.layout), || {
