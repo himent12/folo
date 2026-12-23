@@ -53,6 +53,7 @@ pub struct Predictor {
     cfg: PredictConfig,
     per_class_conf: Option<BTreeMap<u32, f32>>,
     conf_inclusive: bool,
+    multi_label: bool,
     max_nms: Option<usize>,
     detailed_timing: bool,
     fallback: Option<String>,
@@ -204,6 +205,7 @@ impl Predictor {
             cfg,
             per_class_conf: None,
             conf_inclusive: false,
+            multi_label: false,
             max_nms: None,
             detailed_timing: false,
             fallback: None,
@@ -321,6 +323,14 @@ impl Predictor {
         self.conf_inclusive = inclusive;
     }
 
+    pub(crate) fn multi_label(&self) -> bool {
+        self.multi_label
+    }
+
+    pub(crate) fn set_multi_label(&mut self, multi_label: bool) {
+        self.multi_label = multi_label;
+    }
+
     /// Cap pre-NMS candidate count (`None` uses [`NmsConfig::default`]'s `max_nms`).
     pub fn set_max_nms(&mut self, max_nms: Option<usize>) {
         self.max_nms = max_nms;
@@ -364,6 +374,7 @@ impl Predictor {
 
     pub(crate) fn nms_config(&self, nms_override: Option<&NmsOverride>) -> NmsConfig {
         let mut nms = self.cfg.nms();
+        nms.multi_label = self.multi_label;
         if let Some(c) = nms_override.and_then(|ov| ov.conf.as_ref()) {
             (nms.conf, nms.per_class_conf, nms.conf_inclusive) =
                 (c.conf, c.per_class_conf.clone(), c.conf_inclusive);
@@ -408,9 +419,19 @@ impl Predictor {
         Ok(self.run_with_imgsz(&[img], self.cfg.rect, self.cfg.imgsz)?.pop().expect("one image in, one out"))
     }
 
+    /// Predict one image, optionally applying single-pass RGB edge refinement ([`Self::predict_refined_edges`]).
+    pub fn predict_with_edges(&self, img: &Image, refine_edges: bool) -> Result<Prediction> {
+        if refine_edges { self.predict_refined_edges(img) } else { self.predict(img) }
+    }
+
     /// Predict a batch of images, in input order.
     pub fn predict_batch(&self, imgs: &[Image]) -> Result<Vec<Prediction>> {
         self.predict_images(imgs, false)
+    }
+
+    /// Predict a batch of images, optionally applying single-pass RGB edge refinement.
+    pub fn predict_batch_with_edges(&self, imgs: &[Image], refine_edges: bool) -> Result<Vec<Prediction>> {
+        self.predict_images(imgs, refine_edges)
     }
 
     pub(super) fn predict_images(&self, imgs: &[Image], edges: bool) -> Result<Vec<Prediction>> {

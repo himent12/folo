@@ -190,6 +190,37 @@ impl Detector {
         matches!(self, Detector::V2(_))
     }
 
+    /// Model family identifier (`"folo"` for v1 or `"folo2"` for v2-Iso).
+    pub fn family(&self) -> &'static str {
+        if self.is_v2() { "folo2" } else { "folo" }
+    }
+
+    /// Model scale identifier (`"n"`, `"s"`, `"m"`, `"l"`, `"x"`).
+    pub fn scale(&self) -> &str {
+        match self {
+            Detector::V1(m) => m.config().scale.as_str(),
+            Detector::V2(m) => m.config().scale.as_str(),
+        }
+    }
+
+    /// Expected input image channel count (`3` for RGB).
+    pub fn in_channels(&self) -> usize {
+        match self {
+            Detector::V1(m) => m.config().in_channels,
+            Detector::V2(m) => m.config().in_channels,
+        }
+    }
+
+    /// True when this is a FOLO v2 model with an `iou_out` localization-quality head branch.
+    pub fn has_iou_head(&self) -> bool {
+        matches!(self, Detector::V2(m) if m.config().iou_head)
+    }
+
+    /// Static checkpoint capabilities used for checkpoint-aware inference preset resolution.
+    pub fn checkpoint_profile(&self) -> crate::preset::CheckpointProfile {
+        crate::preset::CheckpointProfile::from_detector(self)
+    }
+
     delegate! {
         /// Architecture identifier (`"folo-n"`, `"folo2-n"`, ...).
         pub fn arch(&self) -> String;

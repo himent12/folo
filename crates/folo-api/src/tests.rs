@@ -113,11 +113,71 @@ fn the_resolved_ema_pair_round_trips_to_the_bit() {
     assert!(serde_json::from_str::<ResolvedTrain>(&text.replace("0.9090909090909091", "1e400")).is_err());
 }
 
+#[test]
+fn inference_preset_and_profile_wire_compatibility() {
+    assert_eq!(InferencePreset::default(), InferencePreset::Balanced);
+    assert_eq!(
+        InferencePreset::ALL,
+        [InferencePreset::Fast, InferencePreset::Balanced, InferencePreset::Accurate]
+    );
+    assert_eq!(serde_json::from_value::<InferencePreset>(json!("turbo")).unwrap(), InferencePreset::Unknown);
+    assert_eq!(serde_json::from_value::<InferenceTask>(json!("stream")).unwrap(), InferenceTask::Unknown);
+    assert_eq!("BALANCED".parse::<InferencePreset>().unwrap(), InferencePreset::Balanced);
+    assert!("turbo".parse::<InferencePreset>().is_err());
+
+    let eff: EffectiveInference = serde_json::from_value(json!({
+        "imgsz": 640, "rect": true, "conf": 0.25, "iou": 0.78, "max_det": 300,
+        "head": "o2m", "fusion": "sebf", "score": "dfl-rank"
+    }))
+    .unwrap();
+    assert_eq!(
+        (
+            eff.preset,
+            eff.task,
+            eff.multi_label,
+            eff.nms_kind.as_str(),
+            eff.refine_edges,
+            eff.fusion_iou,
+            eff.iou_alpha
+        ),
+        (None, InferenceTask::Predict, false, "standard", false, 0.75, 0.5)
+    );
+    let eff_v = serde_json::to_value(&eff).unwrap();
+    for k in ["preset", "overrides", "notes"] {
+        assert!(eff_v.get(k).is_none(), "optional `{k}` should be omitted when empty");
+    }
+
+    let req: InferenceProfileRequest = serde_json::from_str("{}").unwrap();
+    assert_eq!(req, InferenceProfileRequest::default());
+    assert_eq!(serde_json::to_string(&req).unwrap(), "{}");
+
+    let rep: InferenceProfileReport = serde_json::from_value(json!({
+        "arch": "folo-n", "device": "cpu", "precision": "f32",
+        "probe_size": { "width": 640, "height": 480 }, "probe_source": "synthetic",
+        "warmup": 3, "repeats": 10, "presets": [],
+        "recommended": "balanced", "selected": "balanced", "reason": "ok"
+    }))
+    .unwrap();
+    assert_eq!(
+        (rep.model_id, rep.task, rep.overridden, rep.meets_budget),
+        (None, InferenceTask::Predict, false, None)
+    );
+}
+
 #[cfg(feature = "schema")]
 #[test]
 fn schema_leaves_unknown_out() {
-    for s in [schemars::schema_for!(Optimizer), schemars::schema_for!(ResolvedOptimizer)] {
+    for s in [
+        schemars::schema_for!(Optimizer),
+        schemars::schema_for!(ResolvedOptimizer),
+        schemars::schema_for!(InferencePreset),
+        schemars::schema_for!(InferenceTask),
+    ] {
         let v = serde_json::to_value(&s).unwrap().to_string();
-        assert!(v.contains("musgd") && !v.contains("unknown"), "{v}");
+        assert!(!v.contains("unknown"), "{v}");
     }
+    let eff_s = serde_json::to_value(schemars::schema_for!(EffectiveInference)).unwrap().to_string();
+    assert!(eff_s.contains("refine_edges") && eff_s.contains("checkpoint_profile"), "{eff_s}");
+    let prof_s = serde_json::to_value(schemars::schema_for!(InferenceProfileReport)).unwrap().to_string();
+    assert!(prof_s.contains("recommended") && prof_s.contains("meets_budget"), "{prof_s}");
 }
