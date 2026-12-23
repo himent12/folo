@@ -1,20 +1,24 @@
 //! Tests for centralized inference preset resolution, checkpoint-aware defaults, override precedence,
 //! unsupported combination handling, and automatic device/model latency-budget profiling.
 
+use std::collections::BTreeMap;
+
 use folo_api::{ImageSize, InferencePreset, InferenceTask};
 use folo_core::rng::Rng;
 use folo_data::Image;
-use folo_nn::io::{FileKind, Metadata, ModelConfig};
+use folo_nn::io::{FileKind, Metadata, ModelConfig, ModelFile, Purpose};
+use folo_test_support::TestDir;
 use folo_vision::fusion::{BoxFusion, FUSION_IOU, ScoreRule};
 use folo_vision::model::v2::{DEFAULT_IOU_FUSION_ALPHA, FoloV2Config, FoloV2Model};
 use folo_vision::model::{Detector, FoloModel, HeadMode};
 use folo_vision::nms::NmsKind;
 use folo_vision::preset::{
-    COCO_CLASSES, CheckpointProfile, CheckpointTier, FAST_IOU, MultiViewMode, PREDICT_CONF, PresetOverrides,
-    PresetTimingSamples, ProfileConfig, ProfileMeta, RANK_IOU, VAL_CONF, is_coco_classes, percentile,
-    profile_predictor, recommend_profile, resolve_all_presets, resolve_inference, synthetic_probe_image,
+    COCO_CLASSES, COCO_FIT_META_KEY, CheckpointProfile, CheckpointTier, FAST_IOU, MAX_PROFILE_WARMUP,
+    MultiViewMode, PREDICT_CONF, PresetOverrides, PresetTimingSamples, ProfileConfig, ProfileMeta, RANK_IOU,
+    VAL_CONF, is_coco_classes, percentile, profile_detector, profile_predictor, propagate_coco_fit,
+    recommend_profile, resolve_all_presets, resolve_inference, synthetic_probe_image,
 };
-use folo_vision::{PredictConfig, Predictor};
+use folo_vision::{Precision, PredictConfig, Predictor};
 
 use super::common::{fused_v1, fused_v2};
 
@@ -35,6 +39,7 @@ fn coco_profile(arch: &str, family: &str, scale: &str) -> CheckpointProfile {
         strides: [8, 16, 32],
         imgsz: 640,
         is_coco_classes: true,
+        coco_fit: true,
         is_int8: false,
     }
 }
@@ -231,7 +236,7 @@ fn checkpoint_aware_resolution_never_applies_coco_fits_blindly_to_custom_o2o_or_
         (CheckpointTier::CocoO2m, HeadMode::O2m, BoxFusion::Sebf, ScoreRule::DflRank, true)
     );
 
-    // 4. Non-standard in_channels (e.g. 4-channel RGBD) or non-16 reg_max never auto-enables COCO fits.
+    // 4. Non-standard in_channels (e.g. 4-channel RGBD), non-3-stride pyramids, or reg_max < 2 never auto-enable COCO fits.
     let mut rgbd = coco_profile("folo2-n", "folo2", "n");
     rgbd.in_channels = 4;
     let rgbd_acc =
@@ -249,6 +254,47 @@ fn checkpoint_aware_resolution_never_applies_coco_fits_blindly_to_custom_o2o_or_
     )
     .unwrap_err();
     assert!(err.to_string().contains("3-channel RGB"), "{err}");
+
+    // 5. NonStandard (`reg_max < 2`) takes precedence even if `has_iou_head` is set, and never runs DFL fusion/rescoring.
+    let mut non_std = coco_profile("folo2-n", "folo2", "n");
+    non_std.reg_max = 1;
+    non_std.has_iou_head = true;
+    let ns_bal =
+        resolve_inference(&non_std, Some(InferencePreset::Balanced), InferenceTask::Predict, &ov).unwrap();
+    let ns_acc =
+        resolve_inference(&non_std, Some(InferencePreset::Accurate), InferenceTask::Predict, &ov).unwrap();
+    assert_eq!(
+        (ns_bal.tier, ns_bal.fusion, ns_bal.score, ns_bal.refine_edges),
+        (CheckpointTier::NonStandard, BoxFusion::None, ScoreRule::None, false)
+    );
+    assert!(ns_acc.same_execution_as(&ns_bal));
+    assert!(ns_acc.notes[0].contains("not auto-enabled"), "{}", ns_acc.notes[0]);
+
+    // 6. Custom fine-tuned model retaining all 80 COCO class names WITHOUT `coco_fit` must stay in `CustomO2m`.
+    let mut custom_80_coco_names = coco_profile("folo-n", "folo", "n");
+    custom_80_coco_names.coco_fit = false;
+    let ft_bal = resolve_inference(
+        &custom_80_coco_names,
+        Some(InferencePreset::Balanced),
+        InferenceTask::Predict,
+        &ov,
+    )
+    .unwrap();
+    let ft_acc = resolve_inference(
+        &custom_80_coco_names,
+        Some(InferencePreset::Accurate),
+        InferenceTask::Predict,
+        &ov,
+    )
+    .unwrap();
+    assert_eq!(
+        (ft_bal.tier, ft_bal.fusion, ft_bal.score, ft_bal.iou, ft_bal.refine_edges),
+        (CheckpointTier::CustomO2m, BoxFusion::Sebf, ScoreRule::None, FAST_IOU, false)
+    );
+    assert_eq!(
+        (ft_acc.tier, ft_acc.fusion, ft_acc.score, ft_acc.iou, ft_acc.refine_edges),
+        (CheckpointTier::CustomO2m, BoxFusion::Sebf, ScoreRule::DflLoop, RANK_IOU, false)
+    );
 }
 
 #[test]
@@ -306,6 +352,36 @@ fn explicit_overrides_win_and_unsupported_combinations_are_handled_clearly() {
         .is_err()
     );
 
+    // Explicit Soft-NMS + fusion=None + score=None (without pinning iou) must also reset iou from 0.78 to 0.70,
+    // and Gaussian NMS sigma must be preserved in EffectiveInference::nms_sigma.
+    let soft_explicit = resolve_inference(
+        &coco,
+        Some(InferencePreset::Balanced),
+        InferenceTask::Predict,
+        &PresetOverrides {
+            nms_kind: Some(NmsKind::SoftGaussian { sigma: 0.4 }),
+            fusion: Some(BoxFusion::None),
+            score: Some(ScoreRule::None),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        (soft_explicit.iou, soft_explicit.to_api().nms_kind.as_str(), soft_explicit.to_api().nms_sigma),
+        (FAST_IOU, "soft_gaussian", Some(0.4))
+    );
+    let mat_gauss = resolve_inference(
+        &coco,
+        Some(InferencePreset::Fast),
+        InferenceTask::Predict,
+        &PresetOverrides { nms_kind: Some(NmsKind::MatrixGaussian { sigma: 0.6 }), ..Default::default() },
+    )
+    .unwrap();
+    assert_eq!(
+        (mat_gauss.to_api().nms_kind.as_str(), mat_gauss.to_api().nms_sigma),
+        ("matrix_gaussian", Some(0.6))
+    );
+
     // Explicit `score = None` on Balanced without `--iou` drops preset IoU 0.78 back to 0.70;
     // explicit `score = None` WITH explicit `iou = 0.78` honors both.
     let score_off = resolve_inference(
@@ -341,7 +417,7 @@ fn explicit_overrides_win_and_unsupported_combinations_are_handled_clearly() {
         .is_err()
     );
 
-    // Unknown preset/task fail cleanly.
+    // Unknown preset/task and numeric/config validation boundaries fail cleanly.
     assert!(
         resolve_inference(&coco, Some(InferencePreset::Unknown), InferenceTask::Predict, &Default::default())
             .is_err()
@@ -355,19 +431,98 @@ fn explicit_overrides_win_and_unsupported_combinations_are_handled_clearly() {
         )
         .is_err()
     );
+    for bad_ov in [
+        PresetOverrides { conf: Some(f32::NAN), ..Default::default() },
+        PresetOverrides { iou: Some(f32::INFINITY), ..Default::default() },
+        PresetOverrides { fusion_iou: Some(-0.1), ..Default::default() },
+        PresetOverrides { iou_alpha: Some(1.0), ..Default::default() },
+        PresetOverrides { iou_alpha: Some(f32::NAN), ..Default::default() },
+        PresetOverrides { max_det: Some(0), ..Default::default() },
+        PresetOverrides { imgsz: Some(650), ..Default::default() },
+    ] {
+        assert!(
+            resolve_inference(&coco, Some(InferencePreset::Fast), InferenceTask::Predict, &bad_ov).is_err()
+        );
+    }
 }
 
 #[test]
 fn detector_and_metadata_profiles_agree_across_v1_v2_coco_and_custom() {
+    // 1. Fresh/fine-tuned 80-class COCO-named model without `coco_fit` stays `CustomO2m` (never blindly `CocoO2m`).
     let mut v1 = FoloModel::with_rng(ModelConfig::new("n", 80).unwrap(), &mut Rng::seed(7)).unwrap();
     v1.set_classes(coco_names()).unwrap();
     v1.set_imgsz(640);
-    let d1 = Detector::from(v1);
+    let mut d1 = Detector::from(v1);
+    let p_unmarked = d1.checkpoint_profile();
+    let p_unmarked_meta = CheckpointProfile::from_metadata(&d1.metadata().unwrap());
+    assert_eq!(p_unmarked, p_unmarked_meta);
+    assert!(p_unmarked.is_coco_classes && !p_unmarked.coco_fit && is_coco_classes(d1.classes()));
+    assert_eq!(p_unmarked.tier_for(HeadMode::O2m), CheckpointTier::CustomO2m);
+
+    // 2. Explicit `coco_fit` metadata round-trips through `Detector::metadata()`, `.folo` save/load, and `from_file`,
+    //    while transfer-loading weights into a fresh model never inherits `coco_fit`.
+    d1.set_coco_fit(true);
     let p_det = d1.checkpoint_profile();
-    let p_meta = CheckpointProfile::from_metadata(&d1.metadata().unwrap());
+    let meta_fit = d1.metadata().unwrap();
+    let p_meta = CheckpointProfile::from_metadata(&meta_fit);
     assert_eq!(p_det, p_meta);
-    assert!(p_det.is_coco_classes && is_coco_classes(d1.classes()));
+    assert_eq!(meta_fit.extra.get(COCO_FIT_META_KEY).map(String::as_str), Some("true"));
     assert_eq!(p_det.tier_for(HeadMode::O2m), CheckpointTier::CocoO2m);
+
+    let dir = TestDir::new("presets-coco-fit");
+    let path = dir.path().join("coco_marked.folo");
+    d1.as_v1().unwrap().save(&path).unwrap();
+    let file = ModelFile::open(&path).unwrap();
+    assert_eq!(CheckpointProfile::from_file(&file).tier_for(HeadMode::O2m), CheckpointTier::CocoO2m);
+    let loaded = Detector::from_file(&file, Purpose::Inference).unwrap().0;
+    assert!(
+        loaded.coco_fit() && loaded.checkpoint_profile().tier_for(HeadMode::O2m) == CheckpointTier::CocoO2m
+    );
+
+    let mut fresh = FoloModel::with_rng(ModelConfig::new("n", 80).unwrap(), &mut Rng::seed(8)).unwrap();
+    fresh.set_classes(coco_names()).unwrap();
+    fresh.transfer_from(&file).unwrap();
+    assert!(!fresh.coco_fit());
+    assert_eq!(Detector::from(fresh).checkpoint_profile().tier_for(HeadMode::O2m), CheckpointTier::CustomO2m);
+
+    // Derived export metadata preserves `folo.coco_fit` for verified files, and never grants it to unmarked 80-class files.
+    let mut derived_ok = file.metadata().clone();
+    derived_ok.extra.remove(COCO_FIT_META_KEY);
+    propagate_coco_fit(&file, &mut derived_ok);
+    assert_eq!(derived_ok.extra.get(COCO_FIT_META_KEY).map(String::as_str), Some("true"));
+
+    let mut unmarked_v1 =
+        FoloModel::with_rng(ModelConfig::new("n", 80).unwrap(), &mut Rng::seed(12)).unwrap();
+    unmarked_v1.set_classes(coco_names()).unwrap();
+    let unmarked_path = dir.path().join("custom_80.folo");
+    unmarked_v1.save(&unmarked_path).unwrap();
+    let unmarked_file = ModelFile::open(&unmarked_path).unwrap();
+    let mut derived_custom = unmarked_file.metadata().clone();
+    propagate_coco_fit(&unmarked_file, &mut derived_custom);
+    assert!(!derived_custom.extra.contains_key(COCO_FIT_META_KEY));
+    assert_eq!(
+        CheckpointProfile::from_file(&unmarked_file).tier_for(HeadMode::O2m),
+        CheckpointTier::CustomO2m
+    );
+
+    // 3. Reordered labels or non-3-stride pyramid stay `CustomO2m` even when `folo.coco_fit = "true"` is set.
+    let mut bad_order = coco_names();
+    bad_order.swap(0, 1);
+    let mut meta_reordered =
+        Metadata::new(FileKind::Weights, ModelConfig::new("n", 80).unwrap(), bad_order, 640).unwrap();
+    meta_reordered.extra.insert(COCO_FIT_META_KEY.into(), "true".into());
+    assert_eq!(
+        CheckpointProfile::from_metadata(&meta_reordered).tier_for(HeadMode::O2m),
+        CheckpointTier::CustomO2m
+    );
+
+    let mut meta_4stride =
+        Metadata::new(FileKind::Weights, ModelConfig::new("n", 80).unwrap(), coco_names(), 640).unwrap();
+    meta_4stride.extra.insert(COCO_FIT_META_KEY.into(), "true".into());
+    meta_4stride.config.strides = vec![4, 8, 16, 32];
+    let p_4stride = CheckpointProfile::from_metadata(&meta_4stride);
+    assert_eq!(p_4stride.strides, [0, 0, 0]);
+    assert_eq!(p_4stride.tier_for(HeadMode::O2m), CheckpointTier::CustomO2m);
 
     // Non-COCO 80-class model must NOT match COCO classes.
     let mut custom80: Vec<String> = (0..80).map(|i| format!("part_{i}")).collect();
@@ -387,9 +542,10 @@ fn detector_and_metadata_profiles_agree_across_v1_v2_coco_and_custom() {
         ("folo2", true, true, HeadMode::O2o)
     );
 
-    // Check Metadata -> EffectiveInference wire round-trip.
-    let meta =
+    // Check Metadata (with explicit `folo.coco_fit = "true"`) -> EffectiveInference wire round-trip.
+    let mut meta =
         Metadata::new(FileKind::Weights, ModelConfig::new("s", 80).unwrap(), coco_names(), 640).unwrap();
+    meta.extra.insert(COCO_FIT_META_KEY.into(), "true".into());
     let resolved = resolve_inference(
         &CheckpointProfile::from_metadata(&meta),
         Some(InferencePreset::Accurate),
@@ -402,8 +558,8 @@ fn detector_and_metadata_profiles_agree_across_v1_v2_coco_and_custom() {
         serde_json::from_str(&serde_json::to_string(&api).unwrap()).unwrap();
     assert_eq!(rt, api);
     assert_eq!(
-        (rt.fusion.as_str(), rt.score.as_str(), rt.iou, rt.refine_edges),
-        ("sebf", "dfl-rank", RANK_IOU, true)
+        (rt.fusion.as_str(), rt.score.as_str(), rt.iou, rt.refine_edges, rt.nms_sigma),
+        ("sebf", "dfl-rank", RANK_IOU, true, None)
     );
 }
 
@@ -570,6 +726,40 @@ fn recommend_profile_selects_highest_feasible_distinct_tier_and_honors_override(
     ];
     let r = recommend_profile(meta(), &iou_res, &acc_faster_on_iou, Some(5.0), None).unwrap();
     assert_eq!((r.recommended, r.meets_budget), (InferencePreset::Balanced, Some(false)));
+
+    // Sub-0.05 ms budget serialization must preserve median precision without contradicting `meets_budget: false`.
+    let sub_ms = [
+        mk_samples(InferencePreset::Fast, &[0.010031]),
+        mk_samples(InferencePreset::Balanced, &[0.010040]),
+        mk_samples(InferencePreset::Accurate, &[0.010050]),
+    ];
+    let r = recommend_profile(meta(), &resolved, &sub_ms, Some(0.01002), None).unwrap();
+    assert_eq!(r.meets_budget, Some(false));
+    let wire = serde_json::to_value(&r).unwrap();
+    assert!(wire["presets"][0]["median_ms"].as_f64().unwrap() > 0.01002, "{wire}");
+
+    // Reject missing, NaN, Inf, negative, out-of-order samples, Unknown task, and guard NaN quantile in `percentile`.
+    assert_eq!(percentile(&[10.0, 20.0], f64::NAN), 0.0);
+    let empty_acc = [
+        mk_samples(InferencePreset::Fast, &[10.0]),
+        mk_samples(InferencePreset::Balanced, &[15.0]),
+        PresetTimingSamples::with_capacity(InferencePreset::Accurate, 0),
+    ];
+    assert!(recommend_profile(meta(), &resolved, &empty_acc, Some(5.0), None).is_err());
+
+    for bad_val in [f64::NAN, f64::INFINITY, -0.5] {
+        let bad_acc = [
+            mk_samples(InferencePreset::Fast, &[10.0]),
+            mk_samples(InferencePreset::Balanced, &[15.0]),
+            mk_samples(InferencePreset::Accurate, &[bad_val]),
+        ];
+        assert!(recommend_profile(meta(), &resolved, &bad_acc, Some(25.0), None).is_err(), "{bad_val}");
+    }
+    let swapped = [samples[1].clone(), samples[0].clone(), samples[2].clone()];
+    assert!(recommend_profile(meta(), &resolved, &swapped, Some(25.0), None).is_err());
+    let mut bad_task = meta();
+    bad_task.task = InferenceTask::Unknown;
+    assert!(recommend_profile(bad_task, &resolved, &samples, Some(25.0), None).is_err());
 }
 
 #[test]
@@ -647,9 +837,145 @@ fn profile_predictor_runs_end_to_end_and_restores_predictor_state() {
     assert_eq!(predictor.config(), &initial_cfg);
     assert!(predictor.conf_inclusive());
 
-    // Reject invalid profile configs upfront without mutating predictor.
-    let bad = ProfileConfig { budget_ms: Some(-1.0), ..Default::default() };
-    assert!(profile_predictor(&mut pred_v2, None, &bad).is_err());
+    // Reject invalid profile configs and malformed probe images upfront without mutating predictor state.
+    let mut pcc = BTreeMap::new();
+    pcc.insert(0, 0.33);
+    predictor.set_per_class_conf(Some(pcc.clone())).unwrap();
+    predictor.set_detailed_timing(true);
+    predictor.set_multi_label(true);
+    let bad_img = Image { width: 64, height: 48, data: Vec::new() };
+    assert!(profile_predictor(&mut predictor, Some(&[bad_img]), &ProfileConfig::default()).is_err());
+    assert_eq!(
+        (
+            predictor.config(),
+            predictor.per_class_conf(),
+            predictor.conf_inclusive(),
+            predictor.multi_label(),
+            predictor.detailed_timing()
+        ),
+        (&initial_cfg, Some(&pcc), true, true, true)
+    );
+
+    // `Val` with `imgsz > 8192` passes `resolve_all_presets` but must be rejected upfront before mutating predictor.
+    let huge_val = ProfileConfig {
+        task: InferenceTask::Val,
+        overrides: PresetOverrides { imgsz: Some(8224), ..Default::default() },
+        ..Default::default()
+    };
+    assert!(profile_predictor(&mut predictor, None, &huge_val).is_err());
+    assert_eq!(
+        (
+            predictor.config(),
+            predictor.per_class_conf(),
+            predictor.detailed_timing(),
+            predictor.multi_label()
+        ),
+        (&initial_cfg, Some(&pcc), true, true)
+    );
+
+    // Successful run with `head` override, `per_class_conf`, and `detailed_timing = true` restores every field.
+    pred_v2.set_per_class_conf(Some(pcc.clone())).unwrap();
+    pred_v2.set_detailed_timing(true);
+    let o2o_cfg = pred_v2.config().clone();
+    let head_ov_report = profile_predictor(
+        &mut pred_v2,
+        Some(&[synthetic_probe_image(64, 48)]),
+        &ProfileConfig {
+            warmup: Some(1),
+            repeats: Some(1),
+            overrides: PresetOverrides { imgsz: Some(64), head: Some(HeadMode::O2m), ..Default::default() },
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(head_ov_report.presets.iter().all(|e| e.effective.head == "o2m"));
+    assert_eq!(
+        (
+            pred_v2.config(),
+            pred_v2.detector().head_mode(),
+            pred_v2.per_class_conf(),
+            pred_v2.detailed_timing()
+        ),
+        (&o2o_cfg, HeadMode::O2o, Some(&pcc), true)
+    );
+
+    // `profile_detector` honors explicit `overrides.imgsz` even if checkpoint metadata has non-multiple-of-32 `imgsz = 650`.
+    let mut bad_imgsz_det = Detector::from(fused_v1("n", 3, HeadMode::O2m, 17, false));
+    bad_imgsz_det.set_imgsz(650);
+    let det_rep = profile_detector(
+        bad_imgsz_det,
+        Precision::F32,
+        Some(&[synthetic_probe_image(64, 48)]),
+        &ProfileConfig {
+            warmup: Some(1),
+            repeats: Some(1),
+            overrides: PresetOverrides { imgsz: Some(64), ..Default::default() },
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(det_rep.presets.iter().all(|e| e.effective.imgsz == 64));
+
+    // Public `Predictor::from_resolved` and `apply_resolved` carry `multi_label` into predictor execution.
+    // At 32x32 there are 4*4 + 2*2 + 1*1 = 21 anchors; with 2 classes, conf=0, iou=1, single-label emits <= 21
+    // detections while multi-label emits > 21 (up to 42) detections from the exact same model and image.
+    let mut det_ml = Detector::from(fused_v1("n", 2, HeadMode::O2m, 19, false));
+    det_ml.set_imgsz(32);
+    let probe32 = synthetic_probe_image(32, 32);
+    let ml_res = resolve_inference(
+        &det_ml.checkpoint_profile(),
+        Some(InferencePreset::Fast),
+        InferenceTask::Predict,
+        &PresetOverrides {
+            imgsz: Some(32),
+            conf: Some(0.0),
+            iou: Some(1.0),
+            max_det: Some(100),
+            multi_label: Some(true),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut pred_ml = Predictor::from_resolved(det_ml, &ml_res).unwrap();
+    assert!(pred_ml.multi_label());
+    let ml_count = pred_ml.predict(&probe32).unwrap().detections.len();
+    let sl_res = resolve_inference(
+        &pred_ml.detector().checkpoint_profile(),
+        Some(InferencePreset::Balanced),
+        InferenceTask::Predict,
+        &PresetOverrides {
+            imgsz: Some(32),
+            conf: Some(0.0),
+            iou: Some(1.0),
+            max_det: Some(100),
+            multi_label: Some(false),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    pred_ml.apply_resolved(&sl_res).unwrap();
+    let sl_count = pred_ml.predict(&probe32).unwrap().detections.len();
+    assert!(!pred_ml.multi_label() && pred_ml.config().fusion == BoxFusion::Sebf);
+    assert!(
+        ml_count > 21 && sl_count <= 21,
+        "expected multi_label ({ml_count}) > 21 >= single_label ({sl_count})"
+    );
+
+    // ProfileConfig validation boundaries.
+    for bad in [
+        ProfileConfig { budget_ms: Some(-1.0), ..Default::default() },
+        ProfileConfig { budget_ms: Some(0.0), ..Default::default() },
+        ProfileConfig { budget_ms: Some(f64::NAN), ..Default::default() },
+        ProfileConfig { budget_ms: Some(f64::INFINITY), ..Default::default() },
+        ProfileConfig { warmup: Some(MAX_PROFILE_WARMUP + 1), ..Default::default() },
+        ProfileConfig { repeats: Some(0), ..Default::default() },
+        ProfileConfig {
+            overrides: PresetOverrides { multi_view: MultiViewMode::Tta, ..Default::default() },
+            ..Default::default()
+        },
+    ] {
+        assert!(profile_predictor(&mut pred_v2, None, &bad).is_err(), "{bad:?}");
+    }
     let empty: [Image; 0] = [];
     assert!(profile_predictor(&mut pred_v2, Some(&empty), &ProfileConfig::default()).is_err());
 }

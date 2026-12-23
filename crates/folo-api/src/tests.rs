@@ -136,16 +136,46 @@ fn inference_preset_and_profile_wire_compatibility() {
             eff.task,
             eff.multi_label,
             eff.nms_kind.as_str(),
+            eff.nms_sigma,
             eff.refine_edges,
             eff.fusion_iou,
             eff.iou_alpha
         ),
-        (None, InferenceTask::Predict, false, "standard", false, 0.75, 0.5)
+        (None, InferenceTask::Predict, false, "standard", None, false, 0.75, 0.5)
     );
     let eff_v = serde_json::to_value(&eff).unwrap();
-    for k in ["preset", "overrides", "notes"] {
+    for k in ["preset", "nms_sigma", "overrides", "notes"] {
         assert!(eff_v.get(k).is_none(), "optional `{k}` should be omitted when empty");
     }
+
+    let mut eff_gauss = eff.clone();
+    eff_gauss.nms_kind = "soft_gaussian".into();
+    eff_gauss.nms_sigma = Some(0.4);
+    let eff_gauss_rt: EffectiveInference =
+        serde_json::from_str(&serde_json::to_string(&eff_gauss).unwrap()).unwrap();
+    assert_eq!(eff_gauss_rt.nms_sigma, Some(0.4));
+
+    // Sub-0.05 ms profile latencies must preserve comparison precision so wire `median_ms` never contradicts `meets_budget`.
+    let sub_ms_entry = PresetProfileEntry {
+        preset: InferencePreset::Fast,
+        effective: eff,
+        median_ms: 0.010031,
+        p90_ms: 0.010045,
+        p95_ms: 0.010052,
+        min_ms: 0.010012,
+        max_ms: 0.010064,
+        preprocess_ms: 0.001015,
+        inference_ms: 0.008011,
+        postprocess_ms: 0.001005,
+        mean_detections: 0.0,
+        meets_budget: Some(false),
+    };
+    let entry_v = serde_json::to_value(&sub_ms_entry).unwrap();
+    assert!(
+        entry_v["median_ms"].as_f64().unwrap() > 0.01002,
+        "serialized median_ms must not round down below budget 0.01002: {entry_v}"
+    );
+    assert_eq!(entry_v["meets_budget"], json!(false));
 
     let req: InferenceProfileRequest = serde_json::from_str("{}").unwrap();
     assert_eq!(req, InferenceProfileRequest::default());
@@ -167,17 +197,20 @@ fn inference_preset_and_profile_wire_compatibility() {
 #[cfg(feature = "schema")]
 #[test]
 fn schema_leaves_unknown_out() {
-    for s in [
-        schemars::schema_for!(Optimizer),
-        schemars::schema_for!(ResolvedOptimizer),
-        schemars::schema_for!(InferencePreset),
-        schemars::schema_for!(InferenceTask),
+    for (s, expected) in [
+        (schemars::schema_for!(Optimizer), "musgd"),
+        (schemars::schema_for!(ResolvedOptimizer), "musgd"),
+        (schemars::schema_for!(InferencePreset), "balanced"),
+        (schemars::schema_for!(InferenceTask), "predict"),
     ] {
         let v = serde_json::to_value(&s).unwrap().to_string();
-        assert!(!v.contains("unknown"), "{v}");
+        assert!(v.contains(expected) && !v.contains("unknown"), "{v}");
     }
     let eff_s = serde_json::to_value(schemars::schema_for!(EffectiveInference)).unwrap().to_string();
-    assert!(eff_s.contains("refine_edges") && eff_s.contains("checkpoint_profile"), "{eff_s}");
+    assert!(
+        eff_s.contains("refine_edges") && eff_s.contains("checkpoint_profile") && eff_s.contains("nms_sigma"),
+        "{eff_s}"
+    );
     let prof_s = serde_json::to_value(schemars::schema_for!(InferenceProfileReport)).unwrap().to_string();
     assert!(prof_s.contains("recommended") && prof_s.contains("meets_budget"), "{prof_s}");
 }

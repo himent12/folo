@@ -230,6 +230,8 @@ impl Detector {
         pub fn classes(&self) -> &[String];
         /// Default image size (`folo.imgsz`).
         pub fn imgsz(&self) -> u32;
+        /// Whether this checkpoint is recognized as COCO-fitted (`folo.coco_fit = "true"` or published COCO release).
+        pub fn coco_fit(&self) -> bool;
         /// Detection head strides (`[8, 16, 32]`).
         pub fn strides(&self) -> [u32; 3];
         /// Whether the model has the one-to-one head branch.
@@ -266,6 +268,8 @@ impl Detector {
         pub fn set_classes(&mut self, classes: Vec<String>) -> Result<()>;
         /// Set default image size (`folo.imgsz`).
         pub fn set_imgsz(&mut self, imgsz: u32);
+        /// Set whether COCO-fitted post-processing (`dfl-rank`, `refine_edges`) applies to this detector.
+        pub fn set_coco_fit(&mut self, coco_fit: bool);
         /// Set active evaluation head mode.
         pub fn set_head_mode(&mut self, mode: HeadMode) -> Result<()>;
         /// Move weights and buffers to `device` in place.

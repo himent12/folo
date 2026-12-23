@@ -74,7 +74,7 @@ pub(crate) fn validate_nms_rules(nms_kind: NmsKind, score: ScoreRule, fusion: Bo
 }
 
 impl PredictConfig {
-    pub(super) fn validate(&self) -> Result<()> {
+    pub(crate) fn validate(&self) -> Result<()> {
         if self.imgsz == 0 || !self.imgsz.is_multiple_of(32) || self.imgsz > 8192 {
             return Err(Error::Config(format!(
                 "imgsz must be a multiple of 32 in 32..=8192, got {}",

@@ -9,7 +9,7 @@ use std::str::FromStr;
 
 use serde::{Deserialize, Serialize};
 
-use crate::{ImageSize, json};
+use crate::ImageSize;
 
 /// [`crate::SystemResponse::features`]: `POST /api/predict` and `POST /api/val` accept `preset`,
 /// `refine_edges`, and return `effective` inference settings.
@@ -117,6 +117,8 @@ api_structs! {
         pub score: String => "Active post-NMS score rule (`none`, `dfl-loop`, `dfl-rank`, ...).",
         #[serde(default = "default_nms_kind_str")]
         pub nms_kind: String => "Active NMS suppression rule (`standard`, `diou`, `soft_linear`, `soft_gaussian`, `matrix_linear`, `matrix_gaussian`).",
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub nms_sigma: Option<f32> => "Gaussian decay sigma when `nms_kind` is `soft_gaussian` or `matrix_gaussian` (`null` / omitted otherwise).",
         #[serde(default = "default_iou_alpha")]
         pub iou_alpha: f32 => "FOLO v2 localization-quality fusion exponent.",
         #[serde(default)]
@@ -132,22 +134,14 @@ api_structs! {
     PresetProfileEntry {
         pub preset: InferencePreset => "The profiled preset (`fast`, `balanced`, or `accurate`).",
         pub effective: EffectiveInference => "Effective inference settings executed for this preset on this checkpoint.",
-        #[serde(serialize_with = "json::serialize_ms")]
-        pub median_ms: f64 => "Median end-to-end latency per image in milliseconds.",
-        #[serde(serialize_with = "json::serialize_ms")]
+        pub median_ms: f64 => "Median end-to-end latency per image in milliseconds (unrounded to preserve exact `meets_budget` comparison precision).",
         pub p90_ms: f64 => "90th-percentile end-to-end latency per image in milliseconds.",
-        #[serde(serialize_with = "json::serialize_ms")]
         pub p95_ms: f64 => "95th-percentile end-to-end latency per image in milliseconds.",
-        #[serde(serialize_with = "json::serialize_ms")]
         pub min_ms: f64 => "Minimum observed latency per image in milliseconds.",
-        #[serde(serialize_with = "json::serialize_ms")]
         pub max_ms: f64 => "Maximum observed latency per image in milliseconds.",
-        #[serde(serialize_with = "json::serialize_ms")]
-        pub preprocess_ms: f64 => "Median preprocess latency in milliseconds.",
-        #[serde(serialize_with = "json::serialize_ms")]
-        pub inference_ms: f64 => "Median forward/inference latency in milliseconds.",
-        #[serde(serialize_with = "json::serialize_ms")]
-        pub postprocess_ms: f64 => "Median postprocess latency (including optional edge refinement) in milliseconds.",
+        pub preprocess_ms: f64 => "Median preprocess stage latency in milliseconds (measured without extra mid-pass GPU sync barriers).",
+        pub inference_ms: f64 => "Median forward/inference stage latency in milliseconds (on unsynchronized GPU paths, queued device work may surface in `postprocess_ms` readback).",
+        pub postprocess_ms: f64 => "Median postprocess stage latency (including GPU readback and optional edge refinement) in milliseconds.",
         #[serde(default)]
         pub mean_detections: f64 => "Mean detections emitted per profiled image.",
         #[serde(default, skip_serializing_if = "Option::is_none")]

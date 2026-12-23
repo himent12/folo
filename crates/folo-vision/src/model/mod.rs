@@ -228,6 +228,7 @@ pub struct FoloModel {
     config: ModelConfig,
     classes: Vec<String>,
     imgsz: u32,
+    coco_fit: bool,
     mode: Mode,
     fused: bool,
     head_mode: HeadMode,
@@ -300,6 +301,7 @@ impl FoloModel {
             config,
             classes,
             imgsz: 640,
+            coco_fit: false,
             mode: Mode::new(),
             fused: false,
             head_mode,
@@ -341,6 +343,7 @@ impl FoloModel {
         let mut clone = Self::new(self.config.clone())?;
         clone.set_classes(self.classes.clone())?;
         clone.set_imgsz(self.imgsz);
+        clone.set_coco_fit(self.coco_fit);
         clone.set_head_mode(self.head_mode)?;
         if self.fused {
             clone.fuse()?;
@@ -602,6 +605,16 @@ macro_rules! impl_detector_common {
             /// Set the image size recorded in weight files (`folo.imgsz`).
             pub fn set_imgsz(&mut self, imgsz: u32) {
                 self.imgsz = imgsz;
+            }
+
+            /// True when this detector comes from a known published COCO checkpoint or carries `folo.coco_fit = "true"`.
+            pub fn coco_fit(&self) -> bool {
+                self.coco_fit
+            }
+
+            /// Mark whether COCO-fitted post-processing (`dfl-rank`, `refine_edges`) applies to this detector.
+            pub fn set_coco_fit(&mut self, coco_fit: bool) {
+                self.coco_fit = coco_fit;
             }
 
             /// Anchors for an `h × w` input (MODEL.md §6.2).

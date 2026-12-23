@@ -322,6 +322,7 @@ pub struct FoloV2Model {
     config: FoloV2Config,
     classes: Vec<String>,
     imgsz: u32,
+    coco_fit: bool,
     mode: Mode,
     fused: bool,
     head_mode: HeadMode,
@@ -421,6 +422,7 @@ impl FoloV2Model {
             config,
             classes,
             imgsz: 640,
+            coco_fit: false,
             mode: Mode::new(),
             fused: false,
             head_mode,
@@ -455,6 +457,7 @@ impl FoloV2Model {
         let mut clone = FoloV2Model::new(self.config.clone())?;
         clone.classes = self.classes.clone();
         clone.imgsz = self.imgsz;
+        clone.coco_fit = self.coco_fit;
         clone.head_mode = self.head_mode;
         clone.head.o2o_detach = self.head.o2o_detach;
         if self.fused {

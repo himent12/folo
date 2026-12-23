@@ -557,26 +557,36 @@ checkpoint-aware resolver (`resolve_inference`):
   `InferenceTask::Val` defaults to `conf = 0.001`, square `rect = false`, multi-label. Presets never conflate prediction
   and validation confidence or square vs rectangular canvas policies.
 - **Checkpoint-aware resolution (`CheckpointProfile`, `CheckpointTier`):**
+  - `CocoO2m` eligibility requires BOTH a known published COCO checkpoint digest (`PUBLISHED_COCO_SHA256` via
+    `CheckpointProfile::from_file` / `Detector::open`) or explicit `folo.coco_fit = "true"` compatibility metadata AND
+    canonical COCO compatibility checks (ordered 80 COCO labels, `reg_max = 16`, strides `[8, 16, 32]`, 3 channels, no
+    `iou_head`). Custom checkpoints fine-tuned on new data while retaining the 80 COCO class names therefore safely stay
+    in `CustomO2m` instead of silently inheriting COCO-fitted post-processing.
   - `fast`: lowest latency (`fusion = none`, `score = none`, `iou = 0.70`, `refine_edges = false`, or NMS-free `o2o`
     top-k). Reproduces legacy plain post-processing (`docs/BENCHMARKS.md`: Nano 38.93 / Small 44.67 COCO AP).
-  - `balanced`: checkpoint-aware default recommendation. Enables `sebf` + `dfl-rank` at `iou = 0.78` on compatible COCO
-    `o2m` checkpoints (`reg_max = 16`, strides `[8, 16, 32]`, 3 channels, no `iou_head`, matching `docs/BENCHMARKS.md`'s
-    Nano 40.14 / Small 45.58 AP); uses model-free `sebf` at `iou = 0.70` (preserving raw score calibration) on custom
-    non-COCO `o2m` and `iou_head` checkpoints; keeps NMS-free top-k on `o2o` checkpoints.
-  - `accurate`: adds single-pass RGB edge refinement (`refine_edges = true`) on compatible COCO `o2m` checkpoints
+  - `balanced`: checkpoint-aware default recommendation. Enables `sebf` + `dfl-rank` at `iou = 0.78` on verified
+    `CocoO2m` checkpoints (matching `docs/BENCHMARKS.md`'s Nano 40.14 / Small 45.58 AP); uses model-free `sebf` at
+    `iou = 0.70` (preserving raw score calibration) on `CustomO2m` and `IouHeadO2m` checkpoints; keeps NMS-free top-k on
+    `O2o` checkpoints.
+  - `accurate`: adds single-pass RGB edge refinement (`refine_edges = true`) on verified `CocoO2m` checkpoints
     (matching `docs/BENCHMARKS.md`'s Nano 40.36 / Small 45.73 AP) and analytical `sebf` + `dfl-loop` (`iou = 0.78`) on
-    custom non-COCO `o2m` checkpoints without blindly applying COCO-fitted `dfl-rank` or `refine_edges` to incompatible
-    heads or custom models.
+    `CustomO2m` checkpoints without blindly applying COCO-fitted `dfl-rank` or `refine_edges` to incompatible heads or
+    custom models.
+  - Public callers apply resolved settings (including `multi_label` and `nms_sigma` reporting on `EffectiveInference`)
+    via `Predictor::from_resolved`, `Predictor::from_resolved_with_precision`, or `Predictor::apply_resolved`.
 - **Overrides & unsupported combinations:** Explicit `PresetOverrides` always win and are recorded in
   `EffectiveInference::overrides`. Multi-view modes (`tile`, `tta`, `paired`, `pyramid`) gracefully skip auto-enabled
   `refine_edges` with a note on `accurate`, while rejecting explicit `refine_edges = true` combined with multi-view or
   non-RGB models. Soft/Matrix NMS overrides clear preset-supplied cluster fusion/rescoring cleanly while rejecting
   explicit conflicts.
-- **Automatic device profiling (`profile_predictor` / `recommend_profile`):** Warms up each distinct preset config on
-  the live model and device (including GPU shaders and `ForwardPlans`), runs interleaved rotating rounds across `fast`,
-  `balanced`, and `accurate` using user-supplied probe images or a deterministic high-contrast synthetic probe
-  (`synthetic_probe_image`), computes median/p90/p95/min/max and stage timings, recommends the highest-quality distinct
-  preset whose median meets `budget_ms` (or reports `meets_budget = false` when even `fast` exceeds budget), and honors
+- **Automatic device profiling (`profile_predictor` / `recommend_profile`):** Validates inputs upfront, standardizes
+  `detailed_timing = false` (restoring every predictor setting via an RAII guard on exit or panic) so wall-time budget
+  measurements reflect real throughput without mid-pass GPU sync barriers (on unsynchronized GPU paths, queued forward
+  work may surface in `postprocess_ms` readback), warms up each distinct preset config on the live model and device
+  (including GPU shaders and `ForwardPlans`), runs interleaved rotating rounds across `fast`, `balanced`, and `accurate`
+  using user-supplied probe images or a deterministic high-contrast synthetic probe (`synthetic_probe_image`), computes
+  unrounded median/p90/p95/min/max and stage timings, recommends the highest-quality distinct preset whose median meets
+  `budget_ms` (or the fastest measured distinct tier with `meets_budget = false` when no tier meets budget), and honors
   explicit `override_preset` while preserving the underlying `recommended` preset.
 
 ## ONNX export

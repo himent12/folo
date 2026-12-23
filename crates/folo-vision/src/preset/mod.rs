@@ -16,7 +16,10 @@ pub use folo_api::{
     InferenceProfileReport, InferenceProfileRequest, InferenceTask, PresetProfileEntry,
 };
 
-pub use coco::{COCO_CLASSES, is_coco_classes};
+pub use coco::{
+    COCO_CLASSES, COCO_FIT_META_KEY, PUBLISHED_COCO_SHA256, file_has_coco_fit, is_coco_classes,
+    is_published_coco_sha256, metadata_coco_fit, propagate_coco_fit,
+};
 pub use profile::{
     DEFAULT_CPU_REPEATS, DEFAULT_CPU_WARMUP, DEFAULT_GPU_REPEATS, DEFAULT_GPU_WARMUP, DEFAULT_PROBE_SIZE,
     MAX_PROFILE_REPEATS, MAX_PROFILE_WARMUP, PresetTimingSamples, ProfileConfig, ProfileMeta, percentile,

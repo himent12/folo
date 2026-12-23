@@ -292,6 +292,11 @@ impl FoloFile {
         &self.meta
     }
 
+    /// Raw bytes of the opened `.folo` container (for integrity or known-checkpoint digest checks).
+    pub fn raw_bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+
     /// The file's task (`TaskKind::Detect` for detection models).
     pub fn task(&self) -> TaskKind {
         self.meta.task()
@@ -560,6 +565,8 @@ impl ModelFile {
     delegate_folo! {
         /// Parsed checkpoint contracts (`None` for a weights file).
         pub fn checkpoint(&self) -> Option<&CheckpointMeta>;
+        /// Raw bytes of the opened `.folo` container.
+        pub fn raw_bytes(&self) -> &[u8];
         /// Warnings from opening (ignored reserved tensors).
         pub fn warnings(&self) -> &[String];
         /// Logical tensors in header order. Packed tensors retain their physical byte offsets.

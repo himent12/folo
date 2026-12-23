@@ -19,6 +19,7 @@ pub(crate) trait ModelIo: Module + Sized {
     fn io_to_device(&mut self, device: Device) -> Result<()>;
     fn io_load(&self, file: &ModelFile, opts: LoadOptions) -> Result<LoadReport>;
     fn io_set_int8(&mut self, cal: Option<quant::Calibration>) -> Result<()>;
+    fn io_set_coco_fit(&mut self, coco_fit: bool);
 }
 
 pub(crate) fn build_metadata(
@@ -27,10 +28,14 @@ pub(crate) fn build_metadata(
     classes: Vec<String>,
     imgsz: u32,
     fused: bool,
+    coco_fit: bool,
     cal: Option<&quant::Calibration>,
 ) -> Result<Metadata> {
     let mut m = Metadata::new(FileKind::Weights, config, classes, imgsz)?;
     m.fused = fused;
+    if coco_fit {
+        m.extra.insert(crate::preset::COCO_FIT_META_KEY.into(), "true".into());
+    }
     if let Some(cal) = cal {
         let matches = match cal.weights.as_deref() {
             Some(want) => quant::fingerprint_module(module)? == want,
@@ -52,6 +57,7 @@ pub(crate) fn load_from_file<M: ModelIo>(file: &ModelFile, purpose: Purpose) -> 
     let report = model.io_load(file, LoadOptions::strict(purpose))?;
     if purpose == Purpose::Inference {
         model.eval();
+        model.io_set_coco_fit(crate::preset::file_has_coco_fit(file));
     }
     Ok((model, report))
 }
@@ -67,6 +73,7 @@ pub(crate) fn load_for_inference<M: ModelIo>(file: &ModelFile, device: Device, d
         model.io_to_dtype(DType::F16)?;
         model.io_to_device(device)?;
         model.io_load(file, LoadOptions::strict(Purpose::Inference))?;
+        model.io_set_coco_fit(crate::preset::file_has_coco_fit(file));
         return Ok(model);
     }
     // Fused and converted on the CPU, then uploaded once (fusing on the device would read every block back).
@@ -157,6 +164,9 @@ macro_rules! impl_model_io {
             }
             fn io_set_int8(&mut self, cal: Option<crate::model::quant::Calibration>) -> folo_nn::Result<()> {
                 self.set_int8(cal)
+            }
+            fn io_set_coco_fit(&mut self, coco_fit: bool) {
+                self.set_coco_fit(coco_fit);
             }
         }
 
@@ -298,7 +308,15 @@ impl FoloModel {
     /// The metadata of a weights file of this model (`folo.arch`, `folo.config`, `folo.classes`, `folo.imgsz`,
     /// `folo.fused`, and `folo.quant` when an int8 plan is active).
     pub fn metadata(&self) -> Result<Metadata> {
-        build_metadata(self, self.config.clone(), self.classes.clone(), self.imgsz, self.fused, self.int8())
+        build_metadata(
+            self,
+            self.config.clone(),
+            self.classes.clone(),
+            self.imgsz,
+            self.fused,
+            self.coco_fit,
+            self.int8(),
+        )
     }
 
     /// `folo export` from memory: fuse Conv+BN in `F32` (unless already fused), cast to `dtype` and write a

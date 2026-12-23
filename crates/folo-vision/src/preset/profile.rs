@@ -201,7 +201,7 @@ pub fn synthetic_probe_image(width: u32, height: u32) -> Image {
 
 /// Linearly interpolated percentile `p` (`0.0..=1.0`) of a finite sample slice.
 pub fn percentile(values: &[f64], p: f64) -> f64 {
-    if values.is_empty() {
+    if values.is_empty() || !p.is_finite() {
         return 0.0;
     }
     let mut sorted: Vec<f64> = values.iter().copied().filter(|v| v.is_finite()).collect();
@@ -275,6 +275,27 @@ fn format_budget_ms(budget: f64) -> String {
     }
 }
 
+fn validate_timing_slice(
+    preset: InferencePreset,
+    field: &str,
+    values: &[f64],
+    require_non_empty: bool,
+) -> Result<()> {
+    if require_non_empty && values.is_empty() {
+        return Err(Error::Config(format!(
+            "recommend_profile: preset `{preset}` has no `{field}` timing samples"
+        )));
+    }
+    for &v in values {
+        if !v.is_finite() || v < 0.0 {
+            return Err(Error::Config(format!(
+                "recommend_profile: preset `{preset}` `{field}` contains invalid timing sample {v} (must be finite and >= 0)"
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Build an [`InferenceProfileReport`] and choose the recommended preset from measured samples.
 ///
 /// Pure function shared by native (`profile_predictor`) and browser WASM (`folo-wasm`) profilers so
@@ -294,6 +315,27 @@ pub fn recommend_profile(
     }
     if override_preset == Some(InferencePreset::Unknown) {
         return Err(Error::Config("unknown override_preset (expected fast, balanced, or accurate)".into()));
+    }
+    if meta.task == InferenceTask::Unknown {
+        return Err(Error::Config("unknown inference task (expected predict or val)".into()));
+    }
+    for (idx, &want) in InferencePreset::ALL.iter().enumerate() {
+        if samples[idx].preset != want {
+            return Err(Error::Config(format!(
+                "recommend_profile: samples[{idx}] preset must be `{want}`, got `{}`",
+                samples[idx].preset
+            )));
+        }
+        if resolved[idx].preset.is_some_and(|p| p != want) {
+            return Err(Error::Config(format!(
+                "recommend_profile: resolved[{idx}] preset must be `{want}`, got `{}`",
+                resolved[idx].preset.unwrap()
+            )));
+        }
+        validate_timing_slice(want, "total_ms", &samples[idx].total_ms, true)?;
+        validate_timing_slice(want, "preprocess_ms", &samples[idx].preprocess_ms, false)?;
+        validate_timing_slice(want, "inference_ms", &samples[idx].inference_ms, false)?;
+        validate_timing_slice(want, "postprocess_ms", &samples[idx].postprocess_ms, false)?;
     }
 
     let entries = [
@@ -435,11 +477,58 @@ pub(crate) fn predictor_precision_name(predictor: &Predictor) -> &'static str {
     if predictor.detector().int8().is_some() { "int8" } else { predictor.precision().as_str() }
 }
 
+/// RAII guard restoring every mutable [`Predictor`] setting on normal return, error, or panic.
+struct PredictorStateGuard<'a> {
+    predictor: &'a mut Predictor,
+    saved_cfg: crate::predict::PredictConfig,
+    saved_pcc: Option<std::collections::BTreeMap<u32, f32>>,
+    saved_inc: bool,
+    saved_multi_label: bool,
+    saved_detailed_timing: bool,
+    saved_head: crate::model::HeadMode,
+}
+
+impl<'a> PredictorStateGuard<'a> {
+    fn new(predictor: &'a mut Predictor) -> Self {
+        let saved_cfg = predictor.config().clone();
+        let saved_pcc = predictor.per_class_conf().cloned();
+        let saved_inc = predictor.conf_inclusive();
+        let saved_multi_label = predictor.multi_label();
+        let saved_detailed_timing = predictor.detailed_timing();
+        let saved_head = predictor.detector().head_mode();
+        Self {
+            predictor,
+            saved_cfg,
+            saved_pcc,
+            saved_inc,
+            saved_multi_label,
+            saved_detailed_timing,
+            saved_head,
+        }
+    }
+}
+
+impl Drop for PredictorStateGuard<'_> {
+    fn drop(&mut self) {
+        let mut head_restore = self.saved_cfg.clone();
+        head_restore.head = Some(self.saved_head);
+        let _ = self.predictor.set_config(head_restore);
+        let _ = self.predictor.set_config(self.saved_cfg.clone());
+        let _ = self.predictor.set_per_class_conf(self.saved_pcc.clone());
+        self.predictor.set_conf_inclusive(self.saved_inc);
+        self.predictor.set_multi_label(self.saved_multi_label);
+        self.predictor.set_detailed_timing(self.saved_detailed_timing);
+    }
+}
+
 /// Profile `fast`, `balanced`, and `accurate` presets directly on `predictor`'s live device and weights.
 ///
-/// Restores `predictor`'s original configuration on every exit path. Runs warmup passes for each
-/// distinct preset config so GPU shaders and `ForwardPlans` are warm, then executes `repeats`
-/// interleaved rounds (rotating preset order per round) to reduce drift and shared-machine bias.
+/// Restores `predictor`'s original configuration on every exit path (including errors and panics).
+/// Standardizes `detailed_timing = false` during profiling so wall-time budget measurements are
+/// unaffected by artificial mid-pass GPU sync barriers (on unsynchronized GPU paths, queued forward
+/// work may therefore surface in `postprocess_ms` readback). Runs warmup passes for each distinct
+/// preset config so GPU shaders and `ForwardPlans` are warm, then executes `repeats` interleaved
+/// rounds (rotating preset order per round) to reduce drift and shared-machine bias.
 pub fn profile_predictor(
     predictor: &mut Predictor,
     probe_images: Option<&[Image]>,
@@ -456,11 +545,25 @@ pub fn profile_predictor(
                     "profile_predictor: probe image must have positive dimensions".into(),
                 ));
             }
+            let expected =
+                (img.width as usize).checked_mul(img.height as usize).and_then(|n| n.checked_mul(3));
+            if expected != Some(img.data.len()) {
+                return Err(Error::Config(format!(
+                    "profile_predictor: probe image {}x{} expects {:?} RGB bytes, got {}",
+                    img.width,
+                    img.height,
+                    expected,
+                    img.data.len()
+                )));
+            }
         }
     }
 
     let profile = CheckpointProfile::from_detector(predictor.detector());
     let resolved = resolve_all_presets(&profile, cfg.task, &cfg.overrides)?;
+    for r in &resolved {
+        r.predict_config().validate()?;
+    }
     let (warmup, repeats) = cfg.counts(!predictor.device().is_cpu());
 
     let synthetic;
@@ -473,18 +576,13 @@ pub fn profile_predictor(
     };
     let probe_size = [images[0].width, images[0].height];
 
-    // Snapshot predictor state and restore even on error.
-    let saved_cfg = predictor.config().clone();
-    let saved_pcc = predictor.per_class_conf().cloned();
-    let saved_inc = predictor.conf_inclusive();
-    let saved_multi_label = predictor.multi_label();
-    let saved_head = predictor.detector().head_mode();
-    let run_res = (|| -> Result<[PresetTimingSamples; 3]> {
+    let samples = {
+        let guard = PredictorStateGuard::new(predictor);
+        let predictor = &mut *guard.predictor;
         predictor.set_per_class_conf(None)?;
         predictor.set_conf_inclusive(false);
+        predictor.set_detailed_timing(false);
 
-        let configs =
-            [resolved[0].predict_config(), resolved[1].predict_config(), resolved[2].predict_config()];
         // Map each preset slot to its canonical execution slot so presets resolving to identical
         // runtime configs share warmup and measurements without noisy discrepancies or redundant work.
         let mut canonical = [0usize; 3];
@@ -500,8 +598,7 @@ pub fn profile_predictor(
 
         // Warmup each distinct preset configuration (compiling GPU shaders & recording ForwardPlans).
         for &idx in &distinct {
-            predictor.set_config(configs[idx].clone())?;
-            predictor.set_multi_label(resolved[idx].multi_label);
+            predictor.apply_resolved(&resolved[idx])?;
             for w in 0..warmup {
                 let img = &images[w % images.len()];
                 let _ = predictor.predict_with_edges(img, resolved[idx].refine_edges)?;
@@ -519,8 +616,7 @@ pub fn profile_predictor(
             let img = &images[round % images.len()];
             for offset in 0..n_distinct {
                 let idx = distinct[(round + offset) % n_distinct];
-                predictor.set_config(configs[idx].clone())?;
-                predictor.set_multi_label(resolved[idx].multi_label);
+                predictor.apply_resolved(&resolved[idx])?;
                 let t0 = Instant::now();
                 let pred = predictor.predict_with_edges(img, resolved[idx].refine_edges)?;
                 let wall_ms = t0.elapsed().as_secs_f64() * 1e3;
@@ -546,20 +642,9 @@ pub fn profile_predictor(
                 };
             }
         }
-        Ok(samples)
-    })();
+        samples
+    };
 
-    // Always restore original predictor configuration (preserving `head: None` when originally unset)
-    // as well as the underlying detector's active head mode.
-    let mut head_restore = saved_cfg.clone();
-    head_restore.head = Some(saved_head);
-    let _ = predictor.set_config(head_restore);
-    let _ = predictor.set_config(saved_cfg);
-    let _ = predictor.set_per_class_conf(saved_pcc);
-    predictor.set_conf_inclusive(saved_inc);
-    predictor.set_multi_label(saved_multi_label);
-
-    let samples = run_res?;
     let meta = ProfileMeta {
         model_id: cfg.model_id.clone(),
         arch: predictor.arch(),
@@ -582,7 +667,10 @@ pub fn profile_detector(
     cfg: &ProfileConfig,
 ) -> Result<InferenceProfileReport> {
     cfg.validate()?;
-    let base = crate::predict::PredictConfig { imgsz: detector.imgsz(), ..Default::default() };
+    let base = crate::predict::PredictConfig {
+        imgsz: cfg.overrides.imgsz.unwrap_or_else(|| detector.imgsz()),
+        ..Default::default()
+    };
     let mut predictor = if detector.int8().is_some() {
         Predictor::from_detector(detector, base)?
     } else {

@@ -236,6 +236,24 @@ impl Predictor {
         Ok(p)
     }
 
+    /// Build a [`Predictor`] configured from a [`crate::preset::ResolvedInference`] (including `multi_label`).
+    pub fn from_resolved(model: Detector, resolved: &crate::preset::ResolvedInference) -> Result<Self> {
+        let mut p = Self::from_detector(model, resolved.predict_config())?;
+        p.set_multi_label(resolved.multi_label);
+        Ok(p)
+    }
+
+    /// [`Predictor::from_resolved`] at `precision` (`F32` or `F16` with automatic fallback).
+    pub fn from_resolved_with_precision(
+        model: Detector,
+        resolved: &crate::preset::ResolvedInference,
+        precision: Precision,
+    ) -> Result<Self> {
+        let mut p = Self::from_detector_with_precision(model, resolved.predict_config(), precision)?;
+        p.set_multi_label(resolved.multi_label);
+        Ok(p)
+    }
+
     /// The precision the model runs in.
     pub fn precision(&self) -> Precision {
         if self.model.dtype() == DType::F16 { Precision::F16 } else { Precision::F32 }
@@ -323,11 +341,20 @@ impl Predictor {
         self.conf_inclusive = inclusive;
     }
 
-    pub(crate) fn multi_label(&self) -> bool {
+    /// Apply every inference setting from a [`crate::preset::ResolvedInference`] (including `multi_label`).
+    pub fn apply_resolved(&mut self, resolved: &crate::preset::ResolvedInference) -> Result<()> {
+        self.set_config(resolved.predict_config())?;
+        self.set_multi_label(resolved.multi_label);
+        Ok(())
+    }
+
+    /// Whether multi-label candidate extraction is enabled (`false` by default for `predict`, `true` for `val`).
+    pub fn multi_label(&self) -> bool {
         self.multi_label
     }
 
-    pub(crate) fn set_multi_label(&mut self, multi_label: bool) {
+    /// Enable or disable multi-label candidate extraction on the `o2m` path.
+    pub fn set_multi_label(&mut self, multi_label: bool) {
         self.multi_label = multi_label;
     }
 

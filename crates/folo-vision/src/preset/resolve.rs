@@ -5,7 +5,7 @@
 //! explicit caller overrides.
 
 use folo_api::{EffectiveInference, InferencePreset, InferenceTask};
-use folo_nn::io::Metadata;
+use folo_nn::io::{Metadata, ModelFile};
 
 use crate::error::{Error, Result};
 use crate::fusion::{BoxFusion, FUSION_IOU, ScoreRule};
@@ -15,7 +15,7 @@ use crate::nms::{NmsConfig, NmsKind};
 use crate::predict::{PredictConfig, validate_nms_rules};
 use crate::val::ValConfig;
 
-use super::coco::is_coco_classes;
+use super::coco::{file_has_coco_fit, is_coco_classes, metadata_coco_fit};
 
 /// Standard NMS IoU threshold used by `fast` and legacy plain post-processing (`docs/BENCHMARKS.md`).
 pub const FAST_IOU: f32 = 0.70;
@@ -85,6 +85,12 @@ pub struct CheckpointProfile {
     pub imgsz: u32,
     /// True when class names match the 80 canonical MS COCO classes.
     pub is_coco_classes: bool,
+    /// True when this checkpoint is a known published COCO release or explicitly carries
+    /// `folo.coco_fit = "true"` compatibility metadata.
+    ///
+    /// Prevents custom checkpoints fine-tuned on non-COCO data while retaining the 80 COCO class
+    /// names from silently inheriting COCO-fitted `dfl-rank` and RGB `refine_edges` rules.
+    pub coco_fit: bool,
     /// True when the loaded detector has an active CPU int8 calibration plan.
     pub is_int8: bool,
 }
@@ -104,17 +110,32 @@ impl CheckpointProfile {
             strides: det.strides(),
             imgsz: det.imgsz(),
             is_coco_classes: is_coco_classes(det.classes()),
+            coco_fit: det.coco_fit(),
             is_int8: det.int8().is_some(),
         }
     }
 
+    /// Inspect capabilities from an opened `.folo` [`ModelFile`] without loading tensor weights.
+    ///
+    /// Recognizes explicit `folo.coco_fit` metadata as well as known published COCO checkpoint digests.
+    pub fn from_file(file: &ModelFile) -> Self {
+        let mut profile = Self::from_metadata(file.metadata());
+        profile.coco_fit = file_has_coco_fit(file);
+        profile
+    }
+
     /// Inspect capabilities from a `.folo` file's [`Metadata`] without loading weights.
+    ///
+    /// Without the file bytes, `coco_fit` is enabled only when explicit `folo.coco_fit = "true"`
+    /// metadata is present. Use [`Self::from_file`] or [`Self::from_detector`] when loading from a
+    /// `.folo` file so published COCO release digests are also recognized.
     pub fn from_metadata(meta: &Metadata) -> Self {
         let has_o2o = meta.config.has_o2o();
         let strides = if meta.config.strides.len() == 3 {
             [meta.config.strides[0], meta.config.strides[1], meta.config.strides[2]]
         } else {
-            COCO_STRIDES
+            // Non-3-level pyramids (e.g. a 4-stride P2 head) must never match `COCO_STRIDES`.
+            [0, 0, 0]
         };
         Self {
             arch: meta.arch.clone(),
@@ -128,6 +149,7 @@ impl CheckpointProfile {
             strides,
             imgsz: meta.imgsz,
             is_coco_classes: is_coco_classes(&meta.classes),
+            coco_fit: metadata_coco_fit(meta).unwrap_or(false),
             is_int8: false,
         }
     }
@@ -137,13 +159,14 @@ impl CheckpointProfile {
         if head == HeadMode::O2o {
             return CheckpointTier::O2o;
         }
-        if self.has_iou_head {
-            return CheckpointTier::IouHeadO2m;
-        }
         if self.reg_max < 2 {
             return CheckpointTier::NonStandard;
         }
-        if self.is_coco_classes
+        if self.has_iou_head {
+            return CheckpointTier::IouHeadO2m;
+        }
+        if self.coco_fit
+            && self.is_coco_classes
             && self.reg_max == COCO_REG_MAX
             && self.strides == COCO_STRIDES
             && self.in_channels == 3
@@ -338,6 +361,7 @@ impl ResolvedInference {
             fusion_iou: self.fusion_iou,
             score: self.score.as_str().to_string(),
             nms_kind: nms_kind_as_str(self.nms_kind).to_string(),
+            nms_sigma: self.nms_kind.gaussian_sigma(),
             iou_alpha: self.iou_alpha,
             refine_edges: self.refine_edges,
             checkpoint_profile: self.tier.as_str().to_string(),
@@ -479,7 +503,7 @@ pub fn resolve_inference(
         }
         (Some(InferencePreset::Accurate), CheckpointTier::NonStandard) => {
             notes.push(
-                "checkpoint has reg_max < 2; DFL-based fusion, score rescoring, and edge refinement are unavailable"
+                "checkpoint has reg_max < 2; DFL-based fusion and score rescoring are unavailable, and COCO-fitted refine_edges is not auto-enabled"
                     .into(),
             );
             (BoxFusion::None, FAST_IOU, ScoreRule::None, false)
@@ -583,12 +607,12 @@ pub fn resolve_inference(
     }
 
     // If the user explicitly turned off preset score rescoring without pinning IoU, avoid leaving
-    // the higher repulsion IoU (0.78) active under plain hard NMS.
+    // the higher repulsion IoU (0.78) active under plain or soft/matrix NMS.
     if ov.score == Some(ScoreRule::None)
         && preset_set_score
         && preset_set_rank_iou
         && ov.iou.is_none()
-        && !nms_kind.is_soft()
+        && (iou - RANK_IOU).abs() < 1e-6
     {
         iou = FAST_IOU;
         notes.push("using standard NMS iou 0.70 because score rescoring was explicitly disabled".into());
