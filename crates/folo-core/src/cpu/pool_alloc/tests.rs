@@ -113,7 +113,7 @@ fn tls_magazine_hits_spills_clears_and_reclaims_on_thread_exit() {
     let slot = TEST_CACHE.register_slot();
     let rec = |n: usize| TEST_CACHE.recycle_with_slot(Some(&slot), vec![0.0; n]);
     let take_s = |n: usize| TEST_CACHE.take_with_slot(Some(&slot), n);
-    let stats = || (TEST_CACHE.tls_bytes.load(Ordering::Acquire), TEST_CACHE.bytes());
+    let stats = || (TEST_CACHE.tls_bytes(), TEST_CACHE.bytes());
 
     let v = vec![1.25f32; N];
     let ptr = v.as_ptr();
@@ -191,7 +191,7 @@ fn cache_budget_limit_reduction_and_clear_are_atomic_across_levels() {
     let slot = CLEAR_CACHE.register_slot();
     CLEAR_CACHE.recycle_with_slot(Some(&slot), vec![0.0; N]);
     CLEAR_CACHE.recycle_with_slot(Some(&slot), vec![0.0; 5 * N]);
-    assert_eq!((CLEAR_CACHE.tls_bytes.load(Ordering::Acquire), CLEAR_CACHE.bytes()), (N * 4, 6 * N * 4));
+    assert_eq!((CLEAR_CACHE.tls_bytes(), CLEAR_CACHE.bytes()), (N * 4, 6 * N * 4));
     CLEAR_CACHE.epoch.fetch_add(1, Ordering::AcqRel);
     assert!(
         CLEAR_CACHE.take_with_slot(Some(&slot), N).is_none()
@@ -203,7 +203,7 @@ fn cache_budget_limit_reduction_and_clear_are_atomic_across_levels() {
     CLEAR_CACHE.clear();
     CLEAR_CACHE.recycle_with_slot(Some(&slot), vec![0.0; 2 * N]);
     CLEAR_CACHE.put_global([vec![0.0; 7 * N]], old_epoch);
-    assert_eq!(CLEAR_CACHE.tls_bytes.load(Ordering::Acquire), 2 * N * 4);
+    assert_eq!(CLEAR_CACHE.tls_bytes(), 2 * N * 4);
     assert!(CLEAR_CACHE.take_with_slot(Some(&slot), 2 * N).is_some());
 
     const LIMIT: usize = 8 * N * 4;
@@ -232,14 +232,14 @@ fn cache_budget_limit_reduction_and_clear_are_atomic_across_levels() {
         &LIMIT_CACHE,
         2 * N * 4,
         move |tx, rx| {
-            let mut s = wslot_bg.lock().unwrap();
+            let mut s = wslot_bg.slot.lock().unwrap();
             let (ep, lim) =
                 (LIMIT_CACHE.epoch.load(Ordering::Acquire), LIMIT_CACHE.limit.load(Ordering::Acquire));
             tx.send(()).unwrap();
             rx.recv().unwrap();
             let (mut spill, mut stale) = (Vec::new(), Vec::new());
-            s.sync_epoch(ep, &mut stale);
-            assert!(s.put(vec![0.0; 3 * N], lim, &mut spill).is_none());
+            s.sync_epoch(ep, &mut stale, &wslot_bg.live_bytes);
+            assert!(s.put(vec![0.0; 3 * N], lim, &mut spill, &wslot_bg.live_bytes).is_none());
         },
         || {},
     );
@@ -254,13 +254,113 @@ fn cache_budget_limit_reduction_and_clear_are_atomic_across_levels() {
             let mut g = COMBO_CACHE.pool.lock().unwrap();
             let (lim, ep) =
                 (COMBO_CACHE.limit.load(Ordering::Acquire), COMBO_CACHE.epoch.load(Ordering::Acquire));
-            g.sync_epoch(ep, &COMBO_CACHE.total_bytes);
+            g.sync_epoch(ep, &COMBO_CACHE.pool_bytes, &COMBO_CACHE.total_credit);
             tx.send(()).unwrap();
             rx.recv().unwrap();
             let p = g.pool.get_or_insert_with(Pool::default);
-            assert!(p.put_with_budget(vec![0.0; 5 * N], lim, Some(&COMBO_CACHE.total_bytes)).is_empty());
+            let before = p.bytes;
+            assert!(p.put_with_budget(vec![0.0; 5 * N], lim, Some(&COMBO_CACHE.total_credit)).is_empty());
+            COMBO_CACHE.pool_bytes.fetch_add(p.bytes - before, Ordering::AcqRel);
         },
         || COMBO_CACHE.recycle_with_slot(Some(&cslot), vec![0.0; 2 * N]),
     );
     drop(cslot);
+}
+
+#[test]
+fn batched_credit_tls_zero_global_rmw_hot_path_and_mt_stress() {
+    // 1. Batched credit: after initial credit grant, repeated hot take/recycle cycles perform zero
+    // global credit updates while keeping `bytes()` and `tls_bytes()` exact.
+    static HOT_CACHE: Cache = Cache::new(1 << 26);
+    let slot = HOT_CACHE.register_slot();
+    HOT_CACHE.recycle_with_slot(Some(&slot), vec![0.0; N]);
+    let credit_after_first = HOT_CACHE.tls_credit.load(Ordering::Acquire);
+    assert!(credit_after_first >= CREDIT_CHUNK, "expected batched credit >= 1 MiB, got {credit_after_first}");
+    assert_eq!((HOT_CACHE.tls_bytes(), HOT_CACHE.bytes()), (N * 4, N * 4));
+    for _ in 0..64 {
+        let v = HOT_CACHE.take_with_slot(Some(&slot), N).expect("hot TLS hit");
+        assert_eq!((HOT_CACHE.tls_bytes(), HOT_CACHE.bytes()), (0, 0));
+        assert_eq!(HOT_CACHE.tls_credit.load(Ordering::Acquire), credit_after_first);
+        HOT_CACHE.recycle_with_slot(Some(&slot), v);
+        assert_eq!((HOT_CACHE.tls_bytes(), HOT_CACHE.bytes()), (N * 4, N * 4));
+        assert_eq!(HOT_CACHE.tls_credit.load(Ordering::Acquire), credit_after_first);
+    }
+    drop(slot);
+    assert_eq!(
+        (
+            HOT_CACHE.bytes(),
+            HOT_CACHE.tls_credit.load(Ordering::Acquire),
+            HOT_CACHE.total_credit.load(Ordering::Acquire)
+        ),
+        (0, 0, 0)
+    );
+
+    // 2. Multi-threaded stress: concurrent alloc/recycle across 12 threads with interleaved
+    // `clear()`, `set_limit()` shrink/grow, and thread spawn/join verifying zero leaked credit/bytes.
+    const MAX_LIM: usize = 32 * N * 4;
+    static STRESS_CACHE: Cache = Cache::new(MAX_LIM);
+    let done = Arc::new(AtomicBool::new(false));
+    let done_ctrl = done.clone();
+    let ctrl = std::thread::spawn(move || {
+        for step in 0..40 {
+            if step % 5 == 0 {
+                STRESS_CACHE.clear();
+            } else {
+                let lim = [4 * N * 4, 16 * N * 4, 0, MAX_LIM][step % 4];
+                STRESS_CACHE.set_limit(lim);
+            }
+            std::thread::yield_now();
+        }
+        STRESS_CACHE.set_limit(MAX_LIM);
+        done_ctrl.store(true, Ordering::Release);
+    });
+    let mut workers = Vec::new();
+    for tid in 0..12usize {
+        let d = done.clone();
+        workers.push(std::thread::spawn(move || {
+            let s = STRESS_CACHE.register_slot();
+            let mut step = 0usize;
+            while !d.load(Ordering::Acquire) || step < 120 {
+                let len = N * (1 + ((tid + step) % 6));
+                let v = STRESS_CACHE.take_with_slot(Some(&s), len).unwrap_or_else(|| vec![0.0; len]);
+                assert_eq!(v.len(), len);
+                STRESS_CACHE.recycle_with_slot(Some(&s), v);
+                assert!(STRESS_CACHE.bytes() <= MAX_LIM);
+                step += 1;
+            }
+        }));
+    }
+    ctrl.join().unwrap();
+    for w in workers {
+        w.join().unwrap();
+    }
+    STRESS_CACHE.clear();
+    assert_eq!(
+        (
+            STRESS_CACHE.bytes(),
+            STRESS_CACHE.tls_bytes(),
+            STRESS_CACHE.pool_bytes.load(Ordering::Acquire),
+            STRESS_CACHE.tls_credit.load(Ordering::Acquire),
+            STRESS_CACHE.total_credit.load(Ordering::Acquire),
+        ),
+        (0, 0, 0, 0, 0)
+    );
+
+    // 3. `poison_uninit(true)` fills even TLS-hit recycled buffers with NaN.
+    struct PoisonGuard;
+    impl Drop for PoisonGuard {
+        fn drop(&mut self) {
+            poison_uninit(false);
+        }
+    }
+    let _pg = PoisonGuard;
+    let buf = vec![3.25f32; N];
+    recycle(buf);
+    poison_uninit(true);
+    let poisoned = alloc_uninit(N);
+    assert_eq!(poisoned.len(), N);
+    assert!(poisoned.iter().all(|v| v.is_nan()), "poison_uninit(true) must fill recycled buffers with NaN");
+    recycle(poisoned);
+    poison_uninit(false);
+    clear_buffer_cache();
 }

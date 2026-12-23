@@ -52,7 +52,7 @@ pub use conv::{
 pub use kernel::{kernel_name, uses_vnni};
 pub use quant::quantize_weights;
 pub use silu::silu_q8;
-pub use stem::{PIXEL_SCALE, QStem, pack_f32_to_rgb0_u8, stem_u8};
+pub use stem::{PIXEL_SCALE, QStem, pack_f32_to_rgb0_u8, pack_f32_to_spd12_c4, stem_spd12_u8, stem_u8};
 
 /// Words of readable slack after an activation's last plane.
 pub const SLACK: usize = 64;

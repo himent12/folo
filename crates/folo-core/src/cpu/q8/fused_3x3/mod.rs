@@ -13,7 +13,8 @@ use std::cell::RefCell;
 
 use super::conv::{OutPtr, task_budget};
 use super::fused_epi::FusedIsa;
-use super::kernel::MR;
+use super::kernel::{MR, NR};
+use super::vnni512::NR512;
 use super::{C4, deinterleave_even_odd, recycle, words};
 
 const MAX_RETAINED_WORDS: usize = 1 << 20;
@@ -75,7 +76,7 @@ pub(super) struct Conv3x3Params<'a> {
     pub fptr: OutPtr<f32>,
 }
 
-/// Row/batch arguments (`rows_len <= 4` on 256-bit ISAs, `rows_len == 1` on 512-bit ZMM) passed into `3×3` kernels.
+/// Row/batch arguments (`rows_len <= 4`) passed into `3×3` kernels.
 pub(super) struct BatchRowArgs<'a> {
     pub(super) p: &'a Conv3x3Params<'a>,
     pub(super) img: usize,
@@ -86,6 +87,7 @@ pub(super) struct BatchRowArgs<'a> {
     pub(super) group_stride: usize,
     pub(super) ev_w: usize,
     pub(super) slot_words: usize,
+    pub(super) col_step: usize,
     pub(super) ord: [usize; 9],
     pub(super) buf: &'a [u32],
 }
@@ -150,7 +152,9 @@ fn plan_3x3_strip(p: &Conv3x3Params<'_>, is_s2: bool, (threads, min_macs): (usiz
     let rbs = p.oh.div_ceil(row_blk);
     let total_rbs = p.n * rbs;
     let og_blk = if total_rbs < want && p.og > 1 && macs / total_rbs >= min_macs.saturating_mul(3) {
-        let want_o = ((per_img + rbs / 2) / rbs).clamp(1, (max_tasks / total_rbs).clamp(1, 4)).min(p.og);
+        let want_o_cap = threads.div_ceil(total_rbs).clamp(4, 16);
+        let want_o =
+            ((per_img + rbs / 2) / rbs).clamp(1, (max_tasks / total_rbs).clamp(1, want_o_cap)).min(p.og);
         p.og.div_ceil(want_o)
     } else {
         p.og
@@ -207,6 +211,49 @@ unsafe fn dispatch_rows<const IS_S2: bool>(isa: FusedIsa, args: &BatchRowArgs<'_
     }
 }
 
+/// Choose `(max_rb, col_step)` for the rotating row-strip driver: when `ow <= 128`, processes full rows with
+/// `max_rb ∈ 1..=4` inside a `48 KiB` L1D budget; when `ow > 128`, tiles horizontally by `col_step` (a positive
+/// multiple of `NR` / `NR512`) so `max_rb ∈ 2..=4` rows stay L1D-hot (`<= 40 KiB`) across `ob_start..ob_end`.
+fn choose_rb_and_col_step(
+    isa: FusedIsa,
+    p: &Conv3x3Params<'_>,
+    stride: usize,
+    row_blk: usize,
+    slot_words: usize,
+) -> (usize, usize) {
+    let unit = if isa == FusedIsa::Avx512Vnni512 { NR512 } else { NR };
+    let full_step = p.ow.checked_next_multiple_of(unit).unwrap_or(p.ow).max(unit);
+    if p.ow <= 128 {
+        let max_rb = (1..=4)
+            .rev()
+            .find(|&rb| {
+                row_blk >= rb
+                    && (stride * (rb - 1) + 3).saturating_mul(slot_words).saturating_mul(4) <= (48 << 10)
+            })
+            .unwrap_or(1);
+        return (max_rb, full_step);
+    }
+    let widths: &[usize] = if isa == FusedIsa::Avx512Vnni512 { &[96, 48] } else { &[96, 72, 48] };
+    let active_bytes = |rb: usize, tw: usize| -> usize {
+        let slots = stride * (rb - 1) + 3;
+        let per_group_words = if stride == 2 { 2 * tw + 16 } else { tw + 16 };
+        slots.saturating_mul(p.groups).saturating_mul(per_group_words).saturating_mul(4)
+    };
+    const L1_ACTIVE_BUDGET: usize = 40 << 10;
+    const L2_SCRATCH_WORDS: usize = 64 << 10; // 256 KiB
+    for rb in (2..=4).rev() {
+        let slots = stride * (rb - 1) + 3;
+        if row_blk < rb || slots.saturating_mul(slot_words) > L2_SCRATCH_WORDS.min(MAX_SCRATCH_WORDS) {
+            continue;
+        }
+        if let Some(&tw) = widths.iter().find(|&&tw| active_bytes(rb, tw) <= L1_ACTIVE_BUDGET) {
+            return (rb, tw);
+        }
+    }
+    let tw = widths.iter().copied().find(|&tw| active_bytes(1, tw) <= L1_ACTIVE_BUDGET).unwrap_or(96);
+    (1, tw)
+}
+
 /// Attempt to run a single-part `k = 3, pad = 1, stride ∈ {1, 2}` conv on the fused single-barrier row-strip
 /// x86-64 driver. Returns `false` if the shape falls outside scratch limits so the caller can fall back.
 ///
@@ -254,7 +301,7 @@ pub(super) unsafe fn try_run_3x3_strip(
     let (threads, is_s2) = (rayon::current_num_threads(), stride == 2);
 
     // Shared packed-strip fast path for small-spatial `s = 1` (`oh <= 24`, `<= 256 KiB` per image).
-    let shared_s1_words = (!is_s2 && p.oh <= 24 && isa != FusedIsa::Avx512Vnni512)
+    let shared_s1_words = (!is_s2 && p.oh <= 24)
         .then(|| p.oh.checked_add(2).and_then(|rows| rows.checked_mul(slot_words)))
         .flatten()
         .filter(|&img_w| {
@@ -270,6 +317,7 @@ pub(super) unsafe fn try_run_3x3_strip(
         let row_blk = p.oh.div_ceil(want_r.min(p.oh));
         let (rbs, total_words) = (p.oh.div_ceil(row_blk), p.n * img_words);
         let tasks = p.n * rbs * obs;
+        let (_, shared_col_step) = choose_rb_and_col_step(isa, p, 1, row_blk, slot_words);
         let mut shared = words(total_words);
         let sptr = OutPtr(shared.as_mut_ptr());
         let sptr = &sptr;
@@ -302,6 +350,7 @@ pub(super) unsafe fn try_run_3x3_strip(
                     group_stride,
                     ev_w: 0,
                     slot_words,
+                    col_step: shared_col_step,
                     ord: [0, 1, 2, 3, 4, 5, 6, 7, 8],
                     buf: &img_buf[oy * slot_words..(oy + b_len + 2) * slot_words],
                 };
@@ -317,17 +366,7 @@ pub(super) unsafe fn try_run_3x3_strip(
     let (row_blk, og_blk) = plan_3x3_strip(p, is_s2, (threads, min_macs));
     let (rbs, obs) = (p.oh.div_ceil(row_blk), p.og.div_ceil(og_blk));
     let tasks = p.n * rbs * obs;
-    let max_rb = if isa == FusedIsa::Avx512Vnni512 || p.ow > 128 {
-        1
-    } else {
-        (1..=4)
-            .rev()
-            .find(|&rb| {
-                row_blk >= rb
-                    && (stride * (rb - 1) + 3).saturating_mul(slot_words).saturating_mul(4) <= (48 << 10)
-            })
-            .unwrap_or(1)
-    };
+    let (max_rb, col_step) = choose_rb_and_col_step(isa, p, stride, row_blk, slot_words);
     let (max_slots, overlap) = (stride * (max_rb - 1) + 3, 3 - stride);
     let scratch_words = slot_words * max_slots;
     let run_task = |t: usize| {
@@ -368,6 +407,7 @@ pub(super) unsafe fn try_run_3x3_strip(
                     group_stride,
                     ev_w,
                     slot_words,
+                    col_step,
                     ord,
                     buf,
                 };
@@ -385,4 +425,243 @@ pub(super) unsafe fn try_run_3x3_strip(
     };
     par_or_seq(tasks, true, run_task);
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cpu::q8::conv::{QConv, QOut, TASK_MACS, conv};
+    use crate::cpu::q8::{Grid, SLACK, alloc, recycle};
+    use crate::rng::Rng;
+
+    fn scalar_ref_3x3(
+        x: &[u32],
+        (h, w, c, o, stride): (usize, usize, usize, usize, usize),
+        cv: &QConv,
+        res: Option<(&[u32], Grid)>,
+        out_grid: Option<Grid>,
+    ) -> (Vec<u32>, Vec<f32>) {
+        let (oh, ow) = cv.out_hw(h, w);
+        let (hw, ohw, groups, og) = (h * w, oh * ow, c / 4, o / 4);
+        let p0 = &cv.parts[0];
+        let (mut out_u8, mut out_f32) = (vec![0u32; og * ohw], vec![0.0f32; o * ohw]);
+        for g in 0..og {
+            for oy in 0..oh {
+                for ox in 0..ow {
+                    let (px, mut word) = (oy * ow + ox, 0u32);
+                    for r in 0..MR {
+                        let oc = 4 * g + r;
+                        let mut acc = 0i32;
+                        for ic_g in 0..groups {
+                            let zw = u32::from_le_bytes(cv.zeros[4 * ic_g..4 * ic_g + 4].try_into().unwrap());
+                            for ky in 0..3 {
+                                let iy = (oy * stride + ky) as isize - 1;
+                                for kx in 0..3 {
+                                    let ix = (ox * stride + kx) as isize - 1;
+                                    let xw = if iy < 0 || iy >= h as isize || ix < 0 || ix >= w as isize {
+                                        zw
+                                    } else {
+                                        x[ic_g * hw + iy as usize * w + ix as usize]
+                                    };
+                                    let xb = xw.to_le_bytes();
+                                    let wb =
+                                        p0.a[(g * p0.ks + ic_g * 9 + ky * 3 + kx) * MR + r].to_le_bytes();
+                                    for t in 0..4 {
+                                        acc += xb[t] as i32 * wb[t] as i8 as i32;
+                                    }
+                                }
+                            }
+                        }
+                        let mut y = crate::cpu::q8::silu::fmadd(
+                            acc.wrapping_sub(p0.corr[oc]) as f32,
+                            p0.scale[oc],
+                            cv.bias[oc],
+                        );
+                        if cv.silu {
+                            y = crate::cpu::q8::silu_q8(y);
+                        }
+                        if let Some((rv, rg)) = res {
+                            let rq = ((rv[g * ohw + px] >> (8 * r)) & 0xFF) as i32;
+                            y = crate::cpu::q8::silu::fmadd(rg.scale, (rq - rg.zero as i32) as f32, y);
+                        }
+                        if let Some(ogrid) = out_grid {
+                            word |= (ogrid.quantize(y) as u32) << (8 * r);
+                        } else {
+                            out_f32[oc * ohw + px] = y;
+                        }
+                    }
+                    if out_grid.is_some() {
+                        out_u8[g * ohw + px] = word;
+                    }
+                }
+            }
+        }
+        (out_u8, out_f32)
+    }
+
+    #[test]
+    fn fused_3x3_register_epilogue_and_ow_gt_128_chunking_exact() {
+        let mut rng = Rng::seed(0x33F0_2D01);
+        let (gin, gout, gres) =
+            (Grid::from_range(-0.5, 2.5), Grid::from_range(-1.0, 4.0), Grid::from_range(-0.8, 2.0));
+
+        // Verify `choose_rb_and_col_step` enables horizontal chunking with `max_rb in 2..=4` for `ow > 128`.
+        for &(ow, groups, stride, expected_min_rb) in
+            &[(160usize, 4usize, 2usize, 2usize), (160, 16, 1, 2), (161, 8, 1, 2), (320, 8, 1, 2)]
+        {
+            let ow8 = ow.next_multiple_of(8);
+            let group_stride =
+                if stride == 2 { (ow8 + ow8 + 1).next_multiple_of(8) } else { (ow8 + 2).next_multiple_of(8) };
+            let dummy_p = Conv3x3Params {
+                xs: &[],
+                n: 1,
+                h: ow * stride,
+                w: ow * stride,
+                oh: 64,
+                ow,
+                groups,
+                og: 8,
+                zeros: &[],
+                a: &[],
+                corr: &[],
+                scale: &[],
+                bias: &[],
+                silu: true,
+                is_u8: true,
+                group_out: &[],
+                group_res: &[],
+                res_view: None,
+                qptr: OutPtr(std::ptr::null_mut()),
+                fptr: OutPtr(std::ptr::null_mut()),
+            };
+            for isa in [FusedIsa::AvxVnni, FusedIsa::Avx512Vnni512] {
+                let (rb, step) = choose_rb_and_col_step(isa, &dummy_p, stride, 16, groups * group_stride);
+                let unit = if isa == FusedIsa::Avx512Vnni512 { NR512 } else { NR };
+                assert!(
+                    (expected_min_rb..=4).contains(&rb),
+                    "ow={ow} g={groups} s={stride}: expected rb in {expected_min_rb}..=4, got {rb}"
+                );
+                assert!(step > 0 && step <= 96 && step.is_multiple_of(unit), "bad col_step {step}");
+            }
+        }
+
+        // Exact bit-for-bit parity across all 8 `(silu, has_res, is_u8)` epilogue combinations and `ow > 128` widths.
+        for &(h, w, c, o, stride) in &[
+            (5usize, 7usize, 8usize, 8usize, 1usize),
+            (5, 16, 8, 8, 1),
+            (5, 25, 8, 12, 1),
+            (10, 160, 16, 12, 1),
+            (9, 161, 12, 8, 1),
+            (16, 320, 8, 12, 2),
+            (12, 322, 8, 8, 2),
+            (6, 320, 8, 8, 1),
+        ] {
+            let (oh, ow) = crate::cpu::q8::out_size(h, w, 3, stride, 1).unwrap();
+            let (hw, ohw) = (h * w, oh * ow);
+            let x: Vec<u32> = (0..(c / 4) * hw)
+                .map(|_| (rng.next_u64() >> 7) as u32)
+                .chain(std::iter::repeat_n(0xDEAD_BEEF, SLACK))
+                .collect();
+            let res_buf: Vec<u32> = (0..(o / 4) * ohw)
+                .map(|_| (rng.next_u64() >> 9) as u32)
+                .chain(std::iter::repeat_n(0xBEEF_DEAD, SLACK))
+                .collect();
+            let wt: Vec<f32> = (0..o * c * 9).map(|_| rng.uniform(-0.4, 0.4)).collect();
+            let bias: Vec<f32> = (0..o).map(|_| rng.uniform(-0.5, 0.5)).collect();
+            let xv = C4 { data: &x, offset: 0, img_stride: (c / 4) * hw, c, zero: gin.zero };
+            let rv = C4 { data: &res_buf, offset: 0, img_stride: (o / 4) * ohw, c: o, zero: gres.zero };
+            let modes: &[(bool, bool, bool)] = if ow >= 160 {
+                &[(true, false, true), (false, true, true), (true, true, false), (false, false, false)]
+            } else {
+                &[
+                    (true, false, true),
+                    (false, false, true),
+                    (true, true, true),
+                    (false, true, true),
+                    (true, false, false),
+                    (false, false, false),
+                    (true, true, false),
+                    (false, true, false),
+                ]
+            };
+            for &(silu, has_res, is_u8) in modes {
+                let cv = QConv::new(&wt, &bias, (o, c, 3), stride, 1, silu, &vec![gin; c]);
+                let (want_u8, want_f32) = scalar_ref_3x3(
+                    &x,
+                    (h, w, c, o, stride),
+                    &cv,
+                    has_res.then_some((&res_buf, gres)),
+                    is_u8.then_some(gout),
+                );
+                let res_opt = has_res.then_some((rv, gres));
+                if is_u8 {
+                    let mut got = alloc(1, o, ohw);
+                    conv(&[xv], 1, h, w, &cv, res_opt, QOut::U8 { data: &mut got, grid: gout });
+                    assert_eq!(
+                        &got[..(o / 4) * ohw],
+                        want_u8.as_slice(),
+                        "u8 mismatch {h}x{w} s{stride} silu={silu} res={has_res}"
+                    );
+                    recycle(got);
+                } else {
+                    let mut got = vec![0.0f32; o * ohw];
+                    conv(&[xv], 1, h, w, &cv, res_opt, QOut::F32 { data: &mut got });
+                    for (i, (&g, &w_v)) in got.iter().zip(&want_f32).enumerate() {
+                        assert_eq!(
+                            g.to_bits(),
+                            w_v.to_bits(),
+                            "f32 bit mismatch at {i} for {h}x{w} s{stride} silu={silu} res={has_res}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn scheduling_28t_budget_and_plan_3x3_strip() {
+        // 28t keeps an `8 * TASK_MACS` serial floor to avoid waking the wide pool on tiny ~15 us layers,
+        // while 8t parallelizes from `2 * TASK_MACS`.
+        assert_eq!(task_budget(1, 4 * TASK_MACS, (28, TASK_MACS)).1, 1);
+        assert_eq!(task_budget(1, 20 * TASK_MACS, (28, TASK_MACS)).1, 20);
+        assert_eq!(task_budget(1, 100 * TASK_MACS, (28, TASK_MACS)).1, 3 * 28);
+        assert_eq!(task_budget(1, 100 * TASK_MACS, (1, TASK_MACS)).1, 1);
+        assert_eq!(task_budget(1, 4 * TASK_MACS, (8, TASK_MACS)).1, 4);
+
+        // `plan_3x3_strip` allows `want_o` above 4 (up to 16) on 28t small-H wide-channel `s = 2` layers
+        // when `total_rbs * 4 < threads`, while keeping `want_o <= 4` once `total_rbs * 4 >= threads`.
+        let p_wide = Conv3x3Params {
+            xs: &[],
+            n: 1,
+            h: 20,
+            w: 20,
+            oh: 10,
+            ow: 10,
+            groups: 64,
+            og: 64,
+            zeros: &[],
+            a: &[],
+            corr: &[],
+            scale: &[],
+            bias: &[],
+            silu: true,
+            is_u8: true,
+            group_out: &[],
+            group_res: &[],
+            res_view: None,
+            qptr: OutPtr(std::ptr::null_mut()),
+            fptr: OutPtr(std::ptr::null_mut()),
+        };
+        let (row_blk, og_blk) = plan_3x3_strip(&p_wide, true, (28, TASK_MACS));
+        let (rbs, obs) = (p_wide.oh.div_ceil(row_blk), p_wide.og.div_ceil(og_blk));
+        assert!(obs > 4 && obs <= 16, "expected 28t plan_3x3_strip obs in 5..=16, got obs={obs} rbs={rbs}");
+
+        let p_tall = Conv3x3Params { oh: 40, h: 40, w: 40, ow: 40, ..p_wide };
+        let (row_blk_t, og_blk_t) = plan_3x3_strip(&p_tall, false, (28, TASK_MACS));
+        let (rbs_t, obs_t) = (p_tall.oh.div_ceil(row_blk_t), p_tall.og.div_ceil(og_blk_t));
+        assert!(
+            obs_t <= 4,
+            "tall 3x3 strip should avoid extra fill_row redundancy, got obs={obs_t} rbs={rbs_t}"
+        );
+    }
 }

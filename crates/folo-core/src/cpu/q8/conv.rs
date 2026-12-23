@@ -19,6 +19,8 @@ pub(super) struct PartWeights {
     pub(super) ks: usize,
     pub(super) row_offset: usize,
     pub(super) a: Vec<i32>,
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    pub(super) a_split: Vec<i32>,
     pub(super) corr: Vec<i32>,
     pub(super) scale: Vec<f32>,
 }
@@ -102,7 +104,25 @@ fn pack_part(w: &[f32], (o, c, taps): (usize, usize, usize), ch0: usize, part_gr
             }
         }
     }
-    PartWeights { ks, row_offset: ch0 / 4 * taps, a, corr, scale }
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    let a_split = {
+        let mut split = Vec::with_capacity(a.len() * 2);
+        for &w in &a {
+            let (ev, od) = super::kernel::split_w_i8(w);
+            split.push(ev);
+            split.push(od);
+        }
+        split
+    };
+    PartWeights {
+        ks,
+        row_offset: ch0 / 4 * taps,
+        a,
+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+        a_split,
+        corr,
+        scale,
+    }
 }
 
 /// Whether concatenated parts have disparate enough activation scales (`max / min > 1.5`) to decouple weight
@@ -541,6 +561,42 @@ fn conv_inner(
         if unsafe { super::fused_3x3::try_run_3x3_strip(isa, &params, cv.stride, task_macs()) } {
             return;
         }
+    }
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    if super::kernel::uses_wasm_simd() {
+        let direct_1x1_single = single_part && cv.pointwise();
+        let direct_1x1_multi = !single_part
+            && cv.pointwise()
+            && xs.len() == cv.parts.len()
+            && xs.iter().zip(&cv.parts).all(|(x, p)| x.c / 4 == p.ks);
+        let skip_rows = direct_1x1_single || direct_1x1_multi;
+        let rows_storage: Vec<Rows> =
+            if skip_rows { Vec::new() } else { (0..n).map(|i| image_rows(xs, i, h, w, cv)).collect() };
+        let wasm_args = super::wasm_simd::WasmConvArgs {
+            xs,
+            rows_storage: &rows_storage,
+            skip_rows,
+            n,
+            h,
+            w,
+            oh,
+            ow,
+            cv,
+            is_u8,
+            group_out,
+            group_res,
+            res_view,
+            qptr,
+            fptr,
+        };
+        // SAFETY: all slice bounds and disjoint output ownership were validated above.
+        unsafe { super::wasm_simd::run_conv_wasm(&wasm_args) };
+        for r in rows_storage {
+            if !r.buf.is_empty() {
+                recycle(r.buf);
+            }
+        }
+        return;
     }
     #[cfg(target_arch = "x86_64")]
     let direct_1x1_single = fused_isa.is_some()
