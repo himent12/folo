@@ -200,7 +200,7 @@ fn clamp01(s: f32) -> f32 {
 /// Fuse a single class probability `p_cls` with a raw localization-quality logit `iou_logit` using
 /// the exact formula of [`fuse_cls_iou_scores`], returning `(fused_score, p_iou)`.
 #[inline]
-pub(super) fn fuse_one_cls_iou(p_cls: f32, iou_logit: f32, alpha: f32) -> (f32, f32) {
+pub(crate) fn fuse_one_cls_iou(p_cls: f32, iou_logit: f32, alpha: f32) -> (f32, f32) {
     let p_iou = sigmoid_f32(iou_logit);
     if alpha == 0.0 {
         return (p_cls, p_iou);
@@ -276,32 +276,6 @@ pub fn fuse_cls_iou_scores(cls_scores: &mut [f32], iou_logits: &[f32], num_class
             row.iter_mut().for_each(|s| *s = clamp01(*s).powf(cls_exp) * iou_fac);
         }
     }
-}
-
-/// Fuse `decoded_ba` (`[B, A, 4 + nc]`, already sigmoid-decoded `F32` boxes + class probabilities) with
-/// `iou_raw` (`[B, 1, A]`) on the tensor's device for [`DEFAULT_IOU_FUSION_ALPHA`] (`0.5`), returning
-/// `[B, 4 + nc, A]` (`[boxes; sqrt(p_cls * sigmoid(iou_raw))]`) ready for GPU candidate gathering.
-pub(crate) fn fuse_decoded_iou_ca(decoded_ba: &Tensor, iou_raw: &Tensor, nc: usize) -> Result<Tensor> {
-    let _g = no_grad();
-    let (b, a, c) = decoded_ba.dims3()?;
-    if nc == 0 || c != 4 + nc {
-        return Err(Error::InvalidArgument {
-            op: "fuse_decoded_iou_ca",
-            msg: format!("expected decoded_ba [B, A, 4 + {nc}], got [{b}, {a}, {c}]"),
-        });
-    }
-    if iou_raw.dims() != [b, 1, a] {
-        return Err(Error::InvalidArgument {
-            op: "fuse_decoded_iou_ca",
-            msg: format!("expected iou_raw [{b}, 1, {a}], got {:?}", iou_raw.dims()),
-        });
-    }
-    let decoded_ca = decoded_ba.transpose(1, 2)?;
-    let boxes = decoded_ca.narrow(1, 0, 4)?;
-    let cls = decoded_ca.narrow(1, 4, nc)?;
-    let p_iou = as_f32(iou_raw)?.sigmoid()?;
-    let fused_cls = cls.mul(&p_iou)?.sqrt()?;
-    Tensor::cat(&[&boxes, &fused_cls], 1)
 }
 
 #[cfg(test)]
@@ -431,53 +405,6 @@ mod tests {
                 let gl16 = iou_quality_loss(&gi16, &gb16, &anchors, &asg, rm, gain).unwrap();
                 assert!((gl16.item::<f32>().unwrap() - ref_val).abs() < 2e-2);
             }
-        }
-    }
-
-    #[test]
-    fn fuse_decoded_iou_ca_matches_host_reference_cpu_and_gpu() {
-        let mut rng = Rng::seed(2316);
-        let (b, a, nc) = (2usize, 13usize, 5usize);
-        let boxes = Tensor::rand_uniform([b, a, 4], 0.0, 640.0, &mut rng);
-        let cls = Tensor::rand_uniform([b, a, nc], 0.0, 1.0, &mut rng);
-        let decoded_ba = Tensor::cat(&[&boxes, &cls], 2).unwrap();
-        let iou_raw = Tensor::rand_uniform([b, 1, a], -6.0, 6.0, &mut rng);
-
-        let mut expected_cls = cls.to_vec::<f32>().unwrap();
-        let iou_host = iou_raw.to_vec::<f32>().unwrap();
-        for i in 0..b {
-            fuse_cls_iou_scores(
-                &mut expected_cls[i * a * nc..(i + 1) * a * nc],
-                &iou_host[i * a..(i + 1) * a],
-                nc,
-                DEFAULT_IOU_FUSION_ALPHA,
-            );
-        }
-        let expected = Tensor::cat(&[&boxes, &Tensor::from_vec(expected_cls, [b, a, nc]).unwrap()], 2)
-            .unwrap()
-            .transpose(1, 2)
-            .unwrap()
-            .to_vec::<f32>()
-            .unwrap();
-
-        let got_cpu = fuse_decoded_iou_ca(&decoded_ba, &iou_raw, nc).unwrap().to_vec::<f32>().unwrap();
-        let max_cpu = got_cpu.iter().zip(&expected).map(|(x, y)| (x - y).abs()).fold(0.0f32, f32::max);
-        assert!(max_cpu < 1e-6, "cpu diff={max_cpu}");
-
-        if let Ok(ctx) = folo_gpu::GpuContext::shared()
-            && ctx.summary().device_type != "Cpu"
-            && let Ok(dev) = folo_gpu::init()
-        {
-            let got_gpu = fuse_decoded_iou_ca(
-                &decoded_ba.to_device(dev).unwrap(),
-                &iou_raw.to_device(dev).unwrap(),
-                nc,
-            )
-            .unwrap()
-            .to_vec::<f32>()
-            .unwrap();
-            let max_gpu = got_gpu.iter().zip(&expected).map(|(x, y)| (x - y).abs()).fold(0.0f32, f32::max);
-            assert!(max_gpu < 1e-5, "gpu diff={max_gpu}");
         }
     }
 }

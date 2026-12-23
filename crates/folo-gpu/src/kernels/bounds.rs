@@ -120,6 +120,9 @@ pub(crate) fn precompilable(name: &str, spec: &Spec) -> bool {
             matches!(spec.get("R"), Some(SpecVal::U32(r)) if (r as usize) <= MAX_REG_MAX)
                 && matches!(spec.get("STATS_MASK"), None | Some(SpecVal::U32(0..=3)))
         }
+        "det_candidates_iou" => {
+            !spec.is_f16() && matches!(spec.get("IOU_F16"), None | Some(SpecVal::Bool(_)))
+        }
         _ if name.starts_with("tal_") || name.starts_with("det_") => {
             u("K", 0) <= MAX_TOPK && u("K2", 0) <= MAX_TOPK && u("R", 0) <= MAX_REG_MAX
         }
@@ -156,7 +159,10 @@ pub(crate) fn precompilable(name: &str, spec: &Spec) -> bool {
         "gn_film_bwd_reduce_c" | "gn_film_bwd_reduce_nc" => {
             matches!(spec.get("MODE"), Some(SpecVal::U32(1..=3)))
         }
-        "adagn_act" => matches!(spec.get("ACT"), Some(SpecVal::U32(0..=2))),
+        "adagn_act" => {
+            matches!(spec.get("ACT"), Some(SpecVal::U32(0..=2)))
+                && !(spec.is_subgroups() && !spec.get_bool("CACHE"))
+        }
         "qk_rmsnorm_rope2d" => matches!(
             spec.get("GRP"),
             Some(SpecVal::U32(g)) if super::vision::rope_norm::ALLOWED_GRPS.contains(&g)
@@ -408,6 +414,8 @@ mod tests {
             ("sites_decode_iou", sp!(R = 16)),
             ("sites_decode_iou", sp!(f16, R = 0)),
             ("sites_decode_iou", sp!(f16, R = 16, STATS_MASK = 3)),
+            ("det_candidates_iou", sp!(IOU_F16 = false)),
+            ("det_candidates_iou", sp!(IOU_F16 = true)),
             ("det_bce_fwd", sp!(sg)),
             ("det_combine", sp!(sg)),
             ("reduce_rows", sp!(OP = 0, VEC4 = true, sg)),
@@ -418,8 +426,8 @@ mod tests {
             ("philox_rng", sp!(MODE = 0)),
             ("philox_rng", sp!(MODE = 1, f16)),
             ("unary", sp!(OP = 40)),
-            ("adagn_act", sp!(VEC4 = true, HW_VEC4 = true, CACHE = true, HAS_FS = true, ACT = 2, f16)),
-            ("adagn_act", sp!(VEC4 = false, HW_VEC4 = false, CACHE = false, ACT = 0)),
+            ("adagn_act", sp!(VEC4 = true, HW_VEC4 = true, CACHE = true, HAS_FS = true, ACT = 2, f16, sg)),
+            ("adagn_act", sp!(VEC4 = false, HW_VEC4 = false, CACHE = false, ACT = 0, nosg)),
             ("qk_rmsnorm_rope2d", sp!(GRP = 16, CACHE = true, HAS_W = true, X_F16 = true, f16)),
             ("qk_rmsnorm_rope2d", sp!(GRP = 256, CACHE = false, HAS_W = false)),
             ("channel_scale_f32_gate", sp!(VEC4 = true, PACKED_HALF = false, f16)),
@@ -513,6 +521,7 @@ mod tests {
             ("sites_decode_iou", sp!()),
             ("sites_decode_iou", sp!(R = 33)),
             ("sites_decode_iou", sp!(R = 16, STATS_MASK = 4)),
+            ("det_candidates_iou", sp!(f16)),
             ("muon_gemm", sp!(MODE = 3)),
             ("muon_gemm", sp!(base mu(0, 32, 4, 32), S8 = true)),
             ("muon_gemm", sp!(base mu(1, 32, 4, 32), S4 = true, S8 = true)),
@@ -591,6 +600,7 @@ mod tests {
             ("gn_film_bwd_dx_apply", sp!(ACT = 3)),
             ("adagn_act", sp!()),
             ("adagn_act", sp!(ACT = 3)),
+            ("adagn_act", sp!(CACHE = false, ACT = 0, sg)),
             ("qk_rmsnorm_rope2d", sp!()),
             ("qk_rmsnorm_rope2d", sp!(GRP = 0)),
             ("qk_rmsnorm_rope2d", sp!(GRP = 12)),

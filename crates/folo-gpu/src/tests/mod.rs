@@ -78,8 +78,24 @@ pub(crate) fn register_private_dev(ordinal: usize) -> Option<(GpuContext, folo_c
 /// Registers a fresh private GPU context on a centrally allocated ordinal (`>= 32`), avoiding collisions
 /// with hardcoded test ordinals across parallel test modules.
 pub(crate) fn alloc_private_dev() -> Option<(GpuContext, folo_core::Device)> {
+    register_private_dev(next_private_ordinal())
+}
+
+/// Like [`alloc_private_dev`], with `shader-f16` disabled (`enable_f16: false`).
+pub(crate) fn alloc_private_no_f16_dev() -> Option<(GpuContext, folo_core::Device)> {
+    let _shared = ctx()?;
+    let opts = GpuOptions { enable_f16: false, ..GpuOptions::from_env() };
+    let ctx = GpuContext::with_options(&opts)
+        .map_err(|e| eprintln!("note: skipping, no !shader-f16 context: {e}"))
+        .ok()?;
+    let d = folo_core::Device::Gpu(next_private_ordinal());
+    crate::register(ctx.clone(), d).unwrap();
+    Some((ctx, d))
+}
+
+fn next_private_ordinal() -> usize {
     static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(32);
-    register_private_dev(NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
 pub(crate) fn try_register_private_dev(ordinal: usize) -> Option<(GpuContext, folo_core::Device)> {

@@ -541,3 +541,336 @@ fn v2_iou_head_gpu_validation_uses_pairs_and_matches_serial() {
         }
     }
 }
+
+#[test]
+fn pairs_overflow_device_iou_matches_serial_bit_exact() {
+    let Some(dev) = gpu() else { return };
+    let cfg = SyntheticConfig {
+        images: 6,
+        classes: vec!["circle".into(), "square".into()],
+        imgsz: 64,
+        seed: 2316,
+        val_fraction: 0.0,
+        grain: 12.0,
+        ..SyntheticConfig::default()
+    };
+    let ds: Arc<dyn Dataset> = Arc::new(SyntheticDataset::new(cfg, Split::Train).unwrap());
+    let v2_cfg = crate::model::v2::FoloV2Config::new("n", 2)
+        .unwrap()
+        .with_plus(true)
+        .with_iou_head(true)
+        .with_fdr_loops(1)
+        .with_mhc_neck(true);
+    let mut model = FoloV2Model::with_rng(v2_cfg, &mut folo_core::rng::Rng::seed(2316)).unwrap();
+    for (lvl, vals) in [(0, [-4.65f32, -5.25]), (1, [-4.55, -5.15]), (2, [0.5, -0.5])] {
+        if let Some(bias) = &model.head.levels[lvl].cls_branch.out.bias {
+            let _g = folo_core::no_grad();
+            bias.copy_from(&folo_core::Tensor::from_slice(&vals, [2]).unwrap()).unwrap();
+        }
+    }
+    model.to_device(dev).unwrap();
+    model.fuse().unwrap();
+    model.eval();
+
+    let mut vc = ValConfig { samples: 0, keep_detections: true, workers: 0, ..ValConfig::new(64, 3) };
+    vc.nms.conf = 0.001;
+    vc.nms.iou = 0.78;
+    vc.nms.fusion = BoxFusion::W2;
+    let loader =
+        DataLoader::new(ds, LoaderConfig { workers: 0, u8_images: true, ..LoaderConfig::val(3, 64) })
+            .unwrap();
+    let dtype = model.dtype();
+    for batch in loader.epoch(0) {
+        let mut batch = batch.unwrap();
+        let x = batch_tensor(&mut batch, dev, dtype).unwrap();
+        let out = {
+            let _g = folo_core::no_grad();
+            model.forward(&x).unwrap()
+        };
+        let head = out.clone().into_head_output();
+        let iou_raw = out.iou_raw.as_ref().expect("iou_raw");
+        let (nc, a) = (head.num_classes, head.num_anchors());
+        let cap = pair_capacity(0, a, nc).expect("initial pair capacity");
+        let aux = head.dfl_aux_outputs(&vc.nms).unwrap().download().unwrap();
+
+        // Force every batch through Outputs::Pairs with cap=83 so every image (including image 5)
+        // deterministically overflows and executes the PairsOverflow::DeviceIou fallback.
+        let decoded_ca = {
+            let _g = folo_core::no_grad();
+            head.decoded_on_device().unwrap().transpose(1, 2).unwrap()
+        };
+        assert!(decoded_ca.is_contiguous(), "decoded_on_device().transpose(1, 2) must be contiguous");
+        let conf_guard =
+            iou_pairs_conf_guard(&vc.nms, vc.iou_alpha, head.mode, dev).expect("conf=0.001 uses pairs");
+        let pairs =
+            folo_gpu::detect::multi_label_candidates_iou(&decoded_ca, iou_raw, conf_guard, cap).unwrap();
+        let boxes = decoded_ca.narrow(1, 0, 4).unwrap();
+        let overflow = PairsOverflow::DeviceIou {
+            decoded: decoded_ca,
+            iou_raw: iou_raw.clone(),
+            iou_alpha: vc.iou_alpha,
+        };
+        let most = AtomicUsize::new(0);
+        let mut post = Post::new(Evaluator::new(nc), &most);
+        let got = post.pairs_nms_with_overflow(&pairs, &boxes, &overflow, cap, a, nc, &vc.nms, &aux).unwrap();
+        assert_eq!(post.from_pairs, 0, "expected all images in batch to overflow cap={cap}");
+
+        let ref_decoded = out.decode_images(vc.iou_alpha).unwrap();
+        for (i, meta) in batch.meta.iter().enumerate() {
+            let (ref_boxes, ref_scores) = &ref_decoded[i];
+            let want = crate::nms::postprocess_with_inputs(
+                ref_boxes,
+                ref_scores,
+                aux.inputs(i),
+                nc,
+                &vc.nms,
+                head.mode,
+            );
+            assert_eq!(
+                got[i], want,
+                "image {}: Outputs::Pairs IoU overflow fallback must match serial decode bit-exact",
+                meta.index
+            );
+        }
+    }
+}
+
+#[test]
+fn iou_pairs_and_device_iou_agree_bit_exact_at_conf_boundary() {
+    let Some(dev) = gpu() else { return };
+    let (_, ds) = untrained(Device::Cpu);
+    let (a, nc, conf, alpha) = (84usize, 2usize, 0.25f32, DEFAULT_IOU_FUSION_ALPHA);
+    let sigm = |z: f32| if z >= 0.0 { 1.0 / (1.0 + (-z).exp()) } else { z.exp() / (1.0 + z.exp()) };
+    let mut cfg = ValConfig { samples: 0, keep_detections: true, workers: 0, ..ValConfig::new(64, 1) };
+    cfg.nms.conf = conf;
+    cfg.iou_alpha = alpha;
+
+    let dtypes =
+        if folo_core::backend::computes_f16(dev) { vec![DType::F32, DType::F16] } else { vec![DType::F32] };
+    for dt in dtypes {
+        // Sparse 84-anchor, 2-class IoU-head image (~10 candidates << cap=83) with scores engineered right
+        // at the strict `conf` cutoff (exact, +/-1 ULP, +/-2 ULP) plus NaN cls and NaN iou_z guards.
+        let mut dec = vec![0.0f32; a * (4 + nc)];
+        let mut iou = vec![-12.0f32; a];
+        for j in 0..a {
+            let r = j * (4 + nc);
+            dec[r] = (j % 8) as f32 * 6.0;
+            dec[r + 1] = (j / 8) as f32 * 5.0;
+            dec[r + 2] = dec[r] + 4.0;
+            dec[r + 3] = dec[r + 1] + 4.0;
+        }
+        let boundary_z = [-2.7f32, -0.9, 0.3, 1.7, -4.3, 3.1, -1.5, 0.8];
+        for (k, &z_raw) in boundary_z.iter().enumerate() {
+            let z = if dt == DType::F16 {
+                Tensor::scalar(z_raw)
+                    .to_dtype(DType::F16)
+                    .unwrap()
+                    .to_dtype(DType::F32)
+                    .unwrap()
+                    .item::<f32>()
+                    .unwrap()
+            } else {
+                z_raw
+            };
+            let p_iou = sigm(z);
+            let cls_exact = (conf * conf) / p_iou;
+            let cls_at = match k % 5 {
+                0 => cls_exact,
+                1 => cls_exact.next_up(),
+                2 => cls_exact.next_down(),
+                3 => cls_exact.next_up().next_up(),
+                _ => cls_exact.next_down().next_down(),
+            };
+            let an = 2 + k * 4;
+            iou[an] = z;
+            dec[an * (4 + nc) + 4] = cls_at.clamp(0.0, 1.0);
+            dec[an * (4 + nc) + 5] = (cls_exact * 1.15).clamp(0.0, 1.0);
+        }
+        // Explicitly place NaN, +Inf, and -Inf IoU logit / class score guards.
+        iou[60] = 2.0;
+        dec[60 * (4 + nc) + 4] = f32::NAN;
+        dec[60 * (4 + nc) + 5] = 0.9;
+        iou[61] = f32::NAN;
+        dec[61 * (4 + nc) + 4] = 0.95;
+        iou[62] = f32::INFINITY;
+        dec[62 * (4 + nc) + 4] = 0.9;
+        iou[63] = f32::NEG_INFINITY;
+        dec[63 * (4 + nc) + 4] = 0.95;
+
+        let dec_gpu = Tensor::from_vec(dec.clone(), [1, a, 4 + nc]).unwrap().to_device(dev).unwrap();
+        let dec_ca = dec_gpu.transpose(1, 2).unwrap().contiguous().unwrap();
+        let iou_cpu = Tensor::from_vec(iou.clone(), [1, 1, a]).unwrap();
+        let iou_gpu = if dt == DType::F16 {
+            iou_cpu.to_dtype(DType::F16).unwrap().to_device(dev).unwrap()
+        } else {
+            iou_cpu.to_device(dev).unwrap()
+        };
+        let meta =
+            vec![folo_data::ImageMeta { index: 0, orig_size: [64, 64], ratio: [1.0, 1.0], pad: [0.0, 0.0] }];
+
+        // Reference: serial CPU decode + fuse_cls_iou_scores + postprocess_with_inputs.
+        let mut ref_imgs = crate::model::HeadOutput::split_decoded(&dec, a, nc);
+        crate::model::v2::fuse_cls_iou_scores(&mut ref_imgs[0].1, &iou, nc, alpha);
+        let serial_dets = crate::nms::postprocess_with_inputs(
+            &ref_imgs[0].0,
+            &ref_imgs[0].1,
+            crate::nms::DflInputs::default(),
+            nc,
+            &cfg.nms,
+            HeadMode::O2m,
+        );
+        assert!(!serial_dets.is_empty(), "{dt:?}: expected non-empty boundary detections");
+
+        // Schedule A (`most = 0` -> `cap = 83` -> non-overflow `Outputs::Pairs` with `from_pairs == 1`).
+        let cap = pair_capacity(0, a, nc).expect("most=0 fits pair_capacity");
+        let conf_guard =
+            iou_pairs_conf_guard(&cfg.nms, cfg.iou_alpha, HeadMode::O2m, dev).expect("conf=0.25 uses pairs");
+        let pairs = folo_gpu::detect::multi_label_candidates_iou(&dec_ca, &iou_gpu, conf_guard, cap).unwrap();
+        let boxes = dec_ca.narrow(1, 0, 4).unwrap();
+        let most_zero = AtomicUsize::new(0);
+        let mut post_pairs = Post::new(Evaluator::new(nc), &most_zero);
+        post_pairs
+            .add(
+                Decoded {
+                    images: Outputs::Pairs {
+                        pairs,
+                        boxes,
+                        overflow: PairsOverflow::DeviceIou {
+                            decoded: dec_ca,
+                            iou_raw: iou_gpu.clone(),
+                            iou_alpha: alpha,
+                        },
+                        cap,
+                        anchors: a,
+                    },
+                    edge_pixels: None,
+                    aux: DflAuxOutputs::Host(DflAux::default()),
+                    nc,
+                    mode: HeadMode::O2m,
+                    truths: vec![Vec::new()],
+                    meta: meta.clone(),
+                },
+                &*ds,
+                &cfg,
+            )
+            .unwrap();
+        assert_eq!(post_pairs.from_pairs, 1, "{dt:?}: sparse image must stay on Outputs::Pairs");
+
+        // Schedule B (`most = 100` -> `pair_capacity == None` -> `Outputs::DeviceIou` with `from_pairs == 0`).
+        assert_eq!(pair_capacity(100, a, nc), None);
+        let most_high = AtomicUsize::new(100);
+        let mut post_dev = Post::new(Evaluator::new(nc), &most_high);
+        post_dev
+            .add(
+                Decoded {
+                    images: Outputs::DeviceIou { decoded: dec_gpu, iou_raw: iou_gpu, anchors: a },
+                    edge_pixels: None,
+                    aux: DflAuxOutputs::Host(DflAux::default()),
+                    nc,
+                    mode: HeadMode::O2m,
+                    truths: vec![Vec::new()],
+                    meta,
+                },
+                &*ds,
+                &cfg,
+            )
+            .unwrap();
+        assert_eq!(post_dev.from_pairs, 0);
+
+        assert_eq!(
+            post_pairs.kept[0].1, post_dev.kept[0].1,
+            "{dt:?}: Outputs::Pairs and Outputs::DeviceIou must match bit-exact at conf cutoff"
+        );
+        assert_eq!(
+            post_pairs.kept[0].1, serial_dets,
+            "{dt:?}: Outputs::Pairs must match serial CPU fuse_cls_iou_scores bit-exact"
+        );
+    }
+}
+
+#[test]
+fn iou_pairs_subnormal_floor_falls_back_to_device_iou_bit_exact() {
+    let Some(dev) = gpu() else { return };
+    let (_, ds) = untrained(Device::Cpu);
+    let (a, nc, alpha) = (84usize, 2usize, DEFAULT_IOU_FUSION_ALPHA);
+    let tiny_conf = f32::MIN_POSITIVE.sqrt().next_up();
+    let mut cfg = ValConfig { samples: 0, keep_detections: true, workers: 0, ..ValConfig::new(64, 1) };
+    cfg.nms.conf = tiny_conf;
+    cfg.iou_alpha = alpha;
+
+    // Below `conf_guard^2 >= 4 * f32::MIN_POSITIVE`, GPU IoU compaction must fall back to dense DeviceIou
+    // so FTZ subnormal flush on `p_iou` cannot drop a true CPU candidate (`iou_raw = 0xc2aeac4f`, `cls = 1.0`).
+    assert_eq!(iou_pairs_conf_guard(&cfg.nms, alpha, HeadMode::O2m, dev), None);
+
+    let mut dec = vec![0.0f32; a * (4 + nc)];
+    let mut iou = vec![-120.0f32; a];
+    for j in 0..a {
+        let r = j * (4 + nc);
+        dec[r] = 4.0;
+        dec[r + 1] = 4.0;
+        dec[r + 2] = 20.0;
+        dec[r + 3] = 20.0;
+    }
+    iou[5] = f32::from_bits(0xc2aeac4f);
+    dec[5 * (4 + nc) + 4] = 1.0;
+
+    let mut ref_imgs = crate::model::HeadOutput::split_decoded(&dec, a, nc);
+    crate::model::v2::fuse_cls_iou_scores(&mut ref_imgs[0].1, &iou, nc, alpha);
+    let serial_dets = crate::nms::postprocess_with_inputs(
+        &ref_imgs[0].0,
+        &ref_imgs[0].1,
+        crate::nms::DflInputs::default(),
+        nc,
+        &cfg.nms,
+        HeadMode::O2m,
+    );
+    assert_eq!(serial_dets.len(), 1, "CPU reference must keep the 0xc2aeac4f anchor above tiny_conf");
+
+    let dec_gpu = Tensor::from_vec(dec, [1, a, 4 + nc]).unwrap().to_device(dev).unwrap();
+    let iou_gpu = Tensor::from_vec(iou, [1, 1, a]).unwrap().to_device(dev).unwrap();
+    let most = AtomicUsize::new(0);
+    let mut post = Post::new(Evaluator::new(nc), &most);
+    post.add(
+        Decoded {
+            images: Outputs::DeviceIou { decoded: dec_gpu, iou_raw: iou_gpu, anchors: a },
+            edge_pixels: None,
+            aux: DflAuxOutputs::Host(DflAux::default()),
+            nc,
+            mode: HeadMode::O2m,
+            truths: vec![Vec::new()],
+            meta: vec![folo_data::ImageMeta {
+                index: 0,
+                orig_size: [64, 64],
+                ratio: [1.0, 1.0],
+                pad: [0.0, 0.0],
+            }],
+        },
+        &*ds,
+        &cfg,
+    )
+    .unwrap();
+    assert_eq!(post.from_pairs, 0);
+    assert_eq!(post.kept[0].1, serial_dets);
+
+    // End-to-end GPU validate_counted_inner at `tiny_conf` must also take DeviceIou (`from_pairs == 0`).
+    let v2_cfg = crate::model::v2::FoloV2Config::new("n", 2).unwrap().with_iou_head(true);
+    let mut model = FoloV2Model::with_rng(v2_cfg, &mut folo_core::rng::Rng::seed(2317)).unwrap();
+    model.to_device(dev).unwrap();
+    model.eval();
+    let ds_small: Arc<dyn Dataset> = Arc::new(
+        SyntheticDataset::new(
+            SyntheticConfig {
+                images: 2,
+                classes: vec!["circle".into(), "square".into()],
+                imgsz: 64,
+                seed: 2317,
+                val_fraction: 0.0,
+                ..SyntheticConfig::default()
+            },
+            Split::Train,
+        )
+        .unwrap(),
+    );
+    let (_, from_pairs) = validate_counted_inner(ValModel::V2(&model), ds_small, &cfg).unwrap();
+    assert_eq!(from_pairs, 0, "tiny_conf below FTZ floor must stay on Outputs::DeviceIou");
+}

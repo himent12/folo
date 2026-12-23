@@ -76,8 +76,8 @@ pub(super) fn act_prelude(act: u32, need_bwd: bool) -> &'static str {
              }\n"
         }
         (_, false) => {
-            "fn gn_sigm4(x: vec4<f32>) -> vec4<f32> { let e = exp(-abs(x)); let r = vec4<f32>(1.0) / (vec4<f32>(1.0) + e); return select(e * r, r, x >= vec4<f32>(0.0)); }\n\
-             fn gn_act_fwd(x: vec4<f32>) -> vec4<f32> { return x * gn_sigm4(x); }\n"
+            "// Compute `(x * e) * r` for x < 0 to match `adagn_act` bit-for-bit and avoid the observed NVIDIA Vulkan Tier-2 reassociation.\n\
+             fn gn_act_fwd(x: vec4<f32>) -> vec4<f32> { let e = exp(-abs(x)); let r = vec4<f32>(1.0) / (vec4<f32>(1.0) + e); return select(x * e, x, x >= vec4<f32>(0.0)) * r; }\n"
         }
         (_, true) => {
             "fn gn_sigm4(x: vec4<f32>) -> vec4<f32> { let e = exp(-abs(x)); let r = vec4<f32>(1.0) / (vec4<f32>(1.0) + e); return select(e * r, r, x >= vec4<f32>(0.0)); }\n\

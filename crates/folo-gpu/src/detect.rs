@@ -494,6 +494,57 @@ pub fn multi_label_candidates(decoded: &Tensor, conf: f32, cap: usize) -> Result
     Ok(out)
 }
 
+/// Extracts multi-label IoU-screened candidates directly from channel-major `decoded_ca [B, 4 + nc, A]` (`F32`)
+/// and `iou_raw [B, 1, A]` (`F32` or packed `F16`, works without `shader-f16`) on a folo-gpu device.
+///
+/// Classifies `NaN` / `±Inf` in raw IEEE-754 integer bits before float arithmetic and emits
+/// `(anchor, class, raw_cls bits)` for pairs where `sqrt(clamp(raw_cls, 0, 1) * sigmoid(iou_raw)) > conf_guard`,
+/// so the caller can compute exact CPU fused scores on surviving pairs.
+pub fn multi_label_candidates_iou(
+    decoded_ca: &Tensor,
+    iou_raw: &Tensor,
+    conf_guard: f32,
+    cap: usize,
+) -> Result<Tensor> {
+    let [b, rows, a] = *decoded_ca.dims() else {
+        return Err(err(format!(
+            "candidates_iou: decoded_ca must be [B, 4 + nc, A], got {:?}",
+            decoded_ca.dims()
+        )));
+    };
+    if rows <= 4 || decoded_ca.dtype() != DType::F32 {
+        return Err(err(format!(
+            "candidates_iou: decoded_ca must be f32 [B, 4 + nc, A], got {:?} {:?}",
+            decoded_ca.dtype(),
+            decoded_ca.dims()
+        )));
+    }
+    if iou_raw.dims() != [b, 1, a] {
+        return Err(err(format!("candidates_iou: iou_raw must be [{b}, 1, {a}], got {:?}", iou_raw.dims())));
+    }
+    if iou_raw.device() != decoded_ca.device() {
+        return Err(Error::DeviceMismatch {
+            op: "folo_gpu::detect::multi_label_candidates_iou",
+            lhs: decoded_ca.device(),
+            rhs: iou_raw.device(),
+        });
+    }
+    let device = decoded_ca.device();
+    let ctx = context_for(device).ok_or_else(|| err(format!("{device} is not a folo-gpu device")))?;
+    let iou_kdt = match iou_raw.dtype() {
+        DType::F32 => crate::DType::F32,
+        DType::F16 => crate::DType::F16,
+        dt => return Err(err(format!("candidates_iou: unsupported iou_raw dtype {dt}"))),
+    };
+    let bufs = Buffers { ctx, device };
+    let (_keep_dec, dec) = dense(decoded_ca)?;
+    let (_keep_iou, iou) = dense(iou_raw)?;
+    let (out, out_b) = bufs.alloc(DType::U32, &[b, candidate_region_words(cap)], false)?;
+    k::multi_label_candidates_iou(&bufs.ctx, &dec, &iou, &out_b, b, a, rows - 4, cap, conf_guard, iou_kdt)
+        .map_err(gpu)?;
+    Ok(out)
+}
+
 /// Fused single-pass per-anchor DFL statistics: `box_raw [B, 4·rm, A]` (`F32`/`F16`) → `F32 [B, ch, A]`.
 pub fn dfl_stats(box_raw: &Tensor, rm: usize, want_moments: bool, want_ent: bool) -> Result<Option<Tensor>> {
     if rm == 0 || rm > MAX_REG_MAX || !(want_moments || want_ent) {
@@ -758,6 +809,128 @@ mod tests {
                 "{label}: {} vs {want_loss}",
                 stats[2]
             );
+        }
+    }
+
+    #[test]
+    fn multi_label_candidates_iou_screens_raw_cls_f32_f16_wide_nc_nan_and_overflow() {
+        let dev = dev!();
+        let sigm = |z: f32| if z >= 0.0 { 1.0 / (1.0 + (-z).exp()) } else { z.exp() / (1.0 + z.exp()) };
+        let run_on = |target_dev: Device, dts: &[DType], label: &str| {
+            for &nc in &[5usize, 129usize] {
+                let (b, a, conf) = (2usize, 11usize, 0.30f32);
+                let conf_guard = conf * (1.0 - 1e-4);
+                let mut rng = folo_core::rng::Rng::seed(9900 + nc as u64);
+                let mut dec = vec![0.0f32; b * (4 + nc) * a];
+                let mut iou = vec![0.0f32; b * a];
+                for i in 0..b {
+                    for j in 0..a {
+                        for k in 0..4 {
+                            dec[(i * (4 + nc) + k) * a + j] = (j * 4 + k) as f32;
+                        }
+                        iou[i * a + j] = match (i, j) {
+                            (0, 2) => f32::NAN,
+                            (0, 3) => f32::INFINITY,
+                            (0, 4) => f32::NEG_INFINITY,
+                            _ => rng.next_f32() * 8.0 - 4.0,
+                        };
+                        for c in 0..nc {
+                            dec[(i * (4 + nc) + 4 + c) * a + j] = match (i, j, c) {
+                                (1, 3, 1) => f32::NAN,
+                                (0, 3, 0) => 0.9,
+                                (0, 3, 1) => f32::INFINITY,
+                                (0, 4, 0) => 0.95,
+                                (1, 5, c) if c == nc - 1 => 0.95,
+                                _ => rng.next_f32(),
+                            };
+                        }
+                    }
+                }
+                let dec_g =
+                    Tensor::from_vec(dec.clone(), [b, 4 + nc, a]).unwrap().to_device(target_dev).unwrap();
+                for &dt in dts {
+                    let iou_cpu = Tensor::from_vec(iou.clone(), [b, 1, a]).unwrap();
+                    let iou_src =
+                        if dt == DType::F16 { iou_cpu.to_dtype(DType::F16).unwrap() } else { iou_cpu };
+                    let iou_g = iou_src.to_device(target_dev).unwrap();
+                    let iou_eff = if dt == DType::F16 {
+                        iou_src.to_dtype(DType::F32).unwrap().to_vec::<f32>().unwrap()
+                    } else {
+                        iou.clone()
+                    };
+                    for cap in [a * nc, 4usize] {
+                        let out = multi_label_candidates_iou(&dec_g, &iou_g, conf_guard, cap).unwrap();
+                        let words = out.to_vec::<u32>().unwrap();
+                        let region = candidate_region_words(cap);
+                        for i in 0..b {
+                            let count = words[i * region] as usize;
+                            let mut got = Vec::new();
+                            for w in words[i * region + 1..][..3 * count.min(cap)].as_chunks::<3>().0 {
+                                got.push((w[0] as usize, w[1] as usize, w[2]));
+                            }
+                            got.sort_unstable();
+                            let mut want_strict = Vec::new();
+                            for j in 0..a {
+                                let z = iou_eff[i * a + j];
+                                if z.is_nan() {
+                                    continue;
+                                }
+                                let p_iou = sigm(z);
+                                for c in 0..nc {
+                                    let cls = dec[(i * (4 + nc) + 4 + c) * a + j];
+                                    if !cls.is_nan() && (cls.clamp(0.0, 1.0) * p_iou).sqrt() > conf {
+                                        want_strict.push((j, c, cls.to_bits()));
+                                    }
+                                }
+                            }
+                            if cap >= a * nc {
+                                assert!(
+                                    count >= want_strict.len(),
+                                    "{label} nc={nc} {dt:?} img={i}: count {count} < {}",
+                                    want_strict.len()
+                                );
+                                for item in &want_strict {
+                                    assert!(
+                                        got.binary_search(item).is_ok(),
+                                        "{label} nc={nc} {dt:?} img={i}: missing {item:?}"
+                                    );
+                                }
+                                for &(j, c, bits) in &got {
+                                    assert!(!iou_eff[i * a + j].is_nan());
+                                    assert_eq!(bits, dec[(i * (4 + nc) + 4 + c) * a + j].to_bits());
+                                }
+                            } else {
+                                assert!(count >= want_strict.len());
+                            }
+                        }
+                    }
+                    // Explicit +Inf IoU (`cls = 0.9, conf = 0.8 -> sqrt(0.9) ~ 0.949`) + -Inf/NaN exclusion.
+                    let out_hi =
+                        multi_label_candidates_iou(&dec_g, &iou_g, 0.8 * (1.0 - 1e-4), a * nc).unwrap();
+                    let w_hi = out_hi.to_vec::<u32>().unwrap();
+                    let n0 = w_hi[0] as usize;
+                    let pairs0: Vec<(u32, u32, u32)> =
+                        w_hi[1..1 + 3 * n0].as_chunks::<3>().0.iter().map(|r| (r[0], r[1], r[2])).collect();
+                    assert!(
+                        pairs0.contains(&(3, 0, 0.9f32.to_bits())),
+                        "{label} {dt:?}: +Inf iou anchor with cls=0.9 must survive conf=0.8"
+                    );
+                    assert!(
+                        pairs0.contains(&(3, 1, f32::INFINITY.to_bits())),
+                        "{label} {dt:?}: +Inf cls with +Inf iou must survive conf=0.8"
+                    );
+                    assert!(
+                        pairs0.iter().all(|&(an, _, _)| an != 2 && an != 4),
+                        "{label} {dt:?}: NaN and -Inf iou anchors must be excluded"
+                    );
+                }
+            }
+        };
+
+        run_on(dev, &[DType::F32, DType::F16], "default");
+        if let Some((ctx_nf, dev_nf)) = crate::tests::alloc_private_no_f16_dev() {
+            assert!(!ctx_nf.caps().shader_f16);
+            run_on(dev_nf, &[DType::F32, DType::F16], "no_shader_f16");
         }
     }
 }
