@@ -174,11 +174,20 @@ export default function ImagesArea(props: {
     const labeled = img.status === 'labeled';
     const prov = img.provenance;
     const emptyState = isEmptyModelProposal(img) ? '0 boxes · confirm empty' : labeled && !img.boxes.length ? 'No objects' : '';
+    const splitText = prov?.split_hint ? splitHintLabel(prov.split_hint) : '';
+    const seenReasons = new Set<string>();
+    const reasonTexts = (prov?.reasons ?? []).flatMap((r) => {
+      const trimmed = r.trim();
+      if (!trimmed || seenReasons.has(trimmed)) return [];
+      seenReasons.add(trimmed);
+      const text = reasonLabel(trimmed);
+      return splitText && text === splitText ? [] : [text];
+    });
     const provParts = prov ? [
       prov.clip,
       typeof prov.timestamp_ms === 'number' && Number.isFinite(prov.timestamp_ms) ? formatTimestampMs(prov.timestamp_ms) : '',
-      prov.split_hint ? splitHintLabel(prov.split_hint) : '',
-      ...(prov.reasons ?? []).map(reasonLabel),
+      splitText,
+      ...reasonTexts,
     ] : [];
     return [emptyState, img.source === 'manual' && img.status !== 'labeling' ? 'Edited' : '', labeled && img.reviewed ? 'Reviewed' : '', img.file, ...provParts, labeled ? count(img.boxes.length, 'box') : img.status].filter(Boolean).join(' ');
   };

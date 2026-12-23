@@ -1,13 +1,13 @@
 // @vitest-environment happy-dom
 // Tests for video active-learning provenance UI: helpers, ProvenanceBadge/ProvenancePanel, gallery filters, editor model-proposal & empty-frame review, and leakage-safe DatasetDialog live preview.
-import { flush as flushSync } from 'fw';
+import { deep, flush as flushSync } from 'fw';
 import { describe, expect, it, vi } from 'vitest';
-import { hub } from '$lib/api/index';
-import type { Dataset, LabelImage, LabelImageProvenance, LabelJob, LabelSplitSummary } from '$lib/api/types';
+import { ApiError, hub } from '$lib/api/index';
+import type { Dataset, LabelDatasetRequest, LabelImage, LabelImageProvenance, LabelJob, LabelSplitSummary } from '$lib/api/types';
 import { parse, router } from '$lib/router';
 import { undescribedFields } from '$lib/ui/fieldA11y';
 import LabelJobPage from '../LabelJob';
-import { DatasetDialog } from './Dialogs';
+import { DatasetDialog, type DatasetDialogProps } from './Dialogs';
 import { LabelTile } from './ImagesArea';
 import {
   formatTimestampMs, hasVideoProvenance, ProvenanceBadge, ProvenancePanel, reasonLabel, splitHintLabel,
@@ -587,5 +587,142 @@ describe('DatasetDialog leakage-safe options and live preview', () => {
     click(randRadio);
     await until(() => previewSpy.mock.calls.some(([, r]) => r.split_strategy === 'random') && !createBtn().disabled, 'random unblocks create');
     expect(createSpy).not.toHaveBeenCalled();
+
+    // Informational override warning mentioning a clip named `reserved untouched test frames.mp4` must NOT false-trigger the holdout gate!
+    env.resetSubcase();
+    vi.spyOn(hub.api, 'previewLabelDataset').mockResolvedValue({
+      strategy: 'temporal_blocks', reviewed_only: true, total_images: 4, eligible_images: 4,
+      train_images: 3, val_images: 1, test_images: 0,
+      excluded_unreviewed: 0, excluded_unlabeled: 0, excluded_guard_gap: 0, excluded_near_duplicates: 0,
+      warnings: ["Explicit val_clips moved clip 'reserved untouched test frames.mp4' from test hint into val."],
+    });
+    env.open(DatasetDialog, { open: true, job: fixture.job, images: fixture.images, oncreated: noop });
+    await until(() => q('[data-preview-train]').textContent?.includes('3'), 'override preview');
+    expect(createBtn().disabled).toBe(false);
+  });
+
+  it('handles legacy servers without label_video_splits, mid-open proposal arrival, stale/error preview gating, clip pruning, and bad numeric input', async () => {
+    const createBtn = () => q<HTMLButtonElement>('dialog[open] footer button[type="submit"]');
+    const job = await hub.api.labelJob('lb_51d0');
+    const plainImages = (await hub.api.labelImages('lb_51d0', { limit: 10 })).images;
+
+    // 1. Legacy server (`hub.features` lacks `label_video_splits`): hides unsupported safeguard controls and sends minimal payload.
+    const prevFeatures = hub.features;
+    hub.features = ['label'];
+    try {
+      const pSpy = vi.spyOn(hub.api, 'previewLabelDataset');
+      const cSpy = vi.spyOn(hub.api, 'createLabelDataset');
+      const oncreated = vi.fn();
+      env.open(DatasetDialog, { open: true, job, images: plainImages, oncreated });
+      expect(switchByLabel('Reviewed truth only')).toBeNull();
+      expect(document.querySelector('[data-preview-legacy]')).not.toBeNull();
+      expect(pSpy).not.toHaveBeenCalled();
+      expect(createBtn().disabled).toBe(false);
+      submitForm();
+      await vi.waitFor(() => expect(oncreated).toHaveBeenCalled());
+      expect(cSpy).toHaveBeenCalledWith('lb_51d0', { name: 'fasteners-review', val_fraction: 0.2 });
+
+      // On a legacy server with unreviewed model proposals, Create is blocked so proposals cannot silently enter training.
+      env.resetSubcase();
+      hub.features = ['label'];
+      const unrevModel = [makeLabelImage({ id: 'm_unrev', status: 'labeled', source: 'model', reviewed: false })];
+      env.open(DatasetDialog, { open: true, job, images: unrevModel, oncreated: noop });
+      expect(createBtn().disabled).toBe(true);
+      expect(q('dialog[open] footer .why').textContent).toMatch(/cannot enforce Reviewed truth only/i);
+    } finally {
+      hub.features = prevFeatures;
+    }
+
+    // 2. 404 preview fallback hides unsupported controls and allows classic export.
+    env.resetSubcase();
+    vi.spyOn(hub.api, 'previewLabelDataset').mockRejectedValue(new ApiError(404, 'not_found', 'no preview'));
+    const c404 = vi.spyOn(hub.api, 'createLabelDataset');
+    const done404 = vi.fn();
+    env.open(DatasetDialog, { open: true, job, images: plainImages, oncreated: done404 });
+    await until(() => !!document.querySelector('[data-preview-legacy]'), '404 legacy fallback');
+    expect(switchByLabel('Reviewed truth only')).toBeNull();
+    expect(createBtn().disabled).toBe(false);
+    submitForm();
+    await vi.waitFor(() => expect(done404).toHaveBeenCalled());
+    expect(c404).toHaveBeenCalledWith('lb_51d0', { name: 'fasteners-review', val_fraction: 0.2 });
+
+    // 3. Mid-open proposal arrival flips `reviewedOnly` to true unless the user explicitly opted out.
+    env.resetSubcase();
+    const openProps = deep<DatasetDialogProps>({ open: true, job, images: plainImages, oncreated: noop });
+    env.open(DatasetDialog, openProps);
+    await until(() => !createBtn().disabled, 'classic ready');
+    expect(switchByLabel('Reviewed truth only')?.checked).toBe(false);
+    openProps.images = [...plainImages, makeLabelImage({ id: 'late_prop', status: 'labeled', source: 'model', reviewed: false })];
+    flushSync();
+    expect(switchByLabel('Reviewed truth only')?.checked).toBe(true);
+
+    // 4. Non-404 preview error clears stale zero-train summary, gates Create cleanly, and Retry recovers.
+    env.resetSubcase();
+    const vid = makeVideoJobFixture(false);
+    let call = 0;
+    vi.spyOn(hub.api, 'previewLabelDataset').mockImplementation((_id, req) => {
+      call++;
+      if (call === 1) {
+        return Promise.resolve({
+          strategy: 'temporal_blocks', reviewed_only: true, total_images: 4, eligible_images: 0,
+          train_images: 0, val_images: 0, test_images: 0,
+          excluded_unreviewed: 4, excluded_unlabeled: 0, excluded_guard_gap: 0, excluded_near_duplicates: 0,
+        });
+      }
+      if (call === 2) return Promise.reject(new ApiError(503, 'unavailable', 'temporary backend hiccup'));
+      return Promise.resolve({
+        strategy: req.split_strategy ?? 'temporal_blocks', reviewed_only: !!req.reviewed_only, total_images: 4, eligible_images: 4,
+        train_images: 3, val_images: 1, test_images: 0,
+        excluded_unreviewed: 0, excluded_unlabeled: 0, excluded_guard_gap: 0, excluded_near_duplicates: 0,
+      });
+    });
+    env.open(DatasetDialog, { open: true, job: vid.job, images: vid.images, oncreated: noop });
+    await until(() => q('dialog[open] footer .why').textContent?.includes('No reviewed training images'), 'initial zero-train');
+    click(switchByLabel('Reviewed truth only')!);
+    await until(() => !!document.querySelector('[data-preview-error]'), 'transient preview error');
+    expect(createBtn().disabled).toBe(true);
+    expect(q('dialog[open] footer .why').textContent).toMatch(/Split preview failed/i);
+    expect(q('dialog[open] footer .why').textContent).not.toMatch(/No reviewed training images/i);
+    click(q<HTMLButtonElement>('[data-preview-retry]'));
+    await until(() => !createBtn().disabled && q('[data-preview-train]').textContent?.includes('3'), 'retry recovered');
+
+    // 5. Pending preview gates Create while settings change; invalid numeric input gates Create; removed clip is pruned from request.
+    env.resetSubcase();
+    const revVid = makeVideoJobFixture(true);
+    const gate = deferred<LabelSplitSummary>();
+    let nCalls = 0;
+    const reqs: LabelDatasetRequest[] = [];
+    vi.spyOn(hub.api, 'previewLabelDataset').mockImplementation((_id, req) => {
+      reqs.push(req);
+      nCalls++;
+      if (nCalls === 2) return gate.promise;
+      return Promise.resolve({
+        strategy: 'temporal_blocks', reviewed_only: true, total_images: 4, eligible_images: 4,
+        train_images: 2, val_images: 1, test_images: 1,
+        excluded_unreviewed: 0, excluded_unlabeled: 0, excluded_guard_gap: 0, excluded_near_duplicates: 0,
+      });
+    });
+    const clipProps = deep<DatasetDialogProps>({ open: true, job: revVid.job, images: revVid.images, oncreated: noop });
+    env.open(DatasetDialog, clipProps);
+    await until(() => !createBtn().disabled, 'initial valid preview');
+    click(q<HTMLButtonElement>('[data-val-clip="dashcam-02.mp4"]'));
+    expect(createBtn().disabled).toBe(true);
+    expect(q('dialog[open] footer .why').textContent).toMatch(/Checking split preview/i);
+    gate.resolve({
+      strategy: 'temporal_blocks', reviewed_only: true, total_images: 4, eligible_images: 4,
+      train_images: 2, val_images: 1, test_images: 1,
+      excluded_unreviewed: 0, excluded_unlabeled: 0, excluded_guard_gap: 0, excluded_near_duplicates: 0,
+    });
+    await until(() => !createBtn().disabled, 'clip preview settled');
+    // Removing every image of `dashcam-02.mp4` via SSE prunes it from `val_clips` on subsequent requests.
+    clipProps.images = revVid.images.filter((im) => im.provenance?.clip !== 'dashcam-02.mp4');
+    flushSync();
+    await until(() => reqs.length >= 3, 'pruned clip preview');
+    expect(reqs.at(-1)?.val_clips).toBeUndefined();
+
+    // Out-of-range / non-integer numeric inputs show validation errors and disable Create.
+    typeInput(q<HTMLInputElement>('dialog[open] input[id$="-dedup"]'), '1.5');
+    expect(createBtn().disabled).toBe(true);
+    expect(q('dialog[open] footer .why').textContent).toMatch(/Fix the split settings first/i);
   });
 });

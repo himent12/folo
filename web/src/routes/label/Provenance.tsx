@@ -152,7 +152,7 @@ export function ProvenanceBadge(props: ProvenanceBadgeProps) {
             </span>
           ) : null}
           <For each={shownReasons.get()}>
-            {(r) => <span class={`pchip tone-${reasonTone(r())}`} data-reason={r()}>{reasonLabel(r())}</span>}
+            {(r) => <span class={`pchip tone-${reasonTone(r())}`} data-reason={r()} title={reasonLabel(r())}>{reasonLabel(r())}</span>}
           </For>
           {overflow.get() > 0 ? <span class="pchip tone-neutral num">+{overflow.get()}</span> : null}
         </span>
@@ -254,7 +254,7 @@ css`
   .prov-clip { min-width: 0; font-size: inherit; }
   .prov-ts { flex: none; font-weight: var(--weight-medium); color: var(--text-secondary); }
   .prov-chips { display: flex; flex-wrap: wrap; gap: 2px; min-width: 0; }
-  .pchip { display: inline-flex; align-items: center; height: 16px; padding: 0 4px; border-radius: var(--radius-xs); background: var(--bg-scrim); color: var(--text-primary); font-size: var(--type-micro-size); /* small: image chip */ font-weight: var(--weight-medium); line-height: 1; white-space: nowrap; backdrop-filter: blur(4px); }
+  .pchip { display: inline-block; max-width: 100%; overflow: hidden; text-overflow: ellipsis; height: 16px; line-height: 16px; padding: 0 4px; border-radius: var(--radius-xs); background: var(--bg-scrim); color: var(--text-primary); font-size: var(--type-micro-size); /* small: image chip */ font-weight: var(--weight-medium); white-space: nowrap; backdrop-filter: blur(4px); }
   :global([data-theme='light']) .pchip { background: color-mix(in srgb, var(--bg-overlay) 88%, transparent); }
   .pchip.split-test, .pchip.tone-info { box-shadow: inset 0 0 0 1px var(--info-solid); }
   .pchip.tone-warning { box-shadow: inset 0 0 0 1px var(--warning-solid); }

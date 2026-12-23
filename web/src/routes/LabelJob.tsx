@@ -37,7 +37,7 @@ import { AgentChoice, Instructions } from './label/agentChoice';
 import { AddImagesDialog, DatasetDialog, JobDialog, labelUnavailable, Unsupported } from './label/Dialogs';
 import Editor from './label/Editor';
 import ImagesArea, { inFilter, type Show } from './label/ImagesArea';
-import { extraReasons, hasVideoProvenance } from './label/Provenance';
+import { extraReasons, hasVideoProvenance, STANDARD_REASONS } from './label/Provenance';
 import { Uploads } from './label/UploadStatus';
 import { images as imagesText, jobStatus, toLabel } from './label/words';
 import { datasetPresence, datasetsFor, type DatasetPresence } from './overview/newDatasets';
@@ -87,7 +87,9 @@ export default function LabelJob() {
   const reason = computed(() => {
     if (!videoJob.get()) return null;
     const raw = router.route.query.get('reason')?.trim();
-    return raw || null;
+    if (!raw) return null;
+    const known = (STANDARD_REASONS as readonly string[]).includes(raw) || customReasons.get().includes(raw);
+    return known ? raw : null;
   });
   const splitFilter = computed<Split | null>(() => {
     if (!videoJob.get()) return null;

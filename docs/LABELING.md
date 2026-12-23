@@ -63,12 +63,12 @@ images you may not share with them.
    group into one step until released; desktop viewports also show a compact keyboard hint strip). Saving marks it as labeled by hand
    and reviewed. With focus on the canvas, `Enter` saves and advances. `Ctrl+S` or `⌘S` saves and stays on
    the image. Its tile then says Edited and Reviewed. When the agent's boxes are right, **Looks right** (`Enter`) marks them reviewed and opens the next
-   image to review; for unreviewed model-proposed frames (`source: "model"`), the editor displays a **Video provenance**
+   image to review; for any frame carrying video provenance, the editor displays a **Video provenance**
    inspector card (clip, timestamp and frame index, primary and optional comparison model, all selection reasons,
-   detail note, priority score, split role, and original proposed box count vs current boxes) and labels the primary
-   approval action **Approve proposals** when boxes were proposed or **Confirm empty frame** when 0 boxes were
-   proposed (marking `reviewed: true` with `boxes: []`), while drawing missed boxes saves them as hand-edited and
-   reviewed (`source: "manual"`). The To review and Reviewed filters and the count in the header show how far you are. A save or
+   detail note, priority score, split role, and original proposed box count vs current boxes). For unreviewed
+   model-proposed frames (`source: "model"`), the primary approval action is labeled **Approve proposals** when boxes
+   were proposed or **Confirm empty frame** when 0 boxes were proposed (marking `reviewed: true` with `boxes: []`),
+   while drawing missed boxes saves them as hand-edited and reviewed (`source: "manual"`). The To review and Reviewed filters and the count in the header show how far you are. A save or
    a Looks right is made on the boxes you see: if another tab, the CLI or an agent changed them first, nothing is
    saved or marked, your edits stay, and the editor shows the new boxes to look at again. To ask the agent for
    a correction, describe the change in the editor, for example “Tighten the box around the handle.” If the
@@ -91,7 +91,11 @@ images you may not share with them.
    **Untouched test clips** overrides populated from the job's clip metadata. A live **Split preview** panel calls
    `POST /api/label/jobs/{id}/dataset/preview` as settings change, showing `Train`, `Val`, and `Untouched test` counts,
    exclusions (`unreviewed`, `unlabeled`, `guard gap`, `near-duplicates`), minimum cross-split temporal gap and `dHash`
-   distance, and server warnings, disabling export whenever `0` training images remain.
+   distance, and server warnings. Export waits for a fresh successful preview matching the current settings and is
+   disabled whenever `0` training images remain or when `reviewed_only` + `temporal_blocks` still has unreviewed
+   reserved untouched test frames. Against older servers without `label_video_splits`, Studio hides the unsupported
+   safeguard controls, exports classic random train/val splits on plain jobs, and blocks silent export of unreviewed
+   model proposals.
 
 When two people edit a job, Studio and Desktop send the previous values of the fields they change.
 On servers with `label_job_expect`, a rename can save alongside an instruction edit. If both people
