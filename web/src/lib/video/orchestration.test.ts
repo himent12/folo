@@ -666,13 +666,11 @@ describe('video handoff end-to-end against MockApi', () => {
     expect(evalZeroVsNonZero.afterSnapshot.boxes).toBeGreaterThan(0);
     expect(evalZeroVsNonZero.comparison.verdict).toBe('unmatched');
 
-    // Dataset revision change between sequential evaluations (e.g., box moved preserving counts) MUST yield `unmatched`.
-    valSpy.mockImplementation(origVal);
-    const origDataset = api.dataset.bind(api);
-    let dsReadIdx = 0;
-    const dsSpy = vi.spyOn(api, 'dataset').mockImplementation(async (id) => {
-      const ds = await origDataset(id);
-      return { ...ds, revision: ++dsReadIdx <= 2 ? 'rev_1' : 'rev_2' };
+    // Dataset revision change between sequential `/api/val` reports (e.g., box moved preserving counts) MUST yield `unmatched`.
+    let revCallIdx = 0;
+    valSpy.mockImplementation(async (body) => {
+      const report = await origVal(body);
+      return { ...report, dataset_revision: ++revCallIdx === 1 ? 'split:aaa' : 'split:bbb' };
     });
     const evalRevDrift = await evaluateBeforeAfterModels(api, {
       datasetId: dataset.id,
@@ -685,7 +683,23 @@ describe('video handoff end-to-end against MockApi', () => {
     expect(evalRevDrift.comparison.settingsMatched).toBe(false);
     expect(evalRevDrift.comparison.verdict).toBe('unmatched');
     expect(evalRevDrift.comparison.settingDifferences.some((d) => /dataset revision/i.test(d))).toBe(true);
-    dsSpy.mockRestore();
+
+    // Missing revisions across both reports and dataset reads MUST ALSO yield `unmatched` (never certify unverified data).
+    valSpy.mockImplementation(async (body) => {
+      const { dataset_revision: _omit, ...rest } = await origVal(body);
+      return rest;
+    });
+    const evalUnverified = await evaluateBeforeAfterModels(api, {
+      datasetId: dataset.id,
+      beforeModelId: 'm_shapes_e5',
+      afterModelId: finished.model_id!,
+      imgsz: 640,
+      conf: 0.25,
+      iou: 0.7,
+    });
+    expect(evalUnverified.comparison.settingsMatched).toBe(false);
+    expect(evalUnverified.comparison.verdict).toBe('unmatched');
+    expect(evalUnverified.comparison.settingDifferences.some((d) => /dataset revision/i.test(d))).toBe(true);
 
     // Fallback to `checkpoint_val` disclosure when dataset has no `test` split, and defaults conf to 0.001 (COCO mAP).
     valSpy.mockRestore();
@@ -762,12 +776,16 @@ describe('video handoff end-to-end against MockApi', () => {
     expect(freshRes.added.added[0]!.provenance?.dhash).toBe(formatDhash(dhashRgba(fShared.rgba, fShared.width, fShared.height)));
 
     // 2. Leakage guard: if only the `train` copy is reviewed while the reserved `test` copy is still unreviewed,
-    //    BOTH `exportReviewedVideoDataset` AND direct `createLabelDataset` MUST refuse so `train-dup.bmp` cannot leak!
+    //    `temporal_blocks` refuses (both via `exportReviewedVideoDataset` and direct `createLabelDataset`),
+    //    while `random` (which does not reserve a `test` split) skips unreviewed frames and succeeds cleanly!
     const trainImgs = freshRes.added.added.filter((im) => im.provenance?.split_hint === 'train');
     for (const im of trainImgs) await api.reviewLabelImage(freshRes.job.id, im.id, true);
     const splitReq = buildVideoDatasetRequest({ valFraction: 0, guardGapSec: 15, dedupDhashDistance: null });
     await expect(exportReviewedVideoDataset(api, freshRes.job.id, splitReq)).rejects.toBeInstanceOf(UnreviewedTestHoldoutError);
     await expect(api.createLabelDataset(freshRes.job.id, splitReq)).rejects.toMatchObject({ status: 400, code: 'invalid_dataset' });
+    const randOk = await api.previewLabelDataset(freshRes.job.id, { val_fraction: 0, reviewed_only: true, split_strategy: 'random' });
+    expect([randOk.train_images, randOk.excluded_unreviewed]).toEqual([2, 1]);
+    expect((randOk.warnings ?? []).some((w) => /reserved untouched test/i.test(w))).toBe(false);
 
     // Once the reserved test copy is reviewed, exact dedup protects `test` and drops `train-dup.bmp` even without a dHash threshold!
     const testImg = freshRes.added.added.find((im) => im.provenance?.split_hint === 'test')!;
@@ -869,7 +887,8 @@ describe('video handoff end-to-end against MockApi', () => {
     expect(plainPrev.val_clips).toBeUndefined();
     expect(plainPrev.test_clips).toBeUndefined();
 
-    // Atomic chunk upload validation in MockApi: invalid box on 2nd file leaves ZERO images inserted in the job.
+    // Atomic chunk upload validation in MockApi: invalid box on 2nd file leaves ZERO images inserted in the job,
+    // and overlapping concurrent uploads of the same bytes deduplicate synchronously at commit time.
     const atomicJob = await api.createLabelJob({ name: 'atomic-chunk', classes: ['player'] });
     await expect(api.addLabelImages(
       atomicJob.id,
@@ -881,5 +900,14 @@ describe('video handoff end-to-end against MockApi', () => {
       ],
     )).rejects.toMatchObject({ status: 400, code: 'invalid_body' });
     expect((await api.labelJob(atomicJob.id)).counts.images).toBe(0);
+
+    const dupBytes = makeBmp(33);
+    const [u1, u2] = await Promise.all([
+      api.addLabelImages(atomicJob.id, [new File([dupBytes], 'race1.bmp', { type: 'image/bmp' })]),
+      api.addLabelImages(atomicJob.id, [new File([dupBytes], 'race2.bmp', { type: 'image/bmp' })]),
+    ]);
+    expect(u1.added.length + u2.added.length).toBe(1);
+    expect(u1.skipped.length + u2.skipped.length).toBe(1);
+    expect((await api.labelJob(atomicJob.id)).counts.images).toBe(1);
   });
 });

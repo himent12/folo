@@ -355,6 +355,7 @@ fn read_image_thresholds_errors_and_fit_val_omits_oversized_thresholds_whole() {
             model_id: "m_big".into(),
             dataset_id: "ds_big".into(),
             dataset_name: Some("big".into()),
+            dataset_revision: None,
             split: Split::Val,
             imgsz: 640,
             images: 100,

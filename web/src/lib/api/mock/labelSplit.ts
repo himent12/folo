@@ -572,6 +572,7 @@ export function planMockLabelSplit<T extends SplitCandidateImage>(
   }
 
   const reviewedOnly = body.reviewed_only === true;
+  const checkReservedTest = reviewedOnly && strategy === 'temporal_blocks';
   const isReservedTest = (im: SplitCandidateImage): boolean => {
     const clip = clipOf(im);
     const inTest = clip !== null && testClipSet.has(clip);
@@ -585,12 +586,12 @@ export function planMockLabelSplit<T extends SplitCandidateImage>(
   for (const im of images) {
     if (im.status !== 'labeled') {
       excludedUnlabeled++;
-      if (reviewedOnly && isReservedTest(im)) unreviewedReservedTest.push(im.file);
+      if (checkReservedTest && isReservedTest(im)) unreviewedReservedTest.push(im.file);
       continue;
     }
     if (reviewedOnly && !im.reviewed) {
       excludedUnreviewed++;
-      if (isReservedTest(im)) unreviewedReservedTest.push(im.file);
+      if (checkReservedTest && isReservedTest(im)) unreviewedReservedTest.push(im.file);
       continue;
     }
     eligible.push(im);

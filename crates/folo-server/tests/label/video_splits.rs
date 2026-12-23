@@ -850,6 +850,24 @@ async fn meta_security_bounds_corrupt_header_skip_and_folder_tamper_verification
             "invalid_dataset",
         )
         .await;
+    // Random strategy does not reserve a `test` holdout, so reviewed_only=true skips unreviewed frames cleanly.
+    let rand_ok: LabelSplitSummary = f
+        .app
+        .post(
+            &format!("{ouri}/dataset/preview"),
+            json!({ "val_fraction": 0.0, "reviewed_only": true, "split_strategy": "random" }),
+        )
+        .await;
+    assert_eq!((rand_ok.train_images, rand_ok.excluded_unreviewed), (2, 1));
+    assert!(!rand_ok.warnings.iter().any(|w| w.contains("reserved untouched test")));
+    let rand_ds: Dataset = f
+        .app
+        .created(
+            &format!("{ouri}/dataset"),
+            json!({ "name": "order-rand-ok", "val_fraction": 0.0, "reviewed_only": true, "split_strategy": "random" }),
+        )
+        .await;
+    assert_eq!(rand_ds.splits.train, 2);
 
     let test_ids: Vec<String> = second.added.iter().map(|i| i.id.clone()).collect();
     f.review(&ord_job.id, json!({ "image_ids": test_ids, "reviewed": true })).await;

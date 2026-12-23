@@ -40,15 +40,16 @@ fn snapshot_split_input(
     let (mut excluded_unlabeled, mut excluded_unreviewed) = (0u64, 0u64);
     let mut eligible = Vec::new();
     let mut unreviewed_reserved_test = Vec::new();
+    let check_reserved_test = req.reviewed_only && req.split_strategy == LabelSplitStrategy::TemporalBlocks;
     for r in &state.file.images {
         if r.status != LabelImageStatus::Labeled {
             excluded_unlabeled += 1;
-            if req.reviewed_only && is_reserved_test_record(r, &val_set, &test_set) {
+            if check_reserved_test && is_reserved_test_record(r, &val_set, &test_set) {
                 unreviewed_reserved_test.push(r.file.clone());
             }
         } else if req.reviewed_only && !r.reviewed {
             excluded_unreviewed += 1;
-            if is_reserved_test_record(r, &val_set, &test_set) {
+            if check_reserved_test && is_reserved_test_record(r, &val_set, &test_set) {
                 unreviewed_reserved_test.push(r.file.clone());
             }
         } else {

@@ -1,6 +1,8 @@
 //! Single-flight cached model evaluation (`/api/models/{id}/eval`) and ad-hoc validation (`POST /api/val`).
 
 use std::collections::HashMap;
+use std::fmt::Write as _;
+use std::io::Read as _;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
@@ -12,6 +14,7 @@ use folo_vision::eval::{ImageDiagnostics, diagnose_image, worst_images};
 use folo_vision::val::{ValConfig, val_metrics, validate_detector};
 use folo_vision::{Detector, NmsConfig, Truth, Xyxy};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use crate::engine::{self, FileKey, engine_error};
 use crate::error::{Error, Result};
@@ -269,7 +272,10 @@ pub fn val_extended(
         nms: NmsConfig { conf, iou, ..NmsConfig::val() },
         ..ValConfig::new(imgsz, EVAL_BATCH)
     };
+    let rev_before = eval_split_revision(&ds.root, &ds.classes, split, part);
     let r = validate_detector(&model, Arc::new(part.clone()), &cfg).map_err(engine_error)?;
+    let rev_after = eval_split_revision(&ds.root, &ds.classes, split, part);
+    let dataset_revision = rev_before.filter(|b| rev_after.as_deref() == Some(b.as_str()));
     let diagnostics = diag.map(|d| compute_diagnostics(part, &ds.root, &r.detections, d));
     let thresholds = Some(r.thresholds().clone());
     let images = r.report.num_images;
@@ -279,6 +285,7 @@ pub fn val_extended(
         model_id: m.model.id.clone(),
         dataset_id: dataset.id.clone(),
         dataset_name: Some(dataset.name.clone()),
+        dataset_revision,
         split,
         imgsz,
         images,
@@ -289,6 +296,79 @@ pub fn val_extended(
         },
     };
     Ok(ValExtended { report, diagnostics, thresholds })
+}
+
+const EVAL_REV_FULL_BYTES_LIMIT: u64 = 32 * 1024 * 1024;
+
+/// Content revision of the exact split and ground-truth boxes consumed by `validate_detector`.
+/// Hashes raw image bytes up to 32 MiB total (falling back to `(len, mtime)` for large splits).
+fn eval_split_revision(
+    root: &Path,
+    classes: &[String],
+    split: folo_api::Split,
+    part: &folo_data::FileDataset,
+) -> Option<String> {
+    let entries = part.entries();
+    let mut keys = Vec::with_capacity(entries.len());
+    let mut total_bytes = 0u64;
+    for entry in entries {
+        let fk = FileKey::of(&entry.image).ok()?;
+        total_bytes = total_bytes.saturating_add(fk.len);
+        keys.push(fk);
+    }
+    let hash_bytes = total_bytes <= EVAL_REV_FULL_BYTES_LIMIT;
+
+    let mut hasher = Sha256::new();
+    hasher.update(b"folo-eval-split-rev-v1\0");
+    hasher.update(if hash_bytes { b"bytes\0".as_slice() } else { b"meta\0".as_slice() });
+    hasher.update(split.as_str().as_bytes());
+    hasher.update([0u8]);
+    hasher.update((classes.len() as u64).to_le_bytes());
+    for cls in classes {
+        hasher.update((cls.len() as u64).to_le_bytes());
+        hasher.update(cls.as_bytes());
+    }
+    hasher.update((entries.len() as u64).to_le_bytes());
+
+    let mut buf = [0u8; 64 * 1024];
+    for (entry, fk) in entries.iter().zip(&keys) {
+        let rel = folo_data::paths::relative_to(&entry.image, root);
+        hasher.update((rel.len() as u64).to_le_bytes());
+        hasher.update(rel.as_bytes());
+        hasher.update((entry.boxes.len() as u64).to_le_bytes());
+        for b in &entry.boxes {
+            hasher.update(b.class.to_le_bytes());
+            hasher.update((b.cx + 0.0).to_bits().to_le_bytes());
+            hasher.update((b.cy + 0.0).to_bits().to_le_bytes());
+            hasher.update((b.w + 0.0).to_bits().to_le_bytes());
+            hasher.update((b.h + 0.0).to_bits().to_le_bytes());
+        }
+        hasher.update(fk.len.to_le_bytes());
+        if hash_bytes {
+            let mut f = std::fs::File::open(&entry.image).ok()?;
+            let mut hashed_len = 0u64;
+            loop {
+                let n = f.read(&mut buf).ok()?;
+                if n == 0 {
+                    break;
+                }
+                hashed_len += n as u64;
+                hasher.update(&buf[..n]);
+            }
+            if hashed_len != fk.len {
+                return None;
+            }
+        } else {
+            hasher.update(file_mtime_nanos(fk).to_le_bytes());
+        }
+    }
+
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(digest.len() * 2);
+    for b in digest {
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    Some(hex)
 }
 
 fn compute_diagnostics(
@@ -434,5 +514,50 @@ mod tests {
             assert_eq!((err.status, err.body.code.as_str()), (StatusCode::BAD_REQUEST, "invalid_body"));
         }
         store.shutdown();
+    }
+
+    #[test]
+    fn eval_split_revision_detects_in_place_box_moves_and_image_byte_changes() {
+        let dir = TestDir::new("eval-split-rev");
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("images/train")).unwrap();
+        std::fs::create_dir_all(root.join("labels/train")).unwrap();
+        std::fs::create_dir_all(root.join("images/test")).unwrap();
+        std::fs::create_dir_all(root.join("labels/test")).unwrap();
+        std::fs::write(root.join("data.yaml"), "train: images/train\ntest: images/test\nnames:\n  0: ball\n")
+            .unwrap();
+        let img = folo_data::Image::new(16, 16, [42, 42, 42]);
+        folo_data::write_image(&img, &root.join("images/train/t0.png"), folo_data::ImageFormat::Png).unwrap();
+        std::fs::write(root.join("labels/train/t0.txt"), "0 0.50 0.50 0.20 0.20\n").unwrap();
+        let img_path = root.join("images/test/frame0.png");
+        folo_data::write_image(&img, &img_path, folo_data::ImageFormat::Png).unwrap();
+        let lbl_path = root.join("labels/test/frame0.txt");
+        std::fs::write(&lbl_path, "0 0.50 0.50 0.20 0.20\n").unwrap();
+
+        let ds1 = folo_data::open(root).unwrap();
+        let rev1 =
+            eval_split_revision(&ds1.root, &ds1.classes, Split::Test, ds1.split(folo_data::Split::Test))
+                .expect("revision");
+        let rev1_repeat =
+            eval_split_revision(&ds1.root, &ds1.classes, Split::Test, ds1.split(folo_data::Split::Test))
+                .expect("repeat revision");
+        assert_eq!(rev1, rev1_repeat);
+
+        // In-place box move preserving image and box counts must change the revision immediately.
+        std::fs::write(&lbl_path, "0 0.60 0.50 0.20 0.20\n").unwrap();
+        let ds2 = folo_data::open(root).unwrap();
+        let rev2 =
+            eval_split_revision(&ds2.root, &ds2.classes, Split::Test, ds2.split(folo_data::Split::Test))
+                .expect("moved-box revision");
+        assert_ne!(rev1, rev2);
+
+        // In-place image pixel change must also change the revision.
+        let img2 = folo_data::Image::new(16, 16, [200, 200, 200]);
+        folo_data::write_image(&img2, &img_path, folo_data::ImageFormat::Png).unwrap();
+        let ds3 = folo_data::open(root).unwrap();
+        let rev3 =
+            eval_split_revision(&ds3.root, &ds3.classes, Split::Test, ds3.split(folo_data::Split::Test))
+                .expect("changed-image revision");
+        assert_ne!(rev2, rev3);
     }
 }

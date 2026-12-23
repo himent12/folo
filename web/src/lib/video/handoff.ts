@@ -305,7 +305,7 @@ export async function exportReviewedVideoDataset(
   req: LabelDatasetRequest = buildVideoDatasetRequest(),
   signal?: AbortSignal,
 ): Promise<ExportReviewedDatasetResult> {
-  if (req.reviewed_only) {
+  if (req.reviewed_only && (req.split_strategy ?? 'random') === 'temporal_blocks') {
     const testClipSet = new Set((req.test_clips ?? []).map((s) => s.trim()).filter(Boolean));
     const valClipSet = new Set((req.val_clips ?? []).map((s) => s.trim()).filter(Boolean));
     const unreviewedTest: LabelImage[] = [];
@@ -536,20 +536,18 @@ export async function evaluateBeforeAfterModels(
   const iou = opts.iou ?? 0.7;
   const note = opts.presetOrResolutionNote ?? `Pinned matched eval (imgsz=${imgsz}, conf=${conf}, iou=${iou})`;
 
-  const rev0 = dataset.revision ?? null;
   const beforeReport = await api.valModel({ model_id: beforeModel.id, dataset_id: dataset.id, split, imgsz, conf, iou }, opts.signal);
-  const midDataset = await api.dataset(opts.datasetId, opts.signal);
-  const rev1 = midDataset.revision ?? null;
   const afterReport = await api.valModel({ model_id: afterModel.id, dataset_id: dataset.id, split, imgsz, conf, iou }, opts.signal);
-  const endDataset = await api.dataset(opts.datasetId, opts.signal);
-  const rev2 = endDataset.revision ?? null;
 
-  const revisionTracked = rev0 !== null || rev1 !== null || rev2 !== null;
-  const beforeRev = revisionTracked ? (rev0 && rev1 && rev0 === rev1 ? rev0 : null) : undefined;
-  const afterRev = revisionTracked ? (rev1 && rev2 && rev1 === rev2 ? rev1 : null) : undefined;
+  // Use the authoritative per-evaluation split digest tied directly to the images and labels
+  // consumed by `/api/val`. Never fall back to cached `GET /api/datasets/{id}.revision`: when
+  // either evaluation omits `dataset_revision` (older server or mid-eval mutation), pass `null`
+  // so `compareBeforeAfter` reports `unmatched` instead of certifying unverifiable data.
+  const beforeRev = beforeReport.dataset_revision ?? null;
+  const afterRev = afterReport.dataset_revision ?? null;
 
   const beforeSnapshot = toEvalSnapshot(beforeModel, dataset, beforeReport, splitRole, conf, iou, note, beforeRev);
-  const afterSnapshot = toEvalSnapshot(afterModel, midDataset, afterReport, splitRole, conf, iou, note, afterRev);
+  const afterSnapshot = toEvalSnapshot(afterModel, dataset, afterReport, splitRole, conf, iou, note, afterRev);
   const comparison = compareBeforeAfter(beforeSnapshot, afterSnapshot);
 
   return {

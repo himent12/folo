@@ -326,48 +326,30 @@ export class MockLabeling {
   importPath = (id: string, path: string, now: number): LabelImagesAdded => this.#import(this.#job(id, now), this.#folder(path));
 
   async upload(id: string, files: File[], now: number, meta?: readonly UploadImageMeta[]): Promise<LabelImagesAdded> {
-    const j = this.#job(id);
+    this.#job(id);
     const matchedMeta = matchChunkMeta(files, meta, badBody);
     const provUploadKey = (contentKey: string, p: LabelImageProvenance) =>
       JSON.stringify([contentKey, p.clip?.trim() ?? '', p.split_hint ?? null, p.timestamp_ms ?? null]);
-    const existingKeys = new Map<string, string>();
-    const existingProvKeys = new Map<string, string>();
-    for (const im of j.images) {
-      if (!('blob' in im.from)) continue;
-      existingKeys.set(im.from.key, im.file);
-      if (im.provenance) existingProvKeys.set(provUploadKey(im.from.key, im.provenance), im.file);
-    }
 
-    // Stage and validate the entire chunk before mutating `j.images` (matching Rust `Labeler::insert` atomicity).
-    interface StagedUpload {
+    // Phase 1 (async): decode bytes, dimensions, and perceptual hashes without touching live job state.
+    interface DecodedUpload {
       file: File;
       size: { width: number; height: number };
       key: string;
       dhash: bigint | null;
       lumaGrid: Uint8Array | null;
       provenance: LabelImageProvenance | null;
-      boxes: Box[] | null;
+      rawBoxes: readonly Box[] | null;
     }
-    const staged: StagedUpload[] = [];
-    const skipped: SkippedImage[] = [];
+    const decodedItems: (DecodedUpload | { skipped: SkippedImage })[] = [];
 
     for (let i = 0; i < files.length; i++) {
       const f = files[i]!;
       const itemMeta = matchedMeta[i];
       let size: { width: number; height: number };
-      try { size = await imageSize(f); } catch { skipped.push({ file: f.name, reason: 'not a readable image' }); continue; }
-      const clippedBoxes = itemMeta?.boxes !== undefined && itemMeta?.boxes !== null
-        ? this.#clipBoxes(j, size.width, size.height, itemMeta.boxes)
-        : null;
+      try { size = await imageSize(f); } catch { decodedItems.push({ skipped: { file: f.name, reason: 'not a readable image' } }); continue; }
       const raw = new Uint8Array(await f.arrayBuffer());
       const key = `upload:${hashBytes(raw)}`;
-      const incomingProv = itemMeta?.provenance ? structuredClone(itemMeta.provenance) : null;
-      const incomingProvKey = incomingProv ? provUploadKey(key, incomingProv) : null;
-      const dupFile = incomingProvKey ? existingProvKeys.get(incomingProvKey) : existingKeys.get(key);
-      if (dupFile !== undefined) {
-        skipped.push({ file: f.name, reason: `the job already has this image (${dupFile})` });
-        continue;
-      }
       let dhash: bigint | null = null;
       let lumaGrid: Uint8Array | null = null;
       const bmp = decodeBmp24(raw);
@@ -381,25 +363,53 @@ export class MockLabeling {
           lumaGrid = lumaGrid64x36Rgba(decoded.rgba, decoded.width, decoded.height);
         }
       }
+      const incomingProv = itemMeta?.provenance ? structuredClone(itemMeta.provenance) : null;
       if (incomingProv) {
         // Server-computed dHash is authoritative whenever pixels decoded; never trust a spoofed client hash.
         if (dhash !== null) incomingProv.dhash = formatDhash(dhash);
         else if (incomingProv.dhash) dhash = parseDhash(incomingProv.dhash);
-        if (clippedBoxes !== null) incomingProv.proposed_boxes = clippedBoxes.length;
       }
-      existingKeys.set(key, f.name);
-      if (incomingProvKey) existingProvKeys.set(incomingProvKey, f.name);
-      staged.push({ file: f, size, key, dhash, lumaGrid, provenance: incomingProv, boxes: clippedBoxes });
+      const rawBoxes = itemMeta?.boxes !== undefined && itemMeta?.boxes !== null ? itemMeta.boxes : null;
+      decodedItems.push({ file: f, size, key, dhash, lumaGrid, provenance: incomingProv, rawBoxes });
+    }
+
+    // Phase 2 (synchronous commit): re-read the live job, validate every box against live `j.classes`,
+    // deduplicate against live `j.images` + earlier items in this chunk, and commit atomically.
+    const j = this.#job(id);
+    const validatedBoxes: (Box[] | null)[] = decodedItems.map((entry) =>
+      'skipped' in entry || entry.rawBoxes === null ? null : this.#clipBoxes(j, entry.size.width, entry.size.height, entry.rawBoxes),
+    );
+    const existingKeys = new Map<string, string>();
+    const existingProvKeys = new Map<string, string>();
+    for (const im of j.images) {
+      if (!('blob' in im.from)) continue;
+      existingKeys.set(im.from.key, im.file);
+      if (im.provenance) existingProvKeys.set(provUploadKey(im.from.key, im.provenance), im.file);
     }
 
     const added: Img[] = [];
-    for (const s of staged) {
-      const im = this.#pushImage(j, s.file.name, s.size.width, s.size.height, { blob: s.file, key: s.key }, added, skipped);
+    const skipped: SkippedImage[] = [];
+    for (let i = 0; i < decodedItems.length; i++) {
+      const entry = decodedItems[i]!;
+      if ('skipped' in entry) { skipped.push(entry.skipped); continue; }
+      const incomingProvKey = entry.provenance ? provUploadKey(entry.key, entry.provenance) : null;
+      const dupFile = incomingProvKey ? existingProvKeys.get(incomingProvKey) : existingKeys.get(entry.key);
+      if (dupFile !== undefined) {
+        skipped.push({ file: entry.file.name, reason: `the job already has this image (${dupFile})` });
+        continue;
+      }
+      const im = this.#pushImage(j, entry.file.name, entry.size.width, entry.size.height, { blob: entry.file, key: entry.key }, added, skipped);
       if (!im) continue;
-      im.dhash = s.dhash;
-      im.lumaGrid = s.lumaGrid;
-      if (s.provenance) im.provenance = s.provenance;
-      if (s.boxes !== null) Object.assign(im, { boxes: s.boxes, status: 'labeled', source: 'model', error: null, reviewed: false });
+      existingKeys.set(entry.key, im.file);
+      if (incomingProvKey) existingProvKeys.set(incomingProvKey, im.file);
+      im.dhash = entry.dhash;
+      im.lumaGrid = entry.lumaGrid;
+      const clipped = validatedBoxes[i]!;
+      if (entry.provenance) {
+        if (clipped !== null) entry.provenance.proposed_boxes = clipped.length;
+        im.provenance = entry.provenance;
+      }
+      if (clipped !== null) Object.assign(im, { boxes: clipped, status: 'labeled', source: 'model', error: null, reviewed: false });
     }
     this.advance(j, now);
     return this.#added(j, added, skipped);
