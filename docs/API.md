@@ -102,8 +102,8 @@ CLI's exit code; a test keeps the sources in line with it). Messages that wrap a
   `POST /api/label/jobs/{id}/dataset` and `POST /api/label/jobs/{id}/dataset/preview`), `uploads` (`/api/uploads`),
   `run_cursors` (`after_step` / `after_epoch` on `/metrics`, `after` and `total` on `/logs`, `Range` on `/weights`),
   `run_checkpoint` (`checkpoint` on `POST /api/runs`; these three are what a cloud worker needs, docs/CLOUD.md),
-  `cloud` (`/api/cloud`, `TrainConfig.compute`, `Run.cloud` and `cloud` events), `colab_swarm` (paid Colab detector groups via `compute.swarm_size`), `vision_bench` (the `/api/bench` endpoints, Vision benchmarks below), `bench_upload_safe` (client-chosen `?entry_id=` on `POST /api/bench/benchmarks/{id}/entries` and atomic conditional `?only_if_open=true[&delete=true]` on `POST .../stop`), `bench_generated_source` (`source: { "kind": "generated", ... }` on `POST /api/bench/benchmarks`), `train_auto_batch` (`batch: "auto"`, `auto_batch`, and `auto_batch_target` on `POST /api/runs`), `predict_options` (optional `tile` / `tta` fields on `POST /api/predict`), `val_diagnostics` (optional `diagnostics` / `worst` / `diag_*` fields on `POST /api/val`), `export_dynamic_axes` (optional independent `dynamic_batch` / `dynamic_hw` fields on `POST /api/models/{id}/export`), `folo2_arch` (`folo2-n..folo2-x` architectures on `POST /api/runs` and `POST /api/runs/estimate`), `threshold_calibration` (calibrated `thresholds` on `POST /api/val` and optional `per_class_conf` / `conf_inclusive` fields on `POST /api/predict`), `train_schedule_overrides` (optional `cos_lr`, `patience`, `lrf`, and `warmup_epochs` fields on `POST /api/runs`), `world_models` (the `/api/world` endpoints, World models below), `world_rl` (Omni RL Lab), `world_wasm` (Studio includes the in-browser world model runtime), and `rl` (`FEATURE_RL`, the `/api/rl` endpoints, Reinforcement learning & agent-generated environments below). `folo mcp --server` refuses the
-  export switches without `export_onnx_switches` (and split dynamic axes without `export_dynamic_axes`, validation diagnostics without `val_diagnostics`, `tile`/`tta` without `predict_options`, calibrated thresholds without `threshold_calibration`, auto-batch training without `train_auto_batch`, `folo2-*` architectures without `folo2_arch`, and generated benchmarks without `bench_generated_source`).) In real mode `gpus` comes from folo-gpu
+  `cloud` (`/api/cloud`, `TrainConfig.compute`, `Run.cloud` and `cloud` events), `colab_swarm` (paid Colab detector groups via `compute.swarm_size`), `vision_bench` (the `/api/bench` endpoints, Vision benchmarks below), `bench_upload_safe` (client-chosen `?entry_id=` on `POST /api/bench/benchmarks/{id}/entries` and atomic conditional `?only_if_open=true[&delete=true]` on `POST .../stop`), `bench_generated_source` (`source: { "kind": "generated", ... }` on `POST /api/bench/benchmarks`), `train_auto_batch` (`batch: "auto"`, `auto_batch`, and `auto_batch_target` on `POST /api/runs`), `predict_options` (optional `tile` / `tta` fields on `POST /api/predict`), `val_diagnostics` (optional `diagnostics` / `worst` / `diag_*` fields on `POST /api/val`), `export_dynamic_axes` (optional independent `dynamic_batch` / `dynamic_hw` fields on `POST /api/models/{id}/export`), `folo2_arch` (`folo2-n..folo2-x` architectures on `POST /api/runs` and `POST /api/runs/estimate`), `threshold_calibration` (calibrated `thresholds` on `POST /api/val` and optional `per_class_conf` / `conf_inclusive` fields on `POST /api/predict`), `train_schedule_overrides` (optional `cos_lr`, `patience`, `lrf`, and `warmup_epochs` fields on `POST /api/runs`), `inference_presets` (optional `preset`, `rect`, `refine_edges`, `fusion`, `fusion_iou`, `score`, `nms_kind`, `iou_alpha` and returned `effective` settings on `POST /api/predict` and `POST /api/val`), `inference_profile` (`POST /api/models/{id}/profile`), `world_models` (the `/api/world` endpoints, World models below), `world_rl` (Omni RL Lab), `world_wasm` (Studio includes the in-browser world model runtime), and `rl` (`FEATURE_RL`, the `/api/rl` endpoints, Reinforcement learning & agent-generated environments below). `folo mcp --server` refuses the
+  export switches without `export_onnx_switches` (and split dynamic axes without `export_dynamic_axes`, validation diagnostics without `val_diagnostics`, `tile`/`tta` without `predict_options`, calibrated thresholds without `threshold_calibration`, inference presets/post-processing overrides without `inference_presets`, model preset profiling without `inference_profile`, auto-batch training without `train_auto_batch`, `folo2-*` architectures without `folo2_arch`, and generated benchmarks without `bench_generated_source`).) In real mode `gpus` comes from folo-gpu
   (wgpu): every physical adapter once, through its preferred backend (software adapters are left out), best first,
   so ordinal 0 is the adapter `gpu:0` and `device: auto` use. `memory_bytes` is the adapter's largest device-local
   memory heap on Vulkan (an RTX 4080 SUPER reports 15.7 GiB), and `0` through DX12 or Metal, where wgpu cannot say; wgpu
@@ -382,13 +382,26 @@ CLI's exit code; a test keeps the sources in line with it). Messages that wrap a
   float rounding, so a detection close to a threshold can flip and the per-class numbers can differ from the
   training epoch's in the last digits (more if the dataset changed since). The mock follows the same rules: its
   `/eval` per-class numbers are within 0.01 of the epoch's, with the same `best_f1_conf`.
+- `POST /api/models/{id}/profile` body `{ "budget_ms"?: number, "override_preset"?: "fast"|"balanced"|"accurate",
+  "task"?: "predict"|"val", "imgsz"?: integer, "rect"?: boolean, "conf"?: number, "max_det"?: integer,
+  "warmup"?: integer, "repeats"?: integer, "dataset_id"?: string, "image_id"?: string }` (all fields optional; `{}`
+  uses defaults; advertised by `inference_profile` in `features`) → `InferenceProfileReport`
+  (`{ "model_id", "arch", "device", "precision", "task", "probe_size", "probe_source", "warmup", "repeats",
+  "budget_ms"?, "presets": [PresetProfileEntry], "recommended", "selected", "overridden", "meets_budget"?, "reason" }`).
+  Profiles `fast`, `balanced`, and `accurate` presets on the live device and model with warmup passes and interleaved
+  repeats (sharing measurements across presets that resolve identically on that checkpoint), recommending the highest
+  accuracy tier whose median latency meets `budget_ms` (or `balanced` when `budget_ms` is omitted). Honors
+  `override_preset` in `selected` while still reporting `recommended`. Refuses to run concurrently with an active
+  training run or another benchmark probe (`409 run_active`). Errors: `400 invalid_body`, `404 model_not_found`,
+  `404 dataset_not_found` / `image_not_found`, `409 run_active`.
 - `POST /api/models/{id}/export` body `{ "format": "folo-f16|onnx", "decode"?: false, "dynamic"?: false,
   "dynamic_batch"?: false, "dynamic_hw"?: false, "half"?: false }` → `{ "path", "bytes" }`. The switches are
   `folo export`'s `--decode`, `--dynamic`, `--dynamic-batch`, `--dynamic-hw` and `--half` and only apply to `onnx`
   (with `folo-f16` any of them is `400 invalid_body`; combining `dynamic: true` with `dynamic_batch: false` or
   `dynamic_hw: false` is `400 invalid_body`; independent axes require `export_dynamic_axes` in `features`). Real mode writes
-  the fused EMA weights to `<data dir>/exports/`: `folo-f16` as f16 `.folo` (as `folo export` does, docs/FORMAT.md)
-  to `<model name>-f16.folo`; `onnx` as an ONNX graph (opset 17) to `<model name>.onnx`, with the defaults of
+  the fused EMA weights to `<data dir>/exports/`: `folo-f16` as f16 `.folo` (as `folo export` does, docs/FORMAT.md,
+  propagating verified `folo.coco_fit = "true"` metadata onto derived F16 exports for both v1 and v2 checkpoints without
+  marking custom 80-class checkpoints) to `<model name>-f16.folo`; `onnx` as an ONNX graph (opset 17) to `<model name>.onnx`, with the defaults of
   `folo export --format onnx` (docs/CLI.md, ONNX export): f32, a fixed batch of 1, the model's training imgsz
   (square), and the raw head outputs `box_raw` / `cls_raw`, unless a switch says otherwise (`decode` writes
   `<model name>-decoded.onnx`, `half` `<model name>-f16.onnx`, both `-decoded-f16.onnx`, as `folo export` names
@@ -724,20 +737,36 @@ CLI's exit code; a test keeps the sources in line with it). Messages that wrap a
 ```
 
 ## Inference
-- `POST /api/predict` — `multipart/form-data` with `image` (file), `model_id`, optional `conf` (0.25), `iou` (0.7),
-  `max_det` (300), `fusion` (`none` | `vote` | `dfl` | `sebf`), `fusion_iou` (0.75), `score` (`none` | `consensus` |
-  `elc` | `dfl-consensus` | `dfl-repulse` | `dfl-cgr` | `dfl-cgr-diou` | `dfl-loop` | `dfl-rank`), `nms_kind` (`standard` | `diou` |
-  `soft_linear` | `soft_gaussian` | `matrix_linear` | `matrix_gaussian`), `iou_alpha` (0.5, for `folo2` `iou_head`
-  models), `tile` / `tta` (JSON strings), `per_class_conf` (JSON object mapping class id to threshold in
-  `0..=1`), and `conf_inclusive` (`true` / `false`) (instead of `image`, the form may name `dataset_id` + `image_id`);
-  or JSON `{ "model_id", "dataset_id", "image_id", "conf"?, "iou"?, "max_det"?, "fusion"?, "fusion_iou"?, "score"?, "nms_kind"?, "iou_alpha"?, "tile"?, "tta"?, "per_class_conf"?, "conf_inclusive"? }` →
+- `POST /api/predict` — `multipart/form-data` with `image` (file), `model_id`, optional `preset` (`fast` | `balanced` |
+  `accurate`), `conf` (0.25), `iou` (from `preset`, or 0.7), `max_det` (300), `rect` (true by default for predict),
+  `fusion` (`none` | `vote` | `dfl` | `sebf` | `w2`), `fusion_iou` (0.75), `score` (`none` | `consensus` | `elc` |
+  `dfl-consensus` | `dfl-repulse` | `dfl-cgr` | `dfl-cgr-diou` | `dfl-loop` | `dfl-rank`), `nms_kind` (`standard` |
+  `diou` | `soft_linear` | `soft_gaussian` | `matrix_linear` | `matrix_gaussian`), `iou_alpha` (0.5, for `folo2`
+  `iou_head` models), `refine_edges` (`true` / `false`), `tile` / `tta` (JSON strings), `per_class_conf` (JSON object
+  mapping class id to threshold in `0..=1`), and `conf_inclusive` (`true` / `false`) (instead of `image`, the form may
+  name `dataset_id` + `image_id`); or JSON `{ "model_id", "dataset_id", "image_id", "preset"?, "conf"?, "iou"?,
+  "max_det"?, "rect"?, "fusion"?, "fusion_iou"?, "score"?, "nms_kind"?, "iou_alpha"?, "refine_edges"?, "tile"?, "tta"?,
+  "per_class_conf"?, "conf_inclusive"? }` →
   ```jsonc
   { "model_id": "m_31aa", "image": { "width": 1280, "height": 720 },
     "boxes": [ScoredBox],                       // highest score first
     "timing": { "preprocess_ms": 0.8, "inference_ms": 3.1, "postprocess_ms": 0.2, "total_ms": 4.1 },
     "device": "gpu:0",
-    "cold": true }                              // only on a model's first prediction since it was loaded
+    "cold": true,                               // only on a model's first prediction since it was loaded
+    "effective": { "preset": "balanced", "task": "predict", "imgsz": 640, "rect": true, "conf": 0.25,
+                   "iou": 0.78, "max_det": 300, "multi_label": false, "head": "o2m", "fusion": "sebf",
+                   "fusion_iou": 0.75, "score": "dfl-rank", "nms_kind": "standard", "iou_alpha": 0.5,
+                   "refine_edges": false, "checkpoint_profile": "coco_o2m" } }
+                   // `nms_sigma` is included only when `nms_kind` is `soft_gaussian` or `matrix_gaussian`
   ```
+  **Presets and backward compatibility (`inference_presets`):** when `preset` is supplied (`fast`, `balanced`,
+  `accurate`), it resolves centrally against the checkpoint's capabilities (`folo_vision::preset::resolve_inference`,
+  docs/VISION.md) with every explicit field winning as an override. When `preset` is omitted and no legacy
+  post-processing override (`iou`, `fusion`, `fusion_iou`, `score`, `nms_kind`, `iou_alpha`, `refine_edges`) is sent,
+  `balanced` applies by default. When `preset` is omitted and any post-processing field is sent (for example older
+  clients passing `iou: 1.0`), raw legacy settings (`preset: null`) are preserved. Combining explicit
+  `refine_edges: true` with `tile` or `tta` returns `400 invalid_body`; `preset: "accurate"` with `tile` or `tta`
+  skips edge refinement cleanly and records a note in `effective.notes`. `effective` is omitted by older servers.
   `cold` (absent when false) marks the model's first prediction since the server loaded it: its `timing` includes the
   warm-up (GPU kernels compiled, buffers allocated), so it is not what the next call takes. Such a call is never a
   throughput sample (`GET /api/system/throughput` measures warm calls only).
@@ -1979,14 +2008,19 @@ mostly shown) for the others.
   and cached in memory thereafter), so the same content is not sent twice.
 
 ## Validation
-- `POST /api/val` body `{ "model_id", "dataset_id", "split": "val", "imgsz": null, "conf": 0.001, "iou": 0.7,
-  "diagnostics"?: false, "worst"?: 10, "diag_conf"?: 0.25, "diag_tp_iou"?: 0.50, "diag_bg_iou"?: 0.10 }` →
-  `{ "model_id", "dataset_id", "dataset_name", "dataset_revision"?, "split", "imgsz", "images", "val": Epoch.val, "timing": { "total_s", "per_image_ms" }, "diagnostics"?: ValDiagnostics, "thresholds"?: ThresholdCalibration }`.
+- `POST /api/val` body `{ "model_id", "dataset_id", "split": "val", "imgsz": null, "preset"?: "fast"|"balanced"|"accurate",
+  "conf"?: 0.001, "iou"?: from preset, "rect"?: false, "fusion"?, "fusion_iou"?, "score"?, "nms_kind"?, "iou_alpha"?,
+  "refine_edges"?, "diagnostics"?: false, "worst"?: 10, "diag_conf"?: 0.25, "diag_tp_iou"?: 0.50, "diag_bg_iou"?: 0.10 }` →
+  `{ "model_id", "dataset_id", "dataset_name", "dataset_revision"?, "split", "imgsz", "images", "val": Epoch.val, "timing": { "total_s", "per_image_ms" }, "effective"?: EffectiveInference, "diagnostics"?: ValDiagnostics, "thresholds"?: ThresholdCalibration }`.
   `split` is the requested one (no fallback); `dataset_name` is the dataset's name (`null`, or missing, from older
   servers); `dataset_revision` is a deterministic SHA-256 digest of the exact decoded split pixels and ground-truth
   boxes consumed by this evaluation (omitted if any image failed to decode, was substituted, or changed across reads
   during evaluation, or on older servers, so sequential before/after comparisons verify identical evaluation inputs
-  without relying on a cached dataset index). `thresholds` (when the server advertises `threshold_calibration`) carries calibrated global and per-class F1
+  without relying on a cached dataset index). Validation follows the same checkpoint-aware preset and backward-compatibility rule as `POST /api/predict`,
+  keeping validation defaults (`conf = 0.001`, square `rect = false`, `multi_label = true`) separate from prediction:
+  omitting `preset` and post-processing overrides uses `balanced`; passing `"preset": "fast"` reproduces `/eval` and
+  `folo-bench` plain NMS; omitting `preset` with an explicit `iou` or post-processing field preserves legacy raw mode.
+  `effective` reports the resolved settings (omitted by older servers). `thresholds` (when the server advertises `threshold_calibration`) carries calibrated global and per-class F1
   confidence thresholds (`global`, `macro_f1`, `per_class`). To apply them on `POST /api/predict` when `per_class` is
   non-empty, set `conf` to `thresholds.global.best_conf` (fallback for classes absent from `per_class`), build
   `per_class_conf` mapping each entry's `class` to `best_conf`, and set `conf_inclusive: true` (when `per_class` is
@@ -2001,9 +2035,9 @@ mostly shown) for the others.
   `dataset_not_found`, `invalid_body` (`conf` / `iou` outside `0..=1`, an `imgsz` that is not a multiple of 32
   in `32..=4096`), `invalid_dataset` (an empty split, as `folo val` reports it; real mode: the dataset's classes
   are not the model's, in the same order). Real mode runs folo-vision's evaluator (docs/METRICS.md) on the server's `--device`
-  (at its `--precision`, as `/api/predict`; the cached `/eval` metrics are always f32) with the
-  request's `conf` / `iou` (the other NMS settings as in validation during training: multi-label, `max_det` 300), so
-  the defaults on the validation split reproduce `/eval`'s per-class numbers; it is computed on every request (not
+  (at its `--precision`, as `/api/predict`; the cached `/eval` metrics are always f32) with the resolved preset and
+  overrides (the other NMS settings as in validation during training: multi-label, `max_det` 300), so `"preset": "fast"`
+  on the validation split reproduces `/eval`'s per-class numbers; it is computed on every request (not
   cached). `timing.total_s` includes loading the model and the dataset; `per_image_ms` is the evaluation loop
   divided by `images`. The MCP `val` tool calls it (through the store, or over HTTP in proxy mode).
 - Planned: `POST /api/predict/batch` (many uploads in one request). Until it exists the MCP proxy sends one

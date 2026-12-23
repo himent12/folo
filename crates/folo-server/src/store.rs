@@ -8,9 +8,10 @@ use axum::http::StatusCode;
 use folo_api::{
     BenchmarkReport, BenchmarkRequest, Capabilities, CliCommand, CloudConnection, CloudInstance,
     CloudOfferList, CloudProvider, ConnectCloud, CreateUpload, Dataset, DatasetFormat, ExportResult,
-    ExportSpec, GpuInfo, GpuPool, LabelDatasetRequest, LogLine, Model, ModelEval, PredictResponse,
-    RegisterDataset, Run, RunEstimate, RunEvent, RunLogs, RunMetrics, RunSamples, Split, StatusEvent,
-    SyntheticDataset, ThroughputTable, TrainConfig, Upload, UploadCreated, Uploaded, ValReport, ValRequest,
+    ExportSpec, GpuInfo, GpuPool, InferenceProfileReport, InferenceProfileRequest, LabelDatasetRequest,
+    LogLine, Model, ModelEval, PredictResponse, RegisterDataset, Run, RunEstimate, RunEvent, RunLogs,
+    RunMetrics, RunSamples, Split, StatusEvent, SyntheticDataset, ThroughputTable, TrainConfig, Upload,
+    UploadCreated, Uploaded, ValReport, ValRequest,
 };
 use tokio::sync::broadcast;
 
@@ -23,15 +24,18 @@ pub use diag::{
     DEFAULT_MAX_PREEMPT_RETRIES, DEFAULT_TTA_SCALES, DEFAULT_VAL_DIAG_BG_IOU, DEFAULT_VAL_DIAG_CONF,
     DEFAULT_VAL_DIAG_TP_IOU, DEFAULT_VAL_DIAG_WORST, DynamicAxes, FEATURE_BENCH_GENERATED_SOURCE,
     FEATURE_BENCH_UPLOAD_SAFE, FEATURE_CLOUD_SPOT_RESUME, FEATURE_EXPORT_DYNAMIC_AXES, FEATURE_FOLO2_ARCH,
-    FEATURE_PREDICT_OPTIONS, FEATURE_THRESHOLD_CALIBRATION, FEATURE_TRAIN_AUTO_BATCH,
-    FEATURE_TRAIN_SCHEDULE_OVERRIDES, FEATURE_VAL_DIAGNOSTICS, FUSION_IOU, ImageDiagnostics,
-    MAX_PREDICT_CROP_BYTES, MAX_PREDICT_MATRIX_NMS_CANDIDATES, MAX_PREDICT_TILE_BATCH, MAX_PREDICT_TILES,
-    MAX_PREDICT_TTA_VIEWS, MAX_PREEMPT_RETRIES, MAX_VAL_DIAG_WORST, NmsKind, OperatingPoint, PredictOptions,
-    PredictPostproc, RunOptions, ScoreRule, ThresholdCalibration, TileConfig, TileMergeMetric, TtaConfig,
-    ValDiagConfig, ValDiagnostics, ValDiagnosticsSummary, ValExtended, check_arch_override,
-    check_auto_batch_options, check_export_axes, check_max_preempt_retries, check_per_class_conf,
-    check_predict_options, check_predict_postproc, check_predict_workload, check_val_diag_config,
-    default_run_name_for_arch, effective_arch, parse_arch_override, validate_per_class_conf,
+    FEATURE_INFERENCE_PRESETS, FEATURE_INFERENCE_PROFILE, FEATURE_PREDICT_OPTIONS,
+    FEATURE_THRESHOLD_CALIBRATION, FEATURE_TRAIN_AUTO_BATCH, FEATURE_TRAIN_SCHEDULE_OVERRIDES,
+    FEATURE_VAL_DIAGNOSTICS, FUSION_IOU, ImageDiagnostics, InferenceSpec, MAX_PREDICT_CROP_BYTES,
+    MAX_PREDICT_MATRIX_NMS_CANDIDATES, MAX_PREDICT_TILE_BATCH, MAX_PREDICT_TILES, MAX_PREDICT_TTA_VIEWS,
+    MAX_PREEMPT_RETRIES, MAX_PROFILE_REPEATS, MAX_PROFILE_WARMUP, MAX_VAL_DIAG_WORST, MultiViewMode, NmsKind,
+    OperatingPoint, PredictOptions, PredictPostproc, PresetOverrides, RunOptions, ScoreRule,
+    ThresholdCalibration, TileConfig, TileMergeMetric, TtaConfig, ValDiagConfig, ValDiagnostics,
+    ValDiagnosticsSummary, ValExtended, check_arch_override, check_auto_batch_options, check_export_axes,
+    check_inference_spec, check_max_preempt_retries, check_per_class_conf, check_predict_options,
+    check_predict_postproc, check_predict_workload, check_profile_request, check_val_diag_config,
+    check_val_inference_spec, default_run_name_for_arch, effective_arch, parse_arch_override,
+    parse_nms_kind_str, parse_nms_kind_value, validate_per_class_conf,
 };
 
 /// Filter and page of `GET /api/datasets/{id}/images`.
@@ -685,6 +689,20 @@ pub trait Store: Send + Sync + 'static {
         }
         Err(Error::not_implemented("prediction post-processing overrides"))
     }
+    /// Runs inference with optional preset and explicit post-processing overrides (`POST /api/predict`).
+    fn predict_with_spec(&self, input: PredictInput, spec: InferenceSpec) -> Result<PredictResponse> {
+        check_inference_spec(&spec, &input.options)?;
+        if !spec.needs_preset_feature() {
+            return self.predict_with_postproc(input, spec.to_legacy_postproc());
+        }
+        Err(Error::not_implemented("inference presets"))
+    }
+    /// Profiles `fast`, `balanced`, and `accurate` presets on model `id` (`POST /api/models/{id}/profile`).
+    fn profile_model(&self, id: &str, req: InferenceProfileRequest) -> Result<InferenceProfileReport> {
+        check_profile_request(&req)?;
+        self.get_model(id)?;
+        Err(Error::not_implemented("inference preset profiling"))
+    }
     /// Exports a model with optional independent ONNX dynamic axes.
     fn export_model_with_axes(
         &self,
@@ -718,6 +736,19 @@ pub trait Store: Send + Sync + 'static {
     fn val_extended(&self, req: ValRequest, diag: Option<ValDiagConfig>) -> Result<ValExtended> {
         let (report, diagnostics) = self.val_with_diagnostics(req, diag)?;
         Ok(ValExtended { report, diagnostics, thresholds: None })
+    }
+    /// Evaluates a model with preset/override resolution, optional diagnostics, and calibrated thresholds.
+    fn val_with_spec(
+        &self,
+        req: ValRequest,
+        diag: Option<ValDiagConfig>,
+        spec: InferenceSpec,
+    ) -> Result<ValExtended> {
+        check_val_inference_spec(&spec)?;
+        if !spec.needs_preset_feature() {
+            return self.val_extended(req, diag);
+        }
+        Err(Error::not_implemented("inference presets"))
     }
 
     /// Starts an upload session.

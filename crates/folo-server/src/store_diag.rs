@@ -3,10 +3,13 @@
 use std::collections::BTreeMap;
 
 use axum::http::StatusCode;
-use folo_api::{ExportFormat, ExportSpec, ValReport};
+use folo_api::{
+    ExportFormat, ExportSpec, InferencePreset, InferenceProfileRequest, InferenceTask, ValReport, ValRequest,
+};
 
 use crate::error::{Error, Result};
 
+pub use folo_api::{FEATURE_INFERENCE_PRESETS, FEATURE_INFERENCE_PROFILE};
 pub use folo_vision::eval::{
     ClassThreshold, ImageDiagnostics, OperatingPoint, ThresholdCalibration, validate_per_class_conf,
 };
@@ -14,6 +17,7 @@ pub use folo_vision::export::onnx::DynamicAxes;
 pub use folo_vision::fusion::{BoxFusion, FUSION_IOU, ScoreRule};
 pub use folo_vision::model::v2::DEFAULT_IOU_FUSION_ALPHA;
 pub use folo_vision::nms::NmsKind;
+pub use folo_vision::preset::{MAX_PROFILE_REPEATS, MAX_PROFILE_WARMUP, MultiViewMode, PresetOverrides};
 pub use folo_vision::tta::DEFAULT_TTA_SCALES;
 pub use folo_vision::{PredictOptions, TileConfig, TileMergeMetric, TtaConfig};
 
@@ -118,6 +122,247 @@ pub fn check_predict_postproc(p: &PredictPostproc) -> Result<()> {
             "nms_kind",
             "cannot combine Soft-NMS or Matrix-NMS with score rescoring or `sebf`/`w2` box fusion",
         ));
+    }
+    Ok(())
+}
+
+/// Optional preset and explicit post-processing overrides shared by `POST /api/predict` and `POST /api/val`.
+///
+/// Resolution follows the unified backward-compatible rule:
+/// - Explicit `preset: Some(p)` resolves `p` via `folo_vision::preset::resolve_inference` with every
+///   `Some(...)` field in this spec applied as an explicit override.
+/// - Omitted `preset: None` with any explicit post-processing field (`iou`, `fusion`, `fusion_iou`,
+///   `score`, `nms_kind`, `iou_alpha`, `refine_edges`) preserves raw legacy behavior (`preset = None`) so
+///   older clients (e.g. `iou: 1.0` client-side NMS) and explicit-only callers keep exact legacy behavior.
+/// - Omitted `preset: None` with no post-processing overrides defaults to [`InferencePreset::Balanced`].
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct InferenceSpec {
+    /// Requested preset (`fast`, `balanced`, `accurate`), or `None` for the backward-compatible default rule.
+    pub preset: Option<InferencePreset>,
+    /// Explicit confidence threshold override.
+    pub conf: Option<f32>,
+    /// Explicit NMS IoU threshold override.
+    pub iou: Option<f32>,
+    /// Explicit maximum detections override.
+    pub max_det: Option<u32>,
+    /// Explicit rectangular letterbox override (`true` trims padding; `false` square).
+    pub rect: Option<bool>,
+    /// Explicit box fusion rule override.
+    pub fusion: Option<BoxFusion>,
+    /// Explicit cluster IoU threshold override.
+    pub fusion_iou: Option<f32>,
+    /// Explicit score recalibration rule override.
+    pub score: Option<ScoreRule>,
+    /// Explicit NMS suppression rule override.
+    pub nms_kind: Option<NmsKind>,
+    /// Explicit FOLO v2 localization-quality fusion exponent override.
+    pub iou_alpha: Option<f32>,
+    /// Explicit single-pass RGB edge refinement override.
+    pub refine_edges: Option<bool>,
+}
+
+impl InferenceSpec {
+    /// True when any legacy post-processing field was explicitly supplied.
+    pub fn has_legacy_postproc_override(&self) -> bool {
+        self.iou.is_some()
+            || self.fusion.is_some()
+            || self.fusion_iou.is_some()
+            || self.score.is_some()
+            || self.nms_kind.is_some()
+            || self.iou_alpha.is_some()
+            || self.refine_edges.is_some()
+    }
+
+    /// Preset passed to `folo_vision::preset::resolve_inference` under the backward-compatible rule.
+    pub fn effective_preset(&self) -> Option<InferencePreset> {
+        match self.preset {
+            Some(p) => Some(p),
+            None if self.has_legacy_postproc_override() => None,
+            None => Some(InferencePreset::Balanced),
+        }
+    }
+
+    /// True when forwarding this spec over HTTP/MCP requires `FEATURE_INFERENCE_PRESETS` on a remote server.
+    pub fn needs_preset_feature(&self) -> bool {
+        self.preset.is_some()
+            || self.rect.is_some()
+            || self.refine_edges.is_some()
+            || self.fusion.is_some()
+            || self.fusion_iou.is_some()
+            || self.score.is_some()
+            || self.nms_kind.is_some()
+            || self.iou_alpha.is_some()
+    }
+
+    /// Builds a legacy-raw spec from `PredictInput` and `PredictPostproc` (for older Rust `Store::predict` callers).
+    pub fn legacy_predict(input: &crate::store::PredictInput, postproc: PredictPostproc) -> Self {
+        Self {
+            preset: None,
+            conf: Some(input.conf),
+            iou: Some(input.iou),
+            max_det: Some(input.max_det),
+            rect: None,
+            fusion: (postproc.fusion != BoxFusion::None).then_some(postproc.fusion),
+            fusion_iou: (postproc.fusion_iou != FUSION_IOU).then_some(postproc.fusion_iou),
+            score: (postproc.score != ScoreRule::None).then_some(postproc.score),
+            nms_kind: (postproc.nms_kind != NmsKind::Standard).then_some(postproc.nms_kind),
+            iou_alpha: (postproc.iou_alpha != DEFAULT_IOU_FUSION_ALPHA).then_some(postproc.iou_alpha),
+            refine_edges: None,
+        }
+    }
+
+    /// Builds a legacy-raw spec from `ValRequest` (for older Rust `Store::val` callers).
+    pub fn legacy_val(req: &ValRequest) -> Self {
+        Self { conf: Some(req.conf), iou: Some(req.iou), ..Self::default() }
+    }
+
+    /// Extracts legacy [`PredictPostproc`] fields for fallback forwarding.
+    pub fn to_legacy_postproc(&self) -> PredictPostproc {
+        PredictPostproc {
+            fusion: self.fusion.unwrap_or_default(),
+            fusion_iou: self.fusion_iou.unwrap_or(FUSION_IOU),
+            score: self.score.unwrap_or_default(),
+            nms_kind: self.nms_kind.unwrap_or(NmsKind::Standard),
+            iou_alpha: self.iou_alpha.unwrap_or(DEFAULT_IOU_FUSION_ALPHA),
+        }
+    }
+
+    /// Converts explicit fields into [`PresetOverrides`] for centralized resolution.
+    pub fn to_preset_overrides(&self, imgsz: Option<u32>, multi_view: MultiViewMode) -> PresetOverrides {
+        PresetOverrides {
+            imgsz,
+            rect: self.rect,
+            conf: self.conf,
+            iou: self.iou,
+            max_det: self.max_det.map(|m| m as usize),
+            multi_label: None,
+            head: None,
+            fusion: self.fusion,
+            fusion_iou: self.fusion_iou,
+            score: self.score,
+            nms_kind: self.nms_kind,
+            iou_alpha: self.iou_alpha,
+            refine_edges: self.refine_edges,
+            multi_view,
+        }
+    }
+}
+
+/// Parses a string or JSON object form of [`NmsKind`] for HTTP multipart and MCP inputs.
+pub fn parse_nms_kind_str(s: &str) -> Result<NmsKind> {
+    let trimmed = s.trim();
+    if trimmed.starts_with('{') {
+        return serde_json::from_str(trimmed).map_err(|e| bad_field("nms_kind", e));
+    }
+    let sigma = folo_vision::nms::DEFAULT_SOFT_NMS_SIGMA;
+    match trimmed.to_ascii_lowercase().as_str() {
+        "standard" => Ok(NmsKind::Standard),
+        "diou" => Ok(NmsKind::Diou),
+        "soft_linear" | "soft-linear" => Ok(NmsKind::SoftLinear),
+        "soft_gaussian" | "soft-gaussian" => Ok(NmsKind::SoftGaussian { sigma }),
+        "matrix_linear" | "matrix-linear" => Ok(NmsKind::MatrixLinear),
+        "matrix_gaussian" | "matrix-gaussian" => Ok(NmsKind::MatrixGaussian { sigma }),
+        other => Err(bad_field(
+            "nms_kind",
+            format!(
+                "expected standard, diou, soft_linear, soft_gaussian, matrix_linear, matrix_gaussian, or a \
+                 tagged JSON object, got `{other}`"
+            ),
+        )),
+    }
+}
+
+/// Parses an optional JSON value into [`Option<NmsKind>`] (`null` / absent returns `None`).
+pub fn parse_nms_kind_value(raw: Option<serde_json::Value>) -> Result<Option<NmsKind>> {
+    match raw {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(serde_json::Value::String(s)) => parse_nms_kind_str(&s).map(Some),
+        Some(v) => serde_json::from_value(v).map(Some).map_err(|e| bad_field("nms_kind", e)),
+    }
+}
+
+/// Validates [`InferenceSpec`] and its compatibility with `options` before touching models or proxies.
+pub fn check_inference_spec(spec: &InferenceSpec, options: &PredictOptions) -> Result<()> {
+    if spec.preset == Some(InferencePreset::Unknown) {
+        return Err(bad_field("preset", "expected fast, balanced, or accurate"));
+    }
+    if let Some(conf) = spec.conf
+        && !(0.0..=1.0).contains(&conf)
+    {
+        return Err(bad_field("conf", format!("must be in 0..=1, got {conf}")));
+    }
+    if let Some(iou) = spec.iou
+        && !(0.0..=1.0).contains(&iou)
+    {
+        return Err(bad_field("iou", format!("must be in 0..=1, got {iou}")));
+    }
+    if let Some(max_det) = spec.max_det
+        && max_det == 0
+    {
+        return Err(bad_field("max_det", "must be at least 1"));
+    }
+    check_predict_postproc(&spec.to_legacy_postproc())?;
+    if spec.refine_edges == Some(true) && (options.tile.is_some() || options.tta.is_some()) {
+        return Err(bad_field(
+            "refine_edges",
+            "cannot be combined with tile or tta; RGB edge refinement only applies to single-pass inference",
+        ));
+    }
+    Ok(())
+}
+
+/// Validates [`InferenceSpec`] for `POST /api/val`.
+pub fn check_val_inference_spec(spec: &InferenceSpec) -> Result<()> {
+    check_inference_spec(spec, &PredictOptions::default())
+}
+
+/// Validates [`InferenceProfileRequest`] upfront (`400 invalid_body`) before acquiring the GPU or proxying.
+pub fn check_profile_request(req: &InferenceProfileRequest) -> Result<()> {
+    if let Some(b) = req.budget_ms
+        && (!b.is_finite() || b <= 0.0)
+    {
+        return Err(bad_field("budget_ms", format!("must be finite and > 0, got {b}")));
+    }
+    if req.override_preset == Some(InferencePreset::Unknown) {
+        return Err(bad_field("override_preset", "expected fast, balanced, or accurate"));
+    }
+    if req.task == Some(InferenceTask::Unknown) {
+        return Err(bad_field("task", "expected predict or val"));
+    }
+    if let Some(s) = req.imgsz
+        && (!s.is_multiple_of(32) || !(32..=8192).contains(&s))
+    {
+        return Err(bad_field("imgsz", format!("must be a multiple of 32 in 32..=8192, got {s}")));
+    }
+    if let Some(c) = req.conf
+        && !(0.0..=1.0).contains(&c)
+    {
+        return Err(bad_field("conf", format!("must be in 0..=1, got {c}")));
+    }
+    if let Some(m) = req.max_det
+        && m == 0
+    {
+        return Err(bad_field("max_det", "must be at least 1"));
+    }
+    if let Some(w) = req.warmup
+        && w as usize > MAX_PROFILE_WARMUP
+    {
+        return Err(bad_field("warmup", format!("must be at most {MAX_PROFILE_WARMUP}, got {w}")));
+    }
+    if let Some(r) = req.repeats
+        && (r == 0 || r as usize > MAX_PROFILE_REPEATS)
+    {
+        return Err(bad_field("repeats", format!("must be in 1..={MAX_PROFILE_REPEATS}, got {r}")));
+    }
+    match (&req.dataset_id, &req.image_id) {
+        (None, None) => {}
+        (Some(ds), Some(im)) if !ds.trim().is_empty() && !im.trim().is_empty() => {}
+        _ => {
+            return Err(bad_field(
+                "dataset_id",
+                "dataset_id and image_id must both be non-empty when profiling on a dataset image",
+            ));
+        }
     }
     Ok(())
 }

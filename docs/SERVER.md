@@ -126,14 +126,18 @@ out through `Store::labeler` and `Store::benches`; the mock has neither.
   (`models/`); in-memory metadata, file-ID, skipped-file and `/eval` caches use exact bounded LRU eviction
   (`MAX_META_CACHE = 4096`, `MAX_FILE_ID_CACHE = 4096`, `MAX_SKIPPED_CACHE = 512`, `MAX_EVAL_CACHE = 128`).
   `/eval` runs folo-vision's validator with single-flight deduplication per `(model, key)` (disk-cached under
-  `cache/eval/`), derived `/weights?format=…` exports serialize per `(model, variant)`, and `GET /api/models`,
+  `cache/eval/`), derived `/weights?format=…` exports serialize per `(model, variant)` (with versioned cache keys and
+  verified `folo.coco_fit` propagation on `f16` exports for both v1 and v2 models), and `GET /api/models`,
   `GET /api/models/{id}` and `GET /api/models/{id}/eval` support conditional weak-`ETag` (`304` / `412`) caching.
-- `/predict` keeps a single-flight LRU of loaded, fused `Predictor`s (`engine.rs`, `PREDICTOR_CACHE` models). When
-  `/api/health` and `/api/system` advertise `predict_options`, `POST /api/predict` accepts mutually exclusive optional
-  `tile` (SAHI) and `tta` (test-time augmentation) objects over both JSON and multipart requests, treats top-level
-  `max_det` as a hard response cap, and enforces server workload budgets (`MAX_PREDICT_TILES = 256`,
+- `/predict`, `/val`, and `/models/{id}/profile` (`routes/infer.rs`) share centralized checkpoint-aware preset
+  resolution (`folo_vision::preset::resolve_inference` via `InferenceSpec`), keeping a single-flight LRU of loaded,
+  fused `Predictor`s (`engine.rs`, `PREDICTOR_CACHE` models). `/api/health` and `/api/system` advertise
+  `inference_presets` and `inference_profile` alongside `predict_options`: `POST /api/predict` accepts mutually
+  exclusive optional `tile` (SAHI) and `tta` (test-time augmentation) objects over both JSON and multipart requests,
+  treats top-level `max_det` as a hard response cap, enforces server workload budgets (`MAX_PREDICT_TILES = 256`,
   `MAX_PREDICT_TILE_BATCH = 32`, `MAX_PREDICT_CROP_BYTES = 256 MiB`, `MAX_PREDICT_TTA_VIEWS = 16`) before acquiring
-  the predictor lock.
+  the predictor lock, and returns `effective` settings. `POST /api/models/{id}/profile` (`models/profile.rs`) guards
+  hardware access with `Runs::probe_gate` (`409 run_active` while training or another probe is active).
 - Devices go through folo-vision's `resolve_device` / `can_place` (`auto` is the GPU when folo-gpu finds an adapter,
   else the CPU) and GPU info comes from folo-gpu.
 - The request and response types live in `folo-api`, a dependency-light crate (serde and serde_json; schemars behind

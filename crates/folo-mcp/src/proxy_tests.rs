@@ -290,7 +290,30 @@ fn capability_gating_folo2_arch_spot_resume_simd_and_multipart() {
         conf: 0.001,
         iou: 0.7,
     };
-    assert_not_impl(older.val_with_diagnostics(vr, Some(ValDiagConfig::default())).unwrap_err());
+    assert_not_impl(older.val_with_diagnostics(vr.clone(), Some(ValDiagConfig::default())).unwrap_err());
+    assert_not_impl(
+        older
+            .val_with_spec(
+                vr,
+                None,
+                folo_server::store::InferenceSpec {
+                    preset: Some(folo_api::InferencePreset::Accurate),
+                    ..Default::default()
+                },
+            )
+            .unwrap_err(),
+    );
+    assert_not_impl(older.profile_model("m1", folo_api::InferenceProfileRequest::default()).unwrap_err());
+    assert_err(
+        older
+            .profile_model(
+                "m1",
+                folo_api::InferenceProfileRequest { budget_ms: Some(-1.0), ..Default::default() },
+            )
+            .unwrap_err(),
+        StatusCode::BAD_REQUEST,
+        "invalid_body",
+    );
     assert_not_impl(
         older.export_model_with_axes("m1", onnx(Default::default()), DynamicAxes::BATCH).unwrap_err(),
     );

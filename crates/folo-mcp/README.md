@@ -44,7 +44,7 @@ One `ToolDef` per tool in `TOOLS` (`src/tools/mod.rs`), dispatched by name in `s
 | `datasets.rs` | `list_datasets`, `get_dataset` (error-bucket-first issue collection), `list_dataset_issues`, `list_dataset_images`, `register_dataset`, `create_synthetic_dataset`; all three paged list handlers validate paging upfront before store access |
 | `curate.rs` | `audit_dataset` (exact + perceptual dHash leakage), `merge_datasets`, `filter_dataset` |
 | `dataset_export.rs` | `dataset_export` (COCO Detection JSON export with split selection, `copy`/`link`/`reference` image modes, `--confine`, and `--mock`/remote guards) |
-| `models.rs`, `models_tests.rs` | `list_models`, `val`, `predict`, `predict_batch`, `export`, plus upfront validation, option-forwarding, and calibrated threshold tests |
+| `models.rs`, `models_tests.rs` | `list_models`, `val`, `predict`, `predict_batch`, `profile_model`, `export`, plus upfront validation, option-forwarding, and calibrated threshold tests |
 | `runs.rs` | `train` (and resume), `run_status`, `list_runs`, `stop_run`, `reorder_run`, `compare_runs` |
 | `cloud.rs` | `cloud_connections`, `cloud_offers`, `cloud_instances`, `cloud_terminate` |
 | `label.rs` | The ten labeling tools on `crate::label::Labels`: path handling, `--confine` of a job's images (and the refusals through a server), MCP hints, the `view_label_image` image content |
@@ -103,7 +103,7 @@ cargo test -p folo-cli --test mcp       # end to end: spawns `folo mcp` and spea
 ```
 
 - The end-to-end tests live in `crates/folo-cli/tests/mcp/` because they run the `folo` binary: `harness.rs`
-  (JSON-RPC client, schema checks), `protocol.rs` (each supported revision, size limits), `real_store.rs` (the
+  (JSON-RPC client, schema checks), `protocol.rs` (each supported revision, size limits), `presets.rs` (cross-surface CLI/HTTP/MCP preset and `profile_model` parity), `real_store.rs` (the
   real store on the CPU), `bench.rs` (a published model's benchmark entry, followed to its score), `world.rs` (world tools, MPC lookahead rollout, and `folo://world/*` resources over stdio), `proxy.rs` (against `folo serve --mock`, with a token), `confine.rs` (`--read-only`
   and `--confine`). docs/MCP.md, Tests, lists what they cover.
 - Nothing needs a GPU; `real_store.rs` runs with `--device cpu`. No test is `#[ignore]`d. No benchmarks.

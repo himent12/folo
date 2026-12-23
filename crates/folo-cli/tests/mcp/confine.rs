@@ -9,10 +9,10 @@ use super::harness::{
 };
 
 #[rustfmt::skip]
-const READ_ONLY_TOOLS: [&str; 31] = [
+const READ_ONLY_TOOLS: [&str; 32] = [
     "folo_info", "list_datasets", "get_dataset", "list_dataset_issues", "list_dataset_images",
     "audit_dataset", "list_models", "run_status", "list_runs", "val", "predict", "predict_batch",
-    "compare_runs", "cloud_connections", "cloud_offers", "cloud_instances", "list_label_jobs",
+    "profile_model", "compare_runs", "cloud_connections", "cloud_offers", "cloud_instances", "list_label_jobs",
     "label_status", "list_label_images", "view_label_image", "bench_catalog", "list_benchmarks",
     "get_benchmark", "bench_entry", "compare_bench_entries", "world_datasets", "world_runs",
     "world_models", "world_rollout", "inspect_omni_model", "check_omni_dataset_compat",

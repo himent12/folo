@@ -7,6 +7,7 @@ mod common;
 mod bench;
 mod confine;
 mod harness;
+mod presets;
 mod protocol;
 mod proxy;
 mod real_store;

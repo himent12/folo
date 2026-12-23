@@ -435,8 +435,9 @@ async fn model_entries_run_on_the_queue_and_agree_with_validation() {
                 && im.detections.len() as u32 - im.wrong + im.missed == im.image.boxes.len() as u32
         );
     }
-    let v: ValReport =
-        c.post("/api/val", json!({ "model_id": m, "dataset_id": ds.id, "split": "val" })).await;
+    let v: ValReport = c
+        .post("/api/val", json!({ "model_id": m, "dataset_id": ds.id, "split": "val", "preset": "fast" }))
+        .await;
     assert!(
         v.images == n
             && v.val.map50 > 0.0

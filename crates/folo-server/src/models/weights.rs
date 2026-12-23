@@ -13,6 +13,8 @@ use crate::util::fnv1a;
 use super::export::{export_folo_f16, onnx_export};
 use super::{ModelRef, Models, file_mtime_nanos, lock_m};
 
+const DERIVED_CACHE_VERSION: &str = "v2";
+
 #[derive(Default)]
 pub(super) struct DerivedLocks {
     pub(super) models: HashMap<String, Weak<RwLock<()>>>,
@@ -64,7 +66,10 @@ impl Models {
         let (id, variant, dir) = (m.model.id.as_str(), cache_variant(format), self.weights_cache());
         for attempt in 0..3 {
             let fk = FileKey::of(&m.path).map_err(|e| weights_io(e, &m.path, id))?;
-            let key = fnv1a(format!("{}|{}|{}", fk.path.display(), fk.len, file_mtime_nanos(&fk)).as_bytes());
+            let key = fnv1a(
+                format!("{DERIVED_CACHE_VERSION}|{}|{}|{}", fk.path.display(), fk.len, file_mtime_nanos(&fk))
+                    .as_bytes(),
+            );
             let version = format!("{id}.{key:016x}.");
             let out = dir.join(format!("{version}{variant}"));
             let open = || match std::fs::File::open(&out) {

@@ -6,12 +6,15 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use axum::http::StatusCode;
-use folo_api::{ModelEval, PrCurve, SplitFallback, ValReport, ValTiming};
+use folo_api::{InferenceTask, ModelEval, PrCurve, SplitFallback, ValReport, ValTiming};
 use folo_core::Device;
 use folo_data::{Dataset as _, Split};
 use folo_vision::eval::{ImageDiagnostics, diagnose_image, worst_images};
-use folo_vision::val::{ValConfig, val_metrics, validate_detector};
-use folo_vision::{Detector, NmsConfig, Truth, Xyxy};
+use folo_vision::preset::{MultiViewMode, resolve_inference};
+use folo_vision::val::{
+    ValConfig, val_metrics, validate_detector, validate_rect_detector, validate_refined_edges_detector,
+};
+use folo_vision::{Detector, Truth, Xyxy};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -20,7 +23,8 @@ use crate::error::{Error, Result};
 use crate::index::write_atomic;
 use crate::runs::{DatasetRef, data_format};
 use crate::store::{
-    ValDiagConfig, ValDiagnostics, ValDiagnosticsSummary, ValExtended, check_val_diag_config,
+    InferenceSpec, ValDiagConfig, ValDiagnostics, ValDiagnosticsSummary, ValExtended, check_val_diag_config,
+    check_val_inference_spec,
 };
 use crate::util::Flight;
 
@@ -232,20 +236,25 @@ pub fn check_val_params(imgsz: Option<u32>, conf: f32, iou: f32) -> Result<()> {
     Ok(())
 }
 
-/// Runs `POST /api/val` with optional per-image diagnostics and calibrated F1 thresholds.
+/// Runs `POST /api/val` resolving [`InferenceSpec`] centrally against the checkpoint, with optional
+/// per-image diagnostics and calibrated F1 thresholds.
 #[allow(clippy::too_many_arguments)]
-pub fn val_extended(
+pub fn val_with_spec(
     m: &ModelRef,
     dataset: &DatasetRef,
     split: folo_api::Split,
     imgsz: Option<u32>,
-    conf: f32,
-    iou: f32,
+    spec: InferenceSpec,
     device: Device,
     precision: folo_vision::Precision,
     diag: Option<ValDiagConfig>,
 ) -> Result<ValExtended> {
-    check_val_params(imgsz, conf, iou)?;
+    check_val_params(
+        imgsz,
+        spec.conf.unwrap_or(folo_vision::preset::VAL_CONF),
+        spec.iou.unwrap_or(folo_vision::preset::FAST_IOU),
+    )?;
+    check_val_inference_spec(&spec)?;
     if let Some(d) = &diag {
         check_val_diag_config(d)?;
     }
@@ -264,16 +273,21 @@ pub fn val_extended(
             format!("dataset '{}' has no {} images", dataset.id, split.as_str()),
         ));
     }
-    let imgsz = imgsz.unwrap_or(model.imgsz());
-    let cfg = ValConfig {
-        samples: 0,
-        keep_detections: diag.is_some(),
-        nms: NmsConfig { conf, iou, ..NmsConfig::val() },
-        ..ValConfig::new(imgsz, EVAL_BATCH)
-    };
+    let ov = spec.to_preset_overrides(imgsz, MultiViewMode::SinglePass);
+    let resolved =
+        resolve_inference(&model.checkpoint_profile(), spec.effective_preset(), InferenceTask::Val, &ov)
+            .map_err(engine_error)?;
+    let cfg = ValConfig { samples: 0, keep_detections: diag.is_some(), ..resolved.val_config(EVAL_BATCH) };
     let hashed = Arc::new(HashedDataset::new(part.clone(), ds.root.clone()));
-    let r = validate_detector(&model, Arc::clone(&hashed) as Arc<dyn folo_data::Dataset>, &cfg)
-        .map_err(engine_error)?;
+    let dataset_arc = Arc::clone(&hashed) as Arc<dyn folo_data::Dataset>;
+    let r = if resolved.rect {
+        validate_rect_detector(&model, dataset_arc, &cfg, resolved.refine_edges)
+    } else if resolved.refine_edges {
+        validate_refined_edges_detector(&model, dataset_arc, &cfg)
+    } else {
+        validate_detector(&model, dataset_arc, &cfg)
+    }
+    .map_err(engine_error)?;
     let diagnostics = diag.map(|d| compute_diagnostics(part, &ds.root, &r.detections, d));
     let thresholds = Some(r.thresholds().clone());
     let images = r.report.num_images;
@@ -286,13 +300,14 @@ pub fn val_extended(
         dataset_name: Some(dataset.name.clone()),
         dataset_revision,
         split,
-        imgsz,
+        imgsz: resolved.imgsz,
         images,
         val: val_metrics(&r.report),
         timing: ValTiming {
             total_s: (total_s * 1000.0).round() / 1000.0,
             per_image_ms: (per_image_ms * 100.0).round() / 100.0,
         },
+        effective: Some(resolved.to_api()),
     };
     Ok(ValExtended { report, diagnostics, thresholds })
 }

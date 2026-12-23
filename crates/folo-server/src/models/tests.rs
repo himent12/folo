@@ -413,3 +413,39 @@ fn published_model_reads_only_requested_asset() {
     assert_eq!(models.skipped.lock().unwrap().len(), 0);
     assert!(models.published_model("does-not-exist").is_none());
 }
+
+#[test]
+fn derived_weights_v2_cache_key_regenerates_and_prunes_stale_v1_f16_entries() {
+    let dir = folo_test_support::TestDir::new("models-derived-v2-key");
+    let home = dir.join("home");
+    let models = Models::new(home.clone());
+    let src = dir.join("coco_fit.folo");
+    let classes: Vec<String> = folo_vision::preset::COCO_CLASSES.iter().map(|s| (*s).to_string()).collect();
+    let mut m = folo_vision::FoloModel::with_rng(
+        folo_nn::io::ModelConfig::new("n", 80).unwrap(),
+        &mut folo_core::rng::Rng::seed(19),
+    )
+    .unwrap();
+    m.set_classes(classes).unwrap();
+    m.set_imgsz(64);
+    m.set_coco_fit(true);
+    m.save(&src).unwrap();
+
+    let fk = FileKey::of(&src).unwrap();
+    let old_v1_key =
+        crate::util::fnv1a(format!("{}|{}|{}", fk.path.display(), fk.len, file_mtime_nanos(&fk)).as_bytes());
+    let cache_dir = models.weights_cache();
+    std::fs::create_dir_all(&cache_dir).unwrap();
+    let stale_v1 = cache_dir.join(format!("m_coco.{old_v1_key:016x}.f16.folo"));
+    std::fs::write(&stale_v1, b"stale v1 f16 without coco_fit").unwrap();
+
+    let meta = read_meta(&src).unwrap();
+    let mref = ModelRef::new(model_of("m_coco".into(), "coco".into(), &meta, None, None), src, None);
+    let (out_path, _file) = models.derived_weights(&mref, crate::store::WeightsFormat::F16).unwrap();
+
+    assert_ne!(out_path, stale_v1, "v2 cache key must differ from v1");
+    assert!(!stale_v1.exists(), "stale v1 cache file must be pruned after regeneration");
+    let reopened = folo_nn::io::ModelFile::open(&out_path).unwrap();
+    assert_eq!(reopened.metadata().dtype, folo_nn::io::FloatDType::F16);
+    assert_eq!(folo_vision::preset::metadata_coco_fit(reopened.metadata()), Some(true));
+}

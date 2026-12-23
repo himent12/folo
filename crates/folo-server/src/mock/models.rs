@@ -9,17 +9,25 @@ use std::time::SystemTime;
 use axum::body::Bytes;
 use axum::http::StatusCode;
 use folo_api::{
-    BBox, ClassMetrics, ExportFormat, ExportResult, ExportSpec, Head, Model, ModelEval, ModelPrecision,
+    BBox, ClassMetrics, ExportFormat, ExportResult, ExportSpec, Head, InferencePreset,
+    InferenceProfileReport, InferenceProfileRequest, InferenceTask, Model, ModelEval, ModelPrecision,
     PrCurve, PredictResponse, ScoredBox, Split, ValMetrics, ValReport, ValRequest, ValTiming,
 };
 use folo_nn::io::{FloatDType, ModelConfig, ModelFile, write_weights};
 use folo_vision::FoloModel;
+use folo_vision::preset::{
+    DEFAULT_GPU_REPEATS, DEFAULT_GPU_WARMUP, DEFAULT_PROBE_SIZE, MultiViewMode, PresetOverrides,
+    PresetTimingSamples, ProfileMeta, recommend_profile, resolve_all_presets, resolve_inference,
+};
 
+use crate::engine::engine_error;
 use crate::error::{Error, Result};
+use crate::models::checkpoint_profile_for_model;
 use crate::store::{
-    self as st, ClassThreshold, DynamicAxes, ImageDiagnostics, ImageQuery, OperatingPoint, PredictInput,
-    PredictSource, Store, ThresholdCalibration, ValDiagConfig, ValDiagnostics, ValDiagnosticsSummary,
-    ValExtended, Weights, WeightsBody, WeightsFormat, check_val_diag_config, weights_file_name,
+    self as st, ClassThreshold, DynamicAxes, ImageDiagnostics, ImageQuery, InferenceSpec, OperatingPoint,
+    PredictInput, PredictSource, Store, ThresholdCalibration, ValDiagConfig, ValDiagnostics,
+    ValDiagnosticsSummary, ValExtended, Weights, WeightsBody, WeightsFormat, check_inference_spec,
+    check_profile_request, check_val_diag_config, check_val_inference_spec, weights_file_name,
 };
 use crate::util::{Rng, fnv1a, noise};
 
@@ -242,16 +250,20 @@ fn mean_r4(vals: impl ExactSizeIterator<Item = f32>) -> f32 {
     if n == 0 { 0.0 } else { r4(vals.sum::<f32>() / n as f32) }
 }
 
-pub(super) fn val_extended(
+pub(super) fn val_with_spec(
     store: &MockStore,
     req: ValRequest,
     diag: Option<ValDiagConfig>,
+    spec: InferenceSpec,
 ) -> Result<ValExtended> {
     if let Some(d) = &diag {
         check_val_diag_config(d)?;
     }
+    check_val_inference_spec(&spec)?;
     let bad = |m: String| Err(Error::new(StatusCode::BAD_REQUEST, "invalid_body", m));
-    if !(0.0..=1.0).contains(&req.conf) || !(0.0..=1.0).contains(&req.iou) {
+    let eff_conf = spec.conf.unwrap_or(req.conf);
+    let eff_iou = spec.iou.unwrap_or(req.iou);
+    if !(0.0..=1.0).contains(&eff_conf) || !(0.0..=1.0).contains(&eff_iou) {
         return bad("conf and iou must be in 0..=1".into());
     }
     if let Some(s) = req.imgsz
@@ -259,7 +271,7 @@ pub(super) fn val_extended(
     {
         return bad(format!("imgsz must be a multiple of 32 in 32..=4096, got {s}"));
     }
-    let (model, ds) = (store.get_model(&req.model_id)?, store.dataset(&req.dataset_id)?);
+    let ((model, arch_name), ds) = (store.model_with_arch(&req.model_id)?, store.dataset(&req.dataset_id)?);
     let meta = ds.meta();
     let images = match req.split {
         Split::Train => meta.splits.train,
@@ -270,10 +282,14 @@ pub(super) fn val_extended(
         let msg = format!("dataset '{}' has no {} images", meta.id, req.split.as_str());
         return Err(Error::new(StatusCode::BAD_REQUEST, "invalid_dataset", msg));
     }
-    let (imgsz, base, q) = (req.imgsz.unwrap_or(model.imgsz), model.metrics, quality_of(&model));
+    let cp = checkpoint_profile_for_model(&model, &arch_name);
+    let ov = spec.to_preset_overrides(req.imgsz, MultiViewMode::SinglePass);
+    let resolved =
+        resolve_inference(&cp, spec.effective_preset(), InferenceTask::Val, &ov).map_err(engine_error)?;
+    let (imgsz, base, q) = (resolved.imgsz, model.metrics, quality_of(&model));
     let gain = (if req.split == Split::Train { 1.06 } else { 1.0 })
         * (1.0 - 0.15 * ((imgsz as f32 / model.imgsz as f32).ln().abs()).min(1.0));
-    let conf_gain = 1.0 - 0.4 * req.conf.clamp(0.0, 1.0);
+    let conf_gain = 1.0 - 0.4 * resolved.conf.clamp(0.0, 1.0);
     let seed = fnv1a(model.id.as_bytes()) ^ fnv1a(meta.id.as_bytes());
     let per_class: Vec<ClassMetrics> = meta
         .classes
@@ -298,10 +314,11 @@ pub(super) fn val_extended(
         precision: mean_r4(per_class.iter().map(|c| c.precision)),
         recall: mean_r4(per_class.iter().map(|c| c.recall)),
         best_f1_conf: (!per_class.is_empty())
-            .then(|| r3(base.and_then(|m| m.best_f1_conf).unwrap_or(0.3).max(req.conf).min(1.0))),
+            .then(|| r3(base.and_then(|m| m.best_f1_conf).unwrap_or(0.3).max(resolved.conf).min(1.0))),
         per_class,
     };
-    let per_image_ms = r2(arch_spec(model.arch).3 * (imgsz as f64 / 640.0).powi(2) + 1.1);
+    let post_delta = mock_postproc_overhead_ms(&resolved);
+    let per_image_ms = r2(arch_spec(model.arch).3 * (imgsz as f64 / 640.0).powi(2) + 1.1 + post_delta);
     let report = ValReport {
         model_id: model.id,
         dataset_id: meta.id.clone(),
@@ -312,10 +329,25 @@ pub(super) fn val_extended(
         images,
         val,
         timing: ValTiming { total_s: r2(per_image_ms * images as f64 / 1000.0), per_image_ms },
+        effective: Some(resolved.to_api()),
     };
     let diagnostics = diag.map(|cfg| mock_diagnostics(&report, seed, cfg));
-    let thresholds = Some(mock_thresholds(&report, seed, req.conf));
+    let thresholds = Some(mock_thresholds(&report, seed, resolved.conf));
     Ok(ValExtended { report, diagnostics, thresholds })
+}
+
+fn mock_postproc_overhead_ms(r: &folo_vision::preset::ResolvedInference) -> f64 {
+    let mut delta = 0.0;
+    if r.fusion != folo_vision::fusion::BoxFusion::None {
+        delta += 0.14;
+    }
+    if r.score != folo_vision::fusion::ScoreRule::None {
+        delta += 0.18;
+    }
+    if r.refine_edges {
+        delta += 0.42;
+    }
+    delta
 }
 
 fn mock_thresholds(report: &ValReport, seed: u64, min_conf: f32) -> ThresholdCalibration {
@@ -556,16 +588,28 @@ impl MockStore {
         Ok(ExportResult { path: format!("mock://exports/{}.{ext}", m.name), bytes })
     }
 
-    pub(super) fn predict_impl(&self, input: PredictInput) -> Result<PredictResponse> {
+    pub(super) fn predict_impl(&self, input: PredictInput, spec: InferenceSpec) -> Result<PredictResponse> {
         st::check_predict_options(&input.options)?;
+        check_inference_spec(&spec, &input.options)?;
         if let Some(map) = &input.per_class_conf {
             st::check_per_class_conf(map, None)?;
         }
-        let model = self.get_model(&input.model_id)?;
+        let (model, arch_name) = self.model_with_arch(&input.model_id)?;
         if let Some(map) = &input.per_class_conf {
             st::check_per_class_conf(map, Some(model.classes.len()))?;
         }
         st::check_predict_workload(&input.options, model.imgsz, None)?;
+        let multi_view = if input.options.tile.is_some() {
+            MultiViewMode::Tile
+        } else if input.options.tta.is_some() {
+            MultiViewMode::Tta
+        } else {
+            MultiViewMode::SinglePass
+        };
+        let cp = checkpoint_profile_for_model(&model, &arch_name);
+        let ov = spec.to_preset_overrides(None, multi_view);
+        let resolved = resolve_inference(&cp, spec.effective_preset(), InferenceTask::Predict, &ov)
+            .map_err(engine_error)?;
         let (w, h, truth, seed) = match &input.source {
             PredictSource::Dataset { dataset_id, image_id } => {
                 let ds = self.dataset(dataset_id)?;
@@ -612,7 +656,7 @@ impl MockStore {
                         .per_class_conf
                         .as_ref()
                         .and_then(|m| m.get(&b.class).copied())
-                        .unwrap_or(input.conf);
+                        .unwrap_or(resolved.conf);
                     if input.per_class_conf.is_none() || input.conf_inclusive {
                         b.score >= thr
                     } else {
@@ -620,14 +664,17 @@ impl MockStore {
                     }
                 })
                 .collect();
-        boxes.truncate(input.max_det as usize);
+        boxes.truncate(resolved.max_det);
         let mut r = Rng::new(seed ^ 0x7131);
         let mp = w as f64 * h as f64 / 1e6;
         let pre = r2(0.35 + 0.28 * mp + 0.1 * r.f32() as f64);
         let inf = r2(arch_spec(model.arch).3
-            * (model.imgsz as f64 / 640.0).powi(2)
+            * (resolved.imgsz as f64 / 640.0).powi(2)
             * (0.94 + 0.12 * r.f32() as f64));
-        let post = r2(0.12 + 0.015 * boxes.len() as f64 + 0.05 * r.f32() as f64);
+        let post = r2(0.12
+            + 0.015 * boxes.len() as f64
+            + 0.05 * r.f32() as f64
+            + mock_postproc_overhead_ms(&resolved));
         Ok(PredictResponse {
             model_id: model.id,
             image: folo_api::ImageSize { width: w, height: h },
@@ -640,7 +687,84 @@ impl MockStore {
             },
             device: "gpu:0".into(),
             cold: false,
+            effective: Some(Box::new(resolved.to_api())),
         })
+    }
+
+    pub(super) fn profile_model_impl(
+        &self,
+        id: &str,
+        req: InferenceProfileRequest,
+    ) -> Result<InferenceProfileReport> {
+        check_profile_request(&req)?;
+        let (model, arch_name) = self.model_with_arch(id)?;
+        let (probe_size, probe_source) = match (&req.dataset_id, &req.image_id) {
+            (Some(ds_id), Some(img_id)) => {
+                let (w, h, _) = self.dataset(ds_id)?.truth(img_id)?;
+                ([w, h], "image".to_string())
+            }
+            _ => (DEFAULT_PROBE_SIZE, "synthetic".to_string()),
+        };
+        let task = req.task.unwrap_or(InferenceTask::Predict);
+        let cp = checkpoint_profile_for_model(&model, &arch_name);
+        let ov = PresetOverrides {
+            imgsz: req.imgsz,
+            rect: req.rect,
+            conf: req.conf,
+            max_det: req.max_det.map(|m| m as usize),
+            multi_view: MultiViewMode::SinglePass,
+            ..PresetOverrides::default()
+        };
+        let resolved = resolve_all_presets(&cp, task, &ov).map_err(engine_error)?;
+        let warmup = req.warmup.map_or(DEFAULT_GPU_WARMUP, |w| w as usize);
+        let repeats = req.repeats.map_or(DEFAULT_GPU_REPEATS, |r| r as usize);
+        let seed = fnv1a(model.id.as_bytes()) ^ ((probe_size[0] as u64) << 16) ^ probe_size[1] as u64;
+        let mp = probe_size[0] as f64 * probe_size[1] as f64 / 1e6;
+        let mut samples = [
+            PresetTimingSamples::with_capacity(InferencePreset::Fast, repeats),
+            PresetTimingSamples::with_capacity(InferencePreset::Balanced, repeats),
+            PresetTimingSamples::with_capacity(InferencePreset::Accurate, repeats),
+        ];
+        for idx in 0..3 {
+            if let Some(prev) = (0..idx).find(|&p| resolved[idx].same_execution_as(&resolved[p])) {
+                samples[idx] = PresetTimingSamples {
+                    preset: samples[idx].preset,
+                    total_ms: samples[prev].total_ms.clone(),
+                    preprocess_ms: samples[prev].preprocess_ms.clone(),
+                    inference_ms: samples[prev].inference_ms.clone(),
+                    postprocess_ms: samples[prev].postprocess_ms.clone(),
+                    detections: samples[prev].detections.clone(),
+                };
+                continue;
+            }
+            let r = &resolved[idx];
+            let base_inf = arch_spec(model.arch).3 * (r.imgsz as f64 / 640.0).powi(2);
+            let rect_scale = if r.rect { 0.85 } else { 1.0 };
+            let post_base = 0.16 + mock_postproc_overhead_ms(r);
+            let mut rng = Rng::new(seed ^ ((idx as u64 + 1) * 0x9e37));
+            for _ in 0..repeats {
+                let pre = 0.32 + 0.25 * mp + 0.04 * rng.f32() as f64;
+                let inf = base_inf * rect_scale * (0.96 + 0.08 * rng.f32() as f64);
+                let post = post_base * (0.94 + 0.12 * rng.f32() as f64);
+                samples[idx].push(pre + inf + post, pre, inf, post, 3 + idx);
+            }
+        }
+        let precision = match model.precision {
+            Some(ModelPrecision::F16) => "f16",
+            _ => "f32",
+        };
+        let meta = ProfileMeta {
+            model_id: Some(model.id),
+            arch: arch_name,
+            device: "gpu:0".into(),
+            precision: precision.into(),
+            task,
+            probe_size,
+            probe_source,
+            warmup,
+            repeats,
+        };
+        recommend_profile(meta, &resolved, &samples, req.budget_ms, req.override_preset).map_err(engine_error)
     }
 }
 

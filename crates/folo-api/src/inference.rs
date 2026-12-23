@@ -35,6 +35,9 @@ api_structs! {
             "The model's first prediction since it was loaded: `timing` includes its warm-up (GPU kernels \
              compiled, buffers allocated), so it is not what the next call takes. Left out when false (older \
              servers never send it).",
+        #[serde(default, skip_serializing_if = "Option::is_none")] pub effective: Option<Box<crate::EffectiveInference>> =>
+            "Effective inference settings resolved from `preset`, checkpoint capabilities, task defaults, and \
+             explicit overrides. Left out by older servers.",
     }
     /// Image dimensions.
     [Copy, Eq]

@@ -25,9 +25,10 @@ use axum::http::StatusCode;
 use folo_api::{
     AmpSupport, BenchmarkReport, BenchmarkRequest, Capabilities, CliCommand, CloudConnection, CloudInstance,
     CloudOffer, CloudOfferList, CloudProvider, ConnectCloud, Dataset, ExportResult, ExportSpec, GpuBackend,
-    GpuInfo, ImagePage, IssuePage, LogLevel, Model, ModelEval, Optimizer, PredictResponse, RegisterDataset,
-    Run, RunEstimate, RunLogs, RunMetrics, RunSamples, RunStatus, Sample, SyntheticDataset,
-    TensorCoreSupport, ThroughputTable, TrainConfig, ValReport, ValRequest,
+    GpuInfo, ImagePage, InferenceProfileReport, InferenceProfileRequest, IssuePage, LogLevel, Model,
+    ModelEval, Optimizer, PredictResponse, RegisterDataset, Run, RunEstimate, RunLogs, RunMetrics,
+    RunSamples, RunStatus, Sample, SyntheticDataset, TensorCoreSupport, ThroughputTable, TrainConfig,
+    ValReport, ValRequest,
 };
 
 use crate::error::{Error, Result};
@@ -607,7 +608,8 @@ impl Store for MockStore {
         Ok(self.run(id)?.0.subscribe_sse())
     }
     fn predict(&self, input: PredictInput) -> Result<PredictResponse> {
-        self.predict_impl(input)
+        let spec = st::InferenceSpec::legacy_predict(&input, st::PredictPostproc::default());
+        self.predict_impl(input, spec)
     }
     fn predict_with_postproc(
         &self,
@@ -615,7 +617,14 @@ impl Store for MockStore {
         postproc: st::PredictPostproc,
     ) -> Result<PredictResponse> {
         st::check_predict_postproc(&postproc)?;
-        self.predict_impl(input)
+        let spec = st::InferenceSpec::legacy_predict(&input, postproc);
+        self.predict_impl(input, spec)
+    }
+    fn predict_with_spec(&self, input: PredictInput, spec: st::InferenceSpec) -> Result<PredictResponse> {
+        self.predict_impl(input, spec)
+    }
+    fn profile_model(&self, id: &str, req: InferenceProfileRequest) -> Result<InferenceProfileReport> {
+        self.profile_model_impl(id, req)
     }
     fn cloud_providers(&self) -> Result<Vec<CloudProvider>> {
         self.providers()
@@ -644,17 +653,28 @@ impl Store for MockStore {
         self.terminate_instance_impl(id)
     }
     fn val(&self, req: ValRequest) -> Result<ValReport> {
-        models::val_extended(self, req, None).map(|v| v.report)
+        let spec = st::InferenceSpec::legacy_val(&req);
+        models::val_with_spec(self, req, None, spec).map(|v| v.report)
     }
     fn val_with_diagnostics(
         &self,
         req: ValRequest,
         diag: Option<ValDiagConfig>,
     ) -> Result<(ValReport, Option<ValDiagnostics>)> {
-        models::val_extended(self, req, diag).map(|v| (v.report, v.diagnostics))
+        let spec = st::InferenceSpec::legacy_val(&req);
+        models::val_with_spec(self, req, diag, spec).map(|v| (v.report, v.diagnostics))
     }
     fn val_extended(&self, req: ValRequest, diag: Option<ValDiagConfig>) -> Result<ValExtended> {
-        models::val_extended(self, req, diag)
+        let spec = st::InferenceSpec::legacy_val(&req);
+        models::val_with_spec(self, req, diag, spec)
+    }
+    fn val_with_spec(
+        &self,
+        req: ValRequest,
+        diag: Option<ValDiagConfig>,
+        spec: st::InferenceSpec,
+    ) -> Result<ValExtended> {
+        models::val_with_spec(self, req, diag, spec)
     }
     fn dataset_root(&self, id: &str) -> Result<Option<std::path::PathBuf>> {
         Ok(match &*self.dataset(id)? {

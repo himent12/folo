@@ -439,6 +439,7 @@ fn run(
         timing: timing.to_api(),
         device: format!("local:{name}"),
         cold: false,
+        effective: None,
     })
 }
 

@@ -34,6 +34,9 @@ api_structs! {
         pub images: u64 => "Images evaluated.",
         pub val: ValMetrics => "Metrics, as in `Epoch.val`.",
         pub timing: ValTiming => "How long it took.",
+        #[serde(default, skip_serializing_if = "Option::is_none")] pub effective: Option<crate::EffectiveInference> =>
+            "Effective validation inference settings resolved from `preset`, checkpoint capabilities, task \
+             defaults, and explicit overrides. Left out by older servers.",
     }
     /// Wall time of a validation.
     [Copy]

@@ -776,6 +776,7 @@ impl Backend for MockBackend {
                 },
                 device: "gpu:0".into(),
                 cold: false,
+                effective: None,
             })
         })();
         self.hold_point("predict");

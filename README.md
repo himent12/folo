@@ -406,7 +406,7 @@ You can also [run the docs site locally](site/README.md).
 | [BENCH](docs/BENCH.md) | Vision benchmarks from your own images: conditions, 5-axis scoring, loops |
 | [CLOUD](docs/CLOUD.md) | Training on rented GPUs (RunPod) or remote FOLO servers with spot auto-resume |
 | [AGENT_COOKBOOK](docs/AGENT_COOKBOOK.md) | Recipes for agents as MCP tool calls and `--json` commands |
-| [MCP](docs/MCP.md) | The `folo mcp` contract: 56 tools, resources, prompts, errors |
+| [MCP](docs/MCP.md) | The `folo mcp` contract: 57 tools, resources, prompts, errors |
 | [API](docs/API.md) | The HTTP + SSE API behind Studio and Desktop |
 | [SERVER](docs/SERVER.md) | Inside `folo-server`: router, Store, and background services |
 | [BENCHMARKS](docs/BENCHMARKS.md) | FOLO and YOLO26 on COCO, matched prediction times, model sizes and training results |

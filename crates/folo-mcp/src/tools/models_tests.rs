@@ -35,6 +35,14 @@ async fn tools_validate_paging_and_args_before_proxy_access() {
         ("predict_batch", json!({ "model_id": "m_missing", "paths": [] })),
         ("predict_batch", json!({ "model_id": "m_missing" })),
         ("predict_batch", json!({ "model_id": "m_missing", "paths": ["a.jpg"], "glob": "*.jpg" })),
+        ("profile_model", json!({ "model_id": "   " })),
+        ("profile_model", json!({ "model_id": "m_1", "budget_ms": 0.0 })),
+        ("profile_model", json!({ "model_id": "m_1", "budget_ms": -1.0 })),
+        ("profile_model", json!({ "model_id": "m_1", "imgsz": 33 })),
+        ("profile_model", json!({ "model_id": "m_1", "warmup": 101 })),
+        ("profile_model", json!({ "model_id": "m_1", "repeats": 0 })),
+        ("profile_model", json!({ "model_id": "m_1", "max_det": 0 })),
+        ("profile_model", json!({ "model_id": "m_1", "dataset_id": "ds_1" })),
     ] {
         assert_eq!(call_code(&server, tool, args).await, "invalid_arguments", "{tool}");
     }
@@ -374,6 +382,7 @@ fn read_image_thresholds_errors_and_fit_val_omits_oversized_thresholds_whole() {
                 }],
             },
             timing: ValTiming { total_s: 1.0, per_image_ms: 10.0 },
+            effective: None,
         },
         diagnostics: Some(ValDiagnosticsOut {
             conf: 0.25,

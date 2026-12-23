@@ -149,7 +149,7 @@ impl Inner {
             plain {
                 folo_info, list_datasets, get_dataset, list_dataset_issues, list_dataset_images,
                 register_dataset, audit_dataset, merge_datasets, filter_dataset, dataset_export,
-                list_models, run_status, list_runs, stop_run, reorder_run, predict, export,
+                list_models, run_status, list_runs, stop_run, reorder_run, predict, profile_model, export,
                 compare_runs, cloud_connections, cloud_offers, cloud_instances, cloud_terminate,
                 list_label_jobs, create_label_job, start_labeling, stop_labeling, label_status,
                 list_label_images, view_label_image, set_label_boxes, review_label_images,

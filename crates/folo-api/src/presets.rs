@@ -155,6 +155,8 @@ api_structs! {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub override_preset: Option<InferencePreset> => "Optional explicit preset override (`selected` honors this while still reporting `recommended`).",
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub task: Option<InferenceTask> => "Optional task defaults to profile (`predict` or `val`; `null` profiles `predict`).",
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub imgsz: Option<u32> => "Optional input size override (multiple of 32 in `32..=8192`; `null` uses the model's training size).",
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub rect: Option<bool> => "Optional rectangular letterbox override (`null` uses task default).",

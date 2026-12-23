@@ -487,6 +487,7 @@ impl Detector {
                 timing: pred.timing.to_api(),
                 device: p.device().to_string(),
                 cold: false,
+                effective: None,
             },
             backend: self.backend,
         }

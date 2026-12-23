@@ -5,12 +5,14 @@ use std::path::Path;
 use std::time::Instant;
 
 use base64::Engine as _;
-use folo_api::{ExportSpec, Model, OnnxSwitches, ValRequest};
+use folo_api::{ExportSpec, InferencePreset, InferenceProfileRequest, Model, OnnxSwitches, ValRequest};
 use folo_server::store::{
     DEFAULT_TTA_SCALES, DEFAULT_VAL_DIAG_BG_IOU, DEFAULT_VAL_DIAG_CONF, DEFAULT_VAL_DIAG_TP_IOU,
-    DEFAULT_VAL_DIAG_WORST, DynamicAxes, MAX_VAL_DIAG_WORST, PredictInput, PredictOptions, PredictSource,
-    ThresholdCalibration, TileConfig, TtaConfig, ValDiagConfig, ValDiagnostics, check_export_axes,
-    check_per_class_conf, check_predict_options, check_predict_workload, check_val_diag_config,
+    DEFAULT_VAL_DIAG_WORST, DynamicAxes, InferenceSpec, MAX_VAL_DIAG_WORST, PredictInput, PredictOptions,
+    PredictSource, ThresholdCalibration, TileConfig, TtaConfig, ValDiagConfig, ValDiagnostics,
+    check_export_axes, check_inference_spec, check_per_class_conf, check_predict_options,
+    check_predict_workload, check_profile_request, check_val_diag_config, check_val_inference_spec,
+    parse_nms_kind_str,
 };
 use rmcp::model::{ContentBlock, Resource};
 use serde_json::json;
@@ -36,10 +38,18 @@ const MAX_THRESHOLDS_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_FAILURES: usize = 50;
 
 macro_rules! predict_common {
-    ($a:expr, $max_det:expr) => {
+    ($a:expr, $max_det:expr, $max_det_ov:expr) => {
         PredictCommon {
+            preset: $a.preset,
             conf: $a.conf,
             iou: $a.iou,
+            rect: $a.rect,
+            fusion: $a.fusion,
+            fusion_iou: $a.fusion_iou,
+            score: $a.score,
+            nms_kind: $a.nms_kind,
+            iou_alpha: $a.iou_alpha,
+            refine_edges: $a.refine_edges,
             tile: $a.tile,
             tile_overlap: $a.tile_overlap,
             tile_full_image: $a.tile_full_image,
@@ -47,6 +57,7 @@ macro_rules! predict_common {
             tta_scales: $a.tta_scales,
             tta_hflip: $a.tta_hflip,
             max_det: $max_det,
+            max_det_ov: $max_det_ov,
             thresholds_path: $a.thresholds_path,
             per_class_conf: $a.per_class_conf,
         }
@@ -82,13 +93,36 @@ impl Inner {
     }
 
     pub(super) async fn val(&self, a: ValArgs, progress: &mut Progress) -> Result<Output, Error> {
-        check_unit("conf", a.conf)?;
-        check_unit("iou", a.iou)?;
+        if let Some(conf) = a.conf {
+            check_unit("conf", conf)?;
+        }
+        if let Some(iou) = a.iou {
+            check_unit("iou", iou)?;
+        }
         if let Some(s) = a.imgsz
             && (!s.is_multiple_of(32) || !(32..=4096).contains(&s))
         {
             return Err(invalid_arguments(format!("imgsz must be a multiple of 32 in 32..=4096, got {s}")));
         }
+        let nms_kind = a
+            .nms_kind
+            .as_deref()
+            .map(|s| parse_nms_kind_str(s).map_err(|e| invalid_arguments(e.body.message)))
+            .transpose()?;
+        let spec = InferenceSpec {
+            preset: a.preset,
+            conf: a.conf,
+            iou: a.iou,
+            max_det: None,
+            rect: a.rect,
+            fusion: a.fusion.map(Into::into),
+            fusion_iou: a.fusion_iou,
+            score: a.score.map(Into::into),
+            nms_kind,
+            iou_alpha: a.iou_alpha,
+            refine_edges: a.refine_edges,
+        };
+        check_val_inference_spec(&spec).map_err(|e| invalid_arguments(e.body.message))?;
         let diag_enabled = a.diagnostics || a.worst.is_some();
         if !diag_enabled && (a.diag_conf.is_some() || a.diag_tp_iou.is_some() || a.diag_bg_iou.is_some()) {
             return Err(invalid_arguments(
@@ -117,10 +151,10 @@ impl Inner {
             dataset_id: a.dataset_id,
             split: a.split,
             imgsz: a.imgsz,
-            conf: a.conf,
-            iou: a.iou,
+            conf: a.conf.unwrap_or_else(folo_api::default_val_conf),
+            iou: a.iou.unwrap_or_else(folo_api::default_iou),
         };
-        let out_val = self.blocking(move |s| s.val_extended(req, diag)).await?;
+        let out_val = self.blocking(move |s| s.val_with_spec(req, diag, spec)).await?;
         let r = out_val.report;
         let diagnostics = out_val.diagnostics;
         let thresholds = out_val.thresholds;
@@ -131,8 +165,10 @@ impl Inner {
             None => r.dataset_id.clone(),
         };
         let at = r.val.best_f1_conf.map_or(String::new(), |c| format!(" at conf {c:.3}"));
+        let preset_tag =
+            r.effective.as_ref().and_then(|e| e.preset).map_or(String::new(), |p| format!(" [{p}]"));
         let mut summary = format!(
-            "{} on {dataset}/{} ({} images): mAP50 {:.3}, mAP50-95 {:.3}, P {:.3}, R {:.3}{at}",
+            "{} on {dataset}/{} ({} images{preset_tag}): mAP50 {:.3}, mAP50-95 {:.3}, P {:.3}, R {:.3}{at}",
             r.model_id,
             r.split.as_str(),
             r.images,
@@ -174,11 +210,10 @@ impl Inner {
         explicit_conf: Option<f32>,
         thresholds_path: Option<String>,
         per_class_conf: Option<BTreeMap<u32, f32>>,
-    ) -> Result<(f32, Option<BTreeMap<u32, f32>>, bool), Error> {
+    ) -> Result<(Option<f32>, Option<BTreeMap<u32, f32>>, bool), Error> {
         if explicit_conf.is_some() && thresholds_path.is_some() {
             return Err(invalid_arguments("give either conf or thresholds_path, not both"));
         }
-        let default_conf = explicit_conf.unwrap_or_else(folo_api::default_conf);
         match (thresholds_path, per_class_conf) {
             (Some(_), Some(_)) => {
                 Err(invalid_arguments("give either thresholds_path or per_class_conf, not both"))
@@ -195,42 +230,68 @@ impl Inner {
                 .await
                 .map_err(join)??;
                 if cal.is_empty() {
-                    Ok((default_conf, None, false))
+                    Ok((explicit_conf, None, false))
                 } else {
-                    Ok((cal.global.best_conf, Some(cal.per_class_map()), true))
+                    Ok((Some(cal.global.best_conf), Some(cal.per_class_map()), true))
                 }
             }
             (None, Some(map)) => {
                 check_per_class_conf(&map, None).map_err(|e| invalid_arguments(e.body.message))?;
-                Ok(if map.is_empty() { (default_conf, None, false) } else { (default_conf, Some(map), true) })
+                Ok(if map.is_empty() {
+                    (explicit_conf, None, false)
+                } else {
+                    (explicit_conf, Some(map), true)
+                })
             }
-            (None, None) => Ok((default_conf, None, false)),
+            (None, None) => Ok((explicit_conf, None, false)),
         }
     }
 
     async fn prepare_predict(
         &self,
         p: PredictCommon,
-    ) -> Result<(PredictOptions, f32, Option<BTreeMap<u32, f32>>, bool), Error> {
+    ) -> Result<(PredictOptions, InferenceSpec, Option<BTreeMap<u32, f32>>, bool), Error> {
         if let Some(conf) = p.conf {
             check_unit("conf", conf)?;
         }
-        check_unit("iou", p.iou)?;
+        if let Some(iou) = p.iou {
+            check_unit("iou", iou)?;
+        }
+        let nms_kind = p
+            .nms_kind
+            .as_deref()
+            .map(|s| parse_nms_kind_str(s).map_err(|e| invalid_arguments(e.body.message)))
+            .transpose()?;
         let options = build_predict_options(&p)?;
-        let (eff_conf, per_class_conf, conf_inclusive) =
+        let (eff_conf_ov, per_class_conf, conf_inclusive) =
             self.resolve_predict_thresholds(p.conf, p.thresholds_path, p.per_class_conf).await?;
-        Ok((options, eff_conf, per_class_conf, conf_inclusive))
+        let spec = InferenceSpec {
+            preset: p.preset,
+            conf: eff_conf_ov,
+            iou: p.iou,
+            max_det: p.max_det_ov,
+            rect: p.rect,
+            fusion: p.fusion.map(Into::into),
+            fusion_iou: p.fusion_iou,
+            score: p.score.map(Into::into),
+            nms_kind,
+            iou_alpha: p.iou_alpha,
+            refine_edges: p.refine_edges,
+        };
+        check_inference_spec(&spec, &options).map_err(|e| invalid_arguments(e.body.message))?;
+        Ok((options, spec, per_class_conf, conf_inclusive))
     }
 
     pub(super) async fn predict(&self, a: PredictArgs) -> Result<Output, Error> {
         if a.model_id.trim().is_empty() {
             return Err(invalid_arguments("model_id must not be empty"));
         }
-        if !(1..=300).contains(&a.max_det) {
-            return Err(invalid_arguments(format!("max_det must be in 1..=300, got {}", a.max_det)));
+        let max_det = a.max_det.unwrap_or_else(folo_api::default_max_det);
+        if !(1..=300).contains(&max_det) {
+            return Err(invalid_arguments(format!("max_det must be in 1..=300, got {max_det}")));
         }
-        let (options, eff_conf, per_class_conf, conf_inclusive) =
-            self.prepare_predict(predict_common!(a, a.max_det as usize)).await?;
+        let (options, spec, per_class_conf, conf_inclusive) =
+            self.prepare_predict(predict_common!(a, max_det as usize, a.max_det)).await?;
         // The file an `image_path` names, for a decode error (the server only sees the uploaded bytes).
         let mut file = None;
         let source = match (a.image_path, a.image_base64, a.dataset_id, a.image_id) {
@@ -267,14 +328,14 @@ impl Inner {
         let input = PredictInput {
             model_id: a.model_id,
             source,
-            conf: eff_conf,
-            iou: a.iou,
-            max_det: a.max_det,
+            conf: spec.conf.unwrap_or_else(folo_api::default_conf),
+            iou: spec.iou.unwrap_or_else(folo_api::default_iou),
+            max_det,
             options,
             per_class_conf,
             conf_inclusive,
         };
-        let mut r = self.blocking(move |s| s.predict(input)).await.map_err(|mut e| {
+        let mut r = self.blocking(move |s| s.predict_with_spec(input, spec)).await.map_err(|mut e| {
             if let Some(f) = &file
                 && e.body.code == "image_decode_failed"
             {
@@ -282,10 +343,12 @@ impl Inner {
             }
             e
         })?;
-        r.boxes.truncate(a.max_det as usize);
+        r.boxes.truncate(max_det as usize);
         let dropped = trim_to_budget(&mut r, MAX_RESULT_BYTES, |r| r.boxes.pop().is_some());
+        let preset_tag =
+            r.effective.as_ref().and_then(|e| e.preset).map_or(String::new(), |p| format!(", {p}"));
         let mut summary = format!(
-            "{} boxes on a {}x{} image in {:.1} ms ({})",
+            "{} boxes on a {}x{} image in {:.1} ms ({}{preset_tag})",
             r.boxes.len(),
             r.image.width,
             r.image.height,
@@ -303,8 +366,8 @@ impl Inner {
         a: PredictBatchArgs,
         progress: &mut Progress,
     ) -> Result<Output, Error> {
-        let (options, eff_conf, per_class_conf, conf_inclusive) =
-            self.prepare_predict(predict_common!(a, folo_api::default_max_det() as usize)).await?;
+        let (options, spec, per_class_conf, conf_inclusive) =
+            self.prepare_predict(predict_common!(a, folo_api::default_max_det() as usize, None)).await?;
         // Validate input source shape and bounds before hitting the store or proxy server.
         let batch_input = match (a.paths, a.glob) {
             (Some(paths), None) => {
@@ -354,25 +417,28 @@ impl Inner {
         let mut failed = Vec::new();
         let mut per_class: BTreeMap<String, u64> = BTreeMap::new();
         let (mut boxes_total, mut model_ms) = (0u64, 0f64);
+        let mut effective = None;
         for (i, (shown, entry)) in paths.into_iter().enumerate() {
             let res = match entry {
                 BatchPath::Ready(path) => {
                     let model_id = a.model_id.clone();
-                    let (conf, iou) = (eff_conf, a.iou);
                     let options = options.clone();
                     let per_class_conf = per_class_conf.clone();
                     self.blocking(move |s| {
                         let bytes = read_image(&path)?;
-                        s.predict(PredictInput {
-                            model_id,
-                            source: PredictSource::Upload(bytes),
-                            conf,
-                            iou,
-                            max_det: folo_api::default_max_det(),
-                            options,
-                            per_class_conf,
-                            conf_inclusive,
-                        })
+                        s.predict_with_spec(
+                            PredictInput {
+                                model_id,
+                                source: PredictSource::Upload(bytes),
+                                conf: spec.conf.unwrap_or_else(folo_api::default_conf),
+                                iou: spec.iou.unwrap_or_else(folo_api::default_iou),
+                                max_det: folo_api::default_max_det(),
+                                options,
+                                per_class_conf,
+                                conf_inclusive,
+                            },
+                            spec,
+                        )
                     })
                     .await
                 }
@@ -380,6 +446,9 @@ impl Inner {
             };
             match res {
                 Ok(r) => {
+                    if effective.is_none() {
+                        effective = r.effective.as_deref().cloned();
+                    }
                     boxes_total += r.boxes.len() as u64;
                     model_ms += r.timing.total_ms;
                     for b in &r.boxes {
@@ -389,9 +458,10 @@ impl Inner {
                         json!({ "path": shown, "image": r.image, "boxes": r.boxes, "timing": r.timing }),
                     );
                 }
-                // `not_implemented` (older server without `predict_options` or `threshold_calibration`) applies to
-                // the whole batch; per-image `invalid_config` (e.g. an oversized image exceeding the tile grid
-                // budget) is recorded in `failed` so valid images before and after it are preserved.
+                // `not_implemented` (older server without `predict_options`, `threshold_calibration`, or
+                // `inference_presets`) applies to the whole batch; per-image `invalid_config` (e.g. an
+                // oversized image exceeding the tile grid budget) is recorded in `failed` so valid images
+                // before and after it are preserved.
                 Err(e) if e.body.code == "not_implemented" => {
                     return Err(e);
                 }
@@ -439,6 +509,7 @@ impl Inner {
                 },
             },
             details_uri: details_uri.clone(),
+            effective,
         };
         trim_to_budget(&mut result, MAX_RESULT_BYTES, |r| r.failed.pop().is_some());
         let summary = format!(
@@ -451,6 +522,47 @@ impl Inner {
                 .with_mime_type("application/json"),
         ));
         Ok(o)
+    }
+
+    pub(super) async fn profile_model(&self, a: ProfileModelArgs) -> Result<Output, Error> {
+        if a.model_id.trim().is_empty() {
+            return Err(invalid_arguments("model_id must not be empty"));
+        }
+        let req = InferenceProfileRequest {
+            budget_ms: a.budget_ms,
+            override_preset: a.override_preset,
+            task: a.task,
+            imgsz: a.imgsz,
+            rect: a.rect,
+            conf: a.conf,
+            max_det: a.max_det,
+            warmup: a.warmup,
+            repeats: a.repeats,
+            dataset_id: a.dataset_id,
+            image_id: a.image_id,
+        };
+        check_profile_request(&req).map_err(|e| invalid_arguments(e.body.message))?;
+        if let Some(ds_id) = req.dataset_id.as_deref() {
+            self.ensure_dataset(ds_id).await?;
+        }
+        let model_id = a.model_id;
+        let report = self.blocking(move |s| s.profile_model(&model_id, req)).await?;
+        let ms = |p: InferencePreset| {
+            let v = report.presets.iter().find(|e| e.preset == p).map_or(0.0, |e| e.median_ms);
+            if v >= 0.05 { format!("{v:.2}") } else { format!("{v:.4}") }
+        };
+        let summary = format!(
+            "{} on {} ({}): fast {} ms, balanced {} ms, accurate {} ms -> recommended {} (selected {})",
+            report.arch,
+            report.device,
+            report.precision,
+            ms(InferencePreset::Fast),
+            ms(InferencePreset::Balanced),
+            ms(InferencePreset::Accurate),
+            report.recommended,
+            report.selected,
+        );
+        out(&report, summary)
     }
 
     pub(super) async fn export(&self, a: ExportArgs) -> Result<Output, Error> {
@@ -483,8 +595,16 @@ macro_rules! map_fields {
 }
 
 struct PredictCommon {
+    preset: Option<InferencePreset>,
     conf: Option<f32>,
-    iou: f32,
+    iou: Option<f32>,
+    rect: Option<bool>,
+    fusion: Option<BoxFusionArg>,
+    fusion_iou: Option<f32>,
+    score: Option<ScoreRuleArg>,
+    nms_kind: Option<String>,
+    iou_alpha: Option<f32>,
+    refine_edges: Option<bool>,
     tile: Option<u32>,
     tile_overlap: Option<f32>,
     tile_full_image: Option<bool>,
@@ -492,6 +612,7 @@ struct PredictCommon {
     tta_scales: Option<Vec<f32>>,
     tta_hflip: Option<bool>,
     max_det: usize,
+    max_det_ov: Option<u32>,
     thresholds_path: Option<String>,
     per_class_conf: Option<BTreeMap<u32, f32>>,
 }
