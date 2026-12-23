@@ -1,4 +1,5 @@
 // Labeling jobs list (`#/datasets/label`) with status/search URL state sync, responsive table/rows, and New job dialog (`?new=1`).
+import Film from '$icons/film';
 import Plus from '$icons/plus';
 import Search from '$icons/search';
 import Tags from '$icons/tags';
@@ -120,9 +121,14 @@ export default function LabelJobs() {
         actions={() => (
           <>
             {!unsupported.get() ? (
-              <Gate reason={offline.get() ? OFFLINE_REASON : hub.mode === 'connecting' ? 'Connecting to server' : null}>
-                {(why) => <Button variant="primary" icon={Plus} disabled={!!why()} aria-describedby={why()} onclick={() => creating.set(true)}>{phone.current ? 'New job' : 'New labeling job'}</Button>}
-              </Gate>
+              <>
+                <Gate reason={offline.get() ? OFFLINE_REASON : hub.mode === 'connecting' ? 'Connecting to server' : null}>
+                  {(why) => <Button variant="secondary" icon={Film} href={why() ? undefined : href('/datasets/label/video')} disabled={!!why()} aria-describedby={why()}>From video</Button>}
+                </Gate>
+                <Gate reason={offline.get() ? OFFLINE_REASON : hub.mode === 'connecting' ? 'Connecting to server' : null}>
+                  {(why) => <Button variant="primary" icon={Plus} disabled={!!why()} aria-describedby={why()} onclick={() => creating.set(true)}>{phone.current ? 'New job' : 'New labeling job'}</Button>}
+                </Gate>
+              </>
             ) : null}
           </>
         )}

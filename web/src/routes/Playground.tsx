@@ -7,6 +7,8 @@ import GitCompareArrows from '$icons/git-compare-arrows';
 import ImagePlus from '$icons/image-plus';
 import RotateCcw from '$icons/rotate-ccw';
 import { computed, css, effect, MediaQuery, onCleanup, signal, untrack, type Signal } from 'fw';
+import { hub } from '$lib/api/index';
+import { Resource } from '$lib/api/resource';
 import type { Prediction } from '$lib/api/types';
 import { media } from '$lib/design/tokens';
 import { filterDetections } from '$lib/detect/nms';
@@ -47,6 +49,8 @@ import { PlaygroundTiming } from './playground/TimingBar';
 import { useBatchSession } from './playground/useBatchSession';
 import { createCompareController, formatCompareTimingMeta, formatSignedDelta } from './playground/useCompare';
 import { useTracking, type TrackingController } from './playground/tracking';
+import { labelUnavailable } from './label/Dialogs';
+import { setPendingVideoHandoff } from './video/handoffStore';
 
 export default function Playground() {
   setCrumbs({ label: 'Playground' });
@@ -58,6 +62,8 @@ export default function Playground() {
   const engine = new BrowserEngine();
   onCleanup(() => engine.dispose());
   const { webgpu, browserOff, trackerBrowserOff, runOnNote, serverPredictOptions, hasWorldModels } = useWasmAvailability(runOn, () => mediaActive.get());
+  const labelingSystem = new Resource((s) => hub.api.system(s));
+  const canSendVideoToReview = computed(() => !labelUnavailable(labelingSystem.data));
 
   // Late-bound controller hooks to break circular init order between source, compare, media, tracking, batch, and export.
   const late = {
@@ -325,7 +331,19 @@ export default function Playground() {
       />
     );
   };
-  const mediaBar = () => <MediaBar media={mediaSession} predicting={predicting.get() || (cmp.compare.get() && cmp.predictingB.get())} tracking={tracking} />;
+  const mediaBar = () => (
+    <MediaBar
+      media={mediaSession}
+      predicting={predicting.get() || (cmp.compare.get() && cmp.predictingB.get())}
+      tracking={tracking}
+      onSendToVideoReview={canSendVideoToReview.get() ? () => {
+        const file = mediaSession.videoFile.peek();
+        if (!file) return;
+        setPendingVideoHandoff({ file, modelId: modelId.peek() });
+        router.go('/datasets/label/video');
+      } : undefined}
+    />
+  );
   const batchBar = () => <BatchFilmstrip batch={batch} hasModel={!!modelId.get()} compare={cmp.compare.get()} />;
   const intro = () => <span>Run a model on any image, video, or live camera. Thresholds re-filter instantly in the browser.</span>;
 

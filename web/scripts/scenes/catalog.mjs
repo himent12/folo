@@ -198,6 +198,8 @@ export const labelScenes = [
   ]).map(([name, path, viewports]) => /** @type {Scene} */ ({ name, path, fullPage: false, viewports, setup: tiles })),
   { name: 'label-editor', path: '/datasets/label/lb_51d0?image=5', fullPage: false, viewports: VP_ALL, setup: async (page) => (await until(page, 'dialog[open] .boxes button'), await page.clock.runFor(800), await page.locator('dialog[open] .boxes button').first().click(), park(page)) },
   { name: 'label-dataset-dialog', path: '/datasets/label/lb_51d0', fullPage: false, viewports: VP_DM, setup: async (page) => { await until(page, '.agent'); const h = page.locator('header').getByRole('button', { name: 'Create dataset' }); if (await h.isVisible()) await h.click(); await until(page, 'dialog[open] input[id$="-name"]'); await park(page); } },
+  { name: 'label-video', path: '/datasets/label/video', viewports: VP_DM },
+  { name: 'label-video-demo-loaded', path: '/datasets/label/video', viewports: VP_DM, setup: async (page) => (await clickWhen(page, 'button[data-load-demo="three-clip"]'), await until(page, 'tr[data-clip-row="court-demo-train.mp4"]'), park(page)) },
   { name: 'label-unavailable', path: '/datasets/label', search: 'scenario=no-labeling', viewports: VP_DM },
 ];
 
