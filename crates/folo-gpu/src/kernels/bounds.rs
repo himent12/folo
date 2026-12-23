@@ -156,7 +156,10 @@ pub(crate) fn precompilable(name: &str, spec: &Spec) -> bool {
         "gn_film_bwd_reduce_c" | "gn_film_bwd_reduce_nc" => {
             matches!(spec.get("MODE"), Some(SpecVal::U32(1..=3)))
         }
-        "adagn_act" => matches!(spec.get("ACT"), Some(SpecVal::U32(0..=2))),
+        "adagn_act" => {
+            matches!(spec.get("ACT"), Some(SpecVal::U32(0..=2)))
+                && !(spec.is_subgroups() && !spec.get_bool("CACHE"))
+        }
         "qk_rmsnorm_rope2d" => matches!(
             spec.get("GRP"),
             Some(SpecVal::U32(g)) if super::vision::rope_norm::ALLOWED_GRPS.contains(&g)
@@ -408,6 +411,8 @@ mod tests {
             ("sites_decode_iou", sp!(R = 16)),
             ("sites_decode_iou", sp!(f16, R = 0)),
             ("sites_decode_iou", sp!(f16, R = 16, STATS_MASK = 3)),
+            ("det_candidates_iou", sp!()),
+            ("det_candidates_iou", sp!(f16)),
             ("det_bce_fwd", sp!(sg)),
             ("det_combine", sp!(sg)),
             ("reduce_rows", sp!(OP = 0, VEC4 = true, sg)),
@@ -591,6 +596,7 @@ mod tests {
             ("gn_film_bwd_dx_apply", sp!(ACT = 3)),
             ("adagn_act", sp!()),
             ("adagn_act", sp!(ACT = 3)),
+            ("adagn_act", sp!(CACHE = false, ACT = 0, sg)),
             ("qk_rmsnorm_rope2d", sp!()),
             ("qk_rmsnorm_rope2d", sp!(GRP = 0)),
             ("qk_rmsnorm_rope2d", sp!(GRP = 12)),

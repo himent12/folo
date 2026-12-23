@@ -49,8 +49,9 @@ fn adagn_act(x: vec4<f32>) -> vec4<f32> {
         let sat = select(vec4<f32>(0.0), x, x >= vec4<f32>(0.0));
         return select(select(raw, sat, abs(x) >= vec4<f32>(10.0)), x, adagn_isnan4(x));
     }
-    // Compute `(x * e) * r` for x < 0 so background Vulkan shader reassociation cannot swap
-    // `x * (e * r)` into `(x * e) * r` mid-process and perturb outputs by 1 ULP.
+    // Compute `(x * e) * r` for x < 0. Although WGSL permits float reassociation, this form already
+    // matches the hoisted form produced by NVIDIA's background Vulkan Tier-2 optimizer, avoiding the
+    // observed mid-process 1-ULP flip when `x * (e * r)` is reassociated into `(x * e) * r`.
     let e = exp(-abs(x));
     let r = vec4<f32>(1.0) / (vec4<f32>(1.0) + e);
     return select(x * e, x, x >= vec4<f32>(0.0)) * r;

@@ -1,7 +1,7 @@
 //! Detection kernels: the task-aligned assigner (docs/MODEL.md §7.3) and fused detection loss (§7.4) on raw
 //! buffers. [`crate::detect`] wraps them for folo-core tensors.
 
-use super::{check_buf, prod, use_subgroups};
+use super::{check_buf, prod, scalar_io, use_subgroups};
 use crate::DType;
 use crate::context::GpuContext;
 use crate::error::{Result, shape_err};
@@ -171,10 +171,23 @@ static BOX: KernelDef =
     KernelDef { name: "det_box", storage: &[R, R, R, R, RW, R, R], source: Source::Generated(gen_box) };
 static COMBINE: KernelDef =
     KernelDef { name: "det_combine", storage: &[R, R, R, R, RW, RW], source: Source::Generated(gen_combine) };
+fn gen_candidates_iou(spec: &Spec) -> String {
+    format!(
+        "{}{}",
+        common_prelude(&scalar_io("IOU_T", "LOAD_IOU", None, spec.is_f16())),
+        include_str!("../shaders/det_candidates_iou.wgsl"),
+    )
+}
+
 static CANDIDATES: KernelDef = KernelDef {
     name: "det_candidates",
     storage: &[R, RW],
     source: Source::Static(include_str!("../shaders/det_candidates.wgsl")),
+};
+static CANDIDATES_IOU: KernelDef = KernelDef {
+    name: "det_candidates_iou",
+    storage: &[R, R, RW],
+    source: Source::Generated(gen_candidates_iou),
 };
 detect_kernel!(DFL_STATS, "det_dfl_stats", "dfl_stats.wgsl", [Read, ReadWrite]);
 
@@ -611,9 +624,59 @@ pub fn multi_label_candidates(
     ctx.dispatch(&k, &[decoded, out], &p, ctx.grid_1d(ba as u64, 256)?)
 }
 
+/// Multi-label candidates with IoU-quality screening (`decoded_ba [B, A, 4 + nc]` f32 + `iou_raw [B, 1, A]`
+/// f32/f16 → `out u32 [B, 1 + 3·cap]`). Emits `(anchor, class, raw_cls bits)` for pairs passing
+/// `sqrt(clamp(raw_cls, 0, 1) * sigmoid(iou)) > conf_guard`; clears `out` first.
+#[allow(clippy::too_many_arguments)]
+pub fn multi_label_candidates_iou(
+    ctx: &GpuContext,
+    decoded_ba: &wgpu::Buffer,
+    iou_raw: &wgpu::Buffer,
+    out: &wgpu::Buffer,
+    batch: usize,
+    anchors: usize,
+    nc: usize,
+    cap: usize,
+    conf_guard: f32,
+    iou_dtype: DType,
+) -> Result<()> {
+    check_dtype(ctx, iou_dtype, "multi_label_candidates_iou")?;
+    if anchors == 0 || nc == 0 || cap == 0 {
+        return Err(shape_err("multi_label_candidates_iou: empty head or capacity"));
+    }
+    let ov = || shape_err("multi_label_candidates_iou: too large");
+    let ba = prod(&[batch, anchors]).map_err(|_| ov())?;
+    let dec = prod(&[ba, 4 + nc]).map_err(|_| ov())?;
+    let words = prod(&[batch, candidate_region_words(cap)]).map_err(|_| ov())?;
+    if dec.max(words) > u32::MAX as usize {
+        return Err(ov());
+    }
+    check_buf(decoded_ba, dec, DType::F32, "candidates_iou decoded_ba")?;
+    check_buf(iou_raw, ba, iou_dtype, "candidates_iou iou_raw")?;
+    check_buf(out, words, DType::F32, "candidates_iou output")?;
+    if batch == 0 {
+        return Ok(());
+    }
+    ctx.clear(out, 4 * words as u64);
+    let k = ctx.kernel(&CANDIDATES_IOU, Spec::new().f16(iou_dtype == DType::F16))?;
+    let p = Params::new().uz(ba)?.uz(anchors)?.uz(nc)?.uz(cap)?.f(conf_guard);
+    ctx.dispatch(&k, &[decoded_ba, iou_raw, out], &p, ctx.grid_1d(ba as u64, 256)?)
+}
+
 /// This module's kernels, for the precompile registry (`kernels::find_def`).
-pub(crate) static DEFS: &[&KernelDef] =
-    &[&DECODE, &TOPK, &OWNER, &TARGETS, &BCE_FWD, &BCE_BWD, &BOX, &COMBINE, &CANDIDATES, &DFL_STATS];
+pub(crate) static DEFS: &[&KernelDef] = &[
+    &DECODE,
+    &TOPK,
+    &OWNER,
+    &TARGETS,
+    &BCE_FWD,
+    &BCE_BWD,
+    &BOX,
+    &COMBINE,
+    &CANDIDATES,
+    &CANDIDATES_IOU,
+    &DFL_STATS,
+];
 
 #[cfg(test)]
 mod tests {

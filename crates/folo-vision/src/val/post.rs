@@ -3,7 +3,7 @@
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use folo_core::Tensor;
+use folo_core::{DType, Tensor};
 use folo_data::Dataset;
 use rayon::prelude::*;
 
@@ -11,7 +11,7 @@ use super::{ValConfig, ValSample, clipped_to_image, unmap_box};
 use crate::boxes::Xyxy;
 use crate::error::{Error, Result};
 use crate::metrics::{Evaluator, Truth};
-use crate::model::v2::fuse_cls_iou_scores;
+use crate::model::v2::{fuse_cls_iou_scores, fuse_one_cls_iou};
 use crate::model::{DflAux, DflAuxOutputs, HeadMode};
 use crate::nms::{Detection, DflInputs, NmsConfig};
 use crate::tta::paired::ViewSet;
@@ -35,9 +35,12 @@ pub(super) enum PairsOverflow {
     DeviceIou { decoded: Tensor, iou_raw: Tensor, iou_alpha: f32 },
 }
 
-enum OverflowRows {
-    Rows(Vec<f32>),
-    DeviceIou { decoded: Vec<f32>, iou_raw: Vec<f32>, iou_alpha: f32 },
+fn host_f32_vec(t: &Tensor) -> Result<Vec<f32>> {
+    if t.dtype() == DType::F32 {
+        Ok(t.to_vec::<f32>()?)
+    } else {
+        Ok(t.to_dtype(DType::F32)?.to_vec::<f32>()?)
+    }
 }
 
 pub(super) enum Outputs {
@@ -154,23 +157,41 @@ impl<'a> Post<'a> {
             }
             Outputs::DeviceIou { decoded, iou_raw, anchors: a } => {
                 let (host, aux) = download_with_aux(&[&decoded, &iou_raw], aux)?;
+                let iou_vals = host_f32_vec(&host[1])?;
                 host[0].with_f32_slice(|all| {
-                    host[1].with_f32_slice(|iou_vals| {
-                        let mut images = crate::model::HeadOutput::split_decoded(all, a, nc);
-                        images.par_iter_mut().zip(iou_vals.par_chunks_exact(a)).for_each(
-                            |((_, scores), iou_img)| {
-                                fuse_cls_iou_scores(scores, iou_img, nc, cfg.iou_alpha);
-                            },
-                        );
-                        run_images(images, &aux)
-                    })
-                })??
+                    let mut images = crate::model::HeadOutput::split_decoded(all, a, nc);
+                    images.par_iter_mut().zip(iou_vals.par_chunks_exact(a)).for_each(
+                        |((_, scores), iou_img)| {
+                            fuse_cls_iou_scores(scores, iou_img, nc, cfg.iou_alpha);
+                        },
+                    );
+                    run_images(images, &aux)
+                })?
             }
             Outputs::Pairs { pairs, boxes, overflow, cap, anchors: a } => {
-                let (host, aux) = download_with_aux(&[&pairs, &boxes], aux)?;
+                let (host, aux) = match &overflow {
+                    PairsOverflow::Decoded(_) => download_with_aux(&[&pairs, &boxes], aux)?,
+                    PairsOverflow::DeviceIou { iou_raw, .. } => {
+                        download_with_aux(&[&pairs, &boxes, iou_raw], aux)?
+                    }
+                };
                 let words = host[0].to_vec::<u32>()?;
+                let iou_host = match &overflow {
+                    PairsOverflow::Decoded(_) => None,
+                    PairsOverflow::DeviceIou { iou_alpha, .. } => Some((host_f32_vec(&host[2])?, *iou_alpha)),
+                };
                 host[1].with_f32_slice(|boxes_host| {
-                    self.pairs_nms_host(&words, boxes_host, &overflow, cap, a, nc, &cfg.nms, &aux)
+                    self.pairs_nms_host(
+                        &words,
+                        boxes_host,
+                        &overflow,
+                        iou_host.as_ref().map(|(v, al)| (v.as_slice(), *al)),
+                        cap,
+                        a,
+                        nc,
+                        &cfg.nms,
+                        &aux,
+                    )
                 })??
             }
         };
@@ -275,11 +296,23 @@ impl<'a> Post<'a> {
         nms: &NmsConfig,
         aux: &DflAux,
     ) -> Result<Vec<Vec<Detection>>> {
-        let (host, _) = download_with_aux(&[pairs, boxes], DflAuxOutputs::Host(DflAux::default()))?;
+        let (host, _) = match overflow {
+            PairsOverflow::Decoded(_) => {
+                download_with_aux(&[pairs, boxes], DflAuxOutputs::Host(DflAux::default()))?
+            }
+            PairsOverflow::DeviceIou { iou_raw, .. } => {
+                download_with_aux(&[pairs, boxes, iou_raw], DflAuxOutputs::Host(DflAux::default()))?
+            }
+        };
+        let iou_host = match overflow {
+            PairsOverflow::Decoded(_) => None,
+            PairsOverflow::DeviceIou { iou_alpha, .. } => Some((host_f32_vec(&host[2])?, *iou_alpha)),
+        };
         self.pairs_nms_host(
             &host[0].to_vec::<u32>()?,
             &host[1].to_vec::<f32>()?,
             overflow,
+            iou_host.as_ref().map(|(v, al)| (v.as_slice(), *al)),
             cap,
             a,
             nc,
@@ -294,6 +327,7 @@ impl<'a> Post<'a> {
         words: &[u32],
         boxes: &[f32],
         overflow: &PairsOverflow,
+        iou_host: Option<(&[f32], f32)>,
         cap: usize,
         a: usize,
         nc: usize,
@@ -305,7 +339,7 @@ impl<'a> Post<'a> {
         let counts: Vec<usize> = (0..b).map(|i| words[i * region] as usize).collect();
         self.most.fetch_max(counts.iter().copied().max().unwrap_or(0), Ordering::Relaxed);
         self.from_pairs += counts.iter().filter(|&&n| n <= cap).count();
-        let mut full: Vec<Option<OverflowRows>> = (0..b).map(|_| None).collect();
+        let mut overflow_idx = Vec::new();
         for (i, &n) in counts.iter().enumerate() {
             if n > a * nc {
                 return Err(folo_nn::Error::Invalid(format!(
@@ -314,36 +348,38 @@ impl<'a> Post<'a> {
                 .into());
             }
             if n > cap {
-                full[i] = Some(match overflow {
-                    PairsOverflow::Decoded(decoded) => {
-                        OverflowRows::Rows(decoded.narrow(0, i, 1)?.transpose(1, 2)?.to_vec::<f32>()?)
-                    }
-                    PairsOverflow::DeviceIou { decoded, iou_raw, iou_alpha } => {
-                        let (d_i, u_i) = (decoded.narrow(0, i, 1)?, iou_raw.narrow(0, i, 1)?);
-                        let (host, _) =
-                            download_with_aux(&[&d_i, &u_i], DflAuxOutputs::Host(DflAux::default()))?;
-                        OverflowRows::DeviceIou {
-                            decoded: host[0].to_vec::<f32>()?,
-                            iou_raw: host[1].to_vec::<f32>()?,
-                            iou_alpha: *iou_alpha,
-                        }
-                    }
-                });
+                overflow_idx.push(i);
             }
         }
+        let mut full: Vec<Option<Vec<f32>>> = vec![None; b];
+        if !overflow_idx.is_empty() {
+            let views: Vec<Tensor> = match overflow {
+                PairsOverflow::Decoded(decoded) => overflow_idx
+                    .iter()
+                    .map(|&i| Ok(decoded.narrow(0, i, 1)?.transpose(1, 2)?))
+                    .collect::<Result<_>>()?,
+                PairsOverflow::DeviceIou { decoded, .. } => {
+                    overflow_idx.iter().map(|&i| Ok(decoded.narrow(0, i, 1)?)).collect::<Result<_>>()?
+                }
+            };
+            let refs: Vec<&Tensor> = views.iter().collect();
+            let (host_ov, _) = download_with_aux(&refs, DflAuxOutputs::Host(DflAux::default()))?;
+            for (&i, t) in overflow_idx.iter().zip(host_ov) {
+                full[i] = Some(t.to_vec::<f32>()?);
+            }
+        }
+        let cand_conf = nms.candidate_conf();
         (0..b)
             .into_par_iter()
             .map(|i| {
                 let dfl: DflInputs<'_> = aux.inputs(i);
-                if let Some(ov) = &full[i] {
-                    return Ok(match ov {
-                        OverflowRows::Rows(rows) => {
-                            crate::nms::non_max_suppression_rows_with_inputs(rows, dfl, nc, nms)
-                        }
-                        OverflowRows::DeviceIou { decoded, iou_raw, iou_alpha } => {
-                            let mut imgs = crate::model::HeadOutput::split_decoded(decoded, a, nc);
+                if let Some(rows) = &full[i] {
+                    return Ok(match iou_host {
+                        None => crate::nms::non_max_suppression_rows_with_inputs(rows, dfl, nc, nms),
+                        Some((iou_vals, iou_alpha)) => {
+                            let mut imgs = crate::model::HeadOutput::split_decoded(rows, a, nc);
                             let (boxes, scores) = &mut imgs[0];
-                            fuse_cls_iou_scores(scores, iou_raw, nc, *iou_alpha);
+                            fuse_cls_iou_scores(scores, &iou_vals[i * a..(i + 1) * a], nc, iou_alpha);
                             crate::nms::postprocess_with_inputs(boxes, scores, dfl, nc, nms, HeadMode::O2m)
                         }
                     });
@@ -351,6 +387,7 @@ impl<'a> Post<'a> {
                 let n = counts[i];
                 let recs = &words[i * region + 1..][..folo_gpu::detect::CANDIDATE_RECORD_WORDS * n];
                 let mut list = Vec::with_capacity(n);
+                let iou_img = iou_host.map(|(vals, alpha)| (&vals[i * a..(i + 1) * a], alpha));
                 for w in recs.as_chunks::<3>().0 {
                     if w[0] as usize >= a || w[1] as usize >= nc {
                         return Err(folo_nn::Error::Invalid(format!(
@@ -359,7 +396,16 @@ impl<'a> Post<'a> {
                         ))
                         .into());
                     }
-                    list.push((w[0], w[1], f32::from_bits(w[2])));
+                    let raw = f32::from_bits(w[2]);
+                    match iou_img {
+                        Some((iou_vals, alpha)) => {
+                            let (fused, _) = fuse_one_cls_iou(raw, iou_vals[w[0] as usize], alpha);
+                            if fused > cand_conf {
+                                list.push((w[0], w[1], fused));
+                            }
+                        }
+                        None => list.push((w[0], w[1], raw)),
+                    }
                 }
                 let bx = &boxes[i * 4 * a..(i + 1) * 4 * a];
                 let bbox = |j: u32| {

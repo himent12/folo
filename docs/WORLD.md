@@ -72,8 +72,9 @@ x1_hat = (1 - tau) * c_last + delta,   v_theta = (x1_hat - x_t) / max(1 - t, 0.0
 - **WebGPU-portable fused GPU inference kernels (`src/model/fused_ops.rs`):** Under `!is_grad_enabled()` on
   GPU (`FOLO_NO_FUSED_WORLD_OPS=1` disables for paired A/B benchmarking), `FlowWorldModel` (`AdaGnResBlock`,
   `BottleneckAttnBlock`, `out_norm`) and `WorldVae` route `GroupNorm + optional AdaGN/FiLM + optional GELU`
-  through single-dispatch 6-buffer `folo_gpu::group_norm_film_act` (`adagn_act`, zero stats-buffer allocation
-  and zero subgroups) on register-cached layers (`units <= 1024`), high-occupancy batches (`B * G >= 64`),
+  through single-dispatch 6-buffer `folo_gpu::group_norm_film_act` (`adagn_act`, zero stats-buffer allocation,
+  32-wide subgroup reductions on register-cached groups with a balanced zero-subgroup portable tree on streaming
+  groups and WebGPU adapters) on register-cached layers (`units <= 1024`), high-occupancy batches (`B * G >= 64`),
   non-subgroup adapters, and 6-buffer WebGPU adapters (keeping multi-workgroup spatial-split `gn_film_fwd` on
   huge single-stream desktop layers). `DiTWorldModel` (`DiffMultiHeadAttention`) dispatches
   `folo_gpu::qk_rmsnorm_rope2d` for both `Q` and `K` (`4 → 2` dispatches per block) on every GPU with

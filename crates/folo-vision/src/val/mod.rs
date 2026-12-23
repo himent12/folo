@@ -17,7 +17,7 @@ use crate::eval::{ThresholdCalibration, validate_per_class_conf};
 #[cfg(test)]
 use crate::fusion::BoxFusion;
 use crate::metrics::{EvalConfig, EvalReport, Evaluator, Truth};
-use crate::model::v2::{DEFAULT_IOU_FUSION_ALPHA, FoloV2Model, fuse_decoded_iou_ca};
+use crate::model::v2::{DEFAULT_IOU_FUSION_ALPHA, FoloV2Model};
 use crate::model::{Detector, DetectorOutput, DflAux, DflAuxOutputs, FoloModel, HeadMode};
 use crate::nms::{Detection, NmsConfig};
 
@@ -513,26 +513,22 @@ fn validate_views(
                         && cfg.nms.candidate_conf() > f32::MIN_POSITIVE.sqrt()
                         && folo_gpu::detect::supported(device)
                     {
-                        let decoded = fuse_decoded_iou_ca(&decoded_ba, iou_raw, nc)?;
-                        let pairs = folo_gpu::detect::multi_label_candidates(
-                            &decoded,
-                            cfg.nms.candidate_conf(),
+                        let conf_guard = (cfg.nms.candidate_conf() * (1.0 - 1e-4)).max(0.0);
+                        let pairs = folo_gpu::detect::multi_label_candidates_iou(
+                            &decoded_ba,
+                            iou_raw,
+                            conf_guard,
                             cap,
                         )?;
-                        let boxes = decoded.narrow(1, 0, 4)?.contiguous()?;
-                        drop(decoded);
+                        let boxes = decoded_ba.transpose(1, 2)?.narrow(1, 0, 4)?;
                         let overflow = PairsOverflow::DeviceIou {
                             decoded: decoded_ba,
-                            iou_raw: iou_raw.to_dtype(DType::F32)?,
+                            iou_raw: iou_raw.clone(),
                             iou_alpha: cfg.iou_alpha,
                         };
                         Outputs::Pairs { pairs, boxes, overflow, cap, anchors: a }
                     } else {
-                        Outputs::DeviceIou {
-                            decoded: decoded_ba,
-                            iou_raw: iou_raw.to_dtype(DType::F32)?,
-                            anchors: a,
-                        }
+                        Outputs::DeviceIou { decoded: decoded_ba, iou_raw: iou_raw.clone(), anchors: a }
                     }
                 } else {
                     Outputs::Host(det_out.decode_images(cfg.iou_alpha)?)

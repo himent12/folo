@@ -2,9 +2,10 @@
 //! (`adagn_act`) over dense NCHW `[B, C, H, W]`.
 //!
 //! Designed for inference paths (e.g. `FlowWorldModel`, `DiTWorldModel`, `FoloOmniModel`):
-//! - One 256-thread workgroup per `(batch, group)` using 32-wide subgroup reductions on native GPUs
-//!   (matching `gn_fwd` bit-for-bit on register-cached layers) with a zero-subgroup shared-memory tree
-//!   fallback (100% WebGPU/wasm32 portable).
+//! - One 256-thread workgroup per `(batch, group)` using 32-wide subgroup reductions on register-cached
+//!   groups (`CACHE = true`, matching `gn_fwd` bit-for-bit on native GPUs), while streaming groups
+//!   (`CACHE = false`) and non-subgroup/WebGPU adapters use a balanced 256-thread shared-memory binary tree
+//!   (100% WebGPU/wasm32 portable).
 //! - Six storage buffer bindings (`X`, `GAMMA`, `BETA`, `FILM_SCALE`, `FILM_SHIFT`, `Y`; fits within the
 //!   8-buffer WebGPU baseline) and zero intermediate stats buffer allocation or writes.
 //! - Register-cached single-read path when per-group units `<= 1024` (`M <= 4096` with `vec4`, `M <= 1024`
@@ -94,30 +95,10 @@ use Access::{Read as R, ReadWrite as RW};
 pub(super) static ADAGN_ACT: KernelDef =
     KernelDef { name: "adagn_act", storage: &[R, R, R, R, R, RW], source: Source::Generated(gen_adagn_act) };
 
-fn gen_reduce_chan_max(sg: bool) -> &'static str {
-    if sg {
-        "fn reduce_chan_max(lid: u32, sgid: u32, lane: u32, st_in: vec3<f32>, am_in: f32) -> vec4<f32> {\n\
-         \x20   var st = st_in;\n\
-         \x20   for (var off = 16u; off > 0u; off >>= 1u) {\n\
-         \x20       let nb = subgroupShuffleDown(st.x, off);\n\
-         \x20       let mb = subgroupShuffleDown(st.y, off);\n\
-         \x20       let qb = subgroupShuffleDown(st.z, off);\n\
-         \x20       if (lane < off) { st = chan_merge(st.x, st.y, st.z, nb, mb, qb); }\n\
-         \x20   }\n\
-         \x20   let rm = subgroupMax(am_in);\n\
-         \x20   let sg = min(sgid, 7u);\n\
-         \x20   if (lane == 0u) { sh_a[sg] = st.x; sh_b[sg] = st.y; sh_c[sg] = st.z; sh_d[sg] = rm; }\n\
-         \x20   workgroupBarrier();\n\
-         \x20   if (lid == 0u) {\n\
-         \x20       var acc = vec3<f32>(sh_a[0], sh_b[0], sh_c[0]);\n\
-         \x20       var vm = sh_d[0];\n\
-         \x20       for (var i = 1u; i < 8u; i += 1u) {\n\
-         \x20           acc = chan_merge(acc.x, acc.y, acc.z, sh_a[i], sh_b[i], sh_c[i]);\n\
-         \x20           vm = max(vm, sh_d[i]);\n\
-         \x20       }\n\
-         \x20       sh_u4 = vec4<f32>(acc, vm);\n\
-         \x20   }\n\
-         \x20   return workgroupUniformLoad(&sh_u4);\n\
+fn gen_reduce_chan_max(cache: bool) -> &'static str {
+    if cache {
+        "fn reduce_chan_max(lid: u32, sgid: u32, lane: u32, st: vec3<f32>, am: f32) -> vec4<f32> {\n\
+         \x20   return vec4<f32>(st, am);\n\
          }\n"
     } else {
         "fn reduce_chan_max(lid: u32, sgid: u32, lane: u32, st: vec3<f32>, am: f32) -> vec4<f32> {\n\
@@ -141,15 +122,19 @@ fn gen_reduce_chan_max(sg: bool) -> &'static str {
 }
 
 fn gen_adagn_act(spec: &Spec) -> String {
-    let (half, sg) = (spec.is_f16(), spec.is_subgroups());
+    let (half, cache) = (spec.is_f16(), spec.get_bool("CACHE"));
+    // Subgroups apply strictly to register-cached groups (matching `gn_fwd` bit-for-bit); streaming groups
+    // keep the balanced 256-thread shared-memory binary Chan tree to preserve opposing-half cancellation.
+    let sg = spec.is_subgroups() && cache;
     let n = if sg { 8 } else { 256 };
     let extra = if sg { REDUCE_EXTRA_SG } else { REDUCE_EXTRA_PORTABLE };
+    let chan_sh =
+        if cache { "" } else { "var<workgroup> sh_d: array<f32, 256>;\nvar<workgroup> sh_u4: vec4<f32>;\n" };
     format!(
         "{}{}{}{}{}{}\
          var<workgroup> sh_a: array<f32, {n}>;\nvar<workgroup> sh_b: array<f32, {n}>;\n\
-         var<workgroup> sh_c: array<f32, {n}>;\nvar<workgroup> sh_d: array<f32, {n}>;\n\
-         var<workgroup> sh_u: vec2<f32>;\nvar<workgroup> sh_u4: vec4<f32>;\n\
-         {}{}{WGSL_CHAN_MERGE}{}{}{}",
+         var<workgroup> sh_c: array<f32, {n}>;\nvar<workgroup> sh_u: vec2<f32>;\n\
+         {chan_sh}{}{}{WGSL_CHAN_MERGE}{}{}{}",
         vec_prelude_for(spec),
         scalar_io("PG", "PGL", None, half && spec.get_bool("G_F16")),
         scalar_io("PB", "PBL", None, half && spec.get_bool("B_F16")),
@@ -161,7 +146,7 @@ fn gen_adagn_act(spec: &Spec) -> String {
         ),
         wg256_reduce_sum_fn("reduce_sum1", "sh_a", sg, true),
         extra,
-        gen_reduce_chan_max(sg),
+        gen_reduce_chan_max(cache),
         include_str!("../../shaders/adagn_act.wgsl"),
         wg256_entry("adagn_act_run", sg),
     )
@@ -210,8 +195,9 @@ fn check_film_buf(
 /// `y = act((z * gamma[c] + beta[c]) * (1 + film_scale[b, c]) + film_shift[b, c])`
 ///
 /// Missing `gamma`/`beta`/`film_scale`/`film_shift` act as identities (`1`, `0`, `0`, `0`).
-/// Accumulates in `F32` for both `F32` and `F16` storage buffers, using 32-wide subgroup reductions when
-/// supported (`use_subgroups(ctx)`) and a zero-subgroup shared-memory tree fallback otherwise.
+/// Accumulates in `F32` for both `F32` and `F16` storage buffers, using 32-wide subgroup reductions on
+/// register-cached groups (`units <= 1024`) when supported (`use_subgroups(ctx)`) and a balanced 256-thread
+/// zero-subgroup shared-memory binary tree on streaming groups and non-subgroup adapters.
 #[allow(clippy::too_many_arguments)]
 pub fn group_norm_film_act(
     ctx: &GpuContext,
@@ -271,17 +257,18 @@ pub fn group_norm_film_act(
         OP,
     )?;
 
+    let cache = units <= ADAGN_CACHE_MAX;
     let mut spec = Spec::new()
         .bool("VEC4", vec4)
         .bool("HW_VEC4", hw_vec4)
-        .bool("CACHE", units <= ADAGN_CACHE_MAX)
+        .bool("CACHE", cache)
         .bool("HAS_GAMMA", gamma.is_some())
         .bool("HAS_BETA", beta.is_some())
         .bool("HAS_FS", film_scale.is_some())
         .bool("HAS_FB", film_shift.is_some())
         .u32("ACT", cfg.act.code())
         .f16(cfg.dtype == DType::F16)
-        .subgroups(use_subgroups(ctx));
+        .subgroups(use_subgroups(ctx) && cache);
     if gamma.is_some_and(|(_, dt)| dt == DType::F16) {
         spec = spec.bool("G_F16", true);
     }
@@ -372,12 +359,14 @@ mod tests {
                                     wgsl_portable.contains("workgroupUniformLoad"),
                                     "adagn_act portable must use workgroupUniformLoad for Naga uniformity"
                                 );
-                                let wgsl_sg = crate::pipeline::render(&ADAGN_ACT, &spec.subgroups(true));
-                                assert!(
-                                    wgsl_sg.contains("subgroupAdd")
-                                        && wgsl_sg.contains("workgroupUniformLoad"),
-                                    "adagn_act subgroup variant must emit subgroupAdd + workgroupUniformLoad"
-                                );
+                                if cache {
+                                    let wgsl_sg = crate::pipeline::render(&ADAGN_ACT, &spec.subgroups(true));
+                                    assert!(
+                                        wgsl_sg.contains("subgroupAdd")
+                                            && wgsl_sg.contains("workgroupUniformLoad"),
+                                        "adagn_act cached subgroup variant must emit subgroupAdd + workgroupUniformLoad"
+                                    );
+                                }
                             }
                         }
                     }
