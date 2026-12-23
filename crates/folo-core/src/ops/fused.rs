@@ -323,6 +323,14 @@ impl Tensor {
             && conv_uniform(&[self], weight, bias, "conv2d_act")
             && let Some(shape) = self.dims4().ok().and_then(|d| conv_out_shape_dims(d, weight, bias, p))
         {
+            #[cfg(target_arch = "x86_64")]
+            if self.device().is_cpu()
+                && act == Some(UnaryOp::Silu)
+                && let Some(bias_t) = bias
+                && let Some(y) = crate::cpu::try_conv2d_act_cat_polyphase(&[self], weight, bias_t, p)?
+            {
+                return Ok(y);
+            }
             let b = self.backend()?;
             if let Some(s) = conv_views_opt(&[self], weight, bias, None, |xs, wv, bv, _| {
                 b.conv2d_act(xs[0], wv, bv, p, act)
@@ -399,6 +407,14 @@ impl Tensor {
         if conv_uniform(xs, weight, bias, "conv2d_act_cat")
             && let Some(shape) = cat_dims4(xs).and_then(|d| conv_out_shape_dims(d, weight, bias, p))
         {
+            #[cfg(target_arch = "x86_64")]
+            if first.device().is_cpu()
+                && act == Some(UnaryOp::Silu)
+                && let Some(bias_t) = bias
+                && let Some(y) = crate::cpu::try_conv2d_act_cat_polyphase(xs, weight, bias_t, p)?
+            {
+                return Ok(y);
+            }
             let b = first.backend()?;
             if let Some(s) =
                 conv_views_opt(xs, weight, bias, None, |vs, wv, bv, _| b.conv2d_act_cat(vs, wv, bv, p, act))?

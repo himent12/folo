@@ -68,6 +68,19 @@ impl_fuse!(StemV2 => conv);
 impl Forward for StemV2 {
     fn forward(&self, x: &Tensor) -> Result<Tensor> {
         if self.spd {
+            let cfg = self.conv.conv.config();
+            if !is_grad_enabled()
+                && self.conv.is_fused()
+                && self.conv.act == Activation::Silu
+                && (cfg.kernel, cfg.stride, cfg.padding, cfg.dilation, cfg.groups) == (1, 1, 0, 1, 1)
+                && let Some(y) = folo_core::cpu::try_stem_spd12_silu(
+                    x,
+                    &self.conv.conv.weight,
+                    self.conv.conv.bias.as_ref(),
+                )?
+            {
+                return Ok(y);
+            }
             let s = space_to_depth_2x2(x)?;
             self.conv.forward(&s)
         } else {

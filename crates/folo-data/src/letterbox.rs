@@ -167,10 +167,10 @@ impl Letterbox {
                 rows.row_with_scratch(y, drow, &mut scratch);
             }
         };
-        let band_rows = (64 * 1024 / row_bytes).max(1);
-        if crate::par::is_serial() || total < 64 * 1024 {
+        if crate::par::is_serial() || total < 64 * 1024 || rayon::current_num_threads() <= 1 {
             band(selected_rows, &mut out);
         } else {
+            let band_rows = crate::par::band_rows(selected_rows.len(), row_bytes, 64 * 1024);
             selected_rows
                 .par_chunks(band_rows)
                 .zip(out.par_chunks_mut(band_rows * row_bytes))
@@ -228,10 +228,10 @@ impl Letterbox {
             }
         };
         let bpp = 3 * size_of::<T>();
-        let band_rows = (64 * 1024 / (bpp * ow)).max(1);
-        if crate::par::is_serial() || bpp * ra.len() < 64 * 1024 {
+        if crate::par::is_serial() || bpp * ra.len() < 64 * 1024 || rayon::current_num_threads() <= 1 {
             band(0, ra, ga, ba);
         } else {
+            let band_rows = crate::par::band_rows(rh, bpp * ow, 64 * 1024);
             let n = band_rows * ow;
             ra.par_chunks_mut(n)
                 .zip(ga.par_chunks_mut(n))
@@ -324,10 +324,10 @@ impl Letterbox {
                 rows.row_rgb0_u32(y0 + i, &mut drow[left..right], &mut scratch);
             }
         };
-        let band_rows = (64 * 1024 / (4 * ow)).max(1);
-        if crate::par::is_serial() || 4 * active.len() < 64 * 1024 {
+        if crate::par::is_serial() || 4 * active.len() < 64 * 1024 || rayon::current_num_threads() <= 1 {
             band(0, active);
         } else {
+            let band_rows = crate::par::band_rows(rh, 4 * ow, 64 * 1024);
             let n = band_rows * ow;
             active.par_chunks_mut(n).enumerate().for_each(|(t, o)| band(t * band_rows, o));
         }

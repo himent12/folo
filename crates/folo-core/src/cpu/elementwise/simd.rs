@@ -432,12 +432,13 @@ macro_rules! fma_silu_body {
         let z = $fmadd!(t, $v!(splat LOG2E), magic0);
         let n = $v!(sub z, magic0);
         let r = $fnmadd!(n, $v!(splat LN2_LO), $fnmadd!(n, $v!(splat LN2_HI), t));
-        let mut p = $v!(splat EXP5_C5);
-        p = $fmadd!(p, r, $v!(splat EXP5_C4));
-        p = $fmadd!(p, r, $v!(splat EXP5_C3));
-        p = $fmadd!(p, r, $v!(splat EXP5_C2));
-        p = $fmadd!(p, r, $v!(splat EXP5_C1));
-        let y = $fmadd!(p, r, one);
+        // Balanced Estrin tree for 1 + c1*r + c2*r^2 + c3*r^3 + c4*r^4 + c5*r^5:
+        // depth 3 FMAs instead of Horner's 5 serial FMAs.
+        let r2 = $v!(mul r, r);
+        let p01 = $fmadd!(r, $v!(splat EXP5_C1), one);
+        let p23 = $fmadd!(r, $v!(splat EXP5_C3), $v!(splat EXP5_C2));
+        let p45 = $fmadd!(r, $v!(splat EXP5_C5), $v!(splat EXP5_C4));
+        let y = $fmadd!($fmadd!(p45, r2, p23), r2, p01);
         let ni = $v!(isub $v!(cast_i z), $v!(isplat EXP_MAGIC_0_BITS));
         let n1 = $v!(ishr ni, 1);
         let n2 = $v!(isub ni, n1);

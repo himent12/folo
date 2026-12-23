@@ -2,8 +2,9 @@
 
 use super::bilinear::{
     WONE, hinterp_taps_to_planar_f32_div255, hinterp_taps_to_planar_f32_scale, hinterp_taps_to_planar_u8,
-    hinterp_taps_to_rgb, hinterp_taps_to_rgb_scalar, hinterp_taps_to_rgb0_u32, vblend_rgb_to_rgba32,
-    vblend_rgb_to_rgba32_scalar, warp_hinterp_interior_to_rgb, warp_hinterp_interior_to_rgb_scalar,
+    hinterp_taps_to_rgb, hinterp_taps_to_rgb_scalar, hinterp_taps_to_rgb0_u32, to_rgb0_u32_scalar,
+    vblend_rgb_to_rgba32, vblend_rgb_to_rgba32_scalar, warp_hinterp_interior_to_rgb,
+    warp_hinterp_interior_to_rgb_scalar,
 };
 use super::box_filter::{box_hreduce_u32_to_u8, box_hreduce_u32_to_u8_scalar, sum_rows_u8_to_u32};
 use super::hsv::{
@@ -184,12 +185,32 @@ fn vblend_and_hinterp_match_scalar_bit_exact() {
                     &planes(w, 0f32, |r, g, b| rgb_to_planar_f32_div255_scalar(&o0, r, g, b, false)),
                     &format!("hinterp_f32_div255 {ctx}"),
                 );
-                let (mut w0, mut w1) = (vec![0u32; w], vec![0u32; w]);
+                let (mut w0, mut w1, mut ws) = (vec![0u32; w], vec![0u32; w], vec![0u32; w]);
                 rgb_to_rgb0_u32_scalar(&o0, &mut w0);
+                to_rgb0_u32_scalar(&v0, &plan.x0, &plan.wx, &mut ws);
                 unsafe { hinterp_taps_to_rgb0_u32(&v1, &plan.x0, &plan.wx, &mut w1) };
                 assert_eq!(w1, w0, "hinterp_rgb0 {ctx}");
+                assert_eq!(w1, ws, "hinterp_rgb0 scalar {ctx}");
             }
         }
+    }
+    // Exercise 8-wide AVX2 + 4-wide tail + scalar tail across every remainder 0..=33 and 640.
+    let cols = 640usize;
+    let (top, bot) = (noisy_bytes(901, cols * 3), noisy_bytes(902, cols * 3));
+    let mut v = vec![0u32; (cols + 1) * 4];
+    vblend_rgb_to_rgba32(&top, &bot, 1337, &mut v);
+    let last = (cols - 1) * 4;
+    v.copy_within(last..last + 4, cols * 4);
+    for dst_w in (1u32..=35).chain([63, 64, 65, 127, 128, 319, 320, 639, 640]) {
+        let plan = resize_plan(cols as u32, 1, dst_w, 1);
+        if plan.prefilter != [1, 1] {
+            continue;
+        }
+        let (mut got, mut want) = (vec![u32::MAX; dst_w as usize], vec![0u32; dst_w as usize]);
+        to_rgb0_u32_scalar(&v, &plan.x0, &plan.wx, &mut want);
+        // SAFETY: `v` holds `(cols + 1) * 4` elements and `plan.x0[x] < cols`.
+        unsafe { hinterp_taps_to_rgb0_u32(&v, &plan.x0, &plan.wx, &mut got) };
+        assert_eq!(got, want, "to_rgb0_u32_8wide dst_w={dst_w}");
     }
 }
 

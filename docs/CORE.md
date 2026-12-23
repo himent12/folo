@@ -130,10 +130,15 @@ GEMM driver takes its operands as `&dyn Operand` for the same reason. Keep new k
 - Bias and activation run as an epilogue on each finished output (`Tensor::conv2d_act`, used by fused `ConvBnAct`
   blocks and by eval-mode blocks under `no_grad`): bias plus identity, SiLU, ReLU, LeakyReLU, or Hardswish on the
   micro-kernel's accumulators before they are stored, other activations as a pass over each finished block. SiLU there
-  is a division-free, bit-exact scalar and
-  8-lane AVX2 `x · sigmoid(x)` (Cody-Waite reduction with `1.5·2^23` rounding, degree-5 minimax `exp(r)`, and
+  is a division-free, bit-exact scalar, 8-lane AVX2+FMA (`silu8`), and 16-lane AVX-512F (`silu16`) `x · sigmoid(x)`
+  (Cody-Waite reduction with `1.5·2^23` rounding, balanced Estrin-tree degree-5 minimax `exp(r)`, and
   bit-hack seed + 4-FMA factored Householder-6 reciprocal, zero `vdivps`/`vroundps`) with relative error below
   `cpu::SILU_MAX_REL_ERR` (5e-7, tested).
+- Fused CPU F32 `StemV2` (`cpu::try_stem_spd12_silu`, `cpu/conv/stem_spd.rs`): reads `[B, 3, 2·oh, 2·ow]` directly
+  in L1-resident `512`-column strips (deinterleaved into block-major `[4, 3]` order) into a 4-output-channel × 16-pixel
+  AVX2+FMA `Conv1×1(12 → O) + bias + SiLU` kernel (with a portable scalar/Wasm fallback), avoiding the intermediate
+  12-channel `space_to_depth_2x2` tensor while keeping storage read guards strictly inside non-blocking leaf worker
+  bands with write-generation checks.
 - A batch of several images splits the pool between them: only as many images run at once (`lanes`) as their
   shifted-rows copies or unfolded gradients fit in 16 MiB, each lane taking its images one after another, and each
   image's GEMMs get `threads / lanes` threads (work stealing spreads the tiles).
@@ -289,13 +294,22 @@ construction above attains the bound. The argument excludes reuse across
 adjacent tiles and joint algorithms across channels. It makes no claim
 about elapsed time, additions or memory traffic.
 
-The native x86-64 kernel in `cpu/conv/polyphase.rs` requires AVX2 and FMA.
-Each worker owns a block of 2×2 output tiles with private input and product
-scratch. The planes are separated by an extra cache line to avoid mapping
-all 25 streams to the same cache sets. Weights are transformed in F64, rounded
-once to F32 and cached on the original weight storage with a layout key.
-In-place weight updates invalidate the cache. Nonfinite transformed weights
-or nonfinite reconstructed preactivations cause the caller to rerun the
+The native x86-64 kernel in `cpu/conv/polyphase/mod.rs` requires AVX2 and FMA and
+supports up to 512 input and output channels (`c, o <= 512`) and widths
+`w >= 40` divisible by four, with automatic dispatch inside CPU inference
+`conv2d_act` (and `cpu::try_downsample_silu`). On wide maps with enough tiles
+for single-pass saturation, each worker owns a block of 2×2 output tiles with
+private input and L2-bounded product scratch; on narrower or heavier channel
+grids (`80×80`, `40×40`), a two-pass driver transforms inputs across
+`(blocks × cparts)`, screens `in_range` early before GEMM, and distributes the
+25 GEMMs + output transforms across 2D `(blocks × oparts)` with per-block
+`NR`-aligned tail widths (`btb`). Suspect tiles detected by the prefix screen
+recover via `KC`-blocked ordinary tap order (`Direct::tile`), capped at one
+tile in 64 across the grid. The planes are separated by an extra cache line to
+avoid mapping all 25 streams to the same cache sets. Weights are transformed in
+F64, rounded once to F32 and cached on the original weight storage with a
+layout key. In-place weight updates invalidate the cache. Nonfinite transformed
+weights or nonfinite reconstructed preactivations cause the caller to rerun the
 ordinary convolution.
 
 A finite result can still be unreliable. For example, in F32 a
@@ -322,16 +336,15 @@ operation in two different F32 reduction orders. The transformed filter
 cache has 16 packed weight planes plus one plane of bounds.
 
 The global test can miss a second effect. If channels make similar
-contributions to a shared dot of magnitude `M`, the accumulated prefix
+contributions to a transformed dot of magnitude `M`, the accumulated prefix
 magnitudes can be much larger than `M`. A linear ramp through `C`
 channels has absolute prefix sum `(C+1) M / 2`. For each 2×2 output
-tile and output channel the kernel inspects the nine products in the
-shared row and column. When any of them gives
+tile and output channel the kernel inspects all 25 transformed products.
+When any of them gives
 `2^(-24) (C+1) M / 2 > 0.00003`, it recomputes the four results in
-ordinary tap order, including the usual FMA, bias and SiLU.
-This recovery is limited to a single K block and at most one tile in
-256 across the grid. Longer reductions or more hits send the whole
-convolution back to the regular kernel. The prefix model is a screen
+`KC`-blocked ordinary tap order, including the usual FMA, bias and SiLU.
+This recovery is capped at one tile in 64 across the grid; more hits send
+the whole convolution back to the regular kernel. The prefix model is a screen
 for coherent accumulation. Neither screen guarantees an error bound
 for every possible F32 input. Both decisions are independent of the
 worker partition.
@@ -342,14 +355,14 @@ between local error sources and accumulated error is also useful in
 [Carson et al.](https://arxiv.org/abs/2610.35420). The thresholds and
 fallback behavior here are specific to this kernel.
 
-The model selects this path for a fused, floating-point FOLO-n v1 in
-CPU inference, with gradient recording off, a single F32 sample, both
-spatial dimensions divisible by four and at least 64 columns. The
-16→32, 64→64 and 128→128 convolutions require at least 49,152, 12,288
-and 6,144 input pixels respectively. Smaller grids stay on the existing
-path because setting up the transforms and dispatching the tile blocks
-can cost more than the work they save. Training, INT8, GPU, WebAssembly
-and other model scales retain their existing implementations.
+CPU inference `conv2d_act` and `conv2d_act_cat` (plus `cpu::try_downsample_silu`) automatically select
+this path when gradient recording is off, spatial dimensions are divisible by
+four with `w >= 40`, channels satisfy `c, o <= 512`, and the shape clears the
+measured speed gate (covering FOLO-n and FOLO-s v1/v2 `down2..5` and
+`neck.down3/4` on square and rectangular inputs). Smaller grids stay on the
+existing path because setting up the transforms and dispatching the tile blocks
+can cost more than the work they save. Training, INT8, GPU, and WebAssembly
+retain their existing implementations.
 
 **Measurements.** On an i7-14700KF (Windows, release, F32), `cargo bench
 -p folo-vision --bench pyramid` alternates the old and new paths within

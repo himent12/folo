@@ -163,7 +163,7 @@ pub(crate) unsafe fn hinterp_taps_to_rgb0_u32(v: &[u32], x0: &[u32], wx: &[u32],
 }
 
 #[inline]
-fn to_rgb0_u32_scalar(v: &[u32], x0: &[u32], wx: &[u32], dst: &mut [u32]) {
+pub(crate) fn to_rgb0_u32_scalar(v: &[u32], x0: &[u32], wx: &[u32], dst: &mut [u32]) {
     for x in 0..x0.len() {
         let px = hinterp_px_scalar(v, x0[x] as usize * 4, wx[x]);
         dst[x] = u32::from_le_bytes([px[0], px[1], px[2], 0]);
@@ -303,7 +303,25 @@ mod avx2 {
     pub(super) unsafe fn to_rgb0_u32(v: &[u32], x0: &[u32], wx: &[u32], dst: &mut [u32]) {
         let (w, vp, dp, vround, mut x) =
             (x0.len(), v.as_ptr(), dst.as_mut_ptr(), _mm256_set1_epi32(ROUND as i32), 0);
-        while x + 4 <= w {
+        // Process 8 pixels per iteration using in-lane `packus_epi32` + `packus_epi16` (zero cross-lane permutes):
+        // p04 = [p0 | p4], p15 = [p1 | p5], p26 = [p2 | p6], p37 = [p3 | p7]
+        // -> u16_01 = [p0, p1 | p4, p5], u16_23 = [p2, p3 | p6, p7]
+        // -> out    = [p0, p1, p2, p3 | p4, p5, p6, p7].
+        while x + 8 <= w {
+            // SAFETY: `x + 8 <= w` and every `x0[x] + 1 < v.len() / 4`.
+            unsafe {
+                let p04 = pair(vp, x0, wx, x, x + 4, vround);
+                let p15 = pair(vp, x0, wx, x + 1, x + 5, vround);
+                let p26 = pair(vp, x0, wx, x + 2, x + 6, vround);
+                let p37 = pair(vp, x0, wx, x + 3, x + 7, vround);
+                let u16_01 = _mm256_packus_epi32(p04, p15);
+                let u16_23 = _mm256_packus_epi32(p26, p37);
+                let out = _mm256_packus_epi16(u16_01, u16_23);
+                _mm256_storeu_si256(dp.add(x) as *mut __m256i, out);
+            }
+            x += 8;
+        }
+        if x + 4 <= w {
             // SAFETY: `x + 4 <= w` and every `x0[x] + 1 < v.len() / 4`.
             unsafe { _mm_storeu_si128(dp.add(x) as *mut __m128i, hinterp_4(vp, x0, wx, x, vround)) };
             x += 4;

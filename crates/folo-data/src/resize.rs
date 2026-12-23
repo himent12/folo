@@ -211,8 +211,8 @@ impl<'a> RowResizer<'a> {
             return RowResizer { src, filtered: None, plan: None, width: width as usize };
         }
         let (fx, fy, pw, ph, ext_w, ext_h) = prefilter_grid(src.width, src.height, width, height);
-        // Integer box prefilter for large reductions.
-        let filtered = (fx >= 2 || fy >= 2).then(|| box_downsample(src, fx, fy));
+        // Integer box prefilter for large reductions (reuses bounded TLS scratch outside `pooled()`).
+        let filtered = (fx >= 2 || fy >= 2).then(|| box_downsample_pooled(src, fx, fy));
         if let Some(ref f) = filtered
             && src.width == fx * width
             && src.height == fy * height
@@ -377,9 +377,19 @@ impl<'a> RowResizer<'a> {
 impl Drop for RowResizer<'_> {
     fn drop(&mut self) {
         if let Some(img) = self.filtered.take() {
-            crate::buffers::recycle(img.data);
+            crate::buffers::recycle_box(img.data);
         }
     }
+}
+
+/// Averages `fx x fy` blocks into a caller-returned buffer (`buffers::scratch`).
+fn box_downsample(src: &Image, fx: u32, fy: u32) -> Image {
+    box_downsample_alloc(src, fx, fy, crate::buffers::scratch)
+}
+
+/// Averages `fx x fy` blocks into a temporary buffer checked out via `buffers::scratch_box` (reused in TLS).
+fn box_downsample_pooled(src: &Image, fx: u32, fy: u32) -> Image {
+    box_downsample_alloc(src, fx, fy, crate::buffers::scratch_box)
 }
 
 /// Averages `fx x fy` blocks. The last block in each direction may be partial; it averages what is there.
@@ -387,16 +397,16 @@ impl Drop for RowResizer<'_> {
 /// Each output band reuses one `u32` row accumulator (summed with AVX2), then reduces each pixel's `fx` columns
 /// and divides with rounding, `(sum + n / 2) / n`, using AVX2 horizontal reduction (or a scalar multiply-shift
 /// [`RoundDiv`]). Blocks too large for `u32` sums take the `u64` path.
-fn box_downsample(src: &Image, fx: u32, fy: u32) -> Image {
+fn box_downsample_alloc(src: &Image, fx: u32, fy: u32, alloc: fn(usize) -> Vec<u8>) -> Image {
     assert_image_data(src);
     if 255 * fx as u64 * fy as u64 > u32::MAX as u64 / 2 {
-        return box_downsample_wide(src, fx, fy);
+        return box_downsample_wide(src, fx, fy, alloc);
     }
     let (w, h) = (src.width as usize, src.height as usize);
     let (fx, fy) = (fx as usize, fy as usize);
     let ow = w.div_ceil(fx);
     let oh = h.div_ceil(fy);
-    let mut out = crate::buffers::scratch(ow * oh * 3);
+    let mut out = alloc(ow * oh * 3);
     let stride = w * 3;
     // Columns in the last (maybe partial) block.
     let last_w = w - (ow - 1) * fx;
@@ -487,13 +497,13 @@ impl RoundDiv {
 }
 
 /// [`box_downsample`] with `u64` sums, for blocks whose sums could overflow `u32`.
-fn box_downsample_wide(src: &Image, fx: u32, fy: u32) -> Image {
+fn box_downsample_wide(src: &Image, fx: u32, fy: u32, alloc: fn(usize) -> Vec<u8>) -> Image {
     assert_image_data(src);
     let (w, h) = (src.width as usize, src.height as usize);
     let (fx, fy) = (fx as usize, fy as usize);
     let ow = w.div_ceil(fx);
     let oh = h.div_ceil(fy);
-    let mut out = crate::buffers::scratch(ow * oh * 3);
+    let mut out = alloc(ow * oh * 3);
     let stride = w * 3;
     for_rows(&mut out, ow * 3, |oy, row| {
         let y0 = oy * fy;
@@ -587,7 +597,10 @@ mod tests {
             (5, 5, 5, 5),
         ] {
             let img = pattern(w, h, 9);
-            assert_eq!(box_downsample(&img, fx, fy), box_downsample_wide(&img, fx, fy));
+            assert_eq!(
+                box_downsample(&img, fx, fy),
+                box_downsample_wide(&img, fx, fy, crate::buffers::scratch)
+            );
         }
         assert!(box_downsample(&Image::new(600, 500, [255; 3]), 300, 250).data.iter().all(|&v| v == 255));
 

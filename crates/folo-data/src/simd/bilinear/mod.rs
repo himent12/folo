@@ -11,12 +11,12 @@ mod warp;
 
 #[cfg(target_arch = "x86_64")]
 pub(crate) use avx2::{interp_pair_avx2, pack_8_i32_to_u64_avx2, transpose_8_rgb0_i32_avx2};
-#[cfg(test)]
-pub(crate) use hinterp::hinterp_taps_to_rgb_scalar;
 pub(crate) use hinterp::{
     hinterp_taps_to_planar_f32_div255, hinterp_taps_to_planar_f32_scale, hinterp_taps_to_planar_u8,
     hinterp_taps_to_rgb, hinterp_taps_to_rgb0_u32,
 };
+#[cfg(test)]
+pub(crate) use hinterp::{hinterp_taps_to_rgb_scalar, to_rgb0_u32_scalar};
 #[cfg(test)]
 pub(crate) use warp::warp_hinterp_interior_to_rgb_scalar;
 #[cfg(target_arch = "x86_64")]

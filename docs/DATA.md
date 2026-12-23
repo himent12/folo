@@ -389,7 +389,8 @@ sample per rank. All workers keep the full dataset for augmentations that draw o
     per-thread TLS pool (up to 32 MiB per thread) in front of the process-wide pool, bounded together at `MAX_BYTES`
     (512 MiB) via `TOTAL_POOLED_BYTES` and emptied when the last pooled thread leaves `pooled()`.
   - Small per-thread scratch slots (`TLS_SCRATCH`: up to 4 × 256 KiB `u8` and 8 × 32 Ki `u32` slots plus a reusable
-    file-read buffer up to 4 MiB per thread for `read_image`, kept separate from `TOTAL_POOLED_BYTES` and cleared on
+    file-read buffer up to 4 MiB per thread for `read_image` and a bounded 4 MiB `box_downsample` buffer for
+    single-frame inference `Letterbox`/`RowResizer`, kept separate from `TOTAL_POOLED_BYTES` and cleared on
     leaving `pooled()`) back file reads, mosaic, mixup, resize, and letterbox row/plan scratch with zero mutex contention.
   A fresh buffer of a megabyte faults its pages in on first write, which with 8-16 loader threads at once cost
   0.5-1 ms per buffer on our test machine against 0.05-0.1 ms reused; buffers are zeroed where `vec![0; n]` was and
