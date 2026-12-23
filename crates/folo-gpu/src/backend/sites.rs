@@ -225,41 +225,47 @@ pub fn detect_decode_sites_with_stats(
 
     let _p = profile::scope(|| format!("detect_decode_sites {b}x{slots} rm={reg_max} stats={stats_mask}"));
     let backend = GpuBackend::new(ctx, device);
-    let mut gathers = Vec::new();
-    let mut buffer = |t: &Tensor| {
-        t.with_view(|v| -> Result<wgpu::Buffer> {
-            backend.check_fits(&v, OP)?;
-            match backend.dense(&v)? {
-                Dense::Borrowed(buf) => Ok(buf.clone()),
-                Dense::Owned(buf) => {
-                    let raw = buf.raw().clone();
-                    gathers.push(buf);
-                    Ok(raw)
-                }
+    let all_inputs: Vec<&Tensor> =
+        parts.iter().flat_map(|&(raw, sites, recs, ..)| [raw, sites, recs]).collect();
+    let out = Tensor::with_views(&all_inputs, |views| -> Result<crate::pool::GpuBuffer> {
+        let mut dense_bufs = Vec::with_capacity(parts.len());
+        for chunk in views.as_chunks::<3>().0 {
+            for v in chunk {
+                backend.check_fits(v, OP)?;
             }
-        })
-    };
-    let buffers = parts
-        .iter()
-        .map(|&(raw, sites, recs, ..)| Ok([buffer(raw)?, buffer(sites)?, buffer(recs)?]))
-        .collect::<Result<Vec<_>>>()?;
-    let dl: Vec<_> = buffers
-        .iter()
-        .zip(parts)
-        .zip(caps)
-        .map(|(([raw, sites, recs], &(_, _, _, w, stride, start)), cap)| DecodeLevel {
-            raw,
-            sites,
-            recs,
-            cap,
-            w,
-            stride,
-            start,
-        })
-        .collect();
-    let out = backend.ctx.alloc(out_bytes.max(4)).core()?;
-    detect_sites::decode_sites_with_stats(&backend.ctx, &dl, b, reg_max, stats_mask, kdt(dtype), out.raw())
+            dense_bufs.push([
+                backend.dense(&chunk[0])?,
+                backend.dense(&chunk[1])?,
+                backend.dense(&chunk[2])?,
+            ]);
+        }
+        let dl: Vec<_> = dense_bufs
+            .iter()
+            .zip(parts)
+            .zip(caps)
+            .map(|(([raw, sites, recs], &(_, _, _, w, stride, start)), cap)| DecodeLevel {
+                raw: raw.raw(),
+                sites: sites.raw(),
+                recs: recs.raw(),
+                cap,
+                w,
+                stride,
+                start,
+            })
+            .collect();
+        let out = backend.ctx.alloc(out_bytes.max(4)).core()?;
+        detect_sites::decode_sites_with_stats(
+            &backend.ctx,
+            &dl,
+            b,
+            reg_max,
+            stats_mask,
+            kdt(dtype),
+            out.raw(),
+        )
         .core()?;
+        Ok(out)
+    })?;
     Ok(Some(tensor_from_buffer(device, CoreDType::U32, [b, words], out)?))
 }
 
@@ -444,51 +450,60 @@ pub fn detect_decode_sites_with_iou_stats(
     let _p =
         profile::scope(|| format!("detect_decode_sites_iou {b}x{slots} rm={reg_max} stats={stats_mask}"));
     let backend = GpuBackend::new(ctx, device);
-    // Tensor::with_view lends a storage only for the callback. Hold pooled gathers until dispatch,
-    // while the original tensor references already keep the contiguous inputs alive.
-    let mut gathers = Vec::new();
-    let mut buffer = |t: &Tensor| {
-        t.with_view(|v| -> Result<wgpu::Buffer> {
-            backend.check_fits(&v, OP)?;
-            match backend.dense(&v)? {
-                Dense::Borrowed(buf) => Ok(buf.clone()),
-                Dense::Owned(buf) => {
-                    let raw = buf.raw().clone();
-                    gathers.push(buf);
-                    Ok(raw)
-                }
-            }
-        })
-    };
-    let buffers = parts
+    let all_inputs: Vec<&Tensor> = parts
         .iter()
         .zip(ious)
         .zip(classes)
-        .map(|((&(raw, sites, recs, ..), &iou), &cls)| {
-            Ok([buffer(raw)?, buffer(sites)?, buffer(recs)?, buffer(iou)?, buffer(cls)?])
-        })
-        .collect::<Result<Vec<_>>>()?;
-    let dl: Vec<_> =
-        buffers
+        .flat_map(|((&(raw, sites, recs, ..), &iou), &cls)| [raw, sites, recs, iou, cls])
+        .collect();
+    let out = Tensor::with_views(&all_inputs, |views| -> Result<crate::pool::GpuBuffer> {
+        let mut dense_bufs = Vec::with_capacity(parts.len());
+        for chunk in views.as_chunks::<5>().0 {
+            for v in chunk {
+                backend.check_fits(v, OP)?;
+            }
+            dense_bufs.push([
+                backend.dense(&chunk[0])?,
+                backend.dense(&chunk[1])?,
+                backend.dense(&chunk[2])?,
+                backend.dense(&chunk[3])?,
+                backend.dense(&chunk[4])?,
+            ]);
+        }
+        let dl: Vec<_> = dense_bufs
             .iter()
             .zip(parts)
             .zip(meta)
             .map(|(([raw, sites, recs, iou, cls], &(_, _, _, w, stride, start)), (cap, hw, nc))| {
-                DecodeIouLevel { raw, sites, recs, iou, cls, cap, w, hw, nc, stride, start }
+                DecodeIouLevel {
+                    raw: raw.raw(),
+                    sites: sites.raw(),
+                    recs: recs.raw(),
+                    iou: iou.raw(),
+                    cls: cls.raw(),
+                    cap,
+                    w,
+                    hw,
+                    nc,
+                    stride,
+                    start,
+                }
             })
             .collect();
-    let out = backend.ctx.alloc(out_bytes.max(4)).core()?;
-    detect_sites::decode_sites_with_iou_stats(
-        &backend.ctx,
-        &dl,
-        b,
-        reg_max,
-        conf,
-        alpha,
-        stats_mask,
-        kdt(dtype),
-        out.raw(),
-    )
-    .core()?;
+        let out = backend.ctx.alloc(out_bytes.max(4)).core()?;
+        detect_sites::decode_sites_with_iou_stats(
+            &backend.ctx,
+            &dl,
+            b,
+            reg_max,
+            conf,
+            alpha,
+            stats_mask,
+            kdt(dtype),
+            out.raw(),
+        )
+        .core()?;
+        Ok(out)
+    })?;
     Ok(Some(tensor_from_buffer(device, CoreDType::U32, [b, words], out)?))
 }

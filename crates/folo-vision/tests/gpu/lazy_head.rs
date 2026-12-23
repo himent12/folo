@@ -686,3 +686,110 @@ fn v2_iou_inline_dfl_stats_and_batched_model_project_upcat2x_dispatch() {
 
     ctx.set_tensor_cores(prev_tc);
 }
+
+struct PreflightCapGuard(Option<u64>);
+
+impl PreflightCapGuard {
+    fn set(cap: u64) -> Self {
+        Self(folo_gpu::set_storage_preflight_cap(Some(cap)))
+    }
+}
+
+impl Drop for PreflightCapGuard {
+    fn drop(&mut self) {
+        folo_gpu::set_storage_preflight_cap(self.0);
+    }
+}
+
+#[test]
+fn tight_storage_limit_declines_inline_and_runs_chunked_fallbacks() {
+    let Some((dev, ctx, _guard)) = gpu_with_tc(false) else { return };
+    let _g = no_grad();
+    let prev_tc = ctx.tensor_cores();
+    ctx.set_tensor_cores(false);
+
+    // 1. Dense fallback with tight cap (32 KiB):
+    //    B = 2, A = 525 (160x160), conf = 0.0 -> all 1050 candidates survive (dense stats path).
+    //    Compact 7-word = 29,408 B (class 32 KiB) fits; wide 16-word = 67,208 B declines;
+    //    unchunked 9-ch F32 stats = 37,800 B (class 40 KiB) > 32 KiB -> splits into 2 x [1, 9, 525] chunks!
+    let m = folo_infer(3, "o2m", dev, DType::F32, 0.0, "lazy-gpu-cap");
+    let x2 = rand_input([2, 3, 160, 160], 211, dev, DType::F32);
+    let dense_out = m.forward(&x2).unwrap();
+    let nms_dense = NmsConfig {
+        conf: 0.0,
+        iou: 0.78,
+        fusion: BoxFusion::Sebf,
+        score: ScoreRule::DflRank,
+        ..Default::default()
+    };
+    let want_dense = dense_out.detections(&nms_dense).unwrap();
+    {
+        let _cap = PreflightCapGuard::set(32 * 1024);
+        ctx.trace_begin();
+        let got_dense = dense_out.detections(&nms_dense).unwrap();
+        let ops: Vec<&str> = ctx.trace_end().iter().map(|o| o.name).collect();
+        let dfl_dispatches = ops.iter().filter(|&&n| n == "det_dfl_stats").count();
+        assert!(
+            dfl_dispatches >= 2,
+            "expected chunked dense det_dfl_stats fallback (>=2 dispatches), got {dfl_dispatches}: {ops:?}"
+        );
+        assert_batch_det_bits_eq(&got_dense, &want_dense, "dense chunked fallback parity");
+    }
+
+    // 2. Site decode fallback with tight cap (64 KiB):
+    //    B = 4, 160x160 (caps [400, 100, 25], sum=525): compact 7-word = 58,832 B (class 64 KiB) fits;
+    //    inline 8-word (entropy-only) = 67,232 B (class 80 KiB) declines, and old concatenated [out, sites]
+    //    would have been 67,280 B (class 80 KiB > 64 KiB). New separate-buffer + chunked fallback fits cleanly!
+    let x4 = rand_input([4, 3, 160, 160], 213, dev, DType::F32);
+    let nms_ent = NmsConfig {
+        conf: 0.35,
+        iou: 0.78,
+        fusion: BoxFusion::None,
+        score: ScoreRule::DflRepulse,
+        ..Default::default()
+    };
+    let nms_sebf = NmsConfig {
+        conf: 0.35,
+        iou: 0.78,
+        fusion: BoxFusion::Sebf,
+        score: ScoreRule::DflRank,
+        ..Default::default()
+    };
+    if m.candidates_first_applies(dev, &nms_sebf) {
+        for (tag, nms) in [("v1 entropy-only", &nms_ent), ("v1 sebf+dfl-rank", &nms_sebf)] {
+            let want: Vec<_> =
+                m.predict_candidates(&x4, nms).unwrap().iter().map(|c| m.finish_candidates(c, nms)).collect();
+            let _cap = PreflightCapGuard::set(64 * 1024);
+            ctx.trace_begin();
+            let cands = m.predict_candidates(&x4, nms).unwrap();
+            let ops: Vec<&str> = ctx.trace_end().iter().map(|o| o.name).collect();
+            assert!(
+                ops.contains(&"sites_decode") && ops.contains(&"det_dfl_stats"),
+                "{tag}: expected sites_decode + det_dfl_stats fallback under 64 KiB cap, got {ops:?}"
+            );
+            let got: Vec<_> = cands.iter().map(|c| m.finish_candidates(c, nms)).collect();
+            assert_batch_det_bits_eq(&got, &want, tag);
+        }
+
+        // Also test FoloV2Model (iou_head = true) site decode fallback under 64 KiB cap.
+        let mi = v2_model(4, HeadMode::O2m, true, dev, DType::F32, 0.0);
+        let want_v2: Vec<_> = mi
+            .predict_candidates(&x4, &nms_sebf)
+            .unwrap()
+            .iter()
+            .map(|c| mi.finish_candidates(c, &nms_sebf))
+            .collect();
+        let _cap = PreflightCapGuard::set(64 * 1024);
+        ctx.trace_begin();
+        let cands_v2 = mi.predict_candidates(&x4, &nms_sebf).unwrap();
+        let ops_v2: Vec<&str> = ctx.trace_end().iter().map(|o| o.name).collect();
+        assert!(
+            ops_v2.contains(&"sites_decode_iou") && ops_v2.contains(&"det_dfl_stats"),
+            "v2 iou fallback expected sites_decode_iou + det_dfl_stats under 64 KiB cap, got {ops_v2:?}"
+        );
+        let got_v2: Vec<_> = cands_v2.iter().map(|c| mi.finish_candidates(c, &nms_sebf)).collect();
+        assert_batch_det_bits_eq(&got_v2, &want_v2, "v2 iou site fallback parity");
+    }
+
+    ctx.set_tensor_cores(prev_tc);
+}

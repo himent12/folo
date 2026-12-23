@@ -1,6 +1,8 @@
 //! Vision & detector [`GpuBackend`] op wrappers (`detect_candidates_with_iou`, `peak_suppress`,
 //! `peak_suppress_backward`).
 
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use folo_core::backend::{DetectDecode, View};
 use folo_core::{DType as CoreDType, Error, NormAct, Result, Shape, Storage};
 
@@ -23,15 +25,35 @@ fn check_shape_eq(op: &'static str, expected: &[usize], actual: &Shape) -> Resul
     Ok(())
 }
 
+static STORAGE_PREFLIGHT_CAP: AtomicU64 = AtomicU64::new(0);
+
+/// Test-only override capping [`effective_storage_limit`] (pass `None` to clear). Returns the previous cap.
+#[doc(hidden)]
+pub fn set_storage_preflight_cap(cap: Option<u64>) -> Option<u64> {
+    let prev = STORAGE_PREFLIGHT_CAP.swap(cap.unwrap_or(0), Ordering::Relaxed);
+    (prev > 0).then_some(prev)
+}
+
+/// Effective single-storage-buffer byte ceiling for `ctx` (honoring any test preflight cap).
+pub(super) fn ctx_storage_limit(ctx: &GpuContext) -> u64 {
+    let hw = ctx.caps().max_buffer_size.min(ctx.caps().max_storage_buffer_binding_size);
+    let cap = STORAGE_PREFLIGHT_CAP.load(Ordering::Relaxed);
+    if cap > 0 { hw.min(cap) } else { hw }
+}
+
+/// Effective single-storage-buffer byte ceiling for a `folo-gpu` device (`None` on CPU / unknown device).
+pub fn effective_storage_limit(dev: folo_core::Device) -> Option<u64> {
+    super::context_for(dev).map(|ctx| ctx_storage_limit(&ctx))
+}
+
 /// Checks whether a storage buffer of `bytes` fits within `limit` after pool size-class rounding.
-pub(super) fn storage_fits_limit(limit: u64, bytes: u64) -> bool {
+pub fn storage_fits_limit(limit: u64, bytes: u64) -> bool {
     crate::memory_budget::aligned_within_limit(bytes.max(4), limit).is_some()
 }
 
 /// Checks whether a storage buffer of `bytes` fits within `ctx`'s per-buffer and storage-binding limits.
 pub(super) fn storage_fits(ctx: &GpuContext, bytes: u64) -> bool {
-    let limit = ctx.caps().max_buffer_size.min(ctx.caps().max_storage_buffer_binding_size);
-    storage_fits_limit(limit, bytes)
+    storage_fits_limit(ctx_storage_limit(ctx), bytes)
 }
 
 /// Fused single-dispatch 3-stage `5×5` stride-1 pad-2 max-pool-and-concat for SPPF blocks:
@@ -576,6 +598,12 @@ pub fn detect_candidates_with_stats(
     stats_mask: u32,
 ) -> Result<Option<folo_core::Tensor>> {
     const OP: &str = "detect_candidates";
+    let dev = box_raw.device();
+    let Some(ctx) = super::context_for(dev) else { return Ok(None) };
+    let box_dt = box_raw.dtype();
+    if ctx.caps().max_storage_buffers < 5 || (box_dt == CoreDType::F16 && !ctx.caps().shader_f16) {
+        return Ok(None);
+    }
     let inv_arg = |msg: String| Error::InvalidArgument { op: OP, msg };
     let inv_shape = |msg: String| Error::InvalidShape { op: OP, shape: box_raw.shape().clone(), msg };
     let check_dt = |t: &folo_core::Tensor, expected: CoreDType| -> Result<()> {
@@ -595,13 +623,11 @@ pub fn detect_candidates_with_stats(
     if p.reg_max == 0 || p.num_classes == 0 {
         return Err(inv_arg(format!("reg_max and num_classes must be non-zero ({p:?})")));
     }
-    let dev = box_raw.device();
     for t in [cls_raw, anchors].into_iter().chain(iou_raw) {
         if t.device() != dev {
             return Err(Error::DeviceMismatch { op: OP, lhs: dev, rhs: t.device() });
         }
     }
-    let box_dt = box_raw.dtype();
     if !matches!(box_dt, CoreDType::F32 | CoreDType::F16) {
         return Err(Error::UnsupportedDType { op: OP, dtype: box_dt });
     }
@@ -624,10 +650,6 @@ pub fn detect_candidates_with_stats(
         check_shape_eq(OP, &[b, 1, a], iou.shape())?;
     }
 
-    let Some(ctx) = super::context_for(dev) else { return Ok(None) };
-    if ctx.caps().max_storage_buffers < 5 || (box_dt == CoreDType::F16 && !ctx.caps().shader_f16) {
-        return Ok(None);
-    }
     let rec_words = vision::detect_record_words(stats_mask);
     let row_words = rec_words.checked_mul(a).and_then(|n| n.checked_add(1));
     let words = row_words.and_then(|row| b.checked_mul(row));
@@ -666,44 +688,37 @@ pub fn detect_candidates_with_stats(
         )
     });
     let backend = GpuBackend::new(ctx, dev);
-    // Gather each operand in its own `with_view` scope so views sharing a `StorageCell` never self-deadlock.
-    let mut gathers = Vec::new();
-    let mut buffer = |t: &folo_core::Tensor| -> Result<wgpu::Buffer> {
-        t.with_view(|v| {
+    // Hold one deduplicated read lock per distinct `StorageCell` across gather and dispatch so
+    // views sharing a cell never self-deadlock and no borrowed input buffer can be replaced mid-dispatch.
+    let inputs: Vec<&folo_core::Tensor> = [box_raw, cls_raw, anchors].into_iter().chain(use_iou).collect();
+    let out = folo_core::Tensor::with_views(&inputs, |views| -> Result<GpuBuffer> {
+        let (bv, cv, av, iv) = (views[0], views[1], views[2], views.get(3).copied());
+        for v in [bv, cv, av].into_iter().chain(iv) {
             backend.buf(&v)?;
             backend.check_fits(&v, OP)?;
-            match backend.dense(&v)? {
-                super::storage::Dense::Borrowed(buf) => Ok(buf.clone()),
-                super::storage::Dense::Owned(buf) => {
-                    let raw = buf.raw().clone();
-                    gathers.push(buf);
-                    Ok(raw)
-                }
-            }
-        })
-    };
-    let box_buf = buffer(box_raw)?;
-    let cls_buf = buffer(cls_raw)?;
-    let anc_buf = buffer(anchors)?;
-    let iou_buf = use_iou.map(&mut buffer).transpose()?;
-    let out = backend.ctx.alloc(out_bytes.max(4)).core()?;
-    vision::detect_candidates_with_iou_stats(
-        &backend.ctx,
-        &box_buf,
-        &cls_buf,
-        iou_buf.as_ref(),
-        &anc_buf,
-        out.raw(),
-        b,
-        a,
-        p.num_classes,
-        p.reg_max,
-        p.conf,
-        if use_iou.is_some() { iou_alpha } else { 0.0 },
-        stats_mask,
-        kdt(box_dt),
-    )
-    .core()?;
+        }
+        let (bd, cd, ad) = (backend.dense(&bv)?, backend.dense(&cv)?, backend.dense(&av)?);
+        let id = iv.as_ref().map(|v| backend.dense(v)).transpose()?;
+        let out = backend.ctx.alloc(out_bytes.max(4)).core()?;
+        vision::detect_candidates_with_iou_stats(
+            &backend.ctx,
+            bd.raw(),
+            cd.raw(),
+            id.as_ref().map(|d| d.raw()),
+            ad.raw(),
+            out.raw(),
+            b,
+            a,
+            p.num_classes,
+            p.reg_max,
+            p.conf,
+            if iv.is_some() { iou_alpha } else { 0.0 },
+            stats_mask,
+            kdt(box_dt),
+        )
+        .core()?;
+        Ok(out)
+    })?;
     super::tensor_from_buffer(dev, CoreDType::U32, [b, row_words], out).map(Some)
 }
 

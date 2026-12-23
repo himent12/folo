@@ -592,9 +592,17 @@ fn inline_dfl_stats_detect_and_sites_match_cpu_and_dfl_stats_kernel() {
         "shared-StorageCell view parity"
     );
 
-    // Invalid stats_mask is rejected.
+    // Invalid stats_mask is rejected on a GPU device.
     let bx_bad = to_dev(&Tensor::zeros([1, 64, a]), dev, DType::F32);
     assert!(detect_candidates_with_stats(&bx_bad, &cls_ext, None, &anc_gpu, &dec, 0.0, 4).is_err());
+
+    // Capability / device check runs before argument validation: CPU inputs with mismatched dtypes return Ok(None).
+    let bx_cpu = Tensor::zeros([1, 64, a]);
+    let cl_cpu = Tensor::zeros([1, 4, a]);
+    let bad_anc_cpu = Tensor::zeros_with([3, a], DType::U32, folo_core::Device::Cpu).unwrap();
+    assert!(
+        detect_candidates_with_stats(&bx_cpu, &cl_cpu, None, &bad_anc_cpu, &dec, 0.0, 3).unwrap().is_none()
+    );
 
     // !shader_f16 fallback check: F32 succeeds, F16 returns Ok(None).
     if let Some((no16_dev, _no16_ctx)) = private_no_f16_dev() {
