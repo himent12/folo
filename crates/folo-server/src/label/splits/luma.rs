@@ -105,19 +105,21 @@ pub(crate) fn write_luma_sig(path: &Path, sig: &[u8; LUMA_GRID_LEN]) -> std::io:
 }
 
 struct HydratedHash {
-    dhash: u64,
+    dhash: Option<u64>,
     digest: String,
     luma_sig: Option<Arc<[u8; LUMA_GRID_LEN]>>,
 }
 
-/// Ensures every candidate has verified `sha256`, `dhash`, and (when `use_local_luma`) `luma_sig`
-/// derived from the same verified read. When `strict` is true (dataset export), every eligible file
-/// — including uploads with cached hashes — is verified on disk before deduplication so missing,
-/// unreadable, resized or byte-modified sources fail immediately rather than being deduplicated away.
+/// Ensures every candidate has verified `sha256` (and when `need_perceptual`, `dhash` and optional
+/// `luma_sig`) derived from the same verified read. When `strict` is true (dataset export), every
+/// eligible file — including uploads with cached hashes — is verified on disk before deduplication
+/// so missing, unreadable, resized or byte-modified sources fail immediately rather than being
+/// deduplicated away.
 pub(super) fn hydrate_verified_hashes(
     train: &mut [SplitCandidate],
     val: &mut [SplitCandidate],
     test: &mut [SplitCandidate],
+    need_perceptual: bool,
     use_local_luma: bool,
     strict: bool,
     warnings: &mut Vec<String>,
@@ -125,7 +127,7 @@ pub(super) fn hydrate_verified_hashes(
     let mut failed_reasons: Vec<String> = Vec::new();
     for slice in [train, val, test] {
         // First load any cached sidecar `.luma` files without decoding images.
-        if use_local_luma {
+        if need_perceptual && use_local_luma {
             for c in slice.iter_mut() {
                 if c.luma_sig.is_none()
                     && let Some(path) = &c.luma_sig_path
@@ -137,8 +139,8 @@ pub(super) fn hydrate_verified_hashes(
         let reads: Vec<std::result::Result<Option<HydratedHash>, dataset::WriteError>> = slice
             .par_iter()
             .map(|c| {
-                let need_read =
-                    c.dhash.is_none() || c.item.sha256.is_none() || (use_local_luma && c.luma_sig.is_none());
+                let need_read = c.item.sha256.is_none()
+                    || (need_perceptual && (c.dhash.is_none() || (use_local_luma && c.luma_sig.is_none())));
                 if !need_read {
                     if !strict {
                         return Ok(None);
@@ -172,8 +174,9 @@ pub(super) fn hydrate_verified_hashes(
                         true,
                     )
                 })?;
-                let dhash = folo_data::dhash_image(&decoded);
-                let luma_sig = use_local_luma.then(|| Arc::new(luma_grid_64x36(&decoded)));
+                let dhash = need_perceptual.then(|| folo_data::dhash_image(&decoded));
+                let luma_sig =
+                    (need_perceptual && use_local_luma).then(|| Arc::new(luma_grid_64x36(&decoded)));
                 Ok(Some(HydratedHash { dhash, digest, luma_sig }))
             })
             .collect();
@@ -181,7 +184,9 @@ pub(super) fn hydrate_verified_hashes(
         for (c, res) in slice.iter_mut().zip(reads) {
             match res {
                 Ok(Some(h)) => {
-                    c.dhash = Some(h.dhash);
+                    if let Some(dh) = h.dhash {
+                        c.dhash = Some(dh);
+                    }
                     c.item.sha256 = Some(h.digest);
                     if let Some(sig) = h.luma_sig {
                         c.luma_sig = Some(sig);
@@ -211,37 +216,43 @@ pub(super) fn hydrate_verified_hashes(
     Ok(())
 }
 
-/// Removes intra-split and cross-split exact and perceptual near-duplicates across `train`, `val`,
-/// and `test`. Exact SHA-256 matches are always deduplicated (`O(1)` hash lookup) across all clips
-/// and splits; `dHash` collisions are optionally verified against `64x36` local luminance grids.
+/// Removes intra-split and cross-split exact (SHA-256) and optional perceptual (`dHash` + `64x36`
+/// local luminance) duplicates across `train`, `val`, and `test`. Exact SHA-256 matches are always
+/// deduplicated (`O(1)` hash lookup) across all clips and splits; when `max_dist` is `Some`,
+/// `dHash` collisions are also checked (and optionally verified against `64x36` local luminance grids).
 pub(super) fn deduplicate_splits(
     train: &mut Vec<SplitCandidate>,
     val: &mut Vec<SplitCandidate>,
     test: &mut Vec<SplitCandidate>,
-    max_dist: u32,
+    max_dist: Option<u32>,
     use_local_luma: bool,
 ) -> u64 {
     let mut dropped = 0u64;
     let mut seen_sha: HashSet<String> = HashSet::with_capacity(train.len() + val.len() + test.len());
-    let mut kept_sigs: Vec<(u64, Option<Arc<[u8; LUMA_GRID_LEN]>>)> =
-        Vec::with_capacity(train.len() + val.len() + test.len());
+    let mut kept_sigs: Vec<(u64, Option<Arc<[u8; LUMA_GRID_LEN]>>)> = if max_dist.is_some() {
+        Vec::with_capacity(train.len() + val.len() + test.len())
+    } else {
+        Vec::new()
+    };
 
     let mut filter_split = |split: &mut Vec<SplitCandidate>| {
         let mut kept = Vec::with_capacity(split.len());
         for cand in split.drain(..) {
             let exact_dup = cand.item.sha256.as_deref().is_some_and(|sha| seen_sha.contains(sha));
             let perceptual_dup = !exact_dup
-                && cand.dhash.is_some_and(|dh| {
-                    kept_sigs.iter().any(|(kh, kluma)| {
-                        if folo_data::hamming_distance(dh, *kh) > max_dist {
-                            return false;
-                        }
-                        if use_local_luma
-                            && let (Some(a), Some(b)) = (cand.luma_sig.as_deref(), kluma.as_deref())
-                        {
-                            return luma_grids_near_duplicate(a, b);
-                        }
-                        true
+                && max_dist.is_some_and(|max_d| {
+                    cand.dhash.is_some_and(|dh| {
+                        kept_sigs.iter().any(|(kh, kluma)| {
+                            if folo_data::hamming_distance(dh, *kh) > max_d {
+                                return false;
+                            }
+                            if use_local_luma
+                                && let (Some(a), Some(b)) = (cand.luma_sig.as_deref(), kluma.as_deref())
+                            {
+                                return luma_grids_near_duplicate(a, b);
+                            }
+                            true
+                        })
                     })
                 });
             if exact_dup || perceptual_dup {
@@ -250,7 +261,9 @@ pub(super) fn deduplicate_splits(
                 if let Some(sha) = &cand.item.sha256 {
                     seen_sha.insert(sha.clone());
                 }
-                if let Some(dh) = cand.dhash {
+                if max_dist.is_some()
+                    && let Some(dh) = cand.dhash
+                {
                     kept_sigs.push((dh, cand.luma_sig.clone()));
                 }
                 kept.push(cand);

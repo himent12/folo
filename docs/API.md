@@ -1176,10 +1176,10 @@ exported more than once.
   (`0..=86400`, `temporal_blocks` only) excludes untimed frames in shared clips and excludes same-clip frames closer
   than `guard_gap_s` seconds across `train`, `val` and `test` (always protecting reserved untouched `test` frames
   first; for `train` vs `val`, trimming `train` first or trimming `val` with a warning when trimming `train` would
-  leave `train` empty). `dedup_dhash_distance` (`0..=64`) removes exact
-  SHA-256 duplicates across all clips and splits and deduplicates 64-bit `dHash` collisions (protecting the reserved
-  untouched `test` comparison set first, then `train`, then `val` so colliding mined training frames never alter an
-  independently selected `test` set); when `dedup_local_luma`
+  leave `train` empty). Exact SHA-256 duplicates across video-provenance uploads are always deduplicated across all
+  clips and splits (protecting reserved untouched `test` first, then `train`, then `val`) even when
+  `dedup_dhash_distance` is omitted. `dedup_dhash_distance` (`0..=64`) additionally deduplicates 64-bit `dHash`
+  collisions across all splits using the same `test` → `train` → `val` priority; when `dedup_local_luma`
   is true (the default under `temporal_blocks`, false under `random`), `dHash` collisions are verified against a
   `64x36` rounded BT.601 mean-luminance grid (distinct when more than 6 cells differ by at least 10) so fixed-camera
   video with moving subjects does not collapse while exact copies and re-encoded repeats stay blocked.

@@ -850,4 +850,60 @@ async fn meta_security_bounds_corrupt_header_skip_and_folder_tamper_verification
         (1, 0, 1, 1)
     );
     assert_eq!(ord_pre.test_clips, ["holdout.mp4"]);
+
+    // Exact SHA-256 protection MUST ALSO hold when `dedup_dhash_distance` is OMITTED (`None`),
+    // both for `temporal_blocks` (preserving reserved `test` first) and for `random` exports!
+    let ord_no_dhash: LabelSplitSummary = f
+        .app
+        .post(
+            &format!("{ouri}/dataset/preview"),
+            json!({
+                "val_fraction": 0.0,
+                "reviewed_only": true,
+                "split_strategy": "temporal_blocks"
+            }),
+        )
+        .await;
+    assert_eq!(
+        (
+            ord_no_dhash.train_images,
+            ord_no_dhash.val_images,
+            ord_no_dhash.test_images,
+            ord_no_dhash.excluded_near_duplicates
+        ),
+        (1, 0, 1, 1)
+    );
+    assert_eq!(ord_no_dhash.test_clips, ["holdout.mp4"]);
+    let ord_ds: Dataset = f
+        .app
+        .created(
+            &format!("{ouri}/dataset"),
+            json!({
+                "name": "order-no-dhash",
+                "val_fraction": 0.0,
+                "reviewed_only": true,
+                "split_strategy": "temporal_blocks"
+            }),
+        )
+        .await;
+    assert_eq!(ord_ds.splits, Splits { train: 1, val: 0, test: 1 });
+    let ord_loaded = folo_data::open(Path::new(&ord_ds.path)).unwrap();
+    let ord_audit = audit_dataset_with(&ord_loaded, &AuditOptions::default());
+    assert!(ord_audit.is_clean() && !ord_audit.has_split_leakage(), "{ord_audit:?}");
+
+    // Even under `random` export with `dedup_dhash_distance` omitted, exact duplicates among
+    // provenance-bearing uploads are deduplicated cleanly (3 images -> 2 unique, 1 excluded).
+    let rand_no_dhash: LabelSplitSummary = f
+        .app
+        .post(
+            &format!("{ouri}/dataset/preview"),
+            json!({
+                "val_fraction": 0.5,
+                "reviewed_only": true,
+                "split_strategy": "random"
+            }),
+        )
+        .await;
+    assert_eq!(rand_no_dhash.excluded_near_duplicates, 1);
+    assert_eq!(rand_no_dhash.train_images + rand_no_dhash.val_images, 2);
 }
