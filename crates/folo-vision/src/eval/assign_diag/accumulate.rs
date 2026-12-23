@@ -117,6 +117,12 @@ impl AssignDiagAccumulator {
         let grid = validate_grid(anchors);
         let pts_px = anchors.points_px();
         let tal_fin = self.cfg.tal.eps.is_finite() && self.cfg.tal.min_box_size.is_finite();
+        // Match `assign_batch`'s batch-level finiteness contract: if any element in the batch is
+        // non-finite, `assign_batch` emits zero positives across the entire batch.
+        let batch_inputs_finite = all_finite(&boxes_host) && all_finite(&cls_host);
+        if !batch_inputs_finite {
+            self.nonfinite_batches += 1;
+        }
 
         for i in 0..b {
             let reg = &boxes_host[i * box_len..(i + 1) * box_len];
@@ -130,6 +136,7 @@ impl AssignDiagAccumulator {
                 grid.as_deref(),
                 &pts_px,
                 tal_fin,
+                batch_inputs_finite,
                 &targets[i],
             );
         }
@@ -146,6 +153,7 @@ impl AssignDiagAccumulator {
         grid: Option<&[crate::assign::GridLevel]>,
         pts_px: &[[f32; 2]],
         tal_fin: bool,
+        batch_inputs_finite: bool,
         gt: &ImageTargets,
     ) {
         self.num_images += 1;
@@ -200,6 +208,10 @@ impl AssignDiagAccumulator {
         if gt.is_empty() {
             return;
         }
+        if !batch_inputs_finite {
+            self.gt_skipped_nonfinite += gt.boxes.len() as u64;
+            return;
+        }
 
         // Mirror trainer's `dfl_margin` label expansion so assignment matches training identically.
         let margin = anchors.dfl_margin as f32;
@@ -214,7 +226,7 @@ impl AssignDiagAccumulator {
 
         let n_g = gt.boxes.len();
         let tal = &self.cfg.tal;
-        let inputs_finite = all_finite(reg) && all_finite(logits);
+        let inputs_finite = batch_inputs_finite;
 
         // Candidate mask + per-GT candidate lists matching `assign_batch` bit-for-bit.
         let mut mask = vec![0u8; n_a];
@@ -515,7 +527,7 @@ impl AssignDiagAccumulator {
                 _ => None,
             };
 
-            let stolen = topk_counts[g] > 0 && pre_stal_counts[g] == 0;
+            let stolen = tal.topk2 != Some(0) && topk_counts[g] > 0 && pre_stal_counts[g] == 0;
             let rescued = final_counts[g] > pre_stal_counts[g];
             let starved = final_counts[g] == 0;
             let zero_cands = cand_counts[g] == 0;

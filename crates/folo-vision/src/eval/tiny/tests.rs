@@ -136,3 +136,47 @@ fn edge_cases_empty_malformed_and_fp_only_class() {
         TinyEvalConfig { size_edges_px: [8.0, 4.0, 16.0], ..TinyEvalConfig::default() }.validate().is_err()
     );
 }
+
+#[test]
+fn zero_area_overflow_and_uncapped_center_diagnostics() {
+    // 1. A zero-area clipped line next to a valid edge GT must NOT consume the GT or inflate near-GT peak,
+    //    and a lower-scored valid box still matches the GT cleanly.
+    let mut ev = TinyEvaluator::with_config(
+        2,
+        TinyEvalConfig { conf_thresh: 0.25, center_radius_px: 6.0, ..TinyEvalConfig::default() },
+    );
+    let edge_gt = gt(0.5, 10.0, 3.5, 13.0, 1);
+    let zero_area_line = det(0.0, 10.0, 0.0, 13.0, 0.95, 1); // clipped to x=0 border
+    let valid_low = det(1.0, 10.5, 4.0, 13.5, 0.40, 1);
+    let huge_overflow = det(f32::MAX * 0.75, 0.0, f32::MAX, 10.0, 0.90, 1);
+    ev.add_image(&[zero_area_line, huge_overflow, valid_low], &[edge_gt]);
+    let rep = ev.compute();
+    let ball = &rep.per_class[0];
+    assert_eq!(ball.center_hits, 1, "valid box should match GT");
+    assert_eq!(ball.center_fp, 2, "zero-area line and far huge box must count as FPs");
+    assert!((ball.gt_near_peak_score.max - 0.40).abs() < 1e-6, "zero-area box must not inflate near-GT peak");
+
+    // 2. `max_dets_per_class` caps AP accumulation, NOT center_fp / any_conf_center_hits / gt_near_peak_score.
+    let mut ev_cap = TinyEvaluator::with_config(
+        1,
+        TinyEvalConfig {
+            conf_thresh: 0.25,
+            center_radius_px: 4.0,
+            max_dets_per_class: Some(100),
+            ..TinyEvalConfig::default()
+        },
+    );
+    let mut preds = Vec::with_capacity(115);
+    for i in 0..110 {
+        preds.push(det(200.0 + (i as f32) * 0.1, 200.0, 204.0 + (i as f32) * 0.1, 204.0, 0.80, 0));
+    }
+    // Rank-111 prediction lands right on the GT below conf_thresh.
+    preds.push(det(10.0, 10.0, 13.0, 13.0, 0.12, 0));
+    ev_cap.add_image(&preds, &[gt(10.0, 10.0, 13.0, 13.0, 0)]);
+    let cap_rep = ev_cap.compute();
+    let c0 = &cap_rep.per_class[0];
+    assert_eq!(c0.center_fp, 110, "all 110 above-conf FPs must be counted beyond AP's 100 cap");
+    assert_eq!(c0.any_conf_center_hits, 1, "rank-111 nearby detection must still register any_conf hit");
+    assert!((c0.gt_near_peak_score.max - 0.12).abs() < 1e-6);
+    assert_eq!(c0.ap50, 0.0, "AP50 remains capped at top 100 predictions");
+}

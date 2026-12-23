@@ -257,9 +257,9 @@ pub struct TinyClassReport {
     pub center_f1: f32,
     /// Mean Euclidean center error (px) over `center_hits` (`0.0` when `center_hits == 0`).
     pub mean_center_error_px: f32,
-    /// 1-to-1 center-distance hits across all predictions regardless of `conf_thresh`.
+    /// 1-to-1 center-distance hits across all surviving post-NMS predictions regardless of `conf_thresh`.
     pub any_conf_center_hits: u64,
-    /// Unthresholded center recall (`any_conf_center_hits / truths`, `0.0` when `truths == 0`).
+    /// Unthresholded center recall over surviving post-NMS predictions (`any_conf_center_hits / truths`, `0.0` when `truths == 0`).
     pub any_conf_center_recall: f32,
     /// Highest predicted score seen for this class across all evaluated images (`0.0` if none).
     pub peak_pred_score: f32,
@@ -373,6 +373,21 @@ struct ClassAcc {
     buckets: [BucketAcc; 4],
 }
 
+#[derive(Clone, Debug, Default)]
+struct TinyScratch {
+    gt_buckets: Vec<usize>,
+    ious: Vec<f64>,
+    nwds: Vec<f64>,
+    dists: Vec<f64>,
+    gt_near_peak: Vec<f32>,
+    iou50_tp: Vec<bool>,
+    nwd_bits: Vec<u16>,
+    matched: Vec<bool>,
+    iou_matched: Vec<bool>,
+    nwd_matched: Vec<bool>,
+    ctr_matched: Vec<bool>,
+}
+
 /// Streaming tiny-object evaluator tracking IoU AP50, NWD-AP, 1-to-1 center-distance metrics,
 /// near-GT peak score distributions, and object-size bucket recalls.
 #[derive(Clone, Debug)]
@@ -384,6 +399,7 @@ pub struct TinyEvaluator {
     classes: Vec<ClassAcc>,
     pred_order: Vec<(u64, u32)>,
     gt_order: Vec<(u32, u32)>,
+    scratch: TinyScratch,
 }
 
 impl TinyEvaluator {
@@ -402,6 +418,7 @@ impl TinyEvaluator {
             classes: vec![ClassAcc::default(); num_classes],
             pred_order: Vec::new(),
             gt_order: Vec::new(),
+            scratch: TinyScratch::default(),
         }
     }
 
@@ -465,8 +482,8 @@ impl TinyEvaluator {
             } else {
                 gi
             };
-            let n_p = self.cfg.max_dets_per_class.map_or(p_end - pi, |m| (p_end - pi).min(m));
-            self.eval_class_image(preds, truths, pi, pi + n_p, gi, g_end, cls as usize);
+            let n_ap = self.cfg.max_dets_per_class.map_or(p_end - pi, |m| (p_end - pi).min(m));
+            self.eval_class_image(preds, truths, pi, pi + n_ap, p_end, gi, g_end, cls as usize);
             (pi, gi) = (p_end, g_end);
         }
     }
@@ -477,12 +494,14 @@ impl TinyEvaluator {
         preds: &[Detection],
         truths: &[Truth],
         p0: usize,
+        p_ap_end: usize,
         p1: usize,
         g0: usize,
         g1: usize,
         class: usize,
     ) {
         let np = p1 - p0;
+        let np_ap = p_ap_end - p0;
         let ng = g1 - g0;
         let conf = self.cfg.conf_thresh;
         let rad = self.cfg.center_radius_px as f64;
@@ -490,15 +509,16 @@ impl TinyEvaluator {
         let edges = self.cfg.size_edges_px;
         let thresholds = self.thresholds;
         let acc = &mut self.classes[class];
+        let s = &mut self.scratch;
 
         acc.truths += ng as u64;
         acc.preds += np as u64;
 
-        let mut gt_buckets = Vec::with_capacity(ng);
+        s.gt_buckets.clear();
         for &(_, gi) in &self.gt_order[g0..g1] {
             let b = size_bucket_index(&truths[gi as usize].bbox, edges);
             acc.buckets[b].truths += 1;
-            gt_buckets.push(b);
+            s.gt_buckets.push(b);
         }
 
         if np == 0 {
@@ -513,192 +533,217 @@ impl TinyEvaluator {
         }
 
         if ng == 0 {
-            acc.records.reserve(np);
-            for &(_, pi) in &self.pred_order[p0..p1] {
+            acc.records.reserve(np_ap);
+            for (d, &(_, pi)) in self.pred_order[p0..p1].iter().enumerate() {
                 let p = &preds[pi as usize];
                 if p.score >= conf {
                     acc.preds_above_conf += 1;
                     acc.center_fp += 1;
                 }
-                acc.records.push(MatchRecord { score: p.score, iou50_tp: false, nwd_tp_bits: 0 });
+                if d < np_ap {
+                    acc.records.push(MatchRecord { score: p.score, iou50_tp: false, nwd_tp_bits: 0 });
+                }
             }
             return;
         }
 
-        // Precompute pairwise IoU, NWD, and center distances for this (image, class).
-        let mut ious = vec![0.0f64; np * ng];
-        let mut nwds = vec![0.0f64; np * ng];
-        let mut dists = vec![f64::INFINITY; np * ng];
+        // Precompute pairwise IoU, NWD, and center distances for this (image, class) reusing scratch.
+        let pairs = np * ng;
+        s.ious.clear();
+        s.ious.resize(pairs, 0.0f64);
+        s.nwds.clear();
+        s.nwds.resize(pairs, 0.0f64);
+        s.dists.clear();
+        s.dists.resize(pairs, f64::INFINITY);
+        s.gt_near_peak.clear();
+        s.gt_near_peak.resize(ng, 0.0f32);
         let mut max_iou = 0.0f64;
         let mut max_nwd = 0.0f64;
-        let mut gt_near_peak = vec![0.0f32; ng];
 
         for (d, &(_, pi)) in self.pred_order[p0..p1].iter().enumerate() {
             let p = &preds[pi as usize];
-            let p_fin = p.bbox.is_finite();
-            let (pcx, pcy) = p.bbox.center();
+            let p_valid = p.bbox.is_finite()
+                && (p.bbox.x2 as f64 - p.bbox.x1 as f64) > 0.0
+                && (p.bbox.y2 as f64 - p.bbox.y1 as f64) > 0.0;
+            let pcx = 0.5 * (p.bbox.x1 as f64 + p.bbox.x2 as f64);
+            let pcy = 0.5 * (p.bbox.y1 as f64 + p.bbox.y2 as f64);
             for (g, &(_, gi)) in self.gt_order[g0..g1].iter().enumerate() {
                 let gb = &truths[gi as usize].bbox;
                 let idx = d * ng + g;
                 let iv = iou_f64(&p.bbox, gb);
                 let nv = nwd_f64(&p.bbox, gb, nwd_c);
-                ious[idx] = iv;
-                nwds[idx] = nv;
+                s.ious[idx] = iv;
+                s.nwds[idx] = nv;
                 max_iou = max_iou.max(iv);
                 max_nwd = max_nwd.max(nv);
-                if p_fin && gb.is_finite() {
-                    let (gcx, gcy) = gb.center();
-                    let dist = ((pcx as f64 - gcx as f64).hypot(pcy as f64 - gcy as f64)).max(0.0);
-                    dists[idx] = dist;
-                    if dist <= rad && p.score > gt_near_peak[g] {
-                        gt_near_peak[g] = p.score;
+                let g_valid = gb.is_finite()
+                    && (gb.x2 as f64 - gb.x1 as f64) > 0.0
+                    && (gb.y2 as f64 - gb.y1 as f64) > 0.0;
+                if p_valid && g_valid {
+                    let gcx = 0.5 * (gb.x1 as f64 + gb.x2 as f64);
+                    let gcy = 0.5 * (gb.y1 as f64 + gb.y2 as f64);
+                    let dist = (pcx - gcx).hypot(pcy - gcy);
+                    if dist.is_finite() {
+                        s.dists[idx] = dist;
+                        if dist <= rad && p.score > s.gt_near_peak[g] {
+                            s.gt_near_peak[g] = p.score;
+                        }
                     }
                 }
             }
         }
-        acc.gt_near_peak_scores.extend(gt_near_peak);
+        acc.gt_near_peak_scores.extend_from_slice(&s.gt_near_peak);
 
-        // 1. IoU@0.50 matching (all predictions, matching Evaluator bit-for-bit).
-        let mut iou50_tp = vec![false; np];
+        // 1. IoU@0.50 matching (capped to `np_ap` predictions, matching Evaluator bit-for-bit).
+        s.iou50_tp.clear();
+        s.iou50_tp.resize(np_ap, false);
         let iou50_thr = thresholds[0].min(1.0 - 1e-10);
-        if max_iou >= iou50_thr {
-            let mut matched = vec![false; ng];
-            for d in 0..np {
+        if np_ap > 0 && max_iou >= iou50_thr {
+            s.matched.clear();
+            s.matched.resize(ng, false);
+            for d in 0..np_ap {
                 let (mut best, mut m) = (iou50_thr, usize::MAX);
                 for g in 0..ng {
-                    if matched[g] {
+                    if s.matched[g] {
                         continue;
                     }
-                    let v = ious[d * ng + g];
+                    let v = s.ious[d * ng + g];
                     if v >= best {
                         (best, m) = (v, g);
                     }
                 }
                 if m != usize::MAX {
-                    matched[m] = true;
-                    iou50_tp[d] = true;
+                    s.matched[m] = true;
+                    s.iou50_tp[d] = true;
                 }
             }
         }
 
-        // 2. NWD@0.50:0.05:0.95 matching (all predictions).
-        let mut nwd_bits = vec![0u16; np];
-        if max_nwd >= thresholds[0].min(1.0 - 1e-10) {
+        // 2. NWD@0.50:0.05:0.95 matching (capped to `np_ap` predictions).
+        s.nwd_bits.clear();
+        s.nwd_bits.resize(np_ap, 0u16);
+        if np_ap > 0 && max_nwd >= thresholds[0].min(1.0 - 1e-10) {
             for (t, &thr) in thresholds.iter().enumerate() {
                 let thr_cap = thr.min(1.0 - 1e-10);
                 if max_nwd < thr_cap {
                     break;
                 }
-                let mut matched = vec![false; ng];
-                for d in 0..np {
+                s.matched.clear();
+                s.matched.resize(ng, false);
+                for d in 0..np_ap {
                     let (mut best, mut m) = (thr_cap, usize::MAX);
                     for g in 0..ng {
-                        if matched[g] {
+                        if s.matched[g] {
                             continue;
                         }
-                        let v = nwds[d * ng + g];
+                        let v = s.nwds[d * ng + g];
                         if v >= best {
                             (best, m) = (v, g);
                         }
                     }
                     if m != usize::MAX {
-                        matched[m] = true;
-                        nwd_bits[d] |= 1u16 << t;
+                        s.matched[m] = true;
+                        s.nwd_bits[d] |= 1u16 << t;
                     }
                 }
             }
         }
 
-        acc.records.reserve(np);
-        for (d, &(_, pi)) in self.pred_order[p0..p1].iter().enumerate() {
+        acc.records.reserve(np_ap);
+        for (d, &(_, pi)) in self.pred_order[p0..p_ap_end].iter().enumerate() {
             acc.records.push(MatchRecord {
                 score: preds[pi as usize].score,
-                iou50_tp: iou50_tp[d],
-                nwd_tp_bits: nwd_bits[d],
+                iou50_tp: s.iou50_tp[d],
+                nwd_tp_bits: s.nwd_bits[d],
             });
         }
 
-        // 3. Unthresholded 1-to-1 center-distance recall across all predictions.
+        // 3. Unthresholded 1-to-1 center-distance recall across all surviving predictions.
         {
-            let mut matched = vec![false; ng];
+            s.matched.clear();
+            s.matched.resize(ng, false);
             for d in 0..np {
                 let (mut best_d, mut m) = (rad, usize::MAX);
                 for g in 0..ng {
-                    if matched[g] {
+                    if s.matched[g] {
                         continue;
                     }
-                    let dist = dists[d * ng + g];
+                    let dist = s.dists[d * ng + g];
                     if dist <= rad && (m == usize::MAX || dist < best_d) {
                         (best_d, m) = (dist, g);
                     }
                 }
                 if m != usize::MAX {
-                    matched[m] = true;
+                    s.matched[m] = true;
                     acc.any_conf_center_hits += 1;
                 }
             }
         }
 
-        // 4. Operating-point (`score >= conf_thresh`) 1-to-1 IoU@0.50, NWD@0.50, and center hits.
+        // 4. Operating-point (`score >= conf_thresh`) 1-to-1 IoU@0.50, NWD@0.50, and center hits
+        //    over all surviving predictions (not truncated by `max_dets_per_class`).
         let n_conf = self.pred_order[p0..p1].partition_point(|&(_, pi)| preds[pi as usize].score >= conf);
         acc.preds_above_conf += n_conf as u64;
         if n_conf == 0 {
             return;
         }
 
-        let mut iou_matched = vec![false; ng];
-        let mut nwd_matched = vec![false; ng];
-        let mut ctr_matched = vec![false; ng];
+        s.iou_matched.clear();
+        s.iou_matched.resize(ng, false);
+        s.nwd_matched.clear();
+        s.nwd_matched.resize(ng, false);
+        s.ctr_matched.clear();
+        s.ctr_matched.resize(ng, false);
         for d in 0..n_conf {
             // IoU@0.50 at conf
             if max_iou >= iou50_thr {
                 let (mut best, mut m) = (iou50_thr, usize::MAX);
                 for g in 0..ng {
-                    if !iou_matched[g] {
-                        let v = ious[d * ng + g];
+                    if !s.iou_matched[g] {
+                        let v = s.ious[d * ng + g];
                         if v >= best {
                             (best, m) = (v, g);
                         }
                     }
                 }
                 if m != usize::MAX {
-                    iou_matched[m] = true;
+                    s.iou_matched[m] = true;
                     acc.iou50_hits_at_conf += 1;
-                    acc.buckets[gt_buckets[m]].iou50_hits += 1;
+                    acc.buckets[s.gt_buckets[m]].iou50_hits += 1;
                 }
             }
             // NWD@0.50 at conf
             if max_nwd >= iou50_thr {
                 let (mut best, mut m) = (iou50_thr, usize::MAX);
                 for g in 0..ng {
-                    if !nwd_matched[g] {
-                        let v = nwds[d * ng + g];
+                    if !s.nwd_matched[g] {
+                        let v = s.nwds[d * ng + g];
                         if v >= best {
                             (best, m) = (v, g);
                         }
                     }
                 }
                 if m != usize::MAX {
-                    nwd_matched[m] = true;
+                    s.nwd_matched[m] = true;
                     acc.nwd50_hits_at_conf += 1;
-                    acc.buckets[gt_buckets[m]].nwd50_hits += 1;
+                    acc.buckets[s.gt_buckets[m]].nwd50_hits += 1;
                 }
             }
             // Center distance <= rad at conf
             let (mut best_d, mut m) = (rad, usize::MAX);
             for g in 0..ng {
-                if !ctr_matched[g] {
-                    let dist = dists[d * ng + g];
+                if !s.ctr_matched[g] {
+                    let dist = s.dists[d * ng + g];
                     if dist <= rad && (m == usize::MAX || dist < best_d) {
                         (best_d, m) = (dist, g);
                     }
                 }
             }
             if m != usize::MAX {
-                ctr_matched[m] = true;
+                s.ctr_matched[m] = true;
                 acc.center_hits += 1;
                 acc.center_err_sum += best_d;
-                let b = &mut acc.buckets[gt_buckets[m]];
+                let b = &mut acc.buckets[s.gt_buckets[m]];
                 b.center_hits += 1;
                 b.center_err_sum += best_d;
             } else {

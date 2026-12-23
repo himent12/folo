@@ -97,14 +97,17 @@ These replayed validation diagnostics point to five concrete failure mechanisms 
 training and inference ablations in subsequent PRs (establishing causality requires measuring each change
 after retraining on the Q2 split):
 
-1. **Sub-stride anchor scarcity and DFL geometry ceiling (`no_in_anc = 80.2%`, `ceil_iou = 0.760`):**
-   At `320×96` with `strides = [8, 16, 32]` and `dfl_margin = 0`, `400/499` in-ROI balls contain zero
-   anchors. Because nonnegative DFL forces every predicted box to enclose its anchor center, off-center
-   balls face a geometric plain-IoU ceiling (`min 0.040`, `mean 0.760` across candidate anchors) and
-   replayed positives average only `pos_plain_iou = 0.036`. An independent grid scan over the `497`
-   fully contained balls confirms only `109/497` contain a `[8, 16, 32]` offset-`0.5` grid point, versus
-   `364/497` with an added stride-4 level, `435/497` with `dfl_margin = 2`, and `497/497` with
-   `dfl_margin = 3` (idealized geometric feasibility counts, not measured recall).
+1. **Sub-stride anchor scarcity and DFL geometry ceiling (`no_in_anc = 80.2%`, per-GT best `ceil_iou` mean `0.760`):**
+   At `320×96` with `strides = [8, 16, 32]` and `dfl_margin = 0`, `400/499` in-ROI balls (`99/499` inside)
+   contain zero anchors under TAL's strict interior criterion (`px - x1 > eps` with `tal.eps = 1e-9`).
+   Because nonnegative DFL forces every predicted box to enclose its anchor center, off-center balls face
+   a geometric plain-IoU ceiling (mean of each GT's best achievable `dfl_ceiling_iou` across its candidate
+   and nearest anchors is `0.760`, `min 0.040`) and replayed positives average only `pos_plain_iou = 0.036`.
+   Using a boundary-inclusive grid check (`x1 <= px <= x2 && y1 <= py <= y2`), `109/499` in-ROI balls
+   (`109/497` fully contained; the `10`-ball difference is balls whose scaled edge lands on a grid point
+   within `1e-9`) touch a `[8, 16, 32]` offset-`0.5` grid point, versus `364/497` with an added stride-4
+   level, `435/497` with `dfl_margin = 2`, and `497/497` with `dfl_margin = 3` (idealized geometric
+   feasibility counts, not measured recall).
 2. **Replayed conflict stealing (`163/499 = 32.7%` starved under default TAL):**
    In the replayed validation assignment, whenever a ball overlaps or passes near a player, the player's
    higher TAL alignment similarity `u` (`0.654` vs `0.268`) wins shared anchors in `resolve_flat_picks`.

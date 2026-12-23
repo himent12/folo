@@ -803,6 +803,7 @@ define_args! {
 
 define_args! {
     /// `folo omni diagnose`.
+    #[command(allow_negative_numbers = true)]
     pub struct OmniDiagnoseArgs {
         @omni_model,
         @omni_vae,

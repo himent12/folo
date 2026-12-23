@@ -30,21 +30,36 @@ use crate::model::v2::iou::DEFAULT_IOU_FUSION_ALPHA;
 /// Maximum plain IoU achievable for ground-truth box `gt` from one anchor at grid coordinates
 /// `anchor_pt`, `stride` (input pixels), `reg_max` DFL bins, and `dfl_margin` input pixels.
 ///
-/// Reflects the exact DFL simplex support `[0, reg_max - 1]` and [`Xyxy::remove_dfl_margin`] decode:
-/// when `dfl_margin == 0` and an anchor lies outside `gt`, negative side distances clamp to `0`,
-/// imposing a hard geometric IoU ceiling independent of model capacity.
+/// Reflects the exact DFL simplex support `[0, reg_max - 1]` and piecewise [`Xyxy::remove_dfl_margin`]
+/// decode: when `dfl_margin == 0` and an anchor lies outside `gt`, negative side distances clamp to `0`,
+/// imposing a hard geometric IoU ceiling independent of model capacity. When `dfl_margin > 0`, takes the
+/// best achievable IoU across both the margin-expanded clamped target and the unexpanded clamped target
+/// (because `remove_dfl_margin` applies zero inset when decoded width or height is `<= 0.5 px`).
 #[inline]
 pub fn dfl_ceiling_iou(gt: &Xyxy, anchor_pt: [f32; 2], stride: f32, reg_max: usize, dfl_margin: u32) -> f32 {
-    if !gt.is_finite() || gt.area() <= 0.0 || !stride.is_finite() || stride <= 0.0 || reg_max < 2 {
+    if !gt.is_finite()
+        || gt.area() <= 0.0
+        || !anchor_pt[0].is_finite()
+        || !anchor_pt[1].is_finite()
+        || !stride.is_finite()
+        || stride <= 0.0
+        || reg_max < 2
+    {
         return 0.0;
     }
-    let m = dfl_margin as f32;
-    let gt_exp = Xyxy::new(gt.x1 - m, gt.y1 - m, gt.x2 + m, gt.y2 + m);
     let inv = 1.0 / stride;
     let hi = (reg_max - 1) as f32;
-    let ltrb = bbox2dist(anchor_pt, &gt_exp.scale(inv, inv)).map(|d| d.clamp(0.0, hi));
-    let best = dist2bbox(ltrb, anchor_pt).scale(stride, stride).remove_dfl_margin(dfl_margin);
-    iou_plain(gt, &best).clamp(0.0, 1.0)
+    let m = dfl_margin as f32;
+    let gt_exp = Xyxy::new(gt.x1 - m, gt.y1 - m, gt.x2 + m, gt.y2 + m);
+    let ltrb_exp = bbox2dist(anchor_pt, &gt_exp.scale(inv, inv)).map(|d| d.clamp(0.0, hi));
+    let best_exp = dist2bbox(ltrb_exp, anchor_pt).scale(stride, stride).remove_dfl_margin(dfl_margin);
+    let mut best_iou = iou_plain(gt, &best_exp).clamp(0.0, 1.0);
+    if dfl_margin > 0 {
+        let ltrb_raw = bbox2dist(anchor_pt, &gt.scale(inv, inv)).map(|d| d.clamp(0.0, hi));
+        let best_raw = dist2bbox(ltrb_raw, anchor_pt).scale(stride, stride).remove_dfl_margin(dfl_margin);
+        best_iou = best_iou.max(iou_plain(gt, &best_raw).clamp(0.0, 1.0));
+    }
+    best_iou
 }
 
 /// Settings for [`AssignDiagAccumulator`].
@@ -93,6 +108,25 @@ impl AssignDiagConfig {
                 "size_edges_px must be strictly increasing positive finite values, got {e:?}"
             ));
         }
+        let t = &self.tal;
+        if !t.alpha.is_finite() || t.alpha < 0.0 {
+            return Err(format!("tal.alpha must be finite and >= 0, got {}", t.alpha));
+        }
+        if !t.beta.is_finite() || t.beta < 0.0 {
+            return Err(format!("tal.beta must be finite and >= 0, got {}", t.beta));
+        }
+        if !t.eps.is_finite() || t.eps < 0.0 {
+            return Err(format!("tal.eps must be finite and >= 0, got {}", t.eps));
+        }
+        if !t.min_box_size.is_finite() || t.min_box_size < 0.0 {
+            return Err(format!("tal.min_box_size must be finite and >= 0, got {}", t.min_box_size));
+        }
+        if !t.nwd_weight.is_finite() || !(0.0..=1.0).contains(&t.nwd_weight) {
+            return Err(format!("tal.nwd_weight must be in [0, 1], got {}", t.nwd_weight));
+        }
+        if !t.stal_min_px.is_finite() || t.stal_min_px < 0.0 {
+            return Err(format!("tal.stal_min_px must be finite and >= 0, got {}", t.stal_min_px));
+        }
         Ok(())
     }
 
@@ -140,7 +174,9 @@ pub struct AssignGroupDiag {
     pub nearest_anchor_dist_px: DistSummary,
     /// Distribution of theoretical maximum DFL plain IoU ([`dfl_ceiling_iou`]) across candidate/nearest anchors.
     pub dfl_ceiling_iou: DistSummary,
-    /// Distribution of predicted-vs-GT plain IoU on every assigned positive (exact `iou_quality_loss` target).
+    /// Distribution of replayed pixel-space predicted-vs-GT plain IoU on every assigned positive
+    /// (closely tracks `iou_quality_loss` on O2M positives; `iou_quality_loss` evaluates in grid units
+    /// with a `1e-7` denominator epsilon and supervises the shared quality head using O2M positives).
     pub pos_plain_iou: DistSummary,
     /// Distribution of predicted-vs-GT NWD (`C = 12.8`) on every assigned positive.
     pub pos_nwd: DistSummary,
@@ -220,6 +256,10 @@ pub struct AssignSizeBucketDiag {
     pub assign: AssignGroupDiag,
 }
 
+fn is_zero_u64(v: &u64) -> bool {
+    *v == 0
+}
+
 /// Complete assignment and pre-NMS diagnostics report emitted by [`AssignDiagAccumulator::compute`].
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct AssignDiagReport {
@@ -227,6 +267,13 @@ pub struct AssignDiagReport {
     pub config: AssignDiagConfig,
     /// Total images accumulated.
     pub num_images: u64,
+    /// Batches skipped from assignment replay because `box_raw` or `cls_raw` contained non-finite
+    /// values (mirroring `assign_batch`'s batch-level finiteness contract without counting GTs as starved).
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub nonfinite_batches: u64,
+    /// Ground-truth boxes belonging to non-finite batches omitted from assignment replay.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub gt_skipped_nonfinite: u64,
     /// Anchor count per image observed on the most recent batch.
     pub num_anchors_per_image: usize,
     /// Distinct feature-map strides (input pixels) observed on the most recent batch.
@@ -389,6 +436,8 @@ pub struct AssignDiagAccumulator {
     pub(super) num_classes: usize,
     pub(super) cfg: AssignDiagConfig,
     pub(super) num_images: u64,
+    pub(super) nonfinite_batches: u64,
+    pub(super) gt_skipped_nonfinite: u64,
     pub(super) num_anchors_per_image: usize,
     pub(super) strides: Vec<u32>,
     pub(super) dfl_margin: u32,
@@ -406,6 +455,8 @@ impl AssignDiagAccumulator {
             num_classes,
             cfg: cfg.normalized(),
             num_images: 0,
+            nonfinite_batches: 0,
+            gt_skipped_nonfinite: 0,
             num_anchors_per_image: 0,
             strides: Vec::new(),
             dfl_margin: 0,
@@ -435,6 +486,8 @@ impl AssignDiagAccumulator {
         assert_eq!(self.num_classes, other.num_classes, "AssignDiagAccumulator::merge: class count mismatch");
         assert_eq!(self.cfg, other.cfg, "AssignDiagAccumulator::merge: config mismatch");
         self.num_images += other.num_images;
+        self.nonfinite_batches += other.nonfinite_batches;
+        self.gt_skipped_nonfinite += other.gt_skipped_nonfinite;
         if other.num_anchors_per_image > 0 {
             self.num_anchors_per_image = other.num_anchors_per_image;
         }
@@ -478,6 +531,8 @@ impl AssignDiagAccumulator {
         AssignDiagReport {
             config: self.cfg.clone(),
             num_images: self.num_images,
+            nonfinite_batches: self.nonfinite_batches,
+            gt_skipped_nonfinite: self.gt_skipped_nonfinite,
             num_anchors_per_image: self.num_anchors_per_image,
             strides: self.strides.clone(),
             dfl_margin: self.dfl_margin,

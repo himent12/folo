@@ -21,7 +21,7 @@ use folo_world::{SpatialCodec, WorldVae};
 use serde::{Deserialize, Serialize};
 
 use super::batch::U8_TO_NEG_ONE_LUT as U8_TO_NEG_ONE_ONE;
-use super::trainer::step::vision_batch_to_neg_one_tensor;
+use super::trainer::step::{validate_dataset_classes, vision_batch_to_neg_one_tensor};
 use super::trainer::val::{
     U8_TO_ZERO_ONE, append_image_planar_lut, clip_detections_to_image, fit_frame, val_det_chunk_size,
 };
@@ -152,6 +152,12 @@ pub struct OmniDiagnoseReport {
     pub active_head: String,
     /// Effective `iou_head` score fusion exponent applied during detection decoding and pre-NMS diagnostics.
     pub iou_alpha: f32,
+    /// Low confidence floor passed to NMS/top-k decoding before evaluation.
+    pub nms_conf: f32,
+    /// NMS IoU threshold applied during detection decoding.
+    pub nms_iou: f32,
+    /// Per-image detection cap applied during decoding before evaluation.
+    pub max_det: usize,
     /// Total images or frames evaluated.
     pub num_images: u64,
     /// Mean wall-clock inference latency (forward + active head decode/NMS) in milliseconds per image.
@@ -188,7 +194,8 @@ impl DiagState {
             conf_thresh: cfg.tiny.conf_thresh,
             size_edges_px: cfg.tiny.size_edges_px,
         };
-        let o2o = mcfg.o2o_head.then(|| {
+        let has_o2o = model.detect_head.o2o_cls.is_some();
+        let o2o = has_o2o.then(|| {
             AssignDiagAccumulator::new(
                 mcfg.num_classes,
                 AssignDiagConfig { tal: cfg.tal.one_to_one(), ..o2m_cfg.clone() },
@@ -256,7 +263,18 @@ impl DiagState {
         }
 
         for (i, (preds, tgt)) in dets_batch.iter().zip(targets.iter()).enumerate() {
-            let clipped = clip_detections_to_image(preds, metas.and_then(|ms| ms.get(i)), pixel_w, pixel_h);
+            let mut clipped =
+                clip_detections_to_image(preds, metas.and_then(|ms| ms.get(i)), pixel_w, pixel_h);
+            // Drop detections lying wholly in letterbox padding that collapsed to zero area on clip.
+            clipped.retain(|d| {
+                let b = d.bbox;
+                b.x1.is_finite()
+                    && b.y1.is_finite()
+                    && b.x2.is_finite()
+                    && b.y2.is_finite()
+                    && b.x2 > b.x1
+                    && b.y2 > b.y1
+            });
             let truths: Vec<Truth> = tgt
                 .boxes
                 .iter()
@@ -285,12 +303,15 @@ impl DiagState {
             strides: mcfg.detection_strides().to_vec(),
             dfl_margin: self.dfl_margin,
             iou_head: mcfg.iou_head,
-            o2o_head: mcfg.o2o_head,
+            o2o_head: model.detect_head.o2o_cls.is_some(),
             active_head: match self.active_mode {
                 HeadMode::O2o => "o2o".to_string(),
                 HeadMode::O2m => "o2m".to_string(),
             },
             iou_alpha: self.iou_alpha,
+            nms_conf: self.nms.conf,
+            nms_iou: self.nms.iou,
+            max_det: self.nms.max_det,
             num_images: self.images,
             latency_ms_per_image: latency_ms,
             tiny: self.tiny.compute(),
@@ -313,13 +334,7 @@ pub fn diagnose_omni_world_split(
     cfg.validate(model)?;
     sidecar.validate()?;
     let mcfg = model.config();
-    ensure_omni!(
-        sidecar.classes.len() == mcfg.num_classes,
-        "world box sidecar has {} classes ({:?}), but model expects {} classes",
-        sidecar.classes.len(),
-        sidecar.classes,
-        mcfg.num_classes
-    );
+    validate_dataset_classes("world box sidecar", &sidecar.classes, mcfg)?;
     let encode_for_vision = if mcfg.latent_space && !mcfg.pixel_perception {
         let Some(v) = vae else {
             return Err(OmniError::Invalid(
@@ -404,12 +419,7 @@ pub fn diagnose_omni_vision_dataset(
     ensure_omni!(!dataset.is_empty(), "diagnose_omni_vision_dataset: split `{split}` has zero images");
     let ds_classes = dataset.class_names();
     if !ds_classes.is_empty() {
-        ensure_omni!(
-            ds_classes.len() == mcfg.num_classes,
-            "vision dataset has {} classes ({ds_classes:?}), but model expects {} classes",
-            ds_classes.len(),
-            mcfg.num_classes
-        );
+        validate_dataset_classes("vision dataset", ds_classes, mcfg)?;
     }
 
     let pixel_w = mcfg.image_size[0] as u32;
@@ -445,6 +455,14 @@ pub fn diagnose_omni_vision_dataset(
             *rem -= take;
         }
     }
+
+    let failures = loader.failures();
+    ensure_omni!(
+        failures.is_empty(),
+        "diagnose_omni_vision_dataset: {} unreadable image(s) in split `{split}` (first: {}); refusing to score substituted duplicates",
+        failures.len(),
+        failures[0].message
+    );
 
     Ok(state.finish(model, "vision", split))
 }

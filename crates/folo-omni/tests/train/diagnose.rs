@@ -40,7 +40,7 @@ fn diagnose_world_and_vision_reports_o2m_o2o_stal_and_preserves_mode() {
     assert_eq!(rep.o2m_assign.overall.gt_count, 12);
     assert!(rep.o2o_assign.is_some(), "o2o_head=true should populate o2o_assign");
 
-    // The 4 tiny 3.2x3.2 balls centered at (8,8) have no stride-8 anchor inside and ceiling IoU < 0.5.
+    // The 4 tiny 2.0x2.0 balls centered at (6,6) have no [8, 16, 32] anchor inside and ceiling IoU < 0.5.
     let ball_o2m = &rep.o2m_assign.per_class[1].assign;
     assert_eq!(ball_o2m.gt_count, 4);
     assert_eq!(ball_o2m.gt_without_inside_anchor, 4);
@@ -65,4 +65,52 @@ fn diagnose_world_and_vision_reports_o2m_o2o_stal_and_preserves_mode() {
     assert_eq!(vrep.source, "vision");
     assert_eq!(vrep.num_images, val_ds.len().min(2) as u64);
     assert_eq!(vrep.o2m_assign.num_images, vrep.num_images);
+    assert_eq!(vrep.nms_conf, vcfg.nms.conf);
+    assert_eq!(vrep.nms_iou, vcfg.nms.iou);
+    assert_eq!(vrep.max_det, vcfg.nms.max_det);
+
+    // 3. Swapped class order with equal class count must be rejected on BOTH world and vision paths.
+    let mut swapped_sidecar = ds.sidecar.clone();
+    swapped_sidecar.classes = vec!["ball".into(), "player".into()];
+    let err_world = diagnose_omni_world_split(&model, None, &ds, &swapped_sidecar, "val", &cfg).unwrap_err();
+    assert!(err_world.to_string().contains("class order"), "unexpected world error: {err_world}");
+
+    let mut swapped_vis_cfg = vis_model.config().clone();
+    swapped_vis_cfg.class_names.reverse();
+    let swapped_vis_model = new_model(swapped_vis_cfg, 10);
+    swapped_vis_model.eval();
+    let err_vis =
+        diagnose_omni_vision_dataset(&swapped_vis_model, Arc::clone(&val_ds), "val", &vcfg).unwrap_err();
+    assert!(err_vis.to_string().contains("class order"), "unexpected vision error: {err_vis}");
+
+    // 4. Stripped `o2o_cls = None` with `config.o2o_head = true` must omit `o2o_assign`.
+    let mut stripped = new_model(model.config().clone(), 42);
+    stripped.detect_head.o2o_cls = None;
+    stripped.eval();
+    let rep_stripped = diagnose_omni_world_split(&stripped, None, &ds, &ds.sidecar, "val", &cfg).unwrap();
+    assert!(!rep_stripped.o2o_head);
+    assert!(rep_stripped.o2o_assign.is_none());
+
+    // 5. Corrupt vision image in a multi-image val split must fail rather than silently duplicating another sample.
+    let corrupt_dir = TestDir::new("omni-diagnose-corrupt");
+    let (_ct, cval, ccfg) = make_tiny_vision_ds(&corrupt_dir, 10, 32, 17);
+    assert!(cval.len() >= 2, "need >= 2 val images to exercise loader substitution guard");
+    let cmodel = new_model(ccfg, 19);
+    cmodel.eval();
+    let val_img_dir = corrupt_dir.join("images").join("val");
+    let first_img = std::fs::read_dir(&val_img_dir)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.path())
+        .find(|p| p.is_file())
+        .unwrap();
+    std::fs::write(&first_img, b"not-a-valid-png").unwrap();
+    let err_corrupt = diagnose_omni_vision_dataset(
+        &cmodel,
+        Arc::clone(&cval),
+        "val",
+        &OmniDiagnoseConfig { batch_size: 2, ..OmniDiagnoseConfig::default() },
+    )
+    .unwrap_err();
+    assert!(err_corrupt.to_string().contains("unreadable"), "unexpected corrupt error: {err_corrupt}");
 }

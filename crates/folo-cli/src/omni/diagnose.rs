@@ -86,7 +86,7 @@ pub(super) fn diagnose(args: OmniDiagnoseArgs, out: Out) -> Result<(), CliError>
         SplitArg::Test => "test",
     };
 
-    let is_world = is_world_dataset_path(&args.dataset);
+    let is_world = folo_data::world::is_world_dataset(&args.dataset);
     let report = if is_world {
         let world_ds = open_world_dataset(&args.dataset)?;
         let split_ds: &dyn WorldDataset = match args.split {
@@ -165,16 +165,11 @@ pub(super) fn diagnose(args: OmniDiagnoseArgs, out: Out) -> Result<(), CliError>
     Ok(())
 }
 
-fn is_world_dataset_path(path: &Path) -> bool {
-    if path.is_file() {
-        return path.file_name().and_then(|n| n.to_str()) == Some("world.yaml");
-    }
-    path.join("world.yaml").is_file()
-}
-
 fn write_json_file(path: &Path, report: &OmniDiagnoseReport) -> Result<(), CliError> {
     ensure_parent_dir(path)?;
-    let mut bytes = serde_json::to_vec_pretty(report)
+    let value = json::to_value(report)
+        .map_err(|e| rt_err("internal", format!("failed to normalize diagnose report: {e}")))?;
+    let mut bytes = serde_json::to_vec_pretty(&value)
         .map_err(|e| rt_err("internal", format!("failed to serialize diagnose report: {e}")))?;
     bytes.push(b'\n');
     let mut output = OutputFile::new_explicit("omni diagnose", path.to_path_buf())?;
