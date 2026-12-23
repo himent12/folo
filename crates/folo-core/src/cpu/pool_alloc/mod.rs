@@ -612,7 +612,9 @@ impl Cache {
             (Some(v), self.epoch.load(Ordering::Acquire))
         };
         drop(stale);
-        if let (Some(entry), Some(buf)) = (entry, leftover.take()) {
+        if let Some(entry) = entry
+            && let Some(buf) = leftover.take()
+        {
             let bytes = buf.len() * 4;
             let limit = self.limit.load(Ordering::Acquire);
             let per_thread_cap = TLS_MAX_BYTES.min(limit / 2);
