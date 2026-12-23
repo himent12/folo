@@ -240,13 +240,17 @@ fn detect_with_model<M: OmniModel>(
     }
     if args.temporal_confidence {
         engine_nms.conf = engine_nms.conf.min(0.05);
+        engine_nms.max_det = engine_nms.max_det.max(NmsConfig::default().max_det);
     }
     let mut engine = TemporalDetectEngine::new(model, engine_nms, iou_alpha)
         .map_err(|e| omni_error("omni detect", e))?
         .with_predictive_fusion(args.predictive_fusion.is_on())
         .with_emit_anticipated(!args.no_anticipate)
         .with_emit_reward_done(!args.no_reward_done);
-    if args.temporal_confidence {
+    // When `--adaptive-crops` is active, temporal confidence filtering runs post-merge in full
+    // source-frame coordinates inside `AdaptiveCropState` (and feeds confirmed moving predictions
+    // back into next-frame crop hints) rather than pre-crop on the downscaled overview alone.
+    if args.temporal_confidence && adaptive.is_none() {
         engine = engine
             .with_temporal_confidence(TemporalConfidenceConfig::recommended())
             .map_err(|e| omni_error("omni detect", e))?;
@@ -311,12 +315,20 @@ fn detect_with_model<M: OmniModel>(
                 .map_err(|e| omni_error("omni detect", e))?
         };
 
-        let filtered_dets: Vec<_> =
-            step_out.detections.iter().filter(|d| d.score >= args.conf).cloned().collect();
-        let filtered_ant: Vec<_> =
+        let mut filtered_ant: Vec<_> =
             step_out.anticipated_detections.iter().filter(|d| d.score >= args.conf).cloned().collect();
+        filtered_ant.truncate(args.max_det);
 
-        let full_orig = project_detections_to_orig(&filtered_dets, target_size, overview_roi, item.orig_size);
+        let full_orig = if let Some(ref ad) = adaptive {
+            let proj =
+                project_detections_to_orig(&step_out.detections, target_size, overview_roi, item.orig_size);
+            ad.filter_overview_for_merge(proj, item.orig_size)
+        } else {
+            let mut filtered_dets: Vec<_> =
+                step_out.detections.iter().filter(|d| d.score >= args.conf).cloned().collect();
+            filtered_dets.truncate(args.max_det);
+            project_detections_to_orig(&filtered_dets, target_size, overview_roi, item.orig_size)
+        };
         let ant_orig = project_detections_to_orig(&filtered_ant, target_size, overview_roi, item.orig_size);
 
         let (boxes, crop_out) = if let Some(ref mut ad) = adaptive {
@@ -414,8 +426,9 @@ fn detect_with_model<M: OmniModel>(
         }
         .map_err(|e| omni_error("omni detect", e))?;
         for step in forecast {
-            let filtered_step: Vec<_> =
+            let mut filtered_step: Vec<_> =
                 step.detections.iter().filter(|d| d.score >= args.conf).cloned().collect();
+            filtered_step.truncate(args.max_det);
             let step_orig =
                 project_detections_to_orig(&filtered_step, target_size, overview_roi, last_orig_size);
             let boxes = detections_to_scored_boxes(&step_orig, &class_names, last_orig_size, last_orig_size);

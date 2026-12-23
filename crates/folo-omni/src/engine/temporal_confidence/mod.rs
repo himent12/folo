@@ -435,6 +435,31 @@ impl TemporalConfidenceFilter {
         &self.cfg
     }
 
+    /// Whether `det` on a `frame_wh = [width, height]` frame falls within this filter's
+    /// `target_classes` and `max_area_frac` scope (when `self.cfg.enabled == true`).
+    pub fn is_eligible_detection(&self, det: &Detection, frame_wh: [u32; 2]) -> bool {
+        if !self.cfg.enabled || frame_wh[0] == 0 || frame_wh[1] == 0 {
+            return false;
+        }
+        if !self.is_target_class(det.class) {
+            return false;
+        }
+        let Some(max_f) = self.cfg.max_area_frac else {
+            return true;
+        };
+        if !(det.bbox.x1.is_finite()
+            && det.bbox.y1.is_finite()
+            && det.bbox.x2.is_finite()
+            && det.bbox.y2.is_finite())
+        {
+            return false;
+        }
+        let frame_area = f64::from(frame_wh[0]) * f64::from(frame_wh[1]);
+        let box_area = (f64::from(det.bbox.x2) - f64::from(det.bbox.x1)).max(0.0)
+            * (f64::from(det.bbox.y2) - f64::from(det.bbox.y1)).max(0.0);
+        box_area / frame_area <= f64::from(max_f)
+    }
+
     /// Reset all active tracks, stationary history, frame counters, and tracked resolution while
     /// retaining allocated container capacities.
     pub fn reset(&mut self) {

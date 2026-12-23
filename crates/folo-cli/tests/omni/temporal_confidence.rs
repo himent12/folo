@@ -106,4 +106,39 @@ fn omni_detect_temporal_confidence_stream_and_default_unchanged() {
         l_img.last().unwrap(),
         json!({"event": "done", "mode": "temporal", "source": "image", "frames": 1, "temporal_confidence": true}),
     );
+
+    // 4. Combined `--adaptive-crops 2 --temporal-confidence` runs post-merge temporal confidence
+    //    filtering in source coordinates, respects `--max-det` & `--conf`, and emits both keys.
+    let hi_dir = dir.join("hi_frames");
+    for i in 0..5u8 {
+        write_rgb(&hi_dir.join(format!("{i:04}.png")), 96, 64, [20 + i * 20, 60 + i * 15, 170 - i * 18]);
+    }
+    let (c_comb, l_comb, e_comb) = cmd_json(
+        &["omni", "detect", "--model", s(&model_path), "--frames", s(&hi_dir)],
+        "--conf 0.25 --iou 0.7 --max-det 4 --no-anticipate --adaptive-crops 2 --crop-size 32 --crop-classes 0 --temporal-confidence --device cpu --seed 5",
+    );
+    assert_eq!(c_comb, 0, "{e_comb}");
+    let done_comb = l_comb.last().unwrap();
+    assert_match(
+        done_comb,
+        json!({
+            "event": "done",
+            "mode": "temporal",
+            "frames": 5,
+            "temporal_confidence": true,
+            "adaptive_crops_budget": 2
+        }),
+    );
+    let comb_frames: Vec<_> = l_comb.iter().filter(|v| v["event"] == "frame").collect();
+    assert_eq!(comb_frames.len(), 5);
+    for f in &comb_frames {
+        let dets = varr(&f["detections"]);
+        assert!(dets.len() <= 4, "combined mode must honor --max-det 4, got {}", dets.len());
+        assert!(dets.windows(2).all(|w| w[0]["score"].as_f64() >= w[1]["score"].as_f64()));
+        for d in dets {
+            let sc = d["score"].as_f64().unwrap();
+            assert!((0.25..=1.0).contains(&sc), "combined box score {sc} must satisfy --conf 0.25");
+        }
+        assert!(f.get("adaptive_crops").is_some() && f.get("crop_stats").is_some());
+    }
 }
