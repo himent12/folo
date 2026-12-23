@@ -2,8 +2,7 @@
 
 use std::collections::HashMap;
 use std::fmt::Write as _;
-use std::io::Read as _;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use axum::http::StatusCode;
@@ -272,13 +271,13 @@ pub fn val_extended(
         nms: NmsConfig { conf, iou, ..NmsConfig::val() },
         ..ValConfig::new(imgsz, EVAL_BATCH)
     };
-    let rev_before = eval_split_revision(&ds.root, &ds.classes, split, part);
-    let r = validate_detector(&model, Arc::new(part.clone()), &cfg).map_err(engine_error)?;
-    let rev_after = eval_split_revision(&ds.root, &ds.classes, split, part);
-    let dataset_revision = rev_before.filter(|b| rev_after.as_deref() == Some(b.as_str()));
+    let hashed = Arc::new(HashedDataset::new(part.clone(), ds.root.clone()));
+    let r = validate_detector(&model, Arc::clone(&hashed) as Arc<dyn folo_data::Dataset>, &cfg)
+        .map_err(engine_error)?;
     let diagnostics = diag.map(|d| compute_diagnostics(part, &ds.root, &r.detections, d));
     let thresholds = Some(r.thresholds().clone());
     let images = r.report.num_images;
+    let dataset_revision = hashed.finish(&ds.classes, split, images);
     let total_s = t0.elapsed().as_secs_f64();
     let per_image_ms = if images == 0 { 0.0 } else { r.seconds * 1e3 / images as f64 };
     let report = ValReport {
@@ -298,77 +297,133 @@ pub fn val_extended(
     Ok(ValExtended { report, diagnostics, thresholds })
 }
 
-const EVAL_REV_FULL_BYTES_LIMIT: u64 = 32 * 1024 * 1024;
+#[derive(Clone, Copy)]
+enum SampleDigest {
+    Unseen,
+    Ok([u8; 32]),
+    Invalid,
+}
 
-/// Content revision of the exact split and ground-truth boxes consumed by `validate_detector`.
-/// Hashes raw image bytes up to 32 MiB total (falling back to `(len, mtime)` for large splits).
-fn eval_split_revision(
-    root: &Path,
-    classes: &[String],
-    split: folo_api::Split,
-    part: &folo_data::FileDataset,
-) -> Option<String> {
-    let entries = part.entries();
-    let mut keys = Vec::with_capacity(entries.len());
-    let mut total_bytes = 0u64;
-    for entry in entries {
-        let fk = FileKey::of(&entry.image).ok()?;
-        total_bytes = total_bytes.saturating_add(fk.len);
-        keys.push(fk);
+/// Wraps [`folo_data::FileDataset`] to hash the exact decoded pixels and ground-truth boxes
+/// supplied to `validate_detector`, delegating every file read through `FileDataset::get`
+/// (and thus `folo_data::guard` confinement) with zero extra disk I/O or size fallbacks.
+struct HashedDataset {
+    inner: folo_data::FileDataset,
+    root: PathBuf,
+    records: Mutex<Vec<SampleDigest>>,
+}
+
+impl HashedDataset {
+    fn new(inner: folo_data::FileDataset, root: PathBuf) -> Self {
+        let len = inner.len();
+        Self { inner, root, records: Mutex::new(vec![SampleDigest::Unseen; len]) }
     }
-    let hash_bytes = total_bytes <= EVAL_REV_FULL_BYTES_LIMIT;
 
-    let mut hasher = Sha256::new();
-    hasher.update(b"folo-eval-split-rev-v1\0");
-    hasher.update(if hash_bytes { b"bytes\0".as_slice() } else { b"meta\0".as_slice() });
-    hasher.update(split.as_str().as_bytes());
-    hasher.update([0u8]);
-    hasher.update((classes.len() as u64).to_le_bytes());
-    for cls in classes {
-        hasher.update((cls.len() as u64).to_le_bytes());
-        hasher.update(cls.as_bytes());
+    fn record(&self, index: usize, entry: SampleDigest) {
+        let mut guard = lock_m(&self.records);
+        let Some(slot) = guard.get_mut(index) else { return };
+        *slot = match (*slot, entry) {
+            (SampleDigest::Unseen, e) => e,
+            (SampleDigest::Ok(prev), SampleDigest::Ok(cur)) if prev == cur => SampleDigest::Ok(prev),
+            _ => SampleDigest::Invalid,
+        };
     }
-    hasher.update((entries.len() as u64).to_le_bytes());
 
-    let mut buf = [0u8; 64 * 1024];
-    for (entry, fk) in entries.iter().zip(&keys) {
-        let rel = folo_data::paths::relative_to(&entry.image, root);
-        hasher.update((rel.len() as u64).to_le_bytes());
-        hasher.update(rel.as_bytes());
-        hasher.update((entry.boxes.len() as u64).to_le_bytes());
-        for b in &entry.boxes {
-            hasher.update(b.class.to_le_bytes());
-            hasher.update((b.cx + 0.0).to_bits().to_le_bytes());
-            hasher.update((b.cy + 0.0).to_bits().to_le_bytes());
-            hasher.update((b.w + 0.0).to_bits().to_le_bytes());
-            hasher.update((b.h + 0.0).to_bits().to_le_bytes());
+    /// Returns a deterministic SHA-256 digest iff every split sample `0..len` decoded cleanly
+    /// without substitutions, decode errors, or conflicting repeat reads.
+    fn finish(&self, classes: &[String], split: folo_api::Split, evaluated_images: u64) -> Option<String> {
+        let len = self.inner.len();
+        if len == 0 || evaluated_images as usize != len {
+            return None;
         }
-        hasher.update(fk.len.to_le_bytes());
-        if hash_bytes {
-            let mut f = std::fs::File::open(&entry.image).ok()?;
-            let mut hashed_len = 0u64;
-            loop {
-                let n = f.read(&mut buf).ok()?;
-                if n == 0 {
-                    break;
-                }
-                hashed_len += n as u64;
-                hasher.update(&buf[..n]);
-            }
-            if hashed_len != fk.len {
+        let guard = lock_m(&self.records);
+        if guard.len() != len {
+            return None;
+        }
+        let mut hasher = Sha256::new();
+        hasher.update(b"folo-eval-split-rev-v2\0");
+        hasher.update(split.as_str().as_bytes());
+        hasher.update([0u8]);
+        hasher.update((classes.len() as u64).to_le_bytes());
+        for cls in classes {
+            hasher.update((cls.len() as u64).to_le_bytes());
+            hasher.update(cls.as_bytes());
+        }
+        hasher.update((len as u64).to_le_bytes());
+        for slot in guard.iter() {
+            let SampleDigest::Ok(digest) = slot else {
                 return None;
+            };
+            hasher.update(digest);
+        }
+        let digest = hasher.finalize();
+        let mut hex = String::with_capacity(digest.len() * 2);
+        for b in digest {
+            let _ = write!(&mut hex, "{b:02x}");
+        }
+        Some(hex)
+    }
+}
+
+impl folo_data::Dataset for HashedDataset {
+    fn len(&self) -> usize {
+        self.inner.len()
+    }
+
+    fn get(&self, index: usize) -> folo_data::Result<folo_data::Sample> {
+        match self.inner.get(index) {
+            Ok(sample) => {
+                let mut h = Sha256::new();
+                h.update((index as u64).to_le_bytes());
+                if let Some(path) = self.inner.image_path(index) {
+                    let rel = folo_data::paths::relative_to(path, &self.root);
+                    h.update((rel.len() as u64).to_le_bytes());
+                    h.update(rel.as_bytes());
+                } else {
+                    h.update(0u64.to_le_bytes());
+                }
+                h.update(sample.image.width.to_le_bytes());
+                h.update(sample.image.height.to_le_bytes());
+                h.update((sample.image.data.len() as u64).to_le_bytes());
+                h.update(&sample.image.data);
+                h.update((sample.boxes.len() as u64).to_le_bytes());
+                for b in &sample.boxes {
+                    h.update(b.class.to_le_bytes());
+                    h.update((b.cx + 0.0).to_bits().to_le_bytes());
+                    h.update((b.cy + 0.0).to_bits().to_le_bytes());
+                    h.update((b.w + 0.0).to_bits().to_le_bytes());
+                    h.update((b.h + 0.0).to_bits().to_le_bytes());
+                }
+                let digest: [u8; 32] = h.finalize().into();
+                self.record(index, SampleDigest::Ok(digest));
+                Ok(sample)
             }
-        } else {
-            hasher.update(file_mtime_nanos(fk).to_le_bytes());
+            Err(e) => {
+                self.record(index, SampleDigest::Invalid);
+                Err(e)
+            }
         }
     }
 
-    let digest = hasher.finalize();
-    let mut hex = String::with_capacity(digest.len() * 2);
-    for b in digest {
-        let _ = write!(&mut hex, "{b:02x}");
+    fn boxes(&self, index: usize) -> &[folo_data::BBox] {
+        self.inner.boxes(index)
     }
-    Some(hex)
+
+    fn class_names(&self) -> &[String] {
+        self.inner.class_names()
+    }
+
+    fn split(&self) -> Split {
+        self.inner.split()
+    }
+
+    fn image_size(&self, index: usize) -> Option<(u32, u32)> {
+        self.inner.image_size(index)
+    }
+
+    fn image_path(&self, index: usize) -> Option<&Path> {
+        self.inner.image_path(index)
+    }
 }
 
 fn compute_diagnostics(
@@ -517,7 +572,7 @@ mod tests {
     }
 
     #[test]
-    fn eval_split_revision_detects_in_place_box_moves_and_image_byte_changes() {
+    fn hashed_dataset_revision_tracks_decoded_pixels_boxes_and_errors() {
         let dir = TestDir::new("eval-split-rev");
         let root = dir.path();
         std::fs::create_dir_all(root.join("images/train")).unwrap();
@@ -534,30 +589,40 @@ mod tests {
         let lbl_path = root.join("labels/test/frame0.txt");
         std::fs::write(&lbl_path, "0 0.50 0.50 0.20 0.20\n").unwrap();
 
+        let digest_of = |ds: &folo_data::LoadedDataset| {
+            let part = ds.split(folo_data::Split::Test).clone();
+            let hashed = HashedDataset::new(part, ds.root.clone());
+            // Unfetched samples must not produce a revision.
+            assert!(hashed.finish(&ds.classes, Split::Test, hashed.len() as u64).is_none());
+            for i in 0..hashed.len() {
+                hashed.get(i).unwrap();
+            }
+            hashed.finish(&ds.classes, Split::Test, hashed.len() as u64)
+        };
+
         let ds1 = folo_data::open(root).unwrap();
-        let rev1 =
-            eval_split_revision(&ds1.root, &ds1.classes, Split::Test, ds1.split(folo_data::Split::Test))
-                .expect("revision");
-        let rev1_repeat =
-            eval_split_revision(&ds1.root, &ds1.classes, Split::Test, ds1.split(folo_data::Split::Test))
-                .expect("repeat revision");
+        let rev1 = digest_of(&ds1).expect("revision");
+        let rev1_repeat = digest_of(&ds1).expect("repeat revision");
         assert_eq!(rev1, rev1_repeat);
 
         // In-place box move preserving image and box counts must change the revision immediately.
         std::fs::write(&lbl_path, "0 0.60 0.50 0.20 0.20\n").unwrap();
         let ds2 = folo_data::open(root).unwrap();
-        let rev2 =
-            eval_split_revision(&ds2.root, &ds2.classes, Split::Test, ds2.split(folo_data::Split::Test))
-                .expect("moved-box revision");
+        let rev2 = digest_of(&ds2).expect("moved-box revision");
         assert_ne!(rev1, rev2);
 
-        // In-place image pixel change must also change the revision.
+        // In-place image pixel change must also change the revision directly from decoded samples.
         let img2 = folo_data::Image::new(16, 16, [200, 200, 200]);
         folo_data::write_image(&img2, &img_path, folo_data::ImageFormat::Png).unwrap();
         let ds3 = folo_data::open(root).unwrap();
-        let rev3 =
-            eval_split_revision(&ds3.root, &ds3.classes, Split::Test, ds3.split(folo_data::Split::Test))
-                .expect("changed-image revision");
+        let rev3 = digest_of(&ds3).expect("changed-image revision");
         assert_ne!(rev2, rev3);
+
+        // A decode error during evaluation must omit the revision (never certify substituted data).
+        let ds4 = folo_data::open(root).unwrap();
+        let hashed_err = HashedDataset::new(ds4.split(folo_data::Split::Test).clone(), ds4.root.clone());
+        std::fs::write(&img_path, b"not a valid png").unwrap();
+        assert!(hashed_err.get(0).is_err());
+        assert!(hashed_err.finish(&ds4.classes, Split::Test, 1).is_none());
     }
 }

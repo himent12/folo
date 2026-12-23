@@ -1979,9 +1979,10 @@ mostly shown) for the others.
   "diagnostics"?: false, "worst"?: 10, "diag_conf"?: 0.25, "diag_tp_iou"?: 0.50, "diag_bg_iou"?: 0.10 }` →
   `{ "model_id", "dataset_id", "dataset_name", "dataset_revision"?, "split", "imgsz", "images", "val": Epoch.val, "timing": { "total_s", "per_image_ms" }, "diagnostics"?: ValDiagnostics, "thresholds"?: ThresholdCalibration }`.
   `split` is the requested one (no fallback); `dataset_name` is the dataset's name (`null`, or missing, from older
-  servers); `dataset_revision` is a deterministic digest of the exact split images and ground-truth boxes consumed by
-  this evaluation (omitted if the split changed during evaluation or on older servers, so sequential before/after
-  comparisons can verify identical ground truth without relying on a cached dataset index). `thresholds` (when the server advertises `threshold_calibration`) carries calibrated global and per-class F1
+  servers); `dataset_revision` is a deterministic SHA-256 digest of the exact decoded split pixels and ground-truth
+  boxes consumed by this evaluation (omitted if any image failed to decode, was substituted, or changed across reads
+  during evaluation, or on older servers, so sequential before/after comparisons verify identical evaluation inputs
+  without relying on a cached dataset index). `thresholds` (when the server advertises `threshold_calibration`) carries calibrated global and per-class F1
   confidence thresholds (`global`, `macro_f1`, `per_class`). To apply them on `POST /api/predict` when `per_class` is
   non-empty, set `conf` to `thresholds.global.best_conf` (fallback for classes absent from `per_class`), build
   `per_class_conf` mapping each entry's `class` to `best_conf`, and set `conf_inclusive: true` (when `per_class` is

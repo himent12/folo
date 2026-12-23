@@ -783,9 +783,13 @@ describe('video handoff end-to-end against MockApi', () => {
     const splitReq = buildVideoDatasetRequest({ valFraction: 0, guardGapSec: 15, dedupDhashDistance: null });
     await expect(exportReviewedVideoDataset(api, freshRes.job.id, splitReq)).rejects.toBeInstanceOf(UnreviewedTestHoldoutError);
     await expect(api.createLabelDataset(freshRes.job.id, splitReq)).rejects.toMatchObject({ status: 400, code: 'invalid_dataset' });
-    const randOk = await api.previewLabelDataset(freshRes.job.id, { val_fraction: 0, reviewed_only: true, split_strategy: 'random' });
+    const randReq = buildVideoDatasetRequest({ name: 'rand-reviewed', valFraction: 0, reviewedOnly: true, splitStrategy: 'random' });
+    expect(randReq.guard_gap_s).toBeUndefined();
+    const randOk = await api.previewLabelDataset(freshRes.job.id, randReq);
     expect([randOk.train_images, randOk.excluded_unreviewed]).toEqual([2, 1]);
     expect((randOk.warnings ?? []).some((w) => /reserved untouched test/i.test(w))).toBe(false);
+    const randExported = await exportReviewedVideoDataset(api, freshRes.job.id, randReq);
+    expect(randExported.dataset.splits).toEqual({ train: 2, val: 0, test: 0 });
 
     // Once the reserved test copy is reviewed, exact dedup protects `test` and drops `train-dup.bmp` even without a dHash threshold!
     const testImg = freshRes.added.added.find((im) => im.provenance?.split_hint === 'test')!;

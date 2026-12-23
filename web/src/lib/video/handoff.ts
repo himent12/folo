@@ -280,13 +280,19 @@ export async function uploadVideoSelectionToJob(
 
 /** Builds a PR #1236 `LabelDatasetRequest` with safe temporal-block anti-leakage defaults. */
 export function buildVideoDatasetRequest(opts?: VideoDatasetRequestOptions): LabelDatasetRequest {
+  const splitStrategy = opts?.splitStrategy ?? 'temporal_blocks';
+  const isTemporal = splitStrategy === 'temporal_blocks';
   return {
     ...(opts?.name !== undefined ? { name: opts.name } : {}),
     val_fraction: opts?.valFraction ?? 0.2,
     ...(opts?.seed !== undefined ? { seed: opts.seed } : {}),
     reviewed_only: opts?.reviewedOnly ?? true,
-    split_strategy: opts?.splitStrategy ?? 'temporal_blocks',
-    guard_gap_s: opts?.guardGapSec === undefined ? 15 : opts.guardGapSec,
+    split_strategy: splitStrategy,
+    ...(isTemporal
+      ? { guard_gap_s: opts?.guardGapSec === undefined ? 15 : opts.guardGapSec }
+      : opts?.guardGapSec !== undefined
+        ? { guard_gap_s: opts.guardGapSec }
+        : {}),
     dedup_dhash_distance: opts?.dedupDhashDistance === undefined ? DEFAULT_DHASH_THRESHOLD : opts.dedupDhashDistance,
     dedup_local_luma: opts?.dedupLocalLuma === undefined ? true : opts.dedupLocalLuma,
     ...(opts?.valClips && opts.valClips.length > 0 ? { val_clips: [...opts.valClips] } : {}),
@@ -511,8 +517,8 @@ function toEvalSnapshot(
 
 /**
  * Evaluates before and after models on the exact same dataset split with explicitly pinned
- * `imgsz`, `conf`, and `iou` (preferring untouched `test` when available), bracketing each
- * evaluation with dataset revision checks, and returns an honest delta report.
+ * `imgsz`, `conf`, and `iou` (preferring untouched `test` when available), verifying identical
+ * evaluation inputs via each `ValReport.dataset_revision`, and returns an honest delta report.
  */
 export async function evaluateBeforeAfterModels(
   api: Pick<Api, 'dataset' | 'model' | 'valModel'>,

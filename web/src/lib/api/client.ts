@@ -539,7 +539,7 @@ export class HttpApi implements Api {
       if (chunkMeta) fd.append('meta', JSON.stringify(chunkMeta));
       return this.#post<LabelImagesAdded>(this.#lbl(jobId, '/images'), fd);
     };
-    return (await uploadInChunks(files, send, onprogress)) ?? { added: [], skipped: [], job: await this.labelJob(jobId) };
+    return (await uploadInChunks(files, send, onprogress, resolved)) ?? { added: [], skipped: [], job: await this.labelJob(jobId) };
   }
   importLabelImages = (jobId: string, path: string) => this.#post<LabelImagesAdded>(this.#lbl(jobId, '/images'), { path });
   updateLabelImage = (jobId: string, imageId: string, boxes: Box[], expect?: string) => this.#put<LabelImage>(this.#lbl(jobId, `/images/${enc(imageId)}`), { boxes, expect });

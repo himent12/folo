@@ -3,7 +3,21 @@ import type { LabelImagesAdded, UploadImageMeta } from './types';
 
 export const UPLOAD_CHUNK_BYTES = 48 * 2 ** 20;
 export const UPLOAD_CHUNK_FILES = 50;
+/** Server cap on the multipart `meta` JSON field (`MAX_META_BYTES` in `bench_label.rs`). */
+export const UPLOAD_CHUNK_META_BYTES = 4 * 2 ** 20;
+/** Server cap on total proposed boxes across all entries in one upload (`MAX_META_TOTAL_BOXES`). */
+export const UPLOAD_CHUNK_META_BOXES = 50_000;
 export interface UploadProgress { sent: number; total: number; }
+
+const utf8Encoder = new TextEncoder();
+const utf8ByteLength = (s: string): number => utf8Encoder.encode(s).byteLength;
+
+export interface UploadChunkLimits {
+  maxBytes?: number;
+  maxFiles?: number;
+  maxMetaBytes?: number;
+  maxMetaBoxes?: number;
+}
 
 export function chunkFiles<F extends { size: number }>(files: readonly F[], maxBytes = UPLOAD_CHUNK_BYTES, maxFiles = UPLOAD_CHUNK_FILES): F[][] {
   const out: F[][] = [];
@@ -158,14 +172,82 @@ export function matchChunkMeta<F extends { name: string }>(
   return [...resolveUploadMeta(chunk, meta, makeError).entries];
 }
 
-export async function uploadInChunks<F extends { size: number }>(
+/**
+ * Splits `files` into multipart chunks respecting image + serialized UTF-8 `meta` byte budgets,
+ * per-request file count, the server's 4 MiB `meta` JSON cap, and the 50,000 total-box cap.
+ */
+export function chunkFilesWithMeta<F extends { name: string; size: number }>(
+  files: readonly F[],
+  resolved?: ResolvedUploadMeta,
+  limits?: UploadChunkLimits,
+): F[][] {
+  const maxBytes = limits?.maxBytes ?? UPLOAD_CHUNK_BYTES;
+  const maxFiles = limits?.maxFiles ?? UPLOAD_CHUNK_FILES;
+  const maxMetaBytes = limits?.maxMetaBytes ?? UPLOAD_CHUNK_META_BYTES;
+  const maxMetaBoxes = limits?.maxMetaBoxes ?? UPLOAD_CHUNK_META_BOXES;
+
+  const out: F[][] = [];
+  let cur: F[] = [];
+  let imageBytes = 0;
+  let metaBytes = 0;
+  let metaCount = 0;
+  let metaBoxes = 0;
+
+  for (let i = 0; i < files.length; i++) {
+    const f = files[i]!;
+    const rawMeta = resolved?.entries[i];
+    let entryBytes = 0;
+    let entryBoxes = 0;
+    if (rawMeta) {
+      const outgoing = resolved!.positional ? rawMeta : { ...rawMeta, file: f.name };
+      entryBytes = utf8ByteLength(JSON.stringify(outgoing));
+      entryBoxes = outgoing.boxes?.length ?? 0;
+    }
+    const nextMetaBytes = entryBytes === 0
+      ? metaBytes
+      : metaCount === 0
+        ? 2 + entryBytes
+        : metaBytes + 1 + entryBytes;
+
+    if (
+      cur.length > 0 && (
+        cur.length >= maxFiles
+        || imageBytes + f.size + nextMetaBytes > maxBytes
+        || nextMetaBytes > maxMetaBytes
+        || metaBoxes + entryBoxes > maxMetaBoxes
+      )
+    ) {
+      out.push(cur);
+      cur = [];
+      imageBytes = 0;
+      metaBytes = 0;
+      metaCount = 0;
+      metaBoxes = 0;
+    }
+
+    cur.push(f);
+    imageBytes += f.size;
+    if (entryBytes > 0) {
+      metaBytes = metaCount === 0 ? 2 + entryBytes : metaBytes + 1 + entryBytes;
+      metaCount++;
+      metaBoxes += entryBoxes;
+    }
+  }
+  if (cur.length > 0) out.push(cur);
+  return out;
+}
+
+export async function uploadInChunks<F extends { name: string; size: number }>(
   files: readonly F[],
   send: (chunk: F[], offset: number) => Promise<LabelImagesAdded>,
   onprogress?: (p: UploadProgress) => void,
+  resolved?: ResolvedUploadMeta,
+  limits?: UploadChunkLimits,
 ): Promise<LabelImagesAdded | null> {
   const parts: LabelImagesAdded[] = [];
   let sent = 0;
-  for (const chunk of chunkFiles(files)) {
+  const chunks = resolved ? chunkFilesWithMeta(files, resolved, limits) : chunkFiles(files, limits?.maxBytes, limits?.maxFiles);
+  for (const chunk of chunks) {
     try { parts.push(await send(chunk, sent)); }
     catch (e) { const done = mergeAdded(parts); throw done ? new UploadIncomplete(done, files.length - sent, e) : e; }
     sent += chunk.length;
