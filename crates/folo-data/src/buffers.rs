@@ -208,7 +208,7 @@ pub(crate) fn scratch_box(len: usize) -> Vec<u8> {
         .try_with(|ts| {
             let mut ts = ts.borrow_mut();
             let cap = ts.box_buf.capacity();
-            (cap >= len && cap <= len.saturating_mul(4)).then(|| std::mem::take(&mut ts.box_buf))
+            (cap >= len && cap <= TLS_BOX_BUF_MAX_BYTES).then(|| std::mem::take(&mut ts.box_buf))
         })
         .ok()
         .flatten();
@@ -529,6 +529,17 @@ mod tests {
         let b2 = scratch_box(640 * 360 * 3);
         assert_eq!(b2.as_ptr(), p_box);
         recycle_box(b2);
+        // A large cached frame (<= 4 MiB) must still be reused by subsequent smaller frames.
+        let p_large = {
+            let b = scratch_box(3_500_000);
+            let p = b.as_ptr();
+            recycle_box(b);
+            p
+        };
+        let b_small = scratch_box(200 * 1024);
+        assert_eq!(b_small.as_ptr(), p_large);
+        assert_eq!(b_small.len(), 200 * 1024);
+        recycle_box(b_small);
         let huge = scratch_box(TLS_BOX_BUF_MAX_BYTES + 1024);
         assert_eq!(huge.len(), TLS_BOX_BUF_MAX_BYTES + 1024);
         recycle_box(huge);

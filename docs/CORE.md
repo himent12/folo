@@ -294,7 +294,7 @@ construction above attains the bound. The argument excludes reuse across
 adjacent tiles and joint algorithms across channels. It makes no claim
 about elapsed time, additions or memory traffic.
 
-The native x86-64 kernel in `cpu/conv/polyphase.rs` requires AVX2 and FMA and
+The native x86-64 kernel in `cpu/conv/polyphase/mod.rs` requires AVX2 and FMA and
 supports up to 512 input and output channels (`c, o <= 512`) and widths
 `w >= 40` divisible by four, with automatic dispatch inside CPU inference
 `conv2d_act` (and `cpu::try_downsample_silu`). On wide maps with enough tiles
@@ -305,7 +305,7 @@ grids (`80×80`, `40×40`), a two-pass driver transforms inputs across
 25 GEMMs + output transforms across 2D `(blocks × oparts)` with per-block
 `NR`-aligned tail widths (`btb`). Suspect tiles detected by the prefix screen
 recover via `KC`-blocked ordinary tap order (`Direct::tile`), capped at one
-tile in 256 across the grid. The planes are separated by an extra cache line to
+tile in 64 across the grid. The planes are separated by an extra cache line to
 avoid mapping all 25 streams to the same cache sets. Weights are transformed in
 F64, rounded once to F32 and cached on the original weight storage with a
 layout key. In-place weight updates invalidate the cache. Nonfinite transformed
@@ -336,14 +336,14 @@ operation in two different F32 reduction orders. The transformed filter
 cache has 16 packed weight planes plus one plane of bounds.
 
 The global test can miss a second effect. If channels make similar
-contributions to a shared dot of magnitude `M`, the accumulated prefix
+contributions to a transformed dot of magnitude `M`, the accumulated prefix
 magnitudes can be much larger than `M`. A linear ramp through `C`
 channels has absolute prefix sum `(C+1) M / 2`. For each 2×2 output
-tile and output channel the kernel inspects the nine products in the
-shared row and column. When any of them gives
+tile and output channel the kernel inspects all 25 transformed products.
+When any of them gives
 `2^(-24) (C+1) M / 2 > 0.00003`, it recomputes the four results in
 `KC`-blocked ordinary tap order, including the usual FMA, bias and SiLU.
-This recovery is capped at one tile in 256 across the grid; more hits send
+This recovery is capped at one tile in 64 across the grid; more hits send
 the whole convolution back to the regular kernel. The prefix model is a screen
 for coherent accumulation. Neither screen guarantees an error bound
 for every possible F32 input. Both decisions are independent of the

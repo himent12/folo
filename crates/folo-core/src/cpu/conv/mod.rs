@@ -33,11 +33,9 @@ use crate::cpu::par_chunks;
 use depthwise::depthwise_forward;
 use im2col::{Im2Col, PlaneRows};
 #[cfg(target_arch = "x86_64")]
-pub use polyphase::try_downsample_silu;
+pub(crate) use polyphase::try_conv2d_act_cat_polyphase;
 #[cfg(target_arch = "x86_64")]
-pub(crate) use polyphase::{
-    DERIVED_TAG as POLYPHASE_DERIVED_TAG, polyphase_forward, try_transform_polyphase, uses_polyphase,
-};
+pub use polyphase::try_downsample_silu;
 use shifted::{ShiftedRows, shifted_scratch};
 pub(crate) use sites::{pointwise_forward_at, winograd_tiles_at, winograd4_tiles_at};
 use small_c::{small_c_forward, uses_small_c};

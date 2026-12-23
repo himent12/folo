@@ -192,6 +192,7 @@ pub(crate) struct StorageCell {
     f16_cache: Mutex<Option<(u64, Arc<StorageCell>)>>,
     has_f16: AtomicBool,
     version: AtomicU64,
+    write_gen: AtomicU64,
     device: AtomicU64,
     dtype: AtomicU8,
 }
@@ -217,6 +218,7 @@ impl StorageCell {
             f16_cache: Mutex::new(None),
             has_f16: AtomicBool::new(false),
             version: AtomicU64::new(0),
+            write_gen: AtomicU64::new(0),
             device,
             dtype,
         }
@@ -226,7 +228,8 @@ impl StorageCell {
         #[inline] pub fn dtype(&self) -> DType { DTYPES[self.dtype.load(Ordering::Acquire) as usize] }
         #[inline] pub fn device(&self) -> Device { match self.device.load(Ordering::Acquire) { 0 => Device::Cpu, i => Device::Gpu((i - 1) as usize) } }
         pub fn derived(&self) -> &Derived { &self.derived }
-        pub fn version(&self) -> u64 { self.version.load(Ordering::Relaxed) }
+        pub fn version(&self) -> u64 { self.version.load(Ordering::Acquire) }
+        pub(crate) fn write_generation(&self) -> u64 { self.write_gen.load(Ordering::Acquire) }
         pub fn read(&self) -> RwLockReadGuard<'_, Storage> { self.data.read().unwrap_or_else(|e| e.into_inner()) }
         pub fn write(&self) -> RwLockWriteGuard<'_, Storage> { self.write_inner(true) }
         pub fn write_unversioned(&self) -> RwLockWriteGuard<'_, Storage> { self.write_inner(false) }
@@ -311,18 +314,20 @@ impl StorageCell {
     }
 
     fn write_inner(&self, bump_version: bool) -> RwLockWriteGuard<'_, Storage> {
-        if bump_version {
-            self.version.fetch_add(1, Ordering::Relaxed);
-        }
-        STORAGE_WRITE_EPOCH.fetch_add(1, Ordering::Release);
         let g = self.data.write().unwrap_or_else(|e| e.into_inner());
+        if bump_version {
+            self.version.fetch_add(1, Ordering::Release);
+        }
+        self.write_gen.fetch_add(1, Ordering::Release);
+        STORAGE_WRITE_EPOCH.fetch_add(1, Ordering::Release);
         clear_cached(&self.derived.non_empty, &self.derived.entries);
         clear_cached(&self.has_f16, &self.f16_cache);
         g
     }
 
     pub fn mark_modified(&self) {
-        self.version.fetch_add(1, Ordering::Relaxed);
+        self.version.fetch_add(1, Ordering::Release);
+        self.write_gen.fetch_add(1, Ordering::Release);
         STORAGE_WRITE_EPOCH.fetch_add(1, Ordering::Release);
     }
 }

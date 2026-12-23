@@ -44,6 +44,8 @@ use snapshot::snapshot_into;
 pub(crate) use snapshot::snapshots_f32;
 
 #[cfg(target_arch = "x86_64")]
+pub(crate) use conv::try_conv2d_act_cat_polyphase;
+#[cfg(target_arch = "x86_64")]
 pub use conv::try_downsample_silu;
 /// The stride-two SiLU fast path requires AVX2 and FMA. Use the ordinary convolution here.
 #[cfg(not(target_arch = "x86_64"))]
@@ -935,22 +937,6 @@ fn conv_forward(
                 None => conv::winograd_forward(input, &u, &mut out, &g, epi),
             }
             return Ok(f32_storage(out));
-        }
-        #[cfg(target_arch = "x86_64")]
-        if inference
-            && sites.is_none()
-            && act == Some(UnaryOp::Silu)
-            && conv::uses_polyphase(&g)
-            && let Some(b_slice) = bd.as_deref()
-        {
-            let u = w.derived(derived_key(conv::POLYPHASE_DERIVED_TAG, w.layout), || {
-                conv::try_transform_polyphase(&wd, o, c)
-            });
-            if let Some(u) = u.as_ref()
-                && conv::polyphase_forward(input, &wd, u, b_slice, &mut out, &g)
-            {
-                return Ok(f32_storage(out));
-            }
         }
         let packed_a = (inference && conv::uses_packed_pointwise_a(&g)).then(|| {
             w.derived(derived_key_with("pointwise packed A", g.p.groups, w.layout), || {

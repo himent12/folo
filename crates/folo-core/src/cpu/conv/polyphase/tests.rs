@@ -270,3 +270,81 @@ fn unsupported_shapes_and_transform_overflow_fall_back() -> Result<()> {
     assert!(try_downsample_silu(&x, &w, &b)?.is_none());
     Ok(())
 }
+
+#[test]
+fn unshared_coherent_accumulation_matches_ordinary_conv() -> Result<()> {
+    if !has_avx2_fma() {
+        return Ok(());
+    }
+    let _ng = no_grad();
+    let p = Conv2dParams { stride: [2; 2], padding: [1; 2], ..Default::default() };
+    let x = Tensor::full([1, 512, 24, 40], 1.0);
+    // Center tap `0.2` produces zero on all nine shared products and `102.4` on the unshared center products;
+    // bias `-102.4` cancels to near zero so F32 reduction order must stay within `3e-5`.
+    let w = Tensor::zeros([128, 512, 3, 3]);
+    w.update_f32(|a| {
+        for c in 0..512 {
+            a[c * 9 + 4] = 0.2;
+        }
+    })?;
+    let bias = Tensor::zeros([128]);
+    bias.update_f32(|b| b[0] = -102.4)?;
+    let expected = x.conv2d_with(&w, Some(&bias), &p)?.silu()?.to_vec::<f32>()?;
+    let actual = x.conv2d_act(&w, Some(&bias), &p, Some(UnaryOp::Silu))?.to_vec::<f32>()?;
+    assert!(
+        actual.iter().zip(&expected).all(|(a, e)| (a - e).abs() <= 3e-5 + 1e-5 * e.abs()),
+        "max diff {}",
+        actual.iter().zip(&expected).map(|(a, e)| (a - e).abs()).fold(0.0f32, f32::max)
+    );
+    // When every output channel carries the same coherent unshared product, repair budget trips and falls back.
+    w.update_f32(|a| {
+        for o in 0..128 {
+            for c in 0..512 {
+                a[(o * 512 + c) * 9 + 4] = 0.2;
+            }
+        }
+    })?;
+    bias.update_f32(|b| b.fill(-102.4))?;
+    assert!(try_downsample_silu(&x, &w, &bias)?.is_none());
+    let expected_all = x.conv2d_with(&w, Some(&bias), &p)?.silu()?.to_vec::<f32>()?;
+    let actual_all = x.conv2d_act(&w, Some(&bias), &p, Some(UnaryOp::Silu))?.to_vec::<f32>()?;
+    assert!(actual_all.iter().zip(&expected_all).all(|(a, e)| (a - e).abs() <= 3e-5 + 1e-5 * e.abs()));
+    Ok(())
+}
+
+#[test]
+fn batched_and_cat_automatic_dispatch_match_direct_conv() -> Result<()> {
+    if !has_avx2_fma() {
+        return Ok(());
+    }
+    let _ng = no_grad();
+    let mut rng = Rng::seed(2317);
+    let p = Conv2dParams { stride: [2; 2], padding: [1; 2], ..Default::default() };
+
+    // N = 2 batched automatic dispatch via `conv2d_act`.
+    let x2 = Tensor::randn([2, 64, 80, 80], 0., 0.5, &mut rng);
+    let w2 = Tensor::randn([64, 64, 3, 3], 0., 0.03, &mut rng);
+    let b2 = Tensor::randn([64], 0., 0.2, &mut rng);
+    let direct2 = x2.conv2d_with(&w2, Some(&b2), &p)?.silu()?.to_vec::<f32>()?;
+    let auto2 = x2.conv2d_act(&w2, Some(&b2), &p, Some(UnaryOp::Silu))?.to_vec::<f32>()?;
+    assert_eq!(auto2.len(), direct2.len());
+    assert!(auto2.iter().zip(&direct2).all(|(a, e)| (a - e).abs() < 3e-5 + 1e-5 * e.abs()));
+
+    // Multi-input `conv2d_act_cat` automatic dispatch (both contiguous zero-copy and strided snapshot paths).
+    for strided in [false, true] {
+        let a = if strided {
+            Tensor::randn([2, 48, 80, 81], 0., 0.5, &mut rng).narrow(3, 1, 80)?
+        } else {
+            Tensor::randn([2, 48, 80, 80], 0., 0.5, &mut rng)
+        };
+        let b = Tensor::randn([2, 80, 80, 80], 0., 0.5, &mut rng);
+        let w = Tensor::randn([128, 128, 3, 3], 0., 0.025, &mut rng);
+        let bias = Tensor::randn([128], 0., 0.2, &mut rng);
+        let direct = Tensor::cat(&[&a, &b], 1)?.conv2d_with(&w, Some(&bias), &p)?.silu()?.to_vec::<f32>()?;
+        let auto =
+            Tensor::conv2d_act_cat(&[&a, &b], &w, Some(&bias), &p, Some(UnaryOp::Silu))?.to_vec::<f32>()?;
+        assert_eq!(auto.len(), direct.len());
+        assert!(auto.iter().zip(&direct).all(|(x, y)| (x - y).abs() < 3e-5 + 1e-5 * y.abs()));
+    }
+    Ok(())
+}

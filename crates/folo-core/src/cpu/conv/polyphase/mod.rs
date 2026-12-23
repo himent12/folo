@@ -7,36 +7,41 @@
 //! across. Each 2x2 tile then uses 25 channel dot products instead of 36.
 //! Only four filter entries per axis are distinct, so cache just 16 planes.
 
-use std::arch::x86_64::*;
-use std::ops::Range;
+mod kernel;
+
+use std::sync::RwLockReadGuard;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 
-use super::winograd::{TileBlock, Tiles, try_transform_weights_g};
-use super::{ConvGeom, ConvInput};
-use crate::cpu::elementwise::SendPtr;
-use crate::cpu::gemm::{KC, MR, NR, gemm_packed_a_strided_b_serial, with_scratch};
-use crate::cpu::{alloc_uninit, derived_key, f32s, has_avx2_fma, par_for, recycle, run_par, snapshot_into};
-use crate::ops::with_views_of;
-use crate::{CpuStorage, DType, Result, Storage, Tensor};
+use smallvec::SmallVec;
 
-const STAGES: usize = 25;
-const MAX_TILES: usize = 128;
-const MAX_CH: usize = 512;
+use super::winograd::{TileBlock, Tiles, try_transform_weights_g};
+use crate::backend::Conv2dParams;
+use crate::cpu::elementwise::SendPtr;
+use crate::cpu::gemm::{MR, NR, with_scratch};
+use crate::cpu::{alloc_uninit, derived_key, f32s, has_avx2_fma, par_for, recycle, run_par, snapshot_into};
+use crate::ops::with_views_dyn;
+use crate::storage::StorageCell;
+use crate::{CpuStorage, DType, Layout, Result, Storage, Tensor};
+use kernel::Direct;
+
+pub(super) const STAGES: usize = 25;
+pub(super) const MAX_TILES: usize = 128;
+pub(super) const MAX_CH: usize = 512;
 const M_SCRATCH_TARGET: usize = 1 << 17;
 const VALL_BUDGET_FLOATS: usize = 1 << 23;
 const _: () =
     assert!(NR.is_multiple_of(8) && MAX_TILES.is_multiple_of(NR) && super::winograd::SEG.is_multiple_of(8));
 
-pub(crate) const DERIVED_TAG: &str = "stride 2, 3x3, 16 filter planes";
+const DERIVED_TAG: &str = "stride 2, 3x3, 16 filter planes";
 
 /// Cached 16-plane polyphase filter transform plus per-`(o, c)` maximum magnitudes for cancellation screening.
-pub(crate) struct PolyphaseFilter {
-    packed: Vec<f32>,
+pub(super) struct PolyphaseFilter {
+    pub(super) packed: Vec<f32>,
     max_abs: Vec<f32>,
 }
 
 impl PolyphaseFilter {
-    pub(crate) fn new(w: &[f32], o: usize, c: usize) -> Option<Self> {
+    fn new(w: &[f32], o: usize, c: usize) -> Option<Self> {
         let packed = try_transform_weights_g::<4, 16>(w, o, c, true, |[a, b, d]| [a, b, a + d, d])?;
         let stride = o.div_ceil(MR) * MR * c;
         let mut max_abs = vec![0f32; stride];
@@ -67,69 +72,71 @@ impl PolyphaseFilter {
     }
 }
 
-/// Transform and pack `3×3` weights `[O, C, 3, 3]` into 16 polyphase filter planes (`None` if nonfinite).
-pub(crate) fn try_transform_polyphase(w: &[f32], o: usize, c: usize) -> Option<PolyphaseFilter> {
-    PolyphaseFilter::new(w, o, c)
-}
-
-/// Whether `g` is eligible for CPU AVX2+FMA polyphase stride-two `3×3` pad-1 SiLU inference.
-pub(crate) fn uses_polyphase(g: &ConvGeom) -> bool {
-    has_avx2_fma()
-        && !crate::is_grad_enabled()
-        && g.p.stride == [2, 2]
-        && g.p.padding == [1, 1]
-        && g.p.dilation == [1, 1]
-        && g.p.groups == 1
-        && g.kh == 3
-        && g.kw == 3
-        && (1..=MAX_CH).contains(&g.c)
-        && (1..=MAX_CH).contains(&g.o)
-        && g.h >= 4
-        && g.w >= 40
-        && g.h.is_multiple_of(4)
-        && g.w.is_multiple_of(4)
-        && g.h.checked_mul(g.w).is_some_and(|hw| {
-            hw.checked_mul(g.c.max(g.o)).is_some_and(|v| v <= isize::MAX as usize / size_of::<f32>())
-                && worth_transforming(g.c, g.o, hw, g.w)
-        })
-}
-
-/// Run polyphase stride-two `3×3` pad-1 SiLU forward for `g` into `out` (`[N, O, H/2, W/2]`).
-/// Returns `false` if any image trips the overflow/cancellation guard (caller must run direct conv).
-pub(crate) fn polyphase_forward(
-    x: ConvInput<'_>,
-    weights: &[f32],
-    filter: &PolyphaseFilter,
-    bias: &[f32],
-    out: &mut [f32],
-    g: &ConvGeom,
-) -> bool {
-    let grid = Grid { c: g.c, o: g.o, h: g.h, w: g.w };
-    let (hw, ohw) = (g.h * g.w, g.ohw());
-    for (img, out_img) in out.chunks_exact_mut(g.o * ohw).enumerate() {
-        let planes = x.planes(img, hw);
-        if !grid.compute(PlanesSrc::Slices(&planes), WeightsSrc::Slice(weights), filter, bias, out_img) {
-            return false;
-        }
-    }
-    true
+/// Contiguous per-image channel slice metadata for one input tensor.
+#[derive(Clone, Copy)]
+pub(super) struct LockedPart<'a> {
+    pub(super) x: &'a Tensor,
+    pub(super) offset: usize,
+    pub(super) img_stride: usize,
+    pub(super) c: usize,
+    pub(super) gen_id: u64,
 }
 
 /// Zero-copy or pre-materialized input planes for `Grid::compute`.
 ///
 /// The `Locked` variant holds NO `RwLockReadGuard` across Rayon fork/join points: each non-nested
-/// leaf task acquires a short-lived `cell().read()`, verifies the storage version, runs pure SIMD
-/// compute with zero Rayon calls, and drops the guard before returning.
+/// leaf task acquires non-blocking `try_read()` guards in strict pointer-address order, validates the
+/// write-invalidated generation marker (covering both `write()` and `write_unversioned()`), runs pure
+/// SIMD compute with zero Rayon calls, and drops the guards before returning.
 #[derive(Clone, Copy)]
-enum PlanesSrc<'a> {
+pub(super) enum PlanesSrc<'a> {
     Slices(&'a [&'a [f32]]),
-    Locked { x: &'a Tensor, start: usize, end: usize, ver: u64 },
+    Locked { parts: &'a [LockedPart<'a>], img: usize },
 }
 
 #[derive(Clone, Copy)]
-enum WeightsSrc<'a> {
+pub(super) enum WeightsSrc<'a> {
     Slice(&'a [f32]),
-    Locked { w: &'a Tensor, start: usize, end: usize, ver: u64 },
+    Locked { w: &'a Tensor, start: usize, end: usize, gen_id: u64 },
+}
+
+/// Acquire non-blocking deduplicated `try_read()` guards in strict cell-address order and validate every
+/// storage's write-invalidated generation marker before passing their `f32` slices to `f`.
+#[inline]
+pub(super) fn with_locked_cells<R>(
+    cells: &[(&StorageCell, u64)],
+    f: impl FnOnce(&[&[f32]]) -> Option<R>,
+) -> Option<R> {
+    let mut unique: SmallVec<[(&StorageCell, u64); 9]> = SmallVec::new();
+    for &(cell, gen_id) in cells {
+        if let Some(&(_, prev)) = unique.iter().find(|&&(u, _)| std::ptr::eq(u, cell)) {
+            if prev != gen_id {
+                return None;
+            }
+        } else {
+            unique.push((cell, gen_id));
+        }
+    }
+    unique.sort_unstable_by_key(|&(cell, _)| cell as *const StorageCell as usize);
+    let mut guards: SmallVec<[RwLockReadGuard<'_, Storage>; 9]> = SmallVec::with_capacity(unique.len());
+    for &(cell, gen_id) in &unique {
+        let g = cell.try_read()?;
+        if cell.write_generation() != gen_id {
+            return None;
+        }
+        guards.push(g);
+    }
+    let mut unique_slices: SmallVec<[&[f32]; 9]> = SmallVec::with_capacity(guards.len());
+    for g in &guards {
+        let Storage::Cpu(CpuStorage::F32(v)) = &**g else { return None };
+        unique_slices.push(v.as_slice());
+    }
+    let mut mapped: SmallVec<[&[f32]; 9]> = SmallVec::with_capacity(cells.len());
+    for &(cell, _) in cells {
+        let idx = unique.iter().position(|&(u, _)| std::ptr::eq(u, cell))?;
+        mapped.push(unique_slices[idx]);
+    }
+    f(&mapped)
 }
 
 impl PlanesSrc<'_> {
@@ -137,21 +144,286 @@ impl PlanesSrc<'_> {
     fn with_planes<R>(&self, c: usize, hw: usize, f: impl FnOnce(&[&[f32]]) -> R) -> Option<R> {
         match *self {
             Self::Slices(p) => Some(f(p)),
-            Self::Locked { x, start, end, ver } => {
-                let guard = x.cell().read();
-                if x.cell().version() != ver {
+            Self::Locked { parts, img } if parts.len() == 1 => {
+                let p = parts[0];
+                let guard = p.x.cell().try_read()?;
+                if p.x.cell().write_generation() != p.gen_id {
                     return None;
                 }
                 let Storage::Cpu(CpuStorage::F32(data)) = &*guard else { return None };
-                let slice = &data[start..end];
+                let start = p.offset.checked_add(img.checked_mul(p.img_stride)?)?;
+                let end = start.checked_add(p.c.checked_mul(hw)?)?;
+                let slice = data.get(start..end)?;
                 let mut planes: [&[f32]; MAX_CH] = [&[]; MAX_CH];
                 for (dst, ch) in planes[..c].iter_mut().zip(slice.chunks_exact(hw)) {
                     *dst = ch;
                 }
                 Some(f(&planes[..c]))
             }
+            Self::Locked { parts, img } => {
+                let mut cells: SmallVec<[(&StorageCell, u64); 8]> = SmallVec::with_capacity(parts.len());
+                for p in parts {
+                    cells.push((p.x.cell(), p.gen_id));
+                }
+                with_locked_cells(&cells, |slices| {
+                    let mut planes: [&[f32]; MAX_CH] = [&[]; MAX_CH];
+                    let mut ci = 0;
+                    for (p, &data) in parts.iter().zip(slices) {
+                        let start = p.offset.checked_add(img.checked_mul(p.img_stride)?)?;
+                        let end = start.checked_add(p.c.checked_mul(hw)?)?;
+                        let slice = data.get(start..end)?;
+                        for ch in slice.chunks_exact(hw) {
+                            planes[ci] = ch;
+                            ci += 1;
+                        }
+                    }
+                    debug_assert_eq!(ci, c);
+                    Some(f(&planes[..c]))
+                })
+            }
         }
     }
+}
+
+fn img_part_layout(t: &Tensor, hw: usize) -> Option<(usize, usize, usize)> {
+    let l = t.layout();
+    let s = l.strides();
+    let [n, c, h, w] = *t.dims() else { return None };
+    let ok = (w <= 1 || s[3] == 1) && (h <= 1 || s[2] == w) && (c <= 1 || s[1] == hw);
+    (ok && n > 0 && c > 0 && hw > 0).then(|| (l.offset(), if n <= 1 { c * hw } else { s[0] }, c))
+}
+
+/// Copy one strided `[N, C_i, H, W]` input into channel-concatenated `[N, C_total, H, W]` output serially.
+fn gather_part_into(src: &[f32], l: &Layout, c_off: usize, c_total: usize, hw: usize, out: &mut [f32]) {
+    let [n, ci, h, w] = *l.dims() else { unreachable!("checked 4-D") };
+    if ci == c_total && c_off == 0 {
+        snapshot_into(src, l, out);
+        return;
+    }
+    let s = l.strides();
+    let plan = crate::layout::RowPlan::new(&[ci, h, w], [&s[1..]], [0]);
+    for img in 0..n {
+        let base_in = l.offset() + img * s[0];
+        let base_out = (img * c_total + c_off) * hw;
+        plan.for_rows(0..plan.rows, |row_i, [off]| {
+            let dst = &mut out[base_out + row_i * plan.len..base_out + (row_i + 1) * plan.len];
+            let src_off = base_in + off;
+            if plan.inner[0] == 1 {
+                dst.copy_from_slice(&src[src_off..src_off + plan.len]);
+            } else {
+                for (j, v) in dst.iter_mut().enumerate() {
+                    *v = src[src_off + j * plan.inner[0]];
+                }
+            }
+        });
+    }
+}
+
+/// Lock-free automatic CPU inference polyphase dispatch for `conv2d_act` and `conv2d_act_cat`
+/// (stride-two `3×3`, padding `1`, dilation `1`, groups `1`, SiLU + bias). Releases all storage read
+/// guards before entering Rayon so no guard is ever held across parallel work.
+pub(crate) fn try_conv2d_act_cat_polyphase(
+    xs: &[&Tensor],
+    weight: &Tensor,
+    bias: &Tensor,
+    p: &Conv2dParams,
+) -> Result<Option<Tensor>> {
+    if !has_avx2_fma()
+        || crate::is_grad_enabled()
+        || xs.is_empty()
+        || p.stride != [2, 2]
+        || p.padding != [1, 1]
+        || p.dilation != [1, 1]
+        || p.groups != 1
+        || !weight.device().is_cpu()
+        || weight.dtype() != DType::F32
+        || !bias.device().is_cpu()
+        || bias.dtype() != DType::F32
+    {
+        return Ok(None);
+    }
+    let [o, cin, 3, 3] = *weight.dims() else { return Ok(None) };
+    let [n, _, h, w] = *xs[0].dims() else { return Ok(None) };
+    if n == 0 || bias.dims() != [o] {
+        return Ok(None);
+    }
+    let mut c = 0usize;
+    for &x in xs {
+        if !x.device().is_cpu() || x.dtype() != DType::F32 {
+            return Ok(None);
+        }
+        let [nx, cx, hx, wx] = *x.dims() else { return Ok(None) };
+        if (nx, hx, wx) != (n, h, w) || cx == 0 {
+            return Ok(None);
+        }
+        let Some(next) = c.checked_add(cx) else { return Ok(None) };
+        c = next;
+    }
+    if cin != c || !(1..=MAX_CH).contains(&c) || !(1..=MAX_CH).contains(&o) {
+        return Ok(None);
+    }
+    let Some(hw) = h.checked_mul(w) else { return Ok(None) };
+    if h < 4
+        || w < 40
+        || !h.is_multiple_of(4)
+        || !w.is_multiple_of(4)
+        || hw.checked_mul(c.max(o)).is_none_or(|v| v > isize::MAX as usize / size_of::<f32>())
+        || !worth_transforming(c, o, hw, w)
+    {
+        return Ok(None);
+    }
+    let Some(out_elems) = n.checked_mul(o).and_then(|v| v.checked_mul(hw / 4)) else {
+        return Ok(None);
+    };
+    let Some(in_elems) = n.checked_mul(c).and_then(|v| v.checked_mul(hw)) else {
+        return Ok(None);
+    };
+
+    // Decide zero-copy vs single-lock snapshot BEFORE taking any lock so every scratch/output buffer is
+    // allocated outside storage read guards (`snapshot.rs:29-32`).
+    let w_range = weight.layout().contiguous_range();
+    let mut part_layouts: SmallVec<[(usize, usize, usize); 8]> = SmallVec::with_capacity(xs.len());
+    if xs.len() <= 8 && w_range.is_some() {
+        for &x in xs {
+            if let Some(pl) = img_part_layout(x, hw) {
+                part_layouts.push(pl);
+            } else {
+                break;
+            }
+        }
+    }
+    let zero_copy = w_range.is_some() && part_layouts.len() == xs.len();
+
+    let mut out = alloc_uninit(out_elems);
+    let mut b_buf = alloc_uninit(o);
+    let mut a_buf = (!zero_copy).then(|| alloc_uninit(in_elems));
+    let mut f_buf = (!zero_copy).then(|| alloc_uninit(weight.numel()));
+
+    let mut ts: SmallVec<[&Tensor; 10]> = SmallVec::with_capacity(xs.len() + 2);
+    ts.extend_from_slice(xs);
+    ts.push(weight);
+    ts.push(bias);
+    let k = xs.len();
+
+    let snap_res = with_views_dyn(&ts, |vs| -> Result<_> {
+        const OP: &str = "downsample_silu";
+        let (xvs, wv, bv) = (&vs[..k], vs[k], vs[k + 1]);
+        let wt_data = f32s(&wv, OP)?;
+        let b_data = f32s(&bv, OP)?;
+        if zero_copy {
+            let wr = w_range.as_ref().unwrap();
+            let Some(wt_slice) = wt_data.get(wr.clone()) else {
+                return Ok((None, SmallVec::new(), 0u64));
+            };
+            for (xv, &(off, img_stride, cx)) in xvs.iter().zip(&part_layouts) {
+                let xd = f32s(xv, OP)?;
+                let last_start = off.checked_add((n - 1).checked_mul(img_stride).unwrap_or(usize::MAX));
+                let last_end = last_start.and_then(|s| s.checked_add(cx * hw));
+                if last_end.is_none_or(|e| e > xd.len()) {
+                    return Ok((None, SmallVec::new(), 0u64));
+                }
+            }
+            let filter =
+                wv.derived(derived_key(DERIVED_TAG, wv.layout), || PolyphaseFilter::new(wt_slice, o, c));
+            if filter.is_none() {
+                return Ok((None, SmallVec::new(), 0u64));
+            }
+            snapshot_into(b_data, bv.layout, &mut b_buf);
+            let mut x_gens: SmallVec<[u64; 8]> = SmallVec::with_capacity(k);
+            for &x in xs {
+                x_gens.push(x.cell().write_generation());
+            }
+            let w_gen = weight.cell().write_generation();
+            Ok((Some(filter), x_gens, w_gen))
+        } else {
+            let f_dst = f_buf.as_mut().unwrap();
+            let a_dst = a_buf.as_mut().unwrap();
+            snapshot_into(wt_data, wv.layout, f_dst);
+            let filter =
+                wv.derived(derived_key(DERIVED_TAG, wv.layout), || PolyphaseFilter::new(f_dst, o, c));
+            if filter.is_none() {
+                return Ok((None, SmallVec::new(), 0u64));
+            }
+            let mut c_off = 0usize;
+            for xv in xvs {
+                let xd = f32s(xv, OP)?;
+                gather_part_into(xd, xv.layout, c_off, c, hw, a_dst);
+                c_off += xv.shape().dims()[1];
+            }
+            snapshot_into(b_data, bv.layout, &mut b_buf);
+            Ok((Some(filter), SmallVec::new(), 0u64))
+        }
+    });
+
+    let cleanup = |a: Option<Vec<f32>>, f: Option<Vec<f32>>, b: Vec<f32>| {
+        if let Some(v) = a {
+            recycle(v);
+        }
+        if let Some(v) = f {
+            recycle(v);
+        }
+        recycle(b);
+    };
+
+    let (filter_opt, x_gens, w_gen) = match snap_res {
+        Ok(v) => v,
+        Err(err) => {
+            cleanup(a_buf, f_buf, b_buf);
+            recycle(out);
+            return Err(err);
+        }
+    };
+    let Some(u) = filter_opt.as_ref().and_then(|arc| (**arc).as_ref()) else {
+        cleanup(a_buf, f_buf, b_buf);
+        recycle(out);
+        return Ok(None);
+    };
+
+    let grid = Grid { c, o, h, w };
+    let ohw = hw / 4;
+    let mut ok = true;
+    if zero_copy {
+        let wr = w_range.unwrap();
+        let mut locked: SmallVec<[LockedPart<'_>; 8]> = SmallVec::with_capacity(k);
+        for ((&x, &(offset, img_stride, cx)), &gen_id) in xs.iter().zip(&part_layouts).zip(&x_gens) {
+            locked.push(LockedPart { x, offset, img_stride, c: cx, gen_id });
+        }
+        let w_src = WeightsSrc::Locked { w: weight, start: wr.start, end: wr.end, gen_id: w_gen };
+        for (img, out_img) in out.chunks_exact_mut(o * ohw).enumerate() {
+            if !grid.compute(PlanesSrc::Locked { parts: &locked, img }, w_src, u, &b_buf, out_img) {
+                ok = false;
+                break;
+            }
+        }
+        if ok
+            && (weight.cell().write_generation() != w_gen
+                || locked.iter().any(|p| p.x.cell().write_generation() != p.gen_id))
+        {
+            ok = false;
+        }
+    } else {
+        let a_slice = a_buf.as_deref().unwrap();
+        let f_slice = f_buf.as_deref().unwrap();
+        for (img, out_img) in out.chunks_exact_mut(o * ohw).enumerate() {
+            let img_slice = &a_slice[img * c * hw..(img + 1) * c * hw];
+            let mut planes: [&[f32]; MAX_CH] = [&[]; MAX_CH];
+            for (dst, ch) in planes[..c].iter_mut().zip(img_slice.chunks_exact(hw)) {
+                *dst = ch;
+            }
+            if !grid.compute(PlanesSrc::Slices(&planes[..c]), WeightsSrc::Slice(f_slice), u, &b_buf, out_img)
+            {
+                ok = false;
+                break;
+            }
+        }
+    }
+
+    cleanup(a_buf, f_buf, b_buf);
+    if !ok {
+        recycle(out);
+        return Ok(None);
+    }
+    Tensor::from_vec(out, [n, o, h / 2, w / 2]).map(Some)
 }
 
 /// Try a 3×3 stride-two SiLU convolution with one pixel of zero padding,
@@ -161,239 +433,21 @@ impl PlanesSrc<'_> {
 /// Callers must then run the ordinary convolution. The different summation
 /// order can cause small numerical differences.
 pub fn try_downsample_silu(x: &Tensor, weight: &Tensor, bias: &Tensor) -> Result<Option<Tensor>> {
-    let ts = [x, weight, bias];
-    if !has_avx2_fma()
-        || crate::is_grad_enabled()
-        || ts.iter().any(|t| !t.device().is_cpu() || t.dtype() != DType::F32)
-    {
+    if !matches!(x.dims(), [1, _, _, _]) {
         return Ok(None);
     }
-    let ([1, c, h, w], [o, cin, 3, 3]) = (x.dims(), weight.dims()) else { return Ok(None) };
-    let (c, h, w, o) = (*c, *h, *w, *o);
-    let Some(hw) = h.checked_mul(w) else { return Ok(None) };
-    if *cin != c
-        || bias.dims() != [o]
-        || !(1..=MAX_CH).contains(&c)
-        || !(1..=MAX_CH).contains(&o)
-        || h < 4
-        || w < 40
-        || !h.is_multiple_of(4)
-        || !w.is_multiple_of(4)
-        || hw.checked_mul(c.max(o)).is_none_or(|v| v > isize::MAX as usize / size_of::<f32>())
-        || !worth_transforming(c, o, hw, w)
-    {
-        return Ok(None);
-    }
-    // Allocate output and small bias buffer before taking any storage read guard (even poisoned pool
-    // fills can enter Rayon). Contiguous `x`/`weight` run zero-copy via per-leaf guards; non-contiguous
-    // views fall back to lock-free snapshots.
-    let mut b_buf = alloc_uninit(o);
-    let mut out = alloc_uninit(o * (hw / 4));
-    let (filter, x_range, w_range, x_ver, w_ver) = with_views_of(ts, |[input, wt, b]| -> Result<_> {
-        const OP: &str = "downsample_silu";
-        let x_range = input.layout.contiguous_range();
-        let w_range = wt.layout.contiguous_range();
-        let wt_data = f32s(&wt, OP)?;
-        let filter = wt.derived(derived_key(DERIVED_TAG, wt.layout), || match w_range.clone() {
-            Some(r) => PolyphaseFilter::new(&wt_data[r], o, c),
-            None => {
-                let mut tmp = vec![0f32; wt.layout.numel()];
-                snapshot_into(wt_data, wt.layout, &mut tmp);
-                PolyphaseFilter::new(&tmp, o, c)
-            }
-        });
-        if filter.is_some() {
-            snapshot_into(f32s(&b, OP)?, b.layout, &mut b_buf);
-        }
-        Ok((filter, x_range, w_range, x.cell().version(), weight.cell().version()))
-    })?;
-    let Some(u) = filter.as_ref() else {
-        recycle(b_buf);
-        recycle(out);
-        return Ok(None);
-    };
-    let grid = Grid { c, o, h, w };
-    let ok = if let (Some(xr), Some(wr)) = (x_range, w_range) {
-        grid.compute(
-            PlanesSrc::Locked { x, start: xr.start, end: xr.end, ver: x_ver },
-            WeightsSrc::Locked { w: weight, start: wr.start, end: wr.end, ver: w_ver },
-            u,
-            &b_buf,
-            &mut out,
-        )
-    } else {
-        let mut a_buf = alloc_uninit(x.numel());
-        let mut f_buf = alloc_uninit(weight.numel());
-        with_views_of([x, weight], |[input, wt]| -> Result<()> {
-            const OP: &str = "downsample_silu";
-            snapshot_into(f32s(&input, OP)?, input.layout, &mut a_buf);
-            snapshot_into(f32s(&wt, OP)?, wt.layout, &mut f_buf);
-            Ok(())
-        })?;
-        let planes: Vec<&[f32]> = a_buf.chunks_exact(hw).collect();
-        let ok = grid.compute(PlanesSrc::Slices(&planes), WeightsSrc::Slice(&f_buf), u, &b_buf, &mut out);
-        recycle(a_buf);
-        recycle(f_buf);
-        ok
-    };
-    recycle(b_buf);
-    if !ok {
-        recycle(out);
-        return Ok(None);
-    }
-    Tensor::from_vec(out, [1, o, h / 2, w / 2]).map(Some)
+    let p = Conv2dParams { stride: [2, 2], padding: [1, 1], dilation: [1, 1], groups: 1 };
+    try_conv2d_act_cat_polyphase(&[x], weight, bias, &p)
 }
 
-struct Grid {
-    c: usize,
-    o: usize,
-    h: usize,
-    w: usize,
-}
-
-// When a shared product grows across many aligned channels, even
-// moderate individual terms can round in the same direction. Recompute
-// the affected 2x2 outputs in ordinary tap order using KC-blocked FMA
-// summation matching `gemm_rows`. Cap the work per grid.
-// The total number of suspect tiles, not which worker saw them, decides
-// whether to use the ordinary convolution for the whole grid.
-struct Direct<'a> {
-    grid: &'a Grid,
-    planes: PlanesSrc<'a>,
-    weights: WeightsSrc<'a>,
-    count: AtomicUsize,
-    limit: usize,
-}
-
-impl Direct<'_> {
-    #[cold]
-    fn tile(&self, o: usize, t: usize, bias: f32) -> Option<[f32; 4]> {
-        let (c, hw) = (self.grid.c, self.grid.h * self.grid.w);
-        match (self.planes, self.weights) {
-            (PlanesSrc::Slices(p), WeightsSrc::Slice(w)) => {
-                // SAFETY: `Direct::tile` is only called from AVX2+FMA `Grid::output`.
-                Some(unsafe { self.tile_slices(p, w, o, t, bias) })
-            }
-            (
-                PlanesSrc::Locked { x, start: xs, end: xe, ver: xv },
-                WeightsSrc::Locked { w, start: ws, end: we, ver: wv },
-            ) => {
-                let compute = |xd: &[f32], wd: &[f32]| -> [f32; 4] {
-                    let mut planes: [&[f32]; MAX_CH] = [&[]; MAX_CH];
-                    for (dst, ch) in planes[..c].iter_mut().zip(xd[xs..xe].chunks_exact(hw)) {
-                        *dst = ch;
-                    }
-                    // SAFETY: `Direct::tile` is only called from AVX2+FMA `Grid::output`.
-                    unsafe { self.tile_slices(&planes[..c], &wd[ws..we], o, t, bias) }
-                };
-                if std::ptr::eq(x.cell(), w.cell()) {
-                    let g = x.cell().read();
-                    if x.cell().version() != xv || w.cell().version() != wv {
-                        return None;
-                    }
-                    let Storage::Cpu(CpuStorage::F32(d)) = &*g else { return None };
-                    return Some(compute(d, d));
-                }
-                // Acquire distinct cells in strict pointer-address order to avoid any lock-order cycle.
-                let x_first = (x.cell() as *const _ as usize) < (w.cell() as *const _ as usize);
-                let (gx, gw) = if x_first {
-                    let gx = x.cell().read();
-                    let gw = w.cell().read();
-                    (gx, gw)
-                } else {
-                    let gw = w.cell().read();
-                    let gx = x.cell().read();
-                    (gx, gw)
-                };
-                if x.cell().version() != xv || w.cell().version() != wv {
-                    return None;
-                }
-                let (Storage::Cpu(CpuStorage::F32(xd)), Storage::Cpu(CpuStorage::F32(wd))) = (&*gx, &*gw)
-                else {
-                    return None;
-                };
-                Some(compute(xd, wd))
-            }
-            _ => unreachable!("planes and weights sources are always paired"),
-        }
-    }
-
-    #[cold]
-    #[target_feature(enable = "avx2,fma")]
-    unsafe fn tile_slices(
-        &self,
-        planes: &[&[f32]],
-        weights: &[f32],
-        o: usize,
-        t: usize,
-        bias: f32,
-    ) -> [f32; 4] {
-        let Grid { c, h, w, .. } = *self.grid;
-        let (y, x) = (t / (w / 4) * 4, t % (w / 4) * 4);
-        let k_total = c * 9;
-        let weights = &weights[o * k_total..(o + 1) * k_total];
-        let mut z = [0.0f32; 4];
-        let mut kb = 0;
-        while kb < k_total {
-            let ke = (kb + KC).min(k_total);
-            let mut part = [0.0f32; 4];
-            for (off, &g) in weights[kb..ke].iter().enumerate() {
-                let i = kb + off;
-                let (row, col) = (y + i % 9 / 3, x + i % 3);
-                let plane = planes[i / 9];
-                for (j, sum) in part.iter_mut().enumerate() {
-                    let (r, k) = (row + j / 2 * 2, col + j % 2 * 2);
-                    if r != 0 && r <= h && k != 0 && k <= w {
-                        *sum = g.mul_add(plane[(r - 1) * w + k - 1], *sum);
-                    }
-                }
-            }
-            if kb == 0 {
-                z = part;
-            } else {
-                for j in 0..4 {
-                    z[j] += part[j];
-                }
-            }
-            kb = ke;
-        }
-        let v = _mm256_setr_ps(z[0], z[1], z[2], z[3], 0., 0., 0., 0.);
-        let s = crate::cpu::elementwise::silu8(_mm256_add_ps(v, _mm256_set1_ps(bias)));
-        // SAFETY: z has exactly four f32 elements.
-        unsafe { _mm_storeu_ps(z.as_mut_ptr(), _mm256_castps256_ps128(s)) };
-        z
-    }
+pub(super) struct Grid {
+    pub(super) c: usize,
+    pub(super) o: usize,
+    pub(super) h: usize,
+    pub(super) w: usize,
 }
 
 impl Grid {
-    #[inline]
-    fn run_gemms(
-        &self,
-        filter: &PolyphaseFilter,
-        v: &[f32],
-        o_range: Range<usize>,
-        tb: usize,
-        m: &mut [f32],
-    ) {
-        let (o0, o1) = (o_range.start, o_range.end);
-        let (c, mo, pm) = (self.c, o1 - o0, self.o.div_ceil(MR));
-        debug_assert!(o0.is_multiple_of(MR));
-        let (p0, p1) = (o0 / MR, o1.div_ceil(MR));
-        let us = pm * MR * c;
-        let vs = plane_stride(c, tb);
-        let ms = plane_stride(mo, tb);
-        for xi in 0..STAGES {
-            // g1 occurs twice on each axis. Do not duplicate the
-            // corresponding filter panels or merge the distinct inputs.
-            const MAP: [usize; 5] = [0, 1, 2, 1, 3];
-            let ui = 4 * MAP[xi / 5] + MAP[xi % 5];
-            let a = &filter.packed[ui * us + p0 * MR * c..ui * us + p1 * MR * c];
-            let b = &v[xi * vs..xi * vs + c * tb];
-            let dst = &mut m[xi * ms..xi * ms + mo * tb];
-            gemm_packed_a_strided_b_serial(mo, tb, c, a, b, tb, dst, tb);
-        }
-    }
-
     fn compute(
         &self,
         planes: PlanesSrc<'_>,
@@ -585,239 +639,11 @@ impl Grid {
         }
         !failed.load(Ordering::Relaxed) && filter.in_range(&peak_vals[..c])
     }
-
-    // SAFETY: AVX2/FMA available, `planes` holds `self.c` contiguous `H×W` slices, and `v` holds all
-    // STAGES planes of this padded block with disjoint ownership of rows `c_range` inside each plane.
-    #[target_feature(enable = "avx2,fma")]
-    unsafe fn input(
-        &self,
-        planes: &[&[f32]],
-        c_range: Range<usize>,
-        blk: TileBlock<'_>,
-        v: *mut f32,
-        peaks: &[AtomicU32; MAX_CH],
-    ) {
-        let (tb, w, tw) = (blk.tb, self.w, self.w / 4);
-        let stride = plane_stride(self.c, tb);
-        let zero = _mm256_setzero_ps();
-        let order = _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7);
-        // Shuffles gather tiles [0,2,4,6,1,3,5,7]. On full eight-tile
-        // runs leave this order in GEMM and deinterleave the two outputs
-        // once. Rows with a tail need contiguous lanes for masked stores.
-        let grouped = tw.is_multiple_of(8);
-        let lanes = |v| if grouped { v } else { _mm256_permutevar8x32_ps(v, order) };
-        let prev = if grouped {
-            _mm256_setr_epi32(0, 4, 5, 6, 0, 1, 2, 3)
-        } else {
-            _mm256_setr_epi32(0, 0, 4, 1, 5, 2, 6, 3)
-        };
-        for c in c_range {
-            let x = planes[c];
-            let mut peak = zero;
-            for (ty, tx, n, pos) in blk.segments(tw) {
-                for k in (0..n).step_by(8) {
-                    let len = (n - k).min(8);
-                    debug_assert!(len == 8 || !grouped);
-                    let col = (tx + k) * 4;
-                    let mut rows = [[zero; 5]; 5];
-                    for (j, row) in rows.iter_mut().enumerate() {
-                        let y = ty * 4 + j;
-                        if y == 0 {
-                            continue;
-                        }
-                        let start = (y - 1) * w + col;
-                        let mut tail = [0.; 32];
-                        let src = if len == 8 {
-                            &x[start..start + 32]
-                        } else {
-                            tail[..len * 4].copy_from_slice(&x[start..start + len * 4]);
-                            &tail
-                        };
-                        // SAFETY: the input run or zero-extended tail contains 32 floats.
-                        let [a, b, c_v, d] =
-                            std::array::from_fn(|i| unsafe { _mm256_loadu_ps(src.as_ptr().add(8 * i)) });
-                        // Gather four phases. The last phase of the previous
-                        // tile supplies the fifth input, or zero in column 0.
-                        let ab0 = _mm256_shuffle_ps::<0x44>(a, b);
-                        let ab1 = _mm256_shuffle_ps::<0xee>(a, b);
-                        let cd0 = _mm256_shuffle_ps::<0x44>(c_v, d);
-                        let cd1 = _mm256_shuffle_ps::<0xee>(c_v, d);
-                        let d1 = lanes(_mm256_shuffle_ps::<0x88>(ab0, cd0));
-                        let d2 = lanes(_mm256_shuffle_ps::<0xdd>(ab0, cd0));
-                        let d3 = lanes(_mm256_shuffle_ps::<0x88>(ab1, cd1));
-                        let right = _mm256_shuffle_ps::<0xdd>(ab1, cd1);
-                        let d4 = lanes(right);
-                        let left = if col == 0 { 0. } else { x[start - 1] };
-                        let d0 =
-                            _mm256_blend_ps::<1>(_mm256_permutevar8x32_ps(right, prev), _mm256_set1_ps(left));
-                        *row = [_mm256_sub_ps(d0, d2), d1, d2, d3, _mm256_sub_ps(d4, d2)];
-                    }
-                    let mask = _mm256_cmpgt_epi32(
-                        _mm256_set1_epi32(len as i32),
-                        _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7),
-                    );
-                    for i in 0..5 {
-                        let mid = rows[2][i];
-                        let col_v = [
-                            _mm256_sub_ps(rows[0][i], mid),
-                            rows[1][i],
-                            mid,
-                            rows[3][i],
-                            _mm256_sub_ps(rows[4][i], mid),
-                        ];
-                        for (j, val) in col_v.into_iter().enumerate() {
-                            let mag = _mm256_andnot_ps(_mm256_set1_ps(-0.0), val);
-                            // An inactive lane can still contain a left halo.
-                            let mag =
-                                if len == 8 { mag } else { _mm256_and_ps(mag, _mm256_castsi256_ps(mask)) };
-                            peak = _mm256_max_ps(peak, mag);
-                            let offset = (j * 5 + i) * stride + c * tb + pos + k;
-                            // SAFETY: each V row owns tb floats, pos+k+len <= blk.n() <= tb.
-                            // Only the active prefix of a short segment is written.
-                            unsafe {
-                                let ptr = v.add(offset);
-                                if len == 8 {
-                                    _mm256_storeu_ps(ptr, val)
-                                } else {
-                                    _mm256_maskstore_ps(ptr, mask, val)
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            let mut lane_peaks = [0f32; 8];
-            // SAFETY: lane_peaks has exactly eight elements.
-            unsafe { _mm256_storeu_ps(lane_peaks.as_mut_ptr(), peak) };
-            // Nonnegative float bits order like unsigned integers. Workers
-            // join before the peaks are consumed. Only write on a new high.
-            let bits = lane_peaks.into_iter().fold(0., f32::max).to_bits();
-            if bits > peaks[c].load(Ordering::Relaxed) {
-                peaks[c].fetch_max(bits, Ordering::Relaxed);
-            }
-            if blk.n() < tb {
-                let tail_n = tb - blk.n();
-                for j in 0..STAGES {
-                    let base = j * stride + c * tb + blk.n();
-                    // SAFETY: `c` is owned exclusively by this task and `base + tail_n <= STAGES * stride`.
-                    unsafe { std::slice::from_raw_parts_mut(v.add(base), tail_n).fill(0.) };
-                }
-            }
-        }
-    }
-
-    // SAFETY: AVX2/FMA available, `m` contains all STAGES planes of this padded block for output channels
-    // `o0..o0 + bias.len()`. Only this worker writes its 2×2 tiles of those channels in `out`.
-    #[target_feature(enable = "avx2,fma")]
-    unsafe fn output(
-        &self,
-        m: &[f32],
-        bias: &[f32],
-        o0: usize,
-        blk: TileBlock<'_>,
-        out: *mut f32,
-        direct: &Direct<'_>,
-    ) -> bool {
-        let (tb, tw, ow, oh) = (blk.tb, self.w / 4, self.w / 2, self.h / 2);
-        let mo = bias.len();
-        let stride = plane_stride(mo, tb);
-        let mut nonfinite = _mm256_setzero_si256();
-        let exponent = _mm256_set1_epi32(0x7f800000);
-        // For an aligned channel dot of magnitude M the linear prefix
-        // estimate for accumulated roundoff is u M (C+1)/2.
-        let cutoff = _mm256_set1_ps(3e-5 * 4. / (f32::EPSILON * (self.c + 1) as f32));
-        let mut buf = [0f32; 4 * MAX_TILES];
-        for (lo, &b) in bias.iter().enumerate() {
-            let oc = o0 + lo;
-            let bv = _mm256_set1_ps(b);
-            for k in (0..tb).step_by(8) {
-                let load = |r: usize, c: usize| {
-                    let off = (r * 5 + c) * stride + lo * tb + k;
-                    // SAFETY: the last eight-lane load ends at tb, a multiple of NR.
-                    unsafe { _mm256_loadu_ps(m.as_ptr().add(off)) }
-                };
-                // Only the middle row or column of products is shared.
-                let mut peak = _mm256_setzero_ps();
-                for i in 0..5 {
-                    let magnitude = |x| _mm256_andnot_ps(_mm256_set1_ps(-0.), x);
-                    peak = _mm256_max_ps(peak, magnitude(load(i, 2)));
-                    if i != 2 {
-                        peak = _mm256_max_ps(peak, magnitude(load(2, i)));
-                    }
-                }
-                let pairs: [[__m256; 2]; 5] = std::array::from_fn(|i| {
-                    let mid = load(i, 2);
-                    [
-                        _mm256_add_ps(mid, _mm256_add_ps(load(i, 0), load(i, 1))),
-                        _mm256_add_ps(mid, _mm256_add_ps(load(i, 3), load(i, 4))),
-                    ]
-                });
-                for j in 0..2 {
-                    let mut finish = |col: usize| {
-                        let sides = _mm256_add_ps(pairs[j * 3][col], pairs[j * 3 + 1][col]);
-                        let z = _mm256_add_ps(_mm256_add_ps(pairs[2][col], sides), bv);
-                        // Test before SiLU. A finite input difference or partial
-                        // product can overflow even with finite cached filters.
-                        let bits = _mm256_and_si256(_mm256_castps_si256(z), exponent);
-                        nonfinite = _mm256_or_si256(nonfinite, _mm256_cmpeq_epi32(bits, exponent));
-                        crate::cpu::elementwise::silu8(z)
-                    };
-                    let (a, b_v) = (finish(0), finish(1));
-                    let (lo_v, hi_v) = (_mm256_unpacklo_ps(a, b_v), _mm256_unpackhi_ps(a, b_v));
-                    let (first, second) = if tw.is_multiple_of(8) {
-                        // Swap the middle two output pairs in each register.
-                        let swap = |v| _mm256_castpd_ps(_mm256_permute4x64_pd::<0xd8>(_mm256_castps_pd(v)));
-                        (swap(lo_v), swap(hi_v))
-                    } else {
-                        (
-                            _mm256_permute2f128_ps::<0x20>(lo_v, hi_v),
-                            _mm256_permute2f128_ps::<0x31>(lo_v, hi_v),
-                        )
-                    };
-                    // SAFETY: row j holds 2*tb floats. k+8 <= tb <= MAX_TILES.
-                    unsafe {
-                        let dst = buf.as_mut_ptr().add(j * 2 * tb + 2 * k);
-                        _mm256_storeu_ps(dst, first);
-                        _mm256_storeu_ps(dst.add(8), second);
-                    }
-                }
-                let mut mask = _mm256_movemask_ps(_mm256_cmp_ps::<_CMP_GT_OQ>(peak, cutoff)) as u32;
-                if mask != 0 {
-                    let hits = mask.count_ones() as usize;
-                    if direct.count.fetch_add(hits, Ordering::Relaxed) + hits > direct.limit {
-                        return false;
-                    }
-                    while mask != 0 {
-                        let lane = mask.trailing_zeros() as usize;
-                        mask &= mask - 1;
-                        let pos = k + if tw.is_multiple_of(8) { lane % 4 * 2 + lane / 4 } else { lane };
-                        if pos < blk.n() {
-                            let Some(z) = direct.tile(oc, blk.t0 + pos, b) else {
-                                return false;
-                            };
-                            buf[2 * pos..2 * pos + 2].copy_from_slice(&z[..2]);
-                            buf[2 * (tb + pos)..2 * (tb + pos) + 2].copy_from_slice(&z[2..]);
-                        }
-                    }
-                }
-            }
-            for (ty, tx, n, pos) in blk.segments(tw) {
-                // SAFETY: pos+n <= tb, 2*ty+1 < oh and 2*(tx+n) <= ow.
-                // Each segment corresponds to a distinct span of both rows.
-                unsafe {
-                    let dst = out.add((oc * oh + 2 * ty) * ow + 2 * tx);
-                    dst.copy_from_nonoverlapping(buf.as_ptr().add(pos * 2), n * 2);
-                    dst.add(ow).copy_from_nonoverlapping(buf.as_ptr().add((pos + tb) * 2), n * 2);
-                }
-            }
-        }
-        _mm256_movemask_epi8(nonfinite) == 0
-    }
 }
 
 // Offset adjacent transform planes by one cache line, avoiding the
 // power-of-two strides that otherwise map 25 streams to the same sets.
-fn plane_stride(channels: usize, tb: usize) -> usize {
+pub(super) fn plane_stride(channels: usize, tb: usize) -> usize {
     channels * tb + 16
 }
 

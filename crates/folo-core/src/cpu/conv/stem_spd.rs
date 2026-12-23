@@ -15,7 +15,7 @@ use super::with_tls_scratch;
 use crate::cpu::elementwise::{SendPtr, silu_epilogue_scalar};
 #[cfg(target_arch = "x86_64")]
 use crate::cpu::has_avx2_fma;
-use crate::cpu::{alloc_uninit, contiguous_f32, f32s, recycle, run_par, snapshot_into};
+use crate::cpu::{alloc_uninit, f32s, recycle, run_par, snapshot_into};
 use crate::ops::with_views_of;
 use crate::{DType, Result, Tensor};
 
@@ -65,42 +65,106 @@ pub fn try_stem_spd12_silu(x: &Tensor, weight: &Tensor, bias: Option<&Tensor>) -
 
     let threads = rayon::current_num_threads().max(1);
     let parallel = threads > 1 && out_elems.saturating_mul(24) >= STEM_PAR_FLOPS;
-    // Allocate output before acquiring any storage read guard so even a poisoned pool fill cannot enter
-    // Rayon while holding a read lock (`snapshot.rs:29-32`).
+    let x_contig = x.layout().contiguous_range();
+    let w_contig = weight.layout().contiguous_range();
+    let b_contig = bias.and_then(|t| t.layout().contiguous_range());
+    // Allocate output (and any strided scratch buffers) before acquiring storage read guards so even a
+    // poisoned pool fill cannot enter Rayon while holding a read lock (`snapshot.rs:29-32`).
     let mut out = alloc_uninit(out_elems);
     if !parallel {
-        with_views_of(inputs, |[xv, wv, bv]| -> Result<()> {
+        let mut x_tmp = x_contig.is_none().then(|| alloc_uninit(x.numel()));
+        let mut w_tmp = w_contig.is_none().then(|| alloc_uninit(weight.numel()));
+        let mut b_tmp = (bias.is_some() && b_contig.is_none()).then(|| alloc_uninit(o));
+        let res = with_views_of(inputs, |[xv, wv, bv]| -> Result<()> {
             const OP: &str = "stem_spd12_silu";
-            let xd = contiguous_f32(&xv, OP)?;
-            let wd = contiguous_f32(&wv, OP)?;
-            let bd = bias.is_some().then(|| contiguous_f32(&bv, OP)).transpose()?;
-            run_stem_spd12_slice(&xd, &wd, bd.as_deref(), &mut out, b, o, oh, ow, false, 1);
+            let xd = match (&x_contig, &mut x_tmp) {
+                (Some(r), _) => &f32s(&xv, OP)?[r.clone()],
+                (None, Some(buf)) => {
+                    snapshot_into(f32s(&xv, OP)?, xv.layout, buf);
+                    buf.as_slice()
+                }
+                _ => unreachable!(),
+            };
+            let wd = match (&w_contig, &mut w_tmp) {
+                (Some(r), _) => &f32s(&wv, OP)?[r.clone()],
+                (None, Some(buf)) => {
+                    snapshot_into(f32s(&wv, OP)?, wv.layout, buf);
+                    buf.as_slice()
+                }
+                _ => unreachable!(),
+            };
+            let bd = if bias.is_some() {
+                Some(match (&b_contig, &mut b_tmp) {
+                    (Some(r), _) => &f32s(&bv, OP)?[r.clone()],
+                    (None, Some(buf)) => {
+                        snapshot_into(f32s(&bv, OP)?, bv.layout, buf);
+                        buf.as_slice()
+                    }
+                    _ => unreachable!(),
+                })
+            } else {
+                None
+            };
+            run_stem_spd12_slice(xd, wd, bd, &mut out, b, o, oh, ow, false, 1);
             Ok(())
-        })?;
+        });
+        if let Some(buf) = x_tmp {
+            recycle(buf);
+        }
+        if let Some(buf) = w_tmp {
+            recycle(buf);
+        }
+        if let Some(buf) = b_tmp {
+            recycle(buf);
+        }
+        if let Err(err) = res {
+            recycle(out);
+            return Err(err);
+        }
         return Tensor::from_vec(out, [b, o, oh, ow]).map(Some);
     }
 
     // Snapshot the tiny weight (`O * 12`) and optional bias (`O`) serially before entering Rayon.
     let mut w_snap = alloc_uninit(weight.numel());
     let mut b_snap = bias.map(|_| alloc_uninit(o));
-    let x_contig = x.layout().contiguous_range();
     if let Some(x_range) = x_contig {
         // Zero-copy parallel path for contiguous `x`: NO `RwLockReadGuard` is held across Rayon.
-        // Each non-blocking leaf worker band takes a short-lived read lock on `x`, checks `version`
-        // against torn concurrent writes, processes its rows directly from `x`, and drops the guard.
-        let x_ver = x.cell().version();
-        with_views_of([weight, bias.unwrap_or(weight)], |[wv, bv]| -> Result<()> {
+        // Lock `x` together with `weight`/`bias` once to validate `x` and capture its write-invalidated
+        // generation marker; each non-blocking leaf worker band uses `try_read()` and re-validates that
+        // generation marker against concurrent `write()` and `write_unversioned()` mutations.
+        let x_gen_res = with_views_of(inputs, |[xv, wv, bv]| -> Result<Option<u64>> {
             const OP: &str = "stem_spd12_silu";
+            if f32s(&xv, OP)?.get(x_range.clone()).is_none() {
+                return Ok(None);
+            }
             snapshot_into(f32s(&wv, OP)?, wv.layout, &mut w_snap);
             if let Some(bd) = &mut b_snap {
                 snapshot_into(f32s(&bv, OP)?, bv.layout, bd);
             }
-            Ok(())
-        })?;
+            Ok(Some(x.cell().write_generation()))
+        });
+        let Some(x_gen) = (match x_gen_res {
+            Ok(g) => g,
+            Err(err) => {
+                recycle(w_snap);
+                if let Some(bd) = b_snap {
+                    recycle(bd);
+                }
+                recycle(out);
+                return Err(err);
+            }
+        }) else {
+            recycle(w_snap);
+            if let Some(bd) = b_snap {
+                recycle(bd);
+            }
+            recycle(out);
+            return Ok(None);
+        };
         let ok = run_stem_spd12_zero_copy(
             x,
             x_range,
-            x_ver,
+            x_gen,
             &w_snap,
             b_snap.as_deref(),
             &mut out,
@@ -145,7 +209,7 @@ pub fn try_stem_spd12_silu(x: &Tensor, weight: &Tensor, bias: Option<&Tensor>) -
 fn run_stem_spd12_zero_copy(
     x: &Tensor,
     x_range: std::ops::Range<usize>,
-    x_ver: u64,
+    x_gen: u64,
     wt: &[f32],
     bias: Option<&[f32]>,
     out: &mut [f32],
@@ -168,9 +232,12 @@ fn run_stem_spd12_zero_copy(
         }
         let optr = &optr;
         let (r0, r1) = (t * band, ((t + 1) * band).min(rows));
-        // Leaf task: acquires `x`'s read guard strictly for non-blocking SIMD work and drops it before returning.
-        let guard = x.cell().read();
-        if x.cell().version() != x_ver {
+        // Non-blocking leaf guard: declines immediately on writer contention or generation change.
+        let Some(guard) = x.cell().try_read() else {
+            raced.store(true, Ordering::Relaxed);
+            return;
+        };
+        if x.cell().write_generation() != x_gen {
             raced.store(true, Ordering::Relaxed);
             return;
         }
@@ -193,7 +260,7 @@ fn run_stem_spd12_zero_copy(
             }
         });
     });
-    !raced.load(Ordering::Relaxed) && x.cell().version() == x_ver
+    !raced.load(Ordering::Relaxed) && x.cell().write_generation() == x_gen
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -306,14 +373,7 @@ unsafe fn stem_spd12_row_scalar(
             for (i, d) in dst.iter_mut().enumerate() {
                 let mut acc = 0.0f32;
                 for k in 0..12 {
-                    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-                    {
-                        acc += wrow[k] * tile[k * strip + i];
-                    }
-                    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
-                    {
-                        acc = wrow[k].mul_add(tile[k * strip + i], acc);
-                    }
+                    acc += wrow[k] * tile[k * strip + i];
                 }
                 if has_bias {
                     acc += bv;
@@ -475,6 +535,7 @@ mod tests {
             (1, 32, 640, 640),
             (1, 32, 384, 640),
             (1, 16, 192, 320),
+            (1, 16, 4, 1060),
             (4, 32, 64, 96),
             (2, 19, 34, 50),
             (1, 7, 14, 18),
@@ -558,6 +619,61 @@ mod tests {
         crate::cpu::poison_uninit(false);
         let got = got?.expect("poisoned stem").to_vec::<f32>()?;
         assert!(got.iter().zip(&want).all(|(a, b)| (a - b).abs() <= 1e-5));
+
+        // Verify batch-offset contiguous slice (`narrow(0, 1, 1)`) matches reference across 1t/4t.
+        let x_off = x.narrow(0, 1, 1)?;
+        let want_off =
+            x_off.space_to_depth_2x2()?.conv2d_act(&w, Some(&b), &p, Some(UnaryOp::Silu))?.to_vec::<f32>()?;
+        for threads in [1, 4] {
+            let got_off =
+                rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap().install(|| {
+                    let _ng = no_grad();
+                    try_stem_spd12_silu(&x_off, &w, Some(&b))?.expect("offset stem").to_vec::<f32>()
+                })?;
+            assert!(got_off.iter().zip(&want_off).all(|(a, b)| (a - b).abs() <= 1e-5));
+        }
         Ok(())
+    }
+
+    #[test]
+    fn stem_spd12_scalar_path_matches_portable_non_fma_rounding() {
+        // Invoke the portable scalar stem directly on AVX2 hosts too, pinning non-FMA rounding
+        // matching `gemm/kernel.rs`: `(-2^46) + (2^23 + 1) * (2^23 - 1)` rounds the product to `2^46`
+        // before adding, giving `0.0` (whereas FMA would produce `-1.0` -> `SiLU(-1.0) ≈ -0.2689`).
+        let (o, oh, ow) = (1, 1, 1);
+        let (h, w) = (oh * 2, ow * 2);
+        let mut x = vec![0.0f32; 3 * h * w];
+        // Channel 0 top-left `(0, 0)` maps to `k = 0`; channel 1 top-left `(0, 0)` maps to `k = 1`.
+        x[0] = -((1u64 << 46) as f32);
+        x[h * w] = ((1u32 << 23) - 1) as f32;
+        let mut wt = vec![0.0f32; 12];
+        wt[0] = 1.0;
+        wt[1] = ((1u32 << 23) + 1) as f32;
+        let mut out = vec![f32::NAN; o * oh * ow];
+        run_band(&x, &wt, None, out.as_mut_ptr(), 0..1, o, oh, h * w, w, oh * ow, ow, false);
+        assert_eq!(out[0].to_bits(), 0.0f32.to_bits(), "expected portable non-FMA 0.0, got {}", out[0]);
+
+        // Also check scalar path against direct f32 reference on a multi-strip row (`ow = 530 > TILE_W`).
+        let mut rng = Rng::seed(777);
+        let (o, oh, ow) = (5, 2, 530);
+        let (h, w) = (oh * 2, ow * 2);
+        let x = Tensor::randn([1, 3, h, w], 0.0, 0.6, &mut rng);
+        let wt_t = Tensor::randn([o, 12, 1, 1], 0.0, 0.25, &mut rng);
+        let bias_t = Tensor::randn([o], 0.0, 0.3, &mut rng);
+        let xv = x.to_vec::<f32>().unwrap();
+        let wv = wt_t.to_vec::<f32>().unwrap();
+        let bv = bias_t.to_vec::<f32>().unwrap();
+        let mut out = vec![0.0f32; o * oh * ow];
+        run_band(&xv, &wv, Some(&bv), out.as_mut_ptr(), 0..oh, o, oh, h * w, w, oh * ow, ow, false);
+        let _ng = no_grad();
+        let p = Conv2dParams { stride: [1, 1], padding: [0, 0], dilation: [1, 1], groups: 1 };
+        let want = x
+            .space_to_depth_2x2()
+            .unwrap()
+            .conv2d_act(&wt_t, Some(&bias_t), &p, Some(UnaryOp::Silu))
+            .unwrap()
+            .to_vec::<f32>()
+            .unwrap();
+        assert!(out.iter().zip(&want).all(|(a, b)| (a - b).abs() <= 1e-5));
     }
 }

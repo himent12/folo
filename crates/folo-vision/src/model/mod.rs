@@ -510,27 +510,12 @@ impl FoloModel {
                 }
             };
         let nano = self.config.scale == "n" && self.fused && !self.is_training();
-        let nano_cpu = nano && x.device().is_cpu();
-        // Use identical downsampling during tracing and ordinary inference.
-        let down = |layer: &ConvBnAct, x: &Tensor| -> Result<Tensor> {
-            let cfg = layer.conv.config();
-            if nano_cpu
-                && layer.is_fused()
-                && layer.act == folo_nn::Activation::Silu
-                && (cfg.kernel, cfg.stride, cfg.padding, cfg.dilation, cfg.groups) == (3, 2, 1, 1, 1)
-                && let Some(bias) = layer.conv.bias.as_ref()
-                && let Some(y) = folo_core::cpu::try_downsample_silu(x, &layer.conv.weight, bias)?
-            {
-                return Ok(y);
-            }
-            layer.forward(x)
-        };
         let mut y = t(0, b.stem.forward(x)?);
-        y = t(1, down(&b.down2, &y)?);
+        y = t(1, b.down2.forward(&y)?);
         y = t(2, b.stage2.forward(&y)?);
-        y = t(3, down(&b.down3, &y)?);
+        y = t(3, b.down3.forward(&y)?);
         let x4 = t(4, b.stage3.forward(&y)?);
-        y = t(5, down(&b.down4, &x4)?);
+        y = t(5, b.down4.forward(&x4)?);
         let x6 = t(6, b.stage4.forward(&y)?);
         y = t(7, b.down5.forward(&x6)?);
         y = t(8, b.stage5.forward(&y)?);
