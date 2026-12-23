@@ -516,45 +516,73 @@ fn crop_classes_filters_before_per_crop_max_det() {
     use folo_core::{Tensor, no_grad};
     use folo_nn::Module;
 
-    // Build a 2-class model with class 0 (player) biased much higher than class 1 (ball), except
-    // one spatial channel pattern, and verify that with `crop_classes = Some([1])` and `max_det = 1`,
-    // class 0 never steals the single per-crop top-K slot from class 1.
-    let cfg_m = OmniModelConfig::new(
-        OmniScale::TinyTest,
-        [32, 32],
-        2,
-        2,
-        WorldActionConfig::Discrete { num_actions: 4 },
-    );
-    let model = FoloOmniModel::new(cfg_m, &mut Rng::seed(91)).unwrap();
-    {
-        let _ng = no_grad();
-        for (name, p) in model.named_parameters() {
-            if name.contains("detect_head.cls.") && name.ends_with(".out.bias") && p.dims() == [2] {
-                // Keep class 1 slightly higher on P3 or verify class 0 gets filtered out when class 0
-                // dominates across anchors; set class 1 = 0.2 and class 0 = 2.5 on P4/P5, while on P3
-                // set class 1 = 0.8 and class 0 = -2.0 so anchor argmax produces both class 0 (score~0.92)
-                // and class 1 (score~0.69) anchors!
-                let vals = if name.contains(".p3.") { [-2.0f32, 0.8] } else { [2.5f32, 0.2] };
-                p.copy_from(&Tensor::from_slice(&vals, [2]).unwrap()).unwrap();
+    // Verify both O2m and O2o heads keep allowed class 1 even when higher-scoring class 0 anchors
+    // exist and per-crop `max_det = 1`.
+    for o2o_head in [false, true] {
+        let cfg_m = OmniModelConfig::new(
+            OmniScale::TinyTest,
+            [32, 32],
+            2,
+            2,
+            WorldActionConfig::Discrete { num_actions: 4 },
+        )
+        .with_o2o_head(o2o_head);
+        let model = FoloOmniModel::new(cfg_m, &mut Rng::seed(91)).unwrap();
+        {
+            let _ng = no_grad();
+            for (name, p) in model.named_parameters() {
+                if (name.contains("detect_head.cls.") || name.contains("detect_head.o2o."))
+                    && name.ends_with(".out.bias")
+                    && p.dims() == [2]
+                {
+                    let vals = if name.contains(".p3.") { [-2.0f32, 0.8] } else { [2.5f32, 0.2] };
+                    p.copy_from(&Tensor::from_slice(&vals, [2]).unwrap()).unwrap();
+                }
             }
         }
-    }
-    model.eval();
+        model.eval();
 
-    let f0 = Image::new(64, 64, [40, 50, 60]);
-    let nms = NmsConfig { conf: 0.05, iou: 0.7, max_det: 1, ..NmsConfig::default() };
-    let acfg = AdaptiveCropConfig::default()
+        let f0 = Image::new(64, 64, [40, 50, 60]);
+        let nms = NmsConfig { conf: 0.05, iou: 0.7, max_det: 1, ..NmsConfig::default() };
+        let acfg = AdaptiveCropConfig::default()
+            .with_max_crops(1)
+            .with_crop_size([32, 32])
+            .with_crop_classes(Some(vec![1]))
+            .with_max_det(4);
+        let mut runner = AdaptiveCropRunner::new(acfg).unwrap();
+        let out = runner.run_on_frame(&model, &f0, &[], &[], &nms, DEFAULT_IOU_FUSION_ALPHA).unwrap();
+        assert!(
+            out.detections.iter().any(|d| d.class == 1),
+            "o2o_head={o2o_head}: class 1 must survive per-crop max_det=1 even when higher-scoring class 0 anchors exist: {:?}",
+            out.detections
+        );
+        assert!(out.detections.iter().all(|d| d.class == 1));
+    }
+}
+
+#[test]
+fn sub_cell_crop_size_refines_motion_center_onto_changed_pixels() {
+    // Frame 960x540 with work_width=120 (stride=8) and cell_size_work=5 -> cell_px = 40.
+    // An 8x8 dot at (400, 400) sits in the top-left corner of cell (10, 10) [400..440];
+    // a 16x16 crop centered on the coarse cell midpoint (420, 420) would be [412..428] and miss it,
+    // whereas sub-cell centroid refinement places it squarely over (404, 404).
+    let cfg = AdaptiveCropConfig::default()
         .with_max_crops(1)
-        .with_crop_size([32, 32])
-        .with_crop_classes(Some(vec![1]))
-        .with_max_det(4);
-    let mut runner = AdaptiveCropRunner::new(acfg).unwrap();
-    let out = runner.run_on_frame(&model, &f0, &[], &[], &nms, DEFAULT_IOU_FUSION_ALPHA).unwrap();
+        .with_max_track_crops(0)
+        .with_crop_size([16, 16])
+        .with_work_width(120)
+        .with_cell_size_work(5);
+    let mut prop = AdaptiveCropProposer::new(cfg).unwrap();
+    let f0 = Image::new(960, 540, [20, 20, 20]);
+    let mut f1 = f0.clone();
+    paint_rect(&mut f1, 400, 400, 8, 8, [250, 250, 250]);
+    let _ = prop.propose_image(&f0, &[]).unwrap();
+    let props = prop.propose_image(&f1, &[]).unwrap();
+    assert_eq!(props.len(), 1);
+    assert_eq!(props[0].origin, CropOrigin::MotionSalience);
     assert!(
-        out.detections.iter().any(|d| d.class == 1),
-        "class 1 must survive per-crop max_det=1 even when higher-scoring class 0 anchors exist: {:?}",
-        out.detections
+        rect_contains_point(props[0].rect, 404, 404),
+        "16x16 crop must cover changed dot at (404,404), got {:?}",
+        props[0].rect
     );
-    assert!(out.detections.iter().all(|d| d.class == 1));
 }

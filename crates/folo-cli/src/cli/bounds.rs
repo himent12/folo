@@ -542,9 +542,14 @@ pub const ARG_REQUIRES: &[(&str, &str, &[&str])] = cmd_table! {
     "folo rl train" => { ["agent_model", "effort", "fast", "generate_envs", "goal", "spread"]: &["agent"] },
 };
 
-/// Peer arguments required when an env-backed argument is passed explicitly on the command line.
+/// Peer arguments required when an argument is passed explicitly on the command line (enforced at
+/// runtime rather than solely by clap `requires`, e.g. env-backed flags or peers of a defaulted flag).
 pub const ARG_CLI_REQUIRES: &[(&str, &str, &[&str])] = cmd_table! {
     "folo train" => { ["data_dir", "server", "token", "tls_ca"]: &["cloud"] },
+    "folo omni detect" => {
+        ["crop_size", "crop_model", "crop_classes", "crop_conf", "crop_track_crops"]: &["adaptive_crops"],
+        ["crop_vae"]: &["adaptive_crops", "crop_model"],
+    },
 };
 
 /// Effective defaults for conditional `Option<T>` arguments that cannot carry clap `default_value_t`.

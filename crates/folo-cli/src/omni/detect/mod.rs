@@ -276,9 +276,6 @@ fn detect_with_model<M: OmniModel>(
         let [orig_w, orig_h] = item.orig_size;
         last_orig_size = item.orig_size;
 
-        if idx > 0 && item.reset {
-            clip_index += 1;
-        }
         let tf = Instant::now();
         let orig_frame: &Image = item.orig.as_deref().unwrap_or(&item.resized);
         let is_clip_start = idx == 0 || item.reset;
@@ -287,6 +284,9 @@ fn detect_with_model<M: OmniModel>(
             None => None,
         };
         let reset_engine = is_clip_start || cut_check.as_ref().is_some_and(|c| c.triggered);
+        if idx > 0 && reset_engine {
+            clip_index += 1;
+        }
         let step_out = if reset_engine {
             if let Some(ref mut ad) = adaptive
                 && !is_clip_start

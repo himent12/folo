@@ -355,8 +355,15 @@ impl AdaptiveCropState {
         runner.set_class_remap(class_remap);
 
         let crop_conf = args.crop_conf.unwrap_or(args.conf);
-        let crop_nms =
-            NmsConfig { conf: crop_conf, iou: args.iou, max_det: args.max_det, ..NmsConfig::default() };
+        // Keep per-crop NMS head-room above small `--max-det` values so suppressible cropped
+        // fragments cannot crowd out valid tiny detections before Step 3 full-frame protection;
+        // `AdaptiveCropConfig::max_det = args.max_det` still enforces the exact final output cap.
+        let crop_nms = NmsConfig {
+            conf: crop_conf,
+            iou: args.iou,
+            max_det: args.max_det.max(NmsConfig::default().max_det),
+            ..NmsConfig::default()
+        };
         let cut_guard = StreamCutGuard::new(SceneCutGuardConfig::recommended())
             .map_err(|e| omni_error("omni detect", e))?;
 
@@ -440,8 +447,12 @@ impl AdaptiveCropState {
 
     /// Commit a [`SourceCutCheck`] after the frame succeeds so the cut baseline stays transactional.
     pub(super) fn commit_source_cut(&mut self, orig_frame: &Image, check: SourceCutCheck) {
-        let img: &Image = check.thumb.as_ref().unwrap_or(orig_frame);
-        self.cut_guard.commit(img, check.eval);
+        if let Some(thumb) = check.thumb {
+            self.cut_guard.commit(&thumb, check.eval);
+            self.cut_thumb_buf = thumb.data;
+        } else {
+            self.cut_guard.commit(orig_frame, check.eval);
+        }
         self.prev_orig_size = Some([orig_frame.width, orig_frame.height]);
     }
 
@@ -624,7 +635,7 @@ fn downsample_cut_thumb<'a>(frame: &'a Image, scratch: &mut Vec<u8>) -> Cow<'a, 
             scratch[di..di + 3].copy_from_slice(&frame.data[si..si + 3]);
         }
     }
-    Cow::Owned(Image { width: tw, height: th, data: scratch.clone() })
+    Cow::Owned(Image { width: tw, height: th, data: std::mem::take(scratch) })
 }
 
 /// Serialize per-frame adaptive crop proposals into `[{"rect": [x, y, w, h], "origin": "...", "salience": ...}]`.

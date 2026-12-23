@@ -66,9 +66,18 @@ fn describe_omni_detect_exposes_adaptive_crop_flags_and_bounds() {
     );
     let arg = |name: &str| varr(&detect["args"]).iter().find(|a| vs(&a["name"]) == name).unwrap().clone();
     assert_match(&arg("adaptive_crops"), json!({"default": "0", "bounds": {"minimum": 0, "maximum": 16}}));
-    assert_match(&arg("crop_size"), json!({"default": "480"}));
-    assert_match(&arg("crop_conf"), json!({"bounds": {"minimum": 0.0, "maximum": 1.0}}));
-    assert_match(&arg("crop_track_crops"), json!({"bounds": {"minimum": 0, "maximum": 16}}));
+    assert_match(&arg("crop_size"), json!({"default": "480", "requires": ["--adaptive-crops"]}));
+    assert_match(&arg("crop_model"), json!({"requires": ["--adaptive-crops"]}));
+    assert_match(&arg("crop_vae"), json!({"requires": ["--adaptive-crops", "--crop-model"]}));
+    assert_match(&arg("crop_classes"), json!({"requires": ["--adaptive-crops"]}));
+    assert_match(
+        &arg("crop_conf"),
+        json!({"bounds": {"minimum": 0.0, "maximum": 1.0}, "requires": ["--adaptive-crops"]}),
+    );
+    assert_match(
+        &arg("crop_track_crops"),
+        json!({"bounds": {"minimum": 0, "maximum": 16}, "requires": ["--adaptive-crops"]}),
+    );
 }
 
 #[test]
@@ -359,29 +368,51 @@ fn adaptive_crops_resets_both_overview_and_proposer_on_scene_cut_and_resolution_
 
     let (code, events, err) = cmd_json(
         &["omni", "detect", "--model", s(&model), "--frames", s(&frames)],
-        "--overview-roi 0,0,32,32 --adaptive-crops 2 --crop-size 32 --crop-classes ball --conf 0.001 --crop-conf 0.001 --device cpu",
+        "--track --overview-roi 0,0,32,32 --adaptive-crops 2 --crop-size 32 --crop-classes ball --conf 0.001 --crop-conf 0.001 --max-det 2 --device cpu",
     );
     assert_eq!(code, 0, "{err}");
     let fevs: Vec<&serde_json::Value> = events.iter().filter(|e| e["event"] == "frame").collect();
     assert_eq!(fevs.len(), 7);
+    assert_eq!(fevs[0]["clip_index"], json!(0));
     assert_eq!(fevs[1]["used_prior"], json!(true));
     assert_eq!(fevs[4]["used_prior"], json!(true));
+    assert_eq!(fevs[4]["clip_index"], json!(0));
 
     // Frame 5 (hard cut outside overview ROI) must reset BOTH overview (`used_prior: false`) and
-    // adaptive proposer (no stale motion_salience or track_prior from frame 4 -> sweep_fallback only).
+    // adaptive proposer (no stale motion_salience or track_prior from frame 4 -> sweep_fallback only),
+    // AND advance `clip_index` (`0 -> 1`) so restarted ByteTrack IDs do not collide with shot 0.
     assert_eq!(fevs[5]["used_prior"], json!(false), "hard cut must reset overview engine: {}", fevs[5]);
+    assert_eq!(fevs[5]["clip_index"], json!(1), "hard cut must advance clip_index: {}", fevs[5]);
     assert!(
         varr(&fevs[5]["adaptive_crops"]).iter().all(|c| vs(&c["origin"]) == "sweep_fallback"),
         "hard cut must reset adaptive proposer baseline and hints: {}",
         fevs[5]["adaptive_crops"]
     );
 
-    // Frame 6 (source resolution change) must also reset BOTH overview and adaptive proposer.
+    // Frame 6 (source resolution change) must also reset BOTH overview and adaptive proposer and
+    // advance `clip_index` (`1 -> 2`).
     assert_eq!(fevs[6]["used_prior"], json!(false), "source resize must reset overview engine: {}", fevs[6]);
+    assert_eq!(fevs[6]["clip_index"], json!(2), "source resize must advance clip_index: {}", fevs[6]);
     assert!(
         varr(&fevs[6]["adaptive_crops"]).iter().all(|c| vs(&c["origin"]) == "sweep_fallback"),
         "source resize must reset adaptive proposer baseline and hints: {}",
         fevs[6]["adaptive_crops"]
+    );
+
+    // Verify `unique_tracks` does not collapse restarted track_id=1 across automatic resets.
+    let done = events.last().unwrap();
+    let seen_clips_with_tracks: std::collections::BTreeSet<u64> = fevs
+        .iter()
+        .filter(|f| !varr(&f["tracks"]).is_empty())
+        .map(|f| f["clip_index"].as_u64().unwrap())
+        .collect();
+    assert!(
+        seen_clips_with_tracks.len() == 3,
+        "expected active tracks across all 3 clip segments (0, 1, 2), got {seen_clips_with_tracks:?}"
+    );
+    assert!(
+        done["unique_tracks"].as_u64().unwrap() >= 3,
+        "expected unique_tracks >= 3 across 3 automatic-reset segments, got {done}"
     );
 }
 

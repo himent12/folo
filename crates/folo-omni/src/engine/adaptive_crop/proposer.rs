@@ -676,8 +676,51 @@ impl AdaptiveCropProposer {
                 let row = y * gw;
                 self.residual[row + best_x0..row + best_x0 + core_w].fill(0.0);
             }
-            let core_cx = (best_x0 as f64 + 0.5 * core_w as f64) * (cell_px as f64);
-            let core_cy = (best_y0 as f64 + 0.5 * core_h as f64) * (cell_px as f64);
+            let (mut core_cx, mut core_cy) = (
+                (best_x0 as f64 + 0.5 * core_w as f64) * (cell_px as f64),
+                (best_y0 as f64 + 0.5 * core_h as f64) * (cell_px as f64),
+            );
+            // When `crop_size` is finer than one motion grid cell (`cell_px`), refine the center
+            // to the energy-weighted work-pixel centroid inside the selected cell window so small
+            // crops land squarely on the changed pixels rather than the coarse cell midpoint.
+            if (cw as usize) < cell_px || (ch as usize) < cell_px {
+                let cell_sz = self.cfg.cell_size_work as usize;
+                let wx0 = best_x0 * cell_sz;
+                let wx1 = ((best_x0 + core_w) * cell_sz).min(self.w_work);
+                let wy0 = best_y0 * cell_sz;
+                let wy1 = ((best_y0 + core_h) * cell_sz).min(self.h_work);
+                let noise_floor = self.cfg.noise_floor;
+                let pixel_cap = f64::from(self.cfg.pixel_cap);
+                let three_frame = self.cfg.diff_mode == MotionDiffMode::ThreeFrameMin;
+                let mut w_sum = 0.0f64;
+                let mut x_acc = 0.0f64;
+                let mut y_acc = 0.0f64;
+                for wy in wy0..wy1 {
+                    let row_off = wy * self.w_work;
+                    for wx in wx0..wx1 {
+                        let idx = row_off + wx;
+                        let c = self.curr_luma[idx];
+                        let d1 = c.abs_diff(self.prev_luma[idx]);
+                        let diff = if three_frame { d1.min(c.abs_diff(self.prev2_luma[idx])) } else { d1 };
+                        let floored = diff.saturating_sub(noise_floor);
+                        if floored > 0 {
+                            let w = f64::from(floored).min(pixel_cap);
+                            w_sum += w;
+                            x_acc += w * (wx as f64 + 0.5);
+                            y_acc += w * (wy as f64 + 0.5);
+                        }
+                    }
+                }
+                if w_sum > 0.0 {
+                    let stride_f = f64::from(self.stride);
+                    if (cw as usize) < cell_px {
+                        core_cx = (x_acc / w_sum) * stride_f;
+                    }
+                    if (ch as usize) < cell_px {
+                        core_cy = (y_acc / w_sum) * stride_f;
+                    }
+                }
+            }
             let rx = (core_cx - half_w).round().clamp(0.0, max_x) as u32;
             let ry = (core_cy - half_h).round().clamp(0.0, max_y) as u32;
             let rect = TileRect { x: rx, y: ry, width: cw, height: ch };

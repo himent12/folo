@@ -14,6 +14,7 @@ use folo_core::{DType, Device, Tensor, no_grad, with_autocast};
 use folo_data::{Image, Letterbox, LetterboxOptions, PAD_VALUE};
 use folo_vision::boxes::Xyxy;
 use folo_vision::fusion::{BoxFusion, ScoreRule};
+use folo_vision::model::HeadMode;
 use folo_vision::nms::{Detection, NmsConfig, NmsKind, postprocess};
 use folo_vision::tile::{
     TileConfig, TileMergeMetric, TileRect, compute_tiles, crop_tile_into, merge_tiled_detections,
@@ -581,7 +582,17 @@ pub(super) fn run_vision_batch<M: OmniModel + ?Sized>(
     };
     let (head, _, _) = omni.forward_vision_inner(&model_in, None, true)?;
     let any_padded = chunk.iter().any(|v| has_letterbox_padding(&v.letterbox));
+    let o2o_class_expand = head.mode == HeadMode::O2o && nms.classes.is_some();
     if !any_padded {
+        if o2o_class_expand {
+            let mut expanded = nms.clone();
+            expanded.max_det = expanded.max_det.max(head.num_anchors());
+            let mut batch = head.detections(&expanded, iou_alpha)?;
+            for dets in &mut batch {
+                dets.truncate(nms.max_det);
+            }
+            return Ok(batch);
+        }
         return Ok(head.detections(nms, iou_alpha)?);
     }
     if !uses_dfl_aux(nms) {
@@ -594,6 +605,13 @@ pub(super) fn run_vision_batch<M: OmniModel + ?Sized>(
         );
         let nc = head.num_classes;
         let mode = head.mode;
+        let eff_nms = if o2o_class_expand {
+            let mut expanded = nms.clone();
+            expanded.max_det = expanded.max_det.max(head.num_anchors());
+            std::borrow::Cow::Owned(expanded)
+        } else {
+            std::borrow::Cow::Borrowed(nms)
+        };
         return Ok(decoded
             .into_iter()
             .zip(chunk)
@@ -601,7 +619,11 @@ pub(super) fn run_vision_batch<M: OmniModel + ?Sized>(
                 if has_letterbox_padding(&view.letterbox) {
                     zero_padding_only_candidates(&boxes, &mut scores, nc, &view.letterbox);
                 }
-                postprocess(&boxes, &scores, nc, nms, mode)
+                let mut dets = postprocess(&boxes, &scores, nc, &eff_nms, mode);
+                if o2o_class_expand {
+                    dets.truncate(nms.max_det);
+                }
+                dets
             })
             .collect());
     }
