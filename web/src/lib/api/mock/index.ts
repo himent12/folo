@@ -399,7 +399,7 @@ export class MockApi extends MockServer implements Api {
         if (this.latency > 0) await sleep(this.latency * 2);
         return part;
       };
-      return (await uploadInChunks(files, send, onprogress, resolved)) ?? { added: [], skipped: [], job: l.job(jobId, Date.now()) };
+      return (await uploadInChunks(files, send, onprogress, resolved, { makeError: badBody })) ?? { added: [], skipped: [], job: l.job(jobId, Date.now()) };
     });
   }
 

@@ -827,6 +827,21 @@ describe('video handoff end-to-end against MockApi', () => {
     expect(allowedRes.skippedTestFrames.map((s) => s.file)).toEqual(['test-reserved.bmp']);
     expect(allowedRes.testUploadConflict).toMatch(/reserved test holdout conflict/i);
     expect(allowedRes.warnings).toEqual([allowedRes.testUploadConflict]);
+
+    // Crowded proposals (> 1,000 valid boxes on one frame) are capped by descending score to the server's 1,000-box limit.
+    const crowdedPrepared = toUploadMeta({
+      ...repTest,
+      candidate: {
+        ...repTest.candidate,
+        boxes: Array.from({ length: 1_050 }, (_, idx) => ({
+          class: 0, name: 'player', score: (idx + 1) / 1_050, x1: 2 + (idx % 10), y1: 2, x2: 20 + (idx % 10), y2: 20,
+        })),
+      },
+    });
+    expect(crowdedPrepared.meta.boxes?.length).toBe(1_000);
+    expect(crowdedPrepared.meta.provenance?.proposed_boxes).toBe(1_000);
+    // Highest-score box (idx = 1049 -> x1 = 11) must be kept first; lowest-score box (idx = 0) dropped.
+    expect(crowdedPrepared.meta.boxes?.[0]?.x1).toBe(11);
   });
 
   it('matches Rust server split guard-gap ordering, untimed test protection, and strict clip validation in MockApi', async () => {

@@ -7,6 +7,8 @@ export const UPLOAD_CHUNK_FILES = 50;
 export const UPLOAD_CHUNK_META_BYTES = 4 * 2 ** 20;
 /** Server cap on total proposed boxes across all entries in one upload (`MAX_META_TOTAL_BOXES`). */
 export const UPLOAD_CHUNK_META_BOXES = 50_000;
+/** Server cap on boxes for a single image (`crate::label::prompt::MAX_BOXES`). */
+export const UPLOAD_MAX_BOXES_PER_IMAGE = 1_000;
 export interface UploadProgress { sent: number; total: number; }
 
 const utf8Encoder = new TextEncoder();
@@ -17,6 +19,8 @@ export interface UploadChunkLimits {
   maxFiles?: number;
   maxMetaBytes?: number;
   maxMetaBoxes?: number;
+  maxBoxesPerImage?: number;
+  makeError?: (message: string) => Error;
 }
 
 export function chunkFiles<F extends { size: number }>(files: readonly F[], maxBytes = UPLOAD_CHUNK_BYTES, maxFiles = UPLOAD_CHUNK_FILES): F[][] {
@@ -174,7 +178,9 @@ export function matchChunkMeta<F extends { name: string }>(
 
 /**
  * Splits `files` into multipart chunks respecting image + serialized UTF-8 `meta` byte budgets,
- * per-request file count, the server's 4 MiB `meta` JSON cap, and the 50,000 total-box cap.
+ * per-request file count, the server's 4 MiB `meta` JSON cap, the 50,000 total-box cap, and the
+ * 1,000 per-image box cap. Preflights every single entry before returning any chunks so an
+ * un-sendable entry fails upfront before earlier chunks are uploaded.
  */
 export function chunkFilesWithMeta<F extends { name: string; size: number }>(
   files: readonly F[],
@@ -185,6 +191,8 @@ export function chunkFilesWithMeta<F extends { name: string; size: number }>(
   const maxFiles = limits?.maxFiles ?? UPLOAD_CHUNK_FILES;
   const maxMetaBytes = limits?.maxMetaBytes ?? UPLOAD_CHUNK_META_BYTES;
   const maxMetaBoxes = limits?.maxMetaBoxes ?? UPLOAD_CHUNK_META_BOXES;
+  const maxBoxesPerImage = limits?.maxBoxesPerImage ?? UPLOAD_MAX_BOXES_PER_IMAGE;
+  const makeError = limits?.makeError ?? ((message: string) => new Error(message));
 
   const out: F[][] = [];
   let cur: F[] = [];
@@ -202,6 +210,15 @@ export function chunkFilesWithMeta<F extends { name: string; size: number }>(
       const outgoing = resolved!.positional ? rawMeta : { ...rawMeta, file: f.name };
       entryBytes = utf8ByteLength(JSON.stringify(outgoing));
       entryBoxes = outgoing.boxes?.length ?? 0;
+      if (entryBoxes > maxBoxesPerImage) {
+        throw makeError(`meta for '${f.name}' has ${entryBoxes} boxes (an image takes at most ${maxBoxesPerImage} boxes)`);
+      }
+      if (entryBoxes > maxMetaBoxes) {
+        throw makeError(`meta for '${f.name}' has ${entryBoxes} boxes (exceeds the ${maxMetaBoxes}-box per-request limit)`);
+      }
+      if (2 + entryBytes > maxMetaBytes) {
+        throw makeError(`meta for '${f.name}' is ${2 + entryBytes} UTF-8 bytes (exceeds the ${maxMetaBytes}-byte limit)`);
+      }
     }
     const nextMetaBytes = entryBytes === 0
       ? metaBytes

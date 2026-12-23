@@ -5,6 +5,7 @@ import type {
   LabelSplitStrategy, LabelSplitSummary, Model, Optimizer, Run, SkippedImage, Split, TrainConfig, UploadImageMeta, ValReport,
 } from '$lib/api/types';
 import type { UploadProgress } from '$lib/api/upload';
+import { UPLOAD_MAX_BOXES_PER_IMAGE } from '$lib/api/upload';
 import { DEFAULT_DHASH_THRESHOLD, formatDhash } from './dhash';
 import {
   compareBeforeAfter,
@@ -167,15 +168,21 @@ export function toUploadMeta(frame: SelectedVideoFrame | CandidateFrame, opts?: 
   const ext = blob.type === 'image/bmp' ? 'bmp' : blob.type === 'image/png' ? 'png' : 'jpg';
   const fileName = opts?.fileName ?? (isSelectedFrame(frame) ? frame.fileName : frameFileName(candidate.clip, candidate.timestampMs, candidate.frameIndex, ext));
   const file = new File([blob], fileName, { type: blob.type || 'image/jpeg' });
-  const boxes = candidate.boxes.flatMap(({ class: cls, x1, y1, x2, y2 }) => {
+  const validScored = candidate.boxes.flatMap((b, idx) => {
+    const { class: cls, x1, y1, x2, y2 } = b;
     if (![x1, y1, x2, y2].every(Number.isFinite)) return [];
     const cx1 = Math.min(candidate.width, Math.max(0, Math.min(x1, x2)));
     const cy1 = Math.min(candidate.height, Math.max(0, Math.min(y1, y2)));
     const cx2 = Math.min(candidate.width, Math.max(0, Math.max(x1, x2)));
     const cy2 = Math.min(candidate.height, Math.max(0, Math.max(y1, y2)));
     if (cx2 - cx1 < 1 || cy2 - cy1 < 1) return [];
-    return [{ class: cls, x1: cx1, y1: cy1, x2: cx2, y2: cy2 }];
+    return [{ idx, score: Number.isFinite(b.score) ? b.score : -Infinity, box: { class: cls, x1: cx1, y1: cy1, x2: cx2, y2: cy2 } }];
   });
+  if (validScored.length > UPLOAD_MAX_BOXES_PER_IMAGE) {
+    validScored.sort((a, b) => (b.score - a.score) || (a.idx - b.idx));
+    validScored.length = UPLOAD_MAX_BOXES_PER_IMAGE;
+  }
+  const boxes = validScored.map((v) => v.box);
   const meta: UploadImageMeta = {
     file: fileName,
     boxes,

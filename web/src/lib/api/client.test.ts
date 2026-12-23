@@ -9,7 +9,7 @@ import { etaSettled, progressText, runProgress, stepsPerEpoch, trainingSeconds }
 import { applyQueueMove, hasFeature, ordinal, withQueueMove } from './queue';
 import { jsonRes, onTeardown, stubFetchCalls, teardownApi, tick } from './testHelpers.testing';
 import type { LabelEventMap, LabelImagesAdded, LabelJob, Run, RunEventMap, Step, UploadImageMeta } from './types';
-import { chunkFiles, chunkFilesWithMeta, matchChunkMeta, mergeAdded, resolveUploadMeta, sliceChunkMeta, UPLOAD_CHUNK_META_BYTES, UploadIncomplete } from './upload';
+import { chunkFiles, chunkFilesWithMeta, matchChunkMeta, mergeAdded, resolveUploadMeta, sliceChunkMeta, UPLOAD_CHUNK_META_BYTES, UPLOAD_MAX_BOXES_PER_IMAGE, UploadIncomplete } from './upload';
 
 afterEach(teardownApi);
 
@@ -149,41 +149,63 @@ describe('HttpApi endpoints, validation, ArchHydrator & upload chunking', () => 
     // Dense metadata on tiny images splits chunks strictly under the UTF-8 meta byte cap and total box cap.
     const enc = new TextEncoder();
     const denseFiles = Array.from({ length: 4 }, (_, i) => new File(['x'], `d_${i}.jpg`, { type: 'image/jpeg' }));
-    const denseBoxes = Array.from({ length: 1_500 }, (_, b) => ({ class: 0, x1: b, y1: 0, x2: b + 1, y2: 1 }));
+    const denseBoxes = Array.from({ length: 800 }, (_, b) => ({ class: 0, x1: b, y1: 0, x2: b + 1, y2: 1 }));
     const denseMeta: UploadImageMeta[] = denseFiles.map((f) => ({
       file: f.name,
       boxes: denseBoxes,
       provenance: { clip: '日本語クリップ.mp4' },
     }));
     const denseResolved = resolveUploadMeta(denseFiles, denseMeta);
-    const byMetaBytes = chunkFilesWithMeta(denseFiles, denseResolved, { maxMetaBytes: 120_000, maxMetaBoxes: 50_000 });
+    const byMetaBytes = chunkFilesWithMeta(denseFiles, denseResolved, { maxMetaBytes: 75_000, maxMetaBoxes: 50_000 });
     expect(byMetaBytes.length).toBeGreaterThan(1);
     let offset = 0;
     for (const ch of byMetaBytes) {
       const serialized = JSON.stringify(sliceChunkMeta(ch, offset, denseResolved));
-      expect(enc.encode(serialized).byteLength).toBeLessThanOrEqual(120_000);
+      expect(enc.encode(serialized).byteLength).toBeLessThanOrEqual(75_000);
       offset += ch.length;
     }
-    const byMetaBoxes = chunkFilesWithMeta(denseFiles, denseResolved, { maxMetaBytes: UPLOAD_CHUNK_META_BYTES, maxMetaBoxes: 2_500 });
+    const byMetaBoxes = chunkFilesWithMeta(denseFiles, denseResolved, { maxMetaBytes: UPLOAD_CHUNK_META_BYTES, maxMetaBoxes: 1_200 });
     expect(byMetaBoxes.map((c) => c.length)).toEqual([1, 1, 1, 1]);
 
-    // End-to-end addLabelImages splits on the 4 MiB UTF-8 `meta` byte cap even when box count is under 50,000.
-    const hugeBoxes = Array.from({ length: 12_000 }, () => ({
+    // End-to-end addLabelImages splits a server-valid batch (<= 1,000 boxes/image, < 50,000 total) on the 4 MiB UTF-8 `meta` byte cap.
+    const validDenseBoxes = Array.from({ length: 900 }, () => ({
       class: 0, x1: 100.123456789123, y1: 200.123456789123, x2: 300.123456789123, y2: 400.123456789123,
     }));
-    const bigMetaFiles = Array.from({ length: 4 }, (_, i) => new File(['x'], `dense_${i}.jpg`, { type: 'image/jpeg' }));
-    const bigMeta: UploadImageMeta[] = bigMetaFiles.map((f) => ({ file: f.name, boxes: hugeBoxes }));
+    const bigMetaFiles = Array.from({ length: 48 }, (_, i) => new File(['x'], `dense_${i}.jpg`, { type: 'image/jpeg' }));
+    const bigMeta: UploadImageMeta[] = bigMetaFiles.map((f) => ({ file: f.name, boxes: validDenseBoxes }));
     const sentMetaSizes: number[] = [];
     vi.stubGlobal('fetch', async (_url: string, init: RequestInit) => {
       const fd = init.body as FormData;
       const raw = fd.get('meta');
       if (typeof raw === 'string') sentMetaSizes.push(enc.encode(raw).byteLength);
-      return jsonRes({ added: fd.getAll('image').map((f, i) => ({ id: `${i}`, file: (f as File).name })), skipped: [], job: { id: 'lb_1', counts: { images: 4 } } }, 201);
+      return jsonRes({ added: fd.getAll('image').map((f, i) => ({ id: `${i}`, file: (f as File).name })), skipped: [], job: { id: 'lb_1', counts: { images: 48 } } }, 201);
     });
     await api.addLabelImages('lb_1', bigMetaFiles, undefined, bigMeta);
     expect(sentMetaSizes.length).toBeGreaterThan(1);
     expect(sentMetaSizes.reduce((a, b) => a + b, 0)).toBeGreaterThan(UPLOAD_CHUNK_META_BYTES);
     for (const sz of sentMetaSizes) expect(sz).toBeLessThanOrEqual(UPLOAD_CHUNK_META_BYTES);
+
+    // Preflight rejects un-sendable single entries (> 1,000 boxes or > 4 MiB meta) BEFORE chunk 0 is ever sent!
+    let fetchCalls = 0;
+    vi.stubGlobal('fetch', async () => { fetchCalls++; return jsonRes({}, 201); });
+    const tooManyBoxes = Array.from({ length: UPLOAD_MAX_BOXES_PER_IMAGE + 1 }, () => ({ class: 0, x1: 0, y1: 0, x2: 2, y2: 2 }));
+    await expect(api.addLabelImages('lb_1', [
+      new File(['x'], 'ok_first.jpg', { type: 'image/jpeg' }),
+      new File(['x'], 'bad_second.jpg', { type: 'image/jpeg' }),
+    ], undefined, [
+      { file: 'ok_first.jpg', boxes: [] },
+      { file: 'bad_second.jpg', boxes: tooManyBoxes },
+    ])).rejects.toThrow(/at most 1000 boxes/);
+    expect(fetchCalls).toBe(0);
+
+    await expect(api.addLabelImages('lb_1', [
+      new File(['x'], 'ok_first.jpg', { type: 'image/jpeg' }),
+      new File(['x'], 'huge_meta.jpg', { type: 'image/jpeg' }),
+    ], undefined, [
+      { file: 'ok_first.jpg', boxes: [] },
+      { file: 'huge_meta.jpg', boxes: [], provenance: { clip: 'c.mp4', detail: 'x'.repeat(UPLOAD_CHUNK_META_BYTES) } },
+    ])).rejects.toThrow(/exceeds the 4194304-byte limit/);
+    expect(fetchCalls).toBe(0);
   });
 });
 
