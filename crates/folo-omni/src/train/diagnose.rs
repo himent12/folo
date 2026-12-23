@@ -2,12 +2,13 @@
 //! vision datasets ([`OmniDiagnoseConfig`], [`OmniDiagnoseReport`], [`diagnose_omni_world_split`],
 //! [`diagnose_omni_vision_dataset`]).
 
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Instant;
 
 use folo_core::{Device, Tensor, no_grad};
 use folo_data::world::{FrameBox, WorldBoxSidecar, WorldDataset};
-use folo_data::{DataLoader, Dataset, ImageMeta, LoaderConfig};
+use folo_data::{BBox, DataLoader, Dataset, ImageMeta, LoaderConfig, Sample, Split};
 use folo_vision::assign::TalConfig;
 use folo_vision::eval::{
     AssignDiagAccumulator, AssignDiagConfig, AssignDiagReport, TinyEvalConfig, TinyEvalReport, TinyEvaluator,
@@ -91,21 +92,14 @@ impl OmniDiagnoseConfig {
             self.nms.iou
         );
         ensure_omni!(self.nms.max_det >= 1, "OmniDiagnoseConfig: nms.max_det must be >= 1");
-        ensure_omni!(
-            self.tal.min_box_size.is_finite() && self.tal.min_box_size >= 0.0,
-            "OmniDiagnoseConfig: tal.min_box_size must be finite and >= 0, got {}",
-            self.tal.min_box_size
-        );
-        ensure_omni!(
-            self.tal.nwd_weight.is_finite() && (0.0..=1.0).contains(&self.tal.nwd_weight),
-            "OmniDiagnoseConfig: tal.nwd_weight must be in [0, 1], got {}",
-            self.tal.nwd_weight
-        );
-        ensure_omni!(
-            self.tal.stal_min_px.is_finite() && self.tal.stal_min_px >= 0.0,
-            "OmniDiagnoseConfig: tal.stal_min_px must be finite and >= 0, got {}",
-            self.tal.stal_min_px
-        );
+        let assign_cfg = AssignDiagConfig {
+            tal: self.tal,
+            reg_max: model.config().reg_max,
+            iou_alpha: self.effective_iou_alpha(model),
+            conf_thresh: self.tiny.conf_thresh,
+            size_edges_px: self.tiny.size_edges_px,
+        };
+        assign_cfg.validate().map_err(OmniError::Invalid)?;
         ensure_omni!(
             model.device() == self.device,
             "OmniDiagnoseConfig: device {:?} does not match model device {:?}",
@@ -154,7 +148,7 @@ pub struct OmniDiagnoseReport {
     pub iou_alpha: f32,
     /// Low confidence floor passed to NMS/top-k decoding before evaluation.
     pub nms_conf: f32,
-    /// NMS IoU threshold applied during detection decoding.
+    /// Configured NMS IoU threshold (used in O2M mode; unused by NMS-free O2O top-k decoding).
     pub nms_iou: f32,
     /// Per-image detection cap applied during decoding before evaluation.
     pub max_det: usize,
@@ -427,33 +421,24 @@ pub fn diagnose_omni_vision_dataset(
     let imgsz = pixel_w.max(pixel_h);
     let mut lcfg = LoaderConfig::val(cfg.batch_size, imgsz);
     lcfg.u8_images = !cfg.device.is_cpu();
-    let loader = DataLoader::new_rect(dataset, lcfg, [pixel_w, pixel_h])?;
+    let effective_ds: Arc<dyn Dataset> = match cfg.max_images {
+        Some(cap) if cap < dataset.len() => Arc::new(PrefixDataset { inner: dataset, len: cap }),
+        _ => dataset,
+    };
+    let loader = DataLoader::new_rect(effective_ds, lcfg, [pixel_w, pixel_h])?;
 
     let mut state = DiagState::new(model, cfg);
     let _ng = no_grad();
-    let mut remaining = cfg.max_images;
 
     for batch_res in loader.epoch(0) {
-        if remaining == Some(0) {
-            break;
-        }
         let batch = batch_res?;
         let b_full = batch.len();
         if b_full == 0 {
             continue;
         }
-        let take = remaining.map_or(b_full, |r| r.min(b_full));
-        let mut imgs = vision_batch_to_neg_one_tensor(&batch, cfg.device)?;
-        let mut img_targets = targets_from_normalized(&batch.targets, b_full, pixel_h, pixel_w)?;
-        let metas = &batch.meta[..take];
-        if take < b_full {
-            imgs = imgs.narrow(0, 0, take)?;
-            img_targets.truncate(take);
-        }
-        state.process_batch(model, &imgs, &img_targets, Some(metas), pixel_w, pixel_h)?;
-        if let Some(ref mut rem) = remaining {
-            *rem -= take;
-        }
+        let imgs = vision_batch_to_neg_one_tensor(&batch, cfg.device)?;
+        let img_targets = targets_from_normalized(&batch.targets, b_full, pixel_h, pixel_w)?;
+        state.process_batch(model, &imgs, &img_targets, Some(&batch.meta), pixel_w, pixel_h)?;
     }
 
     let failures = loader.failures();
@@ -465,4 +450,45 @@ pub fn diagnose_omni_vision_dataset(
     );
 
     Ok(state.finish(model, "vision", split))
+}
+
+/// Prefix view over a [`Dataset`] so `max_images` stops `DataLoader` from decoding or prefetching
+/// samples beyond the requested prefix.
+struct PrefixDataset {
+    inner: Arc<dyn Dataset>,
+    len: usize,
+}
+
+impl Dataset for PrefixDataset {
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    fn get(&self, index: usize) -> folo_data::Result<Sample> {
+        if index >= self.len {
+            return Err(folo_data::DataError::OutOfRange { index, len: self.len });
+        }
+        self.inner.get(index)
+    }
+
+    fn boxes(&self, index: usize) -> &[BBox] {
+        debug_assert!(index < self.len);
+        self.inner.boxes(index)
+    }
+
+    fn class_names(&self) -> &[String] {
+        self.inner.class_names()
+    }
+
+    fn split(&self) -> Split {
+        self.inner.split()
+    }
+
+    fn image_size(&self, index: usize) -> Option<(u32, u32)> {
+        (index < self.len).then(|| self.inner.image_size(index)).flatten()
+    }
+
+    fn image_path(&self, index: usize) -> Option<&Path> {
+        (index < self.len).then(|| self.inner.image_path(index)).flatten()
+    }
 }

@@ -91,20 +91,30 @@ fn diagnose_world_and_vision_reports_o2m_o2o_stal_and_preserves_mode() {
     assert!(!rep_stripped.o2o_head);
     assert!(rep_stripped.o2o_assign.is_none());
 
-    // 5. Corrupt vision image in a multi-image val split must fail rather than silently duplicating another sample.
+    // 5. Invalid TAL parameters (e.g. negative eps) must be rejected by Omni entry points.
+    let mut bad_tal = cfg.clone();
+    bad_tal.tal.eps = -1.0;
+    let err_tal = diagnose_omni_world_split(&model, None, &ds, &ds.sidecar, "val", &bad_tal).unwrap_err();
+    assert!(err_tal.to_string().contains("tal.eps"), "unexpected tal error: {err_tal}");
+
+    // 6. Corrupt vision image: fails when inside `--max-images` prefix, succeeds when strictly after prefix.
     let corrupt_dir = TestDir::new("omni-diagnose-corrupt");
     let (_ct, cval, ccfg) = make_tiny_vision_ds(&corrupt_dir, 10, 32, 17);
-    assert!(cval.len() >= 2, "need >= 2 val images to exercise loader substitution guard");
+    assert!(cval.len() >= 2, "need >= 2 val images to exercise prefix and substitution guards");
     let cmodel = new_model(ccfg, 19);
     cmodel.eval();
-    let val_img_dir = corrupt_dir.join("images").join("val");
-    let first_img = std::fs::read_dir(&val_img_dir)
-        .unwrap()
-        .filter_map(|e| e.ok())
-        .map(|e| e.path())
-        .find(|p| p.is_file())
-        .unwrap();
-    std::fs::write(&first_img, b"not-a-valid-png").unwrap();
+    let second_img = cval.image_path(1).unwrap().to_path_buf();
+    std::fs::write(&second_img, b"not-a-valid-png").unwrap();
+    // Prefix of 1 reads only sample 0 (readable) -> must succeed without touching corrupt sample 1.
+    let ok_prefix = diagnose_omni_vision_dataset(
+        &cmodel,
+        Arc::clone(&cval),
+        "val",
+        &OmniDiagnoseConfig { batch_size: 1, max_images: Some(1), ..OmniDiagnoseConfig::default() },
+    )
+    .unwrap();
+    assert_eq!(ok_prefix.num_images, 1);
+    // Evaluating the full split touches sample 1 -> must fail rather than silently duplicating sample 0.
     let err_corrupt = diagnose_omni_vision_dataset(
         &cmodel,
         Arc::clone(&cval),

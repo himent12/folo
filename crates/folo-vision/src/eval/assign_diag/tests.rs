@@ -140,9 +140,11 @@ fn dfl_ceiling_conflict_stealing_stal_rescue_and_iou_suppression() {
 
 #[test]
 fn dfl_margin_batch_parity_nonfinite_contract_and_edge_guards() {
-    // 1. Sub-0.5 px box with dfl_margin=1 and non-finite anchor_pt guard.
+    // 1. Sub-0.5 px box, mixed-axis box (`1.0 x 0.25`) with dfl_margin=1, and non-finite anchor_pt guard.
     let micro = Xyxy::new(3.875, 3.875, 4.125, 4.125); // 0.25x0.25 centered at stride-8 anchor (4, 4)
     assert!((dfl_ceiling_iou(&micro, [0.5, 0.5], 8.0, 16, 1) - 1.0).abs() < 1e-5);
+    let mixed_axis = Xyxy::new(4.75, 3.875, 5.75, 4.125); // x needs expansion (w=1.0), y needs raw (h=0.25)
+    assert!((dfl_ceiling_iou(&mixed_axis, [0.5, 0.5], 8.0, 16, 1) - 1.0).abs() < 1e-5);
     assert_eq!(dfl_ceiling_iou(&micro, [f32::INFINITY, 0.5], 8.0, 16, 0), 0.0);
 
     // 2. `AssignDiagConfig::validate()` rejects invalid TAL parameters.

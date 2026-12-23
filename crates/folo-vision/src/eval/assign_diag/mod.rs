@@ -50,14 +50,19 @@ pub fn dfl_ceiling_iou(gt: &Xyxy, anchor_pt: [f32; 2], stride: f32, reg_max: usi
     let inv = 1.0 / stride;
     let hi = (reg_max - 1) as f32;
     let m = dfl_margin as f32;
-    let gt_exp = Xyxy::new(gt.x1 - m, gt.y1 - m, gt.x2 + m, gt.y2 + m);
-    let ltrb_exp = bbox2dist(anchor_pt, &gt_exp.scale(inv, inv)).map(|d| d.clamp(0.0, hi));
-    let best_exp = dist2bbox(ltrb_exp, anchor_pt).scale(stride, stride).remove_dfl_margin(dfl_margin);
-    let mut best_iou = iou_plain(gt, &best_exp).clamp(0.0, 1.0);
+    let eval_branch = |mx: f32, my: f32| -> f32 {
+        let target = Xyxy::new(gt.x1 - mx, gt.y1 - my, gt.x2 + mx, gt.y2 + my);
+        let ltrb = bbox2dist(anchor_pt, &target.scale(inv, inv)).map(|d| d.clamp(0.0, hi));
+        let best = dist2bbox(ltrb, anchor_pt).scale(stride, stride).remove_dfl_margin(dfl_margin);
+        iou_plain(gt, &best).clamp(0.0, 1.0)
+    };
+    let mut best_iou = eval_branch(m, m);
     if dfl_margin > 0 {
-        let ltrb_raw = bbox2dist(anchor_pt, &gt.scale(inv, inv)).map(|d| d.clamp(0.0, hi));
-        let best_raw = dist2bbox(ltrb_raw, anchor_pt).scale(stride, stride).remove_dfl_margin(dfl_margin);
-        best_iou = best_iou.max(iou_plain(gt, &best_raw).clamp(0.0, 1.0));
+        // `remove_dfl_margin` acts independently on width and height (zero inset when side <= 0.5 px),
+        // so optimize independently across the expanded/raw decode branches on each axis.
+        for (mx, my) in [(m, 0.0), (0.0, m), (0.0, 0.0)] {
+            best_iou = best_iou.max(eval_branch(mx, my));
+        }
     }
     best_iou
 }
