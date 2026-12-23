@@ -129,6 +129,12 @@ pub(super) fn plan_dataset_split(
         } else {
             warnings.push("No labeled images yet.".into());
         }
+        for clip in &clips.test {
+            warnings.push(format!("Requested untouched test clip '{clip}' has no eligible images."));
+        }
+        for clip in &clips.val {
+            warnings.push(format!("Requested held-out clip '{clip}' has no eligible images."));
+        }
         return Ok(SplitPlan {
             train: Vec::new(),
             val: Vec::new(),
@@ -400,6 +406,9 @@ fn partition_temporal(
         warnings.push(
             "Every eligible image belonged to the untouched test split, leaving no training images.".into(),
         );
+        for clip in &clips.val {
+            warnings.push(format!("Requested held-out clip '{clip}' has no eligible images."));
+        }
         return TemporalPartition {
             train: Vec::new(),
             val: Vec::new(),
@@ -569,6 +578,32 @@ fn exclude_untimed_shared_clips(
     test: &mut Vec<SplitCandidate>,
     warnings: &mut Vec<String>,
 ) -> u64 {
+    let mut dropped_for_untimed_test: BTreeMap<String, u64> = BTreeMap::new();
+    let mut dropped_untimed_by_clip: BTreeMap<String, u64> = BTreeMap::new();
+    let mut dropped_val_for_untimed_train: BTreeMap<String, u64> = BTreeMap::new();
+
+    // Protect reserved `test` frames unconditionally (timed or untimed): if `test` has any untimed
+    // frame on clip C, temporal separation on C cannot be verified, so exclude all `train` and `val`
+    // frames from C rather than evicting the reserved `test` frame.
+    let untimed_test_clips: HashSet<String> = test
+        .iter()
+        .filter(|c| timestamp_of(c).is_none())
+        .filter_map(|c| clip_of(c).map(str::to_string))
+        .collect();
+    if !untimed_test_clips.is_empty() {
+        for split in [&mut *train, &mut *val] {
+            split.retain(|c| {
+                if let Some(clip) = clip_of(c)
+                    && untimed_test_clips.contains(clip)
+                {
+                    *dropped_for_untimed_test.entry(clip.to_string()).or_insert(0) += 1;
+                    return false;
+                }
+                true
+            });
+        }
+    }
+
     let mut clip_mask: BTreeMap<String, usize> = BTreeMap::new();
     for (idx, slice) in [train.as_slice(), val.as_slice(), test.as_slice()].iter().enumerate() {
         let bit = 1usize << idx;
@@ -580,16 +615,9 @@ fn exclude_untimed_shared_clips(
     }
     let shared: HashSet<String> =
         clip_mask.into_iter().filter(|(_, mask)| mask.count_ones() >= 2).map(|(c, _)| c).collect();
-    if shared.is_empty() {
-        return 0;
-    }
-
-    let mut dropped_untimed_by_clip: BTreeMap<String, u64> = BTreeMap::new();
-    let mut dropped_val_for_untimed_train: BTreeMap<String, u64> = BTreeMap::new();
-    // Always drop untimed frames from `val` and `test` in shared clips so untimed frames never
-    // enter held-out splits unverifiably.
-    for split in [&mut *val, &mut *test] {
-        split.retain(|c| {
+    if !shared.is_empty() {
+        // Drop untimed `val` frames in shared clips so untimed frames never enter `val` unverifiably.
+        val.retain(|c| {
             if timestamp_of(c).is_none()
                 && let Some(clip) = clip_of(c)
                 && shared.contains(clip)
@@ -599,62 +627,68 @@ fn exclude_untimed_shared_clips(
             }
             true
         });
-    }
-    // Protect reserved timed `test` frames first: always drop untimed `train` frames on any clip
-    // still present in `test`.
-    let test_clips: HashSet<String> = test.iter().filter_map(|c| clip_of(c).map(str::to_string)).collect();
-    if !test_clips.is_empty() {
-        train.retain(|c| {
-            if timestamp_of(c).is_none()
-                && let Some(clip) = clip_of(c)
-                && test_clips.contains(clip)
-            {
-                *dropped_untimed_by_clip.entry(clip.to_string()).or_insert(0) += 1;
-                return false;
-            }
-            true
-        });
-    }
-    // Next handle clips still shared between `train` and `val`: drop untimed `train` frames when
-    // at least one `train` frame survives, otherwise drop colliding `val` frames to preserve `train`.
-    let val_clips: HashSet<String> = val.iter().filter_map(|c| clip_of(c).map(str::to_string)).collect();
-    if !val_clips.is_empty() && !train.is_empty() {
-        let surviving_train = train
-            .iter()
-            .filter(|c| {
-                !(timestamp_of(c).is_none() && clip_of(c).is_some_and(|clip| val_clips.contains(clip)))
-            })
-            .count();
-        if surviving_train > 0 {
+        // Protect reserved timed `test` frames: always drop untimed `train` frames on any clip in `test`.
+        let test_clips: HashSet<String> =
+            test.iter().filter_map(|c| clip_of(c).map(str::to_string)).collect();
+        if !test_clips.is_empty() {
             train.retain(|c| {
                 if timestamp_of(c).is_none()
                     && let Some(clip) = clip_of(c)
-                    && val_clips.contains(clip)
+                    && test_clips.contains(clip)
                 {
                     *dropped_untimed_by_clip.entry(clip.to_string()).or_insert(0) += 1;
                     return false;
                 }
                 true
             });
-        } else {
-            let untimed_train_clips: HashSet<String> = train
+        }
+        // Handle clips still shared between `train` and `val`: drop untimed `train` frames when
+        // at least one `train` frame survives, otherwise drop colliding `val` frames to preserve `train`.
+        let val_clips: HashSet<String> = val.iter().filter_map(|c| clip_of(c).map(str::to_string)).collect();
+        if !val_clips.is_empty() && !train.is_empty() {
+            let surviving_train = train
                 .iter()
-                .filter(|c| timestamp_of(c).is_none())
-                .filter_map(|c| clip_of(c).map(str::to_string))
-                .collect();
-            val.retain(|c| {
-                if let Some(clip) = clip_of(c)
-                    && untimed_train_clips.contains(clip)
-                {
-                    *dropped_val_for_untimed_train.entry(clip.to_string()).or_insert(0) += 1;
-                    return false;
-                }
-                true
-            });
+                .filter(|c| {
+                    !(timestamp_of(c).is_none() && clip_of(c).is_some_and(|clip| val_clips.contains(clip)))
+                })
+                .count();
+            if surviving_train > 0 {
+                train.retain(|c| {
+                    if timestamp_of(c).is_none()
+                        && let Some(clip) = clip_of(c)
+                        && val_clips.contains(clip)
+                    {
+                        *dropped_untimed_by_clip.entry(clip.to_string()).or_insert(0) += 1;
+                        return false;
+                    }
+                    true
+                });
+            } else {
+                let untimed_train_clips: HashSet<String> = train
+                    .iter()
+                    .filter(|c| timestamp_of(c).is_none())
+                    .filter_map(|c| clip_of(c).map(str::to_string))
+                    .collect();
+                val.retain(|c| {
+                    if let Some(clip) = clip_of(c)
+                        && untimed_train_clips.contains(clip)
+                    {
+                        *dropped_val_for_untimed_train.entry(clip.to_string()).or_insert(0) += 1;
+                        return false;
+                    }
+                    true
+                });
+            }
         }
     }
 
     let mut total = 0u64;
+    for (clip, count) in dropped_for_untimed_test {
+        total += count;
+        warnings.push(format!(
+            "Excluded {count} training/validation frame(s) from shared clip '{clip}' because reserved untouched test frame(s) on that clip lacked timestamps required by guard_gap_s."
+        ));
+    }
     for (clip, count) in dropped_untimed_by_clip {
         total += count;
         warnings.push(format!(

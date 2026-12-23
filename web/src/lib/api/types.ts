@@ -187,7 +187,7 @@ export type LabelSplitStrategy = 'random' | 'temporal_blocks';
 export interface LabelImageProvenance {
   clip: string; timestamp_ms?: number | null; frame_index?: number | null;
   model_id?: string | null; model_name?: string | null; compare_model_id?: string | null; compare_model_name?: string | null;
-  reasons?: LabelSelectionReason[]; detail?: string | null; score?: number | null;
+  reasons?: (LabelSelectionReason | (string & {}))[]; detail?: string | null; score?: number | null;
   dhash?: string | null; proposed_boxes?: number | null; split_hint?: Split | null;
 }
 export interface UploadImageMeta { file?: string | null; provenance?: LabelImageProvenance | null; boxes?: Box[] | null; }
@@ -196,8 +196,8 @@ export interface LabelSplitSummary {
   train_images: number; val_images: number; test_images: number;
   excluded_unreviewed: number; excluded_unlabeled: number; excluded_guard_gap: number; excluded_near_duplicates: number;
   guard_gap_s?: number | null; dedup_dhash_distance?: number | null;
-  train_clips: string[]; val_clips: string[]; test_clips: string[];
-  min_cross_split_gap_s?: number | null; min_cross_split_dhash_distance?: number | null; warnings: string[];
+  train_clips?: string[]; val_clips?: string[]; test_clips?: string[];
+  min_cross_split_gap_s?: number | null; min_cross_split_dhash_distance?: number | null; warnings?: string[];
 }
 export interface LabelAgent {
   id: LabelAgentId; name: string; available: boolean; version: string | null;

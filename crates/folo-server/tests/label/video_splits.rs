@@ -783,4 +783,71 @@ async fn meta_security_bounds_corrupt_header_skip_and_folder_tamper_verification
             "invalid_dataset",
         )
         .await;
+
+    // 9. Upload order invariance: uploading a `train` exact copy FIRST and the reserved `test` copy
+    //    SECOND preserves both through ingest so split deduplication protects `test` and drops the
+    //    colliding `train` copy (never leaking the test frame into `train`!).
+    let ord_job: LabelJob =
+        f.app.post("/api/label/jobs", json!({ "name": "order-invariant", "classes": ["cat"] })).await;
+    let ouri = format!("/api/label/jobs/{}", ord_job.id);
+    let shared_bytes = patterned_png(91);
+    let distinct_train = patterned_png(92);
+    // First upload: train copy + distinct train frame.
+    let first: LabelImagesAdded = f
+        .app
+        .ok(upload_with_meta(
+            &format!("{ouri}/images"),
+            &[("train_dup.png", shared_bytes.clone()), ("train_ok.png", distinct_train)],
+            &json!([
+                { "file": "train_dup.png", "boxes": [], "provenance": { "clip": "train.mp4", "timestamp_ms": 0, "split_hint": "train" } },
+                { "file": "train_ok.png", "boxes": [], "provenance": { "clip": "train.mp4", "timestamp_ms": 20_000, "split_hint": "train" } }
+            ]),
+        ))
+        .await;
+    assert_eq!(first.added.len(), 2);
+    // Second upload: byte-identical frame with distinct `test` provenance arrives AFTER `train`!
+    let second: LabelImagesAdded = f
+        .app
+        .ok(upload_with_meta(
+            &format!("{ouri}/images"),
+            &[("test_orig.png", shared_bytes.clone())],
+            &json!([
+                { "file": "test_orig.png", "boxes": [], "provenance": { "clip": "holdout.mp4", "timestamp_ms": 0, "split_hint": "test" } }
+            ]),
+        ))
+        .await;
+    assert_eq!((second.added.len(), second.skipped.len()), (1, 0));
+    // Re-uploading the exact same `(bytes, clip, split_hint, timestamp_ms)` still deduplicates cleanly!
+    let repeat: LabelImagesAdded = f
+        .app
+        .ok(upload_with_meta(
+            &format!("{ouri}/images"),
+            &[("test_orig_again.png", shared_bytes)],
+            &json!([
+                { "file": "test_orig_again.png", "boxes": [], "provenance": { "clip": "holdout.mp4", "timestamp_ms": 0, "split_hint": "test" } }
+            ]),
+        ))
+        .await;
+    assert_eq!((repeat.added.len(), repeat.skipped.len()), (0, 1));
+
+    let all_ids: Vec<String> = first.added.iter().chain(second.added.iter()).map(|i| i.id.clone()).collect();
+    f.review(&ord_job.id, json!({ "image_ids": all_ids, "reviewed": true })).await;
+    let ord_pre: LabelSplitSummary = f
+        .app
+        .post(
+            &format!("{ouri}/dataset/preview"),
+            json!({
+                "val_fraction": 0.0,
+                "reviewed_only": true,
+                "split_strategy": "temporal_blocks",
+                "dedup_dhash_distance": 6
+            }),
+        )
+        .await;
+    // Reserved `test` keeps `test_orig.png` (1 test), colliding `train_dup.png` is dropped (1 train, 1 dedup)!
+    assert_eq!(
+        (ord_pre.train_images, ord_pre.val_images, ord_pre.test_images, ord_pre.excluded_near_duplicates),
+        (1, 0, 1, 1)
+    );
+    assert_eq!(ord_pre.test_clips, ["holdout.mp4"]);
 }

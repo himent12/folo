@@ -202,13 +202,31 @@ impl Labeler {
         let mut taken: HashSet<String> = state.file.images.iter().map(|r| stem_key(&r.file)).collect();
         let mut uploads: HashMap<u64, String> =
             state.file.images.iter().filter_map(|r| Some((r.hash?, r.file.clone()))).collect();
+        let mut prov_uploads: HashMap<(String, String, Option<folo_api::Split>, Option<u64>), String> = state
+            .file
+            .images
+            .iter()
+            .filter(|r| r.hash.is_some())
+            .filter_map(|r| {
+                let sha = r.sha256.as_ref()?;
+                let p = r.provenance.as_deref()?;
+                Some(((sha.clone(), p.clip.clone(), p.split_hint, p.timestamp_ms), r.file.clone()))
+            })
+            .collect();
         let mut folders: HashSet<PathBuf> =
             state.file.images.iter().filter_map(|r| r.external.clone()).collect();
         let (first_new, next_image) = (state.file.images.len(), state.file.next_image);
         for Candidate { name, source, sha256, dhash, luma_sig, size, boxes, mut provenance } in staged {
-            let reason = if let Source::Upload { hash, .. } = &source
-                && let Some(same) = uploads.get(hash)
-            {
+            let duplicate = if let Source::Upload { hash, .. } = &source {
+                if let Some(p) = provenance.as_ref() {
+                    prov_uploads.get(&(sha256.clone(), p.clip.clone(), p.split_hint, p.timestamp_ms))
+                } else {
+                    uploads.get(hash)
+                }
+            } else {
+                None
+            };
+            let reason = if let Some(same) = duplicate {
                 Some(format!("the job already has this image ({same})"))
             } else if matches!(&source, Source::Folder(path) if folders.contains(path)) {
                 Some(ALREADY_HAS_FILE.into())
@@ -236,6 +254,12 @@ impl Labeler {
                         continue;
                     }
                     uploads.insert(hash, file.clone());
+                    if let Some(p) = provenance.as_ref() {
+                        prov_uploads.insert(
+                            (sha256.clone(), p.clip.clone(), p.split_hint, p.timestamp_ms),
+                            file.clone(),
+                        );
+                    }
                     (None, Some(hash))
                 }
             };

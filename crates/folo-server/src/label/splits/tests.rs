@@ -383,6 +383,78 @@ fn guard_gap_enforces_exact_boundaries_untimed_exclusion_and_val_empty_warning()
     assert!(
         mixed_untimed.summary.warnings.iter().any(|w| w.contains("validation") && w.contains("Guard gap"))
     );
+
+    // 5. Untimed reserved `test` frame MUST NOT be evicted when `train`/`val` frames share its clip;
+    //    conflicting lower-priority frames on that clip are excluded instead with an explicit warning.
+    let untimed_test = plan_dataset_split(
+        input_of(
+            vec![
+                cand("t_other.jpg", Some("other.mp4"), Some(0), distinct_hash(0), None, Some(Split::Train)),
+                cand("t_shared.jpg", Some("shared.mp4"), Some(0), distinct_hash(1), None, Some(Split::Train)),
+                cand(
+                    "v_shared.jpg",
+                    Some("shared.mp4"),
+                    Some(30_000),
+                    distinct_hash(2),
+                    None,
+                    Some(Split::Val),
+                ),
+                cand("u_untimed.jpg", Some("shared.mp4"), None, distinct_hash(3), None, Some(Split::Test)),
+            ],
+            0,
+            0,
+        ),
+        &LabelDatasetRequest {
+            val_fraction: 0.25,
+            split_strategy: LabelSplitStrategy::TemporalBlocks,
+            guard_gap_s: Some(15.0),
+            ..Default::default()
+        },
+        false,
+    )
+    .unwrap();
+    assert_eq!(
+        (
+            untimed_test.summary.train_images,
+            untimed_test.summary.val_images,
+            untimed_test.summary.test_images,
+            untimed_test.summary.excluded_guard_gap,
+        ),
+        (1, 0, 1, 2)
+    );
+    assert_eq!(untimed_test.test.iter().map(|i| i.file.as_str()).collect::<Vec<_>>(), ["u_untimed.jpg"]);
+    assert!(untimed_test.summary.warnings.iter().any(|w| w.contains("reserved untouched test frame")));
+
+    // 6. Preview reports unmatched clip warnings even when eligible is empty or all frames are test.
+    let empty_elig = plan_dataset_split(
+        input_of(Vec::new(), 0, 2),
+        &LabelDatasetRequest {
+            split_strategy: LabelSplitStrategy::TemporalBlocks,
+            val_clips: vec!["missing_val.mp4".into()],
+            test_clips: vec!["missing_test.mp4".into()],
+            ..Default::default()
+        },
+        false,
+    )
+    .unwrap();
+    assert!(empty_elig.summary.warnings.iter().any(|w| w.contains("missing_val.mp4")));
+    assert!(empty_elig.summary.warnings.iter().any(|w| w.contains("missing_test.mp4")));
+
+    let all_test = plan_dataset_split(
+        input_of(
+            vec![cand("u0.jpg", Some("only_test.mp4"), Some(0), distinct_hash(0), None, Some(Split::Test))],
+            0,
+            0,
+        ),
+        &LabelDatasetRequest {
+            split_strategy: LabelSplitStrategy::TemporalBlocks,
+            val_clips: vec!["missing_val.mp4".into()],
+            ..Default::default()
+        },
+        false,
+    )
+    .unwrap();
+    assert!(all_test.summary.warnings.iter().any(|w| w.contains("missing_val.mp4")));
 }
 
 #[test]

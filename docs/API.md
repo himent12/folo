@@ -1012,8 +1012,8 @@ exported more than once.
   unreadable or corrupt files are skipped without saving client-supplied hashes) from which the server derives the
   authoritative 64-bit `dHash` (overwriting `provenance.dhash`) and a `64x36` local luminance signature. Invalid
   `meta` JSON, over-limit `meta` payloads, unmatched or ambiguous filenames, invalid provenance fields or
-  out-of-range `boxes` fail the request atomically with `400 invalid_body` without saving partial uploads. A file that is not a readable image, an upload with
-  the bytes of an image the job already has, or a folder image it already has (the same file) is listed in
+  out-of-range `boxes` fail the request atomically with `400 invalid_body` without saving partial uploads. A file that is not a readable image, a plain upload with
+  the bytes of an image the job already has (or a provenance-bearing upload matching an existing upload's bytes, `clip`, `split_hint` and `timestamp_ms`; provenance uploads with distinct clip/split provenance are preserved so split deduplication applies `test` priority regardless of upload order), or a folder image it already has (the same file) is listed in
   `skipped` with the reason instead of failing the request; so is everything past the job's limit of 10000
   images, and a folder without a single image (one entry for the folder, naming a few of the other files'
   extensions) or a `path` to a file that is not an image. File names are unique within a job: a second `a.jpg` becomes `a-2.jpg`. The path is taken without the
@@ -1185,7 +1185,7 @@ exported more than once.
   video with moving subjects does not collapse while exact copies and re-encoded repeats stay blocked.
   `name` defaults to the job's. Each labeled image is read once, decoded and checked against its stored size (and
   its content SHA-256 recorded when it was added) before deduplication or registration: `400 invalid_dataset` when no
-  eligible (or reviewed) image exists, no `train` image survives split filters, explicit clip overrides match nothing,
+  eligible (or reviewed) image exists, no `train` image survives split filters, any clip in `val_clips` or `test_clips` matches no eligible image,
   or a source image changed on disk since it was added (dimensions or bytes differ), `422 image_decode_failed` when a
   source image is corrupt or truncated, `404 image_not_found` when a labeled image added from a folder is no longer
   on disk (the message counts them and names one; on any failure nothing is written or registered and `dataset_id`
