@@ -92,7 +92,7 @@ are the order the project was built in; what is open is marked `[ ]` or `[~]`, m
   disappearing-object / two-model disagreement ranking, visually distinct review selection with provenance and
   model-proposed boxes, leakage-safe temporal-block / guard-gap / `dHash` + `64×36` local-luma deduplicated
   reviewed splits, confirmed fine-tuning, and honest matched-settings before/after held-out evaluation
-  (`#/datasets/label/video`, `web/src/lib/video/`, `folo-server/src/label/`, docs/LABELING.md; #1236, #1238)
+  (`#/datasets/label/video`, `web/src/lib/video/`, `folo-server/src/label/`, docs/LABELING.md; #1236, #1238, #1241)
 
 - [x] vision benchmarks: a frozen set of labeled images (from a dataset split, a labeling job, or deterministic
   generated synthetic scenes) plus a plan of stress conditions, any vision model as a contestant (FOLO models, Claude
