@@ -719,15 +719,17 @@ describe('DatasetDialog leakage-safe options and live preview', () => {
     });
     await until(() => !createBtn().disabled, 'clip preview settled');
     // Removing every image of `dashcam-02.mp4` via SSE prunes it from `val_clips` on subsequent requests.
-    clipProps.images = revVid.images.filter((im) => im.provenance?.clip !== 'dashcam-02.mp4');
+    clipProps.images = revVid.images
+      .filter((im) => im.provenance?.clip !== 'dashcam-02.mp4')
+      .map((im, idx) => (idx === 0 ? { ...im, reviewed: false } : im));
     flushSync();
     await until(() => reqs.length >= 3, 'pruned clip preview');
     expect(reqs.at(-1)?.val_clips).toBeUndefined();
 
-    // Same-count SSE review swap (one train frame reviewed, one reserved test frame unreviewed) still invalidates preview!
+    // True same-reviewed-count SSE swap (idx 0 flips false->true while test flips true->false; total reviewed stays 2).
     const beforeSwapCalls = reqs.length;
-    clipProps.images = clipProps.images!.map((im) =>
-      im.provenance?.split_hint === 'test' ? { ...im, reviewed: false } : im,
+    clipProps.images = clipProps.images!.map((im, idx) =>
+      idx === 0 ? { ...im, reviewed: true } : im.provenance?.split_hint === 'test' ? { ...im, reviewed: false } : im,
     );
     flushSync();
     await until(() => reqs.length > beforeSwapCalls, 'same-count review swap refreshes preview');
