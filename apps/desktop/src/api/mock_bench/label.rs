@@ -37,6 +37,7 @@ fn new_label_image(id: String, file: String) -> LabelImage {
         source: None,
         error: None,
         reviewed: false,
+        provenance: None,
     }
 }
 
@@ -162,6 +163,7 @@ impl MockBench {
                 run: None,
                 usage: LabelUsage::default(),
                 dataset_id: None,
+                last_export: None,
             };
             d.label_img_seq.insert(id.clone(), imgs.len() as u64);
             d.label_images.insert(id.clone(), imgs);

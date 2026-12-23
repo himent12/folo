@@ -550,6 +550,7 @@ pub(super) fn seed_data(datasets: &[DatasetFixture], models: &[Model]) -> MockBe
             cost_usd: Some(0.084),
         },
         dataset_id: None,
+        last_export: None,
     }];
     let (label_images, label_logs) = super::label::seed_default_label_data(&mut jobs);
     let label_img_seq = label_images.iter().map(|(k, v)| (k.clone(), v.len() as u64)).collect();

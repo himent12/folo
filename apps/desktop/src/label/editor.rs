@@ -692,6 +692,7 @@ mod tests {
             source: Some(LabelSource::Agent),
             error: None,
             reviewed: false,
+            provenance: None,
         }
     }
 

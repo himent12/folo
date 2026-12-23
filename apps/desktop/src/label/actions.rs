@@ -873,7 +873,10 @@ impl FoloApp {
         (form.submitting, form.error) = (true, None);
         let seq = form.seq;
         let val_fraction = LABEL_VAL_FRACTIONS[form.val_idx.min(LABEL_VAL_FRACTIONS.len() - 1)];
-        let (req, jid) = (LabelDatasetRequest { name: Some(name), val_fraction, seed: 0 }, job_id.clone());
+        let (req, jid) = (
+            LabelDatasetRequest { name: Some(name), val_fraction, seed: 0, ..Default::default() },
+            job_id.clone(),
+        );
         cx.notify();
         self.fetch_label(
             cx,

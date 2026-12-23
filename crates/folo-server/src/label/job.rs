@@ -7,8 +7,8 @@ use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use folo_api::{
-    BBox, LabelCounts, LabelEvent, LabelImage, LabelImageStatus, LabelJob, LabelJobStatus, LabelRun,
-    LabelSource, LabelUsage, LogLevel, LogLine,
+    BBox, LabelCounts, LabelEvent, LabelImage, LabelImageProvenance, LabelImageStatus, LabelJob,
+    LabelJobStatus, LabelRun, LabelSource, LabelSplitSummary, LabelUsage, LogLevel, LogLine,
 };
 use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast;
@@ -33,6 +33,8 @@ pub struct Record {
     pub hash: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dhash: Option<u64>,
     pub width: u32,
     pub height: u32,
     pub status: LabelImageStatus,
@@ -41,6 +43,8 @@ pub struct Record {
     pub error: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub reviewed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provenance: Option<LabelImageProvenance>,
 }
 
 impl Record {
@@ -58,6 +62,7 @@ impl Record {
             external,
             hash,
             sha256,
+            dhash: None,
             width,
             height,
             status: LabelImageStatus::Pending,
@@ -65,6 +70,7 @@ impl Record {
             source: None,
             error: None,
             reviewed: false,
+            provenance: None,
         }
     }
 }
@@ -82,6 +88,8 @@ pub struct JobFile {
     pub run: Option<LabelRun>,
     pub usage: LabelUsage,
     pub dataset_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_export: Option<LabelSplitSummary>,
 }
 
 impl JobFile {
@@ -98,6 +106,7 @@ impl JobFile {
             run: None,
             usage: LabelUsage::default(),
             dataset_id: None,
+            last_export: None,
         }
     }
 }
@@ -146,6 +155,7 @@ impl State {
             run: self.file.run.clone(),
             usage: self.file.usage,
             dataset_id: self.file.dataset_id.clone(),
+            last_export: self.file.last_export.clone(),
         }
     }
 
@@ -173,6 +183,7 @@ impl State {
             source: r.source,
             error: r.error.clone(),
             reviewed: self.reviewed(r),
+            provenance: r.provenance.clone().map(Box::new),
         }
     }
     pub fn record(&self, image_id: &str) -> Result<&Record> {

@@ -5,9 +5,9 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use folo_api::{
-    LabelEvent, LabelImage, LabelImagePage, LabelImageStatus, LabelImagesAdded, LabelReviewFailure,
-    LabelReviewResult, LabelSource, RemovedImage, ReviewLabelImages, SkippedImage, UpdateLabelImage,
-    label_box_revision,
+    BBox, LabelEvent, LabelImage, LabelImagePage, LabelImageProvenance, LabelImageStatus, LabelImagesAdded,
+    LabelReviewFailure, LabelReviewResult, LabelSource, RemovedImage, ReviewLabelImages, SkippedImage,
+    UpdateLabelImage, label_box_revision,
 };
 use rayon::prelude::*;
 
@@ -17,7 +17,7 @@ use crate::store::ImageData;
 use crate::util::fnv1a;
 
 use super::job::{Job, Record, State, stem_key, unique_file_name};
-use super::validate::check_boxes;
+use super::validate::{check_boxes, check_provenance};
 use super::{Labeler, MAX_IMAGES, Upload, folder_path, invalid, io_error, path_not_found};
 
 const NOT_IMAGE: &str = "not a JPEG, PNG, BMP or WebP file";
@@ -33,10 +33,17 @@ impl Labeler {
     pub fn add_uploads(&self, id: &str, uploads: Vec<Upload>) -> Result<LabelImagesAdded> {
         static N: AtomicU64 = AtomicU64::new(0);
         let job = self.job(id)?;
+        let validated: Vec<Upload> = uploads
+            .into_iter()
+            .map(|mut u| {
+                u.provenance = u.provenance.map(check_provenance).transpose()?;
+                Ok(u)
+            })
+            .collect::<Result<_>>()?;
         let dir = job.images_dir();
         std::fs::create_dir_all(&dir).map_err(|e| io_error("creating", &dir, e))?;
         let pid = std::process::id();
-        let results: Vec<_> = uploads
+        let results: Vec<_> = validated
             .into_par_iter()
             .map(|u| {
                 if !folo_data::is_image_path(Path::new(&u.name)) {
@@ -47,12 +54,26 @@ impl Labeler {
                     .map_err(|e| format!("could not be stored: {e}"))
                     .and_then(|()| folo_data::probe_size(&tmp).map_err(|_| UNREADABLE_IMAGE.to_string()));
                 match probed {
-                    Ok(size) => Ok(Candidate {
-                        name: u.name,
-                        source: Source::Upload { tmp, hash: fnv1a(&u.bytes) },
-                        sha256: super::dataset::sha256_bytes(&u.bytes),
-                        size,
-                    }),
+                    Ok(size) => {
+                        let dhash = if u.provenance.is_some() || u.boxes.is_some() {
+                            folo_data::dhash_bytes(&u.bytes).ok()
+                        } else {
+                            None
+                        };
+                        let mut provenance = u.provenance;
+                        if let (Some(p), Some(h)) = (provenance.as_mut(), dhash) {
+                            p.dhash = Some(format!("{h:016x}"));
+                        }
+                        Ok(Candidate {
+                            name: u.name,
+                            source: Source::Upload { tmp, hash: fnv1a(&u.bytes) },
+                            sha256: super::dataset::sha256_bytes(&u.bytes),
+                            dhash,
+                            size,
+                            boxes: u.boxes,
+                            provenance,
+                        })
+                    }
                     Err(reason) => {
                         let _ = std::fs::remove_file(&tmp);
                         Err(skip(u.name, reason))
@@ -122,17 +143,29 @@ impl Labeler {
     fn insert(
         &self,
         job: &Job,
-        staged: Vec<Candidate>,
+        mut staged: Vec<Candidate>,
         mut skipped: Vec<SkippedImage>,
     ) -> Result<LabelImagesAdded> {
         let mut state = job.live().inspect_err(|_| staged.iter().for_each(|c| c.source.discard()))?;
+        let num_classes = state.file.classes.len();
+        for c in &mut staged {
+            if let Some(boxes) = &c.boxes {
+                match check_boxes(boxes, num_classes, c.size) {
+                    Ok(cleaned) => c.boxes = Some(cleaned),
+                    Err(e) => {
+                        staged.iter().for_each(|cand| cand.source.discard());
+                        return Err(e);
+                    }
+                }
+            }
+        }
         let mut taken: HashSet<String> = state.file.images.iter().map(|r| stem_key(&r.file)).collect();
         let mut uploads: HashMap<u64, String> =
             state.file.images.iter().filter_map(|r| Some((r.hash?, r.file.clone()))).collect();
         let mut folders: HashSet<PathBuf> =
             state.file.images.iter().filter_map(|r| r.external.clone()).collect();
         let (first_new, next_image) = (state.file.images.len(), state.file.next_image);
-        for Candidate { name, source, sha256, size } in staged {
+        for Candidate { name, source, sha256, dhash, size, boxes, mut provenance } in staged {
             let reason = if let Source::Upload { hash, .. } = &source
                 && let Some(same) = uploads.get(hash)
             {
@@ -168,7 +201,21 @@ impl Labeler {
             };
             let id = state.file.next_image.to_string();
             state.file.next_image += 1;
-            state.file.images.push(Record::pending(id, file, external, hash, Some(sha256), size));
+            let mut record = Record::pending(id, file, external, hash, Some(sha256), size);
+            record.dhash = dhash;
+            if let Some(boxes) = boxes {
+                if let Some(p) = provenance.as_mut()
+                    && p.proposed_boxes.is_none()
+                {
+                    p.proposed_boxes = Some(boxes.len() as u32);
+                }
+                record.boxes = boxes;
+                record.status = LabelImageStatus::Labeled;
+                record.source = Some(LabelSource::Model);
+                record.reviewed = false;
+            }
+            record.provenance = provenance;
+            state.file.images.push(record);
         }
         let added: Vec<LabelImage> = state.file.images[first_new..].iter().map(|r| state.image(r)).collect();
         if !added.is_empty() {
@@ -429,7 +476,10 @@ struct Candidate {
     name: String,
     source: Source,
     sha256: String,
+    dhash: Option<u64>,
     size: (u32, u32),
+    boxes: Option<Vec<BBox>>,
+    provenance: Option<LabelImageProvenance>,
 }
 enum Source {
     Folder(PathBuf),
@@ -508,9 +558,15 @@ fn probe_folder_files(
             match slot {
                 Some(file) => skipped.push(skip(file, ALREADY_HAS_FILE)),
                 None => match results.next().expect("slot matches probe") {
-                    ((path, name), Some((size, sha256))) => {
-                        staged.push(Candidate { name, source: Source::Folder(path), sha256, size })
-                    }
+                    ((path, name), Some((size, sha256))) => staged.push(Candidate {
+                        name,
+                        source: Source::Folder(path),
+                        sha256,
+                        dhash: None,
+                        size,
+                        boxes: None,
+                        provenance: None,
+                    }),
                     ((_, file), None) => skipped.push(skip(file, UNREADABLE_IMAGE)),
                 },
             }
@@ -581,9 +637,12 @@ mod tests {
             })
             .unwrap()
             .id;
-        let uploads = Vec::from(
-            [("a.jpg", 128), ("b.jpg", 64)].map(|(n, v)| Upload { name: n.into(), bytes: test_jpeg(v) }),
-        );
+        let uploads = Vec::from([("a.jpg", 128), ("b.jpg", 64)].map(|(n, v)| Upload {
+            name: n.into(),
+            bytes: test_jpeg(v),
+            boxes: None,
+            provenance: None,
+        }));
         let imgs = labeler.add_uploads(&job_id, uploads).unwrap().added;
         let (id_a, id_b) = (imgs[0].id.clone(), imgs[1].id.clone());
         let jdir = dir2.join("label").join(&job_id);

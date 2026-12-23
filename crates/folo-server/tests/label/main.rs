@@ -6,6 +6,7 @@
 mod common;
 mod jobs;
 mod runs;
+mod video_splits;
 
 use std::path::Path;
 use std::sync::Arc;

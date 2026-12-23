@@ -14,6 +14,7 @@ use folo_api::{
     CreateLabelJob, DesignBench, ImportLabelImages, LabelAgentList, LabelDatasetRequest, LabelEvent,
     LabelImagePage, LabelImageStatus, LabelImagesAdded, LabelJobList, ReviewLabelImages, RunLogs,
     StartBenchEntry, StartBenchLoop, StartLabeling, UpdateBench, UpdateLabelImage, UpdateLabelJob,
+    UploadImageMeta,
 };
 use folo_bench::Condition;
 use futures_util::Stream;
@@ -70,6 +71,7 @@ pub(super) fn routes() -> Router<AppState> {
             }))),
         )
         .route("/label/jobs/{id}/dataset", post(handler!(created |s, id, r: LabelDatasetRequest| s.label_dataset(id, r))))
+        .route("/label/jobs/{id}/dataset/preview", post(handler!(json |s, id, r: LabelDatasetRequest| s.labeler()?.preview_dataset(id, &r))))
         .route("/bench/catalog", get(handler!(sync | s | Ok(s.benches()?.catalog()))))
         .route(
             "/bench/benchmarks",
@@ -131,18 +133,101 @@ async fn add_label_images(State(st): St, ApiPath(id): Path1, req: Request) -> Re
     }
     let mut mp = Multipart::from_request(req, &st).await?;
     let mut uploads = Vec::new();
+    let mut meta: Option<Vec<UploadImageMeta>> = None;
     while let Some(field) = mp.next_field().await.map_err(|e| Error::multipart("multipart", e))? {
-        if field.name() != Some("image") {
-            continue;
+        match field.name() {
+            Some("image") => {
+                let name = field.file_name().unwrap_or("image").to_string();
+                let bytes = field.bytes().await.map_err(|e| Error::multipart("image", e))?.to_vec();
+                uploads.push(crate::label::Upload { name, bytes, boxes: None, provenance: None });
+            }
+            Some("meta") => {
+                if meta.is_some() {
+                    return Err(invalid_body("send at most one `meta` field"));
+                }
+                let bytes = field.bytes().await.map_err(|e| Error::multipart("meta", e))?;
+                let parsed: Vec<UploadImageMeta> = serde_json::from_slice(&bytes).map_err(deserialize_err)?;
+                if parsed.len() > crate::label::MAX_IMAGES {
+                    return Err(invalid_body(format!(
+                        "meta holds at most {} entries",
+                        crate::label::MAX_IMAGES
+                    )));
+                }
+                meta = Some(parsed);
+            }
+            _ => {}
         }
-        let name = field.file_name().unwrap_or("image").to_string();
-        let bytes = field.bytes().await.map_err(|e| Error::multipart("image", e))?.to_vec();
-        uploads.push(crate::label::Upload { name, bytes });
     }
     if uploads.is_empty() {
         return Err(field_err("image", "missing (send one `image` file part per image)"));
     }
+    if let Some(entries) = meta {
+        attach_upload_meta(&mut uploads, entries)?;
+    }
     json(&st, move |s| s.labeler()?.add_uploads(&id, uploads)).await
+}
+
+fn attach_upload_meta(uploads: &mut [crate::label::Upload], entries: Vec<UploadImageMeta>) -> Result<()> {
+    if entries.is_empty() {
+        return Ok(());
+    }
+    let named = entries.iter().filter(|m| m.file.is_some()).count();
+    if named > 0 && named < entries.len() {
+        return Err(invalid_body("meta entries must either all specify `file` or all omit `file`"));
+    }
+    if named == 0 {
+        if entries.len() != uploads.len() {
+            return Err(invalid_body(format!(
+                "meta has {} entries for {} uploaded images (omit `file` only when counts match)",
+                entries.len(),
+                uploads.len()
+            )));
+        }
+        for (u, m) in uploads.iter_mut().zip(entries) {
+            u.boxes = m.boxes;
+            u.provenance = m.provenance;
+        }
+        return Ok(());
+    }
+    let mut by_name = std::collections::HashMap::with_capacity(entries.len());
+    for m in entries {
+        let key = m.file.as_deref().unwrap_or_default().trim().to_string();
+        if key.is_empty() {
+            return Err(invalid_body("meta entry `file` must not be empty"));
+        }
+        if by_name.insert(key.clone(), m).is_some() {
+            return Err(invalid_body(format!("duplicate meta entry for file '{key}'")));
+        }
+    }
+    let mut matched_keys = std::collections::HashSet::with_capacity(by_name.len());
+    for u in uploads.iter_mut() {
+        let base = u.name.rsplit(['/', '\\']).next().unwrap_or(&u.name);
+        let key = if by_name.contains_key(&u.name) {
+            Some(u.name.clone())
+        } else if by_name.contains_key(base) {
+            Some(base.to_string())
+        } else {
+            None
+        };
+        if let Some(k) = key {
+            if !matched_keys.insert(k.clone()) {
+                return Err(invalid_body(format!(
+                    "multiple uploaded images share file name '{k}'; disambiguate or match positionally"
+                )));
+            }
+            if let Some(m) = by_name.get(&k) {
+                u.boxes = m.boxes.clone();
+                u.provenance = m.provenance.clone();
+            }
+        }
+    }
+    if matched_keys.len() != by_name.len() {
+        let missing = by_name.keys().find(|k| !matched_keys.contains(*k)).expect("unmatched key");
+        return Err(invalid_body(format!(
+            "meta references '{missing}', which was not in the uploaded images"
+        )));
+    }
+    Ok(())
 }
 
 #[derive(Deserialize)]
@@ -427,6 +512,7 @@ mod tests {
             run: None,
             usage: LabelUsage::default(),
             dataset_id: None,
+            last_export: None,
         }
     }
 

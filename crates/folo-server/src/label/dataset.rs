@@ -157,6 +157,7 @@ pub(crate) fn read_verified_image(
 }
 
 /// A labeled image to write.
+#[derive(Clone)]
 pub struct Item {
     pub source: PathBuf,
     pub file: String,
@@ -186,15 +187,31 @@ pub fn write(
         order.swap(i, rng.below(i as u64 + 1) as usize);
     }
     let val = val_count(items.len(), val_fraction);
-    for (split, part) in [("val", &order[..val]), ("train", &order[val..])] {
+    let val_items: Vec<&Item> = order[..val].iter().map(|&i| &items[i]).collect();
+    let train_items: Vec<&Item> = order[val..].iter().map(|&i| &items[i]).collect();
+    let [t, v, _] = write_split(dir, classes, &train_items, &val_items, &[], provenance, None)?;
+    Ok([t, v])
+}
+
+/// Writes pre-partitioned `train`, `val` and untouched `test` items into `dir` as a YOLO dataset,
+/// optionally storing `active_learning_split.json` with the leakage/deduplication audit summary.
+pub fn write_split(
+    dir: &Path,
+    classes: &[String],
+    train: &[&Item],
+    val: &[&Item],
+    test: &[&Item],
+    provenance: &str,
+    split_summary: Option<&folo_api::LabelSplitSummary>,
+) -> std::result::Result<[usize; 3], WriteError> {
+    for (split, part) in [("test", test), ("val", val), ("train", train)] {
         if part.is_empty() {
             continue;
         }
         let (images, labels) = (dir.join("images").join(split), dir.join("labels").join(split));
         std::fs::create_dir_all(&images)?;
         std::fs::create_dir_all(&labels)?;
-        for &i in part {
-            let item = &items[i];
+        for item in part {
             let (bytes, _, _) = read_verified_image(
                 &item.source,
                 &item.file,
@@ -208,15 +225,22 @@ pub fn write(
         }
     }
     let mut yaml = format!("{provenance}\ntrain: images/train\n");
-    if val > 0 {
+    if !val.is_empty() {
         yaml.push_str("val: images/val\n");
+    }
+    if !test.is_empty() {
+        yaml.push_str("test: images/test\n");
     }
     yaml.push_str("names:\n");
     for (i, c) in classes.iter().enumerate() {
         let _ = writeln!(yaml, "  {i}: {}", serde_json::to_string(c).expect("strings serialize"));
     }
     std::fs::write(dir.join("data.yaml"), yaml)?;
-    Ok([items.len() - val, val])
+    if let Some(summary) = split_summary {
+        let json = serde_json::to_vec_pretty(summary).expect("split summary serializes");
+        std::fs::write(dir.join("active_learning_split.json"), json)?;
+    }
+    Ok([train.len(), val.len(), test.len()])
 }
 
 fn label_text(item: &Item) -> String {

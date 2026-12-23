@@ -20,7 +20,7 @@ Every module but `codes`, `json`, `omni`, `omni_readiness`, `rl`, `weights` and 
 | `src/inference.rs` | `POST /api/predict` | Inference |
 | `src/validation.rs` | `POST /api/val` | Validation |
 | `src/throughput.rs` | The throughput table, benchmark probes and run estimates | Throughput and estimates |
-| `src/label.rs` | Labeling jobs, their images, agents and events | Agent labeling |
+| `src/label.rs` | Labeling jobs, their images, video provenance, model proposals, leakage-safe split requests/summaries, agents and events | Agent labeling |
 | `src/bench/` | Benchmarks (`benchmarks.rs`), `catalog.rs`, `entries.rs`, `results.rs`, `loops.rs`, `events.rs` | Vision benchmarks |
 | `src/world/` | World models (`mod.rs`, `datasets.rs`, `runs.rs`, `events.rs`, `models.rs`, `sessions.rs`): environments, episode datasets, world training runs, `WorldEvent` SSE, evaluation/export, interactive sessions and rollouts, `FEATURE_WORLD_MODELS` / `FEATURE_WORLD_WASM` | World models |
 | `src/omni.rs` | Unified Vision-World (`FoloOmniModel`) scales, training configs, step/forecast inference reports, object-aware MPC planning objectives (`OmniPlanObjective`), and 6-axis evaluation reports (`OmniEvalReport`) | |

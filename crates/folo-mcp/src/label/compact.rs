@@ -146,6 +146,7 @@ pub fn view_text(
     let source = match v.source {
         Some(folo_api::LabelSource::Agent) => " by an agent",
         Some(folo_api::LabelSource::Manual) => " by hand",
+        Some(folo_api::LabelSource::Model) => " by a model",
         None => "",
     };
     let review = if v.reviewed { "reviewed" } else { "not reviewed" };
