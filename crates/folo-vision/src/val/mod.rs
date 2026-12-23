@@ -506,23 +506,18 @@ fn validate_views(
                     let _g = folo_core::no_grad();
                     let decoded_ba = output.decoded_on_device()?;
                     if let Some(cap) = cap
-                        && cfg.iou_alpha == DEFAULT_IOU_FUSION_ALPHA
-                        && !cfg.nms.conf_inclusive
-                        && mode == HeadMode::O2m
-                        && pairs_apply(&cfg.nms)
-                        && cfg.nms.candidate_conf() > f32::MIN_POSITIVE.sqrt()
-                        && folo_gpu::detect::supported(device)
+                        && let Some(conf_guard) = iou_pairs_conf_guard(&cfg.nms, cfg.iou_alpha, mode, device)
                     {
-                        let conf_guard = (cfg.nms.candidate_conf() * (1.0 - 1e-4)).max(0.0);
+                        let decoded_ca = decoded_ba.transpose(1, 2)?;
                         let pairs = folo_gpu::detect::multi_label_candidates_iou(
-                            &decoded_ba,
+                            &decoded_ca,
                             iou_raw,
                             conf_guard,
                             cap,
                         )?;
-                        let boxes = decoded_ba.transpose(1, 2)?.narrow(1, 0, 4)?;
+                        let boxes = decoded_ca.narrow(1, 0, 4)?;
                         let overflow = PairsOverflow::DeviceIou {
-                            decoded: decoded_ba,
+                            decoded: decoded_ca,
                             iou_raw: iou_raw.clone(),
                             iou_alpha: cfg.iou_alpha,
                         };
@@ -644,6 +639,24 @@ fn check_config_inner(model: &ValModel<'_>, classes: usize, cfg: &ValConfig) -> 
         )));
     }
     Ok(())
+}
+
+/// Conservative GPU screening threshold for IoU-head `Outputs::Pairs` compaction, or `None` when the
+/// configuration must take the dense `Outputs::DeviceIou` path.
+///
+/// Requires `conf_guard^2 >= 4 * f32::MIN_POSITIVE` (`conf >= ~2.17e-19`) so no candidate passing CPU
+/// `sqrt(p_cls * sigmoid(iou)) > conf` can have a subnormal `p_iou` flushed to zero on FTZ GPUs.
+fn iou_pairs_conf_guard(nms: &NmsConfig, iou_alpha: f32, mode: HeadMode, device: Device) -> Option<f32> {
+    if iou_alpha != DEFAULT_IOU_FUSION_ALPHA
+        || nms.conf_inclusive
+        || mode != HeadMode::O2m
+        || !pairs_apply(nms)
+        || !folo_gpu::detect::supported(device)
+    {
+        return None;
+    }
+    let conf_guard = (nms.candidate_conf() * (1.0 - 1e-4)).max(0.0);
+    (conf_guard * conf_guard >= 4.0 * f32::MIN_POSITIVE).then_some(conf_guard)
 }
 
 pub(crate) fn unmap_box(meta: &folo_data::ImageMeta, b: &Xyxy) -> Xyxy {

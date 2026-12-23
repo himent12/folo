@@ -43,6 +43,53 @@ fn host_f32_vec(t: &Tensor) -> Result<Vec<f32>> {
     }
 }
 
+struct HostPairs {
+    words: Vec<u32>,
+    boxes: Vec<f32>,
+    iou: Option<(Vec<f32>, f32)>,
+    aux: DflAux,
+}
+
+/// Download `pairs`, per-image contiguous `boxes` slices (avoiding GPU gather copies for `B > 1` strided
+/// `[B, 4, A]` slices of `[B, 4 + nc, A]`), optional `iou_raw`, and `aux` in one GPU submission.
+fn download_pairs(
+    pairs: &Tensor,
+    boxes: &Tensor,
+    overflow: &PairsOverflow,
+    aux: DflAuxOutputs,
+) -> Result<HostPairs> {
+    let b = boxes.dims().first().copied().unwrap_or(0);
+    let iou_ref = match overflow {
+        PairsOverflow::Decoded(_) => None,
+        PairsOverflow::DeviceIou { iou_raw, iou_alpha, .. } => Some((iou_raw, *iou_alpha)),
+    };
+    if b > 1 && !boxes.is_contiguous() {
+        let box_views: Vec<Tensor> = (0..b).map(|i| Ok(boxes.narrow(0, i, 1)?)).collect::<Result<_>>()?;
+        let mut primary: Vec<&Tensor> = Vec::with_capacity(1 + b + usize::from(iou_ref.is_some()));
+        primary.push(pairs);
+        primary.extend(box_views.iter());
+        if let Some((iou_raw, _)) = iou_ref {
+            primary.push(iou_raw);
+        }
+        let (host, aux) = download_with_aux(&primary, aux)?;
+        let words = host[0].to_vec::<u32>()?;
+        let mut boxes_host = Vec::with_capacity(boxes.numel());
+        for t in &host[1..=b] {
+            t.with_f32_slice(|s| boxes_host.extend_from_slice(s))?;
+        }
+        let iou = iou_ref.map(|(_, al)| Ok::<_, Error>((host_f32_vec(&host[1 + b])?, al))).transpose()?;
+        return Ok(HostPairs { words, boxes: boxes_host, iou, aux });
+    }
+    let (host, aux) = match iou_ref {
+        None => download_with_aux(&[pairs, boxes], aux)?,
+        Some((iou_raw, _)) => download_with_aux(&[pairs, boxes, iou_raw], aux)?,
+    };
+    let words = host[0].to_vec::<u32>()?;
+    let boxes_host = host[1].to_vec::<f32>()?;
+    let iou = iou_ref.map(|(_, al)| Ok::<_, Error>((host_f32_vec(&host[2])?, al))).transpose()?;
+    Ok(HostPairs { words, boxes: boxes_host, iou, aux })
+}
+
 pub(super) enum Outputs {
     Host(Vec<(Vec<Xyxy>, Vec<f32>)>),
     Device(Tensor, usize),
@@ -169,30 +216,18 @@ impl<'a> Post<'a> {
                 })?
             }
             Outputs::Pairs { pairs, boxes, overflow, cap, anchors: a } => {
-                let (host, aux) = match &overflow {
-                    PairsOverflow::Decoded(_) => download_with_aux(&[&pairs, &boxes], aux)?,
-                    PairsOverflow::DeviceIou { iou_raw, .. } => {
-                        download_with_aux(&[&pairs, &boxes, iou_raw], aux)?
-                    }
-                };
-                let words = host[0].to_vec::<u32>()?;
-                let iou_host = match &overflow {
-                    PairsOverflow::Decoded(_) => None,
-                    PairsOverflow::DeviceIou { iou_alpha, .. } => Some((host_f32_vec(&host[2])?, *iou_alpha)),
-                };
-                host[1].with_f32_slice(|boxes_host| {
-                    self.pairs_nms_host(
-                        &words,
-                        boxes_host,
-                        &overflow,
-                        iou_host.as_ref().map(|(v, al)| (v.as_slice(), *al)),
-                        cap,
-                        a,
-                        nc,
-                        &cfg.nms,
-                        &aux,
-                    )
-                })??
+                let hp = download_pairs(&pairs, &boxes, &overflow, aux)?;
+                self.pairs_nms_host(
+                    &hp.words,
+                    &hp.boxes,
+                    &overflow,
+                    hp.iou.as_ref().map(|(v, al)| (v.as_slice(), *al)),
+                    cap,
+                    a,
+                    nc,
+                    &cfg.nms,
+                    &hp.aux,
+                )?
             }
         };
         if let Some(([width, height], pixels)) = edge_pixels {
@@ -296,23 +331,12 @@ impl<'a> Post<'a> {
         nms: &NmsConfig,
         aux: &DflAux,
     ) -> Result<Vec<Vec<Detection>>> {
-        let (host, _) = match overflow {
-            PairsOverflow::Decoded(_) => {
-                download_with_aux(&[pairs, boxes], DflAuxOutputs::Host(DflAux::default()))?
-            }
-            PairsOverflow::DeviceIou { iou_raw, .. } => {
-                download_with_aux(&[pairs, boxes, iou_raw], DflAuxOutputs::Host(DflAux::default()))?
-            }
-        };
-        let iou_host = match overflow {
-            PairsOverflow::Decoded(_) => None,
-            PairsOverflow::DeviceIou { iou_alpha, .. } => Some((host_f32_vec(&host[2])?, *iou_alpha)),
-        };
+        let hp = download_pairs(pairs, boxes, overflow, DflAuxOutputs::Host(DflAux::default()))?;
         self.pairs_nms_host(
-            &host[0].to_vec::<u32>()?,
-            &host[1].to_vec::<f32>()?,
+            &hp.words,
+            &hp.boxes,
             overflow,
-            iou_host.as_ref().map(|(v, al)| (v.as_slice(), *al)),
+            hp.iou.as_ref().map(|(v, al)| (v.as_slice(), *al)),
             cap,
             a,
             nc,
@@ -353,15 +377,13 @@ impl<'a> Post<'a> {
         }
         let mut full: Vec<Option<Vec<f32>>> = vec![None; b];
         if !overflow_idx.is_empty() {
-            let views: Vec<Tensor> = match overflow {
-                PairsOverflow::Decoded(decoded) => overflow_idx
-                    .iter()
-                    .map(|&i| Ok(decoded.narrow(0, i, 1)?.transpose(1, 2)?))
-                    .collect::<Result<_>>()?,
-                PairsOverflow::DeviceIou { decoded, .. } => {
-                    overflow_idx.iter().map(|&i| Ok(decoded.narrow(0, i, 1)?)).collect::<Result<_>>()?
-                }
+            let decoded = match overflow {
+                PairsOverflow::Decoded(d) | PairsOverflow::DeviceIou { decoded: d, .. } => d,
             };
+            let views: Vec<Tensor> = overflow_idx
+                .iter()
+                .map(|&i| Ok(decoded.narrow(0, i, 1)?.transpose(1, 2)?))
+                .collect::<Result<_>>()?;
             let refs: Vec<&Tensor> = views.iter().collect();
             let (host_ov, _) = download_with_aux(&refs, DflAuxOutputs::Host(DflAux::default()))?;
             for (&i, t) in overflow_idx.iter().zip(host_ov) {

@@ -120,6 +120,9 @@ pub(crate) fn precompilable(name: &str, spec: &Spec) -> bool {
             matches!(spec.get("R"), Some(SpecVal::U32(r)) if (r as usize) <= MAX_REG_MAX)
                 && matches!(spec.get("STATS_MASK"), None | Some(SpecVal::U32(0..=3)))
         }
+        "det_candidates_iou" => {
+            !spec.is_f16() && matches!(spec.get("IOU_F16"), None | Some(SpecVal::Bool(_)))
+        }
         _ if name.starts_with("tal_") || name.starts_with("det_") => {
             u("K", 0) <= MAX_TOPK && u("K2", 0) <= MAX_TOPK && u("R", 0) <= MAX_REG_MAX
         }
@@ -411,8 +414,8 @@ mod tests {
             ("sites_decode_iou", sp!(R = 16)),
             ("sites_decode_iou", sp!(f16, R = 0)),
             ("sites_decode_iou", sp!(f16, R = 16, STATS_MASK = 3)),
-            ("det_candidates_iou", sp!()),
-            ("det_candidates_iou", sp!(f16)),
+            ("det_candidates_iou", sp!(IOU_F16 = false)),
+            ("det_candidates_iou", sp!(IOU_F16 = true)),
             ("det_bce_fwd", sp!(sg)),
             ("det_combine", sp!(sg)),
             ("reduce_rows", sp!(OP = 0, VEC4 = true, sg)),
@@ -518,6 +521,7 @@ mod tests {
             ("sites_decode_iou", sp!()),
             ("sites_decode_iou", sp!(R = 33)),
             ("sites_decode_iou", sp!(R = 16, STATS_MASK = 4)),
+            ("det_candidates_iou", sp!(f16)),
             ("muon_gemm", sp!(MODE = 3)),
             ("muon_gemm", sp!(base mu(0, 32, 4, 32), S8 = true)),
             ("muon_gemm", sp!(base mu(1, 32, 4, 32), S4 = true, S8 = true)),

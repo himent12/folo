@@ -1,10 +1,11 @@
 //! Detection kernels: the task-aligned assigner (docs/MODEL.md §7.3) and fused detection loss (§7.4) on raw
 //! buffers. [`crate::detect`] wraps them for folo-core tensors.
 
-use super::{check_buf, prod, scalar_io, use_subgroups};
+use super::strided::FN_F16_DECODE;
+use super::{check_buf, prod, use_subgroups};
 use crate::DType;
 use crate::context::GpuContext;
-use crate::error::{Result, shape_err};
+use crate::error::{GpuError, Result, shape_err};
 use crate::kernels::gemm::check_dtype;
 use crate::pipeline::{Access, KernelDef, Params, Source, Spec};
 
@@ -172,11 +173,37 @@ static BOX: KernelDef =
 static COMBINE: KernelDef =
     KernelDef { name: "det_combine", storage: &[R, R, R, R, RW, RW], source: Source::Generated(gen_combine) };
 fn gen_candidates_iou(spec: &Spec) -> String {
-    format!(
-        "{}{}",
-        common_prelude(&scalar_io("IOU_T", "LOAD_IOU", None, spec.is_f16())),
-        include_str!("../shaders/det_candidates_iou.wgsl"),
-    )
+    let iou_loader = if spec.get_bool("IOU_F16") {
+        format!(
+            "{FN_F16_DECODE}\
+             fn load_iou_prob(i: u32) -> f32 {{\n\
+             \x20   let h = (IOU[i >> 1u] >> ((i & 1u) * 16u)) & 0xffffu;\n\
+             \x20   let exp = (h >> 10u) & 0x1fu;\n\
+             \x20   let mant = h & 0x3ffu;\n\
+             \x20   if (exp == 31u) {{\n\
+             \x20       if (mant != 0u) {{ return -1.0; }}\n\
+             \x20       return select(1.0, 0.0, (h & 0x8000u) != 0u);\n\
+             \x20   }}\n\
+             \x20   let x = bitcast<f32>(f16tof32_bits(h));\n\
+             \x20   if (x >= 88.72284) {{ return 1.0; }}\n\
+             \x20   if (x <= -88.72284) {{ return 0.0; }}\n\
+             \x20   return sigmoid_f(x);\n\
+             }}\n"
+        )
+    } else {
+        "fn load_iou_prob(i: u32) -> f32 {\n\
+         \x20   let bits = IOU[i];\n\
+         \x20   let am = bits & 0x7fffffffu;\n\
+         \x20   if (am > 0x7f800000u) { return -1.0; }\n\
+         \x20   if (am == 0x7f800000u) { return select(1.0, 0.0, (bits & 0x80000000u) != 0u); }\n\
+         \x20   let x = bitcast<f32>(bits);\n\
+         \x20   if (x >= 88.72284) { return 1.0; }\n\
+         \x20   if (x <= -88.72284) { return 0.0; }\n\
+         \x20   return sigmoid_f(x);\n\
+         }\n"
+        .to_string()
+    };
+    format!("{}{}{}", common_prelude(""), include_str!("../shaders/det_candidates_iou.wgsl"), iou_loader)
 }
 
 static CANDIDATES: KernelDef = KernelDef {
@@ -624,13 +651,13 @@ pub fn multi_label_candidates(
     ctx.dispatch(&k, &[decoded, out], &p, ctx.grid_1d(ba as u64, 256)?)
 }
 
-/// Multi-label candidates with IoU-quality screening (`decoded_ba [B, A, 4 + nc]` f32 + `iou_raw [B, 1, A]`
-/// f32/f16 → `out u32 [B, 1 + 3·cap]`). Emits `(anchor, class, raw_cls bits)` for pairs passing
-/// `sqrt(clamp(raw_cls, 0, 1) * sigmoid(iou)) > conf_guard`; clears `out` first.
+/// Multi-label candidates with IoU-quality screening (`decoded_ca [B, 4 + nc, A]` f32 + `iou_raw [B, 1, A]`
+/// f32 or packed f16 → `out u32 [B, 1 + 3·cap]`). Emits `(anchor, class, raw_cls bits)` for pairs passing
+/// `sqrt(clamp(raw_cls, 0, 1) * sigmoid(iou)) > conf_guard`; works without `shader-f16`; clears `out` first.
 #[allow(clippy::too_many_arguments)]
 pub fn multi_label_candidates_iou(
     ctx: &GpuContext,
-    decoded_ba: &wgpu::Buffer,
+    decoded_ca: &wgpu::Buffer,
     iou_raw: &wgpu::Buffer,
     out: &wgpu::Buffer,
     batch: usize,
@@ -640,7 +667,9 @@ pub fn multi_label_candidates_iou(
     conf_guard: f32,
     iou_dtype: DType,
 ) -> Result<()> {
-    check_dtype(ctx, iou_dtype, "multi_label_candidates_iou")?;
+    if !matches!(iou_dtype, DType::F32 | DType::F16) {
+        return Err(GpuError::DType { op: "multi_label_candidates_iou", dtype: iou_dtype });
+    }
     if anchors == 0 || nc == 0 || cap == 0 {
         return Err(shape_err("multi_label_candidates_iou: empty head or capacity"));
     }
@@ -651,16 +680,17 @@ pub fn multi_label_candidates_iou(
     if dec.max(words) > u32::MAX as usize {
         return Err(ov());
     }
-    check_buf(decoded_ba, dec, DType::F32, "candidates_iou decoded_ba")?;
-    check_buf(iou_raw, ba, iou_dtype, "candidates_iou iou_raw")?;
+    check_buf(decoded_ca, dec, DType::F32, "candidates_iou decoded_ca")?;
+    let iou_words = if iou_dtype == DType::F16 { ba.div_ceil(2) } else { ba };
+    check_buf(iou_raw, iou_words, DType::F32, "candidates_iou iou_raw")?;
     check_buf(out, words, DType::F32, "candidates_iou output")?;
     if batch == 0 {
         return Ok(());
     }
     ctx.clear(out, 4 * words as u64);
-    let k = ctx.kernel(&CANDIDATES_IOU, Spec::new().f16(iou_dtype == DType::F16))?;
+    let k = ctx.kernel(&CANDIDATES_IOU, Spec::new().bool("IOU_F16", iou_dtype == DType::F16))?;
     let p = Params::new().uz(ba)?.uz(anchors)?.uz(nc)?.uz(cap)?.f(conf_guard);
-    ctx.dispatch(&k, &[decoded_ba, iou_raw, out], &p, ctx.grid_1d(ba as u64, 256)?)
+    ctx.dispatch(&k, &[decoded_ca, iou_raw, out], &p, ctx.grid_1d(ba as u64, 256)?)
 }
 
 /// This module's kernels, for the precompile registry (`kernels::find_def`).
