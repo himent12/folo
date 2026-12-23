@@ -401,6 +401,7 @@ fn pack_letterboxed_neg_one(src: &Image, lb: &Letterbox, pad_value: u8, dst: &mu
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn pack_view_chunk(
     image: &Image,
     chunk: &[ViewSpec],
@@ -409,18 +410,19 @@ pub(super) fn pack_view_chunk(
     pad_value: u8,
     crop_scratch: &mut Image,
     planar_buf: &mut Vec<f32>,
+    caller: &str,
 ) -> Result<Tensor> {
     let k = chunk.len();
     let (tw, th) = (target_w as usize, target_h as usize);
-    helpers::checked_shape_bytes(&[k, 3, th, tw], DType::F32, "detect_image_tiled")?;
-    let plane = tw.checked_mul(th).ok_or_else(|| {
-        OmniError::Invalid(format!("detect_image_tiled: tile plane {tw}x{th} overflows usize"))
-    })?;
+    helpers::checked_shape_bytes(&[k, 3, th, tw], DType::F32, caller)?;
+    let plane = tw
+        .checked_mul(th)
+        .ok_or_else(|| OmniError::Invalid(format!("{caller}: tile plane {tw}x{th} overflows usize")))?;
     let view_elems = plane.checked_mul(3).ok_or_else(|| {
-        OmniError::Invalid(format!("detect_image_tiled: view buffer [3, {th}, {tw}] overflows usize"))
+        OmniError::Invalid(format!("{caller}: view buffer [3, {th}, {tw}] overflows usize"))
     })?;
     let total_elems = k.checked_mul(view_elems).ok_or_else(|| {
-        OmniError::Invalid(format!("detect_image_tiled: batch buffer [{k}, 3, {th}, {tw}] overflows usize"))
+        OmniError::Invalid(format!("{caller}: batch buffer [{k}, 3, {th}, {tw}] overflows usize"))
     })?;
     planar_buf.resize(total_elems, 0.0);
 
@@ -556,6 +558,7 @@ pub(super) fn run_vision_batch<M: OmniModel + ?Sized>(
     exec: VisionExecSpec,
     nms: &NmsConfig,
     iou_alpha: f32,
+    caller: &str,
 ) -> Result<Vec<Vec<Detection>>> {
     let omni = model.omni_model();
     let batch = neg1_cpu.dims4()?.0;
@@ -568,7 +571,7 @@ pub(super) fn run_vision_batch<M: OmniModel + ?Sized>(
         let (lb, lc, lh, lw) = z.dims4()?;
         ensure_omni!(
             (lb, lc, lh, lw) == (batch, exec.c_z, exec.latent_hw[0], exec.latent_hw[1]),
-            "detect_image_tiled: codec::encode returned {:?}, expected [{batch}, {}, {}, {}]",
+            "{caller}: codec::encode returned {:?}, expected [{batch}, {}, {}, {}]",
             z.dims(),
             exec.c_z,
             exec.latent_hw[0],
@@ -585,7 +588,7 @@ pub(super) fn run_vision_batch<M: OmniModel + ?Sized>(
         let decoded = head.decode_images(iou_alpha)?;
         ensure_omni!(
             decoded.len() == chunk.len(),
-            "detect_image_tiled: head decoded {} images for {} views",
+            "{caller}: head decoded {} images for {} views",
             decoded.len(),
             chunk.len()
         );
@@ -691,8 +694,10 @@ pub fn detect_image_tiled<M: OmniModel + ?Sized>(
                 tile_cfg.pad_value,
                 &mut crop_scratch,
                 &mut planar_buf,
+                "detect_image_tiled",
             )?;
-            let mut raw = run_vision_batch(model, &batch_t, &single, exec, nms, iou_alpha)?;
+            let mut raw =
+                run_vision_batch(model, &batch_t, &single, exec, nms, iou_alpha, "detect_image_tiled")?;
             ensure_omni!(
                 raw.len() == 1,
                 "detect_image_tiled: head returned {} detection lists for 1 view",
@@ -747,8 +752,10 @@ pub fn detect_image_tiled<M: OmniModel + ?Sized>(
                     tile_cfg.pad_value,
                     &mut crop_scratch,
                     &mut planar_buf,
+                    "detect_image_tiled",
                 )?;
-                let batch_dets = run_vision_batch(model, &batch_t, sub_views, exec, nms, iou_alpha)?;
+                let batch_dets =
+                    run_vision_batch(model, &batch_t, sub_views, exec, nms, iou_alpha, "detect_image_tiled")?;
                 ensure_omni!(
                     batch_dets.len() == sub_views.len(),
                     "detect_image_tiled: head returned {} detection lists for {} views",

@@ -205,23 +205,32 @@ impl AdaptiveCropRunner {
         }
 
         let cfg = self.proposer.config().clone();
+        // Translate `cfg.crop_classes` (primary class IDs) into crop-model class IDs so per-crop
+        // NMS/top-K filters disallowed classes before applying `crop_nms.max_det`.
+        let (effective_crop_nms, skip_crop_infer) =
+            resolve_effective_crop_nms(crop_nms, cfg.crop_classes.as_deref(), self.class_remap.as_deref());
+
         let t_infer = Timer::start();
         let lb_opts =
             LetterboxOptions { scale_up: true, stride: None, center: true, pad_value: cfg.pad_value };
-        let views: Vec<ViewSpec> = proposals
-            .iter()
-            .map(|p| {
-                let rect = p.rect;
-                let lb = if rect.width == target_w && rect.height == target_h {
-                    Letterbox::identity(target_w, target_h)
-                } else {
-                    Letterbox::compute(rect.width, rect.height, target_w, target_h, &lb_opts)
-                };
-                ViewSpec { crop: Some(rect), letterbox: lb }
-            })
-            .collect();
+        let views: Vec<ViewSpec> = if skip_crop_infer {
+            Vec::new()
+        } else {
+            proposals
+                .iter()
+                .map(|p| {
+                    let rect = p.rect;
+                    let lb = if rect.width == target_w && rect.height == target_h {
+                        Letterbox::identity(target_w, target_h)
+                    } else {
+                        Letterbox::compute(rect.width, rect.height, target_w, target_h, &lb_opts)
+                    };
+                    ViewSpec { crop: Some(rect), letterbox: lb }
+                })
+                .collect()
+        };
 
-        let dfl_aux = uses_dfl_aux(crop_nms);
+        let dfl_aux = uses_dfl_aux(&effective_crop_nms);
         let mut per_crop_dets: Vec<(TileRect, Vec<Detection>)> = Vec::with_capacity(views.len());
         let mut crop_detections_raw = 0usize;
 
@@ -241,9 +250,17 @@ impl AdaptiveCropRunner {
                         cfg.pad_value,
                         &mut self.crop_scratch,
                         &mut self.planar_buf,
+                        CALLER,
                     )?;
-                    let batch_dets =
-                        run_vision_batch(crop_model, &batch_t, sub_views, exec, crop_nms, iou_alpha)?;
+                    let batch_dets = run_vision_batch(
+                        crop_model,
+                        &batch_t,
+                        sub_views,
+                        exec,
+                        &effective_crop_nms,
+                        iou_alpha,
+                        CALLER,
+                    )?;
                     ensure_omni!(
                         batch_dets.len() == sub_views.len(),
                         "{CALLER}: head returned {} detection lists for {} views",
@@ -261,10 +278,10 @@ impl AdaptiveCropRunner {
                         )?;
                         if dfl_aux
                             && has_letterbox_padding(&view.letterbox)
-                            && mapped.len() > crop_nms.max_det
+                            && mapped.len() > effective_crop_nms.max_det
                         {
                             mapped.sort_unstable_by(cmp_det_desc);
-                            mapped.truncate(crop_nms.max_det);
+                            mapped.truncate(effective_crop_nms.max_det);
                         }
                         let raw_count = mapped.len();
                         if let Some(ref remap) = self.class_remap {
@@ -397,7 +414,8 @@ fn merge_full_and_crop_detections_inner(
     }
     let crop_detections_kept = kept_crop_dets.len();
 
-    // Step 2: deduplicate kept crop detections across overlapping crops.
+    // Step 2: deduplicate kept crop detections across overlapping crops without prematurely
+    // truncating at `cfg.max_det` before Step 3 drops protected full-frame fragments.
     let mut deduped_crops = if kept_crop_dets.is_empty() {
         Vec::new()
     } else {
@@ -406,7 +424,7 @@ fn merge_full_and_crop_detections_inner(
             merge_threshold: threshold,
             merge_fusion: cfg.merge_fusion,
             class_agnostic: false,
-            max_det: cfg.max_det,
+            max_det: kept_crop_dets.len().max(1),
             ..TileConfig::default()
         };
         merge_tiled_detections(kept_crop_dets, img_w, img_h, &tile_cfg).unwrap_or_default()
@@ -640,5 +658,52 @@ fn box_overlap(a: &Xyxy, b: &Xyxy, metric: TileMergeMetric) -> f32 {
     match metric {
         TileMergeMetric::Iou => box_iou(a, b, IouKind::Iou),
         TileMergeMetric::Ios => box_ios(a, b),
+    }
+}
+
+/// Translate primary-space `crop_classes` through `class_remap` into crop-model class IDs and
+/// intersect with any caller-provided `crop_nms.classes` so per-crop NMS/top-K filters disallowed
+/// classes before applying `max_det`.
+fn resolve_effective_crop_nms(
+    crop_nms: &NmsConfig,
+    crop_classes: Option<&[u32]>,
+    class_remap: Option<&[Option<u32>]>,
+) -> (NmsConfig, bool) {
+    let mut mapped_allow: Option<Vec<u32>> = match (crop_classes, class_remap) {
+        (Some(allow), Some(remap)) => Some(
+            remap
+                .iter()
+                .enumerate()
+                .filter_map(|(crop_cls, &primary)| {
+                    primary.filter(|p| allow.contains(p)).map(|_| crop_cls as u32)
+                })
+                .collect(),
+        ),
+        (Some(allow), None) => Some(allow.to_vec()),
+        (None, Some(remap)) => Some(
+            remap
+                .iter()
+                .enumerate()
+                .filter_map(|(crop_cls, &primary)| primary.map(|_| crop_cls as u32))
+                .collect(),
+        ),
+        (None, None) => None,
+    };
+    if let Some(ref existing) = crop_nms.classes {
+        mapped_allow = Some(match mapped_allow {
+            Some(ids) => ids.into_iter().filter(|id| existing.contains(id)).collect(),
+            None => existing.clone(),
+        });
+    }
+    match mapped_allow {
+        Some(mut ids) => {
+            ids.sort_unstable();
+            ids.dedup();
+            let skip = ids.is_empty();
+            let mut nms = crop_nms.clone();
+            nms.classes = Some(ids);
+            (nms, skip)
+        }
+        None => (crop_nms.clone(), false),
     }
 }

@@ -449,3 +449,112 @@ fn runner_same_model_and_dedicated_subset_class_remap_cpu_e2e() {
     assert!(sub_out.detections.iter().any(|d| d.class == 1));
     assert_eq!(sub_out.detections.iter().filter(|d| d.class == 0).count(), 1);
 }
+
+#[test]
+fn motion_crops_do_not_duplicate_clamped_border_rects_or_overflow_extreme_radii() {
+    // 1. Border hotspot at top-left (Sol scenario: 96x64, K=4, 16x16 crop, 10x10 top-left change)
+    //    and Neon scenario (hotspots at cells 0 and core_w) must never emit exact duplicate rects.
+    let cfg = AdaptiveCropConfig::default()
+        .with_max_crops(4)
+        .with_crop_size([16, 16])
+        .with_work_width(96)
+        .with_cell_size_work(4)
+        .with_core_pad_cells(1);
+    let mut prop = AdaptiveCropProposer::new(cfg).unwrap();
+    let f0 = Image::new(96, 64, [20, 20, 20]);
+    let mut f1 = f0.clone();
+    paint_rect(&mut f1, 0, 0, 10, 10, [250, 250, 250]);
+    paint_rect(&mut f1, 10, 0, 4, 4, [180, 180, 180]);
+    let _ = prop.propose_image(&f0, &[]).unwrap();
+    let p1 = prop.propose_image(&f1, &[]).unwrap().to_vec();
+    assert!(!p1.is_empty());
+    for i in 0..p1.len() {
+        for j in (i + 1)..p1.len() {
+            assert_ne!(p1[i].rect, p1[j].rect, "duplicate clamped border rect emitted: {p1:?}");
+        }
+    }
+
+    // 2. Extreme surround_radius_cells / core_pad_cells must not overflow usize in debug builds.
+    let extreme = AdaptiveCropConfig::default()
+        .with_max_crops(2)
+        .with_crop_size([16, 16])
+        .with_work_width(96)
+        .with_cell_size_work(4)
+        .with_surround_radius_cells(usize::MAX)
+        .with_core_pad_cells(usize::MAX);
+    let mut prop_ext = AdaptiveCropProposer::new(extreme).unwrap();
+    let _ = prop_ext.propose_image(&f0, &[]).unwrap();
+    let p_ext = prop_ext.propose_image(&f1, &[]).unwrap();
+    assert!(!p_ext.is_empty() && p_ext.len() <= 2);
+}
+
+#[test]
+fn protected_fragments_do_not_exhaust_max_det_before_merge_protection() {
+    // Sol scenario: max_det = 2, two high-scoring mutually disjoint cropped player fragments inside
+    // one intact overview player, plus a lower-scoring tiny ball. Both fragments must be dropped
+    // without crowding out the ball during Step 2 crop deduplication.
+    let cfg = AdaptiveCropConfig::default().with_max_det(2);
+    let crop = TileRect { x: 0, y: 0, width: 480, height: 480 };
+    let full_player = det(40.0, 40.0, 200.0, 360.0, 0.70, 0);
+    let frag_a = det(50.0, 50.0, 110.0, 110.0, 0.98, 0);
+    let frag_b = det(130.0, 260.0, 190.0, 320.0, 0.96, 0);
+    let ball = det(320.0, 120.0, 340.0, 140.0, 0.45, 1);
+
+    let merged = merge_full_and_crop_detections(
+        &[full_player],
+        &[(crop, &[frag_a, frag_b, ball])],
+        [1000, 1000],
+        &cfg,
+    );
+    assert_eq!(merged.len(), 2, "expected full player + tiny ball, got {merged:?}");
+    assert!(merged.iter().any(|d| d.class == 0 && d.bbox == full_player.bbox));
+    assert!(merged.iter().any(|d| d.class == 1 && d.bbox == ball.bbox));
+}
+
+#[test]
+fn crop_classes_filters_before_per_crop_max_det() {
+    use folo_core::{Tensor, no_grad};
+    use folo_nn::Module;
+
+    // Build a 2-class model with class 0 (player) biased much higher than class 1 (ball), except
+    // one spatial channel pattern, and verify that with `crop_classes = Some([1])` and `max_det = 1`,
+    // class 0 never steals the single per-crop top-K slot from class 1.
+    let cfg_m = OmniModelConfig::new(
+        OmniScale::TinyTest,
+        [32, 32],
+        2,
+        2,
+        WorldActionConfig::Discrete { num_actions: 4 },
+    );
+    let model = FoloOmniModel::new(cfg_m, &mut Rng::seed(91)).unwrap();
+    {
+        let _ng = no_grad();
+        for (name, p) in model.named_parameters() {
+            if name.contains("detect_head.cls.") && name.ends_with(".out.bias") && p.dims() == [2] {
+                // Keep class 1 slightly higher on P3 or verify class 0 gets filtered out when class 0
+                // dominates across anchors; set class 1 = 0.2 and class 0 = 2.5 on P4/P5, while on P3
+                // set class 1 = 0.8 and class 0 = -2.0 so anchor argmax produces both class 0 (score~0.92)
+                // and class 1 (score~0.69) anchors!
+                let vals = if name.contains(".p3.") { [-2.0f32, 0.8] } else { [2.5f32, 0.2] };
+                p.copy_from(&Tensor::from_slice(&vals, [2]).unwrap()).unwrap();
+            }
+        }
+    }
+    model.eval();
+
+    let f0 = Image::new(64, 64, [40, 50, 60]);
+    let nms = NmsConfig { conf: 0.05, iou: 0.7, max_det: 1, ..NmsConfig::default() };
+    let acfg = AdaptiveCropConfig::default()
+        .with_max_crops(1)
+        .with_crop_size([32, 32])
+        .with_crop_classes(Some(vec![1]))
+        .with_max_det(4);
+    let mut runner = AdaptiveCropRunner::new(acfg).unwrap();
+    let out = runner.run_on_frame(&model, &f0, &[], &[], &nms, DEFAULT_IOU_FUSION_ALPHA).unwrap();
+    assert!(
+        out.detections.iter().any(|d| d.class == 1),
+        "class 1 must survive per-crop max_det=1 even when higher-scoring class 0 anchors exist: {:?}",
+        out.detections
+    );
+    assert!(out.detections.iter().all(|d| d.class == 1));
+}

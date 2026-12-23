@@ -557,7 +557,7 @@ impl AdaptiveCropProposer {
         let p_stride = gw + 1;
         for cy in 0..gh {
             let ry0 = cy.saturating_sub(r);
-            let ry1 = (cy + r + 1).min(gh);
+            let ry1 = cy.saturating_add(r).saturating_add(1).min(gh);
             for cx in 0..gw {
                 let idx = cy * gw + cx;
                 let c_val = self.ema_clean[idx];
@@ -571,7 +571,7 @@ impl AdaptiveCropProposer {
                     continue;
                 }
                 let rx0 = cx.saturating_sub(r);
-                let rx1 = (cx + r + 1).min(gw);
+                let rx1 = cx.saturating_add(r).saturating_add(1).min(gw);
                 let ring_count = (ry1 - ry0) * (rx1 - rx0) - 1;
                 let e_ring = if ring_count == 0 {
                     0.0
@@ -643,8 +643,9 @@ impl AdaptiveCropProposer {
         let crop_cells_x = ((cw as usize) / cell_px).clamp(1, gw);
         let crop_cells_y = ((ch as usize) / cell_px).clamp(1, gh);
         let pad = self.cfg.core_pad_cells;
-        let core_w = crop_cells_x.saturating_sub(2 * pad).clamp(1, gw);
-        let core_h = crop_cells_y.saturating_sub(2 * pad).clamp(1, gh);
+        let pad2 = pad.saturating_mul(2);
+        let core_w = crop_cells_x.saturating_sub(pad2).clamp(1, gw);
+        let core_h = crop_cells_y.saturating_sub(pad2).clamp(1, gh);
         let min_sal = f64::from(self.cfg.min_window_salience);
         let p_stride = gw + 1;
         let max_x = (width - cw) as f64;
@@ -679,8 +680,14 @@ impl AdaptiveCropProposer {
             let core_cy = (best_y0 as f64 + 0.5 * core_h as f64) * (cell_px as f64);
             let rx = (core_cx - half_w).round().clamp(0.0, max_x) as u32;
             let ry = (core_cy - half_h).round().clamp(0.0, max_y) as u32;
+            let rect = TileRect { x: rx, y: ry, width: cw, height: ch };
+            // Also clear the actual clamped crop's inner core and reject exact border duplicates.
+            zero_crop_core_residual(&mut self.residual, gw, gh, rect, width, height, cell_px, pad);
+            if self.proposals.iter().any(|p| p.rect == rect) {
+                continue;
+            }
             self.proposals.push(AdaptiveCropProposal {
-                rect: TileRect { x: rx, y: ry, width: cw, height: ch },
+                rect,
                 origin: CropOrigin::MotionSalience,
                 salience: best_sum as f32,
             });

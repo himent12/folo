@@ -1,6 +1,8 @@
-//! Adaptive motion-guided cropping support for `folo omni detect` (`--adaptive-crops`,
-//! `--crop-size`, `--crop-model`, `--crop-classes`, `--crop-conf`).
+//! Adaptive motion-guided cropping and decoupled overview ROI support for `folo omni detect`
+//! (`--adaptive-crops`, `--crop-size`, `--crop-model`, `--crop-vae`, `--crop-classes`,
+//! `--crop-conf`, `--crop-track-crops`, `--overview-roi`).
 
+use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::path::Path;
 
@@ -9,7 +11,7 @@ use folo_core::Device;
 use folo_data::Image;
 use folo_omni::{
     AdaptiveCropConfig, AdaptiveCropOutput, AdaptiveCropProposal, AdaptiveCropRunner, AdaptiveCropStats,
-    CropTrackHint, OmniModel, OmniWeightsMeta,
+    CropTrackHint, CutEvaluation, OmniModel, OmniWeightsMeta, SceneCutGuardConfig, StreamCutGuard,
 };
 use folo_vision::boxes::Xyxy;
 use folo_vision::nms::{Detection, NmsConfig};
@@ -26,6 +28,8 @@ use super::super::{LoadedOmniModel, attach_omni_vae, load_omni_model_any_with_ex
 const CROP_SIDE_MIN: u32 = 16;
 const CROP_SIDE_MAX: u32 = 4096;
 const DEFAULT_CROP_SIZE: [u32; 2] = [480, 480];
+const CUT_THUMB_MAX_W: u32 = 160;
+const CUT_THUMB_MAX_H: u32 = 90;
 
 /// Upfront validation of `--adaptive-crops`, companion crop flags, and `--overview-roi` before opening models.
 pub(super) fn validate_adaptive_args(args: &OmniDetectArgs) -> Result<(), CliError> {
@@ -42,6 +46,7 @@ pub(super) fn validate_adaptive_args(args: &OmniDetectArgs) -> Result<(), CliErr
         for (present, flag) in [
             (args.crop_size.is_some(), "--crop-size"),
             (args.crop_model.is_some(), "--crop-model"),
+            (args.crop_vae.is_some(), "--crop-vae"),
             (args.crop_classes.is_some(), "--crop-classes"),
             (args.crop_conf.is_some(), "--crop-conf"),
             (args.crop_track_crops.is_some(), "--crop-track-crops"),
@@ -52,6 +57,10 @@ pub(super) fn validate_adaptive_args(args: &OmniDetectArgs) -> Result<(), CliErr
             }
         }
         return Ok(());
+    }
+    if args.crop_vae.is_some() && args.crop_model.is_none() {
+        return Err(invalid_config("--crop-vae requires --crop-model")
+            .hint("pass `--crop-model <PATH>` alongside `--crop-vae <PATH>`"));
     }
     if let Some(tc) = args.crop_track_crops {
         check_bound_u64("--crop-track-crops", tc as u64, bounds::OMNI_ADAPTIVE_CROPS, "in 0..=16")?;
@@ -67,6 +76,9 @@ pub(super) fn validate_adaptive_args(args: &OmniDetectArgs) -> Result<(), CliErr
     }
     if let Some(ref path) = args.crop_model {
         check_non_empty_path("--crop-model", path)?;
+    }
+    if let Some(ref path) = args.crop_vae {
+        check_non_empty_path("--crop-vae", path)?;
     }
     if let Some(conf) = args.crop_conf {
         check_unit_f32("--crop-conf", conf)?;
@@ -209,66 +221,67 @@ pub(super) fn resolve_crop_class_remap(
         )));
     }
 
-    let distinct_non_empty = |xs: &[String]| {
-        !xs.is_empty() && xs.iter().all(|s| !s.is_empty()) && {
+    let distinct_non_empty = |xs: &[String], expected: usize| {
+        xs.len() == expected && xs.iter().all(|s| !s.trim().is_empty()) && {
             let uniq: BTreeSet<&str> = xs.iter().map(String::as_str).collect();
             uniq.len() == xs.len()
         }
     };
 
-    if distinct_non_empty(p_names) && distinct_non_empty(c_names) {
-        let mut remap = Vec::with_capacity(c_nc);
-        for (ci, cname) in c_names.iter().enumerate() {
-            let Some(pos) = p_names.iter().position(|pn| pn == cname) else {
-                return Err(invalid_config(format!(
-                    "--crop-model class `{cname}` (index {ci}) is not present in primary model classes {p_names:?}"
-                )));
-            };
-            remap.push(Some(pos as u32));
-        }
-        let is_identity = remap.len() == p_nc && remap.iter().enumerate().all(|(i, &m)| m == Some(i as u32));
-        return Ok((!is_identity).then_some(remap));
+    if !distinct_non_empty(p_names, p_nc) {
+        return Err(invalid_config(format!(
+            "primary model must declare {p_nc} unique, non-blank class_names to pair with --crop-model (found {p_names:?})"
+        )));
+    }
+    if !distinct_non_empty(c_names, c_nc) {
+        return Err(invalid_config(format!(
+            "--crop-model must declare {c_nc} unique, non-blank class_names for exact class alignment (found {c_names:?})"
+        )));
     }
 
-    // Without distinct class names on both models, require exact class count and order so swapped
-    // or mismatched classes are never silently mislabeled.
-    if c_nc != p_nc {
-        return Err(invalid_config(format!(
-            "--crop-model has {c_nc} class(es) ({c_names:?}), but primary model has {p_nc} class(es) ({p_names:?}); \
-             subset/reordered crop models require distinct matching class_names on both models"
-        )));
+    let mut remap = Vec::with_capacity(c_nc);
+    for (ci, cname) in c_names.iter().enumerate() {
+        let Some(pos) = p_names.iter().position(|pn| pn == cname) else {
+            return Err(invalid_config(format!(
+                "--crop-model class `{cname}` (index {ci}) is not present in primary model classes {p_names:?}"
+            )));
+        };
+        remap.push(Some(pos as u32));
     }
-    if !p_names.is_empty() && !c_names.is_empty() && c_names != p_names {
-        return Err(invalid_config(format!(
-            "--crop-model class_names {c_names:?} do not match primary model class_names {p_names:?}"
-        )));
-    }
-    Ok(None)
+    let is_identity = remap.len() == p_nc && remap.iter().enumerate().all(|(i, &m)| m == Some(i as u32));
+    Ok((!is_identity).then_some(remap))
 }
 
 fn load_crop_model(
     crop_path: &Path,
-    vae: Option<&Path>,
+    crop_vae: Option<&Path>,
+    primary_vae: Option<&Path>,
     device: Device,
 ) -> Result<(LoadedOmniModel, OmniWeightsMeta), CliError> {
     let (model, meta, extra) = load_omni_model_any_with_extra(crop_path, device)?;
     let is_latent = meta.model.latent_space || meta.model.latent_downsample > 1;
     let loaded = if is_latent {
-        let Some(vae_path) = vae else {
+        let Some(vae_path) = crop_vae.or(primary_vae) else {
             return Err(invalid_config(format!(
-                "--crop-model {} is a latent-space omni model; pass `--vae <PATH>` with the matching WorldVae",
+                "--crop-model {} is a latent-space omni model; pass `--crop-vae <PATH>` with the matching WorldVae (or `--vae <PATH>` when the primary model shares the same latent VAE)",
                 json::path(crop_path)
             )));
         };
         LoadedOmniModel::Latent(attach_omni_vae(model, crop_path, &extra, vae_path, "omni detect")?)
     } else {
+        if crop_vae.is_some() {
+            return Err(invalid_config(format!(
+                "--crop-model {} is a pixel-space omni model; omit `--crop-vae`",
+                json::path(crop_path)
+            )));
+        }
         LoadedOmniModel::Pixel(model)
     };
     Ok((loaded, meta))
 }
 
-/// Live adaptive cropping runner, optional dedicated crop model, and strictly causal (`<= t - 1`)
-/// track-prior hint cache.
+/// Live adaptive cropping runner, optional dedicated crop model, source-frame scene-cut guard,
+/// and strictly causal (`<= t - 1`) track-prior hint cache.
 pub(super) struct AdaptiveCropState {
     runner: AdaptiveCropRunner,
     crop_model: Option<LoadedOmniModel>,
@@ -278,7 +291,16 @@ pub(super) struct AdaptiveCropState {
     crop_classes: Option<Vec<u32>>,
     prev_hints: Vec<CropTrackHint>,
     prev_orig_size: Option<[u32; 2]>,
+    cut_guard: StreamCutGuard,
+    cut_thumb_buf: Vec<u8>,
     total_crops: usize,
+}
+
+/// Prepared source-frame cut evaluation ready to be committed once the frame succeeds.
+pub(super) struct SourceCutCheck {
+    pub(super) triggered: bool,
+    eval: CutEvaluation,
+    thumb: Option<Image>,
 }
 
 impl AdaptiveCropState {
@@ -301,8 +323,21 @@ impl AdaptiveCropState {
 
         let (crop_model, class_remap) = match args.crop_model.as_deref() {
             Some(path) => {
-                let (loaded, crop_meta) = load_crop_model(path, args.vae.as_deref(), device)?;
+                let (loaded, crop_meta) =
+                    load_crop_model(path, args.crop_vae.as_deref(), args.vae.as_deref(), device)?;
                 let remap = resolve_crop_class_remap(primary_meta, &crop_meta)?;
+                if let Some(ref allow) = crop_classes {
+                    let has_overlap = match remap.as_deref() {
+                        Some(map) => map.iter().flatten().any(|p| allow.contains(p)),
+                        None => (0..crop_meta.model.num_classes as u32).any(|c| allow.contains(&c)),
+                    };
+                    if !has_overlap {
+                        return Err(invalid_config(format!(
+                            "--crop-classes {:?} has no overlap with --crop-model classes {:?}",
+                            allow, crop_meta.model.class_names
+                        )));
+                    }
+                }
                 (Some(loaded), remap)
             }
             None => (None, None),
@@ -322,6 +357,8 @@ impl AdaptiveCropState {
         let crop_conf = args.crop_conf.unwrap_or(args.conf);
         let crop_nms =
             NmsConfig { conf: crop_conf, iou: args.iou, max_det: args.max_det, ..NmsConfig::default() };
+        let cut_guard = StreamCutGuard::new(SceneCutGuardConfig::recommended())
+            .map_err(|e| omni_error("omni detect", e))?;
 
         Ok(Some(Self {
             runner,
@@ -332,6 +369,8 @@ impl AdaptiveCropState {
             crop_classes,
             prev_hints: Vec::new(),
             prev_orig_size: None,
+            cut_guard,
+            cut_thumb_buf: Vec::new(),
             total_crops: 0,
         }))
     }
@@ -346,11 +385,64 @@ impl AdaptiveCropState {
         self.total_crops
     }
 
-    /// Reset temporal proposer state and clear causal track hints (clip boundary / scene cut).
-    pub(super) fn reset(&mut self) {
+    /// Reset temporal proposer, cached causal hints, and source cut-guard history for a new clip.
+    pub(super) fn reset_for_clip(&mut self) {
         self.runner.reset();
         self.prev_hints.clear();
         self.prev_orig_size = None;
+        self.cut_guard.reset();
+    }
+
+    /// Reset temporal proposer and cached causal hints on a detected cut without invalidating
+    /// the pending `CutEvaluation` token in `self.cut_guard`.
+    pub(super) fn reset_for_cut(&mut self) {
+        self.runner.reset();
+        self.prev_hints.clear();
+    }
+
+    /// Evaluate the full source frame (independent of `--overview-roi`) for either a source
+    /// resolution change or a hard scene cut, returning a transactional [`SourceCutCheck`].
+    pub(super) fn evaluate_source_cut(
+        &mut self,
+        orig_frame: &Image,
+        is_clip_start: bool,
+    ) -> Result<SourceCutCheck, CliError> {
+        let orig_size = [orig_frame.width, orig_frame.height];
+        let prepare =
+            |guard: &StreamCutGuard, buf: &mut Vec<u8>| -> Result<(CutEvaluation, Option<Image>), CliError> {
+                match downsample_cut_thumb(orig_frame, buf) {
+                    Cow::Borrowed(img) => {
+                        let eval = guard.evaluate(img).map_err(|e| omni_error("omni detect", e))?;
+                        Ok((eval, None))
+                    }
+                    Cow::Owned(img) => {
+                        let eval = guard.evaluate(&img).map_err(|e| omni_error("omni detect", e))?;
+                        Ok((eval, Some(img)))
+                    }
+                }
+            };
+        if is_clip_start {
+            self.reset_for_clip();
+            let (eval, thumb) = prepare(&self.cut_guard, &mut self.cut_thumb_buf)?;
+            return Ok(SourceCutCheck { triggered: false, eval, thumb });
+        }
+        let size_changed = self.prev_orig_size.is_some_and(|prev| prev != orig_size);
+        if size_changed {
+            self.runner.reset();
+            self.prev_hints.clear();
+            self.cut_guard.reset();
+            let (eval, thumb) = prepare(&self.cut_guard, &mut self.cut_thumb_buf)?;
+            return Ok(SourceCutCheck { triggered: true, eval, thumb });
+        }
+        let (eval, thumb) = prepare(&self.cut_guard, &mut self.cut_thumb_buf)?;
+        Ok(SourceCutCheck { triggered: eval.is_cut(), eval, thumb })
+    }
+
+    /// Commit a [`SourceCutCheck`] after the frame succeeds so the cut baseline stays transactional.
+    pub(super) fn commit_source_cut(&mut self, orig_frame: &Image, check: SourceCutCheck) {
+        let img: &Image = check.thumb.as_ref().unwrap_or(orig_frame);
+        self.cut_guard.commit(img, check.eval);
+        self.prev_orig_size = Some([orig_frame.width, orig_frame.height]);
     }
 
     /// Execute adaptive crops on `orig_frame` using strictly causal hints from frame `<= t - 1`
@@ -421,7 +513,13 @@ impl AdaptiveCropState {
             let (min_x, max_x) = (ox, (ox + rw).min(orig_size[0] as f32));
             let (min_y, max_y) = (oy, (oy + rh).min(orig_size[1] as f32));
             for tr in tracks {
-                if !allow_class(tr.class_id) || !tr.score.is_finite() {
+                if !allow_class(tr.class_id)
+                    || !tr.score.is_finite()
+                    || !tr.bbox.x1.is_finite()
+                    || !tr.bbox.y1.is_finite()
+                    || !tr.bbox.x2.is_finite()
+                    || !tr.bbox.y2.is_finite()
+                {
                     continue;
                 }
                 let x1 = (ox + tr.bbox.x1 * sx).clamp(min_x, max_x);
@@ -483,14 +581,50 @@ pub(super) fn project_detections_to_orig(
     let (min_y, max_y) = (oy, (oy + rh).min(orig_size[1] as f32));
     dets.iter()
         .filter_map(|d| {
+            if !(d.score.is_finite()
+                && d.bbox.x1.is_finite()
+                && d.bbox.y1.is_finite()
+                && d.bbox.x2.is_finite()
+                && d.bbox.y2.is_finite())
+            {
+                return None;
+            }
             let x1 = (ox + d.bbox.x1 * sx).clamp(min_x, max_x);
             let y1 = (oy + d.bbox.y1 * sy).clamp(min_y, max_y);
             let x2 = (ox + d.bbox.x2 * sx).clamp(min_x, max_x);
             let y2 = (oy + d.bbox.y2 * sy).clamp(min_y, max_y);
-            (d.score.is_finite() && x1.is_finite() && y1.is_finite() && x2 > x1 && y2 > y1)
-                .then_some(Detection { bbox: Xyxy::new(x1, y1, x2, y2), score: d.score, class: d.class })
+            (x2 > x1 && y2 > y1).then_some(Detection {
+                bbox: Xyxy::new(x1, y1, x2, y2),
+                score: d.score,
+                class: d.class,
+            })
         })
         .collect()
+}
+
+/// Strided RGB24 thumbnail (`<= 160x90`) for sub-millisecond full-frame scene-cut checks on 4K
+/// streams without copying tens of megabytes per frame.
+fn downsample_cut_thumb<'a>(frame: &'a Image, scratch: &mut Vec<u8>) -> Cow<'a, Image> {
+    if frame.width <= CUT_THUMB_MAX_W && frame.height <= CUT_THUMB_MAX_H {
+        return Cow::Borrowed(frame);
+    }
+    let tw = frame.width.clamp(1, CUT_THUMB_MAX_W);
+    let th = frame.height.clamp(1, CUT_THUMB_MAX_H);
+    let sw = frame.width as usize;
+    let sh = frame.height as usize;
+    scratch.resize((tw as usize) * (th as usize) * 3, 0);
+    for ty in 0..th as usize {
+        let sy = (ty * sh) / (th as usize);
+        let src_row = sy * sw * 3;
+        let dst_row = ty * (tw as usize) * 3;
+        for tx in 0..tw as usize {
+            let sx = (tx * sw) / (tw as usize);
+            let si = src_row + sx * 3;
+            let di = dst_row + tx * 3;
+            scratch[di..di + 3].copy_from_slice(&frame.data[si..si + 3]);
+        }
+    }
+    Cow::Owned(Image { width: tw, height: th, data: scratch.clone() })
 }
 
 /// Serialize per-frame adaptive crop proposals into `[{"rect": [x, y, w, h], "origin": "...", "salience": ...}]`.
@@ -510,4 +644,27 @@ pub(super) fn proposals_to_json(proposals: &[AdaptiveCropProposal]) -> Vec<Value
 /// Serialize per-frame [`AdaptiveCropStats`] to JSON.
 pub(super) fn stats_to_json(stats: &AdaptiveCropStats) -> Value {
     serde_json::to_value(stats).expect("AdaptiveCropStats serializes")
+}
+
+#[cfg(test)]
+mod tests {
+    use folo_vision::boxes::Xyxy;
+    use folo_vision::nms::Detection;
+
+    use super::project_detections_to_orig;
+
+    #[test]
+    fn project_detections_drops_non_finite_coordinates_before_clamping() {
+        let dets = [
+            Detection { bbox: Xyxy::new(4.0, 4.0, f32::INFINITY, 12.0), score: 0.9, class: 0 },
+            Detection { bbox: Xyxy::new(f32::NEG_INFINITY, 4.0, 12.0, 12.0), score: 0.9, class: 0 },
+            Detection { bbox: Xyxy::new(4.0, f32::NAN, 12.0, 12.0), score: 0.9, class: 0 },
+            Detection { bbox: Xyxy::new(4.0, 4.0, 12.0, 12.0), score: f32::NAN, class: 0 },
+            Detection { bbox: Xyxy::new(4.0, 4.0, 12.0, 12.0), score: 0.8, class: 1 },
+        ];
+        let out = project_detections_to_orig(&dets, [32, 32], Some([10, 20, 74, 84]), [100, 100]);
+        assert_eq!(out.len(), 1, "only the single finite detection should survive projection: {out:?}");
+        assert_eq!(out[0].class, 1);
+        assert_eq!(out[0].bbox, Xyxy::new(18.0, 28.0, 34.0, 44.0));
+    }
 }

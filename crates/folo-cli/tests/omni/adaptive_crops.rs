@@ -3,12 +3,16 @@
 use std::path::Path;
 
 use folo_core::rng::Rng;
-use folo_omni::{FoloOmniModel, OmniModelConfig, OmniScale, OmniWeightsMeta, save_omni_weights};
+use folo_omni::{
+    FoloOmniModel, OmniModelConfig, OmniScale, OmniWeightsMeta, save_omni_weights, vae_fingerprint,
+};
 use folo_test_support::TestDir;
-use folo_world::{OdeSolver, WorldActionConfig};
+use folo_world::{OdeSolver, WorldActionConfig, WorldVae, WorldVaeConfig, WorldVaeMeta, save_world_vae};
 use serde_json::json;
 
-use crate::common::{assert_describe_has, assert_match, cmd_err, cmd_json, cmd_ok, s, varr, vs};
+use crate::common::{
+    assert_describe_has, assert_match, cmd_err, cmd_json, cmd_ok, edit_folo_meta, s, varr, vs,
+};
 
 fn save_custom_tiny_omni(path: &Path, class_names: Vec<&str>, num_classes: usize, seed: u64) {
     let mut cfg = OmniModelConfig::new(
@@ -53,6 +57,7 @@ fn describe_omni_detect_exposes_adaptive_crop_flags_and_bounds() {
             "adaptive_crops",
             "crop_size",
             "crop_model",
+            "crop_vae",
             "crop_classes",
             "crop_conf",
             "crop_track_crops",
@@ -105,8 +110,10 @@ fn adaptive_crops_zero_preserves_schema_parity_and_rejects_invalid_flags() {
         "--crop-size 64",
         "--adaptive-crops 0 --crop-size 64",
         "--crop-model other.folo",
+        "--crop-vae vae.folo",
         "--crop-classes ball",
         "--crop-conf 0.2",
+        "--adaptive-crops 2 --crop-vae vae.folo",
         "--adaptive-crops 17",
         "--adaptive-crops 2 --crop-size 15",
         "--adaptive-crops 2 --crop-size 4097",
@@ -191,12 +198,14 @@ fn adaptive_crops_dedicated_crop_model_remapping_and_validation() {
     let swapped = dir.join("crop_swapped_2cls.folo");
     let mismatched = dir.join("crop_wrong_1cls.folo");
     let unnamed_1cls = dir.join("crop_unnamed_1cls.folo");
+    let unnamed_2cls = dir.join("crop_unnamed_2cls.folo");
 
     save_custom_tiny_omni(&primary, vec!["player", "ball"], 2, 17);
     save_custom_tiny_omni(&ball_only, vec!["ball"], 1, 23);
     save_custom_tiny_omni(&swapped, vec!["ball", "player"], 2, 31);
     save_custom_tiny_omni(&mismatched, vec!["drone"], 1, 37);
     save_custom_tiny_omni(&unnamed_1cls, vec![], 1, 41);
+    save_custom_tiny_omni(&unnamed_2cls, vec![], 2, 43);
 
     let img = dir.join("scene.png");
     write_dot_frame(&img, 96, 64, Some((40, 28)));
@@ -224,8 +233,8 @@ fn adaptive_crops_dedicated_crop_model_remapping_and_validation() {
         assert_eq!(vs(&d["name"]), "ball");
     }
 
-    // Unknown class name or unnamed count mismatch must fail with `invalid_config`.
-    for bad_crop in [&mismatched, &unnamed_1cls] {
+    // Unknown class name or unnamed crop models (even equal-count!) must fail with `invalid_config`.
+    for bad_crop in [&mismatched, &unnamed_1cls, &unnamed_2cls] {
         cmd_err(
             &["omni", "detect", "--model", s(&primary), "--crop-model", s(bad_crop), "--image", s(&img)],
             "--adaptive-crops 2 --crop-size 32 --device cpu",
@@ -233,6 +242,147 @@ fn adaptive_crops_dedicated_crop_model_remapping_and_validation() {
             "invalid_config",
         );
     }
+
+    // Disjoint `--crop-classes` vs `--crop-model` classes must fail with `invalid_config`.
+    cmd_err(
+        &["omni", "detect", "--model", s(&primary), "--crop-model", s(&ball_only), "--image", s(&img)],
+        "--adaptive-crops 2 --crop-size 32 --crop-classes player --device cpu",
+        2,
+        "invalid_config",
+    );
+
+    // Pixel overview + latent `--crop-model`: rejected without `--crop-vae`, succeeds with `--crop-vae`,
+    // and pixel `--crop-model` rejects `--crop-vae`.
+    let latent_crop = dir.join("crop_latent_ball.folo");
+    let crop_vae = dir.join("crop_vae.folo");
+    {
+        let vae_cfg = WorldVaeConfig::new(4, 4).with_base_channels(8).with_groups(4).with_latent_scale(0.5);
+        let vae = WorldVae::new(vae_cfg.clone(), &mut Rng::seed(141)).unwrap();
+        save_world_vae(&crop_vae, &vae, &WorldVaeMeta::new(vae_cfg).unwrap(), None).unwrap();
+        let cfg = OmniModelConfig::new(
+            OmniScale::TinyTest,
+            [128, 128],
+            1,
+            2,
+            WorldActionConfig::Discrete { num_actions: 4 },
+        )
+        .with_latent(4, 4)
+        .with_class_names(vec!["ball".to_string()]);
+        let model = FoloOmniModel::new(cfg.clone(), &mut Rng::seed(142)).unwrap();
+        let meta = OmniWeightsMeta::new(cfg, OdeSolver::Euler, 1, None).unwrap();
+        save_omni_weights(&latent_crop, &model, &meta, None).unwrap();
+        let fp = vae_fingerprint(&vae).unwrap();
+        edit_folo_meta(&latent_crop, |m| {
+            m.insert("folo.omni.vae_latent_scale".into(), json!("0.5"));
+            m.insert("folo.omni.vae_fingerprint".into(), json!(fp.to_string()));
+        });
+    }
+    cmd_err(
+        &["omni", "detect", "--model", s(&primary), "--crop-model", s(&latent_crop), "--image", s(&img)],
+        "--adaptive-crops 1 --crop-size 128 --device cpu",
+        2,
+        "invalid_config",
+    );
+    cmd_err(
+        &[
+            "omni",
+            "detect",
+            "--model",
+            s(&primary),
+            "--crop-model",
+            s(&ball_only),
+            "--crop-vae",
+            s(&crop_vae),
+            "--image",
+            s(&img),
+        ],
+        "--adaptive-crops 1 --crop-size 32 --device cpu",
+        2,
+        "invalid_config",
+    );
+    let done_lat = cmd_ok(
+        &[
+            "omni",
+            "detect",
+            "--model",
+            s(&primary),
+            "--crop-model",
+            s(&latent_crop),
+            "--crop-vae",
+            s(&crop_vae),
+            "--image",
+            s(&img),
+        ],
+        "--adaptive-crops 1 --crop-size 128 --conf 0.999 --crop-conf 0.001 --device cpu",
+    );
+    assert_eq!(done_lat["total_crops"].as_u64().unwrap(), 1);
+    for d in varr(&done_lat["detections"]) {
+        assert_eq!(d["class"].as_u64().unwrap(), 1);
+        assert_eq!(vs(&d["name"]), "ball");
+    }
+}
+
+#[test]
+fn adaptive_crops_resets_both_overview_and_proposer_on_scene_cut_and_resolution_change() {
+    let dir = TestDir::new("cli-omni-adaptive-cut-reset");
+    let model = dir.join("primary.folo");
+    save_custom_tiny_omni(&model, vec!["player", "ball"], 2, 53);
+
+    let frames = dir.join("frames");
+    std::fs::create_dir_all(&frames).unwrap();
+    let write_scene = |name: &str, w: u32, h: u32, bg: [u8; 3], roi_bg: [u8; 3], dot: Option<(u32, u32)>| {
+        let img = image::RgbImage::from_fn(w, h, |x, y| {
+            if let Some((dx, dy)) = dot
+                && x >= dx
+                && x < dx + 8
+                && y >= dy
+                && y < dy + 8
+            {
+                return image::Rgb([250, 20, 20]);
+            }
+            if x < 32 && y < 32 { image::Rgb(roi_bg) } else { image::Rgb(bg) }
+        });
+        img.save(frames.join(name)).unwrap();
+    };
+
+    // Frames 0..=4: dark shot (5 frames >= min_shot_len 4) with a moving red dot on frames 1..=4.
+    // Top-left 32x32 overview ROI stays constant [20, 20, 20] across the cut at frame 5 so only
+    // full-frame source cut detection can catch the cut!
+    for i in 0..5u32 {
+        let dot = (i > 0).then_some((40 + i * 8, 36));
+        write_scene(&format!("{i:04}.png"), 96, 64, [15, 20, 25], [20, 20, 20], dot);
+    }
+    // Frame 5: same-resolution hard cut outside the overview ROI (bright white background).
+    write_scene("0005.png", 96, 64, [240, 240, 240], [20, 20, 20], None);
+    // Frame 6: source resolution change (96x64 -> 128x80).
+    write_scene("0006.png", 128, 80, [240, 240, 240], [20, 20, 20], None);
+
+    let (code, events, err) = cmd_json(
+        &["omni", "detect", "--model", s(&model), "--frames", s(&frames)],
+        "--overview-roi 0,0,32,32 --adaptive-crops 2 --crop-size 32 --crop-classes ball --conf 0.001 --crop-conf 0.001 --device cpu",
+    );
+    assert_eq!(code, 0, "{err}");
+    let fevs: Vec<&serde_json::Value> = events.iter().filter(|e| e["event"] == "frame").collect();
+    assert_eq!(fevs.len(), 7);
+    assert_eq!(fevs[1]["used_prior"], json!(true));
+    assert_eq!(fevs[4]["used_prior"], json!(true));
+
+    // Frame 5 (hard cut outside overview ROI) must reset BOTH overview (`used_prior: false`) and
+    // adaptive proposer (no stale motion_salience or track_prior from frame 4 -> sweep_fallback only).
+    assert_eq!(fevs[5]["used_prior"], json!(false), "hard cut must reset overview engine: {}", fevs[5]);
+    assert!(
+        varr(&fevs[5]["adaptive_crops"]).iter().all(|c| vs(&c["origin"]) == "sweep_fallback"),
+        "hard cut must reset adaptive proposer baseline and hints: {}",
+        fevs[5]["adaptive_crops"]
+    );
+
+    // Frame 6 (source resolution change) must also reset BOTH overview and adaptive proposer.
+    assert_eq!(fevs[6]["used_prior"], json!(false), "source resize must reset overview engine: {}", fevs[6]);
+    assert!(
+        varr(&fevs[6]["adaptive_crops"]).iter().all(|c| vs(&c["origin"]) == "sweep_fallback"),
+        "source resize must reset adaptive proposer baseline and hints: {}",
+        fevs[6]["adaptive_crops"]
+    );
 }
 
 #[test]

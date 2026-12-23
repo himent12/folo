@@ -560,6 +560,9 @@ define_args! {
         /// With `--adaptive-crops`: optional dedicated `.folo` (`folo.task = "omni"`) detector for crops [default: reuse `--model`].
         #[arg(long, value_name = "PATH")]
         pub crop_model: Option<PathBuf>,
+        /// With `--crop-model`: optional `.folo` (`folo.task = "world-vae"`) VAE for a latent `--crop-model` (allows pairing a pixel overview with a latent crop model or distinct VAEs).
+        #[arg(long, value_name = "PATH")]
+        pub crop_vae: Option<PathBuf>,
         /// With `--adaptive-crops`: comma-separated primary class names or numeric IDs kept from crop detections (e.g. `ball` or `1`).
         #[arg(long, value_name = "CSV")]
         pub crop_classes: Option<String>,

@@ -172,10 +172,11 @@ Evaluated `folo omni detect --stdin-rgb24 3840x2160` on the real TeamTrack 4K vi
 `180` samples/clip) reprojected and scored against all original unclipped `3840×2160` source labels at the
 exact `#1131` circular `38.4 px` center radius (`IoU >= 0.50`, 101-point COCO AP50, `NWD-AP50(C=76.8)`).
 Both `court.folo` (`320×96` overview, `["player", "ball"]`) and `spotter.folo` (`192×192` crop detector,
-`["ball"]`, remapped cleanly into primary class `1`) were trained strictly on the four Q2 clips. Passing
-`--overview-roi 384,648,3456,1368` keeps `court.folo` on its native ROI aspect ratio and reprojects boxes
-to `3840×2160`, while `--adaptive-crops K --crop-size 480` searches all `3840×2160` pixels (`1 + K` total
-detector passes per sample vs. `1 + 27 = 28` RGB-only or `1 + 54 = 55` dual-pass workaround passes).
+`["ball"]`, remapped cleanly into primary class `1`) were trained strictly on the four Q2 clips. Passing `--overview-roi 384,648,3456,1368` crops the `3072×720` (`4.27:1`) court band and stretches it
+to `court.folo`'s `320×96` (`3.33:1`) training/inference input (matching `#1131`'s preprocessing) before
+reprojecting overview boxes back to `3840×2160`, while `--adaptive-crops K --crop-size 480` searches all
+`3840×2160` pixels (`1 + K` total detector passes per sample vs. `1 + 27 = 28` RGB-only or `1 + 54 = 55`
+dual-pass workaround passes).
 
 ### Validation (`Q4_side_270-300`, 180 balls: 168 in-ROI + 12 OOR, 1,800 players; CPU `opt-level=3`)
 
@@ -208,7 +209,8 @@ wide `320×96` court views rather than crop-scale patches.
 | `K=4`, `track=1` (causal track + motion, 5 passes) | `clip4` | `@0.25` | 0.9412 / 1757/1800 | 0.3450 | 0.4059 | 89/180 (89/180, 0/0) | 319 | 0.218 | 0.303 |
 | `K=4`, `track=1` (causal track + motion, 5 passes) | `clip4` | `@0.70` | 0.9412 / 1757/1800 | 0.3450 | 0.4059 | 55/180 (55/180, 0/0) | 27 | 0.671 | 0.420 |
 
-Measured Rust proposal overhead on full `3840×2160` frames is `0.76–0.88 ms/frame` (`merge_ms = 0.07–0.08 ms/frame`),
+Measured Rust proposal overhead on full `3840×2160` frames is `0.74–0.88 ms/frame` (`0.74–0.80 ms` on
+`val`, `0.76–0.88 ms` on holdouts; `merge_ms = 0.07–0.08 ms/frame`),
 player AP50 is preserved (`0.9158` vs. `0.9145` on `primary3`, `0.9412` vs. `0.9419` on `clip4`), out-of-ROI
 high-arc/sideline balls are recovered (`25/42` at `@0.25`, `18/42` at `@0.70`), and causal track priors lift
 ball hits by `+12` (`primary3`) / `+19` (`clip4`) at identical `K=4` cost. Without causal temporal confidence

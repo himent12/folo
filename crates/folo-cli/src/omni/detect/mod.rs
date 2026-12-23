@@ -280,21 +280,24 @@ fn detect_with_model<M: OmniModel>(
             clip_index += 1;
         }
         let tf = Instant::now();
-        let step_out = if idx == 0 || item.reset {
-            if let Some(ref mut ad) = adaptive {
-                ad.reset();
+        let orig_frame: &Image = item.orig.as_deref().unwrap_or(&item.resized);
+        let is_clip_start = idx == 0 || item.reset;
+        let cut_check = match adaptive.as_mut() {
+            Some(ad) => Some(ad.evaluate_source_cut(orig_frame, is_clip_start)?),
+            None => None,
+        };
+        let reset_engine = is_clip_start || cut_check.as_ref().is_some_and(|c| c.triggered);
+        let step_out = if reset_engine {
+            if let Some(ref mut ad) = adaptive
+                && !is_clip_start
+            {
+                ad.reset_for_cut();
             }
             engine.reset(&item.resized, args.seed).map_err(|e| omni_error("omni detect", e))?
         } else {
-            let out = engine
+            engine
                 .detect_next(&item.resized, item.prev_action.as_ref())
-                .map_err(|e| omni_error("omni detect", e))?;
-            if engine.last_scene_cut().is_some()
-                && let Some(ref mut ad) = adaptive
-            {
-                ad.reset();
-            }
-            out
+                .map_err(|e| omni_error("omni detect", e))?
         };
 
         let filtered_dets: Vec<_> =
@@ -306,7 +309,6 @@ fn detect_with_model<M: OmniModel>(
         let ant_orig = project_detections_to_orig(&filtered_ant, target_size, overview_roi, item.orig_size);
 
         let (boxes, crop_out) = if let Some(ref mut ad) = adaptive {
-            let orig_frame: &Image = item.orig.as_deref().unwrap_or(&item.resized);
             let co = ad.run_frame(engine.model(), orig_frame, &full_orig)?;
             ad.update_causal_hints(
                 &step_out.tracks,
@@ -316,6 +318,9 @@ fn detect_with_model<M: OmniModel>(
                 item.orig_size,
                 args.track,
             );
+            if let Some(check) = cut_check {
+                ad.commit_source_cut(orig_frame, check);
+            }
             let boxes =
                 detections_to_scored_boxes(&co.detections, &class_names, item.orig_size, item.orig_size);
             (boxes, Some(co))
@@ -497,6 +502,14 @@ fn tracks_to_json(
     tracks
         .iter()
         .filter_map(|tr| {
+            if !(tr.score.is_finite()
+                && tr.bbox.x1.is_finite()
+                && tr.bbox.y1.is_finite()
+                && tr.bbox.x2.is_finite()
+                && tr.bbox.y2.is_finite())
+            {
+                return None;
+            }
             let (x1, y1) =
                 ((ox + tr.bbox.x1 * sx).clamp(min_x, max_x), (oy + tr.bbox.y1 * sy).clamp(min_y, max_y));
             let (x2, y2) =
