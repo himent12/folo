@@ -118,11 +118,13 @@ pub(crate) fn precompilable(name: &str, spec: &Spec) -> bool {
         }
         "detect" | "sites_decode" | "sites_decode_iou" => {
             matches!(spec.get("R"), Some(SpecVal::U32(r)) if (r as usize) <= MAX_REG_MAX)
+                && matches!(spec.get("STATS_MASK"), None | Some(SpecVal::U32(0..=3)))
         }
         _ if name.starts_with("tal_") || name.starts_with("det_") => {
             u("K", 0) <= MAX_TOPK && u("K2", 0) <= MAX_TOPK && u("R", 0) <= MAX_REG_MAX
         }
         "max_pool2d" => super::pooling::maxpool_fits(spec),
+        "sppf_maxpool3" => super::pooling::sppf_maxpool3_fits(spec),
         "pool" | "pool_idx" | "pool_bw_idx" => super::pool_grad::pool_tiled_fits(name, spec),
         "bn_fused_fwd" | "bn_fused_bwd" => super::norm::fused_fits(spec),
         "arg_reduce_rows" => spec.get_u32("MODE", 0) <= 2,
@@ -300,6 +302,10 @@ mod tests {
             ("max_pool2d", sp!(PLANE_VEC4 = true, PLANE_CAP = 256, KH = 5, KW = 5, f16)),
             ("max_pool2d", sp!(PLANE_VEC4 = true, PLANE_CAP = 512, KH = 5, KW = 5)),
             ("max_pool2d", sp!(TILED_VEC4 = true, KH = 3, KW = 7)),
+            ("sppf_maxpool3", sp!(MODE = 0, PLANE_CAP = 100, f16)),
+            ("sppf_maxpool3", sp!(MODE = 0, PLANE_CAP = 512)),
+            ("sppf_maxpool3", sp!(MODE = 1, PLANE_CAP = 1024, f16)),
+            ("sppf_maxpool3", sp!(MODE = 2, f16)),
             ("pool_idx", sp!(MODE = 0, TILED = true, KH = 5, KW = 5)),
             ("pool_idx", sp!(MODE = 0, PLANE_VEC4 = true, PLANE_CAP = 256, KH = 5, KW = 5)),
             ("pool_idx", sp!(MODE = 0, PLANE_VEC4 = true, PLANE_CAP = 512, KH = 5, KW = 5)),
@@ -378,9 +384,13 @@ mod tests {
             ("det_box", sp!(R = 2, K = 1, MODE = 0, BOX_KIND = 1, HAS_OT = false, SAFE_SPLIT = false)),
             ("det_dfl_stats", sp!(f16, R = 16, MOMENTS = true, ENT = true)),
             ("detect", sp!(f16, R = 16)),
+            ("detect", sp!(f16, R = 16, STATS_MASK = 3)),
             ("sites_decode", sp!(R = 16)),
+            ("sites_decode", sp!(R = 16, STATS_MASK = 1)),
+            ("sites_decode", sp!(f16, R = 0, STATS_MASK = 2)),
             ("sites_decode_iou", sp!(R = 16)),
             ("sites_decode_iou", sp!(f16, R = 0)),
+            ("sites_decode_iou", sp!(f16, R = 16, STATS_MASK = 3)),
             ("det_bce_fwd", sp!(sg)),
             ("det_combine", sp!(sg)),
             ("reduce_rows", sp!(OP = 0, VEC4 = true, sg)),
@@ -428,6 +438,10 @@ mod tests {
             ("max_pool2d", sp!(PLANE_VEC4 = true, PLANE_CAP = 1024, KH = 5, KW = 5)),
             ("max_pool2d", sp!(PLANE_VEC4 = true, KH = 5, KW = 5)),
             ("max_pool2d", sp!(TILED_VEC4 = true, KH = 2, KW = 5)),
+            ("sppf_maxpool3", sp!()),
+            ("sppf_maxpool3", sp!(MODE = 3)),
+            ("sppf_maxpool3", sp!(MODE = 0, PLANE_CAP = 128)),
+            ("sppf_maxpool3", sp!(MODE = 1, PLANE_CAP = 4096)),
             ("pool", sp!(TILED = true, MODE = 0, KH = 5, KW = 5)),
             ("pool", sp!(TILED = true, MODE = 2, KH = 5, KW = 5)),
             ("pool", sp!(PLANE_VEC4 = true, PLANE_CAP = 256, MODE = 0, KH = 5, KW = 5)),
@@ -468,10 +482,14 @@ mod tests {
             ("det_dfl_stats", sp!(R = 33, MOMENTS = true, ENT = true)),
             ("detect", sp!()),
             ("detect", sp!(R = 33)),
+            ("detect", sp!(R = 16, STATS_MASK = 4)),
+            ("detect", sp!(R = 16, STATS_MASK = true)),
             ("sites_decode", sp!()),
             ("sites_decode", sp!(R = 33)),
+            ("sites_decode", sp!(R = 16, STATS_MASK = 4)),
             ("sites_decode_iou", sp!()),
             ("sites_decode_iou", sp!(R = 33)),
+            ("sites_decode_iou", sp!(R = 16, STATS_MASK = 4)),
             ("muon_gemm", sp!(MODE = 3)),
             ("muon_gemm", sp!(base mu(0, 32, 4, 32), S8 = true)),
             ("muon_gemm", sp!(base mu(1, 32, 4, 32), S4 = true, S8 = true)),

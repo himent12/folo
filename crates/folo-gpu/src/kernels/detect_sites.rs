@@ -2,6 +2,9 @@
 //! [`decode_sites`], and [`decode_sites_with_iou`].
 
 use super::detect::{CLASS_CHOICE, common_prelude};
+use super::vision::{
+    DETECT_STATS_ENTROPY, DETECT_STATS_MOMENTS, detect_record_words, detect_stats_prelude, detect_stats_spec,
+};
 use super::{check_buf, prod};
 use crate::DType;
 use crate::context::GpuContext;
@@ -38,8 +41,11 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec
 }\n";
 
 fn gen_decode(spec: &Spec, tail: &str) -> String {
-    let extra = format!("const R_CAP: u32 = {}u;\n", spec.get_u32("R", 0).max(1));
-    format!("{}{}{tail}", common_prelude(&extra), include_str!("../shaders/sites_decode.wgsl"))
+    format!(
+        "{}{}{tail}",
+        common_prelude(&detect_stats_prelude(spec)),
+        include_str!("../shaders/sites_decode.wgsl")
+    )
 }
 
 static DECODE: KernelDef = KernelDef {
@@ -166,7 +172,7 @@ pub struct DecodeLevel<'a> {
 fn decode_header(
     ctx: &GpuContext,
     op: &'static str,
-    (n_levels, slots, b, rm): (usize, usize, usize, usize),
+    (n_levels, slots, b, rm, stats_mask): (usize, usize, usize, usize, u32),
     dtype: DType,
     out: &wgpu::Buffer,
 ) -> Result<(usize, usize, usize)> {
@@ -174,19 +180,18 @@ fn decode_header(
     if n_levels == 0 || n_levels > 32 || rm == 0 {
         return Err(shape_err(format!("{op}: 1 to 32 levels and reg_max > 0")));
     }
+    if stats_mask > (DETECT_STATS_MOMENTS | DETECT_STATS_ENTROPY) {
+        return Err(shape_err(format!("{op}: invalid stats_mask {stats_mask}")));
+    }
+    let rec_words = detect_record_words(stats_mask);
     let box_ch = prod(&[4, rm])?;
-    let words = RECORD_WORDS
+    let words = rec_words
         .checked_mul(slots)
         .and_then(|n| HEADER_WORDS.checked_add(n))
         .ok_or_else(|| GpuError::Limit(format!("{op}: output size overflows")))?;
     let total = prod(&[b, words])?;
     check_buf(out, total, DType::F32, op)?;
     Ok((box_ch, words, total))
-}
-
-fn decode_spec(rm: usize, dtype: DType) -> Spec {
-    let r_spec = if rm <= super::detect::MAX_REG_MAX { rm as u32 } else { 0 };
-    Spec::new().f16(dtype == DType::F16).u32("R", r_spec)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -212,12 +217,27 @@ pub fn decode_sites(
     dtype: DType,
     out: &wgpu::Buffer,
 ) -> Result<()> {
+    decode_sites_with_stats(ctx, levels, b, rm, 0, dtype, out)
+}
+
+/// Like [`decode_sites`], packing optional inline DFL side moments (`DETECT_STATS_MOMENTS`) and/or mean
+/// 4-side Shannon entropy (`DETECT_STATS_ENTROPY`) into each `detect_record_words(stats_mask)`-word record
+/// (`u32 [B, HEADER_WORDS + W·Σ cap]`). Clears `out` first.
+pub fn decode_sites_with_stats(
+    ctx: &GpuContext,
+    levels: &[DecodeLevel<'_>],
+    b: usize,
+    rm: usize,
+    stats_mask: u32,
+    dtype: DType,
+    out: &wgpu::Buffer,
+) -> Result<()> {
     let slots = levels
         .iter()
         .try_fold(0usize, |acc, l| acc.checked_add(l.cap))
         .ok_or_else(|| GpuError::Limit("decode_sites: slots overflow".into()))?;
     let (box_ch, words, total) =
-        decode_header(ctx, "decode_sites", (levels.len(), slots, b, rm), dtype, out)?;
+        decode_header(ctx, "decode_sites", (levels.len(), slots, b, rm, stats_mask), dtype, out)?;
     for l in levels {
         if l.cap == 0 || l.w == 0 {
             return Err(shape_err("decode_sites: empty level"));
@@ -233,7 +253,7 @@ pub fn decode_sites(
         return Ok(());
     }
     ctx.clear(out, 4 * total as u64);
-    let k = ctx.kernel(&DECODE, decode_spec(rm, dtype))?;
+    let k = ctx.kernel(&DECODE, detect_stats_spec(rm, stats_mask, dtype))?;
     for (i, l) in levels.iter().enumerate() {
         let n = b * l.cap;
         let p = decode_level_params(n, l.cap, rm, l.w, l.stride, l.start, words, i)?;
@@ -283,6 +303,24 @@ pub fn decode_sites_with_iou(
     dtype: DType,
     out: &wgpu::Buffer,
 ) -> Result<()> {
+    decode_sites_with_iou_stats(ctx, levels, b, rm, conf, iou_alpha, 0, dtype, out)
+}
+
+/// Like [`decode_sites_with_iou`], packing optional inline DFL side moments (`DETECT_STATS_MOMENTS`)
+/// and/or mean 4-side Shannon entropy (`DETECT_STATS_ENTROPY`) into each `detect_record_words(stats_mask)`-word
+/// record (`u32 [B, HEADER_WORDS + W·Σ cap]`). Clears `out` first.
+#[allow(clippy::too_many_arguments)]
+pub fn decode_sites_with_iou_stats(
+    ctx: &GpuContext,
+    levels: &[DecodeIouLevel<'_>],
+    b: usize,
+    rm: usize,
+    conf: f32,
+    iou_alpha: f32,
+    stats_mask: u32,
+    dtype: DType,
+    out: &wgpu::Buffer,
+) -> Result<()> {
     let op = "decode_sites_with_iou";
     if ctx.caps().max_storage_buffers < 6 {
         return Err(GpuError::Limit(format!("{op} requires at least 6 storage buffers")));
@@ -294,7 +332,8 @@ pub fn decode_sites_with_iou(
         .iter()
         .try_fold(0usize, |acc, l| acc.checked_add(l.cap))
         .ok_or_else(|| GpuError::Limit(format!("{op}: slots overflow")))?;
-    let (box_ch, words, total) = decode_header(ctx, op, (levels.len(), slots, b, rm), dtype, out)?;
+    let (box_ch, words, total) =
+        decode_header(ctx, op, (levels.len(), slots, b, rm, stats_mask), dtype, out)?;
     let mut max_idx = total.max(words).max(rm);
     for l in levels {
         if l.cap == 0 || l.w == 0 || l.hw == 0 || l.nc == 0 || !l.hw.is_multiple_of(l.w) {
@@ -326,7 +365,7 @@ pub fn decode_sites_with_iou(
         return Ok(());
     }
     ctx.clear(out, 4 * total as u64);
-    let k = ctx.kernel(&DECODE_IOU, decode_spec(rm, dtype))?;
+    let k = ctx.kernel(&DECODE_IOU, detect_stats_spec(rm, stats_mask, dtype))?;
     for (i, l) in levels.iter().enumerate() {
         let n = b * l.cap;
         let p = decode_level_params(n, l.cap, rm, l.w, l.stride, l.start, words, i)?

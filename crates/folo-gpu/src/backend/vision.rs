@@ -10,6 +10,7 @@ use super::{BACKEND_NAME, GpuBackend};
 use crate::context::GpuContext;
 use crate::error::GpuError;
 use crate::kernels::peak_suppress::{self, PeakSuppressConfig, PeakSuppressGradOut};
+use crate::kernels::pooling;
 use crate::kernels::strided;
 use crate::kernels::vision::{self, AdagnAct, AdagnActConfig, AdagnFilmBuf, QkRmsNormRope2dConfig};
 use crate::pool::GpuBuffer;
@@ -20,6 +21,44 @@ fn check_shape_eq(op: &'static str, expected: &[usize], actual: &Shape) -> Resul
         return Err(Error::ShapeMismatch { op, lhs: Shape::new(expected), rhs: actual.clone() });
     }
     Ok(())
+}
+
+/// Fused single-dispatch 3-stage `5×5` stride-1 pad-2 max-pool-and-concat for SPPF blocks:
+/// `[B, C, H, W] -> [B, 4*C, H, W]`, bit-exact with `cat([x, maxpool5(x), maxpool5^2(x), maxpool5^3(x)], dim=1)`.
+///
+/// Returns `Ok(None)` when gradients are enabled, `x` is not a dense-capable `F32`/`F16` GPU tensor (or `F16`
+/// without `shader-f16`), any dimension is zero, or the output exceeds `u32` indexing.
+pub fn try_sppf_maxpool3(x: &folo_core::Tensor) -> Result<Option<folo_core::Tensor>> {
+    const OP: &str = "sppf_maxpool3";
+    let dev = x.device();
+    let dt = x.dtype();
+    if folo_core::is_grad_enabled() || dev.is_cpu() || !matches!(dt, CoreDType::F32 | CoreDType::F16) {
+        return Ok(None);
+    }
+    let Ok((b, c, h, w)) = x.dims4() else { return Ok(None) };
+    if b == 0 || c == 0 || h == 0 || w == 0 {
+        return Ok(None);
+    }
+    let Some(out_c) = c.checked_mul(4) else { return Ok(None) };
+    let Some(out_elems) = b.checked_mul(out_c).and_then(|v| v.checked_mul(h)).and_then(|v| v.checked_mul(w))
+    else {
+        return Ok(None);
+    };
+    if out_elems > u32::MAX as usize {
+        return Ok(None);
+    }
+    let Some(ctx) = super::context_for(dev) else { return Ok(None) };
+    if ctx.caps().max_storage_buffers < 2
+        || ctx.caps().max_workgroup_storage < 5824
+        || (dt == CoreDType::F16 && !ctx.caps().shader_f16)
+    {
+        return Ok(None);
+    }
+    let _p = profile::scope(|| format!("sppf_maxpool3 {b}x{c}x{h}x{w} {dt:?}"));
+    let xd = dense_gpu_tensor(&ctx, x, OP)?;
+    let out = ctx.alloc(elem(dt).buffer_bytes(out_elems).core()?).core()?;
+    pooling::sppf_maxpool3(&ctx, xd.raw(), out.raw(), [b, c, h, w], kdt(dt)).core()?;
+    super::tensor_from_buffer(dev, dt, [b, out_c, h, w], out).map(Some)
 }
 
 /// Fused projection of a nearest-neighbor doubled grid and one or two skips, with
@@ -55,11 +94,9 @@ pub fn try_project_upcat2x(
     let Some(ctx) = super::context_for(dev) else {
         return Ok(None);
     };
-    if ctx.summary().vendor != 0x10de
-        || ctx.summary().backend != "Vulkan"
-        || ctx.caps().max_storage_buffers < 6
+    if ctx.caps().max_storage_buffers < 6
         || ctx.caps().max_workgroup_storage < 8256
-        || (dt == CoreDType::F16 && (!ctx.caps().shader_f16 || ctx.tensor_cores()))
+        || (dt == CoreDType::F16 && (!ctx.caps().shader_f16 || (ctx.tensor_cores() && !p.prefer_over_coop())))
     {
         return Ok(None);
     }
@@ -75,9 +112,9 @@ pub fn try_project_upcat2x(
         }
         None => None,
     };
-    let out = ctx.alloc(kdt(dt).bytes(p.out * 4 * p.h * p.w)).core()?;
+    let out = ctx.alloc(kdt(dt).bytes(p.batch * p.out * 4 * p.h * p.w)).core()?;
     p.run(&ctx, [&x, &s, d.as_ref().unwrap_or(ctx.dummy()), &w, &b, out.raw()], kdt(dt)).core()?;
-    super::tensor_from_buffer(dev, dt, [1, p.out, p.h * 2, p.w * 2], out).map(Some)
+    super::tensor_from_buffer(dev, dt, [p.batch, p.out, p.h * 2, p.w * 2], out).map(Some)
 }
 
 /// Average two equal-shaped, contiguous GPU predictions in a single dispatch.
@@ -500,6 +537,57 @@ pub fn qk_rmsnorm_rope2d(
     super::tensor_from_buffer(dev, x_dt, [batch, heads, seq_len, head_dim], out)
 }
 
+/// Decode raw detection-head outputs into `U32 [B, 1 + W·A]` candidate records on a `folo-gpu` device,
+/// optionally fusing `iou_raw` (`iou_alpha` in `0..=1`) and packing inline DFL side moments
+/// (`DETECT_STATS_MOMENTS`) and/or mean 4-side Shannon entropy (`DETECT_STATS_ENTROPY`) into each
+/// `detect_record_words(stats_mask)`-word record in one single-pass dispatch.
+///
+/// Returns `Ok(None)` when `box_raw` is not on a `folo-gpu` device, lacks 5 storage buffers, or uses `F16`
+/// without `shader-f16`.
+#[allow(clippy::too_many_arguments)]
+pub fn detect_candidates_with_stats(
+    box_raw: &folo_core::Tensor,
+    cls_raw: &folo_core::Tensor,
+    iou_raw: Option<&folo_core::Tensor>,
+    anchors: &folo_core::Tensor,
+    p: &DetectDecode,
+    iou_alpha: f32,
+    stats_mask: u32,
+) -> Result<Option<folo_core::Tensor>> {
+    const OP: &str = "detect_candidates";
+    let dev = box_raw.device();
+    let Some(ctx) = super::context_for(dev) else { return Ok(None) };
+    if ctx.caps().max_storage_buffers < 5 || (box_raw.dtype() == CoreDType::F16 && !ctx.caps().shader_f16) {
+        return Ok(None);
+    }
+    for t in [cls_raw, anchors].into_iter().chain(iou_raw) {
+        if t.device() != dev {
+            return Err(Error::DeviceMismatch { op: OP, lhs: dev, rhs: t.device() });
+        }
+    }
+    let backend = GpuBackend::new(ctx, dev);
+    let b = box_raw.dims().first().copied().unwrap_or(0);
+    let a = box_raw.dims().get(2).copied().unwrap_or(0);
+    let rec_words = vision::detect_record_words(stats_mask);
+    let storage = box_raw.with_view(|bv| {
+        cls_raw.with_view(|cv| {
+            anchors.with_view(|av| match iou_raw {
+                Some(iou) => iou.with_view(|iv| {
+                    backend.run_detect_candidates_stats(bv, cv, Some(iv), av, p, iou_alpha, stats_mask)
+                }),
+                None => backend.run_detect_candidates_stats(bv, cv, None, av, p, iou_alpha, stats_mask),
+            })
+        })
+    })?;
+    let row_words =
+        rec_words.checked_mul(a).and_then(|n| n.checked_add(1)).ok_or_else(|| Error::InvalidShape {
+            op: OP,
+            shape: box_raw.shape().clone(),
+            msg: "candidate output size overflows".into(),
+        })?;
+    folo_core::Tensor::from_storage(storage, Shape::new(&[b, row_words])).map(Some)
+}
+
 impl GpuBackend {
     pub(super) fn run_detect_candidates(
         &self,
@@ -509,6 +597,20 @@ impl GpuBackend {
         anchors: View<'_>,
         p: &DetectDecode,
         iou_alpha: f32,
+    ) -> Result<Storage> {
+        self.run_detect_candidates_stats(box_raw, cls_raw, iou_raw, anchors, p, iou_alpha, 0)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn run_detect_candidates_stats(
+        &self,
+        box_raw: View<'_>,
+        cls_raw: View<'_>,
+        iou_raw: Option<View<'_>>,
+        anchors: View<'_>,
+        p: &DetectDecode,
+        iou_alpha: f32,
+        stats_mask: u32,
     ) -> Result<Storage> {
         const OP: &str = "detect_candidates";
         let inv_arg = |msg: String| Error::InvalidArgument { op: OP, msg };
@@ -526,6 +628,9 @@ impl GpuBackend {
         }
         if !iou_alpha.is_finite() || !(0.0..=1.0).contains(&iou_alpha) {
             return Err(inv_arg(format!("iou_alpha must be in 0..=1, got {iou_alpha}")));
+        }
+        if stats_mask > (vision::DETECT_STATS_MOMENTS | vision::DETECT_STATS_ENTROPY) {
+            return Err(inv_arg(format!("invalid stats_mask {stats_mask}")));
         }
         for v in [&box_raw, &cls_raw, &anchors].into_iter().chain(iou_raw.as_ref()) {
             self.buf(v)?;
@@ -553,7 +658,8 @@ impl GpuBackend {
         if let Some(iv) = &iou_raw {
             check_shape_eq(OP, &[b, 1, a], iv.shape())?;
         }
-        let words = vision::RECORD_WORDS
+        let rec_words = vision::detect_record_words(stats_mask);
+        let words = rec_words
             .checked_mul(a)
             .and_then(|n| n.checked_add(1))
             .and_then(|row| b.checked_mul(row))
@@ -567,12 +673,16 @@ impl GpuBackend {
         }
         let use_iou = iou_raw.filter(|_| iou_alpha > 0.0);
         let _p = profile::scope(|| {
-            format!("detect_candidates {b}x{a} nc={} iou={}", p.num_classes, use_iou.is_some() as u8)
+            format!(
+                "detect_candidates {b}x{a} nc={} iou={} stats={stats_mask}",
+                p.num_classes,
+                use_iou.is_some() as u8
+            )
         });
         self.alloc_wrap(CoreDType::U32, words, |out| {
             let (bd, cd, ad) = (self.dense(&box_raw)?, self.dense(&cls_raw)?, self.dense(&anchors)?);
             let id = use_iou.as_ref().map(|iv| self.dense(iv)).transpose()?;
-            vision::detect_candidates_with_iou(
+            vision::detect_candidates_with_iou_stats(
                 &self.ctx,
                 bd.raw(),
                 cd.raw(),
@@ -585,6 +695,7 @@ impl GpuBackend {
                 p.reg_max,
                 p.conf,
                 if use_iou.is_some() { iou_alpha } else { 0.0 },
+                stats_mask,
                 kdt(box_dt),
             )
             .core()

@@ -248,6 +248,35 @@ fn v1_gpu_candidates_first_fusion_dfl_stats_per_class_and_mixed_overflow() {
             }
         }
     }
+    // 5. Verify inline DFL stats eliminate `det_dfl_stats` on both candidate-first and dense decode.
+    {
+        let _g = no_grad();
+        let nms_sebf = NmsConfig {
+            conf: 0.25,
+            iou: 0.78,
+            fusion: BoxFusion::Sebf,
+            score: ScoreRule::DflRank,
+            ..Default::default()
+        };
+        let x160 = rand_input([2, 3, 160, 160], 103, dev, DType::F32);
+        let dense = m.forward(&x160).unwrap();
+        ctx.trace_begin();
+        let cands = m.predict_candidates(&x160, &nms_sebf).unwrap();
+        let lazy_ops: Vec<&str> = ctx.trace_end().iter().map(|o| o.name).collect();
+        assert!(
+            lazy_ops.contains(&"sites_decode") && !lazy_ops.contains(&"det_dfl_stats"),
+            "candidate-first SEBF+DFL-Rank should inline DFL stats: {lazy_ops:?}"
+        );
+        ctx.trace_begin();
+        let dense_dets = dense.detections(&nms_sebf).unwrap();
+        let dense_ops: Vec<&str> = ctx.trace_end().iter().map(|o| o.name).collect();
+        assert!(
+            dense_ops.contains(&"detect") && !dense_ops.contains(&"det_dfl_stats"),
+            "dense SEBF+DFL-Rank should inline DFL stats: {dense_ops:?}"
+        );
+        assert_batch_det_bits_eq(&finish_all(&m, &cands, &nms_sebf), &dense_dets, "inline SEBF+DFL-Rank");
+    }
+
     ctx.set_tensor_cores(true);
     assert!(ctx.kernels_without_registry().is_empty());
 }

@@ -365,6 +365,41 @@ impl HeadOutput {
         if iou_raw.is_some_and(|iou| iou.dtype() != box_ref.dtype() || iou.device() != dev) {
             return Ok(None);
         }
+        let wants = self.dfl_wants(nms);
+        let want_strides = self.wants_strides(nms);
+        let strides = &self.anchors.strides;
+        let stats_mask = (u32::from(wants.moments()) * folo_gpu::DETECT_STATS_MOMENTS)
+            | (u32::from(wants.ent) * folo_gpu::DETECT_STATS_ENTROPY);
+        if stats_mask != 0
+            && let Some(cands) = folo_gpu::detect_candidates_with_stats(
+                box_ref, cls_ref, iou_raw, &anchors, &p, iou_alpha, stats_mask,
+            )?
+        {
+            let w = folo_gpu::detect_record_words(stats_mask);
+            let cap = CANDIDATE_READBACK.min(a);
+            let head = cands.narrow(1, 0, 1 + w * cap)?.to_vec::<u32>()?;
+            let mut records: Vec<Vec<u32>> = Vec::with_capacity(b);
+            for (i, row) in head.chunks_exact(1 + w * cap).enumerate() {
+                let n = row[0] as usize;
+                if n > a {
+                    return Err(Error::Invalid(format!("detect_candidates: {n} candidates for {a} anchors")));
+                }
+                records.push(if n <= cap {
+                    row[1..1 + w * n].to_vec()
+                } else {
+                    cands.narrow(0, i, 1)?.narrow(1, 1, w * n)?.to_vec::<u32>()?
+                });
+            }
+            let margin = self.anchors.dfl_margin;
+            return Ok(Some(
+                records
+                    .into_par_iter()
+                    .map(|r| {
+                        unpack_inline_records(&r, w, margin, wants, want_strides, |anc| strides[anc as usize])
+                    })
+                    .collect(),
+            ));
+        }
         let Some(cands) =
             Tensor::detect_candidates_with_iou(box_ref, cls_ref, iou_raw, &anchors, &p, iou_alpha)?
         else {
@@ -387,9 +422,6 @@ impl HeadOutput {
         }
         let cands_per_img: Vec<Vec<Candidate>> =
             records.into_par_iter().map(|r| candidates_of_records(&r, self.anchors.dfl_margin)).collect();
-        let wants = self.dfl_wants(nms);
-        let want_strides = self.wants_strides(nms);
-        let strides = &self.anchors.strides;
         let total_cands: usize = cands_per_img.iter().map(Vec::len).sum();
         if !wants.any_stats() || total_cands == 0 {
             return Ok(Some(
@@ -500,6 +532,60 @@ pub(super) fn candidates_of_records(r: &[u32], margin: u32) -> Vec<Candidate> {
         .collect();
     c.sort_unstable_by_key(|c| c.anchor);
     c
+}
+
+/// Unpack `rec_words`-word candidate records (7 base words + optional inline DFL moments/entropy) into
+/// [`ImageCandidates`] sorted by ascending anchor index (matching NMS tie-breaking).
+pub(super) fn unpack_inline_records(
+    records: &[u32],
+    rec_words: usize,
+    margin: u32,
+    wants: DflWants,
+    want_strides: bool,
+    stride_of_anchor: impl Fn(u32) -> f32,
+) -> ImageCandidates {
+    let n = records.len() / rec_words;
+    let mut order: Vec<usize> = (0..n).collect();
+    order.sort_unstable_by_key(|&k| records[k * rec_words]);
+    let mut ic = ImageCandidates::with_capacity(n, wants, want_strides);
+    let ent_off = if wants.moments() { 15 } else { 7 };
+    for k in order {
+        let r = &records[k * rec_words..(k + 1) * rec_words];
+        let anchor = r[0];
+        let cand = Candidate {
+            anchor,
+            class: r[1],
+            score: f32::from_bits(r[2]),
+            bbox: Xyxy::new(
+                f32::from_bits(r[3]),
+                f32::from_bits(r[4]),
+                f32::from_bits(r[5]),
+                f32::from_bits(r[6]),
+            )
+            .remove_dfl_margin(margin),
+        };
+        let stride = if wants.side || want_strides { stride_of_anchor(anchor) } else { 0.0 };
+        let p = wants.side.then(|| {
+            std::array::from_fn(|side| {
+                let mean = f32::from_bits(r[7 + side]);
+                let var = (f32::from_bits(r[11 + side]) - mean * mean).max(0.0);
+                crate::decode::side_precision(mean, var, stride)
+            })
+        });
+        let bp = wants.bin.then(|| {
+            std::array::from_fn(|side| {
+                let mean = f32::from_bits(r[7 + side]);
+                let var = (f32::from_bits(r[11 + side]) - mean * mean).max(0.0);
+                crate::decode::bin_precision(mean, var)
+            })
+        });
+        let ent = wants.ent.then(|| {
+            let v = f32::from_bits(r[ent_off]);
+            if v.is_finite() { v.max(0.0) } else { f32::NAN }
+        });
+        ic.push_cand(cand, p, bp, ent, stride);
+    }
+    ic
 }
 
 impl FoloModel {

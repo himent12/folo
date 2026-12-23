@@ -30,10 +30,12 @@ pub mod tensor;
 
 pub use backend::{
     DeferredDownload, ForwardPlans, GpuBackend, GpuStorage, Tensors, color_feedback, context_for,
-    dense_buffer, detect_decode_sites_with_iou, download_async, download_deferred, download_many,
-    download_many_async, download_many_deferred, group_norm_film_act, init, init_async, is_device_lost,
-    is_out_of_memory, motion_feedback, poison_uninit, qk_rmsnorm_rope2d, register,
+    dense_buffer, detect_candidates_with_stats, detect_decode_sites_with_iou,
+    detect_decode_sites_with_iou_stats, detect_decode_sites_with_stats, download_async, download_deferred,
+    download_many, download_many_async, download_many_deferred, group_norm_film_act, init, init_async,
+    is_device_lost, is_out_of_memory, motion_feedback, poison_uninit, qk_rmsnorm_rope2d, register,
     rgb8_hwc_to_chw_norm_batch, tensor_from_buffer, try_forecast_midpoint, try_project_upcat2x,
+    try_sppf_maxpool3,
 };
 pub use context::{
     AdapterSummary, Capabilities, Frozen, GpuContext, GpuOptions, MAX_PLAN_BYTES, MAX_PLAN_BYTES_EACH,
@@ -42,7 +44,7 @@ pub use context::{
 pub use dtype::DType;
 pub use error::{GpuError, Result};
 pub use kernels::elementwise::{BinaryOp, UnaryOp};
-pub use kernels::vision::AdagnAct;
+pub use kernels::vision::{AdagnAct, DETECT_STATS_ENTROPY, DETECT_STATS_MOMENTS, detect_record_words};
 pub use memory_budget::{
     AllocationKind, HeadroomBlocker, HeadroomEstimate, MemoryBudget, MemoryLimits, MemoryUsage, PeakMemory,
 };

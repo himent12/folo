@@ -96,7 +96,7 @@ kdef!(
     Source::Generated(|spec| {
         format!(
             "{}{}{}",
-            common_prelude(&format!("const R_CAP: u32 = {}u;\n", spec.get_u32("R", 0).max(1))),
+            common_prelude(&detect_stats_prelude(spec)),
             super::detect::CLASS_CHOICE,
             include_str!("../shaders/detect.wgsl")
         )
@@ -382,8 +382,41 @@ pub fn prefilter_fits(fx: usize, fy: usize) -> bool {
         .is_some_and(|v| v <= u32::MAX as u64)
 }
 
-/// Words per candidate record of [`detect_candidates`].
+/// Words per candidate record of [`detect_candidates`] when `stats_mask == 0`.
 pub const RECORD_WORDS: usize = 7;
+
+/// Inline DFL side moments (`mean[4]`, `E[k^2][4]` = 8 words) bit for `STATS_MASK`.
+pub const DETECT_STATS_MOMENTS: u32 = 1;
+/// Inline DFL mean 4-side Shannon entropy (1 word) bit for `STATS_MASK`.
+pub const DETECT_STATS_ENTROPY: u32 = 2;
+
+/// Words per candidate record for `stats_mask` (`0` → `7`, moments → `+8`, entropy → `+1`).
+#[inline]
+pub const fn detect_record_words(stats_mask: u32) -> usize {
+    RECORD_WORDS
+        + if (stats_mask & DETECT_STATS_MOMENTS) != 0 { 8 } else { 0 }
+        + if (stats_mask & DETECT_STATS_ENTROPY) != 0 { 1 } else { 0 }
+}
+
+pub(crate) fn detect_stats_prelude(spec: &Spec) -> String {
+    let r_cap = spec.get_u32("R", 0).max(1);
+    let mask = spec.get_u32("STATS_MASK", 0);
+    let has_moments = (mask & DETECT_STATS_MOMENTS) != 0;
+    let has_ent = (mask & DETECT_STATS_ENTROPY) != 0;
+    let rec_words = detect_record_words(mask);
+    format!(
+        "const R_CAP: u32 = {r_cap}u;\n\
+         const HAS_MOMENTS: bool = {has_moments};\n\
+         const HAS_ENT: bool = {has_ent};\n\
+         const RECORD_WORDS: u32 = {rec_words}u;\n"
+    )
+}
+
+pub(crate) fn detect_stats_spec(rm: usize, stats_mask: u32, dtype: DType) -> Spec {
+    let r_spec = if rm <= MAX_REG_MAX { rm as u32 } else { 0 };
+    let s = Spec::new().f16(dtype == DType::F16).u32("R", r_spec);
+    if stats_mask != 0 { s.u32("STATS_MASK", stats_mask) } else { s }
+}
 
 /// Decode `box_raw [B, 4·rm, A]`, `cls_raw [B, nc, A]`, and `anchors [3, A]` into `out [B, 1 + 7·A]`.
 /// Clears `out` first.
@@ -401,8 +434,8 @@ pub fn detect_candidates(
     conf: f32,
     dtype: DType,
 ) -> Result<()> {
-    detect_candidates_with_iou(
-        ctx, box_raw, cls_raw, None, anchors, out, batch, anchors_n, nc, rm, conf, 0.0, dtype,
+    detect_candidates_with_iou_stats(
+        ctx, box_raw, cls_raw, None, anchors, out, batch, anchors_n, nc, rm, conf, 0.0, 0, dtype,
     )
 }
 
@@ -425,6 +458,31 @@ pub fn detect_candidates_with_iou(
     iou_alpha: f32,
     dtype: DType,
 ) -> Result<()> {
+    detect_candidates_with_iou_stats(
+        ctx, box_raw, cls_raw, iou_raw, anchors, out, batch, anchors_n, nc, rm, conf, iou_alpha, 0, dtype,
+    )
+}
+
+/// Like [`detect_candidates_with_iou`], packing optional inline DFL side moments (`DETECT_STATS_MOMENTS`)
+/// and/or mean 4-side Shannon entropy (`DETECT_STATS_ENTROPY`) into each `detect_record_words(stats_mask)`-word
+/// candidate record (`out [B, 1 + W·A]`) in the same pass with zero extra global reads. Clears `out` first.
+#[allow(clippy::too_many_arguments)]
+pub fn detect_candidates_with_iou_stats(
+    ctx: &GpuContext,
+    box_raw: &wgpu::Buffer,
+    cls_raw: &wgpu::Buffer,
+    iou_raw: Option<&wgpu::Buffer>,
+    anchors: &wgpu::Buffer,
+    out: &wgpu::Buffer,
+    batch: usize,
+    anchors_n: usize,
+    nc: usize,
+    rm: usize,
+    conf: f32,
+    iou_alpha: f32,
+    stats_mask: u32,
+    dtype: DType,
+) -> Result<()> {
     check_dtype(ctx, dtype, "detect_candidates")?;
     check_storage_slots(ctx, 5, "detect_candidates")?;
     if anchors_n == 0 || nc == 0 || rm == 0 {
@@ -433,9 +491,13 @@ pub fn detect_candidates_with_iou(
     if !iou_alpha.is_finite() || !(0.0..=1.0).contains(&iou_alpha) {
         return Err(shape_err(format!("detect_candidates: iou_alpha must be in 0..=1, got {iou_alpha}")));
     }
+    if stats_mask > (DETECT_STATS_MOMENTS | DETECT_STATS_ENTROPY) {
+        return Err(shape_err(format!("detect_candidates: invalid stats_mask {stats_mask}")));
+    }
+    let rec_words = detect_record_words(stats_mask);
     let too_many = || shape_err("detect_candidates: too many anchors");
     let ba = batch.checked_mul(anchors_n).ok_or_else(too_many)?;
-    let per_img = RECORD_WORDS.checked_mul(anchors_n).and_then(|v| v.checked_add(1)).ok_or_else(too_many)?;
+    let per_img = rec_words.checked_mul(anchors_n).and_then(|v| v.checked_add(1)).ok_or_else(too_many)?;
     let words = batch.checked_mul(per_img).ok_or_else(too_many)?;
     let box_ch = prod(&[4, rm])?;
     check_buf(box_raw, prod(&[ba, box_ch])?, dtype, "detect box_raw")?;
@@ -453,10 +515,7 @@ pub fn detect_candidates_with_iou(
     }
     ctx.clear(out, 4 * words as u64);
     let has_iou = iou_raw.is_some() && iou_alpha > 0.0;
-    let k = ctx.kernel(
-        &DETECT,
-        Spec::new().f16(dtype == DType::F16).u32("R", if rm <= MAX_REG_MAX { rm as u32 } else { 0 }),
-    )?;
+    let k = ctx.kernel(&DETECT, detect_stats_spec(rm, stats_mask, dtype))?;
     let p = Params::new()
         .uz(ba)?
         .uz(anchors_n)?

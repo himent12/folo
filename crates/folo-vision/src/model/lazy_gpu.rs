@@ -27,7 +27,9 @@ use folo_core::{ClassSites, DType, Device, Tensor, no_grad};
 use folo_nn::{Conv2d, ConvBnAct, Forward, Module, Result};
 
 use super::head::{HeadLevel, HeadMode};
-use super::predict::{DflWants, candidates_of_records, dfl_stats_channels, dfl_stats_with, moment_bins};
+use super::predict::{
+    DflWants, candidates_of_records, dfl_stats_channels, dfl_stats_with, moment_bins, unpack_inline_records,
+};
 use super::{FoloModel, HeadOutput, ImageCandidates, each_tensor};
 use crate::decode::Anchors;
 use crate::nms::NmsConfig;
@@ -175,8 +177,8 @@ pub(crate) fn device_anchors_tensor(dev: Device, anchors: &Anchors, rm: usize) -
 }
 
 /// Shared tail of `sites_on_device` for both `FoloModel` and [`super::v2::FoloV2Model`]: decodes site boxes
-/// into candidate records and, when DFL stats are requested, appends site lists to the `u32` buffer and
-/// computes the `[B, ch, Σ cap]` DFL stats tensor.
+/// into candidate records, packing optional DFL moments/entropy inline inside the single-pass decode kernel
+/// whenever supported (zero extra `cat`/`dfl_stats` dispatches and one readback buffer).
 pub(crate) fn finish_sites_on_device(
     parts: Vec<SitePart>,
     rm: usize,
@@ -184,6 +186,13 @@ pub(crate) fn finish_sites_on_device(
     bins: Option<&Tensor>,
 ) -> Result<Option<Vec<Tensor>>> {
     let refs: Vec<_> = parts.iter().map(|(r, s, c, w, st, a)| (r, s, c, *w, *st, *a)).collect();
+    let stats_mask = (u32::from(wants.moments()) * folo_gpu::DETECT_STATS_MOMENTS)
+        | (u32::from(wants.ent) * folo_gpu::DETECT_STATS_ENTROPY);
+    if stats_mask != 0
+        && let Some(out) = folo_gpu::detect_decode_sites_with_stats(&refs, rm, stats_mask)?
+    {
+        return Ok(Some(vec![out]));
+    }
     let Some(out) = Tensor::detect_decode_sites(&refs, rm)? else { return Ok(None) };
     pack_site_records(parts, out, rm, wants, bins)
 }
@@ -445,10 +454,18 @@ pub(crate) fn read_sites_for_strides(
         })
         .collect();
     let total_words = out[0].dims()[1];
-    let has_stats = out.len() == 2;
-    let site_words: usize = if has_stats { layout.iter().map(|l| 1 + l.0).sum() } else { 0 };
+    let has_separate_stats = out.len() == 2;
+    let inline_stats = !has_separate_stats && wants.any_stats();
+    let stats_mask = if inline_stats {
+        (u32::from(wants.moments()) * folo_gpu::DETECT_STATS_MOMENTS)
+            | (u32::from(wants.ent) * folo_gpu::DETECT_STATS_ENTROPY)
+    } else {
+        0
+    };
+    let rec_stride = folo_gpu::detect_record_words(stats_mask);
+    let site_words: usize = if has_separate_stats { layout.iter().map(|l| 1 + l.0).sum() } else { 0 };
     let rec_words = total_words - site_words;
-    let (v, stats_host) = if has_stats
+    let (v, stats_host) = if has_separate_stats
         && wants.any_stats()
         && out[0].device() == out[1].device()
         && let Some(ctx) = folo_gpu::context_for(out[0].device())
@@ -465,15 +482,31 @@ pub(crate) fn read_sites_for_strides(
     let mut fits = Vec::with_capacity(cands.capacity());
     for row in v.chunks_exact(total_words) {
         let rec = &row[..rec_words];
-        let n = (rec[0] as usize).min((rec_words - 2) / 7);
+        let n = (rec[0] as usize).min((rec_words - 2) / rec_stride);
         let fit = rec[1] == 0;
-        let list = candidates_of_records(&rec[2..2 + 7 * n], margin);
-        let strides = (want_strides && fit)
-            .then(|| list.iter().map(|c| stride_of(&layout, c.anchor as usize)).collect());
-        cands.push(ImageCandidates { cands: list, strides, ..ImageCandidates::default() });
+        if inline_stats {
+            let ic = if fit {
+                unpack_inline_records(
+                    &rec[2..2 + rec_stride * n],
+                    rec_stride,
+                    margin,
+                    wants,
+                    want_strides,
+                    |anc| stride_of(&layout, anc as usize),
+                )
+            } else {
+                ImageCandidates::default()
+            };
+            cands.push(ic);
+        } else {
+            let list = candidates_of_records(&rec[2..2 + 7 * n], margin);
+            let strides = (want_strides && fit)
+                .then(|| list.iter().map(|c| stride_of(&layout, c.anchor as usize)).collect());
+            cands.push(ImageCandidates { cands: list, strides, ..ImageCandidates::default() });
+        }
         fits.push(fit);
     }
-    if has_stats && wants.any_stats() {
+    if has_separate_stats && wants.any_stats() {
         unpack_site_stats(
             &out[1],
             stats_host,
