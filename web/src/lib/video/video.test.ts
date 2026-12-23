@@ -373,6 +373,17 @@ describe('sampling', () => {
     expect(sparse.samples.length).toBe(8);
     expect(sparse.samples[0]!.timestampMs).toBe(0);
     expect(sparse.samples.at(-1)!.timestampMs / 1000).toBeGreaterThanOrEqual(119.5);
+
+    // Single auto clip with testFraction: 0 still carves the requested validation block with guard gap.
+    const noTest = planVideoSampling([{ clip: 'session_30m.mp4', durationSec: 1800, fps: 6 }], { testFraction: 0, valFraction: 0.2, guardGapSec: 15 });
+    expect(noTest.representativeHoldout.length).toBe(0);
+    const noTestTrain = noTest.clipRanges.find((r) => r.splitRole === 'train')!;
+    const noTestVal = noTest.clipRanges.find((r) => r.splitRole === 'val')!;
+    expect(noTestTrain).toBeDefined();
+    expect(noTestVal).toBeDefined();
+    expect(noTestVal.startSec - noTestTrain.endSec).toBeGreaterThanOrEqual(15 - 1e-6);
+    expect(noTest.samples.some((p) => p.splitRole === 'val')).toBe(true);
+    expect(noTest.warnings.some((w) => /test sampling is disabled/i.test(w))).toBe(true);
   });
 });
 

@@ -340,8 +340,12 @@ function carveSingleClipBlocks(
   minBlockSec: number,
   warnings: string[],
 ): PlannedRange[] {
+  if (testFraction <= 0) {
+    return carveTrainValBlocks(clip, valFraction, guardGapSec, minBlockSec, warnings, 'because test sampling is disabled');
+  }
+
   const endCap = maxTimestampSec(clip.durationSec);
-  const testDur = testFraction > 0 ? clip.durationSec * testFraction : 0;
+  const testDur = clip.durationSec * testFraction;
   const testStart = endCap - testDur;
   const valEnd = testStart - guardGapSec;
   const valDur = valFraction > 0 ? clip.durationSec * valFraction : 0;
@@ -349,7 +353,7 @@ function carveSingleClipBlocks(
   const trainEnd3 = valStart - guardGapSec;
 
   // Prefer 3 contiguous time blocks (train | guard | val | guard | test) when duration supports both gaps.
-  if (testFraction > 0 && valFraction > 0 && testDur >= minBlockSec && valDur >= minBlockSec && trainEnd3 >= minBlockSec) {
+  if (valFraction > 0 && testDur >= minBlockSec && valDur >= minBlockSec && trainEnd3 >= minBlockSec) {
     warnings.push(
       `Single clip "${clip.clip}" partitioned into time blocks with ${guardGapSec}s guard gaps: `
       + `train (0.0s–${trainEnd3.toFixed(1)}s), val (${valStart.toFixed(1)}s–${valEnd.toFixed(1)}s), `
@@ -364,7 +368,7 @@ function carveSingleClipBlocks(
 
   // Fallback to 2 blocks (train | guard | test) when val is disabled or clip is too short for two guard gaps.
   const trainEnd2 = testStart - guardGapSec;
-  if (testFraction > 0 && testDur >= minBlockSec && trainEnd2 >= minBlockSec) {
+  if (testDur >= minBlockSec && trainEnd2 >= minBlockSec) {
     const valNote = valFraction > 0 ? '; too short for a separate validation block.' : '.';
     warnings.push(
       `Single clip "${clip.clip}" (${clip.durationSec.toFixed(1)}s) partitioned into train (0.0s–${trainEnd2.toFixed(1)}s) `
@@ -374,6 +378,20 @@ function carveSingleClipBlocks(
       { clip, splitRole: 'train', startSec: 0, endSec: trainEnd2, representative: false, source: 'time_block' },
       { clip, splitRole: 'test', startSec: testStart, endSec: endCap, representative: true, source: 'time_block' },
     ];
+  }
+
+  if (valFraction > 0) {
+    warnings.push(
+      `Single clip "${clip.clip}" (${clip.durationSec.toFixed(1)}s) is too short to carve an untouched test block separated by a ${guardGapSec}s guard gap.`,
+    );
+    return carveTrainValBlocks(
+      clip,
+      valFraction,
+      guardGapSec,
+      minBlockSec,
+      warnings,
+      'because an untouched test block could not be carved',
+    );
   }
 
   warnings.push(
