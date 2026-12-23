@@ -389,12 +389,30 @@ export function createVideoActiveLearningState() {
   });
 
   // Abort in-flight work and reset server-bound state whenever the hub reconnects to another server/mode.
+  // Preserve `?job=<id>` across the initial `connecting -> mock/live` boot transition so deep links survive reload.
   let lastEpoch = hub.epoch;
+  let hadConnection = hub.mode !== 'connecting';
   effect(() => {
     const ep = hub.epoch;
-    if (ep === lastEpoch) return;
+    const mode = hub.mode;
+    if (ep === lastEpoch) {
+      if (mode !== 'connecting') hadConnection = true;
+      return;
+    }
+    const initialConnect = !hadConnection && mode !== 'connecting';
     lastEpoch = ep;
-    untrack(() => resetServerBoundState());
+    if (mode !== 'connecting') hadConnection = true;
+    untrack(() => {
+      resetServerBoundState();
+      if (initialConnect && router.route.name === 'label-video') {
+        const qJob = router.route.query.get('job')?.trim() || null;
+        if (qJob) {
+          lastQueryJob = qJob;
+          step34.activeJobId.set(qJob);
+          step.set('finetune');
+        }
+      }
+    });
   });
 
   // ---------- Resource cleanup helpers ----------

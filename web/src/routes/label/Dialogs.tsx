@@ -402,7 +402,11 @@ export function DatasetDialog(props: DatasetDialogProps) {
     const valFraction = Number(val.peek());
     const classicDefault = legacyServer.peek() || (!isVideoOrModel.peek() && !reviewedOnly.peek() && strategy.peek() === 'random');
     if (classicDefault) {
-      return includeName ? { name: name.peek().trim(), val_fraction: valFraction } : { val_fraction: valFraction };
+      const req: LabelDatasetRequest = includeName
+        ? { name: name.peek().trim(), val_fraction: valFraction }
+        : { val_fraction: valFraction };
+      if (!legacyServer.peek() && hasRandomHoldoutGuard.peek()) req.refuse_discarding_test_holdout = true;
+      return req;
     }
     const base: LabelDatasetRequest = {
       ...(includeName ? { name: name.peek().trim() } : {}),
@@ -434,6 +438,7 @@ export function DatasetDialog(props: DatasetDialogProps) {
     reviewedOnly: reviewedOnly.get(),
     strategy: strategy.get(),
     allowRandomDiscardHoldout: allowRandomDiscardHoldout.get(),
+    hasRandomHoldoutGuard: hasRandomHoldoutGuard.get(),
     guard: guardBadInput.get() ? 'bad' : guardGap.get(),
     dedup: dedupBadInput.get() ? 'bad' : dedupDist.get(),
     localLuma: localLuma.get(),

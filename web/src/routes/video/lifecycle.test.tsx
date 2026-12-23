@@ -6,13 +6,14 @@ import { hub, type Api } from '$lib/api/index';
 import { MockApi } from '$lib/api/mock';
 import type { Dataset, LabelJob, LabelSplitSummary, Model, Run, SystemInfo, ValReport } from '$lib/api/types';
 import { LABEL_FEATURE } from '$lib/label';
+import { router } from '$lib/router';
 import { createHtmlVideoFrameSource, encodeRgbaToBmp24, type SelectedVideoFrame } from '$lib/video/scanner';
 import { uploadVideoSelectionToJob } from '$lib/video/handoff';
 import { scoreModelDisagreement } from '$lib/video/signals';
 import Playground from '../Playground';
 import { mockVideoMedia, selectFiles, setupVideoElement } from '../playground/testHelpers';
 import {
-  btn, chooseOpt, click, deferred, openRoute, q, qa, stubDialogEnv, teardownRoute, textOf, typeIn, until,
+  btn, chooseOpt, click, deferred, mountView, openRoute, q, qa, setupHub, stubDialogEnv, teardownRoute, textOf, typeIn, until,
 } from '../routeTestHarness.testing';
 import VideoActiveLearning from '../VideoActiveLearning';
 import { alignCompareBoxesToPrimary, resolveUploadClassMapping } from './classMap';
@@ -692,5 +693,20 @@ describe('Video active learning: Reset, hub.epoch isolation, legacy servers, and
     expect(q<HTMLSelectElement>('select[id$="-ds"]', t3)!.value).toBe('ds_cls_b');
     expect(q<HTMLSelectElement>('select[id$="-before"]', t3)!.value).toBe('m_cls_b');
     expect(evalBtn3.disabled).toBe(false);
+
+    // 5. Deep link `?job=lb_51d0` survives the initial `connecting -> mock` hub.epoch bump on reload,
+    //    while a subsequent server switch (`hub.epoch++` after already connected) still clears activeJobId.
+    teardownRoute();
+    const apiBoot = new MockApi('normal', 0);
+    setupHub(apiBoot);
+    hub.mode = 'connecting';
+    router.go('/datasets/label/video?job=lb_51d0', { replace: true });
+    const { target: tBoot } = mountView(() => <VideoActiveLearning />);
+    hub.mode = 'mock';
+    hub.epoch++;
+    await until(() => q<HTMLSelectElement>('select[id$="-job"]', tBoot)?.value === 'lb_51d0', 'job deep link preserved across initial connect');
+    await until(() => q('[data-split-preview]', tBoot), 'job preview loaded after initial connect');
+    hub.epoch++;
+    await until(() => q<HTMLSelectElement>('select[id$="-job"]', tBoot)?.value === '__none__', 'subsequent server switch clears job');
   });
 });
