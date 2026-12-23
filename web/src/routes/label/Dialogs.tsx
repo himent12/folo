@@ -132,7 +132,7 @@ export function AddImagesDialog(props: { open?: boolean; tab?: 'upload' | 'folde
 }
 
 // ---------- DatasetDialog ----------
-export interface DatasetDialogProps { open?: boolean; job: LabelJob; images?: readonly LabelImage[]; imagesLoading?: boolean; oncreated: (ds: Dataset) => void }
+export interface DatasetDialogProps { open?: boolean; job: LabelJob; images?: readonly LabelImage[]; imagesLoading?: boolean; system?: SystemInfo; oncreated: (ds: Dataset) => void }
 const VAL_SHARES = [{ value: '0.1', label: '10%' }, { value: '0.2', label: '20%' }, { value: '0.3', label: '30%' }] as const;
 const SPLIT_STRATEGIES: { value: LabelSplitStrategy; label: string }[] = [
   { value: 'random', label: 'Random' },
@@ -298,6 +298,10 @@ export function DatasetDialog(props: DatasetDialogProps) {
   );
   const imagesLoading = computed(() => !!props.imagesLoading);
   const legacyServer = computed(() => hub.lacks('label_video_splits') || previewUnsupported.get());
+  const hasRandomHoldoutGuard = computed(() =>
+    (props.system ? hasFeature(props.system, 'label_random_holdout_guard') : false)
+    || (hub.features?.includes('label_random_holdout_guard') ?? false),
+  );
   const randomDiscardsHoldout = computed(() =>
     !legacyServer.get()
     && !imagesLoading.get()
@@ -413,6 +417,8 @@ export function DatasetDialog(props: DatasetDialogProps) {
       const vc = activeValClips.peek(), tc = activeTestClips.peek();
       if (vc.length > 0) base.val_clips = [...vc];
       if (tc.length > 0) base.test_clips = [...tc];
+    } else if (!allowRandomDiscardHoldout.peek() && hasRandomHoldoutGuard.peek()) {
+      base.refuse_discarding_test_holdout = true;
     }
     return base;
   }
@@ -427,6 +433,7 @@ export function DatasetDialog(props: DatasetDialogProps) {
     val: val.get(),
     reviewedOnly: reviewedOnly.get(),
     strategy: strategy.get(),
+    allowRandomDiscardHoldout: allowRandomDiscardHoldout.get(),
     guard: guardBadInput.get() ? 'bad' : guardGap.get(),
     dedup: dedupBadInput.get() ? 'bad' : dedupDist.get(),
     localLuma: localLuma.get(),

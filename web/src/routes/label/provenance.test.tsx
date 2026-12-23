@@ -616,13 +616,23 @@ describe('DatasetDialog leakage-safe options and live preview', () => {
     expect(createSpy).not.toHaveBeenCalled();
 
     // Flipping the explicit retirement switch unlocks Create; switching back to Temporal blocks resets consent.
-    const retireSwitch = () => switchByLabel('Retire untouched test holdout and export with Random split')!;
-    click(retireSwitch());
-    await until(() => !createBtn().disabled, 'explicit holdout retirement unlocks create');
-    click(tempRadio);
-    click(randRadio);
-    await until(() => createBtn().disabled && !retireSwitch().checked, 'switching strategy resets holdout consent');
-    expect(createSpy).not.toHaveBeenCalled();
+    // On a server advertising label_random_holdout_guard, Random preview arms refuse_discarding_test_holdout before opt-in and omits it after opt-in.
+    const prevFeats = hub.features;
+    hub.features = ['agent_labeling', 'label_provenance', 'label_video_splits', 'label_random_holdout_guard'];
+    try {
+      const retireSwitch = () => switchByLabel('Retire untouched test holdout and export with Random split')!;
+      click(tempRadio);
+      click(randRadio);
+      await until(() => previewSpy.mock.calls.some(([, r]) => r.split_strategy === 'random' && r.refuse_discarding_test_holdout === true), 'arms refuse_discarding_test_holdout before opt-in');
+      click(retireSwitch());
+      await until(() => !createBtn().disabled && previewSpy.mock.calls.at(-1)?.[1]?.refuse_discarding_test_holdout !== true, 'explicit holdout retirement unlocks create and omits guard');
+      click(tempRadio);
+      click(randRadio);
+      await until(() => createBtn().disabled && !retireSwitch().checked, 'switching strategy resets holdout consent');
+      expect(createSpy).not.toHaveBeenCalled();
+    } finally {
+      hub.features = prevFeats;
+    }
 
     // A video job with 0 reserved test frames still requires explicit opt-in before switching to Random.
     env.resetSubcase();

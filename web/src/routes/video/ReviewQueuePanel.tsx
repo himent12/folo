@@ -120,6 +120,11 @@ export default function ReviewQueuePanel(props: { s: VideoWorkflowState }) {
     ];
   });
 
+  const clipOptions = computed(() => [
+    { value: '', label: 'All clips' },
+    ...s.availableScanClips.get().map((c) => ({ value: c, label: c })),
+  ]);
+
   const splitOptions = computed<SegmentedOption<SplitFilter>[]>(() => {
     const res = s.scanResult.get();
     const sel = res?.selectedFrames ?? [];
@@ -222,7 +227,14 @@ export default function ReviewQueuePanel(props: { s: VideoWorkflowState }) {
           >
             <div class="filter-bar">
               <Segmented label="Filter by selection reason" wrap size="sm" bind:value={s.reasonFilter} options={reasonOptions.get()} />
-              <Segmented label="Filter by split" size="sm" bind:value={s.splitFilter} options={splitOptions.get()} />
+              <div class="filter-right">
+                {s.availableScanClips.get().length > 1 ? (
+                  <span class="clip-pick">
+                    <Select label="Filter by source clip" size="sm" value={s.clipFilter.get()} onchange={(v) => s.clipFilter.set(v)} options={clipOptions.get()} />
+                  </span>
+                ) : null}
+                <Segmented label="Filter by split" size="sm" bind:value={s.splitFilter} options={splitOptions.get()} />
+              </div>
             </div>
 
             {s.filteredRepresentativeFrames.get().length > 0 ? (
@@ -415,6 +427,8 @@ css`
   .warn-title { font-weight: var(--weight-semibold); margin-bottom: var(--space-1); }
   .warn-list ul { display: grid; gap: var(--space-1); color: var(--text-secondary); }
   .filter-bar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--space-3); padding-bottom: var(--space-4); border-bottom: 1px solid var(--line-subtle); }
+  .filter-right { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); }
+  .clip-pick { min-width: 140px; max-width: 220px; }
   .holdout-block, .hard-block { display: grid; gap: var(--space-3); padding-top: var(--space-4); }
   .holdout-block { padding-bottom: var(--space-4); border-bottom: 1px solid var(--line-subtle); }
   .section-head { display: grid; gap: 2px; }

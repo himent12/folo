@@ -16,6 +16,7 @@ import {
 } from '../routeTestHarness.testing';
 import VideoActiveLearning from '../VideoActiveLearning';
 import { clearPendingVideoHandoff, consumePendingVideoHandoff, setPendingVideoHandoff } from './handoffStore';
+import { formatTimestampMs } from './helpers';
 
 afterEach(() => {
   clearPendingVideoHandoff();
@@ -283,6 +284,20 @@ describe('Video active learning: multi-clip scan, cancellation, filtering, and u
     expect(qa('[data-holdout-section] [data-frame-card]', target).length).toBeGreaterThan(0);
     expect(qa('[data-hard-section] [data-frame-card]', target)).toHaveLength(0);
     click(btn(target, /^All$/, '[role="radiogroup"][aria-label="Filter by split"] [role="radio"]'));
+
+    // Filter by source clip -> restricts both hard and representative sections to that clip.
+    const clipSel = q<HTMLSelectElement>('select[aria-label="Filter by source clip"]', target)!;
+    expect(clipSel).not.toBeNull();
+    chooseOpt(clipSel, 'court-demo-test.mp4');
+    expect(qa('[data-holdout-section] [data-frame-card]', target).length).toBeGreaterThan(0);
+    expect(qa('[data-hard-section] [data-frame-card]', target)).toHaveLength(0);
+    chooseOpt(clipSel, '');
+    expect(qa('[data-hard-section] [data-frame-card]', target).length).toBeGreaterThan(0);
+
+    // Timestamp rounding happens before padding so 9,993 ms formats as 00:10.0 (not 00:010.0).
+    expect(formatTimestampMs(9993)).toBe('00:10.0');
+    expect(formatTimestampMs(59993)).toBe('01:00.0');
+    expect(formatTimestampMs(3599990)).toBe('1:00:00.0');
 
     // Phase 3: Simulate ReservedTestUploadConflictError on upload — banner must show without silent bypass.
     const realAdd = api.addLabelImages.bind(api);

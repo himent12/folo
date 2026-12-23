@@ -52,7 +52,7 @@ export default function FineTunePanel(props: { s: VideoWorkflowState }) {
     { value: NONE_OPTION, label: 'Select a labeling job…' },
     ...(s.labelJobs.data ?? []).map((j) => ({
       value: j.id,
-      label: `${j.name} (${num(j.counts.labeled)}/${num(j.counts.images)} labeled)`,
+      label: `${j.name} (${num(j.counts.labeled)}/${num(j.counts.images)})`,
     })),
   ]);
 

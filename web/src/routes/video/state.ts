@@ -143,6 +143,7 @@ export function createVideoActiveLearningState() {
   });
 
   // ---------- Step 2: Review queue & upload ----------
+  const clipFilter = signal<string>('');
   const reasonFilter = signal<ReasonFilter>('all');
   const splitFilter = signal<SplitFilter>('all');
   const excludedIds = signal<Set<string>>(new Set());
@@ -166,22 +167,39 @@ export function createVideoActiveLearningState() {
     return res.selectedFrames.filter((f) => !ex.has(f.candidate.id));
   });
 
+  const availableScanClips = computed<string[]>(() => {
+    const res = scanResult.get();
+    if (!res) return [];
+    const seen = new Set<string>();
+    const out: string[] = [];
+    for (const f of [...res.selectedFrames, ...res.representativeFrames]) {
+      const c = f.candidate.clip;
+      if (c && !seen.has(c)) {
+        seen.add(c);
+        out.push(c);
+      }
+    }
+    return out;
+  });
+
   const filteredHardFrames = computed<SelectedVideoFrame[]>(() => {
     const res = scanResult.get();
     if (!res) return [];
-    const rf = reasonFilter.get(), sf = splitFilter.get();
+    const cf = clipFilter.get(), rf = reasonFilter.get(), sf = splitFilter.get();
     return res.selectedFrames.filter((f) =>
-      (rf === 'all' || f.candidate.reasons.includes(rf)) && (sf === 'all' || f.candidate.splitHint === sf),
+      (!cf || f.candidate.clip === cf)
+      && (rf === 'all' || f.candidate.reasons.includes(rf))
+      && (sf === 'all' || f.candidate.splitHint === sf),
     );
   });
 
   const filteredRepresentativeFrames = computed<SelectedVideoFrame[]>(() => {
     const res = scanResult.get();
     if (!res) return [];
-    const rf = reasonFilter.get(), sf = splitFilter.get();
+    const cf = clipFilter.get(), rf = reasonFilter.get(), sf = splitFilter.get();
     if (rf !== 'all' && rf !== 'representative_holdout') return [];
     if (sf !== 'all' && sf !== 'test') return [];
-    return res.representativeFrames;
+    return cf ? res.representativeFrames.filter((f) => f.candidate.clip === cf) : res.representativeFrames;
   });
 
   const uploadTargetClasses = computed<readonly string[] | null>(() => {
@@ -420,6 +438,7 @@ export function createVideoActiveLearningState() {
     primaryModelId.set('');
     compareModelId.set(NONE_OPTION);
     excludedIds.set(new Set());
+    clipFilter.set('');
     reasonFilter.set('all');
     splitFilter.set('all');
     uploadExistingJobId.set('');
@@ -635,6 +654,7 @@ export function createVideoActiveLearningState() {
         compareModelName: compareDetector ? compare!.name : null,
       });
       excludedIds.set(new Set());
+      clipFilter.set('');
       reasonFilter.set('all');
       splitFilter.set('all');
       uploadConflict.set(null);
@@ -810,7 +830,7 @@ export function createVideoActiveLearningState() {
     scanning, scanProgress, scanElapsedMs, scanError, scanCancelled, scanResult, previewUrls,
     addFiles, clearClips, removeClip, setClipRole, loadDemoClips, startScan, cancelScan,
     // Step 2
-    reasonFilter, splitFilter, excludedIds, includedHardFrames, filteredHardFrames, filteredRepresentativeFrames,
+    clipFilter, availableScanClips, reasonFilter, splitFilter, excludedIds, includedHardFrames, filteredHardFrames, filteredRepresentativeFrames,
     uploadMode, uploadJobName, uploadClasses, uploadClassDraft, uploadInstructions, uploadExistingJobId,
     uploadClassCheck, uploading, uploadProgress, uploadError, uploadConflict, uploadResult,
     toggleFrameIncluded, includeAllHardFrames, excludeAllHardFrames, setUploadClasses, uploadToLabeling,

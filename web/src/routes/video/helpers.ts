@@ -135,12 +135,15 @@ export const SPLIT_ROLE_LABEL: Record<EvalSplitRole | 'mixed', string> = {
 
 /** Formats milliseconds as `mm:ss.s` (or `h:mm:ss.s` when >= 1 hour). */
 export function formatTimestampMs(ms: number): string {
-  if (!Number.isFinite(ms) || ms < 0) return '00:00.0';
-  const totalSec = ms / 1000;
-  const h = Math.floor(totalSec / 3600);
-  const m = Math.floor((totalSec % 3600) / 60);
+  if (!Number.isFinite(ms) || ms <= 0) return '00:00.0';
+  const totalTenths = Math.round(ms / 100);
+  const tenths = totalTenths % 10;
+  const totalSec = Math.floor(totalTenths / 10);
   const s = totalSec % 60;
-  const secStr = `${s < 10 ? '0' : ''}${s.toFixed(1)}`;
+  const totalMin = Math.floor(totalSec / 60);
+  const m = totalMin % 60;
+  const h = Math.floor(totalMin / 60);
+  const secStr = `${String(s).padStart(2, '0')}.${tenths}`;
   if (h > 0) return `${h}:${String(m).padStart(2, '0')}:${secStr}`;
   return `${String(m).padStart(2, '0')}:${secStr}`;
 }
