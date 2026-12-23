@@ -757,6 +757,13 @@ impl Backend for CpuBackend {
             let (gd, (np, oh, ow)) = (contiguous_f32(&grad, "upsample_nearest2d_backward")?, planes(grad.shape()));
             Ok(f32_storage(pool::upsample_nearest2d_backward(&gd, (np, oh / scale[0], ow / scale[1]), scale)))
         }
+        fn space_to_depth_2x2(&self, x: View<'_>) -> Result<Storage> {
+            if x.storage.dtype() != DType::F32 {
+                return Err(Error::NotSupported { op: "space_to_depth_2x2", backend: self.name() });
+            }
+            let xd = contiguous_f32(&x, "space_to_depth_2x2")?;
+            Ok(f32_storage(pool::space_to_depth_2x2(&xd, nchw(x.shape()))))
+        }
         fn index_select(&self, x: View<'_>, dim: usize, idx: View<'_>) -> Result<Storage> {
             index_read("index_select", x, dim, idx, index::index_select_f32, |s, l, s3, ix| with_cpu_storage!(s, v => Element::into_storage(index::index_select(&contiguous(v, l), s3, ix))))
         }

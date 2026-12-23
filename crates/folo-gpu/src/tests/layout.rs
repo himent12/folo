@@ -153,3 +153,75 @@ fn f16_layout_ops() {
     let cv = cat.to_vec().unwrap();
     assert_eq!((cat.shape(), &cv[..144], &cv[144..288]), (&[2, 8, 6, 6][..], &x[..144], &x[..144]));
 }
+
+#[test]
+fn space_to_depth_2x2_f32_and_f16_bit_exact() {
+    let Some((ctx, dev)) = super::alloc_private_dev() else { return };
+    let mut rng = Rng::new(36);
+    let shapes = [
+        [1, 1, 2, 2],
+        [1, 3, 6, 6],
+        [2, 5, 10, 6],
+        [2, 3, 14, 18],
+        [1, 3, 640, 640],
+        [1, 64, 160, 160],
+        [16, 3, 64, 64],
+        [16, 64, 32, 32],
+    ];
+    for shape in shapes {
+        let [b, c, h, w] = shape;
+        let data = rng.vec(b * c * h * w, -4.0, 4.0);
+        let x_cpu = folo_core::Tensor::from_vec(data, shape).unwrap();
+        let want_f32: Vec<u32> = x_cpu
+            .space_to_depth_2x2()
+            .unwrap()
+            .to_vec::<f32>()
+            .unwrap()
+            .into_iter()
+            .map(f32::to_bits)
+            .collect();
+
+        // F32 GPU parity + single-dispatch check.
+        let x_gpu_f32 = x_cpu.to_device(dev).unwrap();
+        let d0 = ctx.work_stats().dispatches;
+        let y_gpu_f32 = x_gpu_f32.space_to_depth_2x2().unwrap();
+        assert_eq!(ctx.work_stats().dispatches - d0, 1, "expected 1 dispatch for F32 {shape:?}");
+        assert_eq!(y_gpu_f32.dims(), &[b, 4 * c, h / 2, w / 2]);
+        let got_f32: Vec<u32> = y_gpu_f32.to_vec::<f32>().unwrap().into_iter().map(f32::to_bits).collect();
+        assert_eq!(got_f32, want_f32, "F32 bit mismatch for {shape:?}");
+
+        // F16 GPU parity (zero-atomic packed u32 kernels work regardless of shader_f16) + single-dispatch check.
+        let x_cpu_f16 = x_cpu.to_dtype(folo_core::DType::F16).unwrap();
+        let want_f16: Vec<u16> = x_cpu_f16
+            .space_to_depth_2x2()
+            .unwrap()
+            .to_vec::<half::f16>()
+            .unwrap()
+            .into_iter()
+            .map(half::f16::to_bits)
+            .collect();
+        let x_gpu_f16 = x_cpu_f16.to_device(dev).unwrap();
+        let d1 = ctx.work_stats().dispatches;
+        let y_gpu_f16 = x_gpu_f16.space_to_depth_2x2().unwrap();
+        assert_eq!(ctx.work_stats().dispatches - d1, 1, "expected 1 dispatch for F16 {shape:?}");
+        assert_eq!(y_gpu_f16.dims(), &[b, 4 * c, h / 2, w / 2]);
+        let got_f16: Vec<u16> =
+            y_gpu_f16.to_vec::<half::f16>().unwrap().into_iter().map(half::f16::to_bits).collect();
+        assert_eq!(got_f16, want_f16, "F16 bit mismatch for {shape:?}");
+    }
+
+    // Non-contiguous transposed view + autograd backward parity on GPU vs CPU.
+    let base = folo_core::Tensor::from_vec(rng.vec(2 * 3 * 6 * 8, -2.0, 2.0), [2, 3, 6, 8]).unwrap();
+    let cpu_t = base.transpose(2, 3).unwrap().requires_grad_();
+    let gpu_t = base.to_device(dev).unwrap().transpose(2, 3).unwrap().requires_grad_();
+    let weights = folo_core::Tensor::from_vec(rng.vec(2 * 12 * 4 * 3, -1.0, 1.0), [2, 12, 4, 3]).unwrap();
+    let cpu_y = cpu_t.space_to_depth_2x2().unwrap();
+    let gpu_y = gpu_t.space_to_depth_2x2().unwrap();
+    assert_eq!(gpu_y.to_vec::<f32>().unwrap(), cpu_y.to_vec::<f32>().unwrap());
+    let g_cpu = cpu_y.mul(&weights).unwrap().sum_all().unwrap().backward().unwrap();
+    let g_gpu = gpu_y.mul(&weights.to_device(dev).unwrap()).unwrap().sum_all().unwrap().backward().unwrap();
+    assert_eq!(
+        g_gpu.get(&gpu_t).unwrap().to_vec::<f32>().unwrap(),
+        g_cpu.get(&cpu_t).unwrap().to_vec::<f32>().unwrap()
+    );
+}

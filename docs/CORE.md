@@ -9,7 +9,7 @@ The crate's file map and its common changes are in [crates/folo-core/README.md](
 ```text
 tensor.rs, layout.rs, shape.rs   the Tensor handle, Layout (shape, strides, offset), shapes and broadcasting
 dtype.rs, device.rs, storage.rs  DType, Device, Storage (CpuStorage, or a backend's DeviceStorage)
-ops/                             the Tensor ops: view (incl. pixel_shuffle/unshuffle), copy, elementwise (incl. gelu),
+ops/                             the Tensor ops: view (incl. pixel_shuffle/unshuffle, space_to_depth_2x2), copy, elementwise (incl. gelu),
                                  reduce (incl. reduce_sum_as), norm (layer_norm, rms_norm, group_norm),
                                  swiglu, rope (rope2d, qkv_qk_norm_rope2d), flash_attn (flash_attn, flash_attn_with,
                                  fused_qkv_flash_attn), nn (matmul / matmul_as / matmul_scaled_as, conv, pooling),
@@ -18,7 +18,7 @@ backend/                         the Backend trait and the device registry
 cpu/                             the CPU backend: gemm/, conv/ (direct, depthwise, Winograd F(2x2)/F(4x4)),
                                  elementwise/ (AVX2 & Wasm SIMD128 transcendentals, 8x8 transpose),
                                  softmax/ (cache-tiled online softmax & fused backward), reduce, cast (F16C), index,
-                                 pool/ (pooling and 2x2 upsampling), q8/ (int8 convs),
+                                 pool/ (pooling, 2x2 upsampling, and AVX2 space_to_depth_2x2), q8/ (int8 convs),
                                  pool_alloc/ (two-level TLS + shared buffer cache)
 autograd.rs, autocast.rs         the tape (Grads, no_grad, enable_grad) and mixed precision (autocast, with_autocast)
 checkpoint.rs                    gradient checkpointing (recompute forward segments on backward)
@@ -29,6 +29,12 @@ rng/, testing.rs                 Rng (xoshiro256++) + Philox-4x32-10 PRNG, grad_
 - `Tensor` is a cheap-to-clone handle (`Arc` inside) over shared storage plus a `Layout` (shape, strides, offset).
 - Views (reshape of compatible layouts, transpose/permute, narrow/slice with step, broadcast/expand,
   squeeze/unsqueeze, flatten) do not copy.
+- `Tensor::space_to_depth_2x2` maps NCHW `[B, C, 2·oh, 2·ow] → [B, 4·C, oh, ow]` in ONNX `SpaceToDepth(2)`
+  block-major `[4, C]` order (`(0,0)` for all `C`, then `(0,1)`, `(1,0)`, `(1,1)` — distinct from
+  `pixel_unshuffle(2)`'s `[C, 2, 2]` order), with exact `depth_to_space` autograd backward. `CpuBackend`
+  runs an AVX2 even/odd deinterleave + `(b, c, row_band)` parallel kernel for `F32`, `GpuBackend` runs
+  single-dispatch zero-atomic kernels for `F32` and packed `F16`, and other dtypes or backends fall back
+  automatically to 4-slice + `Tensor::cat`.
 - Ops return `Result`; `+ - * /` (on `Tensor`, `&Tensor`, `f32`) return `Result<Tensor>` too. Errors name the op and
   both shapes.
 

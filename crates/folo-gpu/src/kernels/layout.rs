@@ -1,4 +1,4 @@
-//! Data movement: permute / transpose (copy), concat, nearest upsampling and f32 ↔ f16 casts.
+//! Data movement: permute / transpose (copy), concat, nearest upsampling, `space_to_depth_2x2`, and f32 ↔ f16 casts.
 
 use super::{check_buf, prod, shape_numel, vec_prelude};
 use crate::DType;
@@ -27,6 +27,77 @@ rw_kernel!(
      @compute @workgroup_size(256) fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_index) lid: u32) {\n\
      \x20 let i = linear_id(wid, nwg, lid, 256u); if (i >= pu(0u)) { return; }\n\
      \x20 let w2 = pu(1u); let v = X[i]; let v4 = vec4<T>(v.x, v.x, v.y, v.y); let out0 = (i / w2) * (2u * w2) + (i % w2); Y[out0] = v4; Y[out0 + w2] = v4;\n}\n"
+);
+rw_kernel!(
+    SPD2X2_F32_VEC2,
+    "spd2x2_f32_vec2",
+    "@group(0) @binding(1) var<storage, read> X: array<vec4<u32>>;\n@group(0) @binding(2) var<storage, read_write> Y: array<vec2<u32>>;\n\
+     @compute @workgroup_size(256) fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_index) lid: u32) {\n\
+     \x20 let i = linear_id(wid, nwg, lid, 256u); if (i >= pu(0u)) { return; }\n\
+     \x20 let c = pu(1u); let oh = pu(2u); let ow2 = pu(3u);\n\
+     \x20 let qx = i % ow2; let t1 = i / ow2; let oy = t1 % oh; let plane = t1 / oh;\n\
+     \x20 let ch = plane % c; let b = plane / c;\n\
+     \x20 let in_row = (plane * (2u * oh) + (2u * oy)) * ow2 + qx;\n\
+     \x20 let top = X[in_row]; let bot = X[in_row + ow2];\n\
+     \x20 let ohw2 = oh * ow2; let c_ohw2 = c * ohw2;\n\
+     \x20 let dst = (b * 4u * c + ch) * ohw2 + oy * ow2 + qx;\n\
+     \x20 Y[dst] = vec2<u32>(top.x, top.z);\n\
+     \x20 Y[dst + c_ohw2] = vec2<u32>(top.y, top.w);\n\
+     \x20 Y[dst + 2u * c_ohw2] = vec2<u32>(bot.x, bot.z);\n\
+     \x20 Y[dst + 3u * c_ohw2] = vec2<u32>(bot.y, bot.w);\n}\n"
+);
+rw_kernel!(
+    SPD2X2_F32,
+    "spd2x2_f32",
+    "@group(0) @binding(1) var<storage, read> X: array<vec2<u32>>;\n@group(0) @binding(2) var<storage, read_write> Y: array<u32>;\n\
+     @compute @workgroup_size(256) fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_index) lid: u32) {\n\
+     \x20 let i = linear_id(wid, nwg, lid, 256u); if (i >= pu(0u)) { return; }\n\
+     \x20 let c = pu(1u); let oh = pu(2u); let ow = pu(3u);\n\
+     \x20 let ox = i % ow; let t1 = i / ow; let oy = t1 % oh; let plane = t1 / oh;\n\
+     \x20 let ch = plane % c; let b = plane / c;\n\
+     \x20 let in_row = (plane * (2u * oh) + (2u * oy)) * ow + ox;\n\
+     \x20 let top = X[in_row]; let bot = X[in_row + ow];\n\
+     \x20 let ohw = oh * ow; let c_ohw = c * ohw;\n\
+     \x20 let dst = (b * 4u * c + ch) * ohw + oy * ow + ox;\n\
+     \x20 Y[dst] = top.x;\n\
+     \x20 Y[dst + c_ohw] = top.y;\n\
+     \x20 Y[dst + 2u * c_ohw] = bot.x;\n\
+     \x20 Y[dst + 3u * c_ohw] = bot.y;\n}\n"
+);
+rw_kernel!(
+    SPD2X2_F16_EVEN,
+    "spd2x2_f16_even",
+    "@group(0) @binding(1) var<storage, read> X: array<vec2<u32>>;\n@group(0) @binding(2) var<storage, read_write> Y: array<u32>;\n\
+     @compute @workgroup_size(256) fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_index) lid: u32) {\n\
+     \x20 let i = linear_id(wid, nwg, lid, 256u); if (i >= pu(0u)) { return; }\n\
+     \x20 let c = pu(1u); let oh = pu(2u); let ow2 = pu(3u);\n\
+     \x20 let qx = i % ow2; let t1 = i / ow2; let oy = t1 % oh; let plane = t1 / oh;\n\
+     \x20 let ch = plane % c; let b = plane / c;\n\
+     \x20 let in_row = (plane * (2u * oh) + (2u * oy)) * ow2 + qx;\n\
+     \x20 let top = X[in_row]; let bot = X[in_row + ow2];\n\
+     \x20 let ohw2 = oh * ow2; let c_ohw2 = c * ohw2;\n\
+     \x20 let dst = (b * 4u * c + ch) * ohw2 + oy * ow2 + qx;\n\
+     \x20 Y[dst] = (top.x & 0xFFFFu) | ((top.y & 0xFFFFu) << 16u);\n\
+     \x20 Y[dst + c_ohw2] = (top.x >> 16u) | (top.y & 0xFFFF0000u);\n\
+     \x20 Y[dst + 2u * c_ohw2] = (bot.x & 0xFFFFu) | ((bot.y & 0xFFFFu) << 16u);\n\
+     \x20 Y[dst + 3u * c_ohw2] = (bot.x >> 16u) | (bot.y & 0xFFFF0000u);\n}\n"
+);
+rw_kernel!(
+    SPD2X2_F16_ODD,
+    "spd2x2_f16_odd",
+    "@group(0) @binding(1) var<storage, read> X: array<u32>;\n@group(0) @binding(2) var<storage, read_write> Y: array<u32>;\n\
+     fn load_f16(e: u32, c: u32, oh: u32, ow: u32) -> u32 {\n\
+     \x20 let ox = e % ow; let t1 = e / ow; let oy = t1 % oh; let t2 = t1 / oh;\n\
+     \x20 let oc = t2 % (4u * c); let b = t2 / (4u * c);\n\
+     \x20 let phase = oc / c; let ch = oc % c;\n\
+     \x20 let dy = phase >> 1u; let dx = phase & 1u;\n\
+     \x20 let src_word = ((b * c + ch) * (2u * oh) + (2u * oy + dy)) * ow + ox;\n\
+     \x20 return (X[src_word] >> (dx * 16u)) & 0xFFFFu;\n}\n\
+     @compute @workgroup_size(256) fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_index) lid: u32) {\n\
+     \x20 let wi = linear_id(wid, nwg, lid, 256u); if (wi >= pu(0u)) { return; }\n\
+     \x20 let c = pu(1u); let oh = pu(2u); let ow = pu(3u);\n\
+     \x20 let v0 = load_f16(2u * wi, c, oh, ow); let v1 = load_f16(2u * wi + 1u, c, oh, ow);\n\
+     \x20 Y[wi] = v0 | (v1 << 16u);\n}\n"
 );
 
 static COPY_ROWS: KernelDef = KernelDef {
@@ -206,9 +277,56 @@ pub fn cast(ctx: &GpuContext, x: &wgpu::Buffer, y: &wgpu::Buffer, n: usize, to_f
     ctx.dispatch(&k, &[x, y], &Params::new().uz(n)?, ctx.grid_1d(n.div_ceil(2) as u64, 256)?)
 }
 
+/// Lossless `2×2` space-to-depth on dense NCHW `[b, c, h, w] -> [b, 4*c, h/2, w/2]` in block-major
+/// `[4, c]` order (`(0,0), (0,1), (1,0), (1,1)`). Single-dispatch, zero-atomic, needs no `shader-f16`.
+#[allow(clippy::too_many_arguments)]
+pub fn space_to_depth_2x2(
+    ctx: &GpuContext,
+    x: &wgpu::Buffer,
+    y: &wgpu::Buffer,
+    b: usize,
+    c: usize,
+    h: usize,
+    w: usize,
+    dtype: DType,
+) -> Result<()> {
+    if !h.is_multiple_of(2) || !w.is_multiple_of(2) {
+        return Err(shape_err(format!("space_to_depth_2x2: spatial dims ({h}, {w}) must be even")));
+    }
+    let n = prod(&[b, c, h, w])?;
+    check_buf(x, n, dtype, "space_to_depth_2x2 input")?;
+    check_buf(y, n, dtype, "space_to_depth_2x2 output")?;
+    if n == 0 {
+        return Ok(());
+    }
+    if u32::try_from(n).is_err() {
+        return Err(shape_err(format!("space_to_depth_2x2: {n} elements exceeds u32 index range")));
+    }
+    let (oh, ow) = (h / 2, w / 2);
+    let (def, units, p3) = match (dtype, ow.is_multiple_of(2)) {
+        (DType::F32, true) => (&SPD2X2_F32_VEC2, b * c * oh * (ow / 2), ow / 2),
+        (DType::F32, false) => (&SPD2X2_F32, b * c * oh * ow, ow),
+        (DType::F16, true) => (&SPD2X2_F16_EVEN, b * c * oh * (ow / 2), ow / 2),
+        (DType::F16, false) => (&SPD2X2_F16_ODD, n / 2, ow),
+    };
+    let k = ctx.kernel(def, Spec::new())?;
+    let p = Params::new().uz(units)?.uz(c)?.uz(oh)?.uz(p3)?;
+    ctx.dispatch(&k, &[x, y], &p, ctx.grid_1d(units as u64, 256)?)
+}
+
 /// This module's kernels, for the precompile registry (`kernels::find_def`).
-pub(crate) static DEFS: &[&KernelDef] =
-    &[&PERMUTE, &TRANSPOSE, &UPSAMPLE, &UPSAMPLE_2X_VEC4, &CAST, &COPY_ROWS];
+pub(crate) static DEFS: &[&KernelDef] = &[
+    &PERMUTE,
+    &TRANSPOSE,
+    &UPSAMPLE,
+    &UPSAMPLE_2X_VEC4,
+    &SPD2X2_F32_VEC2,
+    &SPD2X2_F32,
+    &SPD2X2_F16_EVEN,
+    &SPD2X2_F16_ODD,
+    &CAST,
+    &COPY_ROWS,
+];
 
 #[cfg(test)]
 mod tests {

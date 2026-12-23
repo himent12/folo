@@ -21,6 +21,8 @@ use crate::pool::BufferPool;
 use crate::profile::Profiler;
 
 pub use device::AdapterSummary;
+#[cfg(test)]
+pub(crate) use plan::plan_byte_limits as plan_byte_limits_for_test;
 pub use plan::{Frozen, MAX_PLAN_BYTES, MAX_PLAN_BYTES_EACH, MAX_PLANS};
 pub(crate) use plan::{Plan, PlanOutput};
 pub use readback::Readback;

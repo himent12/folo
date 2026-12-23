@@ -159,8 +159,28 @@ impl ForwardPlans {
                 let inputs_fit = inputs.len() == plan.input_min_sizes.len()
                     && inputs.iter().zip(&plan.input_min_sizes).all(|(b, &min)| b.size() >= min);
                 if !aliased_ext && inputs_fit {
-                    self.replays.fetch_add(1, Ordering::Relaxed);
-                    return Ok(replay(&ctx, &plan, dev, &inputs)?);
+                    // Copy lightweight output specs and drop `Arc<Plan>` BEFORE allocating output buffers
+                    // so OOM recovery (`release_memory()`) can reclaim this plan's internal slots and
+                    // dynamic bind caches instead of finding our stack handle still pinning them.
+                    let plan_id = plan.id;
+                    let output_sizes = plan.output_sizes.clone();
+                    drop(plan);
+                    let bufs = output_sizes
+                        .iter()
+                        .map(|&n| ctx.alloc(n))
+                        .collect::<std::result::Result<Vec<_>, _>>()
+                        .core()?;
+                    let plan = ctx.plans().get(self.id, hash_key);
+                    if let Some(plan) = plan
+                        && plan.id == plan_id
+                        && plan.epoch == ctx.plan_epoch()
+                        && matches!(unchanged(&plan, xs, tensors), (true, false))
+                    {
+                        self.replays.fetch_add(1, Ordering::Relaxed);
+                        return Ok(replay(&ctx, &plan, dev, &inputs, bufs)?);
+                    }
+                    drop(bufs);
+                    return f(xs);
                 }
                 return f(xs);
             }
@@ -213,9 +233,9 @@ impl ForwardPlans {
                 if plan.epoch != ctx.plan_epoch() {
                     None
                 } else {
-                    (!plans.insert(self.id, hash_key, plan)).then(|| {
-                        format!("the plan would hold more than {} bytes", crate::MAX_PLAN_BYTES_EACH)
-                    })
+                    let max_each = plans.limits().1;
+                    (!plans.insert(self.id, hash_key, plan))
+                        .then(|| format!("the plan would hold more than {max_each} bytes"))
                 }
             }
             Err(why) => Some(why),
@@ -229,18 +249,51 @@ impl ForwardPlans {
 }
 
 fn unchanged(plan: &Plan, xs: &[&Tensor], tensors: &Tensors<'_>) -> (bool, bool) {
+    const INLINE_XS: usize = 8;
+    let mut inline_ids = [0usize; INLINE_XS];
+    let heap_ids: Vec<usize>;
+    let x_ids: &[usize] = if xs.len() <= INLINE_XS {
+        for (dst, x) in inline_ids.iter_mut().zip(xs) {
+            *dst = x.storage_ptr_id();
+        }
+        &inline_ids[..xs.len()]
+    } else {
+        heap_ids = xs.iter().map(|x| x.storage_ptr_id()).collect();
+        &heap_ids
+    };
     let cur_epoch = folo_core::backend::storage_write_epoch();
     let check_ver = cur_epoch != plan.verified_epoch.load(Ordering::Acquire);
-    let (mut i, mut same, mut aliased_ext) = (0, true, false);
-    tensors(&mut |t| {
-        if xs.iter().any(|x| x.same_storage(t)) {
-            aliased_ext = true;
+    let state_ids = plan.state_ids.as_slice();
+    let state_versions = plan.state_versions.as_slice();
+    let (mut i, mut same, mut aliased_ext) = (0usize, true, false);
+    if x_ids.len() == 1 {
+        let x0 = x_ids[0];
+        if !check_ver {
+            tensors(&mut |t| {
+                aliased_ext |= t.storage_ptr_id() == x0;
+                same &= state_ids.get(i).is_some_and(|&id| id == t.id());
+                i += 1;
+            });
+        } else {
+            tensors(&mut |t| {
+                aliased_ext |= t.storage_ptr_id() == x0;
+                same &= state_ids.get(i).is_some_and(|&id| id == t.id())
+                    && state_versions.get(i).is_some_and(|&v| v == t.storage_version());
+                i += 1;
+            });
         }
-        same &= plan.state_ids.get(i).is_some_and(|&id| id == t.id())
-            && (!check_ver || plan.state_versions.get(i).is_some_and(|&v| v == t.storage_version()));
-        i += 1;
-    });
-    let ok = same && i == plan.state_ids.len();
+    } else {
+        tensors(&mut |t| {
+            let sid = t.storage_ptr_id();
+            if !aliased_ext && x_ids.contains(&sid) {
+                aliased_ext = true;
+            }
+            same &= state_ids.get(i).is_some_and(|&id| id == t.id())
+                && (!check_ver || state_versions.get(i).is_some_and(|&v| v == t.storage_version()));
+            i += 1;
+        });
+    }
+    let ok = same && i == state_ids.len();
     if ok && check_ver {
         plan.verified_epoch.store(cur_epoch, Ordering::Release);
     }
@@ -289,9 +342,13 @@ fn with_buf_refs<T, R>(
     }
 }
 
-fn replay(ctx: &GpuContext, plan: &Plan, device: Device, inputs: &[wgpu::Buffer]) -> Result<Vec<Tensor>> {
-    let bufs =
-        plan.output_sizes.iter().map(|&n| ctx.alloc(n)).collect::<std::result::Result<Vec<_>, _>>().core()?;
+fn replay(
+    ctx: &GpuContext,
+    plan: &Plan,
+    device: Device,
+    inputs: &[wgpu::Buffer],
+    bufs: Vec<crate::pool::GpuBuffer>,
+) -> Result<Vec<Tensor>> {
     with_buf_refs(
         inputs,
         |b| b,

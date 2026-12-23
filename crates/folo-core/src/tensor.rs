@@ -125,6 +125,7 @@ impl Tensor {
         "`value` everywhere, with this tensor's shape, dtype and device." pub fn full_like(&self, value: f64) -> Result<Tensor> { Self::full_with(self.shape(), value, self.dtype(), self.device()) }
         "Size of dimension `d` (negative counts from the end)." pub fn dim(&self, d: impl crate::Dim) -> Result<usize> { self.shape().dim(d) }
         "True if `self` and `other` share a storage buffer." pub fn same_storage(&self, other: &Tensor) -> bool { Arc::ptr_eq(&self.0.storage, &other.0.storage) }
+        "Opaque storage identity (`Arc::as_ptr` on the inner storage cell; no lock acquired). Only valid for comparing concurrently live tensors; a dropped storage's address may be reused by a later allocation." pub fn storage_ptr_id(&self) -> usize { Arc::as_ptr(&self.0.storage) as usize }
         "Mark this leaf as requiring grad and return it." pub fn requires_grad_(self) -> Tensor { self.set_requires_grad(true); self }
         "New tensor sharing the data, cut from the graph." pub fn detach(&self) -> Tensor { self.with_layout(self.0.layout.clone()) }
         "Reverse-mode gradients seeded with `grad` (same shape as `self`)." pub fn backward_with(&self, grad: &Tensor) -> Result<Grads> { autograd::backward(self, grad.detach()) }

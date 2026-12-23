@@ -179,7 +179,7 @@ fn plan_replays_long_keys_many_outputs_and_reuses_dynamic_binds() {
 }
 
 #[test]
-fn plan_replay_jumps_head_start_to_128_and_detects_mutations() {
+fn plan_replay_single_submit_and_detects_mutations() {
     let Some((ctx, d)) = register_private_dev(13) else { return };
     let _g = no_grad();
     let mk = |s: &[f32]| on_dev(Tensor::from_slice(s, [4]).unwrap(), d);
@@ -190,7 +190,9 @@ fn plan_replay_jumps_head_start_to_128_and_detects_mutations() {
     let run_w = |key: &[u64], wt: &Tensor| vals(&plans.run(key, &x, &|f| f(wt), |x| chain(x, wt)).unwrap());
     (0..3).for_each(|_| assert_eq!(run_w(&[1], &w), [90.0, 91.0, 92.0, 93.0]));
     assert_eq!(plans.replays(), 1);
-    for (interval, expect_subs) in [(None, 2u64), (Some(64), 3)] {
+    // Default plan replay encodes all 90 dispatches in one batch (1 submit at readback, no 16-dispatch split);
+    // explicit `set_flush_interval(64)` still honors the override (16 + 64 + 10 = 3 submits).
+    for (interval, expect_subs) in [(None, 1u64), (Some(64), 3)] {
         if let Some(n) = interval {
             ctx.set_flush_interval(n);
         }
@@ -581,4 +583,206 @@ fn liveness_aliasing_bucket_adoption_and_unused_eviction() {
             (want2, 1)
         );
     }
+}
+
+#[test]
+fn plan_n_way_dynamic_binds_eager_head_start_and_vram_scaled_limits() {
+    // 1. VRAM-scaled plan byte limit formula across unknown/WebGPU, integrated, and discrete GPUs.
+    const GIB: u64 = 1 << 30;
+    const MIB: u64 = 1 << 20;
+    assert_eq!(crate::context::plan_byte_limits_for_test(0, true), (GIB, 256 * MIB));
+    assert_eq!(crate::context::plan_byte_limits_for_test(0, false), (GIB, 256 * MIB));
+    assert_eq!(crate::context::plan_byte_limits_for_test(16 * GIB, false), (GIB, 256 * MIB));
+    assert_eq!(crate::context::plan_byte_limits_for_test(2 * GIB, true), (GIB, 256 * MIB));
+    assert_eq!(crate::context::plan_byte_limits_for_test(4 * GIB, true), (GIB, 512 * MIB));
+    assert_eq!(crate::context::plan_byte_limits_for_test(8 * GIB, true), (2 * GIB, GIB));
+    assert_eq!(crate::context::plan_byte_limits_for_test(16 * GIB, true), (4 * GIB, GIB));
+    assert_eq!(crate::context::plan_byte_limits_for_test(24 * GIB, true), (4 * GIB, GIB));
+
+    let Some((ctx, d)) = super::alloc_private_dev() else { return };
+    let _g = no_grad();
+    assert_eq!(
+        ctx.plan_byte_limits(),
+        crate::context::plan_byte_limits_for_test(
+            ctx.vram_stats().dedicated_bytes,
+            ctx.summary().device_type == "DiscreteGpu",
+        )
+    );
+
+    // 2. N-way (8-entry) dynamic bind cache eliminates bind-group thrashing when rotating across 6 input buffers.
+    let w = on_dev(Tensor::from_slice(&[2.0f32; 4], [4]).unwrap(), d);
+    let xs: Vec<Tensor> = (0..6)
+        .map(|i| {
+            on_dev(
+                Tensor::from_slice(&[i as f32, i as f32 + 1.0, i as f32 + 2.0, i as f32 + 3.0], [4]).unwrap(),
+                d,
+            )
+        })
+        .collect();
+    let call = |x: &Tensor| -> Result<Vec<Tensor>> { Ok(vec![x.mul(&w)?.add_scalar(1.0)?]) };
+    let wants: Vec<Vec<f32>> = xs.iter().map(|x| call(x).unwrap()[0].to_vec::<f32>().unwrap()).collect();
+    let plans = ForwardPlans::new();
+    // Warm & record on xs[0], then populate dynamic bind cache across all 6 distinct input buffers.
+    for _ in 0..3 {
+        let _ = plans.run(&[1], &xs[0], &|f| f(&w), call).unwrap();
+    }
+    assert_eq!(plans.replays(), 1);
+    for (x, want) in xs.iter().zip(&wants) {
+        let out = plans.run(&[1], x, &|f| f(&w), call).unwrap();
+        assert_eq!(&out[0].to_vec::<f32>().unwrap(), want);
+    }
+    ctx.sync().unwrap();
+    let bg_before = ctx.work_stats().bind_groups;
+    for _ in 0..3 {
+        for (x, want) in xs.iter().zip(&wants) {
+            let out = plans.run(&[1], x, &|f| f(&w), call).unwrap();
+            assert_eq!(&out[0].to_vec::<f32>().unwrap(), want);
+        }
+    }
+    assert_eq!(
+        ctx.work_stats().bind_groups - bg_before,
+        0,
+        "rotating across 6 input buffers must hit 8-way dynamic bind cache with 0 recreations"
+    );
+
+    // 3. `pinned` bytes in `plan_stats()` excludes caller-owned input and freshly-allocated output buffers.
+    assert_eq!(ctx.plan_stats().1, ctx.memory_usage().plan_bytes);
+
+    // 4. `trim_pool()` clears dynamic bind caches without dropping the cached plan.
+    let x0_id = crate::context::buffer_id(&crate::dense_buffer(&xs[0]).unwrap());
+    assert!(ctx.plan_dynamic_bind_entries() >= 6 && ctx.plan_dynamic_bind_holds_id(x0_id));
+    ctx.trim_pool();
+    assert_eq!(ctx.plan_dynamic_bind_entries(), 0, "trim_pool() must empty every plan's DynamicBindCache");
+    assert!(!ctx.plan_dynamic_bind_holds_id(x0_id), "trim_pool() must evict cached buffer IDs immediately");
+    let bg_trim = ctx.work_stats().bind_groups;
+    let r_before = plans.replays();
+    let out = plans.run(&[1], &xs[0], &|f| f(&w), call).unwrap();
+    assert_eq!(plans.replays(), r_before + 1);
+    assert!(
+        ctx.work_stats().bind_groups > bg_trim,
+        "trim_pool() must clear dynamic bind cache so next replay recreates bind groups"
+    );
+    assert!(ctx.plan_dynamic_bind_holds_id(x0_id));
+    assert_eq!(&out[0].to_vec::<f32>().unwrap(), &wants[0]);
+
+    // 5. Eager mode's 16-dispatch head-start is preserved after default plan replay.
+    ctx.sync().unwrap();
+    let subs0 = ctx.work_stats().submissions;
+    let mut t = xs[0].clone();
+    for _ in 0..16 {
+        t = t.add_scalar(1.0).unwrap();
+    }
+    assert_eq!(
+        ctx.work_stats().submissions - subs0,
+        1,
+        "eager mode must still auto-submit at 16 dispatches from idle"
+    );
+    drop(t);
+
+    // 6. `MAX_PLANS = 32` holds > 8 distinct shapes concurrently without LRU eviction.
+    let multi = ForwardPlans::new();
+    let shapes: Vec<Tensor> =
+        (0..12).map(|i| on_dev(Tensor::full([1, 4, 8 + i * 2, 8], 1.0f32), d)).collect();
+    let simple = |x: &Tensor| -> Result<Vec<Tensor>> { Ok(vec![x.mul_scalar(2.0)?.add_scalar(1.0)?]) };
+    for _ in 0..3 {
+        for x in &shapes {
+            let _ = multi.run(&[100], x, &|_| {}, simple).unwrap();
+        }
+    }
+    assert!(ctx.plan_stats().0 >= 12, "expected >= 12 plans cached, got {}", ctx.plan_stats().0);
+    let r0 = multi.replays();
+    for x in &shapes {
+        let out = multi.run(&[100], x, &|_| {}, simple).unwrap();
+        assert_eq!(out[0].to_vec::<f32>().unwrap()[0], 3.0);
+    }
+    assert_eq!(multi.replays() - r0, 12, "all 12 distinct shapes must replay without LRU thrashing");
+
+    // 7. Automatic pool pressure trim (`soft_limit`) retires evicted buffers from `DynamicBindCache`.
+    let big_n = (MIB / 4) as usize; // 1 MiB F32 tensor
+    let big_w = on_dev(Tensor::full([big_n], 2.0f32), d);
+    let big_x = on_dev(Tensor::full([big_n], 3.0f32), d);
+    let big_call = |x: &Tensor| -> Result<Vec<Tensor>> { Ok(vec![x.mul(&big_w)?.add_scalar(1.0)?]) };
+    let p_press = ForwardPlans::new();
+    for _ in 0..3 {
+        let out = p_press.run(&[200], &big_x, &|f| f(&big_w), big_call).unwrap();
+        assert_eq!(out[0].to_vec::<f32>().unwrap()[0], 7.0);
+    }
+    assert_eq!(p_press.replays(), 1);
+    ctx.sync().unwrap();
+    let bg_steady = ctx.work_stats().bind_groups;
+    let out_steady = p_press.run(&[200], &big_x, &|f| f(&big_w), big_call).unwrap();
+    assert_eq!(out_steady[0].to_vec::<f32>().unwrap()[0], 7.0);
+    assert_eq!(ctx.work_stats().bind_groups, bg_steady, "steady replay hits dynamic bind cache");
+    let out_steady_id = crate::context::buffer_id(&crate::dense_buffer(&out_steady[0]).unwrap());
+    assert!(ctx.plan_dynamic_bind_holds_id(out_steady_id));
+    drop(out_steady); // Return 1 MiB output buffer to idle pool while still referenced by `DynamicBindCache`.
+
+    let trims_before = ctx.vram_stats().pressure_trims;
+    let soft = ctx.vram_stats().live_bytes.saturating_add(2 * MIB);
+    ctx.set_vram_soft_limit(Some(soft));
+    // Trigger a pool miss > 2 MiB that forces `trim_pool_for_pressure` to evict the idle 1 MiB output buffer.
+    let spike = ctx.alloc(4 * MIB).unwrap();
+    let after_trim = ctx.vram_stats();
+    assert!(after_trim.pressure_trims > trims_before, "expected pressure trim");
+    assert_eq!(after_trim.pooled_bytes, 0, "expected idle pool buffers evicted under pressure");
+    assert!(
+        !ctx.plan_dynamic_bind_holds_id(out_steady_id),
+        "pressure trim must immediately retire evicted output buffer ID from DynamicBindCache"
+    );
+    drop(spike);
+    ctx.set_vram_soft_limit(None);
+
+    let bg_after_trim = ctx.work_stats().bind_groups;
+    let out_after = p_press.run(&[200], &big_x, &|f| f(&big_w), big_call).unwrap();
+    assert_eq!(out_after[0].to_vec::<f32>().unwrap()[0], 7.0);
+    assert!(
+        ctx.work_stats().bind_groups > bg_after_trim,
+        "pressure-evicted output buffer must have been retired from DynamicBindCache"
+    );
+
+    // 7b. A discarded buffer on `give()` (leaving pool empty so `prepare_miss() == 0`) is still swept
+    // from `DynamicBindCache` before a fresh driver allocation in `alloc_usage()`.
+    let out_after_id = crate::context::buffer_id(&crate::dense_buffer(&out_after[0]).unwrap());
+    assert!(ctx.plan_dynamic_bind_holds_id(out_after_id));
+    ctx.trim_pool();
+    let out_disc = p_press.run(&[200], &big_x, &|f| f(&big_w), big_call).unwrap();
+    let disc_id = crate::context::buffer_id(&crate::dense_buffer(&out_disc[0]).unwrap());
+    assert!(ctx.plan_dynamic_bind_holds_id(disc_id));
+    ctx.set_vram_soft_limit(Some(1));
+    drop((out_after, out_disc)); // `cache_cap() == 0`: `give()` discards `disc_id` while leaving pool empty.
+    assert_eq!(ctx.vram_stats().pooled_bytes, 0);
+    ctx.set_vram_soft_limit(None);
+    let _fresh = ctx.alloc(2 * MIB).unwrap();
+    assert!(
+        !ctx.plan_dynamic_bind_holds_id(disc_id),
+        "alloc_usage() must sweep pending retirements even when prepare_miss() returns 0"
+    );
+    drop((_fresh, p_press, big_x, big_w));
+
+    // 8. Crossing a submission boundary inside replay with explicit `set_flush_interval(64)` does not mutate `b.limit`.
+    ctx.set_flush_interval(64);
+    let p_lim = ForwardPlans::new();
+    let chain17 = |x: &Tensor| -> Result<Vec<Tensor>> {
+        (0..16).try_fold(x.mul(&w)?, |acc, _| acc.add_scalar(1.0)).map(|t| vec![t])
+    };
+    for _ in 0..3 {
+        let out = p_lim.run(&[300], &xs[0], &|f| f(&w), chain17).unwrap();
+        assert_eq!(out[0].to_vec::<f32>().unwrap()[0], 16.0);
+    }
+    assert_eq!(p_lim.replays(), 1);
+    ctx.sync().unwrap(); // resets `b.limit = 16`, `b.dispatches = 0`.
+    let subs_before = ctx.work_stats().submissions;
+    let _no_sync_out = p_lim.run(&[300], &xs[0], &|f| f(&w), chain17).unwrap();
+    // 17 dispatches under override(64) from idle: submits #1 at dispatch 16, leaving `b.dispatches == 1` and `b.limit == 16`.
+    assert_eq!(ctx.work_stats().submissions - subs_before, 1);
+    let mut eager = xs[0].clone();
+    for _ in 0..15 {
+        eager = eager.add_scalar(1.0).unwrap();
+    }
+    assert_eq!(
+        ctx.work_stats().submissions - subs_before,
+        2,
+        "replay crossing a submit boundary must leave eager `b.limit` at 16 (1 + 15 eager dispatches triggers submit #2)"
+    );
+    drop(eager);
 }

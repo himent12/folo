@@ -211,10 +211,10 @@ deduplicating consecutive `set_pipeline` calls by `pipeline_id` (`last_pipeline`
 submits — in both normal `dispatch` and frozen forward-plan replays).
 The batch is submitted when:
 
-- the batch's dispatch limit is reached: 16 after the device was idle (a wait), doubling with every submission up
+- for eager dispatches, the batch's dispatch limit is reached: 16 after the device was idle (a wait), doubling with every submission up
   to the flush interval of 64 (`ctx.set_flush_interval(n)`, 1 to 1024, or `FOLO_GPU_FLUSH_EVERY=n` for contexts
   created afterwards), so the GPU starts on the head of a pass while the host still encodes the rest (a
-  synchronised batch-1 forward otherwise spent a third of its latency encoding before the GPU had anything to do);
+  synchronised batch-1 forward otherwise spent a third of its latency encoding before the GPU had anything to do); forward-plan replays instead use a 512-dispatch default flush interval without mutating the eager head-start limit (unless `set_flush_interval` is explicitly set);
 - an upload or readback needs ordering;
 - you call `ctx.flush()` (submit without waiting) or `ctx.sync()` (submit, wait, report errors).
 
@@ -286,9 +286,8 @@ This guarantees pinned slot bytes never exceed exact-size interval coloring whil
 activations across pyramid stages by 40–60%. Each slot adopts a free compatible buffer of matching `(size, usage)`
 from the pool when available or allocates a dedicated plan buffer, and whenever an aliased slot is larger than a
 lifetime's recorded buffer the plan binds that lifetime with an explicit `wgpu::BufferBinding` size matching the
-recorded buffer (`offset: 0, size: Some(iv.size)`) so shader bounds stay identical to un-aliased execution. Bind groups that bind neither input nor results are made once, the others per replay (and kept
-while the same buffers come back), and every parameter block has its own slot in one uniform buffer written once.
-A replay is encoded under one hold of the batch lock and keeps the batch's submission schedule. Replays are
+recorded buffer (`offset: 0, size: Some(iv.size)`) so shader bounds stay identical to un-aliased execution. Bind groups that bind neither input nor results are made once, the others per replay behind a small 8-way MRU cache per dynamic step (so rotating pooled input/output buffers avoid recreating bind groups, and `trim_pool()` clears the dynamic cache without dropping plans), and every parameter block has its own slot in one uniform buffer written once.
+A replay is encoded under one hold of the batch lock with a default 512-dispatch flush interval (skipping eager mode's 16-dispatch head-start split so typical inference plans submit once at flush/readback, while still honoring explicit `set_flush_interval` overrides and restoring eager mode's batch limit afterwards). Replays are
 bit-identical to the normal call.
 
 Plans are keyed by the owner, the caller's key, the input's dims, dtype and logical byte size (checking that each
@@ -299,11 +298,12 @@ or `to_dtype` retires the plan. No plan is made with gradients on, under autocas
 lost device, or for an input that is not dense. What a call does besides reading tensors (the kernels a layer's
 own settings pick, such as its activation or stride) is not checked: the caller puts it in the key or keeps plans
 off while it can change. A plan recorded across a `release_memory()` is dropped, and a call made while the thread
-records another runs as it is (its work becomes part of the outer plan). A context keeps at most `MAX_PLANS` (8)
-plans and `MAX_PLAN_BYTES` (1 GiB), least recently used first out, and a call whose plan would pin more than
-`MAX_PLAN_BYTES_EACH` (256 MiB, counting its aliased intermediate slots, its uniform buffer and the input and result
-sizes, which its kept bind groups hold on to) is not planned (folo-n and folo-s at batch 1 pin 23–102 MiB; at batch 16 a
-plan tied the normal call while pinning 316–617 MiB); `release_memory()` drops them all, a dropped owner drops its
+records another runs as it is (its work becomes part of the outer plan). A context keeps at most `MAX_PLANS` (32)
+plans, least recently used first out, with total and per-plan byte caps scaling with dedicated VRAM on discrete GPUs (`DiscreteGpu`:
+`max(1 GiB, dedicated / 4).min(4 GiB)` total and `max(256 MiB, dedicated / 8).min(1 GiB)` per plan, keeping the
+conservative `MAX_PLAN_BYTES` (1 GiB) / `MAX_PLAN_BYTES_EACH` (256 MiB) caps on integrated GPUs, WebGPU, or unknown VRAM; queryable via
+`ctx.plan_byte_limits()`). Pinned bytes count only the plan's own aliased intermediate slots and uniform buffer
+(caller-owned inputs and freshly allocated replay outputs are excluded); automatic pool evictions / pressure trims and `trim_pool()` retire evicted buffers from each plan's dynamic bind cache without dropping plans, `release_memory()` drops them all, a dropped owner drops its
 own, and `ctx.plan_stats()` reports how many and how many bytes. A `FoloModel` on its own has plans off (its
 layers' settings are public fields); `Predictor` turns them on for its model, which it never lends out mutably, so
 `folo predict`, the server and `predict_batch` use them and `folo val` and training do not.
@@ -488,6 +488,7 @@ On `wasm32` the same crate runs on the browser's WebGPU. Nothing may block the p
 | tensor-core GEMM / conv2d | `kernels::coop::{gemm, conv2d}` | f16 in; f16 or f32 out | cooperative matrices (16×16×16, f32 accumulation), the same GEMM / implicit-GEMM conv contract and fused `alpha` + bias + activation; `gemm::gemm` and `conv::conv2d` route f16 problems here when the context has [tensor cores](#tensor-cores-cooperative-matrices) on, and so do the f16 conv gradients (`CONV_MODE` 2 / 3, split-K, below) |
 | max_pool2d (values only) | `kernels::pooling::max_pool2d` | f32, f16 | kernel / stride / padding / dilation; padding never wins (−∞); floor mode; whole-plane `PLANE_VEC4` (`PLANE_CAP=256/512`) and 32×16 `TILED_VEC4` separable paths for same-padded stride-1 `{3,5,7}` kernels with `w % 4 == 0` (e.g. SPPF 5×5, 3×3), 16×16 scalar tiled fallback for other stride-1 dilation-1 kernels `2..=7`, and `S2_VEC4` for 2×2 stride-2 unpadded even-width planes. Also backs `GpuBackend::max_pool2d_values` during inference (`no_grad`), skipping `i64` index buffer allocation and writes when the window passes the kernel's limits (falling back to indexed `max_pool2d` and discarding indices otherwise) |
 | upsample_nearest2d | `kernels::layout::upsample_nearest2d` | f32, f16 | any output size (`src = dst · in / out`, as in PyTorch `nearest`), with a dedicated `upsample_2x_vec4` fast path for 2×2 upsampling on even input widths (`vec2<T>` load → two `vec4<T>` stores across consecutive rows) |
+| space_to_depth_2x2 | `kernels::layout::space_to_depth_2x2` | f32, packed f16 (no `shader-f16`) | lossless 2×2 block-major `[4, C]` space-to-depth (`[B, C, 2·oh, 2·ow] → [B, 4·C, oh, ow]`, matching ONNX `SpaceToDepth(2)`): single-dispatch, zero-atomic, 2 storage buffers (`vec4<u32>`→`vec2<u32>` / `vec2<u32>`→`u32` for f32, packed-`u32` even-width coalesced and odd-width output-word-driven paths for f16) |
 | concat | `kernels::layout::copy_rows` | f32, f16 | any dim, via row-blocked copies; a single block becomes a buffer copy; f16 blocks need even lengths and offsets |
 | permute / transpose | `kernels::layout::permute` | f32, f16 | dims are coalesced; batched 2-D transposes (NCHW ↔ NHWC) go through a padded 32×32 tile, everything else through a generic strided copy |
 | cast | `kernels::layout::cast` | f32 ↔ f16 | packed words; needs no `shader-f16` |

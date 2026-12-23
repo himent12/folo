@@ -121,6 +121,41 @@ fn views_copies_and_dtype_roundtrip() -> Result<()> {
             && randn(&[2, 4, 4], 26).pixel_unshuffle(2).is_err()
     );
 
+    let (spd_even, spd_odd) = (randn(&[2, 3, 4, 8], 27), randn(&[2, 3, 6, 6], 28));
+    check1_each!(spd_even; |t: &Tensor| t.space_to_depth_2x2(), |t: &Tensor| t.transpose(2, 3)?.space_to_depth_2x2());
+    check1_each!(spd_odd; |t: &Tensor| t.space_to_depth_2x2(), |t: &Tensor| t.transpose(2, 3)?.space_to_depth_2x2());
+    // Exact block-major [4, C] ordering parity against 4-slice + cat (distinct from pixel_unshuffle's [C, 4]).
+    for x in [&spd_even, &spd_odd, &spd_odd.transpose(2, 3)?] {
+        let (_, _, h, w) = x.dims4()?;
+        let want = Tensor::cat(
+            &[
+                &x.slice(2, 0, h, 2)?.slice(3, 0, w, 2)?,
+                &x.slice(2, 0, h, 2)?.slice(3, 1, w, 2)?,
+                &x.slice(2, 1, h, 2)?.slice(3, 0, w, 2)?,
+                &x.slice(2, 1, h, 2)?.slice(3, 1, w, 2)?,
+            ],
+            1,
+        )?;
+        assert_eq!(x.space_to_depth_2x2()?.to_vec::<f32>()?, want.to_vec::<f32>()?);
+    }
+    assert!(
+        randn(&[2, 3, 5, 4], 29).space_to_depth_2x2().is_err()
+            && randn(&[2, 3, 4, 5], 29).space_to_depth_2x2().is_err()
+            && randn(&[2, 4, 4], 29).space_to_depth_2x2().is_err()
+    );
+    // Empty-tensor overflow guard (e.g. `[usize::MAX, 0, 2, 2]` must not overflow `b * 4`).
+    for (in_shape, out_shape) in [
+        ([0, 3, 4, 4], [0, 12, 2, 2]),
+        ([2, 0, 4, 4], [2, 0, 2, 2]),
+        ([2, 3, 0, 4], [2, 12, 0, 2]),
+        ([usize::MAX, 0, 2, 2], [usize::MAX, 0, 1, 1]),
+    ] {
+        let empty = Tensor::from_vec(Vec::<f32>::new(), in_shape)?;
+        let out = empty.space_to_depth_2x2()?;
+        assert_eq!(out.dims(), &out_shape);
+        assert_eq!(out.numel(), 0);
+    }
+
     // Pass-through gradient across F16 roundtrip.
     let xr = randn(&[3, 4], 23).requires_grad_();
     let g = xr.to_dtype(DType::F16)?.to_dtype(DType::F32)?.mul_scalar(2.0)?.sum_all()?.backward()?;
