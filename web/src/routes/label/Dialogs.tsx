@@ -1,16 +1,18 @@
 /** Labeling job dialogs: `AddImagesDialog`, `DatasetDialog` (export YOLO dataset), and `JobDialog` (create/edit job). */
 import ArrowLeft from '$icons/arrow-left';
+import CircleAlert from '$icons/circle-alert';
 import Database from '$icons/database';
 import FolderOpen from '$icons/folder-open';
 import Plus from '$icons/plus';
 import Tags from '$icons/tags';
+import TriangleAlert from '$icons/triangle-alert';
 import Upload from '$icons/upload';
 import X from '$icons/x';
-import { bindable, computed, createUniqueId, css, effect, Index, MediaQuery, signal, untrack } from 'fw';
+import { bindable, computed, createUniqueId, css, effect, For, Index, MediaQuery, onCleanup, signal, untrack } from 'fw';
 import { ApiError } from '$lib/api/client';
 import { hub } from '$lib/api/index';
 import { hasFeature } from '$lib/api/queue';
-import type { Dataset, LabelJob, SystemInfo, UpdateLabelJob } from '$lib/api/types';
+import type { Dataset, LabelDatasetRequest, LabelImage, LabelJob, LabelSplitStrategy, LabelSplitSummary, SystemInfo, UpdateLabelJob } from '$lib/api/types';
 import { classColor, media } from '$lib/design/tokens';
 import { count, num } from '$lib/format';
 import { CLASSES_MAX, classChangeError, classesError, folderPath, folderPathError, INSTRUCTIONS_MAX, JOB_NAME_MAX, LABEL_FEATURE } from '$lib/label';
@@ -25,13 +27,17 @@ import Field from '$lib/ui/Field.tsx';
 import { DialogStatus } from '$lib/ui/feedback';
 import Gate from '$lib/ui/Gate';
 import Input from '$lib/ui/Input';
+import Meta from '$lib/ui/Meta';
 import Panel from '$lib/ui/Panel';
 import Segmented from '$lib/ui/Segmented';
+import Spinner from '$lib/ui/Spinner';
+import Switch from '$lib/ui/Switch';
 import Tabs from '$lib/ui/Tabs';
 import TextArea from '$lib/ui/TextArea';
 import { toast } from '$lib/ui/toast';
 import Viewfinder from '$lib/ui/Viewfinder';
 import { NAME_RE, suggestName, uniqueName } from '../datasets/AddDatasetDialog';
+import { distinctClips, hasModelProposals, hasVideoProvenance } from './Provenance';
 import { whyNothingAdded, type Uploads } from './UploadStatus';
 import { images, leftOutText } from './words';
 
@@ -126,22 +132,164 @@ export function AddImagesDialog(props: { open?: boolean; tab?: 'upload' | 'folde
 }
 
 // ---------- DatasetDialog ----------
-export interface DatasetDialogProps { open?: boolean; job: LabelJob; oncreated: (ds: Dataset) => void }
+export interface DatasetDialogProps { open?: boolean; job: LabelJob; images?: readonly LabelImage[]; oncreated: (ds: Dataset) => void }
 const VAL_SHARES = [{ value: '0.1', label: '10%' }, { value: '0.2', label: '20%' }, { value: '0.3', label: '30%' }] as const;
+const SPLIT_STRATEGIES: { value: LabelSplitStrategy; label: string }[] = [
+  { value: 'random', label: 'Random' },
+  { value: 'temporal_blocks', label: 'Temporal blocks' },
+];
+const PREVIEW_DEBOUNCE_MS = 150;
+
+function parseOptionalNumber(raw: string | number | null | undefined, min: number, max: number, integer: boolean): { value: number | null; error: string | null } {
+  if (raw === null || raw === undefined) return { value: null, error: null };
+  const v = typeof raw === 'string' ? (raw.trim() === '' ? null : Number(raw.trim())) : raw;
+  if (v === null) return { value: null, error: null };
+  if (!Number.isFinite(v) || v < min || v > max || (integer && !Number.isInteger(v))) {
+    return {
+      value: null,
+      error: integer ? `Enter a whole number from ${num(min)} to ${num(max)}, or leave blank.` : `Enter ${num(min)} to ${num(max)}, or leave blank.`,
+    };
+  }
+  return { value: v, error: null };
+}
+
+function formatGapSec(sec: number): string {
+  return `${num(sec, Math.abs(sec - Math.round(sec)) < 1e-6 ? 0 : 1)}s`;
+}
+
+function SplitPreview(props: { summary: LabelSplitSummary | null; busy: boolean; error: string | null; unsupported: boolean }) {
+  const exclusions = computed(() => {
+    const s = props.summary;
+    if (!s) return [];
+    const out: string[] = [];
+    if (s.excluded_unreviewed > 0) out.push(`${num(s.excluded_unreviewed)} unreviewed`);
+    if (s.excluded_unlabeled > 0) out.push(`${num(s.excluded_unlabeled)} unlabeled`);
+    if (s.excluded_guard_gap > 0) out.push(`${num(s.excluded_guard_gap)} guard gap`);
+    if (s.excluded_near_duplicates > 0) out.push(`${num(s.excluded_near_duplicates)} near-duplicates`);
+    return out;
+  });
+  const hasAudit = computed(() => {
+    const s = props.summary;
+    return !!s && (s.min_cross_split_gap_s != null || s.min_cross_split_dhash_distance != null);
+  });
+  const warnings = computed(() => props.summary?.warnings ?? []);
+
+  return (
+    <section class="preview" aria-label="Split preview" data-split-preview>
+      <div class="preview-head">
+        <span class="group-label">Split preview</span>
+        {props.busy ? <span class="preview-sync"><Spinner size={12} /> Updating…</span> : null}
+      </div>
+
+      {props.unsupported ? (
+        <p class="preview-quiet">Split preview is not supported by this server.</p>
+      ) : props.error ? (
+        <p class="preview-err" role="alert"><CircleAlert size={14} strokeWidth={1.75} aria-hidden="true" /><span>{props.error}</span></p>
+      ) : props.summary ? (
+        <div class="preview-body" class:stale={props.busy}>
+          <div class="split-counts">
+            <div class="split-stat" class:zero={props.summary.train_images === 0} data-preview-train>
+              <span class="split-k">Train</span>
+              <span class="split-v num">
+                {props.summary.train_images === 0 ? <TriangleAlert size={14} strokeWidth={1.75} class="warn-ico" aria-hidden="true" /> : null}
+                {num(props.summary.train_images)}
+              </span>
+            </div>
+            <div class="split-stat" data-preview-val>
+              <span class="split-k">Val</span>
+              <span class="split-v num">{num(props.summary.val_images)}</span>
+            </div>
+            <div class="split-stat" data-preview-test>
+              <span class="split-k">Untouched test</span>
+              <span class="split-v num">{num(props.summary.test_images)}</span>
+            </div>
+          </div>
+
+          <div class="preview-line" data-preview-exclusions>
+            {exclusions.get().length > 0 ? (
+              <>
+                <span class="preview-k">Excluded</span>
+                <Meta><For each={exclusions.get()}>{(item) => <span class="num">{item()}</span>}</For></Meta>
+              </>
+            ) : <span class="preview-quiet">No images excluded</span>}
+          </div>
+
+          {hasAudit.get() ? (
+            <div class="preview-line" data-preview-audit>
+              <span class="preview-k">Min cross-split</span>
+              <Meta>
+                {props.summary.min_cross_split_gap_s != null ? <span class="num" data-min-gap>{formatGapSec(props.summary.min_cross_split_gap_s)} gap</span> : null}
+                {props.summary.min_cross_split_dhash_distance != null ? <span class="num" data-min-dhash>dHash {num(props.summary.min_cross_split_dhash_distance)} bits</span> : null}
+              </Meta>
+            </div>
+          ) : null}
+
+          {warnings.get().length > 0 ? (
+            <ul class="preview-warnings" role="status" data-preview-warnings>
+              <For each={warnings.get()}>
+                {(w) => <li><TriangleAlert size={14} strokeWidth={1.75} class="warn-ico" aria-hidden="true" /><span>{w()}</span></li>}
+              </For>
+            </ul>
+          ) : null}
+        </div>
+      ) : (
+        <p class="preview-quiet">Checking split…</p>
+      )}
+    </section>
+  );
+}
 
 export function DatasetDialog(props: DatasetDialogProps) {
   const open = bindable(props, 'open', false), uid = createUniqueId(), status = new DialogStatus();
   const name = signal(''), val = signal<'0.1' | '0.2' | '0.3'>('0.2');
+  const reviewedOnly = signal(false), strategy = signal<LabelSplitStrategy>('random');
+  const guardGap = signal<number | null>(15), dedupDist = signal<number | null>(6), localLuma = signal(true);
+  const valClips = signal<string[]>([]), testClips = signal<string[]>([]);
   const busy = signal(false), touched = signal(false), taken = signal<ReadonlySet<string>>(new Set());
+  const preview = signal<LabelSplitSummary | null>(null), previewBusy = signal(false);
+  const previewError = signal<string | null>(null), previewUnsupported = signal(false);
   let opening = 0, edited = false, lookup: Promise<void> = Promise.resolve();
+  let previewSeq = 0, previewAbort: AbortController | null = null, previewTimer: ReturnType<typeof setTimeout> | undefined;
+  let lastNumericKey = '';
 
+  const hasVideo = computed(() => hasVideoProvenance(props.images ?? []));
+  const hasModel = computed(() => hasModelProposals(props.images ?? []));
+  const isVideoOrModel = computed(() => hasVideo.get() || hasModel.get());
+  const clips = computed(() => distinctClips(props.images ?? []));
+  const reviewedCount = computed(() => (props.images ?? []).reduce((n, i) => n + (i.status === 'labeled' && i.reviewed ? 1 : 0), 0));
   const jobId = computed(() => props.job.id);
+
+  const stopPreview = () => {
+    clearTimeout(previewTimer);
+    previewTimer = undefined;
+    previewAbort?.abort();
+    previewAbort = null;
+    previewSeq++;
+  };
+
   effect(() => {
-    if (!open.get()) return;
+    if (!open.get()) {
+      untrack(() => {
+        stopPreview();
+        preview.set(null);
+        previewBusy.set(false);
+        previewError.set(null);
+        previewUnsupported.set(false);
+      });
+      return;
+    }
     void jobId.get();
     untrack(() => {
       const job = props.job, first = NAME_RE.test(job.name) ? job.name : (suggestName(job.name) ?? '');
-      name.set(first); val.set('0.2'); touched.set(false); busy.set(false); taken.set(new Set()); edited = false;
+      const video = hasVideo.peek(), model = hasModel.peek();
+      name.set(first); val.set('0.2');
+      reviewedOnly.set(video || model);
+      strategy.set(video ? 'temporal_blocks' : 'random');
+      guardGap.set(15); dedupDist.set(6); localLuma.set(true);
+      valClips.set([]); testClips.set([]);
+      lastNumericKey = '15|6';
+      touched.set(false); busy.set(false); taken.set(new Set()); edited = false;
+      preview.set(null); previewError.set(null); previewUnsupported.set(false);
       const seq = ++opening;
       lookup = hub.api.datasets().then((list) => {
         if (seq !== opening || !open.peek()) return;
@@ -151,27 +299,138 @@ export function DatasetDialog(props: DatasetDialogProps) {
       }, () => {});
     });
   });
-  effect(() => () => { opening++; });
+  onCleanup(() => { opening++; stopPreview(); });
+
+  const temporal = computed(() => strategy.get() === 'temporal_blocks');
+  const guardParsed = computed(() => (temporal.get() ? parseOptionalNumber(guardGap.get(), 0, 86_400, false) : { value: null, error: null }));
+  const dedupParsed = computed(() => (temporal.get() ? parseOptionalNumber(dedupDist.get(), 0, 64, true) : { value: null, error: null }));
+  const paramError = computed(() => guardParsed.get().error ?? dedupParsed.get().error);
+
+  function buildRequest(includeName: boolean): LabelDatasetRequest {
+    const valFraction = Number(val.peek());
+    const classicDefault = !isVideoOrModel.peek() && !reviewedOnly.peek() && strategy.peek() === 'random';
+    if (classicDefault) {
+      return includeName ? { name: name.peek().trim(), val_fraction: valFraction } : { val_fraction: valFraction };
+    }
+    const base: LabelDatasetRequest = {
+      ...(includeName ? { name: name.peek().trim() } : {}),
+      val_fraction: valFraction,
+      reviewed_only: reviewedOnly.peek(),
+      split_strategy: strategy.peek(),
+    };
+    if (strategy.peek() === 'temporal_blocks') {
+      base.guard_gap_s = guardParsed.peek().value;
+      base.dedup_dhash_distance = dedupParsed.peek().value;
+      base.dedup_local_luma = localLuma.peek();
+      const vc = valClips.peek(), tc = testClips.peek();
+      if (vc.length > 0) base.val_clips = [...vc];
+      if (tc.length > 0) base.test_clips = [...tc];
+    }
+    return base;
+  }
+
+  effect(() => {
+    if (!open.get()) return;
+    const id = props.job.id;
+    // Track every setting & underlying job count that can change the split preview (never `name`).
+    void props.job.counts.images; void props.job.counts.labeled; void props.job.counts.pending; void props.job.counts.failed;
+    void reviewedCount.get();
+    void val.get(); void reviewedOnly.get(); void strategy.get();
+    const numericKey = `${guardGap.get() ?? ''}|${dedupDist.get() ?? ''}`;
+    void localLuma.get(); void valClips.get(); void testClips.get();
+    const invalid = paramError.get();
+    const epochNow = hub.epoch;
+
+    untrack(() => {
+      stopPreview();
+      if (invalid) {
+        previewBusy.set(false);
+        return;
+      }
+      const debounce = numericKey !== lastNumericKey;
+      lastNumericKey = numericKey;
+      const run = () => {
+        previewTimer = undefined;
+        const seq = ++previewSeq;
+        const ctrl = new AbortController();
+        previewAbort = ctrl;
+        previewBusy.set(true);
+        previewError.set(null);
+        previewUnsupported.set(false);
+        const req = buildRequest(false);
+        void hub.api.previewLabelDataset(id, req, ctrl.signal).then(
+          (summary) => {
+            if (seq !== previewSeq || ctrl.signal.aborted || !open.peek() || props.job.id !== id || hub.epoch !== epochNow) return;
+            preview.set(summary);
+            previewBusy.set(false);
+          },
+          (err) => {
+            if (seq !== previewSeq || ctrl.signal.aborted || !open.peek() || props.job.id !== id || hub.epoch !== epochNow) return;
+            if (err instanceof DOMException && err.name === 'AbortError') return;
+            previewBusy.set(false);
+            if (err instanceof ApiError && (err.status === 404 || err.status === 501)) {
+              previewUnsupported.set(true);
+              preview.set(null);
+            } else {
+              previewError.set(err instanceof Error ? err.message : 'Could not preview the split.');
+            }
+          },
+        );
+      };
+      if (debounce) {
+        previewBusy.set(true);
+        previewTimer = setTimeout(run, PREVIEW_DEBOUNCE_MS);
+      } else {
+        run();
+      }
+    });
+  });
+
+  const toggleValClip = (clip: string) => {
+    const cur = valClips.peek();
+    if (cur.includes(clip)) valClips.set(cur.filter((c) => c !== clip));
+    else if (!testClips.peek().includes(clip)) valClips.set([...cur, clip]);
+  };
+  const toggleTestClip = (clip: string) => {
+    const cur = testClips.peek();
+    if (cur.includes(clip)) testClips.set(cur.filter((c) => c !== clip));
+    else if (!valClips.peek().includes(clip)) testClips.set([...cur, clip]);
+  };
 
   const exists = computed(() => { const n = name.get().trim(); return n && taken.get().has(n.toLowerCase()) ? n : null; });
   const nameError = computed(() => { const n = name.get(); return !n.trim() ? 'Required.' : NAME_RE.test(n.trim()) ? null : 'Letters, digits, ".", "_" and "-" only (max 64).'; });
   const fixed = computed(() => (nameError.get() && name.get().trim() ? suggestName(name.get()) : null));
   const labeled = computed(() => props.job.counts.labeled), left = computed(() => props.job.counts.pending + props.job.counts.failed);
   const valImages = computed(() => Math.min(Math.max(0, labeled.get() - 1), Math.round(labeled.get() * Number(val.get()))));
-  const reason = computed(() => (!name.get().trim() ? 'Enter a name' : touched.get() && nameError.get() ? 'Fix the name first' : null));
+  const classicMode = computed(() => !isVideoOrModel.get() && !reviewedOnly.get() && !temporal.get());
+  const noTrainReason = computed(() => {
+    const s = preview.get();
+    if (!s || s.train_images > 0) return null;
+    if (s.reviewed_only && s.excluded_unreviewed > 0) {
+      return `No reviewed training images (${num(s.excluded_unreviewed)} unreviewed). Review frames first or turn off Reviewed truth only.`;
+    }
+    return 'No training images remain under these split settings.';
+  });
+  const reason = computed(() => (
+    !name.get().trim() ? 'Enter a name'
+      : touched.get() && nameError.get() ? 'Fix the name first'
+      : paramError.get() ? 'Fix the split settings first'
+      : noTrainReason.get()
+  ));
+  const footerWhy = computed(() => (!name.get().trim() ? 'Enter a name' : paramError.get() ? 'Fix the split settings first' : noTrainReason.get()));
 
   async function submit(e: SubmitEvent) {
     e.preventDefault();
-    if (busy.peek()) return;
+    if (busy.peek() || paramError.peek() || preview.peek()?.train_images === 0) return;
     busy.set(true); status.clear();
     const seq = opening;
     await lookup;
     if (seq !== opening) return;
     if (!open.peek()) return void busy.set(false);
     touched.set(true);
-    if (nameError.peek()) return void busy.set(false);
+    if (nameError.peek() || paramError.peek() || preview.peek()?.train_images === 0) return void busy.set(false);
     try {
-      const ds = await hub.api.createLabelDataset(props.job.id, { name: name.peek().trim(), val_fraction: Number(val.peek()) });
+      const ds = await hub.api.createLabelDataset(props.job.id, buildRequest(true));
       open.set(false); props.oncreated(ds);
     } catch (err) { status.error(err, 'Could not create the dataset'); }
     finally { busy.set(false); }
@@ -183,7 +442,7 @@ export function DatasetDialog(props: DatasetDialogProps) {
       description="The labeled images become a YOLO dataset you can train on. The job stays, so you can keep labeling."
       footer={() => (
         <GatedFooter
-          whyHint={!name.get().trim() ? 'Enter a name' : null} oncancel={() => open.set(false)}
+          whyHint={footerWhy.get()} oncancel={() => open.set(false)}
           submit={{ form: `${uid}-form`, reason: reason.get(), loading: busy.get(), icon: Database, label: 'Create dataset' }}
         />
       )}
@@ -193,9 +452,95 @@ export function DatasetDialog(props: DatasetDialogProps) {
           <Input id={`${uid}-name`} bind:value={name} oninput={() => (edited = true)} autocomplete="off" spellcheck={false} invalid={touched.get() && !!nameError.get()} />
         </Field>
         {exists.get() ? <p class="facts" role="status">A dataset named {exists.get()} exists. This makes another one beside it; that one, and the runs trained on it, stay as they are.</p> : null}
-        <Field label="Validation share" hint={`About ${images(labeled.get() - valImages.get())} to train on and ${images(valImages.get())} to check the model with.`}>
+
+        <Field
+          label="Validation share"
+          hint={classicMode.get()
+            ? `About ${images(labeled.get() - valImages.get())} to train on and ${images(valImages.get())} to check the model with.`
+            : 'Target share for validation when clips are not pinned below.'}
+        >
           <Segmented label="Validation share" bind:value={val} options={[...VAL_SHARES]} />
         </Field>
+
+        <Switch
+          id={`${uid}-reviewed`}
+          label="Reviewed truth only"
+          hint="Export only human-reviewed frames and leave unreviewed proposals out."
+          bind:checked={reviewedOnly}
+        />
+
+        <Field
+          label="Split strategy"
+          hint={temporal.get()
+            ? 'Separates clips and temporal blocks across train, val, and untouched test.'
+            : 'Splits eligible images randomly into train and val.'}
+        >
+          <Segmented label="Split strategy" bind:value={strategy} options={SPLIT_STRATEGIES} />
+        </Field>
+
+        {temporal.get() ? (
+          <div class="temporal-opts" data-temporal-options>
+            <div class="two-col">
+              <Field label="Guard gap (s)" for={`${uid}-gap`} hint="Leave empty for no gap." error={guardParsed.get().error}>
+                <Input id={`${uid}-gap`} type="number" min="0" max="86400" step="1" bind:value={guardGap} placeholder="None" suffix="s" autocomplete="off" invalid={!!guardParsed.get().error} />
+              </Field>
+              <Field label="Perceptual dedup distance" for={`${uid}-dedup`} hint="0–64 dHash bits; empty = exact SHA-256 only." error={dedupParsed.get().error}>
+                <Input id={`${uid}-dedup`} type="number" min="0" max="64" step="1" bind:value={dedupDist} placeholder="Exact only" autocomplete="off" invalid={!!dedupParsed.get().error} />
+              </Field>
+            </div>
+
+            <Switch
+              id={`${uid}-luma`}
+              label="Local motion check (64×36)"
+              hint="Keeps fixed-camera frames with moving subjects distinct while blocking repeats."
+              bind:checked={localLuma}
+            />
+
+            {clips.get().length > 0 ? (
+              <div class="clip-overrides">
+                <div class="clip-group">
+                  <span class="group-label" id={`${uid}-val-clips`}>Validation clips</span>
+                  <div class="clip-list" role="group" aria-labelledby={`${uid}-val-clips`}>
+                    <For each={clips.get()}>
+                      {(clip) => {
+                        const on = () => valClips.get().includes(clip());
+                        const blocked = () => testClips.get().includes(clip());
+                        return (
+                          <button
+                            type="button" class="clip-chip mono" class:on={on()} aria-pressed={on()} disabled={blocked()}
+                            title={blocked() ? 'Selected for untouched test' : clip()} data-val-clip={clip()}
+                            onclick={() => toggleValClip(clip())}
+                          >{clip()}</button>
+                        );
+                      }}
+                    </For>
+                  </div>
+                </div>
+                <div class="clip-group">
+                  <span class="group-label" id={`${uid}-test-clips`}>Untouched test clips</span>
+                  <div class="clip-list" role="group" aria-labelledby={`${uid}-test-clips`}>
+                    <For each={clips.get()}>
+                      {(clip) => {
+                        const on = () => testClips.get().includes(clip());
+                        const blocked = () => valClips.get().includes(clip());
+                        return (
+                          <button
+                            type="button" class="clip-chip mono" class:on={on()} aria-pressed={on()} disabled={blocked()}
+                            title={blocked() ? 'Selected for validation' : clip()} data-test-clip={clip()}
+                            onclick={() => toggleTestClip(clip())}
+                          >{clip()}</button>
+                        );
+                      }}
+                    </For>
+                  </div>
+                </div>
+              </div>
+            ) : null}
+          </div>
+        ) : null}
+
+        <SplitPreview summary={preview.get()} busy={previewBusy.get()} error={previewError.get()} unsupported={previewUnsupported.get()} />
+
         <p class="facts">
           {images(labeled.get())} with labels, {num(props.job.counts.boxes)} {props.job.counts.boxes === 1 ? 'box' : 'boxes'}.
           {left.get() ? <> {images(left.get())} without labels {left.get() === 1 ? 'is' : 'are'} left out.</> : null}
@@ -351,5 +696,33 @@ css`
   .sw { width: 8px; height: 8px; border-radius: 2px; }
   .add { justify-self: start; margin-top: var(--space-1); }
   .why { margin-right: auto; align-self: center; }
-  @media (max-width: 767px) { .why { flex-basis: 100%; } }
+  .temporal-opts { display: grid; gap: var(--space-3); padding: var(--space-3); border: 1px solid var(--line-panel); border-radius: var(--radius-md); background: var(--bg-inset); }
+  .two-col { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--space-3); align-items: start; }
+  .clip-overrides { display: grid; gap: var(--space-3); }
+  .clip-group { display: grid; gap: var(--space-2); }
+  .clip-list { display: flex; flex-wrap: wrap; gap: var(--space-1); }
+  .clip-chip { display: inline-flex; align-items: center; min-height: var(--control-sm); max-width: 100%; padding: 0 var(--space-2); border-radius: var(--radius-sm); border: 1px solid var(--line-control); background: var(--bg-panel); color: var(--text-secondary); font-size: var(--type-sm-size); overflow-wrap: anywhere; transition: background-color var(--dur-fast) var(--ease-standard), border-color var(--dur-fast) var(--ease-standard), color var(--dur-fast) var(--ease-standard); }
+  .clip-chip.on { background: var(--bg-active); border-color: var(--text-primary); color: var(--text-primary); font-weight: var(--weight-medium); }
+  .clip-chip:disabled { opacity: 0.45; cursor: not-allowed; }
+  @media (hover: hover) { .clip-chip:hover:not(:disabled, .on) { background: var(--bg-hover); color: var(--text-primary); } }
+  @media (pointer: coarse) { .clip-chip { min-height: 44px; padding: 0 var(--space-3); } }
+  .preview { display: grid; gap: var(--space-2); padding: var(--space-3); border: 1px solid var(--line-panel); border-radius: var(--radius-md); background: var(--bg-inset); }
+  .preview-head { display: flex; align-items: center; justify-content: space-between; gap: var(--space-2); }
+  .preview-sync { display: inline-flex; align-items: center; gap: var(--space-1); font-size: var(--type-sm-size); color: var(--text-tertiary); }
+  .preview-body { display: grid; gap: var(--space-2); transition: opacity var(--dur-fast) var(--ease-standard); }
+  .preview-body.stale { opacity: 0.65; }
+  .split-counts { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: var(--space-2); }
+  .split-stat { display: grid; gap: 2px; padding: var(--space-2); border-radius: var(--radius-sm); background: var(--bg-panel); border: 1px solid var(--line-subtle); }
+  .split-stat.zero { border-color: var(--warning-solid); }
+  .split-k { font-size: var(--type-sm-size); color: var(--text-tertiary); }
+  .split-v { display: inline-flex; align-items: center; gap: var(--space-1); font-size: var(--type-lg-size); line-height: var(--type-lg-line); font-weight: var(--weight-semibold); color: var(--text-primary); }
+  .preview-line { display: flex; flex-wrap: wrap; align-items: baseline; gap: var(--space-2); font-size: var(--type-sm-size); color: var(--text-secondary); }
+  .preview-k { color: var(--text-tertiary); flex: none; }
+  .preview-quiet { font-size: var(--type-sm-size); color: var(--text-tertiary); }
+  .preview-err { display: flex; align-items: flex-start; gap: var(--space-1); font-size: var(--type-sm-size); color: var(--danger-text); }
+  .preview-err :global(svg) { flex-shrink: 0; margin-top: 2px; }
+  .preview-warnings { display: grid; gap: var(--space-1); padding-top: var(--space-2); border-top: 1px solid var(--line-subtle); }
+  .preview-warnings li { display: flex; align-items: flex-start; gap: var(--space-2); font-size: var(--type-sm-size); line-height: var(--type-sm-line); color: var(--text-primary); }
+  .warn-ico { color: var(--warning-text); flex-shrink: 0; margin-top: 1px; }
+  @media (max-width: 767px) { .why { flex-basis: 100%; } .two-col { grid-template-columns: minmax(0, 1fr); } }
 `;

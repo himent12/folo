@@ -69,3 +69,17 @@ export function leaveDescription(file: string | undefined, locked: boolean, else
   if (elsewhere) return `${base} Its labels were also saved from another tab or window while you edited: Save replaces them with yours; Discard keeps those.`;
   return base;
 }
+
+/** True when an image carries unreviewed model-proposed labels from video mining or pre-labeling. */
+export const isUnreviewedModelProposal = (img: LabelImage | undefined): boolean =>
+  !!img && img.status === 'labeled' && img.source === 'model' && !img.reviewed;
+
+/** True when an image is an unreviewed model proposal with 0 boxes awaiting explicit empty-frame confirmation. */
+export const isEmptyModelProposal = (img: LabelImage | undefined): boolean =>
+  isUnreviewedModelProposal(img) && img!.boxes.length === 0;
+
+/** Primary approval button label in the labeling editor for an unreviewed labeled image. */
+export function reviewActionLabel(img: LabelImage | undefined): string {
+  if (!isUnreviewedModelProposal(img)) return 'Looks right';
+  return img!.boxes.length === 0 ? 'Confirm empty frame' : 'Approve proposals';
+}

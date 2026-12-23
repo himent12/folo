@@ -34,7 +34,8 @@ import EditCanvas, {
   adaptBoxesToImage, boxDimensions, copyPrevTooltip, duplicateBox, EditorHints, History, historyTooltip,
   newBox, nextToReview, nextUnlabeled, nudge, previousLabeledImage, sameBox, sameBoxes, stretch, tidy,
 } from './EditCanvas';
-import { askOutcome, imageState, leaveDescription } from './words';
+import { ProvenancePanel } from './Provenance';
+import { askOutcome, imageState, isEmptyModelProposal, isUnreviewedModelProposal, leaveDescription, reviewActionLabel } from './words';
 
 const ARROWS: Record<string, [number, number]> = { ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1] };
 const changedElsewhere = (e: unknown) => e instanceof ApiError && e.code === 'label_boxes_changed';
@@ -394,14 +395,20 @@ export default function Editor(props: {
             ) : savable.get() && !locked.get() ? (
               <p class="state">Save keeps it as labeled by hand, {draft.get().length ? 'with these boxes' : 'with no boxes: a background image'}.</p>
             ) : reviewable.get() ? (
-              <p class="state">Labels right? {touch.current ? 'Looks right' : <Kbd keys="Enter" subtle />} marks them reviewed and opens the next image to review.</p>
+              isEmptyModelProposal(img.get()) ? (
+                <p class="state">No boxes proposed. {touch.current ? 'Confirm empty frame' : <Kbd keys="Enter" subtle />} confirms it has no objects, or draw missed boxes.</p>
+              ) : isUnreviewedModelProposal(img.get()) ? (
+                <p class="state">Proposals right? {touch.current ? 'Approve proposals' : <Kbd keys="Enter" subtle />} marks them reviewed and opens the next image to review.</p>
+              ) : (
+                <p class="state">Labels right? {touch.current ? 'Looks right' : <Kbd keys="Enter" subtle />} marks them reviewed and opens the next image to review.</p>
+              )
             ) : img.get()?.reviewed && !locked.get() ? (
               <p class="state" class:brief={touch.current}>{touch.current ? 'Reviewed' : 'Reviewed. Edit and save to change the labels.'}</p>
             ) : !locked.get() ? <p class="state" data-gate-why>No changes yet</p> : null}
             {dirty.get() || !touch.current ? <Button variant="ghost" disabled={!dirty.get() || isLocked() || saving.get()} onclick={discard}>Discard</Button> : null}
             {img.get()?.reviewed && !dirty.get() && !locked.get() ? <Button variant="ghost" loading={reviewing.get()} onclick={() => review(false)}>Mark not reviewed</Button> : null}
             {reviewable.get() ? (
-              <Button variant="primary" icon={Check} loading={reviewing.get()} onclick={() => review(true)}>Looks right</Button>
+              <Button variant="primary" icon={Check} loading={reviewing.get()} onclick={() => review(true)}>{reviewActionLabel(img.get())}</Button>
             ) : touch.current && img.get()?.reviewed && !dirty.get() ? null : (
               <Gate reason={locked.get() ?? (savable.get() ? null : 'No changes yet')}>
                 {(why) => <Button variant="primary" loading={saving.get()} disabled={!!why()} aria-describedby={why()} onclick={saveFromButton}>Save</Button>}
@@ -435,6 +442,7 @@ export default function Editor(props: {
             </div>
 
             <aside class="side">
+              {img.get()!.provenance ? <ProvenancePanel provenance={img.get()!.provenance!} boxCount={draft.get().length} /> : null}
               <section>
                 <div class="head">
                   <h3>Boxes <span class="meta num">{draft.get().length}</span></h3>
@@ -477,6 +485,8 @@ export default function Editor(props: {
                       )}
                     </Index>
                   </ul>
+                ) : isEmptyModelProposal(img.get()) && !dirty.get() ? (
+                  <p class="none">No boxes proposed. Confirm empty frame if nothing is here, or draw missed boxes on the image.</p>
                 ) : <p class="none">Saving without boxes marks this as a background image.</p>}
               </section>
 
