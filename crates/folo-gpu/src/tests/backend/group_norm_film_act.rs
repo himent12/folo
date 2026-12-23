@@ -498,3 +498,177 @@ fn adagn_act_portable_subgroup_parity_and_streaming_cancellation() {
     });
     assert_close_t(&got, &want, 1e-4, 1e-4, "adagn_act streaming portable FiLM+SiLU");
 }
+
+#[test]
+fn group_norm_fwd_extreme_rescaling_cached_and_uncached_all_variants() {
+    let Some((ctx, dev)) = alloc_private_dev() else { return };
+
+    let ref_f64 = |vals: &[f32], w: f64, b: f64, fs: Option<f64>, fb: Option<f64>, eps: f64, act: NormAct| {
+        let m = vals.len() as f64;
+        let mean = vals.iter().map(|&v| v as f64).sum::<f64>() / m;
+        let var = vals.iter().map(|&v| (v as f64 - mean).powi(2)).sum::<f64>() / m;
+        let rstd = 1.0 / (var + eps).sqrt();
+        let out: Vec<f32> = vals
+            .iter()
+            .map(|&v| {
+                let mut y = ((v as f64 - mean) * rstd) * w + b;
+                if let Some(s) = fs {
+                    y *= 1.0 + s;
+                }
+                if let Some(t) = fb {
+                    y += t;
+                }
+                match act {
+                    NormAct::None => y as f32,
+                    NormAct::Silu => (y / (1.0 + (-y).exp())) as f32,
+                    NormAct::Gelu => {
+                        let u = 0.7978845608028654_f64 * (y + 0.044715_f64 * y * y * y);
+                        (0.5 * y * (1.0 + u.tanh())) as f32
+                    }
+                }
+            })
+            .collect();
+        out
+    };
+
+    let uncached_hi: Vec<f32> = (0..4100).map(|i| if i < 2050 { 1e37 } else { -1e37 }).collect();
+    let uncached_lo: Vec<f32> = (0..4100).map(|i| if i % 2 == 0 { 1e-23 } else { -1e-23 }).collect();
+    let mut min_pos = vec![0.0f32; 64];
+    (min_pos[0], min_pos[1]) = (f32::MIN_POSITIVE, -f32::MIN_POSITIVE);
+
+    // Covers both `CACHE_ROW = true` (cached HW_VEC4 + scalar) and `CACHE_ROW = false` (uncached non-split
+    // `units = 1025`, between `GN_CACHE_MAX = 1024` and `GN_SPLIT_MIN_UNITS = 2048`) across `gn_fwd` and
+    // `gn_film_fwd` so DX12 FXC compilation and `need_scale` rescaling paths are both exercised.
+    type GnCase<'a> = (&'a [f32], [usize; 4], usize, f32, &'static str);
+    let f32_cases: &[GnCase<'_>] = &[
+        (&[3e38, 3e38, -3e38, 3e38], [1, 1, 1, 4], 1, 0.0, "cached hw_vec4 huge asym"),
+        (&[1e35, -1e35, 1e35], [1, 1, 1, 3], 1, 0.0, "cached scalar huge"),
+        (&[1e-23, -1e-23, 1e-23, -1e-23], [1, 1, 2, 2], 1, 0.0, "cached hw_vec4 subnormal"),
+        (&min_pos, [1, 1, 1, 64], 1, 0.0, "cached min_positive"),
+        (&uncached_hi, [1, 1, 1, 4100], 1, 0.0, "uncached huge 4100"),
+        (&uncached_lo, [1, 1, 1, 4100], 1, 0.0, "uncached subnormal 4100"),
+    ];
+
+    for &portable in &[false, true] {
+        let _fg = force_no_subgroups(portable);
+        for &(vals, shape, groups, eps, label) in f32_cases {
+            let (n, c) = (shape[0], shape[1]);
+            let x_cpu = Tensor::from_slice(vals, shape).unwrap();
+            let (w_v, b_v, fs_v, fb_v) = (1.25f32, -0.25f32, 0.2f32, 0.1f32);
+            let (x_g, w_g, b_g, fs_g, fb_g) = (
+                to_dev(&x_cpu, dev, DType::F32),
+                to_dev(&Tensor::full([c], w_v), dev, DType::F32),
+                to_dev(&Tensor::full([c], b_v), dev, DType::F32),
+                to_dev(&Tensor::full([n, c], fs_v), dev, DType::F32),
+                to_dev(&Tensor::full([n, c], fb_v), dev, DType::F32),
+            );
+
+            for act in [NormAct::None, NormAct::Silu] {
+                let want_gn = Tensor::from_vec(
+                    ref_f64(vals, w_v as f64, b_v as f64, None, None, eps as f64, act),
+                    shape,
+                )
+                .unwrap();
+                let (got_gn, ops_gn) = trace_with(&ctx, || {
+                    folo_core::with_no_grad(|| x_g.group_norm_act(groups, Some(&w_g), Some(&b_g), eps, act))
+                        .unwrap()
+                });
+                assert_eq!(ops_gn, vec!["gn_fwd"], "{label} {act:?} p={portable}");
+                assert_close_t(
+                    &got_gn,
+                    &want_gn,
+                    1e-4,
+                    1e-4,
+                    &format!("gn_fwd {label} {act:?} p={portable}"),
+                );
+
+                let want_film = Tensor::from_vec(
+                    ref_f64(
+                        vals,
+                        w_v as f64,
+                        b_v as f64,
+                        Some(fs_v as f64),
+                        Some(fb_v as f64),
+                        eps as f64,
+                        act,
+                    ),
+                    shape,
+                )
+                .unwrap();
+                let (got_film, ops_film) = trace_with(&ctx, || {
+                    folo_core::with_no_grad(|| {
+                        x_g.group_norm_film_act(
+                            groups,
+                            Some(&w_g),
+                            Some(&b_g),
+                            Some(&fs_g),
+                            Some(&fb_g),
+                            eps,
+                            act,
+                        )
+                    })
+                    .unwrap()
+                });
+                assert_eq!(ops_film, vec!["gn_film_fwd"], "{label} film {act:?} p={portable}");
+                assert_close_t(
+                    &got_film,
+                    &want_film,
+                    1e-4,
+                    1e-4,
+                    &format!("gn_film_fwd {label} {act:?} p={portable}"),
+                );
+            }
+        }
+    }
+
+    // NaN / +Inf propagation on both `gn_fwd` and `gn_film_fwd`.
+    let special =
+        Tensor::from_slice(&[1.0f32, f32::NAN, 2.0, 3.0, f32::INFINITY, 1.0, 2.0, 3.0], [1, 2, 2, 2])
+            .unwrap();
+    let sp_g = to_dev(&special, dev, DType::F32);
+    let fs_sp = Tensor::zeros([1, 2]);
+    let fb_sp = Tensor::zeros([1, 2]);
+    let (fs_sp_g, fb_sp_g) = (to_dev(&fs_sp, dev, DType::F32), to_dev(&fb_sp, dev, DType::F32));
+    assert_close_t(
+        &sp_g.group_norm_act(2, None, None, 1e-5, NormAct::Gelu).unwrap(),
+        &special.group_norm_act(2, None, None, 1e-5, NormAct::Gelu).unwrap(),
+        0.0,
+        0.0,
+        "gn_fwd NaN/Inf gelu",
+    );
+    assert_close_t(
+        &sp_g
+            .group_norm_film_act(2, None, None, Some(&fs_sp_g), Some(&fb_sp_g), 1e-5, NormAct::Silu)
+            .unwrap(),
+        &special.group_norm_film_act(2, None, None, Some(&fs_sp), Some(&fb_sp), 1e-5, NormAct::Silu).unwrap(),
+        0.0,
+        0.0,
+        "gn_film_fwd NaN/Inf silu",
+    );
+
+    // F16 cached + uncached non-split parity when supported by the adapter.
+    if folo_core::backend::computes_f16(dev) {
+        for &(shape, groups, label) in
+            &[([1usize, 4, 2, 2], 2usize, "f16 cached"), ([1, 1, 1, 4100], 1, "f16 uncached")]
+        {
+            let x_q = f16_round(&randn(&shape, 6100 + shape[3] as u64));
+            let w_q = f16_round(&randn(&[shape[1]], 6101).add_scalar(1.0).unwrap());
+            let b_q = f16_round(&randn(&[shape[1]], 6102));
+            let want = folo_core::with_no_grad(|| {
+                x_q.group_norm_act(groups, Some(&w_q), Some(&b_q), 1e-5, NormAct::Silu)
+            })
+            .unwrap();
+            let (x_g, w_g, b_g) =
+                (to_dev(&x_q, dev, DType::F16), to_dev(&w_q, dev, DType::F16), to_dev(&b_q, dev, DType::F16));
+            let (got, ops) = trace_with(&ctx, || {
+                folo_core::with_no_grad(|| {
+                    x_g.group_norm_act(groups, Some(&w_g), Some(&b_g), 1e-5, NormAct::Silu).unwrap()
+                })
+            });
+            assert_eq!(ops, vec!["gn_fwd"], "{label}");
+            assert_eq!(got.dtype(), DType::F16);
+            assert_close_t(&got.to_dtype(DType::F32).unwrap(), &want, 2e-2, 2e-2, label);
+        }
+    }
+    assert!(ctx.kernels_without_registry().is_empty(), "{:?}", ctx.kernels_without_registry());
+}

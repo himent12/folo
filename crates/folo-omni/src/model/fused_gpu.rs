@@ -53,13 +53,14 @@ pub fn set_fused_omni_ops_enabled(on: bool) -> bool {
 
 /// Maximum per-group units (`(C / G) * H * W / 4` when `VEC4`, else `(C / G) * H * W`) for which
 /// single-workgroup-per-group `adagn_act` is preferred over the native 2-pass spatial-split
-/// GroupNorm when `ng = B * G < 256` and the adapter has `>= 8` (FiLM) / `>= 6` (plain) storage
-/// buffers.
+/// GroupNorm when `ng = B * G < 256` on subgroup-capable adapters with `>= 8` (FiLM) / `>= 6`
+/// (plain) storage buffers.
 ///
 /// Matches `ADAGN_CACHE_MAX = GN_CACHE_MAX = 1024`: below this threshold `adagn_act` runs in a
 /// single register-cached pass with zero stats-buffer allocation; above it (with small `ng`),
-/// native 2-pass spatial-split saturates wide GPU SMs. On constrained 6/7-buffer WebGPU adapters
-/// (where 8-buffer split FiLM cannot run), `adagn_act` is always selected regardless of size.
+/// native 2-pass spatial-split saturates wide GPU SMs. On non-subgroup adapters (e.g. DX12 WARP /
+/// WebGPU) and constrained 6/7-buffer adapters (where 8-buffer split FiLM cannot run), `adagn_act`
+/// is always selected regardless of size (matching `folo_world::model::fused_ops`).
 const ADAGN_SINGLE_WG_MAX_UNITS_SMALL_NG: usize = 1024;
 
 fn opt_param_dtype_ok(p: &Tensor, x_dt: DType, f16_ok: bool) -> bool {
@@ -148,13 +149,14 @@ fn try_fused_group_norm_film_act(
     if !(x_dt == DType::F32 || (x_dt == DType::F16 && f16_ok)) {
         return Ok(None);
     }
-    // On adapters with >= 8 (FiLM) / >= 6 (plain) storage buffers, huge low-occupancy groups
-    // (`B * G < 256` with very large per-group spatial work) can saturate more SMs via the backend's
-    // 2-pass spatial-split kernel, while small/medium groups benefit from single-dispatch zero-stats
-    // `adagn_act`.
+    // On subgroup-capable adapters with >= 8 (FiLM) / >= 6 (plain) storage buffers, huge
+    // low-occupancy groups (`B * G < 256` with very large per-group spatial work) can saturate
+    // more SMs via the backend's 2-pass spatial-split kernel, while small/medium groups and
+    // non-subgroup adapters (e.g. DX12 WARP / WebGPU) benefit from single-dispatch zero-stats
+    // `adagn_act` (matching `folo_world::model::fused_ops::try_gpu_adagn_act`).
     let has_film = film_scale.is_some() || film_shift.is_some();
     let need_backend_slots = if has_film { 8 } else { 6 };
-    if caps.max_storage_buffers >= need_backend_slots {
+    if caps.subgroups && caps.max_storage_buffers >= need_backend_slots {
         let ng = batch.saturating_mul(num_groups);
         let m = (channels / num_groups).saturating_mul(height).saturating_mul(width);
         let units = if m.is_multiple_of(4) { m / 4 } else { m };

@@ -2,16 +2,21 @@
 // `group_norm/shader.rs` prepends preludes, bindings, `apply_affine`, `CACHE_ROW`, reduction helpers, and `main`.
 // Params: 0 = ng, 1 = units, 2 = cpg, 3 = hw_or_hwu, 4 = G, 5 = inv_m, 6 = eps, 7 = sqrt(eps), [8..11 = FiLM].
 
-fn gn_scale_setup(sm_y: f32, sq_m: vec2<f32>, inv_m: f32, eps: f32, eps_sqrt: f32) -> vec4<f32> {
+// Keep `gn_need_scale` and `gn_scale_params` single-return and branchless so FXC (DX12) does not
+// misclassify `need_scale` as potentially uninitialized / varying before `reduce_sum1` (X4000 -> X3663).
+fn gn_need_scale(sm_y: f32, sq_m: vec2<f32>, inv_m: f32, eps: f32) -> bool {
     let ms = sq_m.x * inv_m;
     let sq_nan = !is_finite1(sq_m.x) && !is_inf1(sq_m.x);
     let finite_scale = select(sm_y, sq_m.y, is_finite1(sq_m.y));
-    let need = !sq_nan && (is_inf1(sq_m.x) || (ms < 1e-30 && eps < 1e-30))
+    return !sq_nan && (is_inf1(sq_m.x) || (ms < 1e-30 && eps < 1e-30))
         && finite_scale > 0.0 && is_finite1(finite_scale);
-    if (!need) { return vec4<f32>(0.0, 0.0, 1.0, 1.0); }
+}
+
+fn gn_scale_params(sm_y: f32, sq_m_y: f32, eps_sqrt: f32) -> vec3<f32> {
+    let finite_scale = select(sm_y, sq_m_y, is_finite1(sq_m_y));
     let scale = max(finite_scale, eps_sqrt);
     let shift_s = select(select(0i, 64i, scale < 1e-18), -64i, scale > 1e18);
-    return vec4<f32>(1.0, f32(shift_s), ldexp(1.0, shift_s), 1.0 / ldexp(scale, shift_s));
+    return vec3<f32>(f32(shift_s), ldexp(1.0, shift_s), 1.0 / ldexp(scale, shift_s));
 }
 
 fn gn_fwd_run(wid: vec3<u32>, nwg: vec3<u32>, lid: u32, sgid: u32, lane: u32) {
@@ -57,11 +62,13 @@ fn gn_fwd_run(wid: vec3<u32>, nwg: vec3<u32>, lid: u32, sgid: u32, lane: u32) {
         if (h2) { let d2 = v2 - mv; sq += lane_sum(d2 * d2); dam = max(dam, lane_amax(d2)); }
         if (h3) { let d3 = v3 - mv; sq += lane_sum(d3 * d3); dam = max(dam, lane_amax(d3)); }
         let sq_m = reduce_sum_max(lid, sgid, lane, sq, dam);
-        let sc = gn_scale_setup(sm.y, sq_m, inv_m, eps, eps_sqrt);
-        let need_scale = sc.x != 0.0; let shift_s = i32(sc.y); let scale_pow = sc.z; let inv_adj = sc.w;
+        let need_scale = gn_need_scale(sm.y, sq_m, inv_m, eps);
+        var shift_s = 0i; var scale_pow = 1.0; var inv_adj = 1.0;
         var rstd_s = inverseSqrt(sq_m.x * inv_m + eps);
         var inv_rms_s = rstd_s;
         if (need_scale) {
+            let sp = gn_scale_params(sm.y, sq_m.y, eps_sqrt);
+            shift_s = i32(sp.x); scale_pow = sp.y; inv_adj = sp.z;
             let sv = vec4<i32>(shift_s); let ms_s = vec4<f32>(ldexp(mean, shift_s));
             var usq = 0.0;
             if (h0) { let u = (ldexp(v0, sv) - ms_s) * inv_adj; usq += lane_sum(u * u); }
@@ -112,11 +119,13 @@ fn gn_fwd_run(wid: vec3<u32>, nwg: vec3<u32>, lid: u32, sgid: u32, lane: u32) {
         }
     }
     let sq_m = reduce_sum_max(lid, sgid, lane, sq, dam);
-    let sc = gn_scale_setup(sm.y, sq_m, inv_m, eps, eps_sqrt);
-    let need_scale = sc.x != 0.0; let shift_s = i32(sc.y); let scale_pow = sc.z; let inv_adj = sc.w;
+    let need_scale = gn_need_scale(sm.y, sq_m, inv_m, eps);
+    var shift_s = 0i; var scale_pow = 1.0; var inv_adj = 1.0;
     var rstd_s = inverseSqrt(sq_m.x * inv_m + eps);
     var inv_rms_s = rstd_s;
     if (need_scale) {
+        let sp = gn_scale_params(sm.y, sq_m.y, eps_sqrt);
+        shift_s = i32(sp.x); scale_pow = sp.y; inv_adj = sp.z;
         let sv = vec4<i32>(shift_s); let ms_s = vec4<f32>(ldexp(mean, shift_s));
         var usq = 0.0;
         if (valid) {
