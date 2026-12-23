@@ -37,12 +37,12 @@ const LOGIT_EPS: f64 = 1e-4;
 pub struct TemporalConfidenceConfig {
     /// Enable causal temporal confidence accumulation (default `false`).
     pub enabled: bool,
-    /// Prior log-odds carry factor on matched non-stationary tracks in `[0.0, 1.0]` (default `0.50`).
+    /// Prior log-odds carry factor on matched moving tracks in `[0.0, 1.0]` (default `0.30`).
     pub prior_decay: f32,
     /// Multiplicative weight on `logit(clamp(score, 1e-4, 1 - 1e-4))` (`> 0.0`, default `1.0`).
     pub obs_weight: f32,
-    /// Additive log-odds continuity boost `gain * (1 - dist / gate)` on matched non-stationary
-    /// tracks (`>= 0.0`, default `1.50`).
+    /// Additive log-odds continuity boost `gain * (1 - dist / gate)` on matched moving tracks
+    /// (`>= 0.0`, default `0.70`).
     pub continuity_gain: f32,
     /// Base kinematic association gate radius as a fraction of `max(W, H)` in `(0.0, 1.0]`
     /// (default `0.06`).
@@ -50,6 +50,15 @@ pub struct TemporalConfidenceConfig {
     /// Extra kinematic gate expansion per missed frame (`gap * gap_radius_frac * max(W, H)`) in
     /// `[0.0, 1.0]` (default `0.035`).
     pub gap_radius_frac: f32,
+    /// Minimum raw detection score in `[0.0, 1.0]` required to associate with an existing track
+    /// (default `0.05`). Prevents sub-threshold noise from hijacking active tracks.
+    pub min_assoc_conf: f32,
+    /// Score preference weight (`>= 0.0`, default `0.35`) subtracted from normalized distance
+    /// `dist / gate - weight * raw_score` during greedy association so higher-confidence detections
+    /// beat weak clutter inside the same kinematic gate.
+    pub assoc_cost_score_weight: f32,
+    /// Minimum raw detection score in `[0.0, 1.0]` required to spawn a new track (default `0.15`).
+    pub spawn_conf: f32,
     /// Maximum consecutive missed frames a track coasts before retirement (default `4`).
     pub max_coast_frames: u32,
     /// Multiplicative log-odds decay applied to coasting tracks on missed frames in `[0.0, 1.0]`
@@ -68,7 +77,7 @@ pub struct TemporalConfidenceConfig {
     /// non-stationary track (default `0.72`).
     pub strong_confirm_score: f32,
     /// Log-odds penalty subtracted when emitting the score of an unconfirmed or stationary
-    /// detection (`>= 0.0`, default `0.55`).
+    /// detection (`>= 0.0`, default `0.80`).
     pub tentative_penalty: f32,
     /// Stationary repeat radius as a fraction of `max(W, H)` in `[0.0, 0.5]` (default `0.006`,
     /// ~23 px on 4K).
@@ -76,23 +85,33 @@ pub struct TemporalConfidenceConfig {
     /// Rolling window of past frame snapshots checked for stationary repeats (`0..=1024`,
     /// default `45`). Set `0` to disable stationary-distractor suppression.
     pub stationary_window: usize,
-    /// Number of past-frame stationary repeats allowed without penalty (default `3`).
+    /// Number of past-frame stationary repeats allowed without penalty (default `2`).
     pub stationary_grace: usize,
-    /// Log-odds penalty applied per repeat beyond `stationary_grace` (`>= 0.0`, default `0.75`).
+    /// Log-odds penalty applied per repeat beyond `stationary_grace` (`>= 0.0`, default `1.20`).
     pub stationary_penalty_per_repeat: f32,
     /// Upper bound on total stationary repeat log-odds penalty (`>= 0.0`, default `6.0`).
     pub stationary_penalty_cap: f32,
     /// Minimum raw detection score in `[0.0, 1.0]` required to record a point into stationary
-    /// history or spawn a new track (default `0.12`).
+    /// history (default `0.10`).
     pub stationary_record_conf: f32,
-    /// Optional area-fraction gate in `(0.0, 1.0]` (default `Some(0.01)`): only detections whose
-    /// `box_area / (W * H) <= max_area_frac` accumulate or receive stationary penalties, exempting
-    /// large stationary objects without hardcoding class names.
+    /// Require frame-to-frame displacement `> stationary_radius` on stationary-eligible small
+    /// objects before applying prior carry, continuity boost, or hit confirmation (default `true`).
+    /// Prevents zero-displacement stationary distractors from receiving peak continuity boosts
+    /// during `repeats <= stationary_grace`.
+    pub require_motion_for_boost: bool,
+    /// Optional area-fraction gate in `(0.0, 1.0]` (default `Some(0.0005)`): only detections whose
+    /// `box_area / (W * H) <= stationary_max_area_frac` accumulate or receive stationary penalties,
+    /// exempting normal/large stationary objects (e.g. standing players or parked vehicles) without
+    /// hardcoding class names.
     pub stationary_max_area_frac: Option<f32>,
+    /// Optional filter-wide area-fraction gate in `(0.0, 1.0]` (default `None`). When `Some(f)`,
+    /// detections with `box_area / (W * H) > f` pass through completely untouched (no score update,
+    /// tracking, or stationary penalty).
+    pub max_area_frac: Option<f32>,
     /// Optional allow-list of class indices scored by the filter (`None` = all classes).
     /// Detections of non-target classes pass through untouched.
     pub target_classes: Option<Vec<u32>>,
-    /// Symmetric clamp magnitude on internal track log-odds in `(0.0, 20.0]` (default `8.0`).
+    /// Symmetric clamp magnitude on internal track log-odds in `(0.0, 20.0]` (default `6.0`).
     pub log_odds_clamp: f32,
     /// Maximum number of concurrent active + coasting tracks (`>= 1`, default `64`).
     pub max_tracks: usize,
@@ -102,11 +121,14 @@ impl Default for TemporalConfidenceConfig {
     fn default() -> Self {
         Self {
             enabled: false,
-            prior_decay: 0.50,
+            prior_decay: 0.30,
             obs_weight: 1.0,
-            continuity_gain: 1.50,
+            continuity_gain: 0.70,
             base_radius_frac: 0.06,
             gap_radius_frac: 0.035,
+            min_assoc_conf: 0.05,
+            assoc_cost_score_weight: 0.35,
+            spawn_conf: 0.15,
             max_coast_frames: 4,
             miss_decay: 0.70,
             miss_penalty: 0.50,
@@ -114,16 +136,18 @@ impl Default for TemporalConfidenceConfig {
             velocity_damping: 0.85,
             min_confirm_hits: 2,
             strong_confirm_score: 0.72,
-            tentative_penalty: 0.55,
+            tentative_penalty: 0.80,
             stationary_radius_frac: 0.006,
             stationary_window: 45,
-            stationary_grace: 3,
-            stationary_penalty_per_repeat: 0.75,
+            stationary_grace: 2,
+            stationary_penalty_per_repeat: 1.20,
             stationary_penalty_cap: 6.0,
-            stationary_record_conf: 0.12,
-            stationary_max_area_frac: Some(0.01),
+            stationary_record_conf: 0.10,
+            require_motion_for_boost: true,
+            stationary_max_area_frac: Some(0.0005),
+            max_area_frac: None,
             target_classes: None,
-            log_odds_clamp: 8.0,
+            log_odds_clamp: 6.0,
             max_tracks: 64,
         }
     }
@@ -148,6 +172,12 @@ impl TemporalConfidenceConfig {
         with_base_radius_frac(base_radius_frac: f32);
         /// Set the per-missed-frame kinematic gate expansion fraction in `[0.0, 1.0]`.
         with_gap_radius_frac(gap_radius_frac: f32);
+        /// Set the minimum raw score in `[0.0, 1.0]` required to associate with an existing track.
+        with_min_assoc_conf(min_assoc_conf: f32);
+        /// Set the score preference weight (`>= 0.0`) subtracted from normalized distance in association.
+        with_assoc_cost_score_weight(assoc_cost_score_weight: f32);
+        /// Set the minimum raw score in `[0.0, 1.0]` required to spawn a new track.
+        with_spawn_conf(spawn_conf: f32);
         /// Set the maximum consecutive missed frames a track coasts before retirement.
         with_max_coast_frames(max_coast_frames: u32);
         /// Set the coasting multiplicative log-odds decay in `[0.0, 1.0]`.
@@ -174,10 +204,14 @@ impl TemporalConfidenceConfig {
         with_stationary_penalty_per_repeat(stationary_penalty_per_repeat: f32);
         /// Set the maximum total stationary log-odds penalty (`>= 0.0`).
         with_stationary_penalty_cap(stationary_penalty_cap: f32);
-        /// Set the minimum raw score in `[0.0, 1.0]` to record stationary history or spawn tracks.
+        /// Set the minimum raw score in `[0.0, 1.0]` to record stationary history.
         with_stationary_record_conf(stationary_record_conf: f32);
+        /// Require frame-to-frame motion (`d_pos > stationary_radius`) before boosting small objects.
+        with_require_motion_for_boost(require_motion_for_boost: bool);
         /// Set the optional box area-fraction ceiling in `(0.0, 1.0]` for stationary suppression.
         with_stationary_max_area_frac(stationary_max_area_frac: Option<f32>);
+        /// Set the optional filter-wide box area-fraction ceiling in `(0.0, 1.0]`.
+        with_max_area_frac(max_area_frac: Option<f32>);
         /// Set the optional class-ID filter (`None` = score all classes).
         with_target_classes(target_classes: Option<Vec<u32>>);
         /// Set the symmetric internal log-odds clamp in `(0.0, 20.0]`.
@@ -194,6 +228,9 @@ impl TemporalConfidenceConfig {
         check_nonneg_f32(CTX, "continuity_gain", self.continuity_gain)?;
         check_unit_open_lo_f32(CTX, "base_radius_frac", self.base_radius_frac)?;
         check_prob_f32(CTX, "gap_radius_frac", self.gap_radius_frac)?;
+        check_prob_f32(CTX, "min_assoc_conf", self.min_assoc_conf)?;
+        check_nonneg_f32(CTX, "assoc_cost_score_weight", self.assoc_cost_score_weight)?;
+        check_prob_f32(CTX, "spawn_conf", self.spawn_conf)?;
         check_prob_f32(CTX, "miss_decay", self.miss_decay)?;
         check_nonneg_f32(CTX, "miss_penalty", self.miss_penalty)?;
         check_unit_open_lo_f32(CTX, "velocity_ema", self.velocity_ema)?;
@@ -220,6 +257,9 @@ impl TemporalConfidenceConfig {
         check_prob_f32(CTX, "stationary_record_conf", self.stationary_record_conf)?;
         if let Some(max_area) = self.stationary_max_area_frac {
             check_unit_open_lo_f32(CTX, "stationary_max_area_frac", max_area)?;
+        }
+        if let Some(max_area) = self.max_area_frac {
+            check_unit_open_lo_f32(CTX, "max_area_frac", max_area)?;
         }
         ensure_omni!(
             self.log_odds_clamp.is_finite()
@@ -290,8 +330,9 @@ struct AssocCandidate {
     track_idx: usize,
     det_idx: usize,
     dist: f64,
+    d_pos: f64,
     gate: f64,
-    norm_dist: f64,
+    cost: f64,
     raw_score: f64,
     track_id: u64,
     bbox: [f32; 4],
@@ -506,16 +547,15 @@ impl TemporalConfidenceFilter {
             let raw = f64::from(d.score);
             let cx = 0.5 * (f64::from(d.bbox.x1) + f64::from(d.bbox.x2));
             let cy = 0.5 * (f64::from(d.bbox.y1) + f64::from(d.bbox.y2));
-            let is_elig = self.is_target_class(d.class);
             let box_area =
                 (f64::from(d.bbox.x2) - f64::from(d.bbox.x1)) * (f64::from(d.bbox.y2) - f64::from(d.bbox.y1));
+            let area_frac = box_area / frame_area;
+            let is_elig = self.is_target_class(d.class)
+                && self.cfg.max_area_frac.is_none_or(|max_f| area_frac <= f64::from(max_f));
             let is_stat_elig = is_elig
                 && self.cfg.stationary_window > 0
                 && stat_radius > 0.0
-                && self
-                    .cfg
-                    .stationary_max_area_frac
-                    .is_none_or(|max_f| box_area / frame_area <= f64::from(max_f));
+                && self.cfg.stationary_max_area_frac.is_none_or(|max_f| area_frac <= f64::from(max_f));
             let rep =
                 if is_stat_elig { self.count_stationary_repeats(d.class, [cx, cy], stat_radius) } else { 0 };
             if is_elig {
@@ -530,9 +570,11 @@ impl TemporalConfidenceFilter {
 
         let pred_centers: Vec<[f64; 2]> = self.tracks.iter().map(|k| predict_track_center(k, damp)).collect();
 
-        // 5. Deterministic greedy 1-to-1 kinematic association (strictly guarding against stationary
-        //    distractors hijacking moving tracks).
+        // 5. Deterministic greedy 1-to-1 kinematic association (strictly guarding against sub-threshold
+        //    clutter or stationary distractors hijacking moving tracks).
         let max_assoc_repeats = self.cfg.stationary_grace.saturating_add(1);
+        let min_assoc = f64::from(self.cfg.min_assoc_conf);
+        let score_weight = f64::from(self.cfg.assoc_cost_score_weight);
         let base_r = f64::from(self.cfg.base_radius_frac);
         let gap_r = f64::from(self.cfg.gap_radius_frac);
         let mut cands: Vec<AssocCandidate> = Vec::new();
@@ -540,7 +582,11 @@ impl TemporalConfidenceFilter {
             let gate = (base_r + gap_r * f64::from(trk.gap)) * scale;
             let p_pred = pred_centers[ti];
             for (di, d) in detections.iter().enumerate() {
-                if !eligible[di] || d.class != trk.class || repeats[di] > max_assoc_repeats {
+                if !eligible[di]
+                    || d.class != trk.class
+                    || raw_scores[di] < min_assoc
+                    || repeats[di] > max_assoc_repeats
+                {
                     continue;
                 }
                 let c = centers[di];
@@ -548,12 +594,14 @@ impl TemporalConfidenceFilter {
                 let d_pos = (c[0] - trk.pos[0]).hypot(c[1] - trk.pos[1]);
                 let dist = d_pred.min(d_pos);
                 if dist <= gate {
+                    let cost = (dist / gate) - score_weight * raw_scores[di];
                     cands.push(AssocCandidate {
                         track_idx: ti,
                         det_idx: di,
                         dist,
+                        d_pos,
                         gate,
-                        norm_dist: dist / gate,
+                        cost,
                         raw_score: raw_scores[di],
                         track_id: trk.track_id,
                         bbox: d.bbox.to_array(),
@@ -562,8 +610,8 @@ impl TemporalConfidenceFilter {
             }
         }
         cands.sort_by(|a, b| {
-            a.norm_dist
-                .total_cmp(&b.norm_dist)
+            a.cost
+                .total_cmp(&b.cost)
                 .then_with(|| b.raw_score.total_cmp(&a.raw_score))
                 .then_with(|| a.track_id.cmp(&b.track_id))
                 .then_with(|| a.bbox[0].total_cmp(&b.bbox[0]))
@@ -573,18 +621,18 @@ impl TemporalConfidenceFilter {
                 .then_with(|| a.det_idx.cmp(&b.det_idx))
         });
 
-        let mut track_match: Vec<Option<(usize, f64, f64)>> = vec![None; n_tracks];
+        let mut track_match: Vec<Option<(usize, f64, f64, f64)>> = vec![None; n_tracks];
         let mut det_matched = vec![false; n_dets];
         let mut matched_tracks = 0usize;
         for c in cands {
             if track_match[c.track_idx].is_none() && !det_matched[c.det_idx] {
-                track_match[c.track_idx] = Some((c.det_idx, c.dist, c.gate));
+                track_match[c.track_idx] = Some((c.det_idx, c.dist, c.d_pos, c.gate));
                 det_matched[c.det_idx] = true;
                 matched_tracks += 1;
             }
         }
 
-        // 6. Stationary-gated Bayesian log-odds + confirmation hysteresis updates (in f64).
+        // 6. Motion- and stationary-gated Bayesian log-odds + confirmation hysteresis updates (in f64).
         let obs_w = f64::from(self.cfg.obs_weight);
         let prior_decay = f64::from(self.cfg.prior_decay);
         let cont_gain = f64::from(self.cfg.continuity_gain);
@@ -596,6 +644,8 @@ impl TemporalConfidenceFilter {
         let stat_pen_step = f64::from(self.cfg.stationary_penalty_per_repeat);
         let stat_pen_cap = f64::from(self.cfg.stationary_penalty_cap);
         let record_conf = f64::from(self.cfg.stationary_record_conf);
+        let spawn_conf = f64::from(self.cfg.spawn_conf);
+        let require_motion = self.cfg.require_motion_for_boost;
         let clamp = f64::from(self.cfg.log_odds_clamp);
         let grace = self.cfg.stationary_grace;
 
@@ -603,7 +653,7 @@ impl TemporalConfidenceFilter {
         let mut next_tracks: Vec<TrackState> = Vec::with_capacity(n_tracks + n_dets);
 
         for (ti, mut trk) in self.tracks.drain(..).enumerate() {
-            if let Some((di, dist, gate)) = track_match[ti] {
+            if let Some((di, dist, d_pos, gate)) = track_match[ti] {
                 let raw = raw_scores[di];
                 let obs_lo = obs_w * logit_clamped(raw);
                 let excess = repeats[di].saturating_sub(grace);
@@ -612,8 +662,10 @@ impl TemporalConfidenceFilter {
                 if stat_pen > 0.0 {
                     stationary_penalized += 1;
                 }
-                let carry = if is_stationary { 0.0 } else { prior_decay * trk.log_odds };
-                let boost = if is_stationary { 0.0 } else { cont_gain * (1.0 - dist / gate).clamp(0.0, 1.0) };
+                let moved = !require_motion || !stationary_eligible[di] || d_pos > stat_radius;
+                let allow_boost = !is_stationary && moved;
+                let carry = if allow_boost { prior_decay * trk.log_odds.max(0.0) } else { 0.0 };
+                let boost = if allow_boost { cont_gain * (1.0 - dist / gate).clamp(0.0, 1.0) } else { 0.0 };
                 trk.log_odds = (carry + obs_lo + boost - stat_pen).clamp(-clamp, clamp);
 
                 let dt = f64::from(trk.gap) + 1.0;
@@ -628,7 +680,7 @@ impl TemporalConfidenceFilter {
                 trk.hits = trk.hits.saturating_add(1);
                 trk.gap = 0;
 
-                if !is_stationary && (trk.hits >= self.cfg.min_confirm_hits || raw >= strong_conf) {
+                if allow_boost && (trk.hits >= self.cfg.min_confirm_hits || raw >= strong_conf) {
                     trk.confirmed = true;
                 }
                 let emit_lo = trk.log_odds - if trk.confirmed && !is_stationary { 0.0 } else { tent_pen };
@@ -665,7 +717,7 @@ impl TemporalConfidenceFilter {
             let emit_lo = init_lo - if confirmed { 0.0 } else { tent_pen };
             detections[di].score = (sigmoid_f64(emit_lo) as f32).clamp(0.0, 1.0);
 
-            if !is_stationary && raw >= record_conf {
+            if !is_stationary && raw >= spawn_conf {
                 spawn_cands.push((di, init_lo, confirmed));
             }
         }

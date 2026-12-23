@@ -27,11 +27,14 @@ fn det_bits(d: &Detection) -> DetBits {
 fn config_defaults_recommended_serde_and_validation() {
     let def = TemporalConfidenceConfig::default();
     assert!(!def.enabled);
-    assert_eq!(def.prior_decay, 0.50);
+    assert_eq!(def.prior_decay, 0.30);
     assert_eq!(def.obs_weight, 1.0);
-    assert_eq!(def.continuity_gain, 1.50);
+    assert_eq!(def.continuity_gain, 0.70);
     assert_eq!(def.base_radius_frac, 0.06);
     assert_eq!(def.gap_radius_frac, 0.035);
+    assert_eq!(def.min_assoc_conf, 0.05);
+    assert_eq!(def.assoc_cost_score_weight, 0.35);
+    assert_eq!(def.spawn_conf, 0.15);
     assert_eq!(def.max_coast_frames, 4);
     assert_eq!(def.miss_decay, 0.70);
     assert_eq!(def.miss_penalty, 0.50);
@@ -39,16 +42,18 @@ fn config_defaults_recommended_serde_and_validation() {
     assert_eq!(def.velocity_damping, 0.85);
     assert_eq!(def.min_confirm_hits, 2);
     assert_eq!(def.strong_confirm_score, 0.72);
-    assert_eq!(def.tentative_penalty, 0.55);
+    assert_eq!(def.tentative_penalty, 0.80);
     assert_eq!(def.stationary_radius_frac, 0.006);
     assert_eq!(def.stationary_window, 45);
-    assert_eq!(def.stationary_grace, 3);
-    assert_eq!(def.stationary_penalty_per_repeat, 0.75);
+    assert_eq!(def.stationary_grace, 2);
+    assert_eq!(def.stationary_penalty_per_repeat, 1.20);
     assert_eq!(def.stationary_penalty_cap, 6.0);
-    assert_eq!(def.stationary_record_conf, 0.12);
-    assert_eq!(def.stationary_max_area_frac, Some(0.01));
+    assert_eq!(def.stationary_record_conf, 0.10);
+    assert!(def.require_motion_for_boost);
+    assert_eq!(def.stationary_max_area_frac, Some(0.0005));
+    assert_eq!(def.max_area_frac, None);
     assert_eq!(def.target_classes, None);
-    assert_eq!(def.log_odds_clamp, 8.0);
+    assert_eq!(def.log_odds_clamp, 6.0);
     assert_eq!(def.max_tracks, 64);
     def.validate().unwrap();
 
@@ -75,6 +80,12 @@ fn config_defaults_recommended_serde_and_validation() {
         def.clone().with_base_radius_frac(1.01),
         def.clone().with_gap_radius_frac(-0.01),
         def.clone().with_gap_radius_frac(1.1),
+        def.clone().with_min_assoc_conf(-0.01),
+        def.clone().with_min_assoc_conf(1.1),
+        def.clone().with_assoc_cost_score_weight(-0.1),
+        def.clone().with_assoc_cost_score_weight(f32::NAN),
+        def.clone().with_spawn_conf(-0.01),
+        def.clone().with_spawn_conf(1.1),
         def.clone().with_miss_decay(-0.1),
         def.clone().with_miss_decay(1.1),
         def.clone().with_miss_penalty(-0.01),
@@ -96,6 +107,9 @@ fn config_defaults_recommended_serde_and_validation() {
         def.clone().with_stationary_max_area_frac(Some(0.0)),
         def.clone().with_stationary_max_area_frac(Some(1.01)),
         def.clone().with_stationary_max_area_frac(Some(f32::NAN)),
+        def.clone().with_max_area_frac(Some(0.0)),
+        def.clone().with_max_area_frac(Some(1.01)),
+        def.clone().with_max_area_frac(Some(f32::NAN)),
         def.clone().with_log_odds_clamp(0.0),
         def.clone().with_log_odds_clamp(MAX_LOG_ODDS_CLAMP + 0.1),
         def.clone().with_max_tracks(0),
@@ -214,12 +228,75 @@ fn stationary_distractor_suppressed_while_moving_target_retains_weak_frames() {
         "final stationary decoy should be heavily suppressed: {decoy_scores:?}"
     );
 
-    // Moving target maintains strong filtered confidence across both weak frames (8 and 9).
-    for t in [8usize, 9] {
+    // Moving target maintains lifted filtered confidence across both weak frames (8 and 9).
+    assert!(
+        moving_scores[8] > 0.35,
+        "frame 8: expected moving target score > 0.35 on weak raw=0.15 frame, got {}",
+        moving_scores[8]
+    );
+    assert!(
+        moving_scores[9] > 0.25,
+        "frame 9: expected moving target score > 0.25 on second consecutive raw=0.15 frame, got {}",
+        moving_scores[9]
+    );
+}
+
+#[test]
+fn motion_gate_blocks_stationary_boost_and_min_assoc_blocks_clutter_hijack() {
+    let wh = [3840u32, 2160u32];
+    let mut filter = TemporalConfidenceFilter::new(TemporalConfidenceConfig::recommended()).unwrap();
+
+    // 1. A small stationary FP at raw=0.35 must NOT get continuity-boosted above raw=0.35 during
+    //    stationary_grace frames (zero displacement -> allow_boost = false).
+    for t in 0..=2usize {
+        let mut dets = vec![det_center(500.0, 500.0, 20.0, 20.0, 1, 0.35)];
+        let _ = filter.update(&mut dets, wh).unwrap();
         assert!(
-            moving_scores[t] > 0.35,
-            "frame {t}: expected moving target score > 0.35 on weak raw=0.15 frame, got {}",
-            moving_scores[t]
+            dets[0].score <= 0.351,
+            "frame {t}: zero-displacement small FP must not be continuity-boosted above 0.35, got {}",
+            dets[0].score
+        );
+    }
+
+    // 2. A sub-threshold 0.002 clutter box sitting closer to a moving track's predicted center
+    //    must NOT steal association from the real 0.80 detection inside the same kinematic gate.
+    filter.reset();
+    let mut f0 = vec![det_center(1000.0, 900.0, 20.0, 20.0, 1, 0.80)];
+    let _ = filter.update(&mut f0, wh).unwrap();
+    let mut f1 = vec![
+        det_center(1005.0, 900.0, 20.0, 20.0, 1, 0.002), // closer, sub-threshold clutter
+        det_center(1080.0, 900.0, 20.0, 20.0, 1, 0.80),  // real moving target (+80 px)
+    ];
+    let s1 = filter.update(&mut f1, wh).unwrap();
+    assert_eq!(s1.matched_tracks, 1);
+    let real_det = f1.iter().find(|d| (d.bbox.center().0 - 1080.0).abs() < 1.0).unwrap();
+    let junk_det = f1.iter().find(|d| (d.bbox.center().0 - 1005.0).abs() < 1.0).unwrap();
+    assert!(
+        real_det.score > 0.85,
+        "real moving target should match track and lift above 0.85, got {}",
+        real_det.score
+    );
+    assert!(junk_det.score < 0.01, "sub-threshold clutter must not hijack track, got {}", junk_det.score);
+
+    // 3. Filter-wide max_area_frac leaves larger objects completely untouched (bit-identical) while
+    //    filtering tiny objects in the same frame.
+    let mut area_filter = TemporalConfidenceFilter::new(
+        TemporalConfidenceConfig::recommended().with_max_area_frac(Some(0.0005)),
+    )
+    .unwrap();
+    for _ in 0..8 {
+        // Player-sized 80x160 = 12,800 px^2 (~0.00154 > 0.0005) vs tiny 20x20 = 400 px^2 (~0.000048)
+        let mut dets = vec![
+            det_center(1800.0, 1000.0, 80.0, 160.0, 0, 0.62),
+            det_center(2200.0, 900.0, 20.0, 20.0, 1, 0.70),
+        ];
+        let stats = area_filter.update(&mut dets, wh).unwrap();
+        assert_eq!(stats.detections_scored, 1);
+        let player = dets.iter().find(|d| d.class == 0).unwrap();
+        assert_eq!(
+            player.score.to_bits(),
+            0.62f32.to_bits(),
+            "object above max_area_frac must stay untouched"
         );
     }
 }

@@ -1159,19 +1159,24 @@ reflex tick. Inspect events via `last_scene_cut()` and `scene_cut_count()`.
 via `folo omni detect --temporal-confidence`). Disabled by default (`None` / `enabled = false`) for bit-identical
 outputs and zero GPU syncs or `ForwardPlans` invalidation.
 
-- **Stationary-gated Bayesian log-odds & hysteresis:** maintains per-class constant-velocity tracks in `f64`,
-  combining prior log-odds carry (`prior_decay`), weighted observation log-odds (`obs_weight * logit(clamp(score))`),
-  and proximity continuity boost (`continuity_gain * (1 - dist / gate)`) on matched non-stationary tracks while
-  subtracting `tentative_penalty` until confirmation (`min_confirm_hits` or `strong_confirm_score`). Unmatched tracks
-  coast up to `max_coast_frames` with decaying log-odds and expanding kinematic gates (`base_radius_frac + gap *
+- **Motion- and stationary-gated Bayesian log-odds & hysteresis:** maintains per-class constant-velocity tracks in
+  `f64` with score-aware greedy association (`min_assoc_conf`, `assoc_cost_score_weight`, `spawn_conf`) so sub-threshold
+  clutter cannot hijack active tracks. Matched moving tracks combine positive prior log-odds carry (`prior_decay`),
+  weighted observation log-odds (`obs_weight * logit(clamp(score))`), and proximity continuity boost
+  (`continuity_gain * (1 - dist / gate)`) while subtracting `tentative_penalty` until confirmation (`min_confirm_hits`
+  or `strong_confirm_score`). With `require_motion_for_boost = true` (default), small stationary-eligible objects must
+  actually move beyond `stationary_radius` (`d_pos > stationary_radius`) to receive prior carry, continuity boost, or
+  hit confirmation — preventing zero-displacement distractors from peaking during grace frames. Unmatched tracks coast
+  up to `max_coast_frames` with decaying log-odds and expanding kinematic gates (`base_radius_frac + gap *
   gap_radius_frac`).
-- **Area-gated stationary-distractor suppression:** checks a bounded rolling history ring (`stationary_window`,
+- **Area-gated stationary-distractor suppression & scope:** checks a bounded rolling history ring (`stationary_window`,
   strictly frames `<= t - 1`, committed only after scoring frame `t`) for same-class repeats within
   `stationary_radius_frac * max(W, H)`. Excess repeats beyond `stationary_grace` incur a capped log-odds penalty, gate
   off both prior carry and continuity boost, block track hijacking (`repeats <= stationary_grace + 1`), and retire the
-  stationary track. Only detections satisfying `box_area / (W * H) <= stationary_max_area_frac` (default `Some(0.01)`)
-  receive or accumulate stationary penalties, exempting large stationary objects (e.g. standing players or parked
-  vehicles) without hardcoding class names.
+  stationary track. Only detections satisfying `box_area / (W * H) <= stationary_max_area_frac` (default `Some(0.0005)`)
+  receive or accumulate stationary penalties, exempting normal/large stationary objects (e.g. standing players or parked
+  vehicles) without hardcoding class names; optional `max_area_frac` and `target_classes` can additionally scope the
+  entire filter to small objects or selected classes while passing all other detections through bit-identically.
 - **Causal track hints & clean resets:** `TemporalConfidenceFilter::active_predictions()` (exposed on the engine as
   `temporal_confidence_predictions()`) returns deterministic 1-step-ahead `PredictedTrackHint` centers for confirmed
   moving tracks. The filter runs after `unmap_detections` and before `OmniTracker` / persistence updates, and resets
